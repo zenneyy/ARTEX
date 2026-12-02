@@ -1,0 +1,35 @@
+{
+  "target": "/",
+  "crawl_metadata": {
+    "max_depth": 3,
+    "max_pages": 25,
+    "pages_visited": 1,
+    "proxy_configured": true,
+    "proxy_server": "http://127.0.0.1:8080",
+    "engine": "fallback_urllib"
+  },
+  "summary": {
+    "total_routes_discovered": 1,
+    "total_api_endpoints": 0,
+    "total_forms_extracted": 0,
+    "total_cookies": 0,
+    "total_jwt_tokens": 0,
+    "total_network_requests": 0
+  },
+  "discovered_routes": [
+    {
+      "url": "/",
+      "title": "Fallback Crawl",
+      "depth": 0
+    }
+  ],
+  "discovered_endpoints": [],
+  "forms": [],
+  "auth_artifacts": {
+    "cookies": [],
+    "local_storage": {},
+    "session_storage": {},
+    "jwt_tokens": []
+  },
+  "network_requests": []
+}

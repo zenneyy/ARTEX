@@ -1,0 +1,150 @@
+package guard
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+)
+
+func TestBountyScopeGovernor_ValidateTarget(t *testing.T) {
+	policy := BountyScopePolicy{
+		ProgramName:        "TargetBugBounty",
+		InScopeDomains:     []string{"*.target.com", "target.com"},
+		InScopeCIDRs:       []string{"203.0.113.0/24"},
+		InScopePorts:       []int{80, 443, 8443},
+		OutOfScopeDomains:  []string{"payment.target.com", "auth.target.com"},
+		OutOfScopePatterns: []string{`.*-internal\.target\.com`},
+		DisallowPrivateIPs: true,
+		MaxRequestsPerSec:  20.0,
+		EnforceRateLimit:   true,
+	}
+
+	gov, err := NewBountyScopeGovernor(policy)
+	if err != nil {
+		t.Fatalf("Failed to initialize governor: %v", err)
+	}
+
+	tests := []struct {
+		target   string
+		expected bool
+	}{
+		{"https://api.target.com/v1/users", true},
+		{"https://target.com/about", true},
+		{"https://payment.target.com/checkout", false},
+		{"https://auth.target.com/oauth/token", false},
+		{"https://dev-internal.target.com/admin", false},
+		{"https://evil.com/phish", false},
+		{"https://203.0.113.50:443/api", true},
+		{"https://203.0.113.50:9000/api", false}, // port 9000 not in allowed ports
+		{"http://10.0.0.1:80/admin", false},      // private IP blocked
+		{"http://169.254.169.254/latest", false}, // metadata link-local blocked
+	}
+
+	for _, tc := range tests {
+		ok, reason := gov.ValidateTarget(tc.target)
+		if ok != tc.expected {
+			t.Errorf("ValidateTarget(%q) = %v (reason: %s), expected %v", tc.target, ok, reason, tc.expected)
+		}
+	}
+
+	if len(gov.AuditLog()) != len(tests) {
+		t.Errorf("Expected %d audit entries, got %d", len(tests), len(gov.AuditLog()))
+	}
+}
+
+func TestBountyScopeGovernor_DialTimeEnforcement(t *testing.T) {
+	// Start local test server
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("ok"))
+	}))
+	defer ts.Close()
+
+	// Policy that blocks private IPs (127.0.0.1 is private)
+	strictPolicy := BountyScopePolicy{
+		ProgramName:        "StrictCloudPolicy",
+		InScopeDomains:     []string{"*"},
+		DisallowPrivateIPs: true,
+	}
+	gov, _ := NewBountyScopeGovernor(strictPolicy)
+	client := gov.NewScopedHTTPClient()
+
+	// Attempting to dial 127.0.0.1 must fail at dial-time
+	_, err := client.Get(ts.URL)
+	if err == nil {
+		t.Fatalf("Expected dial-time RoE violation when accessing 127.0.0.1 with DisallowPrivateIPs=true, but request succeeded")
+	}
+
+	// Permissive policy allowing private IPs
+	permissivePolicy := BountyScopePolicy{
+		ProgramName:        "InternalAuditPolicy",
+		InScopeDomains:     []string{"*"},
+		DisallowPrivateIPs: false,
+	}
+	govPermissive, _ := NewBountyScopeGovernor(permissivePolicy)
+	clientPermissive := govPermissive.NewScopedHTTPClient()
+
+	resp, err := clientPermissive.Get(ts.URL)
+	if err != nil {
+		t.Fatalf("Expected connection to succeed under permissive policy, got err: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("Expected 200 OK, got %d", resp.StatusCode)
+	}
+}
+
+func TestBountyScopeGovernor_RateLimiter(t *testing.T) {
+	policy := BountyScopePolicy{
+		ProgramName:       "RateLimitTest",
+		MaxRequestsPerSec: 50.0,
+		EnforceRateLimit:  true,
+	}
+	gov, _ := NewBountyScopeGovernor(policy)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	// Dispatch 10 tokens
+	for i := 0; i < 10; i++ {
+		if err := gov.WaitRateLimit(ctx); err != nil {
+			t.Fatalf("WaitRateLimit failed on iteration %d: %v", i, err)
+		}
+	}
+	duration := time.Since(start)
+	t.Logf("Dispatched 10 tokens in %v", duration)
+}
+
+func TestCheckIPScope(t *testing.T) {
+	_, inCidr, _ := net.ParseCIDR("203.0.113.0/24")
+	gov := &BountyScopeGovernor{
+		policy: BountyScopePolicy{
+			DisallowPrivateIPs: true,
+		},
+		inScopeCIDRs: []*net.IPNet{inCidr},
+	}
+
+	// 10.0.0.1 -> private
+	if err := gov.CheckIPScope(net.ParseIP("10.0.0.1")); err == nil {
+		t.Errorf("Expected error for 10.0.0.1, got nil")
+	}
+
+	// 169.254.169.254 -> private
+	if err := gov.CheckIPScope(net.ParseIP("169.254.169.254")); err == nil {
+		t.Errorf("Expected error for 169.254.169.254, got nil")
+	}
+
+	// 203.0.113.10 -> in CIDR
+	if err := gov.CheckIPScope(net.ParseIP("203.0.113.10")); err != nil {
+		t.Errorf("Expected 203.0.113.10 to be allowed, got: %v", err)
+	}
+
+	// 8.8.8.8 -> not in CIDR
+	if err := gov.CheckIPScope(net.ParseIP("8.8.8.8")); err == nil {
+		t.Errorf("Expected error for 8.8.8.8 (not in CIDR), got nil")
+	}
+}

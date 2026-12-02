@@ -1,0 +1,16 @@
+{
+  "package_id": "aixcc_submission_0_20261201_125825",
+  "generated_at": "2026-12-01T12:58:25Z",
+  "target_binary_hash": "",
+  "patched_binary_hash": "",
+  "patch_diff_hash": "",
+  "pov_hash": "",
+  "deterministic_pov_rate": 0,
+  "differential_clean": false,
+  "cpu_overhead_pct": 0,
+  "memory_overhead_pct": 0,
+  "files": [
+    "checksums.sha256"
+  ],
+  "checksums": {}
+}

@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""
+cpg_graph_builder.py - Whole-Program AST & Call Graph Generator
+Extracts function definitions, call sites, and argument mappings across all
+translation units to construct a global directed Call Graph using networkx.
+"""
+
+import os
+import sys
+import re
+import json
+import argparse
+from pathlib import Path
+import networkx as nx
+
+# Function definition pattern for C/C++: type name(args) { ... }
+FUNC_DEF_PATTERN = re.compile(
+    r'(?P<ret_type>(?:(?:extern\s+|static\s+|inline\s+|const\s+|unsigned\s+|signed\s+|struct\s+|enum\s+)*[a-zA-Z_][a-zA-Z0-9_]*\s*(?:\*+\s*|\s+)))\s*'
+    r'(?P<func_name>[a-zA-Z_][a-zA-Z0-9_]*)\s*'
+    r'\((?P<args>[^)]*)\)\s*'
+    r'(?P<attr>(?:__attribute__\s*\(\([^)]*\)\)\s*)*)\s*\{',
+    re.MULTILINE
+)
+
+# Call site pattern: ident(...)
+CALL_PATTERN = re.compile(
+    r'\b(?P<callee>[a-zA-Z_][a-zA-Z0-9_]*)\s*\((?P<args>[^;{}]*)\)',
+    re.MULTILINE
+)
+
+# Keywords to ignore as callees
+KEYWORD_BLOCKLIST = {
+    "if", "while", "for", "switch", "return", "sizeof", "typeof",
+    "case", "catch", "throw", "__attribute__"
+}
+
+def strip_c_comments(code: str) -> str:
+    """Strips comments while preserving newlines for line number fidelity."""
+    def replacer(match):
+        s = match.group(0)
+        if s.startswith('/'):
+            return '\n' * s.count('\n')
+        else:
+            return s
+    pattern = re.compile(
+        r'//.*?$|/\*.*?\*/|\'(?:\\.|[^\\\'])*\'|"(?:\\.|[^\\"])*"',
+        re.DOTALL | re.MULTILINE
+    )
+    return re.sub(pattern, replacer, code)
+
+def parse_parameters(args_str: str) -> list:
+    """Parses parameter string into list of {name, type}."""
+    args_str = args_str.strip()
+    if not args_str or args_str == "void":
+        return []
+    params = []
+    for part in args_str.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        tokens = part.split()
+        if not tokens:
+            continue
+        last_tok = tokens[-1]
+        name = last_tok.replace('*', '').strip()
+        type_str = " ".join(tokens[:-1]) if len(tokens) > 1 else tokens[0]
+        if '*' in last_tok:
+            type_str += ' *'
+        params.append({"name": name or f"arg_{len(params)}", "type": type_str.strip()})
+    return params
+
+def split_call_args(args_str: str) -> list:
+    """Splits call arguments by comma respecting nested parentheses."""
+    args = []
+    current = []
+    depth = 0
+    in_quote = False
+    quote_char = ''
+
+    for char in args_str:
+        if in_quote:
+            current.append(char)
+            if char == quote_char:
+                in_quote = False
+            continue
+
+        if char in ['"', "'"]:
+            in_quote = True
+            quote_char = char
+            current.append(char)
+        elif char in ['(', '{', '[']:
+            depth += 1
+            current.append(char)
+        elif char in [')', '}', ']']:
+            depth -= 1
+            current.append(char)
+        elif char == ',' and depth == 0:
+            args.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+
+    if current:
+        remaining = "".join(current).strip()
+        if remaining:
+            args.append(remaining)
+
+    return args
+
+def extract_functions_from_file(file_path: str) -> list:
+    """Parses all function definitions and their call sites within a file."""
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_text = f.read()
+    except Exception:
+        return []
+
+    clean_text = strip_c_comments(raw_text)
+    lines = raw_text.splitlines()
+
+    functions = []
+    
+    # Locate all function definitions by regex and brace balancing
+    for m in FUNC_DEF_PATTERN.finditer(clean_text):
+        func_name = m.group("func_name")
+        if func_name in KEYWORD_BLOCKLIST:
+            continue
+
+        start_char = m.start()
+        start_line = clean_text[:start_char].count('\n') + 1
+        ret_type = m.group("ret_type").strip()
+        params = parse_parameters(m.group("args"))
+
+        # Find matching closing brace
+        brace_start = m.end() - 1 # Position of '{'
+        depth = 1
+        i = brace_start + 1
+        end_char = len(clean_text)
+
+        while i < len(clean_text) and depth > 0:
+            c = clean_text[i]
+            if c == '{':
+                depth += 1
+            elif c == '}':
+                depth -= 1
+            i += 1
+
+        end_char = i
+        end_line = clean_text[:end_char].count('\n') + 1
+        body_text = clean_text[brace_start:end_char]
+
+        # Extract calls within function body
+        calls = []
+        for cm in CALL_PATTERN.finditer(body_text):
+            callee = cm.group("callee")
+            if callee in KEYWORD_BLOCKLIST:
+                continue
+
+            call_char = brace_start + cm.start()
+            call_line = clean_text[:call_char].count('\n') + 1
+            call_args = split_call_args(cm.group("args"))
+
+            calls.append({
+                "callee": callee,
+                "line": call_line,
+                "args": call_args,
+                "raw_call": cm.group(0).strip()
+            })
+
+        functions.append({
+            "name": func_name,
+            "file": os.path.abspath(file_path),
+            "start_line": start_line,
+            "end_line": end_line,
+            "return_type": ret_type,
+            "parameters": params,
+            "calls": calls
+        })
+
+    return functions
+
+def build_call_graph(project_dir: str, source_files: list = None) -> tuple:
+    """Builds a networkx.DiGraph of the whole project."""
+    p = Path(project_dir).resolve()
+    
+    if not source_files:
+        source_files = []
+        for ext in ["*.c", "*.cpp", "*.cc", "*.cxx"]:
+            for sf in p.rglob(ext):
+                source_files.append(str(sf))
+
+    G = nx.DiGraph()
+    all_functions = {} # func_name -> list of function nodes
+
+    # 1. First pass: extract all function definitions
+    for sf in source_files:
+        funcs = extract_functions_from_file(sf)
+        for f in funcs:
+            fname = f["name"]
+            if fname not in all_functions:
+                all_functions[fname] = []
+            all_functions[fname].append(f)
+
+            is_entrypoint = (fname == "main" or fname.startswith("LLVMFuzzerTestOneInput"))
+            G.add_node(
+                fname,
+                file=f["file"],
+                start_line=f["start_line"],
+                end_line=f["end_line"],
+                return_type=f["return_type"],
+                parameters=f["parameters"],
+                is_entrypoint=is_entrypoint
+            )
+
+    # 2. Second pass: resolve edges (caller -> callee)
+    for caller_name, f_list in all_functions.items():
+        for f in f_list:
+            for call in f["calls"]:
+                callee_name = call["callee"]
+
+                # Add callee node even if it's an external library / libc function (e.g. memcpy, free)
+                if not G.has_node(callee_name):
+                    G.add_node(
+                        callee_name,
+                        file="external",
+                        start_line=0,
+                        end_line=0,
+                        return_type="unknown",
+                        parameters=[],
+                        is_entrypoint=False,
+                        is_external=True
+                    )
+
+                G.add_edge(
+                    caller_name,
+                    callee_name,
+                    file=f["file"],
+                    line=call["line"],
+                    args=call["args"],
+                    raw_call=call["raw_call"]
+                )
+
+    return G, all_functions
+
+def main():
+    parser = argparse.ArgumentParser(description="Whole-Program AST & Call Graph Generator")
+    parser.add_argument("--project-dir", required=True, help="Project directory to analyze")
+    parser.add_argument("--compile-commands", help="Path to compile_commands.json")
+    parser.add_argument("--out-json", default="./call_graph.json", help="Output path for Call Graph JSON")
+    
+    args = parser.parse_args()
+    project_dir = os.path.abspath(args.project_dir)
+
+    sources = []
+    if args.compile_commands and os.path.exists(args.compile_commands):
+        try:
+            with open(args.compile_commands, "r", encoding="utf-8") as f:
+                comp_db = json.load(f)
+                sources = [item["file"] for item in comp_db if "file" in item]
+        except Exception:
+            sources = []
+
+    G, all_functions = build_call_graph(project_dir, sources)
+
+    # Calculate graph summary
+    entrypoints = [n for n, d in G.nodes(data=True) if d.get("is_entrypoint")]
+    externals = [n for n, d in G.nodes(data=True) if d.get("is_external")]
+    defined_funcs = [n for n, d in G.nodes(data=True) if not d.get("is_external")]
+
+    graph_data = nx.node_link_data(G)
+    summary = {
+        "project_dir": project_dir,
+        "total_nodes": G.number_of_nodes(),
+        "total_edges": G.number_of_edges(),
+        "defined_functions_count": len(defined_funcs),
+        "external_functions_count": len(externals),
+        "entrypoints": entrypoints,
+        "graph_data": graph_data
+    }
+
+    out_json = os.path.abspath(args.out_json)
+    os.makedirs(os.path.dirname(out_json), exist_ok=True)
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(summary, f, indent=2)
+
+    result = {
+        "status": "success",
+        "out_file": out_json,
+        "total_functions": G.number_of_nodes(),
+        "total_call_edges": G.number_of_edges(),
+        "entrypoints": entrypoints
+    }
+    print(json.dumps(result, indent=2))
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
+PYTHON_BIN="$(command -v python3 || command -v python || echo "/usr/bin/python3")"
+exec "$PYTHON_BIN" "$DIR/compiler_wrapper.py" clang++ "$@"

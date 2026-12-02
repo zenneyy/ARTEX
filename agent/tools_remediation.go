@@ -1,0 +1,547 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+
+	"github.com/Autumn-27/artex/remediation"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+// remediationSynthesizePatch generates a minimal surgical unified diff patch for a defect.
+func (t *ToolSet) remediationSynthesizePatch() actool.CoreTool {
+	return writeTool(
+		"remediation_synthesize_patch",
+		"Autonomously analyze a vulnerable source code file, pinpoint the defect from AddressSanitizer stack frames or CPG taint sinks, and synthesize a minimal, semantically sound surgical unified diff patch (bounds check, pointer nulling, format string hardening).",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"source_file": map[string]any{
+					"type":        "string",
+					"description": "Path to the target source code file to patch.",
+				},
+				"line": map[string]any{
+					"type":        "integer",
+					"description": "Fault line number where the defect manifests (1-indexed).",
+				},
+				"vuln_class": map[string]any{
+					"type":        "string",
+					"description": "Vulnerability class (e.g. heap-buffer-overflow, use-after-free, out-of-bounds, format-string).",
+				},
+				"trace_text": map[string]any{
+					"type":        "string",
+					"description": "Optional AddressSanitizer or debugger crash trace to extract exact fault line.",
+				},
+				"out_dir": map[string]any{
+					"type":        "string",
+					"description": "Directory to save generated patch file.",
+				},
+				"apply": map[string]any{
+					"type":        "boolean",
+					"description": "Whether to immediately apply the patch to the source file on disk.",
+				},
+			},
+			"required": []any{"source_file", "vuln_class"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				SourceFile string `json:"source_file"`
+				Line       int    `json:"line"`
+				VulnClass  string `json:"vuln_class"`
+				TraceText  string `json:"trace_text"`
+				OutDir     string `json:"out_dir"`
+				Apply      bool   `json:"apply"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			var traceFile string
+			if in.TraceText != "" {
+				tmpTrace, err := os.CreateTemp("", "trace_*.txt")
+				if err == nil {
+					_, _ = tmpTrace.WriteString(in.TraceText)
+					_ = tmpTrace.Close()
+					traceFile = tmpTrace.Name()
+					defer os.Remove(traceFile)
+				}
+			}
+
+			eng := t.RemediationEng()
+			res, err := eng.SynthesizePatch(ctx, in.SourceFile, in.Line, in.VulnClass, traceFile, in.OutDir, in.Apply)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+
+			return jsonResult(res)
+		},
+	)
+}
+
+// remediationVerifyDualCriteria executes the DARPA AIxCC Dual-Criteria Verification Gate.
+func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
+	return writeTool(
+		"remediation_verify_dual_criteria",
+		"Subject a candidate patch to the DARPA AIxCC Dual-Criteria Verification Gate inside an isolated sandbox: (1) Criterion 1: Does the patch neutralize the PoV (PoV now fails without sanitizer crash)? (2) Criterion 2: Does the target's benign regression test suite pass with 100% success? Promotes the Primitive's status to 'remediated' in PostgreSQL upon dual success.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"source_file": map[string]any{
+					"type":        "string",
+					"description": "Path to original source file being patched.",
+				},
+				"target_binary": map[string]any{
+					"type":        "string",
+					"description": "Path to compiled binary executable.",
+				},
+				"build_command": map[string]any{
+					"type":        "string",
+					"description": "Build command to recompile target with patch applied (e.g. 'clang -O1 -g ...').",
+				},
+				"test_command": map[string]any{
+					"type":        "string",
+					"description": "Benign regression test suite command (Criterion 2). Must pass with Exit 0.",
+				},
+				"pov_script": map[string]any{
+					"type":        "string",
+					"description": "Verified PoV script that triggers the vulnerability (Criterion 1). Must fail after patch.",
+				},
+				"vuln_class": map[string]any{
+					"type":        "string",
+					"description": "Vulnerability class of the defect.",
+				},
+				"fault_line": map[string]any{
+					"type":        "integer",
+					"description": "Line number where defect manifests.",
+				},
+				"primitive_id": map[string]any{
+					"type":        "string",
+					"description": "Associated Primitive ID to promote to 'remediated' upon successful dual verification.",
+				},
+				"max_repair_iterations": map[string]any{
+					"type":        "integer",
+					"description": "Max self-repair loop iterations on test or PoV failure (default 3).",
+				},
+				"apply_to_disk": map[string]any{
+					"type":        "boolean",
+					"description": "Whether to permanently apply the verified patch to host source upon success.",
+				},
+				"out_dir": map[string]any{
+					"type":        "string",
+					"description": "Directory to save generated patch receipt and unified diff.",
+				},
+			},
+			"required": []any{"source_file", "pov_script", "vuln_class"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in remediation.PatchRequest
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			eng := t.RemediationEng()
+			receipt, err := eng.VerifyDualCriteria(ctx, in)
+			if err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("dual-criteria verification failed: %v", err)})
+			}
+
+			// If dual verification succeeded, promote the primitive's in-memory status to "remediated"
+			// and persist valid SQL state='mitigated' in PostgreSQL.
+			promoted := false
+			if receipt.DualVerified && in.PrimitiveID != "" {
+				pg := t.PrimitiveGraph()
+				if pg != nil {
+					promoted = pg.UpdateConfidence(in.PrimitiveID, "remediated")
+				}
+
+				// Fallback SQL sync only when pg does not already own the DB store.
+				if (pg == nil || !pg.HasStore()) && t.ps != nil && t.taskID > 0 {
+					if intID, ok := parseDBPrimitiveID(in.PrimitiveID); ok {
+						_ = t.ps.UpdateState(ctx, intID, "mitigated")
+					}
+				}
+			}
+
+			return jsonResult(map[string]any{
+				"status":              "completed",
+				"dual_verified":       receipt.DualVerified,
+				"pov_neutralized":     receipt.PoVNeutralized,
+				"tests_passed":        receipt.RegressionTestsPassed,
+				"receipt":             receipt,
+				"primitive_promoted":  promoted,
+			})
+		},
+	)
+}
+
+// remediationApplyPatch applies or rolls back a patch on disk.
+func (t *ToolSet) remediationApplyPatch() actool.CoreTool {
+	return writeTool(
+		"remediation_apply_patch",
+		"Apply or rollback a validated unified diff patch directly on the target codebase workspace with automatic backup.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"source_file": map[string]any{
+					"type":        "string",
+					"description": "Path to original source file.",
+				},
+				"vuln_class": map[string]any{
+					"type":        "string",
+					"description": "Vulnerability class (when applying fresh patch).",
+				},
+				"line": map[string]any{
+					"type":        "integer",
+					"description": "Fault line number.",
+				},
+				"rollback": map[string]any{
+					"type":        "boolean",
+					"description": "If true, reverts the patch using .orig backup file.",
+				},
+			},
+			"required": []any{"source_file"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				SourceFile string `json:"source_file"`
+				VulnClass  string `json:"vuln_class"`
+				Line       int    `json:"line"`
+				Rollback   bool   `json:"rollback"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			if in.Rollback {
+				// Revert using backup
+				orig := in.SourceFile + ".orig"
+				if _, err := os.Stat(orig); err != nil {
+					return jsonResult(map[string]any{"error": "no .orig backup file found for rollback"})
+				}
+				data, err := os.ReadFile(orig)
+				if err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
+				if err := os.WriteFile(in.SourceFile, data, 0o644); err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
+				_ = os.Remove(orig)
+				return jsonResult(map[string]any{
+					"status":  "success",
+					"action":  "rollback",
+					"file":    in.SourceFile,
+					"message": "source file reverted to original unpatched state",
+				})
+			}
+
+			if in.VulnClass == "" {
+				in.VulnClass = "heap-buffer-overflow"
+			}
+			eng := t.RemediationEng()
+			res, err := eng.SynthesizePatch(ctx, in.SourceFile, in.Line, in.VulnClass, "", "", true)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+
+			return jsonResult(res)
+		},
+	)
+}
+
+// vfsBeginTransaction starts an in-memory transactional workspace overlay on a target directory.
+func (t *ToolSet) vfsBeginTransaction() actool.CoreTool {
+	return writeTool(
+		"vfs_begin_transaction",
+		"Initialize an isolated, in-memory copy-on-write (COW) Virtual File System transaction on a codebase directory (Theori RoboDuck standard). Reads fall through to physical disk; all writes are held in memory without touching disk.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"project_dir": map[string]any{
+					"type":        "string",
+					"description": "Base directory of the target project/repository.",
+				},
+			},
+			"required": []any{"project_dir"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				ProjectDir string `json:"project_dir"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			tx, err := remediation.DefaultTxManager.BeginTransaction(in.ProjectDir)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+
+			return jsonResult(map[string]any{
+				"status":         "active",
+				"transaction_id": tx.ID,
+				"project_dir":    tx.ProjectDir,
+				"created_at":     tx.CreatedAt,
+			})
+		},
+	)
+}
+
+// vfsStagePatch applies a multi-file, multi-hunk unified diff into the transaction's in-memory COW overlay.
+func (t *ToolSet) vfsStagePatch() actool.CoreTool {
+	return writeTool(
+		"vfs_stage_patch",
+		"Parse and apply a multi-file, multi-hunk unified diff into an active VFS transaction with fuzzy context tolerance. Modifies only in-memory buffers; physical disk is 100% untouched.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"transaction_id": map[string]any{
+					"type":        "string",
+					"description": "ID of active transaction (from vfs_begin_transaction).",
+				},
+				"diff_text": map[string]any{
+					"type":        "string",
+					"description": "Raw unified diff text (--- a/... +++ b/... @@ -l,s +l,s @@).",
+				},
+			},
+			"required": []any{"transaction_id", "diff_text"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				TransactionID string `json:"transaction_id"`
+				DiffText      string `json:"diff_text"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			res, err := remediation.DefaultTxManager.StageDiff(in.TransactionID, in.DiffText)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error(), "partial_result": res})
+			}
+
+			return jsonResult(map[string]any{
+				"status":        "staged",
+				"tx_id":         res.TxID,
+				"files_touched": res.FilesTouched,
+				"total_hunks":   res.TotalHunks,
+				"hunks_applied": res.HunksApplied,
+				"success":       res.Success,
+				"reports":       res.Reports,
+			})
+		},
+	)
+}
+
+// vfsInspectStaged inspects staged modifications held in the in-memory transaction.
+func (t *ToolSet) vfsInspectStaged() actool.CoreTool {
+	return readTool(
+		"vfs_inspect_staged",
+		"Inspect all staged files, hunks, additions, deletions, and diff previews held in an active VFS transaction without modifying disk.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"transaction_id": map[string]any{
+					"type":        "string",
+					"description": "ID of the transaction to inspect.",
+				},
+			},
+			"required": []any{"transaction_id"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				TransactionID string `json:"transaction_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			insp, err := remediation.DefaultTxManager.InspectTransaction(in.TransactionID)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+
+			return jsonResult(insp)
+		},
+	)
+}
+
+// vfsCommitTransaction atomically flushes all staged files in the transaction to physical disk.
+func (t *ToolSet) vfsCommitTransaction() actool.CoreTool {
+	return writeTool(
+		"vfs_commit_transaction",
+		"Atomically commit all staged files in a dual-verified VFS transaction to physical disk, creating .orig backup files.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"transaction_id": map[string]any{
+					"type":        "string",
+					"description": "ID of the transaction to commit.",
+				},
+				"create_backups": map[string]any{
+					"type":        "boolean",
+					"description": "Whether to generate .orig backup files for modified sources.",
+				},
+			},
+			"required": []any{"transaction_id"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				TransactionID string `json:"transaction_id"`
+				CreateBackups bool   `json:"create_backups"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			res, err := remediation.DefaultTxManager.CommitTransaction(in.TransactionID, in.CreateBackups)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+
+			return jsonResult(res)
+		},
+	)
+}
+
+// vfsRollbackTransaction discards in-memory modifications or restores original disk state from backup.
+func (t *ToolSet) vfsRollbackTransaction() actool.CoreTool {
+	return writeTool(
+		"vfs_rollback_transaction",
+		"Roll back a VFS transaction. If uncommitted, in-memory buffers are cleanly discarded in O(1) time (disk never touched). If committed, restores original sources from the cryptographic backup manifest.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"transaction_id": map[string]any{
+					"type":        "string",
+					"description": "ID of the transaction to roll back.",
+				},
+			},
+			"required": []any{"transaction_id"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				TransactionID string `json:"transaction_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			err := remediation.DefaultTxManager.RollbackTransaction(in.TransactionID)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+
+			return jsonResult(map[string]any{
+				"status":         "rolled_back",
+				"transaction_id": in.TransactionID,
+				"message":        "transaction rolled back cleanly",
+			})
+		},
+	)
+}
+
+// remediationDifferentialFuzz executes cross-binary differential patch fuzzing against unpatched vs patched binaries.
+func (t *ToolSet) remediationDifferentialFuzz() actool.CoreTool {
+	return writeTool(
+		"remediation_differential_fuzz",
+		"Execute cross-binary differential patch fuzzing (Trail of Bits Buttercup benchmark): simultaneously tests unpatched vs patched binaries using shared seed mutations to detect regression crashes, incomplete fixes, or behavioral divergences.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"unpatched_binary": map[string]any{
+					"type":        "string",
+					"description": "Path to the unpatched target binary.",
+				},
+				"patched_binary": map[string]any{
+					"type":        "string",
+					"description": "Path to the patched target binary.",
+				},
+				"corpus_dir": map[string]any{
+					"type":        "string",
+					"description": "Directory containing initial benign seeds.",
+				},
+				"pov_seed": map[string]any{
+					"type":        "string",
+					"description": "Path to initial PoV seed to mutate.",
+				},
+				"max_inputs": map[string]any{
+					"type":        "integer",
+					"description": "Maximum number of inputs to test (default 50).",
+				},
+				"timeout_sec": map[string]any{
+					"type":        "number",
+					"description": "Per-execution timeout in seconds (default 2.0).",
+				},
+			},
+			"required": []any{"unpatched_binary", "patched_binary"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in remediation.DifferentialFuzzRequest
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			report, err := remediation.RunDifferentialFuzz(ctx, in)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+			return jsonResult(report)
+		},
+	)
+}
+
+// remediationBenchmarkPatch profiles CPU and memory overhead before and after applying a candidate patch.
+func (t *ToolSet) remediationBenchmarkPatch() actool.CoreTool {
+	return writeTool(
+		"remediation_benchmark_patch",
+		"Measure performance overhead of a candidate patch on benign workloads: profiles CPU duration delta (<= 5% limit) and peak RSS memory delta (<= 10% limit) across multiple calibration iterations (Trail of Bits Buttercup standard).",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"unpatched_binary": map[string]any{
+					"type":        "string",
+					"description": "Path to the unpatched target binary.",
+				},
+				"patched_binary": map[string]any{
+					"type":        "string",
+					"description": "Path to the patched target binary.",
+				},
+				"input_file": map[string]any{
+					"type":        "string",
+					"description": "Optional calibration workload input file.",
+				},
+				"args": map[string]any{
+					"type":        "string",
+					"description": "Optional command-line arguments string.",
+				},
+				"iterations": map[string]any{
+					"type":        "integer",
+					"description": "Number of benchmark iterations (default 10).",
+				},
+				"cpu_threshold_pct": map[string]any{
+					"type":        "number",
+					"description": "Max allowed CPU time overhead percentage (default 5.0%).",
+				},
+				"rss_threshold_pct": map[string]any{
+					"type":        "number",
+					"description": "Max allowed peak RSS memory overhead percentage (default 10.0%).",
+				},
+			},
+			"required": []any{"unpatched_binary", "patched_binary"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in remediation.BenchmarkRequest
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+
+			receipt, err := remediation.RunPatchBenchmark(ctx, in)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+			return jsonResult(receipt)
+		},
+	)
+}

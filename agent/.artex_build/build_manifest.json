@@ -1,0 +1,22 @@
+{
+  "project_dir": "/mnt/c/Users/snave/Music/ARTEX/agent",
+  "compile_commands_path": "/mnt/c/Users/snave/Music/ARTEX/agent/.artex_build/compile_commands.json",
+  "total_units": 3,
+  "sources": [
+    "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/asan/fuzz_.c",
+    "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_.c",
+    "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_harness.c"
+  ],
+  "objects": [
+    "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/asan/fuzz_.o",
+    "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_.o",
+    "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_harness.o"
+  ],
+  "include_dirs": [],
+  "definitions": [],
+  "libraries": [],
+  "c_flags": [
+    "-fsanitize=address,undefined"
+  ],
+  "headers": []
+}

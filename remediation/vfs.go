@@ -1,0 +1,390 @@
+package remediation
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// VFSFile represents an in-memory file stored in the VFS copy-on-write overlay.
+type VFSFile struct {
+	Name    string
+	Data    []byte
+	Mode    os.FileMode
+	ModTime time.Time
+	Deleted bool
+}
+
+// MemoryVFS implements an in-memory copy-on-write overlay on top of a physical base directory.
+// Reads transparently fall through to physical disk unless staged in memory.
+// Writes, updates, and deletes are held strictly in memory without mutating disk.
+type MemoryVFS struct {
+	baseDir     string
+	stagedFiles map[string]*VFSFile // normalized relative slash-delimited paths
+	mu          sync.RWMutex
+}
+
+// NewMemoryVFS initializes a MemoryVFS rooted at the provided base directory.
+func NewMemoryVFS(baseDir string) *MemoryVFS {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		absBase = baseDir
+	}
+	return &MemoryVFS{
+		baseDir:     absBase,
+		stagedFiles: make(map[string]*VFSFile),
+	}
+}
+
+// BaseDir returns the root physical directory underlying the VFS.
+func (v *MemoryVFS) BaseDir() string {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.baseDir
+}
+
+// normalizePath converts any path (absolute or relative) into a clean, relative slash-separated path.
+func (v *MemoryVFS) normalizePath(path string) (string, error) {
+	cleanPath := filepath.Clean(path)
+	if filepath.IsAbs(cleanPath) {
+		rel, err := filepath.Rel(v.baseDir, cleanPath)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			// Path is outside baseDir, normalize as flat relative path
+			rel = filepath.Base(cleanPath)
+		}
+		cleanPath = rel
+	}
+	cleanPath = filepath.ToSlash(cleanPath)
+	cleanPath = strings.TrimPrefix(cleanPath, "./")
+	cleanPath = strings.TrimPrefix(cleanPath, "/")
+	if cleanPath == "" || cleanPath == "." {
+		return ".", nil
+	}
+	if strings.HasPrefix(cleanPath, "../") {
+		return "", fmt.Errorf("path escapes base directory: %s", path)
+	}
+	return cleanPath, nil
+}
+
+// ReadFile reads a file from the VFS. If the file has been modified in memory,
+// the staged in-memory copy is returned. If deleted, os.ErrNotExist is returned.
+// Otherwise, it falls through to the physical disk.
+func (v *MemoryVFS) ReadFile(path string) ([]byte, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	rel, err := v.normalizePath(path)
+	if err != nil {
+		return nil, err
+	}
+
+	if vf, exists := v.stagedFiles[rel]; exists {
+		if vf.Deleted {
+			return nil, &fs.PathError{Op: "open", Path: path, Err: fs.ErrNotExist}
+		}
+		dst := make([]byte, len(vf.Data))
+		copy(dst, vf.Data)
+		return dst, nil
+	}
+
+	// Fall through to physical disk
+	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	data, err := os.ReadFile(diskPath)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+// WriteFile stages a file modification or creation entirely in memory. Disk is NOT touched.
+func (v *MemoryVFS) WriteFile(path string, data []byte, perm os.FileMode) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	rel, err := v.normalizePath(path)
+	if err != nil {
+		return err
+	}
+
+	buf := make([]byte, len(data))
+	copy(buf, data)
+
+	if perm == 0 {
+		perm = 0o644
+	}
+
+	v.stagedFiles[rel] = &VFSFile{
+		Name:    filepath.Base(rel),
+		Data:    buf,
+		Mode:    perm,
+		ModTime: time.Now().UTC(),
+		Deleted: false,
+	}
+	return nil
+}
+
+// RemoveFile marks a file as deleted in the in-memory overlay.
+// Subsequent reads will return os.ErrNotExist, while disk remains untouched.
+func (v *MemoryVFS) RemoveFile(path string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	rel, err := v.normalizePath(path)
+	if err != nil {
+		return err
+	}
+
+	v.stagedFiles[rel] = &VFSFile{
+		Name:    filepath.Base(rel),
+		Data:    nil,
+		Mode:    0,
+		ModTime: time.Now().UTC(),
+		Deleted: true,
+	}
+	return nil
+}
+
+// Exists checks if a file exists in the VFS (in staged overlay or physical disk, not deleted).
+func (v *MemoryVFS) Exists(path string) bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	rel, err := v.normalizePath(path)
+	if err != nil {
+		return false
+	}
+
+	if vf, exists := v.stagedFiles[rel]; exists {
+		return !vf.Deleted
+	}
+
+	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	_, err = os.Stat(diskPath)
+	return err == nil
+}
+
+// Stat returns FileInfo for a given path, consulting overlay first then physical disk.
+func (v *MemoryVFS) Stat(path string) (os.FileInfo, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	rel, err := v.normalizePath(path)
+	if err != nil {
+		return nil, err
+	}
+
+	if vf, exists := v.stagedFiles[rel]; exists {
+		if vf.Deleted {
+			return nil, &fs.PathError{Op: "stat", Path: path, Err: fs.ErrNotExist}
+		}
+		return &vfsFileInfo{
+			name:    vf.Name,
+			size:    int64(len(vf.Data)),
+			mode:    vf.Mode,
+			modTime: vf.ModTime,
+			isDir:   false,
+		}, nil
+	}
+
+	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	return os.Stat(diskPath)
+}
+
+// Open implements fs.FS interface.
+func (v *MemoryVFS) Open(name string) (fs.File, error) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	rel, err := v.normalizePath(name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
+
+	if vf, exists := v.stagedFiles[rel]; exists {
+		if vf.Deleted {
+			return nil, &fs.PathError{Op: "open", Path: name, Err: fs.ErrNotExist}
+		}
+		return &vfsFileHandle{
+			info: &vfsFileInfo{
+				name:    vf.Name,
+				size:    int64(len(vf.Data)),
+				mode:    vf.Mode,
+				modTime: vf.ModTime,
+				isDir:   false,
+			},
+			reader: bytes.NewReader(vf.Data),
+		}, nil
+	}
+
+	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	f, err := os.Open(diskPath)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+// ModifiedFiles returns a copy map of all staged files (relPath -> file bytes).
+// Files marked as deleted are omitted from this map.
+func (v *MemoryVFS) ModifiedFiles() map[string][]byte {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	result := make(map[string][]byte)
+	for rel, vf := range v.stagedFiles {
+		if !vf.Deleted {
+			dst := make([]byte, len(vf.Data))
+			copy(dst, vf.Data)
+			result[rel] = dst
+		}
+	}
+	return result
+}
+
+// DeletedFiles returns a list of relative paths marked deleted in the overlay.
+func (v *MemoryVFS) DeletedFiles() []string {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	var deleted []string
+	for rel, vf := range v.stagedFiles {
+		if vf.Deleted {
+			deleted = append(deleted, rel)
+		}
+	}
+	sort.Strings(deleted)
+	return deleted
+}
+
+// ModifiedList returns a sorted list of all active modified relative file paths.
+func (v *MemoryVFS) ModifiedList() []string {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	var list []string
+	for rel, vf := range v.stagedFiles {
+		if !vf.Deleted {
+			list = append(list, rel)
+		}
+	}
+	sort.Strings(list)
+	return list
+}
+
+// Reset clears all in-memory modifications, restoring the VFS view to pure physical disk state.
+func (v *MemoryVFS) Reset() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.stagedFiles = make(map[string]*VFSFile)
+}
+
+// MaterializeToDir copies the physical project directory into destDir and overlays
+// all in-memory staged files and deletions.
+// This allows compiling, testing, and running sandboxes against staged changes without
+// touching the original source directory.
+func (v *MemoryVFS) MaterializeToDir(destDir string) error {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create destination directory: %w", err)
+	}
+
+	// 1. Copy base disk directory to destDir
+	if _, err := os.Stat(v.baseDir); err == nil {
+		err := filepath.Walk(v.baseDir, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(v.baseDir, path)
+			if err != nil {
+				return err
+			}
+			if rel == "." {
+				return nil
+			}
+
+			targetPath := filepath.Join(destDir, rel)
+			if info.IsDir() {
+				return os.MkdirAll(targetPath, info.Mode())
+			}
+
+			// Copy regular file
+			return copyFile(path, targetPath, info.Mode())
+		})
+		if err != nil {
+			return fmt.Errorf("failed to clone base directory to shadow dir: %w", err)
+		}
+	}
+
+	// 2. Apply in-memory modifications
+	for rel, vf := range v.stagedFiles {
+		targetPath := filepath.Join(destDir, filepath.FromSlash(rel))
+		if vf.Deleted {
+			_ = os.Remove(targetPath)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			return fmt.Errorf("failed to create target dir for %s: %w", rel, err)
+		}
+		if err := os.WriteFile(targetPath, vf.Data, vf.Mode); err != nil {
+			return fmt.Errorf("failed to stage file %s in shadow dir: %w", rel, err)
+		}
+	}
+
+	return nil
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	_, err = io.Copy(out, in)
+	return err
+}
+
+// vfsFileInfo implements os.FileInfo for in-memory files.
+type vfsFileInfo struct {
+	name    string
+	size    int64
+	mode    os.FileMode
+	modTime time.Time
+	isDir   bool
+}
+
+func (fi *vfsFileInfo) Name() string       { return fi.name }
+func (fi *vfsFileInfo) Size() int64        { return fi.size }
+func (fi *vfsFileInfo) Mode() os.FileMode  { return fi.mode }
+func (fi *vfsFileInfo) ModTime() time.Time { return fi.modTime }
+func (fi *vfsFileInfo) IsDir() bool        { return fi.isDir }
+func (fi *vfsFileInfo) Sys() any           { return nil }
+
+// vfsFileHandle implements fs.File for in-memory files.
+type vfsFileHandle struct {
+	info   *vfsFileInfo
+	reader *bytes.Reader
+}
+
+func (h *vfsFileHandle) Stat() (fs.FileInfo, error) { return h.info, nil }
+func (h *vfsFileHandle) Read(p []byte) (int, error) { return h.reader.Read(p) }
+func (h *vfsFileHandle) Close() error               { return nil }

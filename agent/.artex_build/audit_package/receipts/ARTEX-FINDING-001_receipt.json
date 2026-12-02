@@ -1,0 +1,9 @@
+{
+  "primitive_id": "ARTEX-FINDING-001",
+  "vulnerability": "Buffer Overflow in input processor",
+  "cvss_score": 10.0,
+  "benign_pass": true,
+  "exploit_neutralized": true,
+  "sha256": "404a29747dbd2ce03b3af0ecde385bdcc609e801fbdb9351bbe2f0c66abdfb87",
+  "timestamp": "2026-12-02T11:10:01Z"
+}

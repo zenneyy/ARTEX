@@ -1,0 +1,20 @@
+[
+  {
+    "directory": "/mnt/c/Users/snave/Music/ARTEX/agent",
+    "command": "clang -O1 -g -fsanitize=address,undefined  -c \"/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_.c\" -o \"/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_.o\"",
+    "file": "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_.c",
+    "output": "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_.o"
+  },
+  {
+    "directory": "/mnt/c/Users/snave/Music/ARTEX/agent",
+    "command": "clang -O1 -g -fsanitize=address,undefined  -c \"/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_harness.c\" -o \"/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_harness.o\"",
+    "file": "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_harness.c",
+    "output": "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/fuzz_harness.o"
+  },
+  {
+    "directory": "/mnt/c/Users/snave/Music/ARTEX/agent",
+    "command": "clang -O1 -g -fsanitize=address,undefined  -c \"/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/asan/fuzz_.c\" -o \"/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/asan/fuzz_.o\"",
+    "file": "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/asan/fuzz_.c",
+    "output": "/mnt/c/Users/snave/Music/ARTEX/agent/fuzz_workspace/asan/fuzz_.o"
+  }
+]

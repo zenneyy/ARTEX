@@ -1,0 +1,89 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+var (
+	bwrapOnce sync.Once
+	bwrapOK   bool
+	bwrapPath string
+)
+
+// ProbeBwrap tests at runtime whether bubblewrap (`bwrap`) is installed AND allowed by
+// the current kernel/AppArmor/seccomp policy to create unprivileged user+PID namespaces.
+// Never claims namespace isolation if EPERM or missing binary occurs.
+func ProbeBwrap() bool {
+	bwrapOnce.Do(func() {
+		p, err := exec.LookPath("bwrap")
+		if err != nil {
+			bwrapOK = false
+			return
+		}
+		bwrapPath = p
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, p,
+			"--ro-bind", "/", "/",
+			"--dev", "/dev",
+			"--proc", "/proc",
+			"--unshare-pid",
+			"--die-with-parent",
+			"--",
+			"true",
+		)
+		if err := cmd.Run(); err == nil {
+			bwrapOK = true
+		}
+	})
+	return bwrapOK
+}
+
+// WrapCommandWithBwrap wraps prog + args inside a read-only-root, PID/IPC-isolated bwrap jail
+// granting writable bind access ONLY to workDir (+ /tmp) while masking any control-plane secret dir.
+func WrapCommandWithBwrap(workDir string, prog string, args []string) (string, []string, bool) {
+	if os.Getenv("ARTEX_DISABLE_BWRAP") == "1" || !ProbeBwrap() || strings.TrimSpace(workDir) == "" {
+		return prog, args, false
+	}
+	absWork, err := filepath.Abs(workDir)
+	if err != nil {
+		return prog, args, false
+	}
+
+	bArgs := []string{
+		"--ro-bind", "/", "/",
+		"--dev", "/dev",
+		"--proc", "/proc",
+		"--bind", "/tmp", "/tmp",
+		"--bind", absWork, absWork,
+	}
+
+	// Mask secret directory inside sandbox if it exists on the host filesystem.
+	secDir := strings.TrimSpace(os.Getenv("ARTEX_SECRET_DIR"))
+	if secDir == "" {
+		secDir = "/var/lib/artex-secrets"
+	}
+	if fi, serr := os.Stat(secDir); serr == nil && fi.IsDir() {
+		bArgs = append(bArgs, "--tmpfs", secDir)
+	}
+
+	bArgs = append(bArgs,
+		"--chdir", absWork,
+		"--unshare-pid",
+		"--unshare-ipc",
+		"--new-session",
+		"--die-with-parent",
+		"--",
+		prog,
+	)
+	bArgs = append(bArgs, args...)
+	return bwrapPath, bArgs, true
+}

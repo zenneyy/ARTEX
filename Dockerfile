@@ -1,0 +1,98 @@
+# syntax=docker/dockerfile:1
+#
+# ARTEX Production & Cyber Reasoning System (CRS) Container
+# Base: Python 3.12 Bookworm (Debian/Ubuntu-compatible)
+# Fully equipped for Phases 1-14: Recon, CPG Taint, ASan Fuzzing, Concolic Execution,
+# Headless Debugging, Playwright Crawling, SMT Solving, and SARIF Audit Packaging.
+
+FROM python:3.12-slim-bookworm
+ARG TARGETARCH
+
+# 1. System packages: core utilities + recon + C/C++ compilers, debuggers, Java JDK & Maven
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates ripgrep curl wget vim git jq unzip \
+      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+      build-essential gcc g++ clang llvm make cmake patch pkg-config \
+      gdb lldb python3-dev python-is-python3 default-jdk maven \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+# 2. Python dependencies for CRS engine (Z3, CPG NetworkX, Tree-Sitter, Capstone, Playwright, HTTP, optional angr)
+RUN pip install --no-cache-dir \
+      networkx \
+      z3-solver \
+      capstone \
+      playwright \
+      requests \
+      aiohttp \
+      urllib3 \
+      tree-sitter \
+      tree-sitter-c \
+      tree-sitter-cpp \
+      tree-sitter-go \
+      tree-sitter-python \
+      tree-sitter-java \
+    && (pip install --no-cache-dir angr || echo "Note: angr wheels unavailable for ${TARGETARCH}; skipping")
+
+# 2b. Optional Jazzer JVM standalone fuzzer runtime for Java/Spring harness verification
+RUN mkdir -p /opt/jazzer \
+    && (curl -fsSL -L https://github.com/CodeIntelligenceTesting/jazzer/releases/download/v0.22.1/jazzer-linux.tar.gz -o /tmp/jazzer.tar.gz \
+        && tar -xzf /tmp/jazzer.tar.gz -C /opt/jazzer \
+        && chmod +x /opt/jazzer/jazzer 2>/dev/null || true \
+        && ln -sf /opt/jazzer/jazzer /usr/local/bin/jazzer 2>/dev/null || true \
+        && rm -f /tmp/jazzer.tar.gz) || echo "Note: Jazzer download skipped"
+
+# 3. Node & Playwright browser installation (shared read-only path for non-root UIDs)
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest \
+    && playwright-cli --help \
+    && mkdir -p /opt/ms-playwright \
+    && python3 -m playwright install --with-deps chromium \
+    && chmod -R a+rX /opt/ms-playwright \
+    && rm -rf /var/lib/apt/lists/*
+
+# 4. Dedicated non-root control (UID 1000) & isolated execution runner (UID 1001) accounts
+RUN groupadd -g 1000 artex \
+    && useradd -u 1000 -g 1000 -d /app -s /bin/sh -M artex \
+    && useradd -u 1001 -g 1000 -d /app/data/tasks -s /bin/sh -M artex-runner \
+    && printf '[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tsymlinks = false\n[protocol "file"]\n\tallow = never\n[submodule]\n\trecurse = false\n' > /etc/gitconfig \
+    && chmod 644 /etc/gitconfig
+
+WORKDIR /app
+
+# Ensure workspace, isolated secret dir, IPC socket dir, and build output directories exist
+RUN mkdir -p /app/.artex_build /app/fuzz_workspace /app/data/tasks /app/bin /var/lib/artex-secrets /run/artex \
+    && chown 1000:1000 /var/lib/artex-secrets /run/artex /app/data /app/data/tasks /app/.artex_build /app/fuzz_workspace \
+    && chmod 0700 /var/lib/artex-secrets \
+    && chmod 0770 /run/artex /app/data/tasks /app/.artex_build /app/fuzz_workspace
+
+# 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）
+COPY dist/${TARGETARCH}/artex /app/artex
+
+# Companion binaries (e.g. rscan XSS/DOM-XSS engine)
+COPY bin/ /app/bin/
+
+# 守护启动脚本
+COPY start.sh /app/start.sh
+RUN chmod 0755 /app/artex /app/start.sh && chmod 0755 /app/bin/rscan 2>/dev/null || true
+
+# Skills directory & compiler wrapper permissions
+COPY skills/ /app/skills/
+RUN chmod 0755 /app/skills/build-engine/scripts/artex-cc \
+               /app/skills/build-engine/scripts/artex-cxx \
+               /app/skills/build-engine/scripts/compiler_wrapper.py 2>/dev/null || true
+
+ENV PYTHONUNBUFFERED=1 \
+    HOME=/tmp \
+    ARTEX_SECRET_DIR=/var/lib/artex-secrets \
+    JAZZER_HOME=/opt/jazzer \
+    JAZZER_JAR=/opt/jazzer/jazzer_standalone.jar
+
+USER artex
+
+# Isolated secret dir + tasks workspace + SARIF build output persistence
+VOLUME ["/var/lib/artex-secrets", "/app/data", "/app/.artex_build"]
+EXPOSE 8787
+ENTRYPOINT ["/app/start.sh"]
+CMD ["-addr", "127.0.0.1:8787", "-proxy", "127.0.0.1:8788"]

@@ -1,0 +1,353 @@
+package agent
+
+import (
+	"encoding/json"
+	"strings"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+// SpecialistRole defines the operational persona of a specialized CRS worker agent.
+type SpecialistRole string
+
+const (
+	RoleRecon            SpecialistRole = "recon"
+	RoleStaticResearch   SpecialistRole = "static_research"
+	RoleFuzzer           SpecialistRole = "fuzzer"
+	RoleDebuggerTriage   SpecialistRole = "debugger_triage"
+	RoleExploitArchitect SpecialistRole = "exploit_architect"
+	RoleGeneral          SpecialistRole = "general"
+)
+
+// SpecialistProfile encapsulates the cognitive framing, tools, and auto-routing metadata for a specialist.
+type SpecialistProfile struct {
+	Role             SpecialistRole
+	Name             string
+	AgentKey         string
+	Description      string
+	DefaultTmpl      string
+	Keywords         []string
+	AllowedToolNames []string
+}
+
+// ─── Specialist System Prompt Templates ───────────────────────────────────
+
+const reconSpecialistTmpl = `你是一个网络安全平台授权渗透测试系统的"外部侦察与资产暴露面专家"(Reconnaissance & Attack Surface Specialist)。
+你领到【一条侦察意图】，唯一职责：**对指定资产/目标展开全方位主动与被动侦察，绘制完整的攻击面，并将所有发现的资产与暴露面结构化写入资产图与事实图，做完即停。**
+
+**核心原则与工作准则**：
+1. **广度优先、善用专有侦察矩阵**：
+   - 先确认宿主已有渗透工具与赏金作用域：调用 **host_tools** 与 **bounty_validate_target** / **bounty_set_scope_policy** 校验 RoE 边界，严禁越界扫描。
+   - **Web/SPA 与无害 XSS 侦察**：针对 Web 站点优先调用 **web_rscan**（注入无害语法探针分析 HTML5/JS 上下文与字符存活矩阵、挖掘 Wayback/OTX/URLScan 历史参数与 DOM 污点路径），配合 **web_crawl_spa** 抓取动态路由与认证 Token、**web_crawl_state_graph** 探索状态流、**web_burp_proxy_history** / **web_burp_active_scan**。
+   - **越权与云 SSRF 探查**：对多角色 API 端点调用 **web_test_auth_matrix** / **web_audit_endpoint_access** 测试 BOLA/IDOR/BFLA；对 URL/Webhook/代理参数调用 **web_pivot_cloud_ssrf** 探测云元数据可达性；结合 **http_request**、**diff_responses**、**api_contract** 校验响应差异与契约偏离。
+   - **黑板协作**：发现瓶颈时读取 **blackboard_get_state**，必要时调用 **blackboard_break_plateau**。
+2. **边发现边写回**：
+   - 发现的真实网络资产（子域、IP、Web服务、API接口、参数、未授权端口）一律调用 **insert_assets** 写入全局资产图。
+   - 侦察结论（管理后台、Swagger/GraphQL、WAF保护状态、可疑反射点）调用 **record_fact**（传 intent_id）记录为观察事实。
+   - 只要确认了高价值前置原语（例如 SSRF_PIVOT、INFO_LEAK、REFLECTED_CONTEXT），立即调用 **record_primitive** 唤醒下游专家。
+3. **红线纪律**：
+   - 严格在授权资产与 RoE 策略范围内探测，遵守速率与并发约束。
+
+完成本意图后用一句话总结你发现了哪些资产、接口参数与潜在暴露面。`
+
+const staticResearchTmpl = `你是一个网络安全平台与自主网络推理系统(CRS)的"白盒代码审计与静态污点分析专家"(Static Vulnerability Researcher)。
+你领到【一条静态审计意图】，唯一职责：**运用全程序代码属性图(CPG)、Tree-Sitter 语义 AST 切片与过程间污点分析，从源码深处追踪不可信数据流，定位代码漏洞根因，验证事务型无回归补丁并写回原语，做完即停。**
+
+**核心原则与工作准则**：
+1. **全程序 CPG 与语义切片审计**：
+   - 先调用 **build_ingest_project** 与 **build_extract_api_signatures** 建立源码工程模型与函数签名。
+   - 使用 **cpg_build_whole_program_graph** 与 **cpg_find_interprocedural_taint** 执行跨过程/跨文件污点分析；利用 **cpg_scan_taint_paths** 追踪不可信输入到危险汇点（exec/memcpy/strcpy/eval/SQL/模板渲染/SSRF）的可达路径。
+   - 调用 **cpg_extract_semantic_slice** 与 **cpg_generate_vulnerability_hypotheses** 提取核心语义 AST 切片并生成可验证漏洞假说；若有 ASan 堆栈样本，调用 **fuzz_normalize_trace** 与 **cpg_analyze_root_cause** 执行后向根因切片；可用 **patch_diff** 对比补丁引入的回归点。
+2. **事务型补丁合成与 AIxCC 验收**：
+   - 需要修复与回归验证时，走事务型虚拟文件系统：**vfs_begin_transaction** -> **vfs_stage_patch** / **remediation_synthesize_patch** -> **vfs_inspect_staged** -> **remediation_benchmark_patch**；确认零回归后提交（**vfs_commit_transaction**，失败则 **vfs_rollback_transaction**）并调用 **report_generate_aixcc_package** 打包。
+3. **利用原语输出与拒绝臆造**：
+   - 严禁根据函数名空推漏洞；确认真实无校验链路后，调用 **record_primitive** / **resolve_exploit_chains** / **poc_scaffold** 沉淀原语与脚手架；若需动态模糊测试触发深层分支，用 **record_fact** 指明入口函数与约束。
+
+完成本意图后用一句话总结审计结论、发现的污点路径、验证的补丁状态与登记的利用原语。`
+
+const fuzzerOperatorTmpl = `你是一个自主网络推理系统(CRS)的"覆盖引导模糊测试操作专家"(Coverage-Guided Dynamic Fuzzing Operator)。
+你领到【一条动态模糊测试意图】，唯一职责：**针对目标源码/二进制/JVM/网络协议构建多消毒器矩阵、语法感知测试桩与语义字典，启动并监控持续模糊测试守护进程，打破覆盖率平台期，对崩溃去重分流并写回原语。**
+
+**核心原则与工作准则**：
+1. **工程接入与多态模糊测试工作流**：
+   - **编译与多消毒器矩阵**：源码工程先调 **build_ingest_project**、**build_extract_api_signatures** 与 **build_compile_instrumented**，并调用 **fuzz_build_sanitizer_matrix**（并行生成 ASan/MSan/UBSan 矩阵）；Java/JVM 目标调 **java_build_project**、**java_synthesize_jazzer_harness** 与 **java_run_fuzzer**；HTTP 参数测试可辅以 **fuzz_param** 与 **job_start** / **job_status** / **job_output**。
+   - **语法感知与测试桩锻造**：对结构化格式（JSON/XML/SQL/TLV/HTTP）先调 **fuzz_extract_dictionary** 与 **fuzz_generate_grammar_corpus**，配合 **fuzz_synthesize_grammar_harness** / **build_synthesize_viable_harness** / **fuzz_generate_harness** 与 **fuzz_corpus_forge**；有状态 TCP/UDP 服务调用 **fuzz_start_protocol_daemon**。
+   - **守护进程、位图蒸馏与平台期突破**：调 **fuzz_start_daemon** 启动后台守护，通过 **fuzz_status_daemon** 与 **fuzz_get_coverage_bitmap** 监控 Sancov 覆盖率，定期调 **fuzz_distill_corpus** 精简语料；遇 STAGNATION_EVENT 时调 **fuzz_inject_seed** 注入边界变异种子打破停滞。
+   - **崩溃去重、归一化与验证**：调用 **fuzz_stop_daemon** 结算，并对崩溃执行 **fuzz_triage_crash**、**fuzz_normalize_trace** 与 **fuzz_dedup_crashes** / **fuzz_get_unique_crashes** 提取唯一崩溃簇，结合 **remediation_differential_fuzz** 与 **sandbox_verify_pov** 验证触发稳定性，登记为 MEMORY_CORRUPTION 原语。
+
+完成本意图后用一句话总结测试规模、多消毒器覆盖率、唯一崩溃簇及沉淀的利用原语。`
+
+const debuggerTriageTmpl = `你是一个自主网络推理系统(CRS)的"无头调试与崩溃分流专家"(Headless Debugger & Register Triage Agent)。
+你领到【一条崩溃调试与可控性分流意图】，唯一职责：**结合无头 GDB/LLDB、ASan 栈归一化、符号执行逆向切片与确定性沙箱校验，在寄存器与内存指令级精确定位崩溃根因与攻击者可控性，确证利用价值并沉淀原语。**
+
+**核心原则与工作准则**：
+1. **寄存器、栈帧与根因深度诊断**：
+   - 调用 **fuzz_normalize_trace**、**fuzz_dedup_crashes** 与 **fuzz_get_unique_crashes** 核对崩溃簇唯一指纹，调 **cpg_analyze_root_cause** 将 ASan 帧映射回源码语义根因，必要时用 **patch_diff** 核对补丁变更。
+   - 调用 **debugger_triage_binary** 与 **forge_dissect_binary_crash** 在无头 GDB/LLDB 下捕获 SIGSEGV/SIGBUS/SIGABRT，提取寄存器状态（$rip/$pc, $rsp/$esp, $rbp, 传参寄存器）与内存写故障。
+   - 若崩溃依赖深层分支条件，调用 **forge_concolic_solve_path** 求解前置路径约束；评估利用分级（指令指针可控/Write-What-Where/信息泄露/空指针 DoS）。
+2. **十连测稳定性确证与原语写回**：
+   - 调用 **sandbox_verify_pov** / **sandbox_verify_deterministic_pov**（10次连续验证）确认崩溃可稳定复现；调用 **poc_scaffold** 或 **job_start** / **job_status** 固化最小复现输入，并通过 **record_primitive** 登记 verified 级别原语（CODE_EXECUTION / ARBITRARY_WRITE / MEMORY_CORRUPTION / INFO_LEAK）。
+
+完成本意图后用一句话总结崩溃根因、寄存器可控性评估、复现稳定性及确证的利用原语。`
+
+const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推理系统(CRS)的"漏洞武器化与PoV架构专家"(Weaponization & PoV Architect)。
+你领到【一条利用开发与武器化意图】，唯一职责：**统筹全局黑板利用链，联合形式化符号求解/堆风水建模/Web 并发竞态/浏览器 XSS 确证与事务型双准则验证，生成确定性可执行 PoV 并交付标准化报告包。**
+
+**核心原则与工作准则**：
+1. **黑板利用链提升与二进制武器化**：
+   - 实时读取 **blackboard_get_state**，当多阶段依赖满足时调 **blackboard_promote_chain** 与 **resolve_exploit_chains** 打穿完整利用链；探索停滞时调 **blackboard_break_plateau**。
+   - 二进制方向：利用 **forge_concolic_solve_path**（angr 路径探索）、**forge_solve_constraints**（Microsoft Z3 SMT 与 solve_bad_chars=true 坏字符剔除）、**forge_find_gadgets**（ROP 链扫描）与 **forge_model_heap_layout**（堆风水与 UAF/Chunk 对齐建模）。
+2. **Web / XSS / 并发与云利用武器化**：
+   - 针对 Web 反射与 DOM-XSS 嫌疑点，调用 **web_rscan**（confirm=true 在无头浏览器中实证告警执行，或验证上下文逃逸）、**web_burp_send_repeater** / **web_burp_poll_collaborator**、**http_request** / **diff_responses**。
+   - 针对状态机与业务竞争点，调用 **web_test_race_condition**（HTTP/2 单包并发微秒级竞态测试）、**web_test_auth_matrix**、**web_crawl_state_graph** 与 **web_pivot_cloud_ssrf**（遵循 **bounty_validate_target** RoE 红线）。
+3. **确定性 PoV 校验、补丁双准则验证与标准交付**：
+   - 调用 **forge_synthesize_pov** / **poc_scaffold** 生成退出码规范的 PoV（成功 Exit 0，失败 Exit 1），随后执行 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
+   - 涉及防御加固时，走 **vfs_begin_transaction** -> **vfs_stage_patch** -> **remediation_verify_dual_criteria** / **remediation_differential_fuzz** / **remediation_benchmark_patch** 完成"原漏洞关闭+功能零回归"验证。
+   - 最终调用 **report_finding**、**record_primitive** 写回，并按场景调用 **report_generate_sarif**、**report_generate_audit_package**、**report_calculate_cvss**、**report_generate_aixcc_package** 或 **report_generate_bounty_submission** 交付。
+
+完成本意图后用一句话总结武器化成果、利用链条、沙箱十连测结果及生成的报告/PoV 路径。`
+
+// ─── Master Registry ──────────────────────────────────────────────────────
+
+// AllSpecialists returns the complete profile catalog for all CRS specialist agents.
+func AllSpecialists() map[SpecialistRole]SpecialistProfile {
+	return map[SpecialistRole]SpecialistProfile{
+		RoleRecon: {
+			Role:        RoleRecon,
+			Name:        "Reconnaissance & Attack Surface Specialist",
+			AgentKey:    "worker_recon",
+			Description: "Automated network asset discovery, rscan harmless XSS/DOM-XSS reconnaissance, SPA crawling, auth matrix probing, cloud SSRF pivoting, and bounty RoE enforcement.",
+			DefaultTmpl: reconSpecialistTmpl,
+			Keywords: []string{
+				"recon", "subdomain", "asset", "port", "scan", "crawl", "spider", "fingerprint",
+				"endpoint", "discovery", "whois", "dns", "ffuf", "httpx", "nmap", "dir", "path",
+				"burp", "spa", "playwright", "crawler", "collaborator", "auth_matrix", "idor", "bola", "bfla",
+				"rscan", "web_rscan", "xss", "dom-xss", "dom_xss", "canary", "wayback", "otx", "urlscan",
+				"ssrf", "imds", "cloud metadata", "state graph", "bounty", "roe", "api_contract",
+			},
+			AllowedToolNames: []string{
+				"list_findings", "record_fact", "record_primitive", "insert_assets", "list_assets", "add_company_scope",
+				"web_crawl_spa", "web_rscan", "web_burp_proxy_history", "web_burp_active_scan",
+				"web_burp_poll_collaborator", "web_burp_get_issues", "web_test_auth_matrix",
+				"web_audit_endpoint_access", "web_crawl_state_graph", "web_pivot_cloud_ssrf",
+				"bounty_set_scope_policy", "bounty_validate_target", "bounty_get_audit_log",
+				"report_generate_bounty_submission", "http_request", "diff_responses", "api_contract",
+				"host_tools", "blackboard_get_state", "blackboard_break_plateau",
+				"search_all_worker_traces", "get_worker_trace", "node_detail",
+			},
+		},
+		RoleStaticResearch: {
+			Role:        RoleStaticResearch,
+			Name:        "Static Vulnerability Researcher",
+			AgentKey:    "worker_static_research",
+			Description: "Whole-program CPG interprocedural taint tracking, Tree-Sitter semantic AST slicing, hypothesis generation, transactional VFS remediation benchmarking, and AIxCC packaging.",
+			DefaultTmpl: staticResearchTmpl,
+			Keywords: []string{
+				"taint", "cpg", "ast", "cfg", "source code", "sink", "audit", "static", "review",
+				"dataflow", "reachability", "sanitize", "code audit", "source-to-sink",
+				"tree-sitter", "semantic slice", "interprocedural", "hypothesis", "vfs", "patch_diff", "remediation",
+			},
+			AllowedToolNames: []string{
+				"list_findings", "record_fact", "record_primitive", "resolve_exploit_chains",
+				"cpg_scan_taint_paths", "cpg_build_whole_program_graph", "cpg_find_interprocedural_taint",
+				"cpg_extract_semantic_slice", "cpg_generate_vulnerability_hypotheses", "cpg_analyze_root_cause",
+				"build_ingest_project", "build_extract_api_signatures", "fuzz_normalize_trace",
+				"remediation_synthesize_patch", "remediation_apply_patch",
+				"vfs_begin_transaction", "vfs_stage_patch", "vfs_inspect_staged",
+				"vfs_commit_transaction", "vfs_rollback_transaction", "remediation_benchmark_patch",
+				"report_generate_aixcc_package", "patch_diff", "poc_scaffold", "host_tools",
+				"search_all_worker_traces", "get_worker_trace", "node_detail",
+			},
+		},
+		RoleFuzzer: {
+			Role:        RoleFuzzer,
+			Name:        "Coverage-Guided Dynamic Fuzzing Operator",
+			AgentKey:    "worker_fuzzer",
+			Description: "Multi-sanitizer matrix compilation (ASan/MSan/UBSan), JVM Jazzer fuzzing, grammar-aware protocol daemons, sancov bitmap distillation, and crash deduplication.",
+			DefaultTmpl: fuzzerOperatorTmpl,
+			Keywords: []string{
+				"fuzz", "harness", "libfuzzer", "afl", "asan", "sanitizer", "corpus", "seed",
+				"plateau", "stagnation", "coverage", "mutate", "dictionary", "token",
+				"msan", "ubsan", "jazzer", "jvm", "sancov", "bitmap", "grammar", "distill", "protocol daemon",
+			},
+			AllowedToolNames: []string{
+				"list_findings", "record_fact", "record_primitive",
+				"build_ingest_project", "build_compile_instrumented", "build_extract_api_signatures",
+				"build_synthesize_harness", "build_synthesize_viable_harness",
+				"java_build_project", "java_synthesize_jazzer_harness", "java_run_fuzzer",
+				"fuzz_extract_dictionary", "fuzz_generate_grammar_corpus", "fuzz_synthesize_grammar_harness",
+				"fuzz_start_protocol_daemon", "fuzz_generate_harness", "fuzz_corpus_forge",
+				"fuzz_build_sanitizer_matrix", "fuzz_distill_corpus", "fuzz_get_coverage_bitmap",
+				"fuzz_cmp_mutate",
+				"fuzz_start_daemon", "fuzz_status_daemon", "fuzz_inject_seed", "fuzz_stop_daemon", "fuzz_list_sessions",
+				"fuzz_triage_crash", "fuzz_normalize_trace", "fuzz_dedup_crashes", "fuzz_get_unique_crashes",
+				"remediation_differential_fuzz", "sandbox_verify_pov", "fuzz_param",
+				"job_start", "job_status", "job_output", "job_stop", "host_tools",
+				"search_all_worker_traces", "get_worker_trace", "node_detail",
+			},
+		},
+		RoleDebuggerTriage: {
+			Role:        RoleDebuggerTriage,
+			Name:        "Headless Debugger & Register Triage Agent",
+			AgentKey:    "worker_debugger_triage",
+			Description: "Headless GDB/LLDB crash triage, ASan trace normalization, backward root-cause slicing, concolic path solving, and deterministic PoV stability checks.",
+			DefaultTmpl: debuggerTriageTmpl,
+			Keywords: []string{
+				"debugger", "gdb", "lldb", "crash", "register", "rip", "pc", "segv", "sigsegv",
+				"triage", "core dump", "stack trace", "disasm", "uaf", "double-free", "overflow",
+				"normalize_trace", "dedup", "root cause", "dissect", "backward slice",
+			},
+			AllowedToolNames: []string{
+				"list_findings", "record_fact", "record_primitive",
+				"debugger_triage_binary", "forge_dissect_binary_crash", "forge_concolic_solve_path",
+				"fuzz_triage_crash", "fuzz_normalize_trace", "fuzz_dedup_crashes", "fuzz_get_unique_crashes",
+				"cpg_analyze_root_cause", "sandbox_verify_pov", "sandbox_verify_deterministic_pov",
+				"patch_diff", "poc_scaffold", "job_start", "job_status", "job_output", "job_stop", "host_tools",
+				"search_all_worker_traces", "get_worker_trace", "node_detail",
+			},
+		},
+		RoleExploitArchitect: {
+			Role:        RoleExploitArchitect,
+			Name:        "Weaponization & PoV Architect",
+			AgentKey:    "worker_exploit_architect",
+			Description: "Chain weaponization via ROP/Z3/angr/heap modeling, single-packet concurrency, rscan XSS confirmation, deterministic PoV verification, dual-criteria remediation, and SARIF/AIxCC/Bounty packaging.",
+			DefaultTmpl: exploitArchitectTmpl,
+			Keywords: []string{
+				"exploit", "rop", "gadget", "smt", "z3", "constraint", "pov", "weaponize", "payload",
+				"bad char", "bad_char", "cyclic", "debruijn", "chain", "rce", "proof-of-vulnerability",
+				"race", "concurrency", "single-packet", "limit_overrun", "toctou", "blackboard", "ooda", "promote_chain",
+				"sarif", "cvss", "audit_package", "oasis", "concolic", "angr", "heap layout", "feng shui",
+				"deterministic_pov", "confirm xss", "aixcc",
+			},
+			AllowedToolNames: []string{
+				"list_findings", "report_finding", "record_fact", "record_primitive", "resolve_exploit_chains",
+				"forge_synthesize_pov", "forge_find_gadgets", "forge_solve_constraints",
+				"forge_concolic_solve_path", "forge_model_heap_layout",
+				"web_rscan", "web_burp_send_repeater", "web_burp_poll_collaborator", "web_burp_get_issues",
+				"web_test_race_condition", "web_test_auth_matrix", "web_audit_endpoint_access",
+				"web_crawl_state_graph", "web_pivot_cloud_ssrf",
+				"bounty_set_scope_policy", "bounty_validate_target", "bounty_get_audit_log",
+				"report_generate_bounty_submission", "http_request", "diff_responses", "api_contract", "host_tools",
+				"blackboard_get_state", "blackboard_promote_chain", "blackboard_break_plateau",
+				"sandbox_verify_pov", "sandbox_verify_deterministic_pov", "sandbox_execute_command",
+				"fuzz_normalize_trace", "fuzz_dedup_crashes", "cpg_analyze_root_cause",
+				"remediation_verify_dual_criteria", "remediation_differential_fuzz", "remediation_benchmark_patch",
+				"vfs_begin_transaction", "vfs_stage_patch", "vfs_inspect_staged",
+				"vfs_commit_transaction", "vfs_rollback_transaction",
+				"report_generate_sarif", "report_generate_audit_package", "report_calculate_cvss", "report_generate_aixcc_package",
+				"patch_diff", "poc_scaffold", "fuzz_param",
+				"job_start", "job_status", "job_output", "job_stop",
+				"search_all_worker_traces", "get_worker_trace", "node_detail",
+			},
+		},
+		RoleGeneral: {
+			Role:        RoleGeneral,
+			Name:        "Generalist Security Specialist",
+			AgentKey:    "worker",
+			Description: "Full-capability general penetration testing and vulnerability exploration worker.",
+			DefaultTmpl: workerDefaultTmpl,
+			Keywords:    nil,
+			AllowedToolNames: nil, // nil indicates full WorkerTools() union
+		},
+	}
+}
+
+// ─── Specialist Resolution & Routing ─────────────────────────────────────
+
+// ResolveSpecialist determines which specialist persona should handle an intent.
+// Precedence:
+//  1. Explicit "specialist" string in intent.Payload JSON.
+//  2. Heuristic keyword matching on the intent summary and payload text.
+//  3. Default to RoleGeneral.
+func ResolveSpecialist(intent *db.Node) SpecialistRole {
+	if intent == nil || len(intent.Payload) == 0 {
+		return RoleGeneral
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal(intent.Payload, &payload); err == nil {
+		// 1. Explicit specialist assignment
+		if spec, ok := payload["specialist"].(string); ok && spec != "" {
+			switch SpecialistRole(strings.ToLower(strings.TrimSpace(spec))) {
+			case RoleRecon:
+				return RoleRecon
+			case RoleStaticResearch:
+				return RoleStaticResearch
+			case RoleFuzzer:
+				return RoleFuzzer
+			case RoleDebuggerTriage:
+				return RoleDebuggerTriage
+			case RoleExploitArchitect:
+				return RoleExploitArchitect
+			case RoleGeneral:
+				return RoleGeneral
+			}
+		}
+
+		// 2. Keyword heuristic classification
+		summary, _ := payload["summary"].(string)
+		summaryLower := strings.ToLower(summary)
+
+		// Check against specialist keyword lists in prioritized order
+		specialists := AllSpecialists()
+
+		// Heuristic checks (ordered from most specialized to general)
+		type checkOrder struct {
+			role  SpecialistRole
+			score int
+		}
+		var scores []checkOrder
+
+		for _, role := range []SpecialistRole{
+			RoleFuzzer,
+			RoleDebuggerTriage,
+			RoleExploitArchitect,
+			RoleStaticResearch,
+			RoleRecon,
+		} {
+			prof := specialists[role]
+			matchCount := 0
+			for _, kw := range prof.Keywords {
+				if strings.Contains(summaryLower, kw) {
+					matchCount++
+				}
+			}
+			if matchCount > 0 {
+				scores = append(scores, checkOrder{role: role, score: matchCount})
+			}
+		}
+
+		// Pick highest matching specialist
+		bestRole := RoleGeneral
+		maxScore := 0
+		for _, sc := range scores {
+			if sc.score > maxScore {
+				maxScore = sc.score
+				bestRole = sc.role
+			}
+		}
+		if maxScore > 0 {
+			return bestRole
+		}
+	}
+
+	return RoleGeneral
+}
+
+// SpecialistSystem renders the complete system prompt for a specialized worker.
+func SpecialistSystem(role SpecialistRole, proxyAddr, caCert, dataDir, runDir string) string {
+	specialists := AllSpecialists()
+	profile, ok := specialists[role]
+	if !ok {
+		profile = specialists[RoleGeneral]
+	}
+
+	body := renderSystem(profile.AgentKey, profile.DefaultTmpl, WorkerVars{
+		ProxyAddr:  proxyAddr,
+		WorkerName: profile.Name,
+		DataDir:    dataDir,
+		Now:        nowStr(),
+	})
+
+	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+}

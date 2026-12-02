@@ -1,0 +1,12 @@
+--- a//tmp/TestRemediationApplyPatchTool_ApplyAndRollback2219998332/001/simple.c
++++ b//tmp/TestRemediationApplyPatchTool_ApplyAndRollback2219998332/001/simple.c
+@@ -1,5 +1,8 @@
+ 
+ #include <stdlib.h>
+ void cleanup(void *p) {
+-    free(p);
++    if (p != NULL) {
++        free(p);
++        p = NULL;
++    }
+ }

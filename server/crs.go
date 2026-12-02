@@ -1,0 +1,295 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+
+	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/guard"
+)
+
+func taskBountySettingKey(taskID int64) string {
+	return fmt.Sprintf("task_bounty_policy:%d", taskID)
+}
+
+func taskPlaywrightSettingKey(taskID int64) string {
+	return fmt.Sprintf("task_playwright_profile:%d", taskID)
+}
+
+// wireCRSPersistence hooks agent-level CRS callbacks into PostgreSQL settings and
+// hydrates any previously saved policies/profiles for active tasks.
+func (s *Server) wireCRSPersistence() {
+	agent.OnBountyPolicyCommitted = func(taskID int64, policy guard.BountyScopePolicy) {
+		if s == nil || s.m == nil || taskID <= 0 {
+			return
+		}
+		if s.m.pg != nil {
+			if raw, err := json.Marshal(policy); err == nil {
+				_ = s.m.pg.SetSetting(taskBountySettingKey(taskID), string(raw))
+			}
+		}
+		s.applyTaskScopeEngine(taskID, policy)
+	}
+}
+
+// applyTaskScopeEngine compiles a BountyScopePolicy into a deterministic ScopeEngine
+// and hot-swaps it onto the live task Guard so Planner/Worker/MainAgent enforce RoE immediately.
+func (s *Server) applyTaskScopeEngine(taskID int64, policy guard.BountyScopePolicy) {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return
+	}
+	t, _ := s.m.Task(strconv.FormatInt(taskID, 10))
+	if t == nil || t.Guard == nil {
+		return
+	}
+	se, err := guard.NewScopeEngineFromBountyPolicy(policy)
+	if err != nil {
+		return
+	}
+	t.Guard.SetScopeEngine(se)
+}
+
+// hydrateTaskCRSSettings restores saved per-task BountyScopePolicy and Playwright
+// auth storageState bindings from PostgreSQL settings into the live task runtime.
+func (s *Server) hydrateTaskCRSSettings(taskID int64) {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return
+	}
+	if raw, ok, err := s.m.pg.GetSetting(taskBountySettingKey(taskID)); err == nil && ok && strings.TrimSpace(raw) != "" {
+		var policy guard.BountyScopePolicy
+		if json.Unmarshal([]byte(raw), &policy) == nil {
+			_, _ = agent.SetTaskBountyPolicy(taskID, policy)
+			s.applyTaskScopeEngine(taskID, policy)
+		}
+	}
+	if prof := s.m.TaskPlaywrightProfile(taskID); prof != "" {
+		if statePath, ok := s.pwStatePath(prof); ok {
+			if _, statErr := os.Stat(statePath); statErr == nil {
+				agent.SetTaskPlaywrightProfile(taskID, statePath)
+			}
+		}
+	}
+}
+
+func (s *Server) resolveTaskNumericID(w http.ResponseWriter, r *http.Request) (*Task, int64, bool) {
+	idStr := strings.TrimSpace(r.PathValue("id"))
+	t, _ := s.m.Task(idStr)
+	if t == nil {
+		writeErr(w, 404, "task not found")
+		return nil, 0, false
+	}
+	tid, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || tid <= 0 {
+		writeErr(w, 400, "invalid task id")
+		return nil, 0, false
+	}
+	return t, tid, true
+}
+
+// GET /api/tasks/{id}/crs returns the unified live + PostgreSQL CRS state for a task.
+func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
+	t, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	s.hydrateTaskCRSSettings(taskID)
+
+	rt := agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore())
+	pg := rt.PG
+	primitives := pg.List()
+
+	tb := agent.GetTaskBlackboard(taskID)
+	snap := tb.ComputeSnapshot(pg)
+
+	openIntents, _ := t.Store.CountOpenIntents()
+	runningCount := 0
+	if allIntents, err := t.Store.ListByKind("intent", 200); err == nil {
+		for _, n := range allIntents {
+			if n.State == "running" {
+				runningCount++
+			}
+		}
+	}
+	ooda := agent.NewOODALoopEngine().Evaluate(snap, openIntents, runningCount)
+
+	var fuzzSessions []agent.FuzzTelemetry
+	if rt.FuzzMgr != nil {
+		fuzzSessions = rt.FuzzMgr.ListSessions()
+	}
+	if fuzzSessions == nil {
+		fuzzSessions = []agent.FuzzTelemetry{}
+	}
+
+	activeSandboxes := 0
+	if rt.SandboxMgr != nil {
+		activeSandboxes = rt.SandboxMgr.ActiveCount()
+	}
+
+	bountyPolicy, bountyAudit := agent.GetTaskBountySnapshot(taskID)
+	pwProfile := s.m.TaskPlaywrightProfile(taskID)
+
+	writeJSON(w, 200, map[string]any{
+		"task_id":           taskID,
+		"primitives":        primitives,
+		"blackboard":        snap,
+		"ooda":              ooda,
+		"fuzz_sessions":     fuzzSessions,
+		"active_sandboxes":  activeSandboxes,
+		"bounty_policy":     bountyPolicy,
+		"bounty_audit":      bountyAudit,
+		"playwright_profile": pwProfile,
+	})
+}
+
+// POST /api/tasks/{id}/crs/blackboard/breakthrough dispatches an OODA plateau pivot intent.
+func (s *Server) taskCRSBreakthrough(w http.ResponseWriter, r *http.Request) {
+	t, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Strategy string `json:"strategy"`
+		Reason   string `json:"reason"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&in)
+
+	origin, _ := t.Store.OriginFactID()
+	res, err := agent.TriggerTaskBreakthrough(r.Context(), t.Store, s.m.Assets(), taskID, origin, in.Strategy, in.Reason, t.Notify)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+// POST /api/tasks/{id}/crs/blackboard/promote promotes a ready chain into an open ExploitArchitect intent.
+func (s *Server) taskCRSPromoteChain(w http.ResponseWriter, r *http.Request) {
+	t, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		GoalID string `json:"goal_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || strings.TrimSpace(in.GoalID) == "" {
+		writeErr(w, 400, "goal_id is required")
+		return
+	}
+
+	rt := agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore())
+	res, err := agent.PromoteTaskExploitChain(r.Context(), rt.PG, t.Store, s.m.Assets(), taskID, strings.TrimSpace(in.GoalID), t.Notify)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+// PUT /api/tasks/{id}/bounty-scope configures and persists the per-task Bug Bounty RoE policy.
+func (s *Server) taskUpdateBountyScope(w http.ResponseWriter, r *http.Request) {
+	_, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	var policy guard.BountyScopePolicy
+	if err := json.NewDecoder(r.Body).Decode(&policy); err != nil {
+		writeErr(w, 400, "invalid JSON payload: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(policy.ProgramName) == "" {
+		policy.ProgramName = fmt.Sprintf("Task-%d", taskID)
+	}
+	if policy.MaxRequestsPerSec <= 0 {
+		policy.MaxRequestsPerSec = 10.0
+	}
+	gov, err := agent.SetTaskBountyPolicy(taskID, policy)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	s.applyTaskScopeEngine(taskID, policy)
+	writeJSON(w, 200, map[string]any{
+		"ok":     true,
+		"policy": gov.Policy(),
+	})
+}
+
+// POST /api/tasks/{id}/crs/fuzz/{sessionID}/stop terminates an active fuzzing daemon.
+func (s *Server) taskCRSStopFuzzSession(w http.ResponseWriter, r *http.Request) {
+	_, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	sid := strings.TrimSpace(r.PathValue("sessionID"))
+	if sid == "" {
+		writeErr(w, 400, "sessionID is required")
+		return
+	}
+	rt := agent.PeekTaskCRSRuntime(taskID)
+	if rt == nil || rt.FuzzMgr == nil {
+		writeErr(w, 404, "no active fuzzing manager for task")
+		return
+	}
+	summary, err := rt.FuzzMgr.StopSession(sid)
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "summary": summary})
+}
+
+// PUT /api/tasks/{id}/playwright-profile binds or clears a saved Playwright auth state profile for a task.
+func (s *Server) taskSetPlaywrightProfile(w http.ResponseWriter, r *http.Request) {
+	_, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Profile string `json:"profile"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, 400, "invalid JSON payload: "+err.Error())
+		return
+	}
+
+	profile := strings.TrimSpace(in.Profile)
+	if profile == "" || profile == "__none__" {
+		if s.m.pg != nil {
+			_ = s.m.pg.SetSetting(taskPlaywrightSettingKey(taskID), "")
+		}
+		agent.SetTaskPlaywrightProfile(taskID, "")
+		s.m.SyncBrowserMCP()
+		writeJSON(w, 200, map[string]any{"ok": true, "playwright_profile": ""})
+		return
+	}
+
+	clean, valid := sanitizePWProfileName(profile)
+	if !valid {
+		writeErr(w, 400, "invalid playwright profile name")
+		return
+	}
+	statePath, okPath := s.pwStatePath(clean)
+	if !okPath {
+		writeErr(w, 400, "invalid playwright profile path")
+		return
+	}
+	if _, err := os.Stat(statePath); err != nil {
+		writeErr(w, 404, "saved playwright profile not found")
+		return
+	}
+
+	if s.m.pg != nil {
+		_ = s.m.pg.SetSetting(taskPlaywrightSettingKey(taskID), clean)
+	}
+	agent.SetTaskPlaywrightProfile(taskID, statePath)
+	s.m.SyncBrowserMCP()
+	writeJSON(w, 200, map[string]any{
+		"ok":                 true,
+		"playwright_profile": clean,
+		"state_path":         statePath,
+	})
+}

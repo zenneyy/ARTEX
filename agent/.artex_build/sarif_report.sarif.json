@@ -1,0 +1,308 @@
+{
+  "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "ARTEX-CRS",
+          "version": "2.0.0",
+          "semanticVersion": "2.0.0",
+          "informationUri": "https://github.com/Autumn-27/artex",
+          "rules": [
+            {
+              "id": "ARTEX-CWE-787",
+              "name": "OutOfBoundsWrite",
+              "shortDescription": {
+                "text": "Out-of-bounds Write / Memory Corruption"
+              },
+              "fullDescription": {
+                "text": "The software writes data past the end, or before the beginning, of the intended buffer, leading to arbitrary memory corruption or code execution."
+              },
+              "help": {
+                "text": "Validate array indices, use safe buffer allocation with bound checks, or apply synthesized AST patch.",
+                "markdown": "### Remediation\n\nValidate array indices, use safe buffer allocation with bound checks, or apply synthesized AST patch."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-787"
+                ],
+                "cwe": [
+                  "CWE-787"
+                ]
+              }
+            },
+            {
+              "id": "ARTEX-CWE-416",
+              "name": "UseAfterFree",
+              "shortDescription": {
+                "text": "Use After Free"
+              },
+              "fullDescription": {
+                "text": "Referencing memory after it has been freed can cause a program to crash, use unexpected values, or execute arbitrary code."
+              },
+              "help": {
+                "text": "Nullify pointers immediately after free or implement reference-counting smart pointers.",
+                "markdown": "### Remediation\n\nNullify pointers immediately after free or implement reference-counting smart pointers."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-416"
+                ],
+                "cwe": [
+                  "CWE-416"
+                ]
+              }
+            },
+            {
+              "id": "ARTEX-CWE-122",
+              "name": "HeapBufferOverflow",
+              "shortDescription": {
+                "text": "Heap-based Buffer Overflow"
+              },
+              "fullDescription": {
+                "text": "A heap-based buffer overflow can corrupt neighboring chunks, tcache forward pointers, or function pointers."
+              },
+              "help": {
+                "text": "Ensure heap buffer allocations match the maximum input length and avoid unsafe memory copy operations.",
+                "markdown": "### Remediation\n\nEnsure heap buffer allocations match the maximum input length and avoid unsafe memory copy operations."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-122"
+                ],
+                "cwe": [
+                  "CWE-122"
+                ]
+              }
+            },
+            {
+              "id": "ARTEX-CWE-89",
+              "name": "SqlInjection",
+              "shortDescription": {
+                "text": "Improper Neutralization of Special Elements used in an SQL Command (SQLi)"
+              },
+              "fullDescription": {
+                "text": "Untrusted data concatenated into an SQL query allows an attacker to execute arbitrary database commands."
+              },
+              "help": {
+                "text": "Use parameterized queries or prepared statements across all database interactions.",
+                "markdown": "### Remediation\n\nUse parameterized queries or prepared statements across all database interactions."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-89"
+                ],
+                "cwe": [
+                  "CWE-89"
+                ]
+              }
+            },
+            {
+              "id": "ARTEX-CWE-78",
+              "name": "CommandInjection",
+              "shortDescription": {
+                "text": "Improper Neutralization of Special Elements used in an OS Command"
+              },
+              "fullDescription": {
+                "text": "Passing unsanitized input to system shells allows attackers to execute arbitrary system commands."
+              },
+              "help": {
+                "text": "Avoid invoking shell interpreters (sh, bash, cmd.exe); use exec arrays with fixed arguments.",
+                "markdown": "### Remediation\n\nAvoid invoking shell interpreters (sh, bash, cmd.exe); use exec arrays with fixed arguments."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-78"
+                ],
+                "cwe": [
+                  "CWE-78"
+                ]
+              }
+            },
+            {
+              "id": "ARTEX-CWE-639",
+              "name": "InsecureDirectObjectReference",
+              "shortDescription": {
+                "text": "Broken Object-Level Authorization (IDOR / BOLA)"
+              },
+              "fullDescription": {
+                "text": "The system fails to verify that the requesting user has permission to access or modify the specified object identifier."
+              },
+              "help": {
+                "text": "Enforce object-level access control checks comparing resource ownership against the authenticated session.",
+                "markdown": "### Remediation\n\nEnforce object-level access control checks comparing resource ownership against the authenticated session."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-639"
+                ],
+                "cwe": [
+                  "CWE-639"
+                ]
+              }
+            },
+            {
+              "id": "ARTEX-CWE-362",
+              "name": "RaceCondition",
+              "shortDescription": {
+                "text": "Concurrent Execution using Shared Resource with Improper Synchronization"
+              },
+              "fullDescription": {
+                "text": "A race condition (TOCTOU) allows microsecond concurrent requests to bypass business-logic limits, resulting in double-spend or multiple token redemptions."
+              },
+              "help": {
+                "text": "Implement atomic database transactions (SELECT FOR UPDATE) or distributed mutex locking.",
+                "markdown": "### Remediation\n\nImplement atomic database transactions (SELECT FOR UPDATE) or distributed mutex locking."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-362"
+                ],
+                "cwe": [
+                  "CWE-362"
+                ]
+              }
+            },
+            {
+              "id": "ARTEX-CWE-918",
+              "name": "ServerSideRequestForgery",
+              "shortDescription": {
+                "text": "Server-Side Request Forgery (SSRF)"
+              },
+              "fullDescription": {
+                "text": "The web server can be coerced into making arbitrary network requests to internal services, cloud metadata endpoints, or loopback interfaces."
+              },
+              "help": {
+                "text": "Restrict outbound network destinations using strict domain allowlists and block internal IP ranges (127.0.0.0/8, 169.254.169.254, 10.0.0.0/8).",
+                "markdown": "### Remediation\n\nRestrict outbound network destinations using strict domain allowlists and block internal IP ranges (127.0.0.0/8, 169.254.169.254, 10.0.0.0/8)."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-918"
+                ],
+                "cwe": [
+                  "CWE-918"
+                ]
+              }
+            },
+            {
+              "id": "ARTEX-CWE-200",
+              "name": "InformationExposure",
+              "shortDescription": {
+                "text": "Information Exposure / Memory Leak"
+              },
+              "fullDescription": {
+                "text": "Sensitive information, secrets, or memory base addresses are exposed, enabling subsequent exploit chain stages."
+              },
+              "help": {
+                "text": "Sanitize outbound responses, redact secrets, and ensure format string specifiers cannot leak stack data.",
+                "markdown": "### Remediation\n\nSanitize outbound responses, redact secrets, and ensure format string specifiers cannot leak stack data."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "tags": [
+                  "security",
+                  "vulnerability",
+                  "CRS",
+                  "CWE-200"
+                ],
+                "cwe": [
+                  "CWE-200"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "ARTEX-CWE-787",
+          "ruleIndex": 0,
+          "level": "error",
+          "message": {
+            "text": "Unbounded memory copy leading to arbitrary code execution."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/target.c"
+                },
+                "region": {
+                  "startLine": 42,
+                  "endLine": 42,
+                  "startColumn": 1,
+                  "snippet": {
+                    "text": "strcpy(dst, src);"
+                  }
+                }
+              }
+            }
+          ],
+          "properties": {
+            "primitive_id": "ARTEX-SAMPLE-001",
+            "confidence": "verified",
+            "severity": "CRITICAL"
+          }
+        }
+      ],
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "endTimeUtc": "2026-12-02T11:10:00Z"
+        }
+      ]
+    }
+  ]
+}

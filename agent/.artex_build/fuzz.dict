@@ -1,0 +1,9 @@
+# ARTEX Autonomous Fuzzing Dictionary
+# Generated from: 
+
+# --- High-Priority Comparison Tokens ---
+
+# --- Magic Byte Constants ---
+
+# --- General String Literals ---
+token_str_1="Done 20 runs in 0 second(s)\\n"

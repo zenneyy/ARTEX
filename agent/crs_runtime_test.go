@@ -1,0 +1,156 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+func TestCRSRuntime_SharedAcrossWorkerAndPlannerToolSets(t *testing.T) {
+	const taskID int64 = 99001
+	CloseTaskCRSRuntime(taskID)
+	t.Cleanup(func() { CloseTaskCRSRuntime(taskID) })
+
+	// Simulate Worker #1 registering a leak primitive and Worker #2 registering a dependent RCE primitive.
+	rt1 := GetTaskCRSRuntime(taskID, nil)
+	worker1 := NewToolSet(nil, "work#1")
+	worker1.SetTaskID(taskID)
+	worker1.AttachCRSRuntime(rt1)
+
+	prim1Res, err := worker1.recordPrimitive().Call(context.Background(), json.RawMessage(`{
+		"class": "INFO_LEAK",
+		"name": "Stack Pointer Leak",
+		"confidence": "verified",
+		"yields": [{"type": "ADDRESS", "key": "STACK_CANARY", "value": "0xdeadbeefcafebabe"}]
+	}`), nil)
+	if err != nil {
+		t.Fatalf("worker1 record_primitive failed: %v", err)
+	}
+	var p1Out map[string]any
+	if err := json.Unmarshal([]byte(prim1Res.Flatten()), &p1Out); err != nil {
+		t.Fatalf("unmarshal worker1 output: %v", err)
+	}
+
+	// Simulate Worker #2 on a separate ToolSet picking up the exact same shared CRSRuntime.
+	rt2 := GetTaskCRSRuntime(taskID, nil)
+	if rt1 != rt2 {
+		t.Fatalf("expected identical CRSRuntime pointer for same taskID")
+	}
+	worker2 := NewToolSet(nil, "work#2")
+	worker2.SetTaskID(taskID)
+	worker2.AttachCRSRuntime(rt2)
+
+	if worker2.FuzzMgr() != worker1.FuzzMgr() {
+		t.Errorf("expected shared FuzzManager across task workers")
+	}
+	if worker2.SandboxMgr() != worker1.SandboxMgr() {
+		t.Errorf("expected shared SandboxManager across task workers")
+	}
+	if worker2.RemediationEng() != worker1.RemediationEng() {
+		t.Errorf("expected shared RemediationEngine across task workers")
+	}
+
+	_, err = worker2.recordPrimitive().Call(context.Background(), json.RawMessage(`{
+		"class": "CODE_EXECUTION",
+		"name": "ROP Control Flow Hijack",
+		"confidence": "observed",
+		"requires": [{"type": "ADDRESS", "key": "STACK_CANARY"}]
+	}`), nil)
+	if err != nil {
+		t.Fatalf("worker2 record_primitive failed: %v", err)
+	}
+
+	// Simulate Planner round constructing a fresh ToolSet attached to the same task runtime.
+	plannerTS := NewToolSet(nil, "planner")
+	plannerTS.SetTaskID(taskID)
+	plannerTS.AttachCRSRuntime(GetTaskCRSRuntime(taskID, nil))
+
+	bbRes, err := plannerTS.blackboardGetState().Call(context.Background(), json.RawMessage(`{}`), nil)
+	if err != nil {
+		t.Fatalf("planner blackboard_get_state failed: %v", err)
+	}
+	var snap BlackboardSnapshot
+	if err := json.Unmarshal([]byte(bbRes.Flatten()), &snap); err != nil {
+		t.Fatalf("unmarshal snapshot: %v", err)
+	}
+
+	if len(snap.ReadyChains) != 1 {
+		t.Fatalf("expected planner to see 1 ready multi-stage chain across workers, got %d", len(snap.ReadyChains))
+	}
+	if snap.ReadyChains[0].GoalPrimitive.Name != "ROP Control Flow Hijack" {
+		t.Errorf("unexpected goal primitive: %+v", snap.ReadyChains[0].GoalPrimitive)
+	}
+
+	ooda := NewOODALoopEngine().Evaluate(snap, 0, 0)
+	if ooda.CurrentState != StateWeaponizationReady {
+		t.Errorf("expected OODA state StateWeaponizationReady, got %s", ooda.CurrentState)
+	}
+	if ooda.TargetSpecialist != RoleExploitArchitect {
+		t.Errorf("expected RoleExploitArchitect, got %s", ooda.TargetSpecialist)
+	}
+}
+
+func TestOODABreakthroughReturnsCanonicalSpecialistRole(t *testing.T) {
+	eng := NewOODALoopEngine()
+	cases := []struct {
+		strategy string
+		wantRole SpecialistRole
+	}{
+		{"pivot_to_static_cpg", RoleStaticResearch},
+		{"pivot_to_concolic_angr", RoleDebuggerTriage},
+		{"pivot_to_grammar_fuzzing", RoleFuzzer},
+		{"pivot_to_auth_matrix_concurrency", RoleExploitArchitect},
+		{"unknown", RoleGeneral},
+	}
+
+	for _, tc := range cases {
+		res, err := eng.ExecuteBreakthrough(context.Background(), 99002, tc.strategy)
+		if err != nil {
+			t.Fatalf("strategy %s error: %v", tc.strategy, err)
+		}
+		got, _ := res["target"].(SpecialistRole)
+		if got != tc.wantRole {
+			t.Errorf("strategy %s: expected target %q, got %v", tc.strategy, tc.wantRole, res["target"])
+		}
+	}
+}
+
+func TestPrimitiveGraph_InMemoryRemediatedAndVerifiedLifecycle(t *testing.T) {
+	pg := NewPrimitiveGraph()
+	p := pg.Register(Primitive{
+		Class:      ClassMemoryCorruption,
+		Name:       "Heap Overflow",
+		Confidence: "observed",
+	})
+
+	if !pg.UpdateConfidence(p.ID, "verified") {
+		t.Fatal("UpdateConfidence verified failed")
+	}
+	got, ok := pg.Get(p.ID)
+	if !ok || got.Confidence != "verified" {
+		t.Fatalf("expected confidence=verified, got %+v (ok=%v)", got, ok)
+	}
+
+	if !pg.UpdateConfidence(p.ID, "remediated") {
+		t.Fatal("UpdateConfidence remediated failed")
+	}
+	got, _ = pg.Get(p.ID)
+	if got.Confidence != "remediated" || got.State != "mitigated" {
+		t.Fatalf("expected confidence=remediated and state=mitigated, got %+v", got)
+	}
+
+	// Mitigated primitives should be excluded from active chain evaluation list.
+	if active := pg.List(); len(active) != 0 {
+		t.Fatalf("expected 0 active primitives after mitigation, got %d", len(active))
+	}
+
+	// Ensure normalization helpers match SQL CHECK enum values.
+	if c := db.NormalizePrimitiveConfidence("VERIFIED"); c != "verified" {
+		t.Errorf("unexpected normalized confidence: %s", c)
+	}
+	if s := db.NormalizePrimitiveState("remediated"); s != "mitigated" {
+		t.Errorf("unexpected normalized state: %s", s)
+	}
+}
