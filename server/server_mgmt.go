@@ -2098,12 +2098,107 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 const errAllEmpty = "all candidates returned empty lists"
 
 type llmModelsReq struct {
-	Provider  string `json:"provider"` // "openai" | "anthropic"
-	BaseURL   string `json:"base_url"`
-	APIKey    string `json:"api_key"`
-	Proxy     string `json:"proxy"`
-	UserAgent string `json:"user_agent"`
-	ProfileID *int64 `json:"profile_id"` // fallback: use stored key from this profile
+	Provider         string `json:"provider"` // "openai" | "anthropic" | "openai-responses"
+	BaseURL          string `json:"base_url"`
+	APIKey           string `json:"api_key"`
+	Proxy            string `json:"proxy"`
+	UserAgent        string `json:"user_agent"`
+	SessionHeaderKey string `json:"session_header_key"`
+	ProfileID        *int64 `json:"profile_id"` // fallback: use stored key from this profile
+}
+
+// LLMModelLiveMeta holds normalized live capabilities advertised by an upstream
+// /models endpoint (when exposed by OpenRouter, vLLM, Ollama, LiteLLM, etc.).
+type LLMModelLiveMeta struct {
+	ID            string `json:"id"`
+	ContextTokens int    `json:"context_tokens,omitempty"`
+	ContextK      int    `json:"context_k,omitempty"`
+	MaxOutputK    int    `json:"max_output_k,omitempty"`
+	Vision        *bool  `json:"vision,omitempty"`
+	Reasoning     *bool  `json:"reasoning,omitempty"`
+	Source        string `json:"source,omitempty"`
+}
+
+type resolvedProbeCreds struct {
+	APIKey           string
+	UserAgent        string
+	SessionHeaderKey string
+	Profile          *db.LLMProfile
+	UsedStoredKey    bool
+}
+
+// resolveProbeCredentials resolves API key, UA, and session header from inline
+// request fields with optional fallback to ProfileID (or global s.llmCfg when
+// allowGlobalFallback is true), enforcing stored-key host/proxy locks and SSRF rules.
+func (s *Server) resolveProbeCredentials(
+	ctx context.Context,
+	profileID *int64,
+	rawBaseURL, rawProxy, rawAPIKey, rawUserAgent, rawSessionHeader string,
+	allowGlobalFallback bool,
+	tag string,
+) (resolvedProbeCreds, int, string) {
+	res := resolvedProbeCreds{
+		APIKey:           strings.TrimSpace(rawAPIKey),
+		UserAgent:        strings.TrimSpace(rawUserAgent),
+		SessionHeaderKey: strings.TrimSpace(rawSessionHeader),
+	}
+	reqBase := strings.TrimRight(strings.TrimSpace(rawBaseURL), "/")
+	reqProxy := strings.TrimSpace(rawProxy)
+	boundBase := ""
+	boundProxy := ""
+	if profileID != nil && *profileID > 0 && s != nil && s.m != nil && s.m.pg != nil {
+		if p, err := s.m.pg.ProfileByID(*profileID); err == nil && p != nil {
+			res.Profile = p
+			if res.APIKey == "" {
+				res.APIKey = p.APIKey
+				res.UsedStoredKey = true
+				boundBase = strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+				boundProxy = strings.TrimSpace(p.Proxy)
+			}
+			if res.UserAgent == "" {
+				res.UserAgent = strings.TrimSpace(p.UserAgent)
+			}
+			if res.SessionHeaderKey == "" {
+				res.SessionHeaderKey = strings.TrimSpace(p.SessionHeaderKey)
+			}
+		}
+	}
+	if res.APIKey == "" && allowGlobalFallback && s != nil {
+		s.cfgMu.Lock()
+		if s.llmCfg.APIKey != "" {
+			res.APIKey = s.llmCfg.APIKey
+			res.UsedStoredKey = true
+			boundBase = strings.TrimRight(strings.TrimSpace(s.llmCfg.BaseURL), "/")
+			boundProxy = strings.TrimSpace(s.llmCfg.Proxy)
+		}
+		s.cfgMu.Unlock()
+	}
+	if res.UsedStoredKey {
+		if reqBase != "" && boundBase != "" && !strings.EqualFold(reqBase, boundBase) {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked %s stored-key base_url override req=%q", tag, reqBase))
+			return res, 403, "安全限制：不能将已保存的 API Key 发送到与 Profile 不同的 BaseURL；如需更换端点请显式输入 api_key"
+		}
+		if reqProxy != "" && reqProxy != boundProxy {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked %s stored-key proxy override", tag))
+			return res, 403, "安全限制：不能将已保存的 API Key 通过未绑定的自定义代理转发；如需更改代理请显式输入 api_key"
+		}
+	}
+	if s != nil && s.m != nil {
+		controlPorts := s.activeControlPorts()
+		if reqBase != "" {
+			if err := sandbox.ValidateExternalURL(ctx, rawBaseURL, false, false, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked %s base_url=%q err=%v", tag, reqBase, err))
+				return res, 400, "base_url 被安全策略拦截: " + err.Error()
+			}
+		}
+		if reqProxy != "" {
+			if err := validateProxyURL(ctx, rawProxy, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked %s proxy=%q err=%v", tag, reqProxy, err))
+				return res, 400, "proxy 被安全策略拦截: " + err.Error()
+			}
+		}
+	}
+	return res, 0, ""
 }
 
 func (s *Server) decodeModelsReq(w http.ResponseWriter, r *http.Request) (req llmModelsReq, apiKey, userAgent string, ok bool) {
@@ -2111,56 +2206,15 @@ func (s *Server) decodeModelsReq(w http.ResponseWriter, r *http.Request) (req ll
 		writeErr(w, 400, err.Error())
 		return req, "", "", false
 	}
-	apiKey = strings.TrimSpace(req.APIKey)
-	userAgent = strings.TrimSpace(req.UserAgent)
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	proxyStr := strings.TrimSpace(req.Proxy)
-	usedStoredKey := false
-	boundBase := ""
-	boundProxy := ""
-	if req.ProfileID != nil && s != nil && s.m != nil && s.m.pg != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if apiKey == "" {
-				apiKey = p.APIKey
-				usedStoredKey = true
-				boundBase = strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
-				boundProxy = strings.TrimSpace(p.Proxy)
-			}
-			if userAgent == "" {
-				userAgent = p.UserAgent
-			}
-		}
+	creds, code, errMsg := s.resolveProbeCredentials(
+		r.Context(), req.ProfileID, req.BaseURL, req.Proxy, req.APIKey, req.UserAgent, req.SessionHeaderKey,
+		false, "models",
+	)
+	if code != 0 {
+		writeErr(w, code, errMsg)
+		return req, "", "", false
 	}
-	if usedStoredKey {
-		if baseURL != "" && boundBase != "" && !strings.EqualFold(baseURL, boundBase) {
-			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked cross-host stored-key probe profile=%d requested_base=%q", *req.ProfileID, baseURL))
-			writeErr(w, 403, "安全限制：不能将已保存的 API Key 发送到与 Profile 不同的 BaseURL；如需更换端点请显式输入 api_key")
-			return req, "", "", false
-		}
-		if proxyStr != "" && proxyStr != boundProxy {
-			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked proxy-override stored-key probe profile=%d", *req.ProfileID))
-			writeErr(w, 403, "安全限制：不能将已保存的 API Key 通过未绑定的自定义代理转发；如需更改代理请显式输入 api_key")
-			return req, "", "", false
-		}
-	}
-	if s != nil && s.m != nil {
-		controlPorts := s.activeControlPorts()
-		if baseURL != "" {
-			if err := sandbox.ValidateExternalURL(r.Context(), baseURL, false, false, controlPorts...); err != nil {
-				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked models base_url=%q err=%v", baseURL, err))
-				writeErr(w, 400, "base_url 被安全策略拦截: "+err.Error())
-				return req, "", "", false
-			}
-		}
-		if proxyStr != "" {
-			if err := validateProxyURL(r.Context(), proxyStr, controlPorts...); err != nil {
-				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked models proxy=%q err=%v", proxyStr, err))
-				writeErr(w, 400, "proxy 被安全策略拦截: "+err.Error())
-				return req, "", "", false
-			}
-		}
-	}
-	return req, apiKey, userAgent, true
+	return req, creds.APIKey, creds.UserAgent, true
 }
 
 func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
@@ -2172,9 +2226,13 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 		return
 	}
-	models, _, lastErr := fetchProviderModels(r.Context(), req.Provider, req.BaseURL, apiKey, req.Proxy, userAgent, controlPortsOf(s)...)
+	models, info, _, lastErr := fetchProviderModelsWithMeta(r.Context(), req.Provider, req.BaseURL, apiKey, req.Proxy, userAgent, controlPortsOf(s)...)
 	if len(models) > 0 {
-		writeJSON(w, 200, map[string]any{"ok": true, "models": models})
+		resp := map[string]any{"ok": true, "models": models}
+		if len(info) > 0 {
+			resp["model_info"] = info
+		}
+		writeJSON(w, 200, resp)
 		return
 	}
 	if lastErr == errAllEmpty {
@@ -2187,7 +2245,210 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
 }
 
+func tokensToK(tokens int) int {
+	if tokens <= 0 {
+		return 0
+	}
+	var k int
+	if tokens >= 1024 && tokens%1024 == 0 {
+		k = tokens / 1024
+	} else {
+		k = (tokens + 500) / 1000
+		if k <= 0 {
+			k = 1
+		}
+	}
+	if k > agent.MaxContextWindowK {
+		k = agent.MaxContextWindowK
+	}
+	return k
+}
+
+func jsonIntField(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		v, ok := m[k]
+		if !ok || v == nil {
+			continue
+		}
+		switch n := v.(type) {
+		case float64:
+			if int(n) > 0 {
+				return int(n)
+			}
+		case int:
+			if n > 0 {
+				return n
+			}
+		case string:
+			if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil && parsed > 0 {
+				return parsed
+			}
+		}
+	}
+	return 0
+}
+
+func jsonStringSliceHas(v any, needle string) (found, present bool) {
+	arr, ok := v.([]any)
+	if !ok {
+		return false, false
+	}
+	for _, item := range arr {
+		if s, ok := item.(string); ok {
+			present = true
+			if strings.EqualFold(strings.TrimSpace(s), needle) {
+				return true, true
+			}
+		}
+	}
+	return false, present
+}
+
+func extractLiveModelMeta(raw map[string]any) (LLMModelLiveMeta, bool) {
+	id, _ := raw["id"].(string)
+	if id == "" {
+		id, _ = raw["name"].(string)
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return LLMModelLiveMeta{}, false
+	}
+	meta := LLMModelLiveMeta{ID: id, Source: "models_api"}
+
+	ctxTok := jsonIntField(raw, "context_length", "max_context_length", "max_input_tokens", "input_token_limit", "max_model_len", "context_window")
+	if ctxTok == 0 {
+		if tp, ok := raw["top_provider"].(map[string]any); ok {
+			ctxTok = jsonIntField(tp, "context_length", "max_context_length")
+		}
+	}
+	if ctxTok == 0 {
+		for _, lk := range []string{"limits", "limit", "capabilities"} {
+			if sub, ok := raw[lk].(map[string]any); ok {
+				ctxTok = jsonIntField(sub, "context", "context_length", "max_input_tokens", "context_window")
+				if ctxTok > 0 {
+					break
+				}
+			}
+		}
+	}
+	if ctxTok > 0 {
+		meta.ContextTokens = ctxTok
+		meta.ContextK = tokensToK(ctxTok)
+	}
+
+	outTok := jsonIntField(raw, "max_output_tokens", "max_completion_tokens", "output_token_limit", "max_tokens")
+	if outTok == 0 {
+		if tp, ok := raw["top_provider"].(map[string]any); ok {
+			outTok = jsonIntField(tp, "max_completion_tokens", "max_output_tokens")
+		}
+	}
+	if outTok == 0 {
+		for _, lk := range []string{"limits", "limit"} {
+			if sub, ok := raw[lk].(map[string]any); ok {
+				outTok = jsonIntField(sub, "output", "max_output_tokens")
+				if outTok > 0 {
+					break
+				}
+			}
+		}
+	}
+	if outTok > 0 {
+		meta.MaxOutputK = tokensToK(outTok)
+	}
+
+	// Vision capability: explicit booleans first, then input modality lists/strings.
+	for _, vk := range []string{"vision", "supports_vision", "multimodal"} {
+		if b, ok := raw[vk].(bool); ok {
+			v := b
+			meta.Vision = &v
+			break
+		}
+	}
+	if meta.Vision == nil {
+		if caps, ok := raw["capabilities"].(map[string]any); ok {
+			if b, ok := caps["vision"].(bool); ok {
+				v := b
+				meta.Vision = &v
+			}
+		}
+	}
+	if meta.Vision == nil {
+		for _, mk := range []string{"input_modalities", "modalities"} {
+			if found, present := jsonStringSliceHas(raw[mk], "image"); present {
+				v := found
+				meta.Vision = &v
+				break
+			}
+		}
+	}
+	if meta.Vision == nil {
+		if arch, ok := raw["architecture"].(map[string]any); ok {
+			if found, present := jsonStringSliceHas(arch["input_modalities"], "image"); present {
+				v := found
+				meta.Vision = &v
+			} else if mod, ok := arch["modality"].(string); ok && mod != "" {
+				lhs := strings.ToLower(strings.SplitN(mod, "->", 2)[0])
+				v := strings.Contains(lhs, "image") || strings.Contains(lhs, "vision")
+				meta.Vision = &v
+			}
+		}
+	}
+
+	if caps, ok := raw["capabilities"].(map[string]any); ok {
+		if b, ok := caps["reasoning"].(bool); ok {
+			v := b
+			meta.Reasoning = &v
+		}
+	}
+	if meta.Reasoning == nil {
+		if found, _ := jsonStringSliceHas(raw["supported_parameters"], "reasoning"); found {
+			v := true
+			meta.Reasoning = &v
+		} else if found, _ := jsonStringSliceHas(raw["supported_parameters"], "include_reasoning"); found {
+			v := true
+			meta.Reasoning = &v
+		}
+	}
+	return meta, true
+}
+
+func parseProviderModelsPayload(body []byte) ([]string, map[string]LLMModelLiveMeta, error) {
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil, nil, err
+	}
+	var rawItems []any
+	for _, key := range []string{"data", "models"} {
+		if arr, ok := root[key].([]any); ok {
+			rawItems = arr
+			break
+		}
+	}
+	models := make([]string, 0, len(rawItems))
+	info := make(map[string]LLMModelLiveMeta)
+	for _, it := range rawItems {
+		obj, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		m, ok := extractLiveModelMeta(obj)
+		if !ok {
+			continue
+		}
+		models = append(models, m.ID)
+		if m.ContextK > 0 || m.MaxOutputK > 0 || m.Vision != nil || m.Reasoning != nil {
+			info[m.ID] = m
+		}
+	}
+	return models, info, nil
+}
+
 func fetchProviderModels(ctx context.Context, provider, baseURL, apiKey, proxyStr, userAgent string, controlPorts ...int) (models []string, lastCode int, lastErr string) {
+	models, _, lastCode, lastErr = fetchProviderModelsWithMeta(ctx, provider, baseURL, apiKey, proxyStr, userAgent, controlPorts...)
+	return models, lastCode, lastErr
+}
+
+func fetchProviderModelsWithMeta(ctx context.Context, provider, baseURL, apiKey, proxyStr, userAgent string, controlPorts ...int) (models []string, info map[string]LLMModelLiveMeta, lastCode int, lastErr string) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	proxyStr = strings.TrimSpace(proxyStr)
 	provider = strings.TrimSpace(provider)
@@ -2269,30 +2530,20 @@ func fetchProviderModels(ctx context.Context, provider, baseURL, apiKey, proxySt
 			lastErr = fmt.Sprintf("API 返回 %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 			continue
 		}
-		var parsed struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(body, &parsed); err != nil {
+		models, info, err = parseProviderModelsPayload(body)
+		if err != nil {
 			lastErr = "解析响应失败: " + err.Error()
 			continue
 		}
-		models = make([]string, 0, len(parsed.Data))
-		for _, m := range parsed.Data {
-			if m.ID != "" {
-				models = append(models, m.ID)
-			}
-		}
 		if len(models) > 0 {
-			return models, lastCode, ""
+			return models, info, lastCode, ""
 		}
 		emptyOK = true
 	}
 	if emptyOK {
-		return nil, lastCode, errAllEmpty
+		return nil, nil, lastCode, errAllEmpty
 	}
-	return nil, lastCode, lastErr
+	return nil, nil, lastCode, lastErr
 }
 
 // --- prompt template helpers (Go text/template + catalog 白名单) ---

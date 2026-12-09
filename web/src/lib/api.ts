@@ -107,6 +107,9 @@ import type {
   Settings,
   LLMPreset,
   LLMModelMeta,
+  LLMModelLiveMeta,
+  LLMContextProbeResult,
+  LLMVisionProbeResult,
   LLMCheckResult,
   LLMURLHint,
   LLMProbeResult,
@@ -1527,13 +1530,40 @@ export const api = {
   }) => post<{ id: number; base_url?: string; normalized?: boolean; note?: string }>("/llm/profiles", p),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
   activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
-  // 「测试视觉」：发一张 64×64 纯红 PNG 问颜色，确认模型/网关真的能读图。
-  // 只读配置（除缓存探测结论外不改设置）；成功/失败都会写回探测缓存。
-  llmVisionProbe: (profile_id: number) =>
-    post<{ ok: boolean; reply?: string; latency_ms?: number; error?: string; hint?: string }>(
+  // 「测试视觉」：支持传已保存 profile_id，或未保存时的表单参数（provider/model/base_url/api_key）。
+  llmVisionProbe: (
+    target:
+      | number
+      | {
+          profile_id?: number;
+          provider?: string;
+          model?: string;
+          base_url?: string;
+          api_key?: string;
+          proxy?: string;
+          thinking_type?: string;
+          reasoning_effort?: string;
+          streaming?: boolean;
+          session_header_key?: string;
+          user_agent?: string;
+        },
+  ) =>
+    post<LLMVisionProbeResult>(
       "/llm/vision-probe",
-      { profile_id },
+      typeof target === "number" ? { profile_id: target } : target,
     ),
+  llmContextProbe: (p: {
+    profile_id?: number;
+    provider: string;
+    model: string;
+    base_url: string;
+    api_key: string;
+    proxy?: string;
+    streaming?: boolean;
+    session_header_key?: string;
+    user_agent?: string;
+    active_ping?: boolean;
+  }) => post<LLMContextProbeResult>("/llm/context-probe", p),
   // 轮询链的实际顺序 + 各配置的熔断状态。
   llmPool: () => get<LLMPoolStatus>("/llm/pool"),
   // 额度卡片（v0.11 移植）：一次取全部配置的模板识别、缓存结果与本地 5h/7d 用量。
@@ -1559,7 +1589,7 @@ export const api = {
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
   fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number, user_agent = "") =>
-    post<{ ok: boolean; error?: string; models?: string[] }>("/llm/models", {
+    post<{ ok: boolean; error?: string; models?: string[]; model_info?: Record<string, LLMModelLiveMeta> }>("/llm/models", {
       provider,
       base_url,
       api_key,

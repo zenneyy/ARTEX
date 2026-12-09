@@ -1352,6 +1352,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/agents/{key}/llm-prompt-overrides/{profile_id}", s.pgDeleteAgentPromptOverride)
 	mux.HandleFunc("GET /api/agents/{key}/llm-route", s.pgAgentLLMRoute)
 	mux.HandleFunc("POST /api/llm/vision-probe", s.llmVisionProbe)
+	mux.HandleFunc("POST /api/llm/context-probe", s.llmContextProbe)
 	mux.HandleFunc("GET /api/llm/quotas", s.listLLMQuotas)
 	mux.HandleFunc("POST /api/llm/quotas/refresh", s.refreshAllLLMQuotas)
 	mux.HandleFunc("POST /api/llm/profiles/{id}/quota", s.saveLLMQuota)

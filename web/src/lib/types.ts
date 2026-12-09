@@ -1539,7 +1539,41 @@ export interface LLMModelMeta {
   source: "meta" | "preset" | "none";
   // 自动档的真实结论（配置页即时显示）：vision_source 含义同 LLMProfile。
   vision?: boolean;
-  vision_source?: "profile" | "probe" | "preset" | "name" | "default";
+  vision_source?: "profile" | "probe" | "models_api" | "preset" | "name" | "default";
+}
+
+export interface LLMModelLiveMeta {
+  id: string;
+  context_tokens?: number;
+  context_k?: number;
+  max_output_k?: number;
+  vision?: boolean;
+  reasoning?: boolean;
+  source?: string;
+}
+
+export interface LLMContextProbeResult {
+  ok: boolean;
+  context_k?: number;
+  exact_tokens?: number;
+  max_output_k?: number;
+  vision?: boolean;
+  inferred_context_k?: number;
+  source?: "models_api" | "endpoint_ping" | "meta" | "preset" | "model_infer" | "none" | string;
+  status_class?: string;
+  detail?: string;
+  error?: string;
+  latency_ms?: number;
+}
+
+export interface LLMVisionProbeResult {
+  ok: boolean;
+  reply?: string;
+  latency_ms?: number;
+  error?: string;
+  hint?: string;
+  unsupported?: boolean;
+  persisted?: boolean;
 }
 
 /** POST /api/llm/url-hint —— Base URL 失焦时的本地归一结论（不发网络请求）。 */

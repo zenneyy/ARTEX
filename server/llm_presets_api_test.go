@@ -1,11 +1,15 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 func strReader(s string) *strings.Reader { return strings.NewReader(s) }
@@ -134,5 +138,135 @@ func TestLLMCheckClassification(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
 	if out["status_class"] != "missing_key" {
 		t.Fatalf("缺 key 应 missing_key: %v", out)
+	}
+}
+
+func TestParseProviderModelsPayloadContextAndVision(t *testing.T) {
+	raw := []byte(`{
+		"data": [
+			{
+				"id": "deepseek/deepseek-v4.1-flash",
+				"context_length": 1048576,
+				"architecture": {"input_modalities": ["text", "image"], "modality": "text+image->text"},
+				"top_provider": {"max_completion_tokens": 65536},
+				"supported_parameters": ["reasoning"]
+			},
+			{
+				"id": "llama-3.3-70b",
+				"max_model_len": 131072,
+				"input_modalities": ["text"],
+				"vision": false
+			}
+		]
+	}`)
+	models, info, err := parseProviderModelsPayload(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 {
+		t.Fatalf("models=%v", models)
+	}
+	m1 := info["deepseek/deepseek-v4.1-flash"]
+	if m1.ContextK != 1024 || m1.MaxOutputK != 64 || m1.Vision == nil || !*m1.Vision || m1.Reasoning == nil || !*m1.Reasoning {
+		t.Fatalf("unexpected m1 meta: %+v", m1)
+	}
+	m2 := info["llama-3.3-70b"]
+	if m2.ContextK != 128 || m2.Vision == nil || *m2.Vision {
+		t.Fatalf("unexpected m2 meta: %+v", m2)
+	}
+}
+
+func TestExtractContextLimitTokens(t *testing.T) {
+	cases := []struct {
+		msg  string
+		want int
+		ok   bool
+	}{
+		{"This model's maximum context length is 131072 tokens. However, your messages resulted in 2150000 tokens.", 131072, true},
+		{"prompt is too long: 2150000 tokens > 200000 maximum", 200000, true},
+		{"input length and max_tokens exceed context limit: 2150000 + 1 > 1048576", 1048576, true},
+		{"The input token count exceeds the maximum of 2,097,152", 2097152, true},
+		{"invalid api key", 0, false},
+	}
+	for _, tc := range cases {
+		got, ok := extractContextLimitTokens(tc.msg)
+		if ok != tc.ok || got != tc.want {
+			t.Fatalf("msg=%q got=(%d,%v) want=(%d,%v)", tc.msg, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestLLMContextProbeEndpoint(t *testing.T) {
+	s := &Server{}
+	// Case 1: advertised in /models API -> zero inference ping needed
+	srvModels := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-v4.1-flash","context_length":1048576,"capabilities":{"vision":true}}]}`))
+	}))
+	defer srvModels.Close()
+	w := httptest.NewRecorder()
+	body := `{"provider":"openai","model":"deepseek-v4.1-flash","base_url":"` + srvModels.URL + `/v1","api_key":"sk-test"}`
+	s.llmContextProbe(w, httptest.NewRequest(http.MethodPost, "/api/llm/context-probe", strReader(body)))
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["ok"] != true || out["context_k"].(float64) != 1024 || out["source"] != "models_api" {
+		t.Fatalf("models_api context probe unexpected: %v", out)
+	}
+
+	// Case 2: /models omits context_length -> falls back to overflow ping error parsing
+	srvNoMeta := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-chat"}]}`))
+	}))
+	defer srvNoMeta.Close()
+	prevCall := llmContextProbeCall
+	defer func() { llmContextProbeCall = prevCall }()
+	llmContextProbeCall = func(_ context.Context, _ agent.Config, promptText string) error {
+		if len(promptText) < 100000 {
+			t.Fatalf("expected large overflow probe text, got len=%d", len(promptText))
+		}
+		return fmt.Errorf("HTTP 400: This model's maximum context length is 131072 tokens")
+	}
+	w2 := httptest.NewRecorder()
+	body2 := `{"provider":"openai","model":"deepseek-chat","base_url":"` + srvNoMeta.URL + `/v1","api_key":"sk-test"}`
+	s.llmContextProbe(w2, httptest.NewRequest(http.MethodPost, "/api/llm/context-probe", strReader(body2)))
+	var out2 map[string]any
+	_ = json.Unmarshal(w2.Body.Bytes(), &out2)
+	if out2["ok"] != true || out2["context_k"].(float64) != 128 || out2["source"] != "endpoint_ping" {
+		t.Fatalf("endpoint_ping context probe unexpected: %v", out2)
+	}
+}
+
+func TestLLMVisionProbeInlineBeforeSave(t *testing.T) {
+	s := &Server{}
+	srvOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"red"},"finish_reason":"stop"}]}`))
+	}))
+	defer srvOK.Close()
+
+	w := httptest.NewRecorder()
+	body := `{"provider":"openai","model":"custom-mm","base_url":"` + srvOK.URL + `/v1","api_key":"sk-test"}`
+	s.llmVisionProbe(w, httptest.NewRequest(http.MethodPost, "/api/llm/vision-probe", strReader(body)))
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if out["ok"] != true {
+		t.Fatalf("inline vision probe should succeed before saving: %v", out)
+	}
+
+	srvReject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(`{"error":{"message":"model does not support image_url input"}}`))
+	}))
+	defer srvReject.Close()
+
+	w2 := httptest.NewRecorder()
+	body2 := `{"provider":"openai","model":"text-only","base_url":"` + srvReject.URL + `/v1","api_key":"sk-test"}`
+	s.llmVisionProbe(w2, httptest.NewRequest(http.MethodPost, "/api/llm/vision-probe", strReader(body2)))
+	var out2 map[string]any
+	_ = json.Unmarshal(w2.Body.Bytes(), &out2)
+	if out2["ok"] != false || out2["unsupported"] != true {
+		t.Fatalf("inline vision reject should mark unsupported=true: %v", out2)
 	}
 }

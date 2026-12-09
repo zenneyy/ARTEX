@@ -75,46 +75,127 @@ func profileVisionSource(p *db.LLMProfile) (bool, string) {
 		llmpresets.VisionSignature(p.Format, p.BaseURL, p.Model))
 }
 
-// llmVisionProbe handles POST /api/llm/vision-probe {profile_id}: send one small
-// red PNG and ask for its colour. Read-only with respect to the profile (aside
-// from caching the verdict), authenticated like every other /api route.
-func (s *Server) llmVisionProbe(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ProfileID int64 `json:"profile_id"`
+func isVisionUnsupportedError(errMsg string) bool {
+	low := strings.ToLower(errMsg)
+	for _, kw := range []string{
+		"image_url", "image input", "does not support image", "not support image",
+		"vision is not", "multimodal", "unsupported content", "unknown variant `image",
+		"expected string", "content must be a string", "cannot read image",
+	} {
+		if strings.Contains(low, kw) {
+			return true
+		}
 	}
-	if err := decode(r, &body); err != nil {
+	return false
+}
+
+// llmVisionProbe handles POST /api/llm/vision-probe: accepts either a saved
+// {profile_id} or unsaved/edited inline connection settings ({provider, model,
+// base_url, api_key, proxy, ...}) so operators can ping vision support before saving.
+func (s *Server) llmVisionProbe(w http.ResponseWriter, r *http.Request) {
+	var req llmProbeReq
+	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if body.ProfileID <= 0 {
-		writeErr(w, 400, "profile_id 必填")
+	hasInline := strings.TrimSpace(req.Model) != "" || strings.TrimSpace(req.BaseURL) != "" || strings.TrimSpace(req.APIKey) != ""
+	if (req.ProfileID == nil || *req.ProfileID <= 0) && !hasInline {
+		writeErr(w, 400, "profile_id 或 inline model/api_key 必填")
 		return
 	}
-	if s.m == nil || s.m.pg == nil {
-		writeErr(w, 503, "数据库不可用")
-		return
+
+	var cfg agent.Config
+	var probedProfileID int64
+	if req.ProfileID != nil && *req.ProfileID > 0 && !hasInline {
+		if s.m == nil || s.m.pg == nil {
+			writeErr(w, 503, "数据库不可用")
+			return
+		}
+		var ok bool
+		cfg, ok = s.loadProfileConfig(*req.ProfileID)
+		if !ok {
+			writeErr(w, 404, "LLM 配置不存在或缺少 API Key")
+			return
+		}
+		probedProfileID = *req.ProfileID
+	} else {
+		creds, code, errMsg := s.resolveProbeCredentials(
+			r.Context(), req.ProfileID, req.BaseURL, req.Proxy, req.APIKey, req.UserAgent, req.SessionHeaderKey,
+			false, "llmVisionProbe",
+		)
+		if code != 0 {
+			writeErr(w, code, errMsg)
+			return
+		}
+		if creds.APIKey == "" {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
+			return
+		}
+		primary := strings.TrimSpace(req.Provider)
+		if primary == "" && creds.Profile != nil {
+			primary = creds.Profile.Format
+		}
+		primary = probeFormat(primary)
+		model := strings.TrimSpace(req.Model)
+		if model == "" && creds.Profile != nil {
+			model = strings.TrimSpace(creds.Profile.Model)
+		}
+		if model == "" {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "请先填写模型名再测试视觉"})
+			return
+		}
+		base := strings.TrimSpace(req.BaseURL)
+		if base == "" && creds.Profile != nil {
+			base = creds.Profile.BaseURL
+		}
+		base = defaultModelBase(primary, base)
+		if norm := llmpresets.NormalizeBaseURL(primary, base); norm.Confident && norm.Normalized != "" {
+			base = norm.Normalized
+		}
+		proxy := strings.TrimSpace(req.Proxy)
+		if proxy == "" && creds.Profile != nil && creds.UsedStoredKey {
+			proxy = creds.Profile.Proxy
+		}
+		cfg = agent.ConfigFrom(primary, model, base, creds.APIKey, proxy)
+		cfg.UserAgent = creds.UserAgent
+		cfg.SessionHeaderKey = creds.SessionHeaderKey
+		cfg.ThinkingType = strings.TrimSpace(req.ThinkingType)
+		cfg.ReasoningEffort = strings.TrimSpace(req.ReasoningEffort)
+		if req.Streaming != nil {
+			cfg.Stream = *req.Streaming
+		}
+		if creds.Profile != nil && llmpresets.VisionSignature(creds.Profile.Format, creds.Profile.BaseURL, creds.Profile.Model) == llmpresets.VisionSignature(primary, base, model) {
+			probedProfileID = creds.Profile.ID
+		}
 	}
-	cfg, ok := s.loadProfileConfig(body.ProfileID)
-	if !ok {
-		writeErr(w, 404, "LLM 配置不存在或缺少 API Key")
-		return
-	}
+
 	ctx, cancel := context.WithTimeout(r.Context(), visionProbeTimeout)
 	defer cancel()
 	out := probeVisionConfig(ctx, cfg)
 	if out.ErrMsg != "" {
+		unsupported := isVisionUnsupportedError(out.ErrMsg)
 		writeJSON(w, 200, map[string]any{
-			"ok": false, "latency_ms": out.LatencyMS,
-			"error": "模型未能处理图片请求：" + out.ErrMsg,
-			"hint":  "如果错误提到 image/vision/multimodal，说明该模型或网关不支持图片输入；把视觉设为「不支持」或换模型。",
+			"ok":          false,
+			"unsupported": unsupported,
+			"latency_ms":  out.LatencyMS,
+			"error":       "模型未能处理图片请求：" + sanitizeProbeError(out.ErrMsg, cfg.APIKey),
+			"hint":        "如果错误提到 image/vision/multimodal，说明该模型或网关不支持图片输入；把视觉设为「仅文本」或换模型。",
 		})
 		return
 	}
 	// 只有拿到模型的有效回答才算“探测成功/失败”，此时才落库；网络错误不落库，
 	// 免得把一次网关抖动固化成本配置「不支持视觉」。
-	s.recordVisionProbe(body.ProfileID, out.OK)
-	resp := map[string]any{"ok": out.OK, "reply": clipProbeText(out.Reply, 200), "latency_ms": out.LatencyMS}
+	if probedProfileID > 0 {
+		s.recordVisionProbe(probedProfileID, out.OK)
+	}
+	resp := map[string]any{
+		"ok":         out.OK,
+		"reply":      clipProbeText(out.Reply, 200),
+		"latency_ms": out.LatencyMS,
+		"persisted":  probedProfileID > 0,
+	}
 	if !out.OK {
+		resp["unsupported"] = true
 		resp["error"] = "模型返回了内容，但没有识别出红色——可能不支持图片，或把图片当成了空内容。"
 	}
 	writeJSON(w, 200, resp)

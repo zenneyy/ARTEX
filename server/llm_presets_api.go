@@ -2,17 +2,18 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/llmpresets"
 	"github.com/Autumn-27/artex/sandbox"
 )
@@ -108,6 +109,7 @@ type llmProbeReq struct {
 	Streaming        *bool  `json:"streaming"`
 	SessionHeaderKey string `json:"session_header_key"`
 	UserAgent        string `json:"user_agent"`
+	ActivePing       *bool  `json:"active_ping,omitempty"`
 }
 
 type probeCombo struct {
@@ -118,6 +120,25 @@ type probeCombo struct {
 // llmProbeChat 是「真实推理」这一步的取数函数；单测替换它即可在本地验证
 // 预算/顺序/建议写回，不打外网。
 var llmProbeChat = agent.TestConnection
+
+// llmContextProbeCall executes one minimal completion for context boundary pinging;
+// tests override this hook to verify error parsing without external network traffic.
+var llmContextProbeCall = func(ctx context.Context, cfg agent.Config, promptText string) error {
+	prov, err := cfg.NewProvider()
+	if err != nil {
+		return err
+	}
+	ctx = transcript.WithSessionID(ctx, "ctxprobe-"+transcript.NewSessionID())
+	_, _, _, err = prov.Complete(ctx, llm.CompletionRequest{
+		Messages: []llm.Message{{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock(promptText)},
+		}},
+		MaxTokens: 1,
+		Thinking:  "disabled",
+	})
+	return err
+}
 
 // llmProbe 自动探测可用组合：当前协议×地址候选 + 备选协议，先拉模型列表，
 // 再对最可能的两组跑真实推理。全程只读、有总预算，不写库。
@@ -130,65 +151,18 @@ func (s *Server) llmProbe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	apiKey := strings.TrimSpace(req.APIKey)
-	usedStoredKey := false
-	boundBase := ""
-	boundProxy := ""
-	if req.ProfileID != nil && s.m != nil && s.m.pg != nil {
-		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			if apiKey == "" {
-				apiKey = p.APIKey
-				usedStoredKey = true
-				boundBase = strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
-				boundProxy = strings.TrimSpace(p.Proxy)
-			}
-			if strings.TrimSpace(req.SessionHeaderKey) == "" {
-				req.SessionHeaderKey = p.SessionHeaderKey
-			}
-			if strings.TrimSpace(req.UserAgent) == "" {
-				req.UserAgent = p.UserAgent
-			}
-		}
+	creds, code, errMsg := s.resolveProbeCredentials(
+		r.Context(), req.ProfileID, req.BaseURL, req.Proxy, req.APIKey, req.UserAgent, req.SessionHeaderKey,
+		true, "llmProbe",
+	)
+	if code != 0 {
+		writeErr(w, code, errMsg)
+		return
 	}
-	if apiKey == "" {
-		s.cfgMu.Lock()
-		if s.llmCfg.APIKey != "" {
-			apiKey = s.llmCfg.APIKey
-			usedStoredKey = true
-			boundBase = strings.TrimRight(strings.TrimSpace(s.llmCfg.BaseURL), "/")
-			boundProxy = strings.TrimSpace(s.llmCfg.Proxy)
-		}
-		s.cfgMu.Unlock()
-	}
-	if usedStoredKey {
-		reqBase := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-		reqProxy := strings.TrimSpace(req.Proxy)
-		if reqBase != "" && boundBase != "" && !strings.EqualFold(reqBase, boundBase) {
-			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked llmProbe stored-key base_url override req=%q", reqBase))
-			writeErr(w, 403, "安全限制：不能将已保存的 API Key 发送到其他 BaseURL；如需更换端点请显式输入 api_key")
-			return
-		}
-		if reqProxy != "" && reqProxy != boundProxy {
-			guard.RecordSecurityEvent("ssrf", "high", "blocked llmProbe stored-key proxy override")
-			writeErr(w, 403, "安全限制：不能将已保存的 API Key 通过未绑定的自定义代理转发；如需更改代理请显式输入 api_key")
-			return
-		}
-	}
+	apiKey := creds.APIKey
+	req.UserAgent = creds.UserAgent
+	req.SessionHeaderKey = creds.SessionHeaderKey
 	controlPorts := controlPortsOf(s)
-	if strings.TrimSpace(req.BaseURL) != "" && s.m != nil {
-		if err := sandbox.ValidateExternalURL(r.Context(), req.BaseURL, false, false, controlPorts...); err != nil {
-			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked llmProbe base_url=%q err=%v", req.BaseURL, err))
-			writeErr(w, 400, "base_url 被安全策略拦截: "+err.Error())
-			return
-		}
-	}
-	if strings.TrimSpace(req.Proxy) != "" && s.m != nil {
-		if err := validateProxyURL(r.Context(), req.Proxy, controlPorts...); err != nil {
-			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked llmProbe proxy=%q err=%v", req.Proxy, err))
-			writeErr(w, 400, "proxy 被安全策略拦截: "+err.Error())
-			return
-		}
-	}
 	primary := probeFormat(req.Provider)
 	base := defaultModelBase(primary, req.BaseURL)
 	norm := llmpresets.NormalizeBaseURL(primary, base)
@@ -363,6 +337,11 @@ func defaultModelBase(provider, base string) string {
 // 需要每一组组合各自的真实结果（含失败原因），所以这里只探一组。reachable 表示
 // 拿到了任意 HTTP 响应——网络不通与 404 是两种完全不同的修复动作。
 func fetchModelsAt(ctx context.Context, provider, baseURL, apiKey, proxy, userAgent string, controlPorts ...int) (models []string, lastCode int, lastErr string, reachable bool) {
+	models, _, lastCode, lastErr, reachable = fetchModelsAtWithMeta(ctx, provider, baseURL, apiKey, proxy, userAgent, controlPorts...)
+	return models, lastCode, lastErr, reachable
+}
+
+func fetchModelsAtWithMeta(ctx context.Context, provider, baseURL, apiKey, proxy, userAgent string, controlPorts ...int) (models []string, info map[string]LLMModelLiveMeta, lastCode int, lastErr string, reachable bool) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	bearerHdr := func() http.Header {
 		h := http.Header{}
@@ -434,30 +413,218 @@ func fetchModelsAt(ctx context.Context, provider, baseURL, apiKey, proxy, userAg
 			lastErr = fmt.Sprintf("API 返回 %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 			continue
 		}
-		var parsed struct {
-			Data []struct {
-				ID string `json:"id"`
-			} `json:"data"`
-		}
-		if err := json.Unmarshal(body, &parsed); err != nil {
+		models, info, err = parseProviderModelsPayload(body)
+		if err != nil {
 			lastErr = "解析响应失败: " + err.Error()
 			continue
 		}
-		models = models[:0]
-		for _, m := range parsed.Data {
-			if m.ID != "" {
-				models = append(models, m.ID)
-			}
-		}
 		if len(models) > 0 {
-			return models, lastCode, "", reachable
+			return models, info, lastCode, "", reachable
 		}
 		emptyOK = true
 	}
 	if emptyOK {
-		return nil, lastCode, errAllEmpty, reachable
+		return nil, nil, lastCode, errAllEmpty, reachable
 	}
-	return nil, lastCode, lastErr, reachable
+	return nil, nil, lastCode, lastErr, reachable
+}
+
+func matchLiveModelMeta(info map[string]LLMModelLiveMeta, model string) (LLMModelLiveMeta, bool) {
+	if len(info) == 0 || strings.TrimSpace(model) == "" {
+		return LLMModelLiveMeta{}, false
+	}
+	target := strings.TrimSpace(model)
+	if m, ok := info[target]; ok {
+		return m, true
+	}
+	low := strings.ToLower(target)
+	for k, v := range info {
+		if strings.ToLower(k) == low {
+			return v, true
+		}
+	}
+	if _, bare, ok := strings.Cut(low, "/"); ok && bare != "" {
+		for k, v := range info {
+			kl := strings.ToLower(k)
+			if kl == bare || strings.HasSuffix(kl, "/"+bare) {
+				return v, true
+			}
+		}
+	}
+	return LLMModelLiveMeta{}, false
+}
+
+var ctxLimitPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)maximum context length is\s*([0-9,]+)\s*tokens?`),
+	regexp.MustCompile(`(?i)(?:prompt|input)\s+(?:is\s+)?too\s+long[^0-9]*[0-9,]+\s*(?:tokens?)?\s*>\s*([0-9,]+)`),
+	regexp.MustCompile(`(?i)exceeds?\s+(?:the\s+)?(?:maximum|context)[^0-9]*[0-9,]+\s*(?:\+\s*[0-9,]+\s*)?>\s*([0-9,]+)`),
+	regexp.MustCompile(`(?i)>\s*([0-9,]+)\s*(?:maximum|max\b|context)`),
+	regexp.MustCompile(`(?i)exceeds?\s+the\s+maximum\s+(?:number\s+of\s+)?tokens(?:\s+allowed)?\s*\(?([0-9,]+)\)?`),
+	regexp.MustCompile(`(?i)input\s+token\s+count\s+exceeds?\s+(?:the\s+)?maximum\s+of\s+([0-9,]+)`),
+	regexp.MustCompile(`(?i)max[_ ]?(?:input[_ ]?tokens|context[_ ]?window|model[_ ]?len)\s*(?:is|of|:|=)\s*([0-9,]+)`),
+	regexp.MustCompile(`(?i)context[_ ]?length(?:\s*limit)?\s*(?:is|of|:)\s*([0-9,]+)`),
+}
+
+// extractContextLimitTokens parses upstream HTTP error messages to recover the
+// provider's actual maximum context limit in tokens without charging completion tokens.
+func extractContextLimitTokens(errMsg string) (int, bool) {
+	for _, re := range ctxLimitPatterns {
+		if m := re.FindStringSubmatch(errMsg); len(m) >= 2 {
+			raw := strings.ReplaceAll(m[1], ",", "")
+			if n, err := strconv.Atoi(raw); err == nil && n >= 1024 && n <= 32_000_000 {
+				return n, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// buildOverflowProbeText constructs ~2.2M non-merging ASCII BPE pairs (~4.4MB) so
+// any <= 2048K endpoint rejects before inference with its exact token limit error.
+func buildOverflowProbeText(pairCount int) string {
+	const alpha = "0123456789abcdefghijklmnopqrstuvwxyz"
+	const punct = "!@#$%^&*-_=+;:,./?"
+	var b strings.Builder
+	b.Grow(pairCount * 2)
+	for i := 0; i < pairCount; i++ {
+		b.WriteByte(alpha[i%len(alpha)])
+		b.WriteByte(punct[(i*7+i/len(alpha))%len(punct)])
+	}
+	return b.String()
+}
+
+// POST /api/llm/context-probe checks live /models metadata (0 tokens) first, then
+// falls back to a minimal max_tokens=1 overflow-limit ping to discover exact upstream context capacity.
+func (s *Server) llmContextProbe(w http.ResponseWriter, r *http.Request) {
+	var req llmProbeReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	creds, code, errMsg := s.resolveProbeCredentials(
+		r.Context(), req.ProfileID, req.BaseURL, req.Proxy, req.APIKey, req.UserAgent, req.SessionHeaderKey,
+		false, "llmContextProbe",
+	)
+	if code != 0 {
+		writeErr(w, code, errMsg)
+		return
+	}
+	if creds.APIKey == "" {
+		writeJSON(w, 200, map[string]any{"ok": false, "status_class": "missing_key", "error": "未提供 API Key"})
+		return
+	}
+
+	primary := probeFormat(req.Provider)
+	base := defaultModelBase(primary, req.BaseURL)
+	if base == "" && creds.Profile != nil && creds.Profile.BaseURL != "" {
+		base = creds.Profile.BaseURL
+	}
+	norm := llmpresets.NormalizeBaseURL(primary, base)
+	effBase := norm.Normalized
+	if effBase == "" {
+		effBase = base
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" && creds.Profile != nil {
+		model = strings.TrimSpace(creds.Profile.Model)
+	}
+
+	start := time.Now()
+	modelsCtx, mCancel := context.WithTimeout(r.Context(), 10*time.Second)
+	_, liveInfo, _, _ := fetchProviderModelsWithMeta(modelsCtx, primary, effBase, creds.APIKey, req.Proxy, creds.UserAgent, controlPortsOf(s)...)
+	mCancel()
+	if meta, ok := matchLiveModelMeta(liveInfo, model); ok && meta.ContextK > 0 {
+		writeJSON(w, 200, map[string]any{
+			"ok":           true,
+			"context_k":    meta.ContextK,
+			"exact_tokens": meta.ContextTokens,
+			"max_output_k": meta.MaxOutputK,
+			"vision":       meta.Vision,
+			"source":       "models_api",
+			"latency_ms":   time.Since(start).Milliseconds(),
+			"detail":       fmt.Sprintf("Advertised by /models API (%d tokens)", meta.ContextTokens),
+		})
+		return
+	}
+
+	inferred := llmpresets.LookupModelDefaults(model, primary)
+	inferredK := inferred.ContextK
+	inferredSrc := inferred.Source
+	if inferredK <= 0 && model != "" {
+		if ik := agent.InferModelContextWindowK(model); ik != agent.DefaultContextWindowK {
+			inferredK = ik
+			inferredSrc = "model_infer"
+		}
+	}
+
+	if req.ActivePing != nil && !*req.ActivePing {
+		writeJSON(w, 200, map[string]any{
+			"ok":                 inferredK > 0,
+			"context_k":          inferredK,
+			"inferred_context_k": inferredK,
+			"source":             inferredSrc,
+			"latency_ms":         time.Since(start).Milliseconds(),
+		})
+		return
+	}
+	if model == "" {
+		writeJSON(w, 200, map[string]any{
+			"ok":           false,
+			"status_class": "missing_model",
+			"error":        "请先填写模型名再检测上下文窗口",
+		})
+		return
+	}
+
+	cfg := agent.ConfigFrom(primary, model, effBase, creds.APIKey, req.Proxy)
+	cfg.UserAgent = creds.UserAgent
+	cfg.SessionHeaderKey = creds.SessionHeaderKey
+	if req.Streaming != nil {
+		cfg.Stream = *req.Streaming
+	} else {
+		cfg.Stream = false
+	}
+
+	pingCtx, pCancel := context.WithTimeout(r.Context(), 18*time.Second)
+	err := llmContextProbeCall(pingCtx, cfg, buildOverflowProbeText(2_200_000))
+	pCancel()
+	latency := time.Since(start).Milliseconds()
+	if err == nil {
+		writeJSON(w, 200, map[string]any{
+			"ok":           true,
+			"context_k":    agent.MaxContextWindowK,
+			"exact_tokens": agent.MaxContextWindowK * 1024,
+			"source":       "endpoint_ping",
+			"latency_ms":   latency,
+			"detail":       fmt.Sprintf("Endpoint accepted >2M probe payload (clamped to ARTEX max %dK)", agent.MaxContextWindowK),
+		})
+		return
+	}
+	rawErr := err.Error()
+	if limitTok, matched := extractContextLimitTokens(rawErr); matched {
+		k := tokensToK(limitTok)
+		writeJSON(w, 200, map[string]any{
+			"ok":           true,
+			"context_k":    k,
+			"exact_tokens": limitTok,
+			"source":       "endpoint_ping",
+			"latency_ms":   latency,
+			"detail":       sanitizeProbeError(rawErr, creds.APIKey),
+		})
+		return
+	}
+	statusClass := "probe_failed"
+	if strings.Contains(rawErr, "413") || strings.Contains(strings.ToLower(rawErr), "payload too large") || strings.Contains(strings.ToLower(rawErr), "request entity too large") {
+		statusClass = "payload_too_large"
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":                 false,
+		"status_class":       statusClass,
+		"inferred_context_k": inferredK,
+		"source":             inferredSrc,
+		"latency_ms":         latency,
+		"error":              sanitizeProbeError(rawErr, creds.APIKey),
+	})
 }
 
 // POST /api/llm/check — 连通测试第一步（快速分诊）：按协议格式拉模型列表，
@@ -471,17 +638,21 @@ func (s *Server) llmCheck(w http.ResponseWriter, r *http.Request) {
 	if apiKey == "" {
 		writeJSON(w, 200, map[string]any{
 			"ok": false, "status_class": "missing_key",
-			"error_human": "还没有填写 API Key：在第 2 步粘贴厂商给你的 Key 后重试。",
+			"error_human": "还没有填写 API Key：粘贴 Key 后重试。",
 		})
 		return
 	}
 	start := time.Now()
-	models, lastCode, lastErr := fetchProviderModels(r.Context(), req.Provider, req.BaseURL, apiKey, req.Proxy, userAgent, controlPortsOf(s)...)
+	models, info, lastCode, lastErr := fetchProviderModelsWithMeta(r.Context(), req.Provider, req.BaseURL, apiKey, req.Proxy, userAgent, controlPortsOf(s)...)
 	latency := time.Since(start).Milliseconds()
 	if len(models) > 0 {
-		writeJSON(w, 200, map[string]any{
+		resp := map[string]any{
 			"ok": true, "status_class": "ok", "models": models, "latency_ms": latency,
-		})
+		}
+		if len(info) > 0 {
+			resp["model_info"] = info
+		}
+		writeJSON(w, 200, resp)
 		return
 	}
 	class, human := classifyModelListFailure(lastCode, lastErr)

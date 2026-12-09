@@ -70,6 +70,7 @@ const FORMAT_BADGE_CLS: Record<string, string> = {
 const VISION_SOURCE_LABELS: Record<string, string> = {
   profile: "用户指定",
   probe: "已探测（测试视觉）",
+  models_api: "模型接口元数据（/models）",
   preset: "厂商预设",
   name: "模型名推断",
   default: "默认",
