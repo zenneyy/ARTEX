@@ -199,7 +199,17 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (r.status === 401) {
-    if (typeof window !== "undefined") {
+    let message = "未授权";
+    try {
+      const payload = (await r.json()) as { error?: unknown };
+      if (typeof payload.error === "string" && payload.error.trim()) {
+        message = payload.error.trim();
+      }
+    } catch {
+      // Keep default unauthorized message for empty or non-JSON 401 responses.
+    }
+    const preserveAuthForm = path === "/auth/login" || (path === "/auth/change-password" && message !== "未授权");
+    if (typeof window !== "undefined" && !preserveAuthForm) {
       try {
         localStorage.removeItem("artex_token");
         sessionStorage.removeItem("artex_user_meta");
@@ -207,9 +217,12 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
       } catch {
         // Ignore storage restrictions.
       }
-      window.location.href = "/login";
+      const p = window.location.pathname;
+      if (!p.startsWith("/login") && !p.startsWith("/setup")) {
+        window.location.replace("/login");
+      }
     }
-    throw new Error("未授权");
+    throw Object.assign(new Error(message), { status: 401 });
   }
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;

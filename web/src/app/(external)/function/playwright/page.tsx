@@ -97,13 +97,24 @@ export default function PlaywrightDashboardPage() {
   const imgRef = React.useRef<HTMLImageElement | null>(null);
 
   React.useEffect(() => {
-    if (auth.getToken()) {
-      setAuthed(true);
-      document.title = "Playwright Dashboard";
-    } else {
-      auth.clearToken();
-      window.location.href = "/login";
+    let cancelled = false;
+    async function verifySession() {
+      const user = await auth.checkSession();
+      if (cancelled) return;
+      if (user) {
+        setAuthed(true);
+        document.title = "Playwright Dashboard";
+      } else {
+        await auth.clearToken();
+        if (!cancelled) {
+          window.location.replace("/login");
+        }
+      }
     }
+    void verifySession();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const activeSession = React.useMemo(

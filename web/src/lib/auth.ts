@@ -57,7 +57,7 @@ export const auth = {
     this.markAuthenticated(username);
   },
 
-  clearToken(): void {
+  async clearToken(): Promise<void> {
     purgeLegacyClientTokens();
     if (typeof window !== "undefined") {
       try {
@@ -67,7 +67,15 @@ export const auth = {
       }
     }
     if (typeof fetch !== "undefined") {
-      fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => undefined);
+      try {
+        await fetch("/api/auth/logout", {
+          method: "POST",
+          credentials: "include",
+          keepalive: true,
+        });
+      } catch {
+        // Ignore network errors while tearing down session.
+      }
     }
   },
 

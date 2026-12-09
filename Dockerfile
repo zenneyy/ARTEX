@@ -37,7 +37,7 @@ RUN pip install --no-cache-dir \
       tree-sitter-java==0.23.5 \
       tree-sitter-javascript==0.25.0 \
       tree-sitter-typescript==0.23.2 \
-      tree-sitter-php==0.24.2 \
+      tree-sitter-php==0.24.1 \
       tree-sitter-rust==0.24.0 \
       h2==4.2.0 \
     && (pip install --no-cache-dir angr==10.0.8 || echo "Note: angr wheels unavailable for ${TARGETARCH}; skipping")
