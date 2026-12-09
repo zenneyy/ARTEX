@@ -15,7 +15,7 @@ import (
 // TestOffensiveTools_IntegrationPipeline verifies the complete tool lifecycle:
 // RoE policy configuration -> AST diff analysis -> PoC scaffolding -> Scope enforcement -> Response diffing -> Host tools -> Finding registration.
 func TestOffensiveTools_IntegrationPipeline(t *testing.T) {
-	ts := &ToolSet{}
+	ts := &ToolSet{runDir: t.TempDir()}
 
 	// 1. Setup local mock target service
 	mux := http.NewServeMux()

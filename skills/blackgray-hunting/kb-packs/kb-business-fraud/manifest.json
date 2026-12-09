@@ -1,0 +1,19 @@
+{
+  "id": "kb-business-fraud",
+  "name": "业务欺诈与平台滥用测试条目",
+  "version": "1.0.0",
+  "schema": 1,
+  "license": "CC0-1.0（自写条目；参考来源仅链接）",
+  "review_status": "approved",
+  "sources": [
+    "https://owasp.org/www-project-web-security-testing-guide/",
+    "https://portswigger.net/web-security/logic-flaws",
+    "https://ctid.mitre.org/fraud",
+    "https://github.com/riskflow-labs/FraudFLow",
+    "https://www.threathunter.cn/research/topics/black-grey-industry",
+    "https://www.secrss.com/articles/57362",
+    "https://github.com/zhengpeitao/risk-hub"
+  ],
+  "entry_count": 22,
+  "sha256": "647282a310c40dd527af35ce617db6dac0e24f9cd953df2fa3857ce111fde2d3"
+}

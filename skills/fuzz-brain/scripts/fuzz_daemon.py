@@ -75,11 +75,19 @@ _AFL_PATHS_RE  = re.compile(r"paths_total\s*:\s*(\d+)")
 _AFL_EXECS_RE  = re.compile(r"execs_per_sec\s*:\s*([\d.]+)")
 _AFL_CORPUS_RE = re.compile(r"corpus_count\s*:\s*(\d+)")
 
-# ASan crash header
+# ASan / MSan / TSan / UBSan / Jazzer crash headers
 _ASAN_HEADER_RE = re.compile(
-    r"ERROR:\s*AddressSanitizer:\s*([\w\-]+)\s+on\s+address\s+(0x[0-9a-fA-F]+)"
+    r"ERROR:\s*AddressSanitizer:\s*([\w\-]+)(?:\s+on\s+(?:unknown\s+)?address\s+(0x[0-9a-fA-F]+))?"
 )
 _ASAN_SUMMARY_RE = re.compile(r"SUMMARY:\s*AddressSanitizer:\s*([\w\-]+)")
+_MSAN_HEADER_RE = re.compile(r"WARNING:\s*MemorySanitizer:\s*([\w\-]+)")
+_TSAN_HEADER_RE = re.compile(r"WARNING:\s*ThreadSanitizer:\s*([\w\- ]+)")
+_UBSAN_HEADER_RE = re.compile(r"runtime error:\s*([^\r\n]+)")
+_JAZZER_HEADER_RE = re.compile(r"FuzzerSecurityIssue\w+:\s*([^\r\n]+)")
+_DEADLY_RE = re.compile(r"(?:AddressSanitizer|MemorySanitizer|libFuzzer):\s*(?:DEADLYSIGNAL|deadly signal)")
+_CMP_LINE_RE = re.compile(r"\[(?:CMP(?:8|16|32|64)|STRCMP|MEMCMP)\]")
+_FRAME_LINE_RE = re.compile(r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+([^\r\n]+)")
+_HONGGFUZZ_STAT_RE = re.compile(r"Iterations:\s*(\d+).*?Speed:\s*(\d+)/sec.*?Edge cov:\s*(\d+)", re.I)
 
 
 class CoverageSnapshot:
@@ -161,7 +169,13 @@ class FuzzSession:
         self.max_time = max_time
         self.plateau_timeout = plateau_timeout
         self.extra_args = extra_args or []
-        self.artifact_dir = artifact_dir or os.path.join(corpus_dir, "..", "artifacts")
+        if artifact_dir:
+            self.artifact_dir = artifact_dir
+        elif corpus_dir:
+            self.artifact_dir = os.path.join(os.path.abspath(corpus_dir), "artifacts")
+        else:
+            import tempfile
+            self.artifact_dir = tempfile.mkdtemp(prefix="artex_fuzz_artifacts_")
 
         # state
         self.proc: subprocess.Popen = None
@@ -186,7 +200,12 @@ class FuzzSession:
 
         # crash capture
         self._crashes: list = []
+        self._seen_crash_sigs: set = set()
+        self._seen_afl_crashes: set = set()
+        self._pending_crash_trace_lines: list = []
         self._stderr_buffer: str = ""
+        env_cmp = os.environ.get("ARTEX_CMP_LOG", "").strip()
+        self._cmp_log_path: str = env_cmp if env_cmp else os.path.join(self.artifact_dir, "cmp_trace.log")
 
         # seeds injected
         self._seeds_injected: int = 0
@@ -210,26 +229,76 @@ class FuzzSession:
                 cmd.append(f"-dict={self.dict_path}")
             if self.max_time > 0:
                 cmd.append(f"-max_total_time={self.max_time}")
-            # print_coverage=1 to get per-status NEW/REDUCE/pulse lines
-            cmd.append("-print_pcs=0")
+            # Enable CMP value-profile + PC emission for real Sancov/CMP tracking
+            cmd.append("-use_value_profile=1")
+            cmd.append("-print_pcs=1")
             cmd.append("-print_final_stats=1")
             cmd.extend(self.extra_args)
             return cmd
 
         elif self.engine in ("afl", "afl++", "aflpp"):
-            # AFL++ mode: afl-fuzz -i corpus -o findings -t 1000 -- ./binary @@
+            # AFL++ mode: primary (-M main) + external synced artex_injected secondary queue
             findings_dir = os.path.join(self.artifact_dir, "afl_findings")
             os.makedirs(findings_dir, exist_ok=True)
+            os.makedirs(os.path.join(findings_dir, "artex_injected", "queue"), exist_ok=True)
+            self._afl_findings_dir = findings_dir
+            self._afl_stats_path = os.path.join(findings_dir, "main", "fuzzer_stats")
+            self._afl_crashes_dir = os.path.join(findings_dir, "main", "crashes")
             cmd = [
                 "afl-fuzz",
+                "-M", "main",
                 "-i", self.corpus_dir,
                 "-o", findings_dir,
             ]
+            if self.max_time > 0:
+                cmd.extend(["-V", str(self.max_time)])
             if self.dict_path:
                 cmd.extend(["-x", self.dict_path])
             cmd.append("--")
             cmd.append(self.binary)
             cmd.append("@@")
+            cmd.extend(self.extra_args)
+            return cmd
+
+        elif self.engine == "honggfuzz":
+            cmd = [
+                "honggfuzz",
+                "-P",
+                "-i", self.corpus_dir,
+                "-W", self.artifact_dir,
+            ]
+            if self.max_time > 0:
+                cmd.extend(["--run_time", str(self.max_time)])
+            if self.dict_path:
+                cmd.extend(["-w", self.dict_path])
+            cmd.extend(["--", self.binary, "___FILE___"])
+            cmd.extend(self.extra_args)
+            return cmd
+
+        elif self.engine == "jazzer":
+            cmd = [
+                self.binary,
+                f"-artifact_prefix={self.artifact_dir}/",
+            ]
+            if self.max_time > 0:
+                cmd.append(f"-max_total_time={self.max_time}")
+            if self.corpus_dir:
+                cmd.append(self.corpus_dir)
+            cmd.extend(self.extra_args)
+            return cmd
+
+        elif self.engine == "protocol":
+            proto_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "protocol_daemon.py")
+            cmd = [
+                sys.executable,
+                proto_script,
+                "--out-dir", self.artifact_dir,
+                "--iterations", str(max(200, self.max_time * 10) if self.max_time > 0 else 500),
+            ]
+            if self.binary and ":" in self.binary:
+                host, _, port_s = self.binary.rpartition(":")
+                if port_s.isdigit():
+                    cmd.extend(["--host", host or "127.0.0.1", "--port", port_s])
             cmd.extend(self.extra_args)
             return cmd
 
@@ -240,18 +309,28 @@ class FuzzSession:
 
     def start(self):
         """Launch the fuzzer subprocess and start telemetry monitoring."""
+        if not str(self.binary or "").strip():
+            return {"session_id": self.session_id, "status": "error", "error": "binary path is required"}
         cmd = self._build_command()
+        target_env = os.environ.copy()
+        if not target_env.get("ARTEX_CMP_LOG"):
+            target_env["ARTEX_CMP_LOG"] = self._cmp_log_path
+        else:
+            self._cmp_log_path = target_env["ARTEX_CMP_LOG"]
 
         self.proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
+            env=target_env,
             bufsize=0,
         )
         self.pid = self.proc.pid
+        # Launch
         self.started_at = time.time()
         self.is_running = True
         self._last_new_cov_time = self.started_at
+        self.save_state()
 
         # stderr reader thread (libFuzzer writes telemetry to stderr)
         self._stderr_thread = threading.Thread(
@@ -270,6 +349,13 @@ class FuzzSession:
             target=self._plateau_detector, daemon=True, name=f"fuzz-plateau-{self.session_id}"
         )
         self._plateau_thread.start()
+
+        # AFL++ stats & crash directory poller thread
+        if self.engine in ("afl", "afl++", "aflpp"):
+            self._afl_thread = threading.Thread(
+                target=self._poll_afl_stats, daemon=True, name=f"fuzz-afl-{self.session_id}"
+            )
+            self._afl_thread.start()
 
         return {
             "status": "started",
@@ -301,8 +387,21 @@ class FuzzSession:
             self.is_running = False
             self.stopped_at = time.time()
             self.exit_code = self.proc.returncode if self.proc else None
+        self.save_state()
 
         return self.get_summary()
+
+    def save_state(self):
+        """Persist session telemetry state safely to disk for cross-process status/recovery."""
+        try:
+            state_dir = _state_store_dir()
+            os.makedirs(state_dir, mode=0o700, exist_ok=True)
+            path = os.path.join(state_dir, f"{_safe_sid(self.session_id)}.json")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.get_status(), f, indent=2)
+        except Exception:
+            pass
 
     # ── telemetry readers ─────────────────────────────────────────────
 
@@ -386,37 +485,108 @@ class FuzzSession:
             cm = _AFL_CORPUS_RE.search(line)
             if cm:
                 with self._lock:
-                    self._corpus_count = int(cm.group(1))
+                    c_cnt = int(cm.group(1))
+                    self._corpus_count = c_cnt
+                    # AFL++ 4.x emits corpus_count rather than paths_total; keep peak coverage & stagnation monotonic.
+                    if c_cnt > self._peak_coverage:
+                        self._peak_coverage = c_cnt
+                        self._last_new_cov_time = time.time()
+                        self._is_stagnated = False
+
+        if self.engine == "honggfuzz":
+            hm = _HONGGFUZZ_STAT_RE.search(line)
+            if hm:
+                with self._lock:
+                    self._total_execs = int(hm.group(1))
+                    self._execs_per_sec = int(hm.group(2))
+                    ecov = int(hm.group(3))
+                    if ecov > self._peak_coverage:
+                        self._peak_coverage = ecov
+                        self._last_new_cov_time = time.time()
+                        self._is_stagnated = False
+
+        if _CMP_LINE_RE.search(line):
+            try:
+                os.makedirs(os.path.dirname(self._cmp_log_path), exist_ok=True)
+                with open(self._cmp_log_path, "a", encoding="utf-8") as cf:
+                    cf.write(line + "\n")
+            except Exception:
+                pass
+
+    def _poll_afl_stats(self):
+        """Poll AFL++ default/fuzzer_stats and default/crashes on disk."""
+        stats_path = getattr(self, "_afl_stats_path", "")
+        crashes_dir = getattr(self, "_afl_crashes_dir", "")
+        while True:
+            with self._lock:
+                if not self.is_running or self.stop_requested:
+                    break
+            if stats_path and os.path.isfile(stats_path):
+                try:
+                    txt = Path(stats_path).read_text(encoding="utf-8", errors="replace")
+                    for ln in txt.splitlines():
+                        self._process_telemetry_line(ln)
+                        m_exec = re.match(r"execs_done\s*:\s*(\d+)", ln)
+                        if m_exec:
+                            with self._lock:
+                                self._total_execs = int(m_exec.group(1))
+                except Exception:
+                    pass
+            if crashes_dir and os.path.isdir(crashes_dir):
+                try:
+                    for fn in sorted(os.listdir(crashes_dir)):
+                        if fn == "README.txt" or fn in self._seen_afl_crashes:
+                            continue
+                        self._seen_afl_crashes.add(fn)
+                        cpath = os.path.join(crashes_dir, fn)
+                        evt = CrashEvent("afl-crash", "", f"AFL++ crash file captured: {fn}", cpath)
+                        with self._lock:
+                            self._crashes.append(evt)
+                except Exception:
+                    pass
+            time.sleep(1.0)
+
+    def _dedup_signature(self, crash_type: str, trace: str) -> str:
+        frames = _FRAME_LINE_RE.findall(trace)[:3]
+        norm_frames = []
+        for fr in frames:
+            norm_frames.append(re.sub(r"\+0x[0-9a-fA-F]+|0x[0-9a-fA-F]+", "<ADDR>", fr.strip()))
+        key = f"{crash_type}|{'|'.join(norm_frames)}"
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+    def _record_detected_crash(self, crash_type: str, fault_addr: str, trace: str):
+        sig = self._dedup_signature(crash_type, trace)
+        with self._lock:
+            if sig in self._seen_crash_sigs:
+                return
+            self._seen_crash_sigs.add(sig)
+        crash_input = self._find_latest_crash_input()
+        evt = CrashEvent(crash_type, fault_addr, trace, crash_input)
+        with self._lock:
+            self._crashes.append(evt)
 
     def _check_crash_in_line(self, line: str):
-        """Detect ASan crash headers in real-time stderr."""
+        """Detect ASan/MSan/TSan/UBSan/Jazzer/DEADLYSIGNAL crash headers in real-time stderr."""
         with self._lock:
             self._stderr_buffer += line + "\n"
-            # Keep buffer bounded
             if len(self._stderr_buffer) > MAX_CRASH_TRACE_BYTES * 2:
                 self._stderr_buffer = self._stderr_buffer[-MAX_CRASH_TRACE_BYTES:]
+            trace = self._stderr_buffer[-MAX_CRASH_TRACE_BYTES:]
 
-        m = _ASAN_HEADER_RE.search(line)
-        if m:
-            crash_type = m.group(1)
-            fault_addr = m.group(2)
-            # Find crash input in artifact dir
-            crash_input = self._find_latest_crash_input()
-            with self._lock:
-                trace = self._stderr_buffer[-MAX_CRASH_TRACE_BYTES:]
-            evt = CrashEvent(crash_type, fault_addr, trace, crash_input)
-            with self._lock:
-                self._crashes.append(evt)
-            return
-
-        sm = _ASAN_SUMMARY_RE.search(line)
-        if sm and not any(c.crash_type == sm.group(1) for c in self._crashes):
-            crash_input = self._find_latest_crash_input()
-            with self._lock:
-                trace = self._stderr_buffer[-MAX_CRASH_TRACE_BYTES:]
-            evt = CrashEvent(sm.group(1), "", trace, crash_input)
-            with self._lock:
-                self._crashes.append(evt)
+        if (m := _ASAN_HEADER_RE.search(line)):
+            self._record_detected_crash(m.group(1), m.group(2) or "", trace)
+        elif (ms := _MSAN_HEADER_RE.search(line)):
+            self._record_detected_crash("msan-" + ms.group(1), "", trace)
+        elif (ts := _TSAN_HEADER_RE.search(line)):
+            self._record_detected_crash("tsan-" + ts.group(1).strip().lower().replace(" ", "-"), "", trace)
+        elif (ub := _UBSAN_HEADER_RE.search(line)):
+            self._record_detected_crash("ubsan-" + ub.group(1).split(",")[0].strip().replace(" ", "-")[:40], "", trace)
+        elif (jz := _JAZZER_HEADER_RE.search(line)):
+            self._record_detected_crash("jazzer-security-issue", jz.group(1)[:64], trace)
+        elif _DEADLY_RE.search(line):
+            self._record_detected_crash("deadly-signal", "", trace)
+        elif (sm := _ASAN_SUMMARY_RE.search(line)):
+            self._record_detected_crash(sm.group(1), "", trace)
 
     def _find_latest_crash_input(self):
         """Find the most recent crash-* file in the artifact directory."""
@@ -473,6 +643,18 @@ class FuzzSession:
 
         with open(seed_path, "wb") as f:
             f.write(seed_data)
+
+        # Mirror injected seed into AFL++ secondary-sync queue so live afl-fuzz picks it up immediately.
+        if self.engine in ("afl", "afl++", "aflpp"):
+            sync_q = os.path.join(getattr(self, "_afl_findings_dir", os.path.join(self.artifact_dir, "afl_findings")), "artex_injected", "queue")
+            try:
+                os.makedirs(sync_q, exist_ok=True)
+                sync_id = (self._seeds_injected % 999999)
+                sync_file = os.path.join(sync_q, f"id:{sync_id:06d},src:artex_{tag}")
+                with open(sync_file, "wb") as sf:
+                    sf.write(seed_data)
+            except Exception:
+                pass
 
         with self._lock:
             self._seeds_injected += 1
@@ -561,15 +743,25 @@ class FuzzSession:
         return status
 
 
-# ─── Session Registry (multi-session support) ────────────────────────────
+# ─── Session Registry (in-memory + disk-persisted recovery) ────────────────
 
 _sessions: dict = {}
 _sessions_lock = threading.Lock()
 
 
+def _safe_sid(sid: str) -> str:
+    return "".join(c for c in str(sid) if c.isalnum() or c in ("_", "-")) or "session"
+
+
+def _state_store_dir() -> str:
+    base = os.environ.get("ARTEX_FUZZ_STATE_DIR") or os.path.join(os.path.expanduser("~"), ".artex_fuzz_sessions")
+    return os.path.abspath(base)
+
+
 def register_session(session: FuzzSession):
     with _sessions_lock:
         _sessions[session.session_id] = session
+    session.save_state()
 
 
 def get_session(session_id: str) -> FuzzSession:
@@ -577,14 +769,48 @@ def get_session(session_id: str) -> FuzzSession:
         return _sessions.get(session_id)
 
 
+def get_persisted_status(session_id: str) -> dict:
+    s = get_session(session_id)
+    if s is not None:
+        return s.get_status()
+    path = os.path.join(_state_store_dir(), f"{_safe_sid(session_id)}.json")
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return None
+
+
 def remove_session(session_id: str):
     with _sessions_lock:
         _sessions.pop(session_id, None)
+    path = os.path.join(_state_store_dir(), f"{_safe_sid(session_id)}.json")
+    if os.path.exists(path):
+        try:
+            os.remove(path)
+        except Exception:
+            pass
 
 
 def list_sessions() -> list:
+    items = {}
+    state_dir = _state_store_dir()
+    if os.path.isdir(state_dir):
+        for fn in os.listdir(state_dir):
+            if fn.endswith(".json"):
+                try:
+                    with open(os.path.join(state_dir, fn), "r", encoding="utf-8") as f:
+                        rec = json.load(f)
+                        if isinstance(rec, dict) and rec.get("session_id"):
+                            items[rec["session_id"]] = rec
+                except Exception:
+                    pass
     with _sessions_lock:
-        return [s.get_status() for s in _sessions.values()]
+        for sid, s in _sessions.items():
+            items[sid] = s.get_status()
+    return list(items.values())
 
 
 # ─── CLI Entry ────────────────────────────────────────────────────────────
@@ -618,11 +844,11 @@ def cmd_start(args):
 
 
 def cmd_status(args):
-    s = get_session(args.session_id)
-    if not s:
+    st = get_persisted_status(args.session_id)
+    if not st:
         print(json.dumps({"error": f"No session with id {args.session_id}"}))
         sys.exit(1)
-    print(json.dumps(s.get_status(), indent=2))
+    print(json.dumps(st, indent=2))
 
 
 def cmd_inject(args):
@@ -724,7 +950,7 @@ def main():
     p_start.add_argument("--binary", required=True, help="Path to instrumented fuzzer binary")
     p_start.add_argument("--corpus", required=True, help="Corpus directory")
     p_start.add_argument("--dict", default="", help="Token dictionary file")
-    p_start.add_argument("--engine", default="libfuzzer", choices=["libfuzzer", "afl", "afl++", "aflpp"])
+    p_start.add_argument("--engine", default="libfuzzer", choices=["libfuzzer", "afl", "afl++", "aflpp", "honggfuzz", "jazzer", "protocol"])
     p_start.add_argument("--max-time", type=int, default=0, help="Maximum fuzzing time in seconds (0=unlimited)")
     p_start.add_argument("--plateau-timeout", type=int, default=DEFAULT_PLATEAU_TIMEOUT)
     p_start.add_argument("--session-id", default="")
@@ -756,7 +982,7 @@ def main():
     p_oneshot.add_argument("--binary", required=True)
     p_oneshot.add_argument("--corpus", required=True)
     p_oneshot.add_argument("--dict", default="")
-    p_oneshot.add_argument("--engine", default="libfuzzer", choices=["libfuzzer", "afl", "afl++", "aflpp"])
+    p_oneshot.add_argument("--engine", default="libfuzzer", choices=["libfuzzer", "afl", "afl++", "aflpp", "honggfuzz", "jazzer", "protocol"])
     p_oneshot.add_argument("--max-time", type=int, default=0)
     p_oneshot.add_argument("--plateau-timeout", type=int, default=DEFAULT_PLATEAU_TIMEOUT)
     p_oneshot.add_argument("--session-id", default="")

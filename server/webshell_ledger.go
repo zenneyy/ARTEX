@@ -1,0 +1,297 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Autumn-27/artex/vault"
+)
+
+// webshell 台账（S2 下放自内部版 v0.10 + 两个 fix(webshell) 修复）：探活 / 编辑 /
+// 资产关联。所有变更保持既有规则：绑定单一任务、必须已授权、模板加密进保险库、
+// 每次执行写 webshell_audit。探活口径：HTTP 2xx/3xx 且响应含随机探活标记才算存活
+// （200 落到 404 页或输出被改写不再是假存活）；WebShell 会话（postex 对话）依赖
+// 内部版专家体系，不在本次下放范围。
+
+// updateWebshell handles PUT /api/webshells/{id}. Task binding is immutable; the
+// request template is re-encrypted into a fresh vault item and the old one is
+// deleted, so a failed save never leaves a half-updated record.
+func (s *Server) updateWebshell(w http.ResponseWriter, r *http.Request) {
+	if s.vault == nil {
+		writeErr(w, http.StatusServiceUnavailable, "凭据保险库未初始化")
+		return
+	}
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	x, oldCred, err := s.webshellByID(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "记录不存在")
+		return
+	}
+	if !x.Authorized {
+		writeErr(w, http.StatusForbidden, "该记录未标记为已授权，不能修改")
+		return
+	}
+	var req struct {
+		Name         *string `json:"name"`
+		URL          *string `json:"url"`
+		Method       *string `json:"method"`
+		BodyTemplate *string `json:"body_template"`
+		Encoding     *string `json:"encoding"`
+		Kind         *string `json:"kind"`
+		Host         *string `json:"host"`
+		OS           *string `json:"os"`
+		Privilege    *string `json:"privilege"`
+		Path         *string `json:"path"`
+		Note         *string `json:"note"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	name, targetURL, method, enc := x.Name, x.URL, x.Method, x.Encoding
+	kind, host, osName, priv, path, note := x.Kind, x.Host, x.OS, x.Privilege, x.Path, x.Note
+	if req.Name != nil {
+		name = strings.TrimSpace(*req.Name)
+	}
+	if req.URL != nil {
+		targetURL = strings.TrimSpace(*req.URL)
+		if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+			writeErr(w, http.StatusBadRequest, "url 必须是 http(s) 绝对地址")
+			return
+		}
+	}
+	if req.Method != nil {
+		method = strings.ToUpper(strings.TrimSpace(*req.Method))
+	}
+	if method != "POST" && method != "GET" {
+		writeErr(w, http.StatusBadRequest, "method 只支持 POST/GET")
+		return
+	}
+	if req.Encoding != nil {
+		enc = strings.ToLower(strings.TrimSpace(*req.Encoding))
+	}
+	if enc != "base64" {
+		enc = "raw"
+	}
+	if req.Kind != nil {
+		kind = strings.TrimSpace(*req.Kind)
+	}
+	if req.Host != nil {
+		host = strings.TrimSpace(*req.Host)
+	}
+	if req.OS != nil {
+		osName = strings.TrimSpace(*req.OS)
+	}
+	if req.Privilege != nil {
+		priv = strings.TrimSpace(*req.Privilege)
+	}
+	if req.Path != nil {
+		path = strings.TrimSpace(*req.Path)
+	}
+	if req.Note != nil {
+		note = strings.TrimSpace(*req.Note)
+	}
+	if host == "" {
+		if u, err := url.Parse(targetURL); err == nil {
+			host = u.Hostname()
+		}
+	}
+
+	// 编码切换必须同时给新模板（仅当服务端存着旧模板时）：旧模板的占位符
+	// （{cmd}/{b64}）与新编码不匹配时，执行会静默把命令原样发出去。
+	// 无请求体的 GET shell（cred=0）由 URL 占位符决定，下面的校验已覆盖。
+	if req.BodyTemplate == nil && enc != x.Encoding && oldCred > 0 {
+		writeErr(w, http.StatusBadRequest, "切换编码必须同时提供新的请求体模板")
+		return
+	}
+	// 只改 URL、没有请求体的 shell（cred=0）：新 URL 仍要带占位符，否则执行时
+	// 命令无处可放（旧实现只校验新提交的模板）。
+	if req.BodyTemplate == nil && oldCred == 0 {
+		if err := validateWebshellTemplate(targetURL, "", enc); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	newCred := oldCred
+	if req.BodyTemplate != nil {
+		tpl := strings.TrimSpace(*req.BodyTemplate)
+		if err := validateWebshellTemplate(targetURL, tpl, enc); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if tpl == "" {
+			// GET shell 可以没有请求体：清空模板即移除旧的 vault 条目。
+			newCred = 0
+		} else {
+			meta, _ := json.Marshal(map[string]any{"purpose": "webshell", "url": targetURL})
+			cid, err := s.vault.Save(r.Context(), vault.SaveInput{
+				TaskID: x.TaskID, AssetID: x.AssetID, Kind: "key", Username: "webshell", Secret: tpl, Meta: meta,
+			}, "admin")
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "保存请求模板失败: "+err.Error())
+				return
+			}
+			newCred = cid
+		}
+	}
+	_, err = s.m.pg.Exec(`UPDATE webshells SET name=$2,url=$3,method=$4,encoding=$5,kind=$6,host=$7,os=$8,
+privilege=$9,path=$10,note=$11,credential_id=$12,updated_at=now(),last_error='' WHERE id=$1`,
+		id, name, targetURL, method, enc, kind, host, osName, priv, path, note, newCred)
+	if err != nil {
+		if newCred != oldCred {
+			_ = s.vault.Delete(r.Context(), newCred, "admin")
+		}
+		writeInternalError(w, "api", err)
+		return
+	}
+	if newCred != oldCred && oldCred > 0 {
+		_ = s.vault.Delete(r.Context(), oldCred, "admin")
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func probeCommandToken() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return "pojun_probe_" + hex.EncodeToString(b)
+}
+
+// probeOne runs a unique echo through the shell and records the outcome. HTTP 2xx
+// + echoed token = alive; anything else is dead with the reason kept for the UI.
+func (s *Server) probeOne(ctx context.Context, x *webshellRow, credID int64) (map[string]any, error) {
+	token := probeCommandToken()
+	cmd := "echo " + token
+	status, body, err := s.execWebshellCommand(ctx, x, credID, cmd, "probe")
+	alive := err == nil && status >= 200 && status < 400 && strings.Contains(body, token)
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	} else if !alive {
+		errText = fmt.Sprintf("HTTP %d，响应中未找到探活标记", status)
+	}
+	if _, uerr := s.m.pg.Exec(`UPDATE webshells SET last_checked_at=now(), last_error=$2, last_status=$3 WHERE id=$1`,
+		x.ID, errText, status); uerr != nil {
+		return nil, uerr
+	}
+	return map[string]any{
+		"id": x.ID, "alive": alive, "status": status, "error": errText,
+		"checked_at": time.Now().Format(time.RFC3339),
+	}, nil
+}
+
+func (s *Server) probeWebshell(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	x, credID, err := s.webshellByID(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "记录不存在")
+		return
+	}
+	if !x.Authorized {
+		writeErr(w, http.StatusForbidden, "该记录未标记为已授权")
+		return
+	}
+	out, err := s.probeOne(r.Context(), x, credID)
+	if err != nil {
+		writeInternalError(w, "api", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// probeAllWebshells probes every authorized shell with bounded concurrency (4).
+// One slow/dead target cannot block the rest; each result is returned independently.
+func (s *Server) probeAllWebshells(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.m.pg.Query(`SELECT ` + webshellCols + ` FROM webshells WHERE authorized ORDER BY id DESC LIMIT 200`)
+	if err != nil {
+		writeInternalError(w, "api", err)
+		return
+	}
+	var list []*webshellRow
+	var creds []int64
+	for rows.Next() {
+		x, err := scanWebshellRow(rows)
+		if err != nil {
+			rows.Close()
+			writeInternalError(w, "api", err)
+			return
+		}
+		cp := x
+		list = append(list, &cp)
+		creds = append(creds, x.credID)
+	}
+	rows.Close()
+
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+	results := make([]map[string]any, len(list))
+	for i := range list {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+			defer cancel()
+			res, err := s.probeOne(ctx, list[i], creds[i])
+			if err != nil {
+				res = map[string]any{"id": list[i].ID, "alive": false, "error": err.Error()}
+			}
+			results[i] = res
+		}(i)
+	}
+	wg.Wait()
+	writeJSON(w, http.StatusOK, map[string]any{"items": results})
+}
+
+// registerWebshellAsset links an EXISTING task asset to the shell. It never
+// invents assets: the id must already belong to the shell's task.
+func (s *Server) registerWebshellAsset(w http.ResponseWriter, r *http.Request) {
+	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	x, _, err := s.webshellByID(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "记录不存在")
+		return
+	}
+	var req struct {
+		AssetID int64 `json:"asset_id"`
+	}
+	if err := decode(r, &req); err != nil || req.AssetID <= 0 {
+		writeErr(w, http.StatusBadRequest, "asset_id 必填")
+		return
+	}
+	assets := s.m.Assets()
+	if assets == nil {
+		writeErr(w, http.StatusServiceUnavailable, "资产库未就绪")
+		return
+	}
+	got, err := assets.GetByIDs([]int64{req.AssetID})
+	if err != nil || len(got) == 0 {
+		writeErr(w, http.StatusNotFound, "资产不存在")
+		return
+	}
+	belongs := false
+	for _, tid := range got[0].TaskIDs {
+		if tid == x.TaskID {
+			belongs = true
+			break
+		}
+	}
+	if !belongs {
+		writeErr(w, http.StatusConflict, "该资产不属于 WebShell 绑定的任务")
+		return
+	}
+	if _, err := s.m.pg.Exec(`UPDATE webshells SET asset_id=$2, updated_at=now() WHERE id=$1`, x.ID, req.AssetID); err != nil {
+		writeInternalError(w, "api", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "asset_id": req.AssetID})
+}

@@ -57,6 +57,14 @@ func (d *DB) Primitives() *PrimitiveStore {
 	return &PrimitiveStore{db: d.DB}
 }
 
+// FailureIntelligence exposes the FailureIntelligenceStore backed by the same SQL handle.
+func (s *PrimitiveStore) FailureIntelligence() *FailureIntelligenceStore {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return &FailureIntelligenceStore{db: s.db}
+}
+
 // NormalizePrimitiveConfidence maps free-form confidence strings onto the
 // valid PostgreSQL CHECK enum ('observed', 'verified', 'inferred').
 func NormalizePrimitiveConfidence(conf string) string {
@@ -112,6 +120,16 @@ func (s *PrimitiveStore) Insert(ctx context.Context, req InsertPrimitiveReq) (*T
 	query := `
 		INSERT INTO task_primitives (task_id, asset_id, source_node_id, class, name, confidence, yields, requires, context)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+		ON CONFLICT (task_id, COALESCE(asset_id, 0), class, md5(name)) DO UPDATE SET
+			confidence = CASE
+				WHEN task_primitives.confidence = 'verified' OR EXCLUDED.confidence = 'verified' THEN 'verified'
+				WHEN task_primitives.confidence = 'observed' OR EXCLUDED.confidence = 'observed' THEN 'observed'
+				ELSE 'inferred'
+			END,
+			yields = EXCLUDED.yields,
+			requires = EXCLUDED.requires,
+			context = task_primitives.context || EXCLUDED.context,
+			updated_at = now()
 		RETURNING id, task_id, asset_id, source_node_id, class, name, confidence, yields, requires, context, state, created_at, updated_at
 	`
 

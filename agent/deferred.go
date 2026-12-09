@@ -15,8 +15,22 @@ import (
 // §2.1 / C1). Skill-gated MCP names are NOT in this block; they surface when their
 // skill loads. Returns a single plain segment + boundary 0 when there is no global
 // block to add.
+const maxSkillIndexRunes = 6000
+
+func appendBoundedSkillIndex(sysText, skillIndex string) string {
+	if skillIndex == "" {
+		return sysText
+	}
+	runes := []rune(skillIndex)
+	if len(runes) > maxSkillIndexRunes {
+		skillIndex = string(runes[:maxSkillIndexRunes]) + "\n…(truncated)"
+	}
+	return sysText + "\n\n" + skillIndex
+}
+
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance
+	sysText = appendBoundedSkillIndex(sysText, def.SkillIndexBlock)
 	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
 	if block == "" {
 		return []string{sysText}, 0

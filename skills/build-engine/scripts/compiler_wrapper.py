@@ -10,10 +10,18 @@ import sys
 import json
 import subprocess
 import shlex
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from pathlib import Path
 
 # Multi-Sanitizer Matrix profiles
 SANITIZER_PROFILES = {
+    "asan+ubsan": {
+        "compile": ["-fsanitize=fuzzer-no-link,address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-g", "-O1"],
+        "link": ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+    },
     "asan": {
         "compile": ["-fsanitize=fuzzer-no-link,address,undefined", "-fno-omit-frame-pointer", "-g", "-O1"],
         "link": ["-fsanitize=address,undefined"]
@@ -72,16 +80,27 @@ def record_compilation(args: list, cwd: str, log_file: str):
             elif a == "-o" and i + 1 < len(args):
                 entry["output"] = args[i + 1]
 
-        entries = []
-        if os.path.exists(log_file):
-            with open(log_file, "r", encoding="utf-8") as f:
-                try:
-                    entries = json.load(f)
-                except Exception:
-                    entries = []
-        entries.append(entry)
-        with open(log_file, "w", encoding="utf-8") as f:
-            json.dump(entries, f, indent=2)
+        lock_path = log_file + ".lock"
+        lock_fd = open(lock_path, "w") if fcntl is not None else None
+        if lock_fd is not None:
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+        try:
+            entries = []
+            if os.path.exists(log_file):
+                with open(log_file, "r", encoding="utf-8") as f:
+                    try:
+                        entries = json.load(f)
+                    except Exception:
+                        entries = []
+            entries.append(entry)
+            tmp_log = f"{log_file}.{os.getpid()}.tmp"
+            with open(tmp_log, "w", encoding="utf-8") as f:
+                json.dump(entries, f, indent=2)
+            os.replace(tmp_log, log_file)
+        finally:
+            if lock_fd is not None:
+                fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                lock_fd.close()
     except Exception:
         pass
 
@@ -124,7 +143,7 @@ def main():
     enable_coverage = os.environ.get("ARTEX_INSTRUMENT_COVERAGE", "0") == "1"
     enable_sancov = os.environ.get("ARTEX_INSTRUMENT_SANCOV", "0") == "1"
     disable_sanitizers = os.environ.get("ARTEX_DISABLE_SANITIZERS", "0") == "1"
-    sanitizer_mode = os.environ.get("ARTEX_SANITIZER_MODE", "asan").lower()
+    sanitizer_mode = os.environ.get("ARTEX_SANITIZER_MODE", "asan+ubsan").lower()
     if sanitizer_mode not in SANITIZER_PROFILES:
         sanitizer_mode = "asan"
 
@@ -155,7 +174,8 @@ def main():
                 injected.append(f)
 
     if enable_sancov and is_compile_only:
-        injected.extend(SANCOV_FLAGS)
+        is_clang = "clang" in os.path.basename(real_compiler).lower()
+        injected.append("-fsanitize-coverage=trace-pc-guard,trace-cmp" if is_clang else "-fsanitize-coverage=trace-pc,trace-cmp")
 
     if enable_coverage:
         injected.extend(COVERAGE_FLAGS)

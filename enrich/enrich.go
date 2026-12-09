@@ -11,8 +11,10 @@ import (
 	"html"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -40,9 +42,13 @@ type job struct {
 
 // Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
 type Engine struct {
-	as     *db.AssetStore
-	resolv *dnsx.DNSX
-	client *http.Client
+	as        *db.AssetStore
+	resolv    *dnsx.DNSX
+	client    *http.Client
+	proxyFn   func() string
+	verifyTLS bool
+	gateMu    sync.RWMutex
+	gate      func(rawURL string) bool
 
 	jobs   chan job
 	cool   sync.Map // dedup/cooldown: "kind:id" -> time.Time (last run)
@@ -75,11 +81,12 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 		resolv = nil
 	}
 	e := &Engine{
-		as:     as,
-		resolv: resolv,
-		client: buildClient(proxy),
-		jobs:   make(chan job, queueSize),
-		closed: make(chan struct{}),
+		as:      as,
+		resolv:  resolv,
+		proxyFn: proxy,
+		client:  buildClient(proxy, false),
+		jobs:    make(chan job, queueSize),
+		closed:  make(chan struct{}),
 	}
 	for i := 0; i < workers; i++ {
 		go e.worker()
@@ -87,13 +94,79 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 	return e
 }
 
+// SetGate installs a RoE / Scope / SSRF validation predicate called before every outbound probe.
+func (e *Engine) SetGate(fn func(rawURL string) bool) {
+	if e == nil {
+		return
+	}
+	e.gateMu.Lock()
+	e.gate = fn
+	e.gateMu.Unlock()
+}
+
+// SetVerifyTLS updates TLS certificate verification behavior for subsequent HTTP enrichment requests.
+func (e *Engine) SetVerifyTLS(verify bool) {
+	if e == nil {
+		return
+	}
+	e.gateMu.Lock()
+	e.verifyTLS = verify
+	e.client = buildClient(e.proxyFn, verify)
+	e.gateMu.Unlock()
+}
+
+func (e *Engine) allowsURL(rawURL string) bool {
+	if e == nil {
+		return false
+	}
+	e.gateMu.RLock()
+	fn := e.gate
+	e.gateMu.RUnlock()
+	if fn != nil {
+		return fn(rawURL)
+	}
+	return isSafePublicURL(rawURL)
+}
+
+func isSafePublicURL(rawURL string) bool {
+	if os.Getenv("ARTEX_ALLOW_PRIVATE_LAB") == "1" {
+		return true
+	}
+	h := hostOf(rawURL)
+	if h == "" {
+		return false
+	}
+	low := strings.ToLower(h)
+	if low == "localhost" || strings.HasSuffix(low, ".localhost") || low == "metadata.google.internal" {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return !isDisallowedIP(ip)
+	}
+	ips, err := net.LookupIP(h)
+	if err != nil || len(ips) == 0 {
+		return false
+	}
+	for _, ip := range ips {
+		if isDisallowedIP(ip) {
+			return false
+		}
+	}
+	return true
+}
+
+func isDisallowedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
 // buildClient returns an HTTP client that dials via the recording proxy (resolved
-// per-request via proxy(), so the traffic-capture toggle applies live) and skips
-// TLS verification (the proxy re-signs with its MITM CA; targets are often
-// self-signed — this is a pentest probe).
-func buildClient(proxy func() string) *http.Client {
+// per-request via proxy(), so the traffic-capture toggle applies live).
+func buildClient(proxy func() string, verifyTLS bool) *http.Client {
 	tr := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: !verifyTLS},
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: httpTimeout,
 	}
@@ -178,7 +251,7 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 // ---- DNS ----
 
 func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil {
+	if e.resolv == nil || !e.allowsURL("https://"+strings.TrimSpace(host)) {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(host)
@@ -186,6 +259,9 @@ func (e *Engine) doDNS(id int64, host string) {
 		return
 	}
 	ips := uniq(append(append([]string{}, data.A...), data.AAAA...))
+	if e.as == nil {
+		return
+	}
 	// Upsert resolved IPs into the asset store.
 	for _, ip := range ips {
 		_, _ = e.as.UpsertIP(db.UpsertIPReq{
@@ -226,12 +302,19 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	if host == "" {
 		return
 	}
+	if !e.allowsURL(rawURL) {
+		log.Printf("[enrich] RoE/SSRF 闸门拦截 HTTP 探测: %s", rawURL)
+		return
+	}
 	req, err := http.NewRequest("GET", rawURL, nil)
 	if err != nil {
 		return
 	}
 	req.Header.Set("User-Agent", "artex-enrich/1.0")
-	resp, err := e.client.Do(req)
+	e.gateMu.RLock()
+	cli := e.client
+	e.gateMu.RUnlock()
+	resp, err := cli.Do(req)
 	if err != nil {
 		return
 	}
@@ -240,12 +323,61 @@ func (e *Engine) doHTTP(id int64, rawURL string) {
 	statusCode := resp.StatusCode
 	bodyLen := int64(len(body))
 	title := extractTitle(body)
-	_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
-		URL:           rawURL,
-		StatusCode:    &statusCode,
-		ContentLength: &bodyLen,
-		PageTitle:     title,
-	})
+
+	// Extract structured HTTP response headers & tech hints + TLS cert SANs
+	var techs []string
+	seenTech := map[string]bool{}
+	addTech := func(s string) {
+		s = strings.TrimSpace(s)
+		if s != "" && !seenTech[s] {
+			seenTech[s] = true
+			techs = append(techs, s)
+		}
+	}
+	if srv := resp.Header.Get("Server"); srv != "" {
+		addTech(srv)
+	}
+	if xpb := resp.Header.Get("X-Powered-By"); xpb != "" {
+		addTech(xpb)
+	}
+	if gen := extractMetaGenerator(body); gen != "" {
+		addTech(gen)
+	}
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		cert := resp.TLS.PeerCertificates[0]
+		if cert.Subject.CommonName != "" {
+			addTech("TLS-CN:" + cert.Subject.CommonName)
+		}
+		for _, san := range cert.DNSNames {
+			if san != "" && len(san) <= 128 && e.as != nil {
+				_, _ = e.as.UpsertSubdomain(db.UpsertSubdomainReq{
+					Domain:      san,
+					RecordType:  "TLS_SAN",
+					RecordValue: []string{cert.Issuer.CommonName},
+				})
+			}
+		}
+	}
+
+	if e.as != nil {
+		_, _ = e.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+			URL:           rawURL,
+			Technologies:  techs,
+			StatusCode:    &statusCode,
+			ContentLength: &bodyLen,
+			PageTitle:     title,
+		})
+	}
+}
+
+var reMetaGen = regexp.MustCompile(`(?is)<meta[^>]+name=["']generator["'][^>]+content=["']([^"']{1,120})["']`)
+
+func extractMetaGenerator(body []byte) string {
+	m := reMetaGen.FindSubmatch(body)
+	if m == nil {
+		return ""
+	}
+	return strings.TrimSpace(html.UnescapeString(string(m[1])))
 }
 
 func extractTitle(body []byte) string {

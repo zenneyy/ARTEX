@@ -1,6 +1,8 @@
 package server
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,15 +19,26 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	c2native "github.com/Autumn-27/artex/c2/native"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/listener"
 	"github.com/Autumn-27/artex/llmpool"
+	"github.com/Autumn-27/artex/llmpresets"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/remediation"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/sandbox"
+	"github.com/Autumn-27/artex/tlsmgr"
 	"github.com/Autumn-27/artex/traffic"
+	"github.com/Autumn-27/artex/vault"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
@@ -42,14 +55,33 @@ type Server struct {
 	m      *Manager
 	engine *Engine
 	ctx    context.Context
+	cancel context.CancelFunc
+	bg       sync.WaitGroup
+	stopOnce sync.Once
 
-	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	previewOnce    sync.Once
+	previewQ       chan int64
+	previewStop    chan struct{}
+	previewStopped atomic.Bool
+	previewWG      sync.WaitGroup
+	previewMu      sync.Mutex
+	previewIDs     map[int64]bool
+
+	skillDir       string // root directory for skill subdirectories
+	keyDir         string // directory holding jwt.key (next to the executable)
+	dataDir        string // browsable workspace root
+	jwtKey         []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	baseGOMAXPROCS int
+	baseMemLimit   int64
+	listeners      *listener.Manager
+	c2native       *c2native.Manager
+	egress         *egress.Manager
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
 	// free slots off the same snapshot and over-promote past the limit.
-	concMu sync.Mutex
+	concMu             sync.Mutex
+	trafficRetentionMu sync.Mutex
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -112,7 +144,9 @@ type Server struct {
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
 	// the persisted current profile at every new LLM call.
 	taskAgentMu sync.Mutex
-	taskAgents  map[string]*taskAgentBundle
+	taskAgents    map[string]*taskAgentBundle
+	visionProbing sync.Map
+	vault         *vault.Store
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
@@ -120,14 +154,22 @@ type Server struct {
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
 
-	// Auth bootstrap, sliding-window rate limiter, SSE tickets, and runtime posture.
+	// Auth bootstrap, sliding-window rate limiter, SSE tickets, token versioning, and runtime posture.
 	authMu       sync.Mutex
 	authLimiter  *authRateLimiter
 	setupToken   string
 	sseTickets   map[string]time.Time
-	listenAddr   string
-	tlsEnabled   bool
-	controlPorts []int
+	revokedJTIs  map[string]time.Time
+	tokenVer     atomic.Int64
+	listenAddr     string
+	tlsEnabled     bool
+	controlPorts   []int
+	tlsMgr         *tlsmgr.Manager
+	tlsActive      atomic.Bool
+	tlsRuntimeAddr atomic.Value
+	tlsAddrSaved   atomic.Bool
+	tlsMu          sync.Mutex
+	tlsCancel      context.CancelFunc
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -154,15 +196,361 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if err != nil {
 		log.Fatalf("[auth] JWT key: %v", err)
 	}
-	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, chatBusy: map[string]bool{},
+	ctx, cancel := context.WithCancel(ctx)
+	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, cancel: cancel, skillDir: skillDir, keyDir: keyDir, dataDir: dataDir, jwtKey: key, chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	if s.llmHealth != nil {
+		s.engine.SetLLMCooldownResolver(s.llmHealth.EarliestOpenUntil)
+	}
+	rotateEgressFn := func(taskIDStr, targetHost, reason string) bool {
+		rotated := false
+		tid, _ := strconv.ParseInt(taskIDStr, 10, 64)
+		if tid <= 0 && targetHost != "" && s.m != nil && s.m.pg != nil {
+			if activeTasks, err := s.m.pg.ListTasks(); err == nil {
+				lowHost := strings.ToLower(targetHost)
+				for _, tsk := range activeTasks {
+					if tsk != nil && tsk.Status == "running" &&
+						(strings.Contains(strings.ToLower(tsk.Description), lowHost) || strings.Contains(strings.ToLower(tsk.Goal), lowHost)) {
+						tid = tsk.ID
+						break
+					}
+				}
+			}
+		}
+		if strings.Contains(reason, "fingerprint") || strings.Contains(reason, "waf") || strings.Contains(reason, "403") || strings.Contains(reason, "406") {
+			_ = agent.RotateTargetHTTPProfile(tid, targetHost)
+			rotated = true
+		}
+		mihomoProxyURL := ""
+		if s.m != nil && s.m.mihomo != nil {
+			if mst := s.m.mihomo.Status(); mst.Running && mst.Port > 0 {
+				mihomoProxyURL = fmt.Sprintf("http://127.0.0.1:%d", mst.Port)
+			}
+			rctx, cancel := context.WithTimeout(s.ctx, 4*time.Second)
+			if nextNode, err := s.m.mihomo.RotateHealthyNode(rctx, "", targetHost, ""); err == nil && nextNode != "" {
+				log.Printf("[egress-rotate] task=%d host=%s switched mihomo node -> %s (reason=%s)", tid, targetHost, nextNode, reason)
+				rotated = true
+				if s.m.traffic != nil && mihomoProxyURL != "" {
+					s.m.traffic.ProxyPoolClearBreak(mihomoProxyURL)
+				}
+			}
+			cancel()
+		}
+		if s.m != nil && s.m.traffic != nil && targetHost != "" {
+			// Do not cool down mihomo-local if Mihomo handled upstream node rotation cleanly.
+			picked := s.m.traffic.LastPickedProxy(targetHost)
+			if !(rotated && mihomoProxyURL != "" && picked == mihomoProxyURL) {
+				cd := time.Duration(intSetting(s.m.pg, settingProxyHealthCooldown, defaultProxyHealthCooldown)) * time.Minute
+				if broken := s.m.traffic.ProxyPoolReportBad(targetHost, cd); broken != "" {
+					rotated = true
+				}
+			}
+		}
+		return rotated
+	}
+	s.engine.SetEgressRotateHook(rotateEgressFn)
+	agent.SetEgressRotateHook(func(taskID int64, targetHost, reason string) bool {
+		return rotateEgressFn(strconv.FormatInt(taskID, 10), targetHost, reason)
+	})
+	if m.traffic != nil {
+		var trafficRotateLast sync.Map // host -> int64 unix seconds (debounce proxy block storms)
+		m.traffic.SetOnProxyBlock(func(host string, status int, wafVendor string) {
+			nowSec := time.Now().Unix()
+			if prev, ok := trafficRotateLast.Load(host); ok {
+				if pSec, _ := prev.(int64); nowSec-pSec < 10 {
+					return
+				}
+			}
+			trafficRotateLast.Store(host, nowSec)
+			reason := fmt.Sprintf("proxy_http_%d_%s", status, wafVendor)
+			rotateEgressFn("0", host, reason)
+		})
+	}
+	reCSRFRenewMeta := regexp.MustCompile(`(?is)<meta[^>]+name=["'](?:csrf-token|_csrf|xsrf-token)["'][^>]+content=["']([^"']+)["']`)
+	reCSRFRenewInput := regexp.MustCompile(`(?is)<input[^>]+name=["'](?:_csrf|csrf_token|authenticity_token)["'][^>]+value=["']([^"']+)["']`)
+	refreshAuthFn := func(ctx context.Context, taskID int64) bool {
+		if s.vault == nil {
+			return false
+		}
+		expired, expiringSoon, err := s.vault.CheckCredentialExpiry(ctx, taskID, 5*time.Minute)
+		if err != nil {
+			return false
+		}
+		candidates := make([]struct {
+			id   int64
+			kind string
+			user string
+			priv string
+			meta map[string]any
+		}, 0, len(expired)+len(expiringSoon))
+		seenIDs := map[int64]bool{}
+		for _, it := range append(expired, expiringSoon...) {
+			if seenIDs[it.ID] {
+				continue
+			}
+			seenIDs[it.ID] = true
+			m := map[string]any{}
+			if len(it.Meta) > 0 {
+				_ = json.Unmarshal(it.Meta, &m)
+			}
+			candidates = append(candidates, struct {
+				id   int64
+				kind string
+				user string
+				priv string
+				meta map[string]any
+			}{id: it.ID, kind: it.Kind, user: it.Username, priv: it.Privilege, meta: m})
+		}
+		// Also inspect live task credentials carrying OAuth2 refresh_token/csrf_url even without explicit Expiry
+		if len(candidates) == 0 {
+			if allCreds, lErr := s.vault.List(ctx, taskID, 0, ""); lErr == nil {
+				for _, it := range allCreds {
+					if seenIDs[it.ID] || len(it.Meta) == 0 {
+						continue
+					}
+					m := map[string]any{}
+					if json.Unmarshal(it.Meta, &m) == nil {
+						_, hasRT := m["refresh_token"]
+						_, hasCSRF := m["csrf_url"]
+						_, hasLogin := m["login_url"]
+						if hasRT || hasCSRF || hasLogin {
+							seenIDs[it.ID] = true
+							candidates = append(candidates, struct {
+								id   int64
+								kind string
+								user string
+								priv string
+								meta map[string]any
+							}{id: it.ID, kind: it.Kind, user: it.Username, priv: it.Privilege, meta: m})
+						}
+					}
+				}
+			}
+		}
+
+		gov := agent.GetOrInitTaskBountyGovernor(taskID)
+		proxyAddr := ""
+		if s.m != nil {
+			proxyAddr = s.m.ProxyAddr()
+		}
+		httpClient, cErr := agent.NewTaskScopedHTTPClient(taskID, 8*time.Second, proxyAddr, false)
+		if cErr != nil {
+			return false
+		}
+		renewedCount := 0
+
+		for _, c := range candidates {
+			sessionName, _ := c.meta["session"].(string)
+			if sessionName == "" {
+				sessionName = strings.TrimSpace(c.priv)
+			}
+			tokenURL, _ := c.meta["token_url"].(string)
+			refreshTok, _ := c.meta["refresh_token"].(string)
+			if refreshTok == "" && strings.EqualFold(c.kind, "refresh_token") {
+				if revealed, rErr := s.vault.Reveal(ctx, c.id, taskID, "auto-auth-refresh"); rErr == nil && revealed != nil {
+					refreshTok = revealed.Secret
+				}
+			}
+
+			// 1) OAuth2 refresh_token exchange (strictly scope & SSRF guarded)
+			if tokenURL != "" && refreshTok != "" {
+				if allowed, reason := gov.ValidateTarget(tokenURL); allowed {
+					form := url.Values{}
+					form.Set("grant_type", "refresh_token")
+					form.Set("refresh_token", refreshTok)
+					if cid, ok := c.meta["client_id"].(string); ok && cid != "" {
+						form.Set("client_id", cid)
+					}
+					if csec, ok := c.meta["client_secret"].(string); ok && csec != "" {
+						form.Set("client_secret", csec)
+					}
+					req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+					if rErr == nil {
+						req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+						req.Header.Set("Accept", "application/json")
+						if resp, dErr := httpClient.Do(req); dErr == nil {
+							rawResp, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+							_ = resp.Body.Close()
+							if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+								var tokBody map[string]any
+								if json.Unmarshal(rawResp, &tokBody) == nil {
+									if accessTok, ok := tokBody["access_token"].(string); ok && accessTok != "" {
+										hdrs := map[string]string{"Authorization": "Bearer " + accessTok}
+										agent.UpdateTaskSessionAuth(taskID, sessionName, hdrs, resp.Cookies())
+										if rt := agent.GetTaskCRSRuntime(taskID, nil); rt != nil {
+											_ = rt.RecordAuthArtifact(agent.CRSAuthArtifact{
+												Kind:          "bearer",
+												PrincipalTier: sessionName,
+												Header:        "Authorization",
+												Value:         "Bearer " + accessTok,
+												OriginURL:     tokenURL,
+											})
+										}
+										newMeta := map[string]any{}
+										for k, v := range c.meta {
+											newMeta[k] = v
+										}
+										if nextRT, ok := tokBody["refresh_token"].(string); ok && nextRT != "" {
+											newMeta["refresh_token"] = nextRT
+										}
+										var expPtr *time.Time
+										if expSec, ok := tokBody["expires_in"].(float64); ok && expSec > 0 {
+											t := time.Now().Add(time.Duration(expSec) * time.Second)
+											expPtr = &t
+										}
+										metaBytes, _ := json.Marshal(newMeta)
+										_, _ = s.vault.Save(ctx, vault.SaveInput{
+											TaskID:    taskID,
+											Kind:      "bearer",
+											Username:  c.user,
+											Secret:    accessTok,
+											Privilege: c.priv,
+											Meta:      metaBytes,
+											ExpiresAt: expPtr,
+										}, "auto-auth-refresh")
+										renewedCount++
+									}
+								}
+							}
+						}
+					}
+				} else {
+					log.Printf("[vault-refresh] blocked OAuth token_url=%s: %s", tokenURL, reason)
+				}
+			}
+
+			// 2) Live CSRF meta/cookie renewal if csrf_url is declared
+			if csrfURL, _ := c.meta["csrf_url"].(string); csrfURL != "" {
+				if allowed, reason := gov.ValidateTarget(csrfURL); allowed {
+					req, rErr := http.NewRequestWithContext(ctx, http.MethodGet, csrfURL, nil)
+					if rErr == nil {
+						if resp, dErr := httpClient.Do(req); dErr == nil {
+							rawPage, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+							_ = resp.Body.Close()
+							hdrs := map[string]string{}
+							if m := reCSRFRenewMeta.FindSubmatch(rawPage); len(m) > 1 {
+								hdrs["X-CSRF-Token"] = string(bytes.TrimSpace(m[1]))
+							} else if m := reCSRFRenewInput.FindSubmatch(rawPage); len(m) > 1 {
+								hdrs["X-CSRF-Token"] = string(bytes.TrimSpace(m[1]))
+							}
+							if len(hdrs) > 0 || len(resp.Cookies()) > 0 {
+								agent.UpdateTaskSessionAuth(taskID, sessionName, hdrs, resp.Cookies())
+								renewedCount++
+							}
+						}
+					}
+				} else {
+					log.Printf("[vault-refresh] blocked csrf_url=%s: %s", csrfURL, reason)
+				}
+			}
+
+			// 3) Live form / JSON / TOTP re-login replay when login_url is declared
+			if executeFormOrJSONLoginRefresh(
+				ctx, httpClient, gov, s.vault, taskID,
+				c.id, c.kind, c.user, c.priv, sessionName,
+				c.meta, reCSRFRenewMeta, reCSRFRenewInput,
+			) {
+				renewedCount++
+			}
+		}
+
+		if renewedCount > 0 {
+			log.Printf("[vault-refresh] task=%d actively renewed %d auth/CSRF bindings", taskID, renewedCount)
+			return true
+		}
+		if len(expired) > 0 || len(expiringSoon) > 0 {
+			log.Printf("[vault-refresh] task=%d detected %d expired and %d expiring-soon credentials", taskID, len(expired), len(expiringSoon))
+			agent.GetTaskBlackboard(taskID).RecordFailure(agent.FailureClassification{
+				Class:     agent.FailAuthStale,
+				Pivots:    []string{"replay_login", "refresh_vault_credential"},
+				Directive: fmt.Sprintf("Vault detected %d expired / %d expiring credentials; trigger session re-auth before continuing.", len(expired), len(expiringSoon)),
+			})
+			return true
+		}
+		return false
+	}
+	s.engine.SetAuthRefreshHook(func(ctx context.Context, t *Task) bool {
+		if t == nil {
+			return false
+		}
+		tid, _ := strconv.ParseInt(t.ID, 10, 64)
+		return refreshAuthFn(ctx, tid)
+	})
+	agent.SetCheckpointAuthRefreshHook(refreshAuthFn)
+	agent.SetMarkerKeyVaultHooks(
+		func(taskID int64) string {
+			if s.vault == nil || taskID <= 0 {
+				return ""
+			}
+			ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+			defer cancel()
+			items, err := s.vault.List(ctx, taskID, 0, "key")
+			if err != nil {
+				return ""
+			}
+			for _, it := range items {
+				if it.TaskID == taskID && it.Username == "artex_marker_hmac_key" {
+					if full, gerr := s.vault.Get(ctx, it.ID, taskID); gerr == nil && full != nil && strings.TrimSpace(full.Secret) != "" {
+						return strings.TrimSpace(full.Secret)
+					}
+				}
+			}
+			return ""
+		},
+		func(taskID int64, hexKey string) {
+			if s.vault == nil || taskID <= 0 || strings.TrimSpace(hexKey) == "" {
+				return
+			}
+			ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+			defer cancel()
+			if items, err := s.vault.List(ctx, taskID, 0, "key"); err == nil {
+				for _, it := range items {
+					if it.TaskID == taskID && it.Username == "artex_marker_hmac_key" {
+						return
+					}
+				}
+			}
+			_, _ = s.vault.Save(ctx, vault.SaveInput{
+				TaskID:    taskID,
+				Kind:      "key",
+				Username:  "artex_marker_hmac_key",
+				Secret:    strings.TrimSpace(hexKey),
+				Privilege: "system",
+				Note:      "Per-task HMAC evidence verification key",
+			}, "crs_runtime")
+		},
+	)
+	s.initTLS()
+	s.captureBaseRuntime()
+	s.listeners = listener.NewManager()
+	agent.SetListenerManager(s.listeners)
+	s.egress = egress.NewManager()
 	s.initSideQuestions()
 	s.wireCRSPersistence()
 	s.initAuthSecurity()
+	llmpresets.InitCache(dataDir)
+	agent.SetOAST(m.OAST())
+	if m.pg != nil {
+		if vs, verr := vault.Open(keyDir, dataDir, m.pg); verr != nil {
+			log.Printf("[vault] 初始化失败（凭据保险库不可用）: %v", verr)
+		} else {
+			s.vault = vs
+		}
+		if s.vault != nil {
+			s.c2native = c2native.New(m.pg, s.c2SecretResolver)
+			agent.SetNativeC2Store(s)
+			agent.SetPayloadLabStore(s)
+			s.goBackground(func() { s.c2native.ResumeRunning(s.ctx) })
+		}
+	}
+	agent.SetConnectBackResolver(func(port int) agent.ConnectBack {
+		cb := s.ResolveConnectBack(port)
+		return agent.ConnectBack{Mode: cb.Mode, LHOST: cb.LHOST, LPORT: cb.LPORT, Via: cb.Via}
+	})
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
 	s.applyRetryPolicy()
@@ -186,7 +574,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Wire DB-stored prompt templates into the agents (新版方案 §3.3 / §5a). With no
 	// override row, agents keep their built-in defaults — behavior is unchanged.
 	if m.pg != nil {
-		agent.PromptOverride = func(key string) (string, bool) {
+		agent.SetPromptOverride(func(key string) (string, bool) {
 			a, err := m.pg.GetAgentByKey(key)
 			if err != nil || a == nil {
 				return "", false
@@ -196,7 +584,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				return "", false
 			}
 			return t, true
-		}
+		})
 		// Wire DB-stored wrap-up (settlement) prompts. Empty column → built-in default.
 		agent.WrapupOverride = func(key string) (string, bool) {
 			a, err := m.pg.GetAgentByKey(key)
@@ -205,9 +593,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return a.WrapupPrompt, true
 		}
-		// Wire DB-stored wrap-up turn budgets. 0 / missing → built-in per-agent default.
+		// Wire DB-stored wrap-up turn budgets. 0 on an existing worker_<role> row stays unlimited unless missing.
 		agent.WrapupMaxTurnsOverride = func(key string) (int, bool) {
 			a, err := m.pg.GetAgentByKey(key)
+			if (err != nil || a == nil) && strings.HasPrefix(key, "worker_") {
+				a, err = m.pg.GetAgentByKey("worker")
+			}
 			if err != nil || a == nil || a.WrapupMaxTurns <= 0 {
 				return 0, false
 			}
@@ -229,19 +620,39 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
-		domainReg := buildDomainReg(m.Assets())
+		agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
+		agent.SetKBStore(m.pg.KB())
+		if seeded, skipped, errs := m.pg.SeedKBPacks(s.skillDir); seeded > 0 || skipped > 0 || len(errs) > 0 {
+			log.Printf("[kb] 内容包播种：新增 %d、已存在跳过 %d、失败 %d", seeded, skipped, len(errs))
+			for _, err := range errs {
+				log.Printf("[kb] 内容包失败：%v", err)
+			}
+		}
+		s.goBackground(func() {
+			n, err := m.pg.KB().BackfillDerived(s.ctx)
+			if err != nil {
+				log.Printf("[kb] search_text 回填中断（已完成 %d 条）：%v", n, err)
+			}
+		})
+		domainReg := buildDomainReg(s, m.Assets(), m.pg)
 		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools() // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
+		s.goBackground(s.recoverEmptyFindingReports)
+		s.goBackground(s.recoverPendingPreviews)
+		s.startVisionProbeBackfill()
+		s.goBackground(s.llmQuotaLoop)
 		go s.evidenceStore().RunGC(s.ctx)
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
 		go newNotifier(s).Run(s.ctx)
+		s.startCleanupWorker(s.ctx)
+		s.startTrafficRetentionWorker()
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
 		go s.discoverEmptyMCPsOnStartup()
@@ -263,11 +674,41 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	} else {
 		log.Printf("[engine] no LLM provider configured — engine idle until set via /api/llm or env")
 	}
+	s.applyResourcePlan()
 	s.restoreTaskRuntimes()
+	s.startPeakValleyScheduler(ctx)
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
+	s.StartHostdReconcile()
+	s.goBackground(func() { s.resourceLoop(ctx) })
 	s.wireInterceptReviewer() // LLM 兜底审批:未命中拦截规则的命令交给模型判定
 	return s
+}
+
+func (s *Server) goBackground(fn func()) {
+	s.bg.Add(1)
+	go func() {
+		defer s.bg.Done()
+		fn()
+	}()
+}
+
+// Shutdown stops background loops started by New and waits for them to exit.
+func (s *Server) Shutdown() {
+	if s == nil {
+		return
+	}
+	s.stopOnce.Do(func() {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		if s.engine != nil {
+			s.engine.StopAll()
+		}
+		s.archiveWG.Wait()
+		s.stopPreviewWorker()
+		s.bg.Wait()
+	})
 }
 
 // Restored deadline and worker loops must inherit the same context as new tasks,
@@ -299,18 +740,44 @@ func (s *Server) restoreTaskRuntimes() {
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+			if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+				if rt := agent.GetTaskCRSRuntime(tid, m.PrimitiveStore()); rt != nil {
+					if m.dir != "" {
+						rt.SetWorkRoot(filepath.Join(m.dir, "tasks", fmt.Sprintf("%d", tid)))
+					}
+					// Ordered boot: hydrate ProgramProfile, BountyScopePolicy & event notifier BEFORE RestoreFromCheckpoint
+					if m.pg != nil {
+						if pp, found, perr := m.pg.GetTaskProgramProfile(t.ID); perr == nil && found && pp != nil {
+							agent.RegisterTaskProgramProfile(tid, pp)
+							agent.ConfigureProgramRPS(tid, pp.RPS)
+						}
+					}
+					agent.RegisterTaskCredentialResolver(tid, s)
+					rt.SetEventNotifier(t.NotifyCRSEvent)
+					if !lifecycle.Paused {
+						authFn, oastFn := agent.BuildAPIFuzzCallbacksForTask(tid, m.Assets(), t.Store)
+						rf, ra := rt.RestoreFromCheckpoint(authFn, oastFn)
+						if rf > 0 || ra > 0 {
+							log.Printf("[crs] task %s 从检查点恢复持续模糊测试：fuzz=%d api_fuzz=%d", t.ID, rf, ra)
+						}
+					}
+				}
+			}
 			s.engine.Run(s.ctx, t)
 		}
 	}
 }
 
-// agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
-// also the fallback when no DB or no row).
+// agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited).
+// Preserves explicit 0 (unlimited) on worker_<role> rows and only falls back when no role row exists.
 func (s *Server) agentMaxTurns(key string) int {
 	if s.m.pg == nil {
 		return 0
 	}
 	a, err := s.m.pg.GetAgentByKey(key)
+	if (err != nil || a == nil) && strings.HasPrefix(key, "worker_") {
+		a, err = s.m.pg.GetAgentByKey("worker")
+	}
 	if err != nil || a == nil {
 		return 0
 	}
@@ -319,11 +786,15 @@ func (s *Server) agentMaxTurns(key string) int {
 
 // agentRunSeconds returns the configured wall-clock run budget (seconds) for an
 // agent key (0 = unlimited; 1200 fallback when no DB or no row, matching schema).
+// Preserves explicit 0 (unlimited) on worker_<role> rows and only falls back when no role row exists.
 func (s *Server) agentRunSeconds(key string) int {
-	if s.m.pg == nil {
+	if s == nil || s.m == nil || s.m.pg == nil {
 		return 1200
 	}
 	a, err := s.m.pg.GetAgentByKey(key)
+	if (err != nil || a == nil) && strings.HasPrefix(key, "worker_") {
+		a, err = s.m.pg.GetAgentByKey("worker")
+	}
 	if err != nil || a == nil {
 		return 1200
 	}
@@ -344,6 +815,8 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.UserAgent = p.UserAgent
+	cfg.Vision = profileVision(p)
 	s.applyProfileRetry(&cfg, p)
 	if cfg.APIKey == "" {
 		return cfg, false
@@ -369,6 +842,8 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	var maxTokens int
 	var maxTokensField string
 	var sessionHeaderKey string
+	var userAgent string
+	var visionMode string
 	var retry db.RetryOverride
 	if profs, _ := s.m.pg.ListProfiles(); profs != nil {
 		for _, p := range profs {
@@ -376,6 +851,8 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 				id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
 				maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
 				sessionHeaderKey = p.SessionHeaderKey
+				userAgent = p.UserAgent
+				visionMode = p.VisionMode
 				retry = p.Retry
 				break
 			}
@@ -387,12 +864,17 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey,
+		UserAgent: userAgent, VisionMode: visionMode,
 		Retry: retry,
 	})
 	if err != nil {
 		return err
 	}
-	return s.m.pg.SetActiveProfile(newID)
+	if err := s.m.pg.SetActiveProfile(newID); err != nil {
+		return err
+	}
+	s.scheduleVisionProbe(newID)
+	return nil
 }
 
 // reapplyActiveProfile hot-reloads the engine from the active DB profile so that
@@ -488,10 +970,12 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(每 run 读)
+	s.chatAgent.SetVision(func() bool { return cfg.Vision })
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmOn = true
 	s.cfgMu.Unlock()
+	agent.SetGlobalLLMRepairHook(s.buildLLMRepairHook())
 	s.invalidateTaskAgents()
 
 	// wake the active task so a task created while idle starts exploring.
@@ -499,6 +983,51 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		t.Notify()
 	}
 	return nil
+}
+
+func (s *Server) buildLLMRepairHook() remediation.LLMRepairFunc {
+	return func(ctx context.Context, req remediation.LLMRepairRequest) (string, error) {
+		prov, _, ok := s.globalProvider()
+		if !ok || prov == nil {
+			return "", fmt.Errorf("llm provider not configured")
+		}
+		orig := req.OriginalCode
+		if len(orig) > 12000 {
+			orig = orig[:12000]
+		}
+		diag := req.Diagnostics
+		if len(diag) > 3000 {
+			diag = diag[:3000]
+		}
+		prompt := fmt.Sprintf(
+			"Target File: %s\nVulnerability Class: %s\nFault Line: %d\nAttempt: %d\n\nPrevious Diagnostics:\n%s\n\nOriginal Source:\n```c\n%s\n```\n\nOutput ONLY a valid unified diff patch (`--- a/...` / `+++ b/...`) fixing the vulnerability without breaking benign functionality.",
+			req.SourceFile, req.VulnClass, req.FaultLine, req.Attempt, diag, orig,
+		)
+		callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+		msg, _, _, err := prov.Complete(callCtx, llm.CompletionRequest{
+			System:    []string{"You are an automated program repair engine generating minimal, surgical unified diffs verified by compile/test + PoV neutralization."},
+			Messages:  []llm.Message{llm.UserText(prompt)},
+			MaxTokens: 2000,
+			Thinking:  "disabled",
+		})
+		if err != nil {
+			return "", err
+		}
+		raw := strings.TrimSpace(msg.Text())
+		// Strip Markdown fences if the model wrapped the unified diff.
+		if strings.HasPrefix(raw, "```") {
+			lines := strings.Split(raw, "\n")
+			if len(lines) >= 2 {
+				lines = lines[1:]
+				if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "```" {
+					lines = lines[:len(lines)-1]
+				}
+				raw = strings.Join(lines, "\n")
+			}
+		}
+		return strings.TrimSpace(raw), nil
+	}
 }
 
 // loadProfileConfig builds an agent.Config from a specific profile id (with its key).
@@ -516,6 +1045,8 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.UserAgent = p.UserAgent
+	cfg.Vision = profileVision(p)
 	s.applyProfileRetry(&cfg, p)
 	if cfg.APIKey == "" {
 		return cfg, false
@@ -532,6 +1063,11 @@ func (s *Server) effectiveProfileForAgent(agentKey string, pinID *int64) *int64 
 	if s.m.pg != nil && agentKey != "" {
 		if a, _ := s.m.pg.GetAgentByKey(agentKey); a != nil && a.LLMProfileID != nil {
 			return a.LLMProfileID
+		}
+		if strings.HasPrefix(agentKey, "worker_") {
+			if w, _ := s.m.pg.GetAgentByKey("worker"); w != nil && w.LLMProfileID != nil {
+				return w.LLMProfileID
+			}
 		}
 	}
 	return pinID
@@ -630,6 +1166,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(每 run 读)
+	ca.SetVision(func() bool { return cfg.Vision })
 	s.profMu.Lock()
 	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
 		ca = ex
@@ -666,13 +1203,18 @@ func (s *Server) Handler() http.Handler {
 
 	// Auth routes — exempt from JWT check (handled in requireAuth / auth handlers)
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
+	mux.HandleFunc("GET /api/auth/session", s.authSession)
 	mux.HandleFunc("POST /api/auth/init", s.authInit)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.authLogout)
+	mux.HandleFunc("POST /api/auth/logout-all", s.authLogoutAll)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 	mux.HandleFunc("POST /api/auth/sse-ticket", s.authSSETicket)
+	mux.HandleFunc("POST /api/sessions/revoke-all", s.authLogoutAll)
+	mux.HandleFunc("POST /api/sessions/revoke-current", s.authLogout)
 
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/version", s.version)
 	mux.HandleFunc("GET /api/security/audit", s.securityAudit)
 	mux.HandleFunc("GET /api/sandbox/status", s.sandboxStatus)
 	mux.HandleFunc("POST /api/sandbox/verify", s.sandboxVerify)
@@ -688,6 +1230,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/update/rollback", s.updateRollback)
 	mux.HandleFunc("GET /api/update/stream", s.updateStream)
 
+	mux.HandleFunc("GET /api/vulnintel/status", s.vulnintelStatus)
+	mux.HandleFunc("PUT /api/vulnintel/config", s.vulnintelSaveConfig)
+	mux.HandleFunc("POST /api/vulnintel/sync", s.vulnintelSyncNow)
+	mux.HandleFunc("POST /api/vulnintel/sync/cancel", s.vulnintelSyncCancel)
+	mux.HandleFunc("POST /api/vulnintel/probe", s.vulnintelProbe)
+
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("GET /api/task-categories", s.pgListTaskCategories)
@@ -702,6 +1250,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}", s.getTask)
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.updateTaskMetadata)
 	mux.HandleFunc("PATCH /api/tasks/{id}/category", s.updateTaskCategory)
+	mux.HandleFunc("GET /api/tasks/{id}/program-profile", s.getTaskProgramProfile)
+	mux.HandleFunc("PUT /api/tasks/{id}/program-profile", s.putTaskProgramProfile)
+	mux.HandleFunc("GET /api/tasks/{id}/plan-review", s.planReviewGet)
+	mux.HandleFunc("POST /api/tasks/{id}/plan-review", s.planReviewCreate)
+	mux.HandleFunc("POST /api/tasks/{id}/autopilot", s.taskAutopilot)
+	mux.HandleFunc("POST /api/tasks/{id}/auth-check", s.taskAuthCheck)
+	mux.HandleFunc("GET /api/tasks/{id}/credentials", s.pgTaskCredentials)
+	mux.HandleFunc("POST /api/tasks/{id}/credentials", s.pgCreateTaskCredential)
+	mux.HandleFunc("PUT /api/tasks/{id}/credentials/{cid}", s.pgUpdateTaskCredential)
+	mux.HandleFunc("DELETE /api/tasks/{id}/credentials/{cid}", s.pgDeleteTaskCredential)
+	mux.HandleFunc("POST /api/tasks/{id}/credentials/{cid}/check", s.pgCheckTaskCredential)
 	// 任务级资产拦截/允许规则
 	mux.HandleFunc("GET /api/tasks/{id}/intercept-rules", s.taskInterceptListRules)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules", s.taskInterceptCreateRule)
@@ -709,6 +1268,18 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/tasks/{id}/intercept-rules/{rid}", s.taskInterceptDeleteRule)
 	mux.HandleFunc("POST /api/tasks/{id}/intercept-rules/{rid}/toggle", s.taskInterceptToggleRule)
 	mux.HandleFunc("POST /api/tasks/control/batch", s.controlTasksBatch)
+	mux.HandleFunc("POST /api/tasks/batch", s.createTasksBatch)
+	mux.HandleFunc("POST /api/tasks/{id}/restart", s.restartTask)
+	mux.HandleFunc("GET /api/sidebar-status", s.sidebarStatus)
+	mux.HandleFunc("GET /api/webshells", s.listWebshells)
+	mux.HandleFunc("POST /api/webshells", s.createWebshell)
+	mux.HandleFunc("POST /api/webshells/probe-all", s.probeAllWebshells)
+	mux.HandleFunc("PUT /api/webshells/{id}", s.updateWebshell)
+	mux.HandleFunc("DELETE /api/webshells/{id}", s.deleteWebshell)
+	mux.HandleFunc("POST /api/webshells/{id}/exec", s.execWebshell)
+	mux.HandleFunc("POST /api/webshells/{id}/probe", s.probeWebshell)
+	mux.HandleFunc("POST /api/webshells/{id}/register-asset", s.registerWebshellAsset)
+	mux.HandleFunc("GET /api/webshells/{id}/audit", s.webshellAudit)
 	mux.HandleFunc("GET /api/task-archives", s.listTaskArchives)
 	mux.HandleFunc("GET /api/task-archives/{id}", s.getTaskArchive)
 	mux.HandleFunc("POST /api/tasks/{id}/archive", s.queueTaskArchive)
@@ -744,12 +1315,25 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // 约束管理:修改约束
 	mux.HandleFunc("DELETE /api/tasks/{id}/constraints/{cid}", s.deleteConstraint) // 约束管理:删除约束
 	mux.HandleFunc("POST /api/tasks/{id}/control", s.control)
+	mux.HandleFunc("GET /api/tasks/{id}/artifacts", s.listTaskArtifacts)
+	mux.HandleFunc("PATCH /api/tasks/{id}/artifacts/{aid}", s.patchTaskArtifact)
+	mux.HandleFunc("DELETE /api/tasks/{id}/artifacts/{aid}", s.deleteTaskArtifact)
+	mux.HandleFunc("POST /api/tasks/{id}/artifacts/scan", s.scanTaskArtifacts)
+	mux.HandleFunc("POST /api/tasks/{id}/artifacts/auto-bind", s.autoBindArtifacts)
+	mux.HandleFunc("GET /api/tasks/{id}/artifacts/export", s.exportTaskArtifacts)
+	mux.HandleFunc("GET /api/tasks/{id}/artifacts/{aid}", s.serveTaskArtifact)
+	mux.HandleFunc("GET /api/tasks/{id}/artifacts/{aid}/preview/{page}", s.serveArtifactPreview)
+	mux.HandleFunc("GET /api/tasks/{id}/artifacts/{aid}/data-preview", s.serveArtifactDataPreview)
+	mux.HandleFunc("POST /api/tasks/{id}/artifacts/{aid}/preview", s.regenerateArtifactPreview)
 	mux.HandleFunc("GET /api/tasks/{id}/crs", s.taskCRSOverview)
 	mux.HandleFunc("POST /api/tasks/{id}/crs/blackboard/breakthrough", s.taskCRSBreakthrough)
 	mux.HandleFunc("POST /api/tasks/{id}/crs/blackboard/promote", s.taskCRSPromoteChain)
 	mux.HandleFunc("PUT /api/tasks/{id}/bounty-scope", s.taskUpdateBountyScope)
 	mux.HandleFunc("POST /api/tasks/{id}/crs/fuzz/{sessionID}/stop", s.taskCRSStopFuzzSession)
+	mux.HandleFunc("POST /api/tasks/{id}/crs/api-fuzz/{sessionID}/stop", s.taskCRSStopAPIFuzzSession)
 	mux.HandleFunc("PUT /api/tasks/{id}/playwright-profile", s.taskSetPlaywrightProfile)
+	mux.HandleFunc("GET /api/tasks/{id}/crs/burp/status", s.taskCRSBurpStatus)
+	mux.HandleFunc("POST /api/tasks/{id}/crs/burp/sync-scope", s.taskCRSBurpSyncScope)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
@@ -761,6 +1345,22 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm", s.getLLM)
 	mux.HandleFunc("POST /api/llm", s.setLLM)
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
+	mux.HandleFunc("GET /api/tokens/cost", s.pgUsageCost)
+	mux.HandleFunc("GET /api/tools/inventory", s.toolsInventory)
+	mux.HandleFunc("GET /api/agents/{key}/llm-prompt-overrides", s.pgAgentPromptOverrides)
+	mux.HandleFunc("PUT /api/agents/{key}/llm-prompt-overrides/{profile_id}", s.pgSaveAgentPromptOverride)
+	mux.HandleFunc("DELETE /api/agents/{key}/llm-prompt-overrides/{profile_id}", s.pgDeleteAgentPromptOverride)
+	mux.HandleFunc("GET /api/agents/{key}/llm-route", s.pgAgentLLMRoute)
+	mux.HandleFunc("POST /api/llm/vision-probe", s.llmVisionProbe)
+	mux.HandleFunc("GET /api/llm/quotas", s.listLLMQuotas)
+	mux.HandleFunc("POST /api/llm/quotas/refresh", s.refreshAllLLMQuotas)
+	mux.HandleFunc("POST /api/llm/profiles/{id}/quota", s.saveLLMQuota)
+	mux.HandleFunc("POST /api/llm/profiles/{id}/quota/refresh", s.refreshLLMQuotaHandler)
+	mux.HandleFunc("GET /api/llm/presets", s.llmPresets)
+	mux.HandleFunc("GET /api/llm/model-meta", s.llmModelMeta)
+	mux.HandleFunc("POST /api/llm/check", s.llmCheck)
+	mux.HandleFunc("POST /api/llm/url-hint", s.llmURLHint)
+	mux.HandleFunc("POST /api/llm/probe", s.llmProbe)
 
 	// asset system
 	mux.HandleFunc("GET /api/assets", s.listAssets)
@@ -782,6 +1382,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/asset-tree", s.findingAssetTree)
 	mux.HandleFunc("GET /api/exploration/findings/stats", s.findingStats)
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
+	mux.HandleFunc("GET /api/report/export", s.exportTaskDocx)
+	mux.HandleFunc("GET /api/findings/{id}/export", s.exportFindingDocx)
+	mux.HandleFunc("GET /api/findings/{id}/regression", s.findingRegression)
+	mux.HandleFunc("POST /api/findings/{id}/regression/check", s.checkFindingRegression)
 	s.registerFindingTraffic(mux)
 	mux.HandleFunc("GET /api/exploration/findings/{id}", s.getFinding)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/lineage", s.findingLineage)
@@ -814,6 +1418,74 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/traffic/all", s.deleteAllTraffic)
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/blob", s.getTrafficBlob)
+	mux.HandleFunc("GET /api/traffic/retention", s.getTrafficRetention)
+	mux.HandleFunc("POST /api/traffic/retention", s.runTrafficRetentionHandler)
+	mux.HandleFunc("GET /api/cleanup/jobs", s.listCleanupJobs)
+	mux.HandleFunc("POST /api/cleanup/jobs/{id}/retry", s.retryCleanupJob)
+	mux.HandleFunc("GET /api/diagnostics/export", s.handleDiagnosticsExport)
+	mux.HandleFunc("GET /api/resource", s.resourceGet)
+	mux.HandleFunc("PUT /api/resource", s.resourcePut)
+	mux.HandleFunc("POST /api/resource/retune", s.resourceRetune)
+	mux.HandleFunc("GET /api/hostenv/status", s.hostenvStatus)
+	mux.HandleFunc("PUT /api/hostenv/sources", s.hostenvSaveSources)
+	mux.HandleFunc("POST /api/hostenv/install", s.hostenvInstall)
+	mux.HandleFunc("POST /api/hostenv/install-batch", s.hostenvInstallBatch)
+	mux.HandleFunc("GET /api/hostenv/jobs/{id}", s.hostenvJob)
+	mux.HandleFunc("POST /api/hostenv/jobs/{id}/cancel", s.hostenvCancel)
+	mux.HandleFunc("POST /api/hostenv/proxy-check", s.hostenvProxyCheck)
+	mux.HandleFunc("GET /api/hostenv/fix", s.hostFixGet)
+	mux.HandleFunc("POST /api/hostenv/fix", s.hostFixCreate)
+	mux.HandleFunc("GET /api/c2/config", s.c2ConfigGet)
+	mux.HandleFunc("PUT /api/c2/config", s.c2ConfigPut)
+	mux.HandleFunc("GET /api/listeners", s.listenerList)
+	mux.HandleFunc("POST /api/listeners", s.listenerStart)
+	mux.HandleFunc("GET /api/listeners/{name}", s.listenerSessions)
+	mux.HandleFunc("POST /api/listeners/{name}/stop", s.listenerStop)
+	mux.HandleFunc("GET /api/c2n/listeners", s.c2ListListeners)
+	mux.HandleFunc("POST /api/c2n/listeners", s.c2CreateListener)
+	mux.HandleFunc("POST /api/c2n/listeners/{id}/start", s.c2StartListener)
+	mux.HandleFunc("POST /api/c2n/listeners/{id}/stop", s.c2StopListener)
+	mux.HandleFunc("DELETE /api/c2n/listeners/{id}", s.c2DeleteListener)
+	mux.HandleFunc("POST /api/c2n/listeners/{id}/payload", s.c2GeneratePayload)
+	mux.HandleFunc("GET /api/c2n/sessions", s.c2ListSessions)
+	mux.HandleFunc("POST /api/c2n/sessions/{id}/approve", s.c2SessionApprove)
+	mux.HandleFunc("GET /api/c2n/sessions/{id}/tasks", s.c2SessionTasks)
+	mux.HandleFunc("POST /api/c2n/sessions/{id}/tasks", s.c2SessionTasks)
+	mux.HandleFunc("POST /api/c2n/tasks/{id}/approve", s.c2TaskApprove)
+	mux.HandleFunc("POST /api/c2n/tasks/{id}/cancel", s.c2TaskCancel)
+	mux.HandleFunc("GET /api/c2n/events", s.c2ListEvents)
+	mux.HandleFunc("GET /api/payload-lab/templates", s.payloadLabTemplates)
+	mux.HandleFunc("POST /api/payload-lab/build", s.payloadLabBuild)
+	mux.HandleFunc("GET /api/payload-lab/builds", s.payloadLabBuilds)
+	mux.HandleFunc("GET /api/payload-lab/builds/{id}/download", s.payloadLabDownload)
+	mux.HandleFunc("POST /api/payload-lab/scan", s.payloadLabScan)
+	mux.HandleFunc("GET /api/tasks/{id}/egress", s.taskEgress)
+	mux.HandleFunc("GET /api/tls/status", s.tlsStatus)
+	mux.HandleFunc("PUT /api/tls/settings", s.tlsSaveSettings)
+	mux.HandleFunc("POST /api/tls/import", s.tlsImport)
+	mux.HandleFunc("POST /api/tls/selfsigned", s.tlsSelfSigned)
+	mux.HandleFunc("POST /api/tls/acme", s.tlsACMECreate)
+	mux.HandleFunc("POST /api/tls/acme/cancel", s.tlsACMECancel)
+	mux.HandleFunc("GET /api/tls/ca.pem", s.tlsCA)
+	mux.HandleFunc("POST /api/tls/restart", s.tlsRestart)
+	mux.HandleFunc("GET /api/proxypool", s.proxyPoolGet)
+	mux.HandleFunc("PUT /api/proxypool", s.proxyPoolPut)
+	mux.HandleFunc("POST /api/proxypool/bulk", s.proxyPoolBulk)
+	mux.HandleFunc("POST /api/proxypool/check", s.proxyPoolCheck)
+	mux.HandleFunc("POST /api/proxypool/detect-local", s.proxyPoolDetectLocal)
+	mux.HandleFunc("POST /api/proxypool/subscription/fetch", s.proxyPoolSubscriptionFetch)
+	mux.HandleFunc("GET /api/proxypool/mihomo", s.proxyPoolMihomoStatus)
+	mux.HandleFunc("POST /api/proxypool/mihomo/install", s.proxyPoolMihomoInstall)
+	mux.HandleFunc("POST /api/proxypool/mihomo/start", s.proxyPoolMihomoStart)
+	mux.HandleFunc("POST /api/proxypool/mihomo/delays", s.proxyPoolMihomoDelays)
+	mux.HandleFunc("POST /api/proxypool/mihomo/switch", s.proxyPoolMihomoSwitch)
+	mux.HandleFunc("POST /api/proxypool/mihomo/stop", s.proxyPoolMihomoStop)
+	mux.HandleFunc("GET /api/egress/ssh", s.listSSHProviders)
+	mux.HandleFunc("POST /api/egress/ssh", s.createSSHProvider)
+	mux.HandleFunc("DELETE /api/egress/ssh/{id}", s.deleteSSHProvider)
+	mux.HandleFunc("POST /api/egress/ssh/{id}/start", s.startSSHProvider)
+	mux.HandleFunc("POST /api/egress/ssh/{id}/stop", s.stopSSHProvider)
+	mux.HandleFunc("POST /api/egress/ssh/{id}/use", s.useSSHProvider)
 	mux.HandleFunc("GET /api/commands", s.pgListCommands)
 	mux.HandleFunc("GET /api/commands/stats", s.pgToolStats) // 按工具聚合调用次数
 	mux.HandleFunc("GET /api/llm/records", s.pgListLLMRecords)
@@ -875,6 +1547,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/agents/{key}/prompts", s.pgListPromptVersions)
 	mux.HandleFunc("GET /api/agents/{key}/variables", s.pgPromptVars)
 	mux.HandleFunc("POST /api/agents/{key}/prompt/preview", s.pgPreviewPrompt)
+	mux.HandleFunc("GET /api/agents/{key}/prompt/chain", s.pgAgentPromptChain)
+	mux.HandleFunc("GET /api/agents/{key}/llm-effort-overrides", s.pgAgentEffortOverrides)
+	mux.HandleFunc("PUT /api/agents/{key}/llm-effort-overrides/{profile_id}", s.pgSaveAgentEffortOverride)
+	mux.HandleFunc("DELETE /api/agents/{key}/llm-effort-overrides/{profile_id}", s.pgDeleteAgentEffortOverride)
 	mux.HandleFunc("GET /api/agents/{key}/visibility", s.pgGetAgentVisibility)
 	mux.HandleFunc("PUT /api/agents/{key}/visibility", s.pgSetAgentVisibility)
 	// 内置工具目录（描述/参数默认值可改、按 agent 绑定；key 与 handler 在代码层）
@@ -968,6 +1644,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/playwright/states", s.pwImportState)
 	mux.HandleFunc("DELETE /api/playwright/states/{name}", s.pwDeleteState)
 
+	// 知识库（KB v2）：管理页列表/统计/facets + 检索质量摘要。
+	mux.HandleFunc("GET /api/knowledge", s.kbList)
+	mux.HandleFunc("POST /api/knowledge", s.kbCreate)
+	mux.HandleFunc("GET /api/knowledge/stats", s.kbStats)
+	mux.HandleFunc("GET /api/knowledge/facets", s.kbFacets)
+	mux.HandleFunc("GET /api/knowledge/retrieval-stats", s.kbRetrievalStats)
+	mux.HandleFunc("PATCH /api/knowledge/{id}", s.kbUpdate)
+	mux.HandleFunc("DELETE /api/knowledge/{id}", s.kbDelete)
+
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
@@ -981,7 +1666,16 @@ func (s *Server) Handler() http.Handler {
 // --- handlers ---
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "artex", "version": BuildVersion})
+	out := map[string]any{"ok": true, "service": "artex"}
+	if tok := extractToken(r); tok != "" && s.verifySessionJWT(tok) {
+		out["version"] = BuildVersion
+		out["web_build"] = BuildWeb
+	}
+	writeJSON(w, 200, out)
+}
+
+func (s *Server) version(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"service": "artex", "version": BuildVersion, "web_build": BuildWeb})
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
@@ -1362,9 +2056,9 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 	cfg.RatePerSecond, cfg.RatePerMinute = req.RatePerSecond, req.RatePerMinute
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
-	if k := req.ContextWindowK; k > 0 { // 0 = keep default (200K); cap at 1M
-		if k > 1000 {
-			k = 1000
+	if k := req.ContextWindowK; k > 0 { // 0 = model-inferred/default; cap at MaxContextWindowK (2048K)
+		if k > agent.MaxContextWindowK {
+			k = agent.MaxContextWindowK
 		}
 		cfg.ContextWindowK = k
 	}
@@ -1412,42 +2106,76 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		ProfileID        *int64 `json:"profile_id"`         // 测已存 profile 时传入：api_key 为空则用它存的 key
 		Streaming        *bool  `json:"streaming"`          // 省略=流式，与保存 profile 时同一套默认
 		SessionHeaderKey string `json:"session_header_key"` // 非空=测试时也带该自定义会话头，值为一次性随机 session id
+		UserAgent        string `json:"user_agent"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
 	cfg := agent.ConfigFrom(req.Provider, req.Model, req.BaseURL, req.APIKey, req.Proxy)
-	// mirror production: send the SAME thinking params so a provider that rejects the
-	// reasoning_effort/thinking field fails the test too (no false "test ok, run 400").
 	cfg.ThinkingType = req.ThinkingType
 	cfg.ReasoningEffort = req.ReasoningEffort
-	// 同理，收发模式也照该 profile 的选择来：只支持其中一种通道的端点必须在这里就
-	// 暴露，而不是等会话里才发现"测试通过的配置根本跑不动"。
 	if req.Streaming != nil {
 		cfg.Stream = *req.Streaming
 	}
-	// 自定义会话头名照该配置来：非空则测试请求也发这个头(值为一次性随机 session id，
-	// 见 TestConnection)。opencode zen 等强制要求 x-opencode-session 的端点，缺了它
-	// 直接 400，必须在测试路径上也带上，否则"对话通、测试 400"。
 	cfg.SessionHeaderKey = req.SessionHeaderKey
-	// API Key 解析优先级：表单输入 > 指定 profile 存的 key > 全局配置的 key。
-	// 已存 profile 的 key 不回传浏览器，所以测试已存配置时表单为空，需从 DB 取。
-	// 会话头名同理：表单未带时用已存 profile 的值兜底。
-	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "") {
+	cfg.UserAgent = req.UserAgent
+	usedStoredKey := false
+	boundBaseURL := ""
+	boundProxy := ""
+	if req.ProfileID != nil && (cfg.APIKey == "" || cfg.SessionHeaderKey == "" || cfg.UserAgent == "") {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
 			if cfg.APIKey == "" {
 				cfg.APIKey = p.APIKey
+				usedStoredKey = true
+				boundBaseURL = strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+				boundProxy = strings.TrimSpace(p.Proxy)
 			}
 			if cfg.SessionHeaderKey == "" {
 				cfg.SessionHeaderKey = p.SessionHeaderKey
+			}
+			if cfg.UserAgent == "" {
+				cfg.UserAgent = p.UserAgent
 			}
 		}
 	}
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()
-		cfg.APIKey = s.llmCfg.APIKey
+		if s.llmCfg.APIKey != "" {
+			cfg.APIKey = s.llmCfg.APIKey
+			usedStoredKey = true
+			boundBaseURL = strings.TrimRight(strings.TrimSpace(s.llmCfg.BaseURL), "/")
+			boundProxy = strings.TrimSpace(s.llmCfg.Proxy)
+		}
 		s.cfgMu.Unlock()
+	}
+	if usedStoredKey {
+		reqBase := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+		reqProxy := strings.TrimSpace(req.Proxy)
+		if reqBase != "" && boundBaseURL != "" && !strings.EqualFold(reqBase, boundBaseURL) {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked testLLM stored-key base_url override req=%q", reqBase))
+			writeErr(w, 403, "安全限制：不能将已保存的 API Key 发送到其他 BaseURL；如需更换端点请显式输入 api_key")
+			return
+		}
+		if reqProxy != "" && reqProxy != boundProxy {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked testLLM stored-key proxy override"))
+			writeErr(w, 403, "安全限制：不能将已保存的 API Key 通过未绑定的自定义代理转发；如需更改代理请显式输入 api_key")
+			return
+		}
+	}
+	if cfg.BaseURL != "" {
+		if err := sandbox.ValidateExternalURL(r.Context(), cfg.BaseURL, false, false, s.activeControlPorts()...); err != nil {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked testLLM base_url=%q err=%v", cfg.BaseURL, err))
+			writeErr(w, 400, "base_url 被安全策略拦截: "+err.Error())
+			return
+		}
+	}
+	if cfg.Proxy != "" {
+		if err := validateProxyURL(r.Context(), cfg.Proxy, s.activeControlPorts()...); err != nil {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked testLLM proxy=%q err=%v", cfg.Proxy, err))
+			writeErr(w, 400, "proxy 被安全策略拦截: "+err.Error())
+			return
+		}
 	}
 	if cfg.APIKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
@@ -2210,6 +2938,59 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		defer file.Close()
 		setDownload("application/zip", "findings-"+stamp+".zip")
 		http.ServeContent(w, r, "findings.zip", now, file)
+	case "docx-zip":
+		for _, f := range fs {
+			fCopy := *f
+			names := s.reportAssetNames([]*db.DBFinding{&fCopy})
+			retests, _ := s.m.pg.ListFindingRetests(fCopy.ID)
+			customer := ""
+			classification := "内部资料 · 仅限授权方"
+			if fCopy.TaskID != nil && *fCopy.TaskID > 0 {
+				if tt := s.m.ResolveTask(strconv.FormatInt(*fCopy.TaskID, 10)); tt != nil {
+					customer = s.taskCustomerNames(tt)
+				}
+			}
+			doc := report.BuildFindingDocx(report.FindingDocxInput{
+				Finding:        &fCopy,
+				GeneratedAt:    now,
+				AssetNameMap:   names,
+				Retests:        retests,
+				Customer:       customer,
+				Classification: classification,
+				ArtifactImage: func() func(int64) ([]byte, string, bool) {
+					if fCopy.TaskID == nil || *fCopy.TaskID <= 0 {
+						return nil
+					}
+					return s.artifactImageResolver(strconv.FormatInt(*fCopy.TaskID, 10), fCopy.ID)
+				}(),
+			})
+			fname := fmt.Sprintf("artex-finding-%d-%s.docx", fCopy.ID, now.Format("20060102"))
+			docFile := filepath.Join(stage, fname)
+			file, err := os.Create(docFile)
+			if err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+			if err = doc.Encode(file); err != nil {
+				file.Close()
+				writeErr(w, 500, err.Error())
+				return
+			}
+			file.Close()
+		}
+		zipPath := filepath.Join(stage, "findings-word-"+stamp+".zip")
+		if err := zipDocxFiles(stage, zipPath); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		file, err := os.Open(zipPath)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		defer file.Close()
+		setDownload("application/zip", "findings-word-"+stamp+".zip")
+		http.ServeContent(w, r, "findings-word.zip", now, file)
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
 		_, _ = w.Write(report.FindingsCSV(fs))
@@ -2968,6 +3749,7 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -3041,6 +3823,7 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -3328,6 +4111,7 @@ func (s *Server) settingsPayload() map[string]any {
 	}
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
+		"traffic_mode":             s.m.TrafficMode(),
 		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
 		"llm_record":               s.m.LLMRecordEnabled(),
 		"web_search_enabled":       on,
@@ -3355,6 +4139,21 @@ func (s *Server) settingsPayload() map[string]any {
 		"notify_enabled":             s.m.pg.GetBool(settingNotifyEnabled, true),
 		"notify_public_base_url":     notifyPublicBaseURL(s.m.pg),
 		"notify_digest_interval_min": notifyDigestIntervalMin(s.m.pg),
+		"playbook_inject_enabled":    playbookInjectFromPG(s.m.pg),
+		"variant_intents_enabled":    variantIntentsFromPG(s.m.pg),
+		"artifact_max_count":         func() int { c, _ := s.m.pg.ArtifactQuota(); return c }(),
+		"artifact_max_bytes":         func() int64 { _, b := s.m.pg.ArtifactQuota(); return b }(),
+		"autopilot_default":          s.m.pg.GetBool(settingAutopilotDefault, false),
+		"autopilot_stall_minutes":    autopilotConfigFromPG(s.m.pg).StallMinutes,
+		"autopilot_max_extensions":   autopilotConfigFromPG(s.m.pg).MaxExtensions,
+		"autopilot_extend_waves":     autopilotExtendWavesFromPG(s.m.pg),
+		"task_budget_tokens":         taskBudgetFromPG(s.m.pg).Tokens,
+		"task_budget_usd":            taskBudgetFromPG(s.m.pg).USD,
+		"task_budget_minutes":        taskBudgetFromPG(s.m.pg).Minutes,
+		"task_budget_warn_pct":       taskBudgetFromPG(s.m.pg).WarnPct,
+		"auto_resume_on_restart":     s.m.pg.GetBool(settingAutoResumeRestart, true),
+		"egress_hint":                egressHint(s.m.pg),
+		"egress_port_map":            egressPortMap(s.m.pg),
 	}
 }
 
@@ -3397,8 +4196,9 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TrafficCapture      *bool `json:"traffic_capture"`
-		AgentTrafficBinding *bool `json:"agent_traffic_binding"`
+		TrafficCapture      *bool   `json:"traffic_capture"`
+		TrafficMode         *string `json:"traffic_mode"`
+		AgentTrafficBinding *bool   `json:"agent_traffic_binding"`
 		LLMRecord           *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
@@ -3427,6 +4227,21 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NotifyEnabled    *bool   `json:"notify_enabled"`
 		NotifyBaseURL    *string `json:"notify_public_base_url"`
 		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
+		PlaybookInject   *bool   `json:"playbook_inject_enabled"`
+		VariantIntents   *bool   `json:"variant_intents_enabled"`
+		ArtifactMaxCount *int    `json:"artifact_max_count"`
+		ArtifactMaxBytes *int64  `json:"artifact_max_bytes"`
+		AutopilotDefault       *bool `json:"autopilot_default"`
+		AutopilotStallMinutes  *int  `json:"autopilot_stall_minutes"`
+		AutopilotMaxExtensions *int     `json:"autopilot_max_extensions"`
+		AutopilotExtendWaves   *int     `json:"autopilot_extend_waves"`
+		TaskBudgetTokens       *int64   `json:"task_budget_tokens"`
+		TaskBudgetUSD          *float64 `json:"task_budget_usd"`
+		TaskBudgetMinutes      *int     `json:"task_budget_minutes"`
+		TaskBudgetWarnPct      *int     `json:"task_budget_warn_pct"`
+		AutoResumeRestart      *bool    `json:"auto_resume_on_restart"`
+		EgressHint             *string  `json:"egress_hint"`
+		EgressPortMap          *string  `json:"egress_port_map"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -3454,6 +4269,132 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
 	if req.NotifyEnabled != nil {
 		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutoResumeRestart != nil {
+		if err := s.m.pg.SetBool(settingAutoResumeRestart, *req.AutoResumeRestart); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressHint != nil {
+		if err := s.m.pg.SetSetting("egress_hint", strings.TrimSpace(*req.EgressHint)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.EgressPortMap != nil {
+		if err := s.m.pg.SetSetting("egress_port_map", strings.TrimSpace(*req.EgressPortMap)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutopilotDefault != nil {
+		if err := s.m.pg.SetBool(settingAutopilotDefault, *req.AutopilotDefault); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutopilotStallMinutes != nil {
+		if *req.AutopilotStallMinutes < 3 || *req.AutopilotStallMinutes > 120 {
+			writeErr(w, 400, "autopilot_stall_minutes 必须在 3–120 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingAutopilotStallMinutes, strconv.Itoa(*req.AutopilotStallMinutes)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutopilotMaxExtensions != nil {
+		if *req.AutopilotMaxExtensions < 0 || *req.AutopilotMaxExtensions > 100 {
+			writeErr(w, 400, "autopilot_max_extensions 必须在 0–100 之间（0=不延长）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingAutopilotMaxExtensions, strconv.Itoa(*req.AutopilotMaxExtensions)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutopilotExtendWaves != nil {
+		if *req.AutopilotExtendWaves < 0 || *req.AutopilotExtendWaves > 100 {
+			writeErr(w, 400, "autopilot_extend_waves 必须在 0–100 之间（0=关闭续杯）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingAutopilotExtendWaves, strconv.Itoa(*req.AutopilotExtendWaves)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TaskBudgetTokens != nil {
+		if *req.TaskBudgetTokens != 0 && (*req.TaskBudgetTokens < 100_000 || *req.TaskBudgetTokens > 2_000_000_000) {
+			writeErr(w, 400, "task_budget_tokens 必须为 0（不限）或 100000–2000000000")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTaskBudgetTokens, strconv.FormatInt(*req.TaskBudgetTokens, 10)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TaskBudgetUSD != nil {
+		if *req.TaskBudgetUSD < 0 || *req.TaskBudgetUSD > 1_000_000 {
+			writeErr(w, 400, "task_budget_usd 必须在 0–1000000（0=不限）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTaskBudgetUSD, strconv.FormatFloat(*req.TaskBudgetUSD, 'f', 2, 64)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TaskBudgetMinutes != nil {
+		if *req.TaskBudgetMinutes < 0 || *req.TaskBudgetMinutes > 10080 {
+			writeErr(w, 400, "task_budget_minutes 必须在 0–10080（0=不限）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTaskBudgetMinutes, strconv.Itoa(*req.TaskBudgetMinutes)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TaskBudgetWarnPct != nil {
+		if *req.TaskBudgetWarnPct < 50 || *req.TaskBudgetWarnPct > 95 {
+			writeErr(w, 400, "task_budget_warn_pct 必须在 50–95")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTaskBudgetWarnPct, strconv.Itoa(*req.TaskBudgetWarnPct)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.PlaybookInject != nil {
+		if err := s.m.pg.SetSetting(settingPlaybookInject, strconv.FormatBool(*req.PlaybookInject)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.VariantIntents != nil {
+		if err := s.m.pg.SetSetting(settingVariantIntents, strconv.FormatBool(*req.VariantIntents)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.ArtifactMaxCount != nil {
+		if *req.ArtifactMaxCount <= 0 {
+			writeErr(w, 400, "artifact_max_count 必须大于 0")
+			return
+		}
+		if err := s.m.pg.SetSetting(db.SettingArtifactMaxCount, strconv.Itoa(*req.ArtifactMaxCount)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.ArtifactMaxBytes != nil {
+		if *req.ArtifactMaxBytes <= 0 {
+			writeErr(w, 400, "artifact_max_bytes 必须大于 0")
+			return
+		}
+		if err := s.m.pg.SetSetting(db.SettingArtifactMaxBytes, strconv.FormatInt(*req.ArtifactMaxBytes, 10)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -3554,7 +4495,18 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		changed = true
 	}
+	if req.TrafficMode != nil {
+		if err := s.m.SetTrafficMode(*req.TrafficMode); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		changed = true
+	}
 	if req.GlobalProxy != nil {
+		if s.proxyLoopsToRecorder(*req.GlobalProxy) {
+			writeErr(w, 400, "全局出口代理不能指向录制代理自身（会形成请求回环，表现为 502/录不到流量）")
+			return
+		}
 		// Validation failure (bad scheme/host) is a client error, not a 500.
 		if err := s.m.SetGlobalProxy(*req.GlobalProxy); err != nil {
 			writeErr(w, 400, err.Error())
@@ -3973,7 +4925,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
-		if isHTTPSRequest(r) {
+		if tlsHSTS.Load() && isHTTPSRequest(r) {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 		next.ServeHTTP(w, r)
@@ -4024,7 +4976,30 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
-	writeJSON(w, code, map[string]any{"error": msg})
+	safeMsg := config.RedactSecrets(msg)
+	if code >= http.StatusInternalServerError {
+		log.Printf("[api] http %d: %s", code, safeMsg)
+		safeMsg = "服务器内部错误"
+	}
+	writeJSON(w, code, map[string]any{"error": safeMsg})
+}
+
+// writeInternalError returns a generic 5xx message to the caller and logs the real
+// cause server-side: database/driver details must not reach the browser.
+func writeInternalError(w http.ResponseWriter, scope string, err error) {
+	log.Printf("[api] %s: %v", scope, err)
+	writeErr(w, http.StatusInternalServerError, "服务器内部错误")
+}
+
+// Close releases process-scoped resources owned by Server (safe to call repeatedly).
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	if s.c2native != nil {
+		s.c2native.StopAll()
+	}
+	s.Shutdown()
 }
 
 func atoiDefault(s string, d int) int {
@@ -4032,4 +5007,81 @@ func atoiDefault(s string, d int) int {
 		return n
 	}
 	return d
+}
+
+// taskAutopilot 开启/关闭单任务的「自主推进」。
+func (s *Server) taskAutopilot(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	t, ok := s.m.Task(id)
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	var req struct {
+		Enabled *bool `json:"enabled"`
+		Resume  bool  `json:"resume"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Enabled == nil {
+		writeErr(w, 400, "enabled 必填（true|false）")
+		return
+	}
+	ls := t.lifecycleSnapshot()
+	if *req.Enabled && req.Resume && isTerminalStatus(ls.Status) {
+		writeErr(w, 409, "任务已结束，请先复跑意图或新增目标恢复后再开启自主推进")
+		return
+	}
+	updated, err := s.m.SetTaskAutopilot(id, *req.Enabled)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	resumed := false
+	status := ls.Status
+	if updated != nil {
+		status = updated.lifecycleSnapshot().Status
+		if *req.Enabled {
+			if cur := updated.lifecycleSnapshot(); req.Resume && (cur.Paused || cur.Queued) {
+				if _, err := s.applyTaskControl(updated, "resume"); err != nil {
+					writeErr(w, 409, err.Error())
+					return
+				}
+				resumed = true
+				status = updated.lifecycleSnapshot().Status
+			}
+			updated.Notify()
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok": true, "autopilot": *req.Enabled, "resumed": resumed, "status": status,
+	})
+}
+
+// zipDocxFiles 打包 stage 目录下的 .docx 文件为 zip（批量 Word 导出）。
+func zipDocxFiles(stage, zipPath string) error {
+	zipFile, err := os.Create(zipPath)
+	if err != nil {
+		return err
+	}
+	defer zipFile.Close()
+	zw := zip.NewWriter(zipFile)
+	defer zw.Close()
+	entries, err := os.ReadDir(stage)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".docx") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(stage, e.Name()))
+		if err != nil {
+			continue
+		}
+		f, err := zw.Create(e.Name())
+		if err != nil {
+			continue
+		}
+		_, _ = f.Write(data)
+	}
+	return nil
 }

@@ -19,7 +19,7 @@ import (
 // sortFindingsForExport 按严重等级降序、再按时间倒序排,与汇总报告的分组一致。
 func sortFindingsForExport(fs []*db.DBFinding) {
 	sort.SliceStable(fs, func(i, j int) bool {
-		ri, rj := sevRank[fs[i].Severity], sevRank[fs[j].Severity]
+		ri, rj := severityRank(fs[i].Severity), severityRank(fs[j].Severity)
 		if ri != rj {
 			return ri < rj // sevRank 越小越严重
 		}
@@ -59,7 +59,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 
 	if len(items) == 0 {
 		b.WriteString("_无匹配的漏洞。_\n")
-		return b.String()
+		return cleanText(b.String())
 	}
 
 	b.WriteString("## 漏洞明细\n\n")
@@ -72,12 +72,15 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		if desc := strings.TrimSpace(f.TaskDescription); desc != "" {
 			fmt.Fprintf(&b, "- **所属任务**：%s\n", desc)
 		}
-		fmt.Fprintf(&b, "- **发现时间**：%s\n\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
+		fmt.Fprintf(&b, "- **发现时间**：%s\n", f.CreatedAt.Format("2006-01-02 15:04:05"))
+		if w := strings.TrimSpace(f.Worker); w != "" {
+			fmt.Fprintf(&b, "- **发现者**：%s\n", w)
+		}
 		if s := strings.TrimSpace(f.Summary); s != "" {
 			fmt.Fprintf(&b, "%s\n\n", s)
 		}
 		if e := strings.TrimSpace(f.Evidence); e != "" {
-			fmt.Fprintf(&b, "**证据：**\n\n```\n%s\n```\n\n", e)
+			fmt.Fprintf(&b, "**证据 / PoC：**\n\n```\n%s\n```\n\n", e)
 		}
 		if rep := strings.TrimSpace(f.Report); rep != "" {
 			b.WriteString("**详细报告：**\n\n")
@@ -87,7 +90,7 @@ func FindingsMarkdown(fs []*db.DBFinding, generatedAt time.Time) string {
 		b.WriteString(findingTrafficMarkdown(f, false))
 		b.WriteString("---\n\n")
 	}
-	return b.String()
+	return cleanText(b.String())
 }
 
 // SingleFindingMarkdown 渲染单条漏洞为一份独立 Markdown(用于「一漏洞一文件」打包)。
@@ -116,7 +119,7 @@ func SingleFindingMarkdown(f *db.DBFinding, generatedAt time.Time) string {
 		b.WriteString("\n")
 	}
 	b.WriteString(findingTrafficMarkdown(f, true))
-	return b.String()
+	return cleanText(b.String())
 }
 
 var unsafeFilenameChars = regexp.MustCompile(`[^\p{Han}\p{L}\p{N}._-]+`)
@@ -140,6 +143,19 @@ func FindingFilename(f *db.DBFinding) string {
 	return name + ".md"
 }
 
+// sanitizeCSVCell prefixes dangerous spreadsheet formula triggers (=, +, -, @, \t, \r)
+// with a single quote per OWASP CWE-1236 mitigation, preserving leading semantics safely.
+func sanitizeCSVCell(s string) string {
+	trimmed := strings.TrimLeft(s, " ")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@', '\t', '\r':
+			return "'" + s
+		}
+	}
+	return s
+}
+
 // FindingsCSV 把一批 findings 渲染成 CSV(带 UTF-8 BOM,便于 Excel 正确识别中文)。
 // 不含大段 report/evidence 全文,只放摘要类字段;需要全文用 Markdown/JSON 导出。
 func FindingsCSV(fs []*db.DBFinding) []byte {
@@ -153,13 +169,13 @@ func FindingsCSV(fs []*db.DBFinding) []byte {
 	for _, f := range items {
 		_ = w.Write([]string{
 			fmt.Sprintf("%d", f.ID),
-			findingTitle(f),
-			f.VulnClass,
-			nz(f.Severity, "info"),
-			nz(f.Status, "pending"),
-			f.TaskDescription,
+			sanitizeCSVCell(findingTitle(f)),
+			sanitizeCSVCell(f.VulnClass),
+			sanitizeCSVCell(nz(f.Severity, "info")),
+			sanitizeCSVCell(nz(f.Status, "pending")),
+			sanitizeCSVCell(f.TaskDescription),
 			f.CreatedAt.Format("2006-01-02 15:04:05"),
-			strings.TrimSpace(f.Summary),
+			sanitizeCSVCell(strings.TrimSpace(f.Summary)),
 			fmt.Sprint(len(f.TrafficBindings)), findingTrafficIDs(f),
 		})
 	}

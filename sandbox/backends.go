@@ -262,9 +262,22 @@ func (w *WSLSandbox) Execute(ctx context.Context, cmdArgs []string, env []string
 	// Translate Windows workDir to WSL path
 	wslDir := toWSLPath(w.jail.WorkDir())
 
-	// Build wsl command: wsl.exe -d <distro> --cd <wslDir> -e <cmd> ...
-	// Use -e instead of -- so WSL execs cmdArgs directly without shell word re-splitting.
+	// Build wsl command: wsl.exe -d <distro> --cd <wslDir> -e [env K=V ...] <cmd> ...
+	// Use -e instead of -- so WSL execs cmdArgs directly without shell word re-splitting,
+	// and forward non-sensitive caller env via /usr/bin/env since wsl.exe strips host env without WSLENV.
 	wslCmd := []string{"wsl.exe", "-d", w.distro, "--cd", wslDir, "-e"}
+	var safeExtra []string
+	for _, entry := range env {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			if !IsSensitiveEnvKey(entry[:idx]) {
+				safeExtra = append(safeExtra, entry)
+			}
+		}
+	}
+	if len(safeExtra) > 0 {
+		wslCmd = append(wslCmd, "env")
+		wslCmd = append(wslCmd, safeExtra...)
+	}
 	wslCmd = append(wslCmd, cmdArgs...)
 
 	return w.jail.Execute(ctx, wslCmd, env, stdin)
@@ -335,6 +348,13 @@ func (d *DockerSandbox) Execute(ctx context.Context, cmdArgs []string, env []str
 	}
 	if !d.jail.cfg.AllowNetwork {
 		dockerCmd = append(dockerCmd, "--network", "none")
+	}
+	for _, entry := range env {
+		if idx := strings.IndexByte(entry, '='); idx > 0 {
+			if !IsSensitiveEnvKey(entry[:idx]) {
+				dockerCmd = append(dockerCmd, "-e", entry)
+			}
+		}
 	}
 	dockerCmd = append(dockerCmd, d.image)
 	dockerCmd = append(dockerCmd, cmdArgs...)

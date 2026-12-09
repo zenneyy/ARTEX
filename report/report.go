@@ -19,6 +19,24 @@ type Input struct {
 	GeneratedAt time.Time
 	AssetCounts map[string]int
 	Findings    []*db.Node
+	Goals       []GoalLine
+	Coverage    *CoverageSection
+}
+
+type CoverageRow struct {
+	Dimension string
+	AssetType string
+	Untested  int
+	Samples   string
+}
+
+type CoverageSection struct {
+	Assets     int
+	Tested     int
+	InProgress int
+	Findings   int
+	Rows       []CoverageRow
+	Note       string
 }
 
 type findingView struct {
@@ -43,7 +61,15 @@ func parseFinding(n *db.Node) findingView {
 	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
 }
 
-var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "": 4}
+var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "": 5}
+
+func severityRank(sev string) int {
+	k := strings.ToLower(strings.TrimSpace(sev))
+	if r, ok := sevRank[k]; ok {
+		return r
+	}
+	return 5
+}
 
 // Markdown renders the report.
 func Markdown(in Input) string {
@@ -69,6 +95,43 @@ func Markdown(in Input) string {
 	}
 	b.WriteString("\n\n")
 
+	if len(in.Goals) > 0 {
+		met, total := GoalTally(in.Goals)
+		fmt.Fprintf(&b, "## 目标达成情况\n\n")
+		fmt.Fprintf(&b, "- 目标总数：**%d**；已证明达成：**%d**", total, met)
+		if met < total {
+			b.WriteString("（**未全部达成**，任务按「未完成」记录）")
+		}
+		b.WriteString("\n\n")
+		for i, g := range in.Goals {
+			mark := "未达成"
+			if g.Met() {
+				mark = "已达成"
+			}
+			fmt.Fprintf(&b, "%d. [%s] %s", i+1, mark, g.Text)
+			if g.Criteria != "" {
+				fmt.Fprintf(&b, "（验收标准：%s）", g.Criteria)
+			}
+			b.WriteString("\n")
+		}
+		b.WriteString("\n")
+	}
+
+	if c := in.Coverage; c != nil {
+		fmt.Fprintf(&b, "## 覆盖与排除\n\n")
+		fmt.Fprintf(&b, "- 范围内资产：**%d** 个；已触达：**%d** 个；进行中：**%d** 个；确认漏洞：**%d** 个。\n\n", c.Assets, c.Tested, c.InProgress, c.Findings)
+		if len(c.Rows) > 0 {
+			b.WriteString("| 未测维度 | 资产类型 | 未测数量 | 样本 |\n|---|---|---:|---|\n")
+			for _, r := range c.Rows {
+				fmt.Fprintf(&b, "| %s | %s | %d | %s |\n", r.Dimension, r.AssetType, r.Untested, r.Samples)
+			}
+			b.WriteString("\n")
+		}
+		if c.Note != "" {
+			fmt.Fprintf(&b, "> %s\n\n", c.Note)
+		}
+	}
+
 	// findings
 	fmt.Fprintf(&b, "## 发现\n\n")
 	if len(in.Findings) == 0 {
@@ -78,7 +141,7 @@ func Markdown(in Input) string {
 		for _, n := range in.Findings {
 			fs = append(fs, parseFinding(n))
 		}
-		sort.SliceStable(fs, func(i, j int) bool { return sevRank[fs[i].Severity] < sevRank[fs[j].Severity] })
+		sort.SliceStable(fs, func(i, j int) bool { return severityRank(fs[i].Severity) < severityRank(fs[j].Severity) })
 		for i, f := range fs {
 			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
 			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))

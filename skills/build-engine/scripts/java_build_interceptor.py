@@ -72,6 +72,7 @@ class JavaProjectInterceptor:
         version = "1.0.0"
         packaging = "jar"
         dependencies = []
+        modules = []
 
         try:
             tree = ET.parse(pom_path)
@@ -87,6 +88,12 @@ class JavaProjectInterceptor:
                     version = elem.text.strip()
                 elif tag == "packaging" and elem.text:
                     packaging = elem.text.strip()
+                elif tag == "modules":
+                    for mod in elem:
+                        if strip_ns(mod.tag) == "module" and mod.text:
+                            mpath = os.path.join(self.project_dir, mod.text.strip())
+                            if os.path.isdir(mpath):
+                                modules.append(mpath)
                 elif tag == "dependencies":
                     for dep in elem:
                         dep_info = {}
@@ -99,15 +106,27 @@ class JavaProjectInterceptor:
         except Exception as e:
             pass
 
-        src_dir = os.path.join(self.project_dir, "src", "main", "java")
-        if not os.path.exists(src_dir):
-            src_dir = self.project_dir
+        src_dirs = []
+        for mod_dir in modules:
+            msrc = os.path.join(mod_dir, "src", "main", "java")
+            if os.path.exists(msrc):
+                src_dirs.append(msrc)
+            elif os.path.exists(mod_dir):
+                src_dirs.append(mod_dir)
+        root_src = os.path.join(self.project_dir, "src", "main", "java")
+        if os.path.exists(root_src):
+            src_dirs.append(root_src)
+        if not src_dirs:
+            src_dirs = [self.project_dir]
 
         target_classes = os.path.join(self.project_dir, "target", "classes")
         target_test_classes = os.path.join(self.project_dir, "target", "test-classes")
         target_deps = os.path.join(self.project_dir, "target", "dependency", "*")
         sep = ":" if os.name != "nt" else ";"
-        classpath = sep.join([target_classes, target_test_classes, target_deps])
+        cp_items = [target_classes, target_test_classes, target_deps]
+        for mod_dir in modules:
+            cp_items.append(os.path.join(mod_dir, "target", "classes"))
+        classpath = sep.join(cp_items)
 
         return {
             "status": "success",
@@ -118,7 +137,8 @@ class JavaProjectInterceptor:
             "artifact_id": artifact_id,
             "version": version,
             "packaging": packaging,
-            "source_dirs": [src_dir],
+            "modules": modules,
+            "source_dirs": src_dirs,
             "classpath": classpath,
             "dependencies": dependencies,
             "build_cmd": "mvn clean package -DskipTests"

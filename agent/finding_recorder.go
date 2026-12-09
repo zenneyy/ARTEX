@@ -2,14 +2,99 @@ package agent
 
 import (
 	"context"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
+
+func validateFindingEvidence(severity, evidence string) string {
+	n := utf8.RuneCountInString(strings.TrimSpace(evidence))
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case "critical":
+		if n < 200 {
+			return "证据不足以支撑 critical 级别：evidence 至少需要 200 字的可核验原始证据（请求/响应原文、命令输出、回显片段）。请补全证据后重新调用 report_finding；若实际只达到 L2（证明输入影响了后端逻辑但未拿到真实影响），请把 severity 降为 medium 并写明利用条件。"
+		}
+	case "high":
+		if n < 120 {
+			return "证据不足以支撑 high 级别：evidence 至少需要 120 字的可核验原始证据（请求/响应原文、命令输出或回显片段）。请补全后重新调用 report_finding；若只是间接推断，请把 severity 降为 medium 并注明。"
+		}
+	}
+	return ""
+}
+
+func hasMechanicalVerification(evidence string) bool {
+	lower := strings.ToLower(evidence)
+	signals := []string{
+		"http/1.", "http/2",
+		"curl -", "curl ",
+		"sqlmap",
+		"nuclei",
+		"status: 200", "status: 403", "status: 301", "status: 302",
+		"\"code\":", "\"status\":",
+		"location:", "set-cookie:", "content-type:",
+	}
+	for _, sig := range signals {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasVersionOnlyEvidence(evidence string) bool {
+	lower := strings.ToLower(evidence)
+	versionSignals := []string{"version", "banner", "server:", "x-powered-by", "powered-by"}
+	hasVersion := false
+	hasExploit := false
+	for _, sig := range versionSignals {
+		if strings.Contains(lower, sig) {
+			hasVersion = true
+			break
+		}
+	}
+	exploitSignals := []string{"curl -", "200", "403", "http/1.", "response", "output"}
+	for _, sig := range exploitSignals {
+		if strings.Contains(lower, sig) {
+			hasExploit = true
+			break
+		}
+	}
+	return hasVersion && !hasExploit
+}
+
+func validateMechanicalEvidence(severity, evidence string) string {
+	if strings.TrimSpace(evidence) == "" {
+		return ""
+	}
+	lower := strings.ToLower(severity)
+	if lower != "critical" && lower != "high" {
+		return ""
+	}
+	if hasMechanicalVerification(evidence) {
+		return ""
+	}
+	if hasVersionOnlyEvidence(evidence) {
+		return "证据只有版本/banner 匹配，没有行为级验证——发行版 backport 补丁不改版本号，版本匹配 ≠ 漏洞。" +
+			"请用 http_probe 或 curl 对目标实际发送请求，把 HTTP 状态码/响应特征/命令输出写进 evidence。" +
+			"如果只是版本匹配没有验证，请降为 medium 并注明「版本匹配，行为未验证」。"
+	}
+	return "critical/high 证据缺少可机械复现的验证凭据（HTTP 状态码/curl 命令输出/工具命中结果）。" +
+		"请用工具实际触发目标，把返回的状态码/响应头/关键字段写入 evidence——" +
+		"「可能存在」不是 finding，「实际拿到」才是。或者降级为 medium。"
+}
 
 // FindingRecorder is injected by the host; agents never synthesize or copy
 // evidence bodies themselves. Its implementation owns the atomic write.
 type FindingRecorder interface {
 	Record(context.Context, db.RecordFindingInput, []db.TrafficRef) (*db.RecordedFinding, error)
+}
+
+// SyntheticTrafficRecorder is optionally implemented by FindingRecorder (evidence.Store)
+// so external proxy replays (such as host Burp Suite Pro proofs) can persist HTTP
+// transcripts into ARTEX's immutable traffic/evidence store and yield real traffic IDs.
+type SyntheticTrafficRecorder interface {
+	RecordSyntheticExchange(method, rawURL, reqHead string, reqBody []byte, status int, respHead string, respBody []byte, contentType string) (string, error)
 }
 
 // Tool-use guidance is appended without replacing the user's editable prompt.

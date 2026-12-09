@@ -13,8 +13,15 @@ import (
 // server test suite so cross-package DELETE cleanup races with db/agent
 // packages are avoided when running `go test ./...`.
 func TestMain(m *testing.M) {
-	dsn, _, err := db.DSN()
-	if err != nil {
+	vulnSyncDisabled = true
+	if os.Getenv("ARTEX_SECRET_DIR") == "" {
+		if secTmp, serr := os.MkdirTemp("", "artex-secrets-test-*"); serr == nil {
+			_ = os.Setenv("ARTEX_SECRET_DIR", secTmp)
+			defer func() { _ = os.RemoveAll(secTmp) }()
+		}
+	}
+	dsn := db.ResolvePGDSN()
+	if dsn == "" {
 		os.Exit(m.Run())
 	}
 	conn, err := sql.Open("pgx", dsn)

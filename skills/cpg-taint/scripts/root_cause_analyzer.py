@@ -42,6 +42,12 @@ class RootCauseAnalyzer:
         """
         Executes backward slicing from fault_line and localizes root cause introducing site.
         """
+        if not self.lines:
+            return {
+                "status": "error",
+                "message": f"Empty or unreadable source file: {self.source_file}",
+                "fault_line": fault_line,
+            }
         if fault_line < 1 or fault_line > len(self.lines):
             fault_line = min(max(1, fault_line), len(self.lines))
 

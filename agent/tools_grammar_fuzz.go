@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 
-	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -39,14 +39,17 @@ func (t *ToolSet) fuzzExtractDictionary() actool.CoreTool {
 			}
 
 			if in.OutDict == "" {
-				in.OutDict = filepath.Join(in.ProjectDir, ".artex_build", "fuzz.dict")
+				if strings.TrimSpace(in.ProjectDir) != "" {
+					in.OutDict = filepath.Join(in.ProjectDir, ".artex_build", "fuzz.dict")
+				} else {
+					in.OutDict = t.defaultWorkPath(".artex_build", "fuzz.dict")
+				}
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "dictionary_extractor.py")
 			args := []string{scriptPath, "--project-dir", in.ProjectDir, "--out-dict", in.OutDict}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Dictionary extractor failed: %v", err),
@@ -101,7 +104,10 @@ func (t *ToolSet) fuzzGenerateGrammarCorpus() actool.CoreTool {
 				in.Count = 10
 			}
 			if in.OutDir == "" {
-				in.OutDir = filepath.Join("./fuzz_workspace", fmt.Sprintf("corpus_%s", in.Grammar))
+				in.OutDir = t.defaultWorkPath("fuzz_workspace", fmt.Sprintf("corpus_%s", in.Grammar))
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "grammar_engine.py")
@@ -112,8 +118,7 @@ func (t *ToolSet) fuzzGenerateGrammarCorpus() actool.CoreTool {
 				"--out-dir", in.OutDir,
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Grammar corpus generator failed: %v", err),
@@ -174,7 +179,10 @@ func (t *ToolSet) fuzzSynthesizeGrammarHarness() actool.CoreTool {
 			}
 
 			if in.OutDir == "" {
-				in.OutDir = "./fuzz_workspace"
+				in.OutDir = t.defaultWorkPath("fuzz_workspace")
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 
 			// Path to in-process custom mutator source
@@ -196,8 +204,7 @@ func (t *ToolSet) fuzzSynthesizeGrammarHarness() actool.CoreTool {
 				args = append(args, "--compile", "--extra-sources", mutatorC)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Grammar harness synthesizer failed: %v", err),
@@ -238,12 +245,12 @@ func (t *ToolSet) fuzzStartProtocolDaemon() actool.CoreTool {
 				},
 				"grammar": map[string]any{
 					"type":        "string",
-					"enum":        []string{"json", "tlv", "binary", "http", "raw"},
+					"enum":        []string{"json", "tlv", "binary", "http", "http2", "grpc", "redis", "raw"},
 					"description": "Payload grammar type (defaults to json).",
 				},
 				"iterations": map[string]any{
 					"type":        "integer",
-					"description": "Number of test iterations to execute (defaults to 50).",
+					"description": "Number of test iterations to execute (defaults to 200).",
 				},
 				"timeout": map[string]any{
 					"type":        "number",
@@ -286,7 +293,10 @@ func (t *ToolSet) fuzzStartProtocolDaemon() actool.CoreTool {
 				in.Timeout = 1.5
 			}
 			if in.OutDir == "" {
-				in.OutDir = filepath.Join("./fuzz_workspace", "protocol_fuzz")
+				in.OutDir = t.defaultWorkPath("fuzz_workspace", "protocol_fuzz")
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "protocol_daemon.py")
@@ -301,8 +311,7 @@ func (t *ToolSet) fuzzStartProtocolDaemon() actool.CoreTool {
 				"--out-dir", in.OutDir,
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Protocol daemon failed: %v", err),

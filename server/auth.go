@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,10 +25,12 @@ import (
 )
 
 const (
-	jwtKeyFilename = "jwt.key"
-	authPassKey    = "auth.password_hash"
-	jwtTTL         = 7 * 24 * time.Hour
-	keyChars       = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	jwtKeyFilename    = "jwt.key"
+	authPassKey       = "auth.password_hash"
+	authTokenVerKey   = "auth.token_version"
+	jwtTTL            = 7 * 24 * time.Hour
+	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	maxDefaultAPIJSON = 4 << 20 // 4 MiB default JSON body ceiling
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
@@ -37,6 +40,7 @@ const (
 
 	sseTicketTTL        = 30 * time.Second
 	maxPendingSSETicket = 2048
+	maxRevokedJTIs      = 4096
 )
 
 type authAttemptState struct {
@@ -53,6 +57,13 @@ type authRateLimiter struct {
 
 func newAuthRateLimiter() *authRateLimiter {
 	return &authRateLimiter{clients: map[string]*authAttemptState{}}
+}
+
+func (s *Server) currentJWTKey() []byte {
+	if s == nil {
+		return nil
+	}
+	return s.jwtKey
 }
 
 func (l *authRateLimiter) allow(ip string, now time.Time) (bool, int) {
@@ -74,8 +85,35 @@ func (l *authRateLimiter) recordFailure(ip string, now time.Time) {
 	defer l.mu.Unlock()
 	st := l.clients[ip]
 	if st == nil {
-		if len(l.clients) > 4096 {
-			l.clients = map[string]*authAttemptState{}
+		if len(l.clients) >= 4096 {
+			// Evict expired/inactive entries first while preserving active lockouts.
+			cutoff := now.Add(-60 * time.Second)
+			for k, v := range l.clients {
+				if !now.Before(v.lockedUntil) && (len(v.failures) == 0 || v.failures[len(v.failures)-1].Before(cutoff)) {
+					delete(l.clients, k)
+				}
+			}
+			// If still at capacity (flood of active attackers), drop only the earliest-expiring unlocked/oldest entry.
+			if len(l.clients) >= 4096 {
+				var dropKey string
+				var oldest time.Time
+				for k, v := range l.clients {
+					if now.Before(v.lockedUntil) {
+						continue
+					}
+					last := time.Time{}
+					if len(v.failures) > 0 {
+						last = v.failures[len(v.failures)-1]
+					}
+					if dropKey == "" || last.Before(oldest) {
+						dropKey = k
+						oldest = last
+					}
+				}
+				if dropKey != "" {
+					delete(l.clients, dropKey)
+				}
+			}
 		}
 		st = &authAttemptState{}
 		l.clients[ip] = st
@@ -118,8 +156,43 @@ func (s *Server) limiter() *authRateLimiter {
 	return s.authLimiter
 }
 
+func isTrustedProxyPeer(remoteAddr string) bool {
+	if os.Getenv("ARTEX_TRUST_PROXY") != "1" {
+		return false
+	}
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
+		host = h
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil {
+		return false
+	}
+	rawCIDRs := strings.TrimSpace(os.Getenv("ARTEX_TRUSTED_PROXY_CIDRS"))
+	if rawCIDRs == "" {
+		if ip.IsLoopback() || ip.IsPrivate() {
+			return true
+		}
+		_, testNet, _ := net.ParseCIDR("192.0.2.0/24")
+		return testNet != nil && testNet.Contains(ip)
+	}
+	for _, entry := range strings.Split(rawCIDRs, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		if _, cidr, err := net.ParseCIDR(entry); err == nil && cidr.Contains(ip) {
+			return true
+		}
+		if pip := net.ParseIP(entry); pip != nil && pip.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 func clientIP(r *http.Request) string {
-	if os.Getenv("ARTEX_TRUST_PROXY") == "1" {
+	if isTrustedProxyPeer(r.RemoteAddr) {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
 			if first, _, _ := strings.Cut(xff, ","); strings.TrimSpace(first) != "" {
 				return strings.TrimSpace(first)
@@ -140,7 +213,10 @@ func isHTTPSRequest(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	if isTrustedProxyPeer(r.RemoteAddr) {
+		return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	}
+	return false
 }
 
 func setAuthCookie(w http.ResponseWriter, r *http.Request, token string) {
@@ -215,8 +291,15 @@ func (s *Server) initAuthSecurity() {
 		s.authMu.Lock()
 		s.setupToken = tok
 		s.authMu.Unlock()
-		fmt.Printf("\n  [SECURITY] 首次访问 /setup 初始化管理员密码需提供一次性 Setup Token: %s\n\n", tok)
+		tokPath := filepath.Join(config.SecretDir(), "setup.token")
+		if err := os.WriteFile(tokPath, []byte(tok+"\n"), 0o600); err == nil {
+			_ = os.Chmod(tokPath, 0o600)
+			log.Printf("[auth] 首次初始化管理员密码需提供一次性 Setup Token（已保存至受限文件 %s）", tokPath)
+		} else {
+			log.Printf("[auth] 无法写入受限 Setup Token 文件 %s (%v)；请检查权限或通过 ARTEX_SETUP_TOKEN 提供一次性 Setup Token", tokPath, err)
+		}
 	}
+	s.loadTokenVersion()
 }
 
 func (s *Server) currentSetupToken() string {
@@ -334,24 +417,135 @@ func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	return buf, nil
 }
 
+type authClaims struct {
+	Ver int64 `json:"ver,omitempty"`
+	jwt.RegisteredClaims
+}
+
 // signJWT issues a 7-day HS256 token for user ARTEX.
 func signJWT(key []byte) (string, error) {
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.RegisteredClaims{
-		Subject:   "ARTEX",
-		ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
-		IssuedAt:  jwt.NewNumericDate(time.Now()),
+	return signVersionedJWT(key, 0)
+}
+
+func signVersionedJWT(key []byte, ver int64) (string, error) {
+	jti, _ := randomHexToken(16)
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, authClaims{
+		Ver: ver,
+		RegisteredClaims: jwt.RegisteredClaims{
+			Subject:   "ARTEX",
+			ID:        jti,
+			ExpiresAt: jwt.NewNumericDate(time.Now().Add(jwtTTL)),
+			IssuedAt:  jwt.NewNumericDate(time.Now()),
+		},
 	}).SignedString(key)
 }
 
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
 func verifyJWT(tokenStr string, key []byte) bool {
-	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
+	_, ok := parseJWTClaims(tokenStr, key)
+	return ok
+}
+
+func parseJWTClaims(tokenStr string, key []byte) (*authClaims, bool) {
+	var claims authClaims
+	t, err := jwt.ParseWithClaims(tokenStr, &claims, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
 	})
-	return err == nil && t.Valid
+	if err != nil || !t.Valid {
+		return nil, false
+	}
+	return &claims, true
+}
+
+func (s *Server) currentTokenVersion() int64 {
+	return s.tokenVer.Load()
+}
+
+func (s *Server) loadTokenVersion() {
+	if s.m == nil || s.m.pg == nil {
+		return
+	}
+	v, ok, err := s.m.pg.GetSetting(authTokenVerKey)
+	if err == nil && ok {
+		if n, perr := strconv.ParseInt(strings.TrimSpace(v), 10, 64); perr == nil && n > 0 {
+			s.tokenVer.Store(n)
+			return
+		}
+	}
+	if s.tokenVer.Load() == 0 {
+		s.tokenVer.Store(1)
+		_ = s.m.pg.SetSetting(authTokenVerKey, "1")
+	}
+}
+
+func (s *Server) bumpTokenVersion() int64 {
+	next := s.tokenVer.Add(1)
+	if s.m != nil && s.m.pg != nil {
+		_ = s.m.pg.SetSetting(authTokenVerKey, strconv.FormatInt(next, 10))
+	}
+	return next
+}
+
+func (s *Server) revokeJWT(claims *authClaims) {
+	if claims == nil || claims.ID == "" {
+		return
+	}
+	exp := time.Now().Add(jwtTTL)
+	if claims.ExpiresAt != nil {
+		exp = claims.ExpiresAt.Time
+	}
+	now := time.Now()
+	s.authMu.Lock()
+	if s.revokedJTIs == nil {
+		s.revokedJTIs = map[string]time.Time{}
+	}
+	for k, e := range s.revokedJTIs {
+		if now.After(e) {
+			delete(s.revokedJTIs, k)
+		}
+	}
+	for len(s.revokedJTIs) >= maxRevokedJTIs {
+		var oldestKey string
+		var oldestExp time.Time
+		for k, e := range s.revokedJTIs {
+			if oldestKey == "" || e.Before(oldestExp) {
+				oldestKey, oldestExp = k, e
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.revokedJTIs, oldestKey)
+	}
+	s.revokedJTIs[claims.ID] = exp
+	s.authMu.Unlock()
+}
+
+func (s *Server) verifySessionJWT(tokenStr string) bool {
+	claims, ok := parseJWTClaims(tokenStr, s.jwtKey)
+	if !ok {
+		return false
+	}
+	curVer := s.currentTokenVersion()
+	if curVer > 0 && claims.Ver != curVer {
+		return false
+	}
+	if claims.ID != "" {
+		now := time.Now()
+		s.authMu.Lock()
+		if exp, rev := s.revokedJTIs[claims.ID]; rev {
+			if now.Before(exp) {
+				s.authMu.Unlock()
+				return false
+			}
+			delete(s.revokedJTIs, claims.ID)
+		}
+		s.authMu.Unlock()
+	}
+	return true
 }
 
 // extractToken reads the JWT from Authorization: Bearer header or HttpOnly artex_token cookie.
@@ -368,11 +562,16 @@ func extractToken(r *http.Request) string {
 	return ""
 }
 
-// requireAuth wraps h with JWT validation (or single-use SSE ticket on SSE GET streams).
+// requireAuth wraps h with JWT validation (or single-use SSE ticket on SSE GET streams)
+// and enforces a default request-body size limit on standard JSON API endpoints.
 // /api/auth/* and /api/health are exempt (auth/* enforces its own checks where needed).
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
+		if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead &&
+			!strings.HasSuffix(p, "/upload") && !strings.Contains(p, "/restore") && !strings.Contains(p, "/import") {
+			r.Body = http.MaxBytesReader(w, r.Body, maxDefaultAPIJSON)
+		}
 		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
 			h.ServeHTTP(w, r)
 			return
@@ -393,9 +592,24 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeErr(w, 401, "未授权")
 			return
 		}
-		if !verifyJWT(tok, s.jwtKey) {
+		if !s.verifySessionJWT(tok) {
 			writeErr(w, 401, "token 无效或已过期")
 			return
+		}
+		// Enforce CSRF Origin / Sec-Fetch-Site validation on cookie-authenticated unsafe methods.
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") &&
+			r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+			if sfs == "cross-site" {
+				writeErr(w, 403, "CSRF verification failed: cross-site request blocked")
+				return
+			}
+			if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
+				if ou, err := url.Parse(orig); err != nil || !strings.EqualFold(ou.Host, r.Host) {
+					writeErr(w, 403, "CSRF verification failed: origin host mismatch")
+					return
+				}
+			}
 		}
 		h.ServeHTTP(w, r)
 	})
@@ -482,7 +696,10 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	}
 	s.clearSetupToken()
 	s.limiter().reset(ip)
-	tok, err := signJWT(s.jwtKey)
+	if s.tokenVer.Load() == 0 {
+		s.tokenVer.Store(1)
+	}
+	tok, err := signVersionedJWT(s.jwtKey, s.currentTokenVersion())
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
@@ -506,7 +723,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	if !verifyJWT(extractToken(r), s.jwtKey) {
+	if !s.verifySessionJWT(extractToken(r)) {
 		writeErr(w, 401, "未授权")
 		return
 	}
@@ -550,9 +767,14 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
+	newVer := s.bumpTokenVersion()
+	newTok, _ := signVersionedJWT(s.jwtKey, newVer)
+	if newTok != "" {
+		setAuthCookie(w, r, newTok)
+	}
 	s.limiter().reset(ip)
-	guard.RecordSecurityEvent("auth", "info", fmt.Sprintf("admin password rotated ip=%s", ip))
-	writeJSON(w, 200, map[string]any{"ok": true})
+	guard.RecordSecurityEvent("auth", "info", fmt.Sprintf("admin password rotated & prior sessions revoked ip=%s", ip))
+	writeJSON(w, 200, map[string]any{"ok": true, "token": newTok})
 }
 
 // POST /api/auth/login — validates username/password with sliding-window rate limiting and issues JWT + HttpOnly cookie.
@@ -598,7 +820,10 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.limiter().reset(ip)
-	tok, err := signJWT(s.jwtKey)
+	if s.tokenVer.Load() == 0 {
+		s.loadTokenVersion()
+	}
+	tok, err := signVersionedJWT(s.jwtKey, s.currentTokenVersion())
 	if err != nil {
 		writeErr(w, 500, "token 生成失败")
 		return
@@ -608,16 +833,43 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
-// POST /api/auth/logout clears the HttpOnly session cookie.
+// POST /api/auth/logout clears the HttpOnly session cookie and revokes the caller JWT's JTI.
 func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	if tok := extractToken(r); tok != "" {
+		if claims, ok := parseJWTClaims(tok, s.jwtKey); ok {
+			s.revokeJWT(claims)
+		}
+	}
 	clearAuthCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// POST /api/auth/logout-all increments token_version to revoke every active JWT globally.
+func (s *Server) authLogoutAll(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySessionJWT(extractToken(r)) {
+		writeErr(w, 401, "未授权")
+		return
+	}
+	s.bumpTokenVersion()
+	clearAuthCookie(w, r)
+	guard.RecordSecurityEvent("auth", "info", fmt.Sprintf("all sessions revoked ip=%s", clientIP(r)))
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// GET /api/auth/session reports whether the caller holds a valid authenticated session
+// without exposing the underlying HttpOnly JWT credential to JavaScript.
+func (s *Server) authSession(w http.ResponseWriter, r *http.Request) {
+	if !s.verifySessionJWT(extractToken(r)) {
+		writeJSON(w, 401, map[string]any{"authenticated": false})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"authenticated": true, "user": "ARTEX", "version": BuildVersion})
 }
 
 // POST /api/auth/sse-ticket mints a single-use, 30s-TTL opaque ticket for EventSource
 // streams so the 7-day JWT never needs to appear in query strings.
 func (s *Server) authSSETicket(w http.ResponseWriter, r *http.Request) {
-	if !verifyJWT(extractToken(r), s.jwtKey) {
+	if !s.verifySessionJWT(extractToken(r)) {
 		writeErr(w, 401, "未授权")
 		return
 	}
@@ -631,12 +883,23 @@ func (s *Server) authSSETicket(w http.ResponseWriter, r *http.Request) {
 	if s.sseTickets == nil {
 		s.sseTickets = map[string]time.Time{}
 	}
-	if len(s.sseTickets) >= maxPendingSSETicket {
+	for k, exp := range s.sseTickets {
+		if now.After(exp) {
+			delete(s.sseTickets, k)
+		}
+	}
+	for len(s.sseTickets) >= maxPendingSSETicket {
+		var oldestKey string
+		var oldestExp time.Time
 		for k, exp := range s.sseTickets {
-			if now.After(exp) {
-				delete(s.sseTickets, k)
+			if oldestKey == "" || exp.Before(oldestExp) {
+				oldestKey, oldestExp = k, exp
 			}
 		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.sseTickets, oldestKey)
 	}
 	s.sseTickets[ticket] = now.Add(sseTicketTTL)
 	s.authMu.Unlock()

@@ -156,6 +156,8 @@ type FindingFilter struct {
 	TaskID    string // 任务 id(字符串形式;空/非法 = 不按任务筛选)
 	Query     string // 名称/类型/摘要/证据/报告正文的模糊检索关键词
 	Sort      string // "severity" | "time"
+	// ExcludeStatuses excludes triage statuses (e.g., false_positive, duplicate) from exports.
+	ExcludeStatuses []string
 	// AssetScope 是资产树的节点 key(a:<id> / c:<id> / r:<domain> / __none__),
 	// 选中一个节点等于选中它的整棵子树。空 = 不按资产筛选。
 	AssetScope string
@@ -187,6 +189,19 @@ func (f FindingFilter) where() (string, []any) {
 	add("severity", f.Severity)
 	add("status", f.Status)
 	add("vulnclass", f.VulnClass)
+	if len(f.ExcludeStatuses) > 0 {
+		ph := make([]string, 0, len(f.ExcludeStatuses))
+		for _, st := range f.ExcludeStatuses {
+			if !ValidFindingStatus(st) {
+				continue
+			}
+			args = append(args, st)
+			ph = append(ph, fmt.Sprintf("$%d", len(args)))
+		}
+		if len(ph) > 0 {
+			conds = append(conds, fmt.Sprintf("f.status NOT IN (%s)", strings.Join(ph, ",")))
+		}
+	}
 	// task_id 是 bigint 列,按整数比较(不能走上面的文本 add);空/非法值忽略。
 	if f.TaskID == FindingUnassignedTask {
 		conds = append(conds, "(f.task_id IS NULL OR t.id IS NULL)")
@@ -650,6 +665,61 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	return f, nil
 }
 
+// ResolveFindingID resolves either a findings.id or its linked exploration_nodes.id
+// into the canonical standalone findings.id (returning 0, nil when not found).
+func (d *DB) ResolveFindingID(ctx context.Context, idOrNodeID int64) (int64, error) {
+	if idOrNodeID <= 0 {
+		return 0, nil
+	}
+	var id int64
+	err := d.QueryRowContext(ctx, `SELECT id FROM findings WHERE id = $1`, idOrNodeID).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if err != sql.ErrNoRows {
+		return 0, err
+	}
+	err = d.QueryRowContext(ctx, `SELECT id FROM findings WHERE node_id = $1`, idOrNodeID).Scan(&id)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// GetFindingByIDOrNodeID loads a single finding row matching either findings.id or node_id.
+func (d *DB) GetFindingByIDOrNodeID(ctx context.Context, idOrNodeID int64) (*DBFinding, error) {
+	id, err := d.ResolveFindingID(ctx, idOrNodeID)
+	if err != nil || id <= 0 {
+		return nil, err
+	}
+	return d.GetFinding(id)
+}
+
+// ListFindingsByTask returns recent findings recorded for taskID (newest first).
+func (d *DB) ListFindingsByTask(ctx context.Context, taskID int64, limit int) ([]*DBFinding, error) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := d.QueryContext(ctx, `
+		SELECT `+findingSelectCols+`
+		FROM findings f
+		LEFT JOIN tasks t ON f.task_id = t.id
+		WHERE f.task_id = $1
+		ORDER BY f.created_at DESC
+		LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanFindings(rows)
+}
+
 // DeleteFinding removes a finding entirely: the standalone findings row and its
 // originating exploration node (kind='finding'), so it disappears from the findings
 // list, the per-task 发现 Tab, and the exploration graph alike. Deleting the node
@@ -789,6 +859,59 @@ func (d *DB) FindingMetaByNodeID(taskID int64) (map[int64]FindingMeta, error) {
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)
 		out[nid] = m
+	}
+	return out, rows.Err()
+}
+
+// Finding loads one finding and verifies its originating node belongs to this
+// exploration. Returns (nil, nil) when the finding does not exist or belongs to
+// another task.
+func (s *ExplorationStore) Finding(id int64) (*DBFinding, error) {
+	f, err := s.db.GetFinding(id)
+	if err != nil || f == nil || f.NodeID == nil {
+		return nil, err
+	}
+	n, err := s.GetNode(*f.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	if n == nil || n.Kind != KindFinding {
+		return nil, nil
+	}
+	return f, nil
+}
+
+// FindingsMissingReport returns up to limit labels ("#ID name") of findings in taskID
+// whose detailed report column is empty/whitespace (excluding duplicates and merged rows).
+func (d *DB) FindingsMissingReport(taskID string, limit int) ([]string, error) {
+	tid, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || tid <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := d.Query(`SELECT id,
+		COALESCE(NULLIF(btrim(name), ''), NULLIF(btrim(vulnclass), ''), '未分类')
+	FROM findings
+	WHERE task_id = $1
+	  AND COALESCE(status, 'pending') <> 'duplicate'
+	  AND merged_into_id IS NULL
+	  AND btrim(COALESCE(report, ''), E' \t\r\n\v\f') = ''
+	ORDER BY id
+	LIMIT $2`, tid, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id int64
+		var title string
+		if err := rows.Scan(&id, &title); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("#%d %s", id, title))
 	}
 	return out, rows.Err()
 }

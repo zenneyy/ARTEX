@@ -11,14 +11,14 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// Constant primitive classes for XSS reporting
+// Constant primitive class alias for DOM XSS reporting (ClassXSS lives in primitive.go).
 const (
-	ClassXSS    = "CODE_EXECUTION"
-	ClassDOMXSS = "CODE_EXECUTION"
+	ClassDOMXSS = ClassXSS
 )
 
 // resolveRscanBinary locates the rscan binary in bin/, container mount paths, or system PATH.
@@ -57,7 +57,7 @@ func resolveRscanBinary() (string, error) {
 		filepath.Join("bin", "rscan"),
 		filepath.Join("bin", "rscan.exe"),
 
-		// Ubuntu Docker container standard deployment paths
+		// Standard Linux/Docker deployment paths
 		"/app/bin/rscan",
 		"/app/bin/rscan.exe",
 		"/app/rscan",
@@ -66,16 +66,6 @@ func resolveRscanBinary() (string, error) {
 		"/opt/artex/bin/rscan",
 		"/opt/rscan/bin/rscan",
 		"/opt/rscan/rscan",
-		"/root/artex/bin/rscan",
-
-		// Host development & WSL mount paths
-		`C:\Users\snave\Music\ARTEX\bin\rscan.exe`,
-		`C:\Users\snave\Music\ARTEX\bin\rscan`,
-		`C:\Users\snave\Downloads\rscan-main\rscan.exe`,
-		"/mnt/c/Users/snave/Music/ARTEX/bin/rscan",
-		"/mnt/c/Users/snave/Music/ARTEX/bin/rscan.exe",
-		"/mnt/c/Users/snave/Downloads/rscan-main/rscan",
-		"/mnt/c/Users/snave/Downloads/rscan-main/rscan.exe",
 	}
 
 	// Executable-relative companion resolution (e.g. running from /app/artex)
@@ -383,6 +373,15 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 					"scope_check": "denied",
 				})
 			}
+			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.Target); pErr != nil {
+				return jsonResult(map[string]any{
+					"error":       pErr.Error(),
+					"target":      in.Target,
+					"scope_check": "denied",
+				})
+			} else {
+				rel()
+			}
 
 			// 2. Locate rscan executable
 			binPath, err := resolveRscanBinary()
@@ -392,7 +391,7 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 
 			// 3. Setup output file path
 			if in.OutJSON == "" {
-				in.OutJSON = filepath.Join(".artex_build", "rscan_report.json")
+				in.OutJSON = t.defaultWorkPath(".artex_build", "rscan_report.json")
 			}
 			if err := os.MkdirAll(filepath.Dir(in.OutJSON), 0o755); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to create output directory: %v", err)})
@@ -440,6 +439,7 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				cookieHeader = extractAuthFromStorageState(resolvedState)
 			}
 			if cookieHeader != "" {
+				config.RegisterSecret(cookieHeader)
 				args = append(args, "--cookie", cookieHeader)
 			}
 			if in.Depth > 0 {
@@ -463,9 +463,12 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				args = append(args, "--rate", "20.0")
 			}
 
-			// 5. Execute rscan engine
-			cmd := sandbox.CommandContext(ctx, binPath, args...)
-			outBytes, cmdErr := cmd.CombinedOutput()
+			// 5. Execute rscan engine inside active runner
+			outBytes, cmdErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+				Program:    binPath,
+				Args:       args,
+				WorkingDir: filepath.Dir(in.OutJSON),
+			})
 			// If rscan finishes with findings or partial warnings, outJSON is still written
 			if cmdErr != nil && len(outBytes) > 0 && !strings.Contains(cmdErr.Error(), "exit status") {
 				return jsonResult(map[string]any{
@@ -523,6 +526,25 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 					registeredAssets = len(assetItems)
 				}
 			}
+			forwardedFuzz := 0
+			for _, f := range report.Findings {
+				var pNames []string
+				if f.Param != "" {
+					pNames = []string{f.Param}
+				}
+				_, _, fwd := t.ingestDiscoveredEndpoint(ctx, f.URL, f.Method, "web_rscan", pNames, false, in.Target)
+				forwardedFuzz += fwd
+			}
+			for _, epURL := range report.Endpoints {
+				if strings.TrimSpace(epURL) == "" {
+					continue
+				}
+				_, added, fwd := t.ingestDiscoveredEndpoint(ctx, epURL, "GET", "web_rscan_endpoint", nil, false, in.Target)
+				if added {
+					registeredAssets++
+				}
+				forwardedFuzz += fwd
+			}
 
 			// 8. Auto-Register Injectable Points as Exploitation Primitives
 			registeredPrimitives := 0
@@ -541,10 +563,11 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 					confidence = "inferred"
 				}
 
-				primInput := RecordPrimitiveInput{
-					Class:      primClass,
+				prim := t.persistPrimitive(in.AssetID, Primitive{
+					Class:      PrimitiveClass(primClass),
 					Name:       fmt.Sprintf("XSS Vector (%s) on %s [%s]", f.Kind, f.URL, f.Param),
 					Confidence: confidence,
+					SourceNode: t.ownerNode,
 					AssetID:    in.AssetID,
 					Yields: []Capability{
 						{Type: "XSS_EXECUTION", Key: f.Param, Value: f.Payload},
@@ -566,12 +589,12 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 						"dom_source":         f.DOMSource,
 						"curl":               f.CURL,
 						"remediation":        f.Remediation,
+						"source_tool":        "web_rscan",
 					},
+				}, confidence == "verified")
+				if prim.ID != "" {
+					registeredPrimitives++
 				}
-
-				primJSON, _ := json.Marshal(primInput)
-				_, _ = t.recordPrimitive().Call(ctx, primJSON, nil)
-				registeredPrimitives++
 			}
 
 			return jsonResult(map[string]any{

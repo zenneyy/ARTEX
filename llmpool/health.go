@@ -182,3 +182,24 @@ func (r *Registry) Snapshot() map[int64]State {
 	}
 	return out
 }
+
+// EarliestOpenUntil returns the earliest future OpenUntil timestamp among open circuit
+// breakers in the registry, or zero time.Time when no open breakers remain.
+func (r *Registry) EarliestOpenUntil() time.Time {
+	if r == nil {
+		return time.Time{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	var earliest time.Time
+	for _, st := range r.m {
+		if st == nil || !now.Before(st.OpenUntil) {
+			continue
+		}
+		if earliest.IsZero() || st.OpenUntil.Before(earliest) {
+			earliest = st.OpenUntil
+		}
+	}
+	return earliest
+}

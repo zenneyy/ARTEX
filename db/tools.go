@@ -42,6 +42,25 @@ ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
 	return err
 }
 
+// MergeToolSchemaProperty backfills missing schema properties and refreshes description for existing rows.
+func (d *DB) MergeToolSchemaProperty(key, prop string, props map[string]any, desc string) error {
+	if len(props) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(props)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`
+UPDATE tools SET
+  schema = jsonb_set(coalesce(schema,'{}'::jsonb), '{properties}',
+                     coalesce(schema->'properties','{}'::jsonb) || $3::jsonb),
+  description = $4
+WHERE key=$1
+  AND NOT (coalesce(schema->'properties','{}'::jsonb) ? $2)`, key, prop, string(raw), desc)
+	return err
+}
+
 // AddAgentToToolBinding adds an agent key to the given tools' `agents` arrays if
 // not already present (idempotent). Used to give the built-in Auto agent its
 // default toolset on existing DBs.

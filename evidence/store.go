@@ -30,6 +30,15 @@ func New(pg *db.DB, tr *traffic.Traffic, dir string) *Store {
 	return &Store{DB: pg, Traffic: tr, Dir: dir}
 }
 
+// RecordSyntheticExchange delegates verified external proxy transcripts (e.g., Burp Pro)
+// into ARTEX's content-addressed traffic index so findings can reference them atomically.
+func (s *Store) RecordSyntheticExchange(method, rawURL, reqHead string, reqBody []byte, status int, respHead string, respBody []byte, contentType string) (string, error) {
+	if s == nil || s.Traffic == nil {
+		return "", errors.New("traffic store is unavailable")
+	}
+	return s.Traffic.RecordSyntheticExchange(method, rawURL, reqHead, reqBody, status, respHead, respBody, contentType)
+}
+
 func hashPath(dir, hash string) (string, error) {
 	if len(hash) != 64 {
 		return "", errors.New("invalid evidence hash")

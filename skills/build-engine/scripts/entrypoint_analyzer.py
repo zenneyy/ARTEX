@@ -249,21 +249,39 @@ class EntrypointAnalyzer:
                                     fname = match.group('name').strip().lower()
                                     raw_fname = match.group('name').strip()
                                     if type_token.lower() in fname:
+                                        sig_info = {
+                                            "name": raw_fname,
+                                            "ret": match.group('ret').strip(),
+                                            "params": self._parse_parameters(match.group('params').strip()),
+                                        }
                                         if any(k in fname for k in init_keywords):
-                                            init_candidates.append(raw_fname)
+                                            init_candidates.append(sig_info)
                                         elif any(k in fname for k in free_keywords):
-                                            free_candidates.append(raw_fname)
+                                            free_candidates.append(sig_info)
                         except Exception:
                             continue
 
         if init_candidates:
+            ic = init_candidates[0]
             lifecycle["has_lifecycle"] = True
             lifecycle["struct_type"] = target_struct
-            lifecycle["init_func"] = init_candidates[0]
-            lifecycle["init_call"] = f"{lifecycle['init_func']}()"
+            lifecycle["init_func"] = ic["name"]
+            if len(ic["params"]) == 0:
+                lifecycle["init_call"] = f"{ic['name']}()"
+            elif any(p["role"] in ("BUFFER_DATA", "BUFFER_SIZE") for p in ic["params"]):
+                arg_exprs = ["(const uint8_t *)Data" if p["role"] == "BUFFER_DATA" else ("Size" if p["role"] == "BUFFER_SIZE" else "0") for p in ic["params"]]
+                lifecycle["init_call"] = f"{ic['name']}({', '.join(arg_exprs)})"
+            else:
+                lifecycle["init_call"] = f"{ic['name']}(" + ", ".join("NULL" if p["is_pointer"] else "0" for p in ic["params"]) + ")"
         if free_candidates:
-            lifecycle["free_func"] = free_candidates[0]
-            lifecycle["free_call"] = f"{lifecycle['free_func']}(ctx)"
+            fc = free_candidates[0]
+            lifecycle["free_func"] = fc["name"]
+            if len(fc["params"]) == 1 and "**" in fc["params"][0].get("type", ""):
+                lifecycle["free_call"] = f"{fc['name']}(&ctx)"
+            elif len(fc["params"]) >= 1:
+                lifecycle["free_call"] = f"{fc['name']}(ctx)"
+            else:
+                lifecycle["free_call"] = f"{fc['name']}()"
 
         return lifecycle
 
@@ -285,6 +303,8 @@ class EntrypointAnalyzer:
             cmd = entry.get("command", "")
             cmd_args = entry.get("arguments", [])
             tokens = cmd_args if cmd_args else cmd.split()
+            if not tokens:
+                continue
 
             if any(cpp in tokens[0] for cpp in ["clang++", "g++", "c++"]):
                 is_cpp = True

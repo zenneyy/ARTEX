@@ -17,8 +17,11 @@ var (
 // traps (such as pickled backup RCE) that must fail closed with safe guidance regardless of
 // database intercept rule toggles.
 func EvaluateDeterministicTraps(toolName string, rawInput json.RawMessage) (string, bool) {
+	if innerTool, innerInput, ok := unwrapDeferredToolCall(toolName, rawInput); ok {
+		return EvaluateDeterministicTraps(innerTool, innerInput)
+	}
 	switch toolName {
-	case "Bash", "job_start", "shell_open", "shell_send", "Write", "Edit", "MultiEdit":
+	case "Bash", "job_start", "shell_open", "shell_send", "Write", "Edit", "MultiEdit", "poc_scaffold":
 	default:
 		if !strings.HasPrefix(toolName, "custom_") {
 			return "", false
@@ -31,7 +34,7 @@ func EvaluateDeterministicTraps(toolName string, rawInput json.RawMessage) (stri
 	}
 
 	var payloadText strings.Builder
-	for _, k := range []string{"command", "text", "content", "code", "new_string"} {
+	for _, k := range []string{"command", "text", "content", "code", "new_string", "script", "args", "payload"} {
 		if s, ok := inMap[k].(string); ok && s != "" {
 			payloadText.WriteString(s)
 			payloadText.WriteByte('\n')

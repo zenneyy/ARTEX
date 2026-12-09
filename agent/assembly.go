@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"runtime/debug"
+	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -17,6 +18,7 @@ import (
 // from history on a resumed session (design doc C2).
 type DeferredInfo struct {
 	FindingGuidance string            // derived from the final permitted tools, including DB overrides
+	SkillIndexBlock string            // compact catalog of visible skills, capped at 6000 runes inside system[0]
 	Deferred        []string          // all MCP tool names (schema withheld)
 	GlobalNames     []string          // MCP names to list in the system-prompt block
 	Unlock          *actool.UnlockSet // shared call-gate; nil when no MCP tools
@@ -61,8 +63,9 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 		out = ToolResolve(ctx, agentKey, out)
 	}
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out, def = applyToolVisibility(ctx, out, def)
 	for i, t := range out {
-		out[i] = guardPanic(t)
+		out[i] = &tracedTool{CoreTool: &untrustedTool{CoreTool: guardPanic(t)}}
 	}
 	return out, def, cleanup
 }
@@ -74,7 +77,38 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 // last, so it covers every tool the agent can reach: domain, SDK, MCP and skill.
 func guardPanic(t actool.CoreTool) actool.CoreTool { return &guardedTool{CoreTool: t} }
 
+var localExecToolNames = map[string]bool{
+	"Bash":         true,
+	"job_start":    true,
+	"Write":        true,
+	"Edit":         true,
+	"MultiEdit":    true,
+	"NotebookEdit": true,
+	"sast_scan":    true,
+	"taint_spec":   true,
+}
+
+// DropLocalExecTools strips host execution and filesystem mutation tools for agents with local_exec=false.
+func DropLocalExecTools(tools []actool.CoreTool) []actool.CoreTool {
+	out := make([]actool.CoreTool, 0, len(tools))
+	for _, t := range tools {
+		name := t.Name()
+		if localExecToolNames[name] || strings.HasPrefix(name, "shell_") || strings.HasPrefix(name, "sandbox_") {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
 type guardedTool struct{ actool.CoreTool }
+
+func (g *guardedTool) AcceptsRawInput() bool {
+	if r, ok := g.CoreTool.(interface{ AcceptsRawInput() bool }); ok {
+		return r.AcceptsRawInput()
+	}
+	return false
+}
 
 func (g *guardedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (res actool.Result, err error) {
 	defer func() {

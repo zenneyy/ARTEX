@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -15,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -64,8 +64,7 @@ type pwSession struct {
 
 	mu        sync.Mutex
 	actionSeq int
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
+	stream    sandbox.StreamHandle
 	reader    *bufio.Reader
 	cancel    context.CancelFunc
 	closed    bool
@@ -210,7 +209,7 @@ func (sess *pwSession) call(payload map[string]any, timeout time.Duration) (*pwB
 	if err != nil {
 		return nil, err
 	}
-	if _, err := sess.stdin.Write(append(b, '\n')); err != nil {
+	if err := sess.stream.StdinWrite(append(b, '\n')); err != nil {
 		return nil, fmt.Errorf("bridge write failed: %w", err)
 	}
 
@@ -259,21 +258,15 @@ func (sess *pwSession) close() {
 		return
 	}
 	sess.closed = true
-	_, _ = sess.stdin.Write([]byte(`{"cmd":"close"}` + "\n"))
-	_ = sess.stdin.Close()
+	st := sess.stream
 	sess.mu.Unlock()
 
+	if st != nil {
+		_ = st.StdinWrite([]byte(`{"cmd":"close"}` + "\n"))
+		_ = st.Close()
+	}
 	if sess.cancel != nil {
 		sess.cancel()
-	}
-	if sess.cmd != nil && sess.cmd.Process != nil {
-		done := make(chan error, 1)
-		go func() { done <- sess.cmd.Wait() }()
-		select {
-		case <-done:
-		case <-time.After(2 * time.Second):
-			_ = sess.cmd.Process.Kill()
-		}
 	}
 }
 
@@ -437,14 +430,46 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	args := []string{scriptPath, "--url", targetURL}
+	args := []string{scriptPath, "--url", targetURL, "--allow-internal-targets"}
+	if sd := s.pwSessionsDir(); sd != "" {
+		args = append(args, "--state-dir", sd)
+	}
 	if headless {
 		args = append(args, "--headless")
 	} else {
 		args = append(args, "--headed")
 	}
-	if strings.TrimSpace(in.Proxy) != "" {
-		args = append(args, "--proxy", strings.TrimSpace(in.Proxy))
+	if proxy := strings.TrimSpace(in.Proxy); proxy != "" {
+		pu, perr := url.Parse(proxy)
+		if perr != nil || pu.Hostname() == "" {
+			writeErr(w, 400, "无效的 proxy URL")
+			return
+		}
+		switch strings.ToLower(pu.Scheme) {
+		case "http", "https", "socks5":
+		default:
+			writeErr(w, 400, "proxy 仅支持 http/https/socks5 协议")
+			return
+		}
+		port := 8080
+		if pu.Port() != "" {
+			p, err := strconv.Atoi(pu.Port())
+			if err != nil || p <= 0 || p > 65535 {
+				writeErr(w, 400, "无效的 proxy 端口")
+				return
+			}
+			port = p
+		} else if strings.EqualFold(pu.Scheme, "https") {
+			port = 443
+		} else if strings.EqualFold(pu.Scheme, "socks5") {
+			port = 1080
+		}
+		if err := sandbox.CheckHostPortSSRF(r.Context(), pu.Host, port, false, s.activeControlPorts()...); err != nil {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked playwright proxy=%q err=%v", proxy, err))
+			writeErr(w, 400, "proxy 目标被安全策略拦截: "+err.Error())
+			return
+		}
+		args = append(args, "--proxy", proxy)
 	}
 	if in.IgnoreHTTPSErrors || os.Getenv("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1" {
 		args = append(args, "--ignore-https-errors")
@@ -457,29 +482,25 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	pwWorkDir := filepath.Join(s.m.dir, "tasks")
+	_ = os.MkdirAll(pwWorkDir, 0o755)
 	ctx, cancel := context.WithCancel(s.ctx)
-	cmd := sandbox.CommandContext(ctx, resolvePWPythonBin(), args...)
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		cancel()
-		writeErr(w, 500, err.Error())
-		return
+	pyBin := sandbox.RunnerPythonBin()
+	if !sandbox.ActiveRunner().IsRemote() {
+		pyBin = resolvePWPythonBin()
 	}
-	stdout, err := cmd.StdoutPipe()
+	stream, err := sandbox.ActiveRunner().StartStream(ctx, sandbox.ExecRequest{
+		Program:    pyBin,
+		Args:       args,
+		WorkingDir: pwWorkDir,
+	})
 	if err != nil {
-		cancel()
-		writeErr(w, 500, err.Error())
-		return
-	}
-	cmd.Stderr = os.Stderr
-
-	if err := cmd.Start(); err != nil {
 		cancel()
 		writeErr(w, 500, fmt.Sprintf("failed to launch playwright bridge: %v", err))
 		return
 	}
 
-	reader := bufio.NewReader(stdout)
+	reader := bufio.NewReader(stream.StdoutReader())
 	readyCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	go func() {
@@ -496,12 +517,12 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 	case readyLine = <-readyCh:
 	case rerr := <-errCh:
 		cancel()
-		_ = cmd.Wait()
+		_ = stream.Close()
 		writeErr(w, 500, fmt.Sprintf("playwright bridge exited during startup: %v", rerr))
 		return
 	case <-time.After(35 * time.Second):
 		cancel()
-		_ = cmd.Process.Kill()
+		_ = stream.Close()
 		writeErr(w, 504, "playwright browser startup timed out")
 		return
 	}
@@ -509,13 +530,13 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 	var initial pwBridgeResponse
 	if err := json.Unmarshal([]byte(strings.TrimSpace(readyLine)), &initial); err != nil {
 		cancel()
-		_ = cmd.Process.Kill()
+		_ = stream.Close()
 		writeErr(w, 500, fmt.Sprintf("invalid startup output from playwright bridge: %v", err))
 		return
 	}
 	if !initial.OK {
 		cancel()
-		_ = cmd.Process.Kill()
+		_ = stream.Close()
 		writeErr(w, 500, initial.Error)
 		return
 	}
@@ -533,8 +554,7 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 		LastActive:  now,
 		CookieCount: len(initial.Cookies),
 		JWTCount:    len(initial.JWTs),
-		cmd:         cmd,
-		stdin:       stdin,
+		stream:      stream,
 		reader:      reader,
 		cancel:      cancel,
 	}

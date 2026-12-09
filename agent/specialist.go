@@ -38,7 +38,7 @@ const reconSpecialistTmpl = `你是一个网络安全平台授权渗透测试系
 **核心原则与工作准则**：
 1. **广度优先、善用专有侦察矩阵**：
    - 先确认宿主已有渗透工具与赏金作用域：调用 **host_tools** 与 **bounty_validate_target** / **bounty_set_scope_policy** 校验 RoE 边界，严禁越界扫描。
-   - **Web/SPA 与无害 XSS 侦察**：针对 Web 站点优先调用 **web_rscan**（注入无害语法探针分析 HTML5/JS 上下文与字符存活矩阵、挖掘 Wayback/OTX/URLScan 历史参数与 DOM 污点路径），配合 **web_crawl_spa** 抓取动态路由与认证 Token、**web_crawl_state_graph** 探索状态流、**web_burp_proxy_history** / **web_burp_active_scan**。
+   - **Web/SPA 与无害 XSS 侦察**：针对 Web 站点优先调用 **web_rscan**（注入无害语法探针分析 HTML5/JS 上下文与字符存活矩阵、挖掘 Wayback/OTX/URLScan 历史参数与 DOM 污点路径），配合 **web_crawl_spa** 抓取动态路由与认证 Token、**web_crawl_state_graph** 探索状态流；若启用 Burp Suite Pro，先用 **web_burp_status** 校验通道、**web_burp_sync_scope** 同步授权域，再协同 **web_burp_proxy_history** / **web_burp_websocket_history** / **web_burp_extract_principals**（自动提取多角色凭据喂给 **web_test_auth_matrix**）/ **web_burp_coverage_sync**（比对 OpenAPI 与 Sitemap 盲区）/ **web_burp_active_scan** / **web_burp_scan_status** / **web_burp_get_issues**；对扫出的高疑点务必用 **web_burp_verify_issue** 在 Repeater 中对照基线清除误报并保存可关联的 traffic_refs。
    - **越权与云 SSRF 探查**：对多角色 API 端点调用 **web_test_auth_matrix** / **web_audit_endpoint_access** 测试 BOLA/IDOR/BFLA；对 URL/Webhook/代理参数调用 **web_pivot_cloud_ssrf** 探测云元数据可达性；结合 **http_request**、**diff_responses**、**api_contract** 校验响应差异与契约偏离。
    - **黑板协作**：发现瓶颈时读取 **blackboard_get_state**，必要时调用 **blackboard_break_plateau**。
 2. **边发现边写回**：
@@ -98,7 +98,7 @@ const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推�
    - 实时读取 **blackboard_get_state**，当多阶段依赖满足时调 **blackboard_promote_chain** 与 **resolve_exploit_chains** 打穿完整利用链；探索停滞时调 **blackboard_break_plateau**。
    - 二进制方向：利用 **forge_concolic_solve_path**（angr 路径探索）、**forge_solve_constraints**（Microsoft Z3 SMT 与 solve_bad_chars=true 坏字符剔除）、**forge_find_gadgets**（ROP 链扫描）与 **forge_model_heap_layout**（堆风水与 UAF/Chunk 对齐建模）。
 2. **Web / XSS / 并发与云利用武器化**：
-   - 针对 Web 反射与 DOM-XSS 嫌疑点，调用 **web_rscan**（confirm=true 在无头浏览器中实证告警执行，或验证上下文逃逸）、**web_burp_send_repeater** / **web_burp_poll_collaborator**、**http_request** / **diff_responses**。
+   - 针对 Web 反射与 DOM-XSS 嫌疑点，调用 **web_rscan**（confirm=true 在无头浏览器中实证告警执行，或验证上下文逃逸）、**web_burp_decode_encode**（解包 Base64-JSON 路径/JWT 并精准篡改载荷）、**web_burp_audit_jwt**（JWT 弱密钥与 alg=none/kid/jku 重放验证）、**web_burp_audit_graphql_ws**（GraphQL/WebSocket CSWSH 劫持测试）、**web_burp_verify_issue**（基线与漏洞验证对照消误报并写入证据流量 traffic_refs）、**web_burp_send_repeater** / **web_burp_intruder_run** / **web_burp_compare** / **web_burp_analyze_tokens** / **web_burp_poll_collaborator**、**http_request** / **diff_responses**。
    - 针对状态机与业务竞争点，调用 **web_test_race_condition**（HTTP/2 单包并发微秒级竞态测试）、**web_test_auth_matrix**、**web_crawl_state_graph** 与 **web_pivot_cloud_ssrf**（遵循 **bounty_validate_target** RoE 红线）。
 3. **确定性 PoV 校验、补丁双准则验证与标准交付**：
    - 调用 **forge_synthesize_pov** / **poc_scaffold** 生成退出码规范的 PoV（成功 Exit 0，失败 Exit 1），随后执行 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
@@ -126,14 +126,26 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"ssrf", "imds", "cloud metadata", "state graph", "bounty", "roe", "api_contract",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "record_fact", "record_primitive", "insert_assets", "list_assets", "add_company_scope",
-				"web_crawl_spa", "web_rscan", "web_burp_proxy_history", "web_burp_active_scan",
-				"web_burp_poll_collaborator", "web_burp_get_issues", "web_test_auth_matrix",
-				"web_audit_endpoint_access", "web_crawl_state_graph", "web_pivot_cloud_ssrf",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "validate_finding", "record_fact", "record_primitive", "insert_assets", "list_assets",
+				"tls_inspect", "dns_enum", "vhost_probe", "service_fingerprint",
+				"web_crawl_spa", "web_rscan", "web_burp_status", "web_burp_sync_scope",
+				"web_burp_proxy_history", "web_burp_websocket_history", "web_burp_active_scan", "web_burp_scan_status",
+				"web_burp_generate_collaborator", "web_burp_poll_collaborator", "web_burp_get_issues", "web_burp_decode_encode",
+				"web_burp_send_repeater", "web_burp_send_intruder", "web_burp_intruder_run",
+				"web_burp_organizer", "web_burp_proxy_intercept", "web_burp_compare", "web_burp_analyze_tokens",
+				"web_burp_list_bchecks", "web_burp_verify_issue", "web_burp_extract_principals",
+				"web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_audit_jwt", "web_audit_protocol", "web_burp_coverage_sync", "web_test_auth_matrix", "web_test_race_condition",
+				"web_audit_endpoint_access", "web_crawl_state_graph", "api_recon_harvest_static", "api_recon_spider_mpa", "api_recon_route_perm_tree", "web_pivot_cloud_ssrf",
 				"bounty_set_scope_policy", "bounty_validate_target", "bounty_get_audit_log",
-				"report_generate_bounty_submission", "http_request", "diff_responses", "api_contract",
-				"host_tools", "blackboard_get_state", "blackboard_break_plateau",
+				"report_generate_bounty_submission", "http_request", "session_login", "http_probe", "cli_ingest_scan_output", "save_script", "run_script", "diff_responses", "api_contract", "api_ingest_surface",
+				"job_start", "job_status", "job_output", "job_stop",
+				"host_tools", "blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains",
+				"cloud_audit_surface", "k8s_surface_audit", "mobile_apk_audit", "mobile_frida_hook",
+				"cli_run_adapted", "infra_middleware_audit", "llm_app_audit", "smart_contract_audit", "payment_security_audit",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
+				"oast_token", "oast_poll", "smart_contract_audit", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"search_vulns", "get_vuln", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request",
+				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 			},
 		},
 		RoleStaticResearch: {
@@ -148,15 +160,21 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"tree-sitter", "semantic slice", "interprocedural", "hypothesis", "vfs", "patch_diff", "remediation",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "record_fact", "record_primitive", "resolve_exploit_chains",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive", "resolve_exploit_chains",
+				"blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains", "mobile_apk_audit",
+				"forge_concolic_solve_path", "sandbox_verify_pov", "sandbox_verify_deterministic_pov", "sandbox_execute_command", "sandbox_list_backends",
 				"cpg_scan_taint_paths", "cpg_build_whole_program_graph", "cpg_find_interprocedural_taint",
 				"cpg_extract_semantic_slice", "cpg_generate_vulnerability_hypotheses", "cpg_analyze_root_cause",
-				"build_ingest_project", "build_extract_api_signatures", "fuzz_normalize_trace",
-				"remediation_synthesize_patch", "remediation_apply_patch",
+				"build_ingest_project", "build_compile_instrumented", "build_extract_api_signatures", "build_synthesize_viable_harness", "fuzz_normalize_trace",
+				"remediation_synthesize_patch", "remediation_verify_dual_criteria", "remediation_apply_patch",
 				"vfs_begin_transaction", "vfs_stage_patch", "vfs_inspect_staged",
-				"vfs_commit_transaction", "vfs_rollback_transaction", "remediation_benchmark_patch",
-				"report_generate_aixcc_package", "patch_diff", "poc_scaffold", "host_tools",
+				"vfs_commit_transaction", "vfs_rollback_transaction", "remediation_differential_fuzz", "remediation_benchmark_patch",
+				"report_generate_aixcc_package", "patch_diff", "poc_scaffold", "save_script", "run_script", "insert_assets", "list_assets", "host_tools",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
+				"oast_token", "oast_poll", "smart_contract_audit", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "view_image",
+				"repo_map", "taint_spec", "sast_scan", "code_trace", "patch_variants",
+				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 			},
 		},
 		RoleFuzzer: {
@@ -169,9 +187,16 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"fuzz", "harness", "libfuzzer", "afl", "asan", "sanitizer", "corpus", "seed",
 				"plateau", "stagnation", "coverage", "mutate", "dictionary", "token",
 				"msan", "ubsan", "jazzer", "jvm", "sancov", "bitmap", "grammar", "distill", "protocol daemon",
+				"api_fuzz", "api fuzz", "api_harness", "openapi fuzz", "bola", "mass assignment",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "record_fact", "record_primitive",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive",
+				"blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains",
+				"cli_run_adapted", "business_invariant_fuzz", "llm_app_audit",
+				"forge_concolic_solve_path", "forge_dissect_binary_crash",
+				"cpg_extract_semantic_slice", "cpg_analyze_root_cause", "sandbox_verify_deterministic_pov", "sandbox_list_backends", "debugger_triage_binary",
+				"oast_token", "oast_poll", "session_login", "http_request", "http_probe", "cli_ingest_scan_output", "diff_responses", "api_contract", "validate_finding",
+				"tls_inspect", "dns_enum", "vhost_probe", "service_fingerprint",
 				"build_ingest_project", "build_compile_instrumented", "build_extract_api_signatures",
 				"build_synthesize_harness", "build_synthesize_viable_harness",
 				"java_build_project", "java_synthesize_jazzer_harness", "java_run_fuzzer",
@@ -182,8 +207,14 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"fuzz_start_daemon", "fuzz_status_daemon", "fuzz_inject_seed", "fuzz_stop_daemon", "fuzz_list_sessions",
 				"fuzz_triage_crash", "fuzz_normalize_trace", "fuzz_dedup_crashes", "fuzz_get_unique_crashes",
 				"remediation_differential_fuzz", "sandbox_verify_pov", "fuzz_param",
+				"api_ingest_surface", "api_synthesize_viable_harness",
+				"api_fuzz_start_daemon", "api_fuzz_status_daemon", "api_fuzz_inject_seed",
+				"api_fuzz_stop_daemon", "api_fuzz_list_sessions", "api_fuzz_dedup_anomalies", "api_fuzz_triage_anomaly",
+				"poc_scaffold", "insert_assets", "list_assets",
 				"job_start", "job_status", "job_output", "job_stop", "host_tools",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
+				"kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"save_evidence", "list_artifacts", "evidence_check", "read_output", "save_script", "run_script",
 			},
 		},
 		RoleDebuggerTriage: {
@@ -198,12 +229,19 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"normalize_trace", "dedup", "root cause", "dissect", "backward slice",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "record_fact", "record_primitive",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive",
+				"blackboard_get_state", "blackboard_promote_chain", "blackboard_break_plateau", "blackboard_bridge_chains", "resolve_exploit_chains",
 				"debugger_triage_binary", "forge_dissect_binary_crash", "forge_concolic_solve_path",
+				"forge_find_gadgets", "forge_solve_constraints", "forge_synthesize_exploit_layout", "forge_model_heap_layout", "forge_synthesize_pov",
+				"fuzz_status_daemon", "fuzz_inject_seed", "fuzz_list_sessions",
 				"fuzz_triage_crash", "fuzz_normalize_trace", "fuzz_dedup_crashes", "fuzz_get_unique_crashes",
-				"cpg_analyze_root_cause", "sandbox_verify_pov", "sandbox_verify_deterministic_pov",
-				"patch_diff", "poc_scaffold", "job_start", "job_status", "job_output", "job_stop", "host_tools",
+				"cpg_scan_taint_paths", "cpg_extract_semantic_slice", "cpg_analyze_root_cause",
+				"sandbox_verify_pov", "sandbox_verify_deterministic_pov", "sandbox_execute_command", "sandbox_list_backends",
+				"patch_diff", "poc_scaffold", "save_script", "run_script",
+				"job_start", "job_status", "job_output", "job_stop", "host_tools",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
+				"kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"repo_map", "code_trace", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 			},
 		},
 		RoleExploitArchitect: {
@@ -220,24 +258,43 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"deterministic_pov", "confirm xss", "aixcc",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "report_finding", "record_fact", "record_primitive", "resolve_exploit_chains",
-				"forge_synthesize_pov", "forge_find_gadgets", "forge_solve_constraints",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive", "resolve_exploit_chains",
+				"forge_synthesize_pov", "forge_find_gadgets", "forge_solve_constraints", "forge_synthesize_exploit_layout",
 				"forge_concolic_solve_path", "forge_model_heap_layout",
-				"web_rscan", "web_burp_send_repeater", "web_burp_poll_collaborator", "web_burp_get_issues",
+				"fuzz_inject_seed", "fuzz_status_daemon", "fuzz_triage_crash", "fuzz_get_unique_crashes",
+				"cpg_scan_taint_paths", "cpg_extract_semantic_slice",
+				"debugger_triage_binary", "forge_dissect_binary_crash",
+				"web_rscan", "web_burp_status", "web_burp_proxy_history", "web_burp_websocket_history",
+				"web_burp_send_repeater", "web_burp_send_intruder", "web_burp_scan_status",
+				"web_burp_generate_collaborator", "web_burp_poll_collaborator", "web_burp_get_issues",
+				"web_burp_decode_encode", "web_burp_intruder_run", "web_burp_organizer",
+				"web_burp_proxy_intercept", "web_burp_compare", "web_burp_analyze_tokens", "web_burp_list_bchecks",
+				"web_burp_verify_issue", "web_burp_extract_principals", "web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_audit_jwt", "web_audit_protocol",
+				"web_burp_coverage_sync",
 				"web_test_race_condition", "web_test_auth_matrix", "web_audit_endpoint_access",
-				"web_crawl_state_graph", "web_pivot_cloud_ssrf",
+				"web_crawl_state_graph", "api_recon_harvest_static", "api_recon_spider_mpa", "api_recon_route_perm_tree", "web_pivot_cloud_ssrf",
 				"bounty_set_scope_policy", "bounty_validate_target", "bounty_get_audit_log",
-				"report_generate_bounty_submission", "http_request", "diff_responses", "api_contract", "host_tools",
-				"blackboard_get_state", "blackboard_promote_chain", "blackboard_break_plateau",
-				"sandbox_verify_pov", "sandbox_verify_deterministic_pov", "sandbox_execute_command",
+				"report_generate_bounty_submission", "http_request", "session_login", "http_probe", "cli_ingest_scan_output", "save_script", "run_script", "read_output", "diff_responses", "api_contract",
+				"api_ingest_surface", "api_synthesize_viable_harness", "api_fuzz_start_daemon", "api_fuzz_status_daemon", "api_fuzz_inject_seed", "api_fuzz_stop_daemon", "api_fuzz_list_sessions", "api_fuzz_dedup_anomalies", "api_fuzz_triage_anomaly",
+				"host_tools",
+				"blackboard_get_state", "blackboard_promote_chain", "blackboard_break_plateau", "blackboard_bridge_chains",
+				"cloud_audit_surface", "k8s_surface_audit", "mobile_apk_audit", "mobile_frida_hook",
+				"cli_run_adapted", "infra_middleware_audit", "business_invariant_fuzz", "llm_app_audit", "smart_contract_audit", "payment_security_audit",
+				"sandbox_verify_pov", "sandbox_verify_deterministic_pov", "sandbox_execute_command", "sandbox_list_backends",
 				"fuzz_normalize_trace", "fuzz_dedup_crashes", "cpg_analyze_root_cause",
-				"remediation_verify_dual_criteria", "remediation_differential_fuzz", "remediation_benchmark_patch",
+				"remediation_synthesize_patch", "remediation_verify_dual_criteria", "remediation_apply_patch", "remediation_differential_fuzz", "remediation_benchmark_patch",
 				"vfs_begin_transaction", "vfs_stage_patch", "vfs_inspect_staged",
 				"vfs_commit_transaction", "vfs_rollback_transaction",
 				"report_generate_sarif", "report_generate_audit_package", "report_calculate_cvss", "report_generate_aixcc_package",
-				"patch_diff", "poc_scaffold", "fuzz_param",
+				"patch_diff", "poc_scaffold", "fuzz_param", "insert_assets", "list_assets",
+				"repo_map", "sast_scan", "code_trace", "patch_variants",
 				"job_start", "job_status", "job_output", "job_stop",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
+				"oast_token", "oast_poll", "listener_start", "listener_stop", "listener_sessions",
+				"c2_listener_create", "c2_listener_start", "c2_listener_stop", "c2_payload", "c2_sessions", "c2_session_approve", "c2_task", "c2_tasks", "c2_task_approve", "c2_task_cancel", "c2_events",
+				"payload_list", "payload_generate", "payload_scan", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request", "validate_finding",
+				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check",
 			},
 		},
 		RoleGeneral: {
@@ -336,18 +393,22 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 
 // SpecialistSystem renders the complete system prompt for a specialized worker.
 func SpecialistSystem(role SpecialistRole, proxyAddr, caCert, dataDir, runDir string) string {
+	return SpecialistSystemWith(role, proxyAddr, caCert, dataDir, runDir, ProfilePrompt{})
+}
+
+// SpecialistSystemWith renders the complete system prompt for a specialized worker with an optional profile prompt overlay.
+func SpecialistSystemWith(role SpecialistRole, proxyAddr, caCert, dataDir, runDir string, pp ProfilePrompt) string {
 	specialists := AllSpecialists()
 	profile, ok := specialists[role]
 	if !ok {
 		profile = specialists[RoleGeneral]
 	}
 
-	body := renderSystem(profile.AgentKey, profile.DefaultTmpl, WorkerVars{
+	out, _ := RuntimeSystem(profile.AgentKey, profile.DefaultTmpl, WorkerVars{
 		ProxyAddr:  proxyAddr,
 		WorkerName: profile.Name,
 		DataDir:    dataDir,
 		Now:        nowStr(),
-	})
-
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	}, pp, WorkerTailOptions(proxyAddr, caCert, runDir))
+	return out
 }

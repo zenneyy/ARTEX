@@ -513,15 +513,19 @@ WHERE company_source = 'scope'`); err != nil {
 		return "", err
 	}
 
-	// Domain-based attribution (root_domain exact match).
+	// Domain-based attribution (exact root_domain, exact domain, or wildcard/domain suffix match).
 	if _, err := tx.Exec(`
 WITH matched AS (
     SELECT DISTINCT ON (a.id) a.id AS asset_id, cs.company_id
     FROM assets a
-    JOIN company_scope cs ON cs.kind = 'domain' AND a.root_domain = cs.domain
+    JOIN company_scope cs ON cs.kind = 'domain' AND (
+        a.root_domain = cs.domain
+        OR a.domain = cs.domain
+        OR a.domain LIKE '%.' || cs.domain
+    )
     WHERE a.company_id IS NULL
       AND a.type IN ('root_domain','subdomain','service','endpoint')
-      AND a.root_domain IS NOT NULL
+      AND (a.root_domain IS NOT NULL OR a.domain IS NOT NULL)
     ORDER BY a.id, length(cs.domain) DESC, cs.company_id
 )
 UPDATE assets a
@@ -716,7 +720,7 @@ func (s *CompanyStore) ResolveCompany(rootDomain, ipStr string) (*int64, error) 
 // ResolveCompanyWithICP mirrors RecomputeAttribution for insert-time ownership.
 // ICP is consulted only after domain and IP/CIDR fail to match.
 func (s *CompanyStore) ResolveCompanyWithICP(rootDomain, ipStr, icp string) (*int64, error) {
-	return resolveCompanyWithICP(s.db, rootDomain, ipStr, icp)
+	return resolveCompanyWithDomainAndICP(s.db, rootDomain, "", ipStr, icp)
 }
 
 type companyScopeQueryer interface {
@@ -724,14 +728,21 @@ type companyScopeQueryer interface {
 }
 
 func resolveCompanyWithICP(q companyScopeQueryer, rootDomain, ipStr, icp string) (*int64, error) {
-	if rootDomain != "" {
+	return resolveCompanyWithDomainAndICP(q, rootDomain, "", ipStr, icp)
+}
+
+func resolveCompanyWithDomainAndICP(q companyScopeQueryer, rootDomain, domain, ipStr, icp string) (*int64, error) {
+	if rootDomain != "" || domain != "" {
 		var cid int64
 		err := q.QueryRow(`
 SELECT company_id FROM company_scope
 WHERE kind = 'domain'
-  AND domain = $1
+  AND (
+    ($1 <> '' AND domain = $1)
+    OR ($2 <> '' AND (domain = $2 OR $2 LIKE '%.' || domain))
+  )
 ORDER BY length(domain) DESC, company_id
-LIMIT 1`, rootDomain).Scan(&cid)
+LIMIT 1`, rootDomain, domain).Scan(&cid)
 		if err == nil {
 			return &cid, nil
 		}

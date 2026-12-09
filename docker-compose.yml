@@ -22,6 +22,8 @@ services:
       dockerfile: Dockerfile
     image: zenneyy/artex:${ARTEX_TAG:-latest}
     user: "1000:1000"
+    group_add:
+      - "1002"
     depends_on:
       postgres:
         condition: service_healthy
@@ -32,7 +34,7 @@ services:
     security_opt:
       - no-new-privileges:true
     environment:
-      ARTEX_PG_DSN: postgres://${POSTGRES_USER:-artex}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-artex}?sslmode=disable
+      ARTEX_PG_DSN: postgres://${POSTGRES_USER:-artex}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-artex}?sslmode=${POSTGRES_SSLMODE:-disable}
       ARTEX_SECRET_DIR: /var/lib/artex-secrets
       ARTEX_RUNNER_ADDR: unix:///run/artex/runner.sock
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?请在 .env 设置 ARTEX_RUNNER_TOKEN}
@@ -42,24 +44,35 @@ services:
       ARTEX_LLM_MODEL: ${ARTEX_LLM_MODEL:-}
       ARTEX_LLM_BASE_URL: ${ARTEX_LLM_BASE_URL:-}
       ARTEX_LLM_PROXY: ${ARTEX_LLM_PROXY:-}
+      BURP_HOST: ${BURP_HOST:-host.docker.internal}
+      BURP_PROXY_URL: ${BURP_PROXY_URL:-}
+      BURP_REST_URL: ${BURP_REST_URL:-}
+      BURP_MCP_URL: ${BURP_MCP_URL:-}
+      BURP_API_KEY: ${BURP_API_KEY:-}
+      ARTEX_PROXY_ALLOW_NONLOCAL: "1"
+      ARTEX_PROXY_ADVERTISE_HOST: artex
       PYTHONUNBUFFERED: "1"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - control_net
       - egress_net
     ports:
       - "${ARTEX_BIND_IP:-127.0.0.1}:8787:8787"
-    command: ["-addr", "0.0.0.0:8787", "-proxy", "127.0.0.1:8788"]
+    command: ["-addr", "0.0.0.0:8787", "-proxy", "0.0.0.0:8788"]
     volumes:
       - artex_secrets:/var/lib/artex-secrets
       - runner_ipc:/run/artex
       - ./data:/app/data
-      - ./skills:/app/skills
+      - ./skills:/app/skills:ro
       - ./.artex_build:/app/.artex_build
     restart: unless-stopped
 
   artex-runner:
     image: zenneyy/artex:${ARTEX_TAG:-latest}
-    user: "1001:1000"
+    user: "1001:1001"
+    group_add:
+      - "1002"
     cap_drop:
       - ALL
     cap_add:
@@ -78,10 +91,16 @@ services:
       - "/app/.artex_build,/app/fuzz_workspace,/tmp"
     environment:
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?请在 .env 设置 ARTEX_RUNNER_TOKEN}
+      BURP_HOST: ${BURP_HOST:-host.docker.internal}
+      BURP_PROXY_URL: ${BURP_PROXY_URL:-}
+      BURP_REST_URL: ${BURP_REST_URL:-}
+      BURP_MCP_URL: ${BURP_MCP_URL:-}
       PYTHONUNBUFFERED: "1"
       PLAYWRIGHT_BROWSERS_PATH: /opt/ms-playwright
       JAZZER_HOME: /opt/jazzer
       JAZZER_JAR: /opt/jazzer/jazzer_standalone.jar
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - egress_net
     volumes:

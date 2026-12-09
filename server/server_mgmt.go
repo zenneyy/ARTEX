@@ -26,6 +26,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/llmpresets"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/skill"
@@ -80,7 +81,12 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+func decode(r *http.Request, v any) error {
+	if r.Body == nil {
+		return errors.New("empty request body")
+	}
+	return json.NewDecoder(io.LimitReader(r.Body, maxDefaultAPIJSON)).Decode(v)
+}
 
 // ---------- tasks (delete) ----------
 
@@ -1642,7 +1648,17 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.skillDir, name, file))
+	skillDir := filepath.Join(s.skillDir, name)
+	targetPath, rErr := sandbox.ResolveConfinedPath(skillDir, file, true)
+	if rErr != nil {
+		if os.IsNotExist(rErr) {
+			writeErr(w, 404, "file not found")
+			return
+		}
+		writeErr(w, 400, "invalid skill file path")
+		return
+	}
+	data, err := os.ReadFile(targetPath)
 	if os.IsNotExist(err) {
 		writeErr(w, 404, "file not found")
 		return
@@ -1677,7 +1693,11 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
-	fullPath := filepath.Join(skillPath, file)
+	fullPath, rErr := sandbox.ResolveConfinedPath(skillPath, file, false)
+	if rErr != nil {
+		writeErr(w, 400, "invalid skill file path")
+		return
+	}
 	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 		writeErr(w, 500, err.Error())
@@ -1713,7 +1733,12 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
-	if err := os.MkdirAll(filepath.Join(skillPath, dir), 0o755); err != nil {
+	fullDir, rErr := sandbox.ResolveConfinedPath(skillPath, dir, false)
+	if rErr != nil {
+		writeErr(w, 400, "invalid skill directory path")
+		return
+	}
+	if err := os.MkdirAll(fullDir, 0o755); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1731,7 +1756,12 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	fullPath := filepath.Join(s.skillDir, name, file)
+	skillRoot := filepath.Join(s.skillDir, name)
+	fullPath, rErr := sandbox.ResolveConfinedPath(skillRoot, file, false)
+	if rErr != nil {
+		writeErr(w, 400, "invalid skill file path")
+		return
+	}
 	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
 		writeErr(w, 404, "not found")
 		return
@@ -1844,8 +1874,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// would get wrong — legacy/partial clients that never send it stay streaming.
 	var body struct {
 		db.LLMProfile
-		APIKey    string `json:"api_key"`
-		Streaming *bool  `json:"streaming"`
+		APIKey     string  `json:"api_key"`
+		Streaming  *bool   `json:"streaming"`
+		VisionMode *string `json:"vision_mode"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1854,11 +1885,59 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
+	switch {
+	case body.VisionMode != nil:
+		p.VisionMode = *body.VisionMode
+	case p.ID != 0:
+		old, err := pg.ProfileByID(p.ID)
+		if err != nil {
+			writeErr(w, 500, "读取原有视觉设置失败，已拒绝保存以免覆盖")
+			return
+		}
+		if old == nil {
+			writeErr(w, 404, "LLM 配置不存在")
+			return
+		}
+		p.VisionMode = old.VisionMode
+	default:
+		p.VisionMode = ""
+	}
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
+	if norm := llmpresets.NormalizeBaseURL(p.Format, p.BaseURL); norm.Confident && norm.Normalized != "" {
+		p.BaseURL = norm.Normalized
+	}
+	if p.Model != "" {
+		defaults := llmpresets.LookupModelDefaults(p.Model, p.Format)
+		if p.ContextWindowK == 0 && defaults.ContextK > 0 {
+			p.ContextWindowK = defaults.ContextK
+		}
+		if p.MaxTokens == 0 && defaults.MaxTokens > 0 {
+			p.MaxTokens = defaults.MaxTokens
+		}
+		if p.MaxTokensField == "" && defaults.MaxTokensField != "" {
+			p.MaxTokensField = defaults.MaxTokensField
+		}
+	}
+	p.VisionMode = strings.ToLower(strings.TrimSpace(p.VisionMode))
+	switch p.VisionMode {
+	case "", "on", "off":
+	default:
+		p.VisionMode = ""
+	}
+	p.UserAgent = strings.TrimSpace(p.UserAgent)
+	if strings.ContainsAny(p.UserAgent, "\r\n") {
+		writeErr(w, 400, "user_agent 不能包含换行符")
+		return
+	}
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
+	}
+	if p.ContextWindowK < 0 {
+		p.ContextWindowK = 0
+	} else if p.ContextWindowK > agent.MaxContextWindowK {
+		p.ContextWindowK = agent.MaxContextWindowK
 	}
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
@@ -1868,14 +1947,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// Editing a profile rebuilds any task pinned to it on its next round. Reapply
-	// the active profile too: the global fallback and explicit task chains must
-	// repopulate the same provider-cache entry and therefore share one limiter.
 	s.invalidateProfileAgents()
-	// Hot-apply. Not just when the ACTIVE profile changed: with failover on, any
-	// profile's key/model/priority/pool_exclude edit reshapes the chain, so the
-	// engine's provider has to be rebuilt either way.
 	s.reapplyActiveProfile()
+	s.scheduleVisionProbe(id)
 	writeJSON(w, 200, map[string]any{"id": id})
 }
 
@@ -2021,37 +2095,103 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 // Supports OpenAI-format (GET /models) and Anthropic-format (GET /v1/models); for
 // Anthropic-compatible third parties (e.g. DeepSeek) whose model list lives only on
 // the OpenAI path, it falls back to the OpenAI endpoint at the stripped root.
-func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Provider  string `json:"provider"` // "openai" | "anthropic"
-		BaseURL   string `json:"base_url"`
-		APIKey    string `json:"api_key"`
-		Proxy     string `json:"proxy"`
-		ProfileID *int64 `json:"profile_id"` // fallback: use stored key from this profile
-	}
+const errAllEmpty = "all candidates returned empty lists"
+
+type llmModelsReq struct {
+	Provider  string `json:"provider"` // "openai" | "anthropic"
+	BaseURL   string `json:"base_url"`
+	APIKey    string `json:"api_key"`
+	Proxy     string `json:"proxy"`
+	UserAgent string `json:"user_agent"`
+	ProfileID *int64 `json:"profile_id"` // fallback: use stored key from this profile
+}
+
+func (s *Server) decodeModelsReq(w http.ResponseWriter, r *http.Request) (req llmModelsReq, apiKey, userAgent string, ok bool) {
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
-		return
+		return req, "", "", false
 	}
-	// Resolve API key: form input > profile stored key.
-	apiKey := strings.TrimSpace(req.APIKey)
-	if apiKey == "" && req.ProfileID != nil {
+	apiKey = strings.TrimSpace(req.APIKey)
+	userAgent = strings.TrimSpace(req.UserAgent)
+	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
+	proxyStr := strings.TrimSpace(req.Proxy)
+	usedStoredKey := false
+	boundBase := ""
+	boundProxy := ""
+	if req.ProfileID != nil && s != nil && s.m != nil && s.m.pg != nil {
 		if p, err := s.m.pg.ProfileByID(*req.ProfileID); err == nil && p != nil {
-			apiKey = p.APIKey
+			if apiKey == "" {
+				apiKey = p.APIKey
+				usedStoredKey = true
+				boundBase = strings.TrimRight(strings.TrimSpace(p.BaseURL), "/")
+				boundProxy = strings.TrimSpace(p.Proxy)
+			}
+			if userAgent == "" {
+				userAgent = p.UserAgent
+			}
 		}
+	}
+	if usedStoredKey {
+		if baseURL != "" && boundBase != "" && !strings.EqualFold(baseURL, boundBase) {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked cross-host stored-key probe profile=%d requested_base=%q", *req.ProfileID, baseURL))
+			writeErr(w, 403, "安全限制：不能将已保存的 API Key 发送到与 Profile 不同的 BaseURL；如需更换端点请显式输入 api_key")
+			return req, "", "", false
+		}
+		if proxyStr != "" && proxyStr != boundProxy {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked proxy-override stored-key probe profile=%d", *req.ProfileID))
+			writeErr(w, 403, "安全限制：不能将已保存的 API Key 通过未绑定的自定义代理转发；如需更改代理请显式输入 api_key")
+			return req, "", "", false
+		}
+	}
+	if s != nil && s.m != nil {
+		controlPorts := s.activeControlPorts()
+		if baseURL != "" {
+			if err := sandbox.ValidateExternalURL(r.Context(), baseURL, false, false, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked models base_url=%q err=%v", baseURL, err))
+				writeErr(w, 400, "base_url 被安全策略拦截: "+err.Error())
+				return req, "", "", false
+			}
+		}
+		if proxyStr != "" {
+			if err := validateProxyURL(r.Context(), proxyStr, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked models proxy=%q err=%v", proxyStr, err))
+				writeErr(w, 400, "proxy 被安全策略拦截: "+err.Error())
+				return req, "", "", false
+			}
+		}
+	}
+	return req, apiKey, userAgent, true
+}
+
+func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
+	req, apiKey, userAgent, ok := s.decodeModelsReq(w, r)
+	if !ok {
+		return
 	}
 	if apiKey == "" {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 		return
 	}
+	models, _, lastErr := fetchProviderModels(r.Context(), req.Provider, req.BaseURL, apiKey, req.Proxy, userAgent, controlPortsOf(s)...)
+	if len(models) > 0 {
+		writeJSON(w, 200, map[string]any{"ok": true, "models": models})
+		return
+	}
+	if lastErr == errAllEmpty {
+		writeJSON(w, 200, map[string]any{"ok": true, "models": []string{}})
+		return
+	}
+	if lastErr == "" {
+		lastErr = "未获取到模型列表"
+	}
+	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
+}
 
-	baseURL := strings.TrimRight(strings.TrimSpace(req.BaseURL), "/")
-	provider := strings.TrimSpace(req.Provider)
+func fetchProviderModels(ctx context.Context, provider, baseURL, apiKey, proxyStr, userAgent string, controlPorts ...int) (models []string, lastCode int, lastErr string) {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	proxyStr = strings.TrimSpace(proxyStr)
+	provider = strings.TrimSpace(provider)
 
-	// Candidate endpoints to try in order. Some Anthropic-compatible providers
-	// (e.g. DeepSeek) implement /v1/messages under an /anthropic path but expose
-	// the model list only on their OpenAI-format path — so for anthropic we fall
-	// back to the OpenAI endpoint at the stripped root.
 	type candidate struct {
 		url string
 		hdr http.Header
@@ -2071,8 +2211,6 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	var candidates []candidate
 	switch provider {
 	case "openai", "openai-responses":
-		// Responses API shares the OpenAI model list at /v1/models; tolerate a full
-		// endpoint URL of either format.
 		if baseURL == "" {
 			baseURL = "https://api.openai.com/v1"
 		}
@@ -2084,8 +2222,6 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		b := strings.TrimRight(strings.TrimSuffix(baseURL, "/v1/messages"), "/")
 		candidates = append(candidates, candidate{b + "/v1/models", anthropicHdr()})
-		// Fallback for Anthropic-compatible third parties whose model list lives on
-		// the OpenAI path: strip a trailing /anthropic and try the OpenAI endpoint.
 		if root := strings.TrimRight(strings.TrimSuffix(b, "/anthropic"), "/"); root != b {
 			candidates = append(candidates,
 				candidate{root + "/models", bearerHdr()},
@@ -2094,25 +2230,33 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Build HTTP client with optional proxy.
-	transport := &http.Transport{}
-	if p := strings.TrimSpace(req.Proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
+	transport := &http.Transport{
+		DialContext: sandbox.SSRFProtectedDialContext(false, controlPorts...),
+	}
+	if proxyStr != "" {
+		if pu, err := url.Parse(proxyStr); err == nil {
 			transport.Proxy = http.ProxyURL(pu)
 		}
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
-	// Try each candidate; return the first that yields a non-empty model list.
-	var lastErr string
 	emptyOK := false
 	for _, c := range candidates {
-		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, c.url, nil)
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
 		if err != nil {
 			lastErr = "构建请求失败: " + err.Error()
 			continue
 		}
 		httpReq.Header = c.hdr
+		if userAgent != "" {
+			httpReq.Header.Set("User-Agent", userAgent)
+		}
 		resp, err := client.Do(httpReq)
 		if err != nil {
 			lastErr = "请求失败: " + err.Error()
@@ -2120,11 +2264,11 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
+		lastCode = resp.StatusCode
 		if resp.StatusCode != http.StatusOK {
 			lastErr = fmt.Sprintf("API 返回 %d: %s", resp.StatusCode, string(body[:min(len(body), 512)]))
 			continue
 		}
-		// Both OpenAI and Anthropic return {"data": [{"id": "..."},...]}.
 		var parsed struct {
 			Data []struct {
 				ID string `json:"id"`
@@ -2134,26 +2278,21 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 			lastErr = "解析响应失败: " + err.Error()
 			continue
 		}
-		models := make([]string, 0, len(parsed.Data))
+		models = make([]string, 0, len(parsed.Data))
 		for _, m := range parsed.Data {
 			if m.ID != "" {
 				models = append(models, m.ID)
 			}
 		}
 		if len(models) > 0 {
-			writeJSON(w, 200, map[string]any{"ok": true, "models": models})
-			return
+			return models, lastCode, ""
 		}
-		emptyOK = true // 200 but no model ids — keep trying other candidates
+		emptyOK = true
 	}
 	if emptyOK {
-		writeJSON(w, 200, map[string]any{"ok": true, "models": []string{}})
-		return
+		return nil, lastCode, errAllEmpty
 	}
-	if lastErr == "" {
-		lastErr = "未获取到模型列表"
-	}
-	writeJSON(w, 200, map[string]any{"ok": false, "error": lastErr})
+	return nil, lastCode, lastErr
 }
 
 // --- prompt template helpers (Go text/template + catalog 白名单) ---

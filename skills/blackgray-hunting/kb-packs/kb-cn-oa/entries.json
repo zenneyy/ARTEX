@@ -1,0 +1,240 @@
+[
+  {
+    "title": "致远 OA 指纹与未授权面",
+    "description": "先确认致远 OA 版本/入口，再检查常见未授权接口与文件上传面，版本匹配后行为验证。",
+    "detail": "指纹：/seeyon/、/seeyon/login/login.jsp、静态资源版本、错误页。常见面：/seeyon/rest/、/seeyon/thirdpartyController.do、/seeyon/ajax.do、/seeyon/htmlofficeservlet。验证：未授权返回业务数据或上传接口可写；不要仅凭路径 200 判断。误报：统一登录页、网关。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/seeyon/login/login.jsp'",
+      "curl -sS 'https://{{TARGET}}/seeyon/rest/phoneLogin/phoneCodeLogin' -w '\\n%{http_code}\\n'",
+      "curl -sS 'https://{{TARGET}}/seeyon/ajax.do?method=ajaxAction&managerName=formulaManager' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "oa",
+      "seeyon",
+      "unauth",
+      "upload"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.seeyon.com/"
+  },
+  {
+    "title": "泛微 e-cology 指纹与未授权面",
+    "description": "识别泛微 e-cology/e-office，检查登录、注册、文件上传、DB 工具等历史高风险入口。",
+    "detail": "指纹：/wui/、/ecology/、/weaver/、登录页版权、静态资源。常见面：/wui/index.html、/mobile/plugin/1/ofsLogin.jsp、/weaver/bsh.servlet.BshServlet、/weaver/FileDownload。验证：未授权数据/文件读取/上传可写；版本 CVE 需行为验证。误报：登录墙、反代。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/wui/index.html'",
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/weaver/bsh.servlet.BshServlet'",
+      "curl -sS 'https://{{TARGET}}/mobile/plugin/1/ofsLogin.jsp' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "oa",
+      "weaver",
+      "ecology",
+      "unauth"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.weaver.com.cn/"
+  },
+  {
+    "title": "通达 OA 指纹与未授权面",
+    "description": "识别通达 OA，检查登录绕过、文件上传、接口未授权等历史入口。",
+    "detail": "指纹：/general/、/static/、登录页版权、/ispirit/。常见面：/general/login_code.php、/ispirit/login_code.php、/general/document/index.php、/module/upload。验证：未授权返回数据/上传可写。误报：登录墙。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/general/login_code.php'",
+      "curl -sS 'https://{{TARGET}}/ispirit/login_code.php' -w '\\n%{http_code}\\n'",
+      "curl -sS 'https://{{TARGET}}/general/document/index.php' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "oa",
+      "tongda",
+      "unauth",
+      "upload"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.tongda2000.com/"
+  },
+  {
+    "title": "蓝凌 EKP 指纹与未授权面",
+    "description": "识别蓝凌 EKP，检查 SSRF、文件上传、接口未授权等历史入口。",
+    "detail": "指纹：/ekp/、/sys/、登录页版权、静态资源。常见面：/ekp/sys/login.do、/ekp/admin.do、/ekp/interface/、/ekp/html/。验证：未授权数据/SSRF 回连/上传可写。误报：登录墙、网关。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/ekp/sys/login.do'",
+      "curl -sS 'https://{{TARGET}}/ekp/interface/###' -w '\\n%{http_code}\\n'",
+      "curl -sS 'https://{{TARGET}}/ekp/admin.do' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "oa",
+      "landray",
+      "ekp",
+      "unauth"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.landray.com.cn/"
+  },
+  {
+    "title": "若依 RuoYi 指纹与 Druid/接口未授权",
+    "description": "识别 RuoYi 前后端，检查 Druid 监控、Swagger、定时任务、代码生成等高风险面。",
+    "detail": "指纹：/prod-api/、/dev-api/、登录页、/ruoyi。常见面：/druid/index.html、/swagger-ui.html、/tool/gen、/monitor/job。验证：Druid 可登录/未授权、接口可读数据、定时任务可调用。误报：登录墙、生产关闭。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/druid/index.html'",
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/swagger-ui.html'",
+      "curl -sS 'https://{{TARGET}}/prod-api/system/user/list?pageNum=1&pageSize=1' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "java",
+      "ruoyi",
+      "druid",
+      "unauth"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://gitee.com/y_project/RuoYi"
+  },
+  {
+    "title": "JeecgBoot 指纹与 SQL/上传面",
+    "description": "识别 JeecgBoot，检查接口未授权、SQL 注入、文件上传、代码生成等历史高风险入口。",
+    "detail": "指纹：/jeecg-boot/、登录页、/sys/、静态资源。常见面：/jeecg-boot/sys/、/jeecg-boot/jmreport/、/jeecg-boot/sys/common/upload、/jeecg-boot/online/。验证：未授权数据/SQL 差异/上传可写；SQL 用布尔/时间盲注最小证明。误报：登录墙、WAF。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/jeecg-boot/sys/login'",
+      "curl -sS 'https://{{TARGET}}/jeecg-boot/sys/common/upload' -w '\\n%{http_code}\\n'",
+      "curl -sS 'https://{{TARGET}}/jeecg-boot/jmreport/list' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "java",
+      "jeecg",
+      "sqli",
+      "upload"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://github.com/jeecgboot/JeecgBoot"
+  },
+  {
+    "title": "用友 NC/YonBIP 指纹与未授权面",
+    "description": "识别用友 NC/YonBIP，检查登录、文件上传、接口未授权、反序列化等历史入口。",
+    "detail": "指纹：/nc/、/portal/、/yonbip/、登录页版权。常见面：/nc/servlet/、/nccloud/、/portal/pt/、/iuap/。验证：未授权数据/上传可写/反序列化 OOB。误报：登录墙、网关。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/nc/servlet/NCInvokeServlet'",
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/portal/pt/login'",
+      "curl -sS 'https://{{TARGET}}/nccloud/api/' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "oa",
+      "yonyou",
+      "nc",
+      "unauth"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.yonyou.com/"
+  },
+  {
+    "title": "金蝶 EAS/云星空指纹与未授权面",
+    "description": "识别金蝶 EAS/云星空，检查登录、接口未授权、文件上传等入口。",
+    "detail": "指纹：/eas/、/kd/、/k3cloud/、登录页版权。常见面：/eas/、/k3cloud/、/KDService/、/FileUpload。验证：未授权数据/上传可写。误报：登录墙。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/eas/'",
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/k3cloud/'",
+      "curl -sS 'https://{{TARGET}}/KDService/' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "erp",
+      "kingdee",
+      "unauth",
+      "upload"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.kingdee.com/"
+  },
+  {
+    "title": "帆软 FineReport 指纹与未授权",
+    "description": "识别帆软报表，检查决策系统登录、模板/数据连接未授权、文件读取等入口。",
+    "detail": "指纹：/webroot/decision、/ReportServer、登录页版权。常见面：/webroot/decision/login、/webroot/decision/system/info、/ReportServer、/webroot/decision/view/report。验证：未授权系统信息/模板/数据连接。误报：登录墙。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/webroot/decision/login'",
+      "curl -sS 'https://{{TARGET}}/webroot/decision/system/info' -w '\\n%{http_code}\\n'",
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/ReportServer'"
+    ],
+    "tags": [
+      "cn",
+      "bi",
+      "finereport",
+      "unauth"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.fanruan.com/"
+  },
+  {
+    "title": "深信服 VPN/边界设备指纹与已知 CVE",
+    "description": "识别深信服 SSL VPN/防火墙，检查版本、登录页、已知 CVE 行为验证。",
+    "detail": "指纹：/por/login_psw.csp、/cgi-bin/、登录页版权、证书。验证：版本匹配后按厂商公告做最小行为验证；优先只读接口/OOB。误报：版本号可见但已热修。",
+    "commands": [
+      "curl -sS -k -o /dev/null -w '%{http_code}\\n' 'https://{{TARGET}}/por/login_psw.csp'",
+      "curl -sS -k 'https://{{TARGET}}/cgi-bin/login.cgi' -w '\\n%{http_code}\\n'"
+    ],
+    "tags": [
+      "cn",
+      "vpn",
+      "sangfor",
+      "edge",
+      "cve"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.sangfor.com.cn/"
+  },
+  {
+    "title": "海康/大华设备指纹与未授权面",
+    "description": "识别视频监控设备，检查登录、未授权快照/配置、弱口令与已知 CVE。",
+    "detail": "指纹：/doc/page/login.asp、/ISAPI/、/cgi-bin/、Server 头。常见面：/ISAPI/System/deviceInfo、/ISAPI/Streaming/channels、/cgi-bin/snapshot.cgi。验证：未授权返回设备信息/快照；弱口令限 2-3 次。误报：登录墙。",
+    "commands": [
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'http://{{TARGET}}/ISAPI/System/deviceInfo'",
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'http://{{TARGET}}/cgi-bin/snapshot.cgi'",
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'http://{{TARGET}}/doc/page/login.asp'"
+    ],
+    "tags": [
+      "cn",
+      "iot",
+      "camera",
+      "hikvision",
+      "dahua",
+      "unauth"
+    ],
+    "layer": "weakness",
+    "confidence": "inferred",
+    "source": "https://www.hikvision.com/"
+  },
+  {
+    "title": "国产 OA 文件上传通用验证边界",
+    "description": "对国产 OA 的上传接口做无害标记验证，确认解析/路径/权限，不落地 webshell。",
+    "detail": "步骤：1) 找上传接口与返回路径；2) 上传仅输出固定标记的文件（txt/html/jsp 视解析）；3) 访问确认是否解析；4) 记录扩展名/Content-Type/路径规则；5) 清理。验证：访问返回标记。误报：上传成功但不可访问、仅存储。",
+    "commands": [
+      "printf 'TEST_UPLOAD_OK' > test.txt",
+      "curl -sS -F 'file=@test.txt;filename=test.txt' 'https://{{TARGET}}/upload' -H 'Cookie: {{COOKIE}}' -w '%{http_code}\\n'",
+      "curl -sS 'https://{{TARGET}}/uploads/test.txt' | head"
+    ],
+    "tags": [
+      "cn",
+      "oa",
+      "upload",
+      "verification"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-community/vulnerabilities/Unrestricted_File_Upload"
+  }
+]

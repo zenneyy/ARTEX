@@ -130,10 +130,10 @@ func TestSpecialistTools_Filtering(t *testing.T) {
 		exploitAny = append(exploitAny, t)
 	}
 	eMap := toolNames(exploitAny)
-	if !eMap["forge_find_gadgets"] || !eMap["forge_solve_constraints"] || !eMap["forge_synthesize_pov"] {
-		t.Errorf("RoleExploitArchitect missing forge tools: %+v", eMap)
+	if !eMap["forge_find_gadgets"] || !eMap["forge_solve_constraints"] || !eMap["forge_synthesize_pov"] || !eMap["cpg_scan_taint_paths"] {
+		t.Errorf("RoleExploitArchitect missing expected tools: %+v", eMap)
 	}
-	if eMap["fuzz_start_daemon"] || eMap["cpg_scan_taint_paths"] {
+	if eMap["fuzz_start_daemon"] {
 		t.Errorf("RoleExploitArchitect has tools outside its domain: %+v", eMap)
 	}
 
@@ -158,10 +158,10 @@ func TestSpecialistTools_Filtering(t *testing.T) {
 		debuggerAny = append(debuggerAny, t)
 	}
 	dMap := toolNames(debuggerAny)
-	if !dMap["debugger_triage_binary"] || !dMap["fuzz_triage_crash"] {
-		t.Errorf("RoleDebuggerTriage missing debugger tools: %+v", dMap)
+	if !dMap["debugger_triage_binary"] || !dMap["fuzz_triage_crash"] || !dMap["forge_find_gadgets"] {
+		t.Errorf("RoleDebuggerTriage missing debugger/weaponization tools: %+v", dMap)
 	}
-	if dMap["forge_find_gadgets"] || dMap["insert_assets"] {
+	if dMap["insert_assets"] || dMap["fuzz_start_daemon"] {
 		t.Errorf("RoleDebuggerTriage has tools outside its domain: %+v", dMap)
 	}
 

@@ -140,6 +140,7 @@ sys.exit(1)
 
 func TestRemediationApplyPatchTool_ApplyAndRollback(t *testing.T) {
 	ts := NewToolSet(nil, "worker-research")
+	ts.SetRunDir(t.TempDir())
 	tool := ts.remediationApplyPatch()
 
 	tmpDir := t.TempDir()

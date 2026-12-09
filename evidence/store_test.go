@@ -20,7 +20,7 @@ import (
 
 func evidenceFixture(t *testing.T) (*Store, db.RecordFindingInput, string) {
 	t.Helper()
-	dsn := os.Getenv("ARTEX_PG_DSN")
+	dsn := db.ResolvePGDSN()
 	if dsn == "" {
 		t.Skip("ARTEX_PG_DSN is required for evidence integration tests")
 	}

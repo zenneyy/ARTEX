@@ -13,6 +13,7 @@ Features:
 
 import sys
 import os
+import shlex
 import subprocess
 import time
 import json
@@ -24,21 +25,51 @@ from typing import List, Dict, Any, Tuple
 def measure_execution(binary_path: str, args_list: List[str], input_bytes: bytes) -> Tuple[float, int, int]:
     """
     Executes binary once and returns (duration_ms, peak_rss_kb, exit_code).
-    Uses Linux /usr/bin/time -v if available, or high-resolution perf_counter.
+    Uses Linux /usr/bin/time -f %M when available, or resource.getrusage child maxrss fallback.
     """
     start_ns = time.perf_counter_ns()
+    rss_kb = 0
     try:
-        proc = subprocess.run(
-            [binary_path] + args_list,
-            input=input_bytes,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=10.0
-        )
+        cmd = [binary_path] + args_list
+        time_bin = "/usr/bin/time"
+        if os.path.isfile(time_bin) and os.access(time_bin, os.X_OK):
+            with __import__("tempfile").NamedTemporaryFile(mode="r+", suffix=".rss", delete=False) as tf:
+                rss_file = tf.name
+            try:
+                proc = subprocess.run(
+                    [time_bin, "-f", "%M", "-o", rss_file] + cmd,
+                    input=input_bytes,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=10.0
+                )
+                try:
+                    with open(rss_file, "r", encoding="utf-8") as rf:
+                        val = rf.read().strip().splitlines()[-1].strip()
+                        if val.isdigit():
+                            rss_kb = int(val)
+                except Exception:
+                    pass
+            finally:
+                if os.path.exists(rss_file):
+                    os.remove(rss_file)
+        else:
+            proc = subprocess.run(
+                cmd,
+                input=input_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=10.0
+            )
+            try:
+                import resource
+                rss_kb = int(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+            except Exception:
+                rss_kb = 0
         duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000.0
-        return duration_ms, 1024, proc.returncode
+        return duration_ms, rss_kb, proc.returncode
     except subprocess.TimeoutExpired:
-        return 10000.0, 1024, -999
+        return 10000.0, rss_kb, -999
     except Exception:
         return 0.0, 0, -998
 
@@ -125,7 +156,7 @@ def main():
     parser.add_argument("--rss-threshold", type=float, default=10.0, help="Max allowed peak RSS overhead percentage")
     args = parser.parse_args()
 
-    args_list = args.args.split() if args.args else []
+    args_list = shlex.split(args.args) if args.args else []
 
     report = run_benchmark_gate(
         unpatched=args.unpatched,

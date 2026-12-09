@@ -1,0 +1,13 @@
+{
+  "id": "kb-cloud-k8s",
+  "name": "云与 K8s 实战条目",
+  "version": "1.0.1",
+  "schema": 1,
+  "license": "CC0-1.0（自写条目；参考来源仅链接）",
+  "review_status": "approved",
+  "sources": [
+    "https://cloud.google.com/security",
+    "https://kubernetes.io/docs/concepts/security/"
+  ],
+  "entry_count": 12
+}

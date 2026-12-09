@@ -53,8 +53,8 @@ export default function SetupPage() {
     setLoading(true);
     setError("");
     try {
-      const { token } = await api.initPassword(password, setupToken.trim() || undefined);
-      auth.setToken(token);
+      await api.initPassword(password, setupToken.trim() || undefined);
+      auth.markAuthenticated("ARTEX");
       router.replace("/function/tasks");
     } catch (err) {
       setError(err instanceof Error ? err.message : "初始化失败");

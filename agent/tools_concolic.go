@@ -2,9 +2,10 @@ package agent
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os/exec"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -32,7 +33,7 @@ func toWSLPath(winPath string) string {
 func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 	return writeTool(
 		"forge_concolic_solve_path",
-		"Execute concolic symbolic execution via angr on target executable binaries (ELF or PE). Traverses VEX IR basic blocks, inverts complex branch guards (magic numbers, checksums, state checks), and synthesizes concrete input bytes that reach a target basic block while avoiding error exits.",
+		"Execute concolic symbolic execution via angr on target executable binaries (ELF or PE), supporting targeted --find-addr solving and automatic Driller-style --corpus-dir frontier exploration. Synthesized concrete inputs are automatically injected into active FuzzMgr sessions or queued to the binary seed plane.",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -42,7 +43,7 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 				},
 				"find_addr": map[string]any{
 					"type":        "string",
-					"description": "Target basic block address in hex (e.g. '0x401234').",
+					"description": "Optional target basic block address in hex (e.g. '0x401234'). When omitted, provide corpus_dir for Driller automatic frontier exploration.",
 				},
 				"avoid_addrs": map[string]any{
 					"type": "array",
@@ -51,9 +52,30 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 					},
 					"description": "Optional list of hex addresses to prune/avoid (e.g. error exits).",
 				},
+				"corpus_dir": map[string]any{
+					"type":        "string",
+					"description": "Corpus directory to explore in Driller frontier mode when find_addr is omitted.",
+				},
+				"out_dir": map[string]any{
+					"type":        "string",
+					"description": "Separate output directory for Driller-synthesized frontier seeds.",
+				},
+				"max_seeds": map[string]any{
+					"type":        "integer",
+					"description": "Maximum corpus seeds traced in Driller mode (defaults to 8).",
+				},
+				"session_id": map[string]any{
+					"type":        "string",
+					"description": "Optional running FuzzMgr session ID to receive synthesized concrete inputs.",
+				},
 				"input_size": map[string]any{
 					"type":        "integer",
-					"description": "Size of symbolic stdin buffer in bytes (defaults to 32).",
+					"description": "Size of symbolic buffer in bytes (defaults to 64).",
+				},
+				"channel": map[string]any{
+					"type":        "string",
+					"enum":        []any{"stdin", "argv", "file", "env"},
+					"description": "Input delivery channel for symbolic state (defaults to 'stdin').",
 				},
 				"timeout": map[string]any{
 					"type":        "integer",
@@ -61,73 +83,101 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 				},
 				"out_file": map[string]any{
 					"type":        "string",
-					"description": "Output path to save the generated concrete payload file.",
+					"description": "Output path to save the generated concrete payload file in single-target mode.",
 				},
 			},
-			"required": []any{"binary", "find_addr"},
+			"required": []any{"binary"},
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
 				Binary     string   `json:"binary"`
 				FindAddr   string   `json:"find_addr"`
 				AvoidAddrs []string `json:"avoid_addrs"`
+				CorpusDir  string   `json:"corpus_dir"`
+				OutDir     string   `json:"out_dir"`
+				MaxSeeds   int      `json:"max_seeds"`
+				SessionID  string   `json:"session_id"`
 				InputSize  int      `json:"input_size"`
+				Channel    string   `json:"channel"`
 				Timeout    int      `json:"timeout"`
 				OutFile    string   `json:"out_file"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if strings.TrimSpace(in.FindAddr) == "" && strings.TrimSpace(in.CorpusDir) == "" {
+				return jsonResult(map[string]any{"error": "must provide find_addr or corpus_dir"})
+			}
 
 			if in.InputSize <= 0 {
-				in.InputSize = 32
+				in.InputSize = 64
+			}
+			if strings.TrimSpace(in.Channel) == "" {
+				in.Channel = "stdin"
 			}
 			if in.Timeout <= 0 {
 				in.Timeout = 60
 			}
+			if in.MaxSeeds <= 0 {
+				in.MaxSeeds = 8
+			}
 			if in.OutFile == "" {
-				in.OutFile = filepath.Join("./fuzz_workspace", "concolic_payload.bin")
+				in.OutFile = t.defaultWorkPath("fuzz_workspace", "concolic_payload.bin")
+			}
+			if in.CorpusDir != "" && in.OutDir == "" {
+				in.OutDir = filepath.Join(filepath.Dir(filepath.Clean(in.CorpusDir)), "driller_frontier")
 			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "concolic_engine.py")
-
-			var cmd *exec.Cmd
-			if runtime.GOOS == "windows" {
-				// Use WSL Python where angr is fully operational without Application Control blocks
-				wslScript := toWSLPath(scriptPath)
-				wslBin := toWSLPath(in.Binary)
-				wslOut := toWSLPath(in.OutFile)
-
-				args := []string{
-					"-e", "python3", wslScript,
-					"--binary", wslBin,
-					"--find-addr", in.FindAddr,
-					"--input-size", fmt.Sprintf("%d", in.InputSize),
-					"--timeout", fmt.Sprintf("%d", in.Timeout),
-					"--out-file", wslOut,
+			useWSL := runtime.GOOS == "windows" && !sandbox.ActiveRunner().IsRemote() && isELFBinary(in.Binary)
+			conv := func(p string) string {
+				if useWSL {
+					return toWSLPath(p)
 				}
-				if len(in.AvoidAddrs) > 0 {
-					args = append(args, "--avoid-addrs")
-					args = append(args, in.AvoidAddrs...)
-				}
-				cmd = sandbox.CommandContext(ctx, "wsl", args...)
-			} else {
-				args := []string{
-					scriptPath,
-					"--binary", in.Binary,
-					"--find-addr", in.FindAddr,
-					"--input-size", fmt.Sprintf("%d", in.InputSize),
-					"--timeout", fmt.Sprintf("%d", in.Timeout),
-					"--out-file", in.OutFile,
-				}
-				if len(in.AvoidAddrs) > 0 {
-					args = append(args, "--avoid-addrs")
-					args = append(args, in.AvoidAddrs...)
-				}
-				cmd = sandbox.CommandContext(ctx, "python3", args...)
+				return p
 			}
 
-			out, err := cmd.CombinedOutput()
+			var args []string
+			if useWSL {
+				args = []string{"-e", "python3", conv(scriptPath)}
+			} else {
+				args = []string{scriptPath}
+			}
+			args = append(args,
+				"--binary", conv(in.Binary),
+				"--input-size", fmt.Sprintf("%d", in.InputSize),
+				"--channel", strings.TrimSpace(in.Channel),
+				"--timeout", fmt.Sprintf("%d", in.Timeout),
+			)
+			if strings.TrimSpace(in.FindAddr) != "" {
+				args = append(args, "--find-addr", strings.TrimSpace(in.FindAddr), "--out-file", conv(in.OutFile))
+				if len(in.AvoidAddrs) > 0 {
+					args = append(args, "--avoid-addrs")
+					args = append(args, in.AvoidAddrs...)
+				}
+			} else {
+				args = append(args,
+					"--corpus-dir", conv(in.CorpusDir),
+					"--out-dir", conv(in.OutDir),
+					"--max-seeds", fmt.Sprintf("%d", in.MaxSeeds),
+				)
+			}
+
+			prog := resolvePythonBin()
+			runWorkDir := filepath.Dir(in.OutFile)
+			if in.CorpusDir != "" {
+				runWorkDir = filepath.Dir(in.OutDir)
+			}
+			if useWSL {
+				prog = "wsl"
+				runWorkDir = ""
+			}
+
+			out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+				Program:    prog,
+				Args:       args,
+				WorkingDir: runWorkDir,
+			})
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Concolic engine failed: %v", err),
@@ -138,6 +188,63 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 			var res map[string]any
 			if parseErr := json.Unmarshal(out, &res); parseErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+
+			var seeds [][]byte
+			if hexStr, ok := res["payload_hex"].(string); ok && hexStr != "" {
+				if raw, decErr := hex.DecodeString(hexStr); decErr == nil && len(raw) > 0 {
+					seeds = append(seeds, raw)
+				}
+			}
+			if in.CorpusDir != "" && in.OutDir != "" {
+				if entries, rerr := os.ReadDir(in.OutDir); rerr == nil {
+					for _, ent := range entries {
+						if ent.IsDir() {
+							continue
+						}
+						if raw, ferr := os.ReadFile(filepath.Join(in.OutDir, ent.Name())); ferr == nil && len(raw) > 0 {
+							seeds = append(seeds, raw)
+						}
+					}
+				}
+			}
+			injectedCount := 0
+			if len(seeds) > 0 {
+				mgr := t.FuzzMgr()
+				rt := t.CRSRuntime()
+				for idx, raw := range seeds {
+					label := fmt.Sprintf("driller_angr_%d", idx)
+					if in.SessionID != "" && mgr != nil {
+						if _, ierr := mgr.InjectSeed(in.SessionID, raw, label); ierr == nil {
+							injectedCount++
+							continue
+						}
+					} else if mgr != nil {
+						InjectedAny := false
+						for _, sess := range mgr.ListSessions() {
+							if sess.IsRunning {
+								if _, ierr := mgr.InjectSeed(sess.SessionID, raw, label); ierr == nil {
+									injectedCount++
+									InjectedAny = true
+								}
+							}
+						}
+						if InjectedAny {
+							continue
+						}
+					}
+					if rt != nil {
+						rt.QueueBinarySeed(CRSSeedPayload{
+							Kind:      "binary",
+							SinkClass: "CONCOLIC_BRANCH",
+							RawBytes:  raw,
+							Source:    "forge_concolic_solve_path",
+						})
+					}
+				}
+			}
+			if injectedCount > 0 {
+				res["injected_to_fuzzmgr"] = injectedCount
 			}
 			return jsonResult(res)
 		},
@@ -189,8 +296,7 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 				"--window", fmt.Sprintf("%d", in.Window),
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, "", args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Binary dissector failed: %v", err),
@@ -278,8 +384,7 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 				args = append(args, "--safe-link-target", in.SafeLinkTarget, "--safe-link-storage", in.SafeLinkStorage)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, "", args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Heap modeler failed: %v", err),

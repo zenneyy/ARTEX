@@ -402,3 +402,38 @@ else:
 		t.Errorf("Expected IsDeterministic=false")
 	}
 }
+
+func TestPoVVerifier_SetsVerifyTargetEnvVar(t *testing.T) {
+	mgr := NewSandboxManager()
+	verifier := NewPoVVerifier(mgr)
+	tmpDir := t.TempDir()
+
+	targetBin := filepath.Join(tmpDir, "target_bin_orig")
+	if err := os.WriteFile(targetBin, []byte("dummy_bin_payload"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	povFile := filepath.Join(tmpDir, "check_verify_target.py")
+	povCode := `import os, sys
+vt = os.environ.get("ARTEX_VERIFY_TARGET", "")
+assert vt and os.path.exists(vt), f"missing ARTEX_VERIFY_TARGET: {vt}"
+sys.exit(0)
+`
+	if err := os.WriteFile(povFile, []byte(povCode), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	receipt, err := verifier.Verify(context.Background(), VerificationRequest{
+		TargetBinary:      targetBin,
+		PoVScript:         povFile,
+		ExpectedVulnClass: "MEMORY_CORRUPTION",
+		TimeoutSec:        5,
+		Backend:           string(BackendProcessJail),
+		Trials:            1,
+	})
+	if err != nil {
+		t.Fatalf("Verify failed: %v", err)
+	}
+	if !receipt.Verified || receipt.OracleStatus != "SUCCESS" {
+		t.Fatalf("expected PoV script to observe staged ARTEX_VERIFY_TARGET, got %+v", receipt)
+	}
+}

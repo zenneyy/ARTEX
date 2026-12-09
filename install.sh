@@ -19,9 +19,25 @@ ensure_docker(){
   case "$(uname -s)" in
     Linux)
       if [ "$(ask '自动安装 Docker? (y/n)' y)" = y ]; then
-        curl -fsSL https://get.docker.com | sh
-        sudo usermod -aG docker "$USER" || true
-        ok "Docker 安装完成（用户组变更需重新登录后免 sudo）"
+        if [ -r /etc/os-release ]; then
+          . /etc/os-release
+          if [ "${ID:-}" = "ubuntu" ] || [ "${ID:-}" = "debian" ]; then
+            sudo apt-get update
+            sudo apt-get install -y ca-certificates curl gnupg
+            sudo install -m 0755 -d /etc/apt/keyrings
+            curl -fsSL "https://download.docker.com/linux/${ID}/gpg" | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+            sudo chmod a+r /etc/apt/keyrings/docker.gpg
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+            sudo apt-get update
+            sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+            sudo usermod -aG docker "$USER" || true
+            ok "Docker 安装完成（用户组变更需重新登录后免 sudo）"
+          else
+            die "请参考官方文档为 ${ID:-Linux} 安装 Docker Engine 与 Compose 插件: https://docs.docker.com/engine/install/"
+          fi
+        else
+          die "无法识别系统发行版，请按官方指南安装 Docker: https://docs.docker.com/engine/install/"
+        fi
       else
         die "请自行安装 docker 后重试"
       fi ;;
@@ -35,13 +51,15 @@ install_docker(){
   ensure_docker
   if [ ! -f .env ]; then
     cp .env.example .env 2>/dev/null || true
-    local pw key
+    local pw rtok key
     pw="$(ask 'Postgres 密码（回车随机生成）' "$(rand)")"
+    rtok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     key="$(ask 'ANTHROPIC_API_KEY（可留空，后续在 UI 配）' '')"
     sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pw}|" .env
+    sed -i.bak "s|^ARTEX_RUNNER_TOKEN=.*|ARTEX_RUNNER_TOKEN=${rtok}|" .env
     sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${key}|" .env
     rm -f .env.bak
-    ok "已生成 .env（POSTGRES_PASSWORD 已设置）"
+    ok "已生成 .env（POSTGRES_PASSWORD 与 ARTEX_RUNNER_TOKEN 已设置）"
   else
     info "沿用已存在的 .env"
   fi

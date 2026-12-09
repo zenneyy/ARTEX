@@ -69,15 +69,42 @@ def classify_param(param_type: str, param_name: str) -> str:
 
     return "GENERIC_VALUE"
 
+def _split_top_level_params(args_str: str) -> list:
+    parts, cur, depth_p, depth_t, depth_b = [], [], 0, 0, 0
+    for ch in args_str:
+        if ch == '(':
+            depth_p += 1
+        elif ch == ')':
+            depth_p = max(0, depth_p - 1)
+        elif ch == '<':
+            depth_t += 1
+        elif ch == '>':
+            depth_t = max(0, depth_t - 1)
+        elif ch == '[':
+            depth_b += 1
+        elif ch == ']':
+            depth_b = max(0, depth_b - 1)
+        elif ch == ',' and depth_p == 0 and depth_t == 0 and depth_b == 0:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        tok = "".join(cur).strip()
+        if tok:
+            parts.append(tok)
+    return parts
+
 def parse_parameters(args_str: str) -> list:
-    """Parses parameter list string into structured parameter objects."""
+    """Parses parameter list string into structured parameter objects respecting nested <> and ()."""
     args_str = args_str.strip()
     if not args_str or args_str == "void":
         return []
 
     params = []
-    # Split by comma but avoid splitting inside template or parens
-    raw_parts = [p.strip() for p in args_str.split(",") if p.strip()]
+    raw_parts = _split_top_level_params(args_str)
 
     for part in raw_parts:
         if part == "...":

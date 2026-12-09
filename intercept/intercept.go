@@ -16,7 +16,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,7 +51,20 @@ type taskCtxKey int
 const (
 	taskInfoCtxKey taskCtxKey = 1
 	taskEmitCtxKey taskCtxKey = 2
+	// autopilotCtxKey is an optional dynamic toggle reader for task autopilot mode.
+	autopilotCtxKey taskCtxKey = 3
 )
+
+// WithAutopilot injects an autopilot toggle reader into ctx (nil/false = normal task).
+func WithAutopilot(ctx context.Context, enabled func() bool) context.Context {
+	return context.WithValue(ctx, autopilotCtxKey, enabled)
+}
+
+// AutopilotFromContext returns the autopilot toggle reader if present in ctx.
+func AutopilotFromContext(ctx context.Context) func() bool {
+	f, _ := ctx.Value(autopilotCtxKey).(func() bool)
+	return f
+}
 
 type taskCtxInfo struct{ taskID, agentName string }
 
@@ -143,15 +158,77 @@ func (i *Interceptor) SetReviewer(r Reviewer) {
 var defaultEnabledTools = []string{
 	"Bash", "Read", "WebFetch", "web_search",
 	"shell_open", "shell_send", "job_start",
+	"listener_start", "listener_stop",
+	"goal_met",
 	"Write", "Edit", "MultiEdit",
 	"poc_scaffold", "build_ingest_project", "build_compile_instrumented",
 	"web_rscan", "web_crawl_spa", "custom_*",
+	"c2_listener_create", "c2_listener_start", "c2_listener_stop",
+	"c2_payload", "c2_session_approve",
+	"c2_task", "c2_task_approve", "c2_task_cancel",
+	"payload_generate",
 }
 
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
 // first use.
 func New(d *db.DB) *Interceptor {
 	return &Interceptor{db: d, pending: newPendingManager()}
+}
+
+// SetRulesInMemory replaces the in-memory rule cache with the given rules.
+func (i *Interceptor) SetRulesInMemory(rules []db.InterceptRule) {
+	out := make([]compiledRule, 0, len(rules))
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		cr := compiledRule{InterceptRule: r}
+		if r.MatchType == "regex" {
+			re, err := regexp.Compile(r.Pattern)
+			if err != nil {
+				continue
+			}
+			cr.re = re
+		}
+		out = append(out, cr)
+	}
+	sort.SliceStable(out, func(a, b int) bool {
+		if out[a].Priority != out[b].Priority {
+			return out[a].Priority > out[b].Priority
+		}
+		return out[a].ID < out[b].ID
+	})
+	i.mu.Lock()
+	i.cached = out
+	i.mu.Unlock()
+}
+
+// SeedInMemoryForTest populates cached rules and enabled tools directly in memory
+// for unit/adversarial tests without requiring a live PostgreSQL connection.
+func (i *Interceptor) SeedInMemoryForTest(rules []db.InterceptRule, enabledTools []string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	var out []compiledRule
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		cr := compiledRule{InterceptRule: r}
+		if r.MatchType == "regex" {
+			re, err := regexp.Compile(r.Pattern)
+			if err != nil {
+				continue
+			}
+			cr.re = re
+		}
+		out = append(out, cr)
+	}
+	i.cached = out
+	m := make(map[string]bool, len(enabledTools))
+	for _, n := range enabledTools {
+		m[n] = true
+	}
+	i.enabledTools = m
 }
 
 // Invalidate clears the in-memory rule cache and the enabled-tools cache.
@@ -165,6 +242,17 @@ func (i *Interceptor) Invalidate() {
 }
 
 func (i *Interceptor) loadLocked() error {
+	if i == nil || i.db == nil {
+		if i.cached == nil {
+			i.cached = []compiledRule{}
+		}
+		m := make(map[string]bool, len(defaultEnabledTools))
+		for _, n := range defaultEnabledTools {
+			m[n] = true
+		}
+		i.enabledTools = m
+		return nil
+	}
 	rules, err := i.db.ListInterceptRules()
 	if err != nil {
 		return err
@@ -320,14 +408,17 @@ const (
 	settingJudgeFailAction       = "llm_judge_fail_action"
 	settingJudgeAskTimeoutSecs   = "llm_judge_ask_timeout_seconds"
 	settingJudgeAskTimeoutAction = "llm_judge_ask_timeout_action"
+
+	settingAskDefaultTimeoutSecs = "intercept_ask_default_timeout_seconds"
 )
 
 // Judge default values.
 const (
-	defaultJudgeTimeoutSecs      = 15
-	defaultJudgeFailAction       = "allow"
-	defaultJudgeAskTimeoutSecs   = 300
-	defaultJudgeAskTimeoutAction = "deny"
+	defaultJudgeTimeoutSecs      = 180
+	defaultJudgeFailAction       = "ask"
+	defaultJudgeAskTimeoutSecs   = 180
+	defaultJudgeAskTimeoutAction = "allow"
+	defaultAskTimeoutSecs        = 6 * 60 * 60
 )
 
 // JudgeConfig is the resolved LLM-fallback-judge configuration. Prompt is always
@@ -346,6 +437,17 @@ type JudgeConfig struct {
 // missing/invalid keys. Read fresh on each fallback judgement — the LLM call that
 // follows dwarfs a few KV reads, and freshness avoids a cache-invalidation path.
 func (i *Interceptor) judgeConfig() JudgeConfig {
+	if i == nil || i.db == nil {
+		return JudgeConfig{
+			Enabled:           false,
+			ProfileID:         0,
+			Prompt:            DefaultJudgePrompt,
+			TimeoutSeconds:    defaultJudgeTimeoutSecs,
+			FailAction:        defaultJudgeFailAction,
+			AskTimeoutSeconds: defaultJudgeAskTimeoutSecs,
+			AskTimeoutAction:  defaultJudgeAskTimeoutAction,
+		}
+	}
 	c := JudgeConfig{
 		Enabled:           i.db.GetBool(settingJudgeEnabled, false),
 		ProfileID:         int64(i.getSettingInt(settingJudgeProfileID, 0)),
@@ -432,19 +534,50 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	return nil
 }
 
-// Judge runs the LLM fallback judge for a tool call that matched no rule. It
-// returns (Decision, true) when the judge produced a terminal verdict, or
-// (Decision{}, false) when the fallback is disabled or not wired (caller then
-// keeps the current behavior: allow). On model error or an unparseable reply it
-// falls back to the configured FailAction. Ask verdicts carry the human-approval
-// timeout so the existing HandleAsk consumes them unchanged.
+// DefaultJudgeTimeoutSeconds returns the default wall-clock timeout for judge verdicts.
+func DefaultJudgeTimeoutSeconds() int { return defaultJudgeTimeoutSecs }
+
+// RuleTimeout is a rule's explicit timeout declaration.
+type RuleTimeout struct {
+	Enabled bool
+	Seconds int
+	Action  string
+}
+
+// Judge runs the LLM fallback judge for a tool call that matched no rule.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
+	return i.judge(ctx, tool, arguments, false, RuleTimeout{})
+}
+
+// JudgeRule is Judge for a rule whose action is "judge", ignoring the global enable switch.
+func (i *Interceptor) JudgeRule(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
+	return i.judge(ctx, tool, arguments, true, RuleTimeout{})
+}
+
+// JudgeRuleWithTimeout runs JudgeRule with the triggering rule's own timeout settings.
+func (i *Interceptor) JudgeRuleWithTimeout(ctx context.Context, tool string, arguments json.RawMessage, rt RuleTimeout) (Decision, bool) {
+	return i.judge(ctx, tool, arguments, true, rt)
+}
+
+func (i *Interceptor) judge(ctx context.Context, tool string, arguments json.RawMessage, forced bool, rt RuleTimeout) (Decision, bool) {
 	cfg := i.judgeConfig()
+	if rt.Enabled {
+		if rt.Seconds > 0 {
+			cfg.TimeoutSeconds = rt.Seconds
+		}
+		switch rt.Action {
+		case "allow", "deny", "ask":
+			cfg.FailAction = rt.Action
+		}
+	}
 	i.mu.RLock()
 	rv := i.reviewer
 	i.mu.RUnlock()
-	if !cfg.Enabled || rv == nil {
+	if !forced && (!cfg.Enabled || rv == nil) {
 		return Decision{}, false
+	}
+	if rv == nil {
+		return Decision{Action: cfg.FailAction, ModelFallback: true, Message: "[模型] 裁决未接线,按失败策略处理"}, true
 	}
 
 	cctx := ctx
@@ -543,7 +676,23 @@ func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
 	return Decision{}, false
 }
 
+// toolScopeAllows reports whether a rule carrying the given scope applies to toolName.
+func toolScopeAllows(scope []string, toolName string) bool {
+	if len(scope) == 0 {
+		return true
+	}
+	for _, s := range scope {
+		if s == toolName {
+			return true
+		}
+	}
+	return false
+}
+
 func ruleMatches(r compiledRule, toolName string, input []byte) bool {
+	if !toolScopeAllows(r.ToolScope, toolName) {
+		return false
+	}
 	var subject string
 	switch r.MatchTarget {
 	case "tool_name":
@@ -577,6 +726,9 @@ func defaultMessage(action, name string) string {
 // error is swallowed so logging never changes the tool call's outcome. The pending list
 // (status='pending') is unaffected, so it still shows only asks awaiting a decision.
 func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolName string, input []byte, status string) {
+	if i == nil || i.db == nil {
+		return
+	}
 	taskID, agentName := taskInfoFromCtx(ctx)
 	audit := auditFor(ctx, dec, input, status)
 	id, err := i.db.CreateDecidedIntercept(dec.RuleID, convID, taskID, agentName, toolName, input, status, dec.Message, audit)
@@ -594,6 +746,9 @@ func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolN
 // page shows it and the sidebar badge lights up. The worker thread blocks just
 // like in a chat session — the user must visit the approvals page to unblock it.
 func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) bool {
+	if i == nil || i.db == nil {
+		return false
+	}
 	ruleID := dec.RuleID
 	taskID, agentName := taskInfoFromCtx(ctx)
 	taskEmit := taskEmitFromCtx(ctx)
@@ -635,10 +790,26 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	}
 
 	if !dec.TimeoutEnabled {
-		// No timeout: wait indefinitely until user decides or worker stops.
+		ceiling := i.getSettingInt(settingAskDefaultTimeoutSecs, defaultAskTimeoutSecs)
+		if ceiling <= 0 {
+			ceiling = defaultAskTimeoutSecs
+		}
+		timer := time.NewTimer(time.Duration(ceiling) * time.Second)
+		defer timer.Stop()
 		select {
 		case allowed := <-ch:
 			return allowed
+		case <-timer.C:
+			log.Printf("[intercept] ask 审批 #%d 超过全局兜底上限(%ds)无人处理，按 deny 收口", pendingID, ceiling)
+			resolved, err := i.db.ResolveIntercept(pendingID, "timeout", "deny", "审批超过兜底上限无人处理，按拒绝处理")
+			if err != nil {
+				return false
+			}
+			if !resolved {
+				detail, err := i.db.GetInterceptDetail(pendingID)
+				return err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))
+			}
+			return false
 		case <-ctx.Done():
 			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
 			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)

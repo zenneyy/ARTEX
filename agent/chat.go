@@ -36,6 +36,7 @@ type ChatAgent struct {
 	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	visionFn       func() bool
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
@@ -74,6 +75,11 @@ func (c *ChatAgent) SetProxyAuth(authAddr string) { c.proxyAuthAddr = authAddr }
 // SetWebSearch selects the web_search backend for the chat agent (off by default).
 func (c *ChatAgent) SetWebSearch(o WebSearchOpts) { c.webSearch = o }
 
+// SetVision wires the image-input capability. When enabled, chat gains view_image.
+func (c *ChatAgent) SetVision(fn func() bool) { c.visionFn = fn }
+
+func (c *ChatAgent) vision() bool { return c.visionFn != nil && c.visionFn() }
+
 // SetGuard attaches a guard (with user-configured intercept rules) to this chat
 // agent. Must be called before Chat; safe to call multiple times.
 func (c *ChatAgent) SetGuard(g *guard.Guard) { c.guard = g }
@@ -85,10 +91,14 @@ func chatWorkDirSpec(workDir string) string {
 	return "\n\n**文件输出规约**：需要写文件时，一律写到工作目录 " + workDir + "（这是默认 CWD，相对路径即落在这里，也可用该绝对路径）——不要写 /tmp 或其他绝对路径。"
 }
 
-// chatSystem renders the DB-managed prompt body for agentKey. Custom agents have
-// no per-key in-code default, so DefaultAssistantPrompt is the render fallback.
 func chatSystem(agentKey, dataDir, workDir string) string {
-	return renderSystem(agentKey, DefaultAssistantPrompt, chatVars{DataDir: dataDir, Now: nowStr()}) + chatWorkDirSpec(workDir)
+	return chatSystemWith(agentKey, dataDir, workDir, ProfilePrompt{})
+}
+
+func chatSystemWith(agentKey, dataDir, workDir string, pp ProfilePrompt) string {
+	out, _ := RuntimeSystem(agentKey, DefaultPromptFor(agentKey),
+		chatVars{DataDir: dataDir, Now: nowStr()}, pp, ChatTailOptions(workDir))
+	return out
 }
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
@@ -124,11 +134,21 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
 	base := defaultToolsExcept()
-	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID})
+	if c.vision() {
+		tsx := NewToolSet(nil, "human")
+		tsx.SetRunDir(sessionWorkDir)
+		tsx.SetVision(true)
+		base = append(base, tsx.viewImage())
+	}
+	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, Kind: KindChat})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
-	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
+	chatSys := chatSystemWith(agentKey, c.workDir, sessionWorkDir, ProfilePromptFrom(ctx))
+	if c.vision() {
+		chatSys += visionGuidance
+	}
+	system, boundary := deferredSystem(chatSys, def)
 	opts := agentcore.Options{
 		Provider:        c.prov,
 		SystemPrompt:    system,
@@ -166,7 +186,9 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		MaxTokens:    c.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
 	}
 	if c.guard != nil {
-		opts.Hooks = c.guard.Hooks()
+		opts.Hooks = wrapToolLog(c.guard.Hooks(), agentKey, "")
+	} else {
+		opts.Hooks = toolLogSink(agentKey)
 	}
 	if c.tx != nil { // persist raw human↔AI conversation; one accumulating file per thread
 		opts.Transcript = c.tx

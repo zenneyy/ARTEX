@@ -240,7 +240,7 @@ func (t *ToolSet) remediationApplyPatch() actool.CoreTool {
 				in.VulnClass = "heap-buffer-overflow"
 			}
 			eng := t.RemediationEng()
-			res, err := eng.SynthesizePatch(ctx, in.SourceFile, in.Line, in.VulnClass, "", "", true)
+			res, err := eng.SynthesizePatch(ctx, in.SourceFile, in.Line, in.VulnClass, "", t.defaultWorkPath("fuzz_workspace"), true)
 			if err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}

@@ -1,0 +1,25 @@
+metadata:
+    language: v2-beta
+    name: "Web Cache Poisoning via Unkeyed Host/Routing Headers"
+    description: "Probes unkeyed forwarding headers with a cache-buster parameter to detect reflection in cacheable responses"
+    author: "ARTEX"
+    tags: "cache-poisoning,headers,smuggling"
+
+define:
+    canary = "artexcache9482.example"
+
+given request then
+    send request called unkeyed_test:
+        appending queries: `cb_artex={random_str(6)}`
+        replacing headers:
+            "X-Forwarded-Host": `{canary}`,
+            "X-Host": `{canary}`,
+            "X-Forwarded-Scheme": "nothttps"
+
+    if {unkeyed_test.response.body} matches `{canary}` or {unkeyed_test.response.headers} matches `{canary}` then
+        report issue and continue:
+            severity: medium
+            confidence: firm
+            detail: "Unkeyed forwarding header reflected in response with cache-buster parameter present. Verify cache storage behavior carefully before confirming cache poisoning."
+            remediation: "Include forwarding headers in cache keys or strip untrusted X-Forwarded-* headers at the edge reverse proxy."
+    end if

@@ -11,15 +11,46 @@ Supports native tree-sitter bindings with pure semantic AST analyzer fallback.
 import os
 import sys
 import re
+import ast
 import json
 import argparse
 from pathlib import Path
 
-# Try importing native tree-sitter bindings if available
+# Try importing native tree-sitter bindings + language grammars if available
 TREE_SITTER_AVAILABLE = False
+_TS_PARSERS = {}
 try:
     import tree_sitter
     TREE_SITTER_AVAILABLE = True
+    try:
+        import tree_sitter_languages
+        for _l in ("c", "cpp", "go", "python", "java", "javascript", "typescript", "php", "rust"):
+            try:
+                _TS_PARSERS[_l] = tree_sitter_languages.get_parser(_l)
+            except Exception:
+                pass
+    except ImportError:
+        for _l, _mod_name, _fn_name in (
+            ("c", "tree_sitter_c", "language"),
+            ("cpp", "tree_sitter_cpp", "language"),
+            ("go", "tree_sitter_go", "language"),
+            ("python", "tree_sitter_python", "language"),
+            ("java", "tree_sitter_java", "language"),
+            ("javascript", "tree_sitter_javascript", "language"),
+            ("typescript", "tree_sitter_typescript", "language_typescript"),
+            ("php", "tree_sitter_php", "language_php"),
+            ("rust", "tree_sitter_rust", "language"),
+        ):
+            try:
+                _m = __import__(_mod_name)
+                _lfn = getattr(_m, _fn_name, None) or getattr(_m, "language", None)
+                if _lfn is None:
+                    continue
+                _lang_obj = tree_sitter.Language(_lfn())
+                _p = tree_sitter.Parser(_lang_obj)
+                _TS_PARSERS[_l] = _p
+            except Exception:
+                pass
 except ImportError:
     TREE_SITTER_AVAILABLE = False
 
@@ -66,15 +97,51 @@ LANGUAGE_EXTENSIONS = {
     ".go": "go",
     ".py": "python",
     ".java": "java",
+    ".kt": "kotlin",
+    ".kts": "kotlin",
+    ".js": "javascript",
+    ".jsx": "javascript",
+    ".mjs": "javascript",
+    ".cjs": "javascript",
+    ".ts": "typescript",
+    ".tsx": "typescript",
+    ".php": "php",
+    ".rs": "rust",
+    ".cs": "csharp",
 }
 
 def detect_language(file_path: str) -> str:
     ext = os.path.splitext(file_path)[1].lower()
     return LANGUAGE_EXTENSIONS.get(ext, "unknown")
 
+def find_matching_brace(code: str, open_idx: int) -> int:
+    """Brace matcher that ignores braces inside string/char/backtick literals."""
+    depth = 1
+    i = open_idx + 1
+    n = len(code)
+    in_sq = in_dq = in_bt = False
+    while i < n and depth > 0:
+        ch = code[i]
+        if ch == '\\' and (in_sq or in_dq):
+            i += 2
+            continue
+        if ch == "'" and not in_dq and not in_bt:
+            in_sq = not in_sq
+        elif ch == '"' and not in_sq and not in_bt:
+            in_dq = not in_dq
+        elif ch == '`' and not in_sq and not in_dq:
+            in_bt = not in_bt
+        elif not in_sq and not in_dq and not in_bt:
+            if ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+        i += 1
+    return i
+
 def strip_comments(code: str, lang: str) -> str:
     """Strips comments while preserving newlines for line number fidelity."""
-    if lang in ["c", "cpp", "java", "go"]:
+    if lang in ["c", "cpp", "java", "go", "javascript", "typescript", "php", "rust", "csharp", "kotlin"]:
         def replacer(match):
             s = match.group(0)
             if s.startswith('/'):
@@ -123,17 +190,23 @@ class SemanticASTParser:
             return {"error": f"Failed to read file: {e}", "functions": []}
 
         cleaned_code = strip_comments(self.raw_code, self.language)
+        functions = self._parse_with_tree_sitter(self.raw_code)
+        parse_backend = "tree_sitter"
 
-        if self.language in ["c", "cpp"]:
-            functions = self._parse_c_cpp(cleaned_code)
-        elif self.language == "go":
-            functions = self._parse_go(cleaned_code)
-        elif self.language == "python":
-            functions = self._parse_python(cleaned_code)
-        elif self.language == "java":
-            functions = self._parse_java(cleaned_code)
-        else:
-            functions = self._parse_c_cpp(cleaned_code)
+        if functions is None:
+            parse_backend = "ast_fallback"
+            if self.language in ["c", "cpp"]:
+                functions = self._parse_c_cpp(cleaned_code)
+            elif self.language == "go":
+                functions = self._parse_go(cleaned_code)
+            elif self.language == "python":
+                functions = self._parse_python_ast(self.raw_code)
+            elif self.language in ["java", "kotlin", "csharp"]:
+                functions = self._parse_java(cleaned_code)
+            elif self.language in ["javascript", "typescript", "php", "rust"]:
+                functions = self._parse_scoped_braces(cleaned_code, self.language)
+            else:
+                functions = self._parse_c_cpp(cleaned_code)
 
         call_graph = {}
         total_sinks = 0
@@ -148,12 +221,163 @@ class SemanticASTParser:
         return {
             "file": self.file_path,
             "language": self.language,
+            "parser_backend": parse_backend,
             "total_lines": len(self.lines),
             "functions": functions,
             "call_graph": call_graph,
             "total_sinks": total_sinks,
             "total_pointer_ops": total_pointer_ops
         }
+
+    def _parse_with_tree_sitter(self, code: str):
+        """Parse source via native tree_sitter parser bindings when installed."""
+        ts_parser = _TS_PARSERS.get(self.language)
+        if ts_parser is None:
+            return None
+        try:
+            src_bytes = code.encode("utf-8", errors="replace")
+            tree = ts_parser.parse(src_bytes)
+            root = tree.root_node
+        except Exception:
+            return None
+
+        FUNC_NODE_TYPES = {
+            "function_definition", "function_declaration", "method_declaration",
+            "method_definition", "function_item", "arrow_function",
+        }
+        CALL_NODE_TYPES = {
+            "call_expression", "call", "method_invocation", "macro_invocation",
+        }
+        ASSIGN_NODE_TYPES = {
+            "assignment_expression", "assignment", "augmented_assignment",
+            "augmented_assignment_expression", "short_var_declaration",
+            "init_declarator", "variable_declarator",
+        }
+        BRANCH_NODE_TYPES = {
+            "if_statement", "while_statement", "for_statement", "for_in_statement",
+            "switch_statement", "elif_clause", "try_statement", "except_clause",
+        }
+
+        def node_text(n):
+            return src_bytes[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
+
+        def extract_fn_name(fn_node):
+            for ch in fn_node.children:
+                if ch.type in ("identifier", "field_identifier", "property_identifier", "name"):
+                    return node_text(ch).strip()
+                if ch.type in ("function_declarator", "pointer_declarator"):
+                    sub_name = extract_fn_name(ch)
+                    if sub_name:
+                        return sub_name
+                if ch.type == "qualified_identifier":
+                    return node_text(ch).split("::")[-1].strip()
+            return ""
+
+        def extract_params(fn_node):
+            params = []
+            for ch in fn_node.children:
+                if ch.type in ("parameter_list", "parameters", "formal_parameters"):
+                    for p in ch.children:
+                        if p.type in ("parameter_declaration", "typed_parameter", "formal_parameter", "required_parameter"):
+                            ptxt = node_text(p).strip()
+                            toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", ptxt)
+                            pname = toks[-1] if toks else ""
+                            if pname and pname not in ("self", "cls", "void"):
+                                params.append({
+                                    "name": pname,
+                                    "type": ptxt,
+                                    "is_pointer": ("*" in ptxt or "&" in ptxt or "[]" in ptxt),
+                                })
+                        elif p.type == "identifier":
+                            pn = node_text(p).strip()
+                            if pn not in ("self", "cls", "void"):
+                                params.append({"name": pn, "type": "any", "is_pointer": False})
+                elif ch.type in ("function_declarator", "pointer_declarator"):
+                    params.extend(extract_params(ch))
+            return params
+
+        functions = []
+
+        def walk_fn(fn_node):
+            fname = extract_fn_name(fn_node)
+            if not fname or fname in ("if", "while", "for", "switch", "catch"):
+                return
+            start_line = fn_node.start_point[0] + 1
+            end_line = fn_node.end_point[0] + 1
+            params = extract_params(fn_node)
+            calls, branches, assignments, pointer_ops, returns = [], [], [], [], []
+            complexity = 1
+
+            def walk_body(node):
+                nonlocal complexity
+                nt = node.type
+                ln = node.start_point[0] + 1
+                if nt in BRANCH_NODE_TYPES:
+                    complexity += 1
+                    branches.append({"line": ln, "type": nt.split("_")[0], "condition": node_text(node).splitlines()[0][:160]})
+                elif nt in CALL_NODE_TYPES:
+                    raw_c = node_text(node)
+                    callee = raw_c.split("(", 1)[0].strip()
+                    callee_short = callee.split("->")[-1].split(".")[-1].split("::")[-1]
+                    if callee and callee_short not in ("if", "while", "for", "switch", "return", "sizeof", "typeof"):
+                        args_part = raw_c[raw_c.find("(") + 1:raw_c.rfind(")")] if "(" in raw_c and ")" in raw_c else ""
+                        args = [a.strip() for a in args_part.split(",") if a.strip()]
+                        is_sink = callee in CRITICAL_SINKS or callee_short in CRITICAL_SINKS
+                        sclass = CRITICAL_SINKS.get(callee) or CRITICAL_SINKS.get(callee_short, "")
+                        calls.append({
+                            "callee": callee,
+                            "line": ln,
+                            "args": args,
+                            "raw_call": raw_c[:240],
+                            "is_critical_sink": is_sink,
+                            "sink_class": sclass,
+                        })
+                elif nt in ASSIGN_NODE_TYPES:
+                    txt = node_text(node).strip().rstrip(";")
+                    m_op = re.match(r"^(?:const\s+|static\s+|auto\s+|var\s+|let\s+|(?:struct\s+)?[A-Za-z_][A-Za-z0-9_<>\s\*]+\s+)?([*\(\)A-Za-z_][A-Za-z0-9_\.\->\[\]\*]*)\s*(?:\+|-|\*|/|%|&|\||<<|>>)?=(?!=)\s*(.+)$", txt, re.DOTALL)
+                    if m_op:
+                        lhs_raw = m_op.group(1).strip()
+                        lhs_root = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", lhs_raw)
+                        if lhs_root:
+                            assignments.append({"line": ln, "target": lhs_root[0], "raw_target": lhs_raw, "expr": m_op.group(2).strip()})
+                elif nt in ("pointer_expression", "subscript_expression", "field_expression") and self.language in ("c", "cpp"):
+                    pointer_ops.append({"line": ln, "expr": node_text(node)[:80], "type": "INDEXING" if nt == "subscript_expression" else "ARITHMETIC"})
+                elif nt == "return_statement":
+                    returns.append({"line": ln, "expr": node_text(node).strip()})
+
+                for ch in node.children:
+                    walk_body(ch)
+
+            walk_body(fn_node)
+            is_ep = fname in ("main", "LLVMFuzzerTestOneInput", "fuzzerTestOneInput") or fname.startswith(("Test", "handle_", "route_", "api_"))
+            functions.append({
+                "uid": f"{self.file_path}::::{fname}:{start_line}",
+                "enclosing_class": "",
+                "name": fname,
+                "file": self.file_path,
+                "start_line": start_line,
+                "end_line": end_line,
+                "return_type": "auto",
+                "parameters": params,
+                "is_entrypoint": is_ep,
+                "cyclomatic_complexity": complexity,
+                "pointer_ops_count": len(pointer_ops),
+                "pointer_ops": pointer_ops,
+                "calls": calls,
+                "branches": branches,
+                "assignments": assignments,
+                "returns": returns,
+            })
+
+        def collect(node):
+            if node.type in FUNC_NODE_TYPES:
+                walk_fn(node)
+                return
+            for ch in node.children:
+                collect(ch)
+
+        collect(root)
+        return functions if functions else None
 
     # -------------------------------------------------------------
     # C / C++ AST Parser
@@ -179,21 +403,14 @@ class SemanticASTParser:
             if func_name in ["if", "while", "for", "switch", "catch"]:
                 continue
 
-            # Find matching closing brace
+            # Find matching closing brace safely ignoring string literals
             brace_idx = match.end() - 1
-            depth = 1
-            i = brace_idx + 1
-            while i < len(code) and depth > 0:
-                if code[i] == '{':
-                    depth += 1
-                elif code[i] == '}':
-                    depth -= 1
-                i += 1
-            end_pos = i
+            brace_line = code[:brace_idx].count('\n') + 1
+            end_pos = find_matching_brace(code, brace_idx)
             end_line = code[:end_pos].count('\n') + 1
 
             body = code[brace_idx+1:end_pos-1]
-            func_dict = self._analyze_func_body(func_name, ret_type, params_str, body, start_line, end_line, "c")
+            func_dict = self._analyze_func_body(func_name, ret_type, params_str, body, brace_line, end_line, "c")
             functions.append(func_dict)
 
         return functions
@@ -223,21 +440,37 @@ class SemanticASTParser:
                 continue
 
             brace_idx = match.end() - 1
-            depth = 1
-            i = brace_idx + 1
-            while i < len(code) and depth > 0:
-                if code[i] == '{':
-                    depth += 1
-                elif code[i] == '}':
-                    depth -= 1
-                i += 1
-            end_pos = i
+            end_pos = find_matching_brace(code, brace_idx)
             end_line = code[:end_pos].count('\n') + 1
 
             body = code[brace_idx+1:end_pos-1]
-            func_dict = self._analyze_func_body(func_name, ret_type, params_str, body, start_line, end_line, "java")
+            func_dict = self._analyze_func_body(func_name, ret_type, params_str, body, start_line, end_line, self.language)
             functions.append(func_dict)
 
+        return functions
+
+    def _parse_scoped_braces(self, code: str, lang: str) -> list:
+        """Brace-balanced AST function extraction for JS/TS/PHP/Rust."""
+        functions = []
+        if lang == "rust":
+            pat = re.compile(r'(?:pub\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]+>)?\s*\((?P<params>[^)]*)\)(?:\s*->\s*(?P<ret>[^{]+))?\s*\{', re.M)
+        elif lang == "php":
+            pat = re.compile(r'(?:(?:public|protected|private|static)\s+)*function\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\((?P<params>[^)]*)\)[^{]*\{', re.M)
+        else:
+            pat = re.compile(r'(?:async\s+)?function\s*\*?\s*(?P<name>[A-Za-z_$][A-Za-z0-9_$]*)\s*\((?P<params>[^)]*)\)[^{]*\{|(?:const|let|var)\s+(?P<aname>[A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\((?P<aparams>[^)]*)\)\s*=>\s*\{', re.M)
+        for m in pat.finditer(code):
+            gd = m.groupdict()
+            name = (gd.get("name") or gd.get("aname") or "").strip()
+            params_str = (gd.get("params") or gd.get("aparams") or "").strip()
+            ret_type = (gd.get("ret") or "any").strip()
+            if not name or name in ("if", "while", "for", "switch", "catch"):
+                continue
+            start_line = code[:m.start()].count('\n') + 1
+            brace_idx = m.end() - 1
+            end_pos = find_matching_brace(code, brace_idx)
+            end_line = code[:end_pos].count('\n') + 1
+            body = code[brace_idx+1:end_pos-1]
+            functions.append(self._analyze_func_body(name, ret_type, params_str, body, start_line, end_line, lang))
         return functions
 
     # -------------------------------------------------------------
@@ -258,21 +491,133 @@ class SemanticASTParser:
             start_line = code[:start_pos].count('\n') + 1
 
             brace_idx = match.end() - 1
-            depth = 1
-            i = brace_idx + 1
-            while i < len(code) and depth > 0:
-                if code[i] == '{':
-                    depth += 1
-                elif code[i] == '}':
-                    depth -= 1
-                i += 1
-            end_pos = i
+            end_pos = find_matching_brace(code, brace_idx)
             end_line = code[:end_pos].count('\n') + 1
 
             body = code[brace_idx+1:end_pos-1]
             func_dict = self._analyze_func_body(func_name, ret_type, params_str, body, start_line, end_line, "go")
             functions.append(func_dict)
 
+        return functions
+
+    # -------------------------------------------------------------
+    # Python AST Parser (Stdlib ast module with regex fallback)
+    # -------------------------------------------------------------
+    def _parse_python_ast(self, raw_code: str) -> list:
+        try:
+            tree = ast.parse(raw_code, filename=self.file_path)
+        except SyntaxError:
+            return self._parse_python(strip_comments(raw_code, "python"))
+
+        functions = []
+
+        def attr_name(node) -> str:
+            if isinstance(node, ast.Name):
+                return node.id
+            if isinstance(node, ast.Attribute):
+                left = attr_name(node.value)
+                return f"{left}.{node.attr}" if left else node.attr
+            return ""
+
+        class ClassTracker(ast.NodeVisitor):
+            def __init__(self, outer):
+                self.outer = outer
+                self.class_stack = []
+
+            def visit_ClassDef(self, node: ast.ClassDef):
+                self.class_stack.append(node.name)
+                self.generic_visit(node)
+                self.class_stack.pop()
+
+            def _handle_fn(self, node):
+                enc_cls = ".".join(self.class_stack)
+                start_line = node.lineno
+                end_line = getattr(node, "end_lineno", start_line)
+                params = []
+                for arg in node.args.args + node.args.kwonlyargs:
+                    if arg.arg in ("self", "cls"):
+                        continue
+                    ann = ast.unparse(arg.annotation) if getattr(arg, "annotation", None) and hasattr(ast, "unparse") else "Any"
+                    params.append({"name": arg.arg, "type": ann, "is_pointer": False})
+                calls, branches, assignments = [], [], []
+                complexity = 1
+                # Walk AST in deterministic source execution order (CFG statement order, never unordered set walk)
+                def _visit_cfg_stmt(st):
+                    if isinstance(st, (ast.If, ast.While, ast.For, ast.AsyncFor, ast.ExceptHandler)):
+                        nonlocal complexity
+                        complexity += 1
+                        cond_s = ast.unparse(st.test) if hasattr(st, "test") and hasattr(ast, "unparse") else type(st).__name__
+                        branches.append({"line": getattr(st, "lineno", start_line), "type": type(st).__name__.lower(), "condition": cond_s})
+                    elif isinstance(st, ast.BoolOp):
+                        complexity += max(1, len(st.values) - 1)
+                    elif isinstance(st, ast.Call):
+                        callee = attr_name(st.func)
+                        if callee:
+                            args_s = [ast.unparse(a) if hasattr(ast, "unparse") else "" for a in st.args]
+                            is_sink = callee in CRITICAL_SINKS or callee.split(".")[-1] in CRITICAL_SINKS
+                            sclass = CRITICAL_SINKS.get(callee) or CRITICAL_SINKS.get(callee.split(".")[-1], "")
+                            calls.append({
+                                "callee": callee,
+                                "line": getattr(st, "lineno", start_line),
+                                "args": args_s,
+                                "raw_call": ast.unparse(st) if hasattr(ast, "unparse") else f"{callee}()",
+                                "is_critical_sink": is_sink,
+                                "sink_class": sclass,
+                            })
+                    elif isinstance(st, ast.Assign):
+                        rhs = ast.unparse(st.value) if hasattr(st, "unparse") else ""
+                        for tgt in st.targets:
+                            tname = attr_name(tgt)
+                            if tname:
+                                root_var = tname.split(".")[0].split("[")[0]
+                                assignments.append({"line": getattr(st, "lineno", start_line), "target": root_var, "raw_target": tname, "expr": rhs})
+                    elif isinstance(st, ast.AugAssign):
+                        rhs = ast.unparse(st.value) if hasattr(ast, "unparse") else ""
+                        tname = attr_name(st.target)
+                        if tname:
+                            root_var = tname.split(".")[0].split("[")[0]
+                            assignments.append({"line": getattr(st, "lineno", start_line), "target": root_var, "raw_target": tname, "expr": rhs})
+                    elif isinstance(st, ast.AnnAssign) and st.value is not None:
+                        rhs = ast.unparse(st.value) if hasattr(ast, "unparse") else ""
+                        tname = attr_name(st.target)
+                        if tname:
+                            root_var = tname.split(".")[0].split("[")[0]
+                            assignments.append({"line": getattr(st, "lineno", start_line), "target": root_var, "raw_target": tname, "expr": rhs})
+                    elif isinstance(st, (ast.Try, ast.With)):
+                        complexity += 1
+                        branches.append({"line": getattr(st, "lineno", start_line), "type": type(st).__name__.lower(), "condition": type(st).__name__})
+                    for child in ast.iter_child_nodes(st):
+                        _visit_cfg_stmt(child)
+
+                for body_stmt in node.body:
+                    _visit_cfg_stmt(body_stmt)
+                ret_t = ast.unparse(node.returns) if getattr(node, "returns", None) and hasattr(ast, "unparse") else "None"
+                uid = f"{self.outer.file_path}::{enc_cls}::{node.name}:{start_line}"
+                functions.append({
+                    "uid": uid,
+                    "enclosing_class": enc_cls,
+                    "name": node.name,
+                    "file": self.outer.file_path,
+                    "start_line": start_line,
+                    "end_line": end_line,
+                    "return_type": ret_t,
+                    "parameters": params,
+                    "is_entrypoint": node.name in ("main", "LLVMFuzzerTestOneInput", "fuzzerTestOneInput") or node.name.startswith(("Test", "handle_", "route_", "api_")),
+                    "cyclomatic_complexity": complexity,
+                    "pointer_ops_count": 0,
+                    "pointer_ops": [],
+                    "calls": calls,
+                    "branches": branches,
+                    "assignments": assignments,
+                })
+
+            def visit_FunctionDef(self, node):
+                self._handle_fn(node)
+
+            def visit_AsyncFunctionDef(self, node):
+                self._handle_fn(node)
+
+        ClassTracker(self).visit(tree)
         return functions
 
     # -------------------------------------------------------------
@@ -337,10 +682,15 @@ class SemanticASTParser:
         # Branch detection
         branch_re = re.compile(r'\b(?P<type>if|while|for|switch|elif)\s*\((?P<cond>[^)]*)\)|\bfor\s+.*\bin\b')
         # Assignment detection: var = expr
-        assign_re = re.compile(r'^\s*(?:[a-zA-Z0-9_<>\*]+\s+)?(?P<var>[a-zA-Z_][a-zA-Z0-9_]*)\s*=(?!=)\s*(?P<expr>[^;]+);?')
+        assign_re = re.compile(
+            r'^\s*(?:(?:const|static|auto|var|let|struct)\s+)?'
+            r'(?:[A-Za-z_][A-Za-z0-9_<>\[\]]*(?:\s*\*+|\s+))?'
+            r'(?P<var>[*\(\)A-Za-z_][A-Za-z0-9_\.\->\[\]\*]*)\s*'
+            r'(?P<op>(?:[:+\-*/%&|^]|<<|>>)?=)(?!=)\s*(?P<expr>[^;]+);?'
+        )
 
         for rel_idx, line in enumerate(body_lines):
-            abs_line = start_line + rel_idx + 1
+            abs_line = start_line + rel_idx
             stripped = line.strip()
             if not stripped:
                 continue
@@ -389,18 +739,30 @@ class SemanticASTParser:
                         "type": op_type
                     })
 
-            # 4. Assignments & def-use tracking
-            a_match = assign_re.search(stripped)
-            if a_match:
-                assignments.append({
-                    "line": abs_line,
-                    "target": a_match.group('var'),
-                    "expr": a_match.group('expr').strip()
-                })
+            # 4. Assignments & def-use tracking (multi-statement split on same line)
+            for stmt_part in re.split(r';(?=(?:[^"\']*["\'][^"\']*["\'])*[^"\']*$)', stripped):
+                stmt_s = stmt_part.strip()
+                if not stmt_s:
+                    continue
+                a_match = assign_re.search(stmt_s)
+                if a_match:
+                    raw_tgt = a_match.group('var').strip()
+                    root_ids = re.findall(r'[a-zA-Z_][a-zA-Z0-9_]*', raw_tgt)
+                    root_var = root_ids[0] if root_ids else raw_tgt
+                    assignments.append({
+                        "line": abs_line,
+                        "target": root_var,
+                        "raw_target": raw_tgt,
+                        "is_compound": a_match.group('op') not in ("=", ":="),
+                        "expr": a_match.group('expr').strip()
+                    })
 
         is_entrypoint = name in ["main", "LLVMFuzzerTestOneInput", "fuzzerTestOneInput"] or name.startswith("Test")
+        uid = f"{self.file_path}::::{name}:{start_line}"
 
         return {
+            "uid": uid,
+            "enclosing_class": "",
             "name": name,
             "file": self.file_path,
             "start_line": start_line,
@@ -467,10 +829,13 @@ def parse_project_ast(project_dir: str, target_lang: str = None) -> dict:
         "entrypoints": []
     }
 
-    for root, _, files in os.walk(project_dir):
-        # Ignore common non-source directories
-        if any(skip in root for skip in [".git", "node_modules", "vendor", ".artex_build", "dist"]):
-            continue
+    for root, dirnames, files in os.walk(project_dir):
+        # Skip non-first-party build/dependency/vendor directories cleanly
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in (".git", "node_modules", "vendor", "dist", "build", "target", "__pycache__", ".venv", "venv")
+            and not d.startswith(".artex_")
+        ]
         for file in files:
             file_path = os.path.join(root, file)
             lang = detect_language(file_path)
@@ -503,7 +868,7 @@ def main():
     parser = argparse.ArgumentParser(description="Multi-Language Semantic AST, CFG & Call Graph Engine")
     parser.add_argument("--file", help="Path to single source file to parse")
     parser.add_argument("--dir", help="Path to project directory to parse")
-    parser.add_argument("--lang", choices=["c", "cpp", "go", "python", "java", "auto"], default="auto", help="Filter target language")
+    parser.add_argument("--lang", choices=["c", "cpp", "go", "python", "java", "kotlin", "javascript", "typescript", "php", "rust", "csharp", "auto"], default="auto", help="Filter target language")
     parser.add_argument("--out-json", help="Path to write output JSON")
 
     args = parser.parse_args()

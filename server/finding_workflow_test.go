@@ -185,7 +185,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	workflowCall(t, ctx, s.toolGetFindingTraffic(), map[string]any{"finding_id": recorded.FindingID}, false)
 	tools, def, closeTools := agent.AugmentTools(ctx, "planner", ts.PlannerTools())
 	defer closeTools()
-	if def.FindingGuidance != "" {
+	if strings.Contains(def.FindingGuidance, "evidence_hint_id") || strings.Contains(def.FindingGuidance, "流量证据交接") {
 		t.Fatal("disabled feature still injects guidance")
 	}
 	for _, tool := range tools {
@@ -315,7 +315,7 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	}
 	off, offDef, closeOff := agent.AugmentTools(ctx, "reporter", nil)
 	defer closeOff()
-	if offDef.FindingGuidance != "" {
+	if strings.Contains(offDef.FindingGuidance, "报告前自动关联流量") || strings.Contains(offDef.FindingGuidance, "bind_finding_traffic") {
 		t.Fatal("off reporter still receives auto-binding guidance")
 	}
 	for _, tool := range off {

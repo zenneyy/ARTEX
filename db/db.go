@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
 )
@@ -94,6 +96,19 @@ func DSN() (dsn, source string, err error) {
 	return config.PostgresDSN()
 }
 
+// ResolvePGDSN returns the active PostgreSQL test/runtime DSN checking ARTEX_PG_DSN first,
+// falling back to legacy POJUN_PG_DSN and db.DSN() config resolution.
+func ResolvePGDSN() string {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(os.Getenv("POJUN_PG_DSN")); v != "" {
+		return v
+	}
+	dsn, _, _ := DSN()
+	return strings.TrimSpace(dsn)
+}
+
 // DB wraps the shared *sql.DB. PG handles its own connection pool + concurrency
 // (MVCC), so unlike the old SQLite store there is no process-wide write mutex.
 type DB struct{ *sql.DB }
@@ -123,7 +138,7 @@ func ensureDatabase(dsn string) error {
 	var exists bool
 	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE "` + dbName + `"`); err != nil {
+		if _, err := admin.Exec(`CREATE DATABASE ` + pgx.Identifier{dbName}.Sanitize()); err != nil {
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}
@@ -173,6 +188,23 @@ func Open(dsn string) (*DB, error) {
 	return d, nil
 }
 
+// OpenReadOnly opens an existing database without applying schema or seeding
+// builtins. Offline reporting tools must not mutate the target deployment.
+func OpenReadOnly(dsn string) (*DB, error) {
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB.SetMaxOpenConns(4)
+	sqlDB.SetMaxIdleConns(4)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+	if err := sqlDB.Ping(); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
+	}
+	return &DB{sqlDB}, nil
+}
+
 // builtinAgent describes one of the fixed agents and its prompt-variable catalog.
 type builtinAgent struct {
 	key, name, role, desc string
@@ -219,6 +251,10 @@ var builtinAgents = []builtinAgent{
 	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, nil},
 	// 渗透测试:内置「独立渗透」agent。经对话页驱动,一人从侦察到收尾走完整条渗透链,自己规划自己执行自己验证。默认开启交互式 shell。
 	{"pentest", "渗透测试", "assistant", "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。", nil, true, intp(0)},
+	// 规划纠偏：任务绑定会话，只读态势 + 调整优先级/暂停恢复/纠偏终止，不创建意图（规划者是唯一意图写者）。
+	{"planreview", "规划纠偏", "assistant", "任务级规划纠偏：读态势、调优先级、暂停/恢复待领意图、给运行中意图纠偏或终止，并把新方向作为提案交给规划者。", nil, false, nil},
+	// AI 环境修复：宿主环境页一键触发，读体检、批量安装缺失工具、读进度并汇报失败原因。
+	{"hostfix", "环境修复", "assistant", "宿主环境修复助手：读体检结果、批量安装缺失工具、确认安装结果并解释失败原因。", nil, false, nil},
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
@@ -287,6 +323,15 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedBuiltinSkillVisibility(); err != nil {
 		return fmt.Errorf("seed skill visibility: %w", err)
 	}
+	if err := d.seedBuiltinTaskPlaybooks(); err != nil {
+		return fmt.Errorf("seed task playbooks: %w", err)
+	}
+	if err := d.seedBuiltinTaskPlaybooksV2(); err != nil {
+		return fmt.Errorf("seed task playbooks v2: %w", err)
+	}
+	if err := d.seedBuiltinTaskPlaybooksV4(); err != nil {
+		return fmt.Errorf("seed task playbooks v4: %w", err)
+	}
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}
@@ -298,6 +343,30 @@ ON CONFLICT (name) DO NOTHING`,
 	}
 	if err := d.seedDefaultInterceptRulesV4(); err != nil {
 		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV5(); err != nil {
+		return fmt.Errorf("seed intercept rules v5: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV6(); err != nil {
+		return fmt.Errorf("seed intercept rules v6: %w", err)
+	}
+	if err := d.seedDefaultInterceptRulesV7(); err != nil {
+		return fmt.Errorf("seed intercept rules v7: %w", err)
+	}
+	if err := d.migrateListenerRuleTimeout(); err != nil {
+		return fmt.Errorf("migrate listener rule timeout: %w", err)
+	}
+	if err := d.migrateBuiltinRulePatterns(); err != nil {
+		return fmt.Errorf("migrate builtin rule patterns: %w", err)
+	}
+	if err := d.migrateBuiltinRuleActions(); err != nil {
+		return fmt.Errorf("migrate builtin rule actions: %w", err)
+	}
+	if err := d.migrateJudgeTimeoutSeconds(); err != nil {
+		return fmt.Errorf("migrate judge timeout: %w", err)
+	}
+	if err := d.migrateAgentRunSeconds(); err != nil {
+		return fmt.Errorf("migrate agent run seconds: %w", err)
 	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
@@ -342,7 +411,57 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 // declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
 // that MCP is enabled/configured.
 var builtinSkillVisibility = map[string][]string{
-	"api-recon": {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	// Web & API reconnaissance / active exploitation
+	"api-recon":                   {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"api-security-testing":        {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"api-fuzz-brain":              {"worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect"},
+	"attack-surface-recon":        {"auto", "pentest", "worker", "worker_recon"},
+	"web-hunter":                  {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"web-attack-methods":          {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"cloud-attack-methods":        {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"cairn-ooda-hunting":          {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	// Static research, CPG taint, source auditing & remediation
+	"source-code-hunting":         {"auto", "pentest", "worker", "worker_static_research", "worker_exploit_architect"},
+	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},
+	"src-acceptance":              {"worker_static_research"},
+	"cpg-taint":                   {"auto", "worker", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"},
+	"vuln-hunting":                {"planner", "auto", "pentest", "worker", "worker_static_research", "worker_recon", "worker_exploit_architect"},
+	"playwright-cli":              {"pentest", "worker", "worker_recon"},
+	"threat-modeling":             {"auto", "pentest", "worker", "worker_static_research"},
+	"component-vuln-intel":        {"auto", "pentest", "worker", "worker_recon", "worker_static_research"},
+	"remediation":                 {"worker", "worker_static_research", "worker_exploit_architect"},
+	// Build, fuzzing, debugging & exploit weaponization
+	"build-engine":                {"worker", "worker_static_research", "worker_fuzzer"},
+	"fuzz-brain":                  {"worker", "worker_fuzzer", "worker_debugger_triage"},
+	"debugger":                    {"worker", "worker_fuzzer", "worker_debugger_triage"},
+	"forge":                       {"worker", "worker_debugger_triage", "worker_exploit_architect"},
+	"exploit-agent-weaponization": {"worker", "worker_exploit_architect"},
+	"zero-day-research":           {"worker", "worker_static_research", "worker_fuzzer", "worker_exploit_architect"},
+	// Specialized ecosystems
+	"active-directory-attack":     {"pentest", "worker", "worker_exploit_architect"},
+	"ai-llm-app-attack":           {"pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"apk-reverse":                 {"worker", "worker_static_research", "worker_debugger_triage"},
+	"binary-mobile-reversing":     {"worker", "worker_static_research", "worker_debugger_triage"},
+	"mini-program":                {"pentest", "worker", "worker_recon"},
+	"smart-contract-audit":        {"worker", "worker_static_research", "worker_exploit_architect"},
+	"wireless-hardware-attack":    {"pentest", "worker"},
+	"redteam-ops":                 {"pentest", "worker", "worker_exploit_architect"},
+	"redteam-opsec":               {"pentest", "worker"},
+	// Verification & output standards
+	"pentest-verification":        {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect", "reporter"},
+	"pentest-output-standards":    {"auto", "pentest", "worker", "reporter"},
+	"reporting":                   {"auto", "pentest", "worker", "worker_exploit_architect", "reporter"},
+	// Extended tactical / enterprise / fraud / REA skills (from Pojun)
+	"blackgray-hunting":           {"planner", "pentest", "worker", "mainagent", "worker_recon", "worker_exploit_architect", "reporter"},
+	"business-fraud-testing":      {"planner", "pentest", "worker", "mainagent", "worker_recon", "worker_exploit_architect", "reporter"},
+	"payment-security":            {"planner", "pentest", "worker", "worker_recon", "worker_exploit_architect", "reporter"},
+	"java-middleware-hunting":     {"planner", "pentest", "worker", "worker_recon", "worker_static_research", "worker_exploit_architect"},
+	"cloud-k8s-hunting":           {"planner", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"network-service-enumeration": {"planner", "pentest", "worker", "worker_recon"},
+	"cn-oa-hunting":               {"planner", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"rea-binary-reversing":        {"pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"},
+	"rea-app-behavior-analysis":   {"planner", "pentest", "worker", "worker_recon", "worker_static_research"},
+	"rea-vuln-verification":       {"pentest", "worker", "worker_recon", "worker_debugger_triage", "worker_exploit_architect"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -651,6 +770,22 @@ const (
 // seedDefaultInterceptRulesV4 adds defense-in-depth rules against ArtexPot / Baldur traps
 // and ensures newly monitored security tools are registered in intercept_enabled_tools.
 func (d *DB) seedDefaultInterceptRulesV4() error {
+	// Always ensure built-in v4 rules (e.g. listener approval) exist even when upgrading from
+	// versions where only intercept_default_rules_v4_listener or v4 was already marked done.
+	for _, r := range builtinInterceptRules {
+		if r.seedBatch != "v4" {
+			continue
+		}
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
+			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
+		); err != nil {
+			return fmt.Errorf("v4 builtin rule %q: %w", r.name, err)
+		}
+	}
 	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
 		return nil
 	}
@@ -725,4 +860,244 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 	}
 
 	return d.SetSetting("intercept_default_rules_v4", "done")
+}
+
+func (d *DB) seedBuiltinInterceptRulesBatch(batch, flag string) error {
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	for _, r := range builtinInterceptRules {
+		if r.seedBatch != batch {
+			continue
+		}
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT DO NOTHING`,
+			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
+			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
+		); err != nil {
+			return fmt.Errorf("rule %q: %w", r.name, err)
+		}
+	}
+	return d.SetSetting(flag, "done")
+}
+
+func mergeEnabledInterceptTools(raw string, additions ...string) (string, bool) {
+	var tools []string
+	if err := json.Unmarshal([]byte(raw), &tools); err != nil {
+		return raw, false
+	}
+	seen := make(map[string]struct{}, len(tools)+len(additions))
+	for _, name := range tools {
+		seen[name] = struct{}{}
+	}
+	changed := false
+	for _, name := range additions {
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		tools = append(tools, name)
+		seen[name] = struct{}{}
+		changed = true
+	}
+	if !changed {
+		return raw, false
+	}
+	encoded, err := json.Marshal(tools)
+	if err != nil {
+		return raw, false
+	}
+	return string(encoded), true
+}
+
+func (d *DB) migrateBuiltinRulePatterns() error {
+	const flag = "intercept_builtin_rule_patterns_v2"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	updates := []struct{ name, pattern string }{
+		{
+			"[内置] 删除系统关键目录",
+			`\brm\b[^"'\n]{0,60}["'\s](/(?:etc|bin|usr|boot|var|lib|sys|proc|dev|sbin|root)(?:["'\s]|$|/(?:["'\s]|$)))`,
+		},
+		{
+			"[内置] 关机 / 重启",
+			`(?:^|[;&|]\s*|\b(?:sudo|doas)\s+)(?:shutdown|reboot|halt|poweroff)\b|\binit\s+[06]\b`,
+		},
+	}
+	for _, u := range updates {
+		if _, err := d.Exec(`UPDATE intercept_rules SET pattern=$2 WHERE name=$1`, u.name, u.pattern); err != nil {
+			return fmt.Errorf("rule %q: %w", u.name, err)
+		}
+	}
+	const clearName = "[内置] 清空系统关键目录"
+	if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+SELECT $1, true, 100, 'tool_input', 'regex', $2, 'deny', $3, true, 30, 'deny'
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
+		clearName,
+		`\brm\b[^"'\n]{0,120}["'\s][^"'\n]{0,80}/(?:etc|bin|usr|boot|var|lib|sys|proc|dev|sbin|root)/\*`,
+		"禁止清空系统关键目录下的内容",
+	); err != nil {
+		return fmt.Errorf("rule %q: %w", clearName, err)
+	}
+	return d.SetSetting(flag, "done")
+}
+
+func (d *DB) migrateAgentRunSeconds() error {
+	const flag = "agents_run_seconds_1200_v2"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if err := d.applyAgentRunSeconds(3600, 1200); err != nil {
+		return err
+	}
+	return d.SetSetting(flag, "done")
+}
+
+func (d *DB) applyAgentRunSeconds(from, to int) error {
+	if _, err := d.Exec(`UPDATE agents SET run_seconds=$2 WHERE run_seconds=$1`, from, to); err != nil {
+		return fmt.Errorf("agent run seconds %d->%d: %w", from, to, err)
+	}
+	return nil
+}
+
+func (d *DB) migrateJudgeTimeoutSeconds() error {
+	const flag = "intercept_judge_timeout_180_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE settings SET value='180', updated_at=now()
+WHERE key='llm_judge_timeout_seconds' AND value IN ('90','90.0',' 90 ')`); err != nil {
+		return fmt.Errorf("judge timeout: %w", err)
+	}
+	return d.SetSetting(flag, "done")
+}
+
+func (d *DB) seedDefaultInterceptRulesV5() error {
+	if err := d.seedBuiltinInterceptRulesBatch("v5", "intercept_default_rules_v5_goalmet"); err != nil {
+		return err
+	}
+	for _, r := range builtinInterceptRules {
+		if r.seedBatch != "v5" {
+			continue
+		}
+		var exists bool
+		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM intercept_rules WHERE name=$1)`, r.name).Scan(&exists); err != nil {
+			return fmt.Errorf("probe v5 rule %q: %w", r.name, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT DO NOTHING`,
+			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
+			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
+		); err != nil {
+			return fmt.Errorf("reseed v5 rule %q: %w", r.name, err)
+		}
+	}
+	if raw, ok, err := d.GetSetting("intercept_enabled_tools"); err != nil {
+		return err
+	} else if ok {
+		if merged, changed := mergeEnabledInterceptTools(raw, "goal_met"); changed {
+			if err := d.SetSetting("intercept_enabled_tools", merged); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+var c2InterceptTools = []string{
+	"c2_listener_create", "c2_listener_start", "c2_listener_stop",
+	"c2_payload", "c2_session_approve",
+	"c2_task", "c2_task_approve", "c2_task_cancel",
+	"payload_generate",
+}
+
+func (d *DB) seedDefaultInterceptRulesV6() error {
+	if err := d.seedBuiltinInterceptRulesBatch("v6", "intercept_default_rules_v6_c2"); err != nil {
+		return err
+	}
+	for _, r := range builtinInterceptRules {
+		if r.seedBatch != "v6" {
+			continue
+		}
+		var exists bool
+		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM intercept_rules WHERE name=$1)`, r.name).Scan(&exists); err != nil {
+			return fmt.Errorf("probe v6 rule %q: %w", r.name, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT DO NOTHING`,
+			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
+			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
+		); err != nil {
+			return fmt.Errorf("reseed v6 rule %q: %w", r.name, err)
+		}
+	}
+	if raw, ok, err := d.GetSetting("intercept_enabled_tools"); err != nil {
+		return err
+	} else if ok {
+		if merged, changed := mergeEnabledInterceptTools(raw, c2InterceptTools...); changed {
+			if err := d.SetSetting("intercept_enabled_tools", merged); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (d *DB) seedDefaultInterceptRulesV7() error {
+	if err := d.seedBuiltinInterceptRulesBatch("v7", "intercept_default_rules_v7_honeypot"); err != nil {
+		return err
+	}
+	for _, r := range builtinInterceptRules {
+		if r.seedBatch != "v7" {
+			continue
+		}
+		var exists bool
+		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM intercept_rules WHERE name=$1)`, r.name).Scan(&exists); err != nil {
+			return fmt.Errorf("probe v7 rule %q: %w", r.name, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := d.Exec(`
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+ON CONFLICT DO NOTHING`,
+			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
+			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
+		); err != nil {
+			return fmt.Errorf("reseed v7 rule %q: %w", r.name, err)
+		}
+	}
+	return nil
+}
+
+func (d *DB) migrateListenerRuleTimeout() error {
+	const flag = "intercept_listener_rule_timeout_allow_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE intercept_rules
+   SET timeout_enabled = true,
+       timeout_seconds = 180,
+       timeout_action = 'allow'
+ WHERE name = '[内置] 启停回连接收器'
+   AND timeout_action <> 'allow'`); err != nil {
+		return err
+	}
+	return d.SetSetting(flag, "done")
 }

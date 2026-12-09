@@ -13,11 +13,16 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
@@ -62,6 +67,11 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "kind 需为 command / script / http / shell")
 		return
 	}
+	if err := validateCustomToolSpec(r.Context(), req.Kind, req.Exec, s.activeControlPorts()...); err != nil {
+		guard.RecordSecurityEvent("custom_tool", "high", fmt.Sprintf("rejected create custom tool key=%q err=%v", req.Key, err))
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
 		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
 		return
@@ -102,6 +112,11 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Kind != "command" && req.Kind != "script" && req.Kind != "http" && req.Kind != "shell" {
 		writeErr(w, 400, "kind 需为 command / script / http / shell")
+		return
+	}
+	if err := validateCustomToolSpec(r.Context(), req.Kind, req.Exec, s.activeControlPorts()...); err != nil {
+		guard.RecordSecurityEvent("custom_tool", "high", fmt.Sprintf("rejected update custom tool key=%q err=%v", key, err))
+		writeErr(w, 400, err.Error())
 		return
 	}
 	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
@@ -154,12 +169,37 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "无效的请求体")
 		return
 	}
+	if err := validateCustomToolSpec(r.Context(), req.Kind, req.Exec, s.activeControlPorts()...); err != nil {
+		guard.RecordSecurityEvent("custom_tool", "high", fmt.Sprintf("rejected test custom tool kind=%q err=%v", req.Kind, err))
+		writeErr(w, 400, err.Error())
+		return
+	}
 	params := req.Params
 	if params == nil {
 		params = map[string]any{}
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
+	if s.m != nil && s.m.dir != "" {
+		pp := guard.DefaultTaskPathPolicy(s.m.dir, "", s.skillDir, config.SecretDir(), config.Path())
+		ctx = guard.WithPathPolicy(ctx, pp)
+	}
+	g := s.chatGuard()
+	rawParams, _ := json.Marshal(params)
+	if reason, blocked := g.EvaluatePreTool(ctx, "custom_tool_"+req.Kind, rawParams); blocked {
+		writeJSON(w, 200, map[string]any{"output": "Guard 拦截: " + reason, "is_error": true})
+		return
+	}
+	if req.Kind == "command" {
+		var spec commandExec
+		_ = json.Unmarshal(req.Exec, &spec)
+		rendered := renderTemplate(spec.Command, params, shellQuote)
+		bashJSON, _ := json.Marshal(map[string]any{"command": rendered})
+		if reason, blocked := g.EvaluatePreTool(ctx, "Bash", bashJSON); blocked {
+			writeJSON(w, 200, map[string]any{"output": "Guard 拦截: " + reason, "is_error": true})
+			return
+		}
+	}
 	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
 	var res actool.Result
 	switch req.Kind {
@@ -335,7 +375,7 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 	if strings.TrimSpace(spec.Command) == "" {
 		return actool.Errorf("command 为空"), nil
 	}
-	cmd := renderTemplate(spec.Command, params, shellQuote)
+	cmd := renderCommandTemplate(spec.Command, params, !sandbox.ActiveRunner().IsRemote() && runtime.GOOS == "windows")
 	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
 	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
@@ -374,15 +414,114 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	return actool.Text(actool.Capture(tc, body)), nil
 }
 
+var reEnvVarName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+
+func hasCRLFOrNul(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
+func validateProxyURL(ctx context.Context, rawProxy string, controlPorts ...int) error {
+	p := strings.TrimSpace(rawProxy)
+	if p == "" {
+		return nil
+	}
+	if hasCRLFOrNul(p) {
+		return fmt.Errorf("proxy 含有非法换行或空字节")
+	}
+	pu, err := url.Parse(p)
+	if err != nil || pu.Hostname() == "" {
+		return fmt.Errorf("无效的 proxy URL")
+	}
+	port := 8080
+	switch strings.ToLower(pu.Scheme) {
+	case "http":
+		port = 80
+	case "https":
+		port = 443
+	case "socks5":
+		port = 1080
+	default:
+		return fmt.Errorf("proxy 仅支持 http/https/socks5 协议")
+	}
+	if pu.Port() != "" {
+		parsedPort, perr := strconv.Atoi(pu.Port())
+		if perr != nil || parsedPort <= 0 || parsedPort > 65535 {
+			return fmt.Errorf("无效的 proxy 端口")
+		}
+		port = parsedPort
+	}
+	return sandbox.CheckHostPortSSRF(ctx, pu.Host, port, false, controlPorts...)
+}
+
+func validateCustomToolSpec(ctx context.Context, kind string, execRaw json.RawMessage, controlPorts ...int) error {
+	switch kind {
+	case "shell":
+		return nil
+	case "command":
+		var spec commandExec
+		if err := json.Unmarshal(execRaw, &spec); err != nil {
+			return fmt.Errorf("无效的 command exec 规格: %w", err)
+		}
+		if strings.TrimSpace(spec.Command) == "" {
+			return fmt.Errorf("command 不能为空")
+		}
+		if strings.ContainsRune(spec.Command, 0) {
+			return fmt.Errorf("command 含有非法空字节")
+		}
+		return nil
+	case "script":
+		var spec scriptExec
+		if err := json.Unmarshal(execRaw, &spec); err != nil {
+			return fmt.Errorf("无效的 script exec 规格: %w", err)
+		}
+		if strings.TrimSpace(spec.Code) == "" {
+			return fmt.Errorf("script code 不能为空")
+		}
+		return nil
+	case "http":
+		var spec httpExec
+		if err := json.Unmarshal(execRaw, &spec); err != nil {
+			return fmt.Errorf("无效的 http exec 规格: %w", err)
+		}
+		if strings.TrimSpace(spec.URL) == "" {
+			return fmt.Errorf("http url 不能为空")
+		}
+		if hasCRLFOrNul(spec.URL) || hasCRLFOrNul(spec.Method) {
+			return fmt.Errorf("http url/method 含有非法换行或空字节")
+		}
+		for k, v := range spec.Headers {
+			if hasCRLFOrNul(k) || hasCRLFOrNul(v) {
+				return fmt.Errorf("http header %q 含有非法换行或空字节", k)
+			}
+		}
+		if !strings.Contains(spec.URL, "{") {
+			if err := sandbox.ValidateExternalURL(ctx, spec.URL, false, false, controlPorts...); err != nil {
+				return fmt.Errorf("http url 安全校验失败: %w", err)
+			}
+		}
+		if strings.TrimSpace(spec.Proxy) != "" && !strings.Contains(spec.Proxy, "{") {
+			if err := validateProxyURL(ctx, spec.Proxy, controlPorts...); err != nil {
+				return fmt.Errorf("http proxy 安全校验失败: %w", err)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("kind 需为 command / script / http / shell")
+	}
+}
+
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
 // with the params JSON on stdin + scalar params mirrored to TOOL_<NAME> env, and
 // returns combined stdout+stderr (with a timeout/exit note). Standalone + testable.
 func execPython(ctx context.Context, interp, key, code string, params map[string]any, workDir string, sessionEnv []string, timeout time.Duration) (string, error) {
-	toolsDir := filepath.Join(workDir, ".tools")
-	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+	toolsDir, err := sandbox.ResolveConfinedPath(workDir, ".tools", false)
+	if err != nil {
+		return "", fmt.Errorf("invalid workDir for custom tool: %w", err)
+	}
+	if err := os.MkdirAll(toolsDir, 0o700); err != nil {
 		return "", err
 	}
-	f, err := os.CreateTemp(toolsDir, key+"-*.py")
+	f, err := os.CreateTemp(toolsDir, filepath.Base(key)+"-*.py")
 	if err != nil {
 		return "", err
 	}
@@ -399,8 +538,12 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	var envVars []string
 	envVars = append(envVars, sessionEnv...)
 	for k, v := range params { // 标量参数镜像成 TOOL_<NAME>
-		if sv, ok := scalarStr(v); ok {
-			envVars = append(envVars, "TOOL_"+strings.ToUpper(k)+"="+sv)
+		envName := "TOOL_" + strings.ToUpper(strings.ReplaceAll(k, "-", "_"))
+		if !reEnvVarName.MatchString(envName) {
+			continue
+		}
+		if sv, ok := scalarStr(v); ok && !strings.ContainsRune(sv, 0) {
+			envVars = append(envVars, envName+"="+sv)
 		}
 	}
 	pj, _ := json.Marshal(params)
@@ -435,26 +578,48 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if method == "" {
 		method = "GET"
 	}
-	rawURL := renderTemplate(spec.URL, params, identity)
-	if strings.TrimSpace(rawURL) == "" {
+	rawURL := strings.TrimSpace(renderTemplate(spec.URL, params, identity))
+	if rawURL == "" {
 		return actool.Errorf("http url 为空"), nil
+	}
+	if hasCRLFOrNul(rawURL) || hasCRLFOrNul(method) {
+		return actool.Errorf("http url 或 method 包含非法控制字符"), nil
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 30000))
+	defer cancel()
+	controlPorts := s.activeControlPorts()
+	if err := sandbox.ValidateExternalURL(runCtx, rawURL, false, false, controlPorts...); err != nil {
+		guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked custom http tool target url=%q err=%v", rawURL, err))
+		return actool.Errorf(fmt.Sprintf("http url 被安全策略拦截: %v", err)), nil
 	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
 		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
 	}
-	runCtx, cancel := context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 30000))
-	defer cancel()
 	req, err := http.NewRequestWithContext(runCtx, method, rawURL, bodyReader)
 	if err != nil {
 		return actool.Errorf(err.Error()), nil
 	}
 	for k, v := range spec.Headers {
-		req.Header.Set(k, renderTemplate(v, params, identity))
+		val := renderTemplate(v, params, identity)
+		if hasCRLFOrNul(k) || hasCRLFOrNul(val) {
+			return actool.Errorf(fmt.Sprintf("http header %q 包含非法换行或空字节", k)), nil
+		}
+		req.Header.Set(k, val)
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
-	if tr := s.httpProxyTransport(spec); tr != nil {
-		client.Transport = tr
+	tr, perr := s.httpProxyTransport(runCtx, spec, controlPorts...)
+	if perr != nil {
+		return actool.Errorf(fmt.Sprintf("proxy 配置错误: %v", perr)), nil
+	}
+	client := &http.Client{
+		Timeout:   timeoutOr(spec.TimeoutMs, 30000),
+		Transport: tr,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			return sandbox.ValidateExternalURL(r.Context(), r.URL.String(), false, false, controlPorts...)
+		},
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -467,12 +632,15 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	return actool.Text(actool.Capture(tc, string(b))), nil
 }
 
-// httpProxyTransport builds a Transport for the http tool's proxy config, or nil
-// (direct). use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
+// httpProxyTransport builds a Transport for the http tool's proxy config with
+// SSRF-protected dialing. use_recording_proxy routes through the recording proxy + trusts its CA.
+func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec, controlPorts ...int) (*http.Transport, error) {
+	tr := &http.Transport{
+		DialContext: sandbox.SSRFProtectedDialContext(false, controlPorts...),
+	}
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
-	if spec.UseRecordingProxy {
+	if spec.UseRecordingProxy && s.m != nil {
 		if addr := s.m.AuthenticatedProxyAddr(); addr != "" {
 			if strings.Contains(addr, "://") {
 				proxyStr = addr
@@ -483,13 +651,19 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 		}
 	}
 	if proxyStr == "" {
-		return nil
+		return tr, nil
+	}
+	if !spec.UseRecordingProxy {
+		if err := validateProxyURL(ctx, proxyStr, controlPorts...); err != nil {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked custom http tool proxy=%q err=%v", proxyStr, err))
+			return nil, err
+		}
 	}
 	pu, err := url.Parse(proxyStr)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(pu)}
+	tr.Proxy = http.ProxyURL(pu)
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
@@ -498,15 +672,86 @@ func (s *Server) httpProxyTransport(spec httpExec) *http.Transport {
 			}
 		}
 	}
-	return tr
+	return tr, nil
 }
 
 // ---------- helpers ----------
 
 func identity(s string) string { return s }
 
-// shellQuote single-quotes a value for safe shell interpolation.
-func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+// shellQuote single-quotes a value for safe POSIX shell interpolation and strips NUL bytes.
+func shellQuote(s string) string {
+	clean := strings.ReplaceAll(s, "\x00", "")
+	return "'" + strings.ReplaceAll(clean, "'", `'\''`) + "'"
+}
+
+func quoteForContext(val string, inSingle, inDouble, windows bool) string {
+	clean := strings.ReplaceAll(val, "\x00", "")
+	if windows {
+		if inSingle {
+			return strings.ReplaceAll(clean, "'", "''")
+		}
+		if inDouble {
+			return strings.ReplaceAll(clean, `"`, `\"`)
+		}
+		escaped := strings.ReplaceAll(clean, `"`, `\"`)
+		return `"` + escaped + `"`
+	}
+	if inSingle {
+		return strings.ReplaceAll(clean, "'", `'\''`)
+	}
+	if inDouble {
+		repl := strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`")
+		return repl.Replace(clean)
+	}
+	return shellQuote(clean)
+}
+
+// renderCommandTemplate substitutes {param} safely while honoring surrounding single or double
+// quotes in the command template and target shell quoting semantics.
+func renderCommandTemplate(tmpl string, params map[string]any, windows bool) string {
+	if len(params) == 0 {
+		return tmpl
+	}
+	var out strings.Builder
+	out.Grow(len(tmpl) + 32)
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(tmpl); {
+		ch := tmpl[i]
+		if ch == '\\' && !inSingle && i+1 < len(tmpl) {
+			out.WriteByte(ch)
+			out.WriteByte(tmpl[i+1])
+			i += 2
+			continue
+		}
+		if ch == '\'' && !inDouble {
+			inSingle = !inSingle
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '"' && !inSingle {
+			inDouble = !inDouble
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == '{' {
+			if closeIdx := strings.IndexByte(tmpl[i+1:], '}'); closeIdx > 0 {
+				key := tmpl[i+1 : i+1+closeIdx]
+				if val, exists := params[key]; exists {
+					out.WriteString(quoteForContext(valToStr(val), inSingle, inDouble, windows))
+					i += closeIdx + 2
+					continue
+				}
+			}
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String()
+}
 
 // renderTemplate replaces {name} placeholders with each param's rendered value.
 func renderTemplate(tmpl string, params map[string]any, quote func(string) string) string {

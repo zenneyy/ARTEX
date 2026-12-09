@@ -35,9 +35,10 @@ func TestTaskArchiveAPIQueueListAndLimits(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	dataDir := t.TempDir()
-	s := New(ctx, m, dataDir, dataDir, dataDir)
+	s := newTestServer(t, ctx, m, dataDir, dataDir, dataDir)
+	defer s.Shutdown()
 	s.archiveWG.Wait()
-	token, err := signJWT(s.jwtKey)
+	token, err := signTestJWT(s)
 	if err != nil {
 		t.Fatal(err)
 	}

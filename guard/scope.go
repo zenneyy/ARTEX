@@ -7,6 +7,7 @@ import (
 	"math/big"
 	"net"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -48,13 +49,21 @@ type ScopePolicy struct {
 }
 
 // DefaultBlockedCIDRs returns essential protective exclusions.
+// Evaluates ARTEX_ALLOW_CGNAT_SCOPE dynamically so Tailscale/CGNAT labs can opt into
+// 100.64.0.0/10 while unconditionally blocking Alibaba IMDS 100.100.100.200/32 and metadata.
 func DefaultBlockedCIDRs() []*net.IPNet {
 	cidrs := []string{
 		"169.254.169.254/32", // AWS/GCP/Azure Cloud Metadata Endpoint
 		"169.254.0.0/16",     // Link-Local IPv4
+		"100.100.100.200/32", // Alibaba Cloud Metadata (unconditionally blocked)
+		"fd00:ec2::254/128",  // AWS IPv6 IMDS
+		"0.0.0.0/8",          // Unspecified / local network
 		"fe80::/10",          // Link-Local IPv6
 		"224.0.0.0/4",        // Multicast
 		"ff00::/8",           // IPv6 Multicast
+	}
+	if strings.TrimSpace(os.Getenv("ARTEX_ALLOW_CGNAT_SCOPE")) != "1" {
+		cidrs = append(cidrs, "100.64.0.0/10") // CGNAT carrier space
 	}
 	var out []*net.IPNet
 	for _, c := range cidrs {
@@ -66,12 +75,18 @@ func DefaultBlockedCIDRs() []*net.IPNet {
 	return out
 }
 
+type dnsCacheEntry struct {
+	ips       []net.IPAddr
+	expiresAt time.Time
+}
+
 // ScopeEngine provides high-performance, deterministic RoE evaluation.
 type ScopeEngine struct {
-	mu          sync.RWMutex
-	policy      ScopePolicy
-	resolver    *net.Resolver
+	mu             sync.RWMutex
+	policy         ScopePolicy
+	resolver       *net.Resolver
 	resolveTimeout time.Duration
+	dnsCache       sync.Map // hostLower -> dnsCacheEntry (short 30s TTL)
 }
 
 // NewScopeEngine initializes an engine with given boundaries.
@@ -118,11 +133,11 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 	policy := e.policy
 	e.mu.RUnlock()
 
-	// 1. Port verification
-	if len(policy.AllowedPorts) > 0 && dest.Port > 0 {
+	// 1. Port verification (if AllowedPorts is configured and a port or explicit :0 was supplied)
+	if len(policy.AllowedPorts) > 0 && (dest.Port > 0 || strings.HasSuffix(dest.Original, ":0")) {
 		portAllowed := false
 		for _, p := range policy.AllowedPorts {
-			if p == dest.Port {
+			if p == dest.Port && dest.Port > 0 {
 				portAllowed = true
 				break
 			}
@@ -144,6 +159,9 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 			return fmt.Errorf("%w: target %s matches excluded pattern", ErrOutOfScope, dest.Original)
 		}
 	}
+	if strings.EqualFold(hostLower, "metadata.google.internal") || strings.EqualFold(hostLower, "metadata") {
+		return fmt.Errorf("%w: cloud metadata host %s is blocked", ErrBlockedCIDR, dest.Host)
+	}
 
 	// 2. Direct IP verification
 	if dest.IsIP {
@@ -164,14 +182,29 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 		return fmt.Errorf("%w: domain %s not allowed", ErrOutOfScope, dest.Host)
 	}
 
-	// 4. DNS Resolution & Rebinding Check
-	resolveCtx, cancel := context.WithTimeout(ctx, e.resolveTimeout)
-	defer cancel()
-
-	ips, err := e.resolver.LookupIPAddr(resolveCtx, dest.Host)
+	// 4. DNS Resolution & Rebinding Check (bypass cache when StrictDNS is enabled to block rebinding TOCTOU)
+	var ips []net.IPAddr
+	var err error
+	now := time.Now()
+	if !policy.StrictDNS {
+		if cached, ok := e.dnsCache.Load(hostLower); ok {
+			entry := cached.(dnsCacheEntry)
+			if now.Before(entry.expiresAt) {
+				ips = entry.ips
+			}
+		}
+	}
+	if ips == nil {
+		resolveCtx, cancel := context.WithTimeout(ctx, e.resolveTimeout)
+		defer cancel()
+		ips, err = e.resolver.LookupIPAddr(resolveCtx, dest.Host)
+		if err == nil && len(ips) > 0 && !policy.StrictDNS {
+			e.dnsCache.Store(hostLower, dnsCacheEntry{ips: ips, expiresAt: now.Add(30 * time.Second)})
+		}
+	}
 	if err != nil || len(ips) == 0 {
 		if domainAllowed && !policy.StrictDNS {
-			// Domain is whitelisted, resolution failed (e.g. offline/internal test)
+			// Domain is whitelisted (not open-ended), resolution failed (e.g. offline/internal test)
 			return nil
 		}
 		return fmt.Errorf("%w: %s (%v)", ErrDNSResolutionFailed, dest.Host, err)
@@ -261,6 +294,10 @@ func matchDomainRule(host, rule string) bool {
 		return true
 	}
 
+	if rule == "*" && host != "" {
+		return true
+	}
+
 	if strings.HasPrefix(rule, "*.") {
 		baseDomain := rule[2:]
 		if host == baseDomain {
@@ -326,11 +363,14 @@ func ParseTarget(raw string) (TargetDestination, error) {
 		}
 	}
 
-	// Normalize host (remove brackets from IPv6, lower case)
+	// Normalize host (remove brackets and IPv6 zone IDs)
 	host = strings.TrimPrefix(host, "[")
 	host = strings.TrimSuffix(host, "]")
+	if zIdx := strings.Index(host, "%"); zIdx > 0 && strings.Contains(host, ":") {
+		host = host[:zIdx]
+	}
 
-	// Try normalized IP decoding (handles hex, octal, decimal representations)
+	// Try normalized IP decoding (handles hex, octal, decimal, shorthand, and zoned IPv6 representations)
 	if ip := NormalizeIP(host); ip != nil {
 		return TargetDestination{
 			Original: original,
@@ -350,11 +390,16 @@ func ParseTarget(raw string) (TargetDestination, error) {
 	}, nil
 }
 
-// NormalizeIP parses standard and obfuscated IP representations (hex, octal, dword).
+// NormalizeIP parses standard and obfuscated IP representations (hex, octal, dword, 2/3-part shorthand, zoned IPv6).
 func NormalizeIP(raw string) net.IP {
 	raw = strings.TrimSpace(raw)
+	raw = strings.TrimPrefix(raw, "[")
+	raw = strings.TrimSuffix(raw, "]")
 	if raw == "" {
 		return nil
+	}
+	if zIdx := strings.Index(raw, "%"); zIdx > 0 && strings.Contains(raw, ":") {
+		raw = raw[:zIdx]
 	}
 
 	// Standard parse
@@ -363,6 +408,26 @@ func NormalizeIP(raw string) net.IP {
 			return v4
 		}
 		return ip
+	}
+
+	parseOctetVal := func(part string, maxVal uint64) (uint64, bool) {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return 0, false
+		}
+		var val uint64
+		var err error
+		if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+			val, err = strconv.ParseUint(p[2:], 16, 32)
+		} else if strings.HasPrefix(p, "0") && len(p) > 1 {
+			val, err = strconv.ParseUint(p[1:], 8, 32)
+		} else {
+			val, err = strconv.ParseUint(p, 10, 32)
+		}
+		if err != nil || val > maxVal {
+			return 0, false
+		}
+		return val, true
 	}
 
 	// Check for single 32-bit integer / DWORD (e.g. 2130706433 or 0x7f000001)
@@ -383,27 +448,32 @@ func NormalizeIP(raw string) net.IP {
 		}
 	}
 
-	// Check for dotted format with hex/octal parts (e.g. 0x7f.0.0.1 or 0177.0.0.1)
+	// Check for 2/3/4-part dotted IPv4 (inet_aton rules: a.b, a.b.c, a.b.c.d with dec/hex/octal)
 	parts := strings.Split(raw, ".")
-	if len(parts) == 4 {
+	switch len(parts) {
+	case 4:
 		var bytes [4]byte
 		for i, part := range parts {
-			part = strings.TrimSpace(part)
-			var val uint64
-			var err error
-			if strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X") {
-				val, err = strconv.ParseUint(part[2:], 16, 8)
-			} else if strings.HasPrefix(part, "0") && len(part) > 1 {
-				val, err = strconv.ParseUint(part[1:], 8, 8)
-			} else {
-				val, err = strconv.ParseUint(part, 10, 8)
-			}
-			if err != nil || val > 255 {
+			val, ok := parseOctetVal(part, 255)
+			if !ok {
 				return nil
 			}
 			bytes[i] = byte(val)
 		}
 		return net.IPv4(bytes[0], bytes[1], bytes[2], bytes[3])
+	case 3:
+		a, okA := parseOctetVal(parts[0], 255)
+		b, okB := parseOctetVal(parts[1], 255)
+		c, okC := parseOctetVal(parts[2], 0xFFFF)
+		if okA && okB && okC {
+			return net.IPv4(byte(a), byte(b), byte(c>>8), byte(c))
+		}
+	case 2:
+		a, okA := parseOctetVal(parts[0], 255)
+		b, okB := parseOctetVal(parts[1], 0xFFFFFF)
+		if okA && okB {
+			return net.IPv4(byte(a), byte(b>>16), byte(b>>8), byte(b))
+		}
 	}
 
 	return nil

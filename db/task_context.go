@@ -2,13 +2,24 @@ package db
 
 import (
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
-const IntentBlockedLLMQuota = "llm_quota_exhausted"
+const (
+	IntentBlockedLLMQuota      = "llm_quota_exhausted"
+	IntentBlockedLLMExhausted  = "llm_provider_exhausted"
+	IntentBlockedWAF           = "waf_block"
+	IntentBlockedRateLimited   = "rate_limited"
+	IntentBlockedAuthStale     = "auth_stale"
+	IntentBlockedToolDown      = "tool_unavailable"
+	IntentBlockedStalledRepeat = "stalled_repeat"
+	IntentBlockedEmptyTurn     = "empty_turn"
+)
 
 // TaskLLMProfile is one ordered entry in a task's explicit failover chain.
 type TaskLLMProfile struct {
@@ -566,6 +577,25 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, reason, id, s.expID)
 	return err
 }
 
+const (
+	IntentStopMaxTurns    = "max_turns"
+	IntentStopTimeout     = "timeout"
+	IntentStopError       = "error"
+	IntentStopTaskTimeout = "task_timeout"
+	IntentStopTaskDone    = "task_done"
+	IntentStopKilled      = "killed"
+	IntentStopShutdown    = "server_shutdown"
+	IntentStopIdleStop    = "idle_stop"
+)
+
+// SetIntentStopReason records WHY an intent stopped without forcing state to 'blocked'.
+func (s *ExplorationStore) SetIntentStopReason(id int64, reason string) error {
+	_, err := s.db.Exec(`UPDATE exploration_nodes
+SET blocked_reason=NULLIF($1,'')
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, reason, id, s.expID)
+	return err
+}
+
 func (s *ExplorationStore) ReopenIntentsByBlockedReason(reason string) (int64, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state='open', blocked_reason=NULL, completed_at=NULL
@@ -575,4 +605,75 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason
 	}
 	n, _ := res.RowsAffected()
 	return n, nil
+}
+
+// ReopenBlockedIntentByID atomically returns a specific blocked intent back to open state
+// while incrementing payload.recover_count durably in PostgreSQL across server restarts.
+func (s *ExplorationStore) ReopenBlockedIntentByID(id int64) (bool, error) {
+	if s == nil || s.db == nil || id <= 0 {
+		return false, nil
+	}
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='open',
+    blocked_reason=NULL,
+    completed_at=NULL,
+    payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{recover_count}', to_jsonb(COALESCE((payload->>'recover_count')::int, 0) + 1), true)
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='blocked'`, id, s.expID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// AppendIntentSteer durably appends a pending steering directive onto exploration_nodes.payload.pending_steers.
+func (s *ExplorationStore) AppendIntentSteer(id int64, msg string) error {
+	msg = strings.TrimSpace(msg)
+	if s == nil || s.db == nil || id <= 0 || msg == "" {
+		return nil
+	}
+	b, err := json.Marshal([]string{msg})
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE exploration_nodes
+SET payload = jsonb_set(
+    COALESCE(payload, '{}'::jsonb),
+    '{pending_steers}',
+    COALESCE(payload->'pending_steers', '[]'::jsonb) || $1::jsonb,
+    true
+)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, string(b), id, s.expID)
+	return err
+}
+
+// ConsumeIntentSteers reads and clears payload.pending_steers from exploration_nodes atomically.
+func (s *ExplorationStore) ConsumeIntentSteers(id int64) ([]string, error) {
+	if s == nil || s.db == nil || id <= 0 {
+		return nil, nil
+	}
+	var raw []byte
+	err := s.db.QueryRow(`WITH prev AS (
+    SELECT id, COALESCE(payload->'pending_steers', '[]'::jsonb) AS steers
+    FROM exploration_nodes
+    WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND payload ? 'pending_steers'
+),
+upd AS (
+    UPDATE exploration_nodes
+    SET payload = COALESCE(payload, '{}'::jsonb) - 'pending_steers'
+    FROM prev
+    WHERE exploration_nodes.id = prev.id
+)
+SELECT steers FROM prev`, id, s.expID).Scan(&raw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var steers []string
+	if err := json.Unmarshal(raw, &steers); err != nil {
+		return nil, err
+	}
+	return steers, nil
 }

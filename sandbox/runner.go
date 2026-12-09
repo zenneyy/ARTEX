@@ -73,12 +73,22 @@ type RunnerTelemetry struct {
 	Error          string   `json:"error,omitempty"`
 }
 
+// StreamHandle represents a bidirectional live stdin/stdout stream to a runner-managed child process.
+type StreamHandle interface {
+	ID() string
+	PID() int
+	StdinWrite(data []byte) error
+	StdoutReader() io.ReadCloser
+	Close() error
+}
+
 // Runner executes untrusted target builds, fuzzers, shells, and scripts behind a unified boundary.
 type Runner interface {
 	Exec(ctx context.Context, req ExecRequest) (*ExecResult, error)
 	StartBackground(ctx context.Context, jobID string, req ExecRequest) (*BackgroundJobStatus, error)
 	StatusBackground(ctx context.Context, jobID string, tailBytes int) (*BackgroundJobStatus, error)
 	StopBackground(ctx context.Context, jobID string) error
+	StartStream(ctx context.Context, req ExecRequest) (StreamHandle, error)
 	Telemetry(ctx context.Context) (*RunnerTelemetry, error)
 	IsRemote() bool
 }
@@ -100,7 +110,8 @@ func InitRunnerFromEnv() Runner {
 	if addr != "" {
 		r = NewRemoteRunner(addr, token)
 	} else {
-		r = NewLocalRunner("")
+		cwd, _ := os.Getwd()
+		r = NewLocalRunner(cwd, os.TempDir())
 	}
 	SetActiveRunner(r)
 	return r
@@ -121,7 +132,8 @@ func ActiveRunner() Runner {
 	if r != nil {
 		return r
 	}
-	r = NewLocalRunner("")
+	cwd, _ := os.Getwd()
+	r = NewLocalRunner(cwd, os.TempDir())
 	SetActiveRunner(r)
 	return r
 }
@@ -132,9 +144,54 @@ type localBGJob struct {
 	command   string
 	logFile   string
 	cmd       *exec.Cmd
+	cleanup   func()
 	startedAt int64
 	done      bool
 	exitCode  int
+}
+
+type localStreamJob struct {
+	id      string
+	pid     int
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdout  io.ReadCloser
+	stderr  io.ReadCloser
+	cleanup func()
+	cancel  context.CancelFunc
+	once    sync.Once
+}
+
+func (s *localStreamJob) ID() string { return s.id }
+func (s *localStreamJob) PID() int   { return s.pid }
+func (s *localStreamJob) StdinWrite(data []byte) error {
+	_, err := s.stdin.Write(data)
+	return err
+}
+func (s *localStreamJob) StdoutReader() io.ReadCloser { return s.stdout }
+func (s *localStreamJob) Close() error {
+	var err error
+	s.once.Do(func() {
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
+		if s.cancel != nil {
+			s.cancel()
+		}
+		if s.cleanup != nil {
+			s.cleanup()
+		}
+		if s.cmd != nil && s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
+		}
+		if s.stderr != nil {
+			_ = s.stderr.Close()
+		}
+		if s.stdout != nil {
+			err = s.stdout.Close()
+		}
+	})
+	return err
 }
 
 // LocalRunner executes commands in-host with strict ScrubEnvironment, Git hardening,
@@ -143,6 +200,8 @@ type LocalRunner struct {
 	allowedRoots []string
 	bgMu         sync.Mutex
 	bgJobs       map[string]*localBGJob
+	streamMu     sync.Mutex
+	streams      map[string]*localStreamJob
 }
 
 // NewLocalRunner creates a LocalRunner restricted to allowedRoots (when non-empty).
@@ -156,6 +215,7 @@ func NewLocalRunner(allowedRoots ...string) *LocalRunner {
 	return &LocalRunner{
 		allowedRoots: roots,
 		bgJobs:       make(map[string]*localBGJob),
+		streams:      make(map[string]*localStreamJob),
 	}
 }
 
@@ -203,10 +263,10 @@ func (l *LocalRunner) validateWorkingDir(dir string) (string, error) {
 		if len(l.allowedRoots) > 0 {
 			return l.allowedRoots[0], nil
 		}
-		return "", nil
+		return os.TempDir(), nil
 	}
 	if len(l.allowedRoots) == 0 {
-		return dir, nil
+		return filepath.Clean(dir), nil
 	}
 	for _, root := range l.allowedRoots {
 		if resolved, err := ResolveConfinedPath(root, dir, false); err == nil {
@@ -214,6 +274,87 @@ func (l *LocalRunner) validateWorkingDir(dir string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("working directory %q outside runner allowed roots", dir)
+}
+
+func (l *LocalRunner) StartStream(ctx context.Context, req ExecRequest) (StreamHandle, error) {
+	dir, err := l.validateWorkingDir(req.WorkingDir)
+	if err != nil {
+		return nil, err
+	}
+	sctx, cancel := context.WithCancel(ctx)
+	cmd, _, err := buildExecCmd(sctx, req, dir)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		cancel()
+		return nil, err
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		cancel()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		cancel()
+		return nil, err
+	}
+	cleanupJob := attachProcessGroup(cmd)
+	go func() {
+		_, _ = io.Copy(io.Discard, stderr)
+	}()
+	var rb [6]byte
+	_, _ = rand.Read(rb[:])
+	sid := fmt.Sprintf("strm_%d_%s", time.Now().Unix(), hex.EncodeToString(rb[:]))
+	pid := 0
+	if cmd.Process != nil {
+		pid = cmd.Process.Pid
+	}
+	st := &localStreamJob{
+		id:      sid,
+		pid:     pid,
+		cmd:     cmd,
+		stdin:   stdin,
+		stdout:  stdout,
+		stderr:  stderr,
+		cleanup: cleanupJob,
+		cancel:  cancel,
+	}
+	l.streamMu.Lock()
+	if l.streams == nil {
+		l.streams = make(map[string]*localStreamJob)
+	}
+	l.streams[sid] = st
+	l.streamMu.Unlock()
+
+	go func() {
+		_ = cmd.Wait()
+		cleanupJob()
+		l.streamMu.Lock()
+		delete(l.streams, sid)
+		l.streamMu.Unlock()
+	}()
+	return st, nil
+}
+
+func (l *LocalRunner) getStream(id string) (*localStreamJob, bool) {
+	l.streamMu.Lock()
+	defer l.streamMu.Unlock()
+	st, ok := l.streams[id]
+	return st, ok
 }
 
 func buildExecCmd(ctx context.Context, req ExecRequest, dir string) (*exec.Cmd, string, error) {
@@ -244,6 +385,8 @@ func buildExecCmd(ctx context.Context, req ExecRequest, dir string) (*exec.Cmd, 
 		prog, progArgs, _ = WrapCommandWithBwrap(dir, prog, progArgs)
 	}
 	cmd := exec.CommandContext(ctx, prog, progArgs...)
+	configureProcessGroup(cmd)
+	cmd.WaitDelay = 500 * time.Millisecond
 	if dir != "" {
 		cmd.Dir = dir
 	}
@@ -276,7 +419,14 @@ func (l *LocalRunner) Exec(ctx context.Context, req ExecRequest) (*ExecResult, e
 	cmd.Stderr = &outBuf
 
 	start := time.Now()
-	runErr := cmd.Run()
+	var runErr error
+	if err := cmd.Start(); err != nil {
+		runErr = err
+	} else {
+		cleanupJob := attachProcessGroup(cmd)
+		runErr = cmd.Wait()
+		cleanupJob()
+	}
 	dur := time.Since(start)
 	timedOut := cctx.Err() == context.DeadlineExceeded
 
@@ -337,12 +487,14 @@ func (l *LocalRunner) StartBackground(_ context.Context, jobID string, req ExecR
 		_ = f.Close()
 		return nil, fmt.Errorf("start background process: %w", err)
 	}
+	cleanupJob := attachProcessGroup(cmd)
 
 	job := &localBGJob{
 		id:        jobID,
 		command:   label,
 		logFile:   logFile,
 		cmd:       cmd,
+		cleanup:   cleanupJob,
 		startedAt: time.Now().Unix(),
 	}
 	l.bgMu.Lock()
@@ -351,6 +503,7 @@ func (l *LocalRunner) StartBackground(_ context.Context, jobID string, req ExecR
 
 	go func() {
 		werr := cmd.Wait()
+		cleanupJob()
 		_ = f.Close()
 		job.mu.Lock()
 		job.done = true
@@ -419,12 +572,21 @@ func (l *LocalRunner) StopBackground(_ context.Context, jobID string) error {
 	job.mu.Lock()
 	defer job.mu.Unlock()
 	if !job.done && job.cmd != nil && job.cmd.Process != nil {
+		if job.cleanup != nil {
+			job.cleanup()
+		}
 		return job.cmd.Process.Kill()
 	}
 	return nil
 }
 
 func readTailFile(path string, maxBytes int) (string, error) {
+	if maxBytes <= 0 {
+		maxBytes = 16384
+	}
+	if maxBytes > 1<<20 {
+		maxBytes = 1 << 20
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -438,7 +600,7 @@ func readTailFile(path string, maxBytes int) (string, error) {
 	if size > int64(maxBytes) {
 		_, _ = f.Seek(size-int64(maxBytes), io.SeekStart)
 	}
-	b, err := io.ReadAll(f)
+	b, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)))
 	if err != nil {
 		return "", err
 	}

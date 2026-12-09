@@ -85,6 +85,85 @@ public class ArtexSecurityHooks {{
     public static void hookURLOpenConnection(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
         throw new FuzzerSecurityIssueCritical("VULNERABILITY: Server-Side Request Forgery (SSRF) connection triggered via URL.openConnection()");
     }}
+
+    // 7. JDBC SQL Injection (CWE-89)
+    @MethodHook(type = HookType.BEFORE, targetClassName = "java.sql.Statement", targetMethodName = "execute")
+    public static void hookJdbcStatementExecute(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        if (args != null && args.length > 0 && args[0] instanceof String) {{
+            String sql = ((String) args[0]).toLowerCase();
+            if (sql.contains("'") || sql.contains("--") || sql.contains("union ") || sql.contains("sleep(")) {{
+                throw new FuzzerSecurityIssueCritical("VULNERABILITY: SQL Injection candidate reached Statement.execute(): " + args[0]);
+            }}
+        }}
+    }}
+
+    @MethodHook(type = HookType.BEFORE, targetClassName = "java.sql.Statement", targetMethodName = "executeQuery")
+    public static void hookJdbcStatementExecuteQuery(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        hookJdbcStatementExecute(method, thisObject, args, hookId);
+    }}
+
+    // 8. XXE / Unsafe XML Parser Configuration (CWE-611)
+    @MethodHook(type = HookType.BEFORE, targetClassName = "javax.xml.parsers.DocumentBuilder", targetMethodName = "parse")
+    public static void hookDocumentBuilderParse(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        throw new FuzzerSecurityIssueCritical("VULNERABILITY: XML External Entity (XXE) sink reached via DocumentBuilder.parse()");
+    }}
+
+    // 9. ReDoS / Catastrophic Backtracking Pattern Sink (CWE-1333)
+    @MethodHook(type = HookType.BEFORE, targetClassName = "java.util.regex.Pattern", targetMethodName = "matcher")
+    public static void hookPatternMatcher(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        if (thisObject != null && args != null && args.length > 0 && args[0] != null) {{
+            String pat = thisObject.toString();
+            int inLen = args[0].toString().length();
+            if (inLen > 4096 && (pat.contains("+)+") || pat.contains("*)+") || pat.contains("(.*)*"))) {{
+                throw new FuzzerSecurityIssueCritical("VULNERABILITY: ReDoS catastrophic backtracking candidate on Pattern.matcher()");
+            }}
+        }}
+    }}
+
+    // 10. Arbitrary Reflective Class Loading (CWE-470)
+    @MethodHook(type = HookType.BEFORE, targetClassName = "java.lang.Class", targetMethodName = "forName")
+    public static void hookClassForName(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        if (args != null && args.length > 0 && args[0] instanceof String) {{
+            String cls = ((String) args[0]);
+            if (cls.startsWith("javax.script.") || cls.startsWith("com.sun.rowset.") || cls.startsWith("java.lang.Process")) {{
+                throw new FuzzerSecurityIssueCritical("VULNERABILITY: Dangerous Class.forName() gadget reflection: " + cls);
+            }}
+        }}
+    }}
+
+    // 11. Polymorphic JSON Deserialization (Fastjson / Jackson DefaultTyping)
+    @MethodHook(type = HookType.BEFORE, targetClassName = "com.alibaba.fastjson.JSON", targetMethodName = "parseObject")
+    public static void hookFastjsonParseObject(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        if (args != null && args.length > 0 && args[0] != null && args[0].toString().contains("@type")) {{
+            throw new FuzzerSecurityIssueCritical("VULNERABILITY: Fastjson polymorphic @type deserialization detected");
+        }}
+    }}
+
+    @MethodHook(type = HookType.BEFORE, targetClassName = "com.fasterxml.jackson.databind.ObjectMapper", targetMethodName = "enableDefaultTyping")
+    public static void hookJacksonDefaultTyping(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        throw new FuzzerSecurityIssueCritical("VULNERABILITY: Jackson unsafe enableDefaultTyping() polymorphic deserialization");
+    }}
+
+    // 12. Java SSTI Template Sink (FreeMarker / Velocity / SnakeYAML / ScriptEngine)
+    @MethodHook(type = HookType.BEFORE, targetClassName = "freemarker.template.Template", targetMethodName = "process")
+    public static void hookFreeMarkerProcess(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        throw new FuzzerSecurityIssueCritical("VULNERABILITY: FreeMarker SSTI template processing sink reached");
+    }}
+
+    @MethodHook(type = HookType.BEFORE, targetClassName = "org.yaml.snakeyaml.Yaml", targetMethodName = "load")
+    public static void hookSnakeYamlLoad(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        throw new FuzzerSecurityIssueCritical("VULNERABILITY: Unsafe SnakeYAML deserialization via Yaml.load()");
+    }}
+
+    @MethodHook(type = HookType.BEFORE, targetClassName = "javax.naming.InitialContext", targetMethodName = "doLookup")
+    public static void hookInitialContextDoLookup(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        hookJNDILookup(method, thisObject, args, hookId);
+    }}
+
+    @MethodHook(type = HookType.BEFORE, targetClassName = "java.sql.Statement", targetMethodName = "executeUpdate")
+    public static void hookJdbcStatementExecuteUpdate(MethodHandle method, Object thisObject, Object[] args, int hookId) {{
+        hookJdbcStatementExecute(method, thisObject, args, hookId);
+    }}
 }}
 """
 
@@ -112,7 +191,13 @@ class JavaVulnSanitizers:
             {"vuln_class": "EXPRESSION_LANGUAGE_INJECTION", "cwe": "CWE-917", "target": "SpEL/OGNL parseExpression", "severity": "HIGH"},
             {"vuln_class": "COMMAND_EXECUTION", "cwe": "CWE-78", "target": "Runtime.exec / ProcessBuilder", "severity": "CRITICAL"},
             {"vuln_class": "PATH_TRAVERSAL", "cwe": "CWE-22", "target": "FileInputStream.<init>", "severity": "HIGH"},
-            {"vuln_class": "SSRF", "cwe": "CWE-918", "target": "URL.openConnection", "severity": "HIGH"}
+            {"vuln_class": "SSRF", "cwe": "CWE-918", "target": "URL.openConnection", "severity": "HIGH"},
+            {"vuln_class": "SQL_INJECTION", "cwe": "CWE-89", "target": "Statement.execute/executeQuery", "severity": "CRITICAL"},
+            {"vuln_class": "XXE", "cwe": "CWE-611", "target": "DocumentBuilder.parse", "severity": "CRITICAL"},
+            {"vuln_class": "REDOS", "cwe": "CWE-1333", "target": "Pattern.matcher", "severity": "MEDIUM"},
+            {"vuln_class": "REFLECTION_INJECTION", "cwe": "CWE-470", "target": "Class.forName", "severity": "HIGH"},
+            {"vuln_class": "POLYMORPHIC_DESERIALIZATION", "cwe": "CWE-502", "target": "Fastjson.parseObject / Jackson.enableDefaultTyping", "severity": "CRITICAL"},
+            {"vuln_class": "SSTI", "cwe": "CWE-94", "target": "FreeMarker Template.process", "severity": "CRITICAL"},
         ]
 
         return {

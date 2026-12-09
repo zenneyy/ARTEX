@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
@@ -35,6 +36,9 @@ type DifferentialReport struct {
 
 // RunDifferentialFuzz executes the Python cross-binary differential patch fuzzer.
 func RunDifferentialFuzz(ctx context.Context, req DifferentialFuzzRequest) (*DifferentialReport, error) {
+	if strings.TrimSpace(req.UnpatchedBinary) == "" || strings.TrimSpace(req.PatchedBinary) == "" {
+		return nil, fmt.Errorf("unpatched_binary and patched_binary are required")
+	}
 	scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "differential_fuzzer.py")
 
 	args := []string{
@@ -52,7 +56,7 @@ func RunDifferentialFuzz(ctx context.Context, req DifferentialFuzzRequest) (*Dif
 	if req.MaxInputs > 0 {
 		args = append(args, "--max-inputs", strconv.Itoa(req.MaxInputs))
 	} else {
-		args = append(args, "--max-inputs", "50")
+		args = append(args, "--max-inputs", "500")
 	}
 	if req.TimeoutSec > 0 {
 		args = append(args, "--timeout", fmt.Sprintf("%.2f", req.TimeoutSec))

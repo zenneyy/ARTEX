@@ -7,34 +7,109 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
-	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// resolveSkillScript locates a script path either from current directory, parent directory, or /app container path.
-func resolveSkillScript(parts ...string) string {
-	p := filepath.Join(parts...)
-	if _, err := os.Stat(p); err == nil {
-		return p
+// extractEndpointURLsFromFile parses URL targets from crawl_manifest.json or endpoint list files before auth matrix execution.
+func extractEndpointURLsFromFile(path string) ([]string, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, fmt.Errorf("endpoints_json path is required")
 	}
-	parentP := filepath.Join(append([]string{".."}, parts...)...)
-	if _, err := os.Stat(parentP); err == nil {
-		return parentP
+	raw, err := os.ReadFile(trimmed)
+	if err != nil {
+		return nil, err
 	}
-	appP := filepath.Join(append([]string{"/app"}, parts...)...)
-	if _, err := os.Stat(appP); err == nil {
-		return appP
+	var doc any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("invalid JSON in %s: %w", trimmed, err)
 	}
-	if envPath := os.Getenv("ARTEX_SKILLS_PATH"); envPath != "" {
-		if len(parts) > 1 && parts[0] == "skills" {
-			customP := filepath.Join(append([]string{envPath}, parts[1:]...)...)
-			if _, err := os.Stat(customP); err == nil {
-				return customP
+	seen := make(map[string]struct{})
+	var urls []string
+	addURL := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			return
+		}
+		if _, ok := seen[u]; !ok {
+			seen[u] = struct{}{}
+			urls = append(urls, u)
+		}
+	}
+	collectList := func(items []any) {
+		for _, item := range items {
+			switch typed := item.(type) {
+			case string:
+				addURL(typed)
+			case map[string]any:
+				if u, ok := typed["url"].(string); ok {
+					addURL(u)
+				}
 			}
 		}
 	}
-	return p
+	switch v := doc.(type) {
+	case []any:
+		collectList(v)
+	case map[string]any:
+		if target, ok := v["target"].(string); ok {
+			addURL(target)
+		}
+		for _, key := range []string{"endpoints", "discovered_endpoints", "api_endpoints", "urls"} {
+			if list, ok := v[key].([]any); ok {
+				collectList(list)
+			}
+		}
+	}
+	if len(urls) == 0 {
+		return nil, fmt.Errorf("no testable endpoint URLs found in %s", trimmed)
+	}
+	return urls, nil
+}
+
+// resolveSkillScript locates an absolute script path either from current directory,
+// parent directory, ARTEX_SKILLS_PATH, or /app container path so WorkingDir changes never break relative lookups.
+func resolveSkillScript(parts ...string) string {
+	candidates := []string{
+		filepath.Join(parts...),
+		filepath.Join(append([]string{".."}, parts...)...),
+		filepath.Join(append([]string{"/app"}, parts...)...),
+	}
+	if envPath := os.Getenv("ARTEX_SKILLS_PATH"); envPath != "" && len(parts) > 1 && parts[0] == "skills" {
+		candidates = append(candidates, filepath.Join(append([]string{envPath}, parts[1:]...)...))
+	}
+	for _, cand := range candidates {
+		if _, err := os.Stat(cand); err == nil {
+			if abs, aerr := filepath.Abs(cand); aerr == nil {
+				return abs
+			}
+			return cand
+		}
+	}
+	if abs, err := filepath.Abs(candidates[0]); err == nil {
+		return abs
+	}
+	return candidates[0]
+}
+
+// allowPrivateLab reports whether the active task's BountyScopeGovernor explicitly opted into private lab/localhost targets.
+func (t *ToolSet) allowPrivateLab() bool {
+	if tid := t.currentTaskID(); tid > 0 {
+		gov := getOrInitTaskBountyGovernor(tid)
+		return gov != nil && gov.Policy().AllowPrivateLab
+	}
+	return false
+}
+
+// strictDNSEnabled reports whether StrictDNS fail-closed resolution is active for the task.
+func (t *ToolSet) strictDNSEnabled() bool {
+	if tid := t.currentTaskID(); tid > 0 {
+		gov := getOrInitTaskBountyGovernor(tid)
+		return gov != nil && gov.StrictDNSEnabled()
+	}
+	return true
 }
 
 // webTestAuthMatrix executes the combinatorial multi-role authorization matrix engine.
@@ -79,19 +154,32 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-
-			if in.OutJSON == "" {
-				in.OutJSON = filepath.Join(".artex_build", "auth_matrix_report.json")
+			endpointURLs, err := extractEndpointURLsFromFile(in.EndpointsJSON)
+			if err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to inspect endpoints_json for scope authorization: %v", err)})
+			}
+			for _, eu := range endpointURLs {
+				rel, pErr := t.preflightProgramHTTP(ctx, "GET", eu)
+				if pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+				rel()
 			}
 
-			// If roles_config is raw JSON string, write to temporary file
+			if in.OutJSON == "" {
+				in.OutJSON = t.defaultWorkPath(".artex_build", "auth_matrix_report.json")
+			}
+
+			// If roles_config is raw JSON string, write to unique per-call temporary file
 			rolesPath := in.RolesConfig
 			if len(in.RolesConfig) > 0 && (in.RolesConfig[0] == '{' || in.RolesConfig[0] == '[') {
-				tmpRoles := filepath.Join(".artex_build", fmt.Sprintf("roles_%d.json", in.AssetID))
-				_ = os.MkdirAll(".artex_build", 0755)
-				if err := os.WriteFile(tmpRoles, []byte(in.RolesConfig), 0644); err == nil {
-					rolesPath = tmpRoles
-					defer os.Remove(tmpRoles)
+				if tf, terr := os.CreateTemp("", "artex_roles_*.json"); terr == nil {
+					_, werr := tf.WriteString(in.RolesConfig)
+					_ = tf.Close()
+					if werr == nil {
+						rolesPath = tf.Name()
+						defer os.Remove(rolesPath)
+					}
 				}
 			}
 
@@ -102,17 +190,26 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 				"--roles-config", rolesPath,
 				"--out-json", in.OutJSON,
 			}
-			if in.Proxy != "" {
-				args = append(args, "--proxy", in.Proxy)
+			proxy := in.Proxy
+			if proxy == "" {
+				proxy = resolveSessionProxyURL(nil)
+			}
+			if proxy != "" {
+				args = append(args, "--proxy", proxy)
+			}
+			if t.allowPrivateLab() {
+				args = append(args, "--allow-private-lab")
+			}
+			if t.strictDNSEnabled() {
+				args = append(args, "--strict-dns")
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":   fmt.Sprintf("auth matrix execution failed: %v", err),
 					"output":  string(out),
-					"command": cmd.String(),
+					"command": strings.Join(append([]string{resolvePythonBin()}, args...), " "),
 				})
 			}
 
@@ -150,40 +247,37 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 			}
 			_ = json.Unmarshal(reportBytes, &report)
 
-			// Dual-write confirmed vulnerabilities into PrimitiveGraph
-			pg := t.PrimitiveGraph()
+			// Dual-write confirmed vulnerabilities into PrimitiveGraph via t.persistPrimitive
 			var registeredPrimitives []Primitive
-			if pg != nil {
-				for _, f := range report.Findings {
-					pClass := ClassAuthBypass
-					prim := pg.Register(Primitive{
-						Class:      pClass,
-						Name:       fmt.Sprintf("%s: %s %s", f.Vulnerability, f.Method, f.Endpoint),
-						Confidence: "verified",
-						SourceNode: t.ownerNode,
-						AssetID:    in.AssetID,
-						Yields: []Capability{
-							{
-								Type:  "ACCESS",
-								Key:   "AUTHORIZATION_BYPASS",
-								Value: fmt.Sprintf("%s %s (Attacker: %s)", f.Method, f.ResolvedURL, f.AttackerRole),
-							},
+			for _, f := range report.Findings {
+				pClass := ClassAuthBypass
+				prim := t.persistPrimitive(in.AssetID, Primitive{
+					Class:      pClass,
+					Name:       fmt.Sprintf("%s: %s %s", f.Vulnerability, f.Method, f.Endpoint),
+					Confidence: "verified",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields: []Capability{
+						{
+							Type:  "ACCESS",
+							Key:   "AUTHORIZATION_BYPASS",
+							Value: fmt.Sprintf("%s %s (Attacker: %s)", f.Method, f.ResolvedURL, f.AttackerRole),
 						},
-						Context: map[string]any{
-							"vulnerability":     f.Vulnerability,
-							"severity":          f.Severity,
-							"endpoint":          f.Endpoint,
+					},
+					Context: map[string]any{
+						"vulnerability": f.Vulnerability,
+						"severity":      f.Severity,
+						"endpoint":      f.Endpoint,
 							"resolved_url":      f.ResolvedURL,
 							"method":            f.Method,
 							"owner_role":        f.OwnerRole,
 							"attacker_role":     f.AttackerRole,
 							"status_code":       f.StatusCode,
-							"description":       f.Description,
-							"curl_reproduction": f.CurlReproduction,
-						},
-					})
-					registeredPrimitives = append(registeredPrimitives, prim)
-				}
+						"description":       f.Description,
+						"curl_reproduction": f.CurlReproduction,
+					},
+				}, true)
+				registeredPrimitives = append(registeredPrimitives, prim)
 			}
 
 			return jsonResult(map[string]any{
@@ -232,7 +326,15 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				},
 				"out_json": map[string]any{
 					"type":        "string",
-					"description": "Output path for race_condition_report.json (defaults to .artex_build/race_condition_report.json).",
+					"description": "Output path for race_condition_report.json (defaults to task runDir .artex_build/race_condition_report.json).",
+				},
+				"verify_url": map[string]any{
+					"type":        "string",
+					"description": "Optional verification URL polled before and after the race burst to confirm state delta.",
+				},
+				"insecure": map[string]any{
+					"type":        "boolean",
+					"description": "Allow self-signed TLS certificates during race execution.",
 				},
 				"asset_id": map[string]any{
 					"type":        "integer",
@@ -250,14 +352,30 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				Concurrency     int            `json:"concurrency"`
 				ExpectedSuccess int            `json:"expected_success"`
 				OutJSON         string         `json:"out_json"`
+				VerifyURL       string         `json:"verify_url"`
+				Insecure        bool           `json:"insecure"`
 				AssetID         int64          `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-
+			if t.programProfile != nil && !t.programProfile.AllowRace {
+				return jsonResult(map[string]any{"error": "Program Profile 未开启 allow_race，拒绝执行并发竞态攻击"})
+			}
 			if in.Method == "" {
 				in.Method = "POST"
+			}
+			relSlot, pErr := t.preflightProgramHTTP(ctx, in.Method, in.URL)
+			if pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			defer relSlot()
+			if strings.TrimSpace(in.VerifyURL) != "" {
+				relV, vErr := t.preflightProgramHTTP(ctx, "GET", strings.TrimSpace(in.VerifyURL))
+				if vErr != nil {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("verify_url blocked: %v", vErr)})
+				}
+				relV()
 			}
 			if in.Concurrency <= 0 {
 				in.Concurrency = 10
@@ -266,7 +384,7 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				in.ExpectedSuccess = 1
 			}
 			if in.OutJSON == "" {
-				in.OutJSON = filepath.Join(".artex_build", "race_condition_report.json")
+				in.OutJSON = t.defaultWorkPath(".artex_build", "race_condition_report.json")
 			}
 
 			headersJSON, _ := json.Marshal(in.Headers)
@@ -282,14 +400,25 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				"--expected-success", strconv.Itoa(in.ExpectedSuccess),
 				"--out-json", in.OutJSON,
 			}
+			if strings.TrimSpace(in.VerifyURL) != "" {
+				args = append(args, "--verify-url", strings.TrimSpace(in.VerifyURL))
+			}
+			if in.Insecure {
+				args = append(args, "--insecure")
+			}
+			if t.allowPrivateLab() {
+				args = append(args, "--allow-private-lab")
+			}
+			if t.strictDNSEnabled() {
+				args = append(args, "--strict-dns")
+			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":   fmt.Sprintf("race engine execution failed: %v", err),
 					"output":  string(out),
-					"command": cmd.String(),
+					"command": strings.Join(append([]string{resolvePythonBin()}, args...), " "),
 				})
 			}
 
@@ -322,11 +451,10 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			}
 			_ = json.Unmarshal(reportBytes, &report)
 
-			// Dual-write confirmed race conditions into PrimitiveGraph
-			pg := t.PrimitiveGraph()
+			// Dual-write confirmed race conditions into PrimitiveGraph via t.persistPrimitive
 			var registeredPrimitives []Primitive
-			if pg != nil && report.Summary.IsVulnerable {
-				prim := pg.Register(Primitive{
+			if report.Summary.IsVulnerable {
+				prim := t.persistPrimitive(in.AssetID, Primitive{
 					Class:      ClassAuthBypass,
 					Name:       fmt.Sprintf("%s: %s %s", report.Summary.VulnerabilityType, in.Method, in.URL),
 					Confidence: "verified",
@@ -340,18 +468,18 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 						},
 					},
 					Context: map[string]any{
-						"vulnerability":       report.Summary.VulnerabilityType,
-						"severity":            report.Summary.Severity,
-						"description":         report.Summary.Description,
-						"url":                 in.URL,
-						"method":              in.Method,
-						"success_count":       report.Summary.SuccessCount,
-						"expected_success":    in.ExpectedSuccess,
-						"concurrency":         in.Concurrency,
-						"arrival_spread_ms":   report.Summary.ArrivalSpreadMS,
+						"vulnerability":     report.Summary.VulnerabilityType,
+						"severity":          report.Summary.Severity,
+						"description":       report.Summary.Description,
+						"url":               in.URL,
+						"method":            in.Method,
+						"success_count":     report.Summary.SuccessCount,
+						"expected_success":  in.ExpectedSuccess,
+						"concurrency":       in.Concurrency,
+						"arrival_spread_ms": report.Summary.ArrivalSpreadMS,
 						"status_distribution": report.Summary.StatusDistribution,
 					},
-				})
+				}, true)
 				registeredPrimitives = append(registeredPrimitives, prim)
 			}
 
@@ -413,14 +541,20 @@ func (t *ToolSet) webAuditEndpointAccess() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-
 			if in.Method == "" {
 				in.Method = "GET"
 			}
+			relSlot, pErr := t.preflightProgramHTTP(ctx, in.Method, in.URL)
+			if pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			defer relSlot()
 
-			// Construct temporary single-endpoint and roles files
-			tmpDir := filepath.Join(".artex_build", "tmp_audit")
-			_ = os.MkdirAll(tmpDir, 0755)
+			// Construct unique per-call temporary single-endpoint and roles files (concurrency-safe)
+			tmpDir, mkErr := os.MkdirTemp("", "artex_auth_audit_*")
+			if mkErr != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to create temp dir: %v", mkErr)})
+			}
 			defer os.RemoveAll(tmpDir)
 
 			epFile := filepath.Join(tmpDir, "ep.json")
@@ -443,12 +577,22 @@ func (t *ToolSet) webAuditEndpointAccess() actool.CoreTool {
 			_ = os.WriteFile(rolesFile, rolesBytes, 0644)
 
 			scriptPath := resolveSkillScript("skills", "web-hunter", "scripts", "auth_matrix.py")
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), scriptPath,
+			args := []string{
+				scriptPath,
 				"--endpoints-json", epFile,
 				"--roles-config", rolesFile,
 				"--out-json", reportFile,
-			)
-			out, err := cmd.CombinedOutput()
+			}
+			if proxy := resolveSessionProxyURL(nil); proxy != "" {
+				args = append(args, "--proxy", proxy)
+			}
+			if t.allowPrivateLab() {
+				args = append(args, "--allow-private-lab")
+			}
+			if t.strictDNSEnabled() {
+				args = append(args, "--strict-dns")
+			}
+			out, err := t.runTaskPythonTool(ctx, filepath.Dir(reportFile), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("audit execution failed: %v", err),

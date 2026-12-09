@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"net"
 	"net/url"
 	"strconv"
@@ -11,9 +12,12 @@ import (
 )
 
 var (
-	ssrfLinkLocalV4 = mustCIDR("169.254.0.0/16")
-	ssrfLinkLocalV6 = mustCIDR("fe80::/10")
-	ssrfCGNAT       = mustCIDR("100.64.0.0/10")
+	ssrfLinkLocalV4   = mustCIDR("169.254.0.0/16")
+	ssrfLinkLocalV6   = mustCIDR("fe80::/10")
+	ssrfCGNAT         = mustCIDR("100.64.0.0/10")
+	ssrfThisNetV4     = mustCIDR("0.0.0.0/8")
+	ssrfAWSIMDSv6     = net.ParseIP("fd00:ec2::254")
+	ssrfAlibabaIMDSv4 = net.ParseIP("100.100.100.200")
 )
 
 func mustCIDR(cidr string) *net.IPNet {
@@ -22,6 +26,83 @@ func mustCIDR(cidr string) *net.IPNet {
 		panic(err)
 	}
 	return n
+}
+
+func parseCanonicalSSRFIP(raw string) net.IP {
+	raw = strings.TrimSpace(strings.Trim(raw, "[]"))
+	if raw == "" {
+		return nil
+	}
+	if zIdx := strings.Index(raw, "%"); zIdx > 0 && strings.Contains(raw, ":") {
+		raw = raw[:zIdx]
+	}
+	if ip := net.ParseIP(raw); ip != nil {
+		if ip4 := ip.To4(); ip4 != nil {
+			return ip4
+		}
+		return ip
+	}
+	parseOctet := func(part string, maxVal uint64) (uint64, bool) {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return 0, false
+		}
+		var val uint64
+		var err error
+		if strings.HasPrefix(p, "0x") || strings.HasPrefix(p, "0X") {
+			val, err = strconv.ParseUint(p[2:], 16, 32)
+		} else if strings.HasPrefix(p, "0") && len(p) > 1 {
+			val, err = strconv.ParseUint(p[1:], 8, 32)
+		} else {
+			val, err = strconv.ParseUint(p, 10, 32)
+		}
+		if err != nil || val > maxVal {
+			return 0, false
+		}
+		return val, true
+	}
+	if !strings.Contains(raw, ".") && !strings.Contains(raw, ":") {
+		var n *big.Int
+		var ok bool
+		if strings.HasPrefix(raw, "0x") || strings.HasPrefix(raw, "0X") {
+			n, ok = new(big.Int).SetString(raw[2:], 16)
+		} else if strings.HasPrefix(raw, "0") && len(raw) > 1 {
+			n, ok = new(big.Int).SetString(raw[1:], 8)
+		} else {
+			n, ok = new(big.Int).SetString(raw, 10)
+		}
+		if ok && n.Sign() >= 0 && n.Cmp(big.NewInt(0xFFFFFFFF)) <= 0 {
+			val := uint32(n.Uint64())
+			return net.IPv4(byte(val>>24), byte(val>>16), byte(val>>8), byte(val))
+		}
+	}
+	parts := strings.Split(raw, ".")
+	switch len(parts) {
+	case 4:
+		var b [4]byte
+		for i, part := range parts {
+			val, ok := parseOctet(part, 255)
+			if !ok {
+				return nil
+			}
+			b[i] = byte(val)
+		}
+		return net.IPv4(b[0], b[1], b[2], b[3])
+	case 3:
+		a, okA := parseOctet(parts[0], 255)
+		b, okB := parseOctet(parts[1], 255)
+		c, okC := parseOctet(parts[2], 0xFFFF)
+		if okA && okB && okC {
+			return net.IPv4(byte(a), byte(b), byte(c>>8), byte(c))
+		}
+	case 2:
+		a, okA := parseOctet(parts[0], 255)
+		b, okB := parseOctet(parts[1], 0xFFFFFF)
+		if okA && okB {
+			return net.IPv4(byte(a), byte(b>>16), byte(b>>8), byte(b))
+		}
+	}
+	return nil
 }
 
 // CheckIPSSRF verifies an IP and optional port do not target metadata, link-local,
@@ -34,13 +115,15 @@ func CheckIPSSRF(ip net.IP, port int, blockPrivate bool, blockedPorts ...int) er
 	if ip4 := ip.To4(); ip4 != nil {
 		ip = ip4
 	}
-	if ip.IsUnspecified() {
+	if ip.IsUnspecified() || (ip.To4() != nil && ssrfThisNetV4.Contains(ip)) {
 		return fmt.Errorf("unspecified IP %s is blocked", ip.String())
 	}
 	if ip.IsMulticast() {
 		return fmt.Errorf("multicast IP %s is blocked", ip.String())
 	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ssrfLinkLocalV4.Contains(ip) || ssrfLinkLocalV6.Contains(ip) {
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ssrfLinkLocalV4.Contains(ip) || ssrfLinkLocalV6.Contains(ip) ||
+		ip.Equal(ssrfAWSIMDSv6) || ip.Equal(ssrfAlibabaIMDSv4) {
 		return fmt.Errorf("link-local / cloud metadata IP %s is blocked", ip.String())
 	}
 	if ip.IsLoopback() {
@@ -84,7 +167,7 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowAboutBlank, bl
 	}
 	port := defaultSchemePort(scheme, u.Port())
 
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := parseCanonicalSSRFIP(host); ip != nil {
 		return CheckIPSSRF(ip, port, blockPrivate, blockedPorts...)
 	}
 
@@ -125,7 +208,7 @@ func CheckHostPortSSRF(ctx context.Context, hostport string, defaultPort int, bl
 	if host == "" {
 		return fmt.Errorf("empty target host")
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := parseCanonicalSSRFIP(host); ip != nil {
 		return CheckIPSSRF(ip, port, blockPrivate, blockedPorts...)
 	}
 	if strings.EqualFold(host, "metadata.google.internal") || strings.EqualFold(host, "metadata") {

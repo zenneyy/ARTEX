@@ -247,3 +247,67 @@ sys.exit(0 if data == "VULNERABLE" else 1)
 		t.Fatalf("expected DualVerified against rebuilt sandbox artifact + headers, got %+v", receipt)
 	}
 }
+
+func TestRemediationEngine_LLMRepairFallbackHook(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "vuln.c")
+	origSrc := `int check(int a) {
+    return a + 10;
+}
+`
+	if err := os.WriteFile(srcFile, []byte(origSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	targetBin := filepath.Join(tmpDir, "target_bin")
+	if err := os.WriteFile(targetBin, []byte("OLD"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	povFile := filepath.Join(tmpDir, "pov.py")
+	povCode := `import os, sys
+vt = os.environ.get("ARTEX_VERIFY_TARGET", "")
+data = open(vt, "r").read() if vt and os.path.exists(vt) else ""
+sys.exit(1 if "SAFE" in data else 0)
+`
+	if err := os.WriteFile(povFile, []byte(povCode), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := sandbox.NewSandboxManager()
+	pyCmd := sandbox.ResolvePythonBin()
+	if b := mgr.DefaultBackend(); b == sandbox.BackendWSL || b == sandbox.BackendDocker {
+		pyCmd = "python3"
+	}
+	buildCmd := pyCmd + ` -c "src=open('vuln.c').read(); open('target_bin','w').write('SAFE' if 'a < 0' in src else 'OLD')"`
+
+	engine := NewRemediationEngine(mgr)
+	hookCalled := false
+	engine.SetLLMRepairHook(func(ctx context.Context, req LLMRepairRequest) (string, error) {
+		hookCalled = true
+		return `--- a/vuln.c
++++ b/vuln.c
+@@ -1,3 +1,4 @@
+ int check(int a) {
++    if (a < 0) return -1;
+     return a + 10;
+ }
+`, nil
+	})
+
+	receipt, err := engine.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:          srcFile,
+		TargetBinary:        targetBin,
+		PoVScript:           povFile,
+		VulnClass:           "integer-overflow",
+		FaultLine:           2,
+		BuildCommand:        buildCmd,
+		TestCommand:         pyCmd + " -c \"print('ok')\"",
+		MaxRepairIterations: 2,
+		OutDir:              tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDualCriteria error: %v", err)
+	}
+	if !hookCalled || !receipt.DualVerified || !receipt.PoVNeutralized || receipt.PatchedSourceHash == "" || receipt.PatchedSourceHash == receipt.OriginalSourceHash {
+		t.Fatalf("expected LLM repair fallback to produce updated hash + dual-verified patch, hookCalled=%v receipt=%+v", hookCalled, receipt)
+	}
+}

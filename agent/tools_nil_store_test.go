@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
 	"testing"
 
@@ -20,7 +21,9 @@ func TestDomainToolsSurviveNilStores(t *testing.T) {
 		`{"id":379,"asset_id":1,"goal_id":1,"evidence_id":1,"intent_id":1,"node_id":1,"work_id":1,` +
 			`"summary":"x","reason":"x","name":"x","severity":"low","vulnclass":"x","text":"x","q":"x"}`,
 	}
-	for _, tool := range NewToolSet(nil, "").AllDomainTools() {
+	ts := NewToolSet(nil, "")
+	ts.SetRunDir(t.TempDir())
+	for _, tool := range ts.AllDomainTools() {
 		for _, in := range inputs {
 			func() {
 				defer func() {
@@ -30,6 +33,9 @@ func TestDomainToolsSurviveNilStores(t *testing.T) {
 				}()
 				if _, err := tool.Call(context.Background(), json.RawMessage(in), nil); err != nil {
 					t.Fatalf("%s returned a transport error: %v", tool.Name(), err)
+				}
+				if _, stErr := os.Stat("fuzz_workspace"); stErr == nil {
+					t.Fatalf("%s polluted CWD with fuzz_workspace (input=%s)", tool.Name(), in)
 				}
 			}()
 		}

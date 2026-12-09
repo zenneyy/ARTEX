@@ -50,14 +50,17 @@ func (v *MemoryVFS) BaseDir() string {
 	return v.baseDir
 }
 
-// normalizePath converts any path (absolute or relative) into a clean, relative slash-separated path.
+// normalizePath converts any path (absolute or relative) into a clean, relative slash-separated path
+// strictly confined inside v.baseDir.
 func (v *MemoryVFS) normalizePath(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", fmt.Errorf("empty path")
+	}
 	cleanPath := filepath.Clean(path)
 	if filepath.IsAbs(cleanPath) {
 		rel, err := filepath.Rel(v.baseDir, cleanPath)
-		if err != nil || strings.HasPrefix(rel, "..") {
-			// Path is outside baseDir, normalize as flat relative path
-			rel = filepath.Base(cleanPath)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("path escapes base directory: %s", path)
 		}
 		cleanPath = rel
 	}
@@ -67,7 +70,7 @@ func (v *MemoryVFS) normalizePath(path string) (string, error) {
 	if cleanPath == "" || cleanPath == "." {
 		return ".", nil
 	}
-	if strings.HasPrefix(cleanPath, "../") {
+	if cleanPath == ".." || strings.HasPrefix(cleanPath, "../") {
 		return "", fmt.Errorf("path escapes base directory: %s", path)
 	}
 	return cleanPath, nil
@@ -75,7 +78,7 @@ func (v *MemoryVFS) normalizePath(path string) (string, error) {
 
 // ReadFile reads a file from the VFS. If the file has been modified in memory,
 // the staged in-memory copy is returned. If deleted, os.ErrNotExist is returned.
-// Otherwise, it falls through to the physical disk.
+// Otherwise, it falls through to the physical disk (rejecting symlinks outside baseDir).
 func (v *MemoryVFS) ReadFile(path string) ([]byte, error) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
@@ -94,8 +97,15 @@ func (v *MemoryVFS) ReadFile(path string) ([]byte, error) {
 		return dst, nil
 	}
 
-	// Fall through to physical disk
+	// Fall through to physical disk with symlink containment verification.
 	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	if realBase, berr := filepath.EvalSymlinks(v.baseDir); berr == nil {
+		if realTarget, terr := filepath.EvalSymlinks(diskPath); terr == nil {
+			if rrel, rerr := filepath.Rel(realBase, realTarget); rerr != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) {
+				return nil, fmt.Errorf("symlink escapes base directory: %s", path)
+			}
+		}
+	}
 	data, err := os.ReadFile(diskPath)
 	if err != nil {
 		return nil, err
@@ -309,6 +319,9 @@ func (v *MemoryVFS) MaterializeToDir(destDir string) error {
 			}
 			if rel == "." {
 				return nil
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("symlink not permitted during VFS materialization: %s", rel)
 			}
 
 			targetPath := filepath.Join(destDir, rel)

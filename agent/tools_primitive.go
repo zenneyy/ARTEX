@@ -4,14 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
-	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
 // RecordPrimitiveInput represents the parameters passed by an agent to record a primitive.
 type RecordPrimitiveInput struct {
-	Class      string         `json:"class"`      // INFO_LEAK, ARBITRARY_READ, ARBITRARY_WRITE, MEMORY_CORRUPTION, SSRF_PIVOT, AUTH_BYPASS, CODE_EXECUTION
+	Class      string         `json:"class"`      // INFO_LEAK, ARBITRARY_READ, ARBITRARY_WRITE, MEMORY_CORRUPTION, SSRF_PIVOT, AUTH_BYPASS, CODE_EXECUTION, CREDENTIAL_REUSE, PRIV_ESCALATION, LATERAL_MOVEMENT
 	Name       string         `json:"name"`       // e.g. "Cloud Metadata Credential Extraction"
 	Confidence string         `json:"confidence"` // observed, verified, inferred
 	AssetID    int64          `json:"asset_id"`
@@ -30,7 +30,7 @@ func (t *ToolSet) recordPrimitive() actool.CoreTool {
 			"properties": map[string]any{
 				"class": map[string]any{
 					"type":        "string",
-					"enum":        []any{"INFO_LEAK", "ARBITRARY_READ", "ARBITRARY_WRITE", "MEMORY_CORRUPTION", "SSRF_PIVOT", "AUTH_BYPASS", "CODE_EXECUTION"},
+					"enum":        []any{"INFO_LEAK", "ARBITRARY_READ", "ARBITRARY_WRITE", "MEMORY_CORRUPTION", "SSRF_PIVOT", "AUTH_BYPASS", "CODE_EXECUTION", "CREDENTIAL_REUSE", "PRIV_ESCALATION", "LATERAL_MOVEMENT", "XSS"},
 					"description": "Category of the operational capability.",
 				},
 				"name": map[string]any{
@@ -90,7 +90,7 @@ func (t *ToolSet) recordPrimitive() actool.CoreTool {
 			}
 
 			p := Primitive{
-				Class:      PrimitiveClass(in.Class),
+				Class:      normalizePrimitiveClass(in.Class),
 				Name:       in.Name,
 				Confidence: in.Confidence,
 				SourceNode: t.ownerNode,
@@ -100,40 +100,7 @@ func (t *ToolSet) recordPrimitive() actool.CoreTool {
 				Context:    in.Context,
 			}
 
-			registered := pg.Register(p)
-
-			// Fallback direct persistence when callers manually set t.ps without pg.AttachStore.
-			if !pg.HasStore() && t.ps != nil && t.taskID > 0 {
-				var assetIDPtr *int64
-				if in.AssetID > 0 {
-					assetIDPtr = &in.AssetID
-				}
-				var sourceNodePtr *int64
-				if t.ownerNode > 0 {
-					sourceNodePtr = &t.ownerNode
-				}
-
-				var yieldsItems []db.CapabilityItem
-				for _, y := range in.Yields {
-					yieldsItems = append(yieldsItems, db.CapabilityItem{Type: y.Type, Key: y.Key, Value: y.Value})
-				}
-				var reqsItems []db.CapabilityItem
-				for _, r := range in.Requires {
-					reqsItems = append(reqsItems, db.CapabilityItem{Type: r.Type, Key: r.Key})
-				}
-
-				_, _ = t.ps.Insert(ctx, db.InsertPrimitiveReq{
-					TaskID:       t.taskID,
-					AssetID:      assetIDPtr,
-					SourceNodeID: sourceNodePtr,
-					Class:        in.Class,
-					Name:         in.Name,
-					Confidence:   in.Confidence,
-					Yields:       yieldsItems,
-					Requires:     reqsItems,
-					Context:      in.Context,
-				})
-			}
+			registered := t.persistPrimitive(in.AssetID, p, strings.EqualFold(in.Confidence, "verified"))
 
 			return jsonResult(map[string]any{
 				"status":    "registered",
@@ -153,7 +120,7 @@ func (t *ToolSet) resolveChains() actool.CoreTool {
 			"properties": map[string]any{
 				"target_class": map[string]any{
 					"type":        "string",
-					"enum":        []any{"CODE_EXECUTION", "AUTH_BYPASS", "ARBITRARY_WRITE", "ARBITRARY_READ"},
+					"enum":        []any{"CODE_EXECUTION", "AUTH_BYPASS", "ARBITRARY_WRITE", "ARBITRARY_READ", "PRIV_ESCALATION", "LATERAL_MOVEMENT", "CREDENTIAL_REUSE"},
 					"default":     "CODE_EXECUTION",
 					"description": "Target objective class for the exploit chain.",
 				},

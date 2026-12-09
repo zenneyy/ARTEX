@@ -32,13 +32,15 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 		if m.URL == "" {
 			return nil, fmt.Errorf("http 传输缺少 URL")
 		}
-		// env map doubles as HTTP headers (e.g. Authorization).
-		return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+		// env map doubles as HTTP headers (e.g. Authorization). Admin-configured MCPs
+		// may target trusted local/Docker services (e.g. Burp MCP / ScopeSentry) while
+		// still enforcing cloud metadata and control-plane port SSRF guards.
+		return mcphttp.NewWithOptions(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.ClientOptions{AllowPrivateNetwork: true})
 	case "sse":
 		if m.URL == "" {
 			return nil, fmt.Errorf("sse 传输缺少 URL")
 		}
-		return mcphttp.NewSSE(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+		return mcphttp.NewSSEWithOptions(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.ClientOptions{AllowPrivateNetwork: true})
 	default:
 		return nil, fmt.Errorf("未知传输方式 %q", m.Transport)
 	}
@@ -49,8 +51,10 @@ func connectMCP(ctx context.Context, m *db.MCPServer) (mcpClient, error) {
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
 	cl, err := connectMCP(ctx, m)
 	if err != nil {
+		markMCPFailed(m.Name, 10*time.Minute)
 		return err
 	}
+	clearMCPFailure(m.Name)
 	defer cl.Close()
 	ts, err := cl.Tools(ctx)
 	if err != nil {

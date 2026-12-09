@@ -65,3 +65,20 @@ func TestZeroPolicyKeepsDefaults(t *testing.T) {
 		t.Fatalf("cooldown=%v, want the first ladder rung (~1min)", d)
 	}
 }
+
+func TestRegistry_EarliestOpenUntil(t *testing.T) {
+	reg := NewRegistry(nil, nil)
+	if !reg.EarliestOpenUntil().IsZero() {
+		t.Fatal("expected zero time when no breakers are open")
+	}
+	reg.SetPolicy(1, 2*time.Minute)
+	reg.Trip(1, "429", true)
+	reg.SetPolicy(1, 30*time.Second)
+	reg.Trip(2, "429", true)
+
+	earliest := reg.EarliestOpenUntil()
+	d := time.Until(earliest)
+	if d < 20*time.Second || d > 35*time.Second {
+		t.Fatalf("expected earliest cooldown ~30s, got %v", d)
+	}
+}

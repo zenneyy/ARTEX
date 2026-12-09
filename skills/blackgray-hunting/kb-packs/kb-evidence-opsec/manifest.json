@@ -1,0 +1,13 @@
+{
+  "id": "kb-evidence-opsec",
+  "name": "证据、报告与 OPSEC 实战条目",
+  "version": "1.0.1",
+  "schema": 1,
+  "license": "CC0-1.0（自写条目；参考来源仅链接）",
+  "review_status": "approved",
+  "sources": [
+    "https://www.nist.gov/cyberframework",
+    "https://owasp.org/www-project-web-security-testing-guide/"
+  ],
+  "entry_count": 8
+}

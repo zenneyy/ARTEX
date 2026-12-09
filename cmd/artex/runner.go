@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -21,6 +22,12 @@ func runRunner(args []string) int {
 	extraRoots := fs.String("extra-roots", envOr("ARTEX_RUNNER_EXTRA_ROOTS", "/app/.artex_build,/app/fuzz_workspace,/tmp"), "comma-separated additional allowed working roots")
 	token := fs.String("token", os.Getenv("ARTEX_RUNNER_TOKEN"), "bearer token required on runner RPC requests")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	// Scrub any sensitive env vars immediately after reading -token / ARTEX_RUNNER_TOKEN.
+	config.ScrubProcessSecrets()
+	if strings.TrimSpace(*token) == "" {
+		log.Printf("[runner] fatal: ARTEX_RUNNER_TOKEN / -token must be non-empty")
 		return 2
 	}
 

@@ -54,10 +54,46 @@ func TestCoverageBitmap_64KBEdgeHashing(t *testing.T) {
 
 	ts := NewToolSet(nil, "worker-test")
 	ctx := context.Background()
+
+	// Compile a genuine SanCov/ASan-instrumented binary so coverage extraction measures real PCs (no synthetic hashing).
+	srcPath := filepath.Join(tempDir, "target.c")
+	hdrPath := filepath.Join(tempDir, "target.h")
+	_ = os.WriteFile(hdrPath, []byte("#include <stddef.h>\n#include <stdint.h>\nint cov_target(const uint8_t *data, size_t size);\n"), 0644)
+	_ = os.WriteFile(srcPath, []byte(`#include <stddef.h>
+#include <stdint.h>
+int cov_target(const uint8_t *data, size_t size) {
+    if (size > 3 && data[0] == 'S' && data[1] == 'A' && data[2] == 'M') {
+        return 1;
+    }
+    return 0;
+}
+`), 0644)
+	mIn, _ := json.Marshal(map[string]any{
+		"project_dir":   tempDir,
+		"func_name":     "cov_target",
+		"header":        hdrPath,
+		"sanitizer":     "asan",
+		"sancov":        true,
+		"extra_sources": []string{srcPath},
+		"out_dir":       filepath.Join(tempDir, "bin_out"),
+	})
+	matrixRes, merr := ts.fuzzBuildSanitizerMatrix().Call(ctx, mIn, nil)
+	if merr != nil {
+		t.Fatalf("fuzz_build_sanitizer_matrix failed: %v", merr)
+	}
+	var matrixOut struct {
+		Status        string `json:"status"`
+		HarnessBinary string `json:"harness_binary"`
+	}
+	if err := json.Unmarshal([]byte(matrixRes.Flatten()), &matrixOut); err != nil || matrixOut.Status != "success" || matrixOut.HarnessBinary == "" {
+		t.Fatalf("expected compiled instrumented binary for coverage test, got: %s", matrixRes.Flatten())
+	}
+
 	covTool := ts.fuzzGetCoverageBitmap()
 
 	input, _ := json.Marshal(map[string]any{
-		"seed": seedFile,
+		"binary": matrixOut.HarnessBinary,
+		"seed":   seedFile,
 	})
 
 	res, err := covTool.Call(ctx, input, nil)

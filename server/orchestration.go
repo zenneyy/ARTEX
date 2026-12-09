@@ -505,6 +505,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
+	s.seedFindingAuditTools()         // 补齐 audit_finding / triage_finding 及 reporter 技能可见性(一次性)
 	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
 	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
 	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
@@ -690,7 +691,7 @@ func (s *Server) reseedWorkerPrompt() {
 // added tools (including web_rscan) onto existing databases once. Fresh databases already
 // receive these from BuiltinToolSeeds(), while existing DBs otherwise keep old bindings.
 func (s *Server) seedSpecialistToolBindings() {
-	const flag = "crs_specialist_bindings_v1"
+	const flag = "crs_specialist_bindings_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -701,8 +702,25 @@ func (s *Server) seedSpecialistToolBindings() {
 			log.Printf("[tools] 补绑专家 %s 工具失败: %v", agentKey, err)
 		}
 	}
-	if err := s.m.pg.AddAgentToToolBinding("worker", []string{"web_rscan"}); err != nil {
-		log.Printf("[tools] 补绑 worker web_rscan 失败: %v", err)
+	if err := s.m.pg.AddAgentToToolBinding("worker", []string{
+		"web_rscan",
+		"blackboard_bridge_chains",
+		"cloud_audit_surface",
+		"k8s_surface_audit",
+		"mobile_apk_audit",
+		"mobile_frida_hook",
+		"cli_run_adapted",
+		"infra_middleware_audit",
+		"business_invariant_fuzz",
+		"llm_app_audit",
+		"smart_contract_audit",
+		"payment_security_audit",
+		"miniapp_unpack",
+	}); err != nil {
+		log.Printf("[tools] 补绑 worker P7-P9 工具失败: %v", err)
+	}
+	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"blackboard_bridge_chains"}); err != nil {
+		log.Printf("[tools] 补绑 planner blackboard_bridge_chains 失败: %v", err)
 	}
 }
 
@@ -791,6 +809,31 @@ func (s *Server) upgradeReporterTriggerMessage() {
 func (s *Server) seedReporterAgent() {
 	const flag = "reporter_agent_seed_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		if exist, _ := s.m.pg.GetAgentByKey("reporter"); exist != nil {
+			list, lerr := s.m.pg.ListTriggersFor("reporter")
+			hasReportTrigger := false
+			for _, tr := range list {
+				if tr.OnToolCall {
+					for _, tn := range tr.ToolNames {
+						if tn == "report_finding" {
+							hasReportTrigger = true
+							break
+						}
+					}
+				}
+			}
+			if lerr == nil && !hasReportTrigger {
+				if _, err := s.m.pg.CreateTrigger(&db.AgentTrigger{
+					AgentKey:        "reporter",
+					Enabled:         true,
+					OnToolCall:      true,
+					ToolNames:       []string{"report_finding"},
+					ToolCallMessage: reporterToolCallMessage,
+				}); err != nil {
+					log.Printf("[reporter] 修复触发器失败: %v", err)
+				}
+			}
+		}
 		return
 	}
 	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
@@ -863,6 +906,34 @@ func (s *Server) seedPlannerDefaultBindings() {
 		return
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+// seedFindingAuditTools idempotently binds audit_finding and triage_finding onto
+// existing agent rows and seeds reporter visibility for reporting/verification skills.
+func (s *Server) seedFindingAuditTools() {
+	const flag = "finding_audit_triage_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	auditAgents := []string{
+		"planner", "worker", "mainagent",
+		"worker_recon", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect",
+		"auto", "pentest", "reporter",
+	}
+	for _, ak := range auditAgents {
+		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"audit_finding", "triage_finding"}); err != nil {
+			log.Printf("[tools] 补绑 %s audit_finding/triage_finding 失败: %v", ak, err)
+		}
+	}
+	if rep, err := s.m.pg.GetAgentByKey("reporter"); err == nil && rep != nil {
+		for _, skillName := range []string{"pentest-verification", "pentest-output-standards", "reporting"} {
+			if _, e := s.m.pg.Exec(`INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled) VALUES($1, $2, true) ON CONFLICT (agent_id, skill_name) DO NOTHING`, rep.ID, skillName); e != nil {
+				log.Printf("[reporter] 补绑技能 %s 失败: %v", skillName, e)
+			}
+		}
+	}
 }
 
 // seedPlannerListAssetsBinding adds "planner" to list_assets's binding ONCE

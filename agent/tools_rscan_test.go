@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/guard"
 )
 
 func TestWorkerTools_IncludesWebRscan(t *testing.T) {
@@ -134,6 +136,16 @@ func TestExtractAuthFromStorageState(t *testing.T) {
 
 func TestWebRscan_ScopeGovernorEnforcement(t *testing.T) {
 	ts := NewToolSet(nil, "rscan-scope-test")
+	t.Cleanup(func() {
+		if gov := getOrInitTaskBountyGovernor(ts.taskID); gov != nil {
+			_ = gov.SetPolicy(guard.BountyScopePolicy{
+				ProgramName:        "DefaultProgram",
+				InScopeDomains:     []string{"*"},
+				DisallowPrivateIPs: false,
+				EnforceRateLimit:   false,
+			})
+		}
+	})
 
 	// Configure strict scope policy allowing only target.local
 	scopeTool := ts.bountySetScopePolicy()
@@ -232,6 +244,16 @@ func TestWebRscan_ReportParsingAndIngestion(t *testing.T) {
 	}
 
 	ts := NewToolSet(nil, "report-parsing-test")
+	t.Cleanup(func() {
+		if gov := getOrInitTaskBountyGovernor(ts.taskID); gov != nil {
+			_ = gov.SetPolicy(guard.BountyScopePolicy{
+				ProgramName:        "DefaultProgram",
+				InScopeDomains:     []string{"*"},
+				DisallowPrivateIPs: false,
+				EnforceRateLimit:   false,
+			})
+		}
+	})
 
 	// Allow target in RoE governor
 	scopeTool := ts.bountySetScopePolicy()

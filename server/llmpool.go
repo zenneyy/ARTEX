@@ -125,6 +125,38 @@ func (s *Server) poolChain(headID int64, headProv llm.Provider, headCfg agent.Co
 	return llmpool.New(members, s.llmHealth)
 }
 
+// taskChainPool wraps a task's explicit failover chain (active profile + ready fallback members)
+// with the shared in-memory circuit-breaker registry so transient 429/401/5xx/network errors
+// rotate seamlessly across ready profiles without marking DB profiles permanently quota-exhausted.
+func (s *Server) taskChainPool(activeID int64, headProv llm.Provider, headCfg agent.Config, chain []db.TaskLLMProfile) llm.Provider {
+	if s.llmHealth == nil || len(chain) < 2 {
+		return nil
+	}
+	var headName, headModel, headFormat string
+	if hp, err := s.m.pg.ProfileByID(activeID); err == nil && hp != nil {
+		headName, headModel, headFormat = hp.Name, hp.Model, hp.Format
+	}
+	members := []*llmpool.Member{{
+		ID: activeID, Name: headName, Model: headModel, Format: headFormat,
+		Priority: llmpool.RankActive, Active: true, Rank: llmpool.RankActive,
+		WindowTokens: headCfg.CompactionWindow(), Prov: headProv,
+	}}
+	for _, entry := range chain {
+		if entry.ProfileID == activeID || entry.Status != "ready" {
+			continue
+		}
+		if p, err := s.m.pg.ProfileByID(entry.ProfileID); err == nil && p != nil {
+			if m := s.poolMember(p, entry.Position+10); m != nil {
+				members = append(members, m)
+			}
+		}
+	}
+	if len(members) < 2 {
+		return nil
+	}
+	return llmpool.New(members, s.llmHealth)
+}
+
 // poolForActive wraps the globally-active provider in the failover chain. Returns
 // prov unchanged when failover is off or there's nothing to fall back to.
 func (s *Server) poolForActive(activeID int64, prov llm.Provider, cfg agent.Config) llm.Provider {
@@ -163,6 +195,8 @@ type LLMPoolMemberStatus struct {
 	Priority  int    `json:"priority"`
 	Active    bool   `json:"active"`   // is the globally-activated profile
 	Excluded  bool   `json:"excluded"` // pool_exclude — not a failover target
+	HasKey    bool   `json:"has_key"`
+	InChain   bool   `json:"in_chain"`
 	// Health: state is "ok" | "degraded" (failing but not tripped) | "tripped".
 	State        string `json:"state"`
 	Fails        int    `json:"fails"`
@@ -186,23 +220,39 @@ func (s *Server) llmPoolStatus() map[string]any {
 	}
 	out["enabled"] = s.m.LLMPoolEnabled()
 	out["bind_fallback"] = s.m.LLMPoolBindFallback()
+	if chain := s.poolMemberStatuses(); chain != nil {
+		out["chain"] = chain
+	}
+	return out
+}
 
+func (s *Server) poolMemberStatuses() []LLMPoolMemberStatus {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return []LLMPoolMemberStatus{}
+	}
 	all, err := s.m.pg.ListProfiles()
 	if err != nil {
-		return out
+		return []LLMPoolMemberStatus{}
 	}
-	health := s.llmHealth.Snapshot()
+	keys, err := s.m.pg.ProfileKeyPresence()
+	if err != nil {
+		keys = map[int64]bool{}
+	}
+	var health map[int64]llmpool.State
+	if s.llmHealth != nil {
+		health = s.llmHealth.Snapshot()
+	}
 	now := time.Now()
-	// Chain order: active first, then priority DESC / id ASC — the same ordering
-	// PoolProfiles applies, recomputed here so excluded ones can be shown in place.
 	chain := make([]LLMPoolMemberStatus, 0, len(all))
 	for _, p := range all {
 		st := health[p.ID]
+		hasKey := keys[p.ID]
 		m := LLMPoolMemberStatus{
 			ProfileID: i64s(p.ID), Name: p.Name, Model: p.Model, Format: p.Format,
 			Priority: p.Priority, Active: p.IsDefault, Excluded: p.PoolExclude,
+			HasKey: hasKey, InChain: hasKey && (p.IsDefault || !p.PoolExclude),
 			State: "ok", Fails: st.Fails, Trips: st.Trips,
-			LastError: st.LastError,
+			LastError: sanitizeRouteError(st.LastError),
 		}
 		if st.Open() {
 			m.State = "tripped"
@@ -216,8 +266,7 @@ func (s *Server) llmPoolStatus() map[string]any {
 		chain = append(chain, m)
 	}
 	sortPoolStatus(chain)
-	out["chain"] = chain
-	return out
+	return chain
 }
 
 // sortPoolStatus orders the status rows exactly like the live chain: active first,

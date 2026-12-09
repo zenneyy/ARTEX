@@ -51,7 +51,7 @@ class HarnessCompilerLoop:
     Closed-loop iterative compiler repair engine for fuzz harnesses.
     """
 
-    def __init__(self, project_dir: str, func_name: str, analysis_data: dict, out_dir: str, is_cpp: bool = False, extra_sources: list = None):
+    def __init__(self, project_dir: str, func_name: str, analysis_data: dict, out_dir: str, is_cpp: bool = False, extra_sources: list = None, sanitizer: str = "", sancov: bool = False):
         self.project_dir = os.path.abspath(project_dir)
         self.func_name = func_name
         self.analysis = analysis_data
@@ -59,6 +59,8 @@ class HarnessCompilerLoop:
         os.makedirs(self.out_dir, exist_ok=True)
         self.is_cpp = is_cpp or self.analysis.get("is_cpp", False)
         self.extra_sources = [os.path.abspath(s) for s in (extra_sources or []) if os.path.exists(s)]
+        self.sanitizer = (sanitizer or os.environ.get("ARTEX_SANITIZER_MODE") or "asan+ubsan").strip().lower()
+        self.sancov = bool(sancov or os.environ.get("ARTEX_INSTRUMENT_SANCOV", "0") == "1")
         self.include_dirs = list(self.analysis.get("include_dirs", []))
         self.object_files = list(self.analysis.get("object_files", []))
         self.definitions = list(self.analysis.get("definitions", []))
@@ -67,8 +69,10 @@ class HarnessCompilerLoop:
             self.headers_included.add(self.analysis["header"])
 
         ext = ".cpp" if self.is_cpp else ".c"
+        san_tag = self.sanitizer.replace("+", "_")
+        suffix = f"_{san_tag}" if san_tag not in ("", "asan", "asan_ubsan") else ""
         self.harness_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{ext}")
-        self.binary_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}_bin")
+        self.binary_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{suffix}_bin")
 
     def run_repair_loop(self, max_rounds: int = 5) -> dict:
         repairs_applied = []
@@ -171,10 +175,11 @@ class HarnessCompilerLoop:
                 cleanup_lines.append(f"    free(str_{idx});")
             elif role == "SCALAR_NUMERIC":
                 body_lines.append(f"    {p_type} val_{idx} = 0;")
-                body_lines.append(f"    if (Size >= {offset + 4}) {{")
+                body_lines.append(f"    if (Size >= (size_t){offset} + sizeof({p_type})) {{")
                 body_lines.append(f"        memcpy(&val_{idx}, Data + {offset}, sizeof({p_type}));")
                 body_lines.append("    }")
-                offset += 4
+                step = 8 if any(tok in p_type for tok in ("64", "long", "size_t", "double")) else 4
+                offset += step
                 min_size = max(min_size, offset)
                 call_args.append(f"val_{idx}")
             else:
@@ -184,8 +189,8 @@ class HarnessCompilerLoop:
         body_lines.append(f"    {self.func_name}({', '.join(call_args)});\n")
         body_lines.extend(cleanup_lines)
 
-        wrapper_open = '#ifdef __cplusplus\nextern "C" {\n#endif\n' if not self.is_cpp else ""
-        wrapper_close = '\n#ifdef __cplusplus\n}\n#endif\n' if not self.is_cpp else ""
+        wrapper_open = '#ifdef __cplusplus\nextern "C" {\n#endif\n' if self.is_cpp else ""
+        wrapper_close = '\n#ifdef __cplusplus\n}\n#endif\n' if self.is_cpp else ""
 
         code = f"""{chr(10).join(includes_lines)}
 
@@ -200,24 +205,111 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {{
 }}
 {wrapper_close}
 
-#if defined(ARTEX_STANDALONE_RUNNER)
+#if defined(ARTEX_STANDALONE_RUNNER) || defined(ARTEX_ENABLE_CMP_LOG)
 #include <stdio.h>
-int main(int argc, char **argv) {{
-    uint8_t dummy[64];
-    memset(dummy, 'A', sizeof(dummy));
-    for (int i = 0; i < 20; i++) {{
-        dummy[0] = (uint8_t)i;
-        LLVMFuzzerTestOneInput(dummy, sizeof(dummy));
+#define ARTEX_PC_CAP 65536
+static volatile uintptr_t _artex_sancov_pcs[ARTEX_PC_CAP];
+static volatile size_t _artex_sancov_cnt = 0;
+static FILE *_artex_cmp_fp = NULL;
+#ifndef ARTEX_NO_SANCOV
+#  if defined(__clang__) || (defined(__GNUC__) && __GNUC__ >= 8)
+#    define ARTEX_NO_SANCOV __attribute__((no_sanitize_coverage))
+#  else
+#    define ARTEX_NO_SANCOV
+#  endif
+#endif
+ARTEX_NO_SANCOV static void _artex_log_cmp(uint64_t a, uint64_t b, int bits) {{
+    if (!_artex_cmp_fp) {{
+        const char *p = getenv("ARTEX_CMP_LOG");
+        if (p && *p) _artex_cmp_fp = fopen(p, "ab");
     }}
-    printf("Done 20 runs in 0 second(s)\\n");
+    if (_artex_cmp_fp && a != b) {{
+        fprintf(_artex_cmp_fp, "CMP%d %llx %llx\\n", bits, (unsigned long long)a, (unsigned long long)b);
+        fflush(_artex_cmp_fp);
+    }}
+}}
+#ifdef __cplusplus
+extern "C" {{
+#endif
+#if defined(ARTEX_STANDALONE_RUNNER)
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_pc(void) {{
+    uintptr_t pc = (uintptr_t)__builtin_return_address(0);
+    size_t idx = _artex_sancov_cnt;
+    if (idx < ARTEX_PC_CAP) {{ _artex_sancov_pcs[idx] = pc; _artex_sancov_cnt = idx + 1; }}
+}}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *stop) {{
+    static uint32_t g = 1;
+    if (start == stop || *start) return;
+    for (uint32_t *x = start; x < stop; x++) *x = g++;
+}}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_pc_guard(uint32_t *guard) {{
+    if (guard && !*guard) return;
+    __sanitizer_cov_trace_pc();
+}}
+#endif
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_cmp1(uint8_t a, uint8_t b) {{ _artex_log_cmp(a, b, 8); }}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_cmp2(uint16_t a, uint16_t b) {{ _artex_log_cmp(a, b, 16); }}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_cmp4(uint32_t a, uint32_t b) {{ _artex_log_cmp(a, b, 32); }}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_cmp8(uint64_t a, uint64_t b) {{ _artex_log_cmp(a, b, 64); }}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_const_cmp1(uint8_t a, uint8_t b) {{ _artex_log_cmp(a, b, 8); }}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_const_cmp2(uint16_t a, uint16_t b) {{ _artex_log_cmp(a, b, 16); }}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_const_cmp4(uint32_t a, uint32_t b) {{ _artex_log_cmp(a, b, 32); }}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_const_cmp8(uint64_t a, uint64_t b) {{ _artex_log_cmp(a, b, 64); }}
+ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_switch(uint64_t val, void *cases) {{
+    if (!cases) return;
+    const uint64_t *cv = (const uint64_t *)cases;
+    uint64_t n = cv[0];
+    for (uint64_t i = 0; i < n && i < 32; i++) _artex_log_cmp(val, cv[2 + i], 64);
+}}
+#ifdef __cplusplus
+}}
+#endif
+#if defined(ARTEX_STANDALONE_RUNNER)
+ARTEX_NO_SANCOV int main(int argc, char **argv) {{
+    size_t executed = 0;
+    for (int ai = 1; ai < argc; ai++) {{
+        if (!argv[ai] || argv[ai][0] == '-') continue;
+        FILE *fp = fopen(argv[ai], "rb");
+        if (fp) {{
+            uint8_t *buf = (uint8_t *)malloc(1048576);
+            if (buf) {{
+                size_t n = fread(buf, 1, 1048576, fp);
+                LLVMFuzzerTestOneInput(buf, n);
+                executed++;
+                free(buf);
+            }}
+            fclose(fp);
+        }}
+    }}
+    if (_artex_cmp_fp) fclose(_artex_cmp_fp);
+    printf("cov: %zu ft: %zu Done %zu runs in 0 second(s)\\n", _artex_sancov_cnt, _artex_sancov_cnt, executed);
     return 0;
 }}
+#endif
 #endif
 """
         return code
 
+    def _sanitizer_flags(self, compiler: str, has_fuzzer: bool) -> list:
+        mode = self.sanitizer or "asan+ubsan"
+        is_clang = "clang" in os.path.basename(compiler).lower()
+        base_map = {
+            "asan": (["-fsanitize=fuzzer,address"] if has_fuzzer else ["-fsanitize=address"]),
+            "asan+ubsan": (["-fsanitize=fuzzer,address,undefined"] if has_fuzzer else ["-fsanitize=address,undefined"]),
+            "msan": (["-fsanitize=fuzzer,memory", "-fsanitize-memory-track-origins=2"] if has_fuzzer else ["-fsanitize=memory", "-fsanitize-memory-track-origins=2"]),
+            "ubsan": (["-fsanitize=fuzzer,undefined", "-fno-sanitize-recover=all"] if has_fuzzer else ["-fsanitize=undefined", "-fno-sanitize-recover=all"]),
+            "tsan": (["-fsanitize=fuzzer,thread"] if has_fuzzer else ["-fsanitize=thread"]),
+        }
+        flags = list(base_map.get(mode, base_map["asan+ubsan"]))
+        if not has_fuzzer:
+            flags.append("-DARTEX_STANDALONE_RUNNER=1")
+        if self.sancov:
+            flags.append("-DARTEX_ENABLE_CMP_LOG=1")
+            flags.append("-fsanitize-coverage=trace-pc-guard,trace-cmp" if is_clang else "-fsanitize-coverage=trace-pc,trace-cmp")
+        return flags
+
     def _compile_harness(self) -> tuple:
-        """Executes Clang compilation command."""
+        """Executes Clang compilation command with selected sanitizer matrix & Sancov pass."""
         compiler = find_compiler(self.is_cpp)
         has_fuzzer = check_compiler_fuzzer_support(compiler)
 
@@ -225,11 +317,9 @@ int main(int argc, char **argv) {{
             compiler,
             "-g",
             "-O1",
+            "-fno-omit-frame-pointer",
         ]
-        if has_fuzzer:
-            cmd.append("-fsanitize=fuzzer,address,undefined")
-        else:
-            cmd.extend(["-fsanitize=address,undefined", "-DARTEX_STANDALONE_RUNNER=1"])
+        cmd.extend(self._sanitizer_flags(compiler, has_fuzzer))
 
         cmd.extend([
             self.harness_path,
@@ -321,7 +411,16 @@ int main(int argc, char **argv) {{
         for root, _, files in os.walk(self.project_dir):
             for f in files:
                 if f.endswith((".o", ".a")):
-                    # Search binary symbols with nm if available
+                    f_path = os.path.join(root, f)
+                    try:
+                        import shutil, subprocess
+                        nm = shutil.which("nm")
+                        if nm:
+                            res = subprocess.run([nm, "-g", "--defined-only", "-C", f_path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=3)
+                            if res.returncode == 0 and re.search(r'\b' + re.escape(clean_sym) + r'(?:\(|$|\s)', res.stdout):
+                                return f_path
+                    except Exception:
+                        pass
                     continue
                 elif f.endswith((".c", ".cpp", ".cc", ".cxx")):
                     f_path = os.path.join(root, f)
@@ -343,6 +442,8 @@ def main():
     parser.add_argument("--max-rounds", type=int, default=5, help="Maximum repair rounds")
     parser.add_argument("--is-cpp", action="store_true", help="Compile as C++")
     parser.add_argument("--extra-sources", nargs="*", default=[], help="Extra source or object files")
+    parser.add_argument("--sanitizer", default="", help="Sanitizer mode: asan|msan|ubsan|tsan|asan+ubsan")
+    parser.add_argument("--sancov", action="store_true", help="Enable trace-pc-guard,trace-cmp instrumentation")
     parser.add_argument("--out-json", help="Path to write output JSON")
 
     args = parser.parse_args()
@@ -363,7 +464,9 @@ def main():
         analysis_data=analysis_res,
         out_dir=args.out_dir,
         is_cpp=args.is_cpp,
-        extra_sources=args.extra_sources
+        extra_sources=args.extra_sources,
+        sanitizer=args.sanitizer,
+        sancov=args.sancov,
     )
     result = loop.run_repair_loop(max_rounds=args.max_rounds)
 

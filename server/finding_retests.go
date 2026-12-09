@@ -186,6 +186,39 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				}
 				return jsonResult(map[string]any{"saved": true, "verdict": a.Verdict})
 			}),
+		wrTool("retest_burp_repeater", "在当前复测所属任务的安全作用域与资产闸门约束下，通过 Burp Suite Pro / HTTP 栈重放单个原 HTTP 请求包验证漏洞是否仍可复现。",
+			objSchema(map[string]any{
+				"raw_request":  strParam("完整 RFC HTTP 请求包文本"),
+				"target_host":  strParam("目标主机名或 IP"),
+				"target_port":  map[string]any{"type": "integer", "description": "目标端口（默认 80/443）"},
+				"use_https":    map[string]any{"type": "boolean", "description": "是否使用 HTTPS"},
+				"http_version": strParam("HTTP 版本：'1' 或 '2'"),
+			}, "raw_request", "target_host"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				r, err := s.m.pg.FindingRetestForConversation(ctx, intercept.ConvIDFromContext(ctx))
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if r == nil {
+					return actool.Errorf("当前会话未关联复测记录"), nil
+				}
+				f, err := s.m.pg.GetFinding(r.FindingID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				var taskID int64
+				if f != nil && f.TaskID != nil {
+					taskID = *f.TaskID
+				}
+				if taskID > 0 {
+					s.hydrateTaskCRSSettings(taskID)
+				}
+				ts := agent.NewToolSet(nil, "retester")
+				ts.SetTaskID(taskID)
+				if as := s.m.Assets(); as != nil {
+					ts.SetAssetStore(as, as.Companies())
+				}
+				return ts.CallBurpRepeaterScoped(ctx, in)
+			}),
 	}
 }
 

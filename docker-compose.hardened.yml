@@ -1,0 +1,53 @@
+# Hardened compose profile for ARTEX split-plane deployment
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.hardened.yml up -d
+
+services:
+  artex:
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    environment:
+      ARTEX_HONEYPOT_GUARD: "on"
+      ARTEX_HONEYPOT_MODE: "audit"
+      ARTEX_HONEYPOT_QUARANTINE_MODE: "block"
+      POJUN_HONEYPOT_GUARD: "on"
+      POJUN_HONEYPOT_MODE: "audit"
+      POJUN_HONEYPOT_QUARANTINE_MODE: "block"
+      ARTEX_PREINSTALL_TOOLS: "0"
+      POJUN_PREINSTALL_TOOLS: "0"
+    mem_limit: 8g
+    mem_reservation: 2g
+    cpus: 4
+    pids_limit: 1024
+    restart: unless-stopped
+
+  artex-runner:
+    cap_drop:
+      - ALL
+    cap_add:
+      - SYS_PTRACE
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=2g,exec
+    environment:
+      ARTEX_HONEYPOT_GUARD: "on"
+      ARTEX_HONEYPOT_MODE: "audit"
+      ARTEX_HONEYPOT_QUARANTINE_MODE: "block"
+      POJUN_HONEYPOT_GUARD: "on"
+      POJUN_HONEYPOT_MODE: "audit"
+      POJUN_HONEYPOT_QUARANTINE_MODE: "block"
+      ARTEX_PREINSTALL_TOOLS: "0"
+      POJUN_PREINSTALL_TOOLS: "0"
+    mem_limit: 24g
+    mem_reservation: 8g
+    cpus: 6
+    pids_limit: 2048
+    restart: unless-stopped

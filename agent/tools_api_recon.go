@@ -1,0 +1,294 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+func (t *ToolSet) reconScopeChecker(ctx context.Context) func(string) bool {
+	return func(u string) bool {
+		ok, _ := t.authorizeWebTarget(ctx, u)
+		return ok
+	}
+}
+
+func (t *ToolSet) apiReconPythonEnv() []string {
+	return append([]string{}, t.pythonExecEnv()...)
+}
+
+func harvestTextArtifactCounts(outDir string, names []string) map[string]int {
+	counts := make(map[string]int, len(names))
+	for _, n := range names {
+		raw, err := os.ReadFile(filepath.Join(outDir, n))
+		if err != nil {
+			continue
+		}
+		cnt := 0
+		for _, ln := range strings.Split(string(raw), "\n") {
+			if strings.TrimSpace(ln) != "" {
+				cnt++
+			}
+		}
+		if cnt > 0 {
+			counts[n] = cnt
+		}
+	}
+	return counts
+}
+
+// apiReconHarvestStatic executes skills/api-recon/scripts/harvest_static.py and harvests
+// discovered API routes, forms, and static endpoints into CRSRuntime.
+func (t *ToolSet) apiReconHarvestStatic() actool.CoreTool {
+	return writeTool(
+		"api_recon_harvest_static",
+		"【API 静态前端侦察】下载入口 HTML 与关联 JS bundle，提取静态 API 路径/路由/表单并自动注入 CRSRuntime 攻击面队列（harvest_static.py）。",
+		obj(map[string]any{
+			"url":     str("目标入口 URL（须在任务 RoE scope 内）"),
+			"out_dir": str("可选：产物输出目录（默认写入 runDir/api_recon_static）"),
+		}, "url"),
+		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+			var in struct {
+				URL    string `json:"url"`
+				OutDir string `json:"out_dir"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+			in.URL = strings.TrimSpace(in.URL)
+			if in.URL == "" {
+				return jsonResult(map[string]any{"error": "url is required"})
+			}
+			rel, err := t.preflightProgramHTTP(ctx, http.MethodGet, in.URL)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+			if rel != nil {
+				defer rel()
+			}
+			outDir := strings.TrimSpace(in.OutDir)
+			if outDir == "" {
+				outDir = t.defaultWorkPath("api_recon_static")
+			}
+			if !filepath.IsAbs(outDir) {
+				outDir = t.defaultWorkPath(outDir)
+			}
+			_ = os.MkdirAll(outDir, 0o755)
+			if rt := t.CRSRuntime(); rt != nil {
+				if u, perr := url.Parse(in.URL); perr == nil && u.Scheme != "" && u.Host != "" {
+					rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: in.URL, Source: "api_recon_static_seed"})
+				}
+			}
+
+			scriptPath := resolveSkillScript("skills", "api-recon", "scripts", "harvest_static.py")
+			out, runErr := runPythonToolWithEnv(ctx, outDir, []string{scriptPath, in.URL, outDir}, t.apiReconPythonEnv(), nil)
+			var harvestedEndpoints, harvestedAuth, harvestedTech int
+			if rt := t.CRSRuntime(); rt != nil {
+				harvestedEndpoints, harvestedAuth, harvestedTech = rt.HarvestReconArtifacts(outDir, t.reconScopeChecker(ctx))
+			}
+			counts := harvestTextArtifactCounts(outDir, []string{"api_static.txt", "routes.txt", "api_inline.txt", "forms.txt", "links.txt"})
+			res := map[string]any{
+				"url":                 in.URL,
+				"out_dir":             outDir,
+				"artifact_counts":     counts,
+				"harvested_endpoints": harvestedEndpoints,
+				"harvested_auth":      harvestedAuth,
+				"harvested_tech":      harvestedTech,
+				"output":              string(out),
+			}
+			if runErr != nil {
+				res["error"] = runErr.Error()
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+// apiReconSpiderMPA executes skills/api-recon/scripts/spider_mpa.py for BFS MPA/HTML crawling
+// and feeds discovered links/forms/endpoints directly into CRSRuntime.
+func (t *ToolSet) apiReconSpiderMPA() actool.CoreTool {
+	return writeTool(
+		"api_recon_spider_mpa",
+		"【MPA/多页面应用爬虫】受控 BFS 爬取认证后或公开站点链接、表单及路由，沉淀 site_map.json 与端点队列（spider_mpa.py）。",
+		obj(map[string]any{
+			"url":               str("起始页面 URL（须在任务 RoE scope 内）"),
+			"out_dir":           str("可选：产物输出目录（默认写入 runDir/api_recon_mpa）"),
+			"cookie":            str("可选：会话 Cookie 头或文件"),
+			"max":               intp("可选：最大抓取页面数（默认 80）"),
+			"depth":             intp("可选：最大爬行深度（默认 3）"),
+			"delay":             str("可选：请求间隔秒数（如 0.1）"),
+			"include":  str("可选：只保留匹配此正则的 URL"),
+			"exclude":  str("可选：排除匹配此正则的 URL（如 logout|signout）"),
+			"insecure": boolp("可选：允许自签名 TLS 证书"),
+		}, "url"),
+		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+			var in struct {
+				URL      string `json:"url"`
+				OutDir   string `json:"out_dir"`
+				Cookie   string `json:"cookie"`
+				Max      int    `json:"max"`
+				Depth    int    `json:"depth"`
+				Delay    string `json:"delay"`
+				Include  string `json:"include"`
+				Exclude  string `json:"exclude"`
+				Insecure bool   `json:"insecure"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+			in.URL = strings.TrimSpace(in.URL)
+			if in.URL == "" {
+				return jsonResult(map[string]any{"error": "url is required"})
+			}
+			rel, err := t.preflightProgramHTTP(ctx, http.MethodGet, in.URL)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+			if rel != nil {
+				defer rel()
+			}
+			outDir := strings.TrimSpace(in.OutDir)
+			if outDir == "" {
+				outDir = t.defaultWorkPath("api_recon_mpa")
+			}
+			if !filepath.IsAbs(outDir) {
+				outDir = t.defaultWorkPath(outDir)
+			}
+			_ = os.MkdirAll(outDir, 0o755)
+			if rt := t.CRSRuntime(); rt != nil {
+				rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: in.URL, Source: "api_recon_mpa_seed"})
+			}
+
+			scriptPath := resolveSkillScript("skills", "api-recon", "scripts", "spider_mpa.py")
+			args := []string{scriptPath}
+			if c := strings.TrimSpace(in.Cookie); c != "" {
+				args = append(args, "--cookie", c)
+			}
+			if in.Max > 0 {
+				args = append(args, "--max", strconv.Itoa(in.Max))
+			} else {
+				args = append(args, "--max", "80")
+			}
+			if in.Depth > 0 {
+				args = append(args, "--depth", strconv.Itoa(in.Depth))
+			} else {
+				args = append(args, "--depth", "3")
+			}
+			if d := strings.TrimSpace(in.Delay); d != "" {
+				args = append(args, "--delay", d)
+			}
+			if inc := strings.TrimSpace(in.Include); inc != "" {
+				args = append(args, "--include", inc)
+			}
+			if exc := strings.TrimSpace(in.Exclude); exc != "" {
+				args = append(args, "--exclude", exc)
+			}
+			if in.Insecure {
+				args = append(args, "--insecure")
+			}
+			args = append(args, in.URL, outDir)
+
+			out, runErr := runPythonToolWithEnv(ctx, outDir, args, t.apiReconPythonEnv(), nil)
+			var harvestedEndpoints, harvestedAuth, harvestedTech int
+			if rt := t.CRSRuntime(); rt != nil {
+				harvestedEndpoints, harvestedAuth, harvestedTech = rt.HarvestReconArtifacts(outDir, t.reconScopeChecker(ctx))
+			}
+			counts := harvestTextArtifactCounts(outDir, []string{"endpoints.txt", "urls.txt", "forms.txt", "links.txt"})
+			res := map[string]any{
+				"url":                 in.URL,
+				"out_dir":             outDir,
+				"artifact_counts":     counts,
+				"harvested_endpoints": harvestedEndpoints,
+				"harvested_auth":      harvestedAuth,
+				"harvested_tech":      harvestedTech,
+				"output":              string(out),
+			}
+			if runErr != nil {
+				res["error"] = runErr.Error()
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+// apiReconRoutePermTree executes extract_route_map.py + build_perm_tree.py over harvested JS
+// bundles to reconstruct frontend admin/RBAC routes and auto-ingest them into CRSRuntime.
+func (t *ToolSet) apiReconRoutePermTree() actool.CoreTool {
+	return writeTool(
+		"api_recon_route_perm_tree",
+		"【前端路由与 RBAC 权限树还原】从 JS bundle 提取路由映射表（route_map.json）并重构权限控制树（permissions_tree.json），挖掘隐藏后台/特权端点。",
+		obj(map[string]any{
+			"js_dir":      str("已采集的 JS 目录（例如 api_recon_static/js 或 jsmap 输出目录）"),
+			"out_dir":     str("可选：输出目录（默认与 js_dir 同级或 runDir/api_recon_perm_tree）"),
+			"role":        str("可选：权限树Stub角色标识（默认 SUPER_ADMIN）"),
+			"config_json": str("可选：同时补丁写入的 config.json 路径"),
+		}, "js_dir"),
+		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+			var in struct {
+				JSDir      string `json:"js_dir"`
+				OutDir     string `json:"out_dir"`
+				Role       string `json:"role"`
+				ConfigJSON string `json:"config_json"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
+			jsDir := strings.TrimSpace(in.JSDir)
+			if jsDir == "" {
+				return jsonResult(map[string]any{"error": "js_dir is required"})
+			}
+			if !filepath.IsAbs(jsDir) {
+				jsDir = t.defaultWorkPath(jsDir)
+			}
+			outDir := strings.TrimSpace(in.OutDir)
+			if outDir == "" {
+				outDir = t.defaultWorkPath("api_recon_perm_tree")
+			} else if !filepath.IsAbs(outDir) {
+				outDir = t.defaultWorkPath(outDir)
+			}
+			_ = os.MkdirAll(outDir, 0o755)
+
+			routeScript := resolveSkillScript("skills", "api-recon", "scripts", "extract_route_map.py")
+			permScript := resolveSkillScript("skills", "api-recon", "scripts", "build_perm_tree.py")
+
+			routeOut, routeErr := runPythonToolWithEnv(ctx, outDir, []string{routeScript, jsDir, outDir}, t.pythonExecEnv(), nil)
+			permArgs := []string{permScript}
+			if role := strings.TrimSpace(in.Role); role != "" {
+				permArgs = append(permArgs, "--role", role)
+			}
+			if cfg := strings.TrimSpace(in.ConfigJSON); cfg != "" {
+				permArgs = append(permArgs, "--config", cfg)
+			}
+			permArgs = append(permArgs, jsDir, outDir)
+			permOut, permErr := runPythonToolWithEnv(ctx, outDir, permArgs, t.pythonExecEnv(), nil)
+
+			var harvestedEndpoints, harvestedAuth, harvestedTech int
+			if rt := t.CRSRuntime(); rt != nil {
+				harvestedEndpoints, harvestedAuth, harvestedTech = rt.HarvestReconArtifacts(outDir, t.reconScopeChecker(ctx))
+			}
+			res := map[string]any{
+				"js_dir":               jsDir,
+				"out_dir":              outDir,
+				"route_map_exists":     fileExists(filepath.Join(outDir, "route_map.json")),
+				"perm_tree_exists":     fileExists(filepath.Join(outDir, "permissions_tree.json")),
+				"harvested_endpoints":  harvestedEndpoints,
+				"harvested_auth":       harvestedAuth,
+				"harvested_tech":       harvestedTech,
+				"extract_route_output": string(routeOut),
+				"build_perm_output":    string(permOut),
+			}
+			if routeErr != nil || permErr != nil {
+				res["errors"] = fmt.Sprintf("route=%v perm=%v", routeErr, permErr)
+			}
+			return jsonResult(res)
+		},
+	)
+}

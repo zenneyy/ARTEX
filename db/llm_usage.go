@@ -3,6 +3,7 @@ package db
 import (
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -107,6 +108,41 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
 	return out, rows.Err()
 }
 
+// TaskUsageProfile is the newest recorded LLM call for one agent lane of a task.
+type TaskUsageProfile struct {
+	Worker      string
+	ProfileName string
+	Model       string
+	Status      string
+	At          time.Time
+}
+
+// LatestTaskUsageProfile returns the newest llm_usage row per worker lane for one task.
+func (d *DB) LatestTaskUsageProfile(taskID string, workers []string) (map[string]TaskUsageProfile, error) {
+	out := map[string]TaskUsageProfile{}
+	if strings.TrimSpace(taskID) == "" || len(workers) == 0 {
+		return out, nil
+	}
+	rows, err := d.Query(`
+SELECT DISTINCT ON (worker) worker, COALESCE(profile_name,''), COALESCE(model,''),
+       COALESCE(status,''), ts
+FROM llm_usage
+WHERE task_id=$1 AND worker=ANY($2)
+ORDER BY worker, ts DESC, id DESC`, taskID, workers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var u TaskUsageProfile
+		if err := rows.Scan(&u.Worker, &u.ProfileName, &u.Model, &u.Status, &u.At); err != nil {
+			return nil, err
+		}
+		out[u.Worker] = u
+	}
+	return out, rows.Err()
+}
+
 // ProfileUsage aggregates the whole ledger's token spend for one LLM profile
 // (global, all tasks). Powers the dashboard's per-profile token card (new source).
 type ProfileUsage struct {
@@ -180,6 +216,38 @@ ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC`)
 		return out[i].ProfileName < out[j].ProfileName
 	})
 	return out, nil
+}
+
+// IntentTokenUsage is per-intent token spend for one exploration.
+type IntentTokenUsage struct {
+	IntentID     int64 `json:"intent_id"`
+	Calls        int   `json:"calls"`
+	InputTokens  int64 `json:"input_tokens"`
+	OutputTokens int64 `json:"output_tokens"`
+}
+
+// TokenByIntent aggregates one exploration's llm_usage rows grouped by intent.
+func (s *ExplorationStore) TokenByIntent() ([]IntentTokenUsage, error) {
+	rows, err := s.db.Query(`
+SELECT intent_id, COUNT(*) AS calls,
+       COALESCE(SUM(input_tokens+cache_read+cache_write),0),
+       COALESCE(SUM(output_tokens),0)
+FROM llm_usage
+WHERE exploration_id=$1 AND intent_id>0
+GROUP BY intent_id ORDER BY intent_id`, s.expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []IntentTokenUsage{}
+	for rows.Next() {
+		var t IntentTokenUsage
+		if err := rows.Scan(&t.IntentID, &t.Calls, &t.InputTokens, &t.OutputTokens); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 
 // ProfileDayUsage is one (profile, UTC calendar day) token bucket for the daily
@@ -331,4 +399,145 @@ func ParseExpID(s string) int64 {
 		return 0
 	}
 	return n
+}
+
+// UsageModelRow is a lifetime aggregate row grouped by (profile_name, model).
+type UsageModelRow struct {
+	ProfileName  string `json:"profile_name"`
+	Model        string `json:"model"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	Calls        int    `json:"calls"`
+}
+
+// UsageByModel returns per-(profile, model) lifetime token totals from llm_usage.
+func (d *DB) UsageByModel() ([]UsageModelRow, error) {
+	rows, err := d.Query(`
+SELECT COALESCE(profile_name,'') AS profile_name, COALESCE(model,'') AS model,
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COUNT(*)
+FROM llm_usage
+GROUP BY profile_name, model
+ORDER BY SUM(input_tokens)+SUM(output_tokens) DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []UsageModelRow{}
+	for rows.Next() {
+		var r UsageModelRow
+		if err := rows.Scan(&r.ProfileName, &r.Model, &r.InputTokens, &r.OutputTokens, &r.Calls); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// TaskUsage holds live token totals for one task_id.
+type TaskUsage struct {
+	TaskID       string `json:"task_id"`
+	Calls        int    `json:"calls"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+}
+
+// UsageByTask returns token totals for one exact task_id.
+func (d *DB) UsageByTask(taskID string) (TaskUsage, error) {
+	u := TaskUsage{TaskID: taskID}
+	err := d.QueryRow(`
+SELECT COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0)
+FROM llm_usage WHERE task_id=$1`, taskID).Scan(&u.Calls, &u.InputTokens, &u.OutputTokens)
+	return u, err
+}
+
+// UsageModelsByTask returns per-model token rows for one task.
+func (d *DB) UsageModelsByTask(taskID string) ([]UsageModelRow, error) {
+	rows, err := d.Query(`
+SELECT COALESCE(profile_name,'') AS profile_name, COALESCE(model,'') AS model,
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COUNT(*)
+FROM llm_usage WHERE task_id=$1
+GROUP BY profile_name, model
+ORDER BY SUM(input_tokens)+SUM(output_tokens) DESC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []UsageModelRow{}
+	for rows.Next() {
+		var r UsageModelRow
+		if err := rows.Scan(&r.ProfileName, &r.Model, &r.InputTokens, &r.OutputTokens, &r.Calls); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// WorkerUsageRow is one task's per-role token breakdown.
+type WorkerUsageRow struct {
+	Worker       string `json:"worker"`
+	Calls        int    `json:"calls"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	CacheRead    int    `json:"cache_read_tokens"`
+}
+
+// UsageByWorkerTask returns per-worker token aggregates for one task.
+func (d *DB) UsageByWorkerTask(taskID string) ([]WorkerUsageRow, error) {
+	rows, err := d.Query(`
+SELECT COALESCE(worker,'') AS worker, COUNT(*),
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0)
+FROM llm_usage WHERE task_id=$1
+GROUP BY worker
+ORDER BY SUM(input_tokens)+SUM(output_tokens) DESC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []WorkerUsageRow{}
+	for rows.Next() {
+		var r WorkerUsageRow
+		if err := rows.Scan(&r.Worker, &r.Calls, &r.InputTokens, &r.OutputTokens, &r.CacheRead); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ProfileModelUsage aggregates usage grouped by profile name and model since a given timestamp.
+type ProfileModelUsage struct {
+	ProfileName      string
+	Model            string
+	Calls            int
+	InputTokens      int64
+	OutputTokens     int64
+	CacheReadTokens  int64
+	CacheWriteTokens int64
+}
+
+// UsageByProfileModelSince aggregates the metering ledger since the given time.
+func (d *DB) UsageByProfileModelSince(since time.Time) ([]ProfileModelUsage, error) {
+	rows, err := d.Query(`
+SELECT COALESCE(profile_name,''), COALESCE(NULLIF(model,''),'(unknown)'), COUNT(*),
+       COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+       COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
+FROM llm_usage
+WHERE ts >= $1
+GROUP BY 1,2`, since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ProfileModelUsage{}
+	for rows.Next() {
+		var u ProfileModelUsage
+		if err := rows.Scan(&u.ProfileName, &u.Model, &u.Calls, &u.InputTokens,
+			&u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
 }

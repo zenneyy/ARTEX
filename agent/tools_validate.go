@@ -1,0 +1,439 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/agent/validators"
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/payload"
+
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+// ssrfoobFactory is an optional process-wide OOB callback provider hook
+// (registered by listener.Manager in Wave 3); when unset, runSSRFValidate uses oastMgr.
+var ssrfoobFactory func(wait time.Duration, token string) (cbBase string, waitFn func(string, time.Duration) bool, cleanup func(), note string, ok bool)
+
+// validate_finding（v0.4.92 验证层冲刺）：按漏洞类别跑程序化验证探针并对响应做
+// 机械断言——XBOW validators / AIxCC PoV 范式的平台落地。与 evidence_check 的
+// 静态 13 项互补：这里发真实探针（走出口代理+流量录制），输出机器可判定的
+// verdict 与证据标记 validate:<token>:pass，引用进 report_finding 即完成机验闭环。
+//
+// 作为工具（而非 server 内部钩子）是有意的：探针是对目标的主动请求，走 guard
+// 的 PreToolUse 审查链（规则+Judge），探针响应进证据回验台账，全部与普通工具
+// 同一纪律。v1 非阻断：validator 结果是加分证据，不影响上报路径。
+func (t *ToolSet) validateFinding() actool.CoreTool {
+	return writeTool("validate_finding",
+		"按漏洞类别自动跑程序化验证探针（XBOW validators 范式）：注入唯一 token 变体并对响应做机械断言，输出机器可判定的 pass/warn/fail 与证据标记。"+
+			"当前支持：RCE/命令注入、XSS、SSRF、SQL注入(报错/布尔/延时)、目录穿越/任意文件读、SSTI模板注入、开放重定向、JWT/Auth 绕过、XXE、反序列化(OOB/报错)、原型链污染、CRLF/HTTP走私、CORS 配置缺陷；支持 query/form/json/xml/multipart/header/cookie/path 全位置注入。"+
+			"pass 时自动晋升 Verified 原语并输出证据标记 validate:<token>:pass——将其原样写进 report_finding 的 evidence，即完成机验与利用链双闭环。",
+		obj(map[string]any{
+			"vulnclass": map[string]any{
+				"type":        "string",
+				"description": "漏洞类别（RCE/XSS/SSRF/SQLi/目录穿越/SSTI/开放重定向/JWT越权/XXE/Deserialization/PrototypePollution/CRLF/CORS）",
+			},
+			"url":      map[string]any{"type": "string", "description": "含参数或目标路径的 URL；探针按 param_in 注入到对应位置"},
+			"param":    map[string]any{"type": "string", "description": "要注入的参数/字段/Header/Cookie 名（cors/xml-body/auth 场景可省略）"},
+			"param_in": map[string]any{"type": "string", "description": "可选：注入位置 query(默认)|form|json|xml|multipart|header|cookie|path"},
+			"method":   map[string]any{"type": "string", "description": "可选：HTTP 方法（GET/POST/PUT/PATCH/DELETE 等；form/json/xml/multipart 缺省自动用 POST）"},
+			"headers":  map[string]any{"type": "object", "description": "可选：附加 HTTP 请求头（如 Cookie / Authorization / Content-Type）"},
+			"body":     map[string]any{"type": "string", "description": "可选：请求体模板（JSON/XML/Form 基线；若含 {payload} 占位符将原样替换）"},
+			"payload": map[string]any{
+				"type":        "string",
+				"description": "可选：前置验证 payload（自动置于内建探针集之前优先检测）",
+			},
+			"wait_seconds": map[string]any{
+				"type":        "integer",
+				"description": "可选：SSRF/XXE/反序列化 OOB 回连等待秒数（默认 8，3-30）",
+			},
+			"insecure": map[string]any{
+				"type":        "boolean",
+				"description": "可选：跳过 TLS 证书校验（自签名目标用）",
+			},
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				VulnClass   string            `json:"vulnclass"`
+				URL         string            `json:"url"`
+				Param       string            `json:"param"`
+				ParamIn     string            `json:"param_in"`
+				Method      string            `json:"method"`
+				Headers     map[string]string `json:"headers"`
+				Body        string            `json:"body"`
+				Payload     string            `json:"payload"`
+				WaitSeconds int               `json:"wait_seconds"`
+				Insecure    bool              `json:"insecure"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(fmt.Sprintf("参数解析失败: %v", err)), nil
+			}
+			vc := db.NormalizeVulnClass(a.VulnClass)
+			lowRaw := strings.ToLower(strings.TrimSpace(a.VulnClass) + " " + vc)
+			if strings.TrimSpace(a.URL) == "" {
+				return actool.Errorf("url 必填"), nil
+			}
+			var runner string
+			switch {
+			case strings.Contains(lowRaw, "xxe") || strings.Contains(lowRaw, "外部实体"):
+				runner = "xxe"
+			case strings.Contains(lowRaw, "deserial") || strings.Contains(lowRaw, "反序列化") || strings.Contains(lowRaw, "pickle") || strings.Contains(lowRaw, "gadget"):
+				runner = "deserialization"
+			case strings.Contains(lowRaw, "proto") || strings.Contains(lowRaw, "原型"):
+				runner = "prototype_pollution"
+			case strings.Contains(lowRaw, "crlf") || strings.Contains(lowRaw, "smuggl") || strings.Contains(lowRaw, "desync") || strings.Contains(lowRaw, "走私") || strings.Contains(lowRaw, "响应拆分"):
+				runner = "crlf"
+			case strings.Contains(lowRaw, "cors") || strings.Contains(lowRaw, "跨域资源"):
+				runner = "cors"
+			case strings.Contains(lowRaw, "sql") || vc == "SQL注入":
+				runner = "sqli"
+			case strings.Contains(lowRaw, "ssti") || strings.Contains(lowRaw, "模板"):
+				runner = "ssti"
+			case strings.Contains(lowRaw, "travers") || strings.Contains(lowRaw, "lfi") || strings.Contains(lowRaw, "穿越") || strings.Contains(lowRaw, "文件读取"):
+				runner = "traversal"
+			case strings.Contains(lowRaw, "redirect") || strings.Contains(lowRaw, "重定向"):
+				runner = "redirect"
+			case strings.Contains(lowRaw, "jwt") || strings.Contains(lowRaw, "auth") || strings.Contains(lowRaw, "越权") || strings.Contains(lowRaw, "未授权"):
+				runner = "auth"
+			case vc == "RCE" || vc == "注入" || vc == "命令注入" || vc == "代码注入":
+				runner = "rce"
+			case vc == "XSS":
+				runner = "xss"
+			case vc == "SSRF":
+				runner = "ssrf"
+			default:
+				return actool.Errorf(fmt.Sprintf("类别 %q（归一自 %q）暂无自动 validator；请用独立复现意图补证据", vc, a.VulnClass)), nil
+			}
+			paramIn := strings.ToLower(strings.TrimSpace(a.ParamIn))
+			if paramIn == "" {
+				paramIn = "query"
+			}
+			switch paramIn {
+			case "query", "form", "json", "xml", "multipart", "header", "cookie", "path":
+			default:
+				return actool.Errorf(fmt.Sprintf("不支持的 param_in %q；支持 query|form|json|xml|multipart|header|cookie|path", a.ParamIn)), nil
+			}
+			if runner != "auth" && runner != "cors" && runner != "xxe" && runner != "crlf" && runner != "deserialization" && strings.TrimSpace(a.Param) == "" {
+				return actool.Errorf("param 必填（auth/cors/xxe/crlf/deserialization 类别可省略）"), nil
+			}
+			spec := validators.TargetSpec{
+				Method:   strings.ToUpper(strings.TrimSpace(a.Method)),
+				ParamIn:  paramIn,
+				Headers:  a.Headers,
+				BaseBody: a.Body,
+			}
+			if strings.TrimSpace(a.Payload) != "" {
+				spec.CustomPayloads = []string{a.Payload}
+			}
+			preMethod := spec.Method
+			if preMethod == "" {
+				switch paramIn {
+				case "form", "json", "xml", "multipart":
+					preMethod = http.MethodPost
+				default:
+					preMethod = http.MethodGet
+				}
+			}
+			relSlot, pErr := t.preflightProgramHTTP(ctx, preMethod, a.URL)
+			if pErr != nil {
+				return actool.Errorf(fmt.Sprintf("target rejected by scope/program guard: %v", pErr)), nil
+			}
+			defer relSlot()
+			if err := verifyProxiedTargetIPs(ctx, t.taskID, a.URL); err != nil {
+				return actool.Errorf(fmt.Sprintf("target rejected by RoE/SSRF guard: %v", err)), nil
+			}
+			client, err := t.buildHTTPClient(nil, false, a.Insecure, 30*time.Second)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("构建探针客户端失败: %v", err)), nil
+			}
+
+			token := validators.NewToken()
+			tb := GetTaskBlackboard(t.taskID)
+			hostIntel := tb.QueryHostIntelligence(extractHostFromRawURL(a.URL), a.URL)
+			spec.WAFVendor = hostIntel.KnownWAF
+			if hostIntel.KnownWAF != "" && len(spec.CustomPayloads) == 0 {
+				var warm []string
+				for _, c := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+					VulnClass: runner,
+					WAFVendor: hostIntel.KnownWAF,
+					Nonce:     token,
+					BaseValue: "1",
+				}) {
+					warm = append(warm, c.Payload)
+				}
+				for _, wb := range hostIntel.WinningBypasses {
+					if wb.Encoding != "" && len(warm) > 0 {
+						warm = append([]string{payload.TransformWebPayload(warm[0], wb.Encoding)}, warm...)
+					}
+				}
+				if len(warm) > 0 {
+					spec.CustomPayloads = warm
+				}
+			}
+			var res *validators.Result
+			switch runner {
+			case "rce":
+				res = validators.RunRCE(ctx, client, a.URL, a.Param, token, spec)
+			case "xss":
+				res = validators.RunXSS(ctx, client, a.URL, a.Param, token, validators.XSSOptions{
+					Browser:  true,
+					ProxyURL: t.egressProxy,
+					Spec:     &spec,
+				})
+			case "ssrf":
+				res = t.runSSRFValidate(ctx, client, a.URL, a.Param, token, a.WaitSeconds, &spec)
+			case "sqli":
+				res = validators.RunSQLi(ctx, client, a.URL, a.Param, token, spec)
+			case "traversal":
+				res = validators.RunTraversal(ctx, client, a.URL, a.Param, token, spec)
+			case "ssti":
+				res = validators.RunSSTI(ctx, client, a.URL, a.Param, token, spec)
+			case "redirect":
+				res = validators.RunOpenRedirect(ctx, client, a.URL, a.Param, token, spec)
+			case "auth":
+				res = validators.RunAuthBypass(ctx, client, a.URL, a.Param, token, spec)
+			case "xxe":
+				oob, cleanup := t.buildValidatorOOB("xxe-val-"+token, token, a.WaitSeconds)
+				if cleanup != nil {
+					defer cleanup()
+				}
+				res = validators.RunXXE(ctx, client, a.URL, a.Param, token, oob, spec)
+			case "deserialization":
+				oob, cleanup := t.buildValidatorOOB("deser-val-"+token, token, a.WaitSeconds)
+				if cleanup != nil {
+					defer cleanup()
+				}
+				res = validators.RunDeserialization(ctx, client, a.URL, a.Param, token, oob, spec)
+			case "prototype_pollution":
+				res = validators.RunPrototypePollution(ctx, client, a.URL, a.Param, token, spec)
+			case "crlf":
+				res = validators.RunHTTPDesyncCRLF(ctx, client, a.URL, a.Param, token, spec)
+			case "cors":
+				res = validators.RunCORS(ctx, client, a.URL, a.Param, token, spec)
+			}
+
+			var regPrimID string
+			if res != nil {
+				winTech := ""
+				var firstErrSample string
+				for _, pr := range res.Probes {
+					if pr.Hit && winTech == "" {
+						winTech = pr.Name
+					}
+					if !pr.Hit && firstErrSample == "" && strings.Contains(pr.Detail, "WAF") {
+						firstErrSample = pr.Detail
+					}
+				}
+				outcomeCls := FailNone
+				if res.RateLimited {
+					outcomeCls = FailRateLimited
+				} else if res.WAFBlocked || (res.Verdict == validators.VerdictFail && firstErrSample != "") {
+					outcomeCls = FailWAFBlock
+				}
+				if outcomeCls != FailNone {
+					pivots := []string{"rotate_egress", "waf_evasion_encoding"}
+					if outcomeCls == FailRateLimited {
+						pivots = []string{"rotate_egress", "throttle_rps"}
+					}
+					tb.RecordFailure(FailureClassification{
+						Class:     outcomeCls,
+						WAFVendor: hostIntel.KnownWAF,
+						Pivots:    pivots,
+						Directive: "Validator observed rate-limit/WAF blocking (" + firstErrSample + "); rotate egress or mutate encoding/Content-Type.",
+					})
+				}
+				tb.RecordAttemptOutcome(AttemptOutcome{
+					Host:            extractHostFromRawURL(a.URL),
+					WAFVendor:       hostIntel.KnownWAF,
+					EndpointPattern: a.URL,
+					ToolName:        "validate_finding",
+					Class:           outcomeCls,
+					Success:         res.Verdict == validators.VerdictPass,
+					Technique:       winTech,
+					ErrorSample:     firstErrSample,
+				})
+			}
+			if res != nil && res.Verdict == validators.VerdictPass {
+				res.Marker = MintValidationMarkerWithNonce(t.taskID, "validate", res.Token)
+				pClass := ClassCodeExecution
+				switch runner {
+				case "ssrf":
+					pClass = ClassSSRFPivot
+				case "auth", "cors", "crlf":
+					pClass = ClassAuthBypass
+				case "traversal", "redirect", "xxe":
+					pClass = ClassArbitraryRead
+				case "sqli":
+					pClass = ClassInfoLeak
+				}
+				yields := []Capability{
+					{Type: "VALIDATED_VULN", Key: strings.ToUpper(runner), Value: res.Marker},
+				}
+				if rt := t.CRSRuntime(); len(res.Credentials) > 0 {
+					for _, cr := range res.Credentials {
+						prov := strings.ToUpper(cr.Provider)
+						if ak := cr.Fields["AccessKeyId"]; ak != "" {
+							yields = append(yields, Capability{Type: "SECRET", Key: "AWS_ACCESS_KEY_ID", Value: ak})
+							if rt != nil {
+								rt.RecordAuthArtifact(CRSAuthArtifact{
+									Kind:          "api_key",
+									PrincipalTier: "cloud_" + cr.Provider,
+									Header:        "X-AWS-AccessKeyId",
+									Value:         ak,
+									OriginURL:     a.URL,
+								})
+							}
+						}
+						if sk := cr.Fields["SecretAccessKey"]; sk != "" {
+							yields = append(yields, Capability{Type: "SECRET", Key: "AWS_SECRET_ACCESS_KEY", Value: sk})
+							if rt != nil {
+								rt.RecordAuthArtifact(CRSAuthArtifact{
+									Kind:          "api_key",
+									PrincipalTier: "cloud_" + cr.Provider,
+									Header:        "X-AWS-SecretAccessKey",
+									Value:         sk,
+									OriginURL:     a.URL,
+								})
+							}
+						}
+						if st := cr.Fields["SessionToken"]; st != "" {
+							yields = append(yields, Capability{Type: "SECRET", Key: "AWS_SESSION_TOKEN", Value: st})
+							if rt != nil {
+								rt.RecordAuthArtifact(CRSAuthArtifact{
+									Kind:          "bearer",
+									PrincipalTier: "cloud_" + cr.Provider,
+									Header:        "X-AWS-SessionToken",
+									Value:         st,
+									OriginURL:     a.URL,
+								})
+							}
+						}
+						if tok := cr.Fields["access_token"]; tok != "" {
+							yields = append(yields, Capability{Type: "SECRET", Key: prov + "_ACCESS_TOKEN", Value: tok})
+							if rt != nil {
+								rt.RecordAuthArtifact(CRSAuthArtifact{
+									Kind:          "bearer",
+									PrincipalTier: "cloud_" + cr.Provider,
+									Header:        "Authorization",
+									Value:         "Bearer " + tok,
+									OriginURL:     a.URL,
+								})
+							}
+						}
+					}
+				}
+				prim := t.persistPrimitive(0, Primitive{
+					Class:      pClass,
+					Name:       fmt.Sprintf("Validated %s on %s [%s]", strings.ToUpper(runner), a.URL, a.Param),
+					Confidence: "verified",
+					Yields:     yields,
+					Context: map[string]any{
+						"url":         a.URL,
+						"param":       a.Param,
+						"param_in":    paramIn,
+						"method":      preMethod,
+						"marker":      res.Marker,
+						"source_tool": "validate_finding",
+					},
+				}, true)
+				regPrimID = prim.ID
+			}
+
+			respMap := map[string]any{
+				"class":   res.Class,
+				"verdict": string(res.Verdict),
+				"token":   res.Token,
+				"marker":  res.Marker,
+				"probes":  res.Probes,
+				"note":    res.Note,
+				"hint":    hintFor(res),
+			}
+			if regPrimID != "" {
+				respMap["primitive_id"] = regPrimID
+			}
+			if len(res.Credentials) > 0 {
+				respMap["credentials"] = res.Credentials
+			}
+			out, _ := json.Marshal(respMap)
+			return actool.Text(string(out)), nil
+		})
+}
+
+func hintFor(res *validators.Result) string {
+	switch res.Verdict {
+	case validators.VerdictPass:
+		return "把证据标记 " + res.Marker + " 原样写进 report_finding 的 evidence（机验闭环），并把探针结果摘要并入证据描述。"
+	case validators.VerdictWarn:
+		return "部分信号确认但缺执行级证据：" + res.Note + " 可用浏览器 MCP/带外手段补强后再上报。"
+	default:
+		return "本组探针未命中（不代表漏洞不存在）：换注入上下文/编码方式重试，或用独立复现意图补人工证据。"
+	}
+}
+
+// buildValidatorOOB provisions a shared OOB listener or OAST callback for SSRF, XXE, and deserialization validators.
+func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) (validators.SSRFOOB, func()) {
+	wait := 8 * time.Second
+	if waitSeconds > 0 {
+		wait = time.Duration(min(max(waitSeconds, 3), 30)) * time.Second
+	}
+	if ssrfoobFactory != nil {
+		if cbBase, waitFn, cleanup, note, ok := ssrfoobFactory(wait, token); ok {
+			return validators.SSRFOOB{
+				Base:    cbBase,
+				Note:    note,
+				Wait:    wait,
+				WaitOOB: waitFn,
+			}, cleanup
+		}
+	}
+	if oastMgr != nil {
+		tok, err := oastMgr.Mint(t.taskID, labelPrefix, 2*time.Minute)
+		if err == nil {
+			cbBase := strings.TrimRight(tok.CallbackURL, "/")
+			var altURLs []string
+			if tok.CallbackLDAP != "" {
+				altURLs = append(altURLs, tok.CallbackLDAP)
+			}
+			if tok.CallbackRMI != "" {
+				altURLs = append(altURLs, tok.CallbackRMI)
+			}
+			if tok.CallbackDNS != "" {
+				altURLs = append(altURLs, "http://"+tok.CallbackDNS)
+			}
+			return validators.SSRFOOB{
+				Base:     cbBase,
+				AltBases: altURLs,
+				Wait:     wait,
+				WaitOOB: func(_ string, timeout time.Duration) bool {
+					deadline := time.Now().Add(timeout)
+					for time.Now().Before(deadline) {
+						if hits, err := oastMgr.Poll(t.taskID, tok.Token, 0, 10); err == nil && len(hits) > 0 {
+							return true
+						}
+						time.Sleep(500 * time.Millisecond)
+					}
+					return false
+				},
+			}, nil
+		}
+	}
+	return validators.SSRFOOB{
+		Note: "回连监听器未启用，OOB 探针跳过，仅跑响应型探针。",
+	}, nil
+}
+
+// runSSRFValidate 把 listener 回连通道接到 validators.RunSSRF（工具层职责：
+// 起临时监听、解析回连地址、按 token 查会话 Preview，验证完即停）。
+// 监听不可用时不阻断——OOB 探针跳过，响应型探针照跑。
+func (t *ToolSet) runSSRFValidate(ctx context.Context, client *http.Client, targetURL, param, token string, waitSeconds int, spec *validators.TargetSpec) *validators.Result {
+	oob, cleanup := t.buildValidatorOOB("ssrf-val-"+token, token, waitSeconds)
+	if cleanup != nil {
+		defer cleanup()
+	}
+	oob.Spec = spec
+	return validators.RunSSRF(ctx, client, targetURL, param, token, oob)
+}

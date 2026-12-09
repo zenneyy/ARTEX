@@ -1,0 +1,11 @@
+{
+  "source": "https://github.com/morluto/rea",
+  "license": "MIT",
+  "upstream_skill": ".agents/skills/reverse-engineer-anything",
+  "pin": "eac728f39d5daa45654ba29363b13fe45a383973",
+  "fetched_at": "2026-12-01T13:14:06+00:00",
+  "note": "由 scripts/sync-rea-skills.sh 维护：pin 不变且上游未变时内容稳定（幂等）；更新 pin 后重跑脚本即可刷新镜像与本文件。",
+  "files": [
+    { "local": "skills/rea-binary-reversing/references/upstream/native-and-artifacts.md", "upstream": ".agents/skills/reverse-engineer-anything/references/native-and-artifacts.md", "blob_sha1": "6969154a599f74d9d3a4b7ae53dcf1c6e731f459" },    { "local": "skills/rea-app-behavior-analysis/references/upstream/runtime-observation.md", "upstream": ".agents/skills/reverse-engineer-anything/references/runtime-observation.md", "blob_sha1": "4522dc7453b8f70f7d4052a486e20d2604f05067" },    { "local": "skills/rea-app-behavior-analysis/references/upstream/android-applications.md", "upstream": ".agents/skills/reverse-engineer-anything/references/android-applications.md", "blob_sha1": "b440aaab6167c943bcb7f0cb8f948631b379b0ce" },    { "local": "skills/rea-app-behavior-analysis/references/upstream/javascript-applications.md", "upstream": ".agents/skills/reverse-engineer-anything/references/javascript-applications.md", "blob_sha1": "209e32d7ae4b0035068f7a338ab7fa7a82ae6a1d" },    { "local": "skills/rea-vuln-verification/references/upstream/evidence-workflows.md", "upstream": ".agents/skills/reverse-engineer-anything/references/evidence-workflows.md", "blob_sha1": "157129ddb6cde3679f3d5ad9c110bd10cbd8308d" }
+  ]
+}

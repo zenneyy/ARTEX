@@ -19,13 +19,25 @@ SINKS_TAXONOMY = {
         "gets", "bcopy"
     ],
     "CODE_EXECUTION": [
-        "system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execve"
+        "system", "popen", "execl", "execlp", "execle", "execv", "execvp", "execvpe", "execve",
+        "os.system", "subprocess.Popen", "subprocess.run", "subprocess.call",
+        "Runtime.getRuntime().exec", "ProcessBuilder",
+        "eval", "Function", "child_process.exec", "child_process.execSync", "exec.Command",
+        "Command::new", "shell_exec", "passthru", "unserialize"
     ],
     "ARBITRARY_READ": [
-        "fopen", "open", "readlink", "unlink", "remove", "access"
+        "fopen", "open", "readlink", "unlink", "remove", "access",
+        "fs.readFile", "fs.readFileSync", "os.ReadFile", "os.Open", "file_get_contents"
+    ],
+    "SSRF_PIVOT": [
+        "curl_easy_setopt", "requests.get", "requests.post", "urllib.request.urlopen",
+        "fetch", "axios", "http.Get", "http.Post", "openConnection", "reqwest::get"
     ],
     "FORMAT_STRING": [
         "printf", "fprintf", "sprintf", "vprintf", "vfprintf", "syslog"
+    ],
+    "DESERIALIZATION": [
+        "readObject", "pickle.loads", "yaml.load", "yaml.unsafe_load"
     ],
     "ALLOCATION_OVERFLOW": [
         "malloc", "calloc", "realloc"
@@ -37,7 +49,9 @@ SINKS_TAXONOMY = {
 
 SOURCES_TAXONOMY = [
     "recv", "recvfrom", "read", "readlink", "fgets", "fread", "getenv",
-    "main", "LLVMFuzzerTestOneInput", "socket_read", "http_read"
+    "main", "LLVMFuzzerTestOneInput", "socket_read", "http_read",
+    "request.args.get", "request.form.get", "request.get_json", "input",
+    "getParameter", "getHeader", "r.FormValue", "r.URL.Query"
 ]
 
 SANITIZERS_REGEX = re.compile(
@@ -91,9 +105,9 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
             if not nx.has_path(G, src, sink_func):
                 continue
 
-            # Retrieve simple paths up to cutoff length 8 to avoid path explosion
+            # Retrieve simple paths up to deeper cutoff length 16 for multi-hop call chains
             try:
-                paths = list(nx.all_simple_paths(G, src, sink_func, cutoff=8))
+                paths = list(nx.all_simple_paths(G, src, sink_func, cutoff=16))
             except Exception:
                 paths = []
 
@@ -103,15 +117,33 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
                     continue
                 seen_chains.add(chain_key)
 
-                # Trace detailed hop information
+                # Trace detailed hop information + parameter-index / return-value taint bindings
                 call_trace = []
                 is_sanitized = False
+                caller_tainted_params = {p.get("name", "") for p in G.nodes[src].get("parameters", []) if p.get("name")}
+                if not caller_tainted_params:
+                    caller_tainted_params = {"*"}
 
                 for i in range(len(path) - 1):
                     caller = path[i]
                     callee = path[i+1]
                     edge_data = G.get_edge_data(caller, callee, default={})
-                    
+                    caller_node = G.nodes[caller] if caller in G.nodes else {}
+
+                    # Forward intra-procedural def-use & return-value taint propagation inside caller
+                    if "*" not in caller_tainted_params:
+                        expanded_taint = set(caller_tainted_params)
+                        for assign in caller_node.get("assignments", []):
+                            expr_s = str(assign.get("expr", ""))
+                            if any(re.search(r"\b" + re.escape(tv) + r"\b", expr_s) for tv in expanded_taint):
+                                if assign.get("target"):
+                                    expanded_taint.add(assign["target"])
+                        # Also check return-value taint forwarding if caller calls helper assigning a variable
+                        for c_item in caller_node.get("assignments", []):
+                            if f"{callee}(" in str(c_item.get("expr", "")) and c_item.get("target"):
+                                expanded_taint.add(c_item["target"])
+                        caller_tainted_params = expanded_taint
+
                     hop_file = edge_data.get("file", "")
                     hop_line = edge_data.get("line", 0)
                     hop_args = edge_data.get("args", [])
@@ -120,12 +152,28 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
                     if raw_call and SANITIZERS_REGEX.search(raw_call):
                         is_sanitized = True
 
+                    # Map tainted arguments at caller into callee's formal parameter names by index
+                    callee_params = G.nodes[callee].get("parameters", []) if callee in G.nodes else []
+                    bound_params = []
+                    for arg_idx, arg_expr in enumerate(hop_args):
+                        tainted_hit = ("*" in caller_tainted_params) or any(
+                            re.search(r"\b" + re.escape(tv) + r"\b", str(arg_expr))
+                            for tv in caller_tainted_params
+                        )
+                        if tainted_hit and arg_idx < len(callee_params):
+                            cname = callee_params[arg_idx].get("name", "")
+                            if cname:
+                                bound_params.append(cname)
+                    if bound_params:
+                        caller_tainted_params = set(bound_params)
+
                     call_trace.append({
                         "caller": caller,
                         "callee": callee,
                         "file": hop_file,
                         "line": hop_line,
                         "args": hop_args,
+                        "bound_params": bound_params,
                         "raw_call": raw_call
                     })
 

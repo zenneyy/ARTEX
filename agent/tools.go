@@ -1,11 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/remediation"
@@ -53,13 +57,36 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // ToolSet exposes the PG-backed dual graph (asset + exploration) to an LLM agent.
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
-	findingRecorder FindingRecorder
-	as              *db.AssetStore   // asset store (optional; nil = asset tools not available)
+	findingRecorder      FindingRecorder
+	findingAuditor       FindingAuditor
+	artifactRecorder     ArtifactRecorder
+	ScopeWriteGuard      bool
+	ScopeInheritWrites   bool
+	CrossTaskNotifyDedup bool
+	egressProxy          string
+	egressCA             string
+	programProfile       *db.ProgramProfile
+	programHandle        string
+	dryRun               bool
+	programAllowedHosts  []string
+	programDeniedHosts   []string
+	programWindowStart   string
+	programWindowEnd     string
+	programLoc           *time.Location
+	programMaxConcurrent int
+	vision               bool
+	runDir               string
+	retiredThisRun       int
+	as                   *db.AssetStore   // asset store (optional; nil = asset tools not available)
 	cs              *db.CompanyStore // company store (optional)
 	ts              *db.ExplorationStore
 	ps              *db.PrimitiveStore // persistent PostgreSQL primitive store
+	crsRuntime      *CRSRuntime        // shared task CRS runtime (lazy fallback to GetTaskCRSRuntime when taskID>0)
 	primitiveGraph  *PrimitiveGraph    // typed exploit capability & chaining graph
 	fuzzMgr         *FuzzManager       // continuous fuzzing daemon session manager
+	apiFuzzMgr      *APIFuzzManager    // continuous stateful API fuzzing engine manager
+	crashMu         sync.Mutex
+	crashReg        *CrashBucketRegistry // per-task isolated crash deduplication registry
 	sandboxMgr      *sandbox.SandboxManager // ephemeral sandbox verification cluster manager
 	remediationEng  *remediation.RemediationEngine // automated dual-use remediation & patching engine
 	worker          string
@@ -114,7 +141,17 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// taskCredResolver resolves task-level named credential pools (#24).
+	taskCredResolver TaskCredentialResolver
+	hostEnv          *HostEnvCallbacks
+	attributions     func() map[string]any
 }
+
+// SetAttributions wires the Guard failure-attribution reader for graph_overview.
+func (t *ToolSet) SetAttributions(fn func() map[string]any) { t.attributions = fn }
+
+// SetTaskCredentialResolver injects the task credential pool resolver.
+func (t *ToolSet) SetTaskCredentialResolver(r TaskCredentialResolver) { t.taskCredResolver = r }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
 // by the main-agent chat, so runtime-added goals are announced to the planner by name.
@@ -149,8 +186,19 @@ func (t *ToolSet) SetFuzzManager(fm *FuzzManager) { t.fuzzMgr = fm }
 func (t *ToolSet) FuzzMgr() *FuzzManager {
 	if t.fuzzMgr == nil {
 		t.fuzzMgr = NewFuzzManager()
+		if t.taskID > 0 {
+			t.fuzzMgr.SetTaskID(t.taskID)
+		}
 	}
 	return t.fuzzMgr
+}
+
+// APIFuzzMgr returns the active APIFuzzManager, initializing a default if nil.
+func (t *ToolSet) APIFuzzMgr() *APIFuzzManager {
+	if t.apiFuzzMgr == nil {
+		t.apiFuzzMgr = NewAPIFuzzManager()
+	}
+	return t.apiFuzzMgr
 }
 
 // SetSandboxManager attaches the ephemeral sandbox verification cluster manager.
@@ -173,6 +221,7 @@ func (t *ToolSet) AttachCRSRuntime(rt *CRSRuntime) {
 	if t == nil || rt == nil {
 		return
 	}
+	t.crsRuntime = rt
 	if rt.PG != nil {
 		t.primitiveGraph = rt.PG
 	}
@@ -182,12 +231,57 @@ func (t *ToolSet) AttachCRSRuntime(rt *CRSRuntime) {
 	if rt.FuzzMgr != nil {
 		t.fuzzMgr = rt.FuzzMgr
 	}
+	if rt.APIFuzzMgr != nil {
+		t.apiFuzzMgr = rt.APIFuzzMgr
+	}
 	if rt.SandboxMgr != nil {
 		t.sandboxMgr = rt.SandboxMgr
 	}
 	if rt.RemEng != nil {
 		t.remediationEng = rt.RemEng
 	}
+}
+
+// CRSRuntime returns the attached shared runtime or resolves the task's global runtime.
+func (t *ToolSet) CRSRuntime() *CRSRuntime {
+	if t == nil {
+		return nil
+	}
+	if t.crsRuntime != nil {
+		return t.crsRuntime
+	}
+	if t.taskID > 0 {
+		rt := GetTaskCRSRuntime(t.taskID, t.ps)
+		t.crsRuntime = rt
+		return rt
+	}
+	return nil
+}
+
+// persistPrimitive ensures the PrimitiveGraph store is attached when available and persists
+// a primitive via pg.Register alone (avoiding duplicate Insert calls). Optionally emits
+// crs_primitive_verified when notifyVerified is true and confidence == "verified".
+func (t *ToolSet) persistPrimitive(assetID int64, p Primitive, notifyVerified bool) Primitive {
+	pg := t.PrimitiveGraph()
+	if pg == nil {
+		return p
+	}
+	if !pg.HasStore() && t.ps != nil && t.taskID > 0 {
+		pg.AttachStore(t.taskID, t.ps)
+	}
+	if assetID > 0 && p.AssetID <= 0 {
+		p.AssetID = assetID
+	}
+	if t.ownerNode > 0 && p.SourceNode <= 0 {
+		p.SourceNode = t.ownerNode
+	}
+	registered := pg.Register(p)
+	if notifyVerified && strings.EqualFold(registered.Confidence, "verified") {
+		if rt := t.CRSRuntime(); rt != nil {
+			rt.EmitEvent("crs_primitive_verified", registered.ID, fmt.Sprintf("%s (%s)", registered.Name, registered.Class))
+		}
+	}
+	return registered
 }
 
 // RemediationEng returns the active RemediationEngine, initializing a default if nil.
@@ -243,7 +337,56 @@ func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 
 // SetTaskID sets the PG task id on this ToolSet so that report_finding can
 // dual-write to the standalone findings table (which survives task deletion).
-func (t *ToolSet) SetTaskID(id int64) { t.taskID = id }
+func (t *ToolSet) SetTaskID(id int64) {
+	t.taskID = id
+	if t.programProfile != nil {
+		ConfigureProgramRPS(id, t.programProfile.RPS)
+	}
+}
+
+// SetProgramProfile injects the per-task SRC/bounty program profile. Nil clears limits.
+func (t *ToolSet) SetProgramProfile(p *db.ProgramProfile) {
+	t.programProfile = p
+	if t.taskID > 0 {
+		RegisterTaskProgramProfile(t.taskID, p)
+	}
+	if p == nil || p.IsZero() {
+		t.programHandle, t.dryRun = "", false
+		t.programAllowedHosts, t.programDeniedHosts = nil, nil
+		t.programWindowStart, t.programWindowEnd, t.programLoc = "", "", nil
+		t.programMaxConcurrent = 0
+		if t.taskID > 0 {
+			ConfigureProgramRPS(t.taskID, 0)
+		}
+		return
+	}
+	t.programHandle, t.dryRun = strings.TrimSpace(p.Handle), p.DryRun
+	t.programAllowedHosts, t.programDeniedHosts = p.AllowedHosts, p.DeniedHosts
+	t.programWindowStart, t.programWindowEnd = p.WindowStart, p.WindowEnd
+	t.programMaxConcurrent = p.MaxConcurrent
+	t.programLoc = time.Local
+	if strings.TrimSpace(p.Timezone) != "" {
+		if loc, err := time.LoadLocation(strings.TrimSpace(p.Timezone)); err == nil {
+			t.programLoc = loc
+		}
+	}
+	if t.taskID > 0 {
+		ConfigureProgramRPS(t.taskID, p.RPS)
+	}
+}
+
+// SetRunDir sets this run's working directory (base for save_evidence / code audit / jsaudit).
+func (t *ToolSet) SetRunDir(dir string) { t.runDir = dir }
+
+// SetArtifactRecorder wires the host-side artifact persistence implementation.
+func (t *ToolSet) SetArtifactRecorder(r ArtifactRecorder) { t.artifactRecorder = r }
+
+// SetScopeFlags sets authorization-scope write guard and cross-task dedup toggles.
+func (t *ToolSet) SetScopeFlags(scopeGuard, scopeInheritWrites, crossTaskNotifyDedup bool) {
+	t.ScopeWriteGuard = scopeGuard
+	t.ScopeInheritWrites = scopeInheritWrites
+	t.CrossTaskNotifyDedup = crossTaskNotifyDedup
+}
 
 // SetCoverageEnabled records whether this task has the asset-coverage feature on
 // (default enabled). Passing false makes graphOverviewData omit the coverage block
@@ -366,6 +509,16 @@ func readTool(name, desc string, schema map[string]any, run func(context.Context
 	})
 }
 
+func rawWriteTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name: name, Description: desc, Schema: schema, RawInput: true,
+		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			return run(ctx, in)
+		},
+	})
+}
+
 func writeTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name: name, Description: desc, Schema: schema,
@@ -430,6 +583,21 @@ func (t *ToolSet) graphOverview() actool.CoreTool {
 // an empty context and always needs this first).
 func (t *ToolSet) graphOverviewData() map[string]any {
 	out := map[string]any{}
+	if t == nil || t.ts == nil {
+		var tid int64
+		var pg *PrimitiveGraph
+		if t != nil {
+			tid = t.taskID
+			pg = t.PrimitiveGraph()
+		}
+		tb := GetTaskBlackboard(tid)
+		snap := tb.ComputeSnapshot(pg)
+		out["blackboard"] = snap
+		out["running_count"] = 0
+		out["frontier_open"] = 0
+		out["ooda"] = NewOODALoopEngine().EvaluateForTask(tid, snap, 0, 0)
+		return out
+	}
 	// goals summary folded in so the planner needn't call list_goals each round.
 	goals, _ := t.ts.ListByKind(db.KindGoal, 100)
 	gsum := make([]map[string]any, 0, len(goals))
@@ -575,6 +743,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		recentDone = recentDone[:recentDoneCap]
 	}
 	out["recent_done_intents"] = compactIntents(recentDone, parentsOf, yieldsOf)
+	if t.attributions != nil {
+		if att := t.attributions(); len(att) > 0 {
+			out["guard_attributions"] = att
+		}
+	}
 	// cold-digest §6.1: 折叠冷区的 digest body，按最新成员时间降序取前 N；被截的更旧 digest
 	// 只给裸 id（仍可 expand_digest 展开），避免冷区唯一出口被无限拉长。
 	const coldDigestsCap = 15
@@ -614,6 +787,50 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 						m["pct"] = cov.Pct
 					}
 				}
+				if scopes, err := t.as.ListTaskScopeWithSources(t.taskID); err == nil && len(scopes) > 0 {
+					scopeRows := make([]map[string]any, 0, len(scopes))
+					for _, sc := range scopes {
+						row := map[string]any{"kind": sc.Kind, "source": sc.Source}
+						if sc.Domain != "" {
+							row["value"] = sc.Domain
+						} else if sc.Net != "" {
+							row["value"] = sc.Net
+						} else if sc.Value != "" {
+							row["value"] = sc.Value
+						}
+						if sc.CompanyID != nil {
+							row["company_id"] = *sc.CompanyID
+							if t.cs != nil {
+								if rules, err := t.cs.GetScope(*sc.CompanyID); err == nil {
+									compScope := make([]map[string]any, 0, len(rules))
+									var compKeywords []string
+									for _, r := range rules {
+										val := strings.TrimSpace(r.Raw)
+										if val == "" {
+											val = r.Domain
+										}
+										if val == "" {
+											val = r.Net
+										}
+										if val == "" {
+											val = r.Value
+										}
+										compScope = append(compScope, map[string]any{"kind": r.Kind, "value": val})
+										if r.Kind == "keyword" && val != "" {
+											compKeywords = append(compKeywords, val)
+										}
+									}
+									row["company_scope"] = compScope
+									if len(compKeywords) > 0 {
+										row["company_keywords"] = compKeywords
+									}
+								}
+							}
+						}
+						scopeRows = append(scopeRows, row)
+					}
+					m["scope"] = scopeRows
+				}
 			}
 			if hosts, err := t.as.HostsByTaskWithSources(t.taskID); err == nil {
 				// 只给主机总数，不再把 host 列表平铺进 graph_overview（大范围任务里那是每轮
@@ -626,17 +843,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	// Central Reasoning Blackboard (Phase 13: Continuous Autonomous Exploration Loop)
+	// Pure read-only observation here so Worker/overview reads never inflate stagnation.
 	tb := GetTaskBlackboard(t.taskID)
-	vulnCount := 0
-	if v, ok := out["findings_total"].(int); ok {
-		vulnCount = v
-	}
 	pg := t.PrimitiveGraph()
-	primCount := 0
-	if pg != nil {
-		primCount = len(pg.List())
-	}
-	tb.RecordRound(primCount, vulnCount)
 	snap := tb.ComputeSnapshot(pg)
 	out["blackboard"] = snap
 
@@ -644,9 +853,77 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if fo, ok := out["frontier_open"].(int); ok {
 		openCount = fo
 	}
-	out["ooda"] = NewOODALoopEngine().Evaluate(snap, openCount, len(running))
+	out["running_count"] = len(running)
+	out["ooda"] = NewOODALoopEngine().EvaluateForTask(t.taskID, snap, openCount, len(running))
+	if rt := t.CRSRuntime(); rt != nil {
+		rs := map[string]any{}
+		for k, v := range rt.ReconQueuesSummary() {
+			if v > 0 {
+				rs[k] = v
+			}
+		}
+		if priorities := correlateTechPriorities(rt.PeekTechFingerprints()); len(priorities) > 0 {
+			rs["tech_priorities"] = priorities
+		}
+		if len(rs) > 0 {
+			out["recon_surface"] = rs
+		}
+	}
 
 	return out
+}
+
+// recordPlanningRound advances stagnation/progress counters strictly once per real
+// Planner.Plan wakeup and refreshes the snapshot + OODA decision inside overviewData.
+func (t *ToolSet) recordPlanningRound(overviewData map[string]any) {
+	if t == nil || overviewData == nil {
+		return
+	}
+	tb := GetTaskBlackboard(t.taskID)
+	vulnCount := 0
+	if v, ok := overviewData["findings_total"].(int); ok {
+		vulnCount = v
+	}
+	factCount := 0
+	if t.ts != nil {
+		if facts, ferr := t.ts.ListByKind(db.KindFact, 500); ferr == nil {
+			factCount = len(facts)
+		}
+	}
+	assetCount := 0
+	if cov, ok := overviewData["coverage"].(map[string]any); ok {
+		if v, ok2 := cov["tested"].(int); ok2 {
+			assetCount += v
+		}
+		if v, ok2 := cov["host_count"].(int); ok2 {
+			assetCount += v
+		}
+	}
+	daemonCovScore := 0
+	if rt := PeekTaskCRSRuntime(t.taskID); rt != nil {
+		if rt.FuzzMgr != nil {
+			for _, s := range rt.FuzzMgr.ListSessions() {
+				daemonCovScore += s.PeakFeatures + s.CorpusCount
+			}
+		}
+		if rt.APIFuzzMgr != nil {
+			for _, s := range rt.APIFuzzMgr.ListSessions() {
+				daemonCovScore += s.UniqueResponseShapes
+			}
+		}
+	}
+	pg := t.PrimitiveGraph()
+	primCount := 0
+	if pg != nil {
+		primCount = len(pg.List())
+	}
+	tb.RecordExplorationMetrics(primCount, vulnCount, factCount, assetCount, daemonCovScore)
+	snap := tb.ComputeSnapshot(pg)
+	overviewData["blackboard"] = snap
+
+	openCount, _ := overviewData["frontier_open"].(int)
+	runningCount, _ := overviewData["running_count"].(int)
+	overviewData["ooda"] = NewOODALoopEngine().EvaluateForTask(t.taskID, snap, openCount, runningCount)
 }
 
 func inheritedMap(m map[string]any, sourceTaskID int64) map[string]any {
@@ -1116,21 +1393,96 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 // --- planner write tools ---
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
-type intentItem struct {
-	Summary    string            `json:"summary"`
-	Specialist string            `json:"specialist"`
-	AssetIDs   []json.RawMessage `json:"asset_ids"`
-	ParentIDs  []json.RawMessage `json:"parent_ids"`
-	Priority   int               `json:"priority"`
+const maxIntentSummaryRunes = 400
+
+func clampIntentSummary(s string) string {
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) <= maxIntentSummaryRunes {
+		return s
+	}
+	head := string([]rune(s)[:maxIntentSummaryRunes])
+	return head + "…（summary 超长已截断，细节请写进 fact 的 detail）"
 }
 
-// addOneIntent 创建一条意图节点并连上游血缘，返回 id。
-// 约束：意图只能锚在已确认知识上——每个 parent_id 必须是已存在的 fact/finding
-// 节点（不能挂在别的意图/目标/提示上）。顶层全新方向留空 parent_ids，兜底连 origin fact。
-// 这样"每个意图都连到 fact 节点、且是发现驱动而非凭空规划"从创建路径上被强制。
+const maxContinuationDepth = 8
+const maxIntentRetirePerRun = 24
+
+func hasContinuationProductiveYield(ts *db.ExplorationStore, intentID int64) bool {
+	if ts == nil || intentID <= 0 {
+		return false
+	}
+	if fids, err := ts.FactsYielded(intentID); err == nil && len(fids) > 0 {
+		return true
+	}
+	if refs, err := ts.RecentReflections(40); err == nil {
+		for _, r := range refs {
+			if r.IntentID == intentID && r.WroteBack > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func continuationDepthOf(n *db.Node) int {
+	if n == nil {
+		return 1
+	}
+	var p map[string]any
+	if err := json.Unmarshal(n.Payload, &p); err != nil {
+		return 1
+	}
+	switch v := p["continuation_depth"].(type) {
+	case float64:
+		if v >= 1 {
+			return int(v)
+		}
+	case int:
+		if v >= 1 {
+			return v
+		}
+	}
+	return 1
+}
+
+type intentItem struct {
+	Summary         string            `json:"summary"`
+	Dimension       string            `json:"dimension,omitempty"`
+	Specialist      string            `json:"specialist"`
+	AssetIDs        []json.RawMessage `json:"asset_ids"`
+	ParentIDs       []json.RawMessage `json:"parent_ids"`
+	Priority        int               `json:"priority"`
+	Continues       []json.RawMessage `json:"continues"`
+	Hypothesis      string            `json:"hypothesis"`
+	SuccessCriteria string            `json:"success_criteria"`
+	RequiresIntents []json.RawMessage `json:"requires_intents"`
+	GoalPrimitiveID string            `json:"goal_primitive_id,omitempty"`
+	C2SessionID     int64             `json:"c2_session_id,omitempty"`
+	BridgeMissing   []string          `json:"bridge_missing,omitempty"`
+}
+
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
-	if strings.TrimSpace(it.Summary) == "" {
+	summary := clampIntentSummary(it.Summary)
+	if strings.TrimSpace(summary) == "" {
 		return 0, fmt.Errorf("summary 不能为空")
+	}
+	if rootDesc, rootGoal, rootErr := t.ts.Root(); rootErr == nil {
+		for _, src := range []string{rootDesc, rootGoal} {
+			src = strings.TrimSpace(src)
+			if len(src) < 40 {
+				continue
+			}
+			probe := src
+			if len(probe) > 60 {
+				probe = probe[:60]
+			}
+			if strings.Contains(summary, probe) {
+				return 0, fmt.Errorf(
+					"意图 summary 是任务目标/描述的复读，不是可执行的子步骤。" +
+						"请把它拆成 3–5 条具体意图（如「DNS 解析 + 子域名枚举」「端口扫描与服务识别」「未授权面探测」等），" +
+						"每条 summary 写清【对哪个资产 + 做什么具体动作 + 期望产出】；总目标的完整背景留在任务描述里即可，不需要复述。")
+			}
+		}
 	}
 	// 先校验锚点（建节点前，避免坏锚点留下孤儿意图）。
 	parents := pidList(it.ParentIDs)
@@ -1146,6 +1498,47 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	priority := it.Priority
 	if priority == 0 {
 		priority = 5
+	}
+	continues := pidList(it.Continues)
+	depth := 1
+	for _, cid := range continues {
+		cn, err := t.ts.GetNodeWithSources(cid)
+		if err != nil || cn == nil {
+			return 0, fmt.Errorf("continues %d 不存在：continues 只能填已存在的【意图】节点 id", cid)
+		}
+		if cn.Kind != db.KindIntent {
+			return 0, fmt.Errorf("continues %d 是 %q 节点，不能作为接续来源：continues 只能填【意图】id（接续的是一条探索方向）", cid, cn.Kind)
+		}
+		if cn.State == "running" {
+			return 0, fmt.Errorf("continues %d 正在执行中，不能接续：等它结束后再派接续意图", cid)
+		}
+		// Reset continuation streak whenever the parent intent yielded real discoveries
+		// so deep N-hop chains keep progressing, while zero-yield loops remain capped.
+		branchDepth := continuationDepthOf(cn) + 1
+		if hasContinuationProductiveYield(t.ts, cn.ID) {
+			branchDepth = 1
+		}
+		if branchDepth > depth {
+			depth = branchDepth
+		}
+	}
+	if depth > maxContinuationDepth {
+		return 0, fmt.Errorf("连续零产出接续代数已达上限（%d 代）：这条方向已经连续 %d 次无新产出，继续接下去是在重复劳动。"+
+			"请改为：①换一种本质不同的打法（换入口/换方法/换目标面）；②或直接放弃这个方向，转向尚未覆盖的方向",
+			maxContinuationDepth, depth)
+	}
+	requires := pidList(it.RequiresIntents)
+	for _, rid := range requires {
+		rn, err := t.ts.GetNode(rid)
+		if err != nil || rn == nil {
+			return 0, fmt.Errorf("requires_intents %d 不存在于本任务：只能填本任务已存在的意图 id", rid)
+		}
+		if rn.Kind != db.KindIntent {
+			return 0, fmt.Errorf("requires_intents %d 是 %q 节点：只能填意图 id（前置是某条探索方向）", rid, rn.Kind)
+		}
+		if rn.State == "deleted" {
+			return 0, fmt.Errorf("requires_intents %d 已被删除，不能作为前置", rid)
+		}
 	}
 	anchors := pidList(it.AssetIDs)
 	// 资产拦截：意图绑定的资产若命中系统资产拦截规则，则禁止下发该意图。
@@ -1163,12 +1556,44 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			return 0, fmt.Errorf("%s", b.String())
 		}
 	}
-	payload := map[string]any{"summary": it.Summary}
+	payload := map[string]any{"summary": summary}
+	if d := intentDimension(it.Dimension, summary); d != "" {
+		payload["dimension"] = d
+	}
 	if it.Specialist != "" {
 		payload["specialist"] = it.Specialist
 	}
+	if h := strings.TrimSpace(it.Hypothesis); h != "" {
+		payload["hypothesis"] = h
+	}
+	if sc := strings.TrimSpace(it.SuccessCriteria); sc != "" {
+		payload["success_criteria"] = sc
+	}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
+	}
+	if len(continues) > 0 {
+		payload["continues"] = continues
+		payload["continuation_depth"] = depth
+	}
+	if len(requires) > 0 {
+		payload["requires_intents"] = requires
+	}
+	if gp := strings.TrimSpace(it.GoalPrimitiveID); gp != "" {
+		payload["goal_primitive_id"] = gp
+	}
+	if it.C2SessionID > 0 {
+		payload["c2_session_id"] = it.C2SessionID
+	}
+	if len(it.BridgeMissing) > 0 {
+		payload["bridge_missing"] = it.BridgeMissing
+	}
+	if existID, existSum, similar, err := t.ts.FindSimilarOpenIntent(summary); err == nil && similar {
+		return 0, fmt.Errorf("已存在高度相似的未完成意图 #%d「%s」，未重复下发；若确实要做不同的事，请在 summary 里写清区别",
+			existID, firstLine(existSum, 60))
+	}
+	if blockMsg := t.reflectionRetryGuard(summary, it.Dimension, it.Specialist, it.Hypothesis, parents, anchors); blockMsg != "" {
+		return 0, fmt.Errorf("%s", blockMsg)
 	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
@@ -1193,16 +1618,24 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 // dispatchBlackboardIntent enqueues a deduplicated open intent triggered by the
 // OODA/blackboard subsystem and wakes the planner/worker frontier.
 func (t *ToolSet) dispatchBlackboardIntent(summary string, specialist SpecialistRole, assetID int64, parentNodeID int64, priority int) (int64, bool, error) {
+	return t.dispatchBlackboardIntentWithItem(intentItem{
+		Summary:    summary,
+		Specialist: string(specialist),
+		Priority:   priority,
+	}, assetID, parentNodeID)
+}
+
+func (t *ToolSet) dispatchBlackboardIntentWithItem(it intentItem, assetID int64, parentNodeID int64) (int64, bool, error) {
 	if t == nil || t.ts == nil {
 		return 0, false, nil
 	}
-	normSummary := strings.TrimSpace(summary)
+	normSummary := strings.TrimSpace(it.Summary)
 	if normSummary == "" {
 		return 0, false, fmt.Errorf("intent summary cannot be empty")
 	}
 
-	// Deduplicate against currently open or running intents so repeated calls
-	// do not flood the frontier with identical directives.
+	// Deduplicate against currently open or running intents (and goal_primitive_id / c2_session_id)
+	// so repeated calls do not flood the frontier with identical directives.
 	existing, _ := t.ts.ListByKind(db.KindIntent, 200)
 	for _, n := range existing {
 		if n.State != "open" && n.State != "running" {
@@ -1212,6 +1645,16 @@ func (t *ToolSet) dispatchBlackboardIntent(summary string, specialist Specialist
 		if json.Unmarshal(n.Payload, &payload) == nil {
 			if s, _ := payload["summary"].(string); strings.EqualFold(strings.TrimSpace(s), normSummary) {
 				return n.ID, false, nil
+			}
+			if gp := strings.TrimSpace(it.GoalPrimitiveID); gp != "" {
+				if existingGP, _ := payload["goal_primitive_id"].(string); existingGP == gp {
+					return n.ID, false, nil
+				}
+			}
+			if it.C2SessionID > 0 {
+				if sidNum, ok := payload["c2_session_id"].(float64); ok && int64(sidNum) == it.C2SessionID {
+					return n.ID, false, nil
+				}
 			}
 		}
 	}
@@ -1227,13 +1670,14 @@ func (t *ToolSet) dispatchBlackboardIntent(summary string, specialist Specialist
 		}
 	}
 
-	id, err := t.addOneIntent(intentItem{
-		Summary:    normSummary,
-		Specialist: string(specialist),
-		AssetIDs:   assetRaw,
-		ParentIDs:  parentRaw,
-		Priority:   priority,
-	})
+	it.Summary = normSummary
+	if len(it.AssetIDs) == 0 && len(assetRaw) > 0 {
+		it.AssetIDs = assetRaw
+	}
+	if len(it.ParentIDs) == 0 && len(parentRaw) > 0 {
+		it.ParentIDs = parentRaw
+	}
+	id, err := t.addOneIntent(it)
 	if err != nil {
 		return 0, false, err
 	}
@@ -1317,7 +1761,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			"evidence_id": idp("证明它的发现/事实节点 id"),
 			"reason":      str("为什么这个证据满足该目标"),
 		}, "goal_id", "evidence_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
@@ -1336,24 +1780,36 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id 必须是本任务或直接关联任务的事实/漏洞节点"), nil
 			}
+			if msg := capabilityEvidenceError(goalNode, evidenceNode); msg != "" {
+				return actool.Errorf(msg), nil
+			}
 			_ = t.ts.Link(ev, db.RelProves, goal)
-			_ = t.ts.SetNodeState(goal, "met")
-			// 每标记一个目标 met，就检查本任务是否【所有目标】都已 met；若是，自动判定
-			// 任务完成（置 GoalMet），无需再依赖模型显式调 goal_met。
-			if goals, err := t.ts.ListByKind(db.KindGoal, 1000); err == nil && len(goals) > 0 {
-				allMet := true
+			// 先原子性检查：若本目标标为 met 将导致全部目标达成，必须在落库 met 之前通过未竟义务守卫，
+			// 否则下一次循环会在 !HasOpenGoal() 分支绕过守卫直接标 done。
+			goals, gErr := t.ts.ListByKind(db.KindGoal, 1000)
+			wouldAllBeMet := false
+			if gErr == nil && len(goals) > 0 {
+				wouldAllBeMet = true
 				for _, g := range goals {
+					if g.ID == goal {
+						continue
+					}
 					if g.State != "met" {
-						allMet = false
+						wouldAllBeMet = false
 						break
 					}
 				}
-				if allMet {
-					t.GoalMet = true
-					t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", len(goals), goal)
-					return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成", goal)), nil
-				}
 			}
+			if wouldAllBeMet {
+				if blockReason := t.checkCompletionObligations(ctx); blockReason != "" {
+					return actool.Text(fmt.Sprintf("goal %d 的证据已关联；但因全局深度/利用链/覆盖面义务尚未完结（防止过早收敛）：%s。目标保持 open 状态，请补全上述事项后再调用 prove_goal。", goal, blockReason)), nil
+				}
+				_ = t.ts.SetNodeState(goal, "met")
+				t.GoalMet = true
+				t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", len(goals), goal)
+				return actool.Text(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成", goal)), nil
+			}
+			_ = t.ts.SetNodeState(goal, "met")
 			return actool.Text(fmt.Sprintf("goal %d marked met", goal)), nil
 		})
 }
@@ -1361,44 +1817,574 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 func (t *ToolSet) goalMet() actool.CoreTool {
 	return writeTool("goal_met", "【立即结束整个任务】——仅当你确认任务的【全部目标都已真正达成、整体收官】时才调（注意是任务【整体】完成；仅仅达成了其中某一个目标/某一个 flag/某一个漏洞【不算】——那种情况用 prove_goal 标记该目标即可）。⚠️它不是用来“结束本轮规划”的：本轮没有新意图要派、或在等 worker 产出，都【直接结束本轮即可，不要调本工具】（0 个意图是完全正常的）。正常判定优先用 prove_goal 逐个证明目标；goal_met 只是绕过逐个证明、直接从全局收官的手段。",
 		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
+			if blockReason := t.checkCompletionObligations(ctx); blockReason != "" {
+				return actool.Errorf(fmt.Sprintf("拒绝过早结束任务（Never-Stop-Prematurely 守卫拦截）：%s", blockReason)), nil
+			}
 			t.GoalMet = true
 			t.Reason = a.Reason
 			return actool.Text("acknowledged: goal marked met"), nil
 		})
 }
 
+// reflectionRetryGuard blocks verbatim zero-yield retries from RecentReflections while suggesting concrete pivots.
+func (t *ToolSet) reflectionRetryGuard(summary, explicitDim, specialist, hypothesis string, parents, anchors []int64) string {
+	if t == nil || t.ts == nil || len(parents) > 0 {
+		return ""
+	}
+	dim := intentDimension(explicitDim, summary)
+	if dim == "" {
+		dim = dimOther
+	}
+	items, err := t.ts.RecentReflections(40)
+	if err != nil || len(items) == 0 {
+		return ""
+	}
+	anchorSet := map[int64]bool{}
+	for _, aid := range anchors {
+		anchorSet[aid] = true
+	}
+	hypNorm := strings.ToLower(strings.TrimSpace(hypothesis))
+	for _, r := range items {
+		if r.WroteBack > 0 || r.Success || r.Dimension != dim {
+			continue
+		}
+		overlap := len(anchors) == 0 && len(r.AssetIDs) == 0
+		for _, rid := range r.AssetIDs {
+			if anchorSet[rid] {
+				overlap = true
+				break
+			}
+		}
+		if !overlap {
+			continue
+		}
+		rHyp := strings.ToLower(strings.TrimSpace(r.Hypothesis))
+		if hypNorm != "" && hypNorm != rHyp {
+			continue
+		}
+		if specialist != "" && !strings.Contains(strings.ToLower(r.Summary), strings.ToLower(specialist)) && len(anchors) > 0 {
+			// Still allow explicitly changing specialist vector if different Hypothesis/Summary; only block same hypothesis/dimension
+			if rHyp == "" && hypNorm != "" {
+				continue
+			}
+		}
+		pivot := "pivot_to_api_fuzzbrain / pivot_to_concolic_angr / pivot_to_parser_differential"
+		if t.taskID > 0 {
+			pivot = GetTaskBlackboard(t.taskID).StagnationInfo().SuggestedPivot
+		}
+		return fmt.Sprintf(
+			"反思闸拦截：同维度 [%s] 在重叠资产上刚出现零产出（状态=%s 原因=%q 教训=%q）。请勿原样重复提交：请附带新依据 parent_ids、修改 hypothesis，或切换进攻策略（推荐：%s / blackboard_break_plateau）。",
+			dim, r.TerminalState, r.TerminalReason, r.Lesson, pivot,
+		)
+	}
+	return ""
+}
+
+// isShallowFindingWaived allows an external-block waiver ONLY when an attempted exploitation/verification
+// intent scoped to THAT finding's node, asset, or dimension actually ran and ended blocked/exhausted/terminal —
+// text keywords or unrelated blocked intents elsewhere cannot waive L3/L4 validation.
+func isShallowFindingWaived(finding *db.Node, evidence string, intents []*db.Node, reflections []db.IntentReflection) bool {
+	lowEv := strings.ToLower(evidence)
+	if !strings.Contains(lowEv, "外部约束") && !strings.Contains(lowEv, "阻塞") && !strings.Contains(lowEv, "无法验证") {
+		return false
+	}
+	var findingVuln, findingDim string
+	findingAssets := map[int64]bool{}
+	if finding != nil {
+		for _, aid := range finding.Anchors {
+			if aid > 0 {
+				findingAssets[aid] = true
+			}
+		}
+		if len(finding.Payload) > 0 {
+			var fp struct {
+				VulnClass string  `json:"vulnclass"`
+				AssetIDs  []int64 `json:"asset_ids"`
+			}
+			_ = json.Unmarshal(finding.Payload, &fp)
+			findingVuln = strings.ToLower(strings.TrimSpace(fp.VulnClass))
+			findingDim = intentDimension("", fp.VulnClass)
+			for _, aid := range fp.AssetIDs {
+				if aid > 0 {
+					findingAssets[aid] = true
+				}
+			}
+		}
+	}
+	assetsIntersect := func(ids []int64) bool {
+		if len(findingAssets) == 0 || len(ids) == 0 {
+			return false
+		}
+		for _, id := range ids {
+			if findingAssets[id] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range reflections {
+		st := strings.ToLower(strings.TrimSpace(r.TerminalState))
+		if (st != "exhausted" && st != "blocked") || r.ToolCalls <= 0 {
+			continue
+		}
+		dimMatch := findingDim != "" && r.Dimension != "" && strings.EqualFold(r.Dimension, findingDim)
+		assetMatch := assetsIntersect(r.AssetIDs)
+		if dimMatch && (assetMatch || len(findingAssets) == 0) {
+			return true
+		}
+	}
+	for _, it := range intents {
+		if it == nil || (it.State != "done" && it.State != "failed") {
+			continue
+		}
+		var ip struct {
+			Summary    string  `json:"summary"`
+			Specialist string  `json:"specialist"`
+			Dimension  string  `json:"dimension"`
+			ParentIDs  []int64 `json:"parent_ids"`
+			AssetIDs   []int64 `json:"asset_ids"`
+		}
+		_ = json.Unmarshal(it.Payload, &ip)
+		if finding != nil && finding.ID > 0 {
+			for _, pid := range ip.ParentIDs {
+				if pid == finding.ID {
+					return true
+				}
+			}
+		}
+		assetMatch := assetsIntersect(it.Anchors) || assetsIntersect(ip.AssetIDs)
+		dimMatch := findingDim != "" && strings.EqualFold(strings.TrimSpace(ip.Dimension), findingDim)
+		vulnMatch := findingVuln != "" && (strings.Contains(strings.ToLower(ip.Summary), findingVuln) || strings.Contains(strings.ToLower(ip.Dimension), findingVuln))
+		if (assetMatch || (len(findingAssets) == 0 && vulnMatch)) && (dimMatch || vulnMatch) && strings.EqualFold(strings.TrimSpace(ip.Specialist), string(RoleExploitArchitect)) {
+			return true
+		}
+	}
+	return false
+}
+
+func isChainBridgeAttempted(intents []*db.Node, goalID, goalName string) bool {
+	if goalID == "" && goalName == "" {
+		return false
+	}
+	for _, it := range intents {
+		if it == nil || (it.State != "done" && it.State != "failed") {
+			continue
+		}
+		var ip struct {
+			Summary         string `json:"summary"`
+			GoalPrimitiveID string `json:"goal_primitive_id"`
+		}
+		_ = json.Unmarshal(it.Payload, &ip)
+		if (goalID != "" && ip.GoalPrimitiveID == goalID) ||
+			(strings.Contains(ip.Summary, "半成利用链") &&
+				((goalID != "" && strings.Contains(ip.Summary, goalID)) ||
+					(goalName != "" && strings.Contains(ip.Summary, goalName)))) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkCoverageGapObligation inspects CoverageMatrix top gaps across all attack asset classes and dimensions.
+func checkCoverageGapObligation(m *CoverageMatrix) string {
+	if m == nil {
+		return ""
+	}
+	for _, gap := range m.TopGaps {
+		if gap.Untested > 0 &&
+			(gap.Dimension == dimAuthz || gap.Dimension == dimInjection || gap.Dimension == dimRCE || gap.Dimension == dimSSRF || gap.Dimension == dimUpload || gap.Dimension == dimMemory) {
+			return fmt.Sprintf("覆盖矩阵仍有 %d 个 %s 资产未在【%s】维度测试（样本：%s）",
+				gap.Untested, gap.AssetType, DimensionLabel(gap.Dimension), strings.Join(gap.Samples, ", "))
+		}
+	}
+	return ""
+}
+
+// checkCompletionObligations implements Layer 1 of the Never-Stop-Prematurely guard on both prove_goal & goal_met.
+// Respects explicit bounded TimeoutSeconds > 0 deadline exhaustion (clk.Final && clk.DeadlineUnix > 0),
+// while keeping unbounded / relentless runs (DeadlineUnix == 0) enforced until all obligations pass.
+func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
+	if t == nil {
+		return ""
+	}
+	clk := taskClockFrom(ctx)
+	if clk.Final && clk.DeadlineUnix > 0 {
+		return ""
+	}
+	var obligations []string
+
+	// 1. Live CRS background fuzzers / OAST / unconsumed endpoint & seed queues
+	if rt := t.CRSRuntime(); rt != nil && rt.HasPendingWork() {
+		obligations = append(obligations, "CRS 后台模糊测试守护进程或待测端点/种子队列仍有活跃探索任务未消耗")
+	}
+
+	// 2. Unpromoted high-impact ReadyChains and actionable IncompleteChains on Blackboard
+	if pg := t.PrimitiveGraph(); pg != nil {
+		tb := GetTaskBlackboard(t.taskID)
+		snap := tb.ComputeSnapshot(pg)
+		chainReadyBlocked := false
+		for _, ch := range snap.ReadyChains {
+			if !tb.IsChainSettled(ch.GoalPrimitive.ID) &&
+				(ch.GoalPrimitive.Class == ClassCodeExecution ||
+					ch.GoalPrimitive.Class == ClassAuthBypass ||
+					ch.GoalPrimitive.Class == ClassSSRFPivot ||
+					ch.GoalPrimitive.Class == ClassArbitraryWrite ||
+					ch.GoalPrimitive.Class == ClassArbitraryRead ||
+					ch.GoalPrimitive.Class == ClassMemoryCorruption ||
+					ch.GoalPrimitive.Class == ClassCredentialReuse ||
+					ch.GoalPrimitive.Class == ClassPrivEsc ||
+					ch.GoalPrimitive.Class == ClassLateralMovement) {
+				obligations = append(obligations, fmt.Sprintf("黑板存在尚未武器化验证的就绪利用链 [%s: %s]", ch.GoalPrimitive.Class, ch.GoalPrimitive.Name))
+				chainReadyBlocked = true
+				break
+			}
+		}
+		if !chainReadyBlocked && t.ts != nil {
+			intents, _ := t.ts.ListByKind(db.KindIntent, 300)
+			for _, inc := range snap.IncompleteChains {
+				if tb.IsChainSettled(inc.GoalPrimitive.ID) || len(inc.UnsatisfiedRequirements) == 0 {
+					continue
+				}
+				if inc.GoalPrimitive.Class != ClassCodeExecution &&
+					inc.GoalPrimitive.Class != ClassMemoryCorruption &&
+					inc.GoalPrimitive.Class != ClassSSRFPivot &&
+					inc.GoalPrimitive.Class != ClassPrivEsc &&
+					inc.GoalPrimitive.Class != ClassLateralMovement &&
+					inc.GoalPrimitive.Class != ClassCredentialReuse {
+					continue
+				}
+				if isChainBridgeAttempted(intents, inc.GoalPrimitive.ID, inc.GoalPrimitive.Name) {
+					continue
+				}
+				obligations = append(obligations, fmt.Sprintf("黑板存在尚可补齐前置条件的半成利用链 [%s: %s, 缺 %s:%s]",
+					inc.GoalPrimitive.Class, inc.GoalPrimitive.Name,
+					inc.UnsatisfiedRequirements[0].Type, inc.UnsatisfiedRequirements[0].Key))
+				break
+			}
+		}
+	}
+
+	// 3. Shallow High/Critical findings missing L3/L4 impact evidence (including empty evidence)
+	if t.ts != nil && t.taskID > 0 {
+		if fNodes, err := t.ts.ListByKind(db.KindFinding, 500); err == nil {
+			intents, _ := t.ts.ListByKind(db.KindIntent, 500)
+			reflections, _ := t.ts.RecentReflections(60)
+			shallowCount := 0
+			for _, n := range fNodes {
+				var p struct {
+					Severity  string `json:"severity"`
+					VulnClass string `json:"vulnclass"`
+					Evidence  string `json:"evidence"`
+				}
+				_ = json.Unmarshal(n.Payload, &p)
+				sev := strings.ToLower(strings.TrimSpace(p.Severity))
+				if sev != "critical" && sev != "high" {
+					continue
+				}
+				if isShallowFindingWaived(n, p.Evidence, intents, reflections) {
+					continue
+				}
+				rev := ReviewEvidenceForTask(t.taskID, sev, p.VulnClass, p.Evidence)
+				if strings.TrimSpace(p.Evidence) == "" || len(rev.Missing) > 0 {
+					shallowCount++
+				}
+			}
+			if shallowCount > 0 {
+				obligations = append(obligations, fmt.Sprintf("有 %d 条 critical/high 漏洞尚停在存在性证据、缺少 L3/L4 全量危害证明", shallowCount))
+			}
+		}
+	}
+
+	// 4. Core untested attack surface gaps across all 6 dimensions
+	if t.as != nil && t.ts != nil && t.taskID > 0 && !t.coverageDisabled {
+		if msg := checkCoverageGapObligation(CoverageMatrixForTask(t.as, t.ts, t.taskID)); msg != "" {
+			obligations = append(obligations, msg)
+		}
+	}
+
+	return strings.Join(obligations, "；")
+}
+
 // --- worker write tools ---
 
+func (t *ToolSet) retireIntent() actool.CoreTool {
+	return t.writeExpTool("retire_intent",
+		"退役【尚未开始】的排队意图（open）。当你的新事实已否定某条意图的前提时调用，例如目标被证实是死目标、"+
+			"真实业务入口已在别处定位到、或该方向已被结论排除。退役不删除证据/血缘，只置为 deleted 并记录原因，"+
+			"之后不会再被 worker 领取。正在执行的意图不能退役——先用 kill_work 终止。\n"+
+			"护栏：每轮最多 6 条；因『重复』退役必须用 superseded_by 指明存活的替代意图（不能指向已退役的）；"+
+			"声称『前提失效』时必须在 reason 里引用否定它的事实/finding 节点号。",
+		obj(map[string]any{
+			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "要退役的意图节点 id（必须是 open 状态，可多条；本轮累计最多 6 条）"},
+			"reason": str("退役原因（必填）：写清哪条事实否定了它的前提，或为什么不再需要这条方向"),
+			"superseded_by": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
+				"description": "【因重复而退役时必填】替代它的存活意图 id（open/running/done）。禁止指向已 deleted 的意图——那会造成覆盖断链。前提失效类退役不需要填。"},
+		}, "ids", "reason"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				IDs          []json.RawMessage `json:"ids"`
+				Reason       string            `json:"reason"`
+				SupersededBy []json.RawMessage `json:"superseded_by"`
+			}
+			_ = json.Unmarshal(in, &a)
+			ids := pidList(a.IDs)
+			reason := strings.TrimSpace(a.Reason)
+			sup := pidList(a.SupersededBy)
+			if len(ids) == 0 {
+				return actool.Errorf("ids 不能为空"), nil
+			}
+			if reason == "" {
+				return actool.Errorf("reason 必填：写清是哪条事实/结论否定了它的前提"), nil
+			}
+			if remaining := maxIntentRetirePerRun - t.retiredThisRun; remaining <= 0 {
+				return actool.Errorf(fmt.Sprintf("本轮退役已达上限 %d 条：先让 worker 消化积压，下一轮再清理（避免一轮清空导致链式误伤）", maxIntentRetirePerRun)), nil
+			} else if len(ids) > remaining {
+				return actool.Errorf(fmt.Sprintf("本轮最多还能退役 %d 条，本次提交 %d 条：请分轮处理，优先保留证据更完整的替代方向", remaining, len(ids))), nil
+			}
+			if len(sup) > 0 {
+				for _, sid := range sup {
+					if sid <= 0 {
+						continue
+					}
+					for _, id := range ids {
+						if sid == id {
+							return actool.Errorf(fmt.Sprintf("superseded_by 不能指向本次要退役的意图 #%d（自指替代等于没有覆盖）", sid)), nil
+						}
+					}
+					sn, err := t.ts.GetNode(sid)
+					if err != nil || sn == nil {
+						return actool.Errorf(fmt.Sprintf("superseded_by #%d 不存在：替代必须是本任务已存在的意图", sid)), nil
+					}
+					if sn.Kind != db.KindIntent {
+						return actool.Errorf(fmt.Sprintf("superseded_by #%d 是 %q 节点：只能是意图 id", sid, sn.Kind)), nil
+					}
+					switch sn.State {
+					case "open", "running", "done":
+					default:
+						return actool.Errorf(fmt.Sprintf("superseded_by #%d 当前状态为 %s：替代已被退役/终止，禁止链式退役", sid, sn.State)), nil
+					}
+				}
+				reason += "；替代意图：" + joinNodeRefs(sup)
+			}
+			if reasonClaimsPremiseInvalid(reason) && !t.reasonCitesKnowledge(reason) {
+				return actool.Errorf("reason 声称『前提失效/被否定』但没有引用任何现存 fact/finding 节点号：请写出否定它的事实 id，或改为 superseded_by 表达重复"), nil
+			}
+			retired := []int64{}
+			errs := map[string]string{}
+			for _, id := range ids {
+				key := strconv.FormatInt(id, 10)
+				n, err := t.ts.GetNode(id)
+				if err != nil || n == nil {
+					errs[key] = "意图不存在"
+					continue
+				}
+				if n.Kind != db.KindIntent {
+					errs[key] = "不是意图节点：" + n.Kind
+					continue
+				}
+				switch n.State {
+				case "open":
+				case "running", "paused":
+					errs[key] = "正在执行：先用 kill_work 终止，再退役"
+					continue
+				default:
+					errs[key] = "已是终态（" + n.State + "），无需退役"
+					continue
+				}
+				if _, err := t.ts.SoftDeleteIntent(id, "planner 退役："+reason); err != nil {
+					errs[key] = err.Error()
+					continue
+				}
+				t.retiredThisRun++
+				retired = append(retired, id)
+			}
+			out := map[string]any{"retired": retired, "retired_this_round": t.retiredThisRun, "round_limit": maxIntentRetirePerRun}
+			if len(errs) > 0 {
+				out["errors"] = errs
+			}
+			return jsonResult(out)
+		})
+}
+
+func reasonClaimsPremiseInvalid(reason string) bool {
+	for _, w := range []string{"前提", "否定", "失效", "证伪", "已被回答", "死目标"} {
+		if strings.Contains(reason, w) {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) reasonCitesKnowledge(reason string) bool {
+	for _, id := range nodeRefIDs(reason) {
+		n, err := t.ts.GetNode(id)
+		if err != nil || n == nil {
+			continue
+		}
+		if n.Kind == db.KindFact || n.Kind == db.KindFinding {
+			return true
+		}
+	}
+	return false
+}
+
+func nodeRefIDs(s string) []int64 {
+	var out []int64
+	for i := 0; i < len(s); i++ {
+		if s[i] != '#' {
+			continue
+		}
+		j := i + 1
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if j > i+1 {
+			if n, err := strconv.ParseInt(s[i+1:j], 10, 64); err == nil && n > 0 && n < 1<<40 {
+				out = append(out, n)
+			}
+		}
+		i = j
+	}
+	return out
+}
+
+func joinNodeRefs(ids []int64) string {
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, "#"+strconv.FormatInt(id, 10))
+	}
+	return strings.Join(parts, "/")
+}
+
+func quoteShell(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func clipText(s string, n int) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	if n <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+func (t *ToolSet) scopeGuardError(ids []int64) string {
+	if !t.ScopeWriteGuard || t.as == nil || t.taskID <= 0 || len(ids) == 0 {
+		return ""
+	}
+	own, source, foreign, err := t.as.ClassifyAssetsForTask(t.taskID, ids)
+	if err != nil {
+		return ""
+	}
+	_ = own
+	if t.ScopeInheritWrites {
+		source = nil
+	}
+	if len(source) == 0 && len(foreign) == 0 {
+		return ""
+	}
+	label := func(ids []int64) string {
+		assets, err := t.as.GetByIDs(ids)
+		if err != nil {
+			return ""
+		}
+		parts := make([]string, 0, len(assets))
+		for _, a := range assets {
+			if a == nil {
+				continue
+			}
+			name := a.Domain
+			if name == "" {
+				name = a.URL
+			}
+			if name == "" {
+				name = a.IP
+			}
+			parts = append(parts, fmt.Sprintf("#%d(%s)", a.ID, name))
+		}
+		return strings.Join(parts, ", ")
+	}
+	return fmt.Sprintf("授权边界守卫拒绝写回：目标资产超出本任务自有范围（source=%s, foreign=%s）；请先在规划端核实归属后写回。", label(source), label(foreign))
+}
+
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return writeTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return rawWriteTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
+		"root_cause_key":   str("可选：跨端点标识同一根因的稳定短标识"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
 			"items": obj(map[string]any{"traffic_id": str("traffic_search 返回的真实流量 ID"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("该流量如何支持漏洞结论")}, "traffic_id")},
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			RootCauseKey                                 string            `json:"root_cause_key"`
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
 		}
-		if err := json.Unmarshal(in, &a); err != nil {
+		normalizedNote := ""
+		normIn := in
+		if norm, nerr := normalizeToolInput(in, "finding", "vulnerability", "result", "data"); nerr == nil {
+			normIn = norm
+			var orig bytes.Buffer
+			if json.Compact(&orig, in) == nil && string(norm) != orig.String() {
+				normalizedNote = "已自动归一写入参数格式"
+			}
+		}
+		if err := json.Unmarshal(normIn, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		a.VulnClass = db.NormalizeVulnClass(a.VulnClass)
+		if a.VulnClass == "" {
+			a.VulnClass = deriveVulnClass(a.Name + " " + a.Summary + " " + a.Evidence)
+		}
+		if strings.TrimSpace(a.Summary) == "" {
+			a.Summary = firstLine(strings.TrimSpace(a.Name+" "+a.Evidence), 160)
+		}
+		if strings.TrimSpace(a.Name) == "" {
+			a.Name = a.VulnClass
+		}
+		if strings.TrimSpace(a.Severity) == "" {
+			a.Severity = "medium"
+			normalizedNote += "；未给 severity，按 medium 处理"
 		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
 		}
-		// Auto-binding off: ignore the evidence params instead of rejecting the call.
-		// stripTrafficParameters already removes them from the advertised schema, but
-		// models routinely emit fields anyway — failing here would discard a confirmed
-		// finding over a stray parameter. The success path below reports evidence_status
-		// "not_bound" with the "已关闭，可在页面人工关联" note, which is what the caller needs.
+		if msg := validateFindingEvidence(a.Severity, a.Evidence); msg != "" {
+			return actool.Errorf(msg), nil
+		}
+		if msg := validateMechanicalEvidence(a.Severity, a.Evidence); msg != "" {
+			return actool.Errorf(msg), nil
+		}
+		verifyNote := ""
+		ledger, verifyMode := ToolOutputsFromContext(ctx)
+		if ledger != nil && verifyMode != EvidenceVerifyOff && strings.TrimSpace(a.Evidence) != "" {
+			matched, total := ledger.VerifyEvidence(a.Evidence)
+			switch evidenceVerdict(matched, total) {
+			case "none":
+				if verifyMode == EvidenceVerifyBlock && (a.Severity == "critical" || a.Severity == "high") {
+					return actool.Errorf(fmt.Sprintf(
+						"证据逐字回验未通过：evidence 里没有任何一行能在本次工具输出中找到出处（已比对 %d 行有效内容）。"+
+							"critical/high 必须带本会话真实命令输出：请把工具回显中的关键行原样粘进 evidence（命令 + 输出特征），"+
+							"或降级为 medium 后再报，或改用 record_fact 记为待验证线索。", total)), nil
+				}
+				verifyNote = fmt.Sprintf("⚠️ 证据出处核对：0/%d 行可在本次工具输出中逐字找到——报告读者将无法复核，建议补粘命令与输出原文。", total)
+			case "partial":
+				verifyNote = fmt.Sprintf("⚠️ 证据出处核对：仅 %d/%d 行可在本次工具输出中逐字找到，其余为转述；关键结论请引用原文。", matched, total)
+			}
+		}
+		review := ReviewEvidenceForTask(t.taskID, a.Severity, a.VulnClass, a.Evidence)
 		if !findingTrafficBindingEnabled() {
 			a.TrafficRefs, a.EvidenceHintID = nil, nil
 		}
@@ -1409,7 +2395,30 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs)}
+		if msg := t.scopeGuardError(pidList(a.AssetIDs)); msg != "" {
+			return actool.Errorf(msg), nil
+		}
+		var auditRep *findingAuditReport
+		if t.findingAuditor != nil {
+			existing := t.existingFindingsForAudit(ctx, t.taskID)
+			rep := evaluateFindingCandidate(findingAuditCandidate{
+				TaskID:      t.taskID,
+				VulnClass:   a.VulnClass,
+				Name:        a.Name,
+				Severity:    a.Severity,
+				Summary:     a.Summary,
+				Evidence:    a.Evidence,
+				AssetIDs:    pidList(a.AssetIDs),
+				TrafficRefs: refs,
+			}, existing)
+			if rep.Verdict == "reject_false_positive" || rep.Verdict == "duplicate" ||
+				(rep.Verdict == "needs_verification" && (a.Severity == "critical" || a.Severity == "high")) {
+				b, _ := json.Marshal(rep)
+				return actool.Errorf(fmt.Sprintf("report_finding 被反误报门控拦截 (%s): %s", rep.Verdict, string(b))), nil
+			}
+			auditRep = &rep
+		}
+		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, RootCauseKey: a.RootCauseKey, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), CrossTaskNotifyDedup: t.CrossTaskNotifyDedup}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -1438,14 +2447,49 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string `json:"evidence_status"`
-			EvidenceNote   string `json:"evidence_note,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound"}
+			EvidenceStatus string              `json:"evidence_status"`
+			EvidenceNote   string              `json:"evidence_note,omitempty"`
+			ChainIntentID  int64               `json:"chain_intent_id,omitempty"`
+			ChainNote      string              `json:"chain_note,omitempty"`
+			SRCReview      *EvidenceReview     `json:"src_review,omitempty"`
+			Audit          *findingAuditReport `json:"audit,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", EvidenceNote: normalizedNote, SRCReview: &review, Audit: auditRep}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
 			if !findingTrafficBindingEnabled() {
 				result.EvidenceNote = "漏洞已保存。Agent 自动绑定流量已关闭，可在页面人工关联流量。"
+			}
+		}
+		if verifyNote != "" {
+			if result.EvidenceNote != "" {
+				result.EvidenceNote += "\n"
+			}
+			result.EvidenceNote += verifyNote
+		}
+		if !recorded.Duplicate {
+			if cid, note := t.dispatchChainIntent(a.VulnClass, a.Name, a.Summary, a.Severity,
+				pidList(a.AssetIDs), recorded.NodeID, pid(a.IntentID), review.Missing); cid > 0 || note != "" {
+				result.ChainIntentID = cid
+				result.ChainNote = note
+			}
+		}
+		if !recorded.Duplicate && (a.Severity == "critical" || a.Severity == "high") {
+			if marker := ValidateVerifiedMarker(t.taskID, a.Evidence, ledger); marker != "" {
+				if CapturePlaybookFn != nil && t.taskID > 0 && recorded.FindingID > 0 {
+					if pbID, pbErr := CapturePlaybookFn(t.taskID, recorded.FindingID, marker); pbErr == nil && pbID > 0 {
+						result.EvidenceNote += fmt.Sprintf(" ✅ 成功链路已沉淀为 playbook #%d（同类目标将自动参考）。", pbID)
+					}
+				}
+				if n, vnote := DispatchVariantIntents(t, a.VulnClass, a.Severity, a.Evidence,
+					recorded.NodeID, pid(a.IntentID), pidList(a.AssetIDs)); n > 0 && vnote != "" {
+					result.EvidenceNote += " " + vnote
+				}
+			}
+		}
+		if bindIntent := pid(a.IntentID); bindIntent > 0 && t.taskID > 0 {
+			if n, rErr := t.ts.RetroBindIntentEvidence(t.taskID, bindIntent, recorded.FindingID); rErr == nil && n > 0 {
+				result.EvidenceNote += fmt.Sprintf(" ✨ 自动归属了本意图的 %d 条历史证据。", n)
 			}
 		}
 		raw, _ := json.Marshal(result)
@@ -2191,12 +3235,13 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		// cold-digest §6.1: restore folded cold nodes (digest body → members → detail).
 		t.expandDigest(),
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listGoals(), t.addIntent(), t.proveGoal(), t.goalMet(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listWorkerTraces(), t.listGoals(), t.addIntent(), t.retireIntent(), t.proveGoal(), t.goalMet(),
 		t.killWorkTool(), t.steerWorkTool(),
 		// Central Reasoning Blackboard & Plateau Breakthrough Tools (Phase 13)
 		t.blackboardGetState(),
 		t.blackboardBreakPlateau(),
 		t.blackboardPromoteChain(),
+		t.blackboardBridgeChains(),
 		// Comprehensive Verification, SARIF Reporting & Audit Packaging Tools (Phase 14)
 		t.reportGenerateSARIF(),
 		t.reportGenerateAuditPackage(),
@@ -2204,8 +3249,10 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// Exploit Capability & Chaining Tools
 		t.recordPrimitive(),
 		t.resolveChains(),
-		// report_finding：规划态势研判时若自身已确证漏洞，可直接登记（与 worker 同工具）。
+		// report_finding + audit_finding / triage_finding：规划态势研判与去误报/分诊工具。
 		t.addFinding(),
+		t.auditFinding(),
+		t.triageFinding(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
 		t.listCompanies(),
 		// list_assets：规划时按 DSL 检索全资产库（配合 list_untested_assets 的"范围内未测"视角，
@@ -2217,5 +3264,12 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		t.oastToken(), t.oastPoll(),
+		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(),
+		t.authRequest(), t.diffResponses(), t.apiContract(), t.validateFinding(),
+		t.apiIngestSurface(), t.apiFuzzStatusDaemon(), t.apiFuzzInjectSeed(), t.apiFuzzStopDaemon(), t.apiFuzzListSessions(), t.apiFuzzDedupAnomalies(), t.apiFuzzTriageAnomaly(),
+		t.fuzzListSessions(), t.fuzzStatusDaemon(), t.fuzzGetUniqueCrashes(), t.fuzzInjectSeed(), t.fuzzStopDaemon(),
+		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+		t.repoMap(), t.evidenceCheck(), t.listArtifacts(), t.readOutput(),
 	}
 }

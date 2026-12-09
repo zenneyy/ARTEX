@@ -3,8 +3,6 @@ package selfupdate
 import (
 	"archive/zip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -45,6 +43,12 @@ type Progress func(ph Phase, pct int, msg string)
 //
 // 函数返回即代表暂存完成，调用方随后优雅关闭并以 ExitRestart 退出。
 func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion string, prog Progress) error {
+	return StageWithMirrors(ctx, c, rel, nil, currentVersion, prog)
+}
+
+// StageWithMirrors downloads rel using healthy mirrors first (falling back to official)
+// with resilient resume/retry, verifies SHA256SUMS, and stages artex.new.
+func StageWithMirrors(ctx context.Context, c *http.Client, rel *Release, mirrors []string, currentVersion string, prog Progress) error {
 	if prog == nil {
 		prog = func(Phase, int, string) {}
 	}
@@ -77,20 +81,24 @@ func Stage(ctx context.Context, c *http.Client, rel *Release, currentVersion str
 	zipPath := p.New + ".zip.part"
 	binPath := p.New + ".part"
 	defer func() {
-		_ = os.Remove(zipPath)
 		_ = os.Remove(binPath)
 	}()
 
+	urls := assetURLCandidates(ctx, c, mirrors, asset)
 	prog(PhaseDownload, 0, fmt.Sprintf("下载 %s（%s）…", name, humanSize(asset.Size)))
-	got, err := download(ctx, c, asset, zipPath, prog)
+	got, err := download(ctx, c, urls, asset, zipPath, prog)
 	if err != nil {
 		return err
 	}
 
 	prog(PhaseVerify, -1, "校验 SHA256…")
 	if !strings.EqualFold(got, want) {
+		_ = os.Remove(zipPath)
 		return fmt.Errorf("SHA256 不匹配：期望 %s，实际 %s（下载损坏或被篡改）", short(want), short(got))
 	}
+	defer func() {
+		_ = os.Remove(zipPath)
+	}()
 
 	prog(PhaseExtract, -1, "解压并冒烟测试…")
 	if err := extractBinary(zipPath, binPath); err != nil {
@@ -187,53 +195,14 @@ func isHexSHA256(s string) bool {
 	return true
 }
 
-// download 把资产写入 dst，同时计算 SHA256 并按 Content-Length 汇报进度。
-func download(ctx context.Context, c *http.Client, a Asset, dst string, prog Progress) (string, error) {
-	body, err := get(ctx, c, a.URL)
-	if err != nil {
-		return "", fmt.Errorf("下载 %s: %w", a.Name, err)
-	}
-	defer body.Close()
-
-	f, err := os.Create(dst)
-	if err != nil {
-		return "", fmt.Errorf("创建临时文件: %w", err)
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	pw := &progressWriter{total: a.Size, prog: prog, name: a.Name, last: time.Now()}
-	if _, err := io.Copy(io.MultiWriter(f, h, pw), body); err != nil {
-		return "", fmt.Errorf("下载中断: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		return "", fmt.Errorf("落盘失败: %w", err)
-	}
-	if a.Size > 0 && pw.written != a.Size {
-		return "", fmt.Errorf("下载不完整：期望 %d 字节，实际 %d 字节", a.Size, pw.written)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+// download 把资产写入 dst（断点续传 + 多候选轮换 + 退避重试），返回整文件 SHA256。
+func download(ctx context.Context, c *http.Client, urls []string, a Asset, dst string, prog Progress) (string, error) {
+	return downloadResilient(ctx, c, urls, dst, a.Size, prog, a.Name)
 }
 
 // get 发起一个受白名单约束的 GET，返回响应体。
 func get(ctx context.Context, c *http.Client, rawURL string) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkURL(req.URL); err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "artex-selfupdate")
-	resp, err := c.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		resp.Body.Close()
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-	return resp.Body, nil
+	return getWithRetry(ctx, c, rawURL)
 }
 
 // extractBinary 从发布包里取出 artex 可执行文件。
@@ -293,29 +262,6 @@ func checkWritable(dir string) error {
 	_ = probe.Close()
 	_ = os.Remove(name)
 	return nil
-}
-
-// progressWriter 统计已写字节并限频汇报，避免每个 32KiB 分块都推一条 SSE。
-type progressWriter struct {
-	total   int64
-	written int64
-	name    string
-	prog    Progress
-	last    time.Time
-}
-
-func (w *progressWriter) Write(b []byte) (int, error) {
-	w.written += int64(len(b))
-	if time.Since(w.last) < 300*time.Millisecond {
-		return len(b), nil
-	}
-	w.last = time.Now()
-	pct := -1
-	if w.total > 0 {
-		pct = int(w.written * 100 / w.total)
-	}
-	w.prog(PhaseDownload, pct, fmt.Sprintf("下载中 %s / %s", humanSize(w.written), humanSize(w.total)))
-	return len(b), nil
 }
 
 func humanSize(n int64) string {

@@ -93,12 +93,27 @@ func normalizeHeaders(headers map[string]string) (map[string]string, error) {
 	return out, nil
 }
 
-// New connects to a remote MCP endpoint and performs the initialize handshake.
-// headers are sent on every request (Authorization, custom API keys, …).
-// When insecure is true, TLS certificate verification is skipped so servers that
-// present a self-signed certificate can still be reached (issue #108).
+// ClientOptions configures network isolation policy for an HTTP/SSE MCP connection.
+type ClientOptions struct {
+	AllowPrivateNetwork bool
+	BlockedPorts        []int
+}
+
+// New connects to a remote MCP endpoint with strict external SSRF protections enabled.
 func New(ctx context.Context, server, rawURL string, headers map[string]string, insecure bool) (*Client, error) {
-	if err := sandbox.ValidateExternalURL(ctx, rawURL, false, false, 8787, 5432); err != nil {
+	return NewWithOptions(ctx, server, rawURL, headers, insecure, ClientOptions{})
+}
+
+// NewWithOptions connects to an MCP endpoint using explicit SSRF and port-block policy.
+// Admin/operator-configured local bridges (e.g. local Burp Suite or containerized ScopeSentry)
+// can opt into AllowPrivateNetwork while still blocking cloud metadata and control-plane ports.
+func NewWithOptions(ctx context.Context, server, rawURL string, headers map[string]string, insecure bool, opts ClientOptions) (*Client, error) {
+	blockedPorts := opts.BlockedPorts
+	if len(blockedPorts) == 0 {
+		blockedPorts = []int{8787, 5432}
+	}
+	blockPrivate := !opts.AllowPrivateNetwork
+	if err := sandbox.ValidateExternalURL(ctx, rawURL, false, blockPrivate, blockedPorts...); err != nil {
 		return nil, fmt.Errorf("blocked MCP URL %q: %w", rawURL, err)
 	}
 	cleanHeaders, err := normalizeHeaders(headers)
@@ -106,7 +121,7 @@ func New(ctx context.Context, server, rawURL string, headers map[string]string, 
 		return nil, err
 	}
 	tr := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(false, 8787, 5432),
+		DialContext: sandbox.SSRFProtectedDialContext(blockPrivate, blockedPorts...),
 	}
 	if insecure {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
@@ -125,11 +140,20 @@ func New(ctx context.Context, server, rawURL string, headers map[string]string, 
 	return c, nil
 }
 
-// NewSSE connects to the legacy MCP SSE transport: a long-lived GET /sse
-// announces a per-session POST /message endpoint, while JSON-RPC responses are
-// delivered asynchronously as SSE message events.
+// NewSSE connects to the legacy MCP SSE transport with strict external SSRF protections enabled.
 func NewSSE(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool) (*Client, error) {
-	if err := sandbox.ValidateExternalURL(ctx, sseURL, false, false, 8787, 5432); err != nil {
+	return NewSSEWithOptions(ctx, server, sseURL, headers, insecure, ClientOptions{})
+}
+
+// NewSSEWithOptions connects to the legacy MCP SSE transport with explicit SSRF options
+// and strict same-origin validation on the announced POST message endpoint.
+func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[string]string, insecure bool, opts ClientOptions) (*Client, error) {
+	blockedPorts := opts.BlockedPorts
+	if len(blockedPorts) == 0 {
+		blockedPorts = []int{8787, 5432}
+	}
+	blockPrivate := !opts.AllowPrivateNetwork
+	if err := sandbox.ValidateExternalURL(ctx, sseURL, false, blockPrivate, blockedPorts...); err != nil {
 		return nil, fmt.Errorf("blocked MCP SSE URL %q: %w", sseURL, err)
 	}
 	cleanHeaders, err := normalizeHeaders(headers)
@@ -137,7 +161,7 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		return nil, err
 	}
 	tr := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(false, 8787, 5432),
+		DialContext: sandbox.SSRFProtectedDialContext(blockPrivate, blockedPorts...),
 	}
 	if insecure {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
@@ -170,6 +194,11 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 		cancel()
 		return nil, err
 	}
+	if err := sandbox.ValidateExternalURL(ctx, endpoint, false, blockPrivate, blockedPorts...); err != nil {
+		resp.Body.Close()
+		cancel()
+		return nil, fmt.Errorf("blocked MCP SSE message endpoint %q: %w", endpoint, err)
+	}
 	c := &Client{
 		server:       server,
 		url:          sseURL,
@@ -193,6 +222,10 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 }
 
 func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
+	baseURL, err := url.Parse(base)
+	if err != nil {
+		return "", fmt.Errorf("mcp sse base URL: %w", err)
+	}
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -210,14 +243,16 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint URL: %w", err)
 		}
+		resolved := u
 		if !u.IsAbs() {
-			b, err := url.Parse(base)
-			if err != nil {
-				return "", err
-			}
-			candidate = b.ResolveReference(u).String()
+			resolved = baseURL.ResolveReference(u)
 		}
-		return candidate, nil
+		// Reject cross-origin or cross-scheme redirects from SSE endpoint events so
+		// Authorization/API-key headers are never replayed to another host.
+		if !strings.EqualFold(resolved.Scheme, baseURL.Scheme) || !strings.EqualFold(resolved.Host, baseURL.Host) {
+			return "", fmt.Errorf("mcp sse cross-origin endpoint rejected: %s (base origin %s://%s)", resolved.String(), baseURL.Scheme, baseURL.Host)
+		}
+		return resolved.String(), nil
 	}
 }
 

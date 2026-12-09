@@ -11,13 +11,54 @@ import json
 import argparse
 import time
 
+def _make_channel_state(proj, angr, sym_input, channel: str):
+    """Create an angr entry_state wired to the requested input delivery channel."""
+    opts = {
+        angr.options.ZERO_FILL_UNCONSTRAINED_MEMORY,
+        angr.options.SIMPLIFY_EXPRS,
+    }
+    ch = (channel or "stdin").strip().lower()
+    if ch == "argv":
+        return proj.factory.entry_state(args=[proj.filename, sym_input], add_options=opts)
+    if ch == "file":
+        sym_path = "/tmp/artex_sym_input"
+        simfile = angr.SimFile(sym_path, content=sym_input)
+        return proj.factory.entry_state(
+            args=[proj.filename, sym_path],
+            fs={sym_path: simfile},
+            add_options=opts,
+        )
+    if ch == "env":
+        return proj.factory.entry_state(
+            args=[proj.filename],
+            env={"FUZZ_INPUT": sym_input, "ARTEX_INPUT": sym_input, "QUERY_STRING": sym_input},
+            add_options=opts,
+        )
+    return proj.factory.entry_state(stdin=sym_input, add_options=opts)
+
+
+def _install_driller_simprocs(proj, angr):
+    """Install lightweight symbolic SimProcedures on common I/O/comparison library routines."""
+    try:
+        libc_procs = getattr(angr, "SIM_PROCEDURES", {}).get("libc", {})
+        for sym_name in ("strcmp", "strncmp", "memcmp", "strlen", "strtol", "atoi", "getenv", "fread", "recv"):
+            if sym_name in libc_procs:
+                try:
+                    proj.hook_symbol(sym_name, libc_procs[sym_name]())
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
 def solve_concolic_path(
     binary_path: str,
     find_addr: int,
     avoid_addrs: list,
     input_size: int,
     timeout: int,
-    out_file: str = None
+    out_file: str = None,
+    channel: str = "stdin",
 ) -> dict:
     """Uses angr to find concrete input bytes reaching find_addr."""
     try:
@@ -41,23 +82,26 @@ def solve_concolic_path(
     try:
         # Load binary without extraneous dynamic shared libraries for speed
         proj = angr.Project(binary_path, auto_load_libs=False)
+        _install_driller_simprocs(proj, angr)
 
         # Create symbolic bitvector for input bytes
         sym_input = claripy.BVS("sym_input", input_size * 8)
-        
-        # Initialize entry state with symbolic standard input
-        state = proj.factory.entry_state(
-            stdin=sym_input,
-            add_options={
-                angr.options.ZERO_FILL_UNCONSTRAINED_MEMORY,
-                angr.options.SIMPLIFY_EXPRS
-            }
-        )
+
+        # Initialize entry state wired to the configured input channel
+        state = _make_channel_state(proj, angr, sym_input, channel)
 
         simgr = proj.factory.simulation_manager(state)
 
-        # Explore towards target basic block
-        simgr.explore(find=find_addr, avoid=avoid_addrs)
+        # Explore towards target basic block with hard timeout guard
+        timed_out = False
+        def _stop_on_timeout(sm):
+            nonlocal timed_out
+            if timeout and timeout > 0 and (time.time() - start_time) >= timeout:
+                timed_out = True
+                return True
+            return bool(sm.found)
+
+        simgr.explore(find=find_addr, avoid=avoid_addrs, until=_stop_on_timeout)
 
         duration = round(time.time() - start_time, 2)
 
@@ -101,16 +145,238 @@ def solve_concolic_path(
             "message": f"Concolic exploration exception: {str(e)}"
         }
 
+def solve_driller_frontier(
+    binary_path: str,
+    corpus_dir: str,
+    out_dir: str,
+    input_size: int = 64,
+    timeout: int = 60,
+    max_seeds: int = 8,
+    channel: str = "stdin",
+) -> dict:
+    """Driller-style concolic frontier exploration: traces concrete seeds and inverts uncovered branch siblings."""
+    try:
+        import angr
+        claripy = getattr(angr, "claripy", None)
+        if claripy is None:
+            import claripy
+    except ImportError:
+        return {"status": "error", "message": "angr is not installed in the active Python environment."}
+
+    if not os.path.exists(binary_path):
+        return {"status": "error", "message": f"Target binary not found: {binary_path}"}
+    if not os.path.isdir(corpus_dir):
+        return {"status": "error", "message": f"Corpus directory not found: {corpus_dir}"}
+
+    abs_corpus = os.path.abspath(corpus_dir)
+    abs_out = os.path.abspath(out_dir)
+    if abs_corpus == abs_out:
+        abs_out = os.path.join(abs_corpus, "_driller_frontier_out")
+    os.makedirs(abs_out, exist_ok=True)
+
+    start_time = time.time()
+    try:
+        proj = angr.Project(binary_path, auto_load_libs=False)
+        _install_driller_simprocs(proj, angr)
+        main_bin = proj.loader.main_object
+        exec_regions = [
+            (seg.min_addr, seg.max_addr)
+            for seg in getattr(main_bin, "segments", [])
+            if getattr(seg, "is_executable", False) and seg.max_addr > seg.min_addr
+        ]
+        try:
+            if exec_regions:
+                cfg = proj.analyses.CFGFast(regions=exec_regions, normalize=True)
+            else:
+                cfg = proj.analyses.CFGFast(normalize=True)
+        except TypeError:
+            cfg = proj.analyses.CFGFast()
+
+        branch_siblings = {}
+        conditional_targets = set()
+        for node in cfg.graph.nodes():
+            succs = [s.addr for s in cfg.graph.successors(node)]
+            if len(succs) >= 2:
+                branch_siblings[node.addr] = succs
+                conditional_targets.update(succs)
+
+        seed_files = sorted(
+            f for f in os.listdir(abs_corpus)
+            if os.path.isfile(os.path.join(abs_corpus, f))
+        )[:max(1, max_seeds)]
+
+        observed_blocks = set()
+        generated = []
+        seen_hashes = set()
+        per_seed_timeout = max(3, min(15, max(1, timeout) // max(1, len(seed_files))))
+
+        import hashlib
+        for idx, name in enumerate(seed_files):
+            if time.time() - start_time >= timeout:
+                break
+            fpath = os.path.join(abs_corpus, name)
+            with open(fpath, "rb") as sf:
+                raw = sf.read(max(input_size, 512))
+            if not raw:
+                continue
+            seen_hashes.add(hashlib.sha256(raw).hexdigest())
+
+            # 1) Concrete prefix trace to collect observed basic blocks and branch siblings.
+            conc_bv = claripy.BVV(raw, len(raw) * 8)
+            conc_state = _make_channel_state(proj, angr, conc_bv, channel)
+            conc_simgr = proj.factory.simulation_manager(conc_state)
+            trace_deadline = time.time() + max(1.5, per_seed_timeout / 3.0)
+            while conc_simgr.active and time.time() < trace_deadline:
+                conc_simgr.step()
+                if len(conc_simgr.active) > 8:
+                    conc_simgr.active = conc_simgr.active[:8]
+            seed_trace_blocks = set()
+            for st in conc_simgr.active + conc_simgr.deadended:
+                for baddr in st.history.bbl_addrs:
+                    seed_trace_blocks.add(baddr)
+                    observed_blocks.add(baddr)
+
+            frontier_siblings = []
+            for blk in seed_trace_blocks:
+                for sib in branch_siblings.get(blk, []):
+                    if sib not in observed_blocks and sib not in frontier_siblings:
+                        frontier_siblings.append(sib)
+            if not frontier_siblings:
+                frontier_siblings = [addr for addr in conditional_targets if addr not in observed_blocks]
+            if not frontier_siblings:
+                continue
+
+            # 2) Preconstrained symbolic execution anchored to the concrete seed bytes (up to 4KB).
+            sym_len = max(len(raw), min(max(input_size, 64), 4096))
+            padded_raw = raw.ljust(sym_len, b"\x00")[:sym_len]
+            sym_input = claripy.BVS(f"driller_{idx}", sym_len * 8)
+            state = _make_channel_state(proj, angr, sym_input, channel)
+            used_preconstrain = False
+            try:
+                if hasattr(state, "preconstrainer") and state.preconstrainer is not None:
+                    state.preconstrainer.preconstrain(padded_raw, sym_input)
+                    used_preconstrain = True
+            except Exception:
+                used_preconstrain = False
+
+            simgr = proj.factory.simulation_manager(state)
+            target_batch = set(frontier_siblings[:24])
+            found_states = []
+            saved_unsat = []
+            seed_start = time.time()
+
+            if used_preconstrain:
+                # Follow the concrete prefix, cloning diverging unsat states before selective preconstraint removal.
+                while simgr.active and len(found_states) < 4 and (time.time() - seed_start) < per_seed_timeout:
+                    simgr.step()
+                    remaining_active = []
+                    for st in simgr.active:
+                        if st.addr in target_batch:
+                            found_states.append(st)
+                            continue
+                        if getattr(st.solver, "satisfiable", lambda: True)():
+                            remaining_active.append(st)
+                    unsat_list = simgr.stashes.get("unsat", [])
+                    for ust in unsat_list:
+                        if ust.addr in target_batch or not remaining_active:
+                            try:
+                                fork_ust = ust.copy()
+                                if hasattr(fork_ust, "preconstrainer") and fork_ust.preconstrainer is not None:
+                                    fork_ust.preconstrainer.remove_preconstraints()
+                                if fork_ust.solver.satisfiable():
+                                    if fork_ust.addr in target_batch:
+                                        found_states.append(fork_ust)
+                                    elif not remaining_active:
+                                        remaining_active.append(fork_ust)
+                            except Exception:
+                                pass
+                        elif len(saved_unsat) < 32:
+                            saved_unsat.append(ust)
+                    simgr.stashes["unsat"] = []
+                    simgr.active = remaining_active[:12]
+
+            if not found_states:
+                sym_only = _make_channel_state(proj, angr, sym_input, channel)
+                simgr = proj.factory.simulation_manager(sym_only)
+                simgr.explore(
+                    find=list(target_batch),
+                    until=lambda sm, ss=seed_start: bool(sm.stashes.get("found")) or (time.time() - ss >= per_seed_timeout),
+                )
+                found_states = list(simgr.stashes.get("found", []))
+
+            for st in found_states[:6]:
+                try:
+                    if hasattr(st, "preconstrainer") and st.preconstrainer is not None:
+                        st.preconstrainer.remove_preconstraints()
+                    concrete = st.solver.eval(sym_input, cast_to=bytes)
+                except Exception:
+                    continue
+                digest = hashlib.sha256(concrete).hexdigest()
+                if digest in seen_hashes:
+                    continue
+                seen_hashes.add(digest)
+                for baddr in st.history.bbl_addrs:
+                    observed_blocks.add(baddr)
+                out_name = f"driller_seed_{idx}_{len(generated):03d}.bin"
+                out_path = os.path.join(abs_out, out_name)
+                with open(out_path, "wb") as out_f:
+                    out_f.write(concrete)
+                generated.append({
+                    "file": out_path,
+                    "length": len(concrete),
+                    "from_seed": name,
+                    "reached_addr": hex(st.addr),
+                })
+
+        return {
+            "status": "success" if generated else "no_new_frontier",
+            "mode": "driller_frontier",
+            "channel": channel,
+            "binary": os.path.abspath(binary_path),
+            "corpus_dir": abs_corpus,
+            "out_dir": abs_out,
+            "seeds_scanned": len(seed_files),
+            "observed_blocks": len(observed_blocks),
+            "generated_count": len(generated),
+            "generated_files": generated,
+            "duration_seconds": round(time.time() - start_time, 2),
+        }
+    except Exception as e:
+        return {"status": "error", "mode": "driller_frontier", "message": f"Driller frontier exception: {str(e)}"}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Autonomous Binary Concolic Path Solver")
     parser.add_argument("--binary", required=True, help="Path to executable binary (ELF or PE)")
-    parser.add_argument("--find-addr", required=True, help="Target basic block address in hex (e.g. 0x401234)")
+    parser.add_argument("--find-addr", required=False, default="", help="Target basic block address in hex (e.g. 0x401234)")
     parser.add_argument("--avoid-addrs", nargs="*", default=[], help="Addresses to avoid in hex")
+    parser.add_argument("--corpus-dir", default="", help="Corpus directory for automatic Driller branch frontier solving")
+    parser.add_argument("--out-dir", default="", help="Separate output directory for Driller-synthesized frontier inputs")
+    parser.add_argument("--max-seeds", type=int, default=8, help="Maximum corpus seeds to trace in driller_frontier mode")
     parser.add_argument("--input-size", type=int, default=32, help="Symbolic buffer size in bytes")
+    parser.add_argument("--channel", default="stdin", choices=["stdin", "argv", "file", "env"], help="Input delivery channel")
     parser.add_argument("--timeout", type=int, default=60, help="Exploration timeout in seconds")
     parser.add_argument("--out-file", help="Path to save concrete payload output")
 
     args = parser.parse_args()
+
+    if not args.find_addr and args.corpus_dir:
+        out_dir = args.out_dir or os.path.join(os.path.dirname(os.path.abspath(args.corpus_dir)), "driller_frontier")
+        res = solve_driller_frontier(
+            args.binary,
+            args.corpus_dir,
+            out_dir,
+            input_size=args.input_size,
+            timeout=args.timeout,
+            max_seeds=args.max_seeds,
+            channel=args.channel,
+        )
+        print(json.dumps(res, indent=2))
+        return
+
+    if not args.find_addr:
+        print(json.dumps({"status": "error", "message": "Either --find-addr or --corpus-dir must be provided."}, indent=2))
+        sys.exit(2)
 
     find_addr = int(args.find_addr, 16) if args.find_addr.startswith("0x") else int(args.find_addr)
     avoid_addrs = [int(a, 16) if a.startswith("0x") else int(a) for a in args.avoid_addrs]
@@ -121,7 +387,8 @@ def main():
         avoid_addrs,
         args.input_size,
         args.timeout,
-        args.out_file
+        args.out_file,
+        channel=args.channel,
     )
     print(json.dumps(res, indent=2))
 

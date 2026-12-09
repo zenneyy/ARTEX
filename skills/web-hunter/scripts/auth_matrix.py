@@ -6,13 +6,35 @@
 
 import argparse
 import difflib
+import ipaddress
 import json
 import os
 import re
+import shlex
+import socket
+import ssl
 import sys
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse, urlencode, parse_qs, urlunparse
+
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import (
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_url as _shared_check_ssrf_url,
+    enforce_program_profile as _enforce_program_profile,
+)
+
+
+def _strip_crlf(val: str) -> str:
+    return (val or "").replace("\r", "").replace("\n", "").replace("\x00", "")
+
+
+def _check_ssrf_url(url: str):
+    _enforce_program_profile(url, method="GET", allow_internal=_guard_allow_internal())
+    _shared_check_ssrf_url(url, allow_internal=_guard_allow_internal())
 
 def substitute_template(url: str, body: str, resources: dict) -> tuple:
     """Substitute template parameters like {user_id}, :user_id, or query params with resource values."""
@@ -20,7 +42,7 @@ def substitute_template(url: str, body: str, resources: dict) -> tuple:
     sub_body = body
 
     for k, v in resources.items():
-        val_str = str(v)
+        val_str = _strip_crlf(str(v))
         # Handle {param}
         sub_url = sub_url.replace(f"{{{k}}}", val_str)
         # Handle :param
@@ -48,10 +70,16 @@ def substitute_template(url: str, body: str, resources: dict) -> tuple:
 
     return sub_url, sub_body
 
+class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_ssrf_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
 def send_http_request(url: str, method: str, headers: dict, body: str = None, 
                       proxy: str = None, timeout: int = 10) -> dict:
     """Send HTTP request with optional proxy and return detailed response data."""
-    req_headers = dict(headers or {})
+    _check_ssrf_url(url)
+    req_headers = {_strip_crlf(str(k)): _strip_crlf(str(v)) for k, v in (headers or {}).items()}
     data_bytes = body.encode("utf-8") if body else None
 
     # Default User-Agent if none provided
@@ -60,9 +88,14 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
 
     req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
 
-    handlers = []
+    handlers = [_ScopedRedirectHandler()]
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    ctx = ssl.create_default_context()
+    if os.environ.get("ARTEX_INSECURE_TLS") == "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    handlers.append(urllib.request.HTTPSHandler(context=ctx))
     opener = urllib.request.build_opener(*handlers)
 
     try:
@@ -98,23 +131,81 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
             "error": str(e)
         }
 
+ROLE_PRIVILEGE_HIERARCHY = {
+    "unauthenticated": 0,
+    "anon": 0,
+    "guest": 0,
+    "user": 1,
+    "user_a": 1,
+    "user_b": 1,
+    "member": 1,
+    "staff": 2,
+    "moderator": 2,
+    "manager": 2,
+    "admin": 3,
+    "superadmin": 4,
+    "root": 4,
+}
+
+
+def get_role_tier(role_name: str, role_cfg: dict | None = None) -> int:
+    if isinstance(role_cfg, dict) and isinstance(role_cfg.get("tier"), (int, float)):
+        return int(role_cfg["tier"])
+    low = (role_name or "").strip().lower()
+    if low in ROLE_PRIVILEGE_HIERARCHY:
+        return ROLE_PRIVILEGE_HIERARCHY[low]
+    if "admin" in low or "root" in low:
+        return 3
+    if "manager" in low or "staff" in low or "mod" in low:
+        return 2
+    if "anon" in low or "unauth" in low or "guest" in low:
+        return 0
+    return 1
+
+
+def _normalize_scalar(v) -> str:
+    s = str(v).strip()
+    s = re.sub(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', '<UUID>', s)
+    s = re.sub(r'\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?', '<TS>', s)
+    return s
+
+
+def _flatten_json_paths(obj, prefix: str = "") -> set:
+    items = set()
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            p = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, (dict, list)):
+                items.add((p, type(v).__name__))
+                items.update(_flatten_json_paths(v, p))
+            else:
+                items.add((p, _normalize_scalar(v)))
+    elif isinstance(obj, list):
+        items.add((f"{prefix}[]_len", str(len(obj))))
+        for item in obj[:25]:
+            items.update(_flatten_json_paths(item, f"{prefix}[]"))
+    return items
+
 def compute_body_similarity(body_a: str, body_b: str) -> float:
-    """Compute structural and content similarity ratio between two response bodies."""
+    """Compute deep structural and normalized value similarity ratio across nested JSON subtrees and text."""
     if not body_a and not body_b:
         return 1.0
     if not body_a or not body_b:
         return 0.0
 
-    # If both are valid JSON, compare keys and structure
+    # Deep recursive JSON key-path + normalized value comparison (detects nested PII/BOLA leaks cleanly)
     try:
         json_a = json.loads(body_a)
         json_b = json.loads(body_b)
-        if isinstance(json_a, dict) and isinstance(json_b, dict):
-            keys_a = set(json_a.keys())
-            keys_b = set(json_b.keys())
-            if not keys_a and not keys_b:
+        if isinstance(json_a, (dict, list)) and isinstance(json_b, (dict, list)):
+            paths_a = _flatten_json_paths(json_a)
+            paths_b = _flatten_json_paths(json_b)
+            if not paths_a and not paths_b:
                 return 1.0
-            jaccard = len(keys_a.intersection(keys_b)) / len(keys_a.union(keys_b))
+            # Do not report identical high similarity when attacker got empty array/object vs populated owner object
+            if (json_a and not json_b) or (json_b and not json_a):
+                return 0.0
+            jaccard = len(paths_a.intersection(paths_b)) / max(1, len(paths_a.union(paths_b)))
             return round(jaccard, 3)
     except Exception:
         pass
@@ -170,10 +261,13 @@ class AuthMatrixEngine:
         sys.stderr.write(f"[*] Starting Auth Matrix evaluation. Owner Role: '{owner_role}', Attacker Roles: {attacker_roles}\n")
 
         for ep in self.endpoints:
-            raw_url = ep.get("url", "")
-            method = ep.get("method", "GET").upper()
-            raw_body = ep.get("body")
-            base_headers = ep.get("headers", {})
+            if isinstance(ep, str):
+                raw_url, method, raw_body, base_headers = ep.strip(), "GET", None, {}
+            else:
+                raw_url = ep.get("url", "")
+                method = str(ep.get("method") or "GET").upper()
+                raw_body = ep.get("body")
+                base_headers = ep.get("headers") or {}
 
             # 1. Resolve owner URL & Body
             owner_url, owner_body = substitute_template(raw_url, raw_body, owner_resources)
@@ -197,9 +291,9 @@ class AuthMatrixEngine:
 
             # 2. Replay against attacker roles
             for att_role in attacker_roles:
-                att_cfg = self.roles[att_role]
+                att_cfg = self.roles.get(att_role) or {}
                 att_headers = dict(base_headers)
-                att_headers.update(att_cfg.get("headers", {}))
+                att_headers.update(att_cfg.get("headers") or {})
 
                 # IDOR Probe: Attacker requests OWNER's resource URL using ATTACKER credentials!
                 sys.stderr.write(f"    [-] Testing against [{att_role}] on {owner_url}...\n")
@@ -224,12 +318,30 @@ class AuthMatrixEngine:
                     state = "RESOURCE_ISOLATED"
                     description = "Resource was not accessible/found under attacker context."
                 elif att_resp["status_code"] in [200, 201, 204]:
-                    # Attacker received success status code! Check if baseline was also successful
+                    # Attacker received success status code! Check privilege hierarchy first
+                    owner_tier = get_role_tier(owner_role, owner_cfg)
+                    att_tier = get_role_tier(att_role, att_cfg)
                     if baseline_resp["status_code"] in [200, 201, 204]:
-                        if att_role == "unauthenticated":
+                        if att_role == "unauthenticated" or att_tier == 0:
                             state = "VULNERABLE_UNAUTHENTICATED_ACCESS"
                             severity = "CRITICAL"
                             description = f"Endpoint accessible without authentication (HTTP {att_resp['status_code']})."
+                        elif att_tier > owner_tier:
+                            state = "PRIVILEGE_EXPECTED_ADMIN_ACCESS"
+                            severity = "NONE"
+                            description = f"Higher-privilege role '{att_role}' (tier {att_tier}) accessed lower-privilege '{owner_role}' (tier {owner_tier}) resource as expected."
+                        elif att_tier < owner_tier:
+                            if leaks or similarity >= 0.65:
+                                state = "VULNERABLE_VERTICAL_ESCALATION"
+                                severity = "CRITICAL"
+                                description = (
+                                    f"Vertical privilege escalation (BFLA): Lower role '{att_role}' (tier {att_tier}) accessed "
+                                    f"higher role '{owner_role}' (tier {owner_tier}) resource (similarity: {similarity})."
+                                )
+                            else:
+                                state = "POTENTIAL_BYPASS"
+                                severity = "MEDIUM"
+                                description = f"Lower role '{att_role}' received HTTP {att_resp['status_code']} on higher role endpoint (similarity {similarity})."
                         else:
                             if leaks or similarity >= 0.75:
                                 state = "VULNERABLE_IDOR"
@@ -243,6 +355,10 @@ class AuthMatrixEngine:
                                 state = "POTENTIAL_BYPASS"
                                 severity = "MEDIUM"
                                 description = f"HTTP {att_resp['status_code']} returned but response body differed significantly (similarity {similarity})."
+                    elif att_tier < owner_tier:
+                        state = "VULNERABLE_VERTICAL_ESCALATION"
+                        severity = "CRITICAL"
+                        description = f"Lower-privilege role '{att_role}' succeeded ({att_resp['status_code']}) even when '{owner_role}' baseline returned {baseline_resp['status_code']}."
                     else:
                         state = "INCONCLUSIVE"
                         description = f"Attacker returned {att_resp['status_code']} while owner returned {baseline_resp['status_code']}."
@@ -274,8 +390,8 @@ class AuthMatrixEngine:
                         "status_code": att_resp["status_code"],
                         "description": description,
                         "curl_reproduction": (
-                            f"curl -s -X {method} {owner_url} " +
-                            " ".join([f"-H '{k}: {v}'" for k, v in att_headers.items()])
+                            f"curl -s -X {shlex.quote(method)} {shlex.quote(owner_url)} " +
+                            " ".join([f"-H {shlex.quote(f'{_strip_crlf(str(k))}: {_strip_crlf(str(v))}')}" for k, v in att_headers.items()])
                         )
                     }
                     self.findings.append(finding)
@@ -303,22 +419,33 @@ def main():
     parser.add_argument("--proxy", default=None, help="Upstream HTTP proxy (e.g. http://127.0.0.1:8080)")
     parser.add_argument("--timeout", type=int, default=10, help="HTTP request timeout in seconds (default: 10)")
     parser.add_argument("--out-json", default="./auth_matrix_report.json", help="Path to save output report JSON")
+    parser.add_argument("--allow-private-lab", action="store_true", help="Permit RFC1918/loopback targets when authorized by scope governor")
+    parser.add_argument("--strict-dns", action="store_true", help="Fail closed when DNS resolution fails")
 
     args = parser.parse_args()
+    if args.allow_private_lab:
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+    if args.strict_dns:
+        os.environ["ARTEX_STRICT_DNS"] = "1"
 
     # Load endpoints
     with open(args.endpoints_json, "r", encoding="utf-8") as f:
         ep_data = json.load(f)
 
-    # Support either raw endpoints array or crawl_manifest.json format
+    # Support raw endpoints array, crawl_manifest.json, or state_graph.json
     endpoints = []
     if isinstance(ep_data, list):
         endpoints = ep_data
     elif isinstance(ep_data, dict):
-        if "discovered_endpoints" in ep_data and ep_data["discovered_endpoints"]:
-            endpoints = ep_data["discovered_endpoints"]
-        elif "discovered_routes" in ep_data:
-            endpoints = [{"method": "GET", "url": r["url"]} for r in ep_data["discovered_routes"]]
+        for key in ("discovered_endpoints", "api_endpoints", "endpoints", "urls"):
+            if ep_data.get(key):
+                endpoints = ep_data[key]
+                break
+        if not endpoints and "discovered_routes" in ep_data:
+            endpoints = [
+                (r if isinstance(r, dict) else {"method": "GET", "url": str(r)})
+                for r in (ep_data.get("discovered_routes") or [])
+            ]
 
     # Load roles
     with open(args.roles_config, "r", encoding="utf-8") as f:

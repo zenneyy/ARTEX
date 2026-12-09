@@ -29,14 +29,16 @@ import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
-import type { CRSBountyPolicy, PlaywrightSavedState, TaskCRSOverview } from "@/lib/types";
+import type { CRSBountyPolicy, CRSBurpStatus, PlaywrightSavedState, TaskCRSOverview } from "@/lib/types";
 
 const BREAKTHROUGH_STRATEGIES = [
   { value: "", label: "自动选择（按 Blackboard 推荐）" },
   { value: "pivot_to_static_cpg", label: "切换至全程序 CPG 污点审计 (static_research)" },
   { value: "pivot_to_concolic_angr", label: "切换至 angr 符号执行路径逆向 (debugger_triage)" },
   { value: "pivot_to_grammar_fuzzing", label: "切换至语法感知/比较导向模糊测试 (fuzzer)" },
+  { value: "pivot_to_api_fuzzbrain", label: "切换至 API FuzzBrain 全链路状态机模糊测试 (fuzzer)" },
   { value: "pivot_to_auth_matrix_concurrency", label: "切换至越权矩阵与微秒并发竞态 (exploit_architect)" },
+  { value: "pivot_to_burp_manual_repeater_and_oob", label: "切换至 Burp 手工 Repeater/Decoder/OAST 深度突破 (exploit_architect)" },
 ];
 
 function splitCSV(text: string): string[] {
@@ -48,6 +50,7 @@ function splitCSV(text: string): string[] {
 
 export function CRSTab({ taskId }: { taskId: string }) {
   const [data, setData] = React.useState<TaskCRSOverview | null>(null);
+  const [burp, setBurp] = React.useState<CRSBurpStatus | null>(null);
   const [savedStates, setSavedStates] = React.useState<PlaywrightSavedState[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [busyAction, setBusyAction] = React.useState("");
@@ -66,8 +69,15 @@ export function CRSTab({ taskId }: { taskId: string }) {
 
   const load = React.useCallback(async () => {
     try {
-      const [crs, pw] = await Promise.all([api.taskCRS(taskId), api.playwrightList().catch(() => null)]);
+      const [crs, pw, burpRes] = await Promise.all([
+        api.taskCRS(taskId),
+        api.playwrightList().catch(() => null),
+        api.taskCRSBurpStatus(taskId).catch(() => null),
+      ]);
       setData(crs);
+      if (burpRes) {
+        setBurp(burpRes);
+      }
       setSelectedProfile(crs.playwright_profile ?? "");
       if (pw?.saved_states) {
         setSavedStates(pw.saved_states);
@@ -144,6 +154,19 @@ export function CRSTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const handleStopAPIFuzz = async (sessionId: string) => {
+    setBusyAction(`stop-api:${sessionId}`);
+    try {
+      await api.taskCRSStopAPIFuzz(taskId, sessionId);
+      toast.success(`已停止 API FuzzBrain 会话 ${sessionId}`);
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "停止 API FuzzBrain 失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
   const handleSaveProfile = async (profileName: string) => {
     setBusyAction("playwright");
     try {
@@ -157,6 +180,24 @@ export function CRSTab({ taskId }: { taskId: string }) {
       await load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "绑定登录态失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleSyncBurpScope = async () => {
+    setBusyAction("burp-sync");
+    try {
+      const res = await api.taskCRSBurpSyncScope(taskId);
+      const applied = Boolean(res.applied_live);
+      toast.success(
+        applied
+          ? `已同步 ${String(res.include_count ?? 0)} 条范围规则至 Burp Suite Pro`
+          : "已生成 Burp Scope 配置（MCP 编辑未启用时请核对 Burp MCP 设置）",
+      );
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "同步 Burp 作用域失败");
     } finally {
       setBusyAction("");
     }
@@ -195,6 +236,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
   const readyChains = data?.blackboard?.ready_chains ?? [];
   const incompleteChains = data?.blackboard?.incomplete_chains ?? [];
   const fuzzSessions = data?.fuzz_sessions ?? [];
+  const apiFuzzSessions = data?.api_fuzz_sessions ?? [];
   const auditEvents = data?.bounty_audit ?? [];
   const stagnationPct = Math.round((data?.blackboard?.stagnation?.stagnation_score ?? 0) * 100);
 
@@ -477,6 +519,134 @@ export function CRSTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       ) : null}
+
+      {/* Active API FuzzBrain Daemons */}
+      {apiFuzzSessions.length > 0 ? (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">API FuzzBrain 状态机模糊测试</CardTitle>
+          </CardHeader>
+          <CardContent>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>会话 ID</TableHead>
+                  <TableHead>目标 Base URL</TableHead>
+                  <TableHead>状态</TableHead>
+                  <TableHead>端点覆盖 / 唯一形状</TableHead>
+                  <TableHead>RPS / 总请求</TableHead>
+                  <TableHead>异常数</TableHead>
+                  <TableHead className="text-right">操作</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {apiFuzzSessions.map((af) => (
+                  <TableRow key={af.session_id}>
+                    <TableCell className="font-mono text-xs">{af.session_id}</TableCell>
+                    <TableCell className="max-w-xs truncate font-mono text-xs" title={af.base_url}>
+                      {af.base_url}
+                    </TableCell>
+                    <TableCell>
+                      <Badge variant={af.is_running ? "default" : "secondary"}>
+                        {af.is_running ? "运行中" : af.status || "已停止"}
+                      </Badge>
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {af.endpoints_tested}/{af.endpoints_total} · {af.unique_shapes}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">
+                      {af.rps.toFixed(1)}/s · {af.total_requests}
+                    </TableCell>
+                    <TableCell className="text-xs tabular-nums">{af.anomalies_found}</TableCell>
+                    <TableCell className="text-right">
+                      {af.is_running ? (
+                        <Button
+                          size="xs"
+                          variant="destructive"
+                          disabled={busyAction === `stop-api:${af.session_id}`}
+                          onClick={() => void handleStopAPIFuzz(af.session_id)}
+                        >
+                          <SquareIcon className="mr-1 size-3" /> 停止
+                        </Button>
+                      ) : null}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      ) : null}
+
+      {/* Burp Suite Pro v2026 Integration */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ShieldCheckIcon className="size-4 text-orange-500" />
+            Burp Suite Pro 联动与授权作用域同步
+          </CardTitle>
+          <CardDescription>
+            监控宿主机 Burp Proxy (:8080)、REST API (:1337) 与 Official Burp MCP (:9876) 实时通道及扫描进度。
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Badge variant={burp?.proxy?.listening ? "default" : "secondary"}>
+              Proxy {burp?.proxy?.listening ? "在线" : "离线"}
+            </Badge>
+            <Badge variant={burp?.rest_api?.reachable ? "default" : "secondary"}>
+              REST API {burp?.rest_api?.reachable ? "在线" : "离线"}
+            </Badge>
+            <Badge variant={burp?.official_burp_mcp?.reachable ? "default" : "secondary"}>
+              Official MCP {burp?.official_burp_mcp?.reachable ? `在线 (${burp?.v2026_mcp_readiness?.tool_count ?? 0} tools)` : "离线"}
+            </Badge>
+            <Badge variant={burp?.v2026_mcp_readiness?.history_access_ready ? "default" : "outline"}>
+              History 读取 {burp?.v2026_mcp_readiness?.history_access_ready ? "就绪" : "待授权"}
+            </Badge>
+            <Badge variant="outline">BChecks: {burp?.bchecks_count ?? 0}</Badge>
+            <Badge variant="outline">Organizer 队列: {burp?.organizer_queue_count ?? 0}</Badge>
+            <div className="ml-auto flex gap-2">
+              <Button size="sm" variant="outline" onClick={() => void load()}>
+                <RefreshCwIcon className="mr-1.5 size-3.5" /> 刷新状态
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={busyAction === "burp-sync"}
+                onClick={() => void handleSyncBurpScope()}
+              >
+                <ShieldCheckIcon className="mr-1.5 size-3.5" /> 同步作用域 → Burp
+              </Button>
+            </div>
+          </div>
+
+          {(burp?.tracked_scan_tasks ?? []).length > 0 ? (
+            <div className="rounded-md border p-2.5 text-xs">
+              <div className="mb-1.5 font-medium">已派发 Burp 扫描任务 ({burp?.tracked_scan_tasks?.length})</div>
+              <div className="space-y-1">
+                {burp?.tracked_scan_tasks?.slice(-5).map((st) => (
+                  <div key={st.task_id} className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                    <span className="truncate">{st.target_url || st.task_id}</span>
+                    <Badge variant="outline">{st.scan_config || "balanced"}</Badge>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
+          {(!burp?.official_burp_mcp?.reachable || !burp?.v2026_mcp_readiness?.history_access_ready) &&
+          (burp?.v2026_mcp_readiness?.burp_mcp_tab_recommendations ?? []).length > 0 ? (
+            <div className="rounded-md bg-muted/50 p-2.5 text-muted-foreground text-xs">
+              <div className="mb-1 font-medium text-foreground">Burp MCP 就绪建议:</div>
+              <ul className="list-disc space-y-0.5 pl-4">
+                {burp?.v2026_mcp_readiness?.burp_mcp_tab_recommendations?.map((tip) => (
+                  <li key={tip}>{tip}</li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+        </CardContent>
+      </Card>
 
       {/* Task-Scoped Bounty RoE Policy */}
       <Card>

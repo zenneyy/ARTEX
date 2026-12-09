@@ -5,18 +5,31 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 var (
-	// regex for detecting URLs: http(s)://...
-	urlPattern = regexp.MustCompile(`(?i)\bhttps?://[a-zA-Z0-9_\-\.\:\@\[\]]+(?:/[^\s"'<>]*)?`)
-	// regex for hostnames or IPv4 addresses with optional ports
-	ipOrHostPattern = regexp.MustCompile(`(?i)\b(?:[a-zA-Z0-9\-]+\.)+[a-zA-Z]{2,}(?::\d+)?\b|\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b|\b0x[0-9a-fA-F]+(?::\d+)?\b`)
+	// regex for detecting URLs: http(s)://... (supports IPv6 brackets and ports)
+	urlPattern = regexp.MustCompile(`(?i)\bhttps?://[a-zA-Z0-9_\-\.\:\@\[\]%]+(?:/[^\s"'<>]*)?`)
+	// regex for hostnames, IPv4 (including 2/3-part, octal, hex, decimal DWORD), or bracketed/bare IPv6 addresses
+	ipOrHostPattern = regexp.MustCompile(`(?i)\b(?:[a-zA-Z0-9\-]+\.)+[a-zA-Z]{2,}(?::\d+)?\b|\b(?:0x[0-9a-fA-F]+|0[0-7]+|\d{1,3})(?:\.(?:0x[0-9a-fA-F]+|0[0-7]+|\d{1,5})){1,3}(?::\d+)?\b|\b0x[0-9a-fA-F]{6,8}(?::\d+)?\b|\b\d{8,10}(?::\d+)?\b|\[[0-9a-fA-F:%]+\](?::\d+)?|(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F]{0,4}`)
 )
+
+func destDedupKey(dest TargetDestination) string {
+	host := strings.ToLower(dest.Host)
+	if dest.Port > 0 {
+		return net.JoinHostPort(host, strconv.Itoa(dest.Port))
+	}
+	return host
+}
 
 // ExtractTargets analyzes tool inputs and command strings, isolating all network destinations.
 func ExtractTargets(toolName string, rawInput []byte) []TargetDestination {
+	if innerTool, innerInput, ok := unwrapDeferredToolCall(toolName, rawInput); ok {
+		return ExtractTargets(innerTool, innerInput)
+	}
+
 	var results []TargetDestination
 	seen := make(map[string]bool)
 
@@ -27,13 +40,28 @@ func ExtractTargets(toolName string, rawInput []byte) []TargetDestination {
 		}
 		dest, err := ParseTarget(raw)
 		if err == nil && dest.Host != "" {
-			key := dest.Host
-			if dest.Port > 0 {
-				key = net.JoinHostPort(dest.Host, string(rune(dest.Port)))
-			}
+			key := destDedupKey(dest)
 			if !seen[key] {
 				seen[key] = true
 				results = append(results, dest)
+			}
+		}
+	}
+
+	var extractAny func(val any)
+	extractAny = func(val any) {
+		switch v := val.(type) {
+		case string:
+			addDest(v)
+		case []any:
+			for _, item := range v {
+				extractAny(item)
+			}
+		case map[string]any:
+			for _, subKey := range []string{"url", "target_url", "target", "host", "target_host", "endpoint", "domain", "address", "replay_url", "proxy_url", "proxy", "callback_url", "base_url", "server_url", "fetch_url"} {
+				if sv, ok := v[subKey].(string); ok && sv != "" {
+					addDest(sv)
+				}
 			}
 		}
 	}
@@ -42,20 +70,20 @@ func ExtractTargets(toolName string, rawInput []byte) []TargetDestination {
 	var inMap map[string]any
 	if err := json.Unmarshal(rawInput, &inMap); err == nil {
 		// Common keys in network/HTTP tools
-		for _, key := range []string{"url", "target_url", "target", "host", "endpoint", "domain", "address"} {
+		for _, key := range []string{
+			"url", "target_url", "target", "host", "target_host",
+			"endpoint", "domain", "address", "replay_url", "proxy_url",
+			"proxy", "callback_url", "base_url", "server_url", "fetch_url",
+		} {
 			if v, ok := inMap[key].(string); ok && v != "" {
 				addDest(v)
 			}
 		}
 
-		// List of targets / endpoints
-		for _, key := range []string{"targets", "urls", "hosts", "endpoints"} {
-			if arr, ok := inMap[key].([]any); ok {
-				for _, item := range arr {
-					if str, ok := item.(string); ok && str != "" {
-						addDest(str)
-					}
-				}
+		// List or nested object targets / endpoints / specs
+		for _, key := range []string{"targets", "urls", "hosts", "endpoints", "request_a", "request_b", "spec"} {
+			if v, ok := inMap[key]; ok {
+				extractAny(v)
 			}
 		}
 	}
@@ -75,10 +103,7 @@ func ExtractTargets(toolName string, rawInput []byte) []TargetDestination {
 
 	if cmdStr != "" {
 		for _, dest := range ExtractFromCommandLine(cmdStr) {
-			key := dest.Host
-			if dest.Port > 0 {
-				key = net.JoinHostPort(dest.Host, string(rune(dest.Port)))
-			}
+			key := destDedupKey(dest)
 			if !seen[key] {
 				seen[key] = true
 				results = append(results, dest)
@@ -101,7 +126,7 @@ func ExtractFromCommandLine(cmd string) []TargetDestination {
 			if isFalsePositive(dest.Host) {
 				return
 			}
-			key := dest.Host
+			key := destDedupKey(dest)
 			if !seen[key] {
 				seen[key] = true
 				targets = append(targets, dest)

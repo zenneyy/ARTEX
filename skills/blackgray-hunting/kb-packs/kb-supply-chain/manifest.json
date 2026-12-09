@@ -1,0 +1,13 @@
+{
+  "id": "kb-supply-chain",
+  "name": "供应链与 CI/CD 实战条目",
+  "version": "1.0.2",
+  "schema": 1,
+  "license": "CC0-1.0（自写条目；参考来源仅链接）",
+  "review_status": "approved",
+  "sources": [
+    "https://slsa.dev/spec/v1.0/",
+    "https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions"
+  ],
+  "entry_count": 10
+}

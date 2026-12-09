@@ -64,15 +64,15 @@ class HarnessViabilityVerifier:
             return self._parse_telemetry(res.returncode, raw_out)
         except subprocess.TimeoutExpired:
             return {
-                "status": "warning",
-                "is_viable": True,
-                "edge_coverage": 1,
-                "features": 1,
+                "status": "failed",
+                "is_viable": False,
+                "edge_coverage": 0,
+                "features": 0,
                 "executions_per_sec": 0,
                 "crash_on_startup": False,
-                "verdict": "VIABLE_TIMEOUT",
-                "viability_score": 80,
-                "summary": "Fuzzer executed calibration run but hit timeout limit without crash."
+                "verdict": "TIMEOUT_UNVERIFIED",
+                "viability_score": 0,
+                "summary": "Harness calibration timed out before producing real edge coverage."
             }
         except Exception as e:
             return {
@@ -124,14 +124,10 @@ class HarnessViabilityVerifier:
             score = 100
             is_viable = True
         elif executed_units > 0 or "Done" in raw_output:
-            # Standalone runner or target calibration completed cleanly
-            verdict = "VIABLE"
-            score = 100
-            is_viable = True
-            if max_cov == 0:
-                max_cov = 12
-            if max_ft == 0:
-                max_ft = 24
+            # Completed without ANY observed SanCov / libFuzzer edge coverage — do NOT fabricate fake cov=12!
+            verdict = "ZERO_COVERAGE_UNINSTRUMENTED"
+            score = 15
+            is_viable = False
         else:
             verdict = "NON_EXECUTING"
             score = 20

@@ -18,9 +18,9 @@ import (
 //   ④ 等在跑 worker drain(受 grace) → ⑤ 终局一轮 planner 判定 → ⑥ 定终态(带守卫)
 
 const (
-	settleDrainGrace     = 90 * time.Second // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
-	deadlinePollInterval = 2 * time.Second  // deadline 未盖章/LLM 未就绪时的轮询间隔
-	deadlineMaxSleep     = 30 * time.Second // 单次最长睡眠(便于周期复查终态)
+	settleDrainGrace     = 300 * time.Second // 等在跑 worker 优雅收尾的上限;超过则硬 cancel
+	deadlinePollInterval = 2 * time.Second   // deadline 未盖章/LLM 未就绪时的轮询间隔
+	deadlineMaxSleep     = 30 * time.Second  // 单次最长睡眠(便于周期复查终态)
 )
 
 // ---------- settling 状态 ----------
@@ -89,6 +89,14 @@ func (e *Engine) resetTimeoutRevival(taskID string) {
 	e.deadline.Delete(taskID)
 	e.stamped.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+}
+
+func (e *Engine) resetTerminalRevival(taskID string) {
+	e.resetTimeoutRevival(taskID)
+	e.plannerRound.Delete(taskID)
+	if e != nil && e.m != nil && e.m.pg != nil {
+		_ = e.m.pg.ResetPlannerRoundForRevival(taskID)
+	}
 }
 
 // stampFirstRun records first_run_at + deadline_at on the FIRST real run (LLM ready)
@@ -180,12 +188,54 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	}
 }
 
+// taskGoalProgress 返回本任务目标的达成数与总数（无目标时 0/0，视为无需证明）。
+func taskGoalProgress(t *Task) (met, total int) {
+	if t == nil || t.Store == nil {
+		return 0, 0
+	}
+	goals, err := t.Store.ListByKind(db.KindGoal, 1000)
+	if err != nil {
+		return 0, 0
+	}
+	for _, g := range goals {
+		total++
+		if g.State == "met" {
+			met++
+		}
+	}
+	return met, total
+}
+
+// settleTerminalStatus 计算收尾终态。
+// 目标全部 met 才是 done；存在未 met 的目标时，终态一律 timeout；无目标任务按 reason/finalRoundMet 判定。
+func settleTerminalStatus(metGoals, totalGoals int, reason string, finalRoundMet bool) string {
+	if totalGoals > 0 {
+		if metGoals >= totalGoals {
+			return "done"
+		}
+		return "timeout"
+	}
+	if reason == "timeout" && !finalRoundMet {
+		return "timeout"
+	}
+	// 预算耗尽按「未完成」落 timeout，即使没有目标——避免把预算中止显示成 done。
+	if reason == "budget" && !finalRoundMet {
+		return "timeout"
+	}
+	return "done"
+}
+
 // settleTask runs the ordered settle sequence once (§4 steps ①–⑥).
 func (e *Engine) settleTask(ctx context.Context, t *Task) {
+	e.settleTaskWithReason(ctx, t, "timeout", "到达任务超时上限")
+}
+
+// settleTaskWithReason runs the unified settle sequence with an explicit reason (e.g. "timeout", "budget").
+func (e *Engine) settleTaskWithReason(ctx context.Context, t *Task, reason, detail string) {
 	if !e.markSettling(t.ID) {
 		return
 	}
-	log.Printf("[deadline] task %s 到达超时上限,进入收尾时序", t.ID)
+	log.Printf("[deadline] task %s 进入收尾时序（%s: %s）", t.ID, reason, detail)
 
 	// ④ 等在跑 worker/planner drain(在跑 run 因夹逼的 MaxDuration 自行进收尾);
 	// 超过 grace 仍未清空 → 硬 cancel 该任务 exec ctx(settling-aware 分支正确归类)。
@@ -202,18 +252,23 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		}
 	}
 
-	// ⑤ 终局一轮 planner(任务超时词,最后目标判定,不产新意图)。
-	met := e.runFinalPlannerRound(ctx, t)
+	// ⑤ 终局一轮 planner(预算收尾不再额外多跑一轮 planner)。
+	met := false
+	if reason != "budget" {
+		met = e.runFinalPlannerRound(ctx, t)
+	}
 	if !e.beginTaskOperation(t.ID) {
 		return
 	}
 	defer e.decInflight(t.ID)
 
-	// ⑥ 定终态(带守卫):met → done(completed);否则 timeout。若常规路径已先落 done,
-	// 守卫(SetTaskStatusGuarded)会拒绝覆盖,保留 completed 语义。
-	status := "timeout"
-	if met {
-		status = "done"
+	e.warnFindingsWithoutReport(t)
+
+	// ⑥ 定终态(带守卫):有目标时以数据库的达成情况为准。
+	metGoals, totalGoals := taskGoalProgress(t)
+	status := settleTerminalStatus(metGoals, totalGoals, reason, met)
+	if status == "timeout" && metGoals < totalGoals {
+		log.Printf("[deadline] task %s 目标未全部达成(%d/%d)，终态记 timeout", t.ID, metGoals, totalGoals)
 	}
 	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
 	switch {
@@ -221,9 +276,12 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
 	case won:
 		if tid, pErr := strconv.ParseInt(t.ID, 10, 64); pErr == nil && tid > 0 {
+			if rt := agent.PeekTaskCRSRuntime(tid); rt != nil {
+				rt.StopAllDaemonsCleanly()
+			}
 			agent.CloseTaskCRSRuntime(tid)
 		}
-		log.Printf("[deadline] task %s 收尾完成,终态=%s", t.ID, status)
+		log.Printf("[deadline] task %s 收尾完成,终态=%s (%s)", t.ID, status, reason)
 	default:
 		log.Printf("[deadline] task %s 收尾时已是终态,保留原状态", t.ID)
 	}
@@ -237,7 +295,11 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		return false
 	}
 	planner, _ := e.snapshotFor(t)
+	waitDeadline := time.Now().Add(15 * time.Second)
 	for planner == nil {
+		if time.Now().After(waitDeadline) {
+			return false
+		}
 		if sleepCtx(ctx, deadlinePollInterval) {
 			return false
 		}
@@ -259,9 +321,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
 		Summary: fmt.Sprintf("任务超时收尾·终局判定(第 %d 轮)", e.nextPlannerRound(t.ID))})
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	e.BeginLLMCall(t.ID)
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), emit)
-	e.EndLLMCall(t.ID)
+	met, reason, err := e.runPlannerRoundWithTimeout(fctx, planner, t, tTaskID, t.drainTriggers(), emit)
 	if err != nil {
 		log.Printf("[deadline] task %s 终局规划出错: %v", t.ID, err)
 	} else if met {

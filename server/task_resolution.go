@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -51,6 +52,11 @@ func (s *Server) resolveTaskRoleLLM(t *Task, agentKey string) (taskLLMResolution
 	a, err := s.m.pg.GetAgentByKey(agentKey)
 	if err != nil {
 		return taskLLMResolution{}, fmt.Errorf("load agent %q: %w", agentKey, err)
+	}
+	if (a == nil || a.LLMProfileID == nil) && strings.HasPrefix(agentKey, "worker_") {
+		if fallback, ferr := s.m.pg.GetAgentByKey("worker"); ferr == nil && fallback != nil && fallback.LLMProfileID != nil {
+			a = fallback
+		}
 	}
 	if a != nil && a.LLMProfileID != nil {
 		p, err := s.m.pg.ProfileByID(*a.LLMProfileID)

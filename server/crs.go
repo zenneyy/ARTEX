@@ -1,12 +1,14 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/guard"
@@ -124,6 +126,14 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 		fuzzSessions = []agent.FuzzTelemetry{}
 	}
 
+	var apiFuzzSessions []agent.APIFuzzTelemetry
+	if rt.APIFuzzMgr != nil {
+		apiFuzzSessions = rt.APIFuzzMgr.ListSessions()
+	}
+	if apiFuzzSessions == nil {
+		apiFuzzSessions = []agent.APIFuzzTelemetry{}
+	}
+
 	activeSandboxes := 0
 	if rt.SandboxMgr != nil {
 		activeSandboxes = rt.SandboxMgr.ActiveCount()
@@ -133,14 +143,15 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 	pwProfile := s.m.TaskPlaywrightProfile(taskID)
 
 	writeJSON(w, 200, map[string]any{
-		"task_id":           taskID,
-		"primitives":        primitives,
-		"blackboard":        snap,
-		"ooda":              ooda,
-		"fuzz_sessions":     fuzzSessions,
-		"active_sandboxes":  activeSandboxes,
-		"bounty_policy":     bountyPolicy,
-		"bounty_audit":      bountyAudit,
+		"task_id":            taskID,
+		"primitives":         primitives,
+		"blackboard":         snap,
+		"ooda":               ooda,
+		"fuzz_sessions":      fuzzSessions,
+		"api_fuzz_sessions":  apiFuzzSessions,
+		"active_sandboxes":   activeSandboxes,
+		"bounty_policy":      bountyPolicy,
+		"bounty_audit":       bountyAudit,
 		"playwright_profile": pwProfile,
 	})
 }
@@ -242,6 +253,30 @@ func (s *Server) taskCRSStopFuzzSession(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, 200, map[string]any{"ok": true, "summary": summary})
 }
 
+// POST /api/tasks/{id}/crs/api-fuzz/{sessionID}/stop terminates an active API FuzzBrain daemon.
+func (s *Server) taskCRSStopAPIFuzzSession(w http.ResponseWriter, r *http.Request) {
+	_, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	sid := strings.TrimSpace(r.PathValue("sessionID"))
+	if sid == "" {
+		writeErr(w, 400, "sessionID is required")
+		return
+	}
+	rt := agent.PeekTaskCRSRuntime(taskID)
+	if rt == nil || rt.APIFuzzMgr == nil {
+		writeErr(w, 404, "no active API fuzzing manager for task")
+		return
+	}
+	summary, err := rt.APIFuzzMgr.StopSession(sid)
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "summary": summary})
+}
+
 // PUT /api/tasks/{id}/playwright-profile binds or clears a saved Playwright auth state profile for a task.
 func (s *Server) taskSetPlaywrightProfile(w http.ResponseWriter, r *http.Request) {
 	_, taskID, ok := s.resolveTaskNumericID(w, r)
@@ -292,4 +327,69 @@ func (s *Server) taskSetPlaywrightProfile(w http.ResponseWriter, r *http.Request
 		"playwright_profile": clean,
 		"state_path":         statePath,
 	})
+}
+
+// GET /api/tasks/{id}/crs/burp/status probes live connectivity across external host Burp Proxy, REST API, and Official Burp MCP Server.
+func (s *Server) taskCRSBurpStatus(w http.ResponseWriter, r *http.Request) {
+	_, _, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+	defer cancel()
+	st, err := agent.CallBurpStatusQuick(ctx)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{
+			"status": "offline",
+			"error":  err.Error(),
+		})
+		return
+	}
+	writeJSON(w, 200, st)
+}
+
+// POST /api/tasks/{id}/crs/burp/sync-scope pushes task RoE / task_scope domains into Burp Suite Pro Target Scope.
+func (s *Server) taskCRSBurpSyncScope(w http.ResponseWriter, r *http.Request) {
+	_, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	s.hydrateTaskCRSSettings(taskID)
+	policy, _ := agent.GetTaskBountySnapshot(taskID)
+	inScope := make([]string, 0, len(policy.InScopeDomains)+8)
+	seenIn := map[string]bool{}
+	addIn := func(d string) {
+		d = strings.TrimSpace(d)
+		if d == "" || d == "*" || seenIn[d] {
+			return
+		}
+		seenIn[d] = true
+		inScope = append(inScope, d)
+	}
+	for _, d := range policy.InScopeDomains {
+		addIn(d)
+	}
+	if as := s.m.Assets(); as != nil {
+		if scopes, err := as.ListTaskScope(taskID); err == nil {
+			for _, sc := range scopes {
+				if sc.Domain != "" {
+					addIn(sc.Domain)
+				} else if sc.Value != "" {
+					addIn(sc.Value)
+				}
+			}
+		}
+	}
+	if len(inScope) == 0 {
+		writeErr(w, 400, "no concrete in-scope domains configured on this task to push to Burp")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	res, err := agent.CallBurpSyncScopeQuick(ctx, inScope, policy.OutOfScopeDomains)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	writeJSON(w, 200, res)
 }

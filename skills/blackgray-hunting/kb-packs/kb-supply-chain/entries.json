@@ -1,0 +1,180 @@
+[
+  {
+    "title": "依赖混淆验证（自有 registry 场景）",
+    "description": "在客户自有 npm/pip 私服场景，验证是否存在同名的公开包可被解析，导致构建拉取外部代码。",
+    "detail": "适用：使用私有 registry 且未固定 scope 的企业。步骤：1) 从 package.json/requirements.txt 提取内部包名；2) 查询公共源是否存在同名包（npm view / pip index versions）；3) 若存在且版本满足范围，说明解析顺序可能导致拉取公共包；4) 用测试 scope 验证解析优先级（不上传恶意包）。验证：仅当客户的 registry 配置确实优先公共源、且依赖范围可被同名包满足时才成立。误报：私有包带 scope（@corp/）且 registry 按 scope 路由、锁文件固定完整 URL。",
+    "commands": [
+      "npm view {{PKG}} version 2>/dev/null || echo 'public package not found'",
+      "pip index versions {{PKG}} 2>/dev/null | head -3",
+      "npm config get registry; cat .npmrc 2>/dev/null | head"
+    ],
+    "tags": [
+      "supply-chain",
+      "dependency",
+      "npm",
+      "pip"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-top-10-ci-cd-security-risks/"
+  },
+  {
+    "title": "npm 安装生命周期脚本核查",
+    "description": "检查依赖树中 preinstall/install/postinstall 脚本，判定构建期任意代码执行风险，而不只是看漏洞版本。",
+    "detail": "适用：Node.js 项目与被测前端制品。步骤：1) 在项目内 npm ls --all --json 或用 lock 文件列出依赖；2) 在 node_modules/<pkg>/package.json 中查找 scripts 的 preinstall/install/postinstall；3) 对命中项审查脚本内容（curl|bash、读环境变量、写文件）；4) 在有网络隔离的容器里安装，观察外连与文件变化。验证：脚本确实在安装时执行并产生可观测行为（OOB 请求/文件写入）。误报：仅 echo、husky prepare、patch-package 等正常构建脚本。",
+    "commands": [
+      "grep -rl '\"postinstall\"\\|\"preinstall\"' node_modules/*/package.json 2>/dev/null | head -20",
+      "npm ci --ignore-scripts --dry-run 2>&1 | tail -5"
+    ],
+    "tags": [
+      "supply-chain",
+      "npm",
+      "build",
+      "rce"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://docs.npmjs.com/cli/v10/using-npm/scripts"
+  },
+  {
+    "title": "GitHub Actions 工作流注入",
+    "description": "审查 pull_request_target、脚本内插值 ${{ github.event.* }} 与自托管 runner，判定可被外部 PR 触发的命令执行。",
+    "detail": "适用：开源/多团队仓库。步骤：1) 列出 .github/workflows/*.yml；2) 标记 pull_request_target、workflow_run、issue_comment 触发器；3) 查找 run: 中直接插入 ${{ github.event.pull_request.title }} / head_ref / comment.body 的位置；4) 判断该 job 是否 checkout PR 代码或持有 secrets；5) 在自有 fork 仓库复现（不碰上游）。验证：外部可控字段进入 shell 且 job 有敏感权限/密钥。误报：使用 env 中转并正确引用、权限只读。",
+    "commands": [
+      "grep -rn 'pull_request_target\\|workflow_run\\|issue_comment' .github/workflows/ | head -20",
+      "grep -rn '\\${{ *github\\.event\\.' .github/workflows/ | head -30",
+      "grep -rn 'permissions:' -A 5 .github/workflows/ | head -30"
+    ],
+    "tags": [
+      "supply-chain",
+      "ci",
+      "github-actions"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions"
+  },
+  {
+    "title": "CI 令牌与缓存投毒面",
+    "description": "核查 GITHUB_TOKEN 权限、缓存键可预测性与制品上传下载，判定跨分支/跨 PR 的令牌与缓存滥用。",
+    "detail": "适用：Actions/GitLab CI/Jenkins 流水线。步骤：1) 查 workflow 的 permissions 是否 write-all 或未限制；2) 查 actions/cache 的 key 是否含可控输入（分支名/PR 号）且 restore-keys 过宽；3) 查 pull_request 流程是否能把缓存/制品带入受信任分支；4) 评估 secrets 是否在 PR 触发 job 中可用。验证：能证明低权限触发者可写入被高权限 job 使用的缓存或制品。误报：fork PR 默认无 secrets、缓存按分支隔离。",
+    "commands": [
+      "grep -rn 'permissions:' -A 8 .github/workflows/*.yml | head -40",
+      "grep -rn 'actions/cache' -A 6 .github/workflows/*.yml | head -40"
+    ],
+    "tags": [
+      "supply-chain",
+      "ci",
+      "cache",
+      "token"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions"
+  },
+  {
+    "title": "制品仓库匿名读写",
+    "description": "检查 Nexus/Artifactory/Harbor/私有 PyPI 是否允许匿名浏览、下载或上传，判定供应链投毒入口。",
+    "detail": "适用：企业内网制品库。步骤：1) 访问 /service/rest/v1/repositories（Nexus）、/artifactory/api/repositories（Artifactory）、/api/v2.0/projects（Harbor）判断匿名可读；2) 尝试匿名拉取一个已知包；3) 在测试仓库尝试匿名上传一个无害占位包，成功后立即删除；4) 检查是否与生产构建共用同一仓库。验证：匿名上传成功且该仓库被 CI 使用=高危投毒面。误报：只读匿名、测试仓库与生产隔离。",
+    "commands": [
+      "curl -sS 'https://{{REGISTRY}}/service/rest/v1/repositories' | head -c 500",
+      "curl -sS -o /dev/null -w '%{http_code}\\n' 'https://{{REGISTRY}}/repository/{{REPO}}/{{PKG}}'"
+    ],
+    "tags": [
+      "supply-chain",
+      "registry",
+      "unauth"
+    ],
+    "layer": "infra",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-top-10-ci-cd-security-risks/"
+  },
+  {
+    "title": "容器镜像层与构建参数泄露",
+    "description": "从镜像 history/config 与层文件系统中提取构建期密钥、私有源地址与调试后门。",
+    "detail": "适用：拿到镜像 tar 或可拉取的 registry。步骤：1) docker history --no-trunc 看构建命令；2) docker inspect 看 Env/Args/Labels；3) 导出层（docker save）后 grep 密钥、.npmrc、.git、私钥、token；4) 检查是否残留构建工具与调试端口。验证：取出的凭据能访问对应系统才算；仅出现字符串属于风险。误报：多阶段构建已清理、只含公开配置。",
+    "commands": [
+      "docker history --no-trunc {{IMAGE}} | head -30",
+      "docker inspect {{IMAGE}} --format '{{json .Config.Env}}' | head -c 800",
+      "docker save {{IMAGE}} -o image.tar && tar -tf image.tar | head -20"
+    ],
+    "tags": [
+      "supply-chain",
+      "container",
+      "secrets"
+    ],
+    "layer": "infra",
+    "confidence": "observed",
+    "source": "https://docs.docker.com/build/building/best-practices/"
+  },
+  {
+    "title": "镜像与制品签名缺失核查",
+    "description": "核查镜像/二进制是否签名、部署侧是否验证，判定可被替换的供应链风险。",
+    "detail": "适用：K8s/容器平台与自更新二进制。步骤：1) cosign verify / notation verify 目标镜像；2) 查 admission controller（Kyverno/Gatekeeper/OPA）是否有签名校验策略；3) 查部署清单 imagePullPolicy 与 tag 是否固定 digest；4) 对自更新程序检查下载是否校验签名/哈希。验证：无签名或部署侧不校验，且攻击者可写镜像仓库/更新源，才构成可利用链路。误报：内网隔离且仓库只读、已有 digest 固定。",
+    "commands": [
+      "cosign verify --key {{PUBKEY}} {{IMAGE}} 2>&1 | head -5",
+      "kubectl get clusterpolicy 2>/dev/null | head -20",
+      "grep -rn 'image:' deploy/ | head -20"
+    ],
+    "tags": [
+      "supply-chain",
+      "signing",
+      "kubernetes"
+    ],
+    "layer": "infra",
+    "confidence": "observed",
+    "source": "https://docs.sigstore.dev/cosign/overview/"
+  },
+  {
+    "title": "SBOM 与依赖漏洞核查",
+    "description": "用 syft/grype 生成并核对 SBOM，定位制品中真实存在的易受攻击组件，避免只按源码清单猜。",
+    "detail": "适用：容器镜像、二进制、源码仓库。步骤：1) syft 生成 SPDX/CycloneDX SBOM；2) grype 按 SBOM 匹配漏洞库；3) 对高危项回到制品确认版本与可达性（是否被加载/调用）；4) 记录组件、版本、CVE、证据路径。验证：制品内确实存在该版本文件（如 jar/so），且入口可达。误报：仅构建期依赖、版本被 shaded/重打包、不可达代码路径。",
+    "commands": [
+      "syft {{IMAGE}} -o cyclonedx-json > sbom.json",
+      "grype sbom:sbom.json -o table | head -30",
+      "grype {{IMAGE}} --only-fixed -o table | head -30"
+    ],
+    "tags": [
+      "supply-chain",
+      "sbom",
+      "vulnerability"
+    ],
+    "layer": "general",
+    "confidence": "observed",
+    "source": "https://github.com/anchore/syft"
+  },
+  {
+    "title": "更新器签名与下载校验",
+    "description": "核查客户端/服务端自更新链路的 HTTPS、签名、哈希与回滚保护，判定可被中间人替换的更新通道。",
+    "detail": "适用：桌面客户端、Agent、私有化部署程序。步骤：1) 抓取更新检查与下载请求，记录 URL、版本字段、签名头；2) 用自建测试更新源返回旧版/篡改包，观察客户端是否校验签名或哈希；3) 检查是否允许降级、是否固定域名、是否校验证书；4) 检查更新包解压路径是否可穿越。验证：客户端接受了未签名/哈希不符的包并执行，才算可利用。误报：仅检查版本号但下载仍强制签名、企业内网固定源。",
+    "commands": [
+      "curl -sS 'https://{{TARGET}}/api/update/check' -H 'User-Agent: {{UA}}' | head -c 500",
+      "strings {{BINARY}} | grep -iE 'update|sha256|signature|version' | head -30"
+    ],
+    "tags": [
+      "supply-chain",
+      "updater",
+      "signing"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://slsa.dev/spec/v1.0/"
+  },
+  {
+    "title": "供应链证据链与报告边界",
+    "description": "规定供应链类漏洞的最小证据与停止条件，避免把配置缺失写成「可投毒」。",
+    "detail": "最小证据：1) 组件与版本（含哈希）；2) 解析/构建配置原文（registry、lock、workflow 片段）；3) 可复现的验证结果（匿名上传返回、缓存命中、签名校验失败）；4) 影响链路：谁能写→哪条流水线读→产出什么制品。判定纪律：配置缺失≠可利用，必须证明写入者与消费者之间存在信任传递。停止条件：证明一次写入/读取/替换即停，不污染生产制品、不长期驻留。报告口径：写清权限前提与影响范围，修复建议给具体配置（scope、permissions、cosign policy、digest 固定）。\n边界：沙箱/隔离环境验证写入与命中，生产制品与生产 registry 一律不写；验证结果截图或日志随证据归档。",
+    "commands": [
+      "sha256sum {{ARTIFACT}}",
+      "git log -1 --format='%H %ad' --date=iso"
+    ],
+    "tags": [
+      "supply-chain",
+      "evidence",
+      "report"
+    ],
+    "layer": "evidence",
+    "confidence": "observed",
+    "source": "https://slsa.dev/spec/v1.0/"
+  }
+]

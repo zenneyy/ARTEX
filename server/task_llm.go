@@ -30,10 +30,12 @@ type taskAgentBundle struct {
 }
 
 type llmAuditProfile struct {
-	ID     int64  `json:"id"`
-	Name   string `json:"name"`
-	Format string `json:"format"`
-	Model  string `json:"model"`
+	ID           int64  `json:"id"`
+	Name         string `json:"name"`
+	Format       string `json:"format"`
+	Model        string `json:"model"`
+	Effort       string `json:"effort,omitempty"`
+	EffortSource string `json:"effort_source,omitempty"`
 }
 
 type llmTransitionAudit struct {
@@ -51,6 +53,7 @@ type taskLLMRuntime struct {
 	s        *Server
 	taskID   string
 	agentKey string
+	pin      int64
 }
 
 type taskLLMError struct {
@@ -122,6 +125,12 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
+	if r.pin > 0 {
+		if prov, cfg, ok := r.s.providerForProfile(r.pin); ok {
+			sel.provider, sel.retry = prov, cfg.Retry
+			return sel, nil
+		}
+	}
 	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
@@ -134,6 +143,13 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
+		}
+		if r.s.m != nil && r.s.m.pg != nil && r.s.m.LLMPoolEnabled() {
+			if chain, cerr := r.s.m.pg.TaskLLMProfiles(taskNum); cerr == nil && len(chain) > 1 {
+				if p := r.s.taskChainPool(sel.profileID, prov, cfg, chain); p != nil {
+					prov = p
+				}
+			}
 		}
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
@@ -186,6 +202,11 @@ func (r *taskLLMRuntime) nonStreaming() bool {
 func (r *taskLLMRuntime) maxTokens() int {
 	cfg, _ := r.activeCfg() // 未解析出配置时是零值 0
 	return cfg.MaxTokens
+}
+
+func (r *taskLLMRuntime) vision() bool {
+	cfg, ok := r.activeCfg()
+	return ok && cfg.Vision
 }
 
 func parseTaskID(id string) (int64, error) {
@@ -253,7 +274,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
 			if callErr != nil && ctx.Err() == nil &&
 				attempt < retries && isRetryableStreamError(callErr) {
-				backoff := backoffOf(attempt)
+				backoff := jitterBackoff(backoffOf(attempt))
 				log.Printf("[task-llm] task %s 非流式调用失败,%v 后同 provider 重试 (%d/%d): %v",
 					taskID, backoff, attempt+1, retries, callErr)
 				if sleepCtx(ctx, backoff) {
@@ -327,7 +348,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				}
 				if streamErr != nil && !committed && ctx.Err() == nil &&
 					attempt < retries && isRetryableStreamError(streamErr) {
-					backoff := backoffOf(attempt)
+					backoff := jitterBackoff(backoffOf(attempt))
 					log.Printf("[task-llm] task %s 提交前流失败,%v 后同 provider 重试 (%d/%d): %v",
 						taskID, backoff, attempt+1, retries, streamErr)
 					if sleepCtx(ctx, backoff) {
@@ -408,6 +429,17 @@ var sameProviderRetryBackoff = func(attempt int) time.Duration {
 	return min(500*time.Millisecond*(1<<attempt), 4*time.Second)
 }
 
+func jitterBackoff(base time.Duration) time.Duration {
+	if base <= 0 {
+		return base
+	}
+	jitter := time.Duration(time.Now().UnixNano()%int64(base/4+1)) - base/8
+	if d := base + jitter; d > 0 {
+		return d
+	}
+	return base
+}
+
 // sameProviderRetryPolicy 解析这次调用用哪套同 provider 重试参数:配置里设了次数就
 // 用配置的(负数 = 关掉这层重试),设了间隔就把指数退避换成固定间隔,两者都没设时
 // 与改可配之前逐字节一致。
@@ -440,6 +472,9 @@ func isRetryableStreamError(err error) bool {
 		strings.Contains(s, "context_length") || strings.Contains(s, "maximum context") ||
 		strings.Contains(s, "status 413") {
 		return false
+	}
+	if errors.Is(err, agent.ErrStreamIdleTimeout) {
+		return true
 	}
 	for _, code := range []string{"status 400", "status 401", "status 403", "status 404", "status 422"} {
 		if strings.Contains(s, code) {
@@ -562,13 +597,34 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
 	workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
 	mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
+	var programProfile *db.ProgramProfile
+	authBlock := ""
+	if s.m != nil && s.m.PG() != nil {
+		if p, found, err := s.m.PG().GetTaskProgramProfile(t.ID); err == nil && found {
+			programProfile = p
+		}
+		if id64, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+			if creds, cerr := s.m.PG().ListTaskCredentials(context.Background(), id64); cerr == nil && len(creds) > 0 {
+				authBlock = taskCredentialsPromptBlock(creds)
+			}
+			if authBlock == "" {
+				if pgTask, err2 := s.m.PG().GetTask(id64); err2 == nil && pgTask != nil && pgTask.AuthConfig != nil && pgTask.AuthConfig.Enabled {
+					authBlock = pgTask.AuthConfig.PromptBlock()
+				}
+			}
+		}
+	}
 	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
 	window := workerRuntime.CompactionWindow()
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetFindingRecorder(s.evidenceStore())
+	wk.SetFindingAuditor(s.m.pg)
+	wk.SetArtifactRecorder(s)
 	wk.SetPrimitiveStore(s.m.PrimitiveStore())
+	wk.SetProgramProfile(programProfile)
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
 	wk.SetNonStreaming(workerRuntime.nonStreaming) // 按任务当前激活 profile 的流式开关(每轮读)
+	wk.SetVision(workerRuntime.vision)
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
@@ -576,11 +632,17 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetProxyAuth(s.m.AuthenticatedProxyAddr())
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
+	wk.SetTaskAuthBlock(authBlock)
+	wk.SetTaskCredentialResolver(s)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
+	pl.SetFindingAuditor(s.m.pg)
 	pl.SetPrimitiveStore(s.m.PrimitiveStore())
+	pl.SetProgramProfile(programProfile)
+	pl.SetTaskAuthBlock(authBlock)
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
+	pl.SetVision(plannerRuntime.vision)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	pl.SetKillWork(s.engine.KillWork)
@@ -592,12 +654,19 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// cold-digest §7: 冷节点后台压缩。引擎经权威解析器实际驱动的就是这套 per-task planner
 	// (agentsForTask),Compactor 必须接在这里。走任务路由的 planner provider(§4:与 agent
 	// 同模型,随任务 LLM 链解析),压缩用 Complete 一次性生成 body。
-	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
+	compactorRuntime := plannerRuntime
+	if pin := s.m.CompactorProfileID(); pin > 0 {
+		compactorRuntime = &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner", pin: pin}
+	}
+	pl.SetCompactor(agent.NewCompactor(compactorRuntime, "task-router"))
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
+	main.SetFindingAuditor(s.m.pg)
 	main.SetPrimitiveStore(s.m.PrimitiveStore())
+	main.SetProgramProfile(programProfile)
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
+	main.SetVision(mainRuntime.vision)
 	main.SetMaxTokens(mainRuntime.maxTokens)
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
@@ -606,7 +675,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
 	if t.Guard != nil {
 		pl.SetHooks(t.Guard.Hooks())
+		pl.SetAttributions(t.Guard.AttributionStats)
 		main.SetHooks(t.Guard.Hooks())
+		main.SetAttributions(t.Guard.AttributionStats)
 	}
 	bundle := &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
@@ -655,6 +726,10 @@ func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition,
 }
 
 func (s *Server) llmAuditProfile(id int64) *llmAuditProfile {
+	return s.llmAuditProfileFor("", id)
+}
+
+func (s *Server) llmAuditProfileFor(agentKey string, id int64) *llmAuditProfile {
 	if id <= 0 || s.m == nil || s.m.pg == nil {
 		return nil
 	}
@@ -662,7 +737,11 @@ func (s *Server) llmAuditProfile(id int64) *llmAuditProfile {
 	if err != nil || p == nil {
 		return &llmAuditProfile{ID: id, Name: fmt.Sprintf("配置 #%d", id)}
 	}
-	return &llmAuditProfile{ID: p.ID, Name: p.Name, Format: p.Format, Model: p.Model}
+	out := &llmAuditProfile{ID: p.ID, Name: p.Name, Format: p.Format, Model: p.Model}
+	if agentKey != "" {
+		out.Effort, out.EffortSource = s.resolveEffort(agentKey, p)
+	}
+	return out
 }
 
 func llmAuditProfileLabel(profile *llmAuditProfile) string {

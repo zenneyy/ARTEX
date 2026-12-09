@@ -74,6 +74,8 @@ class TestCloudSSRFSuite(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls._prev_internal = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS")
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
         cls.server = http.server.HTTPServer(("127.0.0.1", 0), MockCloudTargetHandler)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever)
@@ -84,6 +86,10 @@ class TestCloudSSRFSuite(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        if cls._prev_internal is None:
+            os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+        else:
+            os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = cls._prev_internal
 
     def test_ip_encoder_bypasses(self):
         ip = "169.254.169.254"

@@ -434,6 +434,15 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
     CHECK (max_tokens >= 0);
 -- 自定义会话头名；补旧库。默认 '' = 不发送，旧配置行为不变。
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS user_agent         TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS preset_id          TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS vision_mode        TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS vision_probe       TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS vision_probe_sig   TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_vision_mode_check;
+ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_vision_mode_check CHECK (vision_mode IN ('','on','off'));
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_vision_probe_check;
+ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_vision_probe_check CHECK (vision_probe IN ('','on','off'));
 
 -- 单配置的重试覆盖（见 docs/LLM重试设计.md）。三组各自一对「次数 + 固定间隔」，
 -- 语义统一：次数 0=沿用全局默认、-1=关闭该层重试、>0=用该值；间隔 0=沿用该层的
@@ -961,8 +970,11 @@ CREATE TABLE IF NOT EXISTS conversations (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 ALTER TABLE conversations ADD COLUMN IF NOT EXISTS pinned_at TIMESTAMPTZ;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS task_id BIGINT REFERENCES tasks(id) ON DELETE CASCADE;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_conversations_llm_profile ON conversations(llm_profile_id) WHERE llm_profile_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_conversations_pinned ON conversations(pinned_at DESC) WHERE pinned_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_conversations_task ON conversations(task_id, id DESC) WHERE task_id IS NOT NULL;
 DROP TRIGGER IF EXISTS trg_conversations_upd ON conversations;
 CREATE TRIGGER trg_conversations_upd BEFORE UPDATE ON conversations
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1414,6 +1426,9 @@ CREATE INDEX IF NOT EXISTS idx_task_primitives_task_id  ON task_primitives(task_
 CREATE INDEX IF NOT EXISTS idx_task_primitives_class    ON task_primitives(task_id, class);
 CREATE INDEX IF NOT EXISTS idx_task_primitives_yields   ON task_primitives USING GIN(yields);
 CREATE INDEX IF NOT EXISTS idx_task_primitives_requires ON task_primitives USING GIN(requires);
+DELETE FROM task_primitives a USING task_primitives b
+WHERE a.id < b.id AND a.task_id = b.task_id AND COALESCE(a.asset_id, 0) = COALESCE(b.asset_id, 0) AND a.class = b.class AND md5(a.name) = md5(b.name);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_primitives_dedup ON task_primitives (task_id, COALESCE(asset_id, 0), class, md5(name));
 
 CREATE TABLE IF NOT EXISTS task_primitive_edges (
     id              BIGSERIAL PRIMARY KEY,
@@ -1429,4 +1444,643 @@ CREATE TABLE IF NOT EXISTS task_primitive_edges (
 CREATE INDEX IF NOT EXISTS idx_prim_edges_task   ON task_primitive_edges(task_id);
 CREATE INDEX IF NOT EXISTS idx_prim_edges_source ON task_primitive_edges(source_prim_id);
 CREATE INDEX IF NOT EXISTS idx_prim_edges_target ON task_primitive_edges(target_prim_id);
+-- =====================================================================
+-- O. Extended Autonomous Bug-Hunting, Zero-Day Research, KB & Ops Layer
+-- (Additive idempotent migrations — safe on both fresh & existing DBs)
+-- =====================================================================
 
+CREATE TABLE IF NOT EXISTS intent_reflections (
+    id               BIGSERIAL PRIMARY KEY,
+    exploration_id   BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    intent_id        BIGINT NOT NULL REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    dimension        TEXT NOT NULL DEFAULT '',
+    terminal_state   TEXT NOT NULL DEFAULT '',
+    terminal_reason  TEXT NOT NULL DEFAULT '',
+    wrote_back       INT  NOT NULL DEFAULT 0,
+    tool_calls       INT  NOT NULL DEFAULT 0,
+    tool_errors      INT  NOT NULL DEFAULT 0,
+    success          BOOLEAN NOT NULL DEFAULT false,
+    hypothesis       TEXT NOT NULL DEFAULT '',
+    success_criteria TEXT NOT NULL DEFAULT '',
+    summary          TEXT NOT NULL DEFAULT '',
+    lesson           TEXT NOT NULL DEFAULT '',
+    asset_ids        JSONB NOT NULL DEFAULT '[]',
+    payload          JSONB NOT NULL DEFAULT '{}',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_intent_reflections_intent ON intent_reflections(intent_id);
+CREATE INDEX IF NOT EXISTS idx_intent_reflections_exp ON intent_reflections(exploration_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_intent_reflections_dim ON intent_reflections(exploration_id, dimension, created_at DESC);
+
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS user_agent TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS preset_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS prompt TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS prompt_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS prompt_apply_inherited BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_prompt_mode_check;
+ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_prompt_mode_check
+    CHECK (prompt_mode IN ('','prepend','append','replace'));
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_prompt_len_check;
+ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_prompt_len_check
+    CHECK (char_length(prompt) <= 65535);
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_prompt_pair_check;
+ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_prompt_pair_check
+    CHECK ((prompt = '') = (prompt_mode = ''));
+
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS vision_mode TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS vision_probe TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS vision_probe_sig TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_vision_mode_check;
+ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_vision_mode_check
+    CHECK (vision_mode IN ('','on','off'));
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_vision_probe_check;
+ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_vision_probe_check
+    CHECK (vision_probe IN ('','on','off'));
+
+ALTER TABLE assets ADD COLUMN IF NOT EXISTS simhash BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_assets_root_simhash ON assets(root_domain, type, simhash) WHERE simhash <> 0;
+
+CREATE TABLE IF NOT EXISTS playbooks (
+    id           BIGSERIAL PRIMARY KEY,
+    name         TEXT NOT NULL DEFAULT '',
+    key          TEXT NOT NULL DEFAULT '',
+    vulnclass    TEXT NOT NULL DEFAULT '',
+    severity     TEXT NOT NULL DEFAULT '',
+    root_domain  TEXT NOT NULL DEFAULT '',
+    techs        TEXT[] NOT NULL DEFAULT '{}',
+    url_pattern  TEXT NOT NULL DEFAULT '',
+    steps        JSONB NOT NULL DEFAULT '[]',
+    finding_id   BIGINT,
+    task_id      BIGINT NOT NULL DEFAULT 0,
+    used_count   INTEGER NOT NULL DEFAULT 1,
+    last_used_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE playbooks ADD COLUMN IF NOT EXISTS task_id BIGINT;
+UPDATE playbooks SET task_id = 0 WHERE task_id IS NULL;
+ALTER TABLE playbooks ALTER COLUMN task_id SET DEFAULT 0;
+ALTER TABLE playbooks ALTER COLUMN task_id SET NOT NULL;
+DROP INDEX IF EXISTS uq_playbooks_key;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_playbooks_key ON playbooks(key, root_domain, task_id);
+CREATE INDEX IF NOT EXISTS idx_playbooks_tech ON playbooks USING gin(techs);
+CREATE INDEX IF NOT EXISTS idx_playbooks_task ON playbooks(task_id, vulnclass);
+
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS auth_config JSONB;
+CREATE TABLE IF NOT EXISTS task_credentials (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    role            TEXT NOT NULL,
+    config          JSONB NOT NULL DEFAULT '{}',
+    status          TEXT NOT NULL DEFAULT 'pending',
+    last_checked_at TIMESTAMPTZ,
+    last_error      TEXT NOT NULL DEFAULT '',
+    failure_count   INT NOT NULL DEFAULT 0,
+    locked_until    TIMESTAMPTZ,
+    secret_hash     TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CONSTRAINT ck_task_credential_role CHECK (role ~ '^[A-Za-z][A-Za-z0-9_-]{0,31}$'),
+    CONSTRAINT ck_task_credential_status CHECK (status IN ('pending','ok','failed','locked')),
+    CONSTRAINT uq_task_credential_role UNIQUE (task_id, role)
+);
+CREATE INDEX IF NOT EXISTS idx_task_credentials_task ON task_credentials(task_id);
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS egress_snapshot JSONB;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS program_profile JSONB;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS paused_total_seconds BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS peak_hold BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS peak_hold_at TIMESTAMPTZ;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS autopilot BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE tasks ADD COLUMN IF NOT EXISTS autopilot_extensions INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_tasks_autopilot ON tasks(created_at DESC)
+    WHERE autopilot AND deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS autopilot_events (
+    id         BIGSERIAL PRIMARY KEY,
+    task_id    TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    detail     TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_autopilot_events_task ON autopilot_events(task_id, id DESC);
+
+ALTER TABLE agents ADD COLUMN IF NOT EXISTS local_exec BOOLEAN NOT NULL DEFAULT true;
+ALTER TABLE agents ALTER COLUMN run_seconds SET DEFAULT 3600;
+
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS last_check_at TIMESTAMPTZ;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS last_ok BOOLEAN;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS last_error TEXT;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS last_latency_ms INTEGER;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS tool_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS tools_hash TEXT;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS tools_hash_at TIMESTAMPTZ;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS tools_changed BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS tools_suspicious INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS task_id BIGINT REFERENCES tasks(id) ON DELETE CASCADE;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_conversations_task ON conversations(task_id, id DESC) WHERE task_id IS NOT NULL;
+
+ALTER TABLE intercept_rules DROP CONSTRAINT IF EXISTS intercept_rules_action_check;
+ALTER TABLE intercept_rules ADD CONSTRAINT intercept_rules_action_check
+    CHECK (action IN ('allow', 'deny', 'ask', 'judge'));
+ALTER TABLE intercept_rules ADD COLUMN IF NOT EXISTS tool_scope JSONB NOT NULL DEFAULT '[]';
+
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS fingerprint TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS root_cause_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS merge_count INT NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS merged_into_id BIGINT REFERENCES findings(id) ON DELETE SET NULL;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS last_merged_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_findings_task_fp ON findings(task_id, fingerprint) WHERE task_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_findings_merged_into ON findings(merged_into_id) WHERE merged_into_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS finding_keys (
+    finding_id BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    dedup_key  TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (finding_id, dedup_key)
+);
+CREATE INDEX IF NOT EXISTS idx_finding_keys_key ON finding_keys(dedup_key);
+
+CREATE TABLE IF NOT EXISTS finding_updates (
+    id          BIGSERIAL PRIMARY KEY,
+    finding_id  BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    kind        TEXT NOT NULL,
+    source_id   BIGINT REFERENCES findings(id) ON DELETE SET NULL,
+    worker      TEXT NOT NULL DEFAULT '',
+    intent_id   BIGINT,
+    summary     TEXT NOT NULL DEFAULT '',
+    evidence    TEXT NOT NULL DEFAULT '',
+    report      TEXT NOT NULL DEFAULT '',
+    asset_ids   JSONB NOT NULL DEFAULT '[]',
+    traffic_ids JSONB NOT NULL DEFAULT '[]',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_updates_finding ON finding_updates(finding_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS finding_regressions (
+    id                  BIGSERIAL PRIMARY KEY,
+    finding_id          BIGINT NOT NULL UNIQUE REFERENCES findings(id) ON DELETE CASCADE,
+    task_id             BIGINT REFERENCES tasks(id) ON DELETE CASCADE,
+    vulnclass           TEXT NOT NULL DEFAULT '',
+    baseline_traffic_id TEXT NOT NULL DEFAULT '',
+    proof_traffic_id    TEXT NOT NULL DEFAULT '',
+    method              TEXT NOT NULL DEFAULT '',
+    url                 TEXT NOT NULL DEFAULT '',
+    assertion           TEXT NOT NULL DEFAULT 'status',
+    expected_status     INTEGER NOT NULL DEFAULT 0,
+    token               TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_checked_at     TIMESTAMPTZ,
+    last_verdict        TEXT NOT NULL DEFAULT '',
+    last_note           TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_finding_regressions_task ON finding_regressions(task_id);
+
+CREATE TABLE IF NOT EXISTS vuln_cves (
+    id             BIGSERIAL PRIMARY KEY,
+    cve_id         TEXT NOT NULL UNIQUE,
+    source         TEXT NOT NULL DEFAULT 'nvd',
+    title          TEXT NOT NULL DEFAULT '',
+    description    TEXT NOT NULL DEFAULT '',
+    severity       TEXT NOT NULL DEFAULT 'UNKNOWN',
+    cvss_score     DOUBLE PRECISION,
+    cvss_vector    TEXT NOT NULL DEFAULT '',
+    published_at   TIMESTAMPTZ,
+    modified_at    TIMESTAMPTZ,
+    cpe_criteria   JSONB,
+    refs           JSONB,
+    kev            BOOLEAN NOT NULL DEFAULT false,
+    kev_date_added TIMESTAMPTZ,
+    synced_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_vuln_cves_severity ON vuln_cves(severity);
+CREATE INDEX IF NOT EXISTS idx_vuln_cves_published ON vuln_cves(published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vuln_cves_kev ON vuln_cves(kev, published_at DESC) WHERE kev;
+ALTER TABLE vuln_cves ADD COLUMN IF NOT EXISTS cwes TEXT[] NOT NULL DEFAULT '{}';
+ALTER TABLE vuln_cves ADD COLUMN IF NOT EXISTS epss DOUBLE PRECISION;
+ALTER TABLE vuln_cves ADD COLUMN IF NOT EXISTS epss_percentile DOUBLE PRECISION;
+ALTER TABLE vuln_cves ADD COLUMN IF NOT EXISTS epss_date DATE;
+
+CREATE TABLE IF NOT EXISTS vuln_cpe_products (
+    cve_id  TEXT NOT NULL,
+    vendor  TEXT NOT NULL DEFAULT '',
+    product TEXT NOT NULL,
+    PRIMARY KEY (cve_id, vendor, product)
+);
+CREATE INDEX IF NOT EXISTS idx_vuln_cpe_product ON vuln_cpe_products(product);
+ALTER TABLE vuln_cpe_products ADD COLUMN IF NOT EXISTS version_start_incl TEXT;
+ALTER TABLE vuln_cpe_products ADD COLUMN IF NOT EXISTS version_start_excl TEXT;
+ALTER TABLE vuln_cpe_products ADD COLUMN IF NOT EXISTS version_end_incl   TEXT;
+ALTER TABLE vuln_cpe_products ADD COLUMN IF NOT EXISTS version_end_excl   TEXT;
+ALTER TABLE vuln_cpe_products ADD COLUMN IF NOT EXISTS ranges_json        JSONB;
+
+CREATE TABLE IF NOT EXISTS vuln_pocs (
+    id        BIGSERIAL PRIMARY KEY,
+    cve_id    TEXT NOT NULL,
+    source    TEXT NOT NULL,
+    url       TEXT NOT NULL,
+    title     TEXT NOT NULL DEFAULT '',
+    kind      TEXT NOT NULL DEFAULT 'poc',
+    stars     INTEGER NOT NULL DEFAULT 0,
+    synced_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (source, url)
+);
+CREATE INDEX IF NOT EXISTS idx_vuln_pocs_cve ON vuln_pocs(cve_id);
+
+CREATE TABLE IF NOT EXISTS vuln_sync_state (
+    source       TEXT PRIMARY KEY,
+    last_sync_at TIMESTAMPTZ,
+    cursor       TEXT NOT NULL DEFAULT '',
+    total_synced BIGINT NOT NULL DEFAULT 0,
+    last_error   TEXT NOT NULL DEFAULT '',
+    enabled      BOOLEAN NOT NULL DEFAULT true
+);
+ALTER TABLE vuln_sync_state ADD COLUMN IF NOT EXISTS page_cursor TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS task_progress (
+    task_id       TEXT PRIMARY KEY,
+    round_no      BIGINT NOT NULL DEFAULT 0,
+    idle_rounds   INTEGER NOT NULL DEFAULT 0,
+    fact_count    BIGINT NOT NULL DEFAULT 0,
+    finding_count BIGINT NOT NULL DEFAULT 0,
+    tested_count  BIGINT NOT NULL DEFAULT 0,
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS task_artifacts (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'other',
+    mime          TEXT,
+    size_bytes    BIGINT NOT NULL DEFAULT 0,
+    sha256        TEXT,
+    source_url    TEXT,
+    note          TEXT,
+    storage_path  TEXT NOT NULL,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS finding_id BIGINT;
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS preview_state TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS preview_pages INT NOT NULL DEFAULT 0;
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS preview_error TEXT NOT NULL DEFAULT '';
+ALTER TABLE task_artifacts ADD COLUMN IF NOT EXISTS previewed_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_task ON task_artifacts(task_id);
+CREATE INDEX IF NOT EXISTS idx_task_artifacts_finding ON task_artifacts(finding_id);
+
+CREATE TABLE IF NOT EXISTS credentials (
+    id           BIGSERIAL PRIMARY KEY,
+    task_id      BIGINT NOT NULL DEFAULT 0,
+    asset_id     BIGINT NOT NULL DEFAULT 0,
+    kind         TEXT NOT NULL,
+    username     TEXT NOT NULL DEFAULT '',
+    secret_enc   BYTEA NOT NULL,
+    secret_hint  TEXT NOT NULL DEFAULT '',
+    privilege    TEXT NOT NULL DEFAULT '',
+    meta         JSONB NOT NULL DEFAULT '{}',
+    expires_at   TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_credentials_task ON credentials(task_id, asset_id);
+
+CREATE TABLE IF NOT EXISTS credential_access_log (
+    id            BIGSERIAL PRIMARY KEY,
+    credential_id BIGINT NOT NULL,
+    task_id       BIGINT NOT NULL DEFAULT 0,
+    intent_id     BIGINT NOT NULL DEFAULT 0,
+    actor         TEXT NOT NULL DEFAULT '',
+    action        TEXT NOT NULL,
+    at            TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_credential_audit ON credential_access_log(credential_id, at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_act_llm_kind ON activity(exploration_id, id)
+    WHERE kind IN ('llm_switch','llm_failover');
+
+CREATE TABLE IF NOT EXISTS agent_profile_effort_overrides (
+    agent_key        TEXT NOT NULL REFERENCES agents(key) ON DELETE CASCADE,
+    profile_id       BIGINT NOT NULL REFERENCES llm_profiles(id) ON DELETE CASCADE,
+    reasoning_effort TEXT NOT NULL,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (agent_key, profile_id)
+);
+CREATE INDEX IF NOT EXISTS idx_apeo_profile ON agent_profile_effort_overrides(profile_id);
+ALTER TABLE agent_profile_effort_overrides DROP CONSTRAINT IF EXISTS agent_profile_effort_overrides_effort_check;
+ALTER TABLE agent_profile_effort_overrides ADD CONSTRAINT agent_profile_effort_overrides_effort_check
+    CHECK (reasoning_effort IN ('low','medium','high','xhigh','max'));
+
+CREATE TABLE IF NOT EXISTS agent_profile_prompts (
+    agent_key   TEXT   NOT NULL REFERENCES agents(key) ON DELETE CASCADE,
+    profile_id  BIGINT NOT NULL REFERENCES llm_profiles(id) ON DELETE CASCADE,
+    prompt      TEXT   NOT NULL DEFAULT '',
+    prompt_mode TEXT   NOT NULL DEFAULT '',
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (agent_key, profile_id)
+);
+CREATE INDEX IF NOT EXISTS idx_app_prompt_profile ON agent_profile_prompts(profile_id);
+ALTER TABLE agent_profile_prompts DROP CONSTRAINT IF EXISTS agent_profile_prompts_mode_check;
+ALTER TABLE agent_profile_prompts ADD CONSTRAINT agent_profile_prompts_mode_check
+    CHECK (prompt_mode IN ('','prepend','append','replace'));
+ALTER TABLE agent_profile_prompts DROP CONSTRAINT IF EXISTS agent_profile_prompts_shape_check;
+ALTER TABLE agent_profile_prompts ADD CONSTRAINT agent_profile_prompts_shape_check
+    CHECK ((prompt = '') = (prompt_mode = ''));
+ALTER TABLE agent_profile_prompts DROP CONSTRAINT IF EXISTS agent_profile_prompts_len_check;
+ALTER TABLE agent_profile_prompts ADD CONSTRAINT agent_profile_prompts_len_check
+    CHECK (char_length(prompt) <= 65535);
+
+CREATE TABLE IF NOT EXISTS cleanup_jobs (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT,
+    kind        TEXT NOT NULL,
+    payload     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    state       TEXT NOT NULL DEFAULT 'pending',
+    attempts    INT NOT NULL DEFAULT 0,
+    total       BIGINT NOT NULL DEFAULT 0,
+    done        BIGINT NOT NULL DEFAULT 0,
+    last_error  TEXT NOT NULL DEFAULT '',
+    run_after   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_cleanup_jobs_state ON cleanup_jobs(state, run_after, id);
+CREATE INDEX IF NOT EXISTS idx_cleanup_jobs_task ON cleanup_jobs(task_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cleanup_jobs_active ON cleanup_jobs(task_id, kind)
+    WHERE state IN ('pending','running') AND task_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS kb_entries (
+    id            BIGSERIAL PRIMARY KEY,
+    nkey          TEXT NOT NULL UNIQUE,
+    title         TEXT NOT NULL,
+    description   TEXT NOT NULL DEFAULT '',
+    detail        TEXT NOT NULL DEFAULT '',
+    commands      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tags          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    layer         TEXT NOT NULL DEFAULT 'general',
+    origin        TEXT NOT NULL DEFAULT 'manual',
+    status        TEXT NOT NULL DEFAULT 'draft',
+    confidence    TEXT NOT NULL DEFAULT 'observed',
+    source        TEXT NOT NULL DEFAULT '',
+    task_id       BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    finding_id    BIGINT REFERENCES findings(id) ON DELETE SET NULL,
+    uses          INTEGER NOT NULL DEFAULT 0,
+    last_used_at  TIMESTAMPTZ,
+    created_by    TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    search_text   TEXT NOT NULL DEFAULT '',
+    quality_score REAL NOT NULL DEFAULT 0,
+    products      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    vuln_classes  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    platforms     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    cve_ids       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    license       TEXT NOT NULL DEFAULT '',
+    verified_at   TIMESTAMPTZ
+);
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS search_text TEXT NOT NULL DEFAULT '';
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS quality_score REAL NOT NULL DEFAULT 0;
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS products JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS vuln_classes JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS platforms JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS cve_ids JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS license TEXT NOT NULL DEFAULT '';
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS verified_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_kb_entries_status ON kb_entries(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kb_entries_layer  ON kb_entries(layer);
+CREATE INDEX IF NOT EXISTS idx_kb_entries_tags   ON kb_entries USING GIN(tags);
+CREATE INDEX IF NOT EXISTS idx_kb_entries_fts ON kb_entries USING GIN (to_tsvector('simple', search_text));
+CREATE INDEX IF NOT EXISTS idx_kb_entries_quality ON kb_entries(quality_score DESC, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kb_entries_products ON kb_entries USING GIN(products);
+CREATE INDEX IF NOT EXISTS idx_kb_entries_vulnclasses ON kb_entries USING GIN(vuln_classes);
+CREATE INDEX IF NOT EXISTS idx_kb_entries_cveids ON kb_entries USING GIN(cve_ids);
+DROP TRIGGER IF EXISTS trg_kb_entries_upd ON kb_entries;
+CREATE TRIGGER trg_kb_entries_upd BEFORE UPDATE ON kb_entries
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS kb_retrieval_logs (
+    id         BIGSERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    actor      TEXT NOT NULL DEFAULT 'unknown',
+    task_id    BIGINT NOT NULL DEFAULT 0,
+    mode       TEXT NOT NULL DEFAULT 'v2',
+    query      TEXT NOT NULL DEFAULT '',
+    tokens     TEXT[] NOT NULL DEFAULT '{}',
+    filters    JSONB,
+    candidates INT NOT NULL DEFAULT 0,
+    returned   INT NOT NULL DEFAULT 0,
+    top_ids    BIGINT[] NOT NULL DEFAULT '{}',
+    top_scores REAL[] NOT NULL DEFAULT '{}',
+    latency_ms INT NOT NULL DEFAULT 0,
+    clicked_id BIGINT,
+    helpful    BOOLEAN
+);
+ALTER TABLE kb_retrieval_logs ADD COLUMN IF NOT EXISTS actor TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE kb_retrieval_logs ADD COLUMN IF NOT EXISTS task_id BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE kb_retrieval_logs ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'v2';
+CREATE INDEX IF NOT EXISTS idx_kb_retrieval_logs_time ON kb_retrieval_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kb_retrieval_logs_task ON kb_retrieval_logs(task_id) WHERE task_id > 0;
+CREATE INDEX IF NOT EXISTS idx_kb_retrieval_logs_actor ON kb_retrieval_logs(actor, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS c2_listeners (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL,
+    name        TEXT NOT NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('http','tcp')),
+    bind_host   TEXT NOT NULL DEFAULT '127.0.0.1',
+    port        INT  NOT NULL,
+    path_token  TEXT NOT NULL,
+    base_url    TEXT NOT NULL DEFAULT '',
+    status      TEXT NOT NULL DEFAULT 'stopped',
+    config      JSONB NOT NULL DEFAULT '{}',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    stopped_at  TIMESTAMPTZ
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_c2_listeners_path ON c2_listeners(path_token);
+CREATE INDEX IF NOT EXISTS idx_c2_listeners_task ON c2_listeners(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS c2_payloads (
+    id            BIGSERIAL PRIMARY KEY,
+    listener_id   BIGINT NOT NULL REFERENCES c2_listeners(id) ON DELETE CASCADE,
+    token_hash    TEXT NOT NULL,
+    secret_ref    BIGINT NOT NULL DEFAULT 0,
+    os            TEXT NOT NULL DEFAULT '',
+    format        TEXT NOT NULL DEFAULT 'script',
+    created_by    TEXT NOT NULL DEFAULT 'admin',
+    expires_at    TIMESTAMPTZ,
+    revoked_at    TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_c2_payloads_token ON c2_payloads(token_hash);
+CREATE INDEX IF NOT EXISTS idx_c2_payloads_listener ON c2_payloads(listener_id);
+
+CREATE TABLE IF NOT EXISTS c2_sessions (
+    id            BIGSERIAL PRIMARY KEY,
+    listener_id   BIGINT NOT NULL REFERENCES c2_listeners(id) ON DELETE CASCADE,
+    session_id    TEXT NOT NULL,
+    host          TEXT NOT NULL DEFAULT '',
+    username      TEXT NOT NULL DEFAULT '',
+    os            TEXT NOT NULL DEFAULT '',
+    arch          TEXT NOT NULL DEFAULT '',
+    pid           INT  NOT NULL DEFAULT 0,
+    remote_addr   TEXT NOT NULL DEFAULT '',
+    status        TEXT NOT NULL DEFAULT 'pending',
+    first_seen    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    meta          JSONB NOT NULL DEFAULT '{}'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_c2_sessions_sid ON c2_sessions(session_id);
+CREATE INDEX IF NOT EXISTS idx_c2_sessions_listener ON c2_sessions(listener_id, last_seen DESC);
+
+CREATE TABLE IF NOT EXISTS c2_tasks (
+    id                BIGSERIAL PRIMARY KEY,
+    session_id        BIGINT NOT NULL REFERENCES c2_sessions(id) ON DELETE CASCADE,
+    command           TEXT NOT NULL,
+    status            TEXT NOT NULL DEFAULT 'pending',
+    approval_status   TEXT NOT NULL DEFAULT 'approved',
+    output            TEXT NOT NULL DEFAULT '',
+    output_truncated  BOOLEAN NOT NULL DEFAULT false,
+    error             TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    started_at        TIMESTAMPTZ,
+    finished_at       TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_c2_tasks_session ON c2_tasks(session_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_c2_tasks_pending ON c2_tasks(session_id, status) WHERE status='pending';
+
+CREATE TABLE IF NOT EXISTS c2_events (
+    id           BIGSERIAL PRIMARY KEY,
+    listener_id  BIGINT NOT NULL DEFAULT 0,
+    session_id   BIGINT NOT NULL DEFAULT 0,
+    level        TEXT NOT NULL DEFAULT 'info',
+    category     TEXT NOT NULL DEFAULT '',
+    message      TEXT NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_c2_events_listener ON c2_events(listener_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS payload_builds (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL DEFAULT 0,
+    template    TEXT NOT NULL,
+    language    TEXT NOT NULL DEFAULT '',
+    encoders    JSONB NOT NULL DEFAULT '[]',
+    params      JSONB NOT NULL DEFAULT '{}',
+    sha256      TEXT NOT NULL,
+    size        INT  NOT NULL DEFAULT 0,
+    path        TEXT NOT NULL DEFAULT '',
+    created_by  TEXT NOT NULL DEFAULT 'admin',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_payload_builds_task ON payload_builds(task_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_payload_builds_hash ON payload_builds(sha256);
+
+CREATE TABLE IF NOT EXISTS webshells (
+    id              BIGSERIAL PRIMARY KEY,
+    task_id         BIGINT NOT NULL,
+    asset_id        BIGINT NOT NULL DEFAULT 0,
+    name            TEXT NOT NULL,
+    url             TEXT NOT NULL,
+    method          TEXT NOT NULL DEFAULT 'POST',
+    credential_id   BIGINT NOT NULL DEFAULT 0,
+    body_template   TEXT NOT NULL DEFAULT '',
+    encoding        TEXT NOT NULL DEFAULT 'raw',
+    authorized      BOOLEAN NOT NULL DEFAULT false,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at    TIMESTAMPTZ,
+    last_status     INTEGER,
+    kind            TEXT NOT NULL DEFAULT '',
+    host            TEXT NOT NULL DEFAULT '',
+    os              TEXT NOT NULL DEFAULT '',
+    privilege       TEXT NOT NULL DEFAULT '',
+    path            TEXT NOT NULL DEFAULT '',
+    note            TEXT NOT NULL DEFAULT '',
+    finding_id      BIGINT NOT NULL DEFAULT 0,
+    source          TEXT NOT NULL DEFAULT 'manual',
+    updated_at      TIMESTAMPTZ,
+    last_checked_at TIMESTAMPTZ,
+    last_error      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_webshells_task ON webshells(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS webshell_audit (
+    id          BIGSERIAL PRIMARY KEY,
+    webshell_id BIGINT NOT NULL,
+    task_id     BIGINT NOT NULL DEFAULT 0,
+    actor       TEXT NOT NULL DEFAULT '',
+    command     TEXT NOT NULL,
+    status      INTEGER NOT NULL DEFAULT 0,
+    at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_webshell_audit ON webshell_audit(webshell_id, at DESC);
+CREATE INDEX IF NOT EXISTS idx_webshell_audit_task ON webshell_audit(task_id);
+
+CREATE TABLE IF NOT EXISTS oast_tokens (
+    token       TEXT PRIMARY KEY,
+    task_id     BIGINT NOT NULL DEFAULT 0,
+    label       TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at  TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_oast_tokens_task ON oast_tokens(task_id);
+
+CREATE TABLE IF NOT EXISTS oast_interactions (
+    id          BIGSERIAL PRIMARY KEY,
+    token       TEXT NOT NULL,
+    task_id     BIGINT NOT NULL DEFAULT 0,
+    proto       TEXT NOT NULL DEFAULT 'http',
+    method      TEXT NOT NULL DEFAULT '',
+    host        TEXT NOT NULL DEFAULT '',
+    path        TEXT NOT NULL DEFAULT '',
+    peer        TEXT NOT NULL DEFAULT '',
+    user_agent  TEXT NOT NULL DEFAULT '',
+    body        TEXT NOT NULL DEFAULT '',
+    received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finding_id  BIGINT NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_oast_interactions_token ON oast_interactions(token, id);
+CREATE INDEX IF NOT EXISTS idx_oast_interactions_task ON oast_interactions(task_id, id);
+
+-- Idempotently expand task_primitives.class constraint to allow cross-plane Kill-Chain classes.
+DO $$
+DECLARE cname TEXT;
+BEGIN
+    FOR cname IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'task_primitives'::regclass AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%class%'
+    LOOP
+        EXECUTE 'ALTER TABLE task_primitives DROP CONSTRAINT ' || quote_ident(cname);
+    END LOOP;
+END $$;
+ALTER TABLE task_primitives
+    ADD CONSTRAINT task_primitives_class_check CHECK (class IN (
+        'INFO_LEAK', 'ARBITRARY_READ', 'ARBITRARY_WRITE',
+        'MEMORY_CORRUPTION', 'SSRF_PIVOT', 'AUTH_BYPASS', 'CODE_EXECUTION',
+        'CREDENTIAL_REUSE', 'PRIV_ESCALATION', 'LATERAL_MOVEMENT', 'XSS'
+    ));
+
+-- Persistent per-task failure intelligence and winning-bypass memory (Phases P1 -> P10).
+CREATE TABLE IF NOT EXISTS task_failure_intelligence (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    host               TEXT NOT NULL DEFAULT '',
+    waf_vendor         TEXT NOT NULL DEFAULT '',
+    endpoint_pattern   TEXT NOT NULL DEFAULT '',
+    tool_name          TEXT NOT NULL DEFAULT '',
+    failure_class      TEXT NOT NULL DEFAULT '',
+    attempts           INTEGER NOT NULL DEFAULT 0,
+    consecutive_blocks INTEGER NOT NULL DEFAULT 0,
+    failed_techniques  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    winning_bypass     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_directive     TEXT NOT NULL DEFAULT '',
+    last_error_sample  TEXT NOT NULL DEFAULT '',
+    confidence         DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_failure_intelligence_key
+    ON task_failure_intelligence(task_id, host, waf_vendor, endpoint_pattern, tool_name, failure_class);
+CREATE INDEX IF NOT EXISTS idx_task_failure_intelligence_task
+    ON task_failure_intelligence(task_id, updated_at DESC);

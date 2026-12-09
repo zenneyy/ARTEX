@@ -29,6 +29,9 @@ type PatchRequest struct {
 	MaxRepairIterations int    `json:"max_repair_iterations"` // Max self-repair attempts (default 3)
 	ApplyToDisk         bool   `json:"apply_to_disk"`         // Whether to apply dual-verified patch to host workspace
 	OutDir              string `json:"out_dir,omitempty"`     // Directory for output patch files
+	CorpusDir           string `json:"corpus_dir,omitempty"`  // Optional corpus dir to drive post-PoV differential fuzz feedback
+	EnableDiffFuzz      bool   `json:"enable_diff_fuzz,omitempty"`
+	DiffMaxInputs       int    `json:"diff_max_inputs,omitempty"`
 }
 
 // PatchReceipt represents cryptographic and technical verification of a synthesized patch.
@@ -50,10 +53,31 @@ type PatchReceipt struct {
 	VerifiedAt            string   `json:"verified_at"`
 }
 
+// LLMRepairRequest provides AST/crash/compiler/diff context for LLM-guided patch synthesis fallback.
+type LLMRepairRequest struct {
+	SourceFile   string `json:"source_file"`
+	VulnClass    string `json:"vuln_class"`
+	FaultLine    int    `json:"fault_line"`
+	OriginalCode string `json:"original_code"`
+	Diagnostics  string `json:"diagnostics"`
+	Attempt      int    `json:"attempt"`
+}
+
+// LLMRepairFunc returns a unified diff patch targeting SourceFile when structural AST synthesis falls short.
+type LLMRepairFunc func(ctx context.Context, req LLMRepairRequest) (unifiedDiff string, err error)
+
 // RemediationEngine automates patch synthesis and DARPA AIxCC dual-criteria verification.
 type RemediationEngine struct {
-	sandboxMgr *sandbox.SandboxManager
-	txMgr      *TransactionManager
+	sandboxMgr    *sandbox.SandboxManager
+	txMgr         *TransactionManager
+	llmRepairHook LLMRepairFunc
+}
+
+// SetLLMRepairHook registers an LLM-backed patch repair fallback invoked after deterministic AST repair fails or returns an empty diff.
+func (e *RemediationEngine) SetLLMRepairHook(fn LLMRepairFunc) {
+	if e != nil {
+		e.llmRepairHook = fn
+	}
 }
 
 // NewRemediationEngine creates a new RemediationEngine instance.
@@ -114,15 +138,18 @@ func (e *RemediationEngine) SynthesizePatch(ctx context.Context, sourceFile stri
 	if traceFile != "" {
 		args = append(args, "--trace-file", traceFile)
 	}
-	if outDir != "" {
-		args = append(args, "--out-dir", outDir)
+	if outDir == "" {
+		outDir = filepath.Join(os.TempDir(), "artex_work", "fuzz_workspace")
 	}
+	args = append(args, "--out-dir", outDir)
 	if apply {
 		args = append(args, "--apply")
 	}
 
-	cmd := sandbox.CommandContext(ctx, sandbox.ResolvePythonBin(), args...)
-	out, err := cmd.CombinedOutput()
+	out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program: sandbox.RunnerPythonBin(),
+		Args:    args,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("patch synthesizer failed: %v\noutput: %s", err, string(out))
 	}
@@ -150,7 +177,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 
 	outDir := req.OutDir
 	if outDir == "" {
-		outDir = "./fuzz_workspace"
+		outDir = filepath.Join(os.TempDir(), "artex_work", "fuzz_workspace")
 	}
 
 	receipt := &PatchReceipt{
@@ -177,26 +204,60 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		}
 	}
 
-	// Base project dir for transactional VFS
-	projDir := filepath.Dir(req.SourceFile)
-	if projDir == "" || projDir == "." {
-		projDir, _ = os.Getwd()
-	}
+	// Base project dir for transactional VFS (discover multi-dir build root without escaping tmp/root)
+	projDir := resolveProjectBuildRoot(req.SourceFile)
 
+	var lastRepairFeedback string
 	for iter := 1; iter <= maxIterations; iter++ {
 		receipt.IterationsUsed = iter
 
-		// 1. Synthesize candidate patch
-		patchRes, err := e.SynthesizePatch(ctx, req.SourceFile, req.FaultLine, req.VulnClass, traceFile, outDir, false)
-		if err != nil {
+		iterTraceFile := traceFile
+		if lastRepairFeedback != "" {
+			if fbTmp, fbErr := os.CreateTemp("", "repair_feedback_*.txt"); fbErr == nil {
+				if traceFile != "" {
+					if origTrace, rErr := os.ReadFile(traceFile); rErr == nil {
+						_, _ = fbTmp.Write(origTrace)
+						_, _ = fbTmp.WriteString("\n\n")
+					}
+				}
+				_, _ = fbTmp.WriteString("=== PREVIOUS REPAIR ITERATION FAILURE DIAGNOSTICS ===\n")
+				_, _ = fbTmp.WriteString(lastRepairFeedback)
+				_ = fbTmp.Close()
+				iterTraceFile = fbTmp.Name()
+				defer os.Remove(iterTraceFile)
+			}
+		}
+
+		// 1. Synthesize candidate patch (with LLM repair fallback on failed retry iterations or empty structural diff)
+		patchRes, err := e.SynthesizePatch(ctx, req.SourceFile, req.FaultLine, req.VulnClass, iterTraceFile, outDir, false)
+		if err != nil && e.llmRepairHook == nil {
 			return nil, fmt.Errorf("patch synthesis iteration %d failed: %w", iter, err)
 		}
 
 		patchDiff, _ := patchRes["unified_diff"].(string)
 		patchFile, _ := patchRes["patch_file"].(string)
+		patchedHash, _ := patchRes["patched_hash"].(string)
+		if (err != nil || strings.TrimSpace(patchDiff) == "" || (iter > 1 && lastRepairFeedback != "")) && e.llmRepairHook != nil {
+			if llmDiff, lerr := e.llmRepairHook(ctx, LLMRepairRequest{
+				SourceFile:   req.SourceFile,
+				VulnClass:    req.VulnClass,
+				FaultLine:    req.FaultLine,
+				OriginalCode: string(origSourceBytes),
+				Diagnostics:  lastRepairFeedback,
+				Attempt:      iter,
+			}); lerr == nil && strings.Contains(llmDiff, "@@") {
+				patchDiff = llmDiff
+				if patchFile == "" {
+					patchFile = filepath.Join(outDir, "remediation_"+filepath.Base(req.SourceFile)+".llm.patch")
+					_ = os.MkdirAll(outDir, 0o755)
+				}
+				_ = os.WriteFile(patchFile, []byte(patchDiff), 0o644)
+			}
+		}
+		patchDiff = normalizeDiffPathForRoot(patchDiff, projDir, req.SourceFile)
 		receipt.PatchDiff = patchDiff
 		receipt.PatchFilePath = patchFile
-		receipt.PatchedSourceHash, _ = patchRes["patched_hash"].(string)
+		receipt.PatchedSourceHash = patchedHash
 
 		// 2. Begin in-memory VFS transaction
 		tx, err := e.TxManager().BeginTransaction(projDir)
@@ -209,6 +270,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		stageRes, err := e.TxManager().StageDiff(tx.ID, patchDiff)
 		if err != nil {
 			_ = e.TxManager().RollbackTransaction(tx.ID)
+			lastRepairFeedback = fmt.Sprintf("PATCH_STAGE_FAILURE (iter %d):\n%v\nEnsure unified diff headers match exact existing file paths and lines.", iter, err)
 			if iter == maxIterations {
 				receipt.DualVerified = false
 				return receipt, nil
@@ -216,6 +278,16 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			continue
 		}
 		receipt.FilesTouched = stageRes.FilesTouched
+		for _, candRel := range append(append([]string(nil), stageRes.FilesTouched...), req.SourceFile, filepath.Base(req.SourceFile)) {
+			if strings.TrimSpace(candRel) == "" {
+				continue
+			}
+			if stagedBytes, rerr := tx.VFS.ReadFile(candRel); rerr == nil && len(stagedBytes) > 0 {
+				sum := sha256.Sum256(stagedBytes)
+				receipt.PatchedSourceHash = hex.EncodeToString(sum[:])
+				break
+			}
+		}
 
 		// 4. Provision Ephemeral Sandbox for Compilation and Testing
 		sbx, err := e.sandboxMgr.CreateSandbox(sandbox.SandboxConfig{
@@ -253,6 +325,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				} else if err != nil {
 					receipt.CompilationOutput = err.Error()
 				}
+				lastRepairFeedback = "BUILD_FAILURE:\n" + receipt.CompilationOutput
 				if iter == maxIterations {
 					receipt.DualVerified = false
 					return receipt, nil
@@ -276,6 +349,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				} else if err != nil {
 					receipt.TestOutput = err.Error()
 				}
+				lastRepairFeedback = "REGRESSION_TEST_FAILURE:\n" + receipt.TestOutput
 				if iter == maxIterations {
 					receipt.DualVerified = false
 					return receipt, nil
@@ -288,10 +362,13 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			receipt.RegressionTestsPassed = true
 		}
 
-		// 7. Criterion 1: PoV Neutralization Gate
+		// 7. Criterion 1: PoV Neutralization Gate + Optional Differential Fuzz Counterexample Check
 		// MUST FAIL (PoV must NOT trigger exploitation) against the REBUILT PATCHED binary.
+		var patchedTarget string
+		if req.PoVScript != "" || req.EnableDiffFuzz || req.CorpusDir != "" {
+			patchedTarget = resolvePatchedTargetBinary(projDir, sbx.WorkDir(), req.TargetBinary, buildStartedAt)
+		}
 		if req.PoVScript != "" {
-			patchedTarget := resolvePatchedTargetBinary(projDir, sbx.WorkDir(), req.TargetBinary, buildStartedAt)
 			verifier := sandbox.NewPoVVerifier(e.sandboxMgr)
 			povReq := sandbox.VerificationRequest{
 				TargetBinary:      patchedTarget,
@@ -308,6 +385,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 					receipt.PoVNeutralized = true
 				} else {
 					receipt.PoVNeutralized = false
+					lastRepairFeedback = "POV_STILL_EXPLOITABLE:\n" + receipt.PoVOutput
 					_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 					_ = e.TxManager().RollbackTransaction(tx.ID)
 					if iter == maxIterations {
@@ -319,6 +397,42 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			}
 		} else {
 			receipt.PoVNeutralized = true
+		}
+
+		// Optional Criterion 3: Differential Fuzz Counterexample Loop (unpatched vs patched)
+		if (req.EnableDiffFuzz || req.CorpusDir != "") && req.TargetBinary != "" && patchedTarget != "" {
+			maxIn := req.DiffMaxInputs
+			if maxIn <= 0 {
+				if req.CorpusDir != "" {
+					maxIn = 750
+				} else {
+					maxIn = 500
+				}
+			}
+			if diffRep, derr := e.RunDifferentialFuzz(ctx, DifferentialFuzzRequest{
+				UnpatchedBinary: req.TargetBinary,
+				PatchedBinary:   patchedTarget,
+				CorpusDir:       req.CorpusDir,
+				MaxInputs:       maxIn,
+				OutDir:          filepath.Join(outDir, fmt.Sprintf("diff_iter_%d", iter)),
+			}); derr == nil && diffRep != nil {
+				if diffRep.IncompleteFixDetected || diffRep.RegressionDetected {
+					receipt.PoVNeutralized = !diffRep.IncompleteFixDetected
+					receipt.RegressionTestsPassed = !diffRep.RegressionDetected
+					lastRepairFeedback = fmt.Sprintf(
+						"DIFFERENTIAL_FUZZ_COUNTEREXAMPLE:\nIncompleteFix=%v Regression=%v DivergenceCount=%d IncompleteSeeds=%v RegressionSeeds=%v",
+						diffRep.IncompleteFixDetected, diffRep.RegressionDetected, diffRep.DivergenceCount,
+						diffRep.IncompleteFixSeeds, diffRep.RegressionSeeds,
+					)
+					_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+					_ = e.TxManager().RollbackTransaction(tx.ID)
+					if iter == maxIterations {
+						receipt.DualVerified = false
+						return receipt, nil
+					}
+					continue
+				}
+			}
 		}
 
 		_ = e.sandboxMgr.DestroySandbox(sbx.ID())
@@ -449,4 +563,66 @@ func splitCommandArgs(cmd string) []string {
 		args = append(args, cur.String())
 	}
 	return args
+}
+
+// resolveProjectBuildRoot walks upward from sourceFile's directory (up to 4 levels,
+// without escaping /tmp or root) to find the enclosing build root so multi-directory
+// projects materialize headers, Makefiles, and modules into the shadow sandbox.
+func resolveProjectBuildRoot(sourceFile string) string {
+	dir := filepath.Dir(sourceFile)
+	if dir == "" || dir == "." {
+		dir, _ = os.Getwd()
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	markers := []string{
+		"Makefile", "CMakeLists.txt", "meson.build", "go.mod",
+		"Cargo.toml", "pom.xml", "build.gradle", "package.json", "pyproject.toml",
+	}
+	tmpRoot := filepath.Clean(os.TempDir())
+	cur := absDir
+	for step := 0; step < 5; step++ {
+		cleanCur := filepath.Clean(cur)
+		if cleanCur == "/" || cleanCur == tmpRoot || cleanCur == filepath.Dir(cleanCur) {
+			break
+		}
+		for _, m := range markers {
+			if _, statErr := os.Stat(filepath.Join(cleanCur, m)); statErr == nil {
+				return cleanCur
+			}
+		}
+		cur = filepath.Dir(cleanCur)
+	}
+	return absDir
+}
+
+// normalizeDiffPathForRoot aligns basename diff headers (from single-file patchers)
+// with the file's path relative to the enclosing multi-directory VFS root.
+func normalizeDiffPathForRoot(diffText, projDir, sourceFile string) string {
+	absRoot, err1 := filepath.Abs(projDir)
+	absSrc, err2 := filepath.Abs(sourceFile)
+	if err1 != nil || err2 != nil {
+		return diffText
+	}
+	rel, err := filepath.Rel(absRoot, absSrc)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return diffText
+	}
+	slashRel := filepath.ToSlash(rel)
+	base := filepath.Base(absSrc)
+	if slashRel == base {
+		return diffText
+	}
+	lines := strings.Split(diffText, "\n")
+	for i, line := range lines {
+		switch {
+		case line == "--- a/"+base || line == "--- "+base:
+			lines[i] = "--- a/" + slashRel
+		case line == "+++ b/"+base || line == "+++ "+base:
+			lines[i] = "+++ b/" + slashRel
+		}
+	}
+	return strings.Join(lines, "\n")
 }

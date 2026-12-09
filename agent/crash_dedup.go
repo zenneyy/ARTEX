@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"sync"
 	"time"
-
-	"github.com/Autumn-27/artex/sandbox"
 )
 
 // ─── Crash Data Structures ───────────────────────────────────────────────
@@ -95,22 +93,46 @@ func NewCrashBucketRegistry() *CrashBucketRegistry {
 	}
 }
 
-// DefaultCrashRegistry is the global singleton registry.
+// DefaultCrashRegistry is kept for legacy callers without task context; prefer TaskCrashRegistry / t.CrashRegistry().
 var DefaultCrashRegistry = NewCrashBucketRegistry()
+
+var (
+	taskCrashMu         sync.Mutex
+	taskCrashRegistries = map[int64]*CrashBucketRegistry{}
+)
+
+// TaskCrashRegistry returns the isolated CrashBucketRegistry scoped to taskID.
+func TaskCrashRegistry(taskID int64) *CrashBucketRegistry {
+	taskCrashMu.Lock()
+	defer taskCrashMu.Unlock()
+	if r, ok := taskCrashRegistries[taskID]; ok {
+		return r
+	}
+	r := NewCrashBucketRegistry()
+	taskCrashRegistries[taskID] = r
+	return r
+}
+
+// CrashRegistry returns a task-isolated crash registry for this ToolSet so crash clusters never leak across tasks.
+func (t *ToolSet) CrashRegistry() *CrashBucketRegistry {
+	if t == nil {
+		return NewCrashBucketRegistry()
+	}
+	if tid := t.currentTaskID(); tid > 0 {
+		return TaskCrashRegistry(tid)
+	}
+	t.crashMu.Lock()
+	defer t.crashMu.Unlock()
+	if t.crashReg == nil {
+		t.crashReg = NewCrashBucketRegistry()
+	}
+	return t.crashReg
+}
 
 // NormalizeTrace invokes the Python trace normalizer on raw ASan/UBSan stderr text.
 func (r *CrashBucketRegistry) NormalizeTrace(ctx context.Context, rawTrace string) (*NormalizedTrace, error) {
 	scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "trace_normalizer.py")
-	tmpTrace, err := os.CreateTemp("", "asan_raw_*.txt")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(tmpTrace.Name())
-	_, _ = tmpTrace.WriteString(rawTrace)
-	_ = tmpTrace.Close()
-
-	cmd := sandbox.CommandContext(ctx, resolvePythonBin(), scriptPath, "--trace-file", tmpTrace.Name())
-	out, err := cmd.CombinedOutput()
+	out, err := runPythonTool(ctx, "", []string{scriptPath}, []byte(rawTrace))
 	if err != nil {
 		return nil, fmt.Errorf("trace normalizer failed: %w, out: %s", err, string(out))
 	}
@@ -189,8 +211,7 @@ func (r *CrashBucketRegistry) RegisterCrash(ctx context.Context, rawTrace string
 // ClusterBatch executes batch deduplication on a directory of crash files using crash_dedup_engine.py.
 func (r *CrashBucketRegistry) ClusterBatch(ctx context.Context, crashDir string) (map[string]any, error) {
 	scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "crash_dedup_engine.py")
-	cmd := sandbox.CommandContext(ctx, resolvePythonBin(), scriptPath, "--crash-dir", crashDir)
-	out, err := cmd.CombinedOutput()
+	out, err := runPythonTool(ctx, crashDir, []string{scriptPath, "--crash-dir", crashDir}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("batch dedup failed: %w, out: %s", err, string(out))
 	}
@@ -255,8 +276,7 @@ func (r *CrashBucketRegistry) AnalyzeRootCause(ctx context.Context, sourceFile s
 		args = append(args, "--variable", faultVar)
 	}
 
-	cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-	out, err := cmd.CombinedOutput()
+	out, err := runPythonTool(ctx, "", args, nil)
 	if err != nil {
 		return nil, fmt.Errorf("root cause analyzer failed: %w, out: %s", err, string(out))
 	}

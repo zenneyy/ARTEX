@@ -34,13 +34,24 @@ var safeEnvPrefixes = []string{
 	"JAZZER_HOME=",
 	"JAZZER_JAR=",
 	"JAVA_HOME=",
+	"BURP_HOST=",
+	"BURP_PROXY_URL=",
+	"BURP_REST_URL=",
+	"BURP_MCP_URL=",
 }
 
 // sensitiveExactKeys and sensitiveKeyTokens ensure secrets are never leaked even if
 // accidentally supplied via extra env slices.
 var sensitiveKeyTokens = []string{
 	"PG_DSN",
+	"_DSN",
+	"DATABASE_URL",
+	"DB_URL",
+	"POSTGRES_URL",
+	"PG_URL",
+	"REDIS_URL",
 	"POSTGRES_PASSWORD",
+	"DB_PASSWORD",
 	"API_KEY",
 	"SECRET_KEY",
 	"ACCESS_KEY",
@@ -48,6 +59,8 @@ var sensitiveKeyTokens = []string{
 	"PRIVATE_KEY",
 	"JWT_KEY",
 	"JWT_SECRET",
+	"VAULT_KEY",
+	"HMAC_KEY",
 	"RUNNER_TOKEN",
 	"SETUP_TOKEN",
 	"ADMIN_PASSWORD",
@@ -64,7 +77,9 @@ func IsSensitiveEnvKey(envVarName string) bool {
 	if upper == "" {
 		return false
 	}
-	if upper == "ARTEX_CONFIG" || upper == "ARTEX_SECRET_DIR" || upper == "ARTEX_PG_DSN" {
+	if upper == "ARTEX_CONFIG" || upper == "ARTEX_SECRET_DIR" || upper == "ARTEX_PG_DSN" ||
+		upper == "POJUN_PG_DSN" || upper == "ARTEX_VAULT_KEY" || upper == "POJUN_VAULT_KEY" ||
+		upper == "ARTEX_MARKER_HMAC_KEY" || upper == "POJUN_JWT_KEY" {
 		return true
 	}
 	for _, tok := range sensitiveKeyTokens {

@@ -57,7 +57,11 @@ func (t *ToolSet) buildIngestProject() actool.CoreTool {
 			}
 
 			if in.OutDir == "" {
-				in.OutDir = filepath.Join(in.ProjectDir, ".artex_build")
+				if strings.TrimSpace(in.ProjectDir) != "" {
+					in.OutDir = filepath.Join(in.ProjectDir, ".artex_build")
+				} else {
+					in.OutDir = t.defaultWorkPath(".artex_build")
+				}
 			}
 			if in.BuildType == "" {
 				in.BuildType = "auto"
@@ -67,9 +71,7 @@ func (t *ToolSet) buildIngestProject() actool.CoreTool {
 			args := []string{scriptPath, "--project-dir", in.ProjectDir, "--build-type", in.BuildType, "--out-dir", in.OutDir}
 
 			if in.BuildCmd != "" {
-				cmdTokens := strings.Fields(in.BuildCmd)
-				args = append(args, "--build-cmd")
-				args = append(args, cmdTokens...)
+				args = append(args, "--build-cmd-str", in.BuildCmd)
 			}
 
 			execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
@@ -121,6 +123,15 @@ func (t *ToolSet) buildCompileInstrumented() actool.CoreTool {
 					"type":        "boolean",
 					"description": "Whether to inject Clang source coverage instrumentation passes (-fprofile-instr-generate -fcoverage-mapping).",
 				},
+				"sanitizer": map[string]any{
+					"type":        "string",
+					"enum":        []any{"asan", "msan", "ubsan", "tsan", "asan+ubsan"},
+					"description": "Sanitizer matrix mode (default asan).",
+				},
+				"sancov": map[string]any{
+					"type":        "boolean",
+					"description": "Whether to inject Sancov trace-pc-guard,trace-cmp instrumentation.",
+				},
 				"log_file": map[string]any{
 					"type":        "string",
 					"description": "Optional path to log intercepted compilation units.",
@@ -133,6 +144,8 @@ func (t *ToolSet) buildCompileInstrumented() actool.CoreTool {
 				ProjectDir     string `json:"project_dir"`
 				BuildCmd       string `json:"build_cmd"`
 				EnableCoverage bool   `json:"enable_coverage"`
+				Sanitizer      string `json:"sanitizer"`
+				Sancov         bool   `json:"sancov"`
 				LogFile        string `json:"log_file"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
@@ -164,6 +177,12 @@ func (t *ToolSet) buildCompileInstrumented() actool.CoreTool {
 			}
 			if in.EnableCoverage {
 				extraEnv = append(extraEnv, "ARTEX_INSTRUMENT_COVERAGE=1")
+			}
+			if in.Sancov {
+				extraEnv = append(extraEnv, "ARTEX_INSTRUMENT_SANCOV=1")
+			}
+			if strings.TrimSpace(in.Sanitizer) != "" {
+				extraEnv = append(extraEnv, fmt.Sprintf("ARTEX_SANITIZER_MODE=%s", strings.ToLower(strings.TrimSpace(in.Sanitizer))))
 			}
 			if in.LogFile != "" {
 				extraEnv = append(extraEnv, fmt.Sprintf("ARTEX_COMPILE_LOG=%s", in.LogFile))
@@ -254,8 +273,7 @@ func (t *ToolSet) buildExtractAPISignatures() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("type extractor execution failed: %v", err),
@@ -337,7 +355,10 @@ func (t *ToolSet) buildSynthesizeHarness() actool.CoreTool {
 			}
 
 			if in.OutDir == "" {
-				in.OutDir = "./fuzz_workspace"
+				in.OutDir = t.defaultWorkPath("fuzz_workspace")
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 
 			scriptPath := resolveSkillScript("skills", "build-engine", "scripts", "auto_harness_synth.py")
@@ -363,8 +384,7 @@ func (t *ToolSet) buildSynthesizeHarness() actool.CoreTool {
 				args = append(args, in.ExtraSources...)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("harness synthesizer execution failed: %v", err),
@@ -431,6 +451,15 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 					},
 					"description": "Optional extra source or object files to link against.",
 				},
+				"sanitizer": map[string]any{
+					"type":        "string",
+					"enum":        []any{"asan", "msan", "ubsan", "tsan", "asan+ubsan"},
+					"description": "Sanitizer matrix mode (default asan+ubsan).",
+				},
+				"sancov": map[string]any{
+					"type":        "boolean",
+					"description": "Whether to inject -fsanitize-coverage=trace-pc-guard,trace-cmp.",
+				},
 			},
 			"required": []any{"project_dir", "func_name"},
 		},
@@ -445,13 +474,18 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				OutDir          string   `json:"out_dir"`
 				IsCPP           bool     `json:"is_cpp"`
 				ExtraSources    []string `json:"extra_sources"`
+				Sanitizer       string   `json:"sanitizer"`
+				Sancov          bool     `json:"sancov"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
 			if in.OutDir == "" {
-				in.OutDir = "./fuzz_workspace"
+				in.OutDir = t.defaultWorkPath("fuzz_workspace")
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 			if in.MaxRepairRounds <= 0 {
 				in.MaxRepairRounds = 5
@@ -483,9 +517,14 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				args = append(args, "--extra-sources")
 				args = append(args, in.ExtraSources...)
 			}
+			if strings.TrimSpace(in.Sanitizer) != "" {
+				args = append(args, "--sanitizer", strings.ToLower(strings.TrimSpace(in.Sanitizer)))
+			}
+			if in.Sancov || doVerify {
+				args = append(args, "--sancov")
+			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Harness compiler repair loop failed: %v", err),
@@ -510,8 +549,7 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 			var viabilityRes map[string]any
 			if doVerify && loopRes.HarnessBinary != "" {
 				viabilityScript := resolveSkillScript("skills", "build-engine", "scripts", "harness_viability_verifier.py")
-				vCmd := sandbox.CommandContext(ctx, resolvePythonBin(), viabilityScript, "--binary", loopRes.HarnessBinary, "--runs", "20", "--timeout", "5")
-				vOut, _ := vCmd.CombinedOutput()
+				vOut, _ := runPythonTool(ctx, filepath.Dir(loopRes.HarnessBinary), []string{viabilityScript, "--binary", loopRes.HarnessBinary, "--runs", "20", "--timeout", "5"}, nil)
 				_ = json.Unmarshal(vOut, &viabilityRes)
 			}
 
@@ -577,8 +615,7 @@ func (t *ToolSet) javaBuildProject() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Java build interceptor failed: %v", err),
@@ -644,7 +681,10 @@ func (t *ToolSet) javaSynthesizeJazzerHarness() actool.CoreTool {
 			}
 
 			if in.OutDir == "" {
-				in.OutDir = "./fuzz_workspace/jazzer"
+				in.OutDir = t.defaultWorkPath("fuzz_workspace", "jazzer")
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 			if in.ParamTypes == "" {
 				in.ParamTypes = "byte[]"
@@ -667,8 +707,7 @@ func (t *ToolSet) javaSynthesizeJazzerHarness() actool.CoreTool {
 				args = append(args, "--is-static")
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Jazzer harness synthesizer failed: %v", err),
@@ -681,13 +720,16 @@ func (t *ToolSet) javaSynthesizeJazzerHarness() actool.CoreTool {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
 
-			// Step 2: Generate security sanitizers if requested
+			// Step 2: Generate security sanitizers in both sanitizers/ and outDir (for javac compilation)
 			var sanitizersRes map[string]any
 			if doSanitizers {
 				sanitizerScript := resolveSkillScript("skills", "fuzz-brain", "scripts", "java_vuln_sanitizers.py")
-				sCmd := sandbox.CommandContext(ctx, resolvePythonBin(), sanitizerScript, "--out-dir", filepath.Join(in.OutDir, "sanitizers"))
-				sOut, _ := sCmd.CombinedOutput()
+				sanDir := filepath.Join(in.OutDir, "sanitizers")
+				sOut, _ := runPythonTool(ctx, in.OutDir, []string{sanitizerScript, "--out-dir", sanDir}, nil)
 				_ = json.Unmarshal(sOut, &sanitizersRes)
+				if rawHooks, rErr := os.ReadFile(filepath.Join(sanDir, "ArtexSecurityHooks.java")); rErr == nil {
+					_ = os.WriteFile(filepath.Join(in.OutDir, "ArtexSecurityHooks.java"), rawHooks, 0o644)
+				}
 			}
 
 			synthRes["security_sanitizers"] = sanitizersRes
@@ -842,8 +884,11 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 				in.Timeout = 5
 			}
 
+			if strings.TrimSpace(in.HarnessFile) == "" {
+				return jsonResult(map[string]any{"error": "harness_file is required"})
+			}
 			if !filepath.IsAbs(in.HarnessFile) {
-				in.HarnessFile = filepath.Clean(in.HarnessFile)
+				in.HarnessFile = t.defaultWorkPath(in.HarnessFile)
 			}
 
 			harnessDir := filepath.Dir(in.HarnessFile)
@@ -887,19 +932,43 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 
 			// Compile .java harness (and sibling ArtexSecurityHooks.java if present) when javac is available.
 			if strings.HasSuffix(in.HarnessFile, ".java") {
-				if javacBin, err := exec.LookPath("javac"); err == nil {
-					compileCP := cp
-					if rt.JarPath != "" {
-						compileCP = compileCP + string(os.PathListSeparator) + rt.JarPath
+				compileCP := cp
+				if rt.JarPath != "" {
+					compileCP = compileCP + string(os.PathListSeparator) + rt.JarPath
+				}
+				javaFiles := []string{in.HarnessFile}
+				hooksFile := filepath.Join(harnessDir, "ArtexSecurityHooks.java")
+				if _, statErr := os.Stat(hooksFile); statErr != nil {
+					altHooks := filepath.Join(harnessDir, "sanitizers", "ArtexSecurityHooks.java")
+					if _, aErr := os.Stat(altHooks); aErr == nil {
+						hooksFile = altHooks
 					}
-					javaFiles := []string{in.HarnessFile}
-					hooksFile := filepath.Join(harnessDir, "ArtexSecurityHooks.java")
-					if _, statErr := os.Stat(hooksFile); statErr == nil {
-						javaFiles = append(javaFiles, hooksFile)
+				}
+				if _, statErr := os.Stat(hooksFile); statErr == nil {
+					javaFiles = append(javaFiles, hooksFile)
+				}
+				compileArgs := append([]string{"-cp", compileCP, "-d", harnessDir}, javaFiles...)
+				if sandbox.ActiveRunner().IsRemote() {
+					if compOut, compErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+						Program:    "javac",
+						Args:       compileArgs,
+						WorkingDir: harnessDir,
+					}); compErr != nil {
+						return jsonResult(map[string]any{
+							"status":       "compile_failed",
+							"jazzer_ready": true,
+							"harness_file": in.HarnessFile,
+							"run_script":   runScript,
+							"error":        fmt.Sprintf("javac failed: %v", compErr),
+							"output":       string(compOut),
+						})
 					}
-					compileArgs := append([]string{"-cp", compileCP, "-d", harnessDir}, javaFiles...)
-					compCmd := sandbox.CommandContext(ctx, javacBin, compileArgs...)
-					if compOut, compErr := compCmd.CombinedOutput(); compErr != nil {
+				} else if javacBin, err := exec.LookPath("javac"); err == nil {
+					if compOut, compErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+						Program:    javacBin,
+						Args:       compileArgs,
+						WorkingDir: harnessDir,
+					}); compErr != nil {
 						return jsonResult(map[string]any{
 							"status":       "compile_failed",
 							"jazzer_ready": true,
@@ -948,22 +1017,19 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 			cov, issues := parseJazzerTelemetry(outStr)
 
 			if len(issues) > 0 {
-				pg := t.PrimitiveGraph()
-				if pg != nil {
-					for _, iss := range issues {
-						pg.Register(Primitive{
-							Class:      ClassCodeExecution,
-							Name:       fmt.Sprintf("Jazzer JVM Issue (%s): %s", targetClass, iss),
-							Confidence: "verified",
-							SourceNode: t.ownerNode,
-							AssetID:    in.AssetID,
-							Context: map[string]any{
-								"harness_file": in.HarnessFile,
-								"target_class": targetClass,
-								"exception":    iss,
-							},
-						})
-					}
+				for _, iss := range issues {
+					t.persistPrimitive(in.AssetID, Primitive{
+						Class:      ClassCodeExecution,
+						Name:       fmt.Sprintf("Jazzer JVM Issue (%s): %s", targetClass, iss),
+						Confidence: "verified",
+						SourceNode: t.ownerNode,
+						AssetID:    in.AssetID,
+						Context: map[string]any{
+							"harness_file": in.HarnessFile,
+							"target_class": targetClass,
+							"exception":    iss,
+						},
+					}, true)
 				}
 			}
 

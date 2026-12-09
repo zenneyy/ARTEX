@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/guard"
 )
 
 // TestAutonomousExploitAgent_EndToEnd verifies the full closed-loop autonomous chain:
@@ -131,15 +133,15 @@ index a1b2c3d..e4f5a6b 100644
 	}))
 	defer srv.Close()
 
-	// Task 2 allows only loopback 127.0.0.1 (isolated from Task 1's strict RoE).
-	_, err = worker2.bountySetScopePolicy().Call(ctx, json.RawMessage(`{
-		"program_name": "E2E-Loopback-Lab",
-		"in_scope_domains": ["127.0.0.1"],
-		"disallow_private_ips": false,
-		"enforce_rate_limit": false
-	}`), nil)
-	if err != nil {
-		t.Fatalf("worker2 bounty_set_scope_policy failed: %v", err)
+	// Task 2 allows only loopback 127.0.0.1 via server-side policy (isolated from Task 1's strict RoE).
+	if _, err := SetTaskBountyPolicy(liveTaskID, guard.BountyScopePolicy{
+		ProgramName:        "E2E-Loopback-Lab",
+		InScopeDomains:     []string{"127.0.0.1", "localhost"},
+		DisallowPrivateIPs: false,
+		AllowPrivateLab:    true,
+		EnforceRateLimit:   false,
+	}); err != nil {
+		t.Fatalf("worker2 SetTaskBountyPolicy failed: %v", err)
 	}
 
 	// Confirm Task 1 still blocks payment.target.local (cross-task isolation check).

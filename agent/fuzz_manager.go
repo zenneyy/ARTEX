@@ -6,13 +6,31 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
 )
+
+func isELFBinary(path string) bool {
+	if path == "" {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [4]byte
+	if n, err := f.Read(hdr[:]); err != nil || n < 4 {
+		return false
+	}
+	return hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F'
+}
 
 // ─── Fuzz Session Telemetry ──────────────────────────────────────────────
 
@@ -82,7 +100,7 @@ type managedFuzzSession struct {
 	artifactDir string
 	extraArgs   []string
 
-	cmd     *exec.Cmd
+	stream  sandbox.StreamHandle
 	cancel  context.CancelFunc
 	started time.Time
 
@@ -93,8 +111,11 @@ type managedFuzzSession struct {
 	finalSummary     *FuzzSessionSummary
 
 	// Channel for event notifications (crashes, stagnation)
-	eventCh chan map[string]any
-	done    chan struct{}
+	eventCh         chan map[string]any
+	done            chan struct{}
+	suppressEvents  atomic.Bool
+	plateauInFlight atomic.Bool
+	lastPlateauAt   atomic.Int64
 }
 
 func (s *managedFuzzSession) isRunning() bool {
@@ -114,8 +135,35 @@ func (s *managedFuzzSession) isRunning() bool {
 // It launches fuzz_daemon.py in oneshot mode as child processes and reads their
 // streaming JSON events (telemetry, crashes, stagnation) in real time.
 type FuzzManager struct {
-	mu       sync.RWMutex
-	sessions map[string]*managedFuzzSession
+	mu             sync.RWMutex
+	sessions       map[string]*managedFuzzSession
+	suppressEvents atomic.Bool
+	eventCb        func(kind, sessionID, summary string, payload any)
+	taskID         int64
+}
+
+// SetTaskID associates this FuzzManager with its parent taskID for FailureIntelligence updates.
+func (m *FuzzManager) SetTaskID(taskID int64) {
+	m.mu.Lock()
+	m.taskID = taskID
+	m.mu.Unlock()
+}
+
+// SetEventCallback attaches a real-time callback fired on CRASH_DETECTED / STAGNATION_EVENT.
+func (m *FuzzManager) SetEventCallback(fn func(kind, sessionID, summary string, payload any)) {
+	m.mu.Lock()
+	m.eventCb = fn
+	m.mu.Unlock()
+}
+
+// SuppressEvents disables event wakeups cleanly while pausing or tearing down daemons.
+func (m *FuzzManager) SuppressEvents(suppress bool) {
+	m.suppressEvents.Store(suppress)
+	m.mu.RLock()
+	for _, s := range m.sessions {
+		s.suppressEvents.Store(suppress)
+	}
+	m.mu.RUnlock()
 }
 
 // NewFuzzManager creates a new FuzzManager.
@@ -174,15 +222,30 @@ func (m *FuzzManager) StartSession(
 
 	// Build the daemon command
 	scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "fuzz_daemon.py")
-	cmdArgs := []string{
-		scriptPath, "oneshot",
-		"--binary", binary,
-		"--corpus", corpusDir,
+	useWSL := runtime.GOOS == "windows" && !sandbox.ActiveRunner().IsRemote() && isELFBinary(binary)
+	convPath := func(p string) string {
+		if useWSL && p != "" {
+			return toWSLPath(p)
+		}
+		return p
+	}
+	var prog string
+	var cmdArgs []string
+	if useWSL {
+		prog = "wsl"
+		cmdArgs = []string{"-e", "python3", convPath(scriptPath)}
+	} else {
+		prog = resolvePythonBin()
+		cmdArgs = []string{scriptPath}
+	}
+	cmdArgs = append(cmdArgs, "oneshot",
+		"--binary", convPath(binary),
+		"--corpus", convPath(corpusDir),
 		"--engine", engine,
 		"--session-id", sessionID,
-	}
+	)
 	if dictPath != "" {
-		cmdArgs = append(cmdArgs, "--dict", dictPath)
+		cmdArgs = append(cmdArgs, "--dict", convPath(dictPath))
 	}
 	if maxTime > 0 {
 		cmdArgs = append(cmdArgs, "--max-time", fmt.Sprintf("%d", maxTime))
@@ -191,63 +254,81 @@ func (m *FuzzManager) StartSession(
 		cmdArgs = append(cmdArgs, "--plateau-timeout", fmt.Sprintf("%d", plateauSec))
 	}
 	if artifactDir != "" {
-		cmdArgs = append(cmdArgs, "--artifact-dir", artifactDir)
+		cmdArgs = append(cmdArgs, "--artifact-dir", convPath(artifactDir))
 	}
 	if len(extraArgs) > 0 {
 		cmdArgs = append(cmdArgs, extraArgs...)
 	}
 
-	sess.cmd = sandbox.CommandContext(daemonCtx, resolvePythonBin(), cmdArgs...)
-	stdout, err := sess.cmd.StdoutPipe()
-	if err != nil {
-		cancel()
-		m.removeSession(sessionID)
-		return nil, fmt.Errorf("failed to create stdout pipe: %w", err)
+	runWorkDir := artifactDir
+	if runWorkDir == "" {
+		runWorkDir = filepath.Dir(corpusDir)
+		if runWorkDir == "" || runWorkDir == "." {
+			runWorkDir = corpusDir
+		}
 	}
-	sess.cmd.Stderr = os.Stderr // let daemon stderr pass through for debugging
-
-	if err := sess.cmd.Start(); err != nil {
+	cmpLogPath := filepath.Join(runWorkDir, "cmp_trace.log")
+	daemonEnv := []string{"ARTEX_CMP_LOG=" + convPath(cmpLogPath)}
+	if useWSL {
+		daemonEnv = append(daemonEnv, "WSLENV=ARTEX_CMP_LOG/u")
+	}
+	stream, err := sandbox.ActiveRunner().StartStream(daemonCtx, sandbox.ExecRequest{
+		Program:    prog,
+		Args:       cmdArgs,
+		Env:        daemonEnv,
+		WorkingDir: runWorkDir,
+	})
+	if err != nil {
 		cancel()
 		m.removeSession(sessionID)
 		return nil, fmt.Errorf("failed to start fuzz daemon: %w", err)
 	}
 
 	sess.mu.Lock()
-	sess.latestTelemetry.PID = sess.cmd.Process.Pid
+	sess.stream = stream
+	sess.latestTelemetry.PID = stream.PID()
+	telCopy := *sess.latestTelemetry
 	sess.mu.Unlock()
 
 	// Background goroutine: read streaming JSON events from daemon stdout
 	go func() {
 		defer close(sess.done)
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1MB line buffer for large traces
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			var evt map[string]any
-			if err := json.Unmarshal(line, &evt); err != nil {
-				continue
+		stdout := stream.StdoutReader()
+		if stdout != nil {
+			scanner := bufio.NewScanner(stdout)
+			scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1MB line buffer for large traces
+			for scanner.Scan() {
+				line := scanner.Bytes()
+				var evt map[string]any
+				if err := json.Unmarshal(line, &evt); err != nil {
+					continue
+				}
+				m.processEvent(sessionID, evt)
 			}
-			m.processEvent(sessionID, evt)
 		}
-		// Process has ended — wait for exit
-		_ = sess.cmd.Wait()
+		_ = stream.Close()
 	}()
 
-	return sess.latestTelemetry, nil
+	return &telCopy, nil
 }
 
 // processEvent handles a JSON event from the daemon subprocess.
 func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 	m.mu.RLock()
 	sess, ok := m.sessions[sessionID]
+	cb := m.eventCb
 	m.mu.RUnlock()
 	if !ok {
 		return
 	}
 
-	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	var (
+		emitKind    string
+		emitSummary string
+		emitPayload any
+	)
 
+	sess.mu.Lock()
 	eventType, _ := evt["event"].(string)
 
 	switch eventType {
@@ -260,10 +341,19 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 			CrashInputPath: strVal(evt, "crash_input_path"),
 			Timestamp:      strVal(evt, "timestamp"),
 		}
-		sess.crashes = append(sess.crashes, crash)
+		const maxCrashesRing = 512
+		if len(sess.crashes) >= maxCrashesRing {
+			copy(sess.crashes, sess.crashes[1:])
+			sess.crashes[len(sess.crashes)-1] = crash
+		} else {
+			sess.crashes = append(sess.crashes, crash)
+		}
 		if sess.latestTelemetry != nil {
 			sess.latestTelemetry.CrashesFound = len(sess.crashes)
 		}
+		emitKind = "crs_fuzz_crash"
+		emitSummary = fmt.Sprintf("session=%s crash_type=%s fault=%s seed=%s", sessionID, crash.CrashType, crash.FaultAddress, crash.CrashInputPath)
+		emitPayload = crash
 
 	case "STAGNATION_EVENT":
 		stag := FuzzStagnation{
@@ -280,6 +370,18 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 			sess.latestTelemetry.IsStagnated = true
 			sess.latestTelemetry.StagnationEvents = len(sess.stagnationEvents)
 		}
+		cmpLog := filepath.Join(sess.artifactDir, "cmp_trace.log")
+		cmpHint := ""
+		if st, err := os.Stat(cmpLog); err == nil && st.Size() > 0 {
+			cmpHint = " cmp_trace=" + cmpLog
+		}
+		actionDirective := "ACTION=invoke fuzz_cmp_mutate or forge_concolic_solve_path + fuzz_inject_seed"
+		if len(sess.stagnationEvents) >= 3 {
+			actionDirective = "ACTION=persistent plateau (rotate engine libfuzzer/aflpp/honggfuzz or pivot harness)"
+		}
+		emitKind = "crs_fuzz_stagnation"
+		emitSummary = fmt.Sprintf("session=%s stagnation_sec=%.1f count=%d corpus=%s%s %s", sessionID, stag.StagnationSeconds, len(sess.stagnationEvents), stag.CorpusDir, cmpHint, actionDirective)
+		emitPayload = stag
 
 	default:
 		// Telemetry / status update
@@ -328,7 +430,7 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 			tel.CrashesFound = int(v)
 		}
 
-		// If this is the final summary (has "status": "stopped"), build it
+		// If this is the final summary (has "status": "stopped"), build it and wake planner immediately.
 		if status, _ := evt["status"].(string); status == "stopped" {
 			tel.IsRunning = false
 			summary := &FuzzSessionSummary{
@@ -345,14 +447,208 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 				summary.CoverageProgression = cp
 			}
 			sess.finalSummary = summary
+			if emitKind == "" {
+				emitKind = "crs_fuzz_stagnation"
+				emitSummary = fmt.Sprintf("session=%s stopped execs=%d peak_features=%d crashes=%d", sessionID, tel.TotalExecs, tel.PeakFeatures, len(sess.crashes))
+			}
 		}
 	}
 
-	// Non-blocking event notification
+	// Priority event notification: never drop critical crash/stagnation events behind stale telemetry.
 	select {
 	case sess.eventCh <- evt:
 	default:
+		if eventType == "CRASH_DETECTED" || eventType == "STAGNATION_EVENT" || emitKind != "" {
+			select {
+			case <-sess.eventCh:
+			default:
+			}
+			select {
+			case sess.eventCh <- evt:
+			default:
+			}
+		}
 	}
+	suppressed := m.suppressEvents.Load() || sess.suppressEvents.Load()
+	var (
+		triggerEsc      bool
+		escBin          string
+		escCorpus       string
+		escArtifactDir  string
+		escStagCount    int
+	)
+	stagBin := sess.binary
+	stagCount := len(sess.stagnationEvents)
+	if eventType == "STAGNATION_EVENT" && !suppressed && sess.binary != "" && sess.corpusDir != "" {
+		triggerEsc = true
+		escBin = sess.binary
+		escCorpus = sess.corpusDir
+		escArtifactDir = sess.artifactDir
+		escStagCount = stagCount
+	}
+	sess.mu.Unlock()
+
+	if eventType == "STAGNATION_EVENT" {
+		m.mu.RLock()
+		tid := m.taskID
+		m.mu.RUnlock()
+		if tid > 0 {
+			stagDirective := "ACTION=invoke fuzz_cmp_mutate or forge_concolic_solve_path + fuzz_inject_seed"
+			if stagCount >= 3 {
+				stagDirective = "ACTION=persistent plateau (rotate engine libfuzzer/aflpp/honggfuzz or pivot harness)"
+			}
+			stagHost := ""
+			if stagBin != "" {
+				stagHost = filepath.Base(stagBin)
+			}
+			tb := GetTaskBlackboard(tid)
+			tb.RecordFailure(FailureClassification{
+				Class:     FailStalledRepeat,
+				Pivots:    []string{"fuzz_cmp_mutate", "forge_concolic_solve_path", "fuzz_inject_seed"},
+				Directive: stagDirective,
+			})
+			tb.RecordAttemptOutcome(AttemptOutcome{
+				Host:            stagHost,
+				EndpointPattern: sessionID,
+				ToolName:        "fuzz_manager",
+				Class:           FailStalledRepeat,
+				Success:         false,
+				Technique:       "fuzzer_plateau",
+				Directive:       stagDirective,
+				ErrorSample:     emitSummary,
+			})
+		}
+	}
+	if !suppressed && cb != nil && emitKind != "" {
+		cb(emitKind, sessionID, emitSummary, emitPayload)
+	}
+	if triggerEsc {
+		m.maybeTriggerPlateauEscape(sess, sessionID, escBin, escCorpus, escArtifactDir, escStagCount)
+	}
+}
+
+// maybeTriggerPlateauEscape autonomously launches bounded CMP/dictionary mutation (Stage 1)
+// and symbolic Driller path-frontier exploration (Stage 2) on STAGNATION_EVENT and feeds
+// synthesized witnesses straight into FuzzManager.InjectSeed without waiting for LLM polling.
+func (m *FuzzManager) maybeTriggerPlateauEscape(sess *managedFuzzSession, sessionID, binaryPath, corpusDir, artifactDir string, stagCount int) {
+	if m == nil || sess == nil || !sess.isRunning() || binaryPath == "" || corpusDir == "" {
+		return
+	}
+	nowUnix := time.Now().Unix()
+	prev := sess.lastPlateauAt.Load()
+	if nowUnix-prev < 10 {
+		return
+	}
+	if !sess.plateauInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	sess.lastPlateauAt.Store(nowUnix)
+
+	go func() {
+		defer sess.plateauInFlight.Store(false)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		workRoot := artifactDir
+		if workRoot == "" {
+			workRoot = filepath.Dir(corpusDir)
+		}
+		injected := 0
+
+		// Stage 1: CMP trace / dictionary-guided mutation on latest corpus seed
+		var seedPath string
+		if entries, err := os.ReadDir(corpusDir); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() {
+					seedPath = filepath.Join(corpusDir, ent.Name())
+					break
+				}
+			}
+		}
+		if seedPath == "" {
+			seedPath = filepath.Join(workRoot, "seed_plateau_init.bin")
+			_ = os.WriteFile(seedPath, make([]byte, 64), 0o644)
+		}
+		cmpLog := filepath.Join(workRoot, "cmp_trace.log")
+		if _, stErr := os.Stat(cmpLog); stErr != nil {
+			altLog := filepath.Join(corpusDir, "cmp_trace.log")
+			if st2, err2 := os.Stat(altLog); err2 == nil && st2.Size() > 0 {
+				cmpLog = altLog
+			}
+		}
+		if st, err := os.Stat(cmpLog); err == nil && st.Size() > 0 {
+			cmpOutDir := filepath.Join(workRoot, "auto_cmp_mutated")
+			cmpScript := resolveSkillScript("skills", "fuzz-brain", "scripts", "cmp_directed_mutator.py")
+			useWSL := runtime.GOOS == "windows" && !sandbox.ActiveRunner().IsRemote() && isELFBinary(binaryPath)
+			s1Prog := resolvePythonBin()
+			s1Args := []string{cmpScript, "--seed", seedPath, "--trace-log", cmpLog, "--out-dir", cmpOutDir}
+			s1Work := workRoot
+			if useWSL {
+				s1Prog = "wsl"
+				s1Args = []string{"-e", "python3", toWSLPath(cmpScript), "--seed", toWSLPath(seedPath), "--trace-log", toWSLPath(cmpLog), "--out-dir", toWSLPath(cmpOutDir)}
+				s1Work = ""
+			}
+			if out, cerr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+				Program:    s1Prog,
+				Args:       s1Args,
+				WorkingDir: s1Work,
+				Timeout:    15 * time.Second,
+			}); cerr == nil && out != nil {
+				if ents, rerr := os.ReadDir(cmpOutDir); rerr == nil {
+					for _, e := range ents {
+						if e.IsDir() || strings.HasSuffix(e.Name(), ".json") {
+							continue
+						}
+						if raw, ferr := os.ReadFile(filepath.Join(cmpOutDir, e.Name())); ferr == nil && len(raw) > 0 {
+							if _, ierr := m.InjectSeed(sessionID, raw, "auto_cmp_plateau"); ierr == nil {
+								injected++
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// Stage 2: Concolic / Driller path solver on persistent stagnation (or if Stage 1 produced 0 new seeds)
+		if stagCount >= 2 || injected == 0 {
+			drillerOut := filepath.Join(workRoot, "auto_driller_seeds")
+			concolicScript := resolveSkillScript("skills", "forge", "scripts", "concolic_engine.py")
+			useWSL := runtime.GOOS == "windows" && !sandbox.ActiveRunner().IsRemote() && isELFBinary(binaryPath)
+			cProg := resolvePythonBin()
+			var cArgs []string
+			if useWSL {
+				cProg = "wsl"
+				cArgs = []string{
+					"-e", "python3", toWSLPath(concolicScript),
+					"--binary", toWSLPath(binaryPath),
+					"--corpus-dir", toWSLPath(corpusDir),
+					"--out-dir", toWSLPath(drillerOut),
+					"--max-seeds", "4", "--timeout", "18",
+				}
+			} else {
+				cArgs = []string{concolicScript, "--binary", binaryPath, "--corpus-dir", corpusDir, "--out-dir", drillerOut, "--max-seeds", "4", "--timeout", "18"}
+			}
+			if res, derr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+				Program:    cProg,
+				Args:       cArgs,
+				WorkingDir: workRoot,
+				Timeout:    22 * time.Second,
+			}); derr == nil && res != nil {
+				if ents, rerr := os.ReadDir(drillerOut); rerr == nil {
+					for _, e := range ents {
+						if e.IsDir() || strings.HasSuffix(e.Name(), ".json") {
+							continue
+						}
+						if raw, ferr := os.ReadFile(filepath.Join(drillerOut, e.Name())); ferr == nil && len(raw) > 0 {
+							if _, ierr := m.InjectSeed(sessionID, raw, "auto_driller_angr"); ierr == nil {
+								injected++
+							}
+						}
+					}
+				}
+			}
+		}
+	}()
 }
 
 // GetStatus returns the latest telemetry for a session.
@@ -367,15 +663,14 @@ func (m *FuzzManager) GetStatus(sessionID string) (*FuzzTelemetry, error) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 
-	tel := sess.latestTelemetry
-	if tel == nil {
+	if sess.latestTelemetry == nil {
 		return &FuzzTelemetry{SessionID: sessionID}, nil
 	}
 
-	// Update runtime
-	tel.RuntimeSeconds = time.Since(sess.started).Seconds()
+	telCopy := *sess.latestTelemetry
+	telCopy.RuntimeSeconds = time.Since(sess.started).Seconds()
 
-	return tel, nil
+	return &telCopy, nil
 }
 
 // GetCrashes returns all crashes detected so far for a session.
@@ -439,17 +734,31 @@ func (m *FuzzManager) InjectSeed(sessionID string, seedData []byte, label string
 	}
 
 	sess.mu.Lock()
+	var injectedIdx int
+	engLow := strings.ToLower(sess.engine)
+	artDir := sess.artifactDir
 	if sess.latestTelemetry != nil {
+		injectedIdx = sess.latestTelemetry.SeedsInjected
 		sess.latestTelemetry.SeedsInjected++
 	}
 	sess.mu.Unlock()
 
+	aflSyncPath := ""
+	if artDir != "" && (engLow == "afl" || engLow == "afl++" || engLow == "aflpp") {
+		syncQueue := filepath.Join(artDir, "afl_findings", "artex_injected", "queue")
+		if err := os.MkdirAll(syncQueue, 0o755); err == nil {
+			aflSyncPath = filepath.Join(syncQueue, fmt.Sprintf("id:%06d,src:artex_%s", injectedIdx%999999, seedHash))
+			_ = os.WriteFile(aflSyncPath, seedData, 0o644)
+		}
+	}
+
 	return map[string]any{
-		"status":     "injected",
-		"session_id": sessionID,
-		"seed_path":  seedPath,
-		"seed_size":  len(seedData),
-		"label":      label,
+		"status":        "injected",
+		"session_id":    sessionID,
+		"seed_path":     seedPath,
+		"afl_sync_path": aflSyncPath,
+		"seed_size":     len(seedData),
+		"label":         label,
 	}, nil
 }
 
@@ -462,16 +771,22 @@ func (m *FuzzManager) StopSession(sessionID string) (*FuzzSessionSummary, error)
 		return nil, fmt.Errorf("session %q not found", sessionID)
 	}
 
-	// Cancel the context → kills the subprocess
-	sess.cancel()
-
-	// Wait for the reader goroutine to finish (with timeout)
-	select {
-	case <-sess.done:
-	case <-time.After(15 * time.Second):
-		// Force kill if still alive
-		if sess.cmd != nil && sess.cmd.Process != nil {
-			_ = sess.cmd.Process.Kill()
+	// Cancel the context & close stream → terminates runner subprocess
+	sess.mu.Lock()
+	cancel := sess.cancel
+	st := sess.stream
+	done := sess.done
+	sess.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if st != nil {
+		_ = st.Close()
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(15 * time.Second):
+			}
 		}
 	}
 
@@ -508,6 +823,11 @@ func (m *FuzzManager) StopAll() {
 	m.mu.RUnlock()
 
 	for _, id := range ids {
+		m.mu.RLock()
+		if s, ok := m.sessions[id]; ok {
+			s.suppressEvents.Store(true)
+		}
+		m.mu.RUnlock()
 		_, _ = m.StopSession(id)
 	}
 }

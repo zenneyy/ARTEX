@@ -1,0 +1,21 @@
+metadata:
+    language: v2-beta
+    name: "Out-of-Band Header SSRF & Blind Interaction Probe"
+    description: "Injects Collaborator OAST listener into common edge/callback headers to surface blind SSRF or async logger fetches"
+    author: "ARTEX"
+    tags: "ssrf,oast,collaborator,headers"
+
+given request then
+    send request called oob_probe:
+        replacing headers:
+            "X-Forwarded-For": `{generate_collaborator_address()}`,
+            "Forwarded": `for={generate_collaborator_address()}`,
+            "X-Callback-Url": `https://{generate_collaborator_address()}/artex`
+
+    if http interactions then
+        report issue and continue:
+            severity: high
+            confidence: firm
+            detail: "Target or intermediary infrastructure initiated an out-of-band HTTP request to the injected Collaborator address from request headers."
+            remediation: "Validate, sanitize, and disallow outbound requests triggered by untrusted HTTP forwarding/callback headers."
+    end if

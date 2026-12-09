@@ -148,7 +148,7 @@ func ParseAutoScopeLine(line string) (ParsedScope, error) {
 	}
 
 	looksLikeDomain := strings.Contains(raw, "://") ||
-		(strings.Contains(raw, ".") && strings.IndexFunc(raw, unicode.IsSpace) < 0)
+		((strings.Contains(raw, ".") || strings.Contains(raw, "*")) && strings.IndexFunc(raw, unicode.IsSpace) < 0)
 	if looksLikeDomain {
 		return ParseScopeLine(raw)
 	}
@@ -161,6 +161,18 @@ func ParseAutoScopeLine(line string) (ParsedScope, error) {
 		return ParseScopeInput(ScopeInput{Kind: "icp", Value: raw})
 	}
 	return ParseScopeInput(ScopeInput{Kind: "keyword", Value: raw})
+}
+
+func stripWildcardHostPrefix(host string) (stripped string, hadWildcard bool, ok bool) {
+	stripped = strings.TrimSuffix(strings.TrimSpace(host), ".")
+	for strings.HasPrefix(stripped, "*.") {
+		hadWildcard = true
+		stripped = stripped[2:]
+	}
+	if stripped == "" || strings.Contains(stripped, "*") {
+		return "", hadWildcard, false
+	}
+	return stripped, hadWildcard, true
 }
 
 func scopeHostname(raw string) (string, error) {
@@ -180,11 +192,14 @@ func scopeHostname(raw string) (string, error) {
 		}
 		return "", err
 	}
-	host := strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), ".")
-	if host == "" {
-		return "", fmt.Errorf("主机名为空")
+	host, hadWildcard, ok := stripWildcardHostPrefix(parsed.Hostname())
+	if !ok {
+		return "", fmt.Errorf("域名通配符格式无效")
 	}
 	if ip := net.ParseIP(host); ip != nil {
+		if hadWildcard {
+			return "", fmt.Errorf("IP 不支持通配符前缀")
+		}
 		return ip.String(), nil
 	}
 	host, err = idna.Lookup.ToASCII(host)

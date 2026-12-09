@@ -38,6 +38,36 @@ func NewOODALoopEngine() *OODALoopEngine {
 	return &OODALoopEngine{}
 }
 
+// EvaluateForTask refines Evaluate with live CRS daemon awareness (without allocating a runtime),
+// steering Web/API plateaus away from binary-only strategies when API FuzzBrain is active.
+func (e *OODALoopEngine) EvaluateForTask(taskID int64, snap BlackboardSnapshot, frontierOpen int, runningCount int) OODADecision {
+	dec := e.Evaluate(snap, frontierOpen, runningCount)
+	if dec.CurrentState != StatePlateauBreaking || taskID <= 0 {
+		return dec
+	}
+	rt := PeekTaskCRSRuntime(taskID)
+	hasBinary := rt != nil && rt.FuzzMgr != nil && len(rt.FuzzMgr.ListSessions()) > 0
+	hasAPISessions := rt != nil && rt.APIFuzzMgr != nil && len(rt.APIFuzzMgr.ListSessions()) > 0
+	hasQueuedWeb := rt != nil && len(rt.SnapshotEndpoints()) > 0
+	hasWebPrimitives := snap.PrimitivesByClass[string(ClassAuthBypass)] > 0 ||
+		snap.PrimitivesByClass[string(ClassSSRFPivot)] > 0 ||
+		snap.PrimitivesByClass[string(ClassInfoLeak)] > 0
+
+	if (hasAPISessions || hasQueuedWeb || hasWebPrimitives) && !hasBinary &&
+		(dec.BreakthroughAction == "pivot_to_concolic_angr" || dec.BreakthroughAction == "pivot_to_grammar_fuzzing") {
+		if hasWebPrimitives && !hasAPISessions {
+			dec.BreakthroughAction = "pivot_to_auth_matrix_concurrency"
+			dec.TargetSpecialist = RoleExploitArchitect
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough: pivot_to_auth_matrix_concurrency"
+		} else {
+			dec.BreakthroughAction = "pivot_to_api_fuzzbrain"
+			dec.TargetSpecialist = RoleFuzzer
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough: pivot_to_api_fuzzbrain"
+		}
+	}
+	return dec
+}
+
 // Evaluate performs the Observe -> Orient -> Decide cycle on the blackboard snapshot.
 func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, runningCount int) OODADecision {
 	now := time.Now()
@@ -61,15 +91,15 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 		}
 	}
 
-	// 2. High-Priority Decision: Plateau / Stagnation detected
-	if snap.Stagnation.IsPlateaued && frontierOpen == 0 && runningCount == 0 {
+	// 2. High-Priority Decision: Plateau / Stagnation detected (or hard plateau across 5+ stagnant rounds)
+	if snap.Stagnation.IsPlateaued && ((frontierOpen == 0 && runningCount == 0) || snap.Stagnation.ConsecutiveStagnantRounds >= 5 || snap.Stagnation.StagnationScore >= 1.0) {
 		pivot := snap.Stagnation.SuggestedPivot
 		specialist := RoleFuzzer
 		if strings.Contains(pivot, "concolic") {
 			specialist = RoleDebuggerTriage
 		} else if strings.Contains(pivot, "cpg") {
 			specialist = RoleStaticResearch
-		} else if strings.Contains(pivot, "auth") || strings.Contains(pivot, "concurrency") {
+		} else if strings.Contains(pivot, "auth") || strings.Contains(pivot, "concurrency") || strings.Contains(pivot, "burp") || strings.Contains(pivot, "repeater") {
 			specialist = RoleExploitArchitect
 		}
 
@@ -92,9 +122,12 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 		missing := snap.MissingRequirements[0]
 
 		specialist := RoleStaticResearch
-		if strings.Contains(strings.ToUpper(missing), "TOKEN") || strings.Contains(strings.ToUpper(missing), "AUTH") {
+		upperMiss := strings.ToUpper(missing)
+		if strings.Contains(upperMiss, "TOKEN") || strings.Contains(upperMiss, "AUTH") || strings.Contains(upperMiss, "SECRET") || strings.Contains(upperMiss, "CORS") || strings.Contains(upperMiss, "XSS") || strings.Contains(upperMiss, "JWT") {
 			specialist = RoleRecon
-		} else if strings.Contains(strings.ToUpper(missing), "ADDRESS") || strings.Contains(strings.ToUpper(missing), "BASE") {
+		} else if strings.Contains(upperMiss, "OAST") || strings.Contains(upperMiss, "PIVOT") {
+			specialist = RoleExploitArchitect
+		} else if strings.Contains(upperMiss, "ADDRESS") || strings.Contains(upperMiss, "BASE") {
 			specialist = RoleDebuggerTriage
 		}
 
@@ -111,7 +144,18 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 		}
 	}
 
-	// 4. Default Decision: Broad Attack Surface Discovery
+	// 4. All current primitives/chains verified and frontier idle -> ExploitVerified
+	if snap.TotalPrimitives > 0 && len(snap.ReadyChains) == 0 && len(snap.IncompleteChains) == 0 && frontierOpen == 0 && runningCount == 0 && !snap.Stagnation.IsPlateaued {
+		return OODADecision{
+			CurrentState:     StateExploitVerified,
+			TargetSpecialist: RoleExploitArchitect,
+			SuggestedGoal:    "All discovered exploit chains are verified/consumed; audit residual attack surface or synthesize remediation patches.",
+			Reasoning:        "Exploit verification completed across all discovered active primitives with no remaining open chains or active workers.",
+			GeneratedAt:      now,
+		}
+	}
+
+	// 5. Default Decision: Broad Attack Surface Discovery
 	return OODADecision{
 		CurrentState:     StateAttackSurfaceDiscovery,
 		TargetSpecialist: RoleRecon,
@@ -123,8 +167,14 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 
 // ExecuteBreakthrough dispatches an autonomous breakthrough mutation to break coverage plateaus.
 func (e *OODALoopEngine) ExecuteBreakthrough(ctx context.Context, taskID int64, strategy string) (map[string]any, error) {
+	return e.executeBreakthroughCore(ctx, taskID, strategy, true)
+}
+
+func (e *OODALoopEngine) executeBreakthroughCore(ctx context.Context, taskID int64, strategy string, resetStagnation bool) (map[string]any, error) {
 	tb := GetTaskBlackboard(taskID)
-	tb.ResetStagnation()
+	if resetStagnation {
+		tb.ResetStagnation()
+	}
 
 	switch strategy {
 	case "pivot_to_static_cpg":
@@ -156,6 +206,30 @@ func (e *OODALoopEngine) ExecuteBreakthrough(ctx context.Context, taskID int64, 
 			"status":   "breakthrough_initiated",
 			"strategy": strategy,
 			"action":   "Initiated multi-role authorization matrix evaluation and microsecond concurrency race test.",
+			"target":   RoleExploitArchitect,
+		}, nil
+
+	case "pivot_to_burp_manual_repeater_and_oob":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Pivoted to deep manual Burp Pro testing: decode layered path/JWT tokens (web_burp_decode_encode), harvest live Proxy principals (web_burp_extract_principals), verify anomalies via Repeater/Comparer/Intruder, and correlate Collaborator OAST callbacks.",
+			"target":   RoleExploitArchitect,
+		}, nil
+
+	case "pivot_to_api_fuzzbrain":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Synthesized Producer->Consumer API surface (api_ingest_surface), repaired validation barriers (api_synthesize_viable_harness), and launched continuous stateful API FuzzBrain daemon with BOLA/BFLA/MassAssignment/OAST/Injection oracles.",
+			"target":   RoleFuzzer,
+		}, nil
+
+	case "pivot_to_parser_differential":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Switched to Cairn parser-differential & path-normalization sweeps (..;/, header overrides, duplicate JSON keys, HPP, SSTI math evaluation).",
 			"target":   RoleExploitArchitect,
 		}, nil
 

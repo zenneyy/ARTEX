@@ -193,24 +193,47 @@ def normalize_trace(trace_text: str) -> Dict[str, Any]:
     if not trace_text:
         return info
 
-    # 1. Detect Sanitizer Header
+    # 1. Detect Sanitizer Header (ASan / MSan / TSan / UBSan / Jazzer / DEADLYSIGNAL)
     asan_match = re.search(r"ERROR: AddressSanitizer: ([\w\-]+) on (?:unknown )?address (0x[0-9a-fA-F]+)", trace_text)
-    ubsan_match = re.search(r"runtime error: ([\w\- ]+)", trace_text)
-    segv_match = re.search(r"AddressSanitizer: DEADLYSIGNAL.*(SEGV|SIGSEGV|SIGBUS|SIGFPE)", trace_text)
+    msan_match = re.search(r"WARNING: MemorySanitizer:\s*([\w\-]+)", trace_text)
+    tsan_match = re.search(r"WARNING: ThreadSanitizer:\s*([\w\- ]+)", trace_text)
+    ubsan_match = re.search(r"runtime error:\s*([^\r\n]+)", trace_text)
+    jazzer_match = re.search(r"== Java Exception:\s*com\.code_intelligence\.jazzer\.api\.(FuzzerSecurityIssue\w+):\s*([^\r\n]+)", trace_text)
+    segv_match = re.search(r"(?:AddressSanitizer|MemorySanitizer|libFuzzer): (?:DEADLYSIGNAL|deadly signal).*?(SEGV|SIGSEGV|SIGBUS|SIGFPE|SIGABRT)?", trace_text, re.S)
 
     if asan_match:
         info["is_sanitizer"] = True
         raw_type = asan_match.group(1).strip()
         info["crash_type"] = raw_type
         info["fault_address"] = asan_match.group(2).strip()
+    elif msan_match:
+        info["is_sanitizer"] = True
+        info["crash_type"] = "msan-" + msan_match.group(1).strip()
+        info["primitive_class"] = "INFO_LEAK"
+        info["description"] = f"MemorySanitizer: {msan_match.group(1).strip()}"
+        info["exploitability"] = "HIGH (Uninitialized Memory Use / Oracle)"
+    elif tsan_match:
+        info["is_sanitizer"] = True
+        info["crash_type"] = tsan_match.group(1).strip().lower().replace(" ", "-")
+        info["primitive_class"] = "CONCURRENCY"
+        info["description"] = f"ThreadSanitizer: {tsan_match.group(1).strip()}"
+        info["exploitability"] = "HIGH (Data Race / Concurrency)"
     elif ubsan_match:
         info["is_sanitizer"] = True
         info["crash_type"] = "undefined-behavior"
         info["description"] = ubsan_match.group(1).strip()
+        info["primitive_class"] = "INTEGER_CORRUPTION"
+        info["exploitability"] = "HIGH (Undefined Behavior / Signed Overflow)"
+    elif jazzer_match:
+        info["is_sanitizer"] = True
+        info["crash_type"] = jazzer_match.group(1).strip()
+        info["description"] = jazzer_match.group(2).strip()
+        info["primitive_class"] = "CODE_EXECUTION"
+        info["exploitability"] = "CRITICAL (JVM Security Sanitizer Hit)"
     elif segv_match:
         info["is_sanitizer"] = True
-        info["crash_type"] = "SEGV"
-    elif "AddressSanitizer" in trace_text or "Sanitizer" in trace_text:
+        info["crash_type"] = (segv_match.group(1) or "SEGV").strip()
+    elif "AddressSanitizer" in trace_text or "MemorySanitizer" in trace_text or "ThreadSanitizer" in trace_text or "Sanitizer" in trace_text:
         info["is_sanitizer"] = True
         info["crash_type"] = "sanitizer-generic"
 

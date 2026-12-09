@@ -1,0 +1,23 @@
+metadata:
+    language: v2-beta
+    name: "GraphQL Introspection & Field Suggestion Exposure"
+    description: "Detects enabled GraphQL __schema introspection or schema leakage via validation suggestions"
+    author: "ARTEX"
+    tags: "graphql,api,introspection"
+
+given request then
+    if {request.url.path} matches "(?i)(graphql|gql|api/query)" then
+        send request called gql_probe:
+            method: "POST"
+            replacing headers:
+                "Content-Type": "application/json"
+            replacing body: `{"query":"query{__schema{types{name}}}"}`
+
+        if {gql_probe.response.status_code} is 200 and {gql_probe.response.body} matches "\"__schema\"|\"queryType\"" then
+            report issue and continue:
+                severity: low
+                confidence: certain
+                detail: "GraphQL schema introspection is enabled on this endpoint."
+                remediation: "Disable introspection queries in production if schema exposure increases sensitive attack surface, and enforce field-level authorization."
+        end if
+    end if

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/honeyguard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
@@ -25,7 +26,9 @@ const judgeWorkerLane = "judge"
 // chatGuard returns a guard wired with the manager's interceptor, used for chat
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 func (s *Server) chatGuard() *guard.Guard {
-	return guard.NewWithDefaultScope(s.m.interceptor)
+	g := guard.NewWithDefaultScope(s.m.interceptor)
+	g.SetHoneypotPolicy(honeyguard.PolicyFromEnv())
+	return g
 }
 
 // wireInterceptReviewer installs the LLM fallback judge into the interceptor. The
@@ -55,10 +58,40 @@ func (s *Server) wireInterceptReviewer() {
 		}
 		v := intercept.ParseVerdict(text)
 		if v.Action == "" {
-			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("模型裁决格式无效，必须包含裁决、实际操作、成功后的后果和命中规则")
+			if retryText, retryErr := reviewCompletionEscalate(ctx, prov, prompt, input, text); retryErr == nil {
+				text = retryText
+				v = intercept.ParseVerdict(text)
+			}
+		}
+		if v.Action == "" {
+			return intercept.Decision{ProfileID: profileID}, fmt.Errorf("模型裁决格式无效（需要 decision + 三段 comment）：原始回复 %.400q", text)
 		}
 		return intercept.Decision{Action: v.Action, Message: v.Reason, ProfileID: profileID}, nil
 	})
+}
+
+const judgeMaxTokens = 32768
+
+var judgeRetryBudgets = []int{65536, 131072}
+
+func reviewCompletionEscalate(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput, first string) (string, error) {
+	user, err := json.Marshal(input)
+	if err != nil {
+		return "", err
+	}
+	for _, b := range judgeRetryBudgets {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		text, err := oneCompletion(ctx, prov, prompt, string(user), b)
+		if err != nil {
+			return "", err
+		}
+		if intercept.ParseVerdict(text).Action != "" {
+			return text, nil
+		}
+	}
+	return first, nil
 }
 
 func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput) (string, error) {
@@ -69,17 +102,31 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 	return streamCollectText(ctx, prov, prompt, string(user))
 }
 
-// streamCollectText runs a single non-streaming-style completion (thinking off,
-// low temperature, bounded output) and returns the concatenated text. The
-// budget includes the explanation and complete closing JSON delimiters.
 func streamCollectText(ctx context.Context, prov llm.Provider, system, user string) (string, error) {
+	var last string
+	for i, b := range append([]int{judgeMaxTokens}, judgeRetryBudgets...) {
+		if i > 0 && ctx.Err() != nil {
+			return last, ctx.Err()
+		}
+		text, err := oneCompletion(ctx, prov, system, user, b)
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimSpace(text) != "" {
+			return text, nil
+		}
+		last = text
+	}
+	return last, nil
+}
+
+func oneCompletion(ctx context.Context, prov llm.Provider, system, user string, maxTokens int) (string, error) {
 	temp := 0.0
 	req := llm.CompletionRequest{
 		System:      []string{system},
 		Messages:    []llm.Message{llm.UserText(user)},
-		MaxTokens:   1024,
+		MaxTokens:   maxTokens,
 		Temperature: &temp,
-		Thinking:    "disabled",
 	}
 	var sb strings.Builder
 	for ev, err := range prov.Stream(ctx, req) {
@@ -125,7 +172,12 @@ func (s *Server) interceptCreateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.CreateInterceptRule(req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	in, err := buildInterceptRuleInput(req)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	rule, err := pg.CreateInterceptRule(in)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -153,7 +205,12 @@ func (s *Server) interceptUpdateRule(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	rule, err := pg.UpdateInterceptRule(id, req.Name, req.MatchTarget, req.MatchType, req.Pattern, req.Action, req.Message, req.Priority, req.Enabled, req.TimeoutEnabled, req.TimeoutSeconds, req.TimeoutAction)
+	in, err := buildInterceptRuleInput(req)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	rule, err := pg.UpdateInterceptRule(id, in)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -465,17 +522,74 @@ func (s *Server) interceptJudgeUsage(w http.ResponseWriter, r *http.Request) {
 // --- helpers ---
 
 type interceptRuleReq struct {
-	Name           string `json:"name"`
-	Enabled        bool   `json:"enabled"`
-	Priority       int    `json:"priority"`
-	MatchTarget    string `json:"match_target"`
-	MatchType      string `json:"match_type"`
-	Pattern        string `json:"pattern"`
-	Action         string `json:"action"`
-	Message        string `json:"message"`
-	TimeoutEnabled bool   `json:"timeout_enabled"`
-	TimeoutSeconds int    `json:"timeout_seconds"`
-	TimeoutAction  string `json:"timeout_action"`
+	Name           string    `json:"name"`
+	Enabled        bool      `json:"enabled"`
+	Priority       int       `json:"priority"`
+	MatchTarget    string    `json:"match_target"`
+	MatchType      string    `json:"match_type"`
+	ToolScope      *[]string `json:"tool_scope"`
+	Pattern        string    `json:"pattern"`
+	Action         string    `json:"action"`
+	Message        string    `json:"message"`
+	TimeoutEnabled bool      `json:"timeout_enabled"`
+	TimeoutSeconds int       `json:"timeout_seconds"`
+	TimeoutAction  string    `json:"timeout_action"`
+}
+
+const (
+	maxInterceptToolScopeItems = 32
+	maxInterceptToolScopeLen   = 128
+)
+
+func normalizeInterceptToolScope(in []string) ([]string, error) {
+	if len(in) > maxInterceptToolScopeItems {
+		return nil, fmt.Errorf("tool_scope 最多 %d 项", maxInterceptToolScopeItems)
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool, len(in))
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return nil, fmt.Errorf("tool_scope 不能包含空项")
+		}
+		if len(s) > maxInterceptToolScopeLen {
+			return nil, fmt.Errorf("tool_scope 单项最长 %d 字符", maxInterceptToolScopeLen)
+		}
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func buildInterceptRuleInput(req interceptRuleReq) (db.InterceptRuleInput, error) {
+	in := db.InterceptRuleInput{
+		Name:           req.Name,
+		MatchTarget:    req.MatchTarget,
+		MatchType:      req.MatchType,
+		Pattern:        req.Pattern,
+		Action:         req.Action,
+		Message:        req.Message,
+		Priority:       req.Priority,
+		Enabled:        req.Enabled,
+		TimeoutEnabled: req.TimeoutEnabled,
+		TimeoutSeconds: req.TimeoutSeconds,
+		TimeoutAction:  req.TimeoutAction,
+	}
+	if req.ToolScope == nil {
+		return in, nil
+	}
+	scope, err := normalizeInterceptToolScope(*req.ToolScope)
+	if err != nil {
+		return in, err
+	}
+	if req.MatchTarget == "tool_name" && len(scope) > 0 {
+		return in, fmt.Errorf("match_target=tool_name 的规则按工具名匹配，不能再限定 tool_scope")
+	}
+	in.ToolScope, in.ToolScopeSet = scope, true
+	return in, nil
 }
 
 func validateInterceptRuleReq(req interceptRuleReq) error {
@@ -496,14 +610,24 @@ func validateInterceptRuleReq(req interceptRuleReq) error {
 		return fmt.Errorf("pattern 不能为空")
 	}
 	switch req.Action {
-	case "allow", "deny", "ask":
+	case "allow", "deny", "ask", "judge":
 	default:
-		return fmt.Errorf("action 必须是 allow、deny 或 ask")
+		return fmt.Errorf("action 必须是 allow、deny、ask 或 judge")
 	}
 	if req.MatchType == "regex" {
 		if _, err := regexp.Compile(req.Pattern); err != nil {
 			return fmt.Errorf("pattern 不是有效正则：%w", err)
 		}
+	}
+	if req.TimeoutAction != "" {
+		switch req.TimeoutAction {
+		case "allow", "deny":
+		default:
+			return fmt.Errorf("timeout_action 必须是 allow 或 deny")
+		}
+	}
+	if req.TimeoutEnabled && req.TimeoutSeconds <= 0 {
+		return fmt.Errorf("启用超时时 timeout_seconds 必须为正数")
 	}
 	return nil
 }

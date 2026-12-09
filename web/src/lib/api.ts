@@ -5,12 +5,17 @@
 
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle } from "@/lib/mock/handler";
 import type {
   ActiveFindingRetest,
+  RetestCandidate,
+  DataPreviewPayload,
+  RetestState,
   Activity,
   Agent,
   AgentDetail,
+  AgentLLMRoute,
+  AgentEffortOverrides,
+  AgentPromptChain,
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
@@ -26,9 +31,11 @@ import type {
   CompanyScopeRule,
   Conversation,
   ConvTokenSummary,
+  PlanReviewState,
+  WebShellRow,
+  WebShellStats,
   CoverageAssetRefs,
   CoverageGraphData,
-  CRSBountyPolicy,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -45,8 +52,15 @@ import type {
   FindingStats,
   FindingStatus,
   FindingsPage,
+  FindingRegressionCheck,
+  FindingRegressionResponse,
   FindingTraffic,
   FindingTrafficDetail,
+  HostenvStatus,
+  HostInstallSources,
+  InstallBatchResult,
+  InstallJob,
+  ProxyCheckResult,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -55,8 +69,14 @@ import type {
   InterceptRule,
   JudgeConfig,
   JudgeUsage,
+  KnowledgeEntry,
+  KnowledgeEntryInput,
+  KnowledgeFacets,
+  KnowledgeRetrievalStats,
   LLMPoolStatus,
   LLMProfile,
+  LLMQuotasResponse,
+  LLMQuotaView,
   LLMRecordDetail,
   LLMRecordItem,
   LLMRetryOverride,
@@ -70,16 +90,33 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
+  PromptVar,
   PlaywrightSavedState,
   PlaywrightSession,
   PlaywrightSessionsResp,
   PlaywrightSnapshot,
-  PromptVar,
   PromptVersion,
   SandboxStatusResponse,
   SandboxVerifyReport,
+  CRSBurpStatus,
+  CRSBountyPolicy,
+  TaskCRSOverview,
+  ResourceManual,
+  ResourceStatus,
   SessionTokenUsage,
   Settings,
+  LLMPreset,
+  LLMModelMeta,
+  LLMCheckResult,
+  LLMURLHint,
+  LLMProbeResult,
+  AuthCheckResult,
+  TaskCredential,
+  TaskCredentialCheck,
+  TaskCredentialInput,
+  TaskAuthConfigInput,
+  TaskArtifact,
+  TaskCostEstimate,
   Severity,
   SkillCall,
   SkillItem,
@@ -91,11 +128,13 @@ import type {
   TaskArchivePage,
   TaskAssetMutation,
   TaskAssetScopeMutation,
-  TaskCRSOverview,
   TaskCategory,
   TaskConstraint,
+  TaskEgressResponse,
+  ProgramProfile,
   TaskGoal,
   TaskLLMResolutions,
+  TaskProgramProfileResponse,
   TaskNode,
   TaskScopeRow,
   TaskTemplate,
@@ -108,33 +147,66 @@ import type {
   TrafficEvidenceRole,
   TrafficHost,
   TrafficResp,
+  TrafficRetentionResult,
+  TrafficRetentionStatus,
+  CleanupJob,
+  ProxyPoolState,
+  LocalProxyCandidate,
+  MihomoStatus,
+  ProxyPoolSubscription,
+  SSHProvider,
+  C2Config,
+  C2ConfigPatch,
+  ConnectBack,
+  ListenerSession,
+  ListenerStartResp,
+  ListenerView,
+  C2NativeEvent,
+  C2NativeListener,
+  C2NativeSession,
+  C2NativeTask,
+  PayloadBuildResult,
+  PayloadBuildRow,
+  PayloadTemplate,
+  HostFixState,
   UpdateCheck,
+  UpdateProxyTestResult,
+  TLSACMEConfig,
+  TLSCertInfo,
+  TLSSettings,
+  TLSStatusResp,
   UsageStats,
+  VulnIntelConfigPatch,
+  VulnIntelStatus,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
 
-function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("artex_token");
-}
-
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
-  const token = getToken();
+  // Mock handler 按需加载:handler 静态引着 242KB 的 demo 数据集(data.ts),无条件
+  // import 会把它拖进首屏主包——生产构建(NEXT_PUBLIC_MOCK 未设)白白付出体积。
+  // 动态 import 让 MOCK=false 的构建走不到这条分支(DefinePlugin 折叠后整块不可达)。
+  if (MOCK) {
+    const { mockHandle } = await import("@/lib/mock/handler");
+    return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  }
   const r = await fetch(`/api${path}`, {
     ...init,
     credentials: "include",
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers as Record<string, string> | undefined),
     },
   });
   if (r.status === 401) {
     if (typeof window !== "undefined") {
-      localStorage.removeItem("artex_token");
-      document.cookie = "artex_token=; path=/; max-age=0";
+      try {
+        localStorage.removeItem("artex_token");
+        sessionStorage.removeItem("artex_user_meta");
+        document.cookie = "artex_token=; path=/; max-age=0";
+      } catch {
+        // Ignore storage restrictions.
+      }
       window.location.href = "/login";
     }
     throw new Error("未授权");
@@ -150,7 +222,10 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep the status-based fallback for empty or non-JSON error responses.
     }
-    throw new Error(message);
+    // 带上网关状态码：调用方要能区分「资源不存在(404)」与「服务端临时故障(5xx)」——
+    // 前者的正确反应是**停止**对它的轮询，后者的正确反应是继续重试。原来只有
+    // 一句 message，两者无法区分，页面只能对 404 也一直轮询下去。
+    throw Object.assign(new Error(message), { status: r.status });
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -171,7 +246,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
 // to the Go backend on :8787, whose CORS is open.
 //
 // Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
-// Token is appended as ?token= because SSE can't carry cookies cross-origin.
+// Session cookie authenticates same-origin EventSource streams; openAuthenticatedSSE mints a short-lived ticket when cross-origin in dev.
 // mockReport returns a canned Markdown report for the demo.
 function mockReport(_task?: string): string {
   return `# ARTEX 渗透测试报告 — Acme Corp
@@ -199,10 +274,52 @@ export function sseUrl(path: string): string {
   const base =
     process.env.NEXT_PUBLIC_SSE_BASE ??
     (process.env.NODE_ENV !== "production" && typeof window !== "undefined"
-      ? `${window.location.protocol}//${window.location.hostname}:8787`
+      ? `${window.location.protocol}//${
+          window.location.hostname === "localhost" ? "127.0.0.1" : window.location.hostname
+        }:8787`
       : "");
-  // Session cookie (HttpOnly artex_session) authenticates EventSource streams without leaking JWTs in URLs.
   return `${base}${path}`;
+}
+
+export function openAuthenticatedSSE(
+  path: string,
+  configure: (es: EventSource) => void,
+  onAuthError?: () => void,
+): () => void {
+  let closed = false;
+  let activeEs: EventSource | null = null;
+  const target = sseUrl(path);
+  const crossOrigin =
+    typeof window !== "undefined" &&
+    (target.startsWith("http://") || target.startsWith("https://")) &&
+    !target.startsWith(`${window.location.origin}/`);
+
+  const start = async () => {
+    let urlWithAuth = target;
+    if (crossOrigin && !MOCK) {
+      try {
+        const res = await post<{ ticket?: string }>("/auth/sse-ticket");
+        if (closed) return;
+        if (res?.ticket) {
+          const sep = urlWithAuth.includes("?") ? "&" : "?";
+          urlWithAuth = `${urlWithAuth}${sep}ticket=${encodeURIComponent(res.ticket)}`;
+        }
+      } catch {
+        onAuthError?.();
+      }
+    }
+    if (closed) return;
+    const es = new EventSource(urlWithAuth, { withCredentials: true });
+    activeEs = es;
+    configure(es);
+  };
+  void start();
+
+  return () => {
+    closed = true;
+    activeEs?.close();
+    activeEs = null;
+  };
 }
 
 const get = <T>(p: string) => http<T>(p);
@@ -240,9 +357,30 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   return query.toString();
 }
 
+// triggerBlobDownload 是移动端兼容的 blob 下载触发器（v0.4.33）：
+// · <a> 必须挂进 DOM 再 click——部分移动浏览器（Firefox/旧 WebView）对游离节点不触发下载；
+// · revokeObjectURL 延迟 30s——立即 revoke 会让 Safari 在真正写盘前拿到空 URL，
+//   表现为"点了没反应/下载失败"；
+// · download 属性在 iOS 13+ 生效；失败时抛错由调用方 toast 提示。
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.rel = "noopener";
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  window.setTimeout(() => {
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }, 30_000);
+}
+
 export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
-  health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
+  health: () => get<{ ok: boolean; service: string; version?: string; web_build?: string }>("/health"),
+  version: () => get<{ service: string; version: string; web_build?: string }>("/version"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean; setup_token_required?: boolean }>("/auth/status"),
@@ -252,10 +390,16 @@ export const api = {
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
 
+  // ---- 会话吊销（审计 B1）----
+  revokeAllSessions: () => post<{ ok: boolean; revoked_before: number }>("/sessions/revoke-all", { confirm: true }),
+  revokeCurrentSession: () => post<{ ok: boolean }>("/sessions/revoke-current", {}),
+
   // ---- tasks ----
   tasks: () =>
     get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
+  // 任务出口回执（issue #39）：构建时只读快照，非实时值。
+  taskEgress: (id: string) => get<TaskEgressResponse>(`/tasks/${encodeURIComponent(id)}/egress`),
   createTask: (input: {
     name?: string;
     categoryId?: number;
@@ -269,6 +413,7 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
+    authConfig?: TaskAuthConfigInput;
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -283,7 +428,79 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = 后端归一到默认 600(10min)
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
+      // 任务级登录凭据（v0.4.8）：密码/TOTP 只进 DB，API 永不回传。
+      auth_config: input.authConfig?.enabled ? input.authConfig : undefined,
     }),
+  // 批量建任务（S2）：每行一个目标（描述 | 目标），逐条创建；单条失败不影响其他条目。
+  createTasksBatch: (payload: {
+    items: { description: string; goal?: string; name?: string }[];
+    shared_goal?: string;
+    llm_profile_id?: number;
+    autopilot?: boolean;
+    timeout_seconds?: number;
+  }) =>
+    post<{ items: { index: number; id?: string; error?: string }[]; created: number; total: number }>(
+      "/tasks/batch",
+      payload,
+    ),
+  // 侧栏态势（S2）：低频轮询计数。
+  sidebarStatus: () => get<{ tasks_running: number; c2_online: number; proxy_usable: number }>("/sidebar-status"),
+  // 规划纠偏（S2）：任务绑定会话（幂等复用同一条线程）+ 当前计划快照。
+  getTaskPlanReview: (taskId: string) => get<PlanReviewState>(`/tasks/${encodeURIComponent(taskId)}/plan-review`),
+  startTaskPlanReview: (taskId: string) => post<PlanReviewState>(`/tasks/${encodeURIComponent(taskId)}/plan-review`, {}),
+
+  // ---- WebShell 台账（S2，管理员手工）----
+  webshells: (p?: { q?: string; status?: "alive" | "dead" | "unchecked"; task_id?: number }) => {
+    const q = new URLSearchParams();
+    if (p?.q) q.set("q", p.q);
+    if (p?.status) q.set("status", p.status);
+    if (p?.task_id) q.set("task_id", String(p.task_id));
+    const s = q.toString();
+    return get<{ webshells: WebShellRow[]; stats?: WebShellStats }>(`/webshells${s ? `?${s}` : ""}`);
+  },
+  createWebshell: (payload: {
+    task_id: number;
+    asset_id?: number;
+    name: string;
+    url: string;
+    method?: string;
+    body_template: string;
+    encoding?: "raw" | "base64";
+    kind?: string;
+    host?: string;
+    os?: string;
+    privilege?: string;
+    path?: string;
+    note?: string;
+    finding_id?: number;
+    authorized: boolean;
+  }) => post<{ id: number }>(`/webshells`, payload),
+  deleteWebshell: (id: number) => del<{ ok: boolean }>(`/webshells/${id}`),
+  execWebshell: (id: number, command: string) =>
+    post<{ status: number; body: string; note?: string }>(`/webshells/${id}/exec`, { command }),
+  updateWebshell: (id: number, payload: {
+    name?: string;
+    url?: string;
+    method?: string;
+    body_template?: string;
+    encoding?: "raw" | "base64";
+    kind?: string;
+    host?: string;
+    os?: string;
+    privilege?: string;
+    path?: string;
+    note?: string;
+  }) => put<{ ok: boolean }>(`/webshells/${id}`, payload),
+  probeWebshell: (id: number) =>
+    post<{ id: number; alive: boolean; status: number; error?: string; checked_at?: string }>(`/webshells/${id}/probe`, {}),
+  probeAllWebshells: () =>
+    post<{ items: { id: number; alive: boolean; status?: number; error?: string }[] }>(`/webshells/probe-all`, {}),
+  registerWebshellAsset: (id: number, asset_id: number) =>
+    post<{ ok: boolean; asset_id: number }>(`/webshells/${id}/register-asset`, { asset_id }),
+  webshellAudit: (id: number) =>
+    get<{ audit: { id: number; command: string; status: number; at: string; actor: string }[] }>(
+      `/webshells/${id}/audit`,
+    ),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
   updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
@@ -323,6 +540,14 @@ export const api = {
   deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
     post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+  // 超时任务重启（issue #110）：仅 timeout 状态可重启，重置为 running 续跑（图谱/发现保留）。
+  restartTask: (id: string) =>
+    post<{ id: string; status: string; queued: boolean; reset_intents: number; timeout_seconds: number }>(
+      `/tasks/${encodeURIComponent(id)}/restart`,
+      {},
+    ),
+  setTaskAutopilot: (id: string, enabled: boolean, resume: boolean) =>
+    post<{ ok: boolean; autopilot: boolean; resumed: boolean; status: string }>(`/tasks/${id}/autopilot`, { enabled, resume }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
@@ -367,6 +592,11 @@ export const api = {
       request_id: string;
     }>(`/tasks/${taskId}/intents/${intentId}/messages`, { message, request_id: requestId }),
   taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
+  taskProgramProfile: (id: string) =>
+    get<TaskProgramProfileResponse>(`/tasks/${encodeURIComponent(id)}/program-profile`),
+  saveTaskProgramProfile: (id: string, profile: ProgramProfile) =>
+    put<TaskProgramProfileResponse>(`/tasks/${encodeURIComponent(id)}/program-profile`, profile),
+
   // 重跑一条没跑成功的意图(blocked/exhausted/stopped)：置回 open，worker 会重新认领、从头再跑。
   rerunIntent: (taskId: string, intentId: string) =>
     post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
@@ -451,10 +681,9 @@ export const api = {
     if (MOCK) return { uploaded: files.length };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
-    const r = await fetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
+      const r = await fetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
       method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      credentials: "include",
       body: fd,
     });
     if (!r.ok) throw new Error(`上传失败: ${r.status}`);
@@ -465,9 +694,8 @@ export const api = {
     if (MOCK) {
       blob = new Blob([`（demo）${path} 的下载内容示例。`], { type: "text/plain" });
     } else {
-      const token = getToken();
-      const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+          const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
+        credentials: "include",
       });
       if (!r.ok) throw new Error(`下载失败: ${r.status}`);
       blob = await r.blob();
@@ -568,7 +796,7 @@ export const api = {
   // exportFindings 触发发现页导出并下载文件。scope=selected 时传 ids(finding_id 列表);
   // scope=filtered 时传当前筛选(沿用 FindingQuery 的筛选字段);scope=all 忽略筛选。
   exportFindings: async (opts: {
-    format: "md-single" | "md-zip" | "csv" | "json";
+    format: "md-single" | "md-zip" | "docx-zip" | "csv" | "json";
     scope: "filtered" | "all" | "selected";
     filters?: Omit<FindingQuery, "page" | "pageSize">;
     ids?: string[];
@@ -579,9 +807,8 @@ export const api = {
     } else if (opts.scope === "filtered" && opts.filters) {
       for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
     }
-    const token = getToken();
-    const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
+      credentials: "include" ,
     });
     if (!r.ok) throw new Error(`export: ${r.status}`);
     const blob = await r.blob();
@@ -602,6 +829,10 @@ export const api = {
     get<Finding>(
       `/exploration/findings/${id}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
     ),
+  findingRegression: (id: string) =>
+    get<FindingRegressionResponse>(`/findings/${encodeURIComponent(id)}/regression`),
+  checkFindingRegression: (id: string, allowWrite = false) =>
+    post<FindingRegressionCheck>(`/findings/${encodeURIComponent(id)}/regression/check`, { allow_write: allowWrite }),
   findingTraffic: (id: string, contextTask?: string) =>
     get<FindingTraffic>(
       `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
@@ -652,10 +883,9 @@ export const api = {
     side: "request" | "response",
     contextTask?: string,
   ) => {
-    const token = getToken();
-    const response = await fetch(
+      const response = await fetch(
       `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+      { credentials: "include" },
     );
     if (!response.ok) {
       const error = await response.json().catch(() => ({ error: "下载失败" }));
@@ -690,6 +920,14 @@ export const api = {
     post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(id)}/retests`, {
       notes,
     }),
+  // 批量复测（v0.4.27）：候选=本任务 pending 且无进行中复测的漏洞（默认 critical/high）；
+  // retest_states=全部漏洞的最新复测状态（前端标已复测/未复测）。
+  retestCandidates: (taskId: string, severities?: string[]) =>
+    get<{ candidates: RetestCandidate[]; retest_states: RetestState[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/retest-candidates${
+        severities?.length ? `?severities=${severities.join(",")}` : ""
+      }`,
+    ).then((r) => ({ candidates: arr(r.candidates), states: arr(r.retest_states) })),
   deepenFinding: (id: string, description: string) =>
     post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
@@ -701,6 +939,50 @@ export const api = {
       sessions: arr(r.sessions),
       total: r.total,
     })),
+  // 任务成本估算（内置参考价；响应带 pricing_note 与未定价模型）。
+  taskCost: (task: string) => get<TaskCostEstimate>(`/tokens/cost${tq(task)}`),
+  // 登录凭据自检：用任务配置的真实登录请求验证凭据是否可用。
+  taskAuthCheck: (taskId: string) => post<AuthCheckResult>(`/tasks/${taskId}/auth-check`, {}),
+  // 任务级多角色凭据池（#24）：列表/创建/编辑/删除/逐条自检。
+  taskCredentials: (taskId: string) =>
+    get<{ credentials: TaskCredential[] | null }>(`/tasks/${taskId}/credentials`).then((r) => ({
+      credentials: arr(r.credentials),
+    })),
+  createTaskCredential: (taskId: string, input: TaskCredentialInput) =>
+    post<TaskCredential>(`/tasks/${taskId}/credentials`, input),
+  updateTaskCredential: (taskId: string, credentialId: number, input: TaskCredentialInput) =>
+    put<TaskCredential>(`/tasks/${taskId}/credentials/${credentialId}`, input),
+  deleteTaskCredential: (taskId: string, credentialId: number) =>
+    del<{ ok: boolean }>(`/tasks/${taskId}/credentials/${credentialId}`),
+  checkTaskCredential: (taskId: string, credentialId: number) =>
+    post<TaskCredentialCheck>(`/tasks/${taskId}/credentials/${credentialId}/check`, {}),
+  // 任务证据附件：列表 / 下载地址（图片直链同源带 cookie，可直接当 img src）。
+  taskArtifacts: (taskId: string) =>
+    get<{ artifacts: TaskArtifact[] }>(`/tasks/${taskId}/artifacts`).then((r) => arr(r.artifacts)),
+  artifactUrl: (taskId: string, artifactId: number) => `/api/tasks/${taskId}/artifacts/${artifactId}`,
+  artifactsExportUrl: (taskId: string) => `/api/tasks/${taskId}/artifacts/export`,
+  scanTaskArtifacts: (taskId: string) =>
+    post<{ added: number; skipped: number; truncated: number }>(`/tasks/${taskId}/artifacts/scan`, {}),
+  // 修改附件归属（v0.4.20）：finding_id=0 表示任务级。
+  updateTaskArtifact: (taskId: string, artifactId: number, findingId: number) =>
+    patch<{ artifact: TaskArtifact }>(`/tasks/${taskId}/artifacts/${artifactId}`, { finding_id: findingId }),
+
+  deleteTaskArtifact: (taskId: string, artifactId: number) =>
+    del<{ ok: boolean; freed_bytes: number }>(`/tasks/${taskId}/artifacts/${artifactId}`),
+  // 文档预览（v0.4.21）：第 N 页 JPEG / 手动重新生成。
+  // 智能关联（v0.4.42）：把任务级数据/日志证据按主机交叉自动归属到唯一命中的漏洞。
+  artifactsAutoBind: (taskId: string) =>
+    post<{ bound: number; skipped: number; details: string[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/artifacts/auto-bind`,
+      {},
+    ),
+  // 数据文件在线预览（v0.4.41）：JSON/JSONL/CSV/TSV 解析成表格行，文本返回前 200 行。
+  artifactDataPreview: (taskId: string, artifactId: number) =>
+    get<DataPreviewPayload>(`/tasks/${encodeURIComponent(taskId)}/artifacts/${artifactId}/data-preview`),
+  artifactPreviewUrl: (taskId: string, artifactId: number, page: number) =>
+    `/api/tasks/${taskId}/artifacts/${artifactId}/preview/${page}`,
+  regenerateArtifactPreview: (taskId: string, artifactId: number) =>
+    post<{ state: string }>(`/tasks/${taskId}/artifacts/${artifactId}/preview`, {}),
   tokenDaily: (days = 30) => get<DailyTokenBucket[]>(`/tokens/daily?days=${days}`).then(arr),
   conversationTokens: () =>
     get<ConvTokenSummary[]>("/tokens/conversations")
@@ -818,10 +1100,52 @@ export const api = {
   // Purges every exchange and compacts the index; `reclaimed` is the bytes of
   // index handed back to the filesystem. Evidence bound to findings is kept.
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
+  // 未引用流量 TTL：GET 计算 dry-run；POST 显式 dry_run=false 才删除。
+  trafficRetention: () => get<TrafficRetentionStatus>(`/traffic/retention`),
+  trafficRetentionRun: (dryRun = true) =>
+    post<TrafficRetentionResult>(`/traffic/retention`, { dry_run: dryRun }),
+  // 删除后的异步清理队列：流量/LLM/文件在后台分批处理。
+  cleanupJobs: (activeOnly = false) =>
+    get<{ jobs: CleanupJob[] }>(`/cleanup/jobs${activeOnly ? "?active=1" : ""}`),
+  retryCleanupJob: (id: number) => post<{ ok: boolean }>(`/cleanup/jobs/${id}/retry`, {}),
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+
+  // ---- 资源自适应（容量探测 / 计划 / 手工覆盖） ----
+  resourceStatus: () => get<ResourceStatus>(`/resource`),
+  updateResource: (patch: {
+    auto_tune?: boolean;
+    mode?: "auto" | "manual";
+    threshold_high?: number;
+    threshold_critical?: number;
+    auto_pause_scans?: boolean;
+    manual?: ResourceManual;
+  }) => put<ResourceStatus>(`/resource`, patch),
+  retuneResource: () => post<ResourceStatus>(`/resource/retune`, {}),
+
+  // ---- 内置 HTTPS 与证书管理 ----
+  tlsStatus: () => get<TLSStatusResp>(`/tls/status`),
+  saveTLSSettings: (patch: Partial<TLSSettings>) =>
+    put<{ ok: boolean; needs_restart: boolean; settings: TLSSettings }>(`/tls/settings`, patch),
+  tlsImport: (certPEM: string, keyPEM: string) =>
+    post<{ ok: boolean; cert: TLSCertInfo; needs_restart: boolean }>(`/tls/import`, {
+      cert_pem: certPEM,
+      key_pem: keyPEM,
+    }),
+  tlsSelfSigned: (sans: string[]) =>
+    post<{ ok: boolean; cert: TLSCertInfo; needs_restart: boolean }>(`/tls/selfsigned`, { sans }),
+  tlsIssueACME: (cfg: TLSACMEConfig) => post<{ ok: boolean; running: boolean; needs_restart?: boolean }>(`/tls/acme`, cfg),
+  tlsCancelACME: () => post<{ ok: boolean }>(`/tls/acme/cancel`, {}),
+  tlsRestart: () => post<{ ok: boolean; restarting: boolean }>(`/tls/restart`, {}),
+  downloadTLSCA: async () => {
+      const r = await fetch(`/api/tls/ca.pem`, {
+      credentials: "include",
+    });
+    if (!r.ok) throw new Error(`下载 CA 失败: ${r.status}`);
+    triggerBlobDownload(await r.blob(), "artex-ca.pem");
+  },
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;
@@ -834,6 +1158,176 @@ export const api = {
   // 渠道是多实例资源（同一类型可配多个机器人、各有过滤规则），因此独立成组，
   // 不塞进扁平的 settings 键值里。
   notifyMeta: () => get<NotificationMeta>(`/notify/meta`),
+  proxyPoolGet: () => get<ProxyPoolState>(`/proxypool`),
+  proxyPoolPut: (payload: {
+    entries: { url: string; name: string; enabled: boolean; weight: number }[];
+    strategy: string;
+    enabled?: boolean;
+    strict?: boolean;
+    /** 显式确认清空非空池（后端防误清空闸门）。 */
+    confirm_clear?: boolean;
+  }) => put<ProxyPoolState>(`/proxypool`, payload),
+  // 批量导入：一行一个代理，自动识别 host:port / http(s):// / socks5:// / host:port:user:pass
+  proxyPoolBulk: (payload: {
+    text: string;
+    mode?: "append" | "replace";
+    strategy?: string;
+    weight?: number;
+    /** 默认 true：导入前逐条验活，连不通的不导入。 */
+    verify?: boolean;
+    verify_timeout_seconds?: number;
+    enabled?: boolean;
+  }) =>
+    post<{
+      ok: boolean;
+      added: number;
+      updated: number;
+      total: number;
+      invalid: { line: number; raw: string; reason: string }[];
+      rejected: { line: number; raw: string; reason: string }[];
+      /** 已存在但本次验活不通、被停用的条目数。 */
+      disabled?: number;
+      verified?: boolean;
+      verify_skipped?: string;
+    }>(`/proxypool/bulk`, payload),
+  // 连通性验证：urls 为空 = 全部已启用条目
+  // 订阅拉取（v0.7.3）：提取 http/https/socks5 节点；vmess 等只统计数量。
+  proxyPoolSubscriptionFetch: (url: string, includeYaml = true) =>
+    post<ProxyPoolSubscription>(`/proxypool/subscription/fetch`, {
+      url,
+      include_yaml: includeYaml,
+    }),
+  proxyPoolDetectLocal: (payload?: { ports?: number[]; target?: string; use?: boolean }) =>
+    post<{
+      ok: boolean;
+      target: string;
+      candidates: LocalProxyCandidate[];
+      added: number;
+    }>(`/proxypool/detect-local`, payload ?? {}),
+  proxyPoolMihomoStatus: () =>
+    get<{ ok: boolean; status: MihomoStatus; path: string }>(`/proxypool/mihomo`),
+  proxyPoolMihomoInstall: (payload?: {
+    proxy?: string;
+    url?: string;
+    sha256?: string;
+    path?: string;
+  }) =>
+    post<{
+      ok: boolean;
+      install: {
+        path: string;
+        version: string;
+        sha256: string;
+        source_url: string;
+        checksum_verified?: boolean;
+      };
+    }>(`/proxypool/mihomo/install`, {
+      proxy: payload?.proxy ?? "",
+      url: payload?.url ?? "",
+      sha256: payload?.sha256 ?? "",
+      path: payload?.path ?? "",
+    }),
+  proxyPoolMihomoStart: (payload: {
+    yaml?: string;
+    url?: string;
+    port?: number;
+    binary?: string;
+    outbound?: string;
+    /** group/node/load-balance/url-test/fallback（Clash 节点管理页） */
+    mode?: string;
+    /** 轮询/测速/故障转移使用的节点名 */
+    nodes?: string[];
+    use?: boolean;
+  }) =>
+    post<{
+      ok: boolean;
+      status: MihomoStatus;
+      proxy: string;
+      added: boolean;
+      note?: string;
+    }>(`/proxypool/mihomo/start`, payload),
+  proxyPoolMihomoStop: () =>
+    post<{ ok: boolean; removed: number }>(`/proxypool/mihomo/stop`, {}),
+  // 节点延迟测速：经 mihomo external-controller 的 /proxies/{name}/delay。
+  proxyPoolMihomoDelays: (payload: {
+    names?: string[];
+    target?: string;
+    timeout_seconds?: number;
+  }) =>
+    post<{
+      target: string;
+      results: { name: string; delay_ms: number; error?: string }[];
+    }>(`/proxypool/mihomo/delays`, payload),
+  proxyPoolCheck: (payload: { urls?: string[]; target?: string; timeout_seconds?: number; break_on_fail?: boolean }) =>
+    post<{
+      target: string;
+      results: { index: number; url: string; ok: boolean; latency_ms: number; exit_ip?: string; error?: string; checked_at: string }[];
+    }>(`/proxypool/check`, payload),
+  // ---- SSH 跳板（v0.7.1）----
+  sshProviders: () => get<{ providers: SSHProvider[] }>(`/egress/ssh`),
+  createSSHProvider: (payload: {
+    name?: string;
+    host: string;
+    port: number;
+    user: string;
+    auth_kind: "key" | "password";
+    secret: string;
+  }) => post<{ provider: SSHProvider }>(`/egress/ssh`, payload),
+  deleteSSHProvider: (id: number) => del<{ ok: boolean }>(`/egress/ssh/${id}`),
+  startSSHProvider: (id: number) => post<{ ok: boolean; socks_addr: string }>(`/egress/ssh/${id}/start`, {}),
+  stopSSHProvider: (id: number) => post<{ stopped: boolean }>(`/egress/ssh/${id}/stop`, {}),
+  useSSHProvider: (id: number) => post<{ ok: boolean; socks_addr: string }>(`/egress/ssh/${id}/use`, {}),
+  // 诊断包：下载 zip（设置 + 运行指标 + 任务/目标/意图 + 轨迹 + 日志聚合 +
+  // 流量/代理/LLM 统计 + 完整性自检）。detail=true 带更大窗口与 worker 轨迹摘要。
+  exportDiagnostics: async (opts?: { detail?: boolean }) => {
+    let blob: Blob;
+    if (MOCK) {
+      blob = new Blob(["（demo）诊断包内容"], { type: "application/zip" });
+    } else {
+          const qs = opts?.detail ? "?detail=1" : "";
+      const r = await fetch(`/api/diagnostics/export${qs}`, {
+        credentials: "include",
+      });
+      if (!r.ok) throw new Error(`诊断包导出失败: ${r.status}`);
+      blob = await r.blob();
+    }
+    triggerBlobDownload(blob, `artex-diagnostics-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "")}.zip`);
+  },
+  vulnintelStatus: () => get<VulnIntelStatus>(`/vulnintel/status`),
+  vulnintelSaveConfig: (payload: VulnIntelConfigPatch) => put<{ ok: boolean }>(`/vulnintel/config`, payload),
+  vulnintelSyncNow: () => post<{ accepted: boolean }>(`/vulnintel/sync`, {}),
+  // 中断当前同步轮（协作式取消：NVD/GHSA 请求与 nuclei git 子进程随 ctx 终止）。
+  vulnintelSyncCancel: () => post<{ cancelling: boolean }>(`/vulnintel/sync/cancel`, {}),
+  vulnintelProbe: (payload?: { proxy?: string }) =>
+    post<{
+      proxy: string;
+      effective: boolean;
+      results: { source: string; target: string; ok: boolean; status: number; latency_ms: number; error?: string; hint?: string }[];
+    }>(`/vulnintel/probe`, payload ?? {}),
+  // 宿主工具体检:本机 PATH 里的渗透工具可用性(二进制部署形态的家底)
+  toolsInventory: () =>
+    get<{
+      tools: { name: string; bin: string; available: boolean; purpose: string; install?: string }[];
+      summary: { available: string[]; missing: { name: string; install: string }[]; hint: string };
+      deploy_mode: "docker" | "host";
+    }>(`/tools/inventory`),
+  // 宿主环境:体检(含一键安装可用性)+ 一键安装(由特权助手 artex-hostd 执行)
+  hostenvStatus: () => get<HostenvStatus>(`/hostenv/status`),
+  hostenvSaveSources: (sources: HostInstallSources) => put<HostInstallSources>(`/hostenv/sources`, sources),
+  hostenvInstall: (id: string) => post<InstallJob>(`/hostenv/install`, { id }),
+  hostenvInstallBatch: (ids: string[]) => post<InstallBatchResult>(`/hostenv/install-batch`, { ids }),
+  hostenvJob: (jobId: string) => get<InstallJob>(`/hostenv/jobs/${jobId}`),
+  hostenvCancel: (jobId: string) => post<{ ok: boolean }>(`/hostenv/jobs/${jobId}/cancel`, {}),
+  // AI 环境修复（issue #104）：幂等打开全局 hostfix 会话；POST 会带回组装好的
+  // 首条消息（前端发到既有会话消息链路），GET 只查不建。
+  hostFixStart: () => post<HostFixState>(`/hostenv/fix`, {}),
+  hostFixState: () => get<HostFixState>(`/hostenv/fix`),
+  // 代理自测：proxy 传空串 + use_current=true 则测当前生效的代理
+  hostenvProxyCheck: (proxy?: string, useCurrent?: boolean) =>
+    post<ProxyCheckResult>(`/hostenv/proxy-check`, {
+      proxy: proxy ?? "",
+      use_current: useCurrent ?? false,
+    }),
   notifyChannels: () =>
     get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
   notifyCreateChannel: (payload: {
@@ -874,12 +1368,29 @@ export const api = {
   notifyRetryDelivery: (id: number) => post<{ ok: boolean }>(`/notify/deliveries/${id}/retry`),
   report: async (task?: string) => {
     if (MOCK) return mockReport(task);
-    const token = getToken();
-    const r = await fetch(`/api/report${tq(task)}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      const r = await fetch(`/api/report${tq(task)}`, {
+      credentials: "include" ,
     });
     if (!r.ok) throw new Error(`report: ${r.status}`);
     return r.text();
+  },
+  // 任务总报告 Word 导出(浏览器侧触发下载;需带 JWT)
+  downloadTaskDocx: async (task: string) => {
+      const r = await fetch(`/api/report/export${tq(task)}`, {
+      credentials: "include" ,
+    });
+    if (!r.ok) throw new Error(`docx: ${r.status}`);
+    const blob = await r.blob();
+    triggerBlobDownload(blob, `artex-report-${task || "active"}-${new Date().toISOString().slice(0, 10)}.docx`);
+  },
+  // 单漏洞 Word 导出
+  downloadFindingDocx: async (id: number | string) => {
+      const r = await fetch(`/api/findings/${id}/export`, {
+      credentials: "include" ,
+    });
+    if (!r.ok) throw new Error(`docx: ${r.status}`);
+    const blob = await r.blob();
+    triggerBlobDownload(blob, `artex-finding-${id}-${new Date().toISOString().slice(0, 10)}.docx`);
   },
   chatMentions: (kind: string, query: string, signal?: AbortSignal, cursor = "") =>
     http<{ items: ChatMention[]; next_cursor?: string }>(
@@ -902,10 +1413,9 @@ export const api = {
       };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
-    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
+      const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
       method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+      credentials: "include",
       body: fd,
     });
     if (!r.ok) throw new Error(`上传失败: ${r.status} ${await r.text()}`);
@@ -950,6 +1460,7 @@ export const api = {
     profile_id?: number,
     streaming = true, // 用该配置真实的收发模式来测，别让"流式能通、非流式不通"漏到会话里
     session_header_key = "", // 非空=测试请求也带该自定义会话头（值为一次性 session id）
+    user_agent = "", // 非空=测试请求也发这个 User-Agent（与真实运行保持一致）
   ) =>
     // reply = 模型实际回复(已截断);一个字都不回的配置后端直接判失败
     post<{ ok: boolean; error?: string; latency_ms?: number; model?: string; reply?: string }>("/llm/test", {
@@ -963,8 +1474,15 @@ export const api = {
       profile_id,
       streaming,
       session_header_key,
+      user_agent,
     }),
-  llmProfiles: () => get<{ profiles: LLMProfile[] }>("/llm/profiles").then((r) => arr(r.profiles)),
+  // 上限值由后端下发（prompt_max_runes），前端不写死数字；列表与装配链同源。
+  llmProfilesMeta: () =>
+    get<{ profiles: LLMProfile[]; prompt_max_runes?: number }>("/llm/profiles").then((r) => ({
+      profiles: arr(r.profiles),
+      promptMaxRunes: r.prompt_max_runes ?? 0,
+    })),
+  llmProfiles: () => api.llmProfilesMeta().then((r) => r.profiles),
   saveLLMProfile: (p: {
     id?: number; // omit/0 = create; set = update that profile
     name: string;
@@ -984,24 +1502,103 @@ export const api = {
     max_tokens?: number; // 单次回复输出上限；0=不发送，由服务端默认值决定
     max_tokens_field?: string; // ""=max_tokens(默认) | "max_completion_tokens"（仅 openai 格式）
     session_header_key?: string; // 非空=每次请求带该 HTTP 头，头值=当前会话 session id；""=不发送
-    retry?: LLMRetryOverride; // 本配置的重试覆盖；各项留 0 = 跟随全局重试策略
-  }) => post<{ id: number }>("/llm/profiles", p),
+    user_agent?: string; // LLM 请求的 User-Agent；""=保持 SDK/Go 默认
+    retry?: LLMRetryOverride;
+    preset_id?: string; // 本配置的重试覆盖；各项留 0 = 跟随全局重试策略
+    // 独立提示词（纯文本）。缺省 = 保留原值；"" = 清空。
+    prompt?: string;
+    prompt_mode?: string;
+    prompt_apply_inherited?: boolean;
+    // 视觉三态：""=自动/on=支持/off=不支持
+    vision_mode?: "" | "on" | "off";
+  }) => post<{ id: number; base_url?: string; normalized?: boolean; note?: string }>("/llm/profiles", p),
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
   activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
+  // 「测试视觉」：发一张 64×64 纯红 PNG 问颜色，确认模型/网关真的能读图。
+  // 只读配置（除缓存探测结论外不改设置）；成功/失败都会写回探测缓存。
+  llmVisionProbe: (profile_id: number) =>
+    post<{ ok: boolean; reply?: string; latency_ms?: number; error?: string; hint?: string }>(
+      "/llm/vision-probe",
+      { profile_id },
+    ),
   // 轮询链的实际顺序 + 各配置的熔断状态。
   llmPool: () => get<LLMPoolStatus>("/llm/pool"),
+  // 额度卡片（v0.11 移植）：一次取全部配置的模板识别、缓存结果与本地 5h/7d 用量。
+  llmQuotas: () => get<LLMQuotasResponse>("/llm/quotas"),
+  saveLLMQuota: (
+    profileId: number,
+    p: {
+      template?: string;
+      enabled?: boolean;
+      interval_minutes?: number;
+      account_id?: string;
+      credential?: string;
+      clear_credential?: boolean;
+    },
+  ) => post<{ ok: boolean }>(`/llm/profiles/${profileId}/quota`, p),
+  refreshLLMQuota: (profileId: number) =>
+    post<{ ok: boolean; error?: string; quota: LLMQuotaView }>(`/llm/profiles/${profileId}/quota/refresh`, {}),
+  refreshAllLLMQuotas: () =>
+    post<{ ok: boolean; refreshed: number; failed: number; quotas: LLMQuotaView[] }>("/llm/quotas/refresh", {}),
   // 清除熔断，让下一次调用立刻重试该配置；不传 id = 全部清除。
   resetLLMPool: (id?: string) => post<LLMPoolStatus>("/llm/pool/reset", { id: id ? Number(id) : 0 }),
   // 全局重试策略（五层各自的次数+间隔）。全 0 = 全部走内置默认。
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
-  fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number) =>
+  fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number, user_agent = "") =>
     post<{ ok: boolean; error?: string; models?: string[] }>("/llm/models", {
       provider,
       base_url,
       api_key,
       proxy,
       profile_id,
+      user_agent,
+    }),
+
+  // 厂商知识层（v0.4.91）：预设清单 / 模型元数据推断 / 连通分诊 / 地址归一与探测
+  llmPresets: () => get<{ presets: LLMPreset[] }>("/llm/presets"),
+  llmModelMeta: (model: string, format = "") =>
+    get<LLMModelMeta>(
+      `/llm/model-meta?model=${encodeURIComponent(model)}${format ? `&format=${encodeURIComponent(format)}` : ""}`,
+    ),
+  // Base URL 失焦提示：纯本地归一 + 协议建议（不发网络请求）。
+  llmURLHint: (format: string, base_url: string, model = "") =>
+    post<LLMURLHint>("/llm/url-hint", { format, base_url, model }),
+  // 自动探测可用组合（当前协议×地址候选 + 备选协议，最多 4 组，总预算 25s）。
+  llmProbe: (
+    provider: string,
+    model: string,
+    base_url: string,
+    api_key: string,
+    proxy = "",
+    thinking_type = "",
+    reasoning_effort = "",
+    profile_id?: number,
+    streaming?: boolean,
+    session_header_key = "",
+    user_agent = "",
+  ) =>
+    post<LLMProbeResult>("/llm/probe", {
+      provider,
+      model,
+      base_url,
+      api_key,
+      proxy,
+      thinking_type,
+      reasoning_effort,
+      profile_id,
+      streaming,
+      session_header_key,
+      user_agent,
+    }),
+  llmCheck: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number, user_agent = "") =>
+    post<LLMCheckResult>("/llm/check", {
+      provider,
+      base_url,
+      api_key,
+      proxy,
+      profile_id,
+      user_agent,
     }),
 
   // ---- agents ----
@@ -1077,6 +1674,7 @@ export const api = {
       run_seconds?: number;
       web_search?: boolean;
       interactive_shell?: boolean;
+      local_exec?: boolean;
       trigger_run_mode?: "serial" | "parallel";
       trigger_merge_mode?: "by_task" | "all" | "none";
       trigger_max_parallel?: number;
@@ -1088,6 +1686,43 @@ export const api = {
     get<{ variables: PromptVar[] }>(`/agents/${key}/variables`).then((r) => arr(r.variables)),
   previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) =>
     post<{ rendered: string; error?: string }>(`/agents/${key}/prompt/preview`, { template, sample }),
+  // 只读装配链：不连接 MCP、不建 provider，运行时段只给注入点与门控。
+  agentPromptChain: (key: string, profileId?: string) =>
+    get<AgentPromptChain>(
+      `/agents/${key}/prompt/chain${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
+    ),
+  // (Agent, LLM 配置) 的 effort 覆盖：GET 同时返回每个配置的解析结果，避免 N+1。
+  agentEffortOverrides: (key: string) =>
+    get<AgentEffortOverrides>(`/agents/${key}/llm-effort-overrides`),
+  setAgentEffortOverride: (key: string, profileId: number, effort: string) =>
+    http<void>(`/agents/${key}/llm-effort-overrides/${profileId}`, {
+      method: "PUT",
+      body: JSON.stringify({ reasoning_effort: effort }),
+    }),
+  deleteAgentEffortOverride: (key: string, profileId: number) =>
+    http<void>(`/agents/${key}/llm-effort-overrides/${profileId}`, { method: "DELETE" }),
+  // (Agent × LLM 配置) 的独立提示词覆盖：无行 = 继承配置默认；prompt="" = 本 Agent
+  // 不注入；非空 = 覆盖默认。覆盖不受配置的 prompt_apply_inherited 限制。
+  agentPromptOverrides: (key: string) =>
+    get<{ agent_key: string; overrides: { profile_id: number; prompt: string; prompt_mode: string; updated_at?: string }[] }>(
+      `/agents/${key}/llm-prompt-overrides`,
+    ),
+  setAgentPromptOverride: (key: string, profileId: number, prompt: string, mode: string) =>
+    http<void>(`/agents/${key}/llm-prompt-overrides/${profileId}`, {
+      method: "PUT",
+      body: JSON.stringify({ prompt, prompt_mode: mode }),
+    }),
+  deleteAgentPromptOverride: (key: string, profileId: number) =>
+    http<void>(`/agents/${key}/llm-prompt-overrides/${profileId}`, { method: "DELETE" }),
+  // 只读路由投影：静态来源链/池 + 任务内运行期转跳历史。不构建 provider。
+  agentLLMRoute: (key: string, opts?: { taskId?: string; limit?: number; before?: number }) => {
+    const q = new URLSearchParams();
+    if (opts?.taskId) q.set("task_id", opts.taskId);
+    if (opts?.limit) q.set("limit", String(opts.limit));
+    if (opts?.before) q.set("before", String(opts.before));
+    const qs = q.toString();
+    return get<AgentLLMRoute>(`/agents/${key}/llm-route${qs ? `?${qs}` : ""}`);
+  },
   getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/agents/${key}/visibility`),
   setAgentVisibility: (key: string, mcp: number[], skill: string[]) =>
     put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
@@ -1162,11 +1797,10 @@ export const api = {
     if (MOCK) return { name: file.name.replace(/\.zip$/i, ""), files: 1 };
     const fd = new FormData();
     fd.append("file", file);
-    const token = getToken();
-    const r = await fetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
+      const r = await fetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
       method: "POST",
       body: fd,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      credentials: "include" ,
     });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(body?.error || `上传失败(${r.status})`);
@@ -1251,21 +1885,19 @@ export const api = {
   // ---- intercept tool-config (全局工具拦截范围) ----
   interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
     if (MOCK) return { enabled_tools: ["bash"] };
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      const r = await fetch("/api/intercept/tool-config", {
+      credentials: "include" ,
     });
     if (!r.ok) throw new Error(await r.text());
     return r.json();
   },
   interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
     if (MOCK) return;
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
+      const r = await fetch("/api/intercept/tool-config", {
       method: "PUT",
+      credentials: "include",
       headers: {
         "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
       body: JSON.stringify({ enabled_tools: enabledTools }),
     });
@@ -1322,6 +1954,111 @@ export const api = {
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+  // 更新代理连通性：用给定（或当前生效）代理真实查一次 GitHub Release，20s 超时。
+  testUpdateProxy: (proxy: string) => post<UpdateProxyTestResult>(`/update/proxy-test`, { proxy }),
+
+  // ---- C2 出口 / 回连接收器（红队作战）----
+  // C2 出口配置：password 传 "" 清空、undefined 保持不变；回显已脱敏（只回 has_pass）。
+  c2Config: () => get<C2Config>(`/c2/config`),
+  saveC2Config: (patch: C2ConfigPatch) => put<C2Config>(`/c2/config`, patch),
+  // 监听器：list 自带各监听器的会话快照；start 返回解析后的回连地址 connect_back
+  // ——payload 里的 LHOST/LPORT 以它为准（direct/ssh 中继/manual 由平台判定）。
+  listeners: () => get<{ listeners: ListenerView[] }>(`/listeners`),
+  startListener: (name: string, port: number) =>
+    post<ListenerStartResp>(`/listeners`, { name, port }),
+  stopListener: (name: string) =>
+    post<{ stopped: string; sessions: ListenerSession[] }>(`/listeners/${encodeURIComponent(name)}/stop`),
+  listenerSessions: (name: string) =>
+    get<{ name: string; sessions: ListenerSession[] }>(`/listeners/${encodeURIComponent(name)}`),
+
+  // ---- 原生 C2（脚本植入体）----
+  // 植入体注册是 pending，必须经 sessions approve 放行；拒绝是终态。
+  c2NativeListeners: (task_id?: number) =>
+    get<{ listeners: C2NativeListener[] }>(`/c2n/listeners${task_id ? `?task_id=${task_id}` : ""}`).then((r) => ({ listeners: arr(r.listeners) })),
+  c2NativeCreateListener: (payload: {
+    task_id: number;
+    name?: string;
+    kind?: string;
+    bind_host?: string;
+    port: number;
+    base_url: string;
+  }) => post<{ listener: C2NativeListener }>("/c2n/listeners", payload),
+  c2NativeStart: (id: number) => post<{ ok: boolean }>(`/c2n/listeners/${id}/start`, {}),
+  c2NativeStop: (id: number) => post<{ ok: boolean }>(`/c2n/listeners/${id}/stop`, {}),
+  c2NativeDelete: (id: number) => del<{ ok: boolean }>(`/c2n/listeners/${id}`),
+  c2NativePayload: (id: number, payload: { os: string; format?: string; ttl_minutes?: number }) =>
+    post<{ payload_id: number; script: string; expires_at: string; note?: string }>(`/c2n/listeners/${id}/payload`, payload),
+  c2NativeSessions: (p?: { task_id?: number; listener_id?: number }) => {
+    const s = new URLSearchParams();
+    if (p?.task_id) s.set("task_id", String(p.task_id));
+    if (p?.listener_id) s.set("listener_id", String(p.listener_id));
+    const q = s.toString();
+    return get<{ sessions: C2NativeSession[] }>(`/c2n/sessions${q ? `?${q}` : ""}`).then((r) => ({ sessions: arr(r.sessions) }));
+  },
+  c2NativeApproveSession: (id: number, approve: boolean) =>
+    post<{ ok: boolean; status: string }>(`/c2n/sessions/${id}/approve`, { approve }),
+  c2NativeTasks: (sessionId: number) =>
+    get<{ tasks: C2NativeTask[] }>(`/c2n/sessions/${sessionId}/tasks`).then((r) => ({ tasks: arr(r.tasks) })),
+  c2NativeRun: (sessionId: number, command: string, require_approval = false) =>
+    post<{ task_id: number; approval_status: string }>(`/c2n/sessions/${sessionId}/tasks`, { command, require_approval }),
+  c2NativeApprove: (taskId: number, approve: boolean) =>
+    post<{ ok: boolean; approval_status?: string; status?: string }>(`/c2n/tasks/${taskId}/approve`, { approve }),
+  c2NativeCancel: (taskId: number) => post<{ ok: boolean }>(`/c2n/tasks/${taskId}/cancel`, {}),
+  c2NativeEvents: (listener_id?: number) =>
+    get<{ events: C2NativeEvent[] }>(`/c2n/events${listener_id ? `?listener_id=${listener_id}` : ""}`).then((r) => ({ events: arr(r.events) })),
+
+  // ---- Payload Lab ----
+  payloadTemplates: () => get<{ templates: PayloadTemplate[] }>("/payload-lab/templates").then((r) => ({ templates: arr(r.templates) })),
+  payloadBuild: (payload: { task_id?: number; template: string; params: Record<string, string>; encoders?: string[] }) =>
+    post<{ build: PayloadBuildRow; result: PayloadBuildResult }>("/payload-lab/build", payload),
+  payloadBuilds: (task_id?: number) =>
+    get<{ builds: PayloadBuildRow[] }>(`/payload-lab/builds${task_id ? `?task_id=${task_id}` : ""}`).then((r) => ({ builds: arr(r.builds) })),
+  payloadDownloadUrl: (id: number) => `/api/payload-lab/builds/${id}/download`,
+  payloadScan: (source: string) => post<{ findings: { level: string; rule: string; message: string; line?: number }[]; clean: boolean }>("/payload-lab/scan", { source }),
+
+  // ---- 知识库（KB v2）----
+  // 列表支持 q/status/layer/origin/tag/product/vuln_class/min_quality 过滤；
+  // 管理页只在需要时传参，避免 URL 里堆一长串空值。
+  knowledgeList: (params?: {
+    q?: string;
+    status?: string;
+    layer?: string;
+    origin?: string;
+    tag?: string;
+    product?: string;
+    vuln_class?: string;
+    min_quality?: number;
+    page?: number;
+    page_size?: number;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.q) sp.set("q", params.q);
+    if (params?.status) sp.set("status", params.status);
+    if (params?.layer) sp.set("layer", params.layer);
+    if (params?.origin) sp.set("origin", params.origin);
+    if (params?.tag) sp.set("tag", params.tag);
+    if (params?.product) sp.set("product", params.product);
+    if (params?.vuln_class) sp.set("vuln_class", params.vuln_class);
+    if (params?.min_quality !== undefined) sp.set("min_quality", String(params.min_quality));
+    sp.set("page", String(params?.page ?? 1));
+    sp.set("page_size", String(params?.page_size ?? 20));
+    return get<{ entries: KnowledgeEntry[]; total: number; page: number; page_size: number }>(
+      `/knowledge?${sp}`,
+    );
+  },
+  knowledgeStats: () =>
+    get<{ counts: Record<string, number> }>(`/knowledge/stats`).then((r) => r.counts),
+  knowledgeFacets: (status?: string) =>
+    get<{ facets: KnowledgeFacets }>(
+      `/knowledge/facets${status ? `?status=${encodeURIComponent(status)}` : ""}`,
+    ).then((r) => r.facets),
+  // days 由后端以文本参数绑定到 interval，不会触发 pgx int→text 500。
+  knowledgeRetrievalStats: (days = 7) =>
+    get<KnowledgeRetrievalStats>(`/knowledge/retrieval-stats?days=${days}`),
+  createKnowledge: (input: KnowledgeEntryInput) => post<KnowledgeEntry>(`/knowledge`, input),
+  updateKnowledge: (id: number, input: KnowledgeEntryInput) =>
+    patch<KnowledgeEntry>(`/knowledge/${id}`, input),
+  deleteKnowledge: (id: number) => del<{ deleted?: boolean }>(`/knowledge/${id}`),
 
   // ---- Playwright interactive manual login & auth state vault ----
   playwrightList: () => get<PlaywrightSessionsResp>("/playwright/sessions"),
@@ -1373,11 +2110,17 @@ export const api = {
     put<{ ok: boolean; policy: CRSBountyPolicy }>(`/tasks/${encodeURIComponent(id)}/bounty-scope`, policy),
   taskCRSStopFuzz: (id: string, sessionId: string) =>
     post<{ ok: boolean }>(`/tasks/${encodeURIComponent(id)}/crs/fuzz/${encodeURIComponent(sessionId)}/stop`, {}),
+  taskCRSStopAPIFuzz: (id: string, sessionId: string) =>
+    post<{ ok: boolean }>(`/tasks/${encodeURIComponent(id)}/crs/api-fuzz/${encodeURIComponent(sessionId)}/stop`, {}),
   taskSetPlaywrightProfile: (id: string, profile: string) =>
     put<{ ok: boolean; playwright_profile: string; state_path?: string }>(
       `/tasks/${encodeURIComponent(id)}/playwright-profile`,
       { profile },
     ),
+  taskCRSBurpStatus: (id: string) =>
+    get<CRSBurpStatus>(`/tasks/${encodeURIComponent(id)}/crs/burp/status`),
+  taskCRSBurpSyncScope: (id: string) =>
+    post<Record<string, unknown>>(`/tasks/${encodeURIComponent(id)}/crs/burp/sync-scope`, {}),
 
   // ---- Sandbox Containers & Live Isolation Verification ----
   sandboxStatus: () => get<SandboxStatusResponse>("/sandbox/status"),

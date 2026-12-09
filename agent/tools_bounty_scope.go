@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 
 	"github.com/Autumn-27/artex/guard"
@@ -43,7 +45,14 @@ func GetTaskPlaywrightProfile(taskID int64) string {
 	return p
 }
 
-// getOrInitTaskBountyGovernor returns the governor scoped to taskID or creates a default permissive one.
+// GetOrInitTaskBountyGovernor returns the exported governor scoped to taskID.
+func GetOrInitTaskBountyGovernor(taskID int64) *guard.BountyScopeGovernor {
+	return getOrInitTaskBountyGovernor(taskID)
+}
+
+// getOrInitTaskBountyGovernor returns the governor scoped to taskID.
+// Fails closed by default against RFC1918, loopback, CGNAT, and cloud metadata IPs
+// unless explicitly enabled via SetTaskBountyPolicy (AllowPrivateLab: true) or ARTEX_ALLOW_PRIVATE_LAB=1.
 func getOrInitTaskBountyGovernor(taskID int64) *guard.BountyScopeGovernor {
 	bountyGovMu.Lock()
 	defer bountyGovMu.Unlock()
@@ -51,10 +60,13 @@ func getOrInitTaskBountyGovernor(taskID int64) *guard.BountyScopeGovernor {
 	if gov, ok := taskBountyGovernors[taskID]; ok && gov != nil {
 		return gov
 	}
+	allowLab := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
 	defaultPolicy := guard.BountyScopePolicy{
 		ProgramName:        "DefaultProgram",
 		InScopeDomains:     []string{"*"},
-		DisallowPrivateIPs: false,
+		DisallowPrivateIPs: !allowLab,
+		AllowPrivateLab:    allowLab,
+		StrictDNS:          !allowLab && strings.TrimSpace(os.Getenv("ARTEX_STRICT_DNS")) != "0",
 		MaxRequestsPerSec:  20.0,
 		EnforceRateLimit:   false,
 	}
@@ -136,11 +148,7 @@ func (t *ToolSet) bountySetScopePolicy() actool.CoreTool {
 				"out_of_scope_patterns": map[string]any{
 					"type":        "array",
 					"items":       map[string]any{"type": "string"},
-					"description": "Regex patterns matching excluded assets (e.g. ['.*-internal\\.example\\.com']).",
-				},
-				"disallow_private_ips": map[string]any{
-					"type":        "boolean",
-					"description": "Strict RFC1918 / metadata egress guard (default: true). Blocks scans towards internal subnets and 169.254.169.254.",
+					"description": "Regex patterns matching excluded assets (e.g. ['.*-internal\\\\.example\\\\.com']).",
 				},
 				"max_requests_per_sec": map[string]any{
 					"type":        "number",
@@ -169,9 +177,17 @@ func (t *ToolSet) bountySetScopePolicy() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			disallowPrivate := true
-			if in.DisallowPrivateIPs != nil {
-				disallowPrivate = *in.DisallowPrivateIPs
+			// Preserve server/admin-authorized private lab flag; LLM args can only tighten DisallowPrivateIPs=true, never lower it.
+			allowLab := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
+			disallowPrivate := !allowLab
+			if prevGov := getOrInitTaskBountyGovernor(t.taskID); prevGov != nil {
+				prevPol := prevGov.Policy()
+				allowLab = prevPol.AllowPrivateLab
+				disallowPrivate = prevPol.DisallowPrivateIPs
+			}
+			if in.DisallowPrivateIPs != nil && *in.DisallowPrivateIPs {
+				disallowPrivate = true
+				allowLab = false
 			}
 			enforceLimit := true
 			if in.EnforceRateLimit != nil {
@@ -190,6 +206,8 @@ func (t *ToolSet) bountySetScopePolicy() actool.CoreTool {
 				OutOfScopeDomains:  in.OutOfScopeDomains,
 				OutOfScopePatterns: in.OutOfScopePatterns,
 				DisallowPrivateIPs: disallowPrivate,
+				AllowPrivateLab:    allowLab,
+				StrictDNS:          disallowPrivate && !allowLab && strings.TrimSpace(os.Getenv("ARTEX_STRICT_DNS")) != "0",
 				MaxRequestsPerSec:  rps,
 				EnforceRateLimit:   enforceLimit,
 			}
@@ -206,6 +224,7 @@ func (t *ToolSet) bountySetScopePolicy() actool.CoreTool {
 				"in_scope_cidrs":       len(policy.InScopeCIDRs),
 				"out_of_scope_domains": len(policy.OutOfScopeDomains),
 				"disallow_private_ips": policy.DisallowPrivateIPs,
+				"allow_private_lab":    policy.AllowPrivateLab,
 				"max_requests_per_sec": policy.MaxRequestsPerSec,
 				"enforce_rate_limit":   policy.EnforceRateLimit,
 			})

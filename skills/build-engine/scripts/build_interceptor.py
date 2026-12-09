@@ -198,6 +198,7 @@ def main():
     parser.add_argument("--build-type", choices=BUILD_TYPES + ["auto"], default="auto", help="Project build type")
     parser.add_argument("--out-dir", default="./build_workspace", help="Output directory for manifests")
     parser.add_argument("--build-cmd", nargs="*", default=[], help="Custom build command (e.g. make -j4)")
+    parser.add_argument("--build-cmd-str", default="", help="Custom build command as single string (safe for flags like -j4)")
     parser.add_argument("--extra-cmake-args", nargs="*", default=[], help="Extra arguments for CMake")
     
     args = parser.parse_args()
@@ -218,7 +219,10 @@ def main():
 
     # 2. Try Bear if make/autotools and bear is available
     if not compile_db_path and build_type in ["make", "autotools"] and shutil.which("bear"):
-        cmd = args.build_cmd if args.build_cmd else ["make"]
+        if args.build_cmd_str.strip():
+            cmd = shlex.split(args.build_cmd_str.strip())
+        else:
+            cmd = args.build_cmd if args.build_cmd else ["make"]
         compile_db_path = run_bear_build(project_dir, out_dir, cmd)
 
     # 3. Fallback: Synthesize compilation database directly

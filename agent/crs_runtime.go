@@ -2,12 +2,75 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/remediation"
 	"github.com/Autumn-27/artex/sandbox"
 )
+
+// CRSSeedEndpoint represents a scope-validated HTTP/API endpoint queued from recon tools.
+type CRSSeedEndpoint struct {
+	Method       string   `json:"method"`
+	URL          string   `json:"url"`
+	Params       []string `json:"params,omitempty"`
+	ContentTypes []string `json:"content_types,omitempty"`
+	AuthSchemes  []string `json:"auth_schemes,omitempty"`
+	Headers      []string `json:"headers,omitempty"`
+	Cookies      []string `json:"cookies,omitempty"`
+	BodyFields   []string `json:"body_fields,omitempty"`
+	AuthRequired bool     `json:"auth_required,omitempty"`
+	Source       string   `json:"source,omitempty"`
+}
+
+// CRSSeedPayload represents a strictly plane-separated seed queued for FuzzMgr (binary)
+// or APIFuzzMgr (http). Mixing planes is structurally disallowed.
+type CRSSeedPayload struct {
+	Kind      string `json:"kind"`       // "binary" | "http"
+	SinkClass string `json:"sink_class"` // SQLI, CMDI, SSRF, XXE, TRAVERSAL, MASS_ASSIGNMENT, MEMORY, PARSE_DIFF
+	Method    string `json:"method,omitempty"`
+	Path      string `json:"path,omitempty"`
+	Param     string `json:"param,omitempty"`
+	Pattern   string `json:"pattern,omitempty"`
+	RawBytes  []byte `json:"raw_bytes,omitempty"`
+	Source    string `json:"source,omitempty"`
+}
+
+// CRSAuthArtifact stores a discovered session/credential artifact mapped to a principal tier.
+type CRSAuthArtifact struct {
+	Kind          string `json:"kind"`           // jwt, cookie, bearer, header, api_key
+	PrincipalTier string `json:"principal_tier"` // anon, user_a, user_b, admin, service
+	Header        string `json:"header,omitempty"`
+	Value         string `json:"value"`
+	OriginURL     string `json:"origin_url,omitempty"`
+}
+
+// CRSTechFingerprint tracks service/framework fingerprints for CVE/nuclei correlation.
+type CRSTechFingerprint struct {
+	Target  string `json:"target"`
+	Tech    string `json:"tech"`
+	Version string `json:"version,omitempty"`
+	Port    int    `json:"port,omitempty"`
+	Proto   string `json:"proto,omitempty"`
+}
+
+type harvestFileMeta struct {
+	ModTime int64
+	Size    int64
+}
+
+// CRSEventNotifyFunc delivers throttled high-signal CRS background events (e.g.
+// novel fuzzer crashes, API anomalies, stagnation plateaus) into the task planner.
+type CRSEventNotifyFunc func(kind, detail string)
 
 // CRSRuntime holds all long-lived Cyber Reasoning System (CRS) coordinators
 // shared across every Planner round, Worker execution, and MainAgent turn of a single task.
@@ -16,13 +79,50 @@ type CRSRuntime struct {
 	PG         *PrimitiveGraph
 	PS         *db.PrimitiveStore
 	FuzzMgr    *FuzzManager
+	APIFuzzMgr *APIFuzzManager
 	SandboxMgr *sandbox.SandboxManager
 	RemEng     *remediation.RemediationEngine
 
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mu       sync.Mutex
-	hydrated bool
+	ctx        context.Context
+	cancel     context.CancelFunc
+	mu         sync.Mutex
+	hydrated   bool
+	paused     atomic.Bool
+	notifyMu   sync.RWMutex
+	onEvent    CRSEventNotifyFunc
+	lastNotify map[string]time.Time
+
+	reconMu              sync.Mutex
+	endpointSeen         map[string]bool
+	pendingEndpoints     []CRSSeedEndpoint
+	binarySeedSeen       map[string]bool
+	pendingBinarySeeds   []CRSSeedPayload
+	binaryTargetSeen     map[string]bool
+	pendingBinaryTargets []CRSBinaryTarget
+	httpSeedSeen         map[string]bool
+	pendingHTTPSeeds     []CRSSeedPayload
+	authSeen             map[string]bool
+	pendingAuthArtifacts []CRSAuthArtifact
+	techSeen             map[string]bool
+	discoveredTechs      []CRSTechFingerprint
+	harvestCache         map[string]harvestFileMeta
+	workRoot             string
+	fuzzCheckpoints      map[string]FuzzCheckpointSpec
+	apiCheckpoints       map[string]APIFuzzCheckpointSpec
+	lastPausedAtUnix     int64
+
+	crashPoolOnce sync.Once
+	crashQueue    chan fuzzCrashJob
+	crashSeenMu   sync.Mutex
+	crashQueued   map[string]bool
+
+	recordedC2Mu       sync.Mutex
+	recordedC2Sessions map[int64]bool
+}
+
+type fuzzCrashJob struct {
+	sessionID string
+	crash     FuzzCrash
 }
 
 // NewCRSRuntime constructs a standalone per-task CRSRuntime container.
@@ -30,19 +130,876 @@ func NewCRSRuntime(taskID int64, ps *db.PrimitiveStore) *CRSRuntime {
 	pg := NewPrimitiveGraph()
 	if ps != nil && taskID > 0 {
 		pg.AttachStore(taskID, ps)
+		GetTaskBlackboard(taskID).AttachFailureStore(ps.FailureIntelligence())
 	}
 	sm := sandbox.NewSandboxManager()
 	ctx, cancel := context.WithCancel(context.Background())
-	return &CRSRuntime{
+	rt := &CRSRuntime{
 		TaskID:     taskID,
 		PG:         pg,
 		PS:         ps,
 		FuzzMgr:    NewFuzzManager(),
+		APIFuzzMgr: NewAPIFuzzManager(),
 		SandboxMgr: sm,
 		RemEng:     remediation.NewRemediationEngine(sm),
 		ctx:        ctx,
-		cancel:     cancel,
+		cancel:       cancel,
+		lastNotify:   make(map[string]time.Time),
+		endpointSeen: make(map[string]bool),
+		binarySeedSeen: make(map[string]bool),
+		httpSeedSeen: make(map[string]bool),
+		authSeen:     make(map[string]bool),
+		techSeen:     make(map[string]bool),
+		harvestCache: make(map[string]harvestFileMeta),
 	}
+	rt.FuzzMgr.SetTaskID(taskID)
+	rt.FuzzMgr.SetEventCallback(rt.handleFuzzManagerEvent)
+	rt.APIFuzzMgr.SetEventCallback(rt.handleAPIFuzzManagerEvent)
+	if hook := getGlobalLLMRepairHook(); hook != nil {
+		rt.RemEng.SetLLMRepairHook(hook)
+	}
+	if ps != nil && taskID > 0 {
+		_ = rt.Hydrate(context.Background())
+	}
+	return rt
+}
+
+var (
+	globalLLMRepairMu   sync.RWMutex
+	globalLLMRepairHook remediation.LLMRepairFunc
+)
+
+func getGlobalLLMRepairHook() remediation.LLMRepairFunc {
+	globalLLMRepairMu.RLock()
+	defer globalLLMRepairMu.RUnlock()
+	return globalLLMRepairHook
+}
+
+// SetGlobalLLMRepairHook wires an LLM-backed patch synthesizer across all active and future CRSRuntime engines.
+func SetGlobalLLMRepairHook(fn remediation.LLMRepairFunc) {
+	globalLLMRepairMu.Lock()
+	globalLLMRepairHook = fn
+	globalLLMRepairMu.Unlock()
+
+	globalCRSMu.RLock()
+	rts := make([]*CRSRuntime, 0, len(globalCRSRuntimes))
+	for _, rt := range globalCRSRuntimes {
+		if rt != nil {
+			rts = append(rts, rt)
+		}
+	}
+	globalCRSMu.RUnlock()
+	for _, rt := range rts {
+		if rt.RemEng != nil {
+			rt.RemEng.SetLLMRepairHook(fn)
+		}
+	}
+}
+
+// QueueEndpoint stores a unique in-scope HTTP endpoint for continuous API fuzzing and coverage.
+func (r *CRSRuntime) QueueEndpoint(ep CRSSeedEndpoint) bool {
+	if r == nil {
+		return false
+	}
+	u := strings.TrimSpace(ep.URL)
+	if u == "" {
+		return false
+	}
+	m := strings.ToUpper(strings.TrimSpace(ep.Method))
+	if m == "" {
+		m = "GET"
+	}
+	ep.Method = m
+	ep.URL = u
+	key := m + " " + u
+
+	r.reconMu.Lock()
+	if r.endpointSeen == nil {
+		r.endpointSeen = make(map[string]bool)
+	}
+	if r.endpointSeen[key] {
+		r.reconMu.Unlock()
+		return false
+	}
+	r.endpointSeen[key] = true
+	r.pendingEndpoints = append(r.pendingEndpoints, ep)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+	return true
+}
+
+// DrainEndpoints removes and returns up to limit queued endpoints (all if limit <= 0).
+func (r *CRSRuntime) DrainEndpoints(limit int) []CRSSeedEndpoint {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	if len(r.pendingEndpoints) == 0 {
+		return nil
+	}
+	n := len(r.pendingEndpoints)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := append([]CRSSeedEndpoint(nil), r.pendingEndpoints[:n]...)
+	r.pendingEndpoints = r.pendingEndpoints[n:]
+	return out
+}
+
+// SnapshotEndpoints returns a non-destructive copy of currently queued endpoints.
+func (r *CRSRuntime) SnapshotEndpoints() []CRSSeedEndpoint {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return append([]CRSSeedEndpoint(nil), r.pendingEndpoints...)
+}
+
+// QueueBinarySeed queues a raw binary fuzzing payload into the binary-only seed plane.
+func (r *CRSRuntime) QueueBinarySeed(seed CRSSeedPayload) bool {
+	if r == nil || len(seed.RawBytes) == 0 {
+		return false
+	}
+	seed.Kind = "binary"
+	key := fmt.Sprintf("bin:%s:%x", strings.ToUpper(strings.TrimSpace(seed.SinkClass)), seed.RawBytes)
+	r.reconMu.Lock()
+	if r.binarySeedSeen == nil {
+		r.binarySeedSeen = make(map[string]bool)
+	}
+	if r.binarySeedSeen[key] {
+		r.reconMu.Unlock()
+		return false
+	}
+	r.binarySeedSeen[key] = true
+	r.pendingBinarySeeds = append(r.pendingBinarySeeds, seed)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+	return true
+}
+
+// CRSBinaryTarget identifies an extracted ELF/PE/JNI library path queued for native fuzzing or Driller analysis.
+type CRSBinaryTarget struct {
+	Path      string `json:"path"`
+	Kind      string `json:"kind"` // elf | jni_so | pe
+	ArchHint  string `json:"arch_hint,omitempty"`
+	HarnessC  string `json:"harness_c,omitempty"`
+	Source    string `json:"source"`
+	QueuedAt  int64  `json:"queued_at"`
+}
+
+// QueueBinaryTarget registers a native binary path (not seed input bytes) for Driller/FuzzManager analysis.
+func (r *CRSRuntime) QueueBinaryTarget(tgt CRSBinaryTarget) bool {
+	if r == nil || strings.TrimSpace(tgt.Path) == "" {
+		return false
+	}
+	tgt.Path = strings.TrimSpace(tgt.Path)
+	tgt.QueuedAt = time.Now().Unix()
+	r.reconMu.Lock()
+	if r.binaryTargetSeen == nil {
+		r.binaryTargetSeen = make(map[string]bool)
+	}
+	if r.binaryTargetSeen[tgt.Path] {
+		r.reconMu.Unlock()
+		return false
+	}
+	r.binaryTargetSeen[tgt.Path] = true
+	r.pendingBinaryTargets = append(r.pendingBinaryTargets, tgt)
+	r.reconMu.Unlock()
+	return true
+}
+
+// DrainBinaryTargets pops queued native binary targets waiting for binary analysis/fuzzing.
+func (r *CRSRuntime) DrainBinaryTargets(limit int) []CRSBinaryTarget {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	if len(r.pendingBinaryTargets) == 0 {
+		return nil
+	}
+	n := len(r.pendingBinaryTargets)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := append([]CRSBinaryTarget(nil), r.pendingBinaryTargets[:n]...)
+	r.pendingBinaryTargets = r.pendingBinaryTargets[n:]
+	return out
+}
+
+// DrainBinarySeeds pops queued binary seeds upon FuzzManager daemon startup/injection.
+func (r *CRSRuntime) DrainBinarySeeds(limit int) []CRSSeedPayload {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	if len(r.pendingBinarySeeds) == 0 {
+		return nil
+	}
+	n := len(r.pendingBinarySeeds)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := append([]CRSSeedPayload(nil), r.pendingBinarySeeds[:n]...)
+	r.pendingBinarySeeds = r.pendingBinarySeeds[n:]
+	return out
+}
+
+// QueueHTTPSeed queues a structured HTTP/JSON/XML template seed strictly for APIFuzzMgr.
+func (r *CRSRuntime) QueueHTTPSeed(seed CRSSeedPayload) bool {
+	if r == nil {
+		return false
+	}
+	pat := strings.TrimSpace(seed.Pattern)
+	if pat == "" && len(seed.RawBytes) == 0 {
+		return false
+	}
+	seed.Kind = "http"
+	if pat == "" {
+		pat = string(seed.RawBytes)
+	}
+	seed.Pattern = pat
+	seed.RawBytes = nil
+	key := fmt.Sprintf("http:%s:%s:%s:%s:%s",
+		strings.ToUpper(strings.TrimSpace(seed.SinkClass)),
+		strings.ToUpper(strings.TrimSpace(seed.Method)),
+		strings.TrimSpace(seed.Path),
+		strings.TrimSpace(seed.Param),
+		pat,
+	)
+	r.reconMu.Lock()
+	if r.httpSeedSeen == nil {
+		r.httpSeedSeen = make(map[string]bool)
+	}
+	if r.httpSeedSeen[key] {
+		r.reconMu.Unlock()
+		return false
+	}
+	r.httpSeedSeen[key] = true
+	r.pendingHTTPSeeds = append(r.pendingHTTPSeeds, seed)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+	return true
+}
+
+// DrainHTTPSeeds pops queued HTTP template seeds upon APIFuzzManager daemon startup/injection.
+func (r *CRSRuntime) DrainHTTPSeeds(limit int) []CRSSeedPayload {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	if len(r.pendingHTTPSeeds) == 0 {
+		return nil
+	}
+	n := len(r.pendingHTTPSeeds)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := append([]CRSSeedPayload(nil), r.pendingHTTPSeeds[:n]...)
+	r.pendingHTTPSeeds = r.pendingHTTPSeeds[n:]
+	return out
+}
+
+// RecordAuthArtifact registers an extracted cookie/JWT/API-key tagged with principal tier.
+func (r *CRSRuntime) RecordAuthArtifact(a CRSAuthArtifact) bool {
+	if r == nil || strings.TrimSpace(a.Value) == "" {
+		return false
+	}
+	a.Kind = strings.ToLower(strings.TrimSpace(a.Kind))
+	a.PrincipalTier = strings.ToLower(strings.TrimSpace(a.PrincipalTier))
+	if a.PrincipalTier == "" {
+		low := strings.ToLower(a.Header + " " + a.OriginURL)
+		switch {
+		case strings.Contains(low, "admin"):
+			a.PrincipalTier = "admin"
+		case strings.Contains(low, "service") || strings.Contains(low, "internal") || a.Kind == "api_key":
+			a.PrincipalTier = "service"
+		default:
+			a.PrincipalTier = "user_a"
+		}
+	}
+	key := a.Kind + "|" + a.PrincipalTier + "|" + a.Value
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	if r.authSeen == nil {
+		r.authSeen = make(map[string]bool)
+	}
+	if r.authSeen[key] {
+		return false
+	}
+	r.authSeen[key] = true
+	r.pendingAuthArtifacts = append(r.pendingAuthArtifacts, a)
+	return true
+}
+
+// PeekAuthArtifacts snapshots extracted auth artifacts.
+func (r *CRSRuntime) PeekAuthArtifacts() []CRSAuthArtifact {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return append([]CRSAuthArtifact(nil), r.pendingAuthArtifacts...)
+}
+
+// RecordTechFingerprint stores discovered technology/service fingerprints for CVE/protocol correlation.
+func (r *CRSRuntime) RecordTechFingerprint(fp CRSTechFingerprint) bool {
+	if r == nil || strings.TrimSpace(fp.Tech) == "" {
+		return false
+	}
+	key := fmt.Sprintf("%s|%s|%s|%d", strings.ToLower(fp.Target), strings.ToLower(fp.Tech), strings.ToLower(fp.Version), fp.Port)
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	if r.techSeen == nil {
+		r.techSeen = make(map[string]bool)
+	}
+	if r.techSeen[key] {
+		return false
+	}
+	r.techSeen[key] = true
+	r.discoveredTechs = append(r.discoveredTechs, fp)
+	return true
+}
+
+// PeekTechFingerprints snapshots discovered tech stacks.
+func (r *CRSRuntime) PeekTechFingerprints() []CRSTechFingerprint {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return append([]CRSTechFingerprint(nil), r.discoveredTechs...)
+}
+
+// ReconQueuesSummary returns lightweight counters for graph_overview and lifecycle guards.
+func (r *CRSRuntime) ReconQueuesSummary() map[string]int {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return map[string]int{
+		"pending_endpoints":    len(r.pendingEndpoints),
+		"pending_binary_seeds": len(r.pendingBinarySeeds),
+		"pending_http_seeds":   len(r.pendingHTTPSeeds),
+		"auth_artifacts":       len(r.pendingAuthArtifacts),
+		"tech_fingerprints":    len(r.discoveredTechs),
+	}
+}
+
+// HasRunningDaemons reports separately whether native FuzzMgr or APIFuzzMgr sessions are live.
+func (r *CRSRuntime) HasRunningDaemons() (binaryRunning bool, apiRunning bool) {
+	if r == nil || r.paused.Load() {
+		return false, false
+	}
+	if r.FuzzMgr != nil {
+		for _, s := range r.FuzzMgr.ListSessions() {
+			if s.IsRunning {
+				binaryRunning = true
+				break
+			}
+		}
+	}
+	if r.APIFuzzMgr != nil {
+		for _, s := range r.APIFuzzMgr.ListSessions() {
+			if s.IsRunning {
+				apiRunning = true
+				break
+			}
+		}
+	}
+	return binaryRunning, apiRunning
+}
+
+// HasQueuedWork reports unconsumed items currently sitting in the recon/seed queues.
+func (r *CRSRuntime) HasQueuedWork() (endpoints, httpSeeds, binarySeeds int) {
+	if r == nil || r.paused.Load() {
+		return 0, 0, 0
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return len(r.pendingEndpoints), len(r.pendingHTTPSeeds), len(r.pendingBinarySeeds)
+}
+
+// FlushQueuedToRunningDaemons pushes queued HTTP/binary seeds directly into matching active daemons.
+func (r *CRSRuntime) FlushQueuedToRunningDaemons() (flushedHTTP, flushedBinary int) {
+	if r == nil || r.paused.Load() {
+		return 0, 0
+	}
+	binRun, apiRun := r.HasRunningDaemons()
+	if apiRun && r.APIFuzzMgr != nil {
+		var liveAPI []string
+		for _, s := range r.APIFuzzMgr.ListSessions() {
+			if s.IsRunning {
+				liveAPI = append(liveAPI, s.SessionID)
+			}
+		}
+		if len(liveAPI) > 0 {
+			for _, hs := range r.DrainHTTPSeeds(32) {
+				seed := map[string]any{
+					"method":  hs.Method,
+					"path":    hs.Path,
+					"param":   hs.Param,
+					"pattern": hs.Pattern,
+					"class":   hs.SinkClass,
+					"source":  hs.Source,
+				}
+				for _, sid := range liveAPI {
+					if r.APIFuzzMgr.InjectSeed(sid, seed) == nil {
+						flushedHTTP++
+					}
+				}
+			}
+			for _, ep := range r.DrainEndpoints(32) {
+				seed := map[string]any{
+					"method": ep.Method,
+					"url":    ep.URL,
+					"source": ep.Source,
+				}
+				if len(ep.Params) > 0 {
+					seed["params"] = ep.Params
+				}
+				for _, sid := range liveAPI {
+					if r.APIFuzzMgr.InjectSeed(sid, seed) == nil {
+						flushedHTTP++
+					}
+				}
+			}
+		}
+	}
+	if binRun && r.FuzzMgr != nil {
+		var liveBin []string
+		for _, s := range r.FuzzMgr.ListSessions() {
+			if s.IsRunning {
+				liveBin = append(liveBin, s.SessionID)
+			}
+		}
+		if len(liveBin) > 0 {
+			for _, bs := range r.DrainBinarySeeds(32) {
+				for _, sid := range liveBin {
+					if _, err := r.FuzzMgr.InjectSeed(sid, bs.RawBytes, bs.Source); err == nil {
+						flushedBinary++
+					}
+				}
+			}
+		}
+	}
+	return flushedHTTP, flushedBinary
+}
+
+// HasPendingWork reports whether background fuzz/API daemons are live OR unconsumed recon/seed work exists.
+func (r *CRSRuntime) HasPendingWork() bool {
+	if r == nil || r.paused.Load() {
+		return false
+	}
+	binRun, apiRun := r.HasRunningDaemons()
+	if binRun || apiRun {
+		return true
+	}
+	ep, hs, bs := r.HasQueuedWork()
+	return ep > 0 || hs > 0 || bs > 0
+}
+
+// HarvestReconArtifacts scans taskDir for jsmap/miniapp-audit/crawler/probe JSON artifacts using
+// an mtime+size cache and strict scopeCheck filtering before queueing endpoints or auth tokens.
+func (r *CRSRuntime) HarvestReconArtifacts(taskDir string, scopeCheck func(string) bool) (addedEndpoints, addedAuth, addedTech int) {
+	if r == nil || strings.TrimSpace(taskDir) == "" {
+		return 0, 0, 0
+	}
+	info, err := os.Stat(taskDir)
+	if err != nil || !info.IsDir() {
+		return 0, 0, 0
+	}
+	var seedOrigins []string
+	seenOrigins := map[string]bool{}
+	addOrigin := func(raw string) {
+		u, perr := url.Parse(strings.TrimSpace(raw))
+		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return
+		}
+		orig := u.Scheme + "://" + u.Host
+		if !seenOrigins[orig] {
+			seenOrigins[orig] = true
+			seedOrigins = append(seedOrigins, orig)
+		}
+	}
+	r.reconMu.Lock()
+	for _, ep := range r.pendingEndpoints {
+		addOrigin(ep.URL)
+	}
+	r.reconMu.Unlock()
+
+	allowURL := func(u string) bool {
+		u = strings.TrimSpace(u)
+		if u == "" || (!strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://")) {
+			return false
+		}
+		addOrigin(u)
+		if scopeCheck != nil {
+			return scopeCheck(u)
+		}
+		return true
+	}
+	queueRelOrAbs := func(rawURL, method, source string) bool {
+		u := strings.TrimSpace(rawURL)
+		if u == "" {
+			return false
+		}
+		if allowURL(u) {
+			return r.QueueEndpoint(CRSSeedEndpoint{Method: method, URL: u, Source: source})
+		}
+		if strings.HasPrefix(u, "/") && !strings.HasPrefix(u, "//") && len(seedOrigins) > 0 {
+			full := strings.TrimRight(seedOrigins[0], "/") + u
+			if allowURL(full) {
+				return r.QueueEndpoint(CRSSeedEndpoint{Method: method, URL: full, Source: source})
+			}
+		}
+		return false
+	}
+
+	_ = filepath.WalkDir(taskDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() {
+			switch name {
+			case ".git", "node_modules", "cmd-output", "fuzz_workspace", ".artex_cpg", ".artex_build":
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		lower := strings.ToLower(path)
+		baseName := strings.ToLower(name)
+		inReconDir := strings.Contains(lower, "jsmap") || strings.Contains(lower, "miniapp-audit") || strings.Contains(lower, "api_recon") || strings.Contains(lower, "recon") || strings.Contains(lower, "runs")
+		directReconFile := baseName == "api_static.txt" || baseName == "routes.txt" || baseName == "api_inline.txt" || baseName == "forms.txt" || baseName == "links.txt" ||
+			baseName == "runtime_api.json" || baseName == "site_map.json" || baseName == "route_map.json" || baseName == "permissions_tree.json"
+		isArtifact := directReconFile || (inReconDir && (strings.HasSuffix(lower, "report.json") || strings.HasSuffix(lower, "endpoints.txt") || strings.HasSuffix(lower, "urls.txt") || strings.HasSuffix(lower, "_manifest.json") || strings.HasSuffix(lower, "_graph.json")))
+		if !isArtifact {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil || fi.Size() > 8*1024*1024 {
+			return nil
+		}
+		meta := harvestFileMeta{ModTime: fi.ModTime().UnixNano(), Size: fi.Size()}
+		r.reconMu.Lock()
+		prev, seen := r.harvestCache[path]
+		if seen && prev == meta {
+			r.reconMu.Unlock()
+			return nil
+		}
+		if r.harvestCache == nil {
+			r.harvestCache = make(map[string]harvestFileMeta)
+		}
+		r.harvestCache[path] = meta
+		r.reconMu.Unlock()
+
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return nil
+		}
+		if strings.HasSuffix(lower, ".txt") {
+			srcTag := "recon_txt:" + baseName
+			for _, line := range strings.Split(string(data), "\n") {
+				ln := strings.TrimSpace(line)
+				if ln == "" {
+					continue
+				}
+				method := "GET"
+				targetStr := ln
+				if sp := strings.Fields(ln); len(sp) >= 2 {
+					candMethod := strings.ToUpper(sp[0])
+					switch candMethod {
+					case "GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS":
+						method = candMethod
+						targetStr = sp[1]
+					}
+				}
+				if queueRelOrAbs(targetStr, method, srcTag) {
+					addedEndpoints++
+				}
+			}
+			return nil
+		}
+		if baseName == "permissions_tree.json" {
+			var arr []any
+			if json.Unmarshal(data, &arr) == nil && len(arr) > 0 {
+				var walkTree func([]any)
+				walkTree = func(nodes []any) {
+					for _, rawNode := range nodes {
+						mNode, _ := rawNode.(map[string]any)
+						if mNode == nil {
+							continue
+						}
+						for _, fk := range []string{"url", "path", "link", "route"} {
+							if u, _ := mNode[fk].(string); u != "" && queueRelOrAbs(u, "GET", "api_recon_perm_tree") {
+								addedEndpoints++
+							}
+						}
+						if children, ok := mNode["children"].([]any); ok {
+							walkTree(children)
+						}
+					}
+				}
+				walkTree(arr)
+				return nil
+			}
+		}
+		var doc map[string]any
+		if json.Unmarshal(data, &doc) != nil || doc == nil {
+			return nil
+		}
+		if targetStr, _ := doc["target"].(string); targetStr != "" {
+			addOrigin(targetStr)
+		}
+		if baseStr, _ := doc["base"].(string); baseStr != "" {
+			addOrigin(baseStr)
+		}
+		for _, field := range []string{"endpoints", "discovered_endpoints", "api_endpoints", "urls", "pages", "routes"} {
+			if arr, ok := doc[field].([]any); ok {
+				for _, item := range arr {
+					switch tv := item.(type) {
+					case string:
+						if queueRelOrAbs(tv, "GET", filepath.Base(filepath.Dir(path))) {
+							addedEndpoints++
+						}
+					case map[string]any:
+						u, _ := tv["url"].(string)
+						if u == "" {
+							u, _ = tv["path"].(string)
+						}
+						m, _ := tv["method"].(string)
+						if queueRelOrAbs(u, m, filepath.Base(filepath.Dir(path))) {
+							addedEndpoints++
+						}
+					}
+				}
+			}
+		}
+		if baseName == "route_map.json" {
+			for _, val := range doc {
+				if entry, ok := val.(map[string]any); ok {
+					u, _ := entry["link"].(string)
+					if u == "" {
+						u, _ = entry["url"].(string)
+					}
+					if queueRelOrAbs(u, "GET", "api_recon_route_map") {
+						addedEndpoints++
+					}
+				}
+			}
+		}
+		if baseName == "permissions_tree.json" {
+			if entries, ok := doc["entries"].(map[string]any); ok {
+				for _, val := range entries {
+					if entry, ok := val.(map[string]any); ok {
+						if u, _ := entry["url"].(string); queueRelOrAbs(u, "GET", "api_recon_perm_tree") {
+							addedEndpoints++
+						}
+					}
+				}
+			}
+		}
+		if authObj, ok := doc["auth_artifacts"].(map[string]any); ok {
+			if jwts, ok := authObj["jwt_tokens"].([]any); ok {
+				for _, jt := range jwts {
+					if tok, ok := jt.(string); ok && tok != "" {
+						targetURL, _ := doc["target"].(string)
+						if targetURL == "" || allowURL(targetURL) {
+							if r.RecordAuthArtifact(CRSAuthArtifact{Kind: "jwt", Header: "Authorization", Value: "Bearer " + tok, OriginURL: targetURL}) {
+								addedAuth++
+							}
+						}
+					}
+				}
+			}
+		}
+		if techs, ok := doc["technologies"].([]any); ok {
+			targetURL, _ := doc["target"].(string)
+			for _, tItem := range techs {
+				if ts, ok := tItem.(string); ok && ts != "" {
+					if r.RecordTechFingerprint(CRSTechFingerprint{Target: targetURL, Tech: ts}) {
+						addedTech++
+					}
+				}
+			}
+		}
+		return nil
+	})
+	return addedEndpoints, addedAuth, addedTech
+}
+
+// SetEventNotifier registers the planner wakeup callback for real-time CRS events.
+func (r *CRSRuntime) SetEventNotifier(fn CRSEventNotifyFunc) {
+	if r == nil {
+		return
+	}
+	r.notifyMu.Lock()
+	r.onEvent = fn
+	r.notifyMu.Unlock()
+}
+
+// EmitEvent records and forwards a coalesced CRS event to the planner unless paused.
+func (r *CRSRuntime) EmitEvent(kind, sessionKey, detail string) {
+	if r == nil || r.paused.Load() {
+		return
+	}
+	throttleKey := kind + "|" + sessionKey
+	now := time.Now()
+
+	r.notifyMu.RLock()
+	cb := r.onEvent
+	r.notifyMu.RUnlock()
+
+	r.mu.Lock()
+	if prev, ok := r.lastNotify[throttleKey]; ok && now.Sub(prev) < 2*time.Second {
+		r.mu.Unlock()
+		return
+	}
+	r.lastNotify[throttleKey] = now
+	r.mu.Unlock()
+
+	if cb != nil && !r.paused.Load() {
+		cb(kind, detail)
+	}
+}
+
+func (r *CRSRuntime) ensureCrashWorkers() {
+	if r == nil {
+		return
+	}
+	r.crashPoolOnce.Do(func() {
+		r.crashQueue = make(chan fuzzCrashJob, 64)
+		r.crashQueued = make(map[string]bool)
+		const workers = 4
+		for i := 0; i < workers; i++ {
+			go func() {
+				for {
+					select {
+					case <-r.ctx.Done():
+						return
+					case job, ok := <-r.crashQueue:
+						if !ok {
+							return
+						}
+						r.ingestCrashAsync(job.sessionID, job.crash)
+					}
+				}
+			}()
+		}
+	})
+}
+
+func (r *CRSRuntime) handleFuzzManagerEvent(kind, sessionID, summary string, payload any) {
+	if r == nil || r.paused.Load() {
+		return
+	}
+	if kind == "crs_fuzz_crash" {
+		if crash, ok := payload.(FuzzCrash); ok && r.TaskID > 0 {
+			dedupKey := sessionID + "|" + crash.CrashType + "|" + crash.FaultAddress + "|" + crash.CrashInputPath
+			r.ensureCrashWorkers()
+			r.crashSeenMu.Lock()
+			already := r.crashQueued[dedupKey]
+			if !already {
+				if len(r.crashQueued) >= 1024 {
+					r.crashQueued = make(map[string]bool)
+				}
+				r.crashQueued[dedupKey] = true
+			}
+			r.crashSeenMu.Unlock()
+			if !already {
+				select {
+				case r.crashQueue <- fuzzCrashJob{sessionID: sessionID, crash: crash}:
+				default:
+					// Bounded queue saturated under crash storm; crash remains in FuzzManager ring buffer for triage.
+				}
+			}
+		}
+	} else if kind == "crs_fuzz_stagnation" && r.TaskID > 0 {
+		tb := GetTaskBlackboard(r.TaskID)
+		tb.RecordFailure(FailureClassification{
+			Class:     FailToolUnavailable,
+			Pivots:    []string{"fuzz_cmp_mutate", "forge_concolic_solve_path", "rotate_fuzz_engine"},
+			Directive: summary,
+		})
+		tb.RecordAttemptOutcome(AttemptOutcome{
+			Host:            "binary-fuzz:" + sessionID,
+			EndpointPattern: sessionID,
+			ToolName:        "fuzz_start_daemon",
+			Class:           FailToolUnavailable,
+			Success:         false,
+			ErrorSample:     summary,
+		})
+	}
+	r.EmitEvent(kind, sessionID, summary)
+}
+
+func (r *CRSRuntime) ingestCrashAsync(sessionID string, crash FuzzCrash) {
+	if r == nil || r.paused.Load() || r.TaskID <= 0 {
+		return
+	}
+	reg := TaskCrashRegistry(r.TaskID)
+	cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	traceText := strings.TrimSpace(crash.TraceExcerpt)
+	if traceText == "" {
+		traceText = fmt.Sprintf("%s at %s", crash.CrashType, crash.FaultAddress)
+	}
+	if cluster, isNew, err := reg.RegisterCrash(cctx, traceText, crash.CrashInputPath); err == nil && cluster != nil {
+		if isNew && r.PG != nil && !r.paused.Load() {
+			pClass := ClassMemoryCorruption
+			if strings.TrimSpace(cluster.PrimitiveClass) != "" {
+				pClass = normalizePrimitiveClass(cluster.PrimitiveClass)
+			}
+			r.PG.Register(Primitive{
+				Class:      pClass,
+				Name:       fmt.Sprintf("Fuzz %s (%s)", cluster.CrashType, cluster.FaultSite),
+				Confidence: "observed",
+				Yields: []Capability{
+					{Type: "CRASH_CLUSTER", Key: cluster.ClusterID, Value: cluster.PrimarySeedPath},
+				},
+				Context: map[string]any{
+					"session_id":       sessionID,
+					"crash_type":       cluster.CrashType,
+					"fault_address":    crash.FaultAddress,
+					"crash_input_path": cluster.PrimarySeedPath,
+					"exploitability":   cluster.Exploitability,
+					"source_tool":      "fuzz_start_daemon",
+				},
+			})
+		}
+		return
+	}
+	// Fallback when trace_normalizer script/python is unavailable in minimal unit env.
+	if r.PG != nil && !r.paused.Load() && crash.CrashType != "" {
+		r.PG.Register(Primitive{
+			Class:      ClassMemoryCorruption,
+			Name:       fmt.Sprintf("Fuzz %s (%s)", crash.CrashType, crash.FaultAddress),
+			Confidence: "observed",
+			Yields: []Capability{
+				{Type: "CRASH_SEED", Key: crash.CrashType, Value: crash.CrashInputPath},
+			},
+			Context: map[string]any{
+				"session_id":       sessionID,
+				"crash_type":       crash.CrashType,
+				"fault_address":    crash.FaultAddress,
+				"crash_input_path": crash.CrashInputPath,
+				"source_tool":      "fuzz_start_daemon",
+			},
+		})
+	}
+}
+
+func (r *CRSRuntime) handleAPIFuzzManagerEvent(kind, sessionID, summary string) {
+	if r == nil || r.paused.Load() {
+		return
+	}
+	r.EmitEvent(kind, sessionID, summary)
 }
 
 // Context returns the task-lifetime context for background CRS daemons.
@@ -66,28 +1023,101 @@ func (r *CRSRuntime) AttachPrimitiveStore(ps *db.PrimitiveStore) {
 		}
 	}
 	r.mu.Unlock()
+	if r.TaskID > 0 {
+		tb := GetTaskBlackboard(r.TaskID)
+		tb.AttachFailureStore(ps.FailureIntelligence())
+	}
 }
 
-// Hydrate loads persisted primitives from PostgreSQL once into the shared graph.
+// Hydrate loads persisted primitives and failure intelligence from PostgreSQL once.
 func (r *CRSRuntime) Hydrate(ctx context.Context) error {
 	if r == nil {
 		return nil
 	}
 	r.mu.Lock()
-	if r.hydrated || r.PS == nil || r.TaskID <= 0 {
-		r.mu.Unlock()
-		return nil
+	alreadyHydrated := r.hydrated
+	ps := r.PS
+	taskID := r.TaskID
+	if !alreadyHydrated && ps != nil && taskID > 0 {
+		r.hydrated = true
 	}
-	r.hydrated = true
 	r.mu.Unlock()
 
-	if err := r.PG.HydrateFromStore(ctx); err != nil {
-		r.mu.Lock()
-		r.hydrated = false
-		r.mu.Unlock()
-		return err
+	if ps == nil || taskID <= 0 {
+		return nil
 	}
+	if !alreadyHydrated {
+		if err := r.PG.HydrateFromStore(ctx); err != nil {
+			r.mu.Lock()
+			r.hydrated = false
+			r.mu.Unlock()
+			return err
+		}
+	}
+	tb := GetTaskBlackboard(taskID)
+	tb.AttachFailureStore(ps.FailureIntelligence())
+	_ = tb.HydrateFailureIntelligence(ctx)
 	return nil
+}
+
+// PauseDaemons cleanly suspends running background fuzzers and jobs when a task is paused,
+// suppressing teardown events so plannerLoop stays asleep while keeping PrimitiveGraph and artifacts intact.
+func (r *CRSRuntime) PauseDaemons() {
+	if r == nil {
+		return
+	}
+	r.paused.Store(true)
+	now := time.Now().Unix()
+	r.reconMu.Lock()
+	if r.lastPausedAtUnix == 0 {
+		r.lastPausedAtUnix = now
+	}
+	r.reconMu.Unlock()
+	if r.FuzzMgr != nil {
+		r.FuzzMgr.SuppressEvents(true)
+		r.FuzzMgr.StopAll()
+	}
+	if r.APIFuzzMgr != nil {
+		r.APIFuzzMgr.SuppressEvents(true)
+		r.APIFuzzMgr.StopAll()
+	}
+	StopTaskBackgroundJobs(r.TaskID)
+	_ = r.writeCheckpointLockedSafe()
+}
+
+// ResumeDaemons clears pause event suppression and accounts for paused wall-clock sleep in checkpoint budgets.
+func (r *CRSRuntime) ResumeDaemons() {
+	if r == nil {
+		return
+	}
+	now := time.Now().Unix()
+	var pausedDelta int64
+	r.reconMu.Lock()
+	if r.lastPausedAtUnix > 0 && now > r.lastPausedAtUnix {
+		pausedDelta = now - r.lastPausedAtUnix
+	}
+	r.lastPausedAtUnix = 0
+	if pausedDelta > 0 {
+		for k, sp := range r.fuzzCheckpoints {
+			sp.PausedDurationSec += pausedDelta
+			r.fuzzCheckpoints[k] = sp
+		}
+		for k, sp := range r.apiCheckpoints {
+			sp.PausedDurationSec += pausedDelta
+			r.apiCheckpoints[k] = sp
+		}
+	}
+	r.reconMu.Unlock()
+	if pausedDelta > 0 {
+		_ = r.writeCheckpointLockedSafe()
+	}
+	if r.FuzzMgr != nil {
+		r.FuzzMgr.SuppressEvents(false)
+	}
+	if r.APIFuzzMgr != nil {
+		r.APIFuzzMgr.SuppressEvents(false)
+	}
+	r.paused.Store(false)
 }
 
 // Close tears down live child processes (fuzzing daemons, background jobs),
@@ -97,11 +1127,21 @@ func (r *CRSRuntime) Close() {
 	if r == nil {
 		return
 	}
+	r.paused.Store(true)
+	if r.FuzzMgr != nil {
+		r.FuzzMgr.SuppressEvents(true)
+	}
+	if r.APIFuzzMgr != nil {
+		r.APIFuzzMgr.SuppressEvents(true)
+	}
 	if r.cancel != nil {
 		r.cancel()
 	}
 	if r.FuzzMgr != nil {
 		r.FuzzMgr.StopAll()
+	}
+	if r.APIFuzzMgr != nil {
+		r.APIFuzzMgr.StopAll()
 	}
 	if r.SandboxMgr != nil {
 		r.SandboxMgr.CleanupAll()
@@ -146,6 +1186,20 @@ func PeekTaskCRSRuntime(taskID int64) *CRSRuntime {
 	return rt
 }
 
+// PauseTaskCRSDaemons suspends active CRS background daemons for taskID when pausing without destroying state.
+func PauseTaskCRSDaemons(taskID int64) {
+	if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+		rt.PauseDaemons()
+	}
+}
+
+// ResumeTaskCRSDaemons re-arms event notifications for taskID when resuming a paused task.
+func ResumeTaskCRSDaemons(taskID int64) {
+	if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+		rt.ResumeDaemons()
+	}
+}
+
 // CloseTaskCRSRuntime stops all active fuzzing daemons and ephemeral sandboxes
 // for taskID and removes its in-memory runtime from the registry.
 func CloseTaskCRSRuntime(taskID int64) {
@@ -179,4 +1233,113 @@ func CloseAllCRSRuntimes() {
 			rt.Close()
 		}
 	}
+}
+
+// RecordApprovedC2Session registers a verified ClassCodeExecution primitive into the task's
+// PrimitiveGraph when a native C2 session receives explicit approval (preserving approval boundaries).
+func (r *CRSRuntime) RecordApprovedC2Session(sessionDBID int64, sessionUUID, host, username, osName string) Primitive {
+	if r == nil || r.PG == nil {
+		return Primitive{}
+	}
+	if sessionDBID > 0 {
+		r.recordedC2Mu.Lock()
+		if r.recordedC2Sessions == nil {
+			r.recordedC2Sessions = make(map[int64]bool)
+		}
+		alreadyRecorded := r.recordedC2Sessions[sessionDBID]
+		if !alreadyRecorded {
+			r.recordedC2Sessions[sessionDBID] = true
+		}
+		r.recordedC2Mu.Unlock()
+		if alreadyRecorded {
+			for _, existing := range r.PG.List() {
+				if existing.Context != nil {
+					if v, ok := existing.Context["c2_session_id"]; ok && fmt.Sprint(v) == fmt.Sprintf("%d", sessionDBID) {
+						return existing
+					}
+				}
+			}
+		}
+	}
+
+	target := strings.TrimSpace(host)
+	if target == "" {
+		target = "target-host"
+	}
+	userLabel := strings.TrimSpace(username)
+	if userLabel == "" {
+		userLabel = "session"
+	}
+	identity := userLabel + "@" + target
+	p := r.PG.Register(Primitive{
+		Class:      ClassCodeExecution,
+		Name:       fmt.Sprintf("Approved C2 Session #%d (%s)", sessionDBID, identity),
+		Confidence: "verified",
+		Yields: []Capability{
+			{Type: "EXECUTION", Key: "C2_SHELL", Value: identity},
+			{Type: "INTERNAL_ACCESS", Key: "HOST_PIVOT", Value: target},
+		},
+		Context: map[string]any{
+			"c2_session_id":   sessionDBID,
+			"c2_session_uuid": sessionUUID,
+			"host":            target,
+			"username":        username,
+			"os":              osName,
+			"evidence":        "approved_c2_session",
+		},
+	})
+	if p.ID != "" {
+		r.EmitEvent("crs_primitive_verified", p.ID, fmt.Sprintf("Approved C2 session #%d (%s) registered CODE_EXECUTION", sessionDBID, identity))
+	}
+	return p
+}
+
+// RecordApprovedC2SessionAndChain registers a verified CODE_EXECUTION primitive for an approved
+// native C2 session and enqueues an authorized read-only next-hop post-session enumeration intent.
+func RecordApprovedC2SessionAndChain(taskID, sessionDBID int64, sessionUUID, host, username, osName string, ts *db.ExplorationStore, as *db.AssetStore, ps *db.PrimitiveStore, notify func()) (Primitive, int64) {
+	rt := GetTaskCRSRuntime(taskID, ps)
+	var prim Primitive
+	if rt != nil {
+		prim = rt.RecordApprovedC2Session(sessionDBID, sessionUUID, host, username, osName)
+	}
+	if ts == nil || taskID <= 0 {
+		return prim, 0
+	}
+	nextDim, nextAction := chainNext(dimRCE)
+	spec := SpecialistRole(chainSpecialistForDim(nextDim))
+	if spec == "" {
+		spec = RoleExploitArchitect
+	}
+	target := strings.TrimSpace(host)
+	if target == "" {
+		target = fmt.Sprintf("session-%d", sessionDBID)
+	}
+	tmp := NewToolSet(ts, "c2-chain-hook")
+	tmp.SetTaskID(taskID)
+	if as != nil {
+		tmp.SetAssetStore(as, as.Companies())
+	}
+	if ps != nil {
+		tmp.SetPrimitiveStore(ps)
+	}
+	tmp.SetNotify(notify)
+	summary := fmt.Sprintf("已批准 C2 会话 #%d (%s@%s, OS=%s) 下一跳只读枚举与利用链推进：%s",
+		sessionDBID, strings.TrimSpace(username), target, strings.TrimSpace(osName), nextAction)
+	var parentID int64
+	if origin, err := ts.OriginFactID(); err == nil && origin > 0 {
+		parentID = origin
+	}
+	iid, _, err := tmp.dispatchBlackboardIntentWithItem(intentItem{
+		Summary:         summary,
+		Dimension:       nextDim,
+		Specialist:      string(spec),
+		Priority:        9,
+		C2SessionID:     sessionDBID,
+		Hypothesis:      fmt.Sprintf("Approved C2 beacon session #%d provides host execution context for credential/config/pivot discovery.", sessionDBID),
+		SuccessCriteria: "Collect host privilege context, service configs, and internal pivot paths via approved c2_task and record downstream primitives.",
+	}, 0, parentID)
+	if err != nil {
+		return prim, 0
+	}
+	return prim, iid
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,7 +26,49 @@ const (
 	ClassSSRFPivot        PrimitiveClass = "SSRF_PIVOT"        // Internal network pivoting
 	ClassAuthBypass       PrimitiveClass = "AUTH_BYPASS"       // Privilege escalation, token forgery
 	ClassCodeExecution    PrimitiveClass = "CODE_EXECUTION"    // RCE, command injection, SSTI
+	ClassCredentialReuse  PrimitiveClass = "CREDENTIAL_REUSE"  // Harvested keys/tokens/passwords replayed across assets
+	ClassPrivEsc          PrimitiveClass = "PRIV_ESCALATION"   // Horizontal/vertical role/UID/OS privilege escalation
+	ClassLateralMovement  PrimitiveClass = "LATERAL_MOVEMENT"  // Pivot across cloud/K8s/SSH/DB/internal services
+	ClassXSS              PrimitiveClass = "XSS"               // Reflected, stored, or DOM-based script execution
 )
+
+// normalizePrimitiveClass maps free-form CPG, triage, or tool classification strings
+// onto the canonical PrimitiveClass enum allowed by task_primitives_class_check.
+func normalizePrimitiveClass(raw string) PrimitiveClass {
+	u := strings.ToUpper(strings.TrimSpace(raw))
+	switch PrimitiveClass(u) {
+	case ClassInfoLeak, ClassArbitraryRead, ClassArbitraryWrite, ClassMemoryCorruption,
+		ClassSSRFPivot, ClassAuthBypass, ClassCodeExecution, ClassCredentialReuse,
+		ClassPrivEsc, ClassLateralMovement, ClassXSS:
+		return PrimitiveClass(u)
+	}
+	switch {
+	case strings.Contains(u, "XSS") || strings.Contains(u, "DOM_EXEC") || strings.Contains(u, "SCRIPT_INJECTION"):
+		return ClassXSS
+	case strings.Contains(u, "SSRF"):
+		return ClassSSRFPivot
+	case strings.Contains(u, "LATERAL"):
+		return ClassLateralMovement
+	case strings.Contains(u, "PRIV") || strings.Contains(u, "ESCALAT") || strings.Contains(u, "ROOT"):
+		return ClassPrivEsc
+	case strings.Contains(u, "CREDENTIAL") || strings.Contains(u, "SECRET") || strings.Contains(u, "PASSWORD"):
+		return ClassCredentialReuse
+	case strings.Contains(u, "AUTH") || strings.Contains(u, "IDOR") || strings.Contains(u, "BOLA") || strings.Contains(u, "BFLA") || strings.Contains(u, "JWT") || strings.Contains(u, "CSRF") || strings.Contains(u, "RACE") || strings.Contains(u, "CONCURRENCY"):
+		return ClassAuthBypass
+	case strings.Contains(u, "ARB_WRITE") || strings.Contains(u, "ARBITRARY_WRITE") || strings.Contains(u, "FILE_WRITE") || strings.Contains(u, "OVERWRITE"):
+		return ClassArbitraryWrite
+	case strings.Contains(u, "ARB_READ") || strings.Contains(u, "ARBITRARY_READ") || strings.Contains(u, "FILE_READ") || strings.Contains(u, "SQLI") || strings.Contains(u, "XXE") || strings.Contains(u, "LFI") || strings.Contains(u, "TRAVERSAL"):
+		return ClassArbitraryRead
+	case strings.Contains(u, "UAF") || strings.Contains(u, "USE_AFTER_FREE") || strings.Contains(u, "MEM") || strings.Contains(u, "OVERFLOW") || strings.Contains(u, "FORMAT_STRING") || strings.Contains(u, "DOUBLE_FREE") || strings.Contains(u, "HEAP") || strings.Contains(u, "STACK") || strings.Contains(u, "CORRUPTION"):
+		return ClassMemoryCorruption
+	case strings.Contains(u, "CODE_EXEC") || strings.Contains(u, "RCE") || strings.Contains(u, "CMDI") || strings.Contains(u, "DESERIAL") || strings.Contains(u, "SSTI") || strings.Contains(u, "COMMAND") || strings.Contains(u, "EXEC"):
+		return ClassCodeExecution
+	case strings.Contains(u, "INFO") || strings.Contains(u, "LEAK") || strings.Contains(u, "DISCLOS"):
+		return ClassInfoLeak
+	default:
+		return ClassInfoLeak
+	}
+}
 
 // Capability is what the attacker controls or has extracted upon triggering a primitive.
 type Capability struct {
@@ -132,7 +175,7 @@ func (g *PrimitiveGraph) HydrateFromStore(ctx context.Context) error {
 
 		p := Primitive{
 			ID:         fmt.Sprintf("prim_%d", row.ID),
-			Class:      PrimitiveClass(row.Class),
+			Class:      normalizePrimitiveClass(row.Class),
 			Name:       row.Name,
 			Confidence: row.Confidence,
 			State:      row.State,
@@ -157,27 +200,53 @@ func parseDBPrimitiveID(id string) (int64, bool) {
 	return n, true
 }
 
+func sanitizePrimitiveContext(in map[string]any) map[string]any {
+	if len(in) == 0 {
+		return in
+	}
+	const maxFieldBytes = 16384
+	out := make(map[string]any, len(in))
+	for k, v := range in {
+		if s, ok := v.(string); ok && len(s) > maxFieldBytes {
+			out[k] = s[:maxFieldBytes] + "...[truncated]"
+		} else {
+			out[k] = v
+		}
+	}
+	return out
+}
+
 // Register adds or updates a typed primitive in the graph, persisting to PostgreSQL if attached.
 func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 	g.mu.RLock()
 	ps := g.ps
 	taskID := g.taskID
-	var existing SnapshotList
-	_ = existing
 	g.mu.RUnlock()
 
 	if p.State == "" {
 		p.State = "active"
+	} else {
+		p.State = db.NormalizePrimitiveState(p.State)
 	}
 	if p.CreatedAt.IsZero() {
 		p.CreatedAt = time.Now()
 	}
+	p.Class = normalizePrimitiveClass(string(p.Class))
+	p.Context = sanitizePrimitiveContext(p.Context)
+	inferDefaultPrimitiveYields(&p)
 
-	// Persist new primitives to PostgreSQL outside the mutex lock so we obtain canonical row IDs.
+	// Persist new or updated primitives to PostgreSQL outside the mutex lock so we obtain canonical row IDs.
 	var insertedDBID int64
 	if ps != nil && taskID > 0 {
 		if existingID, isNumeric := parseDBPrimitiveID(p.ID); isNumeric {
 			insertedDBID = existingID
+			ctx := context.Background()
+			if p.Confidence != "" {
+				_ = ps.UpdateConfidence(ctx, existingID, p.Confidence)
+			}
+			if p.State != "" {
+				_ = ps.UpdateState(ctx, existingID, p.State)
+			}
 		} else if p.ID == "" {
 			var assetPtr *int64
 			if p.AssetID > 0 {
@@ -218,7 +287,15 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 	if p.ID == "" {
 		hashInput := fmt.Sprintf("%s:%s:%d:%d", p.Class, p.Name, p.SourceNode, p.AssetID)
 		sum := sha256.Sum256([]byte(hashInput))
-		p.ID = "prim_" + hex.EncodeToString(sum[:8])
+		p.ID = "prim_" + hex.EncodeToString(sum[:16])
+	}
+	if prev, ok := g.primitives[p.ID]; ok {
+		if p.Confidence == "" {
+			p.Confidence = prev.Confidence
+		}
+		if p.State == "active" && (strings.EqualFold(prev.State, "consumed") || strings.EqualFold(prev.State, "mitigated")) {
+			p.State = prev.State
+		}
 	}
 	g.primitives[p.ID] = p
 
@@ -339,13 +416,83 @@ func (g *PrimitiveGraph) List() []Primitive {
 	return out
 }
 
-// AvailableCapabilities aggregates all capabilities currently satisfied by registered primitives.
+// inferDefaultPrimitiveYields attaches canonical capability outputs when a primitive omits explicit yields
+// so discovered findings can compose automatically into downstream N-hop chains.
+func inferDefaultPrimitiveYields(p *Primitive) {
+	if p == nil || len(p.Yields) > 0 {
+		return
+	}
+	switch p.Class {
+	case ClassInfoLeak:
+		p.Yields = []Capability{
+			{Type: "BASE_ADDRESS", Key: "KASLR_SLIDE"},
+			{Type: "SECRET", Key: "LEAKED_CREDENTIAL"},
+		}
+	case ClassArbitraryRead:
+		p.Yields = []Capability{
+			{Type: "FILE_READ", Key: "SENSITIVE_FILE"},
+			{Type: "BASE_ADDRESS", Key: "MEMORY_MAP"},
+		}
+	case ClassSSRFPivot:
+		p.Yields = []Capability{
+			{Type: "INTERNAL_ACCESS", Key: "INTERNAL_NETWORK"},
+		}
+	case ClassAuthBypass:
+		p.Yields = []Capability{
+			{Type: "TOKEN", Key: "ADMIN_SESSION"},
+		}
+	case ClassMemoryCorruption:
+		p.Yields = []Capability{
+			{Type: "ARBITRARY_WRITE", Key: "MEMORY_OVERWRITE"},
+		}
+	case ClassArbitraryWrite:
+		p.Yields = []Capability{
+			{Type: "CODE_EXECUTION", Key: "CONTROL_FLOW"},
+		}
+	case ClassCredentialReuse:
+		p.Yields = []Capability{
+			{Type: "TOKEN", Key: "REUSED_CREDENTIAL"},
+			{Type: "AUTH_ACCESS", Key: "PRIVILEGED_SESSION"},
+		}
+	case ClassPrivEsc:
+		p.Yields = []Capability{
+			{Type: "EXECUTION", Key: "PRIVILEGED_EXECUTION"},
+			{Type: "AUTH_ACCESS", Key: "ROOT_OR_ADMIN"},
+		}
+	case ClassLateralMovement:
+		p.Yields = []Capability{
+			{Type: "INTERNAL_ACCESS", Key: "PIVOT_HOST_ACCESS"},
+			{Type: "SERVICE_ACCESS", Key: "LATERAL_TARGET"},
+		}
+	case ClassCodeExecution:
+		p.Yields = []Capability{
+			{Type: "EXECUTION", Key: "REMOTE_CODE_EXECUTION"},
+			{Type: "INTERNAL_ACCESS", Key: "HOST_PIVOT"},
+		}
+	case ClassXSS:
+		p.Yields = []Capability{
+			{Type: "CLIENT_EXECUTION", Key: "DOM_SCRIPT_EXECUTION"},
+			{Type: "TOKEN", Key: "SESSION_HIJACK"},
+		}
+	}
+}
+
+// AvailableCapabilities aggregates all capabilities currently satisfied by active/consumed (non-mitigated) primitives.
 func (g *PrimitiveGraph) AvailableCapabilities() map[string]Capability {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
 	caps := make(map[string]Capability)
-	for _, p := range g.primitives {
+	keys := make([]string, 0, len(g.primitives))
+	for id := range g.primitives {
+		keys = append(keys, id)
+	}
+	sort.Strings(keys)
+	for _, id := range keys {
+		p := g.primitives[id]
+		if strings.EqualFold(p.State, "mitigated") {
+			continue
+		}
 		for _, y := range p.Yields {
 			key := fmt.Sprintf("%s:%s", strings.ToUpper(y.Type), strings.ToUpper(y.Key))
 			caps[key] = y
@@ -354,29 +501,65 @@ func (g *PrimitiveGraph) AvailableCapabilities() map[string]Capability {
 	return caps
 }
 
-// FindChains computes paths leading to any primitive of the target class (e.g. ClassCodeExecution).
+// AvailableCapabilityProviders maps each canonical CAP:KEY to sorted matching active/consumed providers.
+func (g *PrimitiveGraph) AvailableCapabilityProviders() map[string][]Primitive {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.availableProvidersLocked()
+}
+
+func (g *PrimitiveGraph) availableProvidersLocked() map[string][]Primitive {
+	providers := make(map[string][]Primitive)
+	keys := make([]string, 0, len(g.primitives))
+	for id := range g.primitives {
+		keys = append(keys, id)
+	}
+	sort.Strings(keys)
+	for _, id := range keys {
+		p := g.primitives[id]
+		if strings.EqualFold(p.State, "mitigated") {
+			continue
+		}
+		for _, y := range p.Yields {
+			key := fmt.Sprintf("%s:%s", strings.ToUpper(y.Type), strings.ToUpper(y.Key))
+			providers[key] = append(providers[key], p)
+		}
+	}
+	return providers
+}
+
+// ResolveChainDependencies resolves transitive N-hop prerequisites for goal with backtracking.
+func (g *PrimitiveGraph) ResolveChainDependencies(goal Primitive) ([]Primitive, bool) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	providers := g.availableProvidersLocked()
+	return g.resolveDependenciesWithProviders(goal, providers, make(map[string]bool))
+}
+
+// FindChains computes paths leading to any active primitive of the target class (e.g. ClassCodeExecution).
+// Both "mitigated" and already settled "consumed" goals are skipped as top-level goals, while
+// "consumed" intermediates continue supplying Yields toward downstream multi-hop chains.
 func (g *PrimitiveGraph) FindChains(targetClass PrimitiveClass) []ExploitChain {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 
-	availableCaps := make(map[string]Capability)
-	for _, p := range g.primitives {
-		for _, y := range p.Yields {
-			key := fmt.Sprintf("%s:%s", strings.ToUpper(y.Type), strings.ToUpper(y.Key))
-			availableCaps[key] = y
-		}
-	}
-
+	providers := g.availableProvidersLocked()
 	var chains []ExploitChain
 
-	// Look for goal nodes matching targetClass
-	for _, goal := range g.primitives {
-		if goal.Class != targetClass {
+	keys := make([]string, 0, len(g.primitives))
+	for id := range g.primitives {
+		keys = append(keys, id)
+	}
+	sort.Strings(keys)
+
+	// Look for active goal nodes matching targetClass deterministically
+	for _, id := range keys {
+		goal := g.primitives[id]
+		if goal.Class != targetClass || strings.EqualFold(goal.State, "mitigated") || strings.EqualFold(goal.State, "consumed") {
 			continue
 		}
 
-		visited := make(map[string]bool)
-		steps, ready := g.resolveDependencies(goal, availableCaps, visited)
+		steps, ready := g.resolveDependenciesWithProviders(goal, providers, make(map[string]bool))
 		if ready {
 			chains = append(chains, ExploitChain{
 				GoalPrimitive: goal,
@@ -390,49 +573,76 @@ func (g *PrimitiveGraph) FindChains(targetClass PrimitiveClass) []ExploitChain {
 	return chains
 }
 
+func cloneVisitedMap(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src)+1)
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 // resolveDependencies recursively checks if requirements of a primitive can be fulfilled.
 func (g *PrimitiveGraph) resolveDependencies(p Primitive, availableCaps map[string]Capability, visited map[string]bool) ([]Primitive, bool) {
-	if visited[p.ID] {
-		return nil, false // Cycle detected
+	providers := make(map[string][]Primitive)
+	for _, prov := range g.primitives {
+		if strings.EqualFold(prov.State, "mitigated") {
+			continue
+		}
+		for _, y := range prov.Yields {
+			key := fmt.Sprintf("%s:%s", strings.ToUpper(y.Type), strings.ToUpper(y.Key))
+			providers[key] = append(providers[key], prov)
+		}
 	}
-	visited[p.ID] = true
+	for k := range providers {
+		sort.Slice(providers[k], func(i, j int) bool {
+			return providers[k][i].ID < providers[k][j].ID
+		})
+	}
+	return g.resolveDependenciesWithProviders(p, providers, visited)
+}
 
-	var prerequisiteSteps []Primitive
+func (g *PrimitiveGraph) resolveDependenciesWithProviders(p Primitive, providers map[string][]Primitive, visited map[string]bool) ([]Primitive, bool) {
+	if strings.EqualFold(p.State, "mitigated") || visited[p.ID] {
+		return nil, false // Mitigated or cycle detected
+	}
+	branchVisited := cloneVisitedMap(visited)
+	branchVisited[p.ID] = true
 
 	// If the primitive has no prerequisites, it's immediately triggerable
 	if len(p.Requires) == 0 {
 		return []Primitive{p}, true
 	}
 
-	// For each requirement, find a primitive that yields it
+	var prerequisiteSteps []Primitive
+
+	// For each requirement, backtrack across sorted providers using isolated branch visited state
 	for _, req := range p.Requires {
 		reqKey := fmt.Sprintf("%s:%s", strings.ToUpper(req.Type), strings.ToUpper(req.Key))
-		if _, ok := availableCaps[reqKey]; !ok {
-			return nil, false // Requirement not yet satisfied
+		cands := providers[reqKey]
+		if len(cands) == 0 {
+			return nil, false
 		}
-
-		// Find the upstream provider primitive
-		for _, provider := range g.primitives {
+		resolved := false
+		for _, provider := range cands {
 			if provider.ID == p.ID {
 				continue
 			}
-			for _, y := range provider.Yields {
-				yKey := fmt.Sprintf("%s:%s", strings.ToUpper(y.Type), strings.ToUpper(y.Key))
-				if yKey == reqKey {
-					subSteps, ok := g.resolveDependencies(provider, availableCaps, visited)
-					if ok {
-						prerequisiteSteps = append(prerequisiteSteps, subSteps...)
-					}
-					break
-				}
+			subSteps, ok := g.resolveDependenciesWithProviders(provider, providers, branchVisited)
+			if ok {
+				prerequisiteSteps = append(prerequisiteSteps, subSteps...)
+				resolved = true
+				break
 			}
+		}
+		if !resolved {
+			return nil, false
 		}
 	}
 
 	// Append self as the final step
 	prerequisiteSteps = append(prerequisiteSteps, p)
 
-	// Deduplicate steps preserving order
+	// Deduplicate steps preserving topological order
 	dedup := make([]Primitive, 0, len(prerequisiteSteps))
 	seen := make(map[string]bool)
 	for _, step := range prerequisiteSteps {

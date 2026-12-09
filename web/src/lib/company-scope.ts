@@ -77,21 +77,61 @@ function looksLikeIPAddress(value: string): boolean {
   return trimmed.includes(".") && /^[0-9.]+$/.test(trimmed);
 }
 
-function domainHostname(value: string): string | null {
+function parseDomainHost(value: string): { hostname: string; wildcard: boolean } | null {
   try {
-    let candidate = value;
-    if (value.startsWith("//")) candidate = `http:${value}`;
-    else if (!value.includes("://")) candidate = `http://${value}`;
-    const url = new URL(candidate);
-    return (
+    if (!value || /\s/.test(value)) return null;
+    let scheme = "http://";
+    let rest = value;
+    const schemeMatch = value.match(/^([a-z][a-z0-9+.-]*:\/\/)(.*)$/i);
+    if (schemeMatch) {
+      scheme = schemeMatch[1];
+      rest = schemeMatch[2];
+    } else if (value.startsWith("//")) {
+      rest = value.slice(2);
+    }
+
+    const pathIndex = rest.search(/[/?#]/);
+    const authority = pathIndex >= 0 ? rest.slice(0, pathIndex) : rest;
+    const suffix = pathIndex >= 0 ? rest.slice(pathIndex) : "";
+    const atIndex = authority.lastIndexOf("@");
+    const userinfo = atIndex >= 0 ? authority.slice(0, atIndex + 1) : "";
+    const hostPort = atIndex >= 0 ? authority.slice(atIndex + 1) : authority;
+    if (!hostPort || hostPort.startsWith("[")) {
+      const url = new URL(`${scheme}${rest}`);
+      const hostname =
+        url.hostname
+          .replace(/^\[|\]$/g, "")
+          .replace(/\.$/, "")
+          .toLowerCase() || null;
+      return hostname ? { hostname, wildcard: false } : null;
+    }
+
+    const colonIndex = hostPort.lastIndexOf(":");
+    let rawHost = colonIndex >= 0 ? hostPort.slice(0, colonIndex) : hostPort;
+    const portPart = colonIndex >= 0 ? hostPort.slice(colonIndex) : "";
+    let wildcard = false;
+    while (rawHost.startsWith("*.")) {
+      wildcard = true;
+      rawHost = rawHost.slice(2);
+    }
+    if (!rawHost || rawHost.includes("*")) return null;
+
+    const url = new URL(`${scheme}${userinfo}${rawHost}${portPart}${suffix}`);
+    const hostname =
       url.hostname
         .replace(/^\[|\]$/g, "")
         .replace(/\.$/, "")
-        .toLowerCase() || null
-    );
+        .toLowerCase() || null;
+    if (!hostname) return null;
+    if (wildcard && ipVersion(hostname) !== null) return null;
+    return { hostname, wildcard };
   } catch {
     return null;
   }
+}
+
+function domainHostname(value: string): string | null {
+  return parseDomainHost(value)?.hostname ?? null;
 }
 
 export function companyScopeRuleError(rule: CompanyScopeRule): string {
@@ -158,10 +198,12 @@ export function classifyCompanyScopeLine(
   if (ipVersion(value) !== null) return { line, rule: { kind: "ip", value } };
   if (looksLikeIPAddress(value)) return { line, error: "请输入有效 IP" };
 
-  const looksLikeDomain = value.includes("://") || (!/\s/.test(value) && value.includes("."));
+  const looksLikeDomain = value.includes("://") || (!/\s/.test(value) && (value.includes(".") || value.includes("*")));
   if (looksLikeDomain) {
-    const hostname = domainHostname(value);
-    if (hostname && ipVersion(hostname) !== null) return { line, rule: { kind: "ip", value: hostname } };
+    const parsed = parseDomainHost(value);
+    if (parsed && !parsed.wildcard && ipVersion(parsed.hostname) !== null) {
+      return { line, rule: { kind: "ip", value: parsed.hostname } };
+    }
     const rule: CompanyScopeRule = { kind: "domain", value };
     const error = companyScopeRuleError(rule);
     return error ? { line, error } : { line, rule };

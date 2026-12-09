@@ -219,9 +219,20 @@ def main():
     total_applied = 0
     all_success = True
 
+    target_root = os.path.realpath(args.target_dir)
     for p in patches:
         rel_path = p["new_path"] or p["old_path"]
-        abs_path = os.path.join(args.target_dir, rel_path)
+        if not rel_path or os.path.isabs(rel_path):
+            print(json.dumps({"status": "error", "message": f"Rejected non-relative patch path: {rel_path}"}))
+            sys.exit(1)
+        abs_path = os.path.realpath(os.path.join(target_root, rel_path))
+        try:
+            common = os.path.commonpath([target_root, abs_path])
+        except ValueError:
+            common = ""
+        if common != target_root:
+            print(json.dumps({"status": "error", "message": f"Rejected path traversal outside target_dir: {rel_path}"}))
+            sys.exit(1)
         total_hunks += len(p["hunks"])
 
         orig_lines = []

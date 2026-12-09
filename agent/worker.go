@@ -14,7 +14,9 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/sandbox"
+	"github.com/Autumn-27/artex/telemetry"
 	"github.com/Autumn-27/norma/agentcore"
+	"go.opentelemetry.io/otel/attribute"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -54,8 +56,14 @@ type WebSearchOpts struct {
 }
 
 type Worker struct {
-	findingRecorder FindingRecorder
-	primitiveStore  *db.PrimitiveStore
+	findingRecorder  FindingRecorder
+	findingAuditor   FindingAuditor
+	artifactRecorder ArtifactRecorder
+	taskCredResolver TaskCredentialResolver
+	taskAuthBlock    string
+	programProfile   *db.ProgramProfile
+	visionFn         func() bool
+	primitiveStore   *db.PrimitiveStore
 	prov            llm.Provider
 	model           string
 	workDir         string
@@ -90,6 +98,23 @@ type Worker struct {
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
 }
+
+// SetArtifactRecorder injects the host-backed evidence artifact recorder.
+func (w *Worker) SetArtifactRecorder(r ArtifactRecorder) { w.artifactRecorder = r }
+
+// SetTaskCredentialResolver injects the task credential pool resolver.
+func (w *Worker) SetTaskCredentialResolver(r TaskCredentialResolver) { w.taskCredResolver = r }
+
+// SetTaskAuthBlock injects a summary block of task authentication credentials (IDs/roles/status only).
+func (w *Worker) SetTaskAuthBlock(block string) { w.taskAuthBlock = block }
+
+// SetProgramProfile injects the SRC/bounty program profile for egress/rate/prompt rules.
+func (w *Worker) SetProgramProfile(p *db.ProgramProfile) { w.programProfile = p }
+
+// SetVision wires the dynamic resolver reporting whether the current profile supports image inputs.
+func (w *Worker) SetVision(fn func() bool) { w.visionFn = fn }
+
+func (w *Worker) vision() bool { return w.visionFn != nil && w.visionFn() }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
 // Worker slots are reusable, so the intent id (rather than work#N) is the
@@ -318,12 +343,27 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
+func workerEgressBlock(proxyAddr string) string {
+	if strings.TrimSpace(proxyAddr) == "" {
+		return ""
+	}
+	return "\n\n**出口代理（必须遵守）**：当前任务流量统一走 " + proxyAddr + "（curl/python/git 等自动继承 HTTP(S)_PROXY；后台 job_start 同样继承）。" +
+		"以下工具对 env 支持不稳，必须显式传代理：sqlmap 用 `--proxy=\"$EGRESS_PROXY\"`，" +
+		"ffuf 用 `-proxy \"$EGRESS_PROXY\"`，nuclei 用 `-proxy \"$EGRESS_PROXY\"`，" +
+		"httpx 用 `-http-proxy \"$EGRESS_PROXY\"`，dalfox 用 `--proxy \"$EGRESS_PROXY\"`。" +
+		"禁止用 `--noproxy '*'`、`trust_env=False`、`proxies={}` 等方式绕过出口（会丢失流量证据并暴露真实 IP）；" +
+		"若出口不通，先用 proxy_status 查看池状态/上报坏出口。后台任务用 job_start（Monitor 不继承代理环境）。"
+}
+
 func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
-	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
-	// caCert is present only when the recording MITM is on, which is exactly when
-	// the traffic_* tools are registered — so it gates the traffic-tool note.
-	// Optional finding guidance is added for every role after tool resolution.
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+	return workerSystemWith(proxyAddr, caCert, dataDir, runDir, ProfilePrompt{})
+}
+
+func workerSystemWith(proxyAddr, caCert, dataDir, runDir string, pp ProfilePrompt) string {
+	out, _ := RuntimeSystem("worker", workerDefaultTmpl,
+		WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()}, pp,
+		WorkerTailOptions(proxyAddr, caCert, runDir))
+	return out
 }
 
 // renderIntentTask formats the claimed intent for the worker's launch USER message:
@@ -394,6 +434,7 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
+	tsx.SetFindingAuditor(w.findingAuditor)
 	tsx.SetTaskID(taskID)
 	if w.primitiveStore != nil {
 		tsx.SetPrimitiveStore(w.primitiveStore)
@@ -412,6 +453,12 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 
 	// Resolve specialist persona and domain-tailored tool matrix for this intent
 	role := ResolveSpecialist(intent)
+	ctx, span := telemetry.Start(ctx, "artex.worker",
+		attribute.String("agent.role", string(role)),
+		attribute.Int64("task.id", taskID),
+		attribute.Int64("intent.id", intent.ID),
+	)
+	defer span.End()
 
 	// base = specialist worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
@@ -420,7 +467,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
 	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, Kind: KindWorker})
+	ctx = WithToolQuery(ctx, intentToolQuery(intent))
 	agentKey := "worker"
 	if role != RoleGeneral {
 		agentKey = string("worker_" + role)
@@ -436,13 +484,33 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// worker 有。仅【全局态势 overview】留在启动 user 消息里——它可降级、容忍 stale，压掉无碍。
 	// 本次意图的专属工作目录 <workDir>/tasks/<taskID>/i<intentID>，引擎侧先建好。
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	tsx.SetRunDir(runDir)
+	tsx.SetEgressProxy(w.proxyAddr, w.proxyCACert)
+	tsx.SetVision(w.vision())
+	tsx.SetProgramProfile(w.programProfile)
+	tsx.SetArtifactRecorder(w.artifactRecorder)
+	tsx.SetTaskCredentialResolver(w.taskCredResolver)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	taskRoot := filepath.Join(w.workDir, "tasks", strconv.FormatInt(taskID, 10))
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(w.workDir, runDir, taskRoot))
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := SpecialistSystem(role, w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	sysBody := SpecialistSystemWith(role, w.proxyAddr, w.proxyCACert, w.workDir, runDir, ProfilePromptFrom(ctx))
+	sysBody += ProgramProfileBlock(w.programProfile)
+	if w.taskAuthBlock != "" {
+		sysBody += w.taskAuthBlock
+	}
+	if w.vision() {
+		sysBody += visionGuidance
+	}
+	sysBody += artifactGuidance
+	sysBody += toolRoutingBlock(ts, intent, 5)
+	sysBody += recentLessonsBlock(ts, intent, 3)
+	if taskID > 0 {
+		sysBody += GetTaskBlackboard(taskID).RenderFailureIntelligencePrompt("")
+	}
+	sysBody += autopilotTail(ctx, autopilotWorkerGuidance)
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,worker 执行时严格遵守
 	}
@@ -452,7 +520,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
 				if b, err := json.Marshal(assets); err == nil {
-					sysBody += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
+					sysBody += "\n\n本意图 asset_ids 对应的目标资产：\n" + wrapUntrustedData("db_task_assets", string(b))
 				}
 				// 意图明确针对的这些资产 → 自动纳入任务测试范围（与 insertAssets 同一套
 				// 保守粒度）。upsertTaskScope 的 ON CONFLICT DO NOTHING + uq_task_scope
@@ -471,9 +539,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
-	settle := wrapupSettlement("worker", []string{"Bash"})
+	disabledDuringSettle := settlementDisabledTools()
+	settle := wrapupSettlement(agentKey, disabledDuringSettle)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
+		settle = wrapupSettlementForTask(agentKey, disabledDuringSettle, clamped)
 	}
 	opts := agentcore.Options{
 		Provider:        w.prov,
@@ -518,7 +587,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
-		opts.Hooks = hooks
+		opts.Hooks = wrapToolLog(hooks, KindWorker, fmt.Sprintf("%s · #%d", name, intent.ID))
+	} else {
+		opts.Hooks = toolLogSink(KindWorker)
 	}
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx

@@ -215,3 +215,51 @@ func TestBootstrapAdmissionClearsQueuedPauseBarrier(t *testing.T) {
 		t.Fatal("bootstrap admission left the queued task behind the pause barrier")
 	}
 }
+
+func TestEnginePauseSuspendsCRSAndNotifyCRSEvent(t *testing.T) {
+	e := NewEngine(nil)
+	task := &Task{ID: "99203", notify: make(chan struct{}, 2)}
+	defer agent.CloseTaskCRSRuntime(99203)
+
+	rt := agent.GetTaskCRSRuntime(99203, nil)
+	rt.SetEventNotifier(task.NotifyCRSEvent)
+	rt.PG.Register(agent.Primitive{
+		Class:      agent.ClassInfoLeak,
+		Name:       "Seed Primitive",
+		Confidence: "observed",
+	})
+
+	// Coalesced duplicate NotifyCRSEvent must push exactly one trigger
+	task.NotifyCRSEvent("crs_fuzz_crash", "crash#1")
+	task.NotifyCRSEvent("crs_fuzz_crash", "crash#1")
+	trigs := task.drainTriggers()
+	if len(trigs) != 1 || trigs[0].Kind != "crs_fuzz_crash" {
+		t.Fatalf("expected 1 coalesced crs_fuzz_crash trigger, got %+v", trigs)
+	}
+	// Drain initial notify channel token
+	select {
+	case <-task.notify:
+	default:
+	}
+
+	// Pause suspends CRS runtime events cleanly without clearing PG primitives
+	e.Pause(task.ID, agent.AbortPausedByUser)
+	rt.EmitEvent("crs_fuzz_stagnation", "s1", "stagnated during pause")
+	if tr := task.drainTriggers(); len(tr) != 0 {
+		t.Fatalf("expected 0 triggers emitted while paused, got %+v", tr)
+	}
+	if len(rt.PG.List()) != 1 {
+		t.Fatalf("expected Pause to preserve PG primitives, got %d", len(rt.PG.List()))
+	}
+
+	// Resume re-arms CRS runtime notifications
+	e.Resume(task)
+	select {
+	case <-task.notify:
+	default:
+	}
+	rt.EmitEvent("crs_api_anomaly", "api_s1", "anomaly after resume")
+	if tr := task.drainTriggers(); len(tr) != 1 || tr[0].Kind != "crs_api_anomaly" {
+		t.Fatalf("expected resumed NotifyCRSEvent to deliver crs_api_anomaly, got %+v", tr)
+	}
+}

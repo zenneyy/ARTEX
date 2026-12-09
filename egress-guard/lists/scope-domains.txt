@@ -1,0 +1,5 @@
+# 评估范围：目标域名后缀（一行一个）。所有子域自动放行，新发现的资产无需改清单。
+# ⚠ 本文件由 scripts/egress_guard_sync.sh 从 PostgreSQL task_scope 表自动生成，
+#    手工修改会被下次同步覆盖；需要手工追加时请改 egress-guard/lists/base-domains.txt。
+#    同步/热重载：./scripts/egress_guard_sync.sh
+# example.com

@@ -10,6 +10,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -20,7 +21,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/llmrec"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
@@ -73,7 +76,12 @@ type Config struct {
 	// 等,见 WorkerSessionID)。用于某些按 session-id 头做提示缓存/粘性路由的网关。
 	// 空 = 不发送。值由 transcript.WithSessionID 挂在请求 context 上,由 RoundTripper
 	// 读取填入,因此同一共享 provider 也能按会话发出不同的头值。
+	// SessionHeaderKey,非空时,让每次 LLM 请求带上一个自定义 HTTP 头...
 	SessionHeaderKey string
+	// UserAgent, when non-empty, replaces the User-Agent header on outgoing LLM requests.
+	UserAgent string
+	// Vision indicates whether the resolved profile accepts image input blocks.
+	Vision bool
 	// Retry 是该配置解析后的重试参数(profile 覆盖 → 全局策略 → 内置默认,由
 	// server 侧解析)。三层的含义见 RetryConfig;零值 = 完全沿用内置默认。
 	Retry RetryConfig
@@ -103,24 +111,49 @@ type RetryConfig struct {
 // threshold math (window − summary reserve − buffer) would go non-positive and
 // compaction would fire every turn; above the cap it would never fire.
 const (
-	defaultWindowK = 200  // unset → assume a 200K window (Claude default)
-	minWindowK     = 32   // floor so effectiveWindow stays comfortably positive
-	maxWindowK     = 1000 // cap at 1M tokens (user request)
+	DefaultContextWindowK = 200  // unset → assume 200K unless model suffix/family is known
+	MinContextWindowK     = 32   // floor so effectiveWindow stays comfortably positive
+	MaxContextWindowK     = 2048 // allow 1024K+ (e.g. deepseek-v4.1-flash) and 2M-class models
 )
+
+// InferModelContextWindowK returns a sensible K-token context window default for
+// models whose full window exceeds 200K when ContextWindowK is left unset (<= 0).
+func InferModelContextWindowK(model string) int {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case m == "":
+		return DefaultContextWindowK
+	case strings.Contains(m, "deepseek-v4.1"),
+		strings.Contains(m, "deepseek-v4"),
+		strings.Contains(m, "1024k"),
+		strings.Contains(m, "1m"),
+		strings.Contains(m, "gemini-2"),
+		strings.Contains(m, "gemini-1.5"),
+		strings.Contains(m, "gpt-4.1"):
+		return 1024
+	case strings.Contains(m, "deepseek-chat"),
+		strings.Contains(m, "deepseek-reasoner"),
+		strings.Contains(m, "gpt-4o"):
+		return 128
+	default:
+		return DefaultContextWindowK
+	}
+}
 
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
-// a 200K default; otherwise clamped to [32K, 1M] so compaction stays effective.
+// inferred from Model (e.g. 1024K for deepseek-v4.1-flash, 200K otherwise);
+// otherwise clamped to [MinContextWindowK, MaxContextWindowK] cleanly.
 func (c Config) CompactionWindow() int {
 	k := c.ContextWindowK
 	if k <= 0 {
-		k = defaultWindowK
+		k = InferModelContextWindowK(c.Model)
 	}
-	if k < minWindowK {
-		k = minWindowK
+	if k < MinContextWindowK {
+		k = MinContextWindowK
 	}
-	if k > maxWindowK {
-		k = maxWindowK
+	if k > MaxContextWindowK {
+		k = MaxContextWindowK
 	}
 	return k * 1000
 }
@@ -130,7 +163,7 @@ func (c Config) CompactionWindow() int {
 // is set on Options.Compaction.
 func compactionConfig(windowTokens int) *compaction.Config {
 	if windowTokens <= 0 {
-		windowTokens = defaultWindowK * 1000
+		windowTokens = DefaultContextWindowK * 1000
 	}
 	return &compaction.Config{ContextWindow: windowTokens}
 }
@@ -250,14 +283,37 @@ func (c Config) Provider() string {
 	return "anthropic"
 }
 
-// NewProvider builds an llm.Provider from the config. When a rate is set, the
-// limiter lives on the single provider instance — so planner + all workers +
-// main agent (which share this provider) are bounded by one shared rate limit.
+// NewProvider builds a resilient llm.Provider from the config wrapped with
+// stream idle watchdog protection and automatic thinking_fallback recovery.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	if k := strings.TrimSpace(c.APIKey); k != "" {
+		config.RegisterSecret(k)
+	}
+	if p := strings.TrimSpace(c.Proxy); p != "" {
+		config.RegisterSecret(p)
+	}
+	client, err := quotaAwareHTTPClientWithUA(c.Proxy, c.SessionHeaderKey, c.UserAgent)
 	if err != nil {
 		return nil, err
 	}
+	primary, err := c.newRawProvider(client)
+	if err != nil {
+		return nil, err
+	}
+	primary = VisionGuard(GuardRefusal(primary), c.Vision)
+	fallbackCfg := c
+	fallbackCfg.ThinkingType = ""
+	fallbackCfg.ReasoningEffort = ""
+	fallback, ferr := fallbackCfg.newRawProvider(client)
+	if ferr != nil {
+		fallback = nil
+	} else {
+		fallback = VisionGuard(GuardRefusal(fallback), c.Vision)
+	}
+	return NewResilientProvider(primary, fallback), nil
+}
+
+func (c Config) newRawProvider(client *http.Client) (llm.Provider, error) {
 	lc := llm.Config{
 		Format:     c.Format,
 		BaseURL:    c.BaseURL,
@@ -280,7 +336,11 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
 	}
-	return llm.NewProvider(lc)
+	prov, err := llm.NewProvider(lc)
+	if err != nil {
+		return nil, err
+	}
+	return withWireImageEncoding(prov), nil
 }
 
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
@@ -333,9 +393,14 @@ type quotaAwareTransport struct {
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
 	sessionHeaderKey string
+	userAgent        string
 }
 
 func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.userAgent != "" {
+		req.Header.Set("User-Agent", t.userAgent)
+	}
+	rewriteWireImages(req)
 	// Custom session-id header: name is user-configured, value is THIS run's
 	// session id (norma stashes it on the context via transcript.WithSessionID).
 	// Stable across a session's turns and distinct across sessions — exactly what
@@ -398,7 +463,12 @@ func requestBodySnapshot(req *http.Request) string {
 }
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
+	return quotaAwareHTTPClientWithUA(proxy, sessionHeaderKey, "")
+}
+
+func quotaAwareHTTPClientWithUA(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = sandbox.SSRFProtectedDialContext(false)
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量
@@ -416,7 +486,184 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), userAgent: sanitizeUserAgent(userAgent)}}, nil
+}
+
+func sanitizeUserAgent(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '\t' || r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// rewriteWireImages expands synthetic __ARTEX_IMAGE__:data:... text blocks back into
+// native OpenAI / OpenAI-Responses / Anthropic image objects right before wire dispatch.
+func rewriteWireImages(req *http.Request) {
+	if req == nil || req.GetBody == nil {
+		return
+	}
+	rc, err := req.GetBody()
+	if err != nil {
+		return
+	}
+	raw, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || !bytes.Contains(raw, []byte(wireImagePrefix)) {
+		return
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return
+	}
+	path := ""
+	if req.URL != nil {
+		path = req.URL.Path
+	}
+	mode := "openai"
+	if strings.HasSuffix(path, "/responses") {
+		mode = "responses"
+	} else if strings.Contains(path, "/messages") {
+		mode = "anthropic"
+	}
+	if !rewriteImageJSONNode(payload, mode) {
+		return
+	}
+	updated, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	req.Body = io.NopCloser(bytes.NewReader(updated))
+	req.ContentLength = int64(len(updated))
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(updated)), nil
+	}
+}
+
+func rewriteImageJSONNode(v any, mode string) bool {
+	changed := false
+	switch node := v.(type) {
+	case map[string]any:
+		if s, ok := node["content"].(string); ok && strings.Contains(s, wireImagePrefix) {
+			if parts := splitWireImageParts(s, mode); len(parts) > 0 {
+				node["content"] = parts
+				changed = true
+			}
+		}
+		if text, ok := node["text"].(string); ok && strings.HasPrefix(text, wireImagePrefix) && strings.HasSuffix(text, wireImageSuffix) {
+			dataURI := strings.TrimSuffix(strings.TrimPrefix(text, wireImagePrefix), wireImageSuffix)
+			if imgObj, ok := buildWireImagePart(dataURI, mode); ok {
+				for k := range node {
+					delete(node, k)
+				}
+				for k, val := range imgObj {
+					node[k] = val
+				}
+				return true
+			}
+		}
+		for k, child := range node {
+			if arr, ok := child.([]any); ok && (k == "content" || k == "input") {
+				var expanded []any
+				arrChanged := false
+				for _, elem := range arr {
+					if obj, ok := elem.(map[string]any); ok {
+						if t, ok := obj["text"].(string); ok && strings.Contains(t, wireImagePrefix) && !(strings.HasPrefix(t, wireImagePrefix) && strings.HasSuffix(t, wireImageSuffix) && strings.Count(t, wireImagePrefix) == 1) {
+							if parts := splitWireImageParts(t, mode); len(parts) > 0 {
+								for _, p := range parts {
+									expanded = append(expanded, p)
+								}
+								arrChanged = true
+								changed = true
+								continue
+							}
+						}
+					}
+					if rewriteImageJSONNode(elem, mode) {
+						changed = true
+					}
+					expanded = append(expanded, elem)
+				}
+				if arrChanged {
+					node[k] = expanded
+				}
+				continue
+			}
+			if rewriteImageJSONNode(child, mode) {
+				changed = true
+			}
+		}
+	case []any:
+		for _, child := range node {
+			if rewriteImageJSONNode(child, mode) {
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func buildWireImagePart(dataURI, mode string) (map[string]any, bool) {
+	mime, b64, _, ok := ParseImageBlock(llm.ContentBlock{Type: BlockImage, Text: dataURI})
+	if !ok {
+		return nil, false
+	}
+	switch mode {
+	case "anthropic":
+		return map[string]any{
+			"type":   "image",
+			"source": map[string]any{"type": "base64", "media_type": mime, "data": b64},
+		}, true
+	case "responses":
+		return map[string]any{
+			"type":      "input_image",
+			"image_url": dataURI,
+		}, true
+	default:
+		return map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]any{"url": dataURI},
+		}, true
+	}
+}
+
+func splitWireImageParts(s, mode string) []map[string]any {
+	var parts []map[string]any
+	textType := "text"
+	if mode == "responses" {
+		textType = "input_text"
+	}
+	for len(s) > 0 {
+		idx := strings.Index(s, wireImagePrefix)
+		if idx < 0 {
+			if s != "" {
+				parts = append(parts, map[string]any{"type": textType, "text": s})
+			}
+			break
+		}
+		if idx > 0 {
+			parts = append(parts, map[string]any{"type": textType, "text": s[:idx]})
+		}
+		rest := s[idx+len(wireImagePrefix):]
+		end := strings.Index(rest, wireImageSuffix)
+		if end < 0 {
+			parts = append(parts, map[string]any{"type": textType, "text": s[idx:]})
+			break
+		}
+		dataURI := rest[:end]
+		if imgObj, ok := buildWireImagePart(dataURI, mode); ok {
+			parts = append(parts, imgObj)
+		} else {
+			parts = append(parts, map[string]any{"type": textType, "text": s[idx : idx+len(wireImagePrefix)+end+len(wireImageSuffix)]})
+		}
+		s = rest[end+len(wireImageSuffix):]
+	}
+	return parts
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a

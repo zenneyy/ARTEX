@@ -452,6 +452,26 @@ func nodeConfidence(n *db.Node) string {
 	return ""
 }
 
+func nodeStructuredMeta(n *db.Node) string {
+	if n == nil || len(n.Payload) == 0 {
+		return ""
+	}
+	var p map[string]any
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return ""
+	}
+	var parts []string
+	for _, k := range []string{"url", "target", "endpoint", "vulnclass", "vuln_class", "severity", "dimension", "specialist"} {
+		if v, ok := p[k].(string); ok && strings.TrimSpace(v) != "" {
+			parts = append(parts, fmt.Sprintf("%s=%s", k, strings.TrimSpace(v)))
+		}
+	}
+	if aids, ok := p["asset_ids"].([]any); ok && len(aids) > 0 {
+		parts = append(parts, fmt.Sprintf("asset_ids=%v", aids))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // buildCompressionInput renders the connected sub-graph for the §4 prompt:
 // member nodes (summary + id + kind + state + confidence), the internal blood
 // edges among members, and — for a §3.1 shared-parent group — the anchor parents
@@ -476,6 +496,9 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, nodeSummary(n))
 		if conf := nodeConfidence(n); conf != "" {
 			line += fmt.Sprintf(" (confidence=%s)", conf)
+		}
+		if meta := nodeStructuredMeta(n); meta != "" {
+			line += " {" + meta + "}"
 		}
 		sb.WriteString(line)
 		sb.WriteByte('\n')

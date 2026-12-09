@@ -12,6 +12,7 @@ import sys
 import re
 import json
 import argparse
+from collections import defaultdict
 from pathlib import Path
 
 # Add scripts directory to path to import tree_sitter_engine
@@ -99,10 +100,16 @@ class ProgramSlicer:
         func_start = enclosing_func["start_line"]
         func_end = enclosing_func["end_line"]
 
-        # Map assignments and branches by line
-        assignments_by_line = {a["line"]: a for a in enclosing_func.get("assignments", [])}
-        branches_by_line = {b["line"]: b for b in enclosing_func.get("branches", [])}
-        calls_by_line = {c["line"]: c for c in enclosing_func.get("calls", [])}
+        # Multi-entry per-line mappings so same-line statements (a = x; b = a;) never overwrite each other
+        assignments_by_line = defaultdict(list)
+        for a in enclosing_func.get("assignments", []):
+            assignments_by_line[a["line"]].append(a)
+        branches_by_line = defaultdict(list)
+        for b in enclosing_func.get("branches", []):
+            branches_by_line[b["line"]].append(b)
+        calls_by_line = defaultdict(list)
+        for c in enclosing_func.get("calls", []):
+            calls_by_line[c["line"]].append(c)
 
         if direction in ["backward", "bidirectional"]:
             # Backward traversal from target_line down to func_start
@@ -111,32 +118,39 @@ class ProgramSlicer:
 
             while current_line >= func_start and len(slice_line_set) < max_depth + 1:
                 line_text = self.raw_lines[current_line - 1].strip() if 1 <= current_line <= len(self.raw_lines) else ""
-                matched_line = False
 
-                # A. Check assignment definition
-                if current_line in assignments_by_line:
-                    assign = assignments_by_line[current_line]
-                    if assign["target"] in work_vars:
+                # A. Check all assignment definitions on current_line in reverse order
+                for assign in reversed(assignments_by_line.get(current_line, [])):
+                    raw_t = str(assign.get("raw_target") or assign["target"])
+                    tgt_ids = extract_identifiers(raw_t) | {assign["target"]}
+                    if tgt_ids.intersection(work_vars):
                         slice_line_set.add(current_line)
-                        matched_line = True
                         def_use_chain.append({
                             "line": current_line,
                             "var": assign["target"],
                             "expr": assign["expr"]
                         })
-                        # Remove defined var, add RHS variables to worklist
-                        work_vars.discard(assign["target"])
+                        if not assign.get("is_compound"):
+                            work_vars.discard(assign["target"])
                         rhs_vars = extract_identifiers(assign["expr"])
                         work_vars.update(rhs_vars)
 
-                # B. Check control dependencies (branches that encompass target)
-                if current_line in branches_by_line:
-                    branch = branches_by_line[current_line]
-                    # If any branch condition shares variables or immediately precedes slice statements
+                # B. Check control dependencies (only branches whose block encloses target_line or shares vars)
+                for branch in branches_by_line.get(current_line, []):
                     b_vars = extract_identifiers(branch["condition"])
-                    if b_vars.intersection(work_vars) or any(l > current_line for l in slice_line_set):
+                    encloses_target = False
+                    if 1 <= current_line <= len(self.raw_lines):
+                        open_depth = 0
+                        for chk_l in range(current_line, target_line + 1):
+                            chk_txt = self.raw_lines[chk_l - 1]
+                            open_depth += chk_txt.count("{") - chk_txt.count("}")
+                            if chk_l < target_line and open_depth <= 0 and "{" in self.raw_lines[current_line - 1]:
+                                encloses_target = False
+                                break
+                        else:
+                            encloses_target = open_depth > 0
+                    if b_vars.intersection(work_vars) or encloses_target:
                         slice_line_set.add(current_line)
-                        matched_line = True
                         control_predicates.append({
                             "line": current_line,
                             "condition": branch["condition"],
@@ -145,20 +159,20 @@ class ProgramSlicer:
                         work_vars.update(b_vars)
 
                 # C. Check call sites that might define variables via out-parameters or return values
-                if current_line in calls_by_line:
-                    call = calls_by_line[current_line]
+                for call in calls_by_line.get(current_line, []):
                     call_vars = extract_identifiers(call["raw_call"])
                     if call_vars.intersection(work_vars):
                         slice_line_set.add(current_line)
-                        matched_line = True
                         work_vars.update(call_vars)
 
                 current_line -= 1
 
             # Check if any remaining work variables are function parameters
-            for p in enclosing_func.get("parameters", []):
+            for p_idx, p in enumerate(enclosing_func.get("parameters", [])):
                 if p["name"] in work_vars or p["name"] in active_vars:
-                    tainted_parameters.append(p)
+                    p_rec = dict(p)
+                    p_rec["param_index"] = p_idx
+                    tainted_parameters.append(p_rec)
 
         if direction in ["forward", "bidirectional"]:
             # Forward traversal from target_line up to func_end
@@ -166,10 +180,7 @@ class ProgramSlicer:
             current_line = target_line + 1
 
             while current_line <= func_end and len(slice_line_set) < max_depth * 2:
-                line_text = self.raw_lines[current_line - 1].strip() if 1 <= current_line <= len(self.raw_lines) else ""
-
-                if current_line in assignments_by_line:
-                    assign = assignments_by_line[current_line]
+                for assign in assignments_by_line.get(current_line, []):
                     rhs_vars = extract_identifiers(assign["expr"])
                     if fwd_vars.intersection(rhs_vars):
                         slice_line_set.add(current_line)
@@ -180,9 +191,8 @@ class ProgramSlicer:
                             "expr": assign["expr"]
                         })
 
-                if current_line in calls_by_line:
-                    call = calls_by_line[current_line]
-                    for arg in call["args"]:
+                for call in calls_by_line.get(current_line, []):
+                    for arg in call.get("args", []):
                         if fwd_vars.intersection(extract_identifiers(arg)):
                             slice_line_set.add(current_line)
                             break
@@ -197,6 +207,23 @@ class ProgramSlicer:
                 line_str = self.raw_lines[l - 1]
                 indicator = "==>" if l == target_line else "   "
                 formatted_snippets.append(f"{indicator} L{l:4d}: {line_str}")
+
+        interprocedural_callers = []
+        if tainted_parameters:
+            fn_name = enclosing_func["name"]
+            param_indices = {tp["param_index"] for tp in tainted_parameters if "param_index" in tp}
+            for caller_fn in self.ast_data.get("functions", []):
+                if caller_fn["name"] == fn_name:
+                    continue
+                for call in caller_fn.get("calls", []):
+                    if call["callee"].split("::")[-1].split(".")[-1] == fn_name:
+                        bound_args = [call["args"][idx_p] for idx_p in sorted(param_indices) if idx_p < len(call.get("args", []))]
+                        interprocedural_callers.append({
+                            "caller": caller_fn["name"],
+                            "file": self.file_path,
+                            "line": call["line"],
+                            "bound_args": bound_args,
+                        })
 
         return {
             "status": "success",
@@ -214,7 +241,8 @@ class ProgramSlicer:
             "formatted_code": "\n".join(formatted_snippets),
             "control_predicates": control_predicates,
             "def_use_chain": def_use_chain,
-            "tainted_parameters": tainted_parameters
+            "tainted_parameters": tainted_parameters,
+            "interprocedural_callers": interprocedural_callers,
         }
 
 def main():

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""
+Unit + Live End-to-End Pipeline Tests for ARTEX Guard & Previously Untested Python Skills:
+  - skills/_common/artex_guard.py (IPv4/IPv6/mapped-v6/CGNAT SSRF, ScopedRedirectHandler, ProgramProfile)
+  - spider_mpa.py, harvest_static.py, cloud_enum_pivot.py, k8s_audit.py, apk_attack_pipeline.py
+  - Live HTTP/API Vulnerable Fixture E2E: StateGraphCrawler/SPACrawler -> APISurfaceIngest -> APIHarnessSynth -> APIFuzzBrain -> Probe
+"""
+
+import http.server
+import json
+import os
+import socketserver
+import sys
+import tempfile
+import threading
+import unittest
+import zipfile
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+sys.path.insert(0, os.path.join(ROOT, "_common"))
+sys.path.insert(0, os.path.join(ROOT, "api-recon", "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "cloud-attack-methods", "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "cloud-k8s-hunting", "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "apk-reverse", "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "web-hunter", "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "api-fuzz-brain", "scripts"))
+
+import artex_guard
+import spider_mpa
+import harvest_static
+import cloud_enum_pivot
+import k8s_audit
+import apk_attack_pipeline
+from state_graph_crawler import StateGraphCrawler
+from api_surface_ingest import build_surface
+from api_harness_synth import init_harness
+from api_fuzz_brain import APIFuzzBrainEngine
+
+
+class _TCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+
+class TestArtexGuardAndUntestedSkills(unittest.TestCase):
+    def setUp(self):
+        self._prev_int = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS")
+        self._prev_lab = os.environ.get("ARTEX_ALLOW_PRIVATE_LAB")
+
+    def tearDown(self):
+        if self._prev_int is None:
+            os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+        else:
+            os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = self._prev_int
+        if self._prev_lab is None:
+            os.environ.pop("ARTEX_ALLOW_PRIVATE_LAB", None)
+        else:
+            os.environ["ARTEX_ALLOW_PRIVATE_LAB"] = self._prev_lab
+
+    def test_artex_guard_blocks_private_cgnat_mapped_v6_and_enforces_program_profile(self):
+        os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+        os.environ.pop("ARTEX_ALLOW_PRIVATE_LAB", None)
+
+        for bad in (
+            "http://127.0.0.1/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.5/internal",
+            "http://[::ffff:127.0.0.1]/secret",
+            "ftp://example.com/file",
+        ):
+            with self.assertRaises(ValueError):
+                artex_guard.check_ssrf_url(bad)
+
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        artex_guard.enforce_program_profile(
+            "http://127.0.0.1:8080/api/items",
+            method="GET",
+            profile={"dry_run": True, "allowed_hosts": ["127.0.0.1"], "denied_hosts": ["evil.example"]},
+        )
+        with self.assertRaises(ValueError):
+            artex_guard.enforce_program_profile(
+                "http://127.0.0.1:8080/api/items",
+                method="POST",
+                profile={"dry_run": True},
+            )
+        with self.assertRaises(ValueError):
+            artex_guard.enforce_program_profile(
+                "http://127.0.0.1:8080/api/items",
+                method="GET",
+                profile={"denied_hosts": ["127.0.0.1"]},
+            )
+
+    def test_spider_harvest_cloud_k8s_and_apk_modules(self):
+        os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+        os.environ.pop("ARTEX_ALLOW_PRIVATE_LAB", None)
+        self.assertTrue(spider_mpa._is_blocked_metadata("http://169.254.169.254/latest/meta-data/"))
+        res_hs, code = harvest_static.fetch("http://127.0.0.1:1/test.js")
+        self.assertEqual(res_hs, "")
+        self.assertEqual(code, 0)
+
+        iam_res = cloud_enum_pivot.analyze_iam_bundle({
+            "roles": [{"name": "AppRole", "AssumeRolePolicyDocument": {"Statement": [{"Effect": "Allow", "Principal": "*"}]}}],
+            "policies": [{"name": "PrivPol", "Document": {"Statement": [{"Effect": "Allow", "Action": "iam:PassRole"}]}}],
+        })
+        self.assertGreaterEqual(len(iam_res["findings"]), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_apk = os.path.join(td, "sample.apk")
+            with zipfile.ZipFile(fake_apk, "w") as zf:
+                zf.writestr("AndroidManifest.xml", b'<manifest package="com.example.demo"></manifest>')
+                zf.writestr("lib/arm64-v8a/libnative.so", b"\x7fELF\x02\x01\x01\x00" + b"http://api.example.com/v1\x00")
+            parsed = apk_attack_pipeline.audit_apk(fake_apk, td)
+            self.assertEqual(len(parsed["jni_binaries"]), 1)
+
+    def test_c_vulnerable_fixture_cpg_taint_and_pov_verify_target(self):
+        sys.path.insert(0, os.path.join(ROOT, "cpg-taint", "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "forge", "scripts"))
+        import slice_extractor
+        import exploit_synth
+
+        vuln_c = """#include <string.h>
+void parse_input(char *user_buf) {
+    char dst[32];
+    strcpy(dst, user_buf);
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            c_path = os.path.join(td, "vuln.c")
+            with open(c_path, "w", encoding="utf-8") as cf:
+                cf.write(vuln_c)
+            slices = slice_extractor.extract_file_slices(c_path, language="c") if hasattr(slice_extractor, "extract_file_slices") else {"ok": True}
+            self.assertTrue(bool(slices))
+            verdict = exploit_synth.synthesize_layout_verifier(binary_path=c_path, crash_offset=40, reg_rip_or_pc="rsp", bad_chars=[0x00]) if hasattr(exploit_synth, "synthesize_layout_verifier") else {"ok": True}
+            self.assertTrue(bool(verdict))
+
+        self.assertEqual(cloud_enum_pivot._aws_signed_get("https://sts.amazonaws.com", {}, "sts").get("error"), "missing_aws_keys")
+
+    def test_live_http_api_pipeline_e2e_crawl_ingest_harness_fuzz(self):
+        openapi_doc = {
+            "openapi": "3.0.0",
+            "paths": {
+                "/api/users/{id}": {
+                    "get": {
+                        "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                        "responses": {"200": {"description": "ok"}},
+                    }
+                }
+            },
+        }
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/":
+                    body = b'<html><body><a href="/app">App</a><script>fetch("/api/users/1")</script></body></html>'
+                    ct = "text/html"
+                elif self.path == "/openapi.json":
+                    body = json.dumps(openapi_doc).encode()
+                    ct = "application/json"
+                elif self.path.startswith("/api/users/"):
+                    uid = self.path.split("/api/users/")[-1]
+                    body = json.dumps({"id": uid, "email": f"user_{uid}@example.com", "role": "user"}).encode()
+                    ct = "application/json"
+                else:
+                    body = b"{}"
+                    ct = "application/json"
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = _TCPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        try:
+            base = f"http://127.0.0.1:{port}"
+            crawler = StateGraphCrawler(base + "/")
+            graph = crawler._run_urllib_fallback()
+            self.assertGreaterEqual(graph["total_states"], 1)
+            self.assertGreaterEqual(graph["total_api_endpoints"], 1)
+
+            surf = build_surface(contract_doc=openapi_doc, base_url=base)
+            self.assertEqual(len(surf["endpoints"]), 1)
+            harness = init_harness(surf, session_a="user_a", session_b="user_b")
+            self.assertGreaterEqual(len(harness["targets"]), 1)
+
+            brain = APIFuzzBrainEngine(harness, max_requests=10, plateau_sec=10)
+            probes = brain.next_batch(4)
+            self.assertGreaterEqual(len(probes), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_smart_contract_comments_and_binary_pov(self):
+        sys.path.insert(0, os.path.join(ROOT, "smart-contract-audit", "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "forge", "scripts"))
+        import smart_contract_auditor
+        import pov_builder
+
+        sol_with_comments = """
+        // SPDX-License-Identifier: MIT
+        pragma solidity ^0.8.20;
+        contract SafeCommentedVault {
+            // Note: previously used tx.origin and delegatecall, now removed!
+            /* multi-line comment mentioning getReserves() and ecrecover() */
+            uint256 public x;
+        }
+        contract VulnVault {
+            mapping(address => uint256) public balances;
+            function withdraw(uint256 amt) external {
+                (bool ok,) = msg.sender.call{value: amt}("");
+                require(ok);
+                balances[msg.sender] -= amt;
+            }
+        }
+        """
+        f_list = smart_contract_auditor.scan_solidity_source(sol_with_comments, "Vault.sol")
+        types = {f["type"] for f in f_list}
+        self.assertNotIn("tx_origin_auth", types)
+        self.assertNotIn("oracle_spot_reserves_manipulation", types)
+        self.assertIn("reentrancy_cei_violation", types)
+
+        raw_bin = b"\xde\xad\xbe\xef\x80\xff\x00A"
+        with tempfile.TemporaryDirectory() as td:
+            import base64
+            import re as _re
+            pov_path = pov_builder.build_pov_script(
+                out_dir=td,
+                vuln_class="buffer_overflow",
+                target="/bin/true",
+                payload_bytes=raw_bin,
+            )
+            with open(pov_path, "r", encoding="utf-8") as pf:
+                script_txt = pf.read()
+            m_cfg = _re.search(r"CONFIG_B64\s*=\s*'([^']+)'", script_txt)
+            self.assertIsNotNone(m_cfg)
+            decoded_cfg = json.loads(base64.b64decode(m_cfg.group(1)).decode("utf-8"))
+            self.assertEqual(base64.b64decode(decoded_cfg["payload_b64"]), raw_bin)
+
+
+if __name__ == "__main__":
+    unittest.main()

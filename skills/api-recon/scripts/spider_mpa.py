@@ -14,11 +14,47 @@ the same origin and extracts:
 
 Stdlib only. Same-origin, bounded, polite. Provide --cookie for an authed crawl.
 """
-import sys, os, re, ssl, argparse, urllib.request, urllib.parse, time
+import sys, os, re, ssl, argparse, urllib.request, urllib.parse, time, ipaddress
 from html.parser import HTMLParser
 from collections import deque
 
-CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import (
+    check_ssrf_url as _shared_check_ssrf_url,
+    ScopedRedirectHandler as _SharedRedirectHandler,
+    enforce_program_profile as _enforce_program_profile,
+)
+
+def _build_ssl_context(insecure: bool = False):
+    ctx = ssl.create_default_context()
+    if insecure or os.environ.get("ARTEX_INSECURE_TLS") == "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+def _origin_key(url_str: str):
+    p = urllib.parse.urlparse(url_str)
+    scheme = (p.scheme or "").lower()
+    host = (p.hostname or "").lower()
+    port = p.port or (443 if scheme == "https" else (80 if scheme == "http" else None))
+    return (scheme, host, port)
+
+
+def _same_origin(url_str: str, base_key) -> bool:
+    return _origin_key(url_str) == base_key
+
+
+def _is_blocked_metadata(url_str: str) -> bool:
+    try:
+        _enforce_program_profile(url_str, method="GET")
+        _shared_check_ssrf_url(url_str)
+        return False
+    except Exception:
+        return True
+
+CTX = _build_ssl_context(False)
 # 不要在脚本里写死可读标记：UA 会出现在目标的访问日志里。
 # 需要指定 UA 时用环境变量 RECON_UA；缺省值必须中性、不含产品/能力名。
 UA = os.environ.get("RECON_UA") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -29,7 +65,13 @@ def fetch(url, cookie):
     h = {"User-Agent": UA}
     if cookie: h["Cookie"] = cookie
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=h), context=CTX, timeout=20) as r:
+        _enforce_program_profile(url, method="GET")
+        _shared_check_ssrf_url(url)
+        opener = urllib.request.build_opener(
+            _SharedRedirectHandler(),
+            urllib.request.HTTPSHandler(context=CTX),
+        )
+        with opener.open(urllib.request.Request(url, headers=h), timeout=20) as r:
             ct = r.headers.get("Content-Type", "")
             if "html" not in ct and "xml" not in ct: return "", ct
             return r.read().decode("utf-8", "ignore"), ct
@@ -72,9 +114,15 @@ def main():
     ap.add_argument("--cookie", default=""); ap.add_argument("--max", type=int, default=200)
     ap.add_argument("--depth", type=int, default=4); ap.add_argument("--delay", type=float, default=0.1)
     ap.add_argument("--include", default=""); ap.add_argument("--exclude", default="logout|signout|delete|remove|destroy")
+    ap.add_argument("--insecure", action="store_true", help="Allow self-signed/invalid TLS certificates")
     args = ap.parse_args()
+    global CTX
+    CTX = _build_ssl_context(args.insecure)
     base = args.base if args.base.startswith("http") else "https://" + args.base
+    if _is_blocked_metadata(base):
+        raise SystemExit("blocked cloud metadata target")
     os.makedirs(args.outdir, exist_ok=True)
+    origin_key = _origin_key(base)
     origin = "{0.scheme}://{0.netloc}".format(urllib.parse.urlparse(base))
     inc = re.compile(args.include) if args.include else None
     exc = re.compile(args.exclude, re.I) if args.exclude else None
@@ -100,7 +148,8 @@ def main():
             for href in p.links:
                 if href.startswith(("mailto:", "tel:", "javascript:", "#")): continue
                 nxt = urllib.parse.urljoin(url, href).split("#")[0]
-                if not nxt.startswith(origin): continue
+                if not _same_origin(nxt, origin_key): continue
+                if _is_blocked_metadata(nxt): continue
                 if SKIP_EXT.search(nxt): continue
                 if exc and exc.search(nxt): continue
                 if inc and not inc.search(nxt): continue

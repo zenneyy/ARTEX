@@ -36,4 +36,34 @@ func TestPreToolUsePassthrough(t *testing.T) {
 	}
 }
 
+func TestGuard_StructuredBlockAttribution(t *testing.T) {
+	se := NewScopeEngine(ScopePolicy{
+		Name:               "test-roe",
+		AllowedDomains:     []string{"allowed.example.com"},
+		AllowUnlistedHosts: false,
+		BlockedCIDRs:       DefaultBlockedCIDRs(),
+	})
+	g := NewWithScope(nil, se)
+
+	var seen []GuardBlockAttribution
+	g.SetOnBlock(func(attr GuardBlockAttribution) {
+		seen = append(seen, attr)
+	})
+
+	input, _ := json.Marshal(map[string]string{"url": "http://169.254.169.254/latest/meta-data/"})
+	blocked, reason, _ := g.Hooks().PreToolUse(context.Background(), "http_request", input)
+	if !blocked {
+		t.Fatal("expected out-of-scope metadata target to be blocked")
+	}
+	if len(seen) != 1 || seen[0].Class != BlockClassScopeRoE || seen[0].Recoverable {
+		t.Fatalf("unexpected block attribution: %+v", seen)
+	}
+	if attrs := g.BlockAttributions(); len(attrs) != 1 || attrs[0].FailureHint != string(BlockClassScopeRoE) {
+		t.Fatalf("expected persisted block attribution slice, got %+v", attrs)
+	}
+	if reason == "" {
+		t.Fatal("expected non-empty block message")
+	}
+}
+
 var _ = hook.PreToolUse

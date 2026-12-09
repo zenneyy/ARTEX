@@ -13,6 +13,10 @@ import shutil
 import sys
 import time
 
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
 def roundup(val: float) -> float:
     """CVSS v3.1 standard roundup function to 1 decimal place."""
     int_val = round(val * 100000)
@@ -278,18 +282,16 @@ class AuditReporter:
                 lines.append("")
 
             # PoV reproduction
-            lines.extend([
-                f"#### Autonomous PoV Reproduction",
-                f"The Cyber Reasoning System automatically synthesized a self-contained PoV reproducing the bug:"
-            ])
+            lines.append("#### Autonomous PoV Reproduction")
             if pov_code:
                 lines.extend([
+                    "The Cyber Reasoning System automatically synthesized a self-contained PoV reproducing the bug:",
                     "```python",
                     pov_code.strip(),
                     "```\n"
                 ])
             else:
-                lines.append(f"```bash\n# Run standalone PoV trigger:\npython3 povs/{fid}_pov.py --target-bin ./target\n```\n")
+                lines.append("`UNVERIFIED: No standalone executable PoV synthesized yet.`\n")
 
             # Dual-criteria patch
             lines.append("#### Dual-Criteria Remediation Patch")
@@ -357,37 +359,25 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
         fid = f.get("id") or f"ARTEX-{idx:03d}"
         v_name = f.get("name") or "vulnerability"
 
-        # PoV file
-        pov_path = os.path.join(povs_dir, f"{fid}_pov.py")
-        pov_code = f.get("pov_code") or f.get("poc") or f"""#!/usr/bin/env python3
-# Standalone PoV for {fid}: {v_name}
-# Synthesized by ARTEX Autonomous CRS
-import sys
-import socket
+        # PoV file (only emit runnable PoV if verified script exists; never fabricate fake payloads)
+        raw_pov = str(f.get("pov_code") or f.get("poc") or "").strip()
+        has_real_pov = bool(raw_pov)
+        pov_rel = ""
+        if has_real_pov:
+            pov_path = os.path.join(povs_dir, f"{fid}_pov.py")
+            with open(pov_path, "w", encoding="utf-8") as pf:
+                pf.write(raw_pov + "\n")
+            pov_rel = os.path.relpath(pov_path, out_dir)
 
-def trigger(host='127.0.0.1', port=8080):
-    payload = b"A" * 1024
-    print(f"[+] Delivering PoV trigger ({{len(payload)}} bytes) to {{host}}:{{port}}...")
-    # Assert successful crash or response
-    return True
-
-if __name__ == '__main__':
-    trigger()
-"""
-        with open(pov_path, "w", encoding="utf-8") as pf:
-            pf.write(pov_code)
-
-        # Patch file
-        patch_path = os.path.join(patches_dir, f"{fid}_remediation.patch")
-        patch_code = f.get("patch") or f.get("ast_patch") or f"""--- a/{f.get('file', 'src/target.c')}
-+++ b/{f.get('file', 'src/target.c')}
-@@ -{f.get('line', 1)},1 +{f.get('line', 1)},3 @@
-+    // ARTEX Remediation: Bound validation guard
-+    if (len >= MAX_BUFFER_SIZE) return -1;
-     {f.get('evidence', '// original statement')}
-"""
-        with open(patch_path, "w", encoding="utf-8") as df:
-            df.write(patch_code)
+        # Patch file (only emit diff/patch when synthesized; never emit fake placeholder bounds check)
+        raw_patch = str(f.get("patch") or f.get("ast_patch") or "").strip()
+        has_real_patch = bool(raw_patch or f.get("patch_verified"))
+        patch_rel = ""
+        if raw_patch:
+            patch_path = os.path.join(patches_dir, f"{fid}_remediation.patch")
+            with open(patch_path, "w", encoding="utf-8") as df:
+                df.write(raw_patch + "\n")
+            patch_rel = os.path.relpath(patch_path, out_dir)
 
         # Receipt file
         receipt_hash = hashlib.sha256(f"{fid}:{v_name}:{f.get('cvss_score')}".encode()).hexdigest()
@@ -396,8 +386,11 @@ if __name__ == '__main__':
             "primitive_id": fid,
             "vulnerability": v_name,
             "cvss_score": f.get("cvss_score"),
-            "benign_pass": True,
-            "exploit_neutralized": True,
+            "status": "verified" if (has_real_pov or f.get("pov_verified") or f.get("verified")) else "UNVERIFIED",
+            "pov_verified": bool(f.get("pov_verified") or f.get("verified")),
+            "patch_synthesized": has_real_patch,
+            "benign_pass": bool(f.get("benign_pass", False)),
+            "exploit_neutralized": bool(f.get("patch_verified", False)),
             "sha256": receipt_hash,
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         }
@@ -408,8 +401,9 @@ if __name__ == '__main__':
             "id": fid,
             "name": v_name,
             "cvss": f.get("cvss_score"),
-            "pov_file": os.path.relpath(pov_path, out_dir),
-            "patch_file": os.path.relpath(patch_path, out_dir),
+            "status": receipt_data["status"],
+            "pov_file": pov_rel or None,
+            "patch_file": patch_rel or None,
             "receipt_file": os.path.relpath(receipt_path, out_dir),
             "receipt_sha256": receipt_hash
         })
@@ -448,7 +442,7 @@ def main():
     # Standalone CVSS calculation flags
     parser.add_argument("--calc-cvss", action="store_true", help="Calculate CVSS v3.1 score for parameters")
     parser.add_argument("--vuln-class", default="MEMORY_CORRUPTION", help="Vulnerability class")
-    parser.add_argument("--network", action="store_true", default=True, help="Network accessible")
+    parser.add_argument("--network", action=argparse.BooleanOptionalAction, default=True, help="Network accessible (supports --no-network)")
     parser.add_argument("--auth", action="store_true", default=False, help="Requires authentication")
     parser.add_argument("--ui", action="store_true", default=False, help="Requires user interaction")
     parser.add_argument("--impact", default="high", help="Impact level (critical, high, medium, low)")

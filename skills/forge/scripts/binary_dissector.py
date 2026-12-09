@@ -7,12 +7,167 @@ extracts branch operands, register dependencies, and identifies memory access pr
 
 import os
 import sys
+import io
 import json
+import shutil
+import subprocess
 import argparse
 from pathlib import Path
 
+
+def inspect_binary_metadata(binary_path: str) -> dict:
+    """Parse ELF/PE sections, arch, security mitigations, and dynamic imports using pyelftools/pefile."""
+    meta = {
+        "format": "unknown",
+        "arch": "x86_64",
+        "bits": 64,
+        "endian": "little",
+        "mitigations": {"nx": False, "pie": False, "relro": "none", "canary": False, "cfg": False, "safeseh": False},
+        "exec_sections": [],
+        "imports": [],
+        "exports": [],
+    }
+    try:
+        raw = Path(binary_path).read_bytes()
+    except Exception:
+        return meta
+
+    if raw[:4] == b"\x7fELF":
+        meta["format"] = "ELF"
+        try:
+            from elftools.elf.elffile import ELFFile
+            elf = ELFFile(io.BytesIO(raw))
+            em = str(elf.header.get("e_machine", "")).upper()
+            meta["bits"] = elf.elfclass
+            meta["endian"] = "little" if elf.little_endian else "big"
+            if "386" in em:
+                meta["arch"] = "x86"
+            elif "AARCH64" in em:
+                meta["arch"] = "arm64"
+            elif "ARM" in em:
+                meta["arch"] = "arm"
+            elif "MIPS" in em:
+                meta["arch"] = "mips"
+            else:
+                meta["arch"] = "x86_64"
+            meta["mitigations"]["pie"] = str(elf.header.get("e_type", "")) == "ET_DYN"
+            has_relro = has_bind_now = False
+            for seg in elf.iter_segments():
+                st = str(seg.header.get("p_type", ""))
+                if st == "PT_GNU_STACK" and (int(seg.header.get("p_flags", 0)) & 0x1) == 0:
+                    meta["mitigations"]["nx"] = True
+                elif st == "PT_GNU_RELRO":
+                    has_relro = True
+            for sec in elf.iter_sections():
+                sh_flags = int(sec.header.get("sh_flags", 0))
+                if sh_flags & 0x4:  # SHF_EXECINSTR
+                    meta["exec_sections"].append({
+                        "name": sec.name,
+                        "vaddr": int(sec.header.get("sh_addr", 0)),
+                        "offset": int(sec.header.get("sh_offset", 0)),
+                        "size": int(sec.header.get("sh_size", 0)),
+                    })
+                if sec.name == ".dynamic":
+                    for tag in sec.iter_tags():
+                        if str(tag.entry.d_tag) == "DT_BIND_NOW":
+                            has_bind_now = True
+                if sec.name in (".dynsym", ".symtab"):
+                    for sym in sec.iter_symbols():
+                        if sym.name:
+                            if "__stack_chk_fail" in sym.name:
+                                meta["mitigations"]["canary"] = True
+                            if sym.entry.st_shndx == "SHN_UNDEF" and len(meta["imports"]) < 120:
+                                meta["imports"].append(sym.name)
+                            elif sym.entry.st_info.bind == "STB_GLOBAL" and len(meta["exports"]) < 120:
+                                meta["exports"].append(sym.name)
+            if has_relro:
+                meta["mitigations"]["relro"] = "full" if has_bind_now else "partial"
+        except Exception:
+            pass
+    elif raw[:2] == b"MZ":
+        meta["format"] = "PE"
+        parsed_pe = False
+        try:
+            import pefile
+            pe = pefile.PE(data=raw)
+            img_base = int(pe.OPTIONAL_HEADER.ImageBase)
+            mach = int(pe.FILE_HEADER.Machine)
+            if mach == 0x14c:
+                meta["arch"], meta["bits"] = "x86", 32
+            elif mach == 0xaa64:
+                meta["arch"], meta["bits"] = "arm64", 64
+            else:
+                meta["arch"], meta["bits"] = "x86_64", 64
+            meta["entry_point"] = hex(img_base + int(pe.OPTIONAL_HEADER.AddressOfEntryPoint))
+            dll_ch = int(pe.OPTIONAL_HEADER.DllCharacteristics)
+            meta["mitigations"]["nx"] = bool(dll_ch & 0x0100)
+            meta["mitigations"]["pie"] = bool(dll_ch & 0x0040)
+            meta["mitigations"]["cfg"] = bool(dll_ch & 0x4000)
+            meta["mitigations"]["safeseh"] = bool(dll_ch & 0x0400)
+            if hasattr(pe, "DIRECTORY_ENTRY_LOAD_CONFIG"):
+                lc = pe.DIRECTORY_ENTRY_LOAD_CONFIG.struct
+                meta["mitigations"]["canary"] = bool(getattr(lc, "SecurityCookie", 0))
+            for sec in pe.sections:
+                if sec.Characteristics & 0x20000000:
+                    meta["exec_sections"].append({
+                        "name": sec.Name.decode("ascii", "ignore").strip("\x00"),
+                        "vaddr": img_base + int(sec.VirtualAddress),
+                        "offset": int(sec.PointerToRawData),
+                        "size": int(sec.SizeOfRawData),
+                    })
+            parsed_pe = True
+        except Exception:
+            pass
+        if not parsed_pe and len(raw) >= 0x40:
+            try:
+                import struct
+                pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+                if pe_off + 24 < len(raw) and raw[pe_off:pe_off + 4] == b"PE\x00\x00":
+                    mach, nsec, _, _, _, opt_sz, _ = struct.unpack_from("<HHIIIHH", raw, pe_off + 4)
+                    opt_off = pe_off + 24
+                    magic = struct.unpack_from("<H", raw, opt_off)[0] if opt_off + 2 <= len(raw) else 0x20B
+                    if mach == 0x14C:
+                        meta["arch"], meta["bits"] = "x86", 32
+                    elif mach == 0xAA64:
+                        meta["arch"], meta["bits"] = "arm64", 64
+                    else:
+                        meta["arch"], meta["bits"] = "x86_64", 64
+                    ep_rva = struct.unpack_from("<I", raw, opt_off + 16)[0] if opt_off + 20 <= len(raw) else 0
+                    if magic == 0x10B and opt_off + 72 <= len(raw):
+                        img_base = struct.unpack_from("<I", raw, opt_off + 28)[0]
+                        dll_ch = struct.unpack_from("<H", raw, opt_off + 70)[0]
+                    elif opt_off + 72 <= len(raw):
+                        img_base = struct.unpack_from("<Q", raw, opt_off + 24)[0]
+                        dll_ch = struct.unpack_from("<H", raw, opt_off + 70)[0]
+                    else:
+                        img_base, dll_ch = 0x140000000, 0
+                    meta["entry_point"] = hex(img_base + ep_rva)
+                    meta["mitigations"]["nx"] = bool(dll_ch & 0x0100)
+                    meta["mitigations"]["pie"] = bool(dll_ch & 0x0040)
+                    meta["mitigations"]["cfg"] = bool(dll_ch & 0x4000)
+                    sec_off = opt_off + opt_sz
+                    for idx_s in range(nsec):
+                        sh = sec_off + idx_s * 40
+                        if sh + 40 > len(raw):
+                            break
+                        sname = raw[sh:sh + 8].decode("ascii", "ignore").strip("\x00")
+                        vsz, rva, rsz, rptr, _, _, _, _, ch = struct.unpack_from("<IIIIIIII", raw, sh + 8) if False else (
+                            struct.unpack_from("<IIII", raw, sh + 8) + (0, 0, 0, 0) + (struct.unpack_from("<I", raw, sh + 36)[0],)
+                        )
+                        if ch & 0x20000000:
+                            meta["exec_sections"].append({
+                                "name": sname,
+                                "vaddr": img_base + rva,
+                                "offset": rptr,
+                                "size": rsz or vsz,
+                            })
+            except Exception:
+                pass
+    return meta
+
+
 def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 10) -> list:
-    """Disassembles instructions using Capstone engine."""
+    """Disassembles instructions around target_addr using exact ELF/PE virtual address mapping & Capstone."""
     try:
         import capstone
     except ImportError:
@@ -24,20 +179,49 @@ def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 
     except Exception:
         return []
 
-    # Detect architecture (default x86_64)
-    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    meta = inspect_binary_metadata(binary_path)
+    arch, bits, endian = meta["arch"], meta["bits"], meta["endian"]
+    if arch == "arm64":
+        md = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
+    elif arch == "arm":
+        arm_mode = capstone.CS_MODE_THUMB if (target_addr & 1) else capstone.CS_MODE_ARM
+        target_addr &= ~1
+        md = capstone.Cs(capstone.CS_ARCH_ARM, arm_mode)
+    elif arch == "mips":
+        mode = capstone.CS_MODE_MIPS64 if bits == 64 else capstone.CS_MODE_MIPS32
+        mode |= capstone.CS_MODE_LITTLE_ENDIAN if endian == "little" else capstone.CS_MODE_BIG_ENDIAN
+        md = capstone.Cs(capstone.CS_ARCH_MIPS, mode)
+    elif arch == "x86":
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    else:
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
     md.detail = True
 
-    # Attempt to locate file offset for target_addr
-    # For ELF binaries, standard load base is 0x400000 or 0x100000
-    # If target_addr is an offset within file:
-    offset = target_addr
-    if target_addr > len(data):
-        # Heuristic base stripping for standard ELF PIE/non-PIE
-        for base in [0x400000, 0x100000000, 0x1000, 0x0]:
-            if target_addr >= base and (target_addr - base) < len(data):
-                offset = target_addr - base
-                break
+    # Map virtual address -> file offset (supporting PIE runtime VA rebasing via section offsets)
+    offset = None
+    for sec in meta["exec_sections"]:
+        va, off, sz = sec["vaddr"], sec["offset"], sec["size"]
+        if va <= target_addr < va + sz:
+            offset = off + (target_addr - va)
+            break
+    if offset is None and meta["mitigations"].get("pie") and meta["exec_sections"]:
+        for runtime_base in (0x555555554000, 0x7ff600000000, 0x400000):
+            if target_addr > runtime_base:
+                rel_va = target_addr - runtime_base
+                for sec in meta["exec_sections"]:
+                    va, off, sz = sec["vaddr"], sec["offset"], sec["size"]
+                    if va <= rel_va < va + sz:
+                        offset = off + (rel_va - va)
+                        break
+                if offset is not None:
+                    break
+    if offset is None:
+        offset = target_addr
+        if target_addr > len(data):
+            for base in [0x400000, 0x100000000, 0x1000, 0x0]:
+                if target_addr >= base and (target_addr - base) < len(data):
+                    offset = target_addr - base
+                    break
 
     start_offset = max(0, offset - (window * 4))
     chunk_len = min(len(data) - start_offset, window * 12)
@@ -48,16 +232,14 @@ def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 
 
     for insn in md.disasm(chunk, current_addr):
         is_target = (insn.address == target_addr)
-        
-        # Categorize instruction
         mnemonic = insn.mnemonic.lower()
         is_write = False
         is_read = False
-        is_branch = mnemonic.startswith('j') or mnemonic in ['call', 'ret']
-        
-        if mnemonic.startswith('mov') or mnemonic.startswith('add') or mnemonic.startswith('sub'):
+        is_branch = mnemonic.startswith(('j', 'b')) or mnemonic in ['call', 'bl', 'blr', 'ret', 'jal']
+
+        if mnemonic.startswith(('mov', 'add', 'sub', 'str', 'ldr')):
             if '[' in insn.op_str:
-                if insn.op_str.strip().startswith('['):
+                if insn.op_str.strip().startswith('[') or mnemonic.startswith('str'):
                     is_write = True
                 else:
                     is_read = True
@@ -109,13 +291,21 @@ def extract_branch_targets(instructions: list, target_addr: int) -> dict:
 def main():
     parser = argparse.ArgumentParser(description="Autonomous Binary Disassembly & Fault Analyzer")
     parser.add_argument("--binary", required=True, help="Path to target executable")
-    parser.add_argument("--address", required=True, help="Target or crash address in hex (e.g. 0x401234)")
+    parser.add_argument("--address", default="", help="Optional target or crash address in hex (defaults to ELF/PE entry point)")
     parser.add_argument("--window", type=int, default=8, help="Instruction window count")
     parser.add_argument("--out-json", help="Optional output JSON path")
 
     args = parser.parse_args()
 
-    target_addr = int(args.address, 16) if args.address.startswith("0x") else int(args.address)
+    meta = inspect_binary_metadata(args.binary)
+    if args.address:
+        target_addr = int(args.address, 16) if args.address.startswith("0x") else int(args.address)
+    else:
+        entry_raw = meta.get("entry_point", "0x0")
+        try:
+            target_addr = int(entry_raw, 16) if isinstance(entry_raw, str) and entry_raw.startswith("0x") else int(entry_raw or 0)
+        except Exception:
+            target_addr = 0
     insns = disassemble_with_capstone(args.binary, target_addr, args.window)
     branch_info = extract_branch_targets(insns, target_addr)
 
@@ -123,6 +313,7 @@ def main():
         "status": "success",
         "binary": os.path.abspath(args.binary),
         "target_address": hex(target_addr),
+        "binary_metadata": meta,
         "instructions_count": len(insns),
         "instructions": insns,
         "concolic_targets": branch_info

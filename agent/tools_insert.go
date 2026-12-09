@@ -340,6 +340,24 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				results = append(results, result{Index: i, ID: id, Type: typ})
 				t.writes.Assets++
 				t.anchorOwner(id)
+				if rt := t.CRSRuntime(); rt != nil {
+					targetLabel := item.URL
+					if targetLabel == "" {
+						targetLabel = item.Domain
+					}
+					if targetLabel == "" {
+						targetLabel = item.IP
+					}
+					for _, tech := range item.Technologies {
+						rt.RecordTechFingerprint(CRSTechFingerprint{Target: targetLabel, Tech: tech})
+					}
+					if item.ServiceName != "" && item.Port > 0 {
+						rt.RecordTechFingerprint(CRSTechFingerprint{Target: targetLabel, Tech: item.ServiceName, Port: item.Port, Proto: item.Proto})
+					}
+					for _, op := range item.OpenPorts {
+						rt.RecordTechFingerprint(CRSTechFingerprint{Target: item.IP, Tech: op.Service, Port: op.Port})
+					}
+				}
 				if taskID > 0 {
 					var sourceNodeID *int64
 					if t.ownerNode > 0 {
@@ -362,6 +380,23 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						svcIP = item.IP
 					}
 					_ = t.as.AddAutoScope(taskID, typ, item.Domain, item.URL, svcIP)
+				}
+				// Trigger async background enrichment strictly within task scope when enrich engine is wired.
+				if t.enrich != nil && id > 0 {
+					switch typ {
+					case "root_domain", "subdomain":
+						if item.Domain != "" {
+							if ok, _ := t.checkTaskScope("https://" + item.Domain); ok {
+								t.enrich.ResolveDomain(id, item.Domain)
+							}
+						}
+					case "service":
+						if item.URL != "" {
+							if ok, _ := t.checkTaskScope(item.URL); ok {
+								t.enrich.ProbeSite(id, item.URL)
+							}
+						}
+					}
 				}
 			}
 
@@ -645,7 +680,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
-		t.addFinding(), t.recordFact(),
+		t.addFinding(), t.auditFinding(), t.recordFact(),
 		// Exploit Capability & Chaining Tools
 		t.recordPrimitive(),
 		t.resolveChains(),
@@ -683,6 +718,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.forgeSynthesizePoV(),
 		t.forgeFindGadgets(),
 		t.forgeSolveConstraints(),
+		t.forgeSynthesizeExploitLayout(),
 		// Ephemeral Sandbox Verification Cluster Tools (Phase 5)
 		t.sandboxVerifyPoV(),
 		t.sandboxExecuteCommand(),
@@ -720,11 +756,31 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// Headless SPA Crawling & Burp Suite Pro MCP Tools (Phase 11)
 		t.webCrawlSPA(),
 		t.webRscan(),
+		t.webBurpStatus(),
 		t.webBurpProxyHistory(),
+		t.webBurpWebsocketHistory(),
 		t.webBurpSendRepeater(),
+		t.webBurpSendIntruder(),
 		t.webBurpActiveScan(),
+		t.webBurpScanStatus(),
+		t.webBurpGenerateCollaborator(),
 		t.webBurpPollCollaborator(),
 		t.webBurpGetIssues(),
+		t.webBurpSyncScope(),
+		t.webBurpDecodeEncode(),
+		t.webBurpIntruderRun(),
+		t.webBurpOrganizer(),
+		t.webBurpProxyIntercept(),
+		t.webBurpCompare(),
+		t.webBurpAnalyzeTokens(),
+		t.webBurpListBChecks(),
+		t.webBurpVerifyIssue(),
+		t.webBurpExtractPrincipals(),
+		t.webBurpAuditJWT(),
+		t.webBurpAuditGraphQLWS(),
+		t.webAuditJWT(),
+		t.webAuditProtocol(),
+		t.webBurpCoverageSync(),
 		// Authorization Matrix & Microsecond Concurrency Tools (Phase 12)
 		t.webTestAuthMatrix(),
 		t.webTestRaceCondition(),
@@ -733,6 +789,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.blackboardGetState(),
 		t.blackboardBreakPlateau(),
 		t.blackboardPromoteChain(),
+		t.blackboardBridgeChains(),
 		// Comprehensive Verification, SARIF Reporting & Audit Packaging Tools (Phase 14)
 		t.reportGenerateSARIF(),
 		t.reportGenerateAuditPackage(),
@@ -744,21 +801,54 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.reportGenerateAIxCCPackage(),
 		// Web State-Space Search, Autonomous Cloud SSRF & Bug Bounty Governance (Phase 22)
 		t.webCrawlStateGraph(),
+		t.apiReconHarvestStatic(),
+		t.apiReconSpiderMPA(),
+		t.apiReconRoutePermTree(),
 		t.webPivotCloudSSRF(),
 		t.bountySetScopePolicy(),
 		t.bountyValidateTarget(),
 		t.bountyGetAuditLog(),
 		t.reportGenerateBountySubmission(),
+		// Cloud, Kubernetes, Mobile & Adapted CLI / Domain Auditing Suites (Phases P7-P8)
+		t.cloudAuditSurface(),
+		t.k8sSurfaceAudit(),
+		t.mobileAPKAudit(),
+		t.mobileFridaHook(),
+		t.cliRunAdapted(),
+		t.infraMiddlewareAudit(),
+		t.businessInvariantFuzz(),
+		t.llmAppAudit(),
+		t.smartContractAudit(),
+		t.paymentSecurityAudit(),
 		// Native Offensive & Tradecraft Execution Tools
 		t.httpRequest(),
+		t.sessionLogin(),
+		t.httpProbe(),
+		t.tlsInspect(),
+		t.dnsEnum(),
+		t.vhostProbe(),
+		t.serviceFingerprint(),
+		t.saveScript(),
+		t.runScript(),
+		t.readOutput(),
 		t.diffResponses(),
 		t.apiContract(),
+		t.apiIngestSurface(),
+		t.apiSynthesizeViableHarness(),
+		t.apiFuzzStartDaemon(),
+		t.apiFuzzStatusDaemon(),
+		t.apiFuzzInjectSeed(),
+		t.apiFuzzStopDaemon(),
+		t.apiFuzzListSessions(),
+		t.apiFuzzDedupAnomalies(),
+		t.apiFuzzTriageAnomaly(),
 		t.patchDiff(),
 		t.pocScaffold(),
 		t.fuzzParam(),
 		t.jobStart(),
 		t.jobStatus(),
 		t.jobOutput(),
+		t.cliIngestScanOutput(),
 		t.jobStop(),
 		t.hostTools(),
 		// asset management (handlers guard nil store internally)。
@@ -770,6 +860,16 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
 		// node_detail：worker 拿到 intent_id/节点 id 后可查该节点完整详情（配合上面的回看）。
 		t.nodeDetail(),
+		t.oastToken(), t.oastPoll(),
+		t.listenerStart(), t.listenerStop(), t.listenerSessions(),
+		t.c2ListenerCreate(), t.c2ListenerStart(), t.c2ListenerStop(), t.c2Payload(),
+		t.c2Sessions(), t.c2SessionApprove(), t.c2Task(), t.c2Tasks(), t.c2TaskApprove(), t.c2TaskCancel(), t.c2Events(),
+		t.payloadList(), t.payloadGenerate(), t.payloadScan(),
+		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(),
+		t.viewImage(), t.authRequest(), t.validateFinding(),
+		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+		t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
+		t.repoMap(), t.taintSpec(), t.sastScan(), t.codeTrace(), t.patchVariants(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
@@ -780,7 +880,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFindings(), t.listFacts(), t.nodeDetail(),
 		t.expandDigest(), // cold-digest §6.1
-		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.addHint(), t.addIntent(),
+		t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(), t.listWorkerTraces(), t.addHint(), t.addIntent(),
 		// steer_work：人可对某条正在运行的意图(work)实时注入纠偏指令（不打断、不丢进展）。
 		t.steerWorkTool(),
 		// set_goals：人可在运行时给本任务补一个新的最终目标（规划者据此重判是否达成）。
@@ -789,10 +889,23 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.setConstraints(),
 		// asset management (handlers guard nil store internally)
 		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
-		t.addFinding(), t.recordFact(),
+		t.addFinding(), t.auditFinding(), t.triageFinding(), t.recordFact(),
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),
+		t.oastToken(), t.oastPoll(),
+		t.listenerStart(), t.listenerStop(), t.listenerSessions(),
+		t.c2ListenerCreate(), t.c2ListenerStart(), t.c2ListenerStop(), t.c2Payload(),
+		t.c2Sessions(), t.c2SessionApprove(), t.c2Task(), t.c2Tasks(), t.c2TaskApprove(), t.c2TaskCancel(), t.c2Events(),
+		t.payloadList(), t.payloadGenerate(), t.payloadScan(),
+		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(),
+		t.viewImage(), t.authRequest(), t.validateFinding(),
+		t.kbSearch(), t.kbGet(), t.kbMarkUsed(),
+		t.apiIngestSurface(), t.apiSynthesizeViableHarness(),
+		t.apiFuzzStartDaemon(), t.apiFuzzStatusDaemon(), t.apiFuzzInjectSeed(),
+		t.apiFuzzStopDaemon(), t.apiFuzzListSessions(), t.apiFuzzDedupAnomalies(), t.apiFuzzTriageAnomaly(),
+		t.evidenceCheck(), t.listArtifacts(),
+		t.saveScript(), t.runScript(), t.readOutput(),
 	}
 }
 
@@ -804,6 +917,7 @@ func (t *ToolSet) AllDomainTools() []actool.CoreTool {
 	seen := map[string]bool{}
 	var out []actool.CoreTool
 	all := append(append(t.MainAgentTools(), t.PlannerTools()...), t.WorkerTools()...)
+	all = append(all, t.HostEnvTools()...)
 	for _, tool := range all {
 		if !seen[tool.Name()] {
 			seen[tool.Name()] = true

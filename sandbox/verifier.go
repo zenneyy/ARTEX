@@ -1,7 +1,6 @@
 package sandbox
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,8 +13,9 @@ import (
 )
 
 var (
-	asanHeaderRe  = regexp.MustCompile(`ERROR:\s*AddressSanitizer:\s*([\w\-]+)\s+on\s+(?:unknown\s+)?address\s+(0x[0-9a-fA-F]+)`)
-	asanSummaryRe = regexp.MustCompile(`SUMMARY:\s*AddressSanitizer:\s*([\w\-]+)`)
+	asanHeaderRe  = regexp.MustCompile(`ERROR:\s*(?:AddressSanitizer|ThreadSanitizer|MemorySanitizer|LeakSanitizer|UndefinedBehaviorSanitizer):\s*([\w\-]+)(?:\s+on\s+(?:unknown\s+)?address\s+(0x[0-9a-fA-F]+))?`)
+	asanSummaryRe = regexp.MustCompile(`SUMMARY:\s*(?:AddressSanitizer|ThreadSanitizer|MemorySanitizer|LeakSanitizer|UndefinedBehaviorSanitizer):\s*([\w\-]+)`)
+	ubsanLineRe   = regexp.MustCompile(`runtime error:\s*([^\r\n]+)`)
 )
 
 // VerificationRequest specifies parameters for an automated PoV verification run.
@@ -25,6 +25,8 @@ type VerificationRequest struct {
 	BenignInput         []byte  `json:"benign_input,omitempty"`         // Optional normal input for anti-flakiness baseline
 	ExploitPayload      []byte  `json:"exploit_payload,omitempty"`      // Raw payload string/bytes
 	Port                int     `json:"port"`                           // Target port if network service
+	VerifyURL           string  `json:"verify_url,omitempty"`           // Optional HTTP/HTTPS target URL enabling networked PoV verification even when Port == 0
+	DisableASLR         bool    `json:"disable_aslr,omitempty"`         // Optional explicit ASLR toggle (defaults to OS ASLR kept ON)
 	TimeoutSec          int     `json:"timeout_sec"`                    // Execution watchdog timeout (default 15s)
 	ExpectedVulnClass   string  `json:"expected_vuln_class"`            // e.g. "CODE_EXECUTION", "MEMORY_CORRUPTION"
 	PrimitiveID         string  `json:"primitive_id,omitempty"`         // Target Primitive to verify & promote
@@ -112,9 +114,9 @@ func (v *PoVVerifier) Verify(ctx context.Context, req VerificationRequest) (*Ver
 	var lastStdout string
 	var lastExitCode int
 
-	// Execute N independent trials
+	// Execute N independent trials with randomized per-trial memory/stack perturbation
 	for t := 1; t <= trials; t++ {
-		singleReceipt, err := v.verifySingleTrial(ctx, req)
+		singleReceipt, err := v.verifySingleTrial(ctx, req, t)
 		if err != nil {
 			receipt.OracleStatus = "EXECUTION_ERROR"
 			receipt.StderrExcerpt = err.Error()
@@ -173,7 +175,7 @@ func (v *PoVVerifier) Verify(ctx context.Context, req VerificationRequest) (*Ver
 }
 
 // verifySingleTrial runs an individual execution trial inside an isolated ephemeral sandbox.
-func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationRequest) (*VerificationReceipt, error) {
+func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationRequest, trialIdx int) (*VerificationReceipt, error) {
 	receipt := &VerificationReceipt{}
 
 	timeout := time.Duration(req.TimeoutSec) * time.Second
@@ -185,7 +187,7 @@ func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationReq
 	cfg := SandboxConfig{
 		Backend:      BackendType(req.Backend),
 		Timeout:      timeout,
-		AllowNetwork: req.Port > 0,
+		AllowNetwork: req.Port > 0 || strings.TrimSpace(req.VerifyURL) != "",
 	}
 	sbx, err := v.mgr.CreateSandbox(cfg)
 	if err != nil {
@@ -196,6 +198,19 @@ func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationReq
 	}()
 
 	receipt.BackendUsed = string(sbx.Backend())
+
+	// 1b. Build per-trial heap/stack jitter environment (preserves OS ASLR while varying stack & chunk state across trials)
+	perturbByte := ((trialIdx * 37) % 251) + 1
+	padLen := ((trialIdx * 113) % 4096) + 64
+	trialEnv := []string{
+		fmt.Sprintf("MALLOC_PERTURB_=%d", perturbByte),
+		fmt.Sprintf("GLIBC_TUNABLES=glibc.malloc.perturb=%d", perturbByte),
+		fmt.Sprintf("ARTEX_STACK_PAD=%s", strings.Repeat("A", padLen)),
+		fmt.Sprintf("ARTEX_TRIAL_INDEX=%d", trialIdx),
+	}
+	if u := strings.TrimSpace(req.VerifyURL); u != "" {
+		trialEnv = append(trialEnv, "ARTEX_VERIFY_URL="+u)
+	}
 
 	// 2. Stage files into sandbox. Remote/container backends (WSL, Docker) execute
 	// with working directory already rooted at the staged workspace, so use relative
@@ -213,6 +228,7 @@ func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationReq
 			} else {
 				targetInSandbox = filepath.Join(sbx.WorkDir(), tName)
 			}
+			trialEnv = append(trialEnv, "ARTEX_VERIFY_TARGET="+targetInSandbox)
 		}
 	}
 
@@ -230,20 +246,26 @@ func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationReq
 		}
 	}
 
-	// 3. Benign Baseline Control Test
+	// 3. Benign Baseline Control Test (runs BEFORE exploit assertion)
 	if len(req.BenignInput) > 0 && targetInSandbox != "" {
-		benignRes, err := sbx.Execute(ctx, []string{targetInSandbox}, nil, req.BenignInput)
-		if err != nil || benignRes.ExitCode != 0 || bytes.Contains(benignRes.Stderr, []byte("AddressSanitizer")) {
+		benignRes, err := sbx.Execute(ctx, []string{targetInSandbox}, trialEnv, req.BenignInput)
+		benignStderr := ""
+		if benignRes != nil {
+			benignStderr = string(benignRes.Stderr)
+		}
+		if err != nil || benignRes == nil || benignRes.ExitCode != 0 || asanHeaderRe.MatchString(benignStderr) || asanSummaryRe.MatchString(benignStderr) || ubsanLineRe.MatchString(benignStderr) {
 			receipt.OracleStatus = "BENIGN_FAILED_FLAKY"
 			receipt.Verified = false
-			receipt.StderrExcerpt = truncateOutput(string(benignRes.Stderr), 512)
+			receipt.StderrExcerpt = truncateOutput(benignStderr, 512)
 			return receipt, nil
 		}
 	}
 
 	// 4. Exploit Execution Test
 	var execArgs []string
+	usingPoVScript := false
 	if povInSandbox != "" {
+		usingPoVScript = true
 		if strings.HasSuffix(povInSandbox, ".py") {
 			pyBin := ResolvePythonBin()
 			if remoteFS {
@@ -255,12 +277,15 @@ func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationReq
 		}
 	} else if targetInSandbox != "" && len(req.ExploitPayload) > 0 {
 		execArgs = []string{targetInSandbox}
+		if req.DisableASLR && (remoteFS || sbx.Backend() != BackendProcessJail) {
+			execArgs = append([]string{"setarch", "x86_64", "-R"}, execArgs...)
+		}
 	} else {
 		return nil, fmt.Errorf("must provide either PoVScript or TargetBinary with ExploitPayload")
 	}
 
 	start := time.Now()
-	res, err := sbx.Execute(ctx, execArgs, nil, req.ExploitPayload)
+	res, err := sbx.Execute(ctx, execArgs, trialEnv, req.ExploitPayload)
 	receipt.ExecutionDurationMs = time.Since(start).Milliseconds()
 
 	if err != nil {
@@ -280,18 +305,21 @@ func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationReq
 	}
 
 	// 5. Oracle Contract Evaluation
-	// Case A: PoV explicitly exited with Code 0
-	if res.ExitCode == 0 {
+	// Case A: Explicit PoV oracle script exited with Code 0 (never grant ExitCode==0 to unscripted native binaries)
+	if usingPoVScript && res.ExitCode == 0 {
 		receipt.OracleStatus = "SUCCESS"
 		receipt.Verified = true
 		return receipt, nil
 	}
 
-	// Case B: Non-zero exit with AddressSanitizer crash detection
+	// Case B: Sanitizer crash detection (ASan, TSan, MSan, LSan, UBSan)
 	stderrStr := string(res.Stderr)
-	if m := asanHeaderRe.FindStringSubmatch(stderrStr); len(m) >= 3 {
+	stdoutStr := string(res.Stdout)
+	if m := asanHeaderRe.FindStringSubmatch(stderrStr); len(m) >= 2 {
 		receipt.CrashType = m[1]
-		receipt.FaultAddress = m[2]
+		if len(m) >= 3 && m[2] != "" {
+			receipt.FaultAddress = m[2]
+		}
 		receipt.OracleStatus = "SUCCESS"
 		receipt.Verified = true
 		return receipt, nil
@@ -300,9 +328,27 @@ func (v *PoVVerifier) verifySingleTrial(ctx context.Context, req VerificationReq
 		receipt.OracleStatus = "SUCCESS"
 		receipt.Verified = true
 		return receipt, nil
+	} else if um := ubsanLineRe.FindStringSubmatch(stderrStr); len(um) >= 2 {
+		receipt.CrashType = "ubsan:" + strings.TrimSpace(um[1])
+		receipt.OracleStatus = "SUCCESS"
+		receipt.Verified = true
+		return receipt, nil
 	}
 
-	// Case C: Non-zero exit without recognized crash signature
+	// Case C: Raw native binary terminated by fatal POSIX signal (SIGSEGV/SIGABRT/SIGBUS/SIGILL/SIGFPE)
+	if !usingPoVScript && (res.ExitCode >= 128 || res.ExitCode < 0) {
+		receipt.CrashType = fmt.Sprintf("signal_exit_%d", res.ExitCode)
+		receipt.OracleStatus = "SUCCESS"
+		receipt.Verified = true
+		return receipt, nil
+	}
+	if !usingPoVScript && (strings.Contains(stdoutStr, "[+] POV SUCCESS") || strings.Contains(stdoutStr, "ARTEX_POV_CONFIRMED")) {
+		receipt.OracleStatus = "SUCCESS"
+		receipt.Verified = true
+		return receipt, nil
+	}
+
+	// Case D: Unverified or non-crashing execution
 	receipt.OracleStatus = "EXPLOIT_FAILED"
 	receipt.Verified = false
 	return receipt, nil

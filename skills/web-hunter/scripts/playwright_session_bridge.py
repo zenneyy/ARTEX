@@ -16,8 +16,18 @@ import re
 import shutil
 import socket
 import sys
+import tempfile
 import traceback
 from urllib.parse import unquote, urlparse, urlunparse
+
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import (
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_url as _shared_check_ssrf_url,
+    enforce_program_profile as _enforce_program_profile,
+)
 
 try:
     from playwright.sync_api import sync_playwright
@@ -69,12 +79,24 @@ def resolve_chromium_executable():
     return None
 
 
-def _validate_nav_url(raw_url: str) -> str:
+def _is_blocked_ip(ip_obj, allow_internal: bool) -> bool:
+    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or str(ip_obj) == "100.100.100.200":
+        return True
+    if ip_obj in ipaddress.ip_network("0.0.0.0/8") or ip_obj in ipaddress.ip_network("100.64.0.0/10"):
+        return True
+    if not allow_internal and (ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_reserved):
+        return True
+    return False
+
+
+def _validate_nav_url(raw_url: str, allow_internal: bool = False, has_proxy: bool = False) -> str:
     trimmed = (raw_url or "").strip()
     if not trimmed or trimmed.lower() == "about:blank":
         return "about:blank"
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", trimmed):
         trimmed = "https://" + trimmed
+    _enforce_program_profile(trimmed, allow_internal=allow_internal, skip_dns=has_proxy)
+    _shared_check_ssrf_url(trimmed, allow_internal=allow_internal, skip_dns=has_proxy)
     parsed = urlparse(trimmed)
     scheme = (parsed.scheme or "").lower()
     if scheme not in ("http", "https"):
@@ -86,19 +108,40 @@ def _validate_nav_url(raw_url: str) -> str:
         raise ValueError(f"blocked cloud metadata host: {host}")
     try:
         ip_obj = ipaddress.ip_address(host)
-        if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+        if _is_blocked_ip(ip_obj, allow_internal):
             raise ValueError(f"blocked SSRF destination IP: {ip_obj}")
     except ValueError as ve:
         if "blocked" in str(ve):
             raise
-        try:
-            for res in socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), proto=socket.IPPROTO_TCP):
-                addr = ipaddress.ip_address(res[4][0])
-                if addr.is_link_local or addr.is_multicast or addr.is_unspecified:
-                    raise ValueError(f"blocked SSRF resolved IP {addr} for {host}")
-        except socket.gaierror:
-            pass
+        if not has_proxy:
+            try:
+                addrs = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+                if not addrs:
+                    raise ValueError(f"DNS resolution returned no addresses for {host}")
+                for res in addrs:
+                    addr = ipaddress.ip_address(res[4][0])
+                    if _is_blocked_ip(addr, allow_internal):
+                        raise ValueError(f"blocked SSRF resolved IP {addr} for {host}")
+            except socket.gaierror as exc:
+                raise ValueError(f"DNS resolution failed for {host}: {exc}") from exc
     return trimmed
+
+
+def _confine_state_path(out_path: str, allowed_roots: list[str]) -> str:
+    cleaned = (out_path or "").strip()
+    if not cleaned:
+        raise ValueError("out_path required")
+    resolved = os.path.realpath(cleaned)
+    for root in allowed_roots:
+        if not root:
+            continue
+        r = os.path.realpath(root)
+        try:
+            if os.path.commonpath([r, resolved]) == r:
+                return resolved
+        except ValueError:
+            continue
+    raise ValueError(f"out_path outside allowed state directories: {out_path}")
 
 
 def _playwright_proxy_config(proxy_raw: str):
@@ -218,11 +261,16 @@ def main():
     parser.add_argument("--headed", action="store_true", help="Run Chromium with visible OS window")
     parser.add_argument("--proxy", default="", help="Optional HTTP/SOCKS proxy URL")
     parser.add_argument("--storage-state", default="", help="Optional existing storageState JSON file")
+    parser.add_argument("--state-dir", default="", help="Optional confined root directory for saved state files")
+    parser.add_argument("--allow-internal-targets", action="store_true", help="Allow loopback/RFC1918 lab targets")
     parser.add_argument("--ignore-https-errors", action="store_true", help="Explicitly allow untrusted TLS certificates")
     args = parser.parse_args()
 
     headless = not args.headed
-    initial_url = _validate_nav_url(args.url)
+    allow_internal = bool(args.allow_internal_targets or _guard_allow_internal())
+    has_proxy = bool((args.proxy or "").strip())
+    initial_url = _validate_nav_url(args.url, allow_internal=allow_internal, has_proxy=has_proxy)
+    allowed_state_roots = [args.state_dir, os.environ.get("ARTEX_WORK_DIR", ""), os.getcwd(), tempfile.gettempdir()]
     ignore_tls = bool(args.ignore_https_errors or os.environ.get("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1" or args.proxy)
 
     with sync_playwright() as pw:
@@ -237,6 +285,16 @@ def main():
             ctx_kwargs["storage_state"] = args.storage_state
 
         context = browser.new_context(**ctx_kwargs)
+
+        def _ssrf_route_guard(route, request):
+            try:
+                _validate_nav_url(request.url, allow_internal=allow_internal, has_proxy=has_proxy)
+            except Exception:
+                route.abort()
+                return
+            route.continue_()
+
+        context.route("**/*", _ssrf_route_guard)
         page = context.new_page()
 
         if initial_url and initial_url != "about:blank":
@@ -266,7 +324,7 @@ def main():
                 elif cmd == "goto":
                     target = str(req.get("url", "")).strip()
                     if target:
-                        target = _validate_nav_url(target)
+                        target = _validate_nav_url(target, allow_internal=allow_internal, has_proxy=has_proxy)
                         page.goto(target, wait_until="domcontentloaded", timeout=25000)
                         page.wait_for_timeout(300)
                     res.update(collect_telemetry(page, context, include_screenshot=True))
@@ -309,10 +367,8 @@ def main():
                         page.wait_for_timeout(250)
                     res.update(collect_telemetry(page, context, include_screenshot=True))
                 elif cmd == "save_state":
-                    out_path = str(req.get("out_path", "")).strip()
-                    if not out_path:
-                        raise ValueError("out_path required")
-                    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+                    out_path = _confine_state_path(str(req.get("out_path", "")), allowed_state_roots)
+                    os.makedirs(os.path.dirname(out_path), exist_ok=True)
                     state_obj = context.storage_state(path=out_path)
                     res["out_path"] = out_path
                     res["cookies_count"] = len(state_obj.get("cookies", []))

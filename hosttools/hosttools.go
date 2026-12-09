@@ -531,7 +531,8 @@ func Lookup(id string) (Tool, bool) {
 }
 
 // AvailableInPath 该工具当前是否可用。优先按 Detect 判定（文件/目录/Python 模块），
-// 否则走 PATH 查找。
+// 否则走 PATH 查找。当配置了远程执行器探测钩子（SetRemoteWhichFunc /
+// SetRemoteDetectFunc）时，优先探测远端 Runner 环境而非控制面本地容器。
 //
 // Detect 支持多候选前缀 "any:"，逗号分隔，任一命中即可用（不同发行版同一工具的
 // 命令名不一致时用：ImageMagick 7 是 magick、Debian 6.x 只有 convert）。
@@ -551,12 +552,18 @@ func (t Tool) AvailableInPath() bool {
 		}
 		return detectOne(t.Detect)
 	}
+	if fn := getRemoteWhichFunc(); fn != nil {
+		return cachedRemoteProbe("which:"+t.Bin, func() bool { return fn(t.Bin) })
+	}
 	_, err := exec.LookPath(t.Bin)
 	return err == nil
 }
 
 // detectOne 判断单个探测表达式（path:/dir:/python:）。
 func detectOne(detect string) bool {
+	if fn := getRemoteDetectFunc(); fn != nil {
+		return cachedRemoteProbe("detect:"+detect, func() bool { return fn(detect) })
+	}
 	kind, target, ok := strings.Cut(detect, ":")
 	if !ok || target == "" {
 		return false
@@ -569,6 +576,65 @@ func detectOne(detect string) bool {
 		return pythonModuleAvailable(target)
 	}
 	return false
+}
+
+var (
+	remoteProbeMu    sync.RWMutex
+	remoteWhichFunc  func(bin string) bool
+	remoteDetectFunc func(detect string) bool
+	remoteCacheMu    sync.Mutex
+	remoteProbeCache = map[string]pythonProbeEntry{}
+)
+
+// SetRemoteWhichFunc configures remote PATH lookup (e.g. via sandbox.RemoteRunner)
+// so hosttools.Inventory()/Summary() inspect the execution sidecar instead of the control-plane host.
+func SetRemoteWhichFunc(fn func(bin string) bool) {
+	remoteProbeMu.Lock()
+	remoteWhichFunc = fn
+	remoteProbeMu.Unlock()
+	clearRemoteProbeCache()
+}
+
+// SetRemoteDetectFunc configures remote Detect lookup ("path:/...", "dir:/...", "python:<mod>").
+func SetRemoteDetectFunc(fn func(detect string) bool) {
+	remoteProbeMu.Lock()
+	remoteDetectFunc = fn
+	remoteProbeMu.Unlock()
+	clearRemoteProbeCache()
+}
+
+func getRemoteWhichFunc() func(bin string) bool {
+	remoteProbeMu.RLock()
+	fn := remoteWhichFunc
+	remoteProbeMu.RUnlock()
+	return fn
+}
+
+func getRemoteDetectFunc() func(detect string) bool {
+	remoteProbeMu.RLock()
+	fn := remoteDetectFunc
+	remoteProbeMu.RUnlock()
+	return fn
+}
+
+func clearRemoteProbeCache() {
+	remoteCacheMu.Lock()
+	remoteProbeCache = map[string]pythonProbeEntry{}
+	remoteCacheMu.Unlock()
+}
+
+func cachedRemoteProbe(key string, fn func() bool) bool {
+	remoteCacheMu.Lock()
+	if e, ok := remoteProbeCache[key]; ok && time.Now().Before(e.expires) {
+		remoteCacheMu.Unlock()
+		return e.ok
+	}
+	remoteCacheMu.Unlock()
+	ok := fn()
+	remoteCacheMu.Lock()
+	remoteProbeCache[key] = pythonProbeEntry{ok: ok, expires: time.Now().Add(60 * time.Second)}
+	remoteCacheMu.Unlock()
+	return ok
 }
 
 // pythonModuleAvailable 用 python3 -c import 探测纯库是否可用。

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -40,8 +41,18 @@ type logSinkT struct {
 	subs map[chan LogLine]struct{}
 	out  io.Writer // passthrough (stderr)
 
-	dbOnce sync.Once
-	dbCh   chan dbWriteReq // buffered async channel; nil until SetDB is called
+	dbOnce    sync.Once
+	dbCh      chan dbWriteReq // buffered async channel; nil until SetDB is called
+	dropped   atomic.Int64
+	dbDropped atomic.Int64
+}
+
+// DroppedLogs reports the number of dropped log entries for diagnostics.
+func (s *logSinkT) DroppedLogs() int64 {
+	if s == nil {
+		return 0
+	}
+	return s.dropped.Load()
 }
 
 var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.Stderr}
@@ -149,6 +160,7 @@ func (s *logSinkT) add(l LogLine) {
 		select {
 		case ch <- dbWriteReq{seq: l.Seq, ll: l}:
 		default:
+			s.dbDropped.Add(1)
 		}
 	}
 

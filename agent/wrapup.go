@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/Autumn-27/norma/harness"
@@ -53,6 +54,9 @@ func WrapupDefault(agentKey string) string {
 	if d, ok := wrapupDefaults[agentKey]; ok {
 		return d
 	}
+	if strings.HasPrefix(agentKey, "worker_") {
+		return wrapupDefaults["worker"]
+	}
 	return genericWrapUpDefault
 }
 
@@ -62,29 +66,79 @@ func WrapupTurnsDefault(agentKey string) int {
 	if n, ok := wrapupTurnDefaults[agentKey]; ok {
 		return n
 	}
+	if strings.HasPrefix(agentKey, "worker_") {
+		return wrapupTurnDefaults["worker"]
+	}
 	return genericWrapupTurns
 }
 
 // resolveWrapup returns the effective wrap-up prompt: the DB override (if set and
-// non-empty) over the built-in default.
+// non-empty) over the built-in default (falling back from worker_<role> -> worker).
 func resolveWrapup(agentKey string) string {
 	if WrapupOverride != nil {
 		if t, ok := WrapupOverride(agentKey); ok && strings.TrimSpace(t) != "" {
 			return t
+		}
+		if strings.HasPrefix(agentKey, "worker_") {
+			if t, ok := WrapupOverride("worker"); ok && strings.TrimSpace(t) != "" {
+				return t
+			}
 		}
 	}
 	return WrapupDefault(agentKey)
 }
 
 // resolveWrapupTurns returns the effective wrap-up turn budget: a positive DB
-// override over the built-in per-agent default.
+// override over the built-in per-agent default (falling back from worker_<role> -> worker).
 func resolveWrapupTurns(agentKey string) int {
 	if WrapupMaxTurnsOverride != nil {
 		if v, ok := WrapupMaxTurnsOverride(agentKey); ok && v > 0 {
 			return v
 		}
+		if strings.HasPrefix(agentKey, "worker_") {
+			if v, ok := WrapupMaxTurnsOverride("worker"); ok && v > 0 {
+				return v
+			}
+		}
 	}
 	return WrapupTurnsDefault(agentKey)
+}
+
+func settlementDisabledTools() []string {
+	out := make([]string, 0, len(localExecToolNames)+42)
+	for name := range localExecToolNames {
+		out = append(out, name)
+	}
+	out = append(out,
+		"Monitor",
+		"shell_open", "shell_exec", "shell_input", "shell_close", "shell_list", "shell_write",
+		"job_start", "job_stop", "job_status", "job_output",
+		"http_request", "session_login", "session_request",
+		"listener_start", "listener_stop", "listener_sessions",
+		"payment_probe", "payment_verify",
+		"run_script", "poc_scaffold", "http_probe", "diff_responses",
+		// Block launching/injecting new fuzzers, active scanners, crawlers, or C2 payloads during wrapup
+		// (triage, stop_daemon, verify_*, and report_finding remain intentionally enabled to settle discoveries).
+		"fuzz_start_daemon", "fuzz_start_protocol_daemon", "fuzz_inject_seed", "fuzz_cmp_mutate",
+		"api_ingest_surface", "api_synthesize_viable_harness", "api_fuzz_start_daemon", "api_fuzz_inject_seed",
+		"web_burp_send_repeater", "web_burp_send_intruder", "web_burp_active_scan",
+		"web_burp_intruder_run", "web_burp_audit_jwt", "web_burp_audit_graphql_ws",
+		"web_crawl_spa", "web_crawl_state_graph", "web_pivot_cloud_ssrf",
+		"web_test_auth_matrix", "web_test_race_condition", "web_rscan",
+		"c2_listener_start", "c2_task", "validate_finding",
+	)
+	sort.Strings(out)
+	return out
+}
+
+// IsSettlementAllowedTool reports whether tool name is permitted during budget hard-mode wrapup.
+func IsSettlementAllowedTool(name string) bool {
+	for _, d := range settlementDisabledTools() {
+		if d == name {
+			return false
+		}
+	}
+	return true
 }
 
 // wrapupSettlement builds the settlement config for an agent's run. Prompt and the
@@ -123,15 +177,25 @@ const plannerTaskTimeoutDefault = "**整个任务已到达超时上限，即将�
 
 // TaskTimeoutWrapupDefault 返回某 agent 的任务超时内置默认收尾词（供后台占位/恢复默认）。
 func TaskTimeoutWrapupDefault(agentKey string) string {
-	return taskTimeoutWrapupDefaults[agentKey] // 未配置(mainagent/chat)返回空串
+	if s, ok := taskTimeoutWrapupDefaults[agentKey]; ok {
+		return s
+	}
+	if strings.HasPrefix(agentKey, "worker_") {
+		return taskTimeoutWrapupDefaults["worker"]
+	}
+	return ""
 }
 
-// resolveTaskTimeoutWrapup：DB 覆盖(非空) > 内置默认。空串表示该 agent 无任务超时词
-// （非 worker/planner），此时调用方应回退 per-run 词。
+// resolveTaskTimeoutWrapup：DB 覆盖(非空) > 内置默认（worker_<role> 回退 worker）。
 func resolveTaskTimeoutWrapup(agentKey string) string {
 	if WrapupTaskTimeoutOverride != nil {
 		if t, ok := WrapupTaskTimeoutOverride(agentKey); ok && strings.TrimSpace(t) != "" {
 			return t
+		}
+		if strings.HasPrefix(agentKey, "worker_") {
+			if t, ok := WrapupTaskTimeoutOverride("worker"); ok && strings.TrimSpace(t) != "" {
+				return t
+			}
 		}
 	}
 	return TaskTimeoutWrapupDefault(agentKey)
@@ -141,6 +205,11 @@ func resolveTaskTimeoutTurns(agentKey string) int {
 	if WrapupTaskTimeoutTurnsOverride != nil {
 		if v, ok := WrapupTaskTimeoutTurnsOverride(agentKey); ok && v > 0 {
 			return v
+		}
+		if strings.HasPrefix(agentKey, "worker_") {
+			if v, ok := WrapupTaskTimeoutTurnsOverride("worker"); ok && v > 0 {
+				return v
+			}
 		}
 	}
 	return resolveWrapupTurns(agentKey) // 默认沿用 per-run 轮数

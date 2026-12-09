@@ -558,18 +558,53 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
 		}
 	}
-	// On a manual stop ctx is cancelled; Chat already emits a clean "已手动停止"
-	// step, so skip the raw-error entry — only surface genuine failures.
-	if _, err := ca.Chat(ctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
-		finishReason = err.Error()
+	var runErr error
+	if c.TaskID != nil && *c.TaskID > 0 {
+		runErr = s.runTaskConversationTurn(ctx, c, ca, msg, maxTurns, maxDuration, webSearch, emit)
+	} else {
+		_, runErr = ca.Chat(ctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit)
+	}
+	if runErr != nil {
+		finishReason = runErr.Error()
 		if ctx.Err() == nil {
 			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
-				Summary: "（出错：" + err.Error() + "）", Detail: err.Error()})
+				Summary: "（出错：" + runErr.Error() + "）", Detail: runErr.Error()})
 		}
 	} else {
 		finishStatus, finishReason = "completed", ""
 	}
 	_ = pg.TouchConversation(c.ID)
+}
+
+func (s *Server) runTaskConversationTurn(ctx context.Context, c *db.Conversation, ca *agent.ChatAgent, msg string,
+	maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) error {
+	if c.TaskID == nil || *c.TaskID <= 0 {
+		return errors.New("任务绑定会话缺少任务 id")
+	}
+	if c.AgentKey != planReviewAgentKey {
+		return errors.New("任务绑定会话当前仅支持规划纠偏（planreview）")
+	}
+	taskID := *c.TaskID
+	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
+	if !ok || t == nil || s.engine.IsDeleting(t.ID) {
+		return errors.New("任务已归档或正在删除，规划纠偏会话不可继续")
+	}
+	if isTerminalStatus(t.lifecycleSnapshot().Status) {
+		return errors.New("任务已结束，规划纠偏会话不能继续发送；如需继续请先恢复任务")
+	}
+	spec := agent.TaskChatSpec{
+		TaskID:     taskID,
+		Goal:       t.Goal,
+		Store:      t.Store,
+		WorkDir:    filepath.Join(s.m.dir, "sessions", s.convBusyKey(c.ID)),
+		SessionID:  fmt.Sprintf("exp%d-planreview-%d", t.Store.ID(), c.ID),
+		KillWork:   s.engine.KillWork,
+		SteerWork:  s.engine.SteerWork,
+		Notify:     t.Notify,
+		NotifyHint: t.NotifyHint,
+	}
+	_, err := ca.ChatInTask(ctx, c.AgentKey, spec, msg, maxTurns, maxDuration, webSearch, emit)
+	return err
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing策略 (see the

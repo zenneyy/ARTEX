@@ -25,17 +25,23 @@ The `web-hunter` skill provides autonomous Single-Page Application (SPA) dynamic
   - Emits structured `crawl_manifest.json` detailing endpoints, parameters, forms, and token discoveries.
 
 ### 2. Burp Suite Pro MCP Server (`burp_mcp_server.py`)
-- **Protocol:** Model Context Protocol (MCP) JSON-RPC 2.0 over `stdio`.
-- **Burp Suite Pro Ecosystem Bridge:**
-  - Interfaces with Burp Suite Pro's REST API (`http://127.0.0.1:1337`) or Burp Proxy / Montoya extension endpoints.
-  - Graceful fallback: handles instances where Burp Suite Pro is offline with clear diagnostic responses rather than unhandled exceptions.
+- **Protocol:** Model Context Protocol (MCP) JSON-RPC 2.0 over `stdio` plus `--call` / `--args-stdin` CLI mode.
+- **Burp Suite Pro Dual-Backend Ecosystem Bridge:**
+  - Interfaces concurrently with **Official PortSwigger Burp MCP Server** (`:9876/sse` or Streamable HTTP `/mcp`), **Burp Suite Pro REST API** (`:1337/v0.1/*` with scan task tracking & `issue_events`), and **Burp Proxy MITM** (`:8080`).
+  - Docker/Kali host auto-discovery: honors `BURP_HOST`, `BURP_PROXY_URL`, `BURP_REST_URL`, `BURP_MCP_URL` (auto-probing `127.0.0.1` and `host.docker.internal`) while passing `BURP_API_KEY` safely over stdin rather than process argv/env.
+  - Graceful fallback: handles offline or partial Burp configurations with clear pre-flight diagnostics (`burp_status`).
 - **Exposed MCP Tools:**
-  - `burp_get_proxy_history`: Queries, filters, and searches Burp proxy traffic history by URL regex, HTTP method, and response status codes.
-  - `burp_send_repeater`: Replays raw HTTP requests through Burp's engine with automated cookie jar management and connection keep-alive.
-  - `burp_active_scan`: Initiates Burp Active Scanner audits against specified endpoints and insertion points.
-  - `burp_get_scan_issues`: Retrieves identified security findings (SQLi, XSS, SSRF, IDOR, CORS misconfigurations) with HTTP evidence.
-  - `burp_poll_collaborator`: Polls Burp Collaborator out-of-band interaction servers for DNS, HTTP, and SMTP callbacks triggered by injected payloads.
-  - `burp_get_sitemap`: Retrieves the complete hierarchical application sitemap recorded by Burp Suite.
+  - `burp_status`: Health and capability probe across Proxy `:8080`, REST API `:1337`, and Official Burp MCP `:9876`.
+  - `burp_sync_scope`: Synchronizes ARTEX authorized scope rules (including `*.domain.com` wildcards) into Burp Project Target Scope.
+  - `burp_get_proxy_history`: Queries, filters, and searches Burp proxy traffic history (via Official Burp MCP or REST API) with regex, method, status, and in-scope filtering.
+  - `burp_get_websocket_history`: Retrieves captured WebSocket messages via Official Burp MCP Server.
+  - `burp_send_repeater`: Replays HTTP/1.1 or HTTP/2 requests through Official Burp MCP or Proxy `:8080` and optionally opens a live Repeater tab (`create_tab=true`).
+  - `burp_send_intruder`: Dispatches parameterized raw HTTP requests directly to a named Burp Intruder tab.
+  - `burp_active_scan`: Launches Burp Active Scanner tasks with configurable scan presets (`fast`, `balanced`, `deep`, `critical`, `all_safe`, `passive`), multi-URL seeds, scope include/exclude filters, and form logins.
+  - `burp_scan_status`: Polls scan progress, request metrics, and issue counts for tracked `task_id`s.
+  - `burp_get_scan_issues`: Retrieves identified security findings across stock REST scan tasks (`issue_events`), Official MCP `get_scanner_issues`, and `/v0.1/scan/issues` with decoded request/response evidence.
+  - `burp_generate_collaborator` & `burp_poll_collaborator`: Generates and polls Burp Collaborator OAST payloads for asynchronous DNS/HTTP/SMTP callbacks.
+  - `burp_get_sitemap`: Retrieves the hierarchical application sitemap from REST or synthesizes it from live MCP proxy history.
 
 ### 3. Dual-Role Authorization Matrix Engine (`auth_matrix.py`)
 - **Engine:** Multi-principal combinatorial RBAC/ABAC evaluator.
@@ -64,11 +70,28 @@ The `web-hunter` skill provides autonomous Single-Page Application (SPA) dynamic
 
 ### 5. CRS Go Tool Integrations
 - `web_crawl_spa`: Headless Playwright crawler with proxy forwarding.
-- `web_burp_proxy_history`: HTTP proxy history query.
-- `web_burp_send_repeater`: Raw HTTP request replay.
-- `web_burp_active_scan`: Burp Scanner task dispatch.
-- `web_burp_poll_collaborator`: OAST interaction verification.
-- `web_burp_get_issues`: Burp Scanner finding harvesting.
+- `web_burp_status`: Pre-flight health & capability probe across Proxy, REST API, and Official Burp MCP.
+- `web_burp_sync_scope`: Synchronizes ARTEX authorized scope (including `*.domain` wildcards) into Burp Target Scope.
+- `web_burp_proxy_history`: HTTP proxy history query with optional `ingest_assets` sync into PostgreSQL assets.
+- `web_burp_websocket_history`: WebSocket frame history query via Official Burp MCP.
+- `web_burp_send_repeater`: HTTP/1.1 & HTTP/2 raw request replay + optional Burp Repeater GUI tab creation.
+- `web_burp_send_intruder`: Dispatch request template to a Burp Intruder tab.
+- `web_burp_active_scan`: Configurable Burp Scanner task dispatch (presets, multi-URL, scope, logins).
+- `web_burp_scan_status`: Live Burp scan progress & metrics polling.
+- `web_burp_generate_collaborator` & `web_burp_poll_collaborator`: OAST interaction generation & verification.
+- `web_burp_get_issues`: Burp Scanner finding harvesting (`task_id` / MCP / REST + evidence).
+- `web_burp_decode_encode`: Smart recursive Decoder/Encoder & Base64-JSON path/JWT claim mutator.
+- `web_burp_intruder_run`: Multi-mode automated Intruder engine (`sniper`, `battering_ram`, `pitchfork`, `cluster_bomb`) via Burp Proxy with response clustering.
+- `web_burp_organizer`: Burp Organizer reader & ARTEX manual investigation queue (`push_to_burp` opens Repeater tabs).
+- `web_burp_proxy_intercept`: Burp Proxy Intercept toggle and Match & Replace rule automation via Official MCP.
+- `web_burp_compare`: Comparer-style differential response/request analyzer (status, length, headers, timing, JSON keys, line diff).
+- `web_burp_analyze_tokens`: Sequencer-style entropy, collision, and sequential predictability analyzer.
+- `web_burp_list_bchecks`: Lists ARTEX's curated PortSwigger BCheck v2 scanner scripts under `skills/web-hunter/bchecks/`.
+- `web_burp_verify_issue`: Manual validation gate verifying CORS, SQLi, XSS, SSTI, SSRF, Cache Poisoning, IDOR, or Open Redirect against a clean baseline via Repeater, promoting/downgrading `PrimitiveGraph` confidence, and archiving confirmed HTTP transcripts to ARTEX `traffic_refs`.
+- `web_burp_extract_principals`: Harvests live sessions (JWT Bearer, Cookies, API keys) and candidate object IDs from Burp Proxy History to generate `roles_config.json` for `web_test_auth_matrix`.
+- `web_burp_audit_jwt`: JWT weak-HMAC dictionary check, `alg=none`/`kid`/`jku` attack generation, and live verification replay.
+- `web_burp_audit_graphql_ws`: GraphQL schema/suggestion/alias-batching auditor & RFC 6455 WebSocket CSWSH (arbitrary/null `Origin`) tester.
+- `web_burp_coverage_sync`: Computes OpenAPI + asset vs Burp Sitemap/History coverage delta and upserts valid in-scope endpoints.
 - `web_test_auth_matrix`: Dual-role authorization matrix evaluation with automatic `ClassAuthBypass` primitive generation.
 - `web_test_race_condition`: Microsecond-synchronized concurrency race evaluation with automatic `ClassAuthBypass` primitive generation.
 - `web_audit_endpoint_access`: Fast single-endpoint multi-session differential validation.

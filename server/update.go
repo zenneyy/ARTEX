@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,6 +76,39 @@ const (
 )
 
 var relCache = &releaseCache{}
+
+const (
+	settingUpdateProxy   = "update_proxy"
+	settingUpdateLastRun = "update_last_run"
+	settingUpdateMirrors = "update_mirrors"
+)
+
+func (s *Server) updateMirrors() []string {
+	out := make([]string, 0, 8)
+	seen := map[string]bool{}
+	add := func(m string) {
+		m = strings.TrimRight(strings.TrimSpace(m), "/")
+		if m == "" || !strings.HasPrefix(m, "https://") || seen[m] || len(m) > 128 {
+			return
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if raw, ok, _ := s.m.pg.GetSetting(settingUpdateMirrors); ok {
+			for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == '\n' || r == '\r' }) {
+				add(part)
+			}
+		}
+	}
+	for _, m := range selfupdate.BuiltinMirrors() {
+		add(m)
+	}
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	return out
+}
 
 // get 返回最新 Release，命中缓存则不访问网络。
 //
@@ -336,6 +370,7 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "streaming unsupported")
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")

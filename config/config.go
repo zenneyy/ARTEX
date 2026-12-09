@@ -25,10 +25,43 @@ type Database struct {
 	SSLMode  string `json:"sslmode"`
 }
 
+// OASTConfig configures the built-in loopback HTTP & multi-protocol out-of-band callback listeners.
+type OASTConfig struct {
+	Enabled        bool   `json:"enabled"`
+	ListenAddr     string `json:"listen_addr"`
+	ExternalBase   string `json:"external_base"`
+	Zone           string `json:"zone"`
+	DNSListenAddr  string `json:"dns_listen_addr"`
+	LDAPListenAddr string `json:"ldap_listen_addr"`
+	SMTPListenAddr string `json:"smtp_listen_addr"`
+	RMIListenAddr  string `json:"rmi_listen_addr"`
+	SMBListenAddr  string `json:"smb_listen_addr"`
+}
+
 // Config is the on-disk config file shape.
 type Config struct {
-	Database Database `json:"database"`
-	SkillDir string   `json:"skill_dir"`
+	Database Database   `json:"database"`
+	SkillDir string     `json:"skill_dir"`
+	OAST     OASTConfig `json:"oast"`
+	Egress   Egress     `json:"egress"`
+}
+
+// Egress holds file-level transparent egress forwarding settings evaluated at startup.
+type Egress struct {
+	Transparent Transparent `json:"transparent"`
+}
+
+// Transparent configures local SOCKS5/REDIRECT/DNS interception and fail-closed forwarding.
+type Transparent struct {
+	Enabled       bool     `json:"enabled"`
+	ListenSocks5  string   `json:"listen_socks5"`
+	ListenTCP     string   `json:"listen_tcp"`
+	ListenDNS     string   `json:"listen_dns"`
+	Upstream      string   `json:"upstream"`
+	RemoteDNS     string   `json:"remote_dns"`
+	NetNS         string   `json:"netns"`
+	ApplyIPTables bool     `json:"apply_iptables"`
+	ExcludeCIDRs  []string `json:"exclude_cidrs"`
 }
 
 // BaseDir is the directory that anchors all runtime artifacts (config.json and
@@ -163,7 +196,12 @@ func SecretDir() string {
 // preventing inheritance into child shells, PTY sessions, or third-party SDK spawns.
 var sensitiveProcessEnvKeys = []string{
 	"ARTEX_PG_DSN",
+	"POJUN_PG_DSN",
 	"ARTEX_CONFIG",
+	"ARTEX_VAULT_KEY",
+	"POJUN_VAULT_KEY",
+	"ARTEX_MARKER_HMAC_KEY",
+	"POJUN_JWT_KEY",
 	"POSTGRES_PASSWORD",
 	"POSTGRES_USER",
 	"ANTHROPIC_API_KEY",
@@ -216,14 +254,19 @@ func ScrubProcessSecrets() {
 // DSN came from (for startup logging).
 func PostgresDSN() (dsn, source string, err error) {
 	if v := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); v != "" {
+		RegisterSecret(v)
 		return v, "环境变量 ARTEX_PG_DSN", nil
 	}
 	db := Load().Database
 	if d := strings.TrimSpace(db.DSN); d != "" {
+		RegisterSecret(d)
 		return d, "配置文件 " + Path() + " (database.dsn)", nil
 	}
 	if db.Host != "" || db.DBName != "" || db.User != "" {
-		return db.buildDSN(), "配置文件 " + Path() + " (database 字段)", nil
+		built := db.buildDSN()
+		RegisterSecret(db.Password)
+		RegisterSecret(built)
+		return built, "配置文件 " + Path() + " (database 字段)", nil
 	}
 	return "", "", fmt.Errorf("未找到数据库配置：环境变量 ARTEX_PG_DSN 未设置，且配置文件 %s 未提供 database（dsn 或 host/user/dbname）。请创建该配置文件或设置环境变量后重试", Path())
 }

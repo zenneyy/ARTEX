@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"runtime"
+	"strings"
 	"testing"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -61,8 +63,15 @@ func TestWireTools(t *testing.T) {
 	// non-catalog rows, so future user-defined custom tools survive too.
 	if bash, ok := worker["Bash"]; !ok {
 		t.Error("worker lost Bash (should pass through)")
-	} else if bash.Description() != actool.NewBash().Description() {
-		t.Error("Bash should pass through undecorated, but description changed")
+	} else {
+		orig := actool.NewBash().Description()
+		got := bash.Description()
+		if !strings.HasPrefix(got, orig) {
+			t.Errorf("Bash description should keep original prefix, got %q", got)
+		}
+		if runtime.GOOS == "linux" && got == orig {
+			t.Error("Bash description should carry the Linux environment capability note")
+		}
 	}
 	// planner is not bound to record_fact → resolving a base that contains it drops it.
 	planner := names(agent.ToolResolve(ctx, "planner", base))

@@ -23,6 +23,16 @@ import time
 from collections import deque
 from urllib.parse import urljoin, urlparse, urldefrag
 
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import (
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_url as _guard_url,
+    guarded_urlopen as _guarded_urlopen,
+    enforce_program_profile as _enforce_program_profile,
+)
+
 try:
     from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
     HAS_PLAYWRIGHT = True
@@ -147,17 +157,22 @@ class StructuralDOMNormalizer:
 
 
 class StateGraphCrawler:
-    def __init__(self, start_url: str, cookies: list = None, headers: dict = None,
+    def __init__(self, start_url: str, cookies: list = None, storage_origins: list = None, headers: dict = None,
                  max_states: int = MAX_STATES_PER_ORIGIN, max_depth: int = MAX_TRANSITION_DEPTH,
-                 headless: bool = True):
+                 headless: bool = True, login_url: str = "", username: str = "", password: str = "", totp_secret: str = ""):
         self.start_url = start_url
         parsed = urlparse(start_url)
         self.base_origin = f"{parsed.scheme}://{parsed.netloc}"
         self.cookies = cookies or []
+        self.storage_origins = storage_origins or []
         self.headers = headers or {}
         self.max_states = max_states
         self.max_depth = max_depth
         self.headless = headless
+        self.login_url = (login_url or "").strip()
+        self.username = username or ""
+        self.password = password or ""
+        self.totp_secret = (totp_secret or "").strip()
 
         # Graph Data Structures G = (V, E)
         self.nodes = {}  # state_id -> dict(state_info)
@@ -173,7 +188,7 @@ class StateGraphCrawler:
 
     def run(self) -> dict:
         if not HAS_PLAYWRIGHT:
-            return self._fallback_simulated_run()
+            return self._run_urllib_fallback()
 
         with sync_playwright() as pw:
             browser = launch_browser(pw, headless=self.headless)
@@ -181,13 +196,77 @@ class StateGraphCrawler:
                 ignore_https_errors=(os.environ.get("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1"),
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 ARTEX-Hunter/2.0"
             )
+            _enforce_program_profile(self.start_url, method="GET")
+
+            def _ssrf_route_guard(route, request):
+                try:
+                    u_req = request.url or ""
+                    if u_req.startswith(("http://", "https://", "ws://", "wss://")):
+                        _enforce_program_profile(u_req, method=request.method, allowed_schemes={"http", "https", "ws", "wss"}, allow_internal=_guard_allow_internal())
+                except Exception:
+                    route.abort()
+                    return
+                route.continue_()
+
+            context.route("**/*", _ssrf_route_guard)
 
             if self.cookies:
                 context.add_cookies(self.cookies)
             if self.headers:
                 context.set_extra_http_headers(self.headers)
+            ls_script = """() => {
+                const origAttach = Element.prototype.attachShadow;
+                Element.prototype.attachShadow = function(init) {
+                    const sr = origAttach.apply(this, arguments);
+                    try { this.__artexShadowRoot = sr; } catch (e) {}
+                    return sr;
+                };
+            }"""
+            context.add_init_script(ls_script)
+            if self.storage_origins:
+                origins_json = json.dumps(self.storage_origins)
+                context.add_init_script(f"""() => {{
+                    const origins = {origins_json};
+                    for (const o of origins) {{
+                        if (window.location.origin === o.origin && Array.isArray(o.localStorage)) {{
+                            for (const kv of o.localStorage) {{
+                                try {{ localStorage.setItem(kv.name, kv.value); }} catch (e) {{}}
+                            }}
+                        }}
+                    }}
+                }}""")
 
             page = context.new_page()
+
+            if self.login_url and self.username:
+                try:
+                    _enforce_program_profile(self.login_url, method="GET")
+                    page.goto(self.login_url, wait_until="domcontentloaded", timeout=15000)
+                    u_sel = page.locator("input[type='email'], input[name*='user' i], input[name*='login' i], input[type='text']").first
+                    p_sel = page.locator("input[type='password']").first
+                    if u_sel.count() > 0 and p_sel.count() > 0:
+                        u_sel.fill(self.username)
+                        p_sel.fill(self.password)
+                        sub = page.locator("button[type='submit'], input[type='submit']").first
+                        if sub.count() > 0:
+                            sub.click(timeout=5000)
+                        else:
+                            p_sel.press("Enter")
+                        page.wait_for_timeout(1200)
+                    if self.totp_secret:
+                        import base64 as _b64, hmac as _hmac, hashlib as _hl, struct as _st
+                        sec = re.sub(r"[^A-Z2-7]", "", self.totp_secret.upper())
+                        sec += "=" * ((8 - len(sec) % 8) % 8)
+                        digest = _hmac.new(_b64.b32decode(sec), _st.pack(">Q", int(time.time() // 30)), _hl.sha1).digest()
+                        off = digest[-1] & 0x0F
+                        otp = f"{((_st.unpack('>I', digest[off:off+4])[0] & 0x7FFFFFFF) % 1000000):06d}"
+                        otp_sel = page.locator("input[name*='otp' i], input[name*='totp' i], input[name*='code' i]").first
+                        if otp_sel.count() > 0:
+                            otp_sel.fill(otp)
+                            otp_sel.press("Enter")
+                            page.wait_for_timeout(1000)
+                except Exception:
+                    pass
 
             # Dynamic Network Interception (Trap 3 / API discovery)
             current_state_holder = {"state_id": "initial"}
@@ -223,6 +302,7 @@ class StateGraphCrawler:
 
             # State space exploration queue: (current_url, depth)
             queue = deque([(self.start_url, 0)])
+            visited_urls = {self.start_url}
 
             while queue and len(self.nodes) < self.max_states:
                 curr_target, depth = queue.popleft()
@@ -230,7 +310,12 @@ class StateGraphCrawler:
                     continue
 
                 try:
-                    page.wait_for_timeout(500)
+                    if page.url != curr_target:
+                        try:
+                            page.goto(curr_target, wait_until="networkidle", timeout=15000)
+                        except Exception:
+                            page.goto(curr_target, wait_until="domcontentloaded", timeout=10000)
+                    page.wait_for_timeout(400)
                     html_content = page.content()
                     norm_dom = StructuralDOMNormalizer.normalize(html_content)
                     curr_url = page.url
@@ -253,7 +338,48 @@ class StateGraphCrawler:
 
                     self.visited_states.add(state_id)
 
-                    # Extract interactive elements
+                    # Extract interactive elements including open and closed shadowRoot components
+                    shadow_links = page.evaluate("""() => {
+                        const out = [];
+                        const walk = (root) => {
+                            root.querySelectorAll('a[href]').forEach(a => out.push(a.getAttribute('href')));
+                            root.querySelectorAll('*').forEach(el => {
+                                const sr = el.shadowRoot || el.__artexShadowRoot;
+                                if (sr) walk(sr);
+                            });
+                        };
+                        walk(document);
+                        return out;
+                    }""")
+                    for shref in (shadow_links or []):
+                        if not shref or shref.startswith("javascript:") or shref.startswith("mailto:"):
+                            continue
+                        full_href = urljoin(curr_url, shref)
+                        p_href = urlparse(full_href)
+                        if f"{p_href.scheme}://{p_href.netloc}" == self.base_origin and full_href not in visited_urls and len(self.nodes) < self.max_states:
+                            visited_urls.add(full_href)
+                            queue.append((full_href, depth + 1))
+
+                    # Trigger safe non-destructive clickable controls inside closed shadow DOM as well
+                    page.evaluate("""(blockedReSrc) => {
+                        const blocked = new RegExp(blockedReSrc, 'i');
+                        const walk = (root) => {
+                            root.querySelectorAll("*").forEach(el => {
+                                const sr = el.shadowRoot || el.__artexShadowRoot;
+                                if (sr) {
+                                    sr.querySelectorAll("button, [role='button'], [role='tab']").forEach(btn => {
+                                        const lbl = (btn.innerText || btn.getAttribute('aria-label') || '').trim();
+                                        if (!blocked.test(lbl) && !btn.disabled) {
+                                            try { btn.click(); } catch (e) {}
+                                        }
+                                    });
+                                    walk(sr);
+                                }
+                            });
+                        };
+                        walk(document);
+                    }""", DESTRUCTIVE_PATTERNS.pattern)
+
                     interactive_elements = page.query_selector_all(
                         "button, a[href], input[type='submit'], input[type='button'], [role='button'], [role='tab']"
                     )
@@ -296,7 +422,8 @@ class StateGraphCrawler:
                                         "traversed": True
                                     })
                                     # Don't immediately renavigate, let BFS manage queue
-                                    if len(self.nodes) < self.max_states:
+                                    if full_href not in visited_urls and len(self.nodes) < self.max_states:
+                                        visited_urls.add(full_href)
                                         queue.append((full_href, depth + 1))
                                 continue
 
@@ -344,61 +471,142 @@ class StateGraphCrawler:
 
         return self._format_graph_result()
 
-    def _fallback_simulated_run(self) -> dict:
-        """Deterministic graph simulator when Playwright browser is not installed or in unit test."""
-        parsed = urlparse(self.start_url)
-        root_path = parsed.path or "/"
+    def _run_urllib_fallback(self) -> dict:
+        """Real bounded HTTP/HTML fallback crawler when Playwright is unavailable (no simulated dummy nodes)."""
+        import ipaddress
+        import socket
+        import urllib.request
+        from html.parser import HTMLParser
 
-        state_0 = "state_root_landing"
-        state_login = "state_auth_login"
-        state_dashboard = "state_app_dashboard"
+        class _HTMLStateParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.links = []
+                self.forms = []
+                self.title = ""
+                self._in_title = False
+                self._cur_form = None
 
-        self.nodes[state_0] = {
-            "state_id": state_0,
-            "url": self.start_url,
-            "route_path": root_path,
-            "depth": 0,
-            "dom_hash": "a1b2c3d4e5f60001",
-            "title": "Application Landing",
-            "discovered_at": time.time()
-        }
-        self.nodes[state_dashboard] = {
-            "state_id": state_dashboard,
-            "url": urljoin(self.start_url, "/app/dashboard"),
-            "route_path": "/app/dashboard",
-            "depth": 1,
-            "dom_hash": "a1b2c3d4e5f60002",
-            "title": "Dashboard",
-            "discovered_at": time.time()
-        }
+            def handle_starttag(self, tag, attrs):
+                ad = dict(attrs)
+                if tag == "title":
+                    self._in_title = True
+                elif tag == "a" and ad.get("href"):
+                    self.links.append((ad.get("href"), ad.get("aria-label") or ad.get("href")))
+                elif tag == "form":
+                    self._cur_form = {
+                        "action": ad.get("action", ""),
+                        "method": (ad.get("method") or "GET").upper(),
+                        "inputs": [],
+                    }
+                elif tag in ("input", "textarea", "select") and self._cur_form is not None:
+                    self._cur_form["inputs"].append({
+                        "name": ad.get("name") or ad.get("id") or "",
+                        "type": ad.get("type") or tag,
+                    })
 
-        self.edges.append({
-            "from_state": state_0,
-            "to_state": state_dashboard,
-            "action": "CLICK",
-            "label": "Enter App",
-            "destructive": False,
-            "traversed": True
-        })
-        self.edges.append({
-            "from_state": state_dashboard,
-            "to_state": "TERMINAL_BLOCKED",
-            "action": "CLICK",
-            "label": "Log Out",
-            "destructive": True,
-            "traversed": False
-        })
+            def handle_endtag(self, tag):
+                if tag == "title":
+                    self._in_title = False
+                elif tag == "form" and self._cur_form is not None:
+                    self.forms.append(self._cur_form)
+                    self._cur_form = None
 
-        self.discovered_apis.append({
-            "state_id": state_dashboard,
-            "method": "GET",
-            "url": urljoin(self.start_url, "/api/v1/user/profile"),
-            "resource_type": "fetch",
-            "headers": {"Accept": "application/json"},
-            "post_data": None,
-            "timestamp": time.time()
-        })
-        return self._format_graph_result()
+            def handle_data(self, data):
+                if self._in_title:
+                    self.title += data
+
+        def _ssrf_ok(raw_u: str):
+            _enforce_program_profile(raw_u, method="GET", allow_internal=_guard_allow_internal())
+            _guard_url(raw_u, allow_internal=_guard_allow_internal())
+
+        api_re = re.compile(r"""["'](/api/[^"'\s<>]{1,120}|/v[1-9]/[^"'\s<>]{1,120})["']""")
+        queue = deque([(self.start_url, 0)])
+        visited = {self.start_url}
+        last_err = None
+
+        while queue and len(self.nodes) < self.max_states:
+            curr_url, depth = queue.popleft()
+            if depth > self.max_depth:
+                continue
+            try:
+                _ssrf_ok(curr_url)
+                hdrs = {"User-Agent": "ARTEX-StateGraph-HTTP/2.0"}
+                hdrs.update(self.headers)
+                if self.cookies:
+                    hdrs.setdefault("Cookie", "; ".join(f"{c.get('name')}={c.get('value')}" for c in self.cookies if c.get("name")))
+                req = urllib.request.Request(curr_url, headers=hdrs, method="GET")
+                with _guarded_urlopen(req, timeout=8, method="GET", allow_internal=_guard_allow_internal()) as resp:
+                    html = resp.read(524288).decode("utf-8", errors="replace")
+            except Exception as exc:
+                last_err = str(exc)
+                continue
+
+            parser = _HTMLStateParser()
+            parser.feed(html)
+            norm = StructuralDOMNormalizer.normalize(html)
+            p_curr = urlparse(curr_url)
+            rpath = p_curr.path + (f"#{p_curr.fragment}" if p_curr.fragment else "")
+            if not rpath:
+                rpath = "/"
+            sid = f"state_{StructuralDOMNormalizer.compute_dom_hash(norm, rpath)}"
+            self.nodes[sid] = {
+                "state_id": sid,
+                "url": curr_url,
+                "route_path": rpath,
+                "depth": depth,
+                "dom_hash": sid.replace("state_", ""),
+                "title": parser.title.strip() or rpath,
+                "discovered_at": time.time(),
+            }
+            for frm in parser.forms:
+                frm["state_id"] = sid
+                frm["url"] = urljoin(curr_url, frm["action"]) if frm["action"] else curr_url
+                self.discovered_forms.append(frm)
+            for m_ep in api_re.findall(html):
+                self.discovered_apis.append({
+                    "state_id": sid,
+                    "method": "GET",
+                    "url": urljoin(curr_url, m_ep),
+                    "resource_type": "script_hint",
+                    "headers": {},
+                    "post_data": None,
+                    "timestamp": time.time(),
+                })
+            for href, label in parser.links:
+                if not href or href.startswith(("javascript:", "mailto:", "tel:")):
+                    continue
+                if self.is_destructive_action(label, "a", href):
+                    self.edges.append({
+                        "from_state": sid,
+                        "to_state": "TERMINAL_BLOCKED",
+                        "action": "CLICK",
+                        "label": label,
+                        "destructive": True,
+                        "traversed": False,
+                    })
+                    continue
+                full = urljoin(curr_url, href)
+                pu = urlparse(full)
+                if f"{pu.scheme}://{pu.netloc}" == self.base_origin:
+                    self.edges.append({
+                        "from_state": sid,
+                        "to_state": "PENDING_NAVIGATION",
+                        "action": "NAVIGATE",
+                        "label": label,
+                        "target_url": full,
+                        "destructive": False,
+                        "traversed": True,
+                    })
+                    if full not in visited and len(visited) < self.max_states * 2:
+                        visited.add(full)
+                        queue.append((full, depth + 1))
+
+        res = self._format_graph_result()
+        res["engine"] = "urllib_fallback"
+        if not self.nodes and last_err:
+            res["error"] = last_err
+        return res
 
     def _format_graph_result(self) -> dict:
         # Group APIs by endpoint & method
@@ -416,6 +624,7 @@ class StateGraphCrawler:
             "states": list(self.nodes.values()),
             "edges": self.edges,
             "api_endpoints": list(unique_apis.values()),
+            "forms": self.discovered_forms,
             "destructive_edges_blocked": [e for e in self.edges if e.get("destructive")]
         }
 
@@ -427,40 +636,60 @@ def main():
     parser.add_argument("--max-states", type=int, default=MAX_STATES_PER_ORIGIN, help="Max unique states to explore")
     parser.add_argument("--max-depth", type=int, default=MAX_TRANSITION_DEPTH, help="Max transition depth")
     parser.add_argument("--output", default="state_graph.json", help="Path to write state graph JSON output")
-    parser.add_argument("--headless", action="store_true", default=True, help="Run browser in headless mode")
+    parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True, help="Run browser in headless mode (use --no-headless to disable)")
+    parser.add_argument("--login-url", default="", help="Optional login page URL for authenticated crawling")
+    parser.add_argument("--username", default="", help="Optional login username")
+    parser.add_argument("--password", default="", help="Optional login password")
+    parser.add_argument("--totp-secret", default="", help="Optional Base32 TOTP secret")
 
     args = parser.parse_args()
 
     cookies_list = []
+    storage_origins = []
     if args.cookies:
+        raw_cookie_data = None
         if os.path.exists(args.cookies):
             with open(args.cookies, "r", encoding="utf-8") as f:
-                cookies_list = json.load(f)
+                raw_cookie_data = json.load(f)
         else:
             try:
-                cookies_list = json.loads(args.cookies)
+                raw_cookie_data = json.loads(args.cookies)
             except Exception:
-                pass
+                raw_cookie_data = None
+        if isinstance(raw_cookie_data, dict):
+            cookies_list = raw_cookie_data.get("cookies") or []
+            storage_origins = raw_cookie_data.get("origins") or []
+        elif isinstance(raw_cookie_data, list):
+            cookies_list = raw_cookie_data
 
     crawler = StateGraphCrawler(
         start_url=args.url,
         cookies=cookies_list,
+        storage_origins=storage_origins,
         max_states=args.max_states,
         max_depth=args.max_depth,
-        headless=args.headless
+        headless=args.headless,
+        login_url=args.login_url,
+        username=args.username,
+        password=args.password,
+        totp_secret=args.totp_secret,
     )
 
     result = crawler.run()
+    out_dir = os.path.dirname(os.path.abspath(args.output))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     with open(args.output, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)
 
     print(json.dumps({
-        "status": "success",
+        "status": "error" if (result.get("error") and result.get("total_states", 0) == 0) else "success",
         "output_file": args.output,
-        "total_states": result["total_states"],
-        "total_transitions": result["total_transitions"],
-        "total_api_endpoints": result["total_api_endpoints"],
-        "destructive_edges_blocked": len(result["destructive_edges_blocked"])
+        "total_states": result.get("total_states", len(result.get("states") or [])),
+        "total_transitions": result.get("total_transitions", len(result.get("edges") or [])),
+        "total_api_endpoints": result.get("total_api_endpoints", len(result.get("api_endpoints") or [])),
+        "destructive_edges_blocked": len(result.get("destructive_edges_blocked") or []),
+        **({"error": result["error"]} if result.get("error") else {}),
     }))
 
 

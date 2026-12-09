@@ -8,6 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -329,12 +333,78 @@ type RecordFindingInput struct {
 	TaskID, ExplorationID, IntentID                      int64
 	VulnClass, Name, Severity, Summary, Evidence, Worker string
 	AssetIDs                                             []int64
+	VerificationStrategy                                 string
+	RootCauseKey                                         string
+	MergeIntoFindingID                                   int64
+	SurfaceNote                                          string
+	Endpoint                                             string
+	HTTPMethod                                           string
+	Parameter                                            string
+	CrossTaskNotifyDedup                                 bool
 }
 
 type RecordedFinding struct {
-	FindingID int64           `json:"finding_id,string"`
-	NodeID    int64           `json:"finding_node_id,string"`
-	Traffic   *FindingTraffic `json:"traffic"`
+	FindingID         int64           `json:"finding_id,string"`
+	NodeID            int64           `json:"finding_node_id,string"`
+	Traffic           *FindingTraffic `json:"traffic"`
+	Duplicate         bool            `json:"-"`
+	CrossTaskDupTasks []int64         `json:"-"`
+	SkippedRefs       []TrafficRef    `json:"skipped_traffic_refs,omitempty"`
+	MergeCandidates   []int64         `json:"merge_candidates,omitempty"`
+}
+
+func normalizeFindingName(name string) string {
+	s := findingBrackets.ReplaceAllString(name, " ")
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ")
+}
+
+var findingBrackets = regexp.MustCompile(`[（(【\[][^）)】\]]*[）)】\]]`)
+
+var (
+	findingCVERe  = regexp.MustCompile(`(?i)\bCVE-\d{4}-\d{4,}\b`)
+	findingURLRe  = regexp.MustCompile(`(?i)https?://[^\s"'<>（）()【】\[\]，,。；;]+`)
+	findingPathRe = regexp.MustCompile(`(/[a-zA-Z0-9_\-./]{3,})`)
+	findingPortRe = regexp.MustCompile(`(?i)(?:端口|port)\s*[:=]?\s*(\d{1,5})`)
+)
+
+func findingLocator(in RecordFindingInput) string {
+	text := in.Name + " " + in.Summary + " " + in.Evidence
+	if m := findingCVERe.FindString(text); m != "" {
+		return strings.ToUpper(m)
+	}
+	if m := findingURLRe.FindString(text); m != "" {
+		if u, err := url.Parse(m); err == nil && u.Host != "" {
+			return strings.ToLower(u.Host + u.EscapedPath())
+		}
+	}
+	if m := findingPathRe.FindString(text); m != "" {
+		return strings.ToLower(strings.TrimRight(m, "/."))
+	}
+	if m := findingPortRe.FindStringSubmatch(text); len(m) == 2 {
+		return "port:" + m[1]
+	}
+	return ""
+}
+
+func FindingFingerprint(in RecordFindingInput) string {
+	norm := func(s string) string { return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(s))), " ") }
+	ids := append([]int64{}, in.AssetIDs...)
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	parts := make([]string, len(ids))
+	for i, v := range ids {
+		parts[i] = strconv.FormatInt(v, 10)
+	}
+	loc := findingLocator(in)
+	if len(ids) == 0 && loc == "" {
+		return ""
+	}
+	namePart := normalizeFindingName(in.Name)
+	if strings.HasPrefix(loc, "CVE-") {
+		namePart = ""
+	}
+	raw := norm(in.VulnClass) + "|" + namePart + "|" + strings.Join(parts, ",") + "|" + loc
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:16])
 }
 
 // ctx 由调用方传入本次事务所用的上下文（而非在内部取 context.Background）：
@@ -361,7 +431,23 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
-	payload, _ := json.Marshal(map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}})
+	in.VulnClass = NormalizeVulnClass(in.VulnClass)
+	fp := FindingFingerprint(in)
+	keys := FindingDedupKeys(in, fp)
+	if in.TaskID > 0 && strings.TrimSpace(in.Name) != "" {
+		targetID, err := findFindingMergeTargetTx(tx, in, fp, keys)
+		if err != nil {
+			return nil, err
+		}
+		if targetID > 0 {
+			return mergeReportIntoTargetTx(ctx, tx, targetID, in, prepared, keys)
+		}
+	}
+	payloadMap := map[string]any{"vulnclass": in.VulnClass, "name": in.Name, "severity": in.Severity, "summary": in.Summary, "evidence": map[string]any{"by": in.Worker, "poc": in.Evidence}}
+	if s := strings.TrimSpace(in.VerificationStrategy); s != "" {
+		payloadMap["verification_strategy"] = s
+	}
+	payload, _ := json.Marshal(payloadMap)
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
@@ -382,23 +468,47 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 		assets = []int64{}
 	}
 	raw, _ := json.Marshal(assets)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw)).Scan(&out.FindingID); err != nil {
+	rootKey := normalizeRootCauseKey(in.RootCauseKey)
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,fingerprint,root_cause_key)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), fp, rootKey).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
-	// 在**同一事务**里登记一条推送事件：提交即保证「漏洞落库」与「推送任务存在」
-	// 原子一致，不存在提交成功却没入队、消息永久丢失的窗口。
-	// 这里的失败被隔离在保存点上、不影响漏洞写入（见函数注释），因此忽略返回值。
-	RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, out.FindingID, notify.Snapshot{
-		Kind:      notify.EventFindingCreated,
-		FindingID: out.FindingID,
-		TaskID:    in.TaskID,
-		VulnClass: in.VulnClass,
-		Name:      in.Name,
-		Severity:  in.Severity,
-		Summary:   in.Summary,
-		AssetIDs:  assets,
-	})
+	if err := insertFindingKeysTx(tx, out.FindingID, keys); err != nil {
+		return nil, err
+	}
+	if err := insertFindingUpdateTx(tx, out.FindingID, "initial", 0, in, in.Summary, in.Evidence, prepared); err != nil {
+		return nil, err
+	}
+	out.MergeCandidates = weakFindingCandidatesTx(tx, out.FindingID, keys)
+	if in.CrossTaskNotifyDedup && fp != "" {
+		dupRows, dupErr := tx.Query(`SELECT f.task_id FROM findings f
+JOIN tasks t ON t.id=f.task_id AND t.deleted_at IS NULL
+WHERE f.fingerprint=$1 AND f.task_id<>$2
+  AND EXISTS (SELECT 1 FROM findings f2 WHERE f2.task_id=f.task_id AND f2.fingerprint=$1
+              AND f2.status IN ('pending','in_progress','confirmed'))
+GROUP BY f.task_id ORDER BY f.task_id`, fp, in.TaskID)
+		if dupErr == nil {
+			for dupRows.Next() {
+				var tid int64
+				if _ = dupRows.Scan(&tid); tid > 0 {
+					out.CrossTaskDupTasks = append(out.CrossTaskDupTasks, tid)
+				}
+			}
+			_ = dupRows.Close()
+		}
+	}
+	if !(in.CrossTaskNotifyDedup && len(out.CrossTaskDupTasks) > 0) {
+		RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, out.FindingID, notify.Snapshot{
+			Kind:      notify.EventFindingCreated,
+			FindingID: out.FindingID,
+			TaskID:    in.TaskID,
+			VulnClass: in.VulnClass,
+			Name:      in.Name,
+			Severity:  in.Severity,
+			Summary:   in.Summary,
+			AssetIDs:  assets,
+		})
+	}
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err
 	}
@@ -456,11 +566,20 @@ func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (n int64, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		var id int64
-		if err := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return nil
+		errLookup := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id)
+		if errors.Is(errLookup, sql.ErrNoRows) {
+			var realNode sql.NullInt64
+			if err := tx.QueryRow(`SELECT id,node_id FROM findings WHERE id=$1`, nodeID).Scan(&id, &realNode); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return err
 			}
-			return err
+			if realNode.Valid {
+				nodeID = realNode.Int64
+			}
+		} else if errLookup != nil {
+			return errLookup
 		}
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err

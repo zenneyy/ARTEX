@@ -32,7 +32,10 @@ func NewRemoteRunner(addr, token string) *RemoteRunner {
 	token = strings.TrimSpace(token)
 
 	tr := &http.Transport{
-		DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:        64,
+		MaxIdleConnsPerHost: 64,
+		IdleConnTimeout:     90 * time.Second,
 	}
 	baseURL := addr
 	if strings.HasPrefix(addr, "unix://") {
@@ -152,6 +155,79 @@ func (r *RemoteRunner) StopBackground(ctx context.Context, jobID string) error {
 	return r.doJSON(ctx, http.MethodPost, path, nil, nil)
 }
 
+type remoteStreamHandle struct {
+	runner *RemoteRunner
+	id     string
+	pid    int
+	body   io.ReadCloser
+}
+
+func (h *remoteStreamHandle) ID() string { return h.id }
+func (h *remoteStreamHandle) PID() int   { return h.pid }
+func (h *remoteStreamHandle) StdinWrite(data []byte) error {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		h.runner.baseURL+"/v1/stream/"+url.PathEscape(h.id)+"/stdin", bytes.NewReader(data))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	if h.runner.token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.runner.token)
+	}
+	resp, err := h.runner.client.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return fmt.Errorf("runner stream stdin HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+func (h *remoteStreamHandle) StdoutReader() io.ReadCloser { return h.body }
+func (h *remoteStreamHandle) Close() error {
+	_ = h.runner.doJSON(context.Background(), http.MethodPost, "/v1/stream/"+url.PathEscape(h.id)+"/stop", nil, nil)
+	if h.body != nil {
+		return h.body.Close()
+	}
+	return nil
+}
+
+func (r *RemoteRunner) StartStream(ctx context.Context, req ExecRequest) (StreamHandle, error) {
+	var startResp struct {
+		StreamID string `json:"stream_id"`
+		PID      int    `json:"pid"`
+	}
+	if err := r.doJSON(ctx, http.MethodPost, "/v1/stream/start", req, &startResp); err != nil {
+		return nil, err
+	}
+	outReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		r.baseURL+"/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stdout", nil)
+	if err != nil {
+		_ = r.doJSON(context.Background(), http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		return nil, err
+	}
+	if r.token != "" {
+		outReq.Header.Set("Authorization", "Bearer "+r.token)
+	}
+	resp, err := r.client.Do(outReq)
+	if err != nil {
+		_ = r.doJSON(context.Background(), http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		resp.Body.Close()
+		_ = r.doJSON(context.Background(), http.MethodPost, "/v1/stream/"+url.PathEscape(startResp.StreamID)+"/stop", nil, nil)
+		return nil, fmt.Errorf("runner stream stdout HTTP %d", resp.StatusCode)
+	}
+	return &remoteStreamHandle{
+		runner: r,
+		id:     startResp.StreamID,
+		pid:    startResp.PID,
+		body:   resp.Body,
+	}, nil
+}
+
 // RunnerServer runs inside the unprivileged artex-runner container, enforcing bearer auth
 // and path confinement while executing untrusted payloads isolated from DB/LLM/JWT secrets.
 type RunnerServer struct {
@@ -171,7 +247,7 @@ func NewRunnerServer(token string, allowedRoots ...string) *RunnerServer {
 
 func (s *RunnerServer) authorized(r *http.Request) bool {
 	if s.token == "" {
-		return true
+		return false
 	}
 	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
 	if !strings.HasPrefix(hdr, "Bearer ") {
@@ -250,6 +326,8 @@ func (s *RunnerServer) Handler() http.Handler {
 		if q := r.URL.Query().Get("tail"); q != "" {
 			if n, err := fmt.Sscanf(q, "%d", &tail); n == 0 || err != nil || tail <= 0 {
 				tail = 16384
+			} else if tail > 1<<20 {
+				tail = 1 << 20
 			}
 		}
 		st, err := s.local.StatusBackground(r.Context(), id, tail)
@@ -270,12 +348,99 @@ func (s *RunnerServer) Handler() http.Handler {
 		}
 		writeRunnerJSON(w, http.StatusOK, map[string]any{"stopped": true})
 	})
+	mux.HandleFunc("POST /v1/stream/start", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var req ExecRequest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4<<20)).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		st, err := s.local.StartStream(context.Background(), req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeRunnerJSON(w, http.StatusOK, map[string]any{"stream_id": st.ID(), "pid": st.PID()})
+	})
+	mux.HandleFunc("POST /v1/stream/{id}/stdin", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		st, ok := s.local.getStream(r.PathValue("id"))
+		if !ok {
+			http.Error(w, "stream not found", http.StatusNotFound)
+			return
+		}
+		data, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := st.StdinWrite(data); err != nil {
+			http.Error(w, err.Error(), http.StatusGone)
+			return
+		}
+		writeRunnerJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("GET /v1/stream/{id}/stdout", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		st, ok := s.local.getStream(r.PathValue("id"))
+		if !ok {
+			http.Error(w, "stream not found", http.StatusNotFound)
+			return
+		}
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := st.StdoutReader().Read(buf)
+			if n > 0 {
+				if _, werr := w.Write(buf[:n]); werr != nil {
+					break
+				}
+				if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+	})
+	mux.HandleFunc("POST /v1/stream/{id}/stop", func(w http.ResponseWriter, r *http.Request) {
+		if !s.authorized(r) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		st, ok := s.local.getStream(r.PathValue("id"))
+		if !ok {
+			writeRunnerJSON(w, http.StatusOK, map[string]any{"stopped": true})
+			return
+		}
+		_ = st.Close()
+		writeRunnerJSON(w, http.StatusOK, map[string]any{"stopped": true})
+	})
 	return mux
 }
 
 // ListenAndServeRunner binds either a Unix domain socket ("unix:///path") or TCP address
 // and serves RunnerServer until ctx is canceled.
 func ListenAndServeRunner(ctx context.Context, listenAddr, token string, allowedRoots ...string) error {
+	if strings.TrimSpace(token) == "" {
+		return fmt.Errorf("runner listener requires non-empty ARTEX_RUNNER_TOKEN / -token")
+	}
 	srv := NewRunnerServer(token, allowedRoots...)
 	var ln net.Listener
 	var err error
@@ -295,9 +460,6 @@ func ListenAndServeRunner(ctx context.Context, listenAddr, token string, allowed
 		_ = os.Chmod(sockPath, 0o660)
 		sockToRemove = sockPath
 	} else {
-		if strings.TrimSpace(token) == "" {
-			return fmt.Errorf("TCP runner listener requires non-empty ARTEX_RUNNER_TOKEN / -token")
-		}
 		ln, err = net.Listen("tcp", listenAddr)
 		if err != nil {
 			return err

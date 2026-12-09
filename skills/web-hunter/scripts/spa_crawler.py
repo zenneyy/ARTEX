@@ -11,6 +11,16 @@ import sys
 import time
 from urllib.parse import urljoin, urlparse, urldefrag
 from collections import deque
+
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import (
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_url as _guard_url,
+    guarded_urlopen as _guarded_urlopen,
+    enforce_program_profile as _enforce_program_profile,
+)
 try:
     from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
     HAS_PLAYWRIGHT = True
@@ -18,8 +28,17 @@ except ImportError:
     HAS_PLAYWRIGHT = False
 
 def normalize_url(url: str) -> str:
-    """Strip fragment and normalize trailing slash."""
-    url, _ = urldefrag(url)
+    """Preserve SPA hash routes (#/...) while stripping inert empty fragments and trailing slash."""
+    raw = (url or "").strip()
+    if "#" in raw:
+        base, frag = raw.split("#", 1)
+        if frag.startswith("/") or frag.startswith("!/"):
+            parsed = urlparse(base)
+            path = parsed.path or "/"
+            if len(path) > 1 and path.endswith("/"):
+                path = path[:-1]
+            return parsed._replace(path=path, fragment=frag).geturl()
+    url, _ = urldefrag(raw)
     parsed = urlparse(url)
     path = parsed.path
     if not path:
@@ -124,10 +143,11 @@ def launch_browser(pw, headless=True, extra_args=None):
     raise RuntimeError("Failed to launch Chromium/Chrome: no working browser executable detected.")
 
 class SPACrawler:
-    def __init__(self, entry_url: str, depth: int = 3, max_pages: int = 25, 
-                 proxy: str = None, storage_state: str = None, 
+    def __init__(self, entry_url: str, depth: int = 3, max_pages: int = 25,
+                 proxy: str = None, storage_state: str = None,
                  timeout_ms: int = 30000, headless: bool = True,
-                 user_agent: str = None):
+                 user_agent: str = None, login_url: str = "",
+                 username: str = "", password: str = "", totp_secret: str = ""):
         self.entry_url = normalize_url(entry_url)
         self.max_depth = depth
         self.max_pages = max_pages
@@ -135,6 +155,10 @@ class SPACrawler:
         self.storage_state = storage_state
         self.timeout_ms = timeout_ms
         self.headless = headless
+        self.login_url = (login_url or "").strip()
+        self.username = username or ""
+        self.password = password or ""
+        self.totp_secret = (totp_secret or "").strip()
         self.user_agent = user_agent or (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -220,15 +244,76 @@ class SPACrawler:
         except Exception:
             pass
 
+    @staticmethod
+    def _generate_totp(secret: str) -> str:
+        """Compute RFC 6238 HMAC-SHA1 6-digit TOTP code for automated MFA flows."""
+        import base64, hmac, hashlib, struct
+        s = re.sub(r"\s+", "", secret).upper()
+        if not s:
+            return ""
+        s += "=" * (-len(s) % 8)
+        key = base64.b32decode(s)
+        counter = int(time.time() // 30)
+        digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+        off = digest[-1] & 0x0F
+        code = (struct.unpack(">I", digest[off:off + 4])[0] & 0x7FFFFFFF) % 1000000
+        return f"{code:06d}"
+
+    def _perform_auth_login(self, page) -> None:
+        """Auto-fill form / OAuth2 / SAML login + TOTP step before BFS crawl."""
+        if not self.login_url and not (self.username and self.password):
+            return
+        try:
+            if self.login_url:
+                page.goto(self.login_url, wait_until="load", timeout=self.timeout_ms)
+            if self.username:
+                for sel in ("input[name='username']", "input[name='email']", "input[type='email']", "input[name='user']", "input[type='text']"):
+                    el = page.query_selector(sel)
+                    if el and el.is_visible():
+                        el.fill(self.username)
+                        break
+            if self.password:
+                pw_el = page.query_selector("input[type='password']")
+                if pw_el and pw_el.is_visible():
+                    pw_el.fill(self.password)
+            sub_el = page.query_selector("button[type='submit'], input[type='submit'], button:has-text('Sign in'), button:has-text('Log in')")
+            if sub_el and sub_el.is_visible():
+                sub_el.click(timeout=5000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=5000)
+                except Exception:
+                    pass
+            if self.totp_secret:
+                totp = self._generate_totp(self.totp_secret)
+                otp_el = page.query_selector("input[name*='otp' i], input[name*='totp' i], input[name*='code' i], input[autocomplete='one-time-code']")
+                if otp_el and totp:
+                    otp_el.fill(totp)
+                    btn = page.query_selector("button[type='submit'], input[type='submit']")
+                    if btn:
+                        btn.click(timeout=5000)
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=5000)
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
     def _extract_page_forms(self, page, current_url: str):
-        """Scrape DOM form elements and input parameters."""
+        """Scrape DOM + open Shadow-DOM form elements and input parameters."""
         try:
             forms_info = page.evaluate("""() => {
+                const walkAll = (root, sel, out = []) => {
+                    root.querySelectorAll(sel).forEach(el => out.push(el));
+                    root.querySelectorAll('*').forEach(el => {
+                        const sr = el.shadowRoot || el.__artexShadowRoot;
+                        if (sr) walkAll(sr, sel, out);
+                    });
+                    return out;
+                };
                 const results = [];
-                const forms = document.querySelectorAll('form');
-                forms.forEach((f, idx) => {
+                walkAll(document, 'form').forEach((f, idx) => {
                     const inputs = [];
-                    f.querySelectorAll('input, select, textarea').forEach(input => {
+                    walkAll(f, 'input, select, textarea').forEach(input => {
                         inputs.push({
                             name: input.getAttribute('name') || input.getAttribute('id') || '',
                             type: input.getAttribute('type') || input.tagName.toLowerCase(),
@@ -254,15 +339,19 @@ class SPACrawler:
             pass
 
     def _extract_interactive_links(self, page, current_url: str) -> list:
-        """Find links `<a href>` and buttons on the page."""
+        """Find links `<a href>` across light DOM and nested shadowRoot trees."""
         discovered = set()
         try:
             hrefs = page.evaluate("""() => {
-                const links = [];
-                document.querySelectorAll('a[href]').forEach(a => {
-                    links.push(a.getAttribute('href'));
-                });
-                return links;
+                const walkLinks = (root, out = []) => {
+                    root.querySelectorAll('a[href]').forEach(a => out.push(a.getAttribute('href')));
+                    root.querySelectorAll('*').forEach(el => {
+                        const sr = el.shadowRoot || el.__artexShadowRoot;
+                        if (sr) walkLinks(sr, out);
+                    });
+                    return out;
+                };
+                return walkLinks(document);
             }""")
             for h in hrefs:
                 if not h:
@@ -325,7 +414,7 @@ class SPACrawler:
 
             try:
                 req = urllib.request.Request(current_url, headers={"User-Agent": self.user_agent})
-                with urllib.request.urlopen(req, timeout=5) as resp:
+                with _guarded_urlopen(req, timeout=5, method="GET") as resp:
                     body = resp.read().decode("utf-8", errors="replace")
                     
                     # Extract JWT tokens
@@ -419,10 +508,33 @@ class SPACrawler:
                 context_opts["storage_state"] = self.storage_state
 
             context = browser.new_context(**context_opts)
+            _enforce_program_profile(self.entry_url, method="GET")
+
+            def _ssrf_route_guard(route, request):
+                try:
+                    u_req = request.url or ""
+                    if u_req.startswith(("http://", "https://", "ws://", "wss://")):
+                        _enforce_program_profile(u_req, method=request.method, allowed_schemes={"http", "https", "ws", "wss"}, allow_internal=_guard_allow_internal(), skip_dns=bool(self.proxy))
+                except Exception:
+                    route.abort()
+                    return
+                route.continue_()
+
+            context.route("**/*", _ssrf_route_guard)
+            context.add_init_script("""() => {
+                const origAttach = Element.prototype.attachShadow;
+                Element.prototype.attachShadow = function(init) {
+                    const sr = origAttach.apply(this, arguments);
+                    try { this.__artexShadowRoot = sr; } catch (e) {}
+                    return sr;
+                };
+            }""")
             page = context.new_page()
 
-            # Attach request listeners
+            # Attach request listeners + session-refresh guard
             page.on("request", self._intercept_request)
+            self._perform_auth_login(page)
+            page.on("response", lambda resp: self._perform_auth_login(page) if resp.status == 401 and is_same_origin(self.entry_url, resp.url) else None)
 
             page_count = 0
             while frontier and page_count < self.max_pages:
@@ -459,7 +571,35 @@ class SPACrawler:
                                 self.visited_urls.add(link)
                                 frontier.append((link, depth + 1))
 
-                        # Attempt to click non-link interactive buttons to surface shadow SPA routes
+                        # Attempt to click non-link interactive buttons (including inside closed shadow DOM) to surface SPA routes
+                        shadow_btn_count = page.evaluate("""() => {
+                            const out = [];
+                            const walk = (root) => {
+                                root.querySelectorAll("button, [role='button'], .nav-item").forEach(b => out.push(b));
+                                root.querySelectorAll("*").forEach(el => {
+                                    const sr = el.shadowRoot || el.__artexShadowRoot;
+                                    if (sr) walk(sr);
+                                });
+                            };
+                            walk(document);
+                            let clicked = 0;
+                            for (const b of out.slice(0, 8)) {
+                                try {
+                                    const style = window.getComputedStyle(b);
+                                    if (style && style.display !== 'none' && style.visibility !== 'hidden' && !b.disabled) {
+                                        if (b.getRootNode() !== document) { b.click(); clicked++; }
+                                    }
+                                } catch (e) {}
+                            }
+                            return clicked;
+                        }""")
+                        if shadow_btn_count:
+                            time.sleep(0.25)
+                            after_shadow_url = normalize_url(page.url)
+                            if after_shadow_url not in self.visited_urls and is_same_origin(self.entry_url, after_shadow_url):
+                                self.visited_urls.add(after_shadow_url)
+                                frontier.append((after_shadow_url, depth + 1))
+
                         buttons = page.query_selector_all("button, [role='button'], .nav-item")
                         for btn in buttons[:8]:  # Limit clicks per page to prevent infinite re-renders
                             try:
@@ -525,6 +665,10 @@ def main():
     parser.add_argument("--timeout", type=int, default=30000, help="Navigation timeout in ms (default: 30000)")
     parser.add_argument("--headless", action="store_true", default=True, help="Run browser in headless mode")
     parser.add_argument("--no-headless", action="store_false", dest="headless", help="Run browser with visible UI")
+    parser.add_argument("--login-url", default="", help="Optional login/SSO entry URL before crawling")
+    parser.add_argument("--username", default="", help="Optional username/email for form auth")
+    parser.add_argument("--password", default="", help="Optional password for form auth")
+    parser.add_argument("--totp-secret", default="", help="Optional Base32 TOTP secret for MFA")
     parser.add_argument("--out-json", default="./crawl_manifest.json", help="Path to save crawl manifest JSON")
 
     args = parser.parse_args()
@@ -536,7 +680,11 @@ def main():
         proxy=args.proxy,
         storage_state=args.storage_state,
         timeout_ms=args.timeout,
-        headless=args.headless
+        headless=args.headless,
+        login_url=args.login_url,
+        username=args.username,
+        password=args.password,
+        totp_secret=args.totp_secret,
     )
 
     manifest = crawler.run()

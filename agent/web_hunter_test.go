@@ -1,15 +1,21 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 )
 
 func TestWorkerTools_IncludesWebHunter(t *testing.T) {
@@ -17,12 +23,30 @@ func TestWorkerTools_IncludesWebHunter(t *testing.T) {
 	tools := ts.WorkerTools()
 
 	expected := map[string]bool{
-		"web_crawl_spa":              false,
-		"web_burp_proxy_history":     false,
-		"web_burp_send_repeater":     false,
-		"web_burp_active_scan":       false,
-		"web_burp_poll_collaborator": false,
-		"web_burp_get_issues":        false,
+		"web_crawl_spa":                 false,
+		"web_burp_status":               false,
+		"web_burp_proxy_history":        false,
+		"web_burp_websocket_history":    false,
+		"web_burp_send_repeater":        false,
+		"web_burp_send_intruder":        false,
+		"web_burp_active_scan":          false,
+		"web_burp_scan_status":          false,
+		"web_burp_generate_collaborator": false,
+		"web_burp_poll_collaborator":    false,
+		"web_burp_get_issues":           false,
+		"web_burp_sync_scope":           false,
+		"web_burp_decode_encode":        false,
+		"web_burp_intruder_run":         false,
+		"web_burp_organizer":            false,
+		"web_burp_proxy_intercept":      false,
+		"web_burp_compare":              false,
+		"web_burp_analyze_tokens":       false,
+		"web_burp_list_bchecks":         false,
+		"web_burp_verify_issue":         false,
+		"web_burp_extract_principals":   false,
+		"web_burp_audit_jwt":            false,
+		"web_burp_audit_graphql_ws":     false,
+		"web_burp_coverage_sync":        false,
 	}
 
 	for _, tool := range tools {
@@ -48,20 +72,37 @@ func TestSpecialistTools_WebHunterBinding(t *testing.T) {
 		reconNames[tool.Name()] = true
 	}
 
-	for _, name := range []string{"web_crawl_spa", "web_burp_proxy_history", "web_burp_active_scan", "web_burp_poll_collaborator", "web_burp_get_issues"} {
+	for _, name := range []string{
+		"web_crawl_spa", "web_burp_status", "web_burp_sync_scope",
+		"web_burp_proxy_history", "web_burp_websocket_history",
+		"web_burp_active_scan", "web_burp_scan_status",
+		"web_burp_generate_collaborator", "web_burp_poll_collaborator", "web_burp_get_issues",
+		"web_burp_decode_encode", "web_burp_organizer", "web_burp_proxy_intercept",
+		"web_burp_compare", "web_burp_analyze_tokens", "web_burp_list_bchecks",
+		"web_burp_verify_issue", "web_burp_extract_principals",
+		"web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_burp_coverage_sync",
+	} {
 		if !reconNames[name] {
 			t.Errorf("RoleRecon missing expected tool: %s", name)
 		}
 	}
 
-	// 2. RoleExploitArchitect must include repeater and collaborator tools
+	// 2. RoleExploitArchitect must include repeater, intruder, status and collaborator tools
 	archTools := ts.SpecialistTools(RoleExploitArchitect)
 	archNames := make(map[string]bool)
 	for _, tool := range archTools {
 		archNames[tool.Name()] = true
 	}
 
-	for _, name := range []string{"web_burp_send_repeater", "web_burp_poll_collaborator", "web_burp_get_issues"} {
+	for _, name := range []string{
+		"web_burp_status", "web_burp_send_repeater", "web_burp_send_intruder",
+		"web_burp_scan_status", "web_burp_generate_collaborator",
+		"web_burp_poll_collaborator", "web_burp_get_issues",
+		"web_burp_decode_encode", "web_burp_intruder_run", "web_burp_organizer",
+		"web_burp_proxy_intercept", "web_burp_compare", "web_burp_analyze_tokens", "web_burp_list_bchecks",
+		"web_burp_verify_issue", "web_burp_extract_principals",
+		"web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_burp_coverage_sync",
+	} {
 		if !archNames[name] {
 			t.Errorf("RoleExploitArchitect missing expected tool: %s", name)
 		}
@@ -169,5 +210,346 @@ func TestWebCrawlSPA_Execution(t *testing.T) {
 
 	if _, err := os.Stat(outJSON); os.IsNotExist(err) {
 		t.Errorf("manifest file %s was not generated", outJSON)
+	}
+}
+
+func TestWebBurpTools_LiveRESTAndOfficialMCPEndToEnd(t *testing.T) {
+	// Mock Burp Suite Pro REST API (:1337) & Official Burp MCP Streamable HTTP (:9876/mcp)
+	var seenAuthHeader string
+	restMux := http.NewServeMux()
+	restMux.HandleFunc("/v0.1/knowledge_base/issue_definitions", func(w http.ResponseWriter, r *http.Request) {
+		seenAuthHeader = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"issue_type_id":1,"name":"SQL injection"}]`))
+	})
+	restMux.HandleFunc("/v0.1/scan", func(w http.ResponseWriter, r *http.Request) {
+		seenAuthHeader = r.Header.Get("Authorization")
+		w.Header().Set("Location", "/v0.1/scan/scan-42")
+		w.WriteHeader(http.StatusCreated)
+	})
+	restMux.HandleFunc("/v0.1/scan/scan-42", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"scan_status": "succeeded",
+			"scan_metrics": {"crawl_requests_made": 12, "audit_requests_made": 88},
+			"issue_events": [{
+				"issue": {
+					"name": "SQL injection",
+					"origin": "https://api.example.com",
+					"path": "/v1/users?id=1",
+					"severity": "High",
+					"confidence": "Certain",
+					"description": "Blind SQL injection verified."
+				}
+			}]
+		}`))
+	})
+	restSrv := &http.Server{Handler: restMux}
+	restLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go restSrv.Serve(restLn)
+	defer restSrv.Close()
+
+	mcpMux := http.NewServeMux()
+	mcpMux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
+		var rpc struct {
+			ID     int            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&rpc)
+		w.Header().Set("Content-Type", "application/json")
+		var result any
+		switch rpc.Method {
+		case "initialize":
+			result = map[string]any{"protocolVersion": "2024-11-05", "capabilities": map[string]any{}}
+		case "tools/list":
+			result = map[string]any{"tools": []map[string]any{
+				{"name": "get_proxy_http_history"},
+				{"name": "send_http1_request"},
+				{"name": "set_project_options"},
+			}}
+		case "tools/call":
+			name, _ := rpc.Params["name"].(string)
+			switch name {
+			case "get_proxy_http_history", "get_proxy_http_history_regex":
+				result = map[string]any{"content": []map[string]any{{"type": "text", "text": `[{"url":"https://api.example.com/v1/users","method":"GET","status_code":200,"request":"GET /v1/users HTTP/1.1\r\nHost: api.example.com\r\n\r\n"}]`}}}
+			case "send_http1_request":
+				result = map[string]any{"content": []map[string]any{{"type": "text", "text": "HTTP/1.1 200 OK\r\n\r\nok"}}}
+			case "set_project_options":
+				result = map[string]any{"content": []map[string]any{{"type": "text", "text": "updated"}}}
+			default:
+				result = map[string]any{"content": []map[string]any{{"type": "text", "text": "[]"}}}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpc.ID, "result": result})
+	})
+	mcpSrv := &http.Server{Handler: mcpMux}
+	mcpLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go mcpSrv.Serve(mcpLn)
+	defer mcpSrv.Close()
+
+	stateFile := filepath.Join(t.TempDir(), "burp_state.json")
+	t.Setenv("BURP_REST_URL", fmt.Sprintf("http://%s", restLn.Addr().String()))
+	t.Setenv("BURP_MCP_URL", fmt.Sprintf("http://%s/mcp", mcpLn.Addr().String()))
+	t.Setenv("BURP_API_KEY", "test-secret-burp-key")
+	// Inject BURP_STATE_FILE explicitly only isn't needed if we keep default, wait: ScrubEnvironment strips non-allowlisted!
+	// Pass explicit REST & MCP URLs which ARE in safeEnvPrefixes.
+	_ = stateFile
+
+	ts := NewToolSet(nil, "burp-e2e")
+	ctx := context.Background()
+
+	// 1. web_burp_status discovers both REST & Official MCP with Bearer API key passed safely via stdin
+	stRes, err := ts.webBurpStatus().Call(ctx, json.RawMessage(`{"refresh_mcp_tools":true}`), nil)
+	if err != nil {
+		t.Fatalf("web_burp_status failed: %v", err)
+	}
+	var stMap map[string]any
+	if err := json.Unmarshal([]byte(stRes.Flatten()), &stMap); err != nil || stMap["status"] != "ready" {
+		t.Fatalf("unexpected web_burp_status result: %s (err=%v)", stRes.Flatten(), err)
+	}
+	if seenAuthHeader != "Bearer test-secret-burp-key" {
+		t.Fatalf("expected BURP_API_KEY over stdin to send Bearer auth header cleanly, got %q", seenAuthHeader)
+	}
+
+	// 2. web_burp_active_scan -> web_burp_scan_status -> web_burp_get_issues reads stock REST issue_events!
+	scanRes, err := ts.webBurpActiveScan().Call(ctx, json.RawMessage(`{"target_url":"https://api.example.com/v1/users","scan_config":"deep"}`), nil)
+	if err != nil {
+		t.Fatalf("web_burp_active_scan failed: %v", err)
+	}
+	var scanMap map[string]any
+	if err := json.Unmarshal([]byte(scanRes.Flatten()), &scanMap); err != nil || scanMap["task_id"] != "scan-42" {
+		t.Fatalf("unexpected scan response: %s", scanRes.Flatten())
+	}
+
+	pollRes, err := ts.webBurpScanStatus().Call(ctx, json.RawMessage(`{"task_id":"scan-42"}`), nil)
+	if err != nil {
+		t.Fatalf("web_burp_scan_status failed: %v", err)
+	}
+	if !bytes.Contains([]byte(pollRes.Flatten()), []byte(`"succeeded"`)) {
+		t.Fatalf("expected scan_status succeeded in %s", pollRes.Flatten())
+	}
+
+	issRes, err := ts.webBurpGetIssues().Call(ctx, json.RawMessage(`{"task_id":"scan-42"}`), nil)
+	if err != nil {
+		t.Fatalf("web_burp_get_issues failed: %v", err)
+	}
+	var issMap map[string]any
+	if err := json.Unmarshal([]byte(issRes.Flatten()), &issMap); err != nil || int(issMap["total_issues"].(float64)) != 1 {
+		t.Fatalf("expected 1 issue harvested from REST scan_task issue_events, got %s", issRes.Flatten())
+	}
+
+	// 3. web_burp_sync_scope pushes wildcard regex to Official MCP set_project_options
+	syncRes, err := ts.webBurpSyncScope().Call(ctx, json.RawMessage(`{"in_scope_domains":["*.example.com","example.com"]}`), nil)
+	if err != nil {
+		t.Fatalf("web_burp_sync_scope failed: %v", err)
+	}
+	var syncMap map[string]any
+	if err := json.Unmarshal([]byte(syncRes.Flatten()), &syncMap); err != nil || syncMap["applied_live"] != true {
+		t.Fatalf("expected live Burp scope sync via MCP, got %s", syncRes.Flatten())
+	}
+}
+
+func TestWebHunter_ScopeEnforcementAndPhaseBTools(t *testing.T) {
+	ts := NewToolSet(nil, "scope-test")
+	ts.taskID = 99001
+	t.Cleanup(func() { CleanupTaskBountyGovernor(99001) })
+	gov := getOrInitTaskBountyGovernor(ts.taskID)
+
+	if err := gov.SetPolicy(guard.BountyScopePolicy{
+		ProgramName:        "StrictScopeTest",
+		InScopeDomains:     []string{"*.target.com"},
+		OutOfScopeDomains:  []string{"blocked.target.com"},
+		DisallowPrivateIPs: true,
+		EnforceRateLimit:   false,
+	}); err != nil {
+		t.Fatalf("SetPolicy failed: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	epPath := filepath.Join(tmpDir, "endpoints.json")
+	if err := os.WriteFile(epPath, []byte(`{"endpoints":[{"url":"https://blocked.target.com/admin"}]}`), 0644); err != nil {
+		t.Fatalf("write endpoints.json: %v", err)
+	}
+
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		call func() (string, error)
+	}{
+		{"web_crawl_spa", func() (string, error) {
+			r, err := ts.webCrawlSPA().Call(ctx, json.RawMessage(`{"url":"https://blocked.target.com/app"}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_burp_send_repeater", func() (string, error) {
+			r, err := ts.webBurpSendRepeater().Call(ctx, json.RawMessage(`{"raw_request":"GET / HTTP/1.1\r\nHost: blocked.target.com\r\n\r\n","target_host":"blocked.target.com","use_https":true}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_burp_send_intruder", func() (string, error) {
+			r, err := ts.webBurpSendIntruder().Call(ctx, json.RawMessage(`{"raw_request":"GET / HTTP/1.1\r\nHost: evil.org\r\n\r\n","target_host":"evil.org"}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_burp_active_scan", func() (string, error) {
+			r, err := ts.webBurpActiveScan().Call(ctx, json.RawMessage(`{"target_url":"https://api.target.com/v1","urls":["https://blocked.target.com/v1"]}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_burp_intruder_run", func() (string, error) {
+			r, err := ts.webBurpIntruderRun().Call(ctx, json.RawMessage(`{"raw_request":"GET /§1§ HTTP/1.1\r\nHost: evil.org\r\n\r\n","target_host":"evil.org","payload_sets":[["a"]]}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_burp_compare", func() (string, error) {
+			r, err := ts.webBurpCompare().Call(ctx, json.RawMessage(`{"request_a":{"raw_request":"GET / HTTP/1.1\r\nHost: evil.org\r\n\r\n","target_host":"evil.org"}}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_crawl_state_graph", func() (string, error) {
+			r, err := ts.webCrawlStateGraph().Call(ctx, json.RawMessage(`{"url":"http://169.254.169.254/latest/meta-data/"}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_pivot_cloud_ssrf", func() (string, error) {
+			r, err := ts.webPivotCloudSSRF().Call(ctx, json.RawMessage(`{"url":"https://blocked.target.com/fetch"}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_test_auth_matrix", func() (string, error) {
+			b, _ := json.Marshal(map[string]any{"endpoints_json": epPath, "roles_config": "{}"})
+			r, err := ts.webTestAuthMatrix().Call(ctx, json.RawMessage(b), nil)
+			return r.Flatten(), err
+		}},
+		{"web_test_race_condition", func() (string, error) {
+			r, err := ts.webTestRaceCondition().Call(ctx, json.RawMessage(`{"url":"https://blocked.target.com/redeem"}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_audit_endpoint_access", func() (string, error) {
+			r, err := ts.webAuditEndpointAccess().Call(ctx, json.RawMessage(`{"url":"https://blocked.target.com/me","owner_headers":{"Cookie":"a=1"}}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_burp_verify_issue", func() (string, error) {
+			r, err := ts.webBurpVerifyIssue().Call(ctx, json.RawMessage(`{"issue_type":"cors","url":"https://blocked.target.com/me"}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_burp_audit_jwt", func() (string, error) {
+			r, err := ts.webBurpAuditJWT().Call(ctx, json.RawMessage(`{"token":"a.b.c","replay_url":"https://blocked.target.com/me"}`), nil)
+			return r.Flatten(), err
+		}},
+		{"web_burp_audit_graphql_ws", func() (string, error) {
+			r, err := ts.webBurpAuditGraphQLWS().Call(ctx, json.RawMessage(`{"mode":"websocket","url":"wss://blocked.target.com/ws"}`), nil)
+			return r.Flatten(), err
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := tc.call()
+			if err != nil {
+				t.Fatalf("%s returned error: %v", tc.name, err)
+			}
+			if !strings.Contains(out, "Bounty RoE") && !strings.Contains(out, "拦截") {
+				t.Fatalf("%s did not return scope block error, got: %s", tc.name, out)
+			}
+		})
+	}
+
+	// Verify local Phase B Go wrappers execute cleanly
+	decRes, err := ts.webBurpDecodeEncode().Call(ctx, json.RawMessage(`{"action":"mutate_base64_json","data":"/eval/x/eyJyb2xlIjoidXNlciJ9","mutations":{"role":"admin"}}`), nil)
+	if err != nil || !strings.Contains(decRes.Flatten(), `"role":"admin"`) && !strings.Contains(decRes.Flatten(), `"role": "admin"`) {
+		t.Fatalf("web_burp_decode_encode unexpected: %s (err=%v)", decRes.Flatten(), err)
+	}
+
+	bcheckRes, err := ts.webBurpListBChecks().Call(ctx, json.RawMessage(`{"include_source":false}`), nil)
+	if err != nil || !strings.Contains(bcheckRes.Flatten(), "base64_path_json_probe.bcheck") {
+		t.Fatalf("web_burp_list_bchecks unexpected: %s (err=%v)", bcheckRes.Flatten(), err)
+	}
+}
+
+type stubSyntheticRecorder struct {
+	recorded int
+}
+
+func (s *stubSyntheticRecorder) Record(context.Context, db.RecordFindingInput, []db.TrafficRef) (*db.RecordedFinding, error) {
+	return &db.RecordedFinding{}, nil
+}
+
+func (s *stubSyntheticRecorder) RecordSyntheticExchange(method, rawURL, reqHead string, reqBody []byte, status int, respHead string, respBody []byte, contentType string) (string, error) {
+	s.recorded++
+	return fmt.Sprintf("syn-%d", s.recorded), nil
+}
+
+func TestWebHunter_PhaseCChainsOODAAndSyntheticEvidence(t *testing.T) {
+	// 1. Verify OODA stagnation cycles through pivot_to_burp_manual_repeater_and_oob -> RoleExploitArchitect
+	tb := NewTaskBlackboard(99002)
+	for i := 0; i < 4; i++ {
+		tb.RecordRound(0, 0)
+	}
+	stag := tb.StagnationInfo()
+	if !stag.IsPlateaued || stag.SuggestedPivot != "pivot_to_burp_manual_repeater_and_oob" {
+		t.Fatalf("expected pivot_to_burp_manual_repeater_and_oob, got %+v", stag)
+	}
+	decision := NewOODALoopEngine().Evaluate(BlackboardSnapshot{Stagnation: stag}, 0, 0)
+	if decision.TargetSpecialist != RoleExploitArchitect {
+		t.Fatalf("expected RoleExploitArchitect decision, got %s", decision.TargetSpecialist)
+	}
+
+	// 2. Verify live web_burp_verify_issue promotes Primitive confidence + archives synthetic traffic_refs
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"email":"admin@target.local"}`))
+	}))
+	defer srv.Close()
+
+	ts := NewToolSet(nil, "verify-e2e")
+	ts.taskID = 99003
+	if _, serr := SetTaskBountyPolicy(99003, guard.BountyScopePolicy{
+		ProgramName:     "web-hunter-e2e-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); serr != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", serr)
+	}
+	t.Cleanup(func() { CleanupTaskBountyGovernor(99003) })
+	rec := &stubSyntheticRecorder{}
+	ts.SetFindingRecorder(rec)
+
+	pg := ts.PrimitiveGraph()
+	prim := pg.Register(Primitive{
+		Class:      ClassAuthBypass,
+		Name:       "Candidate CORS reflection",
+		Confidence: "tentative",
+	})
+
+	t.Setenv("BURP_PROXY_URL", "http://127.0.0.1:9")
+	args, _ := json.Marshal(map[string]any{
+		"issue_type":   "cors",
+		"url":          srv.URL + "/me",
+		"headers":      map[string]any{"Cookie": "sess=abc"},
+		"primitive_id": prim.ID,
+	})
+	res, err := ts.webBurpVerifyIssue().Call(context.Background(), json.RawMessage(args), nil)
+	if err != nil {
+		t.Fatalf("web_burp_verify_issue failed: %v", err)
+	}
+	var outMap map[string]any
+	if err := json.Unmarshal([]byte(res.Flatten()), &outMap); err != nil {
+		t.Fatalf("invalid verify json: %v (%s)", err, res.Flatten())
+	}
+	if outMap["verdict"] != "verified" || outMap["primitive_updated"] != "verified" {
+		t.Fatalf("expected verified + promoted primitive, got %s", res.Flatten())
+	}
+	updated, ok := pg.Get(prim.ID)
+	if !ok || updated.Confidence != "verified" {
+		t.Fatalf("expected primitive confidence promoted to verified, got %+v", updated)
+	}
+	if rec.recorded < 2 {
+		t.Fatalf("expected baseline + proof transcripts recorded into SyntheticTrafficRecorder, got %d", rec.recorded)
 	}
 }

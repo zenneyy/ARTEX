@@ -19,6 +19,15 @@ Stdlib only. TLS verification is disabled (recon against self-signed/internal ho
 import sys, os, re, ssl, json, urllib.request, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import (
+    check_ssrf_url as _guard_url,
+    ScopedRedirectHandler as _ScopedRedirectHandler,
+    enforce_program_profile as _enforce_program_profile,
+)
+
 CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
 # 不要在脚本里写死可读标记：UA 会出现在目标的访问日志里。
 # 需要指定 UA 时用环境变量 RECON_UA；缺省值必须中性、不含产品/能力名。
@@ -26,8 +35,14 @@ UA = os.environ.get("RECON_UA") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Ap
 
 def fetch(url, binary=False):
     try:
+        _enforce_program_profile(url, method="GET")
+        _guard_url(url)
         req = urllib.request.Request(url, headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, context=CTX, timeout=25) as r:
+        opener = urllib.request.build_opener(
+            _ScopedRedirectHandler(),
+            urllib.request.HTTPSHandler(context=CTX),
+        )
+        with opener.open(req, timeout=25) as r:
             data = r.read()
             return (data if binary else data.decode("utf-8", "ignore")), r.status
     except Exception as e:

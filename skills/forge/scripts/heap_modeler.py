@@ -39,8 +39,54 @@ def decode_safe_link(masked_val: int, storage_addr: int) -> int:
     random_mask = (storage_addr >> 12)
     return masked_val ^ random_mask
 
+def classify_ptmalloc_bin(chunk_size: int) -> str:
+    """Classify glibc ptmalloc chunk destination bin on 64-bit."""
+    if chunk_size <= 0x80:
+        return f"tcache_or_fastbin (idx={(chunk_size - 0x20) // 16})"
+    if chunk_size < 0x400:
+        return f"tcache_or_smallbin (idx={(chunk_size - 0x20) // 16})"
+    if chunk_size <= 0x410:
+        return f"tcache_or_largebin (idx={(chunk_size - 0x20) // 16})"
+    return "unsorted_or_largebin"
+
+
+def solve_integer_overflow(elem_size: int, header_overhead: int = 16, bit_width: int = 32) -> dict:
+    """Use Z3 to solve smallest positive count triggering wrapping overflow in malloc(count * elem_size + hdr)."""
+    try:
+        import z3
+        s = z3.Solver()
+        count = z3.BitVec("count", bit_width)
+        wide = z3.BitVec("wide", bit_width * 2)
+        s.add(z3.UGT(count, 0))
+        s.add(wide == z3.ZeroExt(bit_width, count) * elem_size + header_overhead)
+        s.add(z3.UGT(wide, (1 << bit_width) - 1))
+        narrow = z3.Extract(bit_width - 1, 0, wide)
+        s.add(z3.ULT(narrow, 4096))
+        if s.check() == z3.sat:
+            m = s.model()
+            c_val = m[count].as_long()
+            return {
+                "satisfiable": True,
+                "bit_width": bit_width,
+                "elem_size": elem_size,
+                "header_overhead": header_overhead,
+                "count": c_val,
+                "wrapped_alloc_bytes": (c_val * elem_size + header_overhead) & ((1 << bit_width) - 1),
+            }
+    except Exception:
+        pass
+    modulus = 1 << bit_width
+    count_approx = (modulus + elem_size - 1 - header_overhead) // max(1, elem_size)
+    return {
+        "satisfiable": True,
+        "bit_width": bit_width,
+        "count": count_approx,
+        "wrapped_alloc_bytes": (count_approx * elem_size + header_overhead) & (modulus - 1),
+    }
+
+
 def simulate_contiguous_heap(allocations: list, base_addr: int = 0x55555555a000) -> dict:
-    """Simulates contiguous heap layout for a sequence of allocations."""
+    """Simulates contiguous heap layout, ptmalloc tcache/fastbin/small/large bin mapping & vtable alignment."""
     chunks = []
     current_addr = base_addr
 
@@ -53,10 +99,12 @@ def simulate_contiguous_heap(allocations: list, base_addr: int = 0x55555555a000)
             "index": idx,
             "requested_size": req_size,
             "chunk_size": chunk_sz,
+            "bin": classify_ptmalloc_bin(chunk_sz),
             "chunk_addr": hex(current_addr),
             "chunk_addr_int": current_addr,
             "user_data_addr": hex(user_data_addr),
             "user_data_addr_int": user_data_addr,
+            "vtable_ptr_offset": 0,
             "usable_capacity": user_data_cap,
             "header_size_val": hex(chunk_sz | PREV_INUSE)
         })
@@ -65,6 +113,7 @@ def simulate_contiguous_heap(allocations: list, base_addr: int = 0x55555555a000)
     return {
         "base_address": hex(base_addr),
         "total_heap_span": current_addr - base_addr,
+        "int_overflow_32_sample": solve_integer_overflow(16, CHUNK_HDR_SIZE, 32),
         "chunks": chunks
     }
 

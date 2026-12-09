@@ -1,0 +1,306 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/agent/validators"
+	"github.com/Autumn-27/artex/opsec"
+	"github.com/Autumn-27/artex/sandbox"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+var allowedCLIRunners = map[string]bool{
+	"nuclei":    true,
+	"sqlmap":    true,
+	"ffuf":      true,
+	"dalfox":    true,
+	"subfinder": true,
+	"httpx":     true,
+}
+
+func sanitizeCLIExtraArgs(extra []string) ([]string, error) {
+	out := make([]string, 0, len(extra))
+	for _, raw := range extra {
+		arg := strings.TrimSpace(raw)
+		if arg == "" {
+			continue
+		}
+		if strings.ContainsAny(arg, "\r\n\x00;`$&|><") {
+			return nil, fmt.Errorf("extra_args 含非法控制或注入字符: %q", arg)
+		}
+		low := strings.ToLower(arg)
+		if low == "--eval" || low == "-e" || strings.HasPrefix(low, "--exec") || strings.HasPrefix(low, "--os-cmd") || strings.HasPrefix(low, "--os-shell") {
+			return nil, fmt.Errorf("extra_args 包含禁止的高危执行标志: %q", arg)
+		}
+		out = append(out, arg)
+	}
+	return out, nil
+}
+
+func (t *ToolSet) buildCLIProxyEnv() []string {
+	var env []string
+	if proxy := strings.TrimSpace(t.egressProxy); proxy != "" {
+		if !strings.Contains(proxy, "://") {
+			proxy = "http://" + proxy
+		}
+		env = append(env, "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy, "ALL_PROXY="+proxy, "http_proxy="+proxy, "https_proxy="+proxy)
+	}
+	if ca := strings.TrimSpace(t.egressCA); ca != "" {
+		env = append(env, "SSL_CERT_FILE="+ca, "REQUESTS_CA_BUNDLE="+ca, "NODE_EXTRA_CA_CERTS="+ca)
+	}
+	return env
+}
+
+// cliRunAdapted (O6) executes supported external assessment CLIs (nuclei, sqlmap, ffuf, dalfox, subfinder, httpx)
+// under ARTEX scope, RPS, OPSEC identity, and proxy policies, adapts flags + egress automatically on
+// 403/429 blocks, seamlessly fails over to native Go implementations if a binary is absent, and pipes
+// structured outputs straight through processCLIScanOutput into AssetStore/CRSRuntime/PrimitiveGraph.
+func (t *ToolSet) cliRunAdapted() actool.CoreTool {
+	return writeTool(
+		"cli_run_adapted",
+		"【作用域受控与自适应 CLI 执行编排】调用 nuclei/sqlmap/ffuf/dalfox/subfinder/httpx 并执行闭环适配：触发 403/429 自动轮换代理与 UA 并降速/切换参数重试；若二进制未安装则自动降级至 ARTEX 原生内置探测验证器；结果自动结构化写入 AssetStore、CRSRuntime 与 PrimitiveGraph。",
+		obj(map[string]any{
+			"tool":       str("工具名：nuclei | sqlmap | ffuf | dalfox | subfinder | httpx"),
+			"target":     str("目标 URL 或域名（须通过任务授权作用域校验）"),
+			"extra_args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：附加 CLI 参数"},
+			"asset_id":   intp("可选：关联资产 ID"),
+		}, "tool", "target"),
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				Tool      string   `json:"tool"`
+				Target    string   `json:"target"`
+				ExtraArgs []string `json:"extra_args"`
+				AssetID   int64    `json:"asset_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			toolName := strings.ToLower(strings.TrimSpace(in.Tool))
+			if !allowedCLIRunners[toolName] {
+				return toolErrorf("不支持或未授权的工具 %q（仅允许 nuclei / sqlmap / ffuf / dalfox / subfinder / httpx）", in.Tool), nil
+			}
+			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
+			if argErr != nil {
+				return toolError("【参数安全拦截】" + argErr.Error()), nil
+			}
+			target := strings.TrimSpace(in.Target)
+			if target == "" {
+				return toolError("target 必填"), nil
+			}
+			scopeURL := target
+			if !strings.HasPrefix(scopeURL, "http://") && !strings.HasPrefix(scopeURL, "https://") {
+				scopeURL = "https://" + scopeURL
+			}
+			if rel, err := t.preflightProgramHTTP(ctx, "GET", scopeURL); err != nil {
+				return toolError("【范围安全拦截】" + err.Error()), nil
+			} else {
+				rel()
+			}
+			if err := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); err != nil {
+				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
+			}
+
+			binPath, lookErr := exec.LookPath(toolName)
+			if lookErr != nil || binPath == "" {
+				return t.cliNativeFailover(ctx, toolName, scopeURL, in.AssetID)
+			}
+
+			host := extractHostFromRawURL(scopeURL)
+			tb := GetTaskBlackboard(t.taskID)
+			hostIntel := tb.QueryHostIntelligence(host, scopeURL)
+			initialEvasive := hostIntel.KnownWAF != "" || hostIntel.ConsecutiveBlocks >= 2
+			prof := opsec.ActiveProfileForTarget(t.taskID, host)
+			baseArgs := buildCLIArgsForTool(toolName, target, prof.UserAgent, initialEvasive, safeExtra)
+			cliEnv := t.buildCLIProxyEnv()
+
+			res, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+				Program:    binPath,
+				Args:       baseArgs,
+				Env:        cliEnv,
+				WorkingDir: t.runDir,
+				Timeout:    60 * time.Second,
+			})
+			outText := ""
+			if res != nil {
+				outText = res.Output
+			}
+
+			// Detect live WAF / 429 rate-limit signals in CLI output and adapt automatically
+			lowOut := strings.ToLower(outText)
+			adapted := false
+			if strings.Contains(lowOut, "429") || strings.Contains(lowOut, "too many requests") || strings.Contains(lowOut, "403 forbidden") || strings.Contains(lowOut, "waf") {
+				adapted = true
+				fc := ClassifyFailure(0, nil, outText)
+				if fc.Class == FailNone {
+					fc = FailureClassification{
+						Class:     FailWAFBlock,
+						WAFVendor: hostIntel.KnownWAF,
+						Pivots:    []string{"rotate_egress", "evasive_rate_limit", "tamper_retry"},
+						Directive: "CLI scanner " + toolName + " hit WAF/429 rate limiting; rotating egress and retrying with evasive throttling.",
+					}
+				}
+				tb.RecordFailure(fc)
+				tb.RecordAttemptOutcome(AttemptOutcome{
+					Host:            host,
+					WAFVendor:       fc.WAFVendor,
+					EndpointPattern: scopeURL,
+					ToolName:        "cli_" + toolName,
+					Class:           fc.Class,
+					Success:         false,
+					Technique:       "cli_default",
+					IdentityProfile: prof.ID,
+					Directive:       fc.Directive,
+					ErrorSample:     outText,
+				})
+				_ = triggerEgressRotate(t.taskID, host, "cli_"+toolName+"_blocked")
+				rotProf := opsec.RotateTargetProfile(t.taskID, host)
+				retryArgs := buildCLIArgsForTool(toolName, target, rotProf.UserAgent, true, safeExtra)
+				if retryRes, rerr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+					Program:    binPath,
+					Args:       retryArgs,
+					Env:        cliEnv,
+					WorkingDir: t.runDir,
+					Timeout:    60 * time.Second,
+				}); rerr == nil && retryRes != nil && len(retryRes.Output) > 0 {
+					outText = retryRes.Output
+					res = retryRes
+					err = rerr
+					rLow := strings.ToLower(retryRes.Output)
+					if !strings.Contains(rLow, "429") && !strings.Contains(rLow, "too many requests") && !strings.Contains(rLow, "403 forbidden") {
+						tb.RecordAttemptOutcome(AttemptOutcome{
+							Host:            host,
+							WAFVendor:       fc.WAFVendor,
+							EndpointPattern: scopeURL,
+							ToolName:        "cli_" + toolName,
+							Class:           FailWAFBlock,
+							Success:         true,
+							Technique:       "cli_evasive_retry",
+							IdentityProfile: rotProf.ID,
+						})
+					}
+				}
+			} else if err == nil && (initialEvasive || hostIntel.ConsecutiveBlocks > 0) {
+				tb.RecordAttemptOutcome(AttemptOutcome{
+					Host:            host,
+					WAFVendor:       hostIntel.KnownWAF,
+					EndpointPattern: scopeURL,
+					ToolName:        "cli_" + toolName,
+					Class:           FailWAFBlock,
+					Success:         true,
+					Technique:       "cli_evasive_warm",
+					IdentityProfile: prof.ID,
+				})
+			}
+
+			ingested, _ := t.processCLIScanOutput(ctx, toolName, outText, in.AssetID)
+			exitCode := 0
+			if res != nil {
+				exitCode = res.ExitCode
+			}
+			if err != nil && outText == "" {
+				return t.cliNativeFailover(ctx, toolName, scopeURL, in.AssetID)
+			}
+			preview := outText
+			if len(preview) > 2000 {
+				preview = preview[:2000] + "\n...[truncated]"
+			}
+			return jsonResult(map[string]any{
+				"status":    "completed",
+				"tool":      toolName,
+				"binary":    binPath,
+				"adapted":   adapted,
+				"exit_code": exitCode,
+				"ingested":  ingested,
+				"output":    preview,
+			})
+		},
+	)
+}
+
+func buildCLIArgsForTool(toolName, target, ua string, evasive bool, extra []string) []string {
+	var args []string
+	switch toolName {
+	case "nuclei":
+		args = []string{"-u", target, "-jsonl", "-silent", "-H", "User-Agent: " + ua}
+		if evasive {
+			args = append(args, "-rate-limit", "5", "-timeout", "10")
+		}
+	case "ffuf":
+		u := target
+		if !strings.Contains(u, "FUZZ") {
+			u = strings.TrimRight(u, "/") + "/FUZZ"
+		}
+		args = []string{"-u", u, "-of", "json", "-s", "-H", "User-Agent: " + ua}
+		if evasive {
+			args = append(args, "-rate", "5", "-p", "0.2")
+		}
+	case "sqlmap":
+		args = []string{"-u", target, "--batch", "--user-agent=" + ua}
+		if evasive {
+			args = append(args, "--random-agent", "--tamper=space2comment,between", "--delay=1")
+		}
+	case "dalfox":
+		args = []string{"url", target, "--format", "json", "--user-agent", ua}
+		if evasive {
+			args = append(args, "--delay", "250", "--waf-evasion")
+		}
+	case "httpx":
+		args = []string{"-u", target, "-json", "-silent", "-H", "User-Agent: " + ua}
+		if evasive {
+			args = append(args, "-rl", "10")
+		}
+	case "subfinder":
+		dom := extractHostFromRawURL(target)
+		args = []string{"-d", dom, "-oJ", "-silent"}
+	default:
+		args = []string{target}
+	}
+	return append(args, extra...)
+}
+
+func (t *ToolSet) cliNativeFailover(ctx context.Context, toolName, scopeURL string, assetID int64) (actool.Result, error) {
+	if t.taskID > 0 {
+		GetTaskBlackboard(t.taskID).RecordFailure(FailureClassification{
+			Class:     FailMissingDep,
+			Pivots:    []string{"native_go_validator_failover"},
+			Directive: fmt.Sprintf("CLI binary %s missing; automatically running ARTEX native Go failover.", toolName),
+		})
+	}
+	client, err := t.buildHTTPClient(nil, false, true, 12*time.Second)
+	if err != nil {
+		return jsonResult(map[string]any{"status": "failover_error", "tool": toolName, "error": err.Error()})
+	}
+	tok := validators.NewToken()
+	findings := []map[string]any{}
+	switch toolName {
+	case "dalfox":
+		if r := validators.RunXSS(ctx, client, scopeURL, "q", tok); r != nil && r.Verdict == validators.VerdictPass {
+			findings = append(findings, map[string]any{"class": r.Class, "marker": MintValidationMarkerWithNonce(t.taskID, "validate", r.Token)})
+		}
+	case "sqlmap":
+		if r := validators.RunSQLi(ctx, client, scopeURL, "id", tok); r != nil && r.Verdict == validators.VerdictPass {
+			findings = append(findings, map[string]any{"class": r.Class, "marker": MintValidationMarkerWithNonce(t.taskID, "validate", r.Token)})
+		}
+	default:
+		for _, r := range []*validators.Result{
+			validators.RunCORS(ctx, client, scopeURL, "", tok),
+			validators.RunAuthBypass(ctx, client, scopeURL, "", tok),
+		} {
+			if r != nil && r.Verdict == validators.VerdictPass {
+				findings = append(findings, map[string]any{"class": r.Class, "marker": MintValidationMarkerWithNonce(t.taskID, "validate", r.Token)})
+			}
+		}
+	}
+	return jsonResult(map[string]any{
+		"status":   "completed_via_native_failover",
+		"tool":     toolName,
+		"target":   scopeURL,
+		"asset_id": assetID,
+		"findings": findings,
+	})
+}

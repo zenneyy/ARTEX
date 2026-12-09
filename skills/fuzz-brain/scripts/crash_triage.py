@@ -35,13 +35,16 @@ def parse_asan_trace(trace_text):
         "exploitability": "UNKNOWN"
     }
 
-    # Match ASan header: ERROR: AddressSanitizer: <type> on address <addr>
-    header_match = re.search(r"ERROR: AddressSanitizer: ([\w\-]+) on address (0x[0-9a-fA-F]+)", trace_text)
+    # Match ASan / MSan / TSan / UBSan / Jazzer headers
+    header_match = re.search(r"ERROR:\s*AddressSanitizer:\s*([\w\-]+)(?:\s+on\s+(?:unknown\s+)?address\s+(0x[0-9a-fA-F]+))?", trace_text)
+    msan_match = re.search(r"WARNING:\s*MemorySanitizer:\s*([\w\-]+)", trace_text)
+    tsan_match = re.search(r"WARNING:\s*ThreadSanitizer:\s*([\w\- ]+)", trace_text)
+    ubsan_match = re.search(r"runtime error:\s*([^\r\n]+)", trace_text)
     if header_match:
         info["is_asan"] = True
         raw_type = header_match.group(1)
         info["crash_type"] = raw_type
-        info["fault_address"] = header_match.group(2)
+        info["fault_address"] = header_match.group(2) or ""
 
         # Map to formal PrimitiveClass
         for k, (p_class, desc) in CRASH_TYPE_MAP.items():
@@ -49,6 +52,21 @@ def parse_asan_trace(trace_text):
                 info["primitive_class"] = p_class
                 info["description"] = desc
                 break
+    elif msan_match:
+        info["is_asan"] = True
+        info["crash_type"] = "msan-" + msan_match.group(1)
+        info["primitive_class"] = "INFO_LEAK"
+        info["description"] = "MemorySanitizer: " + msan_match.group(1)
+    elif tsan_match:
+        info["is_asan"] = True
+        info["crash_type"] = tsan_match.group(1).strip()
+        info["primitive_class"] = "CONCURRENCY"
+        info["description"] = "ThreadSanitizer: " + tsan_match.group(1).strip()
+    elif ubsan_match:
+        info["is_asan"] = True
+        info["crash_type"] = "undefined-behavior"
+        info["primitive_class"] = "MEMORY_CORRUPTION"
+        info["description"] = "UBSan: " + ubsan_match.group(1).strip()
 
     # Match access type: READ of size 8 / WRITE of size 4
     access_match = re.search(r"(READ|WRITE) of size (\d+)", trace_text)
@@ -84,7 +102,7 @@ def main():
     res = subprocess.run(cmd, capture_output=True)
     stderr_out = res.stderr.decode("utf-8", errors="replace")
 
-    if "AddressSanitizer" in stderr_out or res.returncode < 0:
+    if "AddressSanitizer" in stderr_out or "MemorySanitizer" in stderr_out or "ThreadSanitizer" in stderr_out or "runtime error:" in stderr_out or "FuzzerSecurityIssue" in stderr_out or res.returncode < 0:
         print("[+] VERIFIED: Crash reproduced successfully (Sanitizer triggered / Non-zero exit)")
         print(stderr_out[:500])
         sys.exit(0)

@@ -108,7 +108,30 @@ def split_call_args(args_str: str) -> list:
     return args
 
 def extract_functions_from_file(file_path: str) -> list:
-    """Parses all function definitions and their call sites within a file."""
+    """Parses all function definitions, calls, assignments, and return expressions using SemanticASTParser with regex fallback."""
+    try:
+        script_dir = os.path.dirname(os.path.abspath(__file__))
+        if script_dir not in sys.path:
+            sys.path.insert(0, script_dir)
+        from tree_sitter_engine import SemanticASTParser
+        parsed = SemanticASTParser(file_path).parse()
+        if "error" not in parsed and parsed.get("functions"):
+            out = []
+            for fn in parsed["functions"]:
+                out.append({
+                    "name": fn["name"],
+                    "file": fn.get("file", os.path.abspath(file_path)),
+                    "start_line": fn.get("start_line", 1),
+                    "end_line": fn.get("end_line", 1),
+                    "return_type": fn.get("return_type", "auto"),
+                    "parameters": fn.get("parameters", []),
+                    "calls": fn.get("calls", []),
+                    "assignments": fn.get("assignments", []),
+                    "returns": fn.get("returns", []),
+                })
+            return out
+    except Exception:
+        pass
     try:
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
             raw_text = f.read()
@@ -179,61 +202,131 @@ def extract_functions_from_file(file_path: str) -> list:
 
     return functions
 
+_POLYGLOT_FUNC_RE = re.compile(
+    r'(?:^\s*def\s+(?P<py_name>[a-zA-Z_][a-zA-Z0-9_]*)\s*\((?P<py_args>[^)]*)\)\s*:)|'
+    r'(?:^\s*func\s+(?:\([^)]+\)\s*)?(?P<go_name>[a-zA-Z_][a-zA-Z0-9_]*)\s*\((?P<go_args>[^)]*)\))|'
+    r'(?:^\s*(?:async\s+)?function\s+(?P<js_name>[a-zA-Z_$][a-zA-Z0-9_$]*)\s*\((?P<js_args>[^)]*)\)\s*\{)|'
+    r'(?:^\s*(?:public|private|protected)?\s*(?:static\s+)?[a-zA-Z0-9_<>\[\]]+\s+(?P<java_name>[a-zA-Z_][a-zA-Z0-9_]*)\s*\((?P<java_args>[^)]*)\)\s*\{)',
+    re.MULTILINE
+)
+
+
+def _extract_polyglot_functions(file_path: str) -> list:
+    """Lightweight function + callee extractor for Go, Python, Java, and JS/TS files."""
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_text = f.read()
+    except Exception:
+        return []
+    lines = raw_text.splitlines()
+    matches = list(_POLYGLOT_FUNC_RE.finditer(raw_text))
+    functions = []
+    for idx, m in enumerate(matches):
+        fname = m.group("py_name") or m.group("go_name") or m.group("js_name") or m.group("java_name")
+        if not fname or fname in KEYWORD_BLOCKLIST:
+            continue
+        start_char = m.start()
+        end_char = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+        start_line = raw_text[:start_char].count("\n") + 1
+        end_line = max(start_line, raw_text[:end_char].count("\n"))
+        body_text = raw_text[start_char:end_char]
+        calls = []
+        for cm in CALL_PATTERN.finditer(body_text):
+            callee = cm.group("callee")
+            if callee in KEYWORD_BLOCKLIST or callee == fname:
+                continue
+            call_line = start_line + body_text[:cm.start()].count("\n")
+            calls.append({
+                "callee": callee,
+                "line": call_line,
+                "args": split_call_args(cm.group("args")),
+                "raw_call": cm.group(0).strip(),
+            })
+        functions.append({
+            "name": fname,
+            "file": os.path.abspath(file_path),
+            "start_line": start_line,
+            "end_line": end_line,
+            "return_type": "auto",
+            "parameters": [],
+            "calls": calls,
+        })
+    return functions
+
+
 def build_call_graph(project_dir: str, source_files: list = None) -> tuple:
     """Builds a networkx.DiGraph of the whole project."""
     p = Path(project_dir).resolve()
     
     if not source_files:
         source_files = []
-        for ext in ["*.c", "*.cpp", "*.cc", "*.cxx"]:
+        for ext in ["*.c", "*.cpp", "*.cc", "*.cxx", "*.go", "*.py", "*.java", "*.js", "*.ts"]:
             for sf in p.rglob(ext):
                 source_files.append(str(sf))
 
     G = nx.DiGraph()
-    all_functions = {} # func_name -> list of function nodes
+    all_functions = {} # node_key -> list of function nodes
+    name_counts = {}
+    parsed_funcs = []
 
-    # 1. First pass: extract all function definitions
     for sf in source_files:
         funcs = extract_functions_from_file(sf)
+        if not funcs and not sf.endswith((".c", ".cpp", ".cc", ".cxx", ".h", ".hpp")):
+            funcs = _extract_polyglot_functions(sf)
+        parsed_funcs.extend(funcs)
         for f in funcs:
-            fname = f["name"]
-            if fname not in all_functions:
-                all_functions[fname] = []
-            all_functions[fname].append(f)
+            name_counts[f["name"]] = name_counts.get(f["name"], 0) + 1
 
-            is_entrypoint = (fname == "main" or fname.startswith("LLVMFuzzerTestOneInput"))
-            G.add_node(
-                fname,
-                file=f["file"],
-                start_line=f["start_line"],
-                end_line=f["end_line"],
-                return_type=f["return_type"],
-                parameters=f["parameters"],
-                is_entrypoint=is_entrypoint
-            )
+    # 1. First pass: extract all function definitions with file-qualified keys when symbols collide
+    for f in parsed_funcs:
+        fname = f["name"]
+        node_key = fname if name_counts.get(fname, 0) <= 1 else f"{Path(f['file']).name}::{fname}"
+        all_functions.setdefault(node_key, []).append(f)
 
-    # 2. Second pass: resolve edges (caller -> callee)
-    for caller_name, f_list in all_functions.items():
+        is_entrypoint = (fname == "main" or fname.startswith("LLVMFuzzerTestOneInput") or fname.startswith("fuzzerTestOneInput"))
+        G.add_node(
+            node_key,
+            symbol_name=fname,
+            file=f["file"],
+            start_line=f["start_line"],
+            end_line=f["end_line"],
+            return_type=f["return_type"],
+            parameters=f["parameters"],
+            assignments=f.get("assignments", []),
+            returns=f.get("returns", []),
+            is_entrypoint=is_entrypoint,
+        )
+
+    # 2. Second pass: resolve edges (caller -> callee), preferring same-file qualified targets first
+    for caller_key, f_list in all_functions.items():
         for f in f_list:
+            caller_file = Path(f["file"]).name
             for call in f["calls"]:
                 callee_name = call["callee"]
-
-                # Add callee node even if it's an external library / libc function (e.g. memcpy, free)
-                if not G.has_node(callee_name):
-                    G.add_node(
-                        callee_name,
-                        file="external",
-                        start_line=0,
-                        end_line=0,
-                        return_type="unknown",
-                        parameters=[],
-                        is_entrypoint=False,
-                        is_external=True
-                    )
+                same_file_key = f"{caller_file}::{callee_name}"
+                if G.has_node(same_file_key):
+                    callee_key = same_file_key
+                elif G.has_node(callee_name):
+                    callee_key = callee_name
+                else:
+                    matched = [k for k in G.nodes() if k.endswith("::" + callee_name)]
+                    callee_key = matched[0] if matched else callee_name
+                    if not G.has_node(callee_key):
+                        G.add_node(
+                            callee_key,
+                            symbol_name=callee_name,
+                            file="external",
+                            start_line=0,
+                            end_line=0,
+                            return_type="unknown",
+                            parameters=[],
+                            is_entrypoint=False,
+                            is_external=True
+                        )
 
                 G.add_edge(
-                    caller_name,
-                    callee_name,
+                    caller_key,
+                    callee_key,
                     file=f["file"],
                     line=call["line"],
                     args=call["args"],

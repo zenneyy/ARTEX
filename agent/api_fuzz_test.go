@@ -1,0 +1,521 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/guard"
+)
+
+func TestAPIFuzzTools_CatalogAndSpecialistSync(t *testing.T) {
+	ts := NewToolSet(nil, "test")
+	expected := []string{
+		"api_ingest_surface",
+		"api_synthesize_viable_harness",
+		"api_fuzz_start_daemon",
+		"api_fuzz_status_daemon",
+		"api_fuzz_inject_seed",
+		"api_fuzz_stop_daemon",
+		"api_fuzz_list_sessions",
+		"api_fuzz_dedup_anomalies",
+		"api_fuzz_triage_anomaly",
+	}
+
+	haveWorker := map[string]bool{}
+	for _, tl := range ts.WorkerTools() {
+		haveWorker[tl.Name()] = true
+	}
+	for _, name := range expected {
+		if !haveWorker[name] {
+			t.Errorf("WorkerTools missing %q", name)
+		}
+	}
+
+	haveFuzzer := map[string]bool{}
+	for _, tl := range ts.SpecialistTools(RoleFuzzer) {
+		haveFuzzer[tl.Name()] = true
+	}
+	haveArchitect := map[string]bool{}
+	for _, tl := range ts.SpecialistTools(RoleExploitArchitect) {
+		haveArchitect[tl.Name()] = true
+	}
+	for _, name := range expected {
+		if !haveFuzzer[name] {
+			t.Errorf("RoleFuzzer missing %q", name)
+		}
+		if !haveArchitect[name] {
+			t.Errorf("RoleExploitArchitect missing %q", name)
+		}
+	}
+
+	res, err := NewOODALoopEngine().ExecuteBreakthrough(context.Background(), 99123, "pivot_to_api_fuzzbrain")
+	if err != nil {
+		t.Fatalf("ExecuteBreakthrough(pivot_to_api_fuzzbrain) failed: %v", err)
+	}
+	if res["target"] != RoleFuzzer {
+		t.Errorf("expected target RoleFuzzer, got %v", res["target"])
+	}
+}
+
+func TestAPIContract_SSRFAndOpenAPI3GraphQL(t *testing.T) {
+	// 1. Strict RoE task blocks cloud metadata and RFC1918 targets in api_contract
+	strictTaskID := int64(88001)
+	defer CleanupTaskBountyGovernor(strictTaskID)
+	_, err := SetTaskBountyPolicy(strictTaskID, guard.BountyScopePolicy{
+		ProgramName:        "strict-test",
+		InScopeDomains:     []string{"api.example.com"},
+		DisallowPrivateIPs: true,
+	})
+	if err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+
+	tsStrict := NewToolSet(nil, "strict")
+	tsStrict.SetTaskID(strictTaskID)
+	contractTool := tsStrict.apiContract()
+
+	for _, blockedURL := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/swagger.json",
+		"http://127.0.0.1:8080/openapi.json",
+	} {
+		in, _ := json.Marshal(map[string]any{"url": blockedURL})
+		res, cerr := contractTool.Call(context.Background(), in, nil)
+		if cerr != nil {
+			t.Fatalf("Call(%s): %v", blockedURL, cerr)
+		}
+		if !strings.Contains(res.Flatten(), "拦截") {
+			t.Errorf("expected RoE/SSRF block for %s, got: %s", blockedURL, res.Flatten())
+		}
+	}
+
+	// 2. OpenAPI 3.0 requestBody/$ref and GraphQL introspection parsing
+	gqlDoc := `{
+		"data": {
+			"__schema": {
+				"queryType": {"name": "Query"},
+				"types": [
+					{"name": "Query", "fields": [{"name": "getUser", "args": [{"name": "id"}]}]}
+				]
+			}
+		}
+	}`
+	inGQL, _ := json.Marshal(map[string]any{"contract_json": gqlDoc})
+	resGQL, err := contractTool.Call(context.Background(), inGQL, nil)
+	if err != nil {
+		t.Fatalf("GraphQL api_contract failed: %v", err)
+	}
+	if !strings.Contains(resGQL.Flatten(), "/graphql#getUser") {
+		t.Errorf("expected /graphql#getUser in output, got: %s", resGQL.Flatten())
+	}
+
+	// 3. Direct PathPolicy enforcement in api_ingest_surface (even outside PreToolUse hooks)
+	workDir := t.TempDir()
+	runDir := filepath.Join(workDir, "tasks", "88001", "i1")
+	pp := guard.DefaultTaskPathPolicy(workDir, runDir, "", "", "")
+	pctx := guard.WithPathPolicy(context.Background(), pp)
+	badIngestIn, _ := json.Marshal(map[string]any{
+		"base_url":      "https://api.example.com",
+		"contract_json": `{"paths":{"/health":{"get":{"responses":{"200":{"description":"ok"}}}}}}`,
+		"out_dir":       filepath.Join(workDir, "outside_task_dir"),
+	})
+	badRes, err := tsStrict.apiIngestSurface().Call(pctx, badIngestIn, nil)
+	if err != nil {
+		t.Fatalf("apiIngestSurface Call: %v", err)
+	}
+	if !strings.Contains(badRes.Flatten(), "沙箱路径拦截") {
+		t.Errorf("expected direct PathPolicy block for out_dir outside runDir, got: %s", badRes.Flatten())
+	}
+}
+
+func TestAPIFuzzBrain_EndToEndLoopbackAndOracles(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		nextID      = 100
+		items       = map[string]map[string]any{}
+		logoutHits  atomic.Int32
+		loginHits   atomic.Int32
+	)
+	items["100"] = map[string]any{"id": "100", "title": "alice_secret_doc", "owner": "alice", "is_admin": false, "secret": "ALICE_PRIVATE_KEY_DATA"}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/openapi.json", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"openapi": "3.0.3",
+			"paths": {
+				"/public/catalog": {
+					"get": {"summary": "Public catalog", "responses": {"200": {"description": "ok"}}}
+				},
+				"/logout": {
+					"post": {"summary": "Destroy session"}
+				},
+				"/items": {
+					"get": {
+						"summary": "Search items",
+						"parameters": [{"name": "q", "in": "query", "schema": {"type": "string"}}]
+					},
+					"post": {
+						"summary": "Create item",
+						"security": [{"bearerAuth": []}],
+						"requestBody": {
+							"content": {
+								"application/json": {
+									"schema": {
+										"type": "object",
+										"properties": {
+											"title": {"type": "string"}
+										}
+									}
+								}
+							}
+						},
+						"responses": {
+							"201": {
+								"content": {
+									"application/json": {
+										"schema": {
+											"type": "object",
+											"properties": {"id": {"type": "string"}}
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"/items/{id}": {
+					"get": {
+						"summary": "Get item",
+						"security": [{"bearerAuth": []}],
+						"parameters": [{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}]
+					}
+				}
+			}
+		}`)
+	})
+
+	mux.HandleFunc("/public/catalog", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"catalog":[{"name":"widget","version":1}],"status":"public"}`)
+	})
+
+	mux.HandleFunc("/logout", func(w http.ResponseWriter, r *http.Request) {
+		logoutHits.Add(1)
+		w.WriteHeader(200)
+	})
+
+	mux.HandleFunc("/login", func(w http.ResponseWriter, r *http.Request) {
+		loginHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	})
+
+	mux.HandleFunc("/items", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			q := r.URL.Query().Get("q")
+			if strings.Contains(q, "' OR") {
+				w.WriteHeader(500)
+				_, _ = io.WriteString(w, `{"error":"PSQLException: ERROR: syntax error at or near OR"}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"items":[]}`)
+			return
+		}
+		if r.Method == http.MethodPost {
+			user := r.Header.Get("X-User")
+			if user == "" {
+				w.WriteHeader(401)
+				_, _ = io.WriteString(w, `{"error":"unauthorized"}`)
+				return
+			}
+			raw, _ := io.ReadAll(r.Body)
+			var body map[string]any
+			if json.Unmarshal(raw, &body) != nil || body == nil {
+				w.WriteHeader(400)
+				_, _ = io.WriteString(w, `{"error":"invalid json"}`)
+				return
+			}
+			cat, _ := body["category"].(string)
+			if cat != "book" && cat != "tool" {
+				w.WriteHeader(422)
+				_, _ = io.WriteString(w, `{"detail":[{"loc":["body","category"],"msg":"category must be one of [book, tool]"}]}`)
+				return
+			}
+			mu.Lock()
+			nextID++
+			idStr := fmt.Sprintf("%d", nextID)
+			rec := map[string]any{
+				"id":       idStr,
+				"title":    body["title"],
+				"category": cat,
+				"owner":    user,
+				"secret":   fmt.Sprintf("secret_%s_%s", user, idStr),
+				"is_admin": body["is_admin"] == true,
+			}
+			items[idStr] = rec
+			mu.Unlock()
+			w.WriteHeader(201)
+			_ = json.NewEncoder(w).Encode(rec)
+			return
+		}
+		w.WriteHeader(405)
+	})
+
+	mux.HandleFunc("/items/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		user := r.Header.Get("X-User")
+		if user == "" {
+			// Anon blocked (401) while authenticated Bob can read Alice's item -> real IDOR/BOLA!
+			w.WriteHeader(401)
+			_, _ = io.WriteString(w, `{"error":"unauthorized"}`)
+			return
+		}
+		id := strings.TrimPrefix(r.URL.Path, "/items/")
+		mu.Lock()
+		rec, ok := items[id]
+		mu.Unlock()
+		if !ok {
+			w.WriteHeader(404)
+			_, _ = io.WriteString(w, `{"error":"not found"}`)
+			return
+		}
+		w.WriteHeader(200)
+		_ = json.NewEncoder(w).Encode(rec)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	taskID := int64(88002)
+	defer CleanupTaskBountyGovernor(taskID)
+	defer CleanupTaskSessions(taskID)
+	_, err := SetTaskBountyPolicy(taskID, guard.BountyScopePolicy{
+		ProgramName:        "apifuzz-loopback-test",
+		InScopeDomains:     []string{"127.0.0.1"},
+		DisallowPrivateIPs: false,
+	})
+	if err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+
+	tmpDir := t.TempDir()
+	rt := GetTaskCRSRuntime(taskID, nil)
+	defer rt.Close()
+
+	ts := NewToolSet(nil, "worker-apifuzz")
+	ts.SetTaskID(taskID)
+	ts.SetRunDir(filepath.Join(tmpDir, "tasks", "88002", "i1"))
+	ts.AttachCRSRuntime(rt)
+
+	// Bind distinct session headers for Principal A (alice) and Principal B (bob)
+	stA := getTaskSessionClientForRun(taskID, ts.runDir, "alice", 10*time.Second, "")
+	stA.mu.Lock()
+	stA.headers["X-User"] = "alice"
+	stA.mu.Unlock()
+	stB := getTaskSessionClientForRun(taskID, ts.runDir, "bob", 10*time.Second, "")
+	stB.mu.Lock()
+	stB.headers["X-User"] = "bob"
+	stB.mu.Unlock()
+
+	ctx := context.Background()
+
+	// Step 1: Ingest surface from OpenAPI JSON endpoint
+	ingIn, _ := json.Marshal(map[string]any{
+		"base_url":     srv.URL,
+		"contract_url": srv.URL + "/openapi.json",
+	})
+	ingRes, err := ts.apiIngestSurface().Call(ctx, ingIn, nil)
+	if err != nil {
+		t.Fatalf("api_ingest_surface: %v", err)
+	}
+	var ingOut map[string]any
+	if err := json.Unmarshal([]byte(ingRes.Flatten()), &ingOut); err != nil {
+		t.Fatalf("unmarshal ingest result: %v (%s)", err, ingRes.Flatten())
+	}
+	surfacePath, _ := ingOut["surface_path"].(string)
+	if surfacePath == "" {
+		t.Fatalf("missing surface_path: %v", ingOut)
+	}
+
+	// Step 2: Closed-loop viable harness synthesis (must self-heal 422 missing `category`)
+	hIn, _ := json.Marshal(map[string]any{
+		"surface_path":      surfacePath,
+		"base_url":          srv.URL,
+		"session_a":         "alice",
+		"session_b":         "bob",
+		"max_repair_rounds": 3,
+	})
+	hRes, err := ts.apiSynthesizeViableHarness().Call(ctx, hIn, nil)
+	if err != nil {
+		t.Fatalf("api_synthesize_viable_harness: %v", err)
+	}
+	var hOut map[string]any
+	if err := json.Unmarshal([]byte(hRes.Flatten()), &hOut); err != nil {
+		t.Fatalf("unmarshal harness result: %v (%s)", err, hRes.Flatten())
+	}
+	harnessPath, _ := hOut["harness_path"].(string)
+	if harnessPath == "" {
+		t.Fatalf("missing harness_path: %v", hOut)
+	}
+	if score, _ := hOut["viability_score"].(float64); score <= 0 {
+		t.Errorf("expected repaired viability_score > 0, got %v (%v)", score, hOut)
+	}
+
+	// Step 3: Start continuous API FuzzBrain daemon
+	startIn, _ := json.Marshal(map[string]any{
+		"harness_path": harnessPath,
+		"session_id":   "apifuzz_test_1",
+		"max_requests": 140,
+		"max_time":     25,
+		"plateau_timeout": 10,
+		"workers":      4,
+		"rps_limit":    80,
+	})
+	if _, err := ts.apiFuzzStartDaemon().Call(ctx, startIn, nil); err != nil {
+		t.Fatalf("api_fuzz_start_daemon: %v", err)
+	}
+
+	// Also inject a custom seed dynamically mid-run
+	_, _ = ts.apiFuzzInjectSeed().Call(ctx, json.RawMessage(`{"session_id":"apifuzz_test_1","method":"GET","path":"/items","query":{"q":"seed"}}`), nil)
+
+	// Poll briefly until campaign completes or finds all 3 seeded classes (SQLi, MassAssignment, BOLA)
+	var anoms []APIFuzzAnomaly
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		anoms, _ = ts.APIFuzzMgr().GetAnomalies("apifuzz_test_1")
+		tel, _ := ts.APIFuzzMgr().GetStatus("apifuzz_test_1")
+		seenOracles := map[string]bool{}
+		for _, a := range anoms {
+			seenOracles[a.OracleType] = true
+		}
+		if seenOracles["sqli_5xx_leak"] && seenOracles["mass_assignment"] && seenOracles["bola_idor"] {
+			break
+		}
+		if tel != nil && !tel.IsRunning && len(anoms) >= 3 {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	seen := map[string]bool{}
+	for _, a := range anoms {
+		seen[a.OracleType] = true
+		if strings.Contains(a.Path, "/public/catalog") && (a.OracleType == "bola_idor" || a.OracleType == "bfla_auth_bypass") {
+			t.Errorf("false positive %s on public /public/catalog endpoint: %+v", a.OracleType, a)
+		}
+		if a.Path == "/items" && a.Method == "GET" && a.OracleType == "bfla_auth_bypass" {
+			t.Errorf("false positive bfla_auth_bypass on public GET /items endpoint: %+v", a)
+		}
+	}
+	if !seen["sqli_5xx_leak"] {
+		t.Errorf("expected sqli_5xx_leak anomaly, got: %+v", seen)
+	}
+	if !seen["mass_assignment"] {
+		t.Errorf("expected mass_assignment anomaly, got: %+v", seen)
+	}
+	if !seen["bola_idor"] {
+		t.Errorf("expected ownership-gated bola_idor anomaly, got: %+v", seen)
+	}
+	if logoutHits.Load() != 0 {
+		t.Errorf("expected 0 hits on blocked destructive /logout route, got %d", logoutHits.Load())
+	}
+
+	// Step 4: Verify 2/2 clean replay triage & PrimitiveGraph promotion
+	trRes, err := ts.apiFuzzTriageAnomaly().Call(ctx, json.RawMessage(`{"session_id":"apifuzz_test_1"}`), nil)
+	if err != nil {
+		t.Fatalf("api_fuzz_triage_anomaly: %v", err)
+	}
+	var trOut map[string]any
+	if err := json.Unmarshal([]byte(trRes.Flatten()), &trOut); err != nil {
+		t.Fatalf("unmarshal triage: %v", err)
+	}
+	prims := rt.PG.List()
+	if len(prims) == 0 {
+		t.Errorf("expected triaged API fuzz anomalies to register CRS Primitives, got 0 (triage=%s)", trRes.Flatten())
+	}
+
+	// Step 5: Stop daemon cleanly
+	if _, err := ts.apiFuzzStopDaemon().Call(ctx, json.RawMessage(`{"session_id":"apifuzz_test_1"}`), nil); err != nil {
+		t.Fatalf("api_fuzz_stop_daemon: %v", err)
+	}
+}
+
+func TestAPIFuzzOracle3_NoFalsePositiveAndStatelessAnon(t *testing.T) {
+	var seenAnonCookie atomic.Bool
+	mux := http.NewServeMux()
+	mux.HandleFunc("/public/catalog", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "" {
+			seenAnonCookie.Store(true)
+		}
+		http.SetCookie(w, &http.Cookie{Name: "anon_track", Value: "should_not_persist", Path: "/"})
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("X-Original-URL") == "/admin/internal" {
+			_, _ = io.WriteString(w, `{"internal":"admin_users","secret":"bypassed"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"catalog":[{"name":"widget"}],"request_id":"`+fmt.Sprintf("%d", time.Now().UnixNano())+`"}`)
+	})
+	mux.HandleFunc("/admin/stats", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("X-Forwarded-For") == "127.0.0.1" {
+			w.WriteHeader(200)
+			_, _ = io.WriteString(w, `{"admin_stats":"classified"}`)
+			return
+		}
+		w.WriteHeader(403)
+		_, _ = io.WriteString(w, `{"error":"forbidden"}`)
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mgr := NewAPIFuzzManager()
+	sess := &managedAPIFuzzSession{
+		sessionID:        "oracle3_unit",
+		baseURL:          srv.URL,
+		anonClient:       &http.Client{Timeout: 5 * time.Second},
+		anomalyByDedup:   make(map[string]int),
+		baselineByEP:     make(map[string]int),
+		baselineBodies:   make(map[string]string),
+		ownerByPath:      make(map[string]*apiOwnerRecord),
+		anonBlocked:      make(map[string]bool),
+		authFailsByRole:  make(map[string]int),
+	}
+	ctx := context.Background()
+
+	// Baseline on /public/catalog sets baseStatus=200 + Set-Cookie from server
+	mgr.executeProbe(ctx, sess, apiBrainProbe{ProbeID: "p0", EndpointID: "ep_pub", Method: "GET", Path: "/public/catalog", SessionRole: "anon", OracleHint: "baseline"})
+	// Second anon call + X-Forwarded-For must NOT replay Cookie AND must NOT emit bfla_auth_bypass
+	mgr.executeProbe(ctx, sess, apiBrainProbe{ProbeID: "p1", EndpointID: "ep_pub", Method: "GET", Path: "/public/catalog", SessionRole: "anon", Headers: map[string]string{"X-Forwarded-For": "127.0.0.1", "Cookie": "injected=1"}, OracleHint: "bfla_header_bypass", MutatedParam: "X-Forwarded-For", MutatedToken: "127.0.0.1"})
+	// X-Original-URL returning same public body (with only volatile request_id changing) must NOT emit bfla_auth_bypass
+	mgr.executeProbe(ctx, sess, apiBrainProbe{ProbeID: "p2", EndpointID: "ep_pub", Method: "GET", Path: "/public/catalog", SessionRole: "anon", Headers: map[string]string{"X-Original-URL": "/ignored"}, OracleHint: "bfla_header_bypass", MutatedParam: "X-Original-URL", MutatedToken: "/ignored"})
+
+	if seenAnonCookie.Load() {
+		t.Errorf("expected anon requests to stay completely stateless with no Cookie replay")
+	}
+	if len(sess.anomalies) != 0 {
+		t.Fatalf("expected 0 false-positive anomalies on public 200 route, got: %+v", sess.anomalies)
+	}
+
+	// Genuine X-Original-URL routing bypass on /public/catalog MUST still be caught
+	mgr.executeProbe(ctx, sess, apiBrainProbe{ProbeID: "p3", EndpointID: "ep_pub", Method: "GET", Path: "/public/catalog", SessionRole: "anon", Headers: map[string]string{"X-Original-URL": "/admin/internal"}, OracleHint: "bfla_header_bypass", MutatedParam: "X-Original-URL", MutatedToken: "/admin/internal"})
+	// Protected /admin/stats returning 403 -> 200 via X-Forwarded-For MUST be caught
+	mgr.executeProbe(ctx, sess, apiBrainProbe{ProbeID: "p4", EndpointID: "ep_adm", Method: "GET", Path: "/admin/stats", SessionRole: "anon", OracleHint: "baseline"})
+	mgr.executeProbe(ctx, sess, apiBrainProbe{ProbeID: "p5", EndpointID: "ep_adm", Method: "GET", Path: "/admin/stats", SessionRole: "anon", Headers: map[string]string{"X-Forwarded-For": "127.0.0.1"}, OracleHint: "bfla_header_bypass", MutatedParam: "X-Forwarded-For", MutatedToken: "127.0.0.1"})
+
+	if len(sess.anomalies) != 2 {
+		t.Fatalf("expected 2 real bfla_auth_bypass anomalies (X-Original-URL switch + 403->200 XFF bypass), got %d: %+v", len(sess.anomalies), sess.anomalies)
+	}
+}

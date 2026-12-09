@@ -65,6 +65,32 @@ TAINT_CONFIG = {
             "SSRF_PIVOT": [r"\b(http\.Get|http\.Post|client\.Do)\s*\("]
         },
         "sanitizers": [r"\b(filepath\.Clean|url\.QueryEscape|strconv\.Atoi)\b"]
+    },
+    "rust": {
+        "sources": [r"\b(env::args|stdin\(\)\.read|web::Query|web::Json)\b"],
+        "sinks": {
+            "CODE_EXECUTION": [r"\b(Command::new)\s*\("],
+            "ARBITRARY_READ": [r"\b(fs::read|fs::read_to_string|File::open)\s*\("],
+            "SSRF_PIVOT": [r"\b(reqwest::get|Client::new)\s*\("]
+        },
+        "sanitizers": [r"\b(canonicalize|parse::<usize>|parse::<i64>)\b"]
+    },
+    "java": {
+        "sources": [r"\b(getParameter|getHeader|getQueryString|@RequestParam|@RequestBody|@PathVariable)\b"],
+        "sinks": {
+            "CODE_EXECUTION": [r"\b(Runtime\.getRuntime\(\)\.exec|ProcessBuilder|parseExpression|readObject)\s*\("],
+            "SQL_INJECTION": [r"\b(executeQuery|executeUpdate|createQuery)\s*\("],
+            "SSRF_PIVOT": [r"\b(new\s+URL|openConnection)\s*\("]
+        },
+        "sanitizers": [r"\b(setString|setInt|Encode\.forHtml|FilenameUtils\.getName)\b"]
+    },
+    "php": {
+        "sources": [r"\$_(?:GET|POST|REQUEST|COOKIE|SERVER)\b"],
+        "sinks": {
+            "CODE_EXECUTION": [r"\b(system|exec|shell_exec|passthru|eval|unserialize)\s*\("],
+            "ARBITRARY_READ": [r"\b(file_get_contents|fopen|include|require)\s*\("]
+        },
+        "sanitizers": [r"\b(escapeshellarg|escapeshellcmd|intval|htmlspecialchars|basename)\b"]
     }
 }
 
@@ -103,40 +129,76 @@ def analyze_file(file_path, lang):
         return []
 
     paths = []
-    active_taints = {} # var_name -> (line_num, line_text)
+    active_taints = {}  # var_name -> (line_num, line_text, is_sanitized_in_scope)
+    scope_depth = 0
+    scope_vars: list[set] = [set()]
 
     source_regexes = [re.compile(s) for s in cfg["sources"]]
     sanitizer_regexes = [re.compile(s) for s in cfg["sanitizers"]]
+    assign_stmt_re = re.compile(r"^\s*(?:const|let|var|char\s*\*|int|auto|val|mut\s+)*([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*(?::=|=)(?!=)\s*(.+)")
+
+    def _clear_scope_vars(level_set: set):
+        for v in level_set:
+            active_taints.pop(v, None)
+        # Sanitization inside a nested conditional branch must not suppress unguarded post-branch sinks:
+        # revert branch-local sanitized flags unless guaranteed dominating.
+        for tv, (sline, stext, san_flag, san_depth) in list(active_taints.items()):
+            if san_flag and san_depth >= scope_depth:
+                active_taints[tv] = (sline, stext, False, san_depth)
 
     for line_idx, line in enumerate(lines, 1):
-        # 1. Check for Sources
-        for s_re in source_regexes:
-            if s_re.search(line):
-                # Try to extract the variable being assigned to: var = ... or char var[...]
-                assign_match = re.search(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|:=)", line)
-                if assign_match:
-                    var = assign_match.group(1)
-                    active_taints[var] = (line_idx, line)
-                else:
-                    active_taints["<direct_input>"] = (line_idx, line)
+        stripped = line.strip()
+        if stripped.startswith("//") or stripped.startswith("#"):
+            continue
+        opens = line.count("{")
+        closes = line.count("}")
+        if opens > closes:
+            for _ in range(opens - closes):
+                scope_depth += 1
+                scope_vars.append(set())
 
-        # 2. Check for intermediate variable propagation (e.g. y = x)
-        for var in list(active_taints.keys()):
-            prop_match = re.search(r"([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:=|:=).*\b" + re.escape(var) + r"\b", line)
-            if prop_match:
-                new_var = prop_match.group(1)
-                active_taints[new_var] = (line_idx, line)
+        # Check block-level overwrite / field-alias / sanitization tracking
+        am = assign_stmt_re.match(line)
+        lhs_var = am.group(1).strip() if am else ""
+        rhs_expr = am.group(2).strip() if am else ""
 
-        # 3. Check for Sinks
+        src_hit = any(s_re.search(line) for s_re in source_regexes)
+        line_sanitized = any(san_re.search(line) for san_re in sanitizer_regexes)
+
+        if src_hit:
+            tname = lhs_var or "<direct_input>"
+            active_taints[tname] = (line_idx, line, line_sanitized, scope_depth)
+            if tname != "<direct_input>":
+                scope_vars[-1].add(tname)
+        elif lhs_var:
+            propagated_from = None
+            for tv, tmeta in active_taints.items():
+                if tv == "<direct_input>" or tv == lhs_var:
+                    continue
+                if re.search(r"\b" + re.escape(tv) + r"(?:\.[A-Za-z0-9_]+)?\b", rhs_expr):
+                    propagated_from = (tv, tmeta)
+                    break
+            if propagated_from is not None:
+                _, (sline, stext, prior_san, prior_depth) = propagated_from
+                is_san = prior_san or line_sanitized
+                active_taints[lhs_var] = (sline, stext, is_san, scope_depth if line_sanitized else prior_depth)
+                scope_vars[-1].add(lhs_var)
+            else:
+                active_taints.pop(lhs_var, None)
+
+        # Upstream path-sensitive sanitizer call without assignment marks matching var at current scope depth
+        if not src_hit and line_sanitized:
+            for tv, (sline, stext, _, _) in list(active_taints.items()):
+                if tv != "<direct_input>" and re.search(r"\b" + re.escape(tv) + r"\b", line):
+                    active_taints[tv] = (sline, stext, True, scope_depth)
+
+        # Check for Sinks
         for sink_class, sink_patterns in cfg["sinks"].items():
             for sink_pat in sink_patterns:
-                sink_re = re.compile(sink_pat)
-                if sink_re.search(line):
-                    # Check if any tainted variable flows into this sink call
-                    for var, (src_line, src_text) in active_taints.items():
-                        if var == "<direct_input>" or re.search(r"\b" + re.escape(var) + r"\b", line):
-                            # Check if line contains a sanitizer
-                            sanitized = any(san_re.search(line) for san_re in sanitizer_regexes)
+                if re.search(sink_pat, line):
+                    for var, (src_line, src_text, is_san, _) in active_taints.items():
+                        if var == "<direct_input>" or re.search(r"\b" + re.escape(var) + r"(?:\.[A-Za-z0-9_]+)?\b", line):
+                            sanitized = is_san or line_sanitized
                             paths.append(TaintPath(
                                 file_path=os.path.abspath(file_path),
                                 source_line=src_line,
@@ -147,6 +209,12 @@ def analyze_file(file_path, lang):
                                 var_name=var,
                                 sanitized=sanitized
                             ))
+
+        if closes > opens:
+            for _ in range(closes - opens):
+                if len(scope_vars) > 1:
+                    _clear_scope_vars(scope_vars.pop())
+                    scope_depth = max(0, scope_depth - 1)
 
     return paths
 
@@ -160,11 +228,18 @@ def detect_language(ext):
         return "javascript"
     elif ext in [".go"]:
         return "go"
+    elif ext in [".rs"]:
+        return "rust"
+    elif ext in [".java", ".kt"]:
+        return "java"
+    elif ext in [".php"]:
+        return "php"
     return None
 
 def scan_directory(target_dir):
     results = []
-    for root, _, files in os.walk(target_dir):
+    for root, dirnames, files in os.walk(target_dir):
+        dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "vendor", "dist", "target", "__pycache__") and not d.startswith(".artex_")]
         for f in files:
             ext = os.path.splitext(f)[1]
             lang = detect_language(ext)
@@ -174,6 +249,44 @@ def scan_directory(target_dir):
                 for p in file_paths:
                     results.append(p.to_dict())
     return results
+
+def _cpg_ast_scan(target_path: str, is_dir: bool = False) -> list[dict]:
+    """Run Tree-sitter SemanticASTParser + CPG Graph + Interprocedural Taint first, returning normalized paths."""
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        import tree_sitter_engine
+        import cpg_graph_builder
+        import interprocedural_taint
+    except Exception:
+        return []
+    try:
+        scan_dir = target_path if is_dir else os.path.dirname(os.path.abspath(target_path))
+        ast_data = tree_sitter_engine.parse_project_ast(scan_dir)
+        G = cpg_graph_builder.build_project_cpg(ast_data)
+        raw_paths = interprocedural_taint.trace_interprocedural_paths(G)
+    except Exception:
+        return []
+    target_abs = os.path.abspath(target_path)
+    out = []
+    for rp in raw_paths:
+        sfile = os.path.abspath(str(rp.get("sink_file") or rp.get("source_file") or target_abs))
+        if not is_dir and sfile != target_abs:
+            continue
+        out.append({
+            "file": sfile,
+            "source_line": rp.get("source_line", 0),
+            "source": f"{rp.get('source_func', 'source')}() [AST/CPG]",
+            "sink_line": rp.get("sink_line", 0),
+            "sink": rp.get("raw_call", rp.get("sink_func", "sink")),
+            "sink_class": rp.get("vuln_class", "CODE_EXECUTION"),
+            "tainted_var": rp.get("param", "<interprocedural>"),
+            "is_sanitized": False,
+            "analysis_backend": "tree_sitter_cpg",
+        })
+    return out
+
 
 def main():
     parser = argparse.ArgumentParser(description="Code Property Graph & Semantic Taint Analyzer")
@@ -188,12 +301,23 @@ def main():
         if not lang:
             print(json.dumps({"error": f"Unsupported language for file: {args.file}"}))
             sys.exit(1)
-        taint_paths = [p.to_dict() for p in analyze_file(args.file, lang)]
+        cpg_paths = _cpg_ast_scan(args.file, is_dir=False)
+        local_paths = [p.to_dict() for p in analyze_file(args.file, lang)]
     else:
-        taint_paths = scan_directory(args.dir)
+        cpg_paths = _cpg_ast_scan(args.dir, is_dir=True)
+        local_paths = scan_directory(args.dir)
+
+    seen_keys = {(p["file"], p["sink_line"], p["sink_class"]) for p in local_paths}
+    taint_paths = list(local_paths)
+    for cp in cpg_paths:
+        ckey = (cp["file"], cp["sink_line"], cp["sink_class"])
+        if ckey not in seen_keys:
+            seen_keys.add(ckey)
+            taint_paths.append(cp)
 
     output = {
         "status": "success",
+        "analysis_engine": "tree_sitter_cpg+defuse",
         "total_paths": len(taint_paths),
         "unmitigated_paths": [p for p in taint_paths if not p["is_sanitized"]],
         "sanitized_paths": [p for p in taint_paths if p["is_sanitized"]]

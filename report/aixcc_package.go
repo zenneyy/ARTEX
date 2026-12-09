@@ -25,6 +25,7 @@ type AIxCCPackageRequest struct {
 	Receipt         *sandbox.VerificationReceipt   `json:"receipt,omitempty"`
 	Benchmark       *remediation.BenchmarkReceipt   `json:"benchmark,omitempty"`
 	Differential    *remediation.DifferentialReport `json:"differential,omitempty"`
+	ExploitChain    []string                        `json:"exploit_chain,omitempty"`
 	OutDir          string                          `json:"out_dir,omitempty"`
 }
 
@@ -39,6 +40,8 @@ type AIxCCPackageManifest struct {
 	ReceiptID            string            `json:"receipt_id,omitempty"`
 	DeterministicPoVRate float64           `json:"deterministic_pov_rate"`
 	DifferentialClean    bool              `json:"differential_clean"`
+	DualCriteriaVerified bool              `json:"dual_criteria_verified"`
+	ExploitChain         []string          `json:"exploit_chain,omitempty"`
 	CPUOverheadPct       float64           `json:"cpu_overhead_pct"`
 	MemoryOverheadPct    float64           `json:"memory_overhead_pct"`
 	Files                []string          `json:"files"`
@@ -58,7 +61,7 @@ type AIxCCPackageResult struct {
 func GenerateAIxCCPackage(req AIxCCPackageRequest) (*AIxCCPackageResult, error) {
 	outDir := req.OutDir
 	if outDir == "" {
-		outDir = "./artifacts/submissions"
+		outDir = filepath.Join(os.TempDir(), "artex_work", "artifacts", "submissions")
 	}
 
 	taskTag := req.TaskID
@@ -165,6 +168,16 @@ func GenerateAIxCCPackage(req AIxCCPackageRequest) (*AIxCCPackageResult, error) 
 			_ = os.WriteFile(diffPath, data, 0o644)
 			manifest.Checksums["differential_report.json"] = hashFile(diffPath)
 			filesCreated = append(filesCreated, "differential_report.json")
+		}
+	}
+	manifest.DualCriteriaVerified = req.Receipt != nil && req.Receipt.Verified && req.Benchmark != nil && req.Benchmark.Passed && manifest.DifferentialClean
+	if len(req.ExploitChain) > 0 {
+		manifest.ExploitChain = append([]string(nil), req.ExploitChain...)
+		chainPath := filepath.Join(pkgDir, "exploit_chain.json")
+		if data, cerr := json.MarshalIndent(map[string]any{"exploit_chain": req.ExploitChain}, "", "  "); cerr == nil {
+			_ = os.WriteFile(chainPath, data, 0o644)
+			manifest.Checksums["exploit_chain.json"] = hashFile(chainPath)
+			filesCreated = append(filesCreated, "exploit_chain.json")
 		}
 	}
 

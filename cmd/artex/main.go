@@ -22,9 +22,14 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/hosttools"
+	"github.com/Autumn-27/artex/resource"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/selfupdate"
 	"github.com/Autumn-27/artex/server"
+	"github.com/Autumn-27/artex/tlsmgr"
+	"github.com/Autumn-27/artex/traffic"
+	"golang.org/x/net/http2"
 )
 
 // version is the build version, injected at release time via
@@ -96,6 +101,7 @@ func run() int {
 		proxy              = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
 		tlsCert            = flag.String("tls-cert", os.Getenv("ARTEX_TLS_CERT"), "path to TLS certificate PEM (enables native HTTPS)")
 		tlsKey             = flag.String("tls-key", os.Getenv("ARTEX_TLS_KEY"), "path to TLS private key PEM (enables native HTTPS)")
+		tlsMode            = flag.String("tls", "auto", "certificate mode override for this run: auto|off|selfsigned|import|acme (auto = persisted settings)")
 		proxyAllowNonLocal = flag.Bool("proxy-allow-nonlocal", os.Getenv("ARTEX_PROXY_ALLOW_NONLOCAL") == "1", "allow -proxy to bind non-loopback interfaces")
 	)
 	flag.Parse()
@@ -117,6 +123,12 @@ func run() int {
 	// capture backend logs into the in-memory sink (still to stderr) so the /logs
 	// page can show a live log stream. Do this first, to catch startup logs too.
 	server.StartLogCapture()
+
+	resource.Init(*dataDir)
+	capSnap, _, _ := resource.Snapshot()
+	log.Printf("[resource] 容量: CPU=%.2f 核 内存=%dMB 可用=%dMB 磁盘剩余=%dMB 负载=%.2f cgroup_v2=%v 容器=%v",
+		capSnap.CPUCores, capSnap.MemTotal>>20, capSnap.MemAvailable>>20, capSnap.DiskFree>>20, capSnap.Load1, capSnap.CgroupV2, capSnap.InContainer)
+	traffic.SetupProxyLog(*dataDir)
 
 	// Self-update bootstrap: swap in a staged binary, or count a post-swap boot
 	// attempt and roll back if the new build keeps dying. Must run before we open
@@ -150,6 +162,7 @@ func run() int {
 	runner := sandbox.InitRunnerFromEnv()
 	if runner.IsRemote() {
 		log.Printf("[sandbox] execution broker wired to isolated remote runner")
+		wireRemoteHostToolsProbe(runner)
 	}
 
 	mgr, err := server.NewManager(*dataDir, *proxy)
@@ -171,42 +184,104 @@ func run() int {
 	secretDir := config.SecretDir()
 	log.Printf("[config] skill 目录: %s, secret 目录: %s", skillDir, secretDir)
 	srv := server.New(ctx, mgr, skillDir, *dataDir, secretDir)
-	httpPort := extractListenPort(*addr, 8787)
+	defer srv.Close()
+	if m := strings.ToLower(strings.TrimSpace(*tlsMode)); m != "" && m != "auto" {
+		if err := srv.OverrideTLSMode(m); err != nil {
+			log.Fatalf("tls override %q: %v", m, err)
+		}
+	}
+	listenAddr := srv.TLSEffectiveAddr(*addr)
+	if !tlsEnabled {
+		srv.EnsureTLS(ctx)
+	}
+	httpPort := extractListenPort(listenAddr, 8787)
 	controlPorts := []int{httpPort, 5432}
 	if proxyPort := extractListenPort(*proxy, 8788); proxyPort > 0 && proxyPort != httpPort {
 		controlPorts = append(controlPorts, proxyPort)
 	}
-	srv.SetNetworkPosture(*addr, tlsEnabled, controlPorts...)
+	tm := srv.TLSManager()
+	tlsModeValue := tlsmgr.ModeOff
+	if tm != nil {
+		tlsModeValue = tm.Settings().Mode
+	}
+	useManagedTLS := !tlsEnabled && tm != nil && tlsModeValue != tlsmgr.ModeOff
+	srv.SetNetworkPosture(listenAddr, tlsEnabled || useManagedTLS, controlPorts...)
 	// Scrub DB DSN, LLM keys, setup tokens, and runner credentials from os.Environ() now that
 	// all runtime state is loaded into memory — no child process or PTY can inherit them.
 	config.ScrubProcessSecrets()
 	httpSrv := &http.Server{
-		Addr:              *addr,
+		Addr:              listenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
 	}
+	startedTLS := false
 	if tlsEnabled {
 		httpSrv.TLSConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 		}
-	}
-
-	go func() {
-		scheme := "http"
-		if tlsEnabled {
-			scheme = "https"
-		}
-		log.Printf("ARTEX %s backend listening on %s://%s (data=%s, workers=%d, tls=%v)", version, scheme, *addr, *dataDir, mgr.Workers(), tlsEnabled)
-		var serveErr error
-		if tlsEnabled {
-			serveErr = httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey)
+		go func() {
+			log.Printf("ARTEX %s backend listening on https://%s (data=%s, workers=%d, tls=flag)", version, *addr, *dataDir, mgr.Workers())
+			if serveErr := httpSrv.ListenAndServeTLS(*tlsCert, *tlsKey); serveErr != nil && serveErr != http.ErrServerClosed {
+				log.Fatalf("serve: %v", serveErr)
+			}
+		}()
+		startedTLS = true
+	} else if useManagedTLS {
+		if _, cerr := tm.GetCertificate(nil); cerr != nil {
+			log.Printf("[tls] 证书不可用，回落明文 HTTP：%v", cerr)
 		} else {
-			serveErr = httpSrv.ListenAndServe()
+			httpSrv.Handler = tlsmgr.RedirectHandler(srv.Handler(), listenAddr, tlsRedirectHosts(tm)...)
+			httpSrv.TLSConfig = &tls.Config{
+				GetCertificate: tm.GetCertificate,
+				MinVersion:     tls.VersionTLS12,
+				NextProtos:     []string{"h2", "http/1.1"},
+			}
+			ln, actualAddr, lerr := listenTCP(listenAddr, *addr)
+			if lerr != nil {
+				log.Fatalf("listen %s: %v", listenAddr, lerr)
+			}
+			if actualAddr != listenAddr {
+				log.Printf("[tls] 监听 %s 失败，回退到启动参数 %s", listenAddr, actualAddr)
+				listenAddr = actualAddr
+				httpSrv.Handler = tlsmgr.RedirectHandler(srv.Handler(), listenAddr, tlsRedirectHosts(tm)...)
+			}
+			sniff := &tlsmgr.SniffListener{Listener: ln, TLSConfig: httpSrv.TLSConfig}
+			if err := http2.ConfigureServer(httpSrv, &http2.Server{}); err != nil {
+				log.Printf("[tls] HTTP/2 配置失败（继续用 HTTP/1.1）：%v", err)
+			}
+			srv.SetTLSRuntime(listenAddr)
+			tm.StartRenewLoop(ctx, func() (tlsmgr.Settings, bool) {
+				return srv.TLSSettings(), true
+			})
+			log.Printf("ARTEX %s backend listening on https://%s (HTTPS+HTTP 同端口, data=%s, workers=%d)", version, listenAddr, *dataDir, mgr.Workers())
+			go func() {
+				if serveErr := httpSrv.Serve(sniff); serveErr != nil && serveErr != http.ErrServerClosed {
+					log.Fatalf("serve: %v", serveErr)
+				}
+			}()
+			startedTLS = true
 		}
-		if serveErr != nil && serveErr != http.ErrServerClosed {
-			log.Fatalf("serve: %v", serveErr)
+	}
+	if !startedTLS {
+		ln, actualAddr, lerr := listenTCP(listenAddr, *addr)
+		if lerr != nil {
+			log.Fatalf("listen %s: %v", listenAddr, lerr)
 		}
-	}()
+		if actualAddr != listenAddr {
+			listenAddr = actualAddr
+		}
+		srv.SetPlainRuntime(listenAddr)
+		log.Printf("ARTEX %s backend listening on http://%s (data=%s, workers=%d, tls=false)", version, listenAddr, *dataDir, mgr.Workers())
+		go func() {
+			if serveErr := httpSrv.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {
+				log.Fatalf("serve: %v", serveErr)
+			}
+		}()
+	}
 
 	// Two ways out: a signal (normal stop → exit 0, the start script stops looping)
 	// or a staged update / rollback (→ exit 75, the script relaunches us and the
@@ -220,10 +295,37 @@ func run() int {
 	}
 
 	log.Println("shutting down...")
+	srv.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
 	return code
+}
+
+func tlsRedirectHosts(tm *tlsmgr.Manager) []string {
+	if tm == nil {
+		return nil
+	}
+	s := tm.Settings()
+	out := append([]string(nil), s.ACME.Identifiers...)
+	out = append(out, s.SelfSignedSANs...)
+	if info := tm.CertInfo(); info != nil {
+		out = append(out, info.SANs...)
+	}
+	return out
+}
+
+func listenTCP(primary, fallback string) (net.Listener, string, error) {
+	ln, err := net.Listen("tcp", primary)
+	if err == nil {
+		return ln, primary, nil
+	}
+	if fallback != "" && fallback != primary {
+		if ln2, err2 := net.Listen("tcp", fallback); err2 == nil {
+			return ln2, fallback, nil
+		}
+	}
+	return nil, primary, err
 }
 
 // shutdownContext deliberately does not derive from signalCtx. If it did, the
@@ -239,4 +341,48 @@ func shutdownContext(signalCtx context.Context) (context.Context, context.Cancel
 		}
 	}()
 	return ctx, shutdown
+}
+
+// wireRemoteHostToolsProbe routes hosttools.Inventory()/Summary() checks
+// through the remote execution sidecar instead of the control-plane container.
+func wireRemoteHostToolsProbe(runner sandbox.Runner) {
+	hosttools.SetRemoteWhichFunc(func(bin string) bool {
+		bin = strings.TrimSpace(bin)
+		if bin == "" {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		res, err := runner.Exec(ctx, sandbox.ExecRequest{
+			Program: "which",
+			Args:    []string{bin},
+			Timeout: 3 * time.Second,
+		})
+		return err == nil && res.ExitCode == 0 && strings.TrimSpace(res.Output) != ""
+	})
+	hosttools.SetRemoteDetectFunc(func(detect string) bool {
+		kind, target, ok := strings.Cut(detect, ":")
+		if !ok || target == "" {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		var req sandbox.ExecRequest
+		req.Timeout = 4 * time.Second
+		switch kind {
+		case "path":
+			req.Program = "test"
+			req.Args = []string{"-e", target}
+		case "dir":
+			req.Program = "test"
+			req.Args = []string{"-d", target}
+		case "python":
+			req.Program = "python3"
+			req.Args = []string{"-c", "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec(" + strconv.Quote(target) + ") else 1)"}
+		default:
+			return false
+		}
+		res, err := runner.Exec(ctx, req)
+		return err == nil && res.ExitCode == 0
+	})
 }

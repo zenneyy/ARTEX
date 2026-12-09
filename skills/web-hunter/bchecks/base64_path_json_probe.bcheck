@@ -1,0 +1,23 @@
+metadata:
+    language: v2-beta
+    name: "Base64 Path JSON Evaluative Context Probe"
+    description: "Detects Base64-encoded JSON blobs inside URL path segments and tests modified JSON claim reflection or authorization differential"
+    author: "ARTEX"
+    tags: "idor,b64,json,api"
+
+define:
+    b64_probe = "eyJhcnRleF9wcm9iZSI6ImJhc2U2NF9wYXRoX3Rlc3QiLCJyb2xlIjoiZ3Vlc3QifQ=="
+
+given request then
+    if {request.url.path} matches "/eyJ[A-Za-z0-9_-]{8,}" then
+        send request called probe:
+            replacing path: {regex_replace({request.url.path}, "/eyJ[A-Za-z0-9_-]+", `/{b64_probe}`)}
+
+        if {probe.response.status_code} is 200 and {probe.response.body} matches "base64_path_test|guest" then
+            report issue and continue:
+                severity: medium
+                confidence: firm
+                detail: "Base64-encoded JSON path segment is parsed server-side and influences response state. Perform deep manual claim tampering via web_burp_decode_encode + web_burp_send_repeater."
+                remediation: "Bind server-side object/context claims to authenticated session state rather than client-controlled Base64 URL path JSON blobs, and enforce HMAC signatures + strict authorization checks."
+        end if
+    end if

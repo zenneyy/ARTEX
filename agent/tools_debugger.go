@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
-	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -75,8 +75,7 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 				}
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), cmdArgs...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, "", cmdArgs, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("headless debugger failed: %v", err),
@@ -107,9 +106,9 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 			pg := t.PrimitiveGraph()
 			var registered Primitive
 			if pg != nil && res.Triage.Crashed {
-				pClass := PrimitiveClass(res.Triage.PrimitiveClass)
-				if pClass == "" || pClass == "NONE" {
-					pClass = ClassMemoryCorruption
+				pClass := ClassMemoryCorruption
+				if uc := strings.ToUpper(strings.TrimSpace(res.Triage.PrimitiveClass)); uc != "" && uc != "NONE" {
+					pClass = normalizePrimitiveClass(uc)
 				}
 
 				var yields []Capability
@@ -127,7 +126,7 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 					})
 				}
 
-				registered = pg.Register(Primitive{
+				registered = t.persistPrimitive(in.AssetID, Primitive{
 					Class:      pClass,
 					Name:       fmt.Sprintf("Debugger Signal %s at %s (%s)", res.Triage.Signal, res.Triage.FaultPC, filepath.Base(in.Binary)),
 					Confidence: "verified",
@@ -141,7 +140,7 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 						"instructions":    res.Triage.Instructions,
 						"controllability": res.Triage.Controllability,
 					},
-				})
+				}, true)
 			}
 
 			return jsonResult(map[string]any{

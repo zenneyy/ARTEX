@@ -9,10 +9,22 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/guard"
 )
 
 func TestAgent_BountyScopeTools(t *testing.T) {
 	ts := &ToolSet{}
+	t.Cleanup(func() {
+		if gov := getOrInitTaskBountyGovernor(ts.taskID); gov != nil {
+			_ = gov.SetPolicy(guard.BountyScopePolicy{
+				ProgramName:        "DefaultProgram",
+				InScopeDomains:     []string{"*"},
+				DisallowPrivateIPs: false,
+				EnforceRateLimit:   false,
+			})
+		}
+	})
 
 	setTool := ts.bountySetScopePolicy()
 	valTool := ts.bountyValidateTarget()
@@ -154,6 +166,15 @@ func TestAgent_WebCrawlStateGraph(t *testing.T) {
 	defer server.Close()
 
 	ts := &ToolSet{}
+	ts.SetTaskID(99140)
+	if _, serr := SetTaskBountyPolicy(99140, guard.BountyScopePolicy{
+		ProgramName:     "state-graph-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); serr != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", serr)
+	}
+	t.Cleanup(func() { CleanupTaskBountyGovernor(99140) })
 	ts.PrimitiveGraph()
 	tool := ts.webCrawlStateGraph()
 
@@ -208,6 +229,15 @@ func TestAgent_WebPivotCloudSSRF(t *testing.T) {
 	defer server.Close()
 
 	ts := &ToolSet{}
+	ts.SetTaskID(99195)
+	if _, serr := SetTaskBountyPolicy(99195, guard.BountyScopePolicy{
+		ProgramName:     "cloud-ssrf-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); serr != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", serr)
+	}
+	t.Cleanup(func() { CleanupTaskBountyGovernor(99195) })
 	ts.PrimitiveGraph()
 	tool := ts.webPivotCloudSSRF()
 

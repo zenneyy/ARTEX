@@ -1,0 +1,65 @@
+# Domain suffixes always allowed for the POJUN container (a suffix covers all subdomains).
+# Resolved IPs are added to the allowlist automatically.
+# 任务范围联动：lists/scope-domains.txt 由 scripts/egress_guard_sync.sh 从 PostgreSQL
+# task_scope 表自动生成；本文件只放「常用工具站 + Pojun 平台自身依赖」，逐条注释用途。
+# 重载：scripts/egress_guard_sync.sh（SIGUSR1 热重载）或 docker compose restart egress-guard
+
+# --- LLM providers（按实际使用的供应商增删） ---
+api.deepseek.com         # DeepSeek 官方 API
+api.anthropic.com        # Anthropic Claude API
+api.openai.com           # OpenAI API
+
+# --- Pojun 更新链路（selfupdate：版本检查 + 整包下载 + hostd 跟随升级） ---
+github.com               # GitHub 主页/release 跳转、nuclei-templates 的 git clone 源
+api.github.com           # release 元数据（pojun / nuclei / mihomo 版本查询都走它）
+objects.githubusercontent.com   # GitHub release 资产实际下载的 CDN
+raw.githubusercontent.com       # raw 文件下载（安装器、模板等）
+codeload.github.com            # git clone 的 codeload 端点
+gist.githubusercontent.com      # GitHub gist raw（注意：gist 也是潜在外传通道，见 README 已知缺口）
+# 更新镜像加速（selfupdate 默认候选 + mihomo 安装源默认镜像；见 selfupdate/mirror.go 与
+# mihomo/install_sources.go 的 DefaultMirrors）：
+gh-proxy.com
+ghfast.top
+ghproxy.net
+ghproxy.homeboyc.cn
+
+# --- 漏洞情报（vulnintel：NVD/CISA KEV/EPSS/OSV/GHSA 同步） ---
+services.nvd.nist.gov   # NVD 漏洞 API（vulnintel/nvd.go 默认源）
+www.cisa.gov            # CISA KEV 清单
+epss.empiricalsecurity.com   # EPSS 分数 CSV（vulnintel/epss.go）
+api.osv.dev             # OSV.dev 漏洞数据
+
+# --- 通知渠道（notify：钉钉/企微/飞书/Lark/Telegram/通用 webhook 默认域名） ---
+oapi.dingtalk.com       # 钉钉机器人 webhook
+qyapi.weixin.qq.com     # 企业微信机器人 webhook
+open.feishu.cn          # 飞书机器人 webhook
+open.larksuite.com      # Lark（飞书国际版）机器人 webhook
+api.telegram.org        # Telegram Bot API
+# 通用 webhook / 自建渠道域名请自行追加（按 DestinationKeys 配置的 URL 域名）
+
+# --- Passive recon sources seen in past runs ---
+crt.sh                   # 证书透明日志查询
+rapiddns.io              # 子域被动收集
+api.certspotter.com      # Cert Spotter API
+api.hackertarget.com     # hackertarget 被动情报
+api.threatminer.org      # ThreatMiner API
+web.archive.org          # Wayback Machine
+archive.org              # archive.org 主站
+otx.alienvault.com       # AlienVault OTX
+urlscan.io               # urlscan.io 被动情报
+
+# --- Package registries（工具安装：pip/npm/go；installs 受审批规则门控） ---
+pypi.org                 # pip 索引（mcp-servers/工具依赖安装）
+files.pythonhosted.org   # pip 包文件 CDN
+registry.npmjs.org       # npm 索引（npx/playwright 类依赖）
+proxy.golang.org         # Go module 代理
+deb.debian.org           # Debian apt 源（容器内工具补齐）
+
+# --- Nuclei / Interactsh out-of-band testing (OAST)。不用 OAST 检查请删除：
+#     这些服务器接受任意数据，同时也是潜在外传通道。 ---
+oast.pro
+oast.live
+oast.site
+oast.online
+oast.fun
+oast.me

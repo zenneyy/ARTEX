@@ -3,8 +3,11 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/guard"
 )
@@ -222,5 +225,19 @@ func TestOffensiveTools_HostTools(t *testing.T) {
 	content := res.Flatten()
 	if !strings.Contains(content, "available_count") || !strings.Contains(content, "summary") {
 		t.Errorf("Expected hostTools to return available_count and summary, got: %s", content)
+	}
+}
+
+func TestOffensiveTools_ReadBoundedSSE(t *testing.T) {
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}},
+		Body:   io.NopCloser(strings.NewReader("event: put\ndata: {\"ok\":true}\n\n")),
+	}
+	captured, isSSE, err := readBoundedHTTPBody(resp, 65536, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("readBoundedHTTPBody failed: %v", err)
+	}
+	if !isSSE || !strings.Contains(string(captured), `"ok":true`) {
+		t.Fatalf("unexpected SSE capture: isSSE=%v body=%q", isSSE, string(captured))
 	}
 }

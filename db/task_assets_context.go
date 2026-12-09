@@ -28,7 +28,7 @@ target AS (
   FROM assets a
   JOIN task_scope ts ON (
        (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
+    OR (ts.kind='root_domain' AND (a.root_domain = ts.domain OR a.domain = ts.domain OR a.domain LIKE '%.' || ts.domain))
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
     OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
     OR (ts.kind='icp' AND (
@@ -77,7 +77,7 @@ target AS (
   FROM assets a
   JOIN task_scope ts ON (
        (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
+    OR (ts.kind='root_domain' AND (a.root_domain = ts.domain OR a.domain = ts.domain OR a.domain LIKE '%.' || ts.domain))
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
     OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
     OR (ts.kind='icp' AND (
@@ -177,7 +177,10 @@ SELECT count(*) FROM target WHERE target.id NOT IN (SELECT asset_id FROM tested)
 	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
 SELECT target.id, target.type, target.label FROM target
 WHERE target.id NOT IN (SELECT asset_id FROM tested)`+typeFilter+`
-ORDER BY target.id LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs...)
+ORDER BY
+  CASE WHEN lower(split_part(target.label, '?', 1)) ~ '\.(js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|otf|map)$' THEN 1 ELSE 0 END ASC,
+  regexp_replace(lower(split_part(target.label, '?', 1)), '/[^/]*$', '') ASC,
+  target.id ASC LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs...)
 	if err != nil {
 		return nil, total, err
 	}

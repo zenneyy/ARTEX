@@ -62,9 +62,45 @@ func WrapCommandWithBwrap(workDir string, prog string, args []string) (string, [
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
-		"--bind", "/tmp", "/tmp",
-		"--bind", absWork, absWork,
+		"--tmpfs", "/tmp",
 	}
+
+	// Selectively bind-mount only explicit temp subdirectories/files referenced in args or workDir
+	// so per-task/test temp scratch (e.g. /tmp/Test..., /tmp/asan_trace_*) stays accessible while
+	// unrelated host /tmp entries remain isolated inside tmpfs.
+	tmpRoot := filepath.Clean(os.TempDir())
+	boundTmp := map[string]bool{}
+	bindTmpTarget := func(candidate string) {
+		c := strings.TrimSpace(candidate)
+		if c == "" {
+			return
+		}
+		if _, after, ok := strings.Cut(c, "="); ok && strings.HasPrefix(after, tmpRoot) {
+			c = after
+		}
+		if !strings.HasPrefix(c, tmpRoot+string(os.PathSeparator)) && c != tmpRoot {
+			return
+		}
+		clean := filepath.Clean(c)
+		rel, rerr := filepath.Rel(tmpRoot, clean)
+		if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			return
+		}
+		firstSeg := strings.SplitN(rel, string(os.PathSeparator), 2)[0]
+		mountTarget := filepath.Join(tmpRoot, firstSeg)
+		if boundTmp[mountTarget] {
+			return
+		}
+		if _, stErr := os.Lstat(mountTarget); stErr == nil {
+			boundTmp[mountTarget] = true
+			bArgs = append(bArgs, "--bind-try", mountTarget, mountTarget)
+		}
+	}
+	bindTmpTarget(absWork)
+	for _, a := range args {
+		bindTmpTarget(a)
+	}
+	bArgs = append(bArgs, "--bind", absWork, absWork)
 
 	// Mask secret directory inside sandbox if it exists on the host filesystem.
 	secDir := strings.TrimSpace(os.Getenv("ARTEX_SECRET_DIR"))

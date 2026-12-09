@@ -481,7 +481,7 @@ export function TaskTemplateControls({
             disabled={loading || templates.length === 0}
             showClear
           />
-          <ComboboxContent portalContainer={portalContainer}>
+          <ComboboxContent portalContainer={portalContainer} className="max-h-[min(20rem,var(--available-height,80vh))]">
             <ComboboxEmpty>没有匹配的模板</ComboboxEmpty>
             <ComboboxList>
               {(template) => (

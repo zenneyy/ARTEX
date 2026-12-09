@@ -41,22 +41,30 @@ export default function LoginPage() {
   }, [termsOpen]);
 
   useEffect(() => {
-    // 已登录直接进主界面（静态导出下无 middleware 代劳这层跳转）。
-    const token = auth.getToken();
-    if (token) {
-      // localStorage 可能仍有凭据但 cookie 已丢失。先同步，再发起全新请求，
-      // 避免服务端守卫或路由缓存把跳转送回仍处于 checking 状态的登录页。
-      auth.setToken(token);
-      window.location.replace("/function/tasks");
-      return;
+    let cancelled = false;
+    async function bootstrap() {
+      const sessionUser = await auth.checkSession();
+      if (cancelled) return;
+      if (sessionUser) {
+        window.location.replace("/function/tasks");
+        return;
+      }
+      try {
+        const { initialized } = await api.authStatus();
+        if (!cancelled && !initialized) {
+          router.replace("/setup");
+          return;
+        }
+      } catch {
+        if (!cancelled) setError("无法连接到后端服务");
+      } finally {
+        if (!cancelled) setChecking(false);
+      }
     }
-    api
-      .authStatus()
-      .then(({ initialized }) => {
-        if (!initialized) router.replace("/setup");
-      })
-      .catch(() => setError("无法连接到后端服务"))
-      .finally(() => setChecking(false));
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {
@@ -68,8 +76,8 @@ export default function LoginPage() {
     setLoading(true);
     setError("");
     try {
-      const { token } = await api.login("ARTEX", password);
-      auth.setToken(token);
+      await api.login("ARTEX", password);
+      auth.markAuthenticated("ARTEX");
       window.location.replace("/function/tasks");
     } catch {
       setError("用户名或密码错误");

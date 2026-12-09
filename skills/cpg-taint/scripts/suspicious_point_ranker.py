@@ -35,11 +35,14 @@ def compute_function_risk(func: dict, is_entrypoint_reachable: bool = False) -> 
     start_line = func.get("start_line", 1)
     end_line = func.get("end_line", 1)
 
-    # Detect presence of bounds checking patterns
+    # Bounds checking heuristics: only count an actual clamping/upper-bound/null guard,
+    # NOT bare "==" / "!=" comparisons that never validate buffer lengths or integer indices.
     has_bounds_check = False
     for b in branches:
         cond = b.get("condition", "")
-        if any(op in cond for op in ["<", "<=", ">", ">=", "==", "!=", "len", "size", "MAX"]):
+        if re.search(r"(?:<|<=|>|>=)\s*(?:sizeof|strlen|len|max|limit|cap|size|bound|\d+)", cond, re.I) or (
+            re.search(r"\b(?:len|size|count|cap|bound|max)\b", cond, re.I) and any(op in cond for op in ("<", "<=", ">", ">="))
+        ):
             has_bounds_check = True
             break
 
@@ -173,12 +176,22 @@ class SuspiciousPointRanker:
         else:
             return {"error": "Must provide target_dir or target_file", "ranked_hypotheses": []}
 
-        # Identify entrypoints
-        entrypoints = {f["name"] for f in all_functions if f.get("is_entrypoint")}
+        # Transitive call-graph reachability from all entrypoints
+        call_graph = proj_res.get("call_graph", {}) if (not self.target_file and self.target_dir) else {}
+        reachable = {f["name"] for f in all_functions if f.get("is_entrypoint")}
+        frontier = list(reachable)
+        while frontier:
+            cur = frontier.pop(0)
+            for callee in call_graph.get(cur, []) or []:
+                base_c = str(callee).split(".")[-1]
+                for tgt in (callee, base_c):
+                    if tgt not in reachable:
+                        reachable.add(tgt)
+                        frontier.append(tgt)
 
         raw_hypotheses = []
         for func in all_functions:
-            hyps = compute_function_risk(func, is_entrypoint_reachable=(func["name"] in entrypoints))
+            hyps = compute_function_risk(func, is_entrypoint_reachable=(func["name"] in reachable))
             raw_hypotheses.extend(hyps)
 
         # Sort descending by risk_score

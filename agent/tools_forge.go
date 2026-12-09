@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -49,6 +48,22 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 					"type":        "integer",
 					"description": "Associated asset ID.",
 				},
+				"method": map[string]any{
+					"type":        "string",
+					"description": "HTTP method when target is http(s):// URL (default GET).",
+				},
+				"headers_json": map[string]any{
+					"type":        "string",
+					"description": "Optional JSON object of HTTP headers / Cookie header for HTTP PoVs.",
+				},
+				"tls": map[string]any{
+					"type":        "boolean",
+					"description": "Wrap raw TCP socket in TLS.",
+				},
+				"insecure_tls": map[string]any{
+					"type":        "boolean",
+					"description": "Skip TLS certificate verification on self-signed lab targets.",
+				},
 			},
 			"required": []any{"vuln_class", "target"},
 		},
@@ -59,15 +74,22 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 				Port      int    `json:"port"`
 				Payload   string `json:"payload"`
 				Check     string `json:"check"`
-				OutDir    string `json:"out_dir"`
-				AssetID   int64  `json:"asset_id"`
+				OutDir      string `json:"out_dir"`
+				AssetID     int64  `json:"asset_id"`
+				Method      string `json:"method"`
+				HeadersJSON string `json:"headers_json"`
+				TLS         bool   `json:"tls"`
+				InsecureTLS bool   `json:"insecure_tls"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
 			if in.OutDir == "" {
-				in.OutDir = "./fuzz_workspace"
+				in.OutDir = t.defaultWorkPath("fuzz_workspace")
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 			if in.Check == "" {
 				in.Check = "len(response) > 0"
@@ -83,9 +105,20 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 				"--check", in.Check,
 				"--out-dir", in.OutDir,
 			}
+			if in.Method != "" {
+				cmdArgs = append(cmdArgs, "--method", in.Method)
+			}
+			if in.HeadersJSON != "" {
+				cmdArgs = append(cmdArgs, "--headers-json", in.HeadersJSON)
+			}
+			if in.TLS {
+				cmdArgs = append(cmdArgs, "--tls")
+			}
+			if in.InsecureTLS {
+				cmdArgs = append(cmdArgs, "--insecure-tls")
+			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), cmdArgs...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, cmdArgs, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("PoV builder failed: %v", err),
@@ -103,35 +136,30 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
 
-			// Automatically register weaponized PoV into PrimitiveGraph
-			pg := t.PrimitiveGraph()
-			var registered Primitive
-			if pg != nil {
-				pClass := PrimitiveClass(in.VulnClass)
-				if pClass == "" {
-					pClass = ClassCodeExecution
-				}
-
-				registered = pg.Register(Primitive{
-					Class:      pClass,
-					Name:       fmt.Sprintf("Weaponized PoV: %s on %s", in.VulnClass, filepath.Base(in.Target)),
-					Confidence: "verified",
-					SourceNode: t.ownerNode,
-					AssetID:    in.AssetID,
-					Yields: []Capability{
-						{
-							Type:  "WEAPONIZED_POV",
-							Key:   in.VulnClass,
-							Value: res.PoVFile,
-						},
-					},
-					Context: map[string]any{
-						"pov_script": res.PoVFile,
-						"target":     in.Target,
-						"port":       in.Port,
-					},
-				})
+			// Automatically register weaponized PoV into PrimitiveGraph via t.persistPrimitive
+			pClass := ClassCodeExecution
+			if strings.TrimSpace(in.VulnClass) != "" {
+				pClass = normalizePrimitiveClass(in.VulnClass)
 			}
+			registered := t.persistPrimitive(in.AssetID, Primitive{
+				Class:      pClass,
+				Name:       fmt.Sprintf("Weaponized PoV: %s on %s", in.VulnClass, filepath.Base(in.Target)),
+				Confidence: "verified",
+				SourceNode: t.ownerNode,
+				AssetID:    in.AssetID,
+				Yields: []Capability{
+					{
+						Type:  "WEAPONIZED_POV",
+						Key:   in.VulnClass,
+						Value: res.PoVFile,
+					},
+				},
+				Context: map[string]any{
+					"pov_script": res.PoVFile,
+					"target":     in.Target,
+					"port":       in.Port,
+				},
+			}, true)
 
 			return jsonResult(map[string]any{
 				"status":               res.Status,
@@ -187,8 +215,7 @@ func (t *ToolSet) forgeFindGadgets() actool.CoreTool {
 				cmdArgs = append(cmdArgs, "--find-offset", in.FindOffset)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), cmdArgs...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, "", cmdArgs, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("ROP forge failed: %v", err),
@@ -277,12 +304,7 @@ func (t *ToolSet) forgeSolveConstraints() actool.CoreTool {
 				stdinBytes, _ = json.Marshal(payload)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), cmdArgs...)
-			if len(stdinBytes) > 0 {
-				cmd.Stdin = strings.NewReader(string(stdinBytes))
-			}
-
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, "", cmdArgs, stdinBytes)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("SMT solver failed: %v", err),
@@ -292,6 +314,70 @@ func (t *ToolSet) forgeSolveConstraints() actool.CoreTool {
 
 			var res map[string]any
 			if err := json.Unmarshal(out, &res); err != nil {
+				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+// forgeSynthesizeExploitLayout invokes skills/forge/scripts/exploit_synth.py combining
+// crash cyclic offset resolution, Capstone ROP gadget bad-character filtering, Z3 word solving,
+// and pov_builder Criterion-1 verification script synthesis.
+func (t *ToolSet) forgeSynthesizeExploitLayout() actool.CoreTool {
+	return writeTool(
+		"forge_synthesize_exploit_layout",
+		"Synthesize a deterministic Criterion-1 crash verification PoV layout combining cyclic offset, badchar-safe Capstone ROP alignment gadgets, and Z3 SMT marker word solving.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"binary_path":   map[string]any{"type": "string"},
+				"fault_pc":      map[string]any{"type": "string"},
+				"offset":        map[string]any{"type": "integer"},
+				"bad_chars_hex": map[string]any{"type": "string", "description": "Hex string of bad chars (default 000a0d)."},
+				"out_dir":       map[string]any{"type": "string"},
+			},
+			"required": []any{"binary_path"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				BinaryPath  string `json:"binary_path"`
+				FaultPC     string `json:"fault_pc"`
+				Offset      *int   `json:"offset"`
+				BadCharsHex string `json:"bad_chars_hex"`
+				OutDir      string `json:"out_dir"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			binPath := strings.TrimSpace(in.BinaryPath)
+			if !filepath.IsAbs(binPath) && t.runDir != "" {
+				binPath = filepath.Join(t.runDir, binPath)
+			}
+			scriptPath := resolveSkillScript("skills", "forge", "scripts", "exploit_synth.py")
+			cmdArgs := []string{scriptPath, "--binary", binPath}
+			if strings.TrimSpace(in.FaultPC) != "" {
+				cmdArgs = append(cmdArgs, "--fault-pc", strings.TrimSpace(in.FaultPC))
+			}
+			if in.Offset != nil {
+				cmdArgs = append(cmdArgs, "--offset", strconv.Itoa(*in.Offset))
+			}
+			if strings.TrimSpace(in.BadCharsHex) != "" {
+				cmdArgs = append(cmdArgs, "--bad-chars-hex", strings.TrimSpace(in.BadCharsHex))
+			}
+			outDir := strings.TrimSpace(in.OutDir)
+			if outDir == "" {
+				outDir = t.runDir
+			}
+			if outDir != "" {
+				cmdArgs = append(cmdArgs, "--out-dir", outDir)
+			}
+			out, err := t.runTaskPythonTool(ctx, t.runDir, cmdArgs, nil)
+			if err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("exploit_synth failed: %v", err), "output": string(out)})
+			}
+			var res map[string]any
+			if jErr := json.Unmarshal(out, &res); jErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
 			return jsonResult(res)

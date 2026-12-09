@@ -1561,9 +1561,30 @@ type ActivitySessionFilter struct {
 	NodeID  *int64
 	Main    bool // main-agent session
 	MainSeg *int // segment for the main session (nil == current, resolved by caller; 0 == original)
+	// Kinds restricts rows to the listed activity kinds. Empty keeps the historical
+	// behaviour (no kind filter), so existing session pagination is byte-identical.
+	Kinds []string
 }
 
 func (f ActivitySessionFilter) cond(argStart int) (string, []any) {
+	clause, args := f.sessionCond(argStart)
+	if len(f.Kinds) > 0 {
+		if len(f.Kinds) == 2 && isLLMRouteKinds(f.Kinds) {
+			clause += " AND kind IN ('llm_switch','llm_failover')"
+		} else {
+			args = append(args, f.Kinds)
+			clause += fmt.Sprintf(" AND kind=ANY($%d)", argStart+len(args)-1)
+		}
+	}
+	return clause, args
+}
+
+func isLLMRouteKinds(kinds []string) bool {
+	a, b := kinds[0], kinds[1]
+	return (a == "llm_switch" && b == "llm_failover") || (a == "llm_failover" && b == "llm_switch")
+}
+
+func (f ActivitySessionFilter) sessionCond(argStart int) (string, []any) {
 	switch {
 	case f.NodeID != nil:
 		return fmt.Sprintf(" AND node_id=$%d", argStart), []any{*f.NodeID}

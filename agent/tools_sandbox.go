@@ -30,6 +30,14 @@ func (t *ToolSet) sandboxVerifyPoV() actool.CoreTool {
 					"type":        "integer",
 					"description": "Target network port (0 for local binary).",
 				},
+				"verify_url": map[string]any{
+					"type":        "string",
+					"description": "Optional HTTP/HTTPS URL enabling networked PoV verification inside sandbox even when port is 0.",
+				},
+				"benign_input": map[string]any{
+					"type":        "string",
+					"description": "Optional benign baseline input to prove target handles normal traffic without crashing (anti-flakiness control).",
+				},
 				"timeout_sec": map[string]any{
 					"type":        "integer",
 					"description": "Watchdog timeout in seconds (default 15).",
@@ -63,6 +71,8 @@ func (t *ToolSet) sandboxVerifyPoV() actool.CoreTool {
 				PoVScript           string  `json:"pov_script"`
 				TargetBinary        string  `json:"target_binary"`
 				Port                int     `json:"port"`
+				VerifyURL           string  `json:"verify_url"`
+				BenignInput         string  `json:"benign_input"`
 				TimeoutSec          int     `json:"timeout_sec"`
 				ExpectedVulnClass   string  `json:"expected_vuln_class"`
 				PrimitiveID         string  `json:"primitive_id"`
@@ -82,7 +92,9 @@ func (t *ToolSet) sandboxVerifyPoV() actool.CoreTool {
 			req := sandbox.VerificationRequest{
 				TargetBinary:        in.TargetBinary,
 				PoVScript:           in.PoVScript,
+				BenignInput:         []byte(in.BenignInput),
 				Port:                in.Port,
+				VerifyURL:           in.VerifyURL,
 				TimeoutSec:          in.TimeoutSec,
 				ExpectedVulnClass:   in.ExpectedVulnClass,
 				PrimitiveID:         in.PrimitiveID,
@@ -143,6 +155,14 @@ func (t *ToolSet) sandboxVerifyDeterministicPoV() actool.CoreTool {
 					"type":        "integer",
 					"description": "Number of statistical trials (default 10).",
 				},
+				"benign_input": map[string]any{
+					"type":        "string",
+					"description": "Optional benign baseline input verified on each jittered trial (gates BENIGN_FAILED_FLAKY).",
+				},
+				"verify_url": map[string]any{
+					"type":        "string",
+					"description": "Optional HTTP/HTTPS URL enabling networked PoV execution across trials.",
+				},
 				"required_success_rate": map[string]any{
 					"type":        "number",
 					"description": "Minimum required empirical success rate (default 0.95 / 95%).",
@@ -167,6 +187,8 @@ func (t *ToolSet) sandboxVerifyDeterministicPoV() actool.CoreTool {
 				PoVScript           string  `json:"pov_script"`
 				TargetBinary        string  `json:"target_binary"`
 				Trials              int     `json:"trials"`
+				BenignInput         string  `json:"benign_input"`
+				VerifyURL           string  `json:"verify_url"`
 				RequiredSuccessRate float64 `json:"required_success_rate"`
 				TimeoutSec          int     `json:"timeout_sec"`
 				ExpectedVulnClass   string  `json:"expected_vuln_class"`
@@ -190,6 +212,8 @@ func (t *ToolSet) sandboxVerifyDeterministicPoV() actool.CoreTool {
 			req := sandbox.VerificationRequest{
 				TargetBinary:        in.TargetBinary,
 				PoVScript:           in.PoVScript,
+				BenignInput:         []byte(in.BenignInput),
+				VerifyURL:           in.VerifyURL,
 				TimeoutSec:          in.TimeoutSec,
 				ExpectedVulnClass:   in.ExpectedVulnClass,
 				PrimitiveID:         in.PrimitiveID,
@@ -215,17 +239,23 @@ func (t *ToolSet) sandboxVerifyDeterministicPoV() actool.CoreTool {
 				}
 			}
 
-			return jsonResult(map[string]any{
-				"status":              "completed",
-				"verified":            receipt.Verified,
-				"is_deterministic":    receipt.IsDeterministic,
-				"success_rate":        receipt.SuccessRate,
-				"success_count":       receipt.SuccessCount,
-				"trials":              receipt.Trials,
-				"oracle_status":       receipt.OracleStatus,
-				"receipt":             receipt,
-				"primitive_promoted":  promoted,
-			})
+			outPayload := map[string]any{
+				"status":             "completed",
+				"verified":           receipt.Verified,
+				"is_deterministic":   receipt.IsDeterministic,
+				"success_rate":       receipt.SuccessRate,
+				"success_count":      receipt.SuccessCount,
+				"trials":             receipt.Trials,
+				"oracle_status":      receipt.OracleStatus,
+				"receipt":            receipt,
+				"primitive_promoted": promoted,
+			}
+			if receipt.Verified {
+				marker := MintValidationMarker(t.taskID, "povverify")
+				outPayload["validation_marker"] = marker
+				outPayload["evidence_note"] = "在 report_finding 的 evidence 中原样保留验证标记 " + marker + " 以自动触发同类变体检索与 Playbook 沉淀"
+			}
+			return jsonResult(outPayload)
 		},
 	)
 }

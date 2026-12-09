@@ -29,7 +29,8 @@ func TestPhase4_CORSAndSecurityHeaders(t *testing.T) {
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})))
 
-	// Untrusted origin gets zero ACAO header (no wildcard *), plus strict CSP/XFO/nosniff
+	// Untrusted origin gets zero ACAO header (no wildcard *), plus strict CSP/XFO/nosniff;
+	// X-Forwarded-Proto without ARTEX_TRUST_PROXY=1 must NOT emit HSTS.
 	reqEvil := httptest.NewRequest("GET", "/api/stats", nil)
 	reqEvil.Header.Set("Origin", "https://attacker.example")
 	reqEvil.Header.Set("X-Forwarded-Proto", "https")
@@ -40,9 +41,22 @@ func TestPhase4_CORSAndSecurityHeaders(t *testing.T) {
 	}
 	if wEvil.Header().Get("X-Frame-Options") != "DENY" ||
 		wEvil.Header().Get("X-Content-Type-Options") != "nosniff" ||
-		!strings.Contains(wEvil.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") ||
-		!strings.Contains(wEvil.Header().Get("Strict-Transport-Security"), "max-age=") {
+		!strings.Contains(wEvil.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Fatalf("missing security headers: %+v", wEvil.Header())
+	}
+	if hsts := wEvil.Header().Get("Strict-Transport-Security"); hsts != "" {
+		t.Fatalf("expected spoofed X-Forwarded-Proto without ARTEX_TRUST_PROXY=1 not to trigger HSTS, got %q", hsts)
+	}
+
+	// With ARTEX_TRUST_PROXY=1, trusted TLS termination emits HSTS
+	oldHSTS := tlsHSTS.Load()
+	tlsHSTS.Store(true)
+	defer tlsHSTS.Store(oldHSTS)
+	t.Setenv("ARTEX_TRUST_PROXY", "1")
+	wTrusted := httptest.NewRecorder()
+	handler.ServeHTTP(wTrusted, reqEvil)
+	if !strings.Contains(wTrusted.Header().Get("Strict-Transport-Security"), "max-age=") {
+		t.Fatalf("expected HSTS header when ARTEX_TRUST_PROXY=1, got %+v", wTrusted.Header())
 	}
 
 	// Preflight from untrusted origin gets 403
@@ -96,7 +110,7 @@ func TestPhase4_RateLimiter_Cookies_SSETicket_And_SecurityAudit(t *testing.T) {
 	}
 
 	// 3. SSE ticket issuance & single-use validation via requireAuth
-	jwtTok, err := signJWT(key)
+	jwtTok, err := signTestJWT(s)
 	if err != nil {
 		t.Fatal(err)
 	}

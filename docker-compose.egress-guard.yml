@@ -1,0 +1,70 @@
+# =============================================================================
+# egress-guard outbound domain/IP allowlist override (Linux + Docker)
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.egress-guard.yml up -d --build
+# Preserves ARTEX split-plane networking:
+#   - control_net stays strictly internal: true (postgres <-> artex only)
+#   - egress_net uses a fixed subnet (172.31.250.0/24) monitored by egress-guard
+#   - Both artex and artex-runner route DNS to 172.31.250.1
+# =============================================================================
+
+services:
+  egress-guard:
+    build:
+      context: ./egress-guard
+    image: artex-egress-guard:local
+    container_name: artex-egress-guard
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      EGRESS_MODE: ${EGRESS_MODE:-monitor}
+      ARTEX_SUBNET: 172.31.250.0/24
+      ARTEX_GATEWAY: 172.31.250.1
+      UPSTREAM_DNS: ${UPSTREAM_DNS:-1.1.1.1,1.0.0.1}
+      EGRESS_FILTER_GATEWAY: ${EGRESS_FILTER_GATEWAY:-0}
+      IPSET_TIMEOUT: ${IPSET_TIMEOUT:-21600}
+    volumes:
+      - ./egress-guard/lists:/etc/egress-guard:ro
+      - ./egress-guard/logs:/var/log/egress
+      - type: tmpfs
+        target: /run/egress-guard
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /run/egress-guard/dnsmasq.pid && kill -0 \"$$(cat /run/egress-guard/dnsmasq.pid)\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  artex:
+    networks:
+      - control_net
+      - egress_net
+    dns:
+      - 172.31.250.1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      artex-runner:
+        condition: service_started
+      egress-guard:
+        condition: service_healthy
+
+  artex-runner:
+    networks:
+      - egress_net
+    dns:
+      - 172.31.250.1
+    depends_on:
+      egress-guard:
+        condition: service_healthy
+
+networks:
+  egress_net:
+    name: artex-guard
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+          gateway: 172.31.250.1

@@ -175,21 +175,21 @@ func (s *AssetStore) AddAgentScope(taskID int64, kind, value, reason, source str
 		}
 		ts.CompanyID = &comp.ID
 	case "root_domain":
-		d := DomainKey(stripHostPort(value))
-		root, _ := RootDomain(d)
-		if root == "" {
-			root = d
+		parsed, err := ParseScopeInput(ScopeInput{Kind: "domain", Value: value})
+		if err != nil {
+			return ts, fmt.Errorf("无效根域: %s (%v)", value, err)
 		}
+		root, _ := RootDomain(parsed.Domain)
 		if root == "" {
-			return ts, fmt.Errorf("无效根域: %s", value)
+			root = parsed.Domain
 		}
 		ts.Domain = root
 	case "subdomain":
-		d := DomainKey(stripHostPort(value))
-		if d == "" {
-			return ts, fmt.Errorf("无效子域: %s", value)
+		parsed, err := ParseScopeInput(ScopeInput{Kind: "domain", Value: value})
+		if err != nil {
+			return ts, fmt.Errorf("无效子域: %s (%v)", value, err)
 		}
-		ts.Domain = d
+		ts.Domain = parsed.Domain
 	case "ip", "cidr":
 		v := value
 		if !strings.Contains(v, "/") {
@@ -261,9 +261,10 @@ WHERE ts.task_id=$1 ORDER BY ts.id`, taskID)
 
 // CoverageAsset is one in-scope asset (used for the untested backlog sample).
 type CoverageAsset struct {
-	ID    int64  `json:"id"`
-	Type  string `json:"type"`
-	Label string `json:"label"`
+	ID     int64  `json:"id"`
+	Type   string `json:"type"`
+	Label  string `json:"label"`
+	Tested bool   `json:"tested,omitempty"`
 }
 
 // CoverageByType is per-asset-type coverage: total in scope vs tested.
@@ -307,7 +308,7 @@ target AS (
   FROM assets a
   JOIN task_scope ts ON ts.task_id = $1 AND (
        (ts.kind='company'     AND a.company_id = ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain = ts.domain)
+    OR (ts.kind='root_domain' AND (a.root_domain = ts.domain OR a.domain = ts.domain OR a.domain LIKE '%.' || ts.domain))
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
     OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
     OR (ts.kind='icp' AND (
@@ -627,7 +628,10 @@ SELECT count(*) FROM target t WHERE t.id NOT IN (SELECT asset_id FROM tested)`+t
 	rows, err := s.db.Query(`WITH `+covTargetCTE+`
 SELECT t.id, t.type, t.label FROM target t
 WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter+`
-ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
+ORDER BY
+  CASE WHEN lower(split_part(t.label, '?', 1)) ~ '\.(js|mjs|css|png|jpe?g|gif|svg|ico|webp|woff2?|ttf|eot|otf|map)$' THEN 1 ELSE 0 END ASC,
+  regexp_replace(lower(split_part(t.label, '?', 1)), '/[^/]*$', '') ASC,
+  t.id ASC LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
 	if err != nil {
 		return nil, total, err
 	}
@@ -641,4 +645,255 @@ ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
 		out = append(out, a)
 	}
 	return out, total, rows.Err()
+}
+
+// ScopeCompanyDistribution returns asset ownership counts per company for non-company scope rows.
+func (d *DB) ScopeCompanyDistribution(taskID int64) (map[int64]int, int, error) {
+	rows, err := d.Query(`
+WITH target AS (
+  SELECT DISTINCT a.id, a.company_id
+  FROM assets a
+  JOIN task_scope ts ON (
+       (ts.kind='root_domain' AND a.root_domain = ts.domain)
+    OR (ts.kind='subdomain'   AND a.domain = ts.domain)
+    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
+  )
+  JOIN tasks t ON t.id=ts.task_id
+  WHERE ts.task_id=$1 AND ts.kind<>'company'
+)
+SELECT COALESCE(company_id,0), count(*) FROM target GROUP BY company_id`, taskID)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	dist := map[int64]int{}
+	total := 0
+	for rows.Next() {
+		var cid int64
+		var n int
+		if err := rows.Scan(&cid, &n); err != nil {
+			return nil, 0, err
+		}
+		dist[cid] = n
+		total += n
+	}
+	return dist, total, rows.Err()
+}
+
+// CompanyScopeAssetCount returns total assets belonging to companyID.
+func (d *DB) CompanyScopeAssetCount(companyID int64) (int, error) {
+	var n int
+	err := d.QueryRow(`SELECT count(*) FROM assets WHERE company_id=$1`, companyID).Scan(&n)
+	return n, err
+}
+
+// AddCompanyScopeAuto associates a task with a company via auto scope and attaches its assets.
+func (d *DB) AddCompanyScopeAuto(taskID, companyID int64, reason string) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`
+INSERT INTO task_scope(task_id, kind, company_id, source, reason)
+VALUES ($1, 'company', $2, 'auto', $3)
+ON CONFLICT DO NOTHING`, taskID, companyID, reason); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+UPDATE assets
+SET task_ids=CASE WHEN $1=ANY(task_ids) THEN task_ids ELSE array_append(task_ids,$1) END
+WHERE company_id=$2`, taskID, companyID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
+INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
+SELECT $1, a.id, 'auto', $3
+FROM assets a WHERE a.company_id=$2 AND $1=ANY(a.task_ids)
+ON CONFLICT (task_id, asset_id) DO UPDATE
+SET source=EXCLUDED.source, source_summary=EXCLUDED.source_summary, source_node_id=NULL`, taskID, companyID, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// HasCompanyScope reports whether taskID already has a company scope entry.
+func (d *DB) HasCompanyScope(taskID int64) (bool, error) {
+	var exists bool
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_scope WHERE task_id=$1 AND kind='company')`, taskID).Scan(&exists)
+	return exists, err
+}
+
+var autoScopeInfra = []string{
+	"min.io", "github.com", "githubusercontent.com", "githubassets.com",
+	"cloudflare.com", "cdnjs.cloudflare.com", "jsdelivr.net", "unpkg.com",
+	"googleapis.com", "gstatic.com", "google.com", "googletagmanager.com",
+	"bootstrapcdn.com", "fontawesome.com", "jquery.com", "w3.org", "schema.org",
+	"mozilla.org", "mozilla.net", "apache.org", "nginx.org", "openssl.org",
+	"microsoft.com", "windows.net", "amazonaws.com", "cloudfront.net",
+	"aliyuncs.com", "alicdn.com", "bdstatic.com", "qhimg.com", "gtimg.com",
+	"byteimg.com", "volccdn.com", "tencent-cloud.com", "huaweicloud.com",
+}
+
+type scopeBaseline struct {
+	domains    []string
+	nets       []*net.IPNet
+	hasCompany bool
+}
+
+func (s *AssetStore) loadScopeBaseline(taskID int64) scopeBaseline {
+	var b scopeBaseline
+	rows, err := s.db.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,'') FROM task_scope
+WHERE task_id=$1 AND (source <> 'auto' OR kind = 'company')`, taskID)
+	if err != nil {
+		return b
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, domain, netText string
+		if err := rows.Scan(&kind, &domain, &netText); err != nil {
+			continue
+		}
+		switch kind {
+		case "company":
+			b.hasCompany = true
+		case "ip", "cidr":
+			if _, n, err := net.ParseCIDR(netText); err == nil {
+				b.nets = append(b.nets, n)
+			}
+		default:
+			if domain != "" {
+				b.domains = append(b.domains, domain)
+			}
+		}
+	}
+	return b
+}
+
+func (b scopeBaseline) allowsDomain(host string) bool {
+	if len(b.domains) == 0 {
+		return true
+	}
+	root, _ := RootDomain(host)
+	for _, d := range b.domains {
+		if rd, _ := RootDomain(d); rd == root {
+			return true
+		}
+	}
+	return b.hasCompany
+}
+
+func (b scopeBaseline) allowsIP(ipText string) bool {
+	p := net.ParseIP(strings.TrimSpace(ipText))
+	if p == nil || len(b.nets) == 0 {
+		return true
+	}
+	for _, n := range b.nets {
+		if n.Contains(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *AssetStore) autoScopeAllowed(taskID int64, assetType, domain, rawURL, ipText string) bool {
+	host := DomainKey(domain)
+	if host == "" && rawURL != "" {
+		host, _, _ = parseURL(normalizeURL(rawURL))
+		host = DomainKey(host)
+	}
+	isIP := host != "" && net.ParseIP(host) != nil
+	if assetType == "ip" || isIP {
+		if isIP {
+			ipText = host
+		}
+		return s.loadScopeBaseline(taskID).allowsIP(ipText)
+	}
+	if host == "" {
+		return s.loadScopeBaseline(taskID).allowsIP(ipText)
+	}
+	root, _ := RootDomain(host)
+	for _, bad := range autoScopeInfra {
+		if root == bad || strings.HasSuffix(root, "."+bad) || strings.HasSuffix(DomainKey(host), "."+bad) {
+			return false
+		}
+	}
+	return s.loadScopeBaseline(taskID).allowsDomain(host)
+}
+
+// AutoScopeAudit is one read-only replay entry of source=auto scope rows.
+type AutoScopeAudit struct {
+	TaskID  int64  `json:"task_id"`
+	Kind    string `json:"kind"`
+	Domain  string `json:"domain,omitempty"`
+	Net     string `json:"net,omitempty"`
+	Allowed bool   `json:"allowed"`
+	Reason  string `json:"reason"`
+}
+
+// AuditAutoScope replays source=auto task_scope rows against baseline scope policy.
+func (s *AssetStore) AuditAutoScope() ([]AutoScopeAudit, error) {
+	rows, err := s.db.Query(`SELECT task_id, kind, COALESCE(domain,''), COALESCE(net::text,'') FROM task_scope WHERE source='auto' ORDER BY task_id, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	baselines := map[int64]scopeBaseline{}
+	out := make([]AutoScopeAudit, 0)
+	for rows.Next() {
+		var (
+			item    AutoScopeAudit
+			domain  string
+			netText string
+		)
+		if err := rows.Scan(&item.TaskID, &item.Kind, &domain, &netText); err != nil {
+			return nil, err
+		}
+		item.Domain = domain
+		item.Net = netText
+		b, ok := baselines[item.TaskID]
+		if !ok {
+			b = s.loadScopeBaseline(item.TaskID)
+			baselines[item.TaskID] = b
+		}
+		noBaseline := len(b.domains) == 0 && len(b.nets) == 0 && !b.hasCompany
+		if noBaseline {
+			item.Allowed = true
+			item.Reason = "no-baseline"
+			out = append(out, item)
+			continue
+		}
+		switch item.Kind {
+		case "ip", "cidr", "company":
+			host := netText
+			if i := strings.IndexByte(host, '/'); i > 0 {
+				host = host[:i]
+			}
+			if item.Kind == "company" || b.allowsIP(host) {
+				item.Allowed = true
+				item.Reason = "ok"
+			} else {
+				item.Reason = "outside-baseline"
+			}
+		default:
+			root, _ := RootDomain(domain)
+			bad := false
+			for _, infra := range autoScopeInfra {
+				if root == infra || strings.HasSuffix(root, "."+infra) {
+					bad = true
+					break
+				}
+			}
+			if bad {
+				item.Reason = "infra-blacklist"
+			} else if b.allowsDomain(domain) {
+				item.Allowed = true
+				item.Reason = "ok"
+			} else {
+				item.Reason = "outside-baseline"
+			}
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
 }

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -125,8 +126,15 @@ func (s *AssetStore) withCompanyScopeMutation(fn func(*AssetStore) (int64, error
 }
 
 func (s *AssetStore) resolveCompanyWithICP(rootDomain, ipStr, icp string) (*int64, error) {
+	return s.resolveCompanyWithDomainAndICP(rootDomain, "", ipStr, icp)
+}
+
+func (s *AssetStore) resolveCompanyWithDomainAndICP(rootDomain, domain, ipStr, icp string) (*int64, error) {
 	if s.tx != nil {
-		return resolveCompanyWithICP(s.tx, rootDomain, ipStr, icp)
+		return resolveCompanyWithDomainAndICP(s.tx, rootDomain, domain, ipStr, icp)
+	}
+	if s.db != nil {
+		return resolveCompanyWithDomainAndICP(s.db, rootDomain, domain, ipStr, icp)
 	}
 	return s.company.ResolveCompanyWithICP(rootDomain, ipStr, icp)
 }
@@ -466,8 +474,8 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 		rootDomain = domain
 	}
 
-	// Resolve by root domain first, then the asset's exact normalized ICP.
-	companyID, err := s.resolveCompanyWithICP(rootDomain, "", req.ICP)
+	// Resolve by root domain / domain suffix first, then the asset's exact normalized ICP.
+	companyID, err := s.resolveCompanyWithDomainAndICP(rootDomain, domain, "", req.ICP)
 	if err != nil {
 		return 0, err
 	}
@@ -700,7 +708,7 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	companyID, err := s.resolveCompanyWithDomainAndICP(rootDomain, domain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -734,18 +742,23 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	if req.FaviconMMH3 != "" {
 		faviconVal = req.FaviconMMH3
 	}
+	var cl int64
+	if req.ContentLength != nil {
+		cl = *req.ContentLength
+	}
+	simhash := URLStructureSimhash(normURL, req.PageTitle, cl)
 
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, url, service_type, service_name, domain, ip, port, root_domain,
     c_segment, favicon_mmh3, technologies, status_code, content_length, page_title,
-    auth, company_id, company_source, task_ids
+    auth, company_id, company_source, task_ids, simhash
 )
 VALUES (
     'service', $1, 'http', $2, $3, $4, $5, $6,
     $7::cidr, $8, $9::text[], $10, $11, $12,
-    $13::jsonb[], $14, 'scope', $15::bigint[]
+    $13::jsonb[], $14, 'scope', $15::bigint[], $16
 )
 ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     status_code    = COALESCE(EXCLUDED.status_code,    assets.status_code),
@@ -762,6 +775,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
         )
     ),
     task_ids       = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
+    simhash        = COALESCE(NULLIF(EXCLUDED.simhash, 0), assets.simhash),
     company_id     = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
         ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
@@ -775,7 +789,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
 RETURNING id`,
 		normURL, serviceName, domainVal, ipVal, nullableInt(port), rootDomain,
 		csegVal, faviconVal, techsArr, req.StatusCode, req.ContentLength, titleVal,
-		authJSON, companyID, taskIDs,
+		authJSON, companyID, taskIDs, simhash,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -849,7 +863,7 @@ func (s *AssetStore) UpsertOtherService(req UpsertOtherServiceReq) (int64, error
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	companyID, err := s.resolveCompanyWithDomainAndICP(rootDomain, domain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -984,7 +998,7 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	}
 
 	cseg := calcCSegment(req.IP)
-	companyID, err := s.resolveCompanyWithICP(rootDomain, req.IP, "")
+	companyID, err := s.resolveCompanyWithDomainAndICP(rootDomain, domain, req.IP, "")
 	if err != nil {
 		return 0, err
 	}
@@ -1014,14 +1028,15 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	if cseg != "" {
 		csegVal = cseg
 	}
+	simhash := URLStructureSimhash(normURL, "", 0)
 
 	var id int64
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, url, method, domain, ip, port, root_domain,
-    params, company_id, company_source, task_ids, c_segment
+    params, company_id, company_source, task_ids, c_segment, simhash
 )
-VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, 'scope', $9::bigint[], $10::cidr)
+VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, 'scope', $9::bigint[], $10::cidr, $11)
 ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     params     = (
         SELECT ARRAY(
@@ -1033,6 +1048,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     ip         = COALESCE(EXCLUDED.ip,        assets.ip),
     c_segment  = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
+    simhash    = COALESCE(NULLIF(EXCLUDED.simhash, 0), assets.simhash),
     company_id = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
         ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
@@ -1045,7 +1061,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     last_seen  = now()
 RETURNING id`,
 		normURL, method, domainVal, ipVal, nullableInt(port), rootDomainVal,
-		paramsJSON, companyID, taskIDs, csegVal,
+		paramsJSON, companyID, taskIDs, csegVal, simhash,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -1584,4 +1600,112 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// DB exposes the underlying *DB for extended package helpers inside db/.
+func (s *AssetStore) DB() *DB { return s.db }
+
+// ResolveHostAssets matches hosts/URLs (extracted from facts/artifacts) back to
+// task-owned asset ids (exact URL, then domain/root_domain) for auto-anchoring.
+func (s *AssetStore) ResolveHostAssets(taskID int64, hosts, urls []string, max int) ([]int64, error) {
+	if (len(hosts) == 0 && len(urls) == 0) || max <= 0 {
+		return nil, nil
+	}
+	if len(hosts) > 24 {
+		hosts = hosts[:24]
+	}
+	if len(urls) > 24 {
+		urls = urls[:24]
+	}
+	q := `SELECT a.id,
+       (CASE WHEN EXISTS (SELECT 1 FROM unnest($2::text[]) u WHERE u<>'' AND u=COALESCE(a.url,'')) THEN 0 ELSE 1 END) AS rank
+FROM assets a
+WHERE $1 = ANY(a.task_ids)
+  AND (
+        COALESCE(a.domain,'') = ANY($3::text[])
+     OR COALESCE(a.root_domain,'') = ANY($3::text[])
+     OR EXISTS (SELECT 1 FROM unnest($2::text[]) u
+                WHERE u<>'' AND COALESCE(a.url,'')<>''
+                  AND (left(a.url, length(u))=u OR left(u, length(a.url))=a.url))
+  )
+ORDER BY rank, a.id
+LIMIT $4`
+	rows, err := s.db.Query(q, taskID, urls, hosts, max)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	seen := map[int64]bool{}
+	out := []int64{}
+	for rows.Next() {
+		var id, rank int64
+		if err := rows.Scan(&id, &rank); err != nil {
+			return nil, err
+		}
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out, rows.Err()
+}
+
+// TrafficHostsStillShared re-checks a cleanup candidate set against current
+// ownership. Async traffic deletion runs after the task row is gone, so by then
+// hostsForTaskDeletion can no longer see the deleted task's candidates; this
+// query returns only the hosts that another live task now owns.
+func (d *DB) TrafficHostsStillShared(ctx context.Context, taskID, explorationID int64, hosts []string) (map[string]bool, error) {
+	shared := make(map[string]bool, len(hosts))
+	if len(hosts) == 0 {
+		return shared, nil
+	}
+	wanted := make(map[string]struct{}, len(hosts))
+	for _, host := range hosts {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host != "" {
+			wanted[host] = struct{}{}
+		}
+	}
+	if len(wanted) == 0 {
+		return shared, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
+FROM assets a
+WHERE EXISTS (
+  SELECT 1 FROM tasks t
+  WHERE t.id<>$1 AND t.deleted_at IS NULL AND t.id=ANY(a.task_ids)
+) OR EXISTS (
+  SELECT 1
+  FROM exploration_anchors ea
+  JOIN exploration_nodes n ON n.id=ea.node_id
+  JOIN tasks t ON t.exploration_id=n.exploration_id
+  WHERE ea.asset_id=a.id AND t.id<>$1 AND t.deleted_at IS NULL
+    AND n.exploration_id<>$2
+)`, taskID, explorationID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	add := func(raw string) {
+		raw = strings.ToLower(strings.TrimSpace(raw))
+		if _, ok := wanted[raw]; ok && raw != "" {
+			shared[raw] = true
+		}
+	}
+	for rows.Next() {
+		var domain, ip, rawURL string
+		if err := rows.Scan(&domain, &ip, &rawURL); err != nil {
+			return nil, err
+		}
+		add(domain)
+		add(ip)
+		if u, uerr := url.Parse(rawURL); uerr == nil {
+			add(u.Hostname())
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return shared, nil
 }

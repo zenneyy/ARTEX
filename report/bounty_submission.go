@@ -25,9 +25,11 @@ type BountySubmissionRequest struct {
 	CurlCommand       string   `json:"curl_command"`
 	PoVPayload        string   `json:"pov_payload"`
 	ExtractedProof    string   `json:"extracted_proof"`
-	BusinessImpact    string   `json:"business_impact"`
-	Remediation       string   `json:"remediation"`
-	OutDir            string   `json:"out_dir"`
+	BusinessImpact       string   `json:"business_impact"`
+	Remediation          string   `json:"remediation"`
+	ExploitChain         []string `json:"exploit_chain,omitempty"`
+	DualCriteriaVerified bool     `json:"dual_criteria_verified,omitempty"`
+	OutDir               string   `json:"out_dir"`
 }
 
 // BountySubmissionPackage records the output artifacts of a bounty submission.
@@ -58,10 +60,10 @@ func GenerateBountySubmission(req BountySubmissionRequest) (*BountySubmissionPac
 		}
 	}
 	if req.CWEID == "" {
-		req.CWEID = "CWE-918: Server-Side Request Forgery (SSRF)"
+		req.CWEID = "N/A (unclassified)"
 	}
 	if req.CVSSVector == "" {
-		req.CVSSVector = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:N/A:N"
+		req.CVSSVector = "N/A (not computed)"
 	}
 	if req.OutDir == "" {
 		req.OutDir = "."
@@ -128,13 +130,24 @@ func formatMarkdownReport(r BountySubmissionRequest) string {
 	sb.WriteString(fmt.Sprintf("- **CVSS v3.1 Vector:** `%s`\n", r.CVSSVector))
 	sb.WriteString(fmt.Sprintf("- **CWE Identifier:** %s\n", r.CWEID))
 	sb.WriteString(fmt.Sprintf("- **Target Asset:** `%s`\n", r.TargetEndpoint))
+	if r.DualCriteriaVerified {
+		sb.WriteString("- **Dual-Criteria Verification:** Verified (Target impact + Independent verification artifact)\n")
+	}
 	sb.WriteString(fmt.Sprintf("- **Report Timestamp:** %s UTC\n\n", time.Now().UTC().Format(time.RFC850)))
+
+	if len(r.ExploitChain) > 0 {
+		sb.WriteString("## Compositional Exploit Chain (N-Hop Attack Path)\n")
+		for i, hop := range r.ExploitChain {
+			sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, hop))
+		}
+		sb.WriteString("\n")
+	}
 
 	sb.WriteString("## 1. Summary\n")
 	if r.TechnicalSummary != "" {
 		sb.WriteString(r.TechnicalSummary + "\n\n")
 	} else {
-		sb.WriteString("A critical security vulnerability has been identified that enables unauthorized access to internal resources.\n\n")
+		sb.WriteString(classDefaultSummary(r.VulnClass, r.TargetEndpoint) + "\n\n")
 	}
 
 	sb.WriteString("## 2. Step-by-Step Reproduction\n")
@@ -144,7 +157,7 @@ func formatMarkdownReport(r BountySubmissionRequest) string {
 		}
 		sb.WriteString("\n")
 	} else {
-		sb.WriteString("1. Send a crafted HTTP request to the target endpoint.\n2. Observe the unauthorized response or internal service interaction.\n\n")
+		sb.WriteString(classDefaultReproduction(r.VulnClass) + "\n\n")
 	}
 
 	if r.CurlCommand != "" {
@@ -174,21 +187,101 @@ func formatMarkdownReport(r BountySubmissionRequest) string {
 	if r.BusinessImpact != "" {
 		sb.WriteString(r.BusinessImpact + "\n\n")
 	} else {
-		sb.WriteString("An attacker exploiting this vulnerability can access internal infrastructure, pivot into adjacent microservices, or compromise cloud IAM credentials, resulting in total loss of confidentiality and integrity.\n\n")
+		sb.WriteString(classDefaultImpact(r.VulnClass) + "\n\n")
 	}
 
 	sb.WriteString("## 5. Remediation Guidance\n")
 	if r.Remediation != "" {
 		sb.WriteString(r.Remediation + "\n\n")
 	} else {
-		sb.WriteString("- Implement strict destination URL parsing and domain allowlists.\n")
-		sb.WriteString("- Disable HTTP redirects in the backend HTTP client.\n")
-		sb.WriteString("- Require IMDSv2 (`HttpTokens=required`) on all EC2 instances to neutralize SSRF metadata theft.\n")
-		sb.WriteString("- Block outbound requests to link-local (`169.254.0.0/16`) and RFC1918 private subnets at the firewall level.\n\n")
+		sb.WriteString(classDefaultRemediation(r.VulnClass) + "\n\n")
 	}
 
 	sb.WriteString("---\n*Automated and verified by ARTEX Autonomous Cyber Reasoning System.*\n")
 	return sb.String()
+}
+
+func classDefaultSummary(vulnClass, target string) string {
+	vc := strings.ToLower(vulnClass)
+	ep := target
+	if ep == "" {
+		ep = "the affected endpoint/component"
+	}
+	switch {
+	case strings.Contains(vc, "sql"):
+		return fmt.Sprintf("An SQL Injection vulnerability was identified at `%s`, allowing untrusted input to alter backend database queries.", ep)
+	case strings.Contains(vc, "xss"):
+		return fmt.Sprintf("A Cross-Site Scripting (XSS) vulnerability was identified at `%s`, allowing execution of attacker-controlled JavaScript in victim browsers.", ep)
+	case strings.Contains(vc, "rce"), strings.Contains(vc, "command"), strings.Contains(vc, "ssti"):
+		return fmt.Sprintf("A Remote Code/Command Execution vulnerability (%s) was identified at `%s`, allowing arbitrary execution on the application host.", vulnClass, ep)
+	case strings.Contains(vc, "idor"), strings.Contains(vc, "bola"), strings.Contains(vc, "auth"), strings.Contains(vc, "jwt"):
+		return fmt.Sprintf("An Authorization / Authentication Bypass vulnerability (%s) was identified at `%s`, allowing unauthorized access or privilege escalation.", vulnClass, ep)
+	case strings.Contains(vc, "traversal"), strings.Contains(vc, "lfi"):
+		return fmt.Sprintf("A Path Traversal / Arbitrary File Read vulnerability was identified at `%s`, allowing access to files outside the intended web root.", ep)
+	case strings.Contains(vc, "memory"), strings.Contains(vc, "overflow"), strings.Contains(vc, "uaf"), strings.Contains(vc, "heap"), strings.Contains(vc, "stack"):
+		return fmt.Sprintf("A Memory Corruption vulnerability (%s) was identified in `%s`, enabling crash or control-flow hijacking via crafted binary input.", vulnClass, ep)
+	case strings.Contains(vc, "ssrf"):
+		return fmt.Sprintf("A Server-Side Request Forgery (SSRF) vulnerability was identified at `%s`, enabling unauthorized access to internal resources.", ep)
+	default:
+		return fmt.Sprintf("A verified security vulnerability (%s) was identified at `%s`.", vulnClass, ep)
+	}
+}
+
+func classDefaultReproduction(vulnClass string) string {
+	vc := strings.ToLower(vulnClass)
+	switch {
+	case strings.Contains(vc, "sql"):
+		return "1. Submit the SQL injection payload in the vulnerable parameter.\n2. Observe database error leakage, boolean differential, or deterministic blind delay."
+	case strings.Contains(vc, "xss"):
+		return "1. Navigate to or submit the payload into the reflected/DOM sink parameter.\n2. Observe unescaped script execution in the rendered browser context."
+	case strings.Contains(vc, "rce"), strings.Contains(vc, "command"), strings.Contains(vc, "ssti"):
+		return "1. Deliver the command/template injection payload to the target input.\n2. Observe controlled expression evaluation or out-of-band execution proof."
+	case strings.Contains(vc, "idor"), strings.Contains(vc, "bola"), strings.Contains(vc, "auth"):
+		return "1. Replay the owner-scoped request using a lower-privilege or forged session token.\n2. Observe unauthorized 2xx access to protected state or data."
+	case strings.Contains(vc, "memory"), strings.Contains(vc, "overflow"), strings.Contains(vc, "uaf"):
+		return "1. Supply the malformed binary input to the target harness/executable.\n2. Observe deterministic sanitizer fault or controlled crash."
+	default:
+		return "1. Send a crafted request or input to the target endpoint/component.\n2. Observe the verified security policy violation."
+	}
+}
+
+func classDefaultImpact(vulnClass string) string {
+	vc := strings.ToLower(vulnClass)
+	switch {
+	case strings.Contains(vc, "sql"):
+		return "An attacker exploiting this flaw can extract sensitive database records, tamper with stored integrity, or escalate privileges depending on DB permissions."
+	case strings.Contains(vc, "xss"):
+		return "An attacker can execute arbitrary JavaScript in victims' sessions to hijack tokens, perform unauthorized actions, or exfiltrate sensitive views."
+	case strings.Contains(vc, "rce"), strings.Contains(vc, "command"), strings.Contains(vc, "ssti"):
+		return "An attacker can achieve arbitrary code execution on the server host, compromising confidentiality, integrity, and downstream secrets."
+	case strings.Contains(vc, "idor"), strings.Contains(vc, "bola"), strings.Contains(vc, "auth"):
+		return "An unauthorized principal can read or mutate resources belonging to other tenants/accounts or access administrative functionality."
+	case strings.Contains(vc, "memory"), strings.Contains(vc, "overflow"), strings.Contains(vc, "uaf"):
+		return "Malformed inputs trigger deterministic memory corruption, enabling denial of service or arbitrary native code execution."
+	case strings.Contains(vc, "ssrf"):
+		return "An attacker exploiting this vulnerability can access internal infrastructure, pivot into adjacent microservices, or compromise cloud metadata endpoints."
+	default:
+		return "Successful exploitation violates target confidentiality, integrity, or access-control boundaries."
+	}
+}
+
+func classDefaultRemediation(vulnClass string) string {
+	vc := strings.ToLower(vulnClass)
+	base := "\n- Add automated regression tests verifying the vulnerability condition cannot be triggered."
+	switch {
+	case strings.Contains(vc, "sql"):
+		return "- Use parameterized queries / prepared statements for all dynamic SQL parameters.\n- Enforce strict schema typing and least-privilege DB roles." + base
+	case strings.Contains(vc, "xss"):
+		return "- Apply context-aware output encoding and avoid unsafe DOM sinks (`innerHTML`, `eval`).\n- Deploy strict Content-Security-Policy (CSP) headers." + base
+	case strings.Contains(vc, "rce"), strings.Contains(vc, "command"), strings.Contains(vc, "ssti"):
+		return "- Avoid invoking shells or evaluating untrusted templates; pass arguments as structured arrays.\n- Run workloads with sandboxed OS/container isolation." + base
+	case strings.Contains(vc, "idor"), strings.Contains(vc, "bola"), strings.Contains(vc, "auth"):
+		return "- Enforce server-side object ownership and role authorization checks on every protected handler.\n- Use cryptographically verified session tokens with strict algorithm/audience binding." + base
+	case strings.Contains(vc, "memory"), strings.Contains(vc, "overflow"), strings.Contains(vc, "uaf"):
+		return "- Enforce explicit bounds checks on allocations/copies and nullify freed pointers.\n- Compile critical binaries with ASan/UBSan/CFI in CI fuzzing." + base
+	default:
+		return "- Validate and sanitize all untrusted inputs and enforce least-privilege access controls." + base
+	}
 }
 
 func sanitizeFilename(s string) string {

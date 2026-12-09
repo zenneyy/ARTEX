@@ -6,8 +6,28 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
+
+func registerProfileSecrets(p *LLMProfile) {
+	if p == nil {
+		return
+	}
+	if k := strings.TrimSpace(p.APIKey); k != "" {
+		config.RegisterSecret(k)
+	}
+	if prx := strings.TrimSpace(p.Proxy); prx != "" {
+		if pu, err := url.Parse(prx); err == nil && pu.User != nil {
+			if pw, ok := pu.User.Password(); ok && pw != "" {
+				config.RegisterSecret(pw)
+			}
+		}
+	}
+}
 
 // ---------- LLM profiles ----------
 
@@ -61,10 +81,20 @@ type LLMProfile struct {
 	// or sticky routing off a session-id header. "" = not sent. Maps to
 	// agent.Config.SessionHeaderKey.
 	SessionHeaderKey string `json:"session_header_key"`
+	UserAgent        string `json:"user_agent"`
+	PresetID         string `json:"preset_id"`
+	Prompt               string           `json:"prompt"`
+	PromptMode           string           `json:"prompt_mode"`
+	PromptApplyInherited bool             `json:"prompt_apply_inherited"`
+	EffortOverrides      []AgentEffortRef `json:"-"`
+	PromptOverrides      []AgentPromptRef `json:"-"`
 	// Retry overrides this profile's share of the retry ladder. Zero value =
 	// inherit the global policy (LLMRetryPolicy), so an untouched profile behaves
 	// exactly as before. See RetryOverride.
-	Retry RetryOverride `json:"retry"`
+	Retry          RetryOverride `json:"retry"`
+	VisionMode     string        `json:"vision_mode"`
+	VisionProbe    string        `json:"vision_probe"`
+	VisionProbeSig string        `json:"vision_probe_sig"`
 }
 
 // RetryOverride is one profile's optional override of the three retry layers
@@ -80,18 +110,19 @@ type RetryOverride struct {
 // profileCols is the read column list (hint variant, no api key) shared by the
 // list query; profileColsKey is the same with api_key for the single-row loads.
 const profileRetryCols = `COALESCE(retry_connect_attempts,0),COALESCE(retry_connect_interval_ms,0),COALESCE(retry_empty_attempts,0),COALESCE(retry_empty_interval_ms,0),COALESCE(retry_stream_attempts,0),COALESCE(retry_stream_interval_ms,0)`
-const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols
-const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),` + profileRetryCols
+const profileCols = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key_hint,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),COALESCE(user_agent,''),` + profileRetryCols + `,COALESCE(preset_id,''),COALESCE(vision_mode,''),COALESCE(vision_probe,''),COALESCE(vision_probe_sig,'')`
+const profileColsKey = `id,name,format,COALESCE(base_url,''),COALESCE(proxy,''),model,COALESCE(api_key,''),rate_per_second,rate_per_minute,context_window_k,COALESCE(reasoning_effort,''),is_default,priority,pool_exclude,COALESCE(thinking_type,''),COALESCE(streaming,true),COALESCE(max_tokens,0),COALESCE(max_tokens_field,''),COALESCE(session_header_key,''),COALESCE(user_agent,''),` + profileRetryCols + `,COALESCE(preset_id,''),COALESCE(vision_mode,''),COALESCE(vision_probe,''),COALESCE(vision_probe_sig,'')`
 
 // scanProfile reads one row in the profileCols / profileColsKey column order. The
 // 7th column lands in APIKeyHint or APIKey depending on which list the caller used.
 func scanProfile(sc interface{ Scan(...any) error }, into *string, p *LLMProfile) error {
 	return sc.Scan(&p.ID, &p.Name, &p.Format, &p.BaseURL, &p.Proxy, &p.Model, into,
 		&p.RatePerSecond, &p.RatePerMinute, &p.ContextWindowK, &p.ReasoningEffort, &p.IsDefault, &p.Priority, &p.PoolExclude, &p.ThinkingType, &p.Streaming,
-		&p.MaxTokens, &p.MaxTokensField, &p.SessionHeaderKey,
+		&p.MaxTokens, &p.MaxTokensField, &p.SessionHeaderKey, &p.UserAgent,
 		&p.Retry.Connect.Attempts, &p.Retry.Connect.IntervalMS,
 		&p.Retry.Empty.Attempts, &p.Retry.Empty.IntervalMS,
-		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS)
+		&p.Retry.Stream.Attempts, &p.Retry.Stream.IntervalMS,
+		&p.PresetID, &p.VisionMode, &p.VisionProbe, &p.VisionProbeSig)
 }
 
 func (d *DB) ListProfiles() ([]*LLMProfile, error) {
@@ -123,11 +154,77 @@ func (d *DB) ActiveProfile() (*LLMProfile, error) {
 
 // ProfileByID returns one profile with its api key by id, or nil if not found.
 // Used to run a task on a specific (non-default) LLM profile.
+// ProfilePrompt / AgentPrompt helpers (independent profile prompt layer).
+type PromptInfo struct {
+	Text           string `json:"prompt"`
+	Mode           string `json:"prompt_mode"`
+	ApplyInherited bool   `json:"prompt_apply_inherited"`
+}
+
+func (d *DB) ProfilePrompt(id int64) (PromptInfo, error) {
+	var pi PromptInfo
+	err := d.QueryRow(`SELECT COALESCE(prompt,''), COALESCE(prompt_mode,''), COALESCE(prompt_apply_inherited,false) FROM llm_profiles WHERE id=$1`, id).
+		Scan(&pi.Text, &pi.Mode, &pi.ApplyInherited)
+	if err == sql.ErrNoRows {
+		return PromptInfo{}, nil
+	}
+	return pi, err
+}
+
+func (d *DB) ProfilePrompts() (map[int64]PromptInfo, error) {
+	rows, err := d.Query(`SELECT id, COALESCE(prompt,''), COALESCE(prompt_mode,''), COALESCE(prompt_apply_inherited,false) FROM llm_profiles`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64]PromptInfo{}
+	for rows.Next() {
+		var id int64
+		var pi PromptInfo
+		if err := rows.Scan(&id, &pi.Text, &pi.Mode, &pi.ApplyInherited); err != nil {
+			return nil, err
+		}
+		out[id] = pi
+	}
+	return out, rows.Err()
+}
+
+func (d *DB) SetProfilePrompt(id int64, text, mode string, applyInherited bool) error {
+	_, err := d.Exec(`UPDATE llm_profiles SET prompt=$1, prompt_mode=$2, prompt_apply_inherited=$3 WHERE id=$4`, text, mode, applyInherited, id)
+	return err
+}
+
+func (d *DB) SaveProfileWithPrompt(p *LLMProfile, pi PromptInfo) (int64, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	id, err := saveProfileRow(tx, p)
+	if err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`UPDATE llm_profiles SET prompt=$1, prompt_mode=$2, prompt_apply_inherited=$3 WHERE id=$4`,
+		pi.Text, pi.Mode, pi.ApplyInherited, id)
+	if err != nil {
+		return 0, err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return 0, err
+	} else if n == 0 {
+		return 0, ErrLLMProfileNotFound
+	}
+	return id, tx.Commit()
+}
+
 func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 	var p LLMProfile
 	err := scanProfile(d.QueryRow(`SELECT `+profileColsKey+` FROM llm_profiles WHERE id=$1`, id), &p.APIKey, &p)
 	if err == sql.ErrNoRows {
 		return nil, nil
+	}
+	if err == nil {
+		registerProfileSecrets(&p)
 	}
 	return &p, err
 }
@@ -151,6 +248,7 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
 			return nil, err
 		}
+		registerProfileSecrets(&p)
 		out = append(out, &p)
 	}
 	return out, rows.Err()
@@ -158,6 +256,16 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
 func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
+	return saveProfileRow(d, p)
+}
+
+type rowExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func saveProfileRow(d rowExecer, p *LLMProfile) (int64, error) {
+	registerProfileSecrets(p)
 	hint := p.APIKeyHint
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
@@ -165,22 +273,33 @@ func (d *DB) SaveProfile(p *LLMProfile) (int64, error) {
 	r := p.Retry.Clamped()
 	if p.ID == 0 {
 		var id int64
-		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms)
-VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24) RETURNING id`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS).Scan(&id)
+		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,user_agent,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,preset_id,vision_mode)
+VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27) RETURNING id`,
+			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey, p.UserAgent,
+			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.PresetID, p.VisionMode).Scan(&id)
 		return id, err
 	}
 	if p.APIKey == "" {
-		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,retry_connect_attempts=$17,retry_connect_interval_ms=$18,retry_empty_attempts=$19,retry_empty_interval_ms=$20,retry_stream_attempts=$21,retry_stream_interval_ms=$22 WHERE id=$23`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
+		_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,rate_per_second=$6,rate_per_minute=$7,context_window_k=$8,reasoning_effort=$9,priority=$10,pool_exclude=$11,thinking_type=$12,streaming=$13,max_tokens=$14,max_tokens_field=$15,session_header_key=$16,user_agent=$17,retry_connect_attempts=$18,retry_connect_interval_ms=$19,retry_empty_attempts=$20,retry_empty_interval_ms=$21,retry_stream_attempts=$22,retry_stream_interval_ms=$23,preset_id=$24,vision_mode=$25 WHERE id=$26`,
+			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey, p.UserAgent,
+			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.PresetID, p.VisionMode, p.ID)
 		return p.ID, err
 	}
-	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,retry_connect_attempts=$19,retry_connect_interval_ms=$20,retry_empty_attempts=$21,retry_empty_interval_ms=$22,retry_stream_attempts=$23,retry_stream_interval_ms=$24 WHERE id=$25`,
-		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey,
-		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.ID)
+	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,user_agent=$19,retry_connect_attempts=$20,retry_connect_interval_ms=$21,retry_empty_attempts=$22,retry_empty_interval_ms=$23,retry_stream_attempts=$24,retry_stream_interval_ms=$25,preset_id=$26,vision_mode=$27 WHERE id=$28`,
+		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey, p.UserAgent,
+		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.PresetID, p.VisionMode, p.ID)
 	return p.ID, err
+}
+
+// SetVisionProbe stores one vision-probe result with its config signature.
+func (d *DB) SetVisionProbe(id int64, probe, sig string) error {
+	switch probe {
+	case "", "on", "off":
+	default:
+		return errors.New("vision probe must be '', 'on' or 'off'")
+	}
+	_, err := d.Exec(`UPDATE llm_profiles SET vision_probe=$1, vision_probe_sig=$2 WHERE id=$3`, probe, sig, id)
+	return err
 }
 
 var (
@@ -680,6 +799,12 @@ func (d *DB) SetAgentRunSeconds(key string, runSecs int) error {
 	return err
 }
 
+// SetAgentLocalExec toggles whether an agent may execute commands / write files on this host.
+func (d *DB) SetAgentLocalExec(key string, on bool) error {
+	_, err := d.Exec(`UPDATE agents SET local_exec=$1 WHERE key=$2`, on, key)
+	return err
+}
+
 // SetAgentTriggerBehavior stores an agent's P3 trigger post-processing策略:
 // runMode(serial|parallel) / mergeMode(by_task|all|none) / maxParallel(parallel 用,0=不限)。
 // 枚举做白名单校验,非法值回落默认,避免脏数据把调度 pump 带偏。
@@ -758,6 +883,34 @@ func (d *DB) ResetPromptToDefault(agentID int64, tmpl string) (int, error) {
 	return d.SavePrompt(agentID, tmpl, "恢复为内置默认", "system")
 }
 
+// SeedPromptVersioned seeds/upgrades built-in prompts only while current version is updated_by='system'.
+func (d *DB) SeedPromptVersioned(agentID int64, tmpl string) (bool, error) {
+	var cur sql.NullInt64
+	if err := d.QueryRow(`SELECT current_prompt_id FROM agents WHERE id=$1`, agentID).Scan(&cur); err != nil {
+		return false, err
+	}
+	if !cur.Valid {
+		_, err := d.SavePrompt(agentID, tmpl, "内置默认", "system")
+		return true, err
+	}
+	var text string
+	var by sql.NullString
+	if err := d.QueryRow(`SELECT template_text, updated_by FROM agent_prompts WHERE id=$1`, cur.Int64).
+		Scan(&text, &by); err != nil {
+		return false, err
+	}
+	if !by.Valid || by.String != "system" {
+		return false, nil
+	}
+	if text == tmpl {
+		return false, nil
+	}
+	if _, err := d.SavePrompt(agentID, tmpl, "内置默认（随版本更新）", "system"); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SavePrompt appends a new version and points current_prompt_id at it.
 func (d *DB) SavePrompt(agentID int64, template, note, by string) (int, error) {
 	tx, err := d.Begin()
@@ -807,20 +960,32 @@ func (d *DB) ListPromptVersions(agentID int64) ([]PromptVersion, error) {
 // ---------- MCP servers ----------
 
 type MCPServer struct {
-	ID        int64           `json:"id"`
-	Name      string          `json:"name"`
-	Transport string          `json:"transport"`
-	Command   string          `json:"command,omitempty"`
-	Args      json.RawMessage `json:"args"`
-	Env       json.RawMessage `json:"env"`
-	URL       string          `json:"url,omitempty"`
-	Enabled   bool            `json:"enabled"`
-	Insecure  bool            `json:"insecure"` // http: skip TLS cert verification (self-signed servers, issue #108)
-	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
+	ID              int64           `json:"id"`
+	Name            string          `json:"name"`
+	Transport       string          `json:"transport"`
+	Command         string          `json:"command,omitempty"`
+	Args            json.RawMessage `json:"args"`
+	Env             json.RawMessage `json:"env"`
+	URL             string          `json:"url,omitempty"`
+	Enabled         bool            `json:"enabled"`
+	Insecure        bool            `json:"insecure"` // http: skip TLS cert verification (self-signed servers, issue #108)
+	Tools           []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
+	LastCheckAt     *time.Time      `json:"last_check_at,omitempty"`
+	LastOK          *bool           `json:"last_ok,omitempty"`
+	LastError       string          `json:"last_error,omitempty"`
+	LastLatencyMS   int             `json:"last_latency_ms,omitempty"`
+	ToolCount       int             `json:"tool_count"`
+	ToolsHash       string          `json:"tools_hash,omitempty"`
+	ToolsHashAt     *time.Time      `json:"tools_hash_at,omitempty"`
+	ToolsChanged    bool            `json:"tools_changed"`
+	ToolsSuspicious int             `json:"tools_suspicious"`
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
+	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,
+last_check_at,last_ok,COALESCE(last_error,''),COALESCE(last_latency_ms,0),COALESCE(tool_count,0),
+COALESCE(tools_hash,''),tools_hash_at,COALESCE(tools_changed,false),COALESCE(tools_suspicious,0)
+FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -828,11 +993,30 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 	for rows.Next() {
 		var m MCPServer
 		var args, env []byte
-		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
+		var checkedAt sql.NullTime
+		var lastOK sql.NullBool
+		var latency sql.NullInt64
+		var hashAt sql.NullTime
+		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure,
+			&checkedAt, &lastOK, &m.LastError, &latency, &m.ToolCount,
+			&m.ToolsHash, &hashAt, &m.ToolsChanged, &m.ToolsSuspicious); err != nil {
 			rows.Close()
 			return nil, err
 		}
 		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+		if checkedAt.Valid {
+			t := checkedAt.Time
+			m.LastCheckAt = &t
+		}
+		if lastOK.Valid {
+			ok := lastOK.Bool
+			m.LastOK = &ok
+		}
+		if hashAt.Valid {
+			t := hashAt.Time
+			m.ToolsHashAt = &t
+		}
+		m.LastLatencyMS = int(latency.Int64)
 		out = append(out, &m)
 	}
 	if err := rows.Err(); err != nil {
@@ -906,6 +1090,32 @@ ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.descriptio
 		}
 	}
 	return tx.Commit()
+}
+
+// SaveMCPHealth records the result of one startup/manual health check.
+func (d *DB) SaveMCPHealth(serverID int64, ok bool, latency time.Duration, errMsg string, toolCount int) error {
+	ms := latency.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	if ok {
+		_, err := d.Exec(`UPDATE mcp_servers
+SET last_check_at=now(), last_ok=true, last_error=NULL, last_latency_ms=$2, tool_count=$3
+WHERE id=$1`, serverID, ms, toolCount)
+		return err
+	}
+	_, err := d.Exec(`UPDATE mcp_servers
+SET last_check_at=now(), last_ok=false, last_error=NULLIF($2,''), last_latency_ms=$3
+WHERE id=$1`, serverID, errMsg, ms)
+	return err
+}
+
+// SaveMCPToolsFingerprint records the current tool-description hash.
+func (d *DB) SaveMCPToolsFingerprint(serverID int64, hash string, suspicious int, changed bool) error {
+	_, err := d.Exec(`UPDATE mcp_servers
+SET tools_hash=$2, tools_hash_at=now(), tools_changed=$3, tools_suspicious=$4
+WHERE id=$1`, serverID, hash, changed, suspicious)
+	return err
 }
 
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {

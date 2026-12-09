@@ -65,6 +65,8 @@ var (
 		"后端进程收到 SIGINT 或 SIGTERM，正在重启、更新或关闭。所有运行中的 Agent 会被取消；重启后残留的 running 意图会重置为 open 并重新执行")
 	AbortRunHardTimeout = cause("run_hard_timeout", "单次运行的硬超时兜底已触发",
 		"单次运行超过软墙钟预算及额外宽限，说明模型请求或某个工具长时间没有返回，导致正常的回合边界收尾无法执行。请重点检查中断前最后一个未返回的工具调用")
+	AbortPlannerRoundTimeout = cause("planner_round_timeout", "单轮规划超过 15 分钟上限",
+		"本轮 Planner 规划运行时间超过每轮墙钟上限（默认 15 分钟），已触发安全取消与调度恢复，防止单轮卡死阻塞后续规划推进")
 )
 
 // AbortReason resolves the named cause attached to a cancelled run context.

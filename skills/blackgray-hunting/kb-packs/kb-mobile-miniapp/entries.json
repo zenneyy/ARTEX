@@ -1,0 +1,182 @@
+[
+  {
+    "title": "微信小程序包获取与反编译",
+    "description": "从真机/开发者工具缓存取得 wxapkg，解包还原页面、接口与云开发配置，作为小程序测试入口。",
+    "detail": "适用：微信小程序（含分包）。步骤：1) 真机路径 /data/data/com.tencent.mm/MicroMsg/<hash>/appbrand/pkg/*.wxapkg（需 root 或已备份）；2) 开发者工具缓存 微信开发者工具/WeappVendor；3) 用 KillWxapkg 或 wedecode 解包，得到 app-service.js、pages、component；4) 记录包哈希与版本号。验证：解出的页面路径与真机路由一致，app-service.js 中能看到 request 域名。误报：加密/分包未合并时只解出壳。",
+    "commands": [
+      "adb shell 'ls -l /data/data/com.tencent.mm/MicroMsg/*/appbrand/pkg/*.wxapkg' 2>/dev/null | tail -20",
+      "sha256sum *.wxapkg",
+      "KillWxapkg -in ./app.wxapkg -out ./unpacked"
+    ],
+    "tags": [
+      "mobile",
+      "miniapp",
+      "wechat",
+      "reverse"
+    ],
+    "layer": "general",
+    "confidence": "observed",
+    "source": "https://github.com/Ackites/KillWxapkg"
+  },
+  {
+    "title": "小程序接口与云开发配置提取",
+    "description": "从小程序代码中提取 request 域名、云开发 env、AppID 与签名逻辑，形成可测接口清单。",
+    "detail": "适用：已解包的小程序。步骤：1) 在 app-service.js/config.js 搜索 https://、wx.request、uploadFile、cloud.init；2) 提取 baseURL、路径、参数名、header（含自定义签名头）；3) 记录云开发 env 与所用云函数名；4) 把接口登记为 endpoint 资产。验证：用真机抓包（mitmproxy）比对，路径与参数应一致；未授权接口应返回 401/403 或业务错误而非数据。误报：注释掉的旧域名、第三方统计域名。",
+    "commands": [
+      "grep -oE 'https://[a-zA-Z0-9._-]+' app-service.js | sort -u | head -50",
+      "grep -oE 'wx\\.(request|uploadFile|downloadFile|cloud\\.init)' app-service.js | sort | uniq -c",
+      "grep -oE 'cloud\\.init\\(\\{[^}]*\\}' app-service.js | head -5"
+    ],
+    "tags": [
+      "mobile",
+      "miniapp",
+      "api",
+      "cloud"
+    ],
+    "layer": "general",
+    "confidence": "observed",
+    "source": "https://developers.weixin.qq.com/miniprogram/dev/framework/"
+  },
+  {
+    "title": "小程序登录态与越权 A/B 双账号矩阵",
+    "description": "用两个真实账号对同一接口做 A/B 对比，判定水平/垂直越权，避免把「登录后可访问」误报为越权。",
+    "detail": "适用：有登录态的小程序接口。步骤：1) 账号 A、B 各自登录，抓取 session/token 与用户标识（openid/uid）；2) 对每个带用户标识的接口，用 A 的凭据请求 B 的资源 ID；3) 对比响应：返回 B 数据=水平越权；低权账号访问管理接口成功=垂直越权；4) 记录请求/响应/流量 ID 与两账号身份。验证：同一请求换回 B 自己的凭据应成功，换 A 访问 B 应失败；若两者都成功即越权。误报：接口忽略用户标识只按入参返回公开数据。",
+    "commands": [
+      "curl -sS -H 'Authorization: Bearer {{TOKEN_A}}' 'https://{{TARGET}}/api/order/detail?id={{RESOURCE_ID_B}}'",
+      "curl -sS -H 'Authorization: Bearer {{TOKEN_B}}' 'https://{{TARGET}}/api/order/detail?id={{RESOURCE_ID_B}}'"
+    ],
+    "tags": [
+      "mobile",
+      "miniapp",
+      "idor",
+      "authz"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-web-security-testing-guide/latest/4-Web_Application_Security_Testing/05-Authorization_Testing/"
+  },
+  {
+    "title": "小程序文件上传与下载接口验证",
+    "description": "验证 uploadFile/downloadFile 的扩展名、内容类型、路径与鉴权，判定任意文件上传/任意文件下载。",
+    "detail": "适用：小程序存在上传（头像、附件、证件）或下载（合同、导出）接口。步骤：1) 抓取上传请求，记录字段名与存储返回 URL；2) 尝试改扩展名/Content-Type（.html/.svg）观察是否原样回显或可解析；3) 下载接口替换 fileId/path，测试 ../ 与绝对路径；4) 检查返回 URL 是否带可预测路径或永久公开。验证：上传后用返回 URL 直接访问，内容与类型一致；下载越权需另一个账号的资源 ID。误报：对象存储做了类型白名单或强制 Content-Disposition。",
+    "commands": [
+      "curl -sS -F 'file=@proof.svg;type=image/svg+xml' -H 'Authorization: Bearer {{TOKEN}}' 'https://{{TARGET}}/api/upload'",
+      "curl -sS -o /dev/null -w '%{http_code} %{content_type}\\n' 'https://{{CDN}}/{{RETURNED_PATH}}'"
+    ],
+    "tags": [
+      "mobile",
+      "miniapp",
+      "upload",
+      "file"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-community/vulnerabilities/Unrestricted_File_Upload"
+  },
+  {
+    "title": "Android 证书校验与 SSL Pinning 绕过判定",
+    "description": "判定 APP 是否启用 Pinning，并在授权设备上用 Frida/objection 绕过，使抓包可用；记录绕过方式作为证据。",
+    "detail": "适用：Android APP 抓包被拒（证书错误/连接重置）。步骤：1) 设备装用户 CA 后抓包，若失败则怀疑 Pinning；2) 用 jadx 搜索 CertificatePinner、TrustManager、okhttp3、sslSocketFactory；3) 测试设备上 frida -U -f <pkg> 加载 frida-multiple-unpinning 或 objection android sslpinning disable；4) 重新抓包确认流量可读。验证：绕过前后同一请求分别失败/成功，截图与日志留证。误报：APP 使用 mTLS 或自建协议，绕过 Pinning 仍不可读。",
+    "commands": [
+      "frida-ps -U | grep -i {{APP}}",
+      "objection -g {{PKG}} explore -c 'android sslpinning disable'",
+      "jadx -d out --show-bad-code {{APP}}.apk && grep -rn 'CertificatePinner\\|TrustManager' out | head"
+    ],
+    "tags": [
+      "mobile",
+      "android",
+      "pinning",
+      "frida"
+    ],
+    "layer": "general",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-mobile-security-testing-guide/"
+  },
+  {
+    "title": "Android 本地存储与日志敏感信息核查",
+    "description": "检查 SharedPreferences、SQLite、缓存与 logcat 中的令牌、手机号、身份证等敏感数据，判定本地泄露。",
+    "detail": "适用：已安装的 APP。步骤：1) run-as <pkg> 或 root 设备查看 /data/data/<pkg>/{shared_prefs,databases,files,cache}；2) grep token/password/phone/idcard/session；3) adb logcat 过滤包名，观察登录/支付流程日志；4) 检查外部存储与备份配置（android:allowBackup）。验证：找到的令牌能直接调用接口并返回该账号数据，才算可利用泄露；仅有明文字段属于风险提示。误报：脱敏展示、加密存储、仅缓存公开配置。",
+    "commands": [
+      "adb shell run-as {{PKG}} ls -R /data/data/{{PKG}} 2>/dev/null | head -50",
+      "adb shell run-as {{PKG}} grep -rIl 'token\\|session\\|password' /data/data/{{PKG}} 2>/dev/null | head",
+      "adb logcat -d | grep -i {{PKG}} | grep -iE 'token|password|phone' | tail -30"
+    ],
+    "tags": [
+      "mobile",
+      "android",
+      "storage",
+      "secrets"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-mobile-security-testing-guide/"
+  },
+  {
+    "title": "iOS 应用数据容器与 Keychain 检查",
+    "description": "通过备份/越狱设备检查 Documents、Library 与 Keychain 中的敏感数据与访问属性。",
+    "detail": "适用：iOS 应用。步骤：1) 未越狱用 libimobiledevice 做加密备份（idevicebackup2），解析 Manifest.db 找应用容器；2) 越狱设备直接查看 /var/mobile/Containers/Data/Application/<uuid>；3) Keychain 用 keychain_dumper（越狱）查看 kSecAttrAccessible 与访问组；4) grep 令牌、手机号、缓存响应。验证：取出的令牌可调用接口；Keychain 项为 WhenUnlocked 且无访问组限制只能说明风险。误报：仅缓存公开资源。",
+    "commands": [
+      "idevicebackup2 backup --full ./ios-backup",
+      "sqlite3 ios-backup/Manifest.db 'select fileID,relativePath from Files where relativePath like \"%Documents%\" limit 20'"
+    ],
+    "tags": [
+      "mobile",
+      "ios",
+      "storage",
+      "keychain"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-mobile-security-testing-guide/"
+  },
+  {
+    "title": "WebView 与 JS Bridge 攻击面验证",
+    "description": "验证 addJavascriptInterface / WKScriptMessageHandler 暴露的方法是否可被页面内容调用，以及是否加载不可信 URL。",
+    "detail": "适用：APP 内嵌 WebView 且加载可配置 URL（活动页、H5、客服）。步骤：1) jadx 搜索 addJavascriptInterface、@JavascriptInterface、WKScriptMessageHandler、loadUrl、shouldOverrideUrlLoading；2) 找到可被外部页面触发的入口（深链、二维码、分享链接）；3) 在测试页构造 JS 调用暴露方法，观察是否执行敏感操作（读文件、拿 token、打开内部页面）；4) 检查是否允许 file:// 或 http:// 混合加载。验证：仅当外部可控页面能触发敏感方法才算；需要 APP 已登录且桥接未校验来源。误报：方法仅返回静态信息、桥接校验域名白名单。",
+    "commands": [
+      "jadx -d out {{APP}}.apk && grep -rn 'addJavascriptInterface\\|@JavascriptInterface\\|WKScriptMessageHandler' out | head -20"
+    ],
+    "tags": [
+      "mobile",
+      "webview",
+      "bridge"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-mobile-security-testing-guide/"
+  },
+  {
+    "title": "移动端硬编码密钥与第三方 SDK Key 检索",
+    "description": "从 APK/IPA 与小程序包中检索云密钥、推送 key、地图 key、支付商户号等，并区分「可滥用」与「公开标识」。",
+    "detail": "适用：移动端与小程序包。步骤：1) jadx/apktool/strings 与小程序 app-service.js 中 grep AKID、AccessKey、secret、appkey、mch_id、private_key；2) 对每个命中判断用途：云厂商 AK 可列资源=高危；推送/地图 key 多数有包名或域名限制；3) 用最小只读调用验证（如 STS GetCallerIdentity、列一个 bucket），不写入不删除。验证：能证明权限即可，附请求与响应。误报：公钥、公开 appkey、测试环境占位值、已吊销 key。",
+    "commands": [
+      "grep -rInE 'AKID|AccessKey|SecretKey|secret_key|mch_id|private_key' out/ | head -30",
+      "aws sts get-caller-identity --no-sign-request 2>/dev/null || true"
+    ],
+    "tags": [
+      "mobile",
+      "secrets",
+      "cloud"
+    ],
+    "layer": "weakness",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-mobile-security-testing-guide/"
+  },
+  {
+    "title": "移动端测试证据与边界口径",
+    "description": "规定移动/小程序测试的最小证据集与停止条件，避免只有截图无法复现。",
+    "detail": "最小证据集：1) 包信息（文件名、版本号、SHA-256）；2) 设备与系统版本、是否 root/越狱、代理与证书方式；3) 复现步骤与原始请求/响应（含时间、账号角色）；4) 关键界面截图（含状态栏时间）；5) 若绕过 Pinning/加固，记录脚本名与哈希。停止条件：证明可读/可写/可越权即停，不遍历真实用户、不批量拉数据、不落地 webshell。报告口径：漏洞标题写影响（如「任意用户订单可越权查看」），不写利用脚本全文；把复现所需的最小 payload 放附件。\n边界：仅限测试授权包与测试账号；真实用户数据只取最小样本并脱敏，不适用规模化遍历。",
+    "commands": [
+      "sha256sum {{APP}}.apk",
+      "adb shell getprop ro.build.version.release; adb shell getprop ro.product.model"
+    ],
+    "tags": [
+      "mobile",
+      "evidence",
+      "report"
+    ],
+    "layer": "evidence",
+    "confidence": "observed",
+    "source": "https://owasp.org/www-project-mobile-security-testing-guide/"
+  }
+]

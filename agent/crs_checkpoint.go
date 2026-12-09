@@ -1,0 +1,376 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Autumn-27/artex/config"
+)
+
+var (
+	checkpointAuthMu          sync.RWMutex
+	checkpointAuthRefreshHook func(ctx context.Context, taskID int64) bool
+)
+
+// SetCheckpointAuthRefreshHook registers a callback invoked before restoring authenticated
+// API FuzzBrain sessions so expiring/expired credentials are checked or renewed cleanly.
+func SetCheckpointAuthRefreshHook(fn func(ctx context.Context, taskID int64) bool) {
+	checkpointAuthMu.Lock()
+	checkpointAuthRefreshHook = fn
+	checkpointAuthMu.Unlock()
+}
+
+// FuzzCheckpointSpec stores credential-free parameters to restart an interrupted FuzzManager daemon.
+type FuzzCheckpointSpec struct {
+	SessionID         string `json:"session_id"`
+	Binary            string `json:"binary"`
+	CorpusDir         string `json:"corpus_dir"`
+	Engine            string `json:"engine"`
+	DictPath          string `json:"dict_path,omitempty"`
+	MaxTime           int    `json:"max_time"`
+	PlateauSec        int    `json:"plateau_sec"`
+	ArtifactDir       string `json:"artifact_dir,omitempty"`
+	StartedAtUnix     int64  `json:"started_at_unix"`
+	PausedDurationSec int64  `json:"paused_duration_sec,omitempty"`
+}
+
+// APIFuzzCheckpointSpec stores credential-free parameters to restart an interrupted API FuzzBrain daemon.
+type APIFuzzCheckpointSpec struct {
+	SessionID         string  `json:"session_id"`
+	HarnessPath       string  `json:"harness_path"`
+	BaseURL           string  `json:"base_url,omitempty"`
+	MaxRequests       int     `json:"max_requests"`
+	MaxTimeSec        int     `json:"max_time_sec"`
+	PlateauSec        int     `json:"plateau_sec"`
+	Workers           int     `json:"workers"`
+	RPSLimit          float64 `json:"rps_limit"`
+	DryRun            bool    `json:"dry_run"`
+	AllowDestructive  bool    `json:"allow_destructive"`
+	DisableRace       bool    `json:"disable_race,omitempty"`
+	RouteThroughBurp  *bool   `json:"route_through_burp,omitempty"`
+	StartedAtUnix     int64   `json:"started_at_unix"`
+	PausedDurationSec int64   `json:"paused_duration_sec,omitempty"`
+}
+
+// CRSCheckpoint persists active continuous discovery state across task pauses and server restarts
+// without ever writing raw passwords, cookies, or API tokens to disk.
+type CRSCheckpoint struct {
+	TaskID             int64                   `json:"task_id"`
+	UpdatedAtUnix      int64                   `json:"updated_at_unix"`
+	MarkerHMACKey      string                  `json:"marker_hmac_key,omitempty"`
+	FuzzSpecs          []FuzzCheckpointSpec    `json:"fuzz_specs,omitempty"`
+	APIFuzzSpecs       []APIFuzzCheckpointSpec `json:"api_fuzz_specs,omitempty"`
+	AuthProfileRefs    []string                `json:"auth_profile_refs,omitempty"`
+	PendingEndpoints   []CRSSeedEndpoint       `json:"pending_endpoints,omitempty"`
+	PendingBinarySeeds []CRSSeedPayload        `json:"pending_binary_seeds,omitempty"`
+	PendingHTTPSeeds   []CRSSeedPayload        `json:"pending_http_seeds,omitempty"`
+}
+
+// SetWorkRoot records the task workspace root (<workDir>/tasks/<taskID>) for checkpoint storage.
+func (r *CRSRuntime) SetWorkRoot(root string) {
+	if r == nil || strings.TrimSpace(root) == "" {
+		return
+	}
+	r.mu.Lock()
+	if r.workRoot == "" {
+		r.workRoot = filepath.Clean(strings.TrimSpace(root))
+	}
+	r.mu.Unlock()
+}
+
+// WorkRoot returns the configured task workspace root.
+func (r *CRSRuntime) WorkRoot() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.workRoot
+}
+
+func (r *CRSRuntime) checkpointPath() string {
+	root := r.WorkRoot()
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, "shared", "crs_checkpoint.json")
+}
+
+// SaveFuzzCheckpoint adds or updates a binary fuzzing daemon configuration in crs_checkpoint.json.
+func (r *CRSRuntime) SaveFuzzCheckpoint(spec FuzzCheckpointSpec) {
+	if r == nil || spec.SessionID == "" {
+		return
+	}
+	r.reconMu.Lock()
+	if r.fuzzCheckpoints == nil {
+		r.fuzzCheckpoints = make(map[string]FuzzCheckpointSpec)
+	}
+	if spec.StartedAtUnix <= 0 {
+		spec.StartedAtUnix = time.Now().Unix()
+	}
+	r.fuzzCheckpoints[spec.SessionID] = spec
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+}
+
+// RemoveFuzzCheckpoint removes a stopped binary fuzzing session from crs_checkpoint.json.
+func (r *CRSRuntime) RemoveFuzzCheckpoint(sessionID string) {
+	if r == nil || sessionID == "" {
+		return
+	}
+	r.reconMu.Lock()
+	delete(r.fuzzCheckpoints, sessionID)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+}
+
+// SaveAPIFuzzCheckpoint adds or updates an API FuzzBrain daemon configuration in crs_checkpoint.json.
+func (r *CRSRuntime) SaveAPIFuzzCheckpoint(spec APIFuzzCheckpointSpec) {
+	if r == nil || spec.SessionID == "" {
+		return
+	}
+	r.reconMu.Lock()
+	if r.apiCheckpoints == nil {
+		r.apiCheckpoints = make(map[string]APIFuzzCheckpointSpec)
+	}
+	if spec.StartedAtUnix <= 0 {
+		spec.StartedAtUnix = time.Now().Unix()
+	}
+	r.apiCheckpoints[spec.SessionID] = spec
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+}
+
+// RemoveAPIFuzzCheckpoint removes a stopped API FuzzBrain session from crs_checkpoint.json.
+func (r *CRSRuntime) RemoveAPIFuzzCheckpoint(sessionID string) {
+	if r == nil || sessionID == "" {
+		return
+	}
+	r.reconMu.Lock()
+	delete(r.apiCheckpoints, sessionID)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+}
+
+func (r *CRSRuntime) writeCheckpointLockedSafe() error {
+	path := r.checkpointPath()
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	cp := r.snapshotCheckpoint()
+	b, err := json.MarshalIndent(cp, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0o600)
+	return os.Rename(tmp, path)
+}
+
+func (r *CRSRuntime) snapshotCheckpoint() CRSCheckpoint {
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+
+	cp := CRSCheckpoint{
+		TaskID:        r.TaskID,
+		UpdatedAtUnix: time.Now().Unix(),
+	}
+	for _, ep := range r.pendingEndpoints {
+		ep.URL = config.RedactSecrets(ep.URL)
+		cp.PendingEndpoints = append(cp.PendingEndpoints, ep)
+	}
+	cp.PendingBinarySeeds = append([]CRSSeedPayload(nil), r.pendingBinarySeeds...)
+	for _, hs := range r.pendingHTTPSeeds {
+		hs.Path = config.RedactSecrets(hs.Path)
+		hs.Pattern = config.RedactSecrets(hs.Pattern)
+		cp.PendingHTTPSeeds = append(cp.PendingHTTPSeeds, hs)
+	}
+	for _, fs := range r.fuzzCheckpoints {
+		cp.FuzzSpecs = append(cp.FuzzSpecs, fs)
+	}
+	for _, as := range r.apiCheckpoints {
+		as.BaseURL = config.RedactSecrets(as.BaseURL)
+		cp.APIFuzzSpecs = append(cp.APIFuzzSpecs, as)
+	}
+	seenRef := map[string]bool{}
+	for _, aa := range r.pendingAuthArtifacts {
+		ref := aa.PrincipalTier + ":" + aa.Kind
+		if !seenRef[ref] {
+			seenRef[ref] = true
+			cp.AuthProfileRefs = append(cp.AuthProfileRefs, ref)
+		}
+	}
+	return cp
+}
+
+// LoadCheckpoint reads <workRoot>/shared/crs_checkpoint.json if present.
+func (r *CRSRuntime) LoadCheckpoint() (*CRSCheckpoint, error) {
+	if r == nil {
+		return nil, nil
+	}
+	path := r.checkpointPath()
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var cp CRSCheckpoint
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return nil, err
+	}
+	return &cp, nil
+}
+
+// RestoreFromCheckpoint restores queued endpoints/seeds and restarts active fuzzing daemons
+// onto their persisted corpora (with elapsed budget subtracted). No-op when paused or absent.
+func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuzzOASTFunc) (restoredFuzz, restoredAPI int) {
+	if r == nil || r.paused.Load() {
+		return 0, 0
+	}
+	cp, err := r.LoadCheckpoint()
+	if err != nil || cp == nil {
+		return 0, 0
+	}
+	if cp.MarkerHMACKey != "" {
+		// Legacy plaintext checkpoint migration: import into Vault/encrypted DB and scrub disk JSON.
+		SetTaskMarkerHMACKey(r.TaskID, cp.MarkerHMACKey)
+		PersistTaskMarkerHMACKey(r.TaskID)
+		_ = r.writeCheckpointLockedSafe()
+	} else {
+		_ = GetOrCreateTaskMarkerHMACKey(r.TaskID)
+	}
+	for _, ep := range cp.PendingEndpoints {
+		r.QueueEndpoint(ep)
+	}
+	for _, bs := range cp.PendingBinarySeeds {
+		r.QueueBinarySeed(bs)
+	}
+	for _, hs := range cp.PendingHTTPSeeds {
+		r.QueueHTTPSeed(hs)
+	}
+	now := time.Now().Unix()
+
+	if r.FuzzMgr != nil {
+		running := map[string]bool{}
+		for _, s := range r.FuzzMgr.ListSessions() {
+			if s.IsRunning {
+				running[s.SessionID] = true
+			}
+		}
+		for _, spec := range cp.FuzzSpecs {
+			if running[spec.SessionID] || spec.Binary == "" || spec.CorpusDir == "" {
+				continue
+			}
+			rem := spec.MaxTime
+			if rem > 0 && spec.StartedAtUnix > 0 {
+				elapsed := int(now - spec.StartedAtUnix - spec.PausedDurationSec)
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				rem -= elapsed
+				if rem <= 5 {
+					continue
+				}
+			}
+			if _, serr := r.FuzzMgr.StartSession(r.Context(), spec.SessionID, spec.Binary, spec.CorpusDir, spec.Engine, spec.DictPath, rem, spec.PlateauSec, spec.ArtifactDir, nil); serr == nil {
+				restoredFuzz++
+				r.SaveFuzzCheckpoint(spec)
+			}
+		}
+	}
+
+	if r.APIFuzzMgr != nil && authFn != nil {
+		if len(cp.AuthProfileRefs) > 0 || len(cp.APIFuzzSpecs) > 0 {
+			checkpointAuthMu.RLock()
+			arHook := checkpointAuthRefreshHook
+			checkpointAuthMu.RUnlock()
+			if arHook != nil {
+				_ = arHook(r.Context(), r.TaskID)
+			}
+		}
+		running := map[string]bool{}
+		for _, s := range r.APIFuzzMgr.ListSessions() {
+			if s.IsRunning {
+				running[s.SessionID] = true
+			}
+		}
+		for _, spec := range cp.APIFuzzSpecs {
+			if running[spec.SessionID] || spec.HarnessPath == "" {
+				continue
+			}
+			rem := spec.MaxTimeSec
+			if rem > 0 && spec.StartedAtUnix > 0 {
+				elapsed := int(now - spec.StartedAtUnix - spec.PausedDurationSec)
+				if elapsed < 0 {
+					elapsed = 0
+				}
+				rem -= elapsed
+				if rem <= 5 {
+					continue
+				}
+			}
+			dryRun := spec.DryRun
+			disableRace := spec.DisableRace
+			if pp := GetTaskProgramProfile(r.TaskID); pp != nil {
+				if pp.DryRun {
+					dryRun = true
+				}
+				if !pp.AllowRace {
+					disableRace = true
+				}
+			}
+			req := APIFuzzStartRequest{
+				SessionID:        spec.SessionID,
+				TaskID:           r.TaskID,
+				RunDir:           r.WorkRoot(),
+				HarnessPath:      spec.HarnessPath,
+				BaseURL:          spec.BaseURL,
+				MaxRequests:      spec.MaxRequests,
+				MaxTimeSec:       rem,
+				PlateauSec:       spec.PlateauSec,
+				Workers:          spec.Workers,
+				RPSLimit:         spec.RPSLimit,
+				DryRun:           dryRun,
+				DisableRace:      disableRace,
+				AllowDestructive: spec.AllowDestructive,
+				RouteThroughBurp: spec.RouteThroughBurp,
+			}
+			if _, serr := r.APIFuzzMgr.StartSession(r.Context(), req, authFn, oastFn); serr == nil {
+				restoredAPI++
+				r.SaveAPIFuzzCheckpoint(spec)
+			}
+		}
+	}
+	return restoredFuzz, restoredAPI
+}
+
+// StopAllDaemonsCleanly terminates running binary/API fuzzers cleanly when a task settles to done/timeout.
+func (r *CRSRuntime) StopAllDaemonsCleanly() {
+	if r == nil {
+		return
+	}
+	if r.FuzzMgr != nil {
+		r.FuzzMgr.SuppressEvents(true)
+		r.FuzzMgr.StopAll()
+	}
+	if r.APIFuzzMgr != nil {
+		r.APIFuzzMgr.SuppressEvents(true)
+		r.APIFuzzMgr.StopAll()
+	}
+}

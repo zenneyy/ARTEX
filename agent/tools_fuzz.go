@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -75,7 +74,10 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 			}
 
 			if in.OutDir == "" {
-				in.OutDir = "./fuzz_workspace"
+				in.OutDir = t.defaultWorkPath("fuzz_workspace")
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 
 			var epAnalysis map[string]any
@@ -88,10 +90,12 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 				if in.CompileCommands != "" {
 					epArgs = append(epArgs, "--compile-commands", in.CompileCommands)
 				}
-				if epOut, epErr := sandbox.CommandContext(ctx, resolvePythonBin(), epArgs...).CombinedOutput(); epErr == nil {
+				if epOut, epErr := runPythonTool(ctx, in.ProjectDir, epArgs, nil); epErr == nil {
 					if json.Unmarshal(epOut, &epAnalysis) == nil {
 						if in.Header == "" {
-							if fn, ok := epAnalysis["function"].(map[string]any); ok {
+							if h, _ := epAnalysis["header"].(string); h != "" {
+								in.Header = h
+							} else if fn, ok := epAnalysis["function"].(map[string]any); ok {
 								if h, _ := fn["header"].(string); h != "" {
 									in.Header = h
 								}
@@ -100,6 +104,11 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 										in.IsCPP = true
 									}
 								}
+							}
+						}
+						if !in.IsCPP {
+							if cpp, _ := epAnalysis["is_cpp"].(bool); cpp {
+								in.IsCPP = true
 							}
 						}
 					}
@@ -122,8 +131,7 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 				args = append(args, "--is-cpp")
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("harness generator failed: %v", err),
@@ -188,7 +196,9 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 			_, _ = tmpFile.WriteString(in.TraceText)
 			_ = tmpFile.Close()
 
-			args := []string{scriptPath, "--trace-file", tmpFile.Name()}
+			triageOutDir := t.defaultWorkPath("fuzz_workspace")
+			_ = os.MkdirAll(triageOutDir, 0o755)
+			args := []string{scriptPath, "--trace-file", tmpFile.Name(), "--out-dir", triageOutDir}
 			if in.CrashInput != "" {
 				args = append(args, "--crash-input", in.CrashInput)
 			}
@@ -196,8 +206,11 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 				args = append(args, "--binary", in.Binary)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			workDir := triageOutDir
+			if strings.TrimSpace(in.Binary) != "" {
+				workDir = filepath.Dir(in.Binary)
+			}
+			out, err := t.runTaskPythonTool(ctx, workDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("crash triage script failed: %v", err),
@@ -229,9 +242,9 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 			pg := t.PrimitiveGraph()
 			var registered Primitive
 			if pg != nil && res.Triage.CrashType != "UNKNOWN" {
-				pClass := PrimitiveClass(res.Triage.PrimitiveClass)
-				if pClass == "" {
-					pClass = ClassMemoryCorruption
+				pClass := ClassMemoryCorruption
+				if strings.TrimSpace(res.Triage.PrimitiveClass) != "" {
+					pClass = normalizePrimitiveClass(res.Triage.PrimitiveClass)
 				}
 
 				var yields []Capability
@@ -249,7 +262,8 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 					})
 				}
 
-				registered = pg.Register(Primitive{
+				notifyVerified := strings.EqualFold(res.Triage.Exploitability, "EXPLOITABLE") || strings.EqualFold(res.Triage.Exploitability, "HIGH")
+				registered = t.persistPrimitive(in.AssetID, Primitive{
 					Class:      pClass,
 					Name:       fmt.Sprintf("%s (%s)", res.Triage.Description, res.Triage.CrashType),
 					Confidence: "verified",
@@ -263,41 +277,9 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 						"exploitability":  res.Triage.Exploitability,
 						"pov_script":      res.PoVReproducer,
 						"primary_frame":   strings.Join(res.Triage.StackFrames, " -> "),
+						"source_tool":     "fuzz_triage_crash",
 					},
-				})
-
-				// Dual-write to persistent PostgreSQL PrimitiveStore if attached
-				if t.ps != nil && t.taskID > 0 {
-					var assetIDPtr *int64
-					if in.AssetID > 0 {
-						assetIDPtr = &in.AssetID
-					}
-					var sourceNodePtr *int64
-					if t.ownerNode > 0 {
-						sourceNodePtr = &t.ownerNode
-					}
-					var yieldsItems []db.CapabilityItem
-					for _, y := range yields {
-						yieldsItems = append(yieldsItems, db.CapabilityItem{Type: y.Type, Key: y.Key, Value: y.Value})
-					}
-					_, _ = t.ps.Insert(ctx, db.InsertPrimitiveReq{
-						TaskID:       t.taskID,
-						AssetID:      assetIDPtr,
-						SourceNodeID: sourceNodePtr,
-						Class:        string(pClass),
-						Name:         fmt.Sprintf("%s (%s)", res.Triage.Description, res.Triage.CrashType),
-						Confidence:   "verified",
-						Yields:       yieldsItems,
-						Context: map[string]any{
-							"fault_address":  res.Triage.FaultAddress,
-							"access_type":    res.Triage.AccessType,
-							"access_size":    res.Triage.AccessSize,
-							"exploitability": res.Triage.Exploitability,
-							"pov_script":     res.PoVReproducer,
-							"primary_frame":  strings.Join(res.Triage.StackFrames, " -> "),
-						},
-					})
-				}
+				}, notifyVerified)
 			}
 
 			return jsonResult(map[string]any{
@@ -330,7 +312,7 @@ func (t *ToolSet) fuzzStartDaemon() actool.CoreTool {
 				},
 				"engine": map[string]any{
 					"type":        "string",
-					"enum":        []any{"libfuzzer", "afl", "afl++"},
+					"enum":        []any{"libfuzzer", "afl", "afl++", "honggfuzz", "jazzer", "protocol"},
 					"description": "Fuzzing engine to use. Default: libfuzzer.",
 				},
 				"dict_path": map[string]any{
@@ -401,16 +383,39 @@ func (t *ToolSet) fuzzStartDaemon() actool.CoreTool {
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to start: %v", err)})
 			}
+			drainedSeeds := 0
+			if rt := t.CRSRuntime(); rt != nil {
+				if root := t.taskWorkRoot(); root != "" {
+					rt.SetWorkRoot(root)
+				}
+				for _, bs := range rt.DrainBinarySeeds(16) {
+					if _, serr := mgr.InjectSeed(tel.SessionID, bs.RawBytes, bs.Source); serr == nil {
+						drainedSeeds++
+					}
+				}
+				rt.SaveFuzzCheckpoint(FuzzCheckpointSpec{
+					SessionID:     tel.SessionID,
+					Binary:        in.Binary,
+					CorpusDir:     in.CorpusDir,
+					Engine:        in.Engine,
+					DictPath:      in.DictPath,
+					MaxTime:       in.MaxTime,
+					PlateauSec:    in.PlateauSec,
+					ArtifactDir:   in.ArtifactDir,
+					StartedAtUnix: time.Now().Unix(),
+				})
+			}
 
 			return jsonResult(map[string]any{
-				"status":           "started",
-				"session_id":       tel.SessionID,
-				"pid":              tel.PID,
-				"engine":           tel.Engine,
-				"binary":           in.Binary,
-				"corpus_dir":       in.CorpusDir,
-				"plateau_timeout":  in.PlateauSec,
-				"max_time":         in.MaxTime,
+				"status":              "started",
+				"session_id":          tel.SessionID,
+				"pid":                 tel.PID,
+				"engine":              tel.Engine,
+				"binary":              in.Binary,
+				"corpus_dir":          in.CorpusDir,
+				"plateau_timeout":     in.PlateauSec,
+				"max_time":            in.MaxTime,
+				"drained_queue_seeds": drainedSeeds,
 			})
 		},
 	)
@@ -548,18 +553,20 @@ func (t *ToolSet) fuzzStopDaemon() actool.CoreTool {
 			if err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}
+			if rt := t.CRSRuntime(); rt != nil {
+				rt.RemoveFuzzCheckpoint(in.SessionID)
+			}
 
 			// Auto-register crashes into PrimitiveGraph
-			pg := t.PrimitiveGraph()
 			var registeredPrimitives []Primitive
 			for _, crash := range summary.Crashes {
 				if crash.CrashType == "" || crash.CrashType == "UNKNOWN" {
 					continue
 				}
-				prim := pg.Register(Primitive{
+				prim := t.persistPrimitive(0, Primitive{
 					Class:      ClassMemoryCorruption,
-					Name:       fmt.Sprintf("FuzzDaemon Crash: %s", crash.CrashType),
-					Confidence: "verified",
+					Name:       fmt.Sprintf("FuzzDaemon Candidate Crash: %s", crash.CrashType),
+					Confidence: "suspected",
 					SourceNode: t.ownerNode,
 					Yields: []Capability{
 						{
@@ -569,38 +576,14 @@ func (t *ToolSet) fuzzStopDaemon() actool.CoreTool {
 						},
 					},
 					Context: map[string]any{
-						"fault_address":   crash.FaultAddress,
-						"crash_input":     crash.CrashInputPath,
-						"trace_excerpt":   crash.TraceExcerpt[:min(len(crash.TraceExcerpt), 512)],
-						"session_id":      in.SessionID,
+						"fault_address": crash.FaultAddress,
+						"crash_input":   crash.CrashInputPath,
+						"trace_excerpt": crash.TraceExcerpt[:min(len(crash.TraceExcerpt), 512)],
+						"session_id":    in.SessionID,
+						"source_tool":   "fuzz_stop_daemon",
 					},
-				})
+				}, true)
 				registeredPrimitives = append(registeredPrimitives, prim)
-
-				// Dual-write to persistent PostgreSQL PrimitiveStore if attached
-				if t.ps != nil && t.taskID > 0 {
-					var sourceNodePtr *int64
-					if t.ownerNode > 0 {
-						sourceNodePtr = &t.ownerNode
-					}
-					yieldsItems := []db.CapabilityItem{
-						{Type: "CRASH", Key: crash.CrashType, Value: crash.CrashInputPath},
-					}
-					_, _ = t.ps.Insert(ctx, db.InsertPrimitiveReq{
-						TaskID:       t.taskID,
-						SourceNodeID: sourceNodePtr,
-						Class:        string(ClassMemoryCorruption),
-						Name:         fmt.Sprintf("FuzzDaemon Crash: %s", crash.CrashType),
-						Confidence:   "verified",
-						Yields:       yieldsItems,
-						Context: map[string]any{
-							"fault_address": crash.FaultAddress,
-							"crash_input":   crash.CrashInputPath,
-							"trace_excerpt": crash.TraceExcerpt[:min(len(crash.TraceExcerpt), 512)],
-							"session_id":    in.SessionID,
-						},
-					})
-				}
 			}
 
 			return jsonResult(map[string]any{
@@ -677,8 +660,7 @@ func (t *ToolSet) fuzzCorpusForge() actool.CoreTool {
 				args = append(args, in.Tokens...)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("corpus forge failed: %v", err),
@@ -759,7 +741,10 @@ func (t *ToolSet) fuzzBuildSanitizerMatrix() actool.CoreTool {
 				in.Sanitizer = "asan"
 			}
 			if in.OutDir == "" {
-				in.OutDir = filepath.Join("./fuzz_workspace", in.Sanitizer)
+				in.OutDir = t.defaultWorkPath("fuzz_workspace", in.Sanitizer)
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 			enableSancov := true
 			if in.Sancov != nil {
@@ -772,6 +757,10 @@ func (t *ToolSet) fuzzBuildSanitizerMatrix() actool.CoreTool {
 				"--project-dir", in.ProjectDir,
 				"--func-name", in.FuncName,
 				"--out-dir", in.OutDir,
+				"--sanitizer", in.Sanitizer,
+			}
+			if enableSancov {
+				args = append(args, "--sancov")
 			}
 			if in.Header != "" {
 				args = append(args, "--header", in.Header)
@@ -861,8 +850,7 @@ func (t *ToolSet) fuzzDistillCorpus() actool.CoreTool {
 				args = append(args, "--binary", in.Binary)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Corpus distiller failed: %v", err),
@@ -935,8 +923,7 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 				return jsonResult(map[string]any{"error": "must provide seed or corpus"})
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), append([]string{scriptPath}, args...)...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, filepath.Dir(in.Binary), append([]string{scriptPath}, args...), nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Coverage bitmap engine failed: %v", err),
@@ -976,7 +963,7 @@ func (t *ToolSet) fuzzNormalizeTrace() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			trace, err := DefaultCrashRegistry.NormalizeTrace(ctx, in.TraceText)
+			trace, err := t.CrashRegistry().NormalizeTrace(ctx, in.TraceText)
 			if err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}
@@ -1008,7 +995,7 @@ func (t *ToolSet) fuzzDedupCrashes() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			res, err := DefaultCrashRegistry.ClusterBatch(ctx, in.CrashDir)
+			res, err := t.CrashRegistry().ClusterBatch(ctx, in.CrashDir)
 			if err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}
@@ -1026,7 +1013,7 @@ func (t *ToolSet) fuzzGetUniqueCrashes() actool.CoreTool {
 			"type": "object",
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
-			clusters := DefaultCrashRegistry.GetClusters()
+			clusters := t.CrashRegistry().GetClusters()
 			return jsonResult(map[string]any{
 				"status":       "success",
 				"unique_bugs":  len(clusters),
@@ -1080,7 +1067,14 @@ func (t *ToolSet) fuzzCMPMutate() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 			if strings.TrimSpace(in.OutDir) == "" {
-				in.OutDir = filepath.Join(filepath.Dir(in.Seed), "cmp_mutated")
+				if strings.TrimSpace(in.Seed) != "" {
+					in.OutDir = filepath.Join(filepath.Dir(in.Seed), "cmp_mutated")
+				} else {
+					in.OutDir = t.defaultWorkPath("cmp_mutated")
+				}
+			}
+			if absOut, err := filepath.Abs(in.OutDir); err == nil {
+				in.OutDir = absOut
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "cmp_directed_mutator.py")
@@ -1092,8 +1086,7 @@ func (t *ToolSet) fuzzCMPMutate() actool.CoreTool {
 				args = append(args, "--cmp-spec", in.CMPSpec)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("cmp_directed_mutator failed: %v", err),

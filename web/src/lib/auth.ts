@@ -1,5 +1,5 @@
-const TOKEN_KEY = "artex_token";
-const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 天（秒）
+const LEGACY_TOKEN_KEY = "artex_token";
+const USER_META_KEY = "artex_user_meta";
 
 export interface CurrentUser {
   id: string;
@@ -10,38 +10,96 @@ export interface CurrentUser {
   role: string;
 }
 
+function purgeLegacyClientTokens(): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(LEGACY_TOKEN_KEY);
+    // Use Cookie Store API when present; fall back cleanly on legacy browsers.
+    const cs = (window as Window & { cookieStore?: { delete?: (name: string) => Promise<void> } }).cookieStore;
+    if (cs?.delete) {
+      void cs.delete(LEGACY_TOKEN_KEY).catch(() => undefined);
+    } else {
+      // biome-ignore lint/suspicious/noDocumentCookie: legacy browser fallback to expire pre-migration JWT cookie
+      document.cookie = `${LEGACY_TOKEN_KEY}=; path=/; max-age=0`;
+    }
+  } catch {
+    // Ignore storage access errors in locked-down browser contexts.
+  }
+}
+
+function buildUser(username: string): CurrentUser {
+  const clean = (username || "ARTEX").trim() || "ARTEX";
+  return { id: "1", name: clean, username: clean, email: "", avatar: "", role: "operator" };
+}
+
 export const auth = {
+  /**
+   * Raw JWT credentials live exclusively in the backend-issued HttpOnly
+   * `artex_session` cookie and are never persisted to localStorage or JS cookies.
+   */
   getToken(): string | null {
-    if (typeof window === "undefined") return null;
-    // Mock demo：无真实登录，返回一个假 token 让路由守卫放行、直接进主界面。
-    return localStorage.getItem(TOKEN_KEY) ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
+    purgeLegacyClientTokens();
+    return null;
   },
 
-  setToken(token: string): void {
-    localStorage.setItem(TOKEN_KEY, token);
-    // 同步写 cookie，供 Next.js middleware 服务端读取
-    document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax`;
-  },
-
-  clearToken(): void {
-    localStorage.removeItem(TOKEN_KEY);
-    document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
-    if (typeof fetch !== "undefined") {
-      fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => {});
+  markAuthenticated(username = "ARTEX"): void {
+    purgeLegacyClientTokens();
+    if (typeof window === "undefined") return;
+    try {
+      sessionStorage.setItem(USER_META_KEY, JSON.stringify({ username }));
+    } catch {
+      // Ignore storage quota / privacy mode errors.
     }
   },
 
-  // 从 JWT payload 的 sub 字段解析当前用户，仅用于展示，不做签名验证。
-  getCurrentUser(): CurrentUser | null {
-    const token = this.getToken();
-    if (!token) return null;
+  /** Backward-compatible alias for login/setup flows; ignores raw JWT value. */
+  setToken(_token?: string, username = "ARTEX"): void {
+    this.markAuthenticated(username);
+  },
+
+  clearToken(): void {
+    purgeLegacyClientTokens();
+    if (typeof window !== "undefined") {
+      try {
+        sessionStorage.removeItem(USER_META_KEY);
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+    if (typeof fetch !== "undefined") {
+      fetch("/api/auth/logout", { method: "POST", credentials: "include" }).catch(() => undefined);
+    }
+  },
+
+  async checkSession(): Promise<CurrentUser | null> {
+    purgeLegacyClientTokens();
+    if (process.env.NEXT_PUBLIC_MOCK === "1") {
+      return buildUser("ARTEX");
+    }
     try {
-      const parts = token.split(".");
-      if (parts.length !== 3) return null;
-      // base64url → base64
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
-      const username: string = payload.sub ?? "ARTEX";
-      return { id: "1", name: username, username, email: "", avatar: "", role: "operator" };
+      const r = await fetch("/api/auth/session", { credentials: "include" });
+      if (!r.ok) return null;
+      const data = (await r.json()) as { authenticated?: boolean; user?: string };
+      if (!data.authenticated) return null;
+      const user = buildUser(data.user ?? "ARTEX");
+      this.markAuthenticated(user.username);
+      return user;
+    } catch {
+      return null;
+    }
+  },
+
+  getCurrentUser(): CurrentUser | null {
+    purgeLegacyClientTokens();
+    if (process.env.NEXT_PUBLIC_MOCK === "1") {
+      return buildUser("ARTEX");
+    }
+    if (typeof window === "undefined") return null;
+    try {
+      const raw = sessionStorage.getItem(USER_META_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as { username?: string };
+      return buildUser(parsed.username ?? "ARTEX");
     } catch {
       return null;
     }

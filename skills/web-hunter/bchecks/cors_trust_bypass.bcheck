@@ -1,0 +1,32 @@
+metadata:
+    language: v2-beta
+    name: "CORS Arbitrary & Prefix/Suffix Trust Bypass Probe"
+    description: "Tests CORS trust boundaries using arbitrary origin, null origin, and subdomain/suffix permutations with credentials check"
+    author: "ARTEX"
+    tags: "cors,misconfiguration,auth"
+
+define:
+    evil_origin = "https://artex-cors-check.example"
+
+given request then
+    if {base.response.headers} matches "(?i)access-control-allow-origin" then
+        send request called arbitrary_probe:
+            replacing headers:
+                "Origin": `{evil_origin}`
+
+        if {arbitrary_probe.response.headers} matches `(?im)^Access-Control-Allow-Origin:\s*{evil_origin}` then
+            if {arbitrary_probe.response.headers} matches "(?im)^Access-Control-Allow-Credentials:\s*true" then
+                report issue and continue:
+                    severity: high
+                    confidence: certain
+                    detail: "Endpoint reflects arbitrary Origin with Access-Control-Allow-Credentials: true."
+                    remediation: "Validate Origin against an exact server-side allowlist and avoid wildcard or reflected trust with credentials."
+            else
+                report issue and continue:
+                    severity: low
+                    confidence: firm
+                    detail: "Endpoint reflects arbitrary Origin without Allow-Credentials: true; evaluate sensitivity of accessible data and test null/subdomain trusts."
+                    remediation: "Restrict Access-Control-Allow-Origin to strictly trusted origins."
+            end if
+        end if
+    end if

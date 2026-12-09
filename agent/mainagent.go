@@ -7,7 +7,9 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/telemetry"
 	"github.com/Autumn-27/norma/agentcore"
+	"go.opentelemetry.io/otel/attribute"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
@@ -21,6 +23,7 @@ import (
 // autonomous intent-generation loop (that is the planner's job).
 type MainAgent struct {
 	findingRecorder FindingRecorder
+	findingAuditor  FindingAuditor
 	primitiveStore  *db.PrimitiveStore
 	prov            llm.Provider
 	model           string
@@ -37,8 +40,14 @@ type MainAgent struct {
 	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	programProfile  *db.ProgramProfile
+	visionFn        func() bool
 	hooks           harness.HookRunner                     // optional task guard hooks (scope + path jail + traps + intercept)
+	attributions    func() map[string]any                // Guard failure-attribution reader
 }
+
+// SetAttributions wires the Guard failure-attribution reader into main-agent graph_overview.
+func (m *MainAgent) SetAttributions(fn func() map[string]any) { m.attributions = fn }
 
 // SetHooks attaches the task Guard hook runner to MainAgent tool calls.
 func (m *MainAgent) SetHooks(h harness.HookRunner) { m.hooks = h }
@@ -96,6 +105,14 @@ func (m *MainAgent) SetWebSearch(o WebSearchOpts) { m.webSearch = o }
 // tool inject a mid-run course-correction into a running work (nil = tool off).
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
 
+// SetProgramProfile injects the SRC/bounty program profile for main-agent prompts & tools.
+func (m *MainAgent) SetProgramProfile(profile *db.ProgramProfile) { m.programProfile = profile }
+
+// SetVision wires the dynamic resolver reporting whether the current profile supports image inputs.
+func (m *MainAgent) SetVision(fn func() bool) { m.visionFn = fn }
+
+func (m *MainAgent) vision() bool { return m.visionFn != nil && m.visionFn() }
+
 // mainAgentDefaultTmpl is the built-in EDITABLE body (段 [A]) of the main agent
 // prompt, seeded into agent_prompts. Goal is a {{.Goal}} template var; the 中间
 // 产物输出规约 tail is code-owned (artifactSpec), appended after rendering.
@@ -116,8 +133,14 @@ const mainAgentDefaultTmpl = `你是一个授权渗透测试系统的"主 agent"
 不要编造发现；只根据工具返回的真实数据回答。`
 
 func mainAgentSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + artifactSpec(workDir)
+	return mainAgentSystemWith(goal, dataDir, workDir, ProfilePrompt{})
+}
+
+func mainAgentSystemWith(goal, dataDir, workDir string, pp ProfilePrompt) string {
+	out, _ := RuntimeSystem("mainagent", mainAgentDefaultTmpl,
+		MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()}, pp,
+		MainAgentTailOptions(workDir))
+	return out
 }
 
 // Chat handles one human message and returns the assistant reply. emit, if
@@ -125,8 +148,11 @@ func mainAgentSystem(goal, dataDir, workDir string) string {
 // text / result) so the main-agent session shows its work — exactly like the
 // worker/planner sessions — not just the final answer.
 func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message string, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
+	ctx, span := telemetry.Start(ctx, "artex.main_agent", attribute.Int64("task.id", taskID))
+	defer span.End()
 	tsx := NewToolSet(ts, "human")
 	tsx.SetFindingRecorder(m.findingRecorder)
+	tsx.SetFindingAuditor(m.findingAuditor)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -143,17 +169,26 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetNotifyGoal(notifyGoal) // set_goals 新增目标 → 给 planner 记一条「人新增了目标：…」触发
 	tsx.SetNotifyHint(notifyHint) // add_hint 新增提示 → 给 planner 记一条「人新增了 N 条战略提示：…」触发
 	tsx.steerWork = m.steerWork   // enable steer_work tool (nil = unavailable)
+	tsx.SetAttributions(m.attributions)
 	// 领域工具 + 基础默认工具集（Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash）
 	// 资产覆盖度功能关闭时剔除 add_task_scope/list_untested_assets（不入 prompt）。
 	base := append(tsx.DropCoverageTools(tsx.MainAgentTools()), defaultToolsExcept()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), Kind: KindMain})
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
+	tsx.SetRunDir(mainDir)
+	tsx.SetEgressProxy(m.proxyAddr, m.proxyCACert)
+	tsx.SetVision(m.vision())
+	tsx.SetProgramProfile(m.programProfile)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(m.workDir, mainDir))
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
+	mainSys := mainAgentSystemWith(goal, m.workDir, mainDir, ProfilePromptFrom(ctx)) + ProgramProfileBlock(m.programProfile) + GetTaskBlackboard(taskID).RenderFailureIntelligencePrompt("")
+	if m.vision() {
+		mainSys += visionGuidance
+	}
+	system, boundary := deferredSystem(mainSys, def)
 	opts := agentcore.Options{
 		Provider:        m.prov,
 		SystemPrompt:    system,
@@ -185,7 +220,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		Settlement:   wrapupSettlement("mainagent", nil),
 		NonStreaming: m.nonStreaming(), // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    m.maxTokens(),    // 0 = 不发上限,由服务端默认值决定
-		Hooks:        m.hooks,
+		Hooks:        wrapToolLog(m.hooks, KindMain, ""),
 	}
 	if m.tx != nil { // persist raw human↔AI conversation; one accumulating file per segment
 		opts.Transcript = m.tx

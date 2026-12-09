@@ -52,8 +52,9 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := New(context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
-	token, err := signJWT(s.jwtKey)
+	s := newTestServer(t, context.Background(), m, t.TempDir(), t.TempDir(), t.TempDir())
+	defer s.Shutdown()
+	token, err := signTestJWT(s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,8 +86,8 @@ func TestInheritedActivityDetailAndRelationDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	currentAfter, ok := m.Task(current.ID)
-	if !ok || len(currentAfter.SourceTaskIDs) != 0 {
-		t.Fatalf("deleted source remained in live task DTO state: %+v", currentAfter)
+	if !ok || len(currentAfter.lifecycleSnapshot().SourceTaskIDs) != 0 {
+		t.Fatalf("deleted source remained in live task DTO state: %+v", currentAfter.lifecycleSnapshot())
 	}
 }
 

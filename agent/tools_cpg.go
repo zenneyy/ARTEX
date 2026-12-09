@@ -5,8 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"strings"
 
-	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -44,7 +44,11 @@ func (t *ToolSet) cpgBuildWholeProgramGraph() actool.CoreTool {
 			}
 
 			if in.OutJSON == "" {
-				in.OutJSON = filepath.Join(in.ProjectDir, ".artex_cpg", "call_graph.json")
+				if strings.TrimSpace(in.ProjectDir) != "" {
+					in.OutJSON = filepath.Join(in.ProjectDir, ".artex_cpg", "call_graph.json")
+				} else {
+					in.OutJSON = t.defaultWorkPath(".artex_cpg", "call_graph.json")
+				}
 			}
 
 			scriptPath := resolveSkillScript("skills", "cpg-taint", "scripts", "cpg_graph_builder.py")
@@ -53,8 +57,7 @@ func (t *ToolSet) cpgBuildWholeProgramGraph() actool.CoreTool {
 				args = append(args, "--compile-commands", in.CompileCommands)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Call graph builder execution failed: %v", err),
@@ -121,8 +124,7 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 				args = append(args, "--sink-class", in.SinkClass)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Interprocedural taint engine failed: %v", err),
@@ -158,69 +160,77 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 			// Step B: Rank and extract source slices
 			rankScript := resolveSkillScript("skills", "cpg-taint", "scripts", "taint_candidate_ranker.py")
 			rankOutJSON := filepath.Join(filepath.Dir(in.CallGraph), "ranked_taint_slices.json")
-			rankCmd := sandbox.CommandContext(ctx, resolvePythonBin(), rankScript, "--taint-json", in.OutJSON, "--out-json", rankOutJSON)
-			rankOut, _ := rankCmd.CombinedOutput()
+			rankOut, _ := runPythonTool(ctx, filepath.Dir(in.CallGraph), []string{rankScript, "--taint-json", in.OutJSON, "--out-json", rankOutJSON}, nil)
 
 			var rankRes map[string]any
 			_ = json.Unmarshal(rankOut, &rankRes)
 
-			// Step C: Automatically register unmitigated candidates into PrimitiveGraph
-			pg := t.PrimitiveGraph()
+			// Step C: Automatically register unmitigated candidates into durable PrimitiveGraph
 			var registeredPrimitives []Primitive
-			if pg != nil {
-				for _, cand := range taintRes.Candidates {
-					if cand.IsSanitized {
-						continue
-					}
-
-					pClass := PrimitiveClass(cand.VulnClass)
-					if pClass == "" {
-						pClass = ClassMemoryCorruption
-					}
-
-					var yields []Capability
-					switch pClass {
-					case ClassCodeExecution:
-						yields = append(yields, Capability{
-							Type:  "CAPABILITY",
-							Key:   "ARBITRARY_COMMAND_EXECUTION",
-							Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(cand.SinkFile), cand.SinkLine, cand.SinkCall),
-						})
-					case ClassMemoryCorruption:
-						yields = append(yields, Capability{
-							Type:  "CAPABILITY",
-							Key:   "MEMORY_CORRUPTION",
-							Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(cand.SinkFile), cand.SinkLine, cand.SinkCall),
-						})
-					case ClassSSRFPivot:
-						yields = append(yields, Capability{
-							Type:  "ACCESS",
-							Key:   "SSRF_NETWORK_PIVOT",
-							Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(cand.SinkFile), cand.SinkLine, cand.SinkCall),
-						})
-					}
-
-					prim := pg.Register(Primitive{
-						Class:      pClass,
-						Name:       fmt.Sprintf("Interprocedural Taint: %s (%s)", cand.VulnClass, filepath.Base(cand.SinkFile)),
-						Confidence: "inferred",
-						SourceNode: t.ownerNode,
-						AssetID:    in.AssetID,
-						Yields:     yields,
-						Context: map[string]any{
-							"sink_function": cand.SinkFunction,
-							"sink_file":     cand.SinkFile,
-							"sink_line":     cand.SinkLine,
-							"sink_call":     cand.SinkCall,
-							"source_func":   cand.SourceFunc,
-							"source_file":   cand.SourceFile,
-							"call_chain":    cand.CallChain,
-							"score":         cand.Score,
-						},
-					})
-					registeredPrimitives = append(registeredPrimitives, prim)
+			var sinkCalls, sinkFiles []string
+			for _, cand := range taintRes.Candidates {
+				if cand.IsSanitized {
+					continue
 				}
+				sinkCalls = append(sinkCalls, cand.SinkCall)
+				for _, step := range cand.CallChain {
+					if step != "" && step != cand.SinkCall {
+						sinkCalls = append(sinkCalls, step)
+					}
+				}
+				if cand.SinkFile != "" {
+					sinkFiles = append(sinkFiles, cand.SinkFile)
+				}
+
+				pClass := ClassMemoryCorruption
+				if strings.TrimSpace(cand.VulnClass) != "" {
+					pClass = normalizePrimitiveClass(cand.VulnClass)
+				}
+
+				var yields []Capability
+				switch pClass {
+				case ClassCodeExecution:
+					yields = append(yields, Capability{
+						Type:  "CAPABILITY",
+						Key:   "ARBITRARY_COMMAND_EXECUTION",
+						Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(cand.SinkFile), cand.SinkLine, cand.SinkCall),
+					})
+				case ClassMemoryCorruption:
+					yields = append(yields, Capability{
+						Type:  "CAPABILITY",
+						Key:   "MEMORY_CORRUPTION",
+						Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(cand.SinkFile), cand.SinkLine, cand.SinkCall),
+					})
+				case ClassSSRFPivot:
+					yields = append(yields, Capability{
+						Type:  "ACCESS",
+						Key:   "SSRF_NETWORK_PIVOT",
+						Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(cand.SinkFile), cand.SinkLine, cand.SinkCall),
+					})
+				}
+
+				prim := t.persistPrimitive(in.AssetID, Primitive{
+					Class:      pClass,
+					Name:       fmt.Sprintf("Interprocedural Taint: %s (%s)", cand.VulnClass, filepath.Base(cand.SinkFile)),
+					Confidence: "inferred",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields:     yields,
+					Context: map[string]any{
+						"sink_function": cand.SinkFunction,
+						"sink_file":     cand.SinkFile,
+						"sink_line":     cand.SinkLine,
+						"sink_call":     cand.SinkCall,
+						"source_func":   cand.SourceFunc,
+						"source_file":   cand.SourceFile,
+						"call_chain":    cand.CallChain,
+						"score":         cand.Score,
+						"source_tool":   "cpg_find_interprocedural_taint",
+					},
+				}, false)
+				registeredPrimitives = append(registeredPrimitives, prim)
 			}
+			forwarded := forwardStaticSinksToFuzzers(t, "cpg_find_interprocedural_taint", sinkCalls, sinkFiles, nil)
 
 			return jsonResult(map[string]any{
 				"status":                "success",
@@ -231,6 +241,7 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 				"fuzzing_targets":       rankRes["fuzzing_targets"],
 				"candidates":            taintRes.Candidates,
 				"registered_primitives": registeredPrimitives,
+				"forwarded_to_fuzzers":  forwarded,
 			})
 		},
 	)
@@ -275,8 +286,7 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 				args = append(args, "--file", in.File)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.Dir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("CPG analyzer execution failed: %v", err),
@@ -309,9 +319,9 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 			var registeredPrimitives []Primitive
 			if pg != nil {
 				for _, path := range res.UnmitigatedPaths {
-					pClass := PrimitiveClass(path.SinkClass)
-					if pClass == "" {
-						pClass = ClassCodeExecution
+					pClass := ClassCodeExecution
+					if strings.TrimSpace(path.SinkClass) != "" {
+						pClass = normalizePrimitiveClass(path.SinkClass)
 					}
 
 					var yields []Capability
@@ -336,7 +346,7 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 						})
 					}
 
-					prim := pg.Register(Primitive{
+					prim := t.persistPrimitive(in.AssetID, Primitive{
 						Class:      pClass,
 						Name:       fmt.Sprintf("Static Taint: %s (%s)", path.SinkClass, filepath.Base(path.File)),
 						Confidence: "inferred",
@@ -344,25 +354,44 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 						AssetID:    in.AssetID,
 						Yields:     yields,
 						Context: map[string]any{
-							"file":         path.File,
-							"source_line":  path.SourceLine,
-							"source_text":  path.Source,
-							"sink_line":    path.SinkLine,
-							"sink_text":    path.Sink,
-							"tainted_var":  path.TaintedVar,
+							"file":        path.File,
+							"source_line": path.SourceLine,
+							"source_text": path.Source,
+							"sink_line":   path.SinkLine,
+							"sink_text":   path.Sink,
+							"tainted_var": path.TaintedVar,
 						},
-					})
+					}, false)
 					registeredPrimitives = append(registeredPrimitives, prim)
 				}
 			}
 
-			return jsonResult(map[string]any{
+			var sinkTokens []string
+			var endpoints []string
+			for _, path := range res.UnmitigatedPaths {
+				if path.TaintedVar != "" {
+					sinkTokens = append(sinkTokens, path.TaintedVar)
+				}
+				if path.Sink != "" {
+					sinkTokens = append(sinkTokens, path.Sink)
+				}
+				if strings.HasPrefix(path.Source, "/") {
+					endpoints = append(endpoints, path.Source)
+				}
+			}
+			forwarded := forwardStaticSinksToFuzzers(t, "cpg_scan_taint_paths", nil, sinkTokens, endpoints)
+
+			outMap := map[string]any{
 				"status":                "success",
 				"total_paths":           res.TotalPaths,
 				"unmitigated_count":     len(res.UnmitigatedPaths),
 				"unmitigated_paths":     res.UnmitigatedPaths,
 				"registered_primitives": registeredPrimitives,
-			})
+			}
+			if len(forwarded) > 0 {
+				outMap["forwarded_to_fuzzers"] = forwarded
+			}
+			return jsonResult(outMap)
 		},
 	)
 }
@@ -438,8 +467,7 @@ func (t *ToolSet) cpgExtractSemanticSlice() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, "", args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Semantic slice extractor failed: %v", err),
@@ -530,8 +558,7 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Vulnerability hypothesis generator failed: %v", err),
@@ -566,64 +593,68 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
 
-			// Automatically register high-confidence hypotheses (risk_score >= 60) into PrimitiveGraph!
-			pg := t.PrimitiveGraph()
+			// Automatically register high-confidence hypotheses (risk_score >= 60) into durable PrimitiveGraph!
 			var registeredPrimitives []Primitive
-			if pg != nil {
-				for _, hyp := range rankRes.RankedHypotheses {
-					if hyp.RiskScore < 60 {
-						continue
-					}
-
-					pClass := PrimitiveClass(hyp.VulnClass)
-					if pClass == "" {
-						pClass = ClassMemoryCorruption
-					}
-
-					var yields []Capability
-					switch pClass {
-					case ClassCodeExecution:
-						yields = append(yields, Capability{
-							Type:  "CAPABILITY",
-							Key:   "ARBITRARY_COMMAND_EXECUTION",
-							Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(hyp.TargetFile), hyp.SuspiciousLine, hyp.SuspiciousOp),
-						})
-					case ClassMemoryCorruption:
-						yields = append(yields, Capability{
-							Type:  "CAPABILITY",
-							Key:   "MEMORY_CORRUPTION",
-							Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(hyp.TargetFile), hyp.SuspiciousLine, hyp.SuspiciousOp),
-						})
-					case ClassSSRFPivot:
-						yields = append(yields, Capability{
-							Type:  "ACCESS",
-							Key:   "SSRF_NETWORK_PIVOT",
-							Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(hyp.TargetFile), hyp.SuspiciousLine, hyp.SuspiciousOp),
-						})
-					}
-
-					prim := pg.Register(Primitive{
-						Class:      pClass,
-						Name:       fmt.Sprintf("Vulnerability Hypothesis: %s (%s)", hyp.HypothesisID, filepath.Base(hyp.TargetFile)),
-						Confidence: "inferred",
-						SourceNode: t.ownerNode,
-						AssetID:    in.AssetID,
-						Yields:     yields,
-						Context: map[string]any{
-							"hypothesis_id":       hyp.HypothesisID,
-							"sub_type":            hyp.SubType,
-							"target_function":     hyp.TargetFunction,
-							"target_file":         hyp.TargetFile,
-							"suspicious_line":     hyp.SuspiciousLine,
-							"suspicious_op":       hyp.SuspiciousOp,
-							"risk_score":          hyp.RiskScore,
-							"rationale":           hyp.Rationale,
-							"recommended_harness": hyp.RecommendedHarness,
-						},
-					})
-					registeredPrimitives = append(registeredPrimitives, prim)
+			var hypOps, hypFuncs []string
+			for _, hyp := range rankRes.RankedHypotheses {
+				if hyp.RiskScore < 60 {
+					continue
 				}
+				hypOps = append(hypOps, hyp.SuspiciousOp)
+				if hyp.RecommendedHarness != "" {
+					hypFuncs = append(hypFuncs, hyp.RecommendedHarness)
+				}
+
+				pClass := ClassMemoryCorruption
+				if strings.TrimSpace(hyp.VulnClass) != "" {
+					pClass = normalizePrimitiveClass(hyp.VulnClass)
+				}
+
+				var yields []Capability
+				switch pClass {
+				case ClassCodeExecution:
+					yields = append(yields, Capability{
+						Type:  "CAPABILITY",
+						Key:   "ARBITRARY_COMMAND_EXECUTION",
+						Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(hyp.TargetFile), hyp.SuspiciousLine, hyp.SuspiciousOp),
+					})
+				case ClassMemoryCorruption:
+					yields = append(yields, Capability{
+						Type:  "CAPABILITY",
+						Key:   "MEMORY_CORRUPTION",
+						Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(hyp.TargetFile), hyp.SuspiciousLine, hyp.SuspiciousOp),
+					})
+				case ClassSSRFPivot:
+					yields = append(yields, Capability{
+						Type:  "ACCESS",
+						Key:   "SSRF_NETWORK_PIVOT",
+						Value: fmt.Sprintf("%s:%d -> %s", filepath.Base(hyp.TargetFile), hyp.SuspiciousLine, hyp.SuspiciousOp),
+					})
+				}
+
+				prim := t.persistPrimitive(in.AssetID, Primitive{
+					Class:      pClass,
+					Name:       fmt.Sprintf("Vulnerability Hypothesis: %s (%s)", hyp.HypothesisID, filepath.Base(hyp.TargetFile)),
+					Confidence: "inferred",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields:     yields,
+					Context: map[string]any{
+						"hypothesis_id":       hyp.HypothesisID,
+						"sub_type":            hyp.SubType,
+						"target_function":     hyp.TargetFunction,
+						"target_file":         hyp.TargetFile,
+						"suspicious_line":     hyp.SuspiciousLine,
+						"suspicious_op":       hyp.SuspiciousOp,
+						"risk_score":          hyp.RiskScore,
+						"rationale":           hyp.Rationale,
+						"recommended_harness": hyp.RecommendedHarness,
+						"source_tool":         "cpg_generate_vulnerability_hypotheses",
+					},
+				}, false)
+				registeredPrimitives = append(registeredPrimitives, prim)
 			}
+			forwarded := forwardStaticSinksToFuzzers(t, "cpg_hypotheses", hypOps, hypFuncs, nil)
 
 			return jsonResult(map[string]any{
 				"status":                "success",
@@ -634,6 +665,7 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 				"average_risk_score":    rankRes.AverageScore,
 				"ranked_hypotheses":     rankRes.RankedHypotheses,
 				"registered_primitives": registeredPrimitives,
+				"forwarded_to_fuzzers":  forwarded,
 			})
 		},
 	)
@@ -677,7 +709,7 @@ func (t *ToolSet) cpgAnalyzeRootCause() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			report, err := DefaultCrashRegistry.AnalyzeRootCause(ctx, in.SourceFile, in.Line, in.VulnClass, in.Variable)
+			report, err := t.CrashRegistry().AnalyzeRootCause(ctx, in.SourceFile, in.Line, in.VulnClass, in.Variable)
 			if err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}

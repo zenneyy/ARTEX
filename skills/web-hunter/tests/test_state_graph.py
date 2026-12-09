@@ -63,12 +63,53 @@ class TestStateGraphCrawler(unittest.TestCase):
         self.assertFalse(crawler.is_destructive_action("View Invoices", "a"))
 
     def test_crawler_graph_structure(self):
-        crawler = StateGraphCrawler("https://target.local")
-        res = crawler._fallback_simulated_run()
-        self.assertGreaterEqual(res["total_states"], 2)
-        self.assertGreaterEqual(res["total_transitions"], 2)
-        self.assertGreaterEqual(len(res["destructive_edges_blocked"]), 1)
-        self.assertGreaterEqual(res["total_api_endpoints"], 1)
+        import http.server
+        import socketserver
+        import threading
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/app/dashboard":
+                    body = b"<html><title>Dashboard</title><main><h2>Dashboard</h2><a href='/logout'>Log Out</a><script>fetch('/api/v1/user/profile')</script></main></html>"
+                else:
+                    body = b"<html><title>Landing</title><main><h1>App</h1><a href='/app/dashboard'>Enter App</a><form action='/search' method='GET'><input name='q'/></form></main></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class _TCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        srv = _TCPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        prev = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS")
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        try:
+            crawler = StateGraphCrawler(f"http://127.0.0.1:{port}/")
+            res = crawler._run_urllib_fallback()
+            self.assertGreaterEqual(res["total_states"], 2)
+            self.assertGreaterEqual(res["total_transitions"], 2)
+            self.assertGreaterEqual(len(res["destructive_edges_blocked"]), 1)
+            self.assertGreaterEqual(res["total_api_endpoints"], 1)
+            # Also exercise public run() entrypoint cleanly (fallback or Playwright)
+            run_crawler = StateGraphCrawler(f"http://127.0.0.1:{port}/")
+            run_res = run_crawler.run()
+            self.assertGreaterEqual(run_res["total_states"], 1)
+            self.assertGreaterEqual(len(res.get("forms", [])), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            if prev is None:
+                os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+            else:
+                os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = prev
 
 
 if __name__ == "__main__":

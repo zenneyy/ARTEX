@@ -49,9 +49,13 @@ func DefaultTaskPathPolicy(workDir, runDir, skillDir, secretDir, configPath stri
 		}
 	}
 	addWrite(runDir)
-	addWrite(os.TempDir())
-	if runtime.GOOS != "windows" {
-		addWrite("/tmp")
+	if runDir != "" {
+		addWrite(filepath.Join(runDir, "tmp"))
+	} else {
+		addWrite(os.TempDir())
+		if runtime.GOOS != "windows" {
+			addWrite("/tmp")
+		}
 	}
 
 	var readRoots []string
@@ -91,8 +95,16 @@ func DefaultTaskPathPolicy(workDir, runDir, skillDir, secretDir, configPath stri
 		denied = append(denied,
 			filepath.Clean(filepath.Join(workDir, "jwt.key")),
 			filepath.Clean(filepath.Join(workDir, "traffic", "_ca")),
+			filepath.Clean(filepath.Join(workDir, "shared", "crs_checkpoint.json")),
 		)
 	}
+	if runDir != "" {
+		denied = append(denied,
+			filepath.Clean(filepath.Join(runDir, "crs_checkpoint.json")),
+			filepath.Clean(filepath.Join(filepath.Dir(filepath.Clean(runDir)), "shared", "crs_checkpoint.json")),
+		)
+	}
+	denied = append(denied, "crs_checkpoint.json")
 
 	var isolated []string
 	if workDir != "" {
@@ -109,10 +121,84 @@ func DefaultTaskPathPolicy(workDir, runDir, skillDir, secretDir, configPath stri
 
 var (
 	reProcEnviron = regexp.MustCompile(`(?i)(?:/proc/(?:self|\d+)/environ|/proc/self/fd/|/etc/shadow|/var/run/docker\.sock)`)
-	reSecretFiles = regexp.MustCompile(`(?i)(?:^|[\s"'=/\\])(?:jwt\.key|artex-secrets|config\.json)(?:$|[\s"'/\\])`)
+	reSecretFiles = regexp.MustCompile(`(?i)(?:^|[\s"'=/\\])(?:jwt\.key|artex-secrets|config\.json|crs_checkpoint\.json)(?:$|[\s"'/\\])`)
+	reURLContext  = regexp.MustCompile(`(?i)https?://[^\s"'<>]+`)
 )
 
+type toolPathSpec struct {
+	readKeys  []string
+	writeKeys []string
+}
+
+var toolPathRules = map[string]toolPathSpec{
+	"Write":                        {writeKeys: []string{"file_path"}},
+	"Edit":                         {writeKeys: []string{"file_path"}},
+	"MultiEdit":                    {writeKeys: []string{"file_path"}},
+	"Read":                         {readKeys: []string{"file_path"}},
+	"LS":                           {readKeys: []string{"path"}},
+	"Glob":                         {readKeys: []string{"path"}},
+	"Grep":                         {readKeys: []string{"path"}},
+	"poc_scaffold":                 {writeKeys: []string{"script_name", "out_dir"}},
+	"build_ingest_project":         {readKeys: []string{"project_dir", "repo_dir"}, writeKeys: []string{"out_dir", "log_file"}},
+	"build_compile_instrumented":   {readKeys: []string{"project_dir", "repo_dir"}, writeKeys: []string{"out_dir", "log_file"}},
+	"build_repair_harness":         {readKeys: []string{"project_dir", "harness_path", "source_file"}, writeKeys: []string{"out_dir", "output_path"}},
+	"build_synthesize_harness":     {readKeys: []string{"project_dir", "source_file"}, writeKeys: []string{"out_dir", "output_path"}},
+	"build_extract_types":          {readKeys: []string{"project_dir", "source_file"}, writeKeys: []string{"out_json", "out_dir"}},
+	"build_java_ingest":            {readKeys: []string{"project_dir"}, writeKeys: []string{"out_dir"}},
+	"build_java_harness":           {readKeys: []string{"project_dir"}, writeKeys: []string{"out_dir"}},
+	"build_verify_harness":         {readKeys: []string{"binary", "harness_binary", "corpus_dir"}, writeKeys: []string{"out_dir"}},
+	"remediation_synthesize_patch": {readKeys: []string{"source_file", "trace_file", "project_dir"}, writeKeys: []string{"out_dir", "patch_path"}},
+	"remediation_verify_patch":     {readKeys: []string{"project_dir", "source_file", "pov_script"}, writeKeys: []string{"out_dir", "log_file"}},
+	"remediation_diff_apply":       {readKeys: []string{"project_dir", "patch_file"}, writeKeys: []string{"out_dir", "target_file"}},
+	"vfs_read":                     {readKeys: []string{"path", "file_path", "base_dir"}},
+	"vfs_write":                    {writeKeys: []string{"path", "file_path", "base_dir"}},
+	"vfs_diff":                     {readKeys: []string{"base_dir"}},
+	"vfs_commit":                   {writeKeys: []string{"base_dir", "dest_dir"}},
+	"vfs_rollback":                 {readKeys: []string{"base_dir"}},
+	"cpg_build":                    {readKeys: []string{"project_dir", "source_dir"}, writeKeys: []string{"out_dir", "out_json", "db_path"}},
+	"cpg_query":                    {readKeys: []string{"cpg_path", "db_path", "source_dir"}},
+	"cpg_taint_trace":              {readKeys: []string{"cpg_path", "source_dir"}, writeKeys: []string{"out_json"}},
+	"cpg_slice":                    {readKeys: []string{"source_file", "cpg_path"}, writeKeys: []string{"out_json", "out_dir"}},
+	"cpg_rank":                     {readKeys: []string{"taint_json"}, writeKeys: []string{"out_json"}},
+	"cpg_analyze":                  {readKeys: []string{"project_dir"}, writeKeys: []string{"out_dir", "out_json"}},
+	"fuzz_build_sanitizer_matrix":  {readKeys: []string{"project_dir", "binary"}, writeKeys: []string{"out_dir"}},
+	"fuzz_start":                   {readKeys: []string{"binary", "corpus_dir", "dict_path"}, writeKeys: []string{"artifact_dir", "out_dir"}},
+	"fuzz_forge_corpus":            {readKeys: []string{"project_dir", "seed_dir"}, writeKeys: []string{"out_dir", "corpus_dir"}},
+	"fuzz_distill_corpus":          {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"out_dir"}},
+	"fuzz_coverage_bitmap":         {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"out_json", "out_dir"}},
+	"fuzz_cmp_mutate":              {readKeys: []string{"binary", "seed_file"}, writeKeys: []string{"out_dir"}},
+	"fuzz_grammar_extract":         {readKeys: []string{"project_dir", "sample_dir"}, writeKeys: []string{"out_path", "dict_path"}},
+	"fuzz_grammar_gen":             {readKeys: []string{"grammar_file"}, writeKeys: []string{"out_dir"}},
+	"fuzz_protocol_daemon":         {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"artifact_dir"}},
+	"debugger_inspect_crash":       {readKeys: []string{"binary", "crash_file", "trace_file"}, writeKeys: []string{"out_json", "out_dir"}},
+	"concolic_solve":               {readKeys: []string{"binary", "seed_file", "project_dir"}, writeKeys: []string{"out_dir", "out_json"}},
+	"forge_build_exploit":          {readKeys: []string{"binary", "crash_file"}, writeKeys: []string{"out_path", "out_dir"}},
+	"forge_verify_pov":             {readKeys: []string{"binary", "pov_file", "script_path"}, writeKeys: []string{"out_dir"}},
+	"forge_check_mitigations":      {readKeys: []string{"binary"}},
+	"report_export_sarif":          {readKeys: []string{"input_json", "source_dir"}, writeKeys: []string{"out_path", "out_file"}},
+	"report_generate":              {readKeys: []string{"work_dir", "evidence_dir"}, writeKeys: []string{"out_path", "out_file", "out_dir"}},
+	"report_bounty_submit":         {readKeys: []string{"evidence_dir"}, writeKeys: []string{"out_path"}},
+	"web_rscan":                    {readKeys: []string{"target_file", "cookies_file", "storage_state", "cookies"}, writeKeys: []string{"out_dir", "out_json", "output"}},
+	"web_crawl_spa":                {readKeys: []string{"storage_state", "cookies"}, writeKeys: []string{"out_json", "out_dir"}},
+	"web_crawl_state_graph":        {readKeys: []string{"storage_state", "cookies"}, writeKeys: []string{"out_json", "out_dir"}},
+	"sandbox_verify_pov":           {readKeys: []string{"target_binary", "pov_script", "script_path", "repo_path", "binary"}},
+	"sandbox_verify_deterministic_pov": {readKeys: []string{"target_binary", "pov_script", "script_path", "repo_path", "binary"}},
+	"web_test_auth_matrix":         {readKeys: []string{"endpoints_json", "cookies", "storage_state"}, writeKeys: []string{"out_json", "out_dir"}},
+	"api_ingest_surface":           {readKeys: []string{"contract_path", "traffic_path", "urls_path"}, writeKeys: []string{"out_dir"}},
+	"api_synthesize_viable_harness": {readKeys: []string{"surface_path"}, writeKeys: []string{"out_dir"}},
+	"api_fuzz_start_daemon":        {readKeys: []string{"harness_path"}, writeKeys: []string{"out_dir"}},
+	"api_fuzz_triage_anomaly":      {readKeys: []string{"harness_path"}},
+	"web_pw_bridge":                {readKeys: []string{"storage_state"}, writeKeys: []string{"save_state", "out_path"}},
+	"patch_diff":                   {readKeys: []string{"repo_dir", "project_dir", "file_path"}},
+	"mobile_apk_audit":             {readKeys: []string{"apk_path"}},
+	"smart_contract_audit":         {readKeys: []string{"project_dir"}},
+}
+
 func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) (string, bool) {
+	if innerTool, innerInput, ok := unwrapDeferredToolCall(toolName, rawInput); ok {
+		return p.validateToolCall(innerTool, innerInput)
+	}
+
 	var inMap map[string]any
 	_ = json.Unmarshal(rawInput, &inMap)
 
@@ -120,31 +206,6 @@ func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) 
 	var readPaths []string
 
 	switch toolName {
-	case "Write", "Edit", "MultiEdit":
-		if fp, _ := inMap["file_path"].(string); fp != "" {
-			writePaths = append(writePaths, fp)
-		}
-	case "Read":
-		if fp, _ := inMap["file_path"].(string); fp != "" {
-			readPaths = append(readPaths, fp)
-		}
-	case "LS", "Glob", "Grep":
-		if fp, _ := inMap["path"].(string); fp != "" {
-			readPaths = append(readPaths, fp)
-		}
-	case "poc_scaffold":
-		if sn, _ := inMap["script_name"].(string); sn != "" {
-			writePaths = append(writePaths, sn)
-		}
-	case "build_ingest_project", "build_compile_instrumented":
-		if fp, _ := inMap["project_dir"].(string); fp != "" {
-			readPaths = append(readPaths, fp)
-		}
-		for _, k := range []string{"out_dir", "log_file"} {
-			if fp, _ := inMap[k].(string); fp != "" {
-				writePaths = append(writePaths, fp)
-			}
-		}
 	case "Bash", "job_start", "shell_open", "shell_send":
 		cmdStr := extractShellText(inMap)
 		if reason, blocked := CheckSensitiveCommandText(cmdStr, p.DeniedPaths); blocked {
@@ -152,7 +213,35 @@ func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) 
 		}
 		return "", false
 	default:
-		return "", false
+		if spec, ok := toolPathRules[toolName]; ok {
+			for _, k := range spec.readKeys {
+				if fp, _ := inMap[k].(string); fp != "" {
+					readPaths = append(readPaths, fp)
+				}
+			}
+			for _, k := range spec.writeKeys {
+				if fp, _ := inMap[k].(string); fp != "" {
+					writePaths = append(writePaths, fp)
+				}
+			}
+		} else {
+			// Generic inspection for custom_* or unmapped extension tools taking path/command arguments
+			if cmdStr := extractShellText(inMap); cmdStr != "" {
+				if reason, blocked := CheckSensitiveCommandText(cmdStr, p.DeniedPaths); blocked {
+					return reason, true
+				}
+			}
+			for _, k := range []string{"file_path", "script_path", "source_file", "trace_file", "crash_dir", "project_dir", "storage_state", "target_binary", "pov_script", "repo_path", "endpoints_json", "cookies", "apk_path"} {
+				if fp, _ := inMap[k].(string); fp != "" {
+					readPaths = append(readPaths, fp)
+				}
+			}
+			for _, k := range []string{"out_dir", "out_path", "out_json", "log_file", "save_state"} {
+				if fp, _ := inMap[k].(string); fp != "" {
+					writePaths = append(writePaths, fp)
+				}
+			}
+		}
 	}
 
 	if len(writePaths) == 0 && len(readPaths) == 0 {
@@ -168,32 +257,52 @@ func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) 
 		readBase = p.AllowedReadRoots[0]
 	}
 
-	checkSet := func(paths []string, baseDir string, roots []string, isWrite bool) (string, bool) {
+	checkSet := func(paths []string, baseDir string, isWrite bool) (string, bool) {
 		for _, rawPath := range paths {
-			if reProcEnviron.MatchString(rawPath) {
-				return fmt.Sprintf("拒绝访问受保护的系统凭据/套接字路径: %s", rawPath), true
-			}
-			if blocked, reason := p.matchesDenied(rawPath, baseDir); blocked {
+			if reason, blocked := p.ValidatePath(rawPath, baseDir, isWrite); blocked {
 				return reason, true
-			}
-			if !filepath.IsAbs(rawPath) && baseDir == "" {
-				continue
-			}
-			if len(roots) > 0 && !pathWithinAny(rawPath, baseDir, roots, p.IsolatedParents) {
-				if isWrite {
-					return fmt.Sprintf("写入路径 %q 超出当前任务工作区沙箱限制", rawPath), true
-				}
-				return fmt.Sprintf("读取路径 %q 超出授权工作区与只读技能目录范围", rawPath), true
 			}
 		}
 		return "", false
 	}
 
-	if reason, blocked := checkSet(writePaths, writeBase, p.AllowedWriteRoots, true); blocked {
+	if reason, blocked := checkSet(writePaths, writeBase, true); blocked {
 		return reason, true
 	}
-	if reason, blocked := checkSet(readPaths, readBase, p.AllowedReadRoots, false); blocked {
+	if reason, blocked := checkSet(readPaths, readBase, false); blocked {
 		return reason, true
+	}
+	return "", false
+}
+
+// ValidatePath checks a single candidate read/write path against DeniedPaths,
+// AllowedWriteRoots/AllowedReadRoots, and IsolatedParents.
+func (p PathPolicy) ValidatePath(rawPath, baseDir string, isWrite bool) (string, bool) {
+	if reProcEnviron.MatchString(rawPath) {
+		return fmt.Sprintf("拒绝访问受保护的系统凭据/套接字路径: %s", rawPath), true
+	}
+	roots := p.AllowedReadRoots
+	if isWrite {
+		roots = p.AllowedWriteRoots
+	}
+	if baseDir == "" {
+		if len(p.AllowedWriteRoots) > 0 {
+			baseDir = p.AllowedWriteRoots[0]
+		} else if !isWrite && len(p.AllowedReadRoots) > 0 {
+			baseDir = p.AllowedReadRoots[0]
+		}
+	}
+	if blocked, reason := p.matchesDenied(rawPath, baseDir); blocked {
+		return reason, true
+	}
+	if !filepath.IsAbs(rawPath) && baseDir == "" {
+		return "", false
+	}
+	if len(roots) > 0 && !pathWithinAny(rawPath, baseDir, roots, p.IsolatedParents) {
+		if isWrite {
+			return fmt.Sprintf("写入路径 %q 超出当前任务工作区沙箱限制", rawPath), true
+		}
+		return fmt.Sprintf("读取路径 %q 超出授权工作区与只读技能目录范围", rawPath), true
 	}
 	return "", false
 }
@@ -301,14 +410,16 @@ func CheckSensitiveCommandText(cmd string, deniedPaths []string) (string, bool) 
 	if reProcEnviron.MatchString(cmd) {
 		return "禁止在 Shell 命令中读取 /proc/*/environ、/etc/shadow 或 Docker Socket", true
 	}
-	lower := strings.ToLower(cmd)
+	// Strip URL tokens so normal web requests like `curl https://target.com/config.json` aren't flagged.
+	cmdNoURLs := reURLContext.ReplaceAllString(cmd, " ")
+	lower := strings.ToLower(cmdNoURLs)
 	for _, d := range deniedPaths {
 		dl := strings.ToLower(filepath.ToSlash(d))
 		if dl != "" && strings.Contains(lower, dl) {
 			return fmt.Sprintf("禁止在 Shell 命令中访问平台敏感路径 %s", d), true
 		}
 	}
-	if reSecretFiles.MatchString(cmd) && (strings.Contains(lower, "/app/") || strings.Contains(lower, "jwt.key") || strings.Contains(lower, "artex-secrets")) {
+	if reSecretFiles.MatchString(cmdNoURLs) {
 		return "禁止访问平台 JWT 签名密钥或控制面配置文件", true
 	}
 	return "", false

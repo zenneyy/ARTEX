@@ -2,11 +2,15 @@
   "name": "artex-web",
   "version": "2.2.0",
   "private": true,
+  "engines": {
+    "node": ">=22.6"
+  },
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "build:static": "NEXT_EXPORT=1 next build",
     "start": "next start",
+    "test": "node --experimental-strip-types --test src/lib/*.test.mjs",
     "lint": "biome lint",
     "format": "biome format --write",
     "check": "biome check",

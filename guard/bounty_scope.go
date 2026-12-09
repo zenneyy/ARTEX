@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -31,7 +32,9 @@ var privateCIDRs []*net.IPNet
 
 func init() {
 	blocks := []string{
+		"0.0.0.0/8",
 		"10.0.0.0/8",
+		"100.64.0.0/10",
 		"172.16.0.0/12",
 		"192.168.0.0/16",
 		"127.0.0.0/8",
@@ -56,7 +59,9 @@ type BountyScopePolicy struct {
 	InScopePorts       []int    `json:"in_scope_ports"`        // empty = [80, 443, 8080, 8443] default
 	OutOfScopeDomains  []string `json:"out_of_scope_domains"`  // e.g. "payment.example.com", "auth.example.com"
 	OutOfScopePatterns []string `json:"out_of_scope_patterns"` // regex e.g. ".*-test\\.example\\.com"
-	DisallowPrivateIPs bool     `json:"disallow_private_ips"`  // strict RFC1918 egress guard
+	DisallowPrivateIPs bool     `json:"disallow_private_ips"`  // strict RFC1918/loopback/CGNAT egress guard
+	AllowPrivateLab    bool     `json:"allow_private_lab,omitempty"` // explicit opt-in for authorized localhost/lab targets
+	StrictDNS          bool     `json:"strict_dns,omitempty"`  // fail-closed if hostname DNS resolution fails
 	MaxRequestsPerSec  float64  `json:"max_requests_per_sec"`  // rate limit ceiling
 	EnforceRateLimit   bool     `json:"enforce_rate_limit"`
 }
@@ -137,7 +142,7 @@ type BountyScopeGovernor struct {
 // enforcing the exact same allowlist, exclusions, private-IP blocks, and ports across Bash/job tools.
 func NewScopeEngineFromBountyPolicy(policy BountyScopePolicy) (*ScopeEngine, error) {
 	blocked := append([]*net.IPNet{}, DefaultBlockedCIDRs()...)
-	if policy.DisallowPrivateIPs {
+	if policy.DisallowPrivateIPs && !policy.AllowPrivateLab {
 		blocked = append(blocked, privateCIDRs...)
 	}
 	var allowedCIDRs []*net.IPNet
@@ -161,6 +166,7 @@ func NewScopeEngineFromBountyPolicy(policy BountyScopePolicy) (*ScopeEngine, err
 		}
 	}
 	allowUnlisted := len(policy.InScopeDomains) == 0 && len(allowedCIDRs) == 0
+	strictDNS := policy.StrictDNS || strings.TrimSpace(os.Getenv("ARTEX_STRICT_DNS")) == "1"
 	return NewScopeEngine(ScopePolicy{
 		Name:               policy.ProgramName,
 		AllowedDomains:     policy.InScopeDomains,
@@ -169,9 +175,19 @@ func NewScopeEngineFromBountyPolicy(policy BountyScopePolicy) (*ScopeEngine, err
 		BlockedCIDRs:       blocked,
 		ExplicitExclusions: policy.OutOfScopeDomains,
 		OutOfScopePatterns: outRegexes,
-		StrictDNS:          false,
+		StrictDNS:          strictDNS,
 		AllowUnlistedHosts: allowUnlisted,
 	}), nil
+}
+
+// StrictDNSEnabled reports whether unresolvable hostnames should fail closed on DNS checks.
+func (g *BountyScopeGovernor) StrictDNSEnabled() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return g.policy.StrictDNS || strings.TrimSpace(os.Getenv("ARTEX_STRICT_DNS")) == "1"
 }
 
 // NewBountyScopeGovernor instantiates and compiles a bounty scope governor.
@@ -233,10 +249,10 @@ func (g *BountyScopeGovernor) ValidateTarget(target string) (bool, string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	host := target
+	host := strings.TrimSpace(target)
 	port := 0
-	if strings.Contains(target, "://") {
-		parsed, err := url.Parse(target)
+	if strings.Contains(host, "://") {
+		parsed, err := url.Parse(host)
 		if err != nil {
 			g.recordAudit(target, false, "unparseable URL", "")
 			return false, "unparseable URL"
@@ -251,15 +267,24 @@ func (g *BountyScopeGovernor) ValidateTarget(target string) (bool, string) {
 				port = 80
 			}
 		}
-	} else if strings.Contains(target, ":") {
-		h, p, err := net.SplitHostPort(target)
-		if err == nil {
-			host = h
-			fmt.Sscanf(p, "%d", &port)
+	} else {
+		if idx := strings.IndexAny(host, "/?#"); idx != -1 {
+			host = host[:idx]
+		}
+		if strings.Contains(host, ":") {
+			h, p, err := net.SplitHostPort(host)
+			if err == nil {
+				host = h
+				fmt.Sscanf(p, "%d", &port)
+			}
 		}
 	}
-
+	host = strings.Trim(host, "[]")
 	hostLower := strings.ToLower(host)
+	if hostLower == "metadata.google.internal" || hostLower == "metadata" {
+		g.recordAudit(target, false, "cloud metadata host blocked", "")
+		return false, fmt.Sprintf("cloud metadata host %s is unconditionally blocked", host)
+	}
 
 	// 1. Check explicit Out-of-Scope domains
 	for _, outDomain := range g.policy.OutOfScopeDomains {
@@ -292,10 +317,16 @@ func (g *BountyScopeGovernor) ValidateTarget(target string) (bool, string) {
 		}
 	}
 
-	// 4. IP check if target is an IP
-	ip := net.ParseIP(host)
+	// 4. IP check if target is an IP (handles standard, IPv4-mapped IPv6, hex, octal, dword, 2/3-part shorthand)
+	ip := NormalizeIP(host)
 	if ip != nil {
-		if g.policy.DisallowPrivateIPs && isPrivateIP(ip) {
+		for _, blocked := range DefaultBlockedCIDRs() {
+			if blocked.Contains(ip) {
+				g.recordAudit(target, false, "destination IP in restricted metadata/link-local CIDR", ip.String())
+				return false, fmt.Sprintf("restricted IP %s blocked by default safety policy", ip.String())
+			}
+		}
+		if g.policy.DisallowPrivateIPs && !g.policy.AllowPrivateLab && isPrivateIP(ip) {
 			g.recordAudit(target, false, "private/internal IP disallowed by RoE", ip.String())
 			return false, fmt.Sprintf("private IP %s disallowed by RoE policy", ip.String())
 		}
@@ -343,8 +374,15 @@ func (g *BountyScopeGovernor) CheckIPScope(ip net.IP) error {
 		return errors.New("nil IP address")
 	}
 
-	// RFC1918 / Metadata check
-	if g.policy.DisallowPrivateIPs && isPrivateIP(ip) {
+	// Always enforce metadata / link-local / CGNAT / multicast exclusions even if DisallowPrivateIPs is false.
+	for _, blocked := range DefaultBlockedCIDRs() {
+		if blocked.Contains(ip) {
+			return fmt.Errorf("%w: IP %s is in restricted metadata/link-local range", ErrBountyOutOfScope, ip.String())
+		}
+	}
+
+	// RFC1918 / Loopback check (skipped only on explicit authorized local-lab opt-in)
+	if g.policy.DisallowPrivateIPs && !g.policy.AllowPrivateLab && isPrivateIP(ip) {
 		return fmt.Errorf("%w: IP %s is a private or link-local address", ErrBountyOutOfScope, ip.String())
 	}
 
@@ -388,7 +426,7 @@ func (g *BountyScopeGovernor) NewScopedHTTPClient() *http.Client {
 			if err != nil {
 				host = address
 			}
-			ip := net.ParseIP(host)
+			ip := NormalizeIP(host)
 			if ip != nil {
 				if err := g.CheckIPScope(ip); err != nil {
 					return fmt.Errorf("%w: %v", ErrDialTimeRoEViolation, err)
@@ -409,6 +447,17 @@ func (g *BountyScopeGovernor) NewScopedHTTPClient() *http.Client {
 	return &http.Client{
 		Transport: transport,
 		Timeout:   30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if req != nil && req.URL != nil {
+				if ok, reason := g.ValidateTarget(req.URL.String()); !ok {
+					return fmt.Errorf("%w: redirect blocked (%s)", ErrBountyOutOfScope, reason)
+				}
+			}
+			return nil
+		},
 	}
 }
 

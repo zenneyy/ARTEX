@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BotIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon, RotateCcwIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -39,6 +39,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
 
+import { PlanReviewSheet } from "./plan-review-sheet";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
@@ -211,10 +212,12 @@ function TaskDetailInner() {
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState("sessions");
+  const [tab, setTab] = React.useState(searchParams.get("tab") || "sessions");
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [restarting, setRestarting] = React.useState(false);
+  const [restartOpen, setRestartOpen] = React.useState(false);
 
   React.useEffect(() => {
     api
@@ -223,9 +226,27 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
+  // 任务不存在时停止**所有**与该任务相关的轮询。
+  //
+  // 为什么：任务被删/归档后，/api/tasks/{id} 一直返回 404，但页面仍每 5 秒
+  // 拉一次 —— 实测一个已删除的任务详情页在 50 秒内发了 10 次 404（外加同样
+  // 次数的 stats 404），全程没有任何信息量。UI 本来就能显示「任务已被删除」
+  // （见下面的 !task 分支），所以停掉轮询不会丢任何用户可见的信息。
+  //
+  // 只在 404（资源确实不存在）时停：网络抖动、5xx 属于临时故障，继续重试。
+  //
+  // 这个标志是**共享**的：本页有两处与任务相关的轮询（任务本身 + 该任务的
+  // 待审批数），两处都要停——漏一处就等于没修。
+  // 用 state 而不是 ref：两个轮询（任务本身 + 该任务的待审批数）是两个独立
+  // 的 effect，用 ref 的话「谁先拿到 404」就变成竞态——拦截那个 API 对不存在的
+  // 任务返回的是 200 空列表（不是 404），它自己永远发现不了任务没了。
+  // 做成 state 后，任务轮询一旦确认缺失，另一个 effect 立即重建并停掉。
+  const [taskMissing, setTaskMissing] = React.useState(false);
+
   React.useEffect(() => {
+    if (taskMissing) return;
     let alive = true;
-    const load = () =>
+    const load = () => {
       api
         .interceptTask(id)
         .then((rows) => {
@@ -234,17 +255,21 @@ function TaskDetailInner() {
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
+    };
     void load();
     const t = setInterval(load, 5000);
     return () => {
       alive = false;
       clearInterval(t);
     };
-  }, [id]);
+  }, [id, taskMissing]);
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
     if (taskLoadInFlight.current === id) return;
+    // 任务已确认不存在 → 不再拉。taskMissing 进依赖后，这个 useCallback 会重建，
+    // 上面的 effect 也会随之重建（用的是新的 load），轮询就此停下。
+    if (taskMissing) return;
     taskLoadInFlight.current = id;
     Promise.all([api.task(id), api.stats(id).catch(() => null)])
       .then(([task, s]) => {
@@ -260,9 +285,15 @@ function TaskDetailInner() {
         }
         setTask(base);
         setPaused(at?.paused ?? base.paused ?? false);
+        setAutopilot(Boolean(base.autopilot));
       })
-      .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
+      .catch((err: unknown) => {
+        const status = (err as { status?: number } | null)?.status;
+        if (status === 404) {
+          // 任务真的不在了：停轮询，UI 显示「已被删除」。
+          setTaskMissing(true);
+        }
+        // 其他错误（含 5xx/网络）保留上一次渲染状态，下一轮继续试。
       })
       .finally(() => {
         if (taskLoadInFlight.current === id) {
@@ -270,12 +301,33 @@ function TaskDetailInner() {
           setLoaded(true);
         }
       });
-  }, [id]);
+  }, [id, taskMissing]);
   React.useEffect(() => {
     load();
     const timer = setInterval(load, 5000);
     return () => clearInterval(timer);
   }, [load]);
+
+  const [autopilot, setAutopilot] = React.useState(false);
+  const [togglingAutopilot, setTogglingAutopilot] = React.useState(false);
+  const [planReviewOpen, setPlanReviewOpen] = React.useState(false);
+
+  async function toggleAutopilot() {
+    if (!task) return;
+    const next = !autopilot;
+    setTogglingAutopilot(true);
+    try {
+      // 开启时顺带 resume：暂停/排队中的任务一键继续，这就是「一键推进」。
+      const r = await api.setTaskAutopilot(task.id, next, next);
+      setAutopilot(next);
+      if (r.resumed) setPaused(false);
+      toast.success(next ? (r.resumed ? "已开启自主推进并恢复任务" : "已开启自主推进") : "已关闭自主推进");
+    } catch (e) {
+      toast.error(`操作失败：${(e as Error).message}`);
+    } finally {
+      setTogglingAutopilot(false);
+    }
+  }
 
   async function togglePause() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
@@ -299,6 +351,25 @@ function TaskDetailInner() {
     } catch (error) {
       toast.error(`归档失败：${(error as Error).message}`);
       setArchiving(false);
+    }
+  }
+
+  // 超时任务重启（issue #110）：timeout → running 续跑，图谱/发现保留。
+  // 后端对非 timeout 状态返回 409 兜底重复点击，这里照常 load() 回显最新状态。
+  async function restartTask() {
+    if (!task || restarting) return;
+    setRestarting(true);
+    try {
+      const result = await api.restartTask(task.id);
+      toast.success(
+        `任务已重新启动${result.reset_intents > 0 ? `，${result.reset_intents} 条残留意图已重置` : ""}`,
+      );
+      setRestartOpen(false);
+      load();
+    } catch (e) {
+      toast.error(`重新启动失败：${(e as Error).message}`);
+    } finally {
+      setRestarting(false);
     }
   }
 
@@ -367,9 +438,13 @@ function TaskDetailInner() {
             {task.id}
           </code>
           <Separator orientation="vertical" className="mx-1 hidden h-4 sm:block" />
-          <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
-          <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
-          {canArchive ? (
+          <span className="hidden sm:inline-flex">
+            <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          </span>
+          <span className="hidden sm:inline-flex">
+            <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          </span>
+          <span className="hidden sm:inline-flex">{canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
               <AlertDialogContent>
@@ -394,14 +469,74 @@ function TaskDetailInner() {
               <TooltipContent>{archiveDisabledReason}</TooltipContent>
             </Tooltip>
           )}
+          </span>
+          <Button
+            size="sm"
+            variant={autopilot ? "default" : "outline"}
+            onClick={toggleAutopilot}
+            disabled={terminal || togglingAutopilot}
+            title="自主推进：停滞自动重规划、目标未达成不收尾、deadline 自动延长（审批门照常生效）"
+          >
+            <BotIcon className="size-4" />
+            {autopilot ? "自主推进中" : "自主推进"}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => setPlanReviewOpen(true)}
+            disabled={terminal}
+            title="规划纠偏：调整优先级、暂停/恢复待领意图、纠偏或终止运行中意图，并把新方向作为提案交给规划者"
+          >
+            <BrainIcon className="size-4" />
+            规划纠偏
+          </Button>
           <Button size="sm" variant={controlVariant} onClick={togglePause} disabled={terminal}>
             {controlIcon}
             {controlLabel}
           </Button>
+          {/* 超时任务重启（issue #110）：仅 timeout 渲染；AlertDialog 二次确认。 */}
+          {task.status === "timeout" && (
+            <AlertDialog open={restartOpen} onOpenChange={(next) => !restarting && setRestartOpen(next)}>
+              <AlertDialogTrigger asChild>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={restarting}
+                  aria-label={`重新启动超时任务 #${task.id}`}
+                  title="重新启动：超时预算重置后继续探索，图谱与发现保留"
+                >
+                  <RotateCcwIcon data-icon="inline-start" />
+                  重新启动
+                </Button>
+              </AlertDialogTrigger>
+              <AlertDialogContent>
+                <AlertDialogHeader>
+                  <AlertDialogTitle>重新启动超时任务 #{task.id}？</AlertDialogTitle>
+                  <AlertDialogDescription className="[overflow-wrap:anywhere]">
+                    任务将从超时状态复位为运行中并重新开始探索：超时预算重新计时，残留的进行中意图会被重置为待领。
+                    探索图谱、事实、漏洞与资产全部保留，重启原因与旧的超时预算会记入任务描述。
+                  </AlertDialogDescription>
+                </AlertDialogHeader>
+                <AlertDialogFooter>
+                  <AlertDialogCancel disabled={restarting}>取消</AlertDialogCancel>
+                  <AlertDialogAction disabled={restarting} onClick={() => void restartTask()}>
+                    {restarting && <Spinner data-icon="inline-start" />}
+                    确认重启
+                  </AlertDialogAction>
+                </AlertDialogFooter>
+              </AlertDialogContent>
+            </AlertDialog>
+          )}
         </div>
-        <p className="truncate text-muted-foreground text-xs">{task.goal}</p>
+        {/* 手机端第二行：状态/模型/归档（桌面在首行） */}
+        <div className="flex flex-wrap items-center gap-2 sm:hidden">
+          <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
+          <span className="inline-flex">{archiveTrigger}</span>
+        </div>
+        <p className="line-clamp-2 text-muted-foreground text-xs sm:truncate">{task.goal}</p>
         {/* Tabs */}
-        <div className="no-scrollbar min-w-0 overflow-x-auto">
+        <div className="no-scrollbar min-w-0 overflow-x-auto max-sm:[mask-image:linear-gradient(to_right,#000_88%,transparent)]">
           <TabsList variant="default" className="min-w-max">
             {TABS.map((t) => (
               <TabsTrigger key={t.value} value={t.value}>
@@ -453,6 +588,7 @@ function TaskDetailInner() {
           <ReportTab taskId={id} />
         </TabsContent>
       </div>
+      <PlanReviewSheet taskId={id} open={planReviewOpen} onOpenChange={setPlanReviewOpen} />
     </Tabs>
   );
 }

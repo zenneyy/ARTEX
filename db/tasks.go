@@ -50,6 +50,10 @@ type Task struct {
 	// list_untested_assets、态势里不注入 coverage 块(scope 字段仍保留)。company 关联
 	// (task_scope kind=company)与此开关无关，永不受影响。见 db/task_scope.go。
 	CoverageEnabled bool `json:"coverage_enabled"`
+	AuthConfig          *TaskAuthConfig `json:"auth_config,omitempty"`
+	Autopilot           bool            `json:"autopilot"`
+	AutopilotExtensions int             `json:"autopilot_extensions,omitempty"`
+	PeakHold            bool            `json:"peak_hold,omitempty"`
 }
 
 // TaskDeleteResult reports optional related-data cleanup performed in the same
@@ -156,6 +160,7 @@ type TaskCreateOptions struct {
 	CoverageEnabled *bool
 	// InterceptRules 是任务级资产拦截规则,创建时随任务在同一事务内写入 task_intercept_rules。
 	InterceptRules []TaskInterceptRuleInput
+	AuthConfig     *TaskAuthConfig
 }
 
 // CreateTaskWithOptions creates an exploration, task, direct source relations,
@@ -224,11 +229,18 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 		CompanyIDs:     append([]int64(nil), opts.CompanyIDs...),
 		TimeoutSeconds: opts.TimeoutSeconds, PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		CoverageEnabled: coverageEnabled,
+		AuthConfig:      opts.AuthConfig,
+	}
+	var authJSON any
+	if opts.AuthConfig != nil {
+		if raw, err := opts.AuthConfig.DBValue(); err == nil && len(raw) > 0 {
+			authJSON = string(raw)
+		}
 	}
 	if err := tx.QueryRow(`
-INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled)
-VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9)
-RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
+INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auth_config)
+VALUES ($1,$2,$3,$4,$5,$6,$6,$7,$8,$9,$10)
+RETURNING id, status, paused, created_at`, opts.Name, opts.CategoryID, description, goal, expID, active, opts.TimeoutSeconds, opts.PlanHeartbeatSeconds, coverageEnabled, authJSON).Scan(&t.ID, &t.Status, &t.Paused, &t.CreatedAt); err != nil {
 		return nil, err
 	}
 	if err := insertTaskRelations(tx, t.ID, opts.SourceTaskIDs); err != nil {
@@ -344,13 +356,15 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(auth_config::text,'null'), COALESCE(autopilot,false), COALESCE(autopilot_extensions,0), COALESCE(peak_hold,false)`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
-	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt); err != nil {
+	var authRaw string
+	if err := sc.Scan(&t.ID, &t.Name, &t.CategoryID, &t.CategoryName, &t.Description, &t.Goal, &t.ExplorationID, &t.Status, &t.Paused, &t.Queued, &t.QueuedAt, &t.QueueMode, &t.LLMProfileID, &t.ActiveLLMProfileID, &t.ParentRef, &t.PinnedAt, &t.CreatedAt, &t.CompletedAt, &t.TimeoutSeconds, &t.PlanHeartbeatSeconds, &t.CoverageEnabled, &t.FirstRunAt, &t.DeadlineAt, &authRaw, &t.Autopilot, &t.AutopilotExtensions, &t.PeakHold); err != nil {
 		return nil, err
 	}
+	t.AuthConfig = ParseTaskAuth([]byte(authRaw))
 	t.Pinned = t.PinnedAt != nil
 	return &t, nil
 }
@@ -432,7 +446,34 @@ func (d *DB) GetTask(id int64) (*Task, error) {
 
 // SetPaused persists a task's paused flag.
 func (d *DB) SetPaused(id int64, paused bool) error {
-	_, err := d.Exec(`UPDATE tasks SET paused=$1 WHERE id=$2`, paused, id)
+	_, err := d.Exec(`UPDATE tasks SET
+		paused=$1,
+		paused_at=CASE WHEN $1 THEN COALESCE(paused_at, now()) ELSE NULL END,
+		paused_total_seconds=paused_total_seconds + CASE
+			WHEN NOT $1 AND paused_at IS NOT NULL
+			THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - paused_at))::bigint)
+			ELSE 0
+		END,
+		deadline_at=CASE
+			WHEN NOT $1 AND paused_at IS NOT NULL AND deadline_at IS NOT NULL
+			THEN deadline_at + (now() - paused_at)
+			ELSE deadline_at
+		END
+		WHERE id=$2`, paused, id)
+	return err
+}
+
+// SetPeakHold sets the system-level peak-valley hold.
+func (d *DB) SetPeakHold(id int64, hold bool) error {
+	_, err := d.Exec(`UPDATE tasks SET
+		peak_hold=$1,
+		peak_hold_at=CASE WHEN $1 THEN COALESCE(peak_hold_at, now()) ELSE NULL END,
+		deadline_at=CASE
+			WHEN NOT $1 AND peak_hold_at IS NOT NULL AND deadline_at IS NOT NULL
+			THEN deadline_at + (now() - peak_hold_at)
+			ELSE deadline_at
+		END
+		WHERE id=$2`, hold, id)
 	return err
 }
 
@@ -519,6 +560,30 @@ UPDATE tasks
  WHERE id = $1
  RETURNING deadline_at`, id, timeoutSeconds).Scan(&deadline)
 	return deadline, err
+}
+
+// RestartTimeoutTask flips ONE timeout task back to a runnable state.
+func (d *DB) RestartTimeoutTask(id int64, restartNote string) (bool, error) {
+	res, err := d.Exec(`UPDATE tasks SET
+	status='running',
+	completed_at=NULL,
+	paused=false,
+	paused_at=NULL,
+	queued=false,
+	queued_at=NULL,
+	queue_mode='',
+	peak_hold=false,
+	peak_hold_at=NULL,
+	first_run_at=NULL,
+	deadline_at=NULL,
+	autopilot_extensions=0,
+	description=CASE WHEN $2='' THEN description ELSE description || $2 END
+WHERE id=$1 AND deleted_at IS NULL AND status='timeout'`, id, restartNote)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // DeleteTask preserves the historical behavior: remove the task and its

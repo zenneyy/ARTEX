@@ -16,6 +16,7 @@ type InterceptRule struct {
 	Priority       int       `json:"priority"`
 	MatchTarget    string    `json:"match_target"`
 	MatchType      string    `json:"match_type"`
+	ToolScope      []string  `json:"tool_scope"`
 	Pattern        string    `json:"pattern"`
 	Action         string    `json:"action"`
 	Message        string    `json:"message"`
@@ -24,6 +25,23 @@ type InterceptRule struct {
 	TimeoutAction  string    `json:"timeout_action"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
+}
+
+// InterceptRuleInput carries every editable field of an intercept rule.
+type InterceptRuleInput struct {
+	Name           string
+	MatchTarget    string
+	MatchType      string
+	ToolScope      []string
+	ToolScopeSet   bool
+	Pattern        string
+	Action         string
+	Message        string
+	Priority       int
+	Enabled        bool
+	TimeoutEnabled bool
+	TimeoutSeconds int
+	TimeoutAction  string
 }
 
 // InterceptPending is one row of intercept_pending.
@@ -42,15 +60,28 @@ type InterceptPending struct {
 	CreatedAt      time.Time       `json:"created_at"`
 }
 
-const interceptRuleCols = `id, name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action, created_at, updated_at`
+const interceptRuleCols = `id, name, enabled, priority, match_target, match_type, tool_scope, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action, created_at, updated_at`
 
 func scanInterceptRule(row interface{ Scan(...any) error }) (InterceptRule, error) {
 	var r InterceptRule
+	var scopeRaw []byte
 	err := row.Scan(&r.ID, &r.Name, &r.Enabled, &r.Priority,
-		&r.MatchTarget, &r.MatchType, &r.Pattern, &r.Action, &r.Message,
+		&r.MatchTarget, &r.MatchType, &scopeRaw, &r.Pattern, &r.Action, &r.Message,
 		&r.TimeoutEnabled, &r.TimeoutSeconds, &r.TimeoutAction,
 		&r.CreatedAt, &r.UpdatedAt)
-	return r, err
+	if err != nil {
+		return r, err
+	}
+	if len(scopeRaw) > 0 {
+		var scope []string
+		if json.Unmarshal(scopeRaw, &scope) == nil && scope != nil {
+			r.ToolScope = scope
+		}
+	}
+	if r.ToolScope == nil {
+		r.ToolScope = []string{}
+	}
+	return r, nil
 }
 
 // ListInterceptRules returns all rules ordered by priority DESC then id.
@@ -71,26 +102,43 @@ func (d *DB) ListInterceptRules() ([]InterceptRule, error) {
 	return out, rows.Err()
 }
 
+// toolScopeJSON serializes a rule's tool scope for the JSONB column.
+func toolScopeJSON(scope []string) string {
+	if len(scope) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(scope)
+	if err != nil {
+		return "[]"
+	}
+	return string(b)
+}
+
 // CreateInterceptRule inserts a new rule.
-func (d *DB) CreateInterceptRule(name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
+func (d *DB) CreateInterceptRule(in InterceptRuleInput) (InterceptRule, error) {
 	row := d.QueryRow(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, tool_scope, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
+VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12)
 RETURNING `+interceptRuleCols,
-		name, enabled, priority, matchTarget, matchType, pattern, action, message, timeoutEnabled, timeoutSeconds, timeoutAction)
+		in.Name, in.Enabled, in.Priority, in.MatchTarget, in.MatchType, toolScopeJSON(in.ToolScope),
+		in.Pattern, in.Action, in.Message, in.TimeoutEnabled, in.TimeoutSeconds, in.TimeoutAction)
 	return scanInterceptRule(row)
 }
 
 // UpdateInterceptRule replaces all editable fields of an existing rule.
-func (d *DB) UpdateInterceptRule(id int64, name, matchTarget, matchType, pattern, action, message string, priority int, enabled bool, timeoutEnabled bool, timeoutSeconds int, timeoutAction string) (InterceptRule, error) {
+func (d *DB) UpdateInterceptRule(id int64, in InterceptRuleInput) (InterceptRule, error) {
 	row := d.QueryRow(`
 UPDATE intercept_rules
    SET name=$2, enabled=$3, priority=$4, match_target=$5,
-       match_type=$6, pattern=$7, action=$8, message=$9,
-       timeout_enabled=$10, timeout_seconds=$11, timeout_action=$12
+       match_type=$6,
+       tool_scope = CASE WHEN $7 THEN $8::jsonb ELSE tool_scope END,
+       pattern=$9, action=$10, message=$11,
+       timeout_enabled=$12, timeout_seconds=$13, timeout_action=$14
 WHERE id=$1
 RETURNING `+interceptRuleCols,
-		id, name, enabled, priority, matchTarget, matchType, pattern, action, message, timeoutEnabled, timeoutSeconds, timeoutAction)
+		id, in.Name, in.Enabled, in.Priority, in.MatchTarget, in.MatchType,
+		in.ToolScopeSet, toolScopeJSON(in.ToolScope),
+		in.Pattern, in.Action, in.Message, in.TimeoutEnabled, in.TimeoutSeconds, in.TimeoutAction)
 	return scanInterceptRule(row)
 }
 

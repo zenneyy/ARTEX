@@ -1,0 +1,15 @@
+{
+  "id": "kb-overseas-gambling",
+  "name": "境外博彩 / 黑灰产平台实战条目",
+  "version": "1.0.3",
+  "schema": 1,
+  "license": "CC0-1.0（自写条目；参考来源仅链接）",
+  "review_status": "approved",
+  "sources": [
+    "https://www.infoblox.com/blog/threat-intelligence/2026/10/how-money-laundering-scams-and-espionage-hide-in-a-web-full-of-casino-garbage",
+    "https://www.ohsgaming.com/knowledge-base/casino-api-integration-guide",
+    "https://www.anquanke.com/post/id/208564",
+    "https://owasp.org/www-project-web-security-testing-guide/"
+  ],
+  "entry_count": 17
+}

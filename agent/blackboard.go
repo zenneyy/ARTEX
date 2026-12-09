@@ -2,9 +2,12 @@ package agent
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // IncompleteExploitChain represents a partial chain that is blocked waiting for prerequisites.
@@ -41,6 +44,10 @@ type BlackboardSnapshot struct {
 	MissingRequirements    []string                   `json:"missing_requirements"`
 	Stagnation             StagnationTelemetry        `json:"stagnation"`
 	RecommendedSpecialists []SpecialistRecommendation `json:"recommended_specialists"`
+	RecentFailures         []FailureClassification    `json:"recent_failures,omitempty"`
+	AdaptationDirectives   []string                   `json:"adaptation_directives,omitempty"`
+	HostIntelligence       []HostIntelligenceEntry    `json:"host_intelligence,omitempty"`
+	WinningBypasses        []WinningBypass            `json:"winning_bypasses,omitempty"`
 }
 
 // TaskBlackboard manages real-time blackboard state for an individual active task.
@@ -51,6 +58,17 @@ type TaskBlackboard struct {
 	lastProgressAt            time.Time
 	lastPrimitiveCount        int
 	lastFindingCount          int
+	lastFactCount             int
+	lastAssetCount            int
+	lastCovScore              int
+	promotedChains            map[string]int64
+	settledChains             map[string]bool
+	recentFailures            []FailureClassification
+	adaptationDirectives      []string
+	failureStore              *db.FailureIntelligenceStore
+	failureHydrated           bool
+	failureIntel              map[string]*HostIntelligenceEntry
+	warmTransferKeys          map[string]bool
 }
 
 // NewTaskBlackboard initializes an empty TaskBlackboard.
@@ -58,7 +76,57 @@ func NewTaskBlackboard(taskID int64) *TaskBlackboard {
 	return &TaskBlackboard{
 		taskID:         taskID,
 		lastProgressAt: time.Now(),
+		promotedChains: make(map[string]int64),
+		settledChains:  make(map[string]bool),
 	}
+}
+
+// MarkChainPromoted records an active promoted chain goal ID -> dispatched intent ID.
+func (tb *TaskBlackboard) MarkChainPromoted(goalID string, intentID int64) {
+	if tb == nil || goalID == "" {
+		return
+	}
+	tb.mu.Lock()
+	if tb.promotedChains == nil {
+		tb.promotedChains = make(map[string]int64)
+	}
+	tb.promotedChains[goalID] = intentID
+	tb.mu.Unlock()
+}
+
+// MarkChainSettled suppresses infinite re-dispatch of a chain whose weaponization finished/exhausted.
+func (tb *TaskBlackboard) MarkChainSettled(goalID string) {
+	if tb == nil || goalID == "" {
+		return
+	}
+	tb.mu.Lock()
+	if tb.settledChains == nil {
+		tb.settledChains = make(map[string]bool)
+	}
+	tb.settledChains[goalID] = true
+	delete(tb.promotedChains, goalID)
+	tb.mu.Unlock()
+}
+
+// IsChainSettled reports whether goalID was already settled/exhausted in this task.
+func (tb *TaskBlackboard) IsChainSettled(goalID string) bool {
+	if tb == nil || goalID == "" {
+		return false
+	}
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+	return tb.settledChains[goalID]
+}
+
+// IsChainPromoted reports the active promoted intent ID (if any) for goalID.
+func (tb *TaskBlackboard) IsChainPromoted(goalID string) (int64, bool) {
+	if tb == nil || goalID == "" {
+		return 0, false
+	}
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+	id, ok := tb.promotedChains[goalID]
+	return id, ok && id > 0
 }
 
 // BlackboardRegistry manages active TaskBlackboards across all concurrent tasks.
@@ -101,6 +169,78 @@ func (tb *TaskBlackboard) RecordRound(newPrimitiveCount, newFindingCount int) {
 	}
 }
 
+// RecordExplorationMetrics updates stagnation tracking across primitives, findings, facts, assets, and fuzzer coverage deltas.
+func (tb *TaskBlackboard) RecordExplorationMetrics(newPrimitiveCount, newFindingCount, newFactCount, newAssetCount, daemonCovScore int) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	hasProgress := (newPrimitiveCount > tb.lastPrimitiveCount) ||
+		(newFindingCount > tb.lastFindingCount) ||
+		(newFactCount > tb.lastFactCount) ||
+		(newAssetCount > tb.lastAssetCount) ||
+		(daemonCovScore > tb.lastCovScore)
+
+	tb.lastPrimitiveCount = newPrimitiveCount
+	tb.lastFindingCount = newFindingCount
+	if newFactCount > tb.lastFactCount {
+		tb.lastFactCount = newFactCount
+	}
+	if newAssetCount > tb.lastAssetCount {
+		tb.lastAssetCount = newAssetCount
+	}
+	if daemonCovScore > tb.lastCovScore {
+		tb.lastCovScore = daemonCovScore
+	}
+
+	if hasProgress {
+		tb.consecutiveStagnantRounds = 0
+		tb.lastProgressAt = time.Now()
+	} else {
+		tb.consecutiveStagnantRounds++
+	}
+}
+
+// RecordFailure logs a structured block/failure classification and its concrete strategy-rotation directive.
+func (tb *TaskBlackboard) RecordFailure(fc FailureClassification) {
+	if tb == nil || fc.Class == FailNone {
+		return
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	tb.recentFailures = append(tb.recentFailures, fc)
+	if len(tb.recentFailures) > 12 {
+		tb.recentFailures = tb.recentFailures[len(tb.recentFailures)-12:]
+	}
+	if fc.Directive != "" {
+		tb.appendAdaptationDirectiveLocked(fc.Directive)
+	}
+}
+
+func (tb *TaskBlackboard) appendAdaptationDirectiveLocked(directive string) {
+	if directive == "" {
+		return
+	}
+	for _, d := range tb.adaptationDirectives {
+		if d == directive {
+			return
+		}
+	}
+	tb.adaptationDirectives = append(tb.adaptationDirectives, directive)
+	if len(tb.adaptationDirectives) > 16 {
+		tb.adaptationDirectives = tb.adaptationDirectives[len(tb.adaptationDirectives)-16:]
+	}
+}
+
+// RecordAdaptationDirective appends a deduplicated tactical adaptation directive to the blackboard.
+func (tb *TaskBlackboard) RecordAdaptationDirective(directive string) {
+	if tb == nil || strings.TrimSpace(directive) == "" {
+		return
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	tb.appendAdaptationDirectiveLocked(strings.TrimSpace(directive))
+}
+
 // ResetStagnation resets the stagnant rounds counter upon a successful breakthrough action.
 func (tb *TaskBlackboard) ResetStagnation() {
 	tb.mu.Lock()
@@ -122,8 +262,8 @@ func (tb *TaskBlackboard) StagnationInfo() StagnationTelemetry {
 
 	pivot := "maintain_vector"
 	if isPlateaued {
-		// Cycle breakthrough strategies based on stagnation depth
-		switch tb.consecutiveStagnantRounds % 4 {
+		// Cycle breakthrough strategies across all 7 domain vectors (preserving rounds 4 & 5 slots).
+		switch tb.consecutiveStagnantRounds % 7 {
 		case 0:
 			pivot = "pivot_to_static_cpg"
 		case 1:
@@ -132,6 +272,12 @@ func (tb *TaskBlackboard) StagnationInfo() StagnationTelemetry {
 			pivot = "pivot_to_grammar_fuzzing"
 		case 3:
 			pivot = "pivot_to_auth_matrix_concurrency"
+		case 4:
+			pivot = "pivot_to_burp_manual_repeater_and_oob"
+		case 5:
+			pivot = "pivot_to_api_fuzzbrain"
+		case 6:
+			pivot = "pivot_to_parser_differential"
 		}
 	}
 
@@ -154,71 +300,436 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	if pg != nil {
 		allPrimitives = pg.List()
 	}
+	sort.Slice(allPrimitives, func(i, j int) bool {
+		return allPrimitives[i].ID < allPrimitives[j].ID
+	})
 
 	for _, p := range allPrimitives {
 		summary[string(p.Class)]++
 	}
 
-	availableCaps := make(map[string]Capability)
+	providers := make(map[string][]Primitive)
 	if pg != nil {
-		availableCaps = pg.AvailableCapabilities()
+		providers = pg.AvailableCapabilityProviders()
 	}
 
 	var readyChains []ExploitChain
 	var incompleteChains []IncompleteExploitChain
 	missingSet := make(map[string]bool)
+	readyGoalSeen := make(map[string]bool)
+	stepUsed := make(map[string]bool)
 
-	// Evaluate chains toward high-impact goals (Code Execution, Auth Bypass, Arbitrary Write)
-	goalClasses := []PrimitiveClass{ClassCodeExecution, ClassAuthBypass, ClassArbitraryWrite}
-	for _, goal := range allPrimitives {
-		isGoal := false
-		for _, gc := range goalClasses {
-			if goal.Class == gc {
-				isGoal = true
-				break
-			}
-		}
-		if !isGoal {
+	var memPrims, infoLeakPrims, ssrfPrims, authPrims, arbWritePrims, rcePrims []Primitive
+	var credPrims, privescPrims, latPrims []Primitive
+	for _, p := range allPrimitives {
+		if strings.EqualFold(p.State, "mitigated") {
 			continue
 		}
+		switch p.Class {
+		case ClassMemoryCorruption:
+			memPrims = append(memPrims, p)
+		case ClassInfoLeak, ClassArbitraryRead:
+			infoLeakPrims = append(infoLeakPrims, p)
+		case ClassSSRFPivot:
+			ssrfPrims = append(ssrfPrims, p)
+		case ClassAuthBypass:
+			authPrims = append(authPrims, p)
+		case ClassArbitraryWrite:
+			arbWritePrims = append(arbWritePrims, p)
+		case ClassCodeExecution, ClassXSS:
+			rcePrims = append(rcePrims, p)
+		case ClassCredentialReuse:
+			credPrims = append(credPrims, p)
+		case ClassPrivEsc:
+			privescPrims = append(privescPrims, p)
+		case ClassLateralMovement:
+			latPrims = append(latPrims, p)
+		}
+	}
 
-		// Check requirements
-		var unsatisfied []Requirement
-		var satisfiedSteps []Primitive
-
-		for _, req := range goal.Requires {
+	// Recursive helper to inspect incomplete dependency subtrees when ResolveChainDependencies fails
+	var collectMissing func(p Primitive, vis map[string]bool) ([]Primitive, []Requirement)
+	collectMissing = func(p Primitive, vis map[string]bool) ([]Primitive, []Requirement) {
+		if vis[p.ID] || strings.EqualFold(p.State, "mitigated") {
+			return nil, nil
+		}
+		nextVis := cloneVisitedMap(vis)
+		nextVis[p.ID] = true
+		var sat []Primitive
+		var unsat []Requirement
+		for _, req := range p.Requires {
 			key := fmt.Sprintf("%s:%s", strings.ToUpper(req.Type), strings.ToUpper(req.Key))
-			if cap, ok := availableCaps[key]; ok {
-				// Find primitive that yields this cap
-				for _, cand := range allPrimitives {
-					for _, y := range cand.Yields {
-						if strings.EqualFold(y.Type, cap.Type) && strings.EqualFold(y.Key, cap.Key) {
-							satisfiedSteps = append(satisfiedSteps, cand)
-							break
-						}
-					}
-				}
-			} else {
-				unsatisfied = append(unsatisfied, req)
+			cands := providers[key]
+			if len(cands) == 0 {
+				unsat = append(unsat, req)
 				missingSet[key] = true
+				continue
+			}
+			var branchSat []Primitive
+			branchOK := false
+			for _, cand := range cands {
+				if cand.ID == p.ID {
+					continue
+				}
+				subSat, subUnsat := collectMissing(cand, nextVis)
+				branchSat = append(branchSat, subSat...)
+				branchSat = append(branchSat, cand)
+				if len(subUnsat) == 0 {
+					branchOK = true
+					break
+				}
+				unsat = append(unsat, subUnsat...)
+			}
+			if branchOK {
+				sat = append(sat, branchSat...)
+			} else if len(branchSat) > 0 {
+				sat = append(sat, branchSat...)
 			}
 		}
+		return sat, unsat
+	}
 
-		if len(unsatisfied) == 0 {
-			readyChains = append(readyChains, ExploitChain{
-				GoalPrimitive: goal,
-				Steps:         satisfiedSteps,
-				TotalSteps:    len(satisfiedSteps) + 1,
-				Ready:         true,
-			})
-		} else {
+	// Pass 1: Evaluate transitive N-hop chains for primary top-tier exploit goal classes.
+	// Track primitives consumed inside a READY chain separately from incomplete chains so
+	// an unfulfilled explicit Requires list never poisons Pass 2 compositional synthesis.
+	primaryGoalClasses := []PrimitiveClass{
+		ClassLateralMovement, ClassCodeExecution, ClassPrivEsc,
+		ClassArbitraryWrite, ClassAuthBypass, ClassCredentialReuse, ClassSSRFPivot, ClassXSS,
+	}
+	trivialIdx := make(map[string]int)
+	evalGoalClass := func(goal Primitive) {
+		if strings.EqualFold(goal.State, "mitigated") || strings.EqualFold(goal.State, "consumed") || tb.IsChainSettled(goal.ID) {
+			return
+		}
+		if readyGoalSeen[goal.ID] {
+			return
+		}
+		if pg != nil {
+			if steps, ok := pg.ResolveChainDependencies(goal); ok && len(steps) > 0 {
+				idx := len(readyChains)
+				readyChains = append(readyChains, ExploitChain{
+					GoalPrimitive: goal,
+					Steps:         steps,
+					TotalSteps:    len(steps),
+					Ready:         true,
+				})
+				readyGoalSeen[goal.ID] = true
+				if len(steps) == 1 && len(goal.Requires) == 0 {
+					trivialIdx[goal.ID] = idx
+				} else {
+					stepUsed[goal.ID] = true
+					for _, st := range steps {
+						stepUsed[st.ID] = true
+					}
+				}
+				return
+			}
+		}
+		sat, unsat := collectMissing(goal, make(map[string]bool))
+		if len(unsat) > 0 {
 			incompleteChains = append(incompleteChains, IncompleteExploitChain{
 				GoalPrimitive:           goal,
-				SatisfiedSteps:          satisfiedSteps,
-				UnsatisfiedRequirements: unsatisfied,
+				SatisfiedSteps:          sat,
+				UnsatisfiedRequirements: unsat,
 			})
 		}
 	}
+
+	for _, goal := range allPrimitives {
+		for _, gc := range primaryGoalClasses {
+			if goal.Class == gc {
+				evalGoalClass(goal)
+				break
+			}
+		}
+	}
+
+	// Host/AssetID isolation + explicit cross-host pivot allowance for Pass-2 compositional chaining.
+	primitiveHostScope := func(p Primitive) string {
+		if p.AssetID > 0 {
+			return fmt.Sprintf("asset:%d", p.AssetID)
+		}
+		for _, k := range []string{"url", "target", "host", "origin_url"} {
+			if raw, ok := p.Context[k].(string); ok && strings.TrimSpace(raw) != "" {
+				if h := extractHostFromRawURL(raw); h != "" {
+					return strings.ToLower(h)
+				}
+			}
+		}
+		for _, y := range p.Yields {
+			if strings.Contains(y.Value, "://") {
+				if h := extractHostFromRawURL(y.Value); h != "" {
+					return strings.ToLower(h)
+				}
+			}
+		}
+		return ""
+	}
+	sameHostOrCrossBridge := func(from, to Primitive) bool {
+		hf := primitiveHostScope(from)
+		ht := primitiveHostScope(to)
+		if hf == "" || ht == "" || hf == ht {
+			return true
+		}
+		return from.Class == ClassSSRFPivot || from.Class == ClassCredentialReuse || from.Class == ClassLateralMovement || from.Class == ClassCodeExecution
+	}
+	requiresSatisfiedBy := func(target Primitive, prefix []Primitive) (bool, []Requirement) {
+		if len(target.Requires) == 0 {
+			return true, nil
+		}
+		if pg != nil {
+			if _, ok := pg.ResolveChainDependencies(target); ok {
+				return true, nil
+			}
+		}
+		supplied := map[string]bool{}
+		for _, p := range prefix {
+			for _, y := range p.Yields {
+				supplied[fmt.Sprintf("%s:%s", strings.ToUpper(y.Type), strings.ToUpper(y.Key))] = true
+			}
+		}
+		var missingReqs []Requirement
+		for _, r := range target.Requires {
+			rk := fmt.Sprintf("%s:%s", strings.ToUpper(r.Type), strings.ToUpper(r.Key))
+			if !supplied[rk] && len(providers[rk]) == 0 {
+				missingReqs = append(missingReqs, r)
+			}
+		}
+		return len(missingReqs) == 0, missingReqs
+	}
+
+	// Pass 2: General cross-domain N-hop compositional synthesis (up to 6 hops) across primitives.
+	// Transition graph edges model realistic multi-stage attack composition across binary, web, auth, and cloud.
+	compEdgeOK := func(from, to PrimitiveClass) bool {
+		switch from {
+		case ClassSSRFPivot:
+			return to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassMemoryCorruption || to == ClassXSS
+		case ClassInfoLeak, ClassArbitraryRead:
+			return to == ClassMemoryCorruption || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS
+		case ClassCredentialReuse:
+			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS
+		case ClassAuthBypass:
+			return to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassSSRFPivot || to == ClassLateralMovement || to == ClassXSS
+		case ClassXSS:
+			return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassInfoLeak
+		case ClassPrivEsc:
+			return to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement
+		case ClassMemoryCorruption:
+			return to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassPrivEsc
+		case ClassArbitraryWrite:
+			return to == ClassCodeExecution || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassXSS
+		case ClassCodeExecution:
+			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassInfoLeak || to == ClassArbitraryRead
+		case ClassLateralMovement:
+			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassArbitraryRead || to == ClassInfoLeak || to == ClassSSRFPivot
+		}
+		return false
+	}
+
+	supersededTrivial := make(map[string]bool)
+	appendCompositional := func(goal Primitive, steps []Primitive) {
+		if goal.ID == "" || stepUsed[goal.ID] || strings.EqualFold(goal.State, "consumed") || tb.IsChainSettled(goal.ID) {
+			return
+		}
+		tIdx, wasTrivial := trivialIdx[goal.ID]
+		if readyGoalSeen[goal.ID] && !wasTrivial {
+			return
+		}
+		readyGoalSeen[goal.ID] = true
+		stepUsed[goal.ID] = true
+		chainSteps := make([]Primitive, 0, len(steps)+1)
+		seenStep := make(map[string]bool)
+		for _, st := range steps {
+			if !seenStep[st.ID] && st.ID != goal.ID {
+				seenStep[st.ID] = true
+				stepUsed[st.ID] = true
+				if _, isTriv := trivialIdx[st.ID]; isTriv {
+					supersededTrivial[st.ID] = true
+				}
+				chainSteps = append(chainSteps, st)
+			}
+		}
+		chainSteps = append(chainSteps, goal)
+		composed := ExploitChain{
+			GoalPrimitive: goal,
+			Steps:         chainSteps,
+			TotalSteps:    len(chainSteps),
+			Ready:         true,
+		}
+		if wasTrivial {
+			delete(trivialIdx, goal.ID)
+			readyChains[tIdx] = composed
+		} else {
+			readyChains = append(readyChains, composed)
+		}
+	}
+
+	// Try multi-hop longest composition ending at highest-impact targets first
+	compPools := [][]Primitive{latPrims, rcePrims, privescPrims, arbWritePrims, memPrims, credPrims, authPrims}
+	seedComps := make([]Primitive, 0, len(allPrimitives))
+	for _, p := range allPrimitives {
+		if strings.EqualFold(p.State, "mitigated") {
+			continue
+		}
+		seedComps = append(seedComps, p)
+	}
+	for _, pool := range compPools {
+		for _, target := range pool {
+			_, isTrivial := trivialIdx[target.ID]
+			if strings.EqualFold(target.State, "consumed") || tb.IsChainSettled(target.ID) || stepUsed[target.ID] || (readyGoalSeen[target.ID] && !isTrivial) {
+				continue
+			}
+			// Bounded DFS to build up to 5 prerequisite compositional steps (6+ hops total) -> target
+			var bestPrefix []Primitive
+			var dfs func(cur PrimitiveClass, curPrim Primitive, path []Primitive, used map[string]bool)
+			dfs = func(cur PrimitiveClass, curPrim Primitive, path []Primitive, used map[string]bool) {
+				if len(path) >= 5 {
+					return
+				}
+				for _, cand := range seedComps {
+					if cand.ID == target.ID || used[cand.ID] || stepUsed[cand.ID] {
+						continue
+					}
+					if !compEdgeOK(cand.Class, cur) || !sameHostOrCrossBridge(cand, curPrim) {
+						continue
+					}
+					nextPath := make([]Primitive, 0, len(path)+1)
+					nextPath = append(nextPath, cand)
+					nextPath = append(nextPath, path...)
+					if len(nextPath) > len(bestPrefix) {
+						bestPrefix = nextPath
+					}
+					used[cand.ID] = true
+					dfs(cand.Class, cand, nextPath, used)
+					delete(used, cand.ID)
+				}
+			}
+			dfs(target.Class, target, nil, map[string]bool{target.ID: true})
+			if len(bestPrefix) > 0 {
+				if okReq, missingReqs := requiresSatisfiedBy(target, bestPrefix); okReq {
+					appendCompositional(target, bestPrefix)
+				} else {
+					alreadyInc := false
+					for _, ic := range incompleteChains {
+						if ic.GoalPrimitive.ID == target.ID {
+							alreadyInc = true
+							break
+						}
+					}
+					if !alreadyInc {
+						incompleteChains = append(incompleteChains, IncompleteExploitChain{
+							GoalPrimitive:           target,
+							SatisfiedSteps:          bestPrefix,
+							UnsatisfiedRequirements: missingReqs,
+						})
+					}
+				}
+			}
+		}
+	}
+
+	if len(supersededTrivial) > 0 {
+		filtered := readyChains[:0]
+		for _, ch := range readyChains {
+			if ch.TotalSteps == 1 && supersededTrivial[ch.GoalPrimitive.ID] {
+				continue
+			}
+			filtered = append(filtered, ch)
+		}
+		readyChains = filtered
+	}
+
+	if len(memPrims) > 0 && len(infoLeakPrims) > 0 {
+		for _, mp := range memPrims {
+			if strings.EqualFold(mp.State, "consumed") || tb.IsChainSettled(mp.ID) || stepUsed[mp.ID] || readyGoalSeen[mp.ID] {
+				continue
+			}
+			for _, ip := range infoLeakPrims {
+				if !strings.EqualFold(ip.State, "consumed") && sameHostOrCrossBridge(ip, mp) {
+					if okReq, _ := requiresSatisfiedBy(mp, []Primitive{ip}); okReq {
+						appendCompositional(mp, []Primitive{ip})
+						break
+					}
+				}
+			}
+		}
+	}
+	if len(authPrims) > 0 && len(infoLeakPrims) > 0 {
+		for _, ap := range authPrims {
+			if strings.EqualFold(ap.State, "consumed") || tb.IsChainSettled(ap.ID) || stepUsed[ap.ID] || readyGoalSeen[ap.ID] {
+				continue
+			}
+			for _, ip := range infoLeakPrims {
+				if !strings.EqualFold(ip.State, "consumed") && sameHostOrCrossBridge(ip, ap) {
+					if okReq, _ := requiresSatisfiedBy(ap, []Primitive{ip}); okReq {
+						appendCompositional(ap, []Primitive{ip})
+						break
+					}
+				}
+			}
+		}
+	}
+	if len(ssrfPrims) > 0 && len(authPrims) > 0 {
+		for _, sp := range ssrfPrims {
+			if strings.EqualFold(sp.State, "consumed") || tb.IsChainSettled(sp.ID) {
+				continue
+			}
+			for _, ap := range authPrims {
+				if !strings.EqualFold(ap.State, "consumed") && !tb.IsChainSettled(ap.ID) && !stepUsed[ap.ID] && !readyGoalSeen[ap.ID] && sameHostOrCrossBridge(sp, ap) {
+					if okReq, _ := requiresSatisfiedBy(ap, []Primitive{sp}); okReq {
+						appendCompositional(ap, []Primitive{sp})
+					}
+				}
+			}
+		}
+	}
+
+	// Pass 3: Include standalone ARBITRARY_READ, MEMORY_CORRUPTION, PRIV_ESC, LATERAL, CREDENTIAL_REUSE,
+	// and high-signal secret INFO_LEAK primitives not already covered by an upstream ready chain.
+	isHighSignalSecretLeak := func(p Primitive) bool {
+		if p.Class != ClassInfoLeak {
+			return false
+		}
+		for _, y := range p.Yields {
+			u := strings.ToUpper(y.Type + "_" + y.Key)
+			if strings.Contains(u, "SECRET") || strings.Contains(u, "CREDENTIAL") || strings.Contains(u, "AWS") ||
+				strings.Contains(u, "AZURE") || strings.Contains(u, "JWT") || strings.Contains(u, "KEY") ||
+				strings.Contains(u, "TOKEN") || strings.Contains(u, "PASSWORD") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, goal := range allPrimitives {
+		if goal.Class != ClassArbitraryRead && goal.Class != ClassMemoryCorruption &&
+			goal.Class != ClassCredentialReuse && goal.Class != ClassPrivEsc &&
+			goal.Class != ClassLateralMovement && !isHighSignalSecretLeak(goal) {
+			continue
+		}
+		if stepUsed[goal.ID] || readyGoalSeen[goal.ID] {
+			continue
+		}
+		evalGoalClass(goal)
+	}
+
+	// Rank ReadyChains deterministically by confidence reliability (verified/confirmed/certain > observed/firm > inferred/tentative) & hop count
+	confRank := func(c string) int {
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "verified", "confirmed", "certain":
+			return 3
+		case "observed", "firm":
+			return 2
+		default:
+			return 1
+		}
+	}
+	sort.SliceStable(readyChains, func(i, j int) bool {
+		ci, cj := confRank(readyChains[i].GoalPrimitive.Confidence), confRank(readyChains[j].GoalPrimitive.Confidence)
+		if ci != cj {
+			return ci > cj
+		}
+		return readyChains[i].TotalSteps > readyChains[j].TotalSteps
+	})
 
 	var missingList []string
 	for m := range missingSet {
@@ -261,6 +772,19 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			Reason:       fmt.Sprintf("Plateau detected (score: %.2f); trigger concolic symbolic execution or structured mutator.", stagnation.StagnationScore),
 		})
 	}
+	if len(incompleteChains) > 0 {
+		first := incompleteChains[0]
+		missingDesc := "prerequisite_capability"
+		if len(first.UnsatisfiedRequirements) > 0 {
+			missingDesc = fmt.Sprintf("%s:%s", first.UnsatisfiedRequirements[0].Type, first.UnsatisfiedRequirements[0].Key)
+		}
+		recs = append(recs, SpecialistRecommendation{
+			Role:         RoleExploitArchitect,
+			Priority:     9,
+			TargetVector: "bridge_incomplete_chains",
+			Reason:       fmt.Sprintf("%d incomplete chain(s) awaiting prerequisites (e.g. %s missing %s); invoke blackboard_bridge_chains.", len(incompleteChains), first.GoalPrimitive.Name, missingDesc),
+		})
+	}
 	if len(recs) == 0 {
 		recs = append(recs, SpecialistRecommendation{
 			Role:         RoleRecon,
@@ -269,6 +793,25 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			Reason:       "Initial attack surface discovery and SPA endpoint mapping.",
 		})
 	}
+
+	var hostEntries []HostIntelligenceEntry
+	var winning []WinningBypass
+	for _, entry := range tb.failureIntel {
+		cp := *entry
+		cp.FailedTechniques = append([]string(nil), entry.FailedTechniques...)
+		if entry.WinningBypass != nil {
+			wb := *entry.WinningBypass
+			cp.WinningBypass = &wb
+			winning = append(winning, wb)
+		}
+		hostEntries = append(hostEntries, cp)
+	}
+	sort.Slice(hostEntries, func(i, j int) bool {
+		return hostEntries[i].UpdatedAt > hostEntries[j].UpdatedAt
+	})
+	sort.Slice(winning, func(i, j int) bool {
+		return winning[i].Confidence > winning[j].Confidence
+	})
 
 	return BlackboardSnapshot{
 		TaskID:                 tb.taskID,
@@ -279,5 +822,9 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		MissingRequirements:    missingList,
 		Stagnation:             stagnation,
 		RecommendedSpecialists: recs,
+		RecentFailures:         append([]FailureClassification(nil), tb.recentFailures...),
+		AdaptationDirectives:   append([]string(nil), tb.adaptationDirectives...),
+		HostIntelligence:       hostEntries,
+		WinningBypasses:        winning,
 	}
 }

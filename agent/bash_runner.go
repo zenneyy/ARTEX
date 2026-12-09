@@ -153,9 +153,10 @@ func runHardenedBash(ctx context.Context, input json.RawMessage, tc *actool.Tool
 		return actool.Text(out), nil
 	}
 
-	// Local runner mode: delegate to norma Bash when tc.Tasks is wired (preserving TaskOutput
-	// and auto-background semantics) with strictly scrubbed tc.Env, or sandbox.LocalRunner otherwise.
-	if tc != nil && tc.Tasks != nil && !actool.BackgroundTasksDisabled() {
+	// Local runner mode: only delegate to norma Bash when bwrap is unavailable AND
+	// tc.Tasks is wired (preserving TaskOutput). Whenever bwrap is available, enforce
+	// namespace containment through sandbox.LocalRunner.
+	if tc != nil && tc.Tasks != nil && !actool.BackgroundTasksDisabled() && !sandbox.ProbeBwrap() {
 		scrubbedTC := *tc
 		scrubbedTC.Env = cleanEnv
 		return actool.NewBash().Call(ctx, input, &scrubbedTC)

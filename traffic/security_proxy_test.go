@@ -122,3 +122,14 @@ func TestProxy_AuthSSRFAndHeaderStripping(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyAddrAdvertiseHostOverride(t *testing.T) {
+	trWildcard := &Traffic{addr: "0.0.0.0:8788"}
+	if got := trWildcard.ProxyAddr(); got != "http://0.0.0.0:8788" {
+		t.Fatalf("expected unoverridden wildcard proxy to preserve address, got %q", got)
+	}
+	t.Setenv("ARTEX_PROXY_ADVERTISE_HOST", "artex")
+	if got := trWildcard.ProxyAddr(); got != "http://artex:8788" {
+		t.Fatalf("expected ARTEX_PROXY_ADVERTISE_HOST override, got %q", got)
+	}
+}

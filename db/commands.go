@@ -77,13 +77,24 @@ ORDER BY total DESC, tool ASC`, args...)
 	return out, rows.Err()
 }
 
+// maxListPageSize bounds list page sizes across list endpoints.
+const maxListPageSize = 500
+
+func clampListSize(size, def int) int {
+	if size <= 0 {
+		size = def
+	}
+	if size > maxListPageSize {
+		size = maxListPageSize
+	}
+	return size
+}
+
 // ListCommands returns tool executions (tool_use + paired tool_result) across all
 // explorations, with optional filtering and pagination. Covers every tool, not
 // just Bash; q matches the tool name or its input.
 func (d *DB) ListCommands(expID *int64, q string, page, size int) ([]CommandRecord, int, error) {
-	if size <= 0 {
-		size = 50
-	}
+	size = clampListSize(size, 50)
 	if page < 0 {
 		page = 0
 	}
@@ -220,9 +231,7 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
 
 // ListLLMRecords returns paginated LLM records with optional filters.
 func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMRecord, int, error) {
-	if size <= 0 {
-		size = 50
-	}
+	size = clampListSize(size, 50)
 	if page < 0 {
 		page = 0
 	}

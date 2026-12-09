@@ -133,7 +133,22 @@ def generate_harness_body(func_info: dict, lifecycle_info: dict = None) -> tuple
         init_call = f"    void *ctx = {lifecycle_info['init_func']}();"
         lines.insert(0, init_call)
         lines.insert(1, "    if (!ctx) return 0;")
-        # Replace first argument or append context handle if needed
+        # Inject ctx into any context/struct handle parameter slot, or fallback first arg/arg_ctx
+        injected_ctx = False
+        for i, p in enumerate(params):
+            role = str(p.get("role") or "")
+            p_type = str(p.get("type") or "void *")
+            pname = str(p.get("name") or "").lower()
+            if role in ("CONTEXT_HANDLE", "STRUCT_POINTER") or "ctx" in pname or "handle" in pname or "state" in pname:
+                call_args[i] = f"({p_type})ctx" if p_type and p_type != "void *" else "ctx"
+                injected_ctx = True
+                break
+        if not injected_ctx:
+            if not call_args:
+                call_args = ["ctx"]
+            elif lifecycle_info.get("pass_ctx_first", True):
+                p0_type = str(params[0].get("type") or "void *") if params else "void *"
+                call_args[0] = f"({p0_type})ctx" if p0_type != "void *" else "ctx"
         lines.append(f"    {func_name}({', '.join(call_args)});")
         lines.append(f"    {lifecycle_info['cleanup_func']}(ctx);")
     else:

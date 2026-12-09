@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/guard"
 )
 
 func TestWorkerTools_IncludesAuthConcurrency(t *testing.T) {
@@ -124,6 +126,14 @@ func TestAuthMatrix_ToolExecution(t *testing.T) {
 	_ = os.WriteFile(rolesPath, rolesBytes, 0644)
 
 	ts := NewToolSet(nil, "auth-test")
+	ts.SetTaskID(88101)
+	if _, serr := SetTaskBountyPolicy(88101, guard.BountyScopePolicy{
+		ProgramName:     "auth-test-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); serr != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", serr)
+	}
 	matrixTool := ts.webTestAuthMatrix()
 
 	input := fmt.Sprintf(`{
@@ -205,6 +215,14 @@ func TestRaceCondition_ToolExecution(t *testing.T) {
 	outPath := filepath.Join(tmpDir, "race_report.json")
 
 	ts := NewToolSet(nil, "race-test")
+	ts.SetTaskID(88102)
+	if _, serr := SetTaskBountyPolicy(88102, guard.BountyScopePolicy{
+		ProgramName:     "race-test-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); serr != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", serr)
+	}
 	raceTool := ts.webTestRaceCondition()
 
 	input := fmt.Sprintf(`{

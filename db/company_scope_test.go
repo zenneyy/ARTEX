@@ -14,11 +14,23 @@ func TestParseScopeLine(t *testing.T) {
 		wantErr bool
 	}{
 		{"example.com", "domain", false},
+		{"*.example.com", "domain", false},
+		{"*.api.example.com", "domain", false},
+		{"*.*.example.com", "domain", false},
 		{"https://sub.example.com/path", "domain", false},
+		{"https://*.example.com/api/*", "domain", false},
+		{"https://api.example.com/*", "domain", false},
 		{"1.2.3.4", "ip", false},
 		{"10.0.0.0/8", "", true}, // over-broad IPv4 (< /16)
 		{"198.51.100.0/24", "cidr", false},
 		{"co.uk", "", true}, // bare public suffix
+		{"*.com", "", true}, // wildcard bare public suffix
+		{"*.co.uk", "", true},
+		{"*", "", true},
+		{"*.*", "", true},
+		{"foo*.example.com", "", true},
+		{"api.*.example.com", "", true},
+		{"*.203.0.113.10", "", true},
 		{"not a host", "", true},
 		{"1.2.3.1-1.2.3.9", "", true}, // ranges must be CIDR
 	}
@@ -49,7 +61,19 @@ func TestParseAutoScopeLine(t *testing.T) {
 		wantErr    bool
 	}{
 		{name: "domain", input: "example.com", kind: "domain", normalized: "example.com"},
+		{name: "wildcard root", input: "*.example.com", kind: "domain", normalized: "example.com"},
+		{name: "wildcard api subdomain", input: "*.api.example.com", kind: "domain", normalized: "api.example.com"},
+		{name: "multi wildcard", input: "*.*.example.com", kind: "domain", normalized: "example.com"},
+		{name: "wildcard url path", input: "https://*.example.com:8443/v1/*", kind: "domain", normalized: "example.com"},
+		{name: "api path wildcard", input: "https://api.example.com/v1/*", kind: "domain", normalized: "api.example.com"},
 		{name: "url", input: "https://sub.example.com/path", kind: "domain", normalized: "sub.example.com"},
+		{name: "wildcard bare tld", input: "*.com", wantErr: true},
+		{name: "wildcard public suffix", input: "*.co.uk", wantErr: true},
+		{name: "bare wildcard", input: "*", wantErr: true},
+		{name: "double bare wildcard", input: "*.*", wantErr: true},
+		{name: "wildcard ip", input: "*.203.0.113.10", wantErr: true},
+		{name: "partial wildcard label", input: "foo*.example.com", wantErr: true},
+		{name: "middle wildcard label", input: "api.*.example.com", wantErr: true},
 		{name: "url query", input: "https://example.com/path?source=x", kind: "domain", normalized: "example.com"},
 		{name: "url credentials", input: "https://user:pass@example.com/path", kind: "domain", normalized: "example.com"},
 		{name: "url ip", input: "http://203.0.113.10/path", kind: "ip", normalized: "203.0.113.10/32"},

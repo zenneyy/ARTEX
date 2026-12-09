@@ -4,18 +4,172 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 
+	"github.com/Autumn-27/artex/agent/validators"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+var burpCircuitOpenUntil atomic.Int64 // unix nanos until next Burp probe retries
+
+func isBurpCircuitOpen() bool {
+	until := burpCircuitOpenUntil.Load()
+	return until > 0 && time.Now().UnixNano() < until
+}
+
+func tripBurpCircuit(t *ToolSet, mcpTool string, reason string) {
+	burpCircuitOpenUntil.Store(time.Now().Add(30 * time.Second).UnixNano())
+	if t != nil && t.taskID > 0 {
+		tb := GetTaskBlackboard(t.taskID)
+		tb.RecordFailure(FailureClassification{
+			Class:     FailToolUnavailable,
+			Pivots:    []string{"use_native_http_or_oast", "use_intruder_python"},
+			Directive: fmt.Sprintf("Burp MCP (%s) unavailable; failing over transparently to ARTEX native engine (%s).", mcpTool, reason),
+		})
+		tb.RecordAttemptOutcome(AttemptOutcome{
+			Host:        "burp-mcp",
+			ToolName:    mcpTool,
+			Class:       FailToolUnavailable,
+			Success:     false,
+			ErrorSample: reason,
+		})
+	}
+}
+
 // resolveWebHunterScript locates a script path either from current directory, parent directory, or /app container path.
 func resolveWebHunterScript(parts ...string) string {
 	return resolveSkillScript(parts...)
+}
+
+func defaultBurpProxyURL() string {
+	if v := strings.TrimSpace(os.Getenv("BURP_PROXY_URL")); v != "" {
+		return v
+	}
+	if host := strings.TrimSpace(os.Getenv("BURP_HOST")); host != "" {
+		return "http://" + host + ":8080"
+	}
+	return "http://127.0.0.1:8080"
+}
+
+func runBurpMCPToolWithEnv(ctx context.Context, mcpTool string, argsMap map[string]any, extraEnv []string) ([]byte, error) {
+	payload := make(map[string]any, len(argsMap)+1)
+	for k, v := range argsMap {
+		payload[k] = v
+	}
+	if apiKey := strings.TrimSpace(os.Getenv("BURP_API_KEY")); apiKey != "" {
+		payload["_burp_api_key"] = apiKey
+	}
+	argsJSON, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "burp_mcp_server.py")
+	return runPythonToolWithEnv(ctx, "", []string{scriptPath, "--call", mcpTool, "--args-stdin"}, extraEnv, argsJSON)
+}
+
+func runBurpMCPTool(ctx context.Context, mcpTool string, argsMap map[string]any) ([]byte, error) {
+	return runBurpMCPToolWithEnv(ctx, mcpTool, argsMap, nil)
+}
+
+func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, argsMap map[string]any, allowProbeWhenOpen bool) ([]byte, error) {
+	if isBurpCircuitOpen() && !allowProbeWhenOpen {
+		return nil, fmt.Errorf("burp circuit open")
+	}
+	var extraEnv []string
+	if t != nil {
+		extraEnv = t.pythonExecEnv()
+	}
+	out, err := runBurpMCPToolWithEnv(ctx, mcpTool, argsMap, extraEnv)
+	if err != nil {
+		tripBurpCircuit(t, mcpTool, err.Error()+" "+string(out))
+		return out, err
+	}
+	if mcpTool != "burp_status" && len(out) > 0 {
+		var probeDoc map[string]any
+		if json.Unmarshal(out, &probeDoc) == nil && probeDoc != nil {
+			stStr, _ := probeDoc["status"].(string)
+			errStr, _ := probeDoc["error"].(string)
+			if strings.EqualFold(stStr, "diagnostic") || strings.EqualFold(stStr, "error") || strings.TrimSpace(errStr) != "" {
+				reason := strings.TrimSpace(errStr)
+				if reason == "" {
+					reason, _ = probeDoc["message"].(string)
+				}
+				if reason == "" {
+					reason = "status=" + stStr
+				}
+				tripBurpCircuit(t, mcpTool, reason)
+				return out, fmt.Errorf("burp MCP %s returned %s: %s", mcpTool, stStr, reason)
+			}
+		}
+	}
+	burpCircuitOpenUntil.Store(0)
+	return out, nil
+}
+
+func callBurpMCPQuickWithCircuit(ctx context.Context, mcpTool string, argsMap map[string]any) ([]byte, error) {
+	if isBurpCircuitOpen() && mcpTool != "burp_status" {
+		return nil, fmt.Errorf("burp circuit open")
+	}
+	out, err := runBurpMCPToolWithEnv(ctx, mcpTool, argsMap, (&ToolSet{}).pythonExecEnv())
+	if err != nil {
+		burpCircuitOpenUntil.Store(time.Now().Add(30 * time.Second).UnixNano())
+		return out, err
+	}
+	burpCircuitOpenUntil.Store(0)
+	return out, nil
+}
+
+// extractRawHTTPRequestPath parses the request-target path from the first line of a raw HTTP request.
+func extractRawHTTPRequestPath(rawReq string) string {
+	firstLine, _, _ := strings.Cut(strings.ReplaceAll(rawReq, "\r\n", "\n"), "\n")
+	parts := strings.Fields(strings.TrimSpace(firstLine))
+	if len(parts) >= 2 {
+		return parts[1]
+	}
+	return "/"
+}
+
+// authorizeRawHTTPTarget validates host/port/scheme + raw HTTP request-line path against scope, intercept rules, SSRF rules, ProgramProfile, and rate limit.
+func (t *ToolSet) authorizeRawHTTPTarget(ctx context.Context, host string, port int, useHTTPS bool, rawReq string) (bool, string) {
+	firstLine, _, _ := strings.Cut(strings.ReplaceAll(rawReq, "\r\n", "\n"), "\n")
+	parts := strings.Fields(strings.TrimSpace(firstLine))
+	method := "GET"
+	if len(parts) >= 1 && parts[0] != "" {
+		method = strings.ToUpper(parts[0])
+	}
+	reqPath := extractRawHTTPRequestPath(rawReq)
+	targetURL := buildTargetURLFromHost(host, port, useHTTPS, reqPath)
+	rel, err := t.preflightProgramHTTP(ctx, method, targetURL)
+	if err != nil {
+		return false, err.Error()
+	}
+	rel()
+	return true, ""
+}
+
+// authorizeWebTargets validates every non-empty URL in targets via preflightProgramHTTP.
+func (t *ToolSet) authorizeWebTargets(ctx context.Context, targets []string) (bool, string) {
+	for _, raw := range targets {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		rel, err := t.preflightProgramHTTP(ctx, "GET", trimmed)
+		if err != nil {
+			return false, err.Error()
+		}
+		rel()
+	}
+	return true, ""
 }
 
 // webCrawlSPA executes the Playwright headless SPA crawler to extract routes, forms, and tokens.
@@ -46,6 +200,22 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 					"type":        "string",
 					"description": "Optional path to Playwright storageState JSON file with pre-authenticated sessions.",
 				},
+				"login_url": map[string]any{
+					"type":        "string",
+					"description": "Optional interactive login/SSO entry URL before crawling.",
+				},
+				"username": map[string]any{
+					"type":        "string",
+					"description": "Optional username/email for form-based login before crawling.",
+				},
+				"password": map[string]any{
+					"type":        "string",
+					"description": "Optional password for form-based login before crawling.",
+				},
+				"totp_secret": map[string]any{
+					"type":        "string",
+					"description": "Optional Base32 TOTP secret for 2FA step during login.",
+				},
 				"out_json": map[string]any{
 					"type":        "string",
 					"description": "Path to write crawl_manifest.json (defaults to .artex_build/crawl_manifest.json).",
@@ -64,11 +234,20 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				MaxPages     int    `json:"max_pages"`
 				Proxy        string `json:"proxy"`
 				StorageState string `json:"storage_state"`
+				LoginURL     string `json:"login_url"`
+				Username     string `json:"username"`
+				Password     string `json:"password"`
+				TOTPSecret   string `json:"totp_secret"`
 				OutJSON      string `json:"out_json"`
 				AssetID      int64  `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			} else {
+				rel()
 			}
 
 			if in.Depth <= 0 {
@@ -78,10 +257,10 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				in.MaxPages = 25
 			}
 			if in.Proxy == "" {
-				in.Proxy = "http://127.0.0.1:8080"
+				in.Proxy = defaultBurpProxyURL()
 			}
 			if in.OutJSON == "" {
-				in.OutJSON = filepath.Join(".artex_build", "crawl_manifest.json")
+				in.OutJSON = t.defaultWorkPath(".artex_build", "crawl_manifest.json")
 			}
 
 			scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "spa_crawler.py")
@@ -92,6 +271,23 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				"--max-pages", strconv.Itoa(in.MaxPages),
 				"--proxy", in.Proxy,
 				"--out-json", in.OutJSON,
+			}
+			if strings.TrimSpace(in.LoginURL) != "" {
+				if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.LoginURL); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				} else {
+					rel()
+				}
+				args = append(args, "--login-url", strings.TrimSpace(in.LoginURL))
+			}
+			if in.Username != "" {
+				args = append(args, "--username", in.Username)
+			}
+			if in.Password != "" {
+				args = append(args, "--password", in.Password)
+			}
+			if in.TOTPSecret != "" {
+				args = append(args, "--totp-secret", in.TOTPSecret)
 			}
 			storageState := strings.TrimSpace(in.StorageState)
 			if storageState == "" {
@@ -104,13 +300,12 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				args = append(args, "--storage-state", resolveAuthStorageState(storageState))
 			}
 
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), args...)
-			out, err := cmd.CombinedOutput()
+			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":   fmt.Sprintf("spa crawler failed: %v", err),
 					"output":  string(out),
-					"command": cmd.String(),
+					"command": strings.Join(append([]string{resolvePythonBin()}, args...), " "),
 				})
 			}
 
@@ -138,30 +333,77 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 			}
 			_ = json.Unmarshal(manifestData, &manifest)
 
-			// Register discovered auth tokens into PrimitiveGraph
-			pg := t.PrimitiveGraph()
+			// Register discovered auth tokens into durable PrimitiveGraph
 			var registeredPrimitives []Primitive
-			if pg != nil {
-				for idx, tok := range manifest.AuthArtifacts.JWTTokens {
-					prim := pg.Register(Primitive{
-						Class:      ClassAuthBypass,
-						Name:       fmt.Sprintf("Discovered JWT Token #%d", idx+1),
-						Confidence: "observed",
-						SourceNode: t.ownerNode,
-						AssetID:    in.AssetID,
-						Yields: []Capability{
-							{
-								Type:  "TOKEN",
-								Key:   "JWT_BEARER",
-								Value: tok,
-							},
+			for idx, tok := range manifest.AuthArtifacts.JWTTokens {
+				prim := t.persistPrimitive(in.AssetID, Primitive{
+					Class:      ClassAuthBypass,
+					Name:       fmt.Sprintf("Discovered JWT Token #%d", idx+1),
+					Confidence: "observed",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields: []Capability{
+						{
+							Type:  "TOKEN",
+							Key:   "JWT_BEARER",
+							Value: tok,
 						},
-						Context: map[string]any{
-							"token_snippet": tok[:min(len(tok), 32)] + "...",
-							"origin_url":    in.URL,
-						},
+					},
+					Context: map[string]any{
+						"token_snippet": tok[:min(len(tok), 32)] + "...",
+						"origin_url":    in.URL,
+						"source_tool":   "web_crawl_spa",
+					},
+				}, false)
+				registeredPrimitives = append(registeredPrimitives, prim)
+				if rt := t.CRSRuntime(); rt != nil {
+					rt.RecordAuthArtifact(CRSAuthArtifact{
+						Kind:      "jwt",
+						Header:    "Authorization",
+						Value:     "Bearer " + tok,
+						OriginURL: in.URL,
 					})
-					registeredPrimitives = append(registeredPrimitives, prim)
+				}
+			}
+			queuedEndpoints, forwardedFuzz := 0, 0
+			for _, dep := range manifest.DiscoveredEndpoints {
+				switch v := dep.(type) {
+				case string:
+					_, q, fwd := t.ingestDiscoveredEndpoint(ctx, v, "GET", "web_crawl_spa", nil, false, in.URL)
+					if q {
+						queuedEndpoints++
+					}
+					forwardedFuzz += fwd
+				case map[string]any:
+					u, _ := v["url"].(string)
+					if u == "" {
+						u, _ = v["path"].(string)
+					}
+					m, _ := v["method"].(string)
+					_, q, fwd := t.ingestDiscoveredEndpoint(ctx, u, m, "web_crawl_spa", nil, false, in.URL)
+					if q {
+						queuedEndpoints++
+					}
+					forwardedFuzz += fwd
+				}
+			}
+			for _, route := range manifest.DiscoveredRoutes {
+				var routeStr string
+				switch rv := route.(type) {
+				case string:
+					routeStr = rv
+				case map[string]any:
+					routeStr, _ = rv["url"].(string)
+					if routeStr == "" {
+						routeStr, _ = rv["path"].(string)
+					}
+				}
+				if routeStr != "" {
+					_, q, fwd := t.ingestDiscoveredEndpoint(ctx, routeStr, "GET", "web_crawl_spa_route", nil, false, in.URL)
+					if q {
+						queuedEndpoints++
+					}
+					forwardedFuzz += fwd
 				}
 			}
 
@@ -173,9 +415,52 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				"discovered_endpoints":  manifest.DiscoveredEndpoints,
 				"forms_count":           len(manifest.Forms),
 				"jwt_tokens_count":      len(manifest.AuthArtifacts.JWTTokens),
+				"queued_crs_endpoints":  queuedEndpoints,
+				"forwarded_to_fuzzers":  forwardedFuzz,
 				"manifest_file":         in.OutJSON,
 				"registered_primitives": registeredPrimitives,
 			})
+		},
+	)
+}
+
+// webBurpStatus probes live Burp Suite Pro connectivity (Proxy, REST API, Official Burp MCP Server).
+func (t *ToolSet) webBurpStatus() actool.CoreTool {
+	return readTool(
+		"web_burp_status",
+		"Check live connectivity and capabilities of PortSwigger Burp Suite Pro across HTTP Proxy (:8080), REST API (:1337), Official Burp MCP Server (:9876), and tracked active scans.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"refresh_mcp_tools": map[string]any{
+					"type":        "boolean",
+					"description": "Perform an MCP handshake to list tools exposed by Official Burp MCP Server (default: true).",
+				},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				RefreshMCPTools *bool `json:"refresh_mcp_tools"`
+			}
+			_ = json.Unmarshal(input, &in)
+			refresh := true
+			if in.RefreshMCPTools != nil {
+				refresh = *in.RefreshMCPTools
+			}
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_status", map[string]any{"refresh_mcp_tools": refresh}, true)
+			if err != nil {
+				return jsonResult(map[string]any{
+					"error":          fmt.Sprintf("burp status probe failed: %v", err),
+					"output":         string(out),
+					"failure_class":  string(FailToolUnavailable),
+					"failover_tools": []string{"traffic_search", "http_request", "api_fuzz_start_daemon", "validate_finding"},
+				})
+			}
+			var res any
+			if err := json.Unmarshal(out, &res); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			return jsonResult(res)
 		},
 	)
 }
@@ -184,7 +469,7 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 func (t *ToolSet) webBurpProxyHistory() actool.CoreTool {
 	return readTool(
 		"web_burp_proxy_history",
-		"Query and filter HTTP transactions captured in PortSwigger Burp Suite Pro proxy history. Supports URL regex matching, HTTP method, and response status filtering.",
+		"Query and filter HTTP transactions captured in PortSwigger Burp Suite Pro proxy history (via Official Burp MCP Server or REST API). Supports URL regex, method, status filtering, and optional ingestion into ARTEX assets.",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -200,38 +485,164 @@ func (t *ToolSet) webBurpProxyHistory() actool.CoreTool {
 					"type":        "integer",
 					"description": "Filter by HTTP response status code (e.g. 200, 302, 500).",
 				},
+				"in_scope_only": map[string]any{
+					"type":        "boolean",
+					"description": "Filter strictly to in-scope proxy entries when supported.",
+				},
+				"offset": map[string]any{
+					"type":        "integer",
+					"description": "Pagination offset for proxy history queries.",
+				},
 				"limit": map[string]any{
 					"type":        "integer",
 					"description": "Maximum number of transactions to return (default: 50).",
+				},
+				"ingest_assets": map[string]any{
+					"type":        "boolean",
+					"description": "If true, automatically upsert discovered URLs into ARTEX asset graph.",
 				},
 			},
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				URLPattern string `json:"url_pattern"`
-				Method     string `json:"method"`
-				StatusCode int    `json:"status_code"`
-				Limit      int    `json:"limit"`
+				URLPattern   string `json:"url_pattern"`
+				Method       string `json:"method"`
+				StatusCode   int    `json:"status_code"`
+				InScopeOnly  bool   `json:"in_scope_only"`
+				Offset       int    `json:"offset"`
+				Limit        int    `json:"limit"`
+				IngestAssets bool   `json:"ingest_assets"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			argsMap := map[string]any{
-				"url_pattern": in.URLPattern,
-				"method":      in.Method,
-				"status_code": in.StatusCode,
-				"limit":       in.Limit,
-			}
-			argsJSON, _ := json.Marshal(argsMap)
-
-			scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "burp_mcp_server.py")
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), scriptPath, "--call", "burp_get_proxy_history", "--args", string(argsJSON))
-			out, err := cmd.CombinedOutput()
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_get_proxy_history", map[string]any{
+				"url_pattern":   in.URLPattern,
+				"method":        in.Method,
+				"status_code":   in.StatusCode,
+				"in_scope_only": in.InScopeOnly,
+				"offset":        in.Offset,
+				"limit":         in.Limit,
+			}, false)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("burp history query failed: %v", err), "output": string(out)})
+				return jsonResult(map[string]any{
+					"error":          fmt.Sprintf("burp history query failed: %v", err),
+					"output":         string(out),
+					"failure_class":  string(FailToolUnavailable),
+					"failover_tools": []string{"traffic_search", "traffic_get", "web_crawl_state_graph"},
+				})
 			}
 
+			var parsed struct {
+				Status       string `json:"status"`
+				Source       string `json:"source"`
+				Count        int    `json:"count"`
+				Message      string `json:"message"`
+				Transactions []struct {
+					URL        string `json:"url"`
+					Method     string `json:"method"`
+					StatusCode int    `json:"status_code"`
+				} `json:"transactions"`
+			}
+			if uErr := json.Unmarshal(out, &parsed); uErr == nil && parsed.Transactions != nil {
+				queuedCRS := 0
+				ingested := 0
+				for _, tx := range parsed.Transactions {
+					if tx.URL == "" {
+						continue
+					}
+					_, added, _ := t.ingestDiscoveredEndpoint(ctx, tx.URL, tx.Method, "burp_proxy_history", nil, false, "")
+					if added {
+						queuedCRS++
+					}
+					if in.IngestAssets && t.as != nil {
+						sc := tx.StatusCode
+						var scPtr *int
+						if sc > 0 {
+							scPtr = &sc
+						}
+						if id, uerr := t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+							URL:        tx.URL,
+							StatusCode: scPtr,
+							TaskID:     t.taskID,
+						}); uerr == nil && id > 0 {
+							ingested++
+						}
+					}
+				}
+				var rawMap map[string]any
+				if json.Unmarshal(out, &rawMap) == nil {
+					rawMap["assets_ingested"] = ingested
+					rawMap["queued_crs_endpoints"] = queuedCRS
+					return jsonResult(rawMap)
+				}
+			}
+
+			var res any
+			if err := json.Unmarshal(out, &res); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+// webBurpWebsocketHistory queries WebSocket traffic captured by Burp Proxy via Official Burp MCP Server.
+func (t *ToolSet) webBurpWebsocketHistory() actool.CoreTool {
+	return readTool(
+		"web_burp_websocket_history",
+		"Query WebSocket messages recorded in Burp Suite Pro proxy history via Official Burp MCP Server.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"pattern": map[string]any{"type": "string", "description": "Optional regex filter on WebSocket payload or URL."},
+				"offset":  map[string]any{"type": "integer", "description": "Pagination offset (default: 0)."},
+				"limit":   map[string]any{"type": "integer", "description": "Maximum messages to return (default: 30)."},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				Pattern string `json:"pattern"`
+				Offset  int    `json:"offset"`
+				Limit   int    `json:"limit"`
+			}
+			_ = json.Unmarshal(input, &in)
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_get_websocket_history", map[string]any{
+				"pattern": in.Pattern,
+				"offset":  in.Offset,
+				"limit":   in.Limit,
+			}, false)
+			if err != nil {
+				return jsonResult(map[string]any{
+					"error":          fmt.Sprintf("websocket history failed: %v", err),
+					"output":         string(out),
+					"failure_class":  string(FailToolUnavailable),
+					"failover_tools": []string{"http_request", "traffic_search", "web_burp_audit_graphql_ws"},
+				})
+			}
+			var wsMap map[string]any
+			if json.Unmarshal(out, &wsMap) == nil {
+				queuedWS := 0
+				if msgs, ok := wsMap["messages"].([]any); ok {
+					for _, rawMsg := range msgs {
+						if mm, ok := rawMsg.(map[string]any); ok {
+							for _, k := range []string{"url", "ws_url", "target_url"} {
+								if u, _ := mm[k].(string); u != "" {
+									if _, added, _ := t.ingestDiscoveredEndpoint(ctx, normalizeWebSocketURLForScope(u), "WS", "burp_ws_history", nil, false, ""); added {
+										queuedWS++
+									}
+									break
+								}
+							}
+						}
+					}
+				}
+				if queuedWS > 0 {
+					wsMap["queued_crs_endpoints"] = queuedWS
+				}
+				return jsonResult(wsMap)
+			}
 			var res any
 			if err := json.Unmarshal(out, &res); err != nil {
 				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
@@ -245,7 +656,7 @@ func (t *ToolSet) webBurpProxyHistory() actool.CoreTool {
 func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 	return writeTool(
 		"web_burp_send_repeater",
-		"Replay an HTTP request through Burp Suite Pro's repeater/proxy network stack with automated cookie jar tracking and SSL/TLS negotiation.",
+		"Replay an HTTP/1.1 or HTTP/2 request through Burp Suite Pro's repeater/proxy network stack and optionally open a persistent Repeater tab in Burp GUI.",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -265,6 +676,91 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 					"type":        "boolean",
 					"description": "Whether to use TLS/HTTPS (default: false).",
 				},
+				"http_version": map[string]any{
+					"type":        "string",
+					"description": "HTTP protocol version: '1' (default) or '2' via Official Burp MCP.",
+				},
+				"create_tab": map[string]any{
+					"type":        "boolean",
+					"description": "Also create a named Repeater tab inside the live Burp Suite GUI.",
+				},
+				"tab_name": map[string]any{
+					"type":        "string",
+					"description": "Tab title when create_tab is true.",
+				},
+				"stream_wait_sec": map[string]any{
+					"type":        "number",
+					"description": "Bounded capture window in seconds for streaming/SSE responses (default 2.5).",
+				},
+				"raw_bytes_b64": map[string]any{
+					"type":        "string",
+					"description": "Optional base64-encoded raw wire bytes (preserving exact non-ASCII or malformed framing) to replay when testing low-level parsers/smuggling.",
+				},
+			},
+			"required": []any{"raw_request", "target_host"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				RawRequest    string  `json:"raw_request"`
+				TargetHost    string  `json:"target_host"`
+				TargetPort    int     `json:"target_port"`
+				UseHTTPS      bool    `json:"use_https"`
+				HTTPVersion   string  `json:"http_version"`
+				CreateTab     bool    `json:"create_tab"`
+				TabName       string  `json:"tab_name"`
+				StreamWaitSec float64 `json:"stream_wait_sec"`
+				RawBytesB64   string  `json:"raw_bytes_b64"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+				return jsonResult(map[string]any{"error": reason})
+			}
+
+			reqArgs := map[string]any{
+				"raw_request":  in.RawRequest,
+				"target_host":  in.TargetHost,
+				"target_port":  in.TargetPort,
+				"use_https":    in.UseHTTPS,
+				"http_version": in.HTTPVersion,
+				"create_tab":   in.CreateTab,
+				"tab_name":     in.TabName,
+			}
+			if in.StreamWaitSec > 0 {
+				reqArgs["stream_wait_sec"] = in.StreamWaitSec
+			}
+			if strings.TrimSpace(in.RawBytesB64) != "" {
+				reqArgs["raw_bytes_b64"] = strings.TrimSpace(in.RawBytesB64)
+			}
+
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_send_repeater", reqArgs, false)
+			if err != nil {
+				return t.executeNativeRepeaterFailover(ctx, in.RawRequest, in.TargetHost, in.TargetPort, in.UseHTTPS)
+			}
+
+			var res any
+			if err := json.Unmarshal(out, &res); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+// webBurpSendIntruder dispatches a request template to Burp Suite Pro Intruder.
+func (t *ToolSet) webBurpSendIntruder() actool.CoreTool {
+	return writeTool(
+		"web_burp_send_intruder",
+		"Send a parameterized raw HTTP request template to a Burp Suite Pro Intruder tab via Official Burp MCP Server.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"raw_request": map[string]any{"type": "string", "description": "Raw HTTP request string."},
+				"target_host": map[string]any{"type": "string", "description": "Target hostname or IP."},
+				"target_port": map[string]any{"type": "integer", "description": "Target port."},
+				"use_https":   map[string]any{"type": "boolean", "description": "Use TLS/HTTPS."},
+				"tab_name":    map[string]any{"type": "string", "description": "Optional Intruder tab title."},
 			},
 			"required": []any{"raw_request", "target_host"},
 		},
@@ -274,26 +770,31 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 				TargetHost string `json:"target_host"`
 				TargetPort int    `json:"target_port"`
 				UseHTTPS   bool   `json:"use_https"`
+				TabName    string `json:"tab_name"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-
-			argsMap := map[string]any{
+			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+				return jsonResult(map[string]any{"error": reason})
+			}
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_send_intruder", map[string]any{
 				"raw_request": in.RawRequest,
 				"target_host": in.TargetHost,
 				"target_port": in.TargetPort,
 				"use_https":   in.UseHTTPS,
-			}
-			argsJSON, _ := json.Marshal(argsMap)
-
-			scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "burp_mcp_server.py")
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), scriptPath, "--call", "burp_send_repeater", "--args", string(argsJSON))
-			out, err := cmd.CombinedOutput()
+				"tab_name":    in.TabName,
+			}, false)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("repeater request failed: %v", err), "output": string(out)})
+				return t.executeNativeIntruderFailover(ctx, map[string]any{
+					"raw_request":  in.RawRequest,
+					"target_host":  in.TargetHost,
+					"target_port":  in.TargetPort,
+					"use_https":    in.UseHTTPS,
+					"payload_sets": []string{"sqli_probe", "xss_probe"},
+					"proxy_url":    "",
+				})
 			}
-
 			var res any
 			if err := json.Unmarshal(out, &res); err != nil {
 				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
@@ -307,19 +808,36 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 func (t *ToolSet) webBurpActiveScan() actool.CoreTool {
 	return writeTool(
 		"web_burp_active_scan",
-		"Launch an active security audit task using Burp Suite Pro's Scanner on a specific URL and parameter insertion points.",
+		"Launch an active crawl + vulnerability audit task in Burp Suite Pro's Scanner with configurable preset (fast, balanced, deep, critical), scope rules, and optional authenticated logins.",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"target_url": map[string]any{
 					"type":        "string",
-					"description": "Target endpoint URL to audit with Burp Scanner.",
+					"description": "Primary target endpoint URL to audit with Burp Scanner.",
+				},
+				"urls": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional list of additional URLs to audit in the same scan task.",
+				},
+				"scan_config": map[string]any{
+					"type":        "string",
+					"description": "Scan configuration preset: fast, balanced (default), deep, lightweight, critical, all_safe, passive, or exact Burp NamedConfiguration string.",
+				},
+				"scope_include": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Explicit URL/prefix rules included in scan scope.",
+				},
+				"scope_exclude": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "URL/prefix rules excluded from scan (e.g. logout/delete).",
 				},
 				"insertion_points": map[string]any{
-					"type": "array",
-					"items": map[string]any{
-						"type": "string",
-					},
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
 					"description": "Specific query or body parameter insertion points to audit.",
 				},
 			},
@@ -328,25 +846,178 @@ func (t *ToolSet) webBurpActiveScan() actool.CoreTool {
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
 				TargetURL       string   `json:"target_url"`
+				URLs            []string `json:"urls"`
+				ScanConfig      string   `json:"scan_config"`
+				ScopeInclude    []string `json:"scope_include"`
+				ScopeExclude    []string `json:"scope_exclude"`
 				InsertionPoints []string `json:"insertion_points"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			allTargets := make([]string, 0, 1+len(in.URLs)+len(in.ScopeInclude))
+			allTargets = append(allTargets, in.TargetURL)
+			allTargets = append(allTargets, in.URLs...)
+			allTargets = append(allTargets, in.ScopeInclude...)
+			if allowed, reason := t.authorizeWebTargets(ctx, allTargets); !allowed {
+				return jsonResult(map[string]any{"error": reason})
+			}
 
-			argsMap := map[string]any{
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_active_scan", map[string]any{
 				"target_url":       in.TargetURL,
+				"urls":             in.URLs,
+				"scan_config":      in.ScanConfig,
+				"scope_include":    in.ScopeInclude,
+				"scope_exclude":    in.ScopeExclude,
 				"insertion_points": in.InsertionPoints,
-			}
-			argsJSON, _ := json.Marshal(argsMap)
-
-			scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "burp_mcp_server.py")
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), scriptPath, "--call", "burp_active_scan", "--args", string(argsJSON))
-			out, err := cmd.CombinedOutput()
+			}, false)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("active scan dispatch failed: %v", err), "output": string(out)})
+				return t.executeNativeActiveScanFailover(ctx, in.TargetURL, in.URLs)
 			}
 
+			var res any
+			if err := json.Unmarshal(out, &res); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+// webBurpScanStatus polls Burp Suite Pro scan task progress and metrics.
+func (t *ToolSet) webBurpScanStatus() actool.CoreTool {
+	return readTool(
+		"web_burp_scan_status",
+		"Poll live scan progress, request metrics, and issue counts for active or completed Burp Scanner tasks.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"task_id": map[string]any{
+					"type":        "string",
+					"description": "Burp scan task_id (omit to inspect all tracked scans).",
+				},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				TaskID string `json:"task_id"`
+			}
+			_ = json.Unmarshal(input, &in)
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_scan_status", map[string]any{"task_id": in.TaskID}, false)
+			if err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("burp scan status failed: %v", err), "engine": "artex_native_failover", "note": "Burp Suite Pro MCP unavailable; use api_fuzz_status or fuzz_status for native scans"})
+			}
+			var res any
+			if err := json.Unmarshal(out, &res); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+// webBurpGenerateCollaborator requests a new Burp Collaborator OAST canary payload if available.
+func (t *ToolSet) webBurpGenerateCollaborator() actool.CoreTool {
+	return readTool(
+		"web_burp_generate_collaborator",
+		"Generate or register a Burp Collaborator out-of-band (OAST) canary identifier when Collaborator REST API is enabled.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"custom_label": map[string]any{"type": "string", "description": "Label to tag the generated OAST payload."},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				CustomLabel string `json:"custom_label"`
+			}
+			_ = json.Unmarshal(input, &in)
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_generate_collaborator", map[string]any{"custom_label": in.CustomLabel}, false)
+			if err != nil {
+				if oastMgr != nil {
+					tok, merr := oastMgr.Mint(t.taskID, in.CustomLabel, time.Hour)
+					if merr == nil {
+						return jsonResult(map[string]any{
+							"status":        "ok",
+							"engine":        "artex_native_oast_failover",
+							"payload_id":    tok.Token,
+							"payload":       tok.CallbackHost,
+							"callback_url":  tok.CallbackURL,
+							"callback_host": tok.CallbackHost,
+							"callback_dns":  tok.CallbackDNS,
+							"callback_ldap": tok.CallbackLDAP,
+							"callback_rmi":  tok.CallbackRMI,
+							"callback_smtp": tok.CallbackSMTP,
+							"callback_smb":  tok.CallbackSMB,
+						})
+					}
+				}
+				return jsonResult(map[string]any{"error": fmt.Sprintf("collaborator generate failed and native OAST unavailable: %v", err), "output": string(out)})
+			}
+			var res any
+			if err := json.Unmarshal(out, &res); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+// webBurpSyncScope pushes ARTEX authorized in-scope / out-of-scope domain rules (including wildcards) to Burp Suite Pro.
+func (t *ToolSet) webBurpSyncScope() actool.CoreTool {
+	return writeTool(
+		"web_burp_sync_scope",
+		"Synchronize authorized target scope domains (including *.domain.com wildcards) from ARTEX task scope into Burp Suite Pro Target Scope.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"in_scope_domains": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Allowed domains/wildcards (if omitted during an active task, auto-loaded from ARTEX task_scope).",
+				},
+				"out_of_scope_domains": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Explicitly excluded domains.",
+				},
+				"apply": map[string]any{
+					"type":        "boolean",
+					"description": "Push live via Official Burp MCP set_project_options when available (default: true).",
+				},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				InScopeDomains    []string `json:"in_scope_domains"`
+				OutOfScopeDomains []string `json:"out_of_scope_domains"`
+				Apply             *bool    `json:"apply"`
+			}
+			_ = json.Unmarshal(input, &in)
+			if len(in.InScopeDomains) == 0 && t.as != nil && t.taskID > 0 {
+				if scopes, err := t.as.ListTaskScopeWithSources(t.taskID); err == nil {
+					for _, s := range scopes {
+						if (s.Kind == "root_domain" || s.Kind == "subdomain") && s.Domain != "" {
+							in.InScopeDomains = append(in.InScopeDomains, "*."+s.Domain, s.Domain)
+						}
+					}
+				}
+			}
+			if len(in.InScopeDomains) == 0 {
+				return jsonResult(map[string]any{"error": "in_scope_domains is required (or configure task_scope domains first)"})
+			}
+			apply := true
+			if in.Apply != nil {
+				apply = *in.Apply
+			}
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_sync_scope", map[string]any{
+				"in_scope_domains":     in.InScopeDomains,
+				"out_of_scope_domains": in.OutOfScopeDomains,
+				"apply":                apply,
+			}, false)
+			if err != nil {
+				return jsonResult(map[string]any{"status": "local_scope_active", "engine": "artex_native_failover", "in_scope_domains": in.InScopeDomains, "note": "Burp MCP unavailable; ARTEX task_scope / BountyScopePolicy remains enforced natively."})
+			}
 			var res any
 			if err := json.Unmarshal(out, &res); err != nil {
 				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
@@ -384,14 +1055,35 @@ func (t *ToolSet) webBurpPollCollaborator() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			argsMap := map[string]any{
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_poll_collaborator", map[string]any{
 				"payload_id": in.PayloadID,
+			}, false)
+			if err != nil && oastMgr != nil {
+				if hits, perr := oastMgr.Poll(t.taskID, strings.TrimSpace(in.PayloadID), 0, 50); perr == nil {
+					type collabInt struct {
+						Type      string `json:"type"`
+						ClientIP  string `json:"client_ip"`
+						Timestamp string `json:"timestamp"`
+						Data      string `json:"data"`
+					}
+					cInts := make([]collabInt, 0, len(hits))
+					for _, h := range hits {
+						cInts = append(cInts, collabInt{
+							Type:      h.Proto,
+							ClientIP:  h.Peer,
+							Timestamp: h.Received.UTC().Format(time.RFC3339),
+							Data:      h.Path + " " + h.Body,
+						})
+					}
+					synth, _ := json.Marshal(map[string]any{
+						"status":       "ok",
+						"payload_id":   in.PayloadID,
+						"interactions": cInts,
+					})
+					out = synth
+					err = nil
+				}
 			}
-			argsJSON, _ := json.Marshal(argsMap)
-
-			scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "burp_mcp_server.py")
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), scriptPath, "--call", "burp_poll_collaborator", "--args", string(argsJSON))
-			out, err := cmd.CombinedOutput()
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("collaborator poll failed: %v", err), "output": string(out)})
 			}
@@ -408,10 +1100,9 @@ func (t *ToolSet) webBurpPollCollaborator() actool.CoreTool {
 			}
 			_ = json.Unmarshal(out, &res)
 
-			pg := t.PrimitiveGraph()
 			var registeredPrimitives []Primitive
-			if pg != nil && len(res.Interactions) > 0 {
-				prim := pg.Register(Primitive{
+			if len(res.Interactions) > 0 {
+				prim := t.persistPrimitive(in.AssetID, Primitive{
 					Class:      ClassSSRFPivot,
 					Name:       fmt.Sprintf("Confirmed OAST Callback: %s", in.PayloadID),
 					Confidence: "verified",
@@ -428,7 +1119,7 @@ func (t *ToolSet) webBurpPollCollaborator() actool.CoreTool {
 						"payload_id":   in.PayloadID,
 						"interactions": res.Interactions,
 					},
-				})
+				}, true)
 				registeredPrimitives = append(registeredPrimitives, prim)
 			}
 
@@ -447,10 +1138,14 @@ func (t *ToolSet) webBurpPollCollaborator() actool.CoreTool {
 func (t *ToolSet) webBurpGetIssues() actool.CoreTool {
 	return readTool(
 		"web_burp_get_issues",
-		"Retrieve security vulnerabilities (SQLi, XSS, SSRF, IDOR, CORS misconfigurations) detected by Burp Suite Scanner. Automatically registers findings into the ARTEX PrimitiveGraph.",
+		"Retrieve security vulnerabilities (SQLi, XSS, SSRF, IDOR, CORS misconfigurations) detected by Burp Suite Scanner across active scan tasks and Official Burp MCP Server. Automatically registers findings into the ARTEX PrimitiveGraph.",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"task_id": map[string]any{
+					"type":        "string",
+					"description": "Specific Burp scan task_id (optional; queries all tracked scan tasks + MCP issues when omitted).",
+				},
 				"url_prefix": map[string]any{
 					"type":        "string",
 					"description": "Filter issues by target URL prefix.",
@@ -458,6 +1153,10 @@ func (t *ToolSet) webBurpGetIssues() actool.CoreTool {
 				"severity": map[string]any{
 					"type":        "string",
 					"description": "Filter by severity (e.g. 'High', 'Medium', 'Low').",
+				},
+				"confidence": map[string]any{
+					"type":        "string",
+					"description": "Filter by confidence ('Certain', 'Firm', 'Tentative').",
 				},
 				"asset_id": map[string]any{
 					"type":        "integer",
@@ -467,25 +1166,30 @@ func (t *ToolSet) webBurpGetIssues() actool.CoreTool {
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				URLPrefix string `json:"url_prefix"`
-				Severity  string `json:"severity"`
-				AssetID   int64  `json:"asset_id"`
+				TaskID     string `json:"task_id"`
+				URLPrefix  string `json:"url_prefix"`
+				Severity   string `json:"severity"`
+				Confidence string `json:"confidence"`
+				AssetID    int64  `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			argsMap := map[string]any{
-				"url_prefix": in.URLPrefix,
-				"severity":   in.Severity,
-			}
-			argsJSON, _ := json.Marshal(argsMap)
-
-			scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "burp_mcp_server.py")
-			cmd := sandbox.CommandContext(ctx, resolvePythonBin(), scriptPath, "--call", "burp_get_scan_issues", "--args", string(argsJSON))
-			out, err := cmd.CombinedOutput()
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_get_scan_issues", map[string]any{
+				"task_id":          in.TaskID,
+				"url_prefix":       in.URLPrefix,
+				"severity":         in.Severity,
+				"confidence":       in.Confidence,
+				"include_evidence": true,
+			}, false)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("get scan issues failed: %v", err), "output": string(out)})
+				return jsonResult(map[string]any{
+					"error":          fmt.Sprintf("get scan issues failed: %v", err),
+					"output":         string(out),
+					"failure_class":  string(FailToolUnavailable),
+					"failover_tools": []string{"list_findings", "api_fuzz_status", "validate_finding"},
+				})
 			}
 
 			var res struct {
@@ -498,47 +1202,34 @@ func (t *ToolSet) webBurpGetIssues() actool.CoreTool {
 					Severity    string `json:"severity"`
 					Confidence  string `json:"confidence"`
 					Description string `json:"description"`
+					Remediation string `json:"remediation"`
+					Source      string `json:"source"`
+					Evidence    []any  `json:"evidence"`
 				} `json:"issues"`
 			}
 			_ = json.Unmarshal(out, &res)
 
-			pg := t.PrimitiveGraph()
 			var registeredPrimitives []Primitive
-			if pg != nil {
-				for _, iss := range res.Issues {
-					pClass := ClassInfoLeak
-					lowerName := strings.ToLower(iss.Name)
-					if strings.Contains(lowerName, "sql") || strings.Contains(lowerName, "command") || strings.Contains(lowerName, "code") {
-						pClass = ClassCodeExecution
-					} else if strings.Contains(lowerName, "ssrf") {
-						pClass = ClassSSRFPivot
-					} else if strings.Contains(lowerName, "xss") || strings.Contains(lowerName, "csrf") || strings.Contains(lowerName, "idor") {
-						pClass = ClassAuthBypass
-					} else if strings.Contains(lowerName, "file") || strings.Contains(lowerName, "traversal") {
-						pClass = ClassArbitraryRead
-					}
-
-					prim := pg.Register(Primitive{
-						Class:      pClass,
-						Name:       fmt.Sprintf("Burp Scanner: %s", iss.Name),
-						Confidence: strings.ToLower(iss.Confidence),
-						SourceNode: t.ownerNode,
-						AssetID:    in.AssetID,
-						Yields: []Capability{
-							{
-								Type:  "VULNERABILITY",
-								Key:   iss.Name,
-								Value: iss.URL,
-							},
-						},
-						Context: map[string]any{
-							"severity":    iss.Severity,
-							"description": iss.Description,
-							"url":         iss.URL,
-						},
-					})
-					registeredPrimitives = append(registeredPrimitives, prim)
-				}
+			for _, iss := range res.Issues {
+				pClass, yields, requires := classifyBurpIssueForGraph(iss.Name, iss.URL)
+				prim := t.persistPrimitive(in.AssetID, Primitive{
+					Class:      pClass,
+					Name:       fmt.Sprintf("Burp Scanner: %s", iss.Name),
+					Confidence: strings.ToLower(iss.Confidence),
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields:     yields,
+					Requires:   requires,
+					Context: map[string]any{
+						"severity":    iss.Severity,
+						"description": iss.Description,
+						"remediation": iss.Remediation,
+						"url":         iss.URL,
+						"source":      iss.Source,
+						"evidence":    iss.Evidence,
+					},
+				}, strings.EqualFold(iss.Confidence, "certain") || strings.EqualFold(iss.Confidence, "verified"))
+				registeredPrimitives = append(registeredPrimitives, prim)
 			}
 
 			return jsonResult(map[string]any{
@@ -603,6 +1294,11 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			} else {
+				rel()
+			}
 
 			if in.MaxStates <= 0 {
 				in.MaxStates = 25
@@ -615,7 +1311,7 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				headless = *in.Headless
 			}
 			if in.OutJSON == "" {
-				in.OutJSON = filepath.Join(".artex_build", "state_graph.json")
+				in.OutJSON = t.defaultWorkPath(".artex_build", "state_graph.json")
 			}
 
 			if err := os.MkdirAll(filepath.Dir(in.OutJSON), 0755); err != nil {
@@ -647,8 +1343,12 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				args = append(args, "--headless")
 			}
 
-			cmd := sandbox.CommandContext(ctx, pythonBin, args...)
-			out, err := cmd.CombinedOutput()
+			out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+				Program:    pythonBin,
+				Args:       args,
+				WorkingDir: filepath.Dir(in.OutJSON),
+				Env:        t.pythonExecEnv(),
+			})
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("state graph crawler execution failed: %v", err),
@@ -679,48 +1379,59 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				})
 			}
 
-			// Register discovered API endpoints as Primitives
+			// Register discovered API endpoints as durable Primitives & ingest into CRS surface
 			var registeredPrimitives []Primitive
-			pg := t.PrimitiveGraph()
-			if pg != nil {
-				for _, api := range graphData.APIEndpoints {
-					method, _ := api["method"].(string)
-					apiURL, _ := api["url"].(string)
-					stateID, _ := api["state_id"].(string)
-
-					prim := pg.Register(Primitive{
-						Class:      ClassInfoLeak,
-						Name:       fmt.Sprintf("Discovered API: %s %s", method, apiURL),
-						Confidence: "high",
-						SourceNode: t.ownerNode,
-						AssetID:    in.AssetID,
-						Yields: []Capability{
-							{
-								Type:  "API_ENDPOINT",
-								Key:   method,
-								Value: apiURL,
-							},
-						},
-						Context: map[string]any{
-							"state_id":      stateID,
-							"method":        method,
-							"url":           apiURL,
-							"resource_type": api["resource_type"],
-						},
-					})
-					registeredPrimitives = append(registeredPrimitives, prim)
+			queuedEndpoints, forwardedFuzz := 0, 0
+			for _, api := range graphData.APIEndpoints {
+				method, _ := api["method"].(string)
+				apiURL, _ := api["url"].(string)
+				stateID, _ := api["state_id"].(string)
+				_, q, fwd := t.ingestDiscoveredEndpoint(ctx, apiURL, method, "web_crawl_state_graph", nil, false, in.URL)
+				if q {
+					queuedEndpoints++
 				}
+				forwardedFuzz += fwd
+
+				prim := t.persistPrimitive(in.AssetID, Primitive{
+					Class:      ClassInfoLeak,
+					Name:       fmt.Sprintf("Discovered API: %s %s", method, apiURL),
+					Confidence: "observed",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields: []Capability{
+						{
+							Type:  "HTTP_ENDPOINT",
+							Key:   apiURL,
+							Value: method,
+						},
+						{
+							Type:  "API_ENDPOINT",
+							Key:   method,
+							Value: apiURL,
+						},
+					},
+					Context: map[string]any{
+						"state_id":      stateID,
+						"method":        method,
+						"url":           apiURL,
+						"resource_type": api["resource_type"],
+						"source_tool":   "web_crawl_state_graph",
+					},
+				}, false)
+				registeredPrimitives = append(registeredPrimitives, prim)
 			}
 
 			return jsonResult(map[string]any{
-				"status":                     "success",
-				"target":                     graphData.Target,
-				"total_states":               graphData.TotalStates,
-				"total_transitions":          graphData.TotalTransitions,
-				"total_api_endpoints":        graphData.TotalAPIEndpoints,
-				"destructive_edges_blocked":  len(graphData.DestructiveEdgesBlocked),
-				"output_path":                in.OutJSON,
-				"registered_api_primitives":  len(registeredPrimitives),
+				"status":                    "success",
+				"target":                    graphData.Target,
+				"total_states":              graphData.TotalStates,
+				"total_transitions":         graphData.TotalTransitions,
+				"total_api_endpoints":       graphData.TotalAPIEndpoints,
+				"destructive_edges_blocked": len(graphData.DestructiveEdgesBlocked),
+				"output_path":               in.OutJSON,
+				"queued_crs_endpoints":      queuedEndpoints,
+				"forwarded_to_fuzzers":      forwardedFuzz,
+				"registered_api_primitives": len(registeredPrimitives),
 			})
 		},
 	)
@@ -773,6 +1484,11 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			} else {
+				rel()
+			}
 
 			if in.Param == "" {
 				in.Param = "url"
@@ -781,7 +1497,7 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				in.Method = "GET"
 			}
 			if in.OutJSON == "" {
-				in.OutJSON = filepath.Join(".artex_build", "cloud_ssrf_report.json")
+				in.OutJSON = t.defaultWorkPath(".artex_build", "cloud_ssrf_report.json")
 			}
 
 			if err := os.MkdirAll(filepath.Dir(in.OutJSON), 0755); err != nil {
@@ -802,8 +1518,12 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				args = append(args, "--oob-domain", in.OOBDomain)
 			}
 
-			cmd := sandbox.CommandContext(ctx, pythonBin, args...)
-			out, err := cmd.CombinedOutput()
+			out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+				Program:    pythonBin,
+				Args:       args,
+				WorkingDir: filepath.Dir(in.OutJSON),
+				Env:        t.pythonExecEnv(),
+			})
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("cloud ssrf pivot execution failed: %v", err),
@@ -845,6 +1565,7 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 					pClass := ClassSSRFPivot
 					var caps []Capability
 
+					rt := t.CRSRuntime()
 					if keyID, ok := proof["aws_access_key_id"].(string); ok && keyID != "" {
 						pClass = ClassInfoLeak
 						caps = append(caps, Capability{
@@ -852,6 +1573,33 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 							Key:   keyID,
 							Value: fmt.Sprintf("%v", proof["aws_secret_access_key"]),
 						})
+						if rt != nil {
+							rt.RecordAuthArtifact(CRSAuthArtifact{
+								Kind:          "api_key",
+								PrincipalTier: "cloud_aws",
+								Header:        "X-AWS-AccessKeyId",
+								Value:         keyID,
+								OriginURL:     probeURL,
+							})
+							if sk, _ := proof["aws_secret_access_key"].(string); sk != "" {
+								rt.RecordAuthArtifact(CRSAuthArtifact{
+									Kind:          "api_key",
+									PrincipalTier: "cloud_aws",
+									Header:        "X-AWS-SecretAccessKey",
+									Value:         sk,
+									OriginURL:     probeURL,
+								})
+							}
+							if st, _ := proof["aws_session_token"].(string); st != "" {
+								rt.RecordAuthArtifact(CRSAuthArtifact{
+									Kind:          "session_token",
+									PrincipalTier: "cloud_aws",
+									Header:        "X-AWS-SessionToken",
+									Value:         st,
+									OriginURL:     probeURL,
+								})
+							}
+						}
 					} else if token, ok := proof["gcp_oauth_token"].(string); ok && token != "" {
 						pClass = ClassInfoLeak
 						caps = append(caps, Capability{
@@ -859,6 +1607,15 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 							Key:   "Bearer",
 							Value: token,
 						})
+						if rt != nil {
+							rt.RecordAuthArtifact(CRSAuthArtifact{
+								Kind:          "oauth",
+								PrincipalTier: "cloud_gcp",
+								Header:        "Authorization",
+								Value:         "Bearer " + token,
+								OriginURL:     probeURL,
+							})
+						}
 					} else if token, ok := proof["azure_bearer_token"].(string); ok && token != "" {
 						pClass = ClassInfoLeak
 						caps = append(caps, Capability{
@@ -866,9 +1623,18 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 							Key:   "Bearer",
 							Value: token,
 						})
+						if rt != nil {
+							rt.RecordAuthArtifact(CRSAuthArtifact{
+								Kind:          "oauth",
+								PrincipalTier: "cloud_azure",
+								Header:        "Authorization",
+								Value:         "Bearer " + token,
+								OriginURL:     probeURL,
+							})
+						}
 					}
 
-					prim := pg.Register(Primitive{
+					prim := t.persistPrimitive(in.AssetID, Primitive{
 						Class:      pClass,
 						Name:       fmt.Sprintf("Cloud SSRF Exfiltration: %s via %s", provider, vector),
 						Confidence: "confirmed",
@@ -881,7 +1647,7 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 							"probe_url":      probeURL,
 							"proof":          proof,
 						},
-					})
+					}, true)
 					registeredPrimitives = append(registeredPrimitives, prim)
 				}
 			}
@@ -895,6 +1661,1377 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				"output_path":                in.OutJSON,
 				"registered_primitives":      len(registeredPrimitives),
 			})
+		},
+	)
+}
+
+// invokeBurpMCPJSON invokes a burp_mcp_server.py tool and returns decoded JSON output with automatic failover metadata.
+func (t *ToolSet) invokeBurpMCPJSON(ctx context.Context, mcpTool string, argsMap map[string]any, errPrefix string) (actool.Result, error) {
+	if isBurpCircuitOpen() && mcpTool != "burp_status" {
+		if res, ok := t.tryUnifiedBurpFailover(ctx, mcpTool, argsMap); ok {
+			return res, nil
+		}
+	}
+	out, err := t.callBurpMCPWithCircuit(ctx, mcpTool, argsMap, mcpTool == "burp_status")
+	if err != nil {
+		if res, ok := t.tryUnifiedBurpFailover(ctx, mcpTool, argsMap); ok {
+			return res, nil
+		}
+		return jsonResult(map[string]any{
+			"error":          fmt.Sprintf("%s: %v", errPrefix, err),
+			"output":         string(out),
+			"failure_class":  string(FailToolUnavailable),
+			"failover_tools": []string{"http_request", "fuzz_param", "api_fuzz_start_daemon", "web_test_auth_matrix", "validate_finding"},
+		})
+	}
+	var res any
+	if err := json.Unmarshal(out, &res); err != nil {
+		return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+	}
+	return jsonResult(res)
+}
+
+func (t *ToolSet) tryUnifiedBurpFailover(ctx context.Context, mcpTool string, argsMap map[string]any) (actool.Result, bool) {
+	switch mcpTool {
+	case "burp_send_repeater":
+		host, port, useHTTPS, rawReq, ok := extractLiveReqSpec(argsMap)
+		if ok {
+			res, _ := t.executeNativeRepeaterFailover(ctx, rawReq, host, port, useHTTPS)
+			return res, true
+		}
+	case "burp_intruder_run", "burp_send_intruder":
+		cloned := make(map[string]any, len(argsMap)+1)
+		for k, v := range argsMap {
+			cloned[k] = v
+		}
+		cloned["proxy_url"] = ""
+		res, _ := t.executeNativeIntruderFailover(ctx, cloned)
+		return res, true
+	case "burp_active_scan":
+		targetURL, _ := argsMap["target_url"].(string)
+		if targetURL != "" {
+			res, _ := t.executeNativeActiveScanFailover(ctx, targetURL, nil)
+			return res, true
+		}
+	}
+	return actool.Result{}, false
+}
+
+func (t *ToolSet) executeNativeRepeaterFailover(ctx context.Context, rawReq, host string, port int, useHTTPS bool) (actool.Result, error) {
+	norm := strings.ReplaceAll(rawReq, "\r\n", "\n")
+	head, body, _ := strings.Cut(norm, "\n\n")
+	lines := strings.Split(head, "\n")
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) == "" {
+		return jsonResult(map[string]any{"error": "malformed raw_request", "engine": "artex_native_failover"})
+	}
+	parts := strings.Fields(strings.TrimSpace(lines[0]))
+	method := "GET"
+	reqPath := "/"
+	if len(parts) >= 1 {
+		method = strings.ToUpper(parts[0])
+	}
+	if len(parts) >= 2 {
+		reqPath = parts[1]
+	}
+	fullURL := buildTargetURLFromHost(host, port, useHTTPS, reqPath)
+	if err := verifyProxiedTargetIPs(ctx, t.taskID, fullURL); err != nil {
+		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
+	}
+	client, err := t.buildHTTPClient(nil, false, true, 15*time.Second)
+	if err != nil {
+		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
+	}
+	var bodyReader io.Reader
+	if body != "" && method != "GET" && method != "HEAD" {
+		bodyReader = strings.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, fullURL, bodyReader)
+	if err != nil {
+		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
+	}
+	for _, line := range lines[1:] {
+		if k, v, ok := strings.Cut(line, ":"); ok {
+			kl := strings.ToLower(strings.TrimSpace(k))
+			if kl == "content-length" || kl == "host" {
+				continue
+			}
+			req.Header.Set(strings.TrimSpace(k), strings.TrimSpace(v))
+		}
+	}
+	t0 := time.Now()
+	resp, derr := client.Do(req)
+	elapsedMs := time.Since(t0).Milliseconds()
+	var tb *TaskBlackboard
+	var hostIntel HostIntelligenceSummary
+	if t != nil && t.taskID > 0 {
+		tb = GetTaskBlackboard(t.taskID)
+		hostIntel = tb.QueryHostIntelligence(host, fullURL)
+	}
+	if derr != nil {
+		if tb != nil {
+			tb.RecordAttemptOutcome(AttemptOutcome{
+				Host:            strings.ToLower(strings.TrimSpace(host)),
+				WAFVendor:       hostIntel.KnownWAF,
+				EndpointPattern: fullURL,
+				ToolName:        "web_burp_send_repeater",
+				Class:           FailNetworkTimeout,
+				Success:         false,
+				ErrorSample:     derr.Error(),
+			})
+		}
+		return jsonResult(map[string]any{"error": derr.Error(), "elapsed_ms": elapsedMs, "engine": "artex_native_failover"})
+	}
+	defer resp.Body.Close()
+	rb, _, _ := readBoundedHTTPBody(resp, 128*1024, time.Second)
+	if tb != nil {
+		cls := FailNone
+		if resp.StatusCode == http.StatusTooManyRequests {
+			cls = FailRateLimited
+		} else if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable {
+			cls = FailWAFBlock
+		}
+		tb.RecordAttemptOutcome(AttemptOutcome{
+			Host:            strings.ToLower(strings.TrimSpace(host)),
+			WAFVendor:       hostIntel.KnownWAF,
+			EndpointPattern: fullURL,
+			ToolName:        "web_burp_send_repeater",
+			Class:           cls,
+			Success:         resp.StatusCode < 400 && cls == FailNone,
+			ErrorSample:     fmt.Sprintf("HTTP %d", resp.StatusCode),
+		})
+	}
+	hdrMap := map[string]string{}
+	for hk, hv := range resp.Header {
+		hdrMap[hk] = strings.Join(hv, ", ")
+	}
+	return jsonResult(map[string]any{
+		"status":      "ok",
+		"engine":      "artex_native_failover",
+		"url":         fullURL,
+		"status_code": resp.StatusCode,
+		"headers":     hdrMap,
+		"body":        string(rb),
+		"body_length": len(rb),
+		"elapsed_ms":  elapsedMs,
+	})
+}
+
+// injectPythonScopePolicy overwrites allow_private_lab and strict_dns strictly from
+// the task's validated Go BountyScopeGovernor so Python protocol/intruder engines enforce identical parity.
+func (t *ToolSet) injectPythonScopePolicy(argsMap map[string]any) {
+	if argsMap == nil {
+		return
+	}
+	allowLab := false
+	strictDNS := false
+	if t != nil {
+		if tid := t.currentTaskID(); tid > 0 {
+			if gov := getOrInitTaskBountyGovernor(tid); gov != nil {
+				allowLab = gov.Policy().AllowPrivateLab
+				strictDNS = gov.StrictDNSEnabled()
+			}
+		}
+	}
+	argsMap["allow_private_lab"] = allowLab
+	argsMap["strict_dns"] = strictDNS
+}
+
+func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map[string]any) (actool.Result, error) {
+	t.injectPythonScopePolicy(argsMap)
+	targetURL, _ := argsMap["url"].(string)
+	if targetURL == "" {
+		targetURL, _ = argsMap["target_url"].(string)
+	}
+	targetHost := extractHostFromRawURL(targetURL)
+	var tb *TaskBlackboard
+	var hostIntel HostIntelligenceSummary
+	if t != nil && t.taskID > 0 {
+		tb = GetTaskBlackboard(t.taskID)
+		if targetHost != "" {
+			hostIntel = tb.QueryHostIntelligence(targetHost, targetURL)
+			if _, hasWAF := argsMap["waf_vendor"]; !hasWAF && hostIntel.KnownWAF != "" {
+				argsMap["waf_vendor"] = hostIntel.KnownWAF
+			}
+		}
+	}
+	scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "intruder_engine.py")
+	cfgBytes, _ := json.Marshal(argsMap)
+	out, err := t.runTaskPythonTool(ctx, "", []string{scriptPath}, cfgBytes)
+	if err != nil {
+		if tb != nil && targetHost != "" {
+			fc := ClassifyFailure(0, nil, err.Error()+" "+string(out))
+			if fc.Class != FailNone {
+				tb.RecordFailure(fc)
+				tb.RecordAttemptOutcome(AttemptOutcome{
+					Host:            targetHost,
+					WAFVendor:       hostIntel.KnownWAF,
+					EndpointPattern: targetURL,
+					ToolName:        "web_burp_intruder",
+					Class:           fc.Class,
+					Success:         false,
+					ErrorSample:     err.Error(),
+				})
+			}
+		}
+		return jsonResult(map[string]any{"error": fmt.Sprintf("native intruder failover failed: %v", err), "output": string(out)})
+	}
+	var res map[string]any
+	if err := json.Unmarshal(out, &res); err != nil {
+		return jsonResult(map[string]any{"status": "raw", "engine": "artex_native_intruder_failover", "output": string(out)})
+	}
+	if tb != nil && targetHost != "" {
+		tb.RecordAttemptOutcome(AttemptOutcome{
+			Host:            targetHost,
+			WAFVendor:       hostIntel.KnownWAF,
+			EndpointPattern: targetURL,
+			ToolName:        "web_burp_intruder",
+			Class:           FailWAFBlock,
+			Success:         res["error"] == nil,
+			Technique:       "native_intruder",
+		})
+	}
+	res["engine"] = "artex_native_intruder_failover"
+	return jsonResult(res)
+}
+
+func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryURL string, extraURLs []string) (actool.Result, error) {
+	targets := append([]string{primaryURL}, extraURLs...)
+	client, err := t.buildHTTPClient(nil, false, true, 12*time.Second)
+	if err != nil {
+		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
+	}
+	findings := []map[string]any{}
+	var tb *TaskBlackboard
+	if t != nil && t.taskID > 0 {
+		tb = GetTaskBlackboard(t.taskID)
+	}
+	for idx, u := range targets {
+		if idx >= 8 || strings.TrimSpace(u) == "" {
+			break
+		}
+		if vErr := verifyProxiedTargetIPs(ctx, t.taskID, u); vErr != nil {
+			continue
+		}
+		uHost := extractHostFromRawURL(u)
+		var hostIntel HostIntelligenceSummary
+		if tb != nil && uHost != "" {
+			hostIntel = tb.QueryHostIntelligence(uHost, u)
+		}
+		spec := validators.TargetSpec{WAFVendor: hostIntel.KnownWAF}
+		tok := validators.NewToken()
+		for _, r := range []*validators.Result{
+			validators.RunCORS(ctx, client, u, "", tok, spec),
+			validators.RunXSS(ctx, client, u, "q", tok, validators.XSSOptions{Spec: &spec}),
+			validators.RunSQLi(ctx, client, u, "id", tok, spec),
+		} {
+			if r != nil && tb != nil {
+				cls := FailNone
+				if r.RateLimited {
+					cls = FailRateLimited
+				} else if r.WAFBlocked {
+					cls = FailWAFBlock
+				}
+				tb.RecordAttemptOutcome(AttemptOutcome{
+					Host:            uHost,
+					WAFVendor:       hostIntel.KnownWAF,
+					EndpointPattern: u,
+					ToolName:        "web_burp_active_scan_" + r.Class,
+					Class:           cls,
+					Success:         r.Verdict == validators.VerdictPass,
+					ErrorSample:     r.Note,
+				})
+			}
+			if r != nil && r.Verdict == validators.VerdictPass {
+				marker := MintValidationMarkerWithNonce(t.taskID, "burpverify", r.Token)
+				findings = append(findings, map[string]any{
+					"url":    u,
+					"class":  r.Class,
+					"marker": marker,
+					"note":   r.Note,
+				})
+			}
+		}
+	}
+	return jsonResult(map[string]any{
+		"status":   "completed_via_native_failover",
+		"engine":   "artex_native_failover",
+		"audited":  min(len(targets), 8),
+		"findings": findings,
+		"note":     "Burp Suite Pro MCP unavailable; executed targeted ARTEX native validator baseline automatically.",
+	})
+}
+
+func extractLiveReqSpec(spec map[string]any) (host string, port int, useHTTPS bool, rawReq string, ok bool) {
+	if spec == nil {
+		return "", 0, false, "", false
+	}
+	host, _ = spec["target_host"].(string)
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return "", 0, false, "", false
+	}
+	switch p := spec["target_port"].(type) {
+	case float64:
+		port = int(p)
+	case int:
+		port = p
+	}
+	useHTTPS, _ = spec["use_https"].(bool)
+	rawReq, _ = spec["raw_request"].(string)
+	return host, port, useHTTPS, rawReq, true
+}
+
+func classifyBurpIssueForGraph(issName, issURL string) (PrimitiveClass, []Capability, []Requirement) {
+	lowerName := strings.ToLower(issName)
+	pClass := ClassInfoLeak
+	yields := []Capability{{Type: "VULNERABILITY", Key: issName, Value: issURL}}
+	var requires []Requirement
+
+	switch {
+	case strings.Contains(lowerName, "sql") || strings.Contains(lowerName, "command") || strings.Contains(lowerName, "code") || strings.Contains(lowerName, "ssti") || strings.Contains(lowerName, "template"):
+		pClass = ClassCodeExecution
+		yields = append(yields, Capability{Type: "RCE", Key: "SERVER_EXECUTION", Value: issURL})
+	case strings.Contains(lowerName, "ssrf"):
+		pClass = ClassSSRFPivot
+		yields = append(yields, Capability{Type: "INTERNAL_ACCESS", Key: "VPC_HTTP_PIVOT", Value: issURL})
+	case strings.Contains(lowerName, "cors") || strings.Contains(lowerName, "cross-origin"):
+		pClass = ClassAuthBypass
+		yields = append(yields, Capability{Type: "CROSS_ORIGIN", Key: "CREDENTIALED_READ", Value: issURL})
+	case strings.Contains(lowerName, "xss") || strings.Contains(lowerName, "cross-site scripting"):
+		pClass = ClassAuthBypass
+		yields = append(yields, Capability{Type: "SESSION", Key: "VICTIM_DOM_ACCESS", Value: issURL})
+	case strings.Contains(lowerName, "csrf") || strings.Contains(lowerName, "idor") || strings.Contains(lowerName, "bola") || strings.Contains(lowerName, "jwt") || strings.Contains(lowerName, "auth"):
+		pClass = ClassAuthBypass
+		yields = append(yields, Capability{Type: "ADMIN_SESSION", Key: "PRIVILEGED_API_ACCESS", Value: issURL})
+	case strings.Contains(lowerName, "file") || strings.Contains(lowerName, "traversal") || strings.Contains(lowerName, "xxe"):
+		pClass = ClassArbitraryRead
+		yields = append(yields, Capability{Type: "FILE_READ", Key: "ARBITRARY_FILE_DISCLOSURE", Value: issURL})
+	case strings.Contains(lowerName, "secret") || strings.Contains(lowerName, "token") || strings.Contains(lowerName, "disclosure") || strings.Contains(lowerName, "source") || strings.Contains(lowerName, "introspection"):
+		pClass = ClassInfoLeak
+		yields = append(yields, Capability{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: issURL})
+	case strings.Contains(lowerName, "cache") || strings.Contains(lowerName, "redirect") || strings.Contains(lowerName, "smuggl"):
+		pClass = ClassAuthBypass
+		yields = append(yields, Capability{Type: "DELIVERY", Key: "CACHE_OR_ORIGIN_PIVOT", Value: issURL})
+	}
+	return pClass, yields, requires
+}
+
+// webBurpDecodeEncode provides smart multi-layer decoding, encoding, and Base64-JSON path/claim mutation.
+func (t *ToolSet) webBurpDecodeEncode() actool.CoreTool {
+	return readTool(
+		"web_burp_decode_encode",
+		"Burp Decoder equivalent: recursively unwrap layered URL/Base64/JWT/Hex/Gzip/JSON tokens (including embedded Base64-JSON URL path segments) or mutate JSON claims and re-encode cleanly.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action": map[string]any{
+					"type":        "string",
+					"description": "unwrap (default), encode, or mutate_base64_json.",
+				},
+				"data": map[string]any{
+					"type":        "string",
+					"description": "Input string, JWT, encoded blob, or URL path containing an embedded eyJ... Base64-JSON segment.",
+				},
+				"encoding": map[string]any{
+					"type":        "string",
+					"description": "Encoding for action=encode: url, double_url, base64, base64url, hex, html.",
+				},
+				"mutations": map[string]any{
+					"type":        "object",
+					"description": "JSON field or dot-path overrides for action=mutate_base64_json (e.g. {'role':'admin','ctx.id':42}).",
+				},
+			},
+			"required": []any{"data"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var argsMap map[string]any
+			if err := json.Unmarshal(input, &argsMap); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			return t.invokeBurpMCPJSON(ctx, "burp_decode_encode", argsMap, "burp decode/encode failed")
+		},
+	)
+}
+
+// webBurpIntruderRun executes multi-mode Intruder fuzzing through Burp Proxy with response clustering.
+func (t *ToolSet) webBurpIntruderRun() actool.CoreTool {
+	return writeTool(
+		"web_burp_intruder_run",
+		"Execute an automated multi-mode Intruder attack (sniper, battering_ram, pitchfork, cluster_bomb) against §marker§ templates via Burp Proxy (:8080) with baseline clustering and anomaly ranking.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"raw_request":      map[string]any{"type": "string", "description": "Raw HTTP request template containing §baseline§ payload markers."},
+				"target_host":      map[string]any{"type": "string"},
+				"target_port":      map[string]any{"type": "integer"},
+				"use_https":        map[string]any{"type": "boolean"},
+				"attack_mode":      map[string]any{"type": "string", "description": "sniper (default), battering_ram, pitchfork, or cluster_bomb."},
+				"payload_sets":     map[string]any{"type": "array", "description": "Array of payload arrays or curated preset names (sqli_probe, xss_probe, ssti_probe, path_traversal, cors_origins, ssrf_canaries, header_smuggle_cache, idor_adjacent, idor_integers, auth_verbs, graphql_probes)."},
+				"transform":        map[string]any{"type": "string", "description": "Optional transform: none, url_encode, double_url_encode, base64, base64url, hex."},
+				"oob_domain":       map[string]any{"type": "string", "description": "Collaborator or OAST domain for ssrf_canaries / {oob} substitution."},
+				"grep_regex":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"workers":          map[string]any{"type": "integer"},
+				"delay_ms":         map[string]any{"type": "integer"},
+				"max_requests":     map[string]any{"type": "integer"},
+				"follow_redirects": map[string]any{"type": "boolean"},
+			},
+			"required": []any{"raw_request", "target_host", "payload_sets"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				RawRequest  string `json:"raw_request"`
+				TargetHost  string `json:"target_host"`
+				TargetPort  int    `json:"target_port"`
+				UseHTTPS    bool   `json:"use_https"`
+				AttackMode  string `json:"attack_mode"`
+				PayloadSets []any  `json:"payload_sets"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+				return jsonResult(map[string]any{"error": reason})
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			if argsMap == nil {
+				argsMap = map[string]any{}
+			}
+			t.injectPythonScopePolicy(argsMap)
+			return t.invokeBurpMCPJSON(ctx, "burp_intruder_run", argsMap, "burp intruder run failed")
+		},
+	)
+}
+
+// webBurpOrganizer manages Burp Organizer inspection and ARTEX manual investigation queues.
+func (t *ToolSet) webBurpOrganizer() actool.CoreTool {
+	return writeTool(
+		"web_burp_organizer",
+		"Read Burp Suite Pro Organizer entries via Official MCP or queue high-value manual findings/hypotheses (optionally pushing a Repeater tab to Burp GUI).",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action":        map[string]any{"type": "string", "description": "list (default), add, or clear."},
+				"title":         map[string]any{"type": "string"},
+				"url":           map[string]any{"type": "string"},
+				"method":        map[string]any{"type": "string"},
+				"severity_hint": map[string]any{"type": "string"},
+				"notes":         map[string]any{"type": "string"},
+				"raw_request":   map[string]any{"type": "string"},
+				"push_to_burp":  map[string]any{"type": "boolean"},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				Action     string `json:"action"`
+				URL        string `json:"url"`
+				PushToBurp bool   `json:"push_to_burp"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if in.PushToBurp && strings.TrimSpace(in.URL) != "" {
+				if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				} else {
+					rel()
+				}
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			return t.invokeBurpMCPJSON(ctx, "burp_organizer", argsMap, "burp organizer failed")
+		},
+	)
+}
+
+// webBurpProxyIntercept inspects or controls Burp Proxy Intercept state and Match & Replace rules.
+func (t *ToolSet) webBurpProxyIntercept() actool.CoreTool {
+	return writeTool(
+		"web_burp_proxy_intercept",
+		"Query/toggle Burp Proxy Intercept state or generate/apply Proxy Match & Replace rules via Official Burp MCP Server.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"action":  map[string]any{"type": "string", "description": "status (default), set, or match_replace_add."},
+				"enabled": map[string]any{"type": "boolean"},
+				"rule":    map[string]any{"type": "object", "description": "Match & Replace rule object for action=match_replace_add."},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var argsMap map[string]any
+			if err := json.Unmarshal(input, &argsMap); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			return t.invokeBurpMCPJSON(ctx, "burp_proxy_intercept", argsMap, "burp proxy intercept failed")
+		},
+	)
+}
+
+// webBurpCompare performs Burp Comparer-style differential structural and timing comparisons across two responses or live requests.
+func (t *ToolSet) webBurpCompare() actool.CoreTool {
+	return writeTool(
+		"web_burp_compare",
+		"Burp Comparer differential analyzer: compare two captured HTTP responses OR replay two authorized live HTTP requests via Burp and inspect status, length, timing, header, JSON-key, and line diffs.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"response_a": map[string]any{"type": "object"},
+				"response_b": map[string]any{"type": "object"},
+				"request_a":  map[string]any{"type": "object"},
+				"request_b":  map[string]any{"type": "object"},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				RequestA map[string]any `json:"request_a"`
+				RequestB map[string]any `json:"request_b"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			for _, spec := range []map[string]any{in.RequestA, in.RequestB} {
+				if host, port, useHTTPS, rawReq, ok := extractLiveReqSpec(spec); ok {
+					if allowed, reason := t.authorizeRawHTTPTarget(ctx, host, port, useHTTPS, rawReq); !allowed {
+						return jsonResult(map[string]any{"error": reason})
+					}
+				}
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			return t.invokeBurpMCPJSON(ctx, "burp_compare", argsMap, "burp compare failed")
+		},
+	)
+}
+
+// webBurpAnalyzeTokens performs Burp Sequencer-style randomness and entropy evaluation on supplied or live sampled tokens.
+func (t *ToolSet) webBurpAnalyzeTokens() actool.CoreTool {
+	return writeTool(
+		"web_burp_analyze_tokens",
+		"Burp Sequencer entropy analyzer: evaluate Shannon entropy, effective bits, collisions, and sequential numeric predictability on supplied tokens or live sampled responses.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tokens":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"request_spec":  map[string]any{"type": "object"},
+				"sample_count":  map[string]any{"type": "integer"},
+				"extract_regex": map[string]any{"type": "string"},
+				"cookie_name":   map[string]any{"type": "string"},
+				"json_field":    map[string]any{"type": "string"},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				RequestSpec map[string]any `json:"request_spec"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if host, port, useHTTPS, rawReq, ok := extractLiveReqSpec(in.RequestSpec); ok {
+				if allowed, reason := t.authorizeRawHTTPTarget(ctx, host, port, useHTTPS, rawReq); !allowed {
+					return jsonResult(map[string]any{"error": reason})
+				}
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			return t.invokeBurpMCPJSON(ctx, "burp_analyze_tokens", argsMap, "burp token analysis failed")
+		},
+	)
+}
+
+// webBurpListBChecks enumerates curated PortSwigger BCheck v2 custom scanner checks bundled with ARTEX.
+func (t *ToolSet) webBurpListBChecks() actool.CoreTool {
+	return readTool(
+		"web_burp_list_bchecks",
+		"List ARTEX's bundled PortSwigger BCheck v2 rules (Base64-JSON path probe, CORS bypass, cache poisoning, OAST SSRF headers, GraphQL introspection) ready for Burp Suite Pro import.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"tag":            map[string]any{"type": "string"},
+				"include_source": map[string]any{"type": "boolean"},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var argsMap map[string]any
+			if len(input) > 0 {
+				if err := json.Unmarshal(input, &argsMap); err != nil {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+				}
+			}
+			return t.invokeBurpMCPJSON(ctx, "burp_list_bchecks", argsMap, "burp list bchecks failed")
+		},
+	)
+}
+
+// CallBurpRepeaterScoped runs web_burp_send_repeater with full task RoE/asset scope enforcement
+// (used cleanly by server-level Retester agents without bypassing ToolSet guardrails).
+func (t *ToolSet) CallBurpRepeaterScoped(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+	return t.webBurpSendRepeater().Call(ctx, input, nil)
+}
+
+// CallBurpStatusQuick runs a live Burp status + Organizer + BChecks probe for CRS UI APIs.
+func CallBurpStatusQuick(ctx context.Context) (map[string]any, error) {
+	out, err := callBurpMCPQuickWithCircuit(ctx, "burp_status", map[string]any{"refresh_mcp_tools": true})
+	if err != nil {
+		return nil, fmt.Errorf("burp_status failed: %w (%s)", err, string(out))
+	}
+	var st map[string]any
+	if err := json.Unmarshal(out, &st); err != nil {
+		return nil, err
+	}
+	if orgOut, oErr := callBurpMCPQuickWithCircuit(ctx, "burp_organizer", map[string]any{"action": "list"}); oErr == nil {
+		var orgMap map[string]any
+		if json.Unmarshal(orgOut, &orgMap) == nil {
+			st["organizer_queue_count"] = orgMap["artex_queue_count"]
+		}
+	}
+	if bcOut, bErr := callBurpMCPQuickWithCircuit(ctx, "burp_list_bchecks", map[string]any{"include_source": false}); bErr == nil {
+		var bcMap map[string]any
+		if json.Unmarshal(bcOut, &bcMap) == nil {
+			st["bchecks_count"] = bcMap["count"]
+		}
+	}
+	return st, nil
+}
+
+// CallBurpSyncScopeQuick pushes explicit allow/deny domain rules into Burp Target Scope.
+func CallBurpSyncScopeQuick(ctx context.Context, inScope, outScope []string) (map[string]any, error) {
+	out, err := callBurpMCPQuickWithCircuit(ctx, "burp_sync_scope", map[string]any{
+		"in_scope_domains":     inScope,
+		"out_of_scope_domains": outScope,
+		"apply":                true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("burp_sync_scope failed: %w (%s)", err, string(out))
+	}
+	var res map[string]any
+	if err := json.Unmarshal(out, &res); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func splitRawHTTPTranscript(raw string) (head string, body []byte, contentType string) {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	h, b, _ := strings.Cut(norm, "\n\n")
+	for _, line := range strings.Split(h, "\n") {
+		if k, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(strings.TrimSpace(k), "content-type") {
+			contentType = strings.TrimSpace(v)
+			break
+		}
+	}
+	return h, []byte(b), contentType
+}
+
+func (t *ToolSet) archiveProofTranscripts(resMap map[string]any) []map[string]any {
+	rec, ok := t.findingRecorder.(SyntheticTrafficRecorder)
+	if !ok || rec == nil {
+		return nil
+	}
+	trMap, ok := resMap["proof_transcript"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	rawURL, _ := trMap["url"].(string)
+	method, _ := trMap["method"].(string)
+	baseReq, _ := trMap["baseline_request"].(string)
+	baseResp, _ := trMap["baseline_response"].(string)
+	proofReq, _ := trMap["proof_request"].(string)
+	proofResp, _ := trMap["proof_response"].(string)
+	baseStatus, _ := trMap["baseline_status"].(float64)
+	proofStatus, _ := trMap["proof_status"].(float64)
+
+	var refs []map[string]any
+	savePair := func(role, note, reqRaw, respRaw string, st int) {
+		if strings.TrimSpace(reqRaw) == "" || strings.TrimSpace(respRaw) == "" || rawURL == "" {
+			return
+		}
+		reqH, reqB, _ := splitRawHTTPTranscript(reqRaw)
+		respH, respB, ct := splitRawHTTPTranscript(respRaw)
+		if tid, err := rec.RecordSyntheticExchange(method, rawURL, reqH, reqB, st, respH, respB, ct); err == nil && tid != "" {
+			refs = append(refs, map[string]any{
+				"traffic_id": tid,
+				"role":       role,
+				"note":       note,
+			})
+		}
+	}
+	savePair("baseline", "Burp baseline control exchange prior to proof replay", baseReq, baseResp, int(baseStatus))
+	savePair("proof", "Burp Repeater verified exploitation proof exchange", proofReq, proofResp, int(proofStatus))
+	return refs
+}
+
+// webBurpVerifyIssue runs deterministic baseline-vs-proof verification to eliminate false positives,
+// promotes/downgrades Primitive confidence, and persists verified proofs to ARTEX's traffic archive.
+func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
+	return writeTool(
+		"web_burp_verify_issue",
+		"Manual Validation Gate: verify a candidate Burp/Web finding (cors, cache_poisoning, sqli, xss, ssti, ssrf, idor, open_redirect, generic) via Repeater baseline vs proof replay, promote/downgrade Primitive confidence, and archive verified HTTP transcripts as traffic_refs for report_finding.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"issue_type":       map[string]any{"type": "string", "description": "cors, cache_poisoning, sqli, xss, ssti, ssrf, idor, open_redirect, or generic."},
+				"url":              map[string]any{"type": "string"},
+				"raw_request":      map[string]any{"type": "string"},
+				"proof_request":    map[string]any{"type": "string"},
+				"target_host":      map[string]any{"type": "string"},
+				"target_port":      map[string]any{"type": "integer"},
+				"use_https":        map[string]any{"type": "boolean"},
+				"param":            map[string]any{"type": "string"},
+				"method":           map[string]any{"type": "string"},
+				"headers":          map[string]any{"type": "object"},
+				"attacker_headers": map[string]any{"type": "object"},
+				"collaborator_id":  map[string]any{"type": "string"},
+				"primitive_id":     map[string]any{"type": "string", "description": "Optional Primitive ID in PrimitiveGraph to promote ('verified') or downgrade."},
+				"create_tab":       map[string]any{"type": "boolean"},
+				"tab_name":         map[string]any{"type": "string"},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				IssueType   string `json:"issue_type"`
+				URL         string `json:"url"`
+				RawRequest  string `json:"raw_request"`
+				TargetHost  string `json:"target_host"`
+				TargetPort  int    `json:"target_port"`
+				UseHTTPS    bool   `json:"use_https"`
+				PrimitiveID string `json:"primitive_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if strings.TrimSpace(in.URL) == "" && (strings.TrimSpace(in.RawRequest) == "" || strings.TrimSpace(in.TargetHost) == "") {
+				return jsonResult(map[string]any{"error": "Either url or (raw_request + target_host) is required"})
+			}
+			if strings.TrimSpace(in.RawRequest) != "" && strings.TrimSpace(in.TargetHost) != "" {
+				if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+					return jsonResult(map[string]any{"error": reason})
+				}
+			} else if strings.TrimSpace(in.URL) != "" {
+				if allowed, reason := t.authorizeWebTarget(ctx, in.URL); !allowed {
+					return jsonResult(map[string]any{"error": reason})
+				}
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_verify_issue", argsMap, false)
+			if err != nil {
+				if strings.TrimSpace(in.RawRequest) != "" && strings.TrimSpace(in.TargetHost) != "" {
+					if failRes, ferr := t.executeNativeRepeaterFailover(ctx, in.RawRequest, in.TargetHost, in.TargetPort, in.UseHTTPS); ferr == nil {
+						return failRes, nil
+					}
+				}
+				return jsonResult(map[string]any{
+					"error":          fmt.Sprintf("burp verify issue failed: %v", err),
+					"output":         string(out),
+					"failure_class":  string(FailToolUnavailable),
+					"failover_tools": []string{"validate_finding", "http_request", "web_test_auth_matrix"},
+				})
+			}
+			var resMap map[string]any
+			if err := json.Unmarshal(out, &resMap); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			verdict, _ := resMap["verdict"].(string)
+			issueType := strings.TrimSpace(in.IssueType)
+			if issueType == "" {
+				if it, ok := resMap["issue_type"].(string); ok {
+					issueType = strings.TrimSpace(it)
+				}
+			}
+			pg := t.PrimitiveGraph()
+			if pg != nil && strings.TrimSpace(in.PrimitiveID) != "" {
+				switch verdict {
+				case "verified":
+					pg.UpdateConfidence(in.PrimitiveID, "verified")
+					pg.UpdateState(in.PrimitiveID, "verified")
+					resMap["primitive_updated"] = "verified"
+				case "false_positive":
+					pg.UpdateConfidence(in.PrimitiveID, "mitigated")
+					pg.UpdateState(in.PrimitiveID, "mitigated")
+					resMap["primitive_updated"] = "mitigated"
+				}
+			} else if verdict == "verified" && pg != nil {
+				pClass, _, _ := classifyBurpIssueForGraph(issueType, in.URL)
+				prim := t.persistPrimitive(0, Primitive{
+					Class:      pClass,
+					Name:       fmt.Sprintf("Verified Burp Issue: %s (%s)", issueType, in.URL),
+					Confidence: "verified",
+					State:      "verified",
+					Yields:     []Capability{{Type: "VERIFIED_WEB_EXPLOIT", Key: strings.ToUpper(issueType), Value: in.URL}},
+					Context:    map[string]any{"url": in.URL, "issue_type": issueType, "source": "web_burp_verify_issue"},
+				}, true)
+				resMap["registered_primitive_id"] = prim.ID
+			}
+			if verdict == "verified" {
+				if refs := t.archiveProofTranscripts(resMap); len(refs) > 0 {
+					resMap["traffic_refs"] = refs
+				}
+				if rt := t.CRSRuntime(); rt != nil {
+					rt.EmitEvent("crs_primitive_verified", issueType+":"+in.URL, fmt.Sprintf("Burp issue verified: %s (%s)", issueType, in.URL))
+				}
+				marker := MintValidationMarker(t.taskID, "burpverify")
+				resMap["validation_marker"] = marker
+				resMap["evidence_note"] = "在 report_finding 的 evidence 中原样保留验证标记 " + marker + " 以自动触发同模式变体验证与 Playbook 沉淀"
+			}
+			return jsonResult(resMap)
+		},
+	)
+}
+
+// webBurpExtractPrincipals harvests authenticated sessions and resource IDs from Burp Proxy History for auth matrix testing.
+func (t *ToolSet) webBurpExtractPrincipals() actool.CoreTool {
+	return readTool(
+		"web_burp_extract_principals",
+		"Harvest distinct authenticated principals (JWT Bearer, Cookies, API keys) and candidate object IDs from Burp Proxy History to feed web_test_auth_matrix directly.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url_prefix":     map[string]any{"type": "string"},
+				"limit":          map[string]any{"type": "integer"},
+				"out_roles_json": map[string]any{"type": "string"},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var argsMap map[string]any
+			if len(input) > 0 {
+				if err := json.Unmarshal(input, &argsMap); err != nil {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+				}
+			}
+			urlPrefix, _ := argsMap["url_prefix"].(string)
+			res, rerr := t.invokeBurpMCPJSON(ctx, "burp_extract_principals", argsMap, "burp extract principals failed")
+			if rerr == nil && !res.IsError {
+				var pMap map[string]any
+				if json.Unmarshal([]byte(res.Flatten()), &pMap) == nil {
+					if rt := t.CRSRuntime(); rt != nil {
+						recordPrincipal := func(roleName string, roleObj map[string]any) {
+							if roleObj == nil {
+								return
+							}
+							if roleName == "" {
+								roleName, _ = roleObj["label"].(string)
+							}
+							hdrs, _ := roleObj["headers"].(map[string]any)
+							for hk, hv := range hdrs {
+								vStr, _ := hv.(string)
+								if vStr == "" {
+									continue
+								}
+								kind := "header"
+								if strings.EqualFold(hk, "cookie") {
+									kind = "cookie"
+								} else if strings.Contains(strings.ToLower(vStr), "bearer ") {
+									kind = "jwt"
+								}
+								rt.RecordAuthArtifact(CRSAuthArtifact{
+									Kind:          kind,
+									PrincipalTier: roleName,
+									Header:        hk,
+									Value:         vStr,
+									OriginURL:     urlPrefix,
+								})
+							}
+						}
+						switch principals := pMap["principals"].(type) {
+						case map[string]any:
+							for roleName, rawRole := range principals {
+								roleObj, _ := rawRole.(map[string]any)
+								recordPrincipal(roleName, roleObj)
+							}
+						case []any:
+							for _, rawRole := range principals {
+								roleObj, _ := rawRole.(map[string]any)
+								recordPrincipal("", roleObj)
+							}
+						}
+					}
+				}
+			}
+			return res, rerr
+		},
+	)
+}
+
+// webBurpAuditJWT analyzes JWT structure/secrets offline and optionally tests bypass variants live within RoE scope.
+func (t *ToolSet) webBurpAuditJWT() actool.CoreTool {
+	return writeTool(
+		"web_burp_audit_jwt",
+		"Deep JWT/JOSE security audit: weak HMAC secret check, alg=none / kid / jku forgery generation, claim inspection, and optional live replay verification against an authorized endpoint.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"token":           map[string]any{"type": "string"},
+				"replay_url":      map[string]any{"type": "string"},
+				"method":          map[string]any{"type": "string"},
+				"headers":         map[string]any{"type": "object"},
+				"auth_header":     map[string]any{"type": "string"},
+				"auth_prefix":     map[string]any{"type": "string"},
+				"cookie_name":     map[string]any{"type": "string"},
+				"claim_overrides": map[string]any{"type": "object"},
+				"extra_secrets":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"oob_domain":      map[string]any{"type": "string"},
+				"asset_id":        map[string]any{"type": "integer"},
+			},
+			"required": []any{"token"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				ReplayURL string `json:"replay_url"`
+				AssetID   int64  `json:"asset_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if strings.TrimSpace(in.ReplayURL) != "" {
+				if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.ReplayURL); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				} else {
+					rel()
+				}
+				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.ReplayURL); vErr != nil {
+					return jsonResult(map[string]any{"error": vErr.Error()})
+				}
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			if argsMap == nil {
+				argsMap = map[string]any{}
+			}
+			t.injectPythonScopePolicy(argsMap)
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_audit_jwt", argsMap, false)
+			if err != nil {
+				out, err = t.runAPIProtocolSuiteDirect(ctx, "jwt", argsMap)
+			}
+			if err != nil {
+				return jsonResult(map[string]any{
+					"error":          fmt.Sprintf("audit jwt failed: %v", err),
+					"output":         string(out),
+					"failure_class":  string(FailToolUnavailable),
+					"failover_tools": []string{"http_request", "validate_finding", "web_test_auth_matrix"},
+				})
+			}
+			var resMap map[string]any
+			if err := json.Unmarshal(out, &resMap); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			confirmed, _ := resMap["confirmed_vulnerabilities"].([]any)
+			if cracked, ok := resMap["cracked_hmac_secret"].(string); ok && cracked != "" {
+				t.persistPrimitive(in.AssetID, Primitive{
+					Class:      ClassInfoLeak,
+					Name:       "JWT Weak HMAC Signing Secret",
+					Confidence: "verified",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields:     []Capability{{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: "jwt_hmac_secret"}},
+				}, true)
+			}
+			if len(confirmed) > 0 {
+				t.persistPrimitive(in.AssetID, Primitive{
+					Class:      ClassAuthBypass,
+					Name:       "JWT Authentication / Signature Verification Bypass",
+					Confidence: "verified",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields:     []Capability{{Type: "ADMIN_SESSION", Key: "PRIVILEGED_API_ACCESS", Value: in.ReplayURL}},
+				}, true)
+				resMap["validation_marker"] = MintValidationMarker(t.taskID, "burpverify")
+			}
+			return jsonResult(resMap)
+		},
+	)
+}
+
+func normalizeWebSocketURLForScope(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if strings.HasPrefix(strings.ToLower(trimmed), "wss://") {
+		return "https://" + trimmed[6:]
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "ws://") {
+		return "http://" + trimmed[5:]
+	}
+	return trimmed
+}
+
+// webBurpAuditGraphQLWS tests GraphQL endpoints (introspection/suggestions/alias batching) or WebSocket CSWSH.
+func (t *ToolSet) webBurpAuditGraphQLWS() actool.CoreTool {
+	return writeTool(
+		"web_burp_audit_graphql_ws",
+		"Audit GraphQL APIs (introspection, field suggestions, alias batching) OR WebSocket endpoints for Cross-Site WebSocket Hijacking (CSWSH Origin bypass) within authorized scope.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"mode":          map[string]any{"type": "string", "description": "graphql (default) or websocket."},
+				"url":           map[string]any{"type": "string"},
+				"headers":       map[string]any{"type": "object"},
+				"evil_origin":   map[string]any{"type": "string"},
+				"probe_message": map[string]any{"type": "string"},
+				"asset_id":      map[string]any{"type": "integer"},
+			},
+			"required": []any{"url"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				Mode    string `json:"mode"`
+				URL     string `json:"url"`
+				AssetID int64  `json:"asset_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			scopeURL := normalizeWebSocketURLForScope(in.URL)
+			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", scopeURL); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			} else {
+				rel()
+			}
+			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); vErr != nil {
+				return jsonResult(map[string]any{"error": vErr.Error()})
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			if argsMap == nil {
+				argsMap = map[string]any{}
+			}
+			t.injectPythonScopePolicy(argsMap)
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_audit_graphql_ws", argsMap, false)
+			if err != nil {
+				mode := "graphql"
+				if m, _ := argsMap["mode"].(string); m != "" {
+					mode = m
+				}
+				out, err = t.runAPIProtocolSuiteDirect(ctx, mode, argsMap)
+			}
+			if err != nil {
+				return jsonResult(map[string]any{
+					"error":          fmt.Sprintf("audit graphql/ws failed: %v", err),
+					"output":         string(out),
+					"failure_class":  string(FailToolUnavailable),
+					"failover_tools": []string{"http_request", "api_fuzz_start_daemon", "fuzz_grammar"},
+				})
+			}
+			var resMap map[string]any
+			if err := json.Unmarshal(out, &resMap); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			if findings, ok := resMap["findings"].([]any); ok {
+				for _, rawF := range findings {
+					fMap, _ := rawF.(map[string]any)
+					ftype, _ := fMap["type"].(string)
+					if ftype == "cross_site_websocket_hijacking_cswsh" {
+						t.persistPrimitive(in.AssetID, Primitive{
+							Class:      ClassAuthBypass,
+							Name:       "Cross-Site WebSocket Hijacking (CSWSH)",
+							Confidence: "verified",
+							SourceNode: t.ownerNode,
+							AssetID:    in.AssetID,
+							Yields:     []Capability{{Type: "SESSION", Key: "WEBSOCKET_HIJACK", Value: in.URL}},
+						}, true)
+						resMap["validation_marker"] = MintValidationMarker(t.taskID, "burpverify")
+					} else if ftype == "graphql_introspection_enabled" {
+						t.persistPrimitive(in.AssetID, Primitive{
+							Class:      ClassInfoLeak,
+							Name:       "GraphQL Schema Introspection Enabled",
+							Confidence: "verified",
+							SourceNode: t.ownerNode,
+							AssetID:    in.AssetID,
+							Yields:     []Capability{{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: in.URL}},
+						}, true)
+					}
+				}
+			}
+			return jsonResult(resMap)
+		},
+	)
+}
+
+// webBurpCoverageSync compares OpenAPI/known assets against Burp Sitemap/History and ingests new in-scope HTTP URLs.
+func (t *ToolSet) webBurpCoverageSync() actool.CoreTool {
+	return writeTool(
+		"web_burp_coverage_sync",
+		"Compute API/web coverage delta across OpenAPI paths, ARTEX assets, and Burp Proxy History + Sitemap, surfacing untested shadow endpoints and optionally upserting valid in-scope URLs into ARTEX AssetStore.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url_prefix":    map[string]any{"type": "string"},
+				"openapi_paths": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"known_urls":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"history_limit": map[string]any{"type": "integer"},
+				"ingest_assets": map[string]any{"type": "boolean"},
+			},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				URLPrefix    string   `json:"url_prefix"`
+				OpenAPIPaths []string `json:"openapi_paths"`
+				KnownURLs    []string `json:"known_urls"`
+				HistoryLimit int      `json:"history_limit"`
+				IngestAssets bool     `json:"ingest_assets"`
+			}
+			if len(input) > 0 {
+				if err := json.Unmarshal(input, &in); err != nil {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+				}
+			}
+			known := append([]string{}, in.KnownURLs...)
+			if t.as != nil {
+				if svcs, err := t.as.QueryDSLInScope("", "http_service", t.taskID, 200, 0); err == nil {
+					for _, s := range svcs {
+						if s != nil && s.URL != "" && (in.URLPrefix == "" || strings.HasPrefix(s.URL, in.URLPrefix)) {
+							known = append(known, s.URL)
+						}
+					}
+				}
+			}
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_coverage_diff", map[string]any{
+				"url_prefix":    in.URLPrefix,
+				"openapi_paths": in.OpenAPIPaths,
+				"known_urls":    known,
+				"history_limit": in.HistoryLimit,
+			}, false)
+			if err != nil {
+				return jsonResult(map[string]any{
+					"status":         "local_coverage_active",
+					"error":          fmt.Sprintf("burp coverage sync failed: %v", err),
+					"known_urls":     len(known),
+					"failure_class":  string(FailToolUnavailable),
+					"failover_tools": []string{"traffic_search", "web_crawl_state_graph", "api_fuzz_status"},
+				})
+			}
+			var resMap map[string]any
+			if err := json.Unmarshal(out, &resMap); err != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			type covEndpoint struct {
+				method string
+				url    string
+			}
+			var covEps []covEndpoint
+			seenCov := map[string]bool{}
+			if epList, ok := resMap["observed_endpoints"].([]any); ok {
+				for _, item := range epList {
+					if em, ok := item.(map[string]any); ok {
+						uStr, _ := em["url"].(string)
+						mStr, _ := em["method"].(string)
+						if mStr == "" {
+							mStr = "GET"
+						}
+						if uStr != "" && !seenCov[mStr+" "+uStr] {
+							seenCov[mStr+" "+uStr] = true
+							covEps = append(covEps, covEndpoint{method: strings.ToUpper(mStr), url: uStr})
+						}
+					}
+				}
+			}
+			if obsList, ok := resMap["observed_urls"].([]any); ok {
+				for _, item := range obsList {
+					if uStr, _ := item.(string); uStr != "" && !seenCov["GET "+uStr] {
+						seenCov["GET "+uStr] = true
+						covEps = append(covEps, covEndpoint{method: "GET", url: uStr})
+					}
+				}
+			}
+			if len(covEps) > 0 {
+				ingested, queuedCRS, forwardedFuzz := 0, 0, 0
+				for _, ep := range covEps {
+					if allowed, _ := t.checkTaskScope(ep.url); !allowed {
+						continue
+					}
+					if rt := t.CRSRuntime(); rt != nil {
+						if rt.QueueEndpoint(CRSSeedEndpoint{Method: ep.method, URL: ep.url, Source: "burp_coverage_sync"}) {
+							queuedCRS++
+						}
+					}
+					if mgr := t.APIFuzzMgr(); mgr != nil {
+						for _, sess := range mgr.ListSessions() {
+							if sess.IsRunning {
+								if mgr.InjectSeed(sess.SessionID, map[string]any{"method": ep.method, "url": ep.url, "source": "burp_coverage_sync"}) == nil {
+									forwardedFuzz++
+								}
+							}
+						}
+					}
+					if in.IngestAssets && t.as != nil {
+						if id, uerr := t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+							URL:    ep.url,
+							TaskID: t.taskID,
+						}); uerr == nil && id > 0 {
+							ingested++
+						}
+					}
+				}
+				if in.IngestAssets {
+					resMap["assets_ingested"] = ingested
+				}
+				resMap["queued_crs_endpoints"] = queuedCRS
+				resMap["forwarded_to_fuzzers"] = forwardedFuzz
+			}
+			return jsonResult(resMap)
+		},
+	)
+}
+
+func (t *ToolSet) runAPIProtocolSuiteDirect(ctx context.Context, mode string, cfgMap map[string]any) ([]byte, error) {
+	scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "api_protocol_suite.py")
+	cfgBytes, _ := json.Marshal(cfgMap)
+	return t.runTaskPythonTool(ctx, "", []string{scriptPath, "--mode", mode, "--config-json", string(cfgBytes)}, nil)
+}
+
+// webAuditJWT executes standalone JWT/JOSE cracking and forgery replay directly via api_protocol_suite.py without Burp MCP.
+func (t *ToolSet) webAuditJWT() actool.CoreTool {
+	return writeTool(
+		"web_audit_jwt",
+		"Standalone direct JWT/JOSE security audit (no Burp dependency): weak HMAC secret check, alg=none / kid / jku forgery synthesis, and scoped live replay verification.",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"token":           map[string]any{"type": "string"},
+				"replay_url":      map[string]any{"type": "string"},
+				"method":          map[string]any{"type": "string"},
+				"headers":         map[string]any{"type": "object"},
+				"auth_header":     map[string]any{"type": "string"},
+				"auth_prefix":     map[string]any{"type": "string"},
+				"cookie_name":     map[string]any{"type": "string"},
+				"claim_overrides": map[string]any{"type": "object"},
+				"extra_secrets":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"asset_id":        map[string]any{"type": "integer"},
+			},
+			"required": []any{"token"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				ReplayURL string `json:"replay_url"`
+				AssetID   int64  `json:"asset_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return toolErrorf("invalid input: %v", err), nil
+			}
+			if strings.TrimSpace(in.ReplayURL) != "" {
+				if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.ReplayURL); pErr != nil {
+					return toolError(pErr.Error()), nil
+				} else {
+					rel()
+				}
+				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.ReplayURL); vErr != nil {
+					return toolError(vErr.Error()), nil
+				}
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			if argsMap == nil {
+				argsMap = map[string]any{}
+			}
+			t.injectPythonScopePolicy(argsMap)
+			out, err := t.runAPIProtocolSuiteDirect(ctx, "jwt", argsMap)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error(), "output": string(out)})
+			}
+			var resMap map[string]any
+			if jErr := json.Unmarshal(out, &resMap); jErr != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			if cracked, ok := resMap["cracked_hmac_secret"].(string); ok && cracked != "" {
+				t.persistPrimitive(in.AssetID, Primitive{
+					Class: ClassInfoLeak, Name: "JWT Weak HMAC Signing Secret", Confidence: "verified",
+					SourceNode: t.ownerNode, AssetID: in.AssetID,
+					Yields: []Capability{{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: "jwt_hmac_secret"}},
+				}, true)
+			}
+			if confirmed, _ := resMap["confirmed_vulnerabilities"].([]any); len(confirmed) > 0 {
+				t.persistPrimitive(in.AssetID, Primitive{
+					Class: ClassAuthBypass, Name: "JWT Authentication / Signature Verification Bypass", Confidence: "verified",
+					SourceNode: t.ownerNode, AssetID: in.AssetID,
+					Yields: []Capability{{Type: "ADMIN_SESSION", Key: "PRIVILEGED_API_ACCESS", Value: in.ReplayURL}},
+				}, true)
+				resMap["validation_marker"] = MintValidationMarker(t.taskID, "burpverify")
+			}
+			return jsonResult(resMap)
+		},
+	)
+}
+
+// webAuditProtocol executes standalone GraphQL, WebSocket CSWSH, and SOAP protocol auditing directly without Burp MCP.
+func (t *ToolSet) webAuditProtocol() actool.CoreTool {
+	return writeTool(
+		"web_audit_protocol",
+		"Standalone direct multi-protocol auditor (no Burp dependency): audits GraphQL (introspection, alias batching, field suggestions), WebSocket CSWSH Origin bypass, or SOAP (SOAPAction spoofing & XML XXE).",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"mode":          map[string]any{"type": "string", "description": "graphql | websocket | soap"},
+				"url":           map[string]any{"type": "string"},
+				"headers":       map[string]any{"type": "object"},
+				"evil_origin":   map[string]any{"type": "string"},
+				"soap_action":   map[string]any{"type": "string"},
+				"operation":     map[string]any{"type": "string"},
+				"probe_message": map[string]any{"type": "string"},
+				"asset_id":      map[string]any{"type": "integer"},
+			},
+			"required": []any{"mode", "url"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				Mode    string `json:"mode"`
+				URL     string `json:"url"`
+				AssetID int64  `json:"asset_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return toolErrorf("invalid input: %v", err), nil
+			}
+			mode := strings.ToLower(strings.TrimSpace(in.Mode))
+			if mode != "graphql" && mode != "websocket" && mode != "soap" {
+				return toolErrorf("unsupported protocol mode %q (expected graphql|websocket|soap)", in.Mode), nil
+			}
+			scopeURL := normalizeWebSocketURLForScope(in.URL)
+			if rel, pErr := t.preflightProgramHTTP(ctx, "POST", scopeURL); pErr != nil {
+				return toolError(pErr.Error()), nil
+			} else {
+				rel()
+			}
+			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); vErr != nil {
+				return toolError(vErr.Error()), nil
+			}
+			var argsMap map[string]any
+			_ = json.Unmarshal(input, &argsMap)
+			if argsMap == nil {
+				argsMap = map[string]any{}
+			}
+			t.injectPythonScopePolicy(argsMap)
+			out, err := t.runAPIProtocolSuiteDirect(ctx, mode, argsMap)
+			if err != nil {
+				return jsonResult(map[string]any{"error": err.Error(), "output": string(out)})
+			}
+			var resMap map[string]any
+			if jErr := json.Unmarshal(out, &resMap); jErr != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			if findings, ok := resMap["findings"].([]any); ok {
+				for _, rawF := range findings {
+					fMap, _ := rawF.(map[string]any)
+					ftype, _ := fMap["type"].(string)
+					switch ftype {
+					case "cross_site_websocket_hijacking_cswsh", "soap_action_authorization_bypass":
+						t.persistPrimitive(in.AssetID, Primitive{
+							Class: ClassAuthBypass, Name: "Protocol Auth Bypass (" + ftype + ")", Confidence: "verified",
+							SourceNode: t.ownerNode, AssetID: in.AssetID,
+							Yields: []Capability{{Type: "SESSION", Key: "PROTOCOL_BYPASS", Value: in.URL}},
+						}, true)
+						resMap["validation_marker"] = MintValidationMarker(t.taskID, "burpverify")
+					case "soap_xxe_file_disclosure":
+						t.persistPrimitive(in.AssetID, Primitive{
+							Class: ClassArbitraryRead, Name: "SOAP XML XXE Disclosure", Confidence: "verified",
+							SourceNode: t.ownerNode, AssetID: in.AssetID,
+							Yields: []Capability{{Type: "FILE_READ", Key: "PASSWD_READ", Value: in.URL}},
+						}, true)
+					case "graphql_introspection_enabled":
+						t.persistPrimitive(in.AssetID, Primitive{
+							Class: ClassInfoLeak, Name: "GraphQL Schema Introspection Enabled", Confidence: "verified",
+							SourceNode: t.ownerNode, AssetID: in.AssetID,
+							Yields: []Capability{{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: in.URL}},
+						}, true)
+					}
+				}
+			}
+			return jsonResult(resMap)
 		},
 	)
 }
