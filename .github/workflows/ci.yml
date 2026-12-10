@@ -50,12 +50,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install Python test dependencies
+      - name: Install Python test & CRS dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest
+          python -m pip install pytest h2 z3-solver networkx capstone tree-sitter tree-sitter-javascript
       - name: Compile-check all skills Python scripts
-        run: find skills -name "*.py" | sort | xargs python -m py_compile
+        run: find skills -name "*.py" | sort | xargs python -B -m py_compile
       - name: Run Python unittest & pytest suites
         run: |
           python -m unittest skills/_common/artex_guard_test.py -v
@@ -75,8 +75,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: npm ci
+      - run: npm test
       - run: npx next typegen && npm run build
+
