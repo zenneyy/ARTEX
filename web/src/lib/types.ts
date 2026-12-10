@@ -1576,6 +1576,18 @@ export interface LLMVisionProbeResult {
   persisted?: boolean;
 }
 
+export interface LLMThinkingProbeResult {
+  ok: boolean;
+  param_rejected?: boolean;
+  thinking_mode: "block" | "inline_tag" | "reasoning_tokens" | "wire_reasoning" | "none" | string;
+  thinking_preview?: string;
+  reply?: string;
+  reasoning_tokens?: number;
+  latency_ms?: number;
+  error?: string;
+  hint?: string;
+}
+
 /** POST /api/llm/url-hint —— Base URL 失焦时的本地归一结论（不发网络请求）。 */
 export interface LLMURLHint {
   normalized: string;

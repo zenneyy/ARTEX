@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import {
+  BrainIcon,
   ChevronDownIcon,
   EyeIcon,
   EyeOffIcon,
@@ -51,6 +52,7 @@ import type {
   LLMModelLiveMeta,
   LLMProfile,
   LLMRetryOverride,
+  LLMThinkingProbeResult,
   LLMURLHint,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -166,6 +168,8 @@ export function ProfileSheet({
   const [rpm, setRpm] = React.useState("0");
   const [thinkingType, setThinkingType] = React.useState(NONE);
   const [effort, setEffort] = React.useState(NONE);
+  const [thinkingProbeResult, setThinkingProbeResult] = React.useState<LLMThinkingProbeResult | null>(null);
+  const [probingThinking, setProbingThinking] = React.useState(false);
   const [priority, setPriority] = React.useState("0");
   const [poolExclude, setPoolExclude] = React.useState(false);
   const [streaming, setStreaming] = React.useState(true);
@@ -263,6 +267,7 @@ export function ProfileSheet({
     setRpm(String(p?.rate_per_minute ?? 0));
     setThinkingType(fromStore(p?.thinking_type));
     setEffort(fromStore(p?.reasoning_effort));
+    setThinkingProbeResult(null);
     setPriority(String(p?.priority ?? 0));
     setPoolExclude(p?.pool_exclude ?? false);
     setStreaming(p?.streaming ?? true);
@@ -404,7 +409,54 @@ export function ProfileSheet({
     setModelsOpen(false);
     setProbeVerdict(null);
     setContextProbeResult(null);
+    setThinkingProbeResult(null);
     await inferModelMeta(m);
+  }
+
+  async function pingThinking() {
+    if (probingThinking) return;
+    if (!model.trim()) {
+      toast.error("请先填写模型名再 Ping 思考");
+      return;
+    }
+    if (!apiKey.trim() && !profileId) {
+      toast.error("请先填写 API Key 再 Ping 思考");
+      return;
+    }
+    setProbingThinking(true);
+    try {
+      const r = await api.llmThinkingProbe({
+        profile_id: profileId,
+        provider: format,
+        model: model.trim(),
+        base_url: baseUrl.trim(),
+        api_key: apiKey,
+        proxy: proxy.trim(),
+        thinking_type: toStore(thinkingType),
+        reasoning_effort: toStore(effort),
+        streaming,
+        session_header_key: sessionHeaderKey.trim(),
+        user_agent: userAgent.trim(),
+      });
+      setThinkingProbeResult(r);
+      if (r.ok) {
+        const tok = r.reasoning_tokens ? ` · ${r.reasoning_tokens} reasoning tokens` : "";
+        toast.success(`思考已验证开启（${r.thinking_mode}${tok} · ${r.latency_ms ?? "?"}ms）`);
+      } else if (r.param_rejected) {
+        toast.error(`思考参数被网关拒绝：${r.error ?? "不支持当前参数"}`, {
+          description: r.hint,
+          duration: 12000,
+        });
+      } else if (r.error) {
+        toast.error(`Ping 思考失败：${r.error}`, { duration: 12000 });
+      } else {
+        toast.warning(r.hint || "请求成功，但模型未返回思考内容（思考未开启）", { duration: 10000 });
+      }
+    } catch (e) {
+      toast.error(`Ping 思考出错：${(e as Error).message}`, { duration: 12000 });
+    } finally {
+      setProbingThinking(false);
+    }
   }
 
   // ── 实时检测 / Ping 上下文窗口 ──
@@ -795,6 +847,7 @@ export function ProfileSheet({
             setModel(e.target.value);
             setProbeVerdict(null);
             setContextProbeResult(null);
+            setThinkingProbeResult(null);
           }}
           onBlur={() => void inferModelMeta(model)}
         />
@@ -1048,6 +1101,105 @@ export function ProfileSheet({
     );
   })();
 
+  // 思考开关 + 思考强度：独立卡片直接放在主表单里（不再折叠进高级设置），配「Ping 思考」验证是否真开启。
+  let thinkingStatusMsg = "";
+  let thinkingStatusOK: boolean | null = null;
+  if (thinkingProbeResult) {
+    if (thinkingProbeResult.ok) {
+      thinkingStatusOK = true;
+      const tokText = thinkingProbeResult.reasoning_tokens ? ` · ${thinkingProbeResult.reasoning_tokens} reasoning tokens` : "";
+      const preview = thinkingProbeResult.thinking_preview ? `（${thinkingProbeResult.thinking_preview}）` : "";
+      thinkingStatusMsg = `Ping 思考已开启（${thinkingProbeResult.thinking_mode}${tokText}）${preview}`;
+    } else if (thinkingProbeResult.param_rejected) {
+      thinkingStatusOK = false;
+      thinkingStatusMsg = `参数被网关拒绝：${thinkingProbeResult.error ?? "当前参数不支持"}`;
+    } else if (thinkingProbeResult.error) {
+      thinkingStatusOK = false;
+      thinkingStatusMsg = `Ping 思考失败：${thinkingProbeResult.error}`;
+    } else {
+      thinkingStatusOK = false;
+      thinkingStatusMsg = thinkingProbeResult.hint || "请求已通但未返回思考内容，当前思考未开启";
+    }
+  }
+  const thinkingSection = (
+    <div className="grid gap-3 rounded-lg border p-3">
+      <div className="flex items-start justify-between gap-4">
+        <div className="grid gap-0.5">
+          <Label htmlFor="p-thinking" className="text-sm font-medium">
+            思考开关（thinking.type）
+          </Label>
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            控制是否发送 thinking 字段：不发送 = 兼容 MiniMax 等不支持的模型；关闭 = disabled；开启 = enabled，与下方强度互相独立。
+          </p>
+        </div>
+        <Select
+          value={thinkingType}
+          onValueChange={(v) => {
+            setThinkingType(v);
+            setThinkingProbeResult(null);
+          }}
+        >
+          <SelectTrigger id="p-thinking" className="w-40 shrink-0">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {THINKING_TYPES.map((t) => (
+              <SelectItem key={t.value} value={t.value}>
+                {t.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="flex items-start justify-between gap-4 border-t pt-3">
+        <div className="grid gap-0.5">
+          <Label htmlFor="p-effort" className="text-sm font-medium">
+            思考强度 · reasoning_effort
+          </Label>
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            OpenAI reasoning_effort / Anthropic output_config.effort；有些接口无需 thinking 字段、只靠强度即可激活思考。
+          </p>
+        </div>
+        <Select
+          value={effort}
+          onValueChange={(v) => {
+            setEffort(v);
+            setThinkingProbeResult(null);
+          }}
+        >
+          <SelectTrigger id="p-effort" className="w-40 shrink-0">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {EFFORT_LEVELS.map((t) => (
+              <SelectItem key={t.value} value={t.value}>
+                {t.label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={probingThinking || !model.trim()}
+          onClick={() => void pingThinking()}
+          title="发送极短推理测试请求，验证模型/网关是否接受当前参数并真实返回思考块或 reasoning_tokens"
+        >
+          {probingThinking ? <Loader2Icon className="animate-spin" /> : <BrainIcon />}
+          Ping 思考
+        </Button>
+        {thinkingProbeResult && (
+          <span className={cn("text-xs", thinkingStatusOK ? "text-emerald-600 dark:text-emerald-400" : "text-destructive")}>
+            {thinkingStatusMsg}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+
   // 独立提示词：只在该配置被显式绑定（或开启继承时也生效）时进入 Agent 的 system prompt。
   const promptSection = (
     <Collapsible open={promptOpen} onOpenChange={setPromptOpen} className="rounded-lg border">
@@ -1172,7 +1324,7 @@ export function ProfileSheet({
   const advancedSection = (
     <Collapsible open={advOpen} onOpenChange={setAdvOpen} className="rounded-lg border">
       <CollapsibleTrigger className="group flex w-full items-center justify-between px-3 py-2 text-sm font-medium">
-        高级设置（限速 / 思考参数 / 轮询顺位 / 重试覆盖…）
+        高级设置（限速 / 输出上限 / 轮询顺位 / 重试覆盖…）
         <ChevronDownIcon className="size-4 text-muted-foreground transition-transform group-data-[state=open]:rotate-180" />
       </CollapsibleTrigger>
       <CollapsibleContent className="grid gap-4 border-t px-3 py-3">
@@ -1184,39 +1336,6 @@ export function ProfileSheet({
           <div className="grid gap-2">
             <Label htmlFor="p-rpm">每分钟请求上限（0=不限）</Label>
             <Input id="p-rpm" inputMode="decimal" value={rpm} onChange={(e) => setRpm(e.target.value)} />
-          </div>
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div className="grid gap-2">
-            <Label htmlFor="p-thinking">思考开关（thinking.type）</Label>
-            <Select value={thinkingType} onValueChange={setThinkingType}>
-              <SelectTrigger id="p-thinking">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {THINKING_TYPES.map((t) => (
-                  <SelectItem key={t.value} value={t.value}>
-                    {t.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="p-effort">思考强度（reasoning_effort）</Label>
-            <Select value={effort} onValueChange={setEffort}>
-              <SelectTrigger id="p-effort">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {EFFORT_LEVELS.map((t) => (
-                  <SelectItem key={t.value} value={t.value}>
-                    {t.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
           </div>
         </div>
 
@@ -1364,6 +1483,7 @@ export function ProfileSheet({
           {modelField}
           {cwField}
           {visionSection}
+          {thinkingSection}
           {proxyField}
           {promptSection}
           {effortRefsSection}

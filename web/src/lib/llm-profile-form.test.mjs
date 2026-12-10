@@ -17,7 +17,13 @@ test("LLM profile sheet uses single-screen manual configuration with auto contex
   assert.doesNotMatch(sheet, /选厂商/);
   assert.match(sheet, /api\.llmContextProbe/);
   assert.match(sheet, /api\.llmVisionProbe/);
+  assert.match(sheet, /api\.llmThinkingProbe/);
   assert.match(sheet, /model_info/);
   assert.match(sheet, /Ping 上下文/);
   assert.match(sheet, /Ping 视觉/);
+  assert.match(sheet, /Ping 思考/);
+  // Thinking card sits in main body before the collapsed Advanced settings section.
+  const thinkIdx = sheet.indexOf("thinkingSection");
+  const advIdx = sheet.indexOf("const advancedSection");
+  assert.ok(thinkIdx > 0 && advIdx > 0 && sheet.lastIndexOf("{thinkingSection}") < sheet.lastIndexOf("{advancedSection}"));
 });
