@@ -270,3 +270,58 @@ func TestLLMVisionProbeInlineBeforeSave(t *testing.T) {
 		t.Fatalf("inline vision reject should mark unsupported=true: %v", out2)
 	}
 }
+
+func TestLLMThinkingProbeEndpoint(t *testing.T) {
+	s := &Server{}
+
+	// Case 1: Inline <think> / wire reasoning_tokens -> ok: true
+	srvThink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"<think>17*23 = 391</think>\n391"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":14}}}`))
+	}))
+	defer srvThink.Close()
+
+	w1 := httptest.NewRecorder()
+	b1 := `{"provider":"openai","model":"deepseek-r1","base_url":"` + srvThink.URL + `/v1","api_key":"sk-test","thinking_type":"enabled","reasoning_effort":"max"}`
+	s.llmThinkingProbe(w1, httptest.NewRequest(http.MethodPost, "/api/llm/thinking-probe", strReader(b1)))
+	var out1 agent.ThinkingProbeOutcome
+	if err := json.Unmarshal(w1.Body.Bytes(), &out1); err != nil {
+		t.Fatal(err)
+	}
+	if !out1.OK || out1.ReasoningTokens != 14 {
+		t.Fatalf("expected verified thinking probe with reasoning_tokens=14, got: %+v", out1)
+	}
+
+	// Case 2: Plain completion with no thinking -> ok: false, thinking_mode: "none"
+	srvPlain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"391"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2}}`))
+	}))
+	defer srvPlain.Close()
+
+	w2 := httptest.NewRecorder()
+	b2 := `{"provider":"openai","model":"plain-model","base_url":"` + srvPlain.URL + `/v1","api_key":"sk-test","thinking_type":"disabled"}`
+	s.llmThinkingProbe(w2, httptest.NewRequest(http.MethodPost, "/api/llm/thinking-probe", strReader(b2)))
+	var out2 agent.ThinkingProbeOutcome
+	_ = json.Unmarshal(w2.Body.Bytes(), &out2)
+	if out2.OK || out2.ThinkingMode != "none" || out2.Reply != "391" {
+		t.Fatalf("expected thinking off verdict, got: %+v", out2)
+	}
+
+	// Case 3: Upstream rejects reasoning_effort -> param_rejected: true (no silent fallback masking)
+	srvReject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(`{"error":{"message":"unsupported_parameter: reasoning_effort is not supported"}}`))
+	}))
+	defer srvReject.Close()
+
+	w3 := httptest.NewRecorder()
+	b3 := `{"provider":"openai","model":"no-think","base_url":"` + srvReject.URL + `/v1","api_key":"sk-test","reasoning_effort":"max"}`
+	s.llmThinkingProbe(w3, httptest.NewRequest(http.MethodPost, "/api/llm/thinking-probe", strReader(b3)))
+	var out3 agent.ThinkingProbeOutcome
+	_ = json.Unmarshal(w3.Body.Bytes(), &out3)
+	if out3.OK || !out3.ParamRejected {
+		t.Fatalf("expected param_rejected=true, got: %+v", out3)
+	}
+}

@@ -273,7 +273,7 @@ func (t *ToolSet) c2Tasks() actool.CoreTool {
 						Context:    map[string]any{"c2_session_id": row.SessionID, "c2_task_id": row.ID, "command": row.Command},
 					}, true)
 				}
-				if strings.Contains(outTxt, "AKIA") || strings.Contains(outTxt, "PRIVATE KEY-----") || strings.Contains(outTxt, "eyJ") {
+				if strings.Contains(outTxt, "AKIA") || strings.Contains(outTxt, "ASIA") || strings.Contains(outTxt, "PRIVATE KEY-----") || strings.Contains(outTxt, "eyJ") {
 					t.persistPrimitive(0, Primitive{
 						Class:      ClassCredentialReuse,
 						Name:       fmt.Sprintf("C2 Credential Artifact (session=%d task=%d)", row.SessionID, row.ID),

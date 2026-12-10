@@ -27,6 +27,7 @@ import (
 type Planner struct {
 	findingRecorder   FindingRecorder
 	findingAuditor    FindingAuditor
+	enrich            EnrichTrigger
 	primitiveStore    *db.PrimitiveStore
 	prov              llm.Provider
 	model             string
@@ -63,6 +64,9 @@ type Planner struct {
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
 	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
 }
+
+// SetEnrich wires the async enrichment engine for assets added during initial recon.
+func (p *Planner) SetEnrich(e EnrichTrigger) { p.enrich = e }
 
 // SetPrimitiveStore wires the persistent PostgreSQL primitive store for task CRS runtimes.
 func (p *Planner) SetPrimitiveStore(ps *db.PrimitiveStore) { p.primitiveStore = ps }
@@ -470,6 +474,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetTaskID(taskID)
 	if p.primitiveStore != nil {
 		tsx.SetPrimitiveStore(p.primitiveStore)
+	}
+	if p.enrich != nil {
+		tsx.SetEnrich(p.enrich)
 	}
 	if taskID > 0 {
 		tsx.AttachCRSRuntime(GetTaskCRSRuntime(taskID, p.primitiveStore))

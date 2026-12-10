@@ -35,10 +35,10 @@ apt-get install -y --no-install-recommends \
     default-jdk maven \
     gdb lldb python3 python3-pip python3-dev python-is-python3
 
-# 4. Install Node.js 20.x LTS if not already present
-if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d'.' -f1 | tr -d 'v')" -lt 20 ]; then
-    echo -e "${INFO} Installing Node.js 20.x LTS..."
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+# 4. Install Node.js 24.x LTS if not already present (matches web/package.json --experimental-strip-types)
+if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d'.' -f1 | tr -d 'v')" -lt 24 ]; then
+    echo -e "${INFO} Installing Node.js 24.x LTS..."
+    curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
     apt-get install -y --no-install-recommends nodejs
 fi
 
@@ -62,7 +62,12 @@ python3 -m pip install --no-cache-dir \
     tree-sitter-cpp \
     tree-sitter-go \
     tree-sitter-python \
-    tree-sitter-java
+    tree-sitter-java \
+    tree-sitter-javascript \
+    tree-sitter-typescript \
+    tree-sitter-php \
+    tree-sitter-rust \
+    h2
 
 # Optional: try installing angr for concolic execution if architecture supports wheels
 python3 -m pip install --no-cache-dir angr || echo -e "${WARN} Note: angr binary wheels not precompiled for this architecture; skipping."

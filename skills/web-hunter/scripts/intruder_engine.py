@@ -321,21 +321,22 @@ from artex_guard import (
 )
 
 
-def _check_ssrf_url(url: str, allow_private_lab: bool = False, strict_dns: bool = False):
+def _check_ssrf_url(url: str, allow_private_lab: bool = False, strict_dns: bool = False, skip_dns: bool = False):
     if strict_dns:
         os.environ["ARTEX_STRICT_DNS"] = "1"
     eff_internal = bool(allow_private_lab or _guard_allow_internal())
-    _enforce_program_profile(url, method="GET", allow_internal=eff_internal)
-    _shared_check_ssrf_url(url, allow_internal=eff_internal)
+    _enforce_program_profile(url, method="GET", allow_internal=eff_internal, skip_dns=skip_dns)
+    _shared_check_ssrf_url(url, allow_internal=eff_internal, skip_dns=skip_dns)
 
 
 class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, allow_private_lab: bool = False, strict_dns: bool = False):
+    def __init__(self, allow_private_lab: bool = False, strict_dns: bool = False, skip_dns: bool = False):
         self.allow_private_lab = allow_private_lab
         self.strict_dns = strict_dns
+        self.skip_dns = skip_dns
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _check_ssrf_url(newurl, allow_private_lab=self.allow_private_lab, strict_dns=self.strict_dns)
+        _check_ssrf_url(newurl, allow_private_lab=self.allow_private_lab, strict_dns=self.strict_dns, skip_dns=self.skip_dns)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -351,7 +352,8 @@ def _send_single_probe(
     strict_dns: bool = False,
 ) -> dict:
     url, method, headers, body = _parse_raw_http_for_dispatch(raw_request, target_host, target_port, use_https)
-    _check_ssrf_url(url, allow_private_lab=allow_private_lab, strict_dns=strict_dns)
+    proxied = bool(proxy_url)
+    _check_ssrf_url(url, allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied)
     body_bytes = body.encode("utf-8") if body else None
 
     handlers = []
@@ -363,7 +365,7 @@ def _send_single_probe(
     if not follow_redirects:
         handlers.append(_NoRedirectHandler())
     else:
-        handlers.append(_ScopedRedirectHandler(allow_private_lab=allow_private_lab, strict_dns=strict_dns))
+        handlers.append(_ScopedRedirectHandler(allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied))
     opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
 

@@ -192,6 +192,7 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
 
     deobf_files = 0
     total_transforms = {"hex_escapes": 0, "unicode_escapes": 0, "string_folds": 0, "array_lookups": 0}
+    ast_backend = "regex_fallback"
     external_tool = ""
     if deobfuscate:
         # Optional external JS deobfuscator CLI if available
@@ -221,8 +222,11 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
                         with open(fp, "w", encoding="utf-8") as wf:
                             wf.write(clean)
                         deobf_files += 1
+                    if st.get("ast_backend") == "tree_sitter":
+                        ast_backend = "tree_sitter"
                     for k, v in st.items():
-                        total_transforms[k] += v
+                        if isinstance(v, (int, float)) and not isinstance(v, bool):
+                            total_transforms[k] = total_transforms.get(k, 0) + int(v)
                 except Exception:
                     continue
 
@@ -234,6 +238,7 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
         "extracted": extract_res,
         "deobfuscated_js_files": deobf_files,
         "deobfuscation_stats": total_transforms,
+        "ast_backend": ast_backend,
         "external_tool": external_tool,
     }
 

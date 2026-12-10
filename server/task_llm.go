@@ -637,6 +637,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetFindingAuditor(s.m.pg)
+	pl.SetEnrich(s.m.Enrich())
 	pl.SetPrimitiveStore(s.m.PrimitiveStore())
 	pl.SetProgramProfile(programProfile)
 	pl.SetTaskAuthBlock(authBlock)

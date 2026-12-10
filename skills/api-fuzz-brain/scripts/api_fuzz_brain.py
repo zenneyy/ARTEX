@@ -561,20 +561,32 @@ class APIFuzzBrainEngine:
                 raw_path = f"{raw_path}?{u.query}"
         path = raw_path or "/"
         params_list = seed.get("parameters") if seed.get("parameters") is not None else seed.get("params")
+        hdrs = dict(seed.get("headers") or {})
+        ct = str(seed.get("content_type") or "").strip()
+        if ct and not any(str(k).lower() == "content-type" for k in hdrs):
+            hdrs["Content-Type"] = ct
         target = {
             "endpoint_id": seed.get("endpoint_id") or f"{method}:{path}",
             "method": method,
             "path": path,
+            "protocol": str(seed.get("protocol") or "").strip().lower(),
             "auth_required": bool(seed.get("auth_required", True)),
-            "headers": seed.get("headers") or {},
+            "headers": hdrs,
             "query": seed.get("query") or {},
-            "body": seed.get("body") if isinstance(seed.get("body"), dict) else {},
+            "body": seed.get("body") if isinstance(seed.get("body"), (dict, list)) else seed.get("body") if seed.get("body") is not None else {},
+            "raw_body_template": str(seed.get("raw_body_template") or ""),
+            "proto_fields": list(seed.get("proto_fields") or []),
+            "expected_response_keys": list(seed.get("expected_response_keys") or []),
             "parameters": params_list or [
                 {"name": k, "in": "json", "risks": []} for k in (seed.get("body") or {}).keys()
             ] + [
                 {"name": k, "in": "query", "risks": []} for k in (seed.get("query") or {}).keys()
             ],
         }
+        if isinstance(target["body"], list) and not params_list:
+            target["parameters"] = [
+                {"name": k, "in": "query", "risks": []} for k in (seed.get("query") or {}).keys()
+            ]
         self.queue.appendleft(self._make_probe(target, role=self.primary_role, oracle_hint="injected_seed"))
         self._enqueue_target_mutations(target)
 

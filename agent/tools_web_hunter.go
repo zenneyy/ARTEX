@@ -115,17 +115,13 @@ func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, ar
 	return out, nil
 }
 
+func callBurpMCPQuickForTask(ctx context.Context, taskID int64, mcpTool string, argsMap map[string]any) ([]byte, error) {
+	ts := &ToolSet{taskID: taskID}
+	return ts.callBurpMCPWithCircuit(ctx, mcpTool, argsMap, mcpTool == "burp_status")
+}
+
 func callBurpMCPQuickWithCircuit(ctx context.Context, mcpTool string, argsMap map[string]any) ([]byte, error) {
-	if isBurpCircuitOpen() && mcpTool != "burp_status" {
-		return nil, fmt.Errorf("burp circuit open")
-	}
-	out, err := runBurpMCPToolWithEnv(ctx, mcpTool, argsMap, (&ToolSet{}).pythonExecEnv())
-	if err != nil {
-		burpCircuitOpenUntil.Store(time.Now().Add(30 * time.Second).UnixNano())
-		return out, err
-	}
-	burpCircuitOpenUntil.Store(0)
-	return out, nil
+	return callBurpMCPQuickForTask(ctx, 0, mcpTool, argsMap)
 }
 
 // extractRawHTTPRequestPath parses the request-target path from the first line of a raw HTTP request.
@@ -2270,7 +2266,12 @@ func (t *ToolSet) CallBurpRepeaterScoped(ctx context.Context, input json.RawMess
 
 // CallBurpStatusQuick runs a live Burp status + Organizer + BChecks probe for CRS UI APIs.
 func CallBurpStatusQuick(ctx context.Context) (map[string]any, error) {
-	out, err := callBurpMCPQuickWithCircuit(ctx, "burp_status", map[string]any{"refresh_mcp_tools": true})
+	return CallBurpStatusQuickForTask(ctx, 0)
+}
+
+// CallBurpStatusQuickForTask runs a live Burp status + Organizer + BChecks probe preserving task RoE/lab env.
+func CallBurpStatusQuickForTask(ctx context.Context, taskID int64) (map[string]any, error) {
+	out, err := callBurpMCPQuickForTask(ctx, taskID, "burp_status", map[string]any{"refresh_mcp_tools": true})
 	if err != nil {
 		return nil, fmt.Errorf("burp_status failed: %w (%s)", err, string(out))
 	}
@@ -2278,13 +2279,13 @@ func CallBurpStatusQuick(ctx context.Context) (map[string]any, error) {
 	if err := json.Unmarshal(out, &st); err != nil {
 		return nil, err
 	}
-	if orgOut, oErr := callBurpMCPQuickWithCircuit(ctx, "burp_organizer", map[string]any{"action": "list"}); oErr == nil {
+	if orgOut, oErr := callBurpMCPQuickForTask(ctx, taskID, "burp_organizer", map[string]any{"action": "list"}); oErr == nil {
 		var orgMap map[string]any
 		if json.Unmarshal(orgOut, &orgMap) == nil {
 			st["organizer_queue_count"] = orgMap["artex_queue_count"]
 		}
 	}
-	if bcOut, bErr := callBurpMCPQuickWithCircuit(ctx, "burp_list_bchecks", map[string]any{"include_source": false}); bErr == nil {
+	if bcOut, bErr := callBurpMCPQuickForTask(ctx, taskID, "burp_list_bchecks", map[string]any{"include_source": false}); bErr == nil {
 		var bcMap map[string]any
 		if json.Unmarshal(bcOut, &bcMap) == nil {
 			st["bchecks_count"] = bcMap["count"]
@@ -2295,7 +2296,12 @@ func CallBurpStatusQuick(ctx context.Context) (map[string]any, error) {
 
 // CallBurpSyncScopeQuick pushes explicit allow/deny domain rules into Burp Target Scope.
 func CallBurpSyncScopeQuick(ctx context.Context, inScope, outScope []string) (map[string]any, error) {
-	out, err := callBurpMCPQuickWithCircuit(ctx, "burp_sync_scope", map[string]any{
+	return CallBurpSyncScopeQuickForTask(ctx, 0, inScope, outScope)
+}
+
+// CallBurpSyncScopeQuickForTask pushes explicit allow/deny domain rules into Burp Target Scope with task context.
+func CallBurpSyncScopeQuickForTask(ctx context.Context, taskID int64, inScope, outScope []string) (map[string]any, error) {
+	out, err := callBurpMCPQuickForTask(ctx, taskID, "burp_sync_scope", map[string]any{
 		"in_scope_domains":     inScope,
 		"out_of_scope_domains": outScope,
 		"apply":                true,

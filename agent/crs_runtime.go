@@ -920,21 +920,8 @@ func (r *CRSRuntime) handleFuzzManagerEvent(kind, sessionID, summary string, pay
 				}
 			}
 		}
-	} else if kind == "crs_fuzz_stagnation" && r.TaskID > 0 {
-		tb := GetTaskBlackboard(r.TaskID)
-		tb.RecordFailure(FailureClassification{
-			Class:     FailToolUnavailable,
-			Pivots:    []string{"fuzz_cmp_mutate", "forge_concolic_solve_path", "rotate_fuzz_engine"},
-			Directive: summary,
-		})
-		tb.RecordAttemptOutcome(AttemptOutcome{
-			Host:            "binary-fuzz:" + sessionID,
-			EndpointPattern: sessionID,
-			ToolName:        "fuzz_start_daemon",
-			Class:           FailToolUnavailable,
-			Success:         false,
-			ErrorSample:     summary,
-		})
+	} else if kind == "crs_fuzz_stagnation" {
+		// FuzzManager.emitEvent already records FailStalledRepeat + AttemptOutcome cleanly.
 	}
 	r.EmitEvent(kind, sessionID, summary)
 }
@@ -998,6 +985,25 @@ func (r *CRSRuntime) ingestCrashAsync(sessionID string, crash FuzzCrash) {
 func (r *CRSRuntime) handleAPIFuzzManagerEvent(kind, sessionID, summary string) {
 	if r == nil || r.paused.Load() {
 		return
+	}
+	if kind == "crs_api_stagnation" && r.TaskID > 0 {
+		tb := GetTaskBlackboard(r.TaskID)
+		pivots := []string{"pivot_to_api_fuzzbrain", "pivot_to_burp_manual_repeater_and_oob", "pivot_to_parser_differential"}
+		tb.RecordFailure(FailureClassification{
+			Class:     FailStalledRepeat,
+			Pivots:    pivots,
+			Directive: summary,
+		})
+		tb.RecordAttemptOutcome(AttemptOutcome{
+			Host:            "api-fuzz:" + sessionID,
+			EndpointPattern: sessionID,
+			ToolName:        "api_fuzz_start_daemon",
+			Class:           FailStalledRepeat,
+			Success:         false,
+			Technique:       "api_fuzzer_plateau",
+			Directive:       strings.Join(pivots, ","),
+			ErrorSample:     summary,
+		})
 	}
 	r.EmitEvent(kind, sessionID, summary)
 }

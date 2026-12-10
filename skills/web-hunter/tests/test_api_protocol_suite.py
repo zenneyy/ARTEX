@@ -164,6 +164,24 @@ class APIProtocolSuiteTests(unittest.TestCase):
         })
         self.assertIn("fuzz_frame_results", ws_res)
 
+    def test_soap_audit_executes_without_nameerror_and_respects_ssrf(self):
+        res = api_protocol_suite.audit_soap({
+            "url": f"http://127.0.0.1:{self.port}/soap",
+            "soap_action": "GetProfile",
+            "allow_private_lab": True,
+            "proxy_url": "",
+        })
+        self.assertEqual(res.get("mode"), "soap")
+        self.assertGreaterEqual(len(res.get("probes") or []), 3)
+        self.assertTrue(any(f.get("type") == "soap_action_authorization_bypass" for f in res.get("findings") or []))
+        prev = os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+        try:
+            with self.assertRaises(ValueError):
+                api_protocol_suite.audit_soap({"url": "http://169.254.169.254/soap", "proxy_url": ""})
+        finally:
+            if prev is not None:
+                os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = prev
+
     def test_protocol_suite_ssrf_and_strict_dns_blocks(self):
         prev = os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
         try:

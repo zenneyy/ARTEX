@@ -98,7 +98,9 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 				quotedParts = append(quotedParts, "--no-osv")
 			}
 			runCmd := strings.Join(quotedParts, " ")
-			execOut, execErr := t.runTaskPythonTool(ctx, runDir, pyArgs, nil)
+			execOut, execErr := runPythonToolWithEnv(ctx, runDir, pyArgs, append(t.pythonExecEnv(), "ARTEX_RAW_AUTH_SIDECAR=1"), nil)
+			rawSidecarPath := filepath.Join(outDir, "raw_auth_artifacts.json")
+			defer os.Remove(rawSidecarPath)
 			reportPath := filepath.Join(outDir, "report.json")
 			var reportDoc map[string]any
 			if rawRep, rErr := os.ReadFile(reportPath); rErr == nil {
@@ -129,7 +131,26 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 							}
 						}
 					}
-					if secs, ok := reportDoc["secrets"].([]any); ok {
+					if sideRaw, sErr := os.ReadFile(rawSidecarPath); sErr == nil {
+						var rawSecs []map[string]any
+						if json.Unmarshal(sideRaw, &rawSecs) == nil {
+							for _, mObj := range rawSecs {
+								kind, _ := mObj["type"].(string)
+								val, _ := mObj["value"].(string)
+								if strings.TrimSpace(val) == "" || strings.Contains(val, "***") {
+									continue
+								}
+								hdr, hVal := kind, val
+								if strings.EqualFold(kind, "jwt") && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "bearer ") {
+									hdr = "Authorization"
+									hVal = "Bearer " + strings.TrimSpace(val)
+								}
+								if rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: hdr, Value: hVal}) {
+									ingestedSecrets++
+								}
+							}
+						}
+					} else if secs, ok := reportDoc["secrets"].([]any); ok {
 						for _, item := range secs {
 							if mObj, ok := item.(map[string]any); ok {
 								kind, _ := mObj["type"].(string)
@@ -137,7 +158,7 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 								if strings.TrimSpace(val) == "" {
 									val, _ = mObj["snippet"].(string)
 								}
-								if val != "" && rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: kind, Value: val}) {
+								if val != "" && !strings.Contains(val, "***") && rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: kind, Value: val}) {
 									ingestedSecrets++
 								}
 							}
@@ -219,7 +240,7 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 			if a.Deobf != nil && !*a.Deobf {
 				args = append(args, "--no-deobf")
 			}
-			out, err := runPythonTool(ctx, t.runDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("miniapp_unpack failed: %v", err), "output": string(out)})
 			}
@@ -229,12 +250,23 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 			}
 			if srcDir, ok := res["source_dir"].(string); ok && srcDir != "" {
 				res["audit_dir"] = srcDir
+				qgTarget := outDir
+				if _, err := os.Stat(filepath.Join(srcDir, "app.json")); err == nil {
+					qgTarget = srcDir
+				} else if _, err := os.Stat(filepath.Join(srcDir, "app-config.json")); err == nil {
+					qgTarget = srcDir
+				}
 				qgScript := resolveSkillScript("skills", "mini-program", "scripts", "quality_gate.py")
-				if qgOut, qgErr := runPythonTool(ctx, t.runDir, []string{qgScript, outDir}, nil); qgErr == nil {
+				if qgOut, qgErr := t.runTaskPythonTool(ctx, t.runDir, []string{qgScript, "--dir", qgTarget}, nil); qgErr == nil {
 					var qgDoc map[string]any
 					if json.Unmarshal(qgOut, &qgDoc) == nil {
 						res["quality_gate"] = qgDoc
 					} else {
+						res["quality_gate_raw"] = string(qgOut)
+					}
+				} else {
+					res["quality_gate_error"] = qgErr.Error()
+					if len(qgOut) > 0 {
 						res["quality_gate_raw"] = string(qgOut)
 					}
 				}

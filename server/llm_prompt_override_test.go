@@ -52,7 +52,7 @@ func TestNormalizeAgentPromptRequest(t *testing.T) {
 func newTempAgent(t *testing.T, pg *db.DB, prefix string) string {
 	t.Helper()
 	key := fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
-	if _, err := pg.Exec(`INSERT INTO agents(key, name, role) VALUES ($1,$1,'worker')`, key); err != nil {
+	if _, err := pg.Exec(`INSERT INTO agents(key, name, role, builtin) VALUES ($1,$1,'worker',false)`, key); err != nil {
 		t.Fatalf("create agent: %v", err)
 	}
 	t.Cleanup(func() { _, _ = pg.Exec(`DELETE FROM agents WHERE key=$1`, key) })

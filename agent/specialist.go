@@ -143,7 +143,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"cloud_audit_surface", "k8s_surface_audit", "mobile_apk_audit", "mobile_frida_hook",
 				"cli_run_adapted", "infra_middleware_audit", "llm_app_audit", "smart_contract_audit", "payment_security_audit",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
-				"oast_token", "oast_poll", "smart_contract_audit", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"oast_token", "oast_poll", "kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"search_vulns", "get_vuln", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 			},

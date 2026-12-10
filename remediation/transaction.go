@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -199,8 +201,19 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 			continue
 		}
 
-		// 3. Apply hunks
+		// 3. Apply hunks (pure-Go primary; fallback to Python vfs_patch_engine extended-drift locator when needed)
 		applyRes, err := ApplyPatch(origBytes, patch, 3)
+		if err != nil {
+			if driftedBytes, derr := tryPythonVFSPatchDrift(origBytes, targetPath, FormatUnifiedDiff(&UnifiedDiff{Patches: []*FilePatch{patch}}), 8); derr == nil && len(driftedBytes) > 0 {
+				applyRes = &PatchApplyResult{
+					FilePath:     targetPath,
+					TotalHunks:   len(patch.Hunks),
+					HunksApplied: len(patch.Hunks),
+					PatchedBytes: driftedBytes,
+				}
+				err = nil
+			}
+		}
 		if err != nil {
 			res.Success = false
 			res.Reports = append(res.Reports, *applyRes)
@@ -221,6 +234,51 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 
 	tx.UpdatedAt = time.Now().UTC()
 	return res, nil
+}
+
+// tryPythonVFSPatchDrift invokes skills/remediation/scripts/vfs_patch_engine.py inside an
+// isolated temporary workspace when Go ApplyPatch hits line-drift beyond ±3 lines.
+func tryPythonVFSPatchDrift(origBytes []byte, relPath, singleFileDiff string, maxFuzz int) ([]byte, error) {
+	if strings.TrimSpace(relPath) == "" || strings.TrimSpace(singleFileDiff) == "" {
+		return nil, fmt.Errorf("empty patch drift input")
+	}
+	scriptPath := resolveSkillScript("skills", "remediation", "scripts", "vfs_patch_engine.py")
+	if _, err := os.Stat(scriptPath); err != nil {
+		return nil, err
+	}
+	tmpDir, err := os.MkdirTemp("", "artex_vfs_drift_*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	cleanRel := filepath.Clean(filepath.FromSlash(relPath))
+	if filepath.IsAbs(cleanRel) || strings.HasPrefix(cleanRel, "..") {
+		return nil, fmt.Errorf("unsafe relative path %q", relPath)
+	}
+	stagedTarget := filepath.Join(tmpDir, cleanRel)
+	if err := os.MkdirAll(filepath.Dir(stagedTarget), 0o755); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(stagedTarget, origBytes, 0o600); err != nil {
+		return nil, err
+	}
+	diffPath := filepath.Join(tmpDir, "__patch.diff")
+	if err := os.WriteFile(diffPath, []byte(singleFileDiff), 0o600); err != nil {
+		return nil, err
+	}
+	pyBin := "python3"
+	if _, err := exec.LookPath(pyBin); err != nil {
+		if _, err2 := exec.LookPath("python"); err2 == nil {
+			pyBin = "python"
+		}
+	}
+	cmd := exec.Command(pyBin, scriptPath, "--diff-file", diffPath, "--target-dir", tmpDir, "--apply", "--fuzz", fmt.Sprintf("%d", maxFuzz))
+	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("vfs_patch_engine.py: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return os.ReadFile(stagedTarget)
 }
 
 // InspectTransaction returns a detailed overview of the staged modifications in the transaction.

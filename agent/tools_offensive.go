@@ -1177,7 +1177,7 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 					_, _ = tmpSpec.WriteString(content)
 					_ = tmpSpec.Close()
 					defer os.Remove(tmpSpec.Name())
-					if outB, perr := runPythonTool(ctx, filepath.Dir(tmpSpec.Name()), []string{ingestScript, "--contract-file", tmpSpec.Name(), "--base-url", args.BaseURL}, nil); perr == nil {
+					if outB, perr := t.runTaskPythonTool(ctx, filepath.Dir(tmpSpec.Name()), []string{ingestScript, "--contract-file", tmpSpec.Name(), "--base-url", args.BaseURL}, nil); perr == nil {
 						var surf struct {
 							BaseURL   string `json:"base_url"`
 							Endpoints []struct {

@@ -627,6 +627,87 @@ func (s *Server) llmContextProbe(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// POST /api/llm/thinking-probe pings the model directly (without thinking-fallback
+// downgrade) to verify whether thinking/reasoning blocks or reasoning_tokens are active.
+func (s *Server) llmThinkingProbe(w http.ResponseWriter, r *http.Request) {
+	var req llmProbeReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	hasInline := strings.TrimSpace(req.Model) != "" || strings.TrimSpace(req.BaseURL) != "" || strings.TrimSpace(req.APIKey) != ""
+	if (req.ProfileID == nil || *req.ProfileID <= 0) && !hasInline {
+		writeErr(w, 400, "profile_id 或 inline model/api_key 必填")
+		return
+	}
+
+	var cfg agent.Config
+	if req.ProfileID != nil && *req.ProfileID > 0 && !hasInline {
+		if s.m == nil || s.m.pg == nil {
+			writeErr(w, 503, "数据库不可用")
+			return
+		}
+		var ok bool
+		cfg, ok = s.loadProfileConfig(*req.ProfileID)
+		if !ok {
+			writeErr(w, 404, "LLM 配置不存在或缺少 API Key")
+			return
+		}
+	} else {
+		creds, code, errMsg := s.resolveProbeCredentials(
+			r.Context(), req.ProfileID, req.BaseURL, req.Proxy, req.APIKey, req.UserAgent, req.SessionHeaderKey,
+			false, "llmThinkingProbe",
+		)
+		if code != 0 {
+			writeErr(w, code, errMsg)
+			return
+		}
+		if creds.APIKey == "" {
+			writeJSON(w, 200, map[string]any{"ok": false, "thinking_mode": "none", "error": "未提供 API Key"})
+			return
+		}
+		primary := strings.TrimSpace(req.Provider)
+		if primary == "" && creds.Profile != nil {
+			primary = creds.Profile.Format
+		}
+		primary = probeFormat(primary)
+		model := strings.TrimSpace(req.Model)
+		if model == "" && creds.Profile != nil {
+			model = strings.TrimSpace(creds.Profile.Model)
+		}
+		if model == "" {
+			writeJSON(w, 200, map[string]any{"ok": false, "thinking_mode": "none", "error": "请先填写模型名再 Ping 思考"})
+			return
+		}
+		base := strings.TrimSpace(req.BaseURL)
+		if base == "" && creds.Profile != nil {
+			base = creds.Profile.BaseURL
+		}
+		base = defaultModelBase(primary, base)
+		if norm := llmpresets.NormalizeBaseURL(primary, base); norm.Confident && norm.Normalized != "" {
+			base = norm.Normalized
+		}
+		proxy := strings.TrimSpace(req.Proxy)
+		if proxy == "" && creds.Profile != nil && creds.UsedStoredKey {
+			proxy = creds.Profile.Proxy
+		}
+		cfg = agent.ConfigFrom(primary, model, base, creds.APIKey, proxy)
+		cfg.UserAgent = creds.UserAgent
+		cfg.SessionHeaderKey = creds.SessionHeaderKey
+		cfg.ThinkingType = strings.TrimSpace(req.ThinkingType)
+		cfg.ReasoningEffort = strings.TrimSpace(req.ReasoningEffort)
+		if req.Streaming != nil {
+			cfg.Stream = *req.Streaming
+		}
+	}
+
+	out := agent.ProbeThinking(r.Context(), cfg)
+	if out.Error != "" {
+		out.Error = sanitizeProbeError(out.Error, cfg.APIKey)
+	}
+	writeJSON(w, 200, out)
+}
+
 // POST /api/llm/check — 连通测试第一步（快速分诊）：按协议格式拉模型列表，
 // 把失败分类成人话。第二步验收用既有 POST /api/llm/test（1-token 真实推理）。
 // 请求体与 /api/llm/models 相同（key/UA 支持 profile_id 兜底）。

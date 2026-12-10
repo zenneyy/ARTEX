@@ -1817,9 +1817,12 @@ def handle_burp_generate_collaborator(args):
 
 
 def handle_burp_poll_collaborator(args):
-    payload_id = args.get("payload_id", "")
+    payload_id = str(args.get("payload_id", "") or "").strip()
     rest_url = get_rest_url()
-    endpoint = f"/v0.1/collaborator/interactions?payload={payload_id}"
+    parsed_rest = urllib.parse.urlparse(rest_url)
+    if parsed_rest.scheme.lower() not in ("http", "https") or not parsed_rest.hostname:
+        return {"status": "diagnostic", "payload_id": payload_id, "message": "Invalid Burp REST URL", "interactions": []}
+    endpoint = f"/v0.1/collaborator/interactions?payload={urllib.parse.quote(payload_id, safe='')}"
     try:
         _, _, data = _rest_request("GET", endpoint, timeout=5.0, base_url=rest_url)
         return {

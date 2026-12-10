@@ -486,7 +486,7 @@ func RunAuthBypass(ctx context.Context, client *http.Client, targetURL, param, t
 				Detail: verdictText(hit, "头部伪造 "+bh.hdr+" 成功绕过 401/403", "头部伪造未绕过"),
 			})
 			if hit {
-				return joinProbes("auth_bypass", token, probes, "header override auth bypass: "+bh.hdr)
+				return finalizeResultFlags(joinProbes("auth_bypass", token, probes, "header override auth bypass: "+bh.hdr), wafBlockedAuth, rateLimitedAuth)
 			}
 		}
 	}
@@ -510,7 +510,7 @@ func RunAuthBypass(ctx context.Context, client *http.Client, targetURL, param, t
 						Detail: verdictText(hit, "路径归一化解析差异绕过鉴权", "路径解析差异未绕过"),
 					})
 					if hit {
-						return joinProbes("auth_bypass", token, probes, "path normalization bypass: "+normPath)
+						return finalizeResultFlags(joinProbes("auth_bypass", token, probes, "path normalization bypass: "+normPath), wafBlockedAuth, rateLimitedAuth)
 					}
 				}
 			}
@@ -528,7 +528,7 @@ func RunAuthBypass(ctx context.Context, client *http.Client, targetURL, param, t
 						Detail: verdictText(hit, "HTTP 方法篡改 "+verb+" 绕过鉴权返回 2xx", "方法篡改未绕过"),
 					})
 					if hit {
-						return joinProbes("auth_bypass", token, probes, "http verb tampering bypass: "+verb)
+						return finalizeResultFlags(joinProbes("auth_bypass", token, probes, "http verb tampering bypass: "+verb), wafBlockedAuth, rateLimitedAuth)
 					}
 				}
 			}
@@ -549,7 +549,7 @@ func RunAuthBypass(ctx context.Context, client *http.Client, targetURL, param, t
 					Detail: verdictText(hit, "自定义认证绕过载荷返回 2xx", "未绕过"),
 				})
 				if hit {
-					return joinProbes("auth_bypass", token, probes, "custom payload auth bypass")
+					return finalizeResultFlags(joinProbes("auth_bypass", token, probes, "custom payload auth bypass"), wafBlockedAuth, rateLimitedAuth)
 				}
 			}
 		}

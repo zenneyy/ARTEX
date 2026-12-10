@@ -92,7 +92,7 @@ func RunSSRF(ctx context.Context, client *http.Client, targetURL, param, token s
 			),
 		})
 		if hit {
-			return joinProbes("ssrf", token, probes, "OOB 命中：带外执行级证据。")
+			return finalizeResultFlags(joinProbes("ssrf", token, probes, "OOB 命中：带外执行级证据。"), wafBlocked, rateLimited)
 		}
 	}
 
@@ -123,7 +123,7 @@ func RunSSRF(ctx context.Context, client *http.Client, targetURL, param, token s
 			),
 		})
 		if hit {
-			return joinProbes("ssrf", token, probes, "响应回读型命中：目标把内网/本地资源内容带回了响应。")
+			return finalizeResultFlags(joinProbes("ssrf", token, probes, "响应回读型命中：目标把内网/本地资源内容带回了响应。"), wafBlocked, rateLimited)
 		}
 	}
 
@@ -161,9 +161,9 @@ func RunSSRF(ctx context.Context, client *http.Client, targetURL, param, token s
 			if len(creds) > 0 {
 				r := joinProbes("ssrf", token, probes, "云元数据命中且经目标注入点提取到凭据（见 credentials 字段）。")
 				r.Credentials = creds
-				return r
+				return finalizeResultFlags(r, wafBlocked, rateLimited)
 			}
-			return joinProbes("ssrf", token, probes, "云元数据命中：按云凭据泄露路径评估影响（凭据深取未成功，可手动跑完整载荷）。")
+			return finalizeResultFlags(joinProbes("ssrf", token, probes, "云元数据命中：按云凭据泄露路径评估影响（凭据深取未成功，可手动跑完整载荷）。"), wafBlocked, rateLimited)
 		}
 	}
 	if wafBlocked {

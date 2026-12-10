@@ -331,13 +331,14 @@ func (s *Server) taskSetPlaywrightProfile(w http.ResponseWriter, r *http.Request
 
 // GET /api/tasks/{id}/crs/burp/status probes live connectivity across external host Burp Proxy, REST API, and Official Burp MCP Server.
 func (s *Server) taskCRSBurpStatus(w http.ResponseWriter, r *http.Request) {
-	_, _, ok := s.resolveTaskNumericID(w, r)
+	_, taskID, ok := s.resolveTaskNumericID(w, r)
 	if !ok {
 		return
 	}
+	s.hydrateTaskCRSSettings(taskID)
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
-	st, err := agent.CallBurpStatusQuick(ctx)
+	st, err := agent.CallBurpStatusQuickForTask(ctx, taskID)
 	if err != nil {
 		writeJSON(w, 200, map[string]any{
 			"status": "offline",
@@ -386,7 +387,7 @@ func (s *Server) taskCRSBurpSyncScope(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	res, err := agent.CallBurpSyncScopeQuick(ctx, inScope, policy.OutOfScopeDomains)
+	res, err := agent.CallBurpSyncScopeQuickForTask(ctx, taskID, inScope, policy.OutOfScopeDomains)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return

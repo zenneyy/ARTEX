@@ -166,22 +166,45 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			var checkURLs []string
-			checkURLs = append(checkURLs, in.URL)
-			if strings.TrimSpace(in.StepSkipURL) != "" {
-				checkURLs = append(checkURLs, strings.TrimSpace(in.StepSkipURL))
+			dryRun := t.dryRun
+			if t.programProfile != nil && t.programProfile.DryRun {
+				dryRun = true
 			}
-			if strings.TrimSpace(in.VerifyURL) != "" {
-				checkURLs = append(checkURLs, strings.TrimSpace(in.VerifyURL))
-			}
-			if ok, reason := t.authorizeWebTargets(ctx, checkURLs); !ok {
-				return toolError("【范围安全拦截】" + reason), nil
-			}
-			dryRun := false
 			allowRace := true
 			if t.programProfile != nil {
-				dryRun = t.programProfile.DryRun
 				allowRace = t.programProfile.AllowRace
+			}
+			reqMethod := strings.ToUpper(strings.TrimSpace(in.Method))
+			if reqMethod == "" {
+				reqMethod = http.MethodPost
+			}
+			if dryRun {
+				reqMethod = http.MethodGet
+			}
+			if strings.TrimSpace(in.URL) != "" {
+				if rel, pErr := t.preflightProgramHTTP(ctx, reqMethod, strings.TrimSpace(in.URL)); pErr != nil {
+					return toolError("【范围安全拦截】" + pErr.Error()), nil
+				} else if rel != nil {
+					rel()
+				}
+			}
+			if strings.TrimSpace(in.StepSkipURL) != "" {
+				skipMethod := http.MethodPost
+				if dryRun {
+					skipMethod = http.MethodGet
+				}
+				if rel, pErr := t.preflightProgramHTTP(ctx, skipMethod, strings.TrimSpace(in.StepSkipURL)); pErr != nil {
+					return toolError("【范围安全拦截】" + pErr.Error()), nil
+				} else if rel != nil {
+					rel()
+				}
+			}
+			if strings.TrimSpace(in.VerifyURL) != "" {
+				if rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, strings.TrimSpace(in.VerifyURL)); pErr != nil {
+					return toolError("【范围安全拦截】" + pErr.Error()), nil
+				} else if rel != nil {
+					rel()
+				}
 			}
 			scriptPath := resolveSkillScript("skills", "business-fraud-testing", "scripts", "business_invariant_fuzzer.py")
 			cfgBytes, _ := json.Marshal(map[string]any{

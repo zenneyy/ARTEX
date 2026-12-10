@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -745,4 +746,142 @@ func TestConnection(ctx context.Context, c Config) (time.Duration, string, error
 		return lat, "", fmt.Errorf("模型无回复内容（请求已通，但未返回任何文本）")
 	}
 	return lat, reply, nil
+}
+
+// ThinkingProbeOutcome summarizes a live Thinking/Reasoning ping against a provider.
+type ThinkingProbeOutcome struct {
+	OK              bool   `json:"ok"`
+	ParamRejected   bool   `json:"param_rejected,omitempty"`
+	ThinkingMode    string `json:"thinking_mode"` // "block" | "inline_tag" | "reasoning_tokens" | "wire_reasoning" | "none"
+	ThinkingPreview string `json:"thinking_preview,omitempty"`
+	Reply           string `json:"reply,omitempty"`
+	ReasoningTokens int    `json:"reasoning_tokens,omitempty"`
+	LatencyMS       int64  `json:"latency_ms"`
+	Error           string `json:"error,omitempty"`
+	Hint            string `json:"hint,omitempty"`
+}
+
+var (
+	inlineThinkTagRE   = regexp.MustCompile(`(?is)<(think|thinking|reasoning)>([\s\S]*?)</(think|thinking|reasoning)>`)
+	wireReasoningTokRE = regexp.MustCompile(`(?i)"reasoning_tokens"\s*:\s*([0-9]+)`)
+	wireReasoningTxtRE = regexp.MustCompile(`(?is)"(?:reasoning_content|reasoning|thinking)"\s*:\s*"([^"]+)"`)
+)
+
+func clipThinkingSnippet(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	r := []rune(s)
+	if len(r) > maxRunes {
+		return string(r[:maxRunes]) + "…"
+	}
+	return s
+}
+
+// ProbeThinking sends a minimal reasoning prompt directly via the primary raw
+// provider (without silent thinking-fallback downgrade and without tool_choice)
+// to verify whether the model/gateway accepts thinking parameters and emits
+// real reasoning blocks, inline <think> tags, or reasoning_tokens.
+func ProbeThinking(ctx context.Context, c Config) ThinkingProbeOutcome {
+	if k := strings.TrimSpace(c.APIKey); k != "" {
+		config.RegisterSecret(k)
+	}
+	if p := strings.TrimSpace(c.Proxy); p != "" {
+		config.RegisterSecret(p)
+	}
+	client, err := quotaAwareHTTPClientWithUA(c.Proxy, c.SessionHeaderKey, c.UserAgent)
+	if err != nil {
+		return ThinkingProbeOutcome{ThinkingMode: "none", Error: err.Error()}
+	}
+	prov, err := c.newRawProvider(client)
+	if err != nil {
+		return ThinkingProbeOutcome{ThinkingMode: "none", Error: err.Error()}
+	}
+	prov = VisionGuard(GuardRefusal(prov), c.Vision)
+
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	ctx, capt := llmrec.NewCapture(ctx)
+	ctx = transcript.WithSessionID(ctx, "thinkprobe-"+transcript.NewSessionID())
+
+	start := time.Now()
+	req := llm.CompletionRequest{
+		System: []string{"Solve the problem concisely and output the final number."},
+		Messages: []llm.Message{{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock("What is 17 * 23? Think briefly if supported, then give the number.")},
+		}},
+		MaxTokens: 2048,
+		Thinking:  c.ThinkingType,
+	}
+	msg, _, _, err := prov.Complete(ctx, req)
+	lat := time.Since(start).Milliseconds()
+	if err != nil {
+		out := ThinkingProbeOutcome{
+			ThinkingMode:  "none",
+			ParamRejected: IsThinkingRejectedError(err),
+			LatencyMS:     lat,
+			Error:         err.Error(),
+		}
+		if out.ParamRejected {
+			out.Hint = "该网关/模型拒绝当前 thinking 或 reasoning_effort 参数，可尝试将 thinking.type 设为「不发送」或调整 reasoning_effort。"
+		}
+		return out
+	}
+
+	out := ThinkingProbeOutcome{
+		ThinkingMode: "none",
+		LatencyMS:    lat,
+		Reply:        clipThinkingSnippet(msg.Text(), 200),
+	}
+
+	var thinkBuf strings.Builder
+	for _, b := range msg.Content {
+		if strings.EqualFold(string(b.Type), "thinking") || strings.TrimSpace(b.Thinking) != "" || strings.TrimSpace(b.Signature) != "" {
+			if txt := strings.TrimSpace(b.Thinking); txt != "" {
+				if thinkBuf.Len() > 0 {
+					thinkBuf.WriteByte('\n')
+				}
+				thinkBuf.WriteString(txt)
+			}
+			out.OK = true
+			out.ThinkingMode = "block"
+		}
+	}
+	if out.OK {
+		out.ThinkingPreview = clipThinkingSnippet(thinkBuf.String(), 240)
+	}
+
+	if !out.OK {
+		if m := inlineThinkTagRE.FindStringSubmatch(msg.Text()); len(m) >= 3 && strings.TrimSpace(m[2]) != "" {
+			out.OK = true
+			out.ThinkingMode = "inline_tag"
+			out.ThinkingPreview = clipThinkingSnippet(m[2], 240)
+		}
+	}
+
+	rawWire := capt.RawResponse()
+	if m := wireReasoningTokRE.FindStringSubmatch(rawWire); len(m) >= 2 {
+		if n, perr := strconv.Atoi(m[1]); perr == nil && n > 0 {
+			out.ReasoningTokens = n
+			if !out.OK {
+				out.OK = true
+				out.ThinkingMode = "reasoning_tokens"
+			}
+		}
+	}
+	if !out.OK {
+		if m := wireReasoningTxtRE.FindStringSubmatch(rawWire); len(m) >= 2 && strings.TrimSpace(m[1]) != "" {
+			out.OK = true
+			out.ThinkingMode = "wire_reasoning"
+			out.ThinkingPreview = clipThinkingSnippet(m[1], 240)
+		}
+	}
+
+	if !out.OK {
+		if strings.EqualFold(strings.TrimSpace(c.ThinkingType), "disabled") {
+			out.Hint = "当前思考开关为「关闭」，模型正常返回且未产出思考内容。"
+		} else {
+			out.Hint = "请求已通且模型正常回复，但未检测到 thinking block、reasoning_content、<think> 或 reasoning_tokens——当前参数/模型未开启思考。"
+		}
+	}
+	return out
 }

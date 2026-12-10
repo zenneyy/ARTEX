@@ -231,7 +231,7 @@ ROUTER_RE = re.compile(r'path:\s*["\'](/[^"\']{1,60})["\']')
 CHUNK_RE = re.compile(r'["\']([A-Za-z0-9_\-./]{2,100}?(?:[0-9a-f]{6,16}|-[A-Za-z0-9_-]{6,12})\.(?:js|mjs))["\']')
 SECRET_PATTERNS = [
     ("private_key", re.compile(r'-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----')),
-    ("aws_ak", re.compile(r'AKIA[0-9A-Z]{16}')),
+    ("aws_ak", re.compile(r'A(?:KI|SI)A[0-9A-Z]{16}')),
     ("aliyun_ak", re.compile(r'LTAI[0-9A-Za-z]{12,}')),
     ("akid", re.compile(r'AKID[A-Za-z0-9]{10,}')),
     ("jwt", re.compile(r'eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.')),
@@ -924,6 +924,8 @@ def dir_audit(root, appid, outdir, do_osv=True):
     seen_ep = set()
     secrets = []
     seen_sec = set()
+    raw_auth_secrets = []
+    seen_raw_sec = set()
     cloud = {"env": [], "functions": [], "collections": []}
     sign_candidates = []
     dom_xss_candidates = []
@@ -937,13 +939,21 @@ def dir_audit(root, appid, outdir, do_osv=True):
         seen_ep.add(key)
         endpoints.append({"method": method, "url": url, "file": rel, "line": line})
 
-    def add_sec(typ, val, rel, line, ctx):
+    def add_sec(typ, val, rel, line, ctx, raw_tok=None):
         key = (typ, val, rel, line)
         if key in seen_sec or len(secrets) >= 500:
             return
         seen_sec.add(key)
         secrets.append({"type": typ, "value": _mask(val), "file": rel, "line": line,
                         "context": (ctx or "")[:160]})
+        tok = (raw_tok or val or "").strip()
+        if tok and typ in ("jwt", "aws_ak", "aliyun_ak", "akid", "ak_sk_kv", "google_api_key",
+                           "stripe_live", "sendgrid", "github_pat", "slack_token", "app_secret",
+                           "generic_secret_kv"):
+            rkey = (typ, tok)
+            if rkey not in seen_raw_sec and len(raw_auth_secrets) < 200:
+                seen_raw_sec.add(rkey)
+                raw_auth_secrets.append({"type": typ, "value": tok, "file": rel, "line": line})
 
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in (".git", "node_modules", "__pycache__")]
@@ -963,8 +973,9 @@ def dir_audit(root, appid, outdir, do_osv=True):
             for label, pat in SECRET_PATTERNS + MINI_PATTERNS:
                 for m in pat.finditer(text):
                     val = m.group(0)
+                    raw_tok = m.group(1) if (m.lastindex and m.lastindex >= 1 and m.group(1)) else val
                     ctx = text[max(0, m.start() - 40):m.end() + 40].replace("\n", " ").replace(val, _mask(val))
-                    add_sec(label, val, rel, _line_of(text, m.start()), ctx)
+                    add_sec(label, val, rel, _line_of(text, m.start()), ctx, raw_tok=raw_tok)
             for m in WX_URL_RE.finditer(text):
                 add_ep("WX_" + m.group(1).upper(), m.group(2), rel, _line_of(text, m.start()))
             for m in WEBVIEW_RE.finditer(text):
@@ -1028,6 +1039,11 @@ def dir_audit(root, appid, outdir, do_osv=True):
     }
     with open(os.path.join(outdir, "report.json"), "w", encoding="utf-8") as f:
         json.dump(report, f, ensure_ascii=False, indent=2)
+    if os.environ.get("ARTEX_RAW_AUTH_SIDECAR") == "1" and raw_auth_secrets:
+        sidecar_path = os.path.join(outdir, "raw_auth_artifacts.json")
+        fd = os.open(sidecar_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as sf:
+            json.dump(raw_auth_secrets, sf, ensure_ascii=False)
     with open(os.path.join(outdir, "endpoints.txt"), "w", encoding="utf-8") as f:
         for e in endpoints:
             f.write("%s %s  # %s:%s\n" % (e["method"], e["url"], e["file"], e["line"]))

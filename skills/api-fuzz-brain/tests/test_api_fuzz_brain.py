@@ -214,6 +214,31 @@ class APIFuzzBrainPythonTests(unittest.TestCase):
         repaired_hints = {p.get("oracle_hint") for p in eng.queue}
         self.assertIn("adaptive_schema_repair", repaired_hints)
 
+    def test_inject_seed_preserves_wire_protocol_and_template_fields(self):
+        harness = {
+            "base_url": "https://api.example.com",
+            "targets": [],
+            "sessions": {"primary": "user_a", "roles": ["user_a"]},
+        }
+        eng = APIFuzzBrainEngine(harness, max_requests=20)
+        eng.handle_inject_seed({
+            "method": "POST",
+            "path": "/grpc.Auth/Check",
+            "protocol": "grpc",
+            "content_type": "application/grpc-web+proto",
+            "raw_body_template": "__proto_binary__",
+            "proto_fields": [{"number": 1, "name": "user_id", "type": "int64"}],
+            "expected_response_keys": ["allowed", "role"],
+        })
+        batch = eng.next_batch(4)
+        self.assertGreaterEqual(len(batch), 1)
+        first = batch[0]
+        self.assertEqual(first.get("protocol"), "grpc")
+        self.assertEqual(first.get("raw_body_template"), "__proto_binary__")
+        self.assertEqual(first.get("proto_fields"), [{"number": 1, "name": "user_id", "type": "int64"}])
+        self.assertEqual(first.get("expected_response_keys"), ["allowed", "role"])
+        self.assertEqual(first.get("headers", {}).get("Content-Type"), "application/grpc-web+proto")
+
 
 if __name__ == "__main__":
     unittest.main()

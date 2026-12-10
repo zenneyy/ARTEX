@@ -516,6 +516,7 @@ def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_u
         "package": package,
         "hook_script": hook_path,
         "frida_available": bool(frida_bin),
+        "captured_urls": captured_urls,
         "attempts": attempts,
         "gadget_repack_recipe": {
             "description": "Inject libfrida-gadget.so into APK (or patch Smali System.loadLibrary(\"frida-gadget\")) when ptrace/frida-server is blocked.",

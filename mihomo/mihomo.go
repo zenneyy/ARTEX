@@ -1272,9 +1272,36 @@ func (m *Manager) RotateHealthyNode(ctx context.Context, groupName, targetHost, 
 		}
 	}
 	prevNode := grp.Now
+	if bestNode == "" {
+		// Recovery when every alive node is temporarily cooled down for hostKey: pick least-recently-banned alive node and clear its ban.
+		var oldestCand string
+		var oldestUntil time.Time
+		for _, cand := range grp.All {
+			if cand == "" || cand == grp.Now || cand == badNode || isDisplayNoiseName(cand) {
+				continue
+			}
+			upper := strings.ToUpper(cand)
+			if upper == "DIRECT" || upper == "REJECT" || upper == "PASS" || upper == "COMPATIBLE" {
+				continue
+			}
+			nodeMeta, hasMeta := doc.Proxies[cand]
+			if hasMeta && nodeMeta.Alive != nil && !*nodeMeta.Alive {
+				continue
+			}
+			until := hostBans[cand]
+			if oldestCand == "" || until.Before(oldestUntil) {
+				oldestCand = cand
+				oldestUntil = until
+			}
+		}
+		if oldestCand != "" {
+			bestNode = oldestCand
+			delete(m.bannedByHost[hostKey], oldestCand)
+		}
+	}
 	m.mu.Unlock()
 	if bestNode == "" {
-		return "", fmt.Errorf("mihomo 组 %q 暂无未冷却的替代出口节点", groupName)
+		return "", fmt.Errorf("mihomo 组 %q 暂无可用替代出口节点", groupName)
 	}
 	if err := m.SwitchNode(ctx, groupName, bestNode); err != nil {
 		return "", err

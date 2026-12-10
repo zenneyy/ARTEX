@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,10 +16,6 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 )
-
-// ssrfoobFactory is an optional process-wide OOB callback provider hook
-// (registered by listener.Manager in Wave 3); when unset, runSSRFValidate uses oastMgr.
-var ssrfoobFactory func(wait time.Duration, token string) (cbBase string, waitFn func(string, time.Duration) bool, cleanup func(), note string, ok bool)
 
 // validate_finding（v0.4.92 验证层冲刺）：按漏洞类别跑程序化验证探针并对响应做
 // 机械断言——XBOW validators / AIxCC PoV 范式的平台落地。与 evidence_check 的
@@ -380,16 +378,6 @@ func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) 
 	if waitSeconds > 0 {
 		wait = time.Duration(min(max(waitSeconds, 3), 30)) * time.Second
 	}
-	if ssrfoobFactory != nil {
-		if cbBase, waitFn, cleanup, note, ok := ssrfoobFactory(wait, token); ok {
-			return validators.SSRFOOB{
-				Base:    cbBase,
-				Note:    note,
-				Wait:    wait,
-				WaitOOB: waitFn,
-			}, cleanup
-		}
-	}
 	if oastMgr != nil {
 		tok, err := oastMgr.Mint(t.taskID, labelPrefix, 2*time.Minute)
 		if err == nil {
@@ -421,8 +409,49 @@ func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) 
 			}, nil
 		}
 	}
+	if listenerMgr != nil {
+		name := "ssrf-val-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+		for range 5 {
+			probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				break
+			}
+			port := probeLn.Addr().(*net.TCPAddr).Port
+			_ = probeLn.Close()
+			if port < 1024 || port > 65535 {
+				continue
+			}
+			if _, err := listenerMgr.Start(name, port); err == nil {
+				cb := resolveConnectBack(port)
+				host := strings.TrimSpace(cb.LHOST)
+				if host == "" {
+					host = "127.0.0.1"
+				}
+				cbBase := "http://" + net.JoinHostPort(host, strconv.Itoa(cb.LPORT))
+				return validators.SSRFOOB{
+					Base: cbBase,
+					Note: cb.Via,
+					Wait: wait,
+					WaitOOB: func(tok string, timeout time.Duration) bool {
+						deadline := time.Now().Add(timeout)
+						for time.Now().Before(deadline) {
+							if sessions, ok := listenerMgr.Get(name); ok {
+								for _, s := range sessions {
+									if tok == "" || strings.Contains(s.Preview, tok) {
+										return true
+									}
+								}
+							}
+							time.Sleep(250 * time.Millisecond)
+						}
+						return false
+					},
+				}, func() { _, _ = listenerMgr.Stop(name) }
+			}
+		}
+	}
 	return validators.SSRFOOB{
-		Note: "回连监听器未启用，OOB 探针跳过，仅跑响应型探针。",
+		Note: "回连监听器与 OAST 均未启用，OOB 探针跳过，仅跑响应型探针。",
 	}, nil
 }
 

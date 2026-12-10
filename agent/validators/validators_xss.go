@@ -218,35 +218,35 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 				if strict {
 					note = "浏览器执行断言通过（CSP 绕过执行确认）：strict CSP 下 alert()/DOM sink 仍真实触发。"
 				}
-				return joinProbes("xss", token, probes, note)
+				return finalizeResultFlags(joinProbes("xss", token, probes, note), wafBlocked, rateLimited)
 			}
 			if bres.Skipped {
 				r := joinProbes("xss", token, probes, "")
 				r.Verdict = VerdictWarn
 				r.Marker = ""
 				r.Note = "反射确认但执行断言跳过（" + bres.Detail + "）。"
-				return r
+				return finalizeResultFlags(r, wafBlocked, rateLimited)
 			}
 			if strict {
 				r := joinProbes("xss", token, probes, "")
 				r.Verdict = VerdictWarn
 				r.Marker = ""
 				r.Note = "反射确认但严格 CSP 阻止浏览器执行，降级为 warn。"
-				return r
+				return finalizeResultFlags(r, wafBlocked, rateLimited)
 			}
 			r := joinProbes("xss", token, probes, "")
 			r.Verdict = VerdictFail
 			r.Note = "反射确认但浏览器实测未触发弹窗——payload 在真实 DOM 中不执行，降级为疑似。"
-			return r
+			return finalizeResultFlags(r, wafBlocked, rateLimited)
 		}
 		if strict {
 			r := joinProbes("xss", token, probes, "")
 			r.Verdict = VerdictWarn
 			r.Marker = "" // warn 不发 pass 标记
 			r.Note = "反射确认但 CSP 严格：执行存疑，用浏览器 MCP 实测或开 Browser 选项验证绕过。"
-			return r
+			return finalizeResultFlags(r, wafBlocked, rateLimited)
 		}
-		return joinProbes("xss", token, probes, "反射+上下文机验通过；执行级确认建议用浏览器 MCP 运行该 payload 或开 Browser 选项。")
+		return finalizeResultFlags(joinProbes("xss", token, probes, "反射+上下文机验通过；执行级确认建议用浏览器 MCP 运行该 payload 或开 Browser 选项。"), wafBlocked, rateLimited)
 	case escapedReflection:
 		r := joinProbes("xss", token, probes, "")
 		r.Note = "参数有回显但已转义——本组探针无法确认 XSS。"

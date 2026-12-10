@@ -345,12 +345,20 @@ func TestCompanyScopeAttribution(t *testing.T) {
 	as := d.Assets()
 	cs := d.Companies()
 
+	// Clean any stale ScopeCo test rows left over from pre-fix interrupted runs.
+	_, _ = d.Exec(`DELETE FROM company_scope WHERE company_id IN (SELECT id FROM companies WHERE name LIKE 'ScopeCo %')`)
+	_, _ = d.Exec(`DELETE FROM companies WHERE name LIKE 'ScopeCo %'`)
+
 	var startMax int64
 	if err := d.QueryRow(`SELECT COALESCE(MAX(id),0) FROM assets`).Scan(&startMax); err != nil {
 		d.Close()
 		t.Fatalf("startMax: %v", err)
 	}
+	var cid int64
 	t.Cleanup(func() {
+		if cid > 0 {
+			cleanupCompany(d, cid)
+		}
 		_, _ = d.Exec(`DELETE FROM assets WHERE id > $1`, startMax)
 		d.Close()
 	})
@@ -362,7 +370,7 @@ func TestCompanyScopeAttribution(t *testing.T) {
 	ipOut := "203.0.113.9"
 	outDomain := fmt.Sprintf("other%d.net", uniq)
 
-	cid, _, err := cs.UpsertCompany(fmt.Sprintf("ScopeCo %d", uniq), "")
+	cid, _, err = cs.UpsertCompany(fmt.Sprintf("ScopeCo %d", uniq), "")
 	if err != nil {
 		t.Fatalf("UpsertCompany: %v", err)
 	}

@@ -531,6 +531,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.egress = egress.NewManager()
 	s.initSideQuestions()
 	s.wireCRSPersistence()
+	agent.SetGlobalLLMRepairHook(s.buildLLMRepairHook())
 	s.initAuthSecurity()
 	llmpresets.InitCache(dataDir)
 	agent.SetOAST(m.OAST())
@@ -989,6 +990,27 @@ func (s *Server) buildLLMRepairHook() remediation.LLMRepairFunc {
 	return func(ctx context.Context, req remediation.LLMRepairRequest) (string, error) {
 		prov, _, ok := s.globalProvider()
 		if !ok || prov == nil {
+			for _, roleKey := range []string{"static_research", "worker", "planner"} {
+				if p, _, pok := s.agentBindingProvider(roleKey); pok && p != nil {
+					prov, ok = p, true
+					break
+				}
+			}
+		}
+		if (!ok || prov == nil) && s.m != nil && s.m.pg != nil {
+			if profiles, err := s.m.pg.ListProfiles(); err == nil {
+				for _, prof := range profiles {
+					if prof == nil {
+						continue
+					}
+					if p, _, pok := s.providerForProfile(prof.ID); pok && p != nil {
+						prov, ok = p, true
+						break
+					}
+				}
+			}
+		}
+		if !ok || prov == nil {
 			return "", fmt.Errorf("llm provider not configured")
 		}
 		orig := req.OriginalCode
@@ -1353,6 +1375,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/agents/{key}/llm-route", s.pgAgentLLMRoute)
 	mux.HandleFunc("POST /api/llm/vision-probe", s.llmVisionProbe)
 	mux.HandleFunc("POST /api/llm/context-probe", s.llmContextProbe)
+	mux.HandleFunc("POST /api/llm/thinking-probe", s.llmThinkingProbe)
 	mux.HandleFunc("GET /api/llm/quotas", s.listLLMQuotas)
 	mux.HandleFunc("POST /api/llm/quotas/refresh", s.refreshAllLLMQuotas)
 	mux.HandleFunc("POST /api/llm/profiles/{id}/quota", s.saveLLMQuota)

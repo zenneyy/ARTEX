@@ -208,7 +208,7 @@ func (t *ToolSet) apiIngestSurface() actool.CoreTool {
 				args = append(args, "--urls-file", urlsFile)
 			}
 
-			out, err := runPythonTool(ctx, outDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, outDir, args, nil)
 			if err != nil {
 				return toolErrorf("api_surface_ingest 执行失败: %v (%s)", err, string(out)), nil
 			}
@@ -306,7 +306,7 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 			if len(roleList) > 0 {
 				initArgs = append(initArgs, "--roles", strings.Join(roleList, ","))
 			}
-			if out, err := runPythonTool(ctx, outDir, initArgs, nil); err != nil {
+			if out, err := t.runTaskPythonTool(ctx, outDir, initArgs, nil); err != nil {
 				return toolErrorf("api_harness_synth init 失败: %v (%s)", err, string(out)), nil
 			}
 			_ = os.Chmod(harnessPath, 0o660)
@@ -411,7 +411,7 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 					fbBytes, _ := json.Marshal(feedbacks)
 					_ = writeSharedGroupFile(fbPath, fbBytes)
 					repArgs := []string{synthScript, "repair", "--harness", harnessPath, "--feedback", fbPath, "--out", harnessPath}
-					if _, err := runPythonTool(ctx, outDir, repArgs, nil); err != nil {
+					if _, err := t.runTaskPythonTool(ctx, outDir, repArgs, nil); err != nil {
 						break
 					}
 					_ = os.Chmod(harnessPath, 0o660)

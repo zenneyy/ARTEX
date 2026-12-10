@@ -346,7 +346,7 @@ func (m *APIFuzzManager) lookupSession(sessionID string) (*managedAPIFuzzSession
 
 var (
 	reAPI5xxLeak = regexp.MustCompile(`(?i)(SQL syntax|SQLSTATE\[|PSQLException|ORA-\d{5}|pg_query\(|mysql_fetch|You have an error in your SQL|HibernateException|freemarker\.template|TemplateSyntaxError|Traceback \(most recent call|NullPointerException|System\.NullReferenceException|unterminated quoted string|Fatal error:.*on line \d+)`)
-	reAPISecret  = regexp.MustCompile(`(-----BEGIN [A-Z ]*PRIVATE KEY-----|AKIA[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})`)
+	reAPISecret  = regexp.MustCompile(`(-----BEGIN [A-Z ]*PRIVATE KEY-----|A(?:KI|SI)A[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})`)
 	reDestructivePath = regexp.MustCompile(`(?i)(?:^|/)(?:logout|signout|auth/logout|account/delete|billing/charge)(?:/|$)`)
 	reAPIHexNorm      = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{12,}`)
 )

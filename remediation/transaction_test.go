@@ -157,3 +157,62 @@ func TestTransactionLifecycleCommitAndRestore(t *testing.T) {
 		t.Fatalf(".orig backup file was not cleaned up after rollback")
 	}
 }
+
+func TestStageDiff_ExtendedLineDriftPythonFallback(t *testing.T) {
+	projDir := t.TempDir()
+	srcFile := filepath.Join(projDir, "drift.c")
+	var origLines []string
+	origLines = append(origLines, "/* top comment */")
+	for i := 1; i <= 6; i++ {
+		origLines = append(origLines, "int pad"+string(rune('0'+i))+"() { return 0; }")
+	}
+	origLines = append(origLines,
+		"int target_func(int n) {",
+		"    if (n < 0) return -1;",
+		"    return n + 1;",
+		"}",
+	)
+	origCode := strings.Join(origLines, "\n") + "\n"
+	if err := os.WriteFile(srcFile, []byte(origCode), 0o644); err != nil {
+		t.Fatalf("write drift.c: %v", err)
+	}
+
+	tm := NewTransactionManager()
+	tx, err := tm.BeginTransaction(projDir)
+	if err != nil {
+		t.Fatalf("BeginTransaction: %v", err)
+	}
+
+	// Claim hunk starts at line 2 when target_func is at line 8 (> maxDrift=3 for pure-Go ApplyPatch).
+	diff := `--- a/drift.c
++++ b/drift.c
+@@ -2,4 +2,4 @@
+ int target_func(int n) {
+-    if (n < 0) return -1;
++    if (n <= 0) return -1;
+     return n + 1;
+ }
+`
+	stageRes, err := tm.StageDiff(tx.ID, diff)
+	if err != nil {
+		t.Fatalf("StageDiff failed on drifted patch: %v", err)
+	}
+	if !stageRes.Success || stageRes.HunksApplied < 1 {
+		t.Fatalf("expected Python VFS fallback to stage drifted diff, got %+v", stageRes)
+	}
+	insp, err := tm.InspectTransaction(tx.ID)
+	if err != nil {
+		t.Fatalf("InspectTransaction: %v", err)
+	}
+	if len(insp.ModifiedFiles) != 1 || insp.ModifiedFiles[0] != "drift.c" {
+		t.Fatalf("expected drift.c modified, got %v", insp.ModifiedFiles)
+	}
+	stagedBytes, err := tx.VFS.ReadFile("drift.c")
+	if err != nil {
+		t.Fatalf("tx.VFS.ReadFile: %v", err)
+	}
+	staged := string(stagedBytes)
+	if !strings.Contains(staged, "if (n <= 0) return -1;") {
+		t.Fatalf("expected patched condition in VFS, got:\n%s", staged)
+	}
+}

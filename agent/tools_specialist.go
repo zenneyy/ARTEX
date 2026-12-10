@@ -66,7 +66,6 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.httpRequest(),
 			t.sessionLogin(),
 			t.httpProbe(),
-			t.cliIngestScanOutput(),
 			t.saveScript(),
 			t.runScript(),
 			t.readOutput(),

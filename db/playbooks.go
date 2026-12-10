@@ -157,18 +157,19 @@ func (d *DB) CapturePlaybook(taskID int64, findingID int64, validateMarker strin
 	}
 	// 绑定资产：URL 与技术栈（取第一个带 URL 的）
 	var rootDomain, url string
-	var techs []string
+	techs := []string{}
 	if len(f.AssetIDs) > 0 {
 		var ids []int64
 		if json.Unmarshal(f.AssetIDs, &ids) == nil && len(ids) > 0 {
 			var techJSON string
 			row := d.QueryRow(`SELECT COALESCE(root_domain,''), COALESCE(url,''), COALESCE(array_to_json(technologies)::text,'[]') FROM assets WHERE id=$1`, ids[0])
-			if err := row.Scan(&rootDomain, &url, &techJSON); err != nil {
-				techs = nil
-			} else {
+			if err := row.Scan(&rootDomain, &url, &techJSON); err == nil {
 				_ = json.Unmarshal([]byte(techJSON), &techs)
 			}
 		}
+	}
+	if techs == nil {
+		techs = []string{}
 	}
 	urlPattern := playbookURLPattern(url)
 	step := PlaybookStep{EvidenceExcerpt: clipStrPlaybook(f.Evidence, 500), ValidateMarker: validateMarker}
@@ -195,13 +196,13 @@ WHERE kind='intent' AND id IN (
 				step.SuccessCriteria = ip.SuccessCriteria
 			}
 		}
-		// 关键 facts：关联至找到的源 intent 或直接挂载在 finding 上的前置 fact 节点（≤3 条）
+		// 关键 facts：关联至找到的源 intent 或 finding 的前置/产出 fact 节点（≤3 条）
 		factRows, ferr := d.Query(`
 SELECT COALESCE(payload->>'summary', payload->>'text', '') FROM exploration_nodes
 WHERE kind='fact' AND id IN (
-    SELECT dst_id FROM exploration_edges WHERE src_id IN ($1, $2) AND rel = 'derived_from'
+    SELECT dst_id FROM exploration_edges WHERE src_id IN ($1, $2) AND rel = 'yields'
     UNION
-    SELECT src_id FROM exploration_edges WHERE dst_id IN ($1, $2) AND rel = 'yields'
+    SELECT src_id FROM exploration_edges WHERE dst_id IN ($1, $2) AND rel = 'derived_from'
 ) ORDER BY id LIMIT 3`, f.NodeID.Int64, intentID)
 		if ferr == nil {
 			defer factRows.Close()

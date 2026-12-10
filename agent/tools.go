@@ -288,6 +288,9 @@ func (t *ToolSet) persistPrimitive(assetID int64, p Primitive, notifyVerified bo
 func (t *ToolSet) RemediationEng() *remediation.RemediationEngine {
 	if t.remediationEng == nil {
 		t.remediationEng = remediation.NewRemediationEngine(t.SandboxMgr())
+		if hook := getGlobalLLMRepairHook(); hook != nil {
+			t.remediationEng.SetLLMRepairHook(hook)
+		}
 	}
 	return t.remediationEng
 }

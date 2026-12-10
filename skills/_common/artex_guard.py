@@ -157,13 +157,14 @@ def enforce_program_profile(
 class ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Validates every HTTP redirect destination against SSRF & internal IP policy."""
 
-    def __init__(self, profile: dict | None = None, allow_internal: bool | None = None):
+    def __init__(self, profile: dict | None = None, allow_internal: bool | None = None, skip_dns: bool = False):
         super().__init__()
         self._profile = profile
         self._allow_internal = allow_internal
+        self._skip_dns = bool(skip_dns)
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        enforce_program_profile(newurl, method=req.get_method(), profile=self._profile, allow_internal=self._allow_internal)
+        enforce_program_profile(newurl, method=req.get_method(), profile=self._profile, allow_internal=self._allow_internal, skip_dns=self._skip_dns)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -174,11 +175,12 @@ def guarded_urlopen(
     method: str = "",
     profile: dict | None = None,
     allow_internal: bool | None = None,
+    skip_dns: bool = False,
 ):
     target_url = req_or_url.full_url if hasattr(req_or_url, "full_url") else str(req_or_url)
     eff_method = method or (req_or_url.get_method() if hasattr(req_or_url, "get_method") else "GET")
-    enforce_program_profile(target_url, method=eff_method, profile=profile, allow_internal=allow_internal)
-    handlers = [ScopedRedirectHandler(profile=profile, allow_internal=allow_internal)]
+    enforce_program_profile(target_url, method=eff_method, profile=profile, allow_internal=allow_internal, skip_dns=skip_dns)
+    handlers = [ScopedRedirectHandler(profile=profile, allow_internal=allow_internal, skip_dns=skip_dns)]
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
     opener = urllib.request.build_opener(*handlers)

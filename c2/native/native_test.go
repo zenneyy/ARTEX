@@ -467,6 +467,8 @@ func TestSweepStaleC2Sessions(t *testing.T) {
 	}
 
 	m := New(d, nil)
+	// Clean any pre-existing >10m stale sessions from prior interrupted test runs so our delta is exact.
+	_, _ = d.Exec(`UPDATE c2_sessions SET status='offline' WHERE status IN ('online','pending') AND last_seen < now() - interval '10 minutes' AND id NOT IN ($1,$2)`, stale.ID, stalePending.ID)
 	if n := m.SweepStaleSessions(); n != 2 {
 		t.Fatalf("应把 2 条过期会话（online+pending）置离线，实际 %d", n)
 	}
