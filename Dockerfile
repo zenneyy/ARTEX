@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-#Zenney
+#
 # ARTEX Production & Cyber Reasoning System (CRS) Container
 # Base: Python 3.12 Bookworm (Debian/Ubuntu-compatible)
 # Fully equipped for Phases 1-14: Recon, CPG Taint, ASan Fuzzing, Concolic Execution,
