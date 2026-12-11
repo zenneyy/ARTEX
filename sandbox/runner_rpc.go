@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -448,13 +450,19 @@ func ListenAndServeRunner(ctx context.Context, listenAddr, token string, allowed
 
 	if strings.HasPrefix(listenAddr, "unix://") {
 		sockPath := strings.TrimPrefix(listenAddr, "unix://")
-		if err := os.MkdirAll(filepath.Dir(sockPath), 0o770); err != nil {
+		if err := os.MkdirAll(filepath.Dir(sockPath), 0o2770); err != nil {
 			return fmt.Errorf("create socket dir: %w", err)
 		}
 		_ = os.Remove(sockPath)
 		ln, err = net.Listen("unix", sockPath)
 		if err != nil {
 			return err
+		}
+		// Ensure shared IPC group owns the socket when present (so UID 1000 control plane can connect to UID 1001 runner).
+		if grp, gerr := user.LookupGroup("artex-ipc"); gerr == nil {
+			if gid, perr := strconv.Atoi(grp.Gid); perr == nil {
+				_ = os.Chown(sockPath, -1, gid)
+			}
 		}
 		// Readable/writable only by runner UID and control-plane shared group.
 		_ = os.Chmod(sockPath, 0o660)

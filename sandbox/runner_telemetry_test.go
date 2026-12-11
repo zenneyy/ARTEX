@@ -4,6 +4,9 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -56,5 +59,55 @@ func TestRunnerTelemetry_LocalAndRemoteRPC(t *testing.T) {
 	_ = httpSrv.Close()
 	if otel, err := client.Telemetry(ctx); err == nil || otel == nil || otel.Reachable {
 		t.Fatalf("expected offline telemetry Reachable=false, got err=%v tel=%+v", err, otel)
+	}
+}
+
+func TestListenAndServeRunner_UnixSocketPermissionsAndTelemetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket chmod semantics verified on POSIX")
+	}
+	dir := t.TempDir()
+	sockPath := filepath.Join(dir, "ipc", "runner.sock")
+	token := "unix-sock-test-token"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ListenAndServeRunner(ctx, "unix://"+sockPath, token, dir)
+	}()
+
+	var st os.FileInfo
+	var err error
+	for i := 0; i < 40; i++ {
+		st, err = os.Stat(sockPath)
+		if err == nil {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("runner socket did not appear: %v", err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o660 {
+		t.Fatalf("expected socket mode 0660, got %o", perm)
+	}
+
+	client := NewRemoteRunner("unix://"+sockPath, token)
+	tel, err := client.Telemetry(context.Background())
+	if err != nil {
+		t.Fatalf("RemoteRunner Unix Telemetry failed: %v", err)
+	}
+	if !tel.Reachable || tel.Role != "artex-runner" {
+		t.Fatalf("unexpected unix telemetry: %+v", tel)
+	}
+	cancel()
+	select {
+	case rerr := <-errCh:
+		if rerr != nil {
+			t.Fatalf("ListenAndServeRunner exit err: %v", rerr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("ListenAndServeRunner shutdown timeout")
 	}
 }

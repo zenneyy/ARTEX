@@ -1,9 +1,32 @@
 # syntax=docker/dockerfile:1
 #
-# ARTEX Production & Cyber Reasoning System (CRS) Container
-# Base: Python 3.12 Bookworm (Debian/Ubuntu-compatible)
-# Fully equipped for Phases 1-14: Recon, CPG Taint, ASan Fuzzing, Concolic Execution,
-# Headless Debugging, Playwright Crawling, SMT Solving, and SARIF Audit Packaging.
+# ARTEX Production & Cyber Reasoning System (CRS) Container (Multi-Stage Build)
+# Stage 1 compiles the Next.js static UI; Stage 2 embeds UI into the Linux Go binary;
+# Stage 3 packages the isolated runtime (Python 3.12, Playwright, sanitizers, bubblewrap).
+
+FROM node:22-bookworm-slim AS web-builder
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN NEXT_EXPORT=1 npm run build:static
+
+FROM golang:1.26-bookworm AS go-builder
+ARG TARGETARCH
+ARG ARTEX_BUILD_VERSION=dev
+ENV GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN rm -rf server/webui/dist && mkdir -p server/webui/dist
+COPY --from=web-builder /src/web/out/ ./server/webui/dist/
+RUN GOARCH="${TARGETARCH:-amd64}" go build \
+      -tags embedui \
+      -trimpath \
+      -ldflags "-s -w -buildid= -X main.version=${ARTEX_BUILD_VERSION}" \
+      -o /out/artex \
+      ./cmd/artex
 
 FROM python:3.12-slim-bookworm
 ARG TARGETARCH
@@ -72,15 +95,18 @@ RUN groupadd -g 1000 artex \
 
 WORKDIR /app
 
-# Ensure workspace, isolated secret dir, IPC socket dir, and build output directories exist
+# Ensure workspace, isolated secret dir, IPC socket dir, and build output directories exist.
+# setgid (2770) on shared IPC/workspace dirs guarantees files/sockets inherit artex-ipc (GID 1002).
 RUN mkdir -p /app/.artex_build /app/fuzz_workspace /app/data/tasks /app/bin /var/lib/artex-secrets /run/artex \
     && chown 1000:1000 /var/lib/artex-secrets \
-    && chown 0:1002 /run/artex /app/data /app/data/tasks /app/.artex_build /app/fuzz_workspace \
+    && chown 1000:1002 /app/data \
+    && chown 0:1002 /run/artex /app/data/tasks /app/.artex_build /app/fuzz_workspace \
     && chmod 0700 /var/lib/artex-secrets \
-    && chmod 0770 /run/artex /app/data /app/data/tasks /app/.artex_build /app/fuzz_workspace
+    && chmod 0770 /app/data \
+    && chmod 2770 /run/artex /app/data/tasks /app/.artex_build /app/fuzz_workspace
 
-# 预编译好的对应架构二进制（dist/amd64/artex 或 dist/arm64/artex）
-COPY dist/${TARGETARCH}/artex /app/artex
+# Built cleanly in Stage 2 with fresh embedded Next.js UI
+COPY --from=go-builder /out/artex /app/artex
 
 # Companion binaries (e.g. rscan XSS/DOM-XSS engine)
 COPY bin/ /app/bin/

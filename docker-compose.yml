@@ -70,8 +70,11 @@ services:
 
   artex-runner:
     image: zenneyy/artex:${ARTEX_TAG:-latest}
-    user: "1001:1001"
+    # UID 1001 stays isolated from control-plane UID 1000; primary GID 1002 (artex-ipc)
+    # ensures /run/artex/runner.sock and shared workspace outputs are group-accessible by UID 1000.
+    user: "1001:1002"
     group_add:
+      - "1001"
       - "1002"
     cap_drop:
       - ALL
