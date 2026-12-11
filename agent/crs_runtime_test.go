@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -152,5 +153,81 @@ func TestPrimitiveGraph_InMemoryRemediatedAndVerifiedLifecycle(t *testing.T) {
 	}
 	if s := db.NormalizePrimitiveState("remediated"); s != "mitigated" {
 		t.Errorf("unexpected normalized state: %s", s)
+	}
+}
+
+func TestPhase1_CRSRuntimeQueueBinaryTargetAndToolBlackboardSync(t *testing.T) {
+	const taskID int64 = 99003
+	CloseTaskCRSRuntime(taskID)
+	t.Cleanup(func() { CloseTaskCRSRuntime(taskID) })
+
+	rt := GetTaskCRSRuntime(taskID, nil)
+	rt.QueueBinaryTarget(CRSBinaryTarget{
+		Path:   t.TempDir() + "/libnative.so",
+		Kind:   "jni_so",
+		Source: "apk_attack_pipeline",
+	})
+	sum := rt.ReconQueuesSummary()
+	if got := sum["pending_binary_targets"]; got != 1 {
+		t.Fatalf("expected pending_binary_targets=1, got %v", sum)
+	}
+	if !rt.HasPendingWork() {
+		t.Fatal("expected HasPendingWork()=true when binary target queued")
+	}
+	drained := rt.DrainBinaryTargets(10)
+	if len(drained) != 1 || drained[0].Kind != "jni_so" {
+		t.Fatalf("unexpected drained binary targets: %+v", drained)
+	}
+	if rt.HasPendingWork() {
+		t.Fatal("expected HasPendingWork()=false after draining all targets")
+	}
+
+	ts := NewToolSet(nil, "planner")
+	ts.SetTaskID(taskID)
+	ts.AttachCRSRuntime(rt)
+	if _, err := ts.recordPrimitive().Call(context.Background(), json.RawMessage(`{
+		"class": "XSS",
+		"name": "Reflected XSS",
+		"confidence": "verified"
+	}`), nil); err != nil {
+		t.Fatalf("record_primitive XSS failed: %v", err)
+	}
+	res, err := ts.resolveChains().Call(context.Background(), json.RawMessage(`{"target_class":"XSS"}`), nil)
+	if err != nil {
+		t.Fatalf("resolve_exploit_chains XSS failed: %v", err)
+	}
+	var chainOut map[string]any
+	if err := json.Unmarshal([]byte(res.Flatten()), &chainOut); err != nil {
+		t.Fatalf("unmarshal resolve_exploit_chains output: %v", err)
+	}
+	if tc, _ := chainOut["total_chains"].(float64); tc < 1 {
+		t.Fatalf("expected >=1 XSS chain, got %v", chainOut)
+	}
+}
+
+func TestPhase3_DimXSSAndCrossDomainChainBridge(t *testing.T) {
+	if nxt, _ := chainNext(dimXSS); nxt != dimAuthz {
+		t.Fatalf("expected dimXSS chainNext=dimAuthz, got %q", nxt)
+	}
+	if role := chainSpecialistForDim(dimXSS); role != string(RoleExploitArchitect) {
+		t.Fatalf("expected dimXSS role=RoleExploitArchitect, got %q", role)
+	}
+	cases := []struct {
+		reqType  string
+		reqKey   string
+		wantRole SpecialistRole
+		wantSub  string
+	}{
+		{"CLOUD_IAM", "ROLE_ESCALATION", RoleRecon, "cloud_audit_surface"},
+		{"K8S_CONTROL", "CONTAINER_ESCAPE", RoleRecon, "k8s_surface_audit"},
+		{"MOBILE_JNI", "NATIVE_SO_TARGET", RoleDebuggerTriage, "mobile_apk_audit"},
+	}
+	for _, tc := range cases {
+		role, _, act := selectChainBridgePlan(IncompleteExploitChain{
+			UnsatisfiedRequirements: []Requirement{{Type: tc.reqType, Key: tc.reqKey}},
+		})
+		if role != tc.wantRole || !strings.Contains(act, tc.wantSub) {
+			t.Fatalf("bridge(%s:%s) = (%s, %q), want (%s, contains %q)", tc.reqType, tc.reqKey, role, act, tc.wantRole, tc.wantSub)
+		}
 	}
 }

@@ -127,3 +127,9 @@ tags:
 
 - **代码与回显双绑定**：提交的高危或严重级别漏洞报告，必须同时附带**源代码精确行号定位**与**线上/本地模拟环境的实际网络交互回显日志**。
 - **严禁无害证明外的破坏**：验证 SQL 注入仅使用 `SLEEP(5)` 或提取 `version()`；验证文件读取仅读取无害的 `robots.txt` 或系统版本；严禁导出生产数据或删除数据表。
+
+## 6. ARTEX 可执行工具路由（Closed-Loop Binding）
+
+- **工程测绘与 AST 切片**：拿到源码后先调 `repo_map`、`sast_scan`、`taint_spec`、`code_trace` 建立入口→Sink 地图，并调用 `cpg_build_whole_program_graph`、`cpg_find_interprocedural_taint`、`cpg_extract_semantic_slice` 与 `cpg_generate_vulnerability_hypotheses` 完成跨过程 Tree-Sitter 污点追踪；前端 JS/TS 或小程序源码配合 `js_audit` 与 `miniapp_unpack`/`miniapp_audit`。
+- **供应链、IaC 与二进制辅助**：组件漏洞匹配调 `search_vulns` / `get_vuln` / `get_poc`；容器/IaC 配置风险调 `hexstrike_cloud_iac_trivy`；Native 共享库或编译产物调 `hexstrike_binary_forensics`（`checksec`/`binwalk`/`radare2`）。
+- **补丁验证与双准则闭环**：需要验证或修复时走 `build_ingest_project` -> `remediation_synthesize_patch` -> `remediation_verify_dual_criteria` -> `vfs_begin_transaction`/`vfs_stage_patch`/`remediation_benchmark_patch`；已验证链路通过 `record_primitive` 与 `resolve_exploit_chains` 纳入利用图。

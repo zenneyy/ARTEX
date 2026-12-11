@@ -452,28 +452,62 @@ def _ts_dom_xss_scan(text, src, max_hits=15):
         return src_bytes[n.start_byte:n.end_byte].decode("utf-8", errors="replace")
 
     hits = []
-    tainted = {}
+    scope_stack = [{}]
     func_sinks = {}
+    tainted_ret_funcs = set()
     seen = set()
 
+    def _scope_view():
+        merged = {}
+        for fr in scope_stack:
+            merged.update(fr)
+        return merged
+
     def _collect_fn_sinks(node):
-        if node.type in ("function_declaration", "function_expression", "arrow_function", "method_definition"):
+        fname = ""
+        fn_node = None
+        if node.type in ("function_declaration", "method_definition"):
             name_n = node.child_by_field_name("name")
-            params_n = node.child_by_field_name("parameters")
-            body_n = node.child_by_field_name("body")
-            if name_n and params_n and body_n:
+            if name_n:
                 fname = txt(name_n)
-                params = [re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", txt(p))[-1] for p in params_n.children if re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", txt(p))]
+                fn_node = node
+        elif node.type == "variable_declarator":
+            name_n = node.child_by_field_name("name")
+            val_n = node.child_by_field_name("value")
+            if name_n and val_n and val_n.type in ("arrow_function", "function_expression"):
+                fname = txt(name_n)
+                fn_node = val_n
+        if fname and fn_node is not None:
+            params_n = fn_node.child_by_field_name("parameters") or fn_node.child_by_field_name("parameter")
+            body_n = fn_node.child_by_field_name("body")
+            if body_n is not None:
                 body_txt = txt(body_n)
-                for snk in DOM_XSS_SINKS_RE.finditer(body_txt):
-                    tail = _strip_sanitizer_calls(body_txt[snk.start():min(len(body_txt), snk.end() + 120)])
-                    for idx, pname in enumerate(params):
-                        if re.search(r"\b" + re.escape(pname) + r"\b", tail):
-                            func_sinks.setdefault(fname, []).append((idx, pname, snk.group(0)[:50]))
+                if DOM_XSS_SOURCES_RE.search(body_txt) and ("return " in body_txt or fn_node.type == "arrow_function"):
+                    tainted_ret_funcs.add(fname)
+                if params_n is not None:
+                    raw_params = re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", txt(params_n))
+                    params = [raw_params[-1]] if params_n.type == "identifier" else [
+                        re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", txt(p))[-1]
+                        for p in params_n.children if re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", txt(p))
+                    ]
+                    for snk in DOM_XSS_SINKS_RE.finditer(body_txt):
+                        tail = _strip_sanitizer_calls(body_txt[snk.start():min(len(body_txt), snk.end() + 120)])
+                        for idx, pname in enumerate(params):
+                            if re.search(r"\b" + re.escape(pname) + r"\b", tail):
+                                func_sinks.setdefault(fname, []).append((idx, pname, snk.group(0)[:50]))
         for ch in node.children:
             _collect_fn_sinks(ch)
 
     _collect_fn_sinks(root)
+
+    def _expr_taint_scoped(expr, view):
+        ti = _expr_taint(expr, view)
+        if ti is not None:
+            return ti
+        for rfn in tainted_ret_funcs:
+            if re.search(r"\b" + re.escape(rfn) + r"\s*\(", expr):
+                return (rfn + "()", [rfn + "()"])
+        return None
 
     def _walk(node):
         if len(hits) >= max_hits:
@@ -481,23 +515,29 @@ def _ts_dom_xss_scan(text, src, max_hits=15):
         nt = node.type
         ln = node.start_point[0] + 1
         st_txt = txt(node)
+        pushed_scope = False
+        if nt in ("function_declaration", "function_expression", "arrow_function", "method_definition", "statement_block"):
+            scope_stack.append({})
+            pushed_scope = True
+        view = _scope_view()
         if nt in ("variable_declarator", "assignment_expression"):
             lhs_n = node.child_by_field_name("name") or node.child_by_field_name("left")
             rhs_n = node.child_by_field_name("value") or node.child_by_field_name("right")
             if lhs_n and rhs_n:
                 lhs = txt(lhs_n).strip()
                 rhs = txt(rhs_n).strip()
-                tinfo = _expr_taint(rhs, tainted)
+                tinfo = _expr_taint_scoped(rhs, view)
                 if tinfo is not None:
                     for tok in re.findall(r"[A-Za-z_$][A-Za-z0-9_$]*", lhs)[:4]:
-                        tainted[tok] = tinfo
+                        scope_stack[-1][tok] = tinfo
                 elif _strip_sanitizer_calls(rhs).strip() == "__SAFE__":
-                    tainted.pop(lhs, None)
+                    scope_stack[-1].pop(lhs, None)
+                view = _scope_view()
         if nt in ("assignment_expression", "call_expression", "jsx_attribute"):
             if not (DOM_XSS_SANITIZER_RE.search(st_txt) and re.search(r"\.(?:textContent|innerText)\s*=", st_txt)):
                 for snk in DOM_XSS_SINKS_RE.finditer(st_txt):
                     rhs_arg = st_txt[snk.end():] if len(st_txt[snk.end():].strip()) > 0 else st_txt[snk.start():]
-                    tinfo = _expr_taint(rhs_arg, tainted)
+                    tinfo = _expr_taint_scoped(rhs_arg, view)
                     if tinfo is not None:
                         key = (ln, snk.group(0)[:40], tinfo[0])
                         if key not in seen:
@@ -506,7 +546,7 @@ def _ts_dom_xss_scan(text, src, max_hits=15):
                                 "source": tinfo[0],
                                 "sink": snk.group(0)[:60],
                                 "flow": " -> ".join(tinfo[1][:6]),
-                                "ast_backend": "tree_sitter",
+                                "ast_backend": "tree_sitter_scoped",
                                 "confidence": "high" if len(tinfo[1]) <= 3 else "medium",
                                 "line": ln,
                                 "file": src,
@@ -520,7 +560,7 @@ def _ts_dom_xss_scan(text, src, max_hits=15):
                     arg_nodes = [c for c in args_n.children if c.type not in ("(", ")", ",")]
                     for p_idx, pname, sink_lbl in func_sinks[fname]:
                         if p_idx < len(arg_nodes):
-                            tinfo = _expr_taint(txt(arg_nodes[p_idx]), tainted)
+                            tinfo = _expr_taint_scoped(txt(arg_nodes[p_idx]), view)
                             if tinfo is not None:
                                 key = (ln, fname + ":" + sink_lbl, tinfo[0])
                                 if key not in seen:
@@ -529,7 +569,7 @@ def _ts_dom_xss_scan(text, src, max_hits=15):
                                         "source": tinfo[0],
                                         "sink": fname + "(" + pname + ") -> " + sink_lbl,
                                         "flow": " -> ".join(tinfo[1][:5] + [fname]),
-                                        "ast_backend": "tree_sitter",
+                                        "ast_backend": "tree_sitter_scoped",
                                         "confidence": "medium",
                                         "line": ln,
                                         "file": src,
@@ -537,6 +577,8 @@ def _ts_dom_xss_scan(text, src, max_hits=15):
                                     })
         for ch in node.children:
             _walk(ch)
+        if pushed_scope:
+            scope_stack.pop()
 
     _walk(root)
     return hits
@@ -1223,7 +1265,12 @@ def osv_check(dirpath):
                 "https://api.osv.dev/v1/querybatch",
                 data=json.dumps({"queries": queries}).encode(),
                 headers={"Content-Type": "application/json"})
-            r = json.load(urllib.request.urlopen(req, timeout=30))
+            if _GUARD is not None:
+                resp_obj = _GUARD.guarded_urlopen(req, timeout=30, method="POST")
+            else:
+                _check_ssrf_url("https://api.osv.dev/v1/querybatch")
+                resp_obj = urllib.request.urlopen(req, timeout=30)
+            r = json.load(resp_obj)
             results = r.get("results", [])
         except Exception as e:
             emit({"type": "warn", "message": "OSV 查询失败（不影响主流程）: %s" % e})

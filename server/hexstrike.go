@@ -1,0 +1,87 @@
+package server
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+var hexstrikeCatalog = map[string][]string{
+	"web_surface":      {"katana", "gau", "arjun", "feroxbuster"},
+	"active_web":       {"dalfox", "nikto", "wpscan"},
+	"network_ad":       {"enum4linux-ng", "ldapsearch", "smbmap", "rpcclient"},
+	"cloud_iac":        {"trivy", "checkov", "prowler"},
+	"binary_forensics": {"radare2", "r2", "binwalk", "checksec", "analyzeHeadless"},
+}
+
+func probeLoopbackHexStrike(ctx context.Context, rawURL string) map[string]any {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return map[string]any{"probed": false, "reachable": false, "error": "invalid probe URL"}
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return map[string]any{"probed": false, "reachable": false, "error": "loopback_only_policy"}
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if err != nil {
+		return map[string]any{"probed": true, "url": u.String(), "reachable": false, "error": err.Error()}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return map[string]any{"probed": true, "url": u.String(), "reachable": false, "error": err.Error()}
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+	return map[string]any{
+		"probed":      true,
+		"url":         u.String(),
+		"reachable":   resp.StatusCode >= 200 && resp.StatusCode < 500,
+		"status_code": resp.StatusCode,
+		"snippet":     string(body),
+	}
+}
+
+func (s *Server) hexstrikeStatus(w http.ResponseWriter, r *http.Request) {
+	groups := make(map[string]map[string]string, len(hexstrikeCatalog))
+	var available, missing []string
+	for grp, names := range hexstrikeCatalog {
+		m := make(map[string]string, len(names))
+		for _, name := range names {
+			if p, err := exec.LookPath(name); err == nil && p != "" {
+				m[name] = p
+				available = append(available, name)
+			} else {
+				m[name] = ""
+				missing = append(missing, name)
+			}
+		}
+		groups[grp] = m
+	}
+
+	out := map[string]any{
+		"status":    "ready",
+		"groups":    groups,
+		"available": available,
+		"missing":   missing,
+		"default_mcp": map[string]any{
+			"url":       "http://127.0.0.1:8888",
+			"transport": "stdio",
+		},
+	}
+
+	if r.URL.Query().Get("probe") == "1" {
+		probeURL := strings.TrimSpace(r.URL.Query().Get("url"))
+		if probeURL == "" {
+			probeURL = "http://127.0.0.1:8888/health"
+		}
+		out["server_probe"] = probeLoopbackHexStrike(r.Context(), probeURL)
+	}
+
+	writeJSON(w, http.StatusOK, out)
+}

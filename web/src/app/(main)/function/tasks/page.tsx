@@ -132,6 +132,7 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   LLMProfile,
+  ProgramProfile,
   Task,
   TaskArchive,
   TaskArchiveState,
@@ -3510,6 +3511,20 @@ function CreateTaskSheet({
     username: "",
     password: "",
   });
+  const [progExpanded, setProgExpanded] = React.useState(false);
+  const [progPlatform, setProgPlatform] = React.useState("");
+  const [progHandle, setProgHandle] = React.useState("");
+  const [progRPS, setProgRPS] = React.useState("");
+  const [progAllowedHosts, setProgAllowedHosts] = React.useState("");
+  const [progDeniedHosts, setProgDeniedHosts] = React.useState("");
+  const [progExcluded, setProgExcluded] = React.useState("");
+  const [progScanners, setProgScanners] = React.useState("");
+  const [progDryRun, setProgDryRun] = React.useState(false);
+  const [progAllowRace, setProgAllowRace] = React.useState(false);
+  const [progMaxConcurrent, setProgMaxConcurrent] = React.useState("");
+  const [progWindowStart, setProgWindowStart] = React.useState("");
+  const [progWindowEnd, setProgWindowEnd] = React.useState("");
+  const [progTimezone, setProgTimezone] = React.useState("");
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3569,6 +3584,27 @@ function CreateTaskSheet({
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
+      const splitLines = (raw: string) => raw.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean);
+      const rpsNum = Number(progRPS);
+      const maxConcNum = Number(progMaxConcurrent);
+      const optProfile: ProgramProfile = {
+        ...(progPlatform.trim() ? { platform: progPlatform.trim() } : {}),
+        ...(progHandle.trim() ? { handle: progHandle.trim() } : {}),
+        ...(splitLines(progExcluded).length ? { excluded: splitLines(progExcluded) } : {}),
+        ...(splitLines(progScanners).length ? { scanners_allowed: splitLines(progScanners) } : {}),
+        ...(splitLines(progAllowedHosts).length ? { allowed_hosts: splitLines(progAllowedHosts) } : {}),
+        ...(splitLines(progDeniedHosts).length ? { denied_hosts: splitLines(progDeniedHosts) } : {}),
+        ...(progDryRun ? { dry_run: true } : {}),
+        ...(progAllowRace ? { allow_race: true } : {}),
+        ...(rpsNum > 0 ? { rps: rpsNum } : {}),
+        ...(maxConcNum > 0 ? { max_concurrent: Math.floor(maxConcNum) } : {}),
+        ...(progWindowStart.trim() && progWindowEnd.trim()
+          ? { window_start: progWindowStart.trim(), window_end: progWindowEnd.trim(), ...(progTimezone.trim() ? { timezone: progTimezone.trim() } : {}) }
+          : progTimezone.trim()
+            ? { timezone: progTimezone.trim() }
+            : {}),
+      };
+      const hasOptProfile = Object.keys(optProfile).length > 0;
       await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
@@ -3587,6 +3623,7 @@ function CreateTaskSheet({
         authConfig: authCfg.enabled
           ? { ...authCfg, login_url: authCfg.login_url.trim(), username: authCfg.username?.trim() }
           : undefined,
+        programProfile: hasOptProfile ? optProfile : undefined,
       });
       toast.success("任务已创建");
       setName("");
@@ -3602,6 +3639,20 @@ function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setAuthCfg({ enabled: false, login_url: "", method: "POST", content_type: "json", username: "", password: "" });
+      setProgExpanded(false);
+      setProgPlatform("");
+      setProgHandle("");
+      setProgRPS("");
+      setProgAllowedHosts("");
+      setProgDeniedHosts("");
+      setProgExcluded("");
+      setProgScanners("");
+      setProgDryRun(false);
+      setProgAllowRace(false);
+      setProgMaxConcurrent("");
+      setProgWindowStart("");
+      setProgWindowEnd("");
+      setProgTimezone("");
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3908,6 +3959,44 @@ function CreateTaskSheet({
                     默认开启：计算并展示测试覆盖度、态势图显示测试进度、自动累积测试范围。关闭后不再计算/展示覆盖度，
                     态势图仅展示资产不显示进度，agent 也不再获得范围类工具。关闭不影响「关联企业资产范围」。
                   </p>
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
+
+            <Collapsible open={progExpanded} onOpenChange={setProgExpanded} className="rounded-md border p-3">
+              <CollapsibleTrigger asChild>
+                <button type="button" className="flex w-full items-center justify-between text-left text-sm font-medium">
+                  <span>Program Profile（众测 / 速率 / 时间窗，可选）</span>
+                  <span className="text-muted-foreground text-xs">{progExpanded ? "收起" : "展开"}</span>
+                </button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="mt-3 space-y-3">
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Input value={progPlatform} onChange={(e) => setProgPlatform(e.target.value)} placeholder="平台 (如 hackerone)" />
+                  <Input value={progHandle} onChange={(e) => setProgHandle(e.target.value)} placeholder="Handle (X-Bug-Bounty)" />
+                </div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <Input type="number" min={0} max={100} step="0.5" value={progRPS} onChange={(e) => setProgRPS(e.target.value)} placeholder="RPS 上限 (0=不限)" />
+                  <Input type="number" min={0} max={32} value={progMaxConcurrent} onChange={(e) => setProgMaxConcurrent(e.target.value)} placeholder="最大并发 (0=不限)" />
+                </div>
+                <Input value={progScanners} onChange={(e) => setProgScanners(e.target.value)} placeholder="允许扫描器逗号分隔 (空=全部，如 httpx,ffuf,nuclei)" />
+                <Textarea rows={2} value={progAllowedHosts} onChange={(e) => setProgAllowedHosts(e.target.value)} placeholder="allowlist host (每行或逗号分隔，支持 *.example.com)" />
+                <Textarea rows={2} value={progDeniedHosts} onChange={(e) => setProgDeniedHosts(e.target.value)} placeholder="denylist host (优先拒绝)" />
+                <Textarea rows={2} value={progExcluded} onChange={(e) => setProgExcluded(e.target.value)} placeholder="excluded 路径或域名" />
+                <div className="grid gap-2 sm:grid-cols-3">
+                  <Input type="time" value={progWindowStart} onChange={(e) => setProgWindowStart(e.target.value)} />
+                  <Input type="time" value={progWindowEnd} onChange={(e) => setProgWindowEnd(e.target.value)} />
+                  <Input value={progTimezone} onChange={(e) => setProgTimezone(e.target.value)} placeholder="时区 (如 Asia/Shanghai)" />
+                </div>
+                <div className="flex flex-wrap gap-4 text-xs">
+                  <label className="flex items-center gap-1.5">
+                    <Checkbox checked={progDryRun} onCheckedChange={(v) => setProgDryRun(!!v)} />
+                    dry-run（禁用写方法）
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <Checkbox checked={progAllowRace} onCheckedChange={(v) => setProgAllowRace(!!v)} />
+                    允许并发竞态测试
+                  </label>
                 </div>
               </CollapsibleContent>
             </Collapsible>

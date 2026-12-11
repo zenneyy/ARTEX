@@ -182,6 +182,9 @@ import type {
   TLSStatusResp,
   UsageStats,
   VulnIntelConfigPatch,
+  VulnIntelDetail,
+  VulnIntelHit,
+  VulnIntelPoC,
   VulnIntelStatus,
   WorkspaceFile,
   WorkspaceListing,
@@ -509,6 +512,7 @@ export const api = {
     coverageEnabled?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
     authConfig?: TaskAuthConfigInput;
+    programProfile?: ProgramProfile;
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -525,6 +529,7 @@ export const api = {
       intercept_rules: input.interceptRules ?? [], // 任务级资产拦截规则
       // 任务级登录凭据（v0.4.8）：密码/TOTP 只进 DB，API 永不回传。
       auth_config: input.authConfig?.enabled ? input.authConfig : undefined,
+      program_profile: input.programProfile ?? undefined,
     }),
   // 批量建任务（S2）：每行一个目标（描述 | 目标），逐条创建；单条失败不影响其他条目。
   createTasksBatch: (payload: {
@@ -533,6 +538,7 @@ export const api = {
     llm_profile_id?: number;
     autopilot?: boolean;
     timeout_seconds?: number;
+    program_profile?: ProgramProfile;
   }) =>
     post<{ items: { index: number; id?: string; error?: string }[]; created: number; total: number }>(
       "/tasks/batch",
@@ -1399,6 +1405,23 @@ export const api = {
       effective: boolean;
       results: { source: string; target: string; ok: boolean; status: number; latency_ms: number; error?: string; hint?: string }[];
     }>(`/vulnintel/probe`, payload ?? {}),
+  vulnintelSearch: (params: { product: string; vendor?: string; version?: string; limit?: number }) => {
+    const q = new URLSearchParams();
+    q.set("product", params.product);
+    if (params.vendor) q.set("vendor", params.vendor);
+    if (params.version) q.set("version", params.version);
+    if (params.limit) q.set("limit", String(params.limit));
+    return get<{ hits: VulnIntelHit[]; count: number }>(`/vulnintel/search?${q.toString()}`);
+  },
+  vulnintelRecent: (params?: { days?: number; limit?: number }) => {
+    const q = new URLSearchParams();
+    if (params?.days) q.set("days", String(params.days));
+    if (params?.limit) q.set("limit", String(params.limit));
+    const s = q.toString();
+    return get<{ hits: VulnIntelHit[]; days: number; count: number }>(`/vulnintel/recent${s ? `?${s}` : ""}`);
+  },
+  vulnintelGetCVE: (cveId: string) =>
+    get<{ detail: VulnIntelDetail; pocs?: VulnIntelPoC[]; templates?: string[] }>(`/vulnintel/cves/${encodeURIComponent(cveId)}`),
   // 宿主工具体检:本机 PATH 里的渗透工具可用性(二进制部署形态的家底)
   toolsInventory: () =>
     get<{

@@ -146,6 +146,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"oast_token", "oast_poll", "kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"search_vulns", "get_vuln", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
+				"hexstrike_status", "hexstrike_web_surface", "hexstrike_active_web", "hexstrike_network_ad_audit", "hexstrike_cloud_iac_trivy",
 			},
 		},
 		RoleStaticResearch: {
@@ -175,6 +176,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "view_image",
 				"repo_map", "taint_spec", "sast_scan", "code_trace", "patch_variants",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
+				"hexstrike_status", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics",
 			},
 		},
 		RoleFuzzer: {
@@ -215,6 +217,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
 				"kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"save_evidence", "list_artifacts", "evidence_check", "read_output", "save_script", "run_script",
+				"hexstrike_status", "hexstrike_binary_forensics",
 			},
 		},
 		RoleDebuggerTriage: {
@@ -242,6 +245,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
 				"kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"repo_map", "code_trace", "save_evidence", "list_artifacts", "evidence_check", "read_output",
+				"hexstrike_status", "hexstrike_binary_forensics",
 			},
 		},
 		RoleExploitArchitect: {
@@ -295,6 +299,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"payload_list", "payload_generate", "payload_scan", "kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request", "validate_finding",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check",
+				"hexstrike_status", "hexstrike_web_surface", "hexstrike_active_web", "hexstrike_network_ad_audit", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics",
 			},
 		},
 		RoleGeneral: {

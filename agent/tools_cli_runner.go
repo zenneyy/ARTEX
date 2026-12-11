@@ -84,6 +84,9 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			if !allowedCLIRunners[toolName] {
 				return toolErrorf("不支持或未授权的工具 %q（仅允许 nuclei / sqlmap / ffuf / dalfox / subfinder / httpx）", in.Tool), nil
 			}
+			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
+				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
+			}
 			safeExtra, argErr := sanitizeCLIExtraArgs(in.ExtraArgs)
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil

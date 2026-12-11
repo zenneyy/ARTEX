@@ -11,13 +11,33 @@ import json
 import argparse
 import time
 
-def _make_channel_state(proj, angr, sym_input, channel: str):
-    """Create an angr entry_state wired to the requested input delivery channel."""
+def _make_channel_state(proj, angr, sym_input, channel: str, func_name: str = ""):
+    """Create an angr entry_state (or call_state for ET_DYN shared libraries / JNI exports)."""
     opts = {
         angr.options.ZERO_FILL_UNCONSTRAINED_MEMORY,
         angr.options.SIMPLIFY_EXPRS,
     }
     ch = (channel or "stdin").strip().lower()
+    if ch == "jni" or func_name:
+        target_addr = None
+        sym = None
+        if func_name:
+            sym = proj.loader.main_object.get_symbol(func_name)
+        if sym is None:
+            for s in getattr(proj.loader.main_object, "symbols", []):
+                sname = getattr(s, "name", "") or ""
+                if sname.startswith("Java_") and getattr(s, "is_export", False):
+                    sym = s
+                    break
+        if sym is not None:
+            target_addr = sym.rebased_addr
+        elif proj.loader.main_object.entry:
+            target_addr = proj.loader.main_object.entry
+        if target_addr is not None:
+            buf_addr = 0x500000
+            st = proj.factory.call_state(target_addr, 0x1, 0x2, buf_addr, len(sym_input) // 8, add_options=opts)
+            st.memory.store(buf_addr, sym_input)
+            return st
     if ch == "argv":
         return proj.factory.entry_state(args=[proj.filename, sym_input], add_options=opts)
     if ch == "file":
@@ -59,6 +79,7 @@ def solve_concolic_path(
     timeout: int,
     out_file: str = None,
     channel: str = "stdin",
+    func_name: str = "",
 ) -> dict:
     """Uses angr to find concrete input bytes reaching find_addr."""
     try:
@@ -87,8 +108,8 @@ def solve_concolic_path(
         # Create symbolic bitvector for input bytes
         sym_input = claripy.BVS("sym_input", input_size * 8)
 
-        # Initialize entry state wired to the configured input channel
-        state = _make_channel_state(proj, angr, sym_input, channel)
+        # Initialize entry/call state wired to the configured input channel
+        state = _make_channel_state(proj, angr, sym_input, channel, func_name=func_name)
 
         simgr = proj.factory.simulation_manager(state)
 
@@ -153,6 +174,7 @@ def solve_driller_frontier(
     timeout: int = 60,
     max_seeds: int = 8,
     channel: str = "stdin",
+    func_name: str = "",
 ) -> dict:
     """Driller-style concolic frontier exploration: traces concrete seeds and inverts uncovered branch siblings."""
     try:
@@ -223,7 +245,7 @@ def solve_driller_frontier(
 
             # 1) Concrete prefix trace to collect observed basic blocks and branch siblings.
             conc_bv = claripy.BVV(raw, len(raw) * 8)
-            conc_state = _make_channel_state(proj, angr, conc_bv, channel)
+            conc_state = _make_channel_state(proj, angr, conc_bv, channel, func_name=func_name)
             conc_simgr = proj.factory.simulation_manager(conc_state)
             trace_deadline = time.time() + max(1.5, per_seed_timeout / 3.0)
             while conc_simgr.active and time.time() < trace_deadline:
@@ -354,7 +376,8 @@ def main():
     parser.add_argument("--out-dir", default="", help="Separate output directory for Driller-synthesized frontier inputs")
     parser.add_argument("--max-seeds", type=int, default=8, help="Maximum corpus seeds to trace in driller_frontier mode")
     parser.add_argument("--input-size", type=int, default=32, help="Symbolic buffer size in bytes")
-    parser.add_argument("--channel", default="stdin", choices=["stdin", "argv", "file", "env"], help="Input delivery channel")
+    parser.add_argument("--channel", default="stdin", choices=["stdin", "argv", "file", "env", "jni"], help="Input delivery channel")
+    parser.add_argument("--func-name", default="", help="Optional exported symbol name (e.g. Java_com_example_foo) for shared library call_state")
     parser.add_argument("--timeout", type=int, default=60, help="Exploration timeout in seconds")
     parser.add_argument("--out-file", help="Path to save concrete payload output")
 
@@ -370,6 +393,7 @@ def main():
             timeout=args.timeout,
             max_seeds=args.max_seeds,
             channel=args.channel,
+            func_name=args.func_name,
         )
         print(json.dumps(res, indent=2))
         return
@@ -389,6 +413,7 @@ def main():
         args.timeout,
         args.out_file,
         channel=args.channel,
+        func_name=args.func_name,
     )
     print(json.dumps(res, indent=2))
 

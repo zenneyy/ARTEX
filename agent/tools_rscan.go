@@ -365,6 +365,9 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				return jsonResult(map[string]any{"error": "target cannot be empty"})
 			}
 
+			if err := t.checkProgramScannerAllowed("rscan"); err != nil {
+				return jsonResult(map[string]any{"error": err.Error(), "scope_check": "denied"})
+			}
 			// 1. Strict RoE Scope Check via BountyScopeGovernor
 			if allowed, reason := t.checkTaskScope(in.Target); !allowed {
 				return jsonResult(map[string]any{
@@ -572,8 +575,6 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 					Yields: []Capability{
 						{Type: "XSS_EXECUTION", Key: f.Param, Value: f.Payload},
 						{Type: "REFLECTED_CONTEXT", Key: string(f.Context), Value: f.KeptChars},
-					},
-					Requires: []Requirement{
 						{Type: "HTTP_ENDPOINT", Key: f.URL},
 					},
 					Context: map[string]any{

@@ -133,3 +133,51 @@ func TestProgramRPSWaitRespectsContext(t *testing.T) {
 		t.Fatal("second token should wait and hit context deadline")
 	}
 }
+
+func TestPhase4_ExportProgramProfileEnvAndScannerGate(t *testing.T) {
+	prof := &db.ProgramProfile{
+		Platform:        "hackerone",
+		Handle:          "acme-h1",
+		Scope:           []string{"https://app.acme.test"},
+		Excluded:        []string{"/logout", "*.dev.acme.test"},
+		ScannersAllowed: []string{"httpx", "ffuf"},
+		AllowRace:       true,
+		DryRun:          true,
+		RPS:             5.0,
+		AllowedHosts:    []string{"*.acme.test"},
+		DeniedHosts:     []string{"admin.acme.test"},
+		WindowStart:     "09:00",
+		WindowEnd:       "18:00",
+		Timezone:        "Asia/Shanghai",
+		MaxConcurrent:   4,
+	}
+	envJoined := strings.Join(ExportProgramProfileEnv(prof, false), "\n")
+	for _, want := range []string{
+		"ARTEX_PROGRAM_PLATFORM=hackerone",
+		"ARTEX_PROGRAM_HANDLE=acme-h1",
+		"ARTEX_PROGRAM_EXCLUDED=/logout,*.dev.acme.test",
+		"ARTEX_PROGRAM_SCANNERS_ALLOWED=httpx,ffuf",
+		"ARTEX_PROGRAM_ALLOW_RACE=1",
+		"ARTEX_PROGRAM_DRY_RUN=1",
+		"ARTEX_PROGRAM_MAX_RPS=5",
+		"ARTEX_PROGRAM_MAX_CONCURRENT=4",
+		"ARTEX_PROGRAM_WINDOW_START=09:00",
+		"ARTEX_PROGRAM_TIMEZONE=Asia/Shanghai",
+	} {
+		if !strings.Contains(envJoined, want) {
+			t.Fatalf("missing %q in ExportProgramProfileEnv:\n%s", want, envJoined)
+		}
+	}
+
+	ts := NewToolSet(nil, "phase4")
+	ts.SetProgramProfile(prof)
+	if err := ts.checkProgramScannerAllowed("httpx"); err != nil {
+		t.Fatalf("expected httpx to be allowed: %v", err)
+	}
+	if err := ts.checkProgramScannerAllowed("sqlmap"); err == nil {
+		t.Fatal("expected sqlmap to be blocked by scanners_allowed")
+	}
+	if err := ts.checkProgramScannerAllowed("burp"); err == nil {
+		t.Fatal("expected burp to be blocked by scanners_allowed")
+	}
+}

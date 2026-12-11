@@ -332,6 +332,10 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 					"type":        "string",
 					"description": "Optional verification URL polled before and after the race burst to confirm state delta.",
 				},
+				"proxy": map[string]any{
+					"type":        "string",
+					"description": "Optional upstream HTTP proxy (e.g. http://127.0.0.1:8080) to tunnel race probes.",
+				},
 				"insecure": map[string]any{
 					"type":        "boolean",
 					"description": "Allow self-signed TLS certificates during race execution.",
@@ -353,6 +357,7 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				ExpectedSuccess int            `json:"expected_success"`
 				OutJSON         string         `json:"out_json"`
 				VerifyURL       string         `json:"verify_url"`
+				Proxy           string         `json:"proxy"`
 				Insecure        bool           `json:"insecure"`
 				AssetID         int64          `json:"asset_id"`
 			}
@@ -402,6 +407,13 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			}
 			if strings.TrimSpace(in.VerifyURL) != "" {
 				args = append(args, "--verify-url", strings.TrimSpace(in.VerifyURL))
+			}
+			proxy := strings.TrimSpace(in.Proxy)
+			if proxy == "" {
+				proxy = resolveSessionProxyURL(nil)
+			}
+			if proxy != "" {
+				args = append(args, "--proxy", proxy)
 			}
 			if in.Insecure {
 				args = append(args, "--insecure")

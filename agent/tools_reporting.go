@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/report"
@@ -41,26 +40,13 @@ func (t *ToolSet) pythonExecEnv() []string {
 		extraEnv = append(extraEnv, "ARTEX_STRICT_DNS=1")
 	}
 	if t != nil {
-		allowed := t.programAllowedHosts
-		if len(allowed) == 0 && t.programProfile != nil {
-			allowed = t.programProfile.AllowedHosts
+		if len(t.programAllowedHosts) > 0 && (t.programProfile == nil || len(t.programProfile.AllowedHosts) == 0) {
+			extraEnv = append(extraEnv, "ARTEX_PROGRAM_ALLOWED_HOSTS="+strings.Join(t.programAllowedHosts, ","))
 		}
-		if len(allowed) > 0 {
-			extraEnv = append(extraEnv, "ARTEX_PROGRAM_ALLOWED_HOSTS="+strings.Join(allowed, ","))
+		if len(t.programDeniedHosts) > 0 && (t.programProfile == nil || len(t.programProfile.DeniedHosts) == 0) {
+			extraEnv = append(extraEnv, "ARTEX_PROGRAM_DENIED_HOSTS="+strings.Join(t.programDeniedHosts, ","))
 		}
-		denied := t.programDeniedHosts
-		if len(denied) == 0 && t.programProfile != nil {
-			denied = t.programProfile.DeniedHosts
-		}
-		if len(denied) > 0 {
-			extraEnv = append(extraEnv, "ARTEX_PROGRAM_DENIED_HOSTS="+strings.Join(denied, ","))
-		}
-		if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
-			extraEnv = append(extraEnv, "ARTEX_PROGRAM_DRY_RUN=1")
-		}
-		if t.programProfile != nil && t.programProfile.RPS > 0 {
-			extraEnv = append(extraEnv, "ARTEX_PROGRAM_MAX_RPS="+strconv.FormatFloat(t.programProfile.RPS, 'f', -1, 64))
-		}
+		extraEnv = append(extraEnv, ExportProgramProfileEnv(t.programProfile, t.dryRun)...)
 	}
 	return extraEnv
 }

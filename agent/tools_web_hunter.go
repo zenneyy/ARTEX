@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -856,6 +857,9 @@ func (t *ToolSet) webBurpActiveScan() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if err := t.checkProgramScannerAllowed("burp"); err != nil {
+				return jsonResult(map[string]any{"error": err.Error()})
+			}
 			allTargets := make([]string, 0, 1+len(in.URLs)+len(in.ScopeInclude))
 			allTargets = append(allTargets, in.TargetURL)
 			allTargets = append(allTargets, in.URLs...)
@@ -1271,6 +1275,26 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 					"type":        "boolean",
 					"description": "Run Playwright in headless mode (defaults to true).",
 				},
+				"proxy": map[string]any{
+					"type":        "string",
+					"description": "Optional HTTP/SOCKS proxy URL.",
+				},
+				"login_url": map[string]any{
+					"type":        "string",
+					"description": "Optional login page URL for authenticated crawling.",
+				},
+				"username": map[string]any{
+					"type":        "string",
+					"description": "Optional login username.",
+				},
+				"password": map[string]any{
+					"type":        "string",
+					"description": "Optional login password.",
+				},
+				"totp_secret": map[string]any{
+					"type":        "string",
+					"description": "Optional Base32 TOTP secret.",
+				},
 				"out_json": map[string]any{
 					"type":        "string",
 					"description": "Output path for state_graph.json (defaults to .artex_build/state_graph.json).",
@@ -1284,13 +1308,18 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				URL       string `json:"url"`
-				Cookies   string `json:"cookies"`
-				MaxStates int    `json:"max_states"`
-				MaxDepth  int    `json:"max_depth"`
-				Headless  *bool  `json:"headless"`
-				OutJSON   string `json:"out_json"`
-				AssetID   int64  `json:"asset_id"`
+				URL        string `json:"url"`
+				Cookies    string `json:"cookies"`
+				MaxStates  int    `json:"max_states"`
+				MaxDepth   int    `json:"max_depth"`
+				Headless   *bool  `json:"headless"`
+				Proxy      string `json:"proxy"`
+				LoginURL   string `json:"login_url"`
+				Username   string `json:"username"`
+				Password   string `json:"password"`
+				TOTPSecret string `json:"totp_secret"`
+				OutJSON    string `json:"out_json"`
+				AssetID    int64  `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -1320,7 +1349,6 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 			}
 
 			scriptPath := resolveSkillScript("skills", "web-hunter", "scripts", "state_graph_crawler.py")
-			pythonBin := resolvePythonBin()
 
 			args := []string{
 				scriptPath,
@@ -1342,14 +1370,30 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 			}
 			if headless {
 				args = append(args, "--headless")
+			} else {
+				args = append(args, "--no-headless")
+			}
+			proxy := strings.TrimSpace(in.Proxy)
+			if proxy == "" {
+				proxy = resolveSessionProxyURL(nil)
+			}
+			if proxy != "" {
+				args = append(args, "--proxy", proxy)
+			}
+			if strings.TrimSpace(in.LoginURL) != "" {
+				args = append(args, "--login-url", strings.TrimSpace(in.LoginURL))
+			}
+			if in.Username != "" {
+				args = append(args, "--username", in.Username)
+			}
+			if in.Password != "" {
+				args = append(args, "--password", in.Password)
+			}
+			if strings.TrimSpace(in.TOTPSecret) != "" {
+				args = append(args, "--totp-secret", strings.TrimSpace(in.TOTPSecret))
 			}
 
-			out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
-				Program:    pythonBin,
-				Args:       args,
-				WorkingDir: filepath.Dir(in.OutJSON),
-				Env:        t.pythonExecEnv(),
-			})
+			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("state graph crawler execution failed: %v", err),
@@ -1485,17 +1529,30 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
+			if in.Param == "" {
+				in.Param = "url"
+			}
+			in.Method = strings.ToUpper(strings.TrimSpace(in.Method))
+			if in.Method == "" {
+				in.Method = "GET"
+			}
+			if rel, pErr := t.preflightProgramHTTP(ctx, in.Method, in.URL); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			} else {
 				rel()
 			}
-
-			if in.Param == "" {
-				in.Param = "url"
-			}
-			if in.Method == "" {
-				in.Method = "GET"
+			var oastToken string
+			if in.OOBDomain == "" && oastMgr != nil {
+				if mintRes, mErr := oastMgr.Mint(t.taskID, "web_pivot_cloud_ssrf", 0); mErr == nil {
+					if mintRes.CallbackHost != "" {
+						in.OOBDomain = mintRes.CallbackHost
+					} else if mintRes.CallbackURL != "" {
+						if u, uErr := url.Parse(mintRes.CallbackURL); uErr == nil && u.Host != "" {
+							in.OOBDomain = u.Host
+						}
+					}
+					oastToken = mintRes.Token
+				}
 			}
 			if in.OutJSON == "" {
 				in.OutJSON = t.defaultWorkPath(".artex_build", "cloud_ssrf_report.json")
@@ -1570,9 +1627,9 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 					if keyID, ok := proof["aws_access_key_id"].(string); ok && keyID != "" {
 						pClass = ClassInfoLeak
 						caps = append(caps, Capability{
-							Type:  "AWS_ACCESS_KEY_ID",
-							Key:   keyID,
-							Value: fmt.Sprintf("%v", proof["aws_secret_access_key"]),
+							Type:  "SECRET",
+							Key:   "AWS_ACCESS_KEY_ID",
+							Value: fmt.Sprintf("%s:%v", keyID, proof["aws_secret_access_key"]),
 						})
 						if rt != nil {
 							rt.RecordAuthArtifact(CRSAuthArtifact{
@@ -1604,8 +1661,8 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 					} else if token, ok := proof["gcp_oauth_token"].(string); ok && token != "" {
 						pClass = ClassInfoLeak
 						caps = append(caps, Capability{
-							Type:  "GCP_OAUTH_TOKEN",
-							Key:   "Bearer",
+							Type:  "SECRET",
+							Key:   "GCP_OAUTH_TOKEN",
 							Value: token,
 						})
 						if rt != nil {
@@ -1620,8 +1677,8 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 					} else if token, ok := proof["azure_bearer_token"].(string); ok && token != "" {
 						pClass = ClassInfoLeak
 						caps = append(caps, Capability{
-							Type:  "AZURE_JWT_TOKEN",
-							Key:   "Bearer",
+							Type:  "SECRET",
+							Key:   "AZURE_ACCESS_TOKEN",
 							Value: token,
 						})
 						if rt != nil {
@@ -1630,6 +1687,19 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 								PrincipalTier: "cloud_azure",
 								Header:        "Authorization",
 								Value:         "Bearer " + token,
+								OriginURL:     probeURL,
+							})
+						}
+					}
+					if saTok, ok := proof["k8s_sa_token"].(string); ok && saTok != "" {
+						pClass = ClassInfoLeak
+						caps = append(caps, Capability{Type: "SECRET", Key: "K8S_SA_TOKEN", Value: saTok})
+						if rt != nil {
+							rt.RecordAuthArtifact(CRSAuthArtifact{
+								Kind:          "bearer",
+								PrincipalTier: "cloud_k8s",
+								Header:        "Authorization",
+								Value:         "Bearer " + saTok,
 								OriginURL:     probeURL,
 							})
 						}
@@ -1653,12 +1723,47 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				}
 			}
 
+			var oobHits []any
+			if oastToken != "" && oastMgr != nil {
+				if hits, hErr := oastMgr.Poll(t.taskID, oastToken, 0, 20); hErr == nil && len(hits) > 0 {
+					for _, h := range hits {
+						oobHits = append(oobHits, map[string]any{
+							"proto":    h.Proto,
+							"peer":     h.Peer,
+							"path":     h.Path,
+							"received": h.Received.UTC().Format(time.RFC3339),
+						})
+					}
+					if pg != nil {
+						prim := t.persistPrimitive(in.AssetID, Primitive{
+							Class:      ClassSSRFPivot,
+							Name:       fmt.Sprintf("Confirmed OOB SSRF on %s [%s]", in.URL, in.Param),
+							Confidence: "confirmed",
+							SourceNode: t.ownerNode,
+							AssetID:    in.AssetID,
+							Yields:     []Capability{{Type: "INTERNAL_ACCESS", Key: "OOB_SSRF", Value: in.OOBDomain}},
+							Context: map[string]any{
+								"url":         in.URL,
+								"param":       in.Param,
+								"method":      in.Method,
+								"oast_token":  oastToken,
+								"oob_hits":    oobHits,
+								"source_tool": "web_pivot_cloud_ssrf",
+							},
+						}, true)
+						registeredPrimitives = append(registeredPrimitives, prim)
+					}
+				}
+			}
+
 			return jsonResult(map[string]any{
 				"status":                     "success",
 				"target":                     reportData.Target,
 				"total_exploitable_findings": reportData.TotalExploitableFindings,
 				"findings":                   reportData.Findings,
 				"blind_oob_canary":           reportData.BlindOOBCanary,
+				"oast_token":                 oastToken,
+				"oob_hits":                   oobHits,
 				"output_path":                in.OutJSON,
 				"registered_primitives":      len(registeredPrimitives),
 			})

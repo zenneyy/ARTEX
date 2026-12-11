@@ -15,6 +15,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -1144,9 +1145,31 @@ func (m *APIFuzzManager) evaluateOracles(
 		}
 	}
 
-	// Oracle 6: Time-Based Blind Injection Spike
+	// Oracle 6: Time-Based Blind Injection Spike with confirmation re-probe to reject transient network jitter
 	if strings.Contains(hintLow, "sleep") && latencyMs >= 4000 {
-		m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "timing_blind", "high", fmt.Sprintf("delay_%dms", latencyMs), bodyText)
+		confirmedDelay := true
+		if client != nil {
+			tConfirm0 := time.Now()
+			cBodyBytes, cCT := serializeAPIFuzzBodyWithSpec(probe.Body, headerCI(probe.Headers, "Content-Type"), method, probe.RawBodyTemplate, probe.ProtoFields)
+			if cReq, cErr := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(cBodyBytes)); cErr == nil {
+				for hk, hv := range probe.Headers {
+					cReq.Header.Set(hk, hv)
+				}
+				if len(cBodyBytes) > 0 && cCT != "" && cReq.Header.Get("Content-Type") == "" {
+					cReq.Header.Set("Content-Type", cCT)
+				}
+				if cResp, cDoErr := client.Do(cReq); cDoErr == nil {
+					_, _, _ = readBoundedHTTPBody(cResp, 4096, 200*time.Millisecond)
+					_ = cResp.Body.Close()
+					confirmedDelay = time.Since(tConfirm0).Milliseconds() >= 3500
+				} else {
+					confirmedDelay = false
+				}
+			}
+		}
+		if confirmedDelay {
+			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "timing_blind", "high", fmt.Sprintf("delay_%dms", latencyMs), bodyText)
+		}
 	}
 
 	// Oracle 7: Sensitive Secret / Credential Exposure
@@ -1237,8 +1260,9 @@ func (m *APIFuzzManager) evaluateOracles(
 	}
 
 	// Oracle 17: Race / Idempotency Conflict on state-changing routes (when AllowRace permits)
+	// Pass authFn=nil here because executeProbe already holds a task-scoped ProgramProfile concurrency slot.
 	if sess.allowRace && !sess.dryRun && strings.Contains(hintLow, "race") && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) && 200 <= status && status < 300 && client != nil {
-		if checkParallelRaceDup(ctx, client, sess.authFn, method, fullURL, probe.Headers, probe.Body, probe.RawBodyTemplate, probe.ProtoFields) {
+		if checkParallelRaceDup(ctx, client, nil, method, fullURL, probe.Headers, probe.Body, probe.RawBodyTemplate, probe.ProtoFields) {
 			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "race_idempotency_conflict", "high", "parallel_duplicate_2xx", bodyText)
 		}
 	}
@@ -1721,8 +1745,7 @@ func encodeProtobufVarint(v uint64) []byte {
 	return out
 }
 
-func serializeProtobufWireFrame(bodyVal any, fields []apiProtoFieldSpec) []byte {
-	mObj, _ := bodyVal.(map[string]any)
+func encodeProtobufStruct(mObj map[string]any, fields []apiProtoFieldSpec) []byte {
 	specByName := make(map[string]apiProtoFieldSpec, len(fields))
 	for _, f := range fields {
 		specByName[strings.ToLower(f.Name)] = f
@@ -1734,40 +1757,96 @@ func serializeProtobufWireFrame(bodyVal any, fields []apiProtoFieldSpec) []byte 
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	asInt64 := func(v any) int64 {
+		switch tv := v.(type) {
+		case float64:
+			return int64(tv)
+		case int64:
+			return tv
+		case int:
+			return int64(tv)
+		case bool:
+			if tv {
+				return 1
+			}
+			return 0
+		case string:
+			if parsed, err := strconv.ParseInt(tv, 10, 64); err == nil {
+				return parsed
+			}
+		}
+		return 1
+	}
+	asFloat64 := func(v any) float64 {
+		switch tv := v.(type) {
+		case float64:
+			return tv
+		case int:
+			return float64(tv)
+		case string:
+			if parsed, err := strconv.ParseFloat(tv, 64); err == nil {
+				return parsed
+			}
+		}
+		return 1.0
+	}
 	for _, k := range keys {
 		val := mObj[k]
+		fnum := uint64(nextNum)
+		wireType := ""
 		if spec, ok := specByName[strings.ToLower(k)]; ok && spec.FieldNum > 0 {
-			fnum := uint64(spec.FieldNum)
-			switch spec.WireType {
-			case "varint":
-				var num uint64 = 1
-				switch tv := val.(type) {
-				case float64:
-					num = uint64(int64(tv))
-				case int:
-					num = uint64(int64(tv))
-				case bool:
-					if !tv {
-						num = 0
-					}
-				}
-				payloadBuf.Write(encodeProtobufVarint((fnum << 3) | 0))
-				payloadBuf.Write(encodeProtobufVarint(num))
-			default:
-				s := fmt.Sprintf("%v", val)
-				payloadBuf.Write(encodeProtobufVarint((fnum << 3) | 2))
-				payloadBuf.Write(encodeProtobufVarint(uint64(len(s))))
-				payloadBuf.WriteString(s)
-			}
+			fnum = uint64(spec.FieldNum)
+			wireType = strings.ToLower(strings.TrimSpace(spec.WireType))
+		} else {
+			nextNum++
+		}
+		if nested, isMap := val.(map[string]any); isMap && (wireType == "" || wireType == "message" || wireType == "bytes") {
+			sub := encodeProtobufStruct(nested, fields)
+			payloadBuf.Write(encodeProtobufVarint((fnum << 3) | 2))
+			payloadBuf.Write(encodeProtobufVarint(uint64(len(sub))))
+			payloadBuf.Write(sub)
 			continue
 		}
-		s := fmt.Sprintf("%v", val)
-		payloadBuf.Write(encodeProtobufVarint((uint64(nextNum) << 3) | 2))
-		payloadBuf.Write(encodeProtobufVarint(uint64(len(s))))
-		payloadBuf.WriteString(s)
-		nextNum++
+		switch wireType {
+		case "varint", "int32", "int64", "uint32", "uint64", "bool":
+			payloadBuf.Write(encodeProtobufVarint((fnum << 3) | 0))
+			payloadBuf.Write(encodeProtobufVarint(uint64(asInt64(val))))
+		case "sint32", "sint64":
+			n := asInt64(val)
+			zz := uint64((n << 1) ^ (n >> 63))
+			payloadBuf.Write(encodeProtobufVarint((fnum << 3) | 0))
+			payloadBuf.Write(encodeProtobufVarint(zz))
+		case "fixed64", "sfixed64", "double":
+			payloadBuf.Write(encodeProtobufVarint((fnum << 3) | 1))
+			var b [8]byte
+			if wireType == "double" {
+				binary.LittleEndian.PutUint64(b[:], math.Float64bits(asFloat64(val)))
+			} else {
+				binary.LittleEndian.PutUint64(b[:], uint64(asInt64(val)))
+			}
+			payloadBuf.Write(b[:])
+		case "fixed32", "sfixed32", "float":
+			payloadBuf.Write(encodeProtobufVarint((fnum << 3) | 5))
+			var b [4]byte
+			if wireType == "float" {
+				binary.LittleEndian.PutUint32(b[:], math.Float32bits(float32(asFloat64(val))))
+			} else {
+				binary.LittleEndian.PutUint32(b[:], uint32(asInt64(val)))
+			}
+			payloadBuf.Write(b[:])
+		default:
+			s := fmt.Sprintf("%v", val)
+			payloadBuf.Write(encodeProtobufVarint((fnum << 3) | 2))
+			payloadBuf.Write(encodeProtobufVarint(uint64(len(s))))
+			payloadBuf.WriteString(s)
+		}
 	}
-	rawMsg := payloadBuf.Bytes()
+	return payloadBuf.Bytes()
+}
+
+func serializeProtobufWireFrame(bodyVal any, fields []apiProtoFieldSpec) []byte {
+	mObj, _ := bodyVal.(map[string]any)
+	rawMsg := encodeProtobufStruct(mObj, fields)
 	var frame bytes.Buffer
 	frame.WriteByte(0x00) // uncompressed flag
 	l := uint32(len(rawMsg))
@@ -2063,7 +2142,11 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 	hs.WriteString(fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n", reqPath, u.Host, wsKey))
 	hasOrigin := false
 	for hk, hv := range probe.Headers {
-		if strings.EqualFold(hk, "Origin") {
+		kl := strings.ToLower(strings.TrimSpace(hk))
+		if kl == "host" || kl == "upgrade" || kl == "connection" || kl == "sec-websocket-version" || kl == "sec-websocket-key" {
+			continue
+		}
+		if kl == "origin" {
 			hasOrigin = true
 		}
 		hs.WriteString(fmt.Sprintf("%s: %s\r\n", hk, hv))
@@ -2109,26 +2192,44 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 			payloadStr = string(b)
 		}
 		payloadBytes := []byte(payloadStr)
-		var maskKey [4]byte
-		_, _ = rand.Read(maskKey[:])
-		var frame bytes.Buffer
-		frame.WriteByte(0x81) // FIN + text frame
-		plen := len(payloadBytes)
-		switch {
-		case plen <= 125:
-			frame.WriteByte(0x80 | byte(plen))
-		case plen <= 65535:
-			frame.WriteByte(0x80 | 126)
-			_ = binary.Write(&frame, binary.BigEndian, uint16(plen))
-		default:
-			frame.WriteByte(0x80 | 127)
-			_ = binary.Write(&frame, binary.BigEndian, uint64(plen))
+		opcode := byte(0x81) // FIN + text frame
+		hintL := strings.ToLower(probe.OracleHint)
+		if strings.Contains(hintL, "binary") {
+			opcode = 0x82
+		} else if strings.Contains(hintL, "ping") {
+			opcode = 0x89
+		} else if strings.Contains(hintL, "fragment") {
+			opcode = 0x01 // non-FIN text start
 		}
-		frame.Write(maskKey[:])
-		for i, ch := range payloadBytes {
-			frame.WriteByte(ch ^ maskKey[i%4])
+		writeWSFrame := func(op byte, data []byte) {
+			var maskKey [4]byte
+			_, _ = rand.Read(maskKey[:])
+			var frame bytes.Buffer
+			frame.WriteByte(op)
+			plen := len(data)
+			switch {
+			case plen <= 125:
+				frame.WriteByte(0x80 | byte(plen))
+			case plen <= 65535:
+				frame.WriteByte(0x80 | 126)
+				_ = binary.Write(&frame, binary.BigEndian, uint16(plen))
+			default:
+				frame.WriteByte(0x80 | 127)
+				_ = binary.Write(&frame, binary.BigEndian, uint64(plen))
+			}
+			frame.Write(maskKey[:])
+			for i, ch := range data {
+				frame.WriteByte(ch ^ maskKey[i%4])
+			}
+			_, _ = conn.Write(frame.Bytes())
 		}
-		_, _ = conn.Write(frame.Bytes())
+		if opcode == 0x01 && len(payloadBytes) > 1 {
+			mid := len(payloadBytes) / 2
+			writeWSFrame(0x01, payloadBytes[:mid])
+			writeWSFrame(0x80, payloadBytes[mid:]) // FIN continuation frame
+		} else {
+			writeWSFrame(opcode, payloadBytes)
+		}
 
 		hdrBuf := make([]byte, 2)
 		if _, err := io.ReadFull(br, hdrBuf); err == nil {

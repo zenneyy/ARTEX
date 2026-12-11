@@ -120,7 +120,7 @@ func (t *ToolSet) resolveChains() actool.CoreTool {
 			"properties": map[string]any{
 				"target_class": map[string]any{
 					"type":        "string",
-					"enum":        []any{"CODE_EXECUTION", "AUTH_BYPASS", "ARBITRARY_WRITE", "ARBITRARY_READ", "PRIV_ESCALATION", "LATERAL_MOVEMENT", "CREDENTIAL_REUSE"},
+					"enum":        []any{"CODE_EXECUTION", "AUTH_BYPASS", "ARBITRARY_WRITE", "ARBITRARY_READ", "PRIV_ESCALATION", "LATERAL_MOVEMENT", "CREDENTIAL_REUSE", "XSS", "SSRF_PIVOT", "MEMORY_CORRUPTION", "INFO_LEAK"},
 					"default":     "CODE_EXECUTION",
 					"description": "Target objective class for the exploit chain.",
 				},

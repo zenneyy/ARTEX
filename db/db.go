@@ -420,6 +420,7 @@ var builtinSkillVisibility = map[string][]string{
 	"web-attack-methods":          {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
 	"cloud-attack-methods":        {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
 	"cairn-ooda-hunting":          {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"hexstrike-bridge":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"},
 	// Static research, CPG taint, source auditing & remediation
 	"source-code-hunting":         {"auto", "pentest", "worker", "worker_static_research", "worker_exploit_architect"},
 	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},

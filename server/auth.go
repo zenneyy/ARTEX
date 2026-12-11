@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math/big"
@@ -26,8 +27,9 @@ import (
 
 const (
 	jwtKeyFilename    = "jwt.key"
-	authPassKey       = "auth.password_hash"
-	authTokenVerKey   = "auth.token_version"
+	authPassKey        = "auth.password_hash"
+	authTokenVerKey    = "auth.token_version"
+	authRevokedJTIsKey = "auth.revoked_jtis"
 	jwtTTL            = 7 * 24 * time.Hour
 	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 	maxDefaultAPIJSON = 4 << 20 // 4 MiB default JSON body ceiling
@@ -468,6 +470,22 @@ func (s *Server) loadTokenVersion() {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
+	if raw, ok, err := s.m.pg.GetSetting(authRevokedJTIsKey); err == nil && ok && strings.TrimSpace(raw) != "" {
+		var saved map[string]time.Time
+		if json.Unmarshal([]byte(raw), &saved) == nil && len(saved) > 0 {
+			now := time.Now()
+			s.authMu.Lock()
+			if s.revokedJTIs == nil {
+				s.revokedJTIs = map[string]time.Time{}
+			}
+			for jti, exp := range saved {
+				if jti != "" && now.Before(exp) {
+					s.revokedJTIs[jti] = exp
+				}
+			}
+			s.authMu.Unlock()
+		}
+	}
 	v, ok, err := s.m.pg.GetSetting(authTokenVerKey)
 	if err == nil && ok {
 		if n, perr := strconv.ParseInt(strings.TrimSpace(v), 10, 64); perr == nil && n > 0 {
@@ -521,7 +539,14 @@ func (s *Server) revokeJWT(claims *authClaims) {
 		delete(s.revokedJTIs, oldestKey)
 	}
 	s.revokedJTIs[claims.ID] = exp
+	var encodedRevoked string
+	if b, merr := json.Marshal(s.revokedJTIs); merr == nil {
+		encodedRevoked = string(b)
+	}
 	s.authMu.Unlock()
+	if encodedRevoked != "" && s.m != nil && s.m.pg != nil {
+		_ = s.m.pg.SetSetting(authRevokedJTIsKey, encodedRevoked)
+	}
 }
 
 func (s *Server) verifySessionJWT(tokenStr string) bool {

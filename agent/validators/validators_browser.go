@@ -31,23 +31,74 @@ var chromeCandidates = []string{
 const artexDOMHookJS = `
 window.__artex_xss_sink = false;
 window.__artex_sink_detail = '';
-const _mark = (d) => { window.__artex_xss_sink = true; window.__artex_sink_detail = d; };
+const _mark = (d) => { window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); };
 for (const fn of ['alert','confirm','prompt']) {
     const orig = window[fn];
     window[fn] = function(...a){ _mark('dialog:'+fn); return orig ? orig.apply(this, a) : undefined; };
 }
 const _origEval = window.eval;
 window.eval = function(s){ _mark('eval'); return _origEval.call(this, s); };
-window.addEventListener('DOMContentLoaded', () => {
-    new MutationObserver((muts) => {
-        for (const m of muts) {
-            for (const n of m.addedNodes || []) {
-                if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror'))) {
-                    _mark('dom_sink:' + n.tagName);
+const _origFunction = window.Function;
+window.Function = function(...a){ _mark('Function'); return _origFunction.apply(this, a); };
+for (const tfn of ['setTimeout', 'setInterval']) {
+    const origT = window[tfn];
+    window[tfn] = function(fn, ...rest){
+        if (typeof fn === 'string') { _mark(tfn + ':string'); }
+        return origT.call(this, fn, ...rest);
+    };
+}
+const _origDocWrite = Document.prototype.write;
+Document.prototype.write = function(...a){
+    const txt = a.join('');
+    if (/<script|\bon[a-z]+\s*=|javascript:/i.test(txt)) { _mark('document.write'); }
+    return _origDocWrite.apply(this, a);
+};
+for (const prop of ['innerHTML', 'outerHTML']) {
+    const desc = Object.getOwnPropertyDescriptor(Element.prototype, prop);
+    if (desc && desc.set) {
+        Object.defineProperty(Element.prototype, prop, {
+            configurable: true,
+            get: desc.get,
+            set(v) {
+                const s = String(v || '');
+                if (/<script|\bon[a-z]+\s*=|javascript:/i.test(s)) { _mark(prop); }
+                return desc.set.call(this, v);
+            }
+        });
+    }
+}
+const _origInsertAdj = Element.prototype.insertAdjacentHTML;
+if (_origInsertAdj) {
+    Element.prototype.insertAdjacentHTML = function(pos, htmlStr) {
+        const s = String(htmlStr || '');
+        if (/<script|\bon[a-z]+\s*=|javascript:/i.test(s)) { _mark('insertAdjacentHTML'); }
+        return _origInsertAdj.call(this, pos, htmlStr);
+    };
+}
+const _observeRoot = (root) => {
+    if (!root) return;
+    try {
+        new MutationObserver((muts) => {
+            for (const m of muts) {
+                for (const n of m.addedNodes || []) {
+                    if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror') || n.hasAttribute?.('onfocus'))) {
+                        _mark('dom_sink:' + n.tagName);
+                    }
                 }
             }
-        }
-    }).observe(document.documentElement || document, {childList: true, subtree: true});
+        }).observe(root, {childList: true, subtree: true});
+    } catch (_) {}
+};
+const _origAttachShadow = Element.prototype.attachShadow;
+if (_origAttachShadow) {
+    Element.prototype.attachShadow = function(init) {
+        const sr = _origAttachShadow.call(this, init);
+        _observeRoot(sr);
+        return sr;
+    };
+}
+window.addEventListener('DOMContentLoaded', () => {
+    _observeRoot(document.documentElement || document);
 });
 `
 
@@ -92,7 +143,7 @@ func ChromeAvailable() bool {
 }
 
 const remoteXSSDialogScript = `
-import os, sys, json
+import os, sys, json, ipaddress, urllib.parse as _up
 try:
     from playwright.sync_api import sync_playwright
 except Exception as e:
@@ -104,7 +155,51 @@ probe_method = os.environ.get("PROBE_METHOD", "GET").strip().upper() or "GET"
 probe_param_in = os.environ.get("PARAM_IN", "").strip().lower()
 probe_param_name = os.environ.get("PARAM_NAME", "").strip()
 probe_payload = os.environ.get("INJECT_PAYLOAD", "")
+base_body_raw = os.environ.get("BASE_BODY", "")
 headers_raw = os.environ.get("PROBE_HEADERS_JSON", "{}").strip()
+allow_internal = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS", "").strip() == "1" or os.environ.get("ARTEX_ALLOW_PRIVATE_LAB", "").strip() == "1"
+def _ssrf_blocked(req_url):
+    if allow_internal:
+        return False
+    try:
+        pu = _up.urlparse(req_url)
+        if pu.scheme in ("data", "about", "blob"):
+            return False
+        if pu.scheme not in ("http", "https"):
+            return True
+        host = (pu.hostname or "").strip().lower()
+        if not host or host in ("localhost", "metadata.google.internal", "metadata"):
+            return True
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return True
+        except ValueError:
+            pass
+    except Exception:
+        return True
+    return False
+def _merge_post_payload(is_json):
+    if is_json:
+        obj = {}
+        if base_body_raw.strip():
+            try:
+                parsed = json.loads(base_body_raw)
+                if isinstance(parsed, dict):
+                    obj = parsed
+            except Exception:
+                obj = {}
+        obj[probe_param_name] = probe_payload
+        return json.dumps(obj)
+    pairs = {}
+    if base_body_raw.strip():
+        try:
+            for k, vs in _up.parse_qs(base_body_raw, keep_blank_values=True).items():
+                pairs[k] = vs[0] if vs else ""
+        except Exception:
+            pairs = {}
+    pairs[probe_param_name] = probe_payload
+    return _up.urlencode(pairs)
 extra_hdrs = {}
 try:
     parsed_hdrs = json.loads(headers_raw)
@@ -128,46 +223,73 @@ try:
             ctx_kw["extra_http_headers"] = extra_hdrs
         ctx = browser.new_context(**ctx_kw)
         pg = ctx.new_page()
-        if probe_method == "POST" and probe_param_name:
-            import urllib.parse as _up
-            _sent_post = {"done": False}
-            def _intercept_post(route):
-                if not _sent_post["done"] and route.request.resource_type == "document":
-                    _sent_post["done"] = True
-                    hdrs = dict(route.request.headers)
-                    for hk, hv in extra_hdrs.items():
-                        hdrs[hk.lower()] = hv
-                    if probe_param_in == "json":
-                        hdrs["content-type"] = "application/json"
-                        pdata = json.dumps({probe_param_name: probe_payload})
-                    else:
-                        hdrs["content-type"] = "application/x-www-form-urlencoded"
-                        pdata = _up.urlencode({probe_param_name: probe_payload})
-                    route.continue_(method="POST", headers=hdrs, post_data=pdata)
-                    return
-                route.continue_()
-            pg.route("**/*", _intercept_post)
+        _sent_post = {"done": False}
+        def _intercept_route(route):
+            if _ssrf_blocked(route.request.url):
+                route.abort()
+                return
+            if probe_method == "POST" and probe_param_name and not _sent_post["done"] and route.request.resource_type == "document":
+                _sent_post["done"] = True
+                hdrs = dict(route.request.headers)
+                for hk, hv in extra_hdrs.items():
+                    hdrs[hk.lower()] = hv
+                if probe_param_in == "json":
+                    hdrs["content-type"] = "application/json"
+                    pdata = _merge_post_payload(True)
+                else:
+                    hdrs["content-type"] = "application/x-www-form-urlencoded"
+                    pdata = _merge_post_payload(False)
+                route.continue_(method="POST", headers=hdrs, post_data=pdata)
+                return
+            route.continue_()
+        ctx.route("**/*", _intercept_route)
         pg.add_init_script("""
             window.__artex_xss_sink = false;
             window.__artex_sink_detail = '';
-            const _mark = (d) => { window.__artex_xss_sink = true; window.__artex_sink_detail = d; };
+            const _mark = (d) => { window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); };
             for (const fn of ['alert','confirm','prompt']) {
                 const orig = window[fn];
                 window[fn] = function(...a){ _mark('dialog:'+fn); return orig ? orig.apply(this, a) : undefined; };
             }
             const _origEval = window.eval;
             window.eval = function(s){ _mark('eval'); return _origEval.call(this, s); };
-            window.addEventListener('DOMContentLoaded', () => {
-                new MutationObserver((muts) => {
-                    for (const m of muts) {
-                        for (const n of m.addedNodes || []) {
-                            if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror'))) {
-                                _mark('dom_sink:' + n.tagName);
+            const _origFunction = window.Function;
+            window.Function = function(...a){ _mark('Function'); return _origFunction.apply(this, a); };
+            for (const tfn of ['setTimeout', 'setInterval']) {
+                const origT = window[tfn];
+                window[tfn] = function(fn, ...rest){
+                    if (typeof fn === 'string') { _mark(tfn + ':string'); }
+                    return origT.call(this, fn, ...rest);
+                };
+            }
+            for (const prop of ['innerHTML', 'outerHTML']) {
+                const desc = Object.getOwnPropertyDescriptor(Element.prototype, prop);
+                if (desc && desc.set) {
+                    Object.defineProperty(Element.prototype, prop, {
+                        configurable: true, get: desc.get,
+                        set(v) { if (/<script|\\bon[a-z]+\\s*=|javascript:/i.test(String(v || ''))) { _mark(prop); } return desc.set.call(this, v); }
+                    });
+                }
+            }
+            const _observeRoot = (root) => {
+                if (!root) return;
+                try {
+                    new MutationObserver((muts) => {
+                        for (const m of muts) {
+                            for (const n of m.addedNodes || []) {
+                                if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror') || n.hasAttribute?.('onfocus'))) {
+                                    _mark('dom_sink:' + n.tagName);
+                                }
                             }
                         }
-                    }
-                }).observe(document.documentElement || document, {childList: true, subtree: true});
-            });
+                    }).observe(root, {childList: true, subtree: true});
+                } catch (_) {}
+            };
+            const _origAttachShadow = Element.prototype.attachShadow;
+            if (_origAttachShadow) {
+                Element.prototype.attachShadow = function(init) { const sr = _origAttachShadow.call(this, init); _observeRoot(sr); return sr; };
+            }
+            window.addEventListener('DOMContentLoaded', () => { _observeRoot(document.documentElement || document); });
         """)
         def on_dialog(d):
             nonlocal executed
@@ -203,6 +325,7 @@ type BrowserExecRequest struct {
 	ParamIn  string
 	Param    string
 	Payload  string
+	BaseBody string
 	Headers  map[string]string
 }
 
@@ -250,7 +373,7 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	}
 	extraHeaders := sanitizedExtraHeaders(req.Headers)
 	if sandbox.ActiveRunner().IsRemote() {
-		return probeBrowserRemote(ctx, probeURL, req.ProxyURL, method, paramIn, req.Param, req.Payload, extraHeaders)
+		return probeBrowserRemote(ctx, probeURL, req.ProxyURL, method, paramIn, req.Param, req.Payload, req.BaseBody, extraHeaders)
 	}
 	chromePath, ok := findChromePath()
 	if !ok {
@@ -314,7 +437,12 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 				for k, v := range extraHeaders {
 					hdrs = append(hdrs, &fetch.HeaderEntry{Name: k, Value: v})
 				}
-				jsonBody, _ := json.Marshal(map[string]string{req.Param: req.Payload})
+				bodyMap := map[string]any{}
+				if strings.TrimSpace(req.BaseBody) != "" {
+					_ = json.Unmarshal([]byte(req.BaseBody), &bodyMap)
+				}
+				bodyMap[req.Param] = req.Payload
+				jsonBody, _ := json.Marshal(bodyMap)
 				_, _ = chromedp.Call(taskCtx, fetch.ContinueRequest, fetch.ContinueRequestParams{
 					RequestID: ev.RequestID,
 					Method:    http.MethodPost,
@@ -397,7 +525,7 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	}
 }
 
-func probeBrowserRemote(ctx context.Context, probeURL, proxyURL, method, paramIn, paramName, injectedPayload string, extraHeaders map[string]string) BrowserExecResult {
+func probeBrowserRemote(ctx context.Context, probeURL, proxyURL, method, paramIn, paramName, injectedPayload, baseBody string, extraHeaders map[string]string) BrowserExecResult {
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	hdrJSON := "{}"
@@ -416,6 +544,7 @@ func probeBrowserRemote(ctx context.Context, probeURL, proxyURL, method, paramIn
 			"PARAM_IN=" + paramIn,
 			"PARAM_NAME=" + paramName,
 			"INJECT_PAYLOAD=" + injectedPayload,
+			"BASE_BODY=" + baseBody,
 			"PROBE_HEADERS_JSON=" + hdrJSON,
 		},
 		Timeout: 20 * time.Second,

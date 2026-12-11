@@ -149,6 +149,9 @@ func workerBashEnv(taskID int64, proxyAddr, proxyCACert string) []string {
 	if statePath := GetTaskPlaywrightProfile(taskID); statePath != "" {
 		extra = append(extra, "ARTEX_AUTH_STORAGE_STATE="+statePath)
 	}
+	if prof := GetTaskProgramProfile(taskID); prof != nil && !prof.IsZero() {
+		extra = append(extra, ExportProgramProfileEnv(prof, prof.DryRun)...)
+	}
 	return sandbox.ScrubEnvironment(extra)
 }
 

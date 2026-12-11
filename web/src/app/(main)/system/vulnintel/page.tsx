@@ -23,14 +23,17 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
-import type { VulnIntelStatus } from "@/lib/types";
+import type { VulnIntelDetail, VulnIntelHit, VulnIntelPoC, VulnIntelStatus } from "@/lib/types";
 
 const SOURCE_LABEL: Record<string, string> = {
   nvd: "NVD(CVE 全量/增量)",
+  nvd_fastlane: "NVD 极速快通道",
   kev: "CISA KEV(在野利用)",
   poc: "GitHub PoC 聚合",
+  exploitdb: "Exploit-DB 漏洞库",
   epss: "FIRST EPSS(利用概率评分)",
   ghsa: "GitHub Advisory(版本区间补充)",
+  nuclei_templates: "Nuclei 模板库",
 };
 
 type ProbeRow = {
@@ -67,34 +70,98 @@ export default function VulnintelPage() {
   const [nvdKey, setNvdKey] = React.useState("");
   const [ghToken, setGhToken] = React.useState("");
   const [proxy, setProxy] = React.useState("");
-  const [pocEnabled, setPocEnabled] = React.useState(false);
-  const [epssEnabled, setEpssEnabled] = React.useState(false);
+  const [pocEnabled, setPocEnabled] = React.useState(true);
+  const [epssEnabled, setEpssEnabled] = React.useState(true);
+  const [fastLaneEnabled, setFastLaneEnabled] = React.useState(true);
+  const [fastLaneMin, setFastLaneMin] = React.useState(30);
+  const [fastLaneDays, setFastLaneDays] = React.useState(7);
   const [backfillDays, setBackfillDays] = React.useState(0);
   const [maxRuntimeMin, setMaxRuntimeMin] = React.useState(30);
+  const [searchProduct, setSearchProduct] = React.useState("");
+  const [searchVendor, setSearchVendor] = React.useState("");
+  const [searchVersion, setSearchVersion] = React.useState("");
+  const [searchLoading, setSearchLoading] = React.useState(false);
+  const [searchHits, setSearchHits] = React.useState<VulnIntelHit[]>([]);
+  const [selectedCVE, setSelectedCVE] = React.useState<{ detail: VulnIntelDetail; pocs?: VulnIntelPoC[]; templates?: string[] } | null>(null);
 
-  const load = React.useCallback(() => {
-    setLoading(true);
+  const load = React.useCallback((quiet = false) => {
+    if (!quiet) setLoading(true);
     api
       .vulnintelStatus()
       .then((s) => {
         setStatus(s);
         setError("");
         const c = s.config;
-        if (c) {
+        if (c && !quiet) {
           setNvdKey("");
           setGhToken("");
           setProxy(c.proxy ?? "");
           setPocEnabled(!!c.poc_enabled);
           setEpssEnabled(!!c.epss_enabled);
+          setFastLaneEnabled(c.fast_lane_enabled !== false);
+          setFastLaneMin(c.fast_lane_interval_minutes ?? 30);
+          setFastLaneDays(c.fast_lane_window_days ?? 7);
           setBackfillDays(c.backfill_days ?? 0);
           setMaxRuntimeMin(c.max_runtime_minutes ?? 30);
         }
       })
       .catch((e) => setError(String(e)))
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (!quiet) setLoading(false);
+      });
   }, []);
 
-  React.useEffect(load, [load]);
+  React.useEffect(() => {
+    load(false);
+  }, [load]);
+
+  React.useEffect(() => {
+    if (!status?.sync_running) return;
+    const t = setInterval(() => load(true), 3000);
+    return () => clearInterval(t);
+  }, [status?.sync_running, load]);
+
+  const runSearch = async () => {
+    if (!searchProduct.trim()) {
+      toast.error("请输入组件名（如 nginx / spring / thinkphp）");
+      return;
+    }
+    setSearchLoading(true);
+    try {
+      const r = await api.vulnintelSearch({
+        product: searchProduct.trim(),
+        vendor: searchVendor.trim() || undefined,
+        version: searchVersion.trim() || undefined,
+        limit: 40,
+      });
+      setSearchHits(r.hits ?? []);
+    } catch (e) {
+      toast.error("检索失败: " + e);
+    } finally {
+      setSearchLoading(false);
+    }
+  };
+
+  const loadRecent = async () => {
+    setSearchLoading(true);
+    try {
+      const r = await api.vulnintelRecent({ days: 14, limit: 30 });
+      setSearchHits(r.hits ?? []);
+    } catch (e) {
+      toast.error("查询近期高危失败: " + e);
+    } finally {
+      setSearchLoading(false);
+    }
+  };
+
+  const openCVE = async (cveId: string) => {
+    try {
+      const res = await api.vulnintelGetCVE(cveId);
+      setSelectedCVE(res);
+    } catch (e) {
+      toast.error("加载 CVE 详情失败: " + e);
+    }
+  };
 
   const saveConfig = async () => {
     setSaving(true);
@@ -106,13 +173,29 @@ export default function VulnintelPage() {
         proxy: proxy.trim(),
         poc_enabled: pocEnabled,
         epss_enabled: epssEnabled,
+        fast_lane_enabled: fastLaneEnabled,
+        fast_lane_interval_minutes: fastLaneMin,
+        fast_lane_window_days: fastLaneDays,
         backfill_days: backfillDays,
         max_runtime_minutes: maxRuntimeMin,
       });
       toast.success("配置已保存，下一轮同步生效");
-      load();
+      load(false);
     } catch (e) {
       toast.error("保存失败: " + e);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const clearSecret = async (which: "nvd" | "github") => {
+    setSaving(true);
+    try {
+      await api.vulnintelSaveConfig(which === "nvd" ? { nvd_api_key: "-" } : { github_token: "-" });
+      toast.success("凭据已清除");
+      load(false);
+    } catch (e) {
+      toast.error("清除失败: " + e);
     } finally {
       setSaving(false);
     }
@@ -146,7 +229,7 @@ export default function VulnintelPage() {
   const probe = async () => {
     setProbing(true);
     try {
-      const res = await api.vulnintelProbe();
+      const res = await api.vulnintelProbe(proxy.trim() ? { proxy: proxy.trim() } : undefined);
       setProbeRows(res.results ?? []);
       const bad = (res.results ?? []).filter((r) => !r.ok).length;
       if (bad === 0) toast.success("所有数据源连通正常");
@@ -211,7 +294,7 @@ export default function VulnintelPage() {
             <RefreshCwIcon className={"mr-1 size-4" + (syncing ? " animate-spin" : "")} />
             立即同步
           </Button>
-          <Button variant="outline" size="sm" onClick={load} disabled={loading}>
+          <Button variant="outline" size="sm" onClick={() => load(false)} disabled={loading}>
             <RefreshCwIcon className={"mr-1 size-4" + (loading ? " animate-spin" : "")} />
             刷新
           </Button>
@@ -222,7 +305,7 @@ export default function VulnintelPage() {
 
       {status && (
         <>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
             <Card>
               <CardHeader className="pb-2">
                 <CardTitle className="flex items-center gap-2 text-sm font-medium text-muted-foreground">
@@ -247,6 +330,14 @@ export default function VulnintelPage() {
               </CardHeader>
               <CardContent>
                 <p className="text-2xl font-semibold tabular-nums">{status.counts.pocs.toLocaleString()}</p>
+              </CardContent>
+            </Card>
+            <Card>
+              <CardHeader className="pb-2">
+                <CardTitle className="text-sm font-medium text-muted-foreground">GHSA 公告</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <p className="text-2xl font-semibold tabular-nums">{(status.counts.ghsa ?? 0).toLocaleString()}</p>
               </CardContent>
             </Card>
             <Card>
@@ -282,9 +373,16 @@ export default function VulnintelPage() {
 
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="grid gap-1.5">
-                  <Label htmlFor="vi-nvd" className="text-xs">
-                    NVD API Key{cfg?.nvd_key_set ? "（已配置）" : "（未配置）"}
-                  </Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="vi-nvd" className="text-xs">
+                      NVD API Key{cfg?.nvd_key_set ? "（已配置）" : "（未配置）"}
+                    </Label>
+                    {cfg?.nvd_key_set && (
+                      <button type="button" className="text-xs text-destructive hover:underline" onClick={() => void clearSecret("nvd")}>
+                        清除 Key
+                      </button>
+                    )}
+                  </div>
                   <Input
                     id="vi-nvd"
                     type="password"
@@ -294,9 +392,16 @@ export default function VulnintelPage() {
                   />
                 </div>
                 <div className="grid gap-1.5">
-                  <Label htmlFor="vi-gh" className="text-xs">
-                    GitHub Token{cfg?.github_token_set ? "（已配置）" : "（未配置）"}
-                  </Label>
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor="vi-gh" className="text-xs">
+                      GitHub Token{cfg?.github_token_set ? "（已配置）" : "（未配置）"}
+                    </Label>
+                    {cfg?.github_token_set && (
+                      <button type="button" className="text-xs text-destructive hover:underline" onClick={() => void clearSecret("github")}>
+                        清除 Token
+                      </button>
+                    )}
+                  </div>
                   <Input
                     id="vi-gh"
                     type="password"
@@ -364,6 +469,41 @@ export default function VulnintelPage() {
                     只更新库内已有 CVE，用于 search_vulns 排序（KEV &gt; EPSS &gt; 版本区间 &gt; CVSS）
                   </span>
                 </div>
+                <div className="flex items-end gap-3">
+                  <div className="flex items-center gap-2">
+                    <Switch checked={fastLaneEnabled} onCheckedChange={setFastLaneEnabled} id="vi-fastlane" />
+                    <Label htmlFor="vi-fastlane" className="text-sm">
+                      启用 NVD 高危快通道
+                    </Label>
+                  </div>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="vi-fl-min" className="text-xs">
+                      快通道间隔（分钟）
+                    </Label>
+                    <Input
+                      id="vi-fl-min"
+                      type="number"
+                      min={5}
+                      value={fastLaneMin}
+                      onChange={(e) => setFastLaneMin(Math.max(5, Number(e.target.value) || 30))}
+                    />
+                  </div>
+                  <div className="grid gap-1.5">
+                    <Label htmlFor="vi-fl-days" className="text-xs">
+                      回看窗口（天）
+                    </Label>
+                    <Input
+                      id="vi-fl-days"
+                      type="number"
+                      min={4}
+                      max={30}
+                      value={fastLaneDays}
+                      onChange={(e) => setFastLaneDays(Math.max(4, Math.min(30, Number(e.target.value) || 7)))}
+                    />
+                  </div>
+                </div>
               </div>
 
               <div className="flex justify-end">
@@ -386,6 +526,7 @@ export default function VulnintelPage() {
                     <tr className="border-b text-left text-muted-foreground">
                       <th className="py-2 pr-4 font-medium">数据源</th>
                       <th className="py-2 pr-4 font-medium">最近同步</th>
+                      <th className="py-2 pr-4 font-medium">游标</th>
                       <th className="py-2 pr-4 font-medium">本轮处理</th>
                       <th className="py-2 pr-4 font-medium">状态</th>
                     </tr>
@@ -393,7 +534,7 @@ export default function VulnintelPage() {
                   <tbody>
                     {status.sources.length === 0 && (
                       <tr>
-                        <td colSpan={4} className="py-3 text-muted-foreground">
+                        <td colSpan={5} className="py-3 text-muted-foreground">
                           尚未开始同步（首次启动约 90 秒后开始；全量回填需数轮）
                         </td>
                       </tr>
@@ -402,6 +543,7 @@ export default function VulnintelPage() {
                       <tr key={s.source} className="border-b align-top last:border-0">
                         <td className="py-2 pr-4">{SOURCE_LABEL[s.source] ?? s.source}</td>
                         <td className="py-2 pr-4 tabular-nums">{fmtTime(s.last_sync_at)}</td>
+                        <td className="py-2 pr-4 text-xs text-muted-foreground">{s.cursor || "—"}</td>
                         <td className="py-2 pr-4 tabular-nums">{s.total_synced.toLocaleString()}</td>
                         <td className="py-2 pr-4">
                           {s.last_error ? (
@@ -498,6 +640,111 @@ export default function VulnintelPage() {
               </CardContent>
             </Card>
           )}
+          <Card>
+            <CardHeader className="pb-2">
+              <CardTitle className="text-sm font-medium">漏洞与 PoC 本地情报检索（只读）</CardTitle>
+              <CardDescription className="text-xs">
+                直接检索已同步本地 CVE / KEV / EPSS / GHSA 情报库与 Nuclei 模板关联（KEV &gt; EPSS &gt; CVSS 排序）。
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  className="w-48"
+                  value={searchProduct}
+                  onChange={(e) => setSearchProduct(e.target.value)}
+                  placeholder="组件名 (如 nginx)"
+                  onKeyDown={(e) => e.key === "Enter" && void runSearch()}
+                />
+                <Input
+                  className="w-36"
+                  value={searchVendor}
+                  onChange={(e) => setSearchVendor(e.target.value)}
+                  placeholder="厂商 (可选)"
+                />
+                <Input
+                  className="w-36"
+                  value={searchVersion}
+                  onChange={(e) => setSearchVersion(e.target.value)}
+                  placeholder="版本 (可选)"
+                />
+                <Button size="sm" onClick={() => void runSearch()} disabled={searchLoading}>
+                  检索组件
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => void loadRecent()} disabled={searchLoading}>
+                  近期高危 (14天)
+                </Button>
+              </div>
+              {searchHits.length > 0 && (
+                <div className="max-h-72 overflow-y-auto rounded border">
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="border-b bg-muted/40 text-left text-muted-foreground">
+                        <th className="p-2 font-medium">CVE ID</th>
+                        <th className="p-2 font-medium">严重度</th>
+                        <th className="p-2 font-medium">CVSS</th>
+                        <th className="p-2 font-medium">EPSS</th>
+                        <th className="p-2 font-medium">KEV</th>
+                        <th className="p-2 font-medium">摘要</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {searchHits.map((h) => (
+                        <tr
+                          key={h.cve_id}
+                          className="cursor-pointer border-b hover:bg-muted/30"
+                          onClick={() => void openCVE(h.cve_id)}
+                        >
+                          <td className="p-2 font-mono font-medium text-primary">{h.cve_id}</td>
+                          <td className="p-2">{h.severity}</td>
+                          <td className="p-2 tabular-nums">{h.cvss_score?.toFixed(1) ?? "—"}</td>
+                          <td className="p-2 tabular-nums">{h.epss !== undefined ? `${(h.epss * 100).toFixed(1)}%` : "—"}</td>
+                          <td className="p-2">{h.kev ? <Badge variant="destructive">KEV</Badge> : "—"}</td>
+                          <td className="max-w-md truncate p-2">{h.title}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {selectedCVE && (
+                <div className="space-y-2 rounded-md border bg-muted/20 p-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-sm font-semibold">
+                      {selectedCVE.detail.cve_id} · {selectedCVE.detail.severity}
+                      {selectedCVE.detail.cvss_score !== undefined ? ` (${selectedCVE.detail.cvss_score})` : ""}
+                    </span>
+                    <Button size="sm" variant="ghost" onClick={() => setSelectedCVE(null)}>
+                      关闭
+                    </Button>
+                  </div>
+                  <p className="text-muted-foreground">{selectedCVE.detail.description || selectedCVE.detail.title}</p>
+                  {selectedCVE.templates && selectedCVE.templates.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      <span className="font-medium">Nuclei 模板:</span>
+                      {selectedCVE.templates.map((tpl) => (
+                        <Badge key={tpl} variant="outline" className="font-mono">
+                          {tpl}
+                        </Badge>
+                      ))}
+                    </div>
+                  )}
+                  {selectedCVE.pocs && selectedCVE.pocs.length > 0 && (
+                    <div className="space-y-1">
+                      <span className="font-medium">关联 PoC ({selectedCVE.pocs.length}):</span>
+                      <ul className="list-inside list-disc space-y-0.5">
+                        {selectedCVE.pocs.slice(0, 8).map((p) => (
+                          <li key={p.url}>
+                            <span className="font-mono">[{p.source}]</span> {p.title} — <span className="text-muted-foreground">{p.url}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </div>
+              )}
+            </CardContent>
+          </Card>
         </>
       )}
     </div>

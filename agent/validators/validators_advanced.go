@@ -2,6 +2,7 @@ package validators
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -12,6 +13,10 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"golang.org/x/net/http2"
+	"golang.org/x/net/http2/hpack"
+	"golang.org/x/net/proxy"
 )
 
 // RunXXE probes classic external ENTITY file read and blind OOB DTD callbacks across XML/query/body inputs.
@@ -394,14 +399,26 @@ func RunHTTPDesyncCRLF(ctx context.Context, client *http.Client, targetURL, para
 		}
 	}
 
-	// Raw-wire HTTP/1.1 CL.TE / TE.CL / obfuscated TE desync differential probes over the caller's scoped dialer.
+	// Raw-wire HTTP/1.1 CL.TE / TE.CL / obfuscated TE + HTTP/2 H2.CL/H2.TE desync differential probes over caller's scoped/proxy dialer.
 	if hitProbe, hitNote := probeHTTP11RequestSmuggling(ctx, client, targetURL, &probes); hitProbe {
 		return finalizeResultFlags(joinProbes("crlf", token, probes, hitNote), wafBlocked, rateLimited)
+	}
+	if hitH2, hitH2Note := probeHTTP2RequestSmuggling(ctx, client, targetURL, &probes); hitH2 {
+		return finalizeResultFlags(joinProbes("crlf", token, probes, hitH2Note), wafBlocked, rateLimited)
 	}
 	return finalizeResultFlags(joinProbes("crlf", token, probes, ""), wafBlocked, rateLimited)
 }
 
-func dialHTTP11DesyncConn(ctx context.Context, client *http.Client, u *url.URL) (net.Conn, error) {
+type ctxDialerWrapper struct {
+	ctx  context.Context
+	dial func(context.Context, string, string) (net.Conn, error)
+}
+
+func (w ctxDialerWrapper) Dial(network, addr string) (net.Conn, error) {
+	return w.dial(w.ctx, network, addr)
+}
+
+func dialDesyncConnWithALPN(ctx context.Context, client *http.Client, u *url.URL, nextProtos []string) (net.Conn, error) {
 	port := u.Port()
 	if port == "" {
 		if strings.EqualFold(u.Scheme, "https") {
@@ -412,16 +429,88 @@ func dialHTTP11DesyncConn(ctx context.Context, client *http.Client, u *url.URL) 
 	}
 	addr := net.JoinHostPort(u.Hostname(), port)
 	var dialFn func(context.Context, string, string) (net.Conn, error)
+	var proxyFn func(*http.Request) (*url.URL, error)
 	if client != nil {
-		if tr, ok := client.Transport.(*http.Transport); ok && tr != nil && tr.DialContext != nil {
-			dialFn = tr.DialContext
+		if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+			if tr.DialContext != nil {
+				dialFn = tr.DialContext
+			}
+			proxyFn = tr.Proxy
 		}
 	}
 	if dialFn == nil {
 		var d net.Dialer
 		dialFn = d.DialContext
 	}
-	rawConn, err := dialFn(ctx, "tcp", addr)
+	var rawConn net.Conn
+	var err error
+	if proxyFn != nil {
+		if proxyURL, pErr := proxyFn(&http.Request{URL: u}); pErr == nil && proxyURL != nil {
+			pScheme := strings.ToLower(proxyURL.Scheme)
+			pPort := proxyURL.Port()
+			if pPort == "" {
+				switch pScheme {
+				case "https":
+					pPort = "443"
+				case "socks5", "socks5h":
+					pPort = "1080"
+				default:
+					pPort = "8080"
+				}
+			}
+			proxyAddr := net.JoinHostPort(proxyURL.Hostname(), pPort)
+			if pScheme == "socks5" || pScheme == "socks5h" {
+				var auth *proxy.Auth
+				if proxyURL.User != nil {
+					pw, _ := proxyURL.User.Password()
+					auth = &proxy.Auth{User: proxyURL.User.Username(), Password: pw}
+				}
+				sDialer, sErr := proxy.SOCKS5("tcp", proxyAddr, auth, ctxDialerWrapper{ctx: ctx, dial: dialFn})
+				if sErr != nil {
+					return nil, sErr
+				}
+				rawConn, err = sDialer.Dial("tcp", addr)
+			} else {
+				pConn, dErr := dialFn(ctx, "tcp", proxyAddr)
+				if dErr != nil {
+					return nil, dErr
+				}
+				if pScheme == "https" {
+					tConn := tls.Client(pConn, &tls.Config{ServerName: proxyURL.Hostname(), InsecureSkipVerify: true})
+					if hErr := tConn.HandshakeContext(ctx); hErr != nil {
+						_ = pConn.Close()
+						return nil, hErr
+					}
+					pConn = tConn
+				}
+				connectReq := "CONNECT " + addr + " HTTP/1.1\r\nHost: " + addr + "\r\n"
+				if proxyURL.User != nil {
+					pw, _ := proxyURL.User.Password()
+					cred := base64.StdEncoding.EncodeToString([]byte(proxyURL.User.Username() + ":" + pw))
+					connectReq += "Proxy-Authorization: Basic " + cred + "\r\n"
+				}
+				connectReq += "\r\n"
+				if _, wErr := io.WriteString(pConn, connectReq); wErr != nil {
+					_ = pConn.Close()
+					return nil, wErr
+				}
+				resp, rErr := http.ReadResponse(bufio.NewReader(pConn), &http.Request{Method: http.MethodConnect})
+				if rErr != nil {
+					_ = pConn.Close()
+					return nil, rErr
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK {
+					_ = pConn.Close()
+					return nil, fmt.Errorf("proxy CONNECT returned HTTP %d", resp.StatusCode)
+				}
+				rawConn = pConn
+			}
+		}
+	}
+	if rawConn == nil && err == nil {
+		rawConn, err = dialFn(ctx, "tcp", addr)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -429,7 +518,7 @@ func dialHTTP11DesyncConn(ctx context.Context, client *http.Client, u *url.URL) 
 		tlsConn := tls.Client(rawConn, &tls.Config{
 			ServerName:         u.Hostname(),
 			InsecureSkipVerify: true,
-			NextProtos:         []string{"http/1.1"},
+			NextProtos:         nextProtos,
 		})
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			_ = rawConn.Close()
@@ -438,6 +527,95 @@ func dialHTTP11DesyncConn(ctx context.Context, client *http.Client, u *url.URL) 
 		return tlsConn, nil
 	}
 	return rawConn, nil
+}
+
+func dialHTTP11DesyncConn(ctx context.Context, client *http.Client, u *url.URL) (net.Conn, error) {
+	return dialDesyncConnWithALPN(ctx, client, u, []string{"http/1.1"})
+}
+
+func probeHTTP2RequestSmuggling(ctx context.Context, client *http.Client, targetURL string, probes *[]ProbeResult) (bool, string) {
+	u, err := url.Parse(targetURL)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" {
+		return false, ""
+	}
+	reqPath := u.RequestURI()
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	conn, err := dialDesyncConnWithALPN(dialCtx, client, u, []string{"h2"})
+	if err != nil {
+		return false, ""
+	}
+	defer conn.Close()
+	if tc, ok := conn.(*tls.Conn); ok && tc.ConnectionState().NegotiatedProtocol != "h2" {
+		return false, ""
+	}
+	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
+	if _, err := io.WriteString(conn, http2.ClientPreface); err != nil {
+		return false, ""
+	}
+	framer := http2.NewFramer(conn, conn)
+	if err := framer.WriteSettings(); err != nil {
+		return false, ""
+	}
+	var hdrBuf bytes.Buffer
+	enc := hpack.NewEncoder(&hdrBuf)
+	_ = enc.WriteField(hpack.HeaderField{Name: ":method", Value: "POST"})
+	_ = enc.WriteField(hpack.HeaderField{Name: ":scheme", Value: "https"})
+	_ = enc.WriteField(hpack.HeaderField{Name: ":authority", Value: u.Host})
+	_ = enc.WriteField(hpack.HeaderField{Name: ":path", Value: reqPath})
+	// H2.TE smuggling probe: forbidden transfer-encoding: chunked inside H2 HEADERS frame
+	_ = enc.WriteField(hpack.HeaderField{Name: "transfer-encoding", Value: "chunked"})
+	_ = enc.WriteField(hpack.HeaderField{Name: "content-length", Value: "0"})
+	if err := framer.WriteHeaders(http2.HeadersFrameParam{
+		StreamID:      1,
+		BlockFragment: hdrBuf.Bytes(),
+		EndHeaders:    true,
+		EndStream:     false,
+	}); err != nil {
+		return false, ""
+	}
+	// Incomplete chunked body vs CL=0: a clean RFC-9113 peer rejects TE=chunked with PROTOCOL_ERROR/400;
+	// a downgrading H2->H1.1 frontend accepts TE and stalls waiting for the terminating chunk.
+	_ = framer.WriteData(1, false, []byte("5\r\nHELLO\r\n"))
+	gotHeaders := false
+	gotReject := false
+	readDeadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(readDeadline) {
+		f, ferr := framer.ReadFrame()
+		if ferr != nil {
+			if ne, ok := ferr.(net.Error); ok && ne.Timeout() && !gotHeaders && !gotReject {
+				*probes = append(*probes, ProbeResult{
+					Name: "h2_te_desync_timing", Injected: "H2 :transfer-encoding=chunked + cl=0",
+					Hit: true, Detail: "HTTP/2 接受非法 transfer-encoding 并发生 H2->H1.1 降级超时阻塞 (H2.TE Desync)",
+				})
+				return true, "HTTP/2 H2.TE request smuggling confirmed"
+			}
+			break
+		}
+		switch fh := f.(type) {
+		case *http2.SettingsFrame:
+			if !fh.IsAck() {
+				_ = framer.WriteSettingsAck()
+			}
+		case *http2.MetaHeadersFrame:
+			gotHeaders = true
+		case *http2.HeadersFrame:
+			gotHeaders = true
+		case *http2.RSTStreamFrame, *http2.GoAwayFrame:
+			gotReject = true
+		}
+		if gotReject {
+			break
+		}
+	}
+	*probes = append(*probes, ProbeResult{
+		Name: "h2_te_desync_timing", Injected: "H2 :transfer-encoding=chunked + cl=0",
+		Hit: false, Detail: "HTTP/2 拒绝或未发生 H2.TE 请求走私阻塞",
+	})
+	return false, ""
 }
 
 func sendRawHTTP11Probe(ctx context.Context, client *http.Client, u *url.URL, rawWire string, timeout time.Duration) (int, time.Duration, error) {

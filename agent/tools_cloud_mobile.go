@@ -19,19 +19,25 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 		"cloud_audit_surface",
 		"【只读云面与 IAM 信任链审计】分析授权范围内的云 IAM 角色策略拓扑（AssumeRole/PassRole/Wildcard Trust 提权链 BFS）、使用纯 Python AWS SigV4 / GCP / Azure 只读枚举授权云账号并自动核查公开对象存储桶 ACL，自动将命中原语写入 PrimitiveGraph。",
 		obj(map[string]any{
-			"iam_bundle":    map[string]any{"type": "object", "description": "可选：IAM 策略/角色 JSON 文档（含 roles/policies）"},
-			"storage_urls":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "待核查的对象存储 URL 列表（须在任务授权范围内）"},
-			"assume_roles":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：待验证 sts:AssumeRole 的目标角色 ARN"},
-			"run_aws_cli":   boolp("可选：是否在具备受控凭据时执行只读 AWS SigV4 / CLI STS/IAM/S3 检查"),
-			"asset_id":      intp("关联资产 ID"),
+			"iam_bundle":   map[string]any{"type": "object", "description": "可选：IAM 策略/角色 JSON 文档（含 roles/policies）"},
+			"storage_urls": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "待核查的对象存储 URL 列表（须在任务授权范围内）"},
+			"assume_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：待验证 sts:AssumeRole 的目标角色 ARN"},
+			"aws_env":      map[string]any{"type": "object", "description": "可选：AWS 凭据字典（AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN / AWS_DEFAULT_REGION）"},
+			"gcp_token":    str("可选：GCP OAuth Bearer Token"),
+			"azure_token":  str("可选：Azure ARM OAuth Bearer Token"),
+			"run_aws_cli":  boolp("可选：是否在具备受控凭据时执行只读 AWS SigV4 / CLI STS/IAM/S3 检查"),
+			"asset_id":     intp("关联资产 ID"),
 		}),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				IAMBundle   map[string]any `json:"iam_bundle"`
-				StorageURLs []string       `json:"storage_urls"`
-				AssumeRoles []string       `json:"assume_roles"`
-				RunAWSCLI   bool           `json:"run_aws_cli"`
-				AssetID     int64          `json:"asset_id"`
+				IAMBundle   map[string]any    `json:"iam_bundle"`
+				StorageURLs []string          `json:"storage_urls"`
+				AssumeRoles []string          `json:"assume_roles"`
+				AWSEnv      map[string]string `json:"aws_env"`
+				GCPToken    string            `json:"gcp_token"`
+				AzureToken  string            `json:"azure_token"`
+				RunAWSCLI   bool              `json:"run_aws_cli"`
+				AssetID     int64             `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
@@ -47,21 +53,32 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 				"assume_roles": in.AssumeRoles,
 				"run_aws_cli":  in.RunAWSCLI,
 			}
+			if strings.TrimSpace(in.GCPToken) != "" {
+				payloadMap["gcp_token"] = strings.TrimSpace(in.GCPToken)
+			}
+			if strings.TrimSpace(in.AzureToken) != "" {
+				payloadMap["azure_token"] = strings.TrimSpace(in.AzureToken)
+			}
 			awsEnv := map[string]string{}
+			for k, v := range in.AWSEnv {
+				if strings.TrimSpace(v) != "" {
+					awsEnv[k] = v
+				}
+			}
 			if rt := t.CRSRuntime(); rt != nil {
 				for _, art := range rt.PeekAuthArtifacts() {
 					tier := strings.ToLower(art.PrincipalTier)
 					hdr := strings.ToLower(art.Header)
 					switch {
-					case hdr == "x-aws-accesskeyid":
+					case hdr == "x-aws-accesskeyid" && awsEnv["AWS_ACCESS_KEY_ID"] == "":
 						awsEnv["AWS_ACCESS_KEY_ID"] = art.Value
-					case hdr == "x-aws-secretaccesskey":
+					case hdr == "x-aws-secretaccesskey" && awsEnv["AWS_SECRET_ACCESS_KEY"] == "":
 						awsEnv["AWS_SECRET_ACCESS_KEY"] = art.Value
-					case hdr == "x-aws-sessiontoken":
+					case hdr == "x-aws-sessiontoken" && awsEnv["AWS_SESSION_TOKEN"] == "":
 						awsEnv["AWS_SESSION_TOKEN"] = art.Value
-					case strings.Contains(tier, "gcp") && strings.HasPrefix(art.Value, "Bearer "):
+					case strings.Contains(tier, "gcp") && strings.HasPrefix(art.Value, "Bearer ") && payloadMap["gcp_token"] == nil:
 						payloadMap["gcp_token"] = strings.TrimPrefix(art.Value, "Bearer ")
-					case strings.Contains(tier, "azure") && strings.HasPrefix(art.Value, "Bearer "):
+					case strings.Contains(tier, "azure") && strings.HasPrefix(art.Value, "Bearer ") && payloadMap["azure_token"] == nil:
 						payloadMap["azure_token"] = strings.TrimPrefix(art.Value, "Bearer ")
 					}
 				}
@@ -134,6 +151,24 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 						}, true)
 					}
 				}
+				if rt := t.CRSRuntime(); rt != nil {
+					if hopCreds, ok := sigAudit["assumed_hop_creds"].([]any); ok {
+						for idx, hc := range hopCreds {
+							hm, _ := hc.(map[string]any)
+							ak, _ := hm["access_key_id"].(string)
+							sk, _ := hm["secret_access_key"].(string)
+							st, _ := hm["session_token"].(string)
+							if ak != "" && sk != "" {
+								tier := fmt.Sprintf("cloud_aws_hop_%d", idx+1)
+								rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "aws_sts", PrincipalTier: tier, Header: "X-AWS-AccessKeyId", Value: ak})
+								rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "aws_sts", PrincipalTier: tier, Header: "X-AWS-SecretAccessKey", Value: sk})
+								if st != "" {
+									rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "aws_sts", PrincipalTier: tier, Header: "X-AWS-SessionToken", Value: st})
+								}
+							}
+						}
+					}
+				}
 			}
 			if gaDoc, ok := res["gcp_azure_audit"].(map[string]any); ok {
 				for _, prov := range []string{"gcp", "azure"} {
@@ -169,8 +204,12 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 			"apiserver_url":       str("可选：显式 API Server URL（如 https://k8s.target.internal:6443）"),
 			"token":               str("可选：Bearer / ServiceAccount Token，用于执行 SelfSubjectRulesReview 权限枚举"),
 			"namespace":           str("可选：目标 Namespace（默认 default）"),
+			"kubelet_port":        intp("可选：Kubelet 端口（默认 10250）"),
+			"etcd_port":           intp("可选：etcd 端口（默认 2379）"),
+			"docker_port":         intp("可选：Docker API 端口（默认 2375）"),
 			"check_local_posture": boolp("可选：检查当前容器进程的 CapEff CAP_SYS_ADMIN / docker.sock / SA token 状态"),
 			"c2_session_id":       intp("可选：已审批在线的原生 C2 会话 ID（用于在远端受损主机上派发只读容器逃逸姿态检查）"),
+			"c2_stdout":           str("可选：解析已回传的远端 C2 容器检查标准输出（自动提取 CapEff / docker.sock / SA token 并写入 PrimitiveGraph）"),
 			"asset_id":            intp("关联资产 ID"),
 		}),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
@@ -179,12 +218,41 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				APIServerURL      string `json:"apiserver_url"`
 				Token             string `json:"token"`
 				Namespace         string `json:"namespace"`
+				KubeletPort       int    `json:"kubelet_port"`
+				EtcdPort          int    `json:"etcd_port"`
+				DockerPort        int    `json:"docker_port"`
 				CheckLocalPosture bool   `json:"check_local_posture"`
 				C2SessionID       int64  `json:"c2_session_id"`
+				C2Stdout          string `json:"c2_stdout"`
 				AssetID           int64  `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			if strings.TrimSpace(in.C2Stdout) != "" {
+				c2s := strings.ToLower(in.C2Stdout)
+				var detected []string
+				if strings.Contains(c2s, "docker.sock") {
+					detected = append(detected, "docker.sock")
+				}
+				if strings.Contains(c2s, "serviceaccount") {
+					detected = append(detected, "k8s_sa_token")
+				}
+				if strings.Contains(c2s, "capeff:") && !strings.Contains(c2s, "capeff:\t0000000000000000") {
+					detected = append(detected, "non_zero_capeff")
+				}
+				if len(detected) > 0 {
+					t.persistPrimitive(in.AssetID, Primitive{
+						Class:      ClassPrivEsc,
+						Name:       "Remote C2 Container Escape Vector: " + strings.Join(detected, ", "),
+						Confidence: "verified",
+						SourceNode: t.ownerNode,
+						AssetID:    in.AssetID,
+						Yields:     []Capability{{Type: "K8S_CONTROL", Key: "CONTAINER_ESCAPE", Value: strings.Join(detected, ",")}},
+						Context:    map[string]any{"c2_signals": detected},
+					}, true)
+				}
+				return jsonResult(map[string]any{"status": "c2_posture_parsed", "signals": detected})
 			}
 			if in.C2SessionID > 0 {
 				if nativeC2 == nil || t.taskID <= 0 {
@@ -272,12 +340,14 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 		obj(map[string]any{
 			"apk_path": str("APK 文件路径"),
 			"out_dir":  str("可选：解包与 JNI .so 输出目录"),
+			"run_adb":  boolp("可选：是否在已授权 ADB 设备上实时探测导出 Activity / ContentProvider"),
 			"asset_id": intp("关联资产 ID"),
 		}, "apk_path"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
 				APKPath string `json:"apk_path"`
 				OutDir  string `json:"out_dir"`
+				RunADB  bool   `json:"run_adb"`
 				AssetID int64  `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
@@ -297,6 +367,9 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 			args := []string{scriptPath, "--mode", "apk", "--apk", in.APKPath}
 			if outDir != "" {
 				args = append(args, "--out-dir", outDir)
+			}
+			if in.RunADB {
+				args = append(args, "--run-adb")
 			}
 			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
 			if err != nil {
@@ -337,8 +410,28 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 							Source:   "mobile_apk_audit:" + filepath.Base(soPath),
 						})
 						queuedJNI++
+						t.persistPrimitive(in.AssetID, Primitive{
+							Class:      ClassInfoLeak,
+							Name:       fmt.Sprintf("Android JNI Attack Surface: %s", filepath.Base(soPath)),
+							Confidence: "observed",
+							SourceNode: t.ownerNode,
+							AssetID:    in.AssetID,
+							Yields:     []Capability{{Type: "MOBILE_JNI", Key: "NATIVE_SO_TARGET", Value: soPath}},
+							Context:    jm,
+						}, false)
 					}
 				}
+			}
+			if secs, ok := res["secrets"].([]any); ok && len(secs) > 0 {
+				t.persistPrimitive(in.AssetID, Primitive{
+					Class:      ClassInfoLeak,
+					Name:       fmt.Sprintf("APK Hardcoded Secrets Detected (%d)", len(secs)),
+					Confidence: "verified",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields:     []Capability{{Type: "SECRET", Key: "APK_EMBEDDED_SECRET", Value: in.APKPath}},
+					Context:    map[string]any{"count": len(secs)},
+				}, true)
 			}
 			res["queued_in_scope_endpoints"] = queuedEP
 			res["queued_jni_binaries"] = queuedJNI

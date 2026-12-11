@@ -114,3 +114,9 @@ tags:
 - `references/worksheet.md`：可填写的资产/边界/滥用场景/优先级表。
 - 相关 skill：`attack-surface-recon`（资产）、`vuln-hunting`（漏洞）、
   `api-security-testing`（接口）、`payment-security`（支付）、`business-fraud-testing`（业务滥用）。
+
+## 8. ARTEX 可执行工具路由（Closed-Loop Binding）
+
+- **全量态势与情报对齐**：建模前除 `graph_overview`、`list_assets`、`list_untested_assets` 外，同时调用 `blackboard_get_state`、`resolve_exploit_chains`、`search_recent_critical`（CVE/KEV/EPSS 高危情报匹配）与 `hexstrike_status` 掌握已获原语与可用工具面。
+- **边界实测派发**：按信任边界派发对应意图：`api_contract`/`api_ingest_surface`（API 依赖图）、`web_test_auth_matrix`（多角色越权）、`business_invariant_fuzz` / `payment_security_audit`（业务/支付状态机）、`llm_app_audit`（AI/Agent 提示注入）、`cloud_audit_surface` / `k8s_surface_audit`（云与容器边界）。
+- **链式突破**：通过 `record_fact`、`record_primitive` 与 `blackboard_bridge_chains` 将孤立低危面桥接成完整攻击路径后，再用 `add_intent` 派发高确定性验证。

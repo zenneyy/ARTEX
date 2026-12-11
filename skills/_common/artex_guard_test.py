@@ -76,6 +76,18 @@ class TestArtexGuardAndUntestedSkills(unittest.TestCase):
             method="GET",
             profile={"dry_run": True, "allowed_hosts": ["127.0.0.1"], "denied_hosts": ["evil.example"]},
         )
+        # Wildcard subdomain matching & TRACE dry_run allowlist
+        artex_guard.enforce_program_profile(
+            "https://api.v2.example.com/status",
+            method="TRACE",
+            profile={"dry_run": True, "allowed_hosts": ["*.example.com"]},
+        )
+        with self.assertRaises(ValueError):
+            artex_guard.enforce_program_profile(
+                "https://notexample.com/status",
+                method="GET",
+                profile={"allowed_hosts": ["*.example.com"]},
+            )
         with self.assertRaises(ValueError):
             artex_guard.enforce_program_profile(
                 "http://127.0.0.1:8080/api/items",
@@ -88,6 +100,16 @@ class TestArtexGuardAndUntestedSkills(unittest.TestCase):
                 method="GET",
                 profile={"denied_hosts": ["127.0.0.1"]},
             )
+        with self.assertRaises(ValueError):
+            artex_guard.enforce_program_profile(
+                "http://127.0.0.1:8080/api/billing/refund",
+                method="GET",
+                profile={"excluded": ["/billing/"]},
+            )
+        # apk_attack_pipeline must handle absent frida binary without UnboundLocalError
+        frida_res = apk_attack_pipeline.run_adaptive_frida("", "com.example.app", "", "")
+        self.assertIn("captured_urls", frida_res)
+        self.assertEqual(frida_res["captured_urls"], [])
 
     def test_spider_harvest_cloud_k8s_and_apk_modules(self):
         os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)

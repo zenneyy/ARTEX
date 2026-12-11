@@ -2521,6 +2521,9 @@ export interface VulnIntelConfig {
   poc_enabled: boolean;
   /** FIRST EPSS 每日评分同步（默认关闭）；开启后 search_vulns 按 EPSS 优化排序。 */
   epss_enabled: boolean;
+  fast_lane_enabled?: boolean;
+  fast_lane_interval_minutes?: number;
+  fast_lane_window_days?: number;
   backfill_days: number;
   max_runtime_minutes: number;
   maintenance_proxy: string;
@@ -2534,8 +2537,41 @@ export interface VulnIntelConfigPatch {
   proxy?: string;
   poc_enabled?: boolean;
   epss_enabled?: boolean;
+  fast_lane_enabled?: boolean;
+  fast_lane_interval_minutes?: number;
+  fast_lane_window_days?: number;
   backfill_days?: number;
   max_runtime_minutes?: number;
+}
+
+export interface VulnIntelHit {
+  cve_id: string;
+  severity: string;
+  cvss_score?: number;
+  epss?: number;
+  epss_percentile?: number;
+  kev?: boolean;
+  published?: string;
+  title: string;
+  matched?: string[];
+  source?: string;
+}
+
+export interface VulnIntelPoC {
+  source: string;
+  url: string;
+  title: string;
+  kind: string;
+  stars: number;
+}
+
+export interface VulnIntelDetail extends VulnIntelHit {
+  cvss_vector?: string;
+  epss_date?: string;
+  modified?: string;
+  description: string;
+  references?: string[];
+  cwes?: string[];
 }
 
 export interface VulnIntelSource {

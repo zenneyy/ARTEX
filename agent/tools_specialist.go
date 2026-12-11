@@ -97,6 +97,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.searchVulns(), t.getVuln(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(), t.viewImage(), t.authRequest(),
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
+			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkADAudit(), t.hexstrikeCloudIaCTrivy(),
 		}
 
 	case RoleStaticResearch:
@@ -156,6 +157,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.repoMap(), t.taintSpec(), t.sastScan(), t.codeTrace(), t.patchVariants(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(),
+			t.hexstrikeStatus(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
 		}
 
 	case RoleFuzzer:
@@ -239,6 +241,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.nodeDetail(),
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(), t.saveScript(), t.runScript(),
+			t.hexstrikeStatus(), t.hexstrikeBinaryForensics(),
 		}
 
 	case RoleDebuggerTriage:
@@ -290,6 +293,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.nodeDetail(),
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.repoMap(), t.codeTrace(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(),
+			t.hexstrikeStatus(), t.hexstrikeBinaryForensics(),
 		}
 
 	case RoleExploitArchitect:
@@ -423,6 +427,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(), t.viewImage(), t.authRequest(), t.validateFinding(),
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
+			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkADAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
 		}
 
 	default: // RoleGeneral or unknown

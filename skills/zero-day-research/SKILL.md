@@ -121,3 +121,11 @@ $$\text{Hypothesis} = \langle \text{Trigger Precondition}, \text{Faulty State / 
 2. **严格遵守授权红线**：
    - 0-day 验证必须遵循“最小证明”原则：证明漏洞存在即可（如读出特定无害环境变量或验证崩溃发生），严禁在真实系统上执行破坏性渗透。
    - 验证脚本需封装为独立、自包含且零依赖的 PoC。
+
+## 7. ARTEX 可执行工具路由（Closed-Loop Binding）
+
+- **假设生成与代码/二进制取证**：源码补丁差分与不完全修复定位调用 `patch_diff`、`cpg_find_interprocedural_taint`、`cpg_extract_semantic_slice` 与 `cpg_generate_vulnerability_hypotheses`；无源码二进制先调 `hexstrike_binary_forensics`（`checksec`/`radare2`/`binwalk`）与 `build_extract_api_signatures` 梳理安全缓解与入口签名。
+- **多协议 / 多消毒器持续模糊测试**：
+  - Native C/C++/Rust：走 `build_compile_instrumented` -> `fuzz_build_sanitizer_matrix`（ASan/MSan/UBSan） -> `fuzz_extract_dictionary` / `fuzz_generate_grammar_corpus` -> `fuzz_start_daemon`；遇平台期自动/手动触发 `fuzz_cmp_mutate`、`forge_concolic_solve_path` 与 `fuzz_inject_seed`。
+  - HTTP / API / 状态机：走 `api_ingest_surface` -> `api_synthesize_viable_harness` -> `api_fuzz_start_daemon` -> `api_fuzz_triage_anomaly`；HTTP 解析差异/并发竞态配合 `web_test_race_condition`、`web_audit_protocol` 与 `diff_responses`。
+- **崩溃根因与确定性 PoV 闭环**：崩溃经 `fuzz_triage_crash`、`fuzz_normalize_trace`、`fuzz_dedup_crashes`、`debugger_triage_binary`、`cpg_analyze_root_cause` 与 `forge_dissect_binary_crash` 定级后，调 `forge_solve_constraints`/`forge_synthesize_pov` + `sandbox_verify_deterministic_pov` 实证，并通过 `record_primitive` + `resolve_exploit_chains` 与 `blackboard_promote_chain` 完成链式升级。

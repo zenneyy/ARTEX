@@ -21,24 +21,42 @@ func verdictText(hit bool, hitText, missText string) string {
 	return missText
 }
 
-// strictCSP 判断 CSP 响应头是否属于「会阻断内联脚本执行」的严格策略——
-// 反射确认但 CSP 严格时，XSS verdict 降为 warn（执行被拦截的可能性高）。
-// 同时识别 nonce- / strict-dynamic / unsafe-eval 与仅审计模式（Report-Only）。
+// strictCSP evaluates CSP directives properly (`script-src` overrides `default-src`) to detect
+// whether inline scripts / event handlers are blocked by CSP (strict=true -> downgrade raw reflection to warn).
 func strictCSP(csp string) bool {
 	if strings.TrimSpace(csp) == "" {
 		return false
 	}
-	l := strings.ToLower(csp)
-	if strings.Contains(l, "script-src") || strings.Contains(l, "default-src") {
-		if strings.Contains(l, "unsafe-inline") && !strings.Contains(l, "strict-dynamic") && !strings.Contains(l, "nonce-") {
-			return false
+	directives := map[string]string{}
+	for _, seg := range strings.Split(strings.ToLower(csp), ";") {
+		fields := strings.Fields(strings.TrimSpace(seg))
+		if len(fields) == 0 {
+			continue
 		}
-		if strings.Contains(l, "'*'") || strings.Contains(l, " https:*") {
-			return false
-		}
-		return true
+		directives[fields[0]] = strings.Join(fields[1:], " ")
 	}
-	return false
+	eff, hasEff := directives["script-src-elem"]
+	if !hasEff {
+		eff, hasEff = directives["script-src"]
+	}
+	if !hasEff {
+		eff, hasEff = directives["default-src"]
+	}
+	if !hasEff || strings.TrimSpace(eff) == "" {
+		return false
+	}
+	// If strict-dynamic or a nonce/hash is present, browsers ignore 'unsafe-inline'.
+	hasStrictToken := strings.Contains(eff, "'strict-dynamic'") || strings.Contains(eff, "'nonce-") ||
+		strings.Contains(eff, "'sha256-") || strings.Contains(eff, "'sha384-") || strings.Contains(eff, "'sha512-")
+	if strings.Contains(eff, "'unsafe-inline'") && !hasStrictToken {
+		return false
+	}
+	for _, tok := range strings.Fields(eff) {
+		if tok == "*" || tok == "'*'" || tok == "https:*" || tok == "http:*" || tok == "data:" || tok == "blob:" {
+			return false
+		}
+	}
+	return true
 }
 
 // customPayloadsOf prepends caller-supplied payloads before built-ins, deduplicating cleanly.

@@ -19,6 +19,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import type { ProgramProfile } from "@/lib/types";
 
 // 批量建任务（S2 下放自内部版）：每行一个目标；行内可用 "描述 | 目标" 覆盖共享目标。
 // 逐条创建，单条失败不影响其他条目；创建后与单任务走同一 launchTask。
@@ -27,6 +28,9 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
   const [text, setText] = React.useState("");
   const [sharedGoal, setSharedGoal] = React.useState("");
   const [autopilot, setAutopilot] = React.useState(false);
+  const [progHandle, setProgHandle] = React.useState("");
+  const [progRPS, setProgRPS] = React.useState("");
+  const [progDryRun, setProgDryRun] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
 
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -42,7 +46,21 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
     });
     setBusy(true);
     try {
-      const r = await api.createTasksBatch({ items, shared_goal: sharedGoal.trim() || undefined, autopilot });
+      const rpsNum = Number(progRPS);
+      const batchProfile: ProgramProfile | undefined =
+        progHandle.trim() || rpsNum > 0 || progDryRun
+          ? {
+              ...(progHandle.trim() ? { handle: progHandle.trim() } : {}),
+              ...(rpsNum > 0 ? { rps: rpsNum } : {}),
+              ...(progDryRun ? { dry_run: true } : {}),
+            }
+          : undefined;
+      const r = await api.createTasksBatch({
+        items,
+        shared_goal: sharedGoal.trim() || undefined,
+        autopilot,
+        program_profile: batchProfile,
+      });
       const failed = r.items.filter((i) => i.error);
       if (failed.length) {
         toast.warning(
@@ -93,6 +111,14 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
             <input type="checkbox" checked={autopilot} onChange={(e) => setAutopilot(e.target.checked)} />
             新建任务立即开启自主推进
           </label>
+          <div className="grid grid-cols-3 gap-2">
+            <Input value={progHandle} onChange={(e) => setProgHandle(e.target.value)} placeholder="Program Handle (可选)" />
+            <Input type="number" min={0} max={100} step="0.5" value={progRPS} onChange={(e) => setProgRPS(e.target.value)} placeholder="RPS (可选)" />
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <input type="checkbox" checked={progDryRun} onChange={(e) => setProgDryRun(e.target.checked)} />
+              dry-run
+            </label>
+          </div>
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => setOpen(false)}>取消</Button>

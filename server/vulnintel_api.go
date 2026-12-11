@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,26 +31,31 @@ type vulnintelConfigDTO struct {
 	GitHubToken    string `json:"github_token"` // 写入用；读取时为掩码
 	GitHubSet      bool   `json:"github_token_set"`
 	Proxy          string `json:"proxy"`
-	PocEnabled     bool   `json:"poc_enabled"`
-	// EPSSEnabled 控制 FIRST EPSS 每日评分同步（默认关闭）。
-	EPSSEnabled    bool   `json:"epss_enabled"`
-	BackfillDays   int    `json:"backfill_days"`
-	MaxRuntimeMin  int    `json:"max_runtime_minutes"`
-	MaintenanceURL string `json:"maintenance_proxy"` // 只读回显：走「跟随维护代理」时的兜底值
+	PocEnabled         bool   `json:"poc_enabled"`
+	EPSSEnabled        bool   `json:"epss_enabled"`
+	FastLaneEnabled    bool   `json:"fast_lane_enabled"`
+	FastLaneMinutes    int    `json:"fast_lane_interval_minutes"`
+	FastLaneWindowDays int    `json:"fast_lane_window_days"`
+	BackfillDays       int    `json:"backfill_days"`
+	MaxRuntimeMin      int    `json:"max_runtime_minutes"`
+	MaintenanceURL     string `json:"maintenance_proxy"` // 只读回显：走「跟随维护代理」时的兜底值
 }
 
 func (s *Server) vulnintelConfigForWrite() vulnintelConfigDTO {
 	pg := s.m.pg
 	return vulnintelConfigDTO{
-		Enabled:        pg.GetBool(settingVulnIntelOn, true),
-		NvdAPIKey:      strings.TrimSpace(settingString(pg, settingNvdApiKey)),
-		GitHubToken:    strings.TrimSpace(settingString(pg, settingVulnIntelGitHubToken)),
-		Proxy:          strings.TrimSpace(settingString(pg, settingVulnIntelProxy)),
-		PocEnabled:     pg.GetBool(settingVulnIntelPocEnabled, false),
-		EPSSEnabled:    pg.GetBool(settingVulnIntelEPSSEnabled, false),
-		BackfillDays:   intSetting(pg, settingVulnIntelBackfillDays, 0),
-		MaxRuntimeMin:  intSetting(pg, settingVulnIntelMaxRuntimeMin, defaultVulnIntelMaxRuntimeMin),
-		MaintenanceURL: s.m.maintenanceProxy(),
+		Enabled:            pg.GetBool(settingVulnIntelOn, true),
+		NvdAPIKey:          strings.TrimSpace(settingString(pg, settingNvdApiKey)),
+		GitHubToken:        strings.TrimSpace(settingString(pg, settingVulnIntelGitHubToken)),
+		Proxy:              strings.TrimSpace(settingString(pg, settingVulnIntelProxy)),
+		PocEnabled:         pg.GetBool(settingVulnIntelPocEnabled, true),
+		EPSSEnabled:        pg.GetBool(settingVulnIntelEPSSEnabled, true),
+		FastLaneEnabled:    pg.GetBool(settingVulnIntelFastLaneOn, true),
+		FastLaneMinutes:    intSetting(pg, settingVulnIntelFastLaneMinutes, 30),
+		FastLaneWindowDays: intSetting(pg, settingVulnIntelFastLaneWindowDays, defaultVulnIntelFastLaneWindowDays),
+		BackfillDays:       intSetting(pg, settingVulnIntelBackfillDays, 0),
+		MaxRuntimeMin:      intSetting(pg, settingVulnIntelMaxRuntimeMin, defaultVulnIntelMaxRuntimeMin),
+		MaintenanceURL:     s.m.maintenanceProxy(),
 	}
 }
 
@@ -176,10 +182,13 @@ func (s *Server) vulnintelSaveConfig(w http.ResponseWriter, r *http.Request) {
 		NvdAPIKey     *string `json:"nvd_api_key"`
 		GitHubToken   *string `json:"github_token"`
 		Proxy         *string `json:"proxy"`
-		PocEnabled    *bool   `json:"poc_enabled"`
-		EPSSEnabled   *bool   `json:"epss_enabled"`
-		BackfillDays  *int    `json:"backfill_days"`
-		MaxRuntimeMin *int    `json:"max_runtime_minutes"`
+		PocEnabled         *bool   `json:"poc_enabled"`
+		EPSSEnabled        *bool   `json:"epss_enabled"`
+		FastLaneEnabled    *bool   `json:"fast_lane_enabled"`
+		FastLaneMinutes    *int    `json:"fast_lane_interval_minutes"`
+		FastLaneWindowDays *int    `json:"fast_lane_window_days"`
+		BackfillDays       *int    `json:"backfill_days"`
+		MaxRuntimeMin      *int    `json:"max_runtime_minutes"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -235,6 +244,35 @@ func (s *Server) vulnintelSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.EPSSEnabled != nil {
 		if err := pg.SetBool(settingVulnIntelEPSSEnabled, *req.EPSSEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.FastLaneEnabled != nil {
+		if err := pg.SetBool(settingVulnIntelFastLaneOn, *req.FastLaneEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.FastLaneMinutes != nil {
+		mins := *req.FastLaneMinutes
+		if mins < 5 {
+			mins = 5
+		}
+		if err := pg.SetSetting(settingVulnIntelFastLaneMinutes, fmt.Sprintf("%d", mins)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.FastLaneWindowDays != nil {
+		wd := *req.FastLaneWindowDays
+		if wd < 4 {
+			wd = 4
+		}
+		if wd > 30 {
+			wd = 30
+		}
+		if err := pg.SetSetting(settingVulnIntelFastLaneWindowDays, fmt.Sprintf("%d", wd)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -312,8 +350,15 @@ func (s *Server) vulnintelProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = decode(r, &req)
 	proxy := s.m.vulnIntelProxy()
-	if req.Proxy != nil && strings.TrimSpace(*req.Proxy) != "" {
-		proxy = strings.TrimSpace(*req.Proxy)
+	if req.Proxy != nil {
+		draft := strings.TrimSpace(*req.Proxy)
+		if draft != "" {
+			if _, err := traffic.ValidateProxyURL(draft); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+			proxy = draft
+		}
 	}
 	client, err := vulnintel.NewNvdClient("", proxy)
 	if err != nil {
@@ -423,4 +468,94 @@ func egressHint(pg *pgdb.DB) string {
 func egressPortMap(pg *pgdb.DB) string {
 	v, _, _ := pg.GetSetting("egress_port_map")
 	return strings.TrimSpace(v)
+}
+
+// vulnintelSearch provides read-only component CVE lookup for the System -> VulnIntel UI.
+func (s *Server) vulnintelSearch(w http.ResponseWriter, r *http.Request) {
+	if pg := s.pg(w); pg == nil {
+		return
+	}
+	if s.m == nil || s.m.vulnintel == nil {
+		writeErr(w, 503, "漏洞情报库未初始化")
+		return
+	}
+	q := r.URL.Query()
+	product := strings.TrimSpace(q.Get("product"))
+	vendor := strings.TrimSpace(q.Get("vendor"))
+	version := strings.TrimSpace(q.Get("version"))
+	if product == "" {
+		writeErr(w, 400, "product 参数必填")
+		return
+	}
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	hits, err := s.m.vulnintel.SearchVulns(r.Context(), vendor, product, version, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"hits": hits, "count": len(hits)})
+}
+
+// vulnintelRecent returns recently published High/Critical CVEs from the local store.
+func (s *Server) vulnintelRecent(w http.ResponseWriter, r *http.Request) {
+	if pg := s.pg(w); pg == nil {
+		return
+	}
+	if s.m == nil || s.m.vulnintel == nil {
+		writeErr(w, 503, "漏洞情报库未初始化")
+		return
+	}
+	q := r.URL.Query()
+	days, _ := strconv.Atoi(strings.TrimSpace(q.Get("days")))
+	if days <= 0 || days > 90 {
+		days = 14
+	}
+	limit, _ := strconv.Atoi(strings.TrimSpace(q.Get("limit")))
+	if limit <= 0 || limit > 100 {
+		limit = 30
+	}
+	hits, err := s.m.vulnintel.SearchRecentCritical(r.Context(), days, limit)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"hits": hits, "days": days, "count": len(hits)})
+}
+
+// vulnintelGetCVE returns CVE details, matching PoCs, and local Nuclei templates for a CVE ID.
+func (s *Server) vulnintelGetCVE(w http.ResponseWriter, r *http.Request) {
+	if pg := s.pg(w); pg == nil {
+		return
+	}
+	if s.m == nil || s.m.vulnintel == nil {
+		writeErr(w, 503, "漏洞情报库未初始化")
+		return
+	}
+	cveID := strings.ToUpper(strings.TrimSpace(r.PathValue("id")))
+	if cveID == "" {
+		writeErr(w, 400, "cve id required")
+		return
+	}
+	detail, err := s.m.vulnintel.GetVuln(r.Context(), cveID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if detail == nil {
+		writeErr(w, 404, "未找到该 CVE")
+		return
+	}
+	pocs, _ := s.m.vulnintel.GetPoCs(r.Context(), cveID)
+	var templates []string
+	if s.m.nucleiDir != "" {
+		templates = vulnintel.FindNucleiTemplates(s.m.nucleiDir, cveID)
+	}
+	writeJSON(w, 200, map[string]any{
+		"detail":    detail,
+		"pocs":      pocs,
+		"templates": templates,
+	})
 }

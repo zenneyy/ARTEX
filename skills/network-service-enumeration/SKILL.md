@@ -87,3 +87,10 @@ nmap -sU -Pn --top-ports 50 <host>
 - Redis 返回 `NOAUTH` 不是未授权；ES 返回 401 不是开放；Docker 2375 可能只暴露 `/version`。
 - SMB 可列共享但无读权限；LDAP 匿名只能读 schema。
 - 数据库 `root` 登录成功但 `FILE` 权限被收回；能读库不等于能执行系统命令。
+
+## 6. ARTEX 可执行工具路由（Closed-Loop Binding）
+
+- **服务指纹与中间件面**：拿到主机与端口后优先调用 `service_fingerprint`、`tls_inspect`、`infra_middleware_audit`（Redis/AMQP/Spring/Nacos/Shiro/LDAP RootDSE/SMBv2 签名只读检测），命中的凭证与配置暴露自动写入 `PrimitiveGraph`（`ClassInfoLeak`/`ClassCredentialReuse`/`ClassLateralMovement`）。
+- **AD / SMB / LDAP 深度枚举**：调 `hexstrike_network_ad_audit`（`enum4linux-ng`/`ldapsearch`/`smbmap`/`rpcclient` 只读审计）或将 BloodHound/NetExec 输出传入 `infra_middleware_audit` 计算最短域提权路径。
+- **云与容器控制面**：遇到 `2375`/`2376`/`2379`/`6443`/`10250` 端口时立即切 `k8s_surface_audit` 与 `cloud_audit_surface`；IaC/镜像配置缺陷调 `hexstrike_cloud_iac_trivy`（`trivy`/`checkov`/`prowler`）。
+- **闭环推进**：所有开放服务与失败锁定信号通过 `record_fact` / `record_primitive` 回写黑板，并用 `resolve_exploit_chains` 验证横向与提权链路。

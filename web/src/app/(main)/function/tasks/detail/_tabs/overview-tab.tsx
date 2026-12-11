@@ -1616,7 +1616,19 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                 <Input type="time" value={form.windowEnd} onChange={(e) => setForm({ ...form, windowEnd: e.target.value })} />
               </label>
               <label className="flex flex-col gap-1.5 text-sm">
-                <span className="text-muted-foreground text-xs">时区（IANA，空=服务器本地）</span>
+                <span className="flex items-center justify-between text-muted-foreground text-xs">
+                  <span>时区（IANA，空=服务器本地）</span>
+                  <button
+                    type="button"
+                    className="text-primary hover:underline"
+                    onClick={() => {
+                      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                      if (tz) setForm({ ...form, timezone: tz });
+                    }}
+                  >
+                    使用浏览器时区
+                  </button>
+                </span>
                 <Input value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} placeholder="Asia/Shanghai" />
               </label>
               <label className="flex flex-col gap-1.5 text-sm">

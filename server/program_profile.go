@@ -4,7 +4,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -66,7 +68,16 @@ func (s *Server) putTaskProgramProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "保存 program profile 失败")
 		return
 	}
-	// 下一次 agent 装配重新读 profile；正在跑的 run 不改（与任务设置变更语义一致）。
+	// 下一次 agent 装配与长驻 CRS/HTTP 守卫同步刷新 profile。
+	if tid, perr := strconv.ParseInt(id, 10, 64); perr == nil && tid > 0 {
+		if profile.IsZero() {
+			agent.RegisterTaskProgramProfile(tid, nil)
+			agent.ConfigureProgramRPS(tid, 0)
+		} else {
+			agent.RegisterTaskProgramProfile(tid, &profile)
+			agent.ConfigureProgramRPS(tid, profile.RPS)
+		}
+	}
 	s.invalidateTaskAgents()
 	log.Printf("[program] task %s profile 已更新（platform=%q handle=%q rps=%.2f dry_run=%v）",
 		id, profile.Platform, profile.Handle, profile.RPS, profile.DryRun)

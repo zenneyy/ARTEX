@@ -307,6 +307,7 @@ func (r *CRSRuntime) QueueBinaryTarget(tgt CRSBinaryTarget) bool {
 	r.binaryTargetSeen[tgt.Path] = true
 	r.pendingBinaryTargets = append(r.pendingBinaryTargets, tgt)
 	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
 	return true
 }
 
@@ -483,11 +484,12 @@ func (r *CRSRuntime) ReconQueuesSummary() map[string]int {
 	r.reconMu.Lock()
 	defer r.reconMu.Unlock()
 	return map[string]int{
-		"pending_endpoints":    len(r.pendingEndpoints),
-		"pending_binary_seeds": len(r.pendingBinarySeeds),
-		"pending_http_seeds":   len(r.pendingHTTPSeeds),
-		"auth_artifacts":       len(r.pendingAuthArtifacts),
-		"tech_fingerprints":    len(r.discoveredTechs),
+		"pending_endpoints":      len(r.pendingEndpoints),
+		"pending_binary_seeds":   len(r.pendingBinarySeeds),
+		"pending_binary_targets": len(r.pendingBinaryTargets),
+		"pending_http_seeds":     len(r.pendingHTTPSeeds),
+		"auth_artifacts":         len(r.pendingAuthArtifacts),
+		"tech_fingerprints":      len(r.discoveredTechs),
 	}
 }
 
@@ -525,11 +527,87 @@ func (r *CRSRuntime) HasQueuedWork() (endpoints, httpSeeds, binarySeeds int) {
 	return len(r.pendingEndpoints), len(r.pendingHTTPSeeds), len(r.pendingBinarySeeds)
 }
 
+// ConsumeQueuedBinaryTargets drains queued ELF/PE/JNI targets and prepares actionable
+// corpora/fuzzing specs (compiling standalone/libFuzzer JNI harnesses when toolchains exist
+// or feeding seeds into active FuzzManager sessions).
+func (r *CRSRuntime) ConsumeQueuedBinaryTargets(ctx context.Context, limit int) (started []string, consumed []CRSBinaryTarget) {
+	if r == nil || r.paused.Load() {
+		return nil, nil
+	}
+	targets := r.DrainBinaryTargets(limit)
+	if len(targets) == 0 {
+		return nil, nil
+	}
+	defer func() { _ = r.writeCheckpointLockedSafe() }()
+	workBase := r.WorkRoot()
+	for _, tgt := range targets {
+		consumed = append(consumed, tgt)
+		if r.FuzzMgr == nil || strings.TrimSpace(tgt.Path) == "" {
+			continue
+		}
+		if ctx == nil {
+			ctx = r.Context()
+		}
+		// Ensure an initial corpus exists alongside the binary harness so libFuzzer/QEMU can start cleanly.
+		sessBase := strings.TrimSuffix(filepath.Base(tgt.Path), filepath.Ext(tgt.Path))
+		if sessBase == "" {
+			sessBase = "bin_target"
+		}
+		parentDir := workBase
+		if parentDir == "" {
+			parentDir = filepath.Dir(tgt.Path)
+		}
+		corpusDir := filepath.Join(parentDir, "jni_corpora", sessBase)
+		_ = os.MkdirAll(corpusDir, 0o755)
+		seedPath := filepath.Join(corpusDir, "seed_init")
+		if _, err := os.Stat(seedPath); err != nil {
+			_ = os.WriteFile(seedPath, []byte("ARTEX_JNI_INIT\x00"), 0o644)
+		}
+		fuzzBin := tgt.HarnessC + ".fuzzer"
+		if tgt.Kind == "jni_so" && strings.TrimSpace(tgt.HarnessC) != "" {
+			if _, stErr := os.Stat(fuzzBin); stErr != nil {
+				cc := "clang"
+				if strings.Contains(strings.ToLower(tgt.ArchHint), "aarch64") {
+					cc = "aarch64-linux-gnu-gcc"
+				} else if strings.Contains(strings.ToLower(tgt.ArchHint), "arm") {
+					cc = "arm-linux-gnueabihf-gcc"
+				}
+				args := []string{"-DARTEX_LIBFUZZER", "-fsanitize=fuzzer,address", tgt.HarnessC, "-ldl", "-o", fuzzBin}
+				if strings.Contains(cc, "gcc") {
+					args = []string{tgt.HarnessC, "-ldl", "-o", fuzzBin}
+				}
+				cctx, ccancel := context.WithTimeout(ctx, 12*time.Second)
+				_, cerr := sandbox.RunToolExec(cctx, sandbox.ExecRequest{Program: cc, Args: args, WorkingDir: filepath.Dir(tgt.HarnessC)})
+				ccancel()
+				if cerr != nil {
+					fuzzBin = ""
+				}
+			}
+		}
+		if fuzzBin == "" || tgt.Kind != "jni_so" {
+			if _, stErr := os.Stat(tgt.Path); stErr == nil && tgt.Kind != "jni_so" {
+				fuzzBin = tgt.Path
+			}
+		}
+		if fuzzBin != "" {
+			if _, err := os.Stat(fuzzBin); err == nil {
+				sid := "bin_" + sessBase + "_" + fmt.Sprintf("%d", time.Now().Unix()%100000)
+				if tel, serr := r.FuzzMgr.StartSession(ctx, sid, fuzzBin, corpusDir, "libfuzzer", "", 180, 30, filepath.Join(parentDir, "jni_artifacts", sessBase), nil); serr == nil && tel != nil {
+					started = append(started, tel.SessionID)
+				}
+			}
+		}
+	}
+	return started, consumed
+}
+
 // FlushQueuedToRunningDaemons pushes queued HTTP/binary seeds directly into matching active daemons.
 func (r *CRSRuntime) FlushQueuedToRunningDaemons() (flushedHTTP, flushedBinary int) {
 	if r == nil || r.paused.Load() {
 		return 0, 0
 	}
+	startedBins, _ := r.ConsumeQueuedBinaryTargets(r.Context(), 4)
+	flushedBinary += len(startedBins)
 	binRun, apiRun := r.HasRunningDaemons()
 	if apiRun && r.APIFuzzMgr != nil {
 		var liveAPI []string
@@ -601,7 +679,13 @@ func (r *CRSRuntime) HasPendingWork() bool {
 		return true
 	}
 	ep, hs, bs := r.HasQueuedWork()
-	return ep > 0 || hs > 0 || bs > 0
+	if ep > 0 || hs > 0 || bs > 0 {
+		return true
+	}
+	r.reconMu.Lock()
+	bt := len(r.pendingBinaryTargets)
+	r.reconMu.Unlock()
+	return bt > 0
 }
 
 // HarvestReconArtifacts scans taskDir for jsmap/miniapp-audit/crawler/probe JSON artifacts using

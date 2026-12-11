@@ -60,9 +60,24 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 					abs = rawCand
 				}
 			} else if statErr == nil {
-				rawCand := filepath.Join(abs, "raw")
-				if stRaw, rErr := os.Stat(rawCand); rErr == nil && stRaw.IsDir() {
-					abs = rawCand
+				// Only descend into raw/ when abs has no unpacked .js/.json/.wxml artifacts of its own.
+				hasDirectFiles := false
+				if ents, rErr := os.ReadDir(abs); rErr == nil {
+					for _, ent := range ents {
+						if !ent.IsDir() {
+							ext := strings.ToLower(filepath.Ext(ent.Name()))
+							if ext == ".js" || ext == ".json" || ext == ".wxml" {
+								hasDirectFiles = true
+								break
+							}
+						}
+					}
+				}
+				if !hasDirectFiles {
+					rawCand := filepath.Join(abs, "raw")
+					if stRaw, rErr := os.Stat(rawCand); rErr == nil && stRaw.IsDir() {
+						abs = rawCand
+					}
 				}
 			}
 			if resolved, err := filepath.EvalSymlinks(abs); err == nil {
@@ -123,8 +138,16 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 										epURL, _ = v["path"].(string)
 									}
 								}
-								if epURL != "" && (strings.HasPrefix(epURL, "http://") || strings.HasPrefix(epURL, "https://") || strings.HasPrefix(epURL, "/")) {
-									if rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: epURL, Source: "miniapp_audit"}) {
+								if epURL != "" {
+									norm := epURL
+									if !strings.HasPrefix(norm, "http://") && !strings.HasPrefix(norm, "https://") && !strings.HasPrefix(norm, "/") {
+										if !strings.Contains(norm, "/") || strings.ContainsAny(norm, " \t\r\n") {
+											norm = ""
+										} else {
+											norm = "/" + strings.TrimLeft(norm, "/")
+										}
+									}
+									if norm != "" && rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: norm, Source: "miniapp_audit"}) {
 										ingestedEndpoints++
 									}
 								}

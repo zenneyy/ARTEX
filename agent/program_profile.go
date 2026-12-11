@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -445,4 +446,76 @@ func (t *ToolSet) buildScopedRedirectCheck(ctx context.Context, proxyURL string)
 		}
 		return nil
 	}
+}
+
+// ExportProgramProfileEnv serializes active ProgramProfile policy fields into ARTEX_PROGRAM_*
+// environment variables so Python scripts, Bash commands, and Playwright bridges enforce full 14-field parity.
+func ExportProgramProfileEnv(p *db.ProgramProfile, dryRun bool) []string {
+	var env []string
+	if p != nil {
+		if strings.TrimSpace(p.Platform) != "" {
+			env = append(env, "ARTEX_PROGRAM_PLATFORM="+strings.TrimSpace(p.Platform))
+		}
+		if strings.TrimSpace(p.Handle) != "" {
+			env = append(env, "ARTEX_PROGRAM_HANDLE="+strings.TrimSpace(p.Handle))
+		}
+		if len(p.Scope) > 0 {
+			env = append(env, "ARTEX_PROGRAM_SCOPE="+strings.Join(p.Scope, ","))
+		}
+		if len(p.Excluded) > 0 {
+			env = append(env, "ARTEX_PROGRAM_EXCLUDED="+strings.Join(p.Excluded, ","))
+		}
+		if len(p.ScannersAllowed) > 0 {
+			env = append(env, "ARTEX_PROGRAM_SCANNERS_ALLOWED="+strings.Join(p.ScannersAllowed, ","))
+		}
+		if len(p.AllowedHosts) > 0 {
+			env = append(env, "ARTEX_PROGRAM_ALLOWED_HOSTS="+strings.Join(p.AllowedHosts, ","))
+		}
+		if len(p.DeniedHosts) > 0 {
+			env = append(env, "ARTEX_PROGRAM_DENIED_HOSTS="+strings.Join(p.DeniedHosts, ","))
+		}
+		if p.WindowStart != "" && p.WindowEnd != "" {
+			env = append(env, "ARTEX_PROGRAM_WINDOW_START="+p.WindowStart, "ARTEX_PROGRAM_WINDOW_END="+p.WindowEnd)
+		}
+		if strings.TrimSpace(p.Timezone) != "" {
+			env = append(env, "ARTEX_PROGRAM_TIMEZONE="+strings.TrimSpace(p.Timezone))
+		}
+		if p.AllowRace {
+			env = append(env, "ARTEX_PROGRAM_ALLOW_RACE=1")
+		}
+		if p.DryRun {
+			dryRun = true
+		}
+		if p.RPS > 0 {
+			env = append(env, "ARTEX_PROGRAM_MAX_RPS="+strconv.FormatFloat(p.RPS, 'f', -1, 64))
+		}
+		if p.MaxConcurrent > 0 {
+			env = append(env, "ARTEX_PROGRAM_MAX_CONCURRENT="+strconv.Itoa(p.MaxConcurrent))
+		}
+	}
+	if dryRun {
+		env = append(env, "ARTEX_PROGRAM_DRY_RUN=1")
+	}
+	return env
+}
+
+// checkProgramScannerAllowed validates a scanner/tool name against ProgramProfile.ScannersAllowed when non-empty.
+func (t *ToolSet) checkProgramScannerAllowed(scanner string) error {
+	if t == nil || t.programProfile == nil || len(t.programProfile.ScannersAllowed) == 0 {
+		return nil
+	}
+	target := strings.ToLower(strings.TrimSpace(scanner))
+	if target == "" {
+		return nil
+	}
+	for _, allowed := range t.programProfile.ScannersAllowed {
+		a := strings.ToLower(strings.TrimSpace(allowed))
+		if a == "" {
+			continue
+		}
+		if a == "*" || a == "all" || a == target || strings.Contains(a, target) || strings.Contains(target, a) {
+			return nil
+		}
+	}
+	return fmt.Errorf("Program Profile scanners_allowed 禁止使用扫描器 %q（允许清单: %v）", scanner, t.programProfile.ScannersAllowed)
 }

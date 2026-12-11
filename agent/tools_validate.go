@@ -274,37 +274,43 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 				if rt := t.CRSRuntime(); len(res.Credentials) > 0 {
 					for _, cr := range res.Credentials {
 						prov := strings.ToUpper(cr.Provider)
+						akHdr, skHdr, stHdr := "X-AWS-AccessKeyId", "X-AWS-SecretAccessKey", "X-AWS-SessionToken"
+						akCap, skCap, stCap := "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"
+						if strings.EqualFold(cr.Provider, "alibaba") {
+							akHdr, skHdr, stHdr = "X-Alibaba-AccessKeyId", "X-Alibaba-SecretAccessKey", "X-Alibaba-SecurityToken"
+							akCap, skCap, stCap = "ALIBABA_ACCESS_KEY_ID", "ALIBABA_SECRET_ACCESS_KEY", "ALIBABA_SECURITY_TOKEN"
+						}
 						if ak := cr.Fields["AccessKeyId"]; ak != "" {
-							yields = append(yields, Capability{Type: "SECRET", Key: "AWS_ACCESS_KEY_ID", Value: ak})
+							yields = append(yields, Capability{Type: "SECRET", Key: akCap, Value: ak})
 							if rt != nil {
 								rt.RecordAuthArtifact(CRSAuthArtifact{
 									Kind:          "api_key",
 									PrincipalTier: "cloud_" + cr.Provider,
-									Header:        "X-AWS-AccessKeyId",
+									Header:        akHdr,
 									Value:         ak,
 									OriginURL:     a.URL,
 								})
 							}
 						}
 						if sk := cr.Fields["SecretAccessKey"]; sk != "" {
-							yields = append(yields, Capability{Type: "SECRET", Key: "AWS_SECRET_ACCESS_KEY", Value: sk})
+							yields = append(yields, Capability{Type: "SECRET", Key: skCap, Value: sk})
 							if rt != nil {
 								rt.RecordAuthArtifact(CRSAuthArtifact{
 									Kind:          "api_key",
 									PrincipalTier: "cloud_" + cr.Provider,
-									Header:        "X-AWS-SecretAccessKey",
+									Header:        skHdr,
 									Value:         sk,
 									OriginURL:     a.URL,
 								})
 							}
 						}
 						if st := cr.Fields["SessionToken"]; st != "" {
-							yields = append(yields, Capability{Type: "SECRET", Key: "AWS_SESSION_TOKEN", Value: st})
+							yields = append(yields, Capability{Type: "SECRET", Key: stCap, Value: st})
 							if rt != nil {
 								rt.RecordAuthArtifact(CRSAuthArtifact{
 									Kind:          "bearer",
 									PrincipalTier: "cloud_" + cr.Provider,
-									Header:        "X-AWS-SessionToken",
+									Header:        stHdr,
 									Value:         st,
 									OriginURL:     a.URL,
 								})
@@ -321,6 +327,40 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 									OriginURL:     a.URL,
 								})
 							}
+						}
+						if saTok := cr.Fields["sa_token"]; saTok != "" {
+							yields = append(yields, Capability{Type: "SECRET", Key: "K8S_SA_TOKEN", Value: saTok})
+							if rt != nil {
+								rt.RecordAuthArtifact(CRSAuthArtifact{
+									Kind:          "bearer",
+									PrincipalTier: "cloud_k8s",
+									Header:        "Authorization",
+									Value:         "Bearer " + saTok,
+									OriginURL:     a.URL,
+								})
+							}
+						}
+						if camJSON := cr.Fields["cam_json"]; camJSON != "" {
+							var camObj struct {
+								TmpSecretId  string `json:"TmpSecretId"`
+								TmpSecretKey string `json:"TmpSecretKey"`
+								Token        string `json:"Token"`
+							}
+							if json.Unmarshal([]byte(camJSON), &camObj) == nil && camObj.TmpSecretId != "" {
+								yields = append(yields, Capability{Type: "SECRET", Key: "TENCENT_TMP_SECRET_ID", Value: camObj.TmpSecretId})
+								if rt != nil {
+									rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "api_key", PrincipalTier: "cloud_tencent", Header: "X-Tencent-SecretId", Value: camObj.TmpSecretId, OriginURL: a.URL})
+									if camObj.TmpSecretKey != "" {
+										rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "api_key", PrincipalTier: "cloud_tencent", Header: "X-Tencent-SecretKey", Value: camObj.TmpSecretKey, OriginURL: a.URL})
+									}
+									if camObj.Token != "" {
+										rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "bearer", PrincipalTier: "cloud_tencent", Header: "X-Tencent-Token", Value: camObj.Token, OriginURL: a.URL})
+									}
+								}
+							}
+						}
+						if metaJSON := cr.Fields["metadata_json"]; metaJSON != "" {
+							yields = append(yields, Capability{Type: "SECRET", Key: prov + "_METADATA_SECRET", Value: cr.Provider})
 						}
 					}
 				}

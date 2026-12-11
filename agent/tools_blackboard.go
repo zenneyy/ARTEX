@@ -607,19 +607,35 @@ func selectChainBridgePlan(inc IncompleteExploitChain) (SpecialistRole, string, 
 		case strings.Contains(k, "BASE_ADDRESS") || strings.Contains(k, "KASLR") || strings.Contains(k, "CANARY") || strings.Contains(k, "MEMORY"):
 			role = RoleDebuggerTriage
 			dim = dimMemory
-			actions = append(actions, fmt.Sprintf("%s (locate info leak or inspect runtime layout via dbg_launch_and_inspect / forge_concolic_solve_path / cpg_trace_taint)", k))
+			actions = append(actions, fmt.Sprintf("%s (locate info leak or inspect runtime layout via debugger_triage_binary / forge_concolic_solve_path / cpg_scan_taint_paths)", k))
 		case strings.Contains(k, "INTERNAL_ACCESS") || strings.Contains(k, "SSRF") || strings.Contains(k, "METADATA") || strings.Contains(k, "SERVICE_ACCESS") || strings.Contains(k, "LATERAL"):
 			dim = dimSSRF
-			actions = append(actions, fmt.Sprintf("%s (probe SSRF/internal pivot via web_validate_ssrf / cloud_audit_surface / k8s_surface_audit / infra_middleware_audit)", k))
+			actions = append(actions, fmt.Sprintf("%s (probe SSRF/internal pivot via web_pivot_cloud_ssrf / cloud_audit_surface / k8s_surface_audit / infra_middleware_audit)", k))
+		case strings.Contains(k, "CLOUD_IAM") || strings.Contains(k, "ROLE_ESCALATION") || strings.Contains(k, "ROLE_ASSUME"):
+			role = RoleRecon
+			dim = dimPrivesc
+			actions = append(actions, fmt.Sprintf("%s (enumerate IAM AssumeRole/PassRole & cloud storage ACLs via cloud_audit_surface / web_pivot_cloud_ssrf)", k))
+		case strings.Contains(k, "K8S_CONTROL") || strings.Contains(k, "CONTAINER_ESCAPE") || strings.Contains(k, "CLUSTER"):
+			role = RoleRecon
+			dim = dimPrivesc
+			actions = append(actions, fmt.Sprintf("%s (audit K8s API/Kubelet/etcd & container escape posture via k8s_surface_audit)", k))
+		case strings.Contains(k, "MOBILE_JNI") || strings.Contains(k, "NATIVE_SO"):
+			role = RoleDebuggerTriage
+			dim = dimMemory
+			actions = append(actions, fmt.Sprintf("%s (extract JNI exports & fuzz native .so binary via mobile_apk_audit / fuzz_start_daemon / forge_concolic_solve_path)", k))
+		case strings.Contains(k, "HTTP_ENDPOINT"):
+			role = RoleRecon
+			dim = dimRecon
+			actions = append(actions, fmt.Sprintf("%s (enumerate/verify HTTP endpoint via web_crawl_state_graph / web_crawl_spa / api_contract)", k))
 		case strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET") || strings.Contains(k, "CREDENTIAL") || strings.Contains(k, "AUTH"):
 			if inc.GoalPrimitive.Class == ClassLateralMovement || inc.GoalPrimitive.Class == ClassPrivEsc || inc.GoalPrimitive.Class == ClassCredentialReuse {
 				role = RoleExploitArchitect
 				dim = dimCredReuse
-				actions = append(actions, fmt.Sprintf("%s (audit JWT/auth bypass, harvest secrets via jsmap_scan / auth_request / cli_ingest_scan_output)", k))
+				actions = append(actions, fmt.Sprintf("%s (audit JWT/auth bypass, harvest secrets via js_audit / api_recon_harvest_static / auth_request / cli_ingest_scan_output)", k))
 			} else {
 				role = RoleRecon
 				dim = dimInfoLeak
-				actions = append(actions, fmt.Sprintf("%s (enumerate secrets/tokens/configs across JS bundles, API schemas, and env leaks)", k))
+				actions = append(actions, fmt.Sprintf("%s (enumerate secrets/tokens/configs across JS bundles, API schemas, and env leaks via js_audit / api_recon_harvest_static)", k))
 			}
 		default:
 			actions = append(actions, fmt.Sprintf("%s (hunt prerequisite capability to unblock %s)", k, inc.GoalPrimitive.Class))

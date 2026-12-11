@@ -93,10 +93,12 @@ def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "def
 
 
 def audit_kubelet(host: str, port: int = 10250) -> dict:
-    for scheme in ("https", "http"):
-        pods = _http_get(f"{scheme}://{host}:{port}/pods")
-        if pods.get("status") == 200 and ('"PodList"' in pods.get("body", "") or '"items"' in pods.get("body", "")):
-            return {"url": pods["url"], "unauth_pods_exposed": True, "sample": pods["body"][:400]}
+    for p in (port, 10255):
+        for scheme in ("https", "http"):
+            for ep in ("/pods", "/runningpods/"):
+                pods = _http_get(f"{scheme}://{host}:{p}{ep}")
+                if pods.get("status") == 200 and ('"PodList"' in pods.get("body", "") or '"items"' in pods.get("body", "")):
+                    return {"url": pods["url"], "port": p, "unauth_pods_exposed": True, "sample": pods["body"][:400]}
     return {"unauth_pods_exposed": False}
 
 
@@ -122,14 +124,55 @@ def audit_etcd(host: str, port: int = 2379) -> dict:
 
 
 def audit_docker_tcp(host: str, port: int = 2375) -> dict:
-    ver = _http_get(f"http://{host}:{port}/version")
-    if ver.get("status") == 200 and "ApiVersion" in ver.get("body", ""):
-        ps = _http_get(f"http://{host}:{port}/containers/json?all=1")
-        return {"url": ver["url"], "unauth_docker_api": True, "containers_readable": ps.get("status") == 200}
+    candidates = [(port, "http")]
+    if port == 2375:
+        candidates.append((2376, "https"))
+    for p, scheme in candidates:
+        ver = _http_get(f"{scheme}://{host}:{p}/version")
+        if ver.get("status") == 200 and "ApiVersion" in ver.get("body", ""):
+            ps = _http_get(f"{scheme}://{host}:{p}/containers/json?all=1")
+            return {"url": ver["url"], "port": p, "tls": scheme == "https", "unauth_docker_api": True, "containers_readable": ps.get("status") == 200}
     return {"unauth_docker_api": False}
 
 
 def audit_local_container_escape_posture() -> dict:
+    """Read-only inspection of current Linux/container isolation capabilities (CAP_SYS_ADMIN, CAP_SYS_PTRACE, CAP_NET_ADMIN, docker.sock, SA token)."""
+    cap_eff = ""
+    has_cap_sys_admin = False
+    has_cap_ptrace = False
+    has_cap_net_admin = False
+    if os.path.isfile("/proc/self/status"):
+        try:
+            txt = open("/proc/self/status", "r", encoding="utf-8", errors="replace").read()
+            m = re.search(r"^CapEff:\s*([0-9a-fA-F]+)", txt, re.M)
+            if m:
+                cap_eff = m.group(1)
+                cap_val = int(cap_eff, 16)
+                has_cap_net_admin = bool(cap_val & (1 << 12))
+                has_cap_ptrace = bool(cap_val & (1 << 19))
+                has_cap_sys_admin = bool(cap_val & (1 << 21))
+        except Exception:
+            pass
+    sa_tok = ""
+    sa_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+    if os.path.isfile(sa_path):
+        try:
+            sa_tok = open(sa_path, "r", encoding="utf-8", errors="replace").read().strip()
+        except Exception:
+            pass
+    docker_sock = os.path.exists("/var/run/docker.sock")
+    crio_sock = os.path.exists("/var/run/crio/crio.sock") or os.path.exists("/run/containerd/containerd.sock")
+    host_pid = os.path.exists("/proc/1/root") and os.path.samefile("/proc/1/root", "/") if hasattr(os, "samefile") else False
+    return {
+        "cap_eff": cap_eff,
+        "has_cap_sys_admin": has_cap_sys_admin,
+        "has_cap_ptrace": has_cap_ptrace,
+        "has_cap_net_admin": has_cap_net_admin,
+        "docker_sock_mounted": docker_sock,
+        "container_runtime_sock_mounted": crio_sock,
+        "host_pid_shared": host_pid,
+        "service_account_token_present": bool(sa_tok),
+    }
     """Read-only inspection of current Linux/container isolation capabilities (CAP_SYS_ADMIN, docker.sock, SA token)."""
     cap_eff = ""
     has_cap_sys_admin = False

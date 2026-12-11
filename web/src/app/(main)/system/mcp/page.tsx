@@ -137,8 +137,8 @@ const mcpPresets: MCPPreset[] = [
     description: "桥接 150+ 安全工具（nmap/sqlmap/metasploit/nuclei/ghidra…），AI 统一调度。",
     transport: "stdio",
     command: "python3",
-    args: "mcp-servers/hexstrike-ai/hexstrike_mcp.py --server http://127.0.0.1:5000",
-    requires: "先把 hexstrike-ai 克隆到 mcp-servers/ 并启动 hexstrike_server.py（:5000）",
+    args: "mcp-servers/hexstrike-ai/hexstrike_mcp.py --server http://127.0.0.1:8888",
+    requires: "先把 hexstrike-ai 克隆到 mcp-servers/ 并启动 hexstrike_server.py（:8888）",
   },
   {
     name: "fofa",

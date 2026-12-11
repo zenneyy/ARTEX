@@ -85,10 +85,17 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
                         "detail": "Role trust policy permits any AWS/cloud principal without ExternalId/Condition",
                     })
                 edges.append({"from": "*", "to": rname, "action": "sts:AssumeRole"})
-            elif isinstance(princ, dict) and princ.get("AWS"):
-                targets = princ["AWS"] if isinstance(princ["AWS"], list) else [princ["AWS"]]
-                for src in targets:
-                    edges.append({"from": str(src), "to": rname, "action": "sts:AssumeRole"})
+            elif isinstance(princ, dict):
+                aws_p = princ.get("AWS")
+                svc_p = princ.get("Service")
+                if aws_p:
+                    targets = aws_p if isinstance(aws_p, list) else [aws_p]
+                    for src in targets:
+                        edges.append({"from": str(src), "to": rname, "action": "sts:AssumeRole"})
+                if svc_p:
+                    svcs = svc_p if isinstance(svc_p, list) else [svc_p]
+                    for s in svcs:
+                        edges.append({"from": f"service:{s}", "to": rname, "action": "iam:PassRole"})
 
     for pol in policies:
         pname = str(pol.get("PolicyName") or pol.get("name") or "inline_policy")
@@ -106,14 +113,17 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
                 acts = [acts]
             res = st.get("Resource") or "*"
             matched = [a for a in acts if a in PRIVESC_ACTIONS or a in ("*", "iam:*")]
-            if matched and (res == "*" or (isinstance(res, list) and "*" in res)):
+            if matched and (res == "*" or (isinstance(res, list) and "*") or "role" in str(res).lower()):
                 findings.append({
                     "severity": "HIGH",
                     "type": "iam_privesc_permission_wildcard",
                     "resource": pname,
                     "actions": matched,
-                    "detail": f"Wildcard resource privilege escalation action(s) granted: {matched}",
+                    "detail": f"Privilege escalation action(s) granted: {matched}",
                 })
+                if "iam:PassRole" in matched:
+                    edges.append({"from": pname, "to": "service:lambda.amazonaws.com", "action": "iam:PassRole"})
+                    edges.append({"from": pname, "to": "service:ec2.amazonaws.com", "action": "iam:PassRole"})
 
     # BFS shortest chain over assume-role edges
     adj = {}
@@ -270,19 +280,39 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
         warnings.append("ASIA_temporary_key_missing_session_token")
 
     region = str(env_creds.get("AWS_DEFAULT_REGION") or "us-east-1")
-    ident = _aws_signed_get(f"https://sts.{region}.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15", env_creds, "sts")
-    roles_res = _aws_signed_get("https://iam.amazonaws.com/?Action=ListRoles&Version=2010-05-08&MaxItems=25", env_creds, "iam")
+    regions = [region] + [r for r in ("us-east-1", "us-west-2", "eu-west-1", "ap-southeast-1") if r != region]
+    ident = _aws_signed_get(f"https://sts.{regions[0]}.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15", env_creds, "sts")
+    # Paginated IAM ListRoles
+    discovered_roles = []
+    roles_res = {"status": 0}
+    marker = ""
+    for _ in range(3):
+        m_q = f"&Marker={urllib.parse.quote(marker)}" if marker else ""
+        roles_res = _aws_signed_get(f"https://iam.amazonaws.com/?Action=ListRoles&Version=2010-05-08&MaxItems=50{m_q}", env_creds, "iam")
+        if roles_res.get("status") != 200:
+            break
+        rb = roles_res.get("body", "")
+        discovered_roles.extend(re.findall(r"<Arn>(arn:aws:iam::[^<]+)</Arn>", rb))
+        if _extract_xml_tag(rb, "IsTruncated").lower() != "true":
+            break
+        marker = _extract_xml_tag(rb, "Marker")
+        if not marker:
+            break
+    discovered_roles = list(dict.fromkeys(discovered_roles))[:25]
     s3_res = _aws_signed_get("https://s3.amazonaws.com/", env_creds, "s3")
+    region_ec2 = {}
+    for rg in regions[:2]:
+        r_creds = dict(env_creds, AWS_DEFAULT_REGION=rg)
+        ec2_res = _aws_signed_get(f"https://ec2.{rg}.amazonaws.com/?Action=DescribeInstances&Version=2016-11-15&MaxResults=5", r_creds, "ec2")
+        region_ec2[rg] = ec2_res.get("status")
 
     caller_arn = _extract_xml_tag(ident.get("body", ""), "Arn") if ident.get("status") == 200 else ""
-    discovered_roles = []
-    if roles_res.get("status") == 200:
-        discovered_roles = re.findall(r"<Arn>(arn:aws:iam::[^<]+)</Arn>", roles_res.get("body", ""))[:10]
 
     assume_pivots = []
+    assumed_hop_creds = []
     visited_arns = {caller_arn} if caller_arn else set()
     bfs = deque()
-    for r_arn in (assume_roles or []) + discovered_roles[:6]:
+    for r_arn in (assume_roles or []) + discovered_roles[:8]:
         if r_arn and r_arn not in visited_arns:
             bfs.append((r_arn, env_creds, 1, caller_arn or "root_creds"))
 
@@ -292,7 +322,7 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
             continue
         visited_arns.add(r_arn)
         q = urllib.parse.urlencode({"Action": "AssumeRole", "RoleArn": r_arn, "RoleSessionName": f"artexHop{hop_depth}", "Version": "2011-06-15"})
-        ares = _aws_signed_get(f"https://sts.{region}.amazonaws.com/?{q}", cur_creds, "sts")
+        ares = _aws_signed_get(f"https://sts.{regions[0]}.amazonaws.com/?{q}", cur_creds, "sts")
         body_a = ares.get("body", "")
         if ares.get("status") == 200 and "<AccessKeyId>" in body_a:
             new_ak = _extract_xml_tag(body_a, "AccessKeyId")
@@ -303,7 +333,7 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
                 "AWS_ACCESS_KEY_ID": new_ak,
                 "AWS_SECRET_ACCESS_KEY": new_sk,
                 "AWS_SESSION_TOKEN": new_st,
-                "AWS_DEFAULT_REGION": region,
+                "AWS_DEFAULT_REGION": regions[0],
             }
             sub_roles_res = _aws_signed_get("https://iam.amazonaws.com/?Action=ListRoles&Version=2010-05-08&MaxItems=25", hop_creds, "iam")
             sub_s3_res = _aws_signed_get("https://s3.amazonaws.com/", hop_creds, "s3")
@@ -325,6 +355,13 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
                 "sub_s3_status": sub_s3_res.get("status"),
                 "discovered_child_roles": sub_roles,
             })
+            assumed_hop_creds.append({
+                "role_arn": assumed_arn,
+                "access_key_id": new_ak,
+                "secret_access_key": new_sk,
+                "session_token": new_st,
+                "region": regions[0],
+            })
             if hop_depth < max_depth and new_ak and new_sk:
                 for sr in sub_roles[:4]:
                     if sr not in visited_arns:
@@ -336,13 +373,15 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
         "iam_roles_status": roles_res.get("status"),
         "discovered_roles": discovered_roles,
         "s3_list_status": s3_res.get("status"),
+        "ec2_region_statuses": region_ec2,
         "assume_role_pivots": assume_pivots,
+        "assumed_hop_creds": assumed_hop_creds,
         "warnings": warnings,
     }
 
 
 def run_live_gcp_azure_enum(cfg: dict) -> dict:
-    """Read-only GCP Cloud Resource Manager / Azure ARM enumeration when OAuth bearer tokens are supplied."""
+    """Read-only GCP Cloud Resource Manager / GCS & Azure ARM Storage/KeyVault enumeration when OAuth bearer tokens are supplied."""
     out = {}
     gcp_tok = str(cfg.get("gcp_token") or "").strip()
     if gcp_tok:
@@ -353,7 +392,20 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
         )
         try:
             with _guarded_urlopen(req, timeout=6.0) as resp:
-                out["gcp"] = {"status": resp.status, "projects_sample": resp.read(8192).decode("utf-8", errors="replace")}
+                raw_p = resp.read(8192).decode("utf-8", errors="replace")
+                out["gcp"] = {"status": resp.status, "projects_sample": raw_p}
+                try:
+                    pdoc = json.loads(raw_p)
+                    for proj in (pdoc.get("projects") or [])[:2]:
+                        pid = proj.get("projectId")
+                        if pid:
+                            burl = f"https://storage.googleapis.com/storage/v1/b?project={urllib.parse.quote(str(pid))}"
+                            breq = urllib.request.Request(burl, headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": "ARTEX-CloudAudit/2.0"})
+                            with _guarded_urlopen(breq, timeout=5.0) as br:
+                                out["gcp"]["gcs_buckets_status"] = br.status
+                                out["gcp"]["gcs_buckets_sample"] = br.read(4096).decode("utf-8", errors="replace")
+                except Exception:
+                    pass
         except Exception as e:
             out["gcp"] = {"status": 0, "error": str(e)}
     az_tok = str(cfg.get("azure_token") or "").strip()
@@ -365,7 +417,20 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
         )
         try:
             with _guarded_urlopen(req, timeout=6.0) as resp:
-                out["azure"] = {"status": resp.status, "subscriptions_sample": resp.read(8192).decode("utf-8", errors="replace")}
+                raw_s = resp.read(8192).decode("utf-8", errors="replace")
+                out["azure"] = {"status": resp.status, "subscriptions_sample": raw_s}
+                try:
+                    sdoc = json.loads(raw_s)
+                    for sub in (sdoc.get("value") or [])[:2]:
+                        sid = sub.get("subscriptionId")
+                        if sid:
+                            rg_url = f"https://management.azure.com/subscriptions/{urllib.parse.quote(str(sid))}/resources?api-version=2021-04-01"
+                            rg_req = urllib.request.Request(rg_url, headers={"Authorization": f"Bearer {az_tok}", "User-Agent": "ARTEX-CloudAudit/2.0"})
+                            with _guarded_urlopen(rg_req, timeout=5.0) as rr:
+                                out["azure"]["resources_status"] = rr.status
+                                out["azure"]["resources_sample"] = rr.read(4096).decode("utf-8", errors="replace")
+                except Exception:
+                    pass
         except Exception as e:
             out["azure"] = {"status": 0, "error": str(e)}
     return out

@@ -190,5 +190,8 @@ func TaskScopedPythonEnv(taskID int64) []string {
 	if pol.MaxRequestsPerSec > 0 {
 		extra = append(extra, "ARTEX_PROGRAM_MAX_RPS="+strconv.FormatFloat(pol.MaxRequestsPerSec, 'f', -1, 64))
 	}
+	if prof := GetTaskProgramProfile(taskID); prof != nil && !prof.IsZero() {
+		extra = append(extra, ExportProgramProfileEnv(prof, prof.DryRun)...)
+	}
 	return extra
 }

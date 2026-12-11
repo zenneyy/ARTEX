@@ -128,10 +128,10 @@ if (_strstr) {
     });
 }
 
-// 6. Native BoringSSL / Cronet SSL_CTX_set_custom_verify hook (libflutter / libcronet / libssl)
-['libssl.so', 'libflutter.so', 'libcronet.so', 'libsscronet.so'].forEach(function (libName) {
+// 6. Native BoringSSL / Cronet SSL_CTX_set_custom_verify + dynamic dlopen/openat hooks
+function hookSslMod(libName) {
     var mod = Process.findModuleByName(libName);
-    if (!mod) return;
+    if (!mod) return false;
     var sym = Module.findExportByName(libName, 'SSL_CTX_set_custom_verify') || Module.findExportByName(libName, 'SSL_set_custom_verify');
     if (sym) {
         Interceptor.attach(sym, {
@@ -141,8 +141,37 @@ if (_strstr) {
                 send({event: 'pin_bypass', layer: 'boringssl_' + libName});
             }
         });
+        return true;
     }
+    return false;
+}
+['libssl.so', 'libflutter.so', 'libcronet.so', 'libsscronet.so'].forEach(hookSslMod);
+['dlopen', 'android_dlopen_ext'].forEach(function (dlSym) {
+    var dl = Module.findExportByName(null, dlSym);
+    if (!dl) return;
+    Interceptor.attach(dl, {
+        onEnter: function (args) { this.path = !args[0].isNull() ? (Memory.readCString(args[0]) || '') : ''; },
+        onLeave: function () {
+            if (this.path && /(flutter|cronet|ssl|jni)/i.test(this.path)) {
+                send({event: 'jni_dlopen', library: this.path});
+                ['libssl.so', 'libflutter.so', 'libcronet.so', 'libsscronet.so'].forEach(hookSslMod);
+            }
+        }
+    });
 });
+var _openat = Module.findExportByName(null, 'openat');
+if (_openat) {
+    Interceptor.attach(_openat, {
+        onEnter: function (args) {
+            if (!args[1].isNull()) {
+                var fp = Memory.readCString(args[1]) || '';
+                if (/\/(su|magisk|frida|maps|status)/i.test(fp)) {
+                    send({event: 'anti_frida_file_probe', path: fp});
+                }
+            }
+        }
+    });
+}
 """
 
 
@@ -266,6 +295,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
     exported_components = []
     intent_pocs = []
     jni_binaries = []
+    jadx_findings = []
     package_name = ""
 
     # Optional apktool decode for accurate XML manifest when present
@@ -281,6 +311,36 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
         except Exception:
             pass
 
+    # Optional jadx DEX->Java AST/sink scan when jadx binary is installed
+    jadx_bin = shutil.which("jadx")
+    if jadx_bin:
+        jadx_dir = os.path.join(work, "jadx_src")
+        try:
+            subprocess.run([jadx_bin, "-d", jadx_dir, "--no-res", "--no-imports", apk_path], timeout=90, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sink_pats = [
+                ("webview_js_bridge", re.compile(r"addJavascriptInterface\s*\(|setJavaScriptEnabled\s*\(\s*true")),
+                ("weak_ssl_trust", re.compile(r"checkServerTrusted\s*\([^)]*\)\s*\{\s*\}|ALLOW_ALL_HOSTNAME_VERIFIER|setHostnameVerifier")),
+                ("dynamic_dex_load", re.compile(r"DexClassLoader|PathClassLoader|System\.loadLibrary")),
+                ("crypto_ecb_or_hardcoded", re.compile(r"AES/ECB|SecretKeySpec\s*\(\"")),
+            ]
+            for jdp, _, jfns in os.walk(jadx_dir):
+                for jfn in jfns:
+                    if not jfn.endswith(".java"):
+                        continue
+                    jfp = os.path.join(jdp, jfn)
+                    try:
+                        jtxt = open(jfp, "r", encoding="utf-8", errors="replace").read()
+                    except Exception:
+                        continue
+                    for s_kind, s_re in sink_pats:
+                        if s_re.search(jtxt):
+                            jadx_findings.append({"kind": s_kind, "file": os.path.relpath(jfp, jadx_dir)})
+                    for um in re.findall(r'https?://[A-Za-z0-9.\-_/:?=&%#]{6,180}', jtxt):
+                        if not any(b in um for b in ("schemas.android.com", "w3.org", "apache.org")):
+                            urls.add(um)
+        except Exception:
+            pass
+
     dissector = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "forge", "scripts", "binary_dissector.py"))
 
     with zipfile.ZipFile(apk_path, "r") as zf:
@@ -289,6 +349,15 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
             if info.file_size > 32 * 1024 * 1024:
                 continue
             raw = zf.read(name)
+
+            if name == "resources.arsc":
+                for s in _extract_ascii_strings(raw, min_len=6)[:200]:
+                    if s.startswith(("http://", "https://")) and not any(b in s for b in ("schemas.android.com", "w3.org")):
+                        urls.add(s)
+                    for lbl, pat in SECRET_RE:
+                        m = pat.search(s.encode("utf-8", errors="ignore"))
+                        if m:
+                            secrets.append({"type": lbl, "file": name, "snippet": m.group(0).decode("ascii", errors="ignore")[:40]})
 
             if name == "AndroidManifest.xml" and not manifest_text:
                 if raw.lstrip().startswith(b"<"):
@@ -344,18 +413,16 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 harness_path = ""
                 if has_jni:
                     harness_c = os.path.join(jni_dir, os.path.basename(out_so) + "_jni_harness.c")
-                    decl_lines = "\n".join(
-                        f"__attribute__((weak)) extern void *{sym}(void *env, void *obj, ...);"
-                        for sym in java_exports[:16]
-                    )
-                    call_lines = "\n    ".join(
-                        f"if ({sym}) {{ (void){sym}(&env, NULL, jstr_in, jarr_in); }}"
-                        for sym in java_exports[:16]
-                    ) or "/* Add resolved Java_* calls or dlopen()/dlsym() target */"
+                    so_esc = out_so.replace("\\", "\\\\").replace('"', '\\"')
+                    sym_list = ", ".join(f'"{s}"' for s in java_exports[:24])
                     with open(harness_c, "w", encoding="utf-8") as hf:
                         hf.write(
-                            "/* ARTEX QEMU User-Mode / libFuzzer Functional JNI Harness */\n"
-                            "#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <string.h>\n"
+                            "/* ARTEX QEMU User-Mode / libFuzzer Functional JNI Harness (dlopen/dlsym) */\n"
+                            "#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n#include <stdio.h>\n#include <string.h>\n#include <dlfcn.h>\n"
+                            "#ifndef ARTEX_JNI_SO_PATH\n"
+                            f'#define ARTEX_JNI_SO_PATH "{so_esc}"\n'
+                            "#endif\n"
+                            "typedef void *(*jni_java_fn)(void *env, void *obj, ...);\n"
                             "static const uint8_t *g_fuzz_data = NULL;\n"
                             "static size_t g_fuzz_size = 0;\n"
                             "static char g_cstr[4096];\n"
@@ -367,21 +434,54 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                             "static void *stub_Noop(void *env, ...) { (void)env; return NULL; }\n"
                             "typedef struct { void *fn_table[236]; } ArtexJNINativeInterface;\n"
                             "typedef struct { const ArtexJNINativeInterface *functions; } ArtexJNIEnv;\n"
-                            f"{decl_lines}\n"
-                            "extern int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n"
+                            "static void *g_dl = NULL;\n"
+                            "static jni_java_fn g_fns[24];\n"
+                            f"static const char *g_syms[] = {{{sym_list}}};\n"
+                            "static const size_t g_num_syms = sizeof(g_syms) / sizeof(g_syms[0]);\n"
+                            "static void artex_init_jni(void) {\n"
+                            "    if (g_dl) return;\n"
+                            '    const char *p = getenv("ARTEX_JNI_SO_PATH");\n'
+                            "    if (!p || !*p) p = ARTEX_JNI_SO_PATH;\n"
+                            "    g_dl = dlopen(p, RTLD_NOW | RTLD_LOCAL);\n"
+                            "    if (!g_dl) return;\n"
+                            "    for (size_t i = 0; i < g_num_syms && i < 24; i++) {\n"
+                            "        g_fns[i] = (jni_java_fn)dlsym(g_dl, g_syms[i]);\n"
+                            "    }\n"
+                            "}\n"
+                            "int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {\n"
+                            "    artex_init_jni();\n"
                             "    g_fuzz_data = data; g_fuzz_size = size;\n"
                             "    static ArtexJNINativeInterface vtbl;\n"
-                            "    for (int i = 0; i < 236; i++) vtbl.fn_table[i] = (void*)stub_Noop;\n"
-                            "    vtbl.fn_table[169] = (void*)stub_GetStringUTFChars;\n"
-                            "    vtbl.fn_table[170] = (void*)stub_ReleaseStringUTFChars;\n"
-                            "    vtbl.fn_table[171] = (void*)stub_GetArrayLength;\n"
-                            "    vtbl.fn_table[184] = (void*)stub_GetByteArrayElements;\n"
-                            "    vtbl.fn_table[192] = (void*)stub_ReleaseByteArrayElements;\n"
+                            "    static int vtbl_init = 0;\n"
+                            "    if (!vtbl_init) {\n"
+                            "        for (int i = 0; i < 236; i++) vtbl.fn_table[i] = (void*)stub_Noop;\n"
+                            "        vtbl.fn_table[169] = (void*)stub_GetStringUTFChars;\n"
+                            "        vtbl.fn_table[170] = (void*)stub_ReleaseStringUTFChars;\n"
+                            "        vtbl.fn_table[171] = (void*)stub_GetArrayLength;\n"
+                            "        vtbl.fn_table[184] = (void*)stub_GetByteArrayElements;\n"
+                            "        vtbl.fn_table[192] = (void*)stub_ReleaseByteArrayElements;\n"
+                            "        vtbl_init = 1;\n"
+                            "    }\n"
                             "    ArtexJNIEnv env = { &vtbl };\n"
                             "    void *jstr_in = (void*)&g_cstr; void *jarr_in = (void*)data;\n"
-                            f"    {call_lines}\n"
+                            "    for (size_t i = 0; i < g_num_syms && i < 24; i++) {\n"
+                            "        if (g_fns[i]) (void)g_fns[i](&env, NULL, jstr_in, jarr_in);\n"
+                            "    }\n"
                             "    return 0;\n"
                             "}\n"
+                            "#ifndef ARTEX_LIBFUZZER\n"
+                            "int main(int argc, char **argv) {\n"
+                            "    uint8_t buf[8192]; size_t n = 0;\n"
+                            "    if (argc > 1) {\n"
+                            '        FILE *fp = fopen(argv[1], "rb");\n'
+                            "        if (fp) { n = fread(buf, 1, sizeof(buf), fp); fclose(fp); }\n"
+                            "    } else {\n"
+                            '        n = fread(buf, 1, sizeof(buf), stdin);\n'
+                            "    }\n"
+                            "    if (n == 0) { memcpy(buf, \"ARTEX_JNI_SMOKE\", 15); n = 15; }\n"
+                            "    return LLVMFuzzerTestOneInput(buf, n);\n"
+                            "}\n"
+                            "#endif\n"
                         )
                     harness_path = harness_c
                 qemu_bin = shutil.which("qemu-aarch64-static") if "arm64" in name else (shutil.which("qemu-arm-static") if "armeabi" in name else "")
@@ -470,13 +570,25 @@ def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_u
 
     frida_bin = shutil.which("frida")
     attempts = []
+    captured_urls = []
     if frida_bin and package:
+        frida_major = 16
+        try:
+            vr = subprocess.run([frida_bin, "--version"], capture_output=True, text=True, timeout=3)
+            mver = re.match(r"(\d+)", (vr.stdout or "").strip())
+            if mver:
+                frida_major = int(mver.group(1))
+        except Exception:
+            frida_major = 16
+        spawn_flag = ["-U"] if use_usb else ["-H", target_host]
+        spawn_cmd = [frida_bin, *spawn_flag, "-f", package, "-l", hook_path, "-q"]
+        if frida_major < 16:
+            spawn_cmd.append("--no-pause")
         strategies = [
-            ("usb_spawn", [frida_bin, "-U", "-f", package, "-l", hook_path, "--no-pause", "-q"] if use_usb else [frida_bin, "-H", target_host, "-f", package, "-l", hook_path, "-q"]),
-            ("usb_attach", [frida_bin, "-U", "-n", package, "-l", hook_path, "-q"]),
-            ("remote_spawn", [frida_bin, "-H", target_host, "-f", package, "-l", hook_path, "-q"]),
+            ("usb_spawn" if use_usb else "remote_spawn", spawn_cmd),
+            ("usb_attach" if use_usb else "remote_attach", [frida_bin, *spawn_flag, "-n", package, "-l", hook_path, "-q"]),
+            ("alt_remote_spawn" if use_usb else "alt_usb_spawn", [frida_bin, *(["-H", target_host] if use_usb else ["-U"]), "-f", package, "-l", hook_path, "-q"]),
         ]
-        captured_urls = []
         for s_name, cmd in strategies:
             try:
                 proc = subprocess.run(cmd, input="setTimeout(() => {}, 8000);\n", capture_output=True, text=True, timeout=10)

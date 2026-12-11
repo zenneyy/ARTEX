@@ -192,6 +192,8 @@ var toolPathRules = map[string]toolPathSpec{
 	"patch_diff":                   {readKeys: []string{"repo_dir", "project_dir", "file_path"}},
 	"mobile_apk_audit":             {readKeys: []string{"apk_path"}},
 	"smart_contract_audit":         {readKeys: []string{"project_dir"}},
+	"hexstrike_cloud_iac_trivy":    {readKeys: []string{"target_path"}},
+	"hexstrike_binary_forensics":   {readKeys: []string{"binary_path"}},
 }
 
 func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) (string, bool) {

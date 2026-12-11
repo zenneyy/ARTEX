@@ -519,3 +519,68 @@ func TestAPIFuzzOracle3_NoFalsePositiveAndStatelessAnon(t *testing.T) {
 		t.Fatalf("expected 2 real bfla_auth_bypass anomalies (X-Original-URL switch + 403->200 XFF bypass), got %d: %+v", len(sess.anomalies), sess.anomalies)
 	}
 }
+
+func TestPhase2_ProtobufWireAndRaceSlotNoDeadlock(t *testing.T) {
+	// Nested protobuf message + fixed32/fixed64/sint32 wire encoding
+	framed := serializeProtobufWireFrame(
+		map[string]any{
+			"id":     -5,
+			"ts":     1700000000,
+			"score":  3.5,
+			"nested": map[string]any{"role": "admin"},
+		},
+		[]apiProtoFieldSpec{
+			{Name: "id", FieldNum: 1, WireType: "sint32"},
+			{Name: "ts", FieldNum: 2, WireType: "fixed64"},
+			{Name: "score", FieldNum: 3, WireType: "float"},
+			{Name: "nested", FieldNum: 4, WireType: "message"},
+		},
+	)
+	if len(framed) < 15 || framed[0] != 0x00 {
+		t.Fatalf("unexpected gRPC frame output: %x", framed)
+	}
+
+	// Simulate MaxConcurrent=1 slot inside authFn during executeProbe -> checkParallelRaceDup must NOT deadlock
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, `{"credited":true}`)
+	}))
+	defer srv.Close()
+
+	sem := make(chan struct{}, 1)
+	mgr := NewAPIFuzzManager()
+	sess := &managedAPIFuzzSession{
+		sessionID:       "phase2_race_slot",
+		baseURL:         srv.URL,
+		allowRace:       true,
+		anonClient:      srv.Client(),
+		anomalyByDedup:  make(map[string]int),
+		baselineByEP:    make(map[string]int),
+		baselineBodies:  make(map[string]string),
+		ownerByPath:     make(map[string]*apiOwnerRecord),
+		anonBlocked:     make(map[string]bool),
+		authFailsByRole: make(map[string]int),
+		authFn: func(ctx context.Context, method, rawURL string) (bool, func(), string) {
+			select {
+			case sem <- struct{}{}:
+				return true, func() { <-sem }, ""
+			case <-time.After(1 * time.Second):
+				return false, nil, "deadlock_timeout"
+			}
+		},
+	}
+	res := mgr.executeProbe(context.Background(), sess, apiBrainProbe{
+		ProbeID:     "r1",
+		EndpointID:  "ep_race",
+		Method:      "POST",
+		Path:        "/api/redeem",
+		SessionRole: "anon",
+		OracleHint:  "race_idempotency",
+	})
+	if errMsg, _ := res["error"].(string); errMsg == "deadlock_timeout" {
+		t.Fatal("checkParallelRaceDup self-deadlocked on MaxConcurrent=1")
+	}
+	if len(sess.anomalies) == 0 {
+		t.Fatal("expected race_idempotency_conflict anomaly")
+	}
+}

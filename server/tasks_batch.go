@@ -4,8 +4,10 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -21,12 +23,19 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 		} `json:"items"`
 		SharedGoal     string `json:"shared_goal"`
 		LLMProfileID   *int64 `json:"llm_profile_id"`
-		Autopilot      *bool  `json:"autopilot"`
-		TimeoutSeconds int    `json:"timeout_seconds"`
+		Autopilot      *bool              `json:"autopilot"`
+		TimeoutSeconds int                `json:"timeout_seconds"`
+		ProgramProfile *db.ProgramProfile `json:"program_profile,omitempty"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
+	}
+	if req.ProgramProfile != nil {
+		if err := req.ProgramProfile.Normalize(); err != nil {
+			writeErr(w, 400, "program_profile 非法: "+err.Error())
+			return
+		}
 	}
 	if len(req.Items) == 0 {
 		writeErr(w, 400, "items 不能为空")
@@ -71,6 +80,7 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 		t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{
 			Name: strings.TrimSpace(it.Name), LLMProfileIDs: profiles,
 			TimeoutSeconds: timeout,
+			ProgramProfile: req.ProgramProfile,
 		})
 		if err != nil {
 			msg := err.Error()
@@ -79,6 +89,12 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 			}
 			results = append(results, itemResult{Index: i, Error: msg})
 			continue
+		}
+		if req.ProgramProfile != nil && !req.ProgramProfile.IsZero() {
+			if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+				agent.RegisterTaskProgramProfile(tid, req.ProgramProfile)
+				agent.ConfigureProgramRPS(tid, req.ProgramProfile.RPS)
+			}
 		}
 		// 与单任务创建同一条建后链：峰谷高峰期自动 peak_hold → launchTask
 		// （seed + 后台目标分解 + 引擎排队）→ 可选立即开启自主推进。

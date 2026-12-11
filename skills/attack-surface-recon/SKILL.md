@@ -66,3 +66,10 @@ tags:
 - 先被动后主动，先轻后重（避免一上来全端口+大字典触发封禁）；
 - 每个探测失败也落 fact（「子域 X 无解析」「端口 Y 滤包」），减少重复；
 - 识别到第三方资产/云托管边界时立即停手并记录。
+
+## 7. ARTEX 可执行工具路由（Closed-Loop Binding）
+
+- **工具自检**：开局先调 `hexstrike_status` / `host_tools` 确认外部 CLI（`katana`/`gau`/`arjun`/`feroxbuster`/`subfinder`/`httpx`/`nuclei`）可用性；缺失时自动切原生 Go 工具链。
+- **域名与端口测绘**：调 `dns_enum`（子域+AXFR）、`tls_inspect`（SAN/证书关联域名）、`vhost_probe`（并发虚拟主机）与 `service_fingerprint`，结果自动写入 `AssetStore`。
+- **Web 与 API 爬虫收敛**：调 `web_crawl_spa`、`web_crawl_state_graph`、`api_recon_harvest_static`、`hexstrike_web_surface`（`katana`/`gau`/`arjun`/`feroxbuster`），高优先级接口与参数自动入队 `CRSRuntime` 与 `APIFuzzManager`。
+- **自适应外围扫描与入库**：调 `cli_run_adapted`（遇 403/429 自动降速+轮换代理/UA）并配合 `cli_ingest_scan_output`；漏洞情报匹配调 `search_vulns` / `scan_with_nuclei`，最后调 `record_fact` 与 `list_untested_assets` 驱动下一波。

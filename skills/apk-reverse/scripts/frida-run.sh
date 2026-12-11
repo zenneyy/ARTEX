@@ -113,7 +113,10 @@ FRIDA_ARGS+=("$TARGET")
 FRIDA_ARGS+=("-l" "$SCRIPT_PATH")
 
 if [[ "$PAUSE" != "true" ]]; then
-    FRIDA_ARGS+=("--no-pause")
+    FRIDA_MAJOR=$(frida --version 2>/dev/null | cut -d. -f1 || echo "16")
+    if [[ "$FRIDA_MAJOR" =~ ^[0-9]+$ ]] && (( FRIDA_MAJOR < 16 )); then
+        FRIDA_ARGS+=("--no-pause")
+    fi
 fi
 
 echo "=== Frida 注入 ==="

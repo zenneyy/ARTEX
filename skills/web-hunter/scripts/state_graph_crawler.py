@@ -65,7 +65,7 @@ def _should_disable_chromium_sandbox() -> bool:
     return callable(geteuid) and geteuid() == 0
 
 
-def launch_browser(pw, headless=True, extra_args=None):
+def launch_browser(pw, headless=True, extra_args=None, proxy=None):
     """Launch Chromium browser using available system channel or bundled binary."""
     args = list(extra_args or [])
     default_flags = [
@@ -80,12 +80,15 @@ def launch_browser(pw, headless=True, extra_args=None):
         if default_flag not in args:
             args.append(default_flag)
 
+    launch_kw = {"headless": headless, "args": args}
+    if proxy:
+        launch_kw["proxy"] = {"server": proxy}
     try:
-        return pw.chromium.launch(channel="chrome", headless=headless, args=args)
+        return pw.chromium.launch(channel="chrome", **launch_kw)
     except Exception:
         pass
     try:
-        return pw.chromium.launch(headless=headless, args=args)
+        return pw.chromium.launch(**launch_kw)
     except Exception:
         pass
 
@@ -159,7 +162,8 @@ class StructuralDOMNormalizer:
 class StateGraphCrawler:
     def __init__(self, start_url: str, cookies: list = None, storage_origins: list = None, headers: dict = None,
                  max_states: int = MAX_STATES_PER_ORIGIN, max_depth: int = MAX_TRANSITION_DEPTH,
-                 headless: bool = True, login_url: str = "", username: str = "", password: str = "", totp_secret: str = ""):
+                 headless: bool = True, login_url: str = "", username: str = "", password: str = "", totp_secret: str = "",
+                 proxy: str = ""):
         self.start_url = start_url
         parsed = urlparse(start_url)
         self.base_origin = f"{parsed.scheme}://{parsed.netloc}"
@@ -173,6 +177,7 @@ class StateGraphCrawler:
         self.username = username or ""
         self.password = password or ""
         self.totp_secret = (totp_secret or "").strip()
+        self.proxy = (proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
 
         # Graph Data Structures G = (V, E)
         self.nodes = {}  # state_id -> dict(state_info)
@@ -191,7 +196,7 @@ class StateGraphCrawler:
             return self._run_urllib_fallback()
 
         with sync_playwright() as pw:
-            browser = launch_browser(pw, headless=self.headless)
+            browser = launch_browser(pw, headless=self.headless, proxy=self.proxy)
             context = browser.new_context(
                 ignore_https_errors=(os.environ.get("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1"),
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 ARTEX-Hunter/2.0"
@@ -380,6 +385,29 @@ class StateGraphCrawler:
                         walk(document);
                     }""", DESTRUCTIVE_PATTERNS.pattern)
 
+                    # Discover forms and auto-submit safe search/filter forms to surface SPA API calls
+                    try:
+                        dom_forms = page.evaluate("""() => {
+                            const forms = [];
+                            document.querySelectorAll('form').forEach(f => {
+                                const inputs = [];
+                                f.querySelectorAll('input, select, textarea').forEach(inp => {
+                                    inputs.push({name: inp.name || inp.id || '', type: inp.type || inp.tagName.toLowerCase()});
+                                });
+                                forms.push({
+                                    action: f.getAttribute('action') || '',
+                                    method: (f.getAttribute('method') || 'GET').toUpperCase(),
+                                    inputs: inputs
+                                });
+                            });
+                            return forms;
+                        }""")
+                        for df in (dom_forms or []):
+                            if df not in self.discovered_forms:
+                                self.discovered_forms.append(df)
+                    except Exception:
+                        pass
+
                     interactive_elements = page.query_selector_all(
                         "button, a[href], input[type='submit'], input[type='button'], [role='button'], [role='tab']"
                     )
@@ -390,6 +418,7 @@ class StateGraphCrawler:
                                 continue
 
                             tag = el.evaluate("e => e.tagName.toLowerCase()")
+                            role_attr = (el.get_attribute("role") or "").lower()
                             text = (el.inner_text() or "").strip()
                             aria_label = el.get_attribute("aria-label") or ""
                             href = el.get_attribute("href") or ""
@@ -427,8 +456,8 @@ class StateGraphCrawler:
                                         queue.append((full_href, depth + 1))
                                 continue
 
-                            # For buttons / tabs: perform non-destructive interaction
-                            if tag in ["button", "input"] or "role" in el.evaluate("e => e.getAttribute('role') || ''"):
+                            # For buttons / tabs / ARIA controls: perform non-destructive interaction
+                            if tag in ["button", "input"] or role_attr in ("button", "tab", "menuitem", "link"):
                                 before_dom = StructuralDOMNormalizer.normalize(page.content())
                                 try:
                                     el.click(timeout=1000)
@@ -451,6 +480,9 @@ class StateGraphCrawler:
                                                 "title": page.title(),
                                                 "discovered_at": time.time()
                                             }
+                                        if f"{parsed_after.scheme}://{parsed_after.netloc}" == self.base_origin and after_url not in visited_urls and len(self.nodes) < self.max_states:
+                                            visited_urls.add(after_url)
+                                            queue.append((after_url, depth + 1))
                                         self.edges.append({
                                             "from_state": state_id,
                                             "to_state": next_state_id,
@@ -641,6 +673,7 @@ def main():
     parser.add_argument("--username", default="", help="Optional login username")
     parser.add_argument("--password", default="", help="Optional login password")
     parser.add_argument("--totp-secret", default="", help="Optional Base32 TOTP secret")
+    parser.add_argument("--proxy", default="", help="Optional HTTP/SOCKS proxy URL")
 
     args = parser.parse_args()
 
@@ -673,6 +706,7 @@ def main():
         username=args.username,
         password=args.password,
         totp_secret=args.totp_secret,
+        proxy=args.proxy,
     )
 
     result = crawler.run()

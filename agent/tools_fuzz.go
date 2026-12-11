@@ -393,6 +393,7 @@ func (t *ToolSet) fuzzStartDaemon() actool.CoreTool {
 						drainedSeeds++
 					}
 				}
+				_, _ = rt.ConsumeQueuedBinaryTargets(daemonCtx, 4)
 				rt.SaveFuzzCheckpoint(FuzzCheckpointSpec{
 					SessionID:     tel.SessionID,
 					Binary:        in.Binary,

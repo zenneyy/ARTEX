@@ -420,10 +420,11 @@ class APIFuzzBrainEngine:
                     method="POST",
                     path="/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
                     headers={"Content-Type": "application/grpc-web+proto", "X-Grpc-Web": "1"},
-                    body={},
+                    body={"list_services": "*"},
+                    proto_fields=[{"name": "list_services", "field_num": 4, "wire_type": "string"}],
                     role="anon",
                     oracle_hint="grpc_reflection",
-                    mutated_param="service",
+                    mutated_param="list_services",
                     mutated_token="ServerReflection",
                 )
             )
@@ -441,7 +442,7 @@ class APIFuzzBrainEngine:
                 )
             )
 
-        # WebSocket handshake CSWSH & stateful JSON frame sequence probes
+        # WebSocket handshake CSWSH & binary/ping/json frame sequence probes
         ws_url = str(t.get("url") or path).lower()
         if proto_low in ("ws", "wss") or ws_url.startswith(("ws://", "wss://")) or "/ws" in path.lower() or "websocket" in path.lower():
             self.queue.append(
@@ -449,17 +450,35 @@ class APIFuzzBrainEngine:
                     t,
                     method="GET",
                     path=path,
-                    headers={
-                        "Upgrade": "websocket",
-                        "Connection": "Upgrade",
-                        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
-                        "Sec-WebSocket-Version": "13",
-                        "Origin": "https://evil.artex.invalid",
-                    },
+                    headers={"Origin": "https://evil.artex.invalid"},
                     role=self.primary_role,
                     oracle_hint="ws_cswsh_handshake",
                     mutated_param="Origin",
                     mutated_token="https://evil.artex.invalid",
+                )
+            )
+            self.queue.append(
+                self._make_probe(
+                    t,
+                    method="GET",
+                    path=path,
+                    body={"action": "admin", "role": "admin", "ping": "artex_ws"},
+                    role=self.primary_role,
+                    oracle_hint="ws_binary_frame",
+                    mutated_param="action",
+                    mutated_token="admin",
+                )
+            )
+            self.queue.append(
+                self._make_probe(
+                    t,
+                    method="GET",
+                    path=path,
+                    body="artex_ping",
+                    role=self.primary_role,
+                    oracle_hint="ws_ping_frame",
+                    mutated_param="ping",
+                    mutated_token="artex_ping",
                 )
             )
 

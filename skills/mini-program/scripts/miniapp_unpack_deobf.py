@@ -195,8 +195,9 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
     ast_backend = "regex_fallback"
     external_tool = ""
     if deobfuscate:
-        # Optional external JS deobfuscator CLI if available
+        # Optional external JS deobfuscator CLIs across ALL files when present
         webcrack = shutil.which("webcrack")
+        synchrony = shutil.which("synchrony")
         for dp, _, fns in os.walk(raw_dir):
             for fn in fns:
                 if not fn.endswith(".js"):
@@ -204,13 +205,15 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
                 fp = os.path.join(dp, fn)
                 if os.path.getsize(fp) > 4 * 1024 * 1024:
                     continue
-                if webcrack and not external_tool:
+                if webcrack or synchrony:
+                    cli_bin = webcrack or synchrony
+                    cli_name = "webcrack" if webcrack else "synchrony"
                     try:
-                        res = subprocess.run([webcrack, fp], capture_output=True, text=True, timeout=10)
+                        res = subprocess.run([cli_bin, fp], capture_output=True, text=True, timeout=10)
                         if res.returncode == 0 and len(res.stdout) > 20:
                             with open(fp, "w", encoding="utf-8") as wf:
                                 wf.write(res.stdout)
-                            external_tool = "webcrack"
+                            external_tool = cli_name
                             deobf_files += 1
                             continue
                     except Exception:

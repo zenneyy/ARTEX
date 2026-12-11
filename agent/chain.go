@@ -44,6 +44,8 @@ func chainNext(dim string) (string, string) {
 		return dimDataExport, "对并发竞态触发点执行单包重复写/回读对照取证（严守自建测试对象与 AllowRace 约束），确认资金/配额/状态跃迁"
 	case dimParserDiff:
 		return dimAuthz, "利用路径规整化（..;/）、头覆盖或 JSON/XML 解析歧义绕过前置鉴权后，访问后台核心功能并取证"
+	case dimXSS:
+		return dimAuthz, "利用已验证的 XSS/DOM 执行能力，尝试凭证窃取、CSRF 状态越权操作或管理会话接管证明"
 	case dimLateral:
 		return dimDataExport, "基于横向移动获得的边界系统/内网服务访问权限，只读取证核心敏感数据或控制面影响范围"
 	default:
@@ -57,7 +59,7 @@ func chainSpecialistForDim(dim string) string {
 		return string(RoleRecon)
 	case dimMemory, dimCredReuse, dimPrivesc, dimRCE, dimPayment, dimUpload, dimParserDiff, dimRace:
 		return string(RoleExploitArchitect)
-	case dimAuthz, dimDataExport, dimInjection, dimSSRF:
+	case dimAuthz, dimDataExport, dimInjection, dimXSS, dimSSRF:
 		return string(RoleExploitArchitect)
 	default:
 		return ""

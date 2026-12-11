@@ -5,6 +5,7 @@
 # One-Time Token Exhaustion, and State Machine Desynchronization.
 
 import argparse
+import base64
 import collections
 import hashlib
 import ipaddress
@@ -110,10 +111,45 @@ def parse_http_response(raw_data: bytes) -> dict:
     except Exception as e:
         return {"status_code": 0, "headers": {}, "body": "", "error": str(e)}
 
+def _open_proxied_socket(host: str, port: int, proxy_url: str, timeout: int, insecure_tls: bool = False) -> socket.socket:
+    if not proxy_url:
+        return socket.create_connection((host, port), timeout=timeout)
+    pu = urlparse(proxy_url)
+    p_host = pu.hostname or "127.0.0.1"
+    p_port = pu.port or (443 if pu.scheme == "https" else 8080)
+    raw = socket.create_connection((p_host, p_port), timeout=timeout)
+    raw.settimeout(timeout)
+    if pu.scheme == "https":
+        ctx = ssl.create_default_context()
+        if insecure_tls:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        raw = ctx.wrap_socket(raw, server_hostname=p_host)
+    target_hdr = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    req_lines = [f"CONNECT {target_hdr} HTTP/1.1", f"Host: {target_hdr}"]
+    if pu.username is not None:
+        pw = pu.password or ""
+        tok = base64.b64encode(f"{pu.username}:{pw}".encode("utf-8")).decode("ascii")
+        req_lines.append(f"Proxy-Authorization: Basic {tok}")
+    req_lines.extend(["", ""])
+    raw.sendall("\r\n".join(req_lines).encode("ascii"))
+    buf = b""
+    while b"\r\n\r\n" not in buf and len(buf) < 8192:
+        chunk = raw.recv(1024)
+        if not chunk:
+            break
+        buf += chunk
+    status_line = buf.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+    if " 200 " not in status_line and not status_line.endswith(" 200"):
+        raw.close()
+        raise ConnectionError(f"Proxy CONNECT failed: {status_line}")
+    return raw
+
+
 class RaceWorker(threading.Thread):
     def __init__(self, thread_id: int, host: str, port: int, use_ssl: bool,
                  pre_bytes: bytes, last_byte: bytes,
-                 barrier: threading.Barrier, results: list, timeout: int = 15, insecure_tls: bool = False):
+                 barrier: threading.Barrier, results: list, timeout: int = 15, insecure_tls: bool = False, proxy_url: str = ""):
         super().__init__()
         self.thread_id = thread_id
         self.host = host
@@ -125,6 +161,7 @@ class RaceWorker(threading.Thread):
         self.results = results
         self.timeout = timeout
         self.insecure_tls = insecure_tls or os.environ.get("ARTEX_INSECURE_TLS") == "1"
+        self.proxy_url = (proxy_url or "").strip()
 
     def run(self):
         sock = None
@@ -134,8 +171,8 @@ class RaceWorker(threading.Thread):
         res_data = b""
 
         try:
-            # 1. Open raw dual-stack IPv4/IPv6 connection
-            raw_sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            # 1. Open raw dual-stack IPv4/IPv6 (or HTTP CONNECT proxied) connection
+            raw_sock = _open_proxied_socket(self.host, self.port, self.proxy_url, self.timeout, self.insecure_tls)
             raw_sock.settimeout(self.timeout)
             if self.use_ssl:
                 ctx = ssl.create_default_context()
@@ -232,7 +269,7 @@ class RaceEngine:
     def __init__(self, target_url: str, method: str = "POST", 
                  headers: dict = None, body: str = None, 
                  concurrency: int = 10, expected_success: int = 1, 
-                 timeout: int = 15, insecure_tls: bool = False):
+                 timeout: int = 15, insecure_tls: bool = False, proxy: str = ""):
         self.target_url = target_url
         self.method = method.upper()
         self.headers = headers or {}
@@ -242,6 +279,7 @@ class RaceEngine:
         self.timeout = timeout
         self.insecure_tls = insecure_tls
         self.verify_url = ""
+        self.proxy = (proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
 
     @staticmethod
     def _normalize_body_text(body: str) -> str:
@@ -307,7 +345,7 @@ class RaceEngine:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
             ctx.set_alpn_protocols(["h2"])
-            raw = socket.create_connection((host, port), timeout=self.timeout)
+            raw = _open_proxied_socket(host, port, self.proxy, self.timeout, self.insecure_tls)
             sock = ctx.wrap_socket(raw, server_hostname=host)
             if sock.selected_alpn_protocol() != "h2":
                 sock.close()
@@ -400,6 +438,8 @@ class RaceEngine:
             _check_ssrf_target(self.verify_url)
             req_v = urllib.request.Request(self.verify_url, headers=self.headers, method="GET")
             handlers = [_ScopedRedirectHandler()]
+            if self.proxy:
+                handlers.append(urllib.request.ProxyHandler({"http": self.proxy, "https": self.proxy}))
             if self.insecure_tls or os.environ.get("ARTEX_INSECURE_TLS") == "1":
                 ctx = ssl.create_default_context()
                 ctx.check_hostname = False
@@ -434,7 +474,8 @@ class RaceEngine:
                     barrier=barrier,
                     results=results,
                     timeout=self.timeout,
-                    insecure_tls=self.insecure_tls
+                    insecure_tls=self.insecure_tls,
+                    proxy_url=self.proxy,
                 )
                 threads.append(t)
                 t.start()
@@ -532,6 +573,7 @@ def main():
     parser.add_argument("--out-json", default="./race_condition_report.json", help="Path to save output report JSON")
     parser.add_argument("--insecure", action="store_true", help="Allow self-signed/invalid TLS certificates")
     parser.add_argument("--verify-url", default="", help="Optional post-race verification URL to inspect final state")
+    parser.add_argument("--proxy", default="", help="Optional HTTP CONNECT proxy URL")
     parser.add_argument("--allow-private-lab", action="store_true", help="Permit RFC1918/loopback targets when authorized by scope governor")
     parser.add_argument("--strict-dns", action="store_true", help="Fail closed when DNS resolution fails")
 
@@ -563,7 +605,8 @@ def main():
         concurrency=args.concurrency,
         expected_success=args.expected_success,
         timeout=args.timeout,
-        insecure_tls=args.insecure
+        insecure_tls=args.insecure,
+        proxy=args.proxy,
     )
     engine.verify_url = args.verify_url or ""
 

@@ -23,12 +23,14 @@ const (
 	dimInfoLeak   = "info-leak"
 	dimRace       = "race"
 	dimParserDiff = "parser-diff"
+	dimXSS        = "xss"
 )
 
 var dimensionAliases = map[string]string{
 	"recon": "recon", "reconnaissance": "recon", "侦察": "recon", "信息收集": "recon",
 	"authz": "authz", "authorization": "authz", "idor": "authz", "越权": "authz", "权限": "authz",
-	"injection": "injection", "sqli": "injection", "xss": "injection", "ssti": "injection", "注入": "injection",
+	"injection": "injection", "sqli": "injection", "ssti": "injection", "注入": "injection",
+	"xss": "xss", "dom-xss": "xss", "stored-xss": "xss", "reflected-xss": "xss", "跨站脚本": "xss",
 	"upload": "upload", "上传": "upload", "文件上传": "upload",
 	"ssrf": "ssrf", "ssrf-probe": "ssrf",
 	"rce": "rce", "command": "rce", "exec": "rce", "命令执行": "rce", "代码执行": "rce",
@@ -59,7 +61,8 @@ var dimensionInferRules = []struct {
 	{dimUpload, []string{"上传", "upload", "文件包含", "解析"}},
 	{dimRCE, []string{"命令执行", "代码执行", "rce", "getshell", "webshell", "反序列化", "模板注入", "ssti"}},
 	{dimSSRF, []string{"ssrf", "元数据", "metadata", "内网探测", "回连"}},
-	{dimInjection, []string{"注入", "sqli", "sql", "xss", "越权参数", "injection"}},
+	{dimXSS, []string{"xss", "dom xss", "stored xss", "跨站脚本", "cswsh"}},
+	{dimInjection, []string{"注入", "sqli", "sql", "越权参数", "injection"}},
 	{dimDataExport, []string{"取数", "导出", "批量数据", "未授权读", "数据面", "export", "dump"}},
 	{dimAuthz, []string{"越权", "idor", "权限绕过", "未授权访问", "authz"}},
 	{dimRecon, []string{"侦察", "枚举", "扫描", "指纹", "目录", "子域", "端口", "recon"}},
@@ -110,7 +113,7 @@ func IntentDimension(explicit, summary string) string { return intentDimension(e
 const dimOther = "other"
 
 var dimensionOrder = []string{
-	dimRecon, dimAuthz, dimInjection, dimUpload, dimSSRF, dimRCE,
+	dimRecon, dimAuthz, dimInjection, dimXSS, dimUpload, dimSSRF, dimRCE,
 	dimCredReuse, dimDataExport, dimPayment, dimPrivesc, dimLateral,
 	dimMemory, dimInfoLeak, dimRace, dimParserDiff,
 }
@@ -119,6 +122,7 @@ var dimensionLabels = map[string]string{
 	dimRecon:      "侦察/枚举",
 	dimAuthz:      "越权/未授权",
 	dimInjection:  "注入",
+	dimXSS:        "跨站脚本/客户端执行",
 	dimUpload:     "上传/解析",
 	dimSSRF:       "SSRF/回连",
 	dimRCE:        "命令执行/反序列化",
@@ -138,6 +142,7 @@ var dimensionTips = map[string]string{
 	dimRecon:      "对资产做 DNS/端口/指纹/目录与接口发现，结果写回资产。",
 	dimAuthz:      "用 A/B 双身份对照：无 token、空 token、换对象 id、普通用户访问管理接口。",
 	dimInjection:  "对参数位/JSON 字段/cookie 做只读注入探测（sqlmap level2 risk1 或等价手工 payload）。",
+	dimXSS:        "验证反射/存储/DOM XSS（含 Shadow DOM 与 CSP 绕过），并结合会话/CSRF 连打敏感操作越权（BOLA/账号接管）。",
 	dimUpload:     "找上传入口，测类型/后缀/内容/路径绕过（只验证能力，不落地后门）。",
 	dimSSRF:       "检查 URL 参数、图片代理、webhook、导出回调；用回连验证。",
 	dimRCE:        "按组件指纹查 CVE 后实际触发；无组件线索就记录不适用。",
@@ -181,7 +186,7 @@ func DimensionKnown(d string) bool {
 // 连续几十次请求、多步链（拿凭据→登录→提权→取数），租约墙钟要放宽。
 func IsExploitDimension(dim string) bool {
 	switch dim {
-	case dimInjection, dimUpload, dimSSRF, dimRCE, dimCredReuse, dimDataExport, dimPayment, dimPrivesc, dimLateral, dimMemory, dimRace, dimParserDiff:
+	case dimInjection, dimXSS, dimUpload, dimSSRF, dimRCE, dimCredReuse, dimDataExport, dimPayment, dimPrivesc, dimLateral, dimMemory, dimRace, dimParserDiff:
 		return true
 	}
 	return false

@@ -91,9 +91,13 @@ func (s *Server) checkFindingRegression(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, 503, "流量库未启用，无法回放")
 		return
 	}
-	// 任务级 Program Profile 的 allow/deny/时间窗同样约束人工回放。
+	// 任务级 Program Profile 的 allow/deny/时间窗/dry-run/excluded 约束人工回放。
 	if finding.TaskID != nil && *finding.TaskID > 0 {
 		if profile, found, _ := pg.GetTaskProgramProfile(strconv.FormatInt(*finding.TaskID, 10)); found && profile != nil {
+			if profile.DryRun && !safeReplayMethod(reg.Method) {
+				writeErr(w, 403, "Program Profile dry_run 模式禁止回放写方法 "+reg.Method)
+				return
+			}
 			if u, err := url.Parse(reg.URL); err == nil {
 				if err := agent.CheckProgramEgressProfile(u.Hostname(), profile, time.Now()); err != nil {
 					writeErr(w, 403, err.Error())

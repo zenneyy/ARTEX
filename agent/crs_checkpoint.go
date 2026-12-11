@@ -66,9 +66,10 @@ type CRSCheckpoint struct {
 	FuzzSpecs          []FuzzCheckpointSpec    `json:"fuzz_specs,omitempty"`
 	APIFuzzSpecs       []APIFuzzCheckpointSpec `json:"api_fuzz_specs,omitempty"`
 	AuthProfileRefs    []string                `json:"auth_profile_refs,omitempty"`
-	PendingEndpoints   []CRSSeedEndpoint       `json:"pending_endpoints,omitempty"`
-	PendingBinarySeeds []CRSSeedPayload        `json:"pending_binary_seeds,omitempty"`
-	PendingHTTPSeeds   []CRSSeedPayload        `json:"pending_http_seeds,omitempty"`
+	PendingEndpoints     []CRSSeedEndpoint       `json:"pending_endpoints,omitempty"`
+	PendingBinarySeeds   []CRSSeedPayload        `json:"pending_binary_seeds,omitempty"`
+	PendingBinaryTargets []CRSBinaryTarget       `json:"pending_binary_targets,omitempty"`
+	PendingHTTPSeeds     []CRSSeedPayload        `json:"pending_http_seeds,omitempty"`
 }
 
 // SetWorkRoot records the task workspace root (<workDir>/tasks/<taskID>) for checkpoint storage.
@@ -191,6 +192,7 @@ func (r *CRSRuntime) snapshotCheckpoint() CRSCheckpoint {
 		cp.PendingEndpoints = append(cp.PendingEndpoints, ep)
 	}
 	cp.PendingBinarySeeds = append([]CRSSeedPayload(nil), r.pendingBinarySeeds...)
+	cp.PendingBinaryTargets = append([]CRSBinaryTarget(nil), r.pendingBinaryTargets...)
 	for _, hs := range r.pendingHTTPSeeds {
 		hs.Path = config.RedactSecrets(hs.Path)
 		hs.Pattern = config.RedactSecrets(hs.Pattern)
@@ -260,6 +262,9 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 	}
 	for _, bs := range cp.PendingBinarySeeds {
 		r.QueueBinarySeed(bs)
+	}
+	for _, bt := range cp.PendingBinaryTargets {
+		r.QueueBinaryTarget(bt)
 	}
 	for _, hs := range cp.PendingHTTPSeeds {
 		r.QueueHTTPSeed(hs)
