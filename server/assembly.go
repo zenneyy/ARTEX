@@ -145,6 +145,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		serverTools := map[string][]string{} // server name → its tool names
 		var allNames, globalNames []string
 		globalSet := map[string]bool{}
+		runInfo := agent.RunInfoFrom(ctx)
 		{
 			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
 			want := idSet(mcpIDs)
@@ -161,7 +162,19 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				if until, bad := mcpFailedUntil(m.Name); bad && time.Now().Before(until) {
 					continue
 				}
-				cl, err := connectMCP(ctx, m)
+				connCfg := m
+				if strings.EqualFold(m.Name, browserMCPName) && runInfo.TaskID > 0 {
+					if cdpEndpoint := agent.ResolveTaskBrowserEndpoint(ctx, runInfo.TaskID); cdpEndpoint != "" {
+						cloned := *m
+						args := stripBrowserMCPCDPConflicts(jsonStrSlice(m.Args))
+						args = append(args, "--cdp-endpoint", cdpEndpoint)
+						if b, mErr := json.Marshal(args); mErr == nil {
+							cloned.Args = b
+						}
+						connCfg = &cloned
+					}
+				}
+				cl, err := connectMCP(ctx, connCfg)
 				if err != nil {
 					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
 					markMCPFailed(m.Name, 10*time.Minute)
@@ -175,6 +188,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					continue
 				}
 				for _, t := range ts {
+					t = agent.WrapTaskBrowserTool(runInfo.TaskID, m.Name, t)
 					extra = append(extra, t)
 					allNames = append(allNames, t.Name())
 					serverTools[m.Name] = append(serverTools[m.Name], t.Name())
@@ -625,6 +639,28 @@ func jsonStrSlice(raw json.RawMessage) []string {
 	var out []string
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &out)
+	}
+	return out
+}
+
+func stripBrowserMCPCDPConflicts(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch a {
+		case "--headless":
+			continue
+		case "--cdp-endpoint", "--proxy-server", "--proxy-bypass", "--storage-state":
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--cdp-endpoint=") ||
+			strings.HasPrefix(a, "--proxy-server=") ||
+			strings.HasPrefix(a, "--proxy-bypass=") ||
+			strings.HasPrefix(a, "--storage-state=") {
+			continue
+		}
+		out = append(out, a)
 	}
 	return out
 }

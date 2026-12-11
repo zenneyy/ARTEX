@@ -42,6 +42,7 @@ import type { LLMProfile, Task } from "@/lib/types";
 import { PlanReviewSheet } from "./plan-review-sheet";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
+import { ComputerTab } from "./_tabs/computer-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
 import { CRSTab } from "./_tabs/crs-tab";
 import { FindingsTab } from "./_tabs/findings-tab";
@@ -55,6 +56,7 @@ import { SessionsTab } from "./_tabs/sessions-tab";
 const TABS = [
   { value: "sessions", label: "会话" },
   { value: "overview", label: "总览" },
+  { value: "computer", label: "Computer" },
   { value: "graph", label: "探索链路" },
   { value: "broadcast", label: "播报板" },
   { value: "findings", label: "发现" },
@@ -559,6 +561,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="overview" className="mt-0">
           <OverviewTab taskId={id} />
+        </TabsContent>
+        <TabsContent value="computer" className="mt-0">
+          <ComputerTab taskId={id} active={tab === "computer"} />
         </TabsContent>
         <TabsContent value="graph" className="mt-0">
           <GraphTab taskId={id} />

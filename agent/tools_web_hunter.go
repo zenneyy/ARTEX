@@ -50,7 +50,8 @@ func resolveWebHunterScript(parts ...string) string {
 	return resolveSkillScript(parts...)
 }
 
-func defaultBurpProxyURL() string {
+// DefaultBurpProxyURL returns the configured Burp Suite Pro HTTP proxy URL.
+func DefaultBurpProxyURL() string {
 	if v := strings.TrimSpace(os.Getenv("BURP_PROXY_URL")); v != "" {
 		return v
 	}
@@ -58,6 +59,10 @@ func defaultBurpProxyURL() string {
 		return "http://" + host + ":8080"
 	}
 	return "http://127.0.0.1:8080"
+}
+
+func defaultBurpProxyURL() string {
+	return DefaultBurpProxyURL()
 }
 
 func runBurpMCPToolWithEnv(ctx context.Context, mcpTool string, argsMap map[string]any, extraEnv []string) ([]byte, error) {

@@ -319,7 +319,7 @@ func isSSERequestPath(r *http.Request) bool {
 		return false
 	}
 	p := r.URL.Path
-	return strings.HasSuffix(p, "/events") || strings.HasSuffix(p, "/stream")
+	return strings.HasSuffix(p, "/events") || strings.HasSuffix(p, "/stream") || strings.HasSuffix(p, "/computer/ws")
 }
 
 func (s *Server) consumeSSETicket(ticket string) bool {

@@ -19,6 +19,7 @@ import sys
 import tempfile
 import traceback
 from urllib.parse import unquote, urlparse, urlunparse
+from urllib.request import urlopen
 
 _COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
 if _COMMON_DIR not in sys.path:
@@ -31,10 +32,10 @@ from artex_guard import (
 
 try:
     from playwright.sync_api import sync_playwright
+    _PW_IMPORT_ERROR = ""
 except ImportError as exc:
-    sys.stdout.write(json.dumps({"ok": False, "error": f"playwright package not installed: {exc}"}) + "\n")
-    sys.stdout.flush()
-    sys.exit(1)
+    sync_playwright = None
+    _PW_IMPORT_ERROR = str(exc)
 
 JWT_RE = re.compile(r"eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}")
 
@@ -165,15 +166,25 @@ def _should_disable_chromium_sandbox() -> bool:
     return callable(geteuid) and geteuid() == 0
 
 
-def launch_browser(pw, headless=True):
+def _launch_args(cdp_port: int = 0):
     args = [
         "--disable-dev-shm-usage",
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    if cdp_port and int(cdp_port) > 0:
+        args.extend([
+            f"--remote-debugging-port={int(cdp_port)}",
+            "--remote-debugging-address=127.0.0.1",
+        ])
     if _should_disable_chromium_sandbox():
         args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
+    return args
+
+
+def launch_browser(pw, headless=True, cdp_port: int = 0):
+    args = _launch_args(cdp_port=cdp_port)
     for kwargs in (
         {"headless": headless, "args": args},
         {"channel": "chrome", "headless": headless, "args": args},
@@ -186,6 +197,76 @@ def launch_browser(pw, headless=True):
     if exe:
         return pw.chromium.launch(executable_path=exe, headless=headless, args=args)
     return pw.chromium.launch(headless=headless, args=args)
+
+
+def launch_persistent_cdp_context(pw, user_data_dir: str, headless=True, cdp_port: int = 0, ctx_kwargs=None):
+    args = _launch_args(cdp_port=cdp_port)
+    kw = dict(ctx_kwargs or {})
+    kw["headless"] = headless
+    kw["args"] = args
+    for extra in ({}, {"channel": "chrome"}):
+        try:
+            merged = dict(kw)
+            merged.update(extra)
+            return pw.chromium.launch_persistent_context(user_data_dir, **merged)
+        except Exception:
+            pass
+    exe = resolve_chromium_executable()
+    if exe:
+        kw["executable_path"] = exe
+    return pw.chromium.launch_persistent_context(user_data_dir, **kw)
+
+
+def _fetch_cdp_browser_ws(cdp_port: int) -> str:
+    if not cdp_port or cdp_port <= 0:
+        return ""
+    try:
+        with urlopen(f"http://127.0.0.1:{int(cdp_port)}/json/version", timeout=3) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+            return str(data.get("webSocketDebuggerUrl") or "")
+    except Exception:
+        return ""
+
+
+def _hydrate_persistent_storage_state(context, storage_state_path: str):
+    if not storage_state_path or not os.path.isfile(storage_state_path):
+        return
+    try:
+        with open(storage_state_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return
+    cookies = data.get("cookies") or []
+    if cookies:
+        try:
+            context.add_cookies(cookies)
+        except Exception:
+            pass
+    origins = data.get("origins") or []
+    if origins:
+        origin_map = {}
+        for ent in origins:
+            orig = str(ent.get("origin") or "").rstrip("/")
+            ls_list = ent.get("localStorage") or []
+            if orig and ls_list:
+                origin_map[orig] = {str(x.get("name", "")): str(x.get("value", "")) for x in ls_list if x.get("name")}
+        if origin_map:
+            js_payload = json.dumps(origin_map)
+            try:
+                context.add_init_script(f"""(() => {{
+                    try {{
+                        const map = {js_payload};
+                        const orig = (window.location && window.location.origin || '').replace(/\\/+$/, '');
+                        const items = map[orig];
+                        if (items && window.localStorage) {{
+                            for (const [k, v] of Object.entries(items)) {{
+                                if (window.localStorage.getItem(k) === null) window.localStorage.setItem(k, v);
+                            }}
+                        }}
+                    }} catch (e) {{}}
+                }})();""")
+            except Exception:
+                pass
 
 
 def collect_telemetry(page, context, include_screenshot=True):
@@ -264,7 +345,14 @@ def main():
     parser.add_argument("--state-dir", default="", help="Optional confined root directory for saved state files")
     parser.add_argument("--allow-internal-targets", action="store_true", help="Allow loopback/RFC1918 lab targets")
     parser.add_argument("--ignore-https-errors", action="store_true", help="Explicitly allow untrusted TLS certificates")
+    parser.add_argument("--cdp-port", type=int, default=0, help="Bind loopback Chromium CDP port for hybrid Go/MCP sharing")
+    parser.add_argument("--user-data-dir", default="", help="Persistent Chromium profile dir when using --cdp-port")
+    parser.add_argument("--no-initial-screenshot", action="store_true", help="Skip initial screenshot when started headless for MCP-only CDP sharing")
     args = parser.parse_args()
+    if sync_playwright is None:
+        sys.stdout.write(json.dumps({"ok": False, "error": f"playwright package not installed: {_PW_IMPORT_ERROR}"}) + "\n")
+        sys.stdout.flush()
+        sys.exit(1)
 
     headless = not args.headed
     allow_internal = bool(args.allow_internal_targets or _guard_allow_internal())
@@ -272,19 +360,35 @@ def main():
     initial_url = _validate_nav_url(args.url, allow_internal=allow_internal, has_proxy=has_proxy)
     allowed_state_roots = [args.state_dir, os.environ.get("ARTEX_WORK_DIR", ""), os.getcwd(), tempfile.gettempdir()]
     ignore_tls = bool(args.ignore_https_errors or os.environ.get("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1" or args.proxy)
+    cdp_port = int(args.cdp_port or 0)
+    temp_profile_dir = ""
 
     with sync_playwright() as pw:
-        browser = launch_browser(pw, headless=headless)
         ctx_kwargs = {
             "ignore_https_errors": ignore_tls,
             "viewport": {"width": 1280, "height": 720},
         }
         if args.proxy:
             ctx_kwargs["proxy"] = _playwright_proxy_config(args.proxy)
-        if args.storage_state and os.path.isfile(args.storage_state):
-            ctx_kwargs["storage_state"] = args.storage_state
 
-        context = browser.new_context(**ctx_kwargs)
+        browser = None
+        if cdp_port > 0:
+            profile_dir = (args.user_data_dir or "").strip()
+            if not profile_dir:
+                temp_profile_dir = tempfile.mkdtemp(prefix="artex_cdp_prof_")
+                profile_dir = temp_profile_dir
+            else:
+                os.makedirs(profile_dir, exist_ok=True)
+            context = launch_persistent_cdp_context(pw, profile_dir, headless=headless, cdp_port=cdp_port, ctx_kwargs=ctx_kwargs)
+            if args.storage_state and os.path.isfile(args.storage_state):
+                _hydrate_persistent_storage_state(context, args.storage_state)
+            page = context.pages[0] if context.pages else context.new_page()
+        else:
+            browser = launch_browser(pw, headless=headless, cdp_port=0)
+            if args.storage_state and os.path.isfile(args.storage_state):
+                ctx_kwargs["storage_state"] = args.storage_state
+            context = browser.new_context(**ctx_kwargs)
+            page = context.new_page()
 
         def _ssrf_route_guard(route, request):
             try:
@@ -295,7 +399,6 @@ def main():
             route.continue_()
 
         context.route("**/*", _ssrf_route_guard)
-        page = context.new_page()
 
         if initial_url and initial_url != "about:blank":
             try:
@@ -304,9 +407,11 @@ def main():
             except Exception:
                 pass
 
-        # Emit initial ready message with first screenshot
-        ready = {"ok": True, "ready": True}
-        ready.update(collect_telemetry(page, context, include_screenshot=True))
+        # Emit initial ready message (optionally zero-overhead without screenshot)
+        ready = {"ok": True, "ready": True, "cdp_port": cdp_port}
+        if cdp_port > 0:
+            ready["browser_ws_url"] = _fetch_cdp_browser_ws(cdp_port)
+        ready.update(collect_telemetry(page, context, include_screenshot=not args.no_initial_screenshot))
         sys.stdout.write(json.dumps(ready) + "\n")
         sys.stdout.flush()
 
@@ -393,9 +498,12 @@ def main():
 
         try:
             context.close()
-            browser.close()
+            if browser is not None:
+                browser.close()
         except Exception:
             pass
+        if temp_profile_dir:
+            shutil.rmtree(temp_profile_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

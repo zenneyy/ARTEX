@@ -116,8 +116,10 @@ type Engine struct {
 	// Every long-lived task goroutine (planner, workers and deadline coordinator)
 	// runs under one task-scoped context. Successful deletion cancels that context,
 	// waits for all goroutines, then releases every task-level Engine reference.
-	runtimeMu sync.Mutex
-	runtimes  map[string]*taskRuntime
+	runtimeMu  sync.Mutex
+	runtimes   map[string]*taskRuntime
+	onStopMu   sync.RWMutex
+	onStopTask func(int64)
 
 	// per-task execution context: each planner.Plan / worker.Execute runs under it,
 	// so pausing can CANCEL an in-flight run (not just skip the next one). Recreated
@@ -429,6 +431,12 @@ func (e *Engine) StopTask(taskID string) {
 	}
 	if taskIDInt, err := strconv.ParseInt(taskID, 10, 64); err == nil && taskIDInt > 0 {
 		agent.CloseTaskCRSRuntime(taskIDInt)
+		e.onStopMu.RLock()
+		stopFn := e.onStopTask
+		e.onStopMu.RUnlock()
+		if stopFn != nil {
+			stopFn(taskIDInt)
+		}
 	}
 
 	e.execMu.Lock()
@@ -470,6 +478,13 @@ func (e *Engine) cancelExec(taskID string, cause error) {
 		cancel(cause)
 	}
 	e.execMu.Unlock()
+}
+
+// SetOnStopTask registers a callback invoked when a task is stopped/deleted (e.g. closing task CDP browsers).
+func (e *Engine) SetOnStopTask(fn func(int64)) {
+	e.onStopMu.Lock()
+	e.onStopTask = fn
+	e.onStopMu.Unlock()
 }
 
 // Resume un-pauses a task and nudges a fresh planning round. The next exec under

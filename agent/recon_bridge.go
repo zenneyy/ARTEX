@@ -58,6 +58,14 @@ func resolveEndpointURL(baseURL, rawPath string) string {
 
 // ingestDiscoveredEndpoint validates scope, upserts into AssetStore, queues into CRSRuntime,
 // and hot-injects the endpoint into any currently running APIFuzzManager sessions.
+// IngestDiscoveredEndpoint registers a validated, in-scope endpoint into AssetStore,
+// CRSRuntime, and running APIFuzzManager daemons cleanly.
+func (t *ToolSet) IngestDiscoveredEndpoint(ctx context.Context, rawURL, method, source string, params []string, authReq bool, baseURL string, opts ...CRSSeedEndpoint) (assetUpserted bool, queuedCRS bool, forwardedFuzz int) {
+	return t.ingestDiscoveredEndpoint(ctx, rawURL, method, source, params, authReq, baseURL, opts...)
+}
+
+// ingestDiscoveredEndpoint validates rawURL against Task RoE scope, upserts it into db.AssetStore,
+// queues it onto CRSRuntime, and feeds running APIFuzzManager daemons immediately.
 func (t *ToolSet) ingestDiscoveredEndpoint(ctx context.Context, rawURL, method, source string, params []string, authReq bool, baseURL string, opts ...CRSSeedEndpoint) (assetUpserted bool, queuedCRS bool, forwardedFuzz int) {
 	if t == nil {
 		return false, false, 0

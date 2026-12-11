@@ -96,6 +96,7 @@ import type {
   PlaywrightSessionsResp,
   PlaywrightSnapshot,
   PromptVersion,
+  TaskBrowserState,
   SandboxStatusResponse,
   SandboxVerifyReport,
   CRSBurpStatus,
@@ -287,6 +288,8 @@ function mockReport(_task?: string): string {
 > （demo）本报告由 mock 数据生成，仅用于界面演示。`;
 }
 
+import { buildComputerWSUrl } from "@/lib/computer-browser";
+
 export function sseUrl(path: string): string {
   const base =
     process.env.NEXT_PUBLIC_SSE_BASE ??
@@ -336,6 +339,81 @@ export function openAuthenticatedSSE(
     closed = true;
     activeEs?.close();
     activeEs = null;
+  };
+}
+
+export function openAuthenticatedComputerWS(
+  taskId: string,
+  handlers: {
+    onOpen?: (ws: WebSocket) => void;
+    onFrame?: (jpegBlob: Blob) => void;
+    onMessage?: (msg: { type: string; state?: TaskBrowserState; error?: string }) => void;
+    onClose?: () => void;
+    onAuthError?: () => void;
+  },
+): () => void {
+  let closed = false;
+  let activeWs: WebSocket | null = null;
+  const overrideBase =
+    process.env.NEXT_PUBLIC_SSE_BASE !== undefined
+      ? process.env.NEXT_PUBLIC_SSE_BASE
+      : process.env.NODE_ENV === "production"
+        ? ""
+        : undefined;
+  const loc =
+    typeof window !== "undefined"
+      ? {
+          protocol: window.location.protocol,
+          hostname: window.location.hostname,
+          host: window.location.host,
+          origin: window.location.origin,
+        }
+      : undefined;
+  const { url, crossOrigin } = buildComputerWSUrl(
+    `/tasks/${encodeURIComponent(taskId)}/computer/ws`,
+    loc,
+    overrideBase,
+  );
+
+  const start = async () => {
+    let targetUrl = url;
+    if (crossOrigin && !MOCK) {
+      try {
+        const res = await post<{ ticket?: string }>("/auth/sse-ticket");
+        if (closed) return;
+        if (res?.ticket) {
+          targetUrl += `?ticket=${encodeURIComponent(res.ticket)}`;
+        }
+      } catch {
+        handlers.onAuthError?.();
+      }
+    }
+    if (closed) return;
+    const ws = new WebSocket(targetUrl);
+    ws.binaryType = "blob";
+    activeWs = ws;
+    ws.onopen = () => handlers.onOpen?.(ws);
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof Blob) {
+        handlers.onFrame?.(ev.data);
+        return;
+      }
+      if (typeof ev.data === "string") {
+        try {
+          handlers.onMessage?.(JSON.parse(ev.data) as { type: string; state?: TaskBrowserState; error?: string });
+        } catch {
+          // ignore malformed non-JSON frame
+        }
+      }
+    };
+    ws.onclose = () => handlers.onClose?.();
+  };
+  void start();
+
+  return () => {
+    closed = true;
+    activeWs?.close();
+    activeWs = null;
   };
 }
 
@@ -2178,6 +2256,21 @@ export const api = {
     get<CRSBurpStatus>(`/tasks/${encodeURIComponent(id)}/crs/burp/status`),
   taskCRSBurpSyncScope: (id: string) =>
     post<Record<string, unknown>>(`/tasks/${encodeURIComponent(id)}/crs/burp/sync-scope`, {}),
+
+  // ---- Hybrid Computer (On-Demand CDP Streaming + Watching / Take control) ----
+  taskComputerState: (id: string) => get<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/state`),
+  taskComputerOpen: (id: string, url?: string) =>
+    post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/open`, { url }),
+  taskComputerControl: (id: string, payload: { mode: "watching" | "take_control"; auto_release_sec?: number; url?: string }) =>
+    post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/control`, payload),
+  taskComputerSync: (id: string) => post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/sync`, {}),
+  taskComputerSelectTab: (id: string, target_id: string) =>
+    post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/tab`, { target_id }),
+  taskComputerBurpChain: (id: string, payload: { enabled: boolean; proxy_url?: string; ca_cert?: string }) =>
+    post<{ ok: boolean; proxy_chained: boolean; upstream_proxy?: string }>(
+      `/tasks/${encodeURIComponent(id)}/computer/burp-chain`,
+      payload,
+    ),
 
   // ---- Sandbox Containers & Live Isolation Verification ----
   sandboxStatus: () => get<SandboxStatusResponse>("/sandbox/status"),

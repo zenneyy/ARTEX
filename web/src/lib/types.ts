@@ -3355,6 +3355,65 @@ export interface PlaywrightSessionsResp {
   saved_states: PlaywrightSavedState[];
 }
 
+export interface BrowserTabInfo {
+  target_id: string;
+  url: string;
+  title: string;
+  active: boolean;
+  opener_id?: string;
+}
+
+export interface TaskBrowserAction {
+  ts: string;
+  actor: "agent" | "human" | "system" | string;
+  action: string;
+  detail?: string;
+  url?: string;
+}
+
+export interface TaskBrowserEndpointEvent {
+  ts: string;
+  method: string;
+  url: string;
+  content_type?: string;
+  params?: string[];
+  source: string;
+  asset_upserted: boolean;
+  queued_crs: boolean;
+  forwarded_fuzz: number;
+}
+
+export interface TaskBrowserAuthEvent {
+  ts: string;
+  kind: string;
+  header: string;
+  masked_preview: string;
+  origin_url?: string;
+}
+
+export interface TaskBrowserState {
+  task_id: number;
+  running: boolean;
+  mode: "watching" | "take_control";
+  cdp_endpoint?: string;
+  current_url?: string;
+  title?: string;
+  active_target_id?: string;
+  tabs: BrowserTabInfo[];
+  viewer_count: number;
+  screencast_active: boolean;
+  auto_release_sec: number;
+  auto_release_remaining_sec: number;
+  cookie_count: number;
+  jwt_count: number;
+  discovered_endpoints_count: number;
+  proxy_chained: boolean;
+  upstream_proxy?: string;
+  recent_actions: TaskBrowserAction[];
+  recent_endpoints: TaskBrowserEndpointEvent[];
+  recent_auth: TaskBrowserAuthEvent[];
+}
+
 export interface CRSCapability {
   type: string;
   key: string;

@@ -10,10 +10,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -203,6 +206,22 @@ type Traffic struct {
 	// Adaptive proxy block callback notified when MITM observes WAF/429 blocks through a pool node.
 	onProxyBlockMu sync.RWMutex
 	onProxyBlock   func(host string, status int, wafVendor string)
+
+	// Optional upstream CA bundle (e.g., host Burp Suite Pro CA PEM) and non-blocking record observer.
+	upstreamCAPool atomic.Pointer[x509.CertPool]
+	upstreamCAFile atomic.Value // string
+	onRecordMu     sync.RWMutex
+	onRecord       func(RecordSummary)
+}
+
+// RecordSummary describes a committed HTTP exchange without holding SQLite write locks.
+type RecordSummary struct {
+	ID          string
+	Host        string
+	Method      string
+	URL         string
+	Status      int
+	ContentType string
 }
 
 func generateProxySecret() string {
@@ -492,8 +511,130 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if err != nil {
 		return err
 	}
+	if _, selfPort, sErr := net.SplitHostPort(t.addr); sErr == nil && selfPort != "" && u.Port() == selfPort {
+		h := strings.ToLower(u.Hostname())
+		if h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "0.0.0.0" {
+			return fmt.Errorf("upstream proxy %q points to ARTEX MITM's own listen port :%s (proxy loop blocked)", raw, selfPort)
+		}
+	}
+	if err := t.verifyUpstreamTLSIfHTTPS(u); err != nil {
+		return err
+	}
 	t.upstream.Store(u)
 	return nil
+}
+
+// SetUpstreamCACert loads an optional PEM CA certificate (e.g., host Burp Suite Pro CA)
+// so HTTPS upstream proxy validation and Chromium/Playwright combined CA bundles trust it cleanly.
+func (t *Traffic) SetUpstreamCACert(pemPath string) error {
+	if t == nil {
+		return nil
+	}
+	clean := strings.TrimSpace(pemPath)
+	combinedPath := filepath.Join(t.dir, "_ca", "combined-ca-cert.pem")
+	if clean == "" {
+		t.upstreamCAPool.Store(nil)
+		t.upstreamCAFile.Store("")
+		_ = os.Remove(combinedPath)
+		return nil
+	}
+	rawPEM, err := os.ReadFile(clean)
+	if err != nil {
+		return fmt.Errorf("read upstream CA cert %q: %w", clean, err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	parsed := 0
+	rest := rawPEM
+	for len(rest) > 0 {
+		var blk *pem.Block
+		blk, rest = pem.Decode(rest)
+		if blk == nil {
+			break
+		}
+		if blk.Type == "CERTIFICATE" {
+			cert, cErr := x509.ParseCertificate(blk.Bytes)
+			if cErr != nil {
+				return fmt.Errorf("parse certificate in %q: %w", clean, cErr)
+			}
+			pool.AddCert(cert)
+			parsed++
+		}
+	}
+	if parsed == 0 {
+		return fmt.Errorf("upstream CA file %q contains no valid X.509 CERTIFICATE blocks", clean)
+	}
+	t.upstreamCAPool.Store(pool)
+	t.upstreamCAFile.Store(clean)
+
+	// Materialize a combined certs-only bundle (MITM CA + Upstream CA) for NODE_EXTRA_CA_CERTS / SSL_CERT_FILE.
+	var combined bytes.Buffer
+	if mitmPEM, mErr := os.ReadFile(t.CACertPath()); mErr == nil {
+		combined.Write(mitmPEM)
+		if !bytes.HasSuffix(mitmPEM, []byte("\n")) {
+			combined.WriteByte('\n')
+		}
+	}
+	combined.Write(rawPEM)
+	_ = os.WriteFile(combinedPath, combined.Bytes(), 0o644)
+	return nil
+}
+
+// UpstreamCACertPool returns the configured upstream CA pool, or nil if unset.
+func (t *Traffic) UpstreamCACertPool() *x509.CertPool {
+	if t == nil {
+		return nil
+	}
+	return t.upstreamCAPool.Load()
+}
+
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (t *Traffic) verifyUpstreamTLSIfHTTPS(u *url.URL) error {
+	if u == nil || !strings.EqualFold(u.Scheme, "https") {
+		return nil
+	}
+	pool := t.UpstreamCACertPool()
+	if pool == nil && isLoopbackHostname(u.Hostname()) {
+		// Explicit loopback-only self-signed fallback for local HTTPS upstream (e.g., localhost Burp TLS).
+		return nil
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	addr := net.JoinHostPort(u.Hostname(), port)
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		ServerName: u.Hostname(),
+		RootCAs:    pool,
+	}
+	d := &net.Dialer{Timeout: 3 * time.Second}
+	conn, err := tls.DialWithDialer(d, "tcp", addr, tlsCfg)
+	if err != nil {
+		return fmt.Errorf("upstream HTTPS proxy %s TLS verification failed (configure Burp CA PEM via SetUpstreamCACert): %w", addr, err)
+	}
+	_ = conn.Close()
+	return nil
+}
+
+// SetOnRecord registers a non-blocking callback notified after an exchange commits.
+func (t *Traffic) SetOnRecord(fn func(RecordSummary)) {
+	if t == nil {
+		return
+	}
+	t.onRecordMu.Lock()
+	t.onRecord = fn
+	t.onRecordMu.Unlock()
 }
 
 // UpstreamProxy returns the global egress proxy the MITM actually holds.
@@ -567,9 +708,17 @@ func isProxyHost(host string) bool {
 }
 
 // CACertPath returns the PEM CA cert clients must trust to verify HTTPS through
-// the MITM proxy (go-mitmproxy writes it here on first start).
+// the MITM proxy (go-mitmproxy writes it here on first start). If an upstream CA
+// (e.g. Burp Suite Pro CA) is also configured, returns the combined PEM bundle path.
 func (t *Traffic) CACertPath() string {
-	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
+	base := filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
+	combined := filepath.Join(t.dir, "_ca", "combined-ca-cert.pem")
+	if v, ok := t.upstreamCAFile.Load().(string); ok && v != "" {
+		if st, err := os.Stat(combined); err == nil && !st.IsDir() {
+			return combined
+		}
+	}
+	return base
 }
 
 // Start runs the proxy (blocking); run in a goroutine.
@@ -881,6 +1030,13 @@ VALUES(?,?,?,?,?,?,?)`,
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] 记录 %s 失败（提交）：%v", rawURL, err)
 		return "", err
+	}
+	t.onRecordMu.RLock()
+	onRec := t.onRecord
+	t.onRecordMu.RUnlock()
+	if onRec != nil {
+		sum := RecordSummary{ID: id, Host: host, Method: method, URL: rawURL, Status: status, ContentType: respCT}
+		go onRec(sum)
 	}
 	return id, nil
 }

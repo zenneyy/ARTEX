@@ -147,6 +147,8 @@ type Server struct {
 	taskAgents    map[string]*taskAgentBundle
 	visionProbing sync.Map
 	vault         *vault.Store
+	tbOnce        sync.Once
+	tbMgr         *taskBrowserManager
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
@@ -531,6 +533,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.egress = egress.NewManager()
 	s.initSideQuestions()
 	s.wireCRSPersistence()
+	s.wireTaskBrowserHooks()
+	s.engine.SetOnStopTask(s.stopTaskBrowser)
 	agent.SetGlobalLLMRepairHook(s.buildLLMRepairHook())
 	s.initAuthSecurity()
 	llmpresets.InitCache(dataDir)
@@ -1354,6 +1358,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/crs/fuzz/{sessionID}/stop", s.taskCRSStopFuzzSession)
 	mux.HandleFunc("POST /api/tasks/{id}/crs/api-fuzz/{sessionID}/stop", s.taskCRSStopAPIFuzzSession)
 	mux.HandleFunc("PUT /api/tasks/{id}/playwright-profile", s.taskSetPlaywrightProfile)
+	mux.HandleFunc("GET /api/tasks/{id}/computer/state", s.taskComputerState)
+	mux.HandleFunc("POST /api/tasks/{id}/computer/open", s.taskComputerOpen)
+	mux.HandleFunc("POST /api/tasks/{id}/computer/control", s.taskComputerControl)
+	mux.HandleFunc("POST /api/tasks/{id}/computer/sync", s.taskComputerSync)
+	mux.HandleFunc("POST /api/tasks/{id}/computer/tab", s.taskComputerSelectTab)
+	mux.HandleFunc("POST /api/tasks/{id}/computer/burp-chain", s.taskComputerBurpChain)
+	mux.HandleFunc("GET /api/tasks/{id}/computer/ws", s.taskComputerWS)
 	mux.HandleFunc("GET /api/tasks/{id}/crs/burp/status", s.taskCRSBurpStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/crs/burp/sync-scope", s.taskCRSBurpSyncScope)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
@@ -4948,7 +4959,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
 		if tlsHSTS.Load() && isHTTPSRequest(r) {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
@@ -5023,6 +5034,7 @@ func (s *Server) Close() {
 	if s.c2native != nil {
 		s.c2native.StopAll()
 	}
+	s.stopAllTaskBrowsers()
 	s.Shutdown()
 }
 
