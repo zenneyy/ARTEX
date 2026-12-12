@@ -256,7 +256,6 @@ func UpdateTaskSessionAuth(taskID int64, sessionName string, hdrs map[string]str
 	}
 	state := getTaskSessionClientForRun(taskID, "", sessionName, 20*time.Second, "")
 	state.mu.Lock()
-	defer state.mu.Unlock()
 	if state.headers == nil {
 		state.headers = make(map[string]string)
 	}
@@ -271,6 +270,8 @@ func UpdateTaskSessionAuth(taskID int64, sessionName string, hdrs map[string]str
 		}
 		state.cookies["_refreshed"] = cookies
 	}
+	state.mu.Unlock()
+	pushLiveAuthToBurp(taskID, hdrs, cookies)
 }
 
 // GetTaskSessionAuthSnapshot returns a copy of headers and refreshed cookies cached for a task session.

@@ -1,6 +1,7 @@
 ---
 name: web-hunter
 description: Autonomous Single-Page Application (SPA) state-space crawler, Burp Suite Pro MCP integration, dual-role authorization matrix, microsecond concurrency, and cloud metadata SSRF pivot suite.
+mcps: burp
 tags:
   class: [web, spa, crawler, burp, auth-matrix, race, ssrf]
 ---

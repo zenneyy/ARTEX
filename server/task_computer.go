@@ -188,7 +188,11 @@ func (s *Server) taskComputerBurpChain(w http.ResponseWriter, r *http.Request) {
 	}
 	if !in.Enabled {
 		_ = s.m.traffic.SetUpstreamProxy(s.m.globalProxy)
-		_ = s.m.traffic.SetUpstreamCACert("")
+		_, _ = applyUpstreamBurpCA(s.m.pg, s.m.traffic, s.m.dir, "")
+		if s.m.pg != nil {
+			_ = s.m.pg.SetSetting(settingBurpChainProxy, "")
+			_ = s.m.pg.SetBool(settingBurpAutoChain, false)
+		}
 		writeJSON(w, 200, map[string]any{"ok": true, "proxy_chained": false})
 		return
 	}
@@ -196,7 +200,7 @@ func (s *Server) taskComputerBurpChain(w http.ResponseWriter, r *http.Request) {
 	if proxyURL == "" {
 		proxyURL = agent.DefaultBurpProxyURL()
 	}
-	if err := s.m.traffic.SetUpstreamCACert(strings.TrimSpace(in.CACert)); err != nil {
+	if _, err := applyUpstreamBurpCA(s.m.pg, s.m.traffic, s.m.dir, strings.TrimSpace(in.CACert)); err != nil {
 		guard.RecordSecurityEvent("ssrf", "high", "rejected upstream Burp CA cert: "+err.Error())
 		writeErr(w, 400, err.Error())
 		return
@@ -207,7 +211,8 @@ func (s *Server) taskComputerBurpChain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.m.pg != nil {
-		_ = s.m.pg.SetSetting("computer_burp_chain_proxy", proxyURL)
+		_ = s.m.pg.SetSetting(settingBurpChainProxy, proxyURL)
+		_ = s.m.pg.SetBool(settingBurpAutoChain, true)
 	}
 	mgr := s.taskBrowsers()
 	mgr.mu.Lock()

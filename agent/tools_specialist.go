@@ -51,6 +51,9 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.webAuditJWT(),
 			t.webAuditProtocol(),
 			t.webBurpCoverageSync(),
+			t.webBurpGetSitemap(),
+			t.webBurpTaskControl(),
+			t.webBurpProjectOptions(),
 			t.webTestAuthMatrix(),
 			t.webTestRaceCondition(),
 			t.webAuditEndpointAccess(),
@@ -97,7 +100,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.searchVulns(), t.getVuln(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(), t.viewImage(), t.authRequest(),
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
-			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkADAudit(), t.hexstrikeCloudIaCTrivy(),
+			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeSubdomainOSINT(), t.hexstrikePipelineTransform(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkFastScan(), t.hexstrikeNetworkADAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeRemoteBridge(),
 		}
 
 	case RoleStaticResearch:
@@ -323,6 +326,8 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.webBurpStatus(),
 			t.webBurpProxyHistory(),
 			t.webBurpWebsocketHistory(),
+			t.webBurpActiveScan(),
+			t.webBurpSyncScope(),
 			t.webBurpSendRepeater(),
 			t.webBurpSendIntruder(),
 			t.webBurpScanStatus(),
@@ -343,6 +348,11 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.webAuditJWT(),
 			t.webAuditProtocol(),
 			t.webBurpCoverageSync(),
+			t.webBurpGetSitemap(),
+			t.webBurpManageBCheck(),
+			t.webBurpTaskControl(),
+			t.webBurpProjectOptions(),
+			t.webBurpMCPRaw(),
 			t.webTestRaceCondition(),
 			t.webTestAuthMatrix(),
 			t.webAuditEndpointAccess(),
@@ -427,7 +437,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(), t.viewImage(), t.authRequest(), t.validateFinding(),
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
-			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkADAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
+			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeSubdomainOSINT(), t.hexstrikePipelineTransform(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkFastScan(), t.hexstrikeNetworkADAudit(), t.hexstrikeCredAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(), t.hexstrikeC2MSF(), t.hexstrikeRemoteBridge(),
 		}
 
 	default: // RoleGeneral or unknown

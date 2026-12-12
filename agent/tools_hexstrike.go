@@ -21,42 +21,53 @@ import (
 
 var (
 	allowedHexStrikeWebSurface = map[string]bool{
-		"katana":      true,
-		"gau":         true,
-		"arjun":       true,
-		"feroxbuster": true,
+		"katana": true, "gau": true, "arjun": true, "feroxbuster": true,
+		"ffuf": true, "httpx": true, "gobuster": true, "dirb": true,
+		"dirsearch": true, "waybackurls": true, "paramspider": true, "x8": true,
+		"hakrawler": true, "wafw00f": true, "whatweb": true,
 	}
 	allowedHexStrikeActiveWeb = map[string]bool{
-		"dalfox": true,
-		"nikto":  true,
-		"wpscan": true,
+		"dalfox": true, "nikto": true, "wpscan": true, "jaeles": true,
+		"dotdotpwn": true, "xsser": true, "wfuzz": true, "zaproxy": true,
+		"zap-cli": true, "hashpump": true, "file_upload_probe": true,
+		"nuclei": true, "sqlmap": true, "commix": true,
+		"joomscan": true, "droopescan": true, "tplmap": true, "sstimap": true,
 	}
 	allowedHexStrikeNetAD = map[string]bool{
-		"enum4linux-ng": true,
-		"ldapsearch":    true,
-		"smbmap":        true,
-		"rpcclient":     true,
+		"enum4linux-ng": true, "ldapsearch": true, "smbmap": true, "rpcclient": true,
+		"netexec": true, "nxc": true, "crackmapexec": true,
+		"impacket-getnpusers": true, "impacket-getuserspns": true,
+		"impacket-secretsdump": true, "impacket-smbclient": true,
+		"bloodhound-python": true, "kerbrute": true,
+		"responder": true, "evil-winrm": true,
 	}
 	allowedHexStrikeCloudIaC = map[string]bool{
-		"trivy":   true,
-		"checkov": true,
-		"prowler": true,
+		"trivy": true, "checkov": true, "prowler": true, "kubescape": true,
+		"scout": true, "cloudmapper": true, "kube-hunter": true,
+		"kube-bench": true, "docker-bench-security": true, "terrascan": true,
+		"clair": true, "falco": true, "pacu": true,
 	}
 	allowedHexStrikeBinary = map[string]bool{
-		"radare2":         true,
-		"r2":              true,
-		"binwalk":         true,
-		"checksec":        true,
-		"analyzeheadless": true,
+		"radare2": true, "r2": true, "binwalk": true, "checksec": true,
+		"analyzeheadless": true, "gdb": true, "gdb-peda": true,
+		"ropgadget": true, "ropper": true, "one_gadget": true,
+		"libc-database": true, "pwninit": true, "xxd": true, "strings": true,
+		"objdump": true, "readelf": true, "nm": true, "volatility3": true,
+		"vol": true, "foremost": true, "steghide": true, "zsteg": true,
+		"outguess": true, "exiftool": true, "tshark": true, "crypto_rsa_xor": true,
 	}
 )
 
 var hexstrikeInventoryCatalog = map[string][]string{
-	"web_surface":      {"katana", "gau", "arjun", "feroxbuster"},
-	"active_web":       {"dalfox", "nikto", "wpscan"},
-	"network_ad":       {"enum4linux-ng", "ldapsearch", "smbmap", "rpcclient"},
-	"cloud_iac":        {"trivy", "checkov", "prowler"},
-	"binary_forensics": {"radare2", "r2", "binwalk", "checksec", "analyzeHeadless"},
+	"web_surface":       {"katana", "gau", "arjun", "feroxbuster", "ffuf", "httpx", "gobuster", "dirb", "dirsearch", "waybackurls", "paramspider", "x8", "hakrawler", "wafw00f", "whatweb"},
+	"subdomain_osint":   {"subfinder", "amass", "assetfinder", "findomain", "fierce", "dnsenum", "dnsrecon", "theHarvester", "sherlock", "trufflehog", "gitleaks"},
+	"active_web":        {"dalfox", "nikto", "wpscan", "nuclei", "sqlmap", "commix", "jaeles", "dotdotpwn", "xsser", "wfuzz", "zap-cli", "hashpump", "joomscan", "droopescan", "sstimap"},
+	"network_fast_scan": {"nmap", "rustscan", "masscan", "autorecon", "nbtscan", "arp-scan"},
+	"network_ad":        {"enum4linux-ng", "ldapsearch", "smbmap", "rpcclient", "netexec", "nxc", "bloodhound-python", "kerbrute", "impacket-GetNPUsers", "impacket-GetUserSPNs", "responder", "evil-winrm"},
+	"cred_audit":        {"john", "hashcat", "hydra", "medusa", "patator"},
+	"cloud_iac":         {"trivy", "checkov", "prowler", "kubescape", "scout", "cloudmapper", "kube-hunter", "kube-bench", "docker-bench-security", "terrascan", "clair", "falco", "pacu"},
+	"binary_forensics":  {"radare2", "r2", "binwalk", "checksec", "analyzeHeadless", "gdb", "ROPgadget", "ropper", "one_gadget", "pwninit", "xxd", "strings", "objdump", "readelf", "nm", "vol", "foremost", "steghide", "zsteg", "outguess", "exiftool", "tshark"},
+	"c2_msf":            {"msfconsole", "msfvenom"},
 }
 
 func resolveConfinedHexStrikePath(ctx context.Context, runDir, rawPath string) (string, error) {
@@ -350,6 +361,28 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 				args = []string{"-u", scopeURL, "-oJ", "-", "-t", "5"}
 			case "feroxbuster":
 				args = []string{"-u", scopeURL, "--silent", "--json", "-t", "10", "-A"}
+			case "ffuf":
+				args = []string{"-u", strings.TrimRight(scopeURL, "/") + "/FUZZ", "-of", "json", "-s", "-H", "User-Agent: " + prof.UserAgent}
+			case "httpx":
+				args = []string{"-u", scopeURL, "-json", "-silent", "-H", "User-Agent: " + prof.UserAgent}
+			case "gobuster":
+				args = []string{"dir", "-u", scopeURL, "-q", "--no-error"}
+			case "dirb":
+				args = []string{scopeURL, "-S"}
+			case "dirsearch":
+				args = []string{"-u", scopeURL, "--format=json", "-q"}
+			case "waybackurls":
+				args = []string{host}
+			case "paramspider":
+				args = []string{"-d", host, "-s"}
+			case "x8":
+				args = []string{"-u", scopeURL, "-O", "json"}
+			case "hakrawler":
+				args = []string{"-u", scopeURL, "-d", "2", "-insecure"}
+			case "wafw00f":
+				args = []string{scopeURL, "-o", "-", "-f", "json"}
+			case "whatweb":
+				args = []string{scopeURL, "--log-json=-", "-q"}
 			}
 			args = append(args, safeExtra...)
 
@@ -451,6 +484,9 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 			}
 
+			if toolName == "file_upload_probe" {
+				return t.runHexStrikeFileUploadProbes(ctx, in.Target, in.AssetID)
+			}
 			binPath, lookErr := exec.LookPath(toolName)
 			alts := []string{"validate_finding", "web_rscan", "cli_run_adapted"}
 			if lookErr != nil || binPath == "" {
@@ -483,6 +519,36 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 					if slow {
 						a = append(a, "--throttle", "500")
 					}
+				case "nuclei":
+					a = []string{"-u", scopeURL, "-jsonl", "-silent", "-H", "User-Agent: " + ua}
+					if slow {
+						a = append(a, "-rate-limit", "5", "-timeout", "10")
+					}
+				case "sqlmap":
+					a = []string{"-u", scopeURL, "--batch", "--user-agent=" + ua}
+					if slow {
+						a = append(a, "--random-agent", "--tamper=space2comment,between", "--delay=1")
+					}
+				case "commix":
+					a = []string{"--url=" + scopeURL, "--batch", "--user-agent=" + ua}
+				case "jaeles":
+					a = []string{"scan", "-u", scopeURL, "--no-background"}
+				case "dotdotpwn":
+					a = []string{"-m", "http-url", "-u", scopeURL, "-b", "-q"}
+				case "xsser":
+					a = []string{"-u", scopeURL, "--auto"}
+				case "wfuzz":
+					a = []string{"-u", strings.TrimRight(scopeURL, "/") + "/FUZZ", "--hc", "404"}
+				case "zaproxy", "zap-cli":
+					a = []string{"quick-scan", "--self-contained", scopeURL}
+				case "joomscan":
+					a = []string{"-u", scopeURL}
+				case "droopescan":
+					a = []string{"scan", "-u", scopeURL}
+				case "tplmap", "sstimap":
+					a = []string{"-u", scopeURL}
+				case "hashpump":
+					a = []string{}
 				}
 				return append(a, safeExtra...)
 			}
@@ -609,7 +675,17 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 			}
 
-			binPath, lookErr := exec.LookPath(toolName)
+			if (toolName == "responder" || toolName == "evil-winrm" || toolName == "impacket-secretsdump") && (t.dryRun || !t.isLabAuthorized()) {
+				return toolError("【授权拦截】" + toolName + " 仅允许在 AllowPrivateLab=true 且非 dry_run 模式下执行"), nil
+			}
+			execName := toolName
+			binPath, lookErr := exec.LookPath(execName)
+			if lookErr != nil && strings.HasPrefix(toolName, "impacket-") {
+				altPy := strings.TrimPrefix(toolName, "impacket-") + ".py"
+				if p2, err2 := exec.LookPath(altPy); err2 == nil {
+					binPath, lookErr = p2, nil
+				}
+			}
 			alts := []string{"infra_middleware_audit", "service_fingerprint", "tls_inspect"}
 			if lookErr != nil || binPath == "" {
 				t.recordMissingHexStrikeTool(toolName, strings.Join(alts, ", "))
@@ -632,6 +708,20 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 				args = []string{"-H", cleanHost}
 			case "rpcclient":
 				args = []string{"-U", "", "-N", cleanHost, "-c", "srvinfo"}
+			case "netexec", "nxc", "crackmapexec":
+				args = []string{"smb", cleanHost, "--shares"}
+			case "impacket-getnpusers", "impacket-getuserspns", "impacket-secretsdump":
+				args = []string{"-no-pass", cleanHost}
+			case "impacket-smbclient":
+				args = []string{cleanHost}
+			case "bloodhound-python":
+				args = []string{"-d", cleanHost, "-c", "All", "--zip"}
+			case "kerbrute":
+				args = []string{"userenum", "-d", cleanHost}
+			case "responder":
+				args = []string{"-I", "eth0", "-A"}
+			case "evil-winrm":
+				args = []string{"-i", cleanHost}
 			}
 			args = append(args, safeExtra...)
 
@@ -722,6 +812,9 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 				return toolError("必须提供 target_path、target 或 provider 之一"), nil
 			}
 
+			if toolName == "pacu" && (t.dryRun || !t.isLabAuthorized()) {
+				return toolError("【授权拦截】pacu 仅允许在 AllowPrivateLab=true 且非 dry_run 模式下运行"), nil
+			}
 			binPath, lookErr := exec.LookPath(toolName)
 			alts := []string{"cloud_audit_surface", "k8s_surface_audit", "sast_scan"}
 			if lookErr != nil || binPath == "" {
@@ -749,6 +842,35 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 					prov = "aws"
 				}
 				args = []string{prov, "--output-formats", "json-ocsf"}
+			case "kubescape":
+				scanDir := safePath
+				if scanDir == "" {
+					args = []string{"scan", "--format", "json"}
+				} else {
+					args = []string{"scan", scanDir, "--format", "json"}
+				}
+			case "scout":
+				prov := strings.TrimSpace(in.Provider)
+				if prov == "" {
+					prov = "aws"
+				}
+				args = []string{prov, "--no-browser"}
+			case "cloudmapper":
+				args = []string{"report"}
+			case "kube-hunter":
+				args = []string{"--remote", extractHostFromRawURL(normalizeHexStrikeScopeURL(in.Target)), "--report", "json"}
+			case "kube-bench":
+				args = []string{"run", "--json"}
+			case "docker-bench-security":
+				args = []string{"-l", "/dev/null"}
+			case "terrascan":
+				args = []string{"scan", "-d", safePath, "-o", "json"}
+			case "clair":
+				args = []string{"report", strings.TrimSpace(in.Target)}
+			case "falco":
+				args = []string{"--dry-run"}
+			case "pacu":
+				args = []string{"--help"}
 			}
 			args = append(args, safeExtra...)
 
@@ -834,9 +956,15 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 				return toolError("【路径安全拦截】" + pErr.Error()), nil
 			}
 
+			if lowTool == "crypto_rsa_xor" {
+				return analyzeCryptoRSAXOR(ctx, t.runDir, in.BinaryPath)
+			}
 			execName := lowTool
-			if lowTool == "analyzeheadless" {
+			switch lowTool {
+			case "analyzeheadless":
 				execName = "analyzeHeadless"
+			case "ropgadget":
+				execName = "ROPgadget"
 			}
 			binPath, lookErr := exec.LookPath(execName)
 			alts := []string{"debugger_triage_binary", "forge_find_gadgets", "cpg_build_whole_program_graph", "build_extract_api_signatures"}
@@ -856,6 +984,34 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 			case "analyzeheadless":
 				outDir := filepath.Dir(safeBin)
 				args = []string{outDir, "artex_proj", "-import", safeBin, "-readOnly"}
+			case "gdb", "gdb-peda":
+				args = []string{"-batch", "-ex", "info file", "-ex", "info functions", safeBin}
+			case "ropgadget":
+				args = []string{"--binary", safeBin, "--only", "pop|ret|syscall"}
+			case "ropper":
+				args = []string{"--file", safeBin, "--nocolor"}
+			case "one_gadget":
+				args = []string{safeBin}
+			case "xxd":
+				args = []string{"-l", "512", safeBin}
+			case "strings":
+				args = []string{"-n", "6", safeBin}
+			case "objdump":
+				args = []string{"-d", "-M", "intel", safeBin}
+			case "readelf":
+				args = []string{"-h", "-S", "-s", safeBin}
+			case "nm":
+				args = []string{"-C", safeBin}
+			case "volatility3", "vol":
+				args = []string{"-f", safeBin, "windows.info"}
+			case "foremost":
+				args = []string{"-t", "all", "-i", safeBin, "-o", filepath.Join(filepath.Dir(safeBin), "foremost_out")}
+			case "exiftool":
+				args = []string{"-j", safeBin}
+			case "tshark":
+				args = []string{"-r", safeBin, "-c", "100", "-T", "json"}
+			default:
+				args = []string{safeBin}
 			}
 			args = append(args, safeExtra...)
 

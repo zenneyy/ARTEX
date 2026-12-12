@@ -82,7 +82,10 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
+  BurpSettings,
+  BurpTestResult,
   MCPServer,
+  MCPTestResult,
   MCPTool,
   MissingSkill,
   ModelTokenStat,
@@ -106,6 +109,7 @@ import type {
   ResourceStatus,
   SessionTokenUsage,
   Settings,
+  SSSyncSchedule,
   LLMPreset,
   LLMModelMeta,
   LLMModelLiveMeta,
@@ -1247,6 +1251,26 @@ export const api = {
     if (!r.ok) throw new Error(`下载 CA 失败: ${r.status}`);
     triggerBlobDownload(await r.blob(), "artex-ca.pem");
   },
+  burpSettings: () => get<BurpSettings>("/settings/burp"),
+  saveBurpSettings: (patch: {
+    enabled?: boolean;
+    host?: string;
+    rest_url?: string;
+    proxy_url?: string;
+    mcp_url?: string;
+    api_key?: string;
+    auto_chain?: boolean;
+    ca_cert?: string;
+    insecure_tls?: boolean;
+  }) => put<BurpSettings>("/settings/burp", patch),
+  testBurpSettings: (patch?: {
+    host?: string;
+    rest_url?: string;
+    proxy_url?: string;
+    mcp_url?: string;
+    api_key?: string;
+    insecure_tls?: boolean;
+  }) => post<BurpTestResult>("/settings/burp/test", patch ?? {}),
   // Run a real "test" search with the given (or saved) config to verify it works.
   testWebSearch: (patch: {
     web_search_backend?: string;
@@ -1881,9 +1905,14 @@ export const api = {
     const qs = q.toString();
     return get<AgentLLMRoute>(`/agents/${key}/llm-route${qs ? `?${qs}` : ""}`);
   },
-  getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/agents/${key}/visibility`),
-  setAgentVisibility: (key: string, mcp: number[], skill: string[]) =>
-    put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
+  getAgentVisibility: (key: string) =>
+    get<{ mcp: number[]; mcp_tools?: Record<string, string[]>; skill: string[] }>(`/agents/${key}/visibility`),
+  setAgentVisibility: (key: string, mcp: number[], skill: string[], mcpTools?: Record<string, string[]>) =>
+    put<{ ok: boolean }>(`/agents/${key}/visibility`, {
+      mcp,
+      skill,
+      ...(mcpTools ? { mcp_tools: mcpTools } : {}),
+    }),
 
   // ---- tools (内置工具目录) ----
   tools: () => get<{ tools: Tool[] }>("/tools").then((r) => arr(r.tools)),
@@ -1909,6 +1938,8 @@ export const api = {
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
   mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
   refreshMcpServer: (id: number) => post<{ tools: MCPTool[] }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
+  testMcpServer: (id: number) => post<MCPTestResult>(`/mcp/${id}/test`, {}),
+  approveMcpServer: (id: number) => post<{ ok: boolean; quarantined: boolean }>(`/mcp/${id}/approve`, {}),
 
   // ---- 资产同步 (ScopeSentry 数据源) ----
   ssStatus: () =>
@@ -1931,6 +1962,7 @@ export const api = {
     asset_types: string[];
     create_company?: boolean;
     page_size?: number;
+    max_per_type?: number;
   }) =>
     post<{
       synced: Record<string, number>;
@@ -1938,6 +1970,8 @@ export const api = {
       warnings: string[] | null;
       errors: string[] | null;
     }>("/sync/scopesentry/sync", body),
+  ssSyncSchedule: () => get<SSSyncSchedule>("/sync/scopesentry/schedule"),
+  saveSsSyncSchedule: (cfg: SSSyncSchedule) => put<SSSyncSchedule>("/sync/scopesentry/schedule", cfg),
 
   // ---- skills (文件系统) ----
   skills: () => get<{ skills: SkillItem[] }>("/skills").then((r) => arr(r.skills)),

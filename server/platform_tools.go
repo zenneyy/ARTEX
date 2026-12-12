@@ -353,6 +353,7 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 			if _, err := s.m.pg.SaveMCP(m); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			clearMCPFailure(m.Name)
 			return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil
 		})
 }

@@ -584,9 +584,15 @@ export function CRSTab({ taskId }: { taskId: string }) {
           <CardTitle className="flex items-center gap-2 text-base">
             <ShieldCheckIcon className="size-4 text-orange-500" />
             Burp Suite Pro 联动与授权作用域同步
+            <Link
+              href="/system/settings"
+              className="ml-auto inline-flex items-center gap-1 font-normal text-xs text-muted-foreground underline hover:text-foreground"
+            >
+              全局 Burp/Vault 设置 <ExternalLinkIcon className="size-3" />
+            </Link>
           </CardTitle>
           <CardDescription>
-            监控宿主机 Burp Proxy (:8080)、REST API (:1337) 与 Official Burp MCP (:9876) 实时通道及扫描进度。
+            监控宿主机 Burp Proxy (:8080)、REST API (:1337) 与 Official Burp MCP (:9876) 实时通道、15s 后台 Collaborator/Issues 自动轮询及三通道 Failover 进度。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">

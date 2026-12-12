@@ -624,7 +624,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
+		s.initBurpSettings()
+		SetAssemblyRuntimeStores(m.assets, m.PrimitiveStore(), m.browserRuntimeOverlay)
+		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.activeControlPorts) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
+		s.startScopeSentryScheduler()
 		agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
 		agent.SetKBStore(m.pg.KB())
 		if seeded, skipped, errs := m.pg.SeedKBPacks(s.skillDir); seeded > 0 || skipped > 0 || len(errs) > 0 {
@@ -1600,6 +1603,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/tools/custom/{key}", s.pgUpdateCustomTool)
 	mux.HandleFunc("DELETE /api/tools/custom/{key}", s.pgDeleteCustomTool)
 	mux.HandleFunc("POST /api/settings/python/detect", s.pgDetectPython)
+	mux.HandleFunc("GET /api/settings/burp", s.getBurpSettings)
+	mux.HandleFunc("PUT /api/settings/burp", s.putBurpSettings)
+	mux.HandleFunc("POST /api/settings/burp/test", s.testBurpSettings)
 	mux.HandleFunc("POST /api/tools/{key}/reset", s.pgResetTool)
 	// MCP CRUD
 	mux.HandleFunc("GET /api/mcp", s.pgListMCP)
@@ -1607,12 +1613,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/mcp/{id}", s.pgDeleteMCP)
 	mux.HandleFunc("GET /api/mcp/{id}/tools", s.pgMCPTools)
 	mux.HandleFunc("POST /api/mcp/{id}/refresh", s.pgRefreshMCP)
+	mux.HandleFunc("POST /api/mcp/{id}/test", s.pgTestMCP)
+	mux.HandleFunc("POST /api/mcp/{id}/approve", s.pgApproveMCP)
 	// 资产同步 — ScopeSentry 数据源
 	mux.HandleFunc("GET /api/sync/scopesentry/status", s.syncSSStatus)
 	mux.HandleFunc("POST /api/sync/scopesentry/datasource", s.syncSSDatasource)
 	mux.HandleFunc("GET /api/sync/scopesentry/projects", s.syncSSProjects)
 	mux.HandleFunc("GET /api/sync/scopesentry/tasks", s.syncSSTasks)
 	mux.HandleFunc("POST /api/sync/scopesentry/sync", s.syncSSRun)
+	mux.HandleFunc("GET /api/sync/scopesentry/schedule", s.getSSSyncSchedule)
+	mux.HandleFunc("PUT /api/sync/scopesentry/schedule", s.putSSSyncSchedule)
 	// Skill CRUD (文件系统)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)

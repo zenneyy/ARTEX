@@ -52,6 +52,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
   const [prompt, setPrompt] = React.useState("");
   const [mcpVisible, setMcpVisible] = React.useState<number[]>([]);
+  const [mcpToolsVisible, setMcpToolsVisible] = React.useState<Record<string, string[]>>({});
   const [skillVisible, setSkillVisible] = React.useState<string[]>([]);
   const [preview, setPreview] = React.useState("");
   const [maxTurns, setMaxTurns] = React.useState("0");
@@ -97,6 +98,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setVariables(d.variables ?? []);
         setVersions(d.versions ?? []);
         setMcpVisible(d.visibility?.mcp ?? []);
+        setMcpToolsVisible(d.visibility?.mcp_tools ?? {});
         setSkillVisible(d.visibility?.skill ?? []);
         setMaxTurns(String(d.agent?.max_turns ?? 0));
         setRunSecs(String(d.agent?.run_seconds ?? 600));
@@ -240,17 +242,33 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   }
   // applyVis optimistically updates, persists, and toasts success/failure. On
   // failure it reverts to the prior selection so the UI never lies about state.
-  async function applyVis(nextMcp: number[], nextSkill: string[], okMsg: string) {
+  async function applyVis(
+    nextMcp: number[],
+    nextSkill: string[],
+    okMsg: string,
+    nextMcpTools: Record<string, string[]> = mcpToolsVisible,
+  ) {
     const prevMcp = mcpVisible;
+    const prevMcpTools = mcpToolsVisible;
     const prevSkill = skillVisible;
+    const cleanedTools: Record<string, string[]> = {};
+    for (const sid of nextMcp) {
+      const k = String(sid);
+      const list = nextMcpTools[k];
+      if (list && list.length > 0) {
+        cleanedTools[k] = list;
+      }
+    }
     setMcpVisible(nextMcp);
+    setMcpToolsVisible(cleanedTools);
     setSkillVisible(nextSkill);
     try {
-      await api.setAgentVisibility(agentKey, nextMcp, nextSkill);
+      await api.setAgentVisibility(agentKey, nextMcp, nextSkill, cleanedTools);
       toast.success(okMsg);
       onSaved?.(); // refresh the list so the card's MCP/Skill counts stay in sync
     } catch (e) {
       setMcpVisible(prevMcp);
+      setMcpToolsVisible(prevMcpTools);
       setSkillVisible(prevSkill);
       toast.error(`保存失败：${(e as Error).message}`);
     }
@@ -258,11 +276,48 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   function toggleMcp(id: number) {
     const on = mcpVisible.includes(id);
     const name = mcp.find((m) => m.id === id)?.name ?? String(id);
+    const nextMcp = on ? mcpVisible.filter((x) => x !== id) : [...mcpVisible, id];
+    const nextTools = { ...mcpToolsVisible };
+    if (on) {
+      delete nextTools[String(id)];
+    }
     applyVis(
-      on ? mcpVisible.filter((x) => x !== id) : [...mcpVisible, id],
+      nextMcp,
       skillVisible,
       `${on ? "已取消" : "已开启"} MCP「${name}」可见`,
+      nextTools,
     );
+  }
+  function toggleMcpTool(server: MCPServer, toolName: string) {
+    const sidKey = String(server.id);
+    const allTools = server.tools ?? [];
+    const current = mcpToolsVisible[sidKey];
+    const base = current && current.length > 0 ? current : allTools;
+    const nextList = base.includes(toolName) ? base.filter((t) => t !== toolName) : [...base, toolName];
+    const nextTools = { ...mcpToolsVisible };
+    let nextMcp = mcpVisible;
+    if (nextList.length === 0) {
+      delete nextTools[sidKey];
+      nextMcp = mcpVisible.filter((x) => x !== server.id);
+    } else if (allTools.length > 0 && nextList.length >= allTools.length && allTools.every((t) => nextList.includes(t))) {
+      delete nextTools[sidKey];
+      if (!nextMcp.includes(server.id)) nextMcp = [...nextMcp, server.id];
+    } else {
+      nextTools[sidKey] = nextList;
+      if (!nextMcp.includes(server.id)) nextMcp = [...nextMcp, server.id];
+    }
+    applyVis(
+      nextMcp,
+      skillVisible,
+      `已更新「${server.name}」工具白名单 (${nextList.length}/${allTools.length || nextList.length})`,
+      nextTools,
+    );
+  }
+  function resetMcpAllTools(server: MCPServer) {
+    const nextTools = { ...mcpToolsVisible };
+    delete nextTools[String(server.id)];
+    const nextMcp = mcpVisible.includes(server.id) ? mcpVisible : [...mcpVisible, server.id];
+    applyVis(nextMcp, skillVisible, `已恢复「${server.name}」全量工具可见`, nextTools);
   }
   function toggleSkill(name: string) {
     const on = skillVisible.includes(name);
@@ -726,15 +781,66 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
 
       {/* MCP 可见性 */}
       <TabsContent value="mcp" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
-        <p className="mb-3 text-muted-foreground text-xs">勾选此 Agent 可见的 MCP 服务器。</p>
+        <p className="mb-3 text-muted-foreground text-xs">
+          勾选此 Agent 可见的 MCP 服务器；展开已缓存工具列表可按工具名精细授权（默认全量可见）。
+        </p>
         <div className="grid gap-2">
-          {mcp.map((m) => (
-            <label key={m.id} className="flex items-center gap-2 rounded-md border p-2 text-sm">
-              <Checkbox checked={mcpVisible.includes(m.id)} onCheckedChange={() => toggleMcp(m.id)} />
-              {m.name}
-              <span className="ml-auto text-muted-foreground text-xs">{m.transport}</span>
-            </label>
-          ))}
+          {mcp.map((m) => {
+            const serverChecked = mcpVisible.includes(m.id);
+            const selectedTools = mcpToolsVisible[String(m.id)];
+            const allTools = m.tools ?? [];
+            const isScoped = serverChecked && selectedTools && selectedTools.length > 0;
+            return (
+              <div key={m.id} className="rounded-md border p-2 text-sm">
+                <label className="flex items-center gap-2">
+                  <Checkbox checked={serverChecked} onCheckedChange={() => toggleMcp(m.id)} />
+                  <span>{m.name}</span>
+                  {isScoped ? (
+                    <Badge variant="secondary" className="text-[11px]">
+                      限 {selectedTools.length}/{allTools.length || selectedTools.length} 工具
+                    </Badge>
+                  ) : null}
+                  {m.quarantined ? (
+                    <Badge variant="destructive" className="text-[11px]">
+                      已隔离
+                    </Badge>
+                  ) : null}
+                  <span className="ml-auto text-muted-foreground text-xs">{m.transport}</span>
+                </label>
+                {serverChecked && allTools.length > 0 ? (
+                  <div className="mt-2 border-t pt-2 pl-6">
+                    <div className="mb-1.5 flex items-center justify-between text-xs text-muted-foreground">
+                      <span>按工具粒度授权：</span>
+                      {isScoped ? (
+                        <button
+                          type="button"
+                          className="underline hover:text-foreground"
+                          onClick={() => resetMcpAllTools(m)}
+                        >
+                          恢复全量工具
+                        </button>
+                      ) : (
+                        <span>当前全部可用 ({allTools.length})</span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                      {allTools.map((tn) => {
+                        const toolOn = !isScoped || selectedTools.includes(tn);
+                        return (
+                          <label key={tn} className="flex items-center gap-1.5 font-mono text-[11px]">
+                            <Checkbox checked={toolOn} onCheckedChange={() => toggleMcpTool(m, tn)} />
+                            <span className="truncate" title={tn}>
+                              {tn}
+                            </span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            );
+          })}
           {mcp.length === 0 && <span className="text-muted-foreground text-xs">（暂无 MCP）</span>}
         </div>
       </TabsContent>

@@ -10,11 +10,12 @@ package agent
 //   3. 对原生 HTTP 工具按 RPS 做进程内令牌桶限速；dry-run 拒绝 http_request 的
 //      状态变更方法（session_login 仍允许，否则无法验证登录态）。
 //
-// Bash/MCP 不在这层硬限速/硬拦截范围内：它们没有统一的请求入口，做成只覆盖
-// 一半的“硬边界”会误导人。提示词会明确说明这一点，避免宣称不存在的保证。
+// 14-field ProgramProfile enforcement now covers native HTTP tools, Python/CLI
+// runners, and all mcp__* servers uniformly via Guard + TaskBlackboard hooks.
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 )
 
 var (
@@ -116,11 +118,11 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 		b.WriteString("\n  即使 task_scope 里出现了匹配 excluded 的资产，也不得测试、不得为其派意图。")
 	}
 	if len(p.AllowedHosts) > 0 {
-		b.WriteString("\n- 原生 HTTP 出口 allowlist（host）：" + strings.Join(p.AllowedHosts, ", ") +
-			"；未列出的 host 会被硬拒绝（Bash/MCP 不在硬边界内）。")
+		b.WriteString("\n- HTTP / MCP 出口 allowlist（host）：" + strings.Join(p.AllowedHosts, ", ") +
+			"；未列出的 host 会被硬拒绝。")
 	}
 	if len(p.DeniedHosts) > 0 {
-		b.WriteString("\n- 原生 HTTP 出口 denylist（host）：" + strings.Join(p.DeniedHosts, ", ") +
+		b.WriteString("\n- HTTP / MCP 出口 denylist（host）：" + strings.Join(p.DeniedHosts, ", ") +
 			"；deny 优先于 allow，命中即拒绝。")
 	}
 	if p.WindowStart != "" && p.WindowEnd != "" {
@@ -128,7 +130,7 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 		if tz == "" {
 			tz = "服务器本地时区"
 		}
-		b.WriteString(fmt.Sprintf("\n- 允许测试时间窗：%s-%s（%s）；窗口外原生 HTTP 请求会被拒绝，Bash/MCP 仅提示自律。",
+		b.WriteString(fmt.Sprintf("\n- 允许测试时间窗：%s-%s（%s）；窗口外 HTTP / MCP 请求会被拒绝。",
 			p.WindowStart, p.WindowEnd, tz))
 	}
 	if p.MaxConcurrent > 0 {
@@ -518,4 +520,123 @@ func (t *ToolSet) checkProgramScannerAllowed(scanner string) error {
 		}
 	}
 	return fmt.Errorf("Program Profile scanners_allowed 禁止使用扫描器 %q（允许清单: %v）", scanner, t.programProfile.ScannersAllowed)
+}
+
+func init() {
+	guard.SetProgramProfileMCPHook(evaluateMCPProgramProfile)
+}
+
+func isMCPMutatingTool(toolName string, rawInput json.RawMessage) (mutating bool, isRace bool) {
+	low := strings.ToLower(toolName)
+	var inMap map[string]any
+	_ = json.Unmarshal(rawInput, &inMap)
+	if m, _ := inMap["method"].(string); strings.TrimSpace(m) != "" {
+		if !isSafeHTTPMethod(m) {
+			mutating = true
+		}
+	}
+	if strings.Contains(low, "race") || strings.Contains(low, "concurren") {
+		isRace = true
+	}
+	for _, readPat := range []string{
+		"__status", "_status", "__list", "_list", "__get_", "_get_", "_search", "__search",
+		"proxy_history", "websocket_history", "sitemap", "compare", "analyze_tokens",
+		"decode_encode", "extract_principals", "list_bchecks", "coverage_sync",
+		"screenshot", "snapshot", "console", "network_requests", "resolve_cwe",
+	} {
+		if strings.Contains(low, readPat) {
+			return mutating, isRace
+		}
+	}
+	for _, mutPat := range []string{
+		"active_scan", "send_repeater", "intruder", "verify", "attack", "exploit",
+		"create_", "update_", "delete_", "set_", "start", "push", "install",
+		"brute", "fuzz", "sqli", "xss", "hydra", "medusa", "patator", "responder",
+		"pacu", "metasploit", "msfvenom", "audit_jwt", "audit_graphql", "collaborator",
+	} {
+		if strings.Contains(low, mutPat) {
+			return true, isRace
+		}
+	}
+	return mutating, isRace
+}
+
+func evaluateMCPProgramProfile(ctx context.Context, taskID int64, toolName string, rawInput json.RawMessage, targets []guard.TargetDestination) (string, bool, bool) {
+	if taskID <= 0 {
+		taskID = RunInfoFrom(ctx).TaskID
+	}
+	if taskID <= 0 {
+		return "", false, false
+	}
+	prof := GetTaskProgramProfile(taskID)
+	if prof == nil {
+		return "", false, false
+	}
+
+	// 1. ScannersAllowed check against MCP server & tool name (e.g., "burp", "hexstrike", "nmap").
+	parts := strings.SplitN(strings.TrimPrefix(toolName, "mcp__"), "__", 2)
+	serverName := parts[0]
+	mcpTool := ""
+	if len(parts) > 1 {
+		mcpTool = parts[1]
+	}
+	if len(prof.ScannersAllowed) > 0 {
+		allowed := false
+		for _, a := range prof.ScannersAllowed {
+			al := strings.ToLower(strings.TrimSpace(a))
+			if al == "" {
+				continue
+			}
+			if al == "*" || al == "all" || al == strings.ToLower(serverName) ||
+				(mcpTool != "" && (strings.Contains(strings.ToLower(mcpTool), al) || strings.Contains(al, strings.ToLower(mcpTool)))) ||
+				strings.Contains(strings.ToLower(toolName), al) {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return fmt.Sprintf("Program Profile scanners_allowed 禁止调用 MCP 工具 %q（允许清单: %v）", toolName, prof.ScannersAllowed), false, true
+		}
+	}
+
+	// 2. DryRun & AllowRace checks.
+	mutating, isRace := isMCPMutatingTool(toolName, rawInput)
+	if isRace && !prof.AllowRace {
+		return fmt.Sprintf("Program Profile allow_race=false 禁止 MCP 并发竞态工具 %q", toolName), false, true
+	}
+	if prof.DryRun && mutating {
+		return fmt.Sprintf("Program Profile dry_run=true 禁止状态变更/主动攻击 MCP 工具 %q", toolName), false, true
+	}
+
+	// 3. Target Excluded, AllowedHosts, DeniedHosts & Time Window checks.
+	loc := time.Local
+	if strings.TrimSpace(prof.Timezone) != "" {
+		if l, err := time.LoadLocation(strings.TrimSpace(prof.Timezone)); err == nil {
+			loc = l
+		}
+	}
+	now := time.Now()
+	if len(targets) == 0 && prof.WindowStart != "" && prof.WindowEnd != "" {
+		if !inTimeWindow(now.In(loc), prof.WindowStart, prof.WindowEnd) {
+			return fmt.Sprintf("当前不在 Program Profile 允许时间窗 %s-%s (%s) 内，禁止调用 %s", prof.WindowStart, prof.WindowEnd, loc.String(), toolName), true, true
+		}
+	}
+	for _, dest := range targets {
+		rawCheck := dest.Original
+		if !strings.Contains(rawCheck, "://") {
+			rawCheck = "https://" + dest.Host
+		}
+		if ex := checkProgramExcluded(rawCheck, prof.Excluded); ex != "" {
+			return fmt.Sprintf("MCP 目标 %s 命中 Program Profile excluded 规则 (%s)，已拦截", dest.Original, ex), false, true
+		}
+		if err := checkProgramEgress(dest.Host, now, prof.AllowedHosts, prof.DeniedHosts, prof.WindowStart, prof.WindowEnd, loc); err != nil {
+			return fmt.Sprintf("Program Profile 出口拦截 MCP 工具 %q: %v", toolName, err), prof.WindowStart != "", true
+		}
+	}
+
+	// 4. Shared Program RPS rate limiting for MCP invocations when configured (> 0).
+	if err := waitProgramRPS(ctx, taskID); err != nil {
+		return fmt.Sprintf("MCP 工具 %q 等待 Program RPS 限速被取消: %v", toolName, err), true, true
+	}
+	return "", false, false
 }

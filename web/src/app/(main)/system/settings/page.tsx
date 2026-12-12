@@ -19,6 +19,7 @@ import type { Settings } from "@/lib/types";
 
 import { UpdateCard } from "./_components/update-card";
 import { TLSCard } from "./_components/tls-card";
+import { BurpCard } from "./_components/burp-card";
 import { PeakValleyCard } from "./_components/peak-valley-card";
 import { ResourceCard } from "./_components/resource-card";
 
@@ -751,6 +752,9 @@ export default function SystemSettingsPage() {
         {/* HTTPS 与证书：与「网络与流量」同区，跨两列；order-17 紧跟 order-16 的留存卡片。 */}
         <div className="order-17 lg:col-span-2">
           <TLSCard />
+        </div>
+        <div className="order-18 lg:col-span-2">
+          <BurpCard />
         </div>
 
         <Card className="order-21">

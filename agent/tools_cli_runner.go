@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -116,9 +117,10 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			host := extractHostFromRawURL(scopeURL)
 			tb := GetTaskBlackboard(t.taskID)
 			hostIntel := tb.QueryHostIntelligence(host, scopeURL)
-			initialEvasive := hostIntel.KnownWAF != "" || hostIntel.ConsecutiveBlocks >= 2
+			plan := RecommendAdaptiveCLIParams(host, scopeURL, tb)
+			initialEvasive := plan.WAFEvasive
 			prof := opsec.ActiveProfileForTarget(t.taskID, host)
-			baseArgs := buildCLIArgsForTool(toolName, target, prof.UserAgent, initialEvasive, safeExtra)
+			baseArgs := buildCLIArgsWithPlan(toolName, target, prof.UserAgent, plan, safeExtra)
 			cliEnv := t.buildCLIProxyEnv()
 
 			res, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
@@ -162,7 +164,9 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				})
 				_ = triggerEgressRotate(t.taskID, host, "cli_"+toolName+"_blocked")
 				rotProf := opsec.RotateTargetProfile(t.taskID, host)
-				retryArgs := buildCLIArgsForTool(toolName, target, rotProf.UserAgent, true, safeExtra)
+				evPlan := RecommendAdaptiveCLIParams(host, scopeURL, tb)
+				evPlan.WAFEvasive = true
+				retryArgs := buildCLIArgsWithPlan(toolName, target, rotProf.UserAgent, evPlan, safeExtra)
 				if retryRes, rerr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 					Program:    binPath,
 					Args:       retryArgs,
@@ -225,13 +229,21 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 	)
 }
 
-func buildCLIArgsForTool(toolName, target, ua string, evasive bool, extra []string) []string {
+func buildCLIArgsWithPlan(toolName, target, ua string, plan CLIAdaptationPlan, extra []string) []string {
 	var args []string
+	rl := plan.RateLimit
+	if rl <= 0 {
+		rl = 5
+	}
+	tSec := plan.TimeoutSec
+	if tSec <= 0 {
+		tSec = 10
+	}
 	switch toolName {
 	case "nuclei":
 		args = []string{"-u", target, "-jsonl", "-silent", "-H", "User-Agent: " + ua}
-		if evasive {
-			args = append(args, "-rate-limit", "5", "-timeout", "10")
+		if plan.WAFEvasive {
+			args = append(args, "-rate-limit", strconv.Itoa(rl), "-timeout", strconv.Itoa(tSec))
 		}
 	case "ffuf":
 		u := target
@@ -239,23 +251,27 @@ func buildCLIArgsForTool(toolName, target, ua string, evasive bool, extra []stri
 			u = strings.TrimRight(u, "/") + "/FUZZ"
 		}
 		args = []string{"-u", u, "-of", "json", "-s", "-H", "User-Agent: " + ua}
-		if evasive {
-			args = append(args, "-rate", "5", "-p", "0.2")
+		if plan.WAFEvasive {
+			args = append(args, "-rate", strconv.Itoa(rl), "-p", "0.2")
 		}
 	case "sqlmap":
 		args = []string{"-u", target, "--batch", "--user-agent=" + ua}
-		if evasive {
-			args = append(args, "--random-agent", "--tamper=space2comment,between", "--delay=1")
+		if plan.WAFEvasive {
+			tamper := plan.ExtraTamper
+			if tamper == "" {
+				tamper = "space2comment,between"
+			}
+			args = append(args, "--random-agent", "--tamper="+tamper, "--delay=1")
 		}
 	case "dalfox":
 		args = []string{"url", target, "--format", "json", "--user-agent", ua}
-		if evasive {
+		if plan.WAFEvasive {
 			args = append(args, "--delay", "250", "--waf-evasion")
 		}
 	case "httpx":
 		args = []string{"-u", target, "-json", "-silent", "-H", "User-Agent: " + ua}
-		if evasive {
-			args = append(args, "-rl", "10")
+		if plan.WAFEvasive {
+			args = append(args, "-rl", strconv.Itoa(rl))
 		}
 	case "subfinder":
 		dom := extractHostFromRawURL(target)
@@ -264,6 +280,14 @@ func buildCLIArgsForTool(toolName, target, ua string, evasive bool, extra []stri
 		args = []string{target}
 	}
 	return append(args, extra...)
+}
+
+func buildCLIArgsForTool(toolName, target, ua string, evasive bool, extra []string) []string {
+	return buildCLIArgsWithPlan(toolName, target, ua, CLIAdaptationPlan{
+		WAFEvasive: evasive,
+		RateLimit:  5,
+		TimeoutSec: 10,
+	}, extra)
 }
 
 func (t *ToolSet) cliNativeFailover(ctx context.Context, toolName, scopeURL string, assetID int64) (actool.Result, error) {

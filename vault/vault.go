@@ -86,7 +86,41 @@ func Open(keyDir, dataDir string, pg *db.DB) (*Store, error) {
 			return nil, err
 		}
 	}
+	db.RegisterSecretCipher(s.EncryptString, s.DecryptString)
 	return s, nil
+}
+
+const vaultStringPrefix = "vault:v1:"
+
+// EncryptString seals a non-empty secret string using the Vault XChaCha20-Poly1305 key.
+func (s *Store) EncryptString(plain string) (string, error) {
+	if s == nil || len(s.key) == 0 || plain == "" {
+		return plain, nil
+	}
+	if strings.HasPrefix(plain, vaultStringPrefix) {
+		return plain, nil
+	}
+	ct, err := s.encrypt(plain)
+	if err != nil {
+		return "", err
+	}
+	return vaultStringPrefix + base64.StdEncoding.EncodeToString(ct), nil
+}
+
+// DecryptString opens a string previously sealed with EncryptString. Legacy plaintext
+// strings (without the vault:v1: prefix) pass through unchanged.
+func (s *Store) DecryptString(val string) (string, error) {
+	if s == nil || len(s.key) == 0 || val == "" {
+		return val, nil
+	}
+	if !strings.HasPrefix(val, vaultStringPrefix) {
+		return val, nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(val, vaultStringPrefix))
+	if err != nil {
+		return "", fmt.Errorf("vault: base64 decode failed: %w", err)
+	}
+	return s.decrypt(raw)
 }
 
 func loadKey(keyDir, dataDir string) ([]byte, error) {

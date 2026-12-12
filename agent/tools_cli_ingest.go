@@ -62,10 +62,16 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 	techCount := 0
 
 	switch toolName {
-	case "subfinder":
+	case "subfinder", "amass", "assetfinder", "findomain", "waybackurls":
 		for _, line := range strings.Split(raw, "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" {
+				continue
+			}
+			if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
+				if _, added, _ := t.ingestDiscoveredEndpoint(ctx, line, "GET", "cli_"+toolName, nil, false, ""); added {
+					ingestedEndpoints++
+				}
 				continue
 			}
 			host := line
@@ -74,6 +80,8 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 				if json.Unmarshal([]byte(line), &obj) == nil {
 					if h, _ := obj["host"].(string); h != "" {
 						host = h
+					} else if h, _ := obj["name"].(string); h != "" {
+						host = h
 					}
 				}
 			}
@@ -81,10 +89,66 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 				continue
 			}
 			if t.as != nil {
-				if _, err := t.as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: host, RecordType: "CLI_SUBFINDER", TaskID: t.taskID}); err == nil {
+				if _, err := t.as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: host, RecordType: "CLI_" + strings.ToUpper(toolName), TaskID: t.taskID}); err == nil {
 					ingestedSubdomains++
 				}
 			}
+		}
+	case "katana", "gobuster", "dirsearch", "feroxbuster", "hakrawler":
+		for _, line := range strings.Split(raw, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" {
+				continue
+			}
+			if strings.HasPrefix(line, "{") {
+				var obj map[string]any
+				if json.Unmarshal([]byte(line), &obj) == nil {
+					for _, k := range []string{"url", "endpoint", "request_url"} {
+						if uStr, _ := obj[k].(string); uStr != "" {
+							if _, added, _ := t.ingestDiscoveredEndpoint(ctx, uStr, "GET", "cli_"+toolName, nil, false, ""); added {
+								ingestedEndpoints++
+							}
+						}
+					}
+					if reqObj, ok := obj["request"].(map[string]any); ok {
+						if uStr, _ := reqObj["endpoint"].(string); uStr != "" {
+							if _, added, _ := t.ingestDiscoveredEndpoint(ctx, uStr, "GET", "cli_"+toolName, nil, false, ""); added {
+								ingestedEndpoints++
+							}
+						}
+					}
+				}
+			} else if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
+				if _, added, _ := t.ingestDiscoveredEndpoint(ctx, line, "GET", "cli_"+toolName, nil, false, ""); added {
+					ingestedEndpoints++
+				}
+			}
+		}
+	case "trufflehog", "gitleaks":
+		low := strings.ToLower(raw)
+		if strings.Contains(low, "detectorname") || strings.Contains(low, "ruleid") || strings.Contains(low, "secret") {
+			t.persistPrimitive(assetID, Primitive{
+				Class:      ClassInfoLeak,
+				Name:       fmt.Sprintf("Secret Leak Detected (%s)", toolName),
+				Confidence: "verified",
+				AssetID:    assetID,
+				Yields:     []Capability{{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: toolName}},
+				Context:    map[string]any{"source": "cli_" + toolName},
+			}, true)
+			registeredPrimitives++
+		}
+	case "trivy", "checkov", "prowler", "kube-hunter", "nikto", "wpscan":
+		low := strings.ToLower(raw)
+		if strings.Contains(low, "critical") || strings.Contains(low, "high") || strings.Contains(low, "vulnerable") || strings.Contains(low, "vulnerabilities") {
+			t.persistPrimitive(assetID, Primitive{
+				Class:      ClassInfoLeak,
+				Name:       fmt.Sprintf("Scanner Finding (%s)", toolName),
+				Confidence: "observed",
+				AssetID:    assetID,
+				Yields:     []Capability{{Type: "VULN_SIGNAL", Key: strings.ToUpper(toolName), Value: toolName}},
+				Context:    map[string]any{"source": "cli_" + toolName},
+			}, true)
+			registeredPrimitives++
 		}
 	case "httpx":
 		for _, line := range strings.Split(raw, "\n") {
@@ -226,7 +290,7 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 			}, true)
 			registeredPrimitives++
 		}
-	case "nmap":
+	case "nmap", "nmap_advanced", "rustscan", "masscan":
 		svcs := parseNmapXMLServices([]byte(raw))
 		for _, s := range svcs {
 			portInt, _ := s["port"].(int)
@@ -255,7 +319,7 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 			registeredPrimitives++
 		}
 	default:
-		return nil, fmt.Errorf("unsupported cli tool %q (supported: nuclei, ffuf, httpx, subfinder, dalfox, sqlmap, nmap, netexec, bloodhound)", toolName)
+		return nil, fmt.Errorf("unsupported cli tool %q", toolName)
 	}
 
 	return map[string]any{

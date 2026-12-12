@@ -116,10 +116,15 @@ def resolve_payload_list(spec, target_host: str = "", oob_domain: str = "", base
     return out
 
 
-def apply_payload_transform(value: str, transform: str | None) -> str:
+def apply_payload_transform(value: str, transform: str | list | None) -> str:
+    if isinstance(transform, list):
+        cur = value
+        for item in transform:
+            cur = apply_payload_transform(cur, str(item))
+        return cur
     if not transform or transform == "none":
         return value
-    t = transform.strip().lower()
+    t = str(transform).strip().lower()
     if t == "url_encode":
         return urllib.parse.quote(value, safe="")
     if t == "double_url_encode":
@@ -128,8 +133,16 @@ def apply_payload_transform(value: str, transform: str | None) -> str:
         return "".join(chr(ord(c) + 0xFEE0) if 0x21 <= ord(c) <= 0x7E else c for c in value)
     if t == "html_entity":
         return "".join(f"&#x{ord(c):x};" for c in value)
+    if t == "hex_entity":
+        return "".join(f"&#x{ord(c):02x};" for c in value)
     if t == "utf16":
         return "".join(f"\\u{ord(c):04x}" for c in value)
+    if t == "json_unicode_escape":
+        return "".join(f"\\u{ord(c):04x}" if not c.isalnum() else c for c in value)
+    if t == "overlong_utf8_url":
+        return "".join(f"%c0%{0x80 + ord(c):02x}" if ord(c) < 0x40 else f"%{ord(c):02x}" for c in value)
+    if t == "case_swap":
+        return value.swapcase()
     if t == "chunked_comment":
         return value.replace(" ", "/**/")
     if t == "base64":
@@ -245,6 +258,13 @@ def generate_attack_vectors(
     return baselines, vectors
 
 
+def _fmt_host_port(host: str, port: int | None = None) -> str:
+    h = (host or "").strip().strip("[]")
+    if ":" in h:
+        h = f"[{h}]"
+    return f"{h}:{port}" if port else h
+
+
 def _parse_raw_http_for_dispatch(raw_request: str, target_host: str, target_port: int, use_https: bool):
     normalized = raw_request.replace("\r\n", "\n")
     head, sep, body = normalized.partition("\n\n")
@@ -265,9 +285,9 @@ def _parse_raw_http_for_dispatch(raw_request: str, target_host: str, target_port
     scheme = "https" if use_https else "http"
     default_port = 443 if use_https else 80
     if int(target_port) == default_port:
-        url = f"{scheme}://{target_host}{path}"
+        url = f"{scheme}://{_fmt_host_port(target_host)}{path}"
     else:
-        url = f"{scheme}://{target_host}:{target_port}{path}"
+        url = f"{scheme}://{_fmt_host_port(target_host, int(target_port))}{path}"
     return url, method, headers, body
 
 
@@ -350,18 +370,55 @@ def _send_single_probe(
     timeout: float = 10.0,
     allow_private_lab: bool = False,
     strict_dns: bool = False,
+    use_http2: bool = False,
 ) -> dict:
     url, method, headers, body = _parse_raw_http_for_dispatch(raw_request, target_host, target_port, use_https)
     proxied = bool(proxy_url)
     _check_ssrf_url(url, allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied)
     body_bytes = body.encode("utf-8") if body else None
 
+    if use_http2:
+        try:
+            import httpx  # optional HTTP/2 transport
+            proxy_kw = None
+            if proxy_url:
+                parsed_proxy = urllib.parse.urlparse(proxy_url)
+                phost = _fmt_host_port(parsed_proxy.hostname or "127.0.0.1", parsed_proxy.port or 8080)
+                proxy_kw = f"http://{phost}"
+            start_h2 = time.monotonic()
+            with httpx.Client(http2=True, proxy=proxy_kw, verify=not allow_private_lab, follow_redirects=False, timeout=timeout) as hc:
+                cur_url = url
+                resp = hc.request(method, cur_url, headers=headers, content=body_bytes)
+                hops = 0
+                while follow_redirects and resp.status_code in (301, 302, 303, 307, 308) and hops < 5:
+                    loc = resp.headers.get("location", "")
+                    if not loc:
+                        break
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
+                    _check_ssrf_url(cur_url, allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied)
+                    resp = hc.get(cur_url, headers={k: v for k, v in headers.items() if k.lower() != "content-length"})
+                    hops += 1
+                elapsed_ms = round((time.monotonic() - start_h2) * 1000, 2)
+                txt = resp.text[:65536]
+                return {
+                    "status_code": resp.status_code,
+                    "headers": dict(resp.headers),
+                    "body": txt,
+                    "length": len(txt.encode("utf-8", errors="replace")),
+                    "elapsed_ms": elapsed_ms,
+                    "stream_mode": "buffered",
+                    "transport": "http2" if str(getattr(resp, "http_version", "")).startswith("HTTP/2") else "http1.1",
+                    "proxied": proxied,
+                    "error": "",
+                }
+        except Exception:
+            pass
+
     handlers = []
     if proxy_url:
         parsed_proxy = urllib.parse.urlparse(proxy_url)
-        phost = parsed_proxy.hostname or "127.0.0.1"
-        pport = parsed_proxy.port or 8080
-        handlers.append(urllib.request.ProxyHandler({"http": f"http://{phost}:{pport}", "https": f"http://{phost}:{pport}"}))
+        phost = _fmt_host_port(parsed_proxy.hostname or "127.0.0.1", parsed_proxy.port or 8080)
+        handlers.append(urllib.request.ProxyHandler({"http": f"http://{phost}", "https": f"http://{phost}"}))
     if not follow_redirects:
         handlers.append(_NoRedirectHandler())
     else:
@@ -382,6 +439,7 @@ def _send_single_probe(
                 "length": len(resp_body.encode("utf-8", errors="replace")),
                 "elapsed_ms": elapsed_ms,
                 "stream_mode": stream_mode,
+                "transport": "http1.1",
                 "proxied": proxied,
                 "error": "",
             }
@@ -395,6 +453,7 @@ def _send_single_probe(
             "length": len(resp_body.encode("utf-8", errors="replace")),
             "elapsed_ms": elapsed_ms,
             "stream_mode": stream_mode,
+            "transport": "http1.1",
             "proxied": proxied,
             "error": "",
         }
@@ -404,7 +463,7 @@ def _send_single_probe(
             return _send_single_probe(
                 raw_request, target_host, target_port, use_https,
                 proxy_url="", follow_redirects=follow_redirects, timeout=timeout,
-                allow_private_lab=allow_private_lab, strict_dns=strict_dns,
+                allow_private_lab=allow_private_lab, strict_dns=strict_dns, use_http2=use_http2,
             ) | {"proxy_fallback_error": str(e)}
         return {
             "status_code": 0,
@@ -436,7 +495,8 @@ def run_intruder_attack(config: dict) -> dict:
     mode = config.get("attack_mode", "sniper")
     payload_sets = config.get("payload_sets", [])
     oob_domain = str(config.get("oob_domain", "") or "")
-    transform = str(config.get("transform", "none") or "none")
+    transform = config.get("transforms") or config.get("transform", "none") or "none"
+    use_http2 = bool(config.get("use_http2", False) or str(config.get("http_version", "")).startswith("2"))
     max_requests = max(1, min(int(config.get("max_requests") or 60), 250))
     workers = max(1, min(int(config.get("workers") or 4), 12))
     delay_ms = max(0, min(int(config.get("delay_ms") or 0), 5000))
@@ -461,7 +521,7 @@ def run_intruder_attack(config: dict) -> dict:
     baseline_resp = _send_single_probe(
         baseline_raw, target_host, target_port, use_https,
         proxy_url=proxy_url, follow_redirects=follow_redirects,
-        allow_private_lab=allow_lab, strict_dns=strict_dns,
+        allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
     )
     base_hash = hashlib.sha256(baseline_resp["body"].encode("utf-8", errors="replace")).hexdigest()[:16]
     base_lines = baseline_resp["body"].splitlines()
@@ -487,7 +547,7 @@ def run_intruder_attack(config: dict) -> dict:
         resp = _send_single_probe(
             vec["rendered"], target_host, target_port, use_https,
             proxy_url=proxy_url, follow_redirects=follow_redirects,
-            allow_private_lab=allow_lab, strict_dns=strict_dns,
+            allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
         )
         # Live mid-run adaptive reaction: AIMD pacing on 429 & encoding rotation on 403/406 WAF blocks
         if resp["status_code"] == 429:
@@ -504,7 +564,7 @@ def run_intruder_attack(config: dict) -> dict:
                 alt_resp = _send_single_probe(
                     alt_rendered, target_host, target_port, use_https,
                     proxy_url=proxy_url, follow_redirects=follow_redirects,
-                    allow_private_lab=allow_lab, strict_dns=strict_dns,
+                    allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
                 )
                 if alt_resp["status_code"] not in (0, 403, 406):
                     resp = alt_resp
@@ -587,7 +647,8 @@ def run_intruder_attack(config: dict) -> dict:
     return {
         "status": "completed",
         "attack_mode": mode,
-        "target": f"{'https' if use_https else 'http'}://{target_host}:{target_port}",
+        "target": f"{'https' if use_https else 'http'}://{_fmt_host_port(target_host, target_port)}",
+        "transport": baseline_resp.get("transport", "http1.1"),
         "positions_count": len(baselines_out),
         "baseline_values": baselines_out,
         "adapted_bypasses": adapted_bypasses,

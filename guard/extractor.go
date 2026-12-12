@@ -48,44 +48,64 @@ func ExtractTargets(toolName string, rawInput []byte) []TargetDestination {
 		}
 	}
 
-	var extractAny func(val any)
-	extractAny = func(val any) {
+	var extractAny func(val any, depth int)
+	extractAny = func(val any, depth int) {
+		if depth > 8 || val == nil {
+			return
+		}
 		switch v := val.(type) {
 		case string:
 			addDest(v)
 		case []any:
 			for _, item := range v {
-				extractAny(item)
+				extractAny(item, depth+1)
 			}
 		case map[string]any:
-			for _, subKey := range []string{"url", "target_url", "target", "host", "target_host", "endpoint", "domain", "address", "replay_url", "proxy_url", "proxy", "callback_url", "base_url", "server_url", "fetch_url"} {
-				if sv, ok := v[subKey].(string); ok && sv != "" {
-					addDest(sv)
+			for k, rawVal := range v {
+				lowK := strings.ToLower(strings.TrimSpace(k))
+				switch lowK {
+				case "url", "target_url", "target", "host", "target_host", "targethostname",
+					"endpoint", "domain", "address", "replay_url", "proxy_url", "proxy",
+					"callback_url", "base_url", "server_url", "fetch_url", "uri", "href",
+					"link", "ip", "cidr", "remote_host", "webhook_url", "origin":
+					extractAny(rawVal, depth+1)
+				case "targets", "urls", "hosts", "endpoints", "request_a", "request_b", "spec", "headers":
+					extractAny(rawVal, depth+1)
+				case "additional_args", "extra_args", "args":
+					if sv, ok := rawVal.(string); ok && sv != "" {
+						for _, d := range ExtractFromCommandLine(sv) {
+							addDest(d.Original)
+						}
+					} else if arr, ok := rawVal.([]any); ok {
+						for _, item := range arr {
+							if s, ok := item.(string); ok && s != "" {
+								for _, d := range ExtractFromCommandLine(s) {
+									addDest(d.Original)
+								}
+							}
+						}
+					}
+				default:
+					// Inspect nested objects/slices recursively so arbitrary MCP schemas cannot hide destinations.
+					switch rawVal.(type) {
+					case map[string]any, []any:
+						extractAny(rawVal, depth+1)
+					case string:
+						if sv := rawVal.(string); strings.Contains(sv, "://") {
+							for _, m := range urlPattern.FindAllString(sv, -1) {
+								addDest(m)
+							}
+						}
+					}
 				}
 			}
 		}
 	}
 
-	// 1. Structured Tool Extraction
+	// 1. Structured Tool Extraction (recursive across nested objects and MCP schemas)
 	var inMap map[string]any
 	if err := json.Unmarshal(rawInput, &inMap); err == nil {
-		// Common keys in network/HTTP tools
-		for _, key := range []string{
-			"url", "target_url", "target", "host", "target_host",
-			"endpoint", "domain", "address", "replay_url", "proxy_url",
-			"proxy", "callback_url", "base_url", "server_url", "fetch_url",
-		} {
-			if v, ok := inMap[key].(string); ok && v != "" {
-				addDest(v)
-			}
-		}
-
-		// List or nested object targets / endpoints / specs
-		for _, key := range []string{"targets", "urls", "hosts", "endpoints", "request_a", "request_b", "spec"} {
-			if v, ok := inMap[key]; ok {
-				extractAny(v)
-			}
-		}
+		extractAny(inMap, 0)
 	}
 
 	// 2. Shell Command Extraction (Bash, shell_open, etc.)

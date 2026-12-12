@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { AlertCircleIcon, CheckCircle2Icon, DownloadIcon, PlugZapIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
+import { AlertCircleIcon, CheckCircle2Icon, ClockIcon, DownloadIcon, PlugZapIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -11,10 +11,11 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import type { SSProject, SSTask } from "@/lib/types";
+import type { SSProject, SSSyncSchedule, SSTask } from "@/lib/types";
 
 type SSStatus = {
   exists: boolean;
@@ -28,9 +29,11 @@ type SSStatus = {
 type Dimension = "project" | "task";
 
 const ASSET_TYPES: { key: string; label: string }[] = [
+  { key: "root_domain", label: "根域名" },
   { key: "subdomain", label: "子域名" },
   { key: "service", label: "服务" },
   { key: "app", label: "App" },
+  { key: "vuln", label: "漏洞告警" },
 ];
 
 export default function AssetSyncPage() {
@@ -75,7 +78,10 @@ function ScopeSentryPanel() {
     <div className="space-y-4">
       <DataSourceCard status={status} loading={loadingStatus} onChanged={loadStatus} />
       {ready ? (
-        <SyncWorkbench />
+        <>
+          <SyncWorkbench />
+          <SyncScheduleCard />
+        </>
       ) : (
         <Card>
           <CardContent className="py-8 text-center text-muted-foreground text-sm">
@@ -218,9 +224,11 @@ function StatusBadge({ status, loading }: { status: SSStatus | null; loading: bo
 function SyncWorkbench() {
   const [dimension, setDimension] = React.useState<Dimension>("project");
   const [assetTypes, setAssetTypes] = React.useState<Record<string, boolean>>({
+    root_domain: true,
     subdomain: true,
     service: true,
     app: true,
+    vuln: true,
   });
   const [createCompany, setCreateCompany] = React.useState(true);
 
@@ -453,7 +461,14 @@ function SyncWorkbench() {
 
 function SyncResult({ result }: { result: Awaited<ReturnType<typeof api.ssSync>> }) {
   const synced = result.synced ?? {};
-  const labels: Record<string, string> = { subdomain: "子域名", service: "服务", app: "App", ip: "IP" };
+  const labels: Record<string, string> = {
+    root_domain: "根域名",
+    subdomain: "子域名",
+    service: "服务",
+    app: "App",
+    ip: "IP",
+    vuln: "漏洞告警",
+  };
   return (
     <div className="space-y-2 rounded-md border bg-muted/40 p-3 text-sm">
       <div className="flex flex-wrap gap-3">
@@ -482,5 +497,127 @@ function SyncResult({ result }: { result: Awaited<ReturnType<typeof api.ssSync>>
         </ul>
       )}
     </div>
+  );
+}
+
+function SyncScheduleCard() {
+  const [cfg, setCfg] = React.useState<SSSyncSchedule>({
+    enabled: false,
+    interval_minutes: 60,
+    dimension: "project",
+    targets: [],
+    asset_types: ["root_domain", "subdomain", "service", "app", "vuln"],
+    create_company: true,
+  });
+  const [targetsText, setTargetsText] = React.useState("");
+  const [saving, setSaving] = React.useState(false);
+
+  React.useEffect(() => {
+    api
+      .ssSyncSchedule()
+      .then((d) => {
+        setCfg(d);
+        setTargetsText((d.targets ?? []).join(", "));
+      })
+      .catch(() => {});
+  }, []);
+
+  async function saveSchedule() {
+    setSaving(true);
+    try {
+      const parsedTargets = targetsText
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const next = await api.saveSsSyncSchedule({
+        ...cfg,
+        interval_minutes: Math.max(5, Number(cfg.interval_minutes) || 60),
+        targets: parsedTargets,
+        asset_types: cfg.asset_types?.length ? cfg.asset_types : ["root_domain", "subdomain", "service", "app", "vuln"],
+      });
+      setCfg(next);
+      setTargetsText((next.targets ?? []).join(", "));
+      toast.success("已保存 ScopeSentry 定时同步计划");
+    } catch (e) {
+      toast.error(`保存定时同步失败：${(e as Error).message}`);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <CardTitle className="flex items-center gap-2 text-base">
+            <ClockIcon className="size-4 text-muted-foreground" />
+            ScopeSentry 自动定时同步调度
+          </CardTitle>
+          <div className="flex items-center gap-2">
+            <Switch
+              id="ss-sched-enabled"
+              checked={cfg.enabled}
+              onCheckedChange={(v) => setCfg((c) => ({ ...c, enabled: v }))}
+            />
+            <Label htmlFor="ss-sched-enabled" className="cursor-pointer text-sm font-normal">
+              {cfg.enabled ? "已开启定时同步" : "未开启"}
+            </Label>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div className="grid gap-3 md:grid-cols-3">
+          <div className="grid gap-1.5">
+            <Label htmlFor="ss-sched-interval" className="text-xs">
+              同步间隔（分钟，最小 5）
+            </Label>
+            <Input
+              id="ss-sched-interval"
+              type="number"
+              min={5}
+              value={cfg.interval_minutes}
+              onChange={(e) => setCfg((c) => ({ ...c, interval_minutes: Number(e.target.value) || 60 }))}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label className="text-xs">维度</Label>
+            <Tabs
+              value={cfg.dimension}
+              onValueChange={(v) => setCfg((c) => ({ ...c, dimension: v as "project" | "task" }))}
+            >
+              <TabsList className="w-full">
+                <TabsTrigger value="project" className="flex-1">
+                  项目 ID
+                </TabsTrigger>
+                <TabsTrigger value="task" className="flex-1">
+                  任务名
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+          </div>
+          <div className="grid gap-1.5">
+            <Label htmlFor="ss-sched-targets" className="text-xs">
+              目标列表（逗号分隔项目 ID 或任务名）
+            </Label>
+            <Input
+              id="ss-sched-targets"
+              className="font-mono text-xs"
+              placeholder="proj-1, proj-2"
+              value={targetsText}
+              onChange={(e) => setTargetsText(e.target.value)}
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span>
+            {cfg.last_run_at ? `上次执行：${cfg.last_run_at} · ${cfg.last_status || "ok"}` : "尚未执行过定时同步"}
+          </span>
+          <Button size="sm" onClick={() => void saveSchedule()} disabled={saving}>
+            {saving ? "保存中…" : "保存调度配置"}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
   );
 }

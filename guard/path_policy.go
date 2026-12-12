@@ -194,6 +194,9 @@ var toolPathRules = map[string]toolPathSpec{
 	"smart_contract_audit":         {readKeys: []string{"project_dir"}},
 	"hexstrike_cloud_iac_trivy":    {readKeys: []string{"target_path"}},
 	"hexstrike_binary_forensics":   {readKeys: []string{"binary_path"}},
+	"hexstrike_subdomain_osint":    {readKeys: []string{"target_path"}},
+	"hexstrike_cred_audit":         {readKeys: []string{"hash_file", "wordlist"}},
+	"hexstrike_c2_msf":             {writeKeys: []string{"out_file", "out_dir"}},
 }
 
 func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) (string, bool) {
@@ -227,22 +230,62 @@ func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) 
 				}
 			}
 		} else {
-			// Generic inspection for custom_* or unmapped extension tools taking path/command arguments
+			// Generic inspection for mcp__*, custom_* or unmapped extension tools taking path/command arguments
 			if cmdStr := extractShellText(inMap); cmdStr != "" {
 				if reason, blocked := CheckSensitiveCommandText(cmdStr, p.DeniedPaths); blocked {
 					return reason, true
 				}
 			}
-			for _, k := range []string{"file_path", "script_path", "source_file", "trace_file", "crash_dir", "project_dir", "storage_state", "target_binary", "pov_script", "repo_path", "endpoints_json", "cookies", "apk_path"} {
-				if fp, _ := inMap[k].(string); fp != "" {
-					readPaths = append(readPaths, fp)
+			readKeySet := map[string]bool{
+				"path": true, "file_path": true, "script_path": true, "source_file": true,
+				"trace_file": true, "crash_dir": true, "project_dir": true, "storage_state": true,
+				"target_binary": true, "pov_script": true, "repo_path": true, "endpoints_json": true,
+				"cookies": true, "apk_path": true, "binary": true, "binary_path": true,
+				"image": true, "target_path": true, "wordlist": true, "memory_file": true,
+				"cover_file": true, "project_file": true, "config_file": true, "directory": true,
+				"dir": true, "filename": true, "input_file": true, "hash_file": true,
+			}
+			writeKeySet := map[string]bool{
+				"out_dir": true, "out_path": true, "out_json": true, "output_file": true,
+				"output_path": true, "output_dir": true, "log_file": true, "save_state": true, "destination": true,
+			}
+			var collectPaths func(v any, depth int)
+			collectPaths = func(v any, depth int) {
+				if depth > 8 || v == nil {
+					return
+				}
+				switch val := v.(type) {
+				case []any:
+					for _, item := range val {
+						collectPaths(item, depth+1)
+					}
+				case map[string]any:
+					for k, rawVal := range val {
+						lk := strings.ToLower(strings.TrimSpace(k))
+						if readKeySet[lk] {
+							if fp, ok := rawVal.(string); ok && fp != "" {
+								readPaths = append(readPaths, fp)
+							} else if arr, ok := rawVal.([]any); ok {
+								for _, it := range arr {
+									if fp, ok := it.(string); ok && fp != "" {
+										readPaths = append(readPaths, fp)
+									}
+								}
+							}
+						} else if writeKeySet[lk] {
+							if fp, ok := rawVal.(string); ok && fp != "" {
+								writePaths = append(writePaths, fp)
+							}
+						} else {
+							switch rawVal.(type) {
+							case map[string]any, []any:
+								collectPaths(rawVal, depth+1)
+							}
+						}
+					}
 				}
 			}
-			for _, k := range []string{"out_dir", "out_path", "out_json", "log_file", "save_state"} {
-				if fp, _ := inMap[k].(string); fp != "" {
-					writePaths = append(writePaths, fp)
-				}
-			}
+			collectPaths(inMap, 0)
 		}
 	}
 

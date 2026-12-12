@@ -118,6 +118,12 @@ type CRSRuntime struct {
 
 	recordedC2Mu       sync.Mutex
 	recordedC2Sessions map[int64]bool
+
+	burpMu          sync.Mutex
+	burpScanIDs     []string
+	burpCollabIDs   []string
+	burpSeenIssues  map[string]bool
+	burpPollerOnce  sync.Once
 }
 
 type fuzzCrashJob struct {
@@ -1262,6 +1268,9 @@ func GetTaskCRSRuntime(taskID int64, ps *db.PrimitiveStore) *CRSRuntime {
 
 	rt.AttachPrimitiveStore(ps)
 	_ = rt.Hydrate(context.Background())
+	if ResolveBurpConfig().Enabled {
+		rt.EnsureBurpPoller()
+	}
 	return rt
 }
 

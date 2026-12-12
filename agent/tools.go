@@ -3273,6 +3273,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.apiIngestSurface(), t.apiFuzzStatusDaemon(), t.apiFuzzInjectSeed(), t.apiFuzzStopDaemon(), t.apiFuzzListSessions(), t.apiFuzzDedupAnomalies(), t.apiFuzzTriageAnomaly(),
 		t.fuzzListSessions(), t.fuzzStatusDaemon(), t.fuzzGetUniqueCrashes(), t.fuzzInjectSeed(), t.fuzzStopDaemon(),
 		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
-		t.repoMap(), t.evidenceCheck(), t.listArtifacts(), t.readOutput(), t.hexstrikeStatus(),
+		t.webBurpStatus(), t.webBurpProxyHistory(), t.webBurpWebsocketHistory(), t.webBurpGetSitemap(),
+		t.webBurpScanStatus(), t.webBurpGetIssues(), t.webBurpListBChecks(), t.webBurpCoverageSync(),
+		t.repoMap(), t.evidenceCheck(), t.listArtifacts(), t.readOutput(), t.hexstrikeStatus(), t.hexstrikePipelineTransform(),
 	}
 }

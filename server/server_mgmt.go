@@ -487,6 +487,11 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 		vers = []db.PromptVersion{}
 	}
 	mcp, _ := pg.AgentVisible(a.ID, "mcp")
+	mcpTools, _ := pg.AgentMCPToolVisibility(a.ID)
+	mcpToolsDTO := map[string][]string{}
+	for sid, list := range mcpTools {
+		mcpToolsDTO[strconv.FormatInt(sid, 10)] = list
+	}
 	sk, _ := pg.AgentSkillNames(a.ID)
 	if sk == nil {
 		sk = []string{}
@@ -501,7 +506,7 @@ func (s *Server) pgGetAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"agent": agentDTO(a), "prompt": cur, "variables": vars, "versions": vers,
-		"visibility":   map[string]any{"mcp": mcp, "skill": sk},
+		"visibility":   map[string]any{"mcp": mcp, "mcp_tools": mcpToolsDTO, "skill": sk},
 		"llm_profiles": llmProfiles, // 可绑定的 LLM 配置候选
 
 		"wrapup_prompt":            a.WrapupPrompt,                  // 已保存的收尾提示词(空=用内置默认)
@@ -715,11 +720,16 @@ func (s *Server) pgGetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mcp, _ := pg.AgentVisible(a.ID, "mcp")
+	mcpTools, _ := pg.AgentMCPToolVisibility(a.ID)
+	mcpToolsDTO := map[string][]string{}
+	for sid, list := range mcpTools {
+		mcpToolsDTO[strconv.FormatInt(sid, 10)] = list
+	}
 	sk, _ := pg.AgentSkillNames(a.ID)
 	if sk == nil {
 		sk = []string{}
 	}
-	writeJSON(w, 200, map[string]any{"mcp": mcp, "skill": sk})
+	writeJSON(w, 200, map[string]any{"mcp": mcp, "mcp_tools": mcpToolsDTO, "skill": sk})
 }
 
 func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
@@ -728,8 +738,9 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		MCP   []int64  `json:"mcp"`
-		Skill []string `json:"skill"`
+		MCP      []int64             `json:"mcp"`
+		MCPTools map[string][]string `json:"mcp_tools"`
+		Skill    []string            `json:"skill"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -738,6 +749,18 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 	if err := pg.SetAgentVisibilityKind(a.ID, "mcp", body.MCP); err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	for sidStr, tools := range body.MCPTools {
+		sid, err := strconv.ParseInt(strings.TrimSpace(sidStr), 10, 64)
+		if err != nil || sid <= 0 {
+			continue
+		}
+		if len(tools) > 0 {
+			if err := pg.SetAgentMCPToolVisibility(a.ID, sid, tools); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
 	}
 	if err := pg.SetAgentSkillVisibility(a.ID, body.Skill); err != nil {
 		writeErr(w, 500, err.Error())
@@ -865,6 +888,9 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	if ms == nil {
 		ms = []*db.MCPServer{}
 	}
+	for _, m := range ms {
+		m.Env = db.MaskEnvJSON(m.Env)
+	}
 	writeJSON(w, 200, map[string]any{"servers": ms})
 }
 
@@ -885,9 +911,15 @@ func validateMCPServerConfig(ctx context.Context, m *db.MCPServer, skillDir stri
 		if cmd == "" {
 			return fmt.Errorf("stdio MCP command 不能为空")
 		}
+		if strings.ContainsAny(cmd, "\x00\r\n") || strings.Contains(cmd, "..") {
+			return fmt.Errorf("stdio MCP command 包含非法字符或路径穿越: %q", cmd)
+		}
 		base := strings.ToLower(filepath.Base(cmd))
+		for _, ext := range []string{".exe", ".cmd", ".bat"} {
+			base = strings.TrimSuffix(base, ext)
+		}
 		allowedCmds := map[string]bool{
-			"npx": true, "uvx": true, "node": true, "python": true, "python3": true, "docker": true, "artex": true,
+			"npx": true, "uv": true, "uvx": true, "node": true, "python": true, "python3": true, "docker": true, "artex": true,
 		}
 		if !allowedCmds[base] {
 			inSkills := false
@@ -897,7 +929,50 @@ func validateMCPServerConfig(ctx context.Context, m *db.MCPServer, skillDir stri
 				}
 			}
 			if !inSkills {
-				return fmt.Errorf("未授权的 stdio MCP 可执行文件 %q（仅允许 npx/uvx/node/python/docker 或 skill 目录脚本；如需放开请设置 ARTEX_ALLOW_UNRESTRICTED_MCP_STDIO=1）", cmd)
+				return fmt.Errorf("未授权的 stdio MCP 可执行文件 %q（仅允许 npx/uv/uvx/node/python/docker 或 skill 目录脚本；如需放开请设置 ARTEX_ALLOW_UNRESTRICTED_MCP_STDIO=1）", cmd)
+			}
+		} else if filepath.Base(cmd) != cmd {
+			// If an explicit directory path was supplied for an allowed binary name,
+			// allow standard system directories or skillDir only (block arbitrary writable/temp binary spoofing).
+			cleanCmd := filepath.Clean(cmd)
+			inSystem := strings.HasPrefix(cleanCmd, "/usr/") || strings.HasPrefix(cleanCmd, "/bin/") ||
+				strings.HasPrefix(cleanCmd, "/opt/") || strings.HasPrefix(strings.ToLower(cleanCmd), `c:\program files`)
+			inSkills := skillDir != "" && func() bool {
+				_, err := sandbox.ResolveConfinedPath(skillDir, cmd, false)
+				return err == nil
+			}()
+			if !inSystem && !inSkills {
+				return fmt.Errorf("未授权的 stdio MCP 可执行路径 %q（请仅填命令名或置于系统/skill 目录）", cmd)
+			}
+		}
+		args := jsonStrSlice(m.Args)
+		for i, a := range args {
+			if strings.ContainsAny(a, "\x00\r\n") {
+				return fmt.Errorf("stdio MCP args 含非法控制字符")
+			}
+			low := strings.ToLower(strings.TrimSpace(a))
+			switch base {
+			case "python", "python3":
+				if low == "-c" || strings.HasPrefix(low, "-c") && len(low) == 2 {
+					return fmt.Errorf("安全策略禁止 python MCP 使用 -c 内联代码执行（请通过模块或脚本文件启动）")
+				}
+			case "node":
+				if low == "-e" || low == "--eval" || low == "-p" || low == "--print" {
+					return fmt.Errorf("安全策略禁止 node MCP 使用 %s 内联代码执行", low)
+				}
+			case "docker":
+				if low == "--privileged" {
+					return fmt.Errorf("安全策略禁止 docker MCP 使用 --privileged")
+				}
+				if (low == "-v" || low == "--volume") && i+1 < len(args) {
+					vol := strings.TrimSpace(args[i+1])
+					if strings.HasPrefix(vol, "/:") || strings.Contains(strings.ToLower(vol), "/var/run/docker.sock") {
+						return fmt.Errorf("安全策略禁止 docker MCP 挂载宿主机根目录或 docker.sock")
+					}
+				}
+				if strings.HasPrefix(low, "-v/:/") || strings.Contains(low, "/var/run/docker.sock") {
+					return fmt.Errorf("安全策略禁止 docker MCP 挂载宿主机根目录或 docker.sock")
+				}
 			}
 		}
 	default:
@@ -927,16 +1002,20 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// On initial add, auto-discover + cache the tool list so the UI shows it right
-	// away (bounded so a slow/broken server can't hang the request). Skipped on
-	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
+	clearMCPFailure(m.Name)
+	// Load decrypted server record if newly created/enabled so initial discovery runs with real secrets.
 	if isNew && m.Enabled {
-		m.ID = id
-		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
-		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
+		all, _ := pg.ListMCP()
+		for _, item := range all {
+			if item.ID == id {
+				ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+				if derr := s.discoverAndCacheMCP(ctx, item); derr != nil {
+					log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
+				}
+				cancel()
+				break
+			}
 		}
-		cancel()
 	}
 	writeJSON(w, 200, map[string]any{"id": id})
 }
@@ -986,6 +1065,54 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	tools, _ := pg.MCPToolsDetailed(id)
 	writeJSON(w, 200, map[string]any{"tools": tools})
+}
+
+// pgTestMCP performs a non-destructive live connectivity, latency, and rug-pull fingerprint probe.
+func (s *Server) pgTestMCP(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, _ := pathInt(r, "id")
+	all, err := pg.ListMCP()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	var target *db.MCPServer
+	for _, m := range all {
+		if m.ID == id {
+			target = m
+			break
+		}
+	}
+	if target == nil {
+		writeErr(w, 404, "MCP 不存在")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	defer cancel()
+	res, _ := s.inspectAndRecordMCP(ctx, target, len(target.Tools) == 0)
+	if !res.OK {
+		writeJSON(w, 200, res)
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+// pgApproveMCP explicitly clears quarantine and acknowledges changed/suspicious tool descriptions.
+func (s *Server) pgApproveMCP(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	id, _ := pathInt(r, "id")
+	if err := pg.SetMCPQuarantined(id, false); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	_, _ = pg.Exec(`UPDATE mcp_servers SET tools_changed=false WHERE id=$1`, id)
+	writeJSON(w, 200, map[string]any{"ok": true, "quarantined": false})
 }
 
 // pgMCPTools returns one MCP's cached tools (name + description) for the detail UI.

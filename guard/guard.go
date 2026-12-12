@@ -35,7 +35,27 @@ const (
 	BlockClassInterceptDeny    BlockClass = "intercept_deny"
 	BlockClassInterceptTimeout BlockClass = "intercept_timeout"
 	BlockClassToolUnavailable  BlockClass = "burp_or_tool_unavailable"
+	BlockClassProgramPolicy    BlockClass = "program_profile_block"
 )
+
+// ProgramProfileMCPHook evaluates ProgramProfile constraints (AllowedHosts, DeniedHosts,
+// Excluded, DryRun, RPS, Window, ScannersAllowed) for mcp__* tool calls.
+type ProgramProfileMCPHook func(ctx context.Context, taskID int64, toolName string, rawInput json.RawMessage, targets []TargetDestination) (reason string, recoverable bool, blocked bool)
+
+// PostToolOutcomeHook notifies listeners (e.g. TaskBlackboard) of non-Bash tool blocks/errors.
+type PostToolOutcomeHook func(toolName, class, sample string)
+
+var (
+	programProfileHookMu sync.RWMutex
+	programProfileHook   ProgramProfileMCPHook
+)
+
+// SetProgramProfileMCPHook registers the runtime ProgramProfile enforcement hook for mcp__* calls.
+func SetProgramProfileMCPHook(fn ProgramProfileMCPHook) {
+	programProfileHookMu.Lock()
+	programProfileHook = fn
+	programProfileHookMu.Unlock()
+}
 
 // GuardBlockAttribution carries structured classification metadata for a blocked call.
 type GuardBlockAttribution struct {
@@ -62,6 +82,7 @@ type AuditEntry struct {
 // Guard enforces the side-effect policy via agent-core hooks.
 type Guard struct {
 	mu          sync.Mutex
+	taskID      int64
 	audit       []AuditEntry
 	blockAttrs  []GuardBlockAttribution
 	attrib      map[string]int // failure attribution counts (Observer / G5)
@@ -71,6 +92,27 @@ type Guard struct {
 	scopeEngine *ScopeEngine           // deterministic RoE scope enforcement
 	honeypot    honeyguard.Policy
 	onBlock     func(GuardBlockAttribution)
+	onPostTool  PostToolOutcomeHook
+}
+
+// SetTaskID associates this Guard instance with a task ID for ProgramProfile evaluation.
+func (g *Guard) SetTaskID(id int64) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.taskID = id
+	g.mu.Unlock()
+}
+
+// SetOnPostTool attaches a listener notified on blocked or error PostToolUse outcomes.
+func (g *Guard) SetOnPostTool(fn PostToolOutcomeHook) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	g.onPostTool = fn
+	g.mu.Unlock()
 }
 
 // AttribSample records a recent failed/blocked tool invocation sample for planner triage.
@@ -444,10 +486,11 @@ func (g *Guard) evaluateToolPolicyClassified(ctx context.Context, toolName strin
 	// 3. Deterministic Scope / RoE Enforcement across all network & shell tools
 	g.mu.Lock()
 	se := g.scopeEngine
+	taskID := g.taskID
 	g.mu.Unlock()
 
+	targets := ExtractTargets(toolName, rawInput)
 	if se != nil {
-		targets := ExtractTargets(toolName, rawInput)
 		for _, dest := range targets {
 			if err := se.CheckDestination(ctx, dest); err != nil {
 				return GuardBlockAttribution{
@@ -456,6 +499,25 @@ func (g *Guard) evaluateToolPolicyClassified(ctx context.Context, toolName strin
 					FailureHint: string(BlockClassScopeRoE),
 					Recoverable: false,
 					Reason:      fmt.Sprintf("授权范围违规 (RoE Violation): 目标 %s 不在许可范围内 [%v]", dest.Original, err),
+					Command:     cmd,
+				}, true
+			}
+		}
+	}
+
+	// 4. Unified ProgramProfile enforcement on mcp__* calls
+	if strings.HasPrefix(toolName, "mcp__") {
+		programProfileHookMu.RLock()
+		fn := programProfileHook
+		programProfileHookMu.RUnlock()
+		if fn != nil {
+			if reason, rec, blocked := fn(ctx, taskID, toolName, rawInput, targets); blocked {
+				return GuardBlockAttribution{
+					Tool:        toolName,
+					Class:       BlockClassProgramPolicy,
+					FailureHint: string(BlockClassProgramPolicy),
+					Recoverable: rec,
+					Reason:      reason,
 					Command:     cmd,
 				}, true
 			}
@@ -630,7 +692,14 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	if innerTool, _, ok := unwrapDeferredToolCall(ev.ToolName, ev.Input); ok {
 		effectiveTool = innerTool
 	}
-	if effectiveTool == "Bash" {
+	trackFailure := effectiveTool == "Bash" ||
+		effectiveTool == "http_request" ||
+		effectiveTool == "job_start" ||
+		effectiveTool == "cli_run_adapted" ||
+		strings.HasPrefix(effectiveTool, "mcp__") ||
+		strings.HasPrefix(effectiveTool, "web_burp_") ||
+		strings.HasPrefix(effectiveTool, "hexstrike_")
+	if trackFailure {
 		class := "ok"
 		switch {
 		case reBlocked.Match(ev.Result):
@@ -638,24 +707,29 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 		case ev.IsError:
 			class = "error"
 		}
+		var onPost PostToolOutcomeHook
 		g.mu.Lock()
 		g.attrib[class]++
+		sample := ""
 		if class != "ok" {
-			var input struct {
-				Command string `json:"command"`
+			sample = extractAuditCommand(effectiveTool, ev.Input)
+			if sample == "" {
+				sample = string(ev.Input)
 			}
-			_ = json.Unmarshal(ev.Input, &input)
-			cmd := input.Command
-			if len(cmd) > attribSampleMaxBytes {
-				cmd = cmd[:attribSampleMaxBytes]
+			if len(sample) > attribSampleMaxBytes {
+				sample = sample[:attribSampleMaxBytes]
 			}
-			samps := append(g.attribSamps[class], AttribSample{Tool: effectiveTool, Command: cmd, TS: time.Now().Unix()})
+			samps := append(g.attribSamps[class], AttribSample{Tool: effectiveTool, Command: sample, TS: time.Now().Unix()})
 			if len(samps) > attribSampleMax {
 				samps = samps[len(samps)-attribSampleMax:]
 			}
 			g.attribSamps[class] = samps
+			onPost = g.onPostTool
 		}
 		g.mu.Unlock()
+		if onPost != nil && class != "ok" {
+			onPost(effectiveTool, class, sample)
+		}
 	}
 
 	switch effectiveTool {

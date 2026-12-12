@@ -308,14 +308,22 @@ ON CONFLICT (name) DO NOTHING`,
 		`["@playwright/mcp","--headless"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
-	// Seed PortSwigger Burp Suite Pro MCP server over stdio bridge — disabled by default,
-	// enabling direct proxy history, scanner audits, collaborator checks and repeater replays.
+	// Seed PortSwigger Burp Suite Pro MCP bridge cleanly under 'burp-bridge' so the
+	// Web UI Official Burp MCP SSE preset can own name='burp' without UNIQUE collision.
+	// Migrate untouched legacy default seed rows ('burp' -> 'burp-bridge') safely.
+	if _, err := d.Exec(`
+UPDATE mcp_servers SET name='burp-bridge'
+WHERE name='burp' AND transport='stdio' AND command='python'
+  AND args::text='["skills/web-hunter/scripts/burp_mcp_server.py"]'
+  AND NOT EXISTS (SELECT 1 FROM mcp_servers WHERE name='burp-bridge')`); err != nil {
+		return fmt.Errorf("migrate legacy burp seed: %w", err)
+	}
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
-VALUES ('burp', 'stdio', 'python', $1, '{}', false)
+VALUES ('burp-bridge', 'stdio', 'python', $1, '{}', false)
 ON CONFLICT (name) DO NOTHING`,
 		`["skills/web-hunter/scripts/burp_mcp_server.py"]`); err != nil {
-		return fmt.Errorf("seed burp mcp: %w", err)
+		return fmt.Errorf("seed burp-bridge mcp: %w", err)
 	}
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
 	// disabled) is seeded directly in schema.sql §F so a raw `psql < schema.sql` init

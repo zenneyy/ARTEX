@@ -59,6 +59,8 @@ var (
 	reOASTBlocked     = regexp.MustCompile(`(?i)(oast.{0,24}(unreachable|disabled|timeout|no callback)|collaborator.{0,24}(unreachable|unavailable))`)
 	reBuildErr        = regexp.MustCompile(`(?i)(build_failure:|undeclared identifier|error:\s*['\x60a-z0-9_]+\s+undeclared|undefined reference to|fatal error:|syntax error before)`)
 	reMobileHookErr   = regexp.MustCompile(`(?i)(ssl.?pinning|certificate.?pinner|trustmanager|frida.?(detect|timeout|failed|spawn)|unable to connect to remote frida|device offline|no devices/emulators found|selinux)`)
+	reTLSError        = regexp.MustCompile(`(?i)(tls handshake|ssl_error|x509:|certificate verify failed|tlsv1 alert)`)
+	reResourceExhaust = regexp.MustCompile(`(?i)(cannot allocate memory|out of memory|too many open files|no space left on device|resource temporarily unavailable)`)
 )
 
 // ClassifyFailure inspects HTTP status codes, response headers, and error/body text
@@ -246,6 +248,21 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 			Class:     FailMissingDep,
 			Pivots:    []string{"fallback_builtin_go_tool", "switch_analyzer_backend"},
 			Directive: "Sandbox dependency missing: rotate immediately to alternative built-in analyzer/validator tool without retrying the broken CLI.",
+		}
+	}
+	if reTLSError.MatchString(combined) {
+		return FailureClassification{
+			Class:     FailFingerprintBlock,
+			Pivots:    []string{"rotate_opsec_identity_tls_profile", "switch_mihomo_or_proxy_exit", "browser_playwright_clearance"},
+			Directive: "TLS/certificate handshake anomaly detected: rotate TLS/JA3 fingerprint profile or switch proxy exit.",
+		}
+	}
+	if reResourceExhaust.MatchString(combined) {
+		return FailureClassification{
+			Class:         FailRateLimited,
+			RetryAfterSec: 3,
+			Pivots:        []string{"reduce_threads_and_concurrency", "aimd_pace_backoff"},
+			Directive:     "Local/remote resource exhaustion detected: reduce scanner threads/concurrency and apply AIMD backoff.",
 		}
 	}
 

@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,10 +60,11 @@ func (e *rpcError) Error() string { return fmt.Sprintf("mcp rpc error %d: %s", e
 // Client is a connection to one remote MCP server. New uses Streamable HTTP;
 // NewSSE uses the legacy GET /sse + POST /message transport.
 type Client struct {
-	server  string
-	url     string
-	headers map[string]string
-	http    *http.Client
+	server   string
+	url      string
+	headers  map[string]string
+	http     *http.Client
+	postHTTP *http.Client
 
 	mu        sync.Mutex
 	nextID    int
@@ -104,6 +106,18 @@ func New(ctx context.Context, server, rawURL string, headers map[string]string, 
 	return NewWithOptions(ctx, server, rawURL, headers, insecure, ClientOptions{})
 }
 
+func ssrfCheckRedirect(blockPrivate bool, blockedPorts []int) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("mcp: stopped after 5 redirects")
+		}
+		if err := sandbox.ValidateExternalURL(req.Context(), req.URL.String(), false, blockPrivate, blockedPorts...); err != nil {
+			return fmt.Errorf("blocked MCP redirect %q: %w", req.URL.String(), err)
+		}
+		return nil
+	}
+}
+
 // NewWithOptions connects to an MCP endpoint using explicit SSRF and port-block policy.
 // Admin/operator-configured local bridges (e.g. local Burp Suite or containerized ScopeSentry)
 // can opt into AllowPrivateNetwork while still blocking cloud metadata and control-plane ports.
@@ -121,17 +135,24 @@ func NewWithOptions(ctx context.Context, server, rawURL string, headers map[stri
 		return nil, err
 	}
 	tr := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(blockPrivate, blockedPorts...),
+		DialContext:           sandbox.SSRFProtectedDialContext(blockPrivate, blockedPorts...),
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 90 * time.Second,
 	}
 	if insecure {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
-	hc := &http.Client{Timeout: 120 * time.Second, Transport: tr}
+	hc := &http.Client{
+		Timeout:       120 * time.Second,
+		Transport:     tr,
+		CheckRedirect: ssrfCheckRedirect(blockPrivate, blockedPorts),
+	}
 	c := &Client{
 		server:   server,
 		url:      rawURL,
 		headers:  cleanHeaders,
 		http:     hc,
+		postHTTP: hc,
 		protocol: protocolVersion,
 	}
 	if err := c.initialize(ctx); err != nil {
@@ -160,13 +181,19 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 	if err != nil {
 		return nil, err
 	}
-	tr := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(blockPrivate, blockedPorts...),
+	streamTr := &http.Transport{
+		DialContext:           sandbox.SSRFProtectedDialContext(blockPrivate, blockedPorts...),
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
 	}
 	if insecure {
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		streamTr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
-	hc := &http.Client{Transport: tr} // the SSE stream is intentionally long-lived.
+	postTr := streamTr.Clone()
+	postTr.ResponseHeaderTimeout = 90 * time.Second
+	redir := ssrfCheckRedirect(blockPrivate, blockedPorts)
+	hc := &http.Client{Transport: streamTr, CheckRedirect: redir} // the SSE GET stream is long-lived.
+	postHC := &http.Client{Timeout: 90 * time.Second, Transport: postTr, CheckRedirect: redir}
 	streamCtx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(streamCtx, http.MethodGet, sseURL, nil)
 	if err != nil {
@@ -204,6 +231,7 @@ func NewSSEWithOptions(ctx context.Context, server, sseURL string, headers map[s
 		url:          sseURL,
 		headers:      cleanHeaders,
 		http:         hc,
+		postHTTP:     postHC,
 		legacySSE:    true,
 		messageURL:   endpoint,
 		streamBody:   resp.Body,
@@ -350,25 +378,86 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 				return actool.Errorf("Error: " + err.Error()), nil
 			}
 			var res struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				IsError bool `json:"isError"`
+				Content []mcpContentBlock `json:"content"`
+				IsError bool              `json:"isError"`
 			}
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
+			var textBuf strings.Builder
+			var images []llm.ContentBlock
 			for _, blk := range res.Content {
-				text += blk.Text
+				switch strings.ToLower(strings.TrimSpace(blk.Type)) {
+				case "image":
+					if blk.Data != "" {
+						if _, berr := base64.StdEncoding.DecodeString(blk.Data); berr == nil {
+							mime := strings.TrimSpace(blk.MimeType)
+							if mime == "" {
+								mime = "image/png"
+							}
+							images = append(images, llm.ContentBlock{
+								Type: llm.BlockType("image"),
+								Text: "data:" + mime + ";base64," + blk.Data,
+							})
+							continue
+						}
+					}
+				case "resource", "resource_link":
+					uri := blk.URI
+					mime := blk.MimeType
+					rtxt := blk.Text
+					if blk.Resource != nil {
+						if uri == "" {
+							uri = blk.Resource.URI
+						}
+						if mime == "" {
+							mime = blk.Resource.MimeType
+						}
+						if rtxt == "" {
+							rtxt = blk.Resource.Text
+						}
+					}
+					if rtxt == "" && blk.Data != "" {
+						rtxt = fmt.Sprintf("[binary %d bytes b64]", len(blk.Data))
+					}
+					fmt.Fprintf(&textBuf, "\n[MCP resource uri=%s mime=%s]\n%s\n", uri, mime, rtxt)
+					continue
+				default:
+					if blk.Text != "" {
+						textBuf.WriteString(blk.Text)
+					} else if blk.Data != "" {
+						fmt.Fprintf(&textBuf, "\n[MCP %s mime=%s bytes=%d]\n", blk.Type, blk.MimeType, len(blk.Data))
+					}
+				}
 			}
 			// 与内置/自定义工具一致：超长输出走 Capture——按会话 MaxOutputChars（默认
 			// 30000）截断，配了 ToolOutputDir 时全量溢写到磁盘只留 head + 指针，避免大
-			// MCP 结果整段灌爆上下文。
-			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(actool.Capture(tc, text))}, IsError: res.IsError}, nil
+			// MCP 结果整段灌爆上下文。同时保留 image/resource 等非文本内容块。
+			blocks := make([]llm.ContentBlock, 0, 1+len(images))
+			text := textBuf.String()
+			if text != "" || len(images) == 0 {
+				blocks = append(blocks, llm.TextBlock(actool.Capture(tc, text)))
+			} else {
+				blocks = append(blocks, llm.TextBlock(fmt.Sprintf("[MCP image output: %d image(s)]", len(images))))
+			}
+			blocks = append(blocks, images...)
+			return actool.Result{Content: blocks, IsError: res.IsError}, nil
 		},
 	})
+}
+
+type mcpContentBlock struct {
+	Type     string `json:"type"`
+	Text     string `json:"text"`
+	Data     string `json:"data"`
+	MimeType string `json:"mimeType"`
+	URI      string `json:"uri"`
+	Resource *struct {
+		URI      string `json:"uri"`
+		MimeType string `json:"mimeType"`
+		Text     string `json:"text"`
+		Blob     string `json:"blob"`
+	} `json:"resource,omitempty"`
 }
 
 // Call invokes one tool and returns the concatenated text of its content blocks
@@ -438,22 +527,48 @@ func (c *Client) Close() error {
 
 // --- JSON-RPC over Streamable HTTP ---
 
+func isTransientMCPErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "timeout")
+}
+
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
-	c.mu.Lock()
-	c.nextID++
-	id := c.nextID
-	c.mu.Unlock()
-	resp, err := c.roundTrip(ctx, rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}, true)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		c.mu.Lock()
+		c.nextID++
+		id := c.nextID
+		c.mu.Unlock()
+		resp, err := c.roundTrip(ctx, rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}, true)
+		if err != nil {
+			lastErr = err
+			if attempt == 0 && !c.legacySSE && isTransientMCPErr(err) {
+				continue
+			}
+			return nil, err
+		}
+		if resp == nil {
+			return nil, fmt.Errorf("mcp: empty response for %s", method)
+		}
+		if resp.Error != nil {
+			return nil, resp.Error
+		}
+		return resp.Result, nil
 	}
-	if resp == nil {
-		return nil, fmt.Errorf("mcp: empty response for %s", method)
-	}
-	if resp.Error != nil {
-		return nil, resp.Error
-	}
-	return resp.Result, nil
+	return nil, lastErr
 }
 
 func (c *Client) notify(ctx context.Context, method string, params any) error {
@@ -493,7 +608,11 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 		req.Header.Set("Mcp-Session-Id", sid)
 	}
 
-	resp, err := c.http.Do(req)
+	postClient := c.postHTTP
+	if postClient == nil {
+		postClient = c.http
+	}
+	resp, err := postClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -557,7 +676,11 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
 	}
-	resp, err := c.http.Do(req)
+	postClient := c.postHTTP
+	if postClient == nil {
+		postClient = c.http
+	}
+	resp, err := postClient.Do(req)
 	if err != nil {
 		return nil, err
 	}

@@ -1736,7 +1736,7 @@ export interface AgentDetail {
   prompt: string;
   variables: PromptVar[];
   versions: PromptVersion[];
-  visibility: { mcp: number[]; skill: string[] };
+  visibility: { mcp: number[]; mcp_tools?: Record<string, string[]>; skill: string[] };
   // 可绑定的 LLM 配置候选(供「默认模型」下拉)；当前绑定见 agent.llm_profile_id
   llm_profiles?: { id: number; name: string; model: string; is_default: boolean }[];
   wrapup_prompt?: string; // 已保存的收尾提示词(空=用内置默认)
@@ -1882,6 +1882,67 @@ export interface MCPServer {
   tools_hash_at?: string;
   tools_changed?: boolean;
   tools_suspicious?: number;
+  quarantined?: boolean;
+}
+
+export interface MCPTestResult {
+  ok: boolean;
+  latency_ms: number;
+  tool_count: number;
+  tools_hash?: string;
+  tools_changed?: boolean;
+  tools_suspicious?: number;
+  quarantined?: boolean;
+  error?: string;
+  tools?: MCPTool[];
+}
+
+export interface BurpSettings {
+  enabled: boolean;
+  host: string;
+  rest_url: string;
+  proxy_url: string;
+  mcp_url: string;
+  api_key: string;
+  has_api_key: boolean;
+  auto_chain: boolean;
+  ca_cert_set: boolean;
+  insecure_tls: boolean;
+  effective_rest_url: string;
+  effective_proxy_url: string;
+  effective_mcp_url: string;
+  proxy_chained: boolean;
+}
+
+export interface BurpChannelProbeResult {
+  ok: boolean;
+  url: string;
+  status?: number;
+  latency_ms: number;
+  detail?: string;
+  tools?: string[];
+}
+
+export interface BurpTestResult {
+  ok: boolean;
+  channels: {
+    rest_api?: BurpChannelProbeResult;
+    official_mcp?: BurpChannelProbeResult;
+    proxy?: BurpChannelProbeResult;
+    [key: string]: BurpChannelProbeResult | undefined;
+  };
+  summary: string;
+}
+
+export interface SSSyncSchedule {
+  enabled: boolean;
+  interval_minutes: number;
+  dimension: "project" | "task";
+  targets: string[];
+  asset_types: string[];
+  create_company: boolean;
+  last_run_at?: string;
+  last_status?: string;
 }
 
 // ---- 确定性回归检查（v0.4.119） ----

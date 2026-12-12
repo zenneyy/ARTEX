@@ -573,3 +573,48 @@ func (tb *TaskBlackboard) RenderFailureIntelligencePrompt(hostFilter string) str
 	}
 	return b.String()
 }
+
+// CLIAdaptationPlan holds HEXStrike-merged ParameterOptimizer & RateLimitDetector parameters
+// derived dynamically from live per-host FailureIntelligence.
+type CLIAdaptationPlan struct {
+	WAFEvasive  bool
+	RateLimit   int
+	Threads     int
+	TimeoutSec  int
+	ExtraTamper string
+}
+
+// RecommendAdaptiveCLIParams tunes CLI scanner speed/evasion from host WAF & block history.
+func RecommendAdaptiveCLIParams(host, endpoint string, tb *TaskBlackboard) CLIAdaptationPlan {
+	plan := CLIAdaptationPlan{
+		RateLimit:  25,
+		Threads:    10,
+		TimeoutSec: 8,
+	}
+	if tb == nil {
+		return plan
+	}
+	intel := tb.QueryHostIntelligence(host, endpoint)
+	if intel.KnownWAF != "" || intel.ConsecutiveBlocks >= 1 {
+		plan.WAFEvasive = true
+		plan.RateLimit = 5
+		plan.Threads = 3
+		plan.TimeoutSec = 12
+		switch strings.ToLower(intel.KnownWAF) {
+		case "cloudflare":
+			plan.ExtraTamper = "space2comment,charencode,randomcase"
+		case "modsecurity":
+			plan.ExtraTamper = "space2mssqlblank,between,equaltolike"
+		case "aws_waf":
+			plan.ExtraTamper = "space2hash,between"
+		default:
+			plan.ExtraTamper = "space2comment,between"
+		}
+	}
+	if intel.ConsecutiveBlocks >= 3 {
+		plan.RateLimit = 2
+		plan.Threads = 1
+		plan.TimeoutSec = 15
+	}
+	return plan
+}

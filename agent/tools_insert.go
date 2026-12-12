@@ -781,6 +781,11 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.webAuditJWT(),
 		t.webAuditProtocol(),
 		t.webBurpCoverageSync(),
+		t.webBurpGetSitemap(),
+		t.webBurpManageBCheck(),
+		t.webBurpTaskControl(),
+		t.webBurpProjectOptions(),
+		t.webBurpMCPRaw(),
 		// Authorization Matrix & Microsecond Concurrency Tools (Phase 12)
 		t.webTestAuthMatrix(),
 		t.webTestRaceCondition(),
@@ -870,7 +875,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 		t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
 		t.repoMap(), t.taintSpec(), t.sastScan(), t.codeTrace(), t.patchVariants(),
-		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkADAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
+		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeSubdomainOSINT(), t.hexstrikePipelineTransform(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkFastScan(), t.hexstrikeNetworkADAudit(), t.hexstrikeCredAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(), t.hexstrikeC2MSF(), t.hexstrikeRemoteBridge(),
 		// 以下工具仍【不给】worker，只留给 planner/main（读上下文、跨 work 复盘是规划职责，
 		// worker 只做单条意图的执行与写回）：list_facts / list_companies / list_worker_traces。
 	}
@@ -902,6 +907,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(),
 		t.viewImage(), t.authRequest(), t.validateFinding(),
 		t.kbSearch(), t.kbGet(), t.kbMarkUsed(),
+		t.webBurpStatus(), t.webBurpProxyHistory(), t.webBurpWebsocketHistory(), t.webBurpGetSitemap(),
+		t.webBurpScanStatus(), t.webBurpGetIssues(), t.webBurpListBChecks(), t.webBurpCoverageSync(),
 		t.apiIngestSurface(), t.apiSynthesizeViableHarness(),
 		t.apiFuzzStartDaemon(), t.apiFuzzStatusDaemon(), t.apiFuzzInjectSeed(),
 		t.apiFuzzStopDaemon(), t.apiFuzzListSessions(), t.apiFuzzDedupAnomalies(), t.apiFuzzTriageAnomaly(),

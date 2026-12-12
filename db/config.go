@@ -8,10 +8,107 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
 )
+
+const vaultCipherPrefix = "vault:v1:"
+
+var (
+	secretCipherMu sync.RWMutex
+	sealSecretFn   func(string) (string, error)
+	openSecretFn   func(string) (string, error)
+)
+
+// RegisterSecretCipher registers Vault encryption/decryption hooks used transparently
+// by DB credential persistence (mcp_servers.env, llm_profiles.api_key, settings secrets).
+func RegisterSecretCipher(seal, open func(string) (string, error)) {
+	secretCipherMu.Lock()
+	sealSecretFn = seal
+	openSecretFn = open
+	secretCipherMu.Unlock()
+}
+
+// SealSecret encrypts a plaintext string when a Vault cipher is registered.
+func SealSecret(plain string) (string, error) {
+	if plain == "" || strings.HasPrefix(plain, vaultCipherPrefix) {
+		return plain, nil
+	}
+	secretCipherMu.RLock()
+	seal := sealSecretFn
+	secretCipherMu.RUnlock()
+	if seal == nil {
+		return plain, nil
+	}
+	return seal(plain)
+}
+
+// OpenSecret decrypts a Vault-sealed string, returning needsMigrate=true when a cipher
+// is registered and a non-empty legacy plaintext value is encountered.
+func OpenSecret(val string) (plain string, needsMigrate bool, err error) {
+	if val == "" {
+		return "", false, nil
+	}
+	secretCipherMu.RLock()
+	seal := sealSecretFn
+	open := openSecretFn
+	secretCipherMu.RUnlock()
+	if !strings.HasPrefix(val, vaultCipherPrefix) {
+		config.RegisterSecret(val)
+		return val, seal != nil, nil
+	}
+	if open == nil {
+		return "", false, fmt.Errorf("vault cipher unavailable for sealed secret")
+	}
+	dec, err := open(val)
+	if err != nil {
+		return "", false, err
+	}
+	config.RegisterSecret(dec)
+	return dec, false, nil
+}
+
+// MaskSecretValue formats a non-empty secret into a fixed-prefix masked preview.
+func MaskSecretValue(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= 4 {
+		return "****"
+	}
+	return "****" + string(r[len(r)-4:])
+}
+
+// IsMaskedPlaceholder reports whether s is an unchanged UI mask placeholder ("****...").
+func IsMaskedPlaceholder(s string) bool {
+	return strings.HasPrefix(strings.TrimSpace(s), "****")
+}
+
+// MaskEnvJSON returns a copy of an MCP env JSON object with all non-empty values masked.
+func MaskEnvJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return json.RawMessage(`{}`)
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if plain, _, derr := OpenSecret(v); derr == nil && plain != "" {
+			out[k] = MaskSecretValue(plain)
+		} else if strings.HasPrefix(v, vaultCipherPrefix) {
+			out[k] = "****"
+		} else {
+			out[k] = MaskSecretValue(v)
+		}
+	}
+	b, _ := json.Marshal(out)
+	return b
+}
 
 func registerProfileSecrets(p *LLMProfile) {
 	if p == nil {
@@ -149,7 +246,26 @@ func (d *DB) ActiveProfile() (*LLMProfile, error) {
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
+	if err == nil {
+		d.openAndMigrateProfileKey(&p)
+	}
 	return &p, err
+}
+
+func (d *DB) openAndMigrateProfileKey(p *LLMProfile) {
+	if p == nil || p.APIKey == "" {
+		return
+	}
+	plain, migrate, err := OpenSecret(p.APIKey)
+	if err == nil {
+		p.APIKey = plain
+		if migrate {
+			if sealed, serr := SealSecret(plain); serr == nil && strings.HasPrefix(sealed, vaultCipherPrefix) {
+				_, _ = d.Exec(`UPDATE llm_profiles SET api_key=$1 WHERE id=$2`, sealed, p.ID)
+			}
+		}
+	}
+	registerProfileSecrets(p)
 }
 
 // ProfileByID returns one profile with its api key by id, or nil if not found.
@@ -224,7 +340,7 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 		return nil, nil
 	}
 	if err == nil {
-		registerProfileSecrets(&p)
+		d.openAndMigrateProfileKey(&p)
 	}
 	return &p, err
 }
@@ -248,10 +364,15 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 		if err := scanProfile(rows, &p.APIKey, &p); err != nil {
 			return nil, err
 		}
-		registerProfileSecrets(&p)
 		out = append(out, &p)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, p := range out {
+		d.openAndMigrateProfileKey(p)
+	}
+	return out, nil
 }
 
 // SaveProfile inserts (id==0) or updates a profile. Empty apiKey on update keeps existing.
@@ -270,12 +391,18 @@ func saveProfileRow(d rowExecer, p *LLMProfile) (int64, error) {
 	if len(p.APIKey) >= 4 {
 		hint = "…" + p.APIKey[len(p.APIKey)-4:]
 	}
+	storedKey := p.APIKey
+	if storedKey != "" {
+		if sealed, err := SealSecret(storedKey); err == nil {
+			storedKey = sealed
+		}
+	}
 	r := p.Retry.Clamped()
 	if p.ID == 0 {
 		var id int64
 		err := d.QueryRow(`INSERT INTO llm_profiles(name,format,base_url,proxy,model,api_key,api_key_hint,rate_per_second,rate_per_minute,context_window_k,reasoning_effort,priority,pool_exclude,thinking_type,streaming,max_tokens,max_tokens_field,session_header_key,user_agent,retry_connect_attempts,retry_connect_interval_ms,retry_empty_attempts,retry_empty_interval_ms,retry_stream_attempts,retry_stream_interval_ms,preset_id,vision_mode)
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27) RETURNING id`,
-			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey, p.UserAgent,
+			p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, storedKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey, p.UserAgent,
 			r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.PresetID, p.VisionMode).Scan(&id)
 		return id, err
 	}
@@ -286,7 +413,7 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),$5,NULLIF($6,''),NULLIF($7,''),$8,$9,$
 		return p.ID, err
 	}
 	_, err := d.Exec(`UPDATE llm_profiles SET name=$1,format=$2,base_url=NULLIF($3,''),proxy=NULLIF($4,''),model=$5,api_key=$6,api_key_hint=$7,rate_per_second=$8,rate_per_minute=$9,context_window_k=$10,reasoning_effort=$11,priority=$12,pool_exclude=$13,thinking_type=$14,streaming=$15,max_tokens=$16,max_tokens_field=$17,session_header_key=$18,user_agent=$19,retry_connect_attempts=$20,retry_connect_interval_ms=$21,retry_empty_attempts=$22,retry_empty_interval_ms=$23,retry_stream_attempts=$24,retry_stream_interval_ms=$25,preset_id=$26,vision_mode=$27 WHERE id=$28`,
-		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, p.APIKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey, p.UserAgent,
+		p.Name, p.Format, p.BaseURL, p.Proxy, p.Model, storedKey, hint, p.RatePerSecond, p.RatePerMinute, p.ContextWindowK, p.ReasoningEffort, p.Priority, p.PoolExclude, p.ThinkingType, p.Streaming, p.MaxTokens, p.MaxTokensField, p.SessionHeaderKey, p.UserAgent,
 		r.Connect.Attempts, r.Connect.IntervalMS, r.Empty.Attempts, r.Empty.IntervalMS, r.Stream.Attempts, r.Stream.IntervalMS, p.PresetID, p.VisionMode, p.ID)
 	return p.ID, err
 }
@@ -979,17 +1106,55 @@ type MCPServer struct {
 	ToolsHashAt     *time.Time      `json:"tools_hash_at,omitempty"`
 	ToolsChanged    bool            `json:"tools_changed"`
 	ToolsSuspicious int             `json:"tools_suspicious"`
+	Quarantined     bool            `json:"quarantined"`
+}
+
+func openMCPEnvMap(raw json.RawMessage) (plainRaw json.RawMessage, sealedRaw json.RawMessage, needsMigrate bool) {
+	if len(raw) == 0 {
+		return json.RawMessage(`{}`), json.RawMessage(`{}`), false
+	}
+	var m map[string]string
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return raw, nil, false
+	}
+	plainMap := make(map[string]string, len(m))
+	sealedMap := make(map[string]string, len(m))
+	for k, v := range m {
+		p, mig, derr := OpenSecret(v)
+		if derr == nil {
+			plainMap[k] = p
+			if p != "" {
+				config.RegisterSecret(p)
+			}
+			if mig {
+				needsMigrate = true
+			}
+			if s, serr := SealSecret(p); serr == nil {
+				sealedMap[k] = s
+			} else {
+				sealedMap[k] = v
+			}
+		} else {
+			plainMap[k] = v
+			sealedMap[k] = v
+		}
+	}
+	pb, _ := json.Marshal(plainMap)
+	sb, _ := json.Marshal(sealedMap)
+	return pb, sb, needsMigrate
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {
 	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,
 last_check_at,last_ok,COALESCE(last_error,''),COALESCE(last_latency_ms,0),COALESCE(tool_count,0),
-COALESCE(tools_hash,''),tools_hash_at,COALESCE(tools_changed,false),COALESCE(tools_suspicious,0)
+COALESCE(tools_hash,''),tools_hash_at,COALESCE(tools_changed,false),COALESCE(tools_suspicious,0),COALESCE(quarantined,false)
 FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
 	var out []*MCPServer
+	var migrateIDs []int64
+	var migrateEnvs []json.RawMessage
 	for rows.Next() {
 		var m MCPServer
 		var args, env []byte
@@ -999,11 +1164,16 @@ FROM mcp_servers ORDER BY id`)
 		var hashAt sql.NullTime
 		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure,
 			&checkedAt, &lastOK, &m.LastError, &latency, &m.ToolCount,
-			&m.ToolsHash, &hashAt, &m.ToolsChanged, &m.ToolsSuspicious); err != nil {
+			&m.ToolsHash, &hashAt, &m.ToolsChanged, &m.ToolsSuspicious, &m.Quarantined); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+		plainEnv, sealedEnv, mig := openMCPEnvMap(json.RawMessage(env))
+		if mig && len(sealedEnv) > 0 {
+			migrateIDs = append(migrateIDs, m.ID)
+			migrateEnvs = append(migrateEnvs, sealedEnv)
+		}
+		m.Args, m.Env = json.RawMessage(args), plainEnv
 		if checkedAt.Valid {
 			t := checkedAt.Time
 			m.LastCheckAt = &t
@@ -1023,7 +1193,10 @@ FROM mcp_servers ORDER BY id`)
 		rows.Close()
 		return nil, err
 	}
-	rows.Close() // free the connection before the per-server tool-cache queries below
+	rows.Close() // free the connection before follow-up queries below
+	for i, id := range migrateIDs {
+		_, _ = d.Exec(`UPDATE mcp_servers SET env=$1 WHERE id=$2`, string(migrateEnvs[i]), id)
+	}
 	// Attach each server's cached tool names (best-effort; empty until discovered).
 	for _, m := range out {
 		m.Tools, _ = d.MCPToolNames(m.ID)
@@ -1118,14 +1291,57 @@ WHERE id=$1`, serverID, hash, changed, suspicious)
 	return err
 }
 
+// SetMCPQuarantined sets or clears a security quarantine hold on an MCP server.
+func (d *DB) SetMCPQuarantined(serverID int64, quarantined bool) error {
+	_, err := d.Exec(`UPDATE mcp_servers SET quarantined=$2 WHERE id=$1`, serverID, quarantined)
+	return err
+}
+
+func (d *DB) sealMCPEnvForSave(serverID int64, raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return "{}"
+	}
+	var incoming map[string]string
+	if err := json.Unmarshal(raw, &incoming); err != nil || incoming == nil {
+		return string(raw)
+	}
+	var existingPlain map[string]string
+	if serverID > 0 {
+		var existingRaw []byte
+		if err := d.QueryRow(`SELECT env FROM mcp_servers WHERE id=$1`, serverID).Scan(&existingRaw); err == nil && len(existingRaw) > 0 {
+			pRaw, _, _ := openMCPEnvMap(json.RawMessage(existingRaw))
+			_ = json.Unmarshal(pRaw, &existingPlain)
+		}
+	}
+	sealed := make(map[string]string, len(incoming))
+	for k, v := range incoming {
+		val := v
+		if IsMaskedPlaceholder(val) && existingPlain != nil {
+			if prev, ok := existingPlain[k]; ok {
+				val = prev
+			}
+		}
+		if plain, _, derr := OpenSecret(val); derr == nil && !strings.HasPrefix(val, vaultCipherPrefix) {
+			val = plain
+		}
+		if val != "" {
+			config.RegisterSecret(val)
+			if enc, err := SealSecret(val); err == nil {
+				val = enc
+			}
+		}
+		sealed[k] = val
+	}
+	b, _ := json.Marshal(sealed)
+	return string(b)
+}
+
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
-	args, env := string(m.Args), string(m.Env)
+	args := string(m.Args)
 	if args == "" {
 		args = "[]"
 	}
-	if env == "" {
-		env = "{}"
-	}
+	env := d.sealMCPEnvForSave(m.ID, m.Env)
 	if m.ID == 0 {
 		var id int64
 		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
@@ -1228,9 +1444,9 @@ func (d *DB) DeleteSkillVisibility(skillName string) error {
 
 // ---------- Visibility (agent × mcp) ----------
 
-// AgentVisible returns the resource ids of a kind visible to an agent.
+// AgentVisible returns the distinct resource ids of a kind visible to an agent.
 func (d *DB) AgentVisible(agentID int64, kind string) ([]int64, error) {
-	rows, err := d.Query(`SELECT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled`, agentID, kind)
+	rows, err := d.Query(`SELECT DISTINCT resource_id FROM agent_visibility WHERE agent_id=$1 AND resource_kind=$2 AND enabled ORDER BY resource_id`, agentID, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -1244,6 +1460,62 @@ func (d *DB) AgentVisible(agentID int64, kind string) ([]int64, error) {
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// AgentMCPToolVisibility returns per-server allowed tool lists for an agent when fine-grained
+// mcp_tool_name rows exist. Servers granted at whole-server level (mcp_tool_name='') without
+// explicit per-tool rows omit entries in this map (all tools allowed).
+func (d *DB) AgentMCPToolVisibility(agentID int64) (map[int64][]string, error) {
+	rows, err := d.Query(`SELECT resource_id, mcp_tool_name FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND enabled AND mcp_tool_name <> '' ORDER BY resource_id, mcp_tool_name`, agentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[int64][]string{}
+	for rows.Next() {
+		var sid int64
+		var toolName string
+		if err := rows.Scan(&sid, &toolName); err != nil {
+			return nil, err
+		}
+		out[sid] = append(out[sid], toolName)
+	}
+	return out, rows.Err()
+}
+
+// SetAgentMCPToolVisibility configures fine-grained per-tool MCP visibility for one (agent, server).
+// Empty toolNames clears specific tool grants while keeping whole-server access if enabled.
+func (d *DB) SetAgentMCPToolVisibility(agentID, serverID int64, toolNames []string) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2`, agentID, serverID); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	var cleaned []string
+	for _, t := range toolNames {
+		t = strings.TrimSpace(t)
+		if t == "" || seen[t] {
+			continue
+		}
+		seen[t] = true
+		cleaned = append(cleaned, t)
+	}
+	if len(cleaned) == 0 {
+		// Re-grant whole-server row if explicitly reset with empty slice? Only insert per-tool rows;
+		// caller toggles whole server via ToggleVisibility/SetAgentVisibilityKind.
+		return tx.Commit()
+	}
+	for _, tn := range cleaned {
+		if _, err := tx.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,mcp_tool_name,enabled) VALUES ($1,'mcp',$2,$3,true)
+ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, serverID, tn); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // ResourceAgents returns the agent ids that can see a resource.

@@ -31,6 +31,7 @@ _COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."
 if _COMMON_DIR not in sys.path:
     sys.path.insert(0, _COMMON_DIR)
 from artex_guard import (
+    allow_internal_targets as _guard_allow_internal,
     check_ssrf_host as _shared_check_ssrf_host,
     check_ssrf_url as _shared_check_ssrf_url,
     ScopedRedirectHandler as _ScopedRedirectHandler,
@@ -543,12 +544,102 @@ TOOLS_MANIFEST = [
                 "history_limit": {"type": "integer"}
             }
         }
+    },
+    {
+        "name": "burp_manage_bcheck",
+        "description": "Create, validate, list, or delete PortSwigger BCheck v2 custom scanner rules inside skills/web-hunter/bchecks/.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "create, validate, list, or delete."},
+                "filename": {"type": "string", "description": "Safe .bcheck filename (e.g. custom-ssrf.bcheck)."},
+                "source": {"type": "string", "description": "BCheck v2 rule definition text."}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "name": "burp_scan_control",
+        "description": "Pause, resume, or cancel running Burp Suite Pro scan tasks via REST API, or toggle global Task Execution Engine state via Official Burp MCP.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "pause, resume, cancel, task_engine_get, or task_engine_set."},
+                "task_id": {"type": "string", "description": "Burp REST scan task ID (for pause/resume/cancel)."},
+                "enabled": {"type": "boolean", "description": "Target Task Execution Engine state for task_engine_set."}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "name": "burp_project_options",
+        "description": "Read or update live Burp Suite Pro project options, push authenticated session cookies / headers into Cookie Jar and Match-and-Replace, or push CIDR/scope rules.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "description": "get, set, push_session_auth, or push_scope_config."},
+                "options_json": {"type": "object", "description": "Raw Burp project options JSON snippet for action=set."},
+                "headers": {"type": "object", "description": "Authenticated request headers (Authorization, Cookie, X-API-Key, etc.) to maintain in Burp."},
+                "cookies": {"type": "array", "description": "Optional [{name, value, domain, path}] cookies for Cookie Jar."},
+                "host_pattern": {"type": "string", "description": "Optional target host regex/substring for Match-and-Replace scope."},
+                "scope_json": {"type": "object", "description": "Target scope configuration object for action=push_scope_config."}
+            },
+            "required": ["action"]
+        }
+    },
+    {
+        "name": "burp_mcp_passthrough",
+        "description": "Invoke any live Official Burp MCP extension tool (:9876 Montoya API) dynamically with scope/SSRF enforcement.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mcp_tool": {"type": "string", "description": "Exact Official Burp MCP tool name."},
+                "arguments": {"type": "object", "description": "JSON arguments forwarded to the Official Burp MCP tool."}
+            },
+            "required": ["mcp_tool"]
+        }
     }
 ]
 
 
 def _effective_api_key() -> str:
     return (_RUNTIME_API_KEY or BURP_API_KEY or os.environ.get("BURP_API_KEY", "")).strip()
+
+
+def _auth_headers(extra: dict | None = None) -> dict[str, str]:
+    hdrs = dict(extra or {})
+    api_key = _effective_api_key()
+    if api_key:
+        hdrs.setdefault("Authorization", f"Bearer {api_key}")
+        hdrs.setdefault("X-API-Key", api_key)
+    return hdrs
+
+
+def _fmt_host_port(host: str, port: int | None = None) -> str:
+    h = (host or "").strip().strip("[]")
+    if ":" in h:
+        h = f"[{h}]"
+    return f"{h}:{port}" if port else h
+
+
+def _allow_internal() -> bool:
+    return bool(
+        _guard_allow_internal()
+        or os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS", "").strip().lower() in ("1", "true", "yes")
+    )
+
+
+def _check_burp_target_url(target_url: str, method: str = "GET", skip_dns: bool = False) -> None:
+    if not target_url:
+        return
+    eff = _allow_internal()
+    _enforce_program_profile(target_url, method=method, allow_internal=eff, skip_dns=skip_dns)
+    _shared_check_ssrf_url(target_url, allow_internal=eff, skip_dns=skip_dns)
+
+
+def _check_burp_service_url(service_url: str) -> None:
+    if service_url:
+        _shared_check_ssrf_url(service_url, allow_internal=True, skip_dns=False)
 
 
 def _candidate_hosts() -> list[str]:
@@ -563,7 +654,7 @@ def _candidate_hosts() -> list[str]:
 
 def _probe_tcp(host: str, port: int, timeout: float = 0.6) -> bool:
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((host.strip("[]"), port), timeout=timeout):
             return True
     except Exception:
         return False
@@ -574,9 +665,9 @@ def _resolve_url(explicit: str, port: int, path: str = "", scheme: str = "http")
         return explicit.rstrip("/") if not path else explicit
     for host in _candidate_hosts():
         if _probe_tcp(host, port):
-            return f"{scheme}://{host}:{port}{path}"
+            return f"{scheme}://{_fmt_host_port(host, port)}{path}"
     default_host = _candidate_hosts()[0]
-    return f"{scheme}://{default_host}:{port}{path}"
+    return f"{scheme}://{_fmt_host_port(default_host, port)}{path}"
 
 
 def get_rest_url() -> str:
@@ -593,11 +684,11 @@ def get_mcp_urls() -> list[str]:
     urls = []
     for host in _candidate_hosts():
         if _probe_tcp(host, 9876):
-            urls.append(f"http://{host}:9876/sse")
-            urls.append(f"http://{host}:9876/mcp")
+            urls.append(f"http://{_fmt_host_port(host, 9876)}/sse")
+            urls.append(f"http://{_fmt_host_port(host, 9876)}/mcp")
             return urls
     default_host = _candidate_hosts()[0]
-    return [f"http://{default_host}:9876/sse", f"http://{default_host}:9876/mcp"]
+    return [f"http://{_fmt_host_port(default_host, 9876)}/sse", f"http://{_fmt_host_port(default_host, 9876)}/mcp"]
 
 
 def _load_state() -> dict:
@@ -642,15 +733,15 @@ def _record_scan_task(task_id: str, urls: list[str], scan_config: str) -> None:
 def _rest_request(method: str, path: str, payload: dict | None = None, timeout: float = 5.0, base_url: str | None = None):
     rest_base = (base_url or get_rest_url()).rstrip("/")
     url = f"{rest_base}{path}"
+    _check_burp_service_url(url)
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     req = urllib.request.Request(url, data=data, method=method)
     if payload is not None:
         req.add_header("Content-Type", "application/json")
-    api_key = _effective_api_key()
-    if api_key:
-        req.add_header("Authorization", f"Bearer {api_key}")
-        req.add_header("X-API-Key", api_key)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    for hk, hv in _auth_headers().items():
+        req.add_header(hk, hv)
+    opener = urllib.request.build_opener(_ScopedRedirectHandler(allow_internal=True))
+    with opener.open(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
         body = json.loads(raw) if raw.strip() else {}
         return resp.status, dict(resp.headers), body
@@ -667,21 +758,24 @@ class OfficialBurpMCPClient:
         self._mode = "sse" if endpoint_url.rstrip("/").endswith("/sse") else "streamable"
 
     def _call_streamable(self, method: str, params: dict) -> dict:
+        _check_burp_service_url(self.endpoint_url)
         msg_id = self._next_id
         self._next_id += 1
         payload = {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params}
+        hdrs = _auth_headers({
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        })
         req = urllib.request.Request(
             self.endpoint_url,
             data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-            },
+            headers=hdrs,
             method="POST",
         )
         if self._session_id:
             req.add_header("Mcp-Session-Id", self._session_id)
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+        opener = urllib.request.build_opener(_ScopedRedirectHandler(allow_internal=True))
+        with opener.open(req, timeout=self.timeout) as resp:
             sid = resp.headers.get("Mcp-Session-Id")
             if sid:
                 self._session_id = sid
@@ -760,12 +854,13 @@ class OfficialBurpMCPClient:
             path = parsed.path or "/sse"
             if parsed.query:
                 path += f"?{parsed.query}"
-            conn.request("GET", path, headers={"Accept": "text/event-stream"})
+            conn.request("GET", path, headers=_auth_headers({"Accept": "text/event-stream"}))
             sse_resp = conn.getresponse()
             if sse_resp.status != 200:
                 raise RuntimeError(f"SSE HTTP {sse_resp.status}")
             msg_endpoint = self._sse_read_until(sse_resp, want_endpoint=True)
             post_url = urljoin(self.endpoint_url, str(msg_endpoint))
+            _check_burp_service_url(post_url)
 
             def post_rpc(method: str, params: dict, rpc_id: int | None):
                 body = {"jsonrpc": "2.0", "method": method, "params": params}
@@ -774,10 +869,11 @@ class OfficialBurpMCPClient:
                 req = urllib.request.Request(
                     post_url,
                     data=json.dumps(body).encode("utf-8"),
-                    headers={"Content-Type": "application/json"},
+                    headers=_auth_headers({"Content-Type": "application/json"}),
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=self.timeout) as pr:
+                opener = urllib.request.build_opener(_ScopedRedirectHandler(allow_internal=True))
+                with opener.open(req, timeout=self.timeout) as pr:
                     return pr.read()
 
             post_rpc(
@@ -1455,7 +1551,8 @@ def handle_burp_send_repeater(args):
 
     # 2. Proxy dispatch through Burp :8080 with bounded SSE streaming support
     scheme = "https" if use_https else "http"
-    target_full_url = f"{scheme}://{target_host}:{target_port}{path}"
+    target_full_url = f"{scheme}://{_fmt_host_port(target_host, int(target_port))}{path}"
+    _check_burp_target_url(target_full_url, method=method, skip_dns=True)
     body_bytes = body.encode("utf-8") if body else None
     header_dict = {}
     for k, v in header_pairs:
@@ -1584,20 +1681,39 @@ def handle_burp_active_scan(args):
     if not urls:
         return {"error": "target_url or urls is required"}
 
+    for u in urls:
+        _check_burp_target_url(u, method="GET", skip_dns=True)
+
     scan_config = _resolve_scan_config_name(args.get("scan_config", ""))
     scope_include = args.get("scope_include") or []
     scope_exclude = args.get("scope_exclude") or []
     app_logins = args.get("application_logins") or []
     insertion_points = args.get("insertion_points") or []
+    scan_config_json = args.get("scan_configuration_json")
+    resource_pool = str(args.get("resource_pool", "") or "").strip()
+
+    for inc_u in scope_include:
+        if isinstance(inc_u, str) and "://" in inc_u:
+            _check_burp_target_url(inc_u, method="GET", skip_dns=True)
 
     include_rules = [{"rule": u, "type": "SimpleScopeRule"} for u in (scope_include or urls)]
+    scan_configs = [{"name": scan_config, "type": "NamedConfiguration"}]
+    if isinstance(scan_config_json, dict) and scan_config_json:
+        scan_configs = [{"config": json.dumps(scan_config_json), "type": "CustomConfiguration"}]
+    elif isinstance(scan_config_json, str) and scan_config_json.strip():
+        scan_configs = [{"config": scan_config_json.strip(), "type": "CustomConfiguration"}]
+
     payload = {
         "urls": urls,
         "scope": {
             "include": include_rules,
         },
-        "scan_configurations": [{"name": scan_config, "type": "NamedConfiguration"}],
+        "scan_configurations": scan_configs,
     }
+    if resource_pool:
+        payload["resource_pool"] = resource_pool
+    if insertion_points:
+        payload["insertion_points"] = insertion_points
     if scope_exclude:
         payload["scope"]["exclude"] = [{"rule": u, "type": "SimpleScopeRule"} for u in scope_exclude]
     if app_logins:
@@ -1606,7 +1722,7 @@ def handle_burp_active_scan(args):
                 "username": l.get("username", ""),
                 "password": l.get("password", ""),
                 "label": l.get("label", "ARTEX Session"),
-                "type": "UsernameAndPasswordLogin",
+                "type": l.get("type", "UsernameAndPasswordLogin"),
             }
             for l in app_logins if isinstance(l, dict)
         ]
@@ -1894,12 +2010,29 @@ def _wildcard_to_burp_regex(rule: str) -> tuple[str, str]:
     return host_regex, f"https?://{base}.*"
 
 
+def _cidr_to_burp_regex(cidr: str) -> str:
+    try:
+        net = ipaddress.ip_network(cidr.strip(), strict=False)
+        if net.prefixlen >= 24 and net.version == 4:
+            octets = str(net.network_address).split(".")[:3]
+            return f"^{re.escape('.'.join(octets))}\\.\\d+$"
+        if net.prefixlen >= 16 and net.version == 4:
+            octets = str(net.network_address).split(".")[:2]
+            return f"^{re.escape('.'.join(octets))}\\.\\d+\\.\\d+$"
+        return f"^{re.escape(str(net.network_address).split(':')[0])}.*$"
+    except Exception:
+        return f"^{re.escape(cidr.strip())}$"
+
+
 def handle_burp_sync_scope(args):
     in_scope = [s.strip() for s in (args.get("in_scope_domains") or []) if isinstance(s, str) and s.strip()]
     out_scope = [s.strip() for s in (args.get("out_of_scope_domains") or []) if isinstance(s, str) and s.strip()]
+    scope_cidrs = [c.strip() for c in (args.get("scope_cidrs") or []) if isinstance(c, str) and c.strip()]
+    scope_ports = [int(p) for p in (args.get("scope_ports") or []) if str(p).isdigit()]
+    program_handle = str(args.get("program_handle", "") or "").strip()
     apply_cfg = bool(args.get("apply", True))
-    if not in_scope:
-        return {"error": "in_scope_domains is required"}
+    if not in_scope and not scope_cidrs:
+        return {"error": "in_scope_domains or scope_cidrs is required"}
 
     include_rules = []
     for dom in in_scope:
@@ -1909,6 +2042,13 @@ def handle_burp_sync_scope(args):
             "host": host_rx,
             "protocol": "any",
             "prefix_hint": prefix_url,
+        })
+    for cidr in scope_cidrs:
+        include_rules.append({
+            "enabled": True,
+            "host": _cidr_to_burp_regex(cidr),
+            "protocol": "any",
+            "prefix_hint": cidr,
         })
     exclude_rules = []
     for dom in out_scope:
@@ -1949,6 +2089,9 @@ def handle_burp_sync_scope(args):
         "note": mcp_note,
         "include_count": len(include_rules),
         "exclude_count": len(exclude_rules),
+        "scope_cidrs": scope_cidrs,
+        "scope_ports": scope_ports,
+        "program_handle": program_handle,
         "burp_project_options": burp_target_scope,
     }
 
@@ -2215,28 +2358,49 @@ def handle_burp_organizer(args):
         state["organizer_items"] = queue[-200:]
         _save_state(state)
 
+        pushed_organizer = False
         pushed_repeater = False
         if bool(args.get("push_to_burp", False)) and item["raw_request"] and item["url"]:
             parsed = urlparse(item["url"])
             host = parsed.hostname or ""
             if host:
+                _check_burp_target_url(item["url"], method=item["method"], skip_dns=True)
                 use_https = parsed.scheme == "https"
                 port = parsed.port or (443 if use_https else 80)
-                ok, _, _, _ = _call_official_burp_mcp(
-                    "create_repeater_tab",
-                    {
-                        "content": item["raw_request"].replace("\r\n", "\n").replace("\n", "\r\n"),
-                        "targetHostname": host,
-                        "targetPort": int(port),
-                        "usesHttps": use_https,
-                        "tabName": f"[ORG] {item['title'][:28]}",
-                    },
-                )
-                pushed_repeater = ok
+                raw_norm = item["raw_request"].replace("\r\n", "\n").replace("\n", "\r\n")
+                # Prefer native Burp Organizer MCP tool if exposed; fallback to labeled Repeater tab.
+                for org_tool in ("send_to_organizer", "add_organizer_item"):
+                    ok_org, _, _, _ = _call_official_burp_mcp(
+                        org_tool,
+                        {
+                            "content": raw_norm,
+                            "request": raw_norm,
+                            "targetHostname": host,
+                            "targetPort": int(port),
+                            "usesHttps": use_https,
+                            "notes": f"[ARTEX] {item['title']} — {item['notes']}".strip(),
+                        },
+                    )
+                    if ok_org:
+                        pushed_organizer = True
+                        break
+                if not pushed_organizer:
+                    ok_rep, _, _, _ = _call_official_burp_mcp(
+                        "create_repeater_tab",
+                        {
+                            "content": raw_norm,
+                            "targetHostname": host,
+                            "targetPort": int(port),
+                            "usesHttps": use_https,
+                            "tabName": f"[ORG] {item['title'][:28]}",
+                        },
+                    )
+                    pushed_repeater = ok_rep
 
         return {
             "status": "added",
             "item": item,
+            "pushed_to_burp_organizer": pushed_organizer,
             "pushed_to_burp_repeater_tab": pushed_repeater,
             "artex_queue_count": len(state["organizer_items"]),
         }
@@ -2474,7 +2638,20 @@ def handle_burp_analyze_tokens(args):
     effective_bits = round(shannon_per_char * variable_positions, 2)
     unique_count = len(set(tokens))
 
-    if numeric_seq_detected or unique_count < len(tokens) or effective_bits < 32:
+    # FIPS-140-2 Monobit & Chi-Square byte/char uniformity diagnostics
+    raw_bytes = all_chars.encode("utf-8", errors="ignore")
+    total_bits = max(1, len(raw_bytes) * 8)
+    ones = sum(bin(b).count("1") for b in raw_bytes)
+    ones_ratio = round(ones / total_bits, 4)
+    # 20,000-bit FIPS band scales roughly 0.486..0.514; for small sample sizes flag extreme skew <0.35 or >0.65
+    fips_monobit_ok = (0.35 <= ones_ratio <= 0.65)
+    distinct_k = max(2, len(char_counts))
+    expected_freq = len(all_chars) / distinct_k
+    chi_sq = round(sum(((c - expected_freq) ** 2) / max(1e-9, expected_freq) for c in char_counts.values()), 2)
+
+    lag1_matches = sum(1 for i in range(len(tokens) - 1) if tokens[i] == tokens[i + 1])
+
+    if numeric_seq_detected or unique_count < len(tokens) or effective_bits < 32 or not fips_monobit_ok:
         verdict = "WEAK"
     elif effective_bits < 64:
         verdict = "MODERATE"
@@ -2492,6 +2669,10 @@ def handle_burp_analyze_tokens(args):
         "variable_positions_count": variable_positions,
         "shannon_entropy_bits_per_char": round(shannon_per_char, 3),
         "estimated_effective_entropy_bits": effective_bits,
+        "fips_monobit_ones_ratio": ones_ratio,
+        "fips_monobit_pass": fips_monobit_ok,
+        "chi_square": chi_sq,
+        "adjacent_duplicates": lag1_matches,
         "sequential_numeric_pattern": numeric_seq_detected,
         "verdict": verdict,
         "recommendation": (
@@ -2628,9 +2809,14 @@ def handle_burp_verify_issue(args):
         if not url:
             parsed_req = _split_raw_http(raw_request)
             req_path = parsed_req[1] if parsed_req else "/"
-            url = f"{'https' if use_https else 'http'}://{target_host}:{target_port}{req_path}"
+            url = f"{'https' if use_https else 'http'}://{_fmt_host_port(target_host, int(target_port))}{req_path}"
+        _check_burp_target_url(url, method=method, skip_dns=True)
     elif url:
+        _check_burp_target_url(url, method=method, skip_dns=True)
         base_raw, target_host, target_port, use_https = _build_raw_req_from_url(url, method=method, headers=headers)
+        if args.get("body"):
+            req_hdrs_part, _, _ = base_raw.partition("\r\n\r\n")
+            base_raw = req_hdrs_part + "\r\n\r\n" + str(args.get("body"))
     else:
         return {"error": "Either url or (raw_request + target_host) is required"}
 
@@ -2735,26 +2921,66 @@ def handle_burp_verify_issue(args):
             else:
                 evidence_notes.append("No confirmed OOB Collaborator callback or internal proof marker observed.")
 
-    elif issue_type in ("sqli", "ssti", "xss", "open_redirect"):
+    elif issue_type in ("sqli", "ssti", "xss", "open_redirect", "cmdi", "rce"):
         param = str(args.get("param", "") or "").strip()
+        location = str(args.get("location", "auto") or "auto").strip().lower()
         probe_val = {
             "sqli": "' OR '1'='1",
             "ssti": "{{7*7}}",
             "xss": "<artex_xss_verify>",
             "open_redirect": "https://evil-artex-redirect.example",
+            "cmdi": ";sleep 3;",
+            "rce": ";sleep 3;",
         }[issue_type]
-        if param:
+
+        def _build_mutated_req(mut_val: str) -> str:
             parsed_u = urlparse(url)
             qs = urllib.parse.parse_qs(parsed_u.query, keep_blank_values=True)
+            norm_base = base_raw.replace("\r\n", "\n")
+            head_part, _, body_part = norm_base.partition("\n\n")
+            use_loc = location
+            if use_loc == "auto":
+                if param in qs:
+                    use_loc = "query"
+                elif body_part.lstrip().startswith("{"):
+                    use_loc = "json"
+                elif "=" in body_part and method in ("POST", "PUT", "PATCH"):
+                    use_loc = "form"
+                elif method in ("POST", "PUT", "PATCH") and not qs:
+                    use_loc = "json" if "json" in head_part.lower() else "form"
+                else:
+                    use_loc = "query"
+            if use_loc == "header":
+                return _replace_raw_header(base_raw, param, mut_val)
+            if use_loc == "json":
+                try:
+                    jobj = json.loads(body_part or "{}")
+                    if isinstance(jobj, dict):
+                        _set_nested_value(jobj, param, mut_val)
+                        new_body = json.dumps(jobj)
+                        return head_part.replace("\n", "\r\n") + "\r\n\r\n" + new_body
+                except Exception:
+                    pass
+            if use_loc == "form":
+                bqs = urllib.parse.parse_qs(body_part, keep_blank_values=True)
+                bqs[param] = [mut_val]
+                new_body = urllib.parse.urlencode(bqs, doseq=True)
+                return head_part.replace("\n", "\r\n") + "\r\n\r\n" + new_body
+            # query
+            qs_m = dict(qs)
+            qs_m[param] = [mut_val]
+            mut_u = urllib.parse.urlunparse(parsed_u._replace(query=urllib.parse.urlencode(qs_m, doseq=True)))
+            raw_m, _, _, _ = _build_raw_req_from_url(mut_u, method=method, headers=headers)
+            if body_part:
+                hp, _, _ = raw_m.partition("\r\n\r\n")
+                raw_m = hp + "\r\n\r\n" + body_part
+            return raw_m
+
+        if param:
             if issue_type == "sqli":
-                qs_true = dict(qs)
-                qs_true[param] = [f"{(qs.get(param) or ['1'])[0]}' AND '1'='1"]
-                qs_false = dict(qs)
-                qs_false[param] = [f"{(qs.get(param) or ['1'])[0]}' AND '1'='2"]
-                u_t = urllib.parse.urlunparse(parsed_u._replace(query=urllib.parse.urlencode(qs_true, doseq=True)))
-                u_f = urllib.parse.urlunparse(parsed_u._replace(query=urllib.parse.urlencode(qs_false, doseq=True)))
-                r_t, _, _, _ = _build_raw_req_from_url(u_t, method=method, headers=headers)
-                r_f, _, _, _ = _build_raw_req_from_url(u_f, method=method, headers=headers)
+                orig_val = (urllib.parse.parse_qs(urlparse(url).query, keep_blank_values=True).get(param) or ["1"])[0]
+                r_t = _build_mutated_req(f"{orig_val}' AND '1'='1")
+                r_f = _build_mutated_req(f"{orig_val}' AND '1'='2")
                 resp_t = dict(_send(r_t).get("response") or {})
                 resp_f = dict(_send(r_f).get("response") or {})
                 cmp_res = handle_burp_compare({"response_a": resp_t, "response_b": resp_f})
@@ -2765,12 +2991,33 @@ def handle_burp_verify_issue(args):
                     confidence = "firm"
                     evidence_notes.append("Boolean true/false SQLi probes or SQL error fingerprint diverged repeatably.")
                 else:
+                    # Time-based SQLi fallback check
+                    base_ms = float(base_resp.get("elapsed_ms") or 0)
+                    r_time = _build_mutated_req(f"{orig_val}' OR (SELECT 1 FROM PG_SLEEP(3))--")
+                    t0 = time.monotonic()
+                    resp_time = dict(_send(r_time).get("response") or {})
+                    dt_ms = (time.monotonic() - t0) * 1000.0
+                    if dt_ms >= max(2800.0, base_ms + 2500.0):
+                        proof_raw, proof_resp = r_time, resp_time
+                        verdict, confidence = "verified", "firm"
+                        evidence_notes.append(f"Time-based SQLi sleep delayed response to {dt_ms:.0f}ms (baseline {base_ms:.0f}ms).")
+                    else:
+                        verdict = "false_positive"
+                        evidence_notes.append("SQLi boolean & timing differentials did not reproduce cleanly.")
+            elif issue_type in ("cmdi", "rce"):
+                base_ms = float(base_resp.get("elapsed_ms") or 0)
+                proof_raw = _build_mutated_req(probe_val)
+                t0 = time.monotonic()
+                proof_resp = dict(_send(proof_raw).get("response") or {})
+                dt_ms = (time.monotonic() - t0) * 1000.0
+                if dt_ms >= max(2800.0, base_ms + 2500.0):
+                    verdict, confidence = "verified", "firm"
+                    evidence_notes.append(f"Time-based command injection sleep delayed response to {dt_ms:.0f}ms.")
+                else:
                     verdict = "false_positive"
-                    evidence_notes.append("SQLi true/false differential did not reproduce cleanly.")
+                    evidence_notes.append("Time-based command injection did not delay response.")
             else:
-                qs[param] = [probe_val]
-                mut_u = urllib.parse.urlunparse(parsed_u._replace(query=urllib.parse.urlencode(qs, doseq=True)))
-                proof_raw, _, _, _ = _build_raw_req_from_url(mut_u, method=method, headers=headers)
+                proof_raw = _build_mutated_req(probe_val)
                 proof_resp = dict(_send(proof_raw).get("response") or {})
                 b_txt = str(proof_resp.get("body", "") or "")
                 loc = ""
@@ -3034,6 +3281,127 @@ def handle_burp_coverage_diff(args):
     }
 
 
+def handle_burp_manage_bcheck(args):
+    action = str(args.get("action", "list") or "list").strip().lower()
+    if action == "list":
+        return handle_burp_list_bchecks(args)
+    bchecks_dir = Path(__file__).resolve().parent.parent / "bchecks"
+    bchecks_dir.mkdir(parents=True, exist_ok=True)
+    fname = str(args.get("filename", "") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\.bcheck", fname) or ".." in fname:
+        return {"error": "Invalid bcheck filename (expected safe [A-Za-z0-9_.-]+.bcheck)"}
+    target_path = (bchecks_dir / fname).resolve()
+    if target_path.parent != bchecks_dir.resolve():
+        return {"error": "Path traversal rejected"}
+    source = str(args.get("source", "") or "")
+    if action == "validate":
+        ok_hdr = "metadata:" in source and "given " in source and "then" in source
+        meta = _parse_bcheck_metadata(source)
+        return {"valid": bool(ok_hdr and meta.get("name")), "metadata": meta, "filename": fname}
+    if action == "create":
+        if "metadata:" not in source or "given " not in source:
+            return {"error": "BCheck source must define metadata: and given ... then block"}
+        target_path.write_text(source, encoding="utf-8")
+        return {"status": "created", "filename": fname, "path": str(target_path), "metadata": _parse_bcheck_metadata(source)}
+    if action == "delete":
+        if target_path.exists():
+            target_path.unlink()
+            return {"status": "deleted", "filename": fname}
+        return {"status": "not_found", "filename": fname}
+    return {"error": f"Unsupported action '{action}'. Use create, validate, list, or delete."}
+
+
+def handle_burp_scan_control(args):
+    action = str(args.get("action", "") or "").strip().lower()
+    task_id = str(args.get("task_id", "") or "").strip()
+    rest_url = get_rest_url()
+    if action in ("task_engine_get", "task_engine_set"):
+        if action == "task_engine_get":
+            ok, mcp_url, payload, err = _call_official_burp_mcp("get_active_editor_contents", {}, timeout=4.0)
+            ok2, mcp_url2, payload2, err2 = _call_official_burp_mcp("set_task_execution_engine_state", {"running": bool(args.get("enabled", True))} if "enabled" in args else {}, timeout=4.0)
+            return {"status": "ok" if (ok or ok2) else "unavailable", "mcp_url": mcp_url2 or mcp_url, "result": payload2 or payload, "error": err2 or err}
+        enabled = bool(args.get("enabled", True))
+        ok, mcp_url, payload, err = _call_official_burp_mcp("set_task_execution_engine_state", {"running": enabled}, timeout=5.0)
+        return {"status": "updated" if ok else "unavailable", "enabled": enabled, "mcp_url": mcp_url, "result": payload, "error": err}
+    if action in ("pause", "resume", "cancel"):
+        if not task_id:
+            return {"error": "task_id is required for pause/resume/cancel"}
+        try:
+            if action == "cancel":
+                status, _, body = _rest_request("DELETE", f"/v0.1/scan/{urllib.parse.quote(task_id)}", timeout=5.0, base_url=rest_url)
+            else:
+                status, _, body = _rest_request("POST", f"/v0.1/scan/{urllib.parse.quote(task_id)}/{action}", payload={}, timeout=5.0, base_url=rest_url)
+            return {"status": "ok", "action": action, "task_id": task_id, "http_status": status, "result": body}
+        except Exception as e:
+            return {"status": "error", "action": action, "task_id": task_id, "error": str(e)}
+    return {"error": f"Unsupported action '{action}'."}
+
+
+def handle_burp_project_options(args):
+    action = str(args.get("action", "get") or "get").strip().lower()
+    if action == "get":
+        ok, mcp_url, payload, err = _call_official_burp_mcp("output_project_options", {}, timeout=5.0)
+        return {"status": "ok" if ok else "unavailable", "mcp_url": mcp_url, "options": payload if ok else None, "error": err}
+    if action == "set":
+        opts = args.get("options_json")
+        if not isinstance(opts, dict) or not opts:
+            return {"error": "options_json object is required for set"}
+        ok, mcp_url, payload, err = _call_official_burp_mcp("set_project_options", {"json": json.dumps(opts)}, timeout=5.0)
+        return {"status": "applied" if ok else "unavailable", "mcp_url": mcp_url, "result": payload, "error": err}
+    if action == "push_session_auth":
+        headers = args.get("headers") or {}
+        cookies = args.get("cookies") or []
+        rules = []
+        if isinstance(headers, dict):
+            for hk, hv in headers.items():
+                if not str(hk).strip() or not str(hv).strip():
+                    continue
+                rules.append({
+                    "enabled": True,
+                    "is_simple_match": False,
+                    "rule_type": "request_header",
+                    "string_match": f"^{re.escape(str(hk).strip())}: .*$",
+                    "string_replace": f"{str(hk).strip()}: {str(hv).strip()}",
+                    "comment": f"ARTEX Live Auth Header ({hk})",
+                })
+        if isinstance(cookies, list) and cookies:
+            cookie_str = "; ".join(f"{c.get('name')}={c.get('value')}" for c in cookies if isinstance(c, dict) and c.get("name"))
+            if cookie_str:
+                rules.append({
+                    "enabled": True,
+                    "is_simple_match": False,
+                    "rule_type": "request_header",
+                    "string_match": "^Cookie: .*$",
+                    "string_replace": f"Cookie: {cookie_str}",
+                    "comment": "ARTEX Live Browser Cookie Sync",
+                })
+        cfg_snippet = {"proxy": {"match_replace_rules": rules}}
+        ok, mcp_url, payload, err = _call_official_burp_mcp("set_project_options", {"json": json.dumps(cfg_snippet)}, timeout=5.0)
+        return {"status": "applied" if ok else "generated", "applied_live": ok, "mcp_url": mcp_url, "rules_count": len(rules), "config": cfg_snippet, "error": err}
+    if action == "push_scope_config":
+        scope_obj = args.get("scope_json")
+        if not isinstance(scope_obj, dict) or not scope_obj:
+            return {"error": "scope_json is required for push_scope_config"}
+        ok, mcp_url, _, err = _call_official_burp_mcp("set_project_options", {"json": json.dumps(scope_obj)}, timeout=5.0)
+        return {"status": "applied" if ok else "generated", "applied_live": ok, "mcp_url": mcp_url, "error": err}
+    return {"error": f"Unsupported action '{action}'."}
+
+
+def handle_burp_mcp_passthrough(args):
+    mcp_tool = str(args.get("mcp_tool", "") or "").strip()
+    tool_args = args.get("arguments") or {}
+    if not mcp_tool:
+        return {"error": "mcp_tool is required"}
+    if not isinstance(tool_args, dict):
+        return {"error": "arguments must be an object"}
+    for k in ("url", "target_url", "targetHostname"):
+        val = tool_args.get(k)
+        if isinstance(val, str) and "://" in val:
+            _check_burp_target_url(val, skip_dns=True)
+    ok, mcp_url, payload, err = _call_official_burp_mcp(mcp_tool, tool_args, timeout=8.0)
+    return {"status": "ok" if ok else "unavailable", "mcp_tool": mcp_tool, "mcp_url": mcp_url, "result": payload if ok else None, "error": err}
+
+
 TOOL_HANDLERS = {
     "burp_status": handle_burp_status,
     "burp_get_proxy_history": handle_burp_get_proxy_history,
@@ -3054,6 +3422,10 @@ TOOL_HANDLERS = {
     "burp_compare": handle_burp_compare,
     "burp_analyze_tokens": handle_burp_analyze_tokens,
     "burp_list_bchecks": handle_burp_list_bchecks,
+    "burp_manage_bcheck": handle_burp_manage_bcheck,
+    "burp_scan_control": handle_burp_scan_control,
+    "burp_project_options": handle_burp_project_options,
+    "burp_mcp_passthrough": handle_burp_mcp_passthrough,
     "burp_verify_issue": handle_burp_verify_issue,
     "burp_extract_principals": handle_burp_extract_principals,
     "burp_audit_jwt": handle_burp_audit_jwt,

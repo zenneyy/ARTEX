@@ -28,7 +28,32 @@ import (
 // hostTools, if set, returns runtime host tools (currently the traffic tools when
 // capture is on) to add to EVERY agent's base list — the DB tools table then
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string)) {
+type BrowserMCPOverlayFunc func(mCfg *db.MCPServer, taskID int64, cdpEndpoint string) *db.MCPServer
+
+var (
+	assemblyStoreMu     sync.RWMutex
+	assemblyAssetStore  *db.AssetStore
+	assemblyPrimStore   *db.PrimitiveStore
+	assemblyBrowserOver BrowserMCPOverlayFunc
+)
+
+// SetAssemblyRuntimeStores attaches AssetStore, PrimitiveStore, and in-memory browser proxy/CA overlay
+// to MCP tool assembly for OSINT/DevTools/ScopeSentry auto-ingestion without mutating DB rows.
+func SetAssemblyRuntimeStores(as *db.AssetStore, ps *db.PrimitiveStore, overlay BrowserMCPOverlayFunc) {
+	assemblyStoreMu.Lock()
+	assemblyAssetStore = as
+	assemblyPrimStore = ps
+	assemblyBrowserOver = overlay
+	assemblyStoreMu.Unlock()
+}
+
+func getAssemblyRuntimeStores() (*db.AssetStore, *db.PrimitiveStore, BrowserMCPOverlayFunc) {
+	assemblyStoreMu.RLock()
+	defer assemblyStoreMu.RUnlock()
+	return assemblyAssetStore, assemblyPrimStore, assemblyBrowserOver
+}
+
+func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), portsFns ...func() []int) {
 	var (
 		idxMu      sync.Mutex
 		idxCacheAt time.Time
@@ -98,7 +123,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		b.WriteString("调用方式：Skill(name=\"<名称>\")。技能内有验证口径/假点清单/报告模板，先加载可避免漏检与误报。")
 		return b.String()
 	})
-	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
+	agent.SetToolAugment(func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
 			return nil, agent.DeferredInfo{}, nil
@@ -108,6 +133,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// --- skills: load visible skills into reg (used for the Skill meta-tool
 		// and to know which MCP servers are skill-gated). ---
 		var reg *skill.Registry
+		skillsByKey := map[string]skill.Skill{}
 		if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 {
 			nameSet := make(map[string]bool, len(names))
 			for _, n := range names {
@@ -116,9 +142,17 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			if allReg, err := skill.LoadDir(skillDir); err == nil && allReg != nil {
 				reg = skill.NewRegistry()
 				for _, s := range allReg.List() {
-					// match by directory name (Base of Dir), not by skill display Name
-					if s.Dir != "" && nameSet[filepath.Base(s.Dir)] {
+					// match by directory name (Base of Dir) or display Name
+					dirKey := ""
+					if s.Dir != "" {
+						dirKey = filepath.Base(s.Dir)
+					}
+					if (dirKey != "" && nameSet[dirKey]) || nameSet[s.Name] {
 						reg.Add(s)
+						skillsByKey[s.Name] = s
+						if dirKey != "" {
+							skillsByKey[dirKey] = s
+						}
 					}
 				}
 				if len(reg.List()) == 0 {
@@ -141,6 +175,10 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		// OR skill-gated (named in a visible skill's mcps field). Directly-visible
 		// and NOT gated → global (unlocked from session start). Skill-gated →
 		// deferred until that skill is invoked (regardless of direct visibility).
+		var controlPorts []int
+		if len(portsFns) > 0 && portsFns[0] != nil {
+			controlPorts = portsFns[0]()
+		}
 		var closers []io.Closer
 		serverTools := map[string][]string{} // server name → its tool names
 		var allNames, globalNames []string
@@ -148,10 +186,31 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		runInfo := agent.RunInfoFrom(ctx)
 		{
 			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
+			perToolFilter, _ := pg.AgentMCPToolVisibility(a.ID)
+			// Specialists (worker_<role>) inherit MCP visibility configured on the base
+			// "worker" agent while keeping any specialist-specific per-tool overrides.
+			if strings.HasPrefix(a.Key, "worker_") {
+				if baseWorker, berr := pg.GetAgentByKey("worker"); berr == nil && baseWorker != nil {
+					if baseMCPIDs, bErr := pg.AgentVisible(baseWorker.ID, "mcp"); bErr == nil {
+						mcpIDs = append(mcpIDs, baseMCPIDs...)
+					}
+					if baseFilter, fErr := pg.AgentMCPToolVisibility(baseWorker.ID); fErr == nil {
+						for sid, list := range baseFilter {
+							if _, hasOverride := perToolFilter[sid]; !hasOverride && len(list) > 0 {
+								perToolFilter[sid] = list
+							}
+						}
+					}
+				}
+			}
 			want := idSet(mcpIDs)
 			all, _ := pg.ListMCP()
 			for _, m := range all {
 				if !m.Enabled {
+					continue
+				}
+				if m.Quarantined {
+					log.Printf("[mcp] %s 处于安全隔离状态（tools_suspicious=%d），已跳过装配", m.Name, m.ToolsSuspicious)
 					continue
 				}
 				directVisible := want[m.ID]
@@ -163,41 +222,81 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					continue
 				}
 				connCfg := m
-				if strings.EqualFold(m.Name, browserMCPName) && runInfo.TaskID > 0 {
-					if cdpEndpoint := agent.ResolveTaskBrowserEndpoint(ctx, runInfo.TaskID); cdpEndpoint != "" {
+				isBrowser := agent.IsBrowserMCPName(m.Name) || func() bool {
+					joined := strings.ToLower(strings.Join(jsonStrSlice(m.Args), " "))
+					return strings.Contains(joined, "@playwright/mcp") || strings.Contains(joined, "chrome-devtools-mcp")
+				}()
+				if isBrowser {
+					cdpEndpoint := ""
+					if runInfo.TaskID > 0 {
+						cdpEndpoint = agent.ResolveTaskBrowserEndpoint(ctx, runInfo.TaskID)
+					}
+					_, _, overlayFn := getAssemblyRuntimeStores()
+					if overlayFn != nil {
+						cloned := *m
+						if stripped := stripBrowserMCPCDPConflicts(jsonStrSlice(m.Args)); len(stripped) > 0 || len(jsonStrSlice(m.Args)) > 0 {
+							if b, mErr := json.Marshal(stripped); mErr == nil {
+								cloned.Args = b
+							}
+						}
+						connCfg = overlayFn(&cloned, runInfo.TaskID, cdpEndpoint)
+					} else if cdpEndpoint != "" {
 						cloned := *m
 						args := stripBrowserMCPCDPConflicts(jsonStrSlice(m.Args))
-						args = append(args, "--cdp-endpoint", cdpEndpoint)
+						if strings.Contains(strings.ToLower(strings.Join(args, " ")), "chrome-devtools-mcp") || strings.EqualFold(m.Name, "chrome-devtools") {
+							args = append(args, "--browserUrl", cdpEndpoint)
+						} else {
+							args = append(args, "--cdp-endpoint", cdpEndpoint)
+						}
 						if b, mErr := json.Marshal(args); mErr == nil {
 							cloned.Args = b
 						}
 						connCfg = &cloned
 					}
 				}
-				cl, err := connectMCP(ctx, connCfg)
+				cl, err := connectMCP(ctx, connCfg, controlPorts...)
 				if err != nil {
 					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
-					markMCPFailed(m.Name, 10*time.Minute)
+					markMCPFailed(m.Name, 0)
+					continue
+				}
+				ts, err := cl.Tools(ctx)
+				if err != nil {
+					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
+					_ = cl.Close()
+					markMCPFailed(m.Name, 0)
 					continue
 				}
 				clearMCPFailure(m.Name)
 				closers = append(closers, cl)
-				ts, err := cl.Tools(ctx)
-				if err != nil {
-					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
-					continue
+
+				var allowedToolSet map[string]bool
+				if fList := perToolFilter[m.ID]; len(fList) > 0 {
+					allowedToolSet = make(map[string]bool, len(fList))
+					for _, tn := range fList {
+						allowedToolSet[tn] = true
+					}
 				}
+
 				for _, t := range ts {
+					if allowedToolSet != nil {
+						bare := strings.TrimPrefix(t.Name(), "mcp__"+m.Name+"__")
+						if !allowedToolSet[t.Name()] && !allowedToolSet[bare] {
+							continue
+						}
+					}
 					t = agent.WrapTaskBrowserTool(runInfo.TaskID, m.Name, t)
+					as, ps, _ := getAssemblyRuntimeStores()
+					t = wrapMCPIngestTool(runInfo.TaskID, m.Name, t, as, ps)
 					extra = append(extra, t)
 					allNames = append(allNames, t.Name())
 					serverTools[m.Name] = append(serverTools[m.Name], t.Name())
-					if directVisible && !skillGated {
-						// directly visible and not gated → available from session start
+					// Directly visible servers stay available globally (even when also referenced
+					// by a skill's mcps:); purely skill-gated servers remain deferred until Skill() loads.
+					if directVisible {
 						globalNames = append(globalNames, t.Name())
 						globalSet[t.Name()] = true
 					}
-					// skill-gated tools stay out of globalNames; unlocked via unlockSkill()
 				}
 			}
 		}
@@ -209,7 +308,11 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			if reg == nil {
 				return
 			}
-			if s, ok := reg.Get(skillName); ok {
+			s, ok := skillsByKey[skillName]
+			if !ok {
+				s, ok = reg.Get(skillName)
+			}
+			if ok {
 				for _, srv := range s.MCPs {
 					unlock.Add(serverTools[srv]...)
 				}
@@ -270,7 +373,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			UnlockSkill: unlockSkill,
 		}
 		return extra, def, cleanup
-	}
+	})
 }
 
 func buildSkillIndexBlock(skills []skill.Skill) string {
@@ -488,7 +591,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		"list_companies": true, "graph_overview": true, "node_detail": true,
 		"search_all_worker_traces": true, "get_worker_trace": true,
 	}
-	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
+	agent.SetToolResolve(func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
 		rows, err := pg.ListTools()
 		if err != nil {
 			if snap := cachedTools.Load(); snap != nil && len(*snap) > 0 {
@@ -594,7 +697,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			}
 		}
 		return out
-	}
+	})
 }
 
 func contains(ss []string, v string) bool {

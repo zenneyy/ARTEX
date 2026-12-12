@@ -2,7 +2,16 @@
 
 import * as React from "react";
 import { toast } from "sonner";
-import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  CheckCircle2Icon,
+  PlayIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  ServerIcon,
+  ShieldAlertIcon,
+  Trash2Icon,
+} from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -89,11 +98,20 @@ const mcpPresets: MCPPreset[] = [
   },
   {
     name: "burp",
-    title: "Burp Suite MCP",
-    description: "接 Burp 的代理历史与扫描能力（官方 MCP 扩展）。",
+    title: "Burp Suite 官方 MCP",
+    description: "直连 Burp Suite Pro 官方 MCP 扩展（proxy history、Scanner、Repeater、Sitemap）。",
     transport: "sse",
     url: "http://127.0.0.1:9876/sse",
-    requires: "需 Burp 安装 MCP 扩展并开启 9876 端口",
+    requires: "需 Burp 安装官方 MCP 扩展并开启 9876 端口；亦可在「系统配置 → Burp Suite Pro」配置 Vault 密钥与自动级联代理",
+  },
+  {
+    name: "burp-bridge",
+    title: "Burp Suite Pro 智能桥 (REST+MCP)",
+    description: "ARTEX 三通道桥接：主动扫描、BCheck 管理、Organizer 入队、JWT/GraphQL/Intruder 与双向作用域同步。",
+    transport: "stdio",
+    command: "python3",
+    args: "skills/web-hunter/scripts/burp_mcp_server.py",
+    requires: "镜像已内置；在「系统配置 → Burp Suite Pro」统一配置 :1337 REST / :9876 MCP / :8080 Proxy",
   },
   {
     name: "fetch",
@@ -231,9 +249,64 @@ function mcpToolCount(server: MCPServer): number {
   return Math.max(server.tool_count ?? 0, server.tools?.length ?? 0);
 }
 
-// McpHealthBadge 展示最近一次启动/手动检查的结果：未检查 / 健康（延迟）/ 异常。
+// Shell-aware argument tokenizer preserving single/double quotes and backslash escapes.
+function parseArgsInput(raw: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+        cur += raw[++i];
+        inToken = true;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        cur += ch;
+        inToken = true;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      inToken = true;
+    } else if (ch === "\\" && i + 1 < raw.length) {
+      cur += raw[++i];
+      inToken = true;
+    } else if (/\s/.test(ch)) {
+      if (inToken) {
+        out.push(cur);
+        cur = "";
+        inToken = false;
+      }
+    } else {
+      cur += ch;
+      inToken = true;
+    }
+  }
+  if (inToken) out.push(cur);
+  return out;
+}
+
+function formatArgsInput(args: string[] | undefined): string {
+  return (args ?? [])
+    .map((a) => (/[\s"'\\]/.test(a) ? `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"` : a))
+    .join(" ");
+}
+
+// McpHealthBadge 展示最近一次启动/手动检查的结果：已隔离 / 未检查 / 健康（延迟）/ 异常。
 // 异常时 title 带脱敏错误，卡片正文还会显示一行错误摘要。
 function McpHealthBadge({ server }: { server: MCPServer }) {
+  if (server.quarantined) {
+    return (
+      <Badge variant="destructive" className="gap-1" title="工具描述触发 rug-pull / 提示注入隔离，需人工审批解除">
+        <ShieldAlertIcon className="size-3" />
+        已隔离
+      </Badge>
+    );
+  }
   if (!server.enabled) {
     return <Badge variant="outline">已停用</Badge>;
   }
@@ -272,6 +345,8 @@ export default function MCPPage() {
   const [presetEnv, setPresetEnv] = React.useState("");
   const [presetTools, setPresetTools] = React.useState<string[]>([]);
   const [saving, setSaving] = React.useState(false);
+  const [testingId, setTestingId] = React.useState<number | null>(null);
+  const [approvingId, setApprovingId] = React.useState<number | null>(null);
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
@@ -353,7 +428,7 @@ export default function MCPPage() {
       name: s.name,
       transport: s.transport,
       command: s.command ?? "",
-      args: (s.args ?? []).join(" "),
+      args: formatArgsInput(s.args),
       url: s.url ?? "",
       env: envToText(s.env),
       insecure: s.insecure ?? false,
@@ -404,7 +479,7 @@ export default function MCPPage() {
           : {
               transport: "stdio" as const,
               command: form.command.trim(),
-              args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
+              args: parseArgsInput(form.args),
               env: parseEnv(form.env),
               insecure: false,
             };
@@ -451,6 +526,44 @@ export default function MCPPage() {
       toast.error(`删除失败：${(e as Error).message}`);
     } finally {
       setDeleting(false);
+    }
+  }
+
+  async function testServer(s: MCPServer) {
+    setTestingId(s.id);
+    try {
+      const res = await api.testMcpServer(s.id);
+      if (res.ok) {
+        toast.success(
+          `「${s.name}」连接正常 · ${res.latency_ms}ms · ${res.tool_count} 个工具${res.quarantined ? "（注意：触发隔离）" : ""}`,
+        );
+        if (editing?.id === s.id && res.tools) {
+          setTools(res.tools);
+        }
+      } else {
+        toast.error(`「${s.name}」连通性失败：${res.error || "未知错误"}`);
+      }
+      load();
+    } catch (e) {
+      toast.error(`测试失败：${(e as Error).message}`);
+    } finally {
+      setTestingId(null);
+    }
+  }
+
+  async function approveServer(s: MCPServer) {
+    setApprovingId(s.id);
+    try {
+      await api.approveMcpServer(s.id);
+      toast.success(`已审批解除「${s.name}」隔离并确认工具指纹`);
+      if (editing?.id === s.id) {
+        setEditing({ ...s, quarantined: false, tools_changed: false });
+      }
+      load();
+    } catch (e) {
+      toast.error(`审批失败：${(e as Error).message}`);
+    } finally {
+      setApprovingId(null);
     }
   }
 
@@ -581,6 +694,33 @@ export default function MCPPage() {
               <span className="font-mono">{presetTools.join("、")}</span>
             </p>
           ) : null}
+          {editing ? (
+            <p className="text-muted-foreground text-xs">
+              安全提示：保留 <code className="font-mono">****</code> 脱敏前缀的变量行在保存时会保留 Vault 密文，不会覆盖为星号。
+            </p>
+          ) : null}
+          {editing && (editing.quarantined || editing.tools_changed || (editing.tools_suspicious ?? 0) > 0) ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2.5 text-xs">
+              <div className="flex items-center gap-1.5 text-destructive">
+                <AlertTriangleIcon className="size-4 shrink-0" />
+                <span>
+                  {editing.quarantined
+                    ? "该 MCP 因工具描述疑似注入被隔离（已禁止装配）。确认可信后可手动解除隔离。"
+                    : "该 MCP 工具指纹发生变更，请确认工具列表后审批。"}
+                </span>
+              </div>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={approvingId === editing.id}
+                onClick={() => void approveServer(editing)}
+              >
+                <CheckCircle2Icon className="mr-1 size-3.5" />
+                {approvingId === editing.id ? "审批中…" : "确认并解除隔离"}
+              </Button>
+            </div>
+          ) : null}
         </div>
       </div>
     );
@@ -682,7 +822,17 @@ export default function MCPPage() {
                   {s.transport}
                 </Badge>
                 <McpHealthBadge server={s} />
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                <div className="ml-auto flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                  <Button
+                    size="icon"
+                    variant="outline"
+                    aria-label="测试连通性"
+                    title="非破坏性测试连接与工具指纹"
+                    disabled={testingId === s.id}
+                    onClick={() => void testServer(s)}
+                  >
+                    <PlayIcon className={testingId === s.id ? "size-3.5 animate-pulse" : "size-3.5"} />
+                  </Button>
                   <Switch
                     checked={s.enabled}
                     onCheckedChange={() => toggleEnabled(s)}
@@ -708,9 +858,24 @@ export default function MCPPage() {
                   </Badge>
                 ) : null}
                 {(s.tools_suspicious ?? 0) > 0 ? (
-                  <Badge variant="destructive" title="工具描述命中提示注入话术；只告警，不自动禁用">
+                  <Badge variant="destructive" title="工具描述命中提示注入话术；已隔离并记录安全事件">
                     疑似注入 {s.tools_suspicious}
                   </Badge>
+                ) : null}
+                {(s.quarantined || s.tools_changed) ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="outline"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void approveServer(s);
+                    }}
+                    disabled={approvingId === s.id}
+                  >
+                    <CheckCircle2Icon className="mr-1 size-3" />
+                    {approvingId === s.id ? "审批中…" : "解除隔离"}
+                  </Button>
                 ) : null}
               </p>
               {s.enabled && s.last_ok === false && s.last_error ? (
@@ -766,6 +931,15 @@ export default function MCPPage() {
                 <div className="flex gap-2 pt-2 pb-6">
                   <Button onClick={saveForm} disabled={saving}>
                     保存
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    disabled={testingId === editing.id}
+                    onClick={() => void testServer(editing)}
+                  >
+                    <PlayIcon className="mr-1 size-3.5" />
+                    {testingId === editing.id ? "测试中…" : "测试连通性"}
                   </Button>
                 </div>
               </TabsContent>

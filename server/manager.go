@@ -715,6 +715,21 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
 			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
 		}
+		if rawCA, ok, _ := pg.GetSetting(settingBurpChainCA); ok && strings.TrimSpace(rawCA) != "" {
+			if _, err := applyUpstreamBurpCA(pg, m.traffic, m.dir, rawCA); err != nil {
+				log.Printf("[burp] 恢复上游 Burp CA 失败，已忽略: %v", err)
+			}
+		}
+		if chainProxy, ok, _ := pg.GetSetting(settingBurpChainProxy); ok && strings.TrimSpace(chainProxy) != "" {
+			if err := m.traffic.SetUpstreamProxy(strings.TrimSpace(chainProxy)); err != nil {
+				log.Printf("[burp] 恢复 Burp 链式上游代理 %q 失败，已忽略: %v", chainProxy, err)
+			}
+		} else if pg.GetBool(settingBurpAutoChain, false) {
+			pURL := agent.DefaultBurpProxyURL()
+			if err := m.traffic.SetUpstreamProxy(pURL); err != nil {
+				log.Printf("[burp] 自动链式上游代理 %q 失败: %v", pURL, err)
+			}
+		}
 		strict := pg.GetBool(settingEgressStrict, false)
 		m.traffic.SetStrictEgress(strict)
 		m.traffic.SetDirectRecordFallback(pg.GetBool(settingEgressDirectFallback, false))
@@ -1111,39 +1126,50 @@ func (m *Manager) resolveActiveBrowserStorageState() string {
 	return ""
 }
 
-// syncBrowserMCPProxy reconciles the seeded browser MCP's proxy args + CA env +
-// storage-state with current state. Must be called WITHOUT m.mu held.
-func (m *Manager) syncBrowserMCPProxy() {
-	servers, err := m.pg.ListMCP()
-	if err != nil {
-		log.Printf("[mcp] browser 代理同步: 读取 MCP 列表失败: %v", err)
-		return
+// browserRuntimeOverlay computes runtime proxy/CA/storageState args+env for browser/playwright
+// MCP connections in memory without ever mutating global PostgreSQL mcp_servers rows.
+func (m *Manager) browserRuntimeOverlay(mCfg *pgdb.MCPServer, taskID int64, cdpEndpoint string) *pgdb.MCPServer {
+	if m == nil || mCfg == nil {
+		return mCfg
 	}
-	var srv *pgdb.MCPServer
-	for _, s := range servers {
-		if s.Name == browserMCPName {
-			srv = s
-			break
+	cloned := *mCfg
+	proxy := m.ProxyAddr()
+	authProxy := m.AuthenticatedProxyAddr()
+	cert := m.ProxyCACert()
+
+	var storageState string
+	if taskID > 0 {
+		storageState = m.TaskPlaywrightProfile(taskID)
+	}
+	if storageState == "" && m.pg != nil {
+		if v, ok, _ := m.pg.GetSetting("browser_mcp_storage_state"); ok {
+			storageState = strings.TrimSpace(v)
 		}
 	}
-	if srv == nil {
-		return // user removed/renamed it — leave it alone
+
+	args := stripStorageStateArgs(stripProxyArgs(decodeStrSlice(mCfg.Args)))
+	joined := strings.ToLower(strings.Join(args, " "))
+	isChromeDevTools := strings.Contains(joined, "chrome-devtools-mcp") || strings.EqualFold(mCfg.Name, "chrome-devtools")
+	if cdpEndpoint != "" {
+		args = stripCDPConflictingArgs(args)
+		if isChromeDevTools {
+			args = append(args, "--browserUrl", cdpEndpoint)
+		} else {
+			args = append(args, "--cdp-endpoint", cdpEndpoint)
+		}
+	}
+	if proxy != "" && cdpEndpoint == "" {
+		args = append(args, "--proxy-server", proxy)
+	}
+	if storageState != "" && cdpEndpoint == "" && !isChromeDevTools {
+		args = append(args, "--storage-state", storageState)
 	}
 
-	proxy := m.ProxyAddr()         // credential-free display proxy URL
-	authProxy := m.AuthenticatedProxyAddr() // authenticated proxy URL for runtime env
-	cert := m.ProxyCACert()        // "" when capture off
-	storageState := m.resolveActiveBrowserStorageState()
-
-	args := stripStorageStateArgs(stripProxyArgs(decodeStrSlice(srv.Args)))
-	env := decodeStrMap(srv.Env)
-	delete(env, "NODE_EXTRA_CA_CERTS")
-	delete(env, "HTTP_PROXY")
-	delete(env, "HTTPS_PROXY")
-	delete(env, "http_proxy")
-	delete(env, "https_proxy")
+	env := decodeStrMap(mCfg.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
 	if proxy != "" {
-		args = append(args, "--proxy-server", proxy)
 		if authProxy != "" {
 			env["HTTP_PROXY"] = authProxy
 			env["HTTPS_PROXY"] = authProxy
@@ -1154,19 +1180,24 @@ func (m *Manager) syncBrowserMCPProxy() {
 			env["NODE_EXTRA_CA_CERTS"] = cert
 		}
 	}
-	if storageState != "" {
-		args = append(args, "--storage-state", storageState)
-	}
-	srv.Args = encodeJSON(args)
-	srv.Env = encodeJSON(env)
-	if _, err := m.pg.SaveMCP(srv); err != nil {
-		log.Printf("[mcp] browser 代理同步失败: %v", err)
+	cloned.Args = encodeJSON(args)
+	cloned.Env = encodeJSON(env)
+	return &cloned
+}
+
+// syncBrowserMCPProxy logs active runtime browser proxy/CA/storageState configuration
+// without mutating PostgreSQL mcp_servers rows (overlays are applied per task in memory).
+func (m *Manager) syncBrowserMCPProxy() {
+	if m == nil || m.pg == nil {
 		return
 	}
+	proxy := m.ProxyAddr()
+	cert := m.ProxyCACert()
+	storageState := m.resolveActiveBrowserStorageState()
 	if proxy != "" {
-		log.Printf("[mcp] browser MCP 已挂捕获代理 %s (CA %s, state %s)", proxy, cert, storageState)
+		log.Printf("[mcp] browser MCP 运行时捕获代理就绪: %s (CA %s, state %s)", proxy, cert, storageState)
 	} else {
-		log.Printf("[mcp] browser MCP 已移除捕获代理配置 (state %s)", storageState)
+		log.Printf("[mcp] browser MCP 运行时直连就绪 (state %s)", storageState)
 	}
 }
 
@@ -1198,6 +1229,26 @@ func stripProxyArgs(args []string) []string {
 			continue
 		}
 		if strings.HasPrefix(a, "--proxy-server=") || strings.HasPrefix(a, "--proxy-bypass=") {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+// stripCDPConflictingArgs removes flags that conflict with connecting to an existing CDP endpoint.
+func stripCDPConflictingArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--headless" {
+			continue
+		}
+		if a == "--cdp-endpoint" || a == "--browserUrl" {
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--cdp-endpoint=") || strings.HasPrefix(a, "--browserUrl=") {
 			continue
 		}
 		out = append(out, a)
@@ -1520,6 +1571,7 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithDefaultScope(ic), notify: make(chan struct{}, 1),
 	}
+	t.Guard.SetTaskID(pt.ID)
 	t.Guard.SetHoneypotPolicy(honeyguard.PolicyFromEnv())
 	t.Guard.SetOnBlock(func(attr guard.GuardBlockAttribution) {
 		cls := agent.FailureClass(attr.FailureHint)
@@ -1539,6 +1591,24 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 			Technique:   attr.Command,
 			Directive:   attr.Reason,
 			ErrorSample: string(attr.Class),
+		})
+	})
+	t.Guard.SetOnPostTool(func(toolName, class, sample string) {
+		tb := agent.GetTaskBlackboard(pt.ID)
+		fc := agent.ClassifyFailure(0, nil, sample)
+		if fc.Class == agent.FailNone {
+			if class == "blocked" {
+				fc.Class = agent.FailWAFBlock
+			} else {
+				fc.Class = agent.FailToolUnavailable
+			}
+		}
+		tb.RecordFailure(fc)
+		tb.RecordAttemptOutcome(agent.AttemptOutcome{
+			ToolName:    toolName,
+			Class:       fc.Class,
+			Success:     false,
+			ErrorSample: sample,
 		})
 	})
 	t.autopilot.Store(pt.Autopilot)

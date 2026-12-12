@@ -134,10 +134,21 @@ func summarizeBrowserToolArgs(in json.RawMessage) string {
 	return ""
 }
 
-// WrapTaskBrowserTool wraps tools belonging to the shared "browser" MCP server so
+// IsBrowserMCPName reports whether mcpName identifies a Browser or DevTools MCP server
+// that should share task CDP state and respect Take control human gating.
+func IsBrowserMCPName(mcpName string) bool {
+	low := strings.ToLower(strings.TrimSpace(mcpName))
+	if low == "" {
+		return false
+	}
+	return low == "browser" || low == "playwright" || low == "chrome-devtools" ||
+		strings.Contains(low, "playwright") || strings.Contains(low, "chrome-devtools")
+}
+
+// WrapTaskBrowserTool wraps tools belonging to shared Browser/DevTools MCP servers so
 // they respect human Take control mode for taskID cleanly without affecting non-browser tools.
 func WrapTaskBrowserTool(taskID int64, mcpName string, t actool.CoreTool) actool.CoreTool {
-	if taskID <= 0 || t == nil || !strings.EqualFold(strings.TrimSpace(mcpName), "browser") {
+	if taskID <= 0 || t == nil || !IsBrowserMCPName(mcpName) {
 		return t
 	}
 	return &browserGatedTool{CoreTool: t, taskID: taskID}

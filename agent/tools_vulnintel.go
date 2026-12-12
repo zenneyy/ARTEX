@@ -10,7 +10,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -24,6 +26,7 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/Autumn-27/artex/resource"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/selfupdate"
 	"github.com/Autumn-27/artex/vulnintel"
 )
@@ -183,6 +186,9 @@ func (t *ToolSet) getVuln() actool.CoreTool {
 				return actool.Errorf("查询漏洞失败: " + err.Error()), nil
 			}
 			if d == nil {
+				if live := lookupLiveNVDCVE(context.Background(), a.CVEID); live != nil {
+					return jsonResult(live)
+				}
 				return actool.Errorf(a.CVEID + " 不在情报库中（库只收录公开同步的数据源）"), nil
 			}
 			if skills := relatedSkillsFor(d.Cwes); len(skills) > 0 {
@@ -293,12 +299,122 @@ func (t *ToolSet) getPoc() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("查询 PoC 失败: " + err.Error()), nil
 			}
+			if len(hits) == 0 {
+				if livePocs := lookupLiveGitHubPoCs(context.Background(), a.CVEID); len(livePocs) > 0 {
+					return jsonResult(map[string]any{
+						"count":  len(livePocs),
+						"source": "github_live_fallback",
+						"pocs":   livePocs,
+					})
+				}
+			}
 			return jsonResult(map[string]any{
 				"count": len(hits),
 				"pocs":  hits,
 			})
 		},
 	)
+}
+
+var cveStrictFormatRE = regexp.MustCompile(`^CVE-\d{4}-\d{4,}$`)
+
+// lookupLiveNVDCVE performs a bounded read-only NVD API v2 lookup when local vulnintelStore
+// has no record for a newly disclosed CVE (leaves vulnintel/ sync workflows completely untouched).
+func lookupLiveNVDCVE(ctx context.Context, cveID string) map[string]any {
+	id := strings.ToUpper(strings.TrimSpace(cveID))
+	if !cveStrictFormatRE.MatchString(id) {
+		return nil
+	}
+	u := "https://services.nvd.nist.gov/rest/json/cves/2.0?cveId=" + url.QueryEscape(id)
+	if err := sandbox.ValidateExternalURL(ctx, u, false, true); err != nil {
+		return nil
+	}
+	c, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(c, http.MethodGet, u, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "ARTEX-Security-Agent/2.0")
+	hc := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{DialContext: sandbox.SSRFProtectedDialContext(true)}}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 131072))
+	var doc map[string]any
+	if json.Unmarshal(b, &doc) != nil {
+		return nil
+	}
+	vulns, _ := doc["vulnerabilities"].([]any)
+	if len(vulns) == 0 {
+		return nil
+	}
+	first, _ := vulns[0].(map[string]any)
+	cveObj, _ := first["cve"].(map[string]any)
+	if cveObj == nil {
+		return nil
+	}
+	return map[string]any{
+		"cve_id": id,
+		"source": "nvd_v2_live_fallback",
+		"cve":    cveObj,
+	}
+}
+
+// lookupLiveGitHubPoCs queries public GitHub repository search for a CVE when local GetPoCs returns empty.
+func lookupLiveGitHubPoCs(ctx context.Context, cveID string) []map[string]any {
+	id := strings.ToUpper(strings.TrimSpace(cveID))
+	if !cveStrictFormatRE.MatchString(id) {
+		return nil
+	}
+	u := "https://api.github.com/search/repositories?q=" + url.QueryEscape(id) + "&sort=stars&order=desc&per_page=8"
+	if err := sandbox.ValidateExternalURL(ctx, u, false, true); err != nil {
+		return nil
+	}
+	c, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(c, http.MethodGet, u, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "ARTEX-Security-Agent/2.0")
+	hc := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{DialContext: sandbox.SSRFProtectedDialContext(true)}}
+	resp, err := hc.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		return nil
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 131072))
+	var doc struct {
+		Items []struct {
+			FullName    string `json:"full_name"`
+			HTMLURL     string `json:"html_url"`
+			Description string `json:"description"`
+			Stars       int    `json:"stargazers_count"`
+		} `json:"items"`
+	}
+	if json.Unmarshal(b, &doc) != nil || len(doc.Items) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(doc.Items))
+	for _, it := range doc.Items {
+		out = append(out, map[string]any{
+			"name":        it.FullName,
+			"url":         it.HTMLURL,
+			"description": it.Description,
+			"stars":       it.Stars,
+		})
+	}
+	return out
 }
 
 // nucleiSeverityRE 限定 severity 参数形态，避免把任意文本拼进命令行。

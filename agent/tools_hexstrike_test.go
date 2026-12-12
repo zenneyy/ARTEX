@@ -132,3 +132,71 @@ func TestHexStrike_SafetyAndUnavailableFallback(t *testing.T) {
 		t.Errorf("expected native_alternatives on unavailable response, got: %+v", parsed)
 	}
 }
+
+func TestHexStrike_Phase4DomainToolsBridgeAndAdaptiveParams(t *testing.T) {
+	dir := t.TempDir()
+	pp := guard.DefaultTaskPathPolicy(dir, dir, "", "", "")
+	ctx := guard.WithPathPolicy(context.Background(), pp)
+
+	ts := NewToolSet(nil, "hexstrike-phase4-test")
+	ts.taskID = 9902
+	ts.runDir = dir
+	if _, serr := SetTaskBountyPolicy(ts.taskID, guard.BountyScopePolicy{
+		ProgramName:     "hexstrike-p4-lab",
+		InScopeDomains:  []string{"example.com", "127.0.0.1"},
+		AllowPrivateLab: true,
+	}); serr != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", serr)
+	}
+
+	// 1. Pipeline transform (anew, qsreplace, uro) pure-Go determinism
+	runPipe := findNamedTool(t, ts, "hexstrike_pipeline_transform")
+	outAnew, err := runPipe(ctx, json.RawMessage(`{"mode":"anew","lines":["https://example.com/a","https://example.com/a","https://example.com/b"]}`))
+	if err != nil || !strings.Contains(outAnew, `"output_count": 2`) && !strings.Contains(outAnew, `"output_count":2`) {
+		t.Fatalf("unexpected anew output: err=%v out=%s", err, outAnew)
+	}
+	outQS, err := runPipe(ctx, json.RawMessage(`{"mode":"qsreplace","lines":["https://example.com/item?id=1&name=a"],"payload":"FUZZ"}`))
+	if err != nil || !strings.Contains(outQS, "id=FUZZ") || !strings.Contains(outQS, "name=FUZZ") {
+		t.Fatalf("unexpected qsreplace output: err=%v out=%s", err, outQS)
+	}
+
+	// 2. Scoped loopback bridge blocks stubs, raw routes, non-loopback URLs, out-of-scope targets, and forwards allowed routes
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"endpoints":["https://example.com/api/v2/users"]}`))
+	}))
+	defer mockSrv.Close()
+
+	runBridge := findNamedTool(t, ts, "hexstrike_remote_bridge")
+	for _, badEP := range []string{"/api/command", "/api/files/read", "/api/python/exec", "/api/tools/burpsuite", "/api/intelligence/zero_day_research", "/api/vuln-intel/threat-feeds"} {
+		outBad, _ := runBridge(ctx, json.RawMessage(`{"endpoint":"`+badEP+`","server_url":"`+mockSrv.URL+`"}`))
+		if !strings.Contains(outBad, "HEXStrike") && !strings.Contains(outBad, "安全拦截") {
+			t.Fatalf("expected bridge to block %s, got: %s", badEP, outBad)
+		}
+	}
+	outEvilHost, _ := runBridge(ctx, json.RawMessage(`{"endpoint":"/api/tools/katana","server_url":"http://10.0.0.5:8888"}`))
+	if !strings.Contains(outEvilHost, "127.0.0.1") {
+		t.Fatalf("expected non-loopback bridge host block, got: %s", outEvilHost)
+	}
+	outOK, err := runBridge(ctx, json.RawMessage(`{"endpoint":"/api/tools/katana","server_url":"`+mockSrv.URL+`","payload":{"url":"https://example.com/app"}}`))
+	if err != nil || !strings.Contains(outOK, `"http_status": 200`) && !strings.Contains(outOK, `"http_status":200`) {
+		t.Fatalf("expected allowed bridge call to succeed, got err=%v out=%s", err, outOK)
+	}
+
+	// 3. MSF/C2 blocks when dryRun=true
+	ts.dryRun = true
+	runMSF := findNamedTool(t, ts, "hexstrike_c2_msf")
+	outMSF, _ := runMSF(ctx, json.RawMessage(`{"tool":"msfvenom","payload":"linux/x64/exec"}`))
+	if !strings.Contains(outMSF, "授权拦截") {
+		t.Fatalf("expected dry-run block on hexstrike_c2_msf, got: %s", outMSF)
+	}
+	ts.dryRun = false
+
+	// 4. Verify adaptive CLI planner tunes parameters on WAF hits
+	tb := GetTaskBlackboard(ts.taskID)
+	tb.RecordAttemptOutcome(AttemptOutcome{Host: "example.com", WAFVendor: "cloudflare", Class: FailWAFBlock, Success: false})
+	plan := RecommendAdaptiveCLIParams("example.com", "https://example.com/login", tb)
+	if !plan.WAFEvasive || plan.RateLimit > 10 || !strings.Contains(plan.ExtraTamper, "charencode") {
+		t.Fatalf("expected Cloudflare-tuned adaptive CLI plan, got: %+v", plan)
+	}
+}

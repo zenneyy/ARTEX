@@ -14,24 +14,37 @@ import (
 	"time"
 )
 
-const defaultMCPFailureCooldown = 10 * time.Minute
+const defaultMCPFailureCooldown = 15 * time.Second
+const maxMCPFailureCooldown = 5 * time.Minute
+
+type mcpFailEntry struct {
+	until time.Time
+	fails int
+}
 
 var (
 	mcpFailMu   sync.Mutex
-	mcpFailures = map[string]time.Time{}
+	mcpFailures = map[string]mcpFailEntry{}
 )
 
-// markMCPFailed records a connection failure; the MCP is skipped until the
-// cooldown expires.
+// markMCPFailed records a connection failure using bounded exponential backoff
+// (15s -> 30s -> 1m -> 2m -> 5m) unless an explicit cooldown duration is provided.
 func markMCPFailed(name string, cooldown time.Duration) {
 	if name == "" {
 		return
 	}
-	if cooldown <= 0 {
-		cooldown = defaultMCPFailureCooldown
-	}
 	mcpFailMu.Lock()
-	mcpFailures[name] = time.Now().Add(cooldown)
+	entry := mcpFailures[name]
+	entry.fails++
+	d := cooldown
+	if d <= 0 {
+		d = defaultMCPFailureCooldown << min(entry.fails-1, 5)
+		if d > maxMCPFailureCooldown {
+			d = maxMCPFailureCooldown
+		}
+	}
+	entry.until = time.Now().Add(d)
+	mcpFailures[name] = entry
 	mcpFailMu.Unlock()
 }
 
@@ -40,14 +53,16 @@ func markMCPFailed(name string, cooldown time.Duration) {
 func mcpFailedUntil(name string) (time.Time, bool) {
 	mcpFailMu.Lock()
 	defer mcpFailMu.Unlock()
-	until, ok := mcpFailures[name]
-	if !ok || time.Now().After(until) {
-		if ok {
-			delete(mcpFailures, name)
-		}
+	entry, ok := mcpFailures[name]
+	if !ok {
 		return time.Time{}, false
 	}
-	return until, true
+	if time.Now().After(entry.until) {
+		// Retain fail count weakly across expiry unless cleared on success so
+		// backoff escalates smoothly while allowing half-open retries now.
+		return time.Time{}, false
+	}
+	return entry.until, true
 }
 
 // clearMCPFailure forgets a recorded failure so the next run reconnects at once.
