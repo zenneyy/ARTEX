@@ -70,6 +70,10 @@ type CRSCheckpoint struct {
 	PendingBinarySeeds   []CRSSeedPayload        `json:"pending_binary_seeds,omitempty"`
 	PendingBinaryTargets []CRSBinaryTarget       `json:"pending_binary_targets,omitempty"`
 	PendingHTTPSeeds     []CRSSeedPayload        `json:"pending_http_seeds,omitempty"`
+	BurpHistoryOffset    int                     `json:"burp_history_offset,omitempty"`
+	BurpScanIDs          []string                `json:"burp_scan_ids,omitempty"`
+	BurpCollabIDs        []string                `json:"burp_collab_ids,omitempty"`
+	BurpSeenIssues       []string                `json:"burp_seen_issues,omitempty"`
 }
 
 // SetWorkRoot records the task workspace root (<workDir>/tasks/<taskID>) for checkpoint storage.
@@ -213,6 +217,21 @@ func (r *CRSRuntime) snapshotCheckpoint() CRSCheckpoint {
 			cp.AuthProfileRefs = append(cp.AuthProfileRefs, ref)
 		}
 	}
+	r.burpMu.Lock()
+	cp.BurpHistoryOffset = r.burpHistoryOffset
+	if len(r.burpScanIDs) > 0 {
+		cp.BurpScanIDs = append([]string(nil), r.burpScanIDs...)
+	}
+	if len(r.burpCollabIDs) > 0 {
+		cp.BurpCollabIDs = append([]string(nil), r.burpCollabIDs...)
+	}
+	for k := range r.burpSeenIssues {
+		if len(cp.BurpSeenIssues) >= 500 {
+			break
+		}
+		cp.BurpSeenIssues = append(cp.BurpSeenIssues, k)
+	}
+	r.burpMu.Unlock()
 	return cp
 }
 
@@ -268,6 +287,44 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 	}
 	for _, hs := range cp.PendingHTTPSeeds {
 		r.QueueHTTPSeed(hs)
+	}
+	if cp.BurpHistoryOffset > 0 || len(cp.BurpScanIDs) > 0 || len(cp.BurpCollabIDs) > 0 || len(cp.BurpSeenIssues) > 0 {
+		r.burpMu.Lock()
+		if cp.BurpHistoryOffset > r.burpHistoryOffset {
+			r.burpHistoryOffset = cp.BurpHistoryOffset
+		}
+		seenScan := map[string]bool{}
+		for _, id := range r.burpScanIDs {
+			seenScan[id] = true
+		}
+		for _, id := range cp.BurpScanIDs {
+			if id != "" && !seenScan[id] {
+				r.burpScanIDs = append(r.burpScanIDs, id)
+				seenScan[id] = true
+			}
+		}
+		seenCollab := map[string]bool{}
+		for _, id := range r.burpCollabIDs {
+			seenCollab[id] = true
+		}
+		for _, id := range cp.BurpCollabIDs {
+			if id != "" && !seenCollab[id] {
+				r.burpCollabIDs = append(r.burpCollabIDs, id)
+				seenCollab[id] = true
+			}
+		}
+		if r.burpSeenIssues == nil {
+			r.burpSeenIssues = make(map[string]bool)
+		}
+		for _, k := range cp.BurpSeenIssues {
+			if k != "" {
+				r.burpSeenIssues[k] = true
+			}
+		}
+		r.burpMu.Unlock()
+		if len(cp.BurpScanIDs) > 0 || len(cp.BurpCollabIDs) > 0 || ResolveBurpConfig().Enabled {
+			r.EnsureBurpPoller()
+		}
 	}
 	now := time.Now().Unix()
 

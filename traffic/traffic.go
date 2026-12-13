@@ -204,8 +204,11 @@ type Traffic struct {
 	controlPorts []int
 
 	// Adaptive proxy block callback notified when MITM observes WAF/429 blocks through a pool node.
-	onProxyBlockMu sync.RWMutex
-	onProxyBlock   func(host string, status int, wafVendor string)
+	onProxyBlockMu       sync.RWMutex
+	onProxyBlock         func(host string, status int, wafVendor string)
+	onProxyBlockTask     func(taskID int64, host string, status int, wafVendor string)
+	flowTaskByRemoteAddr sync.Map // client remoteAddr -> int64 taskID
+	flowTaskCount        atomic.Int64
 
 	// Optional upstream CA bundle (e.g., host Burp Suite Pro CA PEM) and non-blocking record observer.
 	upstreamCAPool atomic.Pointer[x509.CertPool]
@@ -472,11 +475,24 @@ func (t *Traffic) authenticateAndFilterProxyRequest(res http.ResponseWriter, req
 		return false, errors.New("malformed proxy authentication header")
 	}
 	user, pass, ok := strings.Cut(string(decoded), ":")
+	baseUser, taskTag, hasTask := strings.Cut(user, "+t")
 	if !ok ||
-		subtle.ConstantTimeCompare([]byte(user), []byte(wantUser)) != 1 ||
+		subtle.ConstantTimeCompare([]byte(baseUser), []byte(wantUser)) != 1 ||
 		subtle.ConstantTimeCompare([]byte(pass), []byte(wantPass)) != 1 {
 		res.Header().Set("Proxy-Authenticate", `Basic realm="ARTEX"`)
 		return false, errors.New("invalid proxy credentials")
+	}
+	if hasTask && req.RemoteAddr != "" {
+		if tid, perr := strconv.ParseInt(strings.TrimSpace(taskTag), 10, 64); perr == nil && tid > 0 {
+			if t.flowTaskCount.Add(1) > 4096 {
+				t.flowTaskByRemoteAddr.Range(func(k, _ any) bool {
+					t.flowTaskByRemoteAddr.Delete(k)
+					return false
+				})
+				t.flowTaskCount.Add(-1)
+			}
+			t.flowTaskByRemoteAddr.Store(req.RemoteAddr, tid)
+		}
 	}
 
 	// Never forward proxy credentials upstream to target servers.
@@ -779,6 +795,17 @@ func (t *Traffic) SetOnProxyBlock(fn func(host string, status int, wafVendor str
 	t.onProxyBlockMu.Unlock()
 }
 
+// SetOnProxyBlockTask registers a per-flow task-aware proxy block callback so concurrent
+// tasks share one proxy without cross-contaminating task blackboards.
+func (t *Traffic) SetOnProxyBlockTask(fn func(taskID int64, host string, status int, wafVendor string)) {
+	if t == nil {
+		return
+	}
+	t.onProxyBlockMu.Lock()
+	t.onProxyBlockTask = fn
+	t.onProxyBlockMu.Unlock()
+}
+
 func classifyProxyResponseHealth(resp *mproxy.Response) (bad bool, triggerRotate bool, wafVendor string) {
 	if resp == nil {
 		return false, false, ""
@@ -886,10 +913,20 @@ func (s *sink) Response(f *mproxy.Flow) {
 		}
 	}
 	if rotate && host != "" {
+		var flowTaskID int64
+		if f.ConnContext != nil && f.ConnContext.ClientConn != nil && f.ConnContext.ClientConn.Conn != nil {
+			raddr := f.ConnContext.ClientConn.Conn.RemoteAddr().String()
+			if rawTID, ok := s.t.flowTaskByRemoteAddr.Load(raddr); ok {
+				flowTaskID, _ = rawTID.(int64)
+			}
+		}
 		s.t.onProxyBlockMu.RLock()
 		cb := s.t.onProxyBlock
+		cbTask := s.t.onProxyBlockTask
 		s.t.onProxyBlockMu.RUnlock()
-		if cb != nil {
+		if cbTask != nil {
+			go cbTask(flowTaskID, host, f.Response.StatusCode, wafVendor)
+		} else if cb != nil {
 			go cb(host, f.Response.StatusCode, wafVendor)
 		}
 	}

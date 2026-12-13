@@ -28,7 +28,14 @@ var chromeCandidates = []string{
 	"/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome-stable",
 }
 
-const artexDOMHookJS = `
+func artexDOMHookWithCanary(canary string) string {
+	canaryJSON, _ := json.Marshal(canary)
+	return `
+const __ARTEX_CANARY = ` + string(canaryJSON) + `;
+const __hasCanary = (v) => {
+    const s = String(v || '');
+    return __ARTEX_CANARY ? s.includes(__ARTEX_CANARY) : /<script|\bon(?:load|error|focus|toggle|mouse\w+|animationstart)\s*=|javascript:/i.test(s);
+};
 window.__artex_xss_sink = false;
 window.__artex_sink_detail = '';
 const _mark = (d) => { window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); };
@@ -37,20 +44,20 @@ for (const fn of ['alert','confirm','prompt']) {
     window[fn] = function(...a){ _mark('dialog:'+fn); return orig ? orig.apply(this, a) : undefined; };
 }
 const _origEval = window.eval;
-window.eval = function(s){ _mark('eval'); return _origEval.call(this, s); };
+window.eval = function(s){ if (__hasCanary(s)) { _mark('eval'); } return _origEval.call(this, s); };
 const _origFunction = window.Function;
-window.Function = function(...a){ _mark('Function'); return _origFunction.apply(this, a); };
+window.Function = function(...a){ if (__hasCanary(a.join(' '))) { _mark('Function'); } return _origFunction.apply(this, a); };
 for (const tfn of ['setTimeout', 'setInterval']) {
     const origT = window[tfn];
     window[tfn] = function(fn, ...rest){
-        if (typeof fn === 'string') { _mark(tfn + ':string'); }
+        if (typeof fn === 'string' && __hasCanary(fn)) { _mark(tfn + ':string'); }
         return origT.call(this, fn, ...rest);
     };
 }
 const _origDocWrite = Document.prototype.write;
 Document.prototype.write = function(...a){
     const txt = a.join('');
-    if (/<script|\bon[a-z]+\s*=|javascript:/i.test(txt)) { _mark('document.write'); }
+    if (/<script|\bon[a-z]+\s*=|javascript:/i.test(txt) && __hasCanary(txt)) { _mark('document.write'); }
     return _origDocWrite.apply(this, a);
 };
 for (const prop of ['innerHTML', 'outerHTML']) {
@@ -61,7 +68,7 @@ for (const prop of ['innerHTML', 'outerHTML']) {
             get: desc.get,
             set(v) {
                 const s = String(v || '');
-                if (/<script|\bon[a-z]+\s*=|javascript:/i.test(s)) { _mark(prop); }
+                if (/<script|\bon[a-z]+\s*=|javascript:/i.test(s) && __hasCanary(s)) { _mark(prop); }
                 return desc.set.call(this, v);
             }
         });
@@ -71,7 +78,7 @@ const _origInsertAdj = Element.prototype.insertAdjacentHTML;
 if (_origInsertAdj) {
     Element.prototype.insertAdjacentHTML = function(pos, htmlStr) {
         const s = String(htmlStr || '');
-        if (/<script|\bon[a-z]+\s*=|javascript:/i.test(s)) { _mark('insertAdjacentHTML'); }
+        if (/<script|\bon[a-z]+\s*=|javascript:/i.test(s) && __hasCanary(s)) { _mark('insertAdjacentHTML'); }
         return _origInsertAdj.call(this, pos, htmlStr);
     };
 }
@@ -82,7 +89,10 @@ const _observeRoot = (root) => {
             for (const m of muts) {
                 for (const n of m.addedNodes || []) {
                     if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror') || n.hasAttribute?.('onfocus'))) {
-                        _mark('dom_sink:' + n.tagName);
+                        const oh = String(n.outerHTML || n.textContent || '');
+                        if (__ARTEX_CANARY ? oh.includes(__ARTEX_CANARY) : (n.tagName !== 'SCRIPT' && !n.src)) {
+                            _mark('dom_sink:' + n.tagName);
+                        }
                     }
                 }
             }
@@ -101,6 +111,7 @@ window.addEventListener('DOMContentLoaded', () => {
     _observeRoot(document.documentElement || document);
 });
 `
+}
 
 func findChromePath() (string, bool) {
 	for _, c := range chromeCandidates {
@@ -155,6 +166,7 @@ probe_method = os.environ.get("PROBE_METHOD", "GET").strip().upper() or "GET"
 probe_param_in = os.environ.get("PARAM_IN", "").strip().lower()
 probe_param_name = os.environ.get("PARAM_NAME", "").strip()
 probe_payload = os.environ.get("INJECT_PAYLOAD", "")
+probe_canary = os.environ.get("PROBE_CANARY", "")
 base_body_raw = os.environ.get("BASE_BODY", "")
 headers_raw = os.environ.get("PROBE_HEADERS_JSON", "{}").strip()
 allow_internal = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS", "").strip() == "1" or os.environ.get("ARTEX_ALLOW_PRIVATE_LAB", "").strip() == "1"
@@ -243,53 +255,61 @@ try:
                 return
             route.continue_()
         ctx.route("**/*", _intercept_route)
-        pg.add_init_script("""
+        pg.add_init_script(f"""
+            const __ARTEX_CANARY = {json.dumps(probe_canary)};
+            const __hasCanary = (v) => {{
+                const s = String(v || '');
+                return __ARTEX_CANARY ? s.includes(__ARTEX_CANARY) : /<script|\\bon(?:load|error|focus|toggle|mouse\\w+|animationstart)\\s*=|javascript:/i.test(s);
+            }};
             window.__artex_xss_sink = false;
             window.__artex_sink_detail = '';
-            const _mark = (d) => { window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); };
-            for (const fn of ['alert','confirm','prompt']) {
+            const _mark = (d) => {{ window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); }};
+            for (const fn of ['alert','confirm','prompt']) {{
                 const orig = window[fn];
-                window[fn] = function(...a){ _mark('dialog:'+fn); return orig ? orig.apply(this, a) : undefined; };
-            }
+                window[fn] = function(...a){{ _mark('dialog:'+fn); return orig ? orig.apply(this, a) : undefined; }};
+            }}
             const _origEval = window.eval;
-            window.eval = function(s){ _mark('eval'); return _origEval.call(this, s); };
+            window.eval = function(s){{ if (__hasCanary(s)) {{ _mark('eval'); }} return _origEval.call(this, s); }};
             const _origFunction = window.Function;
-            window.Function = function(...a){ _mark('Function'); return _origFunction.apply(this, a); };
-            for (const tfn of ['setTimeout', 'setInterval']) {
+            window.Function = function(...a){{ if (__hasCanary(a.join(' '))) {{ _mark('Function'); }} return _origFunction.apply(this, a); }};
+            for (const tfn of ['setTimeout', 'setInterval']) {{
                 const origT = window[tfn];
-                window[tfn] = function(fn, ...rest){
-                    if (typeof fn === 'string') { _mark(tfn + ':string'); }
+                window[tfn] = function(fn, ...rest){{
+                    if (typeof fn === 'string' && __hasCanary(fn)) {{ _mark(tfn + ':string'); }}
                     return origT.call(this, fn, ...rest);
-                };
-            }
-            for (const prop of ['innerHTML', 'outerHTML']) {
+                }};
+            }}
+            for (const prop of ['innerHTML', 'outerHTML']) {{
                 const desc = Object.getOwnPropertyDescriptor(Element.prototype, prop);
-                if (desc && desc.set) {
-                    Object.defineProperty(Element.prototype, prop, {
+                if (desc && desc.set) {{
+                    Object.defineProperty(Element.prototype, prop, {{
                         configurable: true, get: desc.get,
-                        set(v) { if (/<script|\\bon[a-z]+\\s*=|javascript:/i.test(String(v || ''))) { _mark(prop); } return desc.set.call(this, v); }
-                    });
-                }
-            }
-            const _observeRoot = (root) => {
+                        set(v) {{ const s = String(v || ''); if (/<script|\\bon[a-z]+\\s*=|javascript:/i.test(s) && __hasCanary(s)) {{ _mark(prop); }} return desc.set.call(this, v); }}
+                    }});
+                }}
+            }}
+            const _observeRoot = (root) => {{
                 if (!root) return;
-                try {
-                    new MutationObserver((muts) => {
-                        for (const m of muts) {
-                            for (const n of m.addedNodes || []) {
-                                if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror') || n.hasAttribute?.('onfocus'))) {
-                                    _mark('dom_sink:' + n.tagName);
-                                }
-                            }
-                        }
-                    }).observe(root, {childList: true, subtree: true});
-                } catch (_) {}
-            };
+                try {{
+                    new MutationObserver((muts) => {{
+                        for (const m of muts) {{
+                            for (const n of m.addedNodes || []) {{
+                                if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror') || n.hasAttribute?.('onfocus'))) {{
+                                    const oh = String(n.outerHTML || n.textContent || '');
+                                    if (__ARTEX_CANARY ? oh.includes(__ARTEX_CANARY) : (n.tagName !== 'SCRIPT' && !n.src)) {{
+                                        _mark('dom_sink:' + n.tagName);
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }}).observe(root, {{childList: true, subtree: true}});
+                }} catch (_) {{}}
+            }};
             const _origAttachShadow = Element.prototype.attachShadow;
-            if (_origAttachShadow) {
-                Element.prototype.attachShadow = function(init) { const sr = _origAttachShadow.call(this, init); _observeRoot(sr); return sr; };
-            }
-            window.addEventListener('DOMContentLoaded', () => { _observeRoot(document.documentElement || document); });
+            if (_origAttachShadow) {{
+                Element.prototype.attachShadow = function(init) {{ const sr = _origAttachShadow.call(this, init); _observeRoot(sr); return sr; }};
+            }}
+            window.addEventListener('DOMContentLoaded', () => {{ _observeRoot(document.documentElement || document); }});
         """)
         def on_dialog(d):
             nonlocal executed
@@ -325,6 +345,7 @@ type BrowserExecRequest struct {
 	ParamIn  string
 	Param    string
 	Payload  string
+	Canary   string
 	BaseBody string
 	Headers  map[string]string
 }
@@ -372,8 +393,9 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 		}
 	}
 	extraHeaders := sanitizedExtraHeaders(req.Headers)
+	canary := strings.TrimSpace(req.Canary)
 	if sandbox.ActiveRunner().IsRemote() {
-		return probeBrowserRemote(ctx, probeURL, req.ProxyURL, method, paramIn, req.Param, req.Payload, req.BaseBody, extraHeaders)
+		return probeBrowserRemote(ctx, probeURL, req.ProxyURL, method, paramIn, req.Param, req.Payload, canary, req.BaseBody, extraHeaders)
 	}
 	chromePath, ok := findChromePath()
 	if !ok {
@@ -471,7 +493,7 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 			return err
 		}),
 		cdpStep(func(c context.Context) error {
-			_, err := chromedp.Call(c, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: artexDOMHookJS})
+			_, err := chromedp.Call(c, page.AddScriptToEvaluateOnNewDocument, page.AddScriptToEvaluateOnNewDocumentParams{Source: artexDOMHookWithCanary(canary)})
 			return err
 		}),
 	}
@@ -525,7 +547,7 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	}
 }
 
-func probeBrowserRemote(ctx context.Context, probeURL, proxyURL, method, paramIn, paramName, injectedPayload, baseBody string, extraHeaders map[string]string) BrowserExecResult {
+func probeBrowserRemote(ctx context.Context, probeURL, proxyURL, method, paramIn, paramName, injectedPayload, canary, baseBody string, extraHeaders map[string]string) BrowserExecResult {
 	rctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	hdrJSON := "{}"
@@ -544,6 +566,7 @@ func probeBrowserRemote(ctx context.Context, probeURL, proxyURL, method, paramIn
 			"PARAM_IN=" + paramIn,
 			"PARAM_NAME=" + paramName,
 			"INJECT_PAYLOAD=" + injectedPayload,
+			"PROBE_CANARY=" + canary,
 			"BASE_BODY=" + baseBody,
 			"PROBE_HEADERS_JSON=" + hdrJSON,
 		},

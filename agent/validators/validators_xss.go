@@ -130,11 +130,12 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 		if strings.Contains(body, marker) {
 			ct := strings.ToLower(hdr.Get("Content-Type"))
 			nosniff := strings.Contains(strings.ToLower(hdr.Get("X-Content-Type-Options")), "nosniff")
-			nonMarkupCT := strings.Contains(ct, "application/json") || strings.Contains(ct, "application/octet-stream") || strings.Contains(ct, "text/csv") || (strings.Contains(ct, "text/plain") && nosniff)
+			isXMLOnly := strings.Contains(ct, "application/xml") && !strings.Contains(ct, "xhtml")
+			nonMarkupCT := strings.Contains(ct, "application/json") || strings.Contains(ct, "application/octet-stream") || strings.Contains(ct, "text/csv") || (strings.Contains(ct, "text/plain") && nosniff) || isXMLOnly
 			isRaw := false
 			if !nonMarkupCT {
 				for _, sig := range rawTagSignatures {
-					if strings.Contains(body, sig) && !strings.Contains(body, strings.ReplaceAll(sig, "<", "&lt;")) {
+					if idx := strings.Index(body, sig); idx >= 0 && !strings.Contains(body, strings.ReplaceAll(sig, "<", "&lt;")) && !inInertHTMLContext(body, idx) {
 						isRaw = true
 						break
 					}
@@ -155,9 +156,11 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 						isRaw = true
 					}
 				}
-				// Also allow custom payload exact unescaped match when marker present
-				if !isRaw && strings.Contains(v, "<") && strings.Contains(body, v) {
-					isRaw = true
+				// Also allow custom payload exact unescaped match when marker present outside inert tags/comments
+				if !isRaw && strings.Contains(v, "<") {
+					if idx := strings.Index(body, v); idx >= 0 && !inInertHTMLContext(body, idx) {
+						isRaw = true
+					}
 				}
 			}
 			if isRaw {
@@ -217,6 +220,7 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 				ParamIn:  paramIn,
 				Param:    param,
 				Payload:  matchedPayload,
+				Canary:   marker,
 				BaseBody: spec.BaseBody,
 				Headers:  spec.Headers,
 			})
@@ -280,6 +284,7 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 								ProbeURL: strings.TrimSpace(xo.StoreVerifyURL),
 								ProxyURL: xo.ProxyURL,
 								Method:   http.MethodGet,
+								Canary:   marker,
 								Headers:  spec.Headers,
 							})
 							probes = append(probes, ProbeResult{Name: "stored_browser_exec", Injected: marker, Hit: bres.Executed, Detail: bres.Detail})
@@ -344,6 +349,28 @@ func reflectedInURISink(body, sig string) bool {
 	for _, attr := range []string{"href=", "src=", "action=", "formaction=", "data="} {
 		if strings.Contains(win, attr) {
 			return true
+		}
+	}
+	return false
+}
+
+func inInertHTMLContext(body string, idx int) bool {
+	if idx <= 0 || idx > len(body) {
+		return false
+	}
+	prefix := strings.ToLower(body[:idx])
+	if openC := strings.LastIndex(prefix, "<!--"); openC >= 0 {
+		closeC := strings.LastIndex(prefix, "-->")
+		if openC > closeC {
+			return true
+		}
+	}
+	for _, tag := range []string{"textarea", "title", "noscript"} {
+		if openT := strings.LastIndex(prefix, "<"+tag); openT >= 0 {
+			closeT := strings.LastIndex(prefix, "</"+tag)
+			if openT > closeT {
+				return true
+			}
 		}
 	}
 	return false

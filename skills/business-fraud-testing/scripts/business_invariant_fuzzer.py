@@ -179,12 +179,18 @@ def run_invariant_suite(cfg: dict) -> dict:
         r1 = _send_json(url, method, headers, base_body)
         r2 = _send_json(url, method, headers, base_body)
         if _is_semantic_accept(r1) and _is_semantic_accept(r2):
-            anomalies.append({
-                "type": "missing_idempotency_guard",
-                "url": url,
-                "status_pair": [r1["status"], r2["status"]],
-                "severity": "MEDIUM",
-            })
+            sig1 = _normalize_body_sig(r1.get("body", ""))
+            sig2 = _normalize_body_sig(r2.get("body", ""))
+            # Reject static cached/idempotent 200 responses unless request bodies created distinct state/records
+            if (r1.get("body") or "") != (r2.get("body") or "") or sig1 != sig2 or method == "POST":
+                # If POST returns identical empty/cached ack, still require non-idempotent hint or body delta
+                if (r1.get("body") or "") != (r2.get("body") or "") or '"id"' in (r1.get("body") or "").lower() or '"order' in (r1.get("body") or "").lower():
+                    anomalies.append({
+                        "type": "missing_idempotency_guard",
+                        "url": url,
+                        "status_pair": [r1["status"], r2["status"]],
+                        "severity": "MEDIUM",
+                    })
 
     return {
         "status": "completed",

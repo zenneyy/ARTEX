@@ -50,16 +50,17 @@ func TestRenderCommandTemplate_QuoteContextAndNullByteStripping(t *testing.T) {
 		t.Fatalf("unquoted POSIX mismatch:\n got: %s\nwant: %s", gotUnquoted, wantUnquoted)
 	}
 
-	// 4. Windows templates handle inside-double-quotes without doubling outer quotes.
+	// 4. Windows templates strip CR/LF and cmd.exe metacharacters (", %, !) to defeat breakout/env expansion.
 	gotWin := renderCommandTemplate(
-		`tool.exe --flag "{arg}" --raw {raw}`,
+		`tool.exe --flag "{arg}" --raw {raw} --inj {inj}`,
 		map[string]any{
 			"arg": `foo"bar`,
 			"raw": `baz"qux`,
+			"inj": "foo\"&whoami&%PATH%!TEMP!\r\nid",
 		},
 		true,
 	)
-	wantWin := `tool.exe --flag "foo\"bar" --raw "baz\"qux"`
+	wantWin := `tool.exe --flag "foobar" --raw "bazqux" --inj "foo&whoami&PATHTEMPid"`
 	if gotWin != wantWin {
 		t.Fatalf("Windows quoting mismatch:\n got: %s\nwant: %s", gotWin, wantWin)
 	}

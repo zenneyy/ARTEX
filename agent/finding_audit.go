@@ -63,22 +63,30 @@ func hasConcreteProofSignal(evidence, summary string, refs []db.TrafficRef) bool
 	if len(refs) > 0 {
 		return true
 	}
+	if hasMechanicalVerification(evidence) {
+		return true
+	}
 	comb := strings.ToLower(evidence + "\n" + summary)
 	proofSignals := []string{
-		"http/1.", "http/2", "status=", "status:", "200 ok", "302 found", "401 ", "403 ",
-		"curl ", "poc", "exploit", "payload", "repeater", "intruder",
-		"alg\":\"none", "alg': 'none", "alg:none", "jwt", "access-control-allow-origin",
-		"collaborator", "oast", "interactsh", "dnslog", "ssrf", "169.254.",
-		"<script", "alert(", "onerror=", "onload=", "select ", "union ", "root:x:", "uid=",
-		"addresssanitizer", "asan", "sigsegv", "sigabrt", "sigill", "sigbus", "segmentation fault",
+		"curl -", "sqlmap", "nuclei",
+		"alg\":\"none", "alg': 'none", "alg:none", "access-control-allow-credentials",
+		"collaborator", "interactsh", "dnslog", "169.254.169.254",
+		"<script", "alert(", "onerror=", "onload=", "union select", "root:x:0:0", "uid=0",
+		"addresssanitizer", "sigsegv", "sigabrt", "sigill", "sigbus", "segmentation fault",
 		"use-after-free", "buffer-overflow", "heap-buffer-overflow", "stack-buffer-overflow",
-		"double-free", "null-dereference", "out-of-bounds", "cwe-", "gdb", "lldb", "backtrace", "0x",
-		"exit 0", "exit code: 0", "verified", "confirmed", "reproduced", "diff:", "{", "response:",
+		"double-free", "null-dereference", "out-of-bounds", "backtrace",
+		"diff:", "baseline",
 	}
 	for _, sig := range proofSignals {
 		if strings.Contains(comb, sig) {
 			return true
 		}
+	}
+	// Allow concise HTTP JSON/sensitive-data PoCs (e.g. HTTP/1.1 200 OK {"email":...}) without allowing bare 200/403/{
+	hasHTTP := strings.Contains(comb, "http/1.") || strings.Contains(comb, "http/2") || strings.Contains(comb, "status=") || strings.Contains(comb, "200 ok")
+	if hasHTTP && (strings.Contains(comb, "\"email\"") || strings.Contains(comb, "\"token\"") || strings.Contains(comb, "\"secret\"") ||
+		strings.Contains(comb, "\"password\"") || strings.Contains(comb, "admin") || strings.Contains(comb, "victim")) {
+		return true
 	}
 	return false
 }
@@ -104,13 +112,12 @@ func isBannerOnlyHeuristic(evidence, summary string, refs []db.TrafficRef) bool 
 	if !flagged {
 		return false
 	}
-	// Only flag if no execution/HTTP proof outweighs the speculative caveat.
-	return !strings.Contains(comb, "reproduced") &&
-		!strings.Contains(comb, "exit 0") &&
+	// Only clear speculative flag on unambiguous execution proof (never bare http/1.).
+	return !hasMechanicalVerification(evidence) &&
+		!strings.Contains(comb, "reproduced") &&
 		!strings.Contains(comb, "addresssanitizer") &&
-		!strings.Contains(comb, "collaborator") &&
-		!strings.Contains(comb, "http/1.") &&
-		!strings.Contains(comb, "uid=")
+		!strings.Contains(comb, "collaborator interaction") &&
+		!strings.Contains(comb, "uid=0")
 }
 
 func normalizeAuditKey(s string) string {
@@ -146,6 +153,14 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 		return rep
 	}
 
+	if isBannerOnlyHeuristic(c.Evidence, c.Summary, c.TrafficRefs) {
+		rep.Verdict = "needs_verification"
+		rep.Score = 45
+		rep.Reasons = append(rep.Reasons, "证据疑似仅基于版本/指纹推测或未实际复现验证")
+		rep.RecommendedAction = "请调用 web_burp_verify_issue（对照 baseline vs proof）或 sandbox/poc_scaffold 取得真实复现证据；无法复现请通过 triage_finding 标为 false_positive"
+		return rep
+	}
+
 	if !hasConcreteProofSignal(c.Evidence, c.Summary, c.TrafficRefs) {
 		rep.Verdict = "reject_false_positive"
 		rep.Score = 25
@@ -175,14 +190,6 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 		rep.Score = 30
 		rep.Reasons = append(rep.Reasons, fmt.Sprintf("检测到同任务高度重复漏洞记录: finding_id=%v", rep.SimilarFindingIDs))
 		rep.RecommendedAction = "不要重复调用 report_finding；如需补充证据或更新状态，请调用 bind_finding_traffic 或 triage_finding"
-		return rep
-	}
-
-	if isBannerOnlyHeuristic(c.Evidence, c.Summary, c.TrafficRefs) {
-		rep.Verdict = "needs_verification"
-		rep.Score = 45
-		rep.Reasons = append(rep.Reasons, "证据疑似仅基于版本/指纹推测或未实际复现验证")
-		rep.RecommendedAction = "请调用 web_burp_verify_issue（对照 baseline vs proof）或 sandbox/poc_scaffold 取得真实复现证据；无法复现请通过 triage_finding 标为 false_positive"
 		return rep
 	}
 

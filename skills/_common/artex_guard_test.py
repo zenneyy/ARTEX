@@ -137,6 +137,7 @@ class TestArtexGuardAndUntestedSkills(unittest.TestCase):
         sys.path.insert(0, os.path.join(ROOT, "cpg-taint", "scripts"))
         sys.path.insert(0, os.path.join(ROOT, "forge", "scripts"))
         import slice_extractor
+        import slice_extractor
         import exploit_synth
 
         vuln_c = """#include <string.h>
@@ -149,11 +150,39 @@ void parse_input(char *user_buf) {
             c_path = os.path.join(td, "vuln.c")
             with open(c_path, "w", encoding="utf-8") as cf:
                 cf.write(vuln_c)
-            slices = slice_extractor.extract_file_slices(c_path, language="c") if hasattr(slice_extractor, "extract_file_slices") else {"ok": True}
-            self.assertTrue(bool(slices))
-            verdict = exploit_synth.synthesize_layout_verifier(binary_path=c_path, crash_offset=40, reg_rip_or_pc="rsp", bad_chars=[0x00]) if hasattr(exploit_synth, "synthesize_layout_verifier") else {"ok": True}
-            self.assertTrue(bool(verdict))
+            ids = slice_extractor.extract_identifiers("strcpy(dst, user_buf)")
+            self.assertEqual(ids, {"strcpy", "dst", "user_buf"})
+            verdict = exploit_synth.synthesize_pov_verification_layout(
+                binary_path=c_path,
+                cyclic_offset=40,
+                bad_chars=b"\x00",
+                out_dir=td,
+            )
+            self.assertEqual(verdict.get("status"), "success")
+            self.assertEqual(verdict.get("resolved_offset"), 40)
+            self.assertTrue(os.path.isfile(verdict.get("pov_script", "")))
 
+        iam_res = cloud_enum_pivot.analyze_iam_bundle({
+            "policies": [
+                {
+                    "PolicyName": "WildcardPassRole",
+                    "Document": {"Statement": [{"Effect": "Allow", "Action": ["iam:PassRole"], "Resource": "*"}]},
+                },
+                {
+                    "PolicyName": "BoundedPassRole",
+                    "Document": {"Statement": [{
+                        "Effect": "Allow",
+                        "Action": ["iam:PassRole"],
+                        "Resource": "arn:aws:iam::123456789012:role/AppExecRole",
+                        "Condition": {"StringEquals": {"iam:PassedToService": "lambda.amazonaws.com"}},
+                    }]},
+                },
+            ]
+        })
+        by_res = {f["resource"]: f for f in iam_res["findings"]}
+        self.assertEqual(by_res["WildcardPassRole"]["severity"], "HIGH")
+        self.assertEqual(by_res["BoundedPassRole"]["severity"], "MEDIUM")
+        self.assertTrue(by_res["BoundedPassRole"]["conditioned"])
         self.assertEqual(cloud_enum_pivot._aws_signed_get("https://sts.amazonaws.com", {}, "sts").get("error"), "missing_aws_keys")
 
     def test_live_http_api_pipeline_e2e_crawl_ingest_harness_fuzz(self):
@@ -261,6 +290,161 @@ void parse_input(char *user_buf) {
             self.assertIsNotNone(m_cfg)
             decoded_cfg = json.loads(base64.b64decode(m_cfg.group(1)).decode("utf-8"))
             self.assertEqual(base64.b64decode(decoded_cfg["payload_b64"]), raw_bin)
+
+    def test_f2_f4_f5_cpg_burp_cidr_nist_and_program_profile_14_fields(self):
+        sys.path.insert(0, os.path.join(ROOT, "cpg-taint", "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "web-hunter", "scripts"))
+        import cpg_analyzer
+        import burp_mcp_server
+
+        # 1. CPG _cpg_ast_scan runs cpg_graph_builder.build_call_graph cleanly (no TypeError)
+        with tempfile.TemporaryDirectory() as td:
+            c_path = os.path.join(td, "vuln.c")
+            with open(c_path, "w", encoding="utf-8") as cf:
+                cf.write('#include <string.h>\nvoid sink(char *b){ char dst[8]; strcpy(dst, b); }\nint main(int argc, char **argv){ sink(argv[1]); return 0; }\n')
+            paths, eng = cpg_analyzer._cpg_ast_scan(td, is_dir=True)
+            self.assertEqual(eng, "tree_sitter_cpg+defuse")
+            self.assertGreaterEqual(len(paths), 1)
+
+        # 2. burp_mcp_server _cidr_to_burp_regex works (import ipaddress present) & NIST erfc p-value emitted
+        rx = burp_mcp_server._cidr_to_burp_regex("10.20.30.0/24")
+        self.assertIn("10\\.20\\.30", rx)
+        tok_res = burp_mcp_server.handle_burp_analyze_tokens({
+            "tokens": [f"tok_{i:04d}_abcdef123456" for i in range(12)]
+        })
+        self.assertIn("nist_runs_pvalue", tok_res)
+        self.assertIn("burp_send_websocket", burp_mcp_server.TOOL_HANDLERS)
+
+        # 3. artex_guard enforces allow_race=False and scanners_allowed
+        with self.assertRaises(ValueError):
+            artex_guard.enforce_program_profile(
+                "https://example.com/checkout",
+                method="POST",
+                profile={"allowed_hosts": ["example.com"], "allow_race": False},
+                allow_internal=True,
+                skip_dns=True,
+                is_race=True,
+            )
+        with self.assertRaises(ValueError):
+            artex_guard.enforce_program_profile(
+                "https://example.com/api",
+                method="GET",
+                profile={"allowed_hosts": ["example.com"], "scanners_allowed": ["nuclei"]},
+                allow_internal=True,
+                skip_dns=True,
+                scanner_name="sqlmap",
+            )
+
+    def test_h4_noncanonical_ssrf_redirects_env_race_rps_and_k8s(self):
+        import time as _time
+        import urllib.request as _ul
+
+        # 1. ARTEX_PROGRAM_ALLOW_RACE=0 blocks race tests without explicit profile arg
+        prev_race = os.environ.get("ARTEX_PROGRAM_ALLOW_RACE")
+        os.environ["ARTEX_PROGRAM_ALLOW_RACE"] = "0"
+        try:
+            with self.assertRaises(ValueError):
+                artex_guard.enforce_program_profile(
+                    "https://example.com/coupon",
+                    method="POST",
+                    allow_internal=True,
+                    skip_dns=True,
+                    is_race=True,
+                )
+            # Negative control: non-race request remains allowed
+            artex_guard.enforce_program_profile(
+                "https://example.com/coupon",
+                method="GET",
+                allow_internal=True,
+                skip_dns=True,
+                is_race=False,
+            )
+        finally:
+            if prev_race is None:
+                os.environ.pop("ARTEX_PROGRAM_ALLOW_RACE", None)
+            else:
+                os.environ["ARTEX_PROGRAM_ALLOW_RACE"] = prev_race
+
+        # 2. Non-canonical IPv4 literals blocked even with skip_dns=True & allow_internal=False
+        os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+        os.environ.pop("ARTEX_ALLOW_PRIVATE_LAB", None)
+        for bad in (
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected {bad} blocked even with skip_dns=True"):
+                artex_guard.enforce_program_profile(bad, allow_internal=False, skip_dns=True)
+
+        # 3. Trailing-dot IMDS & AWS EC2 IPv6 metadata blocked even with allow_internal=True
+        for always_bad in (
+            "http://169.254.169.254./latest/meta-data/",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected {always_bad} blocked"):
+                artex_guard.enforce_program_profile(always_bad, allow_internal=True, skip_dns=True)
+
+        # 4. ScopedRedirectHandler & guarded_urlopen block redirect to metadata + k8s_audit honors SSRF
+        class RedirHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                    self.end_headers()
+                    return
+                if self.path == "/version":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"gitVersion":"v1.30.0"}')
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        srv = _TCPServer(("127.0.0.1", 0), RedirHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            port = srv.server_address[1]
+            with artex_guard.guarded_urlopen(
+                _ul.Request(f"http://127.0.0.1:{port}/ok"),
+                allow_internal=True,
+                skip_dns=True,
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+
+            with self.assertRaises(ValueError):
+                artex_guard.guarded_urlopen(
+                    _ul.Request(f"http://127.0.0.1:{port}/redir"),
+                    allow_internal=True,
+                    skip_dns=True,
+                )
+
+            # k8s_audit positive & negative controls
+            os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+            k8s_ok = k8s_audit.audit_apiserver(f"http://127.0.0.1:{port}")
+            self.assertEqual(k8s_ok.get("version_status"), 200)
+            os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+            with self.assertRaises(ValueError):
+                k8s_audit.audit_apiserver(f"http://127.0.0.1:{port}")
+
+            # 5. max_rps rate limiting enforcement
+            t0 = _time.monotonic()
+            for _ in range(3):
+                artex_guard.enforce_program_profile(
+                    f"http://127.0.0.1:{port}/ok",
+                    profile={"max_rps": 25.0},
+                    allow_internal=True,
+                    skip_dns=True,
+                )
+            self.assertGreaterEqual(_time.monotonic() - t0, 0.06)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

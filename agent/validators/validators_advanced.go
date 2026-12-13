@@ -136,12 +136,12 @@ func RunDeserialization(ctx context.Context, client *http.Client, targetURL, par
 	}{
 		{"php_unserialize_err", `O:8:"stdClass":1:{s:5:"artex";s:8:"` + token + `";}`, "", "", []string{"unserialize()", "__wakeup", "__destruct"}},
 		{"java_serial_magic", base64.StdEncoding.EncodeToString([]byte{0xac, 0xed, 0x00, 0x05, 0x73, 0x72, 0x00, 0x04, 't', 'e', 's', 't'}), "application/x-java-serialized-object", "", []string{"objectinputstream", "classnotfoundexception", "invalidclassexception", "invalidstreamheader", "streamcorruptedexception"}},
-		{"python_pickle_yaml", "!!python/object/apply:str ['" + token + "']", "application/x-yaml", "", []string{"yaml", "constructor", "could not determine a constructor"}},
-		{"snakeyaml_scriptengine", "!!javax.script.ScriptEngineManager [!!java.net.URLClassLoader [[!!java.net.URL [\"http://127.0.0.1:9/" + token + "\"]]]]", "application/x-yaml", "", []string{"scriptenginemanager", "yaml", "constructor", "urlclassloader", "classnotfound"}},
-		{"fastjson_autotype", `{"@type":"java.net.Inet4Address","val":"` + token + `.invalid"}`, "application/json", "", []string{"autotype", "com.alibaba.fastjson", "supportautotype"}},
-		{"jackson_enable_default_typing", `["org.springframework.context.support.ClassPathXmlApplicationContext","http://127.0.0.1:9/` + token + `.xml"]`, "application/json", "", []string{"jackson", "invalidtypeidexception", "polymorphic", "classpathxmlapplicationcontext", "com.fasterxml.jackson"}},
-		{"kryo_hessian_marker", `{"__type":"com.esotericsoftware.kryo.Kryo","val":"` + token + `"}`, "application/json", "", []string{"kryoexception", "com.caucho.hessian", "hessianprotocol", "ruby/marshal"}},
-		{"shiro_rememberme_oracle", base64.StdEncoding.EncodeToString([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}), "", "rememberMe", []string{"rememberme=deleteme", "shiro"}},
+		{"python_pickle_yaml", "!!python/object/apply:str ['" + token + "']", "application/x-yaml", "", []string{"yaml.constructor", "constructorerror", "could not determine a constructor"}},
+		{"snakeyaml_scriptengine", "!!javax.script.ScriptEngineManager [!!java.net.URLClassLoader [[!!java.net.URL [\"http://127.0.0.1:9/" + token + "\"]]]]", "application/x-yaml", "", []string{"yaml.constructor", "constructorerror", "java.lang.classnotfoundexception", "cannot construct instance"}},
+		{"fastjson_autotype", `{"@type":"java.net.Inet4Address","val":"` + token + `.invalid"}`, "application/json", "", []string{"autotype is not support", "com.alibaba.fastjson", "supportautotype"}},
+		{"jackson_enable_default_typing", `["org.springframework.context.support.ClassPathXmlApplicationContext","http://127.0.0.1:9/` + token + `.xml"]`, "application/json", "", []string{"invalidtypeidexception", "com.fasterxml.jackson.databind", "cannot construct instance"}},
+		{"kryo_hessian_marker", `{"__type":"com.esotericsoftware.kryo.Kryo","val":"` + token + `"}`, "application/json", "", []string{"kryoexception", "com.caucho.hessian.io", "hessianprotocol"}},
+		{"shiro_rememberme_oracle", base64.StdEncoding.EncodeToString([]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}), "", "rememberMe", []string{"rememberme=deleteme", "apache.shiro"}},
 	}
 	wafBlocked := false
 	rateLimited := false
@@ -177,11 +177,13 @@ func RunDeserialization(ctx context.Context, client *http.Client, targetURL, par
 			}
 		}
 		hit := false
-		for _, sig := range dp.sigs {
-			sLow := strings.ToLower(sig)
-			if strings.Contains(lowBody, sLow) && !strings.Contains(lowBase, sLow) {
-				hit = true
-				break
+		if !strings.Contains(body, dp.value) {
+			for _, sig := range dp.sigs {
+				sLow := strings.ToLower(sig)
+				if strings.Contains(lowBody, sLow) && !strings.Contains(lowBase, sLow) {
+					hit = true
+					break
+				}
 			}
 		}
 		probes = append(probes, ProbeResult{
@@ -301,11 +303,13 @@ func RunPrototypePollution(ctx context.Context, client *http.Client, targetURL, 
 		if isWAFBlockStatus(status) {
 			wafBlocked = true
 		}
-		// Genuine signal if injected property name + polluted value appear together or repeated clean GET leaks polluted key
-		hit := strings.Contains(body, "artexPp"+token) && strings.Contains(body, "polluted_"+token)
-		if !hit && c.name == "json_proto_merge" && status >= 200 && status < 300 {
+		// Genuine signal if merged JSON key/value appears WITHOUT raw __proto__/constructor echo,
+		// or a repeated clean GET leaks the polluted value.
+		hit := strings.Contains(body, `"artexPp`+token+`"`) && strings.Contains(body, `"polluted_`+token+`"`) &&
+			!strings.Contains(body, "__proto__") && !strings.Contains(body, "constructor")
+		if !hit && status >= 200 && status < 300 {
 			if _, body2, _, _, err2 := baselineForSpec(ctx, client, targetURL, TargetSpec{Method: http.MethodGet, Headers: spec.Headers}); err2 == nil {
-				if strings.Contains(body2, "polluted_"+token) {
+				if strings.Contains(body2, "polluted_"+token) && strings.Contains(body2, "artexPp"+token) {
 					hit = true
 				}
 			}
@@ -329,7 +333,8 @@ func RunPrototypePollution(ctx context.Context, client *http.Client, targetURL, 
 			if st == http.StatusTooManyRequests {
 				rateLimited = true
 			}
-			hit := strings.Contains(body, "artexPp"+token) && strings.Contains(body, "polluted_"+token)
+			hit := strings.Contains(body, `"artexPp`+token+`"`) && strings.Contains(body, `"polluted_`+token+`"`) &&
+				!strings.Contains(body, "__proto__") && !strings.Contains(body, "constructor")
 			probes = append(probes, ProbeResult{
 				Name: "proto_merge_patch_waf_bypass", Injected: encBody, Hit: hit,
 				Detail: verdictText(hit, "merge-patch+json 绕过 WAF 触发原型链污染", "WAF 变体未命中"),

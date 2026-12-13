@@ -210,6 +210,8 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 	var lastRepairFeedback string
 	for iter := 1; iter <= maxIterations; iter++ {
 		receipt.IterationsUsed = iter
+		receipt.PoVNeutralized = false
+		receipt.DualVerified = false
 
 		iterTraceFile := traceFile
 		if lastRepairFeedback != "" {

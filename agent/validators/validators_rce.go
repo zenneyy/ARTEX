@@ -3,12 +3,14 @@ package validators
 import (
 	"context"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
 // RunRCE 验证命令注入/ RCE 类：两组探针。
-//  1. 回显型——注入 echo <token> 的常见连接符变体，断言响应包含 token；
-//  2. 时延型——注入 sleep 7，与基线时延差 ≥5s 判命中（盲注型 RCE 的机械信号）。
+//  1. 回显型——注入拆分/拼接后的 echo <token> 连接符变体，断言响应包含求值后 token 且非原始输入反射；
+//  2. 时延型——注入 sleep 7，与基线时延差 ≥5s 且复测通过判命中（盲注型 RCE 的机械信号）。
 //
 // verdict：回显命中 → pass；仅时延命中 → pass（带「盲注」note）；全未命中 → fail。
 //
@@ -18,9 +20,35 @@ var (
 	rceTimingThreshold = 5 * time.Second
 )
 
+func splitTokenParts(token string) (string, string) {
+	if len(token) < 2 {
+		return token, ""
+	}
+	mid := len(token) / 2
+	return token[:mid], token[mid:]
+}
+
+func isRawEchoReflection(body, injected, token string) bool {
+	if strings.Contains(body, injected) {
+		return true
+	}
+	if esc := url.QueryEscape(injected); esc != "" && strings.Contains(body, esc) {
+		return true
+	}
+	if strings.Contains(body, "echo "+token) || strings.Contains(body, "Write-Output "+token) {
+		return true
+	}
+	return false
+}
+
 func RunRCE(ctx context.Context, client *http.Client, targetURL, param, token string, opts ...TargetSpec) *Result {
 	spec := firstSpec(opts)
+	p1, p2 := splitTokenParts(token)
 	defaults := []string{
+		`;echo ` + p1 + `""` + p2,
+		`|printf '%s%s' ` + p1 + ` ` + p2,
+		`$(echo ` + p1 + `''` + p2 + `)`,
+		`;powershell -c "'` + p1 + `'+'` + p2 + `'"`,
 		";echo " + token,
 		"|echo " + token,
 		"$(echo " + token + ")",
@@ -53,25 +81,25 @@ func RunRCE(ctx context.Context, client *http.Client, targetURL, param, token st
 		if isWAFBlockStatus(status) {
 			wafBlocked = true
 		}
-		hit := !baseHadTok && containsToken(body, token)
+		hit := !baseHadTok && containsToken(body, token) && !isRawEchoReflection(body, v, token)
 		probes = append(probes, ProbeResult{
 			Name: name, Injected: v, Hit: hit,
-			Detail: verdictText(hit, "响应回显了探针 token（命令拼接生效）", "响应未包含探针 token"),
+			Detail: verdictText(hit, "响应回显了探针 token（非原始输入反射，命令拼接生效）", "响应未包含有效命令输出 token"),
 		})
-			if hit {
-				return finalizeResultFlags(joinProbes("rce", token, probes, ""), wafBlocked, rateLimited)
-			}
+		if hit {
+			return finalizeResultFlags(joinProbes("rce", token, probes, ""), wafBlocked, rateLimited)
 		}
-		if wafBlocked {
-			for _, v := range adaptiveWAFPayloads("rce", spec, token, "echo "+token) {
-				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, v, spec)
-				if err != nil {
-					continue
-				}
-				if st == http.StatusTooManyRequests {
-					rateLimited = true
-				}
-				hit := !baseHadTok && containsToken(body, token)
+	}
+	if wafBlocked {
+		for _, v := range adaptiveWAFPayloads("rce", spec, token, "echo "+token) {
+			st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, v, spec)
+			if err != nil {
+				continue
+			}
+			if st == http.StatusTooManyRequests {
+				rateLimited = true
+			}
+			hit := !baseHadTok && containsToken(body, token) && !isRawEchoReflection(body, v, token)
 				probes = append(probes, ProbeResult{
 					Name: "echo_token_waf_bypass", Injected: v, Hit: hit,
 					Detail: verdictText(hit, "WAF 自适应绕过变体回显了探针 token", "WAF 绕过变体未触发回显"),

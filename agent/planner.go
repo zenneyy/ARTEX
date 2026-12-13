@@ -248,6 +248,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 【CRS 带外回调命中】OAST 捕获带外回连（%s）—— 请立即派发 exploit_architect/recon 意图关联注入点，验证云元数据（web_pivot_cloud_ssrf）、内网发现或盲 RCE 并晋升利用链。", ev.Detail))
 		case "crs_primitive_verified":
 			b.WriteString(fmt.Sprintf("\n- 【CRS 利用原语确证】高置信原语已入库（%s）—— 请检查 blackboard ready_chains 并优先派发利用链武器化与 L3/L4 影响证明意图。", ev.Detail))
+		case "crs_breakthrough":
+			b.WriteString(fmt.Sprintf("\n- 【闭环突破广播】已有工具/worker 成功突破目标屏障（%s）—— 请在后续探索和验证意图中优先沿用该已证实有效的绕过策略/请求头/编码/通道，勿再重复失效打法。", ev.Detail))
 		case "autopilot_stall":
 			b.WriteString(fmt.Sprintf("\n- 【Autopilot 探索停滞唤醒】%s —— 请排查当前收敛瓶颈，借助 blackboard_break_plateau / 多维攻击链或新侦察视角打开突破口。", ev.Detail))
 		case "coverage_gap":

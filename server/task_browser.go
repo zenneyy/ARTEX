@@ -348,7 +348,9 @@ func (s *Server) ensureTaskBrowser(ctx context.Context, taskID int64, initialURL
 	if existing, ok := mgr.sessions[taskID]; ok && existing != nil && !existing.isClosed() {
 		mgr.mu.Unlock()
 		if strings.TrimSpace(initialURL) != "" {
-			_ = existing.navigate(ctx, initialURL, false)
+			if navErr := existing.navigate(ctx, initialURL, false); navErr != nil {
+				return existing, navErr
+			}
 		}
 		return existing, nil
 	}
@@ -368,7 +370,7 @@ func (s *Server) ensureTaskBrowser(ctx context.Context, taskID int64, initialURL
 			targetURL = "https://" + targetURL
 		}
 		pol := agent.TaskScopedBountyPolicy(taskID)
-		if err := sandbox.ValidateExternalURL(ctx, targetURL, pol.AllowPrivateLab, false, s.activeControlPorts()...); err != nil {
+		if err := sandbox.ValidateExternalURL(ctx, targetURL, false, !pol.AllowPrivateLab, s.activeControlPorts()...); err != nil {
 			guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked task browser URL %q: %v", targetURL, err))
 			return nil, fmt.Errorf("target URL blocked by scope/SSRF policy: %w", err)
 		}
@@ -1036,7 +1038,7 @@ func (sess *taskBrowserSession) navigate(ctx context.Context, rawURL string, req
 		u = "https://" + u
 	}
 	pol := agent.TaskScopedBountyPolicy(sess.taskID)
-	if err := sandbox.ValidateExternalURL(ctx, u, pol.AllowPrivateLab, false, sess.s.activeControlPorts()...); err != nil {
+	if err := sandbox.ValidateExternalURL(ctx, u, false, !pol.AllowPrivateLab, sess.s.activeControlPorts()...); err != nil {
 		guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked task browser navigate %q: %v", u, err))
 		return err
 	}
@@ -1221,7 +1223,7 @@ func (sess *taskBrowserSession) harvestObservedURL(method, rawURL, contentType s
 		return
 	}
 	pol := agent.TaskScopedBountyPolicy(sess.taskID)
-	if err := sandbox.ValidateExternalURL(sess.ctx, u, pol.AllowPrivateLab, true, sess.s.activeControlPorts()...); err != nil {
+	if err := sandbox.ValidateExternalURL(sess.ctx, u, false, !pol.AllowPrivateLab, sess.s.activeControlPorts()...); err != nil {
 		return
 	}
 
@@ -1499,7 +1501,11 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 		if rawState, mErr := json.MarshalIndent(stateObj, "", "  "); mErr == nil {
 			_ = os.MkdirAll(filepath.Dir(statePath), 0o700)
 			if wErr := os.WriteFile(statePath, rawState, 0o600); wErr == nil {
-				mirrorStateToBuildCache(profName, rawState)
+				cacheBase := sess.s.dataDir
+				if cacheBase == "" && sess.s.m != nil {
+					cacheBase = sess.s.m.dir
+				}
+				mirrorStateToBuildCacheIn(cacheBase, profName, rawState)
 				agent.SetTaskPlaywrightProfile(sess.taskID, statePath)
 				if sess.s.m != nil && sess.s.m.pg != nil {
 					_ = sess.s.m.pg.SetSetting(taskPlaywrightSettingKey(sess.taskID), profName)

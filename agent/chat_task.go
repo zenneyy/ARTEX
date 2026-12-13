@@ -18,9 +18,11 @@ import (
 // 会话是普通对话线程（activities + transcript），但 agent 拿到任务图谱与一组
 // 只读+控制面工具；永远拿不到执行类工具、WebFetch 或 SDK 默认工具集。
 type TaskChatSpec struct {
-	TaskID int64
-	Goal   string
-	Store  *db.ExplorationStore
+	TaskID    int64
+	Goal      string
+	Store     *db.ExplorationStore
+	Assets    *db.AssetStore
+	Companies *db.CompanyStore
 	// WorkDir 是本会话的工作目录（<data>/sessions/conv-<id>）；与会话页上传目录一致，
 	// follow-up 消息里的附件路径才能解析。
 	WorkDir   string
@@ -57,6 +59,9 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(c.workDir, spec.WorkDir))
 
 	tsx := NewToolSet(spec.Store, "human")
+	if spec.Assets != nil {
+		tsx.SetAssetStore(spec.Assets, spec.Companies)
+	}
 	tsx.SetVision(c.vision())
 	if spec.KillWork != nil {
 		tsx.killWork = spec.KillWork
@@ -94,7 +99,7 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 		// 等价于执行面）。
 		EnableWebFetch:  false,
 		EnableWebSearch: false,
-		BashEnv:         workerBashEnv(spec.TaskID, effectiveProxyURL(c.proxyAddr, c.proxyAuthAddr), c.proxyCACert),
+		BashEnv:         workerBashEnv(spec.TaskID, effectiveProxyURLForTask(c.proxyAddr, c.proxyAuthAddr, spec.TaskID), c.proxyCACert),
 		WorkingDir:      spec.WorkDir,
 		MaxTurns:        maxTurns,
 		MaxDuration:     maxDuration,

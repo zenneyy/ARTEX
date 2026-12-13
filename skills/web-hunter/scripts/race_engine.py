@@ -30,12 +30,12 @@ from artex_guard import (
 )
 
 
-def _check_ssrf_target(host_or_url: str):
+def _check_ssrf_target(host_or_url: str, method: str = "GET", is_race: bool = False):
     cleaned_raw = (host_or_url or "").strip()
     if not cleaned_raw:
         raise ValueError("blocked empty SSRF target")
     if "://" in cleaned_raw:
-        _enforce_program_profile(cleaned_raw)
+        _enforce_program_profile(cleaned_raw, method=method, is_race=is_race)
         _guard_url(cleaned_raw)
         return
     scheme = "https" if cleaned_raw.endswith(":443") else "http"
@@ -47,7 +47,7 @@ def _check_ssrf_target(host_or_url: str):
         except ValueError:
             pass
     probe_u = f"{scheme}://{target_host}/"
-    _enforce_program_profile(probe_u)
+    _enforce_program_profile(probe_u, method=method, is_race=is_race)
     _guard_url(probe_u)
 
 def _decode_chunked_body(raw_body: bytes) -> bytes:
@@ -291,7 +291,7 @@ class RaceEngine:
     def _prepare_rfc7230_request(self) -> tuple:
         parsed = urlparse(self.target_url)
         host = parsed.hostname or "127.0.0.1"
-        _check_ssrf_target(host)
+        _check_ssrf_target(self.target_url, method=self.method, is_race=True)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         use_ssl = (parsed.scheme == "https")
 
@@ -516,10 +516,17 @@ class RaceEngine:
         description = ""
 
         has_distinct_success = len(confirmed_success_hashes) > 1
-        has_partial_exclusion = (effective_success_count < len(results)) and len(body_hashes) > 1
+        app_reject_count = sum(
+            1 for r in results
+            if r["status_code"] not in (200, 201, 204, 429, 502, 503, 504)
+            or (r["status_code"] in (200, 201, 204) and bool(soft_reject_re.search(r.get("body", "") or r.get("body_preview", "") or "")))
+        )
+        # Only count true application concurrency contention (e.g. 409/400/soft-rejects alongside 2xx wins),
+        # never infrastructure 429/503 rate limits on idempotent endpoints.
+        has_partial_exclusion = (app_reject_count > 0) and (effective_success_count > 0)
         has_verify_delta = bool(
             pre_verify and verify_delta and "error" not in pre_verify and "error" not in verify_delta
-            and pre_verify.get("body") != verify_delta.get("body")
+            and self._normalize_body_text(pre_verify.get("body", "")) != self._normalize_body_text(verify_delta.get("body", ""))
         )
         # Require either multiple distinct normalized success bodies, state delta on verify_url,
         # or mixed win/reject contention across the burst (rejecting identical static idempotent 200s).

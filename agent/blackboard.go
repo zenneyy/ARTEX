@@ -406,13 +406,26 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	primaryGoalClasses := []PrimitiveClass{
 		ClassLateralMovement, ClassCodeExecution, ClassPrivEsc,
 		ClassArbitraryWrite, ClassAuthBypass, ClassCredentialReuse, ClassSSRFPivot, ClassXSS,
+		ClassWeb3DeFi, ClassBusinessLogic, ClassRaceCondition, ClassSmugglingDesync,
+		ClassCachePoisoning, ClassCryptoWeakness, ClassAIInjection, ClassDoSResource, ClassCustomAnomaly,
+	}
+	seenPrimaryClass := make(map[PrimitiveClass]bool, len(primaryGoalClasses))
+	for _, c := range primaryGoalClasses {
+		seenPrimaryClass[c] = true
+	}
+	for _, p := range allPrimitives {
+		if p.Class != "" && !seenPrimaryClass[p.Class] && p.Class != ClassInfoLeak && p.Class != ClassMemoryCorruption && p.Class != ClassArbitraryRead {
+			seenPrimaryClass[p.Class] = true
+			primaryGoalClasses = append(primaryGoalClasses, p.Class)
+		}
 	}
 	trivialIdx := make(map[string]int)
+	incompleteGoalSeen := make(map[string]bool)
 	evalGoalClass := func(goal Primitive) {
 		if strings.EqualFold(goal.State, "mitigated") || strings.EqualFold(goal.State, "consumed") || tb.isChainSettledLocked(goal.ID) {
 			return
 		}
-		if readyGoalSeen[goal.ID] {
+		if readyGoalSeen[goal.ID] || incompleteGoalSeen[goal.ID] {
 			return
 		}
 		if pg != nil {
@@ -438,6 +451,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		}
 		sat, unsat := collectMissing(goal, make(map[string]bool))
 		if len(unsat) > 0 {
+			incompleteGoalSeen[goal.ID] = true
 			incompleteChains = append(incompleteChains, IncompleteExploitChain{
 				GoalPrimitive:           goal,
 				SatisfiedSteps:          sat,
@@ -511,7 +525,34 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 
 	// Pass 2: General cross-domain N-hop compositional synthesis (up to 6 hops) across primitives.
 	// Transition graph edges model realistic multi-stage attack composition across binary, web, auth, and cloud.
+	isOpenWorldClass := func(c PrimitiveClass) bool {
+		if c == "" {
+			return false
+		}
+		switch c {
+		case ClassInfoLeak, ClassArbitraryRead, ClassCredentialReuse, ClassAuthBypass, ClassPrivEsc,
+			ClassArbitraryWrite, ClassCodeExecution, ClassLateralMovement, ClassMemoryCorruption, ClassXSS, ClassSSRFPivot:
+			return false
+		default:
+			return true
+		}
+	}
 	compEdgeOK := func(from, to PrimitiveClass) bool {
+		if from == "" || to == "" || from == to {
+			return false
+		}
+		if isOpenWorldClass(to) {
+			// Chain enabler/access-building primitives into open-world goal classes, without letting
+			// unrelated top-level goal classes (e.g. WEB3_DEFI) swallow each other arbitrarily.
+			switch from {
+			case ClassInfoLeak, ClassArbitraryRead, ClassSSRFPivot, ClassAuthBypass,
+				ClassCredentialReuse, ClassXSS, ClassPrivEsc, ClassMemoryCorruption,
+				ClassArbitraryWrite, ClassLateralMovement:
+				return true
+			default:
+				return false
+			}
+		}
 		switch from {
 		case ClassSSRFPivot:
 			return to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassMemoryCorruption || to == ClassXSS
@@ -537,7 +578,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot
 		default:
 			// Open-world fallback: any custom UPPER_SNAKE_CASE primitive can chain upward into impact classes.
-			return from != "" && to != from && (to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite)
+			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite
 		}
 	}
 
@@ -579,8 +620,21 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		}
 	}
 
-	// Try multi-hop longest composition ending at highest-impact targets first
-	compPools := [][]Primitive{latPrims, rcePrims, privescPrims, arbWritePrims, memPrims, credPrims, authPrims}
+	var openWorldPrims []Primitive
+	for _, p := range allPrimitives {
+		if strings.EqualFold(p.State, "mitigated") {
+			continue
+		}
+		switch p.Class {
+		case ClassLateralMovement, ClassCodeExecution, ClassPrivEsc, ClassArbitraryWrite, ClassMemoryCorruption, ClassCredentialReuse, ClassAuthBypass, ClassInfoLeak, ClassArbitraryRead:
+		default:
+			if p.Class != "" {
+				openWorldPrims = append(openWorldPrims, p)
+			}
+		}
+	}
+	// Try multi-hop longest composition ending at highest-impact targets first (including open-world goal classes)
+	compPools := [][]Primitive{latPrims, rcePrims, privescPrims, arbWritePrims, memPrims, credPrims, authPrims, openWorldPrims}
 	seedComps := make([]Primitive, 0, len(allPrimitives))
 	for _, p := range allPrimitives {
 		if strings.EqualFold(p.State, "mitigated") {
@@ -716,9 +770,12 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		return false
 	}
 	for _, goal := range allPrimitives {
+		isOpenWorldGoal := goal.Class != "" && goal.Class != ClassInfoLeak &&
+			(len(goal.Requires) > 0 || len(goal.Yields) > 0 ||
+				strings.EqualFold(goal.Confidence, "verified") || strings.EqualFold(goal.Confidence, "confirmed") || strings.EqualFold(goal.Confidence, "observed"))
 		if goal.Class != ClassArbitraryRead && goal.Class != ClassMemoryCorruption &&
 			goal.Class != ClassCredentialReuse && goal.Class != ClassPrivEsc &&
-			goal.Class != ClassLateralMovement && !isHighSignalSecretLeak(goal) {
+			goal.Class != ClassLateralMovement && !isHighSignalSecretLeak(goal) && !isOpenWorldGoal {
 			continue
 		}
 		if stepUsed[goal.ID] || readyGoalSeen[goal.ID] {

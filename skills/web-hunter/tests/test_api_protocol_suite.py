@@ -129,6 +129,18 @@ class APIProtocolSuiteTests(unittest.TestCase):
         self.assertIn("sensitive_claims_in_jwt", types)
         self.assertGreaterEqual(len(res["confirmed_vulnerabilities"]), 1)
 
+        # Negative control: strong uncrackable secret + future exp + no sensitive claims
+        strong_tok = api_protocol_suite.sign_hs_jwt(
+            {"alg": "HS256", "typ": "JWT"},
+            {"sub": "202", "exp": 4102444800},
+            "xK9!#z92Qp77Lm@2026!VeryStrong",
+        )
+        clean_res = api_protocol_suite.audit_jwt({"token": strong_tok, "proxy_url": ""})
+        self.assertFalse(clean_res.get("cracked_hmac_secret"))
+        clean_types = {f["type"] for f in clean_res.get("hygiene_findings", [])}
+        self.assertNotIn("weak_hmac_secret", clean_types)
+        self.assertEqual(clean_res.get("confirmed_vulnerabilities") or [], [])
+
     def test_graphql_introspection_suggestions_and_aliasing(self):
         res = api_protocol_suite.audit_graphql({
             "url": f"http://127.0.0.1:{self.port}/graphql",

@@ -323,7 +323,11 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 ("dynamic_dex_load", re.compile(r"DexClassLoader|PathClassLoader|System\.loadLibrary")),
                 ("crypto_ecb_or_hardcoded", re.compile(r"AES/ECB|SecretKeySpec\s*\(\"")),
             ]
+            _sdk_noise_prefixes = ("androidx/", "android/support/", "com/google/", "kotlin/", "kotlinx/", "okhttp3/", "okio/", "retrofit2/", "io/reactivex/")
             for jdp, _, jfns in os.walk(jadx_dir):
+                rel_dir = os.path.relpath(jdp, jadx_dir).replace("\\", "/")
+                if any(rel_dir.startswith(p.rstrip("/")) for p in _sdk_noise_prefixes):
+                    continue
                 for jfn in jfns:
                     if not jfn.endswith(".java"):
                         continue
@@ -386,7 +390,12 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
 
             # Extract native JNI libraries lib/<abi>/*.so for fuzz/Driller pipeline
             if name.startswith("lib/") and name.endswith(".so"):
-                out_so = os.path.join(jni_dir, name.replace("/", "_"))
+                safe_so = re.sub(r"[^A-Za-z0-9._-]", "_", name.replace("/", "_").replace("\\", "_")).lstrip(".")
+                if not safe_so or ".." in safe_so:
+                    continue
+                out_so = os.path.abspath(os.path.join(jni_dir, safe_so))
+                if os.path.commonpath([os.path.abspath(jni_dir), out_so]) != os.path.abspath(jni_dir):
+                    continue
                 with open(out_so, "wb") as sf:
                     sf.write(raw)
                 has_jni = (b"JNI_OnLoad" in raw) or (b"Java_" in raw)
@@ -556,6 +565,8 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
         "exported_components": exported_components,
         "intent_pocs": list(dict.fromkeys(intent_pocs))[:50],
         "jni_binaries": jni_binaries,
+        "jadx_findings": jadx_findings[:200],
+        "jadx_findings_count": len(jadx_findings),
         "work_dir": work,
     }
 

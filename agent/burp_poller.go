@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // TrackBurpScan registers a Burp Scanner task_id on this task's CRSRuntime
@@ -29,6 +31,9 @@ func (r *CRSRuntime) TrackBurpScan(taskIDStr string) {
 		r.burpScanIDs = append(r.burpScanIDs, id)
 	}
 	r.burpMu.Unlock()
+	if !found {
+		_ = r.writeCheckpointLockedSafe()
+	}
 	r.EnsureBurpPoller()
 }
 
@@ -50,6 +55,9 @@ func (r *CRSRuntime) TrackBurpCollaborator(payloadID string) {
 		r.burpCollabIDs = append(r.burpCollabIDs, id)
 	}
 	r.burpMu.Unlock()
+	if !found {
+		_ = r.writeCheckpointLockedSafe()
+	}
 	r.EnsureBurpPoller()
 }
 
@@ -89,7 +97,9 @@ func (r *CRSRuntime) EnsureBurpPoller() {
 }
 
 func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) {
-	ts := &ToolSet{taskID: r.TaskID, crsRuntime: r, primitiveGraph: r.PG, ps: r.PS}
+	ts := &ToolSet{taskID: r.TaskID, crsRuntime: r, primitiveGraph: r.PG, ps: r.PS, worker: "burp_poller"}
+	hydrateQuickBurpToolSet(ctx, ts)
+	dirty := false
 
 	// 1. Poll tracked Collaborator payloads for blind OOB SSRF/RCE/XXE callbacks.
 	for _, cid := range collabs {
@@ -114,6 +124,7 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 			r.burpSeenIssues[key] = true
 			r.burpMu.Unlock()
 			if !already {
+				dirty = true
 				p := ts.persistPrimitive(0, Primitive{
 					Class:      ClassSSRFPivot,
 					Name:       fmt.Sprintf("Burp Collaborator OOB Hit (%s)", doc.Interactions[0].Type),
@@ -128,6 +139,19 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 					},
 				}, true)
 				_ = p
+				if ts.ts != nil {
+					_, _ = ts.ts.RecordFinding(ctx, db.RecordFindingInput{
+						TaskID:        r.TaskID,
+						ExplorationID: ts.ts.ID(),
+						VulnClass:     "SSRF",
+						Name:          fmt.Sprintf("Burp Collaborator OOB Callback (%s)", doc.Interactions[0].Type),
+						Severity:      "high",
+						Summary:       fmt.Sprintf("Burp Collaborator captured %d out-of-band %s interaction(s) from %s for payload %s", len(doc.Interactions), doc.Interactions[0].Type, doc.Interactions[0].ClientIP, cid),
+						Evidence:      fmt.Sprintf("Burp Collaborator interaction type=%s client_ip=%s payload_id=%s count=%d", doc.Interactions[0].Type, doc.Interactions[0].ClientIP, cid, len(doc.Interactions)),
+						RootCauseKey:  "burp_collab:" + cid,
+						Worker:        "burp_poller",
+					})
+				}
 				r.EmitEvent("crs_primitive_verified", cid, fmt.Sprintf("Burp Collaborator hit (%s from %s)", doc.Interactions[0].Type, doc.Interactions[0].ClientIP))
 			}
 		}
@@ -157,6 +181,11 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 				if sev != "high" && sev != "critical" && sev != "medium" {
 					continue
 				}
+				if strings.TrimSpace(iss.URL) != "" {
+					if allowed, _ := getOrInitTaskBountyGovernor(r.TaskID).ValidateTarget(iss.URL); !allowed {
+						continue
+					}
+				}
 				key := "issue:" + iss.URL + "|" + iss.Name
 				r.burpMu.Lock()
 				if r.burpSeenIssues == nil {
@@ -168,14 +197,51 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 				if seen || r.PG == nil {
 					continue
 				}
+				dirty = true
 				cls := normalizePrimitiveClass(iss.Name)
+				confLow := strings.ToLower(strings.TrimSpace(iss.Confidence))
+				isCertain := confLow == "certain" || confLow == "confirmed" || confLow == "verified"
+				verifiedByRepro := isCertain
+				if !verifiedByRepro && confLow == "firm" && (sev == "high" || sev == "critical") && strings.TrimSpace(iss.URL) != "" {
+					vOut, vErr := ts.callBurpMCPWithCircuit(ctx, "burp_verify_issue", map[string]any{
+						"issue_type": inferBurpIssueType(iss.Name),
+						"url":        iss.URL,
+					}, false)
+					if vErr == nil && len(vOut) > 0 {
+						var vDoc struct {
+							Verdict string `json:"verdict"`
+						}
+						if json.Unmarshal(vOut, &vDoc) == nil && strings.EqualFold(vDoc.Verdict, "verified") {
+							verifiedByRepro = true
+						}
+					}
+				}
+				primConf := "hypothesis"
+				if verifiedByRepro {
+					primConf = "verified"
+				}
 				_ = ts.persistPrimitive(0, Primitive{
 					Class:      cls,
 					Name:       fmt.Sprintf("Burp Scanner: %s", iss.Name),
-					Confidence: strings.ToLower(iss.Confidence),
-					Context:    map[string]any{"url": iss.URL, "severity": iss.Severity, "burp_task_id": tid},
+					Confidence: primConf,
+					Context:    map[string]any{"url": iss.URL, "severity": iss.Severity, "burp_confidence": iss.Confidence, "burp_task_id": tid},
 				}, true)
-				r.EmitEvent("crs_primitive_verified", iss.URL, fmt.Sprintf("Burp Scanner [%s/%s]: %s", iss.Severity, iss.Confidence, iss.Name))
+				if ts.ts != nil && (sev == "high" || sev == "critical") && verifiedByRepro {
+					_, _ = ts.ts.RecordFinding(ctx, db.RecordFindingInput{
+						TaskID:        r.TaskID,
+						ExplorationID: ts.ts.ID(),
+						VulnClass:     string(cls),
+						Name:          fmt.Sprintf("Burp Scanner: %s", iss.Name),
+						Severity:      sev,
+						Summary:       fmt.Sprintf("Burp Suite Pro Scanner confirmed [%s/%s] %s at %s", iss.Severity, iss.Confidence, iss.Name, iss.URL),
+						Evidence:      fmt.Sprintf("Burp Scanner verified issue name=%q severity=%s confidence=%s url=%s scan_task=%s", iss.Name, iss.Severity, iss.Confidence, iss.URL, tid),
+						RootCauseKey:  "burp_scan:" + iss.URL + "|" + iss.Name,
+						Worker:        "burp_poller",
+					})
+				}
+				if verifiedByRepro {
+					r.EmitEvent("crs_primitive_verified", iss.URL, fmt.Sprintf("Burp Scanner [%s/%s]: %s", iss.Severity, iss.Confidence, iss.Name))
+				}
 			}
 		}
 	}
@@ -203,8 +269,12 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 				r.burpMu.Lock()
 				r.burpHistoryOffset = curOffset + len(hist.Transactions)
 				r.burpMu.Unlock()
+				dirty = true
 			}
 		}
+	}
+	if dirty {
+		_ = r.writeCheckpointLockedSafe()
 	}
 }
 
@@ -256,4 +326,24 @@ func pushLiveAuthToBurp(taskID int64, hdrs map[string]string, cookies []*http.Co
 			"cookies": ckList,
 		}, false)
 	}()
+}
+
+func inferBurpIssueType(name string) string {
+	low := strings.ToLower(name)
+	switch {
+	case strings.Contains(low, "sql"):
+		return "sqli"
+	case strings.Contains(low, "cross-site scripting") || strings.Contains(low, "xss"):
+		return "xss"
+	case strings.Contains(low, "ssrf") || strings.Contains(low, "server-side request"):
+		return "ssrf"
+	case strings.Contains(low, "template") || strings.Contains(low, "ssti"):
+		return "ssti"
+	case strings.Contains(low, "redirect"):
+		return "open_redirect"
+	case strings.Contains(low, "command") || strings.Contains(low, "rce"):
+		return "cmdi"
+	default:
+		return "generic"
+	}
 }

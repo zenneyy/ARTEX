@@ -341,22 +341,23 @@ from artex_guard import (
 )
 
 
-def _check_ssrf_url(url: str, allow_private_lab: bool = False, strict_dns: bool = False, skip_dns: bool = False):
+def _check_ssrf_url(url: str, allow_private_lab: bool = False, strict_dns: bool = False, skip_dns: bool = False, method: str = "GET"):
     if strict_dns:
         os.environ["ARTEX_STRICT_DNS"] = "1"
     eff_internal = bool(allow_private_lab or _guard_allow_internal())
-    _enforce_program_profile(url, method="GET", allow_internal=eff_internal, skip_dns=skip_dns)
+    _enforce_program_profile(url, method=method, allow_internal=eff_internal, skip_dns=skip_dns)
     _shared_check_ssrf_url(url, allow_internal=eff_internal, skip_dns=skip_dns)
 
 
 class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def __init__(self, allow_private_lab: bool = False, strict_dns: bool = False, skip_dns: bool = False):
+    def __init__(self, allow_private_lab: bool = False, strict_dns: bool = False, skip_dns: bool = False, method: str = "GET"):
         self.allow_private_lab = allow_private_lab
         self.strict_dns = strict_dns
         self.skip_dns = skip_dns
+        self.method = method
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _check_ssrf_url(newurl, allow_private_lab=self.allow_private_lab, strict_dns=self.strict_dns, skip_dns=self.skip_dns)
+        _check_ssrf_url(newurl, allow_private_lab=self.allow_private_lab, strict_dns=self.strict_dns, skip_dns=self.skip_dns, method=self.method)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -374,7 +375,7 @@ def _send_single_probe(
 ) -> dict:
     url, method, headers, body = _parse_raw_http_for_dispatch(raw_request, target_host, target_port, use_https)
     proxied = bool(proxy_url)
-    _check_ssrf_url(url, allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied)
+    _check_ssrf_url(url, allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied, method=method)
     body_bytes = body.encode("utf-8") if body else None
 
     if use_http2:
@@ -395,7 +396,7 @@ def _send_single_probe(
                     if not loc:
                         break
                     cur_url = urllib.parse.urljoin(cur_url, loc)
-                    _check_ssrf_url(cur_url, allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied)
+                    _check_ssrf_url(cur_url, allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied, method="GET")
                     resp = hc.get(cur_url, headers={k: v for k, v in headers.items() if k.lower() != "content-length"})
                     hops += 1
                 elapsed_ms = round((time.monotonic() - start_h2) * 1000, 2)
@@ -411,6 +412,8 @@ def _send_single_probe(
                     "proxied": proxied,
                     "error": "",
                 }
+        except ValueError:
+            raise
         except Exception:
             pass
 
@@ -422,7 +425,7 @@ def _send_single_probe(
     if not follow_redirects:
         handlers.append(_NoRedirectHandler())
     else:
-        handlers.append(_ScopedRedirectHandler(allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied))
+        handlers.append(_ScopedRedirectHandler(allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied, method=method))
     opener = urllib.request.build_opener(*handlers)
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
 
@@ -549,11 +552,23 @@ def run_intruder_attack(config: dict) -> dict:
             proxy_url=proxy_url, follow_redirects=follow_redirects,
             allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
         )
-        # Live mid-run adaptive reaction: AIMD pacing on 429 & encoding rotation on 403/406 WAF blocks
+        # Live mid-run adaptive reaction: AIMD pacing + bounded 429 replay & encoding rotation on 403/406 WAF blocks
         if resp["status_code"] == 429:
-            with rate_lock:
-                dynamic_delay_ms[0] = min(5000.0, max(250.0, dynamic_delay_ms[0] * 1.5 + 150.0))
-            time.sleep(min(2.0, dynamic_delay_ms[0] / 1000.0))
+            for _retry in range(2):
+                with rate_lock:
+                    dynamic_delay_ms[0] = min(5000.0, max(250.0, dynamic_delay_ms[0] * 1.5 + 150.0))
+                time.sleep(min(2.0, dynamic_delay_ms[0] / 1000.0))
+                replay_resp = _send_single_probe(
+                    vec["rendered"], target_host, target_port, use_https,
+                    proxy_url=proxy_url, follow_redirects=follow_redirects,
+                    allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
+                )
+                resp = replay_resp
+                if resp["status_code"] != 429:
+                    with adapt_lock:
+                        if len(adapted_bypasses) < 20:
+                            adapted_bypasses.append({"index": idx, "transform": "aimd_429_replay", "status_code": resp["status_code"]})
+                    break
         elif resp["status_code"] in (403, 406) and base_status not in (403, 406):
             for alt_tx in ("double_url_encode", "chunked_comment", "unicode_fullwidth"):
                 alt_vals = [baselines[i] for i in range(len(baselines))]
@@ -625,9 +640,25 @@ def run_intruder_attack(config: dict) -> dict:
             "grep_hits": grep_hits,
             "interesting": bool(interesting_reasons),
             "reasons": interesting_reasons,
+            "structural_sig": _structural_sig(resp["status_code"], body),
             "body_snippet": body[:400] if interesting_reasons else "",
             "error": resp.get("error", ""),
         }
+
+    def _structural_sig(status_code, body_full):
+        low = (body_full or "").strip()
+        if low.startswith("{") or low.startswith("["):
+            try:
+                parsed = json.loads(low)
+                if isinstance(parsed, dict):
+                    return f"{status_code}:json:{','.join(sorted(parsed.keys())[:12])}"
+            except Exception:
+                pass
+        if "<" in low and ">" in low:
+            tags = re.findall(r"<([a-zA-Z0-9]+)", low)[:20]
+            if tags:
+                return f"{status_code}:dom:{','.join(tags)}"
+        return f"{status_code}:len_bucket:{len(low) // 64}"
 
     results = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -638,16 +669,21 @@ def run_intruder_attack(config: dict) -> dict:
     results.sort(key=lambda r: (0 if r["interesting"] else 1, r["index"]))
 
     clusters = {}
+    structural_clusters = {}
     for r in results:
         sig = f"{r['status_code']}:{r['body_hash']}"
         c = clusters.setdefault(sig, {"signature": sig, "status_code": r["status_code"], "count": 0, "sample_length": r["length"]})
         c["count"] += 1
+        ssig = r.get("structural_sig") or _structural_sig(r["status_code"], r.get("body_snippet", ""))
+        sc = structural_clusters.setdefault(ssig, {"signature": ssig, "status_code": r["status_code"], "count": 0})
+        sc["count"] += 1
 
     interesting_results = [r for r in results if r["interesting"]]
     return {
         "status": "completed",
         "attack_mode": mode,
         "target": f"{'https' if use_https else 'http'}://{_fmt_host_port(target_host, target_port)}",
+        "structural_clusters": list(structural_clusters.values())[:25],
         "transport": baseline_resp.get("transport", "http1.1"),
         "positions_count": len(baselines_out),
         "baseline_values": baselines_out,

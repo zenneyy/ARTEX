@@ -37,7 +37,7 @@ func (t *ToolSet) PentestTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.listAssets(), t.insertAssets(), t.addFinding(), t.auditFinding(), t.triageFinding(), t.listFindings(), t.listCompanies(),
 		t.httpRequest(), t.sessionLogin(), t.httpProbe(), t.validateFinding(), t.oastToken(), t.oastPoll(),
-		t.webBurpStatus(), t.webBurpSendRepeater(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpGetSitemap(),
+		t.webBurpStatus(), t.webBurpSendRepeater(), t.webBurpSendWebSocket(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpGetSitemap(),
 		t.webCrawlSPA(), t.webRscan(),
 		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeSubdomainOSINT(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
 		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(),

@@ -1360,27 +1360,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 						snap := tb.ComputeSnapshot(rt.PG)
 						intents, _ := t.Store.ListByKind(db.KindIntent, 300)
 						hasChainIntent := func(primID, summaryMarker, primName string) bool {
-							for _, it := range intents {
-								if it == nil {
-									continue
-								}
-								var ip struct {
-									Summary         string `json:"summary"`
-									GoalPrimitiveID string `json:"goal_primitive_id"`
-								}
-								_ = json.Unmarshal(it.Payload, &ip)
-								if ip.GoalPrimitiveID != "" && (it.State == "done" || it.State == "failed") {
-									tb.MarkChainSettled(ip.GoalPrimitiveID)
-								}
-								if it.State != "done" && it.State != "failed" && it.State != "open" && it.State != "running" && it.State != "blocked" && it.State != "paused" {
-									continue
-								}
-								if ip.GoalPrimitiveID == primID ||
-									(summaryMarker != "" && strings.Contains(ip.Summary, summaryMarker) && strings.Contains(ip.Summary, primName)) {
-									return true
-								}
-							}
-							return false
+							return hasActiveOrSettledChainIntent(intents, tb, primID, summaryMarker, primName)
 						}
 						for _, ch := range snap.ReadyChains {
 							if tb.IsChainSettled(ch.GoalPrimitive.ID) || hasChainIntent(ch.GoalPrimitive.ID, "就绪利用链", ch.GoalPrimitive.Name) {
@@ -2246,8 +2226,9 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 		}
 		e.blockedRecoverCnt.Store(n.ID, cnt+1)
 		if steerMsg != "" {
-			e.queueIntentSteerLocked(n.ID, steerMsg)
-			_ = t.Store.AppendIntentSteer(n.ID, steerMsg)
+			if sErr := t.Store.AppendIntentSteer(n.ID, steerMsg); sErr != nil {
+				e.queueIntentSteerLocked(n.ID, steerMsg)
+			}
 		}
 		reopened++
 	}
@@ -2260,4 +2241,28 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 		t.Notify()
 	}
 	return reopened
+}
+
+func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard, primID, summaryMarker, primName string) bool {
+	for _, it := range intents {
+		if it == nil {
+			continue
+		}
+		var ip struct {
+			Summary         string `json:"summary"`
+			GoalPrimitiveID string `json:"goal_primitive_id"`
+		}
+		_ = json.Unmarshal(it.Payload, &ip)
+		if ip.GoalPrimitiveID != "" && (it.State == "done" || it.State == "failed") && tb != nil {
+			tb.MarkChainSettled(ip.GoalPrimitiveID)
+		}
+		if it.State != "done" && it.State != "failed" && it.State != "open" && it.State != "running" && it.State != "blocked" && it.State != "paused" {
+			continue
+		}
+		if ip.GoalPrimitiveID == primID ||
+			(summaryMarker != "" && strings.Contains(ip.Summary, summaryMarker) && strings.Contains(ip.Summary, primName)) {
+			return true
+		}
+	}
+	return false
 }

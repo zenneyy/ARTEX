@@ -41,6 +41,12 @@ class TestHexStrikeBridge(unittest.TestCase):
             "/api/python/eval",
             "/api/tools/burpsuite",
             "/api/tools/burpsuite_scan",
+            "/api/tools/../command",
+            "/api/tools/%2e%2e/command",
+            "/api/tools/%252e%252e/files/read",
+            "/api/tools/%2525252e%2525252e/command",
+            "/api/tools/katana?next=/api/command",
+            "/api/tools/katana#frag",
             "/api/intelligence/zero_day_research",
             "/api/vuln-intel/threat-feeds",
             "/api/intelligence/dashboard",
@@ -52,6 +58,12 @@ class TestHexStrikeBridge(unittest.TestCase):
     def test_blocks_non_loopback_server_and_ssrf_target(self):
         with self.assertRaises(ValueError):
             hexstrike_bridge.is_loopback_base_url("http://10.0.0.5:8888")
+        for bad_srv in (
+            "http://127.0.0.1:8888/api/command",
+            "http://127.0.0.1:8888/?a=1",
+        ):
+            with self.assertRaises(ValueError, msg=f"expected server_url injection {bad_srv} rejected"):
+                hexstrike_bridge.is_loopback_base_url(bad_srv)
         with self.assertRaises(ValueError):
             hexstrike_bridge.call_hexstrike_bridge(
                 "/api/tools/katana",

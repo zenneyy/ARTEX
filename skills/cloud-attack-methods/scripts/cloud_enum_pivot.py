@@ -112,14 +112,17 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
             if isinstance(acts, str):
                 acts = [acts]
             res = st.get("Resource") or "*"
+            cond = st.get("Condition") if isinstance(st.get("Condition"), dict) else {}
             matched = [a for a in acts if a in PRIVESC_ACTIONS or a in ("*", "iam:*")]
             if matched and (res == "*" or (isinstance(res, list) and "*") or "role" in str(res).lower()):
+                has_restrictive_cond = bool(cond) and (res != "*" and not (isinstance(res, list) and "*"))
                 findings.append({
-                    "severity": "HIGH",
-                    "type": "iam_privesc_permission_wildcard",
+                    "severity": "MEDIUM" if has_restrictive_cond else "HIGH",
+                    "type": "iam_privesc_permission_constrained" if has_restrictive_cond else "iam_privesc_permission_wildcard",
                     "resource": pname,
                     "actions": matched,
-                    "detail": f"Privilege escalation action(s) granted: {matched}",
+                    "conditioned": bool(cond),
+                    "detail": f"Privilege escalation action(s) granted: {matched}" + (" (restricted by Condition/Resource)" if has_restrictive_cond else ""),
                 })
                 if "iam:PassRole" in matched:
                     edges.append({"from": pname, "to": "service:lambda.amazonaws.com", "action": "iam:PassRole"})

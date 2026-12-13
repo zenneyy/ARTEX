@@ -116,39 +116,49 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			if strings.TrimSpace(a.URL) == "" {
 				return actool.Errorf("url 必填"), nil
 			}
+			hasInvariantPred := a.ExpectStatus > 0 || a.ExpectContains != "" || a.ExpectAbsent != "" || a.ExpectHeader != "" || a.MinDeltaMs > 0 || strings.TrimSpace(a.BaselineURL) != ""
+			exactBuiltIn := map[string]bool{
+				"xxe": true, "deserialization": true, "prototype_pollution": true, "crlf": true,
+				"cors": true, "sqli": true, "ssti": true, "traversal": true, "lfi": true,
+				"redirect": true, "auth": true, "jwt": true, "rce": true, "xss": true, "ssrf": true,
+			}
 			var runner string
-			switch {
-			case strings.Contains(lowRaw, "xxe") || strings.Contains(lowRaw, "外部实体"):
-				runner = "xxe"
-			case strings.Contains(lowRaw, "deserial") || strings.Contains(lowRaw, "反序列化") || strings.Contains(lowRaw, "pickle") || strings.Contains(lowRaw, "gadget"):
-				runner = "deserialization"
-			case strings.Contains(lowRaw, "proto") || strings.Contains(lowRaw, "原型"):
-				runner = "prototype_pollution"
-			case strings.Contains(lowRaw, "crlf") || strings.Contains(lowRaw, "smuggl") || strings.Contains(lowRaw, "desync") || strings.Contains(lowRaw, "走私") || strings.Contains(lowRaw, "响应拆分"):
-				runner = "crlf"
-			case strings.Contains(lowRaw, "cors") || strings.Contains(lowRaw, "跨域资源"):
-				runner = "cors"
-			case strings.Contains(lowRaw, "sql") || vc == "SQL注入":
-				runner = "sqli"
-			case strings.Contains(lowRaw, "ssti") || strings.Contains(lowRaw, "模板"):
-				runner = "ssti"
-			case strings.Contains(lowRaw, "travers") || strings.Contains(lowRaw, "lfi") || strings.Contains(lowRaw, "穿越") || strings.Contains(lowRaw, "文件读取"):
-				runner = "traversal"
-			case strings.Contains(lowRaw, "redirect") || strings.Contains(lowRaw, "重定向"):
-				runner = "redirect"
-			case strings.Contains(lowRaw, "jwt") || strings.Contains(lowRaw, "auth") || strings.Contains(lowRaw, "越权") || strings.Contains(lowRaw, "未授权"):
-				runner = "auth"
-			case vc == "RCE" || vc == "注入" || vc == "命令注入" || vc == "代码注入":
-				runner = "rce"
-			case vc == "XSS":
-				runner = "xss"
-			case vc == "SSRF":
-				runner = "ssrf"
-			default:
-				if a.ExpectStatus > 0 || a.ExpectContains != "" || a.ExpectAbsent != "" || a.ExpectHeader != "" || a.MinDeltaMs > 0 || a.BaselineURL != "" || strings.Contains(lowRaw, "invariant") || strings.Contains(lowRaw, "logic") || strings.Contains(lowRaw, "cache") || strings.Contains(lowRaw, "race") || strings.Contains(lowRaw, "custom") {
-					runner = "generic_invariant"
-				} else {
-					return actool.Errorf(fmt.Sprintf("类别 %q（归一自 %q）暂无内置专有 validator；可补充 expect_status / expect_contains / expect_header / min_delta_ms 或 baseline_url 启用通用差分不变量验证（generic_invariant）", vc, a.VulnClass)), nil
+			if hasInvariantPred && !exactBuiltIn[strings.ToLower(strings.TrimSpace(a.VulnClass))] {
+				runner = "generic_invariant"
+			} else {
+				switch {
+				case strings.Contains(lowRaw, "xxe") || strings.Contains(lowRaw, "外部实体"):
+					runner = "xxe"
+				case strings.Contains(lowRaw, "deserial") || strings.Contains(lowRaw, "反序列化") || strings.Contains(lowRaw, "pickle") || strings.Contains(lowRaw, "gadget"):
+					runner = "deserialization"
+				case strings.Contains(lowRaw, "proto") || strings.Contains(lowRaw, "原型"):
+					runner = "prototype_pollution"
+				case strings.Contains(lowRaw, "crlf") || strings.Contains(lowRaw, "smuggl") || strings.Contains(lowRaw, "desync") || strings.Contains(lowRaw, "走私") || strings.Contains(lowRaw, "响应拆分"):
+					runner = "crlf"
+				case strings.Contains(lowRaw, "cors") || strings.Contains(lowRaw, "跨域资源"):
+					runner = "cors"
+				case strings.Contains(lowRaw, "sql") || vc == "SQL注入":
+					runner = "sqli"
+				case strings.Contains(lowRaw, "ssti") || strings.Contains(lowRaw, "模板"):
+					runner = "ssti"
+				case strings.Contains(lowRaw, "travers") || strings.Contains(lowRaw, "lfi") || strings.Contains(lowRaw, "穿越") || strings.Contains(lowRaw, "文件读取"):
+					runner = "traversal"
+				case strings.Contains(lowRaw, "redirect") || strings.Contains(lowRaw, "重定向"):
+					runner = "redirect"
+				case strings.Contains(lowRaw, "jwt") || strings.Contains(lowRaw, "auth") || strings.Contains(lowRaw, "越权") || strings.Contains(lowRaw, "未授权"):
+					runner = "auth"
+				case vc == "RCE" || vc == "注入" || vc == "命令注入" || vc == "代码注入":
+					runner = "rce"
+				case vc == "XSS":
+					runner = "xss"
+				case vc == "SSRF":
+					runner = "ssrf"
+				default:
+					if hasInvariantPred || strings.Contains(lowRaw, "invariant") || strings.Contains(lowRaw, "logic") || strings.Contains(lowRaw, "cache") || strings.Contains(lowRaw, "race") || strings.Contains(lowRaw, "custom") {
+						runner = "generic_invariant"
+					} else {
+						return actool.Errorf(fmt.Sprintf("类别 %q（归一自 %q）暂无内置专有 validator；可补充 expect_status / expect_contains / expect_header / min_delta_ms 或 baseline_url 启用通用差分不变量验证（generic_invariant）", vc, a.VulnClass)), nil
+					}
 				}
 			}
 			paramIn := strings.ToLower(strings.TrimSpace(a.ParamIn))
@@ -174,11 +184,15 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			}
 			preMethod := spec.Method
 			if preMethod == "" {
-				switch paramIn {
-				case "form", "json", "xml", "multipart":
+				if runner == "generic_invariant" && strings.TrimSpace(a.Body) != "" {
 					preMethod = http.MethodPost
-				default:
-					preMethod = http.MethodGet
+				} else {
+					switch paramIn {
+					case "form", "json", "xml", "multipart":
+						preMethod = http.MethodPost
+					default:
+						preMethod = http.MethodGet
+					}
 				}
 			}
 			relSlot, pErr := t.preflightProgramHTTP(ctx, preMethod, a.URL)
@@ -188,6 +202,16 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			defer relSlot()
 			if err := verifyProxiedTargetIPs(ctx, t.taskID, a.URL); err != nil {
 				return actool.Errorf(fmt.Sprintf("target rejected by RoE/SSRF guard: %v", err)), nil
+			}
+			if bURLTrim := strings.TrimSpace(a.BaselineURL); bURLTrim != "" && bURLTrim != strings.TrimSpace(a.URL) {
+				bRel, bErr := t.preflightProgramHTTP(WithProgramSlotHeld(ctx), preMethod, bURLTrim)
+				if bErr != nil {
+					return actool.Errorf(fmt.Sprintf("baseline_url rejected by scope/program guard: %v", bErr)), nil
+				}
+				bRel()
+				if err := verifyProxiedTargetIPs(ctx, t.taskID, bURLTrim); err != nil {
+					return actool.Errorf(fmt.Sprintf("baseline_url rejected by RoE/SSRF guard: %v", err)), nil
+				}
 			}
 			client, err := t.buildHTTPClient(nil, false, a.Insecure, 30*time.Second)
 			if err != nil {
@@ -469,8 +493,8 @@ func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) 
 	if waitSeconds > 0 {
 		wait = time.Duration(min(max(waitSeconds, 3), 30)) * time.Second
 	}
-	if oastMgr != nil {
-		tok, err := oastMgr.Mint(t.taskID, labelPrefix, 2*time.Minute)
+	if om := getOAST(); om != nil {
+		tok, err := om.Mint(t.taskID, labelPrefix, 2*time.Minute)
 		if err == nil {
 			cbBase := strings.TrimRight(tok.CallbackURL, "/")
 			var altURLs []string
@@ -490,8 +514,10 @@ func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) 
 				WaitOOB: func(_ string, timeout time.Duration) bool {
 					deadline := time.Now().Add(timeout)
 					for time.Now().Before(deadline) {
-						if hits, err := oastMgr.Poll(t.taskID, tok.Token, 0, 10); err == nil && len(hits) > 0 {
-							return true
+						if om := getOAST(); om != nil {
+							if hits, err := om.Poll(t.taskID, tok.Token, 0, 10); err == nil && len(hits) > 0 {
+								return true
+							}
 						}
 						time.Sleep(500 * time.Millisecond)
 					}
@@ -638,7 +664,10 @@ func runGenericInvariantDiff(
 
 	if expectStatus > 0 {
 		checks++
-		ok := pStatus == expectStatus
+		headersDiffer := len(baselineHeaders) > 0 || len(probeHeaders) > 0
+		isTrueDiff := bURL != probeURL || baselineBody != probeBody || headersDiffer
+		bodyOrHeaderDiverged := bErr != nil || normalizeInvariantBody(pBody) != normalizeInvariantBody(bBody)
+		ok := pStatus == expectStatus && (bErr != nil || pStatus != bStatus || (isTrueDiff && bodyOrHeaderDiverged))
 		if ok {
 			passed++
 		}
@@ -648,10 +677,10 @@ func runGenericInvariantDiff(
 		checks++
 		inProbe := strings.Contains(pBody, expectContains)
 		inBase := bErr == nil && strings.Contains(bBody, expectContains)
-		ok := inProbe && (!inBase || bURL == probeURL && baselineBody == probeBody && len(baselineHeaders) == 0)
-		if bURL != probeURL || baselineBody != probeBody || len(baselineHeaders) > 0 {
-			ok = inProbe && !inBase
-		}
+		// Baseline-divergence invariant: probe must introduce expectContains absent from baseline
+		// and not merely echo back the injected probe body itself.
+		echoOnly := probeBody != "" && strings.Contains(probeBody, expectContains) && strings.Contains(pBody, probeBody)
+		ok := inProbe && !inBase && !echoOnly
 		if ok {
 			passed++
 		}
@@ -659,11 +688,13 @@ func runGenericInvariantDiff(
 	}
 	if expectAbsent != "" {
 		checks++
-		ok := !strings.Contains(pBody, expectAbsent)
+		inBase := bErr == nil && strings.Contains(bBody, expectAbsent)
+		inProbe := strings.Contains(pBody, expectAbsent)
+		ok := inBase && !inProbe
 		if ok {
 			passed++
 		}
-		details = append(details, fmt.Sprintf("absent=%v", ok))
+		details = append(details, fmt.Sprintf("absent=%v(in_base=%v)", !inProbe, inBase))
 	}
 	if expectHeader != "" {
 		checks++
@@ -675,7 +706,7 @@ func runGenericInvariantDiff(
 		if bHdr != nil {
 			baseGot = bHdr.Get(hk)
 		}
-		ok := got != "" && (hv == "" || strings.Contains(strings.ToLower(got), strings.ToLower(hv)))
+		ok := got != "" && got != baseGot && (hv == "" || strings.Contains(strings.ToLower(got), strings.ToLower(hv)))
 		if ok {
 			passed++
 		}
@@ -685,6 +716,17 @@ func runGenericInvariantDiff(
 		checks++
 		delta := pMs - bMs
 		ok := delta >= int64(minDeltaMs)
+		if ok {
+			// 2-of-2 timing replay verification to suppress transient network jitter.
+			_, _, _, bMs2, bErr2 := doReq(bURL, baselineBody, baselineHeaders)
+			_, _, _, pMs2, pErr2 := doReq(probeURL, probeBody, probeHeaders)
+			if bErr2 != nil || pErr2 != nil {
+				ok = false
+			} else {
+				delta2 := pMs2 - bMs2
+				ok = delta2 >= int64(minDeltaMs)
+			}
+		}
 		if ok {
 			passed++
 		}
@@ -705,4 +747,8 @@ func runGenericInvariantDiff(
 		res.Note = fmt.Sprintf("generic invariant failed (%d/%d assertions): %s", passed, checks, strings.Join(details, "; "))
 	}
 	return res
+}
+
+func normalizeInvariantBody(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }

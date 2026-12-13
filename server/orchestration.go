@@ -506,9 +506,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	s.seedFindingAuditTools()         // 补齐 audit_finding / triage_finding 及 reporter 技能可见性(一次性)
-	// 注：pentest 的默认工具绑定无需迁移——BuiltinToolSeeds 在全新初始化时就把
-	// list_assets/insert_assets/report_finding/list_findings/list_companies 连同
-	// pentest 一起 seed 好了（项目尚无旧库，不做迁移）。
+	s.seedUpgradedAgentToolBindings() // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 }
 
 // refreshBuiltinToolSchemas propagates code schema/description changes on the
@@ -517,7 +515,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v8_hexstrike_burp_openworld"
+	const flag = "tool_schema_refresh_v9_final_closure"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -544,6 +542,41 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[tools] 已刷新 orchestration/platform/hexstrike/burp/openworld 工具 schema 到代码默认(一次性)")
+}
+
+// seedUpgradedAgentToolBindings ensures upgraded DBs receive newly added pentest,
+// retester, and web_burp_send_websocket bindings without clobbering user customizations.
+func (s *Server) seedUpgradedAgentToolBindings() {
+	const flag = "agent_tool_bindings_backfill_v9_final_closure"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	byAgent := map[string][]string{}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if sd.Key == "web_burp_send_websocket" || containsStr(sd.Agents, "pentest") || containsStr(sd.Agents, "retester") {
+			schema, _ := json.Marshal(sd.Schema)
+			agentsJSON, _ := json.Marshal(sd.Agents)
+			_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+			for _, ag := range sd.Agents {
+				if ag == "pentest" || ag == "retester" || sd.Key == "web_burp_send_websocket" {
+					byAgent[ag] = append(byAgent[ag], sd.Key)
+				}
+			}
+		}
+	}
+	for ag, keys := range byAgent {
+		_ = s.m.pg.AddAgentToToolBinding(ag, keys)
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
+func containsStr(list []string, target string) bool {
+	for _, s := range list {
+		if s == target {
+			return true
+		}
+	}
+	return false
 }
 
 // unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by

@@ -851,6 +851,23 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 					req.Header.Set(hk, hvals[0])
 				}
 			}
+			// Auto-apply learned endpoint-scoped winning bypass header tricks if caller didn't override
+			// (avoiding blind host-wide Content-Type mutation on unrelated endpoints).
+			epPathForPolicy := "/"
+			if u != nil && u.Path != "" {
+				epPathForPolicy = u.Path
+			}
+			if bp := GetTaskBlackboard(t.taskID).ActiveBypassPolicyForEndpoint(reqHost, epPathForPolicy); bp != nil {
+				if bp.HeaderTrick != "" {
+					if hk, hv, ok := strings.Cut(bp.HeaderTrick, ":"); ok {
+						hk = strings.TrimSpace(hk)
+						hv = strings.TrimSpace(hv)
+						if hk != "" && req.Header.Get(hk) == "" {
+							req.Header.Set(hk, hv)
+						}
+					}
+				}
+			}
 			prepareSessionHTTPRequest(req, state, args.Headers, true)
 			if t.programHandle != "" && req.Header.Get("X-Bug-Bounty") == "" {
 				req.Header.Set("X-Bug-Bounty", t.programHandle)
@@ -859,7 +876,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			reqClient := *state.client
 			state.mu.Unlock()
 			if prof.ID != "" {
-				if baseTr, ok := reqClient.Transport.(*http.Transport); ok && baseTr != nil {
+				if baseTr := opsec.UnwrapTransport(reqClient.Transport); baseTr != nil {
 					clonedTr := baseTr.Clone()
 					clonedTr.TLSClientConfig = opsec.TLSConfigForProfile(prof, true)
 					reqClient.Transport = clonedTr
@@ -941,59 +958,40 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 						hdrTrick = hk + ": " + hv
 					}
 				}
-				if resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 415 || resp.StatusCode == 422 || resp.StatusCode == 429 || resp.StatusCode >= 500 {
-					fc := ClassifyFailure(resp.StatusCode, respHeaders, bodyPreview)
-					if fc.Class != FailNone {
-						outRes["block_classification"] = fc
-						tb.RecordFailure(fc)
-						tb.RecordAttemptOutcome(AttemptOutcome{
-							Host:            reqHost,
-							WAFVendor:       fc.WAFVendor,
-							EndpointPattern: epPath,
-							ToolName:        "http_request",
-							Class:           fc.Class,
-							Success:         false,
-							Technique:       method + " " + ctSent + " " + hdrTrick,
-							ContentType:     ctSent,
-							HeaderTrick:     hdrTrick,
-							ProxyNode:       proxyURL,
-							IdentityProfile: prof.ID,
-							ElapsedMs:       elapsed,
-							Directive:       fc.Directive,
-							ErrorSample:     bodyPreview,
-						})
-						sumAfter := tb.QueryHostIntelligence(reqHost, epPath)
-						if fc.Class == FailFingerprintBlock || strings.Contains(strings.ToLower(fc.WAFVendor), "cloudflare") || strings.Contains(strings.ToLower(fc.WAFVendor), "akamai") || strings.Contains(strings.ToLower(fc.WAFVendor), "imperva") {
-							nextProf := opsec.RotateTargetProfile(t.taskID, reqHost)
-							outRes["rotated_identity_profile"] = nextProf.ID
-						}
-						if (fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock) && sumAfter.ConsecutiveBlocks >= 2 {
-							if triggerEgressRotate(t.taskID, reqHost, string(fc.Class)) {
-								outRes["egress_rotated"] = true
-							}
+				fc := ClassifyFailureCatchAll(resp.StatusCode, respHeaders, bodyPreview, resp.StatusCode >= 400)
+				if fc.Class != FailNone {
+					outRes["block_classification"] = fc
+					tb.RecordFailure(fc)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            reqHost,
+						WAFVendor:       fc.WAFVendor,
+						EndpointPattern: epPath,
+						ToolName:        "http_request",
+						Class:           fc.Class,
+						Success:         false,
+						Technique:       method + " " + ctSent + " " + hdrTrick,
+						ContentType:     ctSent,
+						HeaderTrick:     hdrTrick,
+						ProxyNode:       proxyURL,
+						IdentityProfile: prof.ID,
+						ElapsedMs:       elapsed,
+						Directive:       fc.Directive,
+						ErrorSample:     bodyPreview,
+					})
+					sumAfter := tb.QueryHostIntelligence(reqHost, epPath)
+					if fc.Class == FailFingerprintBlock || strings.Contains(strings.ToLower(fc.WAFVendor), "cloudflare") || strings.Contains(strings.ToLower(fc.WAFVendor), "akamai") || strings.Contains(strings.ToLower(fc.WAFVendor), "imperva") {
+						nextProf := opsec.RotateTargetProfile(t.taskID, reqHost)
+						outRes["rotated_identity_profile"] = nextProf.ID
+					}
+					if (fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock) && sumAfter.ConsecutiveBlocks >= 2 {
+						if triggerEgressRotate(t.taskID, reqHost, string(fc.Class)) {
+							outRes["egress_rotated"] = true
 						}
 					}
 				} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 					sum := tb.QueryHostIntelligence(reqHost, epPath)
-					if sum.ConsecutiveBlocks > 0 || sum.KnownWAF != "" || ctSent != "" || hdrTrick != "" || proxyURL != "" {
-						clearedCls := tb.LatestFailureClassForHost(reqHost)
-						if clearedCls == FailNone {
-							clearedCls = FailWAFBlock
-						}
-						tb.RecordAttemptOutcome(AttemptOutcome{
-							Host:            reqHost,
-							WAFVendor:       sum.KnownWAF,
-							EndpointPattern: epPath,
-							ToolName:        "http_request",
-							Class:           clearedCls,
-							Success:         true,
-							Technique:       method + " " + ctSent + " " + hdrTrick,
-							ContentType:     ctSent,
-							HeaderTrick:     hdrTrick,
-							ProxyNode:       proxyURL,
-							IdentityProfile: prof.ID,
-							ElapsedMs:       elapsed,
-						})
+					if sum.ConsecutiveBlocks > 0 {
+						tb.RecordBreakthrough(reqHost, sum.KnownWAF, epPath, "http_request", method+" "+ctSent+" "+hdrTrick, "", ctSent, hdrTrick, proxyURL, prof.ID)
 					}
 				}
 			}
@@ -3147,20 +3145,18 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						}
 					}
 				} else if wafAdapted && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != 403 {
-					fHost := extractHostFromRawURL(targetURL)
-					clearedCls := tb.LatestFailureClassForHost(fHost)
-					if clearedCls == FailNone {
-						clearedCls = FailWAFBlock
+					hdrMap := map[string]string{}
+					for hk, hv := range respHeaders {
+						if len(hv) > 0 {
+							hdrMap[hk] = hv[0]
+						}
 					}
-					tb.RecordAttemptOutcome(AttemptOutcome{
-						Host:            fHost,
-						WAFVendor:       lastBypassTrigger,
-						EndpointPattern: targetURL,
-						ToolName:        "fuzz_param",
-						Class:           clearedCls,
-						Success:         true,
-						Technique:       payloadDesc,
-					})
+					if softFC := ClassifyFailure(resp.StatusCode, hdrMap, rawBody); softFC.Class == FailNone {
+						fHost := extractHostFromRawURL(targetURL)
+						tb.RecordBreakthrough(fHost, lastBypassTrigger, targetURL, "fuzz_param", payloadDesc, "", "", "", "", "")
+					} else {
+						tb.RecordFailure(softFC)
+					}
 				}
 
 				if resp.StatusCode != baseStatus && baseStatus != 0 {

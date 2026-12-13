@@ -170,4 +170,12 @@ func TestR7_GoallessChainGuardGoalPrimitiveDedup(t *testing.T) {
 	if matched != 1 {
 		t.Fatalf("expected 1 stored goal_primitive_id intent, got %d", matched)
 	}
+	// Verify production goalless_chain_guard deduplication predicate detects stored primitive and spares distinct ones.
+	tb := agent.NewTaskBlackboard(0)
+	if !hasActiveOrSettledChainIntent(intents, tb, primID, "就绪利用链", "R7 Chain") {
+		t.Fatalf("expected hasActiveOrSettledChainIntent=true for already queued primitive %s", primID)
+	}
+	if hasActiveOrSettledChainIntent(intents, tb, "prim_r7_goal_distinct_999", "就绪利用链", "Other Chain") {
+		t.Fatalf("distinct unqueued primitive must not be falsely deduplicated")
+	}
 }

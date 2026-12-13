@@ -87,7 +87,7 @@ func newScopeControlledDialer(taskID int64, timeout time.Duration, proxyURL stri
 			if serr != nil {
 				host = address
 			}
-			if ip := guard.NormalizeIP(host); ip != nil && taskID > 0 {
+			if ip := guard.NormalizeIP(host); ip != nil {
 				if gov := getOrInitTaskBountyGovernor(taskID); gov != nil {
 					if err := gov.CheckIPScope(ip); err != nil {
 						return fmt.Errorf("dial-time RoE violation: %w", err)
@@ -150,15 +150,19 @@ func (t *ToolSet) buildHTTPClient(jar http.CookieJar, follow, insecure bool, tim
 		if len(via) >= 10 {
 			return fmt.Errorf("stopped after 10 redirects")
 		}
-		if t.taskID > 0 {
-			if allowed, reason := t.checkTaskScope(req.URL.String()); !allowed {
-				return fmt.Errorf("redirect scope violation: %s", reason)
-			}
-			if err := verifyProxiedTargetIPs(req.Context(), t.taskID, req.URL.String()); err != nil {
-				return err
-			}
+		if allowed, reason := t.authorizeWebTarget(req.Context(), req.URL.String()); !allowed {
+			return fmt.Errorf("redirect scope violation: %s", reason)
 		}
-		if t.programProfile != nil {
+		if err := verifyProxiedTargetIPs(req.Context(), t.taskID, req.URL.String()); err != nil {
+			return err
+		}
+		if t != nil && t.dryRun && !isSafeHTTPMethod(req.Method) {
+			return fmt.Errorf("redirect dry-run blocks method %s", req.Method)
+		}
+		if t != nil && t.programProfile != nil {
+			if ex := checkProgramExcluded(req.URL.String(), t.programProfile.Excluded); ex != "" {
+				return fmt.Errorf("redirect program profile excluded (%s)", ex)
+			}
 			if err := checkProgramEgress(req.URL.Hostname(), time.Now(), t.programAllowedHosts, t.programDeniedHosts, t.programWindowStart, t.programWindowEnd, t.programLoc); err != nil {
 				return err
 			}
@@ -203,15 +207,13 @@ func NewTaskScopedHTTPClient(taskID int64, timeout time.Duration, proxyURL strin
 		if len(via) >= 8 {
 			return fmt.Errorf("stopped after 8 redirects")
 		}
-		if taskID > 0 {
-			if gov := getOrInitTaskBountyGovernor(taskID); gov != nil {
-				if allowed, reason := gov.ValidateTarget(req.URL.String()); !allowed {
-					return fmt.Errorf("redirect scope violation: %s", reason)
-				}
+		if gov := getOrInitTaskBountyGovernor(taskID); gov != nil {
+			if allowed, reason := gov.ValidateTarget(req.URL.String()); !allowed {
+				return fmt.Errorf("redirect scope violation: %s", reason)
 			}
-			if err := verifyProxiedTargetIPs(req.Context(), taskID, req.URL.String()); err != nil {
-				return err
-			}
+		}
+		if err := verifyProxiedTargetIPs(req.Context(), taskID, req.URL.String()); err != nil {
+			return err
 		}
 		return nil
 	}

@@ -537,6 +537,7 @@ func isTransientMCPErr(err error) bool {
 		strings.Contains(msg, "broken pipe") ||
 		strings.Contains(msg, "timeout") ||
 		strings.Contains(msg, "http 429") ||
+		strings.Contains(msg, "http 500") ||
 		strings.Contains(msg, "http 502") ||
 		strings.Contains(msg, "http 503") ||
 		strings.Contains(msg, "http 504")
@@ -580,6 +581,7 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 							"capabilities":    map[string]any{},
 							"clientInfo":      map[string]any{"name": "artex", "version": "1.0"},
 						}}, true)
+						_ = c.notify(ctx, "notifications/initialized", nil)
 						continue
 					}
 				}

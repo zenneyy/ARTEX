@@ -3,6 +3,7 @@ package agent
 import (
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Autumn-27/norma/harness"
 )
@@ -14,15 +15,28 @@ import (
 // 每个 agent 的收尾提示词可在后台按需覆盖(存 agents.wrapup_prompt),留空则用这里的
 // 内置默认。仅【提示词正文】可编辑;禁用哪些工具、收尾自身给几轮预算属代码固定策略。
 
-// WrapupOverride, if set, returns the stored wrap-up prompt for an agent key and
-// whether a non-empty one exists. Wired by the server to the agents table (like
-// PromptOverride for system prompts). nil / empty → the built-in default is used.
-var WrapupOverride func(agentKey string) (string, bool)
+var (
+	wrapupMu                     sync.RWMutex
+	wrapupOverrideFn             func(agentKey string) (string, bool)
+	wrapupMaxTurnsOverrideFn     func(agentKey string) (int, bool)
+	wrapupTaskTimeoutOverrideFn  func(agentKey string) (string, bool)
+	wrapupTaskTimeoutTurnsOverFn func(agentKey string) (int, bool)
+)
 
-// WrapupMaxTurnsOverride, if set, returns the admin-configured turn budget for the
-// wrap-up phase of an agent and whether a positive one exists. Wired to the agents
-// table. nil / ≤0 → the built-in per-agent default (wrapupTurnDefaults) is used.
-var WrapupMaxTurnsOverride func(agentKey string) (int, bool)
+// SetWrapupOverrides thread-safely installs DB-backed wrap-up override callbacks.
+func SetWrapupOverrides(
+	promptFn func(agentKey string) (string, bool),
+	turnsFn func(agentKey string) (int, bool),
+	taskTimeoutFn func(agentKey string) (string, bool),
+	taskTimeoutTurnsFn func(agentKey string) (int, bool),
+) {
+	wrapupMu.Lock()
+	wrapupOverrideFn = promptFn
+	wrapupMaxTurnsOverrideFn = turnsFn
+	wrapupTaskTimeoutOverrideFn = taskTimeoutFn
+	wrapupTaskTimeoutTurnsOverFn = taskTimeoutTurnsFn
+	wrapupMu.Unlock()
+}
 
 // 内置默认收尾提示词,按 agent key 索引。worker 复用历史上硬编码的 settleWrapUpPrompt
 // (定义在 worker.go),planner/mainagent 各有一版;未命中的(自定义 agent)走通用兜底。
@@ -75,12 +89,15 @@ func WrapupTurnsDefault(agentKey string) int {
 // resolveWrapup returns the effective wrap-up prompt: the DB override (if set and
 // non-empty) over the built-in default (falling back from worker_<role> -> worker).
 func resolveWrapup(agentKey string) string {
-	if WrapupOverride != nil {
-		if t, ok := WrapupOverride(agentKey); ok && strings.TrimSpace(t) != "" {
+	wrapupMu.RLock()
+	fn := wrapupOverrideFn
+	wrapupMu.RUnlock()
+	if fn != nil {
+		if t, ok := fn(agentKey); ok && strings.TrimSpace(t) != "" {
 			return t
 		}
 		if strings.HasPrefix(agentKey, "worker_") {
-			if t, ok := WrapupOverride("worker"); ok && strings.TrimSpace(t) != "" {
+			if t, ok := fn("worker"); ok && strings.TrimSpace(t) != "" {
 				return t
 			}
 		}
@@ -91,12 +108,15 @@ func resolveWrapup(agentKey string) string {
 // resolveWrapupTurns returns the effective wrap-up turn budget: a positive DB
 // override over the built-in per-agent default (falling back from worker_<role> -> worker).
 func resolveWrapupTurns(agentKey string) int {
-	if WrapupMaxTurnsOverride != nil {
-		if v, ok := WrapupMaxTurnsOverride(agentKey); ok && v > 0 {
+	wrapupMu.RLock()
+	fn := wrapupMaxTurnsOverrideFn
+	wrapupMu.RUnlock()
+	if fn != nil {
+		if v, ok := fn(agentKey); ok && v > 0 {
 			return v
 		}
 		if strings.HasPrefix(agentKey, "worker_") {
-			if v, ok := WrapupMaxTurnsOverride("worker"); ok && v > 0 {
+			if v, ok := fn("worker"); ok && v > 0 {
 				return v
 			}
 		}
@@ -159,13 +179,6 @@ func wrapupSettlement(agentKey string, disabledTools []string) *harness.Settleme
 // "整个任务到点、即将结束"。语义常相反（尤其 planner：per-run 说"别停继续规划"，
 // 任务超时说"到点停止规划、做最后判定"）。只给 worker/planner 配置。
 
-// WrapupTaskTimeoutOverride / …TurnsOverride：任务超时收尾词与轮数的 DB 覆盖
-// （wire 到 agents.task_timeout_wrapup_prompt / _max_turns，仅 worker/planner）。
-var (
-	WrapupTaskTimeoutOverride      func(agentKey string) (string, bool)
-	WrapupTaskTimeoutTurnsOverride func(agentKey string) (int, bool)
-)
-
 var taskTimeoutWrapupDefaults = map[string]string{
 	"worker":  workerTaskTimeoutDefault,
 	"planner": plannerTaskTimeoutDefault,
@@ -188,12 +201,15 @@ func TaskTimeoutWrapupDefault(agentKey string) string {
 
 // resolveTaskTimeoutWrapup：DB 覆盖(非空) > 内置默认（worker_<role> 回退 worker）。
 func resolveTaskTimeoutWrapup(agentKey string) string {
-	if WrapupTaskTimeoutOverride != nil {
-		if t, ok := WrapupTaskTimeoutOverride(agentKey); ok && strings.TrimSpace(t) != "" {
+	wrapupMu.RLock()
+	fn := wrapupTaskTimeoutOverrideFn
+	wrapupMu.RUnlock()
+	if fn != nil {
+		if t, ok := fn(agentKey); ok && strings.TrimSpace(t) != "" {
 			return t
 		}
 		if strings.HasPrefix(agentKey, "worker_") {
-			if t, ok := WrapupTaskTimeoutOverride("worker"); ok && strings.TrimSpace(t) != "" {
+			if t, ok := fn("worker"); ok && strings.TrimSpace(t) != "" {
 				return t
 			}
 		}
@@ -202,12 +218,15 @@ func resolveTaskTimeoutWrapup(agentKey string) string {
 }
 
 func resolveTaskTimeoutTurns(agentKey string) int {
-	if WrapupTaskTimeoutTurnsOverride != nil {
-		if v, ok := WrapupTaskTimeoutTurnsOverride(agentKey); ok && v > 0 {
+	wrapupMu.RLock()
+	fn := wrapupTaskTimeoutTurnsOverFn
+	wrapupMu.RUnlock()
+	if fn != nil {
+		if v, ok := fn(agentKey); ok && v > 0 {
 			return v
 		}
 		if strings.HasPrefix(agentKey, "worker_") {
-			if v, ok := WrapupTaskTimeoutTurnsOverride("worker"); ok && v > 0 {
+			if v, ok := fn("worker"); ok && v > 0 {
 				return v
 			}
 		}

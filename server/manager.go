@@ -27,6 +27,7 @@ import (
 	"github.com/Autumn-27/artex/honeyguard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/mihomo"
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/port_oast"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/vulnintel"
@@ -612,6 +613,9 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	ensureLLMQuotaSchema(pg)
+	if err := opsec.EnsureIdentityHome(filepath.Join(dir, "opsec_identities")); err != nil {
+		log.Printf("[opsec] init identity home: %v", err)
+	}
 	mihomoMgr := mihomo.New(dir)
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, interceptor: intercept.New(pg), mihomo: mihomoMgr}
 	m.lifeCtx, m.lifeCancel = context.WithCancel(context.Background())
@@ -1044,24 +1048,53 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	m.webSearchBackend = backend
 	m.mu.Unlock()
 	if braveKey != nil {
-		if err := m.pg.SetSetting(settingBraveKey, *braveKey); err != nil {
+		bk := *braveKey
+		storedBK := bk
+		if storedBK != "" {
+			config.RegisterSecret(storedBK)
+			sealedBK, err := pgdb.SealSecret(storedBK)
+			if err != nil {
+				return fmt.Errorf("seal brave api_key: %w", err)
+			}
+			storedBK = sealedBK
+		}
+		if err := m.pg.SetSetting(settingBraveKey, storedBK); err != nil {
 			return err
 		}
 		m.mu.Lock()
-		m.braveKey = *braveKey
+		m.braveKey = bk
 		m.mu.Unlock()
 	}
 	if tavilyKey != nil {
-		if err := m.pg.SetSetting(settingTavilyKey, *tavilyKey); err != nil {
+		tk := *tavilyKey
+		storedTK := tk
+		if storedTK != "" {
+			config.RegisterSecret(storedTK)
+			sealedTK, err := pgdb.SealSecret(storedTK)
+			if err != nil {
+				return fmt.Errorf("seal tavily api_key: %w", err)
+			}
+			storedTK = sealedTK
+		}
+		if err := m.pg.SetSetting(settingTavilyKey, storedTK); err != nil {
 			return err
 		}
 		m.mu.Lock()
-		m.tavilyKey = *tavilyKey
+		m.tavilyKey = tk
 		m.mu.Unlock()
 	}
 	if proxy != nil {
 		p := strings.TrimSpace(*proxy)
-		if err := m.pg.SetSetting(settingWebSearchProxy, p); err != nil {
+		storedP := p
+		if storedP != "" {
+			config.RegisterSecret(storedP)
+			sealedP, err := pgdb.SealSecret(storedP)
+			if err != nil {
+				return fmt.Errorf("seal web search proxy: %w", err)
+			}
+			storedP = sealedP
+		}
+		if err := m.pg.SetSetting(settingWebSearchProxy, storedP); err != nil {
 			return err
 		}
 		m.mu.Lock()
@@ -1607,10 +1640,8 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 			}
 		}
 		fc := agent.ClassifyFailureCatchAll(0, nil, bodySample, true)
-		if fc.Class == agent.FailNone || fc.Class == agent.FailUnclassifiedBarrier {
-			if class == "blocked" && fc.Class == agent.FailNone {
-				fc.Class = agent.FailWAFBlock
-			}
+		if class == "blocked" && fc.Class == agent.FailUnclassifiedBarrier {
+			fc.Class = agent.FailWAFBlock
 		}
 		tb.RecordFailure(fc)
 		tb.RecordAttemptOutcome(agent.AttemptOutcome{

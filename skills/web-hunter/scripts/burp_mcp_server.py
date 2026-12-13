@@ -13,11 +13,15 @@ import difflib
 import gzip
 import hashlib
 import http.client
+import ipaddress
 import json
 import math
 import os
+import random
 import re
 import socket
+import ssl
+import struct
 import sys
 import tempfile
 import time
@@ -585,6 +589,21 @@ TOOLS_MANIFEST = [
                 "scope_json": {"type": "object", "description": "Target scope configuration object for action=push_scope_config."}
             },
             "required": ["action"]
+        }
+    },
+    {
+        "name": "burp_send_websocket",
+        "description": "Send a WebSocket message to an authorized ws:// or wss:// endpoint via Official Burp MCP or scoped native RFC 6455 handshake.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string", "description": "Target ws:// or wss:// URL."},
+                "message": {"type": "string", "description": "Payload frame text to transmit."},
+                "headers": {"type": "object", "description": "Optional handshake headers."},
+                "origin": {"type": "string", "description": "Optional Origin header (e.g. for CSWSH verification)."},
+                "timeout_sec": {"type": "number", "description": "Read timeout in seconds."}
+            },
+            "required": ["url"]
         }
     },
     {
@@ -1627,8 +1646,7 @@ def handle_burp_send_repeater(args):
             "sse_events": captured["sse_events"],
         }
 
-    _enforce_program_profile(target_full_url, method=method)
-    _shared_check_ssrf_url(target_full_url)
+    _check_burp_target_url(target_full_url, method=method, skip_dns=True)
     try:
         if not _probe_tcp(proxy_host, proxy_port, timeout=0.25):
             raise ConnectionRefusedError(f"Burp proxy {proxy_host}:{proxy_port} not listening")
@@ -1646,6 +1664,7 @@ def handle_burp_send_repeater(args):
                 "proxy_url": proxy_url,
                 "proxied_through_burp": True,
                 "repeater_tab_created": tab_created,
+                "macro_extracted": macro_extracted,
                 "response": _build_resp_payload(resp.status, resp.reason, captured),
             }
     except urllib.error.HTTPError as e:
@@ -1656,12 +1675,12 @@ def handle_burp_send_repeater(args):
             "proxy_url": proxy_url,
             "proxied_through_burp": True,
             "repeater_tab_created": tab_created,
+            "macro_extracted": macro_extracted,
             "response": _build_resp_payload(e.code, e.reason, captured),
         }
     except Exception as e:
         try:
-            _enforce_program_profile(target_full_url, method=method)
-            _shared_check_ssrf_url(target_full_url)
+            _check_burp_target_url(target_full_url, method=method)
             opener_direct = urllib.request.build_opener(_ScopedRedirectHandler())
             req = urllib.request.Request(target_full_url, data=body_bytes, headers=header_dict, method=method)
             with opener_direct.open(req, timeout=10) as resp:
@@ -1670,6 +1689,7 @@ def handle_burp_send_repeater(args):
                     "status": "fallback_direct",
                     "proxied_through_burp": False,
                     "proxy_error": str(e),
+                    "macro_extracted": macro_extracted,
                     "response": _build_resp_payload(resp.status, resp.reason, captured),
                 }
         except urllib.error.HTTPError as direct_http_err:
@@ -1678,6 +1698,7 @@ def handle_burp_send_repeater(args):
                 "status": "fallback_direct",
                 "proxied_through_burp": False,
                 "proxy_error": str(e),
+                "macro_extracted": macro_extracted,
                 "response": _build_resp_payload(direct_http_err.code, direct_http_err.reason, captured),
             }
         except Exception as direct_err:
@@ -2604,7 +2625,9 @@ def handle_burp_compare(args):
 
     # Structural HTML DOM diff (strips volatile nonces/UUIDs/timestamps before tag-skeleton comparison)
     dom_diff = None
-    if "<html" in a["body"].lower() or "<div" in a["body"].lower() or "<form" in a["body"].lower():
+    low_a = a["body"].lower()
+    low_b = b["body"].lower()
+    if any(tag in low_a or tag in low_b for tag in ("<html", "<div", "<form", "<body")):
         def _dom_skeleton(html_text):
             cleaned = re.sub(r'(?i)(nonce|csrf|_token|timestamp|value)=["\'][^"\']{6,}["\']', r'\1="VOLATILE"', html_text)
             cleaned = re.sub(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'UUID', cleaned)
@@ -2744,7 +2767,13 @@ def handle_burp_analyze_tokens(args):
     p1 = (bit_str.count("1") / n_bits) if n_bits else 0.5
     expected_runs = round(1.0 + 2.0 * n_bits * p1 * (1.0 - p1), 2) if n_bits else 0.0
     bit_autocorr = round((same_adj - (runs_count - 1)) / max(1, n_bits - 1), 4) if n_bits > 1 else 0.0
-    nist_runs_pass = abs(bit_autocorr) < 0.35 if n_bits >= 64 else True
+    # NIST SP 800-22 Section 2.3 Runs Test p-value using complementary error function erfc()
+    nist_runs_pvalue = 1.0
+    if n_bits >= 64 and 0.0 < p1 < 1.0:
+        denom = 2.0 * math.sqrt(2.0 * n_bits) * p1 * (1.0 - p1)
+        if denom > 0:
+            nist_runs_pvalue = round(math.erfc(abs(runs_count - 2.0 * n_bits * p1 * (1.0 - p1)) / denom), 6)
+    nist_runs_pass = (nist_runs_pvalue >= 0.01 and abs(bit_autocorr) < 0.35) if n_bits >= 64 else True
 
     if numeric_seq_detected or unique_count < len(tokens) or effective_bits < 32 or not fips_monobit_ok or not nist_runs_pass:
         verdict = "WEAK"
@@ -2768,6 +2797,7 @@ def handle_burp_analyze_tokens(args):
         "fips_monobit_pass": fips_monobit_ok,
         "nist_runs_count": runs_count,
         "nist_runs_expected": expected_runs,
+        "nist_runs_pvalue": nist_runs_pvalue,
         "nist_longest_run_ones": longest_ones,
         "bit_autocorrelation_lag1": bit_autocorr,
         "nist_runs_pass": nist_runs_pass,
@@ -3014,19 +3044,23 @@ def handle_burp_verify_issue(args):
                 evidence_notes.append(f"Collaborator recorded {oob_hits} out-of-band interaction(s) for payload {collab_id}.")
         if verdict != "verified":
             body_l = str(base_resp.get("body", "") or "").lower()
-            if any(ind in body_l for ind in ("ami-id", "instance-id", "accesskeyid", "secretaccesskey", "computemetadata", "169.254.169.254")):
+            meta_hits = [ind for ind in ("ami-id", "instance-id", "accesskeyid", "secretaccesskey", "computemetadata") if ind in body_l]
+            if len(meta_hits) >= 2 or ("ami-" in body_l and "169.254.169.254" not in body_l):
                 verdict = "verified"
                 confidence = "firm"
-                evidence_notes.append("Cloud metadata / internal SSRF proof markers present in response.")
+                evidence_notes.append(f"Multiple cloud metadata fields present in response: {meta_hits}.")
             else:
-                evidence_notes.append("No confirmed OOB Collaborator callback or internal proof marker observed.")
+                evidence_notes.append("No confirmed OOB Collaborator callback or multi-field internal metadata response observed.")
 
     elif issue_type in ("sqli", "ssti", "xss", "open_redirect", "cmdi", "rce"):
         param = str(args.get("param", "") or "").strip()
         location = str(args.get("location", "auto") or "auto").strip().lower()
+        ssti_a, ssti_b = random.randint(313, 699), random.randint(419, 799)
+        ssti_prod = str(ssti_a * ssti_b)
+        ssti_expr = f"{ssti_a}*{ssti_b}"
         probe_val = {
             "sqli": "' OR '1'='1",
-            "ssti": "{{7*7}}",
+            "ssti": f"{{{{{ssti_expr}}}}}",
             "xss": "<artex_xss_verify>",
             "open_redirect": "https://evil-artex-redirect.example",
             "cmdi": ";sleep 3;",
@@ -3085,54 +3119,80 @@ def handle_burp_verify_issue(args):
                 resp_f = dict(_send(r_f).get("response") or {})
                 cmp_res = handle_burp_compare({"response_a": resp_t, "response_b": resp_f})
                 proof_raw, proof_resp = r_t, resp_t
-                sql_err_rx = re.compile(r"(sql syntax|pg_query|sqlite|ora-\d+|mysql|odbc|syntax error at or near)", re.I)
-                if cmp_res.get("significant_difference") or sql_err_rx.search(str(resp_t.get("body", "")) + str(resp_f.get("body", ""))):
+                sql_err_rx = re.compile(r"(you have an error in your sql syntax|sqlstate\[|pg_query|sqlite3\.|ora-\d{5}|syntax error at or near|psycopg2\.|pymysql\.)", re.I)
+                base_body_s = str(base_resp.get("body", "") or "")
+                probe_err_hit = bool(sql_err_rx.search(str(resp_t.get("body", "")) + str(resp_f.get("body", "")))) and not bool(sql_err_rx.search(base_body_s))
+                bool_diff_confirmed = False
+                if cmp_res.get("significant_difference"):
+                    # 2-of-2 boolean replay confirmation against dynamic noise
+                    resp_t2 = dict(_send(r_t).get("response") or {})
+                    resp_f2 = dict(_send(r_f).get("response") or {})
+                    cmp_res2 = handle_burp_compare({"response_a": resp_t2, "response_b": resp_f2})
+                    bool_diff_confirmed = bool(cmp_res2.get("significant_difference"))
+                if probe_err_hit or bool_diff_confirmed:
                     verdict = "verified"
                     confidence = "firm"
-                    evidence_notes.append("Boolean true/false SQLi probes or SQL error fingerprint diverged repeatably.")
+                    evidence_notes.append("Boolean true/false 2/2 SQLi probes or differential SQL error signature confirmed.")
                 else:
-                    # Time-based SQLi fallback check
+                    # Time-based SQLi 2-of-2 fallback check
                     base_ms = float(base_resp.get("elapsed_ms") or 0)
                     r_time = _build_mutated_req(f"{orig_val}' OR (SELECT 1 FROM PG_SLEEP(3))--")
                     t0 = time.monotonic()
                     resp_time = dict(_send(r_time).get("response") or {})
                     dt_ms = (time.monotonic() - t0) * 1000.0
+                    dt_ms2 = 0.0
                     if dt_ms >= max(2800.0, base_ms + 2500.0):
+                        t1 = time.monotonic()
+                        _ = _send(r_time)
+                        dt_ms2 = (time.monotonic() - t1) * 1000.0
+                    if dt_ms >= max(2800.0, base_ms + 2500.0) and dt_ms2 >= max(2800.0, base_ms + 2500.0):
                         proof_raw, proof_resp = r_time, resp_time
                         verdict, confidence = "verified", "firm"
-                        evidence_notes.append(f"Time-based SQLi sleep delayed response to {dt_ms:.0f}ms (baseline {base_ms:.0f}ms).")
+                        evidence_notes.append(f"Time-based SQLi 2/2 sleep delayed responses ({dt_ms:.0f}ms, {dt_ms2:.0f}ms vs baseline {base_ms:.0f}ms).")
                     else:
                         verdict = "false_positive"
-                        evidence_notes.append("SQLi boolean & timing differentials did not reproduce cleanly.")
+                        evidence_notes.append("SQLi boolean & timing differentials did not reproduce cleanly (2/2 required).")
             elif issue_type in ("cmdi", "rce"):
                 base_ms = float(base_resp.get("elapsed_ms") or 0)
                 proof_raw = _build_mutated_req(probe_val)
                 t0 = time.monotonic()
                 proof_resp = dict(_send(proof_raw).get("response") or {})
                 dt_ms = (time.monotonic() - t0) * 1000.0
+                dt_ms2 = 0.0
                 if dt_ms >= max(2800.0, base_ms + 2500.0):
+                    t1 = time.monotonic()
+                    _ = _send(proof_raw)
+                    dt_ms2 = (time.monotonic() - t1) * 1000.0
+                if dt_ms >= max(2800.0, base_ms + 2500.0) and dt_ms2 >= max(2800.0, base_ms + 2500.0):
                     verdict, confidence = "verified", "firm"
-                    evidence_notes.append(f"Time-based command injection sleep delayed response to {dt_ms:.0f}ms.")
+                    evidence_notes.append(f"Time-based command injection 2/2 sleep delayed responses ({dt_ms:.0f}ms, {dt_ms2:.0f}ms).")
                 else:
                     verdict = "false_positive"
-                    evidence_notes.append("Time-based command injection did not delay response.")
+                    evidence_notes.append("Time-based command injection did not delay response repeatably (2/2).")
             else:
                 proof_raw = _build_mutated_req(probe_val)
                 proof_resp = dict(_send(proof_raw).get("response") or {})
                 b_txt = str(proof_resp.get("body", "") or "")
+                base_txt = str(base_resp.get("body", "") or "")
                 loc = ""
+                ct_resp = ""
                 for hk, hv in (proof_resp.get("headers") or {}).items():
-                    if str(hk).lower() == "location":
-                        loc = str(hv)
-                if issue_type == "ssti" and "49" in b_txt and "{{7*7}}" not in str(base_resp.get("body", "")):
+                    hkl = str(hk).lower()
+                    if hkl == "location":
+                        loc = str(hv).strip()
+                    elif hkl == "content-type":
+                        ct_resp = str(hv).lower()
+                is_html_ct = (not ct_resp) or ("html" in ct_resp) or ("svg" in ct_resp) or ("xhtml" in ct_resp)
+                loc_host = (urlparse(loc).hostname or "").lower() if loc else ""
+                if issue_type == "ssti" and ssti_prod in b_txt and ssti_prod not in base_txt and ssti_expr not in b_txt:
                     verdict, confidence = "verified", "certain"
-                    evidence_notes.append("Evaluated SSTI arithmetic expression {{7*7}} -> 49 confirmed.")
-                elif issue_type == "xss" and "<artex_xss_verify>" in b_txt:
+                    evidence_notes.append(f"Evaluated SSTI arithmetic expression {{{{{ssti_expr}}}}} -> {ssti_prod} confirmed.")
+                elif issue_type == "xss" and "<artex_xss_verify>" in b_txt and is_html_ct:
                     verdict, confidence = "verified", "firm"
-                    evidence_notes.append("Unencoded HTML tag canary <artex_xss_verify> reflected in response body.")
-                elif issue_type == "open_redirect" and "evil-artex-redirect.example" in loc:
+                    evidence_notes.append("Unencoded HTML tag canary <artex_xss_verify> reflected in HTML/markup response body.")
+                elif issue_type == "open_redirect" and loc_host == "evil-artex-redirect.example":
                     verdict, confidence = "verified", "certain"
-                    evidence_notes.append(f"Open redirect confirmed in Location header: {loc}")
+                    evidence_notes.append(f"Open redirect confirmed in Location header hostname: {loc}")
                 else:
                     verdict = "false_positive"
                     evidence_notes.append(f"Probe payload for {issue_type} did not trigger verification oracle.")
@@ -3417,9 +3477,8 @@ def handle_burp_scan_control(args):
     rest_url = get_rest_url()
     if action in ("task_engine_get", "task_engine_set"):
         if action == "task_engine_get":
-            ok, mcp_url, payload, err = _call_official_burp_mcp("get_active_editor_contents", {}, timeout=4.0)
-            ok2, mcp_url2, payload2, err2 = _call_official_burp_mcp("set_task_execution_engine_state", {"running": bool(args.get("enabled", True))} if "enabled" in args else {}, timeout=4.0)
-            return {"status": "ok" if (ok or ok2) else "unavailable", "mcp_url": mcp_url2 or mcp_url, "result": payload2 or payload, "error": err2 or err}
+            ok, mcp_url, payload, err = _call_official_burp_mcp("get_task_execution_engine_state", {}, timeout=4.0)
+            return {"status": "ok" if ok else "unavailable", "mcp_url": mcp_url, "result": payload if ok else None, "error": err}
         enabled = bool(args.get("enabled", True))
         ok, mcp_url, payload, err = _call_official_burp_mcp("set_task_execution_engine_state", {"running": enabled}, timeout=5.0)
         return {"status": "updated" if ok else "unavailable", "enabled": enabled, "mcp_url": mcp_url, "result": payload, "error": err}
@@ -3502,10 +3561,155 @@ def handle_burp_mcp_passthrough(args):
     return {"status": "ok" if ok else "unavailable", "mcp_tool": mcp_tool, "mcp_url": mcp_url, "result": payload if ok else None, "error": err}
 
 
+def handle_burp_send_websocket(args):
+    ws_url = str(args.get("url", "") or "").strip()
+    message = str(args.get("message", "") or "")
+    extra_headers = args.get("headers") or {}
+    origin = str(args.get("origin", "") or "").strip()
+    timeout_sec = max(1.0, min(float(args.get("timeout_sec", 6.0) or 6.0), 20.0))
+    if not ws_url:
+        return {"error": "url (ws:// or wss://) is required"}
+    parsed = urlparse(ws_url)
+    if parsed.scheme not in ("ws", "wss"):
+        return {"error": f"Unsupported WebSocket scheme: {parsed.scheme!r} (expected ws or wss)"}
+    http_equiv = ("https://" if parsed.scheme == "wss" else "http://") + parsed.netloc + (parsed.path or "/")
+    _check_burp_target_url(http_equiv, method="POST")
+
+    # 1. Try Official Burp MCP WebSocket relay when connected
+    ok, mcp_url, payload, _ = _call_official_burp_mcp(
+        "send_websocket_message",
+        {"url": ws_url, "message": message, "headers": extra_headers, "origin": origin},
+        timeout=min(timeout_sec, 6.0),
+    )
+    if ok:
+        return {"status": "success", "source": "official_burp_mcp", "mcp_url": mcp_url, "result": payload}
+
+    # 2. Scoped native RFC 6455 WebSocket handshake + masked text frame exchange
+    host = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+    path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+    ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+    if any(ch in path or ch in origin for ch in ("\r", "\n", "\x00")):
+        return {"error": "CRLF/control character rejected in WebSocket target or origin"}
+    hdrs = [
+        f"GET {path} HTTP/1.1",
+        f"Host: {parsed.netloc}",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        f"Sec-WebSocket-Key: {ws_key}",
+        "Sec-WebSocket-Version: 13",
+    ]
+    if origin:
+        hdrs.append(f"Origin: {origin}")
+    if isinstance(extra_headers, dict):
+        for hk, hv in extra_headers.items():
+            hks, hvs = str(hk), str(hv)
+            if any(ch in hks or ch in hvs for ch in ("\r", "\n", "\x00")):
+                return {"error": f"CRLF/control character rejected in WebSocket header {hks!r}"}
+            kl = hks.strip().lower()
+            if kl and kl not in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version"):
+                hdrs.append(f"{hks}: {hvs}")
+    raw_hs = ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8")
+
+    # Resolve & verify safe IP before dialing (eliminating DNS rebinding window)
+    _check_burp_target_url(http_equiv, method="POST")
+    dial_host = host
+    try:
+        resolved_ips = [ai[4][0] for ai in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM) if ai[4]]
+        if resolved_ips:
+            _shared_check_ssrf_host(resolved_ips[0], allow_internal=_allow_internal())
+            dial_host = resolved_ips[0]
+    except Exception:
+        dial_host = host
+    raw_sock = socket.create_connection((dial_host, port), timeout=timeout_sec)
+    sock = raw_sock
+    try:
+        if parsed.scheme == "wss":
+            ctx_tls = ssl.create_default_context()
+            if os.environ.get("BURP_INSECURE_TLS", "").strip() == "1" or bool(args.get("insecure")):
+                ctx_tls.check_hostname = False
+                ctx_tls.verify_mode = ssl.CERT_NONE
+            sock = ctx_tls.wrap_socket(raw_sock, server_hostname=host)
+        sock.settimeout(timeout_sec)
+        sock.sendall(raw_hs)
+        hs_buf = b""
+        while b"\r\n\r\n" not in hs_buf and len(hs_buf) < 16384:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            hs_buf += chunk
+        hs_head = hs_buf.split(b"\r\n\r\n", 1)[0].decode("latin-1", errors="replace")
+        status_line = hs_head.splitlines()[0] if hs_head else ""
+        if " 101 " not in status_line:
+            return {"status": "handshake_rejected", "source": "native_rfc6455", "status_line": status_line, "handshake_headers": hs_head[:2000]}
+
+        # Send masked RFC 6455 text frame (FIN=1, opcode=0x1)
+        payload_bytes = message.encode("utf-8")
+        mask_key = os.urandom(4)
+        masked = bytes(payload_bytes[i] ^ mask_key[i % 4] for i in range(len(payload_bytes)))
+        plen = len(payload_bytes)
+        if plen < 126:
+            frame_hdr = struct.pack("!BB", 0x81, 0x80 | plen)
+        elif plen < 65536:
+            frame_hdr = struct.pack("!BBH", 0x81, 0x80 | 126, plen)
+        else:
+            frame_hdr = struct.pack("!BBQ", 0x81, 0x80 | 127, plen)
+        sock.sendall(frame_hdr + mask_key + masked)
+
+        # Read bounded response frame(s)
+        sock.settimeout(min(timeout_sec, 3.0))
+        reply_raw = hs_buf.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in hs_buf else b""
+        try:
+            more = sock.recv(65536)
+            if more:
+                reply_raw += more
+        except socket.timeout:
+            pass
+
+        decoded_msgs = []
+        idx = 0
+        while idx + 2 <= len(reply_raw) and len(decoded_msgs) < 8:
+            b1, b2 = reply_raw[idx], reply_raw[idx + 1]
+            opcode = b1 & 0x0F
+            is_masked = bool(b2 & 0x80)
+            flen = b2 & 0x7F
+            pos = idx + 2
+            if flen == 126 and pos + 2 <= len(reply_raw):
+                flen = struct.unpack("!H", reply_raw[pos:pos + 2])[0]
+                pos += 2
+            elif flen == 127 and pos + 8 <= len(reply_raw):
+                flen = struct.unpack("!Q", reply_raw[pos:pos + 8])[0]
+                pos += 8
+            mkey = b""
+            if is_masked and pos + 4 <= len(reply_raw):
+                mkey = reply_raw[pos:pos + 4]
+                pos += 4
+            if pos + flen > len(reply_raw):
+                break
+            fdata = reply_raw[pos:pos + flen]
+            if is_masked and mkey:
+                fdata = bytes(fdata[i] ^ mkey[i % 4] for i in range(len(fdata)))
+            decoded_msgs.append({"opcode": opcode, "text": fdata.decode("utf-8", errors="replace")[:4000]})
+            idx = pos + flen
+        return {
+            "status": "success",
+            "source": "native_rfc6455",
+            "status_line": status_line,
+            "sent_bytes": len(payload_bytes),
+            "received_frames": decoded_msgs,
+        }
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
 TOOL_HANDLERS = {
     "burp_status": handle_burp_status,
     "burp_get_proxy_history": handle_burp_get_proxy_history,
     "burp_get_websocket_history": handle_burp_get_websocket_history,
+    "burp_send_websocket": handle_burp_send_websocket,
     "burp_send_repeater": handle_burp_send_repeater,
     "burp_send_intruder": handle_burp_send_intruder,
     "burp_active_scan": handle_burp_active_scan,

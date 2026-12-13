@@ -24,6 +24,7 @@ const (
 	dimRace       = "race"
 	dimParserDiff = "parser-diff"
 	dimXSS        = "xss"
+	dimChain      = "exploit-chain"
 )
 
 var dimensionAliases = map[string]string{
@@ -43,6 +44,7 @@ var dimensionAliases = map[string]string{
 	"info-leak": "info-leak", "infoleak": "info-leak", "secret": "info-leak", "sourcemap": "info-leak", "信息泄露": "info-leak",
 	"race": "race", "toctou": "race", "concurrency": "race", "竞态": "race",
 	"parser-diff": "parser-diff", "smuggling": "parser-diff", "desync": "parser-diff", "normalization": "parser-diff", "解析差异": "parser-diff",
+	"exploit-chain": "exploit-chain", "exploit_chain": "exploit-chain", "chain": "exploit-chain", "利用链": "exploit-chain",
 }
 
 // dimensionInferRules 按优先级从高到低匹配 summary。
@@ -81,6 +83,11 @@ func normalizeDimension(s string) string {
 		if d, ok := dimensionAliases[strings.TrimSpace(part)]; ok {
 			return d
 		}
+	}
+	// Preserve clean open-world custom dimension tokens (e.g. web3-defi, business-logic, ai-injection)
+	// instead of silently dropping them.
+	if len(s) >= 2 && len(s) <= 48 && !strings.ContainsAny(s, " \t\n/\\") {
+		return strings.ReplaceAll(s, "_", "-")
 	}
 	return ""
 }

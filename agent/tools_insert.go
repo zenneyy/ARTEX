@@ -75,6 +75,10 @@ func (t *ToolSet) SetAssetStore(as *db.AssetStore, cs *db.CompanyStore) {
 	t.cs = cs
 }
 
+func (t *ToolSet) SetExplorationStore(ts *db.ExplorationStore) {
+	t.ts = ts
+}
+
 // assetInputItem is one element of the insert_assets "assets" array.
 type assetInputItem struct {
 	Type string `json:"type"` // root_domain|ip|subdomain|app|service|endpoint
@@ -782,6 +786,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.webAuditProtocol(),
 		t.webBurpCoverageSync(),
 		t.webBurpGetSitemap(),
+		t.webBurpSendWebSocket(),
 		t.webBurpManageBCheck(),
 		t.webBurpTaskControl(),
 		t.webBurpProjectOptions(),

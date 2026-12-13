@@ -46,7 +46,7 @@ url 可以是入口 HTML（提取 <script src>）或 .js 文件本体。
 每行输出一个 JSON 事件；最后一行 type=summary。仅标准库；
 http(s)_proxy 环境变量自动生效（流量走记录代理）；证书校验关闭（同 curl -k）。
 """
-import sys, os, json, re, base64, ssl, zlib, ipaddress, socket, urllib.request, urllib.parse
+import sys, os, json, re, math, base64, ssl, zlib, ipaddress, socket, urllib.request, urllib.parse
 
 def _load_artex_guard():
     cands = []
@@ -711,12 +711,37 @@ def dom_xss_scan(text, src, max_hits=15):
                                     return hits
     return hits
 
+_PLACEHOLDER_SECRET_RE = re.compile(
+    r'(?:example|placeholder|your[_-]|changeme|replace[_-]?me|dummy|sample|test[_-]?key|xxxx|12345678|abcdef)',
+    re.I,
+)
+
+def _shannon_entropy(s):
+    if not s:
+        return 0.0
+    counts = {}
+    for ch in s:
+        counts[ch] = counts.get(ch, 0) + 1
+    n = len(s)
+    ent = 0.0
+    for c in counts.values():
+        p = c / n
+        ent -= p * math.log2(p)
+    return ent
+
 def secret_scan(text, src):
     hits = {}
     for label, pat in SECRET_PATTERNS:
         m = pat.search(text)
         if m:
             s = m.group(0)[:120]
+            val = m.group(1) if m.lastindex and m.lastindex >= 1 else s
+            if "AKIAIOSFODNN7EXAMPLE" in s or _PLACEHOLDER_SECRET_RE.search(val):
+                continue
+            if label in ("generic_secret_kv", "ak_sk_kv") and len(set(val)) < 6:
+                continue
+            if label == "generic_secret_kv" and _shannon_entropy(val) < 3.0:
+                continue
             hits[label] = s
     if hits:
         emit({"type": "secrets", "source": src, "hits": hits,

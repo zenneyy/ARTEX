@@ -62,12 +62,26 @@ func (s *Server) initBurpSettings() {
 		if s.m.assets != nil {
 			t.SetAssetStore(s.m.assets, s.m.assets.Companies())
 		}
+		if t.TaskID() > 0 {
+			if tk, ok := s.m.Task(strconv.FormatInt(t.TaskID(), 10)); ok && tk != nil && tk.Store != nil {
+				t.SetExplorationStore(tk.Store)
+			}
+		}
 		if s.m.pg != nil && t.TaskID() > 0 {
 			if prof, found, err := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(t.TaskID(), 10)); err == nil && found && prof != nil {
 				t.SetProgramProfile(prof)
 			}
 		}
 	})
+	// Re-apply configured Burp upstream MITM proxy chain now that BurpConfigResolver is live
+	// (prevents boot-order fallback to hardcoded :8080 when burp_auto_chain=true with custom host/proxy_url).
+	if s.m.traffic != nil && s.m.pg.GetBool(settingBurpAutoChain, false) {
+		if pURL := agent.DefaultBurpProxyURL(); pURL != "" {
+			if err := s.m.traffic.SetUpstreamProxy(pURL); err == nil {
+				_ = s.m.pg.SetSetting(settingBurpChainProxy, pURL)
+			}
+		}
+	}
 }
 
 func (s *Server) loadBurpRuntimeConfig() agent.BurpRuntimeConfig {
@@ -94,7 +108,7 @@ func (s *Server) loadBurpRuntimeConfig() agent.BurpRuntimeConfig {
 	if v, ok, _ := pg.GetSetting(settingBurpChainCA); ok {
 		cfg.CACert = strings.TrimSpace(v)
 	}
-	if rawKey, ok, _ := pg.GetSetting(settingBurpAPIKey); ok && strings.TrimSpace(rawKey) != "" {
+	if rawKey, ok, _ := pg.GetSettingRaw(settingBurpAPIKey); ok && strings.TrimSpace(rawKey) != "" {
 		plain, migrated, err := db.OpenSecret(rawKey)
 		if err == nil {
 			cfg.APIKey = plain
@@ -315,27 +329,29 @@ func (s *Server) putBurpSettings(w http.ResponseWriter, r *http.Request) {
 			_ = pg.SetSetting(settingBurpAPIKey, sealed)
 		}
 	}
-	if in.CACert != nil && s.m.traffic != nil {
+	if in.CACert != nil {
 		if _, err := applyUpstreamBurpCA(pg, s.m.traffic, s.m.dir, *in.CACert); err != nil {
 			guard.RecordSecurityEvent("ssrf", "high", "rejected Burp CA cert: "+err.Error())
 			writeErr(w, 400, err.Error())
 			return
 		}
 	}
+	autoChainActive := pg.GetBool(settingBurpAutoChain, false)
 	if in.AutoChain != nil {
-		_ = pg.SetBool(settingBurpAutoChain, *in.AutoChain)
-		if s.m.traffic != nil {
-			if *in.AutoChain {
-				pURL := agent.DefaultBurpProxyURL()
-				if err := s.m.traffic.SetUpstreamProxy(pURL); err != nil {
-					writeErr(w, 400, "failed to chain MITM upstream to Burp proxy: "+err.Error())
-					return
-				}
-				_ = pg.SetSetting(settingBurpChainProxy, pURL)
-			} else {
-				_ = pg.SetSetting(settingBurpChainProxy, "")
-				_ = s.m.traffic.SetUpstreamProxy(s.m.globalProxy)
+		autoChainActive = *in.AutoChain
+		_ = pg.SetBool(settingBurpAutoChain, autoChainActive)
+	}
+	if s.m.traffic != nil && (in.AutoChain != nil || (autoChainActive && (in.ProxyURL != nil || in.Host != nil))) {
+		if autoChainActive {
+			pURL := agent.DefaultBurpProxyURL()
+			if err := s.m.traffic.SetUpstreamProxy(pURL); err != nil {
+				writeErr(w, 400, "failed to chain MITM upstream to Burp proxy: "+err.Error())
+				return
 			}
+			_ = pg.SetSetting(settingBurpChainProxy, pURL)
+		} else {
+			_ = pg.SetSetting(settingBurpChainProxy, "")
+			_ = s.m.traffic.SetUpstreamProxy(s.m.globalProxy)
 		}
 	}
 	agent.ResetBurpCircuit()

@@ -275,9 +275,10 @@ const planReviewDefaultTmpl = `你是授权渗透测试任务的"规划纠偏"�
 // editable body plus the shared engagement framing, without any execution-side
 // guidance blocks (this agent must never act on the target).
 func planReviewSystem(agentKey, goal, dataDir, workDir string) string {
-	vars := chatVars{DataDir: dataDir, Now: nowStr()}
+	vars := struct {
+		DataDir, WorkDir, Now, Goal string
+	}{DataDir: dataDir, WorkDir: workDir, Now: nowStr(), Goal: goal}
 	out := renderSystem(agentKey, planReviewDefaultTmpl, vars)
-	// {{.Goal}} 不在 chatVars 目录里（未知变量回退默认正文），手动替换任务目标。
 	out = strings.ReplaceAll(out, "{{.Goal}}", goal)
 	out += chatWorkDirSpec(workDir)
 	out += engagementFraming

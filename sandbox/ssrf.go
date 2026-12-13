@@ -161,7 +161,7 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowAboutBlank, bl
 	if scheme != "http" && scheme != "https" {
 		return fmt.Errorf("disallowed URL scheme %q (only http/https permitted)", u.Scheme)
 	}
-	host := u.Hostname()
+	host := strings.TrimRight(u.Hostname(), ".")
 	if host == "" {
 		return fmt.Errorf("URL %q missing host", trimmed)
 	}
@@ -195,10 +195,10 @@ func ValidateExternalURL(ctx context.Context, rawURL string, allowAboutBlank, bl
 
 // CheckHostPortSSRF validates a host:port pair (used by HTTP proxies and CONNECT tunnels).
 func CheckHostPortSSRF(ctx context.Context, hostport string, defaultPort int, blockPrivate bool, blockedPorts ...int) error {
-	host := strings.TrimSpace(hostport)
+	host := strings.TrimRight(strings.TrimSpace(hostport), ".")
 	port := defaultPort
 	if h, p, err := net.SplitHostPort(hostport); err == nil {
-		host = strings.Trim(h, "[]")
+		host = strings.TrimRight(strings.Trim(h, "[]"), ".")
 		if parsed, perr := strconv.Atoi(p); perr == nil {
 			port = parsed
 		}

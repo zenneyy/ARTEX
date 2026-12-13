@@ -63,55 +63,48 @@ var hexstrikeInventoryCatalog = map[string][]string{
 	"subdomain_osint":   {"subfinder", "amass", "assetfinder", "findomain", "fierce", "dnsenum", "dnsrecon", "theHarvester", "sherlock", "trufflehog", "gitleaks"},
 	"active_web":        {"dalfox", "nikto", "wpscan", "nuclei", "sqlmap", "commix", "jaeles", "dotdotpwn", "xsser", "wfuzz", "zap-cli", "hashpump", "joomscan", "droopescan", "sstimap"},
 	"network_fast_scan": {"nmap", "rustscan", "masscan", "autorecon", "nbtscan", "arp-scan"},
-	"network_ad":        {"enum4linux-ng", "ldapsearch", "smbmap", "rpcclient", "netexec", "nxc", "bloodhound-python", "kerbrute", "impacket-GetNPUsers", "impacket-GetUserSPNs", "responder", "evil-winrm"},
+	"network_ad":        {"enum4linux", "enum4linux-ng", "ldapsearch", "smbmap", "rpcclient", "netexec", "nxc", "crackmapexec", "bloodhound-python", "kerbrute", "impacket-GetNPUsers", "impacket-GetUserSPNs", "impacket-secretsdump", "impacket-smbclient", "responder", "evil-winrm"},
 	"cred_audit":        {"john", "hashcat", "hydra", "medusa", "patator"},
 	"cloud_iac":         {"trivy", "checkov", "prowler", "kubescape", "scout", "cloudmapper", "kube-hunter", "kube-bench", "docker-bench-security", "terrascan", "clair", "falco", "pacu"},
-	"binary_forensics":  {"radare2", "r2", "binwalk", "checksec", "analyzeHeadless", "gdb", "ROPgadget", "ropper", "one_gadget", "pwninit", "xxd", "strings", "objdump", "readelf", "nm", "vol", "foremost", "steghide", "zsteg", "outguess", "exiftool", "tshark"},
+	"binary_forensics":  {"radare2", "r2", "binwalk", "checksec", "analyzeHeadless", "gdb", "gdb-peda", "ROPgadget", "ropper", "one_gadget", "pwninit", "libc-database", "xxd", "strings", "objdump", "readelf", "nm", "volatility", "volatility3", "vol", "foremost", "steghide", "zsteg", "outguess", "exiftool", "tshark"},
 	"c2_msf":            {"msfconsole", "msfvenom"},
 }
 
 func resolveConfinedHexStrikePath(ctx context.Context, runDir, rawPath string) (string, error) {
+	return resolveConfinedHexStrikePathMode(ctx, runDir, rawPath, false)
+}
+
+func resolveConfinedHexStrikeWritePath(ctx context.Context, runDir, rawPath string) (string, error) {
+	return resolveConfinedHexStrikePathMode(ctx, runDir, rawPath, true)
+}
+
+func resolveConfinedHexStrikePathMode(ctx context.Context, runDir, rawPath string, isWrite bool) (string, error) {
 	cleaned := strings.TrimSpace(rawPath)
 	if cleaned == "" {
 		return "", fmt.Errorf("本地路径不能为空")
 	}
+	// Reject POSIX-rooted (/etc/passwd), Windows root-relative (\Windows\...), and drive-relative (C:foo)
+	// paths BEFORE PathPolicyFromContext or filepath.Join.
+	if guard.IsUnsafePartialOrRootedPath(cleaned) {
+		return "", fmt.Errorf("路径 %q 超出工作目录隔离边界", rawPath)
+	}
+	if strings.TrimSpace(runDir) == "" {
+		return "", fmt.Errorf("缺少 runDir，拒绝访问本地文件系统")
+	}
 	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
-		if reason, blocked := pp.ValidatePath(cleaned, runDir, false); blocked {
+		if reason, blocked := pp.ValidatePath(cleaned, runDir, isWrite); blocked {
 			return "", fmt.Errorf("路径 %q 超出任务 PathPolicy 隔离边界: %s", rawPath, reason)
 		}
 		candidate := cleaned
-		if !filepath.IsAbs(candidate) && strings.TrimSpace(runDir) != "" {
+		if !filepath.IsAbs(candidate) {
 			candidate = filepath.Join(runDir, candidate)
 		}
-		if abs, err := filepath.Abs(candidate); err == nil {
+		if abs, err := sandbox.ResolveConfinedPath(runDir, candidate, false); err == nil {
 			return abs, nil
 		}
-		return filepath.Clean(candidate), nil
 	}
 	if strings.TrimSpace(runDir) != "" {
-		baseAbs, err := filepath.Abs(runDir)
-		if err != nil {
-			return "", fmt.Errorf("无法解析 runDir: %w", err)
-		}
-		// Reject POSIX-rooted (/etc/passwd) or Windows root-relative (\Windows\...) paths
-		// cleanly on every OS: filepath.IsAbs("/etc/passwd") is false on Windows and would
-		// otherwise silently join under runDir.
-		if (strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "\\")) && !filepath.IsAbs(cleaned) {
-			return "", fmt.Errorf("路径 %q 超出 runDir 工作目录边界", rawPath)
-		}
-		candidate := cleaned
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(baseAbs, candidate)
-		}
-		candAbs, err := filepath.Abs(candidate)
-		if err != nil {
-			return "", fmt.Errorf("无法解析目标路径: %w", err)
-		}
-		rel, err := filepath.Rel(baseAbs, candAbs)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return "", fmt.Errorf("路径 %q 超出 runDir 工作目录边界", rawPath)
-		}
-		return candAbs, nil
+		return sandbox.ResolveConfinedPath(runDir, cleaned, false)
 	}
 	return "", fmt.Errorf("缺少 PathPolicy 与 runDir，拒绝访问本地文件系统")
 }
@@ -121,10 +114,14 @@ func isLoopbackProbeURL(rawURL string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	if u.Scheme != "http" && u.Scheme != "https" {
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return "", false
 	}
-	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	pClean := strings.TrimSpace(u.Path)
+	if pClean != "" && pClean != "/" && pClean != "/health" && pClean != "/api/health" {
+		return "", false
+	}
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
 	if h != "127.0.0.1" && h != "localhost" && h != "::1" {
 		return "", false
 	}
@@ -280,7 +277,12 @@ func (t *ToolSet) hexstrikeStatus() actool.CoreTool {
 				if !ok {
 					return toolError("【安全拦截】hexstrike_status 仅允许探测本地回环地址（127.0.0.1 / localhost / ::1）"), nil
 				}
-				client := &http.Client{Timeout: 2 * time.Second}
+				client := &http.Client{
+					Timeout: 2 * time.Second,
+					CheckRedirect: func(*http.Request, []*http.Request) error {
+						return http.ErrUseLastResponse
+					},
+				}
 				req, err := http.NewRequestWithContext(ctx, http.MethodGet, safeURL, nil)
 				if err != nil {
 					resp["server_probe"] = map[string]any{"url": safeURL, "reachable": false, "error": err.Error()}

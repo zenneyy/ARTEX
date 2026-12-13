@@ -94,7 +94,7 @@ func TestBurpSettings_TestChannelsAndUpstreamCA(t *testing.T) {
 	// Vault-sealed burp_api_key roundtrip if Postgres available
 	dsn := db.ResolvePGDSN()
 	if dsn == "" {
-		return
+		t.Skipf("ARTEX_PG_DSN unset — skipping PG Vault burp_api_key test")
 	}
 	pg, err := db.Open(dsn)
 	if err != nil {
@@ -124,9 +124,13 @@ func TestBurpSettings_TestChannelsAndUpstreamCA(t *testing.T) {
 	if pw.Code != http.StatusOK {
 		t.Fatalf("putBurpSettings HTTP %d: %s", pw.Code, pw.Body.String())
 	}
-	rawStored, _, _ := pg.GetSetting(settingBurpAPIKey)
+	rawStored, _, _ := pg.GetSettingRaw(settingBurpAPIKey)
 	if strings.Contains(rawStored, "vault-burp-live-secret") || !strings.HasPrefix(rawStored, "vault:v1:") {
 		t.Fatalf("expected vault:v1 sealed burp_api_key, got %q", rawStored)
+	}
+	plainStored, _, decErr := pg.GetSetting(settingBurpAPIKey)
+	if decErr != nil || plainStored != "vault-burp-live-secret-999" {
+		t.Fatalf("expected GetSetting transparent unseal, got %q err=%v", plainStored, decErr)
 	}
 	resolved := agent.ResolveBurpConfig()
 	if resolved.APIKey != "vault-burp-live-secret-999" || !resolved.Enabled {

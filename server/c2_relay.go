@@ -23,6 +23,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/Autumn-27/artex/config"
+	pgdb "github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -394,26 +395,33 @@ func (s *Server) c2ConfigPut(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	put := func(key string, v *string) error {
+	put := func(key string, v *string, seal bool) error {
 		if v == nil {
 			return nil
 		}
-		return s.m.pg.SetSetting(key, *v)
-	}
-	if req.Pass != nil && strings.TrimSpace(*req.Pass) != "" {
-		config.RegisterSecret(*req.Pass)
+		val := *v
+		if seal && strings.TrimSpace(val) != "" {
+			config.RegisterSecret(val)
+			sealed, err := pgdb.SealSecret(val)
+			if err != nil {
+				return fmt.Errorf("seal %s: %w", key, err)
+			}
+			val = sealed
+		}
+		return s.m.pg.SetSetting(key, val)
 	}
 	for _, kv := range []struct {
-		key string
-		val *string
+		key  string
+		val  *string
+		seal bool
 	}{
-		{settingC2RelayHost, req.Host},
-		{settingC2RelaySSH, req.SSH},
-		{settingC2RelayPass, req.Pass},
-		{settingC2RelayKey, req.Key},
-		{settingC2RelayIface, req.Iface},
+		{settingC2RelayHost, req.Host, false},
+		{settingC2RelaySSH, req.SSH, false},
+		{settingC2RelayPass, req.Pass, true},
+		{settingC2RelayKey, req.Key, true},
+		{settingC2RelayIface, req.Iface, false},
 	} {
-		if err := put(kv.key, kv.val); err != nil {
+		if err := put(kv.key, kv.val, kv.seal); err != nil {
 			writeErr(w, 500, "保存 "+kv.key+" 失败: "+err.Error())
 			return
 		}

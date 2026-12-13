@@ -221,4 +221,15 @@ func TestM3_Validators_AllLocations_And_AdvancedClasses(t *testing.T) {
 	if !strings.Contains(fpOut.Flatten(), "49") && !strings.Contains(fpOut.Flatten(), "ssti") {
 		t.Fatalf("expected fuzz_param SSTI 49 detection, got: %s", fpOut.Flatten())
 	}
+
+	// Negative control: soft-200 auth rejection must NOT pass RunAuthBypass
+	softSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"ok":false,"error":"unauthorized access denied"}`)
+	}))
+	defer softSrv.Close()
+	authRes := validators.RunAuthBypass(ctx, softSrv.Client(), softSrv.URL+"/admin", "", "tok-soft", validators.TargetSpec{Method: "GET"})
+	if authRes.Verdict == validators.VerdictPass {
+		t.Fatalf("soft-200 JSON error must NOT pass RunAuthBypass: %+v", authRes)
+	}
 }

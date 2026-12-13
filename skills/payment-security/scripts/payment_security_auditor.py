@@ -103,13 +103,20 @@ def run_payment_audit(cfg: dict) -> dict:
             "findings": [],
         }
 
-    # 1. Negative, zero, fractional rounding amount tampering
+    # 1. Negative, zero, fractional rounding amount tampering (compared against server baseline)
     if checkout_url:
+        base_chk = _http_call(checkout_url, "POST", headers, base_body)
+        base_amt_str = str(base_body.get(amount_field, ""))
+        base_cur_str = str(base_body.get(currency_field, ""))
         for tag, val in (("negative_amount", -100), ("zero_amount", 0), ("sub_cent_rounding", 0.001)):
             mut = copy.deepcopy(base_body)
             mut[amount_field] = val
             r = _http_call(checkout_url, "POST", headers, mut)
             if _accepted(r):
+                r_body = r.get("body") or ""
+                # Do not false-positive when server ignores client amount and echoes unchanged baseline price
+                if _accepted(base_chk) and base_amt_str and base_amt_str in r_body and str(val) not in r_body:
+                    continue
                 findings.append({
                     "type": "payment_amount_tamper_accepted",
                     "variant": tag,
@@ -120,38 +127,47 @@ def run_payment_audit(cfg: dict) -> dict:
                 })
         if currency_field in base_body:
             mut_c = copy.deepcopy(base_body)
-            mut_c[currency_field] = "JPY" if str(base_body.get(currency_field)).upper() != "JPY" else "USD"
+            target_cur = "JPY" if str(base_body.get(currency_field)).upper() != "JPY" else "USD"
+            mut_c[currency_field] = target_cur
             rc = _http_call(checkout_url, "POST", headers, mut_c)
             if _accepted(rc):
-                findings.append({
-                    "type": "payment_currency_mismatch_accepted",
-                    "currency": mut_c[currency_field],
-                    "status": rc["status"],
-                    "severity": "HIGH",
-                })
+                rc_body = rc.get("body") or ""
+                if _accepted(base_chk) and base_cur_str and base_cur_str in rc_body and target_cur not in rc_body:
+                    pass
+                else:
+                    findings.append({
+                        "type": "payment_currency_mismatch_accepted",
+                        "currency": mut_c[currency_field],
+                        "status": rc["status"],
+                        "severity": "HIGH",
+                    })
 
     # 2. Webhook signature verification bypass (missing header & forged invalid HMAC)
     if webhook_url:
         wh_body = cfg.get("webhook_body") if isinstance(cfg.get("webhook_body"), dict) else {"event": "payment.succeeded", "amount": 100, "order_id": "artex-probe-001"}
         r_nosig = _http_call(webhook_url, "POST", {k: v for k, v in headers.items() if "sig" not in k.lower()}, wh_body)
         if _accepted(r_nosig):
+            is_async_ack = (r_nosig.get("status") == 202)
             findings.append({
                 "type": "webhook_missing_signature_accepted",
                 "url": webhook_url,
                 "status": r_nosig["status"],
-                "severity": "CRITICAL",
+                "async_queued": is_async_ack,
+                "severity": "MEDIUM" if is_async_ack else "CRITICAL",
             })
         sig_hdr = str(cfg.get("signature_header") or "X-Webhook-Signature")
         forged_hdrs = dict(headers)
         forged_hdrs[sig_hdr] = "0000000000000000000000000000000000000000000000000000000000000000"
         r_bad = _http_call(webhook_url, "POST", forged_hdrs, wh_body)
         if _accepted(r_bad):
+            is_async_ack = (r_bad.get("status") == 202)
             findings.append({
                 "type": "webhook_invalid_hmac_accepted",
                 "url": webhook_url,
                 "signature_header": sig_hdr,
                 "status": r_bad["status"],
-                "severity": "CRITICAL",
+                "async_queued": is_async_ack,
+                "severity": "MEDIUM" if is_async_ack else "CRITICAL",
             })
 
     # 3. Order IDOR comparison (read-only cross-account GET check)

@@ -495,9 +495,22 @@ func (t *ToolSet) hexstrikeCredAudit() actool.CoreTool {
 				if svc == "" {
 					svc = "ssh"
 				}
-				args = []string{cleanHost, svc}
-				if safeWordlist != "" {
-					args = append([]string{"-P", safeWordlist}, args...)
+				switch toolName {
+				case "medusa":
+					args = []string{"-h", cleanHost, "-M", svc}
+					if safeWordlist != "" {
+						args = append(args, "-P", safeWordlist)
+					}
+				case "patator":
+					args = []string{svc + "_login", "host=" + cleanHost}
+					if safeWordlist != "" {
+						args = append(args, "password=FILE0", "0="+safeWordlist)
+					}
+				default:
+					args = []string{cleanHost, svc}
+					if safeWordlist != "" {
+						args = append([]string{"-P", safeWordlist}, args...)
+					}
 				}
 			}
 			args = append(args, safeExtra...)
@@ -598,7 +611,7 @@ func (t *ToolSet) hexstrikeC2MSF() actool.CoreTool {
 				if baseName == "" || baseName == "." {
 					baseName = "msf_payload.bin"
 				}
-				outPath, pErr := resolveConfinedHexStrikePath(ctx, t.runDir, filepath.Join(t.runDir, baseName))
+				outPath, pErr := resolveConfinedHexStrikeWritePath(ctx, t.runDir, filepath.Join(t.runDir, baseName))
 				if pErr != nil {
 					return toolError("【路径安全拦截】" + pErr.Error()), nil
 				}
@@ -756,21 +769,37 @@ func analyzeCryptoRSAXOR(ctx context.Context, runDir, filePath string) (actool.R
 		"file":       safeFile,
 		"byte_count": len(rawBytes),
 	}
-	// Try small integer factorization and bounded Fermat close-prime check if text encodes RSA N=...
-	nRE := regexp.MustCompile(`(?i)\bn\s*[:=]\s*([0-9]{4,310})\b`)
-	if m := nRE.FindStringSubmatch(text); len(m) == 2 {
-		nBig, ok := new(big.Int).SetString(m[1], 10)
-		if ok && nBig.Sign() > 0 {
-			report["rsa_bit_length"] = nBig.BitLen()
+	// Parse decimal (up to 2048-bit) or hex (0x...) RSA modulus N=...
+	nBig := (*big.Int)(nil)
+	hexRE := regexp.MustCompile(`(?i)\bn\s*[:=]\s*0x([0-9a-f]{4,1024})\b`)
+	decRE := regexp.MustCompile(`(?i)\bn\s*[:=]\s*([0-9]{4,700})\b`)
+	if m := hexRE.FindStringSubmatch(text); len(m) == 2 {
+		if v, ok := new(big.Int).SetString(m[1], 16); ok && v.Sign() > 0 {
+			nBig = v
+		}
+	} else if m := decRE.FindStringSubmatch(text); len(m) == 2 {
+		if v, ok := new(big.Int).SetString(m[1], 10); ok && v.Sign() > 0 {
+			nBig = v
+		}
+	}
+	if nBig != nil {
+		report["rsa_bit_length"] = nBig.BitLen()
+		if nBig.Bit(0) == 0 && nBig.Cmp(big.NewInt(2)) > 0 {
+			half := new(big.Int).Rsh(nBig, 1)
+			report["rsa_small_factor_found"] = []string{"2", half.String()}
+		} else {
+			factored := false
 			if nBig.BitLen() <= 64 {
 				nVal := nBig.Uint64()
 				for f := uint64(3); f*f <= nVal && f < 1000000; f += 2 {
 					if nVal%f == 0 {
 						report["rsa_small_factor_found"] = []uint64{f, nVal / f}
+						factored = true
 						break
 					}
 				}
-			} else if nBig.Bit(0) == 1 {
+			}
+			if !factored && nBig.Bit(0) == 1 {
 				// Bounded Fermat factorization check for dangerously close RSA primes (|p - q| small).
 				a := new(big.Int).Sqrt(nBig)
 				one := big.NewInt(1)

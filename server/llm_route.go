@@ -576,9 +576,11 @@ func taskRef(t *Task) *llmRouteTaskRef {
 	if t == nil {
 		return nil
 	}
+	lc := t.lifecycleSnapshot()
+	llmSnap := t.llmStateSnapshot()
 	return &llmRouteTaskRef{
-		ID: t.ID, Name: t.Name, Status: t.Status, CreatedAt: t.CreatedAt,
-		FailoverState: t.LLMFailoverState, FailoverReason: sanitizeRouteError(t.LLMFailoverReason),
+		ID: t.ID, Name: t.Name, Status: lc.Status, CreatedAt: t.CreatedAt,
+		FailoverState: llmSnap.FailoverState, FailoverReason: sanitizeRouteError(llmSnap.FailoverReason),
 	}
 }
 

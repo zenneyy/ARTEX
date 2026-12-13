@@ -10,16 +10,16 @@ import (
 )
 
 func TestBuildValidatorOOB_ListenerFallback(t *testing.T) {
-	prevOAST := oastMgr
+	prevOAST := getOAST()
 	prevListener := listenerMgr
 	prevResolver := connectBackFn
 	t.Cleanup(func() {
-		oastMgr = prevOAST
+		SetOAST(prevOAST)
 		listenerMgr = prevListener
 		connectBackFn = prevResolver
 	})
 
-	oastMgr = nil
+	SetOAST(nil)
 	mgr := listener.NewManager()
 	listenerMgr = mgr
 	connectBackFn = func(port int) ConnectBack {

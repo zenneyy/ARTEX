@@ -592,10 +592,16 @@ func (s *Server) runTaskConversationTurn(ctx context.Context, c *db.Conversation
 	if isTerminalStatus(t.lifecycleSnapshot().Status) {
 		return errors.New("任务已结束，规划纠偏会话不能继续发送；如需继续请先恢复任务")
 	}
+	var compStore *db.CompanyStore
+	if s.m.assets != nil {
+		compStore = s.m.assets.Companies()
+	}
 	spec := agent.TaskChatSpec{
 		TaskID:     taskID,
 		Goal:       t.Goal,
 		Store:      t.Store,
+		Assets:     s.m.assets,
+		Companies:  compStore,
 		WorkDir:    filepath.Join(s.m.dir, "sessions", s.convBusyKey(c.ID)),
 		SessionID:  fmt.Sprintf("exp%d-planreview-%d", t.Store.ID(), c.ID),
 		KillWork:   s.engine.KillWork,

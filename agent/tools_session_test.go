@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/guard"
 )
 
 func TestSessionLoginAndHTTPRequestShareNetscapeJar(t *testing.T) {
@@ -48,8 +50,16 @@ func TestSessionLoginAndHTTPRequestShareNetscapeJar(t *testing.T) {
 	ts := NewToolSet(nil, "worker")
 	ts.SetTaskID(42)
 	ts.SetRunDir(runDir)
+	if _, err := SetTaskBountyPolicy(42, guard.BountyScopePolicy{
+		ProgramName:     "session-jar-test",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", err)
+	}
+	t.Cleanup(func() { CleanupTaskBountyGovernor(42) })
 
-	// Allow loopback test server in unit test if needed — check authorizeWebTarget
+	// Explicitly authorized private lab target must pass without skipping
 	loginIn, _ := json.Marshal(map[string]any{
 		"session":  "alice_sess",
 		"url":      srv.URL + "/login",
@@ -61,11 +71,7 @@ func TestSessionLoginAndHTTPRequestShareNetscapeJar(t *testing.T) {
 		t.Fatalf("session_login error: %v", err)
 	}
 	if res.IsError {
-		// In strict RoE environments without task policy or blocked loopback, verify jar behavior directly.
-		if !strings.Contains(res.Flatten(), "范围安全拦截") && !strings.Contains(res.Flatten(), "RoE") {
-			t.Fatalf("session_login failed unexpectedly: %s", res.Flatten())
-		}
-		t.Skipf("loopback blocked by task RoE policy in test env: %s", res.Flatten())
+		t.Fatalf("session_login failed unexpectedly: %s", res.Flatten())
 	}
 
 	jarPath := filepath.Join(workRoot, "tasks", "42", "shared", "sessions", "alice_sess.jar")

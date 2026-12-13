@@ -100,23 +100,26 @@ func TestBountyScopeGovernor_DialTimeEnforcement(t *testing.T) {
 func TestBountyScopeGovernor_RateLimiter(t *testing.T) {
 	policy := BountyScopePolicy{
 		ProgramName:       "RateLimitTest",
-		MaxRequestsPerSec: 50.0,
+		MaxRequestsPerSec: 10.0,
 		EnforceRateLimit:  true,
 	}
 	gov, _ := NewBountyScopeGovernor(policy)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
+	// NewTokenBucket(10, 20) pre-fills 20 burst tokens; dispatching 23 tokens must drain
+	// burst and enforce >= 200ms refill delay across the 3 trailing tokens at 10 RPS.
 	start := time.Now()
-	// Dispatch 10 tokens
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 23; i++ {
 		if err := gov.WaitRateLimit(ctx); err != nil {
 			t.Fatalf("WaitRateLimit failed on iteration %d: %v", i, err)
 		}
 	}
 	duration := time.Since(start)
-	t.Logf("Dispatched 10 tokens in %v", duration)
+	if duration < 200*time.Millisecond {
+		t.Fatalf("rate limiter failed to pace past burst (23 tokens at 10 RPS / burst 20): elapsed=%v", duration)
+	}
 }
 
 func TestCheckIPScope(t *testing.T) {

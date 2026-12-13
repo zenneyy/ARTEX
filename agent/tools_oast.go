@@ -2,6 +2,7 @@
 
 import (
 	"context"
+	"sync/atomic"
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/port_oast"
@@ -18,20 +19,22 @@ import (
 
 // oastMgr 是进程级 OAST 单例，由 server 注入（SetOAST）。nil = 未启用，
 // 工具仍在清单里（保证 tools 表种子与按 agent 绑定可见），调用时返回可操作错误。
-var oastMgr *port_oast.OAST
+var oastMgr atomic.Pointer[port_oast.OAST]
 
 // SetOAST wires the process-wide out-of-band callback fabric (server-injected).
-func SetOAST(o *port_oast.OAST) { oastMgr = o }
+func SetOAST(o *port_oast.OAST) { oastMgr.Store(o) }
+
+func getOAST() *port_oast.OAST { return oastMgr.Load() }
 
 // oastTaskID 把工具调用 ctx 解析成当前任务 id（RunInfo 由 harness 注入）。
 func oastTaskID(ctx context.Context) int64 { return RunInfoFrom(ctx).TaskID }
 
 // oastToken 铸造带外回调 token（writeTool：产生新状态；无端口/边界变更，不走审批）。
 func (t *ToolSet) oastToken() actool.CoreTool {
-	return oastMgr.TokenTool(oastTaskID)
+	return getOAST().TokenTool(oastTaskID)
 }
 
 // oastPoll 读取 token 已收到的回调（只读）。
 func (t *ToolSet) oastPoll() actool.CoreTool {
-	return oastMgr.PollTool(oastTaskID)
+	return getOAST().PollTool(oastTaskID)
 }

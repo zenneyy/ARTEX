@@ -136,6 +136,18 @@ class FuzzForgeCPGTests(unittest.TestCase):
             ast_res = tree_sitter_engine.parse_project_ast(td, "python")
             self.assertGreaterEqual(ast_res["functions_extracted"], 1)
 
+            # Negative control: clean bounded C helper must not trigger false-positive findings
+            clean_c = os.path.join(td, "safe.c")
+            with open(clean_c, "w", encoding="utf-8") as cf:
+                cf.write(
+                    "#include <stdio.h>\n"
+                    "int format_fixed(char *out, size_t cap) {\n"
+                    "    if (!out || cap < 8) return -1;\n"
+                    "    return snprintf(out, cap, \"%s\", \"const_safe\");\n"
+                    "}\n"
+                )
+            self.assertEqual(cpg_analyzer.analyze_file(clean_c, "c"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

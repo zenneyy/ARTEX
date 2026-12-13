@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/telemetry"
 	"github.com/Autumn-27/norma/agentcore"
@@ -146,6 +148,7 @@ func (w *Worker) SetPrimitiveStore(ps *db.PrimitiveStore) { w.primitiveStore = p
 func workerBashEnv(taskID int64, proxyAddr, proxyCACert string) []string {
 	var extra []string
 	extra = append(extra, proxyEnv(proxyAddr, proxyCACert)...)
+	extra = append(extra, opsec.IdentityChildEnvForProfile(opsec.ActiveProfileForTarget(taskID, ""))...)
 	if statePath := GetTaskPlaywrightProfile(taskID); statePath != "" {
 		extra = append(extra, "ARTEX_AUTH_STORAGE_STATE="+statePath)
 	}
@@ -246,6 +249,29 @@ func effectiveProxyURL(displayAddr, authAddr string) string {
 		return authAddr
 	}
 	return displayAddr
+}
+
+func effectiveProxyURLForTask(displayAddr, authAddr string, taskID int64) string {
+	raw := effectiveProxyURL(displayAddr, authAddr)
+	if taskID <= 0 || strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.User == nil {
+		return raw
+	}
+	user := u.User.Username()
+	pass, hasPass := u.User.Password()
+	if user == "" || strings.Contains(user, "+t") {
+		return raw
+	}
+	tagged := fmt.Sprintf("%s+t%d", user, taskID)
+	if hasPass {
+		u.User = url.UserPassword(tagged, pass)
+	} else {
+		u.User = url.User(tagged)
+	}
+	return u.String()
 }
 
 // SetWebSearch selects the web_search backend for this worker (off by default).
@@ -558,7 +584,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
 		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
 		EnableWebFetch: true,
-		WebFetchProxy:  effectiveProxyURL(w.proxyAddr, w.proxyAuthAddr),
+		WebFetchProxy:  effectiveProxyURLForTask(w.proxyAddr, w.proxyAuthAddr, taskID),
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
@@ -571,7 +597,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    workerBashEnv(taskID, effectiveProxyURL(w.proxyAddr, w.proxyAuthAddr), w.proxyCACert),
+		BashEnv:    workerBashEnv(taskID, effectiveProxyURLForTask(w.proxyAddr, w.proxyAuthAddr, taskID), w.proxyCACert),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,

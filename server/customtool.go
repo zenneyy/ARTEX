@@ -688,14 +688,16 @@ func shellQuote(s string) string {
 func quoteForContext(val string, inSingle, inDouble, windows bool) string {
 	clean := strings.ReplaceAll(val, "\x00", "")
 	if windows {
+		// Strip CR/LF and cmd.exe metacharacters (", %, !) so quote breakout or
+		// environment variable expansion cannot succeed under cmd /c.
+		san := strings.NewReplacer("\r", "", "\n", "", `"`, "", "%", "", "!", "").Replace(clean)
 		if inSingle {
-			return strings.ReplaceAll(clean, "'", "''")
+			return strings.ReplaceAll(san, "'", "''")
 		}
 		if inDouble {
-			return strings.ReplaceAll(clean, `"`, `\"`)
+			return san
 		}
-		escaped := strings.ReplaceAll(clean, `"`, `\"`)
-		return `"` + escaped + `"`
+		return `"` + san + `"`
 	}
 	if inSingle {
 		return strings.ReplaceAll(clean, "'", `'\''`)

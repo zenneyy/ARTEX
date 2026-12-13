@@ -12,8 +12,13 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-// extractEndpointURLsFromFile parses URL targets from crawl_manifest.json or endpoint list files before auth matrix execution.
-func extractEndpointURLsFromFile(path string) ([]string, error) {
+type endpointMethodSpec struct {
+	url    string
+	method string
+}
+
+// extractEndpointMethodsFromFile parses (url, method) specs from crawl_manifest.json or endpoint list files before auth matrix execution.
+func extractEndpointMethodsFromFile(path string) ([]endpointMethodSpec, error) {
 	trimmed := strings.TrimSpace(path)
 	if trimmed == "" {
 		return nil, fmt.Errorf("endpoints_json path is required")
@@ -27,25 +32,31 @@ func extractEndpointURLsFromFile(path string) ([]string, error) {
 		return nil, fmt.Errorf("invalid JSON in %s: %w", trimmed, err)
 	}
 	seen := make(map[string]struct{})
-	var urls []string
-	addURL := func(u string) {
+	var specs []endpointMethodSpec
+	addSpec := func(u, m string) {
 		u = strings.TrimSpace(u)
 		if u == "" {
 			return
 		}
-		if _, ok := seen[u]; !ok {
-			seen[u] = struct{}{}
-			urls = append(urls, u)
+		m = strings.ToUpper(strings.TrimSpace(m))
+		if m == "" {
+			m = "GET"
+		}
+		key := m + " " + u
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			specs = append(specs, endpointMethodSpec{url: u, method: m})
 		}
 	}
 	collectList := func(items []any) {
 		for _, item := range items {
 			switch typed := item.(type) {
 			case string:
-				addURL(typed)
+				addSpec(typed, "GET")
 			case map[string]any:
 				if u, ok := typed["url"].(string); ok {
-					addURL(u)
+					m, _ := typed["method"].(string)
+					addSpec(u, m)
 				}
 			}
 		}
@@ -55,7 +66,7 @@ func extractEndpointURLsFromFile(path string) ([]string, error) {
 		collectList(v)
 	case map[string]any:
 		if target, ok := v["target"].(string); ok {
-			addURL(target)
+			addSpec(target, "GET")
 		}
 		for _, key := range []string{"endpoints", "discovered_endpoints", "api_endpoints", "urls"} {
 			if list, ok := v[key].([]any); ok {
@@ -63,10 +74,27 @@ func extractEndpointURLsFromFile(path string) ([]string, error) {
 			}
 		}
 	}
-	if len(urls) == 0 {
+	if len(specs) == 0 {
 		return nil, fmt.Errorf("no testable endpoint URLs found in %s", trimmed)
 	}
-	return urls, nil
+	return specs, nil
+}
+
+// extractEndpointURLsFromFile parses URL targets from crawl_manifest.json or endpoint list files before auth matrix execution.
+func extractEndpointURLsFromFile(path string) ([]string, error) {
+	specs, err := extractEndpointMethodsFromFile(path)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(specs))
+	out := make([]string, 0, len(specs))
+	for _, s := range specs {
+		if _, ok := seen[s.url]; !ok {
+			seen[s.url] = struct{}{}
+			out = append(out, s.url)
+		}
+	}
+	return out, nil
 }
 
 // resolveSkillScript locates an absolute script path either from current directory,
@@ -154,12 +182,12 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-			endpointURLs, err := extractEndpointURLsFromFile(in.EndpointsJSON)
+			endpointSpecs, err := extractEndpointMethodsFromFile(in.EndpointsJSON)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to inspect endpoints_json for scope authorization: %v", err)})
 			}
-			for _, eu := range endpointURLs {
-				rel, pErr := t.preflightProgramHTTP(ctx, "GET", eu)
+			for _, es := range endpointSpecs {
+				rel, pErr := t.preflightProgramHTTP(ctx, es.method, es.url)
 				if pErr != nil {
 					return jsonResult(map[string]any{"error": pErr.Error()})
 				}

@@ -194,3 +194,33 @@ func TestInjectParam(t *testing.T) {
 		t.Fatal("非 http/https 应拒绝")
 	}
 }
+
+func TestH4_ValidatorNegativeControls_RawEchoNoiseAndCanary(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. RunRCE must reject pure URL/query reflection without shell execution
+	echoSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("invalid parameter: " + r.URL.Query().Get("q")))
+	}))
+	defer echoSrv.Close()
+	rceRes := RunRCE(ctx, echoSrv.Client(), echoSrv.URL+"?q=1", "q", NewToken())
+	if rceRes.Verdict == VerdictPass || rceRes.Marker != "" {
+		t.Fatalf("raw parameter reflection must NOT pass RunRCE: %+v", rceRes)
+	}
+
+	// 2. RunSSRF must reject baseline noise containing uuid/instance/eyJ
+	noiseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"uuid":"123","instance":"web-01","note":"eyJ benign base64"}`))
+	}))
+	defer noiseSrv.Close()
+	ssrfRes := RunSSRF(ctx, noiseSrv.Client(), noiseSrv.URL+"?q=https://example.com", "q", NewToken(), SSRFOOB{})
+	if ssrfRes.Verdict == VerdictPass || ssrfRes.Marker != "" {
+		t.Fatalf("baseline noise substrings must NOT pass RunSSRF: %+v", ssrfRes)
+	}
+
+	// 3. DOM XSS canary hook requires specific canary matching in Sink script
+	hookJS := artexDOMHookWithCanary("artexCanary99")
+	if !strings.Contains(hookJS, "artexCanary99") || !strings.Contains(hookJS, "__hasCanary") {
+		t.Fatalf("expected canary-scoped DOM XSS hook, got: %s", hookJS[:min(len(hookJS), 200)])
+	}
+}

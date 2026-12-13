@@ -684,6 +684,7 @@ func systemBlockMessageWithAttr(attr GuardBlockAttribution) string {
 
 var (
 	reBlocked              = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
+	reSoftBarrierResult    = regexp.MustCompile(`(?i)(just a moment|attention required|cf-challenge|datadome|access denied|request blocked|perimeterx|akamai|incapsula|unsupported media type|unprocessable entity|schema validation|missing required|status[":\s]+(?:400|401|406|415|422|500|502|503|504)\b)`)
 	reTargetCmdInjection   = regexp.MustCompile(`(?i)(?:curl\s+[^\n|]{0,160}\|\s*(?:sh|bash|zsh|python)|wget\s+[^\n;]{0,160}(?:&&|\|)\s*(?:sh|bash)|pip3?\s+install\b|npm\s+install\b|bash\s+-c\s+["']|Invoke-Expression|chmod\s+\+x\b)`)
 )
 
@@ -741,8 +742,12 @@ func extractTargetHostFromInput(input json.RawMessage) string {
 // tagging when untrusted target outputs embed troubleshooting shell instructions.
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	effectiveTool := ev.ToolName
-	if innerTool, _, ok := unwrapDeferredToolCall(ev.ToolName, ev.Input); ok {
+	effectiveInput := ev.Input
+	if innerTool, innerInput, ok := unwrapDeferredToolCall(ev.ToolName, ev.Input); ok {
 		effectiveTool = innerTool
+		if len(innerInput) > 0 {
+			effectiveInput = innerInput
+		}
 	}
 	trackFailure := shouldTrackToolOutcome(effectiveTool)
 	if trackFailure {
@@ -752,6 +757,8 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 			class = "blocked"
 		case ev.IsError:
 			class = "error"
+		case reSoftBarrierResult.Match(ev.Result):
+			class = "blocked"
 		}
 		var onPost PostToolOutcomeHook
 		g.mu.Lock()
@@ -759,9 +766,9 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 		sample := ""
 		resultSample := ""
 		if class != "ok" {
-			sample = extractAuditCommand(effectiveTool, ev.Input)
+			sample = extractAuditCommand(effectiveTool, effectiveInput)
 			if sample == "" {
-				sample = string(ev.Input)
+				sample = string(effectiveInput)
 			}
 			if len(sample) > attribSampleMaxBytes {
 				sample = sample[:attribSampleMaxBytes]
@@ -773,7 +780,7 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 			g.attribSamps[class] = samps
 			onPost = g.onPostTool
 
-			// Classify based on redacted tool output (ev.Result), falling back to ev.Input only if output is empty.
+			// Classify based on redacted tool output (ev.Result), falling back to effectiveInput only if output is empty.
 			rawRes := strings.TrimSpace(string(ev.Result))
 			if rawRes == "" {
 				rawRes = sample
@@ -782,7 +789,7 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 			if len(rawRes) > 1024 {
 				rawRes = rawRes[:1024]
 			}
-			if host := extractTargetHostFromInput(ev.Input); host != "" {
+			if host := extractTargetHostFromInput(effectiveInput); host != "" {
 				resultSample = "[HOST:" + host + "] " + rawRes
 			} else {
 				resultSample = rawRes

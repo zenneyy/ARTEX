@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
@@ -30,6 +31,11 @@ func runPythonTool(ctx context.Context, workDir string, args []string, stdin []b
 
 func (t *ToolSet) pythonExecEnv() []string {
 	var extraEnv []string
+	var tid int64
+	if t != nil {
+		tid = t.currentTaskID()
+	}
+	extraEnv = append(extraEnv, opsec.IdentityChildEnvForProfile(opsec.ActiveProfileForTarget(tid, ""))...)
 	allowInternal := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" ||
 		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1" ||
 		(t != nil && t.allowPrivateLab())

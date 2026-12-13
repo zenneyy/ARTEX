@@ -102,7 +102,7 @@ class TestStateGraphCrawler(unittest.TestCase):
             run_crawler = StateGraphCrawler(f"http://127.0.0.1:{port}/")
             run_res = run_crawler.run()
             self.assertGreaterEqual(run_res["total_states"], 1)
-            self.assertGreaterEqual(len(res.get("forms", [])), 1)
+            self.assertGreaterEqual(len(run_res.get("forms", [])), 1)
         finally:
             srv.shutdown()
             srv.server_close()

@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent/validators"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -750,6 +752,9 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
+				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
+			}
 			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
 				return jsonResult(map[string]any{"error": reason})
 			}
@@ -790,7 +795,20 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 
 			out, err := t.callBurpMCPWithCircuit(ctx, "burp_send_repeater", reqArgs, false)
 			if err != nil {
-				return t.executeNativeRepeaterFailoverWithWire(ctx, in.RawRequest, in.RawBytesB64, in.TargetHost, in.TargetPort, in.UseHTTPS, in.HTTPVersion)
+				effRaw := in.RawRequest
+				var extracted map[string]string
+				if len(in.PrereqRequest) > 0 && len(in.ExtractVars) > 0 {
+					effRaw, extracted = t.applyNativeRepeaterMacroChain(ctx, effRaw, in.PrereqRequest, in.ExtractVars)
+				}
+				resFail, fErr := t.executeNativeRepeaterFailoverWithWire(ctx, effRaw, in.RawBytesB64, in.TargetHost, in.TargetPort, in.UseHTTPS, in.HTTPVersion)
+				if len(extracted) > 0 && fErr == nil {
+					var m map[string]any
+					if json.Unmarshal([]byte(resFail.Flatten()), &m) == nil {
+						m["macro_extracted"] = extracted
+						return jsonResult(m)
+					}
+				}
+				return resFail, fErr
 			}
 
 			var res any
@@ -828,6 +846,9 @@ func (t *ToolSet) webBurpSendIntruder() actool.CoreTool {
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
+				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
 			}
 			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
 				return jsonResult(map[string]any{"error": reason})
@@ -1032,8 +1053,8 @@ func (t *ToolSet) webBurpGenerateCollaborator() actool.CoreTool {
 			_ = json.Unmarshal(input, &in)
 			out, err := t.callBurpMCPWithCircuit(ctx, "burp_generate_collaborator", map[string]any{"custom_label": in.CustomLabel}, false)
 			if err != nil {
-				if oastMgr != nil {
-					tok, merr := oastMgr.Mint(t.taskID, in.CustomLabel, time.Hour)
+				if om := getOAST(); om != nil {
+					tok, merr := om.Mint(t.taskID, in.CustomLabel, time.Hour)
 					if merr == nil {
 						return jsonResult(map[string]any{
 							"status":        "ok",
@@ -1161,8 +1182,8 @@ func (t *ToolSet) webBurpPollCollaborator() actool.CoreTool {
 			out, err := t.callBurpMCPWithCircuit(ctx, "burp_poll_collaborator", map[string]any{
 				"payload_id": in.PayloadID,
 			}, false)
-			if err != nil && oastMgr != nil {
-				if hits, perr := oastMgr.Poll(t.taskID, strings.TrimSpace(in.PayloadID), 0, 50); perr == nil {
+			if om := getOAST(); err != nil && om != nil {
+				if hits, perr := om.Poll(t.taskID, strings.TrimSpace(in.PayloadID), 0, 50); perr == nil {
 					type collabInt struct {
 						Type      string `json:"type"`
 						ClientIP  string `json:"client_ip"`
@@ -1640,8 +1661,8 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				rel()
 			}
 			var oastToken string
-			if in.OOBDomain == "" && oastMgr != nil {
-				if mintRes, mErr := oastMgr.Mint(t.taskID, "web_pivot_cloud_ssrf", 0); mErr == nil {
+			if om := getOAST(); in.OOBDomain == "" && om != nil {
+				if mintRes, mErr := om.Mint(t.taskID, "web_pivot_cloud_ssrf", 0); mErr == nil {
 					if mintRes.CallbackHost != "" {
 						in.OOBDomain = mintRes.CallbackHost
 					} else if mintRes.CallbackURL != "" {
@@ -1822,8 +1843,8 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 			}
 
 			var oobHits []any
-			if oastToken != "" && oastMgr != nil {
-				if hits, hErr := oastMgr.Poll(t.taskID, oastToken, 0, 20); hErr == nil && len(hits) > 0 {
+			if om := getOAST(); oastToken != "" && om != nil {
+				if hits, hErr := om.Poll(t.taskID, oastToken, 0, 20); hErr == nil && len(hits) > 0 {
 					for _, h := range hits {
 						oobHits = append(oobHits, map[string]any{
 							"proto":    h.Proto,
@@ -1918,9 +1939,9 @@ func (t *ToolSet) tryUnifiedBurpFailover(ctx context.Context, mcpTool string, ar
 			return res, true
 		}
 	case "burp_generate_collaborator":
-		if oastMgr != nil {
+		if om := getOAST(); om != nil {
 			lbl, _ := argsMap["custom_label"].(string)
-			if tok, err := oastMgr.Mint(t.taskID, lbl, time.Hour); err == nil {
+			if tok, err := om.Mint(t.taskID, lbl, time.Hour); err == nil {
 				res, _ := jsonResult(map[string]any{
 					"status":        "ok",
 					"engine":        "artex_native_oast_failover",
@@ -1938,9 +1959,9 @@ func (t *ToolSet) tryUnifiedBurpFailover(ctx context.Context, mcpTool string, ar
 			}
 		}
 	case "burp_poll_collaborator":
-		if oastMgr != nil {
+		if om := getOAST(); om != nil {
 			pid, _ := argsMap["payload_id"].(string)
-			if hits, err := oastMgr.Poll(t.taskID, strings.TrimSpace(pid), 0, 50); err == nil {
+			if hits, err := om.Poll(t.taskID, strings.TrimSpace(pid), 0, 50); err == nil {
 				res, _ := jsonResult(map[string]any{
 					"status":       "ok",
 					"engine":       "artex_native_oast_failover",
@@ -2095,9 +2116,9 @@ func (t *ToolSet) executeNativeRepeaterFailoverWithWire(ctx context.Context, raw
 	if err != nil {
 		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
 	}
-	if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+	if tr := opsec.UnwrapTransport(client.Transport); tr != nil {
 		hv := strings.ToLower(strings.TrimSpace(httpVersion))
-		if hv == "1.1" || hv == "http/1.1" || hv == "http1" {
+		if hv == "1" || hv == "1.1" || hv == "http/1.1" || hv == "http1" {
 			tr.ForceAttemptHTTP2 = false
 			tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
 		} else if hv == "2" || hv == "http/2" || hv == "http2" || hv == "h2" {
@@ -2459,6 +2480,9 @@ func (t *ToolSet) webBurpIntruderRun() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
+				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
+			}
 			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
 				return jsonResult(map[string]any{"error": reason})
 			}
@@ -2794,7 +2818,10 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 				return jsonResult(map[string]any{"error": "Either url or (raw_request + target_host) is required"})
 			}
 			if strings.TrimSpace(in.RawRequest) != "" && strings.TrimSpace(in.TargetHost) != "" {
-				if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+				if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
+				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
+			}
+			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
 					return jsonResult(map[string]any{"error": reason})
 				}
 			} else if strings.TrimSpace(in.URL) != "" {
@@ -3456,45 +3483,295 @@ func (t *ToolSet) webBurpGetSitemap() actool.CoreTool {
 			if in.Limit <= 0 {
 				in.Limit = 200
 			}
-			out, err := t.callBurpMCPWithCircuit(ctx, "burp_get_sitemap", map[string]any{
+			resTool, rErr := t.invokeBurpMCPJSON(ctx, "burp_get_sitemap", map[string]any{
 				"url_prefix": in.URLPrefix,
 				"limit":      in.Limit,
-			}, false)
-			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("burp get sitemap failed: %v", err), "output": string(out)})
+			}, "burp get sitemap")
+			if rErr != nil {
+				return resTool, rErr
 			}
 			var parsed map[string]any
-			if jErr := json.Unmarshal(out, &parsed); jErr != nil {
-				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			if jErr := json.Unmarshal([]byte(resTool.Flatten()), &parsed); jErr != nil {
+				return resTool, nil
 			}
 			ingested := 0
+			ingestOne := func(uStr, method string) {
+				uStr = strings.TrimSpace(uStr)
+				if uStr == "" {
+					return
+				}
+				if method == "" {
+					method = "GET"
+				}
+				if qOK, aOK, _ := t.ingestDiscoveredEndpoint(ctx, uStr, method, "burp_sitemap", nil, false, ""); qOK || aOK {
+					ingested++
+				}
+			}
+			ingestSitemapEntry := func(entry any) {
+				if m, ok2 := entry.(map[string]any); ok2 {
+					origin := ""
+					if rawOrig, exists := m["origin"]; exists && rawOrig != nil {
+						origin = strings.TrimRight(strings.TrimSpace(fmt.Sprint(rawOrig)), "/")
+					}
+					if eps, ok3 := m["endpoints"].([]any); ok3 {
+						for _, ep := range eps {
+							epStr := strings.TrimSpace(fmt.Sprint(ep))
+							if epStr == "" || epStr == "<nil>" {
+								continue
+							}
+							method := "GET"
+							pathPart := epStr
+							if sp := strings.IndexByte(epStr, ' '); sp > 0 {
+								method = strings.ToUpper(strings.TrimSpace(epStr[:sp]))
+								pathPart = strings.TrimSpace(epStr[sp+1:])
+							}
+							full := pathPart
+							if !strings.HasPrefix(full, "http://") && !strings.HasPrefix(full, "https://") && origin != "" {
+								if !strings.HasPrefix(full, "/") {
+									full = "/" + full
+								}
+								full = origin + full
+							}
+							ingestOne(full, method)
+						}
+					} else if uStr, _ := m["url"].(string); uStr != "" {
+						method, _ := m["method"].(string)
+						ingestOne(uStr, method)
+					}
+				} else if uStr, ok2 := entry.(string); ok2 {
+					ingestOne(uStr, "GET")
+				}
+			}
+			// 1. Hierarchical sitemap format: [{"origin": "https://...", "endpoints": ["GET /path", ...]}] OR {"items": [...]}
+			if rawSitemap, ok := parsed["sitemap"].([]any); ok {
+				for _, entry := range rawSitemap {
+					ingestSitemapEntry(entry)
+				}
+			} else if objSitemap, ok := parsed["sitemap"].(map[string]any); ok {
+				if items, ok2 := objSitemap["items"].([]any); ok2 {
+					for _, entry := range items {
+						ingestSitemapEntry(entry)
+					}
+				}
+				if eps, ok2 := objSitemap["endpoints"].([]any); ok2 {
+					ingestSitemapEntry(objSitemap)
+					_ = eps
+				}
+			}
+			// 2. Flat items/urls fallback formats
 			if rawItems, ok := parsed["items"].([]any); ok {
 				for _, item := range rawItems {
 					if m, ok2 := item.(map[string]any); ok2 {
 						uStr, _ := m["url"].(string)
 						method, _ := m["method"].(string)
-						if method == "" {
-							method = "GET"
-						}
-						if strings.TrimSpace(uStr) != "" {
-							if qOK, aOK, _ := t.ingestDiscoveredEndpoint(ctx, uStr, method, "burp_sitemap", nil, false, ""); qOK || aOK {
-								ingested++
-							}
-						}
+						ingestOne(uStr, method)
 					}
 				}
 			}
 			if rawURLs, ok := parsed["urls"].([]any); ok {
 				for _, item := range rawURLs {
-					if uStr, ok2 := item.(string); ok2 && strings.TrimSpace(uStr) != "" {
-						if qOK, aOK, _ := t.ingestDiscoveredEndpoint(ctx, uStr, "GET", "burp_sitemap", nil, false, ""); qOK || aOK {
-							ingested++
-						}
+					if uStr, ok2 := item.(string); ok2 {
+						ingestOne(uStr, "GET")
 					}
 				}
 			}
 			parsed["ingested_endpoints"] = ingested
 			return jsonResult(parsed)
+		},
+	)
+}
+
+func (t *ToolSet) applyNativeRepeaterMacroChain(ctx context.Context, rawRequest string, prereq map[string]any, extractVars map[string]any) (string, map[string]string) {
+	extracted := map[string]string{}
+	pHost, _ := prereq["target_host"].(string)
+	pRaw, _ := prereq["raw_request"].(string)
+	pPort := 0
+	if pf, ok := prereq["target_port"].(float64); ok {
+		pPort = int(pf)
+	}
+	pHTTPS, _ := prereq["use_https"].(bool)
+	pHTTPVer, _ := prereq["http_version"].(string)
+	if strings.TrimSpace(pHost) == "" || strings.TrimSpace(pRaw) == "" {
+		return rawRequest, extracted
+	}
+	preToolRes, err := t.executeNativeRepeaterFailoverWithWire(ctx, pRaw, "", pHost, pPort, pHTTPS, pHTTPVer)
+	if err != nil {
+		return rawRequest, extracted
+	}
+	var preDoc struct {
+		Body     string            `json:"body"`
+		Headers  map[string]string `json:"headers"`
+		Response *struct {
+			Body    string            `json:"body"`
+			Headers map[string]string `json:"headers"`
+		} `json:"response"`
+	}
+	if json.Unmarshal([]byte(preToolRes.Flatten()), &preDoc) != nil {
+		return rawRequest, extracted
+	}
+	respBody := preDoc.Body
+	respHeaders := preDoc.Headers
+	if preDoc.Response != nil {
+		if preDoc.Response.Body != "" {
+			respBody = preDoc.Response.Body
+		}
+		if len(preDoc.Response.Headers) > 0 {
+			respHeaders = preDoc.Response.Headers
+		}
+	}
+	outRaw := rawRequest
+	for varName, ruleAny := range extractVars {
+		rule, ok := ruleAny.(map[string]any)
+		if !ok {
+			continue
+		}
+		val := ""
+		if rx, _ := rule["regex"].(string); rx != "" {
+			if re, rerr := regexp.Compile(rx); rerr == nil {
+				if m := re.FindStringSubmatch(respBody); len(m) > 1 {
+					val = m[1]
+				} else if len(m) == 1 {
+					val = m[0]
+				}
+			}
+		} else if ck, _ := rule["cookie"].(string); ck != "" {
+			for hk, hv := range respHeaders {
+				if strings.EqualFold(hk, "Set-Cookie") {
+					if re, rerr := regexp.Compile(`(?:^|,\s*)` + regexp.QuoteMeta(ck) + `=([^;\s]+)`); rerr == nil {
+						if m := re.FindStringSubmatch(hv); len(m) > 1 {
+							val = m[1]
+							break
+						}
+					}
+				}
+			}
+		} else if jf, _ := rule["json_field"].(string); jf != "" {
+			var parsed any
+			if json.Unmarshal([]byte(preDoc.Response.Body), &parsed) == nil {
+				cur := parsed
+				for _, part := range strings.Split(jf, ".") {
+					if mp, ok2 := cur.(map[string]any); ok2 {
+						cur = mp[part]
+					} else {
+						cur = nil
+						break
+					}
+				}
+				if cur != nil {
+					val = fmt.Sprint(cur)
+				}
+			}
+		}
+		if val != "" {
+			extracted[varName] = val
+			outRaw = strings.ReplaceAll(outRaw, "{{"+varName+"}}", val)
+		}
+	}
+	return outRaw, extracted
+}
+
+// webBurpSendWebSocket sends a crafted WebSocket message via Official Burp MCP (with scoped native RFC 6455 failover).
+func (t *ToolSet) webBurpSendWebSocket() actool.CoreTool {
+	return writeTool(
+		"web_burp_send_websocket",
+		"【Burp Suite Pro WebSocket 重放器】向目标 ws:// 或 wss:// 端点发送自定义 WebSocket 文本帧并捕获响应帧；优先走 Official Burp MCP WebSocket 通道，不可用时无缝降级至 ARTEX 作用域受控 RFC 6455 原生握手与掩码帧收发。",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url":         map[string]any{"type": "string", "description": "WebSocket 目标 URL（ws:// 或 wss://）。"},
+				"message":     map[string]any{"type": "string", "description": "要发送的 WebSocket 文本消息内容（例如 JSON/STOMP/GraphQL 帧）。"},
+				"origin":      map[string]any{"type": "string", "description": "可选：自定义 Origin 头（用于 CSWSH/来源校验测试）。"},
+				"headers":     map[string]any{"type": "object", "description": "可选：附加握手请求头（如 Cookie、Authorization）。"},
+				"timeout_sec": map[string]any{"type": "number", "description": "可选：超时秒数（默认 6，上限 20）。"},
+				"insecure":    map[string]any{"type": "boolean", "description": "可选：跳过 TLS 证书校验（仅授权实验环境）。"},
+			},
+			"required": []string{"url", "message"},
+		},
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				URL        string            `json:"url"`
+				Message    string            `json:"message"`
+				Origin     string            `json:"origin"`
+				Headers    map[string]string `json:"headers"`
+				TimeoutSec float64           `json:"timeout_sec"`
+				Insecure   bool              `json:"insecure"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
+				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
+			}
+			parsed, uErr := url.Parse(strings.TrimSpace(in.URL))
+			if uErr != nil || (parsed.Scheme != "ws" && parsed.Scheme != "wss") || parsed.Host == "" {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid WebSocket URL %q (expected ws:// or wss://)", in.URL)})
+			}
+			for hk, hv := range in.Headers {
+				if strings.ContainsAny(hk, "\r\n\x00:") || strings.ContainsAny(hv, "\r\n\x00") {
+					return actool.Errorf(fmt.Sprintf("invalid WebSocket header %q: CRLF/NUL characters are forbidden", hk)), nil
+				}
+			}
+			if strings.ContainsAny(in.Origin, "\r\n\x00") {
+				return actool.Errorf("invalid WebSocket Origin: CRLF/NUL characters are forbidden"), nil
+			}
+			httpEquiv := "http://" + parsed.Host + parsed.RequestURI()
+			if parsed.Scheme == "wss" {
+				httpEquiv = "https://" + parsed.Host + parsed.RequestURI()
+			}
+			rel, pErr := t.preflightProgramHTTP(ctx, http.MethodPost, httpEquiv)
+			if pErr != nil {
+				return jsonResult(map[string]any{"error": "scope/program guard rejected WebSocket target: " + pErr.Error()})
+			}
+			defer rel()
+			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, httpEquiv); vErr != nil {
+				return jsonResult(map[string]any{"error": "RoE/SSRF guard rejected WebSocket target: " + vErr.Error()})
+			}
+			args := map[string]any{
+				"url":         strings.TrimSpace(in.URL),
+				"message":     in.Message,
+				"origin":      strings.TrimSpace(in.Origin),
+				"headers":     in.Headers,
+				"timeout_sec": in.TimeoutSec,
+				"insecure":    in.Insecure,
+			}
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_send_websocket", args, false)
+			if err == nil && len(out) > 0 {
+				var res any
+				if json.Unmarshal(out, &res) == nil {
+					return jsonResult(res)
+				}
+			}
+			// Scoped native Go RFC 6455 failover via APIFuzzMgr.executeWebSocketProbe
+			hdrs := make(map[string]string, len(in.Headers)+1)
+			for k, v := range in.Headers {
+				hdrs[k] = v
+			}
+			if strings.TrimSpace(in.Origin) != "" {
+				hdrs["Origin"] = strings.TrimSpace(in.Origin)
+			}
+			wsCtx := ctx
+			var wsCancel context.CancelFunc
+			if in.TimeoutSec > 0 && in.TimeoutSec <= 60 {
+				wsCtx, wsCancel = context.WithTimeout(ctx, time.Duration(in.TimeoutSec*float64(time.Second)))
+			}
+			if wsCancel != nil {
+				defer wsCancel()
+			}
+			wsRes := t.APIFuzzMgr().executeWebSocketProbe(wsCtx, &managedAPIFuzzSession{
+				taskID:      t.taskID,
+				proxyURL:    t.egressProxy,
+				insecureTLS: in.Insecure,
+			}, apiBrainProbe{
+				ProbeID:    "burp_ws_failover",
+				Method:     "GET",
+				Headers:    hdrs,
+				Body:       in.Message,
+				OracleHint: "ws_repeater",
+			}, strings.TrimSpace(in.URL), in.Message, func(reason string) map[string]any {
+				return map[string]any{"status": "error", "engine": "artex_native_ws_failover", "error": reason}
+			})
+			wsRes["engine"] = "artex_native_ws_failover"
+			return jsonResult(wsRes)
 		},
 	)
 }

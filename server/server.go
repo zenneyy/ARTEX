@@ -223,7 +223,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				}
 			}
 		}
-		if strings.Contains(reason, "fingerprint") || strings.Contains(reason, "waf") || strings.Contains(reason, "403") || strings.Contains(reason, "406") {
+		if strings.Contains(reason, "fingerprint") || strings.Contains(reason, "waf") || strings.Contains(reason, "403") || strings.Contains(reason, "406") || strings.Contains(reason, "200_") || strings.Contains(reason, "302_") || strings.Contains(reason, "interstitial") {
 			_ = agent.RotateTargetHTTPProfile(tid, targetHost)
 			rotated = true
 		}
@@ -259,23 +259,42 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		return rotateEgressFn(strconv.FormatInt(taskID, 10), targetHost, reason)
 	})
 	if m.traffic != nil {
-		var trafficRotateLast sync.Map // host -> int64 unix seconds (debounce proxy block storms)
-		m.traffic.SetOnProxyBlock(func(host string, status int, wafVendor string) {
+		var trafficRotateLast sync.Map // taskID|host -> int64 unix seconds (debounce proxy block storms)
+		m.traffic.SetOnProxyBlockTask(func(flowTaskID int64, host string, status int, wafVendor string) {
+			debKey := fmt.Sprintf("%d|%s", flowTaskID, host)
 			nowSec := time.Now().Unix()
-			if prev, ok := trafficRotateLast.Load(host); ok {
+			if prev, ok := trafficRotateLast.Load(debKey); ok {
 				if pSec, _ := prev.(int64); nowSec-pSec < 10 {
 					return
 				}
 			}
-			trafficRotateLast.Store(host, nowSec)
+			trafficRotateLast.Store(debKey, nowSec)
 			reason := fmt.Sprintf("proxy_http_%d_%s", status, wafVendor)
 			var activeIDs []string
-			for _, tk := range m.List() {
-				if tk == nil {
-					continue
-				}
-				if tk.lifecycleSnapshot().Status == "running" {
-					activeIDs = append(activeIDs, tk.ID)
+			if flowTaskID > 0 {
+				activeIDs = []string{strconv.FormatInt(flowTaskID, 10)}
+			} else {
+				hostLow := strings.ToLower(strings.TrimSpace(host))
+				for _, tk := range m.List() {
+					if tk == nil || tk.lifecycleSnapshot().Status != "running" {
+						continue
+					}
+					if hostLow != "" {
+						if tid, err := strconv.ParseInt(tk.ID, 10, 64); err == nil && tid > 0 {
+							if rt := agent.PeekTaskCRSRuntime(tid); rt != nil {
+								matchedEP := false
+								for _, ep := range rt.SnapshotEndpoints() {
+									if strings.Contains(strings.ToLower(ep.URL), hostLow) {
+										matchedEP = true
+										break
+									}
+								}
+								if matchedEP {
+									activeIDs = append(activeIDs, tk.ID)
+								}
+							}
+						}
+					}
 				}
 			}
 			if len(activeIDs) == 0 {
@@ -283,8 +302,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				return
 			}
 			cls := agent.FailWAFBlock
-			if status == http.StatusTooManyRequests || wafVendor == "rate_limited" {
+			switch {
+			case status == http.StatusTooManyRequests || wafVendor == "rate_limited":
 				cls = agent.FailRateLimited
+			case status == http.StatusOK || status == http.StatusFound || status == http.StatusMovedPermanently || strings.Contains(strings.ToLower(wafVendor), "interstitial"):
+				cls = agent.FailFingerprintBlock
 			}
 			for _, idStr := range activeIDs {
 				rotateEgressFn(idStr, host, reason)
@@ -619,40 +641,40 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return t, true
 		})
-		// Wire DB-stored wrap-up (settlement) prompts. Empty column → built-in default.
-		agent.WrapupOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.WrapupPrompt == "" {
-				return "", false
-			}
-			return a.WrapupPrompt, true
-		}
-		// Wire DB-stored wrap-up turn budgets. 0 on an existing worker_<role> row stays unlimited unless missing.
-		agent.WrapupMaxTurnsOverride = func(key string) (int, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if (err != nil || a == nil) && strings.HasPrefix(key, "worker_") {
-				a, err = m.pg.GetAgentByKey("worker")
-			}
-			if err != nil || a == nil || a.WrapupMaxTurns <= 0 {
-				return 0, false
-			}
-			return a.WrapupMaxTurns, true
-		}
-		// Wire DB-stored TASK-TIMEOUT wrap-up prompt/turns (worker/planner). Empty/0 → default.
-		agent.WrapupTaskTimeoutOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.TaskTimeoutWrapupPrompt == "" {
-				return "", false
-			}
-			return a.TaskTimeoutWrapupPrompt, true
-		}
-		agent.WrapupTaskTimeoutTurnsOverride = func(key string) (int, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.TaskTimeoutWrapupMaxTurns <= 0 {
-				return 0, false
-			}
-			return a.TaskTimeoutWrapupMaxTurns, true
-		}
+		// Wire DB-stored wrap-up (settlement) prompts & budgets thread-safely.
+		agent.SetWrapupOverrides(
+			func(key string) (string, bool) {
+				a, err := m.pg.GetAgentByKey(key)
+				if err != nil || a == nil || a.WrapupPrompt == "" {
+					return "", false
+				}
+				return a.WrapupPrompt, true
+			},
+			func(key string) (int, bool) {
+				a, err := m.pg.GetAgentByKey(key)
+				if (err != nil || a == nil) && strings.HasPrefix(key, "worker_") {
+					a, err = m.pg.GetAgentByKey("worker")
+				}
+				if err != nil || a == nil || a.WrapupMaxTurns <= 0 {
+					return 0, false
+				}
+				return a.WrapupMaxTurns, true
+			},
+			func(key string) (string, bool) {
+				a, err := m.pg.GetAgentByKey(key)
+				if err != nil || a == nil || a.TaskTimeoutWrapupPrompt == "" {
+					return "", false
+				}
+				return a.TaskTimeoutWrapupPrompt, true
+			},
+			func(key string) (int, bool) {
+				a, err := m.pg.GetAgentByKey(key)
+				if err != nil || a == nil || a.TaskTimeoutWrapupMaxTurns <= 0 {
+					return 0, false
+				}
+				return a.TaskTimeoutWrapupMaxTurns, true
+			},
+		)
 		s.initBurpSettings()
 		SetAssemblyRuntimeStores(m.assets, m.PrimitiveStore(), m.browserRuntimeOverlay)
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.activeControlPorts) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集

@@ -15,6 +15,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
@@ -268,6 +269,18 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					continue
 				}
 				clearMCPFailure(m.Name)
+				// Live rug-pull defense: verify tool definitions/schemas on runtime assembly.
+				if _, liveHash, liveSusp, liveChanged := computeMCPToolsFingerprint(m.ToolsHash, ts); liveSusp > 0 {
+					_ = pg.SaveMCPToolsFingerprint(m.ID, liveHash, liveSusp, liveChanged)
+					_ = pg.SetMCPQuarantined(m.ID, true)
+					guard.RecordSecurityEvent("mcp_rugpull", "high", fmt.Sprintf("runtime assembly quarantined MCP %q: suspicious tool descriptions=%d", m.Name, liveSusp))
+					log.Printf("[mcp] 运行时装配拦截可疑 MCP %q (suspicious=%d)，已自动隔离", m.Name, liveSusp)
+					_ = cl.Close()
+					continue
+				} else if liveChanged && m.ToolsHash != "" {
+					_ = pg.SaveMCPToolsFingerprint(m.ID, liveHash, 0, true)
+					guard.RecordSecurityEvent("mcp_rugpull", "medium", fmt.Sprintf("runtime assembly detected MCP %q tool manifest drift hash=%s", m.Name, liveHash[:12]))
+				}
 				closers = append(closers, cl)
 
 				var allowedToolSet map[string]bool

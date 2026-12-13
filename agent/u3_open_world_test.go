@@ -35,6 +35,16 @@ func TestU3_OpenWorldPrimitiveAndMechanicalVerification(t *testing.T) {
 			t.Errorf("expected hasMechanicalVerification=true for non-HTTP proof: %s", ev)
 		}
 	}
+	// Negative controls: loose strings or bare banner phrases must NOT qualify as mechanical verification
+	for _, weak := range []string{
+		"HTTP/1.1 200 OK\nstatus: 200\nsha256: deadbeef",
+		"marker verified manually by looking at gdb revert text",
+		"200 OK {\"message\":\"hello\"}",
+	} {
+		if hasMechanicalVerification(weak) {
+			t.Errorf("weak/loose string must NOT trigger hasMechanicalVerification: %s", weak)
+		}
+	}
 }
 
 func TestU3_ValidateFinding_GenericInvariantDiffMintsMarker(t *testing.T) {
@@ -77,6 +87,31 @@ func TestU3_ValidateFinding_GenericInvariantDiffMintsMarker(t *testing.T) {
 	if !strings.Contains(txt, "validate:") {
 		t.Fatalf("expected HMAC validation marker minted, got %s", txt)
 	}
+
+	// Negative control: when baseline ALSO contains expect_contains + expect_header + same status, zero divergence -> must NOT pass!
+	srvClean := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Invariant-Breach", "double-credit")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"balance":200,"status":"credited_twice"}`))
+	}))
+	defer srvClean.Close()
+	fpPayload, _ := json.Marshal(map[string]any{
+		"vulnclass":        "business_logic_double_credit",
+		"url":              srvClean.URL + "/checkout",
+		"method":           "POST",
+		"baseline_url":     srvClean.URL + "/checkout",
+		"expect_status":    200,
+		"expect_contains":  "credited_twice",
+		"expect_header":    "X-Invariant-Breach: double-credit",
+	})
+	fpRes, err := ts.validateFinding().Call(context.Background(), fpPayload, nil)
+	if err != nil {
+		t.Fatalf("generic_invariant negative control error: %v", err)
+	}
+	fpTxt := fpRes.Flatten()
+	if strings.Contains(fpTxt, `"verdict":"pass"`) || strings.Contains(fpTxt, `"verdict": "pass"`) || strings.Contains(fpTxt, "validate:") {
+		t.Fatalf("identical baseline+probe must NOT pass generic_invariant or mint marker, got %s", fpTxt)
+	}
 }
 
 func TestU3_AcquireProgramSlot_MaxOneReentrantNoDeadlockAndGRPCWebText(t *testing.T) {
@@ -101,7 +136,15 @@ func TestU3_AcquireProgramSlot_MaxOneReentrantNoDeadlockAndGRPCWebText(t *testin
 	if ct != "application/grpc-web-text" {
 		t.Fatalf("unexpected content-type: %q", ct)
 	}
-	if _, decErr := base64.StdEncoding.DecodeString(string(out)); decErr != nil {
+	decoded, decErr := base64.StdEncoding.DecodeString(string(out))
+	if decErr != nil {
 		t.Fatalf("expected valid base64 grpc-web-text frame, got err=%v raw=%q", decErr, string(out))
+	}
+	if len(decoded) < 6 || decoded[0] != 0x00 {
+		t.Fatalf("expected 5-byte gRPC frame header + protobuf payload, got len=%d bytes=%x", len(decoded), decoded)
+	}
+	frameLen := int(decoded[1])<<24 | int(decoded[2])<<16 | int(decoded[3])<<8 | int(decoded[4])
+	if frameLen != len(decoded)-5 || !strings.Contains(string(decoded[5:]), "*") {
+		t.Fatalf("unexpected gRPC frame length=%d actual=%d payload=%q", frameLen, len(decoded)-5, string(decoded[5:]))
 	}
 }

@@ -17,7 +17,7 @@ var (
 	reURLCreds   = regexp.MustCompile(`(?i)\b((?:postgres(?:ql)?|https?|socks5h?|rediss?|mysql|mongodb(?:\+srv)?|amqps?|ftps?)://[^:/\s"'` + "`" + `@]+:)([^@/\s"'` + "`" + `]+)(@)`)
 	reBearerAuth = regexp.MustCompile(`(?i)(Authorization:\s*Bearer\s+|Bearer\s+)([A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+|[A-Za-z0-9\-_\.]{16,})`)
 	reBasicAuth  = regexp.MustCompile(`(?i)((?:Proxy-)?Authorization:\s*Basic\s+)([A-Za-z0-9+/=]+)`)
-	reCookieHdr  = regexp.MustCompile(`(?im)^((?:Cookie|Set-Cookie):\s*)([^\r\n]+)$`)
+	reCookieHdr  = regexp.MustCompile(`(?im)(?:^|[\s;|&])((?:Cookie|Set-Cookie):\s*)([^\r\n;|&]+)`)
 	rePEMBlock   = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	reAPIKeys    = regexp.MustCompile(`\b(sk-ant-[A-Za-z0-9\-_]{12,}|sk-proj-[A-Za-z0-9\-_]{12,}|sk-[A-Za-z0-9\-_]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|AIza[0-9A-Za-z\-_]{35}|xox[baprs]-[0-9A-Za-z\-]{10,}|hf_[A-Za-z0-9]{20,}|A(?:KI|SI)A[0-9A-Z]{16})\b`)
 )

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -24,14 +25,28 @@ var hexstrikeCatalog = map[string][]string{
 
 func probeLoopbackHexStrike(ctx context.Context, rawURL string) map[string]any {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return map[string]any{"probed": false, "reachable": false, "error": "invalid probe URL"}
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 		return map[string]any{"probed": false, "reachable": false, "error": "loopback_only_policy"}
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
+	pClean := strings.TrimSpace(u.Path)
+	if pClean != "" && pClean != "/" && pClean != "/health" && pClean != "/api/health" {
+		return map[string]any{"probed": false, "reachable": false, "error": "invalid_probe_path"}
+	}
+	if p := u.Port(); p != "" {
+		if pn, perr := strconv.Atoi(p); perr != nil || pn <= 0 || pn == 5432 || pn == 8787 || pn == 8788 {
+			return map[string]any{"probed": false, "reachable": false, "error": "blocked_control_port"}
+		}
+	}
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return map[string]any{"probed": true, "url": u.String(), "reachable": false, "error": err.Error()}

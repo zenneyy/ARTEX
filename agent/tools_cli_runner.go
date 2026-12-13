@@ -44,6 +44,10 @@ func sanitizeCLIExtraArgs(extra []string) ([]string, error) {
 }
 
 func (t *ToolSet) buildCLIProxyEnv() []string {
+	return t.buildCLIProxyEnvForProfile(opsec.ActiveProfileForTarget(t.taskID, ""))
+}
+
+func (t *ToolSet) buildCLIProxyEnvForProfile(prof opsec.IdentityProfile) []string {
 	var env []string
 	if proxy := strings.TrimSpace(t.egressProxy); proxy != "" {
 		if !strings.Contains(proxy, "://") {
@@ -54,6 +58,12 @@ func (t *ToolSet) buildCLIProxyEnv() []string {
 	if ca := strings.TrimSpace(t.egressCA); ca != "" {
 		env = append(env, "SSL_CERT_FILE="+ca, "REQUESTS_CA_BUNDLE="+ca, "NODE_EXTRA_CA_CERTS="+ca)
 	}
+	// Forward ARTEX_PROGRAM_* env vars for child wrappers/scripts.
+	if pp := GetTaskProgramProfile(t.taskID); pp != nil && !pp.IsZero() {
+		env = append(env, ExportProgramProfileEnv(pp, pp.DryRun || t.dryRun)...)
+	}
+	// Refresh per-profile .curlrc / _curlrc and CURL_HOME for CLI tools & curl invocations.
+	env = append(env, opsec.IdentityChildEnvForProfile(prof)...)
 	return env
 }
 
@@ -100,7 +110,12 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			if !strings.HasPrefix(scopeURL, "http://") && !strings.HasPrefix(scopeURL, "https://") {
 				scopeURL = "https://" + scopeURL
 			}
-			if rel, err := t.preflightProgramHTTP(ctx, "GET", scopeURL); err != nil {
+			preMethod := "GET"
+			switch toolName {
+			case "sqlmap", "nuclei", "ffuf", "dalfox":
+				preMethod = "POST"
+			}
+			if rel, err := t.preflightProgramHTTP(ctx, preMethod, scopeURL); err != nil {
 				return toolError("【范围安全拦截】" + err.Error()), nil
 			} else {
 				rel()
@@ -118,10 +133,13 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			tb := GetTaskBlackboard(t.taskID)
 			hostIntel := tb.QueryHostIntelligence(host, scopeURL)
 			plan := RecommendAdaptiveCLIParams(host, scopeURL, tb)
+			if bp := tb.ActiveBypassPolicyForHost(host); bp != nil {
+				plan.WAFEvasive = true
+			}
 			initialEvasive := plan.WAFEvasive
 			prof := opsec.ActiveProfileForTarget(t.taskID, host)
 			baseArgs := buildCLIArgsWithPlan(toolName, target, prof.UserAgent, plan, safeExtra)
-			cliEnv := t.buildCLIProxyEnv()
+			cliEnv := t.buildCLIProxyEnvForProfile(prof)
 
 			res, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 				Program:    binPath,
@@ -140,8 +158,8 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			adapted := false
 			if strings.Contains(lowOut, "429") || strings.Contains(lowOut, "too many requests") || strings.Contains(lowOut, "403 forbidden") || strings.Contains(lowOut, "waf") {
 				adapted = true
-				fc := ClassifyFailure(0, nil, outText)
-				if fc.Class == FailNone {
+				fc := ClassifyFailureCatchAll(0, nil, outText, true)
+				if fc.Class == FailNone || fc.Class == FailUnclassifiedBarrier {
 					fc = FailureClassification{
 						Class:     FailWAFBlock,
 						WAFVendor: hostIntel.KnownWAF,
@@ -164,13 +182,14 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				})
 				_ = triggerEgressRotate(t.taskID, host, "cli_"+toolName+"_blocked")
 				rotProf := opsec.RotateTargetProfile(t.taskID, host)
+				retryEnv := t.buildCLIProxyEnvForProfile(rotProf)
 				evPlan := RecommendAdaptiveCLIParams(host, scopeURL, tb)
 				evPlan.WAFEvasive = true
 				retryArgs := buildCLIArgsWithPlan(toolName, target, rotProf.UserAgent, evPlan, safeExtra)
 				if retryRes, rerr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 					Program:    binPath,
 					Args:       retryArgs,
-					Env:        cliEnv,
+					Env:        retryEnv,
 					WorkingDir: t.runDir,
 					Timeout:    60 * time.Second,
 				}); rerr == nil && retryRes != nil && len(retryRes.Output) > 0 {
@@ -179,29 +198,11 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 					err = rerr
 					rLow := strings.ToLower(retryRes.Output)
 					if !strings.Contains(rLow, "429") && !strings.Contains(rLow, "too many requests") && !strings.Contains(rLow, "403 forbidden") {
-						tb.RecordAttemptOutcome(AttemptOutcome{
-							Host:            host,
-							WAFVendor:       fc.WAFVendor,
-							EndpointPattern: scopeURL,
-							ToolName:        "cli_" + toolName,
-							Class:           FailWAFBlock,
-							Success:         true,
-							Technique:       "cli_evasive_retry",
-							IdentityProfile: rotProf.ID,
-						})
+						tb.RecordBreakthrough(host, fc.WAFVendor, scopeURL, "cli_"+toolName, "cli_evasive_retry", "", "", "", t.egressProxy, rotProf.ID)
 					}
 				}
 			} else if err == nil && (initialEvasive || hostIntel.ConsecutiveBlocks > 0) {
-				tb.RecordAttemptOutcome(AttemptOutcome{
-					Host:            host,
-					WAFVendor:       hostIntel.KnownWAF,
-					EndpointPattern: scopeURL,
-					ToolName:        "cli_" + toolName,
-					Class:           FailWAFBlock,
-					Success:         true,
-					Technique:       "cli_evasive_warm",
-					IdentityProfile: prof.ID,
-				})
+				tb.RecordBreakthrough(host, hostIntel.KnownWAF, scopeURL, "cli_"+toolName, "cli_evasive_warm", "", "", "", t.egressProxy, prof.ID)
 			}
 
 			ingested, _ := t.processCLIScanOutput(ctx, toolName, outText, in.AssetID)

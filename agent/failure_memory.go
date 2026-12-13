@@ -483,21 +483,34 @@ func (tb *TaskBlackboard) LatestFailureClassForHost(host string) FailureClass {
 // ActiveBypassPolicyForHost returns the highest-confidence verified WinningBypass for host
 // so sibling workers and tools can immediately reuse working transport/encoding/header settings.
 func (tb *TaskBlackboard) ActiveBypassPolicyForHost(host string) *WinningBypass {
+	return tb.ActiveBypassPolicyForEndpoint(host, "")
+}
+
+// ActiveBypassPolicyForEndpoint returns the highest-confidence winning bypass policy
+// scoped to the endpoint pattern (never applying one path's header/content-type quirk blindly
+// to unrelated routes on the host).
+func (tb *TaskBlackboard) ActiveBypassPolicyForEndpoint(host, endpoint string) *WinningBypass {
 	if tb == nil {
 		return nil
 	}
-	sum := tb.QueryHostIntelligence(host, "")
+	sum := tb.QueryHostIntelligence(host, endpoint)
 	if len(sum.WinningBypasses) == 0 {
 		return nil
 	}
-	best := sum.WinningBypasses[0]
-	for _, wb := range sum.WinningBypasses[1:] {
-		if wb.Confidence > best.Confidence || (wb.Confidence == best.Confidence && wb.Hits > best.Hits) {
-			best = wb
+	wantEP := strings.TrimSpace(endpoint)
+	var best *WinningBypass
+	for i := range sum.WinningBypasses {
+		wb := sum.WinningBypasses[i]
+		// Only propagate host-wide (wantEP != "") if endpoint explicitly matches prefix/pattern or is a TLS/UA profile bypass.
+		if wantEP != "" && wb.HeaderTrick == "" && wb.ContentType == "" {
+			continue
+		}
+		if best == nil || wb.Confidence > best.Confidence || (wb.Confidence == best.Confidence && wb.Hits > best.Hits) {
+			cp := wb
+			best = &cp
 		}
 	}
-	cp := best
-	return &cp
+	return best
 }
 
 // RecordBreakthrough promotes a confirmed working adaptation into task-wide blackboard memory,

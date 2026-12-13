@@ -32,8 +32,8 @@ def _strip_crlf(val: str) -> str:
     return (val or "").replace("\r", "").replace("\n", "").replace("\x00", "")
 
 
-def _check_ssrf_url(url: str):
-    _enforce_program_profile(url, method="GET", allow_internal=_guard_allow_internal())
+def _check_ssrf_url(url: str, method: str = "GET"):
+    _enforce_program_profile(url, method=(method or "GET"), allow_internal=_guard_allow_internal())
     _shared_check_ssrf_url(url, allow_internal=_guard_allow_internal())
 
 def substitute_template(url: str, body: str, resources: dict) -> tuple:
@@ -72,13 +72,13 @@ def substitute_template(url: str, body: str, resources: dict) -> tuple:
 
 class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _check_ssrf_url(newurl)
+        _check_ssrf_url(newurl, method=req.get_method())
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 def send_http_request(url: str, method: str, headers: dict, body: str = None, 
                       proxy: str = None, timeout: int = 10) -> dict:
     """Send HTTP request with optional proxy and return detailed response data."""
-    _check_ssrf_url(url)
+    _check_ssrf_url(url, method=method)
     req_headers = {_strip_crlf(str(k)): _strip_crlf(str(v)) for k, v in (headers or {}).items()}
     data_bytes = body.encode("utf-8") if body else None
 
@@ -215,6 +215,43 @@ def compute_body_similarity(body_a: str, body_b: str) -> float:
     snippet_b = body_b[:2000]
     return round(difflib.SequenceMatcher(None, snippet_a, snippet_b).ratio(), 3)
 
+_SOFT_REJECT_RE = re.compile(
+    r'(?i)("?(?:ok|success|authenticated|authorized)"?\s*:\s*false|<input[^>]+type=["\']?password|\b(?:unauthorized|access\s+denied|forbidden|please\s+log\s*in|authentication\s+required|invalid\s+token)\b)'
+)
+
+
+def _is_soft_rejection(body: str) -> bool:
+    txt = (body or "").strip()
+    if not txt:
+        return True
+    if _SOFT_REJECT_RE.search(txt):
+        return True
+    try:
+        j = json.loads(txt)
+        if isinstance(j, dict) and j.get("error") and len(j) <= 3:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_empty_collection(body: str) -> bool:
+    txt = (body or "").strip()
+    if not txt or txt in ("[]", "{}"):
+        return True
+    try:
+        j = json.loads(txt)
+        if j in ([], {}):
+            return True
+        if isinstance(j, dict):
+            non_meta = {k: v for k, v in j.items() if k.lower() not in ("status", "ok", "success", "code", "message", "count", "total")}
+            if non_meta and all(v in ([], {}, None, "", 0) for v in non_meta.values()):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def check_sensitive_data_leak(baseline_resources: dict, test_body: str) -> list:
     """Check if owner's private resource values leaked into attacker's response body."""
     leaked = []
@@ -222,7 +259,7 @@ def check_sensitive_data_leak(baseline_resources: dict, test_body: str) -> list:
         return leaked
     for k, v in baseline_resources.items():
         val_str = str(v)
-        if len(val_str) >= 3 and val_str in test_body:
+        if len(val_str) >= 4 and val_str in test_body:
             leaked.append(f"{k}={val_str}")
     return leaked
 
@@ -318,50 +355,62 @@ class AuthMatrixEngine:
                     state = "RESOURCE_ISOLATED"
                     description = "Resource was not accessible/found under attacker context."
                 elif att_resp["status_code"] in [200, 201, 204]:
-                    # Attacker received success status code! Check privilege hierarchy first
-                    owner_tier = get_role_tier(owner_role, owner_cfg)
-                    att_tier = get_role_tier(att_role, att_cfg)
-                    if baseline_resp["status_code"] in [200, 201, 204]:
-                        if att_role == "unauthenticated" or att_tier == 0:
-                            state = "VULNERABLE_UNAUTHENTICATED_ACCESS"
-                            severity = "CRITICAL"
-                            description = f"Endpoint accessible without authentication (HTTP {att_resp['status_code']})."
-                        elif att_tier > owner_tier:
-                            state = "PRIVILEGE_EXPECTED_ADMIN_ACCESS"
-                            severity = "NONE"
-                            description = f"Higher-privilege role '{att_role}' (tier {att_tier}) accessed lower-privilege '{owner_role}' (tier {owner_tier}) resource as expected."
-                        elif att_tier < owner_tier:
-                            if leaks or similarity >= 0.65:
-                                state = "VULNERABLE_VERTICAL_ESCALATION"
-                                severity = "CRITICAL"
-                                description = (
-                                    f"Vertical privilege escalation (BFLA): Lower role '{att_role}' (tier {att_tier}) accessed "
-                                    f"higher role '{owner_role}' (tier {owner_tier}) resource (similarity: {similarity})."
-                                )
-                            else:
-                                state = "POTENTIAL_BYPASS"
-                                severity = "MEDIUM"
-                                description = f"Lower role '{att_role}' received HTTP {att_resp['status_code']} on higher role endpoint (similarity {similarity})."
-                        else:
-                            if leaks or similarity >= 0.75:
-                                state = "VULNERABLE_IDOR"
-                                severity = "HIGH"
-                                description = (
-                                    f"Horizontal privilege escalation (IDOR/BOLA): Attacker '{att_role}' accessed "
-                                    f"Owner '{owner_role}' resource with status {att_resp['status_code']} "
-                                    f"(similarity: {similarity}, leaked fields: {leaks})."
-                                )
-                            else:
-                                state = "POTENTIAL_BYPASS"
-                                severity = "MEDIUM"
-                                description = f"HTTP {att_resp['status_code']} returned but response body differed significantly (similarity {similarity})."
-                    elif att_tier < owner_tier:
-                        state = "VULNERABLE_VERTICAL_ESCALATION"
-                        severity = "CRITICAL"
-                        description = f"Lower-privilege role '{att_role}' succeeded ({att_resp['status_code']}) even when '{owner_role}' baseline returned {baseline_resp['status_code']}."
+                    # Filter 2xx soft-rejections and empty placeholder payloads before classifying access flaws
+                    if _is_soft_rejection(att_resp["body"]) or _is_empty_collection(att_resp["body"]):
+                        state = "ENFORCED_OR_EMPTY"
+                        severity = "NONE"
+                        description = f"HTTP {att_resp['status_code']} returned soft-rejection or empty collection."
                     else:
-                        state = "INCONCLUSIVE"
-                        description = f"Attacker returned {att_resp['status_code']} while owner returned {baseline_resp['status_code']}."
+                        # Attacker received meaningful success payload: check privilege hierarchy first
+                        owner_tier = get_role_tier(owner_role, owner_cfg)
+                        att_tier = get_role_tier(att_role, att_cfg)
+                        is_parameterized = ("{" in raw_url and "}" in raw_url) or bool(leaks) or method in ("POST", "PUT", "PATCH", "DELETE")
+                        if baseline_resp["status_code"] in [200, 201, 204]:
+                            if att_role == "unauthenticated" or att_tier == 0:
+                                if is_parameterized or similarity < 0.99 or get_role_tier(owner_role, owner_cfg) >= 2:
+                                    state = "VULNERABLE_UNAUTHENTICATED_ACCESS"
+                                    severity = "CRITICAL"
+                                    description = f"Protected/parameterized endpoint accessible without authentication (HTTP {att_resp['status_code']}, similarity: {similarity})."
+                                else:
+                                    state = "PUBLIC_ENDPOINT_REVIEW"
+                                    severity = "INFO"
+                                    description = f"Unparameterized GET returned identical unauthenticated content (HTTP {att_resp['status_code']}); verify if intentionally public."
+                            elif att_tier > owner_tier:
+                                state = "PRIVILEGE_EXPECTED_ADMIN_ACCESS"
+                                severity = "NONE"
+                                description = f"Higher-privilege role '{att_role}' (tier {att_tier}) accessed lower-privilege '{owner_role}' (tier {owner_tier}) resource as expected."
+                            elif att_tier < owner_tier:
+                                if leaks or similarity >= 0.70:
+                                    state = "VULNERABLE_VERTICAL_ESCALATION"
+                                    severity = "CRITICAL"
+                                    description = (
+                                        f"Vertical privilege escalation (BFLA): Lower role '{att_role}' (tier {att_tier}) accessed "
+                                        f"higher role '{owner_role}' (tier {owner_tier}) resource (similarity: {similarity})."
+                                    )
+                                else:
+                                    state = "POTENTIAL_BYPASS"
+                                    severity = "MEDIUM"
+                                    description = f"Lower role '{att_role}' received HTTP {att_resp['status_code']} on higher role endpoint (similarity {similarity})."
+                            else:
+                                if leaks or similarity >= 0.75:
+                                    state = "VULNERABLE_IDOR"
+                                    severity = "HIGH"
+                                    description = (
+                                        f"Horizontal privilege escalation (IDOR/BOLA): Attacker '{att_role}' accessed "
+                                        f"Owner '{owner_role}' resource with status {att_resp['status_code']} "
+                                        f"(similarity: {similarity}, leaked fields: {leaks})."
+                                    )
+                                else:
+                                    state = "POTENTIAL_BYPASS"
+                                    severity = "MEDIUM"
+                                    description = f"HTTP {att_resp['status_code']} returned but response body differed significantly (similarity {similarity})."
+                        elif att_tier < owner_tier:
+                            state = "VULNERABLE_VERTICAL_ESCALATION"
+                            severity = "CRITICAL"
+                            description = f"Lower-privilege role '{att_role}' succeeded ({att_resp['status_code']}) even when '{owner_role}' baseline returned {baseline_resp['status_code']}."
+                        else:
+                            state = "INCONCLUSIVE"
+                            description = f"Attacker returned {att_resp['status_code']} while owner returned {baseline_resp['status_code']}."
                 else:
                     state = f"HTTP_{att_resp['status_code']}"
                     description = f"Unexpected status code {att_resp['status_code']}."

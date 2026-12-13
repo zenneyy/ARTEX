@@ -498,18 +498,21 @@ func BuildAPIFuzzCallbacksForTask(taskID int64, as *db.AssetStore, ts *db.Explor
 
 func (t *ToolSet) buildAPIFuzzOASTFunc() APIFuzzOASTFunc {
 	return func(ctx context.Context, tag string) (string, func(time.Duration) bool) {
-		if oastMgr == nil {
+		om := getOAST()
+		if om == nil {
 			return "", nil
 		}
-		tok, err := oastMgr.Mint(t.taskID, tag, 2*time.Minute)
+		tok, err := om.Mint(t.taskID, tag, 2*time.Minute)
 		if err != nil || tok.CallbackURL == "" {
 			return "", nil
 		}
 		return tok.CallbackURL, func(wait time.Duration) bool {
 			deadline := time.Now().Add(wait)
 			for time.Now().Before(deadline) {
-				if hits, perr := oastMgr.Poll(t.taskID, tok.Token, 0, 10); perr == nil && len(hits) > 0 {
-					return true
+				if cur := getOAST(); cur != nil {
+					if hits, perr := cur.Poll(t.taskID, tok.Token, 0, 10); perr == nil && len(hits) > 0 {
+						return true
+					}
 				}
 				select {
 				case <-ctx.Done():

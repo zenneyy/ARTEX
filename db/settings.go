@@ -1,12 +1,33 @@
 package db
 
-import "database/sql"
+import (
+	"database/sql"
+	"strings"
+)
 
 // Settings is a tiny key-value store for global app config the UI toggles at
 // runtime (e.g. traffic_capture). Missing keys fall back to caller defaults.
 
 // GetSetting returns the stored value and ok=false when the key is unset.
+// Vault-sealed values (vault:v1:) are transparently decrypted.
 func (d *DB) GetSetting(key string) (value string, ok bool, err error) {
+	value, ok, err = d.GetSettingRaw(key)
+	if !ok || err != nil {
+		return value, ok, err
+	}
+	if strings.HasPrefix(value, vaultCipherPrefix) {
+		plain, _, decErr := OpenSecret(value)
+		if decErr != nil {
+			return "", false, decErr
+		}
+		return plain, true, nil
+	}
+	return value, true, nil
+}
+
+// GetSettingRaw returns the stored value without decrypting vault:v1: ciphertext
+// (used for legacy plaintext migration checks).
+func (d *DB) GetSettingRaw(key string) (value string, ok bool, err error) {
 	err = d.QueryRow(`SELECT value FROM settings WHERE key=$1`, key).Scan(&value)
 	if err == sql.ErrNoRows {
 		return "", false, nil

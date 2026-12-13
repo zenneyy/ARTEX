@@ -1280,12 +1280,35 @@ func compactFinding(n *db.Node) map[string]any {
 	return m
 }
 
+// loadSoloScratchFindingsLocked hydrates t.scratchFindings from <runDir>/solo_findings.jsonl
+// when starting a fresh ChatAgent turn so solo findings persist across turns with monotonic IDs.
+func (t *ToolSet) loadSoloScratchFindingsLocked() {
+	if len(t.scratchFindings) > 0 || strings.TrimSpace(t.runDir) == "" {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(t.runDir, "solo_findings.jsonl"))
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var rec map[string]any
+		if json.Unmarshal([]byte(line), &rec) == nil && len(rec) > 0 {
+			t.scratchFindings = append(t.scratchFindings, rec)
+		}
+	}
+}
+
 func (t *ToolSet) listFindings() actool.CoreTool {
 	return readTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读；独立 solo 会话（无任务探索图）时返回本地暂存漏洞清单。这里只含漏洞；普通探索事实用 list_facts，详情用 node_detail(id)。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			if t.ts == nil {
 				t.scratchMu.Lock()
+				t.loadSoloScratchFindingsLocked()
 				cp := make([]map[string]any, len(t.scratchFindings))
 				copy(cp, t.scratchFindings)
 				t.scratchMu.Unlock()
@@ -2382,7 +2405,16 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			// Taskless interactive solo pentest fallback: store verified findings in local scratch store
 			// (+ solo_findings.jsonl when runDir is set) instead of failing on nil exploration store.
 			t.scratchMu.Lock()
-			soloID := fmt.Sprintf("solo-%d", len(t.scratchFindings)+1)
+			t.loadSoloScratchFindingsLocked()
+			maxSoloNum := len(t.scratchFindings)
+			for _, sf := range t.scratchFindings {
+				if idStr, _ := sf["id"].(string); strings.HasPrefix(idStr, "solo-") {
+					if n, perr := strconv.Atoi(strings.TrimPrefix(idStr, "solo-")); perr == nil && n >= maxSoloNum {
+						maxSoloNum = n
+					}
+				}
+			}
+			soloID := fmt.Sprintf("solo-%d", maxSoloNum+1)
 			rec := map[string]any{
 				"id":        soloID,
 				"vulnclass": a.VulnClass,
@@ -2394,7 +2426,6 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				"ts":        time.Now().UTC().Format(time.RFC3339),
 			}
 			t.scratchFindings = append(t.scratchFindings, rec)
-			t.scratchMu.Unlock()
 			if strings.TrimSpace(t.runDir) != "" {
 				if line, merr := json.Marshal(rec); merr == nil {
 					if f, ferr := os.OpenFile(filepath.Join(t.runDir, "solo_findings.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); ferr == nil {
@@ -2403,6 +2434,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					}
 				}
 			}
+			t.scratchMu.Unlock()
 			respJSON, _ := json.Marshal(rec)
 			return actool.Text("finding recorded (solo_scratch): " + soloID + "\n" + string(respJSON)), nil
 		}

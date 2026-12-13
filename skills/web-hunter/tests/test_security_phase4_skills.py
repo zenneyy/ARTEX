@@ -134,9 +134,192 @@ class TestPhase4SkillsSecurity(unittest.TestCase):
             self.assertNotIn('os.system("id")', src)
 
     def test_auth_matrix_quotes_curl_reproduction(self):
+        import http.server
+        import socketserver
+        import threading
+
         am = load_module("auth_matrix", "web-hunter/scripts/auth_matrix.py")
         quoted = am.shlex.quote("https://example.com/q?a=1'$(id)")
         self.assertTrue(quoted.startswith("'") and "$(id)" in quoted)
+
+        class _AuthHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization", "")
+                if self.path == "/api/orders/1":
+                    # Genuine BOLA/IDOR leak
+                    body = b'{"order_id":"ord-9991","secret_token":"alice-secret-val"}'
+                elif self.path == "/api/softreject":
+                    # Attacker receives soft-200 error page (negative control)
+                    if "owner" in auth:
+                        body = b'{"profile":"alice","secret_token":"alice-secret-val"}'
+                    else:
+                        body = b'{"ok":false,"error":"unauthorized access denied"}'
+                elif self.path == "/api/emptycollection":
+                    # Attacker receives empty collection vs populated owner (negative control)
+                    if "owner" in auth:
+                        body = b'{"items":[{"id":1,"secret_token":"alice-secret-val"}]}'
+                    else:
+                        body = b'{"items":[]}'
+                else:
+                    body = b'{}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+        class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        srv = _Srv(("127.0.0.1", 0), _AuthHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        prev = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS")
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            eng = am.AuthMatrixEngine(
+                endpoints=[f"{base}/api/orders/1", f"{base}/api/softreject", f"{base}/api/emptycollection"],
+                roles_config={
+                    "roles": {
+                        "user_a": {"headers": {"Authorization": "Bearer owner"}, "resources": {"secret_token": "alice-secret-val"}},
+                        "user_b": {"headers": {"Authorization": "Bearer attacker"}},
+                    }
+                },
+            )
+            report = eng.run()
+            finding_eps = [f.get("endpoint", "") for f in report.get("findings", [])]
+            self.assertTrue(any("/api/orders/1" in ep for ep in finding_eps), f"expected BOLA on /api/orders/1, got {report}")
+            self.assertFalse(any("/api/softreject" in ep for ep in finding_eps), f"soft-200 FP triggered: {report}")
+            self.assertFalse(any("/api/emptycollection" in ep for ep in finding_eps), f"empty-collection FP triggered: {report}")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            if prev is None:
+                os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+            else:
+                os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = prev
+
+    def test_h4_burp_verify_race_429_intruder_and_crawler_ssrf(self):
+        import http.server
+        import socketserver
+        import threading
+
+        burp_mod = load_module("burp_mcp_server", "web-hunter/scripts/burp_mcp_server.py")
+        race_mod = load_module("race_engine", "web-hunter/scripts/race_engine.py")
+        intruder_mod = load_module("intruder_engine", "web-hunter/scripts/intruder_engine.py")
+        state_mod = load_module("state_graph_crawler", "web-hunter/scripts/state_graph_crawler.py")
+
+        class _VulnAndCleanHandler(http.server.BaseHTTPRequestHandler):
+            _race_cnt = 0
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/static_49"):
+                    # Contains literal "49" without evaluating dynamic SSTI nonce (negative control)
+                    body = b"<div>version 49 release notes</div>"
+                    ct = "text/html"
+                elif self.path.startswith("/json_xss"):
+                    # Reflects <script> inside application/json (negative control for XSS)
+                    body = json.dumps({"q": self.path}).encode("utf-8")
+                    ct = "application/json"
+                elif self.path.startswith("/intruder"):
+                    body = b"<html><body>item=baseline</body></html>"
+                    ct = "text/html"
+                else:
+                    body = b"<html><body>ok</body></html>"
+                    ct = "text/html"
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                if self.path.startswith("/race_rate_limited"):
+                    _VulnAndCleanHandler._race_cnt += 1
+                    if _VulnAndCleanHandler._race_cnt == 1:
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b'{"redeemed":1}')
+                    else:
+                        self.send_response(429)
+                        self.end_headers()
+                        self.wfile.write(b'{"error":"rate limit"}')
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+        class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        srv = _Srv(("127.0.0.1", 0), _VulnAndCleanHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        prev = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS")
+        prev_prof = os.environ.get("ARTEX_PROGRAM_PROFILE_JSON")
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            ssti_fp = burp_mod.handle_burp_verify_issue({"issue_type": "ssti", "url": f"{base}/static_49?q=x", "param": "q"})
+            self.assertNotEqual(ssti_fp.get("verdict"), "verified", f"static 49 must not verify SSTI: {ssti_fp}")
+
+            xss_json = burp_mod.handle_burp_verify_issue({"issue_type": "xss", "url": f"{base}/json_xss?q=x", "param": "q"})
+            self.assertNotEqual(xss_json.get("verdict"), "verified", f"application/json reflection must not verify XSS: {xss_json}")
+
+            # Race engine: 429/503 must not count as mutual exclusion signal (has_partial_exclusion=False)
+            race_res = race_mod.RaceEngine(f"{base}/race_rate_limited", method="POST", concurrency=2, expected_success=1).run()
+            self.assertFalse(race_res.get("vulnerable", False), f"429 rate-limit triggered race FP: {race_res}")
+
+            # Intruder: dry_run blocks POST; GET succeeds with structural_sig
+            os.environ["ARTEX_PROGRAM_DRY_RUN"] = "1"
+            try:
+                with self.assertRaises(ValueError):
+                    intruder_mod.run_intruder_attack({
+                        "raw_request": "POST /intruder HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nq=§a§",
+                        "target_host": "127.0.0.1",
+                        "target_port": srv.server_address[1],
+                        "payload_sets": [["test1"]],
+                        "allow_private_lab": True,
+                        "proxy_url": "",
+                    })
+            finally:
+                os.environ.pop("ARTEX_PROGRAM_DRY_RUN", None)
+
+            ok_intr = intruder_mod.run_intruder_attack({
+                "raw_request": "GET /intruder?q=§a§ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                "target_host": "127.0.0.1",
+                "target_port": srv.server_address[1],
+                "payload_sets": [["alpha"]],
+                "allow_private_lab": True,
+                "proxy_url": "",
+            })
+            self.assertEqual(ok_intr.get("total_requests_sent"), 1)
+            self.assertTrue(all("structural_sig" in r for r in ok_intr.get("results", [])))
+
+            # Crawler SSRF rejection when allow_internal unset (both _run_urllib_fallback & run)
+            os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+            blocked_fallback = state_mod.StateGraphCrawler(f"{base}/")._run_urllib_fallback()
+            self.assertEqual(blocked_fallback.get("total_states"), 0)
+            self.assertIn("SSRF Guard", str(blocked_fallback))
+            if getattr(state_mod, "HAS_PLAYWRIGHT", False):
+                with self.assertRaises(ValueError):
+                    state_mod.StateGraphCrawler(f"{base}/").run()
+            else:
+                run_blocked = state_mod.StateGraphCrawler(f"{base}/").run()
+                self.assertEqual(run_blocked.get("total_states"), 0)
+                self.assertIn("SSRF Guard", str(run_blocked))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            if prev is None:
+                os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+            else:
+                os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = prev
+            if prev_prof is not None:
+                os.environ["ARTEX_PROGRAM_PROFILE_JSON"] = prev_prof
 
     def test_harness_compiler_loop_scalar_width_and_extern_c(self):
         sys.path.insert(0, str(SKILLS_ROOT / "build-engine/scripts"))

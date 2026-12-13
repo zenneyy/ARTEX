@@ -60,7 +60,8 @@ func getOrInitTaskBountyGovernor(taskID int64) *guard.BountyScopeGovernor {
 	if gov, ok := taskBountyGovernors[taskID]; ok && gov != nil {
 		return gov
 	}
-	allowLab := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
+	allowLab := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1" ||
+		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1"
 	defaultPolicy := guard.BountyScopePolicy{
 		ProgramName:        "DefaultProgram",
 		InScopeDomains:     []string{"*"},
@@ -178,7 +179,8 @@ func (t *ToolSet) bountySetScopePolicy() actool.CoreTool {
 			}
 
 			// Preserve server/admin-authorized private lab flag; LLM args can only tighten DisallowPrivateIPs=true, never lower it.
-			allowLab := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
+			allowLab := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1" ||
+		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1"
 			disallowPrivate := !allowLab
 			if prevGov := getOrInitTaskBountyGovernor(t.taskID); prevGov != nil {
 				prevPol := prevGov.Policy()

@@ -465,13 +465,13 @@ func TestWebHunter_ScopeEnforcementAndPhaseBTools(t *testing.T) {
 
 	// Verify local Phase B Go wrappers execute cleanly
 	decRes, err := ts.webBurpDecodeEncode().Call(ctx, json.RawMessage(`{"action":"mutate_base64_json","data":"/eval/x/eyJyb2xlIjoidXNlciJ9","mutations":{"role":"admin"}}`), nil)
-	if err != nil || !strings.Contains(decRes.Flatten(), `"role":"admin"`) && !strings.Contains(decRes.Flatten(), `"role": "admin"`) {
-		t.Fatalf("web_burp_decode_encode unexpected: %s (err=%v)", decRes.Flatten(), err)
+	if err != nil || decRes.IsError || (!strings.Contains(decRes.Flatten(), `"role":"admin"`) && !strings.Contains(decRes.Flatten(), `"role": "admin"`)) {
+		t.Fatalf("web_burp_decode_encode unexpected: %s (err=%v isErr=%v)", decRes.Flatten(), err, decRes.IsError)
 	}
 
 	bcheckRes, err := ts.webBurpListBChecks().Call(ctx, json.RawMessage(`{"include_source":false}`), nil)
-	if err != nil || !strings.Contains(bcheckRes.Flatten(), "base64_path_json_probe.bcheck") {
-		t.Fatalf("web_burp_list_bchecks unexpected: %s (err=%v)", bcheckRes.Flatten(), err)
+	if err != nil || bcheckRes.IsError || !strings.Contains(bcheckRes.Flatten(), "base64_path_json_probe.bcheck") {
+		t.Fatalf("web_burp_list_bchecks unexpected: %s (err=%v isErr=%v)", bcheckRes.Flatten(), err, bcheckRes.IsError)
 	}
 }
 
@@ -543,8 +543,8 @@ func TestWebHunter_PhaseCChainsOODAAndSyntheticEvidence(t *testing.T) {
 		"primitive_id": prim.ID,
 	})
 	res, err := ts.webBurpVerifyIssue().Call(context.Background(), json.RawMessage(args), nil)
-	if err != nil {
-		t.Fatalf("web_burp_verify_issue failed: %v", err)
+	if err != nil || res.IsError {
+		t.Fatalf("web_burp_verify_issue failed: err=%v isErr=%v out=%s", err, res.IsError, res.Flatten())
 	}
 	var outMap map[string]any
 	if err := json.Unmarshal([]byte(res.Flatten()), &outMap); err != nil {

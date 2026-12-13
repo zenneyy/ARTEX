@@ -213,7 +213,11 @@ func (s *Server) vulnintelSaveConfig(w http.ResponseWriter, r *http.Request) {
 			return nil // 留空 = 保持当前值,避免前端清空输入框就丢凭据
 		}
 		config.RegisterSecret(v)
-		return pg.SetSetting(key, v)
+		sealed, err := pgdb.SealSecret(v)
+		if err != nil {
+			return fmt.Errorf("seal %s: %w", key, err)
+		}
+		return pg.SetSetting(key, sealed)
 	}
 	if err := setSecret(settingNvdApiKey, req.NvdAPIKey); err != nil {
 		writeErr(w, 500, err.Error())
@@ -225,13 +229,21 @@ func (s *Server) vulnintelSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Proxy != nil {
 		p := strings.TrimSpace(*req.Proxy)
+		storedProxy := p
 		if p != "" {
 			if _, err := traffic.ValidateProxyURL(p); err != nil {
 				writeErr(w, 400, err.Error())
 				return
 			}
+			config.RegisterSecret(p)
+			sealedProxy, err := pgdb.SealSecret(p)
+			if err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+			storedProxy = sealedProxy
 		}
-		if err := pg.SetSetting(settingVulnIntelProxy, p); err != nil {
+		if err := pg.SetSetting(settingVulnIntelProxy, storedProxy); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

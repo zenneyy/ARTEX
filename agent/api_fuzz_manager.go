@@ -174,6 +174,7 @@ type managedAPIFuzzSession struct {
 	dryRun           bool
 	allowDestructive bool
 	allowRace        bool
+	insecureTLS      bool
 
 	authFn APIFuzzAuthFunc
 	oastFn APIFuzzOASTFunc
@@ -1058,31 +1059,29 @@ func (m *APIFuzzManager) evaluateOracles(
 ) {
 	hintLow := strings.ToLower(probe.OracleHint)
 
-	// Oracle 1: Unhandled 5xx transition or database/SSTI/stacktrace leak
-	if (status >= 500 && (!hasBase || baseStatus < 500)) || (reAPI5xxLeak.MatchString(bodyText) && !reAPI5xxLeak.MatchString(baseBody)) {
-		sig := "5xx"
-		if loc := reAPI5xxLeak.FindString(bodyText); loc != "" {
-			sig = strings.ToLower(loc)
-		}
-		m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "sqli_5xx_leak", "high", sig, bodyText)
+	// Oracle 1: Unhandled 5xx transition (excluding transient 502/503/504 gateway errors) or database/SSTI/stacktrace leak
+	if dbLoc := reAPI5xxLeak.FindString(bodyText); dbLoc != "" && !reAPI5xxLeak.MatchString(baseBody) {
+		m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "sqli_5xx_leak", "high", strings.ToLower(dbLoc), bodyText)
+	} else if status == 500 && (!hasBase || baseStatus < 500) {
+		m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "unhandled_500_crash", "medium", "500", bodyText)
 	}
 
-	// Oracle 2: Ownership-gated Cross-Tenant BOLA / IDOR Replay
-	if probe.IsBolaReplay && 200 <= status && status < 300 {
+	// Oracle 2: Ownership-gated Cross-Tenant BOLA / IDOR Replay (reject soft-200 auth failures & short markers)
+	if probe.IsBolaReplay && 200 <= status && status < 300 && !isSoftRejectAPIBody(bodyText) {
 		sess.mu.Lock()
 		ownerRec := sess.ownerByPath[pathStr]
 		anonBlocked := sess.anonBlocked[method+":"+pathStr] || (probe.EndpointID != "" && sess.anonBlocked[probe.EndpointID])
 		sess.mu.Unlock()
 		markersMatch := false
 		for _, mk := range probe.OwnerMarkers {
-			if len(mk) >= 2 && strings.Contains(bodyText, mk) {
+			if len(mk) >= 5 && strings.Contains(bodyText, mk) {
 				markersMatch = true
 				break
 			}
 		}
 		if ownerRec != nil && !markersMatch {
 			for _, mk := range ownerRec.OwnerMarkers {
-				if len(mk) >= 2 && strings.Contains(bodyText, mk) {
+				if len(mk) >= 5 && strings.Contains(bodyText, mk) {
 					markersMatch = true
 					break
 				}
@@ -1097,14 +1096,14 @@ func (m *APIFuzzManager) evaluateOracles(
 		}
 	}
 
-	// Oracle 3: BFLA / Header-Override Auth Bypass
-	if (probe.OracleHint == "bfla_unauth" || probe.OracleHint == "bfla_header_bypass") && 200 <= status && status < 300 && len(strings.TrimSpace(bodyText)) > 2 {
+	// Oracle 3: BFLA / Header-Override Auth Bypass (filter soft-200 rejections & require auth boundary for bfla_unauth)
+	if (probe.OracleHint == "bfla_unauth" || probe.OracleHint == "bfla_header_bypass") && 200 <= status && status < 300 && len(strings.TrimSpace(bodyText)) > 2 && !isSoftRejectAPIBody(bodyText) {
 		sess.mu.Lock()
 		anonBlocked := sess.anonBlocked[method+":"+pathStr] || (probe.EndpointID != "" && sess.anonBlocked[probe.EndpointID])
 		sess.mu.Unlock()
 		switch probe.OracleHint {
 		case "bfla_unauth":
-			if !hasBase || (baseStatus >= 200 && baseStatus < 300) || baseStatus == 401 || baseStatus == 403 || anonBlocked {
+			if anonBlocked || (hasBase && (baseStatus == 401 || baseStatus == 403)) {
 				m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "bfla_auth_bypass", "high", probe.OracleHint, bodyText)
 			}
 		case "bfla_header_bypass":
@@ -1182,18 +1181,18 @@ func (m *APIFuzzManager) evaluateOracles(
 		m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "sensitive_exposure", "high", "secret_token_leak", bodyText)
 	}
 
-	// Oracle 8: Unescaped XSS Canary Reflection in HTML/Text/JS response lacking nosniff
+	// Oracle 8: Unescaped XSS Canary Reflection in executable markup Content-Type
 	if strings.Contains(bodyText, "<artex_xss_canary>") && !strings.Contains(baseBody, "<artex_xss_canary>") {
 		ctLow := strings.ToLower(respHdr.Get("Content-Type"))
-		nosniff := strings.EqualFold(respHdr.Get("X-Content-Type-Options"), "nosniff")
-		if ctLow == "" || strings.Contains(ctLow, "html") || strings.Contains(ctLow, "javascript") || !nosniff {
+		isHTMLMarkup := ctLow == "" || strings.Contains(ctLow, "html") || strings.Contains(ctLow, "svg") || strings.Contains(ctLow, "xhtml")
+		if isHTMLMarkup {
 			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "xss_reflection", "high", "unescaped_canary_reflection", bodyText)
 		}
 	}
 
-	// Oracle 9: SSTI Computed Expression Evaluation
+	// Oracle 9: SSTI Computed Expression Evaluation (high-entropy products only; exclude ambiguous small numbers like 49)
 	if strings.Contains(hintLow, "ssti") {
-		for _, tok := range []string{"9801547", "7777777", "49"} {
+		for _, tok := range []string{"9801547", "7777777", "131147"} {
 			if strings.Contains(bodyText, tok) && !strings.Contains(baseBody, tok) && !strings.Contains(probe.MutatedToken, tok) {
 				m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "ssti_eval", "critical", "computed_"+tok, bodyText)
 				break
@@ -1219,10 +1218,10 @@ func (m *APIFuzzManager) evaluateOracles(
 		}
 	}
 
-	// Oracle 12: NoSQL Type-Confusion / Auth Bypass
-	if strings.Contains(hintLow, "nosql") && 200 <= status && status < 300 {
-		if (!hasBase || baseStatus == 401 || baseStatus == 403 || baseStatus == 404 || len(bodyText) > len(baseBody)+64) &&
-			(strings.Contains(bodyText, `"token"`) || strings.Contains(bodyText, `"user"`) || strings.Contains(bodyText, `"id"`) || strings.Contains(bodyText, `"email"`)) {
+	// Oracle 12: NoSQL Type-Confusion / Auth Bypass (exclude soft-200 errors & empty baselines)
+	if strings.Contains(hintLow, "nosql") && 200 <= status && status < 300 && !isSoftRejectAPIBody(bodyText) {
+		if ((hasBase && (baseStatus == 401 || baseStatus == 403 || baseStatus == 404)) || len(bodyText) > len(baseBody)+64) &&
+			(strings.Contains(bodyText, `"token"`) || strings.Contains(bodyText, `"session"`) || strings.Contains(bodyText, `"access_token"`) || strings.Contains(bodyText, `"email"`)) {
 			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "nosql_auth_bypass", "high", hintLow, bodyText)
 		}
 	}
@@ -1234,15 +1233,13 @@ func (m *APIFuzzManager) evaluateOracles(
 		}
 	}
 
-	// Oracle 14: CORS Arbitrary Origin Reflection + Credentials
+	// Oracle 14: CORS Arbitrary Origin Reflection + Credentials (require ACAC=true for high)
 	if respHdr != nil {
 		probeOrigin := headerCI(probe.Headers, "Origin")
 		acao := strings.TrimSpace(respHdr.Get("Access-Control-Allow-Origin"))
 		acc := strings.TrimSpace(respHdr.Get("Access-Control-Allow-Credentials"))
-		if probeOrigin != "" && acao != "" && (strings.EqualFold(acao, probeOrigin) || (acao == "*" && strings.EqualFold(acc, "true"))) {
-			if strings.EqualFold(acc, "true") || strings.Contains(strings.ToLower(probeOrigin), "evil") {
-				m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "cors_misconfig", "high", "acao_"+acao, bodyText)
-			}
+		if probeOrigin != "" && acao != "" && strings.EqualFold(acc, "true") && (strings.EqualFold(acao, probeOrigin) || acao == "*") {
+			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "cors_misconfig", "high", "acao_"+acao, bodyText)
 		}
 	}
 
@@ -1264,9 +1261,9 @@ func (m *APIFuzzManager) evaluateOracles(
 		}
 	}
 
-	// Oracle 17: Race / Idempotency Conflict on state-changing routes (when AllowRace permits)
+	// Oracle 17: Race / Idempotency Conflict on non-idempotent routes (when AllowRace permits)
 	// Pass authFn=nil here because executeProbe already holds a task-scoped ProgramProfile concurrency slot.
-	if sess.allowRace && !sess.dryRun && strings.Contains(hintLow, "race") && (method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch) && 200 <= status && status < 300 && client != nil {
+	if sess.allowRace && !sess.dryRun && strings.Contains(hintLow, "race") && method == http.MethodPost && 200 <= status && status < 300 && !isSoftRejectAPIBody(bodyText) && client != nil {
 		if checkParallelRaceDup(ctx, client, nil, method, fullURL, probe.Headers, probe.Body, probe.RawBodyTemplate, probe.ProtoFields) {
 			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "race_idempotency_conflict", "high", "parallel_duplicate_2xx", bodyText)
 		}
@@ -1301,7 +1298,7 @@ func (m *APIFuzzManager) evaluateOracles(
 			var undocSensitive []string
 			for k := range respObj {
 				lk := strings.ToLower(k)
-				if !expSet[lk] && (strings.Contains(lk, "password") || strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "hash") || lk == "role" || lk == "is_admin" || strings.Contains(lk, "ssn") || strings.Contains(lk, "private_key")) {
+				if !expSet[lk] && !isBenignAPIMetadataKey(lk) && (strings.Contains(lk, "password") || strings.Contains(lk, "secret") || strings.Contains(lk, "token") || strings.Contains(lk, "hash") || lk == "role" || lk == "is_admin" || strings.Contains(lk, "ssn") || strings.Contains(lk, "private_key")) {
 					undocSensitive = append(undocSensitive, k)
 				}
 			}
@@ -1310,6 +1307,32 @@ func (m *APIFuzzManager) evaluateOracles(
 			}
 		}
 	}
+}
+
+func isSoftRejectAPIBody(body string) bool {
+	low := strings.ToLower(body)
+	if strings.Contains(low, `"ok":false`) || strings.Contains(low, `"ok": false`) ||
+		strings.Contains(low, `"success":false`) || strings.Contains(low, `"success": false`) {
+		return true
+	}
+	if strings.Contains(low, "<input") && strings.Contains(low, "password") {
+		return true
+	}
+	if (strings.Contains(low, `"error"`) || strings.Contains(low, `"message"`)) &&
+		(strings.Contains(low, "unauthorized") || strings.Contains(low, "forbidden") ||
+			strings.Contains(low, "access denied") || strings.Contains(low, "invalid user") ||
+			strings.Contains(low, "already ") || strings.Contains(low, "duplicate")) {
+		return true
+	}
+	return false
+}
+
+func isBenignAPIMetadataKey(lk string) bool {
+	switch lk {
+	case "next_page_token", "page_token", "prev_page_token", "csrf_token", "xsrf_token", "etag_hash", "role_label", "content_hash":
+		return true
+	}
+	return strings.HasSuffix(lk, "_page_token") || strings.HasPrefix(lk, "csrf_")
 }
 
 func checkFollowupGET(ctx context.Context, client *http.Client, targetURL, field, val string) bool {
@@ -2068,10 +2091,8 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 			}
 		}
 	}
-	if taskID > 0 {
-		if vErr := verifyProxiedTargetIPs(ctx, taskID, fullURL); vErr != nil {
-			return failRes("ws SSRF/scope blocked: " + vErr.Error())
-		}
+	if err := verifyProxiedTargetIPs(ctx, taskID, fullURL); err != nil {
+		return failRes("ws SSRF/scope blocked: " + err.Error())
 	}
 	useTLS := strings.EqualFold(u.Scheme, "wss") || strings.EqualFold(u.Scheme, "https")
 	hostPort := u.Host
@@ -2119,7 +2140,7 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 			}
 		}
 		if useTLS {
-			tlsCfg := &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12, InsecureSkipVerify: proxyURL != ""}
+			tlsCfg := &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12, InsecureSkipVerify: proxyURL != "" || (sess != nil && sess.insecureTLS)}
 			tlsConn := tls.Client(conn, tlsCfg)
 			if herr := tlsConn.HandshakeContext(ctx); herr != nil {
 				_ = conn.Close()
@@ -2128,7 +2149,7 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 			conn = tlsConn
 		}
 	} else if useTLS {
-		conn, err = tls.DialWithDialer(dialer, "tcp", hostPort, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12})
+		conn, err = tls.DialWithDialer(dialer, "tcp", hostPort, &tls.Config{ServerName: u.Hostname(), MinVersion: tls.VersionTLS12, InsecureSkipVerify: sess != nil && sess.insecureTLS})
 	} else {
 		conn, err = dialer.DialContext(ctx, "tcp", hostPort)
 	}
@@ -2150,6 +2171,9 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 	hs.WriteString(fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n", reqPath, u.Host, wsKey))
 	hasOrigin := false
 	for hk, hv := range probe.Headers {
+		if strings.ContainsAny(hk, "\r\n\x00") || strings.ContainsAny(hv, "\r\n\x00") {
+			continue
+		}
 		kl := strings.ToLower(strings.TrimSpace(hk))
 		if kl == "host" || kl == "upgrade" || kl == "connection" || kl == "sec-websocket-version" || kl == "sec-websocket-key" {
 			continue

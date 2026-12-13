@@ -726,6 +726,23 @@ func WrapBrowserHeaders(base http.RoundTripper, ua string) http.RoundTripper {
 	return &browserHeaderTransport{base: base, ua: ua}
 }
 
+// UnwrapTransport peels off opsec header-wrapping layers to access the underlying *http.Transport.
+func UnwrapTransport(rt http.RoundTripper) *http.Transport {
+	for rt != nil {
+		switch t := rt.(type) {
+		case *http.Transport:
+			return t
+		case *browserHeaderTransport:
+			rt = t.base
+		case *targetHeaderTransport:
+			rt = t.base
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
 // WrapBrowserHeadersForTarget wraps base using the currently active rotated profile
 // for (taskID, host) dynamically on every RoundTrip.
 func WrapBrowserHeadersForTarget(base http.RoundTripper, taskID int64, host string) http.RoundTripper {

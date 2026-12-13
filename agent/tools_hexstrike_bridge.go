@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"strings"
 	"time"
 
@@ -46,18 +48,73 @@ var allowedHexStrikeIntelligenceRoutes = map[string]bool{
 	"/api/error-handling/classify-error":   true,
 }
 
+// Read-only passive / intelligence routes permitted during dry-run mode.
+var dryRunSafeHexStrikeBridgeSuffixes = map[string]bool{
+	"/health":                                true,
+	"/api/health":                            true,
+	"/api/intelligence/technology-detection": true,
+	"/api/intelligence/select-tools":         true,
+	"/api/intelligence/optimize-parameters":  true,
+	"/api/vuln-intel/cve-monitor":            true,
+	"/api/error-handling/classify-error":     true,
+	"/api/tools/subfinder":                   true,
+	"/api/tools/amass":                       true,
+	"/api/tools/assetfinder":                 true,
+	"/api/tools/waybackurls":                 true,
+	"/api/tools/gau":                         true,
+	"/api/tools/dnsenum":                     true,
+	"/api/tools/fierce":                      true,
+	"/api/tools/theharvester":                true,
+	"/api/tools/whois":                       true,
+	"/api/tools/dig":                         true,
+	"/api/tools/checksec":                    true,
+	"/api/tools/strings":                     true,
+	"/api/tools/readelf":                     true,
+	"/api/tools/objdump":                     true,
+	"/api/tools/exiftool":                    true,
+	"/api/tools/binwalk":                     true,
+}
+
 func validateHexStrikeBridgeRoute(rawEndpoint string) (string, error) {
 	ep := strings.TrimSpace(rawEndpoint)
 	if ep == "" {
 		return "", fmt.Errorf("endpoint 必填")
 	}
-	if !strings.HasPrefix(ep, "/") {
-		ep = "/" + ep
+	// Reject query strings, fragments, backslashes, NUL/control bytes, and raw traversal markers.
+	if strings.ContainsAny(ep, "?#\\\x00\r\n") {
+		return "", fmt.Errorf("安全拦截：HEXStrike 桥接路径含非法字符或查询/片段注入 %q", rawEndpoint)
 	}
-	low := strings.ToLower(ep)
+	// Fixed-point percent-decode (rejecting >3 rounds or any residual '%' smuggling).
+	decoded := ep
+	for i := 0; i < 6; i++ {
+		next, err := url.PathUnescape(decoded)
+		if err != nil {
+			return "", fmt.Errorf("安全拦截：HEXStrike 桥接路径包含非法 URL 编码 %q", rawEndpoint)
+		}
+		if next == decoded {
+			break
+		}
+		decoded = next
+	}
+	if strings.Contains(decoded, "%") || strings.ContainsAny(decoded, "?#\\\x00\r\n") {
+		return "", fmt.Errorf("安全拦截：HEXStrike 桥接解码后路径仍含编码/非法字符 %q", rawEndpoint)
+	}
+	for _, seg := range strings.Split(decoded, "/") {
+		if seg == ".." || seg == "." {
+			return "", fmt.Errorf("安全拦截：HEXStrike 桥接禁止路径穿越段 %q", rawEndpoint)
+		}
+	}
+	if !strings.HasPrefix(decoded, "/") {
+		decoded = "/" + decoded
+	}
+	cleaned := path.Clean(decoded)
+	if !strings.HasPrefix(cleaned, "/") || strings.Contains(cleaned, "..") {
+		return "", fmt.Errorf("安全拦截：HEXStrike 桥接规范化路径非法 %q", rawEndpoint)
+	}
+	low := strings.ToLower(cleaned)
 	for _, blk := range blockedHexStrikeRemotePrefixes {
-		if strings.HasPrefix(low, blk) && !strings.HasPrefix(low, "/api/tools/burpsuite-alternative") {
-			return "", fmt.Errorf("安全拦截：HEXStrike 桥接禁止调用危险/未硬化或模拟端点 %q", ep)
+		if (low == blk || strings.HasPrefix(low, blk+"/")) && !strings.HasPrefix(low, "/api/tools/burpsuite-alternative") {
+			return "", fmt.Errorf("安全拦截：HEXStrike 桥接禁止调用危险/未硬化或模拟端点 %q", cleaned)
 		}
 	}
 	for tok := range blockedHexStrikeToolTokens {
@@ -66,9 +123,9 @@ func validateHexStrikeBridgeRoute(rawEndpoint string) (string, error) {
 		}
 	}
 	if !strings.HasPrefix(low, "/api/tools/") && !allowedHexStrikeIntelligenceRoutes[low] {
-		return "", fmt.Errorf("仅允许桥接作用域受控的 /api/tools/*、安全智能诊断端点或 /health 端点 (got %q)", ep)
+		return "", fmt.Errorf("仅允许桥接作用域受控的 /api/tools/*、安全智能诊断端点或 /health 端点 (got %q)", cleaned)
 	}
-	return ep, nil
+	return cleaned, nil
 }
 
 // hexstrikeRemoteBridge provides a strict scoped loopback-only firewall proxy
@@ -108,13 +165,9 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 				return toolError("【安全拦截】hexstrike_remote_bridge 仅允许连接本地回环地址 (127.0.0.1 / localhost / ::1)"), nil
 			}
 
-			// Enforce ARTEX RoE + ProgramProfile + SSRF checks on all target fields inside payload.
+			// Recursively enforce ARTEX RoE + ProgramProfile + SSRF checks on all target fields/arrays inside payload.
 			var targets []string
-			for _, k := range []string{"url", "target", "target_url", "domain", "host", "ip"} {
-				if v, _ := in.Payload[k].(string); strings.TrimSpace(v) != "" {
-					targets = append(targets, normalizeHexStrikeScopeURL(v))
-				}
-			}
+			collectHexStrikePayloadTargets(in.Payload, "", &targets)
 			for _, target := range targets {
 				if rel, pErr := t.preflightProgramHTTP(ctx, http.MethodPost, target); pErr != nil {
 					return toolError("【范围/ProgramProfile 拦截】" + pErr.Error()), nil
@@ -125,8 +178,8 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 					return toolError("【SSRF 拦截】" + vErr.Error()), nil
 				}
 			}
-			if t.dryRun && (strings.Contains(ep, "sqlmap") || strings.Contains(ep, "dalfox") || strings.Contains(ep, "nuclei") || strings.Contains(ep, "hydra") || strings.Contains(ep, "nikto")) {
-				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止通过桥接调用主动漏洞扫描或爆破工具"), nil
+			if t.dryRun && !dryRunSafeHexStrikeBridgeSuffixes[strings.ToLower(ep)] {
+				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止通过桥接调用主动扫描、模糊测试或利用端点: " + ep), nil
 			}
 
 			method := http.MethodPost
@@ -142,7 +195,12 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 				return toolErrorf("构造请求失败: %v", rErr), nil
 			}
 			req.Header.Set("Content-Type", "application/json")
-			client := &http.Client{Timeout: 60 * time.Second}
+			client := &http.Client{
+				Timeout: 60 * time.Second,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 			resp, dErr := client.Do(req)
 			if dErr != nil {
 				return unavailableHexStrikeResult("hexstrike_remote_bridge", []string{"hexstrike_web_surface", "hexstrike_active_web", "hexstrike_subdomain_osint"}, dErr.Error()), nil
@@ -167,4 +225,32 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 			})
 		},
 	)
+}
+
+func collectHexStrikePayloadTargets(v any, keyHint string, out *[]string) {
+	isTargetKey := func(k string) bool {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "url", "urls", "target", "targets", "target_url", "target_urls", "domain", "domains", "host", "hosts", "ip", "ips", "endpoint", "endpoints":
+			return true
+		}
+		return false
+	}
+	switch tv := v.(type) {
+	case map[string]any:
+		for k, val := range tv {
+			collectHexStrikePayloadTargets(val, k, out)
+		}
+	case []any:
+		for _, item := range tv {
+			collectHexStrikePayloadTargets(item, keyHint, out)
+		}
+	case string:
+		s := strings.TrimSpace(tv)
+		if s == "" {
+			return
+		}
+		if isTargetKey(keyHint) || strings.HasPrefix(strings.ToLower(s), "http://") || strings.HasPrefix(strings.ToLower(s), "https://") {
+			*out = append(*out, normalizeHexStrikeScopeURL(s))
+		}
+	}
 }

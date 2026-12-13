@@ -22,7 +22,7 @@ TAINT_CONFIG = {
             "MEMORY_CORRUPTION": [r"\b(strcpy|strcat|sprintf|vsprintf|memcpy|memmove)\s*\("],
             "ARBITRARY_READ": [r"\b(fopen|open)\s*\("]
         },
-        "sanitizers": [r"\b(snprintf|strncpy|strncat|validate|sanitize|escape)\b"]
+        "sanitizers": [r"\b(snprintf|strncpy|strncat|sanitize|escape|bounds_check|is_safe)\b"]
     },
     "python": {
         "sources": [
@@ -167,8 +167,14 @@ def analyze_file(file_path, lang):
 
         if src_hit:
             tname = lhs_var or "<direct_input>"
-            active_taints[tname] = (line_idx, line, line_sanitized, scope_depth)
+            if tname == "<direct_input>" and lang == "c":
+                buf_m = re.search(r"\b(?:read|recv|recvfrom|readlink)\s*\(\s*[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)", line)
+                if not buf_m:
+                    buf_m = re.search(r"\b(?:fgets|gets)\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)", line)
+                if buf_m:
+                    tname = buf_m.group(1)
             if tname != "<direct_input>":
+                active_taints[tname] = (line_idx, line, line_sanitized, scope_depth)
                 scope_vars[-1].add(tname)
         elif lhs_var:
             propagated_from = None
@@ -196,8 +202,19 @@ def analyze_file(file_path, lang):
         for sink_class, sink_patterns in cfg["sinks"].items():
             for sink_pat in sink_patterns:
                 if re.search(sink_pat, line):
+                    if src_hit and not lhs_var and not line_sanitized:
+                        paths.append(TaintPath(
+                            file_path=os.path.abspath(file_path),
+                            source_line=line_idx,
+                            source_text=line,
+                            sink_line=line_idx,
+                            sink_text=line,
+                            sink_class=sink_class,
+                            var_name="<direct_input>",
+                            sanitized=False
+                        ))
                     for var, (src_line, src_text, is_san, _) in active_taints.items():
-                        if var == "<direct_input>" or re.search(r"\b" + re.escape(var) + r"(?:\.[A-Za-z0-9_]+)?\b", line):
+                        if var != "<direct_input>" and re.search(r"\b" + re.escape(var) + r"(?:\.[A-Za-z0-9_]+)?\b", line):
                             sanitized = is_san or line_sanitized
                             paths.append(TaintPath(
                                 file_path=os.path.abspath(file_path),
@@ -250,42 +267,44 @@ def scan_directory(target_dir):
                     results.append(p.to_dict())
     return results
 
-def _cpg_ast_scan(target_path: str, is_dir: bool = False) -> list[dict]:
-    """Run Tree-sitter SemanticASTParser + CPG Graph + Interprocedural Taint first, returning normalized paths."""
+def _cpg_ast_scan(target_path: str, is_dir: bool = False) -> tuple[list[dict], str]:
+    """Run Tree-sitter SemanticASTParser + CPG Graph + Interprocedural Taint first, returning normalized paths and backend status."""
     script_dir = os.path.dirname(os.path.abspath(__file__))
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
     try:
-        import tree_sitter_engine
         import cpg_graph_builder
         import interprocedural_taint
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], f"defuse_only (cpg import unavailable: {exc})"
     try:
         scan_dir = target_path if is_dir else os.path.dirname(os.path.abspath(target_path))
-        ast_data = tree_sitter_engine.parse_project_ast(scan_dir)
-        G = cpg_graph_builder.build_call_graph(ast_data)
+        source_files = None if is_dir else [os.path.abspath(target_path)]
+        G, _all_functions = cpg_graph_builder.build_call_graph(scan_dir, source_files=source_files)
         raw_paths = interprocedural_taint.trace_interprocedural_paths(G)
-    except Exception:
-        return []
+    except Exception as exc:
+        return [], f"defuse_fallback (cpg runtime error: {exc})"
     target_abs = os.path.abspath(target_path)
     out = []
     for rp in raw_paths:
         sfile = os.path.abspath(str(rp.get("sink_file") or rp.get("source_file") or target_abs))
         if not is_dir and sfile != target_abs:
             continue
+        src_fn = rp.get("source_function") or rp.get("source_func") or "source"
+        sink_fn = rp.get("sink_function") or rp.get("sink_func") or "sink"
+        call_chain = rp.get("call_chain") or []
         out.append({
             "file": sfile,
             "source_line": rp.get("source_line", 0),
-            "source": f"{rp.get('source_func', 'source')}() [AST/CPG]",
+            "source": f"{src_fn}() [AST/CPG]",
             "sink_line": rp.get("sink_line", 0),
-            "sink": rp.get("raw_call", rp.get("sink_func", "sink")),
+            "sink": rp.get("sink_call") or rp.get("raw_call") or sink_fn,
             "sink_class": rp.get("vuln_class", "CODE_EXECUTION"),
-            "tainted_var": rp.get("param", "<interprocedural>"),
-            "is_sanitized": False,
+            "tainted_var": " -> ".join(call_chain) if call_chain else rp.get("param", "<interprocedural>"),
+            "is_sanitized": bool(rp.get("is_sanitized", False)),
             "analysis_backend": "tree_sitter_cpg",
         })
-    return out
+    return out, "tree_sitter_cpg+defuse"
 
 
 def main():
@@ -301,10 +320,10 @@ def main():
         if not lang:
             print(json.dumps({"error": f"Unsupported language for file: {args.file}"}))
             sys.exit(1)
-        cpg_paths = _cpg_ast_scan(args.file, is_dir=False)
+        cpg_paths, engine_label = _cpg_ast_scan(args.file, is_dir=False)
         local_paths = [p.to_dict() for p in analyze_file(args.file, lang)]
     else:
-        cpg_paths = _cpg_ast_scan(args.dir, is_dir=True)
+        cpg_paths, engine_label = _cpg_ast_scan(args.dir, is_dir=True)
         local_paths = scan_directory(args.dir)
 
     seen_keys = {(p["file"], p["sink_line"], p["sink_class"]) for p in local_paths}
@@ -317,7 +336,8 @@ def main():
 
     output = {
         "status": "success",
-        "analysis_engine": "tree_sitter_cpg+defuse",
+        "analysis_engine": engine_label,
+        "cpg_interprocedural_paths": len(cpg_paths),
         "total_paths": len(taint_paths),
         "unmitigated_paths": [p for p in taint_paths if not p["is_sanitized"]],
         "sanitized_paths": [p for p in taint_paths if p["is_sanitized"]]

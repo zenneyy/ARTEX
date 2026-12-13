@@ -97,15 +97,14 @@ func chatSystem(agentKey, dataDir, workDir string) string {
 
 func chatSystemWith(agentKey, dataDir, workDir string, pp ProfilePrompt) string {
 	out, _ := RuntimeSystem(agentKey, DefaultPromptFor(agentKey),
-		chatVars{DataDir: dataDir, Now: nowStr()}, pp, ChatTailOptions(workDir))
+		chatVars{DataDir: dataDir, WorkDir: workDir, Now: nowStr()}, pp, ChatTailOptions(workDir))
 	return out
 }
 
 // chatVars carries the runtime variables a custom agent's prompt may reference.
-// DataDir (server data root) + Now (server wall-clock, refreshed each turn) are the
-// universal ones; any other {{.X}} fails to render and falls back to
-// DefaultAssistantPrompt.
-type chatVars struct{ DataDir, Now string }
+// DataDir (server data root), WorkDir (session working directory), and Now
+// (server wall-clock, refreshed each turn) are universal.
+type chatVars struct{ DataDir, WorkDir, Now string }
 
 // Chat runs ONE turn of a conversation with the agent identified by agentKey,
 // resuming prior history keyed by sessionID. maxTurns is the per-turn agent step
@@ -130,10 +129,13 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(c.workDir, sessionWorkDir))
 
-	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
-	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
-	// have no tools-table rows, so they always pass through.
-	base := defaultToolsExcept()
+	// Pure assistant: DefaultTools as the base (except hostfix, which is strictly scoped
+	// to its HostEnvTools() control surface); AugmentTools layers in the key's visible
+	// skills/MCP and DB-bound domain tools.
+	var base []actool.CoreTool
+	if agentKey != "hostfix" {
+		base = defaultToolsExcept()
+	}
 	var tsx *ToolSet
 	if c.vision() || agentKey == "pentest" || agentKey == "retester" {
 		tsx = NewToolSet(nil, agentKey)
@@ -143,7 +145,19 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	if tsx != nil {
 		switch agentKey {
 		case "pentest":
-			base = append(base, tsx.PentestTools()...)
+			// Defer store-backed tools (list_assets, insert_assets, list_companies, triage_finding,
+			// audit_finding) to server/assembly.go's domainReg so live DB stores are bound instead
+			// of being shadowed by a nil-store ToolSet.
+			domainManaged := map[string]bool{
+				"list_assets": true, "insert_assets": true, "list_companies": true,
+				"triage_finding": true, "audit_finding": true,
+			}
+			for _, pt := range tsx.PentestTools() {
+				if domainManaged[pt.Name()] {
+					continue
+				}
+				base = append(base, pt)
+			}
 		case "retester":
 			base = append(base, tsx.RetesterTools()...)
 		}
@@ -169,7 +183,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		DeferredTools:   def.Deferred,
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
-		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
+		EnableWebFetch:  agentKey != "hostfix", // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
 		WebFetchProxy:   effectiveProxyURL(c.proxyAddr, c.proxyAuthAddr),
 		WebFetchCACert:  c.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。

@@ -357,7 +357,14 @@ func (s *Server) listSavedPWStates() []pwSavedStateMeta {
 // copyStateToBuildCache mirrors the saved storageState under .artex_build/auth_states/<name>.json
 // so worker tools invoking from either workDir or repo root can reference it by name or path.
 func mirrorStateToBuildCache(name string, data []byte) {
+	mirrorStateToBuildCacheIn("", name, data)
+}
+
+func mirrorStateToBuildCacheIn(baseDir, name string, data []byte) {
 	cacheDir := filepath.Join(".artex_build", "auth_states")
+	if strings.TrimSpace(baseDir) != "" {
+		cacheDir = filepath.Join(baseDir, ".artex_build", "auth_states")
+	}
 	if err := os.MkdirAll(cacheDir, 0o755); err == nil {
 		_ = os.WriteFile(filepath.Join(cacheDir, name+".json"), data, 0o600)
 	}
@@ -789,7 +796,7 @@ func (s *Server) pwSaveSessionState(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if data, err := os.ReadFile(statePath); err == nil {
-		mirrorStateToBuildCache(cleanName, data)
+		mirrorStateToBuildCacheIn(s.dataDir, cleanName, data)
 	}
 
 	meta := summarizeStorageStateFile(cleanName, statePath, s.wsRel(statePath), time.Now())
@@ -919,7 +926,7 @@ func (s *Server) pwImportState(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	mirrorStateToBuildCache(cleanName, outBytes)
+	mirrorStateToBuildCacheIn(s.dataDir, cleanName, outBytes)
 	meta := summarizeStorageStateFile(cleanName, abs, s.wsRel(abs), time.Now())
 	writeJSON(w, 200, map[string]any{"ok": true, "state": meta})
 }
@@ -937,6 +944,7 @@ func (s *Server) pwDeleteState(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if clean, ok := sanitizePWProfileName(name); ok {
+		_ = os.Remove(filepath.Join(s.dataDir, ".artex_build", "auth_states", clean+".json"))
 		_ = os.Remove(filepath.Join(".artex_build", "auth_states", clean+".json"))
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

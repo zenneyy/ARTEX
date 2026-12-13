@@ -19,6 +19,15 @@ func ResolveConfinedPath(rootDir, candidate string, mustExist bool) (string, err
 	if strings.TrimSpace(rootDir) == "" {
 		return "", fmt.Errorf("empty confinement root")
 	}
+	cleanedCand := strings.TrimSpace(candidate)
+	if len(cleanedCand) >= 2 && ((cleanedCand[0] >= 'a' && cleanedCand[0] <= 'z') || (cleanedCand[0] >= 'A' && cleanedCand[0] <= 'Z')) && cleanedCand[1] == ':' {
+		if len(cleanedCand) == 2 || (cleanedCand[2] != '\\' && cleanedCand[2] != '/') {
+			return "", fmt.Errorf("drive-relative path escapes confinement root: %s", candidate)
+		}
+	}
+	if (strings.HasPrefix(cleanedCand, "/") || strings.HasPrefix(cleanedCand, "\\")) && !filepath.IsAbs(cleanedCand) {
+		return "", fmt.Errorf("rooted path escapes confinement root: %s", candidate)
+	}
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve root: %w", err)

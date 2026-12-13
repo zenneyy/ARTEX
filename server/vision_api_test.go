@@ -198,10 +198,13 @@ func TestPGSaveProfilePreservesVisionMode(t *testing.T) {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
 	defer d.Close()
-	// reapplyActiveProfile 需要完整的 engine；共享库若残留激活配置就跳过这个
-	// 最小 Server 用例（CI 新库不会有）。
+	// reapplyActiveProfile 需要完整的 engine；若共享库有残留激活配置则临时取消激活并在结束时恢复。
 	if act, _ := d.ActiveProfile(); act != nil {
-		t.Skip("shared DB has an active profile — skipping minimal-server save test")
+		prevID := act.ID
+		if _, err := d.Exec(`UPDATE llm_profiles SET is_default=false WHERE id=$1`, prevID); err != nil {
+			t.Fatalf("temporarily deactivate profile %d: %v", prevID, err)
+		}
+		t.Cleanup(func() { _ = d.SetActiveProfile(prevID) })
 	}
 	s := &Server{m: &Manager{pg: d}}
 	save := func(body map[string]any) *httptest.ResponseRecorder {

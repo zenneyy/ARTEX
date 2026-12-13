@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -38,6 +40,9 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 			dir := strings.TrimSpace(a.Dir)
 			if dir == "" {
 				return actool.Errorf("dir 不能为空"), nil
+			}
+			if guard.IsUnsafePartialOrRootedPath(dir) {
+				return actool.Errorf(fmt.Sprintf("dir 超出任务目录范围: %s", a.Dir)), nil
 			}
 			if strings.TrimSpace(t.runDir) == "" {
 				return actool.Errorf("miniapp_audit 未启用: 本次 run 没有可用的工作目录"), nil
@@ -234,7 +239,11 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 			if strings.TrimSpace(t.runDir) == "" {
 				return toolError("miniapp_unpack 未启用: 缺少任务工作目录"), nil
 			}
-			absPkg := filepath.Clean(strings.TrimSpace(a.PkgPath))
+			rawPkg := strings.TrimSpace(a.PkgPath)
+			if rawPkg == "" || guard.IsUnsafePartialOrRootedPath(rawPkg) {
+				return actool.Errorf(fmt.Sprintf("pkg_path 超出任务目录范围: %s", a.PkgPath)), nil
+			}
+			absPkg := filepath.Clean(rawPkg)
 			if !filepath.IsAbs(absPkg) {
 				absPkg = filepath.Join(t.runDir, absPkg)
 			}
@@ -242,9 +251,18 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 			if ok, _ := regexp.MatchString(`^i[0-9]+$`, filepath.Base(t.runDir)); ok {
 				taskRoot = filepath.Dir(t.runDir)
 			}
-			if rel, rerr := filepath.Rel(taskRoot, absPkg); rerr != nil || strings.HasPrefix(rel, "..") {
+			taskRootAbs, _ := filepath.Abs(taskRoot)
+			if taskRootReal, err := filepath.EvalSymlinks(taskRootAbs); err == nil {
+				taskRootAbs = taskRootReal
+			}
+			absPkgFull, _ := filepath.Abs(absPkg)
+			if realPkg, err := filepath.EvalSymlinks(absPkgFull); err == nil {
+				absPkgFull = realPkg
+			}
+			if rel, rerr := filepath.Rel(taskRootAbs, absPkgFull); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				return actool.Errorf(fmt.Sprintf("pkg_path 超出任务目录范围: %s", a.PkgPath)), nil
 			}
+			absPkg = absPkgFull
 			outDir := strings.TrimSpace(a.OutDir)
 			if outDir == "" {
 				tag := strings.TrimSpace(a.AppID)
@@ -252,9 +270,16 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 					tag = strings.TrimSuffix(filepath.Base(absPkg), filepath.Ext(absPkg))
 				}
 				outDir = filepath.Join(t.runDir, "miniapp", tag)
-			} else if !filepath.IsAbs(outDir) {
-				outDir = filepath.Join(t.runDir, outDir)
+			} else {
+				if guard.IsUnsafePartialOrRootedPath(outDir) {
+					return actool.Errorf(fmt.Sprintf("out_dir 超出任务目录范围: %s", a.OutDir)), nil
+				}
 			}
+			outDirAbs, cErr := sandbox.ResolveConfinedPath(taskRootAbs, outDir, false)
+			if cErr != nil {
+				return actool.Errorf(fmt.Sprintf("out_dir 超出任务目录范围: %s (%v)", a.OutDir, cErr)), nil
+			}
+			outDir = outDirAbs
 			scriptPath := resolveSkillScript("skills", "mini-program", "scripts", "miniapp_unpack_deobf.py")
 			args := []string{scriptPath, "--in", absPkg, "--out", outDir}
 			if strings.TrimSpace(a.AppID) != "" {

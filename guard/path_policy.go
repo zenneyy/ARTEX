@@ -197,6 +197,8 @@ var toolPathRules = map[string]toolPathSpec{
 	"hexstrike_subdomain_osint":    {readKeys: []string{"target_path"}},
 	"hexstrike_cred_audit":         {readKeys: []string{"hash_file", "wordlist"}},
 	"hexstrike_c2_msf":             {writeKeys: []string{"out_file", "out_dir"}},
+	"miniapp_unpack":               {readKeys: []string{"pkg_path"}, writeKeys: []string{"out_dir"}},
+	"miniapp_audit":                {readKeys: []string{"source_dir", "dir"}},
 }
 
 func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) (string, bool) {
@@ -320,9 +322,28 @@ func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) 
 	return "", false
 }
 
+// IsUnsafePartialOrRootedPath reports whether raw uses a Windows drive-relative
+// form ("C:foo") or a non-absolute slash/backslash-rooted form ("\foo" or
+// non-absolute POSIX "/foo" on Windows) that bypasses naive Join/Abs checks.
+func IsUnsafePartialOrRootedPath(raw string) bool {
+	cleaned := strings.TrimSpace(raw)
+	if len(cleaned) >= 2 && ((cleaned[0] >= 'a' && cleaned[0] <= 'z') || (cleaned[0] >= 'A' && cleaned[0] <= 'Z')) && cleaned[1] == ':' {
+		if len(cleaned) == 2 || (cleaned[2] != '\\' && cleaned[2] != '/') {
+			return true
+		}
+	}
+	if (strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "\\")) && !filepath.IsAbs(cleaned) {
+		return true
+	}
+	return false
+}
+
 // ValidatePath checks a single candidate read/write path against DeniedPaths,
 // AllowedWriteRoots/AllowedReadRoots, and IsolatedParents.
 func (p PathPolicy) ValidatePath(rawPath, baseDir string, isWrite bool) (string, bool) {
+	if IsUnsafePartialOrRootedPath(rawPath) {
+		return fmt.Sprintf("拒绝使用不安全的驱动器相对或根相对路径: %s", rawPath), true
+	}
 	if reProcEnviron.MatchString(rawPath) {
 		return fmt.Sprintf("拒绝访问受保护的系统凭据/套接字路径: %s", rawPath), true
 	}
@@ -339,9 +360,6 @@ func (p PathPolicy) ValidatePath(rawPath, baseDir string, isWrite bool) (string,
 	}
 	if blocked, reason := p.matchesDenied(rawPath, baseDir); blocked {
 		return reason, true
-	}
-	if !filepath.IsAbs(rawPath) && baseDir == "" {
-		return "", false
 	}
 	if len(roots) > 0 && !pathWithinAny(rawPath, baseDir, roots, p.IsolatedParents) {
 		if isWrite {
@@ -365,9 +383,22 @@ func (p PathPolicy) matchesDenied(rawPath, baseDir string) (bool, string) {
 		absCand = realCand
 	}
 	for _, d := range p.DeniedPaths {
-		absDeny, derr := filepath.Abs(d)
+		dClean := strings.TrimSpace(d)
+		if dClean == "" {
+			continue
+		}
+		if !filepath.IsAbs(dClean) {
+			// Avoid binding relative denied entries like "crs_checkpoint.json" to arbitrary process CWD.
+			slashCand := strings.ToLower(filepath.ToSlash(absCand))
+			slashD := strings.ToLower(filepath.ToSlash(filepath.Clean(dClean)))
+			if strings.HasSuffix(slashCand, "/"+slashD) || strings.EqualFold(filepath.Base(absCand), dClean) {
+				return true, fmt.Sprintf("拒绝访问平台密钥/敏感配置路径: %s", rawPath)
+			}
+			continue
+		}
+		absDeny, derr := filepath.Abs(dClean)
 		if derr != nil {
-			absDeny = filepath.Clean(d)
+			absDeny = filepath.Clean(dClean)
 		}
 		if realDeny, rerr := filepath.EvalSymlinks(absDeny); rerr == nil {
 			absDeny = realDeny
@@ -457,7 +488,7 @@ func CheckSensitiveCommandText(cmd string, deniedPaths []string) (string, bool) 
 	}
 	// Strip URL tokens so normal web requests like `curl https://target.com/config.json` aren't flagged.
 	cmdNoURLs := reURLContext.ReplaceAllString(cmd, " ")
-	lower := strings.ToLower(cmdNoURLs)
+	lower := strings.ReplaceAll(strings.ToLower(cmdNoURLs), "\\", "/")
 	for _, d := range deniedPaths {
 		dl := strings.ToLower(filepath.ToSlash(d))
 		if dl != "" && strings.Contains(lower, dl) {

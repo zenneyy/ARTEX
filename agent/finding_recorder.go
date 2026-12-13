@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -23,33 +24,56 @@ func validateFindingEvidence(severity, evidence string) string {
 	return ""
 }
 
+var (
+	reSignedMechanicalMarker = regexp.MustCompile(`(?i)\b(?:validate|pov|burp|fuzz):[a-z0-9_.:-]+:[a-f0-9]{12}:(?:pass|confirmed|verified)\b`)
+	reDebuggerCrashProof     = regexp.MustCompile(`(?i)\b(?:gdb|lldb)\b[^\n]{0,160}\b(?:sigsegv|sigabrt|backtrace|0x[0-9a-f]{4,}|rip=|rsp=|pc=)\b`)
+	reWeb3RevertProof        = regexp.MustCompile(`(?i)\b(?:forge\s+test|cast\s+call|tx_hash)\b|\brevert\b[^\n]{0,80}\b(?:0x|forge|cast|trace)\b`)
+)
+
 func hasMechanicalVerification(evidence string) bool {
 	lower := strings.ToLower(evidence)
-	signals := []string{
-		// HTTP / WebSocket / gRPC / API wire proofs
-		"http/1.", "http/2", "http/3",
-		"curl -", "curl ",
-		"sqlmap", "nuclei",
-		"status:", "status_code", "\"code\":", "\"status\":",
-		"location:", "set-cookie:", "content-type:", "x-artex",
-		"101 switching", "grpc-status", "ws://", "wss://",
+	if reSignedMechanicalMarker.MatchString(evidence) || reDebuggerCrashProof.MatchString(evidence) || reWeb3RevertProof.MatchString(evidence) {
+		return true
+	}
+	strongSignals := []string{
+		// Unambiguous protocol / exploit execution proofs
+		"curl -", "sqlmap", "nuclei",
+		"101 switching", "grpc-status", "alg:none", "alg\":\"none",
 		// Binary / CRS / Sanitizer / Debugger / Sandbox PoV proofs
 		"addresssanitizer", "undefinedbehaviorsanitizer", "memorysanitizer",
 		"sigsegv", "sigabrt", "segmentation fault", "stack-buffer-overflow", "heap-use-after-free",
-		"rip=", "rsp=", "eip=", "pc=", "exit_code", "exitcode", "pov success", "verified=true",
-		"sandbox_verify_deterministic_pov", "poc_scaffold", "gdb", "lldb",
+		"rip=", "rsp=", "eip=", "pov success", "verified=true",
+		"sandbox_verify_deterministic_pov", "poc_scaffold",
 		// Smart Contract / Web3 proofs
-		"forge test", "[pass]", "foundry", "slither", "tx_hash", "revert",
+		"forge test", "[pass]", "tx_hash",
 		// Cloud / Kubernetes / AD / Network / Infra proofs
 		"arn:aws:", "assumerole", "accesskeyid", "securitycredentials", "metadata/identity",
-		"kube-system", "etcd", "selfsubjectrulesreview", "cap_sys_admin", "docker.sock",
-		"uid=0", "ntlm", "krbtgt", "secretsdump", "smbclient", "ldap://", "redis_version",
-		// OAST / Collaborator / Cryptographic / Evidence Integrity proofs
-		"oast", "collaborator", "dns callback", "sha256", "hmac", "marker",
+		"kube-system", "selfsubjectrulesreview", "cap_sys_admin", "docker.sock",
+		"uid=0", "secretsdump", "krbtgt", "redis_version",
+		// OAST / Collaborator interaction proofs
+		"collaborator interaction", "dns callback", "oast callback", "oob_http_callback", "interactsh",
 	}
-	for _, sig := range signals {
+	for _, sig := range strongSignals {
 		if strings.Contains(lower, sig) {
 			return true
+		}
+	}
+	// HTTP wire proof requires BOTH a protocol/status line AND substantive diff/exploit/sensitive content
+	// (preventing benign 200 OK HTTP banners or raw "status:" prose from self-certifying).
+	hasHTTPWire := strings.Contains(lower, "http/1.") || strings.Contains(lower, "http/2") ||
+		strings.Contains(lower, "http/3") || strings.Contains(lower, "status_code") ||
+		strings.Contains(lower, "status=") || strings.Contains(lower, "\"code\":")
+	if hasHTTPWire {
+		corroborators := []string{
+			"baseline", "diff:", "differential", "unauthorized", "bypass",
+			"set-cookie:", "access-control-allow-credentials", "x-artex",
+			"root:x:0:0", "ami-", "instance-id", "<script", "alert(", "onerror=",
+			"sql syntax", "psql:", "sqlite", "email", "password", "secret", "token", "admin",
+		}
+		for _, c := range corroborators {
+			if strings.Contains(lower, c) {
+				return true
+			}
 		}
 	}
 	return false
@@ -59,21 +83,13 @@ func hasVersionOnlyEvidence(evidence string) bool {
 	lower := strings.ToLower(evidence)
 	versionSignals := []string{"version", "banner", "server:", "x-powered-by", "powered-by"}
 	hasVersion := false
-	hasExploit := false
 	for _, sig := range versionSignals {
 		if strings.Contains(lower, sig) {
 			hasVersion = true
 			break
 		}
 	}
-	exploitSignals := []string{"curl -", "200", "403", "http/1.", "response", "output"}
-	for _, sig := range exploitSignals {
-		if strings.Contains(lower, sig) {
-			hasExploit = true
-			break
-		}
-	}
-	return hasVersion && !hasExploit
+	return hasVersion && !hasMechanicalVerification(evidence)
 }
 
 func validateMechanicalEvidence(severity, evidence string) string {
