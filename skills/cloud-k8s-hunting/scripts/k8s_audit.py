@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 k8s_audit.py - Read-Only Kubernetes Control-Plane, etcd & Container Escape Posture Auditor
 ===========================================================================================
