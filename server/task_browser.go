@@ -1424,6 +1424,7 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 		})()`,
 		ReturnByValue: &retByVal,
 	})
+	hdrs := map[string]string{}
 	var origins []pwOriginEntry
 	if evalErr == nil && evalRes.Result != nil && len(evalRes.Result.Value) > 0 {
 		var rawStr string
@@ -1447,11 +1448,38 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 				if origin != "" && origin != "null" && len(lsItems) > 0 {
 					origins = append(origins, pwOriginEntry{Origin: origin, LocalStorage: lsItems})
 				}
+				var nonJWTTokens []struct{ key, val string }
 				for _, kv := range append(parsed.Local, parsed.Session...) {
+					matchedJWT := false
 					for _, tok := range reBrowserJWT.FindAllString(kv.Value, -1) {
+						matchedJWT = true
 						if !jwtSeen[tok] {
 							jwtSeen[tok] = true
 							jwts = append(jwts, tok)
+						}
+					}
+					if !matchedJWT {
+						lk := strings.ToLower(strings.TrimSpace(kv.Name))
+						val := strings.TrimSpace(kv.Value)
+						if len(val) >= 12 && len(val) <= 512 && !strings.ContainsAny(val, "\r\n") &&
+							(strings.Contains(lk, "token") || strings.Contains(lk, "csrf") || strings.Contains(lk, "xsrf") || strings.Contains(lk, "auth") || strings.Contains(lk, "api_key") || strings.Contains(lk, "apikey")) {
+							nonJWTTokens = append(nonJWTTokens, struct{ key, val string }{key: lk, val: val})
+						}
+					}
+				}
+				if len(nonJWTTokens) > 0 {
+					for _, nt := range nonJWTTokens {
+						if strings.Contains(nt.key, "csrf") || strings.Contains(nt.key, "xsrf") {
+							config.RegisterSecret(nt.val)
+							if hdrs == nil {
+								hdrs = map[string]string{}
+							}
+							if hdrs["X-CSRF-Token"] == "" {
+								hdrs["X-CSRF-Token"] = nt.val
+							}
+						} else if len(jwts) == 0 && (strings.Contains(nt.key, "access_token") || strings.Contains(nt.key, "auth_token") || nt.key == "token") {
+							config.RegisterSecret(nt.val)
+							jwts = append(jwts, nt.val)
 						}
 					}
 				}
@@ -1480,7 +1508,6 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 		}
 	}
 
-	hdrs := map[string]string{}
 	if len(cookieParts) > 0 {
 		cookieHdr := strings.Join(cookieParts, "; ")
 		config.RegisterSecret(cookieHdr)

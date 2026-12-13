@@ -52,8 +52,11 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.webAuditProtocol(),
 			t.webBurpCoverageSync(),
 			t.webBurpGetSitemap(),
+			t.webBurpManageBCheck(),
+			t.webBurpMCPRaw(),
 			t.webBurpTaskControl(),
 			t.webBurpProjectOptions(),
+			t.businessInvariantFuzz(),
 			t.webTestAuthMatrix(),
 			t.webTestRaceCondition(),
 			t.webAuditEndpointAccess(),
@@ -160,7 +163,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.repoMap(), t.taintSpec(), t.sastScan(), t.codeTrace(), t.patchVariants(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(),
-			t.hexstrikeStatus(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
+			t.hexstrikeStatus(), t.hexstrikeSubdomainOSINT(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
 		}
 
 	case RoleFuzzer:

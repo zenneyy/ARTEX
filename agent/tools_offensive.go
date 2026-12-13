@@ -249,13 +249,54 @@ func buildTaskSessionTransport(taskID int64, proxyURL string) *http.Transport {
 	}
 }
 
-// UpdateTaskSessionAuth updates headers (e.g. refreshed Bearer / X-CSRF-Token) and cookies on a live task session jar.
-func UpdateTaskSessionAuth(taskID int64, sessionName string, hdrs map[string]string, cookies []*http.Cookie) {
-	if taskID <= 0 {
+func cookieMatchesHost(c *http.Cookie, host string) bool {
+	if c == nil || strings.TrimSpace(c.Name) == "" {
+		return false
+	}
+	dom := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Domain), "."))
+	if dom == "" {
+		return true
+	}
+	h := strings.ToLower(stripHostPort(strings.TrimSpace(host)))
+	return h == dom || strings.HasSuffix(h, "."+dom)
+}
+
+func mergeCookiesByName(existing, incoming []*http.Cookie) []*http.Cookie {
+	if len(incoming) == 0 {
+		return existing
+	}
+	byName := make(map[string]*http.Cookie, len(existing)+len(incoming))
+	order := make([]string, 0, len(existing)+len(incoming))
+	add := func(c *http.Cookie) {
+		if c == nil || strings.TrimSpace(c.Name) == "" {
+			return
+		}
+		key := strings.ToLower(strings.TrimSpace(c.Domain)) + "|" + c.Name
+		if _, exists := byName[key]; !exists {
+			order = append(order, key)
+		}
+		cp := *c
+		byName[key] = &cp
+	}
+	for _, c := range existing {
+		add(c)
+	}
+	for _, c := range incoming {
+		add(c)
+	}
+	out := make([]*http.Cookie, 0, len(order))
+	for _, k := range order {
+		out = append(out, byName[k])
+	}
+	return out
+}
+
+func applyAuthToSessionState(state *sessionState, hdrs map[string]string, cookies []*http.Cookie) {
+	if state == nil {
 		return
 	}
-	state := getTaskSessionClientForRun(taskID, "", sessionName, 20*time.Second, "")
 	state.mu.Lock()
+	defer state.mu.Unlock()
 	if state.headers == nil {
 		state.headers = make(map[string]string)
 	}
@@ -268,9 +309,76 @@ func UpdateTaskSessionAuth(taskID int64, sessionName string, hdrs map[string]str
 		if state.cookies == nil {
 			state.cookies = make(map[string][]*http.Cookie)
 		}
-		state.cookies["_refreshed"] = cookies
+		state.cookies["_refreshed"] = mergeCookiesByName(state.cookies["_refreshed"], cookies)
+		byDomain := make(map[string][]*http.Cookie)
+		for _, c := range cookies {
+			if c == nil || strings.TrimSpace(c.Name) == "" {
+				continue
+			}
+			dom := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Domain), "."))
+			if dom != "" {
+				state.cookies[dom] = mergeCookiesByName(state.cookies[dom], []*http.Cookie{c})
+				byDomain[dom] = append(byDomain[dom], c)
+			}
+		}
+		if state.client != nil && state.client.Jar != nil {
+			for dom, list := range byDomain {
+				for _, scheme := range []string{"https", "http"} {
+					if u, err := url.Parse(scheme + "://" + dom + "/"); err == nil {
+						state.client.Jar.SetCookies(u, list)
+					}
+				}
+			}
+		}
 	}
-	state.mu.Unlock()
+}
+
+// UpdateTaskSessionAuth updates headers (e.g. refreshed Bearer / X-CSRF-Token) and cookies
+// across ALL live session jars for (taskID, sessionName) regardless of proxyURL ("" or :8788/:8080),
+// keeps primary "default" <-> "user_a" aliases synchronized, hydrates client.Jar, and persists to disk.
+func UpdateTaskSessionAuth(taskID int64, sessionName string, hdrs map[string]string, cookies []*http.Cookie) {
+	if taskID <= 0 {
+		return
+	}
+	normName := strings.TrimSpace(sessionName)
+	if normName == "" {
+		normName = "default"
+	}
+	targetNames := []string{normName}
+	if normName == "user_a" {
+		targetNames = append(targetNames, "default")
+	} else if normName == "default" {
+		targetNames = append(targetNames, "user_a")
+	}
+
+	// Ensure canonical unproxied states exist for each target session alias, then update EVERY
+	// sessionJars entry matching t<taskID>:<name> or t<taskID>:<name>@<proxyURL>.
+	for _, name := range targetNames {
+		_ = getTaskSessionClientForRun(taskID, "", name, 20*time.Second, "")
+	}
+	var matched []*sessionState
+	var matchedNames []string
+	sessionJarsLock.Lock()
+	for _, name := range targetNames {
+		exactKey := sessionMapKey(taskID, name, "")
+		proxyPrefix := exactKey + "@"
+		for k, st := range sessionJars {
+			if k == exactKey || strings.HasPrefix(k, proxyPrefix) {
+				matched = append(matched, st)
+				matchedNames = append(matchedNames, name)
+			}
+		}
+	}
+	sessionJarsLock.Unlock()
+
+	persisted := make(map[string]bool, len(targetNames))
+	for i, st := range matched {
+		applyAuthToSessionState(st, hdrs, cookies)
+		if !persisted[matchedNames[i]] {
+			persistTaskSession(taskID, matchedNames[i], st)
+			persisted[matchedNames[i]] = true
+		}
+	}
 	pushLiveAuthToBurp(taskID, hdrs, cookies)
 }
 
@@ -279,16 +387,43 @@ func GetTaskSessionAuthSnapshot(taskID int64, sessionName string) (map[string]st
 	if taskID <= 0 {
 		return nil, nil
 	}
-	state := getTaskSessionClientForRun(taskID, "", sessionName, 20*time.Second, "")
+	normName := strings.TrimSpace(sessionName)
+	if normName == "" {
+		normName = "default"
+	}
+	state := getTaskSessionClientForRun(taskID, "", normName, 20*time.Second, "")
 	state.mu.Lock()
-	defer state.mu.Unlock()
 	hdrs := make(map[string]string, len(state.headers))
 	for k, v := range state.headers {
 		hdrs[k] = v
 	}
 	var cks []*http.Cookie
 	for _, list := range state.cookies {
-		cks = append(cks, list...)
+		cks = mergeCookiesByName(cks, list)
+	}
+	state.mu.Unlock()
+	// Also merge any headers/cookies stored on proxied jars for the same (taskID, sessionName).
+	exactKey := sessionMapKey(taskID, normName, "")
+	proxyPrefix := exactKey + "@"
+	sessionJarsLock.Lock()
+	var extras []*sessionState
+	for k, st := range sessionJars {
+		if strings.HasPrefix(k, proxyPrefix) {
+			extras = append(extras, st)
+		}
+	}
+	sessionJarsLock.Unlock()
+	for _, st := range extras {
+		st.mu.Lock()
+		for k, v := range st.headers {
+			if hdrs[k] == "" {
+				hdrs[k] = v
+			}
+		}
+		for _, list := range st.cookies {
+			cks = mergeCookiesByName(cks, list)
+		}
+		st.mu.Unlock()
 	}
 	return hdrs, cks
 }
@@ -400,9 +535,40 @@ func prepareSessionHTTPRequest(req *http.Request, state *sessionState, extraHead
 		}
 	}
 	if u != nil {
+		hostOnly := strings.ToLower(stripHostPort(u.Host))
+		var matched []*http.Cookie
 		if cookies, ok := state.cookies[u.Host]; ok {
-			for _, c := range cookies {
+			matched = mergeCookiesByName(matched, cookies)
+		}
+		if hostOnly != "" && hostOnly != u.Host {
+			if cookies, ok := state.cookies[hostOnly]; ok {
+				matched = mergeCookiesByName(matched, cookies)
+			}
+		}
+		for dom, list := range state.cookies {
+			if dom == "_refreshed" || dom == u.Host || dom == hostOnly {
+				continue
+			}
+			normDom := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(dom), "."))
+			if normDom != "" && (hostOnly == normDom || strings.HasSuffix(hostOnly, "."+normDom)) {
+				matched = mergeCookiesByName(matched, list)
+			}
+		}
+		if refreshed, ok := state.cookies["_refreshed"]; ok {
+			for _, c := range refreshed {
+				if cookieMatchesHost(c, u.Host) {
+					matched = mergeCookiesByName(matched, []*http.Cookie{c})
+				}
+			}
+		}
+		existingNames := make(map[string]bool)
+		for _, c := range req.Cookies() {
+			existingNames[c.Name] = true
+		}
+		for _, c := range matched {
+			if c != nil && c.Name != "" && !existingNames[c.Name] {
 				req.AddCookie(c)
+				existingNames[c.Name] = true
 			}
 		}
 	}
@@ -810,12 +976,16 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 					sum := tb.QueryHostIntelligence(reqHost, epPath)
 					if sum.ConsecutiveBlocks > 0 || sum.KnownWAF != "" || ctSent != "" || hdrTrick != "" || proxyURL != "" {
+						clearedCls := tb.LatestFailureClassForHost(reqHost)
+						if clearedCls == FailNone {
+							clearedCls = FailWAFBlock
+						}
 						tb.RecordAttemptOutcome(AttemptOutcome{
 							Host:            reqHost,
 							WAFVendor:       sum.KnownWAF,
 							EndpointPattern: epPath,
 							ToolName:        "http_request",
-							Class:           FailWAFBlock,
+							Class:           clearedCls,
 							Success:         true,
 							Technique:       method + " " + ctSent + " " + hdrTrick,
 							ContentType:     ctSent,
@@ -2977,12 +3147,17 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						}
 					}
 				} else if wafAdapted && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != 403 {
+					fHost := extractHostFromRawURL(targetURL)
+					clearedCls := tb.LatestFailureClassForHost(fHost)
+					if clearedCls == FailNone {
+						clearedCls = FailWAFBlock
+					}
 					tb.RecordAttemptOutcome(AttemptOutcome{
-						Host:            extractHostFromRawURL(targetURL),
+						Host:            fHost,
 						WAFVendor:       lastBypassTrigger,
 						EndpointPattern: targetURL,
 						ToolName:        "fuzz_param",
-						Class:           FailWAFBlock,
+						Class:           clearedCls,
 						Success:         true,
 						Technique:       payloadDesc,
 					})

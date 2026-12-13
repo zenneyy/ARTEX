@@ -55,7 +55,7 @@ SOURCES_TAXONOMY = [
 ]
 
 SANITIZERS_REGEX = re.compile(
-    r'\b(snprintf|strncpy|strncat|validate|sanitize|escape|sizeof|bounds_check|is_safe|clean)\b',
+    r'\b(snprintf|strncpy|strncat|sanitize|escape|bounds_check|is_safe)\b',
     re.IGNORECASE
 )
 

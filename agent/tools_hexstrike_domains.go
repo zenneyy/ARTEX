@@ -756,16 +756,44 @@ func analyzeCryptoRSAXOR(ctx context.Context, runDir, filePath string) (actool.R
 		"file":       safeFile,
 		"byte_count": len(rawBytes),
 	}
-	// Try small integer factorization if text encodes RSA N=...
-	nRE := regexp.MustCompile(`(?i)\bn\s*[:=]\s*([0-9]{4,40})\b`)
+	// Try small integer factorization and bounded Fermat close-prime check if text encodes RSA N=...
+	nRE := regexp.MustCompile(`(?i)\bn\s*[:=]\s*([0-9]{4,310})\b`)
 	if m := nRE.FindStringSubmatch(text); len(m) == 2 {
 		nBig, ok := new(big.Int).SetString(m[1], 10)
-		if ok && nBig.BitLen() <= 64 {
-			nVal := nBig.Uint64()
-			for f := uint64(3); f*f <= nVal && f < 1000000; f += 2 {
-				if nVal%f == 0 {
-					report["rsa_small_factor_found"] = []uint64{f, nVal / f}
-					break
+		if ok && nBig.Sign() > 0 {
+			report["rsa_bit_length"] = nBig.BitLen()
+			if nBig.BitLen() <= 64 {
+				nVal := nBig.Uint64()
+				for f := uint64(3); f*f <= nVal && f < 1000000; f += 2 {
+					if nVal%f == 0 {
+						report["rsa_small_factor_found"] = []uint64{f, nVal / f}
+						break
+					}
+				}
+			} else if nBig.Bit(0) == 1 {
+				// Bounded Fermat factorization check for dangerously close RSA primes (|p - q| small).
+				a := new(big.Int).Sqrt(nBig)
+				one := big.NewInt(1)
+				if new(big.Int).Mul(a, a).Cmp(nBig) < 0 {
+					a.Add(a, one)
+				}
+				b2 := new(big.Int)
+				b := new(big.Int)
+				for step := 0; step < 5000; step++ {
+					b2.Mul(a, a)
+					b2.Sub(b2, nBig)
+					if b2.Sign() >= 0 {
+						b.Sqrt(b2)
+						if new(big.Int).Mul(b, b).Cmp(b2) == 0 {
+							p := new(big.Int).Sub(a, b)
+							q := new(big.Int).Add(a, b)
+							if p.Cmp(one) > 0 && q.Cmp(one) > 0 {
+								report["rsa_fermat_close_primes"] = []string{p.String(), q.String()}
+							}
+							break
+						}
+					}
+					a.Add(a, one)
 				}
 			}
 		}

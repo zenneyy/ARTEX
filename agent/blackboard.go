@@ -108,6 +108,13 @@ func (tb *TaskBlackboard) MarkChainSettled(goalID string) {
 	tb.mu.Unlock()
 }
 
+func (tb *TaskBlackboard) isChainSettledLocked(goalID string) bool {
+	if tb == nil || goalID == "" {
+		return false
+	}
+	return tb.settledChains[goalID]
+}
+
 // IsChainSettled reports whether goalID was already settled/exhausted in this task.
 func (tb *TaskBlackboard) IsChainSettled(goalID string) bool {
 	if tb == nil || goalID == "" {
@@ -115,7 +122,7 @@ func (tb *TaskBlackboard) IsChainSettled(goalID string) bool {
 	}
 	tb.mu.RLock()
 	defer tb.mu.RUnlock()
-	return tb.settledChains[goalID]
+	return tb.isChainSettledLocked(goalID)
 }
 
 // IsChainPromoted reports the active promoted intent ID (if any) for goalID.
@@ -253,6 +260,10 @@ func (tb *TaskBlackboard) ResetStagnation() {
 func (tb *TaskBlackboard) StagnationInfo() StagnationTelemetry {
 	tb.mu.RLock()
 	defer tb.mu.RUnlock()
+	return tb.stagnationInfoLocked()
+}
+
+func (tb *TaskBlackboard) stagnationInfoLocked() StagnationTelemetry {
 
 	score := float64(tb.consecutiveStagnantRounds) * 0.2
 	if score > 1.0 {
@@ -398,7 +409,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	}
 	trivialIdx := make(map[string]int)
 	evalGoalClass := func(goal Primitive) {
-		if strings.EqualFold(goal.State, "mitigated") || strings.EqualFold(goal.State, "consumed") || tb.IsChainSettled(goal.ID) {
+		if strings.EqualFold(goal.State, "mitigated") || strings.EqualFold(goal.State, "consumed") || tb.isChainSettledLocked(goal.ID) {
 			return
 		}
 		if readyGoalSeen[goal.ID] {
@@ -522,13 +533,17 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassInfoLeak || to == ClassArbitraryRead
 		case ClassLateralMovement:
 			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassArbitraryRead || to == ClassInfoLeak || to == ClassSSRFPivot
+		case ClassRaceCondition, ClassBusinessLogic, ClassSmugglingDesync, ClassCachePoisoning, ClassCryptoWeakness, ClassAIInjection, ClassWeb3DeFi, ClassCustomAnomaly:
+			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot
+		default:
+			// Open-world fallback: any custom UPPER_SNAKE_CASE primitive can chain upward into impact classes.
+			return from != "" && to != from && (to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite)
 		}
-		return false
 	}
 
 	supersededTrivial := make(map[string]bool)
 	appendCompositional := func(goal Primitive, steps []Primitive) {
-		if goal.ID == "" || stepUsed[goal.ID] || strings.EqualFold(goal.State, "consumed") || tb.IsChainSettled(goal.ID) {
+		if goal.ID == "" || stepUsed[goal.ID] || strings.EqualFold(goal.State, "consumed") || tb.isChainSettledLocked(goal.ID) {
 			return
 		}
 		tIdx, wasTrivial := trivialIdx[goal.ID]
@@ -576,7 +591,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	for _, pool := range compPools {
 		for _, target := range pool {
 			_, isTrivial := trivialIdx[target.ID]
-			if strings.EqualFold(target.State, "consumed") || tb.IsChainSettled(target.ID) || stepUsed[target.ID] || (readyGoalSeen[target.ID] && !isTrivial) {
+			if strings.EqualFold(target.State, "consumed") || tb.isChainSettledLocked(target.ID) || stepUsed[target.ID] || (readyGoalSeen[target.ID] && !isTrivial) {
 				continue
 			}
 			// Bounded DFS to build up to 5 prerequisite compositional steps (6+ hops total) -> target
@@ -641,7 +656,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 
 	if len(memPrims) > 0 && len(infoLeakPrims) > 0 {
 		for _, mp := range memPrims {
-			if strings.EqualFold(mp.State, "consumed") || tb.IsChainSettled(mp.ID) || stepUsed[mp.ID] || readyGoalSeen[mp.ID] {
+			if strings.EqualFold(mp.State, "consumed") || tb.isChainSettledLocked(mp.ID) || stepUsed[mp.ID] || readyGoalSeen[mp.ID] {
 				continue
 			}
 			for _, ip := range infoLeakPrims {
@@ -656,7 +671,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	}
 	if len(authPrims) > 0 && len(infoLeakPrims) > 0 {
 		for _, ap := range authPrims {
-			if strings.EqualFold(ap.State, "consumed") || tb.IsChainSettled(ap.ID) || stepUsed[ap.ID] || readyGoalSeen[ap.ID] {
+			if strings.EqualFold(ap.State, "consumed") || tb.isChainSettledLocked(ap.ID) || stepUsed[ap.ID] || readyGoalSeen[ap.ID] {
 				continue
 			}
 			for _, ip := range infoLeakPrims {
@@ -671,11 +686,11 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	}
 	if len(ssrfPrims) > 0 && len(authPrims) > 0 {
 		for _, sp := range ssrfPrims {
-			if strings.EqualFold(sp.State, "consumed") || tb.IsChainSettled(sp.ID) {
+			if strings.EqualFold(sp.State, "consumed") || tb.isChainSettledLocked(sp.ID) {
 				continue
 			}
 			for _, ap := range authPrims {
-				if !strings.EqualFold(ap.State, "consumed") && !tb.IsChainSettled(ap.ID) && !stepUsed[ap.ID] && !readyGoalSeen[ap.ID] && sameHostOrCrossBridge(sp, ap) {
+				if !strings.EqualFold(ap.State, "consumed") && !tb.isChainSettledLocked(ap.ID) && !stepUsed[ap.ID] && !readyGoalSeen[ap.ID] && sameHostOrCrossBridge(sp, ap) {
 					if okReq, _ := requiresSatisfiedBy(ap, []Primitive{sp}); okReq {
 						appendCompositional(ap, []Primitive{sp})
 					}
@@ -736,7 +751,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		missingList = append(missingList, m)
 	}
 
-	stagnation := tb.StagnationInfo()
+	stagnation := tb.stagnationInfoLocked()
 
 	// Prioritize specialist recommendations
 	var recs []SpecialistRecommendation

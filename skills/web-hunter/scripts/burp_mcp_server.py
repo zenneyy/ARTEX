@@ -1457,8 +1457,60 @@ def _replay_raw_bytes_via_proxy_or_direct(
                 pass
 
 
+def _apply_repeater_macro_chain(raw_request, prereq_request, extract_vars):
+    """Execute prerequisite request A, extract dynamic tokens/nonces, and substitute {{VAR}} in request B."""
+    if not isinstance(prereq_request, dict) or not raw_request:
+        return raw_request, {}
+    pre_res = handle_burp_send_repeater(prereq_request)
+    pre_resp = pre_res.get("response") if isinstance(pre_res, dict) else None
+    if not isinstance(pre_resp, dict):
+        return raw_request, {}
+    pre_body = str(pre_resp.get("body", "") or "")
+    pre_hdrs = pre_resp.get("headers") or {}
+    extracted = {}
+    for var_name, rule in (extract_vars or {}).items():
+        if not isinstance(rule, dict):
+            continue
+        val = ""
+        if rule.get("regex"):
+            m = re.search(str(rule["regex"]), pre_body)
+            if m:
+                val = m.group(1) if m.groups() else m.group(0)
+        elif rule.get("cookie"):
+            cname = str(rule["cookie"])
+            for hk, hv in pre_hdrs.items():
+                if str(hk).lower() == "set-cookie":
+                    cm = re.search(rf"(?:^|,\s*){re.escape(cname)}=([^;\s]+)", str(hv))
+                    if cm:
+                        val = cm.group(1)
+                        break
+        elif rule.get("json_field"):
+            try:
+                parsed = json.loads(pre_body)
+                cur = parsed
+                for part in str(rule["json_field"]).split("."):
+                    if isinstance(cur, dict) and part in cur:
+                        cur = cur[part]
+                    else:
+                        cur = None
+                        break
+                if cur is not None:
+                    val = str(cur)
+            except Exception:
+                pass
+        if val:
+            extracted[str(var_name)] = val
+            raw_request = raw_request.replace("{{" + str(var_name) + "}}", val)
+    return raw_request, extracted
+
+
 def handle_burp_send_repeater(args):
     raw_request = args.get("raw_request", "")
+    macro_extracted = {}
+    if isinstance(args.get("prereq_request"), dict):
+        raw_request, macro_extracted = _apply_repeater_macro_chain(
+            raw_request, args.get("prereq_request"), args.get("extract_vars") or {}
+        )
     target_host = args.get("target_host", "")
     target_port = args.get("target_port")
     use_https = bool(args.get("use_https", False))
@@ -2550,6 +2602,24 @@ def handle_burp_compare(args):
     except Exception:
         pass
 
+    # Structural HTML DOM diff (strips volatile nonces/UUIDs/timestamps before tag-skeleton comparison)
+    dom_diff = None
+    if "<html" in a["body"].lower() or "<div" in a["body"].lower() or "<form" in a["body"].lower():
+        def _dom_skeleton(html_text):
+            cleaned = re.sub(r'(?i)(nonce|csrf|_token|timestamp|value)=["\'][^"\']{6,}["\']', r'\1="VOLATILE"', html_text)
+            cleaned = re.sub(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'UUID', cleaned)
+            tags = re.findall(r'<([a-zA-Z0-9]+)[^>]*>', cleaned)
+            return tags[:400]
+        tags_a = _dom_skeleton(a["body"])
+        tags_b = _dom_skeleton(b["body"])
+        dom_sim = round(difflib.SequenceMatcher(None, tags_a, tags_b).ratio(), 4) if (tags_a or tags_b) else 1.0
+        dom_diff = {
+            "tag_count_a": len(tags_a),
+            "tag_count_b": len(tags_b),
+            "dom_similarity_ratio": dom_sim,
+            "structure_changed": dom_sim < 0.98,
+        }
+
     return {
         "status": "compared",
         "status_code_a": a["status_code"],
@@ -2560,9 +2630,10 @@ def handle_burp_compare(args):
         "length_delta": b["length"] - a["length"],
         "timing_delta_ms": round(b["elapsed_ms"] - a["elapsed_ms"], 2),
         "body_similarity_ratio": similarity,
-        "significant_difference": (a["status_code"] != b["status_code"]) or (similarity < 0.95) or bool(hdr_diff["added"] or hdr_diff["removed"]),
+        "significant_difference": (a["status_code"] != b["status_code"]) or (similarity < 0.95) or bool(hdr_diff["added"] or hdr_diff["removed"]) or bool(dom_diff and dom_diff["structure_changed"]),
         "header_diff": hdr_diff,
         "json_diff": json_diff,
+        "dom_diff": dom_diff,
         "unified_diff_excerpt": udiff,
     }
 
@@ -2572,7 +2643,7 @@ def handle_burp_analyze_tokens(args):
     req_spec = args.get("request_spec")
 
     if not tokens and isinstance(req_spec, dict):
-        sample_count = max(2, min(int(args.get("sample_count") or 10), 30))
+        sample_count = max(2, min(int(args.get("sample_count") or 10), 250))
         extract_regex = str(args.get("extract_regex", "") or "")
         cookie_name = str(args.get("cookie_name", "") or "")
         json_field = str(args.get("json_field", "") or "")
@@ -2651,7 +2722,31 @@ def handle_burp_analyze_tokens(args):
 
     lag1_matches = sum(1 for i in range(len(tokens) - 1) if tokens[i] == tokens[i + 1])
 
-    if numeric_seq_detected or unique_count < len(tokens) or effective_bits < 32 or not fips_monobit_ok:
+    # NIST SP 800-22 Runs, Longest-Run-of-Ones, and Lag-1 Bit Autocorrelation diagnostics
+    bit_str = "".join(f"{b:08b}" for b in raw_bytes[:512])
+    n_bits = len(bit_str)
+    runs_count = 1 if n_bits > 0 else 0
+    longest_ones = 0
+    cur_ones = 0
+    same_adj = 0
+    for idx_b, ch_b in enumerate(bit_str):
+        if ch_b == "1":
+            cur_ones += 1
+            if cur_ones > longest_ones:
+                longest_ones = cur_ones
+        else:
+            cur_ones = 0
+        if idx_b > 0:
+            if ch_b != bit_str[idx_b - 1]:
+                runs_count += 1
+            else:
+                same_adj += 1
+    p1 = (bit_str.count("1") / n_bits) if n_bits else 0.5
+    expected_runs = round(1.0 + 2.0 * n_bits * p1 * (1.0 - p1), 2) if n_bits else 0.0
+    bit_autocorr = round((same_adj - (runs_count - 1)) / max(1, n_bits - 1), 4) if n_bits > 1 else 0.0
+    nist_runs_pass = abs(bit_autocorr) < 0.35 if n_bits >= 64 else True
+
+    if numeric_seq_detected or unique_count < len(tokens) or effective_bits < 32 or not fips_monobit_ok or not nist_runs_pass:
         verdict = "WEAK"
     elif effective_bits < 64:
         verdict = "MODERATE"
@@ -2671,6 +2766,11 @@ def handle_burp_analyze_tokens(args):
         "estimated_effective_entropy_bits": effective_bits,
         "fips_monobit_ones_ratio": ones_ratio,
         "fips_monobit_pass": fips_monobit_ok,
+        "nist_runs_count": runs_count,
+        "nist_runs_expected": expected_runs,
+        "nist_longest_run_ones": longest_ones,
+        "bit_autocorrelation_lag1": bit_autocorr,
+        "nist_runs_pass": nist_runs_pass,
         "chi_square": chi_sq,
         "adjacent_duplicates": lag1_matches,
         "sequential_numeric_pattern": numeric_seq_detected,

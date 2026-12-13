@@ -555,8 +555,36 @@ func (t Tool) AvailableInPath() bool {
 	if fn := getRemoteWhichFunc(); fn != nil {
 		return cachedRemoteProbe("which:"+t.Bin, func() bool { return fn(t.Bin) })
 	}
-	_, err := exec.LookPath(t.Bin)
-	return err == nil
+	return cachedLookPath(t.Bin)
+}
+
+var (
+	lookPathMu    sync.Mutex
+	lookPathCache = map[string]pythonProbeEntry{}
+)
+
+// cachedLookPath caches local exec.LookPath results keyed by (PATH, bin) for 15s
+// so repeated prompt-chain / inventory reads don't repeat thousands of PATH stats
+// (especially slow across WSL2 9P mounts), while still reacting immediately when
+// PATH changes or shortly after a new binary is installed.
+func cachedLookPath(bin string) bool {
+	key := os.Getenv("PATH") + "\x00" + bin
+	now := time.Now()
+	lookPathMu.Lock()
+	if e, ok := lookPathCache[key]; ok && now.Before(e.expires) {
+		lookPathMu.Unlock()
+		return e.ok
+	}
+	lookPathMu.Unlock()
+	_, err := exec.LookPath(bin)
+	ok := err == nil
+	lookPathMu.Lock()
+	if len(lookPathCache) > 2048 {
+		lookPathCache = map[string]pythonProbeEntry{}
+	}
+	lookPathCache[key] = pythonProbeEntry{ok: ok, expires: now.Add(15 * time.Second)}
+	lookPathMu.Unlock()
+	return ok
 }
 
 // detectOne 判断单个探测表达式（path:/dir:/python:）。

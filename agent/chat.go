@@ -134,11 +134,23 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
 	base := defaultToolsExcept()
-	if c.vision() {
-		tsx := NewToolSet(nil, "human")
+	var tsx *ToolSet
+	if c.vision() || agentKey == "pentest" || agentKey == "retester" {
+		tsx = NewToolSet(nil, agentKey)
 		tsx.SetRunDir(sessionWorkDir)
-		tsx.SetVision(true)
-		base = append(base, tsx.viewImage())
+		tsx.SetEgressProxy(effectiveProxyURL(c.proxyAddr, c.proxyAuthAddr), c.proxyCACert)
+	}
+	if tsx != nil {
+		switch agentKey {
+		case "pentest":
+			base = append(base, tsx.PentestTools()...)
+		case "retester":
+			base = append(base, tsx.RetesterTools()...)
+		}
+		if c.vision() {
+			tsx.SetVision(true)
+			base = append(base, tsx.viewImage())
+		}
 	}
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, Kind: KindChat})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)

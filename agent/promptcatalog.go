@@ -123,5 +123,7 @@ func BuiltinPromptSeeds() map[string]string {
 		"worker_exploit_architect": exploitArchitectTmpl,
 		"auto":                     autoDefaultTmpl,
 		"pentest":                  pentestDefaultTmpl,
+		"hostfix":                  hostFixSystem("{{.WorkDir}}"),
+		"planreview":               planReviewDefaultTmpl,
 	}
 }

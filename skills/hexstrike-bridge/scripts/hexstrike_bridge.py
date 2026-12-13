@@ -60,6 +60,17 @@ def is_loopback_base_url(server_url: str) -> str:
     return raw
 
 
+ALLOWED_DIAGNOSTIC_ROUTES = frozenset({
+    "/health",
+    "/api/health",
+    "/api/intelligence/technology-detection",
+    "/api/intelligence/select-tools",
+    "/api/intelligence/optimize-parameters",
+    "/api/vuln-intel/cve-monitor",
+    "/api/error-handling/classify-error",
+})
+
+
 def validate_bridge_endpoint(endpoint: str) -> str:
     ep = (endpoint or "").strip()
     if not ep:
@@ -73,8 +84,8 @@ def validate_bridge_endpoint(endpoint: str) -> str:
     for tok in BLOCKED_STUB_TOKENS:
         if tok in low:
             raise ValueError(f"Blocked simulated stub or broken HEXStrike route token: {tok}")
-    if not (low.startswith("/api/tools/") or low in ("/health", "/api/health")):
-        raise ValueError(f"Only scoped /api/tools/* or /health routes allowed, got: {ep}")
+    if not (low.startswith("/api/tools/") or low in ALLOWED_DIAGNOSTIC_ROUTES):
+        raise ValueError(f"Only scoped /api/tools/* or verified diagnostic/health routes allowed, got: {ep}")
     return ep
 
 

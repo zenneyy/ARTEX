@@ -30,16 +30,30 @@ const (
 	ClassPrivEsc          PrimitiveClass = "PRIV_ESCALATION"   // Horizontal/vertical role/UID/OS privilege escalation
 	ClassLateralMovement  PrimitiveClass = "LATERAL_MOVEMENT"  // Pivot across cloud/K8s/SSH/DB/internal services
 	ClassXSS              PrimitiveClass = "XSS"               // Reflected, stored, or DOM-based script execution
+	ClassRaceCondition    PrimitiveClass = "RACE_CONDITION"    // Concurrency/TOCTOU/limit overrun
+	ClassBusinessLogic    PrimitiveClass = "BUSINESS_LOGIC"    // Workflow, state-machine, pricing, invariant violations
+	ClassSmugglingDesync  PrimitiveClass = "SMUGGLING_DESYNC"  // HTTP/1.1, H2.CL, H2.TE, response-queue desync
+	ClassCachePoisoning   PrimitiveClass = "CACHE_POISONING"   // Web cache poisoning or cache deception
+	ClassCryptoWeakness   PrimitiveClass = "CRYPTO_WEAKNESS"   // Weak PRNG, signature forgery, oracle, padding flaws
+	ClassAIInjection      PrimitiveClass = "AI_INJECTION"      // Prompt/RAG/tool-schema indirect injection
+	ClassWeb3DeFi         PrimitiveClass = "WEB3_DEFI"         // Smart contract reentrancy, oracle, flash-loan invariants
+	ClassDoSResource      PrimitiveClass = "DOS_RESOURCE"      // Algorithmic complexity or resource exhaustion
+	ClassCustomAnomaly    PrimitiveClass = "CUSTOM_ANOMALY"    // Open-world unclassified security anomaly
 )
 
 // normalizePrimitiveClass maps free-form CPG, triage, or tool classification strings
-// onto the canonical PrimitiveClass enum allowed by task_primitives_class_check.
+// onto canonical PrimitiveClass values while preserving open-world UPPER_SNAKE_CASE
+// identifiers (2..64 chars) so novel/zero-day classes never collapse blindly to INFO_LEAK.
 func normalizePrimitiveClass(raw string) PrimitiveClass {
 	u := strings.ToUpper(strings.TrimSpace(raw))
+	u = strings.ReplaceAll(u, "-", "_")
+	u = strings.ReplaceAll(u, " ", "_")
 	switch PrimitiveClass(u) {
 	case ClassInfoLeak, ClassArbitraryRead, ClassArbitraryWrite, ClassMemoryCorruption,
 		ClassSSRFPivot, ClassAuthBypass, ClassCodeExecution, ClassCredentialReuse,
-		ClassPrivEsc, ClassLateralMovement, ClassXSS:
+		ClassPrivEsc, ClassLateralMovement, ClassXSS, ClassRaceCondition, ClassBusinessLogic,
+		ClassSmugglingDesync, ClassCachePoisoning, ClassCryptoWeakness, ClassAIInjection,
+		ClassWeb3DeFi, ClassDoSResource, ClassCustomAnomaly:
 		return PrimitiveClass(u)
 	}
 	switch {
@@ -53,7 +67,21 @@ func normalizePrimitiveClass(raw string) PrimitiveClass {
 		return ClassPrivEsc
 	case strings.Contains(u, "CREDENTIAL") || strings.Contains(u, "SECRET") || strings.Contains(u, "PASSWORD"):
 		return ClassCredentialReuse
-	case strings.Contains(u, "AUTH") || strings.Contains(u, "IDOR") || strings.Contains(u, "BOLA") || strings.Contains(u, "BFLA") || strings.Contains(u, "JWT") || strings.Contains(u, "CSRF") || strings.Contains(u, "RACE") || strings.Contains(u, "CONCURRENCY"):
+	case strings.Contains(u, "RACE") || strings.Contains(u, "TOCTOU") || strings.Contains(u, "CONCURRENCY"):
+		return ClassRaceCondition
+	case strings.Contains(u, "SMUGGL") || strings.Contains(u, "DESYNC") || strings.Contains(u, "CRLF"):
+		return ClassSmugglingDesync
+	case strings.Contains(u, "CACHE"):
+		return ClassCachePoisoning
+	case strings.Contains(u, "BUSINESS") || strings.Contains(u, "PAYMENT") || strings.Contains(u, "PRICE") || strings.Contains(u, "LOGIC") || strings.Contains(u, "WORKFLOW"):
+		return ClassBusinessLogic
+	case strings.Contains(u, "CRYPTO") || strings.Contains(u, "CIPHER") || strings.Contains(u, "PRNG") || strings.Contains(u, "RSA") || strings.Contains(u, "SIGNATURE"):
+		return ClassCryptoWeakness
+	case strings.Contains(u, "LLM") || strings.Contains(u, "PROMPT") || strings.Contains(u, "RAG") || strings.Contains(u, "AI_INJECT"):
+		return ClassAIInjection
+	case strings.Contains(u, "REENTRAN") || strings.Contains(u, "SOLIDITY") || strings.Contains(u, "WEB3") || strings.Contains(u, "DEFI") || strings.Contains(u, "CONTRACT"):
+		return ClassWeb3DeFi
+	case strings.Contains(u, "AUTH") || strings.Contains(u, "IDOR") || strings.Contains(u, "BOLA") || strings.Contains(u, "BFLA") || strings.Contains(u, "JWT") || strings.Contains(u, "CSRF"):
 		return ClassAuthBypass
 	case strings.Contains(u, "ARB_WRITE") || strings.Contains(u, "ARBITRARY_WRITE") || strings.Contains(u, "FILE_WRITE") || strings.Contains(u, "OVERWRITE"):
 		return ClassArbitraryWrite
@@ -66,6 +94,19 @@ func normalizePrimitiveClass(raw string) PrimitiveClass {
 	case strings.Contains(u, "INFO") || strings.Contains(u, "LEAK") || strings.Contains(u, "DISCLOS"):
 		return ClassInfoLeak
 	default:
+		var clean strings.Builder
+		for _, r := range u {
+			if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' {
+				clean.WriteRune(r)
+			}
+		}
+		cs := strings.Trim(clean.String(), "_")
+		if len(cs) >= 2 {
+			if len(cs) > 64 {
+				cs = cs[:64]
+			}
+			return PrimitiveClass(cs)
+		}
 		return ClassInfoLeak
 	}
 }

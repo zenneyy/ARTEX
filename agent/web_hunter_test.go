@@ -298,8 +298,16 @@ func TestWebBurpTools_LiveRESTAndOfficialMCPEndToEnd(t *testing.T) {
 	t.Setenv("BURP_REST_URL", fmt.Sprintf("http://%s", restLn.Addr().String()))
 	t.Setenv("BURP_MCP_URL", fmt.Sprintf("http://%s/mcp", mcpLn.Addr().String()))
 	t.Setenv("BURP_API_KEY", "test-secret-burp-key")
-	// Inject BURP_STATE_FILE explicitly only isn't needed if we keep default, wait: ScrubEnvironment strips non-allowlisted!
-	// Pass explicit REST & MCP URLs which ARE in safeEnvPrefixes.
+	// Inject deterministic public DNS resolution for example.com in offline/split-DNS test environments
+	// while keeping production strict fail-closed DNS enforcement untouched.
+	origLookup := proxyLookupIPFn
+	proxyLookupIPFn = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		if strings.EqualFold(host, "api.example.com") || strings.EqualFold(host, "example.com") {
+			return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+		}
+		return origLookup(ctx, host)
+	}
+	t.Cleanup(func() { proxyLookupIPFn = origLookup })
 	_ = stateFile
 
 	ts := NewToolSet(nil, "burp-e2e")

@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -213,34 +214,67 @@ func inTimeWindow(now time.Time, start, end string) bool {
 	return cur >= s || cur < e
 }
 
+type programSlotHeldKey struct{}
+
+// WithProgramSlotHeld marks ctx as already holding one ProgramProfile concurrency slot
+// so nested internal follow-up probes (e.g. GET persistence check or WS upgrade inside executeProbe)
+// still enforce scope/dry-run/RPS without self-deadlocking when max_concurrent == 1.
+func WithProgramSlotHeld(ctx context.Context) context.Context {
+	return context.WithValue(ctx, programSlotHeldKey{}, true)
+}
+
 type programSemaphore struct {
-	mu  sync.Mutex
-	ch  chan struct{}
-	max int
+	mu       sync.Mutex
+	inFlight int
+	max      int
+	notify   chan struct{}
 }
 
 var programSemaphores sync.Map // int64 taskID -> *programSemaphore
 
-// acquireProgramSlot limits concurrent native-HTTP requests per task. It waits
-// (respecting ctx) instead of dropping the request. max<=0 = no limit.
+// acquireProgramSlot limits concurrent native-HTTP requests per task using a
+// race-free dynamic semaphore (no channel replacement splitting, re-entrant safe via ctx).
 func acquireProgramSlot(ctx context.Context, taskID int64, max int) (func(), error) {
 	if taskID <= 0 || max <= 0 {
 		return func() {}, nil
 	}
+	if ctx != nil && ctx.Value(programSlotHeldKey{}) == true {
+		return func() {}, nil
+	}
 	v, _ := programSemaphores.LoadOrStore(taskID, &programSemaphore{})
 	sem := v.(*programSemaphore)
-	sem.mu.Lock()
-	if sem.ch == nil || sem.max != max {
-		sem.ch = make(chan struct{}, max)
+	for {
+		sem.mu.Lock()
 		sem.max = max
-	}
-	ch := sem.ch
-	sem.mu.Unlock()
-	select {
-	case ch <- struct{}{}:
-		return func() { <-ch }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+		if sem.inFlight < sem.max {
+			sem.inFlight++
+			sem.mu.Unlock()
+			var released int32
+			return func() {
+				if !atomic.CompareAndSwapInt32(&released, 0, 1) {
+					return
+				}
+				sem.mu.Lock()
+				if sem.inFlight > 0 {
+					sem.inFlight--
+				}
+				if sem.notify != nil {
+					close(sem.notify)
+					sem.notify = nil
+				}
+				sem.mu.Unlock()
+			}, nil
+		}
+		if sem.notify == nil {
+			sem.notify = make(chan struct{})
+		}
+		waitCh := sem.notify
+		sem.mu.Unlock()
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 }
 

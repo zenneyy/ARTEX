@@ -47,18 +47,38 @@ func (m *mcpIngestTool) AcceptsRawInput() bool {
 
 func (m *mcpIngestTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	res, err := m.CoreTool.Call(ctx, in, tc)
+	txt := ""
 	if err == nil {
-		txt := res.Flatten()
-		if txt != "" {
-			ingestMCPResultText(m.taskID, m.mcpName, txt, m.as, m.ps)
+		txt = res.Flatten()
+	}
+	isErrOutcome := err != nil || res.IsError || strings.TrimSpace(txt) == ""
+	if isErrOutcome && m.taskID > 0 {
+		errText := txt
+		if err != nil {
+			errText = err.Error()
 		}
+		fc := agent.ClassifyFailureCatchAll(0, nil, errText, true)
+		tb := agent.GetTaskBlackboard(m.taskID)
+		tb.RecordFailure(fc)
+		tb.RecordAttemptOutcome(agent.AttemptOutcome{
+			Host:        "mcp:" + m.mcpName,
+			ToolName:    m.CoreTool.Name(),
+			Class:       fc.Class,
+			Success:     false,
+			Directive:   fc.Directive,
+			ErrorSample: errText,
+		})
+		return res, err
+	}
+	if err == nil && !res.IsError && txt != "" && isAutoIngestMCP(m.mcpName) {
+		ingestMCPResultText(m.taskID, m.mcpName, txt, m.as, m.ps)
 	}
 	return res, err
 }
 
 func wrapMCPIngestTool(taskID int64, mcpName string, t actool.CoreTool, as *db.AssetStore, ps *db.PrimitiveStore) actool.CoreTool {
-	if t == nil || !isAutoIngestMCP(mcpName) {
-		return t
+	if t == nil {
+		return nil
 	}
 	return &mcpIngestTool{
 		CoreTool: t,

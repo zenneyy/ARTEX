@@ -34,7 +34,7 @@ var (
 		"joomscan": true, "droopescan": true, "tplmap": true, "sstimap": true,
 	}
 	allowedHexStrikeNetAD = map[string]bool{
-		"enum4linux-ng": true, "ldapsearch": true, "smbmap": true, "rpcclient": true,
+		"enum4linux-ng": true, "enum4linux": true, "ldapsearch": true, "smbmap": true, "rpcclient": true,
 		"netexec": true, "nxc": true, "crackmapexec": true,
 		"impacket-getnpusers": true, "impacket-getuserspns": true,
 		"impacket-secretsdump": true, "impacket-smbclient": true,
@@ -52,7 +52,7 @@ var (
 		"analyzeheadless": true, "gdb": true, "gdb-peda": true,
 		"ropgadget": true, "ropper": true, "one_gadget": true,
 		"libc-database": true, "pwninit": true, "xxd": true, "strings": true,
-		"objdump": true, "readelf": true, "nm": true, "volatility3": true,
+		"objdump": true, "readelf": true, "nm": true, "volatility3": true, "volatility": true,
 		"vol": true, "foremost": true, "steghide": true, "zsteg": true,
 		"outguess": true, "exiftool": true, "tshark": true, "crypto_rsa_xor": true,
 	}
@@ -92,6 +92,12 @@ func resolveConfinedHexStrikePath(ctx context.Context, runDir, rawPath string) (
 		baseAbs, err := filepath.Abs(runDir)
 		if err != nil {
 			return "", fmt.Errorf("无法解析 runDir: %w", err)
+		}
+		// Reject POSIX-rooted (/etc/passwd) or Windows root-relative (\Windows\...) paths
+		// cleanly on every OS: filepath.IsAbs("/etc/passwd") is false on Windows and would
+		// otherwise silently join under runDir.
+		if (strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, "\\")) && !filepath.IsAbs(cleaned) {
+			return "", fmt.Errorf("路径 %q 超出 runDir 工作目录边界", rawPath)
 		}
 		candidate := cleaned
 		if !filepath.IsAbs(candidate) {
@@ -302,7 +308,7 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 		"hexstrike_web_surface",
 		"【Web 攻击面与隐藏参数发现（HexStrike CLI 适配）】在任务授权作用域与 OPSEC 代理策略下执行 katana / gau / arjun / feroxbuster，将范围内新发现的端点自动入队至 CRSRuntime。若工具未安装则平稳返回 unavailable 与原生替代方案。",
 		obj(map[string]any{
-			"tool":       str("工具名：katana | gau | arjun | feroxbuster"),
+			"tool":       str("工具名：katana | gau | arjun | feroxbuster | ffuf | httpx | gobuster | dirb | dirsearch | waybackurls | paramspider | x8 | hakrawler | wafw00f | whatweb"),
 			"target":     str("目标 URL 或域名（须通过授权作用域校验）"),
 			"extra_args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：附加安全 CLI 参数"},
 			"asset_id":   intp("可选：关联资产 ID"),
@@ -442,7 +448,7 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 		"hexstrike_active_web",
 		"【主动 Web 扫描适配（HexStrike CLI 适配）】在作用域、非 Dry-Run 门控及代理策略下执行 dalfox / nikto / wpscan，命中 403/429 WAF 时自动记录 FailureIntelligence、轮换出口/UA 并降速重试；缺失二进制时平稳返回 unavailable。",
 		obj(map[string]any{
-			"tool":       str("工具名：dalfox | nikto | wpscan"),
+			"tool":       str("工具名：dalfox | nikto | wpscan | nuclei | sqlmap | commix | jaeles | dotdotpwn | xsser | wfuzz | zap-cli | hashpump | file_upload_probe | joomscan | droopescan | tplmap | sstimap"),
 			"target":     str("目标 URL（须通过授权作用域校验）"),
 			"extra_args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：附加安全 CLI 参数"},
 			"asset_id":   intp("可选：关联资产 ID"),
@@ -548,7 +554,11 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				case "tplmap", "sstimap":
 					a = []string{"-u", scopeURL}
 				case "hashpump":
-					a = []string{}
+					if len(safeExtra) == 0 {
+						a = []string{"--help"}
+					} else {
+						a = []string{}
+					}
 				}
 				return append(a, safeExtra...)
 			}
@@ -635,7 +645,7 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 		"hexstrike_network_ad_audit",
 		"【内网服务与 AD 只读枚举（HexStrike CLI 适配）】在任务作用域允许下执行 enum4linux-ng / ldapsearch / smbmap / rpcclient 对授权主机执行只读目录/共享/策略审计；二进制缺失时自动返回 unavailable 与原生替代方案。",
 		obj(map[string]any{
-			"tool":       str("工具名：enum4linux-ng | ldapsearch | smbmap | rpcclient"),
+			"tool":       str("工具名：enum4linux-ng | enum4linux | ldapsearch | smbmap | rpcclient | netexec | nxc | crackmapexec | impacket-getnpusers | impacket-getuserspns | impacket-secretsdump | impacket-smbclient | bloodhound-python | kerbrute | responder | evil-winrm"),
 			"host":       str("目标主机名或 IP（须在任务授权作用域内）"),
 			"base_dn":    str("可选：LDAP 查询 Base DN（用于 ldapsearch）"),
 			"extra_args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：附加安全 CLI 参数"},
@@ -697,6 +707,8 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 			switch toolName {
 			case "enum4linux-ng":
 				args = []string{"-A", cleanHost, "-oJ", "-"}
+			case "enum4linux":
+				args = []string{"-a", cleanHost}
 			case "ldapsearch":
 				baseDN := strings.TrimSpace(in.BaseDN)
 				if baseDN == "" {
@@ -758,7 +770,7 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 		"hexstrike_cloud_iac_trivy",
 		"【云/容器/IaC 配置与镜像审计（HexStrike CLI 适配）】受控执行 trivy / checkov / prowler 扫描工作区内 IaC 目录或云环境配置，提取高危配置缺陷写入 PrimitiveGraph；本地二进制缺失时平稳返回 unavailable。",
 		obj(map[string]any{
-			"tool":        str("工具名：trivy | checkov | prowler"),
+			"tool":        str("工具名：trivy | checkov | prowler | kubescape | scout | cloudmapper | kube-hunter | kube-bench | docker-bench-security | terrascan | clair | falco | pacu"),
 			"target_path": str("可选：工作区内的本地目录或镜像 tar/Dockerfile 路径（受 PathPolicy 隔离校验）"),
 			"target":      str("可选：目标地址/云服务标识（当扫描远端目标时校验作用域）"),
 			"provider":    str("可选：prowler 云厂商标识（aws | azure | gcp）"),
@@ -926,7 +938,7 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 		"hexstrike_binary_forensics",
 		"【二进制与固件只读取证（HexStrike CLI 适配）】在 PathPolicy 路径隔离下执行 radare2 / r2 / binwalk / checksec / analyzeHeadless 提取缓解机制与反汇编元数据；缺失二进制时平稳返回 unavailable 与原生替代方案。",
 		obj(map[string]any{
-			"tool":        str("工具名：radare2 | r2 | binwalk | checksec | analyzeHeadless"),
+			"tool":        str("工具名：radare2 | r2 | binwalk | checksec | analyzeHeadless | gdb | gdb-peda | ropgadget | ropper | one_gadget | libc-database | pwninit | xxd | strings | objdump | readelf | nm | volatility3 | volatility | vol | foremost | steghide | zsteg | outguess | exiftool | tshark | crypto_rsa_xor"),
 			"binary_path": str("工作区内待分析的二进制/固件文件路径（受 PathPolicy 隔离校验）"),
 			"extra_args":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：附加安全 CLI 参数"},
 		}, "tool", "binary_path"),
@@ -1004,6 +1016,18 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 				args = []string{"-C", safeBin}
 			case "volatility3", "vol":
 				args = []string{"-f", safeBin, "windows.info"}
+			case "volatility":
+				args = []string{"-f", safeBin, "imageinfo"}
+			case "pwninit":
+				args = []string{"--bin", safeBin, "--no-template"}
+			case "libc-database":
+				args = []string{"identify", safeBin}
+			case "steghide":
+				args = []string{"info", safeBin, "-p", ""}
+			case "zsteg":
+				args = []string{"-a", safeBin}
+			case "outguess":
+				args = []string{"-r", safeBin, filepath.Join(filepath.Dir(safeBin), "outguess_extracted.bin")}
 			case "foremost":
 				args = []string{"-t", "all", "-i", safeBin, "-o", filepath.Join(filepath.Dir(safeBin), "foremost_out")}
 			case "exiftool":

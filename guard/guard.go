@@ -12,11 +12,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/honeyguard"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/opsec"
@@ -685,6 +687,56 @@ var (
 	reTargetCmdInjection   = regexp.MustCompile(`(?i)(?:curl\s+[^\n|]{0,160}\|\s*(?:sh|bash|zsh|python)|wget\s+[^\n;]{0,160}(?:&&|\|)\s*(?:sh|bash)|pip3?\s+install\b|npm\s+install\b|bash\s+-c\s+["']|Invoke-Expression|chmod\s+\+x\b)`)
 )
 
+func shouldTrackToolOutcome(tool string) bool {
+	switch tool {
+	case "Bash", "http_request", "job_start", "cli_run_adapted", "validate_finding",
+		"WebFetch", "http_probe", "auth_request", "session_login",
+		"service_fingerprint", "dns_enum", "vhost_probe", "tls_inspect", "scan_with_nuclei",
+		"infra_middleware_audit", "business_invariant_fuzz", "llm_app_audit",
+		"smart_contract_audit", "payment_security_audit",
+		"cloud_audit_surface", "k8s_surface_audit":
+		return true
+	}
+	for _, pfx := range []string{
+		"mcp__", "web_burp_", "hexstrike_", "api_fuzz", "fuzz_",
+		"web_rscan", "web_crawl_", "web_test_", "web_audit_",
+		"cloud_", "k8s_", "mobile_", "cpg_", "forge_", "debugger_", "remediation_",
+	} {
+		if strings.HasPrefix(tool, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractTargetHostFromInput(input json.RawMessage) string {
+	if len(input) == 0 {
+		return ""
+	}
+	var m map[string]any
+	if json.Unmarshal(input, &m) != nil {
+		return ""
+	}
+	for _, key := range []string{"url", "target_url", "target", "target_host", "host"} {
+		raw, ok := m[key].(string)
+		if !ok {
+			continue
+		}
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if strings.Contains(raw, "://") {
+			if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
+				return strings.ToLower(u.Hostname())
+			}
+		} else if !strings.ContainsAny(raw, " \t\r\n/") {
+			return strings.ToLower(strings.TrimSuffix(raw, ":"))
+		}
+	}
+	return ""
+}
+
 // postToolUse performs Observer failure-attribution (G5) and Baldur prompt-boundary
 // tagging when untrusted target outputs embed troubleshooting shell instructions.
 func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
@@ -692,13 +744,7 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 	if innerTool, _, ok := unwrapDeferredToolCall(ev.ToolName, ev.Input); ok {
 		effectiveTool = innerTool
 	}
-	trackFailure := effectiveTool == "Bash" ||
-		effectiveTool == "http_request" ||
-		effectiveTool == "job_start" ||
-		effectiveTool == "cli_run_adapted" ||
-		strings.HasPrefix(effectiveTool, "mcp__") ||
-		strings.HasPrefix(effectiveTool, "web_burp_") ||
-		strings.HasPrefix(effectiveTool, "hexstrike_")
+	trackFailure := shouldTrackToolOutcome(effectiveTool)
 	if trackFailure {
 		class := "ok"
 		switch {
@@ -711,6 +757,7 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 		g.mu.Lock()
 		g.attrib[class]++
 		sample := ""
+		resultSample := ""
 		if class != "ok" {
 			sample = extractAuditCommand(effectiveTool, ev.Input)
 			if sample == "" {
@@ -725,10 +772,25 @@ func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
 			}
 			g.attribSamps[class] = samps
 			onPost = g.onPostTool
+
+			// Classify based on redacted tool output (ev.Result), falling back to ev.Input only if output is empty.
+			rawRes := strings.TrimSpace(string(ev.Result))
+			if rawRes == "" {
+				rawRes = sample
+			}
+			rawRes = config.RedactSecrets(rawRes)
+			if len(rawRes) > 1024 {
+				rawRes = rawRes[:1024]
+			}
+			if host := extractTargetHostFromInput(ev.Input); host != "" {
+				resultSample = "[HOST:" + host + "] " + rawRes
+			} else {
+				resultSample = rawRes
+			}
 		}
 		g.mu.Unlock()
 		if onPost != nil && class != "ok" {
-			onPost(effectiveTool, class, sample)
+			onPost(effectiveTool, class, resultSample)
 		}
 	}
 

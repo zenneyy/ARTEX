@@ -36,6 +36,16 @@ var blockedHexStrikeToolTokens = map[string]bool{
 	"threat-feeds":                       true,
 }
 
+var allowedHexStrikeIntelligenceRoutes = map[string]bool{
+	"/health":                              true,
+	"/api/health":                          true,
+	"/api/intelligence/technology-detection": true,
+	"/api/intelligence/select-tools":       true,
+	"/api/intelligence/optimize-parameters": true,
+	"/api/vuln-intel/cve-monitor":          true,
+	"/api/error-handling/classify-error":   true,
+}
+
 func validateHexStrikeBridgeRoute(rawEndpoint string) (string, error) {
 	ep := strings.TrimSpace(rawEndpoint)
 	if ep == "" {
@@ -55,8 +65,8 @@ func validateHexStrikeBridgeRoute(rawEndpoint string) (string, error) {
 			return "", fmt.Errorf("安全拦截：HEXStrike 桥接拒绝已知模拟桩或失效接口 %q", tok)
 		}
 	}
-	if !strings.HasPrefix(low, "/api/tools/") && low != "/health" && low != "/api/health" {
-		return "", fmt.Errorf("仅允许桥接作用域受控的 /api/tools/* 或 /health 端点 (got %q)", ep)
+	if !strings.HasPrefix(low, "/api/tools/") && !allowedHexStrikeIntelligenceRoutes[low] {
+		return "", fmt.Errorf("仅允许桥接作用域受控的 /api/tools/*、安全智能诊断端点或 /health 端点 (got %q)", ep)
 	}
 	return ep, nil
 }

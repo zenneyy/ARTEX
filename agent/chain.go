@@ -81,13 +81,17 @@ func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string,
 	}
 	nextDim, goal := chainNext(dim)
 	if nextDim == "" {
-		if len(missing) == 0 {
+		if len(missing) > 0 {
+			nextDim = dimDataExport
+			goal = "补齐该漏洞的完整危害证据"
+		} else if sev == "critical" || sev == "high" {
+			// Open-world fallback: never drop chaining for high/critical novel, Cloud, K8s,
+			// Web3, Crypto, AI/LLM, or business-logic findings outside the fixed dimension table.
+			nextDim = dimDataExport
+			goal = "针对已确认的新型/跨领域高危缺陷继续推进影响面验证与权限/资产关联取证（仅在授权边界内只读或自建对象验证），确认最大实际危害后落盘"
+		} else {
 			return 0, ""
 		}
-		// 维度不在续跳表里（如信息泄露/未知类），但证据缺口很明确：
-		// 仍然派一条取数/影响证明意图，避免高危 finding 停在存在性。
-		nextDim = dimDataExport
-		goal = "补齐该漏洞的完整危害证据"
 	}
 	// 证据缺口优先：高/危漏洞只有“存在性”时，续跳第一目标是把危害证明补齐。
 	if len(missing) > 0 {

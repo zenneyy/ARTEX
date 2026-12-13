@@ -11,11 +11,15 @@ import (
 )
 
 var hexstrikeCatalog = map[string][]string{
-	"web_surface":      {"katana", "gau", "arjun", "feroxbuster"},
-	"active_web":       {"dalfox", "nikto", "wpscan"},
-	"network_ad":       {"enum4linux-ng", "ldapsearch", "smbmap", "rpcclient"},
-	"cloud_iac":        {"trivy", "checkov", "prowler"},
-	"binary_forensics": {"radare2", "r2", "binwalk", "checksec", "analyzeHeadless"},
+	"web_surface":       {"katana", "gau", "arjun", "feroxbuster", "ffuf", "httpx", "gobuster", "dirb", "dirsearch", "waybackurls", "paramspider", "x8", "hakrawler", "wafw00f", "whatweb"},
+	"subdomain_osint":   {"subfinder", "amass", "assetfinder", "findomain", "fierce", "dnsenum", "dnsrecon", "theHarvester", "sherlock", "trufflehog", "gitleaks"},
+	"active_web":        {"dalfox", "nikto", "wpscan", "nuclei", "sqlmap", "commix", "jaeles", "dotdotpwn", "xsser", "wfuzz", "zap-cli", "hashpump", "joomscan", "droopescan", "sstimap"},
+	"network_fast_scan": {"nmap", "rustscan", "masscan", "autorecon", "nbtscan", "arp-scan"},
+	"network_ad":        {"enum4linux-ng", "enum4linux", "ldapsearch", "smbmap", "rpcclient", "netexec", "nxc", "bloodhound-python", "kerbrute", "impacket-GetNPUsers", "impacket-GetUserSPNs", "responder", "evil-winrm"},
+	"cred_audit":        {"john", "hashcat", "hydra", "medusa", "patator"},
+	"cloud_iac":         {"trivy", "checkov", "prowler", "kubescape", "scout", "cloudmapper", "kube-hunter", "kube-bench", "docker-bench-security", "terrascan", "clair", "falco", "pacu"},
+	"binary_forensics":  {"radare2", "r2", "binwalk", "checksec", "analyzeHeadless", "gdb", "ROPgadget", "ropper", "one_gadget", "pwninit", "xxd", "strings", "objdump", "readelf", "nm", "vol", "volatility", "foremost", "steghide", "zsteg", "outguess", "exiftool", "tshark"},
+	"c2_msf":            {"msfconsole", "msfvenom"},
 }
 
 func probeLoopbackHexStrike(ctx context.Context, rawURL string) map[string]any {

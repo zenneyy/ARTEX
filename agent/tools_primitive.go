@@ -30,8 +30,7 @@ func (t *ToolSet) recordPrimitive() actool.CoreTool {
 			"properties": map[string]any{
 				"class": map[string]any{
 					"type":        "string",
-					"enum":        []any{"INFO_LEAK", "ARBITRARY_READ", "ARBITRARY_WRITE", "MEMORY_CORRUPTION", "SSRF_PIVOT", "AUTH_BYPASS", "CODE_EXECUTION", "CREDENTIAL_REUSE", "PRIV_ESCALATION", "LATERAL_MOVEMENT", "XSS"},
-					"description": "Category of the operational capability.",
+					"description": "Category of the operational capability (canonical examples: INFO_LEAK, ARBITRARY_READ, ARBITRARY_WRITE, MEMORY_CORRUPTION, SSRF_PIVOT, AUTH_BYPASS, CODE_EXECUTION, CREDENTIAL_REUSE, PRIV_ESCALATION, LATERAL_MOVEMENT, XSS, RACE_CONDITION, BUSINESS_LOGIC, SMUGGLING_DESYNC, CACHE_POISONING, CRYPTO_WEAKNESS, AI_INJECTION, WEB3_DEFI, or any custom UPPER_SNAKE_CASE vulnerability class).",
 				},
 				"name": map[string]any{
 					"type":        "string",
@@ -120,9 +119,8 @@ func (t *ToolSet) resolveChains() actool.CoreTool {
 			"properties": map[string]any{
 				"target_class": map[string]any{
 					"type":        "string",
-					"enum":        []any{"CODE_EXECUTION", "AUTH_BYPASS", "ARBITRARY_WRITE", "ARBITRARY_READ", "PRIV_ESCALATION", "LATERAL_MOVEMENT", "CREDENTIAL_REUSE", "XSS", "SSRF_PIVOT", "MEMORY_CORRUPTION", "INFO_LEAK"},
 					"default":     "CODE_EXECUTION",
-					"description": "Target objective class for the exploit chain.",
+					"description": "Target objective class for the exploit chain (canonical examples: CODE_EXECUTION, AUTH_BYPASS, ARBITRARY_WRITE, ARBITRARY_READ, PRIV_ESCALATION, LATERAL_MOVEMENT, CREDENTIAL_REUSE, XSS, SSRF_PIVOT, MEMORY_CORRUPTION, INFO_LEAK, RACE_CONDITION, BUSINESS_LOGIC, SMUGGLING_DESYNC, CACHE_POISONING, WEB3_DEFI, or any custom UPPER_SNAKE_CASE class).",
 				},
 			},
 		},
@@ -140,7 +138,7 @@ func (t *ToolSet) resolveChains() actool.CoreTool {
 				return jsonResult(map[string]any{"error": "primitive graph engine not initialized"})
 			}
 
-			chains := pg.FindChains(PrimitiveClass(in.TargetClass))
+			chains := pg.FindChains(normalizePrimitiveClass(in.TargetClass))
 			return jsonResult(map[string]any{
 				"chains":       chains,
 				"total_chains": len(chains),

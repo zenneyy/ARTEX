@@ -517,7 +517,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v7_list_facts_paging"
+	const flag = "tool_schema_refresh_v8_hexstrike_burp_openworld"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -528,16 +528,13 @@ func (s *Server) refreshBuiltinToolSchemas() {
 			log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
 		}
 	}
-	// 同时把部分内置 agent 工具刷成代码默认：
-	//   - goal_met：旧库 seed 的描述带“结束本轮规划”的误导，会让 planner 把它当成
-	//     “结束空轮”的手段、刚开跑就误判整个任务完成。
-	//   - insert_assets：新增 related 入参(标记资产是否与当前任务相关、决定是否入覆盖度)，
-	//     SeedTool 首插入only，旧库已 seed 的 schema 否则收不到这个新参数。
-	//   - list_facts：改为分页，新增 limit/before/q 入参；旧库已 seed 的空 schema 否则
-	//     在工具管理页显示「无参数」，模型也拿不到这几个参数说明。
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
+	refreshBuiltin := map[string]bool{
+		"goal_met": true, "insert_assets": true, "list_facts": true,
+		"validate_finding": true, "record_primitive": true,
+		"resolve_exploit_chains": true, "forge_synthesize_pov": true,
+	}
 	for _, sd := range agent.BuiltinToolSeeds() {
-		if !refreshBuiltin[sd.Key] {
+		if !refreshBuiltin[sd.Key] && !strings.HasPrefix(sd.Key, "hexstrike_") && !strings.HasPrefix(sd.Key, "web_burp_") {
 			continue
 		}
 		schema, _ := json.Marshal(sd.Schema)
@@ -546,7 +543,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
-	log.Printf("[tools] 已刷新 orchestration/platform 工具 schema 到代码默认(一次性)")
+	log.Printf("[tools] 已刷新 orchestration/platform/hexstrike/burp/openworld 工具 schema 到代码默认(一次性)")
 }
 
 // unbindGoalMetDefault removes goal_met's default "planner" binding ONCE (guarded by
@@ -919,7 +916,7 @@ func (s *Server) seedFindingAuditTools() {
 
 	auditAgents := []string{
 		"planner", "worker", "mainagent",
-		"worker_recon", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect",
+		"worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect",
 		"auto", "pentest", "reporter",
 	}
 	for _, ak := range auditAgents {

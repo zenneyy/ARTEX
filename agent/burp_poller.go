@@ -180,8 +180,12 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 		}
 	}
 
-	// 3. Incrementally harvest proxy history into CRS endpoint queue & running APIFuzz sessions.
-	if out, err := ts.callBurpMCPWithCircuit(ctx, "burp_get_proxy_history", map[string]any{"limit": 40}, false); err == nil && len(out) > 0 {
+	// 3. Incrementally harvest proxy history into CRS endpoint queue & running APIFuzz sessions
+	// using a monotonic pagination cursor so multi-hour sessions never re-read only the first 40 items.
+	r.burpMu.Lock()
+	curOffset := r.burpHistoryOffset
+	r.burpMu.Unlock()
+	if out, err := ts.callBurpMCPWithCircuit(ctx, "burp_get_proxy_history", map[string]any{"limit": 40, "offset": curOffset}, false); err == nil && len(out) > 0 {
 		var hist struct {
 			Transactions []struct {
 				URL    string `json:"url"`
@@ -194,6 +198,11 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 					continue
 				}
 				_, _, _ = ts.ingestDiscoveredEndpoint(ctx, tx.URL, tx.Method, "burp_auto_poller", nil, false, "")
+			}
+			if len(hist.Transactions) > 0 {
+				r.burpMu.Lock()
+				r.burpHistoryOffset = curOffset + len(hist.Transactions)
+				r.burpMu.Unlock()
 			}
 		}
 	}

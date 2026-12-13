@@ -119,11 +119,12 @@ type CRSRuntime struct {
 	recordedC2Mu       sync.Mutex
 	recordedC2Sessions map[int64]bool
 
-	burpMu          sync.Mutex
-	burpScanIDs     []string
-	burpCollabIDs   []string
-	burpSeenIssues  map[string]bool
-	burpPollerOnce  sync.Once
+	burpMu            sync.Mutex
+	burpScanIDs       []string
+	burpCollabIDs     []string
+	burpSeenIssues    map[string]bool
+	burpHistoryOffset int
+	burpPollerOnce    sync.Once
 }
 
 type fuzzCrashJob struct {

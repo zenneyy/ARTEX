@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,6 +89,8 @@ type ToolSet struct {
 	apiFuzzMgr      *APIFuzzManager    // continuous stateful API fuzzing engine manager
 	crashMu         sync.Mutex
 	crashReg        *CrashBucketRegistry // per-task isolated crash deduplication registry
+	scratchMu       sync.Mutex
+	scratchFindings []map[string]any // taskless solo pentest finding store (t.ts == nil)
 	sandboxMgr      *sandbox.SandboxManager // ephemeral sandbox verification cluster manager
 	remediationEng  *remediation.RemediationEngine // automated dual-use remediation & patching engine
 	worker          string
@@ -1277,9 +1281,16 @@ func compactFinding(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读。这里只含漏洞；普通探索事实用 list_facts，详情用 node_detail(id)。",
+	return readTool("list_findings", "列本任务及直接关联任务的【确认漏洞】(紧凑：id+task_id+intent_id+vulnclass+severity+摘要+状态)。关联任务条目带 source_task_id/inherited=true 且只读；独立 solo 会话（无任务探索图）时返回本地暂存漏洞清单。这里只含漏洞；普通探索事实用 list_facts，详情用 node_detail(id)。",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
+			if t.ts == nil {
+				t.scratchMu.Lock()
+				cp := make([]map[string]any, len(t.scratchFindings))
+				copy(cp, t.scratchFindings)
+				t.scratchMu.Unlock()
+				return jsonResult(cp)
+			}
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
 			if err := t.ts.PopulateFindingTrafficIDs(f); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -2361,14 +2372,39 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			a.Severity = "medium"
 			normalizedNote += "；未给 severity，按 medium 处理"
 		}
-		if t.ts == nil {
-			return actool.Errorf("report_finding 需要任务上下文；平台对话请通过 add_task_hint 向对应任务交接漏洞，并在提示中携带已有的 traffic_refs，由任务 Agent 登记。已登记漏洞可用 bind_finding_traffic 补绑。"), nil
-		}
 		if msg := validateFindingEvidence(a.Severity, a.Evidence); msg != "" {
 			return actool.Errorf(msg), nil
 		}
 		if msg := validateMechanicalEvidence(a.Severity, a.Evidence); msg != "" {
 			return actool.Errorf(msg), nil
+		}
+		if t.ts == nil {
+			// Taskless interactive solo pentest fallback: store verified findings in local scratch store
+			// (+ solo_findings.jsonl when runDir is set) instead of failing on nil exploration store.
+			t.scratchMu.Lock()
+			soloID := fmt.Sprintf("solo-%d", len(t.scratchFindings)+1)
+			rec := map[string]any{
+				"id":        soloID,
+				"vulnclass": a.VulnClass,
+				"name":      a.Name,
+				"severity":  a.Severity,
+				"summary":   a.Summary,
+				"evidence":  a.Evidence,
+				"status":    "recorded_solo_scratch",
+				"ts":        time.Now().UTC().Format(time.RFC3339),
+			}
+			t.scratchFindings = append(t.scratchFindings, rec)
+			t.scratchMu.Unlock()
+			if strings.TrimSpace(t.runDir) != "" {
+				if line, merr := json.Marshal(rec); merr == nil {
+					if f, ferr := os.OpenFile(filepath.Join(t.runDir, "solo_findings.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); ferr == nil {
+						_, _ = f.Write(append(line, '\n'))
+						_ = f.Close()
+					}
+				}
+			}
+			respJSON, _ := json.Marshal(rec)
+			return actool.Text("finding recorded (solo_scratch): " + soloID + "\n" + string(respJSON)), nil
 		}
 		verifyNote := ""
 		ledger, verifyMode := ToolOutputsFromContext(ctx)

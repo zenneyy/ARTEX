@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """
 k8s_audit.py - Read-Only Kubernetes Control-Plane, etcd & Container Escape Posture Auditor
 ===========================================================================================
@@ -170,35 +170,6 @@ def audit_local_container_escape_posture() -> dict:
         "has_cap_net_admin": has_cap_net_admin,
         "docker_sock_mounted": docker_sock,
         "container_runtime_sock_mounted": crio_sock,
-        "host_pid_shared": host_pid,
-        "service_account_token_present": bool(sa_tok),
-    }
-    """Read-only inspection of current Linux/container isolation capabilities (CAP_SYS_ADMIN, docker.sock, SA token)."""
-    cap_eff = ""
-    has_cap_sys_admin = False
-    if os.path.isfile("/proc/self/status"):
-        try:
-            txt = open("/proc/self/status", "r", encoding="utf-8", errors="replace").read()
-            m = re.search(r"^CapEff:\s*([0-9a-fA-F]+)", txt, re.M)
-            if m:
-                cap_eff = m.group(1)
-                # Bit 21 (0x200000) is CAP_SYS_ADMIN
-                has_cap_sys_admin = bool(int(cap_eff, 16) & (1 << 21))
-        except Exception:
-            pass
-    sa_tok = ""
-    sa_path = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-    if os.path.isfile(sa_path):
-        try:
-            sa_tok = open(sa_path, "r", encoding="utf-8", errors="replace").read().strip()
-        except Exception:
-            pass
-    docker_sock = os.path.exists("/var/run/docker.sock")
-    host_pid = os.path.exists("/proc/1/root") and os.path.samefile("/proc/1/root", "/") if hasattr(os.path, "samefile") else False
-    return {
-        "cap_eff": cap_eff,
-        "has_cap_sys_admin": has_cap_sys_admin,
-        "docker_sock_mounted": docker_sock,
         "host_pid_shared": host_pid,
         "service_account_token_present": bool(sa_tok),
     }

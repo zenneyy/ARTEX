@@ -3,16 +3,38 @@ package native
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/Autumn-27/artex/c2/protocol"
 	"github.com/Autumn-27/artex/db"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
+
+// TestMain acquires the shared PostgreSQL advisory lock (7337741002) used by server/db
+// suites so concurrent `go test ./...` runs never hit SQLSTATE 40P01 DDL deadlocks.
+func TestMain(m *testing.M) {
+	dsn := db.ResolvePGDSN()
+	if dsn == "" {
+		os.Exit(m.Run())
+	}
+	conn, err := sql.Open("pgx", dsn)
+	if err != nil || conn.Ping() != nil {
+		os.Exit(m.Run())
+	}
+	defer conn.Close()
+	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
+		os.Exit(m.Run())
+	}
+	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
+	os.Exit(m.Run())
+}
 
 func c2TestDB(t *testing.T) *db.DB {
 	t.Helper()

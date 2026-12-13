@@ -535,17 +535,30 @@ func isTransientMCPErr(err error) bool {
 	return strings.Contains(msg, "eof") ||
 		strings.Contains(msg, "connection reset") ||
 		strings.Contains(msg, "broken pipe") ||
-		strings.Contains(msg, "timeout")
+		strings.Contains(msg, "timeout") ||
+		strings.Contains(msg, "http 429") ||
+		strings.Contains(msg, "http 502") ||
+		strings.Contains(msg, "http 503") ||
+		strings.Contains(msg, "http 504")
+}
+
+func isExpiredSessionMCPErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "http 401") || strings.Contains(msg, "http 404") || strings.Contains(msg, "session")
 }
 
 func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
+	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
+			backoff := time.Duration(250*(1<<(attempt-1))) * time.Millisecond
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(250 * time.Millisecond):
+			case <-time.After(backoff):
 			}
 		}
 		c.mu.Lock()
@@ -555,8 +568,24 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 		resp, err := c.roundTrip(ctx, rpcRequest{JSONRPC: "2.0", ID: id, Method: method, Params: params}, true)
 		if err != nil {
 			lastErr = err
-			if attempt == 0 && !c.legacySSE && isTransientMCPErr(err) {
-				continue
+			if !c.legacySSE && attempt < 2 {
+				if isExpiredSessionMCPErr(err) && method != "initialize" {
+					c.mu.Lock()
+					hadSess := c.sessionID != ""
+					c.sessionID = ""
+					c.mu.Unlock()
+					if hadSess {
+						_, _ = c.roundTrip(ctx, rpcRequest{JSONRPC: "2.0", ID: id + 100000, Method: "initialize", Params: map[string]any{
+							"protocolVersion": "2024-11-05",
+							"capabilities":    map[string]any{},
+							"clientInfo":      map[string]any{"name": "artex", "version": "1.0"},
+						}}, true)
+						continue
+					}
+				}
+				if isTransientMCPErr(err) {
+					continue
+				}
 			}
 			return nil, err
 		}

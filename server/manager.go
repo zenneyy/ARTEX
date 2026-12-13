@@ -1529,6 +1529,9 @@ func (m *Manager) Close() error {
 	if m.traffic != nil {
 		m.traffic.Close()
 	}
+	if m.enrich != nil {
+		m.enrich.Close()
+	}
 	return m.pg.Close()
 }
 
@@ -1595,20 +1598,29 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 	})
 	t.Guard.SetOnPostTool(func(toolName, class, sample string) {
 		tb := agent.GetTaskBlackboard(pt.ID)
-		fc := agent.ClassifyFailure(0, nil, sample)
-		if fc.Class == agent.FailNone {
-			if class == "blocked" {
+		host := ""
+		bodySample := sample
+		if strings.HasPrefix(bodySample, "[HOST:") {
+			if end := strings.Index(bodySample, "] "); end > 6 {
+				host = strings.TrimSpace(bodySample[6:end])
+				bodySample = bodySample[end+2:]
+			}
+		}
+		fc := agent.ClassifyFailureCatchAll(0, nil, bodySample, true)
+		if fc.Class == agent.FailNone || fc.Class == agent.FailUnclassifiedBarrier {
+			if class == "blocked" && fc.Class == agent.FailNone {
 				fc.Class = agent.FailWAFBlock
-			} else {
-				fc.Class = agent.FailToolUnavailable
 			}
 		}
 		tb.RecordFailure(fc)
 		tb.RecordAttemptOutcome(agent.AttemptOutcome{
+			Host:        host,
+			WAFVendor:   fc.WAFVendor,
 			ToolName:    toolName,
 			Class:       fc.Class,
 			Success:     false,
-			ErrorSample: sample,
+			Directive:   fc.Directive,
+			ErrorSample: bodySample,
 		})
 	})
 	t.autopilot.Store(pt.Autopilot)

@@ -321,8 +321,16 @@ func Open(dir, addr string) (*Traffic, error) {
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		_, tunnel := t.pass.Load(hostOnly(req.Host))
-		return !tunnel
+		h := hostOnly(req.Host)
+		v, ok := t.pass.Load(h)
+		if !ok {
+			return true
+		}
+		if exp, isTime := v.(time.Time); isTime && time.Now().After(exp) {
+			t.pass.Delete(h)
+			return true
+		}
+		return false
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
@@ -786,6 +794,20 @@ func classifyProxyResponseHealth(resp *mproxy.Response) (bad bool, triggerRotate
 		}
 		return false, false, ""
 	}
+	if st == http.StatusOK || st == http.StatusFound {
+		lowBody := strings.ToLower(string(resp.Body[:min(len(resp.Body), 2048)]))
+		for _, sig := range []struct{ pat, vendor string }{
+			{"datadome", "datadome"},
+			{"perimeterx", "perimeterx"},
+			{"kasada", "kasada"},
+			{"__cf_chl", "cloudflare"},
+			{"please enable javascript", "js_interstitial"},
+		} {
+			if strings.Contains(lowBody, sig.pat) {
+				return true, true, sig.vendor
+			}
+		}
+	}
 	if st != http.StatusForbidden && st != http.StatusNotAcceptable {
 		return false, false, ""
 	}
@@ -900,8 +922,12 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if host == "" {
 		return
 	}
-	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {
-		log.Printf("[traffic] 与 %s 的 MITM 出错，改为透传（该 host 后续直连目标、不再记录，但请求照常）：%v", host, err)
+	const passthroughTTL = 10 * time.Minute
+	exp := time.Now().Add(passthroughTTL)
+	if prev, loaded := t.pass.Swap(host, exp); !loaded {
+		log.Printf("[traffic] 与 %s 的 MITM 出错，临时透传 %s（到期后自动恢复 MITM 记录）：%v", host, passthroughTTL, err)
+	} else if prevExp, ok := prev.(time.Time); ok && time.Now().After(prevExp) {
+		log.Printf("[traffic] 与 %s 的 MITM 再次出错，续期透传 %s：%v", host, passthroughTTL, err)
 	}
 }
 

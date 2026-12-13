@@ -31,6 +31,29 @@ type ToolSeed struct {
 // Grep/Bash）：它们每个 agent 都固定拥有、没有「绑定到谁」的取舍，且说明大多在 Prompt()
 // 里（本表只覆盖 Description()，会造成半覆盖误导）。不 seed → 无 DB 行 → ToolResolve
 // 原样放行、不覆盖，行为与从前一致。只有 artex 自己的领域工具入表可管。
+// PentestTools returns the interactive solo security testing tool suite mounted by
+// ChatAgent when running as "pentest" (and seeded in builtinToolsByAgent).
+func (t *ToolSet) PentestTools() []actool.CoreTool {
+	return []actool.CoreTool{
+		t.listAssets(), t.insertAssets(), t.addFinding(), t.auditFinding(), t.triageFinding(), t.listFindings(), t.listCompanies(),
+		t.httpRequest(), t.sessionLogin(), t.httpProbe(), t.validateFinding(), t.oastToken(), t.oastPoll(),
+		t.webBurpStatus(), t.webBurpSendRepeater(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpGetSitemap(),
+		t.webCrawlSPA(), t.webRscan(),
+		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeSubdomainOSINT(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
+		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(),
+		t.searchVulns(), t.getVuln(), t.searchRecentCritical(),
+		t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
+	}
+}
+
+// RetesterTools returns the verification tool suite mounted by ChatAgent when running as "retester".
+func (t *ToolSet) RetesterTools() []actool.CoreTool {
+	return []actool.CoreTool{
+		t.httpRequest(), t.sessionLogin(), t.validateFinding(),
+		t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.oastToken(), t.oastPoll(),
+	}
+}
+
 func builtinToolsByAgent() map[string][]actool.CoreTool {
 	ts := NewToolSet(nil, "")
 	return map[string][]actool.CoreTool{
@@ -48,10 +71,10 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		// auto 默认绑漏洞上报 + 资产管理工具，其他域工具可在 UI 按需勾选。
 		// 新库由此 seed 写入；老库由 seedAutoDefaultBindings 迁移。
 		"auto": {ts.addFinding(), ts.auditFinding(), ts.triageFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
-		// pentest（独立渗透 agent）默认绑：查资产 / 插资产 / 报漏洞 / 审漏洞 / 查漏洞 / 查企业。
-		// 新库由此 seed 写入；老库由 seedPentestDefaultBindings 迁移。
-		"pentest": {ts.listAssets(), ts.insertAssets(), ts.addFinding(), ts.auditFinding(), ts.triageFinding(), ts.listFindings(), ts.listCompanies()},
-		"hostfix": ts.HostEnvTools(),
+		// pentest（独立渗透 agent）：完整交互式单兵探测/验证/取证工具套件。
+		"pentest":  ts.PentestTools(),
+		"retester": ts.RetesterTools(),
+		"hostfix":  ts.HostEnvTools(),
 	}
 }
 
@@ -94,7 +117,7 @@ func BuiltinToolSeeds() []ToolSeed {
 	order := []string{
 		"mainagent", "goals", "planner", "worker",
 		"worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect",
-		"auto", "pentest", "hostfix",
+		"auto", "pentest", "retester", "hostfix",
 	}
 
 	type acc struct {

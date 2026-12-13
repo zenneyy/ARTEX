@@ -124,6 +124,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"burp", "spa", "playwright", "crawler", "collaborator", "auth_matrix", "idor", "bola", "bfla",
 				"rscan", "web_rscan", "xss", "dom-xss", "dom_xss", "canary", "wayback", "otx", "urlscan",
 				"ssrf", "imds", "cloud metadata", "state graph", "bounty", "roe", "api_contract",
+				"侦察", "子域", "资产", "端口", "扫描", "爬取", "指纹", "目录", "接口枚举", "越权",
 			},
 			AllowedToolNames: []string{
 				"list_findings", "report_finding", "audit_finding", "triage_finding", "validate_finding", "record_fact", "record_primitive", "insert_assets", "list_assets",
@@ -134,7 +135,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"web_burp_send_repeater", "web_burp_send_intruder", "web_burp_intruder_run",
 				"web_burp_organizer", "web_burp_proxy_intercept", "web_burp_compare", "web_burp_analyze_tokens",
 				"web_burp_list_bchecks", "web_burp_verify_issue", "web_burp_extract_principals",
-				"web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_audit_jwt", "web_audit_protocol", "web_burp_coverage_sync", "web_burp_get_sitemap", "web_burp_task_control", "web_burp_project_options", "web_test_auth_matrix", "web_test_race_condition",
+				"web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_audit_jwt", "web_audit_protocol", "web_burp_coverage_sync", "web_burp_get_sitemap", "web_burp_manage_bcheck", "web_burp_mcp_raw", "web_burp_task_control", "web_burp_project_options", "business_invariant_fuzz", "web_test_auth_matrix", "web_test_race_condition",
 				"web_audit_endpoint_access", "web_crawl_state_graph", "api_recon_harvest_static", "api_recon_spider_mpa", "api_recon_route_perm_tree", "web_pivot_cloud_ssrf",
 				"bounty_set_scope_policy", "bounty_validate_target", "bounty_get_audit_log",
 				"report_generate_bounty_submission", "http_request", "session_login", "http_probe", "cli_ingest_scan_output", "save_script", "run_script", "diff_responses", "api_contract", "api_ingest_surface",
@@ -159,6 +160,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"taint", "cpg", "ast", "cfg", "source code", "sink", "audit", "static", "review",
 				"dataflow", "reachability", "sanitize", "code audit", "source-to-sink",
 				"tree-sitter", "semantic slice", "interprocedural", "hypothesis", "vfs", "patch_diff", "remediation",
+				"源码审计", "代码审计", "污点", "静态分析", "补丁", "反编译",
 			},
 			AllowedToolNames: []string{
 				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive", "resolve_exploit_chains",
@@ -176,7 +178,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "view_image",
 				"repo_map", "taint_spec", "sast_scan", "code_trace", "patch_variants",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
-				"hexstrike_status", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics",
+				"hexstrike_status", "hexstrike_subdomain_osint", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics",
 			},
 		},
 		RoleFuzzer: {
@@ -189,7 +191,8 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"fuzz", "harness", "libfuzzer", "afl", "asan", "sanitizer", "corpus", "seed",
 				"plateau", "stagnation", "coverage", "mutate", "dictionary", "token",
 				"msan", "ubsan", "jazzer", "jvm", "sancov", "bitmap", "grammar", "distill", "protocol daemon",
-				"api_fuzz", "api fuzz", "api_harness", "openapi fuzz", "bola", "mass assignment",
+				"api_fuzz", "api fuzz", "api_harness", "openapi fuzz", "mass assignment",
+				"模糊测试", "语料", "变异", "覆盖率", "协议模糊",
 			},
 			AllowedToolNames: []string{
 				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive",
@@ -230,6 +233,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"debugger", "gdb", "lldb", "crash", "register", "rip", "pc", "segv", "sigsegv",
 				"triage", "core dump", "stack trace", "disasm", "uaf", "double-free", "overflow",
 				"normalize_trace", "dedup", "root cause", "dissect", "backward slice",
+				"崩溃", "调试", "寄存器", "堆栈", "内存损坏", "根因分析",
 			},
 			AllowedToolNames: []string{
 				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive",
@@ -260,6 +264,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"race", "concurrency", "single-packet", "limit_overrun", "toctou", "blackboard", "ooda", "promote_chain",
 				"sarif", "cvss", "audit_package", "oasis", "concolic", "angr", "heap layout", "feng shui",
 				"deterministic_pov", "confirm xss", "aixcc",
+				"利用链", "提权", "横向移动", "竞态", "并发", "接管", "打穿",
 			},
 			AllowedToolNames: []string{
 				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive", "resolve_exploit_chains",
@@ -346,9 +351,14 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 			}
 		}
 
-		// 2. Keyword heuristic classification
-		summary, _ := payload["summary"].(string)
-		summaryLower := strings.ToLower(summary)
+		// 2. Bilingual multi-field keyword heuristic classification
+		var textParts []string
+		for _, field := range []string{"summary", "hypothesis", "success_criteria", "dimension", "goal"} {
+			if s, ok := payload[field].(string); ok && strings.TrimSpace(s) != "" {
+				textParts = append(textParts, s)
+			}
+		}
+		summaryLower := strings.ToLower(strings.Join(textParts, " "))
 
 		// Check against specialist keyword lists in prioritized order
 		specialists := AllSpecialists()

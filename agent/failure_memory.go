@@ -315,11 +315,14 @@ func (tb *TaskBlackboard) RecordAttemptOutcome(o AttemptOutcome) {
 	ep := strings.TrimSpace(o.EndpointPattern)
 	tool := strings.TrimSpace(o.ToolName)
 	if !o.Success && o.Class == FailNone {
-		return
+		o.Class = FailUnclassifiedBarrier
 	}
 	cls := o.Class
 	if o.Success && cls == FailNone {
-		cls = "breakthrough"
+		cls = tb.LatestFailureClassForHost(host)
+		if cls == FailNone {
+			cls = "breakthrough"
+		}
 	}
 
 	nowUnix := time.Now().Unix()
@@ -441,19 +444,75 @@ func (tb *TaskBlackboard) RecordAttemptOutcome(o AttemptOutcome) {
 		_ = fs.UpsertRecord(ctx, *persistRec)
 		cancel()
 	}
+	if o.Success && host != "" && tb.taskID > 0 {
+		if rt := PeekTaskCRSRuntime(tb.taskID); rt != nil {
+			rt.EmitEvent("crs_breakthrough", host, fmt.Sprintf("breakthrough via %s (%s) cleared %s", tool, o.Technique, cls))
+		}
+	}
 	if !o.Success && (host != "" || waf != "") {
 		tb.WarmTransferForHost(context.Background(), host, waf)
 	}
 }
 
-// RecordBreakthrough promotes a confirmed bypass strategy into swarm-wide blackboard memory.
+// LatestFailureClassForHost returns the most recently observed non-empty failure class on host
+// so breakthrough attribution credits the actual cleared barrier instead of hardcoding WAF.
+func (tb *TaskBlackboard) LatestFailureClassForHost(host string) FailureClass {
+	if tb == nil {
+		return FailNone
+	}
+	wantHost := strings.ToLower(strings.TrimSpace(host))
+	tb.mu.RLock()
+	defer tb.mu.RUnlock()
+	var best FailureClass
+	var bestTS int64
+	for _, e := range tb.failureIntel {
+		if wantHost != "" && e.Host != wantHost {
+			continue
+		}
+		if e.FailureClass == FailNone || e.FailureClass == "breakthrough" {
+			continue
+		}
+		if e.UpdatedAt >= bestTS {
+			bestTS = e.UpdatedAt
+			best = e.FailureClass
+		}
+	}
+	return best
+}
+
+// ActiveBypassPolicyForHost returns the highest-confidence verified WinningBypass for host
+// so sibling workers and tools can immediately reuse working transport/encoding/header settings.
+func (tb *TaskBlackboard) ActiveBypassPolicyForHost(host string) *WinningBypass {
+	if tb == nil {
+		return nil
+	}
+	sum := tb.QueryHostIntelligence(host, "")
+	if len(sum.WinningBypasses) == 0 {
+		return nil
+	}
+	best := sum.WinningBypasses[0]
+	for _, wb := range sum.WinningBypasses[1:] {
+		if wb.Confidence > best.Confidence || (wb.Confidence == best.Confidence && wb.Hits > best.Hits) {
+			best = wb
+		}
+	}
+	cp := best
+	return &cp
+}
+
+// RecordBreakthrough promotes a confirmed working adaptation into task-wide blackboard memory,
+// crediting the actual latest barrier class on host.
 func (tb *TaskBlackboard) RecordBreakthrough(host, wafVendor, endpoint, tool, technique, encoding, contentType, headerTrick, proxyNode, identityProfile string) {
+	cleared := tb.LatestFailureClassForHost(host)
+	if cleared == FailNone {
+		cleared = FailWAFBlock
+	}
 	tb.RecordAttemptOutcome(AttemptOutcome{
 		Host:            host,
 		WAFVendor:       wafVendor,
 		EndpointPattern: endpoint,
 		ToolName:        tool,
-		Class:           FailWAFBlock,
+		Class:           cleared,
 		Success:         true,
 		Technique:       technique,
 		Encoding:        encoding,
@@ -615,6 +674,16 @@ func RecommendAdaptiveCLIParams(host, endpoint string, tb *TaskBlackboard) CLIAd
 		plan.RateLimit = 2
 		plan.Threads = 1
 		plan.TimeoutSec = 15
+	}
+	// Apply learned winning strategy from ActiveBypassPolicy when available.
+	if len(intel.WinningBypasses) > 0 {
+		best := intel.WinningBypasses[0]
+		if best.Encoding != "" && plan.ExtraTamper == "" {
+			plan.ExtraTamper = best.Encoding
+		}
+		if best.Hits >= 2 && intel.ConsecutiveBlocks == 0 && plan.RateLimit < 10 {
+			plan.RateLimit = 10
+		}
 	}
 	return plan
 }

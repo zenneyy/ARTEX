@@ -269,7 +269,36 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			trafficRotateLast.Store(host, nowSec)
 			reason := fmt.Sprintf("proxy_http_%d_%s", status, wafVendor)
-			rotateEgressFn("0", host, reason)
+			var activeIDs []string
+			for _, tk := range m.List() {
+				if tk == nil {
+					continue
+				}
+				if tk.lifecycleSnapshot().Status == "running" {
+					activeIDs = append(activeIDs, tk.ID)
+				}
+			}
+			if len(activeIDs) == 0 {
+				rotateEgressFn("0", host, reason)
+				return
+			}
+			cls := agent.FailWAFBlock
+			if status == http.StatusTooManyRequests || wafVendor == "rate_limited" {
+				cls = agent.FailRateLimited
+			}
+			for _, idStr := range activeIDs {
+				rotateEgressFn(idStr, host, reason)
+				if tid, err := strconv.ParseInt(idStr, 10, 64); err == nil && tid > 0 {
+					agent.GetTaskBlackboard(tid).RecordAttemptOutcome(agent.AttemptOutcome{
+						Host:        host,
+						WAFVendor:   wafVendor,
+						ToolName:    "traffic_proxy",
+						Class:       cls,
+						Success:     false,
+						ErrorSample: reason,
+					})
+				}
+			}
 		})
 	}
 	reCSRFRenewMeta := regexp.MustCompile(`(?is)<meta[^>]+name=["'](?:csrf-token|_csrf|xsrf-token)["'][^>]+content=["']([^"']+)["']`)

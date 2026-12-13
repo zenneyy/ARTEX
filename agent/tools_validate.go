@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -53,19 +54,59 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 				"type":        "boolean",
 				"description": "可选：跳过 TLS 证书校验（自签名目标用）",
 			},
+			"baseline_url": map[string]any{
+				"type":        "string",
+				"description": "可选（通用差分/不变量验证）：对照组基线 URL（省略则复用 url 去除 payload 或默认基线）",
+			},
+			"baseline_headers": map[string]any{
+				"type":        "object",
+				"description": "可选（通用差分/不变量验证）：对照组请求头（如低权/匿名凭据）",
+			},
+			"baseline_body": map[string]any{
+				"type":        "string",
+				"description": "可选（通用差分/不变量验证）：对照组请求体",
+			},
+			"expect_status": map[string]any{
+				"type":        "integer",
+				"description": "可选（通用差分/不变量验证）：探针期望 HTTP 状态码（如 200）",
+			},
+			"expect_contains": map[string]any{
+				"type":        "string",
+				"description": "可选（通用差分/不变量验证）：探针响应必须包含的特征子串（基线中不应出现）",
+			},
+			"expect_absent": map[string]any{
+				"type":        "string",
+				"description": "可选（通用差分/不变量验证）：探针响应必须不包含的拒绝子串",
+			},
+			"expect_header": map[string]any{
+				"type":        "string",
+				"description": "可选（通用差分/不变量验证）：探针响应必须包含的响应头 'Key: ValueSubstring'",
+			},
+			"min_delta_ms": map[string]any{
+				"type":        "integer",
+				"description": "可选（通用差分/不变量验证）：探针相对基线的最小耗时增量（毫秒，如延时/盲注/资源不变量）",
+			},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				VulnClass   string            `json:"vulnclass"`
-				URL         string            `json:"url"`
-				Param       string            `json:"param"`
-				ParamIn     string            `json:"param_in"`
-				Method      string            `json:"method"`
-				Headers     map[string]string `json:"headers"`
-				Body        string            `json:"body"`
-				Payload     string            `json:"payload"`
-				WaitSeconds int               `json:"wait_seconds"`
-				Insecure    bool              `json:"insecure"`
+				VulnClass       string            `json:"vulnclass"`
+				URL             string            `json:"url"`
+				Param           string            `json:"param"`
+				ParamIn         string            `json:"param_in"`
+				Method          string            `json:"method"`
+				Headers         map[string]string `json:"headers"`
+				Body            string            `json:"body"`
+				Payload         string            `json:"payload"`
+				WaitSeconds     int               `json:"wait_seconds"`
+				Insecure        bool              `json:"insecure"`
+				BaselineURL     string            `json:"baseline_url"`
+				BaselineHeaders map[string]string `json:"baseline_headers"`
+				BaselineBody    string            `json:"baseline_body"`
+				ExpectStatus    int               `json:"expect_status"`
+				ExpectContains  string            `json:"expect_contains"`
+				ExpectAbsent    string            `json:"expect_absent"`
+				ExpectHeader    string            `json:"expect_header"`
+				MinDeltaMs      int               `json:"min_delta_ms"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(fmt.Sprintf("参数解析失败: %v", err)), nil
@@ -104,7 +145,11 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			case vc == "SSRF":
 				runner = "ssrf"
 			default:
-				return actool.Errorf(fmt.Sprintf("类别 %q（归一自 %q）暂无自动 validator；请用独立复现意图补证据", vc, a.VulnClass)), nil
+				if a.ExpectStatus > 0 || a.ExpectContains != "" || a.ExpectAbsent != "" || a.ExpectHeader != "" || a.MinDeltaMs > 0 || a.BaselineURL != "" || strings.Contains(lowRaw, "invariant") || strings.Contains(lowRaw, "logic") || strings.Contains(lowRaw, "cache") || strings.Contains(lowRaw, "race") || strings.Contains(lowRaw, "custom") {
+					runner = "generic_invariant"
+				} else {
+					return actool.Errorf(fmt.Sprintf("类别 %q（归一自 %q）暂无内置专有 validator；可补充 expect_status / expect_contains / expect_header / min_delta_ms 或 baseline_url 启用通用差分不变量验证（generic_invariant）", vc, a.VulnClass)), nil
+				}
 			}
 			paramIn := strings.ToLower(strings.TrimSpace(a.ParamIn))
 			if paramIn == "" {
@@ -115,8 +160,8 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			default:
 				return actool.Errorf(fmt.Sprintf("不支持的 param_in %q；支持 query|form|json|xml|multipart|header|cookie|path", a.ParamIn)), nil
 			}
-			if runner != "auth" && runner != "cors" && runner != "xxe" && runner != "crlf" && runner != "deserialization" && strings.TrimSpace(a.Param) == "" {
-				return actool.Errorf("param 必填（auth/cors/xxe/crlf/deserialization 类别可省略）"), nil
+			if runner != "auth" && runner != "cors" && runner != "xxe" && runner != "crlf" && runner != "deserialization" && runner != "generic_invariant" && strings.TrimSpace(a.Param) == "" {
+				return actool.Errorf("param 必填（auth/cors/xxe/crlf/deserialization/generic_invariant 类别可省略）"), nil
 			}
 			spec := validators.TargetSpec{
 				Method:   strings.ToUpper(strings.TrimSpace(a.Method)),
@@ -212,6 +257,8 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 				res = validators.RunHTTPDesyncCRLF(ctx, client, a.URL, a.Param, token, spec)
 			case "cors":
 				res = validators.RunCORS(ctx, client, a.URL, a.Param, token, spec)
+			case "generic_invariant":
+				res = runGenericInvariantDiff(ctx, client, a.URL, a.Method, a.Headers, a.Body, a.BaselineURL, a.BaselineHeaders, a.BaselineBody, a.ExpectStatus, a.ExpectContains, a.ExpectAbsent, a.ExpectHeader, a.MinDeltaMs, token)
 			}
 
 			var regPrimID string
@@ -257,16 +304,20 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			}
 			if res != nil && res.Verdict == validators.VerdictPass {
 				res.Marker = MintValidationMarkerWithNonce(t.taskID, "validate", res.Token)
-				pClass := ClassCodeExecution
+				pClass := normalizePrimitiveClass(a.VulnClass)
 				switch runner {
 				case "ssrf":
 					pClass = ClassSSRFPivot
-				case "auth", "cors", "crlf":
+				case "xss":
+					pClass = ClassXSS
+				case "auth", "cors":
 					pClass = ClassAuthBypass
-				case "traversal", "redirect", "xxe":
+				case "crlf":
+					pClass = ClassSmugglingDesync
+				case "traversal", "redirect", "xxe", "sqli":
 					pClass = ClassArbitraryRead
-				case "sqli":
-					pClass = ClassInfoLeak
+				case "rce", "ssti", "deserialization":
+					pClass = ClassCodeExecution
 				}
 				yields := []Capability{
 					{Type: "VALIDATED_VULN", Key: strings.ToUpper(runner), Value: res.Marker},
@@ -505,4 +556,153 @@ func (t *ToolSet) runSSRFValidate(ctx context.Context, client *http.Client, targ
 	}
 	oob.Spec = spec
 	return validators.RunSSRF(ctx, client, targetURL, param, token, oob)
+}
+
+// runGenericInvariantDiff executes a domain-general baseline-vs-probe differential assertion
+// so any novel, business-logic, race, cache, or custom vulnerability class can obtain
+// deterministic mechanical verification and HMAC evidence markers.
+func runGenericInvariantDiff(
+	ctx context.Context,
+	client *http.Client,
+	probeURL, method string,
+	probeHeaders map[string]string,
+	probeBody string,
+	baselineURL string,
+	baselineHeaders map[string]string,
+	baselineBody string,
+	expectStatus int,
+	expectContains, expectAbsent, expectHeader string,
+	minDeltaMs int,
+	token string,
+) *validators.Result {
+	res := &validators.Result{
+		Class:   "generic_invariant",
+		Token:   token,
+		Verdict: validators.VerdictFail,
+	}
+	if client == nil {
+		res.Note = "HTTP client unavailable"
+		return res
+	}
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		if probeBody != "" {
+			m = http.MethodPost
+		} else {
+			m = http.MethodGet
+		}
+	}
+	doReq := func(rawURL, bodyStr string, hdrs map[string]string) (int, http.Header, string, int64, error) {
+		var rdr io.Reader
+		if bodyStr != "" && m != http.MethodGet && m != http.MethodHead {
+			rdr = strings.NewReader(bodyStr)
+		}
+		req, err := http.NewRequestWithContext(ctx, m, rawURL, rdr)
+		if err != nil {
+			return 0, nil, "", 0, err
+		}
+		for k, v := range hdrs {
+			if strings.TrimSpace(k) != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		t0 := time.Now()
+		resp, err := client.Do(req)
+		ms := time.Since(t0).Milliseconds()
+		if err != nil {
+			return 0, nil, "", ms, err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+		return resp.StatusCode, resp.Header, string(b), ms, nil
+	}
+
+	bURL := strings.TrimSpace(baselineURL)
+	if bURL == "" {
+		bURL = probeURL
+	}
+	bStatus, bHdr, bBody, bMs, bErr := doReq(bURL, baselineBody, baselineHeaders)
+	pStatus, pHdr, pBody, pMs, pErr := doReq(probeURL, probeBody, probeHeaders)
+	if pErr != nil {
+		res.Probes = append(res.Probes, validators.ProbeResult{Name: "generic_invariant_probe", Hit: false, Detail: pErr.Error()})
+		res.Note = "probe request failed: " + pErr.Error()
+		return res
+	}
+	if bErr != nil {
+		res.Probes = append(res.Probes, validators.ProbeResult{Name: "generic_invariant_baseline", Hit: false, Detail: bErr.Error()})
+	}
+
+	checks := 0
+	passed := 0
+	var details []string
+
+	if expectStatus > 0 {
+		checks++
+		ok := pStatus == expectStatus
+		if ok {
+			passed++
+		}
+		details = append(details, fmt.Sprintf("status=%d(expect=%d,base=%d)", pStatus, expectStatus, bStatus))
+	}
+	if expectContains != "" {
+		checks++
+		inProbe := strings.Contains(pBody, expectContains)
+		inBase := bErr == nil && strings.Contains(bBody, expectContains)
+		ok := inProbe && (!inBase || bURL == probeURL && baselineBody == probeBody && len(baselineHeaders) == 0)
+		if bURL != probeURL || baselineBody != probeBody || len(baselineHeaders) > 0 {
+			ok = inProbe && !inBase
+		}
+		if ok {
+			passed++
+		}
+		details = append(details, fmt.Sprintf("contains=%v(in_base=%v)", inProbe, inBase))
+	}
+	if expectAbsent != "" {
+		checks++
+		ok := !strings.Contains(pBody, expectAbsent)
+		if ok {
+			passed++
+		}
+		details = append(details, fmt.Sprintf("absent=%v", ok))
+	}
+	if expectHeader != "" {
+		checks++
+		hk, hv, _ := strings.Cut(expectHeader, ":")
+		hk = strings.TrimSpace(hk)
+		hv = strings.TrimSpace(hv)
+		got := pHdr.Get(hk)
+		baseGot := ""
+		if bHdr != nil {
+			baseGot = bHdr.Get(hk)
+		}
+		ok := got != "" && (hv == "" || strings.Contains(strings.ToLower(got), strings.ToLower(hv)))
+		if ok {
+			passed++
+		}
+		details = append(details, fmt.Sprintf("header[%s]=%q(base=%q)", hk, got, baseGot))
+	}
+	if minDeltaMs > 0 {
+		checks++
+		delta := pMs - bMs
+		ok := delta >= int64(minDeltaMs)
+		if ok {
+			passed++
+		}
+		details = append(details, fmt.Sprintf("delta_ms=%d(min=%d)", delta, minDeltaMs))
+	}
+
+	hit := checks > 0 && passed == checks
+	res.Probes = append(res.Probes, validators.ProbeResult{
+		Name:     "generic_invariant_diff",
+		Injected: probeURL,
+		Hit:      hit,
+		Detail:   fmt.Sprintf("status=%d; %s", pStatus, strings.Join(details, "; ")),
+	})
+	if hit {
+		res.Verdict = validators.VerdictPass
+		res.Note = fmt.Sprintf("generic invariant verified (%d/%d assertions): %s", passed, checks, strings.Join(details, "; "))
+	} else {
+		res.Note = fmt.Sprintf("generic invariant failed (%d/%d assertions): %s", passed, checks, strings.Join(details, "; "))
+	}
+	return res
 }

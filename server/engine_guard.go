@@ -116,7 +116,7 @@ func (rt *repeatTracker) observe(name string, input []byte) (int, bool) {
 }
 
 // observeWithEscalation tracks identical consecutive calls; after passing the 2-block
-// soft cap, streak >= 6 signals forceRotate=true so workers cannot livelock repeating
+// soft cap, streak >= 5 signals forceRotate=true so workers cannot livelock repeating
 // dead calls for dozens of turns.
 func (rt *repeatTracker) observeWithEscalation(name string, input []byte) (streak int, block bool, forceRotate bool) {
 	h := canonicalToolInput(name, input)

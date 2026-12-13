@@ -11,14 +11,18 @@ import (
 )
 
 const (
-	IntentBlockedLLMQuota      = "llm_quota_exhausted"
-	IntentBlockedLLMExhausted  = "llm_provider_exhausted"
-	IntentBlockedWAF           = "waf_block"
-	IntentBlockedRateLimited   = "rate_limited"
-	IntentBlockedAuthStale     = "auth_stale"
-	IntentBlockedToolDown      = "tool_unavailable"
-	IntentBlockedStalledRepeat = "stalled_repeat"
-	IntentBlockedEmptyTurn     = "empty_turn"
+	IntentBlockedLLMQuota       = "llm_quota_exhausted"
+	IntentBlockedLLMExhausted   = "llm_provider_exhausted"
+	IntentBlockedWAF            = "waf_block"
+	IntentBlockedRateLimited    = "rate_limited"
+	IntentBlockedAuthStale      = "auth_stale"
+	IntentBlockedToolDown       = "tool_unavailable"
+	IntentBlockedStalledRepeat  = "stalled_repeat"
+	IntentBlockedEmptyTurn      = "empty_turn"
+	IntentBlockedNetworkTimeout = "network_timeout"
+	IntentBlockedSchemaOrCT     = "schema_or_content_type"
+	IntentBlockedBuildOrMobile  = "build_or_mobile_barrier"
+	IntentBlockedUnclassified   = "unclassified_barrier"
 )
 
 // TaskLLMProfile is one ordered entry in a task's explicit failover chain.

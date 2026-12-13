@@ -2057,11 +2057,9 @@ BEGIN
     END LOOP;
 END $$;
 ALTER TABLE task_primitives
-    ADD CONSTRAINT task_primitives_class_check CHECK (class IN (
-        'INFO_LEAK', 'ARBITRARY_READ', 'ARBITRARY_WRITE',
-        'MEMORY_CORRUPTION', 'SSRF_PIVOT', 'AUTH_BYPASS', 'CODE_EXECUTION',
-        'CREDENTIAL_REUSE', 'PRIV_ESCALATION', 'LATERAL_MOVEMENT', 'XSS'
-    ));
+    ADD CONSTRAINT task_primitives_class_check CHECK (
+        char_length(trim(class)) BETWEEN 2 AND 64
+    );
 
 -- Persistent per-task failure intelligence and winning-bypass memory (Phases P1 -> P10).
 CREATE TABLE IF NOT EXISTS task_failure_intelligence (

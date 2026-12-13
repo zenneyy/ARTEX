@@ -272,7 +272,7 @@ def solve_driller_frontier(
             sym_len = max(len(raw), min(max(input_size, 64), 4096))
             padded_raw = raw.ljust(sym_len, b"\x00")[:sym_len]
             sym_input = claripy.BVS(f"driller_{idx}", sym_len * 8)
-            state = _make_channel_state(proj, angr, sym_input, channel)
+            state = _make_channel_state(proj, angr, sym_input, channel, func_name=func_name)
             used_preconstrain = False
             try:
                 if hasattr(state, "preconstrainer") and state.preconstrainer is not None:
@@ -318,7 +318,7 @@ def solve_driller_frontier(
                     simgr.active = remaining_active[:12]
 
             if not found_states:
-                sym_only = _make_channel_state(proj, angr, sym_input, channel)
+                sym_only = _make_channel_state(proj, angr, sym_input, channel, func_name=func_name)
                 simgr = proj.factory.simulation_manager(sym_only)
                 simgr.explore(
                     find=list(target_batch),

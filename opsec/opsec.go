@@ -664,18 +664,54 @@ type browserHeaderTransport struct {
 	ua   string
 }
 
-// IdentityChildEnvForProfile returns CURL_HOME + SQLMAP_AGENT for the rotated profile p.
+// IdentityChildEnvForProfile returns CURL_HOME + SQLMAP_AGENT for the rotated profile p,
+// materializing a profile-specific .curlrc/_curlrc when p diverges from the default identity.
 func IdentityChildEnvForProfile(p IdentityProfile) []string {
 	if !IdentityInjectEnabled() {
 		return nil
 	}
-	var out []string
-	if home := IdentityHome(); home != "" {
-		out = append(out, "CURL_HOME="+home)
-	}
 	ua := strings.TrimSpace(p.UserAgent)
 	if ua == "" {
 		ua = DefaultUserAgent
+	}
+	lang := strings.TrimSpace(p.AcceptLanguage)
+	if lang == "" {
+		lang = DefaultAcceptLanguage
+	}
+	var out []string
+	if home := IdentityHome(); home != "" {
+		profHome := home
+		if pid := strings.TrimSpace(p.ID); pid != "" {
+			san := strings.Map(func(r rune) rune {
+				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+					return r
+				}
+				return '_'
+			}, pid)
+			cand := filepath.Join(home, "profiles", san)
+			if os.MkdirAll(cand, 0o700) == nil {
+				content := "user-agent = \"" + strings.ReplaceAll(ua, "\"", "") + "\"\n" +
+					"header = \"Accept-Language: " + strings.ReplaceAll(lang, "\"", "") + "\"\n"
+				if p.SecChUa != "" {
+					content += "header = \"Sec-Ch-Ua: " + strings.ReplaceAll(p.SecChUa, "\"", "\\\"") + "\"\n"
+				}
+				wrote := true
+				for _, name := range []string{".curlrc", "_curlrc"} {
+					fp := filepath.Join(cand, name)
+					if b, err := os.ReadFile(fp); err == nil && string(b) == content {
+						continue
+					}
+					if err := os.WriteFile(fp, []byte(content), 0o600); err != nil {
+						wrote = false
+						break
+					}
+				}
+				if wrote {
+					profHome = cand
+				}
+			}
+		}
+		out = append(out, "CURL_HOME="+profHome)
 	}
 	out = append(out, "SQLMAP_AGENT="+ua)
 	return out

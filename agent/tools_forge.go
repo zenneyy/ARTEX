@@ -21,8 +21,7 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 			"properties": map[string]any{
 				"vuln_class": map[string]any{
 					"type":        "string",
-					"enum":        []any{"CODE_EXECUTION", "AUTH_BYPASS", "MEMORY_CORRUPTION", "ARBITRARY_WRITE", "ARBITRARY_READ", "SSRF_PIVOT"},
-					"description": "Vulnerability classification for the exploit.",
+					"description": "Vulnerability classification for the PoV script (canonical examples: CODE_EXECUTION, AUTH_BYPASS, MEMORY_CORRUPTION, ARBITRARY_WRITE, ARBITRARY_READ, SSRF_PIVOT, XSS, RACE_CONDITION, BUSINESS_LOGIC, SMUGGLING_DESYNC, CACHE_POISONING, or any custom UPPER_SNAKE_CASE class).",
 				},
 				"target": map[string]any{
 					"type":        "string",
@@ -118,7 +117,7 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 				cmdArgs = append(cmdArgs, "--insecure-tls")
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, cmdArgs, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, cmdArgs, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("PoV builder failed: %v", err),
@@ -215,7 +214,7 @@ func (t *ToolSet) forgeFindGadgets() actool.CoreTool {
 				cmdArgs = append(cmdArgs, "--find-offset", in.FindOffset)
 			}
 
-			out, err := runPythonTool(ctx, "", cmdArgs, nil)
+			out, err := t.runTaskPythonTool(ctx, "", cmdArgs, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("ROP forge failed: %v", err),
@@ -304,7 +303,7 @@ func (t *ToolSet) forgeSolveConstraints() actool.CoreTool {
 				stdinBytes, _ = json.Marshal(payload)
 			}
 
-			out, err := runPythonTool(ctx, "", cmdArgs, stdinBytes)
+			out, err := t.runTaskPythonTool(ctx, "", cmdArgs, stdinBytes)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("SMT solver failed: %v", err),

@@ -26,13 +26,26 @@ func validateFindingEvidence(severity, evidence string) string {
 func hasMechanicalVerification(evidence string) bool {
 	lower := strings.ToLower(evidence)
 	signals := []string{
-		"http/1.", "http/2",
+		// HTTP / WebSocket / gRPC / API wire proofs
+		"http/1.", "http/2", "http/3",
 		"curl -", "curl ",
-		"sqlmap",
-		"nuclei",
-		"status: 200", "status: 403", "status: 301", "status: 302",
-		"\"code\":", "\"status\":",
-		"location:", "set-cookie:", "content-type:",
+		"sqlmap", "nuclei",
+		"status:", "status_code", "\"code\":", "\"status\":",
+		"location:", "set-cookie:", "content-type:", "x-artex",
+		"101 switching", "grpc-status", "ws://", "wss://",
+		// Binary / CRS / Sanitizer / Debugger / Sandbox PoV proofs
+		"addresssanitizer", "undefinedbehaviorsanitizer", "memorysanitizer",
+		"sigsegv", "sigabrt", "segmentation fault", "stack-buffer-overflow", "heap-use-after-free",
+		"rip=", "rsp=", "eip=", "pc=", "exit_code", "exitcode", "pov success", "verified=true",
+		"sandbox_verify_deterministic_pov", "poc_scaffold", "gdb", "lldb",
+		// Smart Contract / Web3 proofs
+		"forge test", "[pass]", "foundry", "slither", "tx_hash", "revert",
+		// Cloud / Kubernetes / AD / Network / Infra proofs
+		"arn:aws:", "assumerole", "accesskeyid", "securitycredentials", "metadata/identity",
+		"kube-system", "etcd", "selfsubjectrulesreview", "cap_sys_admin", "docker.sock",
+		"uid=0", "ntlm", "krbtgt", "secretsdump", "smbclient", "ldap://", "redis_version",
+		// OAST / Collaborator / Cryptographic / Evidence Integrity proofs
+		"oast", "collaborator", "dns callback", "sha256", "hmac", "marker",
 	}
 	for _, sig := range signals {
 		if strings.Contains(lower, sig) {

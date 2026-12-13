@@ -460,6 +460,11 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			return receipt, nil
 		}
 
+		if !receipt.PoVNeutralized {
+			lastRepairFeedback = "POV_STILL_EXPLOITABLE_ROLLBACK:\n" + receipt.PoVOutput
+		} else if !receipt.RegressionTestsPassed {
+			lastRepairFeedback = "REGRESSION_FAILED_ROLLBACK:\n" + receipt.TestOutput
+		}
 		_ = e.TxManager().RollbackTransaction(tx.ID)
 	}
 

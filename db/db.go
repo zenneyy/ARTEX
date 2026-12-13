@@ -421,14 +421,14 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 var builtinSkillVisibility = map[string][]string{
 	// Web & API reconnaissance / active exploitation
 	"api-recon":                   {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
-	"api-security-testing":        {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"api-security-testing":        {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect"},
 	"api-fuzz-brain":              {"worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect"},
 	"attack-surface-recon":        {"auto", "pentest", "worker", "worker_recon"},
-	"web-hunter":                  {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"web-hunter":                  {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect"},
 	"web-attack-methods":          {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
 	"cloud-attack-methods":        {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
 	"cairn-ooda-hunting":          {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
-	"hexstrike-bridge":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"},
+	"hexstrike-bridge":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect"},
 	// Static research, CPG taint, source auditing & remediation
 	"source-code-hunting":         {"auto", "pentest", "worker", "worker_static_research", "worker_exploit_architect"},
 	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},
@@ -462,8 +462,8 @@ var builtinSkillVisibility = map[string][]string{
 	"reporting":                   {"auto", "pentest", "worker", "worker_exploit_architect", "reporter"},
 	// Extended tactical / enterprise / fraud / REA skills (from Pojun)
 	"blackgray-hunting":           {"planner", "pentest", "worker", "mainagent", "worker_recon", "worker_exploit_architect", "reporter"},
-	"business-fraud-testing":      {"planner", "pentest", "worker", "mainagent", "worker_recon", "worker_exploit_architect", "reporter"},
-	"payment-security":            {"planner", "pentest", "worker", "worker_recon", "worker_exploit_architect", "reporter"},
+	"business-fraud-testing":      {"planner", "pentest", "worker", "mainagent", "worker_recon", "worker_fuzzer", "worker_exploit_architect", "reporter"},
+	"payment-security":            {"planner", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect", "reporter"},
 	"java-middleware-hunting":     {"planner", "pentest", "worker", "worker_recon", "worker_static_research", "worker_exploit_architect"},
 	"cloud-k8s-hunting":           {"planner", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
 	"network-service-enumeration": {"planner", "pentest", "worker", "worker_recon"},

@@ -1,7 +1,11 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -28,17 +32,21 @@ const (
 	FailOASTBlocked       FailureClass = "oast_blocked"
 	FailBuildError        FailureClass = "build_or_compile_error"
 	FailMobileHookBlocked FailureClass = "mobile_hook_blocked"
-	FailNetworkTimeout    FailureClass = "network_timeout"
-	FailStalledRepeat     FailureClass = "stalled_repeat"
+	FailNetworkTimeout      FailureClass = "network_timeout"
+	FailStalledRepeat       FailureClass = "stalled_repeat"
+	FailUnclassifiedBarrier FailureClass = "unclassified_barrier"
+	FailEmptyResult         FailureClass = "empty_result"
+	FailProtocolOrAppReject FailureClass = "protocol_or_app_reject"
 )
 
-// FailureClassification captures the detected block signature and concrete strategy rotations.
+// FailureClassification captures the detected failure signature and concrete adaptation pivots.
 type FailureClassification struct {
-	Class         FailureClass `json:"class"`
-	WAFVendor     string       `json:"waf_vendor,omitempty"`
-	RetryAfterSec int          `json:"retry_after_sec,omitempty"`
-	Pivots        []string     `json:"pivots,omitempty"`
-	Directive     string       `json:"directive,omitempty"`
+	Class                 FailureClass `json:"class"`
+	WAFVendor             string       `json:"waf_vendor,omitempty"`
+	RetryAfterSec         int          `json:"retry_after_sec,omitempty"`
+	DiagnosticFingerprint string       `json:"diagnostic_fingerprint,omitempty"`
+	Pivots                []string     `json:"pivots,omitempty"`
+	Directive             string       `json:"directive,omitempty"`
 }
 
 var (
@@ -58,9 +66,13 @@ var (
 	reMissingDep      = regexp.MustCompile(`(?i)(modulenotfounderror|no module named|command not found|not found in path|no such file or directory.*python)`)
 	reOASTBlocked     = regexp.MustCompile(`(?i)(oast.{0,24}(unreachable|disabled|timeout|no callback)|collaborator.{0,24}(unreachable|unavailable))`)
 	reBuildErr        = regexp.MustCompile(`(?i)(build_failure:|undeclared identifier|error:\s*['\x60a-z0-9_]+\s+undeclared|undefined reference to|fatal error:|syntax error before)`)
-	reMobileHookErr   = regexp.MustCompile(`(?i)(ssl.?pinning|certificate.?pinner|trustmanager|frida.?(detect|timeout|failed|spawn)|unable to connect to remote frida|device offline|no devices/emulators found|selinux)`)
+	reMobileHookErr   = regexp.MustCompile(`(?i)(ssl.?pinning|certificate.?pinner|trustmanager|frida.?(detect|timeout|failed|spawn)|unable to connect to remote frida|device offline|no devices/emulators found|selinux|tracerpid|ptrace|play.?integrity|magisk)`)
 	reTLSError        = regexp.MustCompile(`(?i)(tls handshake|ssl_error|x509:|certificate verify failed|tlsv1 alert)`)
 	reResourceExhaust = regexp.MustCompile(`(?i)(cannot allocate memory|out of memory|too many open files|no space left on device|resource temporarily unavailable)`)
+	reTargetTimeout   = regexp.MustCompile(`(?i)(\[command timed out|context deadline exceeded|i/o timeout|dial tcp[^\n]*timeout|exit status 124|timed out after \d+)`)
+	reSoftInterstitial = regexp.MustCompile(`(?i)(datadome|perimeterx|kasada|please enable javascript|verify you are human|captcha required|bot detection|access temporarily restricted)`)
+	reProtocolError   = regexp.MustCompile(`(?i)(rst_stream|goaway|enhance_your_calm|persistedquerynotfound|query depth|max depth exceeded|grpc.*(unimplemented|permission_denied|unavailable)|code\s*=\s*(unimplemented|permissiondenied)|nonce.*(expired|invalid|replay)|timestamp.*(expired|skew)|invalid signature|hmac.*mismatch|accessdenied|imdsv2|rbac.*forbidden|cannot (get|list|create) .* at the cluster scope)`)
+	reShellExitError  = regexp.MustCompile(`(?i)(exit status (126|127|137|139)|segmentation fault|killed)`)
 )
 
 // ClassifyFailure inspects HTTP status codes, response headers, and error/body text
@@ -130,7 +142,16 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 		}
 	}
 
-	// 3. Stale auth / expired credentials
+	// 3. LLM provider API-key auth errors must route to provider failover, not target session refresh.
+	if strings.Contains(combined, "invalid x-api-key") || strings.Contains(combined, "invalid_api_key") ||
+		strings.Contains(combined, "incorrect api key") || strings.Contains(combined, "authentication_error") {
+		return FailureClassification{
+			Class:     FailProviderQuota,
+			Directive: "LLM provider API key rejected (401); rotate failover profile immediately.",
+		}
+	}
+
+	// 3b. Stale target auth / expired credentials
 	if statusCode == 401 || (statusCode == 403 && reAuthExpired.MatchString(combined)) || reAuthExpired.MatchString(lowBody) {
 		return FailureClassification{
 			Class:     FailAuthStale,
@@ -266,6 +287,51 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 		}
 	}
 
+	// 8b. Target timeouts, protocol/app rejections, soft interstitials, and shell exit codes
+	// must be classified before LLM quota/backoff heuristics so target errors never trip LLM failover.
+	if reTargetTimeout.MatchString(combined) {
+		return FailureClassification{
+			Class:                 FailNetworkTimeout,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"increase_timeout_or_reduce_batch", "switch_proxy_or_transport", "probe_lightweight_endpoint"},
+			Directive:             "Target network or subprocess timeout detected: adjust timeout/concurrency, rotate transport, or test a narrower slice.",
+		}
+	}
+	if (strings.Contains(combined, "grpc") || strings.Contains(combined, "rpc error:")) &&
+		(strings.Contains(combined, "resource_exhausted") || strings.Contains(combined, "resourceexhausted")) {
+		return FailureClassification{
+			Class:                 FailRateLimited,
+			RetryAfterSec:         3,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"reduce_grpc_concurrency", "aimd_pace_backoff"},
+			Directive:             "Target gRPC RESOURCE_EXHAUSTED detected: reduce request rate and payload size without tripping LLM quota failover.",
+		}
+	}
+	if reSoftInterstitial.MatchString(combined) && (statusCode == 200 || statusCode == 302 || statusCode == 0) {
+		return FailureClassification{
+			Class:                 FailFingerprintBlock,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"rotate_opsec_identity_tls_profile", "browser_playwright_clearance", "switch_mihomo_or_proxy_exit"},
+			Directive:             "HTTP 200/302 interstitial challenge detected: switch to browser context or rotate transport identity profile.",
+		}
+	}
+	if reProtocolError.MatchString(combined) {
+		return FailureClassification{
+			Class:                 FailProtocolOrAppReject,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"switch_http_version_or_framing", "refresh_nonce_or_signature", "adapt_protocol_query_shape"},
+			Directive:             "Protocol or application-layer rejection detected: inspect exact error contract, refresh replay/auth metadata, or switch transport framing.",
+		}
+	}
+	if reShellExitError.MatchString(combined) {
+		return FailureClassification{
+			Class:                 FailToolUnavailable,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"fallback_builtin_go_tool", "reduce_memory_or_input_size"},
+			Directive:             "Subprocess exit error (126/127/137/139): switch to native built-in handler or reduce resource footprint.",
+		}
+	}
+
 	// 9. LLM quota vs transient provider backoff
 	if IsQuotaExhaustedMessage(bodyOrErr) {
 		return FailureClassification{
@@ -281,4 +347,56 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 		}
 	}
 	return FailureClassification{Class: FailNone}
+}
+
+// buildDiagnosticFingerprint computes a stable, redacted structural key over status,
+// sorted response header keys, and a normalized excerpt of the failure body.
+func buildDiagnosticFingerprint(statusCode int, headers map[string]string, bodyOrErr string) string {
+	hdrKeys := make([]string, 0, len(headers))
+	for k := range headers {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk != "" {
+			hdrKeys = append(hdrKeys, lk)
+		}
+	}
+	sort.Strings(hdrKeys)
+	snippet := strings.TrimSpace(bodyOrErr)
+	if len(snippet) > 160 {
+		snippet = snippet[:160]
+	}
+	raw := fmt.Sprintf("st=%d|hdr=%s|msg=%s", statusCode, strings.Join(hdrKeys, ","), strings.ToLower(snippet))
+	sum := sha256.Sum256([]byte(raw))
+	return fmt.Sprintf("fp_%d_%s", statusCode, hex.EncodeToString(sum[:6]))
+}
+
+// ClassifyFailureCatchAll runs deterministic classification first and guarantees
+// that unrecognized errors, non-2xx statuses, or empty responses are captured as
+// structured FailUnclassifiedBarrier / FailEmptyResult instead of dropping to FailNone.
+func ClassifyFailureCatchAll(statusCode int, headers map[string]string, bodyOrErr string, isError bool) FailureClassification {
+	fc := ClassifyFailure(statusCode, headers, bodyOrErr)
+	if fc.Class != FailNone {
+		if fc.DiagnosticFingerprint == "" {
+			fc.DiagnosticFingerprint = buildDiagnosticFingerprint(statusCode, headers, bodyOrErr)
+		}
+		return fc
+	}
+	trimmed := strings.TrimSpace(bodyOrErr)
+	if trimmed == "" && isError {
+		return FailureClassification{
+			Class:                 FailEmptyResult,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, "empty_result"),
+			Pivots:                []string{"switch_tool_or_protocol", "verify_target_reachability", "retry_with_verbose_diagnostics"},
+			Directive:             "Tool returned an empty error/output: verify reachability or switch to an alternative native inspection plane.",
+		}
+	}
+	if isError || statusCode >= 400 {
+		fp := buildDiagnosticFingerprint(statusCode, headers, trimmed)
+		return FailureClassification{
+			Class:                 FailUnclassifiedBarrier,
+			DiagnosticFingerprint: fp,
+			Pivots:                []string{"mutate_transport_or_content_type", "refresh_auth_or_session", "switch_execution_plane"},
+			Directive:             fmt.Sprintf("Unrecognized barrier (%s): inspect exact response diagnostics and rotate transport, framing, auth, or execution engine.", fp),
+		}
+	}
+	return fc
 }

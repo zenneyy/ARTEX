@@ -2,9 +2,12 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -717,28 +720,50 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 				},
 				"raw_bytes_b64": map[string]any{
 					"type":        "string",
-					"description": "Optional base64-encoded raw wire bytes (preserving exact non-ASCII or malformed framing) to replay when testing low-level parsers/smuggling.",
+					"description": "Optional base64-encoded raw wire bytes (preserving exact non-ASCII or malformed framing) to replay when testing low-level parsers.",
+				},
+				"prereq_request": map[string]any{
+					"type":        "object",
+					"description": "Optional Step-A macro request object ({raw_request, target_host, target_port, use_https}) executed immediately before main request to extract fresh tokens/nonces.",
+				},
+				"extract_vars": map[string]any{
+					"type":        "object",
+					"description": "Optional map of var_name -> {regex|cookie|json_field} extracted from prereq_request and substituted into {{var_name}} placeholders in raw_request.",
 				},
 			},
 			"required": []any{"raw_request", "target_host"},
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				RawRequest    string  `json:"raw_request"`
-				TargetHost    string  `json:"target_host"`
-				TargetPort    int     `json:"target_port"`
-				UseHTTPS      bool    `json:"use_https"`
-				HTTPVersion   string  `json:"http_version"`
-				CreateTab     bool    `json:"create_tab"`
-				TabName       string  `json:"tab_name"`
-				StreamWaitSec float64 `json:"stream_wait_sec"`
-				RawBytesB64   string  `json:"raw_bytes_b64"`
+				RawRequest    string         `json:"raw_request"`
+				TargetHost    string         `json:"target_host"`
+				TargetPort    int            `json:"target_port"`
+				UseHTTPS      bool           `json:"use_https"`
+				HTTPVersion   string         `json:"http_version"`
+				CreateTab     bool           `json:"create_tab"`
+				TabName       string         `json:"tab_name"`
+				StreamWaitSec float64        `json:"stream_wait_sec"`
+				RawBytesB64   string         `json:"raw_bytes_b64"`
+				PrereqRequest map[string]any `json:"prereq_request"`
+				ExtractVars   map[string]any `json:"extract_vars"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
 				return jsonResult(map[string]any{"error": reason})
+			}
+			if len(in.PrereqRequest) > 0 {
+				pHost, _ := in.PrereqRequest["target_host"].(string)
+				pRaw, _ := in.PrereqRequest["raw_request"].(string)
+				pPort := 0
+				if pf, ok := in.PrereqRequest["target_port"].(float64); ok {
+					pPort = int(pf)
+				}
+				pHTTPS, _ := in.PrereqRequest["use_https"].(bool)
+				if allowed, reason := t.authorizeRawHTTPTarget(ctx, pHost, pPort, pHTTPS, pRaw); !allowed {
+					return jsonResult(map[string]any{"error": "prereq_request scope rejected: " + reason})
+				}
 			}
 
 			reqArgs := map[string]any{
@@ -756,10 +781,16 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 			if strings.TrimSpace(in.RawBytesB64) != "" {
 				reqArgs["raw_bytes_b64"] = strings.TrimSpace(in.RawBytesB64)
 			}
+			if len(in.PrereqRequest) > 0 {
+				reqArgs["prereq_request"] = in.PrereqRequest
+			}
+			if len(in.ExtractVars) > 0 {
+				reqArgs["extract_vars"] = in.ExtractVars
+			}
 
 			out, err := t.callBurpMCPWithCircuit(ctx, "burp_send_repeater", reqArgs, false)
 			if err != nil {
-				return t.executeNativeRepeaterFailover(ctx, in.RawRequest, in.TargetHost, in.TargetPort, in.UseHTTPS)
+				return t.executeNativeRepeaterFailoverWithWire(ctx, in.RawRequest, in.RawBytesB64, in.TargetHost, in.TargetPort, in.UseHTTPS, in.HTTPVersion)
 			}
 
 			var res any
@@ -1980,6 +2011,67 @@ func (t *ToolSet) tryUnifiedBurpFailover(ctx context.Context, mcpTool string, ar
 }
 
 func (t *ToolSet) executeNativeRepeaterFailover(ctx context.Context, rawReq, host string, port int, useHTTPS bool) (actool.Result, error) {
+	return t.executeNativeRepeaterFailoverWithWire(ctx, rawReq, "", host, port, useHTTPS, "")
+}
+
+func (t *ToolSet) executeNativeRepeaterFailoverWithWire(ctx context.Context, rawReq, rawBytesB64, host string, port int, useHTTPS bool, httpVersion string) (actool.Result, error) {
+	if strings.TrimSpace(rawBytesB64) != "" {
+		rawBytes, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(rawBytesB64))
+		if decErr != nil {
+			return jsonResult(map[string]any{"error": fmt.Sprintf("invalid raw_bytes_b64: %v", decErr), "engine": "artex_native_raw_wire_failover"})
+		}
+		targetPort := port
+		if targetPort <= 0 {
+			if useHTTPS {
+				targetPort = 443
+			} else {
+				targetPort = 80
+			}
+		}
+		fullURL := buildTargetURLFromHost(host, targetPort, useHTTPS, "/")
+		if err := verifyProxiedTargetIPs(ctx, t.taskID, fullURL); err != nil {
+			return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_raw_wire_failover"})
+		}
+		dialer, _, _, err := newScopeControlledDialer(t.taskID, 12*time.Second, "")
+		if err != nil || dialer == nil {
+			return jsonResult(map[string]any{"error": fmt.Sprintf("RoE dialer failed: %v", err), "engine": "artex_native_raw_wire_failover"})
+		}
+		addr := net.JoinHostPort(strings.TrimSpace(host), strconv.Itoa(targetPort))
+		t0 := time.Now()
+		conn, derr := dialer.DialContext(ctx, "tcp", addr)
+		if derr != nil {
+			return jsonResult(map[string]any{"error": derr.Error(), "elapsed_ms": time.Since(t0).Milliseconds(), "engine": "artex_native_raw_wire_failover"})
+		}
+		defer conn.Close()
+		if useHTTPS {
+			tlsConn := tls.Client(conn, &tls.Config{ServerName: strings.TrimSpace(host), InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+			if herr := tlsConn.HandshakeContext(ctx); herr != nil {
+				return jsonResult(map[string]any{"error": herr.Error(), "elapsed_ms": time.Since(t0).Milliseconds(), "engine": "artex_native_raw_wire_failover"})
+			}
+			conn = tlsConn
+		}
+		_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
+		if _, werr := conn.Write(rawBytes); werr != nil {
+			return jsonResult(map[string]any{"error": werr.Error(), "elapsed_ms": time.Since(t0).Milliseconds(), "engine": "artex_native_raw_wire_failover"})
+		}
+		respRaw, _ := io.ReadAll(io.LimitReader(conn, 128*1024))
+		elapsedMs := time.Since(t0).Milliseconds()
+		statusCode := 0
+		if idx := strings.Index(string(respRaw), "\n"); idx > 0 {
+			flds := strings.Fields(strings.TrimSpace(string(respRaw[:idx])))
+			if len(flds) >= 2 {
+				statusCode, _ = strconv.Atoi(flds[1])
+			}
+		}
+		return jsonResult(map[string]any{
+			"engine":            "artex_native_raw_wire_failover",
+			"status":            "ok",
+			"status_code":       statusCode,
+			"raw_response":      string(respRaw),
+			"raw_response_size": len(respRaw),
+			"elapsed_ms":        elapsedMs,
+		})
+	}
 	norm := strings.ReplaceAll(rawReq, "\r\n", "\n")
 	head, body, _ := strings.Cut(norm, "\n\n")
 	lines := strings.Split(head, "\n")
@@ -2003,6 +2095,15 @@ func (t *ToolSet) executeNativeRepeaterFailover(ctx context.Context, rawReq, hos
 	if err != nil {
 		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
 	}
+	if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+		hv := strings.ToLower(strings.TrimSpace(httpVersion))
+		if hv == "1.1" || hv == "http/1.1" || hv == "http1" {
+			tr.ForceAttemptHTTP2 = false
+			tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+		} else if hv == "2" || hv == "http/2" || hv == "http2" || hv == "h2" {
+			tr.ForceAttemptHTTP2 = true
+		}
+	}
 	var bodyReader io.Reader
 	if body != "" && method != "GET" && method != "HEAD" {
 		bodyReader = strings.NewReader(body)
@@ -2014,10 +2115,17 @@ func (t *ToolSet) executeNativeRepeaterFailover(ctx context.Context, rawReq, hos
 	for _, line := range lines[1:] {
 		if k, v, ok := strings.Cut(line, ":"); ok {
 			kl := strings.ToLower(strings.TrimSpace(k))
-			if kl == "content-length" || kl == "host" {
+			val := strings.TrimSpace(v)
+			if kl == "content-length" {
 				continue
 			}
-			req.Header.Set(strings.TrimSpace(k), strings.TrimSpace(v))
+			if kl == "host" {
+				if val != "" {
+					req.Host = val
+				}
+				continue
+			}
+			req.Header.Add(strings.TrimSpace(k), val)
 		}
 	}
 	t0 := time.Now()
@@ -3348,10 +3456,45 @@ func (t *ToolSet) webBurpGetSitemap() actool.CoreTool {
 			if in.Limit <= 0 {
 				in.Limit = 200
 			}
-			return t.invokeBurpMCPJSON(ctx, "burp_get_sitemap", map[string]any{
+			out, err := t.callBurpMCPWithCircuit(ctx, "burp_get_sitemap", map[string]any{
 				"url_prefix": in.URLPrefix,
 				"limit":      in.Limit,
-			}, "burp get sitemap failed")
+			}, false)
+			if err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("burp get sitemap failed: %v", err), "output": string(out)})
+			}
+			var parsed map[string]any
+			if jErr := json.Unmarshal(out, &parsed); jErr != nil {
+				return jsonResult(map[string]any{"status": "raw", "output": string(out)})
+			}
+			ingested := 0
+			if rawItems, ok := parsed["items"].([]any); ok {
+				for _, item := range rawItems {
+					if m, ok2 := item.(map[string]any); ok2 {
+						uStr, _ := m["url"].(string)
+						method, _ := m["method"].(string)
+						if method == "" {
+							method = "GET"
+						}
+						if strings.TrimSpace(uStr) != "" {
+							if qOK, aOK, _ := t.ingestDiscoveredEndpoint(ctx, uStr, method, "burp_sitemap", nil, false, ""); qOK || aOK {
+								ingested++
+							}
+						}
+					}
+				}
+			}
+			if rawURLs, ok := parsed["urls"].([]any); ok {
+				for _, item := range rawURLs {
+					if uStr, ok2 := item.(string); ok2 && strings.TrimSpace(uStr) != "" {
+						if qOK, aOK, _ := t.ingestDiscoveredEndpoint(ctx, uStr, "GET", "burp_sitemap", nil, false, ""); qOK || aOK {
+							ingested++
+						}
+					}
+				}
+			}
+			parsed["ingested_endpoints"] = ingested
+			return jsonResult(parsed)
 		},
 	)
 }

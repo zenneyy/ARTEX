@@ -264,7 +264,7 @@ def _cpg_ast_scan(target_path: str, is_dir: bool = False) -> list[dict]:
     try:
         scan_dir = target_path if is_dir else os.path.dirname(os.path.abspath(target_path))
         ast_data = tree_sitter_engine.parse_project_ast(scan_dir)
-        G = cpg_graph_builder.build_project_cpg(ast_data)
+        G = cpg_graph_builder.build_call_graph(ast_data)
         raw_paths = interprocedural_taint.trace_interprocedural_paths(G)
     except Exception:
         return []

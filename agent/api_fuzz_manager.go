@@ -701,6 +701,7 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		if release != nil {
 			defer release()
 		}
+		ctx = WithProgramSlotHeld(ctx)
 	}
 
 	// Per-identity anti-lockout circuit check (only tracks primary/secondary authenticated roles on non-intentional-BOLA requests)
@@ -970,12 +971,16 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		if tb != nil {
 			intel := tb.QueryHostIntelligence(host, pathStr)
 			if hadBlocks || intel.ConsecutiveBlocks > 0 || intel.KnownWAF != "" || hdrTrick != "" || strings.Contains(probe.OracleHint, "adaptive_schema_repair") || strings.Contains(probe.OracleHint, "waf_header") {
+				clearedCls := tb.LatestFailureClassForHost(host)
+				if clearedCls == FailNone {
+					clearedCls = FailWAFBlock
+				}
 				tb.RecordAttemptOutcome(AttemptOutcome{
 					Host:            host,
 					WAFVendor:       intel.KnownWAF,
 					EndpointPattern: pathStr,
 					ToolName:        "api_fuzz",
-					Class:           FailWAFBlock,
+					Class:           clearedCls,
 					Success:         true,
 					Technique:       method + " " + probe.OracleHint,
 					ContentType:     resolvedCT,
@@ -1865,6 +1870,9 @@ func serializeAPIFuzzBodyWithSpec(bodyVal any, contentType, method, rawXMLTempla
 		ct := contentType
 		if ct == "" {
 			ct = "application/grpc-web+proto"
+		}
+		if strings.Contains(strings.ToLower(ct), "grpc-web-text") {
+			return []byte(base64.StdEncoding.EncodeToString(framed)), ct
 		}
 		return framed, ct
 	}
