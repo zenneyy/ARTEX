@@ -110,6 +110,7 @@ func EffectiveCapabilityEnv(taskID int64) []string {
 		"ARTEX_STEALTH_MODE=" + p.StealthMode,
 		"ARTEX_INTRUDER_MAX_REQUESTS=" + strconv.Itoa(p.IntruderMaxRequests),
 		"ARTEX_INTRUDER_RATE_RETRIES=" + strconv.Itoa(p.IntruderRateRetries),
+		"ARTEX_API_FUZZ_SCHEMA_RETRIES=" + strconv.Itoa(p.APIFuzzSchemaRetries),
 		"ARTEX_CRAWLER_MAX_PAGES=" + strconv.Itoa(p.CrawlerMaxPages),
 		"ARTEX_CRAWLER_AUTH_RETRIES=" + strconv.Itoa(p.CrawlerAuthRetries),
 		"ARTEX_HARNESS_COMPILE_ROUNDS=" + strconv.Itoa(p.HarnessCompileRounds),

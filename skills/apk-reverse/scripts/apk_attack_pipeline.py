@@ -71,12 +71,20 @@ Java.perform(function () {
             initOrig.call(this, km, [EmptyTM.$new()], sr);
         };
     } catch (e) {}
-    // 4. Hook URL/OkHttp Request creation to capture runtime endpoints
+    // 4. Hook URL/OkHttp Request creation & headers to capture runtime endpoints + auth tokens
     try {
         var ReqBuilder = Java.use('okhttp3.Request$Builder');
         ReqBuilder.url.overload('java.lang.String').implementation = function (u) {
             send({event: 'runtime_endpoint', url: String(u)});
             return this.url(u);
+        };
+        ReqBuilder.addHeader.overload('java.lang.String', 'java.lang.String').implementation = function (k, v) {
+            send({event: 'runtime_header', name: String(k), value: String(v)});
+            return this.addHeader(k, v);
+        };
+        ReqBuilder.header.overload('java.lang.String', 'java.lang.String').implementation = function (k, v) {
+            send({event: 'runtime_header', name: String(k), value: String(v)});
+            return this.header(k, v);
         };
     } catch (e) {}
 });
@@ -318,7 +326,8 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
         except Exception:
             pass
 
-    # Optional jadx DEX->Java AST/sink scan when jadx binary is installed
+    # Optional jadx DEX->Java AST/sink scan & interprocedural CPG taint when jadx binary is installed
+    jadx_cpg_paths = []
     jadx_bin = shutil.which("jadx")
     if jadx_bin:
         jadx_dir = os.path.join(work, "jadx_src")
@@ -329,6 +338,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 ("weak_ssl_trust", re.compile(r"checkServerTrusted\s*\([^)]*\)\s*\{\s*\}|ALLOW_ALL_HOSTNAME_VERIFIER|setHostnameVerifier")),
                 ("dynamic_dex_load", re.compile(r"DexClassLoader|PathClassLoader|System\.loadLibrary")),
                 ("crypto_ecb_or_hardcoded", re.compile(r"AES/ECB|SecretKeySpec\s*\(\"")),
+                ("intent_or_sql_sink", re.compile(r"getIntent\s*\(\s*\)|rawQuery\s*\(|openFileOutput\s*\(")),
             ]
             _sdk_noise_prefixes = ("androidx/", "android/support/", "com/google/", "kotlin/", "kotlinx/", "okhttp3/", "okio/", "retrofit2/", "io/reactivex/")
             for jdp, _, jfns in os.walk(jadx_dir):
@@ -349,6 +359,18 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                     for um in re.findall(r'https?://[A-Za-z0-9.\-_/:?=&%#]{6,180}', jtxt):
                         if not any(b in um for b in ("schemas.android.com", "w3.org", "apache.org")):
                             urls.add(um)
+            cpg_script = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "cpg-taint", "scripts", "interprocedural_taint.py"))
+            if os.path.isfile(cpg_script) and jadx_findings:
+                try:
+                    cpg_out = subprocess.check_output(
+                        [sys.executable, cpg_script, "--dir", jadx_dir, "--language", "java"],
+                        stderr=subprocess.DEVNULL, timeout=25,
+                    )
+                    cpg_doc = json.loads(cpg_out.decode("utf-8", errors="replace"))
+                    for fpath in (cpg_doc.get("flows") or cpg_doc.get("taint_paths") or [])[:40]:
+                        jadx_cpg_paths.append(fpath)
+                except Exception:
+                    pass
         except Exception:
             pass
 
@@ -371,7 +393,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 if ver_val:
                     sdk_versions.append({"product": pkg_lbl, "version": ver_val, "source": name})
                     for lbl, pat in SECRET_RE:
-                        m = pat.search(s.encode("utf-8", errors="ignore"))
+                        m = pat.search(ver_val.encode("utf-8", errors="ignore"))
                         if m:
                             secrets.append({"type": lbl, "file": name, "snippet": m.group(0).decode("ascii", errors="ignore")[:40]})
 
@@ -602,6 +624,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
         "jni_binaries": jni_binaries,
         "jadx_findings": jadx_findings[:200],
         "jadx_findings_count": len(jadx_findings),
+        "jadx_cpg_paths": jadx_cpg_paths,
         "work_dir": work,
     }
 
@@ -617,6 +640,9 @@ def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_u
     frida_bin = shutil.which("frida")
     attempts = []
     captured_urls = []
+    captured_headers = {}
+    hdr_re = re.compile(r"['\"]?name['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"][^\n\}]{0,80}['\"]?value['\"]?\s*[:=]\s*['\"]([^'\"]+)['\"]")
+    auth_hdr_re = re.compile(r"(?im)^(Authorization|X-API-Key|Cookie|X-Auth-Token)\s*:\s*([^\r\n]+)$")
     if frida_bin and package:
         frida_major = 16
         try:
@@ -642,6 +668,12 @@ def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_u
                 for m in re.findall(r"https?://[^\s'\"\}]+", out_all):
                     if m not in captured_urls:
                         captured_urls.append(m)
+                for hk, hv in hdr_re.findall(out_all):
+                    if hk.strip() and hv.strip():
+                        captured_headers[hk.strip()] = hv.strip()
+                for hk, hv in auth_hdr_re.findall(out_all):
+                    if hk.strip() and hv.strip():
+                        captured_headers[hk.strip()] = hv.strip()
                 attempts.append({"strategy": s_name, "returncode": proc.returncode, "output": out_all[:800]})
                 if proc.returncode == 0 or "pin_bypass" in out_all or "anti_frida_bypass" in out_all:
                     return {
@@ -649,6 +681,7 @@ def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_u
                         "strategy_succeeded": s_name,
                         "hook_script": hook_path,
                         "captured_urls": captured_urls,
+                        "captured_headers": captured_headers,
                         "attempts": attempts,
                     }
             except subprocess.TimeoutExpired as te:
@@ -656,6 +689,12 @@ def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_u
                 for m in re.findall(r"https?://[^\s'\"\}]+", out_all):
                     if m not in captured_urls:
                         captured_urls.append(m)
+                for hk, hv in hdr_re.findall(out_all):
+                    if hk.strip() and hv.strip():
+                        captured_headers[hk.strip()] = hv.strip()
+                for hk, hv in auth_hdr_re.findall(out_all):
+                    if hk.strip() and hv.strip():
+                        captured_headers[hk.strip()] = hv.strip()
                 attempts.append({"strategy": s_name, "timed_out_window": True, "output": out_all[:800]})
                 if "pin_bypass" in out_all or "anti_frida_bypass" in out_all:
                     return {
@@ -663,6 +702,7 @@ def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_u
                         "strategy_succeeded": s_name,
                         "hook_script": hook_path,
                         "captured_urls": captured_urls,
+                        "captured_headers": captured_headers,
                         "attempts": attempts,
                     }
             except Exception as e:
@@ -675,6 +715,7 @@ def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_u
         "hook_script": hook_path,
         "frida_available": bool(frida_bin),
         "captured_urls": captured_urls,
+        "captured_headers": captured_headers,
         "attempts": attempts,
         "gadget_repack_recipe": {
             "description": "Inject libfrida-gadget.so into APK (or patch Smali System.loadLibrary(\"frida-gadget\")) when ptrace/frida-server is blocked.",

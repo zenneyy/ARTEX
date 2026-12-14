@@ -577,9 +577,6 @@ func ExportProgramProfileEnv(p *db.ProgramProfile, dryRun bool) []string {
 		} else {
 			env = append(env, "ARTEX_PROGRAM_ALLOW_RACE=0")
 		}
-		if strings.TrimSpace(p.Platform) != "" {
-			env = append(env, "ARTEX_PROGRAM_PLATFORM="+strings.TrimSpace(p.Platform))
-		}
 		if p.DryRun {
 			dryRun = true
 		}

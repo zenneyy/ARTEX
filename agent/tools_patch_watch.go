@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/honeyguard"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
@@ -141,6 +142,13 @@ func (t *ToolSet) patchWatchManage() actool.CoreTool {
 				if strings.HasPrefix(tgt, "http://") || strings.HasPrefix(tgt, "https://") {
 					if ok, reason := t.authorizeWebTarget(ctx, tgt); !ok {
 						return toolError("【范围安全拦截】" + reason), nil
+					}
+				} else if tgt != "" {
+					if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+						checkPayload, _ := json.Marshal(map[string]any{"local_path": tgt})
+						if reason, blocked := pp.ValidateToolCall("patch_watch_manage", checkPayload); blocked {
+							return toolError("【路径安全拦截】" + reason), nil
+						}
 					}
 				}
 				dk := strings.TrimSpace(in.DomainKind)
@@ -364,6 +372,11 @@ func mapVal(v any) map[string]any {
 func (t *ToolSet) CallPatchTool(ctx context.Context, toolName string, raw json.RawMessage) (string, bool, error) {
 	if t == nil {
 		return "", true, fmt.Errorf("nil ToolSet")
+	}
+	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+		if reason, blocked := pp.ValidateToolCall(toolName, raw); blocked {
+			return reason, true, nil
+		}
 	}
 	var tool actool.CoreTool
 	switch toolName {

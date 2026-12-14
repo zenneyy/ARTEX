@@ -171,6 +171,12 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	defer cleanup()
 
 	chatSys := chatSystemWith(agentKey, c.workDir, sessionWorkDir, ProfilePromptFrom(ctx))
+	if agentKey == "pentest" || agentKey == "retester" || agentKey == "auto" {
+		chatSys += StealthPromptBlock(EffectiveCapabilityProfile(0))
+		if fi := GetTaskBlackboard(0).RenderFailureIntelligencePrompt(""); fi != "" {
+			chatSys += fi
+		}
+	}
 	if c.vision() {
 		chatSys += visionGuidance
 	}

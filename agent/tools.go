@@ -201,6 +201,9 @@ func (t *ToolSet) FuzzMgr() *FuzzManager {
 func (t *ToolSet) APIFuzzMgr() *APIFuzzManager {
 	if t.apiFuzzMgr == nil {
 		t.apiFuzzMgr = NewAPIFuzzManager()
+		t.apiFuzzMgr.SetPrimitiveCallback(func(p Primitive, promote bool) {
+			t.persistPrimitive(0, p, promote)
+		})
 	}
 	return t.apiFuzzMgr
 }
@@ -874,6 +877,46 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 		if len(rs) > 0 {
 			out["recon_surface"] = rs
+		}
+	}
+	if pw := getPatchWatchStore(t); pw != nil && t.taskID > 0 {
+		pwCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srcs, _ := pw.ListWatchSources(pwCtx, t.taskID, false)
+		evs, _ := pw.ListDiffEvents(pwCtx, t.taskID, 0, 5)
+		sbom, _ := pw.ListTechSBOM(pwCtx, t.taskID)
+		if len(srcs) > 0 || len(evs) > 0 || len(sbom) > 0 {
+			enabledCnt := 0
+			for _, s := range srcs {
+				if s.Enabled {
+					enabledCnt++
+				}
+			}
+			unpatchedCnt := 0
+			for _, item := range sbom {
+				if item.PatchStatus == "unpatched" {
+					unpatchedCnt++
+				}
+			}
+			recentEvs := make([]map[string]any, 0, len(evs))
+			for _, ev := range evs {
+				recentEvs = append(recentEvs, map[string]any{
+					"id":              ev.ID,
+					"status":          ev.Status,
+					"severity":        ev.Severity,
+					"high_signal":     ev.HighSignalCount,
+					"regressions":     ev.RegressionCount,
+					"execution_state": ev.ExecutionState,
+					"child_task_id":   ev.ChildTaskID,
+				})
+			}
+			out["patch_watch"] = map[string]any{
+				"sources_total":        len(srcs),
+				"sources_enabled":      enabledCnt,
+				"sbom_total":           len(sbom),
+				"sbom_unpatched_count": unpatchedCnt,
+				"recent_events":        recentEvs,
+			}
 		}
 	}
 
@@ -2164,6 +2207,37 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 		}
 	}
 
+	// 5. Recoverable blocked / exhausted intents still under CapabilityProfile reopen budget
+	if t.ts != nil && t.taskID > 0 {
+		if iNodes, err := t.ts.ListByKind(db.KindIntent, 200); err == nil {
+			maxRecover := EffectiveCapabilityProfile(t.taskID).MaxBlockedAutoRecover
+			recoverable := 0
+			for _, n := range iNodes {
+				if n == nil {
+					continue
+				}
+				if n.State != "exhausted" && !(n.State == "blocked" && strings.TrimSpace(n.BlockedReason) != "") {
+					continue
+				}
+				cnt := 0
+				if len(n.Payload) > 0 {
+					var meta struct {
+						RecoverCount int `json:"recover_count"`
+					}
+					if json.Unmarshal(n.Payload, &meta) == nil {
+						cnt = meta.RecoverCount
+					}
+				}
+				if cnt < maxRecover {
+					recoverable++
+				}
+			}
+			if recoverable > 0 {
+				obligations = append(obligations, fmt.Sprintf("仍有 %d 条可恢复阻塞或中断意图尚未重开闭环", recoverable))
+			}
+		}
+	}
+
 	return strings.Join(obligations, "；")
 }
 
@@ -2420,7 +2494,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if msg := validateFindingEvidence(a.Severity, a.Evidence); msg != "" {
 			return actool.Errorf(msg), nil
 		}
-		if msg := validateMechanicalEvidence(a.Severity, a.Evidence); msg != "" {
+		if msg := validateMechanicalEvidenceForTask(t.taskID, a.Severity, a.Evidence); msg != "" {
 			return actool.Errorf(msg), nil
 		}
 		if t.ts == nil {

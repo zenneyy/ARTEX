@@ -212,8 +212,21 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 			var parsed map[string]any
 			_ = json.Unmarshal(respBytes, &parsed)
 			var ingested map[string]any
-			if strings.TrimSpace(in.IngestAs) != "" {
-				ingested, _ = t.processCLIScanOutput(ctx, in.IngestAs, respText, in.AssetID)
+			ingestTool := strings.TrimSpace(in.IngestAs)
+			if ingestTool == "" && strings.HasPrefix(strings.ToLower(ep), "/api/tools/") {
+				cand := strings.ToLower(strings.TrimPrefix(ep, "/api/tools/"))
+				if idx := strings.IndexByte(cand, '/'); idx > 0 {
+					cand = cand[:idx]
+				}
+				switch cand {
+				case "katana", "gau", "nuclei", "httpx", "nmap", "nmap_advanced", "rustscan", "masscan",
+					"whatweb", "wafw00f", "arjun", "ffuf", "dalfox", "sqlmap", "http_probe",
+					"subfinder", "amass", "feroxbuster", "dirsearch", "gobuster", "nikto", "wpscan", "trivy", "checkov":
+					ingestTool = cand
+				}
+			}
+			if ingestTool != "" {
+				ingested, _ = t.processCLIScanOutput(ctx, ingestTool, respText, in.AssetID)
 			}
 			return jsonResult(map[string]any{
 				"status":      "completed",

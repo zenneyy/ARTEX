@@ -199,12 +199,12 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			if pErr != nil {
 				return actool.Errorf(fmt.Sprintf("target rejected by scope/program guard: %v", pErr)), nil
 			}
-			defer relSlot()
+			relSlot()
 			if err := verifyProxiedTargetIPs(ctx, t.taskID, a.URL); err != nil {
 				return actool.Errorf(fmt.Sprintf("target rejected by RoE/SSRF guard: %v", err)), nil
 			}
 			if bURLTrim := strings.TrimSpace(a.BaselineURL); bURLTrim != "" && bURLTrim != strings.TrimSpace(a.URL) {
-				bRel, bErr := t.preflightProgramHTTP(WithProgramSlotHeld(ctx), preMethod, bURLTrim)
+				bRel, bErr := t.preflightProgramHTTP(ctx, preMethod, bURLTrim)
 				if bErr != nil {
 					return actool.Errorf(fmt.Sprintf("baseline_url rejected by scope/program guard: %v", bErr)), nil
 				}
@@ -213,7 +213,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("baseline_url rejected by RoE/SSRF guard: %v", err)), nil
 				}
 			}
-			client, err := t.buildHTTPClient(nil, false, a.Insecure, 30*time.Second)
+			client, err := t.buildValidatorHTTPClient(nil, false, a.Insecure, 30*time.Second)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("构建探针客户端失败: %v", err)), nil
 			}
@@ -289,7 +289,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			case "cors":
 				res = validators.RunCORS(ctx, client, a.URL, a.Param, token, spec)
 			case "generic_invariant":
-				res = runGenericInvariantDiff(ctx, client, a.URL, a.Method, a.Headers, a.Body, a.BaselineURL, a.BaselineHeaders, a.BaselineBody, a.ExpectStatus, a.ExpectContains, a.ExpectAbsent, a.ExpectHeader, a.MinDeltaMs, token)
+				res = runGenericInvariantDiff(ctx, client, a.URL, a.Method, a.Headers, a.Body, a.BaselineURL, a.BaselineHeaders, a.BaselineBody, a.ExpectStatus, a.ExpectContains, a.ExpectAbsent, a.ExpectHeader, a.MinDeltaMs, token, spec)
 			}
 
 			var regPrimID string
@@ -300,8 +300,14 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 					if pr.Hit && winTech == "" {
 						winTech = pr.Name
 					}
-					if !pr.Hit && firstErrSample == "" && (strings.Contains(pr.Detail, "WAF") || strings.Contains(pr.Detail, "模板引擎异常") || strings.Contains(pr.Detail, "SQL") || strings.Contains(pr.Detail, "301") || strings.Contains(pr.Detail, "302")) {
-						firstErrSample = pr.Detail
+					if !pr.Hit && firstErrSample == "" && strings.TrimSpace(pr.Detail) != "" {
+						dl := strings.ToLower(pr.Detail)
+						if strings.Contains(dl, "waf") || strings.Contains(pr.Detail, "模板引擎异常") ||
+							strings.Contains(dl, "sql") || strings.Contains(dl, "301") || strings.Contains(dl, "302") ||
+							strings.Contains(dl, "csp") || strings.Contains(dl, "redirect") || strings.Contains(dl, "429") ||
+							strings.Contains(dl, "403") || strings.Contains(dl, "syntax") {
+							firstErrSample = pr.Detail
+						}
 					}
 				}
 				if firstErrSample == "" && strings.TrimSpace(res.Note) != "" {
@@ -312,21 +318,30 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 					outcomeCls = FailRateLimited
 				} else if res.WAFBlocked {
 					outcomeCls = FailWAFBlock
-				} else if res.Verdict == validators.VerdictFail && firstErrSample != "" {
+				} else if res.Verdict != validators.VerdictPass && firstErrSample != "" {
 					if fcDiag := ClassifyFailure(0, nil, firstErrSample); fcDiag.Class != FailNone {
 						outcomeCls = fcDiag.Class
+					} else if strings.Contains(strings.ToLower(firstErrSample), "csp") {
+						outcomeCls = FailCSPOrSinkBlocked
 					} else if strings.Contains(firstErrSample, "WAF") {
 						outcomeCls = FailWAFBlock
-					} else if strings.Contains(firstErrSample, "模板引擎异常") {
+					} else if strings.Contains(firstErrSample, "模板引擎异常") || strings.Contains(firstErrSample, "未触发数据库错误签名") && strings.Contains(strings.ToLower(res.Note), "syntax") {
 						outcomeCls = FailSQLOrTemplateSyntax
 					}
 				}
+				valHost := extractHostFromRawURL(a.URL)
 				if outcomeCls != FailNone {
 					pivots := []string{"rotate_egress", "waf_evasion_encoding"}
-					directive := "Validator observed rate-limit/WAF blocking (" + firstErrSample + "); rotate egress or mutate encoding/Content-Type."
+					directive := "Validator observed blocking (" + firstErrSample + "); rotate egress or mutate encoding/Content-Type."
 					switch outcomeCls {
 					case FailRateLimited:
 						pivots = []string{"rotate_egress", "throttle_rps"}
+					case FailCSPOrSinkBlocked:
+						pivots = []string{"csp_script_gadget", "dangling_markup", "jsonp_bypass"}
+						directive = "Validator observed strict CSP (" + firstErrSample + "); test JSONP/script-gadget/base-uri vectors."
+					case FailRedirectAuthGate, FailRedirectMethodDrop, FailRedirectLoop:
+						pivots = []string{"refresh_session_auth", "preserve_307_method"}
+						directive = "Validator observed redirect barrier (" + firstErrSample + "); refresh auth or replay without auto-follow."
 					case FailSQLOrTemplateSyntax:
 						pivots = []string{"switch_sql_or_template_dialect", "adjust_quote_comment_balance"}
 						directive = "Validator observed domain syntax traceback (" + firstErrSample + "); adapt dialect/delimiters and re-probe."
@@ -337,6 +352,11 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 						Pivots:    pivots,
 						Directive: directive,
 					})
+					if outcomeCls == FailWAFBlock || outcomeCls == FailRateLimited {
+						tb.RecordInnerExhaustion(valHost, string(outcomeCls))
+					}
+				} else if res.Verdict == validators.VerdictPass {
+					tb.ClearInnerExhaustion(valHost)
 				}
 				tb.RecordAttemptOutcome(AttemptOutcome{
 					Host:            extractHostFromRawURL(a.URL),
@@ -625,7 +645,12 @@ func runGenericInvariantDiff(
 	expectContains, expectAbsent, expectHeader string,
 	minDeltaMs int,
 	token string,
+	opts ...validators.TargetSpec,
 ) *validators.Result {
+	var spec validators.TargetSpec
+	if len(opts) > 0 {
+		spec = opts[0]
+	}
 	res := &validators.Result{
 		Class:   "generic_invariant",
 		Token:   token,
@@ -643,29 +668,71 @@ func runGenericInvariantDiff(
 			m = http.MethodGet
 		}
 	}
+	rateLimitRetries := spec.RateRetryLimit
+	if rateLimitRetries < 0 {
+		rateLimitRetries = 0
+	} else if rateLimitRetries == 0 {
+		rateLimitRetries = 2
+	}
+	maxBackoffMs := spec.BackoffMaxMs
+	if maxBackoffMs <= 0 {
+		maxBackoffMs = 6000
+	}
 	doReq := func(rawURL, bodyStr string, hdrs map[string]string) (int, http.Header, string, int64, error) {
-		var rdr io.Reader
-		if bodyStr != "" && m != http.MethodGet && m != http.MethodHead {
-			rdr = strings.NewReader(bodyStr)
-		}
-		req, err := http.NewRequestWithContext(ctx, m, rawURL, rdr)
-		if err != nil {
-			return 0, nil, "", 0, err
-		}
-		for k, v := range hdrs {
-			if strings.TrimSpace(k) != "" {
-				req.Header.Set(k, v)
+		for attempt := 0; attempt <= rateLimitRetries; attempt++ {
+			var rdr io.Reader
+			if bodyStr != "" && m != http.MethodGet && m != http.MethodHead {
+				rdr = strings.NewReader(bodyStr)
 			}
+			req, err := http.NewRequestWithContext(ctx, m, rawURL, rdr)
+			if err != nil {
+				return 0, nil, "", 0, err
+			}
+			for k, v := range spec.Headers {
+				if strings.TrimSpace(k) != "" {
+					req.Header.Set(k, v)
+				}
+			}
+			for k, v := range hdrs {
+				if strings.TrimSpace(k) != "" {
+					req.Header.Set(k, v)
+				}
+			}
+			t0 := time.Now()
+			resp, err := client.Do(req)
+			ms := time.Since(t0).Milliseconds()
+			if err != nil {
+				return 0, nil, "", ms, err
+			}
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusTooManyRequests {
+				res.RateLimited = true
+				if attempt < rateLimitRetries {
+					delay := time.Duration(min(maxBackoffMs, 500*(1<<attempt))) * time.Millisecond
+					if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
+						if sec, serr := strconv.Atoi(ra); serr == nil && sec > 0 {
+							d := time.Duration(sec) * time.Second
+							if d > time.Duration(maxBackoffMs)*time.Millisecond {
+								d = time.Duration(maxBackoffMs) * time.Millisecond
+							}
+							delay = d
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return resp.StatusCode, resp.Header, string(b), ms, ctx.Err()
+					case <-time.After(delay):
+						continue
+					}
+				}
+			}
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable {
+				res.WAFBlocked = true
+			}
+			return resp.StatusCode, resp.Header, string(b), ms, nil
 		}
-		t0 := time.Now()
-		resp, err := client.Do(req)
-		ms := time.Since(t0).Milliseconds()
-		if err != nil {
-			return 0, nil, "", ms, err
-		}
-		defer resp.Body.Close()
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-		return resp.StatusCode, resp.Header, string(b), ms, nil
+		return 0, nil, "", 0, fmt.Errorf("generic invariant retries exhausted")
 	}
 
 	bURL := strings.TrimSpace(baselineURL)

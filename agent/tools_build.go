@@ -273,7 +273,7 @@ func (t *ToolSet) buildExtractAPISignatures() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("type extractor execution failed: %v", err),
@@ -552,7 +552,7 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 			var viabilityRes map[string]any
 			if doVerify && loopRes.HarnessBinary != "" {
 				viabilityScript := resolveSkillScript("skills", "build-engine", "scripts", "harness_viability_verifier.py")
-				vOut, _ := runPythonTool(ctx, filepath.Dir(loopRes.HarnessBinary), []string{viabilityScript, "--binary", loopRes.HarnessBinary, "--runs", "20", "--timeout", "5"}, nil)
+				vOut, _ := t.runTaskPythonTool(ctx, filepath.Dir(loopRes.HarnessBinary), []string{viabilityScript, "--binary", loopRes.HarnessBinary, "--runs", "20", "--timeout", "5"}, nil)
 				_ = json.Unmarshal(vOut, &viabilityRes)
 			}
 
@@ -618,7 +618,7 @@ func (t *ToolSet) javaBuildProject() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Java build interceptor failed: %v", err),
@@ -728,7 +728,7 @@ func (t *ToolSet) javaSynthesizeJazzerHarness() actool.CoreTool {
 			if doSanitizers {
 				sanitizerScript := resolveSkillScript("skills", "fuzz-brain", "scripts", "java_vuln_sanitizers.py")
 				sanDir := filepath.Join(in.OutDir, "sanitizers")
-				sOut, _ := runPythonTool(ctx, in.OutDir, []string{sanitizerScript, "--out-dir", sanDir}, nil)
+				sOut, _ := t.runTaskPythonTool(ctx, in.OutDir, []string{sanitizerScript, "--out-dir", sanDir}, nil)
 				_ = json.Unmarshal(sOut, &sanitizersRes)
 				if rawHooks, rErr := os.ReadFile(filepath.Join(sanDir, "ArtexSecurityHooks.java")); rErr == nil {
 					_ = os.WriteFile(filepath.Join(in.OutDir, "ArtexSecurityHooks.java"), rawHooks, 0o644)

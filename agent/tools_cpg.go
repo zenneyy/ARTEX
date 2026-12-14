@@ -57,7 +57,7 @@ func (t *ToolSet) cpgBuildWholeProgramGraph() actool.CoreTool {
 				args = append(args, "--compile-commands", in.CompileCommands)
 			}
 
-			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Call graph builder execution failed: %v", err),
@@ -124,7 +124,7 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 				args = append(args, "--sink-class", in.SinkClass)
 			}
 
-			out, err := runPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
+			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Interprocedural taint engine failed: %v", err),
@@ -160,7 +160,7 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 			// Step B: Rank and extract source slices
 			rankScript := resolveSkillScript("skills", "cpg-taint", "scripts", "taint_candidate_ranker.py")
 			rankOutJSON := filepath.Join(filepath.Dir(in.CallGraph), "ranked_taint_slices.json")
-			rankOut, _ := runPythonTool(ctx, filepath.Dir(in.CallGraph), []string{rankScript, "--taint-json", in.OutJSON, "--out-json", rankOutJSON}, nil)
+			rankOut, _ := t.runTaskPythonTool(ctx, filepath.Dir(in.CallGraph), []string{rankScript, "--taint-json", in.OutJSON, "--out-json", rankOutJSON}, nil)
 
 			var rankRes map[string]any
 			_ = json.Unmarshal(rankOut, &rankRes)
@@ -286,7 +286,7 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 				args = append(args, "--file", in.File)
 			}
 
-			out, err := runPythonTool(ctx, in.Dir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.Dir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("CPG analyzer execution failed: %v", err),
@@ -467,7 +467,7 @@ func (t *ToolSet) cpgExtractSemanticSlice() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			out, err := runPythonTool(ctx, "", args, nil)
+			out, err := t.runTaskPythonTool(ctx, "", args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Semantic slice extractor failed: %v", err),
@@ -558,7 +558,7 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Vulnerability hypothesis generator failed: %v", err),

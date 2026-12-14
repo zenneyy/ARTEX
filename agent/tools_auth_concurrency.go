@@ -55,7 +55,17 @@ func extractEndpointMethodsFromFile(path string) ([]endpointMethodSpec, error) {
 			case string:
 				addSpec(typed, "GET")
 			case map[string]any:
-				if u, ok := typed["url"].(string); ok {
+				u, _ := typed["url"].(string)
+				if u == "" {
+					u, _ = typed["route"].(string)
+				}
+				if u == "" {
+					u, _ = typed["href"].(string)
+				}
+				if u == "" {
+					u, _ = typed["path"].(string)
+				}
+				if u != "" {
 					m, _ := typed["method"].(string)
 					addSpec(u, m)
 				}
@@ -69,7 +79,7 @@ func extractEndpointMethodsFromFile(path string) ([]endpointMethodSpec, error) {
 		if target, ok := v["target"].(string); ok {
 			addSpec(target, "GET")
 		}
-		for _, key := range []string{"endpoints", "discovered_endpoints", "api_endpoints", "urls"} {
+		for _, key := range []string{"endpoints", "discovered_endpoints", "discovered_routes", "api_endpoints", "urls"} {
 			if list, ok := v[key].([]any); ok {
 				collectList(list)
 			}
@@ -187,12 +197,20 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to inspect endpoints_json for scope authorization: %v", err)})
 			}
-			for _, es := range endpointSpecs {
-				rel, pErr := t.preflightProgramHTTP(ctx, es.method, es.url)
+			for idx, es := range endpointSpecs {
+				preCtx := ctx
+				if idx > 0 {
+					preCtx = WithProgramSlotHeld(ctx)
+				}
+				rel, pErr := t.preflightProgramHTTP(preCtx, es.method, es.url)
 				if pErr != nil {
 					return jsonResult(map[string]any{"error": pErr.Error()})
 				}
-				rel()
+				if idx == 0 {
+					defer rel()
+				} else {
+					rel()
+				}
 			}
 
 			if in.OutJSON == "" {
@@ -307,6 +325,34 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 					},
 				}, true)
 				registeredPrimitives = append(registeredPrimitives, prim)
+			}
+			if t.taskID > 0 {
+				tb := GetTaskBlackboard(t.taskID)
+				var firstURL string
+				if len(endpointSpecs) > 0 {
+					firstURL = endpointSpecs[0].url
+				}
+				host := extractHostFromRawURL(firstURL)
+				if len(report.Findings) > 0 {
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						EndpointPattern: firstURL,
+						ToolName:        "web_test_auth_matrix",
+						Class:           FailAuthStale,
+						Success:         true,
+						Technique:       "auth_matrix_differential",
+					})
+					tb.RecordBreakthrough(host, "", firstURL, "web_test_auth_matrix", "auth_matrix_differential", "", "", "", "", "")
+				} else if report.Summary.TotalEndpointsEvaluated > 0 {
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						EndpointPattern: firstURL,
+						ToolName:        "web_test_auth_matrix",
+						Class:           FailNone,
+						Success:         true,
+						Technique:       "auth_matrix_clean",
+					})
+				}
 			}
 
 			return jsonResult(map[string]any{
@@ -543,6 +589,30 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				}, true)
 				registeredPrimitives = append(registeredPrimitives, prim)
 			}
+			if t.taskID > 0 {
+				tb := GetTaskBlackboard(t.taskID)
+				host := extractHostFromRawURL(in.URL)
+				if report.Summary.IsVulnerable {
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						EndpointPattern: in.URL,
+						ToolName:        "web_test_race_condition",
+						Class:           FailNone,
+						Success:         true,
+						Technique:       "last_byte_race_sync",
+					})
+					tb.RecordBreakthrough(host, "", in.URL, "web_test_race_condition", "last_byte_race_sync", "", "", "", "", "")
+				} else {
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						EndpointPattern: in.URL,
+						ToolName:        "web_test_race_condition",
+						Class:           FailNone,
+						Success:         false,
+						Technique:       "last_byte_race_sync",
+					})
+				}
+			}
 
 			return jsonResult(map[string]any{
 				"status":                "success",
@@ -655,6 +725,12 @@ func (t *ToolSet) webAuditEndpointAccess() actool.CoreTool {
 			}
 			out, err := t.runTaskPythonTool(ctx, filepath.Dir(reportFile), args, nil)
 			if err != nil {
+				if t.taskID > 0 {
+					fc := ClassifyFailure(0, nil, err.Error()+" "+string(out))
+					if fc.Class != FailNone {
+						GetTaskBlackboard(t.taskID).RecordFailure(fc)
+					}
+				}
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("audit execution failed: %v", err),
 					"output": string(out),
@@ -664,6 +740,57 @@ func (t *ToolSet) webAuditEndpointAccess() actool.CoreTool {
 			reportBytes, _ := os.ReadFile(reportFile)
 			var parsed map[string]any
 			_ = json.Unmarshal(reportBytes, &parsed)
+			if findingsRaw, ok := parsed["findings"].([]any); ok && len(findingsRaw) > 0 {
+				var regPrims []Primitive
+				for _, rf := range findingsRaw {
+					fm, _ := rf.(map[string]any)
+					if fm == nil {
+						continue
+					}
+					vuln, _ := fm["vulnerability"].(string)
+					ep, _ := fm["endpoint"].(string)
+					if ep == "" {
+						ep = in.URL
+					}
+					meth, _ := fm["method"].(string)
+					if meth == "" {
+						meth = in.Method
+					}
+					prim := t.persistPrimitive(in.AssetID, Primitive{
+						Class:      ClassAuthBypass,
+						Name:       fmt.Sprintf("%s: %s %s", vuln, meth, ep),
+						Confidence: "verified",
+						SourceNode: t.ownerNode,
+						AssetID:    in.AssetID,
+						Yields: []Capability{
+							{Type: "ACCESS", Key: "AUTHORIZATION_BYPASS", Value: fmt.Sprintf("%s %s", meth, ep)},
+						},
+						Context: map[string]any{
+							"url":      in.URL,
+							"method":   meth,
+							"finding":  fm,
+						},
+					}, true)
+					regPrims = append(regPrims, prim)
+				}
+				if parsed == nil {
+					parsed = map[string]any{}
+				}
+				parsed["registered_primitives"] = regPrims
+				if t.taskID > 0 {
+					host := extractHostFromRawURL(in.URL)
+					tb := GetTaskBlackboard(t.taskID)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						EndpointPattern: in.URL,
+						ToolName:        "web_audit_endpoint_access",
+						Class:           FailAuthStale,
+						Success:         true,
+						Technique:       "endpoint_access_differential",
+					})
+					tb.RecordBreakthrough(host, "", in.URL, "web_audit_endpoint_access", "endpoint_access_differential", "", "", "", "", "")
+				}
+			}
 
 			return jsonResult(parsed)
 		},

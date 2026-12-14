@@ -132,6 +132,16 @@ func (tm *TransactionManager) GetTransaction(txID string) (*Transaction, error) 
 	return tx, nil
 }
 
+func canonicalBackupPath(p string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	s = strings.TrimPrefix(s, "./")
+	s = strings.TrimLeft(s, "/")
+	if s == "" || s == "." {
+		return ""
+	}
+	return filepath.ToSlash(filepath.Clean(s))
+}
+
 // StageDiff parses and applies a multi-file, multi-hunk unified diff into the transaction's in-memory VFS.
 // Physical disk is completely untouched.
 func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageResult, error) {
@@ -182,11 +192,15 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 			origBytes = []byte{}
 		}
 
+		backupKey := canonicalBackupPath(targetPath)
+		if backupKey == "" {
+			backupKey = targetPath
+		}
 		// Save original in BackupManifest if not already recorded
-		if _, backedUp := tx.BackupManifest[targetPath]; !backedUp && fileExisted {
+		if _, backedUp := tx.BackupManifest[backupKey]; !backedUp && fileExisted {
 			h := sha256.Sum256(origBytes)
-			tx.BackupManifest[targetPath] = FileBackup{
-				Path:         targetPath,
+			tx.BackupManifest[backupKey] = FileBackup{
+				Path:         backupKey,
 				OriginalHash: hex.EncodeToString(h[:]),
 				Data:         origBytes,
 			}
@@ -357,8 +371,13 @@ func (tm *TransactionManager) CommitTransaction(txID string, createBackups bool)
 
 		// Create backup file if requested
 		if createBackups {
-			origPath := physPath + ".orig"
-			if origData, exists := tx.BackupManifest[relPath]; exists {
+			backupKey := canonicalBackupPath(relPath)
+			origData, exists := tx.BackupManifest[backupKey]
+			if !exists {
+				origData, exists = tx.BackupManifest[relPath]
+			}
+			if exists {
+				origPath := physPath + ".orig"
 				_ = os.WriteFile(origPath, origData.Data, 0o644)
 				res.BackupsCreated = append(res.BackupsCreated, origPath)
 			}
@@ -407,7 +426,11 @@ func (tm *TransactionManager) RollbackTransaction(txID string) error {
 	// If transaction was already committed to disk, restore physical files from BackupManifest
 	if tx.Status == TxCommitted {
 		for relPath, backup := range tx.BackupManifest {
-			physPath := filepath.Join(tx.ProjectDir, filepath.FromSlash(relPath))
+			canon := canonicalBackupPath(relPath)
+			if canon == "" {
+				canon = relPath
+			}
+			physPath := filepath.Join(tx.ProjectDir, filepath.FromSlash(canon))
 			if len(backup.Data) > 0 {
 				_ = os.WriteFile(physPath, backup.Data, 0o644)
 			} else {

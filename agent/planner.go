@@ -250,6 +250,8 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 			b.WriteString(fmt.Sprintf("\n- 【CRS 利用原语确证】高置信原语已入库（%s）—— 请检查 blackboard ready_chains 并优先派发利用链武器化与 L3/L4 影响证明意图。", ev.Detail))
 		case "crs_breakthrough":
 			b.WriteString(fmt.Sprintf("\n- 【闭环突破广播】已有工具/worker 成功突破目标屏障（%s）—— 请在后续探索和验证意图中优先沿用该已证实有效的绕过策略/请求头/编码/通道，勿再重复失效打法。", ev.Detail))
+		case "patch_diff":
+			b.WriteString(fmt.Sprintf("\n- 【Stage 1 补丁变更告警】检测到新补丁/版本发布语义差异（%s）—— 请优先派发 target_version_recon 判定目标是否 unpatched/patched，并执行 patch_execute_loop 验证 Draft A（历史 N-day）与 Draft B（新补丁回归）。", ev.Detail))
 		case "autopilot_stall":
 			b.WriteString(fmt.Sprintf("\n- 【Autopilot 探索停滞唤醒】%s —— 请排查当前收敛瓶颈，借助 blackboard_break_plateau / 多维攻击链或新侦察视角打开突破口。", ev.Detail))
 		case "coverage_gap":
@@ -562,6 +564,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				}
 			}
 			situational += autoStr + fmt.Sprintf("\n\n【OODA 探索停滞破局指令】：%s 请优先调用 `blackboard_break_plateau`（strategy=%q）切换攻击向量。", ooda.Reasoning, ooda.BreakthroughAction)
+		case StateExploitVerified:
+			situational += fmt.Sprintf("\n\n【OODA 验证收拢检查】：%s 请核查是否还有未覆盖攻击面、未证明到 L3/L4 影响或未做语义补丁/变体扩展的资产。", ooda.Reasoning)
 		}
 	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时

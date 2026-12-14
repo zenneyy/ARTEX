@@ -285,11 +285,11 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
     region = str(env_creds.get("AWS_DEFAULT_REGION") or "us-east-1")
     regions = [region] + [r for r in ("us-east-1", "us-west-2", "eu-west-1", "ap-southeast-1") if r != region]
     ident = _aws_signed_get(f"https://sts.{regions[0]}.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15", env_creds, "sts")
-    # Paginated IAM ListRoles
+    # Paginated IAM ListRoles (bounded to 20 pages / 1000 roles)
     discovered_roles = []
     roles_res = {"status": 0}
     marker = ""
-    for _ in range(3):
+    for _ in range(20):
         m_q = f"&Marker={urllib.parse.quote(marker)}" if marker else ""
         roles_res = _aws_signed_get(f"https://iam.amazonaws.com/?Action=ListRoles&Version=2010-05-08&MaxItems=50{m_q}", env_creds, "iam")
         if roles_res.get("status") != 200:
@@ -301,9 +301,9 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
         marker = _extract_xml_tag(rb, "Marker")
         if not marker:
             break
-    discovered_roles = list(dict.fromkeys(discovered_roles))[:25]
+    discovered_roles = list(dict.fromkeys(discovered_roles))[:200]
     role_policies = {}
-    for r_arn in discovered_roles[:8]:
+    for r_arn in discovered_roles[:50]:
         r_name = r_arn.rsplit("/", 1)[-1]
         if not r_name:
             continue
@@ -326,11 +326,11 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
     assumed_hop_creds = []
     visited_arns = {caller_arn} if caller_arn else set()
     bfs = deque()
-    for r_arn in (assume_roles or []) + discovered_roles[:8]:
+    for r_arn in (assume_roles or []) + discovered_roles:
         if r_arn and r_arn not in visited_arns:
             bfs.append((r_arn, env_creds, 1, caller_arn or "root_creds"))
 
-    while bfs and len(assume_pivots) < 16:
+    while bfs and len(assume_pivots) < 64:
         r_arn, cur_creds, hop_depth, parent_arn = bfs.popleft()
         if not r_arn or r_arn in visited_arns or hop_depth > max(1, max_depth):
             continue
@@ -349,11 +349,11 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
                 "AWS_SESSION_TOKEN": new_st,
                 "AWS_DEFAULT_REGION": regions[0],
             }
-            sub_roles_res = _aws_signed_get("https://iam.amazonaws.com/?Action=ListRoles&Version=2010-05-08&MaxItems=25", hop_creds, "iam")
+            sub_roles_res = _aws_signed_get("https://iam.amazonaws.com/?Action=ListRoles&Version=2010-05-08&MaxItems=50", hop_creds, "iam")
             sub_s3_res = _aws_signed_get("https://s3.amazonaws.com/", hop_creds, "s3")
             sub_roles = []
             if sub_roles_res.get("status") == 200:
-                sub_roles = re.findall(r"<Arn>(arn:aws:iam::[^<]+)</Arn>", sub_roles_res.get("body", ""))[:8]
+                sub_roles = re.findall(r"<Arn>(arn:aws:iam::[^<]+)</Arn>", sub_roles_res.get("body", ""))
                 for sr in sub_roles:
                     if sr and sr not in visited_arns and sr not in discovered_roles:
                         discovered_roles.append(sr)
@@ -377,7 +377,7 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
                 "region": regions[0],
             })
             if hop_depth < max_depth and new_ak and new_sk:
-                for sr in sub_roles[:4]:
+                for sr in sub_roles:
                     if sr not in visited_arns:
                         bfs.append((sr, hop_creds, hop_depth + 1, assumed_arn))
 

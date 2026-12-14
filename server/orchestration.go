@@ -289,43 +289,160 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				seenSources[id] = true
 				sourceIDs = append(sourceIDs, id)
 			}
-			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
-			var pin *int64
+			// Shared inherited task spawning (preserves ParentRef, SourceTaskIDs, CompanyIDs,
+			// LLMProfileIDs, ProgramProfile/RPS, CapabilityLevel, StealthMode).
+			var explicitLLMs []int64
 			if id := parseProfileID(a.LLMProfileID); id > 0 {
 				if _, ok := s.loadProfileConfig(id); !ok {
 					return actool.Errorf(fmt.Sprintf("LLM 配置 #%d 不存在或未设置 API Key", id)), nil
 				}
-				pin = &id
-			} else if a.ParentRef != "" {
-				if pt, ok := s.m.Task(a.ParentRef); ok {
-					pin = pt.LLMProfileID
-				}
+				explicitLLMs = []int64{id}
 			}
-			var llmIDs []int64
-			if pin != nil {
-				llmIDs = []int64{*pin}
+			var parentID int64
+			if strings.TrimSpace(a.ParentRef) != "" {
+				parentID, _ = strconv.ParseInt(strings.TrimSpace(a.ParentRef), 10, 64)
 			}
-			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
+			t, err := s.spawnInheritedTask(parentID, inheritedTaskOpts{
+				Description:          a.Description,
+				Goal:                 a.Goal,
+				ParentRefOverride:    strings.TrimSpace(a.ParentRef),
 				SourceTaskIDs:        sourceIDs,
-				LLMProfileIDs:        llmIDs,
+				LLMProfileIDs:        explicitLLMs,
 				TimeoutSeconds:       a.TimeoutSeconds,
 				PlanHeartbeatSeconds: a.PlanHeartbeatSeconds,
+				SeedFirstIntent:      a.SeedFirstIntent,
 			})
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			if a.ParentRef != "" {
-				t.ParentRef = a.ParentRef
-				if id, e := strconv.ParseInt(t.ID, 10, 64); e == nil {
-					_ = s.m.PG().SetParentRef(id, a.ParentRef)
-				}
-			}
-			// 共享的建后流程,与 HTTP 建任务(server.go createTask)复用同一段 launchTask:
-			// seed + 后台可见地做目标分解(第0轮/LLM步骤/逐条goal) + engine.Run。
-			// seed_first_intent 默认 false(标准先规划再执行);简单任务可开启直接下发一 work 测试。
-			s.launchTask(t, a.Description+" "+a.Goal, a.SeedFirstIntent)
 			return actool.Text(fmt.Sprintf("task created: %s", t.ID)), nil
 		})
+}
+
+type inheritedTaskOpts struct {
+	Name                 string
+	Description          string
+	Goal                 string
+	ParentRefOverride    string
+	CompanyID            *int64
+	SourceTaskIDs        []int64
+	LLMProfileIDs        []int64
+	TimeoutSeconds       int
+	PlanHeartbeatSeconds int
+	SeedText             string
+	SeedFirstIntent      bool
+}
+
+func (s *Server) spawnInheritedTask(parentTaskID int64, opts inheritedTaskOpts) (*Task, error) {
+	if s == nil || s.m == nil {
+		return nil, fmt.Errorf("server manager unavailable")
+	}
+	parentRef := strings.TrimSpace(opts.ParentRefOverride)
+	if parentRef == "" && parentTaskID > 0 {
+		parentRef = strconv.FormatInt(parentTaskID, 10)
+	}
+	var parentTask *Task
+	if parentRef != "" {
+		if pt, ok := s.m.Task(parentRef); ok {
+			parentTask = pt
+		}
+	}
+
+	seenSrc := map[int64]bool{}
+	var srcIDs []int64
+	addSrc := func(id int64) {
+		if id > 0 && !seenSrc[id] && len(srcIDs) < db.MaxTaskSourceCount {
+			seenSrc[id] = true
+			srcIDs = append(srcIDs, id)
+		}
+	}
+	for _, id := range opts.SourceTaskIDs {
+		addSrc(id)
+	}
+	if parentTaskID > 0 {
+		addSrc(parentTaskID)
+	}
+	if parentTask != nil {
+		for _, sid := range parentTask.SourceTaskIDs {
+			addSrc(sid)
+		}
+	}
+
+	seenComp := map[int64]bool{}
+	var compIDs []int64
+	addComp := func(id int64) {
+		if id > 0 && !seenComp[id] {
+			seenComp[id] = true
+			compIDs = append(compIDs, id)
+		}
+	}
+	if opts.CompanyID != nil {
+		addComp(*opts.CompanyID)
+	}
+	if parentTask != nil {
+		for _, cid := range parentTask.CompanyIDs {
+			addComp(cid)
+		}
+	}
+
+	llmIDs := append([]int64(nil), opts.LLMProfileIDs...)
+	if len(llmIDs) == 0 && parentTask != nil {
+		if len(parentTask.LLMProfileIDs) > 0 {
+			llmIDs = append(llmIDs, parentTask.LLMProfileIDs...)
+		} else if parentTask.LLMProfileID != nil {
+			llmIDs = []int64{*parentTask.LLMProfileID}
+		}
+	}
+
+	var capLevel int
+	var stealthMode string
+	if parentTask != nil {
+		capLevel = parentTask.CapabilityLevel
+		stealthMode = parentTask.StealthMode
+	}
+
+	var progProf *db.ProgramProfile
+	if s.m.pg != nil && parentTaskID > 0 {
+		if pp, found, err := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(parentTaskID, 10)); err == nil && found && pp != nil && !pp.IsZero() {
+			progProf = pp
+		}
+	}
+
+	t, err := s.m.CreateTaskWithOptions(opts.Description, opts.Goal, db.TaskCreateOptions{
+		Name:                 opts.Name,
+		SourceTaskIDs:        srcIDs,
+		CompanyIDs:           compIDs,
+		LLMProfileIDs:        llmIDs,
+		TimeoutSeconds:       opts.TimeoutSeconds,
+		PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
+		ProgramProfile:       progProf,
+		CapabilityLevel:      capLevel,
+		StealthMode:          stealthMode,
+	})
+	if err != nil {
+		return nil, err
+	}
+	childID, _ := strconv.ParseInt(t.ID, 10, 64)
+	if parentRef != "" {
+		t.ParentRef = parentRef
+		if childID > 0 && s.m.PG() != nil {
+			_ = s.m.PG().SetParentRef(childID, parentRef)
+		}
+	}
+	if progProf != nil && !progProf.IsZero() && childID > 0 {
+		agent.RegisterTaskProgramProfile(childID, progProf)
+		agent.ConfigureProgramRPS(childID, progProf.RPS)
+	}
+	seedText := strings.TrimSpace(opts.SeedText)
+	if seedText == "" {
+		seedText = opts.Description + " " + opts.Goal
+	} else {
+		seedText = seedText + " " + opts.Description
+	}
+	if s.engine != nil {
+		s.launchTask(t, seedText, opts.SeedFirstIntent)
+	}
+	return t, nil
 }
 
 func (s *Server) toolPauseTask() actool.CoreTool {

@@ -87,7 +87,12 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 	// 绑定表里没有它的行，按绑定过滤会把整套工具全过滤掉）。
 	base := tsx.PlanReviewTools()
 
-	sysPrompt := planReviewSystem(agentKey, spec.Goal, c.workDir, spec.WorkDir)
+	sysPrompt := planReviewSystem(agentKey, spec.Goal, c.workDir, spec.WorkDir) + StealthPromptBlock(EffectiveCapabilityProfile(spec.TaskID))
+	if spec.TaskID > 0 {
+		if fi := GetTaskBlackboard(spec.TaskID).RenderFailureIntelligencePrompt(""); fi != "" {
+			sysPrompt += fi
+		}
+	}
 	system, boundary := deferredSystem(sysPrompt, DeferredInfo{})
 	opts := agentcore.Options{
 		Provider:       c.prov,

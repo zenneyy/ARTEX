@@ -104,14 +104,29 @@ def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "def
     }
 
 
-def audit_kubelet(host: str, port: int = 10250) -> dict:
-    for p in (port, 10255):
-        for scheme in ("https", "http"):
-            for ep in ("/pods", "/runningpods/"):
-                pods = _http_get(f"{scheme}://{host}:{p}{ep}")
-                if pods.get("status") == 200 and ('"PodList"' in pods.get("body", "") or '"items"' in pods.get("body", "")):
-                    return {"url": pods["url"], "port": p, "unauth_pods_exposed": True, "sample": pods["body"][:400]}
-    return {"unauth_pods_exposed": False}
+def audit_kubelet(host: str, port: int = 10250, bearer_token: str = "") -> dict:
+    hdr_sets = [("unauth", {"User-Agent": "ARTEX-K8sAudit/1.0"})]
+    if bearer_token:
+        hdr_sets.append(("bearer", {"User-Agent": "ARTEX-K8sAudit/1.0", "Authorization": f"Bearer {bearer_token}"}))
+    for auth_kind, hdrs in hdr_sets:
+        for p in (port, 10255):
+            for scheme in ("https", "http"):
+                for ep in ("/pods", "/runningpods/", "/metrics"):
+                    pods = _http_get(f"{scheme}://{host}:{p}{ep}", headers=hdrs)
+                    if pods.get("status") == 200 and (
+                        '"PodList"' in pods.get("body", "")
+                        or '"items"' in pods.get("body", "")
+                        or (ep == "/metrics" and ("kubelet_" in pods.get("body", "") or "go_" in pods.get("body", "")))
+                    ):
+                        return {
+                            "url": pods["url"],
+                            "port": p,
+                            "auth_mode": auth_kind,
+                            "unauth_pods_exposed": auth_kind == "unauth",
+                            "pods_exposed": True,
+                            "sample": pods["body"][:400],
+                        }
+    return {"unauth_pods_exposed": False, "pods_exposed": False}
 
 
 def audit_etcd(host: str, port: int = 2379) -> dict:
@@ -207,7 +222,7 @@ def main():
     res = {
         "status": "completed",
         "apiserver": audit_apiserver(apiserver_url, token, namespace) if apiserver_url else {},
-        "kubelet": audit_kubelet(host, int(cfg.get("kubelet_port") or 10250)) if host else {},
+        "kubelet": audit_kubelet(host, int(cfg.get("kubelet_port") or 10250), token) if host else {},
         "etcd": audit_etcd(host, int(cfg.get("etcd_port") or 2379)) if host else {},
         "docker_tcp": audit_docker_tcp(host, int(cfg.get("docker_port") or 2375)) if host else {},
         "container_posture": audit_local_container_escape_posture() if cfg.get("check_local_posture") else {},

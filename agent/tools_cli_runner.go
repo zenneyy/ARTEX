@@ -352,37 +352,76 @@ func buildCLIArgsForTool(toolName, target, ua string, evasive bool, extra []stri
 }
 
 func (t *ToolSet) cliNativeFailover(ctx context.Context, toolName, scopeURL string, assetID int64) (actool.Result, error) {
+	host := extractHostFromRawURL(scopeURL)
+	var tb *TaskBlackboard
+	var hostIntel HostIntelligenceSummary
 	if t.taskID > 0 {
-		GetTaskBlackboard(t.taskID).RecordFailure(FailureClassification{
+		tb = GetTaskBlackboard(t.taskID)
+		tb.RecordFailure(FailureClassification{
 			Class:     FailMissingDep,
 			Pivots:    []string{"native_go_validator_failover"},
 			Directive: fmt.Sprintf("CLI binary %s missing; automatically running ARTEX native Go failover.", toolName),
 		})
+		if host != "" {
+			hostIntel = tb.QueryHostIntelligence(host, scopeURL)
+		}
 	}
-	client, err := t.buildHTTPClient(nil, false, true, 12*time.Second)
+	client, err := t.buildValidatorHTTPClient(nil, false, true, 12*time.Second)
 	if err != nil {
 		return jsonResult(map[string]any{"status": "failover_error", "tool": toolName, "error": err.Error()})
 	}
+	capProf := EffectiveCapabilityProfile(t.taskID)
+	spec := validators.TargetSpec{
+		WAFVendor:        hostIntel.KnownWAF,
+		AdaptiveWAFWaves: capProf.ValidatorWAFWaves,
+		AdaptiveCSPWaves: capProf.ValidatorCSPWaves,
+		DOMCandidates:    capProf.ValidatorDOMCandidates,
+		RateRetryLimit:   capProf.ValidatorRateRetries,
+		BackoffMaxMs:     capProf.ValidatorBackoffMaxMs,
+		StealthMode:      capProf.StealthMode,
+	}
 	tok := validators.NewToken()
 	findings := []map[string]any{}
+	recordHit := func(r *validators.Result, pClass PrimitiveClass) {
+		if r == nil || r.Verdict != validators.VerdictPass {
+			return
+		}
+		marker := MintValidationMarkerWithNonce(t.taskID, "validate", r.Token)
+		findings = append(findings, map[string]any{
+			"class":  r.Class,
+			"marker": marker,
+			"note":   r.Note,
+		})
+		t.persistPrimitive(assetID, Primitive{
+			Class:      pClass,
+			Name:       fmt.Sprintf("Native Failover [%s/%s] on %s", toolName, r.Class, scopeURL),
+			Confidence: "verified",
+			SourceNode: t.ownerNode,
+			AssetID:    assetID,
+			Yields:     []Capability{{Type: "VULN_PROOF", Key: strings.ToUpper(r.Class), Value: marker}},
+			Context:    map[string]any{"url": scopeURL, "source": "cli_native_failover_" + toolName, "marker": marker},
+		}, true)
+		if tb != nil && host != "" {
+			tb.RecordAttemptOutcome(AttemptOutcome{
+				Host:            host,
+				WAFVendor:       hostIntel.KnownWAF,
+				EndpointPattern: scopeURL,
+				ToolName:        "cli_failover_" + toolName,
+				Class:           FailWAFBlock,
+				Success:         true,
+				Technique:       "native_" + r.Class,
+			})
+			tb.RecordBreakthrough(host, hostIntel.KnownWAF, scopeURL, "cli_failover_"+toolName, "native_"+r.Class, "", "", "", "", "")
+		}
+	}
 	switch toolName {
 	case "dalfox":
-		if r := validators.RunXSS(ctx, client, scopeURL, "q", tok); r != nil && r.Verdict == validators.VerdictPass {
-			findings = append(findings, map[string]any{"class": r.Class, "marker": MintValidationMarkerWithNonce(t.taskID, "validate", r.Token)})
-		}
+		recordHit(validators.RunXSS(ctx, client, scopeURL, "q", tok, validators.XSSOptions{Browser: true, ProxyURL: t.egressProxy, Spec: &spec}), ClassXSS)
 	case "sqlmap":
-		if r := validators.RunSQLi(ctx, client, scopeURL, "id", tok); r != nil && r.Verdict == validators.VerdictPass {
-			findings = append(findings, map[string]any{"class": r.Class, "marker": MintValidationMarkerWithNonce(t.taskID, "validate", r.Token)})
-		}
+		recordHit(validators.RunSQLi(ctx, client, scopeURL, "id", tok, spec), ClassArbitraryRead)
 	default:
-		for _, r := range []*validators.Result{
-			validators.RunCORS(ctx, client, scopeURL, "", tok),
-			validators.RunAuthBypass(ctx, client, scopeURL, "", tok),
-		} {
-			if r != nil && r.Verdict == validators.VerdictPass {
-				findings = append(findings, map[string]any{"class": r.Class, "marker": MintValidationMarkerWithNonce(t.taskID, "validate", r.Token)})
-			}
-		}
+		recordHit(validators.RunCORS(ctx, client, scopeURL, "", tok, spec), ClassAuthBypass)
+		recordHit(validators.RunAuthBypass(ctx, client, scopeURL, "", tok, spec), ClassAuthBypass)
 	}
 	return jsonResult(map[string]any{
 		"status":   "completed_via_native_failover",

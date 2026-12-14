@@ -535,6 +535,8 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 			}
 
 			if toolName == "file_upload_probe" {
+				// Release the outer slot so runHexStrikeFileUploadProbes acquires & releases its own slot cleanly at MaxConcurrent=1.
+				rel()
 				return t.runHexStrikeFileUploadProbes(ctx, in.Target, in.AssetID)
 			}
 			binPath, lookErr := exec.LookPath(toolName)

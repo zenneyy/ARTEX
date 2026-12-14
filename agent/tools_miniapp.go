@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
@@ -129,69 +130,131 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 			ingestedEndpoints := 0
 			ingestedSecrets := 0
 			if reportDoc != nil {
-				if rt := t.CRSRuntime(); rt != nil {
-					for _, k := range []string{"endpoints", "routes"} {
-						if arr, ok := reportDoc[k].([]any); ok {
-							for _, item := range arr {
-								var epURL string
-								switch v := item.(type) {
-								case string:
-									epURL = strings.TrimSpace(v)
-								case map[string]any:
-									epURL, _ = v["url"].(string)
-									if epURL == "" {
-										epURL, _ = v["path"].(string)
+				rt := t.CRSRuntime()
+				for _, k := range []string{"endpoints", "routes"} {
+					if arr, ok := reportDoc[k].([]any); ok {
+						for _, item := range arr {
+							var epURL string
+							switch v := item.(type) {
+							case string:
+								epURL = strings.TrimSpace(v)
+							case map[string]any:
+								epURL, _ = v["url"].(string)
+								if epURL == "" {
+									epURL, _ = v["path"].(string)
+								}
+							}
+							if epURL != "" {
+								norm := epURL
+								if !strings.HasPrefix(norm, "http://") && !strings.HasPrefix(norm, "https://") && !strings.HasPrefix(norm, "/") {
+									if !strings.Contains(norm, "/") || strings.ContainsAny(norm, " \t\r\n") {
+										norm = ""
+									} else {
+										norm = "/" + strings.TrimLeft(norm, "/")
 									}
 								}
-								if epURL != "" {
-									norm := epURL
-									if !strings.HasPrefix(norm, "http://") && !strings.HasPrefix(norm, "https://") && !strings.HasPrefix(norm, "/") {
-										if !strings.Contains(norm, "/") || strings.ContainsAny(norm, " \t\r\n") {
-											norm = ""
-										} else {
-											norm = "/" + strings.TrimLeft(norm, "/")
+								if norm != "" {
+									if strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") {
+										if _, added, _ := t.ingestDiscoveredEndpoint(ctx, norm, "GET", "miniapp_audit", nil, false, ""); added {
+											ingestedEndpoints++
+											continue
 										}
 									}
-									if norm != "" && rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: norm, Source: "miniapp_audit"}) {
+									if rt != nil && rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: norm, Source: "miniapp_audit"}) {
 										ingestedEndpoints++
 									}
 								}
 							}
 						}
 					}
-					if sideRaw, sErr := os.ReadFile(rawSidecarPath); sErr == nil {
-						var rawSecs []map[string]any
-						if json.Unmarshal(sideRaw, &rawSecs) == nil {
-							for _, mObj := range rawSecs {
-								kind, _ := mObj["type"].(string)
-								val, _ := mObj["value"].(string)
-								if strings.TrimSpace(val) == "" || strings.Contains(val, "***") {
-									continue
-								}
-								hdr, hVal := kind, val
-								if strings.EqualFold(kind, "jwt") && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "bearer ") {
-									hdr = "Authorization"
-									hVal = "Bearer " + strings.TrimSpace(val)
-								}
-								if rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: hdr, Value: hVal}) {
+				}
+				if sideRaw, sErr := os.ReadFile(rawSidecarPath); sErr == nil {
+					var rawSecs []map[string]any
+					if json.Unmarshal(sideRaw, &rawSecs) == nil {
+						for _, mObj := range rawSecs {
+							kind, _ := mObj["type"].(string)
+							val, _ := mObj["value"].(string)
+							if strings.TrimSpace(val) == "" || strings.Contains(val, "***") {
+								continue
+							}
+							hdr, hVal := kind, val
+							if strings.EqualFold(kind, "jwt") && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "bearer ") {
+								hdr = "Authorization"
+								hVal = "Bearer " + strings.TrimSpace(val)
+							}
+							if rt != nil && rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: hdr, Value: hVal}) {
+								ingestedSecrets++
+							}
+							t.persistPrimitive(0, Primitive{
+								Class:      ClassInfoLeak,
+								Name:       fmt.Sprintf("MiniApp Secret Exposure (%s)", kind),
+								Confidence: "verified",
+								SourceNode: t.ownerNode,
+								Yields:     []Capability{{Type: "SECRET", Key: strings.ToUpper(kind), Value: hdr}},
+								Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "type": kind},
+							}, true)
+						}
+					}
+				} else if secs, ok := reportDoc["secrets"].([]any); ok {
+					for _, item := range secs {
+						if mObj, ok := item.(map[string]any); ok {
+							kind, _ := mObj["type"].(string)
+							val, _ := mObj["value"].(string)
+							if strings.TrimSpace(val) == "" {
+								val, _ = mObj["snippet"].(string)
+							}
+							if val != "" && !strings.Contains(val, "***") {
+								if rt != nil && rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: kind, Value: val}) {
 									ingestedSecrets++
 								}
+								t.persistPrimitive(0, Primitive{
+									Class:      ClassInfoLeak,
+									Name:       fmt.Sprintf("MiniApp Secret Exposure (%s)", kind),
+									Confidence: "observed",
+									SourceNode: t.ownerNode,
+									Yields:     []Capability{{Type: "SECRET", Key: strings.ToUpper(kind), Value: kind}},
+									Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "type": kind},
+								}, false)
 							}
 						}
-					} else if secs, ok := reportDoc["secrets"].([]any); ok {
-						for _, item := range secs {
-							if mObj, ok := item.(map[string]any); ok {
-								kind, _ := mObj["type"].(string)
-								val, _ := mObj["value"].(string)
-								if strings.TrimSpace(val) == "" {
-									val, _ = mObj["snippet"].(string)
+					}
+				}
+				if store := getPatchWatchStore(t); store != nil {
+					for _, depKey := range []string{"dependencies", "packages", "osv_vulnerabilities"} {
+						if arr, ok := reportDoc[depKey].([]any); ok {
+							for _, item := range arr {
+								dm, _ := item.(map[string]any)
+								if dm == nil {
+									continue
 								}
-								if val != "" && !strings.Contains(val, "***") && rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: kind, Value: val}) {
-									ingestedSecrets++
+								prod, _ := dm["name"].(string)
+								if prod == "" {
+									prod, _ = dm["package"].(string)
+								}
+								ver, _ := dm["version"].(string)
+								if strings.TrimSpace(prod) != "" {
+									_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
+										TaskID:      t.taskID,
+										Domain:      a.AppID,
+										Ecosystem:   "npm",
+										Product:     prod,
+										Version:     ver,
+										SourceProbe: "miniapp_audit",
+										PatchStatus: "unknown",
+									})
 								}
 							}
 						}
 					}
+				}
+				if t.ts != nil && (ingestedEndpoints > 0 || ingestedSecrets > 0) {
+					_, _ = t.ts.AddNode(db.KindFact, map[string]any{
+						"summary":            fmt.Sprintf("MiniApp 静态审计完成（%s）：endpoints=%d secrets=%d", abs, ingestedEndpoints, ingestedSecrets),
+						"source":             "miniapp_audit",
+						"appid":              a.AppID,
+						"ingested_endpoints": ingestedEndpoints,
+						"ingested_secrets":   ingestedSecrets,
+					}, 0, "active", "miniapp_audit", nil)
 				}
 			}
 			resMap := map[string]any{

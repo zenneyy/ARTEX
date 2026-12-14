@@ -102,6 +102,7 @@ export function PatchVersionTab({ taskId }: { taskId: string }) {
                   [{item.ecosystem || "web"}] {item.product} {item.version || "(unknown)"} · {item.domain}
                 </div>
                 <div className="flex items-center gap-2">
+                  {item.asset_id > 0 && <Badge variant="secondary">资产 #{item.asset_id}</Badge>}
                   <span className="text-muted-foreground">{item.source_probe}</span>
                   <Badge variant="outline">{item.patch_status}</Badge>
                 </div>

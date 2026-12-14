@@ -1,7 +1,8 @@
 "use client";
 
 import * as React from "react";
-import { RefreshCw, Radar, Play, Plus, Trash2, GitCompare } from "lucide-react";
+import Link from "next/link";
+import { RefreshCw, Radar, Play, Plus, Trash2, GitCompare, KeyRound } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -14,7 +15,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { PatchDiffEvent, PatchSemanticFinding, PatchWatchDiffDetail, PatchWatchSource } from "@/lib/types";
+import type { PatchDiffEvent, PatchSemanticFinding, PatchWatchDiffDetail, PatchWatchSettings, PatchWatchSource } from "@/lib/types";
 
 export default function PatchWatchPage() {
   const [sources, setSources] = React.useState<PatchWatchSource[]>([]);
@@ -29,6 +30,13 @@ export default function PatchWatchPage() {
   const [targetRef, setTargetRef] = React.useState("");
   const [intervalSec, setIntervalSec] = React.useState("300");
   const [credId, setCredId] = React.useState("");
+  const [autoExecuteNew, setAutoExecuteNew] = React.useState(false);
+  const [disableFallbackNew, setDisableFallbackNew] = React.useState(false);
+
+  // Patch Watch GitHub Token & Fallback Settings
+  const [pwSettings, setPwSettings] = React.useState<PatchWatchSettings | null>(null);
+  const [ghTokenInput, setGhTokenInput] = React.useState("");
+  const [savingSettings, setSavingSettings] = React.useState(false);
 
   // Adhoc diff analyzer
   const [adhocDomain, setAdhocDomain] = React.useState("web_plugin");
@@ -42,9 +50,16 @@ export default function PatchWatchPage() {
   const loadAll = React.useCallback(async () => {
     setLoading(true);
     try {
-      const [srcs, evs] = await Promise.all([api.patchWatchSources(), api.patchWatchEvents()]);
+      const [srcs, evs, stgs] = await Promise.all([
+        api.patchWatchSources(),
+        api.patchWatchEvents(),
+        api.patchWatchSettings().catch(() => null),
+      ]);
       setSources(srcs);
       setEvents(evs);
+      if (stgs) {
+        setPwSettings(stgs);
+      }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "加载补丁监测失败");
     } finally {
@@ -66,8 +81,10 @@ export default function PatchWatchPage() {
         target_url_or_ref: targetRef.trim(),
         poll_interval_sec: Number(intervalSec) || 300,
         auth_cred_id: credId ? Number(credId) : 0,
+        locator_json: disableFallbackNew ? { disable_vulnintel_token_fallback: true } : undefined,
         enabled: true,
         auto_draft: true,
+        auto_execute: autoExecuteNew,
       });
       toast.success("已添加并启用监测源");
       setName("");
@@ -122,6 +139,29 @@ export default function PatchWatchPage() {
       await onSelectEvent(id);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "执行失败");
+    }
+  }
+
+  async function onSaveSettings(opts?: { fallback?: boolean; clearToken?: boolean }) {
+    setSavingSettings(true);
+    try {
+      const payload: { github_token?: string; use_vulnintel_github_fallback?: boolean } = {};
+      if (opts?.clearToken) {
+        payload.github_token = "-";
+      } else if (ghTokenInput.trim()) {
+        payload.github_token = ghTokenInput.trim();
+      }
+      if (typeof opts?.fallback === "boolean") {
+        payload.use_vulnintel_github_fallback = opts.fallback;
+      }
+      const next = await api.updatePatchWatchSettings(payload);
+      setPwSettings(next);
+      setGhTokenInput("");
+      toast.success("Patch Watch GitHub 凭据策略已保存");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "保存设置失败");
+    } finally {
+      setSavingSettings(false);
     }
   }
 
@@ -206,7 +246,63 @@ export default function PatchWatchPage() {
                 <div className="flex items-end">
                   <Button type="submit" className="w-full"><Plus className="mr-1 size-4" /> 添加</Button>
                 </div>
+                <div className="flex flex-wrap items-center gap-6 md:col-span-6 pt-1 text-xs">
+                  <label className="flex items-center gap-2">
+                    <Switch checked={autoExecuteNew} onCheckedChange={setAutoExecuteNew} />
+                    <span>自动闭环执行 (AutoExecute：活跃任务直推 / 终态派继承子任务)</span>
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <Switch checked={disableFallbackNew} onCheckedChange={setDisableFallbackNew} />
+                    <span>禁用意图 GitHub 回退 Token</span>
+                  </label>
+                </div>
               </form>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="pb-3">
+              <CardTitle className="flex items-center gap-2 text-sm">
+                <KeyRound className="size-4" /> GitHub Allowlist 凭据与回退策略
+              </CardTitle>
+              <CardDescription className="text-xs">
+                独立加密存储专用 `patch_watch_github_token`（仅允许向官方 HTTPS GitHub 域名发送，重定向自动剥离），可选按开关回退只读 `vulnintel` Token。
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="flex flex-wrap items-center gap-3 text-xs">
+              <div className="flex items-center gap-2">
+                <Badge variant={pwSettings?.github_token_set ? "default" : "outline"}>
+                  专用 Token: {pwSettings?.github_token_set ? "已配置(Vault)" : "未设置"}
+                </Badge>
+                <Badge variant={pwSettings?.vulnintel_github_token_set ? "secondary" : "outline"}>
+                  VulnIntel Token: {pwSettings?.vulnintel_github_token_set ? "可用" : "无"}
+                </Badge>
+              </div>
+              <label className="flex items-center gap-2">
+                <Switch
+                  checked={pwSettings?.use_vulnintel_github_fallback ?? true}
+                  disabled={savingSettings}
+                  onCheckedChange={(v) => void onSaveSettings({ fallback: v })}
+                />
+                <span>允许回退使用 VulnIntel GitHub Token</span>
+              </label>
+              <div className="flex items-center gap-1.5">
+                <Input
+                  type="password"
+                  placeholder="输入新 GitHub Token..."
+                  value={ghTokenInput}
+                  onChange={(e) => setGhTokenInput(e.target.value)}
+                  className="h-8 w-56 text-xs"
+                />
+                <Button size="sm" variant="outline" disabled={savingSettings || !ghTokenInput.trim()} onClick={() => void onSaveSettings()}>
+                  保存 Token
+                </Button>
+                {pwSettings?.github_token_set && (
+                  <Button size="sm" variant="ghost" disabled={savingSettings} onClick={() => void onSaveSettings({ clearToken: true })}>
+                    清除
+                  </Button>
+                )}
+              </div>
             </CardContent>
           </Card>
 
@@ -229,8 +325,17 @@ export default function PatchWatchPage() {
                   <CardDescription className="truncate font-mono text-xs">{src.target_url_or_ref}</CardDescription>
                 </CardHeader>
                 <CardContent className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="space-y-0.5">
+                  <div className="space-y-1 text-xs">
                     <div>版本/摘要: <span className="font-mono">{src.current_version || "-"}</span></div>
+                    <div className="flex items-center gap-2 text-muted-foreground">
+                      <span>自动执行:</span>
+                      <Switch
+                        checked={Boolean(src.auto_execute)}
+                        onCheckedChange={(checked) => {
+                          void api.updatePatchWatchSource(src.id, { auto_execute: checked }).then(() => loadAll());
+                        }}
+                      />
+                    </div>
                     {src.last_error && <div className="text-red-500">错误: {src.last_error}</div>}
                   </div>
                   <div className="flex gap-1.5">
@@ -265,8 +370,17 @@ export default function PatchWatchPage() {
                     <span className="font-medium text-sm">Event #{ev.id} ({ev.diff_kind})</span>
                     <Badge variant={ev.regression_count > 0 ? "destructive" : "secondary"}>{ev.status}</Badge>
                   </div>
-                  <div className="mt-1 text-muted-foreground text-xs">
-                    高信号 {ev.high_signal_count} · 回归 {ev.regression_count} · {ev.execution_state}
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-muted-foreground text-xs">
+                    <span>高信号 {ev.high_signal_count} · 回归 {ev.regression_count} · {ev.execution_state}</span>
+                    {ev.child_task_id && ev.child_task_id > 0 && (
+                      <Link
+                        href={`/function/tasks/detail?id=${ev.child_task_id}`}
+                        className="font-mono text-primary underline"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        子任务 #{ev.child_task_id}
+                      </Link>
+                    )}
                   </div>
                 </button>
               ))}
@@ -275,7 +389,14 @@ export default function PatchWatchPage() {
 
           <Card className="lg:col-span-2">
             <CardHeader>
-              <CardTitle className="text-base">语义 Delta 与 Draft A / Draft B 草案验证</CardTitle>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <CardTitle className="text-base">语义 Delta 与 Draft A / Draft B 草案验证</CardTitle>
+                {selectedDetail?.event?.child_task_id && selectedDetail.event.child_task_id > 0 && (
+                  <Link href={`/function/tasks/detail?id=${selectedDetail.event.child_task_id}`} className="text-xs font-mono text-primary underline">
+                    跳转执行子任务 #{selectedDetail.event.child_task_id} →
+                  </Link>
+                )}
+              </div>
             </CardHeader>
             <CardContent className="space-y-4">
               {!selectedDetail ? (

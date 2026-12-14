@@ -21,6 +21,7 @@ type DifferentialFuzzRequest struct {
 	Method           string            `json:"method,omitempty"`            // Mode=http (default GET/POST)
 	Headers          map[string]string `json:"headers,omitempty"`           // Mode=http
 	CLIArgsTemplate  string            `json:"cli_args_template,omitempty"` // Mode=cli_arg/file (uses {input}/{file})
+	Env              []string          `json:"-"`                           // Optional scoped runtime env (ARTEX_PROGRAM_*, capability)
 	CorpusDir        string            `json:"corpus_dir,omitempty"`
 	PoVSeed          string            `json:"pov_seed,omitempty"`
 	MaxInputs        int               `json:"max_inputs,omitempty"`
@@ -105,6 +106,7 @@ func RunDifferentialFuzz(ctx context.Context, req DifferentialFuzzRequest) (*Dif
 	execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 		Program: sandbox.ResolvePythonBin(),
 		Args:    args,
+		Env:     req.Env,
 		Timeout: 5 * time.Minute,
 	})
 	if err != nil {

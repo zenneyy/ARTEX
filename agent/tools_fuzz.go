@@ -90,7 +90,7 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 				if in.CompileCommands != "" {
 					epArgs = append(epArgs, "--compile-commands", in.CompileCommands)
 				}
-				if epOut, epErr := runPythonTool(ctx, in.ProjectDir, epArgs, nil); epErr == nil {
+				if epOut, epErr := t.runTaskPythonTool(ctx, in.ProjectDir, epArgs, nil); epErr == nil {
 					if json.Unmarshal(epOut, &epAnalysis) == nil {
 						if in.Header == "" {
 							if h, _ := epAnalysis["header"].(string); h != "" {
@@ -131,7 +131,7 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 				args = append(args, "--is-cpp")
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("harness generator failed: %v", err),
@@ -661,7 +661,7 @@ func (t *ToolSet) fuzzCorpusForge() actool.CoreTool {
 				args = append(args, in.Tokens...)
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("corpus forge failed: %v", err),
@@ -851,7 +851,7 @@ func (t *ToolSet) fuzzDistillCorpus() actool.CoreTool {
 				args = append(args, "--binary", in.Binary)
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Corpus distiller failed: %v", err),
@@ -924,7 +924,7 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 				return jsonResult(map[string]any{"error": "must provide seed or corpus"})
 			}
 
-			out, err := runPythonTool(ctx, filepath.Dir(in.Binary), append([]string{scriptPath}, args...), nil)
+			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.Binary), append([]string{scriptPath}, args...), nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Coverage bitmap engine failed: %v", err),
@@ -1087,7 +1087,7 @@ func (t *ToolSet) fuzzCMPMutate() actool.CoreTool {
 				args = append(args, "--cmp-spec", in.CMPSpec)
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("cmp_directed_mutator failed: %v", err),

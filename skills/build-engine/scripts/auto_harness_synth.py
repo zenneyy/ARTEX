@@ -195,14 +195,15 @@ def compile_and_link_harness(
     for d in manifest.get("definitions", []):
         def_flags.append(f"-D{d}")
 
-    # Include project objects or sources
+    # Include project objects or sources + extra_sources without dropping base objects/sources
     link_items = []
-    if extra_sources:
-        link_items.extend(extra_sources)
-    elif manifest.get("objects"):
-        link_items.extend(manifest.get("objects", []))
-    elif manifest.get("sources"):
-        link_items.extend(manifest.get("sources", []))
+    seen_items = set()
+    base_list = manifest.get("objects") or manifest.get("sources") or []
+    for item in list(base_list) + list(extra_sources or []):
+        s_item = str(item).strip()
+        if s_item and s_item not in seen_items:
+            seen_items.add(s_item)
+            link_items.append(s_item)
 
     lib_flags = manifest.get("libraries", [])
 

@@ -311,16 +311,21 @@ def guarded_urlopen(
     method: str = "",
     profile: dict | None = None,
     allow_internal: bool | None = None,
-    skip_dns: bool = False,
+    skip_dns: bool | None = None,
+    proxy: str = "",
 ):
     target_url = req_or_url.full_url if hasattr(req_or_url, "full_url") else str(req_or_url)
     eff_method = method or (req_or_url.get_method() if hasattr(req_or_url, "get_method") else "GET")
     eff_profile = profile if profile is not None else _env_program_profile()
-    enforce_program_profile(target_url, method=eff_method, profile=eff_profile, allow_internal=allow_internal, skip_dns=skip_dns)
+    eff_proxy = (proxy or "").strip()
+    eff_skip_dns = bool(eff_proxy) if skip_dns is None else bool(skip_dns)
+    enforce_program_profile(target_url, method=eff_method, profile=eff_profile, allow_internal=allow_internal, skip_dns=eff_skip_dns)
     if eff_profile and eff_profile.get("handle") and hasattr(req_or_url, "add_header"):
         if not req_or_url.has_header("X-bug-bounty") and not req_or_url.has_header("X-Bug-Bounty"):
             req_or_url.add_header("X-Bug-Bounty", str(eff_profile["handle"]))
-    handlers = [ScopedRedirectHandler(profile=eff_profile, allow_internal=allow_internal, skip_dns=skip_dns)]
+    handlers = [ScopedRedirectHandler(profile=eff_profile, allow_internal=allow_internal, skip_dns=eff_skip_dns)]
+    if eff_proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}))
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
     opener = urllib.request.build_opener(*handlers)

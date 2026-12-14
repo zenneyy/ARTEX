@@ -147,14 +147,22 @@ var toolPathRules = map[string]toolPathSpec{
 	"build_java_ingest":            {readKeys: []string{"project_dir"}, writeKeys: []string{"out_dir"}},
 	"build_java_harness":           {readKeys: []string{"project_dir"}, writeKeys: []string{"out_dir"}},
 	"build_verify_harness":         {readKeys: []string{"binary", "harness_binary", "corpus_dir"}, writeKeys: []string{"out_dir"}},
-	"remediation_synthesize_patch": {readKeys: []string{"source_file", "trace_file", "project_dir"}, writeKeys: []string{"out_dir", "patch_path"}},
-	"remediation_verify_patch":     {readKeys: []string{"project_dir", "source_file", "pov_script"}, writeKeys: []string{"out_dir", "log_file"}},
-	"remediation_diff_apply":       {readKeys: []string{"project_dir", "patch_file"}, writeKeys: []string{"out_dir", "target_file"}},
-	"vfs_read":                     {readKeys: []string{"path", "file_path", "base_dir"}},
-	"vfs_write":                    {writeKeys: []string{"path", "file_path", "base_dir"}},
-	"vfs_diff":                     {readKeys: []string{"base_dir"}},
-	"vfs_commit":                   {writeKeys: []string{"base_dir", "dest_dir"}},
-	"vfs_rollback":                 {readKeys: []string{"base_dir"}},
+	"remediation_synthesise_patch":        {readKeys: []string{"source_file", "trace_file", "project_dir"}, writeKeys: []string{"out_dir", "patch_path"}},
+	"remediation_synthesize_patch":        {readKeys: []string{"source_file", "trace_file", "project_dir"}, writeKeys: []string{"out_dir", "patch_path"}},
+	"remediation_verify_patch":            {readKeys: []string{"project_dir", "source_file", "pov_script"}, writeKeys: []string{"out_dir", "log_file"}},
+	"remediation_verify_dual_criteria":    {readKeys: []string{"project_dir", "source_file", "pov_script", "target_binary", "binary"}, writeKeys: []string{"out_dir", "log_file"}},
+	"remediation_diff_apply":              {readKeys: []string{"project_dir", "patch_file"}, writeKeys: []string{"out_dir", "target_file"}},
+	"remediation_apply_patch":             {readKeys: []string{"project_dir", "patch_file", "source_file"}, writeKeys: []string{"out_dir", "target_file"}},
+	"vfs_read":                            {readKeys: []string{"path", "file_path", "base_dir"}},
+	"vfs_write":                           {writeKeys: []string{"path", "file_path", "base_dir"}},
+	"vfs_diff":                            {readKeys: []string{"base_dir"}},
+	"vfs_commit":                          {writeKeys: []string{"base_dir", "dest_dir"}},
+	"vfs_rollback":                        {readKeys: []string{"base_dir"}},
+	"vfs_begin_transaction":               {readKeys: []string{"base_dir", "project_dir"}, writeKeys: []string{"out_dir"}},
+	"vfs_stage_patch":                     {readKeys: []string{"base_dir", "project_dir", "patch_file"}, writeKeys: []string{"path", "file_path"}},
+	"vfs_inspect_staged":                  {readKeys: []string{"base_dir"}},
+	"vfs_commit_transaction":              {writeKeys: []string{"base_dir", "dest_dir"}},
+	"vfs_rollback_transaction":            {readKeys: []string{"base_dir"}},
 	"cpg_build":                             {readKeys: []string{"project_dir", "source_dir"}, writeKeys: []string{"out_dir", "out_json", "db_path"}},
 	"cpg_query":                             {readKeys: []string{"cpg_path", "db_path", "source_dir"}},
 	"cpg_taint_trace":                       {readKeys: []string{"cpg_path", "source_dir"}, writeKeys: []string{"out_json"}},
@@ -169,18 +177,25 @@ var toolPathRules = map[string]toolPathSpec{
 	"cpg_analyze_root_cause":                {readKeys: []string{"source_file"}},
 	"remediation_differential_fuzz":         {readKeys: []string{"unpatched_binary", "patched_binary", "corpus_dir", "pov_seed", "unpatched_file", "patched_file"}, writeKeys: []string{"out_dir"}},
 	"fuzz_build_sanitizer_matrix":  {readKeys: []string{"project_dir", "binary"}, writeKeys: []string{"out_dir"}},
-	"fuzz_start":                   {readKeys: []string{"binary", "corpus_dir", "dict_path"}, writeKeys: []string{"artifact_dir", "out_dir"}},
-	"fuzz_forge_corpus":            {readKeys: []string{"project_dir", "seed_dir"}, writeKeys: []string{"out_dir", "corpus_dir"}},
-	"fuzz_distill_corpus":          {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"out_dir"}},
-	"fuzz_coverage_bitmap":         {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"out_json", "out_dir"}},
-	"fuzz_cmp_mutate":              {readKeys: []string{"binary", "seed_file"}, writeKeys: []string{"out_dir"}},
-	"fuzz_grammar_extract":         {readKeys: []string{"project_dir", "sample_dir"}, writeKeys: []string{"out_path", "dict_path"}},
-	"fuzz_grammar_gen":             {readKeys: []string{"grammar_file"}, writeKeys: []string{"out_dir"}},
-	"fuzz_protocol_daemon":         {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"artifact_dir"}},
-	"debugger_inspect_crash":       {readKeys: []string{"binary", "crash_file", "trace_file"}, writeKeys: []string{"out_json", "out_dir"}},
-	"concolic_solve":               {readKeys: []string{"binary", "seed_file", "project_dir"}, writeKeys: []string{"out_dir", "out_json"}},
-	"forge_build_exploit":          {readKeys: []string{"binary", "crash_file"}, writeKeys: []string{"out_path", "out_dir"}},
-	"forge_verify_pov":             {readKeys: []string{"binary", "pov_file", "script_path"}, writeKeys: []string{"out_dir"}},
+	"fuzz_start":                           {readKeys: []string{"binary", "corpus_dir", "dict_path"}, writeKeys: []string{"artifact_dir", "out_dir"}},
+	"fuzz_start_daemon":                    {readKeys: []string{"binary", "corpus_dir", "dict_path"}, writeKeys: []string{"artifact_dir", "out_dir"}},
+	"fuzz_forge_corpus":                    {readKeys: []string{"project_dir", "seed_dir"}, writeKeys: []string{"out_dir", "corpus_dir"}},
+	"fuzz_distill_corpus":                  {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"out_dir"}},
+	"fuzz_coverage_bitmap":                 {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"out_json", "out_dir"}},
+	"fuzz_cmp_mutate":                      {readKeys: []string{"binary", "seed_file"}, writeKeys: []string{"out_dir"}},
+	"fuzz_grammar_extract":                 {readKeys: []string{"project_dir", "sample_dir"}, writeKeys: []string{"out_path", "dict_path"}},
+	"fuzz_extract_dictionary":              {readKeys: []string{"project_dir", "sample_dir"}, writeKeys: []string{"out_path", "dict_path", "out_dict"}},
+	"fuzz_grammar_gen":                     {readKeys: []string{"grammar_file"}, writeKeys: []string{"out_dir"}},
+	"fuzz_protocol_daemon":                 {readKeys: []string{"binary", "corpus_dir"}, writeKeys: []string{"artifact_dir"}},
+	"debugger_inspect_crash":               {readKeys: []string{"binary", "crash_file", "trace_file"}, writeKeys: []string{"out_json", "out_dir"}},
+	"debugger_triage_binary":               {readKeys: []string{"binary", "crash_file", "trace_file", "payload"}, writeKeys: []string{"out_json", "out_dir"}},
+	"concolic_solve":                       {readKeys: []string{"binary", "seed_file", "project_dir"}, writeKeys: []string{"out_dir", "out_json"}},
+	"forge_concolic_solve_path":            {readKeys: []string{"binary", "seed_file", "project_dir", "corpus_dir"}, writeKeys: []string{"out_dir", "out_json"}},
+	"forge_build_exploit":                  {readKeys: []string{"binary", "crash_file"}, writeKeys: []string{"out_path", "out_dir"}},
+	"forge_synthesize_pov":                 {readKeys: []string{"binary", "crash_file", "project_dir"}, writeKeys: []string{"out_path", "out_dir"}},
+	"forge_verify_pov":                     {readKeys: []string{"binary", "pov_file", "script_path"}, writeKeys: []string{"out_dir"}},
+	"forge_synthesize_exploit_layout":      {readKeys: []string{"binary", "pov_file", "script_path"}, writeKeys: []string{"out_dir", "out_path"}},
+	"cli_ingest_scan_output":               {readKeys: []string{"file_path"}},
 	"forge_check_mitigations":      {readKeys: []string{"binary"}},
 	"report_export_sarif":          {readKeys: []string{"input_json", "source_dir"}, writeKeys: []string{"out_path", "out_file"}},
 	"report_generate":              {readKeys: []string{"work_dir", "evidence_dir"}, writeKeys: []string{"out_path", "out_file", "out_dir"}},
@@ -213,6 +228,11 @@ var toolPathRules = map[string]toolPathSpec{
 	"hexstrike_c2_msf":             {writeKeys: []string{"out_file", "out_dir"}},
 	"miniapp_unpack":               {readKeys: []string{"pkg_path"}, writeKeys: []string{"out_dir"}},
 	"miniapp_audit":                {readKeys: []string{"source_dir", "dir"}},
+}
+
+// ValidateToolCall validates raw tool JSON parameters against this PathPolicy confinement boundary.
+func (p PathPolicy) ValidateToolCall(toolName string, rawInput json.RawMessage) (string, bool) {
+	return p.validateToolCall(toolName, rawInput)
 }
 
 func (p PathPolicy) validateToolCall(toolName string, rawInput json.RawMessage) (string, bool) {
@@ -402,9 +422,17 @@ func (p PathPolicy) matchesDenied(rawPath, baseDir string) (bool, string) {
 			continue
 		}
 		if !filepath.IsAbs(dClean) {
-			// Avoid binding relative denied entries like "crs_checkpoint.json" to arbitrary process CWD.
 			slashCand := strings.ToLower(filepath.ToSlash(absCand))
 			slashD := strings.ToLower(filepath.ToSlash(filepath.Clean(dClean)))
+			// POSIX-rooted denied paths (e.g. "/etc/shadow" evaluated on Windows) must match suffix/path segments,
+			// not arbitrary workspace basenames like "<task>/shadow".
+			if strings.HasPrefix(slashD, "/") {
+				if strings.HasSuffix(slashCand, slashD) || strings.Contains(slashCand, slashD+"/") {
+					return true, fmt.Sprintf("拒绝访问平台密钥/敏感配置路径: %s", rawPath)
+				}
+				continue
+			}
+			// Avoid binding relative denied entries like "crs_checkpoint.json" to arbitrary process CWD.
 			if strings.HasSuffix(slashCand, "/"+slashD) || strings.EqualFold(filepath.Base(absCand), dClean) {
 				return true, fmt.Sprintf("拒绝访问平台密钥/敏感配置路径: %s", rawPath)
 			}

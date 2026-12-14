@@ -61,9 +61,13 @@ func TriggerTaskBreakthrough(ctx context.Context, ts *db.ExplorationStore, as *d
 			}
 		}
 	}
-	if ts == nil || intentCreated || len(injected) > 0 {
+	if ts == nil || len(injected) > 0 {
 		tb.ResetStagnation()
 		res["stagnation_reset"] = true
+	} else if intentCreated {
+		// Record progress timestamp without prematurely erasing stagnation history until real yield lands.
+		res["stagnation_reset"] = false
+		res["breakthrough_dispatched"] = true
 	} else {
 		res["stagnation_reset"] = false
 	}
@@ -460,9 +464,11 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 	}
 
 	if ts != nil {
-		// Prevent infinite chain re-dispatch if an intent referencing this primitive already completed or is still active
+		// Prevent infinite chain re-dispatch while allowing transient blocked/exhausted retries up to ChainBridgeAttempts.
 		if nodes, nerr := ts.ListByKind(db.KindIntent, 200); nerr == nil {
 			marker := "primitive " + matchedChain.GoalPrimitive.ID
+			finishedAttempts := 0
+			var lastFinished *db.Node
 			for _, n := range nodes {
 				if !strings.Contains(string(n.Payload), marker) {
 					continue
@@ -474,16 +480,35 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 					out["note"] = "weaponization intent already active"
 					return out, nil
 				}
-				if n.State == "done" || n.State == "exhausted" || n.State == "blocked" || n.State == "stopped" {
+				if n.State == "done" {
 					tb.MarkChainSettled(matchedChain.GoalPrimitive.ID)
 					pg.UpdateState(matchedChain.GoalPrimitive.ID, "consumed")
 					return map[string]any{
-						"status":              "already_settled",
-						"goal_primitive":      matchedChain.GoalPrimitive,
-						"settled_by_intent":   n.ID,
+						"status":               "already_settled",
+						"goal_primitive":       matchedChain.GoalPrimitive,
+						"settled_by_intent":    n.ID,
 						"settled_intent_state": n.State,
 					}, nil
 				}
+				if n.State == "exhausted" || n.State == "blocked" || n.State == "stopped" {
+					finishedAttempts++
+					lastFinished = n
+				}
+			}
+			maxChainAttempts := EffectiveCapabilityProfile(taskID).ChainBridgeAttempts
+			if maxChainAttempts <= 0 {
+				maxChainAttempts = 1
+			}
+			if finishedAttempts >= maxChainAttempts && lastFinished != nil {
+				tb.MarkChainSettled(matchedChain.GoalPrimitive.ID)
+				pg.UpdateState(matchedChain.GoalPrimitive.ID, "consumed")
+				return map[string]any{
+					"status":               "already_settled",
+					"goal_primitive":       matchedChain.GoalPrimitive,
+					"settled_by_intent":    lastFinished.ID,
+					"settled_intent_state": lastFinished.State,
+					"attempts_exhausted":   finishedAttempts,
+				}, nil
 			}
 		}
 

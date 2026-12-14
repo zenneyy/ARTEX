@@ -75,7 +75,7 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 				}
 			}
 
-			out, err := runPythonTool(ctx, "", cmdArgs, nil)
+			out, err := t.runTaskPythonTool(ctx, "", cmdArgs, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("headless debugger failed: %v", err),

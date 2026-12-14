@@ -105,6 +105,29 @@ func runBurpMCPTool(ctx context.Context, mcpTool string, argsMap map[string]any)
 	return runBurpMCPToolWithEnv(ctx, mcpTool, argsMap, nil)
 }
 
+func isBurpConnectivityFailure(errMsg string, probeDoc map[string]any) bool {
+	if probeDoc != nil {
+		if ce, ok := probeDoc["connectivity_error"].(bool); ok {
+			return ce
+		}
+		if stStr, _ := probeDoc["status"].(string); strings.EqualFold(stStr, "offline") ||
+			strings.EqualFold(stStr, "unreachable") || strings.EqualFold(stStr, "diagnostic") {
+			return true
+		}
+	}
+	low := strings.ToLower(errMsg)
+	for _, tok := range []string{
+		"connection refused", "connection reset", "timed out", "timeout",
+		"eof", "unreachable", "offline", "proxy_only", "burp_rest_error",
+		"mcp_error", "broken pipe", "network is unreachable", "failed to connect",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
 func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, argsMap map[string]any, allowProbeWhenOpen bool) ([]byte, error) {
 	if isBurpCircuitOpen() && !allowProbeWhenOpen && !isLocalBurpTool(mcpTool) {
 		return nil, fmt.Errorf("burp circuit open")
@@ -115,7 +138,9 @@ func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, ar
 	}
 	out, err := runBurpMCPToolWithEnv(ctx, mcpTool, argsMap, extraEnv)
 	if err != nil {
-		tripBurpCircuit(t, mcpTool, err.Error()+" "+string(out))
+		if isBurpConnectivityFailure(err.Error()+" "+string(out), nil) {
+			tripBurpCircuit(t, mcpTool, err.Error()+" "+string(out))
+		}
 		return out, err
 	}
 	if len(out) > 0 {
@@ -131,7 +156,9 @@ func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, ar
 				if reason == "" {
 					reason = "status=" + stStr
 				}
-				tripBurpCircuit(t, mcpTool, reason)
+				if isBurpConnectivityFailure(reason, probeDoc) {
+					tripBurpCircuit(t, mcpTool, reason)
+				}
 				return out, fmt.Errorf("burp MCP %s returned %s: %s", mcpTool, stStr, reason)
 			}
 			if mcpTool == "burp_status" && stStr != "" &&
@@ -166,8 +193,8 @@ func extractRawHTTPRequestPath(rawReq string) string {
 	return "/"
 }
 
-// authorizeRawHTTPTarget validates host/port/scheme + raw HTTP request-line path against scope, intercept rules, SSRF rules, ProgramProfile, and rate limit.
-func (t *ToolSet) authorizeRawHTTPTarget(ctx context.Context, host string, port int, useHTTPS bool, rawReq string) (bool, string) {
+// authorizeRawHTTPTargetHeld validates and holds a ProgramProfile slot until caller invokes the returned release func.
+func (t *ToolSet) authorizeRawHTTPTargetHeld(ctx context.Context, host string, port int, useHTTPS bool, rawReq string) (bool, func(), string) {
 	firstLine, _, _ := strings.Cut(strings.ReplaceAll(rawReq, "\r\n", "\n"), "\n")
 	parts := strings.Fields(strings.TrimSpace(firstLine))
 	method := "GET"
@@ -178,32 +205,68 @@ func (t *ToolSet) authorizeRawHTTPTarget(ctx context.Context, host string, port 
 	targetURL := buildTargetURLFromHost(host, port, useHTTPS, reqPath)
 	rel, err := t.preflightProgramHTTP(ctx, method, targetURL)
 	if err != nil {
-		return false, err.Error()
+		return false, func() {}, err.Error()
 	}
-	rel()
 	if vErr := verifyProxiedTargetIPs(ctx, t.taskID, targetURL); vErr != nil {
-		return false, vErr.Error()
+		rel()
+		return false, func() {}, vErr.Error()
 	}
-	return true, ""
+	return true, rel, ""
 }
 
-// authorizeWebTargets validates every non-empty URL in targets via preflightProgramHTTP and SSRF IP verification.
-func (t *ToolSet) authorizeWebTargets(ctx context.Context, targets []string) (bool, string) {
+// authorizeRawHTTPTarget validates host/port/scheme + raw HTTP request-line path against scope, intercept rules, SSRF rules, ProgramProfile, and rate limit.
+func (t *ToolSet) authorizeRawHTTPTarget(ctx context.Context, host string, port int, useHTTPS bool, rawReq string) (bool, string) {
+	ok, rel, reason := t.authorizeRawHTTPTargetHeld(ctx, host, port, useHTTPS, rawReq)
+	if rel != nil {
+		rel()
+	}
+	return ok, reason
+}
+
+// authorizeWebTargetsHeld validates every non-empty URL in targets and holds 1 ProgramProfile slot for the tool call duration.
+func (t *ToolSet) authorizeWebTargetsHeld(ctx context.Context, targets []string) (bool, func(), string) {
+	var holdRel func()
 	for _, raw := range targets {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
 		}
-		rel, err := t.preflightProgramHTTP(ctx, "GET", trimmed)
-		if err != nil {
-			return false, err.Error()
+		preCtx := ctx
+		if holdRel != nil {
+			preCtx = WithProgramSlotHeld(ctx)
 		}
-		rel()
+		rel, err := t.preflightProgramHTTP(preCtx, "GET", trimmed)
+		if err != nil {
+			if holdRel != nil {
+				holdRel()
+			}
+			return false, func() {}, err.Error()
+		}
+		if holdRel == nil {
+			holdRel = rel
+		} else {
+			rel()
+		}
 		if vErr := verifyProxiedTargetIPs(ctx, t.taskID, trimmed); vErr != nil {
-			return false, vErr.Error()
+			if holdRel != nil {
+				holdRel()
+			}
+			return false, func() {}, vErr.Error()
 		}
 	}
-	return true, ""
+	if holdRel == nil {
+		holdRel = func() {}
+	}
+	return true, holdRel, ""
+}
+
+// authorizeWebTargets validates every non-empty URL in targets via preflightProgramHTTP and SSRF IP verification.
+func (t *ToolSet) authorizeWebTargets(ctx context.Context, targets []string) (bool, string) {
+	ok, rel, reason := t.authorizeWebTargetsHeld(ctx, targets)
+	if rel != nil {
+		rel()
+	}
+	return ok, reason
 }
 
 // webCrawlSPA executes the Playwright headless SPA crawler to extract routes, forms, and tokens.
@@ -281,7 +344,7 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			} else {
-				rel()
+				defer rel()
 			}
 
 			if in.Depth <= 0 {
@@ -310,7 +373,7 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				"--out-json", in.OutJSON,
 			}
 			if strings.TrimSpace(in.LoginURL) != "" {
-				if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.LoginURL); pErr != nil {
+				if rel, pErr := t.preflightProgramHTTP(WithProgramSlotHeld(ctx), "GET", in.LoginURL); pErr != nil {
 					return jsonResult(map[string]any{"error": pErr.Error()})
 				} else {
 					rel()
@@ -764,8 +827,10 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 			if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
 				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
 			}
-			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+			if allowed, relMain, reason := t.authorizeRawHTTPTargetHeld(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
 				return jsonResult(map[string]any{"error": reason})
+			} else {
+				defer relMain()
 			}
 			if len(in.PrereqRequest) > 0 {
 				pHost, _ := in.PrereqRequest["target_host"].(string)
@@ -775,7 +840,7 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 					pPort = int(pf)
 				}
 				pHTTPS, _ := in.PrereqRequest["use_https"].(bool)
-				if allowed, reason := t.authorizeRawHTTPTarget(ctx, pHost, pPort, pHTTPS, pRaw); !allowed {
+				if allowed, reason := t.authorizeRawHTTPTarget(WithProgramSlotHeld(ctx), pHost, pPort, pHTTPS, pRaw); !allowed {
 					return jsonResult(map[string]any{"error": "prereq_request scope rejected: " + reason})
 				}
 			}
@@ -961,8 +1026,10 @@ func (t *ToolSet) webBurpActiveScan() actool.CoreTool {
 			allTargets = append(allTargets, in.TargetURL)
 			allTargets = append(allTargets, in.URLs...)
 			allTargets = append(allTargets, in.ScopeInclude...)
-			if allowed, reason := t.authorizeWebTargets(ctx, allTargets); !allowed {
+			if allowed, relScan, reason := t.authorizeWebTargetsHeld(ctx, allTargets); !allowed {
 				return jsonResult(map[string]any{"error": reason})
+			} else {
+				defer relScan()
 			}
 
 			// Forward live TaskSessionAuth cookies/headers into Burp Match-and-Replace before scanning.
@@ -1455,7 +1522,7 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			} else {
-				rel()
+				defer rel()
 			}
 
 			if in.MaxStates <= 0 {
@@ -1670,7 +1737,7 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 			if rel, pErr := t.preflightProgramHTTP(ctx, in.Method, in.URL); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			} else {
-				rel()
+				defer rel()
 			}
 			var oastToken string
 			if om := getOAST(); in.OOBDomain == "" && om != nil {
@@ -2246,6 +2313,10 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 		targetURL, _ = argsMap["target_url"].(string)
 	}
 	targetHost := extractHostFromRawURL(targetURL)
+	if targetHost == "" {
+		targetHost, _ = argsMap["target_host"].(string)
+		targetHost = strings.TrimSpace(targetHost)
+	}
 	var tb *TaskBlackboard
 	var hostIntel HostIntelligenceSummary
 	if t != nil && t.taskID > 0 {
@@ -2299,15 +2370,62 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 		return jsonResult(map[string]any{"status": "raw", "engine": "artex_native_intruder_failover", "output": string(out)})
 	}
 	if tb != nil && targetHost != "" {
-		tb.RecordAttemptOutcome(AttemptOutcome{
-			Host:            targetHost,
-			WAFVendor:       hostIntel.KnownWAF,
-			EndpointPattern: targetURL,
-			ToolName:        "web_burp_intruder",
-			Class:           FailWAFBlock,
-			Success:         res["error"] == nil,
-			Technique:       "native_intruder",
-		})
+		blockedCnt := 0
+		if bc, ok := res["blocked_count"].(float64); ok {
+			blockedCnt = int(bc)
+		}
+		rateCnt := 0
+		if rc, ok := res["rate_limited_count"].(float64); ok {
+			rateCnt = int(rc)
+		}
+		if errStr, _ := res["error"].(string); strings.TrimSpace(errStr) != "" {
+			fc := ClassifyFailure(0, nil, errStr)
+			if fc.Class == FailNone && blockedCnt > 0 {
+				fc.Class = FailWAFBlock
+			}
+			if fc.Class == FailNone && rateCnt > 0 {
+				fc.Class = FailRateLimited
+			}
+			if fc.Class != FailNone {
+				tb.RecordFailure(fc)
+				tb.RecordAttemptOutcome(AttemptOutcome{
+					Host:            targetHost,
+					WAFVendor:       hostIntel.KnownWAF,
+					EndpointPattern: targetURL,
+					ToolName:        "web_burp_intruder",
+					Class:           fc.Class,
+					Success:         false,
+					Technique:       "native_intruder",
+					ErrorSample:     errStr,
+				})
+			}
+		} else if blockedCnt > 0 || rateCnt > 0 {
+			cls := FailWAFBlock
+			if rateCnt > blockedCnt {
+				cls = FailRateLimited
+			}
+			tb.RecordFailure(FailureClassification{Class: cls, WAFVendor: hostIntel.KnownWAF})
+			tb.RecordAttemptOutcome(AttemptOutcome{
+				Host:            targetHost,
+				WAFVendor:       hostIntel.KnownWAF,
+				EndpointPattern: targetURL,
+				ToolName:        "web_burp_intruder",
+				Class:           cls,
+				Success:         false,
+				Technique:       "native_intruder",
+			})
+		} else if hostIntel.ConsecutiveBlocks > 0 || hostIntel.KnownWAF != "" {
+			tb.RecordAttemptOutcome(AttemptOutcome{
+				Host:            targetHost,
+				WAFVendor:       hostIntel.KnownWAF,
+				EndpointPattern: targetURL,
+				ToolName:        "web_burp_intruder",
+				Class:           FailWAFBlock,
+				Success:         true,
+				Technique:       "native_intruder",
+			})
+			tb.RecordBreakthrough(targetHost, hostIntel.KnownWAF, targetURL, "web_burp_intruder", "native_intruder", "", "", "", "", "")
+		}
 	}
 	res["engine"] = "artex_native_intruder_failover"
 	return jsonResult(res)
@@ -2315,10 +2433,11 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 
 func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryURL string, extraURLs []string) (actool.Result, error) {
 	targets := append([]string{primaryURL}, extraURLs...)
-	client, err := t.buildHTTPClient(nil, false, true, 12*time.Second)
+	client, err := t.buildValidatorHTTPClient(nil, false, true, 12*time.Second)
 	if err != nil {
 		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
 	}
+	capProf := EffectiveCapabilityProfile(t.taskID)
 	findings := []map[string]any{}
 	var tb *TaskBlackboard
 	if t != nil && t.taskID > 0 {
@@ -2328,6 +2447,11 @@ func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryUR
 		if idx >= 8 || strings.TrimSpace(u) == "" {
 			break
 		}
+		relSlot, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, u)
+		if pErr != nil {
+			continue
+		}
+		relSlot()
 		if vErr := verifyProxiedTargetIPs(ctx, t.taskID, u); vErr != nil {
 			continue
 		}
@@ -2336,7 +2460,15 @@ func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryUR
 		if tb != nil && uHost != "" {
 			hostIntel = tb.QueryHostIntelligence(uHost, u)
 		}
-		spec := validators.TargetSpec{WAFVendor: hostIntel.KnownWAF}
+		spec := validators.TargetSpec{
+			WAFVendor:        hostIntel.KnownWAF,
+			AdaptiveWAFWaves: capProf.ValidatorWAFWaves,
+			AdaptiveCSPWaves: capProf.ValidatorCSPWaves,
+			DOMCandidates:    capProf.ValidatorDOMCandidates,
+			RateRetryLimit:   capProf.ValidatorRateRetries,
+			BackoffMaxMs:     capProf.ValidatorBackoffMaxMs,
+			StealthMode:      capProf.StealthMode,
+		}
 		tok := validators.NewToken()
 		for _, r := range []*validators.Result{
 			validators.RunCORS(ctx, client, u, "", tok, spec),
@@ -2511,8 +2643,10 @@ func (t *ToolSet) webBurpIntruderRun() actool.CoreTool {
 			if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
 				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
 			}
-			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+			if allowed, relInt, reason := t.authorizeRawHTTPTargetHeld(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
 				return jsonResult(map[string]any{"error": reason})
+			} else {
+				defer relInt()
 			}
 			var argsMap map[string]any
 			_ = json.Unmarshal(input, &argsMap)
@@ -2556,7 +2690,7 @@ func (t *ToolSet) webBurpOrganizer() actool.CoreTool {
 				if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
 					return jsonResult(map[string]any{"error": pErr.Error()})
 				} else {
-					rel()
+					defer rel()
 				}
 			}
 			var argsMap map[string]any
@@ -3032,7 +3166,7 @@ func (t *ToolSet) webBurpAuditJWT() actool.CoreTool {
 				if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.ReplayURL); pErr != nil {
 					return jsonResult(map[string]any{"error": pErr.Error()})
 				} else {
-					rel()
+					defer rel()
 				}
 				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.ReplayURL); vErr != nil {
 					return jsonResult(map[string]any{"error": vErr.Error()})
@@ -3128,7 +3262,7 @@ func (t *ToolSet) webBurpAuditGraphQLWS() actool.CoreTool {
 			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", scopeURL); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			} else {
-				rel()
+				defer rel()
 			}
 			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); vErr != nil {
 				return jsonResult(map[string]any{"error": vErr.Error()})
@@ -3364,7 +3498,7 @@ func (t *ToolSet) webAuditJWT() actool.CoreTool {
 				if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.ReplayURL); pErr != nil {
 					return toolError(pErr.Error()), nil
 				} else {
-					rel()
+					defer rel()
 				}
 				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.ReplayURL); vErr != nil {
 					return toolError(vErr.Error()), nil
@@ -3440,7 +3574,7 @@ func (t *ToolSet) webAuditProtocol() actool.CoreTool {
 			if rel, pErr := t.preflightProgramHTTP(ctx, "POST", scopeURL); pErr != nil {
 				return toolError(pErr.Error()), nil
 			} else {
-				rel()
+				defer rel()
 			}
 			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); vErr != nil {
 				return toolError(vErr.Error()), nil
@@ -3895,12 +4029,41 @@ func (t *ToolSet) webBurpMCPRaw() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
+				return jsonResult(map[string]any{"error": "【Program Profile 拦截】" + sErr.Error()})
+			}
 			var targets []string
-			for _, k := range []string{"url", "target_url", "targetHostname"} {
-				if v, _ := in.Arguments[k].(string); strings.Contains(v, "://") {
-					targets = append(targets, v)
+			var collectBurpTargets func(v any, keyHint string, depth int)
+			collectBurpTargets = func(v any, keyHint string, depth int) {
+				if depth > 6 || v == nil {
+					return
+				}
+				switch x := v.(type) {
+				case string:
+					s := strings.TrimSpace(x)
+					if s == "" {
+						return
+					}
+					lk := strings.ToLower(keyHint)
+					if strings.Contains(s, "://") {
+						targets = append(targets, s)
+					} else if lk == "host" || lk == "hostname" || lk == "targethostname" || lk == "target_host" || lk == "url" || lk == "target_url" || lk == "uri" || lk == "target" {
+						if strings.HasPrefix(s, "/") {
+							return
+						}
+						targets = append(targets, "http://"+s)
+					}
+				case []any:
+					for _, item := range x {
+						collectBurpTargets(item, keyHint, depth+1)
+					}
+				case map[string]any:
+					for k, item := range x {
+						collectBurpTargets(item, k, depth+1)
+					}
 				}
 			}
+			collectBurpTargets(in.Arguments, "", 0)
 			if len(targets) > 0 {
 				if ok, reason := t.authorizeWebTargets(ctx, targets); !ok {
 					return jsonResult(map[string]any{"error": reason})

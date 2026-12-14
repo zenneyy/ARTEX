@@ -191,6 +191,19 @@ def _ssrf_blocked(req_url):
     except Exception:
         return True
     return False
+def _set_nested_json(obj, path, val):
+    parts = [p for p in str(path).split(".") if p]
+    if len(parts) <= 1:
+        obj[path] = val
+        return
+    cur = obj
+    for seg in parts[:-1]:
+        nxt = cur.get(seg)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[seg] = nxt
+        cur = nxt
+    cur[parts[-1]] = val
 def _merge_post_payload(is_json):
     if is_json:
         obj = {}
@@ -201,7 +214,7 @@ def _merge_post_payload(is_json):
                     obj = parsed
             except Exception:
                 obj = {}
-        obj[probe_param_name] = probe_payload
+        _set_nested_json(obj, probe_param_name, probe_payload)
         return json.dumps(obj)
     pairs = {}
     if base_body_raw.strip():
@@ -463,7 +476,7 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 				if strings.TrimSpace(req.BaseBody) != "" {
 					_ = json.Unmarshal([]byte(req.BaseBody), &bodyMap)
 				}
-				bodyMap[req.Param] = req.Payload
+				setNestedJSONField(bodyMap, req.Param, req.Payload)
 				jsonBody, _ := json.Marshal(bodyMap)
 				_, _ = chromedp.Call(taskCtx, fetch.ContinueRequest, fetch.ContinueRequestParams{
 					RequestID: ev.RequestID,
@@ -605,4 +618,30 @@ func trimErr(err error) string {
 		return s[:200] + "…"
 	}
 	return s
+}
+
+func setNestedJSONField(root map[string]any, dottedPath, val string) {
+	parts := strings.Split(dottedPath, ".")
+	if len(parts) <= 1 {
+		root[dottedPath] = val
+		return
+	}
+	cur := root
+	for i := 0; i < len(parts)-1; i++ {
+		seg := strings.TrimSpace(parts[i])
+		if seg == "" {
+			continue
+		}
+		nxt, ok := cur[seg].(map[string]any)
+		if !ok || nxt == nil {
+			nxt = map[string]any{}
+			cur[seg] = nxt
+		}
+		cur = nxt
+	}
+	last := strings.TrimSpace(parts[len(parts)-1])
+	if last == "" {
+		last = dottedPath
+	}
+	cur[last] = val
 }

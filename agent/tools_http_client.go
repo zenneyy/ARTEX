@@ -219,3 +219,33 @@ func NewTaskScopedHTTPClient(taskID int64, timeout time.Duration, proxyURL strin
 	}
 	return c, nil
 }
+
+type pacingRoundTripper struct {
+	ts   *ToolSet
+	next http.RoundTripper
+}
+
+func (p *pacingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if p.ts != nil && p.ts.taskID > 0 {
+		rel, err := p.ts.acquireStealthProgramPacing(req.Context())
+		if err != nil {
+			return nil, err
+		}
+		defer rel()
+	}
+	return p.next.RoundTrip(req)
+}
+
+// buildValidatorHTTPClient returns a buildHTTPClient whose Transport acquires and
+// releases the task ProgramProfile/Stealth concurrency + RPS slot per HTTP probe,
+// avoiding multi-minute slot starvation across parallel workers.
+func (t *ToolSet) buildValidatorHTTPClient(jar http.CookieJar, follow, insecure bool, timeout time.Duration) (*http.Client, error) {
+	c, err := t.buildHTTPClient(jar, follow, insecure, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if t != nil && t.taskID > 0 {
+		c.Transport = &pacingRoundTripper{ts: t, next: c.Transport}
+	}
+	return c, nil
+}

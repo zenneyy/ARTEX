@@ -10,6 +10,8 @@ import (
 
 	"github.com/Autumn-27/artex/agent/validators"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/opsec"
+	"github.com/Autumn-27/artex/payload"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -96,7 +98,7 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 				insecure = *in.Insecure
 			}
 			capProf := EffectiveCapabilityProfile(t.taskID)
-			client, err := t.buildHTTPClient(nil, false, insecure, t.scaledExecTimeout(ctx, 18*time.Second))
+			client, err := t.buildValidatorHTTPClient(nil, false, insecure, t.scaledExecTimeout(ctx, 18*time.Second))
 			if err != nil {
 				return toolErrorf("创建受控客户端失败: %v", err), nil
 			}
@@ -128,6 +130,8 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					executed = append(executed, map[string]any{"draft_id": d.DraftID, "status": "scope_blocked", "error": sErr.Error()})
 					continue
 				}
+				// Release immediately so buildValidatorHTTPClient paces each individual probe request cleanly without starving workers.
+				relSlot()
 
 				spec := validators.TargetSpec{
 					Method:           method,
@@ -140,9 +144,11 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					BackoffMaxMs:     capProf.ValidatorBackoffMaxMs,
 					StealthMode:      capProf.StealthMode,
 				}
+				probeHost := extractHostFromRawURL(probeURL)
+				var tb *TaskBlackboard
 				if t.taskID > 0 {
-					tb := GetTaskBlackboard(t.taskID)
-					intel := tb.QueryHostIntelligence(extractHostFromRawURL(probeURL), probeURL)
+					tb = GetTaskBlackboard(t.taskID)
+					intel := tb.QueryHostIntelligence(probeHost, probeURL)
 					for _, wb := range intel.WinningBypasses {
 						if wb.Technique != "" {
 							spec.WarmPayloads = append(spec.WarmPayloads, wb.Technique)
@@ -150,31 +156,109 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					}
 					spec.WAFVendor = intel.KnownWAF
 				}
-				tok := validators.NewToken()
-				var res *validators.Result
-				switch strings.ToLower(strings.TrimSpace(d.VulnClass)) {
-				case "rce":
-					res = validators.RunRCE(ctx, client, probeURL, d.Param, tok, spec)
-				case "sqli":
-					res = validators.RunSQLi(ctx, client, probeURL, d.Param, tok, spec)
-				case "xss":
-					res = validators.RunXSS(ctx, client, probeURL, d.Param, tok, validators.XSSOptions{
-						Browser:  true,
-						ProxyURL: t.egressProxy,
-						Spec:     &spec,
-					})
-				case "ssti":
-					res = validators.RunSSTI(ctx, client, probeURL, d.Param, tok, spec)
-				case "traversal":
-					res = validators.RunTraversal(ctx, client, probeURL, d.Param, tok, spec)
-				case "prototype_pollution":
-					res = validators.RunPrototypePollution(ctx, client, probeURL, d.Param, tok, spec)
-				case "auth":
-					res = validators.RunAuthBypass(ctx, client, probeURL, d.Param, tok, spec)
-				default:
-					res = validators.RunAuthBypass(ctx, client, probeURL, d.Param, tok, spec)
+
+				runDraftOnce := func(tok string) *validators.Result {
+					switch strings.ToLower(strings.TrimSpace(d.VulnClass)) {
+					case "rce":
+						return validators.RunRCE(ctx, client, probeURL, d.Param, tok, spec)
+					case "sqli":
+						return validators.RunSQLi(ctx, client, probeURL, d.Param, tok, spec)
+					case "xss":
+						return validators.RunXSS(ctx, client, probeURL, d.Param, tok, validators.XSSOptions{
+							Browser:  true,
+							ProxyURL: t.egressProxy,
+							Spec:     &spec,
+						})
+					case "ssti":
+						return validators.RunSSTI(ctx, client, probeURL, d.Param, tok, spec)
+					case "traversal":
+						return validators.RunTraversal(ctx, client, probeURL, d.Param, tok, spec)
+					case "prototype_pollution":
+						return validators.RunPrototypePollution(ctx, client, probeURL, d.Param, tok, spec)
+					default:
+						return validators.RunAuthBypass(ctx, client, probeURL, d.Param, tok, spec)
+					}
 				}
-				relSlot()
+
+				maxOuterWaves := 2
+				if capProf.ValidatorWAFWaves >= 6 {
+					maxOuterWaves = 4
+				} else if capProf.ValidatorWAFWaves >= 3 {
+					maxOuterWaves = 3
+				}
+				var res *validators.Result
+				var adaptedStages []string
+				for wave := 0; wave < maxOuterWaves; wave++ {
+					if ctx.Err() != nil {
+						break
+					}
+					tok := validators.NewToken()
+					res = runDraftOnce(tok)
+					if res == nil || res.Verdict == validators.VerdictPass {
+						break
+					}
+					var detailBuf strings.Builder
+					if res.Note != "" {
+						detailBuf.WriteString(res.Note)
+					}
+					for _, pr := range res.Probes {
+						if !pr.Hit && strings.TrimSpace(pr.Detail) != "" {
+							detailBuf.WriteString(" | " + pr.Detail)
+						}
+					}
+					fc := ClassifyFailureCatchAll(0, nil, detailBuf.String(), res.WAFBlocked || res.RateLimited || detailBuf.Len() > 0)
+					if res.RateLimited {
+						fc.Class = FailRateLimited
+					} else if res.WAFBlocked && fc.Class == FailNone {
+						fc.Class = FailWAFBlock
+					}
+					if tb != nil && fc.Class != FailNone {
+						tb.RecordFailure(fc)
+					}
+					// Stage 4 Closed-Loop Adaptation before re-execution
+					switch fc.Class {
+					case FailRedirectAuthGate:
+						checkpointAuthMu.RLock()
+						h := checkpointAuthRefreshHook
+						checkpointAuthMu.RUnlock()
+						if h != nil && t.taskID > 0 {
+							_ = h(ctx, t.taskID)
+						}
+						adaptedStages = append(adaptedStages, "auth_refresh")
+					case FailRedirectMethodDrop:
+						if spec.Method == http.MethodPost {
+							spec.ParamIn = "query"
+						}
+						adaptedStages = append(adaptedStages, "redirect_param_pivot")
+					case FailSQLOrTemplateSyntax:
+						for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+							VulnClass: d.VulnClass,
+							WAFVendor: spec.WAFVendor,
+							Nonce:     validators.NewToken(),
+							BaseValue: "1",
+						}) {
+							spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+						}
+						adaptedStages = append(adaptedStages, "syntax_dialect_mutation")
+					case FailWAFBlock, FailRateLimited, FailFingerprintBlock:
+						if t.taskID > 0 {
+							_ = triggerEgressRotate(t.taskID, probeHost, string(fc.Class))
+							_ = opsec.RotateTargetProfile(t.taskID, probeHost)
+						}
+						for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+							VulnClass: d.VulnClass,
+							WAFVendor: spec.WAFVendor,
+							Nonce:     validators.NewToken(),
+							BaseValue: "1",
+						}) {
+							spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+						}
+						adaptedStages = append(adaptedStages, "egress_opsec_waf_mutation")
+					default:
+						// No specific Stage 4 failure signal left to adapt on -> exit loop early cleanly.
+						wave = maxOuterWaves
+					}
+				}
 
 				verdictStr := "fail"
 				marker := ""
@@ -185,22 +269,35 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						if verifiedMarker == "" {
 							verifiedMarker = marker
 						}
+						if tb != nil && len(adaptedStages) > 0 {
+							tb.RecordAttemptOutcome(AttemptOutcome{
+								Host:            probeHost,
+								WAFVendor:       spec.WAFVendor,
+								EndpointPattern: probeURL,
+								ToolName:        "patch_execute_loop",
+								Class:           FailWAFBlock,
+								Success:         true,
+								Technique:       strings.Join(adaptedStages, " -> "),
+							})
+							tb.ClearInnerExhaustion(probeHost)
+						}
 						t.persistPrimitive(0, Primitive{
 							Class:      normalizePrimitiveClass(d.VulnClass),
 							Name:       fmt.Sprintf("Patch Execute Verified (%s): %s", d.DraftKind, d.SymbolName),
 							Confidence: "verified",
 							SourceNode: t.ownerNode,
 							Yields:     []Capability{{Type: "VALIDATED_VULN", Key: strings.ToUpper(d.VulnClass), Value: marker}},
-							Context:    map[string]any{"draft_id": d.DraftID, "url": probeURL, "marker": marker},
+							Context:    map[string]any{"draft_id": d.DraftID, "url": probeURL, "marker": marker, "adaptations": adaptedStages},
 						}, true)
-					} else if t.taskID > 0 && (res.WAFBlocked || res.RateLimited) {
+					} else if tb != nil && (res.WAFBlocked || res.RateLimited) {
 						cls := FailWAFBlock
 						if res.RateLimited {
 							cls = FailRateLimited
 						}
-						GetTaskBlackboard(t.taskID).RecordFailure(FailureClassification{
+						tb.RecordInnerExhaustion(probeHost, string(cls))
+						tb.RecordFailure(FailureClassification{
 							Class:     cls,
-							Directive: fmt.Sprintf("patch_execute_loop draft %s blocked; adapt headers/encoding/egress.", d.DraftID),
+							Directive: fmt.Sprintf("patch_execute_loop draft %s blocked after %d waves; pivot orthogonally.", d.DraftID, len(adaptedStages)+1),
 						})
 					}
 				}

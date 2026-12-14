@@ -2658,26 +2658,24 @@ def _merge_query(url, param, val):
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(pairs), parsed.fragment))
 
 def _send(url, method, body_bytes, hdrs):
-    if _GUARD is not None:
-        _GUARD.enforce_program_profile(url, method=method)
+    if _GUARD is None:
+        raise RuntimeError("artex_guard unavailable: refusing unguarded PoC request")
+    _GUARD.enforce_program_profile(url, method=method)
     ctx = ssl.create_default_context()
     if os.environ.get("ARTEX_VERIFY_TLS", "0") != "1":
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     req = urllib.request.Request(url, data=body_bytes, headers=hdrs, method=method)
-    if _GUARD is not None:
-        class _NoRedir(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                return None
-        handlers = [urllib.request.HTTPSHandler(context=ctx)]
-        if FOLLOW_REDIR:
-            handlers.append(_GUARD.ScopedRedirectHandler())
-        else:
-            handlers.append(_NoRedir())
-        opener = urllib.request.build_opener(*handlers)
-        resp = opener.open(req, timeout=15)
+    class _NoRedir(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    handlers = [urllib.request.HTTPSHandler(context=ctx)]
+    if FOLLOW_REDIR:
+        handlers.append(_GUARD.ScopedRedirectHandler())
     else:
-        resp = urllib.request.urlopen(req, context=ctx, timeout=15)
+        handlers.append(_NoRedir())
+    opener = urllib.request.build_opener(*handlers)
+    resp = opener.open(req, timeout=15)
     raw = resp.read(262144)
     return int(getattr(resp, "status", 200)), dict(resp.headers), raw.decode("utf-8", "replace")
 
@@ -3065,7 +3063,9 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 			if pErr != nil {
 				return toolError("【范围安全拦截】" + pErr.Error()), nil
 			}
-			defer releaseSlot()
+			// Release initial validation slot immediately so the per-request loop at line 3302
+			// acquires and releases one paced slot per probe without self-deadlocking at MaxConcurrent=1.
+			releaseSlot()
 
 			proxyURL := resolveSessionProxyURL(args.RouteThroughBurp)
 			if proxyURL != "" {

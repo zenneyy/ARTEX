@@ -311,7 +311,11 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 		return finalizeResultFlags(r, wafBlocked, rateLimited)
 	}
 	if !rawReflection && strings.TrimSpace(xo.StoreVerifyURL) != "" {
-		st, sBody, sHdr, _, sErr := doSpecProbe(ctx, client, strings.TrimSpace(xo.StoreVerifyURL), "", "", TargetSpec{Method: http.MethodGet, Headers: spec.Headers})
+		storeSpec := deriveSpec(spec, func(s *TargetSpec) {
+			s.Method = http.MethodGet
+			s.ParamIn = ""
+		})
+		st, sBody, sHdr, _, sErr := doSpecProbe(ctx, client, strings.TrimSpace(xo.StoreVerifyURL), "", "", storeSpec)
 		if sErr == nil && st > 0 && strings.Contains(sBody, marker) {
 			ct := strings.ToLower(sHdr.Get("Content-Type"))
 			if !strings.Contains(ct, "application/json") && !strings.Contains(ct, "text/plain") {

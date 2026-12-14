@@ -440,6 +440,35 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 					Context:    map[string]any{"count": len(secs)},
 				}, true)
 			}
+			if jf, ok := res["jadx_findings"].([]any); ok && len(jf) > 0 {
+				for idx, rj := range jf {
+					if idx >= 12 {
+						break
+					}
+					jm, _ := rj.(map[string]any)
+					if jm == nil {
+						continue
+					}
+					kind, _ := jm["kind"].(string)
+					fileRel, _ := jm["file"].(string)
+					pClass := ClassInfoLeak
+					lowKind := strings.ToLower(kind)
+					if strings.Contains(lowKind, "rce") || strings.Contains(lowKind, "exec") || strings.Contains(lowKind, "webview") || strings.Contains(lowKind, "dex") {
+						pClass = ClassCodeExecution
+					} else if strings.Contains(lowKind, "traversal") || strings.Contains(lowKind, "provider") || strings.Contains(lowKind, "sql") {
+						pClass = ClassArbitraryRead
+					}
+					t.persistPrimitive(in.AssetID, Primitive{
+						Class:      pClass,
+						Name:       fmt.Sprintf("APK JADX Sink [%s] in %s", kind, fileRel),
+						Confidence: "observed",
+						SourceNode: t.ownerNode,
+						AssetID:    in.AssetID,
+						Yields:     []Capability{{Type: "MOBILE_SAST", Key: strings.ToUpper(kind), Value: fileRel}},
+						Context:    jm,
+					}, true)
+				}
+			}
 			// Persist APK app asset + version metadata & embedded SDK versions into AssetStore & SBOM.
 			pkgName, _ := res["package_name"].(string)
 			verName, _ := res["version_name"].(string)

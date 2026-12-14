@@ -1655,7 +1655,7 @@ def handle_burp_send_repeater(args):
             "http": f"http://{proxy_host}:{proxy_port}",
             "https": f"http://{proxy_host}:{proxy_port}",
         })
-        opener = urllib.request.build_opener(_ScopedRedirectHandler(), proxy_handler)
+        opener = urllib.request.build_opener(_ScopedRedirectHandler(skip_dns=True), proxy_handler)
         req = urllib.request.Request(target_full_url, data=body_bytes, headers=header_dict, method=method)
         with opener.open(req, timeout=10) as resp:
             captured = _read_http_response_bounded(resp, stream_wait_sec=stream_wait_sec)
@@ -3547,6 +3547,30 @@ def handle_burp_project_options(args):
     return {"error": f"Unsupported action '{action}'."}
 
 
+def _collect_burp_target_urls(val, key_hint="", depth=0):
+    if depth > 6 or val is None:
+        return []
+    out = []
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return out
+        lk = key_hint.lower()
+        if "://" in s:
+            out.append(s)
+        elif lk in ("url", "target_url", "uri", "target", "targethostname", "target_host", "host", "hostname"):
+            if not s.startswith("/"):
+                out.append("http://" + s)
+        return out
+    if isinstance(val, list):
+        for item in val:
+            out.extend(_collect_burp_target_urls(item, key_hint=key_hint, depth=depth + 1))
+    elif isinstance(val, dict):
+        for k, v in val.items():
+            out.extend(_collect_burp_target_urls(v, key_hint=str(k), depth=depth + 1))
+    return out
+
+
 def handle_burp_mcp_passthrough(args):
     mcp_tool = str(args.get("mcp_tool", "") or "").strip()
     tool_args = args.get("arguments") or {}
@@ -3554,10 +3578,8 @@ def handle_burp_mcp_passthrough(args):
         return {"error": "mcp_tool is required"}
     if not isinstance(tool_args, dict):
         return {"error": "arguments must be an object"}
-    for k in ("url", "target_url", "targetHostname"):
-        val = tool_args.get(k)
-        if isinstance(val, str) and "://" in val:
-            _check_burp_target_url(val, skip_dns=True)
+    for u in _collect_burp_target_urls(tool_args):
+        _check_burp_target_url(u, skip_dns=True)
     ok, mcp_url, payload, err = _call_official_burp_mcp(mcp_tool, tool_args, timeout=8.0)
     return {"status": "ok" if ok else "unavailable", "mcp_tool": mcp_tool, "mcp_url": mcp_url, "result": payload if ok else None, "error": err}
 

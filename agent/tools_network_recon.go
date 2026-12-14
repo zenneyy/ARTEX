@@ -765,8 +765,17 @@ func parseNmapXMLServices(rawXML []byte) []map[string]any {
 		State   nmapState   `xml:"state"`
 		Service nmapService `xml:"service"`
 	}
+	type nmapAddress struct {
+		Addr string `xml:"addr,attr"`
+		Type string `xml:"addrtype,attr"`
+	}
+	type nmapHostname struct {
+		Name string `xml:"name,attr"`
+	}
 	type nmapHost struct {
-		Ports []nmapPort `xml:"ports>port"`
+		Addresses []nmapAddress  `xml:"address"`
+		Hostnames []nmapHostname `xml:"hostnames>hostname"`
+		Ports     []nmapPort     `xml:"ports>port"`
 	}
 	type nmapRun struct {
 		Hosts []nmapHost `xml:"host"`
@@ -777,11 +786,30 @@ func parseNmapXMLServices(rawXML []byte) []map[string]any {
 	}
 	var out []map[string]any
 	for _, h := range doc.Hosts {
+		hostStr := ""
+		for _, hn := range h.Hostnames {
+			if strings.TrimSpace(hn.Name) != "" {
+				hostStr = strings.TrimSpace(hn.Name)
+				break
+			}
+		}
+		if hostStr == "" {
+			for _, addr := range h.Addresses {
+				if addr.Type == "mac" {
+					continue
+				}
+				if strings.TrimSpace(addr.Addr) != "" {
+					hostStr = strings.TrimSpace(addr.Addr)
+					break
+				}
+			}
+		}
 		for _, p := range h.Ports {
 			if p.State.State != "open" {
 				continue
 			}
 			out = append(out, map[string]any{
+				"host":    hostStr,
 				"port":    p.PortID,
 				"proto":   p.Proto,
 				"service": p.Service.Name,

@@ -43,7 +43,29 @@ func NewOODALoopEngine() *OODALoopEngine {
 func (e *OODALoopEngine) EvaluateForTask(taskID int64, snap BlackboardSnapshot, frontierOpen int, runningCount int) OODADecision {
 	dec := e.Evaluate(snap, frontierOpen, runningCount)
 	if dec.CurrentState != StatePlateauBreaking || taskID <= 0 {
+		// Propagate recent failure directives even on Discovery / RequirementHunting / ExploitVerified states.
+		if len(snap.RecentFailures) > 0 {
+			last := snap.RecentFailures[len(snap.RecentFailures)-1]
+			if last.Directive != "" {
+				dec.Reasoning += " | FailureIntel[" + string(last.Class) + "]: " + last.Directive
+			}
+		}
 		return dec
+	}
+	if len(snap.RecentFailures) > 0 {
+		last := snap.RecentFailures[len(snap.RecentFailures)-1]
+		switch last.Class {
+		case FailAuthStale, FailRedirectAuthGate:
+			dec.BreakthroughAction = "pivot_to_auth_matrix_concurrency"
+			dec.TargetSpecialist = RoleExploitArchitect
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough after auth/redirect block: refresh session & run auth matrix"
+			return dec
+		case FailSQLOrTemplateSyntax, FailSchemaReject, FailContentTypeReject:
+			dec.BreakthroughAction = "pivot_to_parser_differential"
+			dec.TargetSpecialist = RoleFuzzer
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on syntax/schema reject: pivot to parser differential & dialect adaptation"
+			return dec
+		}
 	}
 	rt := PeekTaskCRSRuntime(taskID)
 	hasBinary := rt != nil && rt.FuzzMgr != nil && len(rt.FuzzMgr.ListSessions()) > 0

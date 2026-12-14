@@ -193,47 +193,8 @@ def parse_lldb_output(output: str) -> dict:
     return _score_controllability(info)
 
 
-def parse_cdb_output(output: str) -> dict:
-    """Parse Windows CDB register/stack/exception crash traces."""
-    info = {
-        "crashed": False,
-        "signal": "NONE",
-        "fault_pc": "0x0",
-        "registers": {},
-        "instructions": [],
-        "backtrace": [],
-        "controllability": "NONE",
-        "primitive_class": "NONE",
-    }
-    low = output.lower()
-    if "access violation" in low or "c0000005" in low:
-        info["crashed"] = True
-        info["signal"] = "SIGSEGV"
-    elif "stack buffer overflow" in low or "c0000409" in low or "security check failure" in low:
-        info["crashed"] = True
-        info["signal"] = "SIGABRT"
-    elif "integer divide-by-zero" in low or "c0000094" in low:
-        info["crashed"] = True
-        info["signal"] = "SIGFPE"
-    elif "exception_code" in low or "faulting_ip:" in low:
-        info["crashed"] = True
-        info["signal"] = "WIN_EXCEPTION"
-
-    for reg, val in re.findall(r"\b(e[abcds][xip]|r[abcds][xip]|r\d{1,2}|eip|rip|esp|rsp)=([0-9a-fA-F`]+)", output, re.I):
-        raw_hex = val.replace("`", "").strip()
-        clean_v = "0x" + (raw_hex.lstrip("0") or "0")
-        rlow = reg.lower()
-        info["registers"][rlow] = clean_v
-        if rlow in ("rip", "eip"):
-            info["fault_pc"] = clean_v
-
-    for line in output.splitlines():
-        ls = line.strip()
-        if re.match(r"^(?:[0-9a-fA-F]{2}|[0-9a-fA-F`]+)\s+[0-9a-fA-F`]+\s+", ls) and ("!" in ls or ":" in ls):
-            info["backtrace"].append(ls[:160])
-    if not info["crashed"]:
-        return info
-    return _score_controllability(info)
+def _parse_cdb_output_legacy_removed():
+    pass
 
 
 def parse_gdb_output(output):
@@ -363,7 +324,7 @@ def find_cdb_binary() -> str:
 
 
 def parse_cdb_output(output: str) -> dict:
-    """Parse Windows cdb.exe / WinDbg crash output including 0xC0000005 access violation telemetry."""
+    """Parse Windows cdb.exe / WinDbg crash output across 0xC0000005, 0xC0000409 (GS/stack buffer overrun), 0xC0000094, and register/backtrace traces."""
     info = {
         "crashed": False,
         "signal": "NONE",
@@ -374,24 +335,44 @@ def parse_cdb_output(output: str) -> dict:
         "controllability": "NONE",
         "primitive_class": "NONE",
     }
-    if "c0000005" in output.lower() or "access violation" in output.lower():
+    low = (output or "").lower()
+    if "c0000005" in low or "access violation" in low:
         info["crashed"] = True
         info["signal"] = "SIGSEGV"
-    elif "break instruction exception" in output.lower() or "c000001d" in output.lower() or "c0000094" in output.lower():
+    elif "stack buffer overflow" in low or "c0000409" in low or "security check failure" in low:
+        info["crashed"] = True
+        info["signal"] = "SIGABRT"
+    elif "integer divide-by-zero" in low or "c0000094" in low:
+        info["crashed"] = True
+        info["signal"] = "SIGFPE"
+    elif "break instruction exception" in low or "c000001d" in low:
         info["crashed"] = True
         info["signal"] = "SIGILL"
-    for rm in re.finditer(r"\b(rip|eip|rax|rbx|rcx|rdx|rsi|rdi|rsp|rbp|eax|ebx|ecx|edx|esp|ebp)=([0-9a-fA-F]+)\b", output, re.I):
-        val = "0x" + rm.group(2).lower()
-        name = rm.group(1).lower()
-        info["registers"][name] = val
-        if name in ("rip", "eip"):
-            info["fault_pc"] = val
-    for km in re.finditer(r"^\s*[0-9a-fA-F`]+\s+([0-9a-fA-F]+\s+[a-z][^\r\n]+)$", output, re.M):
+    elif "exception_code" in low or "faulting_ip:" in low:
+        info["crashed"] = True
+        info["signal"] = "WIN_EXCEPTION"
+
+    for reg, val in re.findall(r"\b(e[abcds][xip]|r[abcds][xip]|r\d{1,2}|eip|rip|esp|rsp|rbp|ebp)=([0-9a-fA-F`]+)", output or "", re.I):
+        raw_hex = val.replace("`", "").strip()
+        clean_v = "0x" + (raw_hex.lstrip("0").lower() or "0")
+        rlow = reg.lower()
+        info["registers"][rlow] = clean_v
+        if rlow in ("rip", "eip"):
+            info["fault_pc"] = clean_v
+
+    for km in re.finditer(r"^\s*[0-9a-fA-F`]+\s+([0-9a-fA-F]+\s+[a-z][^\r\n]+)$", output or "", re.M):
         info["instructions"].append(km.group(1).strip())
+    for line in (output or "").splitlines():
+        ls = line.strip()
+        if re.match(r"^(?:[0-9a-fA-F]{2}|[0-9a-fA-F`]+)\s+[0-9a-fA-F`]+\s+", ls) and ("!" in ls or ":" in ls):
+            info["backtrace"].append(ls[:160])
+
+    if not info["crashed"]:
+        return info
     av_kind = ""
-    if "write access violation" in output.lower():
+    if "write access violation" in low:
         av_kind = "write"
-    elif "read access violation" in output.lower():
+    elif "read access violation" in low:
         av_kind = "read"
     scored = _score_controllability(info)
     if av_kind == "write" and scored.get("primitive_class") in ("MEMORY_CORRUPTION", "NONE"):
@@ -400,6 +381,8 @@ def parse_cdb_output(output: str) -> dict:
     elif av_kind == "read" and scored.get("primitive_class") in ("MEMORY_CORRUPTION", "NONE"):
         scored["primitive_class"] = "ARBITRARY_READ"
         scored["controllability"] = "HIGH (WinDbg Read Access Violation 0xC0000005)"
+    elif info["signal"] == "SIGABRT" and "c0000409" in low and scored.get("primitive_class") == "NONE":
+        scored["primitive_class"] = "MEMORY_CORRUPTION"
     return scored
 
 

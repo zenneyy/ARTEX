@@ -135,6 +135,21 @@ func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 					}
 				}
 			}
+			if t.taskID > 0 {
+				tb := GetTaskBlackboard(t.taskID)
+				host := extractHostFromRawURL(in.URL)
+				if host == "" {
+					host = strings.TrimSpace(in.Host)
+				}
+				tb.RecordAttemptOutcome(AttemptOutcome{
+					Host:            host,
+					EndpointPattern: in.URL,
+					ToolName:        "infra_middleware_audit",
+					Class:           FailNone,
+					Success:         true,
+					Technique:       "middleware_ad_audit",
+				})
+			}
 			return jsonResult(outMap)
 		},
 	)
@@ -250,6 +265,21 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 						Context:    am,
 					}, true)
 				}
+				if t.taskID > 0 {
+					tb := GetTaskBlackboard(t.taskID)
+					host := extractHostFromRawURL(in.URL)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						EndpointPattern: in.URL,
+						ToolName:        "business_invariant_fuzz",
+						Class:           FailNone,
+						Success:         len(anoms) > 0,
+						Technique:       "business_invariant",
+					})
+					if len(anoms) > 0 {
+						tb.RecordBreakthrough(host, "", in.URL, "business_invariant_fuzz", "business_invariant", "", "", "", "", "")
+					}
+				}
 			}
 			return jsonResult(res)
 		},
@@ -325,6 +355,21 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 						Context:    fm,
 					}, true)
 				}
+				if t.taskID > 0 {
+					tb := GetTaskBlackboard(t.taskID)
+					host := extractHostFromRawURL(in.URL)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						EndpointPattern: in.URL,
+						ToolName:        "llm_app_audit",
+						Class:           FailNone,
+						Success:         len(fList) > 0,
+						Technique:       "llm_app_boundary",
+					})
+					if len(fList) > 0 {
+						tb.RecordBreakthrough(host, "", in.URL, "llm_app_audit", "llm_app_boundary", "", "", "", "", "")
+					}
+				}
 			}
 			return jsonResult(res)
 		},
@@ -389,7 +434,7 @@ func (t *ToolSet) smartContractAudit() actool.CoreTool {
 					fm, _ := rf.(map[string]any)
 					ftype, _ := fm["type"].(string)
 					t.persistPrimitive(in.AssetID, Primitive{
-						Class:      ClassAuthBypass,
+						Class:      ClassWeb3DeFi,
 						Name:       fmt.Sprintf("Smart Contract Issue: %s", ftype),
 						Confidence: "observed",
 						SourceNode: t.ownerNode,
@@ -397,6 +442,15 @@ func (t *ToolSet) smartContractAudit() actool.CoreTool {
 						Yields:     []Capability{{Type: "SMART_CONTRACT", Key: strings.ToUpper(ftype), Value: proj}},
 						Context:    fm,
 					}, true)
+				}
+				if t.taskID > 0 {
+					GetTaskBlackboard(t.taskID).RecordAttemptOutcome(AttemptOutcome{
+						EndpointPattern: proj,
+						ToolName:        "smart_contract_audit",
+						Class:           FailNone,
+						Success:         len(fList) > 0,
+						Technique:       "solidity_defi_audit",
+					})
 				}
 			}
 			return jsonResult(res)
@@ -510,6 +564,21 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 						Yields:     []Capability{{Type: "PAYMENT_FLAW", Key: strings.ToUpper(ftype), Value: checkURLs[0]}},
 						Context:    fm,
 					}, true)
+				}
+				if t.taskID > 0 {
+					tb := GetTaskBlackboard(t.taskID)
+					host := extractHostFromRawURL(checkURLs[0])
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						EndpointPattern: checkURLs[0],
+						ToolName:        "payment_security_audit",
+						Class:           FailNone,
+						Success:         len(fList) > 0,
+						Technique:       "payment_webhook_idor",
+					})
+					if len(fList) > 0 {
+						tb.RecordBreakthrough(host, "", checkURLs[0], "payment_security_audit", "payment_webhook_idor", "", "", "", "", "")
+					}
 				}
 			}
 			return jsonResult(res)

@@ -62,6 +62,7 @@ type PatchDiffEvent struct {
 	RegressionCount int            `json:"regression_count"`
 	Summary         map[string]any `json:"summary_json,omitempty"`
 	ExecutionState  string         `json:"execution_state"`
+	ChildTaskID     int64          `json:"child_task_id,omitempty"`
 	CreatedAt       time.Time      `json:"created_at"`
 	UpdatedAt       time.Time      `json:"updated_at"`
 }
@@ -463,11 +464,11 @@ func (s *PatchWatchStore) GetDiffEvent(ctx context.Context, id int64) (*PatchDif
 	var sumRaw []byte
 	err := s.db.QueryRowContext(ctx, `
 SELECT id, watch_id, task_id, prev_snapshot_id, curr_snapshot_id, status, diff_kind,
-       severity, high_signal_count, regression_count, summary_json, execution_state, created_at, updated_at
+       severity, high_signal_count, regression_count, summary_json, execution_state, child_task_id, created_at, updated_at
 FROM patch_diff_events WHERE id = $1`, id).Scan(
 		&out.ID, &out.WatchID, &out.TaskID, &out.PrevSnapshotID, &out.CurrSnapshotID,
 		&out.Status, &out.DiffKind, &out.Severity, &out.HighSignalCount, &out.RegressionCount,
-		&sumRaw, &out.ExecutionState, &out.CreatedAt, &out.UpdatedAt,
+		&sumRaw, &out.ExecutionState, &out.ChildTaskID, &out.CreatedAt, &out.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -486,7 +487,7 @@ func (s *PatchWatchStore) ListDiffEvents(ctx context.Context, taskID, watchID in
 	}
 	q := `
 SELECT id, watch_id, task_id, prev_snapshot_id, curr_snapshot_id, status, diff_kind,
-       severity, high_signal_count, regression_count, summary_json, execution_state, created_at, updated_at
+       severity, high_signal_count, regression_count, summary_json, execution_state, child_task_id, created_at, updated_at
 FROM patch_diff_events WHERE 1=1`
 	var args []any
 	idx := 1
@@ -514,7 +515,7 @@ FROM patch_diff_events WHERE 1=1`
 		if err := rows.Scan(
 			&out.ID, &out.WatchID, &out.TaskID, &out.PrevSnapshotID, &out.CurrSnapshotID,
 			&out.Status, &out.DiffKind, &out.Severity, &out.HighSignalCount, &out.RegressionCount,
-			&sumRaw, &out.ExecutionState, &out.CreatedAt, &out.UpdatedAt,
+			&sumRaw, &out.ExecutionState, &out.ChildTaskID, &out.CreatedAt, &out.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -624,6 +625,45 @@ func (s *PatchWatchStore) UpdateDiffExecutionState(ctx context.Context, eventID 
 	_, err := s.db.ExecContext(ctx, `
 UPDATE patch_diff_events SET status = COALESCE(NULLIF($2,''), status), execution_state = $3, updated_at = now() WHERE id = $1`,
 		eventID, status, execState)
+	return err
+}
+
+// ClaimDiffEventExecution atomically claims an idle PatchDiffEvent once for auto-execution.
+// Returns true strictly for the single caller that flips execution_state from 'idle' -> 'running'.
+func (s *PatchWatchStore) ClaimDiffEventExecution(ctx context.Context, diffEventID, targetTaskID int64) (bool, error) {
+	if s == nil || s.db == nil || diffEventID <= 0 {
+		return false, fmt.Errorf("patch watch store unavailable")
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE patch_diff_events
+SET execution_state = 'running',
+    child_task_id = CASE WHEN $2 > 0 THEN $2 ELSE child_task_id END,
+    updated_at = now()
+WHERE id = $1 AND execution_state = 'idle' AND child_task_id = 0`, diffEventID, targetTaskID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n == 1, nil
+}
+
+// SetDiffEventChildTask links a spawned child execution task ID onto a PatchDiffEvent.
+func (s *PatchWatchStore) SetDiffEventChildTask(ctx context.Context, diffEventID, childTaskID int64) error {
+	if s == nil || s.db == nil || diffEventID <= 0 || childTaskID <= 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE patch_diff_events SET child_task_id = $2, updated_at = now() WHERE id = $1`, diffEventID, childTaskID)
+	return err
+}
+
+// ReleaseDiffEventClaim reverts a claimed diff event back to idle when spawning/execution could not proceed.
+func (s *PatchWatchStore) ReleaseDiffEventClaim(ctx context.Context, diffEventID int64) error {
+	if s == nil || s.db == nil || diffEventID <= 0 {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+UPDATE patch_diff_events SET execution_state = 'idle', updated_at = now() WHERE id = $1 AND child_task_id = 0`, diffEventID)
 	return err
 }
 

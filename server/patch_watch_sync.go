@@ -3,27 +3,146 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/honeyguard"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
-var reScriptChunkSrc = regexp.MustCompile(`(?i)<script[^>]+src=["']([^"']+\.(?:js|mjs)(?:\?[^"']*)?)["']`)
+const (
+	settingPatchWatchGitHubToken     = "patch_watch_github_token"
+	settingPatchWatchUseVulnIntelGH  = "patch_watch_use_vulnintel_github_fallback"
+)
+
+var (
+	reScriptChunkSrc = regexp.MustCompile(`(?i)<script[^>]+src=["']([^"']+\.(?:js|mjs)(?:\?[^"']*)?)["']`)
+	reGitHexSHA      = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+	patchWatchPollMu sync.Mutex
+	patchWatchLocks  = map[int64]*sync.Mutex{}
+)
+
+func lockPatchWatch(watchID int64) func() {
+	patchWatchPollMu.Lock()
+	mu, ok := patchWatchLocks[watchID]
+	if !ok {
+		mu = &sync.Mutex{}
+		patchWatchLocks[watchID] = mu
+	}
+	patchWatchPollMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func isAllowlistedGitHubHTTPS(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "github.com",
+		"api.github.com",
+		"raw.githubusercontent.com",
+		"codeload.github.com",
+		"objects.githubusercontent.com",
+		"release-assets.githubusercontent.com",
+		"gist.github.com",
+		"gist.githubusercontent.com":
+		return true
+	default:
+		return false
+	}
+}
+
+func locatorBool(loc map[string]any, key string) bool {
+	if len(loc) == 0 {
+		return false
+	}
+	v, ok := loc[key]
+	if !ok || v == nil {
+		return false
+	}
+	switch x := v.(type) {
+	case bool:
+		return x
+	case string:
+		return strings.EqualFold(strings.TrimSpace(x), "true") || strings.TrimSpace(x) == "1"
+	case float64:
+		return x != 0
+	}
+	return false
+}
+
+func (s *Server) patchWatchPathPolicy(taskID int64) guard.PathPolicy {
+	var workDir string
+	if s != nil && s.m != nil {
+		workDir = s.m.dir
+	}
+	runDir := ""
+	if s != nil && s.dataDir != "" {
+		if taskID > 0 {
+			runDir = filepath.Join(s.dataDir, "tasks", strconv.FormatInt(taskID, 10))
+		} else {
+			runDir = filepath.Join(s.dataDir, "patch_watch_runs")
+		}
+	}
+	skillDir := ""
+	if s != nil {
+		skillDir = s.skillDir
+	}
+	return guard.DefaultTaskPathPolicy(workDir, runDir, skillDir, config.SecretDir(), config.Path())
+}
+
+func (s *Server) withPatchPathPolicy(ctx context.Context, taskID int64) context.Context {
+	return guard.WithPathPolicy(ctx, s.patchWatchPathPolicy(taskID))
+}
+
+func (s *Server) resolvePatchWatchGitHubFallbackToken(src *db.PatchWatchSource) string {
+	if s == nil || s.m == nil || s.m.pg == nil || src == nil {
+		return ""
+	}
+	if !isAllowlistedGitHubHTTPS(src.TargetURLOrRef) {
+		return ""
+	}
+	if tok := strings.TrimSpace(settingString(s.m.pg, settingPatchWatchGitHubToken)); tok != "" {
+		config.RegisterSecret(tok)
+		return tok
+	}
+	if locatorBool(src.Locator, "disable_vulnintel_token_fallback") {
+		return ""
+	}
+	if !s.m.pg.GetBool(settingPatchWatchUseVulnIntelGH, true) {
+		return ""
+	}
+	if tok := strings.TrimSpace(settingString(s.m.pg, settingVulnIntelGitHubToken)); tok != "" {
+		config.RegisterSecret(tok)
+		return tok
+	}
+	if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
+		config.RegisterSecret(tok)
+		return tok
+	}
+	return ""
+}
 
 func (s *Server) patchWatchStore() *db.PatchWatchStore {
 	if s == nil || s.m == nil || s.m.pg == nil {
@@ -119,6 +238,11 @@ func (s *Server) resolveWatchCredentialHeader(ctx context.Context, credID, taskI
 
 // pollSinglePatchWatch checks a single watch source for v_{n-1} -> v_n changes and emits immutable snapshots + semantic diff events.
 func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[string]any, error) {
+	if watchID > 0 {
+		unlock := lockPatchWatch(watchID)
+		defer unlock()
+	}
+	ctx = s.withPatchPathPolicy(ctx, 0)
 	store := s.patchWatchStore()
 	if store == nil {
 		return nil, fmt.Errorf("patch_watch store unavailable")
@@ -127,11 +251,15 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 	if err != nil {
 		return nil, err
 	}
+	ctx = s.withPatchPathPolicy(ctx, src.TaskID)
 
 	user, secret, credErr := s.resolveWatchCredentialHeader(ctx, src.AuthCredID, src.TaskID)
 	if credErr != nil {
 		store.RecordWatchPollError(ctx, src.ID, credErr.Error())
 		return nil, credErr
+	}
+	if secret == "" {
+		secret = s.resolvePatchWatchGitHubFallbackToken(src)
 	}
 
 	var versionLabel, digest string
@@ -150,8 +278,18 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 		}
 		env := append(sandbox.SafeGitEnv(), honeyguard.GitSafeEnv(false)...)
 		if secret != "" {
-			askFile, aErr := writeEphemeralGitAskpass(user, secret)
-			if aErr == nil {
+			if uParsed, pErr := url.Parse(target); pErr == nil && uParsed.Host != "" {
+				originPrefix := fmt.Sprintf("http.%s://%s/.extraheader", strings.ToLower(uParsed.Scheme), uParsed.Host)
+				hdrVal := "Authorization: Bearer " + secret
+				if user != "" {
+					hdrVal = "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte(user+":"+secret))
+				}
+				env = append(env,
+					"GIT_CONFIG_COUNT=6",
+					"GIT_CONFIG_KEY_5="+originPrefix,
+					"GIT_CONFIG_VALUE_5="+hdrVal,
+				)
+			} else if askFile, aErr := writeEphemeralGitAskpass(user, secret); aErr == nil {
 				defer os.Remove(askFile)
 				env = append(env, "GIT_ASKPASS="+askFile)
 			}
@@ -164,8 +302,9 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			Timeout: 30 * time.Second,
 		})
 		if gErr != nil {
-			store.RecordWatchPollError(ctx, src.ID, gErr.Error())
-			return nil, gErr
+			errMsg := config.RedactSecrets(gErr.Error())
+			store.RecordWatchPollError(ctx, src.ID, errMsg)
+			return nil, fmt.Errorf("%s", errMsg)
 		}
 		lines := strings.Split(strings.TrimSpace(string(rawOut)), "\n")
 		headSHA := ""
@@ -182,7 +321,44 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 		} else {
 			versionLabel = digest[:16]
 		}
-		manifest = map[string]any{"refs_count": len(lines), "head_sha": headSHA}
+		prevSHA := ""
+		if src.LastSnapshotID > 0 {
+			if ps, pErr := store.GetSnapshot(ctx, src.LastSnapshotID); pErr == nil && ps != nil {
+				prevSHA, _ = ps.SurfaceManifest["head_sha"].(string)
+			}
+		}
+		if prevSHA == "" && reGitHexSHA.MatchString(strings.TrimSpace(src.CurrentVersion)) {
+			prevSHA = strings.TrimSpace(src.CurrentVersion)
+		}
+		if prevSHA != "" && headSHA != "" && prevSHA != headSHA && reGitHexSHA.MatchString(prevSHA) && reGitHexSHA.MatchString(headSHA) {
+			if tmpRepo, tErr := os.MkdirTemp("", "artex-pw-git-*"); tErr == nil {
+				defer os.RemoveAll(tmpRepo)
+				initArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "init", "--bare", "--quiet")
+				if _, iErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: initArgs, Env: env, Timeout: 10 * time.Second}); iErr == nil {
+					addArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "remote", "add", "origin", "--", target)
+					_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: addArgs, Env: env, Timeout: 10 * time.Second})
+					fetchArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=5", "--no-tags", "--quiet", "origin", prevSHA, headSHA)
+					if _, fErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: fetchArgs, Env: env, Timeout: 45 * time.Second}); fErr != nil {
+						fallbackFetch := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=20", "--no-tags", "--quiet", "origin")
+						_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: fallbackFetch, Env: env, Timeout: 45 * time.Second})
+					}
+					diffArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "diff", "--no-ext-diff", "--no-textconv", "--unified=3", "--", prevSHA+".."+headSHA)
+					if dOut, dErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: diffArgs, Env: env, Timeout: 20 * time.Second}); dErr == nil && len(dOut) > 0 {
+						const maxDiffBytes = 512 * 1024
+						if len(dOut) > maxDiffBytes {
+							dOut = dOut[:maxDiffBytes]
+						}
+						diffText = string(dOut)
+					}
+				}
+			}
+		}
+		manifest = map[string]any{
+			"refs_count":   len(lines),
+			"head_sha":     headSHA,
+			"diff_bytes":   len(diffText),
+			"preview":      diffText[:minIntPW(len(diffText), 8192)],
+		}
 	} else {
 		if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
 			store.RecordWatchPollError(ctx, src.ID, "HTTP watch URL required")
@@ -192,10 +368,25 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			store.RecordWatchPollError(ctx, src.ID, vErr.Error())
 			return nil, vErr
 		}
+		initURL, _ := url.Parse(target)
 		client := &http.Client{
 			Timeout: 15 * time.Second,
 			Transport: &http.Transport{
 				DialContext: sandbox.SSRFProtectedDialContext(false, s.activeControlPorts()...),
+			},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 8 {
+					return fmt.Errorf("too many redirects")
+				}
+				if rErr := sandbox.ValidateExternalURL(req.Context(), req.URL.String(), false, true, s.activeControlPorts()...); rErr != nil {
+					return rErr
+				}
+				if initURL != nil && !strings.EqualFold(req.URL.Hostname(), initURL.Hostname()) {
+					req.Header.Del("Authorization")
+					req.Header.Del("Cookie")
+					req.Header.Del("Proxy-Authorization")
+				}
+				return nil
 			},
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
@@ -209,11 +400,18 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 		req.Header.Set("User-Agent", "ARTEX-PatchWatch/1.0")
 		resp, rErr := client.Do(req)
 		if rErr != nil {
-			store.RecordWatchPollError(ctx, src.ID, rErr.Error())
-			return nil, rErr
+			errMsg := config.RedactSecrets(rErr.Error())
+			store.RecordWatchPollError(ctx, src.ID, errMsg)
+			return nil, fmt.Errorf("%s", errMsg)
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 		_ = resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			preview := config.RedactSecrets(strings.TrimSpace(string(body[:minIntPW(len(body), 240)])))
+			errMsg := fmt.Sprintf("HTTP %d from watch target: %s", resp.StatusCode, preview)
+			store.RecordWatchPollError(ctx, src.ID, errMsg)
+			return nil, fmt.Errorf("%s", errMsg)
+		}
 
 		h := sha256.Sum256(body)
 		digest = "sha256:" + hex.EncodeToString(h[:])
@@ -278,25 +476,136 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 		_, _, _ = ts.CallPatchTool(ctx, "patch_draft_exploits", draftReq)
 		diffEv, _ = store.GetDiffEvent(ctx, diffEv.ID)
 	}
+	if diffEv != nil && src.AutoExecute {
+		diffEv = s.dispatchAutoExecutePatchDiff(ctx, store, src, diffEv)
+	}
 
 	return map[string]any{
-		"watch_id":    src.ID,
-		"changed":     createdNew,
-		"snapshot":    snap,
-		"diff_event":  diffEv,
+		"watch_id":   src.ID,
+		"changed":    createdNew,
+		"snapshot":   snap,
+		"diff_event": diffEv,
 	}, nil
+}
+
+func (s *Server) dispatchAutoExecutePatchDiff(ctx context.Context, store *db.PatchWatchStore, src *db.PatchWatchSource, diffEv *db.PatchDiffEvent) *db.PatchDiffEvent {
+	if s == nil || store == nil || src == nil || diffEv == nil {
+		return diffEv
+	}
+	claimed, err := store.ClaimDiffEventExecution(ctx, diffEv.ID, 0)
+	if err != nil || !claimed {
+		return diffEv
+	}
+	detail := fmt.Sprintf("watch #%d (%s) diff_event #%d domain=%s high_signal=%d regressions=%d target=%s",
+		src.ID, src.Name, diffEv.ID, src.DomainKind, diffEv.HighSignalCount, diffEv.RegressionCount, src.TargetURLOrRef)
+
+	// Hybrid Option #2 routing: reuse active open-goal parent task when running/admissible;
+	// otherwise spawn a full inherited child task for autonomous execution.
+	if src.TaskID > 0 && s.m != nil {
+		pt, ok := s.m.Task(strconv.FormatInt(src.TaskID, 10))
+		if ok && pt != nil && pt.Store != nil {
+			life := pt.lifecycleSnapshot()
+			resolved := s.resolvedTaskStatus(pt)
+			settling := s.engine != nil && s.engine.isSettling(pt.ID)
+			deleting := s.engine != nil && s.engine.IsDeleting(pt.ID)
+			if !life.Paused && !isTerminalStatus(life.Status) && !isTerminalStatus(resolved) && !settling && !deleting {
+				goals, _ := pt.Store.ListByKind(db.KindGoal, 100)
+				hasOpenGoal := false
+				for _, g := range goals {
+					if g.State != "done" {
+						hasOpenGoal = true
+						break
+					}
+				}
+				if hasOpenGoal {
+					_, _ = pt.Store.AddNode(db.KindFact, map[string]any{
+						"summary":          fmt.Sprintf("Stage 1 补丁变更检测：%s (%s) diff_event #%d", src.Name, src.DomainKind, diffEv.ID),
+						"source":           "patch_watch",
+						"watch_id":         src.ID,
+						"diff_event_id":    diffEv.ID,
+						"domain_kind":      src.DomainKind,
+						"target_url_ref":   src.TargetURLOrRef,
+						"high_signal":      diffEv.HighSignalCount,
+						"regression_count": diffEv.RegressionCount,
+					}, 0, "active", "patch_watch", nil)
+					pt.NotifyCRSEvent("patch_diff", detail)
+					_ = store.UpdateDiffExecutionState(ctx, diffEv.ID, "", "dispatched_parent")
+					if refreshed, gErr := store.GetDiffEvent(ctx, diffEv.ID); gErr == nil && refreshed != nil {
+						return refreshed
+					}
+					return diffEv
+				}
+			}
+		}
+	}
+
+	child, spErr := s.spawnInheritedTask(src.TaskID, inheritedTaskOpts{
+		Description:     fmt.Sprintf("Patch Watch 验证 #%d: %s (%s)", diffEv.ID, src.Name, src.DomainKind),
+		Goal:            fmt.Sprintf("针对 diff_event #%d (%s) 执行 Stage 3 版本探测 (target_version_recon) 并闭环验证 Draft A 与 Draft B (patch_execute_loop)，确认未修补 N-day 或新引入回归漏洞并输出 PoV 证据。", diffEv.ID, src.TargetURLOrRef),
+		CompanyID:       src.CompanyID,
+		SeedText:        src.TargetURLOrRef,
+		SeedFirstIntent: true,
+	})
+	if spErr != nil || child == nil {
+		_ = store.ReleaseDiffEventClaim(ctx, diffEv.ID)
+		return diffEv
+	}
+	if child.Store != nil {
+		_, _ = child.Store.AddNode(db.KindFact, map[string]any{
+			"summary":          fmt.Sprintf("由 Patch Watch 差分事件 #%d 自动派生验证任务", diffEv.ID),
+			"source":           "patch_watch_auto_execute",
+			"watch_id":         src.ID,
+			"diff_event_id":    diffEv.ID,
+			"domain_kind":      src.DomainKind,
+			"target_url_ref":   src.TargetURLOrRef,
+			"high_signal":      diffEv.HighSignalCount,
+			"regression_count": diffEv.RegressionCount,
+		}, 0, "active", "patch_watch", nil)
+	}
+	child.NotifyCRSEvent("patch_diff", detail)
+	if childID, pErr := strconv.ParseInt(child.ID, 10, 64); pErr == nil && childID > 0 {
+		_ = store.SetDiffEventChildTask(ctx, diffEv.ID, childID)
+	}
+	_ = store.UpdateDiffExecutionState(ctx, diffEv.ID, "", "spawned_child")
+	if refreshed, gErr := store.GetDiffEvent(ctx, diffEv.ID); gErr == nil && refreshed != nil {
+		return refreshed
+	}
+	return diffEv
+}
+
+func posixSingleQuote(s string) string {
+	clean := strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(s)
+	return "'" + strings.ReplaceAll(clean, "'", "'\"'\"'") + "'"
 }
 
 func writeEphemeralGitAskpass(username, secret string) (string, error) {
 	if username == "" {
 		username = "x-access-token"
 	}
+	if runtime.GOOS == "windows" {
+		f, err := os.CreateTemp("", "artex-askpass-*.cmd")
+		if err != nil {
+			return "", err
+		}
+		p := f.Name()
+		cleanUser := strings.NewReplacer("\r", "", "\n", "", "\x00", "", "%", "%%", "&", "^&", "|", "^|", "<", "^<", ">", "^>", "\"", "").Replace(username)
+		cleanSec := strings.NewReplacer("\r", "", "\n", "", "\x00", "", "%", "%%", "&", "^&", "|", "^|", "<", "^<", ">", "^>", "\"", "").Replace(secret)
+		script := fmt.Sprintf("@echo off\r\necho %%~1 | findstr /I \"Username\" >nul && (echo %s) || (echo %s)\r\n", cleanUser, cleanSec)
+		_, wErr := f.WriteString(script)
+		_ = f.Close()
+		if wErr != nil {
+			_ = os.Remove(p)
+			return "", wErr
+		}
+		return p, nil
+	}
 	f, err := os.CreateTemp("", "artex-askpass-*.sh")
 	if err != nil {
 		return "", err
 	}
 	p := f.Name()
-	script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n*Username*) printf '%%s\\n' %q ;;\n*) printf '%%s\\n' %q ;;\nesac\n", username, secret)
+	script := fmt.Sprintf("#!/bin/sh\ncase \"$1\" in\n*Username*) printf '%%s\\n' %s ;;\n*) printf '%%s\\n' %s ;;\nesac\n",
+		posixSingleQuote(username), posixSingleQuote(secret))
 	_, wErr := f.WriteString(script)
 	_ = f.Close()
 	if wErr != nil {
@@ -474,7 +783,7 @@ func (s *Server) analyzeAdhocPatchDiff(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ts := s.buildPatchToolSet(0)
-	out, isErr, err := ts.CallPatchTool(r.Context(), "patch_semantic_diff", raw)
+	out, isErr, err := ts.CallPatchTool(s.withPatchPathPolicy(r.Context(), 0), "patch_semantic_diff", raw)
 	if err != nil || isErr {
 		writeErr(w, 400, out)
 		return
@@ -506,7 +815,7 @@ func (s *Server) draftPatchDiffEvent(w http.ResponseWriter, r *http.Request) {
 		"diff_event_id":   id,
 		"target_base_url": body.TargetBaseURL,
 	})
-	out, isErr, cerr := ts.CallPatchTool(r.Context(), "patch_draft_exploits", reqBytes)
+	out, isErr, cerr := ts.CallPatchTool(s.withPatchPathPolicy(r.Context(), taskID), "patch_draft_exploits", reqBytes)
 	if cerr != nil || isErr {
 		writeErr(w, 400, out)
 		return
@@ -543,7 +852,7 @@ func (s *Server) executePatchDiffEvent(w http.ResponseWriter, r *http.Request) {
 		"target_url":    body.TargetURL,
 		"patch_status":  body.PatchStatus,
 	})
-	out, isErr, cerr := ts.CallPatchTool(r.Context(), "patch_execute_loop", reqBytes)
+	out, isErr, cerr := ts.CallPatchTool(s.withPatchPathPolicy(r.Context(), taskID), "patch_execute_loop", reqBytes)
 	if cerr != nil || isErr {
 		writeErr(w, 400, out)
 		return
@@ -589,7 +898,7 @@ func (s *Server) taskVersionRecon(w http.ResponseWriter, r *http.Request) {
 		raw = json.RawMessage(`{}`)
 	}
 	ts := s.buildPatchToolSet(taskID)
-	out, isErr, cerr := ts.CallPatchTool(r.Context(), "target_version_recon", raw)
+	out, isErr, cerr := ts.CallPatchTool(s.withPatchPathPolicy(r.Context(), taskID), "target_version_recon", raw)
 	if cerr != nil || isErr {
 		writeErr(w, 400, out)
 		return
@@ -597,4 +906,60 @@ func (s *Server) taskVersionRecon(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(out))
+}
+
+func (s *Server) getPatchWatchSettings(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "settings store unavailable")
+		return
+	}
+	pwTok := strings.TrimSpace(settingString(s.m.pg, settingPatchWatchGitHubToken))
+	viTok := strings.TrimSpace(settingString(s.m.pg, settingVulnIntelGitHubToken))
+	writeJSON(w, 200, map[string]any{
+		"github_token_set":                pwTok != "",
+		"use_vulnintel_github_fallback":   s.m.pg.GetBool(settingPatchWatchUseVulnIntelGH, true),
+		"vulnintel_github_token_set":      viTok != "",
+	})
+}
+
+func (s *Server) putPatchWatchSettings(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		writeErr(w, 503, "settings store unavailable")
+		return
+	}
+	var req struct {
+		GitHubToken                *string `json:"github_token"`
+		UseVulnIntelGitHubFallback *bool   `json:"use_vulnintel_github_fallback"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if req.GitHubToken != nil {
+		v := strings.TrimSpace(*req.GitHubToken)
+		if v == "-" {
+			if err := s.m.pg.SetSetting(settingPatchWatchGitHubToken, ""); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		} else if v != "" {
+			config.RegisterSecret(v)
+			sealed, err := db.SealSecret(v)
+			if err != nil {
+				writeErr(w, 500, fmt.Sprintf("seal patch_watch github token: %v", err))
+				return
+			}
+			if err := s.m.pg.SetSetting(settingPatchWatchGitHubToken, sealed); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		}
+	}
+	if req.UseVulnIntelGitHubFallback != nil {
+		if err := s.m.pg.SetBool(settingPatchWatchUseVulnIntelGH, *req.UseVulnIntelGitHubFallback); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	s.getPatchWatchSettings(w, r)
 }

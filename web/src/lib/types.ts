@@ -3764,6 +3764,7 @@ export interface PatchWatchSource {
   source_type: string;
   name: string;
   target_url_or_ref: string;
+  locator_json?: Record<string, unknown>;
   auth_cred_id?: number;
   current_version?: string;
   current_digest?: string;
@@ -3791,6 +3792,7 @@ export interface PatchDiffEvent {
   regression_count: number;
   summary_json?: Record<string, unknown>;
   execution_state: string;
+  child_task_id?: number;
   created_at: string;
   updated_at: string;
 }
@@ -3852,4 +3854,10 @@ export interface PatchWatchDiffDetail {
 export interface TaskVersionReconResponse {
   sbom: AssetTechSBOM[];
   target_statuses: PatchTargetStatus[];
+}
+
+export interface PatchWatchSettings {
+  github_token_set: boolean;
+  use_vulnintel_github_fallback: boolean;
+  vulnintel_github_token_set: boolean;
 }

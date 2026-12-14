@@ -49,7 +49,7 @@ func (t *ToolSet) fuzzExtractDictionary() actool.CoreTool {
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "dictionary_extractor.py")
 			args := []string{scriptPath, "--project-dir", in.ProjectDir, "--out-dict", in.OutDict}
 
-			out, err := runPythonTool(ctx, in.ProjectDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.ProjectDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Dictionary extractor failed: %v", err),
@@ -118,7 +118,7 @@ func (t *ToolSet) fuzzGenerateGrammarCorpus() actool.CoreTool {
 				"--out-dir", in.OutDir,
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Grammar corpus generator failed: %v", err),
@@ -204,7 +204,7 @@ func (t *ToolSet) fuzzSynthesizeGrammarHarness() actool.CoreTool {
 				args = append(args, "--compile", "--extra-sources", mutatorC)
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Grammar harness synthesizer failed: %v", err),
@@ -311,7 +311,7 @@ func (t *ToolSet) fuzzStartProtocolDaemon() actool.CoreTool {
 				"--out-dir", in.OutDir,
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Protocol daemon failed: %v", err),

@@ -2146,9 +2146,11 @@ CREATE TABLE IF NOT EXISTS patch_diff_events (
     regression_count  INTEGER NOT NULL DEFAULT 0,
     summary_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
     execution_state   TEXT NOT NULL DEFAULT 'idle',
+    child_task_id     BIGINT NOT NULL DEFAULT 0,
     created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+ALTER TABLE patch_diff_events ADD COLUMN IF NOT EXISTS child_task_id BIGINT NOT NULL DEFAULT 0;
 CREATE INDEX IF NOT EXISTS idx_patch_diff_events_watch ON patch_diff_events(watch_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_patch_diff_events_task ON patch_diff_events(task_id, id DESC);
 

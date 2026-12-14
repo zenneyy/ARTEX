@@ -345,9 +345,29 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 						Evidence:        map[string]any{"evidence": v.Evidence, "matched_cves": v.MatchedCVEs, "body_sha256": v.BodySHA256},
 					})
 					if v.Product != "" {
+						dom := extractHostFromRawURL(rawURL)
+						var resolvedAssetID int64
+						if t.as != nil && t.taskID > 0 {
+							if ids, aerr := t.as.ResolveHostAssets(t.taskID, []string{dom}, []string{rawURL}, 1); aerr == nil && len(ids) > 0 {
+								resolvedAssetID = ids[0]
+							}
+							if strings.HasPrefix(rawURL, "http://") || strings.HasPrefix(rawURL, "https://") {
+								techLabel := strings.TrimSpace(v.Product + " " + v.ObservedVersion)
+								if techLabel != "" {
+									if upID, uerr := t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+										URL:          rawURL,
+										Technologies: []string{techLabel},
+										TaskID:       t.taskID,
+									}); uerr == nil && resolvedAssetID == 0 && upID > 0 {
+										resolvedAssetID = upID
+									}
+								}
+							}
+						}
 						_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
 							TaskID:      t.taskID,
-							Domain:      extractHostFromRawURL(rawURL),
+							AssetID:     resolvedAssetID,
+							Domain:      dom,
 							Vendor:      v.Vendor,
 							Product:     v.Product,
 							Version:     v.ObservedVersion,

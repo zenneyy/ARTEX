@@ -269,8 +269,27 @@ func (m *FuzzManager) StartSession(
 	}
 	cmpLogPath := filepath.Join(runWorkDir, "cmp_trace.log")
 	daemonEnv := []string{"ARTEX_CMP_LOG=" + convPath(cmpLogPath)}
+	m.mu.RLock()
+	tid := m.taskID
+	m.mu.RUnlock()
+	if tid > 0 {
+		daemonEnv = append(daemonEnv, EffectiveCapabilityEnv(tid)...)
+		if pp := GetTaskProgramProfile(tid); pp != nil {
+			daemonEnv = append(daemonEnv, ExportProgramProfileEnv(pp, pp.DryRun)...)
+		}
+	}
 	if useWSL {
-		daemonEnv = append(daemonEnv, "WSLENV=ARTEX_CMP_LOG/u")
+		var wslKeys []string
+		for _, kv := range daemonEnv {
+			if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
+				if k == "ARTEX_CMP_LOG" {
+					wslKeys = append(wslKeys, k+"/u")
+				} else {
+					wslKeys = append(wslKeys, k)
+				}
+			}
+		}
+		daemonEnv = append(daemonEnv, "WSLENV="+strings.Join(wslKeys, ":"))
 	}
 	stream, err := sandbox.ActiveRunner().StartStream(daemonCtx, sandbox.ExecRequest{
 		Program:    prog,

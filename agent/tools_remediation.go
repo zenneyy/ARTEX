@@ -519,8 +519,19 @@ func (t *ToolSet) remediationDifferentialFuzz() actool.CoreTool {
 				if ok, reason := t.authorizeWebTargets(ctx, []string{in.UnpatchedURL, in.PatchedURL}); !ok {
 					return toolError("【范围安全拦截】" + reason), nil
 				}
-				if _, pErr := t.preflightProgramHTTP(ctx, strings.ToUpper(strings.TrimSpace(in.Method)), in.PatchedURL); pErr != nil {
-					return toolError("【Program Profile 拦截】" + pErr.Error()), nil
+				m := strings.ToUpper(strings.TrimSpace(in.Method))
+				for _, u := range []string{in.UnpatchedURL, in.PatchedURL} {
+					if strings.TrimSpace(u) == "" {
+						continue
+					}
+					rel, pErr := t.preflightProgramHTTP(ctx, m, u)
+					if pErr != nil {
+						return toolError("【Program Profile 拦截】" + pErr.Error()), nil
+					}
+					rel()
+				}
+				if len(in.Env) == 0 {
+					in.Env = t.pythonExecEnv()
 				}
 			}
 

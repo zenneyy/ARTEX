@@ -220,7 +220,7 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 			}
 		}
 
-		if policy.StrictDNS {
+		if policy.StrictDNS && len(policy.AllowedCIDRs) > 0 {
 			ipAllowed := false
 			for _, allowed := range policy.AllowedCIDRs {
 				if allowed.Contains(ip) {
@@ -234,8 +234,8 @@ func (e *ScopeEngine) CheckDestination(ctx context.Context, dest TargetDestinati
 		}
 	}
 
-	if !domainAllowed && policy.StrictDNS {
-		// StrictDNS passed all IPs
+	if !domainAllowed && policy.StrictDNS && len(policy.AllowedCIDRs) > 0 {
+		// StrictDNS passed all explicitly allowed CIDRs
 		return nil
 	}
 

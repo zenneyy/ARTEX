@@ -63,6 +63,8 @@ type TaskBlackboard struct {
 	lastCovScore              int
 	promotedChains            map[string]int64
 	settledChains             map[string]bool
+	chainFailCounts           map[string]int
+	innerExhaustedAxes        map[string]int64
 	recentFailures            []FailureClassification
 	adaptationDirectives      []string
 	failureStore              *db.FailureIntelligenceStore
@@ -256,6 +258,74 @@ func (tb *TaskBlackboard) ResetStagnation() {
 	defer tb.mu.Unlock()
 	tb.consecutiveStagnantRounds = 0
 	tb.lastProgressAt = time.Now()
+}
+
+// RecordInnerExhaustion records that inner adaptive waves (e.g. WAF/Rate/Schema) for a host+axis
+// ran to full CapabilityProfile depth, so outer Engine recovery pivots orthogonally instead of replaying blindly.
+func (tb *TaskBlackboard) RecordInnerExhaustion(host, axis string) {
+	if tb == nil || strings.TrimSpace(axis) == "" {
+		return
+	}
+	k := strings.ToLower(strings.TrimSpace(host)) + "|" + strings.ToLower(strings.TrimSpace(axis))
+	tb.mu.Lock()
+	if tb.innerExhaustedAxes == nil {
+		tb.innerExhaustedAxes = make(map[string]int64)
+	}
+	tb.innerExhaustedAxes[k] = time.Now().Unix()
+	tb.mu.Unlock()
+}
+
+// IsInnerWaveExhausted reports whether an inner loop recently exhausted full adaptive waves on host+axis (within 10m).
+func (tb *TaskBlackboard) IsInnerWaveExhausted(host, axis string) bool {
+	if tb == nil || strings.TrimSpace(axis) == "" {
+		return false
+	}
+	k := strings.ToLower(strings.TrimSpace(host)) + "|" + strings.ToLower(strings.TrimSpace(axis))
+	tb.mu.RLock()
+	ts := tb.innerExhaustedAxes[k]
+	tb.mu.RUnlock()
+	return ts > 0 && time.Now().Unix()-ts < 600
+}
+
+// ClearInnerExhaustion clears recorded inner exhaustion flags for a host once a breakthrough succeeds.
+func (tb *TaskBlackboard) ClearInnerExhaustion(host string) {
+	if tb == nil {
+		return
+	}
+	pfx := strings.ToLower(strings.TrimSpace(host)) + "|"
+	tb.mu.Lock()
+	for k := range tb.innerExhaustedAxes {
+		if host == "" || strings.HasPrefix(k, pfx) {
+			delete(tb.innerExhaustedAxes, k)
+		}
+	}
+	tb.mu.Unlock()
+}
+
+// RecordChainAttemptOutcome tracks chain promotion attempts and only returns true (settled) on
+// terminal exhaustion of maxAttempts; transient single failures keep the chain eligible.
+func (tb *TaskBlackboard) RecordChainAttemptOutcome(goalID string, maxAttempts int) (attempts int, settled bool) {
+	if tb == nil || goalID == "" {
+		return 0, false
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	if tb.chainFailCounts == nil {
+		tb.chainFailCounts = make(map[string]int)
+	}
+	tb.chainFailCounts[goalID]++
+	attempts = tb.chainFailCounts[goalID]
+	if attempts >= maxAttempts {
+		if tb.settledChains == nil {
+			tb.settledChains = make(map[string]bool)
+		}
+		tb.settledChains[goalID] = true
+		return attempts, true
+	}
+	return attempts, false
 }
 
 var breakthroughStrategyCycle = []string{
@@ -716,7 +786,9 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 					return
 				}
 				for _, cand := range seedComps {
-					if cand.ID == target.ID || used[cand.ID] || stepUsed[cand.ID] {
+					// Scope cycle prevention strictly to the active path (`used`), allowing shared enablers
+					// (INFO_LEAK / SSRF_PIVOT / CREDENTIAL_REUSE) to compose across multiple independent goal chains.
+					if cand.ID == target.ID || used[cand.ID] {
 						continue
 					}
 					if !compEdgeOK(cand.Class, cur) || !sameHostOrCrossBridge(cand, curPrim) {

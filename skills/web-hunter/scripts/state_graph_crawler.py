@@ -640,8 +640,8 @@ class StateGraphCrawler:
                     self.title += data
 
         def _ssrf_ok(raw_u: str):
-            _enforce_program_profile(raw_u, method="GET", allow_internal=_guard_allow_internal())
-            _guard_url(raw_u, allow_internal=_guard_allow_internal())
+            _enforce_program_profile(raw_u, method="GET", allow_internal=_guard_allow_internal(), skip_dns=bool(self.proxy))
+            _guard_url(raw_u, allow_internal=_guard_allow_internal(), skip_dns=bool(self.proxy))
 
         api_re = re.compile(r"""["'](/api/[^"'\s<>]{1,120}|/v[1-9]/[^"'\s<>]{1,120})["']""")
         queue = deque([(self.start_url, 0)])
@@ -662,13 +662,23 @@ class StateGraphCrawler:
                     if self.cookies:
                         hdrs.setdefault("Cookie", "; ".join(f"{c.get('name')}={c.get('value')}" for c in self.cookies if c.get("name")))
                     req = urllib.request.Request(curr_url, headers=hdrs, method="GET")
-                    with _guarded_urlopen(req, timeout=8, method="GET", allow_internal=_guard_allow_internal()) as resp:
+                    with _guarded_urlopen(
+                        req,
+                        timeout=8,
+                        method="GET",
+                        allow_internal=_guard_allow_internal(),
+                        skip_dns=bool(self.proxy),
+                        proxy=self.proxy,
+                    ) as resp:
                         html = resp.read(524288).decode("utf-8", errors="replace")
                     break
                 except urllib.error.HTTPError as he:
                     if he.code == 429 and attempt < 3:
                         self._stealth_backoff_429(attempt, getattr(he, "headers", None))
                         continue
+                    if he.code == 401:
+                        last_err = f"HTTP 401 unauthorized on {curr_url}"
+                        break
                     last_err = str(he)
                     break
                 except Exception as exc:

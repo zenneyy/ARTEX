@@ -2376,4 +2376,11 @@ export const api = {
     get<import("./types").TaskVersionReconResponse>(`/tasks/${encodeURIComponent(id)}/version-recon`),
   runTaskVersionRecon: (id: string, payload?: { targets?: string[]; product?: string; fixed_version?: string }) =>
     post<Record<string, unknown>>(`/tasks/${encodeURIComponent(id)}/version-recon`, payload ?? {}),
+  patchWatchSettings: () =>
+    get<import("./types").PatchWatchSettings>("/patch-watch/settings"),
+  updatePatchWatchSettings: (payload: { github_token?: string; use_vulnintel_github_fallback?: boolean }) =>
+    http<import("./types").PatchWatchSettings>("/patch-watch/settings", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
 };

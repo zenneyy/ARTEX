@@ -296,7 +296,7 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 				"--window", fmt.Sprintf("%d", in.Window),
 			}
 
-			out, err := runPythonTool(ctx, "", args, nil)
+			out, err := t.runTaskPythonTool(ctx, "", args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Binary dissector failed: %v", err),
@@ -384,7 +384,7 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 				args = append(args, "--safe-link-target", in.SafeLinkTarget, "--safe-link-storage", in.SafeLinkStorage)
 			}
 
-			out, err := runPythonTool(ctx, "", args, nil)
+			out, err := t.runTaskPythonTool(ctx, "", args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Heap modeler failed: %v", err),

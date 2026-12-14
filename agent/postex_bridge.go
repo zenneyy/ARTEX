@@ -122,6 +122,13 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 				nextHopHints = []string{"infra_middleware_audit", "c2_tasks", "blackboard_promote_chain"}
 			}
 			if in.VerifiedMarker != "" {
+				if ValidateVerifiedMarker(t.taskID, in.VerifiedMarker, nil) == "" {
+					return jsonResult(map[string]any{
+						"status":  "rejected_unverified_marker",
+						"error":   "verified_marker failed HMAC/ledger verification for this task",
+						"posture": string(posture),
+					})
+				}
 				t.persistPrimitive(0, Primitive{
 					Class:      ClassLateralMovement,
 					Name:       fmt.Sprintf("Post-Exploit Authorized Handoff (%s)", in.Domain),

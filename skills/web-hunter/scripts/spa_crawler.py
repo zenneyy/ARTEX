@@ -500,10 +500,32 @@ class SPACrawler:
             })
 
             try:
-                req = urllib.request.Request(current_url, headers={"User-Agent": self.user_agent})
-                with _guarded_urlopen(req, timeout=5, method="GET") as resp:
-                    body = resp.read().decode("utf-8", errors="replace")
-                    
+                import urllib.error as _uerr
+                hdrs = {"User-Agent": self.user_agent}
+                body = ""
+                for attempt in range(4):
+                    try:
+                        req = urllib.request.Request(current_url, headers=hdrs, method="GET")
+                        with _guarded_urlopen(
+                            req,
+                            timeout=5,
+                            method="GET",
+                            allow_internal=_guard_allow_internal(),
+                            skip_dns=bool(self.proxy),
+                            proxy=self.proxy,
+                        ) as resp:
+                            body = resp.read().decode("utf-8", errors="replace")
+                        break
+                    except _uerr.HTTPError as he:
+                        if he.code == 429 and attempt < 3:
+                            wait_sec = min(15.0, (self.stealth_backoff_min_ms / 1000.0) * (2 ** attempt))
+                            time.sleep(wait_sec)
+                            continue
+                        if he.code == 401:
+                            sys.stderr.write(f"[-] Fallback HTTP 401 unauthorized on {current_url}\n")
+                        break
+
+                if body:
                     # Extract JWT tokens
                     for tok in extract_jwt_tokens(body):
                         if tok not in self.auth_artifacts["jwt_tokens"]:

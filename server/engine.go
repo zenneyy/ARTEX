@@ -775,7 +775,7 @@ type steerHooks struct {
 	limit int
 	// label 形如 "worker-1 · #42"，只用于日志。
 	label           string
-	repeats         *repeatTracker
+	repeats               *repeatTracker
 	budgetHard            *atomic.Bool
 	budgetLimit           int64
 	budgetMinutes         int
@@ -784,6 +784,7 @@ type steerHooks struct {
 	repeatExhausted       *atomic.Bool
 	toolUsed              *atomic.Bool
 	requireToolBeforeStop bool
+	onPostToolFail        func(name string, result []byte)
 }
 
 // 空转回合(只有思考、既无正文也无工具调用)续跑次数的默认值，与 SDK 空响应重试的
@@ -867,6 +868,9 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 	if h.toolUsed != nil {
 		h.toolUsed.Store(true)
 	}
+	if isErr && h.onPostToolFail != nil {
+		h.onPostToolFail(name, result)
+	}
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
@@ -903,7 +907,7 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 		streak = h.zeroToolStreak.Add(1)
 	}
 	n := h.nudges.Add(1)
-	if n > int64(h.limit) || (h.zeroToolStreak != nil && streak > 2) {
+	if n > int64(h.limit) {
 		log.Printf("[work %s] 连续零工具回合（含空转/未调工具正文回复）达阈值 (nudges=%d/%d, streak=%d)，转入可恢复阻塞", h.label, n, h.limit, streak)
 		if h.emptyExhausted != nil {
 			h.emptyExhausted.Store(true)
@@ -1413,18 +1417,27 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 					}
 				}
 			}
-			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
+			for _, n := range t.drainTriggers() {
+				// Preserve external surface/patch/finding/OAST/CRS events instead of dropping them in goalless mode.
+				if n.Kind == "patch_diff" || n.Kind == "finding" || n.Kind == "hint" || strings.HasPrefix(n.Kind, "crs_") {
+					t.trigMu.Lock()
+					t.pendingTriggers = append(t.pendingTriggers, n)
+					t.trigMu.Unlock()
+				}
+			}
 			// Do not close a task as done while transient LLM cooldowns or quota-blocked intents await recovery.
 			if deadlineNotExpired && !e.isSettling(t.ID) {
 				if waitDur := e.llmCooldownSleepDur(0); waitDur > 0 && waitDur <= 10*time.Minute {
 					log.Printf("[goalless] task %s 存在暂态 LLM 冷却窗口 (%s)，暂缓标 done", t.ID, waitDur)
+					zeroIntentStreak++
 					return
 				}
 				if bNodes, bErr := t.Store.ListByKind(db.KindIntent, 100); bErr == nil {
 					maxRecover := e.blockedAutoRecoverLimit(t.ID)
 					for _, bn := range bNodes {
-						if bn != nil && bn.State == "blocked" && isRecoverableBlockedReason(bn.BlockedReason) && e.intentRecoverCount(bn) < maxRecover {
+						if bn != nil && (bn.State == "blocked" || bn.State == "exhausted") && isRecoverableBlockedReason(bn.BlockedReason) && e.intentRecoverCount(bn) < maxRecover {
 							log.Printf("[goalless] task %s 存在可恢复阻塞意图 #%d (%s)，暂缓标 done", t.ID, bn.ID, bn.BlockedReason)
+							zeroIntentStreak++
 							return
 						}
 					}
@@ -1468,6 +1481,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		switch {
 		case err != nil && (ectx.Err() == nil || errors.Is(err, agent.AbortPlannerRoundTimeout) || !taskExecutionPaused(context.Cause(ectx))):
 			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
+			if e.recoverBlockedIntents(ectx, t) > 0 {
+				zeroIntentStreak = 0
+				break
+			}
 			hasGoal, gErr := t.Store.HasOpenGoal()
 			hasActive, iErr := t.Store.HasActiveIntent()
 			if gErr == nil && iErr == nil && hasGoal && !hasActive && ctx.Err() == nil && !e.IsDeleting(t.ID) {
@@ -1487,6 +1504,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			}
 		case met:
 			if e.maybeExtendAutopilot(t) {
+				zeroIntentStreak = 0
+				break
+			}
+			if e.recoverBlockedIntents(ectx, t) > 0 {
 				zeroIntentStreak = 0
 				break
 			}
@@ -1708,6 +1729,32 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		hooks.budgetHard, hooks.budgetLimit, hooks.budgetMinutes = budgetHard, budgetCfg.Tokens, budgetCfg.Minutes
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	var lastMidSteerCls string
+	var midSteerMu sync.Mutex
+	intentHost := intentTargetHost(intent, targetHostOf(t.Description))
+	hooks.onPostToolFail = func(toolName string, resBytes []byte) {
+		fc := agent.ClassifyFailureCatchAll(0, nil, string(resBytes), true)
+		switch fc.Class {
+		case agent.FailWAFBlock, agent.FailRateLimited, agent.FailRedirectAuthGate, agent.FailRedirectMethodDrop,
+			agent.FailRedirectLoop, agent.FailSQLOrTemplateSyntax, agent.FailSchemaReject, agent.FailCSPOrSinkBlocked:
+			if wTaskID > 0 {
+				tb := agent.GetTaskBlackboard(wTaskID)
+				tb.RecordFailure(fc)
+				if fc.Class == agent.FailWAFBlock || fc.Class == agent.FailRateLimited || fc.Class == agent.FailSchemaReject {
+					tb.RecordInnerExhaustion(intentHost, string(fc.Class))
+				}
+			}
+			midSteerMu.Lock()
+			same := lastMidSteerCls == string(fc.Class)
+			if !same {
+				lastMidSteerCls = string(fc.Class)
+			}
+			midSteerMu.Unlock()
+			if !same && fc.Directive != "" {
+				_ = e.SteerWork(iid, fmt.Sprintf("[实时失败自适应-%s] 工具 %s 遭遇 %s：%s 禁止原样重发。", fc.Class, toolName, fc.Class, fc.Directive))
+			}
+		}
+	}
 	e.BeginLLMCall(t.ID)
 	var reason harness.TerminalReason
 	var wrote agent.WriteCounts
@@ -1830,14 +1877,14 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	switch {
 	case err != nil:
 		state = "blocked"
-	case hooks.repeatExhausted != nil && hooks.repeatExhausted.Load() && wrote.Total() == 0:
+	case hooks.repeatExhausted != nil && hooks.repeatExhausted.Load() && wrote.Findings == 0:
 		state = "blocked"
-		err = errors.New("stalled_repeat: exhausted repeated identical tool invocations with zero writes")
-	case hooks.emptyExhausted != nil && hooks.emptyExhausted.Load() && wrote.Total() == 0:
+		err = errors.New("stalled_repeat: exhausted repeated identical tool invocations without confirmed finding")
+	case hooks.emptyExhausted != nil && hooks.emptyExhausted.Load() && wrote.Findings == 0:
 		// Never mark a thinking-only empty-turn exhaustion as "done": treat as recoverable block.
 		state = "blocked"
-		err = errors.New("empty_turn: exhausted empty-turn nudges with zero writes")
-	case hooks.limit > 0 && hooks.requireToolBeforeStop && hooks.toolUsed != nil && !hooks.toolUsed.Load() && hooks.nudges != nil && hooks.nudges.Load() > 0 && wrote.Total() == 0 && reason == harness.ReasonCompleted:
+		err = errors.New("empty_turn: exhausted empty-turn nudges without confirmed finding")
+	case hooks.limit > 0 && hooks.requireToolBeforeStop && hooks.toolUsed != nil && !hooks.toolUsed.Load() && hooks.nudges != nil && hooks.nudges.Load() > 0 && wrote.Findings == 0 && reason == harness.ReasonCompleted:
 		// PostToolUse never fired even after Stop nudge: norma stopHookActive ended the turn early.
 		// Classify as recoverable empty turn instead of marking an untouched intent "done".
 		state = "blocked"
@@ -1852,15 +1899,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
 	} else if state == "blocked" && err != nil {
-		isZeroToolStop := hooks.limit > 0 && hooks.requireToolBeforeStop && hooks.toolUsed != nil && !hooks.toolUsed.Load() && hooks.nudges != nil && hooks.nudges.Load() > 0 && wrote.Total() == 0
-		if hooks.repeatExhausted != nil && hooks.repeatExhausted.Load() && wrote.Total() == 0 {
+		isZeroToolStop := hooks.limit > 0 && hooks.requireToolBeforeStop && hooks.toolUsed != nil && !hooks.toolUsed.Load() && hooks.nudges != nil && hooks.nudges.Load() > 0 && wrote.Findings == 0
+		if hooks.repeatExhausted != nil && hooks.repeatExhausted.Load() && wrote.Findings == 0 {
 			_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedStalledRepeat)
-		} else if ((hooks.emptyExhausted != nil && hooks.emptyExhausted.Load()) || isZeroToolStop) && wrote.Total() == 0 {
+		} else if ((hooks.emptyExhausted != nil && hooks.emptyExhausted.Load()) || isZeroToolStop) && wrote.Findings == 0 {
 			if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
 				agent.GetTaskBlackboard(tid).RecordFailure(agent.FailureClassification{
 					Class:     agent.FailEmptyTurn,
 					Pivots:    []string{"inject_action_step", "rotate_model_or_specialist"},
-					Directive: "Worker exhausted thinking-only empty turns with zero writes: inject concrete next action step and reopen.",
+					Directive: "Worker exhausted thinking-only empty turns: inject concrete next action step and reopen.",
 				})
 			}
 			_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedEmptyTurn)
@@ -1889,8 +1936,19 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMExhausted)
 			case agent.FailNetworkTimeout:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedNetworkTimeout)
-			case agent.FailSchemaReject, agent.FailContentTypeReject, agent.FailCSPOrSinkBlocked, agent.FailProtocolOrAppReject,
-				agent.FailRedirectMethodDrop, agent.FailRedirectLoop, agent.FailSQLOrTemplateSyntax:
+			case agent.FailEmptyResult:
+				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedEmptyResult)
+			case agent.FailCSPOrSinkBlocked:
+				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedCSPOrSink)
+			case agent.FailSQLOrTemplateSyntax:
+				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedSQLOrTemplateSyntax)
+			case agent.FailRedirectMethodDrop:
+				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedRedirectMethodDrop)
+			case agent.FailRedirectLoop:
+				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedRedirectLoop)
+			case agent.FailProtocolOrAppReject:
+				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedProtocolReject)
+			case agent.FailSchemaReject, agent.FailContentTypeReject:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedSchemaOrCT)
 			case agent.FailBuildError, agent.FailMobileHookBlocked:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedBuildOrMobile)
@@ -1898,8 +1956,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedUnclassified)
 			}
 		}
-		if waitDur := e.llmCooldownSleepDur(0); waitDur > 0 && strings.Contains(strings.ToLower(err.Error()), "429") {
-			_ = sleepCtx(ctx, waitDur)
+		if isTaskLLMChainExhausted(err) {
+			if waitDur := e.llmCooldownSleepDur(0); waitDur > 0 {
+				_ = sleepCtx(ctx, waitDur)
+			}
 		}
 	} else {
 		if stateErr := transitionIntentState(t.Store, intent.ID, "running", state); stateErr != nil {
@@ -2107,8 +2167,10 @@ func isRecoverableBlockedReason(reason string) bool {
 	switch strings.TrimSpace(reason) {
 	case db.IntentBlockedWAF, db.IntentBlockedRateLimited, db.IntentBlockedAuthStale,
 		db.IntentBlockedToolDown, db.IntentBlockedLLMQuota, db.IntentBlockedLLMExhausted,
-		db.IntentBlockedStalledRepeat, db.IntentBlockedEmptyTurn,
-		db.IntentBlockedNetworkTimeout, db.IntentBlockedSchemaOrCT,
+		db.IntentBlockedStalledRepeat, db.IntentBlockedEmptyTurn, db.IntentBlockedEmptyResult,
+		db.IntentBlockedNetworkTimeout, db.IntentBlockedSchemaOrCT, db.IntentBlockedCSPOrSink,
+		db.IntentBlockedSQLOrTemplateSyntax, db.IntentBlockedRedirectMethodDrop,
+		db.IntentBlockedRedirectLoop, db.IntentBlockedProtocolReject,
 		db.IntentBlockedBuildOrMobile, db.IntentBlockedUnclassified:
 		return true
 	}
@@ -2146,9 +2208,19 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 		return 0
 	}
 	taskHost := targetHostOf(t.Description)
+	taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+	var tb *agent.TaskBlackboard
+	if taskIDInt > 0 {
+		tb = agent.GetTaskBlackboard(taskIDInt)
+	}
 	var reopened int64
 	for _, n := range nodes {
-		if n == nil || n.State != "blocked" || strings.TrimSpace(n.BlockedReason) == "" {
+		if n == nil {
+			continue
+		}
+		isExhausted := n.State == "exhausted"
+		isRecoverableBlocked := n.State == "blocked" && strings.TrimSpace(n.BlockedReason) != ""
+		if !isExhausted && !isRecoverableBlocked {
 			continue
 		}
 		if ctx != nil && ctx.Err() != nil {
@@ -2175,23 +2247,51 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 
 		host := intentTargetHost(n, taskHost)
 		reason := strings.TrimSpace(n.BlockedReason)
+		if isExhausted && reason == "" {
+			reason = "exhausted_continue"
+		}
 		var steerMsg string
 		shouldReopen := false
 		switch reason {
+		case "exhausted_continue":
+			steerMsg = fmt.Sprintf("[闭环自愈-续跑推进#%d] 上次意图因步数或超时截断(exhausted)未能完整闭环；请直接从已落盘探索进展继续深化验证/利用，勿从零重复前期侦察。", cnt+1)
+			shouldReopen = true
 		case db.IntentBlockedWAF:
 			if e.onRotateEgress != nil {
 				_ = e.onRotateEgress(t.ID, host, reason)
 			}
-			switch cnt % 4 {
-			case 0:
-				steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 已轮换出口代理与 TLS/UA 指纹；请优先尝试编码变形、参数结构调整或协议头调整重试该意图。", cnt+1)
-			case 1:
-				steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 常规编码仍受阻；请切换 Content-Type (JSON/XML/Multipart 解析差异) 与分块传输/HTTP 方法重试。", cnt+1)
-			case 2:
-				steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 请切换替代接口/WebSocket/GraphQL 入口点或改由原生并发/FuzzBrain 差分子网继续推进，禁止重复原请求。", cnt+1)
-			default:
-				steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 请尝试 HTTP/2 vs HTTP/1.1 协议降级/走私路由及浏览器上下文实测，正交切换检测平面后重试。", cnt+1)
+			if tb != nil && tb.IsInnerWaveExhausted(host, string(agent.FailWAFBlock)) {
+				steerMsg = fmt.Sprintf("[闭环自愈-正交平面切换#%d] 内层常规 WAF 波次已打满；禁止再重跑同参数 validate_finding。请立即切换平面（web_burp_send_repeater + http/2 降级、web_pw_bridge 真实浏览器上下文、FuzzBrain/APIFuzz 参数走私）。", cnt+1)
+			} else {
+				switch cnt % 4 {
+				case 0:
+					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 已轮换出口代理与 TLS/UA 指纹；请优先尝试编码变形、参数结构调整或协议头调整重试该意图。", cnt+1)
+				case 1:
+					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 常规编码仍受阻；请切换 Content-Type (JSON/XML/Multipart 解析差异) 与分块传输/HTTP 方法重试。", cnt+1)
+				case 2:
+					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 请切换替代接口/WebSocket/GraphQL 入口点或改由原生并发/FuzzBrain 差分子网继续推进，禁止重复原请求。", cnt+1)
+				default:
+					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 请尝试 HTTP/2 vs HTTP/1.1 协议降级/走私路由及浏览器上下文实测，正交切换检测平面后重试。", cnt+1)
+				}
 			}
+			shouldReopen = true
+		case db.IntentBlockedEmptyResult:
+			steerMsg = fmt.Sprintf("[闭环自愈-空结果扩面#%d] 原入口/端口探测未命中有效面；请更换资产端点、参数字典、HTTP 方法或端口协议组合再测。", cnt+1)
+			shouldReopen = true
+		case db.IntentBlockedCSPOrSink:
+			steerMsg = fmt.Sprintf("[闭环自愈-CSP/Sink适配#%d] 命中严格 CSP 或 Sink 拦截；请利用允许脚本域/JSONP/Angular/DOM Clobbering/Dangling Markup 或服务端验证链绕过。", cnt+1)
+			shouldReopen = true
+		case db.IntentBlockedSQLOrTemplateSyntax:
+			steerMsg = fmt.Sprintf("[闭环自愈-方言与定界符切换#%d] 目标已暴露数据库或模板引擎语法报错（High Signal）；请根据具体报错字符集切换 SQL/SSTI 定界符（' \" ) }} ${ <%%）、注释符与空格替代编码直接跟进验证。", cnt+1)
+			shouldReopen = true
+		case db.IntentBlockedRedirectMethodDrop:
+			steerMsg = fmt.Sprintf("[闭环自愈-重定向方法保留#%d] 目标 301/302 重定向导致 POST 请求体被丢弃或降级为 GET；请改用 307/308 状态跟踪、follow_redirects=false 手动重放 Cookie 或改测目标跳转落地接口。", cnt+1)
+			shouldReopen = true
+		case db.IntentBlockedRedirectLoop:
+			steerMsg = fmt.Sprintf("[闭环自愈-重定向环适配#%d] 陷入重定向循环；请携带最新 CookieJar / Host / X-Forwarded-Proto 头部或关闭自动重定向直接检视 Location。", cnt+1)
+			shouldReopen = true
+		case db.IntentBlockedProtocolReject:
+			steerMsg = fmt.Sprintf("[闭环自愈-协议降级重试#%d] 遭遇 HTTP/2 / gRPC / TLS 应用层协议拒绝；请强制切换 HTTP/1.1、WebSocket 握手或原始 Socket/Burp Repeater 重试。", cnt+1)
 			shouldReopen = true
 		case db.IntentBlockedRateLimited:
 			_ = sleepCtx(ctx, 2*time.Second)

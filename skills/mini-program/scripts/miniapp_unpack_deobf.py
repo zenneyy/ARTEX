@@ -171,6 +171,67 @@ def deobfuscate_js_source(code: str) -> tuple[str, dict]:
     return text, stats
 
 
+def _recover_wxml_fallback(raw_dir: str) -> int:
+    """Reconstruct synthetic .wxml template stubs when compiled bundles omit raw .wxml files."""
+    wxml_count = 0
+    for dp, _, fns in os.walk(raw_dir):
+        for fn in fns:
+            if fn.endswith(".wxml"):
+                wxml_count += 1
+    if wxml_count > 0:
+        return 0
+    pages = []
+    for cfg_name in ("app.json", "app-config.json"):
+        cfg_path = os.path.join(raw_dir, cfg_name)
+        if os.path.isfile(cfg_path):
+            try:
+                cfg = json.loads(open(cfg_path, "r", encoding="utf-8", errors="replace").read() or "{}")
+                for p in (cfg.get("pages") or []):
+                    if isinstance(p, str) and p.strip():
+                        pages.append(p.strip().lstrip("/"))
+                for sub in (cfg.get("subPackages") or cfg.get("subpackages") or []):
+                    if isinstance(sub, dict):
+                        root = str(sub.get("root") or "").strip("/")
+                        for sp in (sub.get("pages") or []):
+                            if isinstance(sp, str) and sp.strip():
+                                pages.append(f"{root}/{sp.strip().lstrip('/')}" if root else sp.strip().lstrip("/"))
+            except Exception:
+                pass
+    bindings = set()
+    for candidate in ("page-frame.html", "app-service.js", "common.app.js"):
+        cp = os.path.join(raw_dir, candidate)
+        if os.path.isfile(cp) and os.path.getsize(cp) <= 6 * 1024 * 1024:
+            try:
+                txt = open(cp, "r", encoding="utf-8", errors="replace").read()
+                for m in re.findall(r"\{\{\s*([A-Za-z0-9_.$]{1,64})\s*\}\}", txt)[:80]:
+                    bindings.add(m)
+                for m in re.findall(r"""(?:pages/[A-Za-z0-9_/\-]+\.wxml)""", txt)[:60]:
+                    p = m[:-5]
+                    if p not in pages:
+                        pages.append(p)
+            except Exception:
+                pass
+    recovered = 0
+    if not pages:
+        return 0
+    raw_abs = os.path.abspath(raw_dir)
+    bind_tags = "".join(f"<text data-reconstructed=\"1\">{{{{{b}}}}}</text>" for b in sorted(bindings)[:12])
+    if not bind_tags:
+        bind_tags = "<view data-reconstructed=\"1\">{{reconstructed}}</view>"
+    for p in pages[:60]:
+        safe_rel = p.replace("\\", "/").strip("/")
+        if not safe_rel or ".." in safe_rel.split("/"):
+            continue
+        out_wxml = os.path.abspath(os.path.join(raw_abs, safe_rel + ".wxml"))
+        if os.path.commonpath([raw_abs, out_wxml]) != raw_abs or os.path.exists(out_wxml):
+            continue
+        os.makedirs(os.path.dirname(out_wxml), exist_ok=True)
+        with open(out_wxml, "w", encoding="utf-8") as wf:
+            wf.write(f"<!-- ARTEX fallback reconstructed template for {safe_rel} -->\n<view>{bind_tags}</view>\n")
+        recovered += 1
+    return recovered
+
+
 def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfuscate: bool = True) -> dict:
     pkg_abs = os.path.abspath(pkg_path)
     out_abs = os.path.abspath(out_dir)
@@ -189,6 +250,7 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
             "error": str(exc),
         }
     decrypted = bool(extract_res.get("kind") == "plain" and wxapkg_safe.detect(open(pkg_abs, "rb").read(16)) == "v1mmwx")
+    wxml_recovered = _recover_wxml_fallback(raw_dir)
 
     deobf_files = 0
     total_transforms = {"hex_escapes": 0, "unicode_escapes": 0, "string_folds": 0, "array_lookups": 0}

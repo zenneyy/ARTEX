@@ -11,18 +11,24 @@ import (
 )
 
 const (
-	IntentBlockedLLMQuota       = "llm_quota_exhausted"
-	IntentBlockedLLMExhausted   = "llm_provider_exhausted"
-	IntentBlockedWAF            = "waf_block"
-	IntentBlockedRateLimited    = "rate_limited"
-	IntentBlockedAuthStale      = "auth_stale"
-	IntentBlockedToolDown       = "tool_unavailable"
-	IntentBlockedStalledRepeat  = "stalled_repeat"
-	IntentBlockedEmptyTurn      = "empty_turn"
-	IntentBlockedNetworkTimeout = "network_timeout"
-	IntentBlockedSchemaOrCT     = "schema_or_content_type"
-	IntentBlockedBuildOrMobile  = "build_or_mobile_barrier"
-	IntentBlockedUnclassified   = "unclassified_barrier"
+	IntentBlockedLLMQuota            = "llm_quota_exhausted"
+	IntentBlockedLLMExhausted        = "llm_provider_exhausted"
+	IntentBlockedWAF                 = "waf_block"
+	IntentBlockedRateLimited         = "rate_limited"
+	IntentBlockedAuthStale           = "auth_stale"
+	IntentBlockedToolDown            = "tool_unavailable"
+	IntentBlockedStalledRepeat       = "stalled_repeat"
+	IntentBlockedEmptyTurn           = "empty_turn"
+	IntentBlockedEmptyResult         = "empty_result"
+	IntentBlockedNetworkTimeout      = "network_timeout"
+	IntentBlockedSchemaOrCT          = "schema_or_content_type"
+	IntentBlockedCSPOrSink           = "csp_or_sink_blocked"
+	IntentBlockedSQLOrTemplateSyntax = "sql_or_template_syntax"
+	IntentBlockedRedirectMethodDrop  = "redirect_method_drop"
+	IntentBlockedRedirectLoop        = "redirect_loop"
+	IntentBlockedProtocolReject      = "protocol_or_app_reject"
+	IntentBlockedBuildOrMobile       = "build_or_mobile_barrier"
+	IntentBlockedUnclassified        = "unclassified_barrier"
 )
 
 // TaskLLMProfile is one ordered entry in a task's explicit failover chain.
@@ -611,7 +617,7 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason
 	return n, nil
 }
 
-// ReopenBlockedIntentByID atomically returns a specific blocked intent back to open state
+// ReopenBlockedIntentByID atomically returns a specific blocked or exhausted intent back to open state
 // while incrementing payload.recover_count durably in PostgreSQL across server restarts.
 func (s *ExplorationStore) ReopenBlockedIntentByID(id int64) (bool, error) {
 	if s == nil || s.db == nil || id <= 0 {
@@ -622,7 +628,7 @@ SET state='open',
     blocked_reason=NULL,
     completed_at=NULL,
     payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{recover_count}', to_jsonb(COALESCE((payload->>'recover_count')::int, 0) + 1), true)
-WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='blocked'`, id, s.expID)
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state IN ('blocked', 'exhausted')`, id, s.expID)
 	if err != nil {
 		return false, err
 	}

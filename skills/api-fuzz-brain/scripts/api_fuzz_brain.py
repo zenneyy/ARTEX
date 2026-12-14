@@ -200,6 +200,8 @@ class APIFuzzBrainEngine:
         self.live_vars: dict[str, list[dict]] = {}  # field -> [{val, role, producer_id, owner_fields}]
         self.dag_dispatched: set[tuple[str, str, str]] = set()
         self.auth_retried: set[tuple[str, str]] = set()
+        self.schema_retry_budget = max(1, int(os.environ.get("ARTEX_API_FUZZ_SCHEMA_RETRIES") or "4"))
+        self.schema_retry_counts: dict[str, int] = {}
         self.solved_validations: set[str] = set()
         self.total_emitted = 0
         self.total_results = 0
@@ -750,8 +752,8 @@ class APIFuzzBrainEngine:
                 self.auth_retried.add(rkey)
                 target = next((x for x in self.targets if x.get("endpoint_id") == eid), None)
                 if target is not None:
-                    for priv_role in ("admin", "service"):
-                        if priv_role in self.roles and priv_role != probe_role:
+                    for priv_role in self.roles:
+                        if priv_role != "anon" and priv_role != probe_role:
                             self.queue.append(
                                 self._make_probe(target, role=priv_role, oracle_hint="bfla_role_escalation")
                             )
@@ -769,25 +771,14 @@ class APIFuzzBrainEngine:
 
         if status in (400, 415, 422) and eid:
             target = next((x for x in self.targets if x.get("endpoint_id") == eid), None)
-            if target is not None:
+            used_schema_retries = self.schema_retry_counts.get(eid, 0)
+            if target is not None and used_schema_retries < self.schema_retry_budget:
                 repair = parse_validation_feedback(
                     status,
                     res.get("headers") or res.get("response_headers") or {},
                     str(res.get("body_excerpt") or ""),
                 )
-                ct_list = list(repair.get("content_type_candidates") or ([repair["content_type"]] if repair.get("content_type") else []))
-                for extra_ct in ("application/json", "application/xml", "application/x-www-form-urlencoded", "multipart/form-data", "application/merge-patch+json", "application/graphql+json", "application/grpc-web", "text/plain"):
-                    if extra_ct not in ct_list:
-                        ct_list.append(extra_ct)
-                for ct in ct_list:
-                    rkey = (eid, f"ct:{ct}")
-                    if rkey not in self.auth_retried:
-                        self.auth_retried.add(rkey)
-                        hdrs = dict(target.get("headers") or {})
-                        hdrs["Content-Type"] = ct
-                        self.queue.appendleft(
-                            self._make_probe(target, headers=hdrs, role=str(probe.get("session_role") or self.primary_role), oracle_hint="adaptive_schema_repair")
-                        )
+                queued_here = 0
                 if repair.get("set_fields") or repair.get("add_headers"):
                     rkey = (eid, "schema_repair")
                     if rkey not in self.auth_retried:
@@ -799,6 +790,25 @@ class APIFuzzBrainEngine:
                         self.queue.appendleft(
                             self._make_probe(target, headers=hdrs, body=cbody, role=str(probe.get("session_role") or self.primary_role), oracle_hint="adaptive_schema_repair")
                         )
+                        queued_here += 1
+                ct_list = list(repair.get("content_type_candidates") or ([repair["content_type"]] if repair.get("content_type") else []))
+                for extra_ct in ("application/json", "application/xml", "application/x-www-form-urlencoded", "multipart/form-data", "application/merge-patch+json", "application/graphql+json", "application/grpc-web", "text/plain"):
+                    if extra_ct not in ct_list:
+                        ct_list.append(extra_ct)
+                for ct in ct_list:
+                    if used_schema_retries + queued_here >= self.schema_retry_budget:
+                        break
+                    rkey = (eid, f"ct:{ct}")
+                    if rkey not in self.auth_retried:
+                        self.auth_retried.add(rkey)
+                        hdrs = dict(target.get("headers") or {})
+                        hdrs["Content-Type"] = ct
+                        self.queue.appendleft(
+                            self._make_probe(target, headers=hdrs, role=str(probe.get("session_role") or self.primary_role), oracle_hint="adaptive_schema_repair")
+                        )
+                        queued_here += 1
+                if queued_here > 0:
+                    self.schema_retry_counts[eid] = used_schema_retries + queued_here
 
         return {
             "shape_hash": shape_hash,

@@ -308,7 +308,8 @@ func (t *ToolSet) httpProbe() actool.CoreTool {
 			return jsonResult(map[string]any{
 				"run_with_bash": cmd,
 				"count":         len(urls),
-				"note":          "输出每行一个 JSON：url/status/bytes/time_ms/title/server/content_type/redirect。结论照常 record_fact（会自动锚定命中资产）。",
+				"ingest_tool":   "http_probe",
+				"note":          "输出每行一个 JSON：url/status/bytes/time_ms/title/server/content_type/redirect。执行后建议调用 cli_ingest_scan_output(tool=\"http_probe\", output_text=...) 将存活端点与服务端指纹自动入库并推送至 CRS/SBOM。",
 			})
 		})
 }

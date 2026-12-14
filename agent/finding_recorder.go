@@ -25,14 +25,30 @@ func validateFindingEvidence(severity, evidence string) string {
 }
 
 var (
-	reSignedMechanicalMarker = regexp.MustCompile(`(?i)\b(?:validate|pov|burp|fuzz):[a-z0-9_.:-]+:[a-f0-9]{12}:(?:pass|confirmed|verified)\b`)
+	reSignedMechanicalMarker = regexp.MustCompile(`(?i)\b(?:validate|povverify|pov|burpverify|burp|apifuzz|fuzz):[a-z0-9_.:-]+:[a-f0-9]{12}:(?:pass|confirmed|verified)\b`)
 	reDebuggerCrashProof     = regexp.MustCompile(`(?i)\b(?:gdb|lldb)\b[^\n]{0,160}\b(?:sigsegv|sigabrt|backtrace|0x[0-9a-f]{4,}|rip=|rsp=|pc=)\b`)
 	reWeb3RevertProof        = regexp.MustCompile(`(?i)\b(?:forge\s+test|cast\s+call|tx_hash)\b|\brevert\b[^\n]{0,80}\b(?:0x|forge|cast|trace)\b`)
 )
 
+func hasMechanicalVerificationForTask(taskID int64, evidence string) bool {
+	if m := reSignedMechanicalMarker.FindString(evidence); m != "" {
+		if ValidateVerifiedMarker(taskID, m, nil) != "" {
+			return true
+		}
+		// Marker failed HMAC verification for this task: treat signed marker as invalid unless another real proof exists.
+		cleaned := reSignedMechanicalMarker.ReplaceAllString(evidence, "")
+		return hasMechanicalVerificationBody(cleaned)
+	}
+	return hasMechanicalVerificationBody(evidence)
+}
+
 func hasMechanicalVerification(evidence string) bool {
+	return hasMechanicalVerificationForTask(0, evidence)
+}
+
+func hasMechanicalVerificationBody(evidence string) bool {
 	lower := strings.ToLower(evidence)
-	if reSignedMechanicalMarker.MatchString(evidence) || reDebuggerCrashProof.MatchString(evidence) || reWeb3RevertProof.MatchString(evidence) {
+	if reDebuggerCrashProof.MatchString(evidence) || reWeb3RevertProof.MatchString(evidence) {
 		return true
 	}
 	strongSignals := []string{
@@ -93,6 +109,10 @@ func hasVersionOnlyEvidence(evidence string) bool {
 }
 
 func validateMechanicalEvidence(severity, evidence string) string {
+	return validateMechanicalEvidenceForTask(0, severity, evidence)
+}
+
+func validateMechanicalEvidenceForTask(taskID int64, severity, evidence string) string {
 	if strings.TrimSpace(evidence) == "" {
 		return ""
 	}
@@ -100,7 +120,7 @@ func validateMechanicalEvidence(severity, evidence string) string {
 	if lower != "critical" && lower != "high" {
 		return ""
 	}
-	if hasMechanicalVerification(evidence) {
+	if hasMechanicalVerificationForTask(taskID, evidence) {
 		return ""
 	}
 	if hasVersionOnlyEvidence(evidence) {

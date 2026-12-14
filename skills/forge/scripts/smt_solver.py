@@ -11,31 +11,40 @@ import ast
 import operator
 import json
 import argparse
-import z3
 
-_ALLOWED_Z3_FUNCS = {
-    "UGT": z3.UGT,
-    "ULT": z3.ULT,
-    "UGE": z3.UGE,
-    "ULE": z3.ULE,
-    "UDiv": z3.UDiv,
-    "URem": z3.URem,
-    "LShR": z3.LShR,
-    "RotateLeft": z3.RotateLeft,
-    "RotateRight": z3.RotateRight,
-    "And": z3.And,
-    "Or": z3.Or,
-    "Not": z3.Not,
-    "Xor": z3.Xor,
-    "Concat": z3.Concat,
-    "Extract": z3.Extract,
-    "ZeroExt": z3.ZeroExt,
-    "SignExt": z3.SignExt,
-    "BitVecVal": z3.BitVecVal,
-    "If": z3.If,
-    "Distinct": z3.Distinct,
-    "Implies": z3.Implies,
-}
+try:
+    import z3
+    HAS_Z3 = True
+except ImportError:
+    z3 = None
+    HAS_Z3 = False
+
+if HAS_Z3:
+    _ALLOWED_Z3_FUNCS = {
+        "UGT": z3.UGT,
+        "ULT": z3.ULT,
+        "UGE": z3.UGE,
+        "ULE": z3.ULE,
+        "UDiv": z3.UDiv,
+        "URem": z3.URem,
+        "LShR": z3.LShR,
+        "RotateLeft": z3.RotateLeft,
+        "RotateRight": z3.RotateRight,
+        "And": z3.And,
+        "Or": z3.Or,
+        "Not": z3.Not,
+        "Xor": z3.Xor,
+        "Concat": z3.Concat,
+        "Extract": z3.Extract,
+        "ZeroExt": z3.ZeroExt,
+        "SignExt": z3.SignExt,
+        "BitVecVal": z3.BitVecVal,
+        "If": z3.If,
+        "Distinct": z3.Distinct,
+        "Implies": z3.Implies,
+    }
+else:
+    _ALLOWED_Z3_FUNCS = {}
 
 _BIN_OPS = {
     ast.Add: operator.add,
@@ -141,6 +150,12 @@ def solve_bitvector_constraints(variables, constraints):
     variables: list of {"name": str, "bits": int}
     constraints: list of strings, e.g. ["(x ^ 0x5a) == 0x22", "y + x == 0xfe"]
     """
+    if not HAS_Z3:
+        return {
+            "status": "unavailable",
+            "satisfiable": False,
+            "error": "z3-solver is not installed in Python environment",
+        }
     solver = z3.Solver()
     vars_map = {}
 
@@ -197,6 +212,12 @@ def solve_bad_characters(buffer_len, bad_chars_hex, base_offset=0):
     Finds padding and memory alignment values that avoid all prohibited bad characters.
     bad_chars_hex: e.g. ["0x00", "0x0a", "0x0d", "0x20"]
     """
+    if not HAS_Z3:
+        return {
+            "status": "unavailable",
+            "satisfiable": False,
+            "error": "z3-solver is not installed in Python environment",
+        }
     solver = z3.Solver()
     bad_bytes = [int(b, 16) if isinstance(b, str) and b.startswith("0x") else int(b) for b in bad_chars_hex]
 
