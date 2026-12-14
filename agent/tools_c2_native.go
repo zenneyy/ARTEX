@@ -48,6 +48,19 @@ func (t *ToolSet) c2nUnavailable() (actool.Result, bool) {
 	return actool.Result{}, false
 }
 
+func (t *ToolSet) enforceC2ProgramGate(action string, mutating bool) (actool.Result, bool) {
+	if t == nil {
+		return actool.Result{}, false
+	}
+	if mutating && (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun)) {
+		return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行原生 C2 操作: " + action), true
+	}
+	if mutating && t.programProfile != nil && !t.isLabAuthorized() {
+		return toolError("【Program Profile / RoE 拦截】未授权 PrivateLab 时，众测 ProgramProfile 模式下禁止执行原生 C2 操作: " + action), true
+	}
+	return actool.Result{}, false
+}
+
 func (t *ToolSet) c2ListenerCreate() actool.CoreTool {
 	return writeTool("c2_listener_create",
 		"创建一个原生 C2 HTTP 监听器（脚本植入体回连用）并立即启动。需要提供植入体可达的 base_url（反代/TLS 终止由你负责）与 1024-65535 的端口。监听器绑定本机端口属于能力边界变更；创建后生成载荷用 c2_payload。植入体上线后需人工审批（c2_session_approve）。",
@@ -59,6 +72,9 @@ func (t *ToolSet) c2ListenerCreate() actool.CoreTool {
 		}, "port", "base_url"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if r, bad := t.c2nUnavailable(); bad {
+				return r, nil
+			}
+			if r, blocked := t.enforceC2ProgramGate("c2_listener_create", true); blocked {
 				return r, nil
 			}
 			var a struct {
@@ -82,6 +98,9 @@ func (t *ToolSet) c2ListenerStart() actool.CoreTool {
 		obj(map[string]any{"listener_id": idp("监听器 id")}, "listener_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if r, bad := t.c2nUnavailable(); bad {
+				return r, nil
+			}
+			if r, blocked := t.enforceC2ProgramGate("c2_listener_start", true); blocked {
 				return r, nil
 			}
 			id := c2Pid(in, "listener_id")
@@ -177,6 +196,9 @@ func (t *ToolSet) c2SessionApprove() actool.CoreTool {
 				Approve   bool            `json:"approve"`
 			}
 			_ = json.Unmarshal(in, &a)
+			if r, blocked := t.enforceC2ProgramGate("c2_session_approve", a.Approve); blocked {
+				return r, nil
+			}
 			id := pid(a.SessionID)
 			if id <= 0 {
 				return actool.Errorf("session_id 必填"), nil
@@ -226,6 +248,9 @@ func (t *ToolSet) c2Task() actool.CoreTool {
 		}, "session_id", "command"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if r, bad := t.c2nUnavailable(); bad {
+				return r, nil
+			}
+			if r, blocked := t.enforceC2ProgramGate("c2_task", true); blocked {
 				return r, nil
 			}
 			var a struct {
@@ -282,6 +307,15 @@ func (t *ToolSet) c2Tasks() actool.CoreTool {
 						Yields:     []Capability{{Type: "CREDENTIAL", Key: "C2_LOOT", Value: fmt.Sprintf("task:%d", row.ID)}},
 						Context:    map[string]any{"c2_session_id": row.SessionID, "c2_task_id": row.ID, "command": row.Command},
 					}, true)
+					if rt := t.CRSRuntime(); rt != nil {
+						for _, tok := range strings.Fields(outTxt) {
+							if strings.HasPrefix(tok, "eyJ") && strings.Count(tok, ".") == 2 && len(tok) > 24 {
+								rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "jwt", PrincipalTier: "c2_loot", Header: "Authorization", Value: "Bearer " + tok})
+								UpdateTaskSessionAuth(t.taskID, "default", map[string]string{"Authorization": "Bearer " + tok}, nil)
+								break
+							}
+						}
+					}
 				}
 				if strings.Contains(low, "docker.sock") || strings.Contains(low, "169.254.169.254") {
 					t.persistPrimitive(0, Primitive{
@@ -313,6 +347,9 @@ func (t *ToolSet) c2TaskApprove() actool.CoreTool {
 				Approve bool            `json:"approve"`
 			}
 			_ = json.Unmarshal(in, &a)
+			if r, blocked := t.enforceC2ProgramGate("c2_task_approve", a.Approve); blocked {
+				return r, nil
+			}
 			id := pid(a.TaskID)
 			if id <= 0 {
 				return actool.Errorf("task_id 必填"), nil

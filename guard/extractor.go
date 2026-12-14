@@ -67,7 +67,8 @@ func ExtractTargets(toolName string, rawInput []byte) []TargetDestination {
 				case "url", "target_url", "target", "host", "target_host", "targethostname",
 					"endpoint", "domain", "address", "replay_url", "proxy_url", "proxy",
 					"callback_url", "base_url", "server_url", "fetch_url", "uri", "href",
-					"link", "ip", "cidr", "remote_host", "webhook_url", "origin":
+					"link", "ip", "cidr", "remote_host", "webhook_url", "origin",
+					"target_url_or_ref", "old_url", "new_url", "unpatched_url", "patched_url", "source_url":
 					extractAny(rawVal, depth+1)
 				case "targets", "urls", "hosts", "endpoints", "request_a", "request_b", "spec", "headers":
 					extractAny(rawVal, depth+1)

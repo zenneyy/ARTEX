@@ -3755,3 +3755,101 @@ export interface SandboxStatusResponse {
   };
   audit_events: SandboxAuditEvent[];
 }
+
+export interface PatchWatchSource {
+  id: number;
+  company_id?: number;
+  task_id: number;
+  domain_kind: "web_plugin" | "js_bundle" | "api_schema" | "cloud_iac" | "k8s" | "android_apk" | "git_repo";
+  source_type: string;
+  name: string;
+  target_url_or_ref: string;
+  auth_cred_id?: number;
+  current_version?: string;
+  current_digest?: string;
+  last_snapshot_id?: number;
+  poll_interval_sec: number;
+  enabled: boolean;
+  auto_draft: boolean;
+  auto_execute: boolean;
+  last_polled_at?: string;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PatchDiffEvent {
+  id: number;
+  watch_id: number;
+  task_id: number;
+  prev_snapshot_id: number;
+  curr_snapshot_id: number;
+  status: string;
+  diff_kind: string;
+  severity: string;
+  high_signal_count: number;
+  regression_count: number;
+  summary_json?: Record<string, unknown>;
+  execution_state: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PatchSemanticFinding {
+  id: number;
+  diff_event_id: number;
+  finding_kind: string;
+  domain_kind: string;
+  language?: string;
+  file_path?: string;
+  symbol_name?: string;
+  route_or_entrypoint?: string;
+  sink_class?: string;
+  confidence: number;
+  ast_delta_json?: Record<string, unknown>;
+  call_chain_json?: Array<Record<string, unknown>>;
+  draft_a_json?: Record<string, unknown>;
+  draft_b_json?: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface PatchTargetStatus {
+  id: number;
+  task_id: number;
+  diff_event_id: number;
+  target_url: string;
+  product?: string;
+  observed_version?: string;
+  patch_status: "unpatched" | "patched" | "unknown";
+  backport_caution: boolean;
+  route_decision?: string;
+  evidence_json?: Record<string, unknown>;
+  verified_marker?: string;
+  checked_at: string;
+}
+
+export interface AssetTechSBOM {
+  id: number;
+  task_id: number;
+  asset_id: number;
+  domain: string;
+  ecosystem: string;
+  vendor: string;
+  product: string;
+  version: string;
+  source_probe: string;
+  patch_status: "unpatched" | "patched" | "unknown";
+  evidence_json?: Record<string, unknown>;
+  observed_at: string;
+}
+
+export interface PatchWatchDiffDetail {
+  event: PatchDiffEvent;
+  findings: PatchSemanticFinding[];
+  target_statuses: PatchTargetStatus[];
+}
+
+export interface TaskVersionReconResponse {
+  sbom: AssetTechSBOM[];
+  target_statuses: PatchTargetStatus[];
+}

@@ -853,6 +853,12 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.apiFuzzDedupAnomalies(),
 		t.apiFuzzTriageAnomaly(),
 		t.patchDiff(),
+		t.patchSemanticDiff(),
+		t.patchWatchManage(),
+		t.patchDraftExploits(),
+		t.targetVersionRecon(),
+		t.patchExecuteLoop(),
+		t.postExploitHandoff(),
 		t.pocScaffold(),
 		t.fuzzParam(),
 		t.jobStart(),
@@ -919,6 +925,8 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.apiFuzzStopDaemon(), t.apiFuzzListSessions(), t.apiFuzzDedupAnomalies(), t.apiFuzzTriageAnomaly(),
 		t.evidenceCheck(), t.listArtifacts(),
 		t.saveScript(), t.runScript(), t.readOutput(),
+		t.patchSemanticDiff(), t.patchWatchManage(), t.patchDraftExploits(),
+		t.targetVersionRecon(), t.patchExecuteLoop(), t.postExploitHandoff(),
 	}
 }
 

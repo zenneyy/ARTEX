@@ -122,6 +122,14 @@ func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 									AssetID:    in.AssetID,
 									Yields:     []Capability{{Type: "AD_PATH", Key: "PRIVILEGE_ESCALATION", Value: fmt.Sprintf("%d paths", len(sp))}},
 								}, true)
+								t.persistPrimitive(in.AssetID, Primitive{
+									Class:      ClassLateralMovement,
+									Name:       fmt.Sprintf("AD Cross-Host Lateral Paths (%d discovered)", len(sp)),
+									Confidence: "verified",
+									SourceNode: t.ownerNode,
+									AssetID:    in.AssetID,
+									Yields:     []Capability{{Type: "LATERAL", Key: "AD_LATERAL_PATH", Value: fmt.Sprintf("%d paths", len(sp))}},
+								}, true)
 							}
 						}
 					}

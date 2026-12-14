@@ -1325,18 +1325,35 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 			for _, pl := range parsed.Added {
 				sinkLines = append(sinkLines, pl.Text)
 			}
+			var addedSinks []variantHit
+			for _, pl := range parsed.Added {
+				norm := patchLineSignature(pl.Text)
+				if norm == "" {
+					continue
+				}
+				low := strings.ToLower(pl.Text)
+				if strings.Contains(low, "exec") || strings.Contains(low, "query") || strings.Contains(low, "innerhtml") ||
+					strings.Contains(low, "eval(") || strings.Contains(low, "subprocess") || strings.Contains(low, "yaml.load") ||
+					strings.Contains(low, "unserialize") || strings.Contains(low, "fetch(") || strings.Contains(low, "privileged") {
+					addedSinks = append(addedSinks, variantHit{
+						File: pl.File, Line: pl.Line, Snippet: clipText(strings.TrimSpace(pl.Text), 200),
+						Pattern: norm, Relation: "added_sink_regression",
+					})
+				}
+			}
 			candRoutes := extractCandidateRoutesFromTexts(varPatterns, sinkLines)
 			forwarded := forwardStaticSinksToFuzzers(t, "patch_variants", varPatterns, sinkLines, candRoutes)
 			outMap := map[string]any{
-				"changed_files": parsed.Files,
-				"removed_lines": len(parsed.Removed),
-				"added_lines":   len(parsed.Added),
-				"copy_paste":    copyPaste,
-				"same_call":     sameCall,
-				"report_file":   reportPath,
+				"changed_files":        parsed.Files,
+				"removed_lines":        len(parsed.Removed),
+				"added_lines":          len(parsed.Added),
+				"copy_paste":           copyPaste,
+				"same_call":            sameCall,
+				"added_regressions":    addedSinks,
+				"report_file":          reportPath,
 				"note": "copy_paste=其他文件里存在与修复前完全相同的代码行（优先确认是否同样可控）；" +
-					"same_call=同一函数在别处也被调用（需要看调用方参数是否来自外部输入）。" +
-					"两类都只是候选：用 code_trace 查数据流，能动态复现才 report_finding。",
+					"same_call=同一函数在别处也被调用（需要看调用方参数是否来自外部输入）；added_regressions=补丁新增 + 行中引入的潜在回归 Sink（patched/unknown 均应探测）。" +
+					"三类都只是候选：用 code_trace 查数据流，能动态复现才 report_finding。",
 			}
 			if len(forwarded) > 0 {
 				outMap["forwarded_to_fuzzers"] = forwarded

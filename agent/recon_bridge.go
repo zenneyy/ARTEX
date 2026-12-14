@@ -190,7 +190,7 @@ func correlateTechPriorities(fps []CRSTechFingerprint) []string {
 			add("GraphQL 接口：优先使用 web_burp_audit_graphql_ws 与 api_contract 检查 Introspection/CSWSH")
 		}
 
-		// Automatic Tech/Version -> CVE correlation against vulnintelStore (KEV/CVSS top matches)
+		// Automatic Tech/Version -> CVE correlation against vulnintelStore (KEV/CVSS + tri-state patch status)
 		if vulnintelStore != nil && strings.TrimSpace(fp.Tech) != "" {
 			prod := strings.TrimSpace(fp.Tech)
 			ver := strings.TrimSpace(fp.Version)
@@ -200,6 +200,14 @@ func correlateTechPriorities(fps []CRSTechFingerprint) []string {
 					if h.KEV {
 						kevTag = "[KEV]"
 					}
+					patchTag := "unknown"
+					if ver != "" && h.VersionInRange != nil {
+						if *h.VersionInRange {
+							patchTag = "unpatched"
+						} else {
+							patchTag = "patched"
+						}
+					}
 					cvss, epss := 0.0, 0.0
 					if h.Score != nil {
 						cvss = *h.Score
@@ -207,8 +215,8 @@ func correlateTechPriorities(fps []CRSTechFingerprint) []string {
 					if h.EPSS != nil {
 						epss = *h.EPSS
 					}
-					add(fmt.Sprintf("自动关联 CVE(%s): %s%s CVSS=%.1f EPSS=%.3f — 建议 get_vuln(%s)+nuclei 验证",
-						strings.TrimSpace(prod+" "+ver), h.CVEID, kevTag, cvss, epss, h.CVEID))
+					add(fmt.Sprintf("自动关联 CVE(%s [%s]): %s%s CVSS=%.1f EPSS=%.3f — 建议 get_vuln(%s)+nuclei/patch_execute 验证",
+						strings.TrimSpace(prod+" "+ver), patchTag, h.CVEID, kevTag, cvss, epss, h.CVEID))
 				}
 			}
 		}

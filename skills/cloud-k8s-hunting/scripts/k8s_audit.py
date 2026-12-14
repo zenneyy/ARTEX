@@ -83,8 +83,20 @@ def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "def
         except Exception:
             pass
 
+    git_version = ""
+    ver_platform = ""
+    if ver.get("status") == 200 and ver.get("body"):
+        try:
+            vdoc = json.loads(ver.get("body") or "{}")
+            git_version = str(vdoc.get("gitVersion") or "").strip()
+            ver_platform = str(vdoc.get("platform") or "").strip()
+        except Exception:
+            pass
+
     return {
         "version_status": ver.get("status"),
+        "git_version": git_version,
+        "platform": ver_platform,
         "namespaces_exposed": ns.get("status") == 200,
         "pods_exposed": pods.get("status") == 200,
         "self_subject_rules_status": ssrr.get("status"),

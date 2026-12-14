@@ -10,11 +10,12 @@ import (
 )
 
 func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
-	oldPolicy, oldResolve, oldAugment := FindingTrafficBindingEnabled, ToolResolve, ToolAugment
-	t.Cleanup(func() { FindingTrafficBindingEnabled, ToolResolve, ToolAugment = oldPolicy, oldResolve, oldAugment })
+	oldPolicy := SetFindingTrafficBindingEnabled(nil)
+	oldResolve, oldAugment := ToolResolve, ToolAugment
+	t.Cleanup(func() { SetFindingTrafficBindingEnabled(oldPolicy); ToolResolve, ToolAugment = oldResolve, oldAugment })
 	ToolAugment = nil
 	on := false
-	FindingTrafficBindingEnabled = func() bool { return on }
+	SetFindingTrafficBindingEnabled(func() bool { return on })
 	ts := NewToolSet(nil, "fixture")
 	ToolResolve = func(_ context.Context, _ string, base []actool.CoreTool) []actool.CoreTool {
 		out := make([]actool.CoreTool, len(base))

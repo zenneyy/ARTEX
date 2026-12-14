@@ -1103,7 +1103,15 @@ def build_surface(
             for r in p.get("risks") or []:
                 risk_counts[r] = risk_counts.get(r, 0) + 1
 
-    surface_seed = json.dumps({"base": inferred_base, "eps": [e["id"] for e in endpoints]}, sort_keys=True)
+    ep_sigs = []
+    for e in endpoints:
+        ep_sigs.append({
+            "id": e.get("id"),
+            "params": [(p.get("name"), p.get("location"), p.get("type"), bool(p.get("required"))) for p in (e.get("parameters") or [])],
+            "auth": e.get("auth_required", False),
+            "body_keys": sorted((e.get("body_template") or {}).keys()) if isinstance(e.get("body_template"), dict) else [],
+        })
+    surface_seed = json.dumps({"base": inferred_base, "eps": ep_sigs}, sort_keys=True)
     surface_id = "surf_" + hashlib.sha256(surface_seed.encode("utf-8")).hexdigest()[:12]
 
     return {

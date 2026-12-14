@@ -2338,4 +2338,42 @@ export const api = {
   // ---- Sandbox Containers & Live Isolation Verification ----
   sandboxStatus: () => get<SandboxStatusResponse>("/sandbox/status"),
   sandboxVerify: () => post<SandboxVerifyReport>("/sandbox/verify", {}),
+
+  // ---- Continuous Patch Watch, Semantic Diff & Stage 3 Version Recon ----
+  patchWatchSources: (taskId?: string) =>
+    get<{ sources: import("./types").PatchWatchSource[] }>(
+      `/patch-watch/sources${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`,
+    ).then((r) => arr(r?.sources)),
+  createPatchWatchSource: (payload: Partial<import("./types").PatchWatchSource>) =>
+    post<import("./types").PatchWatchSource>("/patch-watch/sources", payload),
+  updatePatchWatchSource: (
+    id: number,
+    payload: { enabled?: boolean; auto_draft?: boolean; auto_execute?: boolean; poll_interval_sec?: number },
+  ) => http<import("./types").PatchWatchSource>(`/patch-watch/sources/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  deletePatchWatchSource: (id: number) =>
+    del<{ deleted: boolean; id: number }>(`/patch-watch/sources/${id}`),
+  pollPatchWatchSource: (id: number) =>
+    post<{ watch_id: number; changed: boolean; diff_event?: import("./types").PatchDiffEvent }>(`/patch-watch/sources/${id}/poll`, {}),
+  patchWatchEvents: (taskId?: string, watchId?: number) => {
+    const q = new URLSearchParams();
+    if (taskId) q.set("task_id", taskId);
+    if (watchId) q.set("watch_id", String(watchId));
+    const qs = q.toString();
+    return get<{ events: import("./types").PatchDiffEvent[] }>(`/patch-watch/events${qs ? `?${qs}` : ""}`).then((r) => arr(r?.events));
+  },
+  patchWatchEventDetail: (id: number) =>
+    get<import("./types").PatchWatchDiffDetail>(`/patch-watch/events/${id}`),
+  analyzePatchDiff: (payload: Record<string, unknown>) =>
+    post<{ status: string; total_findings: number; by_kind: Record<string, number>; findings: import("./types").PatchSemanticFinding[] }>(
+      "/patch-watch/analyze",
+      payload,
+    ),
+  draftPatchDiffEvent: (id: number, target_base_url = "") =>
+    post<Record<string, unknown>>(`/patch-watch/events/${id}/draft`, { target_base_url }),
+  executePatchDiffEvent: (id: number, payload: { target_url: string; patch_status?: string }) =>
+    post<Record<string, unknown>>(`/patch-watch/events/${id}/execute`, payload),
+  taskVersionRecon: (id: string) =>
+    get<import("./types").TaskVersionReconResponse>(`/tasks/${encodeURIComponent(id)}/version-recon`),
+  runTaskVersionRecon: (id: string, payload?: { targets?: string[]; product?: string; fixed_version?: string }) =>
+    post<Record<string, unknown>>(`/tasks/${encodeURIComponent(id)}/version-recon`, payload ?? {}),
 };

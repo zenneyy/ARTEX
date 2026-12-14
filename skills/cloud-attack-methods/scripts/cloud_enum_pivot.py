@@ -302,6 +302,17 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
         if not marker:
             break
     discovered_roles = list(dict.fromkeys(discovered_roles))[:25]
+    role_policies = {}
+    for r_arn in discovered_roles[:8]:
+        r_name = r_arn.rsplit("/", 1)[-1]
+        if not r_name:
+            continue
+        ap = _aws_signed_get(f"https://iam.amazonaws.com/?Action=ListAttachedRolePolicies&Version=2010-05-08&RoleName={urllib.parse.quote(r_name)}", env_creds, "iam")
+        ip = _aws_signed_get(f"https://iam.amazonaws.com/?Action=ListRolePolicies&Version=2010-05-08&RoleName={urllib.parse.quote(r_name)}", env_creds, "iam")
+        attached = re.findall(r"<PolicyName>([^<]+)</PolicyName>", ap.get("body", "")) if ap.get("status") == 200 else []
+        inline = re.findall(r"<member>([^<]+)</member>", ip.get("body", "")) if ip.get("status") == 200 else []
+        if attached or inline:
+            role_policies[r_name] = {"attached": attached[:20], "inline": inline[:20]}
     s3_res = _aws_signed_get("https://s3.amazonaws.com/", env_creds, "s3")
     region_ec2 = {}
     for rg in regions[:2]:
@@ -375,6 +386,7 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
         "caller_arn": caller_arn,
         "iam_roles_status": roles_res.get("status"),
         "discovered_roles": discovered_roles,
+        "role_policies": role_policies,
         "s3_list_status": s3_res.get("status"),
         "ec2_region_statuses": region_ec2,
         "assume_role_pivots": assume_pivots,

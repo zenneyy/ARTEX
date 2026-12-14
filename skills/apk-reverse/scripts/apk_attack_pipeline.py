@@ -12,6 +12,7 @@ apk_attack_pipeline.py - Android APK Static/JNI/Intent Pipeline & Adaptive Frida
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -296,7 +297,13 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
     intent_pocs = []
     jni_binaries = []
     jadx_findings = []
+    sdk_versions = []
     package_name = ""
+    version_code = ""
+    version_name = ""
+    min_sdk = ""
+    target_sdk = ""
+    app_flags = {}
 
     # Optional apktool decode for accurate XML manifest when present
     apktool_bin = shutil.which("apktool")
@@ -358,6 +365,11 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 for s in _extract_ascii_strings(raw, min_len=6)[:200]:
                     if s.startswith(("http://", "https://")) and not any(b in s for b in ("schemas.android.com", "w3.org")):
                         urls.add(s)
+            elif name.startswith("META-INF/") and name.endswith(".version") and len(sdk_versions) < 100:
+                ver_val = raw.decode("utf-8", errors="ignore").strip()[:48]
+                pkg_lbl = name[len("META-INF/"):-len(".version")]
+                if ver_val:
+                    sdk_versions.append({"product": pkg_lbl, "version": ver_val, "source": name})
                     for lbl, pat in SECRET_RE:
                         m = pat.search(s.encode("utf-8", errors="ignore"))
                         if m:
@@ -522,6 +534,22 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
         pm = re.search(r'package="([^"]+)"', manifest_text)
         if pm:
             package_name = pm.group(1)
+        vc_m = re.search(r'android:versionCode="([^"]+)"', manifest_text)
+        if vc_m:
+            version_code = vc_m.group(1)
+        vn_m = re.search(r'android:versionName="([^"]+)"', manifest_text)
+        if vn_m:
+            version_name = vn_m.group(1)
+        ms_m = re.search(r'android:minSdkVersion="([^"]+)"', manifest_text)
+        if ms_m:
+            min_sdk = ms_m.group(1)
+        ts_m = re.search(r'android:targetSdkVersion="([^"]+)"', manifest_text)
+        if ts_m:
+            target_sdk = ts_m.group(1)
+        for flag_k in ("debuggable", "allowBackup", "usesCleartextTraffic"):
+            fm = re.search(rf'android:{flag_k}="([^"]+)"', manifest_text)
+            if fm:
+                app_flags[flag_k] = fm.group(1)
         for comp_kind, tag in (("activity", "am start -n"), ("service", "am startservice -n"), ("receiver", "am broadcast -n")):
             for block_m in re.finditer(rf'<{comp_kind}\b([^>]*)>', manifest_text, re.S):
                 attrs = block_m.group(1)
@@ -560,6 +588,13 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
         "status": "completed",
         "apk": os.path.abspath(apk_path),
         "package_name": package_name,
+        "version_code": version_code,
+        "version_name": version_name,
+        "min_sdk": min_sdk,
+        "target_sdk": target_sdk,
+        "app_flags": app_flags,
+        "sdk_versions": sdk_versions,
+        "manifest_digest": hashlib.sha256(manifest_text.encode("utf-8", errors="ignore")).hexdigest() if manifest_text else "",
         "endpoints": sorted(urls)[:200],
         "secrets": secrets,
         "exported_components": exported_components,

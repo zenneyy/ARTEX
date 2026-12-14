@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+"""
+semantic_diff_engine.py - Pre-vs-Post Cross-Domain Semantic Patch Diff Engine
+=============================================================================
+Inspects unified diffs, directory pairs (v_{n-1} vs v_n), API schemas,
+Cloud/IaC/K8s manifests, and Android Manifest/JADX/JNI artifacts to detect:
+  - added_guard (with condition inversion & incomplete-fix checks)
+  - weakened_check (removed conjunctive predicates, lowered bounds, removed middleware)
+  - removed_guard (deleted auth/permission/nonce/CSRF/bounds checks)
+  - new_sink_regression (new dangerous sinks introduced on + lines without sanitizer)
+  - caller_callee_1_2_hop (enclosing routes/entrypoints -> sinks)
+  - schema_drift (OpenAPI/GraphQL/Proto auth/param/field loosening)
+  - iam_widening (Terraform/IAM/K8s RBAC/PodSecurityContext privilege expansion)
+  - manifest_exposure (AndroidManifest exported/permission/WebView/JNI deltas)
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+_GUARD_PATTERNS = [
+    re.compile(r"\b(if|unless|guard)\b.*?(isadmin|is_admin|admin|user|session|account|login|principal|auth|authorized|authenticated|role|permission|perm|owner|csrf|nonce|token|verify|validate|sanitize|escape|allowlist|whitelist|check_scope|realpath|clean|len\s*\(|<=|>=|<|>|!=|==)", re.I),
+    re.compile(r"@(login_required|PreAuthorize|RolesAllowed|Secured|RequireAuth|Middleware|auth)", re.I),
+    re.compile(r"\b(abort|return\s+(?:401|403|false|nil|err|null)|throw\s+new\s+(?:Unauthorized|Forbidden|Security)|wp_die|check_ajax_referer|current_user_can)\b", re.I),
+]
+
+_SINK_PATTERNS = [
+    ("CMDI", re.compile(r"\b(exec\.Command|Runtime\.getRuntime\(\)\.exec|ProcessBuilder|child_process\.(?:exec|spawn)|subprocess\.(?:Popen|run|call|check_output)|os\.system|shell_exec|passthru|proc_open|system|popen)\s*\(", re.I)),
+    ("SQLI", re.compile(r"(\.query|\.raw|\bexecute\b|\brawQuery\b|\bStatement\.execute|\bgorm\.Raw|\bPDO->query|\$wpdb->(?:query|get_results)|cursor\.execute)\s*\(.*(\+|%s|\$\{|\{\}|\.format|f[\"'])", re.I)),
+    ("XSS", re.compile(r"(\.innerHTML\s*=|\.outerHTML\s*=|dangerouslySetInnerHTML|document\.write\s*\(|v-html|eval\s*\(|new\s+Function\s*\()", re.I)),
+    ("SSTI", re.compile(r"(render_template_string|Template\s*\(.*\)\.render|jinja2\.Template|freemarker|velocity|Mustache\.render|eval\s*\()", re.I)),
+    ("SSRF", re.compile(r"(requests\.(?:get|post|request)|urllib\.request\.urlopen|http\.(?:Get|Post)|fetch\s*\(|axios\.(?:get|post|request)|curl_exec|WebClient)", re.I)),
+    ("TRAVERSAL", re.compile(r"(send_file|sendFile|fs\.(?:readFile|createReadStream)|os\.(?:ReadFile|Open)|file_get_contents|openFile|include|require|unpack)\s*\(", re.I)),
+    ("DESER_XXE", re.compile(r"(pickle\.loads|yaml\.(?:load|unsafe_load)|unserialize|ObjectInputStream|readObject|marshal\.loads|DocumentBuilderFactory|DOMParser)", re.I)),
+    ("PROTOTYPE_POLLUTION", re.compile(r"(Object\.assign|lodash\.merge|_\.merge|deepMerge|extend\s*\(|__proto__|constructor\.prototype)", re.I)),
+    ("MEMORY", re.compile(r"\b(memcpy|strcpy|strcat|sprintf|vsprintf|gets|scanf|memmove|realloc|free)\s*\(", re.I)),
+    ("ANDROID_WEBVIEW", re.compile(r"(addJavascriptInterface|setJavaScriptEnabled\s*\(\s*true\s*\)|setAllowFileAccess\s*\(\s*true\s*\)|setAllowUniversalAccessFromFileURLs\s*\(\s*true\s*\)|loadUrl\s*\(|Intent\.parseUri)", re.I)),
+]
+
+_SANITIZER_HINT = re.compile(r"\b(sanitize|escape|clean|filepath\.Clean|basename|prepared|parameteriz|int\s*\(|strconv|SafeHTML|DOMPurify|validate|allowlist|whitelist|yaml\.safe_load|Loader=SafeLoader|wp_kses|esc_sql|esc_html)\b", re.I)
+
+_ROUTE_RE = re.compile(
+    r"(?:@(?:app|router|bp|api|Get|Post|Put|Patch|Delete|RequestMapping)\b[^\n]*\([\"']([^\"']+)[\"']|"
+    r"\b(?:HandleFunc|Handle|GET|POST|PUT|PATCH|DELETE|get|post|put|patch|delete|add_action)\s*\(\s*[\"']([^\"']+)[\"'])",
+    re.I,
+)
+_FUNC_RE = re.compile(
+    r"(?:^|\s)(?:async\s+)?(?:def|func|function|public|private|protected|fn)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(|"
+    r"\b(?:const|let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?:async\s*)?\(",
+)
+
+
+def detect_language(path: str) -> str:
+    ext = Path(path).suffix.lower()
+    mapping = {
+        ".go": "go", ".py": "python", ".js": "javascript", ".jsx": "javascript",
+        ".mjs": "javascript", ".cjs": "javascript", ".ts": "typescript", ".tsx": "typescript",
+        ".php": "php", ".java": "java", ".kt": "kotlin", ".c": "c", ".h": "c",
+        ".cpp": "cpp", ".cc": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".rs": "rust",
+        ".rb": "ruby", ".cs": "csharp", ".yaml": "yaml", ".yml": "yaml",
+        ".json": "json", ".tf": "terraform", ".tfvars": "terraform", ".hcl": "terraform",
+        ".proto": "proto", ".xml": "xml",
+    }
+    return mapping.get(ext, "generic")
+
+
+def alpha_normalize_code(snippet: str, lang: str = "generic") -> str:
+    """Normalizes local/minified identifier names while preserving literals, APIs & control structure."""
+    if not snippet:
+        return ""
+    # Strip single-line comments carefully
+    s = re.sub(r"//[^\n]*", "", snippet)
+    if lang in ("python", "yaml", "terraform", "ruby"):
+        s = re.sub(r"#[^\n]*", "", s)
+    # Collapse whitespace
+    s = re.sub(r"\s+", " ", s).strip()
+    # Normalize short minified JS identifiers (1-2 chars in arg lists / bindings / returns) to _V_
+    if lang in ("javascript", "typescript"):
+        s = re.sub(r"(?<!\.)\b([a-z_$][a-zA-Z0-9_$]{0,1})\b(?=\s*[,)=.;\]+\-*!=<>?:])", "_V_", s)
+    return s
+
+
+def extract_guards_and_sinks(lines: List[str]) -> Tuple[List[str], List[Tuple[str, str]], List[str]]:
+    guards: List[str] = []
+    sinks: List[Tuple[str, str]] = []
+    routes: List[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        for gp in _GUARD_PATTERNS:
+            if gp.search(s):
+                guards.append(s[:220])
+                break
+        for cls, sp in _SINK_PATTERNS:
+            if sp.search(s):
+                sinks.append((cls, s[:220]))
+        for rm in _ROUTE_RE.finditer(s):
+            rt = rm.group(1) or rm.group(2)
+            if rt:
+                routes.append(rt)
+    return guards, sinks, routes
+
+
+def _count_conjuncts(expr: str) -> int:
+    return len(re.findall(r"&&|\|\||\band\b|\bor\b", expr, re.I))
+
+
+def _invert_guard_hint(guard_line: str) -> str:
+    s = guard_line.strip()
+    s = re.sub(r"^if\s*\(?|\)?\s*\{?$", "", s).strip()
+    if "!=" in s:
+        return s.replace("!=", "==", 1)
+    if "==" in s:
+        return s.replace("==", "!=", 1)
+    if "<=" in s:
+        return s.replace("<=", ">", 1)
+    if ">=" in s:
+        return s.replace(">=", "<", 1)
+    if "<" in s:
+        return s.replace("<", ">=", 1)
+    if ">" in s:
+        return s.replace(">", "<=", 1)
+    if s.startswith("!"):
+        return s[1:].strip()
+    if re.match(r"(?i)^not\s+", s):
+        return s[4:].strip()
+    return f"negate({s})"
+
+
+def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
+    """Parses git/unified diff into structured per-hunk pre(-) vs post(+) blocks handling /dev/null & renames."""
+    hunks: List[Dict[str, Any]] = []
+    cur_file = ""
+    old_file = ""
+    cur_hunk: Optional[Dict[str, Any]] = None
+
+    def flush():
+        if cur_hunk is not None:
+            hunks.append(cur_hunk)
+
+    for raw in diff_text.splitlines():
+        if raw.startswith("diff --git "):
+            flush()
+            cur_hunk = None
+            parts = raw.split()
+            if len(parts) >= 4:
+                old_file = parts[2].lstrip("a/") if parts[2].startswith("a/") else parts[2]
+                cur_file = parts[3].lstrip("b/") if parts[3].startswith("b/") else parts[3]
+            continue
+        if raw.startswith("--- "):
+            f = raw[4:].strip().split("\t")[0]
+            if f != "/dev/null":
+                old_file = f[2:] if f.startswith("a/") else f
+            continue
+        if raw.startswith("+++ "):
+            f = raw[4:].strip().split("\t")[0]
+            if f == "/dev/null":
+                cur_file = old_file
+            else:
+                cur_file = f[2:] if f.startswith("b/") else f
+            continue
+        if raw.startswith("rename to "):
+            cur_file = raw[10:].strip()
+            continue
+        if raw.startswith("@@"):
+            flush()
+            m_fn = re.search(r"@@[^@]*@@\s*(.*)", raw)
+            header_ctx = m_fn.group(1).strip() if m_fn else ""
+            sym = ""
+            if header_ctx:
+                fm = _FUNC_RE.search(header_ctx)
+                if fm:
+                    sym = fm.group(1) or fm.group(2) or ""
+            m_ln = re.search(r"\+(\d+)", raw)
+            start_ln = int(m_ln.group(1)) if m_ln else 1
+            cur_hunk = {
+                "file": cur_file or "unknown",
+                "language": detect_language(cur_file or ""),
+                "start_line": start_ln,
+                "header_context": header_ctx,
+                "symbol": sym,
+                "removed": [],
+                "added": [],
+                "context": [],
+            }
+            continue
+        if cur_hunk is None:
+            continue
+        if raw.startswith("-") and not raw.startswith("---"):
+            cur_hunk["removed"].append(raw[1:])
+        elif raw.startswith("+") and not raw.startswith("+++"):
+            line = raw[1:]
+            cur_hunk["added"].append(line)
+            if not cur_hunk["symbol"]:
+                fm = _FUNC_RE.search(line)
+                if fm:
+                    cur_hunk["symbol"] = fm.group(1) or fm.group(2) or ""
+        else:
+            line = raw[1:] if raw.startswith(" ") else raw
+            cur_hunk["context"].append(line)
+            if not cur_hunk["symbol"]:
+                fm = _FUNC_RE.search(line)
+                if fm:
+                    cur_hunk["symbol"] = fm.group(1) or fm.group(2) or ""
+    flush()
+    return hunks
+
+
+def _resolve_1_2_hop_call_chain(project_dir: Optional[str], symbol: str, file_path: str) -> List[Dict[str, Any]]:
+    if not project_dir or not symbol or not os.path.isdir(project_dir):
+        return []
+    chain: List[Dict[str, Any]] = []
+    scripts_dir = Path(__file__).resolve().parents[2] / "cpg-taint" / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    try:
+        import cpg_graph_builder
+        G, _ = cpg_graph_builder.build_call_graph(project_dir)
+        matched_nodes = [n for n in G.nodes() if n == symbol or n.endswith("::" + symbol)]
+        for node in matched_nodes[:3]:
+            for caller in list(G.predecessors(node))[:5]:
+                ndata = G.nodes.get(caller, {})
+                chain.append({
+                    "hop": -1,
+                    "direction": "caller",
+                    "symbol": ndata.get("symbol_name", caller),
+                    "file": ndata.get("file", ""),
+                    "line": ndata.get("start_line", 0),
+                })
+                for c2 in list(G.predecessors(caller))[:3]:
+                    c2d = G.nodes.get(c2, {})
+                    chain.append({
+                        "hop": -2,
+                        "direction": "caller",
+                        "symbol": c2d.get("symbol_name", c2),
+                        "file": c2d.get("file", ""),
+                        "line": c2d.get("start_line", 0),
+                    })
+            for callee in list(G.successors(node))[:5]:
+                cdata = G.nodes.get(callee, {})
+                chain.append({
+                    "hop": 1,
+                    "direction": "callee",
+                    "symbol": cdata.get("symbol_name", callee),
+                    "file": cdata.get("file", ""),
+                    "line": cdata.get("start_line", 0),
+                })
+    except Exception:
+        pass
+    return chain[:20]
+
+
+def _make_drafts(finding: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    kind = finding["finding_kind"]
+    domain = finding["domain_kind"]
+    sink_cls = finding.get("sink_class") or "GENERIC"
+    route = finding.get("route_or_entrypoint") or "/"
+    sym = finding.get("symbol_name") or ""
+    inv = (finding.get("ast_delta_json") or {}).get("inversion_hint", "")
+    draft_a: Dict[str, Any] = {}
+    draft_b: Dict[str, Any] = {}
+
+    if kind in ("added_guard", "removed_guard", "weakened_check"):
+        draft_a = {
+            "draft_kind": "A_unpatched",
+            "domain": domain,
+            "vuln_class": sink_cls,
+            "target_route": route,
+            "symbol": sym,
+            "hypothesis": f"Trigger pre-patch path or bypass {kind} predicate ({inv}) via encoding/normalization/method-override/race.",
+            "bypass_vectors": ["path_normalization", "content_type_confusion", "case_or_unicode_encoding", "multi_step_race"],
+            "condition_hint": inv,
+        }
+    if kind in ("new_sink_regression", "weakened_check", "schema_drift", "iam_widening", "manifest_exposure"):
+        draft_b = {
+            "draft_kind": "B_regression",
+            "domain": domain,
+            "vuln_class": sink_cls,
+            "target_route": route,
+            "symbol": sym,
+            "hypothesis": f"Exercise newly introduced or widened surface ({kind}: {sink_cls}) present on patched/unknown build.",
+            "probe_focus": finding.get("ast_delta_json", {}),
+        }
+    return draft_a, draft_b
+
+
+def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_dir: Optional[str] = None) -> List[Dict[str, Any]]:
+    rem_guards, rem_sinks, rem_routes = extract_guards_and_sinks(h["removed"])
+    add_guards, add_sinks, add_routes = extract_guards_and_sinks(h["added"])
+    ctx_guards, ctx_sinks, ctx_routes = extract_guards_and_sinks(h["context"])
+    all_routes = list(dict.fromkeys(add_routes + rem_routes + ctx_routes))
+    route = all_routes[0] if all_routes else ""
+    sink_cls = (add_sinks[0][0] if add_sinks else (rem_sinks[0][0] if rem_sinks else (ctx_sinks[0][0] if ctx_sinks else "AUTHZ")))
+    chain = _resolve_1_2_hop_call_chain(project_dir, h.get("symbol", ""), h.get("file", ""))
+    if not route:
+        for c in chain:
+            if c.get("direction") == "caller" and "/" in str(c.get("symbol", "")):
+                route = c["symbol"]
+                break
+
+    findings: List[Dict[str, Any]] = []
+    add_text = "\n".join(h["added"])
+    has_sanitizer_on_add = bool(_SANITIZER_HINT.search(add_text))
+
+    # 1. Detect weakened_check: guard existed on '-' and changed on '+' to fewer conditions / removed strict checks
+    if rem_guards and add_guards:
+        rem_conj = sum(_count_conjuncts(g) for g in rem_guards)
+        add_conj = sum(_count_conjuncts(g) for g in add_guards)
+        rem_strict = any(k in "\n".join(rem_guards).lower() for k in ("isadmin", "is_admin", "current_user_can", "preauthorize", "===", "allowlist"))
+        add_strict = any(k in "\n".join(add_guards).lower() for k in ("isadmin", "is_admin", "current_user_can", "preauthorize", "===", "allowlist"))
+        if (rem_conj > add_conj) or (rem_strict and not add_strict) or (len(rem_guards) > len(add_guards)):
+            f = {
+                "finding_kind": "weakened_check",
+                "domain_kind": domain_kind,
+                "language": h["language"],
+                "file_path": h["file"],
+                "symbol_name": h["symbol"],
+                "route_or_entrypoint": route,
+                "sink_class": sink_cls,
+                "confidence": 0.86,
+                "ast_delta_json": {
+                    "removed_guards": rem_guards[:6],
+                    "added_guards": add_guards[:6],
+                    "normalized_removed": alpha_normalize_code(rem_guards[0], h["language"]),
+                    "normalized_added": alpha_normalize_code(add_guards[0], h["language"]),
+                    "inversion_hint": _invert_guard_hint(add_guards[0]),
+                },
+                "call_chain_json": chain,
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+
+    # 2. Detect removed_guard: security check deleted without replacement on '+'
+    if rem_guards and not add_guards:
+        f = {
+            "finding_kind": "removed_guard",
+            "domain_kind": domain_kind,
+            "language": h["language"],
+            "file_path": h["file"],
+            "symbol_name": h["symbol"],
+            "route_or_entrypoint": route,
+            "sink_class": sink_cls,
+            "confidence": 0.88,
+            "ast_delta_json": {
+                "removed_guards": rem_guards[:6],
+                "inversion_hint": "guard_removed_in_patch",
+            },
+            "call_chain_json": chain,
+        }
+        f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+        findings.append(f)
+
+    # 3. Detect added_guard (classic patch reversing / N-day clue + bypass checks)
+    if add_guards and not (rem_guards and len(rem_guards) > len(add_guards)):
+        inv = _invert_guard_hint(add_guards[0])
+        f = {
+            "finding_kind": "added_guard",
+            "domain_kind": domain_kind,
+            "language": h["language"],
+            "file_path": h["file"],
+            "symbol_name": h["symbol"],
+            "route_or_entrypoint": route,
+            "sink_class": sink_cls,
+            "confidence": 0.82,
+            "ast_delta_json": {
+                "added_guards": add_guards[:6],
+                "normalized_added": alpha_normalize_code(add_guards[0], h["language"]),
+                "inversion_hint": inv,
+            },
+            "call_chain_json": chain,
+        }
+        f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+        findings.append(f)
+
+    # 4. Detect +-line new_sink_regression: brand new sink introduced on '+' without accompanying sanitizer
+    rem_sink_sigs = {alpha_normalize_code(s, h["language"]) for _, s in rem_sinks}
+    new_sinks = [(cls, expr) for cls, expr in add_sinks if alpha_normalize_code(expr, h["language"]) not in rem_sink_sigs]
+    if new_sinks and not has_sanitizer_on_add:
+        cls, expr = new_sinks[0]
+        f = {
+            "finding_kind": "new_sink_regression",
+            "domain_kind": domain_kind,
+            "language": h["language"],
+            "file_path": h["file"],
+            "symbol_name": h["symbol"],
+            "route_or_entrypoint": route,
+            "sink_class": cls,
+            "confidence": 0.84,
+            "ast_delta_json": {
+                "new_sinks": [{"class": c, "expr": e, "norm": alpha_normalize_code(e, h["language"])} for c, e in new_sinks[:6]],
+                "has_sanitizer_on_added_lines": False,
+            },
+            "call_chain_json": chain,
+        }
+        f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+        findings.append(f)
+
+    return findings
+
+
+def diff_api_schemas(prev_obj: Dict[str, Any], curr_obj: Dict[str, Any], source_label: str = "openapi") -> List[Dict[str, Any]]:
+    """Semantically diffs two OpenAPI/GraphQL JSON surface objects."""
+    findings: List[Dict[str, Any]] = []
+    prev_paths = prev_obj.get("paths") or {}
+    curr_paths = curr_obj.get("paths") or {}
+    if isinstance(prev_paths, dict) and isinstance(curr_paths, dict):
+        for path, methods in curr_paths.items():
+            if not isinstance(methods, dict):
+                continue
+            prev_methods = prev_paths.get(path) if isinstance(prev_paths.get(path), dict) else {}
+            for m, op in methods.items():
+                if m.lower() not in ("get", "post", "put", "patch", "delete", "options", "head") or not isinstance(op, dict):
+                    continue
+                prev_op = prev_methods.get(m) if isinstance(prev_methods, dict) else None
+                if prev_op is None:
+                    f = {
+                        "finding_kind": "schema_drift",
+                        "domain_kind": "api_schema",
+                        "language": source_label,
+                        "file_path": path,
+                        "symbol_name": f"{m.upper()} {path}",
+                        "route_or_entrypoint": path,
+                        "sink_class": "NEW_ENDPOINT",
+                        "confidence": 0.80,
+                        "ast_delta_json": {"change": "added_operation", "method": m.upper(), "path": path, "security": op.get("security")},
+                        "call_chain_json": [],
+                    }
+                    f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+                    findings.append(f)
+                elif isinstance(prev_op, dict):
+                    p_sec = prev_op.get("security") or []
+                    c_sec = op.get("security") or []
+                    if p_sec and not c_sec:
+                        f = {
+                            "finding_kind": "weakened_check",
+                            "domain_kind": "api_schema",
+                            "language": source_label,
+                            "file_path": path,
+                            "symbol_name": f"{m.upper()} {path}",
+                            "route_or_entrypoint": path,
+                            "sink_class": "AUTHZ",
+                            "confidence": 0.92,
+                            "ast_delta_json": {"change": "security_removed", "prev_security": p_sec, "inversion_hint": "omit_auth_header"},
+                            "call_chain_json": [],
+                        }
+                        f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+                        findings.append(f)
+                    p_params = {p.get("name"): p for p in (prev_op.get("parameters") or []) if isinstance(p, dict)}
+                    c_params = {p.get("name"): p for p in (op.get("parameters") or []) if isinstance(p, dict)}
+                    added_params = [k for k in c_params if k not in p_params]
+                    unrequired = [k for k, v in c_params.items() if k in p_params and p_params[k].get("required") and not v.get("required")]
+                    if added_params or unrequired:
+                        f = {
+                            "finding_kind": "schema_drift",
+                            "domain_kind": "api_schema",
+                            "language": source_label,
+                            "file_path": path,
+                            "symbol_name": f"{m.upper()} {path}",
+                            "route_or_entrypoint": path,
+                            "sink_class": "MASS_ASSIGNMENT_OR_PARAM",
+                            "confidence": 0.78,
+                            "ast_delta_json": {"added_params": added_params, "relaxed_required": unrequired},
+                            "call_chain_json": [],
+                        }
+                        f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+                        findings.append(f)
+    return findings
+
+
+def diff_cloud_k8s_manifests(prev_text: str, curr_text: str, file_path: str = "manifest.yaml") -> List[Dict[str, Any]]:
+    """Detects privilege escalations and IAM/K8s/Terraform widening between pre and post configs."""
+    findings: List[Dict[str, Any]] = []
+    risk_checks = [
+        ("PRIVILEGED_CONTAINER", re.compile(r"privileged\s*:\s*true", re.I), 0.92),
+        ("HOST_NAMESPACE_ESCAPE", re.compile(r"(?:hostPID|hostNetwork|hostIPC)\s*:\s*true", re.I), 0.89),
+        ("DANGEROUS_CAPABILITY", re.compile(r"(?:SYS_ADMIN|NET_ADMIN|ALL)\b"), 0.86),
+        ("IAM_WILDCARD_POLICY", re.compile(r'["\'](?:Action|Principal|Resource)["\']\s*[:=]\s*(?:\[\s*)?["\']\*["\']', re.I), 0.90),
+        ("IAM_PASSROLE", re.compile(r"iam:PassRole|sts:AssumeRole", re.I), 0.80),
+        ("PUBLIC_ACL_OR_INGRESS", re.compile(r"(?:0\.0\.0\.0/0|public-read|allUsers|allAuthenticatedUsers)", re.I), 0.84),
+        ("ROOT_FILESYSTEM_WRITABLE", re.compile(r"readOnlyRootFilesystem\s*:\s*false|allowPrivilegeEscalation\s*:\s*true", re.I), 0.84),
+    ]
+    prev_lines = set(l.strip() for l in prev_text.splitlines() if l.strip())
+    curr_lines = [l.strip() for l in curr_text.splitlines() if l.strip()]
+    for line in curr_lines:
+        if line in prev_lines:
+            continue
+        for cls, rx, conf in risk_checks:
+            if rx.search(line):
+                f = {
+                    "finding_kind": "iam_widening",
+                    "domain_kind": "k8s" if ("kind:" in curr_text or "apiVersion:" in curr_text) else "cloud_iac",
+                    "language": detect_language(file_path),
+                    "file_path": file_path,
+                    "symbol_name": cls,
+                    "route_or_entrypoint": file_path,
+                    "sink_class": cls,
+                    "confidence": conf,
+                    "ast_delta_json": {"added_line": line[:240], "risk": cls},
+                    "call_chain_json": [],
+                }
+                f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+                findings.append(f)
+    # Detect Condition / NetworkPolicy removals
+    if ("NetworkPolicy" in prev_text and "NetworkPolicy" not in curr_text) or ('"Condition"' in prev_text and '"Condition"' not in curr_text):
+        f = {
+            "finding_kind": "weakened_check",
+            "domain_kind": "cloud_iac",
+            "language": detect_language(file_path),
+            "file_path": file_path,
+            "symbol_name": "REMOVED_IAM_OR_NETPOL_GUARD",
+            "route_or_entrypoint": file_path,
+            "sink_class": "CLOUD_IAM",
+            "confidence": 0.90,
+            "ast_delta_json": {"change": "condition_or_network_policy_removed", "inversion_hint": "direct_unconditional_access"},
+            "call_chain_json": [],
+        }
+        f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+        findings.append(f)
+    return findings
+
+
+def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "AndroidManifest.xml") -> List[Dict[str, Any]]:
+    """Semantically diffs two AndroidManifest XML strings for newly exposed IPC/WebView/debug surfaces."""
+    AND_NS = "{http://schemas.android.com/apk/res/android}"
+    findings: List[Dict[str, Any]] = []
+
+    def parse_comps(xml_text: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+        comps: Dict[str, Dict[str, Any]] = {}
+        app_flags: Dict[str, str] = {}
+        try:
+            root = ET.fromstring(xml_text)
+        except Exception:
+            return comps, app_flags
+        app = root.find("application")
+        if app is not None:
+            for attr in ("debuggable", "allowBackup", "usesCleartextTraffic"):
+                app_flags[attr] = app.attrib.get(AND_NS + attr, app.attrib.get("android:" + attr, ""))
+            for tag in ("activity", "activity-alias", "service", "receiver", "provider"):
+                for el in app.findall(tag):
+                    name = el.attrib.get(AND_NS + "name", el.attrib.get("android:name", ""))
+                    if not name:
+                        continue
+                    exp = el.attrib.get(AND_NS + "exported", el.attrib.get("android:exported", ""))
+                    perm = el.attrib.get(AND_NS + "permission", el.attrib.get("android:permission", ""))
+                    grant_uri = el.attrib.get(AND_NS + "grantUriPermissions", el.attrib.get("android:grantUriPermissions", ""))
+                    intents = len(el.findall("intent-filter"))
+                    is_exp = (exp.lower() == "true") or (exp == "" and intents > 0)
+                    comps[f"{tag}:{name}"] = {"exported": is_exp, "permission": perm, "grant_uri": grant_uri, "intents": intents}
+        return comps, app_flags
+
+    p_comps, p_flags = parse_comps(prev_xml)
+    c_comps, c_flags = parse_comps(curr_xml)
+    for attr in ("debuggable", "allowBackup", "usesCleartextTraffic"):
+        if c_flags.get(attr) == "true" and p_flags.get(attr) != "true":
+            f = {
+                "finding_kind": "manifest_exposure",
+                "domain_kind": "android_apk",
+                "language": "xml",
+                "file_path": file_path,
+                "symbol_name": f"application.{attr}",
+                "route_or_entrypoint": attr,
+                "sink_class": "ANDROID_CONFIG",
+                "confidence": 0.90,
+                "ast_delta_json": {"flag": attr, "prev": p_flags.get(attr, ""), "curr": "true"},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+
+    for key, info in c_comps.items():
+        prev_info = p_comps.get(key)
+        newly_exported = info["exported"] and (not prev_info or not prev_info["exported"])
+        perm_removed = prev_info and prev_info.get("permission") and not info.get("permission")
+        if newly_exported or perm_removed:
+            f = {
+                "finding_kind": "manifest_exposure",
+                "domain_kind": "android_apk",
+                "language": "xml",
+                "file_path": file_path,
+                "symbol_name": key,
+                "route_or_entrypoint": key,
+                "sink_class": "ANDROID_IPC",
+                "confidence": 0.91 if newly_exported else 0.88,
+                "ast_delta_json": {"component": key, "prev": prev_info, "curr": info},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+    return findings
+
+
+def analyze_diff(
+    diff_text: str = "",
+    domain_kind: str = "git_repo",
+    project_dir: Optional[str] = None,
+    prev_manifest: Optional[str] = None,
+    curr_manifest: Optional[str] = None,
+    prev_schema: Optional[str] = None,
+    curr_schema: Optional[str] = None,
+    prev_iac: Optional[str] = None,
+    curr_iac: Optional[str] = None,
+) -> Dict[str, Any]:
+    findings: List[Dict[str, Any]] = []
+    if diff_text:
+        for h in parse_unified_diff(diff_text):
+            fp = (h.get("file") or "").lower()
+            if fp.endswith((".tf", ".tfvars", ".hcl")) or ("iam" in fp and fp.endswith(".json")) or ("k8s" in fp or "helm" in fp):
+                findings.extend(diff_cloud_k8s_manifests("\n".join(h["removed"]), "\n".join(h["added"]), h["file"]))
+            else:
+                findings.extend(analyze_code_hunk(h, domain_kind=domain_kind, project_dir=project_dir))
+    if prev_schema and curr_schema:
+        try:
+            findings.extend(diff_api_schemas(json.loads(prev_schema), json.loads(curr_schema)))
+        except Exception:
+            pass
+    if prev_iac and curr_iac:
+        findings.extend(diff_cloud_k8s_manifests(prev_iac, curr_iac))
+    if prev_manifest and curr_manifest:
+        findings.extend(diff_android_manifests(prev_manifest, curr_manifest))
+
+    by_kind: Dict[str, int] = {}
+    for f in findings:
+        k = f["finding_kind"]
+        by_kind[k] = by_kind.get(k, 0) + 1
+
+    return {
+        "status": "success",
+        "total_findings": len(findings),
+        "by_kind": by_kind,
+        "findings": findings,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="ARTEX Cross-Domain Pre-vs-Post Semantic Patch Diff Engine")
+    parser.add_argument("--diff-file", default="", help="Path to unified diff file (or stdin '-')")
+    parser.add_argument("--domain", default="git_repo")
+    parser.add_argument("--project-dir", default="")
+    parser.add_argument("--old-manifest", default="")
+    parser.add_argument("--new-manifest", default="")
+    parser.add_argument("--old-schema", default="")
+    parser.add_argument("--new-schema", default="")
+    parser.add_argument("--old-iac", default="")
+    parser.add_argument("--new-iac", default="")
+    parser.add_argument("--out-json", default="")
+    args = parser.parse_args()
+
+    def _read_opt(path: str) -> str:
+        if not path:
+            return ""
+        if path == "-":
+            return sys.stdin.read()
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    res = analyze_diff(
+        diff_text=_read_opt(args.diff_file),
+        domain_kind=args.domain,
+        project_dir=args.project_dir or None,
+        prev_manifest=_read_opt(args.old_manifest) or None,
+        curr_manifest=_read_opt(args.new_manifest) or None,
+        prev_schema=_read_opt(args.old_schema) or None,
+        curr_schema=_read_opt(args.new_schema) or None,
+        prev_iac=_read_opt(args.old_iac) or None,
+        curr_iac=_read_opt(args.new_iac) or None,
+    )
+    if args.out_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
+        with open(args.out_json, "w", encoding="utf-8") as f:
+            json.dump(res, f, indent=2)
+    print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    main()

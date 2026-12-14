@@ -502,7 +502,7 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 				},
 				"language": map[string]any{
 					"type":        "string",
-					"enum":        []string{"auto", "c", "cpp", "go", "python", "java"},
+					"enum":        []string{"auto", "c", "cpp", "go", "python", "java", "js", "ts", "php"},
 					"description": "Optional target language filter (default: auto).",
 				},
 				"top_n": map[string]any{

@@ -19,7 +19,39 @@ import json
 import random
 import argparse
 import time
+import shlex
+import tempfile
+import urllib.request
+import urllib.error
+import urllib.parse
 from typing import List, Dict, Any, Tuple, Optional
+
+
+def _load_artex_guard():
+    cands = []
+    sd = (os.environ.get("ARTEX_SKILL_DIR") or "").strip()
+    if sd:
+        cands.append(os.path.join(sd, "_common"))
+    cur = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(5):
+        cands.append(os.path.join(cur, "_common"))
+        cands.append(os.path.join(cur, "skills", "_common"))
+        cur = os.path.dirname(cur)
+    cands.append("/app/skills/_common")
+    for p in cands:
+        if os.path.isfile(os.path.join(p, "artex_guard.py")):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+            try:
+                import artex_guard
+                artex_guard.install_urllib_guard()
+                return artex_guard
+            except Exception:
+                pass
+    return None
+
+
+_GUARD = None
 
 
 def mutate_input(data: bytes) -> bytes:
@@ -70,22 +102,82 @@ def mutate_input(data: bytes) -> bytes:
     return bytes(mutated)
 
 
-def run_target(binary_path: str, input_bytes: bytes, timeout_sec: float) -> Tuple[int, bytes, bytes, bool]:
-    """Runs a single binary target with given input. Returns (exit_code, stdout, stderr, is_asan)."""
+def run_target(binary_path: str, input_bytes: bytes, timeout_sec: float, mode: str = "stdin", cli_args_template: str = "") -> Tuple[int, bytes, bytes, bool]:
+    """Runs a target binary in stdin, cli_arg, or file mode. Returns (exit_code, stdout, stderr, is_asan)."""
+    tmp_path = ""
     try:
-        proc = subprocess.run(
-            [binary_path],
-            input=input_bytes,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout_sec
-        )
+        if mode == "cli_arg":
+            arg_str = input_bytes.decode("utf-8", errors="replace").replace("\x00", "")[:2048]
+            if cli_args_template:
+                parts = [p.replace("{input}", arg_str) for p in shlex.split(cli_args_template)]
+            else:
+                parts = [arg_str]
+            proc = subprocess.run([binary_path] + parts, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout_sec)
+        elif mode == "file":
+            fd, tmp_path = tempfile.mkstemp(prefix="artex_dfuzz_")
+            os.write(fd, input_bytes)
+            os.close(fd)
+            if cli_args_template:
+                parts = [p.replace("{file}", tmp_path) for p in shlex.split(cli_args_template)]
+            else:
+                parts = [tmp_path]
+            proc = subprocess.run([binary_path] + parts, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout_sec)
+        else:
+            proc = subprocess.run(
+                [binary_path],
+                input=input_bytes,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=timeout_sec
+            )
         is_asan = b"AddressSanitizer" in proc.stderr or b"runtime error:" in proc.stderr
         return proc.returncode, proc.stdout, proc.stderr, is_asan
     except subprocess.TimeoutExpired:
         return -999, b"", b"TIMEOUT", False
     except Exception as e:
         return -998, b"", str(e).encode(), False
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except Exception:
+                pass
+
+
+def run_http_target(base_url: str, input_bytes: bytes, timeout_sec: float, method: str = "POST", headers: Optional[Dict[str, str]] = None) -> Tuple[int, bytes, bytes, bool]:
+    """Runs an HTTP differential probe with SSRF/ProgramProfile guard loaded."""
+    global _GUARD
+    if _GUARD is None:
+        _GUARD = _load_artex_guard()
+    payload_str = input_bytes.decode("utf-8", errors="replace")
+    m = (method or "POST").upper()
+    url = base_url
+    data = None
+    if m in ("GET", "HEAD", "DELETE"):
+        sep = "&" if "?" in url else "?"
+        url = f"{url}{sep}input={urllib.parse.quote_plus(payload_str[:512])}"
+    else:
+        data = input_bytes[:65536]
+    if _GUARD is not None:
+        _GUARD.enforce_program_profile(url, method=m)
+    hdrs = dict(headers or {})
+    hdrs.setdefault("User-Agent", "ARTEX-DiffFuzz/1.0")
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=m)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            body = resp.read(65536)
+            err_sig = any(tok in body for tok in (b"Traceback", b"SQLSTATE", b"SyntaxError", b"NullPointerException", b"panic:"))
+            return int(getattr(resp, "status", 200)), body, b"", err_sig
+    except urllib.error.HTTPError as he:
+        body = b""
+        try:
+            body = he.read(65536)
+        except Exception:
+            pass
+        is_5xx = int(he.code) >= 500
+        return int(he.code), body, f"HTTP {he.code}".encode(), is_5xx
+    except Exception as exc:
+        return -997, b"", str(exc).encode(), False
 
 
 def run_differential_fuzz(
@@ -94,48 +186,81 @@ def run_differential_fuzz(
     seeds: List[bytes],
     max_inputs: int = 50,
     timeout_sec: float = 2.0,
-    out_dir: str = "./fuzz_workspace"
+    out_dir: str = "./fuzz_workspace",
+    mode: str = "stdin",
+    cli_args_template: str = "",
+    unpatched_url: str = "",
+    patched_url: str = "",
+    method: str = "POST",
+    headers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
-    Executes cross-binary differential patch fuzzing.
+    Executes cross-target differential patch fuzzing across stdin, cli_arg, file, or http modes.
     """
     start_time = time.time()
     regression_seeds = []
     incomplete_fix_seeds = []
+    divergence_details = []
     divergence_count = 0
 
     os.makedirs(out_dir, exist_ok=True)
+    mode = (mode or "stdin").strip().lower()
 
     # Initial test with base seeds
     pool = list(seeds) if seeds else [b"test\n", b"A" * 64, b"\x00" * 32]
 
-    inputs_tested = 0
-    for cur_seed in pool[:]:
-        if inputs_tested >= max_inputs:
-            break
+    def _eval_pair(cur_seed: bytes, idx: int):
+        nonlocal divergence_count
+        if mode == "http":
+            u_code, u_out, u_err, u_bad = run_http_target(unpatched_url, cur_seed, timeout_sec, method, headers)
+            p_code, p_out, p_err, p_bad = run_http_target(patched_url, cur_seed, timeout_sec, method, headers)
+            u_ok = (200 <= u_code < 400) and not u_bad
+            p_fail = (p_code >= 500 or p_code < 0 or p_bad)
+            if u_ok and p_fail:
+                reg_path = os.path.join(out_dir, f"regression_seed_{idx}.bin")
+                with open(reg_path, "wb") as f:
+                    f.write(cur_seed)
+                regression_seeds.append(reg_path)
+            if u_bad and p_bad:
+                inc_path = os.path.join(out_dir, f"incomplete_fix_seed_{idx}.bin")
+                with open(inc_path, "wb") as f:
+                    f.write(cur_seed)
+                incomplete_fix_seeds.append(inc_path)
+            if u_code != p_code or (u_ok and not (200 <= p_code < 400)):
+                divergence_count += 1
+                if len(divergence_details) < 25:
+                    divergence_details.append(f"seed#{idx}: unpatched={u_code} vs patched={p_code}")
+            return
 
-        # Test current seed
-        u_code, u_out, u_err, u_asan = run_target(unpatched, cur_seed, timeout_sec)
-        p_code, p_out, p_err, p_asan = run_target(patched, cur_seed, timeout_sec)
-        inputs_tested += 1
+        u_code, u_out, u_err, u_asan = run_target(unpatched, cur_seed, timeout_sec, mode=mode, cli_args_template=cli_args_template)
+        p_code, p_out, p_err, p_asan = run_target(patched, cur_seed, timeout_sec, mode=mode, cli_args_template=cli_args_template)
 
         # Check for regression: unpatched passed (code 0), but patched crashed (code != 0 or ASan)
         if u_code == 0 and not u_asan and (p_code != 0 or p_asan):
-            reg_path = os.path.join(out_dir, f"regression_seed_{inputs_tested}.bin")
+            reg_path = os.path.join(out_dir, f"regression_seed_{idx}.bin")
             with open(reg_path, "wb") as f:
                 f.write(cur_seed)
             regression_seeds.append(reg_path)
 
-        # Check for incomplete fix: both crashed with ASan
+        # Check for incomplete fix: both crashed with ASan / runtime error
         if u_asan and p_asan:
-            inc_path = os.path.join(out_dir, f"incomplete_fix_seed_{inputs_tested}.bin")
+            inc_path = os.path.join(out_dir, f"incomplete_fix_seed_{idx}.bin")
             with open(inc_path, "wb") as f:
                 f.write(cur_seed)
             incomplete_fix_seeds.append(inc_path)
 
         # Check for non-crashing behavioral divergence
-        if u_code == 0 and p_code != 0 and not p_asan:
+        if (u_code == 0 and p_code != 0 and not p_asan) or (u_code == 0 and p_code == 0 and u_out != p_out and mode in ("cli_arg", "file")):
             divergence_count += 1
+            if len(divergence_details) < 25:
+                divergence_details.append(f"seed#{idx}: exit({u_code} vs {p_code}) len({len(u_out)} vs {len(p_out)})")
+
+    inputs_tested = 0
+    for cur_seed in pool[:]:
+        if inputs_tested >= max_inputs:
+            break
+        inputs_tested += 1
+        _eval_pair(cur_seed, inputs_tested)
 
     # Mutate seeds up to max_inputs
     while inputs_tested < max_inputs:
@@ -143,50 +268,55 @@ def run_differential_fuzz(
         mutated = mutate_input(base)
         if len(pool) < 200:
             pool.append(mutated)
-
-        u_code, u_out, u_err, u_asan = run_target(unpatched, mutated, timeout_sec)
-        p_code, p_out, p_err, p_asan = run_target(patched, mutated, timeout_sec)
         inputs_tested += 1
-
-        if u_code == 0 and not u_asan and (p_code != 0 or p_asan):
-            reg_path = os.path.join(out_dir, f"regression_seed_{inputs_tested}.bin")
-            with open(reg_path, "wb") as f:
-                f.write(mutated)
-            regression_seeds.append(reg_path)
-
-        if u_asan and p_asan:
-            inc_path = os.path.join(out_dir, f"incomplete_fix_seed_{inputs_tested}.bin")
-            with open(inc_path, "wb") as f:
-                f.write(mutated)
-            incomplete_fix_seeds.append(inc_path)
-
-        if u_code == 0 and p_code != 0 and not p_asan:
-            divergence_count += 1
+        _eval_pair(mutated, inputs_tested)
 
     elapsed = round(time.time() - start_time, 3)
 
     return {
         "status": "success",
+        "mode": mode,
         "total_inputs_tested": inputs_tested,
         "regression_detected": len(regression_seeds) > 0,
         "incomplete_fix_detected": len(incomplete_fix_seeds) > 0,
         "divergence_count": divergence_count,
         "regression_seeds": regression_seeds,
         "incomplete_fix_seeds": incomplete_fix_seeds,
+        "divergence_details": divergence_details,
         "execution_time_sec": elapsed
     }
 
 
 def main():
     parser = argparse.ArgumentParser(description="ARTEX Differential Patch Fuzzer")
-    parser.add_argument("--unpatched", required=True, help="Path to unpatched target binary")
-    parser.add_argument("--patched", required=True, help="Path to patched target binary")
+    parser.add_argument("--mode", default="stdin", choices=["stdin", "cli_arg", "file", "http"], help="Differential execution mode")
+    parser.add_argument("--unpatched", default="", help="Path to unpatched target binary")
+    parser.add_argument("--patched", default="", help="Path to patched target binary")
+    parser.add_argument("--unpatched-url", default="", help="URL to unpatched HTTP target")
+    parser.add_argument("--patched-url", default="", help="URL to patched HTTP target")
+    parser.add_argument("--method", default="POST", help="HTTP method when mode=http")
+    parser.add_argument("--headers-json", default="", help="Optional JSON headers for mode=http")
+    parser.add_argument("--cli-args-template", default="", help="CLI args template using {input} or {file}")
     parser.add_argument("--corpus-dir", help="Directory containing initial seeds")
     parser.add_argument("--pov-seed", help="Path to initial PoV crash seed")
     parser.add_argument("--max-inputs", type=int, default=50, help="Max mutated inputs to test")
     parser.add_argument("--timeout", type=float, default=2.0, help="Per-execution timeout in seconds")
     parser.add_argument("--out-dir", default="./fuzz_workspace", help="Directory to save regression seeds")
     args = parser.parse_args()
+
+    if args.mode == "http":
+        if not args.unpatched_url or not args.patched_url:
+            parser.error("--unpatched-url and --patched-url are required for mode=http")
+    else:
+        if not args.unpatched or not args.patched:
+            parser.error("--unpatched and --patched are required for binary/cli/file modes")
+
+    hdrs = None
+    if args.headers_json:
+        try:
+            hdrs = json.loads(args.headers_json)
+        except Exception:
+            hdrs = None
 
     seeds = []
     if args.pov_seed and os.path.isfile(args.pov_seed):
@@ -209,7 +339,13 @@ def main():
         seeds=seeds,
         max_inputs=args.max_inputs,
         timeout_sec=args.timeout,
-        out_dir=args.out_dir
+        out_dir=args.out_dir,
+        mode=args.mode,
+        cli_args_template=args.cli_args_template,
+        unpatched_url=args.unpatched_url,
+        patched_url=args.patched_url,
+        method=args.method,
+        headers=hdrs,
     )
     print(json.dumps(report, indent=2))
 

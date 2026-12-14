@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 
 	"github.com/Autumn-27/artex/remediation"
 	actool "github.com/Autumn-27/norma/tool"
@@ -451,17 +452,41 @@ func (t *ToolSet) vfsRollbackTransaction() actool.CoreTool {
 func (t *ToolSet) remediationDifferentialFuzz() actool.CoreTool {
 	return writeTool(
 		"remediation_differential_fuzz",
-		"Execute cross-binary differential patch fuzzing (Trail of Bits Buttercup benchmark): simultaneously tests unpatched vs patched binaries using shared seed mutations to detect regression crashes, incomplete fixes, or behavioral divergences.",
+		"Execute cross-target differential patch fuzzing (Trail of Bits Buttercup benchmark): simultaneously tests unpatched vs patched targets (stdin binary, CLI args, file input, or scoped HTTP endpoints) using shared seed mutations to detect regression crashes, incomplete fixes, or behavioral divergences.",
 		map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"mode": map[string]any{
+					"type":        "string",
+					"description": "Execution mode: stdin (default) | cli_arg | file | http.",
+				},
 				"unpatched_binary": map[string]any{
 					"type":        "string",
-					"description": "Path to the unpatched target binary.",
+					"description": "Path to the unpatched target binary (required for stdin/cli_arg/file).",
 				},
 				"patched_binary": map[string]any{
 					"type":        "string",
-					"description": "Path to the patched target binary.",
+					"description": "Path to the patched target binary (required for stdin/cli_arg/file).",
+				},
+				"unpatched_url": map[string]any{
+					"type":        "string",
+					"description": "Base URL for unpatched HTTP target (required when mode=http).",
+				},
+				"patched_url": map[string]any{
+					"type":        "string",
+					"description": "Base URL for patched HTTP target (required when mode=http).",
+				},
+				"method": map[string]any{
+					"type":        "string",
+					"description": "HTTP method when mode=http (default POST).",
+				},
+				"headers": map[string]any{
+					"type":        "object",
+					"description": "Optional HTTP headers when mode=http.",
+				},
+				"cli_args_template": map[string]any{
+					"type":        "string",
+					"description": "Argument template using {input} or {file} for mode=cli_arg|file.",
 				},
 				"corpus_dir": map[string]any{
 					"type":        "string",
@@ -470,6 +495,10 @@ func (t *ToolSet) remediationDifferentialFuzz() actool.CoreTool {
 				"pov_seed": map[string]any{
 					"type":        "string",
 					"description": "Path to initial PoV seed to mutate.",
+				},
+				"out_dir": map[string]any{
+					"type":        "string",
+					"description": "Directory to write regression and incomplete-fix divergence seeds.",
 				},
 				"max_inputs": map[string]any{
 					"type":        "integer",
@@ -480,12 +509,19 @@ func (t *ToolSet) remediationDifferentialFuzz() actool.CoreTool {
 					"description": "Per-execution timeout in seconds (default 2.0).",
 				},
 			},
-			"required": []any{"unpatched_binary", "patched_binary"},
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in remediation.DifferentialFuzzRequest
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			if strings.EqualFold(strings.TrimSpace(in.Mode), "http") {
+				if ok, reason := t.authorizeWebTargets(ctx, []string{in.UnpatchedURL, in.PatchedURL}); !ok {
+					return toolError("【范围安全拦截】" + reason), nil
+				}
+				if _, pErr := t.preflightProgramHTTP(ctx, strings.ToUpper(strings.TrimSpace(in.Method)), in.PatchedURL); pErr != nil {
+					return toolError("【Program Profile 拦截】" + pErr.Error()), nil
+				}
 			}
 
 			report, err := remediation.RunDifferentialFuzz(ctx, in)

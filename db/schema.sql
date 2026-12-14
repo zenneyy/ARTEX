@@ -2085,3 +2085,122 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_task_failure_intelligence_key
     ON task_failure_intelligence(task_id, host, waf_vendor, endpoint_pattern, tool_name, failure_class);
 CREATE INDEX IF NOT EXISTS idx_task_failure_intelligence_task
     ON task_failure_intelligence(task_id, updated_at DESC);
+
+-- ============================================================================
+-- Continuous Patch Watch, Immutable Surface Snapshots, Semantic Diffs & SBOM
+-- Kept cleanly separate from vuln_cves / vuln_sync_state (vulnintel untouched).
+-- ============================================================================
+
+CREATE TABLE IF NOT EXISTS patch_watch_sources (
+    id                BIGSERIAL PRIMARY KEY,
+    company_id        BIGINT REFERENCES companies(id) ON DELETE SET NULL,
+    task_id           BIGINT NOT NULL DEFAULT 0,
+    domain_kind       TEXT NOT NULL CHECK (domain_kind IN ('web_plugin','js_bundle','api_schema','cloud_iac','k8s','android_apk','git_repo')),
+    source_type       TEXT NOT NULL CHECK (source_type IN ('git','npm','pypi','wp_plugin','composer','maven','js_sourcemap','openapi','graphql','proto','iac_helm','container_digest','apk','cloud_iam','k8s_cluster','web_target')),
+    name              TEXT NOT NULL,
+    target_url_or_ref TEXT NOT NULL,
+    locator_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    auth_cred_id      BIGINT NOT NULL DEFAULT 0,
+    current_version   TEXT NOT NULL DEFAULT '',
+    current_digest    TEXT NOT NULL DEFAULT '',
+    last_snapshot_id  BIGINT NOT NULL DEFAULT 0,
+    poll_interval_sec INTEGER NOT NULL DEFAULT 300 CHECK (poll_interval_sec BETWEEN 10 AND 86400),
+    enabled           BOOLEAN NOT NULL DEFAULT false,
+    auto_draft        BOOLEAN NOT NULL DEFAULT true,
+    auto_execute      BOOLEAN NOT NULL DEFAULT false,
+    last_polled_at    TIMESTAMPTZ,
+    last_error        TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_patch_watch_sources_task ON patch_watch_sources(task_id, enabled);
+CREATE INDEX IF NOT EXISTS idx_patch_watch_sources_enabled ON patch_watch_sources(enabled, last_polled_at);
+
+CREATE TABLE IF NOT EXISTS patch_snapshots (
+    id                    BIGSERIAL PRIMARY KEY,
+    watch_id              BIGINT NOT NULL REFERENCES patch_watch_sources(id) ON DELETE CASCADE,
+    task_id               BIGINT NOT NULL DEFAULT 0,
+    version_seq           INTEGER NOT NULL,
+    version_label         TEXT NOT NULL DEFAULT '',
+    content_digest        TEXT NOT NULL,
+    parent_snapshot_id    BIGINT NOT NULL DEFAULT 0,
+    artifact_uri          TEXT NOT NULL DEFAULT '',
+    normalized_ast_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    surface_manifest_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (watch_id, content_digest),
+    UNIQUE (watch_id, version_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_patch_snapshots_watch_seq ON patch_snapshots(watch_id, version_seq DESC);
+
+CREATE TABLE IF NOT EXISTS patch_diff_events (
+    id                BIGSERIAL PRIMARY KEY,
+    watch_id          BIGINT NOT NULL REFERENCES patch_watch_sources(id) ON DELETE CASCADE,
+    task_id           BIGINT NOT NULL DEFAULT 0,
+    prev_snapshot_id  BIGINT NOT NULL REFERENCES patch_snapshots(id) ON DELETE CASCADE,
+    curr_snapshot_id  BIGINT NOT NULL REFERENCES patch_snapshots(id) ON DELETE CASCADE,
+    status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','analyzed','drafted','executed','failed')),
+    diff_kind         TEXT NOT NULL DEFAULT '',
+    severity          TEXT NOT NULL DEFAULT 'medium',
+    high_signal_count INTEGER NOT NULL DEFAULT 0,
+    regression_count  INTEGER NOT NULL DEFAULT 0,
+    summary_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    execution_state   TEXT NOT NULL DEFAULT 'idle',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_patch_diff_events_watch ON patch_diff_events(watch_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_patch_diff_events_task ON patch_diff_events(task_id, id DESC);
+
+CREATE TABLE IF NOT EXISTS patch_semantic_findings (
+    id                   BIGSERIAL PRIMARY KEY,
+    diff_event_id        BIGINT NOT NULL REFERENCES patch_diff_events(id) ON DELETE CASCADE,
+    finding_kind         TEXT NOT NULL CHECK (finding_kind IN ('added_guard','weakened_check','removed_guard','new_sink_regression','schema_drift','iam_widening','manifest_exposure','caller_callee_1_2_hop')),
+    domain_kind          TEXT NOT NULL,
+    language             TEXT NOT NULL DEFAULT '',
+    file_path            TEXT NOT NULL DEFAULT '',
+    symbol_name          TEXT NOT NULL DEFAULT '',
+    route_or_entrypoint  TEXT NOT NULL DEFAULT '',
+    sink_class           TEXT NOT NULL DEFAULT '',
+    confidence           DOUBLE PRECISION NOT NULL DEFAULT 0.7,
+    ast_delta_json       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    call_chain_json      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    draft_a_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    draft_b_json         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_patch_semantic_findings_event ON patch_semantic_findings(diff_event_id, id);
+
+CREATE TABLE IF NOT EXISTS patch_target_status (
+    id               BIGSERIAL PRIMARY KEY,
+    task_id          BIGINT NOT NULL DEFAULT 0,
+    diff_event_id    BIGINT NOT NULL DEFAULT 0,
+    target_url       TEXT NOT NULL,
+    product          TEXT NOT NULL DEFAULT '',
+    observed_version TEXT NOT NULL DEFAULT '',
+    patch_status     TEXT NOT NULL CHECK (patch_status IN ('unpatched','patched','unknown')),
+    backport_caution BOOLEAN NOT NULL DEFAULT false,
+    route_decision   TEXT NOT NULL DEFAULT '',
+    evidence_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    verified_marker  TEXT NOT NULL DEFAULT '',
+    checked_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, diff_event_id, target_url)
+);
+CREATE INDEX IF NOT EXISTS idx_patch_target_status_task ON patch_target_status(task_id, checked_at DESC);
+
+CREATE TABLE IF NOT EXISTS asset_tech_sbom (
+    id               BIGSERIAL PRIMARY KEY,
+    task_id          BIGINT NOT NULL DEFAULT 0,
+    asset_id         BIGINT NOT NULL DEFAULT 0,
+    domain           TEXT NOT NULL DEFAULT '',
+    ecosystem        TEXT NOT NULL DEFAULT '',
+    vendor           TEXT NOT NULL DEFAULT '',
+    product          TEXT NOT NULL,
+    version          TEXT NOT NULL DEFAULT '',
+    source_probe     TEXT NOT NULL DEFAULT '',
+    patch_status     TEXT NOT NULL DEFAULT 'unknown' CHECK (patch_status IN ('unpatched','patched','unknown')),
+    evidence_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    observed_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, domain, ecosystem, product, version)
+);
+CREATE INDEX IF NOT EXISTS idx_asset_tech_sbom_task ON asset_tech_sbom(task_id, observed_at DESC);

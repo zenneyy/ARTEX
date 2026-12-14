@@ -178,18 +178,21 @@ func injectBreakthroughSeeds(taskID int64, strategy string, customHints []string
 func classifyStaticSink(raw string) (plane string, sinkClass string, httpTemplate string) {
 	low := strings.ToLower(strings.TrimSpace(raw))
 	switch {
-	case strings.Contains(low, "sql") || strings.Contains(low, "query") || strings.Contains(low, "select ") || strings.Contains(low, "gorm") || strings.Contains(low, "jdbc"):
-		return "http", "SQLI", "' OR 1=1--"
-	case strings.Contains(low, "ssrf") || strings.Contains(low, "http.get") || strings.Contains(low, "urllib") || strings.Contains(low, "curl") || strings.Contains(low, "fetch("):
-		return "http", "SSRF", "__OAST_URL__"
-	case strings.Contains(low, "eval") || strings.Contains(low, "system(") || strings.Contains(low, "exec") || strings.Contains(low, "popen") || strings.Contains(low, "subprocess") || strings.Contains(low, "ssti") || strings.Contains(low, "render_template"):
-		if strings.Contains(low, "system(") || strings.Contains(low, "popen") {
-			return "http", "CMDI", ";echo __ARTEX_CMD__;id"
-		}
+	case strings.Contains(low, "system(") || strings.Contains(low, "popen") || strings.Contains(low, "exec.command") || strings.Contains(low, "runtime.getruntime") || strings.Contains(low, "processbuilder") || strings.Contains(low, "child_process") || strings.Contains(low, "subprocess") || strings.Contains(low, "shell_exec") || strings.Contains(low, "passthru") || strings.Contains(low, "command::new") || strings.Contains(low, "os.system") || strings.Contains(low, "exec(") || strings.Contains(low, "cmdi"):
+		return "http", "CMDI", ";echo __ARTEX_CMD__;id"
+	case strings.Contains(low, "ssti") || strings.Contains(low, "render_template") || strings.Contains(low, "jinja") || strings.Contains(low, "twig") || strings.Contains(low, "freemarker") || strings.Contains(low, "eval(") || strings.Contains(low, "template"):
 		return "http", "SSTI", "{{1337*7331}}"
-	case strings.Contains(low, "open(") || strings.Contains(low, "readfile") || strings.Contains(low, "filepath") || strings.Contains(low, "sendfile"):
+	case strings.Contains(low, "sql") || strings.Contains(low, ".query(") || strings.Contains(low, "db.query") || strings.Contains(low, "queryraw") || strings.Contains(low, "select ") || strings.Contains(low, "gorm") || strings.Contains(low, "jdbc") || strings.Contains(low, "pdo->"):
+		return "http", "SQLI", "' OR 1=1--"
+	case strings.Contains(low, "ssrf") || strings.Contains(low, "http.get") || strings.Contains(low, "urllib") || strings.Contains(low, "curl") || strings.Contains(low, "fetch(") || strings.Contains(low, "axios"):
+		return "http", "SSRF", "__OAST_URL__"
+	case strings.Contains(low, "innerhtml") || strings.Contains(low, "dangerouslysetinnerhtml") || strings.Contains(low, "document.write") || strings.Contains(low, "outerhtml") || strings.Contains(low, "xss"):
+		return "http", "XSS", "<svg/onload=alert(1)>"
+	case strings.Contains(low, "__proto__") || strings.Contains(low, "prototype") || strings.Contains(low, "deepmerge") || strings.Contains(low, "lodash.merge"):
+		return "http", "PROTOTYPE_POLLUTION", `{"__proto__":{"polluted":"artex"}}`
+	case strings.Contains(low, "open(") || strings.Contains(low, "readfile") || strings.Contains(low, "filepath") || strings.Contains(low, "sendfile") || strings.Contains(low, "file_get_contents"):
 		return "http", "TRAVERSAL", "../../../../../../etc/passwd"
-	case strings.Contains(low, "xml") || strings.Contains(low, "unmarshal") || strings.Contains(low, "pickle") || strings.Contains(low, "yaml") || strings.Contains(low, "objectinputstream"):
+	case strings.Contains(low, "xml") || strings.Contains(low, "unmarshal") || strings.Contains(low, "pickle") || strings.Contains(low, "yaml") || strings.Contains(low, "objectinputstream") || strings.Contains(low, "unserialize") || strings.Contains(low, "readobject"):
 		return "http", "DESER_XXE", "<!DOCTYPE x [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><x>&xxe;</x>"
 	case strings.Contains(low, "memcpy") || strings.Contains(low, "strcpy") || strings.Contains(low, "sprintf") || strings.Contains(low, "gets") || strings.Contains(low, "malloc") || strings.Contains(low, "free"):
 		return "binary", "MEMORY", ""

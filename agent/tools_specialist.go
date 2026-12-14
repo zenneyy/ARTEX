@@ -105,6 +105,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
 			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeSubdomainOSINT(), t.hexstrikePipelineTransform(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkFastScan(), t.hexstrikeNetworkADAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeRemoteBridge(),
+			t.patchWatchManage(), t.targetVersionRecon(),
 		}
 
 	case RoleStaticResearch:
@@ -163,6 +164,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.viewImage(),
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.repoMap(), t.taintSpec(), t.sastScan(), t.codeTrace(), t.patchVariants(),
+			t.patchWatchManage(), t.patchSemanticDiff(), t.patchDraftExploits(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(),
 			t.hexstrikeStatus(), t.hexstrikeSubdomainOSINT(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
 		}
@@ -249,6 +251,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(), t.saveScript(), t.runScript(),
 			t.hexstrikeStatus(), t.hexstrikeBinaryForensics(),
+			t.patchDraftExploits(),
 		}
 
 	case RoleDebuggerTriage:
@@ -301,6 +304,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.repoMap(), t.codeTrace(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(),
 			t.hexstrikeStatus(), t.hexstrikeBinaryForensics(),
+			t.patchSemanticDiff(),
 		}
 
 	case RoleExploitArchitect:
@@ -443,6 +447,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
 			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeSubdomainOSINT(), t.hexstrikePipelineTransform(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkFastScan(), t.hexstrikeNetworkADAudit(), t.hexstrikeCredAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(), t.hexstrikeC2MSF(), t.hexstrikeRemoteBridge(),
+			t.patchWatchManage(), t.patchSemanticDiff(), t.patchDraftExploits(), t.targetVersionRecon(), t.patchExecuteLoop(), t.postExploitHandoff(),
 		}
 
 	default: // RoleGeneral or unknown

@@ -1881,7 +1881,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedWAF)
 			case agent.FailRateLimited:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedRateLimited)
-			case agent.FailAuthStale:
+			case agent.FailAuthStale, agent.FailRedirectAuthGate:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedAuthStale)
 			case agent.FailToolUnavailable, agent.FailMissingDep, agent.FailOASTBlocked:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedToolDown)
@@ -1889,7 +1889,8 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMExhausted)
 			case agent.FailNetworkTimeout:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedNetworkTimeout)
-			case agent.FailSchemaReject, agent.FailContentTypeReject, agent.FailCSPOrSinkBlocked, agent.FailProtocolOrAppReject:
+			case agent.FailSchemaReject, agent.FailContentTypeReject, agent.FailCSPOrSinkBlocked, agent.FailProtocolOrAppReject,
+				agent.FailRedirectMethodDrop, agent.FailRedirectLoop, agent.FailSQLOrTemplateSyntax:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedSchemaOrCT)
 			case agent.FailBuildError, agent.FailMobileHookBlocked:
 				_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedBuildOrMobile)

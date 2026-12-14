@@ -260,8 +260,11 @@ def build_call_graph(project_dir: str, source_files: list = None) -> tuple:
     
     if not source_files:
         source_files = []
-        for ext in ["*.c", "*.cpp", "*.cc", "*.cxx", "*.go", "*.py", "*.java", "*.js", "*.ts"]:
+        skip_parts = {"node_modules", ".git", "vendor", "dist", "build", "__pycache__", ".artex_cpg"}
+        for ext in ["*.c", "*.cpp", "*.cc", "*.cxx", "*.go", "*.py", "*.java", "*.js", "*.jsx", "*.ts", "*.tsx", "*.mjs", "*.cjs", "*.php", "*.kt", "*.rs", "*.cs"]:
             for sf in p.rglob(ext):
+                if any(part in skip_parts for part in sf.parts):
+                    continue
                 source_files.append(str(sf))
 
     G = nx.DiGraph()

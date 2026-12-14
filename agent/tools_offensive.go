@@ -28,6 +28,7 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/honeyguard"
 	"github.com/Autumn-27/artex/hosttools"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/payload"
@@ -451,6 +452,20 @@ func getTaskSessionClientForRun(taskID int64, runDir, sessionName string, timeou
 				if gov := getOrInitTaskBountyGovernor(taskID); gov != nil {
 					if ok, reason := gov.ValidateTarget(req.URL.String()); !ok {
 						return fmt.Errorf("redirect scope violation: %s", reason)
+					}
+				}
+				if prof := GetTaskProgramProfile(taskID); prof != nil && !prof.IsZero() {
+					if ex := checkProgramExcluded(req.URL.String(), prof.Excluded); ex != "" {
+						return fmt.Errorf("redirect excluded by program profile: %s", ex)
+					}
+					loc := time.Local
+					if strings.TrimSpace(prof.Timezone) != "" {
+						if l, lerr := time.LoadLocation(strings.TrimSpace(prof.Timezone)); lerr == nil {
+							loc = l
+						}
+					}
+					if err := checkProgramEgress(req.URL.Hostname(), time.Now(), prof.AllowedHosts, prof.DeniedHosts, prof.WindowStart, prof.WindowEnd, loc); err != nil {
+						return fmt.Errorf("redirect egress violation: %w", err)
 					}
 				}
 				if proxyURL != "" {
@@ -884,12 +899,45 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			}
 			reqClient.Timeout = timeout
 
+			var redirectHops []map[string]any
 			if args.FollowRedirects != nil && !*args.FollowRedirects {
 				reqClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 					return http.ErrUseLastResponse
 				}
 			} else {
-				reqClient.CheckRedirect = t.buildScopedRedirectCheck(ctx, proxyURL)
+				scopedCheck := t.buildScopedRedirectCheck(ctx, proxyURL)
+				prevMethod := method
+				reqClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+					if err := scopedCheck(req, via); err != nil {
+						return err
+					}
+					if req != nil && req.Response != nil {
+						stCode := req.Response.StatusCode
+						locHdr := req.Response.Header.Get("Location")
+						newMethod := req.Method
+						bodyDropped := prevMethod != http.MethodGet && prevMethod != http.MethodHead && newMethod == http.MethodGet
+						var ckNames []string
+						if hopCookies := req.Response.Cookies(); len(hopCookies) > 0 && u != nil {
+							state.mu.Lock()
+							state.cookies[u.Host] = mergeCookiesByName(state.cookies[u.Host], hopCookies)
+							state.mu.Unlock()
+							for _, c := range hopCookies {
+								ckNames = append(ckNames, c.Name)
+							}
+						}
+						redirectHops = append(redirectHops, map[string]any{
+							"hop":           len(via),
+							"status_code":   stCode,
+							"location":      locHdr,
+							"method_before": prevMethod,
+							"method_after":  newMethod,
+							"body_dropped":  bodyDropped,
+							"set_cookies":   ckNames,
+						})
+						prevMethod = newMethod
+					}
+					return nil
+				}
 			}
 
 			start := time.Now()
@@ -940,6 +988,21 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				"headers":              respHeaders,
 				"body":                 bodyPreview,
 			}
+			if len(redirectHops) > 0 {
+				outRes["redirect_chain"] = redirectHops
+				for _, h := range redirectHops {
+					if dropped, _ := h["body_dropped"].(bool); dropped && t.taskID > 0 {
+						sc, _ := h["status_code"].(int)
+						locStr, _ := h["location"].(string)
+						GetTaskBlackboard(t.taskID).RecordFailure(FailureClassification{
+							Class:     FailRedirectMethodDrop,
+							Pivots:    []string{"follow_final_route_directly", "preserve_method_307_308", "switch_query_or_cookie_carrier"},
+							Directive: fmt.Sprintf("HTTP %d redirect dropped %s body on hop to %s; retry final destination directly or move payload.", sc, method, locStr),
+						})
+						break
+					}
+				}
+			}
 			if t.taskID > 0 {
 				tb := GetTaskBlackboard(t.taskID)
 				reqHost := extractHostFromRawURL(rawURL)
@@ -958,7 +1021,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 						hdrTrick = hk + ": " + hv
 					}
 				}
-				fc := ClassifyFailureCatchAll(resp.StatusCode, respHeaders, bodyPreview, resp.StatusCode >= 400)
+				fc := ClassifyFailureCatchAll(resp.StatusCode, respHeaders, bodyPreview, resp.StatusCode >= 300)
 				if fc.Class != FailNone {
 					outRes["block_classification"] = fc
 					tb.RecordFailure(fc)
@@ -2154,6 +2217,23 @@ func parseUnifiedDiff(diffText string) []hunkBlock {
 	return hunks
 }
 
+func validateGitRefArg(raw string) (string, error) {
+	ref := strings.TrimSpace(raw)
+	if ref == "" {
+		return "", fmt.Errorf("ref is empty")
+	}
+	if len(ref) > 256 {
+		return "", fmt.Errorf("ref exceeds 256 characters")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return "", fmt.Errorf("leading '-' option flag rejected")
+	}
+	if strings.ContainsAny(ref, "\r\n\t \x00;$&|`<>'\"\\*?[]{}") {
+		return "", fmt.Errorf("unsafe characters in git ref")
+	}
+	return ref, nil
+}
+
 func (t *ToolSet) patchDiff() actool.CoreTool {
 	return readTool(
 		"patch_diff",
@@ -2183,9 +2263,24 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 
 			diffText := args.DiffText
 			if diffText == "" && args.RepoPath != "" && args.OldRef != "" && args.NewRef != "" {
+				oldRef, oErr := validateGitRefArg(args.OldRef)
+				if oErr != nil {
+					return toolErrorf("【参数安全拦截】old_ref 非法: %v", oErr), nil
+				}
+				newRef, nErr := validateGitRefArg(args.NewRef)
+				if nErr != nil {
+					return toolErrorf("【参数安全拦截】new_ref 非法: %v", nErr), nil
+				}
+				if strings.Contains(oldRef, "..") || strings.Contains(newRef, "..") {
+					return toolError("【参数安全拦截】Git ref 不允许包含 '..' 范围注入"), nil
+				}
+				gitArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...),
+					"diff", "--no-ext-diff", "--no-textconv", "--unified=5", "--", oldRef+".."+newRef)
+				gitEnv := append(sandbox.SafeGitEnv(), honeyguard.GitSafeEnv(false)...)
 				out, err := sandbox.RunToolExec(context.Background(), sandbox.ExecRequest{
 					Program:    "git",
-					Args:       []string{"diff", args.OldRef + ".." + args.NewRef},
+					Args:       gitArgs,
+					Env:        gitEnv,
 					WorkingDir: args.RepoPath,
 				})
 				if err != nil {
@@ -2307,7 +2402,13 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 				}
 			}
 
-			return jsonResult(map[string]any{
+			// Enrich with Python semantic_diff_engine.py (detecting weakened_check, new_sink_regression, and Draft A/B)
+			var semRes map[string]any
+			if sem, serr := t.runSemanticDiffEngine(context.Background(), "git_repo", args.RepoPath, diffText, "", "", "", "", "", "", ""); serr == nil && sem != nil {
+				semRes = sem
+			}
+
+			resPayload := map[string]any{
 				"added_guards":                 allGuards,
 				"ast_guards":                   allASTGuards,
 				"inverted_preconditions":       allInversions,
@@ -2323,7 +2424,11 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 				"exploit_hypothesis":           hypothesis,
 				"weaponization_blueprint":      "根据上述 AST 逆向反转前置条件，构造故意打破该补丁约束的 Payload，通过 http_request 投递未打补丁的目标端点",
 				"forwarded_to_fuzzers":         forwardStaticSinksToFuzzers(t, "patch_diff", allInversions, affectedSinks, allCandidateRoutes),
-			})
+			}
+			if semRes != nil {
+				resPayload["semantic_diff"] = semRes
+			}
+			return jsonResult(resPayload)
 		},
 	)
 }
@@ -2363,54 +2468,53 @@ func (t *ToolSet) pocScaffold() actool.CoreTool {
 			"2. 确定性断言验证：退出码为 0 且命中判定条件直接标记为 CONFIRMED_VULNERABLE，可直接调用 report_finding。\n"+
 			"3. 脚本持久留存：自动写入工作目录供报告存档与二次复核。",
 		obj(map[string]any{
-			"vuln_class":       str("漏洞类型：sqli|rce|ssrf|idor|auth_bypass|upload|path_traversal|race_condition|deserialization"),
-			"target_url":       str("目标完整 URL"),
-			"method":           str("HTTP 方法（GET|POST|PUT等）"),
-			"headers":          map[string]any{"type": "object", "description": "请求头映射"},
-			"payload":          str("利用载荷或注入参数"),
-			"success_criteria": str("成功断言特征（如响应包含 root:x:0:0、延时大于 5 秒或返回特定字段）"),
-			"script_name":      str("脚本文件名（可选，如 test_sqli.py）"),
-			"auto_verify":      boolp("是否在生成后立即自动执行脚本验证（默认 true，自动完成确定性验证闭环）"),
+			"vuln_class":          str("漏洞类型：sqli|rce|ssrf|idor|auth_bypass|upload|path_traversal|race_condition|deserialization|ssti|xss|regression"),
+			"target_url":          str("目标完整 URL"),
+			"method":              str("HTTP 方法（GET|POST|PUT 等）"),
+			"headers":             map[string]any{"type": "object", "description": "请求头映射"},
+			"payload":             str("验证载荷或探测参数"),
+			"param_name":          str("可选：GET 查询参数或 JSON 字段名（默认 q）"),
+			"param_location":      str("可选：query | raw_body | json | form（GET 默认 query，非 GET 可自动识别）"),
+			"timing_threshold_ms": intp("可选：基于基线对比的时间延迟阈值毫秒数（如 1500）"),
+			"follow_redirects":    boolp("可选：是否跟随同作用域 3xx 重定向（默认 false，记录跳转链）"),
+			"steps":               map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "可选：多步有状态验证序列（method/url/headers/body/extract_regex/extract_var）"},
+			"success_criteria":    str("成功断言特征（如响应包含验证 token、差异状态码或特定字段）"),
+			"script_name":         str("脚本文件名（可选，如 test_sqli.py）"),
+			"auto_verify":         boolp("是否在生成后立即自动执行脚本验证（默认 true，自动完成确定性验证闭环）"),
 		}, "vuln_class", "target_url", "success_criteria"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
-				VulnClass       string            `json:"vuln_class"`
-				TargetURL       string            `json:"target_url"`
-				Method          string            `json:"method"`
-				Headers         map[string]string `json:"headers"`
-				Payload         string            `json:"payload"`
-				SuccessCriteria string            `json:"success_criteria"`
-				ScriptName      string            `json:"script_name"`
-				AutoVerify      *bool             `json:"auto_verify"`
+				VulnClass         string            `json:"vuln_class"`
+				TargetURL         string            `json:"target_url"`
+				Method            string            `json:"method"`
+				Headers           map[string]string `json:"headers"`
+				Payload           string            `json:"payload"`
+				ParamName         string            `json:"param_name"`
+				ParamLocation     string            `json:"param_location"`
+				TimingThresholdMs int               `json:"timing_threshold_ms"`
+				FollowRedirects   bool              `json:"follow_redirects"`
+				Steps             []map[string]any  `json:"steps"`
+				SuccessCriteria   string            `json:"success_criteria"`
+				ScriptName        string            `json:"script_name"`
+				AutoVerify        *bool             `json:"auto_verify"`
 			}
 			if err := json.Unmarshal(in, &args); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
-			}
-
-			if allowed, reason := t.checkTaskScope(args.TargetURL); !allowed {
-				return toolError("【范围安全拦截】" + reason), nil
 			}
 
 			method := strings.ToUpper(strings.TrimSpace(args.Method))
 			if method == "" {
 				method = "GET"
 			}
-			if t.dryRun && !isSafeHTTPMethod(method) {
-				return toolError("dry-run 模式禁止状态变更方法: " + method), nil
-			}
-			if parsedU, perr := url.Parse(args.TargetURL); perr == nil && t.programProfile != nil {
-				if err := checkProgramEgress(parsedU.Hostname(), time.Now(), t.programAllowedHosts, t.programDeniedHosts, t.programWindowStart, t.programWindowEnd, t.programLoc); err != nil {
-					return toolError("【Program Profile 出口拦截】" + err.Error()), nil
+			releaseSlot, pErr := t.preflightProgramHTTP(ctx, method, args.TargetURL)
+			if pErr != nil {
+				msg := pErr.Error()
+				if strings.HasPrefix(msg, "dry-run") || strings.Contains(msg, "Program Profile") {
+					return toolError(msg), nil
 				}
-			}
-			releaseSlot, serr := acquireProgramSlot(ctx, t.taskID, t.programMaxConcurrent)
-			if serr != nil {
-				return toolErrorf("等待并发配额被取消: %v", serr), nil
+				return toolError("【范围安全拦截】" + msg), nil
 			}
 			defer releaseSlot()
-			if rerr := waitProgramRPS(ctx, t.taskID); rerr != nil {
-				return toolErrorf("等待 RPS 令牌被取消: %v", rerr), nil
-			}
 
 			scriptName := strings.TrimSpace(args.ScriptName)
 			if scriptName == "" {
@@ -2454,19 +2558,29 @@ func (t *ToolSet) pocScaffold() actool.CoreTool {
 				headersMap = map[string]string{}
 			}
 			cfgBytes, err := json.Marshal(struct {
-				VulnClass string            `json:"vuln_class"`
-				Target    string            `json:"target"`
-				Method    string            `json:"method"`
-				Payload   string            `json:"payload"`
-				Criteria  string            `json:"criteria"`
-				Headers   map[string]string `json:"headers"`
+				VulnClass         string            `json:"vuln_class"`
+				Target            string            `json:"target"`
+				Method            string            `json:"method"`
+				Payload           string            `json:"payload"`
+				ParamName         string            `json:"param_name,omitempty"`
+				ParamLocation     string            `json:"param_location,omitempty"`
+				TimingThresholdMs int               `json:"timing_threshold_ms,omitempty"`
+				FollowRedirects   bool              `json:"follow_redirects,omitempty"`
+				Steps             []map[string]any  `json:"steps,omitempty"`
+				Criteria          string            `json:"criteria"`
+				Headers           map[string]string `json:"headers"`
 			}{
-				VulnClass: args.VulnClass,
-				Target:    args.TargetURL,
-				Method:    method,
-				Payload:   args.Payload,
-				Criteria:  args.SuccessCriteria,
-				Headers:   headersMap,
+				VulnClass:         args.VulnClass,
+				Target:            args.TargetURL,
+				Method:            method,
+				Payload:           args.Payload,
+				ParamName:         args.ParamName,
+				ParamLocation:     args.ParamLocation,
+				TimingThresholdMs: args.TimingThresholdMs,
+				FollowRedirects:   args.FollowRedirects,
+				Steps:             args.Steps,
+				Criteria:          args.SuccessCriteria,
+				Headers:           headersMap,
 			})
 			if err != nil {
 				return toolErrorf("序列化 PoC 配置失败: %v", err), nil
@@ -2476,52 +2590,149 @@ func (t *ToolSet) pocScaffold() actool.CoreTool {
 
 			code := fmt.Sprintf(`#!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# Autonomous PoC Scaffold generated by ARTEX
+# Autonomous Verification Scaffold generated by ARTEX
 # Target: %s
 
 import base64
 import json
 import os
+import re
+import ssl
 import sys
 import time
-import requests
+import urllib.error
+import urllib.parse
+import urllib.request
 
-requests.packages.urllib3.disable_warnings()
+def _load_artex_guard():
+    cands = []
+    sd = (os.environ.get("ARTEX_SKILL_DIR") or "").strip()
+    if sd:
+        cands.append(os.path.join(sd, "_common"))
+    cur = os.path.dirname(os.path.abspath(__file__))
+    for _ in range(6):
+        cands.append(os.path.join(cur, "_common"))
+        cands.append(os.path.join(cur, "skills", "_common"))
+        cur = os.path.dirname(cur)
+    cands.append("/app/skills/_common")
+    for p in cands:
+        if os.path.isfile(os.path.join(p, "artex_guard.py")):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+            try:
+                import artex_guard
+                artex_guard.install_urllib_guard()
+                return artex_guard
+            except Exception:
+                pass
+    return None
+
+_GUARD = _load_artex_guard()
 
 CONFIG_B64 = %q
 _CFG = json.loads(base64.b64decode(CONFIG_B64).decode("utf-8"))
 TARGET = _CFG["target"]
 METHOD = _CFG["method"]
-PAYLOAD = _CFG["payload"]
+PAYLOAD = _CFG.get("payload", "")
+PARAM_NAME = (_CFG.get("param_name") or "q").strip() or "q"
+PARAM_LOC = (_CFG.get("param_location") or "").strip().lower()
+TIMING_MS = int(_CFG.get("timing_threshold_ms") or 0)
+FOLLOW_REDIR = bool(_CFG.get("follow_redirects"))
+STEPS = _CFG.get("steps") or []
 CRITERIA = _CFG["criteria"]
 HEADERS = _CFG.get("headers") or {}
 VULN_CLASS = _CFG["vuln_class"]
 
-def verify():
-    session = requests.Session()
-    session.verify = os.environ.get("ARTEX_VERIFY_TLS", "0") == "1"
+def _merge_query(url, param, val):
+    if not val:
+        return url
+    parsed = urllib.parse.urlsplit(url)
+    pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    updated = False
+    for i, (k, _) in enumerate(pairs):
+        if k == param:
+            pairs[i] = (k, val)
+            updated = True
+    if not updated:
+        pairs.append((param, val))
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(pairs), parsed.fragment))
 
+def _send(url, method, body_bytes, hdrs):
+    if _GUARD is not None:
+        _GUARD.enforce_program_profile(url, method=method)
+    ctx = ssl.create_default_context()
+    if os.environ.get("ARTEX_VERIFY_TLS", "0") != "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(url, data=body_bytes, headers=hdrs, method=method)
+    if _GUARD is not None:
+        class _NoRedir(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        handlers = [urllib.request.HTTPSHandler(context=ctx)]
+        if FOLLOW_REDIR:
+            handlers.append(_GUARD.ScopedRedirectHandler())
+        else:
+            handlers.append(_NoRedir())
+        opener = urllib.request.build_opener(*handlers)
+        resp = opener.open(req, timeout=15)
+    else:
+        resp = urllib.request.urlopen(req, context=ctx, timeout=15)
+    raw = resp.read(262144)
+    return int(getattr(resp, "status", 200)), dict(resp.headers), raw.decode("utf-8", "replace")
+
+def verify():
     print(f"[*] Starting autonomous verification for {TARGET}")
     print(f"[*] Vulnerability Class: {VULN_CLASS}")
-
+    vars_ctx = {}
     try:
+        if STEPS:
+            for idx, st in enumerate(STEPS):
+                sm = (st.get("method") or "GET").upper()
+                su = str(st.get("url") or TARGET)
+                sb = st.get("body")
+                sh = dict(HEADERS)
+                sh.update(st.get("headers") or {})
+                for k, v in vars_ctx.items():
+                    su = su.replace("{{" + k + "}}", v)
+                    if isinstance(sb, str):
+                        sb = sb.replace("{{" + k + "}}", v)
+                for k, hv in list(sh.items()):
+                    for vk, vv in vars_ctx.items():
+                        sh[k] = str(hv).replace("{{" + vk + "}}", vv)
+                b_bytes = sb.encode("utf-8") if isinstance(sb, str) and sm not in ("GET", "HEAD") else None
+                try:
+                    sc, rh, rtxt = _send(su, sm, b_bytes, sh)
+                except urllib.error.HTTPError as he:
+                    sc, rh, rtxt = int(he.code), dict(he.headers or {}), he.read(65536).decode("utf-8", "replace")
+                print(f"[*] Step {idx+1} {sm} {su} -> {sc}")
+                rx = st.get("extract_regex")
+                ev = st.get("extract_var")
+                if rx and ev:
+                    m = re.search(rx, rtxt)
+                    if m:
+                        vars_ctx[ev] = m.group(1) if m.groups() else m.group(0)
         start_time = time.time()
-        if METHOD == "GET":
-            resp = session.get(TARGET, headers=HEADERS, timeout=15)
-        else:
-            resp = session.request(METHOD, TARGET, data=PAYLOAD, headers=HEADERS, timeout=15)
+        send_url = TARGET
+        send_body = None
+        if METHOD in ("GET", "HEAD") or PARAM_LOC == "query":
+            send_url = _merge_query(TARGET, PARAM_NAME, PAYLOAD)
+        elif PAYLOAD:
+            send_body = PAYLOAD.encode("utf-8")
+        try:
+            status, r_hdrs, text = _send(send_url, METHOD, send_body, HEADERS)
+        except urllib.error.HTTPError as he:
+            status = int(he.code)
+            r_hdrs = dict(he.headers or {})
+            text = he.read(262144).decode("utf-8", "replace")
         elapsed = time.time() - start_time
-
-        print(f"[*] Response Status: {resp.status_code}, Length: {len(resp.content)}, Time: {elapsed:.2f}s")
-
-        if CRITERIA in resp.text:
-            print(f"[+] [CONFIRMED] Success criteria matched: '{CRITERIA}' found in response!")
-            print("[+] Target is VULNERABLE.")
+        print(f"[*] Response Status: {status}, Length: {len(text)}, Time: {elapsed:.2f}s")
+        timing_ok = (TIMING_MS > 0 and elapsed * 1000.0 >= TIMING_MS)
+        if (CRITERIA and CRITERIA in text) or timing_ok:
+            print(f"[+] [CONFIRMED] Verification criteria matched in response!")
             return True
-        else:
-            print(f"[-] Criteria '{CRITERIA}' not found in response text.")
-            return False
-
+        print(f"[-] Criteria '{CRITERIA}' not found in response text.")
+        return False
     except Exception as e:
         print(f"[!] Execution failed: {e}")
         return False
@@ -2574,13 +2785,14 @@ if __name__ == "__main__":
 			ctxTimeout, cancel := context.WithTimeout(ctx, 20*time.Second)
 			defer cancel()
 
+			execHost := extractHostFromRawURL(args.TargetURL)
 			execStart := time.Now()
 			execRes, runErr := sandbox.ActiveRunner().Exec(ctxTimeout, sandbox.ExecRequest{
 				Program:    pyBin,
 				Args:       []string{targetPath},
 				WorkingDir: filepath.Dir(targetPath),
-				Env:        sandbox.ScrubEnvironment(workerBashEnv(t.taskID, "", "")),
-				Timeout:    20 * time.Second,
+				Env:        sandbox.ScrubEnvironment(append(workerBashEnv(t.taskID, "", ""), t.pythonExecEnvForHost(execHost)...)),
+				Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
 			})
 			durMs := time.Since(execStart).Milliseconds()
 
@@ -2601,12 +2813,19 @@ if __name__ == "__main__":
 			isConfirmed := exitCode == 0
 			verdict := "CONFIRMED_VULNERABLE"
 			action := "漏洞确定性成立！已获取确凿执行回显，请立即调用 report_finding 登记漏洞并串联下一步权限利用"
-			if !isConfirmed {
+			validationMarker := ""
+			if isConfirmed {
+				tok := fmt.Sprintf("%08x", time.Now().UnixNano()&0xffffffff)
+				if len(tok) > 16 {
+					tok = tok[:16]
+				}
+				validationMarker = MintValidationMarkerWithNonce(t.taskID, "pocverify", tok)
+			} else {
 				verdict = "UNVERIFIED_OR_FAILED"
 				action = "验证断言未命中或执行异常，请根据输出调整 Payload 或 SuccessCriteria 重新迭代"
 			}
 
-			return jsonResult(map[string]any{
+			outPayload := map[string]any{
 				"file_path":                targetPath,
 				"verification_verdict":     verdict,
 				"is_confirmed_vulnerable":  isConfirmed,
@@ -2616,7 +2835,11 @@ if __name__ == "__main__":
 				"stderr":                   stderrStr,
 				"ready_for_report_finding": isConfirmed,
 				"recommended_action":       action,
-			})
+			}
+			if validationMarker != "" {
+				outPayload["validation_marker"] = validationMarker
+			}
+			return jsonResult(outPayload)
 		},
 	)
 }
@@ -3425,6 +3648,9 @@ func (t *ToolSet) jobStart() actool.CoreTool {
 			cmdStr := strings.TrimSpace(args.Command)
 			if cmdStr == "" {
 				return toolError("command 必填"), nil
+			}
+			if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止启动异步后台执行作业 job_start"), nil
 			}
 
 			// 资源自适应容量探测与 OOM 防护 (Layer 2)

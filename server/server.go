@@ -686,6 +686,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		SetAssemblyRuntimeStores(m.assets, m.PrimitiveStore(), m.browserRuntimeOverlay)
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.activeControlPorts) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		s.startScopeSentryScheduler()
+		s.startPatchWatchScheduler()
 		m.StartProxyPoolHealthCheckWithContext(s.ctx)
 		agent.SetGlobalCapabilityDefaults(func() (int, string) {
 			if m == nil || m.pg == nil {
@@ -1689,6 +1690,19 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sync/scopesentry/sync", s.syncSSRun)
 	mux.HandleFunc("GET /api/sync/scopesentry/schedule", s.getSSSyncSchedule)
 	mux.HandleFunc("PUT /api/sync/scopesentry/schedule", s.putSSSyncSchedule)
+	// Continuous Patch Watch, Semantic Diff, Version Recon & Draft A/B Execution
+	mux.HandleFunc("GET /api/patch-watch/sources", s.listOrCreatePatchWatchSources)
+	mux.HandleFunc("POST /api/patch-watch/sources", s.listOrCreatePatchWatchSources)
+	mux.HandleFunc("PATCH /api/patch-watch/sources/{id}", s.patchOrDeleteWatchSource)
+	mux.HandleFunc("DELETE /api/patch-watch/sources/{id}", s.patchOrDeleteWatchSource)
+	mux.HandleFunc("POST /api/patch-watch/sources/{id}/poll", s.pollPatchWatchSource)
+	mux.HandleFunc("GET /api/patch-watch/events", s.listPatchDiffEvents)
+	mux.HandleFunc("GET /api/patch-watch/events/{id}", s.getPatchDiffEventDetail)
+	mux.HandleFunc("POST /api/patch-watch/analyze", s.analyzeAdhocPatchDiff)
+	mux.HandleFunc("POST /api/patch-watch/events/{id}/draft", s.draftPatchDiffEvent)
+	mux.HandleFunc("POST /api/patch-watch/events/{id}/execute", s.executePatchDiffEvent)
+	mux.HandleFunc("GET /api/tasks/{id}/version-recon", s.taskVersionRecon)
+	mux.HandleFunc("POST /api/tasks/{id}/version-recon", s.taskVersionRecon)
 	// Skill CRUD (文件系统)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)

@@ -167,13 +167,150 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 			if _, added, _ := t.ingestDiscoveredEndpoint(ctx, uStr, "GET", "cli_httpx", nil, false, ""); added {
 				ingestedEndpoints++
 			}
-			if rt := t.CRSRuntime(); rt != nil {
-				if techs, ok := obj["tech"].([]any); ok {
-					for _, tw := range techs {
-						if ts, _ := tw.(string); ts != "" {
-							rt.RecordTechFingerprint(CRSTechFingerprint{Target: uStr, Tech: ts})
+			var techs []string
+			if techRaw, ok := obj["tech"].([]any); ok {
+				for _, tw := range techRaw {
+					if ts, _ := tw.(string); strings.TrimSpace(ts) != "" {
+						ts = strings.TrimSpace(ts)
+						techs = append(techs, ts)
+						if rt := t.CRSRuntime(); rt != nil {
+							prod, ver := splitTechAndVersion(ts)
+							rt.RecordTechFingerprint(CRSTechFingerprint{Target: uStr, Tech: prod, Version: ver})
 							techCount++
 						}
+					}
+				}
+			}
+			if ws, _ := obj["webserver"].(string); strings.TrimSpace(ws) != "" {
+				ws = strings.TrimSpace(ws)
+				techs = append(techs, ws)
+				if rt := t.CRSRuntime(); rt != nil {
+					prod, ver := splitTechAndVersion(ws)
+					rt.RecordTechFingerprint(CRSTechFingerprint{Target: uStr, Tech: prod, Version: ver})
+					techCount++
+				}
+			}
+			if t.as != nil {
+				var stPtr *int
+				if sc, ok := obj["status_code"].(float64); ok && sc > 0 {
+					v := int(sc)
+					stPtr = &v
+				}
+				var clPtr *int64
+				if cl, ok := obj["content_length"].(float64); ok && cl >= 0 {
+					v := int64(cl)
+					clPtr = &v
+				}
+				title, _ := obj["title"].(string)
+				favicon, _ := obj["favicon"].(string)
+				_, _ = t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+					URL:           uStr,
+					Technologies:  techs,
+					StatusCode:    stPtr,
+					ContentLength: clPtr,
+					PageTitle:     title,
+					FaviconMMH3:   favicon,
+					TaskID:        t.taskID,
+				})
+			}
+		}
+	case "whatweb":
+		for _, line := range strings.Split(raw, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || (!strings.HasPrefix(line, "{") && !strings.HasPrefix(line, "[")) {
+				continue
+			}
+			var arr []map[string]any
+			if strings.HasPrefix(line, "[") {
+				_ = json.Unmarshal([]byte(line), &arr)
+			} else {
+				var one map[string]any
+				if json.Unmarshal([]byte(line), &one) == nil {
+					arr = append(arr, one)
+				}
+			}
+			for _, item := range arr {
+				uStr, _ := item["target"].(string)
+				if uStr == "" {
+					continue
+				}
+				var techs []string
+				if plugins, ok := item["plugins"].(map[string]any); ok {
+					for pname, pval := range plugins {
+						ver := ""
+						if pm, ok := pval.(map[string]any); ok {
+							if vs, ok := pm["version"].([]any); ok && len(vs) > 0 {
+								ver, _ = vs[0].(string)
+							}
+						}
+						label := pname
+						if ver != "" {
+							label = pname + " " + ver
+						}
+						techs = append(techs, label)
+						if rt := t.CRSRuntime(); rt != nil {
+							rt.RecordTechFingerprint(CRSTechFingerprint{Target: uStr, Tech: pname, Version: ver})
+							techCount++
+						}
+					}
+				}
+				if t.as != nil && (strings.HasPrefix(uStr, "http://") || strings.HasPrefix(uStr, "https://")) {
+					_, _ = t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+						URL:          uStr,
+						Technologies: techs,
+						TaskID:       t.taskID,
+					})
+				}
+			}
+		}
+	case "wafw00f":
+		low := strings.ToLower(raw)
+		for _, waf := range []string{"cloudflare", "akamai", "imperva", "aws", "modsecurity", "safeline", "f5", "sucuri", "barracuda", "wordfence"} {
+			if strings.Contains(low, waf) && t.taskID > 0 {
+				GetTaskBlackboard(t.taskID).RecordAttemptOutcome(AttemptOutcome{
+					ToolName:  "cli_wafw00f",
+					WAFVendor: waf,
+					Class:     FailWAFBlock,
+					Directive: "WAF vendor fingerprinted by wafw00f: " + waf,
+				})
+				techCount++
+				break
+			}
+		}
+	case "arjun", "x8", "paramspider":
+		var doc map[string]any
+		if json.Unmarshal([]byte(raw), &doc) == nil {
+			for epURL, pv := range doc {
+				if !strings.HasPrefix(epURL, "http://") && !strings.HasPrefix(epURL, "https://") {
+					continue
+				}
+				var pNames []string
+				switch x := pv.(type) {
+				case []any:
+					for _, item := range x {
+						if ps, _ := item.(string); ps != "" {
+							pNames = append(pNames, ps)
+						}
+					}
+				case map[string]any:
+					if arr, ok := x["params"].([]any); ok {
+						for _, item := range arr {
+							if ps, _ := item.(string); ps != "" {
+								pNames = append(pNames, ps)
+							}
+						}
+					}
+				}
+				if _, added, _ := t.ingestDiscoveredEndpoint(ctx, epURL, "GET", "cli_"+toolName, pNames, false, ""); added {
+					ingestedEndpoints++
+				}
+			}
+		} else {
+			for _, line := range strings.Split(raw, "\n") {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "http://") || strings.HasPrefix(line, "https://") {
+					if _, added, _ := t.ingestDiscoveredEndpoint(ctx, line, "GET", "cli_"+toolName, nil, false, ""); added {
+						ingestedEndpoints++
 					}
 				}
 			}
@@ -297,12 +434,25 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 			prod, _ := s["product"].(string)
 			ver, _ := s["version"].(string)
 			svcName, _ := s["service"].(string)
+			hostStr, _ := s["host"].(string)
 			if prod == "" {
 				prod = svcName
 			}
 			if rt := t.CRSRuntime(); rt != nil && prod != "" {
-				rt.RecordTechFingerprint(CRSTechFingerprint{Tech: prod, Version: ver, Port: portInt, Proto: svcName})
+				rt.RecordTechFingerprint(CRSTechFingerprint{Target: hostStr, Tech: prod, Version: ver, Port: portInt, Proto: svcName})
 				techCount++
+			}
+			if t.as != nil && portInt > 0 && hostStr != "" {
+				svcLabel := strings.TrimSpace(prod + " " + ver)
+				if svcLabel == "" {
+					svcLabel = svcName
+				}
+				_, _ = t.as.UpsertOtherService(db.UpsertOtherServiceReq{
+					Domain:      hostStr,
+					Port:        portInt,
+					ServiceName: svcLabel,
+					TaskID:      t.taskID,
+				})
 			}
 		}
 	case "netexec", "crackmapexec", "bloodhound":
@@ -330,4 +480,19 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 		"registered_primitives": registeredPrimitives,
 		"recorded_techs":        techCount,
 	}, nil
+}
+
+func splitTechAndVersion(raw string) (string, string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", ""
+	}
+	if i := strings.IndexAny(s, ":/@ "); i > 0 {
+		prod := strings.TrimSpace(s[:i])
+		ver := strings.TrimSpace(strings.TrimLeft(s[i+1:], "vV/ "))
+		if prod != "" && ver != "" && (ver[0] >= '0' && ver[0] <= '9') {
+			return prod, ver
+		}
+	}
+	return s, ""
 }

@@ -234,7 +234,7 @@ def main():
     parser = argparse.ArgumentParser(description="Suspicious-Point & Vulnerability Hypothesis (VH) Ranker")
     parser.add_argument("--project-dir", help="Project directory to analyze")
     parser.add_argument("--file", help="Single source file to analyze")
-    parser.add_argument("--language", choices=["c", "cpp", "go", "python", "java", "auto"], default="auto", help="Filter target language")
+    parser.add_argument("--language", choices=["c", "cpp", "go", "python", "java", "js", "ts", "php", "auto"], default="auto", help="Filter target language")
     parser.add_argument("--top-n", type=int, default=10, help="Number of top hypotheses to return")
     parser.add_argument("--out-json", help="Path to write output JSON")
 

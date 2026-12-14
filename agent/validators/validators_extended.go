@@ -341,6 +341,13 @@ func RunSSTI(ctx context.Context, client *http.Client, targetURL, param, token s
 			return finalizeResultFlags(joinProbes("ssti", token, probes, ""), wafBlocked, rateLimited)
 		}
 	}
+	sstiNote := ""
+	for _, p := range probes {
+		if !p.Hit && strings.Contains(p.Detail, "模板引擎异常") {
+			sstiNote = p.Detail
+			break
+		}
+	}
 	if wafBlocked {
 		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
 		seenSSTI := map[string]bool{}
@@ -364,7 +371,7 @@ func RunSSTI(ctx context.Context, client *http.Client, targetURL, param, token s
 			}
 		}
 	}
-	return finalizeResultFlags(joinProbes("ssti", token, probes, ""), wafBlocked, rateLimited)
+	return finalizeResultFlags(joinProbes("ssti", token, probes, sstiNote), wafBlocked, rateLimited)
 }
 
 // RunOpenRedirect checks Location, Refresh headers, meta refresh tags, and JS location sinks (without following redirects).

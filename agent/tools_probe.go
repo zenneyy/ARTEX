@@ -187,8 +187,45 @@ def probe_one(u):
     if tls_sans: out["tls_sans"] = tls_sans
     return json.dumps(out, ensure_ascii=False)
 
-with ThreadPoolExecutor(max_workers=12) as ex:
-    for line in ex.map(probe_one, urls):
+import threading, time, random as _rand
+
+_stealth_mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
+try:
+    _stealth_conc = int(os.environ.get("ARTEX_STEALTH_MAX_CONCURRENT") or "0")
+except ValueError:
+    _stealth_conc = 0
+try:
+    _stealth_rps = float(os.environ.get("ARTEX_STEALTH_MAX_RPS") or "0")
+except ValueError:
+    _stealth_rps = 0.0
+try:
+    _stealth_jitter = int(os.environ.get("ARTEX_STEALTH_JITTER_PCT") or "0")
+except ValueError:
+    _stealth_jitter = 0
+
+_max_workers = 12
+if _stealth_mode != "off":
+    _max_workers = max(1, min(12, _stealth_conc if _stealth_conc > 0 else 2))
+
+_rate_lock = threading.Lock()
+_last_req_ts = [0.0]
+
+def _paced_probe(u):
+    if _stealth_mode != "off" and _stealth_rps > 0:
+        min_interval = 1.0 / _stealth_rps
+        if _stealth_jitter > 0:
+            pct = max(30, _stealth_jitter) / 100.0
+            min_interval *= _rand.uniform(max(0.7, 1.0 - pct * 0.5), 1.0 + pct)
+        with _rate_lock:
+            now = time.monotonic()
+            wait = _last_req_ts[0] + min_interval - now
+            if wait > 0:
+                time.sleep(min(wait, 5.0))
+            _last_req_ts[0] = time.monotonic()
+    return probe_one(u)
+
+with ThreadPoolExecutor(max_workers=_max_workers) as ex:
+    for line in ex.map(_paced_probe, urls):
         print(line, flush=True)
 PYEOF
 `

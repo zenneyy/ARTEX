@@ -434,6 +434,7 @@ var builtinSkillVisibility = map[string][]string{
 	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},
 	"src-acceptance":              {"worker_static_research"},
 	"cpg-taint":                   {"auto", "worker", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"},
+	"patch-watch":                 {"planner", "auto", "pentest", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_exploit_architect"},
 	"vuln-hunting":                {"planner", "auto", "pentest", "worker", "worker_static_research", "worker_recon", "worker_exploit_architect"},
 	"playwright-cli":              {"pentest", "worker", "worker_recon"},
 	"threat-modeling":             {"auto", "pentest", "worker", "worker_static_research"},

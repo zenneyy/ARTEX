@@ -37,6 +37,10 @@ const (
 	FailUnclassifiedBarrier FailureClass = "unclassified_barrier"
 	FailEmptyResult         FailureClass = "empty_result"
 	FailProtocolOrAppReject FailureClass = "protocol_or_app_reject"
+	FailRedirectAuthGate    FailureClass = "redirect_auth_gate"
+	FailRedirectMethodDrop  FailureClass = "redirect_method_drop"
+	FailRedirectLoop        FailureClass = "redirect_loop"
+	FailSQLOrTemplateSyntax FailureClass = "sql_or_template_syntax"
 )
 
 // FailureClassification captures the detected failure signature and concrete adaptation pivots.
@@ -66,12 +70,14 @@ var (
 	reMissingDep      = regexp.MustCompile(`(?i)(modulenotfounderror|no module named|command not found|not found in path|no such file or directory.*python)`)
 	reOASTBlocked     = regexp.MustCompile(`(?i)(oast.{0,24}(unreachable|disabled|timeout|no callback)|collaborator.{0,24}(unreachable|unavailable))`)
 	reBuildErr        = regexp.MustCompile(`(?i)(build_failure:|undeclared identifier|error:\s*['\x60a-z0-9_]+\s+undeclared|undefined reference to|fatal error:|syntax error before)`)
-	reMobileHookErr   = regexp.MustCompile(`(?i)(ssl.?pinning|certificate.?pinner|trustmanager|frida.?(detect|timeout|failed|spawn)|unable to connect to remote frida|device offline|no devices/emulators found|selinux|tracerpid|ptrace|play.?integrity|magisk)`)
+	reMobileHookErr   = regexp.MustCompile(`(?i)(ssl.?pinning|certificate.?pinner|trustmanager|frida.?(detect|timeout|failed|spawn)|unable to connect to remote frida|device offline|no devices/emulators found|selinux|tracerpid|ptrace|play.?integrity|magisk|install_failed_|securityexception|permission denial|classnotfoundexception|unsatisfiedlinkerror)`)
 	reTLSError        = regexp.MustCompile(`(?i)(tls handshake|ssl_error|x509:|certificate verify failed|tlsv1 alert)`)
 	reResourceExhaust = regexp.MustCompile(`(?i)(cannot allocate memory|out of memory|too many open files|no space left on device|resource temporarily unavailable)`)
 	reTargetTimeout   = regexp.MustCompile(`(?i)(\[command timed out|context deadline exceeded|i/o timeout|dial tcp[^\n]*timeout|exit status 124|timed out after \d+)`)
 	reSoftInterstitial = regexp.MustCompile(`(?i)(datadome|perimeterx|kasada|please enable javascript|verify you are human|captcha required|bot detection|access temporarily restricted)`)
-	reProtocolError   = regexp.MustCompile(`(?i)(rst_stream|goaway|enhance_your_calm|persistedquerynotfound|query depth|max depth exceeded|grpc.*(unimplemented|permission_denied|unavailable)|code\s*=\s*(unimplemented|permissiondenied)|nonce.*(expired|invalid|replay)|timestamp.*(expired|skew)|invalid signature|hmac.*mismatch|accessdenied|imdsv2|rbac.*forbidden|cannot (get|list|create) .* at the cluster scope)`)
+	reProtocolError   = regexp.MustCompile(`(?i)(rst_stream|goaway|enhance_your_calm|persistedquerynotfound|query depth|max depth exceeded|graphql_validation_failed|cannot query field|did you mean|introspection is not allowed|grpc.*(unimplemented|permission_denied|unavailable)|code\s*=\s*(unimplemented|permissiondenied)|nonce.*(expired|invalid|replay)|timestamp.*(expired|skew)|invalid signature|hmac.*mismatch|accessdenied|accessdeniedexception|expiredtoken|invalidclienttokenid|signaturedoesnotmatch|unauthorizedoperation|permission_denied|authorizationfailed|imdsv2|rbac.*forbidden|system:anonymous|"reason"\s*:\s*"(forbidden|unauthorized)"|cannot (get|list|create) .* at the cluster scope)`)
+	reSQLOrSSTIErr    = regexp.MustCompile(`(?i)(you have an error in your sql syntax|sqlstate\[|pg_query|ora-\d{4,5}|sqlite error|unclosed quotation mark after|jinja2\.exceptions|templatesyntaxerror|freemarker\.core|velocityexception|spelEvaluationException|twig_error_syntax)`)
+	reRedirectAuthLoc = regexp.MustCompile(`(?i)/(login|signin|sign-in|auth|oauth|sso|cas|saml|session/new|account/login)([/?#]|$)`)
 	reShellExitError  = regexp.MustCompile(`(?i)(exit status (126|127|137|139)|segmentation fault|killed)`)
 )
 
@@ -188,7 +194,7 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 		wafVendor = "btwaf"
 	}
 	// Do not trigger WAF rotation solely on passive CDN headers (e.g. Cloudflare CF-Ray) on 200 OK pages with CSP blocks.
-	hasCSPBlock := headers["Content-Security-Policy"] != "" || strings.Contains(combined, "content-security-policy") || strings.Contains(combined, "blocked inline")
+	hasCSPBlock := strings.Contains(combined, "content-security-policy:") || strings.Contains(combined, "blocked inline")
 	isHTTPBlockStatus := statusCode == 403 || statusCode == 406 || statusCode == 429 || statusCode == 501 || statusCode == 503
 	if (!hasCSPBlock || isHTTPBlockStatus) && (statusCode == 406 || (statusCode == 403 && !reAuthExpired.MatchString(combined)) || (wafVendor != "" && (isHTTPBlockStatus || statusCode == 0))) {
 		if reFingerprintBlk.MatchString(combined) && wafVendor == "" {
@@ -227,11 +233,48 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 	}
 
 	// 7. CSP or DOM sink blocking
-	if csp := headers["Content-Security-Policy"]; csp != "" || strings.Contains(combined, "content-security-policy") || strings.Contains(combined, "blocked inline") {
+	if hasCSPBlock {
 		return FailureClassification{
 			Class:     FailCSPOrSinkBlocked,
 			Pivots:    []string{"jsonp_or_whitelisted_origin_gadget", "script_gadget_dom_clobber", "meta_or_base_uri_dangling", "postmessage_or_storage_xss"},
 			Directive: "CSP blocked inline execution: pivot to CSP bypass gadgets (whitelisted script hosts, base-uri/dangling markup, DOM clobbering).",
+		}
+	}
+
+	// 7b. Exact 3xx redirect feedback (auth-portal bounce or interstitial)
+	if statusCode >= 300 && statusCode < 400 {
+		loc := ""
+		for k, v := range headers {
+			if strings.EqualFold(k, "Location") {
+				loc = strings.TrimSpace(v)
+				break
+			}
+		}
+		if reRedirectAuthLoc.MatchString(loc) {
+			return FailureClassification{
+				Class:                 FailRedirectAuthGate,
+				DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, loc),
+				Pivots:                []string{"refresh_session_token", "replay_login_flow", "test_unauth_vs_header_bypass"},
+				Directive:             fmt.Sprintf("HTTP %d redirect to auth gate (%s): refresh session cookies/JWT or test auth-bypass differential before retrying.", statusCode, loc),
+			}
+		}
+		if strings.Contains(combined, "too many redirects") || strings.Contains(combined, "stopped after 10 redirects") {
+			return FailureClassification{
+				Class:                 FailRedirectLoop,
+				DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+				Pivots:                []string{"inspect_cookie_or_csrf_state", "disable_redirect_probe_location"},
+				Directive:             "Redirect loop detected: inspect required cookies/CSRF tokens or disable follow_redirects to verify direct endpoint.",
+			}
+		}
+	}
+
+	// 7c. Exact SQL or Template syntax error feedback (triggers targeted dialect mutation)
+	if reSQLOrSSTIErr.MatchString(combined) {
+		return FailureClassification{
+			Class:                 FailSQLOrTemplateSyntax,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"switch_sql_or_template_dialect", "adjust_quote_comment_balance", "extract_error_context_token"},
+			Directive:             "Exact SQL/template syntax traceback exposed: preserve syntax token and mutate dialect, quote balance, or comment terminator.",
 		}
 	}
 
@@ -307,7 +350,7 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 			Directive:             "Target gRPC RESOURCE_EXHAUSTED detected: reduce request rate and payload size without tripping LLM quota failover.",
 		}
 	}
-	if reSoftInterstitial.MatchString(combined) && (statusCode == 200 || statusCode == 302 || statusCode == 0) {
+	if reSoftInterstitial.MatchString(combined) && (statusCode == 200 || (statusCode >= 301 && statusCode <= 308) || statusCode == 403 || statusCode == 503 || statusCode == 0) {
 		return FailureClassification{
 			Class:                 FailFingerprintBlock,
 			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),

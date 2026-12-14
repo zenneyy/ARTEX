@@ -482,7 +482,7 @@ func variantIntentsFromPG(pg *db.DB) bool {
 }
 
 func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
-	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+	agent.SetFindingTrafficBindingEnabled(func() bool { return pg.GetBool(settingAgentTrafficBinding, false) })
 	if err := pg.EnsurePlaybookSchema(); err != nil {
 		log.Printf("[playbook] schema 初始化失败: %v", err)
 	}

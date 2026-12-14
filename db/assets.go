@@ -202,6 +202,20 @@ func parseURL(raw string) (domain string, port int, serviceName string) {
 	return
 }
 
+func marshalExtraJSON(m map[string]any) (string, error) {
+	if len(m) == 0 {
+		return "{}", nil
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	if len(b) == 0 || b[0] != '{' {
+		return "{}", nil
+	}
+	return string(b), nil
+}
+
 func marshalJSONBArray(items []map[string]any) (string, error) {
 	if len(items) == 0 {
 		return "{}", nil
@@ -568,6 +582,7 @@ type UpsertAppReq struct {
 	Category    string
 	Description string
 	ICP         string
+	Extra       map[string]any
 	CompanyID   *int64 // explicit override; nil = exact ICP auto-attribution when available
 	TaskID      int64
 }
@@ -617,13 +632,16 @@ func (s *AssetStore) UpsertApp(req UpsertAppReq) (int64, error) {
 		}
 	}
 
-	var id int64
-	var err error
+	extraJSON, err := marshalExtraJSON(req.Extra)
+	if err != nil {
+		return 0, err
+	}
 
+	var id int64
 	if req.BundleID != "" {
 		err = s.tx.QueryRow(`
-INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, task_ids)
-VALUES ('app', $1, $2, $3, $4, $5, $6, $7, $8::bigint[])
+INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, task_ids, extra)
+VALUES ('app', $1, $2, $3, $4, $5, $6, $7, $8::bigint[], $9::jsonb)
 ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE SET
     app_name        = COALESCE(EXCLUDED.app_name, assets.app_name),
     category        = COALESCE(EXCLUDED.category, assets.category),
@@ -641,12 +659,13 @@ ON CONFLICT (bundle_id) WHERE type = 'app' AND bundle_id IS NOT NULL DO UPDATE S
         ELSE assets.company_source
     END,
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
+    extra           = COALESCE(assets.extra, '{}'::jsonb) || EXCLUDED.extra,
     last_seen       = now()
-RETURNING id`, bundleVal, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
+RETURNING id`, bundleVal, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs, extraJSON).Scan(&id)
 	} else {
 		err = s.tx.QueryRow(`
-INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, task_ids)
-VALUES ('app', NULL, $1, $2, $3, $4, $5, $6, $7::bigint[])
+INSERT INTO assets(type, bundle_id, app_name, category, app_description, app_icp, company_id, company_source, task_ids, extra)
+VALUES ('app', NULL, $1, $2, $3, $4, $5, $6, $7::bigint[], $8::jsonb)
 ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
     category        = COALESCE(EXCLUDED.category, assets.category),
     app_description = COALESCE(EXCLUDED.app_description, assets.app_description),
@@ -663,8 +682,9 @@ ON CONFLICT (app_name) WHERE type = 'app' AND bundle_id IS NULL DO UPDATE SET
         ELSE assets.company_source
     END,
     task_ids        = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
+    extra           = COALESCE(assets.extra, '{}'::jsonb) || EXCLUDED.extra,
     last_seen       = now()
-RETURNING id`, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs).Scan(&id)
+RETURNING id`, req.Name, catVal, descVal, icpVal, companyIDVal, companySource, taskIDs, extraJSON).Scan(&id)
 	}
 	return id, err
 }
@@ -682,6 +702,7 @@ type UpsertHTTPServiceReq struct {
 	PageTitle     string
 	FaviconMMH3   string
 	Auth          []map[string]any
+	Extra         map[string]any
 	IP            string // optional, from async DNS
 	TaskID        int64
 }
@@ -725,6 +746,10 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 	if err != nil {
 		return 0, err
 	}
+	extraJSON, err := marshalExtraJSON(req.Extra)
+	if err != nil {
+		return 0, err
+	}
 
 	var domainVal, ipVal, csegVal, titleVal, faviconVal any
 	if domain != "" {
@@ -753,12 +778,12 @@ func (s *AssetStore) UpsertHTTPService(req UpsertHTTPServiceReq) (int64, error) 
 INSERT INTO assets(
     type, url, service_type, service_name, domain, ip, port, root_domain,
     c_segment, favicon_mmh3, technologies, status_code, content_length, page_title,
-    auth, company_id, company_source, task_ids, simhash
+    auth, company_id, company_source, task_ids, simhash, extra
 )
 VALUES (
     'service', $1, 'http', $2, $3, $4, $5, $6,
     $7::cidr, $8, $9::text[], $10, $11, $12,
-    $13::jsonb[], $14, 'scope', $15::bigint[], $16
+    $13::jsonb[], $14, 'scope', $15::bigint[], $16, $17::jsonb
 )
 ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     status_code    = COALESCE(EXCLUDED.status_code,    assets.status_code),
@@ -776,6 +801,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
     ),
     task_ids       = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     simhash        = COALESCE(NULLIF(EXCLUDED.simhash, 0), assets.simhash),
+    extra          = COALESCE(assets.extra, '{}'::jsonb) || EXCLUDED.extra,
     company_id     = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
         ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
@@ -789,7 +815,7 @@ ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http' DO UPDATE SET
 RETURNING id`,
 		normURL, serviceName, domainVal, ipVal, nullableInt(port), rootDomain,
 		csegVal, faviconVal, techsArr, req.StatusCode, req.ContentLength, titleVal,
-		authJSON, companyID, taskIDs, simhash,
+		authJSON, companyID, taskIDs, simhash, extraJSON,
 	).Scan(&id)
 	if err != nil {
 		return 0, err
@@ -968,6 +994,7 @@ type UpsertEndpointReq struct {
 	URL    string
 	Method string
 	Params []map[string]any
+	Extra  map[string]any
 	IP     string // optional
 	TaskID int64
 }
@@ -1014,6 +1041,10 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	extraJSON, err := marshalExtraJSON(req.Extra)
+	if err != nil {
+		return 0, err
+	}
 
 	var domainVal, rootDomainVal, ipVal, csegVal any
 	if domain != "" {
@@ -1034,9 +1065,9 @@ func (s *AssetStore) UpsertEndpoint(req UpsertEndpointReq) (int64, error) {
 	err = s.tx.QueryRow(`
 INSERT INTO assets(
     type, url, method, domain, ip, port, root_domain,
-    params, company_id, company_source, task_ids, c_segment, simhash
+    params, company_id, company_source, task_ids, c_segment, simhash, extra
 )
-VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, 'scope', $9::bigint[], $10::cidr, $11)
+VALUES ('endpoint', $1, $2, $3, $4, $5, $6, $7::jsonb[], $8, 'scope', $9::bigint[], $10::cidr, $11, $12::jsonb)
 ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     params     = (
         SELECT ARRAY(
@@ -1049,6 +1080,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     c_segment  = COALESCE(EXCLUDED.c_segment, assets.c_segment),
     task_ids   = (SELECT ARRAY(SELECT DISTINCT unnest(assets.task_ids || EXCLUDED.task_ids))),
     simhash    = COALESCE(NULLIF(EXCLUDED.simhash, 0), assets.simhash),
+    extra      = COALESCE(assets.extra, '{}'::jsonb) || EXCLUDED.extra,
     company_id = CASE
         WHEN assets.company_source = 'explicit' AND assets.company_id IS NOT NULL THEN assets.company_id
         ELSE COALESCE(EXCLUDED.company_id, assets.company_id)
@@ -1061,7 +1093,7 @@ ON CONFLICT (url, method) WHERE type = 'endpoint' DO UPDATE SET
     last_seen  = now()
 RETURNING id`,
 		normURL, method, domainVal, ipVal, nullableInt(port), rootDomainVal,
-		paramsJSON, companyID, taskIDs, csegVal, simhash,
+		paramsJSON, companyID, taskIDs, csegVal, simhash, extraJSON,
 	).Scan(&id)
 	if err != nil {
 		return 0, err

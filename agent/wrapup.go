@@ -146,6 +146,7 @@ func settlementDisabledTools() []string {
 		"web_crawl_spa", "web_crawl_state_graph", "web_pivot_cloud_ssrf",
 		"web_test_auth_matrix", "web_test_race_condition", "web_rscan",
 		"c2_listener_start", "c2_task",
+		"target_version_recon", "patch_execute_loop", "post_exploit_handoff",
 	)
 	sort.Strings(out)
 	return out

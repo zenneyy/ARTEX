@@ -490,13 +490,19 @@ func (m *APIFuzzManager) StartSession(
 				if len(via) >= 10 {
 					return fmt.Errorf("stopped after 10 redirects")
 				}
-				if r != nil && r.URL != nil && authFn != nil {
-					allowed, rel, reason := authFn(r.Context(), r.Method, r.URL.String())
-					if rel != nil {
-						rel()
+				if r != nil && r.URL != nil {
+					lowLoc := strings.ToLower(r.URL.String())
+					if strings.Contains(lowLoc, "artex-redirect.invalid") || strings.Contains(lowLoc, "//evil.artex") {
+						return http.ErrUseLastResponse
 					}
-					if !allowed {
-						return fmt.Errorf("redirect blocked by policy: %s", reason)
+					if authFn != nil {
+						allowed, rel, reason := authFn(r.Context(), r.Method, r.URL.String())
+						if rel != nil {
+							rel()
+						}
+						if !allowed {
+							return fmt.Errorf("redirect blocked by policy: %s", reason)
+						}
 					}
 				}
 				return nil

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -255,6 +256,12 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				return jsonResult(map[string]any{"status": "c2_posture_parsed", "signals": detected})
 			}
 			if in.C2SessionID > 0 {
+				if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+					return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止通过 C2 会话下发远端容器检查"), nil
+				}
+				if t.programProfile != nil && !t.isLabAuthorized() {
+					return toolError("【Program Profile / RoE 拦截】众测 ProgramProfile 模式下未授权 PrivateLab，禁止通过 C2 会话执行远端容器检查"), nil
+				}
 				if nativeC2 == nil || t.taskID <= 0 {
 					return toolError("原生 C2 会话不可用或缺少任务上下文"), nil
 				}
@@ -433,8 +440,74 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 					Context:    map[string]any{"count": len(secs)},
 				}, true)
 			}
+			// Persist APK app asset + version metadata & embedded SDK versions into AssetStore & SBOM.
+			pkgName, _ := res["package_name"].(string)
+			verName, _ := res["version_name"].(string)
+			verCode, _ := res["version_code"].(string)
+			manDigest, _ := res["manifest_digest"].(string)
+			var appAssetID int64
+			if t.as != nil && pkgName != "" {
+				appAssetID, _ = t.as.UpsertApp(db.UpsertAppReq{
+					Name:        pkgName,
+					BundleID:    pkgName,
+					Category:    "android_apk",
+					Description: strings.TrimSpace(fmt.Sprintf("versionName=%s versionCode=%s", verName, verCode)),
+					Extra: map[string]any{
+						"version_name":    verName,
+						"version_code":    verCode,
+						"min_sdk":         res["min_sdk"],
+						"target_sdk":      res["target_sdk"],
+						"manifest_digest": manDigest,
+					},
+					TaskID: t.taskID,
+				})
+				if store := getPatchWatchStore(t); store != nil {
+					if verName != "" || verCode != "" {
+						ver := verName
+						if ver == "" {
+							ver = verCode
+						}
+						_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
+							TaskID:      t.taskID,
+							AssetID:     appAssetID,
+							Domain:      pkgName,
+							Ecosystem:   "android",
+							Product:     pkgName,
+							Version:     ver,
+							SourceProbe: "mobile_apk_audit",
+							PatchStatus: "unknown",
+							Evidence:    map[string]any{"version_code": verCode, "manifest_digest": manDigest},
+						})
+					}
+					if sdks, ok := res["sdk_versions"].([]any); ok {
+						for _, rs := range sdks {
+							sm, _ := rs.(map[string]any)
+							if sm == nil {
+								continue
+							}
+							prod, _ := sm["product"].(string)
+							ver, _ := sm["version"].(string)
+							if prod != "" {
+								_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
+									TaskID:      t.taskID,
+									AssetID:     appAssetID,
+									Domain:      pkgName,
+									Ecosystem:   "maven",
+									Product:     prod,
+									Version:     ver,
+									SourceProbe: "apk_meta_inf",
+									PatchStatus: "unknown",
+								})
+							}
+						}
+					}
+				}
+			}
 			res["queued_in_scope_endpoints"] = queuedEP
 			res["queued_jni_binaries"] = queuedJNI
+			if appAssetID > 0 {
+				res["app_asset_id"] = appAssetID
+			}
 			return jsonResult(res)
 		},
 	)
@@ -458,6 +531,12 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行 Frida 运行时插桩 Hook（请改用静态 mobile_apk_audit）"), nil
+			}
+			if t.programProfile != nil && !t.isLabAuthorized() && strings.TrimSpace(in.Remote) != "" {
+				return toolError("【Program Profile / RoE 拦截】未授权 PrivateLab 时禁止连接远端 Frida 服务"), nil
 			}
 			if strings.TrimSpace(in.Package) == "" {
 				return toolError("package 必填"), nil
@@ -503,14 +582,39 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 				})
 			}
 			if urls, ok := res["captured_urls"].([]any); ok {
-				if rt := t.CRSRuntime(); rt != nil {
-					for _, ru := range urls {
-						if u, _ := ru.(string); u != "" {
-							if allowed, _ := t.checkTaskScope(u); allowed {
+				rt := t.CRSRuntime()
+				for _, ru := range urls {
+					if u, _ := ru.(string); u != "" {
+						if allowed, _ := t.checkTaskScope(u); allowed {
+							if rt != nil {
 								rt.QueueEndpoint(CRSSeedEndpoint{URL: u, Method: "GET", Source: "mobile_frida_hook"})
+							}
+							if t.as != nil {
+								_, _ = t.as.UpsertEndpoint(db.UpsertEndpointReq{URL: u, Method: "GET", TaskID: t.taskID})
 							}
 						}
 					}
+				}
+			}
+			// Frida -> Web/API Feedback Loop: sync any intercepted tokens/headers into CRSRuntime + session jars.
+			if hdrsRaw, ok := res["captured_headers"].(map[string]any); ok && len(hdrsRaw) > 0 {
+				hdrMap := make(map[string]string)
+				rt := t.CRSRuntime()
+				for hk, hv := range hdrsRaw {
+					if hs, ok := hv.(string); ok && strings.TrimSpace(hs) != "" {
+						hdrMap[hk] = hs
+						if rt != nil {
+							rt.RecordAuthArtifact(CRSAuthArtifact{
+								Kind:          "mobile_frida_token",
+								PrincipalTier: "mobile_user",
+								Header:        hk,
+								Value:         hs,
+							})
+						}
+					}
+				}
+				if len(hdrMap) > 0 {
+					UpdateTaskSessionAuth(t.taskID, "default", hdrMap, nil)
 				}
 			}
 			return jsonResult(res)

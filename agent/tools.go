@@ -3366,5 +3366,6 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.webBurpStatus(), t.webBurpProxyHistory(), t.webBurpWebsocketHistory(), t.webBurpGetSitemap(),
 		t.webBurpScanStatus(), t.webBurpGetIssues(), t.webBurpListBChecks(), t.webBurpCoverageSync(),
 		t.repoMap(), t.evidenceCheck(), t.listArtifacts(), t.readOutput(), t.hexstrikeStatus(), t.hexstrikePipelineTransform(),
+		t.patchWatchManage(), t.patchSemanticDiff(), t.patchDraftExploits(), t.targetVersionRecon(),
 	}
 }

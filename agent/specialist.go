@@ -148,6 +148,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_vulns", "get_vuln", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_web_surface", "hexstrike_subdomain_osint", "hexstrike_pipeline_transform", "hexstrike_active_web", "hexstrike_network_fast_scan", "hexstrike_network_ad_audit", "hexstrike_cloud_iac_trivy", "hexstrike_remote_bridge",
+				"patch_watch_manage", "target_version_recon",
 			},
 		},
 		RoleStaticResearch: {
@@ -177,6 +178,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"oast_token", "oast_poll", "smart_contract_audit", "kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "view_image",
 				"repo_map", "taint_spec", "sast_scan", "code_trace", "patch_variants",
+				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_subdomain_osint", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics",
 			},
@@ -221,6 +223,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"save_evidence", "list_artifacts", "evidence_check", "read_output", "save_script", "run_script",
 				"hexstrike_status", "hexstrike_binary_forensics",
+				"patch_draft_exploits",
 			},
 		},
 		RoleDebuggerTriage: {
@@ -250,6 +253,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"repo_map", "code_trace", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_binary_forensics",
+				"patch_semantic_diff",
 			},
 		},
 		RoleExploitArchitect: {
@@ -305,6 +309,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request", "validate_finding",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check",
 				"hexstrike_status", "hexstrike_web_surface", "hexstrike_subdomain_osint", "hexstrike_pipeline_transform", "hexstrike_active_web", "hexstrike_network_fast_scan", "hexstrike_network_ad_audit", "hexstrike_cred_audit", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics", "hexstrike_c2_msf", "hexstrike_remote_bridge",
+				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_execute_loop", "post_exploit_handoff",
 			},
 		},
 		RoleGeneral: {

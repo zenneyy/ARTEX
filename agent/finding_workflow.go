@@ -3,6 +3,7 @@
 import (
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
@@ -39,10 +40,26 @@ const reporterEvidenceAnnex = `
 // The server supplies the persisted setting. A missing setting/host is off.
 // Consulted at assembly and again on writes so an already-running session
 // cannot keep binding after the user switches the feature off.
-var FindingTrafficBindingEnabled func() bool
+var (
+	findingTrafficBindingMu sync.RWMutex
+	findingTrafficBindingFn func() bool
+)
+
+// SetFindingTrafficBindingEnabled safely registers the callback used to check
+// whether finding traffic auto-binding is active, returning the previous callback.
+func SetFindingTrafficBindingEnabled(fn func() bool) func() bool {
+	findingTrafficBindingMu.Lock()
+	defer findingTrafficBindingMu.Unlock()
+	prev := findingTrafficBindingFn
+	findingTrafficBindingFn = fn
+	return prev
+}
 
 func findingTrafficBindingEnabled() bool {
-	return FindingTrafficBindingEnabled != nil && FindingTrafficBindingEnabled()
+	findingTrafficBindingMu.RLock()
+	fn := findingTrafficBindingFn
+	findingTrafficBindingMu.RUnlock()
+	return fn != nil && fn()
 }
 
 // Applied after ToolResolve: user descriptions and prompts remain intact, while

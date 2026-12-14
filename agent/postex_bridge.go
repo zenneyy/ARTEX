@@ -1,0 +1,144 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+// PostExPosture classifies authorized post-exploitation scope depth.
+type PostExPosture string
+
+const (
+	PostExBountySafeProof PostExPosture = "bounty_safe_proof"
+	PostExFullAuthorized  PostExPosture = "full_authorized_pentest"
+	PostExBlockedDryRun   PostExPosture = "dry_run_blocked"
+)
+
+// ResolvePostExPosture deterministically enforces Bug Bounty / ProgramProfile / DryRun isolation
+// vs Full Authorized Pentest / Private Lab escalation.
+func (t *ToolSet) ResolvePostExPosture() PostExPosture {
+	if t == nil {
+		return PostExBountySafeProof
+	}
+	if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+		return PostExBlockedDryRun
+	}
+	if t.programProfile != nil && !t.isLabAuthorized() {
+		return PostExBountySafeProof
+	}
+	if t.isLabAuthorized() || t.programProfile == nil {
+		return PostExFullAuthorized
+	}
+	return PostExBountySafeProof
+}
+
+// postExploitHandoff routes verified Stage 3/4 findings into scope-gated post-exploitation:
+//   - Bounty/ProgramProfile mode: read-only minimal Proof-of-Impact & safe token capture (zero lateral pivot/writes).
+//   - Authorized Pentest/Lab mode: session credential elevation, UpdateTaskSessionAuth, Cloud/K8s/AD pivot chaining.
+func (t *ToolSet) postExploitHandoff() actool.CoreTool {
+	return writeTool(
+		"post_exploit_handoff",
+		"【Stage 4 授权边界感知后渗透联动器】按任务授权姿态自动分流：众测 ProgramProfile/Bounty 模式下仅执行最小只读影响证明（id/GetCallerIdentity/can-i --list），严禁横向写操作与全量外传；完整授权内网/PrivateLab 模式下同步凭据到 UpdateTaskSessionAuth/CRSRuntime 并派发 AD/Cloud/K8s/API 下一跳利用链。",
+		obj(map[string]any{
+			"verified_marker": str("来自 validate_finding / poc_scaffold / patch_execute_loop 的已核验标记"),
+			"domain":          str("域：web | api | cloud_k8s | android_apk | host"),
+			"target_url":      str("关联授权目标 URL"),
+			"extracted_auth":  map[string]any{"type": "object", "description": "可选：提取到的认证头（如 Authorization/Cookie）"},
+			"principal_tier":  str("可选：凭据权限层级（admin/user/cloud_aws/cloud_k8s）"),
+		}, "domain"),
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				VerifiedMarker string            `json:"verified_marker"`
+				Domain         string            `json:"domain"`
+				TargetURL      string            `json:"target_url"`
+				ExtractedAuth  map[string]string `json:"extracted_auth"`
+				PrincipalTier  string            `json:"principal_tier"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			posture := t.ResolvePostExPosture()
+			if strings.TrimSpace(in.TargetURL) != "" {
+				if ok, reason := t.authorizeWebTarget(ctx, in.TargetURL); !ok {
+					return toolError("【范围安全拦截】" + reason), nil
+				}
+			}
+			if posture == PostExBlockedDryRun {
+				return jsonResult(map[string]any{
+					"status":        "blocked_by_dry_run",
+					"posture":       string(posture),
+					"allowed_proof": "readonly_marker_only",
+					"actions":       []string{},
+					"message":       "Dry-run mode forbids post-exploitation writes, token minting, or lateral escalation.",
+				})
+			}
+
+			var actions []string
+			if len(in.ExtractedAuth) > 0 {
+				if rt := t.CRSRuntime(); rt != nil {
+					for k, v := range in.ExtractedAuth {
+						if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
+							continue
+						}
+						rt.RecordAuthArtifact(CRSAuthArtifact{
+							Kind:          "captured_header",
+							PrincipalTier: in.PrincipalTier,
+							Header:        k,
+							Value:         v,
+							OriginURL:     in.TargetURL,
+						})
+					}
+				}
+				UpdateTaskSessionAuth(t.taskID, "default", in.ExtractedAuth, nil)
+				actions = append(actions, "synced_auth_to_crs_and_session_jars")
+			}
+
+			if posture == PostExBountySafeProof {
+				actions = append(actions, "bounty_safe_readonly_poi_only")
+				return jsonResult(map[string]any{
+					"status":           "completed_bounty_safe_poi",
+					"posture":          string(posture),
+					"lateral_allowed":  false,
+					"mutation_allowed": false,
+					"actions":          actions,
+					"recommended_next": "仅执行单次只读最小影响验证并附上 HMAC 证据调用 report_finding；禁止持久化或横向渗透。",
+				})
+			}
+
+			// Full Authorized Pentest / PrivateLab Mode
+			var nextHopHints []string
+			switch strings.ToLower(strings.TrimSpace(in.Domain)) {
+			case "web", "api":
+				nextHopHints = []string{"web_test_auth_matrix", "api_fuzz_start_daemon", "blackboard_promote_chain"}
+			case "cloud_k8s":
+				nextHopHints = []string{"cloud_audit_surface", "k8s_surface_audit", "blackboard_promote_chain"}
+			case "android_apk":
+				nextHopHints = []string{"api_fuzz_inject_seed", "web_test_auth_matrix", "api_fuzz_start_daemon"}
+			default:
+				nextHopHints = []string{"infra_middleware_audit", "c2_tasks", "blackboard_promote_chain"}
+			}
+			if in.VerifiedMarker != "" {
+				t.persistPrimitive(0, Primitive{
+					Class:      ClassLateralMovement,
+					Name:       fmt.Sprintf("Post-Exploit Authorized Handoff (%s)", in.Domain),
+					Confidence: "verified",
+					SourceNode: t.ownerNode,
+					Yields:     []Capability{{Type: "LATERAL", Key: "AUTHORIZED_POSTEX", Value: in.TargetURL}},
+					Context:    map[string]any{"marker": in.VerifiedMarker, "domain": in.Domain, "next": nextHopHints},
+				}, true)
+			}
+			return jsonResult(map[string]any{
+				"status":           "completed_full_authorized_postex",
+				"posture":          string(posture),
+				"lateral_allowed":  true,
+				"mutation_allowed": true,
+				"actions":          actions,
+				"recommended_next": nextHopHints,
+			})
+		},
+	)
+}

@@ -300,26 +300,42 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 					if pr.Hit && winTech == "" {
 						winTech = pr.Name
 					}
-					if !pr.Hit && firstErrSample == "" && strings.Contains(pr.Detail, "WAF") {
+					if !pr.Hit && firstErrSample == "" && (strings.Contains(pr.Detail, "WAF") || strings.Contains(pr.Detail, "模板引擎异常") || strings.Contains(pr.Detail, "SQL") || strings.Contains(pr.Detail, "301") || strings.Contains(pr.Detail, "302")) {
 						firstErrSample = pr.Detail
 					}
+				}
+				if firstErrSample == "" && strings.TrimSpace(res.Note) != "" {
+					firstErrSample = strings.TrimSpace(res.Note)
 				}
 				outcomeCls := FailNone
 				if res.RateLimited {
 					outcomeCls = FailRateLimited
-				} else if res.WAFBlocked || (res.Verdict == validators.VerdictFail && firstErrSample != "") {
+				} else if res.WAFBlocked {
 					outcomeCls = FailWAFBlock
+				} else if res.Verdict == validators.VerdictFail && firstErrSample != "" {
+					if fcDiag := ClassifyFailure(0, nil, firstErrSample); fcDiag.Class != FailNone {
+						outcomeCls = fcDiag.Class
+					} else if strings.Contains(firstErrSample, "WAF") {
+						outcomeCls = FailWAFBlock
+					} else if strings.Contains(firstErrSample, "模板引擎异常") {
+						outcomeCls = FailSQLOrTemplateSyntax
+					}
 				}
 				if outcomeCls != FailNone {
 					pivots := []string{"rotate_egress", "waf_evasion_encoding"}
-					if outcomeCls == FailRateLimited {
+					directive := "Validator observed rate-limit/WAF blocking (" + firstErrSample + "); rotate egress or mutate encoding/Content-Type."
+					switch outcomeCls {
+					case FailRateLimited:
 						pivots = []string{"rotate_egress", "throttle_rps"}
+					case FailSQLOrTemplateSyntax:
+						pivots = []string{"switch_sql_or_template_dialect", "adjust_quote_comment_balance"}
+						directive = "Validator observed domain syntax traceback (" + firstErrSample + "); adapt dialect/delimiters and re-probe."
 					}
 					tb.RecordFailure(FailureClassification{
 						Class:     outcomeCls,
 						WAFVendor: hostIntel.KnownWAF,
 						Pivots:    pivots,
-						Directive: "Validator observed rate-limit/WAF blocking (" + firstErrSample + "); rotate egress or mutate encoding/Content-Type.",
+						Directive: directive,
 					})
 				}
 				tb.RecordAttemptOutcome(AttemptOutcome{
@@ -409,6 +425,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 									OriginURL:     a.URL,
 								})
 							}
+							UpdateTaskSessionAuth(t.taskID, "default", map[string]string{"Authorization": "Bearer " + tok}, nil)
 						}
 						if saTok := cr.Fields["sa_token"]; saTok != "" {
 							yields = append(yields, Capability{Type: "SECRET", Key: "K8S_SA_TOKEN", Value: saTok})
@@ -421,6 +438,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 									OriginURL:     a.URL,
 								})
 							}
+							UpdateTaskSessionAuth(t.taskID, "default", map[string]string{"Authorization": "Bearer " + saTok}, nil)
 						}
 						if camJSON := cr.Fields["cam_json"]; camJSON != "" {
 							var camObj struct {

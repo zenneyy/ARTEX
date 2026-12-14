@@ -185,6 +185,8 @@ func TestPathPolicy_ExpandedToolsAndURLConfigException(t *testing.T) {
 		input map[string]any
 	}{
 		{"cpg_build", map[string]any{"project_dir": filepath.Dir(configPath), "out_dir": runDir}},
+		{"cpg_build_whole_program_graph", map[string]any{"project_dir": filepath.Dir(configPath), "out_dir": runDir}},
+		{"patch_diff", map[string]any{"repo_path": filepath.Dir(configPath), "old_ref": "v1", "new_ref": "v2"}},
 		{"debugger_inspect_crash", map[string]any{"crash_file": configPath, "out_dir": runDir}},
 		{"web_rscan", map[string]any{"cookies_file": configPath, "out_dir": runDir}},
 		{"report_export_sarif", map[string]any{"input_json": filepath.Join(runDir, "a.json"), "out_path": filepath.Join(base, "outside.sarif")}},

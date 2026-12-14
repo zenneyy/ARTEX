@@ -226,6 +226,16 @@ func mapName(probeName string) string {
 		return "azure"
 	case strings.HasPrefix(probeName, "meta_alibaba"):
 		return "alibaba"
+	case strings.HasPrefix(probeName, "meta_tencent"):
+		return "tencent"
+	case strings.HasPrefix(probeName, "meta_huawei"):
+		return "huawei"
+	case strings.HasPrefix(probeName, "meta_oracle"):
+		return "oracle"
+	case strings.HasPrefix(probeName, "meta_digitalocean"):
+		return "digitalocean"
+	case strings.HasPrefix(probeName, "meta_k8s"):
+		return "k8s"
 	default:
 		return "aws"
 	}

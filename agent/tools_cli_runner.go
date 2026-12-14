@@ -126,12 +126,6 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 			}
 
-			binPath, lookErr := exec.LookPath(toolName)
-			if lookErr != nil || binPath == "" {
-				return t.cliNativeFailover(ctx, toolName, scopeURL, in.AssetID)
-			}
-
-			host := extractHostFromRawURL(scopeURL)
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			if capProf.StealthSuppressBrute {
 				switch toolName {
@@ -139,6 +133,13 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 					return toolError("【Stealth Mode 降噪拦截】已抑制高频目录爆破工具 " + toolName + "；请改用被动流量、JS 静态路由审计、OpenAPI 契约解析或 web_crawl_spa 发现端点。"), nil
 				}
 			}
+
+			binPath, lookErr := exec.LookPath(toolName)
+			if lookErr != nil || binPath == "" {
+				return t.cliNativeFailover(ctx, toolName, scopeURL, in.AssetID)
+			}
+
+			host := extractHostFromRawURL(scopeURL)
 			tb := GetTaskBlackboard(t.taskID)
 			hostIntel := tb.QueryHostIntelligence(host, scopeURL)
 			plan := applyStealthToCLIPlan(RecommendAdaptiveCLIParams(host, scopeURL, tb), capProf)
