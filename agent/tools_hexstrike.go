@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -358,7 +360,8 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 			}
 
 			host := extractHostFromRawURL(scopeURL)
-			if capProf := EffectiveCapabilityProfile(t.taskID); capProf.StealthSuppressBrute {
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			if capProf.StealthSuppressBrute {
 				switch toolName {
 				case "feroxbuster", "ffuf", "gobuster", "dirb", "dirsearch":
 					return jsonResult(map[string]any{
@@ -369,20 +372,46 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 				}
 			}
 			prof := opsec.ActiveProfileForTarget(t.taskID, host)
+			stealthActive := capProf.StealthMode != "" && capProf.StealthMode != "off"
+			stealthConc := capProf.StealthMaxConcurrent
+			if stealthConc <= 0 {
+				stealthConc = 1
+			}
+			stealthRL := 1
+			stealthDelaySec := 0
+			if stealthActive && capProf.StealthMaxRPS > 0 {
+				stealthRL = max(1, int(math.Ceil(capProf.StealthMaxRPS)))
+				if capProf.StealthMaxRPS < 1.0 {
+					stealthDelaySec = max(1, int(math.Ceil(1.0/capProf.StealthMaxRPS)))
+				}
+			}
 			var args []string
 			switch toolName {
 			case "katana":
 				args = []string{"-u", scopeURL, "-silent", "-jsonl", "-H", "User-Agent: " + prof.UserAgent}
+				if stealthActive {
+					args = append(args, "-c", strconv.Itoa(stealthConc), "-rl", strconv.Itoa(stealthRL))
+					if stealthDelaySec > 0 {
+						args = append(args, "-delay", strconv.Itoa(stealthDelaySec))
+					}
+				}
 			case "gau":
 				args = []string{host}
 			case "arjun":
-				args = []string{"-u", scopeURL, "-oJ", "-", "-t", "5"}
+				threads := "5"
+				if stealthActive {
+					threads = strconv.Itoa(stealthConc)
+				}
+				args = []string{"-u", scopeURL, "-oJ", "-", "-t", threads}
 			case "feroxbuster":
 				args = []string{"-u", scopeURL, "--silent", "--json", "-t", "10", "-A"}
 			case "ffuf":
 				args = []string{"-u", strings.TrimRight(scopeURL, "/") + "/FUZZ", "-of", "json", "-s", "-H", "User-Agent: " + prof.UserAgent}
 			case "httpx":
 				args = []string{"-u", scopeURL, "-json", "-silent", "-H", "User-Agent: " + prof.UserAgent}
+				if stealthActive {
+					args = append(args, "-rl", strconv.Itoa(stealthRL), "-threads", strconv.Itoa(stealthConc))
+				}
 			case "gobuster":
 				args = []string{"dir", "-u", scopeURL, "-q", "--no-error"}
 			case "dirb":
@@ -397,6 +426,9 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 				args = []string{"-u", scopeURL, "-O", "json"}
 			case "hakrawler":
 				args = []string{"-u", scopeURL, "-d", "2", "-insecure"}
+				if stealthActive {
+					args = append(args, "-t", strconv.Itoa(stealthConc))
+				}
 			case "wafw00f":
 				args = []string{scopeURL, "-o", "-", "-f", "json"}
 			case "whatweb":
@@ -409,7 +441,7 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 				Args:       args,
 				Env:        t.buildCLIProxyEnvForProfile(prof),
 				WorkingDir: t.runDir,
-				Timeout:    60 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 			})
 			outText := ""
 			exitCode := 0
@@ -515,9 +547,21 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 			host := extractHostFromRawURL(scopeURL)
 			tb := GetTaskBlackboard(t.taskID)
 			hostIntel := tb.QueryHostIntelligence(host, scopeURL)
-			evasive := hostIntel.KnownWAF != "" || hostIntel.ConsecutiveBlocks >= 2
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			stealthActive := capProf.StealthMode != "" && capProf.StealthMode != "off"
+			evasive := hostIntel.KnownWAF != "" || hostIntel.ConsecutiveBlocks >= 2 || stealthActive
 			prof := opsec.ActiveProfileForTarget(t.taskID, host)
-			cliEnv := t.buildCLIProxyEnv()
+			cliEnv := t.buildCLIProxyEnvForProfile(prof)
+
+			stealthConc := max(1, capProf.StealthMaxConcurrent)
+			stealthRL := "5"
+			stealthDelayMs := "250"
+			stealthDelaySec := "1"
+			if stealthActive && capProf.StealthMaxRPS > 0 {
+				stealthRL = strconv.Itoa(max(1, int(math.Ceil(capProf.StealthMaxRPS))))
+				stealthDelayMs = strconv.Itoa(max(250, int(math.Ceil(1000.0/capProf.StealthMaxRPS))))
+				stealthDelaySec = strconv.Itoa(max(1, int(math.Ceil(1.0/capProf.StealthMaxRPS))))
+			}
 
 			buildArgs := func(ua string, slow bool) []string {
 				var a []string
@@ -525,27 +569,27 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				case "dalfox":
 					a = []string{"url", scopeURL, "--format", "json", "--user-agent", ua}
 					if slow {
-						a = append(a, "--delay", "250", "--waf-evasion")
+						a = append(a, "--delay", stealthDelayMs, "--worker", strconv.Itoa(stealthConc), "--waf-evasion")
 					}
 				case "nikto":
 					a = []string{"-h", scopeURL, "-Format", "json", "-useragent", ua}
 					if slow {
-						a = append(a, "-Pause", "1")
+						a = append(a, "-Pause", stealthDelaySec)
 					}
 				case "wpscan":
 					a = []string{"--url", scopeURL, "--format", "json", "--no-banner", "--user-agent", ua}
 					if slow {
-						a = append(a, "--throttle", "500")
+						a = append(a, "--throttle", stealthDelayMs)
 					}
 				case "nuclei":
 					a = []string{"-u", scopeURL, "-jsonl", "-silent", "-H", "User-Agent: " + ua}
 					if slow {
-						a = append(a, "-rate-limit", "5", "-timeout", "10")
+						a = append(a, "-rate-limit", stealthRL, "-c", strconv.Itoa(stealthConc), "-timeout", "10")
 					}
 				case "sqlmap":
 					a = []string{"-u", scopeURL, "--batch", "--user-agent=" + ua}
 					if slow {
-						a = append(a, "--random-agent", "--tamper=space2comment,between", "--delay=1")
+						a = append(a, "--random-agent", "--tamper=space2comment,between", "--delay="+stealthDelaySec, "--threads="+strconv.Itoa(stealthConc))
 					}
 				case "commix":
 					a = []string{"--url=" + scopeURL, "--batch", "--user-agent=" + ua}
@@ -580,7 +624,7 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				Args:       buildArgs(prof.UserAgent, evasive),
 				Env:        cliEnv,
 				WorkingDir: t.runDir,
-				Timeout:    60 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 			})
 			outText := ""
 			exitCode := 0
@@ -618,9 +662,9 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				if rRes, rErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 					Program:    binPath,
 					Args:       buildArgs(rotProf.UserAgent, true),
-					Env:        cliEnv,
+					Env:        t.buildCLIProxyEnvForProfile(rotProf),
 					WorkingDir: t.runDir,
-					Timeout:    60 * time.Second,
+					Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 				}); rErr == nil && rRes != nil {
 					outText = rRes.Output
 					exitCode = rRes.ExitCode
@@ -753,7 +797,7 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 				Program:    binPath,
 				Args:       args,
 				WorkingDir: t.runDir,
-				Timeout:    60 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 			})
 			outText := ""
 			exitCode := 0
@@ -904,7 +948,7 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 				Args:       args,
 				Env:        t.buildCLIProxyEnvForProfile(prof),
 				WorkingDir: t.runDir,
-				Timeout:    90 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 90*time.Second),
 			})
 			outText := ""
 			exitCode := 0
@@ -1056,7 +1100,7 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 				Program:    binPath,
 				Args:       args,
 				WorkingDir: t.runDir,
-				Timeout:    90 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 90*time.Second),
 			})
 			outText := ""
 			exitCode := 0

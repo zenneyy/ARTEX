@@ -9,11 +9,13 @@ import difflib
 import ipaddress
 import json
 import os
+import random
 import re
 import shlex
 import socket
 import ssl
 import sys
+import time
 import urllib.request
 import urllib.error
 from urllib.parse import urlparse, urlencode, parse_qs, urlunparse
@@ -75,9 +77,61 @@ class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
         _check_ssrf_url(newurl, method=req.get_method())
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+
+_LAST_AUTH_MATRIX_REQ_TS = 0.0
+
+
+def _auth_matrix_stealth_pause():
+    global _LAST_AUTH_MATRIX_REQ_TS
+    mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
+    if mode == "off":
+        return
+    try:
+        max_rps = float(os.environ.get("ARTEX_STEALTH_MAX_RPS") or 0.0)
+    except Exception:
+        max_rps = 0.0
+    if max_rps <= 0:
+        return
+    try:
+        jitter_pct = max(0, int(os.environ.get("ARTEX_STEALTH_JITTER_PCT") or 0))
+    except Exception:
+        jitter_pct = 0
+    if _LAST_AUTH_MATRIX_REQ_TS <= 0.0:
+        _LAST_AUTH_MATRIX_REQ_TS = time.monotonic()
+        return
+    base_sleep = 1.0 / max(0.05, max_rps)
+    jmult = random.uniform(0.7, 1.0 + max(30, jitter_pct) / 100.0)
+    target_interval = min(10.0, base_sleep * jmult)
+    now = time.monotonic()
+    rem = target_interval - max(0.0, now - _LAST_AUTH_MATRIX_REQ_TS)
+    if rem > 0:
+        time.sleep(rem)
+    _LAST_AUTH_MATRIX_REQ_TS = time.monotonic()
+
+
+def _auth_matrix_backoff_429(attempt: int, headers=None):
+    try:
+        bmin = max(250, int(os.environ.get("ARTEX_STEALTH_BACKOFF_MIN_MS") or 1000))
+    except Exception:
+        bmin = 1000
+    try:
+        bmax = max(bmin, int(os.environ.get("ARTEX_STEALTH_BACKOFF_MAX_MS") or 15000))
+    except Exception:
+        bmax = 15000
+    delay_ms = min(bmax, bmin * (2 ** max(0, attempt)))
+    if headers:
+        ra = headers.get("Retry-After") or headers.get("retry-after")
+        if ra:
+            try:
+                delay_ms = max(delay_ms, min(int(float(str(ra).strip()) * 1000), bmax))
+            except Exception:
+                pass
+    time.sleep(min(30.0, (delay_ms * random.uniform(0.85, 1.25)) / 1000.0))
+
+
 def send_http_request(url: str, method: str, headers: dict, body: str = None, 
                       proxy: str = None, timeout: int = 10) -> dict:
-    """Send HTTP request with optional proxy and return detailed response data."""
+    """Send HTTP request with optional proxy, stealth pacing, 429 retry, and detailed response data."""
     _check_ssrf_url(url, method=method)
     req_headers = {_strip_crlf(str(k)): _strip_crlf(str(v)) for k, v in (headers or {}).items()}
     data_bytes = body.encode("utf-8") if body else None
@@ -85,8 +139,6 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
     # Default User-Agent if none provided
     if "User-Agent" not in req_headers and "user-agent" not in req_headers:
         req_headers["User-Agent"] = "ARTEX-AuthMatrix/1.0 (Cyber Reasoning System)"
-
-    req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
 
     handlers = [_ScopedRedirectHandler()]
     if proxy:
@@ -99,37 +151,48 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
     opener = urllib.request.build_opener(*handlers)
 
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            resp_bytes = resp.read()
+        max_rate_retries = max(1, min(int(os.environ.get("ARTEX_INTRUDER_RATE_RETRIES") or 4), 8))
+    except Exception:
+        max_rate_retries = 4
+
+    for attempt in range(1 + max_rate_retries):
+        _auth_matrix_stealth_pause()
+        req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                resp_bytes = resp.read()
+                resp_text = resp_bytes.decode("utf-8", errors="replace")
+                return {
+                    "status_code": resp.status,
+                    "reason": resp.reason,
+                    "headers": dict(resp.headers),
+                    "body": resp_text,
+                    "content_length": len(resp_bytes),
+                    "error": None
+                }
+        except urllib.error.HTTPError as e:
+            resp_bytes = e.read()
             resp_text = resp_bytes.decode("utf-8", errors="replace")
+            if e.code == 429 and attempt < max_rate_retries:
+                _auth_matrix_backoff_429(attempt, getattr(e, "headers", None))
+                continue
             return {
-                "status_code": resp.status,
-                "reason": resp.reason,
-                "headers": dict(resp.headers),
+                "status_code": e.code,
+                "reason": e.reason,
+                "headers": dict(e.headers),
                 "body": resp_text,
                 "content_length": len(resp_bytes),
-                "error": None
+                "error": str(e)
             }
-    except urllib.error.HTTPError as e:
-        resp_bytes = e.read()
-        resp_text = resp_bytes.decode("utf-8", errors="replace")
-        return {
-            "status_code": e.code,
-            "reason": e.reason,
-            "headers": dict(e.headers),
-            "body": resp_text,
-            "content_length": len(resp_bytes),
-            "error": str(e)
-        }
-    except Exception as e:
-        return {
-            "status_code": 0,
-            "reason": "Connection Failed",
-            "headers": {},
-            "body": "",
-            "content_length": 0,
-            "error": str(e)
-        }
+        except Exception as e:
+            return {
+                "status_code": 0,
+                "reason": "Connection Failed",
+                "headers": {},
+                "body": "",
+                "content_length": 0,
+                "error": str(e)
+            }
 
 ROLE_PRIVILEGE_HIERARCHY = {
     "unauthenticated": 0,

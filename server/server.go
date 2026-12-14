@@ -4541,6 +4541,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		if pts, lErr := s.m.pg.ListTasks(); lErr == nil {
+			for _, pt := range pts {
+				if pt != nil && pt.ID > 0 {
+					agent.SyncTaskStealthRPS(pt.ID)
+				}
+			}
+		}
 	}
 	if req.PlaybookInject != nil {
 		if err := s.m.pg.SetSetting(settingPlaybookInject, strconv.FormatBool(*req.PlaybookInject)); err != nil {

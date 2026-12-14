@@ -1372,8 +1372,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 						tb := agent.GetTaskBlackboard(taskIDInt)
 						snap := tb.ComputeSnapshot(rt.PG)
 						intents, _ := t.Store.ListByKind(db.KindIntent, 300)
+						maxChainAttempts := agent.EffectiveCapabilityProfile(taskIDInt).ChainBridgeAttempts
 						hasChainIntent := func(primID, summaryMarker, primName string) bool {
-							return hasActiveOrSettledChainIntent(intents, tb, primID, summaryMarker, primName)
+							return hasActiveOrSettledChainIntent(intents, tb, primID, summaryMarker, primName, maxChainAttempts)
 						}
 						for _, ch := range snap.ReadyChains {
 							if tb.IsChainSettled(ch.GoalPrimitive.ID) || hasChainIntent(ch.GoalPrimitive.ID, "就绪利用链", ch.GoalPrimitive.Name) {
@@ -2267,7 +2268,11 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 	return reopened
 }
 
-func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard, primID, summaryMarker, primName string) bool {
+func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard, primID, summaryMarker, primName string, maxAttempts int) bool {
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	failCount := 0
 	for _, it := range intents {
 		if it == nil {
 			continue
@@ -2277,17 +2282,28 @@ func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard,
 			GoalPrimitiveID string `json:"goal_primitive_id"`
 		}
 		_ = json.Unmarshal(it.Payload, &ip)
-		isTerminalAttempt := it.State == "done" || it.State == "failed" || it.State == "exhausted" || it.State == "stopped"
-		if ip.GoalPrimitiveID != "" && isTerminalAttempt && tb != nil {
-			tb.MarkChainSettled(ip.GoalPrimitiveID)
-		}
-		if !isTerminalAttempt && it.State != "open" && it.State != "running" && it.State != "blocked" && it.State != "paused" {
+		matches := (primID != "" && ip.GoalPrimitiveID == primID) ||
+			(ip.GoalPrimitiveID == "" && summaryMarker != "" && strings.Contains(ip.Summary, summaryMarker) && strings.Contains(ip.Summary, primName))
+		if !matches {
 			continue
 		}
-		if ip.GoalPrimitiveID == primID ||
-			(summaryMarker != "" && strings.Contains(ip.Summary, summaryMarker) && strings.Contains(ip.Summary, primName)) {
+		switch it.State {
+		case "open", "running", "blocked", "paused":
 			return true
+		case "done":
+			if tb != nil && primID != "" {
+				tb.MarkChainSettled(primID)
+			}
+			return true
+		case "failed", "exhausted", "stopped":
+			failCount++
 		}
+	}
+	if failCount >= maxAttempts {
+		if tb != nil && primID != "" {
+			tb.MarkChainSettled(primID)
+		}
+		return true
 	}
 	return false
 }

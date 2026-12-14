@@ -1096,8 +1096,9 @@ def handle_burp_status(args):
     mcp_ok, mcp_url, mcp_tools, mcp_err = _discover_official_burp_mcp() if refresh_mcp else (False, "", [], "skipped")
     state = _load_state()
     v2026_readiness = _assess_v2026_mcp_readiness(mcp_ok, mcp_url, mcp_tools) if refresh_mcp else {"reachable": False, "skipped": True}
+    status = "ready" if (rest_ok or mcp_ok) else ("proxy_only" if proxy_ok else "offline")
     return {
-        "status": "ready" if (proxy_ok or rest_ok or mcp_ok) else "offline",
+        "status": status,
         "proxy": {"listening": proxy_ok, "url": proxy_url, "http_status": proxy_code, "error": proxy_err},
         "rest_api": {"reachable": rest_ok, "url": rest_url, "http_status": rest_code, "issue_definitions_count": kb_count, "error": rest_err},
         "official_burp_mcp": {"reachable": mcp_ok, "url": mcp_url, "tools": mcp_tools, "error": mcp_err},

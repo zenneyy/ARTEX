@@ -460,14 +460,8 @@ func (t *ToolSet) buildAPIFuzzAuthFunc() APIFuzzAuthFunc {
 				return false, nil, "program egress blocked: " + err.Error()
 			}
 		}
-		rel, err := acquireProgramSlot(ctx, t.taskID, t.programMaxConcurrent)
+		rel, err := t.acquireStealthProgramPacing(ctx)
 		if err != nil {
-			return false, nil, err.Error()
-		}
-		if err := waitProgramRPS(ctx, t.taskID); err != nil {
-			if rel != nil {
-				rel()
-			}
 			return false, nil, err.Error()
 		}
 		return true, rel, ""

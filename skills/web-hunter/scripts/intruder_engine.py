@@ -504,7 +504,7 @@ def run_intruder_attack(config: dict) -> dict:
     oob_domain = str(config.get("oob_domain", "") or "")
     transform = config.get("transforms") or config.get("transform", "none") or "none"
     use_http2 = bool(config.get("use_http2", False) or str(config.get("http_version", "")).startswith("2"))
-    env_max_req = max(250, min(int(os.environ.get("ARTEX_INTRUDER_MAX_REQUESTS") or 2000), 5000))
+    env_max_req = max(1, min(int(os.environ.get("ARTEX_INTRUDER_MAX_REQUESTS") or 2000), 5000))
     max_requests = max(1, min(int(config.get("max_requests") or env_max_req), env_max_req))
     workers = max(1, min(int(config.get("workers") or 4), 12))
     stealth_mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()

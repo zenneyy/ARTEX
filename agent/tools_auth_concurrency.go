@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -232,7 +233,7 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 				args = append(args, "--strict-dns")
 			}
 
-			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, max(len(endpointSpecs)*4, 8))
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":   fmt.Sprintf("auth matrix execution failed: %v", err),
@@ -404,7 +405,7 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			}
 			defer relSlot()
 			if strings.TrimSpace(in.VerifyURL) != "" {
-				relV, vErr := t.preflightProgramHTTP(ctx, "GET", strings.TrimSpace(in.VerifyURL))
+				relV, vErr := t.preflightProgramHTTP(WithProgramSlotHeld(ctx), "GET", strings.TrimSpace(in.VerifyURL))
 				if vErr != nil {
 					return jsonResult(map[string]any{"error": fmt.Sprintf("verify_url blocked: %v", vErr)})
 				}
@@ -413,16 +414,24 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			if in.Concurrency <= 0 {
 				in.Concurrency = 10
 			}
+			explicitRaceAllowed := t.programProfile != nil && t.programProfile.AllowRace
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			if capProf.StealthSuppressBrute {
-				if capProf.StealthMaxConcurrent <= 1 {
+				if capProf.StealthMaxConcurrent <= 1 && !explicitRaceAllowed {
 					return jsonResult(map[string]any{
 						"status": "stealth_suppressed",
-						"error":  "Stealth Mode (strict) 抑制高频并发竞态脉冲（仅允许低噪序列验证；如需并发压测请切至 balanced 或 off）。",
+						"error":  "Stealth Mode (strict) 抑制高频并发竞态脉冲（仅允许低噪序列验证；如需并发压测请开启 Program Profile allow_race 或切至 balanced/off）。",
 					})
 				}
-				if in.Concurrency > capProf.StealthMaxConcurrent {
-					in.Concurrency = capProf.StealthMaxConcurrent
+				effRaceConc := capProf.StealthMaxConcurrent
+				if explicitRaceAllowed && effRaceConc < 2 {
+					effRaceConc = 2
+					if t.programProfile.MaxConcurrent >= 2 && t.programProfile.MaxConcurrent <= 3 {
+						effRaceConc = t.programProfile.MaxConcurrent
+					}
+				}
+				if in.Concurrency > effRaceConc {
+					in.Concurrency = effRaceConc
 				}
 			}
 			if in.ExpectedSuccess <= 0 {
@@ -465,7 +474,7 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				args = append(args, "--strict-dns")
 			}
 
-			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, max(in.Concurrency, 4))
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":   fmt.Sprintf("race engine execution failed: %v", err),

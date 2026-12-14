@@ -191,3 +191,20 @@ func withBypassHeaders(spec TargetSpec, extra map[string]string) TargetSpec {
 	spec.Headers = hdrs
 	return spec
 }
+
+// deriveSpec clones base (deep-copying Headers) and applies optional per-probe mutations,
+// preserving RateRetryLimit, BackoffMaxMs, StealthMode, AdaptiveWAFWaves, and WAFVendor.
+func deriveSpec(base TargetSpec, mutate func(*TargetSpec)) TargetSpec {
+	out := base
+	if len(base.Headers) > 0 {
+		hdrs := make(map[string]string, len(base.Headers))
+		for k, v := range base.Headers {
+			hdrs[k] = v
+		}
+		out.Headers = hdrs
+	}
+	if mutate != nil {
+		mutate(&out)
+	}
+	return out
+}

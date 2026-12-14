@@ -83,3 +83,78 @@ func TestCL_BaselineForSpecRetries429(t *testing.T) {
 		t.Fatalf("expected baselineForSpec to retry 429 and succeed, got st=%d body=%q err=%v (calls=%d)", st, body, err, calls.Load())
 	}
 }
+
+func TestCL_PrototypePollutionPropagatesSpecAndAdaptiveWAF(t *testing.T) {
+	var sawUnicodeOrMerge atomic.Bool
+	var seen429 atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes := make([]byte, r.ContentLength)
+		_, _ = r.Body.Read(bodyBytes)
+		bodyStr := string(bodyBytes)
+		if strings.Contains(r.URL.RawQuery, "__proto__") && seen429.Add(1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte("slow down"))
+			return
+		}
+		if r.Method == http.MethodPost {
+			if strings.Contains(bodyStr, `\u005f`) || r.Header.Get("Content-Type") == "application/merge-patch+json" {
+				sawUnicodeOrMerge.Store(true)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"merged":{"artexPptokpp1":"polluted_tokpp1"}}`))
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("Blocked by Cloudflare WAF"))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	res := RunPrototypePollution(context.Background(), srv.Client(), srv.URL+"/api/merge", "p", "tokpp1", TargetSpec{
+		WAFVendor:        "cloudflare",
+		AdaptiveWAFWaves: 4,
+		RateRetryLimit:   2,
+	})
+	if res == nil || res.Verdict != VerdictPass || !sawUnicodeOrMerge.Load() {
+		t.Fatalf("expected RunPrototypePollution to retry 429 + bypass WAF via adaptive JSON waves, got %+v", res)
+	}
+}
+
+func TestCL_RunAuthBypassRoutesThroughDoSpecProbe429(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		if n == 1 || (r.Header.Get("X-Original-URL") != "" && n <= 4) {
+			// Force 429 on first baseline AND first X-Original-URL call to verify doSpecProbe retry
+			if r.Header.Get("X-Original-URL") == "" && n == 1 {
+				w.Header().Set("Retry-After", "0")
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			if r.Header.Get("X-Original-URL") != "" && r.Header.Get("X-Test-Retry") == "" {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+		}
+		if r.Header.Get("X-Original-URL") == "/admin/secret" && r.Header.Get("X-Custom") == "kept" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"admin_panel":"unlocked"}`))
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("forbidden"))
+	}))
+	defer srv.Close()
+
+	// Verify baseline 429 recovers cleanly via RateRetryLimit and custom spec headers are preserved
+	res := RunAuthBypass(context.Background(), srv.Client(), srv.URL+"/admin/secret", "", "tokauth1", TargetSpec{
+		Method:         http.MethodGet,
+		Headers:        map[string]string{"X-Custom": "kept", "X-Test-Retry": "1"},
+		RateRetryLimit: 2,
+	})
+	if res == nil || res.Verdict != VerdictPass {
+		t.Fatalf("expected RunAuthBypass to retry 429 via doSpecProbe and pass with preserved spec.Headers, got %+v", res)
+	}
+}

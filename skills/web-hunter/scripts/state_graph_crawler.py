@@ -17,9 +17,12 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
+import signal
 import sys
 import time
+import urllib.error
 from collections import deque
 from urllib.parse import urljoin, urlparse, urldefrag
 
@@ -56,6 +59,19 @@ DATE_TIME_PATTERN = re.compile(r'\b\d{4}-\d{2}-\d{2}(?:T|\s+)\d{2}:\d{2}:\d{2}(?
 
 MAX_STATES_PER_ORIGIN = 50
 MAX_TRANSITION_DEPTH = 5
+
+
+def _resolve_default_max_states() -> int:
+    """Resolve default state cap from ARTEX_CRAWLER_MAX_PAGES (fallback 50, max 2000)."""
+    raw = os.environ.get("ARTEX_CRAWLER_MAX_PAGES")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            n = int(str(raw).strip())
+            if n > 0:
+                return max(1, min(n, 2000))
+        except Exception:
+            pass
+    return MAX_STATES_PER_ORIGIN
 
 
 def _should_disable_chromium_sandbox() -> bool:
@@ -161,16 +177,19 @@ class StructuralDOMNormalizer:
 
 class StateGraphCrawler:
     def __init__(self, start_url: str, cookies: list = None, storage_origins: list = None, headers: dict = None,
-                 max_states: int = MAX_STATES_PER_ORIGIN, max_depth: int = MAX_TRANSITION_DEPTH,
+                 max_states: int | None = None, max_depth: int = MAX_TRANSITION_DEPTH,
                  headless: bool = True, login_url: str = "", username: str = "", password: str = "", totp_secret: str = "",
-                 proxy: str = ""):
+                 proxy: str = "", output_path: str = ""):
         self.start_url = start_url
         parsed = urlparse(start_url)
         self.base_origin = f"{parsed.scheme}://{parsed.netloc}"
         self.cookies = cookies or []
         self.storage_origins = storage_origins or []
         self.headers = headers or {}
-        self.max_states = max_states
+        if max_states is None or int(max_states) <= 0:
+            self.max_states = _resolve_default_max_states()
+        else:
+            self.max_states = max(1, min(int(max_states), 2000))
         self.max_depth = max_depth
         self.headless = headless
         self.login_url = (login_url or "").strip()
@@ -178,6 +197,28 @@ class StateGraphCrawler:
         self.password = password or ""
         self.totp_secret = (totp_secret or "").strip()
         self.proxy = (proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
+        self.output_path = (output_path or "").strip()
+        self._stop_requested = False
+
+        # Stealth pacing configuration (monotonic parity with ARTEX CapabilityProfile)
+        self.stealth_mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
+        try:
+            self.stealth_max_rps = float(os.environ.get("ARTEX_STEALTH_MAX_RPS") or 0.0)
+        except Exception:
+            self.stealth_max_rps = 0.0
+        try:
+            self.stealth_jitter_pct = max(0, int(os.environ.get("ARTEX_STEALTH_JITTER_PCT") or 0))
+        except Exception:
+            self.stealth_jitter_pct = 0
+        try:
+            self.stealth_backoff_min_ms = max(250, int(os.environ.get("ARTEX_STEALTH_BACKOFF_MIN_MS") or 1000))
+        except Exception:
+            self.stealth_backoff_min_ms = 1000
+        try:
+            self.stealth_backoff_max_ms = max(self.stealth_backoff_min_ms, int(os.environ.get("ARTEX_STEALTH_BACKOFF_MAX_MS") or 15000))
+        except Exception:
+            self.stealth_backoff_max_ms = 15000
+        self._last_req_ts = 0.0
 
         # Graph Data Structures G = (V, E)
         self.nodes = {}  # state_id -> dict(state_info)
@@ -185,6 +226,53 @@ class StateGraphCrawler:
         self.discovered_apis = []  # captured XHR/Fetch calls mapped to state
         self.discovered_forms = []
         self.visited_states = set()
+
+    def _stealth_pause(self, first_request: bool = False):
+        """Enforce stealth RPS + jitter delay without shrinking crawler state budgets."""
+        if self.stealth_mode == "off" or self.stealth_max_rps <= 0:
+            return
+        if first_request and self._last_req_ts <= 0.0:
+            self._last_req_ts = time.monotonic()
+            return
+        base_sleep = 1.0 / max(0.05, self.stealth_max_rps)
+        jmult = random.uniform(0.7, 1.0 + max(30, self.stealth_jitter_pct) / 100.0)
+        target_interval = min(10.0, base_sleep * jmult)
+        now = time.monotonic()
+        elapsed = max(0.0, now - self._last_req_ts) if self._last_req_ts > 0 else 0.0
+        rem = target_interval - elapsed
+        if rem > 0:
+            time.sleep(rem)
+        self._last_req_ts = time.monotonic()
+
+    def _stealth_backoff_429(self, attempt: int, headers=None):
+        delay_ms = min(self.stealth_backoff_max_ms, self.stealth_backoff_min_ms * (2 ** max(0, attempt)))
+        if headers:
+            ra = headers.get("Retry-After") or headers.get("retry-after")
+            if ra:
+                try:
+                    delay_ms = max(delay_ms, min(int(float(str(ra).strip()) * 1000), self.stealth_backoff_max_ms))
+                except Exception:
+                    pass
+        jitter = random.uniform(0.85, 1.25)
+        time.sleep(min(30.0, (delay_ms * jitter) / 1000.0))
+
+    def _flush_checkpoint(self, force: bool = False):
+        """Atomically persist discovered state_graph checkpoint to output_path."""
+        if not self.output_path:
+            return
+        if not force and len(self.nodes) % 10 != 0:
+            return
+        try:
+            out_abs = os.path.abspath(self.output_path)
+            out_dir = os.path.dirname(out_abs)
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            tmp_path = out_abs + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(self._format_graph_result(), f, indent=2)
+            os.replace(tmp_path, out_abs)
+        except Exception:
+            pass
 
     def is_destructive_action(self, label: str, selector: str = "", action_url: str = "") -> bool:
         """Check if action matches destructive patterns (Trap 1)."""
@@ -309,12 +397,13 @@ class StateGraphCrawler:
             queue = deque([(self.start_url, 0)])
             visited_urls = {self.start_url}
 
-            while queue and len(self.nodes) < self.max_states:
+            while queue and len(self.nodes) < self.max_states and not self._stop_requested:
                 curr_target, depth = queue.popleft()
                 if depth > self.max_depth:
                     continue
 
                 try:
+                    self._stealth_pause(first_request=(len(self.nodes) == 0))
                     if page.url != curr_target:
                         try:
                             page.goto(curr_target, wait_until="networkidle", timeout=15000)
@@ -340,6 +429,7 @@ class StateGraphCrawler:
                             "title": page.title(),
                             "discovered_at": time.time()
                         }
+                        self._flush_checkpoint()
 
                     self.visited_states.add(state_id)
 
@@ -460,6 +550,7 @@ class StateGraphCrawler:
                             if tag in ["button", "input"] or role_attr in ("button", "tab", "menuitem", "link"):
                                 before_dom = StructuralDOMNormalizer.normalize(page.content())
                                 try:
+                                    self._stealth_pause(first_request=False)
                                     el.click(timeout=1000)
                                     page.wait_for_timeout(300)
                                     after_html = page.content()
@@ -557,21 +648,33 @@ class StateGraphCrawler:
         visited = {self.start_url}
         last_err = None
 
-        while queue and len(self.nodes) < self.max_states:
+        while queue and len(self.nodes) < self.max_states and not self._stop_requested:
             curr_url, depth = queue.popleft()
             if depth > self.max_depth:
                 continue
-            try:
-                _ssrf_ok(curr_url)
-                hdrs = {"User-Agent": "ARTEX-StateGraph-HTTP/2.0"}
-                hdrs.update(self.headers)
-                if self.cookies:
-                    hdrs.setdefault("Cookie", "; ".join(f"{c.get('name')}={c.get('value')}" for c in self.cookies if c.get("name")))
-                req = urllib.request.Request(curr_url, headers=hdrs, method="GET")
-                with _guarded_urlopen(req, timeout=8, method="GET", allow_internal=_guard_allow_internal()) as resp:
-                    html = resp.read(524288).decode("utf-8", errors="replace")
-            except Exception as exc:
-                last_err = str(exc)
+            html = None
+            for attempt in range(4):
+                try:
+                    _ssrf_ok(curr_url)
+                    self._stealth_pause(first_request=(len(self.nodes) == 0 and attempt == 0))
+                    hdrs = {"User-Agent": "ARTEX-StateGraph-HTTP/2.0"}
+                    hdrs.update(self.headers)
+                    if self.cookies:
+                        hdrs.setdefault("Cookie", "; ".join(f"{c.get('name')}={c.get('value')}" for c in self.cookies if c.get("name")))
+                    req = urllib.request.Request(curr_url, headers=hdrs, method="GET")
+                    with _guarded_urlopen(req, timeout=8, method="GET", allow_internal=_guard_allow_internal()) as resp:
+                        html = resp.read(524288).decode("utf-8", errors="replace")
+                    break
+                except urllib.error.HTTPError as he:
+                    if he.code == 429 and attempt < 3:
+                        self._stealth_backoff_429(attempt, getattr(he, "headers", None))
+                        continue
+                    last_err = str(he)
+                    break
+                except Exception as exc:
+                    last_err = str(exc)
+                    break
+            if html is None:
                 continue
 
             parser = _HTMLStateParser()
@@ -591,6 +694,7 @@ class StateGraphCrawler:
                 "title": parser.title.strip() or rpath,
                 "discovered_at": time.time(),
             }
+            self._flush_checkpoint()
             for frm in parser.forms:
                 frm["state_id"] = sid
                 frm["url"] = urljoin(curr_url, frm["action"]) if frm["action"] else curr_url
@@ -665,7 +769,7 @@ def main():
     parser = argparse.ArgumentParser(description="ARTEX State-Space Graph Crawler for Modern SPAs")
     parser.add_argument("--url", required=True, help="Target URL to begin state graph exploration")
     parser.add_argument("--cookies", help="JSON string or file path containing auth cookies")
-    parser.add_argument("--max-states", type=int, default=MAX_STATES_PER_ORIGIN, help="Max unique states to explore")
+    parser.add_argument("--max-states", type=int, default=None, help="Max unique states to explore (default: ARTEX_CRAWLER_MAX_PAGES or 50)")
     parser.add_argument("--max-depth", type=int, default=MAX_TRANSITION_DEPTH, help="Max transition depth")
     parser.add_argument("--output", default="state_graph.json", help="Path to write state graph JSON output")
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True, help="Run browser in headless mode (use --no-headless to disable)")
@@ -707,9 +811,22 @@ def main():
         password=args.password,
         totp_secret=args.totp_secret,
         proxy=args.proxy,
+        output_path=args.output,
     )
 
+    def _on_signal(_signum, _frame):
+        crawler._stop_requested = True
+        crawler._flush_checkpoint(force=True)
+
+    for _sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None)):
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _on_signal)
+            except Exception:
+                pass
+
     result = crawler.run()
+    crawler._flush_checkpoint(force=True)
     out_dir = os.path.dirname(os.path.abspath(args.output))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)

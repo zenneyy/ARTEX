@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -172,4 +173,102 @@ func StealthPromptBlock(p db.CapabilityProfile) string {
 			"\n- 身份一致性：保持单宿主连贯 OPSEC TLS/JA3/UA 画像，仅在命中真实 WAF/指纹拦截时经代理池轮换。",
 		p.StealthMode, p.StealthMaxConcurrent, p.StealthMaxRPS, p.StealthBackoffMinMs, p.StealthBackoffMaxMs,
 	)
+}
+
+// ResolveStealthExecTimeout scales subprocess timeouts according to CapabilityLevel,
+// StealthMode pacing overhead, and optional expected request/page budget, bounded by parent ctx deadline.
+func ResolveStealthExecTimeout(ctx context.Context, base time.Duration, p db.CapabilityProfile, expectedRequests int) time.Duration {
+	if base <= 0 {
+		base = 120 * time.Second
+	}
+	scaled := base
+	switch p.StealthMode {
+	case db.StealthBalanced:
+		scaled = base * 4
+	case db.StealthStrict:
+		scaled = base * 12
+	default:
+		if p.Level >= 13 {
+			scaled = (base * 3) / 2
+		}
+	}
+	if expectedRequests > 0 {
+		rps := p.StealthMaxRPS
+		if rps <= 0 {
+			if p.StealthMode == db.StealthOff {
+				rps = 5.0
+			} else {
+				rps = 0.5
+			}
+		}
+		jitterFactor := 1.0 + float64(max(p.StealthJitterPct, 0))/100.0
+		if p.StealthMode == db.StealthOff {
+			jitterFactor = 1.0
+		}
+		budgetSec := float64(expectedRequests)/math.Max(rps, 0.25)*jitterFactor*1.5 + 30.0
+		budgetDur := time.Duration(budgetSec * float64(time.Second))
+		if budgetDur > scaled {
+			scaled = budgetDur
+		}
+	}
+	const maxStealthExecTimeout = 4 * time.Hour
+	if scaled > maxStealthExecTimeout {
+		scaled = maxStealthExecTimeout
+	}
+	if ctx != nil {
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem > 0 && rem < scaled {
+				scaled = rem
+			}
+		}
+	}
+	if scaled < time.Second {
+		scaled = time.Second
+	}
+	return scaled
+}
+
+// ResolvePythonExecTimeout derives CapabilityProfile overrides from child extraEnv (or process env)
+// and computes a stealth- and budget-aware ExecRequest.Timeout.
+func ResolvePythonExecTimeout(ctx context.Context, extraEnv []string, base time.Duration, expectedRequests int) time.Duration {
+	envVal := func(key string) string {
+		prefix := key + "="
+		for i := len(extraEnv) - 1; i >= 0; i-- {
+			if strings.HasPrefix(extraEnv[i], prefix) {
+				return strings.TrimSpace(strings.TrimPrefix(extraEnv[i], prefix))
+			}
+		}
+		return strings.TrimSpace(os.Getenv(key))
+	}
+	lvl := db.DefaultCapabilityLevel
+	if raw := envVal("ARTEX_CAPABILITY_LEVEL"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			lvl = db.NormalizeGlobalCapabilityLevel(n)
+		}
+	}
+	st := db.NormalizeStealthMode(envVal("ARTEX_STEALTH_MODE"))
+	p := db.ResolveCapabilityProfile(lvl, st)
+	if raw := envVal("ARTEX_STEALTH_MAX_RPS"); raw != "" {
+		if f, err := strconv.ParseFloat(raw, 64); err == nil && f > 0 {
+			p.StealthMaxRPS = f
+		}
+	}
+	if raw := envVal("ARTEX_STEALTH_JITTER_PCT"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			p.StealthJitterPct = n
+		}
+	}
+	return ResolveStealthExecTimeout(ctx, base, p, expectedRequests)
+}
+
+func (t *ToolSet) scaledExecTimeout(ctx context.Context, base time.Duration, expectedRequests ...int) time.Duration {
+	var tid int64
+	if t != nil {
+		tid = t.currentTaskID()
+	}
+	reqs := 0
+	if len(expectedRequests) > 0 && expectedRequests[0] > 0 {
+		reqs = expectedRequests[0]
+	}
+	return ResolveStealthExecTimeout(ctx, base, EffectiveCapabilityProfile(tid), reqs)
 }

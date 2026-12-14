@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent/validators"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
@@ -130,7 +132,8 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			}
 
 			host := extractHostFromRawURL(scopeURL)
-			if capProf := EffectiveCapabilityProfile(t.taskID); capProf.StealthSuppressBrute {
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			if capProf.StealthSuppressBrute {
 				switch toolName {
 				case "ffuf", "feroxbuster", "gobuster", "dirb", "dirsearch":
 					return toolError("【Stealth Mode 降噪拦截】已抑制高频目录爆破工具 " + toolName + "；请改用被动流量、JS 静态路由审计、OpenAPI 契约解析或 web_crawl_spa 发现端点。"), nil
@@ -138,13 +141,13 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			}
 			tb := GetTaskBlackboard(t.taskID)
 			hostIntel := tb.QueryHostIntelligence(host, scopeURL)
-			plan := RecommendAdaptiveCLIParams(host, scopeURL, tb)
+			plan := applyStealthToCLIPlan(RecommendAdaptiveCLIParams(host, scopeURL, tb), capProf)
 			if bp := tb.ActiveBypassPolicyForHost(host); bp != nil {
 				plan.WAFEvasive = true
 			}
 			initialEvasive := plan.WAFEvasive
 			prof := opsec.ActiveProfileForTarget(t.taskID, host)
-			baseArgs := buildCLIArgsWithPlan(toolName, target, prof.UserAgent, plan, safeExtra)
+			baseArgs := buildCLIArgsWithPlanAndStealth(toolName, target, prof.UserAgent, plan, capProf, safeExtra)
 			cliEnv := t.buildCLIProxyEnvForProfile(prof)
 
 			res, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
@@ -152,7 +155,7 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				Args:       baseArgs,
 				Env:        cliEnv,
 				WorkingDir: t.runDir,
-				Timeout:    60 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 			})
 			outText := ""
 			if res != nil {
@@ -189,15 +192,15 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				_ = triggerEgressRotate(t.taskID, host, "cli_"+toolName+"_blocked")
 				rotProf := opsec.RotateTargetProfile(t.taskID, host)
 				retryEnv := t.buildCLIProxyEnvForProfile(rotProf)
-				evPlan := RecommendAdaptiveCLIParams(host, scopeURL, tb)
+				evPlan := applyStealthToCLIPlan(RecommendAdaptiveCLIParams(host, scopeURL, tb), capProf)
 				evPlan.WAFEvasive = true
-				retryArgs := buildCLIArgsWithPlan(toolName, target, rotProf.UserAgent, evPlan, safeExtra)
+				retryArgs := buildCLIArgsWithPlanAndStealth(toolName, target, rotProf.UserAgent, evPlan, capProf, safeExtra)
 				if retryRes, rerr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 					Program:    binPath,
 					Args:       retryArgs,
 					Env:        retryEnv,
 					WorkingDir: t.runDir,
-					Timeout:    60 * time.Second,
+					Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 				}); rerr == nil && retryRes != nil && len(retryRes.Output) > 0 {
 					outText = retryRes.Output
 					res = retryRes
@@ -236,7 +239,28 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 	)
 }
 
+func applyStealthToCLIPlan(plan CLIAdaptationPlan, capProf db.CapabilityProfile) CLIAdaptationPlan {
+	if capProf.StealthMode != "" && capProf.StealthMode != "off" {
+		if capProf.StealthMaxRPS > 0 {
+			rl := max(1, int(math.Ceil(capProf.StealthMaxRPS)))
+			if plan.RateLimit <= 0 || rl < plan.RateLimit {
+				plan.RateLimit = rl
+			}
+		}
+		if capProf.StealthMaxConcurrent > 0 {
+			if plan.Threads <= 0 || capProf.StealthMaxConcurrent < plan.Threads {
+				plan.Threads = capProf.StealthMaxConcurrent
+			}
+		}
+	}
+	return plan
+}
+
 func buildCLIArgsWithPlan(toolName, target, ua string, plan CLIAdaptationPlan, extra []string) []string {
+	return buildCLIArgsWithPlanAndStealth(toolName, target, ua, plan, db.CapabilityProfile{}, extra)
+}
+
+func buildCLIArgsWithPlanAndStealth(toolName, target, ua string, plan CLIAdaptationPlan, capProf db.CapabilityProfile, extra []string) []string {
 	var args []string
 	rl := plan.RateLimit
 	if rl <= 0 {
@@ -246,11 +270,28 @@ func buildCLIArgsWithPlan(toolName, target, ua string, plan CLIAdaptationPlan, e
 	if tSec <= 0 {
 		tSec = 10
 	}
+	threads := plan.Threads
+	if threads <= 0 {
+		threads = 5
+	}
+	stealthActive := capProf.StealthMode != "" && capProf.StealthMode != "off"
+	subSecondDelayMs := 250
+	delaySec := 1
+	if stealthActive && capProf.StealthMaxRPS > 0 {
+		ms := int(math.Ceil(1000.0 / capProf.StealthMaxRPS))
+		if ms > subSecondDelayMs {
+			subSecondDelayMs = ms
+		}
+		sec := int(math.Ceil(1.0 / capProf.StealthMaxRPS))
+		if sec > delaySec {
+			delaySec = sec
+		}
+	}
 	switch toolName {
 	case "nuclei":
 		args = []string{"-u", target, "-jsonl", "-silent", "-H", "User-Agent: " + ua}
-		if plan.WAFEvasive {
-			args = append(args, "-rate-limit", strconv.Itoa(rl), "-timeout", strconv.Itoa(tSec))
+		if plan.WAFEvasive || stealthActive {
+			args = append(args, "-rate-limit", strconv.Itoa(rl), "-c", strconv.Itoa(threads), "-timeout", strconv.Itoa(tSec))
 		}
 	case "ffuf":
 		u := target
@@ -258,27 +299,39 @@ func buildCLIArgsWithPlan(toolName, target, ua string, plan CLIAdaptationPlan, e
 			u = strings.TrimRight(u, "/") + "/FUZZ"
 		}
 		args = []string{"-u", u, "-of", "json", "-s", "-H", "User-Agent: " + ua}
-		if plan.WAFEvasive {
-			args = append(args, "-rate", strconv.Itoa(rl), "-p", "0.2")
+		if plan.WAFEvasive || stealthActive {
+			args = append(args, "-rate", strconv.Itoa(rl), "-t", strconv.Itoa(threads), "-p", "0.2")
 		}
 	case "sqlmap":
 		args = []string{"-u", target, "--batch", "--user-agent=" + ua}
+		if stealthActive {
+			args = append(args, "--threads="+strconv.Itoa(threads), "--delay="+strconv.Itoa(delaySec))
+		}
 		if plan.WAFEvasive {
 			tamper := plan.ExtraTamper
 			if tamper == "" {
 				tamper = "space2comment,between"
 			}
-			args = append(args, "--random-agent", "--tamper="+tamper, "--delay=1")
+			args = append(args, "--random-agent", "--tamper="+tamper)
+			if !stealthActive {
+				args = append(args, "--delay=1")
+			}
 		}
 	case "dalfox":
 		args = []string{"url", target, "--format", "json", "--user-agent", ua}
+		if stealthActive {
+			args = append(args, "--delay", strconv.Itoa(subSecondDelayMs), "--worker", strconv.Itoa(threads))
+		}
 		if plan.WAFEvasive {
-			args = append(args, "--delay", "250", "--waf-evasion")
+			if !stealthActive {
+				args = append(args, "--delay", "250")
+			}
+			args = append(args, "--waf-evasion")
 		}
 	case "httpx":
 		args = []string{"-u", target, "-json", "-silent", "-H", "User-Agent: " + ua}
-		if plan.WAFEvasive {
-			args = append(args, "-rl", strconv.Itoa(rl))
+		if plan.WAFEvasive || stealthActive {
+			args = append(args, "-rl", strconv.Itoa(rl), "-threads", strconv.Itoa(threads))
 		}
 	case "subfinder":
 		dom := extractHostFromRawURL(target)

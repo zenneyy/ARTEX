@@ -6,7 +6,9 @@
 import argparse
 import json
 import os
+import random
 import re
+import signal
 import sys
 import time
 from urllib.parse import urljoin, urlparse, urldefrag
@@ -185,6 +187,9 @@ class SPACrawler:
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/124.0.0.0 Safari/537.36 ARTEX-Hunter/1.0"
         )
+        self.out_json_path = ""
+        self._stop_requested = False
+        self._last_req_ts = 0.0
 
         self.visited_urls = set()
         self.discovered_routes = []
@@ -387,6 +392,66 @@ class SPACrawler:
             pass
         return list(discovered)
 
+    def _stealth_pause(self, page_index: int):
+        """Apply unified stealth RPS + jitter pacing across both Playwright and urllib fallback."""
+        if self.stealth_mode == "off" or self.stealth_max_rps <= 0:
+            return
+        if page_index <= 1 and self._last_req_ts <= 0.0:
+            self._last_req_ts = time.monotonic()
+            return
+        base_sleep = 1.0 / max(0.05, self.stealth_max_rps)
+        jmult = random.uniform(0.7, 1.0 + max(30, self.stealth_jitter_pct) / 100.0)
+        target_interval = min(10.0, base_sleep * jmult)
+        now = time.monotonic()
+        elapsed = max(0.0, now - self._last_req_ts) if self._last_req_ts > 0 else 0.0
+        rem = target_interval - elapsed
+        if rem > 0:
+            time.sleep(rem)
+        self._last_req_ts = time.monotonic()
+
+    def _build_manifest(self, page_count: int, engine: str = "playwright") -> dict:
+        meta = {
+            "max_depth": self.max_depth,
+            "max_pages": self.max_pages,
+            "pages_visited": page_count,
+            "proxy_configured": bool(self.proxy),
+            "proxy_server": self.proxy or "",
+        }
+        if engine != "playwright":
+            meta["engine"] = engine
+        return {
+            "target": self.entry_url,
+            "crawl_metadata": meta,
+            "summary": {
+                "total_routes_discovered": len(self.discovered_routes),
+                "total_api_endpoints": len(self.discovered_endpoints),
+                "total_forms_extracted": len(self.forms),
+                "total_cookies": len(self.auth_artifacts["cookies"]),
+                "total_jwt_tokens": len(self.auth_artifacts["jwt_tokens"]),
+                "total_network_requests": len(self.network_log),
+            },
+            "discovered_routes": self.discovered_routes,
+            "discovered_endpoints": list(self.discovered_endpoints.values()),
+            "forms": self.forms,
+            "auth_artifacts": self.auth_artifacts,
+            "network_requests": self.network_log[:200],
+        }
+
+    def _flush_checkpoint(self, page_count: int, engine: str = "playwright", force: bool = False):
+        if not self.out_json_path:
+            return
+        if not force and (page_count <= 0 or page_count % 15 != 0):
+            return
+        try:
+            out_abs = os.path.abspath(self.out_json_path)
+            os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+            tmp_path = out_abs + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(self._build_manifest(page_count, engine=engine), f, indent=2)
+            os.replace(tmp_path, out_abs)
+        except Exception:
+            pass
+
     def _run_urllib_fallback(self) -> dict:
         """Fallback lightweight HTTP crawler when Playwright browser is not installed."""
         import urllib.request
@@ -424,9 +489,10 @@ class SPACrawler:
         self.visited_urls.add(self.entry_url)
         page_count = 0
 
-        while frontier and page_count < self.max_pages:
+        while frontier and page_count < self.max_pages and not self._stop_requested:
             current_url, depth = frontier.popleft()
             page_count += 1
+            self._stealth_pause(page_count)
             self.discovered_routes.append({
                 "url": current_url,
                 "title": "Fallback Crawl",
@@ -469,32 +535,10 @@ class SPACrawler:
                                 frontier.append((resolved, depth + 1))
             except Exception as e:
                 sys.stderr.write(f"[-] Fallback error fetching {current_url}: {e}\n")
+            self._flush_checkpoint(page_count, engine="fallback_urllib")
 
-        manifest = {
-            "target": self.entry_url,
-            "crawl_metadata": {
-                "max_depth": self.max_depth,
-                "max_pages": self.max_pages,
-                "pages_visited": page_count,
-                "proxy_configured": bool(self.proxy),
-                "proxy_server": self.proxy or "",
-                "engine": "fallback_urllib"
-            },
-            "summary": {
-                "total_routes_discovered": len(self.discovered_routes),
-                "total_api_endpoints": len(self.discovered_endpoints),
-                "total_forms_extracted": len(self.forms),
-                "total_cookies": len(self.auth_artifacts["cookies"]),
-                "total_jwt_tokens": len(self.auth_artifacts["jwt_tokens"]),
-                "total_network_requests": len(self.network_log)
-            },
-            "discovered_routes": self.discovered_routes,
-            "discovered_endpoints": list(self.discovered_endpoints.values()),
-            "forms": self.forms,
-            "auth_artifacts": self.auth_artifacts,
-            "network_requests": self.network_log
-        }
-        return manifest
+        self._flush_checkpoint(page_count, engine="fallback_urllib", force=True)
+        return self._build_manifest(page_count, engine="fallback_urllib")
 
     def run(self) -> dict:
         """Execute autonomous BFS crawl."""
@@ -577,14 +621,10 @@ class SPACrawler:
             page.on("response", _on_response_auth_check)
 
             page_count = 0
-            while frontier and page_count < self.max_pages:
+            while frontier and page_count < self.max_pages and not self._stop_requested:
                 current_url, depth = frontier.popleft()
                 page_count += 1
-                if self.stealth_mode != "off" and self.stealth_max_rps > 0 and page_count > 1:
-                    import random
-                    base_sleep = 1.0 / self.stealth_max_rps
-                    jmult = random.uniform(0.7, 1.0 + max(30, self.stealth_jitter_pct) / 100.0)
-                    time.sleep(min(5.0, base_sleep * jmult))
+                self._stealth_pause(page_count)
                 sys.stderr.write(f"[*] [{page_count}/{self.max_pages}] [depth={depth}] Visiting: {current_url}\n")
 
                 try:
@@ -660,6 +700,7 @@ class SPACrawler:
 
                 except Exception as e:
                     sys.stderr.write(f"[-] Error navigating to {current_url}: {e}\n")
+                self._flush_checkpoint(page_count, engine="playwright")
 
             # Extract cookies from context
             try:
@@ -731,6 +772,18 @@ def main():
         password=args.password,
         totp_secret=args.totp_secret,
     )
+    crawler.out_json_path = args.out_json
+
+    def _on_signal(_signum, _frame):
+        crawler._stop_requested = True
+        crawler._flush_checkpoint(len(crawler.discovered_routes), force=True)
+
+    for _sig in (getattr(signal, "SIGTERM", None), getattr(signal, "SIGINT", None)):
+        if _sig is not None:
+            try:
+                signal.signal(_sig, _on_signal)
+            except Exception:
+                pass
 
     manifest = crawler.run()
 

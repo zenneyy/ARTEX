@@ -224,7 +224,7 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				},
 				"max_pages": map[string]any{
 					"type":        "integer",
-					"description": "Maximum number of pages/routes to visit (defaults to 25).",
+					"description": "Maximum number of pages/routes to visit (defaults to task CapabilityProfile crawler_max_pages, 1000 at Level 20).",
 				},
 				"proxy": map[string]any{
 					"type":        "string",
@@ -288,7 +288,10 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				in.Depth = 3
 			}
 			if in.MaxPages <= 0 {
-				in.MaxPages = 25
+				in.MaxPages = EffectiveCapabilityProfile(t.taskID).CrawlerMaxPages
+				if in.MaxPages <= 0 {
+					in.MaxPages = 100
+				}
 			}
 			if in.Proxy == "" {
 				in.Proxy = defaultBurpProxyURL()
@@ -334,7 +337,7 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				args = append(args, "--storage-state", resolveAuthStorageState(storageState))
 			}
 
-			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, in.MaxPages)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":   fmt.Sprintf("spa crawler failed: %v", err),
@@ -1390,7 +1393,7 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				},
 				"max_states": map[string]any{
 					"type":        "integer",
-					"description": "Maximum number of unique DOM states to discover (defaults to 25, ceiling 50).",
+					"description": "Maximum number of unique DOM states to discover (defaults to task CapabilityProfile crawler_max_pages, up to 2000).",
 				},
 				"max_depth": map[string]any{
 					"type":        "integer",
@@ -1456,7 +1459,10 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 			}
 
 			if in.MaxStates <= 0 {
-				in.MaxStates = 25
+				in.MaxStates = EffectiveCapabilityProfile(t.taskID).CrawlerMaxPages
+				if in.MaxStates <= 0 {
+					in.MaxStates = 100
+				}
 			}
 			if in.MaxDepth <= 0 {
 				in.MaxDepth = 3
@@ -1518,7 +1524,7 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				args = append(args, "--totp-secret", strings.TrimSpace(in.TOTPSecret))
 			}
 
-			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.OutJSON), args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, in.MaxStates*3)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("state graph crawler execution failed: %v", err),
@@ -2252,8 +2258,24 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 		}
 	}
 	scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "intruder_engine.py")
+	reqBudget := EffectiveCapabilityProfile(t.currentTaskID()).IntruderMaxRequests
+	if rawMax, ok := argsMap["max_requests"]; ok {
+		switch v := rawMax.(type) {
+		case float64:
+			if int(v) > 0 && (reqBudget <= 0 || int(v) < reqBudget) {
+				reqBudget = int(v)
+			}
+		case int:
+			if v > 0 && (reqBudget <= 0 || v < reqBudget) {
+				reqBudget = v
+			}
+		}
+	}
+	if reqBudget <= 0 {
+		reqBudget = 250
+	}
 	cfgBytes, _ := json.Marshal(argsMap)
-	out, err := t.runTaskPythonTool(ctx, "", []string{scriptPath}, cfgBytes)
+	out, err := t.runTaskPythonToolWithBudget(ctx, "", []string{scriptPath}, cfgBytes, 120*time.Second, reqBudget)
 	if err != nil {
 		if tb != nil && targetHost != "" {
 			fc := ClassifyFailure(0, nil, err.Error()+" "+string(out))

@@ -58,15 +58,33 @@ func TestCL_HasActiveOrSettledChainIntentHandlesExhaustedAndStopped(t *testing.T
 			State:   "stopped",
 			Payload: json.RawMessage(`{"summary":"利用链武器化 [CODE_EXECUTION: test2]","goal_primitive_id":"g_stop"}`),
 		},
+		{
+			ID:      3,
+			State:   "done",
+			Payload: json.RawMessage(`{"summary":"利用链武器化 [CODE_EXECUTION: test3]","goal_primitive_id":"g_done"}`),
+		},
 	}
-	if !hasActiveOrSettledChainIntent(intents, tb, "g_exh", "利用链武器化", "test") {
-		t.Fatal("expected exhausted intent to count as settled")
+	// With ChainBridgeAttempts > 1, a single exhausted/stopped attempt must NOT settle prematurely,
+	// nor falsely mark unrelated primitives settled; done always settles immediately.
+	if hasActiveOrSettledChainIntent(intents, tb, "g_exh", "利用链武器化", "test", 3) {
+		t.Fatal("single exhausted attempt must not settle when ChainBridgeAttempts=3")
 	}
-	if !hasActiveOrSettledChainIntent(intents, tb, "g_stop", "利用链武器化", "test2") {
-		t.Fatal("expected stopped intent to count as settled")
+	if tb.IsChainSettled("g_exh") || tb.IsChainSettled("g_stop") {
+		t.Fatal("must not mark g_exh/g_stop settled before reaching ChainBridgeAttempts")
 	}
-	if !tb.IsChainSettled("g_exh") || !tb.IsChainSettled("g_stop") {
-		t.Fatal("expected exhausted and stopped chains to be marked settled on blackboard")
+	if !hasActiveOrSettledChainIntent(intents, tb, "g_done", "利用链武器化", "test3", 3) || !tb.IsChainSettled("g_done") {
+		t.Fatal("done intent must settle immediately")
+	}
+	// Once >= maxAttempts terminal failures accumulate, the chain settles cleanly.
+	intents = append(intents,
+		&db.Node{ID: 4, State: "failed", Payload: json.RawMessage(`{"goal_primitive_id":"g_exh"}`)},
+		&db.Node{ID: 5, State: "stopped", Payload: json.RawMessage(`{"goal_primitive_id":"g_exh"}`)},
+	)
+	if !hasActiveOrSettledChainIntent(intents, tb, "g_exh", "利用链武器化", "test", 3) || !tb.IsChainSettled("g_exh") {
+		t.Fatal("expected g_exh to settle once terminal attempts reached ChainBridgeAttempts=3")
+	}
+	if tb.IsChainSettled("g_stop") {
+		t.Fatal("g_stop with only 1 attempt must remain unsettled")
 	}
 }
 

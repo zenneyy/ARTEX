@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -223,6 +224,10 @@ func WithProgramSlotHeld(ctx context.Context) context.Context {
 	return context.WithValue(ctx, programSlotHeldKey{}, true)
 }
 
+func isProgramSlotHeld(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(programSlotHeldKey{}) == true
+}
+
 type programSemaphore struct {
 	mu       sync.Mutex
 	inFlight int
@@ -301,6 +306,10 @@ func ConfigureProgramRPS(taskID int64, rps float64) {
 	if v, ok := programBuckets.Load(taskID); ok {
 		b := v.(*programBucket)
 		b.mu.Lock()
+		if math.Abs(b.rps-rps) <= 1e-9 {
+			b.mu.Unlock()
+			return
+		}
 		b.rps = rps
 		b.last = time.Now()
 		if b.tokens > 1 {
@@ -414,6 +423,63 @@ func checkProgramExcluded(targetURL string, excluded []string) string {
 	return ""
 }
 
+// SyncTaskStealthRPS recomputes the effective RPS bucket for taskID from its ProgramProfile
+// and active CapabilityProfile (e.g., when stealth_mode toggles back to off mid-task).
+func SyncTaskStealthRPS(taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	effRPS := 0.0
+	if pp := GetTaskProgramProfile(taskID); pp != nil && pp.RPS > 0 {
+		effRPS = pp.RPS
+	}
+	if capProf := EffectiveCapabilityProfile(taskID); capProf.StealthMaxRPS > 0 && (effRPS <= 0 || capProf.StealthMaxRPS < effRPS) {
+		effRPS = capProf.StealthMaxRPS
+	}
+	ConfigureProgramRPS(taskID, effRPS)
+}
+
+// acquireStealthProgramPacing enforces unified ProgramProfile + CapabilityProfile concurrency,
+// RPS rate-limiting (restoring ProgramProfile.RPS or 0 if stealth toggles back to off), and single
+// randomized stealth jitter without re-sleeping or self-deadlocking on nested WithProgramSlotHeld calls.
+func (t *ToolSet) acquireStealthProgramPacing(ctx context.Context) (func(), error) {
+	if t == nil {
+		return func() {}, nil
+	}
+	capProf := EffectiveCapabilityProfile(t.taskID)
+	maxConc := t.programMaxConcurrent
+	if capProf.StealthMaxConcurrent > 0 && (maxConc <= 0 || capProf.StealthMaxConcurrent < maxConc) {
+		maxConc = capProf.StealthMaxConcurrent
+	}
+	rel, err := acquireProgramSlot(ctx, t.taskID, maxConc)
+	if err != nil {
+		return nil, fmt.Errorf("等待并发配额被取消: %w", err)
+	}
+	effRPS := 0.0
+	if t.programProfile != nil && t.programProfile.RPS > 0 {
+		effRPS = t.programProfile.RPS
+	}
+	if capProf.StealthMaxRPS > 0 && (effRPS <= 0 || capProf.StealthMaxRPS < effRPS) {
+		effRPS = capProf.StealthMaxRPS
+	}
+	ConfigureProgramRPS(t.taskID, effRPS)
+	if err := waitProgramRPS(ctx, t.taskID); err != nil {
+		if rel != nil {
+			rel()
+		}
+		return nil, fmt.Errorf("等待 RPS 令牌被取消: %w", err)
+	}
+	if capProf.StealthJitterPct > 0 && !isProgramSlotHeld(ctx) {
+		if jErr := WaitStealthJitter(ctx, t.taskID, 0); jErr != nil {
+			if rel != nil {
+				rel()
+			}
+			return nil, fmt.Errorf("潜行抖动等待被取消: %w", jErr)
+		}
+	}
+	return rel, nil
+}
+
 // preflightProgramHTTP enforces unified authorization, ProgramProfile Excluded/DryRun/Egress/Concurrency/RPS,
 // and BountyScopeGovernor rate limits across native HTTP tools, returning a release callback cleanly.
 func (t *ToolSet) preflightProgramHTTP(ctx context.Context, method, rawURL string) (func(), error) {
@@ -440,38 +506,7 @@ func (t *ToolSet) preflightProgramHTTP(ctx context.Context, method, rawURL strin
 			}
 		}
 	}
-	capProf := EffectiveCapabilityProfile(t.taskID)
-	maxConc := t.programMaxConcurrent
-	if capProf.StealthMaxConcurrent > 0 && (maxConc <= 0 || capProf.StealthMaxConcurrent < maxConc) {
-		maxConc = capProf.StealthMaxConcurrent
-	}
-	rel, err := acquireProgramSlot(ctx, t.taskID, maxConc)
-	if err != nil {
-		return nil, fmt.Errorf("等待并发配额被取消: %w", err)
-	}
-	effRPS := 0.0
-	if t.programProfile != nil && t.programProfile.RPS > 0 {
-		effRPS = t.programProfile.RPS
-	}
-	if capProf.StealthMaxRPS > 0 && (effRPS <= 0 || capProf.StealthMaxRPS < effRPS) {
-		effRPS = capProf.StealthMaxRPS
-		ConfigureProgramRPS(t.taskID, effRPS)
-	}
-	if err := waitProgramRPS(ctx, t.taskID); err != nil {
-		if rel != nil {
-			rel()
-		}
-		return nil, fmt.Errorf("等待 RPS 令牌被取消: %w", err)
-	}
-	if capProf.StealthJitterPct > 0 {
-		if jErr := WaitStealthJitter(ctx, t.taskID, 0); jErr != nil {
-			if rel != nil {
-				rel()
-			}
-			return nil, fmt.Errorf("潜行抖动等待被取消: %w", jErr)
-		}
-	}
-	return rel, nil
+	return t.acquireStealthProgramPacing(ctx)
 }
 
 // buildScopedRedirectCheck returns a CheckRedirect validator for session-backed HTTP clients

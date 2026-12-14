@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/report"
@@ -66,7 +67,19 @@ func (t *ToolSet) runTaskPythonTool(ctx context.Context, workDir string, args []
 	return runPythonToolWithEnv(ctx, workDir, args, t.pythonExecEnv(), stdin)
 }
 
+func (t *ToolSet) runTaskPythonToolWithBudget(ctx context.Context, workDir string, args []string, stdin []byte, baseTimeout time.Duration, expectedRequests int) ([]byte, error) {
+	var env []string
+	if t != nil {
+		env = t.pythonExecEnv()
+	}
+	return runPythonToolWithTimeout(ctx, workDir, args, env, stdin, baseTimeout, expectedRequests)
+}
+
 func runPythonToolWithEnv(ctx context.Context, workDir string, args []string, extraEnv []string, stdin []byte) ([]byte, error) {
+	return runPythonToolWithTimeout(ctx, workDir, args, extraEnv, stdin, 120*time.Second, 0)
+}
+
+func runPythonToolWithTimeout(ctx context.Context, workDir string, args []string, extraEnv []string, stdin []byte, baseTimeout time.Duration, expectedRequests int) ([]byte, error) {
 	resolvedDir := ""
 	if clean := strings.TrimSpace(workDir); clean != "" && clean != "." {
 		if fi, err := os.Stat(clean); err == nil && fi.IsDir() {
@@ -80,12 +93,14 @@ func runPythonToolWithEnv(ctx context.Context, workDir string, args []string, ex
 	if resolvedDir == "" {
 		resolvedDir = os.TempDir()
 	}
+	timeout := ResolvePythonExecTimeout(ctx, extraEnv, baseTimeout, expectedRequests)
 	return sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 		Program:    resolvePythonBin(),
 		Args:       args,
 		WorkingDir: resolvedDir,
 		Env:        extraEnv,
 		Stdin:      stdin,
+		Timeout:    timeout,
 	})
 }
 

@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 )
@@ -399,11 +400,33 @@ func (m *APIFuzzManager) StartSession(
 		}
 		req.MaxRequests = dyn
 	}
+	capStartProf := EffectiveCapabilityProfile(req.TaskID)
 	if req.MaxTimeSec <= 0 {
-		req.MaxTimeSec = 600
+		baseSec := 600
+		if capStartProf.Level >= 13 {
+			baseSec = 900
+		}
+		scaledDur := ResolveStealthExecTimeout(ctx, time.Duration(baseSec)*time.Second, capStartProf, req.MaxRequests)
+		req.MaxTimeSec = int(math.Ceil(scaledDur.Seconds()))
+		if req.MaxTimeSec < baseSec {
+			req.MaxTimeSec = baseSec
+		}
 	}
 	if req.PlateauSec <= 0 {
 		req.PlateauSec = 60
+		if capStartProf.Level >= 13 {
+			req.PlateauSec = 90
+		}
+		switch capStartProf.StealthMode {
+		case db.StealthBalanced:
+			if req.PlateauSec < 180 {
+				req.PlateauSec = 180
+			}
+		case db.StealthStrict:
+			if req.PlateauSec < 360 {
+				req.PlateauSec = 360
+			}
+		}
 	}
 	if req.Workers <= 0 {
 		req.Workers = 8
@@ -438,6 +461,7 @@ func (m *APIFuzzManager) StartSession(
 		Program:    resolvePythonBin(),
 		Args:       cmdArgs,
 		WorkingDir: workDir,
+		Env:        EffectiveCapabilityEnv(req.TaskID),
 	})
 	if err != nil {
 		m.mu.Unlock()
@@ -916,7 +940,7 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 	anonHdrs := anonymizeResponseHeaders(resp.Header)
 	fc := ClassifyFailure(resp.StatusCode, anonHdrs, bodyText)
 	host := extractHostFromRawURL(fullURL)
-	if capProf.StealthJitterPct > 0 {
+	if sess.authFn == nil && capProf.StealthJitterPct > 0 {
 		_ = WaitStealthJitter(ctx, sess.taskID, 0)
 	}
 	var tb *TaskBlackboard
