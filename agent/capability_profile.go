@@ -1,0 +1,175 @@
+package agent
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+)
+
+type taskCapabilityOverride struct {
+	Level   int
+	Stealth string
+}
+
+var (
+	taskCapMu        sync.RWMutex
+	taskCapOverrides = map[int64]taskCapabilityOverride{}
+
+	globalCapMu  sync.RWMutex
+	globalCapFn  func() (int, string)
+)
+
+// SetGlobalCapabilityDefaults registers a live callback returning global (capability_level, stealth_mode).
+func SetGlobalCapabilityDefaults(fn func() (int, string)) {
+	globalCapMu.Lock()
+	globalCapFn = fn
+	globalCapMu.Unlock()
+}
+
+// RegisterTaskCapability sets a task's optional (capability_level, stealth_mode) override.
+// level<=0 or stealth=="" means inherit from global defaults.
+func RegisterTaskCapability(taskID int64, level int, stealth string) {
+	if taskID <= 0 {
+		return
+	}
+	lvl := db.NormalizeTaskCapabilityLevel(level)
+	st := db.NormalizeTaskStealthMode(stealth)
+	taskCapMu.Lock()
+	if lvl == 0 && st == "" {
+		delete(taskCapOverrides, taskID)
+	} else {
+		taskCapOverrides[taskID] = taskCapabilityOverride{Level: lvl, Stealth: st}
+	}
+	taskCapMu.Unlock()
+}
+
+// EffectiveCapabilityProfile resolves the effective (1..20 level, stealth_mode) and all
+// derived closed-loop budgets for taskID (inheriting global defaults or env overrides when unset).
+func EffectiveCapabilityProfile(taskID int64) db.CapabilityProfile {
+	level := db.DefaultCapabilityLevel
+	stealth := db.StealthOff
+
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_CAPABILITY_LEVEL")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			level = db.NormalizeGlobalCapabilityLevel(n)
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_STEALTH_MODE")); raw != "" {
+		stealth = db.NormalizeStealthMode(raw)
+	}
+
+	globalCapMu.RLock()
+	gfn := globalCapFn
+	globalCapMu.RUnlock()
+	if gfn != nil {
+		glvl, gst := gfn()
+		if glvl > 0 {
+			level = db.NormalizeGlobalCapabilityLevel(glvl)
+		}
+		if gst != "" {
+			stealth = db.NormalizeStealthMode(gst)
+		}
+	}
+
+	if taskID > 0 {
+		taskCapMu.RLock()
+		ov, ok := taskCapOverrides[taskID]
+		taskCapMu.RUnlock()
+		if ok {
+			if ov.Level > 0 {
+				level = ov.Level
+			}
+			if ov.Stealth != "" {
+				stealth = ov.Stealth
+			}
+		}
+	}
+
+	return db.ResolveCapabilityProfile(level, stealth)
+}
+
+// EffectiveCapabilityEnv exports resolved capability & stealth budgets to Python/Bash child tools.
+func EffectiveCapabilityEnv(taskID int64) []string {
+	p := EffectiveCapabilityProfile(taskID)
+	suppress := "0"
+	if p.StealthSuppressBrute {
+		suppress = "1"
+	}
+	return []string{
+		"ARTEX_CAPABILITY_LEVEL=" + strconv.Itoa(p.Level),
+		"ARTEX_CAPABILITY_TIER=" + p.Tier,
+		"ARTEX_STEALTH_MODE=" + p.StealthMode,
+		"ARTEX_INTRUDER_MAX_REQUESTS=" + strconv.Itoa(p.IntruderMaxRequests),
+		"ARTEX_INTRUDER_RATE_RETRIES=" + strconv.Itoa(p.IntruderRateRetries),
+		"ARTEX_CRAWLER_MAX_PAGES=" + strconv.Itoa(p.CrawlerMaxPages),
+		"ARTEX_CRAWLER_AUTH_RETRIES=" + strconv.Itoa(p.CrawlerAuthRetries),
+		"ARTEX_HARNESS_COMPILE_ROUNDS=" + strconv.Itoa(p.HarnessCompileRounds),
+		"ARTEX_STEALTH_MAX_CONCURRENT=" + strconv.Itoa(p.StealthMaxConcurrent),
+		"ARTEX_STEALTH_MAX_RPS=" + strconv.FormatFloat(p.StealthMaxRPS, 'f', 2, 64),
+		"ARTEX_STEALTH_JITTER_PCT=" + strconv.Itoa(p.StealthJitterPct),
+		"ARTEX_STEALTH_BACKOFF_MIN_MS=" + strconv.Itoa(p.StealthBackoffMinMs),
+		"ARTEX_STEALTH_BACKOFF_MAX_MS=" + strconv.Itoa(p.StealthBackoffMaxMs),
+		"ARTEX_STEALTH_SUPPRESS_BRUTE=" + suppress,
+	}
+}
+
+// WaitStealthJitter applies randomized 30-50% inter-request pacing jitter when StealthMode != off.
+func WaitStealthJitter(ctx context.Context, taskID int64, baseMs int) error {
+	p := EffectiveCapabilityProfile(taskID)
+	if p.StealthMode == db.StealthOff {
+		return nil
+	}
+	if baseMs <= 0 {
+		if p.StealthMaxRPS > 0 {
+			baseMs = int(1000.0 / p.StealthMaxRPS)
+		} else {
+			baseMs = 500
+		}
+	}
+	// Randomized jitter around baseMs scaled by StealthJitterPct (e.g. +/- 35..50%, min 100ms).
+	pct := p.StealthJitterPct
+	if pct < 30 {
+		pct = 30
+	}
+	var rb [4]byte
+	_, _ = rand.Read(rb[:])
+	frac := float64(binary.LittleEndian.Uint32(rb[:])) / float64(^uint32(0)) // [0, 1]
+	mult := 0.70 + frac*float64(pct)/50.0                                     // [0.70, 1.40..1.70]
+	delay := time.Duration(float64(baseMs)*mult) * time.Millisecond
+	if delay < 100*time.Millisecond {
+		delay = 100 * time.Millisecond
+	}
+	if delay > 5*time.Second {
+		delay = 5 * time.Second
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// StealthPromptBlock renders orthogonal Stealth Mode guidance when enabled; returns "" when off.
+func StealthPromptBlock(p db.CapabilityProfile) string {
+	if p.StealthMode == "" || p.StealthMode == db.StealthOff {
+		return ""
+	}
+	return fmt.Sprintf(
+		"\n\n【Stealth Mode: %s（正交通信降噪；不降低任何漏洞挖掘、验证与利用链深度）】"+
+			"\n- 侦察与测试顺序：优先走被动流量、JS 静态分析、OpenAPI/GraphQL 契约解析、Burp 代理历史与既有资产；再按最低噪声精准探测。"+
+			"\n- 禁止高噪突发行为：抑制大规模暴力目录扫描与高频并发竞态脉冲；控制单主机并发 ≤ %d、目标速率 ≤ %.2f RPS、退避区间 %d–%dms。"+
+			"\n- 身份一致性：保持单宿主连贯 OPSEC TLS/JA3/UA 画像，仅在命中真实 WAF/指纹拦截时经代理池轮换。",
+		p.StealthMode, p.StealthMaxConcurrent, p.StealthMaxRPS, p.StealthBackoffMinMs, p.StealthBackoffMaxMs,
+	)
+}

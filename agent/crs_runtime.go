@@ -7,7 +7,9 @@ import (
 	"io/fs"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -571,35 +573,77 @@ func (r *CRSRuntime) ConsumeQueuedBinaryTargets(ctx context.Context, limit int) 
 			_ = os.WriteFile(seedPath, []byte("ARTEX_JNI_INIT\x00"), 0o644)
 		}
 		fuzzBin := tgt.HarnessC + ".fuzzer"
+		chosenEngine := "libfuzzer"
+		var extraFuzzArgs []string
+		archLow := strings.ToLower(strings.TrimSpace(tgt.ArchHint))
+		isCrossARM := strings.Contains(archLow, "aarch64") || strings.Contains(archLow, "arm")
 		if tgt.Kind == "jni_so" && strings.TrimSpace(tgt.HarnessC) != "" {
 			if _, stErr := os.Stat(fuzzBin); stErr != nil {
 				cc := "clang"
-				if strings.Contains(strings.ToLower(tgt.ArchHint), "aarch64") {
-					cc = "aarch64-linux-gnu-gcc"
-				} else if strings.Contains(strings.ToLower(tgt.ArchHint), "arm") {
-					cc = "arm-linux-gnueabihf-gcc"
-				}
 				args := []string{"-DARTEX_LIBFUZZER", "-fsanitize=fuzzer,address", tgt.HarnessC, "-ldl", "-o", fuzzBin}
-				if strings.Contains(cc, "gcc") {
-					args = []string{tgt.HarnessC, "-ldl", "-o", fuzzBin}
+				if isCrossARM && runtime.GOARCH == "amd64" {
+					clangTarget := "aarch64-linux-gnu"
+					gccBin := "aarch64-linux-gnu-gcc"
+					qemuBin := "qemu-aarch64-static"
+					if !strings.Contains(archLow, "aarch64") {
+						clangTarget = "arm-linux-gnueabihf"
+						gccBin = "arm-linux-gnueabihf-gcc"
+						qemuBin = "qemu-arm-static"
+					}
+					// First attempt cross-compiled LibFuzzer only when clang + sysroot + qemu-user exist.
+					if _, qErr := exec.LookPath(qemuBin); qErr == nil {
+						if _, aflErr := exec.LookPath("afl-fuzz"); aflErr == nil {
+							// Cross-compile standalone target for AFL++ QEMU mode (-Q) without broken x86 libfuzzer archive linkage.
+							cc = gccBin
+							args = []string{"-DARTEX_STANDALONE_RUNNER", tgt.HarnessC, "-ldl", "-o", fuzzBin}
+							chosenEngine = "aflpp"
+							extraFuzzArgs = []string{"-Q"}
+						} else if _, cErr := exec.LookPath("clang"); cErr == nil {
+							cc = "clang"
+							args = []string{"--target=" + clangTarget, "-DARTEX_LIBFUZZER", "-fsanitize=fuzzer,address", tgt.HarnessC, "-ldl", "-o", fuzzBin}
+						} else {
+							cc = gccBin
+							args = []string{"-DARTEX_STANDALONE_RUNNER", tgt.HarnessC, "-ldl", "-o", fuzzBin}
+						}
+					} else {
+						// No cross-arch emulator on host: record unavailable tool & skip malformed libfuzzer launch
+						// so planner pivots to forge_concolic_solve_path / cpg_scan_taint_paths cleanly.
+						if r.TaskID > 0 {
+							GetTaskBlackboard(r.TaskID).RecordFailure(FailureClassification{
+								Class:     FailToolUnavailable,
+								Pivots:    []string{"forge_concolic_solve_path", "cpg_scan_taint_paths"},
+								Directive: fmt.Sprintf("Cross-arch runtime %s absent for JNI target %s (%s); pivot to angr concolic / CPG taint analysis.", qemuBin, tgt.Path, tgt.ArchHint),
+							})
+						}
+						fuzzBin = ""
+					}
 				}
-				cctx, ccancel := context.WithTimeout(ctx, 12*time.Second)
-				_, cerr := sandbox.RunToolExec(cctx, sandbox.ExecRequest{Program: cc, Args: args, WorkingDir: filepath.Dir(tgt.HarnessC)})
-				ccancel()
-				if cerr != nil {
-					fuzzBin = ""
+				if fuzzBin != "" {
+					cctx, ccancel := context.WithTimeout(ctx, 12*time.Second)
+					_, cerr := sandbox.RunToolExec(cctx, sandbox.ExecRequest{Program: cc, Args: args, WorkingDir: filepath.Dir(tgt.HarnessC)})
+					ccancel()
+					if cerr != nil {
+						if r.TaskID > 0 {
+							GetTaskBlackboard(r.TaskID).RecordFailure(FailureClassification{
+								Class:     FailBuildError,
+								Pivots:    []string{"forge_concolic_solve_path", "cpg_scan_taint_paths"},
+								Directive: fmt.Sprintf("JNI harness compile failed (%s): %v", cc, cerr),
+							})
+						}
+						fuzzBin = ""
+					}
 				}
 			}
 		}
-		if fuzzBin == "" || tgt.Kind != "jni_so" {
-			if _, stErr := os.Stat(tgt.Path); stErr == nil && tgt.Kind != "jni_so" {
+		if fuzzBin == "" && tgt.Kind != "jni_so" {
+			if _, stErr := os.Stat(tgt.Path); stErr == nil {
 				fuzzBin = tgt.Path
 			}
 		}
 		if fuzzBin != "" {
 			if _, err := os.Stat(fuzzBin); err == nil {
 				sid := "bin_" + sessBase + "_" + fmt.Sprintf("%d", time.Now().Unix()%100000)
-				if tel, serr := r.FuzzMgr.StartSession(ctx, sid, fuzzBin, corpusDir, "libfuzzer", "", 180, 30, filepath.Join(parentDir, "jni_artifacts", sessBase), nil); serr == nil && tel != nil {
+				if tel, serr := r.FuzzMgr.StartSession(ctx, sid, fuzzBin, corpusDir, chosenEngine, "", 180, 30, filepath.Join(parentDir, "jni_artifacts", sessBase), extraFuzzArgs); serr == nil && tel != nil {
 					started = append(started, tel.SessionID)
 				}
 			}

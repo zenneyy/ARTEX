@@ -2002,27 +2002,48 @@ func isShallowFindingWaived(finding *db.Node, evidence string, intents []*db.Nod
 	return false
 }
 
-func isChainBridgeAttempted(intents []*db.Node, goalID, goalName string) bool {
+// chainBridgeAttemptStats returns completed/failed bridge attempt count and set of tried specialist roles for goal.
+func chainBridgeAttemptStats(intents []*db.Node, goalID, goalName string) (int, map[string]bool) {
+	triedRoles := map[string]bool{}
 	if goalID == "" && goalName == "" {
-		return false
+		return 0, triedRoles
 	}
+	count := 0
 	for _, it := range intents {
-		if it == nil || (it.State != "done" && it.State != "failed") {
+		if it == nil || (it.State != "done" && it.State != "failed" && it.State != "exhausted" && it.State != "stopped") {
 			continue
 		}
 		var ip struct {
 			Summary         string `json:"summary"`
 			GoalPrimitiveID string `json:"goal_primitive_id"`
+			Specialist      string `json:"specialist"`
 		}
 		_ = json.Unmarshal(it.Payload, &ip)
 		if (goalID != "" && ip.GoalPrimitiveID == goalID) ||
 			(strings.Contains(ip.Summary, "半成利用链") &&
 				((goalID != "" && strings.Contains(ip.Summary, goalID)) ||
 					(goalName != "" && strings.Contains(ip.Summary, goalName)))) {
-			return true
+			count++
+			if sp := strings.TrimSpace(ip.Specialist); sp != "" {
+				triedRoles[sp] = true
+			}
 		}
 	}
-	return false
+	return count, triedRoles
+}
+
+func isChainBridgeAttempted(intents []*db.Node, goalID, goalName string) bool {
+	cnt, _ := chainBridgeAttemptStats(intents, goalID, goalName)
+	return cnt > 0
+}
+
+func isChainBridgeExhausted(intents []*db.Node, taskID int64, goalID, goalName string) bool {
+	maxAttempts := EffectiveCapabilityProfile(taskID).ChainBridgeAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 1
+	}
+	cnt, _ := chainBridgeAttemptStats(intents, goalID, goalName)
+	return cnt >= maxAttempts
 }
 
 // checkCoverageGapObligation inspects CoverageMatrix top gaps across all attack asset classes and dimensions.
@@ -2093,7 +2114,8 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 					inc.GoalPrimitive.Class != ClassCredentialReuse {
 					continue
 				}
-				if isChainBridgeAttempted(intents, inc.GoalPrimitive.ID, inc.GoalPrimitive.Name) {
+				if isChainBridgeExhausted(intents, t.taskID, inc.GoalPrimitive.ID, inc.GoalPrimitive.Name) {
+					tb.MarkChainSettled(inc.GoalPrimitive.ID)
 					continue
 				}
 				obligations = append(obligations, fmt.Sprintf("黑板存在尚可补齐前置条件的半成利用链 [%s: %s, 缺 %s:%s]",
@@ -2483,7 +2505,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				TrafficRefs: refs,
 			}, existing)
 			if rep.Verdict == "reject_false_positive" || rep.Verdict == "duplicate" ||
-				(rep.Verdict == "needs_verification" && (a.Severity == "critical" || a.Severity == "high")) {
+				(rep.Verdict == "needs_verification" && (a.Severity == "critical" || a.Severity == "high" || a.Severity == "medium")) {
 				b, _ := json.Marshal(rep)
 				return actool.Errorf(fmt.Sprintf("report_finding 被反误报门控拦截 (%s): %s", rep.Verdict, string(b))), nil
 			}

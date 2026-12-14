@@ -501,8 +501,9 @@ func (tb *TaskBlackboard) ActiveBypassPolicyForEndpoint(host, endpoint string) *
 	var best *WinningBypass
 	for i := range sum.WinningBypasses {
 		wb := sum.WinningBypasses[i]
-		// Only propagate host-wide (wantEP != "") if endpoint explicitly matches prefix/pattern or is a TLS/UA profile bypass.
-		if wantEP != "" && wb.HeaderTrick == "" && wb.ContentType == "" {
+		// Propagate host-wide TLS/UA/encoding/header/technique bypasses when wantEP != "",
+		// skipping only completely unpopulated records.
+		if wantEP != "" && wb.HeaderTrick == "" && wb.ContentType == "" && wb.Encoding == "" && wb.IdentityProfile == "" && wb.Technique == "" && wb.ProxyNode == "" {
 			continue
 		}
 		if best == nil || wb.Confidence > best.Confidence || (wb.Confidence == best.Confidence && wb.Hits > best.Hits) {

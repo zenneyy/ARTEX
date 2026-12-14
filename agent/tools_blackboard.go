@@ -651,6 +651,34 @@ func selectChainBridgePlan(inc IncompleteExploitChain) (SpecialistRole, string, 
 	return role, dim, strings.Join(actions, "; ")
 }
 
+// selectChainBridgePlanWithHistory selects specialist + dimension for incomplete chain,
+// rotating to an untried specialist/hypothesis when earlier attempts for the same goal failed.
+func selectChainBridgePlanWithHistory(inc IncompleteExploitChain, triedSpecialists map[string]bool) (SpecialistRole, string, string) {
+	role, dim, plan := selectChainBridgePlan(inc)
+	if len(triedSpecialists) > 0 && triedSpecialists[string(role)] {
+		alternatives := []struct {
+			role SpecialistRole
+			dim  string
+			note string
+		}{
+			{RoleExploitArchitect, dimAuthz, "alternative authz/logic/API exploitation angle"},
+			{RoleRecon, dimRecon, "alternative endpoint/JS/config discovery angle"},
+			{RoleStaticResearch, dimRCE, "alternative CPG/source-sink static analysis angle"},
+			{RoleFuzzer, dimInjection, "alternative stateful FuzzBrain/fuzzing angle"},
+			{RoleDebuggerTriage, dimMemory, "alternative binary/concolic triage angle"},
+		}
+		for _, alt := range alternatives {
+			if !triedSpecialists[string(alt.role)] {
+				role = alt.role
+				dim = alt.dim
+				plan = fmt.Sprintf("%s [hypothesis pivot: %s]", plan, alt.note)
+				break
+			}
+		}
+	}
+	return role, dim, plan
+}
+
 // BridgeIncompleteChains analyzes IncompleteChains on the blackboard and dispatches targeted
 // gap-bridging specialist intents carrying goal_primitive_id to acquire missing prerequisites.
 func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.ExplorationStore, as *db.AssetStore, taskID int64, ownerNode int64, goalID string, notify func()) (map[string]any, error) {
@@ -659,6 +687,10 @@ func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.Expl
 	}
 	tb := GetTaskBlackboard(taskID)
 	snap := tb.ComputeSnapshot(pg)
+	maxBridgeAttempts := EffectiveCapabilityProfile(taskID).ChainBridgeAttempts
+	if maxBridgeAttempts <= 0 {
+		maxBridgeAttempts = 1
+	}
 	var existing []*db.Node
 	if ts != nil {
 		existing, _ = ts.ListByKind(db.KindIntent, 300)
@@ -677,7 +709,8 @@ func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.Expl
 		for _, r := range inc.UnsatisfiedRequirements {
 			missingKeys = append(missingKeys, fmt.Sprintf("%s:%s", strings.ToUpper(r.Type), strings.ToUpper(r.Key)))
 		}
-		role, dim, planText := selectChainBridgePlan(inc)
+		attempts, triedRoles := chainBridgeAttemptStats(existing, inc.GoalPrimitive.ID, inc.GoalPrimitive.Name)
+		role, dim, planText := selectChainBridgePlanWithHistory(inc, triedRoles)
 		item := map[string]any{
 			"goal_primitive_id": inc.GoalPrimitive.ID,
 			"goal_class":        inc.GoalPrimitive.Class,
@@ -685,8 +718,9 @@ func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.Expl
 			"missing":           missingKeys,
 			"target_specialist": role,
 			"plan":              planText,
+			"attempt":           attempts + 1,
 		}
-		if len(existing) > 0 && isChainBridgeAttempted(existing, inc.GoalPrimitive.ID, inc.GoalPrimitive.Name) {
+		if len(existing) > 0 && attempts >= maxBridgeAttempts {
 			item["status"] = "already_attempted"
 			results = append(results, item)
 			continue

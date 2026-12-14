@@ -9,8 +9,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-
-	"github.com/Autumn-27/artex/payload"
 )
 
 var (
@@ -80,27 +78,26 @@ func RunSQLi(ctx context.Context, client *http.Client, targetURL, param, token s
 		}
 	}
 	if wafBlockedSQLi {
-		for _, cand := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
-			VulnClass: "sqli",
-			WAFVendor: wafVendorOrGeneric(spec.WAFVendor),
-			Nonce:     token,
-			BaseValue: "1",
-		}) {
-			st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, cand.Payload, spec)
-			if err != nil {
-				continue
-			}
-			if st == http.StatusTooManyRequests {
-				rateLimitedSQLi = true
-			}
-			evalTokenHit := !baseHadTok && containsToken(body, token) && !strings.Contains(body, cand.Payload) && !strings.Contains(body, "'"+token+"'")
-			hit := (!baseHasErr && reSQLiSignature.MatchString(body) && !strings.Contains(body, cand.Payload)) || evalTokenHit
-			probes = append(probes, ProbeResult{
-				Name: "sqli_waf_bypass", Injected: cand.Payload, Hit: hit,
-				Detail: verdictText(hit, "WAF 自适应 SQLi 变体命中", "WAF 变体未命中"),
-			})
-			if hit {
-				return finalizeResultFlags(joinProbes("sqli", token, probes, "WAF bypass SQLi confirmed"), wafBlockedSQLi, rateLimitedSQLi)
+		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		seenSQLi := map[string]bool{}
+		for wave := 0; wave < maxWaves; wave++ {
+			for _, inj := range adaptiveWAFPayloadsWave("sqli", spec, token, "1", wave, seenSQLi) {
+				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
+				if err != nil {
+					continue
+				}
+				if st == http.StatusTooManyRequests {
+					rateLimitedSQLi = true
+				}
+				evalTokenHit := !baseHadTok && containsToken(body, token) && !strings.Contains(body, inj) && !strings.Contains(body, "'"+token+"'")
+				hit := (!baseHasErr && reSQLiSignature.MatchString(body) && !strings.Contains(body, inj)) || evalTokenHit
+				probes = append(probes, ProbeResult{
+					Name: "sqli_waf_bypass", Injected: inj, Hit: hit,
+					Detail: verdictText(hit, "WAF 自适应 SQLi 变体命中", "WAF 变体未命中"),
+				})
+				if hit {
+					return finalizeResultFlags(joinProbes("sqli", token, probes, "WAF bypass SQLi confirmed"), wafBlockedSQLi, rateLimitedSQLi)
+				}
 			}
 		}
 	}
@@ -264,21 +261,25 @@ func RunTraversal(ctx context.Context, client *http.Client, targetURL, param, to
 		}
 	}
 	if wafBlocked {
-		for _, inj := range adaptiveWAFPayloads("traversal", spec, token, "/etc/passwd") {
-			st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
-			if err != nil {
-				continue
-			}
-			if st == http.StatusTooManyRequests {
-				rateLimited = true
-			}
-			hit := reTraversalPasswd.MatchString(body)
-			probes = append(probes, ProbeResult{
-				Name: "path_traversal_waf_bypass", Injected: inj, Hit: hit,
-				Detail: verdictText(hit, "WAF 自适应路径穿越变体成功读取敏感文件", "WAF 变体未命中"),
-			})
-			if hit {
-				return finalizeResultFlags(joinProbes("traversal", token, probes, "WAF bypass path traversal confirmed"), wafBlocked, rateLimited)
+		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		seenTrav := map[string]bool{}
+		for wave := 0; wave < maxWaves; wave++ {
+			for _, inj := range adaptiveWAFPayloadsWave("traversal", spec, token, "/etc/passwd", wave, seenTrav) {
+				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
+				if err != nil {
+					continue
+				}
+				if st == http.StatusTooManyRequests {
+					rateLimited = true
+				}
+				hit := reTraversalPasswd.MatchString(body)
+				probes = append(probes, ProbeResult{
+					Name: "path_traversal_waf_bypass", Injected: inj, Hit: hit,
+					Detail: verdictText(hit, "WAF 自适应路径穿越变体成功读取敏感文件", "WAF 变体未命中"),
+				})
+				if hit {
+					return finalizeResultFlags(joinProbes("traversal", token, probes, "WAF bypass path traversal confirmed"), wafBlocked, rateLimited)
+				}
 			}
 		}
 	}
@@ -342,21 +343,25 @@ func RunSSTI(ctx context.Context, client *http.Client, targetURL, param, token s
 		}
 	}
 	if wafBlocked {
-		for _, inj := range adaptiveWAFPayloads("ssti", spec, token, expr) {
-			st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
-			if err != nil {
-				continue
-			}
-			if st == http.StatusTooManyRequests {
-				rateLimited = true
-			}
-			hit := (strings.Contains(body, prod) || strings.Contains(body, "9801547") || strings.Contains(body, "7777777")) && !strings.Contains(body, inj)
-			probes = append(probes, ProbeResult{
-				Name: "ssti_waf_bypass", Injected: inj, Hit: hit,
-				Detail: verdictText(hit, "WAF 自适应 SSTI 变体求值命中", "WAF 变体未命中"),
-			})
-			if hit {
-				return finalizeResultFlags(joinProbes("ssti", token, probes, "WAF bypass SSTI confirmed"), wafBlocked, rateLimited)
+		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		seenSSTI := map[string]bool{}
+		for wave := 0; wave < maxWaves; wave++ {
+			for _, inj := range adaptiveWAFPayloadsWave("ssti", spec, token, expr, wave, seenSSTI) {
+				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
+				if err != nil {
+					continue
+				}
+				if st == http.StatusTooManyRequests {
+					rateLimited = true
+				}
+				hit := (strings.Contains(body, prod) || strings.Contains(body, "9801547") || strings.Contains(body, "7777777")) && !strings.Contains(body, inj)
+				probes = append(probes, ProbeResult{
+					Name: "ssti_waf_bypass", Injected: inj, Hit: hit,
+					Detail: verdictText(hit, "WAF 自适应 SSTI 变体求值命中", "WAF 变体未命中"),
+				})
+				if hit {
+					return finalizeResultFlags(joinProbes("ssti", token, probes, "WAF bypass SSTI confirmed"), wafBlocked, rateLimited)
+				}
 			}
 		}
 	}
@@ -433,11 +438,22 @@ func RunOpenRedirect(ctx context.Context, client *http.Client, targetURL, param,
 		}
 	}
 	if wafBlocked {
-		for _, inj := range []string{
+		seenRedir := map[string]bool{}
+		candidates := []string{
 			"https:%2f%2f" + canaryHost + "/cb",
 			"https://" + canaryHost + "%2f." + baseHost,
 			"//" + canaryHost + "%00." + baseHost,
-		} {
+		}
+		for _, c := range candidates {
+			seenRedir[c] = true
+		}
+		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		for wave := 0; wave < maxWaves; wave++ {
+			for _, av := range adaptiveWAFPayloadsWave("redirect", spec, token, "https://"+canaryHost+"/cb", wave, seenRedir) {
+				candidates = append(candidates, av)
+			}
+		}
+		for _, inj := range candidates {
 			st, _, hdr, _, derr := doSpecProbe(ctx, &noRedir, targetURL, param, inj, spec)
 			if derr != nil || hdr == nil {
 				continue

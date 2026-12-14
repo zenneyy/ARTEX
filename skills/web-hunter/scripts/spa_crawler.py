@@ -143,14 +143,35 @@ def launch_browser(pw, headless=True, extra_args=None):
     raise RuntimeError("Failed to launch Chromium/Chrome: no working browser executable detected.")
 
 class SPACrawler:
-    def __init__(self, entry_url: str, depth: int = 3, max_pages: int = 25,
+    def __init__(self, entry_url: str, depth: int = 3, max_pages: int | None = None,
                  proxy: str = None, storage_state: str = None,
                  timeout_ms: int = 30000, headless: bool = True,
                  user_agent: str = None, login_url: str = "",
                  username: str = "", password: str = "", totp_secret: str = ""):
         self.entry_url = normalize_url(entry_url)
         self.max_depth = depth
-        self.max_pages = max_pages
+        if max_pages is None or int(max_pages) <= 0:
+            try:
+                max_pages = int(os.environ.get("ARTEX_CRAWLER_MAX_PAGES") or 25)
+            except Exception:
+                max_pages = 25
+        self.max_pages = max(1, min(int(max_pages), 2000))
+        try:
+            self.max_auth_retries = max(1, min(int(os.environ.get("ARTEX_CRAWLER_AUTH_RETRIES") or 5), 10))
+        except Exception:
+            self.max_auth_retries = 5
+        self._auth_relogin_count = 0
+        self._last_auth_relogin_at = 0.0
+        self._auth_in_flight = False
+        self.stealth_mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
+        try:
+            self.stealth_max_rps = float(os.environ.get("ARTEX_STEALTH_MAX_RPS") or 0.0)
+        except Exception:
+            self.stealth_max_rps = 0.0
+        try:
+            self.stealth_jitter_pct = max(0, int(os.environ.get("ARTEX_STEALTH_JITTER_PCT") or 0))
+        except Exception:
+            self.stealth_jitter_pct = 0
         self.proxy = proxy
         self.storage_state = storage_state
         self.timeout_ms = timeout_ms
@@ -531,15 +552,39 @@ class SPACrawler:
             }""")
             page = context.new_page()
 
-            # Attach request listeners + session-refresh guard
+            # Attach request listeners + bounded session-refresh guard (cooldown >=10s & max attempts cap)
             page.on("request", self._intercept_request)
             self._perform_auth_login(page)
-            page.on("response", lambda resp: self._perform_auth_login(page) if resp.status == 401 and is_same_origin(self.entry_url, resp.url) else None)
+
+            def _on_response_auth_check(resp):
+                if resp.status != 401 or not is_same_origin(self.entry_url, resp.url):
+                    return
+                if self.login_url and resp.url.rstrip("/") == self.login_url.rstrip("/"):
+                    return
+                now = time.monotonic()
+                if self._auth_in_flight or self._auth_relogin_count >= self.max_auth_retries:
+                    return
+                if self._last_auth_relogin_at > 0 and (now - self._last_auth_relogin_at) < 10.0:
+                    return
+                self._auth_in_flight = True
+                self._auth_relogin_count += 1
+                self._last_auth_relogin_at = now
+                try:
+                    self._perform_auth_login(page)
+                finally:
+                    self._auth_in_flight = False
+
+            page.on("response", _on_response_auth_check)
 
             page_count = 0
             while frontier and page_count < self.max_pages:
                 current_url, depth = frontier.popleft()
                 page_count += 1
+                if self.stealth_mode != "off" and self.stealth_max_rps > 0 and page_count > 1:
+                    import random
+                    base_sleep = 1.0 / self.stealth_max_rps
+                    jmult = random.uniform(0.7, 1.0 + max(30, self.stealth_jitter_pct) / 100.0)
+                    time.sleep(min(5.0, base_sleep * jmult))
                 sys.stderr.write(f"[*] [{page_count}/{self.max_pages}] [depth={depth}] Visiting: {current_url}\n")
 
                 try:
@@ -659,7 +704,7 @@ def main():
     parser = argparse.ArgumentParser(description="ARTEX Autonomous Playwright SPA Crawler")
     parser.add_argument("--url", required=True, help="Target URL to crawl")
     parser.add_argument("--depth", type=int, default=3, help="Max crawl depth (default: 3)")
-    parser.add_argument("--max-pages", type=int, default=25, help="Max pages to visit (default: 25)")
+    parser.add_argument("--max-pages", type=int, default=None, help="Max pages to visit (default: ARTEX_CRAWLER_MAX_PAGES or 25)")
     parser.add_argument("--proxy", default=None, help="Upstream HTTP proxy (e.g. http://127.0.0.1:8080)")
     parser.add_argument("--storage-state", default=None, help="Path to storage state JSON file")
     parser.add_argument("--timeout", type=int, default=30000, help="Navigation timeout in ms (default: 30000)")

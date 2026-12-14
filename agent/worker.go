@@ -149,6 +149,7 @@ func workerBashEnv(taskID int64, proxyAddr, proxyCACert string) []string {
 	var extra []string
 	extra = append(extra, proxyEnv(proxyAddr, proxyCACert)...)
 	extra = append(extra, opsec.IdentityChildEnvForProfile(opsec.ActiveProfileForTarget(taskID, ""))...)
+	extra = append(extra, EffectiveCapabilityEnv(taskID)...)
 	if statePath := GetTaskPlaywrightProfile(taskID); statePath != "" {
 		extra = append(extra, "ARTEX_AUTH_STORAGE_STATE="+statePath)
 	}
@@ -527,6 +528,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
 	sysBody := SpecialistSystemWith(role, w.proxyAddr, w.proxyCACert, w.workDir, runDir, ProfilePromptFrom(ctx))
 	sysBody += ProgramProfileBlock(w.programProfile)
+	sysBody += StealthPromptBlock(EffectiveCapabilityProfile(taskID))
 	if w.taskAuthBlock != "" {
 		sysBody += w.taskAuthBlock
 	}

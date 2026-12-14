@@ -17,9 +17,10 @@ func TestPoolProfilesOrder(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	mk := func(name string, priority int, exclude bool, key string) int64 {
+		_, _ = d.Exec(`DELETE FROM llm_profiles WHERE name=$1`, name)
 		id, err := d.SaveProfile(&LLMProfile{
 			Name: name, Format: "openai", Model: "m", APIKey: key,
 			Priority: priority, PoolExclude: exclude,
@@ -27,7 +28,7 @@ func TestPoolProfilesOrder(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM llm_profiles WHERE id=$1`, id) })
 		return id
 	}
 	lo := mk("t-pool-lo", 1, false, "k1")

@@ -440,15 +440,36 @@ func (t *ToolSet) preflightProgramHTTP(ctx context.Context, method, rawURL strin
 			}
 		}
 	}
-	rel, err := acquireProgramSlot(ctx, t.taskID, t.programMaxConcurrent)
+	capProf := EffectiveCapabilityProfile(t.taskID)
+	maxConc := t.programMaxConcurrent
+	if capProf.StealthMaxConcurrent > 0 && (maxConc <= 0 || capProf.StealthMaxConcurrent < maxConc) {
+		maxConc = capProf.StealthMaxConcurrent
+	}
+	rel, err := acquireProgramSlot(ctx, t.taskID, maxConc)
 	if err != nil {
 		return nil, fmt.Errorf("等待并发配额被取消: %w", err)
+	}
+	effRPS := 0.0
+	if t.programProfile != nil && t.programProfile.RPS > 0 {
+		effRPS = t.programProfile.RPS
+	}
+	if capProf.StealthMaxRPS > 0 && (effRPS <= 0 || capProf.StealthMaxRPS < effRPS) {
+		effRPS = capProf.StealthMaxRPS
+		ConfigureProgramRPS(t.taskID, effRPS)
 	}
 	if err := waitProgramRPS(ctx, t.taskID); err != nil {
 		if rel != nil {
 			rel()
 		}
 		return nil, fmt.Errorf("等待 RPS 令牌被取消: %w", err)
+	}
+	if capProf.StealthJitterPct > 0 {
+		if jErr := WaitStealthJitter(ctx, t.taskID, 0); jErr != nil {
+			if rel != nil {
+				rel()
+			}
+			return nil, fmt.Errorf("潜行抖动等待被取消: %w", jErr)
+		}
 	}
 	return rel, nil
 }

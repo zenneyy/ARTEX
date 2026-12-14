@@ -220,9 +220,16 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 
 			token := validators.NewToken()
 			tb := GetTaskBlackboard(t.taskID)
+			capProf := EffectiveCapabilityProfile(t.taskID)
 			hostIntel := tb.QueryHostIntelligence(extractHostFromRawURL(a.URL), a.URL)
 			spec.WAFVendor = hostIntel.KnownWAF
-			if hostIntel.KnownWAF != "" && len(spec.CustomPayloads) == 0 {
+			spec.AdaptiveWAFWaves = capProf.ValidatorWAFWaves
+			spec.AdaptiveCSPWaves = capProf.ValidatorCSPWaves
+			spec.DOMCandidates = capProf.ValidatorDOMCandidates
+			spec.RateRetryLimit = capProf.ValidatorRateRetries
+			spec.BackoffMaxMs = capProf.ValidatorBackoffMaxMs
+			spec.StealthMode = capProf.StealthMode
+			if hostIntel.KnownWAF != "" {
 				var warm []string
 				for _, c := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
 					VulnClass: runner,
@@ -238,7 +245,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 					}
 				}
 				if len(warm) > 0 {
-					spec.CustomPayloads = warm
+					spec.WarmPayloads = warm
 				}
 			}
 			var res *validators.Result

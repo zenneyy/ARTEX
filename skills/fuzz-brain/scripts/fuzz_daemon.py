@@ -207,8 +207,20 @@ class FuzzSession:
         env_cmp = os.environ.get("ARTEX_CMP_LOG", "").strip()
         self._cmp_log_path: str = env_cmp if env_cmp else os.path.join(self.artifact_dir, "cmp_trace.log")
 
-        # seeds injected
+        # seeds injected & external disk sync markers
         self._seeds_injected: int = 0
+        self._seed_marker_path: str = os.path.join(self.corpus_dir, ".artex_seed_injected") if self.corpus_dir else ""
+        self._last_marker_mtime: float = 0.0
+        self._known_corpus_files: set = set()
+        if self.corpus_dir and os.path.isdir(self.corpus_dir):
+            try:
+                self._known_corpus_files = {
+                    f for f in os.listdir(self.corpus_dir) if not f.startswith(".")
+                }
+                if os.path.exists(self._seed_marker_path):
+                    self._last_marker_mtime = os.path.getmtime(self._seed_marker_path)
+            except Exception:
+                pass
 
         # thread-safety
         self._lock = threading.Lock()
@@ -609,9 +621,36 @@ class FuzzSession:
         """Background thread: periodically checks for coverage stagnation."""
         while True:
             time.sleep(TELEMETRY_POLL_INTERVAL)
+            # Detect external seed injections written directly to corpus_dir (e.g. Go FuzzManager.InjectSeed)
+            external_added = []
+            marker_updated = False
+            if self.corpus_dir and os.path.isdir(self.corpus_dir):
+                try:
+                    if self._seed_marker_path and os.path.exists(self._seed_marker_path):
+                        mt = os.path.getmtime(self._seed_marker_path)
+                        if mt > self._last_marker_mtime:
+                            self._last_marker_mtime = mt
+                            marker_updated = True
+                    cur_files = {
+                        f for f in os.listdir(self.corpus_dir) if not f.startswith(".")
+                    }
+                    new_names = sorted(cur_files - self._known_corpus_files)
+                    if new_names:
+                        external_added = new_names
+                        self._known_corpus_files = cur_files
+                except Exception:
+                    pass
             with self._lock:
                 if not self.is_running or self.stop_requested:
                     break
+                if marker_updated or external_added:
+                    if external_added:
+                        self._seeds_injected += len(external_added)
+                    elif marker_updated:
+                        self._seeds_injected += 1
+                    self._last_new_cov_time = time.time()
+                    self._is_stagnated = False
+                    continue
                 if self._peak_coverage == 0:
                     # Haven't received first coverage reading yet
                     continue
@@ -658,6 +697,8 @@ class FuzzSession:
 
         with self._lock:
             self._seeds_injected += 1
+            if fname:
+                self._known_corpus_files.add(fname)
             # Reset stagnation clock on injection — give the fuzzer time to
             # explore the new seed before re-triggering plateau
             self._last_new_cov_time = time.time()

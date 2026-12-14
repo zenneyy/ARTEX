@@ -413,6 +413,18 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			if in.Concurrency <= 0 {
 				in.Concurrency = 10
 			}
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			if capProf.StealthSuppressBrute {
+				if capProf.StealthMaxConcurrent <= 1 {
+					return jsonResult(map[string]any{
+						"status": "stealth_suppressed",
+						"error":  "Stealth Mode (strict) 抑制高频并发竞态脉冲（仅允许低噪序列验证；如需并发压测请切至 balanced 或 off）。",
+					})
+				}
+				if in.Concurrency > capProf.StealthMaxConcurrent {
+					in.Concurrency = capProf.StealthMaxConcurrent
+				}
+			}
 			if in.ExpectedSuccess <= 0 {
 				in.ExpectedSuccess = 1
 			}

@@ -30,12 +30,17 @@ func runPythonTool(ctx context.Context, workDir string, args []string, stdin []b
 }
 
 func (t *ToolSet) pythonExecEnv() []string {
+	return t.pythonExecEnvForHost("")
+}
+
+func (t *ToolSet) pythonExecEnvForHost(host string) []string {
 	var extraEnv []string
 	var tid int64
 	if t != nil {
 		tid = t.currentTaskID()
 	}
-	extraEnv = append(extraEnv, opsec.IdentityChildEnvForProfile(opsec.ActiveProfileForTarget(tid, ""))...)
+	extraEnv = append(extraEnv, opsec.IdentityChildEnvForProfile(opsec.ActiveProfileForTarget(tid, host))...)
+	extraEnv = append(extraEnv, EffectiveCapabilityEnv(tid)...)
 	allowInternal := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" ||
 		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1" ||
 		(t != nil && t.allowPrivateLab())

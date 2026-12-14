@@ -17,8 +17,10 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { normalizeGlobalCapabilityLevel, type TaskStealthOverride } from "@/lib/capability";
 import type { ProgramProfile } from "@/lib/types";
 
 // 批量建任务（S2 下放自内部版）：每行一个目标；行内可用 "描述 | 目标" 覆盖共享目标。
@@ -31,6 +33,8 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
   const [progHandle, setProgHandle] = React.useState("");
   const [progRPS, setProgRPS] = React.useState("");
   const [progDryRun, setProgDryRun] = React.useState(false);
+  const [capabilityOverride, setCapabilityOverride] = React.useState<string>("0");
+  const [stealthOverride, setStealthOverride] = React.useState<TaskStealthOverride>("inherit");
   const [busy, setBusy] = React.useState(false);
 
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -55,11 +59,14 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
               ...(progDryRun ? { dry_run: true } : {}),
             }
           : undefined;
+      const capVal = Number(capabilityOverride);
       const r = await api.createTasksBatch({
         items,
         shared_goal: sharedGoal.trim() || undefined,
         autopilot,
         program_profile: batchProfile,
+        ...(capVal > 0 ? { capability_level: normalizeGlobalCapabilityLevel(capVal) } : {}),
+        ...(stealthOverride !== "inherit" ? { stealth_mode: stealthOverride } : {}),
       });
       const failed = r.items.filter((i) => i.error);
       if (failed.length) {
@@ -118,6 +125,31 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
               <input type="checkbox" checked={progDryRun} onChange={(e) => setProgDryRun(e.target.checked)} />
               dry-run
             </label>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
+            <Select value={capabilityOverride} onValueChange={setCapabilityOverride}>
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue placeholder="能力等级（继承全局）" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="0">能力等级：继承全局 (默认 20)</SelectItem>
+                <SelectItem value="5">Lv.5 · Fast Triage</SelectItem>
+                <SelectItem value="12">Lv.12 · Balanced</SelectItem>
+                <SelectItem value="17">Lv.17 · Deep Offensive</SelectItem>
+                <SelectItem value="20">Lv.20 · Max CRS</SelectItem>
+              </SelectContent>
+            </Select>
+            <Select value={stealthOverride} onValueChange={(v) => setStealthOverride(v as TaskStealthOverride)}>
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue placeholder="潜行模式（继承全局）" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="inherit">Stealth：继承全局</SelectItem>
+                <SelectItem value="off">Stealth：Off</SelectItem>
+                <SelectItem value="balanced">Stealth：Balanced</SelectItem>
+                <SelectItem value="strict">Stealth：Strict</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
         </div>
         <DialogFooter>

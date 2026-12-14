@@ -43,6 +43,11 @@ export interface Task {
   coverage_enabled?: boolean; // 资产覆盖度功能开关(创建时定,默认开)；false=不计算/不展示覆盖度
   // 任务级登录凭据（脱敏视图；未配置为省略）
   auth_config?: TaskAuthConfigView;
+  capability_level?: number;
+  effective_capability_level?: number;
+  capability_tier?: string;
+  stealth_mode?: string;
+  effective_stealth_mode?: string;
 }
 
 // ---- 任务出口回执（issue #39，只读快照） ----
@@ -1365,6 +1370,8 @@ export interface Settings {
   // ---- 漏洞情报/回连（net_context 工具读取展示给 agent）----
   egress_hint?: string; // 对外可达地址说明(公网 IP/宿主内网地址等,自由文本)
   egress_port_map?: string; // 端口映射说明(容器端口→宿主端口)
+  capability_level?: number; // 1..20（默认 20 Max CRS）
+  stealth_mode?: "off" | "balanced" | "strict"; // 正交潜行模式（默认 off）
 }
 
 // ---- 漏洞 IM 推送 ----

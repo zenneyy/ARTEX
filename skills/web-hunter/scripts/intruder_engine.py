@@ -141,6 +141,10 @@ def apply_payload_transform(value: str, transform: str | list | None) -> str:
         return "".join(f"\\u{ord(c):04x}" if not c.isalnum() else c for c in value)
     if t == "overlong_utf8_url":
         return "".join(f"%c0%{0x80 + ord(c):02x}" if ord(c) < 0x40 else f"%{ord(c):02x}" for c in value)
+    if t == "url_case_mix":
+        return "".join(f"%{ord(c):02x}" if i % 2 == 0 else f"%{ord(c):02X}" if not c.isalnum() else c.swapcase() for i, c in enumerate(value))
+    if t == "null_byte_pad":
+        return f"%00{value}%00"
     if t == "case_swap":
         return value.swapcase()
     if t == "chunked_comment":
@@ -500,9 +504,25 @@ def run_intruder_attack(config: dict) -> dict:
     oob_domain = str(config.get("oob_domain", "") or "")
     transform = config.get("transforms") or config.get("transform", "none") or "none"
     use_http2 = bool(config.get("use_http2", False) or str(config.get("http_version", "")).startswith("2"))
-    max_requests = max(1, min(int(config.get("max_requests") or 60), 250))
+    env_max_req = max(250, min(int(os.environ.get("ARTEX_INTRUDER_MAX_REQUESTS") or 2000), 5000))
+    max_requests = max(1, min(int(config.get("max_requests") or env_max_req), env_max_req))
     workers = max(1, min(int(config.get("workers") or 4), 12))
-    delay_ms = max(0, min(int(config.get("delay_ms") or 0), 5000))
+    stealth_mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
+    stealth_max_conc = int(os.environ.get("ARTEX_STEALTH_MAX_CONCURRENT") or 0)
+    if stealth_max_conc > 0:
+        workers = min(workers, stealth_max_conc)
+    rate_retries = max(1, min(int(os.environ.get("ARTEX_INTRUDER_RATE_RETRIES") or 5), 10))
+    delay_ms = max(0, min(int(config.get("delay_ms") or 0), 15000))
+    if stealth_mode != "off":
+        try:
+            st_rps = float(os.environ.get("ARTEX_STEALTH_MAX_RPS") or 0)
+            if st_rps > 0:
+                delay_ms = max(delay_ms, int(1000.0 / st_rps))
+        except Exception:
+            pass
+    stealth_backoff_min = max(250, int(os.environ.get("ARTEX_STEALTH_BACKOFF_MIN_MS") or 250))
+    stealth_backoff_max = max(5000, int(os.environ.get("ARTEX_STEALTH_BACKOFF_MAX_MS") or 10000))
+    jitter_pct = max(0, int(os.environ.get("ARTEX_STEALTH_JITTER_PCT") or 0))
     follow_redirects = bool(config.get("follow_redirects", False))
     allow_lab = bool(config.get("allow_private_lab", False))
     strict_dns = bool(config.get("strict_dns", False))
@@ -539,10 +559,14 @@ def run_intruder_attack(config: dict) -> dict:
     adapt_lock = threading.Lock()
 
     def _exec(idx: int, vec: dict) -> dict:
+        import random
         with rate_lock:
             cur_delay = dynamic_delay_ms[0]
             if cur_delay > 0:
-                wait = (cur_delay / 1000.0) - (time.monotonic() - last_send[0])
+                eff_delay = cur_delay
+                if jitter_pct > 0:
+                    eff_delay = cur_delay * random.uniform(0.7, 1.0 + jitter_pct / 100.0)
+                wait = (eff_delay / 1000.0) - (time.monotonic() - last_send[0])
                 if wait > 0:
                     time.sleep(wait)
                 last_send[0] = time.monotonic()
@@ -552,12 +576,15 @@ def run_intruder_attack(config: dict) -> dict:
             proxy_url=proxy_url, follow_redirects=follow_redirects,
             allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
         )
-        # Live mid-run adaptive reaction: AIMD pacing + bounded 429 replay & encoding rotation on 403/406 WAF blocks
+        # Live mid-run adaptive reaction: AIMD pacing + capability-scaled 429 replay & encoding rotation on 403/406 WAF blocks
         if resp["status_code"] == 429:
-            for _retry in range(2):
+            for _retry in range(rate_retries):
                 with rate_lock:
-                    dynamic_delay_ms[0] = min(5000.0, max(250.0, dynamic_delay_ms[0] * 1.5 + 150.0))
-                time.sleep(min(2.0, dynamic_delay_ms[0] / 1000.0))
+                    dynamic_delay_ms[0] = min(float(stealth_backoff_max), max(float(stealth_backoff_min), dynamic_delay_ms[0] * 1.5 + 150.0))
+                sleep_s = min(float(stealth_backoff_max) / 1000.0, dynamic_delay_ms[0] / 1000.0)
+                if jitter_pct > 0:
+                    sleep_s *= random.uniform(0.8, 1.0 + jitter_pct / 100.0)
+                time.sleep(sleep_s)
                 replay_resp = _send_single_probe(
                     vec["rendered"], target_host, target_port, use_https,
                     proxy_url=proxy_url, follow_redirects=follow_redirects,
@@ -566,11 +593,17 @@ def run_intruder_attack(config: dict) -> dict:
                 resp = replay_resp
                 if resp["status_code"] != 429:
                     with adapt_lock:
-                        if len(adapted_bypasses) < 20:
+                        if len(adapted_bypasses) < 40:
                             adapted_bypasses.append({"index": idx, "transform": "aimd_429_replay", "status_code": resp["status_code"]})
                     break
-        elif resp["status_code"] in (403, 406) and base_status not in (403, 406):
-            for alt_tx in ("double_url_encode", "chunked_comment", "unicode_fullwidth"):
+        elif 200 <= resp["status_code"] < 300:
+            with rate_lock:
+                if dynamic_delay_ms[0] > float(delay_ms):
+                    dynamic_delay_ms[0] = max(float(delay_ms), dynamic_delay_ms[0] * 0.5)
+
+        if resp["status_code"] in (403, 406) and base_status not in (403, 406):
+            tx_families = ("double_url_encode", "chunked_comment", "unicode_fullwidth", "url_case_mix", "null_byte_pad")
+            for alt_tx in tx_families:
                 alt_vals = [baselines[i] for i in range(len(baselines))]
                 for k_idx, orig_v in vec["payloads"].items():
                     if k_idx.isdigit():
@@ -581,10 +614,10 @@ def run_intruder_attack(config: dict) -> dict:
                     proxy_url=proxy_url, follow_redirects=follow_redirects,
                     allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
                 )
-                if alt_resp["status_code"] not in (0, 403, 406):
+                if alt_resp["status_code"] not in (0, 403, 406, 429):
                     resp = alt_resp
                     with adapt_lock:
-                        if len(adapted_bypasses) < 20:
+                        if len(adapted_bypasses) < 40:
                             adapted_bypasses.append({"index": idx, "transform": alt_tx, "status_code": alt_resp["status_code"]})
                     break
         body = resp["body"]

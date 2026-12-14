@@ -383,11 +383,11 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				receipt.PoVOutput = err.Error()
 			} else {
 				receipt.PoVOutput = fmt.Sprintf("PoV ExitCode: %d, Status: %s, Verified: %v", povReceipt.ExitCode, povReceipt.OracleStatus, povReceipt.Verified)
-				if !povReceipt.Verified {
+				if !povReceipt.Verified && povReceipt.OracleStatus == "EXPLOIT_FAILED" {
 					receipt.PoVNeutralized = true
 				} else {
 					receipt.PoVNeutralized = false
-					lastRepairFeedback = "POV_STILL_EXPLOITABLE:\n" + receipt.PoVOutput
+					lastRepairFeedback = fmt.Sprintf("POV_STILL_EXPLOITABLE_OR_UNVERIFIED (%s):\n%s", povReceipt.OracleStatus, receipt.PoVOutput)
 					_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 					_ = e.TxManager().RollbackTransaction(tx.ID)
 					if iter == maxIterations {

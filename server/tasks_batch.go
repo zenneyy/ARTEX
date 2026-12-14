@@ -23,9 +23,11 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 		} `json:"items"`
 		SharedGoal     string `json:"shared_goal"`
 		LLMProfileID   *int64 `json:"llm_profile_id"`
-		Autopilot      *bool              `json:"autopilot"`
-		TimeoutSeconds int                `json:"timeout_seconds"`
-		ProgramProfile *db.ProgramProfile `json:"program_profile,omitempty"`
+		Autopilot       *bool              `json:"autopilot"`
+		TimeoutSeconds  int                `json:"timeout_seconds"`
+		ProgramProfile  *db.ProgramProfile `json:"program_profile,omitempty"`
+		CapabilityLevel *int               `json:"capability_level,omitempty"`
+		StealthMode     *string            `json:"stealth_mode,omitempty"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求格式错误")
@@ -36,6 +38,23 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "program_profile 非法: "+err.Error())
 			return
 		}
+	}
+	capLevel := 0
+	if req.CapabilityLevel != nil {
+		if *req.CapabilityLevel < 0 || *req.CapabilityLevel > db.MaxCapabilityLevel {
+			writeErr(w, 400, "capability_level 必须在 0–20 之间")
+			return
+		}
+		capLevel = *req.CapabilityLevel
+	}
+	stealthMode := ""
+	if req.StealthMode != nil {
+		normSt, stErr := db.ValidateStealthModeInput(*req.StealthMode, true)
+		if stErr != nil {
+			writeErr(w, 400, stErr.Error())
+			return
+		}
+		stealthMode = normSt
 	}
 	if len(req.Items) == 0 {
 		writeErr(w, 400, "items 不能为空")
@@ -81,6 +100,8 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 			Name: strings.TrimSpace(it.Name), LLMProfileIDs: profiles,
 			TimeoutSeconds: timeout,
 			ProgramProfile: req.ProgramProfile,
+			CapabilityLevel: capLevel,
+			StealthMode:     stealthMode,
 		})
 		if err != nil {
 			msg := err.Error()

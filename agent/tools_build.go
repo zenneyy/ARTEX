@@ -384,7 +384,7 @@ func (t *ToolSet) buildSynthesizeHarness() actool.CoreTool {
 				args = append(args, in.ExtraSources...)
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("harness synthesizer execution failed: %v", err),
@@ -488,7 +488,10 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				in.OutDir = absOut
 			}
 			if in.MaxRepairRounds <= 0 {
-				in.MaxRepairRounds = 5
+				in.MaxRepairRounds = EffectiveCapabilityProfile(t.taskID).HarnessCompileRounds
+				if in.MaxRepairRounds <= 0 {
+					in.MaxRepairRounds = 5
+				}
 			}
 			doVerify := true
 			if in.VerifyViability != nil {
@@ -524,7 +527,7 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				args = append(args, "--sancov")
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Harness compiler repair loop failed: %v", err),
@@ -707,7 +710,7 @@ func (t *ToolSet) javaSynthesizeJazzerHarness() actool.CoreTool {
 				args = append(args, "--is-static")
 			}
 
-			out, err := runPythonTool(ctx, in.OutDir, args, nil)
+			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Jazzer harness synthesizer failed: %v", err),

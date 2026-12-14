@@ -69,6 +69,8 @@ type TaskBlackboard struct {
 	failureHydrated           bool
 	failureIntel              map[string]*HostIntelligenceEntry
 	warmTransferKeys          map[string]bool
+	lastAutoBreakthroughAt    time.Time
+	lastBreakthroughStrat     string
 }
 
 // NewTaskBlackboard initializes an empty TaskBlackboard.
@@ -254,6 +256,56 @@ func (tb *TaskBlackboard) ResetStagnation() {
 	defer tb.mu.Unlock()
 	tb.consecutiveStagnantRounds = 0
 	tb.lastProgressAt = time.Now()
+}
+
+var breakthroughStrategyCycle = []string{
+	"pivot_to_static_cpg",
+	"pivot_to_concolic_angr",
+	"pivot_to_grammar_fuzzing",
+	"pivot_to_auth_matrix_concurrency",
+	"pivot_to_burp_manual_repeater_and_oob",
+	"pivot_to_api_fuzzbrain",
+	"pivot_to_parser_differential",
+}
+
+// TryClaimAutoBreakthrough debounces planner-side StatePlateauBreaking auto-execution so
+// it never spams duplicate breakthrough workers every planner tick while a prior breakthrough is
+// running or inside cooldown, rotating away from the last tried strategy cleanly.
+func (tb *TaskBlackboard) TryClaimAutoBreakthrough(ts *db.ExplorationStore, preferred string) (string, bool) {
+	if tb == nil {
+		return "", false
+	}
+	if ts != nil {
+		if intents, err := ts.ListByKind(db.KindIntent, 100); err == nil {
+			for _, it := range intents {
+				if it == nil || (it.State != "open" && it.State != "running") {
+					continue
+				}
+				if strings.Contains(string(it.Payload), "[OODA Plateau Breakthrough:") {
+					return "", false
+				}
+			}
+		}
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	if !tb.lastAutoBreakthroughAt.IsZero() && time.Since(tb.lastAutoBreakthroughAt) < 20*time.Second {
+		return "", false
+	}
+	chosen := strings.TrimSpace(preferred)
+	if chosen == "" || chosen == "maintain_vector" || chosen == tb.lastBreakthroughStrat {
+		startIdx := 0
+		for i, s := range breakthroughStrategyCycle {
+			if s == tb.lastBreakthroughStrat {
+				startIdx = (i + 1) % len(breakthroughStrategyCycle)
+				break
+			}
+		}
+		chosen = breakthroughStrategyCycle[startIdx]
+	}
+	tb.lastAutoBreakthroughAt = time.Now()
+	tb.lastBreakthroughStrat = chosen
+	return chosen, true
 }
 
 // StagnationInfo computes current stagnation metrics.
@@ -542,15 +594,20 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			return false
 		}
 		if isOpenWorldClass(to) {
-			// Chain enabler/access-building primitives into open-world goal classes, without letting
-			// unrelated top-level goal classes (e.g. WEB3_DEFI) swallow each other arbitrarily.
+			if from == ClassWeb3DeFi {
+				return false
+			}
+			// Chain enabler/access-building and RCE primitives into open-world goal classes, plus
+			// causally compatible Web/Infra/Logic transitions (without letting Web3DeFi bleed into Web2).
 			switch from {
 			case ClassInfoLeak, ClassArbitraryRead, ClassSSRFPivot, ClassAuthBypass,
 				ClassCredentialReuse, ClassXSS, ClassPrivEsc, ClassMemoryCorruption,
-				ClassArbitraryWrite, ClassLateralMovement:
-				return true
+				ClassArbitraryWrite, ClassLateralMovement, ClassCodeExecution,
+				ClassSmugglingDesync, ClassCachePoisoning, ClassRaceCondition,
+				ClassBusinessLogic, ClassCryptoWeakness, ClassAIInjection:
+				return to != ClassWeb3DeFi || from == ClassBusinessLogic || from == ClassCryptoWeakness
 			default:
-				return false
+				return to != ClassWeb3DeFi && !isOpenWorldClass(from)
 			}
 		}
 		switch from {
@@ -577,6 +634,9 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		case ClassRaceCondition, ClassBusinessLogic, ClassSmugglingDesync, ClassCachePoisoning, ClassCryptoWeakness, ClassAIInjection, ClassWeb3DeFi, ClassCustomAnomaly:
 			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot
 		default:
+			if strings.Contains(strings.ToUpper(string(from)), "ESCAPE") {
+				return to == ClassLateralMovement || to == ClassPrivEsc
+			}
 			// Open-world fallback: any custom UPPER_SNAKE_CASE primitive can chain upward into impact classes.
 			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite
 		}

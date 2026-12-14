@@ -358,6 +358,16 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 			}
 
 			host := extractHostFromRawURL(scopeURL)
+			if capProf := EffectiveCapabilityProfile(t.taskID); capProf.StealthSuppressBrute {
+				switch toolName {
+				case "feroxbuster", "ffuf", "gobuster", "dirb", "dirsearch":
+					return jsonResult(map[string]any{
+						"status": "stealth_suppressed",
+						"tool":   toolName,
+						"error":  "Stealth Mode 抑制高噪目录爆破；请优先使用 passive/gau/waybackurls/katana/JS 审计。",
+					})
+				}
+			}
 			prof := opsec.ActiveProfileForTarget(t.taskID, host)
 			var args []string
 			switch toolName {
@@ -397,7 +407,7 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 			res, execErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 				Program:    binPath,
 				Args:       args,
-				Env:        t.buildCLIProxyEnv(),
+				Env:        t.buildCLIProxyEnvForProfile(prof),
 				WorkingDir: t.runDir,
 				Timeout:    60 * time.Second,
 			})
@@ -888,10 +898,11 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 			}
 			args = append(args, safeExtra...)
 
+			prof := opsec.ActiveProfileForTarget(t.taskID, extractHostFromRawURL(normalizeHexStrikeScopeURL(in.Target)))
 			res, execErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 				Program:    binPath,
 				Args:       args,
-				Env:        t.buildCLIProxyEnv(),
+				Env:        t.buildCLIProxyEnvForProfile(prof),
 				WorkingDir: t.runDir,
 				Timeout:    90 * time.Second,
 			})

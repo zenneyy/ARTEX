@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
 )
@@ -59,8 +60,13 @@ type TaskDTO struct {
 	LLMFailoverReason  string             `json:"llm_failover_reason,omitempty"`
 	SourceTaskIDs      []string           `json:"source_task_ids"`
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
-	CompanyIDs         []int64            `json:"company_ids"`
-	CoverageEnabled    bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	CompanyIDs               []int64            `json:"company_ids"`
+	CoverageEnabled          bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
+	CapabilityLevel          int                `json:"capability_level,omitempty"`
+	EffectiveCapabilityLevel int                `json:"effective_capability_level"`
+	CapabilityTier           string             `json:"capability_tier,omitempty"`
+	StealthMode              string             `json:"stealth_mode,omitempty"`
+	EffectiveStealthMode     string             `json:"effective_stealth_mode"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -109,6 +115,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		sourceIDs = append(sourceIDs, i64s(id))
 	}
 	profileIDs := append(make([]int64, 0, len(llmState.ProfileIDs)), llmState.ProfileIDs...)
+	tid, _ := strconv.ParseInt(t.ID, 10, 64)
+	effCap := agent.EffectiveCapabilityProfile(tid)
 	return TaskDTO{
 		ID:                 t.ID,
 		ExplorationID:      t.ExpID,
@@ -131,9 +139,14 @@ func taskDTO(t *Task, status string) TaskDTO {
 		ActiveLLMProfileID: llmState.ActiveID,
 		LLMFailoverState:   llmState.FailoverState,
 		LLMFailoverReason:  llmState.FailoverReason,
-		SourceTaskIDs:      sourceIDs,
-		CompanyIDs:         lifecycle.CompanyIDs,
-		CoverageEnabled:    t.CoverageEnabled,
+		SourceTaskIDs:            sourceIDs,
+		CompanyIDs:               lifecycle.CompanyIDs,
+		CoverageEnabled:          t.CoverageEnabled,
+		CapabilityLevel:          t.CapabilityLevel,
+		EffectiveCapabilityLevel: effCap.Level,
+		CapabilityTier:           effCap.Tier,
+		StealthMode:              t.StealthMode,
+		EffectiveStealthMode:     effCap.StealthMode,
 	}
 }
 

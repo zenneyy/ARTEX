@@ -130,6 +130,12 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			}
 
 			host := extractHostFromRawURL(scopeURL)
+			if capProf := EffectiveCapabilityProfile(t.taskID); capProf.StealthSuppressBrute {
+				switch toolName {
+				case "ffuf", "feroxbuster", "gobuster", "dirb", "dirsearch":
+					return toolError("【Stealth Mode 降噪拦截】已抑制高频目录爆破工具 " + toolName + "；请改用被动流量、JS 静态路由审计、OpenAPI 契约解析或 web_crawl_spa 发现端点。"), nil
+				}
+			}
 			tb := GetTaskBlackboard(t.taskID)
 			hostIntel := tb.QueryHostIntelligence(host, scopeURL)
 			plan := RecommendAdaptiveCLIParams(host, scopeURL, tb)

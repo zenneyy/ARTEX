@@ -385,7 +385,18 @@ func RunHTTPDesyncCRLF(ctx context.Context, client *http.Client, targetURL, para
 		}
 	}
 	if wafBlocked {
-		for _, inj := range []string{"1%250d%250a" + canaryHdr + ": " + token, "1%e5%98%8a%e5%98%8d" + canaryHdr + ": " + token} {
+		seenCRLF := map[string]bool{
+			"1%250d%250a" + canaryHdr + ": " + token: true,
+			"1%e5%98%8a%e5%98%8d" + canaryHdr + ": " + token: true,
+		}
+		crlfWAF := []string{"1%250d%250a" + canaryHdr + ": " + token, "1%e5%98%8a%e5%98%8d" + canaryHdr + ": " + token}
+		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		for wave := 0; wave < maxWaves; wave++ {
+			for _, av := range adaptiveWAFPayloadsWave("crlf", spec, token, canaryHdr+": "+token, wave, seenCRLF) {
+				crlfWAF = append(crlfWAF, av)
+			}
+		}
+		for _, inj := range crlfWAF {
 			st, _, hdr, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
 			if err != nil || hdr == nil {
 				continue

@@ -174,7 +174,16 @@ type Engine struct {
 	blockedRecoverCnt sync.Map // intentID -> int
 }
 
-const maxBlockedAutoRecover = 4
+const maxBlockedAutoRecover = 16
+
+func (e *Engine) blockedAutoRecoverLimit(taskID string) int {
+	if tid, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64); err == nil && tid > 0 {
+		if v := agent.EffectiveCapabilityProfile(tid).MaxBlockedAutoRecover; v > 0 {
+			return v
+		}
+	}
+	return maxBlockedAutoRecover
+}
 
 // SetLLMCooldownResolver supplies the earliest recovering LLM profile timestamp from llmpool.Registry.
 func (e *Engine) SetLLMCooldownResolver(fn func() time.Time) { e.llmCooldownUntil = fn }
@@ -773,6 +782,7 @@ type steerHooks struct {
 	emptyExhausted        *atomic.Bool
 	zeroToolStreak        *atomic.Int64
 	repeatExhausted       *atomic.Bool
+	toolUsed              *atomic.Bool
 	requireToolBeforeStop bool
 }
 
@@ -854,6 +864,9 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 }
 
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+	if h.toolUsed != nil {
+		h.toolUsed.Store(true)
+	}
 	if h.inner != nil {
 		h.inner.PostToolUse(ctx, name, input, result, isErr)
 	}
@@ -1407,8 +1420,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 					return
 				}
 				if bNodes, bErr := t.Store.ListByKind(db.KindIntent, 100); bErr == nil {
+					maxRecover := e.blockedAutoRecoverLimit(t.ID)
 					for _, bn := range bNodes {
-						if bn != nil && bn.State == "blocked" && isRecoverableBlockedReason(bn.BlockedReason) && e.intentRecoverCount(bn) < maxBlockedAutoRecover {
+						if bn != nil && bn.State == "blocked" && isRecoverableBlockedReason(bn.BlockedReason) && e.intentRecoverCount(bn) < maxRecover {
 							log.Printf("[goalless] task %s 存在可恢复阻塞意图 #%d (%s)，暂缓标 done", t.ID, bn.ID, bn.BlockedReason)
 							return
 						}
@@ -1677,15 +1691,16 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		_, _ = t.Store.ConsumeIntentSteers(iid)
 	}
 	hooks := steerHooks{
-		inner:           t.Guard.Hooks(),
-		drain:           func() (string, bool) { return e.drainSteer(iid) },
-		nudges:          &atomic.Int64{},
-		limit:           e.emptyTurnNudgeLimit(),
-		label:           label,
-		repeats:         newRepeatTracker(),
+		inner:                 t.Guard.Hooks(),
+		drain:                 func() (string, bool) { return e.drainSteer(iid) },
+		nudges:                &atomic.Int64{},
+		limit:                 e.emptyTurnNudgeLimit(),
+		label:                 label,
+		repeats:               newRepeatTracker(),
 		emptyExhausted:        &atomic.Bool{},
 		zeroToolStreak:        &atomic.Int64{},
 		repeatExhausted:       &atomic.Bool{},
+		toolUsed:              &atomic.Bool{},
 		requireToolBeforeStop: true,
 	}
 	if budgetCfg.HardMode {
@@ -1821,6 +1836,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		// Never mark a thinking-only empty-turn exhaustion as "done": treat as recoverable block.
 		state = "blocked"
 		err = errors.New("empty_turn: exhausted empty-turn nudges with zero writes")
+	case hooks.limit > 0 && hooks.requireToolBeforeStop && hooks.toolUsed != nil && !hooks.toolUsed.Load() && hooks.nudges != nil && hooks.nudges.Load() > 0 && wrote.Total() == 0 && reason == harness.ReasonCompleted:
+		// PostToolUse never fired even after Stop nudge: norma stopHookActive ended the turn early.
+		// Classify as recoverable empty turn instead of marking an untouched intent "done".
+		state = "blocked"
+		err = errors.New("empty_turn: worker exited after nudge without executing any tool")
 	case reason == harness.ReasonMaxTurns:
 		state = "exhausted"
 		log.Printf("[worker %s] intent %d 撞步数上限(exhausted)，本次写回 %s", name, intent.ID, wrote)
@@ -1831,9 +1851,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
 	} else if state == "blocked" && err != nil {
+		isZeroToolStop := hooks.limit > 0 && hooks.requireToolBeforeStop && hooks.toolUsed != nil && !hooks.toolUsed.Load() && hooks.nudges != nil && hooks.nudges.Load() > 0 && wrote.Total() == 0
 		if hooks.repeatExhausted != nil && hooks.repeatExhausted.Load() && wrote.Total() == 0 {
 			_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedStalledRepeat)
-		} else if hooks.emptyExhausted != nil && hooks.emptyExhausted.Load() && wrote.Total() == 0 {
+		} else if ((hooks.emptyExhausted != nil && hooks.emptyExhausted.Load()) || isZeroToolStop) && wrote.Total() == 0 {
 			if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
 				agent.GetTaskBlackboard(tid).RecordFailure(agent.FailureClassification{
 					Class:     agent.FailEmptyTurn,
@@ -2145,7 +2166,8 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 				cnt = ci
 			}
 		}
-		if cnt >= maxBlockedAutoRecover {
+		maxRecover := e.blockedAutoRecoverLimit(t.ID)
+		if cnt >= maxRecover {
 			continue
 		}
 
@@ -2158,13 +2180,15 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			if e.onRotateEgress != nil {
 				_ = e.onRotateEgress(t.ID, host, reason)
 			}
-			switch cnt {
+			switch cnt % 4 {
 			case 0:
-				steerMsg = "[闭环自愈-策略#1] 已轮换出口代理与 TLS/UA 指纹；请优先尝试编码变形、参数结构调整或协议头调整重试该意图。"
+				steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 已轮换出口代理与 TLS/UA 指纹；请优先尝试编码变形、参数结构调整或协议头调整重试该意图。", cnt+1)
 			case 1:
-				steerMsg = "[闭环自愈-策略#2] 常规编码仍受阻；请切换 Content-Type (JSON/XML/Multipart 解析差异) 与分块传输/HTTP 方法重试。"
+				steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 常规编码仍受阻；请切换 Content-Type (JSON/XML/Multipart 解析差异) 与分块传输/HTTP 方法重试。", cnt+1)
+			case 2:
+				steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 请切换替代接口/WebSocket/GraphQL 入口点或改由原生并发/FuzzBrain 差分子网继续推进，禁止重复原请求。", cnt+1)
 			default:
-				steerMsg = "[闭环自愈-策略#3] 请切换替代接口/WebSocket/GraphQL 入口点或改由原生并发/FuzzBrain 差分子网继续推进，禁止重复原请求。"
+				steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 请尝试 HTTP/2 vs HTTP/1.1 协议降级/走私路由及浏览器上下文实测，正交切换检测平面后重试。", cnt+1)
 			}
 			shouldReopen = true
 		case db.IntentBlockedRateLimited:
@@ -2253,10 +2277,11 @@ func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard,
 			GoalPrimitiveID string `json:"goal_primitive_id"`
 		}
 		_ = json.Unmarshal(it.Payload, &ip)
-		if ip.GoalPrimitiveID != "" && (it.State == "done" || it.State == "failed") && tb != nil {
+		isTerminalAttempt := it.State == "done" || it.State == "failed" || it.State == "exhausted" || it.State == "stopped"
+		if ip.GoalPrimitiveID != "" && isTerminalAttempt && tb != nil {
 			tb.MarkChainSettled(ip.GoalPrimitiveID)
 		}
-		if it.State != "done" && it.State != "failed" && it.State != "open" && it.State != "running" && it.State != "blocked" && it.State != "paused" {
+		if !isTerminalAttempt && it.State != "open" && it.State != "running" && it.State != "blocked" && it.State != "paused" {
 			continue
 		}
 		if ip.GoalPrimitiveID == primID ||

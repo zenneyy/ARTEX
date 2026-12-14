@@ -25,8 +25,16 @@ import (
 // StartProxyPoolHealthCheck launches the background probe loop. It is a no-op
 // when the interval is 0 (health check disabled).
 func (m *Manager) StartProxyPoolHealthCheck() {
+	m.StartProxyPoolHealthCheckWithContext(context.Background())
+}
+
+// StartProxyPoolHealthCheckWithContext launches a context-cancellable background proxy probe loop.
+func (m *Manager) StartProxyPoolHealthCheckWithContext(ctx context.Context) {
 	if m == nil || m.pg == nil {
 		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	interval := time.Duration(intSetting(m.pg, settingProxyHealthMinutes, defaultProxyHealthMinutes)) * time.Minute
 	if interval <= 0 {
@@ -34,11 +42,22 @@ func (m *Manager) StartProxyPoolHealthCheck() {
 		return
 	}
 	go func() {
-		// 启动延迟：避开进程刚起来的流量高峰，也给 hostd/traffic 代理留出时间。
-		time.Sleep(90 * time.Second)
+		initTimer := time.NewTimer(90 * time.Second)
+		select {
+		case <-ctx.Done():
+			initTimer.Stop()
+			return
+		case <-initTimer.C:
+		}
 		for {
 			m.RunProxyPoolHealthCheck()
-			time.Sleep(interval)
+			t := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+			}
 		}
 	}()
 }

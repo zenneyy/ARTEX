@@ -118,12 +118,12 @@ func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, ar
 		tripBurpCircuit(t, mcpTool, err.Error()+" "+string(out))
 		return out, err
 	}
-	if mcpTool != "burp_status" && len(out) > 0 {
+	if len(out) > 0 {
 		var probeDoc map[string]any
 		if json.Unmarshal(out, &probeDoc) == nil && probeDoc != nil {
 			stStr, _ := probeDoc["status"].(string)
 			errStr, _ := probeDoc["error"].(string)
-			if strings.EqualFold(stStr, "diagnostic") || strings.EqualFold(stStr, "error") || strings.TrimSpace(errStr) != "" {
+			if strings.EqualFold(stStr, "diagnostic") || strings.EqualFold(stStr, "error") || strings.EqualFold(stStr, "offline") || strings.EqualFold(stStr, "unreachable") || strings.TrimSpace(errStr) != "" {
 				reason := strings.TrimSpace(errStr)
 				if reason == "" {
 					reason, _ = probeDoc["message"].(string)
@@ -133,6 +133,12 @@ func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, ar
 				}
 				tripBurpCircuit(t, mcpTool, reason)
 				return out, fmt.Errorf("burp MCP %s returned %s: %s", mcpTool, stStr, reason)
+			}
+			if mcpTool == "burp_status" && stStr != "" &&
+				!strings.EqualFold(stStr, "ok") && !strings.EqualFold(stStr, "connected") &&
+				!strings.EqualFold(stStr, "healthy") && !strings.EqualFold(stStr, "running") &&
+				!strings.EqualFold(stStr, "ready") {
+				return out, nil
 			}
 		}
 	}
@@ -3647,7 +3653,7 @@ func (t *ToolSet) applyNativeRepeaterMacroChain(ctx context.Context, rawRequest 
 			}
 		} else if jf, _ := rule["json_field"].(string); jf != "" {
 			var parsed any
-			if json.Unmarshal([]byte(preDoc.Response.Body), &parsed) == nil {
+			if json.Unmarshal([]byte(respBody), &parsed) == nil {
 				cur := parsed
 				for _, part := range strings.Split(jf, ".") {
 					if mp, ok2 := cur.(map[string]any); ok2 {

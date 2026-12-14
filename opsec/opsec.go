@@ -106,6 +106,8 @@ var identityPresets = []IdentityProfile{
 	},
 }
 
+	var targetLastIdx = map[int64]int{}
+
 var (
 	targetProfileMu  sync.RWMutex
 	targetProfileIdx = map[string]int{}
@@ -116,10 +118,17 @@ func targetProfileKey(taskID int64, host string) string {
 }
 
 // ActiveProfileForTarget returns the currently selected IdentityProfile for (taskID, host),
-// defaulting to index 0 (DefaultUserAgent Chrome/131 Windows).
+// preserving strict per-host isolation when host is non-empty and falling back to the
+// task's most recently rotated preset when host is empty (e.g. Bash/Python child envs).
 func ActiveProfileForTarget(taskID int64, host string) IdentityProfile {
+	normHost := strings.ToLower(strings.TrimSpace(host))
 	targetProfileMu.RLock()
-	idx := targetProfileIdx[targetProfileKey(taskID, host)]
+	idx, ok := targetProfileIdx[targetProfileKey(taskID, normHost)]
+	if !ok && normHost == "" && taskID > 0 {
+		if lastIdx, lok := targetLastIdx[taskID]; lok {
+			idx = lastIdx
+		}
+	}
 	targetProfileMu.RUnlock()
 	if idx < 0 || idx >= len(identityPresets) {
 		idx = 0
@@ -127,12 +136,16 @@ func ActiveProfileForTarget(taskID int64, host string) IdentityProfile {
 	return identityPresets[idx]
 }
 
-// RotateTargetProfile advances (taskID, host) to the next coherent header/TLS preset and returns it.
+// RotateTargetProfile advances (taskID, host) to the next coherent header/TLS preset and returns it,
+// without mutating other explicit host keys.
 func RotateTargetProfile(taskID int64, host string) IdentityProfile {
 	k := targetProfileKey(taskID, host)
 	targetProfileMu.Lock()
 	next := (targetProfileIdx[k] + 1) % len(identityPresets)
 	targetProfileIdx[k] = next
+	if taskID > 0 {
+		targetLastIdx[taskID] = next
+	}
 	targetProfileMu.Unlock()
 	return identityPresets[next]
 }

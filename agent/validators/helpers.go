@@ -59,23 +59,81 @@ func strictCSP(csp string) bool {
 	return true
 }
 
-// customPayloadsOf prepends caller-supplied payloads before built-ins, deduplicating cleanly.
+// customPayloadsOf prepends caller-supplied CustomPayloads and FailureMemory WarmPayloads before built-ins, deduplicating cleanly.
 func customPayloadsOf(spec TargetSpec, defaults []string) []string {
-	if len(spec.CustomPayloads) == 0 {
+	if len(spec.CustomPayloads) == 0 && len(spec.WarmPayloads) == 0 {
 		return defaults
 	}
-	seen := make(map[string]bool, len(spec.CustomPayloads)+len(defaults))
-	out := make([]string, 0, len(spec.CustomPayloads)+len(defaults))
+	seen := make(map[string]bool, len(spec.WarmPayloads)+len(spec.CustomPayloads)+len(defaults))
+	out := make([]string, 0, len(spec.WarmPayloads)+len(spec.CustomPayloads)+len(defaults))
 	for _, cp := range spec.CustomPayloads {
 		if cp != "" && !seen[cp] {
 			seen[cp] = true
 			out = append(out, cp)
 		}
 	}
+	for _, wp := range spec.WarmPayloads {
+		if wp != "" && !seen[wp] {
+			seen[wp] = true
+			out = append(out, wp)
+		}
+	}
 	for _, d := range defaults {
 		if d != "" && !seen[d] {
 			seen[d] = true
 			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func maxWaveCount(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	if def > 0 {
+		return def
+	}
+	return 1
+}
+
+// adaptiveWAFPayloadsWave generates progressive, deduplicated evasion variants for waveIdx (0..N).
+func adaptiveWAFPayloadsWave(vulnClass string, spec TargetSpec, token, baseVal string, waveIdx int, seen map[string]bool) []string {
+	if seen == nil {
+		seen = map[string]bool{}
+	}
+	vendor := wafVendorOrGeneric(spec.WAFVendor)
+	if waveIdx >= 3 && vendor != "generic" {
+		vendor = "generic"
+	}
+	cands := payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+		VulnClass: vulnClass,
+		WAFVendor: vendor,
+		Nonce:     token,
+		BaseValue: baseVal,
+	})
+	encodings := []string{"", "double_url", "unicode_fullwidth", "chunked_comment", "html_entity_dec", "url_case_mix"}
+	var out []string
+	if waveIdx == 0 {
+		for _, c := range cands {
+			if c.Payload != "" && !seen[c.Payload] {
+				seen[c.Payload] = true
+				out = append(out, c.Payload)
+			}
+		}
+		return out
+	}
+	enc := encodings[waveIdx%len(encodings)]
+	for _, c := range cands {
+		p := c.Payload
+		if enc != "" {
+			if tp := payload.TransformWebPayload(p, enc); tp != "" {
+				p = tp
+			}
+		}
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
 		}
 	}
 	return out

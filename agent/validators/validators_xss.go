@@ -103,8 +103,26 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 	matchedPayload := payloads[0]
 
 	evalPayloads := payloads
-	triedAdaptiveWAF := false
-	triedCSPByass := false
+	wafWavesDone := 0
+	maxWAFWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+	cspWavesDone := 0
+	maxCSPWaves := maxWaveCount(spec.AdaptiveCSPWaves, 1)
+	maxDOMCands := maxWaveCount(spec.DOMCandidates, 1)
+	seenEval := make(map[string]bool, len(evalPayloads)+16)
+	for _, ep := range evalPayloads {
+		seenEval[ep] = true
+	}
+	var rawCandidates []string
+	addRawCandidate := func(p string) {
+		for _, ex := range rawCandidates {
+			if ex == p {
+				return
+			}
+		}
+		if len(rawCandidates) < maxDOMCands {
+			rawCandidates = append(rawCandidates, p)
+		}
+	}
 	for idx := 0; idx < len(evalPayloads); idx++ {
 		v := evalPayloads[idx]
 		status, body, hdr, _, err := doSpecProbe(ctx, client, targetURL, param, v, spec)
@@ -118,11 +136,11 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 		}
 		if isWAFBlockStatus(status) {
 			wafBlocked = true
-			if !triedAdaptiveWAF && len(spec.CustomPayloads) == 0 {
-				triedAdaptiveWAF = true
-				for _, av := range adaptiveWAFPayloads("xss", spec, marker, "") {
+			if wafWavesDone < maxWAFWaves && len(spec.CustomPayloads) == 0 {
+				for _, av := range adaptiveWAFPayloadsWave("xss", spec, marker, "", wafWavesDone, seenEval) {
 					evalPayloads = append(evalPayloads, av)
 				}
+				wafWavesDone++
 			}
 			probes = append(probes, ProbeResult{Name: name, Injected: v, Detail: "触发 WAF/限流拦截 (" + itoa(status) + ")，切入自适应 WAF 绕过变异"})
 			continue
@@ -166,6 +184,7 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 			if isRaw {
 				rawReflection = true
 				matchedPayload = v
+				addRawCandidate(v)
 				csp := hdr.Get("Content-Security-Policy")
 				strict = strictCSP(csp)
 				probes = append(probes, ProbeResult{
@@ -176,10 +195,12 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 					),
 				})
 				if !strict {
-					break
+					if !xo.Browser || len(rawCandidates) >= maxDOMCands {
+						break
+					}
+					continue
 				}
-				if !triedCSPByass && len(spec.CustomPayloads) == 0 {
-					triedCSPByass = true
+				if cspWavesDone < maxCSPWaves && len(spec.CustomPayloads) == 0 {
 					for _, cand := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
 						VulnClass: "xss",
 						CSPHeader: csp,
@@ -187,9 +208,21 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 						Nonce:     marker,
 					}) {
 						if strings.Contains(cand.Technique, "csp_") || strings.Contains(cand.Technique, "dom_clobber") || strings.Contains(cand.Technique, "iframe_srcdoc") {
-							evalPayloads = append(evalPayloads, cand.Payload)
+							p := cand.Payload
+							if cspWavesDone > 0 {
+								if enc := ([]string{"", "double_url", "unicode_fullwidth", "html_entity_dec", "chunked_comment"})[cspWavesDone%5]; enc != "" {
+									if tp := payload.TransformWebPayload(p, enc); tp != "" {
+										p = tp
+									}
+								}
+							}
+							if p != "" && !seenEval[p] {
+								seenEval[p] = true
+								evalPayloads = append(evalPayloads, p)
+							}
 						}
 					}
+					cspWavesDone++
 				}
 				continue
 			}
@@ -206,39 +239,50 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 	switch {
 	case rawReflection:
 		if xo.Browser {
-			execURL := targetURL
+			candsToRun := rawCandidates
+			if len(candsToRun) == 0 {
+				candsToRun = []string{matchedPayload}
+			}
+			var lastBres BrowserExecResult
 			paramIn := strings.ToLower(strings.TrimSpace(spec.ParamIn))
-			if paramIn == "" || paramIn == "query" {
-				if u, err := injectSpec(targetURL, param, matchedPayload, spec.RawQueryPreserve); err == nil {
-					execURL = u
+			for _, candPayload := range candsToRun {
+				execURL := targetURL
+				if paramIn == "" || paramIn == "query" {
+					if u, err := injectSpec(targetURL, param, candPayload, spec.RawQueryPreserve); err == nil {
+						execURL = u
+					}
+				}
+				bres := ProbeBrowserSpec(ctx, BrowserExecRequest{
+					ProbeURL: execURL,
+					ProxyURL: xo.ProxyURL,
+					Method:   spec.Method,
+					ParamIn:  paramIn,
+					Param:    param,
+					Payload:  candPayload,
+					Canary:   marker,
+					BaseBody: spec.BaseBody,
+					Headers:  spec.Headers,
+				})
+				lastBres = bres
+				probes = append(probes, ProbeResult{
+					Name: "browser_exec", Injected: candPayload, Hit: bres.Executed, Detail: bres.Detail,
+				})
+				if bres.Executed {
+					note := "浏览器执行断言通过：alert() 真实触发，XSS 执行级证据完整。"
+					if strict {
+						note = "浏览器执行断言通过（CSP 绕过执行确认）：strict CSP 下 alert()/DOM sink 仍真实触发。"
+					}
+					return finalizeResultFlags(joinProbes("xss", token, probes, note), wafBlocked, rateLimited)
+				}
+				if bres.Skipped {
+					break
 				}
 			}
-			bres := ProbeBrowserSpec(ctx, BrowserExecRequest{
-				ProbeURL: execURL,
-				ProxyURL: xo.ProxyURL,
-				Method:   spec.Method,
-				ParamIn:  paramIn,
-				Param:    param,
-				Payload:  matchedPayload,
-				Canary:   marker,
-				BaseBody: spec.BaseBody,
-				Headers:  spec.Headers,
-			})
-			probes = append(probes, ProbeResult{
-				Name: "browser_exec", Injected: matchedPayload, Hit: bres.Executed, Detail: bres.Detail,
-			})
-			if bres.Executed {
-				note := "浏览器执行断言通过：alert() 真实触发，XSS 执行级证据完整。"
-				if strict {
-					note = "浏览器执行断言通过（CSP 绕过执行确认）：strict CSP 下 alert()/DOM sink 仍真实触发。"
-				}
-				return finalizeResultFlags(joinProbes("xss", token, probes, note), wafBlocked, rateLimited)
-			}
-			if bres.Skipped {
+			if lastBres.Skipped {
 				r := joinProbes("xss", token, probes, "")
 				r.Verdict = VerdictWarn
 				r.Marker = ""
-				r.Note = "反射确认但执行断言跳过（" + bres.Detail + "）。"
+				r.Note = "反射确认但执行断言跳过（" + lastBres.Detail + "）。"
 				return finalizeResultFlags(r, wafBlocked, rateLimited)
 			}
 			if strict {

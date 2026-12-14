@@ -2,18 +2,21 @@
 
 import * as React from "react";
 
-import { CpuIcon, DatabaseIcon, FlaskConicalIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon, WalletIcon } from "lucide-react";
+import { CpuIcon, DatabaseIcon, FlaskConicalIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon, SlidersHorizontalIcon, WalletIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
+import { capabilityTierLabel, normalizeGlobalCapabilityLevel, normalizeStealthMode, resolveCapabilityProfile, type StealthMode } from "@/lib/capability";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
 
@@ -84,6 +87,10 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // 实验功能:noa 上下文压缩(默认关)。
   const [noaCompaction, setNoaCompaction] = React.useState(false);
+  // 闭环能力等级（1..20，默认 20 Max CRS）+ 正交潜行模式（off | balanced | strict）
+  const [capabilityLevel, setCapabilityLevel] = React.useState<number>(20);
+  const [stealthMode, setStealthMode] = React.useState<StealthMode>("off");
+  const [savingCapability, setSavingCapability] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
@@ -123,7 +130,27 @@ export default function SystemSettingsPage() {
     setTaskBudgetUSD(String(s.task_budget_usd ?? 0));
     setTaskBudgetMinutes(String(s.task_budget_minutes ?? 0));
     setTaskBudgetWarnPct(String(s.task_budget_warn_pct ?? 80));
+    setCapabilityLevel(normalizeGlobalCapabilityLevel(s.capability_level ?? 20));
+    setStealthMode(normalizeStealthMode(s.stealth_mode ?? "off"));
   }, []);
+
+  const saveCapabilityProfile = () => {
+    const lvl = normalizeGlobalCapabilityLevel(capabilityLevel);
+    setSavingCapability(true);
+    api
+      .setSettings({ capability_level: lvl, stealth_mode: stealthMode })
+      .then((s) => {
+        apply(s);
+        toast.success(`闭环能力等级 (${lvl}/20 · Stealth: ${stealthMode}) 已保存`);
+      })
+      .catch((e) => toast.error(e instanceof Error ? e.message : String(e)))
+      .finally(() => setSavingCapability(false));
+  };
+
+  const resolvedCapability = React.useMemo(
+    () => resolveCapabilityProfile(capabilityLevel, stealthMode),
+    [capabilityLevel, stealthMode],
+  );
 
   const saveWorkers = () => {
     const n = Number(workers);
@@ -1071,6 +1098,91 @@ export default function SystemSettingsPage() {
         </Card>
 
         <ResourceCard className="order-26 lg:col-span-2" />
+
+        <Card className="order-23 lg:col-span-2">
+          <CardHeader>
+            <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
+              <span className="flex items-center gap-2">
+                <SlidersHorizontalIcon className="size-4" />
+                闭环能力等级 (1–20) 与正交潜行模式
+              </span>
+              <div className="flex items-center gap-2">
+                <Badge variant={resolvedCapability.level >= 18 ? "default" : "secondary"}>
+                  Lv.{resolvedCapability.level} · {capabilityTierLabel(resolvedCapability.tier)}
+                </Badge>
+                <Badge variant={stealthMode === "off" ? "outline" : "secondary"} className="gap-1">
+                  <ShieldCheckIcon className="size-3" />
+                  Stealth: {stealthMode}
+                </Badge>
+              </div>
+            </CardTitle>
+            <CardDescription>
+              控制全链路 <b>Attempt → Observe → Adapt → Re-Execute</b> 闭环预算上限（默认 <b>20 = Max CRS 策略穷尽</b>，仅在真实授权边界或不可恢复重复时止步）。
+              正交 <b>Stealth Mode</b> 仅调整并发速率、请求抖动与噪声抑制，<b>永不削弱</b>漏洞挖掘与利用链深度；任务创建时可按单任务覆盖。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="flex flex-col gap-2 rounded-lg border p-3">
+                <div className="flex items-center justify-between text-sm">
+                  <Label className="font-medium">Capability Level（1–20）</Label>
+                  <span className="font-mono text-xs text-muted-foreground">
+                    {capabilityLevel} / 20 ({capabilityTierLabel(resolvedCapability.tier)})
+                  </span>
+                </div>
+                <Slider
+                  min={1}
+                  max={20}
+                  step={1}
+                  value={[capabilityLevel]}
+                  disabled={!loaded || savingCapability}
+                  onValueChange={(v) => setCapabilityLevel(normalizeGlobalCapabilityLevel(v[0] ?? 20))}
+                />
+                <div className="flex justify-between text-[11px] text-muted-foreground">
+                  <span>1–5 Fast</span>
+                  <span>6–12 Balanced</span>
+                  <span>13–17 Deep</span>
+                  <span>18–20 Max CRS</span>
+                </div>
+              </div>
+              <div className="flex flex-col gap-2 rounded-lg border p-3">
+                <Label className="text-sm font-medium">Stealth Mode（正交隐蔽调速）</Label>
+                <Select
+                  value={stealthMode}
+                  disabled={!loaded || savingCapability}
+                  onValueChange={(v) => setStealthMode(normalizeStealthMode(v))}
+                >
+                  <SelectTrigger className="w-full">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="off">Off（默认全速全覆盖）</SelectItem>
+                    <SelectItem value="balanced">Balanced（并发 ≤ 3 · 2 RPS · 35% 抖动 · 抑制暴扫）</SelectItem>
+                    <SelectItem value="strict">Strict（单并发 · 0.5 RPS · 50% 抖动 · 仅低噪精准探针）</SelectItem>
+                  </SelectContent>
+                </Select>
+                <p className="text-xs text-muted-foreground">
+                  开启后优先走被动流量、JS/Spec 静态解析与 Burp 历史；ProgramProfile 若设更低 RPS 则以 ProgramProfile 为准。
+                </p>
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2 rounded-lg bg-muted/40 p-3 text-xs sm:grid-cols-4">
+              <div><span className="text-muted-foreground">阻塞自愈轮次：</span><span className="font-mono font-medium">{resolvedCapability.max_blocked_auto_recover}</span></div>
+              <div><span className="text-muted-foreground">利用链假设桥接：</span><span className="font-mono font-medium">{resolvedCapability.chain_bridge_attempts}</span></div>
+              <div><span className="text-muted-foreground">Validator WAF/CSP：</span><span className="font-mono font-medium">{resolvedCapability.validator_waf_waves} / {resolvedCapability.validator_csp_waves}</span></div>
+              <div><span className="text-muted-foreground">API Fuzz 重试总预算：</span><span className="font-mono font-medium">{resolvedCapability.api_fuzz_max_total_retries}</span></div>
+              <div><span className="text-muted-foreground">Intruder 请求上限：</span><span className="font-mono font-medium">{resolvedCapability.intruder_max_requests}</span></div>
+              <div><span className="text-muted-foreground">FuzzParam 波次：</span><span className="font-mono font-medium">{resolvedCapability.fuzz_param_waves}×{resolvedCapability.fuzz_param_wave_size}</span></div>
+              <div><span className="text-muted-foreground">Fuzz 停滞逃逸阶数：</span><span className="font-mono font-medium">{resolvedCapability.fuzz_plateau_stages}</span></div>
+              <div><span className="text-muted-foreground">编译 / 修复迭代：</span><span className="font-mono font-medium">{resolvedCapability.harness_compile_rounds} / {resolvedCapability.remediation_repair_iters}</span></div>
+            </div>
+            <div>
+              <Button onClick={saveCapabilityProfile} disabled={!loaded || savingCapability}>
+                {savingCapability ? "保存中…" : "保存闭环能力与潜行策略"}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
 
         <Card className="order-24">
           <CardHeader>

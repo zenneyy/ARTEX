@@ -347,10 +347,46 @@ class AuthMatrixEngine:
                 severity = "NONE"
                 description = ""
 
-                # Enforced responses
+                # Enforced responses — distinguish WAF/ACL path/header differentials before settling on ENFORCED
                 if att_resp["status_code"] in [401, 403]:
-                    state = "ENFORCED"
-                    description = f"Access denied with HTTP {att_resp['status_code']} {att_resp['reason']}."
+                    bypassed_diff = False
+                    parsed_own = urlparse(owner_url)
+                    own_path = parsed_own.path or "/"
+                    diff_probes = [
+                        ("X-Original-URL", {"X-Original-URL": own_path}, owner_url, method),
+                        ("X-Rewrite-URL", {"X-Rewrite-URL": own_path}, owner_url, method),
+                        ("X-Forwarded-For", {"X-Forwarded-For": "127.0.0.1"}, owner_url, method),
+                    ]
+                    if own_path != "/":
+                        alt_u = parsed_own._replace(path=own_path.rstrip("/") + "/..;" + own_path).geturl()
+                        diff_probes.append(("path_norm_semicolon", {}, alt_u, method))
+                    if method not in ("GET", "HEAD", "OPTIONS"):
+                        diff_probes.append(("method_override_post", {"X-HTTP-Method-Override": method}, owner_url, "POST"))
+                    for pname, extra_h, p_url, p_meth in diff_probes:
+                        probe_hdrs = dict(att_headers)
+                        probe_hdrs.update(extra_h)
+                        d_resp = send_http_request(p_url, p_meth, probe_hdrs, owner_body, proxy=self.proxy, timeout=self.timeout)
+                        if d_resp["status_code"] in [200, 201, 204] and not _is_soft_rejection(d_resp["body"]) and not _is_empty_collection(d_resp["body"]):
+                            d_sim = compute_body_similarity(baseline_resp["body"], d_resp["body"])
+                            d_leaks = check_sensitive_data_leak(owner_resources, d_resp["body"])
+                            if d_leaks or d_sim >= 0.70 or baseline_resp["status_code"] in [200, 201, 204]:
+                                bypassed_diff = True
+                                state = "VULNERABLE_AUTH_BYPASS_DIFFERENTIAL"
+                                severity = "CRITICAL"
+                                description = (
+                                    f"HTTP {att_resp['status_code']} bypassed via differential probe '{pname}' -> HTTP {d_resp['status_code']} "
+                                    f"(similarity: {d_sim})."
+                                )
+                                att_resp = d_resp
+                                similarity = d_sim
+                                leaks = d_leaks
+                                break
+                    if not bypassed_diff:
+                        state = "ENFORCED"
+                        description = (
+                            f"Access denied with HTTP {att_resp['status_code']} {att_resp['reason']} "
+                            f"(verified across {len(diff_probes)} header/path/method differential probes)."
+                        )
                 elif att_resp["status_code"] == 404:
                     state = "RESOURCE_ISOLATED"
                     description = "Resource was not accessible/found under attacker context."

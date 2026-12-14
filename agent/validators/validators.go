@@ -34,7 +34,14 @@ type TargetSpec struct {
 	BaseBody         string
 	RawQueryPreserve bool
 	CustomPayloads   []string
+	WarmPayloads     []string // Pre-warmed bypass payloads from FailureMemory (never disables mid-loop WAF/CSP synthesis)
 	WAFVendor        string
+	AdaptiveWAFWaves int    // Max adaptive WAF evasion waves (resolved from CapabilityProfile 1..20)
+	AdaptiveCSPWaves int    // Max adaptive CSP bypass waves
+	DOMCandidates    int    // Max distinct reflected candidates verified in headless DOM browser
+	RateRetryLimit   int    // Max 429 retries per probe
+	BackoffMaxMs     int    // Upper backoff clamp in milliseconds
+	StealthMode      string // off | balanced | strict
 }
 
 // Verdict 是一次验证的机器判定：pass=探针断言命中；warn=有部分信号但缺执行级
@@ -297,10 +304,70 @@ func parseRetryAfterHeader(h http.Header) time.Duration {
 	return 350 * time.Millisecond
 }
 
+func parseRetryAfterHeaderWithSpec(h http.Header, spec TargetSpec, attempt int) time.Duration {
+	maxWait := 5 * time.Second
+	if spec.BackoffMaxMs >= 1000 {
+		maxWait = time.Duration(spec.BackoffMaxMs) * time.Millisecond
+	}
+	minWait := 250 * time.Millisecond
+	switch strings.ToLower(strings.TrimSpace(spec.StealthMode)) {
+	case "balanced":
+		minWait = 2000 * time.Millisecond
+		if maxWait < 8*time.Second {
+			maxWait = 8 * time.Second
+		}
+	case "strict":
+		minWait = 4000 * time.Millisecond
+		if maxWait < 15*time.Second {
+			maxWait = 15 * time.Second
+		}
+	}
+	baseExp := time.Duration(350*(attempt+1)*(attempt+1)) * time.Millisecond
+	if baseExp < minWait {
+		baseExp = minWait
+	}
+	if baseExp > maxWait {
+		baseExp = maxWait
+	}
+	if h != nil {
+		ra := strings.TrimSpace(h.Get("Retry-After"))
+		if ra != "" {
+			if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
+				d := time.Duration(secs) * time.Second
+				if d < minWait {
+					d = minWait
+				}
+				if d > maxWait {
+					d = maxWait
+				}
+				return d
+			}
+			if t, err := http.ParseTime(ra); err == nil {
+				d := time.Until(t)
+				if d < minWait {
+					d = minWait
+				}
+				if d > maxWait {
+					d = maxWait
+				}
+				return d
+			}
+		}
+	}
+	return baseExp
+}
+
 // doSpecProbe sends one multi-location HTTP probe and returns status, body, headers, duration, error.
-// On HTTP 429 Too Many Requests, backs off adaptively per Retry-After (bounded) and performs one jittered retry.
+// On HTTP 429 Too Many Requests, backs off adaptively per Retry-After / StealthMode and retries up to RateRetryLimit.
 func doSpecProbe(ctx context.Context, client *http.Client, targetURL, param, probeValue string, spec TargetSpec) (int, string, http.Header, time.Duration, error) {
-	const maxAttempts = 2
+	rateRetries := spec.RateRetryLimit
+	if rateRetries <= 0 {
+		rateRetries = 1
+	}
+	if rateRetries > 8 {
+		rateRetries = 8
+	}
+	maxAttempts := 1 + rateRetries
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		ctx2, cancel := context.WithTimeout(ctx, 20*time.Second)
 		req, err := buildSpecRequest(ctx2, targetURL, param, probeValue, spec)
@@ -318,8 +385,8 @@ func doSpecProbe(ctx context.Context, client *http.Client, targetURL, param, pro
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, limitBody))
 		_ = resp.Body.Close()
 		cancel()
-		if resp.StatusCode == http.StatusTooManyRequests && attempt == 0 {
-			wait := parseRetryAfterHeader(resp.Header)
+		if resp.StatusCode == http.StatusTooManyRequests && attempt+1 < maxAttempts {
+			wait := parseRetryAfterHeaderWithSpec(resp.Header, spec, attempt)
 			timer := time.NewTimer(wait)
 			select {
 			case <-ctx.Done():
@@ -354,27 +421,12 @@ func probeGet(ctx context.Context, client *http.Client, probeURL string) (string
 }
 
 func baselineForSpec(ctx context.Context, client *http.Client, targetURL string, spec TargetSpec) (int, string, http.Header, time.Duration, error) {
-	if spec.ParamIn == "" || strings.EqualFold(spec.ParamIn, "query") {
-		if spec.Method == "" || strings.EqualFold(spec.Method, http.MethodGet) {
-			ctx2, cancel := context.WithTimeout(ctx, 20*time.Second)
-			defer cancel()
-			start := time.Now()
-			req, err := http.NewRequestWithContext(ctx2, http.MethodGet, targetURL, nil)
-			if err != nil {
-				return 0, "", nil, 0, err
-			}
-			for k, v := range spec.Headers {
-				req.Header.Set(k, v)
-			}
-			resp, derr := client.Do(req)
-			el := time.Since(start)
-			if derr != nil {
-				return 0, "", nil, el, derr
-			}
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, limitBody))
-			return resp.StatusCode, string(body), resp.Header, el, nil
-		}
+	if (spec.ParamIn == "" || strings.EqualFold(spec.ParamIn, "query")) &&
+		(spec.Method == "" || strings.EqualFold(spec.Method, http.MethodGet)) {
+		baseSpec := spec
+		baseSpec.ParamIn = "query"
+		baseSpec.Method = http.MethodGet
+		return doSpecProbe(ctx, client, targetURL, "", "", baseSpec)
 	}
 	return doSpecProbe(ctx, client, targetURL, "", "", spec)
 }

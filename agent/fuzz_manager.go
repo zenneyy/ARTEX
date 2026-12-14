@@ -527,11 +527,22 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 	}
 }
 
-// maybeTriggerPlateauEscape autonomously launches bounded CMP/dictionary mutation (Stage 1)
-// and symbolic Driller path-frontier exploration (Stage 2) on STAGNATION_EVENT and feeds
-// synthesized witnesses straight into FuzzManager.InjectSeed without waiting for LLM polling.
+func (m *FuzzManager) plateauStagesLimit() int {
+	if v := EffectiveCapabilityProfile(m.taskID).FuzzPlateauStages; v > 0 {
+		return v
+	}
+	return 6
+}
+
+// maybeTriggerPlateauEscape autonomously launches bounded CMP/dictionary mutation (Stage 1),
+// symbolic Driller path-frontier exploration (Stage 2), and grammar corpus re-seeding (Stage 3+)
+// on STAGNATION_EVENT, feeding witnesses straight into FuzzManager.InjectSeed without waiting for LLM polling.
 func (m *FuzzManager) maybeTriggerPlateauEscape(sess *managedFuzzSession, sessionID, binaryPath, corpusDir, artifactDir string, stagCount int) {
 	if m == nil || sess == nil || !sess.isRunning() || binaryPath == "" || corpusDir == "" {
+		return
+	}
+	maxStages := m.plateauStagesLimit()
+	if stagCount > maxStages {
 		return
 	}
 	nowUnix := time.Now().Unix()
@@ -648,6 +659,42 @@ func (m *FuzzManager) maybeTriggerPlateauEscape(sess *managedFuzzSession, sessio
 				}
 			}
 		}
+
+		// Stage 3+: Grammar-structured corpus synthesis (JSON/XML/TLV/HTTP) up to FuzzPlateauStages
+		if maxStages >= 3 && (stagCount >= 3 || injected == 0) {
+			grammars := []string{"json", "xml", "tlv", "http", "sql", "binary"}
+			gKind := grammars[(stagCount-1)%len(grammars)]
+			grammarOut := filepath.Join(workRoot, fmt.Sprintf("auto_grammar_%s_%d", gKind, stagCount))
+			grammarScript := resolveSkillScript("skills", "fuzz-brain", "scripts", "grammar_engine.py")
+			if grammarScript != "" {
+				useWSL := runtime.GOOS == "windows" && !sandbox.ActiveRunner().IsRemote() && isELFBinary(binaryPath)
+				gProg := resolvePythonBin()
+				gArgs := []string{grammarScript, "--grammar", gKind, "--count", "6", "--out-dir", grammarOut}
+				if useWSL {
+					gProg = "wsl"
+					gArgs = []string{"-e", "python3", toWSLPath(grammarScript), "--grammar", gKind, "--count", "6", "--out-dir", toWSLPath(grammarOut)}
+				}
+				if res, gerr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+					Program:    gProg,
+					Args:       gArgs,
+					WorkingDir: workRoot,
+					Timeout:    15 * time.Second,
+				}); gerr == nil && res != nil {
+					if ents, rerr := os.ReadDir(grammarOut); rerr == nil {
+						for _, e := range ents {
+							if e.IsDir() {
+								continue
+							}
+							if raw, ferr := os.ReadFile(filepath.Join(grammarOut, e.Name())); ferr == nil && len(raw) > 0 {
+								if _, ierr := m.InjectSeed(sessionID, raw, "auto_grammar_"+gKind); ierr == nil {
+									injected++
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}()
 }
 
@@ -732,6 +779,8 @@ func (m *FuzzManager) InjectSeed(sessionID string, seedData []byte, label string
 	if err := os.WriteFile(seedPath, seedData, 0o644); err != nil {
 		return nil, fmt.Errorf("failed to write seed: %w", err)
 	}
+	markerPath := filepath.Join(corpusDir, ".artex_seed_injected")
+	_ = os.WriteFile(markerPath, []byte(fmt.Sprintf("%d|%s\n", time.Now().UnixNano(), label)), 0o644)
 
 	sess.mu.Lock()
 	var injectedIdx int

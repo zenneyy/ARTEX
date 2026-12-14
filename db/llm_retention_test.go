@@ -19,8 +19,8 @@ func TestLLMRetentionPrunesByAgeAndRowCap(t *testing.T) {
 	ctx := context.Background()
 	session := fmt.Sprintf("retention-%d", time.Now().UnixNano())
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM llm_records WHERE session_id LIKE $1`, session+"%") })
-	// Prune any pre-existing >24h retention leftover rows so this delta assertion measures only our 2 rows.
-	_, _ = d.ExecContext(ctx, `DELETE FROM llm_records WHERE session_id LIKE 'retention-%' AND ts < $1`, time.Now().Add(-24*time.Hour))
+	// Prune any pre-existing >24h leftover rows so this delta assertion measures only our 2 rows.
+	_, _ = d.ExecContext(ctx, `DELETE FROM llm_records WHERE ts < $1`, time.Now().Add(-24*time.Hour))
 	insert := func(ts time.Time, suffix string) {
 		t.Helper()
 		if _, err := d.ExecContext(ctx, `

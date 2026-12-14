@@ -543,14 +543,25 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		case StateRequirementHunting:
 			if taskID > 0 {
 				if bridgeRes, berr := BridgeIncompleteChains(ctx, tsx.PrimitiveGraph(), ts, as, taskID, 0, "", nil); berr == nil && bridgeRes != nil {
-					if created, _ := bridgeRes["dispatched_count"].(int); created > 0 {
+					if created, _ := bridgeRes["bridged_count"].(int); created > 0 {
 						situational += fmt.Sprintf("\n\n【OODA 前置条件补齐已入列】已为未完成利用链自动派发 %d 条前置能力探测意图。", created)
 					}
 				}
 			}
 			situational += fmt.Sprintf("\n\n【OODA 链条件狩猎指令】：%s（缺失前置能力：%s）。请优先针对未满足的 Requires 条件派发 `%s` 定向侦察/提取意图以打通完整利用链。", ooda.SuggestedGoal, strings.Join(ooda.MissingRequirements, ", "), ooda.TargetSpecialist)
 		case StatePlateauBreaking:
-			situational += fmt.Sprintf("\n\n【OODA 探索停滞破局指令】：%s 请优先调用 `blackboard_break_plateau`（strategy=%q）切换攻击向量。", ooda.Reasoning, ooda.BreakthroughAction)
+			autoStr := ""
+			if taskID > 0 {
+				if strat, ok := GetTaskBlackboard(taskID).TryClaimAutoBreakthrough(ts, ooda.BreakthroughAction); ok {
+					originID, _ := ts.OriginFactID()
+					if brRes, berr := TriggerTaskBreakthrough(ctx, ts, as, taskID, originID, strat, "ooda_auto_plateau_break", nil); berr == nil && brRes != nil {
+						if iid, _ := brRes["dispatched_intent_id"].(int64); iid > 0 {
+							autoStr = fmt.Sprintf("\n\n【OODA 自动破局已入列】已自动切换策略 `%s` 并派发突破意图 #%d。", strat, iid)
+						}
+					}
+				}
+			}
+			situational += autoStr + fmt.Sprintf("\n\n【OODA 探索停滞破局指令】：%s 请优先调用 `blackboard_break_plateau`（strategy=%q）切换攻击向量。", ooda.Reasoning, ooda.BreakthroughAction)
 		}
 	}
 	// 任务级 deadline / 终局模式(经 ctx 注入,见 taskclock.go)。终局那一轮把任务超时
@@ -564,6 +575,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(p.workDir, taskDir))
 	sysBody := plannerSystemWith(goal, p.workDir, taskDir, ProfilePromptFrom(ctx))
 	sysBody += ProgramProfileBlock(p.programProfile)
+	sysBody += StealthPromptBlock(EffectiveCapabilityProfile(taskID))
 	if p.taskAuthBlock != "" {
 		sysBody += p.taskAuthBlock
 	}
@@ -601,7 +613,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               workerBashEnv(0, effectiveProxyURL(p.proxyAddr, p.proxyAuthAddr), p.proxyCACert), // Bash 子命令默认走代理+信任 CA 且脱敏环境变量
+		BashEnv:               workerBashEnv(taskID, effectiveProxyURL(p.proxyAddr, p.proxyAuthAddr), p.proxyCACert), // Bash 子命令默认走代理+信任 CA 且脱敏环境变量
 		WorkingDir:            taskDir,                              // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)

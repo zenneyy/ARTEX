@@ -104,6 +104,7 @@ import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Slider } from "@/components/ui/slider";
 import {
   Sheet,
   SheetClose,
@@ -121,6 +122,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import { capabilityTierLabel, normalizeGlobalCapabilityLevel, resolveCapabilityProfile, type TaskStealthOverride } from "@/lib/capability";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -3525,6 +3527,9 @@ function CreateTaskSheet({
   const [progWindowStart, setProgWindowStart] = React.useState("");
   const [progWindowEnd, setProgWindowEnd] = React.useState("");
   const [progTimezone, setProgTimezone] = React.useState("");
+  const [capInherit, setCapInherit] = React.useState(true);
+  const [capLevel, setCapLevel] = React.useState(20);
+  const [stealthOverride, setStealthOverride] = React.useState<TaskStealthOverride>("inherit");
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3624,6 +3629,8 @@ function CreateTaskSheet({
           ? { ...authCfg, login_url: authCfg.login_url.trim(), username: authCfg.username?.trim() }
           : undefined,
         programProfile: hasOptProfile ? optProfile : undefined,
+        capabilityLevel: capInherit ? 0 : normalizeGlobalCapabilityLevel(capLevel),
+        stealthMode: stealthOverride,
       });
       toast.success("任务已创建");
       setName("");
@@ -3653,6 +3660,9 @@ function CreateTaskSheet({
       setProgWindowStart("");
       setProgWindowEnd("");
       setProgTimezone("");
+      setCapInherit(true);
+      setCapLevel(20);
+      setStealthOverride("inherit");
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3959,6 +3969,46 @@ function CreateTaskSheet({
                     默认开启：计算并展示测试覆盖度、态势图显示测试进度、自动累积测试范围。关闭后不再计算/展示覆盖度，
                     态势图仅展示资产不显示进度，agent 也不再获得范围类工具。关闭不影响「关联企业资产范围」。
                   </p>
+                </div>
+                <div className="grid gap-2 rounded-md border p-3">
+                  <div className="flex items-center justify-between">
+                    <Label className="text-sm font-medium">闭环能力等级（可选覆盖）</Label>
+                    <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <Checkbox checked={capInherit} onCheckedChange={(v) => setCapInherit(!!v)} />
+                      继承全局设置（默认 20 Max CRS）
+                    </label>
+                  </div>
+                  {!capInherit && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-xs">
+                        <span>单任务能力等级</span>
+                        <span className="font-mono text-muted-foreground">
+                          Lv.{capLevel} · {capabilityTierLabel(resolveCapabilityProfile(capLevel).tier)}
+                        </span>
+                      </div>
+                      <Slider
+                        min={1}
+                        max={20}
+                        step={1}
+                        value={[capLevel]}
+                        onValueChange={(v) => setCapLevel(normalizeGlobalCapabilityLevel(v[0] ?? 20))}
+                      />
+                    </div>
+                  )}
+                  <div className="grid gap-1.5 pt-1">
+                    <Label className="text-xs text-muted-foreground">Stealth Mode（正交隐蔽调速）</Label>
+                    <Select value={stealthOverride} onValueChange={(v) => setStealthOverride(v as TaskStealthOverride)}>
+                      <SelectTrigger className="h-8 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="inherit">继承全局设置</SelectItem>
+                        <SelectItem value="off">Off（全速全覆盖）</SelectItem>
+                        <SelectItem value="balanced">Balanced（并发 ≤ 3 · 2 RPS · 35% 抖动）</SelectItem>
+                        <SelectItem value="strict">Strict（单并发 · 0.5 RPS · 50% 抖动 · 低噪）</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
                 </div>
               </CollapsibleContent>
             </Collapsible>

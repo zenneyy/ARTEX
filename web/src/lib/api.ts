@@ -517,6 +517,8 @@ export const api = {
     interceptRules?: AssetInterceptRuleInput[];
     authConfig?: TaskAuthConfigInput;
     programProfile?: ProgramProfile;
+    capabilityLevel?: number;
+    stealthMode?: "inherit" | "off" | "balanced" | "strict";
   }) =>
     post<Task>("/tasks", {
       name: input.name ?? "",
@@ -534,6 +536,8 @@ export const api = {
       // 任务级登录凭据（v0.4.8）：密码/TOTP 只进 DB，API 永不回传。
       auth_config: input.authConfig?.enabled ? input.authConfig : undefined,
       program_profile: input.programProfile ?? undefined,
+      capability_level: input.capabilityLevel ?? 0,
+      stealth_mode: input.stealthMode && input.stealthMode !== "inherit" ? input.stealthMode : undefined,
     }),
   // 批量建任务（S2）：每行一个目标（描述 | 目标），逐条创建；单条失败不影响其他条目。
   createTasksBatch: (payload: {
@@ -543,6 +547,8 @@ export const api = {
     autopilot?: boolean;
     timeout_seconds?: number;
     program_profile?: ProgramProfile;
+    capability_level?: number;
+    stealth_mode?: "inherit" | "off" | "balanced" | "strict";
   }) =>
     post<{ items: { index: number; id?: string; error?: string }[]; created: number; total: number }>(
       "/tasks/batch",

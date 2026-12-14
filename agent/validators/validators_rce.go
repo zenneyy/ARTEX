@@ -91,15 +91,18 @@ func RunRCE(ctx context.Context, client *http.Client, targetURL, param, token st
 		}
 	}
 	if wafBlocked {
-		for _, v := range adaptiveWAFPayloads("rce", spec, token, "echo "+token) {
-			st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, v, spec)
-			if err != nil {
-				continue
-			}
-			if st == http.StatusTooManyRequests {
-				rateLimited = true
-			}
-			hit := !baseHadTok && containsToken(body, token) && !isRawEchoReflection(body, v, token)
+		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		seenWAF := map[string]bool{}
+		for wave := 0; wave < maxWaves; wave++ {
+			for _, v := range adaptiveWAFPayloadsWave("rce", spec, token, "echo "+token, wave, seenWAF) {
+				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, v, spec)
+				if err != nil {
+					continue
+				}
+				if st == http.StatusTooManyRequests {
+					rateLimited = true
+				}
+				hit := !baseHadTok && containsToken(body, token) && !isRawEchoReflection(body, v, token)
 				probes = append(probes, ProbeResult{
 					Name: "echo_token_waf_bypass", Injected: v, Hit: hit,
 					Detail: verdictText(hit, "WAF 自适应绕过变体回显了探针 token", "WAF 绕过变体未触发回显"),
@@ -109,6 +112,7 @@ func RunRCE(ctx context.Context, client *http.Client, targetURL, param, token st
 				}
 			}
 		}
+	}
 
 	// 时延型：sleep N / Windows ping 盲注，与基线差 >= 阈值 + 统计学复测判命中。
 	secStr := itoa(rceSleepSeconds)

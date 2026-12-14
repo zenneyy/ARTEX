@@ -325,9 +325,16 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	reCSRFRenewMeta := regexp.MustCompile(`(?is)<meta[^>]+name=["'](?:csrf-token|_csrf|xsrf-token)["'][^>]+content=["']([^"']+)["']`)
 	reCSRFRenewInput := regexp.MustCompile(`(?is)<input[^>]+name=["'](?:_csrf|csrf_token|authenticity_token)["'][^>]+value=["']([^"']+)["']`)
+	var refreshAuthTaskMu sync.Map // int64 taskID -> *sync.Mutex (coalesce concurrent 401 refresh storms)
 	refreshAuthFn := func(ctx context.Context, taskID int64) bool {
 		if s.vault == nil {
 			return false
+		}
+		if taskID > 0 {
+			v, _ := refreshAuthTaskMu.LoadOrStore(taskID, &sync.Mutex{})
+			mu := v.(*sync.Mutex)
+			mu.Lock()
+			defer mu.Unlock()
 		}
 		expired, expiringSoon, err := s.vault.CheckCredentialExpiry(ctx, taskID, 5*time.Minute)
 		if err != nil {
@@ -388,7 +395,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		gov := agent.GetOrInitTaskBountyGovernor(taskID)
 		proxyAddr := ""
 		if s.m != nil {
-			proxyAddr = s.m.ProxyAddr()
+			proxyAddr = s.m.AuthenticatedProxyAddr()
 		}
 		httpClient, cErr := agent.NewTaskScopedHTTPClient(taskID, 8*time.Second, proxyAddr, false)
 		if cErr != nil {
@@ -679,6 +686,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		SetAssemblyRuntimeStores(m.assets, m.PrimitiveStore(), m.browserRuntimeOverlay)
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.activeControlPorts) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		s.startScopeSentryScheduler()
+		m.StartProxyPoolHealthCheckWithContext(s.ctx)
+		agent.SetGlobalCapabilityDefaults(func() (int, string) {
+			if m == nil || m.pg == nil {
+				return db.DefaultCapabilityLevel, db.StealthOff
+			}
+			return m.pg.GlobalCapabilityLevel(), m.pg.GlobalStealthMode()
+		})
 		agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
 		agent.SetKBStore(m.pg.KB())
 		if seeded, skipped, errs := m.pg.SeedKBPacks(s.skillDir); seeded > 0 || skipped > 0 || len(errs) > 0 {
@@ -804,7 +818,8 @@ func (s *Server) restoreTaskRuntimes() {
 					if m.dir != "" {
 						rt.SetWorkRoot(filepath.Join(m.dir, "tasks", fmt.Sprintf("%d", tid)))
 					}
-					// Ordered boot: hydrate ProgramProfile, BountyScopePolicy & event notifier BEFORE RestoreFromCheckpoint
+					// Ordered boot: hydrate Capability, ProgramProfile, BountyScopePolicy & event notifier BEFORE RestoreFromCheckpoint
+					agent.RegisterTaskCapability(tid, t.CapabilityLevel, t.StealthMode)
 					if m.pg != nil {
 						if pp, found, perr := m.pg.GetTaskProgramProfile(t.ID); perr == nil && found && pp != nil {
 							agent.RegisterTaskProgramProfile(tid, pp)
@@ -2321,8 +2336,10 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
-	InterceptRules []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
-	ProgramProfile *db.ProgramProfile     `json:"program_profile,omitempty"`
+	InterceptRules  []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
+	ProgramProfile  *db.ProgramProfile     `json:"program_profile,omitempty"`
+	CapabilityLevel *int                   `json:"capability_level,omitempty"` // 0/nil=inherit, 1..20 override
+	StealthMode     *string                `json:"stealth_mode,omitempty"`     // inherit/""/off/balanced/strict
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -2380,6 +2397,23 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	capLevel := 0
+	if req.CapabilityLevel != nil {
+		if *req.CapabilityLevel < 0 || *req.CapabilityLevel > db.MaxCapabilityLevel {
+			writeErr(w, 400, "capability_level 必须在 0–20 之间（0=继承全局）")
+			return
+		}
+		capLevel = *req.CapabilityLevel
+	}
+	stealthMode := ""
+	if req.StealthMode != nil {
+		normSt, stErr := db.ValidateStealthModeInput(*req.StealthMode, true)
+		if stErr != nil {
+			writeErr(w, 400, stErr.Error())
+			return
+		}
+		stealthMode = normSt
+	}
 	t, err := s.m.CreateTaskWithOptions(req.Description, req.Goal, db.TaskCreateOptions{
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
@@ -2387,6 +2421,8 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		CoverageEnabled: req.CoverageEnabled,
 		InterceptRules:  interceptRules,
 		ProgramProfile:  req.ProgramProfile,
+		CapabilityLevel: capLevel,
+		StealthMode:     stealthMode,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -4268,6 +4304,9 @@ func (s *Server) settingsPayload() map[string]any {
 		"auto_resume_on_restart":     s.m.pg.GetBool(settingAutoResumeRestart, true),
 		"egress_hint":                egressHint(s.m.pg),
 		"egress_port_map":            egressPortMap(s.m.pg),
+		"capability_level":           s.m.pg.GlobalCapabilityLevel(),
+		"stealth_mode":               s.m.pg.GlobalStealthMode(),
+		"capability_profile":         db.ResolveCapabilityProfile(s.m.pg.GlobalCapabilityLevel(), s.m.pg.GlobalStealthMode()),
 	}
 }
 
@@ -4356,6 +4395,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		AutoResumeRestart      *bool    `json:"auto_resume_on_restart"`
 		EgressHint             *string  `json:"egress_hint"`
 		EgressPortMap          *string  `json:"egress_port_map"`
+		CapabilityLevel        *int     `json:"capability_level"`
+		StealthMode            *string  `json:"stealth_mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -4477,6 +4518,26 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.m.pg.SetSetting(settingTaskBudgetWarnPct, strconv.Itoa(*req.TaskBudgetWarnPct)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.CapabilityLevel != nil {
+		if *req.CapabilityLevel < db.MinCapabilityLevel || *req.CapabilityLevel > db.MaxCapabilityLevel {
+			writeErr(w, 400, "capability_level 必须在 1–20 之间")
+			return
+		}
+		if err := s.m.pg.SetGlobalCapabilityLevel(*req.CapabilityLevel); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.StealthMode != nil {
+		if _, stErr := db.ValidateStealthModeInput(*req.StealthMode, false); stErr != nil {
+			writeErr(w, 400, stErr.Error())
+			return
+		}
+		if err := s.m.pg.SetGlobalStealthMode(*req.StealthMode); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

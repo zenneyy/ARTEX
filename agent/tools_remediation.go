@@ -141,6 +141,11 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
+			if in.MaxRepairIterations <= 0 {
+				if iters := EffectiveCapabilityProfile(t.taskID).RemediationRepairIters; iters > 0 {
+					in.MaxRepairIterations = iters
+				}
+			}
 			eng := t.RemediationEng()
 			receipt, err := eng.VerifyDualCriteria(ctx, in)
 			if err != nil {

@@ -184,7 +184,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetProgramProfile(m.programProfile)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(m.workDir, mainDir))
-	mainSys := mainAgentSystemWith(goal, m.workDir, mainDir, ProfilePromptFrom(ctx)) + ProgramProfileBlock(m.programProfile) + GetTaskBlackboard(taskID).RenderFailureIntelligencePrompt("")
+	mainSys := mainAgentSystemWith(goal, m.workDir, mainDir, ProfilePromptFrom(ctx)) + ProgramProfileBlock(m.programProfile) + StealthPromptBlock(EffectiveCapabilityProfile(taskID)) + GetTaskBlackboard(taskID).RenderFailureIntelligencePrompt("")
 	if m.vision() {
 		mainSys += visionGuidance
 	}

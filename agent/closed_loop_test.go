@@ -284,7 +284,6 @@ func TestClosedLoop_SettlementExclusions(t *testing.T) {
 		"web_test_auth_matrix",
 		"c2_listener_start",
 		"c2_task",
-		"validate_finding",
 	}
 	for _, name := range mustDisabled {
 		if IsSettlementAllowedTool(name) {
@@ -300,6 +299,7 @@ func TestClosedLoop_SettlementExclusions(t *testing.T) {
 		"api_fuzz_status_daemon",
 		"api_fuzz_stop_daemon",
 		"api_fuzz_triage_anomaly",
+		"validate_finding",
 		"web_burp_verify_issue",
 		"sandbox_verify_deterministic_pov",
 		"report_finding",
