@@ -95,6 +95,12 @@ RULES_CATALOG = {
     }
 }
 
+def _normalize_uri(raw_path: object, fallback: str = "src/target.c") -> str:
+    """Normalize a source or artifact path to a relative forward-slash SARIF URI."""
+    cleaned = str(raw_path or "").replace("\\", "/").lstrip("/")
+    return cleaned or fallback
+
+
 def map_vuln_to_rule_id(vuln_name: str, vuln_class: str) -> str:
     """Map arbitrary vulnerability or primitive names to standard SARIF rule ID."""
     text = (vuln_name + " " + vuln_class).lower()
@@ -168,7 +174,7 @@ class SarifExporter:
             location = {
                 "physicalLocation": {
                     "artifactLocation": {
-                        "uri": file_path.replace("\\", "/")
+                        "uri": _normalize_uri(file_path)
                     },
                     "region": {
                         "startLine": line_no,
@@ -206,7 +212,7 @@ class SarifExporter:
                     thread_flow_steps.append({
                         "location": {
                             "physicalLocation": {
-                                "artifactLocation": {"uri": s_file.replace("\\", "/")},
+                                "artifactLocation": {"uri": _normalize_uri(s_file)},
                                 "region": {"startLine": s_line}
                             },
                             "message": {"text": step.get("label") or f"Taint hop #{s_idx+1}"}
@@ -225,7 +231,7 @@ class SarifExporter:
                         "description": {"text": "Apply synthesized AST remediation patch"},
                         "artifactChanges": [
                             {
-                                "artifactLocation": {"uri": file_path.replace("\\", "/")},
+                                "artifactLocation": {"uri": _normalize_uri(file_path)},
                                 "replacements": [
                                     {
                                         "deletedRegion": {"startLine": line_no, "endLine": line_no},

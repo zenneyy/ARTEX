@@ -68,6 +68,14 @@ var sensitiveKeyTokens = []string{
 	"GITHUB_TOKEN",
 	"GH_TOKEN",
 	"GITLAB_TOKEN",
+	"PROXY_PASSWORD",
+	"REDIS_PASSWORD",
+	"SMTP_PASSWORD",
+	"HF_TOKEN",
+	"NPM_TOKEN",
+	"GOOGLE_APPLICATION_CREDENTIALS",
+	"COOKIE",
+	"BEARER",
 }
 
 // IsSensitiveEnvKey reports whether envVarName (without "=val") looks like an
@@ -96,9 +104,12 @@ func IsSensitiveEnvKey(envVarName string) bool {
 func SafeGitEnv() []string {
 	return []string{
 		"GIT_TERMINAL_PROMPT=0",
-		"GIT_CONFIG_COUNT=5",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=" + os.DevNull,
+		"GIT_PROTOCOL_FROM_USER=0",
+		"GIT_CONFIG_COUNT=6",
 		"GIT_CONFIG_KEY_0=core.hooksPath",
-		"GIT_CONFIG_VALUE_0=/dev/null",
+		"GIT_CONFIG_VALUE_0=" + os.DevNull,
 		"GIT_CONFIG_KEY_1=core.fsmonitor",
 		"GIT_CONFIG_VALUE_1=false",
 		"GIT_CONFIG_KEY_2=protocol.file.allow",
@@ -107,6 +118,8 @@ func SafeGitEnv() []string {
 		"GIT_CONFIG_VALUE_3=false",
 		"GIT_CONFIG_KEY_4=core.symlinks",
 		"GIT_CONFIG_VALUE_4=false",
+		"GIT_CONFIG_KEY_5=protocol.ext.allow",
+		"GIT_CONFIG_VALUE_5=never",
 	}
 }
 
@@ -115,6 +128,7 @@ func SafeGitEnv() []string {
 // Later entries in extraEnv override earlier baseline entries with the same key.
 func ScrubEnvironment(extraEnv []string) []string {
 	kv := make(map[string]string)
+	origKey := make(map[string]string)
 	order := make([]string, 0, 32)
 	set := func(entry string) {
 		idx := strings.IndexByte(entry, '=')
@@ -125,10 +139,14 @@ func ScrubEnvironment(extraEnv []string) []string {
 		if IsSensitiveEnvKey(key) {
 			return
 		}
-		if _, exists := kv[key]; !exists {
-			order = append(order, key)
+		normKey := strings.ToUpper(key)
+		if _, exists := kv[normKey]; !exists {
+			order = append(order, normKey)
+			origKey[normKey] = key
+		} else {
+			origKey[normKey] = key
 		}
-		kv[key] = entry[idx+1:]
+		kv[normKey] = entry[idx+1:]
 	}
 
 	for _, env := range os.Environ() {
@@ -152,8 +170,8 @@ func ScrubEnvironment(extraEnv []string) []string {
 	}
 
 	out := make([]string, 0, len(order))
-	for _, k := range order {
-		out = append(out, k+"="+kv[k])
+	for _, nk := range order {
+		out = append(out, origKey[nk]+"="+kv[nk])
 	}
 	return out
 }

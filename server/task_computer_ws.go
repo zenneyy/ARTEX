@@ -104,10 +104,7 @@ func (s *Server) taskComputerWS(w http.ResponseWriter, r *http.Request) {
 			}
 			if replyErr := s.handleComputerWSCommand(r, sess, in); replyErr != "" {
 				errMsg, _ := json.Marshal(map[string]any{"type": "error", "error": replyErr})
-				select {
-				case sub.eventCh <- errMsg:
-				default:
-				}
+				sub.sendEvent(errMsg)
 			}
 		}
 	}()
@@ -164,15 +161,19 @@ func (s *Server) handleComputerWSCommand(r *http.Request, sess *taskBrowserSessi
 	if cmd == "ping" || cmd == "" {
 		return ""
 	}
-	if cmd == "switch_tab" && strings.TrimSpace(in.TargetID) != "" {
-		if err := sess.selectTab(target.ID(strings.TrimSpace(in.TargetID))); err != nil {
+	// Enforce ModeHumanControl strictly for every interactive mouse/keyboard/nav/tab event.
+	if !sess.touchHumanInput() {
+		return "input rejected: switch to Take control before interacting"
+	}
+	if cmd == "switch_tab" {
+		tid := strings.TrimSpace(in.TargetID)
+		if tid == "" {
+			return "target_id is required"
+		}
+		if err := sess.selectTab(target.ID(tid)); err != nil {
 			return err.Error()
 		}
 		return ""
-	}
-	// Enforce ModeHumanControl strictly for every interactive mouse/keyboard/nav event.
-	if !sess.touchHumanInput() {
-		return "input rejected: switch to Take control before interacting"
 	}
 	tCtx, _ := sess.activeTargetContext()
 	if tCtx == nil {

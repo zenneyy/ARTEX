@@ -724,8 +724,18 @@ def main():
     parser = argparse.ArgumentParser(description="ARTEX JWT, GraphQL, WebSocket & SOAP Protocol Audit Suite")
     parser.add_argument("--mode", required=True, choices=["jwt", "graphql", "websocket", "soap"])
     parser.add_argument("--config-json", default="{}")
+    parser.add_argument("--config-file", default="")
     args = parser.parse_args()
-    cfg = json.loads(args.config_json)
+    if args.config_file:
+        with open(args.config_file, "r", encoding="utf-8") as cf:
+            cfg = json.load(cf)
+    elif args.config_json == "-":
+        cfg = json.loads(sys.stdin.read() or "{}")
+    elif args.config_json and os.path.isfile(args.config_json):
+        with open(args.config_json, "r", encoding="utf-8") as cf:
+            cfg = json.load(cf)
+    else:
+        cfg = json.loads(args.config_json)
     if args.mode == "jwt":
         res = audit_jwt(cfg)
     elif args.mode == "graphql":

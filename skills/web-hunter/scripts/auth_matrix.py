@@ -34,9 +34,9 @@ def _strip_crlf(val: str) -> str:
     return (val or "").replace("\r", "").replace("\n", "").replace("\x00", "")
 
 
-def _check_ssrf_url(url: str, method: str = "GET"):
-    _enforce_program_profile(url, method=(method or "GET"), allow_internal=_guard_allow_internal())
-    _shared_check_ssrf_url(url, allow_internal=_guard_allow_internal())
+def _check_ssrf_url(url: str, method: str = "GET", skip_dns: bool = False):
+    _enforce_program_profile(url, method=(method or "GET"), allow_internal=_guard_allow_internal(), skip_dns=skip_dns)
+    _shared_check_ssrf_url(url, allow_internal=_guard_allow_internal(), skip_dns=skip_dns)
 
 def substitute_template(url: str, body: str, resources: dict) -> tuple:
     """Substitute template parameters like {user_id}, :user_id, or query params with resource values."""
@@ -73,8 +73,12 @@ def substitute_template(url: str, body: str, resources: dict) -> tuple:
     return sub_url, sub_body
 
 class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, skip_dns: bool = False):
+        super().__init__()
+        self.skip_dns = bool(skip_dns)
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _check_ssrf_url(newurl, method=req.get_method())
+        _check_ssrf_url(newurl, method=req.get_method(), skip_dns=self.skip_dns)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -132,7 +136,7 @@ def _auth_matrix_backoff_429(attempt: int, headers=None):
 def send_http_request(url: str, method: str, headers: dict, body: str = None, 
                       proxy: str = None, timeout: int = 10) -> dict:
     """Send HTTP request with optional proxy, stealth pacing, 429 retry, and detailed response data."""
-    _check_ssrf_url(url, method=method)
+    _check_ssrf_url(url, method=method, skip_dns=bool(proxy))
     req_headers = {_strip_crlf(str(k)): _strip_crlf(str(v)) for k, v in (headers or {}).items()}
     data_bytes = body.encode("utf-8") if body else None
 
@@ -140,7 +144,7 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
     if "User-Agent" not in req_headers and "user-agent" not in req_headers:
         req_headers["User-Agent"] = "ARTEX-AuthMatrix/1.0 (Cyber Reasoning System)"
 
-    handlers = [_ScopedRedirectHandler()]
+    handlers = [_ScopedRedirectHandler(skip_dns=bool(proxy))]
     if proxy:
         handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
     ctx = ssl.create_default_context()

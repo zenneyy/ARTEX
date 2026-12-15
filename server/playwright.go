@@ -411,7 +411,8 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 	} else if !pwSchemePrefixRe.MatchString(targetURL) {
 		targetURL = "https://" + targetURL
 	}
-	if err := sandbox.ValidateExternalURL(r.Context(), targetURL, true, false, s.activeControlPorts()...); err != nil {
+	allowInternal := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
+	if err := sandbox.ValidateExternalURL(r.Context(), targetURL, true, !allowInternal, s.activeControlPorts()...); err != nil {
 		guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked Playwright initial URL %q: %v", targetURL, err))
 		writeErr(w, 400, "Playwright URL rejected: "+err.Error())
 		return
@@ -437,7 +438,10 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	args := []string{scriptPath, "--url", targetURL, "--allow-internal-targets"}
+	args := []string{scriptPath, "--url", targetURL}
+	if allowInternal {
+		args = append(args, "--allow-internal-targets")
+	}
 	if sd := s.pwSessionsDir(); sd != "" {
 		args = append(args, "--state-dir", sd)
 	}
@@ -471,7 +475,7 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 		} else if strings.EqualFold(pu.Scheme, "socks5") {
 			port = 1080
 		}
-		if err := sandbox.CheckHostPortSSRF(r.Context(), pu.Host, port, false, s.activeControlPorts()...); err != nil {
+		if err := sandbox.CheckHostPortSSRF(r.Context(), pu.Host, port, !allowInternal, s.activeControlPorts()...); err != nil {
 			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked playwright proxy=%q err=%v", proxy, err))
 			writeErr(w, 400, "proxy 目标被安全策略拦截: "+err.Error())
 			return
@@ -711,7 +715,8 @@ func (s *Server) pwAction(w http.ResponseWriter, r *http.Request) {
 			gotoURL = "https://" + gotoURL
 		}
 		if gotoURL != "" {
-			if err := sandbox.ValidateExternalURL(r.Context(), gotoURL, true, false, s.activeControlPorts()...); err != nil {
+			allowInternal := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
+			if err := sandbox.ValidateExternalURL(r.Context(), gotoURL, true, !allowInternal, s.activeControlPorts()...); err != nil {
 				guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked Playwright goto URL %q: %v", gotoURL, err))
 				writeErr(w, 400, "Playwright goto URL rejected: "+err.Error())
 				return

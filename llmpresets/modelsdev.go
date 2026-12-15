@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 // models.dev 的 api.json：顶层 provider id → { models: { model id → entry } }。
@@ -24,7 +26,18 @@ type modelsDevFile struct {
 	} `json:"providers"`
 }
 
-var fetchClient = &http.Client{Timeout: 60 * time.Second}
+var fetchClient = &http.Client{
+	Timeout: 60 * time.Second,
+	Transport: &http.Transport{
+		DialContext: sandbox.SSRFProtectedDialContext(false),
+	},
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 || !strings.EqualFold(req.URL.Scheme, "https") {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	},
+}
 
 // fetchModelsDev 拉全量 api.json（约几 MB），失败返回 error 由调用方静默兜底。
 func fetchModelsDev() ([]byte, error) {

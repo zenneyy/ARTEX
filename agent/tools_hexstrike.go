@@ -157,7 +157,7 @@ func normalizeHexStrikeScopeURL(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if !strings.HasPrefix(s, "http://") && !strings.HasPrefix(s, "https://") {
+	if !strings.Contains(s, "://") {
 		return "https://" + s
 	}
 	return s
@@ -507,7 +507,7 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			if t.dryRun {
+			if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
 				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行主动 Web 漏洞扫描工具（hexstrike_active_web）"), nil
 			}
 			toolName := strings.ToLower(strings.TrimSpace(in.Tool))
@@ -529,14 +529,21 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 			if err != nil {
 				return toolError("【范围安全拦截】" + err.Error()), nil
 			}
-			defer rel()
+			released := false
+			releaseOnce := func() {
+				if !released {
+					released = true
+					rel()
+				}
+			}
+			defer releaseOnce()
 			if err := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); err != nil {
 				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 			}
 
 			if toolName == "file_upload_probe" {
 				// Release the outer slot so runHexStrikeFileUploadProbes acquires & releases its own slot cleanly at MaxConcurrent=1.
-				rel()
+				releaseOnce()
 				return t.runHexStrikeFileUploadProbes(ctx, in.Target, in.AssetID)
 			}
 			binPath, lookErr := exec.LookPath(toolName)
@@ -743,7 +750,7 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 			}
 
-			if (toolName == "responder" || toolName == "evil-winrm" || toolName == "impacket-secretsdump") && (t.dryRun || !t.isLabAuthorized()) {
+			if (toolName == "responder" || toolName == "evil-winrm" || toolName == "impacket-secretsdump") && (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) || !t.isLabAuthorized()) {
 				return toolError("【授权拦截】" + toolName + " 仅允许在 AllowPrivateLab=true 且非 dry_run 模式下执行"), nil
 			}
 			execName := toolName
@@ -882,7 +889,7 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 				return toolError("必须提供 target_path、target 或 provider 之一"), nil
 			}
 
-			if toolName == "pacu" && (t.dryRun || !t.isLabAuthorized()) {
+			if toolName == "pacu" && (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) || !t.isLabAuthorized()) {
 				return toolError("【授权拦截】pacu 仅允许在 AllowPrivateLab=true 且非 dry_run 模式下运行"), nil
 			}
 			binPath, lookErr := exec.LookPath(toolName)
@@ -903,6 +910,9 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 			case "checkov":
 				scanDir := safePath
 				if scanDir == "" {
+					if strings.TrimSpace(in.Target) == "" {
+						return toolError("checkov 需要 target_path 指向 confined 目录或 target"), nil
+					}
 					scanDir = strings.TrimSpace(in.Target)
 				}
 				args = []string{"-d", scanDir, "-o", "json", "--quiet"}
@@ -934,6 +944,9 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 			case "docker-bench-security":
 				args = []string{"-l", "/dev/null"}
 			case "terrascan":
+				if safePath == "" {
+					return toolError("terrascan 需要 target_path 指向 confined 目录"), nil
+				}
 				args = []string{"scan", "-d", safePath, "-o", "json"}
 			case "clair":
 				args = []string{"report", strings.TrimSpace(in.Target)}
@@ -1013,7 +1026,7 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 			rawTool := strings.TrimSpace(in.Tool)
 			lowTool := strings.ToLower(rawTool)
 			if !allowedHexStrikeBinary[lowTool] {
-				return toolErrorf("不支持的工具 %q（仅允许 radare2 / r2 / binwalk / checksec / analyzeHeadless）", in.Tool), nil
+				return toolErrorf("不支持的二进制/取证工具 %q", in.Tool), nil
 			}
 			if sErr := t.checkProgramScannerAllowed(lowTool); sErr != nil {
 				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil

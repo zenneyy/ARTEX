@@ -10,7 +10,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -32,9 +31,9 @@ func (s *Server) proxyPoolMihomoStatus(w http.ResponseWriter, r *http.Request) {
 	st := s.m.mihomo.Status()
 	configured := settingOr(s.m.pg, settingProxyMihomoPath, "")
 	if configured != "" {
-		if info, err := os.Stat(configured); err == nil && info.Mode().IsRegular() {
+		if safeBin, err := s.m.mihomo.ValidateBinaryPath(configured); err == nil {
 			st.Installed = true
-			st.Binary = configured
+			st.Binary = safeBin
 		}
 	}
 	writeJSON(w, 200, map[string]any{
@@ -121,6 +120,14 @@ func (s *Server) proxyPoolMihomoStart(w http.ResponseWriter, r *http.Request) {
 	binary := strings.TrimSpace(req.Binary)
 	if binary == "" {
 		binary = settingOr(s.m.pg, settingProxyMihomoPath, "")
+	}
+	if binary != "" {
+		safeBin, bErr := s.m.mihomo.ValidateBinaryPath(binary)
+		if bErr != nil {
+			writeErr(w, 400, bErr.Error())
+			return
+		}
+		binary = safeBin
 	}
 	st, err := s.m.mihomo.Start(r.Context(), yamlText, binary, req.Port, mihomo.StartOptions{
 		Preferred: req.Outbound,

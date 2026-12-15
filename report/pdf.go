@@ -248,13 +248,13 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 
 func renderBlocksToPDF(blocks []pdfStyledLine, subset *ttfSubset) []byte {
 	const (
-		pageW      = 595.0
-		pageH      = 842.0
-		marginL    = 46.0
-		marginR    = 46.0
-		topY       = 792.0
-		bottomY    = 58.0
-		contentW   = pageW - marginL - marginR
+		pageW    = 595.0
+		pageH    = 842.0
+		marginL  = 46.0
+		marginR  = 46.0
+		topY     = 792.0
+		bottomY  = 58.0
+		contentW = pageW - marginL - marginR
 	)
 
 	type drawLine struct {

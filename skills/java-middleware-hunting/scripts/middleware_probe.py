@@ -47,9 +47,15 @@ COMMON_PATHS = [
 
 
 def _ctx():
+    insecure = os.environ.get("ARTEX_INSECURE_TLS", "").strip() == "1"
+    has_proxy = any(
+        os.environ.get(k, "").strip()
+        for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+    )
     c = ssl.create_default_context()
-    c.check_hostname = False
-    c.verify_mode = ssl.CERT_NONE
+    if insecure or has_proxy:
+        c.check_hostname = False
+        c.verify_mode = ssl.CERT_NONE
     return c
 
 

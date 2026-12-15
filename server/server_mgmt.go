@@ -369,6 +369,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		RunSeconds       *int  `json:"run_seconds"`
 		WebSearch        *bool `json:"web_search"`
 		InteractiveShell *bool `json:"interactive_shell"`
+		LocalExec        *bool `json:"local_exec"`
 		// llm_profile_id 三态:字段缺省=不动;显式 null=解绑(跟随任务/全局);数字=绑定该 profile。
 		LLMProfileID json.RawMessage `json:"llm_profile_id"`
 		// P3 触发后处理策略(三者一起可选,提供任一即整体写入;未提供则不动)。
@@ -427,6 +428,12 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.InteractiveShell != nil {
 		if err := pg.SetAgentInteractiveShell(a.Key, *req.InteractiveShell); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.LocalExec != nil {
+		if err := pg.SetAgentLocalExec(a.Key, *req.LocalExec); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -945,6 +952,15 @@ func validateMCPServerConfig(ctx context.Context, m *db.MCPServer, skillDir stri
 				return fmt.Errorf("未授权的 stdio MCP 可执行路径 %q（请仅填命令名或置于系统/skill 目录）", cmd)
 			}
 		}
+		envMap := jsonStrMap(m.Env)
+		for ek := range envMap {
+			switch strings.ToUpper(strings.TrimSpace(ek)) {
+			case "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+				"NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "RUBYOPT", "RUBYLIB",
+				"PERL5OPT", "PERL5LIB", "BASH_ENV", "ENV":
+				return fmt.Errorf("安全策略禁止 stdio MCP 覆写危险环境变量 %q", ek)
+			}
+		}
 		args := jsonStrSlice(m.Args)
 		for i, a := range args {
 			if strings.ContainsAny(a, "\x00\r\n") {
@@ -953,25 +969,47 @@ func validateMCPServerConfig(ctx context.Context, m *db.MCPServer, skillDir stri
 			low := strings.ToLower(strings.TrimSpace(a))
 			switch base {
 			case "python", "python3":
-				if low == "-c" || strings.HasPrefix(low, "-c") && len(low) == 2 {
+				if low == "-c" || strings.HasPrefix(low, "-c") || (strings.HasPrefix(low, "-") && !strings.HasPrefix(low, "--") && strings.Contains(low, "c")) {
 					return fmt.Errorf("安全策略禁止 python MCP 使用 -c 内联代码执行（请通过模块或脚本文件启动）")
 				}
 			case "node":
-				if low == "-e" || low == "--eval" || low == "-p" || low == "--print" {
-					return fmt.Errorf("安全策略禁止 node MCP 使用 %s 内联代码执行", low)
+				if low == "-e" || low == "--eval" || low == "-p" || low == "--print" ||
+					low == "-r" || low == "--require" || strings.HasPrefix(low, "--require=") || strings.HasPrefix(low, "--import") {
+					return fmt.Errorf("安全策略禁止 node MCP 使用 %s 执行参数", low)
 				}
 			case "docker":
-				if low == "--privileged" {
-					return fmt.Errorf("安全策略禁止 docker MCP 使用 --privileged")
+				if low == "--privileged" || low == "--net=host" || low == "--network=host" || low == "--pid=host" ||
+					low == "--ipc=host" || strings.HasPrefix(low, "--cap-add") || strings.HasPrefix(low, "--device") ||
+					strings.HasPrefix(low, "--mount") {
+					return fmt.Errorf("安全策略禁止 docker MCP 使用危险容器参数 %s", low)
+				}
+				checkDockerMount := func(volSpec string) error {
+					vol := strings.ToLower(strings.TrimSpace(volSpec))
+					for _, prefix := range []string{"/:", "/etc", "/var/", "/root", "/proc", "/sys", "/app", "c:\\"} {
+						if strings.HasPrefix(vol, prefix) {
+							return fmt.Errorf("安全策略禁止 docker MCP 挂载宿主机敏感路径或 docker.sock")
+						}
+					}
+					if strings.Contains(vol, "/var/run/docker.sock") {
+						return fmt.Errorf("安全策略禁止 docker MCP 挂载宿主机敏感路径或 docker.sock")
+					}
+					return nil
 				}
 				if (low == "-v" || low == "--volume") && i+1 < len(args) {
-					vol := strings.TrimSpace(args[i+1])
-					if strings.HasPrefix(vol, "/:") || strings.Contains(strings.ToLower(vol), "/var/run/docker.sock") {
-						return fmt.Errorf("安全策略禁止 docker MCP 挂载宿主机根目录或 docker.sock")
+					if err := checkDockerMount(args[i+1]); err != nil {
+						return err
 					}
 				}
-				if strings.HasPrefix(low, "-v/:/") || strings.Contains(low, "/var/run/docker.sock") {
-					return fmt.Errorf("安全策略禁止 docker MCP 挂载宿主机根目录或 docker.sock")
+				if strings.HasPrefix(low, "-v=") || strings.HasPrefix(low, "--volume=") {
+					_, spec, _ := strings.Cut(low, "=")
+					if err := checkDockerMount(spec); err != nil {
+						return err
+					}
+				}
+				if strings.HasPrefix(low, "-v") && len(low) > 2 && !strings.HasPrefix(low, "-v=") {
+					if err := checkDockerMount(low[2:]); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -1059,6 +1097,8 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+	// Explicit admin refresh intentionally re-pins the MCP tool manifest hash unless suspicious content is found.
+	target.ToolsHash = ""
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
 		writeErr(w, 502, "工具发现失败："+err.Error())
 		return
@@ -1107,11 +1147,16 @@ func (s *Server) pgApproveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id, _ := pathInt(r, "id")
+	// Clear prior baseline hash alongside quarantine/changed flags so next runtime assembly
+	// adopts the approved live manifest hash instead of immediately re-quarantining on old ToolsHash drift.
+	if err := pg.SaveMCPToolsFingerprint(id, "", 0, false); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	if err := pg.SetMCPQuarantined(id, false); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	_, _ = pg.Exec(`UPDATE mcp_servers SET tools_changed=false WHERE id=$1`, id)
 	writeJSON(w, 200, map[string]any{"ok": true, "quarantined": false})
 }
 
@@ -2012,31 +2057,56 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
-	switch {
-	case body.VisionMode != nil:
-		p.VisionMode = *body.VisionMode
-	case p.ID != 0:
-		old, err := pg.ProfileByID(p.ID)
+	var oldProfile *db.LLMProfile
+	if p.ID != 0 {
+		loaded, err := pg.ProfileByID(p.ID)
 		if err != nil {
-			writeErr(w, 500, "读取原有视觉设置失败，已拒绝保存以免覆盖")
+			writeErr(w, 500, "读取原有配置失败，已拒绝保存以免覆盖")
 			return
 		}
-		if old == nil {
+		if loaded == nil {
 			writeErr(w, 404, "LLM 配置不存在")
 			return
 		}
-		p.VisionMode = old.VisionMode
+		oldProfile = loaded
+	}
+	switch {
+	case body.VisionMode != nil:
+		p.VisionMode = *body.VisionMode
+	case oldProfile != nil:
+		p.VisionMode = oldProfile.VisionMode
 	default:
 		p.VisionMode = ""
 	}
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。
-	if norm := llmpresets.NormalizeBaseURL(p.Format, p.BaseURL); norm.Confident && norm.Normalized != "" {
-		p.BaseURL = norm.Normalized
+	normalized := llmpresets.NormalizeBaseURL(p.Format, p.BaseURL)
+	if normalized.Confident && normalized.Normalized != "" {
+		p.BaseURL = normalized.Normalized
+	}
+	if s != nil && s.m != nil {
+		controlPorts := s.activeControlPorts()
+		if baseTrim := strings.TrimSpace(p.BaseURL); baseTrim != "" {
+			if err := sandbox.ValidateExternalURL(r.Context(), baseTrim, false, false, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked profile save base_url=%q err=%v", baseTrim, err))
+				writeErr(w, 400, "base_url 被安全策略拦截: "+err.Error())
+				return
+			}
+		}
+		if proxyTrim := strings.TrimSpace(p.Proxy); proxyTrim != "" {
+			if err := validateProxyURL(r.Context(), proxyTrim, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked profile save proxy err=%v", err))
+				writeErr(w, 400, "proxy 被安全策略拦截: "+err.Error())
+				return
+			}
+		}
 	}
 	if p.Model != "" {
 		defaults := llmpresets.LookupModelDefaults(p.Model, p.Format)
+		if oldProfile != nil && (p.Model != oldProfile.Model || p.Format != oldProfile.Format) && p.MaxTokensField == oldProfile.MaxTokensField {
+			p.MaxTokensField = defaults.MaxTokensField
+		}
 		if p.ContextWindowK == 0 && defaults.ContextK > 0 {
 			p.ContextWindowK = defaults.ContextK
 		}
@@ -2341,6 +2411,14 @@ func (s *Server) decodeModelsReq(w http.ResponseWriter, r *http.Request) (req ll
 		writeErr(w, code, errMsg)
 		return req, "", "", false
 	}
+	if creds.Profile != nil {
+		if strings.TrimSpace(req.BaseURL) == "" {
+			req.BaseURL = creds.Profile.BaseURL
+		}
+		if strings.TrimSpace(req.Proxy) == "" && creds.UsedStoredKey {
+			req.Proxy = creds.Profile.Proxy
+		}
+	}
 	return req, creds.APIKey, creds.UserAgent, true
 }
 
@@ -2349,7 +2427,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if apiKey == "" {
+	if apiKey == "" && !agent.IsLocalAuthlessEndpoint(req.BaseURL, "") {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 		return
 	}

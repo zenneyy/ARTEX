@@ -214,9 +214,28 @@ func ExecFromQuarantine(cmd string) []ExecFinding {
 	seen := map[string]bool{}
 
 	toks := tokenize(cmd)
-	for i := stripWordPrefixes(toks); i < len(toks); i++ {
+	// Walk command segments split by shell separators (;, &&, ||, |, newline) so chained commands
+	// and flagged interpreter invocations (e.g. `true && python3 -u untrusted/x.py`) cannot bypass checks.
+	segStart := stripWordPrefixes(toks)
+	activeInterp := ""
+	for i := segStart; i < len(toks); i++ {
 		t := toks[i]
-		// 词里带隔离路径段
+		if t == ";" || t == "&&" || t == "||" || t == "|" {
+			rest := toks[i+1:]
+			segStart = i + 1 + stripWordPrefixes(rest)
+			activeInterp = ""
+			continue
+		}
+		if i == segStart && execInterpreter[baseWord(t)] {
+			activeInterp = baseWord(t)
+		}
+		if (activeInterp == "python" || activeInterp == "python3") && t == "-m" && i+1 < len(toks) {
+			mod := strings.ToLower(toks[i+1])
+			switch mod {
+			case "pickletools", "dis", "ast", "json.tool", "zipfile", "tarfile":
+				activeInterp = ""
+			}
+		}
 		if !IsQuarantined(t) {
 			continue
 		}
@@ -226,9 +245,13 @@ func ExecFromQuarantine(cmd string) []ExecFinding {
 		}
 		seen[key] = true
 		switch {
-		case i > 0 && execInterpreter[baseWord(toks[i-1])]:
-			add("exec-interpreter", t, joinToks(toks[maxInt(0, i-1):i+1]))
-		case i == stripWordPrefixes(toks):
+		case i > segStart && (activeInterp != "" || execInterpreter[baseWord(toks[i-1])]):
+			interpName := activeInterp
+			if interpName == "" {
+				interpName = baseWord(toks[i-1])
+			}
+			add("exec-interpreter", t, interpName+" "+t)
+		case i == segStart:
 			add("exec-first-token", t, t)
 		}
 	}

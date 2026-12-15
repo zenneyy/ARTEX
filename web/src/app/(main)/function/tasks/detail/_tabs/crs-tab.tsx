@@ -233,12 +233,20 @@ export function CRSTab({ taskId }: { taskId: string }) {
   }
 
   const primitives = data?.primitives ?? [];
-  const readyChains = data?.blackboard?.ready_chains ?? [];
-  const incompleteChains = data?.blackboard?.incomplete_chains ?? [];
+  const bb = data?.blackboard;
+  const totalPrimitives = bb?.total_primitives ?? primitives.length;
+  const primitivesByClass = bb?.primitives_by_class ?? bb?.primitive_summary ?? {};
+  const recommendedSpecialists = bb?.recommended_specialists ?? [];
+  const recentFailures = bb?.recent_failures ?? [];
+  const adaptationDirectives = bb?.adaptation_directives ?? [];
+  const hostIntelligence = bb?.host_intelligence ?? [];
+  const winningBypasses = bb?.winning_bypasses ?? [];
+  const readyChains = bb?.ready_chains ?? [];
+  const incompleteChains = bb?.incomplete_chains ?? [];
   const fuzzSessions = data?.fuzz_sessions ?? [];
   const apiFuzzSessions = data?.api_fuzz_sessions ?? [];
   const auditEvents = data?.bounty_audit ?? [];
-  const stagnationPct = Math.round((data?.blackboard?.stagnation?.stagnation_score ?? 0) * 100);
+  const stagnationPct = Math.round((bb?.stagnation?.stagnation_score ?? 0) * 100);
 
   return (
     <div className="space-y-6">
@@ -262,11 +270,11 @@ export function CRSTab({ taskId }: { taskId: string }) {
               <Link2Icon className="size-3.5" /> 能力原语 / 就绪利用链
             </CardDescription>
             <CardTitle className="text-2xl tabular-nums">
-              {primitives.length} / {readyChains.length}
+              {totalPrimitives} / {readyChains.length}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-muted-foreground text-xs">
-            未满足链 {incompleteChains.length} 条 · 缺口 {(data?.blackboard?.missing_requirements ?? []).length} 项
+            未满足链 {incompleteChains.length} 条 · 缺口 {(bb?.missing_requirements ?? []).length} 项
           </CardContent>
         </Card>
 
@@ -313,10 +321,28 @@ export function CRSTab({ taskId }: { taskId: string }) {
           </CardHeader>
           <CardContent className="space-y-3">
             <div className="rounded-md border bg-muted/40 p-3 text-xs">
-              <div className="font-medium text-foreground">系统推荐动作</div>
+              <div className="font-medium text-foreground">系统推荐动作 / 专家调度</div>
               <div className="mt-1 text-muted-foreground">
-                {data?.blackboard?.recommended_next_action || data?.ooda?.suggested_goal}
+                {bb?.recommended_next_action || bb?.stagnation?.suggested_pivot || data?.ooda?.suggested_goal}
               </div>
+              {recommendedSpecialists.length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {recommendedSpecialists.map((sp, i) => (
+                    <Badge key={`${sp.role}-${i}`} variant="secondary" title={sp.reason}>
+                      P{sp.priority} · {sp.role} ({sp.target_vector})
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              {Object.keys(primitivesByClass).length > 0 && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {Object.entries(primitivesByClass).map(([cls, cnt]) => (
+                    <Badge key={cls} variant="outline" className="font-mono text-[10px]">
+                      {cls}: {cnt}
+                    </Badge>
+                  ))}
+                </div>
+              )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <NativeSelect value={strategy} onChange={(e) => setStrategy(e.target.value)} className="min-w-0 flex-1">
@@ -384,6 +410,114 @@ export function CRSTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       </div>
+
+      {/* FailureMemory & Adaptive Bypass Intelligence */}
+      {(recentFailures.length > 0 ||
+        adaptationDirectives.length > 0 ||
+        hostIntelligence.length > 0 ||
+        winningBypasses.length > 0) && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">FailureMemory 失败记忆与自适应绕过情报</CardTitle>
+            <CardDescription>
+              黑板实时聚合的 WAF/反制分类、历史失败约束、有效绕过组合与调度调整指令。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4 text-xs">
+            {adaptationDirectives.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="font-medium">当前适应性指令 ({adaptationDirectives.length})</div>
+                <ul className="list-disc space-y-1 pl-4 text-muted-foreground">
+                  {adaptationDirectives.map((dir, i) => (
+                    <li key={`${i}-${dir}`}>{dir}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {winningBypasses.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="font-medium">已验证有效绕过 ({winningBypasses.length})</div>
+                <div className="grid gap-2 sm:grid-cols-2">
+                  {winningBypasses.map((wb, i) => (
+                    <div key={`${wb.host}-${i}`} className="rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                      <div className="flex items-center justify-between gap-2 font-mono font-medium">
+                        <span className="truncate">{wb.host}</span>
+                        <Badge variant="secondary" className="text-[10px]">
+                          命中 {wb.hits} · {Math.round(wb.confidence * 100)}%
+                        </Badge>
+                      </div>
+                      <div className="mt-1 text-muted-foreground">
+                        {[wb.waf_vendor, wb.technique, wb.encoding, wb.header_trick, wb.proxy_node]
+                          .filter(Boolean)
+                          .join(" · ") || "已验证绕过策略"}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {recentFailures.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="font-medium">最近失败分类 ({recentFailures.length})</div>
+                <div className="space-y-1.5">
+                  {recentFailures.map((rf, i) => (
+                    <div key={`${rf.class}-${i}`} className="rounded-md border p-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge variant="destructive" className="text-[10px]">{rf.class}</Badge>
+                        {rf.waf_vendor && <Badge variant="outline" className="text-[10px]">WAF: {rf.waf_vendor}</Badge>}
+                        {rf.retry_after_sec ? <span className="text-muted-foreground">退避 {rf.retry_after_sec}s</span> : null}
+                      </div>
+                      {rf.directive && <p className="mt-1 text-muted-foreground">{rf.directive}</p>}
+                      {rf.pivots && rf.pivots.length > 0 && (
+                        <p className="mt-0.5 font-mono text-[11px] text-muted-foreground">
+                          建议转向: {rf.pivots.join(", ")}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {hostIntelligence.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="font-medium">主机维度的失败与对抗档案 ({hostIntelligence.length})</div>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>主机 / 端点</TableHead>
+                      <TableHead>失败类型</TableHead>
+                      <TableHead>尝试 / 连阻</TableHead>
+                      <TableHead>最新指令</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {hostIntelligence.map((hi, i) => (
+                      <TableRow key={`${hi.host}-${hi.failure_class}-${i}`}>
+                        <TableCell className="font-mono text-xs">
+                          {hi.host}
+                          {hi.endpoint_pattern ? ` (${hi.endpoint_pattern})` : ""}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className="text-[10px]">{hi.failure_class}</Badge>
+                        </TableCell>
+                        <TableCell className="tabular-nums text-xs">
+                          {hi.attempts} / {hi.consecutive_blocks}
+                        </TableCell>
+                        <TableCell className="max-w-xs truncate text-xs text-muted-foreground" title={hi.last_directive || hi.last_error_sample}>
+                          {hi.last_directive || hi.last_error_sample || "—"}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {/* Ready Chains & Primitive Graph Table */}
       <Card>

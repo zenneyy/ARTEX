@@ -135,7 +135,11 @@ func settlementDisabledTools() []string {
 		"job_start", "job_stop", "job_status", "job_output",
 		"http_request", "session_login", "session_request",
 		"listener_start", "listener_stop", "listener_sessions",
-		"payment_probe", "payment_verify",
+		"payment_security_audit", "business_invariant_fuzz", "cloud_audit_surface", "k8s_surface_audit",
+		"cpg_scan_taint_paths", "remediation_differential_fuzz", "fuzz_build_sanitizer_matrix",
+		"build_compile_instrumented", "forge_concolic_solve_path",
+		"hexstrike_active_web", "hexstrike_c2_msf", "sandbox_execute_command",
+		"c2_listener_create", "c2_payload", "mobile_frida_hook", "cli_run_adapted",
 		"run_script", "poc_scaffold", "http_probe", "diff_responses",
 		// Block launching/injecting new fuzzers, active scanners, crawlers, or C2 payloads during wrapup
 		// (triage, stop_daemon, verify_*, and report_finding remain intentionally enabled to settle discoveries).

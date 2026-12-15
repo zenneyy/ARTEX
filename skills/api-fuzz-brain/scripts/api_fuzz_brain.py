@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import time
+import urllib.parse
 from collections import deque
 from pathlib import Path
 
@@ -423,7 +424,7 @@ class APIFuzzBrainEngine:
                     path="/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
                     headers={"Content-Type": "application/grpc-web+proto", "X-Grpc-Web": "1"},
                     body={"list_services": "*"},
-                    proto_fields=[{"name": "list_services", "field_num": 4, "wire_type": "string"}],
+                    proto_fields=[{"name": "list_services", "field_num": 7, "wire_type": "string"}],
                     role="anon",
                     oracle_hint="grpc_reflection",
                     mutated_param="list_services",
@@ -609,6 +610,10 @@ class APIFuzzBrainEngine:
                 {"name": k, "in": "query", "risks": []} for k in (seed.get("query") or {}).keys()
             ]
         self.queue.appendleft(self._make_probe(target, role=self.primary_role, oracle_hint="injected_seed"))
+        if not any(x.get("endpoint_id") == target["endpoint_id"] for x in self.targets):
+            self.targets.append(target)
+        self.stagnated = False
+        self.last_new_cov_ts = time.monotonic()
         self._enqueue_target_mutations(target)
 
     def handle_result(self, res: dict) -> dict | None:
@@ -646,10 +651,16 @@ class APIFuzzBrainEngine:
                             target.setdefault("headers", {})["Content-Type"] = fixes["content_type"]
                         target.setdefault("headers", {}).update(fixes["add_headers"])
                         for fk, fv in fixes["set_fields"].items():
-                            if target.get("method", "GET").upper() in ("POST", "PUT", "PATCH"):
+                            if target.get("method", "GET").upper() in ("POST", "PUT", "PATCH", "DELETE"):
                                 if not isinstance(target.get("body"), dict):
                                     target["body"] = {}
-                                target["body"][fk] = fv
+                                parts = str(fk).split(".")
+                                cur = target["body"]
+                                for part in parts[:-1]:
+                                    if not isinstance(cur.get(part), dict):
+                                        cur[part] = {}
+                                    cur = cur[part]
+                                cur[parts[-1]] = fv
                             else:
                                 target.setdefault("query", {})[fk] = str(fv)
                         self.queue.appendleft(
@@ -780,33 +791,54 @@ class APIFuzzBrainEngine:
                 )
                 queued_here = 0
                 if repair.get("set_fields") or repair.get("add_headers"):
-                    rkey = (eid, "schema_repair")
+                    fix_sig = json.dumps(
+                        {"f": repair.get("set_fields") or {}, "h": repair.get("add_headers") or {}},
+                        sort_keys=True,
+                    )
+                    rkey = (eid, "schema_repair", fix_sig)
                     if rkey not in self.auth_retried:
                         self.auth_retried.add(rkey)
                         cbody = copy.deepcopy(target.get("body") if isinstance(target.get("body"), dict) else {})
-                        cbody.update(repair.get("set_fields") or {})
+                        for fk, fv in (repair.get("set_fields") or {}).items():
+                            parts = str(fk).split(".")
+                            cur = cbody
+                            for part in parts[:-1]:
+                                if not isinstance(cur.get(part), dict):
+                                    cur[part] = {}
+                                cur = cur[part]
+                            cur[parts[-1]] = fv
+                        if isinstance(target.get("body"), dict) or target.get("method", "GET").upper() in ("POST", "PUT", "PATCH"):
+                            target["body"] = cbody
                         hdrs = dict(target.get("headers") or {})
                         hdrs.update(repair.get("add_headers") or {})
+                        target.setdefault("headers", {}).update(repair.get("add_headers") or {})
                         self.queue.appendleft(
                             self._make_probe(target, headers=hdrs, body=cbody, role=str(probe.get("session_role") or self.primary_role), oracle_hint="adaptive_schema_repair")
                         )
                         queued_here += 1
-                ct_list = list(repair.get("content_type_candidates") or ([repair["content_type"]] if repair.get("content_type") else []))
-                for extra_ct in ("application/json", "application/xml", "application/x-www-form-urlencoded", "multipart/form-data", "application/merge-patch+json", "application/graphql+json", "application/grpc-web", "text/plain"):
-                    if extra_ct not in ct_list:
-                        ct_list.append(extra_ct)
-                for ct in ct_list:
-                    if used_schema_retries + queued_here >= self.schema_retry_budget:
-                        break
-                    rkey = (eid, f"ct:{ct}")
-                    if rkey not in self.auth_retried:
-                        self.auth_retried.add(rkey)
-                        hdrs = dict(target.get("headers") or {})
-                        hdrs["Content-Type"] = ct
-                        self.queue.appendleft(
-                            self._make_probe(target, headers=hdrs, role=str(probe.get("session_role") or self.primary_role), oracle_hint="adaptive_schema_repair")
-                        )
-                        queued_here += 1
+                is_ct_mismatch = (
+                    status == 415
+                    or "unsupported media type" in body_excerpt.lower()
+                    or bool(repair.get("content_type"))
+                    or bool(repair.get("content_type_candidates"))
+                )
+                if is_ct_mismatch:
+                    ct_list = list(repair.get("content_type_candidates") or ([repair["content_type"]] if repair.get("content_type") else []))
+                    for extra_ct in ("application/json", "application/xml", "application/x-www-form-urlencoded", "multipart/form-data", "application/merge-patch+json", "application/graphql+json", "application/grpc-web", "text/plain"):
+                        if extra_ct not in ct_list:
+                            ct_list.append(extra_ct)
+                    for ct in ct_list:
+                        if used_schema_retries + queued_here >= self.schema_retry_budget:
+                            break
+                        rkey = (eid, f"ct:{ct}")
+                        if rkey not in self.auth_retried:
+                            self.auth_retried.add(rkey)
+                            hdrs = dict(target.get("headers") or {})
+                            hdrs["Content-Type"] = ct
+                            self.queue.appendleft(
+                                self._make_probe(target, headers=hdrs, role=str(probe.get("session_role") or self.primary_role), oracle_hint="adaptive_schema_repair")
+                            )
+                            queued_here += 1
                 if queued_here > 0:
                     self.schema_retry_counts[eid] = used_schema_retries + queued_here
 

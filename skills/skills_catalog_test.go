@@ -64,7 +64,11 @@ func TestSkillsCatalog_AllExistAndValid(t *testing.T) {
 	foundSkills := make(map[string]bool)
 	for _, entry := range entries {
 		if entry.IsDir() {
-			foundSkills[entry.Name()] = true
+			name := entry.Name()
+			if name == "_common" || strings.HasPrefix(name, ".") {
+				continue
+			}
+			foundSkills[name] = true
 		}
 	}
 
@@ -72,31 +76,31 @@ func TestSkillsCatalog_AllExistAndValid(t *testing.T) {
 	for _, expected := range expectedSkills {
 		if !foundSkills[expected] {
 			t.Errorf("Missing expected skill directory: %q", expected)
-			continue
 		}
+	}
 
-		skillPath := filepath.Join(skillsDir, expected)
+	// 2. Verify EVERY non-_common skill directory on disk has a valid SKILL.md and frontmatter.
+	for skillName := range foundSkills {
+		skillPath := filepath.Join(skillsDir, skillName)
 		skillMdPath := filepath.Join(skillPath, "SKILL.md")
 
-		// 2. Verify SKILL.md exists
 		info, err := os.Stat(skillMdPath)
 		if err != nil || info.IsDir() {
-			t.Errorf("Skill %q is missing SKILL.md", expected)
+			t.Errorf("Skill %q is missing SKILL.md", skillName)
 			continue
 		}
 
-		// 3. Parse frontmatter
 		name, desc, err := parseSkillFrontmatter(skillMdPath)
 		if err != nil {
-			t.Errorf("Skill %q has invalid frontmatter: %v", expected, err)
+			t.Errorf("Skill %q has invalid frontmatter: %v", skillName, err)
 			continue
 		}
 
 		if name == "" {
-			t.Errorf("Skill %q SKILL.md missing 'name' in frontmatter", expected)
+			t.Errorf("Skill %q SKILL.md missing 'name' in frontmatter", skillName)
 		}
 		if desc == "" {
-			t.Errorf("Skill %q SKILL.md missing 'description' in frontmatter", expected)
+			t.Errorf("Skill %q SKILL.md missing 'description' in frontmatter", skillName)
 		}
 	}
 

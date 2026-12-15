@@ -71,11 +71,12 @@ func TestProxy_AuthSSRFAndHeaderStripping(t *testing.T) {
 		Timeout:   5 * time.Second,
 	}
 	respUnauth, err := noAuthClient.Get(upstream.URL + "/ping")
-	if err == nil {
-		defer respUnauth.Body.Close()
-		if respUnauth.StatusCode != http.StatusProxyAuthRequired {
-			t.Fatalf("expected 407 without Proxy-Authorization, got %d", respUnauth.StatusCode)
-		}
+	if err != nil {
+		t.Fatalf("unexpected error on unauthenticated HTTP proxy check (want 407): %v", err)
+	}
+	defer respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusProxyAuthRequired {
+		t.Fatalf("expected 407 without Proxy-Authorization, got %d", respUnauth.StatusCode)
 	}
 
 	// 2. Unauthenticated raw CONNECT must receive 407
@@ -116,8 +117,8 @@ func TestProxy_AuthSSRFAndHeaderStripping(t *testing.T) {
 		rBlocked, err := authClient.Get(ssrfTarget)
 		if err == nil {
 			rBlocked.Body.Close()
-			if rBlocked.StatusCode == 200 {
-				t.Fatalf("expected SSRF target %s to be blocked, got 200", ssrfTarget)
+			if rBlocked.StatusCode != http.StatusForbidden && rBlocked.StatusCode != http.StatusProxyAuthRequired {
+				t.Fatalf("expected 403/407 block for SSRF target %s, got %d", ssrfTarget, rBlocked.StatusCode)
 			}
 		}
 	}

@@ -38,6 +38,7 @@ type job struct {
 	kind jobKind
 	id   int64  // asset id (domain for DNS, site for HTTP)
 	arg  string // host (DNS) or url (HTTP)
+	gate func(rawURL string) bool
 }
 
 // Engine owns the resolver, the proxy-routed HTTP client, and the worker pool.
@@ -189,10 +190,20 @@ func buildClient(proxy func() string, verifyTLS bool) *http.Client {
 
 // ResolveDomain enqueues a DNS resolution for a domain asset (ungated). host is the
 // FQDN. No-op for an empty engine.
-func (e *Engine) ResolveDomain(id int64, host string) { e.enqueue(job{jobDNS, id, host}) }
+func (e *Engine) ResolveDomain(id int64, host string) { e.enqueue(job{kind: jobDNS, id: id, arg: host}) }
+
+// ResolveDomainWithGate enqueues DNS resolution bounded by an additional per-task scope/policy gate.
+func (e *Engine) ResolveDomainWithGate(id int64, host string, gate func(rawURL string) bool) {
+	e.enqueue(job{kind: jobDNS, id: id, arg: host, gate: gate})
+}
 
 // ProbeSite enqueues an HTTP probe for a web-asset (site). rawURL is the site URL.
-func (e *Engine) ProbeSite(id int64, rawURL string) { e.enqueue(job{jobHTTP, id, rawURL}) }
+func (e *Engine) ProbeSite(id int64, rawURL string) { e.enqueue(job{kind: jobHTTP, id: id, arg: rawURL}) }
+
+// ProbeSiteWithGate enqueues an HTTP probe bounded by a per-task scope, ProgramProfile, and Stealth gate.
+func (e *Engine) ProbeSiteWithGate(id int64, rawURL string, gate func(rawURL string) bool) {
+	e.enqueue(job{kind: jobHTTP, id: id, arg: rawURL, gate: gate})
+}
 
 func (e *Engine) enqueue(j job) {
 	if e == nil || id0(j.id) || j.arg == "" {
@@ -226,9 +237,9 @@ func (e *Engine) worker() {
 			}
 			switch j.kind {
 			case jobDNS:
-				e.doDNS(j.id, j.arg)
+				e.doDNSWithGate(j.id, j.arg, j.gate)
 			case jobHTTP:
-				e.doHTTP(j.id, j.arg)
+				e.doHTTPWithGate(j.id, j.arg, j.gate)
 			}
 		}
 	}
@@ -251,7 +262,12 @@ func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 // ---- DNS ----
 
 func (e *Engine) doDNS(id int64, host string) {
-	if e.resolv == nil || !e.allowsURL("https://"+strings.TrimSpace(host)) {
+	e.doDNSWithGate(id, host, nil)
+}
+
+func (e *Engine) doDNSWithGate(id int64, host string, gate func(rawURL string) bool) {
+	target := "https://" + strings.TrimSpace(host)
+	if e.resolv == nil || !e.allowsURL(target) || (gate != nil && !gate(target)) {
 		return
 	}
 	data, err := e.resolv.QueryMultiple(host)
@@ -298,11 +314,15 @@ func (e *Engine) doDNS(id int64, host string) {
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 func (e *Engine) doHTTP(id int64, rawURL string) {
+	e.doHTTPWithGate(id, rawURL, nil)
+}
+
+func (e *Engine) doHTTPWithGate(id int64, rawURL string, gate func(rawURL string) bool) {
 	host := hostOf(rawURL)
 	if host == "" {
 		return
 	}
-	if !e.allowsURL(rawURL) {
+	if !e.allowsURL(rawURL) || (gate != nil && !gate(rawURL)) {
 		log.Printf("[enrich] RoE/SSRF 闸门拦截 HTTP 探测: %s", rawURL)
 		return
 	}

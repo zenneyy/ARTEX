@@ -17,16 +17,16 @@ import (
 
 // AIxCCPackageRequest specifies all required artifacts for an official DARPA AIxCC submission package.
 type AIxCCPackageRequest struct {
-	TaskID          string                          `json:"task_id"`
-	TargetBinary    string                          `json:"target_binary"`
-	PatchedBinary   string                          `json:"patched_binary"`
-	PatchDiff       string                          `json:"patch_diff"`
-	PoVScript       string                          `json:"pov_script"`
-	Receipt         *sandbox.VerificationReceipt   `json:"receipt,omitempty"`
-	Benchmark       *remediation.BenchmarkReceipt   `json:"benchmark,omitempty"`
-	Differential    *remediation.DifferentialReport `json:"differential,omitempty"`
-	ExploitChain    []string                        `json:"exploit_chain,omitempty"`
-	OutDir          string                          `json:"out_dir,omitempty"`
+	TaskID        string                          `json:"task_id"`
+	TargetBinary  string                          `json:"target_binary"`
+	PatchedBinary string                          `json:"patched_binary"`
+	PatchDiff     string                          `json:"patch_diff"`
+	PoVScript     string                          `json:"pov_script"`
+	Receipt       *sandbox.VerificationReceipt    `json:"receipt,omitempty"`
+	Benchmark     *remediation.BenchmarkReceipt   `json:"benchmark,omitempty"`
+	Differential  *remediation.DifferentialReport `json:"differential,omitempty"`
+	ExploitChain  []string                        `json:"exploit_chain,omitempty"`
+	OutDir        string                          `json:"out_dir,omitempty"`
 }
 
 // AIxCCPackageManifest is the root metadata descriptor inside the AIxCC submission package.

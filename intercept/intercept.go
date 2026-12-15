@@ -148,6 +148,9 @@ type Interceptor struct {
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
 func (i *Interceptor) SetReviewer(r Reviewer) {
+	if i == nil {
+		return
+	}
 	i.mu.Lock()
 	i.reviewer = r
 	i.mu.Unlock()
@@ -177,6 +180,9 @@ func New(d *db.DB) *Interceptor {
 
 // SetRulesInMemory replaces the in-memory rule cache with the given rules.
 func (i *Interceptor) SetRulesInMemory(rules []db.InterceptRule) {
+	if i == nil {
+		return
+	}
 	out := make([]compiledRule, 0, len(rules))
 	for _, r := range rules {
 		if !r.Enabled {
@@ -206,6 +212,9 @@ func (i *Interceptor) SetRulesInMemory(rules []db.InterceptRule) {
 // SeedInMemoryForTest populates cached rules and enabled tools directly in memory
 // for unit/adversarial tests without requiring a live PostgreSQL connection.
 func (i *Interceptor) SeedInMemoryForTest(rules []db.InterceptRule, enabledTools []string) {
+	if i == nil {
+		return
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	var out []compiledRule
@@ -235,6 +244,9 @@ func (i *Interceptor) SeedInMemoryForTest(rules []db.InterceptRule, enabledTools
 // The next call to Match or IsToolEnabled will reload from the database.
 // Call this after any CRUD operation on rules or tool config.
 func (i *Interceptor) Invalidate() {
+	if i == nil {
+		return
+	}
 	i.mu.Lock()
 	i.cached = nil
 	i.enabledTools = nil
@@ -242,7 +254,10 @@ func (i *Interceptor) Invalidate() {
 }
 
 func (i *Interceptor) loadLocked() error {
-	if i == nil || i.db == nil {
+	if i == nil {
+		return nil
+	}
+	if i.db == nil {
 		if i.cached == nil {
 			i.cached = []compiledRule{}
 		}
@@ -321,6 +336,9 @@ func (i *Interceptor) rules() ([]compiledRule, error) {
 // (i.e. it should enter the rule-matching path). Uses the same double-check lock
 // pattern as rules().
 func (i *Interceptor) IsToolEnabled(name string) bool {
+	if i == nil {
+		return false
+	}
 	match := func(m map[string]bool) bool {
 		if m[name] {
 			return true
@@ -651,6 +669,9 @@ func judgeActionLabel(action string) string {
 // Returns (Decision, true) for the first matching enabled rule, or
 // (Decision{}, false) if no rule matches.
 func (i *Interceptor) Match(toolName string, input []byte) (Decision, bool) {
+	if i == nil {
+		return Decision{}, false
+	}
 	rules, err := i.rules()
 	if err != nil || len(rules) == 0 {
 		return Decision{}, false

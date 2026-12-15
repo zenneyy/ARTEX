@@ -174,6 +174,10 @@ class SPACrawler:
             self.stealth_jitter_pct = max(0, int(os.environ.get("ARTEX_STEALTH_JITTER_PCT") or 0))
         except Exception:
             self.stealth_jitter_pct = 0
+        try:
+            self.stealth_backoff_min_ms = max(250, int(os.environ.get("ARTEX_STEALTH_BACKOFF_MIN_MS") or (4000 if self.stealth_mode == "strict" else 1500)))
+        except Exception:
+            self.stealth_backoff_min_ms = 4000 if self.stealth_mode == "strict" else 1500
         self.proxy = proxy
         self.storage_state = storage_state
         self.timeout_ms = timeout_ms
@@ -595,7 +599,7 @@ class SPACrawler:
                 context_opts["storage_state"] = self.storage_state
 
             context = browser.new_context(**context_opts)
-            _enforce_program_profile(self.entry_url, method="GET")
+            _enforce_program_profile(self.entry_url, method="GET", allow_internal=_guard_allow_internal(), skip_dns=bool(self.proxy))
 
             def _ssrf_route_guard(route, request):
                 try:

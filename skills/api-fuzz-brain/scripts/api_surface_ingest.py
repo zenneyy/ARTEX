@@ -455,8 +455,15 @@ def _extract_wsdl(xml_text: str, base_url: str = "") -> tuple[str, list[dict]]:
 
     ep_path = "/soap"
     xsd_elements: list[str] = []
+    xsd_complex_children: dict[str, list[str]] = {}
+    messages_parts: dict[str, list[str]] = {}
+    port_op_input_msg: dict[str, str] = {}
     ops_ordered: list[str] = []
     soap_actions: dict[str, str] = {}
+
+    def _local_name(qname: str) -> str:
+        s = (qname or "").strip()
+        return s.split(":", 1)[-1] if ":" in s else s
 
     if root is not None:
         cur_op = ""
@@ -473,12 +480,52 @@ def _extract_wsdl(xml_text: str, base_url: str = "") -> tuple[str, list[dict]]:
                 nm = el.attrib["name"].strip()
                 if nm and nm not in xsd_elements:
                     xsd_elements.append(nm)
+                # Collect direct child <element name="..."> inside this element's complexType/sequence
+                child_names: list[str] = []
+                for sub in el.iter():
+                    if sub is el:
+                        continue
+                    stag = sub.tag.split("}")[-1].lower()
+                    if stag == "element" and sub.attrib.get("name"):
+                        cnm = sub.attrib["name"].strip()
+                        if cnm and cnm not in child_names:
+                            child_names.append(cnm)
+                if child_names:
+                    xsd_complex_children[nm] = child_names
+            elif tag == "complextype" and el.attrib.get("name"):
+                ct_name = el.attrib["name"].strip()
+                child_names = []
+                for sub in el.iter():
+                    if sub is el:
+                        continue
+                    stag = sub.tag.split("}")[-1].lower()
+                    if stag == "element" and sub.attrib.get("name"):
+                        cnm = sub.attrib["name"].strip()
+                        if cnm and cnm not in child_names:
+                            child_names.append(cnm)
+                if child_names:
+                    xsd_complex_children[ct_name] = child_names
+            elif tag == "message" and el.attrib.get("name"):
+                m_name = el.attrib["name"].strip()
+                m_elems: list[str] = []
+                for sub in el:
+                    if sub.tag.split("}")[-1].lower() == "part":
+                        elem_ref = _local_name(sub.attrib.get("element", ""))
+                        if elem_ref:
+                            m_elems.append(elem_ref)
+                        elif sub.attrib.get("name"):
+                            m_elems.append(sub.attrib["name"].strip())
+                if m_elems:
+                    messages_parts[m_name] = m_elems
             elif tag == "operation":
                 if el.attrib.get("name"):
                     op_name = el.attrib["name"].strip()
                     cur_op = op_name
                     if op_name and op_name not in ops_ordered:
                         ops_ordered.append(op_name)
+                    for sub in el:
+                        if sub.tag.split("}")[-1].lower() == "input" and sub.attrib.get("message"):
+                            port_op_input_msg.setdefault(op_name, _local_name(sub.attrib["message"]))
                 if el.attrib.get("soapAction") and cur_op:
                     soap_actions[cur_op] = el.attrib["soapAction"].strip()
     else:
@@ -494,8 +541,23 @@ def _extract_wsdl(xml_text: str, base_url: str = "") -> tuple[str, list[dict]]:
                 ops_ordered.append(op_name)
 
     for op_name in ops_ordered:
-        params = [{"name": fn, "in": "xml", "type": "string", "required": False, "enum": [], "default": "artex_soap", "risks": classify_param_risks(fn)} for fn in xsd_elements[:12]]
-        inner_args = "".join(f"<{fn}>artex_soap</{fn}>" for fn in xsd_elements[:6])
+        op_fields: list[str] = []
+        if op_name in xsd_complex_children:
+            op_fields = list(xsd_complex_children[op_name])
+        elif f"{op_name}Request" in xsd_complex_children:
+            op_fields = list(xsd_complex_children[f"{op_name}Request"])
+        elif op_name in port_op_input_msg:
+            msg_key = port_op_input_msg[op_name]
+            for part_ref in messages_parts.get(msg_key, []):
+                if part_ref in xsd_complex_children:
+                    op_fields.extend(xsd_complex_children[part_ref])
+                else:
+                    op_fields.append(part_ref)
+        if not op_fields:
+            op_fields = [fn for fn in xsd_elements if fn != op_name][:6]
+        op_fields = list(dict.fromkeys(op_fields))[:12]
+        params = [{"name": fn, "in": "xml", "type": "string", "required": False, "enum": [], "default": "artex_soap", "risks": classify_param_risks(fn)} for fn in op_fields]
+        inner_args = "".join(f"<{fn}>artex_soap</{fn}>" for fn in op_fields[:6])
         soap_body = f'<?xml version="1.0" encoding="utf-8"?><soapenv:Envelope xmlns:soapenv="http://schemas.xmlsoap.org/soap/envelope/"><soapenv:Body><{op_name}>{inner_args}</{op_name}></soapenv:Body></soapenv:Envelope>'
         sa = soap_actions.get(op_name) or op_name
         endpoints.append({
@@ -509,7 +571,7 @@ def _extract_wsdl(xml_text: str, base_url: str = "") -> tuple[str, list[dict]]:
             "content_type": "text/xml",
             "soap_action": sa,
             "parameters": params,
-            "body_template": {fn: "artex_soap" for fn in xsd_elements[:6]} or {op_name: "artex_soap"},
+            "body_template": {fn: "artex_soap" for fn in op_fields[:6]} or {op_name: "artex_soap"},
             "raw_body_template": soap_body,
             "produces_fields": [],
             "consumes_vars": [],
@@ -684,8 +746,9 @@ def _extract_descriptor_set_pb(raw_bytes: bytes) -> list[dict]:
                     params = [{"name": f["name"], "in": "body", "type": f["type"], "required": False, "enum": [], "default": "artex_grpc", "risks": classify_param_risks(f["name"])} for f in flds]
                     body_tpl = {f["name"]: (1 if f["wire_type"] == "varint" else "artex_grpc") for f in flds}
                     endpoints.append({
-                        "id": f"POST /{fq_svc}/{mname}",
+                        "id": f"POST:/{fq_svc}/{mname}",
                         "method": "POST",
+                        "path": f"/{fq_svc}/{mname}",
                         "raw_path": f"/{fq_svc}/{mname}",
                         "normalized_path": f"/{fq_svc}/{mname}",
                         "summary": f"gRPC PB {fq_svc}.{mname}",
@@ -1107,7 +1170,7 @@ def build_surface(
     for e in endpoints:
         ep_sigs.append({
             "id": e.get("id"),
-            "params": [(p.get("name"), p.get("location"), p.get("type"), bool(p.get("required"))) for p in (e.get("parameters") or [])],
+            "params": [(p.get("name"), p.get("in") or p.get("location"), p.get("type"), bool(p.get("required"))) for p in (e.get("parameters") or [])],
             "auth": e.get("auth_required", False),
             "body_keys": sorted((e.get("body_template") or {}).keys()) if isinstance(e.get("body_template"), dict) else [],
         })

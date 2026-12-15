@@ -718,13 +718,14 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		m.globalProxy = strings.TrimSpace(v)
 	}
 	if m.traffic != nil {
-		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
-			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
-		}
+		// Load upstream Burp CA BEFORE setting any HTTPS upstream proxy so TLS verification uses upstreamCAPool.
 		if rawCA, ok, _ := pg.GetSetting(settingBurpChainCA); ok && strings.TrimSpace(rawCA) != "" {
 			if _, err := applyUpstreamBurpCA(pg, m.traffic, m.dir, rawCA); err != nil {
 				log.Printf("[burp] 恢复上游 Burp CA 失败，已忽略: %v", err)
 			}
+		}
+		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
+			log.Printf("[proxy] 全局代理 %q 无效，已忽略: %v", m.globalProxy, err)
 		}
 		if chainProxy, ok, _ := pg.GetSetting(settingBurpChainProxy); ok && strings.TrimSpace(chainProxy) != "" {
 			if err := m.traffic.SetUpstreamProxy(strings.TrimSpace(chainProxy)); err != nil {
@@ -761,7 +762,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 				m.restoreProxyBreaks()
 			}
 		}
-		go autoDetectLocalProxyForManager(context.Background(), m)
+		go autoDetectLocalProxyForManager(m.lifeCtx, m)
 	}
 	m.enrich = enrich.New(m.assets, m.AuthenticatedProxyAddr, 4)
 	if enrGov, gErr := guard.NewBountyScopeGovernor(guard.BountyScopePolicy{
@@ -1128,6 +1129,29 @@ func (m *Manager) TaskPlaywrightProfile(taskID int64) string {
 	return strings.TrimSpace(v)
 }
 
+func (m *Manager) resolveStorageStatePath(profile string) string {
+	profile = strings.TrimSpace(profile)
+	if m == nil || profile == "" {
+		return ""
+	}
+	clean := strings.TrimSuffix(filepath.Base(profile), ".json")
+	if clean == "" || clean == "." || clean == ".." {
+		return ""
+	}
+	for _, cand := range []string{
+		filepath.Join(m.dir, "playwright_sessions", clean+".json"),
+		filepath.Join(".artex_build", "auth_states", clean+".json"),
+	} {
+		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+			if abs, aErr := filepath.Abs(cand); aErr == nil {
+				return abs
+			}
+			return cand
+		}
+	}
+	return ""
+}
+
 func (m *Manager) resolveActiveBrowserStorageState() string {
 	if m == nil || m.pg == nil {
 		return ""
@@ -1143,22 +1167,7 @@ func (m *Manager) resolveActiveBrowserStorageState() string {
 			profile = strings.TrimSpace(v)
 		}
 	}
-	if profile == "" {
-		return ""
-	}
-	clean := strings.TrimSuffix(filepath.Base(profile), ".json")
-	for _, cand := range []string{
-		filepath.Join(m.dir, "playwright_sessions", clean+".json"),
-		filepath.Join(".artex_build", "auth_states", clean+".json"),
-	} {
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			if abs, aErr := filepath.Abs(cand); aErr == nil {
-				return abs
-			}
-			return cand
-		}
-	}
-	return ""
+	return m.resolveStorageStatePath(profile)
 }
 
 // browserRuntimeOverlay computes runtime proxy/CA/storageState args+env for browser/playwright
@@ -1169,16 +1178,25 @@ func (m *Manager) browserRuntimeOverlay(mCfg *pgdb.MCPServer, taskID int64, cdpE
 	}
 	cloned := *mCfg
 	proxy := m.ProxyAddr()
-	authProxy := m.AuthenticatedProxyAddr()
+	authProxy := m.AuthenticatedProxyAddrForTask(taskID)
 	cert := m.ProxyCACert()
 
 	var storageState string
 	if taskID > 0 {
-		storageState = m.TaskPlaywrightProfile(taskID)
+		if stPath := strings.TrimSpace(agent.GetTaskPlaywrightProfile(taskID)); stPath != "" {
+			if fi, err := os.Stat(stPath); err == nil && !fi.IsDir() {
+				storageState = stPath
+			}
+		}
+		if storageState == "" {
+			if prof := m.TaskPlaywrightProfile(taskID); prof != "" {
+				storageState = m.resolveStorageStatePath(prof)
+			}
+		}
 	}
 	if storageState == "" && m.pg != nil {
 		if v, ok, _ := m.pg.GetSetting("browser_mcp_storage_state"); ok {
-			storageState = strings.TrimSpace(v)
+			storageState = m.resolveStorageStatePath(strings.TrimSpace(v))
 		}
 	}
 
@@ -1405,6 +1423,12 @@ func (m *Manager) ProxyAddr() string {
 // AuthenticatedProxyAddr returns the proxy URL with per-boot credentials embedded
 // for trusted child toolchains, WebFetch, enrich, and Playwright bridges.
 func (m *Manager) AuthenticatedProxyAddr() string {
+	return m.AuthenticatedProxyAddrForTask(0)
+}
+
+// AuthenticatedProxyAddrForTask returns the proxy URL with per-boot credentials
+// (and optional +t<taskID> tag when traffic capture is active) for task-scoped attribution.
+func (m *Manager) AuthenticatedProxyAddrForTask(taskID int64) string {
 	if m.traffic != nil && m.TrafficEnabled() {
 		if m.recorderDown.Load() {
 			if p := m.traffic.ProxyPoolPick(""); p != "" {
@@ -1421,7 +1445,7 @@ func (m *Manager) AuthenticatedProxyAddr() string {
 			}
 			return ""
 		}
-		return m.traffic.AuthenticatedProxyAddr()
+		return m.traffic.AuthenticatedProxyAddrForTask(taskID)
 	}
 	if t := m.transparent; t != nil {
 		if t.Running() {

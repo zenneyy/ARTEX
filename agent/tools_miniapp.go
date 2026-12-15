@@ -254,7 +254,7 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 						"appid":              a.AppID,
 						"ingested_endpoints": ingestedEndpoints,
 						"ingested_secrets":   ingestedSecrets,
-					}, 0, "active", "miniapp_audit", nil)
+					}, 0, "confirmed", "miniapp_audit", nil)
 				}
 			}
 			resMap := map[string]any{
@@ -368,13 +368,12 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 					qgTarget = srcDir
 				}
 				qgScript := resolveSkillScript("skills", "mini-program", "scripts", "quality_gate.py")
-				if qgOut, qgErr := t.runTaskPythonTool(ctx, t.runDir, []string{qgScript, "--dir", qgTarget}, nil); qgErr == nil {
-					var qgDoc map[string]any
-					if json.Unmarshal(qgOut, &qgDoc) == nil {
-						res["quality_gate"] = qgDoc
-					} else {
-						res["quality_gate_raw"] = string(qgOut)
-					}
+				qgOut, qgErr := t.runTaskPythonTool(ctx, t.runDir, []string{qgScript, "--dir", qgTarget}, nil)
+				var qgDoc map[string]any
+				if len(qgOut) > 0 && json.Unmarshal(qgOut, &qgDoc) == nil {
+					res["quality_gate"] = qgDoc
+				} else if qgErr == nil {
+					res["quality_gate_raw"] = string(qgOut)
 				} else {
 					res["quality_gate_error"] = qgErr.Error()
 					if len(qgOut) > 0 {

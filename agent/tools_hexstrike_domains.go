@@ -169,7 +169,7 @@ func (t *ToolSet) hexstrikeSubdomainOSINT() actool.CoreTool {
 				Args:       args,
 				Env:        t.buildCLIProxyEnv(),
 				WorkingDir: t.runDir,
-				Timeout:    60 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 			})
 			outText := ""
 			exitCode := 0
@@ -313,7 +313,7 @@ func (t *ToolSet) hexstrikeNetworkFastScan() actool.CoreTool {
 			if !allowedHexStrikeNetFastScan[toolName] {
 				return toolErrorf("不支持的工具 %q", in.Tool), nil
 			}
-			if t.dryRun && (toolName == "masscan" || toolName == "rustscan" || toolName == "autorecon") {
+			if (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun)) && (toolName == "masscan" || toolName == "rustscan" || toolName == "autorecon") {
 				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行高并发主动端口/全自动扫描"), nil
 			}
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
@@ -385,7 +385,7 @@ func (t *ToolSet) hexstrikeNetworkFastScan() actool.CoreTool {
 				Program:    binPath,
 				Args:       args,
 				WorkingDir: t.runDir,
-				Timeout:    90 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 90*time.Second),
 			})
 			outText := ""
 			exitCode := 0
@@ -475,7 +475,7 @@ func (t *ToolSet) hexstrikeCredAudit() actool.CoreTool {
 					}
 				}
 			} else {
-				if t.dryRun || !t.isLabAuthorized() {
+				if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) || !t.isLabAuthorized() {
 					return toolError("【安全拦截】hydra/medusa/patator 仅允许在 AllowPrivateLab=true 且非 dry_run 模式下运行"), nil
 				}
 				scopeURL := normalizeHexStrikeScopeURL(in.Target)
@@ -525,7 +525,7 @@ func (t *ToolSet) hexstrikeCredAudit() actool.CoreTool {
 				Program:    binPath,
 				Args:       args,
 				WorkingDir: t.runDir,
-				Timeout:    60 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 			})
 			outText := ""
 			exitCode := 0
@@ -580,7 +580,7 @@ func (t *ToolSet) hexstrikeC2MSF() actool.CoreTool {
 			if !allowedHexStrikeC2MSF[toolName] {
 				return toolErrorf("不支持的工具 %q（仅允许 msfvenom / msfconsole）", in.Tool), nil
 			}
-			if t.dryRun || !t.isLabAuthorized() {
+			if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) || !t.isLabAuthorized() {
 				return toolError("【授权拦截】hexstrike_c2_msf 仅允许在 AllowPrivateLab=true 且非 dry_run 模式使用"), nil
 			}
 			if sErr := t.checkProgramScannerAllowed(toolName); sErr != nil {
@@ -644,7 +644,7 @@ func (t *ToolSet) hexstrikeC2MSF() actool.CoreTool {
 				Program:    binPath,
 				Args:       args,
 				WorkingDir: t.runDir,
-				Timeout:    60 * time.Second,
+				Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 			})
 			outText := ""
 			exitCode := 0
@@ -669,7 +669,7 @@ func (t *ToolSet) hexstrikeC2MSF() actool.CoreTool {
 // runHexStrikeFileUploadProbes ports FileUploadTestingFramework logic natively in Go
 // under authorizeWebTargets + !dryRun + ProgramProfile controls.
 func (t *ToolSet) runHexStrikeFileUploadProbes(ctx context.Context, rawTarget string, assetID int64) (actool.Result, error) {
-	if t.dryRun {
+	if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
 		return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行文件上传主动探测"), nil
 	}
 	scopeURL := normalizeHexStrikeScopeURL(rawTarget)

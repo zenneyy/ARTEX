@@ -196,7 +196,8 @@ def parse_wxapkg(data):
 
 
 def cmd_info(args):
-    data = open(args.input, "rb").read()
+    with open(args.input, "rb") as f:
+        data = f.read()
     kind = detect(data)
     info = {"ok": True, "kind": kind, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     if kind == "plain":
@@ -214,7 +215,8 @@ def cmd_info(args):
 
 
 def cmd_decrypt(args):
-    data = open(args.input, "rb").read()
+    with open(args.input, "rb") as f:
+        data = f.read()
     kind = detect(data)
     if kind == "plain":
         plain = data
@@ -234,7 +236,8 @@ def cmd_decrypt(args):
 
 
 def cmd_extract(args):
-    data = open(args.input, "rb").read()
+    with open(args.input, "rb") as f:
+        data = f.read()
     kind = detect(data)
     if kind == "v1mmwx":
         ensure(args.appid, "bad_appid", "V1MMWX 提取需要 --appid")

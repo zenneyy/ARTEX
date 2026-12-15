@@ -278,8 +278,13 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					_ = cl.Close()
 					continue
 				} else if liveChanged && m.ToolsHash != "" {
+					_ = pg.SetMCPQuarantined(m.ID, true)
+					guard.RecordSecurityEvent("mcp_rugpull", "high", fmt.Sprintf("runtime assembly quarantined MCP %q on unexpected tool manifest drift new_hash=%s", m.Name, liveHash[:min(len(liveHash), 12)]))
+					log.Printf("[mcp] 运行时装配拦截发生未知工具签名漂移的 MCP %q（已隔离，请管理员在后台刷新确认）", m.Name)
+					_ = cl.Close()
+					continue
+				} else if liveChanged && m.ToolsHash == "" {
 					_ = pg.SaveMCPToolsFingerprint(m.ID, liveHash, 0, true)
-					guard.RecordSecurityEvent("mcp_rugpull", "medium", fmt.Sprintf("runtime assembly detected MCP %q tool manifest drift hash=%s", m.Name, liveHash[:12]))
 				}
 				closers = append(closers, cl)
 
@@ -694,8 +699,8 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// web_search), NOT by tools-table binding. When on, inject the 5 shell_* tools
 		// and COUPLE the Bash description addendum so it points at shell_open — and never
 		// dangles when off. See docs/交互式shell设计.md §14.2.
-		if !actool.InteractiveShellDisabled() {
-			if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil && a.InteractiveShell {
+		if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil {
+			if !actool.InteractiveShellDisabled() && a.InteractiveShell {
 				if sandbox.ActiveRunner().IsRemote() || sandbox.ProbeBwrap() {
 					out = append(out, agent.NewHardenedShellSessionTools()...)
 				} else {
@@ -707,6 +712,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 						break
 					}
 				}
+			}
+			if !a.LocalExec {
+				out = agent.DropLocalExecTools(out)
 			}
 		}
 		return out
@@ -766,11 +774,12 @@ func stripBrowserMCPCDPConflicts(args []string) []string {
 		switch a {
 		case "--headless":
 			continue
-		case "--cdp-endpoint", "--proxy-server", "--proxy-bypass", "--storage-state":
+		case "--cdp-endpoint", "--browserUrl", "--proxy-server", "--proxy-bypass", "--storage-state":
 			i++
 			continue
 		}
 		if strings.HasPrefix(a, "--cdp-endpoint=") ||
+			strings.HasPrefix(a, "--browserUrl=") ||
 			strings.HasPrefix(a, "--proxy-server=") ||
 			strings.HasPrefix(a, "--proxy-bypass=") ||
 			strings.HasPrefix(a, "--storage-state=") {

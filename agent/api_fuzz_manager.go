@@ -82,6 +82,7 @@ type APIFuzzAnomaly struct {
 	BodyExcerpt      string              `json:"body_excerpt"`
 	Verified         bool                `json:"verified"`
 	Occurrences      int                 `json:"occurrences"`
+	OwnerMarkers     []string            `json:"owner_markers,omitempty"`
 	Timestamp        string              `json:"timestamp"`
 }
 
@@ -209,6 +210,7 @@ type managedAPIFuzzSession struct {
 	closed         atomic.Bool
 	suppressEvents atomic.Bool
 	adaptiveDelayMs atomic.Int64
+	droppedProbes  atomic.Int64
 }
 
 const maxAPIFuzzQueueCap = 4096
@@ -217,29 +219,53 @@ func isHighPriorityOracle(hint string) bool {
 	return hint == "validation_solved" || hint == "adaptive_schema_repair" || hint == "bfla_role_escalation" || strings.HasPrefix(hint, "post_auth_refresh") || strings.Contains(hint, "dag")
 }
 
+func apiProbePriority(hint string) int {
+	switch {
+	case hint == "validation_solved" || hint == "adaptive_schema_repair" || hint == "bfla_role_escalation" || strings.HasPrefix(hint, "post_auth_refresh") || hint == "injected_seed":
+		return 3
+	case strings.Contains(hint, "dag") || strings.HasPrefix(hint, "bola_") || strings.Contains(hint, "waf_bypass"):
+		return 2
+	case hint == "stagnation_escape_ct_diff":
+		return 0
+	default:
+		return 1
+	}
+}
+
 func (s *managedAPIFuzzSession) enqueueProbe(p apiBrainProbe) {
 	s.queueMu.Lock()
 	if !s.probeClosed {
+		pPrio := apiProbePriority(p.OracleHint)
 		if len(s.probeQueue) >= maxAPIFuzzQueueCap {
-			if !isHighPriorityOracle(p.OracleHint) {
+			minIdx := 0
+			minPrio := apiProbePriority(s.probeQueue[0].OracleHint)
+			for i := 1; i < len(s.probeQueue); i++ {
+				pr := apiProbePriority(s.probeQueue[i].OracleHint)
+				if pr < minPrio {
+					minPrio = pr
+					minIdx = i
+				}
+			}
+			if pPrio < minPrio || (pPrio == minPrio && pPrio < 2) {
+				s.droppedProbes.Add(1)
 				s.queueMu.Unlock()
 				return
 			}
-			// Evict oldest lower-priority element to preserve high-value adaptive/replay probes
-			evicted := false
+			s.probeQueue = append(s.probeQueue[:minIdx], s.probeQueue[minIdx+1:]...)
+		}
+		if pPrio >= 3 || isHighPriorityOracle(p.OracleHint) {
+			s.probeQueue = append([]apiBrainProbe{p}, s.probeQueue...)
+		} else if pPrio == 2 {
+			insertAt := len(s.probeQueue)
 			for i := range s.probeQueue {
-				if !isHighPriorityOracle(s.probeQueue[i].OracleHint) {
-					s.probeQueue = append(s.probeQueue[:i], s.probeQueue[i+1:]...)
-					evicted = true
+				if apiProbePriority(s.probeQueue[i].OracleHint) < 2 {
+					insertAt = i
 					break
 				}
 			}
-			if !evicted {
-				s.probeQueue = s.probeQueue[1:]
-			}
-		}
-		if isHighPriorityOracle(p.OracleHint) {
-			s.probeQueue = append([]apiBrainProbe{p}, s.probeQueue...)
+			s.probeQueue = append(s.probeQueue, apiBrainProbe{})
+			copy(s.probeQueue[insertAt+1:], s.probeQueue[insertAt:])
+			s.probeQueue[insertAt] = p
 		} else {
 			s.probeQueue = append(s.probeQueue, p)
 		}
@@ -444,6 +470,26 @@ func (m *APIFuzzManager) StartSession(
 	}
 	if req.RPSLimit <= 0 {
 		req.RPSLimit = 20
+	}
+	if capStartProf.StealthMaxConcurrent > 0 && req.Workers > capStartProf.StealthMaxConcurrent {
+		req.Workers = capStartProf.StealthMaxConcurrent
+	}
+	if capStartProf.StealthMaxRPS > 0 && req.RPSLimit > capStartProf.StealthMaxRPS {
+		req.RPSLimit = capStartProf.StealthMaxRPS
+	}
+	if pp := GetTaskProgramProfile(req.TaskID); pp != nil {
+		if pp.MaxConcurrent > 0 && req.Workers > pp.MaxConcurrent {
+			req.Workers = pp.MaxConcurrent
+		}
+		if pp.RPS > 0 && req.RPSLimit > pp.RPS {
+			req.RPSLimit = pp.RPS
+		}
+	}
+	if req.Workers < 1 {
+		req.Workers = 1
+	}
+	if req.RPSLimit <= 0 {
+		req.RPSLimit = 1
 	}
 
 	m.mu.Lock()
@@ -903,6 +949,7 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 	}
 	rawBody, _, _ := readBoundedHTTPBody(resp, 256*1024, 500*time.Millisecond)
 	_ = resp.Body.Close()
+	respTrailer := resp.Trailer
 
 	bodyText := string(rawBody)
 	extracted := extractResponseResourceVars(bodyText)
@@ -977,6 +1024,20 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 
 	capProf := EffectiveCapabilityProfile(sess.taskID)
 	anonHdrs := anonymizeResponseHeaders(resp.Header)
+	if len(respTrailer) > 0 {
+		if anonHdrs == nil {
+			anonHdrs = make(map[string]string)
+		}
+		for tk, tvals := range respTrailer {
+			if len(tvals) == 0 {
+				continue
+			}
+			lkt := strings.ToLower(tk)
+			if lkt == "grpc-status" || lkt == "grpc-message" {
+				anonHdrs[tk] = tvals[0]
+			}
+		}
+	}
 	fc := ClassifyFailure(resp.StatusCode, anonHdrs, bodyText)
 	host := extractHostFromRawURL(fullURL)
 	if sess.authFn == nil && capProf.StealthJitterPct > 0 {
@@ -1161,25 +1222,8 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		hadBlocks := sess.consecWAFBlocks.Swap(0) > 0
 		if tb != nil {
 			intel := tb.QueryHostIntelligence(host, pathStr)
-			if hadBlocks || intel.ConsecutiveBlocks > 0 || intel.KnownWAF != "" || hdrTrick != "" || strings.Contains(probe.OracleHint, "adaptive_schema_repair") || strings.Contains(probe.OracleHint, "waf_bypass") || strings.Contains(probe.OracleHint, "waf_header") || probe.RetryCount > 0 {
-				clearedCls := tb.LatestFailureClassForHost(host)
-				if clearedCls == FailNone {
-					clearedCls = FailWAFBlock
-				}
+			if hadBlocks || probe.RetryCount > 0 || (intel.ConsecutiveBlocks > 0 && (hdrTrick != "" || strings.Contains(probe.OracleHint, "adaptive_schema_repair") || strings.Contains(probe.OracleHint, "waf_bypass") || strings.Contains(probe.OracleHint, "waf_header"))) {
 				idProf := opsec.ActiveProfileForTarget(sess.taskID, host).ID
-				tb.RecordAttemptOutcome(AttemptOutcome{
-					Host:            host,
-					WAFVendor:       intel.KnownWAF,
-					EndpointPattern: pathStr,
-					ToolName:        "api_fuzz",
-					Class:           clearedCls,
-					Success:         true,
-					Technique:       method + " " + probe.OracleHint,
-					ContentType:     resolvedCT,
-					HeaderTrick:     hdrTrick,
-					IdentityProfile: idProf,
-					ElapsedMs:       latencyMs,
-				})
 				tb.RecordBreakthrough(host, intel.KnownWAF, pathStr, "api_fuzz", method+" "+probe.OracleHint, "", resolvedCT, hdrTrick, "", idProf)
 			}
 		}
@@ -1220,7 +1264,7 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 	}
 
-	m.evaluateOracles(ctx, sess, probe, fullURL, pathStr, method, resp.StatusCode, resp.Header, latencyMs, baseStatus, hasBase, baseBody, bodyText, reqClient, oastPoll)
+	m.evaluateOracles(ctx, sess, probe, fullURL, pathStr, method, resp.StatusCode, resp.Header, respTrailer, latencyMs, baseStatus, hasBase, baseBody, bodyText, reqClient, oastPoll)
 
 	excerpt := config.RedactSecrets(bodyText)
 	if len(excerpt) > 8192 {
@@ -1256,6 +1300,7 @@ func (m *APIFuzzManager) evaluateOracles(
 	fullURL, pathStr, method string,
 	status int,
 	respHdr http.Header,
+	respTrailer http.Header,
 	latencyMs int64,
 	baseStatus int,
 	hasBase bool,
@@ -1450,11 +1495,17 @@ func (m *APIFuzzManager) evaluateOracles(
 	}
 
 	// Oracle 15: Open Redirect
-	if 300 <= status && status < 400 && respHdr != nil {
+	if 200 <= status && status < 400 && respHdr != nil {
 		loc := strings.ToLower(strings.TrimSpace(respHdr.Get("Location")))
 		ref := strings.ToLower(strings.TrimSpace(respHdr.Get("Refresh")))
-		if strings.Contains(loc, "artex-redirect.invalid") || strings.Contains(loc, "//evil.artex") || strings.Contains(ref, "artex-redirect.invalid") {
-			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "open_redirect", "medium", loc, bodyText)
+		locHit := 300 <= status && (strings.Contains(loc, "artex-redirect.invalid") || strings.Contains(loc, "//evil.artex"))
+		refHit := strings.Contains(ref, "artex-redirect.invalid") || strings.Contains(ref, "//evil.artex")
+		if locHit || refHit {
+			detail := loc
+			if detail == "" {
+				detail = ref
+			}
+			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "open_redirect", "medium", detail, bodyText)
 		}
 	}
 
@@ -1468,9 +1519,8 @@ func (m *APIFuzzManager) evaluateOracles(
 	}
 
 	// Oracle 17: Race / Idempotency Conflict on non-idempotent routes (when AllowRace permits)
-	// Pass authFn=nil here because executeProbe already holds a task-scoped ProgramProfile concurrency slot.
 	if sess.allowRace && !sess.dryRun && strings.Contains(hintLow, "race") && method == http.MethodPost && 200 <= status && status < 300 && !isSoftRejectAPIBody(bodyText) && client != nil {
-		if checkParallelRaceDup(ctx, client, nil, method, fullURL, probe.Headers, probe.Body, probe.RawBodyTemplate, probe.ProtoFields) {
+		if checkParallelRaceDup(ctx, sess, client, method, fullURL, probe.Headers, probe.Body, probe.RawBodyTemplate, probe.ProtoFields) {
 			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "race_idempotency_conflict", "high", "parallel_duplicate_2xx", bodyText)
 		}
 	}
@@ -1479,9 +1529,20 @@ func (m *APIFuzzManager) evaluateOracles(
 	if strings.Contains(hintLow, "graphql_field_suggestion") && (strings.Contains(strings.ToLower(bodyText), "did you mean") || strings.Contains(strings.ToLower(bodyText), "suggestions")) {
 		m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "graphql_field_suggestion", "low", "schema_hint_disclosure", bodyText)
 	}
-	if strings.Contains(hintLow, "grpc") && respHdr != nil {
-		grpcStatus := respHdr.Get("Grpc-Status")
-		if 200 <= status && status < 300 && (strings.Contains(strings.ToLower(respHdr.Get("Content-Type")), "application/grpc") || grpcStatus == "0") {
+	if strings.Contains(hintLow, "grpc") && (respHdr != nil || respTrailer != nil) {
+		grpcStatus := ""
+		if respHdr != nil {
+			grpcStatus = strings.TrimSpace(respHdr.Get("Grpc-Status"))
+		}
+		if grpcStatus == "" && respTrailer != nil {
+			grpcStatus = strings.TrimSpace(respTrailer.Get("Grpc-Status"))
+		}
+		ctLow := ""
+		if respHdr != nil {
+			ctLow = strings.ToLower(respHdr.Get("Content-Type"))
+		}
+		grpcErr := grpcStatus != "" && grpcStatus != "0"
+		if 200 <= status && status < 300 && !grpcErr && (grpcStatus == "0" || (strings.Contains(ctLow, "application/grpc") && len(strings.TrimSpace(bodyText)) > 5 && !isSoftRejectAPIBody(bodyText))) {
 			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "grpc_reflection_or_unauth", "medium", "grpc_status_"+grpcStatus, bodyText)
 		}
 	}
@@ -1551,7 +1612,7 @@ func checkFollowupGET(ctx context.Context, client *http.Client, targetURL, field
 		return false
 	}
 	defer resp.Body.Close()
-	b, _, _ := readBoundedHTTPBody(resp, 32*1024, 200*time.Millisecond)
+	b, _, _ := readBoundedHTTPBody(resp, 256*1024, 500*time.Millisecond)
 	return hasPersistedJSONField(string(b), field, val)
 }
 
@@ -1625,6 +1686,24 @@ func (m *APIFuzzManager) recordAnomaly(
 		sess.mu.Unlock()
 		return
 	}
+	var mergedMarkers []string
+	seenMarkers := make(map[string]bool)
+	addMarker := func(mk string) {
+		if mk != "" && !seenMarkers[mk] {
+			seenMarkers[mk] = true
+			mergedMarkers = append(mergedMarkers, mk)
+		}
+	}
+	for _, mk := range probe.OwnerMarkers {
+		addMarker(mk)
+	}
+	if probe.IsBolaReplay {
+		if oRec := sess.ownerByPath[pathStr]; oRec != nil {
+			for _, mk := range oRec.OwnerMarkers {
+				addMarker(mk)
+			}
+		}
+	}
 	anom := APIFuzzAnomaly{
 		ID:              "anom_" + dedupKey,
 		DedupKey:        dedupKey,
@@ -1648,6 +1727,7 @@ func (m *APIFuzzManager) recordAnomaly(
 		Evidence:        fmt.Sprintf("oracle=%s sig=%s status=%d (baseline=%d) latency=%dms", oracleType, sig, status, baseStatus, latencyMs),
 		BodyExcerpt:     excerpt,
 		Occurrences:     1,
+		OwnerMarkers:    mergedMarkers,
 		Timestamp:       time.Now().UTC().Format(time.RFC3339),
 	}
 	sess.anomalyByDedup[dedupKey] = len(sess.anomalies)
@@ -2027,8 +2107,12 @@ func encodeProtobufVarint(v uint64) []byte {
 
 func encodeProtobufStruct(mObj map[string]any, fields []apiProtoFieldSpec) []byte {
 	specByName := make(map[string]apiProtoFieldSpec, len(fields))
+	usedNums := make(map[int]bool, len(fields))
 	for _, f := range fields {
 		specByName[strings.ToLower(f.Name)] = f
+		if f.FieldNum > 0 {
+			usedNums[f.FieldNum] = true
+		}
 	}
 	var payloadBuf bytes.Buffer
 	nextNum := 1
@@ -2072,12 +2156,17 @@ func encodeProtobufStruct(mObj map[string]any, fields []apiProtoFieldSpec) []byt
 	}
 	for _, k := range keys {
 		val := mObj[k]
-		fnum := uint64(nextNum)
+		var fnum uint64
 		wireType := ""
 		if spec, ok := specByName[strings.ToLower(k)]; ok && spec.FieldNum > 0 {
 			fnum = uint64(spec.FieldNum)
 			wireType = strings.ToLower(strings.TrimSpace(spec.WireType))
 		} else {
+			for usedNums[nextNum] {
+				nextNum++
+			}
+			fnum = uint64(nextNum)
+			usedNums[nextNum] = true
 			nextNum++
 		}
 		if nested, isMap := val.(map[string]any); isMap && (wireType == "" || wireType == "message" || wireType == "bytes") {
@@ -2158,6 +2247,7 @@ func serializeAPIFuzzBodyWithSpec(bodyVal any, contentType, method, rawXMLTempla
 			for k, v := range mObj {
 				rawV := fmt.Sprintf("%v", v)
 				trimmedV := strings.TrimSpace(rawV)
+				isXXE := false
 				if idx := strings.Index(strings.ToUpper(trimmedV), "<!DOCTYPE"); idx >= 0 {
 					endIdx := strings.Index(trimmedV[idx:], "]>")
 					endLen := 2
@@ -2173,9 +2263,24 @@ func serializeAPIFuzzBodyWithSpec(bodyVal any, contentType, method, rawXMLTempla
 							rest = "&xxe;"
 						}
 						rawV = rest
+						isXXE = true
 					}
 				}
-				tpl = strings.ReplaceAll(tpl, "<"+k+">artex_soap</"+k+">", "<"+k+">"+rawV+"</"+k+">")
+				escapedVal := rawV
+				if !isXXE && !strings.Contains(strings.ToUpper(trimmedV), "<!ENTITY") {
+					var escBuf bytes.Buffer
+					if xml.EscapeText(&escBuf, []byte(rawV)) == nil {
+						escapedVal = escBuf.String()
+					}
+				}
+				tagRx := regexp.MustCompile(`<((?:[A-Za-z_][A-Za-z0-9_.-]*:)?` + regexp.QuoteMeta(k) + `)(\b[^>]*)>\s*artex_soap\s*</(?:[A-Za-z_][A-Za-z0-9_.-]*:)?` + regexp.QuoteMeta(k) + `>`)
+				tpl = tagRx.ReplaceAllStringFunc(tpl, func(match string) string {
+					sub := tagRx.FindStringSubmatch(match)
+					if len(sub) >= 3 {
+						return "<" + sub[1] + sub[2] + ">" + escapedVal + "</" + sub[1] + ">"
+					}
+					return match
+				})
 			}
 			if len(doctypeProlog) > 0 {
 				prolog := strings.Join(doctypeProlog, "\n") + "\n"
@@ -2375,11 +2480,13 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 	}
 	useTLS := strings.EqualFold(u.Scheme, "wss") || strings.EqualFold(u.Scheme, "https")
 	hostPort := u.Host
-	if _, _, splitErr := net.SplitHostPort(hostPort); splitErr != nil {
+	if port := u.Port(); port != "" {
+		hostPort = net.JoinHostPort(u.Hostname(), port)
+	} else {
 		if useTLS {
-			hostPort = net.JoinHostPort(hostPort, "443")
+			hostPort = net.JoinHostPort(u.Hostname(), "443")
 		} else {
-			hostPort = net.JoinHostPort(hostPort, "80")
+			hostPort = net.JoinHostPort(u.Hostname(), "80")
 		}
 	}
 	dialer, parsedProxy, proxyHostPort, dErr := newScopeControlledDialer(taskID, 8*time.Second, proxyURL)
@@ -2449,21 +2556,30 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 	var hs bytes.Buffer
 	hs.WriteString(fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n", reqPath, u.Host, wsKey))
 	hasOrigin := false
+	isCSWSH := strings.Contains(strings.ToLower(probe.OracleHint), "ws_cswsh")
+	seenWSHeaders := map[string]bool{}
 	for hk, hv := range probe.Headers {
 		if strings.ContainsAny(hk, "\r\n\x00") || strings.ContainsAny(hv, "\r\n\x00") {
 			continue
 		}
 		kl := strings.ToLower(strings.TrimSpace(hk))
-		if kl == "host" || kl == "upgrade" || kl == "connection" || kl == "sec-websocket-version" || kl == "sec-websocket-key" {
+		if kl == "" || seenWSHeaders[kl] || kl == "host" || kl == "upgrade" || kl == "connection" || kl == "sec-websocket-version" || kl == "sec-websocket-key" {
 			continue
 		}
 		if kl == "origin" {
+			if isCSWSH {
+				// Force cross-origin Origin for CSWSH checks: drop any same-origin Origin header.
+				if ou, oerr := url.Parse(strings.TrimSpace(hv)); oerr != nil || strings.EqualFold(ou.Hostname(), u.Hostname()) || ou.Hostname() == "" {
+					continue
+				}
+			}
 			hasOrigin = true
 		}
+		seenWSHeaders[kl] = true
 		hs.WriteString(fmt.Sprintf("%s: %s\r\n", hk, hv))
 	}
 	if !hasOrigin {
-		if probe.OracleHint == "ws_cswsh_handshake" {
+		if isCSWSH {
 			hs.WriteString("Origin: https://cross-origin-audit.invalid\r\n")
 		} else {
 			scheme := "http"
@@ -2497,6 +2613,8 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 	}
 
 	var bodyOut string
+	var respOpcode byte
+	var wsClosed bool
 	if wsAccepted && bodyVal != nil {
 		payloadStr := fmt.Sprintf("%v", bodyVal)
 		if b, mErr := json.Marshal(bodyVal); mErr == nil && (strings.HasPrefix(string(b), "{") || strings.HasPrefix(string(b), "[")) {
@@ -2544,6 +2662,7 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 
 		hdrBuf := make([]byte, 2)
 		if _, err := io.ReadFull(br, hdrBuf); err == nil {
+			respOpcode = hdrBuf[0] & 0x0F
 			rlen := int(hdrBuf[1] & 0x7F)
 			if rlen == 126 {
 				var ext uint16
@@ -2561,7 +2680,17 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 			if rlen > 0 && rlen <= 65536 {
 				rbuf := make([]byte, rlen)
 				_, _ = io.ReadFull(br, rbuf)
-				bodyOut = string(rbuf)
+				if respOpcode == 0x08 {
+					wsClosed = true
+					if len(rbuf) >= 2 {
+						closeCode := binary.BigEndian.Uint16(rbuf[:2])
+						bodyOut = fmt.Sprintf("ws_close(%d): %s", closeCode, string(rbuf[2:]))
+					}
+				} else {
+					bodyOut = string(rbuf)
+				}
+			} else if respOpcode == 0x08 {
+				wsClosed = true
 			}
 		}
 	}
@@ -2571,7 +2700,7 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 	sess.telemetry.TotalRequests++
 	sess.telemetry.ParamMutations++
 	sess.mu.Unlock()
-	if wsAccepted && probe.OracleHint == "ws_cswsh_handshake" {
+	if wsAccepted && !wsClosed && isCSWSH {
 		m.recordAnomaly(sess, probe, "WS", fullURL, u.Path, status, 403, latencyMs, "ws_cswsh_handshake", "medium",
 			"cross_origin_ws_101", bodyOut)
 	}
@@ -2585,21 +2714,31 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 		"status":       status,
 		"latency_ms":   latencyMs,
 		"body_excerpt": bodyOut,
-		"ws_accepted":  wsAccepted,
+		"ws_accepted":  wsAccepted && !wsClosed,
+		"ws_opcode":    respOpcode,
+		"ws_closed":    wsClosed,
 	}
 }
 
-func checkParallelRaceDup(ctx context.Context, client *http.Client, authFn APIFuzzAuthFunc, method, fullURL string, hdrs map[string]string, bodyVal any, rawBodyTemplate string, protoFields []apiProtoFieldSpec) bool {
+func checkParallelRaceDup(ctx context.Context, sess *managedAPIFuzzSession, client *http.Client, method, fullURL string, hdrs map[string]string, bodyVal any, rawBodyTemplate string, protoFields []apiProtoFieldSpec) bool {
 	if client == nil {
 		return false
 	}
-	if authFn != nil {
-		ok, rel, _ := authFn(ctx, method, fullURL)
-		if !ok {
+	if sess != nil {
+		if !sess.allowRace || sess.dryRun {
 			return false
 		}
-		if rel != nil {
-			defer rel()
+		if sess.authFn != nil && !isProgramSlotHeld(ctx) {
+			ok, rel, _ := sess.authFn(ctx, method, fullURL)
+			if !ok {
+				if rel != nil {
+					rel()
+				}
+				return false
+			}
+			if rel != nil {
+				defer rel()
+			}
 		}
 	}
 	bodyBytes, ct := serializeAPIFuzzBodyWithSpec(bodyVal, headerCI(hdrs, "Content-Type"), method, rawBodyTemplate, protoFields)

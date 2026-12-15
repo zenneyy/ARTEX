@@ -21,7 +21,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { normalizeGlobalCapabilityLevel, type TaskStealthOverride } from "@/lib/capability";
-import type { ProgramProfile } from "@/lib/types";
+import type { LLMProfile, ProgramProfile } from "@/lib/types";
 
 // 批量建任务（S2 下放自内部版）：每行一个目标；行内可用 "描述 | 目标" 覆盖共享目标。
 // 逐条创建，单条失败不影响其他条目；创建后与单任务走同一 launchTask。
@@ -35,7 +35,24 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
   const [progDryRun, setProgDryRun] = React.useState(false);
   const [capabilityOverride, setCapabilityOverride] = React.useState<string>("0");
   const [stealthOverride, setStealthOverride] = React.useState<TaskStealthOverride>("inherit");
+  const [llmProfileId, setLlmProfileId] = React.useState<string>("default");
+  const [timeoutMin, setTimeoutMin] = React.useState<string>("");
+  const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [profilesLoaded, setProfilesLoaded] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!open) return;
+    api
+      .llmProfiles()
+      .then((list) => {
+        setProfiles(list);
+        setProfilesLoaded(true);
+      })
+      .catch(() => {
+        setProfilesLoaded(true);
+      });
+  }, [open]);
 
   const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
 
@@ -44,13 +61,30 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
       toast.error("至少填一行目标");
       return;
     }
+    if (profilesLoaded && profiles.length === 0) {
+      toast.error("尚未配置任何 LLM 通道——请先到「系统 → LLM」添加并设为激活");
+      return;
+    }
     const items = lines.map((line) => {
-      const [description, goal] = line.split("|").map((x) => x.trim());
+      const sep = line.indexOf("|");
+      if (sep < 0) return { description: line.trim(), goal: undefined };
+      const description = line.slice(0, sep).trim();
+      const goal = line.slice(sep + 1).trim();
       return { description, goal: goal || undefined };
     });
+    if (items.some((it) => !it.description)) {
+      toast.error("每行描述不能为空（格式：目标/描述 或 描述 | 覆盖目标）");
+      return;
+    }
+    const rpsNum = progRPS.trim() === "" ? 0 : Number(progRPS);
+    if (progRPS.trim() !== "" && (Number.isNaN(rpsNum) || rpsNum < 0 || rpsNum > 1000)) {
+      toast.error("Program RPS 须在 0–1000 之间");
+      return;
+    }
     setBusy(true);
     try {
-      const rpsNum = Number(progRPS);
+      const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
+      const profileIdNum = llmProfileId !== "default" ? Number(llmProfileId) : 0;
       const batchProfile: ProgramProfile | undefined =
         progHandle.trim() || rpsNum > 0 || progDryRun
           ? {
@@ -63,6 +97,8 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
       const r = await api.createTasksBatch({
         items,
         shared_goal: sharedGoal.trim() || undefined,
+        ...(profileIdNum > 0 ? { llm_profile_id: profileIdNum } : {}),
+        ...(timeoutSec > 0 ? { timeout_seconds: timeoutSec } : {}),
         autopilot,
         program_profile: batchProfile,
         ...(capVal > 0 ? { capability_level: normalizeGlobalCapabilityLevel(capVal) } : {}),
@@ -113,6 +149,34 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
           <div className="space-y-1.5">
             <Label>共享目标（可选）</Label>
             <Input value={sharedGoal} onChange={(e) => setSharedGoal(e.target.value)} placeholder="例如：完成授权范围内的漏洞验证" />
+          </div>
+          {profilesLoaded && profiles.length === 0 && (
+            <p className="rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-destructive text-xs">
+              尚未配置 LLM 通道，请先前往「系统 → LLM」配置并激活后再批量建任务。
+            </p>
+          )}
+          <div className="grid grid-cols-2 gap-2">
+            <Select value={llmProfileId} onValueChange={setLlmProfileId}>
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue placeholder="LLM 通道（默认激活）" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="default">LLM：使用默认激活通道</SelectItem>
+                {profiles.map((p) => (
+                  <SelectItem key={p.id} value={String(p.id)}>
+                    {p.name} ({p.model})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Input
+              type="number"
+              min={0}
+              className="h-8 text-xs"
+              value={timeoutMin}
+              onChange={(e) => setTimeoutMin(e.target.value)}
+              placeholder="单任务超时（分钟，0=默认）"
+            />
           </div>
           <label className="flex items-center gap-2 text-xs text-muted-foreground">
             <input type="checkbox" checked={autopilot} onChange={(e) => setAutopilot(e.target.checked)} />

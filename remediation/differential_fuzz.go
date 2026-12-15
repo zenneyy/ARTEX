@@ -104,7 +104,7 @@ func RunDifferentialFuzz(ctx context.Context, req DifferentialFuzzRequest) (*Dif
 	}
 
 	execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-		Program: sandbox.ResolvePythonBin(),
+		Program: sandbox.RunnerPythonBin(),
 		Args:    args,
 		Env:     req.Env,
 		Timeout: 5 * time.Minute,

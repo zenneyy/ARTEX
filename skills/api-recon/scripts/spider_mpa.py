@@ -136,8 +136,11 @@ def main():
         if args.delay: time.sleep(args.delay)
         if not html: continue
         p = Page()
-        try: p.feed(html)
-        except Exception: pass
+        try:
+            p.feed(html)
+        except Exception as parse_err:
+            # Tolerate malformed HTML fragments while continuing link/form extraction.
+            _ = parse_err
         links.add(url.replace(origin, "") or "/")
         for f in p.forms:
             act = urllib.parse.urljoin(url, f["action"] or url)

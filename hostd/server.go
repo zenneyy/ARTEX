@@ -103,6 +103,14 @@ func (j *Job) setState(s State) {
 	j.mu.Unlock()
 }
 
+// SnapshotState returns the job's current State and Err safely under j.mu.
+func (j *Job) SnapshotState() (State, string) {
+	j.mu.Lock()
+	s, errMsg := j.State, j.Err
+	j.mu.Unlock()
+	return s, errMsg
+}
+
 func (j *Job) MarshalJSON() ([]byte, error) {
 	j.mu.Lock()
 	type jobAlias struct {

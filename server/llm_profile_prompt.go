@@ -126,13 +126,13 @@ func (s *Server) inheritedProfileID(t *Task) (int64, string, bool) {
 			return 0, "task_chain", false
 		}
 		p, err := s.m.pg.ProfileByID(*state.ActiveID)
-		if err != nil || p == nil || p.APIKey == "" {
+		if err != nil || p == nil || (p.APIKey == "" && !agent.IsLocalAuthlessEndpoint(p.BaseURL, p.Model)) {
 			return 0, "task_chain", false
 		}
 		return p.ID, "task_chain", true
 	}
 	p, err := s.m.pg.ActiveProfile()
-	if err != nil || p == nil || p.APIKey == "" {
+	if err != nil || p == nil || (p.APIKey == "" && !agent.IsLocalAuthlessEndpoint(p.BaseURL, p.Model)) {
 		return 0, "global_profile", false
 	}
 	return p.ID, "global_profile", true
@@ -165,7 +165,7 @@ func (s *Server) profilePromptForChat(c *db.Conversation) agent.ProfilePrompt {
 		return s.effectiveProfilePrompt(*c.LLMProfileID, c.AgentKey, "conversation_pin", false)
 	}
 	p, err := pg.ActiveProfile()
-	if err != nil || p == nil || p.APIKey == "" {
+	if err != nil || p == nil || (p.APIKey == "" && !agent.IsLocalAuthlessEndpoint(p.BaseURL, p.Model)) {
 		return agent.ProfilePrompt{}
 	}
 	return s.effectiveProfilePrompt(p.ID, c.AgentKey, "global_profile", true)

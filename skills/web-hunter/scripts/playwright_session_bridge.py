@@ -92,16 +92,27 @@ def _is_blocked_ip(ip_obj, allow_internal: bool) -> bool:
 
 def _validate_nav_url(raw_url: str, allow_internal: bool = False, has_proxy: bool = False) -> str:
     trimmed = (raw_url or "").strip()
-    if not trimmed or trimmed.lower() == "about:blank":
+    if not trimmed:
         return "about:blank"
+    low = trimmed.lower()
+    if low.startswith("about:") or low.startswith("data:"):
+        return trimmed
+    if low.startswith("blob:"):
+        inner = trimmed[5:].strip()
+        if inner.lower().startswith(("http://", "https://")):
+            _validate_nav_url(inner, allow_internal=allow_internal, has_proxy=has_proxy)
+        return trimmed
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", trimmed):
         trimmed = "https://" + trimmed
-    _enforce_program_profile(trimmed, allow_internal=allow_internal, skip_dns=has_proxy)
-    _shared_check_ssrf_url(trimmed, allow_internal=allow_internal, skip_dns=has_proxy)
     parsed = urlparse(trimmed)
     scheme = (parsed.scheme or "").lower()
-    if scheme not in ("http", "https"):
+    if scheme not in ("http", "https", "ws", "wss"):
         raise ValueError(f"blocked Playwright URL scheme: {parsed.scheme}")
+    http_equiv = trimmed
+    if scheme in ("ws", "wss"):
+        http_equiv = ("https://" if scheme == "wss" else "http://") + trimmed.split("://", 1)[1]
+    _enforce_program_profile(http_equiv, allow_internal=allow_internal, skip_dns=has_proxy)
+    _shared_check_ssrf_url(http_equiv, allow_internal=allow_internal, skip_dns=has_proxy)
     host = (parsed.hostname or "").strip().lower()
     if not host:
         raise ValueError("missing URL hostname")
@@ -116,7 +127,7 @@ def _validate_nav_url(raw_url: str, allow_internal: bool = False, has_proxy: boo
             raise
         if not has_proxy:
             try:
-                addrs = socket.getaddrinfo(host, parsed.port or (443 if scheme == "https" else 80), proto=socket.IPPROTO_TCP)
+                addrs = socket.getaddrinfo(host, parsed.port or (443 if scheme in ("https", "wss") else 80), proto=socket.IPPROTO_TCP)
                 if not addrs:
                     raise ValueError(f"DNS resolution returned no addresses for {host}")
                 for res in addrs:

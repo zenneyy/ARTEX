@@ -44,6 +44,7 @@ type FuzzTelemetry struct {
 	TotalExecs       int64   `json:"total_execs"`
 	ExecsPerSec      int     `json:"execs_per_sec"`
 	CurrentCoverage  int     `json:"current_coverage"`
+	BitmapCvg        float64 `json:"bitmap_cvg,omitempty"`
 	PeakFeatures     int     `json:"peak_features"`
 	CorpusCount      int     `json:"corpus_count"`
 	RSSMB            int     `json:"rss_mb"`
@@ -194,6 +195,14 @@ func (m *FuzzManager) StartSession(
 		return nil, fmt.Errorf("session %q already exists", sessionID)
 	}
 
+	if artifactDir == "" && corpusDir != "" {
+		absCorpus, aerr := filepath.Abs(corpusDir)
+		if aerr != nil {
+			absCorpus = corpusDir
+		}
+		artifactDir = filepath.Join(absCorpus, "artifacts")
+	}
+
 	daemonCtx, cancel := context.WithCancel(ctx)
 
 	sess := &managedFuzzSession{
@@ -266,6 +275,12 @@ func (m *FuzzManager) StartSession(
 		if runWorkDir == "" || runWorkDir == "." {
 			runWorkDir = corpusDir
 		}
+	}
+	if artifactDir != "" {
+		_ = os.MkdirAll(artifactDir, 0o770)
+	}
+	if runWorkDir != "" {
+		_ = os.MkdirAll(runWorkDir, 0o770)
 	}
 	cmpLogPath := filepath.Join(runWorkDir, "cmp_trace.log")
 	daemonEnv := []string{"ARTEX_CMP_LOG=" + convPath(cmpLogPath)}
@@ -420,6 +435,9 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 		}
 		if v, ok := evt["current_coverage"].(float64); ok {
 			tel.CurrentCoverage = int(v)
+		}
+		if v, ok := evt["bitmap_cvg"].(float64); ok {
+			tel.BitmapCvg = v
 		}
 		if v, ok := evt["peak_features"].(float64); ok {
 			tel.PeakFeatures = int(v)
@@ -812,6 +830,13 @@ func (m *FuzzManager) InjectSeed(sessionID string, seedData []byte, label string
 	sess.mu.Unlock()
 
 	aflSyncPath := ""
+	if artDir == "" && corpusDir != "" {
+		absCorpus, aerr := filepath.Abs(corpusDir)
+		if aerr != nil {
+			absCorpus = corpusDir
+		}
+		artDir = filepath.Join(absCorpus, "artifacts")
+	}
 	if artDir != "" && (engLow == "afl" || engLow == "afl++" || engLow == "aflpp") {
 		syncQueue := filepath.Join(artDir, "afl_findings", "artex_injected", "queue")
 		if err := os.MkdirAll(syncQueue, 0o755); err == nil {

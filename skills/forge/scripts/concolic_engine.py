@@ -87,10 +87,12 @@ def solve_concolic_path(
         claripy = getattr(angr, "claripy", None)
         if claripy is None:
             import claripy
-    except ImportError:
+    except ImportError as exc:
         return {
             "status": "error",
-            "message": "angr is not installed in the active Python environment."
+            "error_class": "sandbox_missing_dep",
+            "missing_dependency": "angr",
+            "message": f"ModuleNotFoundError: No module named 'angr' ({exc})",
         }
 
     if not os.path.exists(binary_path):
@@ -175,6 +177,7 @@ def solve_driller_frontier(
     max_seeds: int = 8,
     channel: str = "stdin",
     func_name: str = "",
+    coverage_bitmap_path: str = "",
 ) -> dict:
     """Driller-style concolic frontier exploration: traces concrete seeds and inverts uncovered branch siblings."""
     try:
@@ -182,8 +185,13 @@ def solve_driller_frontier(
         claripy = getattr(angr, "claripy", None)
         if claripy is None:
             import claripy
-    except ImportError:
-        return {"status": "error", "message": "angr is not installed in the active Python environment."}
+    except ImportError as exc:
+        return {
+            "status": "error",
+            "error_class": "sandbox_missing_dep",
+            "missing_dependency": "angr",
+            "message": f"ModuleNotFoundError: No module named 'angr' ({exc})",
+        }
 
     if not os.path.exists(binary_path):
         return {"status": "error", "message": f"Target binary not found: {binary_path}"}
@@ -228,6 +236,26 @@ def solve_driller_frontier(
         )[:max(1, max_seeds)]
 
         observed_blocks = set()
+        external_frontier_blocks = []
+        if coverage_bitmap_path and os.path.isfile(coverage_bitmap_path):
+            try:
+                with open(coverage_bitmap_path, "r", encoding="utf-8") as bf:
+                    bm_doc = json.load(bf)
+                for pc_s in bm_doc.get("covered_pcs", []) or []:
+                    try:
+                        observed_blocks.add(int(str(pc_s), 16) if str(pc_s).startswith("0x") else int(pc_s))
+                    except Exception:
+                        pass
+                for fb_s in bm_doc.get("frontier_blocks", []) or bm_doc.get("uncovered_frontier_blocks", []) or []:
+                    try:
+                        addr_i = int(str(fb_s), 16) if str(fb_s).startswith("0x") else int(fb_s)
+                        if addr_i not in observed_blocks and addr_i not in external_frontier_blocks:
+                            external_frontier_blocks.append(addr_i)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+
         generated = []
         seen_hashes = set()
         per_seed_timeout = max(3, min(15, max(1, timeout) // max(1, len(seed_files))))
@@ -259,6 +287,9 @@ def solve_driller_frontier(
                     observed_blocks.add(baddr)
 
             frontier_siblings = []
+            for fb_addr in external_frontier_blocks:
+                if fb_addr not in observed_blocks and fb_addr not in frontier_siblings:
+                    frontier_siblings.append(fb_addr)
             for blk in seed_trace_blocks:
                 for sib in branch_siblings.get(blk, []):
                     if sib not in observed_blocks and sib not in frontier_siblings:
@@ -378,6 +409,7 @@ def main():
     parser.add_argument("--input-size", type=int, default=32, help="Symbolic buffer size in bytes")
     parser.add_argument("--channel", default="stdin", choices=["stdin", "argv", "file", "env", "jni"], help="Input delivery channel")
     parser.add_argument("--func-name", default="", help="Optional exported symbol name (e.g. Java_com_example_foo) for shared library call_state")
+    parser.add_argument("--coverage-bitmap", default="", help="Optional coverage_bitmap_engine JSON providing covered_pcs and frontier_blocks")
     parser.add_argument("--timeout", type=int, default=60, help="Exploration timeout in seconds")
     parser.add_argument("--out-file", help="Path to save concrete payload output")
 
@@ -394,8 +426,11 @@ def main():
             max_seeds=args.max_seeds,
             channel=args.channel,
             func_name=args.func_name,
+            coverage_bitmap_path=args.coverage_bitmap,
         )
         print(json.dumps(res, indent=2))
+        if res.get("error_class") == "sandbox_missing_dep":
+            sys.exit(3)
         return
 
     if not args.find_addr:
@@ -416,6 +451,8 @@ def main():
         func_name=args.func_name,
     )
     print(json.dumps(res, indent=2))
+    if res.get("error_class") == "sandbox_missing_dep":
+        sys.exit(3)
 
 if __name__ == "__main__":
     main()

@@ -468,11 +468,12 @@ func getTaskSessionClientForRun(taskID int64, runDir, sessionName string, timeou
 						return fmt.Errorf("redirect egress violation: %w", err)
 					}
 				}
-				if proxyURL != "" {
+				if proxyURL != "" || envProxyActive(req) {
 					if err := verifyProxiedTargetIPs(req.Context(), taskID, req.URL.String()); err != nil {
 						return fmt.Errorf("redirect proxy SSRF violation: %w", err)
 					}
 				}
+				stripCrossOriginRedirectHeaders(req, via)
 			}
 			return nil
 		},
@@ -494,6 +495,20 @@ func getTaskSessionClientForRun(taskID int64, runDir, sessionName string, timeou
 // proxyLookupIPFn allows offline tests to inject deterministic DNS resolution for pre-proxy SSRF validation.
 var proxyLookupIPFn = func(ctx context.Context, host string) ([]net.IPAddr, error) {
 	return net.DefaultResolver.LookupIPAddr(ctx, host)
+}
+
+func envProxyActive(req *http.Request) bool {
+	if req != nil {
+		if pu, err := http.ProxyFromEnvironment(req); err == nil && pu != nil {
+			return true
+		}
+	}
+	for _, k := range []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"} {
+		if strings.TrimSpace(os.Getenv(k)) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyProxiedTargetIPs resolves destination hostnames before forwarding over Burp Proxy
@@ -841,7 +856,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			}
 
 			proxyURL := resolveSessionProxyURL(args.RouteThroughBurp)
-			if proxyURL != "" {
+			if proxyURL != "" || envProxyActive(nil) {
 				if err := verifyProxiedTargetIPs(ctx, t.taskID, rawURL); err != nil {
 					return toolError("【代理目标 SSRF 拦截】" + err.Error()), nil
 				}
@@ -917,10 +932,19 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 						newMethod := req.Method
 						bodyDropped := prevMethod != http.MethodGet && prevMethod != http.MethodHead && newMethod == http.MethodGet
 						var ckNames []string
-						if hopCookies := req.Response.Cookies(); len(hopCookies) > 0 && u != nil {
-							state.mu.Lock()
-							state.cookies[u.Host] = mergeCookiesByName(state.cookies[u.Host], hopCookies)
-							state.mu.Unlock()
+						if hopCookies := req.Response.Cookies(); len(hopCookies) > 0 {
+							cookieHost := ""
+							if req.Response.Request != nil && req.Response.Request.URL != nil {
+								cookieHost = req.Response.Request.URL.Host
+							}
+							if cookieHost == "" && u != nil {
+								cookieHost = u.Host
+							}
+							if cookieHost != "" {
+								state.mu.Lock()
+								state.cookies[cookieHost] = mergeCookiesByName(state.cookies[cookieHost], hopCookies)
+								state.mu.Unlock()
+							}
 							for _, c := range hopCookies {
 								ckNames = append(ckNames, c.Name)
 							}
@@ -1021,7 +1045,19 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 						hdrTrick = hk + ": " + hv
 					}
 				}
-				fc := ClassifyFailureCatchAll(resp.StatusCode, respHeaders, bodyPreview, resp.StatusCode >= 300)
+				methodDropped := false
+				for _, hop := range redirectHops {
+					if bd, _ := hop["body_dropped"].(bool); bd {
+						methodDropped = true
+						break
+					}
+				}
+				fcSample := bodyPreview
+				if methodDropped {
+					fcSample = "redirect dropped method POST->GET\n" + fcSample
+				}
+				allowCatchAll := resp.StatusCode >= 400 && resp.StatusCode != http.StatusNotFound
+				fc := ClassifyFailureCatchAll(resp.StatusCode, respHeaders, fcSample, allowCatchAll)
 				if fc.Class != FailNone {
 					outRes["block_classification"] = fc
 					tb.RecordFailure(fc)
@@ -2993,7 +3029,7 @@ func generateMutations(category string, custom []string) []any {
 			map[string]any{"_header": "Authorization", "_value": "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZG1pbiIsInJvbGUiOiJhZG1pbiJ9."},
 		)
 	}
-	if cat == "waf_bypass" || cat == "injection" || cat == "syntax" {
+	if includeAll || cat == "waf_bypass" || cat == "injection" || cat == "syntax" {
 		for _, cand := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{VulnClass: "sqli", WAFVendor: "generic"}) {
 			muts = append(muts, cand.Payload)
 		}
@@ -3151,6 +3187,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 			baseResp, err := state.client.Do(baseReq)
 			baseStatus := 0
 			baseLen := 0
+			baseBodyStr := ""
 			stackHint := ""
 			baseDuration := time.Since(baselineStart).Milliseconds()
 			if err == nil {
@@ -3158,6 +3195,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				stackHint = strings.ToLower(strings.TrimSpace(baseResp.Header.Get("Server") + " " + baseResp.Header.Get("X-Powered-By")))
 				b, _, _ := readBoundedHTTPBody(baseResp, 128*1024, 1500*time.Millisecond)
 				baseLen = len(b)
+				baseBodyStr = strings.ToLower(string(b))
 				baseResp.Body.Close()
 			}
 
@@ -3411,7 +3449,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 							}
 						}
 					}
-				} else if wafWavesUsed > 0 && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != 403 {
+				} else if wafWavesUsed > 0 && lastBypassTrigger != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != 403 {
 					hdrMap := map[string]string{}
 					for hk, hv := range respHeaders {
 						if len(hv) > 0 {
@@ -3446,9 +3484,9 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					}
 				}
 
-				if (strings.Contains(rawBody, "9801547") && !strings.Contains(payloadDesc, "9801547")) ||
+				if (strings.Contains(rawBody, "9801547") && !strings.Contains(baseBodyStr, "9801547") && !strings.Contains(payloadDesc, "9801547")) ||
 					((strings.Contains(payloadDesc, "{{7*7}}") || strings.Contains(payloadDesc, "${7*7}") || strings.Contains(payloadDesc, "<%= 7*7 %>")) &&
-						strings.Contains(rawBody, "49") && !strings.Contains(payloadDesc, "49")) {
+						strings.Contains(rawBody, "49") && !strings.Contains(baseBodyStr, "49") && !strings.Contains(payloadDesc, "49")) {
 					severity = "CRITICAL"
 					clue += " [SSTI 模板算术求值执行]"
 				}
@@ -3467,11 +3505,14 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					clue += fmt.Sprintf(" [时间盲注延时嫌疑: +%dms]", dur-baseDuration)
 				}
 
-				if strings.Contains(bodyStr, "syntax error") || strings.Contains(bodyStr, "fatal error") || strings.Contains(bodyStr, "sql") || strings.Contains(bodyStr, "stacktrace") || strings.Contains(bodyStr, "exception") || strings.Contains(bodyStr, "unserialize()") || strings.Contains(bodyStr, "objectinputstream") {
-					if severity == "INFO" || severity == "MEDIUM" || severity == "LOW" {
-						severity = "HIGH"
+				for _, leakSig := range []string{"sql syntax", "sqlstate[", "syntax error", "fatal error", "stack trace", "stacktrace", "traceback (most recent", "unserialize()", "objectinputstream", "unhandled exception"} {
+					if strings.Contains(bodyStr, leakSig) && !strings.Contains(baseBodyStr, leakSig) {
+						if severity == "INFO" || severity == "MEDIUM" || severity == "LOW" {
+							severity = "HIGH"
+						}
+						clue += " [敏感报错与堆栈/反序列化泄露]"
+						break
 					}
-					clue += " [敏感报错与堆栈/反序列化泄露]"
 				}
 
 				if strings.Contains(bodyStr, "root:x:") || strings.Contains(bodyStr, "[extensions]") || strings.Contains(bodyStr, "uid=") {

@@ -7,8 +7,68 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+func collectCPGEndpoints(t *ToolSet, rawCandidates ...string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			return
+		}
+		low := strings.ToLower(s)
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			seen[s] = true
+			out = append(out, s)
+			return
+		}
+		if strings.HasPrefix(s, "/") && len(s) > 1 && !strings.ContainsAny(s, " \t\r\n") {
+			ext := strings.ToLower(filepath.Ext(s))
+			switch ext {
+			case ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".go", ".py", ".js", ".ts", ".tsx", ".jsx", ".java", ".rs", ".rb", ".php":
+				return
+			}
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	for _, raw := range rawCandidates {
+		add(raw)
+	}
+	if t != nil && t.as != nil && t.taskID > 0 {
+		if assets, err := t.as.QueryDSLInScope("", "endpoint", t.taskID, 24, 0); err == nil {
+			for _, a := range assets {
+				add(a.URL)
+				if len(out) >= 24 {
+					break
+				}
+			}
+		}
+	}
+	if t != nil && t.ts != nil && len(out) < 24 {
+		if facts, err := t.ts.ListByKind(db.KindFact, 48); err == nil {
+			for _, f := range facts {
+				var fp map[string]any
+				if json.Unmarshal(f.Payload, &fp) != nil {
+					continue
+				}
+				if u, ok := fp["url"].(string); ok {
+					add(u)
+				}
+				if p, ok := fp["path"].(string); ok {
+					add(p)
+				}
+				if len(out) >= 24 {
+					break
+				}
+			}
+		}
+	}
+	return out
+}
 
 // cpgBuildWholeProgramGraph generates a directed Call Graph across all project translation units.
 func (t *ToolSet) cpgBuildWholeProgramGraph() actool.CoreTool {
@@ -167,15 +227,17 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 
 			// Step C: Automatically register unmitigated candidates into durable PrimitiveGraph
 			var registeredPrimitives []Primitive
-			var sinkCalls, sinkFiles []string
+			var sinkCalls, sinkFiles, routeCands []string
 			for _, cand := range taintRes.Candidates {
 				if cand.IsSanitized {
 					continue
 				}
 				sinkCalls = append(sinkCalls, cand.SinkCall)
+				routeCands = append(routeCands, cand.SourceFunc, cand.SinkCall)
 				for _, step := range cand.CallChain {
 					if step != "" && step != cand.SinkCall {
 						sinkCalls = append(sinkCalls, step)
+						routeCands = append(routeCands, step)
 					}
 				}
 				if cand.SinkFile != "" {
@@ -230,7 +292,7 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 				}, false)
 				registeredPrimitives = append(registeredPrimitives, prim)
 			}
-			forwarded := forwardStaticSinksToFuzzers(t, "cpg_find_interprocedural_taint", sinkCalls, sinkFiles, nil)
+			forwarded := forwardStaticSinksToFuzzers(t, "cpg_find_interprocedural_taint", nil, sinkCalls, collectCPGEndpoints(t, routeCands...))
 
 			return jsonResult(map[string]any{
 				"status":                "success",
@@ -654,7 +716,10 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 				}, false)
 				registeredPrimitives = append(registeredPrimitives, prim)
 			}
-			forwarded := forwardStaticSinksToFuzzers(t, "cpg_hypotheses", hypOps, hypFuncs, nil)
+			var routeCands []string
+			routeCands = append(routeCands, hypOps...)
+			routeCands = append(routeCands, hypFuncs...)
+			forwarded := forwardStaticSinksToFuzzers(t, "cpg_hypotheses", hypOps, hypFuncs, collectCPGEndpoints(t, routeCands...))
 
 			return jsonResult(map[string]any{
 				"status":                "success",

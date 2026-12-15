@@ -326,7 +326,13 @@ func restoreTaskStub(tx *sql.Tx, row map[string]any, taskID, remaining int64) er
 	}
 	_, err = tx.Exec(`UPDATE tasks current SET
  name=archived.name,category_id=archived.category_id,description=archived.description,goal=archived.goal,
- status=archived.status,paused=archived.paused,queued=false,queued_at=NULL,queue_mode='',
+ status=archived.status,paused=archived.paused,paused_at=archived.paused_at,
+ paused_total_seconds=COALESCE(archived.paused_total_seconds,0),
+ queued=false,queued_at=NULL,queue_mode='',
+ auth_config=archived.auth_config,program_profile=archived.program_profile,egress_snapshot=NULL,
+ autopilot=COALESCE(archived.autopilot,false),autopilot_extensions=COALESCE(archived.autopilot_extensions,0),
+ peak_hold=COALESCE(archived.peak_hold,false),peak_hold_at=archived.peak_hold_at,
+ capability_level=archived.capability_level,stealth_mode=COALESCE(archived.stealth_mode,''),
  llm_profile_id=archived.llm_profile_id,active_llm_profile_id=archived.active_llm_profile_id,
  llm_chain_revision=archived.llm_chain_revision,company_id=archived.company_id,parent_ref=archived.parent_ref,
  timeout_seconds=archived.timeout_seconds,plan_heartbeat_seconds=archived.plan_heartbeat_seconds,

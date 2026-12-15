@@ -200,10 +200,36 @@ func applyUpstreamBurpCA(pg *db.DB, tr *traffic.Traffic, dataDir, rawOrPath stri
 		}
 		pemToPersist = val
 	} else {
-		rawBytes, err := os.ReadFile(val)
-		if err != nil {
-			return "", fmt.Errorf("read upstream Burp CA cert %q: %w", val, err)
+		if strings.TrimSpace(dataDir) == "" {
+			return "", fmt.Errorf("upstream Burp CA must be an inline PEM X.509 certificate")
 		}
+		confinedPath, rErr := sandbox.ResolveConfinedPath(dataDir, val, true)
+		if rErr != nil {
+			return "", fmt.Errorf("upstream Burp CA must be an inline PEM X.509 certificate or confined inside data directory: %w", rErr)
+		}
+		rawBytes, err := os.ReadFile(confinedPath)
+		if err != nil {
+			return "", fmt.Errorf("read confined upstream Burp CA cert %q: %w", confinedPath, err)
+		}
+		rest := rawBytes
+		parsed := 0
+		for len(rest) > 0 {
+			var blk *pem.Block
+			blk, rest = pem.Decode(rest)
+			if blk == nil {
+				break
+			}
+			if blk.Type == "CERTIFICATE" {
+				if _, cerr := x509.ParseCertificate(blk.Bytes); cerr != nil {
+					return "", fmt.Errorf("invalid upstream Burp CA certificate: %w", cerr)
+				}
+				parsed++
+			}
+		}
+		if parsed == 0 {
+			return "", fmt.Errorf("upstream CA file contains no valid X.509 CERTIFICATE blocks")
+		}
+		caPath = confinedPath
 		pemToPersist = strings.TrimSpace(string(rawBytes))
 	}
 	if tr != nil {
@@ -431,7 +457,20 @@ func (s *Server) testBurpSettings(w http.ResponseWriter, r *http.Request) {
 			if eff.APIKey != "" {
 				req.Header.Set("X-API-Key", eff.APIKey)
 			}
-			hc := &http.Client{Timeout: 4 * time.Second}
+			tr := &http.Transport{
+				DialContext: sandbox.SSRFProtectedDialContext(false, ctrlPorts...),
+			}
+			defer tr.CloseIdleConnections()
+			hc := &http.Client{
+				Timeout:   4 * time.Second,
+				Transport: tr,
+				CheckRedirect: func(req *http.Request, via []*http.Request) error {
+					if len(via) >= 5 {
+						return fmt.Errorf("too many redirects")
+					}
+					return validateBurpServiceURL(req.Context(), req.URL.String(), ctrlPorts...)
+				},
+			}
 			resp, rErr := hc.Do(req)
 			restRes.LatencyMS = time.Since(start).Milliseconds()
 			if rErr != nil {

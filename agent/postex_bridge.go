@@ -27,13 +27,10 @@ func (t *ToolSet) ResolvePostExPosture() PostExPosture {
 	if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
 		return PostExBlockedDryRun
 	}
-	if t.programProfile != nil && !t.isLabAuthorized() {
+	if !t.isLabAuthorized() {
 		return PostExBountySafeProof
 	}
-	if t.isLabAuthorized() || t.programProfile == nil {
-		return PostExFullAuthorized
-	}
-	return PostExBountySafeProof
+	return PostExFullAuthorized
 }
 
 // postExploitHandoff routes verified Stage 3/4 findings into scope-gated post-exploitation:

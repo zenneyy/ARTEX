@@ -446,6 +446,9 @@ RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned))
 	if err != nil {
 		return nil, err
 	}
+	if err := d.hydrateTaskContext(task); err != nil {
+		return nil, err
+	}
 	return task, nil
 }
 
@@ -633,6 +636,23 @@ func (d *DB) DeleteTaskCascade(id int64, deleteAssets, deleteFindings bool, dele
 // error rolls PostgreSQL back; the caller remains responsible for rolling back
 // external work that its callback staged successfully.
 func (d *DB) DeleteTaskCascadePrepared(
+	id int64,
+	deleteAssets, deleteFindings, deleteLLMRecords bool,
+	prepare func(TaskDeletePreparation) error,
+) (TaskDeleteResult, error) {
+	var lastErr error
+	for attempt := 0; attempt < 4; attempt++ {
+		res, err := d.deleteTaskCascadePreparedOnce(id, deleteAssets, deleteFindings, deleteLLMRecords, prepare)
+		if err == nil || !isPostgresDeadlock(err) {
+			return res, err
+		}
+		lastErr = err
+		time.Sleep(time.Duration(25*(attempt+1)) * time.Millisecond)
+	}
+	return TaskDeleteResult{}, lastErr
+}
+
+func (d *DB) deleteTaskCascadePreparedOnce(
 	id int64,
 	deleteAssets, deleteFindings, deleteLLMRecords bool,
 	prepare func(TaskDeletePreparation) error,

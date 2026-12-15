@@ -1434,7 +1434,29 @@ const TaskRow = React.memo(function TaskRow({
         {task.goal}
       </TableCell>
       <TableCell>
-        <StatusBadge domain="task" value={task.status} dot />
+        <div className="flex flex-col items-start gap-1">
+          <StatusBadge domain="task" value={task.status} dot />
+          {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
+          (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ? (
+            <div className="flex flex-wrap items-center gap-1">
+              {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
+                <Badge
+                  variant="outline"
+                  className="h-4 px-1 font-mono text-[10px]"
+                  title={task.capability_tier ? `能力档位：${task.capability_tier}` : undefined}
+                >
+                  L{task.effective_capability_level}
+                  {task.capability_tier ? ` · ${task.capability_tier}` : ""}
+                </Badge>
+              )}
+              {task.effective_stealth_mode && task.effective_stealth_mode !== "off" && (
+                <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                  Stealth:{task.effective_stealth_mode}
+                </Badge>
+              )}
+            </div>
+          ) : null}
+        </div>
       </TableCell>
       <TableCell className="text-center text-muted-foreground text-xs tabular-nums">
         {typeof task.goals_total === "number" && task.goals_total > 0 ? (
@@ -1588,7 +1610,25 @@ function TaskMobileCard({
             <span className="tabular-nums">{fmtDateTime(task.created_unix)}</span>
           </div>
         </div>
-        <StatusBadge domain="task" value={task.status} dot />
+        <div className="flex flex-col items-end gap-1">
+          <StatusBadge domain="task" value={task.status} dot />
+          {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
+          (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ? (
+            <div className="flex flex-wrap justify-end gap-1">
+              {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
+                <Badge variant="outline" className="h-4 px-1 font-mono text-[10px]">
+                  L{task.effective_capability_level}
+                  {task.capability_tier ? `·${task.capability_tier}` : ""}
+                </Badge>
+              )}
+              {task.effective_stealth_mode && task.effective_stealth_mode !== "off" && (
+                <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                  Stealth:{task.effective_stealth_mode}
+                </Badge>
+              )}
+            </div>
+          ) : null}
+        </div>
       </div>
       {task.description ? (
         <Link
@@ -3585,13 +3625,28 @@ function CreateTaskSheet({
       toast.error(`最多关联 ${MAX_SOURCE_TASKS} 个来源任务`);
       return;
     }
+    if (Boolean(progWindowStart.trim()) !== Boolean(progWindowEnd.trim())) {
+      toast.error("Program 时间窗需同时填写开始和结束时间，或两者都留空");
+      setProgExpanded(true);
+      return;
+    }
+    const rpsNum = progRPS.trim() === "" ? 0 : Number(progRPS);
+    if (progRPS.trim() !== "" && (Number.isNaN(rpsNum) || rpsNum < 0 || rpsNum > 1000)) {
+      toast.error("Program RPS 须在 0–1000 之间");
+      setProgExpanded(true);
+      return;
+    }
+    const maxConcNum = progMaxConcurrent.trim() === "" ? 0 : Number(progMaxConcurrent);
+    if (progMaxConcurrent.trim() !== "" && (Number.isNaN(maxConcNum) || maxConcNum < 0 || maxConcNum > 100)) {
+      toast.error("最大并发数须在 0–100 之间");
+      setProgExpanded(true);
+      return;
+    }
     setCreating(true);
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
       const splitLines = (raw: string) => raw.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean);
-      const rpsNum = Number(progRPS);
-      const maxConcNum = Number(progMaxConcurrent);
       const optProfile: ProgramProfile = {
         ...(progPlatform.trim() ? { platform: progPlatform.trim() } : {}),
         ...(progHandle.trim() ? { handle: progHandle.trim() } : {}),
@@ -4033,10 +4088,15 @@ function CreateTaskSheet({
                 <Textarea rows={2} value={progAllowedHosts} onChange={(e) => setProgAllowedHosts(e.target.value)} placeholder="allowlist host (每行或逗号分隔，支持 *.example.com)" />
                 <Textarea rows={2} value={progDeniedHosts} onChange={(e) => setProgDeniedHosts(e.target.value)} placeholder="denylist host (优先拒绝)" />
                 <Textarea rows={2} value={progExcluded} onChange={(e) => setProgExcluded(e.target.value)} placeholder="excluded 路径或域名" />
-                <div className="grid gap-2 sm:grid-cols-3">
-                  <Input type="time" value={progWindowStart} onChange={(e) => setProgWindowStart(e.target.value)} />
-                  <Input type="time" value={progWindowEnd} onChange={(e) => setProgWindowEnd(e.target.value)} />
-                  <Input value={progTimezone} onChange={(e) => setProgTimezone(e.target.value)} placeholder="时区 (如 Asia/Shanghai)" />
+                <div className="space-y-1">
+                  <div className="grid gap-2 sm:grid-cols-3">
+                    <Input type="time" value={progWindowStart} onChange={(e) => setProgWindowStart(e.target.value)} aria-label="时间窗开始" />
+                    <Input type="time" value={progWindowEnd} onChange={(e) => setProgWindowEnd(e.target.value)} aria-label="时间窗结束" />
+                    <Input value={progTimezone} onChange={(e) => setProgTimezone(e.target.value)} placeholder="时区 (如 Asia/Shanghai)" />
+                  </div>
+                  {Boolean(progWindowStart.trim()) !== Boolean(progWindowEnd.trim()) && (
+                    <p className="text-destructive text-xs">时间窗需成对填写开始与结束时间，仅填一项将无法生效。</p>
+                  )}
                 </div>
                 <div className="flex flex-wrap gap-4 text-xs">
                   <label className="flex items-center gap-1.5">

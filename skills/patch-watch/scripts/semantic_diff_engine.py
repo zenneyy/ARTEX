@@ -292,6 +292,23 @@ def _make_drafts(finding: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any
     return draft_a, draft_b
 
 
+def _sink_expr_is_sanitized(sink_expr: str, added_lines: List[str]) -> bool:
+    """Statement-level sanitizer check: returns True only if the sink line itself or an
+    explicitly assigned variable fed into this sink is sanitized on '+' lines."""
+    if _SANITIZER_HINT.search(sink_expr or ""):
+        return True
+    assigned_sanitized: set = set()
+    for ln in added_lines:
+        if _SANITIZER_HINT.search(ln):
+            m_asg = re.match(r"\s*(?:const|let|var)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?::?=)\s*", ln)
+            if m_asg:
+                assigned_sanitized.add(m_asg.group(1))
+    if not assigned_sanitized:
+        return False
+    tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", sink_expr or ""))
+    return bool(tokens & assigned_sanitized)
+
+
 def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_dir: Optional[str] = None) -> List[Dict[str, Any]]:
     rem_guards, rem_sinks, rem_routes = extract_guards_and_sinks(h["removed"])
     add_guards, add_sinks, add_routes = extract_guards_and_sinks(h["added"])
@@ -307,8 +324,6 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
                 break
 
     findings: List[Dict[str, Any]] = []
-    add_text = "\n".join(h["added"])
-    has_sanitizer_on_add = bool(_SANITIZER_HINT.search(add_text))
 
     # 1. Detect weakened_check: guard existed on '-' and changed on '+' to fewer conditions / removed strict checks
     if rem_guards and add_guards:
@@ -380,10 +395,15 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
         findings.append(f)
 
-    # 4. Detect +-line new_sink_regression: brand new sink introduced on '+' without accompanying sanitizer
+    # 4. Detect +-line new_sink_regression: brand new sink introduced on '+' without statement-level sanitizer
     rem_sink_sigs = {alpha_normalize_code(s, h["language"]) for _, s in rem_sinks}
-    new_sinks = [(cls, expr) for cls, expr in add_sinks if alpha_normalize_code(expr, h["language"]) not in rem_sink_sigs]
-    if new_sinks and not has_sanitizer_on_add:
+    new_sinks = [
+        (cls, expr)
+        for cls, expr in add_sinks
+        if alpha_normalize_code(expr, h["language"]) not in rem_sink_sigs
+        and not _sink_expr_is_sanitized(expr, h["added"])
+    ]
+    if new_sinks:
         cls, expr = new_sinks[0]
         f = {
             "finding_kind": "new_sink_regression",
@@ -472,6 +492,115 @@ def diff_api_schemas(prev_obj: Dict[str, Any], curr_obj: Dict[str, Any], source_
                         }
                         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
                         findings.append(f)
+
+    # GraphQL JSON / introspection schema diffing
+    p_gql_types = (prev_obj.get("__schema") or prev_obj).get("types")
+    c_gql_types = (curr_obj.get("__schema") or curr_obj).get("types")
+    if isinstance(p_gql_types, list) and isinstance(c_gql_types, list):
+        def _gql_fields(tlist):
+            out = {}
+            for t in tlist:
+                if not isinstance(t, dict):
+                    continue
+                tname = t.get("name") or ""
+                if not tname or tname.startswith("__"):
+                    continue
+                for fld in (t.get("fields") or []):
+                    if isinstance(fld, dict) and fld.get("name"):
+                        out[f"{tname}.{fld['name']}"] = fld
+            return out
+        pf, cf = _gql_fields(p_gql_types), _gql_fields(c_gql_types)
+        for k, fld in cf.items():
+            if k not in pf:
+                f = {
+                    "finding_kind": "schema_drift",
+                    "domain_kind": "api_schema",
+                    "language": "graphql",
+                    "file_path": "/graphql",
+                    "symbol_name": k,
+                    "route_or_entrypoint": "/graphql",
+                    "sink_class": "NEW_ENDPOINT" if k.startswith(("Query.", "Mutation.")) else "MASS_ASSIGNMENT_OR_PARAM",
+                    "confidence": 0.80,
+                    "ast_delta_json": {"change": "graphql_field_added", "field": k},
+                    "call_chain_json": [],
+                }
+                f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+                findings.append(f)
+    return findings
+
+
+def diff_text_api_schemas(prev_text: str, curr_text: str, file_path: str = "schema.graphql") -> List[Dict[str, Any]]:
+    """Diffs GraphQL SDL (.graphql/.gql) and Protobuf (.proto) schemas for new operations or removed auth directives."""
+    findings: List[Dict[str, Any]] = []
+    fp_low = (file_path or "").lower()
+    if fp_low.endswith(".proto") or "rpc " in curr_text:
+        rpc_re = re.compile(r"\brpc\s+([A-Za-z0-9_]+)\s*\(")
+        prev_rpcs = set(rpc_re.findall(prev_text or ""))
+        curr_rpcs = set(rpc_re.findall(curr_text or ""))
+        for rname in sorted(curr_rpcs - prev_rpcs):
+            f = {
+                "finding_kind": "schema_drift",
+                "domain_kind": "api_schema",
+                "language": "proto",
+                "file_path": file_path,
+                "symbol_name": rname,
+                "route_or_entrypoint": f"/{rname}",
+                "sink_class": "NEW_ENDPOINT",
+                "confidence": 0.80,
+                "ast_delta_json": {"change": "proto_rpc_added", "rpc": rname},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+        if re.search(r"auth|role|require_auth|security", prev_text or "", re.I) and not re.search(r"auth|role|require_auth|security", curr_text or "", re.I):
+            f = {
+                "finding_kind": "weakened_check",
+                "domain_kind": "api_schema",
+                "language": "proto",
+                "file_path": file_path,
+                "symbol_name": Path(file_path).stem,
+                "route_or_entrypoint": "/",
+                "sink_class": "AUTHZ",
+                "confidence": 0.88,
+                "ast_delta_json": {"change": "proto_auth_option_removed", "inversion_hint": "omit_auth_metadata"},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+    else:
+        gql_op_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?\s*:", re.M)
+        prev_ops = set(gql_op_re.findall(prev_text or ""))
+        curr_ops = set(gql_op_re.findall(curr_text or ""))
+        for op in sorted(curr_ops - prev_ops):
+            f = {
+                "finding_kind": "schema_drift",
+                "domain_kind": "api_schema",
+                "language": "graphql",
+                "file_path": file_path,
+                "symbol_name": op,
+                "route_or_entrypoint": "/graphql",
+                "sink_class": "NEW_ENDPOINT",
+                "confidence": 0.78,
+                "ast_delta_json": {"change": "graphql_sdl_field_added", "field": op},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+        if re.search(r"@(?:auth|hasRole|authenticated|requiresAuth)", prev_text or "", re.I) and not re.search(r"@(?:auth|hasRole|authenticated|requiresAuth)", curr_text or "", re.I):
+            f = {
+                "finding_kind": "weakened_check",
+                "domain_kind": "api_schema",
+                "language": "graphql",
+                "file_path": file_path,
+                "symbol_name": Path(file_path).stem,
+                "route_or_entrypoint": "/graphql",
+                "sink_class": "AUTHZ",
+                "confidence": 0.90,
+                "ast_delta_json": {"change": "graphql_auth_directive_removed", "inversion_hint": "unauth_graphql_query"},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
     return findings
 
 
@@ -612,15 +741,30 @@ def analyze_diff(
     if diff_text:
         for h in parse_unified_diff(diff_text):
             fp = (h.get("file") or "").lower()
-            if fp.endswith((".tf", ".tfvars", ".hcl")) or ("iam" in fp and fp.endswith(".json")) or ("k8s" in fp or "helm" in fp):
-                findings.extend(diff_cloud_k8s_manifests("\n".join(h["removed"]), "\n".join(h["added"]), h["file"]))
+            rem_text = "\n".join(h["removed"])
+            add_text = "\n".join(h["added"])
+            combined_hunk = rem_text + "\n" + add_text + "\n" + "\n".join(h.get("context") or [])
+            if fp.endswith("androidmanifest.xml"):
+                if "android:exported" in add_text or "android:debuggable" in add_text or "android:permission" in rem_text:
+                    findings.extend(diff_android_manifests(f"<manifest><application>{rem_text}</application></manifest>", f"<manifest><application>{add_text}</application></manifest>", h["file"]))
+            elif fp.endswith((".graphql", ".gql", ".proto")):
+                findings.extend(diff_text_api_schemas(rem_text, add_text, h["file"]))
+            elif fp.endswith((".tf", ".tfvars", ".hcl")) or ("iam" in fp and fp.endswith(".json")) or ("k8s" in fp or "helm" in fp) or (
+                fp.endswith((".yaml", ".yml")) and re.search(r"(?:apiVersion|kind:|privileged|hostPID|hostNetwork|hostIPC|NetworkPolicy|capabilities|allowPrivilegeEscalation)", combined_hunk, re.I)
+            ):
+                findings.extend(diff_cloud_k8s_manifests(rem_text, add_text, h["file"]))
+            elif fp.endswith(".json") and ('"paths"' in combined_hunk or '"__schema"' in combined_hunk):
+                try:
+                    findings.extend(diff_api_schemas(json.loads(rem_text or "{}"), json.loads(add_text or "{}"), Path(fp).stem))
+                except Exception:
+                    findings.extend(analyze_code_hunk(h, domain_kind=domain_kind, project_dir=project_dir))
             else:
                 findings.extend(analyze_code_hunk(h, domain_kind=domain_kind, project_dir=project_dir))
     if prev_schema and curr_schema:
         try:
             findings.extend(diff_api_schemas(json.loads(prev_schema), json.loads(curr_schema)))
         except Exception:
-            pass
+            findings.extend(diff_text_api_schemas(prev_schema, curr_schema))
     if prev_iac and curr_iac:
         findings.extend(diff_cloud_k8s_manifests(prev_iac, curr_iac))
     if prev_manifest and curr_manifest:

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
@@ -387,17 +389,40 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 				}
 				// Trigger async background enrichment strictly within task scope when enrich engine is wired.
 				if t.enrich != nil && id > 0 {
+					domainGate := func(rawURL string) bool {
+						ok, _ := t.checkTaskScope(rawURL)
+						return ok
+					}
+					httpGate := func(rawURL string) bool {
+						if ok, _ := t.checkTaskScope(rawURL); !ok {
+							return false
+						}
+						pCtx, pCancel := context.WithTimeout(context.Background(), 30*time.Second)
+						defer pCancel()
+						rel, pErr := t.preflightProgramHTTP(pCtx, http.MethodGet, rawURL)
+						if pErr != nil {
+							return false
+						}
+						rel()
+						return true
+					}
 					switch typ {
 					case "root_domain", "subdomain":
-						if item.Domain != "" {
-							if ok, _ := t.checkTaskScope("https://" + item.Domain); ok {
+						if item.Domain != "" && domainGate("https://"+item.Domain) {
+							if se, ok := t.enrich.(ScopedEnrichTrigger); ok {
+								se.ResolveDomainWithGate(id, item.Domain, domainGate)
+							} else {
 								t.enrich.ResolveDomain(id, item.Domain)
 							}
 						}
 					case "service":
 						if item.URL != "" {
 							if ok, _ := t.checkTaskScope(item.URL); ok {
-								t.enrich.ProbeSite(id, item.URL)
+								if se, ok := t.enrich.(ScopedEnrichTrigger); ok {
+									se.ProbeSiteWithGate(id, item.URL, httpGate)
+								} else {
+									t.enrich.ProbeSite(id, item.URL)
+								}
 							}
 						}
 					}
@@ -938,6 +963,8 @@ func (t *ToolSet) AllDomainTools() []actool.CoreTool {
 	seen := map[string]bool{}
 	var out []actool.CoreTool
 	all := append(append(t.MainAgentTools(), t.PlannerTools()...), t.WorkerTools()...)
+	all = append(all, t.PentestTools()...)
+	all = append(all, t.RetesterTools()...)
 	all = append(all, t.HostEnvTools()...)
 	for _, tool := range all {
 		if !seen[tool.Name()] {

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -359,7 +360,7 @@ func (t *ToolSet) vhostProbe() actool.CoreTool {
 					req.Host = hostHdr
 					// On HTTPS targets, use a dedicated SNI-matching client clone so TLS-routed vhosts differ accurately
 					if strings.HasPrefix(strings.ToLower(a.URL), "https://") {
-						if tr, ok := cli.Transport.(*http.Transport); ok && tr != nil {
+						if tr := unwrapHTTPTransport(cli.Transport); tr != nil {
 							trCopy := tr.Clone()
 							if trCopy.TLSClientConfig == nil {
 								trCopy.TLSClientConfig = &tls.Config{InsecureSkipVerify: a.Insecure}
@@ -367,7 +368,7 @@ func (t *ToolSet) vhostProbe() actool.CoreTool {
 								trCopy.TLSClientConfig = trCopy.TLSClientConfig.Clone()
 							}
 							trCopy.TLSClientConfig.ServerName = hostHdr
-							sniCli := &http.Client{Transport: trCopy, Timeout: cli.Timeout, CheckRedirect: cli.CheckRedirect}
+							sniCli := &http.Client{Transport: opsec.WrapBrowserHeaders(trCopy, opsec.DefaultUserAgent), Timeout: cli.Timeout, CheckRedirect: cli.CheckRedirect}
 							resp, derr := sniCli.Do(req)
 							if derr != nil {
 								return 0, 0, "", derr

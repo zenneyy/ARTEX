@@ -180,6 +180,8 @@ func (s *Server) exportTaskDocx(w http.ResponseWriter, r *http.Request) {
 	case "html":
 		out := report.BuildTaskHTML(inDoc)
 		name := fmt.Sprintf("artex-report-task%s-%s.html", t.ID, time.Now().Format("20060102"))
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Disposition", attachmentDisposition(name))
 		w.WriteHeader(200)
@@ -349,6 +351,8 @@ func (s *Server) exportFindingDocx(w http.ResponseWriter, r *http.Request) {
 	case "html":
 		out := report.BuildFindingHTML(inF)
 		name := fmt.Sprintf("artex-finding-%d-%s.html", f.ID, time.Now().Format("20060102"))
+		w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Disposition", attachmentDisposition(name))
 		w.WriteHeader(200)

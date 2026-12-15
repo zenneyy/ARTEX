@@ -3,6 +3,8 @@ package server
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -12,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -145,8 +148,63 @@ func (t *taskBrowserTarget) waitAttached(ctx context.Context) bool {
 
 type browserFrameSubscriber struct {
 	id      int64
+	mu      sync.Mutex
+	closed  bool
 	frameCh chan []byte
 	eventCh chan []byte
+}
+
+func (sub *browserFrameSubscriber) close() {
+	if sub == nil {
+		return
+	}
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed {
+		return
+	}
+	sub.closed = true
+	close(sub.frameCh)
+	close(sub.eventCh)
+}
+
+func (sub *browserFrameSubscriber) sendFrame(frame []byte) {
+	if sub == nil {
+		return
+	}
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed {
+		return
+	}
+	select {
+	case sub.frameCh <- frame:
+	default:
+		// Drop oldest queued frame to keep latency low for slow clients.
+		select {
+		case <-sub.frameCh:
+		default:
+		}
+		select {
+		case sub.frameCh <- frame:
+		default:
+		}
+	}
+}
+
+func (sub *browserFrameSubscriber) sendEvent(payload []byte) {
+	if sub == nil {
+		return
+	}
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if sub.closed {
+		return
+	}
+	select {
+	case sub.eventCh <- payload:
+	default:
+	}
 }
 
 type taskBrowserSession struct {
@@ -173,6 +231,7 @@ type taskBrowserSession struct {
 	mu                 sync.Mutex
 	closed             bool
 	mode               string
+	authRole           string
 	waitCh             chan struct{}
 	autoReleaseSec     int
 	autoReleaseUntil   time.Time
@@ -186,6 +245,7 @@ type taskBrowserSession struct {
 	jwtCount           int
 	endpointCount      int
 	harvestSeen        map[string]bool
+	vaultSavedTokens   map[string]bool
 	actions            []TaskBrowserAction
 	endpoints          []TaskBrowserEndpointEvent
 	authEvents         []TaskBrowserAuthEvent
@@ -401,8 +461,21 @@ func (s *Server) ensureTaskBrowser(ctx context.Context, taskID int64, initialURL
 	if pol.AllowPrivateLab || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" {
 		args = append(args, "--allow-internal-targets")
 	}
-	if proxy := strings.TrimSpace(s.m.AuthenticatedProxyAddr()); proxy != "" {
-		args = append(args, "--proxy", proxy, "--ignore-https-errors")
+	hasProxyMITMCA := strings.TrimSpace(s.m.ProxyCACert()) != ""
+	if !hasProxyMITMCA && s.m != nil && s.m.pg != nil {
+		if rawCA, ok, _ := s.m.pg.GetSetting(settingBurpChainCA); ok && strings.TrimSpace(rawCA) != "" {
+			hasProxyMITMCA = true
+		} else if chainProxy, ok, _ := s.m.pg.GetSetting(settingBurpChainProxy); ok && strings.TrimSpace(chainProxy) != "" {
+			hasProxyMITMCA = true
+		} else if s.m.pg.GetBool(settingBurpAutoChain, false) {
+			hasProxyMITMCA = true
+		}
+	}
+	if proxy := strings.TrimSpace(s.m.AuthenticatedProxyAddrForTask(taskID)); proxy != "" {
+		args = append(args, "--proxy", proxy)
+		if hasProxyMITMCA || os.Getenv("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1" {
+			args = append(args, "--ignore-https-errors")
+		}
 	} else if os.Getenv("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1" {
 		args = append(args, "--ignore-https-errors")
 	}
@@ -559,8 +632,7 @@ func (sess *taskBrowserSession) close() {
 		sess.waitCh = nil
 	}
 	for id, sub := range sess.viewers {
-		close(sub.frameCh)
-		close(sub.eventCh)
+		sub.close()
 		delete(sess.viewers, id)
 	}
 	for _, tgt := range sess.targets {
@@ -826,19 +898,7 @@ func (sess *taskBrowserSession) handleScreencastFrame(entry *taskBrowserTarget, 
 	sess.mu.Unlock()
 
 	for _, sub := range subs {
-		select {
-		case sub.frameCh <- frameCopy:
-		default:
-			// Drop oldest queued frame to keep latency low for slow clients.
-			select {
-			case <-sub.frameCh:
-			default:
-			}
-			select {
-			case sub.frameCh <- frameCopy:
-			default:
-			}
-		}
+		sub.sendFrame(frameCopy)
 	}
 }
 
@@ -1315,15 +1375,36 @@ func maskSecretPreview(val string) string {
 	return s[:4] + "..." + s[len(s)-4:]
 }
 
+func (sess *taskBrowserSession) currentAuthRole() string {
+	sess.mu.Lock()
+	role := strings.TrimSpace(sess.authRole)
+	sess.mu.Unlock()
+	if role == "" {
+		return "user_a"
+	}
+	return role
+}
+
+func (sess *taskBrowserSession) SetAuthRole(role string) {
+	r := strings.TrimSpace(role)
+	if r == "" {
+		return
+	}
+	sess.mu.Lock()
+	sess.authRole = r
+	sess.mu.Unlock()
+}
+
 func (sess *taskBrowserSession) recordExtractedHeaderToken(kind, header, val, originURL string) {
 	config.RegisterSecret(val)
 	rt := agent.GetTaskCRSRuntime(sess.taskID, nil)
 	if rt == nil {
 		return
 	}
+	role := sess.currentAuthRole()
 	added := rt.RecordAuthArtifact(agent.CRSAuthArtifact{
 		Kind:          kind,
-		PrincipalTier: "user_a",
+		PrincipalTier: role,
 		Header:        header,
 		Value:         val,
 		OriginURL:     originURL,
@@ -1331,7 +1412,7 @@ func (sess *taskBrowserSession) recordExtractedHeaderToken(kind, header, val, or
 	if !added {
 		return
 	}
-	agent.UpdateTaskSessionAuth(sess.taskID, "user_a", map[string]string{header: val}, nil)
+	agent.UpdateTaskSessionAuth(sess.taskID, role, map[string]string{header: val}, nil)
 	sess.mu.Lock()
 	sess.jwtCount++
 	sess.authEvents = append(sess.authEvents, TaskBrowserAuthEvent{
@@ -1351,142 +1432,230 @@ func (sess *taskBrowserSession) recordExtractedHeaderToken(kind, header, val, or
 // syncAuth exports live CDP cookies + storage into StorageState, updates TaskSessionAuth,
 // CRSRuntime.RecordAuthArtifact, Vault, and reopens any IntentBlockedAuthStale intents.
 func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
-	tCtx, _ := sess.activeTargetContext()
-	if tCtx == nil {
-		return fmt.Errorf("no active browser page target")
+	return sess.syncAuthWithRole(ctx, "")
+}
+
+func (sess *taskBrowserSession) syncAuthWithRole(ctx context.Context, roleOverride string) error {
+	role := strings.TrimSpace(roleOverride)
+	if role == "" {
+		role = sess.currentAuthRole()
+	} else {
+		sess.SetAuthRole(role)
 	}
 
-	cookieRes, err := chromedp.Call(tCtx, storage.GetCookies, storage.GetCookiesParams{})
-	if err != nil {
-		return fmt.Errorf("cdp storage.getCookies: %w", err)
+	sess.mu.Lock()
+	sCtx := sess.ctx
+	activeID := sess.activeTargetID
+	snap := make([]*taskBrowserTarget, 0, len(sess.targets))
+	if activeTgt := sess.targets[activeID]; activeTgt != nil {
+		snap = append(snap, activeTgt)
 	}
-	cdpCookies := cookieRes.Cookies
+	var rest []*taskBrowserTarget
+	for id, tgt := range sess.targets {
+		if tgt == nil || id == activeID {
+			continue
+		}
+		rest = append(rest, tgt)
+	}
+	sess.mu.Unlock()
+	sort.Slice(rest, func(i, j int) bool { return rest[i].id < rest[j].id })
+	snap = append(snap, rest...)
+
+	var attachedTargets []*taskBrowserTarget
+	for _, tgt := range snap {
+		if tgt.waitAttached(sCtx) && tgt.ctx != nil {
+			attachedTargets = append(attachedTargets, tgt)
+		}
+	}
+	if len(attachedTargets) == 0 {
+		return fmt.Errorf("no active browser page target")
+	}
 
 	var pwCookies []pwCookie
 	var httpCookies []*http.Cookie
 	var cookieParts []string
 	var jwts []string
+	cookieSeen := map[string]bool{}
 	jwtSeen := map[string]bool{}
-	for _, c := range cdpCookies {
-		if c == nil || c.Name == "" {
-			continue
-		}
-		if c.Value != "" {
-			config.RegisterSecret(c.Value)
-			cookieParts = append(cookieParts, c.Name+"="+c.Value)
-			for _, tok := range reBrowserJWT.FindAllString(c.Value, -1) {
-				if !jwtSeen[tok] {
-					jwtSeen[tok] = true
-					jwts = append(jwts, tok)
-				}
-			}
-		}
-		pwCookies = append(pwCookies, pwCookie{
-			Name:     c.Name,
-			Value:    c.Value,
-			Domain:   c.Domain,
-			Path:     c.Path,
-			Expires:  c.Expires,
-			HTTPOnly: c.HTTPOnly,
-			Secure:   c.Secure,
-			SameSite: string(c.SameSite),
-		})
-		httpCookies = append(httpCookies, &http.Cookie{
-			Name:     c.Name,
-			Value:    c.Value,
-			Domain:   c.Domain,
-			Path:     c.Path,
-			HttpOnly: c.HTTPOnly,
-			Secure:   c.Secure,
-		})
-	}
-
-	// Capture localStorage & sessionStorage from current page origin.
-	var origin string
-	var lsItems []struct {
-		Name  string `json:"name"`
-		Value string `json:"value"`
-	}
-	var curURL string
-	retByVal := true
-	evalRes, evalErr := chromedp.Call(tCtx, runtime.Evaluate, runtime.EvaluateParams{
-		Expression: `(() => {
-			try {
-				const out = { origin: window.location.origin || '', url: window.location.href || '', local: [], session: [] };
-				for (let i = 0; i < (window.localStorage?.length || 0) && i < 80; i++) {
-					const k = window.localStorage.key(i);
-					out.local.push({ name: k, value: String(window.localStorage.getItem(k) || '') });
-				}
-				for (let i = 0; i < (window.sessionStorage?.length || 0) && i < 80; i++) {
-					const k = window.sessionStorage.key(i);
-					out.session.push({ name: k, value: String(window.sessionStorage.getItem(k) || '') });
-				}
-				return JSON.stringify(out);
-			} catch (e) { return '{}'; }
-		})()`,
-		ReturnByValue: &retByVal,
-	})
+	originStorage := map[string]map[string]string{}
+	var originOrder []string
 	hdrs := map[string]string{}
-	var origins []pwOriginEntry
-	if evalErr == nil && evalRes.Result != nil && len(evalRes.Result.Value) > 0 {
-		var rawStr string
-		if json.Unmarshal(evalRes.Result.Value, &rawStr) == nil && rawStr != "" {
-			var parsed struct {
-				Origin string `json:"origin"`
-				URL    string `json:"url"`
-				Local  []struct {
-					Name  string `json:"name"`
-					Value string `json:"value"`
-				} `json:"local"`
-				Session []struct {
-					Name  string `json:"name"`
-					Value string `json:"value"`
-				} `json:"session"`
-			}
-			if json.Unmarshal([]byte(rawStr), &parsed) == nil {
-				origin = parsed.Origin
-				curURL = parsed.URL
-				lsItems = parsed.Local
-				if origin != "" && origin != "null" && len(lsItems) > 0 {
-					origins = append(origins, pwOriginEntry{Origin: origin, LocalStorage: lsItems})
+	var curURL string
+	var gotAnyCookies bool
+	var lastCookieErr error
+
+	for _, tgt := range attachedTargets {
+		if curURL == "" && tgt.url != "" {
+			curURL = tgt.url
+		}
+		cookieRes, err := chromedp.Call(tgt.ctx, storage.GetCookies, storage.GetCookiesParams{})
+		if err != nil {
+			lastCookieErr = err
+		} else {
+			gotAnyCookies = true
+			for _, c := range cookieRes.Cookies {
+				if c == nil || c.Name == "" {
+					continue
 				}
-				var nonJWTTokens []struct{ key, val string }
-				for _, kv := range append(parsed.Local, parsed.Session...) {
-					matchedJWT := false
-					for _, tok := range reBrowserJWT.FindAllString(kv.Value, -1) {
-						matchedJWT = true
+				cKey := c.Name + "|" + c.Domain + "|" + c.Path
+				if cookieSeen[cKey] {
+					continue
+				}
+				cookieSeen[cKey] = true
+				if c.Value != "" {
+					config.RegisterSecret(c.Value)
+					cookieParts = append(cookieParts, c.Name+"="+c.Value)
+					for _, tok := range reBrowserJWT.FindAllString(c.Value, -1) {
 						if !jwtSeen[tok] {
 							jwtSeen[tok] = true
 							jwts = append(jwts, tok)
 						}
 					}
-					if !matchedJWT {
-						lk := strings.ToLower(strings.TrimSpace(kv.Name))
-						val := strings.TrimSpace(kv.Value)
-						if len(val) >= 12 && len(val) <= 512 && !strings.ContainsAny(val, "\r\n") &&
-							(strings.Contains(lk, "token") || strings.Contains(lk, "csrf") || strings.Contains(lk, "xsrf") || strings.Contains(lk, "auth") || strings.Contains(lk, "api_key") || strings.Contains(lk, "apikey")) {
-							nonJWTTokens = append(nonJWTTokens, struct{ key, val string }{key: lk, val: val})
+				}
+				pwCookies = append(pwCookies, pwCookie{
+					Name:     c.Name,
+					Value:    c.Value,
+					Domain:   c.Domain,
+					Path:     c.Path,
+					Expires:  c.Expires,
+					HTTPOnly: c.HTTPOnly,
+					Secure:   c.Secure,
+					SameSite: string(c.SameSite),
+				})
+				hc := &http.Cookie{
+					Name:     c.Name,
+					Value:    c.Value,
+					Domain:   c.Domain,
+					Path:     c.Path,
+					HttpOnly: c.HTTPOnly,
+					Secure:   c.Secure,
+				}
+				if c.Expires > 0 {
+					sec := int64(c.Expires)
+					nsec := int64((c.Expires - float64(sec)) * 1e9)
+					hc.Expires = time.Unix(sec, nsec).UTC()
+				}
+				switch strings.ToLower(string(c.SameSite)) {
+				case "strict":
+					hc.SameSite = http.SameSiteStrictMode
+				case "lax":
+					hc.SameSite = http.SameSiteLaxMode
+				case "none":
+					hc.SameSite = http.SameSiteNoneMode
+				}
+				httpCookies = append(httpCookies, hc)
+			}
+		}
+
+		// Capture localStorage & sessionStorage from each target origin.
+		retByVal := true
+		evalRes, evalErr := chromedp.Call(tgt.ctx, runtime.Evaluate, runtime.EvaluateParams{
+			Expression: `(() => {
+				try {
+					const out = { origin: window.location.origin || '', url: window.location.href || '', local: [], session: [] };
+					for (let i = 0; i < (window.localStorage?.length || 0) && i < 80; i++) {
+						const k = window.localStorage.key(i);
+						out.local.push({ name: k, value: String(window.localStorage.getItem(k) || '') });
+					}
+					for (let i = 0; i < (window.sessionStorage?.length || 0) && i < 80; i++) {
+						const k = window.sessionStorage.key(i);
+						out.session.push({ name: k, value: String(window.sessionStorage.getItem(k) || '') });
+					}
+					return JSON.stringify(out);
+				} catch (e) { return '{}'; }
+			})()`,
+			ReturnByValue: &retByVal,
+		})
+		if evalErr == nil && evalRes.Result != nil && len(evalRes.Result.Value) > 0 {
+			var rawStr string
+			if json.Unmarshal(evalRes.Result.Value, &rawStr) == nil && rawStr != "" {
+				var parsed struct {
+					Origin string `json:"origin"`
+					URL    string `json:"url"`
+					Local  []struct {
+						Name  string `json:"name"`
+						Value string `json:"value"`
+					} `json:"local"`
+					Session []struct {
+						Name  string `json:"name"`
+						Value string `json:"value"`
+					} `json:"session"`
+				}
+				if json.Unmarshal([]byte(rawStr), &parsed) == nil {
+					if tgt.id == activeID && parsed.URL != "" {
+						curURL = parsed.URL
+					} else if curURL == "" && parsed.URL != "" {
+						curURL = parsed.URL
+					}
+					if parsed.Origin != "" && parsed.Origin != "null" && len(parsed.Local) > 0 {
+						kvMap, exists := originStorage[parsed.Origin]
+						if !exists {
+							kvMap = map[string]string{}
+							originStorage[parsed.Origin] = kvMap
+							originOrder = append(originOrder, parsed.Origin)
+						}
+						for _, item := range parsed.Local {
+							kvMap[item.Name] = item.Value
 						}
 					}
-				}
-				if len(nonJWTTokens) > 0 {
+					var nonJWTTokens []struct{ key, val string }
+					for _, kv := range append(parsed.Local, parsed.Session...) {
+						matchedJWT := false
+						for _, tok := range reBrowserJWT.FindAllString(kv.Value, -1) {
+							matchedJWT = true
+							if !jwtSeen[tok] {
+								jwtSeen[tok] = true
+								jwts = append(jwts, tok)
+							}
+						}
+						if !matchedJWT {
+							lk := strings.ToLower(strings.TrimSpace(kv.Name))
+							val := strings.TrimSpace(kv.Value)
+							if len(val) >= 12 && len(val) <= 512 && !strings.ContainsAny(val, "\r\n") &&
+								(strings.Contains(lk, "token") || strings.Contains(lk, "csrf") || strings.Contains(lk, "xsrf") || strings.Contains(lk, "auth") || strings.Contains(lk, "api_key") || strings.Contains(lk, "apikey")) {
+								nonJWTTokens = append(nonJWTTokens, struct{ key, val string }{key: lk, val: val})
+							}
+						}
+					}
 					for _, nt := range nonJWTTokens {
 						if strings.Contains(nt.key, "csrf") || strings.Contains(nt.key, "xsrf") {
 							config.RegisterSecret(nt.val)
-							if hdrs == nil {
-								hdrs = map[string]string{}
-							}
 							if hdrs["X-CSRF-Token"] == "" {
 								hdrs["X-CSRF-Token"] = nt.val
 							}
-						} else if len(jwts) == 0 && (strings.Contains(nt.key, "access_token") || strings.Contains(nt.key, "auth_token") || nt.key == "token") {
+						} else if !jwtSeen[nt.val] && (strings.Contains(nt.key, "access_token") || strings.Contains(nt.key, "auth_token") || nt.key == "token") {
 							config.RegisterSecret(nt.val)
+							jwtSeen[nt.val] = true
 							jwts = append(jwts, nt.val)
 						}
 					}
 				}
 			}
 		}
+	}
+	if !gotAnyCookies && lastCookieErr != nil {
+		return fmt.Errorf("cdp storage.getCookies: %w", lastCookieErr)
+	}
+
+	var origins []pwOriginEntry
+	for _, orig := range originOrder {
+		kvMap := originStorage[orig]
+		keys := make([]string, 0, len(kvMap))
+		for k := range kvMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		items := make([]struct {
+			Name  string `json:"name"`
+			Value string `json:"value"`
+		}, 0, len(keys))
+		for _, k := range keys {
+			items = append(items, struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			}{Name: k, Value: kvMap[k]})
+		}
+		origins = append(origins, pwOriginEntry{Origin: orig, LocalStorage: items})
 	}
 
 	profName := fmt.Sprintf("task_%d_live", sess.taskID)
@@ -1523,14 +1692,14 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 		config.RegisterSecret(jwts[0])
 		hdrs["Authorization"] = "Bearer " + jwts[0]
 	}
-	agent.UpdateTaskSessionAuth(sess.taskID, "user_a", hdrs, httpCookies)
+	agent.UpdateTaskSessionAuth(sess.taskID, role, hdrs, httpCookies)
 
 	rt := agent.GetTaskCRSRuntime(sess.taskID, nil)
 	var newAuthEvents []TaskBrowserAuthEvent
 	if rt != nil {
 		if ckHdr := hdrs["Cookie"]; ckHdr != "" && rt.RecordAuthArtifact(agent.CRSAuthArtifact{
 			Kind:          "cookie",
-			PrincipalTier: "user_a",
+			PrincipalTier: role,
 			Header:        "Cookie",
 			Value:         ckHdr,
 			OriginURL:     curURL,
@@ -1546,7 +1715,7 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 		for _, tok := range jwts {
 			if rt.RecordAuthArtifact(agent.CRSAuthArtifact{
 				Kind:          "bearer",
-				PrincipalTier: "user_a",
+				PrincipalTier: role,
 				Header:        "Authorization",
 				Value:         "Bearer " + tok,
 				OriginURL:     curURL,
@@ -1562,16 +1731,47 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 		}
 	}
 
-	if sess.s != nil && sess.s.vault != nil {
+	if sess.s != nil && sess.s.vault != nil && len(jwts) > 0 {
+		existingHashes := map[string]bool{}
+		if items, lErr := sess.s.vault.List(ctx, sess.taskID, 0, "token"); lErr == nil {
+			for _, it := range items {
+				if it.TaskID != sess.taskID || len(it.Meta) == 0 {
+					continue
+				}
+				var m map[string]any
+				if json.Unmarshal(it.Meta, &m) == nil {
+					if h, ok := m["token_sha256"].(string); ok && h != "" {
+						existingHashes[h] = true
+					}
+				}
+			}
+		}
 		for _, tok := range jwts {
-			_, _ = sess.s.vault.Save(ctx, vault.SaveInput{
+			sum := sha256.Sum256([]byte(role + "|" + tok))
+			tokHash := hex.EncodeToString(sum[:])
+			sess.mu.Lock()
+			if sess.vaultSavedTokens == nil {
+				sess.vaultSavedTokens = map[string]bool{}
+			}
+			alreadySaved := sess.vaultSavedTokens[tokHash] || existingHashes[tokHash]
+			sess.mu.Unlock()
+			if alreadySaved {
+				continue
+			}
+			metaBytes, _ := json.Marshal(map[string]any{"token_sha256": tokHash})
+			if _, sErr := sess.s.vault.Save(ctx, vault.SaveInput{
 				TaskID:    sess.taskID,
 				Kind:      "bearer",
 				Username:  "computer_browser",
 				Secret:    tok,
-				Privilege: "user_a",
+				Privilege: role,
 				Note:      "Captured from hybrid task Computer browser",
-			}, "task_computer")
+				Meta:      metaBytes,
+			}, "task_computer"); sErr == nil {
+				sess.mu.Lock()
+				sess.vaultSavedTokens[tokHash] = true
+				sess.mu.Unlock()
+			}
 		}
 	}
 
@@ -1579,7 +1779,7 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 	if sess.s != nil && sess.s.m != nil {
 		if t, ok := sess.s.m.Task(strconv.FormatInt(sess.taskID, 10)); ok && t != nil && t.Store != nil {
 			reopened, _ = t.Store.ReopenIntentsByBlockedReason(db.IntentBlockedAuthStale)
-			if reopened > 0 && sess.s.engine != nil {
+			if reopened > 0 && canAutoResumeTask(sess.s, t) {
 				sess.s.engine.Resume(t)
 			}
 		}
@@ -1594,17 +1794,40 @@ func (sess *taskBrowserSession) syncAuth(ctx context.Context) error {
 			sess.authEvents = sess.authEvents[len(sess.authEvents)-maxBrowserTelemetryHistory:]
 		}
 	}
-	sess.appendActionLocked("system", "sync_auth", fmt.Sprintf("cookies=%d jwts=%d reopened_auth_stale=%d", len(pwCookies), len(jwts), reopened), curURL)
+	sess.appendActionLocked("system", "sync_auth", fmt.Sprintf("role=%s cookies=%d jwts=%d reopened_auth_stale=%d", role, len(pwCookies), len(jwts), reopened), curURL)
 	sess.mu.Unlock()
 	sess.broadcastState()
 	return nil
+}
+
+func canAutoResumeTask(s *Server, t *Task) bool {
+	if s == nil || s.engine == nil || t == nil {
+		return false
+	}
+	if s.engine.IsPaused(t.ID) {
+		return false
+	}
+	lc := t.lifecycleSnapshot()
+	if lc.Paused || lc.Queued || lc.PeakHold || isTerminalStatus(lc.Status) {
+		return false
+	}
+	if s.m != nil && s.m.pg != nil {
+		if tid, pErr := strconv.ParseInt(t.ID, 10, 64); pErr == nil && tid > 0 {
+			if pt, err := s.m.pg.GetTask(tid); err == nil && pt != nil {
+				if pt.Paused || pt.Queued || isTerminalStatus(pt.Status) {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func (sess *taskBrowserSession) wakePlanner() {
 	if sess.s == nil || sess.s.m == nil || sess.s.engine == nil {
 		return
 	}
-	if t, ok := sess.s.m.Task(strconv.FormatInt(sess.taskID, 10)); ok && t != nil {
+	if t, ok := sess.s.m.Task(strconv.FormatInt(sess.taskID, 10)); ok && canAutoResumeTask(sess.s, t) {
 		sess.s.engine.Resume(t)
 	}
 }
@@ -1623,13 +1846,18 @@ func (sess *taskBrowserSession) appendActionLocked(actor, action, detail, pageUR
 }
 
 func (sess *taskBrowserSession) subscribe() *browserFrameSubscriber {
-	sess.mu.Lock()
-	sess.nextViewerID++
 	sub := &browserFrameSubscriber{
-		id:      sess.nextViewerID,
 		frameCh: make(chan []byte, 4),
 		eventCh: make(chan []byte, 8),
 	}
+	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		sub.close()
+		return sub
+	}
+	sess.nextViewerID++
+	sub.id = sess.nextViewerID
 	sess.viewers[sub.id] = sub
 	sess.mu.Unlock()
 
@@ -1640,12 +1868,14 @@ func (sess *taskBrowserSession) subscribe() *browserFrameSubscriber {
 
 func (sess *taskBrowserSession) unsubscribe(id int64) {
 	sess.mu.Lock()
-	if sub, ok := sess.viewers[id]; ok {
+	sub, ok := sess.viewers[id]
+	if ok {
 		delete(sess.viewers, id)
-		close(sub.frameCh)
-		close(sub.eventCh)
 	}
 	sess.mu.Unlock()
+	if sub != nil {
+		sub.close()
+	}
 
 	go sess.reconcileScreencastTarget()
 	sess.broadcastState()
@@ -1660,16 +1890,17 @@ func (sess *taskBrowserSession) broadcastState() {
 		return
 	}
 	sess.mu.Lock()
+	if sess.closed {
+		sess.mu.Unlock()
+		return
+	}
 	subs := make([]*browserFrameSubscriber, 0, len(sess.viewers))
 	for _, sub := range sess.viewers {
 		subs = append(subs, sub)
 	}
 	sess.mu.Unlock()
 	for _, sub := range subs {
-		select {
-		case sub.eventCh <- payload:
-		default:
-		}
+		sub.sendEvent(payload)
 	}
 }
 

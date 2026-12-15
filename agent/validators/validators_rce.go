@@ -2,6 +2,8 @@ package validators
 
 import (
 	"context"
+	"encoding/json"
+	"html"
 	"net/http"
 	"net/url"
 	"strings"
@@ -32,11 +34,23 @@ func isRawEchoReflection(body, injected, token string) bool {
 	if strings.Contains(body, injected) {
 		return true
 	}
-	if esc := url.QueryEscape(injected); esc != "" && strings.Contains(body, esc) {
+	if esc := url.QueryEscape(injected); esc != "" {
+		if strings.Contains(body, esc) || strings.Contains(body, strings.ReplaceAll(esc, "+", "%20")) {
+			return true
+		}
+	}
+	if hEsc := html.EscapeString(injected); hEsc != "" && strings.Contains(body, hEsc) {
 		return true
 	}
-	if strings.Contains(body, "echo "+token) || strings.Contains(body, "Write-Output "+token) {
-		return true
+	if jb, err := json.Marshal(injected); err == nil && len(jb) >= 2 {
+		if jEsc := string(jb[1 : len(jb)-1]); jEsc != "" && strings.Contains(body, jEsc) {
+			return true
+		}
+	}
+	for _, literal := range []string{"echo " + token, "Write-Output " + token} {
+		if strings.Contains(body, literal) || strings.Contains(body, html.EscapeString(literal)) {
+			return true
+		}
 	}
 	return false
 }

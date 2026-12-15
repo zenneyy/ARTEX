@@ -361,11 +361,16 @@ func stopRelayTunnel(name string) {
 
 func (s *Server) c2ConfigGet(w http.ResponseWriter, r *http.Request) {
 	cfg := s.c2RelayConfig()
+	keyOut := cfg.Key
+	if strings.Contains(keyOut, "-----BEGIN ") {
+		keyOut = "****"
+	}
 	writeJSON(w, 200, map[string]any{
 		"mode":     cfg.Mode,
 		"host":     cfg.Host,
 		"ssh":      cfg.SSH,
-		"key":      cfg.Key,
+		"key":      keyOut,
+		"has_key":  strings.TrimSpace(cfg.Key) != "",
 		"iface":    cfg.Iface,
 		"has_pass": cfg.Pass != "",
 	})
@@ -409,6 +414,9 @@ func (s *Server) c2ConfigPut(w http.ResponseWriter, r *http.Request) {
 			val = sealed
 		}
 		return s.m.pg.SetSetting(key, val)
+	}
+	if req.Key != nil && strings.TrimSpace(*req.Key) == "****" {
+		req.Key = nil
 	}
 	for _, kv := range []struct {
 		key  string

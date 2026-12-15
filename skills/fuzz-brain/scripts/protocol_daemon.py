@@ -12,6 +12,7 @@ import socket
 import select
 import json
 import argparse
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Import grammar engine
@@ -73,8 +74,9 @@ def run_fuzz_session(
     timeout: float,
     out_dir: str,
     stream_telemetry: bool = False,
+    plateau_timeout: float = 30.0,
 ) -> dict:
-    """Executes stateful protocol fuzzing loop with response state tracking."""
+    """Executes stateful protocol fuzzing loop with response state tracking and live NDJSON telemetry."""
     _enforce_program_profile(f"{proto}://{host}:{int(port)}/", method="GET", allowed_schemes={"tcp", "udp", "http", "https"})
     _guard_host(host)
     p = Path(out_dir).resolve()
@@ -84,18 +86,28 @@ def run_fuzz_session(
     seen_response_shapes = set()
     total_execs = 0
     start_time = time.time()
+    last_new_state_time = start_time
+    last_telemetry_time = start_time
+    stagnation_emitted = False
+
+    def _emit_ndjson(obj: dict):
+        if stream_telemetry:
+            print(json.dumps(obj), flush=True)
 
     # Pre-check liveliness
     if not is_service_alive(host, port, proto, timeout=2.0):
-        return {
+        err_res = {
             "status": "error",
             "message": f"Target service at {host}:{port} is unreachable prior to fuzzing."
         }
+        _emit_ndjson(err_res)
+        return err_res
 
     for i in range(iterations):
         total_execs += 1
         session_log = []
         payload = generate_protocol_payload(grammar, i)
+        prev_shape_count = len(seen_response_shapes)
 
         try:
             if proto == "tcp":
@@ -139,6 +151,8 @@ def run_fuzz_session(
                 try:
                     resp, _ = s.recvfrom(1024)
                     session_log.append({"stage": "udp_resp", "data_len": len(resp)})
+                    if resp:
+                        seen_response_shapes.add((len(resp) // 16, resp[:24].hex()))
                 except socket.timeout:
                     pass
                 s.close()
@@ -147,28 +161,83 @@ def run_fuzz_session(
             # Possible crash! Check if daemon died
             time.sleep(0.2)
             if not is_service_alive(host, port, proto, timeout=1.0):
-                crashed = True
                 crash_file = p / f"crash_iter_{i+1:04d}.session"
                 with open(crash_file, "wb") as cf:
                     cf.write(payload)
 
-                crashes.append({
+                crash_rec = {
                     "iteration": i + 1,
                     "error": str(e),
                     "session_file": str(crash_file),
                     "session_log": session_log
+                }
+                crashes.append(crash_rec)
+                _emit_ndjson({
+                    "event": "CRASH_DETECTED",
+                    "crash_type": "protocol-daemon-crash",
+                    "fault_address": f"{host}:{port}",
+                    "trace_excerpt": f"{e} | stages={json.dumps(session_log)}",
+                    "crash_input_path": str(crash_file),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
                 break
+
+        now = time.time()
+        if len(seen_response_shapes) > prev_shape_count:
+            last_new_state_time = now
+            stagnation_emitted = False
 
         # Check liveliness periodically every 50 iterations
         if i % 50 == 0 and i > 0:
             if not is_service_alive(host, port, proto, timeout=1.0):
-                crashes.append({
+                crash_file = p / f"crash_iter_{i+1:04d}.session"
+                with open(crash_file, "wb") as cf:
+                    cf.write(payload)
+                crash_rec = {
                     "iteration": i + 1,
                     "error": "Daemon terminated / unreachable",
+                    "session_file": str(crash_file),
                     "session_log": session_log
+                }
+                crashes.append(crash_rec)
+                _emit_ndjson({
+                    "event": "CRASH_DETECTED",
+                    "crash_type": "protocol-daemon-unreachable",
+                    "fault_address": f"{host}:{port}",
+                    "trace_excerpt": f"Daemon terminated / unreachable | stages={json.dumps(session_log)}",
+                    "crash_input_path": str(crash_file),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
                 break
+
+        # Emit live NDJSON telemetry and stagnation event
+        if stream_telemetry:
+            elapsed_stag = now - last_new_state_time
+            if plateau_timeout > 0 and elapsed_stag >= plateau_timeout and not stagnation_emitted:
+                stagnation_emitted = True
+                _emit_ndjson({
+                    "event": "STAGNATION_EVENT",
+                    "stagnation_seconds": round(elapsed_stag, 2),
+                    "last_coverage": {
+                        "total_execs": total_execs,
+                        "edge_cov": len(seen_response_shapes),
+                        "corpus_count": len(seen_response_shapes),
+                    },
+                    "corpus_dir": str(p),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+            if (now - last_telemetry_time) >= 0.5 or i == iterations - 1:
+                last_telemetry_time = now
+                elapsed = max(0.01, now - start_time)
+                _emit_ndjson({
+                    "is_running": True,
+                    "total_execs": total_execs,
+                    "execs_per_sec": int(round(total_execs / elapsed)),
+                    "current_coverage": len(seen_response_shapes),
+                    "corpus_count": len(seen_response_shapes),
+                    "runtime_seconds": round(elapsed, 2),
+                    "is_stagnated": stagnation_emitted,
+                })
 
     duration = time.time() - start_time
     rate = total_execs / duration if duration > 0 else 0
@@ -194,6 +263,7 @@ def main():
     parser.add_argument("--grammar", choices=["json", "tlv", "binary", "http", "http2", "grpc", "redis", "raw"], default="json", help="Payload grammar")
     parser.add_argument("--iterations", type=int, default=200, help="Number of test iterations")
     parser.add_argument("--timeout", type=float, default=1.5, help="Socket timeout in seconds")
+    parser.add_argument("--plateau-timeout", type=float, default=30.0, help="Seconds without new response states before emitting STAGNATION_EVENT")
     parser.add_argument("--out-dir", default="./protocol_fuzz_out", help="Output directory")
     parser.add_argument("--stream", action="store_true", help="Emit live NDJSON telemetry")
 
@@ -207,8 +277,12 @@ def main():
         args.timeout,
         args.out_dir,
         stream_telemetry=args.stream,
+        plateau_timeout=args.plateau_timeout,
     )
-    print(json.dumps(res, indent=2))
+    if args.stream:
+        print(json.dumps(res), flush=True)
+    else:
+        print(json.dumps(res, indent=2))
 
 if __name__ == "__main__":
     main()

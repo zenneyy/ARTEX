@@ -378,6 +378,20 @@ func (tb *TaskBlackboard) TryClaimAutoBreakthrough(ts *db.ExplorationStore, pref
 	return chosen, true
 }
 
+// RollbackAutoBreakthrough clears cooldown/strategy reservation when dispatch fails so the
+// planner can recover on the next tick instead of losing an entire 20s window.
+func (tb *TaskBlackboard) RollbackAutoBreakthrough(strat string) {
+	if tb == nil || strat == "" {
+		return
+	}
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	if tb.lastBreakthroughStrat == strat {
+		tb.lastAutoBreakthroughAt = time.Time{}
+		tb.lastBreakthroughStrat = ""
+	}
+}
+
 // StagnationInfo computes current stagnation metrics.
 func (tb *TaskBlackboard) StagnationInfo() StagnationTelemetry {
 	tb.mu.RLock()
@@ -664,20 +678,20 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			return false
 		}
 		if isOpenWorldClass(to) {
-			if from == ClassWeb3DeFi {
+			if from == ClassWeb3DeFi || to == ClassWeb3DeFi {
 				return false
 			}
-			// Chain enabler/access-building and RCE primitives into open-world goal classes, plus
-			// causally compatible Web/Infra/Logic transitions (without letting Web3DeFi bleed into Web2).
+			// Chain enabler/access-building, RCE, and causally distinct open-world primitives into
+			// open-world goal classes while keeping Web3DeFi strictly isolated from Web2 chains.
 			switch from {
 			case ClassInfoLeak, ClassArbitraryRead, ClassSSRFPivot, ClassAuthBypass,
 				ClassCredentialReuse, ClassXSS, ClassPrivEsc, ClassMemoryCorruption,
 				ClassArbitraryWrite, ClassLateralMovement, ClassCodeExecution,
 				ClassSmugglingDesync, ClassCachePoisoning, ClassRaceCondition,
 				ClassBusinessLogic, ClassCryptoWeakness, ClassAIInjection:
-				return to != ClassWeb3DeFi || from == ClassBusinessLogic || from == ClassCryptoWeakness
+				return true
 			default:
-				return to != ClassWeb3DeFi && !isOpenWorldClass(from)
+				return from != to
 			}
 		}
 		switch from {
@@ -701,8 +715,10 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassInfoLeak || to == ClassArbitraryRead
 		case ClassLateralMovement:
 			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassArbitraryRead || to == ClassInfoLeak || to == ClassSSRFPivot
-		case ClassRaceCondition, ClassBusinessLogic, ClassSmugglingDesync, ClassCachePoisoning, ClassCryptoWeakness, ClassAIInjection, ClassWeb3DeFi, ClassCustomAnomaly:
+		case ClassRaceCondition, ClassBusinessLogic, ClassSmugglingDesync, ClassCachePoisoning, ClassCryptoWeakness, ClassAIInjection, ClassCustomAnomaly:
 			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot
+		case ClassWeb3DeFi:
+			return to == ClassWeb3DeFi
 		default:
 			if strings.Contains(strings.ToUpper(string(from)), "ESCAPE") {
 				return to == ClassLateralMovement || to == ClassPrivEsc
@@ -778,7 +794,10 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			if strings.EqualFold(target.State, "consumed") || tb.isChainSettledLocked(target.ID) || stepUsed[target.ID] || (readyGoalSeen[target.ID] && !isTrivial) {
 				continue
 			}
-			// Bounded DFS to build up to 5 prerequisite compositional steps (6+ hops total) -> target
+			// Bounded DFS to build up to 5 prerequisite compositional steps (6+ hops total) -> target.
+			// Prefer the longest prefix that satisfies target.Requires so a deeper unsatisfied path
+			// never shadows a shorter valid compositional chain.
+			var bestValidPrefix []Primitive
 			var bestPrefix []Primitive
 			var dfs func(cur PrimitiveClass, curPrim Primitive, path []Primitive, used map[string]bool)
 			dfs = func(cur PrimitiveClass, curPrim Primitive, path []Primitive, used map[string]bool) {
@@ -797,7 +816,11 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 					nextPath := make([]Primitive, 0, len(path)+1)
 					nextPath = append(nextPath, cand)
 					nextPath = append(nextPath, path...)
-					if len(nextPath) > len(bestPrefix) {
+					if okReq, _ := requiresSatisfiedBy(target, nextPath); okReq {
+						if len(nextPath) > len(bestValidPrefix) {
+							bestValidPrefix = nextPath
+						}
+					} else if len(nextPath) > len(bestPrefix) {
 						bestPrefix = nextPath
 					}
 					used[cand.ID] = true
@@ -806,24 +829,23 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 				}
 			}
 			dfs(target.Class, target, nil, map[string]bool{target.ID: true})
-			if len(bestPrefix) > 0 {
-				if okReq, missingReqs := requiresSatisfiedBy(target, bestPrefix); okReq {
-					appendCompositional(target, bestPrefix)
-				} else {
-					alreadyInc := false
-					for _, ic := range incompleteChains {
-						if ic.GoalPrimitive.ID == target.ID {
-							alreadyInc = true
-							break
-						}
+			if len(bestValidPrefix) > 0 {
+				appendCompositional(target, bestValidPrefix)
+			} else if len(bestPrefix) > 0 {
+				_, missingReqs := requiresSatisfiedBy(target, bestPrefix)
+				alreadyInc := false
+				for _, ic := range incompleteChains {
+					if ic.GoalPrimitive.ID == target.ID {
+						alreadyInc = true
+						break
 					}
-					if !alreadyInc {
-						incompleteChains = append(incompleteChains, IncompleteExploitChain{
-							GoalPrimitive:           target,
-							SatisfiedSteps:          bestPrefix,
-							UnsatisfiedRequirements: missingReqs,
-						})
-					}
+				}
+				if !alreadyInc {
+					incompleteChains = append(incompleteChains, IncompleteExploitChain{
+						GoalPrimitive:           target,
+						SatisfiedSteps:          bestPrefix,
+						UnsatisfiedRequirements: missingReqs,
+					})
 				}
 			}
 		}

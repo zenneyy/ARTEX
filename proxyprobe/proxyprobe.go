@@ -10,12 +10,14 @@ package proxyprobe
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -208,8 +210,26 @@ func newSocksDialer(u *url.URL) (*socksDialer, error) {
 //
 // probeURL 为空时用 DefaultProbeURL。exitIPURL 非空时额外请求一次
 // 拿出口 IP（SOCKS5 场景下用户最关心「到底走没走代理」）。
+var reProxyURLCreds = regexp.MustCompile(`([a-zA-Z0-9+.-]+://)([^/@\s:]+):([^/@\s]+)@`)
+
+func redactProxyURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if u, err := url.Parse(raw); err == nil && u.User != nil {
+		u.User = url.User("***")
+		return u.String()
+	}
+	return reProxyURLCreds.ReplaceAllString(raw, `${1}***@`)
+}
+
+func redactProxyErr(msg string) string {
+	return config.RedactSecrets(reProxyURLCreds.ReplaceAllString(msg, `${1}***@`))
+}
+
 func Probe(ctx context.Context, proxyURL, probeURL, exitIPURL string) Result {
-	res := Result{Proxy: proxyURL}
+	res := Result{Proxy: redactProxyURL(proxyURL)}
 	if proxyURL == "" {
 		res.OK = true
 		res.Hint = "未配置代理，直连"
@@ -224,7 +244,7 @@ func Probe(ctx context.Context, proxyURL, probeURL, exitIPURL string) Result {
 
 	c, err := clientFor(proxyURL, 20*time.Second)
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = redactProxyErr(err.Error())
 		res.Hint = hintFor(res.Scheme, res.Error)
 		return res
 	}
@@ -232,14 +252,14 @@ func Probe(ctx context.Context, proxyURL, probeURL, exitIPURL string) Result {
 	start := time.Now()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, probeURL, nil)
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = redactProxyErr(err.Error())
 		return res
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := c.Do(req)
 	res.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = redactProxyErr(err.Error())
 		res.Hint = hintFor(res.Scheme, res.Error)
 		return res
 	}
@@ -283,11 +303,18 @@ func fetchExitIP(ctx context.Context, c *http.Client, u string) (string, error) 
 		return "", err
 	}
 	ip := strings.TrimSpace(string(b))
-	// 有些服务返回 {"ip":"1.2.3.4"} 这样的 JSON
-	if i := strings.Index(ip, `"ip"`); i >= 0 {
-		rest := ip[i+4:]
-		if j := strings.Index(rest, `"`); j >= 0 {
-			ip = rest[:j]
+	// 有些服务返回 {"ip":"1.2.3.4"} 或 {"origin":"1.2.3.4"} 这样的 JSON
+	if strings.HasPrefix(ip, "{") {
+		var obj struct {
+			IP     string `json:"ip"`
+			Origin string `json:"origin"`
+		}
+		if json.Unmarshal([]byte(ip), &obj) == nil {
+			if cand := strings.TrimSpace(obj.IP); cand != "" {
+				ip = cand
+			} else if cand := strings.TrimSpace(obj.Origin); cand != "" {
+				ip = cand
+			}
 		}
 	}
 	if len(ip) > 64 {

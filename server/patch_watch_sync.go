@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
@@ -294,6 +295,23 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 				env = append(env, "GIT_ASKPASS="+askFile)
 			}
 		}
+		headArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "ls-remote", "--symref", "--", target, "HEAD")
+		headOut, hErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+			Program: "git",
+			Args:    headArgs,
+			Env:     env,
+			Timeout: 30 * time.Second,
+		})
+		headSHA := ""
+		if hErr == nil {
+			for _, ln := range strings.Split(string(headOut), "\n") {
+				fields := strings.Fields(ln)
+				if len(fields) >= 2 && fields[1] == "HEAD" && reGitHexSHA.MatchString(fields[0]) {
+					headSHA = fields[0]
+					break
+				}
+			}
+		}
 		args := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "ls-remote", "--heads", "--tags", "--", target)
 		rawOut, gErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 			Program: "git",
@@ -301,20 +319,33 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			Env:     env,
 			Timeout: 30 * time.Second,
 		})
-		if gErr != nil {
+		if gErr != nil && headSHA == "" {
 			errMsg := config.RedactSecrets(gErr.Error())
 			store.RecordWatchPollError(ctx, src.ID, errMsg)
 			return nil, fmt.Errorf("%s", errMsg)
 		}
 		lines := strings.Split(strings.TrimSpace(string(rawOut)), "\n")
-		headSHA := ""
-		if len(lines) > 0 {
-			fields := strings.Fields(lines[0])
-			if len(fields) > 0 {
-				headSHA = fields[0]
+		if headSHA == "" && len(lines) > 0 {
+			for _, refPref := range []string{"refs/heads/main", "refs/heads/master"} {
+				for _, ln := range lines {
+					fields := strings.Fields(ln)
+					if len(fields) >= 2 && fields[1] == refPref && reGitHexSHA.MatchString(fields[0]) {
+						headSHA = fields[0]
+						break
+					}
+				}
+				if headSHA != "" {
+					break
+				}
+			}
+			if headSHA == "" {
+				fields := strings.Fields(lines[0])
+				if len(fields) > 0 {
+					headSHA = fields[0]
+				}
 			}
 		}
-		sum := sha256.Sum256(rawOut)
+		sum := sha256.Sum256(append(append([]byte(nil), headOut...), rawOut...))
 		digest = "git:" + hex.EncodeToString(sum[:])
 		if headSHA != "" {
 			versionLabel = headSHA[:minIntPW(len(headSHA), 12)]
@@ -343,21 +374,32 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 						_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: fallbackFetch, Env: env, Timeout: 45 * time.Second})
 					}
 					diffArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "diff", "--no-ext-diff", "--no-textconv", "--unified=3", "--", prevSHA+".."+headSHA)
-					if dOut, dErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: diffArgs, Env: env, Timeout: 20 * time.Second}); dErr == nil && len(dOut) > 0 {
-						const maxDiffBytes = 512 * 1024
-						if len(dOut) > maxDiffBytes {
-							dOut = dOut[:maxDiffBytes]
+					dOut, dErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: diffArgs, Env: env, Timeout: 20 * time.Second})
+					if dErr != nil {
+						deepenArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--depth=100", "--no-tags", "--quiet", "origin", prevSHA, headSHA)
+						if _, dFetchErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: deepenArgs, Env: env, Timeout: 45 * time.Second}); dFetchErr != nil {
+							unshallowArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...), "-C", tmpRepo, "fetch", "--unshallow", "--no-tags", "--quiet", "origin")
+							_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: unshallowArgs, Env: env, Timeout: 60 * time.Second})
 						}
-						diffText = string(dOut)
+						dOut, dErr = sandbox.RunToolExec(ctx, sandbox.ExecRequest{Program: "git", Args: diffArgs, Env: env, Timeout: 20 * time.Second})
+					}
+					if dErr != nil {
+						errMsg := config.RedactSecrets(fmt.Sprintf("git diff failed (%s..%s): %v", prevSHA, headSHA, dErr))
+						store.RecordWatchPollError(ctx, src.ID, errMsg)
+						return nil, fmt.Errorf("%s", errMsg)
+					}
+					if len(dOut) > 0 {
+						const maxDiffBytes = 512 * 1024
+						diffText = truncateUTF8BytesPW(string(dOut), maxDiffBytes)
 					}
 				}
 			}
 		}
 		manifest = map[string]any{
-			"refs_count":   len(lines),
-			"head_sha":     headSHA,
-			"diff_bytes":   len(diffText),
-			"preview":      diffText[:minIntPW(len(diffText), 8192)],
+			"refs_count": len(lines),
+			"head_sha":   headSHA,
+			"diff_bytes": len(diffText),
+			"preview":    truncateUTF8BytesPW(diffText, 262144),
 		}
 	} else {
 		if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
@@ -432,7 +474,7 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			"etag":        resp.Header.Get("ETag"),
 			"chunks":      chunkURLs,
 			"content_b64": "", // Keep lightweight; normalized manifest captured
-			"preview":     string(body[:minIntPW(len(body), 8192)]),
+			"preview":     string(body[:minIntPW(len(body), 262144)]),
 		}
 	}
 
@@ -512,7 +554,8 @@ func (s *Server) dispatchAutoExecutePatchDiff(ctx context.Context, store *db.Pat
 				goals, _ := pt.Store.ListByKind(db.KindGoal, 100)
 				hasOpenGoal := false
 				for _, g := range goals {
-					if g.State != "done" {
+					st := strings.ToLower(strings.TrimSpace(g.State))
+					if st != "done" && st != "met" && st != "closed" && st != "abandoned" {
 						hasOpenGoal = true
 						break
 					}
@@ -527,7 +570,7 @@ func (s *Server) dispatchAutoExecutePatchDiff(ctx context.Context, store *db.Pat
 						"target_url_ref":   src.TargetURLOrRef,
 						"high_signal":      diffEv.HighSignalCount,
 						"regression_count": diffEv.RegressionCount,
-					}, 0, "active", "patch_watch", nil)
+					}, 0, "confirmed", "patch_watch", nil)
 					pt.NotifyCRSEvent("patch_diff", detail)
 					_ = store.UpdateDiffExecutionState(ctx, diffEv.ID, "", "dispatched_parent")
 					if refreshed, gErr := store.GetDiffEvent(ctx, diffEv.ID); gErr == nil && refreshed != nil {
@@ -560,7 +603,7 @@ func (s *Server) dispatchAutoExecutePatchDiff(ctx context.Context, store *db.Pat
 			"target_url_ref":   src.TargetURLOrRef,
 			"high_signal":      diffEv.HighSignalCount,
 			"regression_count": diffEv.RegressionCount,
-		}, 0, "active", "patch_watch", nil)
+		}, 0, "confirmed", "patch_watch", nil)
 	}
 	child.NotifyCRSEvent("patch_diff", detail)
 	if childID, pErr := strconv.ParseInt(child.ID, 10, 64); pErr == nil && childID > 0 {
@@ -571,6 +614,17 @@ func (s *Server) dispatchAutoExecutePatchDiff(ctx context.Context, store *db.Pat
 		return refreshed
 	}
 	return diffEv
+}
+
+func truncateUTF8BytesPW(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func posixSingleQuote(s string) string {

@@ -51,7 +51,7 @@ class HarnessCompilerLoop:
     Closed-loop iterative compiler repair engine for fuzz harnesses.
     """
 
-    def __init__(self, project_dir: str, func_name: str, analysis_data: dict, out_dir: str, is_cpp: bool = False, extra_sources: list = None, sanitizer: str = "", sancov: bool = False):
+    def __init__(self, project_dir: str, func_name: str, analysis_data: dict, out_dir: str, is_cpp: bool = False, extra_sources: list = None, sanitizer: str = "", sancov: bool = False, harness_override: str = "", llm_repair_url: str = ""):
         self.project_dir = os.path.abspath(project_dir)
         self.func_name = func_name
         self.analysis = analysis_data
@@ -61,6 +61,11 @@ class HarnessCompilerLoop:
         self.extra_sources = [os.path.abspath(s) for s in (extra_sources or []) if os.path.exists(s)]
         self.sanitizer = (sanitizer or os.environ.get("ARTEX_SANITIZER_MODE") or "asan+ubsan").strip().lower()
         self.sancov = bool(sancov or os.environ.get("ARTEX_INSTRUMENT_SANCOV", "0") == "1")
+        self.harness_override_code = ""
+        if harness_override and os.path.isfile(harness_override):
+            with open(harness_override, "r", encoding="utf-8", errors="replace") as hf:
+                self.harness_override_code = hf.read()
+        self.llm_repair_url = (llm_repair_url or os.environ.get("ARTEX_LLM_REPAIR_URL") or "").strip()
         self.include_dirs = list(self.analysis.get("include_dirs", []))
         self.object_files = list(self.analysis.get("object_files", []))
         self.definitions = list(self.analysis.get("definitions", []))
@@ -79,12 +84,12 @@ class HarnessCompilerLoop:
         last_compiler_output = ""
 
         for round_idx in range(1, max_rounds + 1):
-            # 1. Synthesize current harness source
-            harness_code = self._generate_harness_source()
+            # 1. Synthesize current harness source (or use LLM-repaired override code)
+            harness_code = self.harness_override_code or self._generate_harness_source()
             with open(self.harness_path, "w", encoding="utf-8") as f:
                 f.write(harness_code)
 
-            # 2. Compile harness with Clang
+            # 2. Compile harness with Clang/GCC
             success, compiler_out = self._compile_harness()
             last_compiler_output = compiler_out
 
@@ -99,8 +104,14 @@ class HarnessCompilerLoop:
                     "compiler_output": compiler_out
                 }
 
-            # 3. Diagnose errors and apply repairs
+            # 3. Diagnose errors and apply deterministic repairs (clearing override if regenerated)
+            self.harness_override_code = ""
             diagnosed_fixes = self._diagnose_and_repair(compiler_out)
+            if not diagnosed_fixes and self.llm_repair_url:
+                llm_code = self._invoke_llm_repair_callback(harness_code, compiler_out, round_idx)
+                if llm_code and llm_code.strip() != harness_code.strip():
+                    self.harness_override_code = llm_code
+                    diagnosed_fixes = ["Applied Go->Python LLM repair callback patch"]
             if not diagnosed_fixes:
                 # No automated repairs could be deduced from this error
                 break
@@ -119,6 +130,34 @@ class HarnessCompilerLoop:
             "repairs_applied": repairs_applied,
             "compiler_output": last_compiler_output
         }
+
+    def _invoke_llm_repair_callback(self, current_code: str, compiler_out: str, round_idx: int) -> str:
+        """Invoke optional HTTP/local Go->Python LLM repair callback on non-trivial API/type errors."""
+        if not self.llm_repair_url:
+            return ""
+        try:
+            import urllib.request
+            payload = json.dumps({
+                "source_file": self.harness_path,
+                "func_name": self.func_name,
+                "original_code": current_code,
+                "diagnostics": compiler_out[-4096:],
+                "attempt": round_idx,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                self.llm_repair_url,
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                body = json.loads(resp.read().decode("utf-8", errors="replace"))
+            repaired = str(body.get("repaired_code") or "").strip()
+            if repaired and "LLVMFuzzerTestOneInput" in repaired:
+                return repaired
+        except Exception:
+            pass
+        return ""
 
     def _generate_harness_source(self) -> str:
         """Generates candidate C/C++ harness source."""
@@ -149,38 +188,61 @@ class HarnessCompilerLoop:
             if lifecycle.get("free_call"):
                 cleanup_lines.append(f"    {lifecycle['free_call']};")
 
-        offset = 0
+        # Two-pass parameter layout: allocate SCALAR_NUMERIC/SCALAR byte slices first so
+        # BUFFER_DATA / BUFFER_SIZE / STRING_PARAM never overlap scalar bytes regardless of param order.
+        scalar_offsets = {}
+        scalar_steps = {}
+        total_scalar_bytes = 0
+        for idx, p in enumerate(params):
+            role = p.get("role", "BUFFER_DATA")
+            p_type = p.get("type", "const uint8_t *")
+            if role in ("SCALAR_NUMERIC", "SCALAR"):
+                p_low = p_type.lower()
+                if "64" in p_low or "long" in p_low or "size_t" in p_low or "double" in p_low:
+                    step = 8
+                elif "16" in p_low or "short" in p_low:
+                    step = 2
+                elif "8" in p_low or "char" in p_low or "bool" in p_low:
+                    step = 1
+                else:
+                    step = 4
+                scalar_offsets[idx] = total_scalar_bytes
+                scalar_steps[idx] = step
+                total_scalar_bytes += step
+                min_size = max(min_size, total_scalar_bytes)
+
+        buf_offset = total_scalar_bytes
         for idx, p in enumerate(params):
             role = p.get("role", "BUFFER_DATA")
             p_name = p.get("name", f"arg_{idx}")
             p_type = p.get("type", "const uint8_t *")
 
-            if role == "STRUCT_POINTER":
+            if role in ("STRUCT_POINTER", "CONTEXT_HANDLE"):
                 if lifecycle.get("has_lifecycle"):
-                    call_args.append("ctx")
+                    call_args.append(f"({p_type})ctx" if p_type and p_type != "void *" else "ctx")
                 else:
                     body_lines.append(f"    {p_type} {p_name} = NULL;")
                     call_args.append(p_name)
             elif role == "BUFFER_DATA":
                 cast = f"({p_type})" if "uint8_t" not in p_type else ""
-                call_args.append(f"{cast}(Data + {offset})")
+                call_args.append(f"{cast}(Data + {buf_offset})")
             elif role == "BUFFER_SIZE":
-                call_args.append(f"Size >= {offset} ? (Size - {offset}) : 0")
+                call_args.append(f"(Size >= {buf_offset} ? (Size - {buf_offset}) : 0)")
             elif role == "STRING_PARAM":
-                body_lines.append(f"    char *str_{idx} = (char *)malloc(Size + 1);")
+                body_lines.append(f"    size_t str_len_{idx} = Size >= {buf_offset} ? (Size - {buf_offset}) : 0;")
+                body_lines.append(f"    char *str_{idx} = (char *)malloc(str_len_{idx} + 1);")
                 body_lines.append(f"    if (!str_{idx}) return 0;")
-                body_lines.append(f"    memcpy(str_{idx}, Data, Size);")
-                body_lines.append(f"    str_{idx}[Size] = '\\0';")
+                body_lines.append(f"    if (str_len_{idx} > 0) memcpy(str_{idx}, Data + {buf_offset}, str_len_{idx});")
+                body_lines.append(f"    str_{idx}[str_len_{idx}] = '\\0';")
                 call_args.append(f"str_{idx}")
                 cleanup_lines.append(f"    free(str_{idx});")
-            elif role == "SCALAR_NUMERIC":
+            elif role in ("SCALAR_NUMERIC", "SCALAR"):
+                sc_off = scalar_offsets[idx]
+                sc_sz = scalar_steps[idx]
                 body_lines.append(f"    {p_type} val_{idx} = 0;")
-                body_lines.append(f"    if (Size >= (size_t){offset} + sizeof({p_type})) {{")
-                body_lines.append(f"        memcpy(&val_{idx}, Data + {offset}, sizeof({p_type}));")
+                body_lines.append(f"    if (Size >= (size_t){sc_off} + sizeof({p_type})) {{")
+                body_lines.append(f"        memcpy(&val_{idx}, Data + {sc_off}, sizeof({p_type}) <= {sc_sz} ? sizeof({p_type}) : {sc_sz});")
                 body_lines.append("    }")
-                step = 8 if any(tok in p_type for tok in ("64", "long", "size_t", "double")) else 4
-                offset += step
-                min_size = max(min_size, offset)
                 call_args.append(f"val_{idx}")
             else:
                 call_args.append("0")
@@ -234,8 +296,12 @@ extern "C" {{
 #if defined(ARTEX_STANDALONE_RUNNER)
 ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_pc(void) {{
     uintptr_t pc = (uintptr_t)__builtin_return_address(0);
-    size_t idx = _artex_sancov_cnt;
-    if (idx < ARTEX_PC_CAP) {{ _artex_sancov_pcs[idx] = pc; _artex_sancov_cnt = idx + 1; }}
+    size_t cnt = _artex_sancov_cnt;
+    _artex_sancov_cnt = cnt + 1;
+    for (size_t i = 0; i < cnt && i < ARTEX_PC_CAP; i++) {{
+        if (_artex_sancov_pcs[i] == pc) return;
+    }}
+    if (cnt < ARTEX_PC_CAP) {{ _artex_sancov_pcs[cnt] = pc; }}
 }}
 ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_pc_guard_init(uint32_t *start, uint32_t *stop) {{
     static uint32_t g = 1;
@@ -265,11 +331,30 @@ ARTEX_NO_SANCOV __attribute__((weak)) void __sanitizer_cov_trace_switch(uint64_t
 }}
 #endif
 #if defined(ARTEX_STANDALONE_RUNNER)
+ARTEX_NO_SANCOV static size_t _artex_unique_pcs(void) {{
+    size_t n = 0;
+    for (size_t i = 0; i < ARTEX_PC_CAP; i++) {{
+        if (_artex_sancov_pcs[i] != 0) n++;
+    }}
+    return n;
+}}
 ARTEX_NO_SANCOV int main(int argc, char **argv) {{
     size_t executed = 0;
+    long requested_runs = -1;
+    int print_pcs = 0;
     for (int ai = 1; ai < argc; ai++) {{
-        if (!argv[ai] || argv[ai][0] == '-') continue;
-        FILE *fp = fopen(argv[ai], "rb");
+        const char *arg = argv[ai];
+        if (!arg) continue;
+        if (strncmp(arg, "-runs=", 6) == 0) {{
+            requested_runs = strtol(arg + 6, NULL, 10);
+            continue;
+        }}
+        if (strcmp(arg, "-print_pcs=1") == 0) {{
+            print_pcs = 1;
+            continue;
+        }}
+        if (arg[0] == '-') continue;
+        FILE *fp = fopen(arg, "rb");
         if (fp) {{
             uint8_t *buf = (uint8_t *)malloc(1048576);
             if (buf) {{
@@ -281,8 +366,30 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
             fclose(fp);
         }}
     }}
+    if (executed == 0) {{
+        long target_runs = requested_runs > 0 ? requested_runs : 1;
+        static const uint8_t probe0[] = {{ 'S', 'A', 'M', 'P', 'L', 'E', 0, 1 }};
+        static const uint8_t probe1[64] = {{ 'A', 'R', 'T', 'E', 'X', 0x7f, 0xff, 0x0a }};
+        static const uint8_t probe2[] = {{ 0x00, 0x01, 0x02, 0x03 }};
+        for (long r = 0; r < target_runs; r++) {{
+            if (r % 3 == 0) LLVMFuzzerTestOneInput(probe0, sizeof(probe0));
+            else if (r % 3 == 1) LLVMFuzzerTestOneInput(probe1, sizeof(probe1));
+            else LLVMFuzzerTestOneInput(probe2, sizeof(probe2));
+            executed++;
+        }}
+    }}
     if (_artex_cmp_fp) fclose(_artex_cmp_fp);
-    printf("cov: %zu ft: %zu Done %zu runs in 0 second(s)\\n", _artex_sancov_cnt, _artex_sancov_cnt, executed);
+    if (print_pcs) {{
+        for (size_t i = 0; i < ARTEX_PC_CAP; i++) {{
+            if (_artex_sancov_pcs[i] != 0) {{
+                fprintf(stderr, "NEW_PC: 0x%lx\\n", (unsigned long)_artex_sancov_pcs[i]);
+            }}
+        }}
+    }}
+    size_t uniq_cov = _artex_unique_pcs();
+    size_t feat_cnt = _artex_sancov_cnt > uniq_cov ? _artex_sancov_cnt : uniq_cov;
+    fprintf(stderr, "cov: %zu ft: %zu Done %zu runs in 0 second(s)\\n", uniq_cov, feat_cnt, executed);
+    printf("cov: %zu ft: %zu Done %zu runs in 0 second(s)\\n", uniq_cov, feat_cnt, executed);
     return 0;
 }}
 #endif
@@ -303,7 +410,7 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
         flags = list(base_map.get(mode, base_map["asan+ubsan"]))
         if not has_fuzzer:
             flags.append("-DARTEX_STANDALONE_RUNNER=1")
-        if self.sancov:
+        if self.sancov or not has_fuzzer:
             flags.append("-DARTEX_ENABLE_CMP_LOG=1")
             flags.append("-fsanitize-coverage=trace-pc-guard,trace-cmp" if is_clang else "-fsanitize-coverage=trace-pc,trace-cmp")
         return flags
@@ -444,6 +551,8 @@ def main():
     parser.add_argument("--extra-sources", nargs="*", default=[], help="Extra source or object files")
     parser.add_argument("--sanitizer", default="", help="Sanitizer mode: asan|msan|ubsan|tsan|asan+ubsan")
     parser.add_argument("--sancov", action="store_true", help="Enable trace-pc-guard,trace-cmp instrumentation")
+    parser.add_argument("--harness-override", default="", help="Optional path to pre-repaired harness source (e.g. from Go LLM repair hook)")
+    parser.add_argument("--llm-repair-url", default="", help="Optional HTTP endpoint for Go->Python LLM repair callback")
     parser.add_argument("--out-json", help="Path to write output JSON")
 
     args = parser.parse_args()
@@ -467,6 +576,8 @@ def main():
         extra_sources=args.extra_sources,
         sanitizer=args.sanitizer,
         sancov=args.sancov,
+        harness_override=args.harness_override,
+        llm_repair_url=args.llm_repair_url,
     )
     result = loop.run_repair_loop(max_rounds=args.max_rounds)
 

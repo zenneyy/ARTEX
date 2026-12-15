@@ -13,6 +13,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
+import { statusMeta } from "@/lib/status";
 import type { Activity, PlanReviewState } from "@/lib/types";
 
 // PlanReviewSheet is the task-level “规划纠偏” drawer: it shows the current plan
@@ -23,10 +24,12 @@ export function PlanReviewSheet({
   taskId,
   open,
   onOpenChange,
+  terminal = false,
 }: {
   taskId: string;
   open: boolean;
   onOpenChange: (v: boolean) => void;
+  terminal?: boolean;
 }) {
   const [state, setState] = React.useState<PlanReviewState | null>(null);
   const [items, setItems] = React.useState<Activity[]>([]);
@@ -41,20 +44,31 @@ export function PlanReviewSheet({
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const st = await api.startTaskPlanReview(taskId);
+      let st = await api.getTaskPlanReview(taskId);
+      if (!st.conversation && !terminal) {
+        try {
+          st = await api.startTaskPlanReview(taskId);
+        } catch {
+          // Keep GET snapshot when task turned terminal or chat agent is unavailable.
+        }
+      }
       setState(st);
       if (st.conversation) {
         const r = await api.conversationMessages(st.conversation.id, 0);
         setItems(r.items);
         setCursor(r.cursor);
         setRunning(r.running);
+      } else {
+        setItems([]);
+        setCursor(0);
+        setRunning(false);
       }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "规划纠偏会话加载失败");
     } finally {
       setLoading(false);
     }
-  }, [taskId]);
+  }, [taskId, terminal]);
 
   React.useEffect(() => {
     if (!open) return;
@@ -115,7 +129,7 @@ export function PlanReviewSheet({
             <div className="flex flex-wrap gap-1.5">
               {snap.goals.map((g) => (
                 <Badge key={g.id} variant={g.state === "met" ? "default" : "secondary"} className="max-w-full truncate">
-                  {g.text || `目标 #${g.id}`} · {g.state}
+                  {g.text || `目标 #${g.id}`} · {statusMeta("goal", g.state).label}
                 </Badge>
               ))}
               {snap.goals.length === 0 && <span className="text-muted-foreground text-xs">暂无目标</span>}
@@ -135,7 +149,7 @@ export function PlanReviewSheet({
                     ) : it.state === "paused" ? (
                       <PauseIcon className="size-3" />
                     ) : null}
-                    {it.state}
+                    {statusMeta("intent", it.state).label}
                   </Badge>
                   <span className="min-w-0 truncate" title={it.summary}>
                     {it.summary}
@@ -185,19 +199,22 @@ export function PlanReviewSheet({
           <Textarea
             value={text}
             onChange={(e) => setText(e.target.value)}
+            disabled={terminal}
             onKeyDown={(e) => {
               if (shouldSubmitOnKey(e, sendMode)) {
                 e.preventDefault();
                 void send();
               }
             }}
-            placeholder="例如：先停掉低价值方向，把权限提升优先级提到 9；另外补一条未授权访问 /api/admin 的方向"
+            placeholder={terminal ? "任务已结束，当前为只读回看模式" : "例如：先停掉低价值方向，把权限提升优先级提到 9；另外补一条未授权访问 /api/admin 的方向"}
             rows={3}
             className="resize-none"
           />
           <div className="mt-2 flex items-center justify-between">
-            <span className="text-muted-foreground text-xs">规划助手可读写本任务计划，但不会执行目标操作。</span>
-            <Button size="sm" onClick={() => void send()} disabled={!text.trim() || sending || !convId}>
+            <span className="text-muted-foreground text-xs">
+              {terminal ? "任务已结束：仅可查看历史规划态势与对话。" : "规划助手可读写本任务计划，但不会执行目标操作。"}
+            </span>
+            <Button size="sm" onClick={() => void send()} disabled={terminal || !text.trim() || sending || !convId}>
               {sending ? <Spinner data-icon="inline-start" /> : <SendIcon className="size-4" />}
               发送
             </Button>

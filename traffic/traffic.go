@@ -188,7 +188,10 @@ type Traffic struct {
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
-	upstream atomic.Pointer[url.URL]
+	upstream          atomic.Pointer[url.URL]
+	upstreamBridgeMu  sync.Mutex
+	upstreamBridgeLn  net.Listener
+	upstreamBridgeURL atomic.Pointer[url.URL]
 
 	pool                 atomic.Pointer[selector]
 	poolSetMu            sync.Mutex
@@ -277,7 +280,7 @@ func Open(dir, addr string) (*Traffic, error) {
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
 		Addr:        addr,
-		SslInsecure: true,
+		SslInsecure: os.Getenv("ARTEX_TRAFFIC_SSL_INSECURE") == "1",
 		CaRootPath:  filepath.Join(dir, "_ca"),
 	})
 	if err != nil {
@@ -317,6 +320,9 @@ func Open(dir, addr string) (*Traffic, error) {
 				u, _ := url.Parse(strictBlockProxy)
 				return u, nil
 			}
+		}
+		if bu := t.upstreamBridgeURL.Load(); bu != nil {
+			return bu, nil
 		}
 		return t.upstream.Load(), nil
 	})
@@ -428,6 +434,12 @@ func (t *Traffic) ProxyAddr() string {
 // AuthenticatedProxyAddr returns the proxy URL with per-boot credentials embedded
 // for trusted agent/toolchain subprocesses (HTTP_PROXY / WebFetchProxy / Playwright).
 func (t *Traffic) AuthenticatedProxyAddr() string {
+	return t.AuthenticatedProxyAddrForTask(0)
+}
+
+// AuthenticatedProxyAddrForTask returns the authenticated proxy URL optionally
+// tagged with +t<taskID> so per-task flows attribute accurately back to taskID.
+func (t *Traffic) AuthenticatedProxyAddrForTask(taskID int64) string {
 	base := t.ProxyAddr()
 	u, err := url.Parse(base)
 	if err != nil {
@@ -437,6 +449,9 @@ func (t *Traffic) AuthenticatedProxyAddr() string {
 	user, pass := t.proxyUser, t.proxyPass
 	t.authMu.RUnlock()
 	if user != "" && pass != "" {
+		if taskID > 0 {
+			user = fmt.Sprintf("%s+t%d", user, taskID)
+		}
 		u.User = url.UserPassword(user, pass)
 	}
 	return u.String()
@@ -484,12 +499,16 @@ func (t *Traffic) authenticateAndFilterProxyRequest(res http.ResponseWriter, req
 	}
 	if hasTask && req.RemoteAddr != "" {
 		if tid, perr := strconv.ParseInt(strings.TrimSpace(taskTag), 10, 64); perr == nil && tid > 0 {
-			if t.flowTaskCount.Add(1) > 4096 {
-				t.flowTaskByRemoteAddr.Range(func(k, _ any) bool {
-					t.flowTaskByRemoteAddr.Delete(k)
-					return false
-				})
-				t.flowTaskCount.Add(-1)
+			if _, existed := t.flowTaskByRemoteAddr.Load(req.RemoteAddr); !existed {
+				if t.flowTaskCount.Add(1) > 4096 {
+					t.flowTaskByRemoteAddr.Range(func(k, _ any) bool {
+						if _, loaded := t.flowTaskByRemoteAddr.LoadAndDelete(k); loaded {
+							t.flowTaskCount.Add(-1)
+							return false
+						}
+						return true
+					})
+				}
 			}
 			t.flowTaskByRemoteAddr.Store(req.RemoteAddr, tid)
 		}
@@ -528,6 +547,7 @@ func (t *Traffic) ProxyPoolEnabled() bool {
 // itself, so socks5 works uniformly here regardless of the target tool.
 func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if strings.TrimSpace(raw) == "" {
+		t.closeUpstreamBridge()
 		t.upstream.Store(nil)
 		return nil
 	}
@@ -544,7 +564,94 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if err := t.verifyUpstreamTLSIfHTTPS(u); err != nil {
 		return err
 	}
+	if strings.EqualFold(u.Scheme, "https") {
+		if err := t.startUpstreamTLSBridge(u); err != nil {
+			return err
+		}
+	} else {
+		t.closeUpstreamBridge()
+	}
 	t.upstream.Store(u)
+	return nil
+}
+
+func (t *Traffic) closeUpstreamBridge() {
+	t.upstreamBridgeMu.Lock()
+	ln := t.upstreamBridgeLn
+	t.upstreamBridgeLn = nil
+	t.upstreamBridgeURL.Store(nil)
+	t.upstreamBridgeMu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
+}
+
+func (t *Traffic) startUpstreamTLSBridge(u *url.URL) error {
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	targetAddr := net.JoinHostPort(u.Hostname(), port)
+	serverName := u.Hostname()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return fmt.Errorf("start verified upstream TLS bridge: %w", err)
+	}
+	bridgeURL := &url.URL{
+		Scheme: "http",
+		User:   u.User,
+		Host:   ln.Addr().String(),
+	}
+
+	t.upstreamBridgeMu.Lock()
+	prev := t.upstreamBridgeLn
+	t.upstreamBridgeLn = ln
+	t.upstreamBridgeURL.Store(bridgeURL)
+	t.upstreamBridgeMu.Unlock()
+	if prev != nil {
+		_ = prev.Close()
+	}
+
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(clientConn net.Conn) {
+				defer clientConn.Close()
+				tlsCfg := &tls.Config{
+					MinVersion: tls.VersionTLS12,
+					ServerName: serverName,
+					RootCAs:    t.UpstreamCACertPool(),
+				}
+				d := &net.Dialer{Timeout: 10 * time.Second}
+				upConn, derr := tls.DialWithDialer(d, "tcp", targetAddr, tlsCfg)
+				if derr != nil {
+					return
+				}
+				defer upConn.Close()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(upConn, clientConn)
+					if tc, ok := upConn.NetConn().(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+				}()
+				go func() {
+					defer wg.Done()
+					_, _ = io.Copy(clientConn, upConn)
+					if tc, ok := clientConn.(*net.TCPConn); ok {
+						_ = tc.CloseWrite()
+					}
+				}()
+				wg.Wait()
+			}(c)
+		}
+	}()
 	return nil
 }
 
@@ -593,9 +700,11 @@ func (t *Traffic) SetUpstreamCACert(pemPath string) error {
 	t.upstreamCAPool.Store(pool)
 	t.upstreamCAFile.Store(clean)
 
-	// Materialize a combined certs-only bundle (MITM CA + Upstream CA) for NODE_EXTRA_CA_CERTS / SSL_CERT_FILE.
+	// Materialize a combined certs-only bundle (base MITM CA + Upstream CA) for NODE_EXTRA_CA_CERTS / SSL_CERT_FILE.
+	// Always read base mitmproxy-ca-cert.pem (never t.CACertPath()) so repeated calls never recursively duplicate.
+	baseCAPath := filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
 	var combined bytes.Buffer
-	if mitmPEM, mErr := os.ReadFile(t.CACertPath()); mErr == nil {
+	if mitmPEM, mErr := os.ReadFile(baseCAPath); mErr == nil {
 		combined.Write(mitmPEM)
 		if !bytes.HasSuffix(mitmPEM, []byte("\n")) {
 			combined.WriteByte('\n')
@@ -614,24 +723,14 @@ func (t *Traffic) UpstreamCACertPool() *x509.CertPool {
 	return t.upstreamCAPool.Load()
 }
 
-func isLoopbackHostname(host string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "localhost" {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
-}
-
 func (t *Traffic) verifyUpstreamTLSIfHTTPS(u *url.URL) error {
 	if u == nil || !strings.EqualFold(u.Scheme, "https") {
 		return nil
 	}
-	pool := t.UpstreamCACertPool()
-	if pool == nil && isLoopbackHostname(u.Hostname()) {
-		// Explicit loopback-only self-signed fallback for local HTTPS upstream (e.g., localhost Burp TLS).
+	if os.Getenv("ARTEX_TRAFFIC_SSL_INSECURE") == "1" {
 		return nil
 	}
+	pool := t.UpstreamCACertPool()
 	port := u.Port()
 	if port == "" {
 		port = "443"
@@ -765,9 +864,15 @@ func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
 	}
+	t.closeUpstreamBridge()
 	if t.proxy != nil {
 		_ = t.proxy.Close()
 	}
+	t.flowTaskByRemoteAddr.Range(func(k, _ any) bool {
+		t.flowTaskByRemoteAddr.Delete(k)
+		return true
+	})
+	t.flowTaskCount.Store(0)
 	t.reaping.Wait()
 	return t.db.Close()
 }
@@ -885,6 +990,16 @@ func classifyProxyResponseHealth(resp *mproxy.Response) (bad bool, triggerRotate
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+}
+
+func (s *sink) ClientDisconnected(cc *mproxy.ClientConn) {
+	if s == nil || s.t == nil || cc == nil || cc.Conn == nil {
+		return
+	}
+	raddr := cc.Conn.RemoteAddr().String()
+	if _, loaded := s.t.flowTaskByRemoteAddr.LoadAndDelete(raddr); loaded {
+		s.t.flowTaskCount.Add(-1)
+	}
 }
 
 func (s *sink) Requestheaders(f *mproxy.Flow) {
@@ -1121,6 +1236,10 @@ type storedBody struct {
 func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	if len(body) == 0 {
 		return storedBody{}
+	}
+	const maxStoredBlobBytes = 16 << 20
+	if len(body) > maxStoredBlobBytes {
+		body = body[:maxStoredBlobBytes]
 	}
 	text := !isBinaryBody(contentType, body)
 	indexText := func() string {

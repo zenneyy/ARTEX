@@ -14,12 +14,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -31,6 +33,31 @@ import (
 	acperm "github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/transcript"
 )
+
+// IsLocalAuthlessEndpoint reports whether baseURL targets a loopback local inference
+// server (e.g., Ollama, vLLM, llama.cpp, LM Studio) where API keys are optional.
+func IsLocalAuthlessEndpoint(baseURL, model string) bool {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSpace(strings.Trim(strings.TrimSuffix(u.Hostname(), "."), "[]"))
+	if host == "" {
+		return false
+	}
+	lowHost := strings.ToLower(host)
+	if lowHost == "localhost" || strings.HasSuffix(lowHost, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
 
 // Config describes the LLM backend resolved from the environment.
 type Config struct {
@@ -181,11 +208,14 @@ func FromEnv() (Config, bool) {
 	anthKey := os.Getenv("ANTHROPIC_API_KEY")
 	oaiKey := os.Getenv("OPENAI_API_KEY")
 
+	baseEnv := strings.TrimSpace(os.Getenv("ARTEX_LLM_BASE_URL"))
 	if prov == "" {
 		switch {
 		case anthKey != "":
 			prov = "anthropic"
 		case oaiKey != "":
+			prov = "openai"
+		case IsLocalAuthlessEndpoint(baseEnv, os.Getenv("ARTEX_LLM_MODEL")):
 			prov = "openai"
 		default:
 			return Config{}, false
@@ -193,14 +223,14 @@ func FromEnv() (Config, bool) {
 	}
 
 	c := Config{
-		BaseURL: os.Getenv("ARTEX_LLM_BASE_URL"),
+		BaseURL: baseEnv,
 		Model:   os.Getenv("ARTEX_LLM_MODEL"),
 		Proxy:   strings.TrimSpace(os.Getenv("ARTEX_LLM_PROXY")),
 		// 默认流式;ARTEX_LLM_STREAM=false/0/off 显式关闭走非流式。
 		Stream: !isFalsy(os.Getenv("ARTEX_LLM_STREAM")),
 	}
 	switch prov {
-	case "openai":
+	case "openai", "ollama", "vllm", "llamacpp":
 		c.Format = llm.FormatOpenAI
 		c.APIKey = oaiKey
 		if c.Model == "" {
@@ -219,7 +249,7 @@ func FromEnv() (Config, bool) {
 			c.Model = "claude-opus-4-8"
 		}
 	}
-	if c.APIKey == "" {
+	if c.APIKey == "" && !IsLocalAuthlessEndpoint(c.BaseURL, c.Model) {
 		return Config{}, false
 	}
 	return c, true
@@ -315,10 +345,14 @@ func (c Config) NewProvider() (llm.Provider, error) {
 }
 
 func (c Config) newRawProvider(client *http.Client) (llm.Provider, error) {
+	effKey := strings.TrimSpace(c.APIKey)
+	if effKey == "" && IsLocalAuthlessEndpoint(c.BaseURL, c.Model) {
+		effKey = "artex-local-authless"
+	}
 	lc := llm.Config{
 		Format:     c.Format,
 		BaseURL:    c.BaseURL,
-		APIKey:     c.APIKey,
+		APIKey:     effKey,
 		Model:      c.Model,
 		HTTPClient: client,
 	}
@@ -430,7 +464,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
 	}
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	_ = resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(body))
 	resp.ContentLength = int64(len(body))
@@ -463,13 +497,47 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
+var (
+	llmBlockedPortsMu sync.RWMutex
+	llmBlockedPorts   = []int{8787, 5432}
+)
+
+// SetLLMBlockedPorts updates the local control/DB ports rejected by LLM outbound transports.
+func SetLLMBlockedPorts(ports ...int) {
+	seen := make(map[int]bool, len(ports)+2)
+	clean := make([]int, 0, len(ports)+2)
+	for _, p := range ports {
+		if p > 0 && !seen[p] {
+			seen[p] = true
+			clean = append(clean, p)
+		}
+	}
+	for _, d := range []int{8787, 5432} {
+		if !seen[d] {
+			seen[d] = true
+			clean = append(clean, d)
+		}
+	}
+	llmBlockedPortsMu.Lock()
+	llmBlockedPorts = clean
+	llmBlockedPortsMu.Unlock()
+}
+
+func snapshotLLMBlockedPorts() []int {
+	llmBlockedPortsMu.RLock()
+	defer llmBlockedPortsMu.RUnlock()
+	out := make([]int, len(llmBlockedPorts))
+	copy(out, llmBlockedPorts)
+	return out
+}
+
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
 	return quotaAwareHTTPClientWithUA(proxy, sessionHeaderKey, "")
 }
 
 func quotaAwareHTTPClientWithUA(proxy, sessionHeaderKey, userAgent string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.DialContext = sandbox.SSRFProtectedDialContext(false)
+	transport.DialContext = sandbox.SSRFProtectedDialContext(false, snapshotLLMBlockedPorts()...)
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // 留空=直连,不回退 HTTP_PROXY/HTTPS_PROXY 环境变量

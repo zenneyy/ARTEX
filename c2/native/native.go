@@ -61,6 +61,7 @@ type Manager struct {
 	sweepOnce  sync.Once
 	sweepClose sync.Once
 	sweepStop  chan struct{}
+	wg         sync.WaitGroup
 }
 
 type sessionState struct {
@@ -147,7 +148,9 @@ func (m *Manager) StartHTTP(ctx context.Context, listenerID int64) error {
 	}
 	_ = m.pg.SetC2ListenerStatus(listenerID, "running")
 	m.event(listenerID, 0, "info", "listener", "HTTP 监听器已启动: "+addr)
+	m.wg.Add(1)
 	go func() {
+		defer m.wg.Done()
 		err := srv.Serve(ln)
 		close(hl.done)
 		m.mu.Lock()
@@ -206,6 +209,7 @@ func (m *Manager) StopAll() {
 	for _, id := range ids {
 		_ = m.StopHTTP(context.Background(), id)
 	}
+	m.wg.Wait()
 }
 
 // ResumeRunning restarts listeners left in running state after a process restart.
@@ -273,7 +277,9 @@ func (m *Manager) pruneStaleSessions() {
 // startStaleSweeper runs SweepStaleSessions once a minute until StopAll.
 func (m *Manager) startStaleSweeper() {
 	m.sweepOnce.Do(func() {
+		m.wg.Add(1)
 		go func() {
+			defer m.wg.Done()
 			t := time.NewTicker(time.Minute)
 			defer t.Stop()
 			for {
@@ -402,13 +408,6 @@ func (m *Manager) handleRegister(listener *db.C2Listener) http.HandlerFunc {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		m.mu.Lock()
-		err = m.guard.UseNonce(req.Nonce, req.TS)
-		m.mu.Unlock()
-		if err != nil {
-			http.Error(w, "replay", http.StatusUnauthorized)
-			return
-		}
 		// 每个监听器的在内存会话上限：有效载荷被泄露时也不能无限堆内存。
 		m.mu.Lock()
 		live := 0
@@ -422,9 +421,15 @@ func (m *Manager) handleRegister(listener *db.C2Listener) http.HandlerFunc {
 				live++
 			}
 		}
-		m.mu.Unlock()
 		if live >= maxSessionsPerListener {
+			m.mu.Unlock()
 			http.Error(w, "too many sessions", http.StatusTooManyRequests)
+			return
+		}
+		err = m.guard.UseNonce(req.Nonce, req.TS)
+		m.mu.Unlock()
+		if err != nil {
+			http.Error(w, "replay", http.StatusUnauthorized)
 			return
 		}
 		sessionID := randomHex(16)
@@ -529,7 +534,7 @@ func (m *Manager) handlePoll(listener *db.C2Listener) http.HandlerFunc {
 		m.touchSession(sid, s)
 		// 未审批的会话照常续心跳（pending 列表能看到它是活的），但不下发任何任务：
 		// 审批是能力边界，等待审批期间对植入体只表现为「没有任务」。
-		if !s.approved {
+		if !m.sessionApproved(sid) {
 			_ = m.pg.TouchC2Session(s.DBID, s.Remote, "pending")
 			resp, _ := json.Marshal(map[string]any{"ts": time.Now().Unix(), "tasks": []any{}, "pending": true})
 			sealed, serr := protocol.Seal(s.Key, resp)
@@ -615,6 +620,11 @@ func (m *Manager) handleResult(listener *db.C2Listener) http.HandlerFunc {
 			http.Error(w, "replay", http.StatusUnauthorized)
 			return
 		}
+		if !m.sessionApproved(sid) {
+			_ = m.pg.TouchC2Session(s.DBID, s.Remote, "pending")
+			http.Error(w, "session pending approval", http.StatusForbidden)
+			return
+		}
 		m.touchSession(sid, s)
 		_ = m.pg.TouchC2Session(s.DBID, s.Remote, "online")
 		out, truncated := res.Output, res.Truncated
@@ -632,6 +642,13 @@ func (m *Manager) handleResult(listener *db.C2Listener) http.HandlerFunc {
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	}
+}
+
+func (m *Manager) sessionApproved(sid string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.sessions[sid]
+	return ok && s.approved
 }
 
 func (m *Manager) envelopeSeqOK(s *sessionState, sid string, seq int64) bool {

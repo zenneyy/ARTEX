@@ -45,10 +45,10 @@ func TestGenerateAIxCCPackage(t *testing.T) {
 			Trials:       10,
 		},
 		Benchmark: &remediation.BenchmarkReceipt{
-			Passed:          true,
-			TimeDeltaPct:    1.2,
-			RSSDeltaPct:     0.5,
-			Evaluation:      "PASSED_PERFORMANCE_GATE",
+			Passed:       true,
+			TimeDeltaPct: 1.2,
+			RSSDeltaPct:  0.5,
+			Evaluation:   "PASSED_PERFORMANCE_GATE",
 		},
 		Differential: &remediation.DifferentialReport{
 			Status:             "success",

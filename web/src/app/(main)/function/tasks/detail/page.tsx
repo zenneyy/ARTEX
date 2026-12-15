@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -448,6 +449,26 @@ function TaskDetailInner() {
           <span className="hidden sm:inline-flex">
             <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           </span>
+          {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
+          (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ? (
+            <span className="hidden items-center gap-1 md:inline-flex">
+              {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
+                <Badge
+                  variant="outline"
+                  className="font-mono text-xs"
+                  title={task.capability_tier ? `生效能力档位：${task.capability_tier}` : "生效能力等级"}
+                >
+                  L{task.effective_capability_level}
+                  {task.capability_tier ? ` · ${task.capability_tier}` : ""}
+                </Badge>
+              )}
+              {task.effective_stealth_mode && task.effective_stealth_mode !== "off" && (
+                <Badge variant="secondary" className="text-xs">
+                  Stealth:{task.effective_stealth_mode}
+                </Badge>
+              )}
+            </span>
+          ) : null}
           <span className="hidden sm:inline-flex">{canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
@@ -488,8 +509,11 @@ function TaskDetailInner() {
             size="sm"
             variant="outline"
             onClick={() => setPlanReviewOpen(true)}
-            disabled={terminal}
-            title="规划纠偏：调整优先级、暂停/恢复待领意图、纠偏或终止运行中意图，并把新方向作为提案交给规划者"
+            title={
+              terminal
+                ? "查看规划历史与节点快照（终态任务只读）"
+                : "规划纠偏：调整优先级、暂停/恢复待领意图、纠偏或终止运行中意图，并把新方向作为提案交给规划者"
+            }
           >
             <BrainIcon className="size-4" />
             规划纠偏
@@ -598,7 +622,7 @@ function TaskDetailInner() {
           <ReportTab taskId={id} />
         </TabsContent>
       </div>
-      <PlanReviewSheet taskId={id} open={planReviewOpen} onOpenChange={setPlanReviewOpen} />
+      <PlanReviewSheet taskId={id} open={planReviewOpen} onOpenChange={setPlanReviewOpen} terminal={terminal} />
     </Tabs>
   );
 }

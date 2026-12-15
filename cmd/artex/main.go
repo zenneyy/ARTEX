@@ -27,6 +27,7 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/selfupdate"
 	"github.com/Autumn-27/artex/server"
+	"github.com/Autumn-27/artex/telemetry"
 	"github.com/Autumn-27/artex/tlsmgr"
 	"github.com/Autumn-27/artex/traffic"
 	"golang.org/x/net/http2"
@@ -156,6 +157,7 @@ func run() int {
 	defer stop()
 	ctx, shutdown := shutdownContext(sigCtx)
 	defer shutdown(agent.AbortShutdown)
+	telemetry.Init(ctx)
 
 	// Initialize unified execution runner client (sidecar socket/TCP or local sandbox)
 	// before startup env secrets are scrubbed from os.Environ().
@@ -295,10 +297,11 @@ func run() int {
 	}
 
 	log.Println("shutting down...")
-	srv.Close()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	_ = telemetry.Shutdown(shutdownCtx)
+	srv.Close()
 	return code
 }
 

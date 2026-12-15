@@ -14,6 +14,8 @@ import (
 	"log"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 const (
@@ -170,7 +172,7 @@ func (s *Server) applyPeakHold() {
 			log.Printf("[peak-valley] task %s peak_hold 写入失败: %v", t.ID, err)
 			continue
 		}
-		s.engine.Pause(t.ID, fmt.Errorf("LLM 高峰价时段暂停（峰谷调度）"))
+		s.engine.Pause(t.ID, agent.AbortPausedByPeakHold)
 		log.Printf("[peak-valley] task %s 已因高峰价暂停", t.ID)
 	}
 }

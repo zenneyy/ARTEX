@@ -36,6 +36,7 @@ import (
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/proxyprobe"
+	"github.com/Autumn-27/artex/sandbox"
 	"gopkg.in/yaml.v3"
 )
 
@@ -86,6 +87,7 @@ type Manager struct {
 	// startMu 串行化 Start：并发启动（测速自动启动 + 手动「启动并应用策略」）会互相
 	// Stop，把对方刚起来的内核杀掉。
 	startMu    sync.Mutex
+	cfgMu      sync.Mutex
 	dir        string
 	binary     string
 	port       int
@@ -113,8 +115,65 @@ func New(dataDir string) *Manager {
 
 func (m *Manager) Dir() string { return m.dir }
 
+func isAllowedMihomoBinaryName(name string) bool {
+	base := strings.ToLower(strings.TrimSpace(filepath.Base(name)))
+	return strings.HasPrefix(base, "mihomo") || strings.HasPrefix(base, "clash")
+}
+
+// ValidateBinaryPath ensures an explicitly configured mihomo binary path is a
+// regular mihomo/clash executable confined under safe local binary roots
+// (<dataDir>/mihomo, <dataDir>/tools) or a matching PATH binary.
+func (m *Manager) ValidateBinaryPath(configured string) (string, error) {
+	p := strings.TrimSpace(configured)
+	if p == "" {
+		return "", nil
+	}
+	if !isAllowedMihomoBinaryName(p) {
+		return "", fmt.Errorf("非法的 mihomo 二进制文件名 %q", filepath.Base(p))
+	}
+	var roots []string
+	if m != nil && strings.TrimSpace(m.dir) != "" {
+		roots = append(roots, m.dir, filepath.Join(filepath.Dir(m.dir), "tools"))
+	}
+	for _, root := range roots {
+		if resolved, err := sandbox.ResolveConfinedPath(root, p, true); err == nil {
+			if st, serr := os.Stat(resolved); serr == nil && st.Mode().IsRegular() {
+				return resolved, nil
+			}
+		}
+	}
+	// Allow exact PATH lookup match for known mihomo/clash binary names only.
+	if !strings.ContainsAny(p, `/\`) || filepath.IsAbs(p) {
+		base := filepath.Base(p)
+		for _, known := range []string{"mihomo", "mihomo.exe", "clash-meta", "clash-meta.exe", "Clash.Meta", "clash"} {
+			if strings.EqualFold(base, known) {
+				if lp, err := exec.LookPath(known); err == nil {
+					absLP, _ := filepath.Abs(lp)
+					absP, _ := filepath.Abs(p)
+					if !strings.ContainsAny(p, `/\`) || strings.EqualFold(absLP, absP) {
+						if st, serr := os.Stat(absLP); serr == nil && st.Mode().IsRegular() {
+							return absLP, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", fmt.Errorf("mihomo 路径 %q 不在受信任的二进制目录内", configured)
+}
+
 // FindBinary 按「显式配置 → 环境变量 → data/tools → PATH」顺序找 mihomo。
 func (m *Manager) FindBinary(configured string) (string, error) {
+	if strings.TrimSpace(configured) != "" {
+		abs, err := m.ValidateBinaryPath(configured)
+		if err != nil {
+			return "", err
+		}
+		m.mu.Lock()
+		m.binary = abs
+		m.mu.Unlock()
+		return abs, nil
+	}
 	var candidates []string
 	add := func(p string) {
 		p = strings.TrimSpace(p)
@@ -122,8 +181,11 @@ func (m *Manager) FindBinary(configured string) (string, error) {
 			candidates = append(candidates, p)
 		}
 	}
-	add(configured)
-	add(os.Getenv("POJUN_MIHOMO_PATH"))
+	if envPath := strings.TrimSpace(os.Getenv("POJUN_MIHOMO_PATH")); envPath != "" {
+		if safeEnv, err := m.ValidateBinaryPath(envPath); err == nil {
+			add(safeEnv)
+		}
+	}
 	add(filepath.Join(m.dir, "mihomo"))
 	add(filepath.Join(m.dir, "mihomo.exe"))
 	add(filepath.Join(filepath.Dir(m.dir), "tools", "mihomo"))
@@ -141,9 +203,6 @@ func (m *Manager) FindBinary(configured string) (string, error) {
 			m.mu.Unlock()
 			return abs, nil
 		}
-	}
-	if configured != "" {
-		return "", fmt.Errorf("配置的 mihomo 路径不存在: %s", configured)
 	}
 	return "", fmt.Errorf("未找到 mihomo 内核：可点「安装 mihomo」自动下载，或把 mihomo 放到 %s，或设置 POJUN_MIHOMO_PATH", filepath.Join(m.dir, "mihomo"))
 }
@@ -370,6 +429,51 @@ func (m *Manager) writeConfig(yamlText string, port int, opts StartOptions) (str
 		if _, ok := cfg["proxy-providers"]; !ok {
 			return "", fmt.Errorf("不是 Clash 配置：缺少 proxies / proxy-providers")
 		}
+	}
+	// Sanitize proxy-providers: reject/strip local `type: file` entries and internal/SSRF URLs,
+	// and confine any cached provider path inside m.dir/providers.
+	if rawProv, hasProv := cfg["proxy-providers"]; hasProv {
+		provMap, ok := rawProv.(map[string]any)
+		if !ok {
+			delete(cfg, "proxy-providers")
+		} else {
+			cleanProv := make(map[string]any, len(provMap))
+			for name, entry := range provMap {
+				pm, ok := entry.(map[string]any)
+				if !ok {
+					continue
+				}
+				ptype := strings.ToLower(strings.TrimSpace(fmt.Sprint(pm["type"])))
+				if ptype == "file" || (ptype != "http" && ptype != "https") {
+					continue
+				}
+				rawURL, _ := pm["url"].(string)
+				rawURL = strings.TrimSpace(rawURL)
+				if rawURL == "" {
+					continue
+				}
+				if err := sandbox.ValidateExternalURL(context.Background(), rawURL, false, true); err != nil {
+					continue
+				}
+				safeName := sanitizeProviderFilename(name)
+				pm["type"] = "http"
+				pm["path"] = filepath.Join("providers", safeName+".yaml")
+				cleanProv[name] = pm
+			}
+			if len(cleanProv) == 0 {
+				delete(cfg, "proxy-providers")
+			} else {
+				cfg["proxy-providers"] = cleanProv
+			}
+		}
+	}
+	validProxyCount := len(proxyNameSet(cfg))
+	validProviderCount := 0
+	if pm, ok := cfg["proxy-providers"].(map[string]any); ok {
+		validProviderCount = len(pm)
+	}
+	if validProxyCount == 0 && validProviderCount == 0 {
+		return "", fmt.Errorf("Clash 配置无有效出口节点（proxies 或合法外部 proxy-providers 为空）")
 	}
 	cfg["mixed-port"] = port
 	cfg["allow-lan"] = false
@@ -1051,6 +1155,8 @@ func (m *Manager) SwitchNode(ctx context.Context, groupName, nextHealthyNode str
 }
 
 func (m *Manager) promoteGroupToSelectorAndSwitch(ctx context.Context, addr, secret, groupName, nextHealthyNode string) error {
+	m.cfgMu.Lock()
+	defer m.cfgMu.Unlock()
 	m.mu.Lock()
 	cfgPath := m.configPath
 	m.mu.Unlock()
@@ -1238,6 +1344,27 @@ func (m *Manager) RotateHealthyNode(ctx context.Context, groupName, targetHost, 
 	if m.bannedByHost == nil {
 		m.bannedByHost = make(map[string]map[string]time.Time)
 	}
+	// Prune expired bans across hosts to prevent unbounded memory growth.
+	for hk, nodesMap := range m.bannedByHost {
+		for nKey, until := range nodesMap {
+			if !until.After(nowTime) {
+				delete(nodesMap, nKey)
+			}
+		}
+		if len(nodesMap) == 0 && hk != hostKey {
+			delete(m.bannedByHost, hk)
+		}
+	}
+	if len(m.bannedByHost) > 1024 {
+		for hk := range m.bannedByHost {
+			if hk != hostKey {
+				delete(m.bannedByHost, hk)
+				if len(m.bannedByHost) <= 1024 {
+					break
+				}
+			}
+		}
+	}
 	if m.bannedByHost[hostKey] == nil {
 		m.bannedByHost[hostKey] = make(map[string]time.Time)
 	}
@@ -1360,6 +1487,22 @@ func (m *Manager) RotateHealthyNode(ctx context.Context, groupName, targetHost, 
 		}
 	}
 	return bestNode, nil
+}
+
+func sanitizeProviderFilename(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "provider"
+	}
+	return out
 }
 
 func randomSecret() string {

@@ -209,7 +209,18 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 		effOpsecTool = innerTool
 	}
 	if cmd != "" && (effOpsecTool == "Bash" || effOpsecTool == "shell_open" || effOpsecTool == "job_start") {
-		if next, _ := opsec.NormalizeIdentity(cmd); next != cmd {
+		g.mu.Lock()
+		opsecTaskID := g.taskID
+		g.mu.Unlock()
+		opsecHost := ""
+		opsecInput := ev.Input
+		if hasInner {
+			opsecInput = innerInput
+		}
+		if tgs := ExtractTargets(effOpsecTool, opsecInput); len(tgs) > 0 {
+			opsecHost = tgs[0].Host
+		}
+		if next, _ := opsec.NormalizeIdentityForProfile(cmd, opsec.ActiveProfileForTarget(opsecTaskID, opsecHost)); next != cmd {
 			if !hasInner {
 				if raw := rewriteCommandField(ev.Input, "command", next); raw != nil {
 					rewritten = raw

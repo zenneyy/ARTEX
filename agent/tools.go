@@ -317,6 +317,14 @@ type EnrichTrigger interface {
 	ProbeSite(id int64, url string)
 }
 
+// ScopedEnrichTrigger optionally binds per-task RoE, ProgramProfile, and Stealth
+// gates onto asynchronous enrichment jobs while preserving EnrichTrigger mocks.
+type ScopedEnrichTrigger interface {
+	EnrichTrigger
+	ResolveDomainWithGate(id int64, host string, gate func(rawURL string) bool)
+	ProbeSiteWithGate(id int64, url string, gate func(rawURL string) bool)
+}
+
 // WriteCounts breaks down what a worker persisted this run, by node kind, so the
 // engine can log an accurate "wrote back" summary instead of lumping assets and
 // findings under "facts" (record_fact → Facts, insert_assets → Assets,
@@ -697,9 +705,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// negative results) so the planner sees them in one call; full content
 	// via node_detail(id).
 	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
-	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
-	out["findings_total"] = len(vulnNodes)             // 确认漏洞总数（目标判定看它）；明细见 finding_list（最新一窗）
-	out["facts"] = len(factNodes)                      // 探索事实/结论数（含否定结论）
+	out["findings_total"] = len(vulnNodes)
+	if totalFindings, cerr := t.ts.CountByKind(db.KindFinding); cerr == nil && totalFindings > len(vulnNodes) {
+		out["findings_total"] = totalFindings
+	}
+	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000)
+	out["facts"] = len(factNodes)
+	if totalFacts, cerr := t.ts.CountByKind(db.KindFact); cerr == nil && totalFacts > len(factNodes) {
+		out["facts"] = totalFacts
+	}
 	// findings 是任务里最高价值的产物 → 概览带最新一窗（≤10 条，vulnNodes 已按 id 降序即最新在前），
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
@@ -936,8 +950,8 @@ func (t *ToolSet) recordPlanningRound(overviewData map[string]any) {
 	}
 	factCount := 0
 	if t.ts != nil {
-		if facts, ferr := t.ts.ListByKind(db.KindFact, 500); ferr == nil {
-			factCount = len(facts)
+		if _, _, totalFacts, ferr := t.ts.ListByKindPageWithSources(db.KindFact, 0, 1, ""); ferr == nil {
+			factCount = totalFacts
 		}
 	}
 	assetCount := 0
@@ -1716,7 +1730,7 @@ func (t *ToolSet) dispatchBlackboardIntentWithItem(it intentItem, assetID int64,
 
 	// Deduplicate against currently open or running intents (and goal_primitive_id / c2_session_id)
 	// so repeated calls do not flood the frontier with identical directives.
-	existing, _ := t.ts.ListByKind(db.KindIntent, 200)
+	existing, _ := t.ts.ListByKind(db.KindIntent, 2000)
 	for _, n := range existing {
 		if n.State != "open" && n.State != "running" {
 			continue
@@ -2053,7 +2067,7 @@ func chainBridgeAttemptStats(intents []*db.Node, goalID, goalName string) (int, 
 	}
 	count := 0
 	for _, it := range intents {
-		if it == nil || (it.State != "done" && it.State != "failed" && it.State != "exhausted" && it.State != "stopped") {
+		if it == nil || (it.State != "done" && it.State != "failed" && it.State != "exhausted" && it.State != "stopped" && it.State != "blocked" && it.State != "paused") {
 			continue
 		}
 		var ip struct {

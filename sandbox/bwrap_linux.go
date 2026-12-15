@@ -86,8 +86,16 @@ func WrapCommandWithBwrap(workDir string, prog string, args []string) (string, [
 		if rerr != nil || rel == "." || strings.HasPrefix(rel, "..") {
 			return
 		}
-		firstSeg := strings.SplitN(rel, string(os.PathSeparator), 2)[0]
-		mountTarget := filepath.Join(tmpRoot, firstSeg)
+		// Never mount broad shared /tmp/tasks parent directory rw when workDir or args live inside a
+		// nested per-task temp subdir; bind only the exact existing path (or deepest existing parent under clean).
+		mountTarget := clean
+		if _, stErr := os.Lstat(mountTarget); stErr != nil {
+			firstSeg := strings.SplitN(rel, string(os.PathSeparator), 2)[0]
+			if firstSeg == "tasks" || firstSeg == "artex" {
+				return
+			}
+			mountTarget = filepath.Join(tmpRoot, firstSeg)
+		}
 		if boundTmp[mountTarget] {
 			return
 		}

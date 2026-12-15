@@ -24,8 +24,10 @@ import (
 const tracerName = "github.com/Autumn-27/artex"
 
 var (
-	initOnce sync.Once
-	enabled  bool
+	initOnce       sync.Once
+	mu             sync.RWMutex
+	enabled        bool
+	tracerProvider *sdktrace.TracerProvider
 )
 
 // Init installs the OTLP/HTTP tracer provider when explicitly enabled. Safe to
@@ -36,6 +38,9 @@ func Init(ctx context.Context) {
 			return
 		}
 		exporter := strings.ToLower(strings.TrimSpace(os.Getenv("OTEL_TRACES_EXPORTER")))
+		if exporter == "none" {
+			return
+		}
 		endpoint := strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"))
 		if endpoint == "" {
 			endpoint = strings.TrimSpace(os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT"))
@@ -57,12 +62,33 @@ func Init(ctx context.Context) {
 			sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.TraceIDRatioBased(1))),
 		)
 		otel.SetTracerProvider(tp)
+		mu.Lock()
+		tracerProvider = tp
 		enabled = true
+		mu.Unlock()
 	})
 }
 
 // Enabled reports whether an exporter was installed (diagnostics only).
-func Enabled() bool { return enabled }
+func Enabled() bool {
+	mu.RLock()
+	ok := enabled
+	mu.RUnlock()
+	return ok
+}
+
+// Shutdown flushes pending spans and shuts down the installed tracer provider.
+func Shutdown(ctx context.Context) error {
+	mu.Lock()
+	tp := tracerProvider
+	tracerProvider = nil
+	enabled = false
+	mu.Unlock()
+	if tp == nil {
+		return nil
+	}
+	return tp.Shutdown(ctx)
+}
 
 // Start begins a span. With the default no-op provider this is cheap and safe.
 func Start(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {

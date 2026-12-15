@@ -47,12 +47,26 @@ type authWire struct {
 	Token      string `json:"token,omitempty"`
 }
 
-// DBValue 序列化含秘密字段的 JSON（写 tasks.auth_config）。
+// DBValue 序列化含秘密字段的 JSON（写 tasks.auth_config），使用 SealSecret 加密敏感凭据。
 func (a *TaskAuthConfig) DBValue() ([]byte, error) {
 	if a == nil {
 		return nil, nil
 	}
-	return json.Marshal(authWire{TaskAuthConfig: *a, Password: a.Password, TOTPSecret: a.TOTPSecret, Token: a.Token})
+	seal := func(s string) string {
+		if strings.TrimSpace(s) == "" || strings.HasPrefix(s, vaultCipherPrefix) {
+			return s
+		}
+		if out, err := SealSecret(s); err == nil {
+			return out
+		}
+		return s
+	}
+	return json.Marshal(authWire{
+		TaskAuthConfig: *a,
+		Password:       seal(a.Password),
+		TOTPSecret:     seal(a.TOTPSecret),
+		Token:          seal(a.Token),
+	})
 }
 
 // ParseTaskAuth 解析 DB 里的 auth_config；空/nil 返回 nil。解析成功时派生
@@ -75,9 +89,21 @@ func ParseTaskAuth(raw []byte) *TaskAuthConfig {
 		return nil
 	}
 	a := TaskAuthConfig(w.authPlain)
-	a.Password = w.Password
-	a.TOTPSecret = w.TOTPSecret
-	a.Token = w.Token
+	openField := func(s string) string {
+		if s == "" {
+			return ""
+		}
+		if plain, _, err := OpenSecret(s); err == nil {
+			return plain
+		}
+		if strings.HasPrefix(s, vaultCipherPrefix) {
+			return ""
+		}
+		return s
+	}
+	a.Password = openField(w.Password)
+	a.TOTPSecret = openField(w.TOTPSecret)
+	a.Token = openField(w.Token)
 	a.HasPassword = a.Password != ""
 	a.HasTOTP = a.TOTPSecret != ""
 	registerTaskAuthSecrets(&a)

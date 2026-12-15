@@ -71,11 +71,12 @@ func TestRemediationVerifyDualCriteriaTool_Success(t *testing.T) {
 	tmpDir := t.TempDir()
 	srcFile := filepath.Join(tmpDir, "service.c")
 	code := `
-#include <stdio.h>
-int main() {
-    printf("safe\n");
-    return 0;
+#include <string.h>
+void process_input(const char *in, size_t n) {
+    char buf[32];
+    memcpy(buf, in, n);
 }
+int main() { return 0; }
 `
 	if err := os.WriteFile(srcFile, []byte(code), 0o644); err != nil {
 		t.Fatal(err)
@@ -98,7 +99,7 @@ sys.exit(1)
 		"source_file":   srcFile,
 		"pov_script":    povFile,
 		"vuln_class":    "heap-buffer-overflow",
-		"fault_line":    4,
+		"fault_line":    5,
 		"primitive_id":  prim.ID,
 		"build_command": "echo build_ok",
 		"test_command":  "echo unit_tests_passed",

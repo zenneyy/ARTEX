@@ -40,7 +40,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import type { MCPServer, MCPTool, Agent } from "@/lib/types";
+import type { MCPServer, MCPTool, Agent, HexStrikeStatusResponse } from "@/lib/types";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -146,7 +146,7 @@ const mcpPresets: MCPPreset[] = [
     description: "读写指定目录下的文件（默认限定任务数据目录）。",
     transport: "stdio",
     command: "npx",
-    args: "@modelcontextprotocol/server-filesystem /opt/pojun/data",
+    args: "@modelcontextprotocol/server-filesystem /opt/artex/data",
     requires: "需 node ≥ 18；路径按需修改",
   },
   {
@@ -350,9 +350,37 @@ export default function MCPPage() {
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [hexstrike, setHexstrike] = React.useState<HexStrikeStatusResponse | null>(null);
+  const [hexstrikeProbing, setHexstrikeProbing] = React.useState(false);
+  const [hexstrikeUrl, setHexstrikeUrl] = React.useState("");
+
+  const loadHexstrike = React.useCallback(async (probe = false, customUrl?: string) => {
+    setHexstrikeProbing(true);
+    try {
+      const res = await api.hexstrikeStatus({
+        probe,
+        url: customUrl?.trim() || undefined,
+      });
+      setHexstrike(res);
+      if (probe && res.server_probe) {
+        if (res.server_probe.reachable) {
+          toast.success(`HexStrike 回环连通（HTTP ${res.server_probe.status_code ?? 200}）`);
+        } else {
+          toast.warning(`HexStrike 未连通：${res.server_probe.error ?? "连接失败"}`);
+        }
+      }
+    } catch (e) {
+      if (probe) {
+        toast.error(`HexStrike 探测失败：${(e as Error).message}`);
+      }
+    } finally {
+      setHexstrikeProbing(false);
+    }
+  }, []);
 
   const load = React.useCallback(() => {
     api.agents().then(setAgents).catch(() => {});
+    void loadHexstrike(false);
     api
       .mcpServers()
       .then((ss) => {
@@ -365,7 +393,7 @@ export default function MCPPage() {
         );
       })
       .catch(() => {});
-  }, []);
+  }, [loadHexstrike]);
   React.useEffect(() => {
     load();
   }, [load]);
@@ -764,6 +792,83 @@ export default function MCPPage() {
         <p className="text-muted-foreground text-sm">外部 MCP 工具服务器 · 按 Agent 授权可见</p>
       </div>
 
+      {hexstrike && (
+        <Card className="gap-3">
+          <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex flex-wrap items-center gap-2">
+              <CardTitle className="text-base">HexStrike 工具集与回环探测</CardTitle>
+              <Badge variant={hexstrike.available.length > 0 ? "secondary" : "outline"}>
+                可用 {hexstrike.available.length}
+              </Badge>
+              {hexstrike.missing.length > 0 && (
+                <Badge variant="outline" title={hexstrike.missing.join(", ")}>
+                  缺失 {hexstrike.missing.length}
+                </Badge>
+              )}
+              {hexstrike.server_probe?.probed && (
+                <Badge variant={hexstrike.server_probe.reachable ? "secondary" : "destructive"}>
+                  {hexstrike.server_probe.reachable
+                    ? `服务端可达 (${hexstrike.server_probe.status_code ?? 200})`
+                    : `不可达: ${hexstrike.server_probe.error ?? "fail"}`}
+                </Badge>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Input
+                value={hexstrikeUrl}
+                onChange={(e) => setHexstrikeUrl(e.target.value)}
+                placeholder={hexstrike.default_mcp?.url || "http://127.0.0.1:8888"}
+                className="h-8 w-56 font-mono text-xs"
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={hexstrikeProbing}
+                onClick={() => void loadHexstrike(true, hexstrikeUrl)}
+              >
+                <RefreshCwIcon className={`mr-1 size-3.5 ${hexstrikeProbing ? "animate-spin" : ""}`} />
+                {hexstrikeProbing ? "探测中…" : "探测回环"}
+              </Button>
+              {hexstrike.default_mcp?.url && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setEditing(null);
+                    setPresetEnv("");
+                    setPresetTools([]);
+                    setForm({
+                      ...emptyForm,
+                      name: "hexstrike",
+                      transport: (hexstrike.default_mcp.transport as Transport) || "http",
+                      url: hexstrike.default_mcp.url,
+                    });
+                    setTab("config");
+                    setOpen(true);
+                  }}
+                >
+                  <PlusIcon className="mr-1 size-3.5" />
+                  填入 MCP 表单
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+            <span>
+              默认地址：<code className="rounded bg-muted px-1 font-mono">{hexstrike.default_mcp?.url || "—"}</code>
+              （{hexstrike.default_mcp?.transport || "http"}）
+            </span>
+            {Object.keys(hexstrike.groups ?? {}).length > 0 && (
+              <span>
+                分组：{Object.keys(hexstrike.groups).join(" / ")}
+              </span>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       <div className="flex flex-col gap-2">
         <div className="flex items-baseline gap-2">
           <h2 className="font-medium text-sm">常用 MCP 预设</h2>
@@ -862,7 +967,7 @@ export default function MCPPage() {
                     疑似注入 {s.tools_suspicious}
                   </Badge>
                 ) : null}
-                {(s.quarantined || s.tools_changed) ? (
+                {(s.quarantined || s.tools_changed || (s.tools_suspicious ?? 0) > 0) ? (
                   <Button
                     type="button"
                     size="xs"

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -202,19 +203,31 @@ func (t *ToolSet) forgeFindGadgets() actool.CoreTool {
 			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "rop_forge.py")
-			var cmdArgs []string
-			cmdArgs = append(cmdArgs, scriptPath)
-			if in.Binary != "" {
-				cmdArgs = append(cmdArgs, "--binary", in.Binary)
+			var out []byte
+			var err error
+			if in.Binary != "" && shouldUseWSLForTarget(in.Binary) {
+				wslArgs := []string{toWSLPath(scriptPath), "--binary", toWSLPath(in.Binary)}
+				if in.PatternLen > 0 {
+					wslArgs = append(wslArgs, "--pattern-len", strconv.Itoa(in.PatternLen))
+				}
+				if in.FindOffset != "" {
+					wslArgs = append(wslArgs, "--find-offset", in.FindOffset)
+				}
+				out, err = t.runWSLPythonTool(ctx, wslArgs, nil, 120*time.Second)
+			} else {
+				var cmdArgs []string
+				cmdArgs = append(cmdArgs, scriptPath)
+				if in.Binary != "" {
+					cmdArgs = append(cmdArgs, "--binary", in.Binary)
+				}
+				if in.PatternLen > 0 {
+					cmdArgs = append(cmdArgs, "--pattern-len", strconv.Itoa(in.PatternLen))
+				}
+				if in.FindOffset != "" {
+					cmdArgs = append(cmdArgs, "--find-offset", in.FindOffset)
+				}
+				out, err = t.runTaskPythonTool(ctx, "", cmdArgs, nil)
 			}
-			if in.PatternLen > 0 {
-				cmdArgs = append(cmdArgs, "--pattern-len", strconv.Itoa(in.PatternLen))
-			}
-			if in.FindOffset != "" {
-				cmdArgs = append(cmdArgs, "--find-offset", in.FindOffset)
-			}
-
-			out, err := t.runTaskPythonTool(ctx, "", cmdArgs, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("ROP forge failed: %v", err),
@@ -354,30 +367,52 @@ func (t *ToolSet) forgeSynthesizeExploitLayout() actool.CoreTool {
 				binPath = filepath.Join(t.runDir, binPath)
 			}
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "exploit_synth.py")
-			cmdArgs := []string{scriptPath, "--binary", binPath}
-			if strings.TrimSpace(in.FaultPC) != "" {
-				cmdArgs = append(cmdArgs, "--fault-pc", strings.TrimSpace(in.FaultPC))
-			}
-			if in.Offset != nil {
-				cmdArgs = append(cmdArgs, "--offset", strconv.Itoa(*in.Offset))
-			}
-			if strings.TrimSpace(in.BadCharsHex) != "" {
-				cmdArgs = append(cmdArgs, "--bad-chars-hex", strings.TrimSpace(in.BadCharsHex))
-			}
 			outDir := strings.TrimSpace(in.OutDir)
 			if outDir == "" {
 				outDir = t.runDir
 			}
-			if outDir != "" {
-				cmdArgs = append(cmdArgs, "--out-dir", outDir)
+			var out []byte
+			var err error
+			if shouldUseWSLForTarget(binPath) {
+				wslArgs := []string{toWSLPath(scriptPath), "--binary", toWSLPath(binPath)}
+				if strings.TrimSpace(in.FaultPC) != "" {
+					wslArgs = append(wslArgs, "--fault-pc", strings.TrimSpace(in.FaultPC))
+				}
+				if in.Offset != nil {
+					wslArgs = append(wslArgs, "--offset", strconv.Itoa(*in.Offset))
+				}
+				if strings.TrimSpace(in.BadCharsHex) != "" {
+					wslArgs = append(wslArgs, "--bad-chars-hex", strings.TrimSpace(in.BadCharsHex))
+				}
+				if outDir != "" {
+					wslArgs = append(wslArgs, "--out-dir", toWSLPath(outDir))
+				}
+				out, err = t.runWSLPythonTool(ctx, wslArgs, nil, 120*time.Second)
+			} else {
+				cmdArgs := []string{scriptPath, "--binary", binPath}
+				if strings.TrimSpace(in.FaultPC) != "" {
+					cmdArgs = append(cmdArgs, "--fault-pc", strings.TrimSpace(in.FaultPC))
+				}
+				if in.Offset != nil {
+					cmdArgs = append(cmdArgs, "--offset", strconv.Itoa(*in.Offset))
+				}
+				if strings.TrimSpace(in.BadCharsHex) != "" {
+					cmdArgs = append(cmdArgs, "--bad-chars-hex", strings.TrimSpace(in.BadCharsHex))
+				}
+				if outDir != "" {
+					cmdArgs = append(cmdArgs, "--out-dir", outDir)
+				}
+				out, err = t.runTaskPythonTool(ctx, t.runDir, cmdArgs, nil)
 			}
-			out, err := t.runTaskPythonTool(ctx, t.runDir, cmdArgs, nil)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("exploit_synth failed: %v", err), "output": string(out)})
 			}
 			var res map[string]any
 			if jErr := json.Unmarshal(out, &res); jErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+			if ps, ok := res["pov_script"].(string); ok && ps != "" {
+				res["pov_script"] = fromWSLPath(ps)
 			}
 			return jsonResult(res)
 		},

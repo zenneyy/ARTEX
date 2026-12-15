@@ -113,10 +113,11 @@ type CRSRuntime struct {
 	apiCheckpoints       map[string]APIFuzzCheckpointSpec
 	lastPausedAtUnix     int64
 
-	crashPoolOnce sync.Once
-	crashQueue    chan fuzzCrashJob
-	crashSeenMu   sync.Mutex
-	crashQueued   map[string]bool
+	crashPoolOnce    sync.Once
+	crashQueue       chan fuzzCrashJob
+	crashSeenMu      sync.Mutex
+	crashQueued      map[string]bool
+	crashQueuedOrder []string
 
 	recordedC2Mu       sync.Mutex
 	recordedC2Sessions map[int64]bool
@@ -540,7 +541,7 @@ func (r *CRSRuntime) HasQueuedWork() (endpoints, httpSeeds, binarySeeds int) {
 // corpora/fuzzing specs (compiling standalone/libFuzzer JNI harnesses when toolchains exist
 // or feeding seeds into active FuzzManager sessions).
 func (r *CRSRuntime) ConsumeQueuedBinaryTargets(ctx context.Context, limit int) (started []string, consumed []CRSBinaryTarget) {
-	if r == nil || r.paused.Load() {
+	if r == nil || r.paused.Load() || r.FuzzMgr == nil {
 		return nil, nil
 	}
 	targets := r.DrainBinaryTargets(limit)
@@ -551,7 +552,7 @@ func (r *CRSRuntime) ConsumeQueuedBinaryTargets(ctx context.Context, limit int) 
 	workBase := r.WorkRoot()
 	for _, tgt := range targets {
 		consumed = append(consumed, tgt)
-		if r.FuzzMgr == nil || strings.TrimSpace(tgt.Path) == "" {
+		if strings.TrimSpace(tgt.Path) == "" {
 			continue
 		}
 		if ctx == nil {
@@ -1011,6 +1012,7 @@ func (r *CRSRuntime) ensureCrashWorkers() {
 	r.crashPoolOnce.Do(func() {
 		r.crashQueue = make(chan fuzzCrashJob, 64)
 		r.crashQueued = make(map[string]bool)
+		r.crashQueuedOrder = make([]string, 0, 128)
 		const workers = 4
 		for i := 0; i < workers; i++ {
 			go func() {
@@ -1038,13 +1040,33 @@ func (r *CRSRuntime) handleFuzzManagerEvent(kind, sessionID, summary string, pay
 		if crash, ok := payload.(FuzzCrash); ok && r.TaskID > 0 {
 			dedupKey := sessionID + "|" + crash.CrashType + "|" + crash.FaultAddress + "|" + crash.CrashInputPath
 			r.ensureCrashWorkers()
+			const maxCrashQueued = 1024
 			r.crashSeenMu.Lock()
+			if r.crashQueued == nil {
+				r.crashQueued = make(map[string]bool)
+			}
 			already := r.crashQueued[dedupKey]
 			if !already {
-				if len(r.crashQueued) >= 1024 {
-					r.crashQueued = make(map[string]bool)
+				for len(r.crashQueuedOrder) >= maxCrashQueued {
+					oldest := r.crashQueuedOrder[0]
+					r.crashQueuedOrder = r.crashQueuedOrder[1:]
+					delete(r.crashQueued, oldest)
+				}
+				if cap(r.crashQueuedOrder) > maxCrashQueued*2 && len(r.crashQueuedOrder) <= maxCrashQueued {
+					compact := make([]string, len(r.crashQueuedOrder), maxCrashQueued)
+					copy(compact, r.crashQueuedOrder)
+					r.crashQueuedOrder = compact
 				}
 				r.crashQueued[dedupKey] = true
+				r.crashQueuedOrder = append(r.crashQueuedOrder, dedupKey)
+			} else {
+				for i, k := range r.crashQueuedOrder {
+					if k == dedupKey {
+						copy(r.crashQueuedOrder[i:], r.crashQueuedOrder[i+1:])
+						r.crashQueuedOrder[len(r.crashQueuedOrder)-1] = dedupKey
+						break
+					}
+				}
 			}
 			r.crashSeenMu.Unlock()
 			if !already {
@@ -1064,6 +1086,9 @@ func (r *CRSRuntime) handleFuzzManagerEvent(kind, sessionID, summary string, pay
 func (r *CRSRuntime) ingestCrashAsync(sessionID string, crash FuzzCrash) {
 	if r == nil || r.paused.Load() || r.TaskID <= 0 {
 		return
+	}
+	if r.PG != nil && r.PS != nil && !r.PG.HasStore() {
+		r.PG.AttachStore(r.TaskID, r.PS)
 	}
 	reg := TaskCrashRegistry(r.TaskID)
 	cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
@@ -1157,11 +1182,14 @@ func (r *CRSRuntime) AttachPrimitiveStore(ps *db.PrimitiveStore) {
 		return
 	}
 	r.mu.Lock()
+	if r.PG == nil {
+		r.PG = NewPrimitiveGraph()
+	}
 	if r.PS == nil {
 		r.PS = ps
-		if r.TaskID > 0 {
-			r.PG.AttachStore(r.TaskID, ps)
-		}
+	}
+	if r.TaskID > 0 && r.PS != nil && !r.PG.HasStore() {
+		r.PG.AttachStore(r.TaskID, r.PS)
 	}
 	r.mu.Unlock()
 	if r.TaskID > 0 {

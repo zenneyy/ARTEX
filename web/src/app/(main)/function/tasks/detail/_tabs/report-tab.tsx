@@ -85,24 +85,62 @@ export function ReportTab({ taskId }: { taskId: string }) {
             </Button>
           )}
           {report && (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={exporting}
-              onClick={async () => {
-                setExporting(true);
-                try {
-                  await api.downloadTaskDocx(taskId);
-                  toast.success("Word 已开始下载（含证据附件，文件较大请稍候）");
-                } catch (e) {
-                  toast.error(`导出失败：${(e as Error).message}`);
-                } finally {
-                  setExporting(false);
-                }
-              }}
-            >
-              {exporting ? <Spinner data-icon="inline-start" /> : <FileDownIcon />} {exporting ? "导出中…" : "导出 Word"}
-            </Button>
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={exporting}
+                onClick={async () => {
+                  setExporting(true);
+                  try {
+                    await api.downloadTaskDocx(taskId);
+                    toast.success("Word 已开始下载（含证据附件，文件较大请稍候）");
+                  } catch (e) {
+                    toast.error(`导出失败：${(e as Error).message}`);
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+              >
+                {exporting ? <Spinner data-icon="inline-start" /> : <FileDownIcon />} {exporting ? "导出中…" : "导出 Word"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={exporting}
+                onClick={async () => {
+                  setExporting(true);
+                  try {
+                    await api.downloadTaskReport(taskId, "html");
+                    toast.success("HTML 报告已开始下载");
+                  } catch (e) {
+                    toast.error(`导出失败：${(e as Error).message}`);
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+              >
+                HTML
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={exporting}
+                onClick={async () => {
+                  setExporting(true);
+                  try {
+                    await api.downloadTaskReport(taskId, "pdf");
+                    toast.success("PDF 报告已开始下载");
+                  } catch (e) {
+                    toast.error(`导出失败：${(e as Error).message}`);
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+              >
+                PDF
+              </Button>
+            </>
           )}
         </div>
       </CardHeader>

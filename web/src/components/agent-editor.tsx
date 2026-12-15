@@ -77,6 +77,10 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [ttWrapupDefault, setTtWrapupDefault] = React.useState("");
   const [ttTurns, setTtTurns] = React.useState("0");
   const [ttTurnsDefault, setTtTurnsDefault] = React.useState(5);
+  const [customName, setCustomName] = React.useState("");
+  const [customDesc, setCustomDesc] = React.useState("");
+  const [customEnabled, setCustomEnabled] = React.useState(true);
+  const [savingMeta, setSavingMeta] = React.useState(false);
   const [settings, setSettings] = React.useState<Settings | null>(null);
 
   React.useEffect(() => {
@@ -94,6 +98,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       .getAgent(agentKey)
       .then((d) => {
         setDetail(d);
+        setCustomName(d.agent?.name ?? "");
+        setCustomDesc(d.agent?.description ?? "");
+        setCustomEnabled(d.agent?.enabled !== false);
         setPrompt(d.prompt ?? "");
         setVariables(d.variables ?? []);
         setVersions(d.versions ?? []);
@@ -231,13 +238,32 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         patch.run_seconds = Math.max(0, Math.floor(Number(runSecs) || 0));
       }
       if (showWebSearch) patch.web_search = webSearch;
-      if (showInteractiveShell) patch.interactive_shell = interactiveShell;
       if (showLocalExec) patch.local_exec = localExec;
+      if (showInteractiveShell) patch.interactive_shell = localExec ? interactiveShell : false;
       await api.saveAgentConfig(agentKey, patch);
       toast.success("已保存运行配置（立即生效）");
       reload();
+      onSaved?.();
     } catch (e) {
       toast.error(`保存失败：${(e as Error).message}`);
+    }
+  }
+  async function saveCustomMeta() {
+    const trimmed = customName.trim();
+    if (!trimmed) {
+      toast.error("Agent 名称不能为空");
+      return;
+    }
+    setSavingMeta(true);
+    try {
+      await api.updateAgent(agentKey, trimmed, customDesc.trim(), customEnabled);
+      toast.success("已保存自定义 Agent 信息");
+      reload();
+      onSaved?.();
+    } catch (e) {
+      toast.error(`保存失败：${(e as Error).message}`);
+    } finally {
+      setSavingMeta(false);
     }
   }
   // applyVis optimistically updates, persists, and toasts success/failure. On
@@ -388,6 +414,50 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       {/* 配置 + 提示词 */}
       <TabsContent value="prompt" className="min-h-0 flex-1 overflow-y-auto px-4 pb-4">
         <div className="grid gap-4">
+          {isCustom && (
+            <div className="grid gap-3 rounded-md border p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <Label className="font-medium text-xs">自定义 Agent 基本信息</Label>
+                <div className="flex items-center gap-2">
+                  <Label htmlFor="custom-agent-enabled" className="text-muted-foreground text-xs">
+                    {customEnabled ? "已启用" : "已停用"}
+                  </Label>
+                  <Switch
+                    id="custom-agent-enabled"
+                    checked={customEnabled}
+                    onCheckedChange={setCustomEnabled}
+                  />
+                </div>
+              </div>
+              <div className="grid gap-2 sm:grid-cols-2">
+                <div className="grid gap-1">
+                  <Label htmlFor="custom-agent-name" className="text-xs">名称</Label>
+                  <Input
+                    id="custom-agent-name"
+                    className="h-8 text-xs"
+                    value={customName}
+                    onChange={(e) => setCustomName(e.target.value)}
+                    placeholder="Agent 显示名称"
+                  />
+                </div>
+                <div className="grid gap-1">
+                  <Label htmlFor="custom-agent-desc" className="text-xs">描述</Label>
+                  <Input
+                    id="custom-agent-desc"
+                    className="h-8 text-xs"
+                    value={customDesc}
+                    onChange={(e) => setCustomDesc(e.target.value)}
+                    placeholder="一句话描述用途"
+                  />
+                </div>
+              </div>
+              <div>
+                <Button size="sm" variant="outline" disabled={savingMeta} onClick={() => void saveCustomMeta()}>
+                  <SaveIcon /> {savingMeta ? "保存中…" : "保存信息"}
+                </Button>
+              </div>
+            </div>
+          )}
           {(showLLM || showConfig || showWebSearch || showInteractiveShell || showLocalExec) && (
             <div className="grid gap-3 rounded-md border p-3">
               {showLLM && (
@@ -518,7 +588,10 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                   <Switch
                     id="local-exec"
                     checked={localExec}
-                    onCheckedChange={setLocalExec}
+                    onCheckedChange={(checked) => {
+                      setLocalExec(checked);
+                      if (!checked) setInteractiveShell(false);
+                    }}
                   />
                   <div className="grid gap-0.5">
                     <Label htmlFor="local-exec" className="text-sm">本地命令执行</Label>

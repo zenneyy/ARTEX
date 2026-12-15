@@ -174,6 +174,19 @@ def _default_header_value(hname: str) -> str:
     return "artex"
 
 
+def _set_nested_body_field(body: dict, field_path: str, val: object, overwrite: bool = True) -> None:
+    parts = [p for p in str(field_path or "").split(".") if p]
+    if not parts:
+        return
+    cur = body
+    for part in parts[:-1]:
+        if not isinstance(cur.get(part), dict):
+            cur[part] = {}
+        cur = cur[part]
+    if overwrite or parts[-1] not in cur:
+        cur[parts[-1]] = val
+
+
 def init_harness(
     surface: dict,
     base_url: str = "",
@@ -201,10 +214,6 @@ def init_harness(
         ct = ep.get("content_type") or ""
         if ep.get("soap_action"):
             headers.setdefault("SOAPAction", str(ep["soap_action"]))
-        if ct and "Content-Type" not in headers and method in ("POST", "PUT", "PATCH"):
-            headers["Content-Type"] = ct
-        elif not ct and method in ("POST", "PUT", "PATCH") and body:
-            headers.setdefault("Content-Type", "application/json")
 
         query = {}
         path_vars = {}
@@ -220,8 +229,16 @@ def init_harness(
                 path_vars[pname] = str(val)
             elif pin == "header":
                 headers.setdefault(pname, str(val))
-            elif pin == "json" and "." not in pname and pname not in body:
-                body[pname] = val
+            elif pin in ("json", "body"):
+                if not isinstance(body, dict):
+                    body = {}
+                _set_nested_body_field(body, pname, val, overwrite=False)
+
+        supports_body = method in ("POST", "PUT", "PATCH") or (method == "DELETE" and (bool(body) or "json" in ct.lower()))
+        if ct and "Content-Type" not in headers and supports_body:
+            headers["Content-Type"] = ct
+        elif not ct and supports_body and body:
+            headers.setdefault("Content-Type", "application/json")
 
         target_rec = {
             "endpoint_id": ep.get("id") or f"{method}:{path}",
@@ -294,18 +311,28 @@ def apply_repair_feedback(harness: dict, feedback_items: list[dict]) -> dict:
             for hk, hv in fixes["add_headers"].items():
                 target["headers"][hk] = hv
             for fk, fv in fixes["set_fields"].items():
-                # Update body if POST/PUT/PATCH, else query
-                if target["method"] in ("POST", "PUT", "PATCH"):
+                has_body_ctx = (
+                    target["method"] in ("POST", "PUT", "PATCH")
+                    or (
+                        target["method"] == "DELETE"
+                        and (
+                            bool(target.get("body"))
+                            or "json" in str(target.get("headers", {}).get("Content-Type", "")).lower()
+                            or any(p.get("in") in ("json", "form", "body") for p in target.get("parameters", []))
+                        )
+                    )
+                )
+                if has_body_ctx:
                     if not isinstance(target.get("body"), dict):
                         target["body"] = {}
-                    target["body"][fk] = fv
+                    _set_nested_body_field(target["body"], fk, fv, overwrite=True)
                     target["headers"].setdefault("Content-Type", "application/json")
                 else:
                     target.setdefault("query", {})[fk] = str(fv)
                 if not any(p.get("name") == fk for p in target.get("parameters", [])):
                     target.setdefault("parameters", []).append({
                         "name": fk,
-                        "in": "json" if target["method"] in ("POST", "PUT", "PATCH") else "query",
+                        "in": "json" if has_body_ctx else "query",
                         "type": "integer" if isinstance(fv, int) and not isinstance(fv, bool) else "string",
                         "required": True,
                         "default": fv,
@@ -330,17 +357,28 @@ def apply_repair_feedback(harness: dict, feedback_items: list[dict]) -> dict:
 def _render_replay_script(base_url: str) -> str:
     return (
         "#!/usr/bin/env python3\n"
-        "\"\"\"Standalone API Harness PoV Replay Template (reads cookie/token from env).\"\"\"\n"
-        "import json, os, urllib.request\n"
+        "\"\"\"Standalone API Harness PoV Replay Template (reads cookie/token/guard from env).\"\"\"\n"
+        "import json, os, sys, urllib.request\n"
+        "_SKILL_DIR = os.environ.get('ARTEX_SKILL_DIR', '')\n"
+        "_COMMON = os.path.join(_SKILL_DIR, '_common') if _SKILL_DIR else ''\n"
+        "if _COMMON and os.path.isdir(_COMMON) and _COMMON not in sys.path:\n"
+        "    sys.path.insert(0, _COMMON)\n"
+        "try:\n"
+        "    from artex_guard import guarded_urlopen as _urlopen, check_ssrf_url as _check_ssrf\n"
+        "except Exception:\n"
+        "    _urlopen = lambda req, timeout=15, **kw: urllib.request.urlopen(req, timeout=timeout)\n"
+        "    _check_ssrf = lambda u, **kw: None\n"
         f"BASE = os.environ.get('TARGET_BASE', {base_url!r})\n"
         "TOKEN = os.environ.get('ARTEX_API_TOKEN', '')\n"
         "def send(method, path, body=None, headers=None):\n"
+        "    target_url = BASE.rstrip('/') + path\n"
+        "    _check_ssrf(target_url)\n"
         "    hdrs = dict(headers or {})\n"
         "    if TOKEN: hdrs.setdefault('Authorization', f'Bearer {TOKEN}')\n"
         "    data = json.dumps(body).encode() if body is not None else None\n"
         "    if data is not None: hdrs.setdefault('Content-Type', 'application/json')\n"
-        "    req = urllib.request.Request(BASE.rstrip('/') + path, data=data, headers=hdrs, method=method)\n"
-        "    with urllib.request.urlopen(req, timeout=15) as r:\n"
+        "    req = urllib.request.Request(target_url, data=data, headers=hdrs, method=method)\n"
+        "    with _urlopen(req, timeout=15) as r:\n"
         "        return r.status, r.read().decode('utf-8', 'replace')\n"
     )
 

@@ -225,28 +225,42 @@ func (t *ToolSet) patchDraftExploits() actool.CoreTool {
 					seedPatterns = append(seedPatterns, d.Payloads...)
 					if d.DraftKind == "A_unpatched" {
 						findings[i].DraftA = map[string]any{
-							"draft_id":     d.DraftID,
-							"draft_kind":   d.DraftKind,
-							"vuln_class":   d.VulnClass,
-							"target_route": d.TargetRoute,
-							"method":       d.Method,
-							"param":        d.Param,
-							"param_in":     d.ParamIn,
-							"payloads":     d.Payloads,
-							"hypothesis":   d.Hypothesis,
+							"draft_id":         d.DraftID,
+							"draft_kind":       d.DraftKind,
+							"domain":           d.Domain,
+							"vuln_class":       d.VulnClass,
+							"target_route":     d.TargetRoute,
+							"method":           d.Method,
+							"param":            d.Param,
+							"param_in":         d.ParamIn,
+							"payloads":         d.Payloads,
+							"prereq_steps":     d.PrereqSteps,
+							"success_criteria": d.SuccessCriteria,
+							"file_path":        d.FilePath,
+							"symbol_name":      d.SymbolName,
+							"hypothesis":       d.Hypothesis,
+							"call_chain":       findings[i].CallChain,
+							"ast_delta":        findings[i].ASTDelta,
 						}
 					} else {
 						findings[i].DraftB = map[string]any{
-							"draft_id":       d.DraftID,
-							"draft_kind":     d.DraftKind,
-							"vuln_class":     d.VulnClass,
-							"target_route":   d.TargetRoute,
-							"method":         d.Method,
-							"param":          d.Param,
-							"param_in":       d.ParamIn,
-							"payloads":       d.Payloads,
-							"standalone_cmd": d.StandaloneCmd,
-							"hypothesis":     d.Hypothesis,
+							"draft_id":         d.DraftID,
+							"draft_kind":       d.DraftKind,
+							"domain":           d.Domain,
+							"vuln_class":       d.VulnClass,
+							"target_route":     d.TargetRoute,
+							"method":           d.Method,
+							"param":            d.Param,
+							"param_in":         d.ParamIn,
+							"payloads":         d.Payloads,
+							"prereq_steps":     d.PrereqSteps,
+							"success_criteria": d.SuccessCriteria,
+							"standalone_cmd":   d.StandaloneCmd,
+							"file_path":        d.FilePath,
+							"symbol_name":      d.SymbolName,
+							"hypothesis":       d.Hypothesis,
+							"call_chain":       findings[i].CallChain,
+							"ast_delta":        findings[i].ASTDelta,
 						}
 					}
 				}
@@ -255,20 +269,6 @@ func (t *ToolSet) patchDraftExploits() actool.CoreTool {
 				_ = store.SaveDiffAnalysis(ctx, in.DiffEventID, "drafted", "", map[string]any{"draft_count": len(drafts)}, findings)
 			}
 			forwarded := forwardStaticSinksToFuzzers(t, "patch_draft_exploits", seedPatterns, seedSinks, seedRoutes)
-			if t.taskID > 0 {
-				tb := GetTaskBlackboard(t.taskID)
-				for _, p := range seedPatterns {
-					if p != "" {
-						tb.RecordAttemptOutcome(AttemptOutcome{
-							Host:            extractHostFromRawURL(in.TargetBaseURL),
-							EndpointPattern: strings.Join(seedRoutes[:minInt(len(seedRoutes), 1)], ""),
-							ToolName:        "patch_draft_exploits",
-							Directive:       "Drafted patch hypothesis seed: " + p,
-						})
-						break
-					}
-				}
-			}
 
 			return jsonResult(map[string]any{
 				"status":               "drafted",

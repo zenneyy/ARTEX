@@ -105,28 +105,45 @@ def record_compilation(args: list, cwd: str, log_file: str):
         pass
 
 def resolve_compiler(name: str) -> str:
-    """Resolve compiler binary from environment, explicit candidates, or PATH."""
+    """Resolve real compiler binary without recursively invoking this wrapper script."""
     import shutil
-    if os.path.isabs(name) and os.path.isfile(name) and os.access(name, os.X_OK):
+    self_real = os.path.realpath(__file__)
+    self_dir = os.path.dirname(self_real)
+
+    def _is_wrapper(cand: str) -> bool:
+        try:
+            rc = os.path.realpath(cand)
+            if rc == self_real:
+                return True
+            b = os.path.basename(cand).lower()
+            if os.path.dirname(rc) == self_dir and b.startswith("artex-"):
+                return True
+        except Exception:
+            pass
+        return False
+
+    if os.path.isabs(name) and os.path.isfile(name) and os.access(name, os.X_OK) and not _is_wrapper(name):
         return name
     found = shutil.which(name)
-    if found:
+    if found and not _is_wrapper(found):
         return found
     candidates = [
-        os.environ.get("CC" if "++" not in name else "CXX", ""),
         f"/usr/bin/{name}",
         f"/usr/local/bin/{name}",
     ]
+    env_cc = os.environ.get("CC" if "++" not in name else "CXX", "")
+    if env_cc and not _is_wrapper(env_cc):
+        candidates.insert(0, env_cc)
     if "clang" in name:
         candidates.extend(["/usr/bin/clang", "/usr/bin/clang-18", "/usr/bin/clang-17", "/usr/bin/clang-16", "/usr/bin/gcc", "gcc"])
     elif "clang++" in name or "g++" in name:
         candidates.extend(["/usr/bin/clang++", "/usr/bin/clang++-18", "/usr/bin/clang++-17", "/usr/bin/g++", "g++"])
     for c in candidates:
-        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+        if c and os.path.isfile(c) and os.access(c, os.X_OK) and not _is_wrapper(c):
             return c
         if c:
             p = shutil.which(c)
-            if p:
+            if p and not _is_wrapper(p):
                 return p
     return name
 

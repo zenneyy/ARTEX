@@ -253,7 +253,7 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
     if (!canvas) return;
     const pt = scaleComputerCoords(e.clientX, e.clientY, canvas.getBoundingClientRect(), frameSizeRef.current);
     const btn = e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
-    sendWS({ cmd, x: pt.x, y: pt.y, button: btn, click_count: e.detail || 1 });
+    sendWS({ cmd, x: pt.x, y: pt.y, button: btn, buttons: e.buttons ?? 0, click_count: e.detail || 1 });
   };
 
   const dispatchWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
@@ -267,6 +267,10 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
 
   const dispatchKey = (cmd: "key_down" | "key_up", e: React.KeyboardEvent<HTMLCanvasElement>) => {
     if (!interactive) return;
+    // Allow Ctrl+V / Cmd+V to reach the browser's native onPaste handler so clipboard text is sent via insert_text.
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v") {
+      return;
+    }
     e.preventDefault();
     const mods = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
     const text = cmd === "key_down" && e.key.length === 1 && !e.ctrlKey && !e.metaKey && !e.altKey ? e.key : "";

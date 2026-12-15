@@ -225,6 +225,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			if err != nil {
 				return out, err
 			}
+			_ = s.engine.ControlWork(ctx, iid, "cancel")
 			s.cancelWorkerSide(t.ID, t.ExpID, iid)
 			t.NotifyCancelled(iid, summary, reason)
 			out.Deleted = &cleanup
@@ -233,6 +234,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			if _, err := t.Store.SoftDeleteIntent(iid, reason); err != nil {
 				return out, err
 			}
+			_ = s.engine.ControlWork(ctx, iid, "cancel")
 			s.cancelWorkerSide(t.ID, t.ExpID, iid)
 			t.NotifyCancelled(iid, summary, reason)
 			out.State = db.StateIntentDeleted

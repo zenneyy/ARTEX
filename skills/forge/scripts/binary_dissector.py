@@ -166,11 +166,17 @@ def inspect_binary_metadata(binary_path: str) -> dict:
     return meta
 
 
-def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 10) -> list:
+class MissingDependencyError(ImportError):
+    """Raised when a required native analysis module (e.g. capstone) is missing."""
+
+
+def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 10, raise_missing: bool = False) -> list:
     """Disassembles instructions around target_addr using exact ELF/PE virtual address mapping & Capstone."""
     try:
         import capstone
-    except ImportError:
+    except ImportError as exc:
+        if raise_missing:
+            raise MissingDependencyError(f"ModuleNotFoundError: No module named 'capstone' ({exc})") from exc
         return []
 
     try:
@@ -230,19 +236,94 @@ def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 
     instructions = []
     current_addr = target_addr - (offset - start_offset)
 
+    cs_ac_write = getattr(capstone, "CS_AC_WRITE", 2)
+    cs_ac_read = getattr(capstone, "CS_AC_READ", 1)
+    cs_grp_jump = getattr(capstone, "CS_GRP_JUMP", 1)
+    cs_grp_call = getattr(capstone, "CS_GRP_CALL", 2)
+    cs_grp_ret = getattr(capstone, "CS_GRP_RET", 3)
+    cs_grp_branch_rel = getattr(capstone, "CS_GRP_BRANCH_RELATIVE", 7)
+
     for insn in md.disasm(chunk, current_addr):
         is_target = (insn.address == target_addr)
         mnemonic = insn.mnemonic.lower()
+        groups = set(getattr(insn, "groups", []) or [])
+
+        is_ret = (cs_grp_ret in groups) or mnemonic in ("ret", "retq", "retn", "bx")
+        is_call = (cs_grp_call in groups) or mnemonic in ("call", "callq", "bl", "blr", "jal", "jalr")
+        is_branch = (cs_grp_jump in groups) or (cs_grp_branch_rel in groups) or is_call or is_ret or mnemonic.startswith(("j", "b.", "cb", "tb"))
+
+        regs_read = []
+        regs_written = []
+        try:
+            rr, rw = insn.regs_access()
+            regs_read = [insn.reg_name(r) for r in rr if insn.reg_name(r)]
+            regs_written = [insn.reg_name(r) for r in rw if insn.reg_name(r)]
+        except Exception:
+            pass
+
         is_write = False
         is_read = False
-        is_branch = mnemonic.startswith(('j', 'b')) or mnemonic in ['call', 'bl', 'blr', 'ret', 'jal']
+        parsed_operands = []
+        branch_imm_target = None
+        indirect_branch = False
 
-        if mnemonic.startswith(('mov', 'add', 'sub', 'str', 'ldr')):
-            if '[' in insn.op_str:
-                if insn.op_str.strip().startswith('[') or mnemonic.startswith('str'):
+        ops = list(getattr(insn, "operands", []) or [])
+        for op_idx, op in enumerate(ops):
+            op_info = {"index": op_idx}
+            op_acc = getattr(op, "access", 0)
+            if op.type == capstone.CS_OP_REG:
+                rname = insn.reg_name(op.reg)
+                op_info["kind"] = "reg"
+                op_info["reg"] = rname
+                if (is_branch or is_call) and not is_ret:
+                    indirect_branch = True
+            elif op.type == capstone.CS_OP_IMM:
+                op_info["kind"] = "imm"
+                op_info["imm"] = hex(op.imm)
+                if is_branch and not is_ret:
+                    branch_imm_target = op.imm
+            elif op.type == capstone.CS_OP_MEM:
+                mem = op.mem
+                base_n = insn.reg_name(mem.base) if getattr(mem, "base", 0) else ""
+                idx_n = insn.reg_name(mem.index) if getattr(mem, "index", 0) else ""
+                disp = getattr(mem, "disp", 0)
+                op_info["kind"] = "mem"
+                op_info["base"] = base_n
+                op_info["index"] = idx_n
+                op_info["disp"] = disp
+                if (is_branch or is_call) and not is_ret:
+                    indirect_branch = True
+
+                if op_acc & cs_ac_write:
                     is_write = True
-                else:
+                    op_info["access"] = "write"
+                elif op_acc & cs_ac_read:
                     is_read = True
+                    op_info["access"] = "read"
+                else:
+                    # Fallback when arch backend doesn't populate op.access:
+                    # ARM/ARM64/MIPS store mnemonics write mem; x86 dest operand (idx 0) writes mem unless cmp/test.
+                    if mnemonic.startswith(("str", "stp", "stxr", "stlr", "sw", "sb", "sh", "sd", "stos", "push")):
+                        is_write = True
+                        op_info["access"] = "write"
+                    elif mnemonic in ("cmp", "test", "tst", "teq"):
+                        is_read = True
+                        op_info["access"] = "read"
+                    elif op_idx == 0 and arch in ("x86", "x86_64"):
+                        is_write = True
+                        op_info["access"] = "write"
+                    else:
+                        is_read = True
+                        op_info["access"] = "read"
+            parsed_operands.append(op_info)
+
+        primitive_hint = ""
+        if is_write:
+            primitive_hint = "WRITE_WHAT_WHERE"
+        elif is_read and any(o.get("kind") == "mem" and o.get("base") not in ("rsp", "rbp", "esp", "ebp", "sp", "x29") for o in parsed_operands):
+            primitive_hint = "CONTROLLED_READ"
+        elif indirect_branch:
+            primitive_hint = "INDIRECT_CONTROL_FLOW"
 
         instructions.append({
             "address": hex(insn.address),
@@ -252,36 +333,57 @@ def disassemble_with_capstone(binary_path: str, target_addr: int, window: int = 
             "bytes": insn.bytes.hex(),
             "is_target": is_target,
             "is_branch": is_branch,
+            "is_call": is_call,
+            "is_ret": is_ret,
             "is_write": is_write,
-            "is_read": is_read
+            "is_read": is_read,
+            "regs_read": regs_read,
+            "regs_written": regs_written,
+            "operands": parsed_operands,
+            "branch_target": hex(branch_imm_target) if branch_imm_target is not None else "",
+            "indirect_branch": indirect_branch,
+            "primitive_hint": primitive_hint,
         })
 
     return instructions
 
 def extract_branch_targets(instructions: list, target_addr: int) -> dict:
-    """Finds branch target and fallthrough addresses around target_addr."""
+    """Finds branch target and fallthrough addresses around target_addr across x86/ARM/MIPS."""
     find_addr = None
     avoid_addrs = []
 
     for i, insn in enumerate(instructions):
-        if insn["is_branch"] and insn["mnemonic"].startswith('j'):
+        mn = insn["mnemonic"].lower()
+        is_cond_or_jmp = insn.get("is_branch") and not insn.get("is_call") and not insn.get("is_ret")
+        if not is_cond_or_jmp:
+            continue
+        jmp_target = None
+        if insn.get("branch_target"):
+            try:
+                jmp_target = int(insn["branch_target"], 16)
+            except Exception:
+                jmp_target = None
+        if jmp_target is None:
+            for tok in reversed([t.strip() for t in insn["op_str"].split(",")]):
+                if tok.startswith("0x"):
+                    try:
+                        jmp_target = int(tok, 16)
+                        break
+                    except Exception:
+                        pass
+        if jmp_target is None and mn.startswith("j"):
             target_str = insn["op_str"].strip()
             if target_str.startswith("0x"):
                 try:
                     jmp_target = int(target_str, 16)
-                    # Next instruction address is fallthrough
-                    fallthrough = instructions[i + 1]["address_int"] if i + 1 < len(instructions) else None
-
-                    if insn["is_target"]:
-                        find_addr = hex(jmp_target)
-                        if fallthrough:
-                            avoid_addrs.append(hex(fallthrough))
-                    elif not find_addr:
-                        find_addr = hex(jmp_target)
-                        if fallthrough:
-                            avoid_addrs.append(hex(fallthrough))
                 except Exception:
                     pass
+        if jmp_target is not None:
+            fallthrough = instructions[i + 1]["address_int"] if i + 1 < len(instructions) else None
+            if insn["is_target"] or not find_addr:
+                find_addr = hex(jmp_target)
+                if fallthrough and hex(fallthrough) not in avoid_addrs:
+                    avoid_addrs.append(hex(fallthrough))
 
     return {
         "recommended_find_addr": find_addr or hex(target_addr),
@@ -306,7 +408,17 @@ def main():
             target_addr = int(entry_raw, 16) if isinstance(entry_raw, str) and entry_raw.startswith("0x") else int(entry_raw or 0)
         except Exception:
             target_addr = 0
-    insns = disassemble_with_capstone(args.binary, target_addr, args.window)
+    try:
+        insns = disassemble_with_capstone(args.binary, target_addr, args.window, raise_missing=True)
+    except MissingDependencyError as exc:
+        err_res = {
+            "status": "error",
+            "error_class": "sandbox_missing_dep",
+            "missing_dependency": "capstone",
+            "message": str(exc),
+        }
+        print(json.dumps(err_res, indent=2))
+        sys.exit(3)
     branch_info = extract_branch_targets(insns, target_addr)
 
     result = {

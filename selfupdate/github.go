@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -15,12 +16,24 @@ import (
 // 远程代码执行通道，对一个渗透测试平台来说这个口子开不得。
 const Repo = "Autumn-27/artex"
 
-var githubToken string
+var (
+	githubTokenMu sync.RWMutex
+	githubToken   string
+)
 
 // SetGitHubToken sets the GitHub API token used for update checks. An empty
 // string clears it (falls back to anonymous 60 req/hour).
 func SetGitHubToken(token string) {
+	githubTokenMu.Lock()
 	githubToken = strings.TrimSpace(token)
+	githubTokenMu.Unlock()
+}
+
+func getGitHubToken() string {
+	githubTokenMu.RLock()
+	tok := githubToken
+	githubTokenMu.RUnlock()
+	return tok
 }
 
 // latestURL 是 GitHub 的"最新正式版"接口。它会自动跳过 prerelease 和 draft。
@@ -128,8 +141,8 @@ func alternateTag(tag string) string {
 func setAPIHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "artex-selfupdate")
-	if githubToken != "" {
-		req.Header.Set("Authorization", "Bearer "+githubToken)
+	if tok := getGitHubToken(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 }
 

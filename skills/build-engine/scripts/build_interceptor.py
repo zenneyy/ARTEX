@@ -181,6 +181,33 @@ def run_cmake_export(project_dir: str, out_dir: str, extra_args: list) -> str:
         return dest
     return ""
 
+
+def run_meson_export(project_dir: str, out_dir: str, extra_args: list = None) -> str:
+    """Executes Meson setup to configure project and export compile_commands.json."""
+    build_dir = os.path.join(out_dir, "build_meson")
+    os.makedirs(build_dir, exist_ok=True)
+    cmd = ["meson", "setup", build_dir, project_dir]
+    if os.path.exists(os.path.join(build_dir, "meson-private")):
+        cmd.append("--wipe")
+    if extra_args:
+        cmd.extend(extra_args)
+
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    comp_file = os.path.join(build_dir, "compile_commands.json")
+    if not os.path.exists(comp_file) and shutil.which("ninja"):
+        try:
+            comp_res = subprocess.run(["ninja", "-C", build_dir, "-t", "compdb"], capture_output=True, text=True)
+            if comp_res.returncode == 0 and comp_res.stdout.strip().startswith("["):
+                with open(comp_file, "w", encoding="utf-8") as cf:
+                    cf.write(comp_res.stdout)
+        except Exception:
+            pass
+    if os.path.exists(comp_file):
+        dest = os.path.join(out_dir, "compile_commands.json")
+        shutil.copyfile(comp_file, dest)
+        return dest
+    return ""
+
 def run_bear_build(project_dir: str, out_dir: str, build_cmd: list) -> str:
     """Runs a build under bear to generate compile_commands.json."""
     os.makedirs(out_dir, exist_ok=True)
@@ -216,6 +243,10 @@ def main():
     # 1. Try CMake if detected
     if build_type == "cmake" and shutil.which("cmake"):
         compile_db_path = run_cmake_export(project_dir, out_dir, args.extra_cmake_args)
+
+    # 1b. Try Meson setup if detected
+    if not compile_db_path and build_type == "meson" and shutil.which("meson"):
+        compile_db_path = run_meson_export(project_dir, out_dir, args.extra_cmake_args)
 
     # 2. Try Bear if make/autotools and bear is available
     if not compile_db_path and build_type in ["make", "autotools"] and shutil.which("bear"):

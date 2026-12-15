@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -26,6 +27,14 @@ from pathlib import Path
 
 
 URL_RE = re.compile(rb"https?://[A-Za-z0-9.\-_/:?=&%#]{6,180}")
+
+
+def _mask_secret(raw: bytes | str) -> str:
+    txt = raw.decode("ascii", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    txt = txt.strip()
+    if len(txt) <= 8:
+        return "***"
+    return txt[:4] + "***(" + str(len(txt)) + ")"
 SCHEME_RE = re.compile(r'([a-z][a-z0-9+.\-]{1,20})://([A-Za-z0-9.\-_/*{}:]{2,80})')
 SECRET_RE = [
     ("aws_ak", re.compile(rb"A(?:KI|SI)A[0-9A-Z]{16}")),
@@ -395,7 +404,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                     for lbl, pat in SECRET_RE:
                         m = pat.search(ver_val.encode("utf-8", errors="ignore"))
                         if m:
-                            secrets.append({"type": lbl, "file": name, "snippet": m.group(0).decode("ascii", errors="ignore")[:40]})
+                            secrets.append({"type": lbl, "file": name, "snippet": _mask_secret(m.group(0))})
 
             if name == "AndroidManifest.xml" and not manifest_text:
                 if raw.lstrip().startswith(b"<"):
@@ -409,7 +418,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                     if "://" in s:
                         for sm in SCHEME_RE.findall(s):
                             uri = f"{sm[0]}://{sm[1]}"
-                            intent_pocs.append(f"adb shell am start -W -a android.intent.action.VIEW -d '{uri}'")
+                            intent_pocs.append(f"adb shell am start -W -a android.intent.action.VIEW -d {shlex.quote(uri)}")
 
             # Extract embedded endpoints & secrets from DEX / assets / resources
             if name.endswith((".dex", ".json", ".xml", ".js", ".properties", ".so")):
@@ -420,7 +429,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 for lbl, pat in SECRET_RE:
                     m = pat.search(raw)
                     if m:
-                        secrets.append({"type": lbl, "file": name, "snippet": m.group(0).decode("ascii", errors="ignore")[:40]})
+                        secrets.append({"type": lbl, "file": name, "snippet": _mask_secret(m.group(0))})
 
             # Extract native JNI libraries lib/<abi>/*.so for fuzz/Driller pipeline
             if name.startswith("lib/") and name.endswith(".so"):
@@ -584,7 +593,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 if cname.startswith(".") and package_name:
                     cname = package_name + cname
                 exported_components.append({"kind": comp_kind, "name": cname})
-                intent_pocs.append(f"adb shell {tag} '{package_name}/{cname}'")
+                intent_pocs.append(f"adb shell {tag} {shlex.quote(f'{package_name}/{cname}')}")
         for sm_m in re.finditer(r'<data\b([^>]*)>', manifest_text, re.S):
             attrs = sm_m.group(1)
             sm_s = re.search(r'android:scheme="([^"]+)"', attrs)
@@ -593,7 +602,8 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                 sm_h = re.search(r'android:host="([^"]*)"', attrs)
                 hst = sm_h.group(1) if sm_h else "app"
                 if sch and sch not in ("http", "https"):
-                    intent_pocs.append(f"adb shell am start -W -a android.intent.action.VIEW -d '{sch}://{hst or 'app'}/'")
+                    deep_uri = f"{sch}://{hst or 'app'}/"
+                    intent_pocs.append(f"adb shell am start -W -a android.intent.action.VIEW -d {shlex.quote(deep_uri)}")
         for p_block in re.finditer(r'<provider\b([^>]*)>', manifest_text, re.S):
             attrs = p_block.group(1)
             if not re.search(r'android:exported="true"', attrs):
@@ -604,7 +614,7 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
                     auth = auth.strip()
                     if auth:
                         exported_components.append({"kind": "provider", "authorities": auth})
-                        intent_pocs.append(f"adb shell content query --uri content://{auth}/")
+                        intent_pocs.append(f"adb shell content query --uri {shlex.quote(f'content://{auth}/')}")
 
     return {
         "status": "completed",

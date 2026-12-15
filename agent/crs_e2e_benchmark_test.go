@@ -326,17 +326,26 @@ func TestCRS_Full14PhaseBenchmark(t *testing.T) {
 	// Phase 8: Interprocedural CPG Taint
 	cpgTool := ts.cpgScanTaintPaths()
 	targetC := filepath.Join(tmpDir, "vuln.c")
-	_ = os.WriteFile(targetC, []byte("void test(char *s) { char buf[16]; strcpy(buf, s); }"), 0644)
+	_ = os.WriteFile(targetC, []byte("#include <string.h>\nint main(int argc, char **argv) {\n    char buf[16];\n    char *s = argv[1];\n    strcpy(buf, s);\n    return 0;\n}\n"), 0644)
 	inCPG, _ := json.Marshal(map[string]any{
 		"file": targetC,
 		"dir":  tmpDir,
 	})
-	_, _ = cpgTool.Call(ctx, inCPG, nil)
+	resCPG, errCPG := cpgTool.Call(ctx, inCPG, nil)
+	if errCPG != nil || resCPG.IsError {
+		t.Fatalf("Phase 8: CPG scan failed: err=%v out=%s", errCPG, resCPG.Flatten())
+	}
+	if !strings.Contains(resCPG.Flatten(), "strcpy") {
+		t.Errorf("Phase 8: Expected CPG scan output to detect strcpy sink, got: %s", resCPG.Flatten())
+	}
 
-	// Phase 12: Microsecond Concurrency Race
+	// Phase 12: Microsecond Concurrency Race (must reject out-of-scope / missing URL cleanly)
 	raceTool := ts.webTestRaceCondition()
 	if raceTool.Name() != "web_test_race_condition" {
 		t.Errorf("Phase 12: Race tool invalid name: %s", raceTool.Name())
+	}
+	if rRes, rErr := raceTool.Call(ctx, []byte(`{"url":"http://169.254.169.254/latest/meta-data/"}`), nil); rErr == nil && !rRes.IsError && !strings.Contains(strings.ToLower(rRes.Flatten()), "block") {
+		t.Errorf("Phase 12: Expected SSRF/scope block on metadata URL, got: %s", rRes.Flatten())
 	}
 
 	// Phase 13: Central Reasoning Blackboard OODA State

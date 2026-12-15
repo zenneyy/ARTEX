@@ -264,6 +264,8 @@ func (s *Server) initAuthSecurity() {
 	if s.m == nil || s.m.pg == nil {
 		return
 	}
+	// Always hydrate tokenVer and revokedJTIs from PG on every restart, even if already initialized.
+	s.loadTokenVersion()
 	existing, _, err := s.m.pg.GetSetting(authPassKey)
 	if err != nil {
 		return
@@ -343,8 +345,13 @@ func (s *Server) consumeSSETicket(ticket string) bool {
 	if !ok {
 		return false
 	}
-	delete(s.sseTickets, ticket) // strictly single-use
-	return !now.After(exp)
+	if now.After(exp) {
+		delete(s.sseTickets, ticket)
+		return false
+	}
+	// Keep short-lived ticket reusable within TTL so EventSource auto-reconnects
+	// succeed seamlessly without re-minting on transient drops.
+	return true
 }
 
 // errDataSourceUnavailable 是密码相关读操作失败时统一的回复。这些 handler 绝不能
@@ -500,7 +507,13 @@ func (s *Server) loadTokenVersion() {
 }
 
 func (s *Server) bumpTokenVersion() int64 {
+	if s.tokenVer.Load() == 0 {
+		s.loadTokenVersion()
+	}
 	next := s.tokenVer.Add(1)
+	s.authMu.Lock()
+	clear(s.sseTickets)
+	s.authMu.Unlock()
 	if s.m != nil && s.m.pg != nil {
 		_ = s.m.pg.SetSetting(authTokenVerKey, strconv.FormatInt(next, 10))
 	}
@@ -597,6 +610,22 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			!strings.HasSuffix(p, "/upload") && !strings.Contains(p, "/restore") && !strings.Contains(p, "/import") {
 			r.Body = http.MaxBytesReader(w, r.Body, maxDefaultAPIJSON)
 		}
+		// Enforce CSRF Origin / Sec-Fetch-Site validation on browser unsafe methods BEFORE auth-route bypass
+		// so /api/auth/logout, /api/auth/logout-all, /api/auth/change-password, /api/auth/sse-ticket are protected.
+		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") &&
+			r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+			if sfs == "cross-site" {
+				writeErr(w, 403, "CSRF verification failed: cross-site request blocked")
+				return
+			}
+			if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
+				if ou, err := url.Parse(orig); err != nil || !strings.EqualFold(ou.Host, r.Host) {
+					writeErr(w, 403, "CSRF verification failed: origin host mismatch")
+					return
+				}
+			}
+		}
 		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {
 			h.ServeHTTP(w, r)
 			return
@@ -620,21 +649,6 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 		if !s.verifySessionJWT(tok) {
 			writeErr(w, 401, "token 无效或已过期")
 			return
-		}
-		// Enforce CSRF Origin / Sec-Fetch-Site validation on cookie-authenticated unsafe methods.
-		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") &&
-			r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-			if sfs == "cross-site" {
-				writeErr(w, 403, "CSRF verification failed: cross-site request blocked")
-				return
-			}
-			if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
-				if ou, err := url.Parse(orig); err != nil || !strings.EqualFold(ou.Host, r.Host) {
-					writeErr(w, 403, "CSRF verification failed: origin host mismatch")
-					return
-				}
-			}
 		}
 		h.ServeHTTP(w, r)
 	})
@@ -731,7 +745,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	}
 	setAuthCookie(w, r, tok)
 	guard.RecordSecurityEvent("auth", "info", fmt.Sprintf("admin password initialized ip=%s", ip))
-	writeJSON(w, 200, map[string]any{"token": tok})
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // POST /api/auth/change-password — changes the admin password. Requires a valid
@@ -799,7 +813,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.limiter().reset(ip)
 	guard.RecordSecurityEvent("auth", "info", fmt.Sprintf("admin password rotated & prior sessions revoked ip=%s", ip))
-	writeJSON(w, 200, map[string]any{"ok": true, "token": newTok})
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // POST /api/auth/login — validates username/password with sliding-window rate limiting and issues JWT + HttpOnly cookie.
@@ -855,7 +869,7 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	setAuthCookie(w, r, tok)
 	guard.RecordSecurityEvent("auth", "info", fmt.Sprintf("successful login ip=%s", ip))
-	writeJSON(w, 200, map[string]any{"token": tok})
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // POST /api/auth/logout clears the HttpOnly session cookie and revokes the caller JWT's JTI.
@@ -891,7 +905,7 @@ func (s *Server) authSession(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"authenticated": true, "user": "ARTEX", "version": BuildVersion})
 }
 
-// POST /api/auth/sse-ticket mints a single-use, 30s-TTL opaque ticket for EventSource
+// POST /api/auth/sse-ticket mints a short-lived, 30s-TTL opaque ticket for EventSource
 // streams so the 7-day JWT never needs to appear in query strings.
 func (s *Server) authSSETicket(w http.ResponseWriter, r *http.Request) {
 	if !s.verifySessionJWT(extractToken(r)) {

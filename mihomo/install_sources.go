@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/proxyprobe"
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 // 本文件是 mihomo 的「替代安装源」：GitHub Release 资产在很多生产/客户网络里
@@ -46,8 +47,25 @@ var DefaultMirrors = []string{
 
 // installClient 返回不设全局超时的客户端：单次下载按 attempt 窗口控制，
 // 浏览器/网关的 60s 总超时会误杀大文件慢速下载（本机实测 10KB/s）。
+// Attach SSRF-safe dialer and redirect validation so metadata/control-plane targets are blocked.
 func installClient(proxyURL string) (*http.Client, error) {
-	return proxyprobe.ClientFor(strings.TrimSpace(proxyURL), 0)
+	proxyTrimmed := strings.TrimSpace(proxyURL)
+	if proxyTrimmed != "" {
+		if _, err := proxyprobe.Validate(proxyTrimmed); err != nil {
+			return nil, err
+		}
+	}
+	c, err := proxyprobe.ClientFor(proxyTrimmed, 0)
+	if err != nil {
+		return nil, err
+	}
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		return sandbox.ValidateExternalURL(req.Context(), req.URL.String(), false, false, 8787, 5432)
+	}
+	return c, nil
 }
 
 // ensureWritable 在下载前先验证目录可写，把「装到一半才报权限」变成快速失败。
@@ -130,28 +148,46 @@ func (m *Manager) InstallFromFile(src string) (InstallResult, error) {
 	if src == "" {
 		return InstallResult{}, errors.New("本地文件路径为空")
 	}
-	st, err := os.Stat(src)
+	if err := m.ensureWritable(); err != nil {
+		return InstallResult{}, err
+	}
+	roots := []string{m.dir, filepath.Join(filepath.Dir(m.dir), "tools"), os.TempDir()}
+	if customDir := strings.TrimSpace(os.Getenv("ARTEX_MIHOMO_INSTALL_DIR")); customDir != "" {
+		roots = append(roots, customDir)
+	}
+	var resolved string
+	for _, root := range roots {
+		if r, rerr := sandbox.ResolveConfinedPath(root, src, true); rerr == nil {
+			resolved = r
+			break
+		}
+	}
+	if resolved == "" {
+		return InstallResult{}, fmt.Errorf("本地安装包路径 %q 不在受信任的暂存目录内", src)
+	}
+	lowBase := strings.ToLower(filepath.Base(resolved))
+	if !strings.HasPrefix(lowBase, "mihomo") && !strings.HasPrefix(lowBase, "clash") {
+		return InstallResult{}, fmt.Errorf("安装包文件名须以 mihomo 或 clash 开头: %s", filepath.Base(resolved))
+	}
+	st, err := os.Stat(resolved)
 	if err != nil {
 		return InstallResult{}, fmt.Errorf("读取本地安装包失败: %w", err)
 	}
 	if !st.Mode().IsRegular() {
-		return InstallResult{}, fmt.Errorf("不是普通文件: %s", src)
+		return InstallResult{}, fmt.Errorf("不是普通文件: %s", resolved)
 	}
 	if st.Size() > downloadLimit {
 		return InstallResult{}, fmt.Errorf("安装包超过 %dMB 限制", downloadLimit>>20)
 	}
-	if err := m.ensureWritable(); err != nil {
-		return InstallResult{}, err
-	}
-	data, err := os.ReadFile(src)
+	data, err := os.ReadFile(resolved)
 	if err != nil {
 		return InstallResult{}, fmt.Errorf("读取本地安装包失败: %w", err)
 	}
-	payload, err := payloadFromArchive(src, data)
+	payload, err := payloadFromArchive(resolved, data)
 	if err != nil {
 		return InstallResult{}, err
 	}
-	return m.saveInstalledBinary(payload, "", src, "", false)
+	return m.saveInstalledBinary(payload, "", resolved, "", false)
 }
 
 // InstallFromURL 从任意可访问的 URL 安装（内网镜像/自建文件服务）。支持断点续传
@@ -169,6 +205,9 @@ func (m *Manager) InstallFromURL(ctx context.Context, rawURL, wantSHA, proxyURL 
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return InstallResult{}, fmt.Errorf("只支持 http/https 安装包地址: %s", rawURL)
 	}
+	if err := sandbox.ValidateExternalURL(ctx, rawURL, false, false, 8787, 5432); err != nil {
+		return InstallResult{}, fmt.Errorf("安装包 URL 被安全策略拦截: %w", err)
+	}
 	if strings.TrimSpace(wantSHA) == "" {
 		return InstallResult{}, errors.New("远程 URL 安装必须提供 sha256（64 位十六进制）：先在可信环境取到安装包哈希再安装；离线场景请改用「从服务器文件安装」")
 	}
@@ -179,6 +218,7 @@ func (m *Manager) InstallFromURL(ctx context.Context, rawURL, wantSHA, proxyURL 
 	if err != nil {
 		return InstallResult{}, err
 	}
+	defer client.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(ctx, installOverallBudget)
 	defer cancel()
 	data, err := downloadResumable(ctx, client, rawURL, filepath.Join(m.dir, "mihomo.download"))

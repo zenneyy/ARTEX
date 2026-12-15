@@ -35,7 +35,7 @@ var version = "dev"
 
 func main() {
 	var (
-		socketPath  = flag.String("socket", "/run/pojun/hostd.sock", "Unix socket 路径")
+		socketPath  = flag.String("socket", "/run/artex/hostd.sock", "Unix socket 路径")
 		socketMode  = flag.String("socket-mode", "0660", "socket 权限(八进制)")
 		socketGroup = flag.String("socket-group", "", "socket 属组(留空=不改,通常填主服务的运行用户)")
 		check       = flag.Bool("check", false, "自检后退出(不启动服务)")
@@ -45,7 +45,7 @@ func main() {
 	flag.Parse()
 
 	if *showVer {
-		fmt.Println("pojun-hostd", version)
+		fmt.Println("artex-hostd", version)
 		return
 	}
 
@@ -135,7 +135,13 @@ func runInstallAll(mgr hostd.PkgMgr) {
 			fmt.Printf("[skip] %-20s %v\n", tool.ID, err)
 			continue
 		}
-		for job.State != hostd.StateDone && job.State != hostd.StateFailed && job.State != hostd.StateCancelled {
+		var state hostd.State
+		var errMsg string
+		for {
+			state, errMsg = job.SnapshotState()
+			if state == hostd.StateDone || state == hostd.StateFailed || state == hostd.StateCancelled {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				fmt.Printf("[stop] %-20s 收到中断\n", tool.ID)
@@ -143,11 +149,11 @@ func runInstallAll(mgr hostd.PkgMgr) {
 			case <-time.After(500 * time.Millisecond):
 			}
 		}
-		if job.State == hostd.StateDone {
+		if state == hostd.StateDone {
 			fmt.Printf("[ok]   %-20s 完成\n", tool.ID)
 		} else {
 			failed++
-			fmt.Printf("[fail] %-20s %s %s\n", tool.ID, job.State, job.Err)
+			fmt.Printf("[fail] %-20s %s %s\n", tool.ID, state, errMsg)
 		}
 	}
 	fmt.Printf("[hostd] 预装结束：缺失 %d，失败 %d\n", missing, failed)

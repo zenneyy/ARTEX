@@ -65,6 +65,26 @@ func (e *OODALoopEngine) EvaluateForTask(taskID int64, snap BlackboardSnapshot, 
 			dec.TargetSpecialist = RoleFuzzer
 			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on syntax/schema reject: pivot to parser differential & dialect adaptation"
 			return dec
+		case FailWAFBlock, FailFingerprintBlock, FailRateLimited:
+			dec.BreakthroughAction = "pivot_to_burp_manual_repeater_and_oob"
+			dec.TargetSpecialist = RoleExploitArchitect
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on WAF/fingerprint/rate block: switch to HTTP/2/Browser/Burp Repeater & slow pacing"
+			return dec
+		case FailCSPOrSinkBlocked:
+			dec.BreakthroughAction = "pivot_to_burp_manual_repeater_and_oob"
+			dec.TargetSpecialist = RoleExploitArchitect
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on strict CSP/sink block: hunt DOM clobbering, script gadgets, base-uri & cross-origin pivots"
+			return dec
+		case FailOASTBlocked, FailNetworkTimeout, FailRedirectMethodDrop, FailRedirectLoop, FailProtocolOrAppReject:
+			dec.BreakthroughAction = "pivot_to_api_fuzzbrain"
+			dec.TargetSpecialist = RoleFuzzer
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on transport/OAST/protocol failure: switch to timing/differential oracles and protocol downgrade"
+			return dec
+		case FailBuildError, FailMobileHookBlocked, FailToolUnavailable, FailMissingDep:
+			dec.BreakthroughAction = "pivot_to_static_cpg"
+			dec.TargetSpecialist = RoleStaticResearch
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough after build/dep/mobile block: perform deep CPG taint slicing & alternate analyzer synthesis"
+			return dec
 		}
 	}
 	rt := PeekTaskCRSRuntime(taskID)
@@ -73,7 +93,8 @@ func (e *OODALoopEngine) EvaluateForTask(taskID int64, snap BlackboardSnapshot, 
 	hasQueuedWeb := rt != nil && len(rt.SnapshotEndpoints()) > 0
 	hasWebPrimitives := snap.PrimitivesByClass[string(ClassAuthBypass)] > 0 ||
 		snap.PrimitivesByClass[string(ClassSSRFPivot)] > 0 ||
-		snap.PrimitivesByClass[string(ClassInfoLeak)] > 0
+		snap.PrimitivesByClass[string(ClassInfoLeak)] > 0 ||
+		snap.PrimitivesByClass[string(ClassXSS)] > 0
 
 	if (hasAPISessions || hasQueuedWeb || hasWebPrimitives) && !hasBinary &&
 		(dec.BreakthroughAction == "pivot_to_concolic_angr" || dec.BreakthroughAction == "pivot_to_grammar_fuzzing") {
@@ -86,6 +107,11 @@ func (e *OODALoopEngine) EvaluateForTask(taskID int64, snap BlackboardSnapshot, 
 			dec.TargetSpecialist = RoleFuzzer
 			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough: pivot_to_api_fuzzbrain"
 		}
+	} else if hasBinary && !hasAPISessions && !hasQueuedWeb && !hasWebPrimitives &&
+		(dec.BreakthroughAction == "pivot_to_auth_matrix_concurrency" || dec.BreakthroughAction == "pivot_to_burp_manual_repeater_and_oob" || dec.BreakthroughAction == "pivot_to_api_fuzzbrain") {
+		dec.BreakthroughAction = "pivot_to_concolic_angr"
+		dec.TargetSpecialist = RoleDebuggerTriage
+		dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough for pure binary target: pivot_to_concolic_angr"
 	}
 	return dec
 }
@@ -113,8 +139,8 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 		}
 	}
 
-	// 2. High-Priority Decision: Plateau / Stagnation detected (or hard plateau across 5+ stagnant rounds)
-	if snap.Stagnation.IsPlateaued && ((frontierOpen == 0 && runningCount == 0) || snap.Stagnation.ConsecutiveStagnantRounds >= 5 || snap.Stagnation.StagnationScore >= 1.0) {
+	// 2. High-Priority Decision: Plateau / Stagnation detected (break stale unclaimed backlogs cleanly at 3+ rounds)
+	if snap.Stagnation.IsPlateaued && ((frontierOpen == 0 && runningCount == 0) || (runningCount == 0 && snap.Stagnation.ConsecutiveStagnantRounds >= 3) || snap.Stagnation.ConsecutiveStagnantRounds >= 5 || snap.Stagnation.StagnationScore >= 1.0) {
 		pivot := snap.Stagnation.SuggestedPivot
 		specialist := RoleFuzzer
 		if strings.Contains(pivot, "concolic") {

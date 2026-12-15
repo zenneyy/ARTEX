@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -41,7 +42,11 @@ func resolveProxyAllowEndpoints(rawProxy string) (*url.URL, string, map[string]b
 	}
 	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	port := strings.TrimSpace(u.Port())
-	if port == "" {
+	if port != "" {
+		if pn, perr := strconv.Atoi(port); perr == nil && pn > 0 && pn <= 65535 {
+			port = strconv.Itoa(pn)
+		}
+	} else {
 		switch strings.ToLower(u.Scheme) {
 		case "https":
 			port = "443"
@@ -71,6 +76,22 @@ func resolveProxyAllowEndpoints(rawProxy string) (*url.URL, string, map[string]b
 	return u, proxyHostPort, allowed, nil
 }
 
+func stripCrossOriginRedirectHeaders(req *http.Request, via []*http.Request) {
+	if req == nil || req.URL == nil || len(via) == 0 {
+		return
+	}
+	prev := via[len(via)-1]
+	if prev == nil || prev.URL == nil {
+		return
+	}
+	sameOrigin := strings.EqualFold(prev.URL.Scheme, req.URL.Scheme) && strings.EqualFold(prev.URL.Host, req.URL.Host)
+	if !sameOrigin {
+		for _, hdr := range []string{"Authorization", "Cookie", "Proxy-Authorization", "X-API-Key", "X-Auth-Token", "X-CSRF-Token"} {
+			req.Header.Del(hdr)
+		}
+	}
+}
+
 func newScopeControlledDialer(taskID int64, timeout time.Duration, proxyURL string) (*net.Dialer, *url.URL, string, error) {
 	parsedProxy, proxyHostPort, allowedProxyAddrs, err := resolveProxyAllowEndpoints(proxyURL)
 	if err != nil {
@@ -82,6 +103,16 @@ func newScopeControlledDialer(taskID int64, timeout time.Duration, proxyURL stri
 		Control: func(network, address string, c syscall.RawConn) error {
 			if len(allowedProxyAddrs) > 0 && allowedProxyAddrs[strings.ToLower(address)] {
 				return nil
+			}
+			// If no explicit task proxy was passed, allow exact endpoint matching env HTTP(S)_PROXY/ALL_PROXY.
+			if len(allowedProxyAddrs) == 0 {
+				for _, envKey := range []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"} {
+					if ep := strings.TrimSpace(os.Getenv(envKey)); ep != "" {
+						if _, _, envAllowed, eerr := resolveProxyAllowEndpoints(ep); eerr == nil && envAllowed[strings.ToLower(address)] {
+							return nil
+						}
+					}
+				}
 			}
 			host, _, serr := net.SplitHostPort(address)
 			if serr != nil {
@@ -156,6 +187,7 @@ func (t *ToolSet) buildHTTPClient(jar http.CookieJar, follow, insecure bool, tim
 		if err := verifyProxiedTargetIPs(req.Context(), t.taskID, req.URL.String()); err != nil {
 			return err
 		}
+		stripCrossOriginRedirectHeaders(req, via)
 		if t != nil && t.dryRun && !isSafeHTTPMethod(req.Method) {
 			return fmt.Errorf("redirect dry-run blocks method %s", req.Method)
 		}
@@ -223,6 +255,39 @@ func NewTaskScopedHTTPClient(taskID int64, timeout time.Duration, proxyURL strin
 type pacingRoundTripper struct {
 	ts   *ToolSet
 	next http.RoundTripper
+}
+
+func (p *pacingRoundTripper) Unwrap() http.RoundTripper {
+	if p == nil {
+		return nil
+	}
+	return p.next
+}
+
+type transportUnwrapper interface {
+	Unwrap() http.RoundTripper
+}
+
+// unwrapHTTPTransport peels off pacing and opsec RoundTripper wrappers to reach the underlying *http.Transport.
+func unwrapHTTPTransport(rt http.RoundTripper) *http.Transport {
+	for rt != nil {
+		if tr, ok := rt.(*http.Transport); ok && tr != nil {
+			return tr
+		}
+		if uw, ok := rt.(transportUnwrapper); ok {
+			next := uw.Unwrap()
+			if next == rt {
+				break
+			}
+			rt = next
+			continue
+		}
+		if tr := opsec.UnwrapTransport(rt); tr != nil {
+			return tr
+		}
+		break
+	}
+	return nil
 }
 
 func (p *pacingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {

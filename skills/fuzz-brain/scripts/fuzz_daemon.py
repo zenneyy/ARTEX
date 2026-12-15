@@ -70,10 +70,19 @@ _LIBFUZZER_RE = re.compile(
     r"(?:\s+rss:\s*(?P<rss>\d+)Mb)?",
 )
 
-# AFL++ stats from fuzzer_stats file: paths_total, execs_per_sec, ...
-_AFL_PATHS_RE  = re.compile(r"paths_total\s*:\s*(\d+)")
-_AFL_EXECS_RE  = re.compile(r"execs_per_sec\s*:\s*([\d.]+)")
+# AFL++ stats from fuzzer_stats file: paths_total, bitmap_cvg, edges_found, execs_per_sec, ...
+_AFL_PATHS_RE = re.compile(r"paths_total\s*:\s*(\d+)")
+_AFL_EXECS_RE = re.compile(r"execs_per_sec\s*:\s*([\d.]+)")
 _AFL_CORPUS_RE = re.compile(r"corpus_count\s*:\s*(\d+)")
+_AFL_BITMAP_CVG_RE = re.compile(r"bitmap_cvg\s*:\s*([\d.]+)%?")
+_AFL_EDGES_RE = re.compile(r"edges_found\s*:\s*(\d+)")
+_AFL_SIGNAL_MAP = {
+    "4": "SIGILL",
+    "6": "SIGABRT",
+    "7": "SIGBUS",
+    "8": "SIGFPE",
+    "11": "SIGSEGV",
+}
 
 # ASan / MSan / TSan / UBSan / Jazzer crash headers
 _ASAN_HEADER_RE = re.compile(
@@ -191,6 +200,8 @@ class FuzzSession:
         self._last_new_cov_time: float = 0
         self._peak_coverage: int = 0
         self._peak_features: int = 0
+        self._bitmap_cvg: float = 0.0
+        self._seen_afl_bitmap_cvg: bool = False
         self._total_execs: int = 0
         self._execs_per_sec: int = 0
         self._corpus_count: int = 0
@@ -300,6 +311,7 @@ class FuzzSession:
             return cmd
 
         elif self.engine == "protocol":
+            from urllib.parse import urlparse
             proto_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "protocol_daemon.py")
             cmd = [
                 sys.executable,
@@ -307,10 +319,47 @@ class FuzzSession:
                 "--out-dir", self.artifact_dir,
                 "--iterations", str(max(200, self.max_time * 10) if self.max_time > 0 else 500),
             ]
-            if self.binary and ":" in self.binary:
-                host, _, port_s = self.binary.rpartition(":")
-                if port_s.isdigit():
-                    cmd.extend(["--host", host or "127.0.0.1", "--port", port_s])
+            has_host_arg = "--host" in self.extra_args
+            has_port_arg = "--port" in self.extra_args
+            has_proto_arg = "--proto" in self.extra_args
+            parsed_host = ""
+            parsed_port = ""
+            parsed_proto = ""
+            raw_target = str(self.binary or "").strip()
+            if "://" in raw_target:
+                u = urlparse(raw_target)
+                parsed_host = u.hostname or ""
+                if u.port:
+                    parsed_port = str(u.port)
+                elif u.scheme == "https":
+                    parsed_port = "443"
+                elif u.scheme == "http":
+                    parsed_port = "80"
+                if u.scheme in ("tcp", "udp"):
+                    parsed_proto = u.scheme
+            elif raw_target:
+                if raw_target.startswith("[") and "]:" in raw_target:
+                    h_part, _, p_part = raw_target.rpartition(":")
+                    parsed_host = h_part.strip("[]")
+                    if p_part.isdigit():
+                        parsed_port = p_part
+                elif ":" in raw_target:
+                    h_part, _, p_part = raw_target.rpartition(":")
+                    parsed_host = h_part
+                    if p_part.isdigit():
+                        parsed_port = p_part
+                else:
+                    parsed_host = raw_target
+            if not has_host_arg:
+                cmd.extend(["--host", parsed_host or "127.0.0.1"])
+            if not has_port_arg and parsed_port:
+                cmd.extend(["--port", parsed_port])
+            if not has_proto_arg and parsed_proto:
+                cmd.extend(["--proto", parsed_proto])
+            if "--stream" not in self.extra_args:
+                cmd.append("--stream")
+            if "--plateau-timeout" not in self.extra_args and self.plateau_timeout > 0:
+                cmd.extend(["--plateau-timeout", str(max(1, int(self.plateau_timeout)))])
             cmd.extend(self.extra_args)
             return cmd
 
@@ -447,7 +496,70 @@ class FuzzSession:
             pass
 
     def _process_telemetry_line(self, line: str):
-        """Parse a libFuzzer or AFL++ telemetry line."""
+        """Parse a libFuzzer, AFL++, Honggfuzz, or protocol_daemon NDJSON telemetry line."""
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                evt = json.loads(stripped)
+            except Exception:
+                evt = None
+            if isinstance(evt, dict):
+                ev_type = evt.get("event")
+                if ev_type == "CRASH_DETECTED":
+                    self._record_detected_crash(
+                        str(evt.get("crash_type") or "protocol-crash"),
+                        str(evt.get("fault_address") or ""),
+                        str(evt.get("trace_excerpt") or stripped),
+                        crash_input_path=str(evt.get("crash_input_path") or ""),
+                    )
+                    return
+                if ev_type == "STAGNATION_EVENT":
+                    lc = evt.get("last_coverage") or {}
+                    snap = CoverageSnapshot(
+                        timestamp=time.time(),
+                        total_execs=int(lc.get("total_execs") or self._total_execs),
+                        edge_cov=int(lc.get("edge_cov") or self._peak_coverage),
+                        feature_cov=self._peak_features,
+                        corpus_count=int(lc.get("corpus_count") or self._corpus_count),
+                        execs_per_sec=self._execs_per_sec,
+                        rss_mb=self._rss_mb,
+                        event_tag="STAGNATION",
+                    )
+                    stag_evt = StagnationEvent(
+                        snap,
+                        float(evt.get("stagnation_seconds") or self.plateau_timeout),
+                        str(evt.get("corpus_dir") or self.corpus_dir),
+                    )
+                    with self._lock:
+                        self._is_stagnated = True
+                        self._stagnation_events.append(stag_evt)
+                    return
+                if "total_execs" in evt or "current_coverage" in evt:
+                    now_ts = time.time()
+                    with self._lock:
+                        if "total_execs" in evt:
+                            self._total_execs = int(evt["total_execs"])
+                        if "execs_per_sec" in evt:
+                            self._execs_per_sec = int(float(evt["execs_per_sec"]))
+                        if "corpus_count" in evt:
+                            self._corpus_count = int(evt["corpus_count"])
+                        cov_val = int(evt.get("current_coverage") or 0)
+                        if cov_val > self._peak_coverage:
+                            self._peak_coverage = cov_val
+                            self._last_new_cov_time = now_ts
+                            self._is_stagnated = False
+                        self._coverage_history.append(CoverageSnapshot(
+                            timestamp=now_ts,
+                            total_execs=self._total_execs,
+                            edge_cov=self._peak_coverage,
+                            feature_cov=self._peak_features,
+                            corpus_count=self._corpus_count,
+                            execs_per_sec=self._execs_per_sec,
+                            rss_mb=self._rss_mb,
+                            event_tag="PROTOCOL",
+                        ))
+                    return
+
         m = _LIBFUZZER_RE.search(line)
         if m:
             snap = CoverageSnapshot(
@@ -482,12 +594,33 @@ class FuzzSession:
 
         # AFL++ fuzzer_stats file parsing (if engine is afl)
         if self.engine in ("afl", "afl++", "aflpp"):
+            bm = _AFL_BITMAP_CVG_RE.search(line)
+            if bm:
+                with self._lock:
+                    cvg_pct = float(bm.group(1))
+                    self._bitmap_cvg = cvg_pct
+                    self._seen_afl_bitmap_cvg = True
+                    scaled_edges = max(1, int(round(cvg_pct * 655.36))) if cvg_pct > 0 else 0
+                    if scaled_edges > self._peak_coverage:
+                        self._peak_coverage = scaled_edges
+                        self._last_new_cov_time = time.time()
+                        self._is_stagnated = False
+            edm = _AFL_EDGES_RE.search(line)
+            if edm:
+                with self._lock:
+                    self._seen_afl_bitmap_cvg = True
+                    ec = int(edm.group(1))
+                    if ec > self._peak_coverage:
+                        self._peak_coverage = ec
+                        self._last_new_cov_time = time.time()
+                        self._is_stagnated = False
             pm = _AFL_PATHS_RE.search(line)
             if pm:
                 with self._lock:
-                    new_cov = int(pm.group(1))
-                    if new_cov > self._peak_coverage:
-                        self._peak_coverage = new_cov
+                    new_paths = int(pm.group(1))
+                    self._corpus_count = max(self._corpus_count, new_paths)
+                    if not self._seen_afl_bitmap_cvg and new_paths > self._peak_coverage:
+                        self._peak_coverage = new_paths
                         self._last_new_cov_time = time.time()
                         self._is_stagnated = False
             em = _AFL_EXECS_RE.search(line)
@@ -497,13 +630,7 @@ class FuzzSession:
             cm = _AFL_CORPUS_RE.search(line)
             if cm:
                 with self._lock:
-                    c_cnt = int(cm.group(1))
-                    self._corpus_count = c_cnt
-                    # AFL++ 4.x emits corpus_count rather than paths_total; keep peak coverage & stagnation monotonic.
-                    if c_cnt > self._peak_coverage:
-                        self._peak_coverage = c_cnt
-                        self._last_new_cov_time = time.time()
-                        self._is_stagnated = False
+                    self._corpus_count = int(cm.group(1))
 
         if self.engine == "honggfuzz":
             hm = _HONGGFUZZ_STAT_RE.search(line)
@@ -551,12 +678,65 @@ class FuzzSession:
                             continue
                         self._seen_afl_crashes.add(fn)
                         cpath = os.path.join(crashes_dir, fn)
-                        evt = CrashEvent("afl-crash", "", f"AFL++ crash file captured: {fn}", cpath)
+                        crash_type, fault_addr, trace_excerpt = self._triage_afl_crash_file(fn, cpath)
+                        evt = CrashEvent(crash_type, fault_addr, trace_excerpt, cpath)
                         with self._lock:
                             self._crashes.append(evt)
                 except Exception:
                     pass
             time.sleep(1.0)
+
+    def _triage_afl_crash_file(self, fname: str, cpath: str) -> tuple:
+        """Replay captured AFL++ crash input to extract real ASan/signal fault address and stack trace."""
+        sig_m = re.search(r"sig:(\d+)", fname)
+        sig_num = sig_m.group(1).lstrip("0") or sig_m.group(1) if sig_m else ""
+        sig_name = _AFL_SIGNAL_MAP.get(sig_num, f"SIG{sig_num}" if sig_num else "afl-crash")
+        crash_type = sig_name
+        fault_addr = ""
+        trace_excerpt = f"AFL++ crash file captured: {fname}"
+        if not self.binary or not os.path.isfile(cpath):
+            return crash_type, fault_addr, trace_excerpt
+        env = os.environ.copy()
+        env["ASAN_OPTIONS"] = "detect_leaks=0:abort_on_error=1"
+        try:
+            res = subprocess.run(
+                [self.binary, cpath],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=3,
+            )
+            combined = (res.stderr or b"").decode("utf-8", errors="replace")
+            if not combined.strip():
+                combined = (res.stdout or b"").decode("utf-8", errors="replace")
+            if not combined.strip() and res.returncode == 0:
+                with open(cpath, "rb") as cf:
+                    raw_in = cf.read(65536)
+                res = subprocess.run(
+                    [self.binary],
+                    input=raw_in,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    timeout=3,
+                )
+                combined = (res.stderr or b"").decode("utf-8", errors="replace")
+            if combined.strip():
+                trace_excerpt = combined[-MAX_CRASH_TRACE_BYTES:]
+                if (am := _ASAN_HEADER_RE.search(combined)):
+                    crash_type = am.group(1)
+                    fault_addr = am.group(2) or ""
+                elif (ms := _MSAN_HEADER_RE.search(combined)):
+                    crash_type = "msan-" + ms.group(1)
+                elif (ub := _UBSAN_HEADER_RE.search(combined)):
+                    crash_type = "ubsan-" + ub.group(1).split(",")[0].strip().replace(" ", "-")[:40]
+                if not fault_addr:
+                    addr_m = re.search(r"(?:on\s+(?:unknown\s+)?address|fault(?:ing)?\s+addr(?:ess)?)\s+(0x[0-9a-fA-F]+)", combined)
+                    if addr_m:
+                        fault_addr = addr_m.group(1)
+        except Exception:
+            pass
+        return crash_type, fault_addr, trace_excerpt
 
     def _dedup_signature(self, crash_type: str, trace: str) -> str:
         frames = _FRAME_LINE_RE.findall(trace)[:3]
@@ -566,13 +746,13 @@ class FuzzSession:
         key = f"{crash_type}|{'|'.join(norm_frames)}"
         return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
 
-    def _record_detected_crash(self, crash_type: str, fault_addr: str, trace: str):
+    def _record_detected_crash(self, crash_type: str, fault_addr: str, trace: str, crash_input_path: str = ""):
         sig = self._dedup_signature(crash_type, trace)
         with self._lock:
             if sig in self._seen_crash_sigs:
                 return
             self._seen_crash_sigs.add(sig)
-        crash_input = self._find_latest_crash_input()
+        crash_input = crash_input_path or self._find_latest_crash_input()
         evt = CrashEvent(crash_type, fault_addr, trace, crash_input)
         with self._lock:
             self._crashes.append(evt)
@@ -645,12 +825,32 @@ class FuzzSession:
                     break
                 if marker_updated or external_added:
                     if external_added:
-                        self._seeds_injected += len(external_added)
+                        if self.engine in ("afl", "afl++", "aflpp"):
+                            sync_q = os.path.join(
+                                getattr(self, "_afl_findings_dir", os.path.join(self.artifact_dir, "afl_findings")),
+                                "artex_injected",
+                                "queue",
+                            )
+                            try:
+                                os.makedirs(sync_q, exist_ok=True)
+                                for ext_name in external_added:
+                                    src_p = os.path.join(self.corpus_dir, ext_name)
+                                    if os.path.isfile(src_p):
+                                        sync_id = self._seeds_injected % 999999
+                                        tag = re.sub(r"[^A-Za-z0-9_.-]", "_", ext_name)[:24]
+                                        dst_p = os.path.join(sync_q, f"id:{sync_id:06d},src:artex_ext_{tag}")
+                                        if not os.path.exists(dst_p):
+                                            with open(src_p, "rb") as sf, open(dst_p, "wb") as df:
+                                                df.write(sf.read())
+                                        self._seeds_injected += 1
+                            except Exception:
+                                self._seeds_injected += len(external_added)
+                        else:
+                            self._seeds_injected += len(external_added)
                     elif marker_updated:
                         self._seeds_injected += 1
-                    self._last_new_cov_time = time.time()
-                    self._is_stagnated = False
-                    continue
+                    # External seed arrival alone must NOT clear _is_stagnated or reset
+                    # _last_new_cov_time unless real edge coverage actually increases.
                 if self._peak_coverage == 0:
                     # Haven't received first coverage reading yet
                     continue
@@ -745,6 +945,7 @@ class FuzzSession:
                 "total_execs": self._total_execs,
                 "execs_per_sec": self._execs_per_sec,
                 "current_coverage": self._peak_coverage,
+                "bitmap_cvg": round(self._bitmap_cvg, 2),
                 "peak_features": self._peak_features,
                 "corpus_count": self._corpus_count,
                 "rss_mb": self._rss_mb,

@@ -37,9 +37,24 @@ def strict_dns_enabled() -> bool:
     return os.environ.get("ARTEX_STRICT_DNS") == "1"
 
 
+_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
+
+
+def _unwrap_embedded_v4(ip_obj):
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped:
+            return ip_obj.ipv4_mapped
+        if ip_obj.sixtofour:
+            return ip_obj.sixtofour
+        if ip_obj.teredo:
+            return ip_obj.teredo[1]
+        if ip_obj in _NAT64_NET:
+            return ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
+    return ip_obj
+
+
 def _is_always_blocked_ip(ip_obj) -> bool:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-        ip_obj = ip_obj.ipv4_mapped
+    ip_obj = _unwrap_embedded_v4(ip_obj)
     if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
         return True
     if str(ip_obj).lower() == "fd00:ec2::254":
@@ -54,8 +69,7 @@ _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
 def is_disallowed_ip(ip_obj) -> bool:
     """Return True if ip_obj is non-public (private, loopback, link-local, multicast, reserved, or CGNAT)."""
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-        ip_obj = ip_obj.ipv4_mapped
+    ip_obj = _unwrap_embedded_v4(ip_obj)
     if _is_always_blocked_ip(ip_obj):
         return True
     if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_reserved:
@@ -269,15 +283,16 @@ def enforce_program_profile(
                     raise
         if _host_matches(host, exs) or (len(exs) >= 2 and exs in low_url):
             raise ValueError(f"ProgramProfile excluded rule '{ex}' blocks URL '{raw_url}'")
+    canon_host = str(host_ip) if host_ip is not None else host
     for denied in (eff_profile.get("denied_hosts") or eff_profile.get("out_of_scope") or []):
         d = str(denied).strip().lower()
-        if d and _host_matches(host, d):
+        if d and (_host_matches(host, d) or _host_matches(canon_host, d)):
             raise ValueError(f"ProgramProfile denied host '{host}' matching '{d}'")
     scope_list = [str(a).strip().lower() for a in (eff_profile.get("scope") or []) if str(a).strip()]
     allowed = [str(a).strip().lower() for a in (eff_profile.get("allowed_hosts") or eff_profile.get("in_scope") or []) if str(a).strip()]
     eff_allowed = allowed or scope_list
     if eff_allowed and "*" not in eff_allowed:
-        if not any(_host_matches(host, a) for a in eff_allowed):
+        if not any(_host_matches(host, a) or _host_matches(canon_host, a) for a in eff_allowed):
             raise ValueError(f"ProgramProfile host '{host}' is not in allowed scope {eff_allowed}")
     rps = float(eff_profile.get("max_rps") or eff_profile.get("rps") or 0)
     if rps > 0:
@@ -301,7 +316,20 @@ class ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         enforce_program_profile(newurl, method=req.get_method(), profile=self._profile, allow_internal=self._allow_internal, skip_dns=self._skip_dns)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_p = urlparse(getattr(req, "full_url", "") or "")
+            new_p = urlparse(getattr(new_req, "full_url", "") or "")
+            cross_origin = (
+                old_p.scheme.lower() != new_p.scheme.lower()
+                or (old_p.hostname or "").lower() != (new_p.hostname or "").lower()
+                or (old_p.port or (443 if old_p.scheme.lower() == "https" else 80))
+                != (new_p.port or (443 if new_p.scheme.lower() == "https" else 80))
+            )
+            if cross_origin:
+                for hdr in ("Authorization", "Cookie", "Proxy-Authorization", "X-API-Key", "X-Auth-Token", "X-CSRF-Token", "X-Bug-Bounty"):
+                    new_req.remove_header(hdr)
+        return new_req
 
 
 def guarded_urlopen(
@@ -318,7 +346,7 @@ def guarded_urlopen(
     eff_method = method or (req_or_url.get_method() if hasattr(req_or_url, "get_method") else "GET")
     eff_profile = profile if profile is not None else _env_program_profile()
     eff_proxy = (proxy or "").strip()
-    eff_skip_dns = bool(eff_proxy) if skip_dns is None else bool(skip_dns)
+    eff_skip_dns = False if skip_dns is None else bool(skip_dns)
     enforce_program_profile(target_url, method=eff_method, profile=eff_profile, allow_internal=allow_internal, skip_dns=eff_skip_dns)
     if eff_profile and eff_profile.get("handle") and hasattr(req_or_url, "add_header"):
         if not req_or_url.has_header("X-bug-bounty") and not req_or_url.has_header("X-Bug-Bounty"):

@@ -97,10 +97,17 @@ func downloadOnce(ctx context.Context, c *http.Client, rawURL, dst string, size 
 	for hop := 0; ; hop++ {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
-			return "", false, err
+			return "", false, nonRetryable(err)
 		}
-		if err := checkURLCtx(ctx, req.URL); err != nil {
-			return "", false, err
+		reqCtx := req.Context()
+		if reqCtx.Value(checkerKey{}) == nil && checkURL(req.URL) != nil && req.URL.Scheme == "https" {
+			if _, embErr := embeddedGitHubURL(req.URL); embErr == nil {
+				reqCtx = withChecker(reqCtx, mirrorChecker(req.URL))
+				req = req.WithContext(reqCtx)
+			}
+		}
+		if err := checkURLCtx(reqCtx, req.URL); err != nil {
+			return "", false, nonRetryable(err)
 		}
 		req.Header.Set("User-Agent", "pojun-selfupdate")
 		if have > 0 {
@@ -159,10 +166,12 @@ func downloadOnce(ctx context.Context, c *http.Client, rawURL, dst string, size 
 		resumed := have
 		w := &progressWriter{total: size, prog: prog, name: name, last: time.Now(), resumed: resumed, attempt: attempt}
 		body := newIdleReader(resp.Body, idleReadTimeout)
-		if _, err := io.Copy(io.MultiWriter(f, w), body); err != nil {
+		_, copyErr := io.Copy(io.MultiWriter(f, w), body)
+		body.Close()
+		if copyErr != nil {
 			// 空闲看门狗与网络中断都落在这一类：保留 .part，可续传。
 			if ctx.Err() == nil {
-				return "", false, fmt.Errorf("下载中断（已收 %s）: %w", humanSize(w.written), err)
+				return "", false, fmt.Errorf("下载中断（已收 %s）: %w", humanSize(w.written), copyErr)
 			}
 			return "", false, ctx.Err()
 		}
@@ -270,32 +279,72 @@ func backoffDelay(attempt int) time.Duration {
 	return d - jitter/2 + jitter
 }
 
-// idleReader 包装响应体：连续 idleTimeout 没有任何字节到达就报错，
-// 让 downloadOnce 尽快放弃这次尝试并进入续传重试。
+// idleReader 包装响应体：连续 idleTimeout 没有任何字节到达就主动关闭底层流并报错，
+// 让阻塞在 r.Read 的下载尽快放弃这次尝试并进入续传重试。
 type idleReader struct {
-	mu      sync.Mutex
-	r       io.Reader
-	last    time.Time
-	timeout time.Duration
+	mu       sync.Mutex
+	r        io.Reader
+	closer   io.Closer
+	last     time.Time
+	timeout  time.Duration
+	timer    *time.Timer
+	timedOut bool
+	closed   bool
 }
 
 func newIdleReader(r io.Reader, timeout time.Duration) *idleReader {
-	return &idleReader{r: r, last: time.Now(), timeout: timeout}
+	ir := &idleReader{r: r, last: time.Now(), timeout: timeout}
+	if c, ok := r.(io.Closer); ok {
+		ir.closer = c
+	}
+	if timeout > 0 {
+		ir.timer = time.AfterFunc(timeout, func() {
+			ir.mu.Lock()
+			if ir.closed {
+				ir.mu.Unlock()
+				return
+			}
+			ir.timedOut = true
+			closer := ir.closer
+			ir.mu.Unlock()
+			if closer != nil {
+				_ = closer.Close()
+			}
+		})
+	}
+	return ir
+}
+
+func (ir *idleReader) Close() error {
+	ir.mu.Lock()
+	ir.closed = true
+	if ir.timer != nil {
+		ir.timer.Stop()
+	}
+	ir.mu.Unlock()
+	return nil
 }
 
 func (ir *idleReader) Read(p []byte) (int, error) {
-	// 读之前先检查空闲时长：上一次读到现在还没数据就超时。
 	ir.mu.Lock()
+	timedOut := ir.timedOut
 	idle := time.Since(ir.last)
 	ir.mu.Unlock()
-	if idle > ir.timeout {
+	if timedOut || (ir.timeout > 0 && idle > ir.timeout) {
 		return 0, fmt.Errorf("连接空闲超过 %s，判定为断流", ir.timeout.Truncate(time.Second))
 	}
 	n, err := ir.r.Read(p)
+	ir.mu.Lock()
 	if n > 0 {
-		ir.mu.Lock()
 		ir.last = time.Now()
-		ir.mu.Unlock()
+		if ir.timer != nil && !ir.closed {
+			ir.timer.Reset(ir.timeout)
+		}
+	}
+	timedOut = ir.timedOut
+	ir.mu.Unlock()
+	if err != nil && timedOut {
+		return n, fmt.Errorf("连接空闲超过 %s，判定为断流", ir.timeout.Truncate(time.Second))
 	}
 	return n, err
 }

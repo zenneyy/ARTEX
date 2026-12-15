@@ -3564,16 +3564,71 @@ export interface CRSStagnationTelemetry {
   suggested_pivot: string;
 }
 
+export interface CRSSpecialistRecommendation {
+  role: string;
+  priority: number;
+  target_vector: string;
+  reason: string;
+}
+
+export interface CRSFailureClassification {
+  class: string;
+  waf_vendor?: string;
+  retry_after_sec?: number;
+  diagnostic_fingerprint?: string;
+  pivots?: string[];
+  directive?: string;
+}
+
+export interface CRSWinningBypass {
+  host: string;
+  waf_vendor?: string;
+  endpoint_pattern?: string;
+  tool_name?: string;
+  technique?: string;
+  encoding?: string;
+  content_type?: string;
+  header_trick?: string;
+  proxy_node?: string;
+  identity_profile?: string;
+  hits: number;
+  confidence: number;
+  updated_at: number;
+}
+
+export interface CRSHostIntelligenceEntry {
+  host: string;
+  waf_vendor?: string;
+  endpoint_pattern?: string;
+  tool_name?: string;
+  failure_class: string;
+  attempts: number;
+  consecutive_blocks: number;
+  failed_techniques?: string[];
+  winning_bypass?: CRSWinningBypass;
+  last_directive?: string;
+  last_error_sample?: string;
+  confidence: number;
+  updated_at: number;
+}
+
 export interface CRSBlackboardSnapshot {
   task_id: number;
+  total_primitives?: number;
+  primitives_by_class?: Record<string, number>;
   primitive_summary?: Record<string, number>;
   available_capabilities?: Record<string, CRSCapability>;
   ready_chains?: CRSExploitChain[];
   incomplete_chains?: CRSIncompleteChain[];
   missing_requirements?: string[];
   stagnation: CRSStagnationTelemetry;
-  recommended_next_action: string;
-  computed_at: string;
+  recommended_specialists?: CRSSpecialistRecommendation[];
+  recent_failures?: CRSFailureClassification[];
+  adaptation_directives?: string[];
+  host_intelligence?: CRSHostIntelligenceEntry[];
+  winning_bypasses?: CRSWinningBypass[];
+  recommended_next_action?: string;
+  computed_at?: string;
 }
 
 export interface CRSOODADecision {
@@ -3860,4 +3915,51 @@ export interface PatchWatchSettings {
   github_token_set: boolean;
   use_vulnintel_github_fallback: boolean;
   vulnintel_github_token_set: boolean;
+}
+
+export type ReportExportFormat = "docx" | "pdf" | "html";
+
+export interface SecurityPosture {
+  listen_addr: string;
+  tls_enabled: boolean;
+  cors_mode: string;
+  setup_token_active: boolean;
+  proxy_auth_enabled: boolean;
+  runner_isolated: boolean;
+  bwrap_available: boolean;
+  secret_dir: string;
+}
+
+export interface SecurityAuditEvent {
+  ts: number;
+  category: string;
+  severity: string;
+  detail: string;
+}
+
+export interface SecurityAuditResponse {
+  posture: SecurityPosture;
+  events: SecurityAuditEvent[];
+}
+
+export interface HexStrikeStatusResponse {
+  status: string;
+  groups: Record<string, Record<string, string>>;
+  available: string[];
+  missing: string[];
+  default_mcp: { url: string; transport: string };
+  server_probe?: {
+    probed: boolean;
+    url?: string;
+    reachable: boolean;
+    status_code?: number;
+    snippet?: string;
+    error?: string;
+  };
+}
+
+export interface MihomoSwitchResponse {
+  ok: boolean;
+  switched_to: string;
+  group: string;
 }

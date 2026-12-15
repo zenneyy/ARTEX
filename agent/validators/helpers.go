@@ -107,10 +107,11 @@ func adaptiveWAFPayloadsWave(vulnClass string, spec TargetSpec, token, baseVal s
 		vendor = "generic"
 	}
 	cands := payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
-		VulnClass: vulnClass,
-		WAFVendor: vendor,
-		Nonce:     token,
-		BaseValue: baseVal,
+		VulnClass:  vulnClass,
+		WAFVendor:  vendor,
+		Nonce:      token,
+		BaseValue:  baseVal,
+		TargetHost: spec.Headers["Host"],
 	})
 	encodings := []string{"", "double_url", "unicode_fullwidth", "chunked_comment", "html_entity_dec", "url_case_mix"}
 	var out []string

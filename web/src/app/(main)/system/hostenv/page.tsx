@@ -196,6 +196,9 @@ export default function HostEnvPage() {
     setBatchBusy(true);
     try {
       const r = await api.hostenvInstallBatch(ids);
+      // 防御：后端历史版本可能对空集合回 null（而不是 []），?. 避免崩溃。
+      const startedList = r.started ?? [];
+      const skippedList = r.skipped ?? [];
       setJobsByTool((prev) => {
         const next = { ...prev };
         const byId = new Map(tools.map((t) => [t.id, t]));
@@ -215,9 +218,6 @@ export default function HostEnvPage() {
         }
         return next;
       });
-      // 防御：后端历史版本可能对空集合回 null（而不是 []），?. 避免 toast 崩溃。
-      const startedList = r.started ?? [];
-      const skippedList = r.skipped ?? [];
       if (startedList.length > 0) setSelectedJobTool(startedList[0].tool_id);
       if (skippedList.length > 0) {
         toast.warning(

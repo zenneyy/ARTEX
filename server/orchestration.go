@@ -1075,7 +1075,10 @@ func (s *Server) seedFindingAuditTools() {
 		}
 	}
 	if rep, err := s.m.pg.GetAgentByKey("reporter"); err == nil && rep != nil {
-		for _, skillName := range []string{"pentest-verification", "pentest-output-standards", "reporting"} {
+		for _, skillName := range []string{
+			"pentest-verification", "pentest-output-standards", "reporting",
+			"blackgray-hunting", "business-fraud-testing", "payment-security",
+		} {
 			if _, e := s.m.pg.Exec(`INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled) VALUES($1, $2, true) ON CONFLICT (agent_id, skill_name) DO NOTHING`, rep.ID, skillName); e != nil {
 				log.Printf("[reporter] 补绑技能 %s 失败: %v", skillName, e)
 			}

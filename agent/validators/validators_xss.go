@@ -35,6 +35,9 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 	if xo.Spec != nil {
 		spec = *xo.Spec
 	}
+	if pIn := strings.ToLower(strings.TrimSpace(spec.ParamIn)); strings.TrimSpace(spec.Method) == "" && (pIn == "json" || pIn == "form" || pIn == "body") {
+		spec.Method = http.MethodPost
+	}
 	marker := "px" + token // 探针标记（payload 内嵌 token，排除响应里恰好同串的误配）
 	canaryVal := marker + `q"'<>`
 	// Stage 1: Observe reflection context, surviving characters & CSP before synthesizing tailored probes.
@@ -153,8 +156,20 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 			isRaw := false
 			if !nonMarkupCT {
 				for _, sig := range rawTagSignatures {
-					if idx := strings.Index(body, sig); idx >= 0 && !strings.Contains(body, strings.ReplaceAll(sig, "<", "&lt;")) && !inInertHTMLContext(body, idx) {
-						isRaw = true
+					off := 0
+					for {
+						idx := strings.Index(body[off:], sig)
+						if idx < 0 {
+							break
+						}
+						absIdx := off + idx
+						if !inInertHTMLContext(body, absIdx) {
+							isRaw = true
+							break
+						}
+						off = absIdx + len(sig)
+					}
+					if isRaw {
 						break
 					}
 				}
@@ -294,6 +309,7 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 			}
 			r := joinProbes("xss", token, probes, "")
 			r.Verdict = VerdictFail
+			r.Marker = ""
 			r.Note = "反射确认但浏览器实测未触发弹窗——payload 在真实 DOM 中不执行，降级为疑似。"
 			return finalizeResultFlags(r, wafBlocked, rateLimited)
 		}
@@ -305,7 +321,7 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 			return finalizeResultFlags(r, wafBlocked, rateLimited)
 		}
 		return finalizeResultFlags(joinProbes("xss", token, probes, "反射+上下文机验通过；执行级确认建议用浏览器 MCP 运行该 payload 或开 Browser 选项。"), wafBlocked, rateLimited)
-	case escapedReflection:
+	case escapedReflection && strings.TrimSpace(xo.StoreVerifyURL) == "":
 		r := joinProbes("xss", token, probes, "")
 		r.Note = "参数有回显但已转义——本组探针无法确认 XSS。"
 		return finalizeResultFlags(r, wafBlocked, rateLimited)
@@ -320,9 +336,24 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 			ct := strings.ToLower(sHdr.Get("Content-Type"))
 			if !strings.Contains(ct, "application/json") && !strings.Contains(ct, "text/plain") {
 				for _, sig := range rawTagSignatures {
-					if strings.Contains(sBody, sig) && !strings.Contains(sBody, strings.ReplaceAll(sig, "<", "&lt;")) {
+					matchedStored := false
+					off := 0
+					for {
+						idx := strings.Index(sBody[off:], sig)
+						if idx < 0 {
+							break
+						}
+						absIdx := off + idx
+						if !inInertHTMLContext(sBody, absIdx) {
+							matchedStored = true
+							break
+						}
+						off = absIdx + len(sig)
+					}
+					if matchedStored {
 						rawReflection = true
 						strict = strictCSP(sHdr.Get("Content-Security-Policy"))
+						landingIdx := len(probes)
 						probes = append(probes, ProbeResult{
 							Name: "stored_xss_landing", Injected: marker, Hit: !strict,
 							Detail: verdictText(!strict, "Stored XSS verified on landing URL ("+marker+")", "Stored XSS reflected on landing URL under strict CSP"),
@@ -338,6 +369,13 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 							probes = append(probes, ProbeResult{Name: "stored_browser_exec", Injected: marker, Hit: bres.Executed, Detail: bres.Detail})
 							if bres.Executed {
 								return finalizeResultFlags(joinProbes("xss", token, probes, "Stored XSS browser execution confirmed"), wafBlocked, rateLimited)
+							}
+							if !bres.Skipped {
+								probes[landingIdx].Hit = false
+								r := joinProbes("xss", token, probes, "Stored XSS reflected on landing URL but browser execution failed")
+								r.Verdict = VerdictWarn
+								r.Marker = ""
+								return finalizeResultFlags(r, wafBlocked, rateLimited)
 							}
 						}
 						if !strict {

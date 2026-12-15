@@ -9,10 +9,23 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
-	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// fromWSLPath converts a WSL /mnt/<drive>/... path back to a Windows path when running on Windows.
+func fromWSLPath(p string) string {
+	if runtime.GOOS != "windows" {
+		return p
+	}
+	if strings.HasPrefix(p, "/mnt/") && len(p) >= 7 && p[6] == '/' {
+		drive := strings.ToUpper(string(p[5]))
+		rest := strings.ReplaceAll(p[6:], "/", `\`)
+		return drive + ":" + rest
+	}
+	return p
+}
 
 // toWSLPath converts a Windows file path (e.g. C:\foo\bar) to WSL format (/mnt/c/foo/bar).
 func toWSLPath(winPath string) string {
@@ -74,8 +87,12 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 				},
 				"channel": map[string]any{
 					"type":        "string",
-					"enum":        []any{"stdin", "argv", "file", "env"},
+					"enum":        []any{"stdin", "argv", "file", "env", "jni"},
 					"description": "Input delivery channel for symbolic state (defaults to 'stdin').",
+				},
+				"func_name": map[string]any{
+					"type":        "string",
+					"description": "Optional exported symbol name (e.g. 'Java_com_example_check') for JNI/shared library call_state.",
 				},
 				"timeout": map[string]any{
 					"type":        "integer",
@@ -99,6 +116,7 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 				SessionID  string   `json:"session_id"`
 				InputSize  int      `json:"input_size"`
 				Channel    string   `json:"channel"`
+				FuncName   string   `json:"func_name"`
 				Timeout    int      `json:"timeout"`
 				OutFile    string   `json:"out_file"`
 			}
@@ -129,7 +147,7 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "concolic_engine.py")
-			useWSL := runtime.GOOS == "windows" && !sandbox.ActiveRunner().IsRemote() && isELFBinary(in.Binary)
+			useWSL := shouldUseWSLForTarget(in.Binary)
 			conv := func(p string) string {
 				if useWSL {
 					return toWSLPath(p)
@@ -139,7 +157,7 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 
 			var args []string
 			if useWSL {
-				args = []string{"-e", "python3", conv(scriptPath)}
+				args = []string{conv(scriptPath)}
 			} else {
 				args = []string{scriptPath}
 			}
@@ -149,6 +167,9 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 				"--channel", strings.TrimSpace(in.Channel),
 				"--timeout", fmt.Sprintf("%d", in.Timeout),
 			)
+			if strings.TrimSpace(in.FuncName) != "" {
+				args = append(args, "--func-name", strings.TrimSpace(in.FuncName))
+			}
 			if strings.TrimSpace(in.FindAddr) != "" {
 				args = append(args, "--find-addr", strings.TrimSpace(in.FindAddr), "--out-file", conv(in.OutFile))
 				if len(in.AvoidAddrs) > 0 {
@@ -163,21 +184,22 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 				)
 			}
 
-			prog := resolvePythonBin()
 			runWorkDir := filepath.Dir(in.OutFile)
 			if in.CorpusDir != "" {
 				runWorkDir = filepath.Dir(in.OutDir)
 			}
-			if useWSL {
-				prog = "wsl"
-				runWorkDir = ""
+			baseBudget := time.Duration(in.Timeout+30) * time.Second
+			if baseBudget < 90*time.Second {
+				baseBudget = 90 * time.Second
 			}
 
-			out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
-				Program:    prog,
-				Args:       args,
-				WorkingDir: runWorkDir,
-			})
+			var out []byte
+			var err error
+			if useWSL {
+				out, err = t.runWSLPythonTool(ctx, args, nil, baseBudget)
+			} else {
+				out, err = t.runTaskPythonToolWithBudget(ctx, runWorkDir, args, nil, baseBudget, 0)
+			}
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Concolic engine failed: %v", err),
@@ -289,14 +311,25 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "binary_dissector.py")
-			args := []string{
-				scriptPath,
-				"--binary", in.Binary,
-				"--address", in.Address,
-				"--window", fmt.Sprintf("%d", in.Window),
+			var out []byte
+			var err error
+			if shouldUseWSLForTarget(in.Binary) {
+				wslArgs := []string{
+					toWSLPath(scriptPath),
+					"--binary", toWSLPath(in.Binary),
+					"--address", in.Address,
+					"--window", fmt.Sprintf("%d", in.Window),
+				}
+				out, err = t.runWSLPythonTool(ctx, wslArgs, nil, 120*time.Second)
+			} else {
+				cmdArgs := []string{
+					scriptPath,
+					"--binary", in.Binary,
+					"--address", in.Address,
+					"--window", fmt.Sprintf("%d", in.Window),
+				}
+				out, err = t.runTaskPythonTool(ctx, "", cmdArgs, nil)
 			}
-
-			out, err := t.runTaskPythonTool(ctx, "", args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Binary dissector failed: %v", err),

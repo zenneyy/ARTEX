@@ -343,6 +343,38 @@ func TransformWebPayload(raw string, chain ...string) string {
 			cur = url.QueryEscape(cur)
 		case "double_url":
 			cur = url.QueryEscape(url.QueryEscape(cur))
+		case "url_case_mix":
+			b := []byte(cur)
+			upper := true
+			isHex := func(c byte) bool {
+				return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+			}
+			for i := 0; i < len(b); i++ {
+				if b[i] == '%' && i+2 < len(b) && isHex(b[i+1]) && isHex(b[i+2]) {
+					for j := 1; j <= 2; j++ {
+						if b[i+j] >= 'a' && b[i+j] <= 'f' && upper {
+							b[i+j] -= 'a' - 'A'
+						} else if b[i+j] >= 'A' && b[i+j] <= 'F' && !upper {
+							b[i+j] += 'a' - 'A'
+						}
+						upper = !upper
+					}
+					i += 2
+					continue
+				}
+				if b[i] >= 'a' && b[i] <= 'z' {
+					if upper {
+						b[i] -= 'a' - 'A'
+					}
+					upper = !upper
+				} else if b[i] >= 'A' && b[i] <= 'Z' {
+					if !upper {
+						b[i] += 'a' - 'A'
+					}
+					upper = !upper
+				}
+			}
+			cur = string(b)
 		case "base64":
 			cur = base64.StdEncoding.EncodeToString([]byte(cur))
 		case "hex":
@@ -351,6 +383,12 @@ func TransformWebPayload(raw string, chain ...string) string {
 			var sb strings.Builder
 			for _, r := range cur {
 				fmt.Fprintf(&sb, "&#x%x;", r)
+			}
+			cur = sb.String()
+		case "html_entity_dec":
+			var sb strings.Builder
+			for _, r := range cur {
+				fmt.Fprintf(&sb, "&#%d;", r)
 			}
 			cur = sb.String()
 		case "unicode_fullwidth":

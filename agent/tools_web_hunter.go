@@ -1579,6 +1579,11 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				args = append(args, "--proxy", proxy)
 			}
 			if strings.TrimSpace(in.LoginURL) != "" {
+				if rel, pErr := t.preflightProgramHTTP(WithProgramSlotHeld(ctx), "GET", in.LoginURL); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				} else {
+					rel()
+				}
 				args = append(args, "--login-url", strings.TrimSpace(in.LoginURL))
 			}
 			if in.Username != "" {
@@ -2415,15 +2420,6 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 				Technique:       "native_intruder",
 			})
 		} else if hostIntel.ConsecutiveBlocks > 0 || hostIntel.KnownWAF != "" {
-			tb.RecordAttemptOutcome(AttemptOutcome{
-				Host:            targetHost,
-				WAFVendor:       hostIntel.KnownWAF,
-				EndpointPattern: targetURL,
-				ToolName:        "web_burp_intruder",
-				Class:           FailWAFBlock,
-				Success:         true,
-				Technique:       "native_intruder",
-			})
 			tb.RecordBreakthrough(targetHost, hostIntel.KnownWAF, targetURL, "web_burp_intruder", "native_intruder", "", "", "", "", "")
 		}
 	}
@@ -3462,7 +3458,7 @@ func (t *ToolSet) webBurpCoverageSync() actool.CoreTool {
 func (t *ToolSet) runAPIProtocolSuiteDirect(ctx context.Context, mode string, cfgMap map[string]any) ([]byte, error) {
 	scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "api_protocol_suite.py")
 	cfgBytes, _ := json.Marshal(cfgMap)
-	return t.runTaskPythonTool(ctx, "", []string{scriptPath, "--mode", mode, "--config-json", string(cfgBytes)}, nil)
+	return t.runTaskPythonTool(ctx, "", []string{scriptPath, "--mode", mode, "--config-json", "-"}, cfgBytes)
 }
 
 // webAuditJWT executes standalone JWT/JOSE cracking and forgery replay directly via api_protocol_suite.py without Burp MCP.

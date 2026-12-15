@@ -182,15 +182,19 @@ func (s *Server) inspectAndRecordMCP(ctx context.Context, m *db.MCPServer, saveC
 		}
 	}
 	_ = s.m.pg.SaveMCPHealth(m.ID, true, elapsed, "", len(tools))
-	_ = s.m.pg.SaveMCPToolsFingerprint(m.ID, newHash, suspicious, changed)
 
 	quarantined := m.Quarantined
-	if suspicious > 0 {
+	if suspicious > 0 || (changed && m.ToolsHash != "") {
 		quarantined = true
 		_ = s.m.pg.SetMCPQuarantined(m.ID, true)
-		guard.RecordSecurityEvent("mcp_rugpull", "high", fmt.Sprintf("quarantined MCP %q: suspicious tool description/schema count=%d", m.Name, suspicious))
-	} else if changed {
-		guard.RecordSecurityEvent("mcp_rugpull", "medium", fmt.Sprintf("MCP %q tool definitions changed hash=%s", m.Name, newHash[:12]))
+		if suspicious > 0 {
+			_ = s.m.pg.SaveMCPToolsFingerprint(m.ID, newHash, suspicious, changed)
+			guard.RecordSecurityEvent("mcp_rugpull", "high", fmt.Sprintf("quarantined MCP %q: suspicious tool description/schema count=%d", m.Name, suspicious))
+		} else {
+			guard.RecordSecurityEvent("mcp_rugpull", "high", fmt.Sprintf("quarantined MCP %q: pinned tool manifest drifted hash=%s", m.Name, newHash[:min(len(newHash), 12)]))
+		}
+	} else {
+		_ = s.m.pg.SaveMCPToolsFingerprint(m.ID, newHash, suspicious, changed)
 	}
 
 	log.Printf("[mcp] %s 探测 %d 个工具 (%dms, changed=%v, suspicious=%d)", m.Name, len(tools), elapsed.Milliseconds(), changed, suspicious)

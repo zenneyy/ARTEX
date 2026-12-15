@@ -100,6 +100,10 @@ const skillRoutingGuidance = `
 - 原生二进制/固件/桌面端（ELF/PE/Mach-O/.so/Go/Rust 二进制、打包可执行，非 APK）→ Skill("rea-binary-reversing")
 - App 行为分析（动态 Hook/进程与网络行为/静态-动态对照，静态解释不了时）→ Skill("rea-app-behavior-analysis")
 - 逆向后验证（签名复算/密钥实调/接口实打/最小 PoC/版本差异对照）→ Skill("rea-vuln-verification")
+- CRS 静态污点/语义切片与插桩构建 → Skill("cpg-taint") / Skill("build-engine")
+- 持续模糊测试/崩溃归因与符号执行利用生成 → Skill("fuzz-brain") / Skill("debugger") / Skill("forge")
+- 状态机 API 深度 Fuzz/补丁差分与武器化 → Skill("api-fuzz-brain") / Skill("patch-watch") / Skill("exploit-agent-weaponization")
+- 多平面闭环破局与工具桥接 → Skill("cairn-ooda-hunting") / Skill("hexstrike-bridge")
 规则：意图里出现上述场景时，**第一步就加载对应技能**再动手；技能里的命令模板优先于你现编的命令。
 `
 

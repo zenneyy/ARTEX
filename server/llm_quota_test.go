@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmquota"
 	"github.com/Autumn-27/artex/vault"
 )
 
@@ -36,6 +37,8 @@ func quotaTestServer(t *testing.T) (*Server, *db.DB) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	prevAllow := llmquota.SetAllowPrivateForTest(true)
+	t.Cleanup(func() { llmquota.SetAllowPrivateForTest(prevAllow) })
 	return &Server{m: &Manager{pg: pg}, vault: vs}, pg
 }
 

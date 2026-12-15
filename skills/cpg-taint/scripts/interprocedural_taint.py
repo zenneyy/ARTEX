@@ -55,7 +55,7 @@ SOURCES_TAXONOMY = [
 ]
 
 SANITIZERS_REGEX = re.compile(
-    r'\b(snprintf|strncpy|strncat|sanitize|escape|bounds_check|is_safe)\b',
+    r'\b(sanitize|escape|bounds_check|is_safe)\b',
     re.IGNORECASE
 )
 
@@ -91,8 +91,10 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
     for node, data in G.nodes(data=True):
         if is_source_function(G, node, data):
             source_nodes.append(node)
-        if node in sink_lookup:
-            vuln_class = sink_lookup[node]
+        short_node = node.split("::")[-1].split(".")[-1]
+        sink_key = node if node in sink_lookup else (short_node if short_node in sink_lookup else "")
+        if sink_key:
+            vuln_class = sink_lookup[sink_key]
             if not sink_class_filter or vuln_class == sink_class_filter:
                 sink_nodes.append((node, vuln_class))
 
@@ -139,8 +141,10 @@ def trace_interprocedural_paths(G: nx.DiGraph, sink_class_filter: str = "") -> l
                                 if assign.get("target"):
                                     expanded_taint.add(assign["target"])
                         # Also check return-value taint forwarding if caller calls helper assigning a variable
+                        short_callee = callee.split("::")[-1]
                         for c_item in caller_node.get("assignments", []):
-                            if f"{callee}(" in str(c_item.get("expr", "")) and c_item.get("target"):
+                            cex = str(c_item.get("expr", ""))
+                            if (f"{callee}(" in cex or f"{short_callee}(" in cex) and c_item.get("target"):
                                 expanded_taint.add(c_item["target"])
                         caller_tainted_params = expanded_taint
 

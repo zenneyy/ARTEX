@@ -334,14 +334,6 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 				}
 				host := extractHostFromRawURL(firstURL)
 				if len(report.Findings) > 0 {
-					tb.RecordAttemptOutcome(AttemptOutcome{
-						Host:            host,
-						EndpointPattern: firstURL,
-						ToolName:        "web_test_auth_matrix",
-						Class:           FailAuthStale,
-						Success:         true,
-						Technique:       "auth_matrix_differential",
-					})
 					tb.RecordBreakthrough(host, "", firstURL, "web_test_auth_matrix", "auth_matrix_differential", "", "", "", "", "")
 				} else if report.Summary.TotalEndpointsEvaluated > 0 {
 					tb.RecordAttemptOutcome(AttemptOutcome{
@@ -488,13 +480,25 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			}
 
 			headersJSON, _ := json.Marshal(in.Headers)
+			hdrArg := "{}"
+			if len(in.Headers) > 0 {
+				if tf, terr := os.CreateTemp("", "artex_race_hdrs_*.json"); terr == nil {
+					_, werr := tf.Write(headersJSON)
+					_ = tf.Chmod(0600)
+					_ = tf.Close()
+					if werr == nil {
+						hdrArg = tf.Name()
+						defer os.Remove(hdrArg)
+					}
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "web-hunter", "scripts", "race_engine.py")
 			args := []string{
 				scriptPath,
 				"--url", in.URL,
 				"--method", in.Method,
-				"--headers", string(headersJSON),
+				"--headers", hdrArg,
 				"--body", in.Body,
 				"--concurrency", strconv.Itoa(in.Concurrency),
 				"--expected-success", strconv.Itoa(in.ExpectedSuccess),
@@ -593,14 +597,6 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				tb := GetTaskBlackboard(t.taskID)
 				host := extractHostFromRawURL(in.URL)
 				if report.Summary.IsVulnerable {
-					tb.RecordAttemptOutcome(AttemptOutcome{
-						Host:            host,
-						EndpointPattern: in.URL,
-						ToolName:        "web_test_race_condition",
-						Class:           FailNone,
-						Success:         true,
-						Technique:       "last_byte_race_sync",
-					})
 					tb.RecordBreakthrough(host, "", in.URL, "web_test_race_condition", "last_byte_race_sync", "", "", "", "", "")
 				} else {
 					tb.RecordAttemptOutcome(AttemptOutcome{
@@ -704,8 +700,8 @@ func (t *ToolSet) webAuditEndpointAccess() actool.CoreTool {
 
 			epBytes, _ := json.Marshal(endpoints)
 			rolesBytes, _ := json.Marshal(roles)
-			_ = os.WriteFile(epFile, epBytes, 0644)
-			_ = os.WriteFile(rolesFile, rolesBytes, 0644)
+			_ = os.WriteFile(epFile, epBytes, 0600)
+			_ = os.WriteFile(rolesFile, rolesBytes, 0600)
 
 			scriptPath := resolveSkillScript("skills", "web-hunter", "scripts", "auth_matrix.py")
 			args := []string{
@@ -780,14 +776,6 @@ func (t *ToolSet) webAuditEndpointAccess() actool.CoreTool {
 				if t.taskID > 0 {
 					host := extractHostFromRawURL(in.URL)
 					tb := GetTaskBlackboard(t.taskID)
-					tb.RecordAttemptOutcome(AttemptOutcome{
-						Host:            host,
-						EndpointPattern: in.URL,
-						ToolName:        "web_audit_endpoint_access",
-						Class:           FailAuthStale,
-						Success:         true,
-						Technique:       "endpoint_access_differential",
-					})
 					tb.RecordBreakthrough(host, "", in.URL, "web_audit_endpoint_access", "endpoint_access_differential", "", "", "", "", "")
 				}
 			}

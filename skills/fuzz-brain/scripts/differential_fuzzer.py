@@ -242,15 +242,18 @@ def run_differential_fuzz(
                 f.write(cur_seed)
             regression_seeds.append(reg_path)
 
-        # Check for incomplete fix: both crashed with ASan / runtime error
-        if u_asan and p_asan:
+        # Check for incomplete fix: both crashed with ASan / runtime error or fatal signal
+        both_crashed = (u_asan and p_asan) or (
+            u_code != 0 and p_code != 0 and (u_code < 0 or u_code >= 128 or p_code < 0 or p_code >= 128)
+        )
+        if both_crashed:
             inc_path = os.path.join(out_dir, f"incomplete_fix_seed_{idx}.bin")
             with open(inc_path, "wb") as f:
                 f.write(cur_seed)
             incomplete_fix_seeds.append(inc_path)
 
-        # Check for non-crashing behavioral divergence
-        if (u_code == 0 and p_code != 0 and not p_asan) or (u_code == 0 and p_code == 0 and u_out != p_out and mode in ("cli_arg", "file")):
+        # Check for non-crashing behavioral divergence across all modes (including stdin)
+        if (u_code == 0 and p_code != 0 and not p_asan) or (u_code == 0 and p_code == 0 and u_out != p_out):
             divergence_count += 1
             if len(divergence_details) < 25:
                 divergence_details.append(f"seed#{idx}: exit({u_code} vs {p_code}) len({len(u_out)} vs {len(p_out)})")

@@ -21,6 +21,7 @@ type AttemptOutcome struct {
 	ToolName        string
 	Class           FailureClass
 	Success         bool
+	BenignNegative  bool
 	Technique       string
 	Encoding        string
 	ContentType     string
@@ -315,6 +316,9 @@ func (tb *TaskBlackboard) RecordAttemptOutcome(o AttemptOutcome) {
 	ep := strings.TrimSpace(o.EndpointPattern)
 	tool := strings.TrimSpace(o.ToolName)
 	if !o.Success && o.Class == FailNone {
+		if o.BenignNegative {
+			return
+		}
 		o.Class = FailUnclassifiedBarrier
 	}
 	cls := o.Class

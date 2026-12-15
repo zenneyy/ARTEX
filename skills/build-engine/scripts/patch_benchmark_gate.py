@@ -74,22 +74,33 @@ def measure_execution(binary_path: str, args_list: List[str], input_bytes: bytes
         return 0.0, 0, -998
 
 
-def benchmark_binary(binary_path: str, args_list: List[str], input_bytes: bytes, iterations: int) -> Tuple[float, int]:
-    """Runs multiple calibration iterations and returns (avg_duration_ms, avg_rss_kb)."""
-    durations = []
-    rss_values = []
+def benchmark_pair_interleaved(
+    unpatched: str,
+    patched: str,
+    args_list: List[str],
+    input_bytes: bytes,
+    iterations: int,
+) -> Tuple[List[float], List[int], List[float], List[int]]:
+    """Run interleaved warmup + pairs (unpatched, patched) to cancel transient host load bias."""
+    measure_execution(unpatched, args_list, input_bytes)
+    measure_execution(patched, args_list, input_bytes)
 
-    # Warmup run
-    measure_execution(binary_path, args_list, input_bytes)
-
-    for _ in range(iterations):
-        d_ms, rss_kb, _ = measure_execution(binary_path, args_list, input_bytes)
-        durations.append(d_ms)
-        rss_values.append(rss_kb)
-
-    avg_time = statistics.mean(durations) if durations else 0.0
-    avg_rss = int(statistics.mean(rss_values)) if rss_values else 0
-    return avg_time, avg_rss
+    u_times: List[float] = []
+    u_rss: List[int] = []
+    p_times: List[float] = []
+    p_rss: List[int] = []
+    for i in range(max(1, iterations)):
+        if i % 2 == 0:
+            du, ru, _ = measure_execution(unpatched, args_list, input_bytes)
+            dp, rp, _ = measure_execution(patched, args_list, input_bytes)
+        else:
+            dp, rp, _ = measure_execution(patched, args_list, input_bytes)
+            du, ru, _ = measure_execution(unpatched, args_list, input_bytes)
+        u_times.append(du)
+        u_rss.append(ru)
+        p_times.append(dp)
+        p_rss.append(rp)
+    return u_times, u_rss, p_times, p_rss
 
 
 def run_benchmark_gate(
@@ -101,28 +112,51 @@ def run_benchmark_gate(
     cpu_threshold_pct: float = 5.0,
     rss_threshold_pct: float = 10.0
 ) -> Dict[str, Any]:
-    """Evaluates overhead delta between unpatched and patched binaries."""
+    """Evaluates overhead delta between unpatched and patched binaries using jitter-tolerant medians."""
     input_bytes = b""
     if input_file and os.path.isfile(input_file):
         with open(input_file, "rb") as f:
             input_bytes = f.read()
 
-    u_time, u_rss = benchmark_binary(unpatched, args_list, input_bytes, iterations)
-    p_time, p_rss = benchmark_binary(patched, args_list, input_bytes, iterations)
+    u_times, u_rss_list, p_times, p_rss_list = benchmark_pair_interleaved(
+        unpatched, patched, args_list, input_bytes, iterations
+    )
 
-    # Compute percentage deltas
-    time_delta_pct = 0.0
-    if u_time > 0:
-        time_delta_pct = round(((p_time - u_time) / u_time) * 100.0, 2)
+    def _stats(ut: List[float], ur: List[int], pt: List[float], pr: List[int]):
+        u_med = statistics.median(ut) if ut else 0.0
+        p_med = statistics.median(pt) if pt else 0.0
+        u_rmed = int(statistics.median(ur)) if ur else 0
+        p_rmed = int(statistics.median(pr)) if pr else 0
+        tdelta = round(((p_med - u_med) / u_med) * 100.0, 2) if u_med > 0 else 0.0
+        rdelta = round(((p_rmed - u_rmed) / float(u_rmed)) * 100.0, 2) if u_rmed > 0 else 0.0
+        return u_med, p_med, u_rmed, p_rmed, tdelta, rdelta
 
-    rss_delta_pct = 0.0
-    if u_rss > 0:
-        rss_delta_pct = round(((p_rss - u_rss) / float(u_rss)) * 100.0, 2)
+    u_time, p_time, u_rss, p_rss, time_delta_pct, rss_delta_pct = _stats(
+        u_times, u_rss_list, p_times, p_rss_list
+    )
+
+    cpu_exceeded = time_delta_pct > cpu_threshold_pct and (p_time - u_time) > 2.0
+    if cpu_exceeded:
+        # Confirm with a second interleaved sample batch so transient host jitter cannot reject valid patches.
+        confirm_iters = max(3, min(10, iterations))
+        u_t2, u_r2, p_t2, p_r2 = benchmark_pair_interleaved(
+            unpatched, patched, args_list, input_bytes, confirm_iters
+        )
+        u_times.extend(u_t2)
+        u_rss_list.extend(u_r2)
+        p_times.extend(p_t2)
+        p_rss_list.extend(p_r2)
+        u_time, p_time, u_rss, p_rss, time_delta_pct, rss_delta_pct = _stats(
+            u_times, u_rss_list, p_times, p_rss_list
+        )
+        u_stdev = statistics.pstdev(u_times) if len(u_times) >= 3 else 0.0
+        jitter_floor_ms = max(2.0, min(5.0, u_stdev * 0.75))
+        cpu_exceeded = time_delta_pct > cpu_threshold_pct and (p_time - u_time) > jitter_floor_ms
 
     passed = True
     evaluation = "PASSED_PERFORMANCE_GATE"
 
-    if time_delta_pct > cpu_threshold_pct and (p_time - u_time) > 2.0: # require at least 2ms absolute delta
+    if cpu_exceeded:
         passed = False
         evaluation = f"REJECTED_HIGH_CPU_OVERHEAD: {time_delta_pct}% exceeds {cpu_threshold_pct}% ceiling"
     elif rss_delta_pct > rss_threshold_pct:
@@ -141,7 +175,7 @@ def run_benchmark_gate(
         "rss_delta_pct": rss_delta_pct,
         "threshold_cpu_pct": cpu_threshold_pct,
         "threshold_rss_pct": rss_threshold_pct,
-        "iterations": iterations
+        "iterations": len(u_times)
     }
 
 

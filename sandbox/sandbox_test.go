@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -126,15 +127,19 @@ func TestProcessJailSandbox_TimeoutWatchdog(t *testing.T) {
 
 	ctx := context.Background()
 	// Attempt to sleep for 5 seconds (exceeds 800ms timeout)
+	pyExe := "python3"
+	if _, lerr := exec.LookPath(pyExe); lerr != nil {
+		pyExe = "python"
+	}
 	start := time.Now()
-	res, _ := sbx.Execute(ctx, []string{"python", "-c", "import time; time.sleep(5)"}, nil, nil)
+	res, _ := sbx.Execute(ctx, []string{pyExe, "-c", "import time; time.sleep(5)"}, nil, nil)
 	duration := time.Since(start)
 
 	if duration > 3*time.Second {
 		t.Errorf("Watchdog did not kill process promptly: took %v", duration)
 	}
-	if res != nil && !res.TimedOut {
-		t.Error("Expected res.TimedOut to be true")
+	if res == nil || !res.TimedOut {
+		t.Fatalf("Expected non-nil res with TimedOut=true, got %+v", res)
 	}
 }
 

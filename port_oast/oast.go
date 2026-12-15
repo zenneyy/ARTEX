@@ -121,6 +121,7 @@ type OAST struct {
 	rmiAddr      string
 	smbAddr      string
 	multiClosers []func()
+	multiWG      sync.WaitGroup
 
 	hookMu sync.RWMutex
 	hook   CallbackHook
@@ -254,6 +255,7 @@ func (o *OAST) Close() error {
 				fn()
 			}
 		}
+		o.multiWG.Wait()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		err = o.server.Shutdown(ctx)
@@ -387,17 +389,13 @@ func (o *OAST) Mint(taskID int64, label string, ttl time.Duration) (Token, error
 		if o.smbAddr != "" {
 			smbHost := token + "." + extHost
 			if extHost == "" {
-				if h, p, serr := net.SplitHostPort(o.smbAddr); serr == nil && h != "" {
+				if h, _, serr := net.SplitHostPort(o.smbAddr); serr == nil && h != "" {
 					if h == "0.0.0.0" || h == "::" {
 						h = "127.0.0.1"
 					}
-					if p != "" && p != "445" {
-						smbHost = net.JoinHostPort(h, p)
-					} else {
-						smbHost = h
-					}
+					smbHost = h
 				} else {
-					smbHost = o.smbAddr
+					smbHost = strings.Split(o.smbAddr, ":")[0]
 				}
 			}
 			out.CallbackSMB = `\\` + smbHost + `\share\` + token
@@ -457,11 +455,6 @@ func (o *OAST) handle(w http.ResponseWriter, r *http.Request) {
 		ok(w)
 		return
 	}
-	if !o.limiter.allow(token, o.now()) {
-		ok(w)
-		return
-	}
-
 	row, found, err := o.store.LookupOASTToken(token)
 	if err != nil {
 		log.Printf("[oast] token lookup: %v", err)
@@ -469,6 +462,12 @@ func (o *OAST) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !found || o.now().After(row.ExpiresAt) {
+		ok(w)
+		return
+	}
+	// Apply global/token rate limiting only after validating the token exists and is active,
+	// preventing unauthenticated unknown-token floods from exhausting legitimate callbacks.
+	if !o.limiter.allow(token, o.now()) {
 		ok(w)
 		return
 	}

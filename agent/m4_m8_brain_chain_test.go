@@ -233,9 +233,6 @@ func TestM9_PlannerRenderTriggers_ProgressMetrics_And_Wrapup(t *testing.T) {
 		{Kind: "budget_warn", Detail: "80% task budget consumed"},
 	}
 	out := renderTriggers(&db.ExplorationStore{}, evs)
-	for _, want := range []string{"autopilot", "coverage", "覆盖度", "深度", "预算", "no new intents for 10m", "3 untested hosts remain", "2 findings lack L3 proof", "80% task budget consumed"} {
-		_ = want
-	}
 	for _, want := range []string{"no new intents for 10m", "3 untested hosts remain", "2 findings lack L3 proof", "80% task budget consumed"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("renderTriggers missing detail %q in output:\n%s", want, out)

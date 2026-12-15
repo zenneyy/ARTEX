@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -208,7 +209,23 @@ func (r *CrashBucketRegistry) RegisterCrash(ctx context.Context, rawTrace string
 	return cluster, false, nil
 }
 
-// ClusterBatch executes batch deduplication on a directory of crash files using crash_dedup_engine.py.
+// normalizeExploitabilityTier extracts the canonical severity tier from descriptive
+// triage labels (e.g. "CRITICAL (Controlled Write)" -> "CRITICAL").
+func normalizeExploitabilityTier(raw string) string {
+	up := strings.ToUpper(strings.TrimSpace(raw))
+	if up == "" {
+		return "UNKNOWN"
+	}
+	for _, tier := range []string{"CRITICAL", "EXPLOITABLE", "HIGH", "MEDIUM", "LOW"} {
+		if up == tier || strings.HasPrefix(up, tier+" ") || strings.HasPrefix(up, tier+"(") || strings.HasPrefix(up, tier+":") {
+			return tier
+		}
+	}
+	return "UNKNOWN"
+}
+
+// ClusterBatch executes batch deduplication on a directory of crash files using crash_dedup_engine.py
+// and populates the in-memory cluster registry so fuzz_get_unique_crashes reflects deduplicated bugs.
 func (r *CrashBucketRegistry) ClusterBatch(ctx context.Context, crashDir string) (map[string]any, error) {
 	scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "crash_dedup_engine.py")
 	out, err := runPythonTool(ctx, crashDir, []string{scriptPath, "--crash-dir", crashDir}, nil)
@@ -220,10 +237,94 @@ func (r *CrashBucketRegistry) ClusterBatch(ctx context.Context, crashDir string)
 	if err := json.Unmarshal(out, &res); err != nil {
 		return nil, fmt.Errorf("invalid dedup json: %w", err)
 	}
+
+	var batch struct {
+		Clusters []CrashCluster `json:"clusters"`
+	}
+	if err := json.Unmarshal(out, &batch); err == nil && len(batch.Clusters) > 0 {
+		now := time.Now().UTC()
+		r.mu.Lock()
+		if r.clusters == nil {
+			r.clusters = make(map[string]*CrashCluster)
+		}
+		for _, cl := range batch.Clusters {
+			sig := strings.TrimSpace(cl.Signature)
+			if sig == "" {
+				sig = strings.TrimSpace(cl.ClusterID)
+			}
+			if sig == "" {
+				continue
+			}
+			cl.Signature = sig
+			if cl.ClusterID == "" {
+				cl.ClusterID = sig
+			}
+			if existing, ok := r.clusters[sig]; ok {
+				existing.LastSeen = now
+				if existing.Exploitability == "" && cl.Exploitability != "" {
+					existing.Exploitability = cl.Exploitability
+				}
+				seenSeed := map[string]bool{}
+				if existing.PrimarySeedPath != "" {
+					seenSeed[existing.PrimarySeedPath] = true
+				}
+				for _, ds := range existing.DuplicateSeeds {
+					if ds != "" {
+						seenSeed[ds] = true
+					}
+				}
+				allNewSeeds := make([]string, 0, 1+len(cl.DuplicateSeeds))
+				if cl.PrimarySeedPath != "" {
+					allNewSeeds = append(allNewSeeds, cl.PrimarySeedPath)
+				}
+				allNewSeeds = append(allNewSeeds, cl.DuplicateSeeds...)
+				for _, sp := range allNewSeeds {
+					if sp == "" || seenSeed[sp] {
+						continue
+					}
+					seenSeed[sp] = true
+					var sz int64
+					if fi, serr := os.Stat(sp); serr == nil {
+						sz = fi.Size()
+					} else if sp == cl.PrimarySeedPath {
+						sz = cl.PrimarySeedSize
+					}
+					if sz > 0 && (existing.PrimarySeedSize == 0 || sz < existing.PrimarySeedSize) {
+						if existing.PrimarySeedPath != "" && existing.PrimarySeedPath != sp {
+							existing.DuplicateSeeds = append(existing.DuplicateSeeds, existing.PrimarySeedPath)
+						}
+						existing.PrimarySeedPath = sp
+						existing.PrimarySeedSize = sz
+					} else {
+						existing.DuplicateSeeds = append(existing.DuplicateSeeds, sp)
+					}
+				}
+				if cl.HitCount > existing.HitCount {
+					existing.HitCount = cl.HitCount
+				}
+				if existing.Trace == nil && cl.Trace != nil {
+					existing.Trace = cl.Trace
+				}
+			} else {
+				nc := cl
+				if nc.DuplicateSeeds == nil {
+					nc.DuplicateSeeds = make([]string, 0)
+				}
+				if nc.HitCount <= 0 {
+					nc.HitCount = 1 + len(nc.DuplicateSeeds)
+				}
+				nc.FirstSeen = now
+				nc.LastSeen = now
+				r.clusters[sig] = &nc
+			}
+		}
+		r.mu.Unlock()
+	}
+
 	return res, nil
 }
 
-// GetClusters returns a sorted list of unique bug clusters (ordered by priority: CRITICAL > HIGH > MEDIUM > LOW).
+// GetClusters returns a sorted list of unique bug clusters (ordered by priority: CRITICAL/EXPLOITABLE > HIGH > MEDIUM > LOW > UNKNOWN).
 func (r *CrashBucketRegistry) GetClusters() []*CrashCluster {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -233,10 +334,23 @@ func (r *CrashBucketRegistry) GetClusters() []*CrashCluster {
 		list = append(list, c)
 	}
 
-	priority := map[string]int{"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+	priority := map[string]int{
+		"CRITICAL":    0,
+		"EXPLOITABLE": 0,
+		"HIGH":        1,
+		"MEDIUM":      2,
+		"LOW":         3,
+		"UNKNOWN":     4,
+	}
+	rankOf := func(expl string) int {
+		if p, ok := priority[normalizeExploitabilityTier(expl)]; ok {
+			return p
+		}
+		return 4
+	}
 	sort.Slice(list, func(i, j int) bool {
-		pi := priority[list[i].Exploitability]
-		pj := priority[list[j].Exploitability]
+		pi := rankOf(list[i].Exploitability)
+		pj := rankOf(list[j].Exploitability)
 		if pi != pj {
 			return pi < pj
 		}

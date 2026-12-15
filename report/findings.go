@@ -135,11 +135,9 @@ func FindingFilename(f *db.DBFinding) string {
 	if name == "" {
 		name = fmt.Sprintf("finding_%d", f.ID)
 	}
-	// 防御性:再剥一层路径,杜绝 zip slip。
+	// 防御性:再剥一层路径,杜绝 zip slip;按 UTF-8 字符边界截断，避免劈断多字节字符。
 	name = path.Base(name)
-	if len(name) > 120 {
-		name = name[:120]
-	}
+	name = truncateUTF8(name, 120)
 	return name + ".md"
 }
 

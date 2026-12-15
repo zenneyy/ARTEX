@@ -12,12 +12,14 @@ import operator
 import json
 import argparse
 
+_Z3_IMPORT_ERR = None
 try:
     import z3
     HAS_Z3 = True
-except ImportError:
+except ImportError as _z3_exc:
     z3 = None
     HAS_Z3 = False
+    _Z3_IMPORT_ERR = str(_z3_exc)
 
 if HAS_Z3:
     _ALLOWED_Z3_FUNCS = {
@@ -153,8 +155,10 @@ def solve_bitvector_constraints(variables, constraints):
     if not HAS_Z3:
         return {
             "status": "unavailable",
+            "error_class": "sandbox_missing_dep",
+            "missing_dependency": "z3",
             "satisfiable": False,
-            "error": "z3-solver is not installed in Python environment",
+            "error": f"ModuleNotFoundError: No module named 'z3' ({_Z3_IMPORT_ERR})",
         }
     solver = z3.Solver()
     vars_map = {}
@@ -215,8 +219,10 @@ def solve_bad_characters(buffer_len, bad_chars_hex, base_offset=0):
     if not HAS_Z3:
         return {
             "status": "unavailable",
+            "error_class": "sandbox_missing_dep",
+            "missing_dependency": "z3",
             "satisfiable": False,
-            "error": "z3-solver is not installed in Python environment",
+            "error": f"ModuleNotFoundError: No module named 'z3' ({_Z3_IMPORT_ERR})",
         }
     solver = z3.Solver()
     bad_bytes = [int(b, 16) if isinstance(b, str) and b.startswith("0x") else int(b) for b in bad_chars_hex]
@@ -258,6 +264,8 @@ def main():
     if args.solve_bad_chars:
         res = solve_bad_characters(args.length, args.bad_chars)
         print(json.dumps(res, indent=2))
+        if res.get("error_class") == "sandbox_missing_dep":
+            sys.exit(3)
         return
 
     if args.json_input:
@@ -267,6 +275,8 @@ def main():
             constraints_list = data.get("constraints", [])
             res = solve_bitvector_constraints(vars_list, constraints_list)
             print(json.dumps(res, indent=2))
+            if res.get("error_class") == "sandbox_missing_dep":
+                sys.exit(3)
         except Exception as e:
             print(json.dumps({"status": "error", "message": str(e)}, indent=2))
             sys.exit(1)
@@ -277,6 +287,8 @@ def main():
             data = json.loads(input_raw)
             res = solve_bitvector_constraints(data.get("variables", []), data.get("constraints", []))
             print(json.dumps(res, indent=2))
+            if res.get("error_class") == "sandbox_missing_dep":
+                sys.exit(3)
         else:
             parser.print_help()
 

@@ -12,9 +12,44 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/remediation"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+func splitCommandArgsBuild(cmd string) []string {
+	var args []string
+	var cur strings.Builder
+	var quote rune
+	inToken := false
+	for _, r := range cmd {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			inToken = true
+		case r == '\'' || r == '"':
+			quote = r
+			inToken = true
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			if inToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				inToken = false
+			}
+		default:
+			cur.WriteRune(r)
+			inToken = true
+		}
+	}
+	if inToken {
+		args = append(args, cur.String())
+	}
+	return args
+}
 
 // buildIngestProject ingests a C/C++ target repository, discovers the build system,
 // and generates a compile_commands.json compilation database.
@@ -74,21 +109,40 @@ func (t *ToolSet) buildIngestProject() actool.CoreTool {
 				args = append(args, "--build-cmd-str", in.BuildCmd)
 			}
 
-			execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-				Program: resolvePythonBin(),
-				Args:    args,
-				Timeout: 5 * time.Minute,
-			})
-			if err != nil {
-				return jsonResult(map[string]any{
-					"error": fmt.Sprintf("build interceptor execution failed: %v", err),
+			var execRes *sandbox.ExecResult
+			var err error
+			if shouldUseWSLForCompiler() {
+				wslArgs := []string{toWSLPath(scriptPath), "--project-dir", toWSLPath(in.ProjectDir), "--build-type", in.BuildType, "--out-dir", toWSLPath(in.OutDir)}
+				if in.BuildCmd != "" {
+					wslArgs = append(wslArgs, "--build-cmd-str", in.BuildCmd)
+				}
+				var wOut []byte
+				wOut, err = t.runWSLPythonTool(ctx, wslArgs, nil, 5*time.Minute)
+				execRes = &sandbox.ExecResult{Output: string(wOut)}
+				if err != nil {
+					return jsonResult(map[string]any{
+						"error":  fmt.Sprintf("build interceptor execution failed: %v", err),
+						"output": string(wOut),
+					})
+				}
+			} else {
+				execRes, err = sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+					Program: resolvePythonBin(),
+					Args:    args,
+					Env:     t.pythonExecEnv(),
+					Timeout: 5 * time.Minute,
 				})
-			}
-			if execRes.ExitCode != 0 || execRes.Error != "" {
-				return jsonResult(map[string]any{
-					"error":  fmt.Sprintf("build interceptor execution failed (exit %d): %s", execRes.ExitCode, execRes.Error),
-					"output": execRes.Output,
-				})
+				if err != nil {
+					return jsonResult(map[string]any{
+						"error": fmt.Sprintf("build interceptor execution failed: %v", err),
+					})
+				}
+				if execRes.ExitCode != 0 || execRes.Error != "" {
+					return jsonResult(map[string]any{
+						"error":  fmt.Sprintf("build interceptor execution failed (exit %d): %s", execRes.ExitCode, execRes.Error),
+						"output": execRes.Output,
+					})
+				}
 			}
 
 			var res map[string]any
@@ -170,7 +224,10 @@ func (t *ToolSet) buildCompileInstrumented() actool.CoreTool {
 				cxxPath = filepath.Join(wrapperDir, "artex-cxx")
 			}
 
-			tokens := strings.Fields(in.BuildCmd)
+			tokens := splitCommandArgsBuild(in.BuildCmd)
+			if len(tokens) == 0 {
+				tokens = []string{"make"}
+			}
 			extraEnv := []string{
 				fmt.Sprintf("CC=%s", ccPath),
 				fmt.Sprintf("CXX=%s", cxxPath),
@@ -404,6 +461,48 @@ func (t *ToolSet) buildSynthesizeHarness() actool.CoreTool {
 	)
 }
 
+// applyHarnessLLMRepair applies either a unified diff or raw C/C++ replacement returned by LLMRepairFunc.
+func applyHarnessLLMRepair(origBytes []byte, llmReply string) []byte {
+	trimmed := strings.TrimSpace(llmReply)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.Contains(trimmed, "@@") {
+		if ud, err := remediation.ParseUnifiedDiff(trimmed); err == nil && len(ud.Patches) > 0 {
+			if res, pErr := remediation.ApplyPatch(origBytes, ud.Patches[0], 4); pErr == nil && len(res.PatchedBytes) > 0 {
+				return res.PatchedBytes
+			}
+		}
+	}
+	// Accept fenced C/C++ code block if the hook returned full repaired harness source.
+	if strings.Contains(trimmed, "```") {
+		lines := strings.Split(trimmed, "\n")
+		var inside bool
+		var body []string
+		for _, ln := range lines {
+			st := strings.TrimSpace(ln)
+			if strings.HasPrefix(st, "```") {
+				if !inside {
+					inside = true
+					continue
+				}
+				break
+			}
+			if inside {
+				body = append(body, ln)
+			}
+		}
+		joined := strings.TrimSpace(strings.Join(body, "\n"))
+		if strings.Contains(joined, "LLVMFuzzerTestOneInput") {
+			return []byte(joined + "\n")
+		}
+	}
+	if strings.Contains(trimmed, "LLVMFuzzerTestOneInput") {
+		return []byte(trimmed + "\n")
+	}
+	return nil
+}
+
 // buildSynthesizeViableHarness synthesizes a viable LLVMFuzzerTestOneInput harness through closed-loop compiler repair and viability verification.
 func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 	return writeTool(
@@ -498,36 +597,58 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				doVerify = *in.VerifyViability
 			}
 
-			// Step 1: Run closed-loop compiler repair
+			// Step 1: Run closed-loop compiler repair (using WSL toolchain on Windows when native compiler is absent)
 			repairScript := resolveSkillScript("skills", "build-engine", "scripts", "harness_compiler_loop.py")
-			args := []string{
-				repairScript,
-				"--project-dir", in.ProjectDir,
-				"--func-name", in.FuncName,
-				"--out-dir", in.OutDir,
-				"--max-rounds", fmt.Sprintf("%d", in.MaxRepairRounds),
-			}
-			if in.Header != "" {
-				args = append(args, "--header", in.Header)
-			}
-			if in.CompileCommands != "" {
-				args = append(args, "--compile-commands", in.CompileCommands)
-			}
-			if in.IsCPP {
-				args = append(args, "--is-cpp")
-			}
-			if len(in.ExtraSources) > 0 {
-				args = append(args, "--extra-sources")
-				args = append(args, in.ExtraSources...)
-			}
-			if strings.TrimSpace(in.Sanitizer) != "" {
-				args = append(args, "--sanitizer", strings.ToLower(strings.TrimSpace(in.Sanitizer)))
-			}
-			if in.Sancov || doVerify {
-				args = append(args, "--sancov")
+			useWSL := shouldUseWSLForCompiler()
+			buildLoopArgs := func(overrideFile string, rounds int) []string {
+				conv := func(p string) string {
+					if useWSL && p != "" {
+						return toWSLPath(p)
+					}
+					return p
+				}
+				a := []string{
+					conv(repairScript),
+					"--project-dir", conv(in.ProjectDir),
+					"--func-name", in.FuncName,
+					"--out-dir", conv(in.OutDir),
+					"--max-rounds", fmt.Sprintf("%d", rounds),
+				}
+				if in.Header != "" {
+					a = append(a, "--header", conv(in.Header))
+				}
+				if in.CompileCommands != "" {
+					a = append(a, "--compile-commands", conv(in.CompileCommands))
+				}
+				if in.IsCPP {
+					a = append(a, "--is-cpp")
+				}
+				if len(in.ExtraSources) > 0 {
+					a = append(a, "--extra-sources")
+					for _, s := range in.ExtraSources {
+						a = append(a, conv(s))
+					}
+				}
+				if strings.TrimSpace(in.Sanitizer) != "" {
+					a = append(a, "--sanitizer", strings.ToLower(strings.TrimSpace(in.Sanitizer)))
+				}
+				if in.Sancov || doVerify {
+					a = append(a, "--sancov")
+				}
+				if overrideFile != "" {
+					a = append(a, "--harness-override", conv(overrideFile))
+				}
+				return a
 			}
 
-			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
+			runLoop := func(args []string) ([]byte, error) {
+				if useWSL {
+					return t.runWSLPythonTool(ctx, args, nil, 5*time.Minute)
+				}
+				return t.runTaskPythonTool(ctx, in.OutDir, args, nil)
+			}
+
+			out, err := runLoop(buildLoopArgs("", in.MaxRepairRounds))
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Harness compiler repair loop failed: %v", err),
@@ -547,12 +668,65 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 			if parseErr := json.Unmarshal(out, &loopRes); parseErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
+			loopRes.HarnessSource = fromWSLPath(loopRes.HarnessSource)
+			loopRes.HarnessBinary = fromWSLPath(loopRes.HarnessBinary)
+
+			// Step 1b: Go->Python LLM repair callback for non-trivial API/type/linker errors
+			if loopRes.Status != "success" && loopRes.HarnessSource != "" {
+				if hook := getGlobalLLMRepairHook(); hook != nil {
+					maxLLMRounds := 2
+					if in.MaxRepairRounds > 0 && in.MaxRepairRounds < maxLLMRounds {
+						maxLLMRounds = in.MaxRepairRounds
+					}
+					for attempt := 1; attempt <= maxLLMRounds && loopRes.Status != "success"; attempt++ {
+						origBytes, rErr := os.ReadFile(loopRes.HarnessSource)
+						if rErr != nil {
+							break
+						}
+						llmReply, hErr := hook(ctx, remediation.LLMRepairRequest{
+							SourceFile:   loopRes.HarnessSource,
+							VulnClass:    "harness_compile_repair",
+							FaultLine:    1,
+							OriginalCode: string(origBytes),
+							Diagnostics:  loopRes.CompilerOutput,
+							Attempt:      attempt,
+						})
+						if hErr != nil || strings.TrimSpace(llmReply) == "" {
+							break
+						}
+						repairedBytes := applyHarnessLLMRepair(origBytes, llmReply)
+						if len(repairedBytes) == 0 || string(repairedBytes) == string(origBytes) {
+							break
+						}
+						overridePath := filepath.Join(in.OutDir, fmt.Sprintf("harness_llm_repair_%d%s", attempt, filepath.Ext(loopRes.HarnessSource)))
+						if wErr := os.WriteFile(overridePath, repairedBytes, 0o644); wErr != nil {
+							break
+						}
+						reOut, reErr := runLoop(buildLoopArgs(overridePath, max(1, in.MaxRepairRounds-loopRes.RoundsUsed)))
+						if reErr != nil {
+							break
+						}
+						prevRepairs := append([]string(nil), loopRes.RepairsApplied...)
+						if json.Unmarshal(reOut, &loopRes) != nil {
+							break
+						}
+						loopRes.HarnessSource = fromWSLPath(loopRes.HarnessSource)
+						loopRes.HarnessBinary = fromWSLPath(loopRes.HarnessBinary)
+						loopRes.RepairsApplied = append(prevRepairs, append([]string{fmt.Sprintf("Round LLM-%d: applied Go->Python LLM repair callback", attempt)}, loopRes.RepairsApplied...)...)
+					}
+				}
+			}
 
 			// Step 2: If compiled successfully and verification requested, run viability verifier
 			var viabilityRes map[string]any
 			if doVerify && loopRes.HarnessBinary != "" {
 				viabilityScript := resolveSkillScript("skills", "build-engine", "scripts", "harness_viability_verifier.py")
-				vOut, _ := t.runTaskPythonTool(ctx, filepath.Dir(loopRes.HarnessBinary), []string{viabilityScript, "--binary", loopRes.HarnessBinary, "--runs", "20", "--timeout", "5"}, nil)
+				var vOut []byte
+				if shouldUseWSLForTarget(loopRes.HarnessBinary) {
+					vOut, _ = t.runWSLPythonTool(ctx, []string{toWSLPath(viabilityScript), "--binary", toWSLPath(loopRes.HarnessBinary), "--runs", "20", "--timeout", "5"}, nil, 60*time.Second)
+				} else {
+					vOut, _ = t.runTaskPythonTool(ctx, filepath.Dir(loopRes.HarnessBinary), []string{viabilityScript, "--binary", loopRes.HarnessBinary, "--runs", "20", "--timeout", "5"}, nil)
+				}
 				_ = json.Unmarshal(vOut, &viabilityRes)
 			}
 

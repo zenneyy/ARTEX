@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/sandbox"
@@ -246,6 +247,30 @@ func inferPrimitiveSeverity(class, confidence string) string {
 	}
 }
 
+func (t *ToolSet) confineReportPath(ctx context.Context, rawPath string, isWrite bool) (string, error) {
+	cleaned := strings.TrimSpace(rawPath)
+	if cleaned == "" {
+		return "", nil
+	}
+	if guard.IsUnsafePartialOrRootedPath(cleaned) {
+		return "", fmt.Errorf("【路径安全拦截】路径 %q 超出工作目录隔离边界", rawPath)
+	}
+	baseDir := ""
+	if t != nil {
+		baseDir = strings.TrimSpace(t.runDir)
+	}
+	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+		if reason, blocked := pp.ValidatePath(cleaned, baseDir, isWrite); blocked {
+			return "", fmt.Errorf("【路径策略拦截】%s", reason)
+		}
+		return filepath.Clean(cleaned), nil
+	}
+	if baseDir != "" {
+		return sandbox.ResolveConfinedPath(baseDir, cleaned, false)
+	}
+	return filepath.Clean(cleaned), nil
+}
+
 // reportGenerateSARIF exports findings to an OASIS SARIF v2.1.0 compliant JSON file.
 func (t *ToolSet) reportGenerateSARIF() actool.CoreTool {
 	return writeTool(
@@ -286,14 +311,27 @@ func (t *ToolSet) reportGenerateSARIF() actool.CoreTool {
 			if in.OutPath == "" {
 				in.OutPath = t.defaultWorkPath(".artex_build", "sarif_report.sarif.json")
 			}
+			confinedOut, cerr := t.confineReportPath(ctx, in.OutPath, true)
+			if cerr != nil {
+				return jsonResult(map[string]any{"error": cerr.Error()})
+			}
+			in.OutPath = confinedOut
+			if strings.TrimSpace(in.FindingsJSON) != "" {
+				confinedIn, cerr := t.confineReportPath(ctx, in.FindingsJSON, false)
+				if cerr != nil {
+					return jsonResult(map[string]any{"error": cerr.Error()})
+				}
+				in.FindingsJSON = confinedIn
+			}
 			if in.TaskID == 0 {
 				in.TaskID = t.currentTaskID()
 			}
 
-			// Ensure directory exists
-			if err := os.MkdirAll(filepath.Dir(in.OutPath), 0755); err != nil {
+			// Ensure directory exists with shared group permissions
+			if err := os.MkdirAll(filepath.Dir(in.OutPath), 0770); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to create output directory: %v", err)})
 			}
+			_ = os.Chmod(filepath.Dir(in.OutPath), 0770)
 
 			// Resolve input findings file
 			findingsFile := in.FindingsJSON
@@ -308,9 +346,10 @@ func (t *ToolSet) reportGenerateSARIF() actool.CoreTool {
 				if err != nil {
 					return jsonResult(map[string]any{"error": fmt.Sprintf("failed to serialize findings: %v", err)})
 				}
-				if err := os.WriteFile(tempFile, data, 0644); err != nil {
+				if err := os.WriteFile(tempFile, data, 0660); err != nil {
 					return jsonResult(map[string]any{"error": fmt.Sprintf("failed to write temp findings: %v", err)})
 				}
+				_ = os.Chmod(tempFile, 0660)
 				findingsFile = tempFile
 				defer os.Remove(tempFile)
 			}
@@ -403,6 +442,25 @@ func (t *ToolSet) reportGenerateAuditPackage() actool.CoreTool {
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath(".artex_build", "audit_package")
 			}
+			confinedDir, cerr := t.confineReportPath(ctx, in.OutDir, true)
+			if cerr != nil {
+				return jsonResult(map[string]any{"error": cerr.Error()})
+			}
+			in.OutDir = confinedDir
+			if strings.TrimSpace(in.FindingsJSON) != "" {
+				confinedIn, cerr := t.confineReportPath(ctx, in.FindingsJSON, false)
+				if cerr != nil {
+					return jsonResult(map[string]any{"error": cerr.Error()})
+				}
+				in.FindingsJSON = confinedIn
+			}
+			if strings.TrimSpace(in.SarifFile) != "" {
+				confinedSarif, cerr := t.confineReportPath(ctx, in.SarifFile, false)
+				if cerr != nil {
+					return jsonResult(map[string]any{"error": cerr.Error()})
+				}
+				in.SarifFile = confinedSarif
+			}
 			if in.TargetName == "" {
 				in.TargetName = "Target Application"
 			}
@@ -410,10 +468,11 @@ func (t *ToolSet) reportGenerateAuditPackage() actool.CoreTool {
 				in.TaskID = t.currentTaskID()
 			}
 
-			// Ensure output directory exists
-			if err := os.MkdirAll(in.OutDir, 0755); err != nil {
+			// Ensure output directory exists with shared group permissions
+			if err := os.MkdirAll(in.OutDir, 0770); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to create audit output directory: %v", err)})
 			}
+			_ = os.Chmod(in.OutDir, 0770)
 
 			// Resolve input findings file
 			findingsFile := in.FindingsJSON
@@ -428,9 +487,10 @@ func (t *ToolSet) reportGenerateAuditPackage() actool.CoreTool {
 				if err != nil {
 					return jsonResult(map[string]any{"error": fmt.Sprintf("failed to serialize findings: %v", err)})
 				}
-				if err := os.WriteFile(tempFile, data, 0644); err != nil {
+				if err := os.WriteFile(tempFile, data, 0660); err != nil {
 					return jsonResult(map[string]any{"error": fmt.Sprintf("failed to write temp findings: %v", err)})
 				}
+				_ = os.Chmod(tempFile, 0660)
 				findingsFile = tempFile
 				defer os.Remove(tempFile)
 			}
@@ -631,6 +691,32 @@ func (t *ToolSet) reportGenerateAIxCCPackage() actool.CoreTool {
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("artifacts", "submissions")
 			}
+			if cOut, cerr := t.confineReportPath(ctx, in.OutDir, true); cerr != nil {
+				return jsonResult(map[string]any{"error": cerr.Error()})
+			} else {
+				in.OutDir = cOut
+			}
+			if in.TargetBinary != "" {
+				if cBin, cerr := t.confineReportPath(ctx, in.TargetBinary, false); cerr != nil {
+					return jsonResult(map[string]any{"error": cerr.Error()})
+				} else {
+					in.TargetBinary = cBin
+				}
+			}
+			if in.PatchedBinary != "" {
+				if cPat, cerr := t.confineReportPath(ctx, in.PatchedBinary, false); cerr != nil {
+					return jsonResult(map[string]any{"error": cerr.Error()})
+				} else {
+					in.PatchedBinary = cPat
+				}
+			}
+			if in.PoVScript != "" {
+				if cPov, cerr := t.confineReportPath(ctx, in.PoVScript, false); cerr != nil {
+					return jsonResult(map[string]any{"error": cerr.Error()})
+				} else {
+					in.PoVScript = cPov
+				}
+			}
 
 			res, err := report.GenerateAIxCCPackage(in)
 			if err != nil {
@@ -730,6 +816,11 @@ func (t *ToolSet) reportGenerateBountySubmission() actool.CoreTool {
 
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("artifacts", "bounty_submissions")
+			}
+			if cOut, cerr := t.confineReportPath(ctx, in.OutDir, true); cerr != nil {
+				return jsonResult(map[string]any{"error": cerr.Error()})
+			} else {
+				in.OutDir = cOut
 			}
 
 			pkg, err := report.GenerateBountySubmission(in)

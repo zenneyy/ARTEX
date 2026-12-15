@@ -485,33 +485,34 @@ def run_headless_gdb(binary, payload_file="", extra_args=""):
         with tempfile.NamedTemporaryFile(mode="w", suffix=".lldb", encoding="utf-8", delete=False) as lf:
             lldb_script_path = lf.name
             lf.write(lscript)
+        stdin_f = open(payload_file, "rb") if payload_file and os.path.isfile(payload_file) else None
         try:
-            stdin_f = open(payload_file, "rb") if payload_file and os.path.isfile(payload_file) else None
             res = subprocess.run([lldb_bin, "--batch", "-s", lldb_script_path, binary], stdin=stdin_f, capture_output=True, text=True, timeout=15)
-            if stdin_f:
-                stdin_f.close()
             return res.stdout + "\n" + res.stderr
         except Exception:
             pass
         finally:
+            if stdin_f:
+                stdin_f.close()
             if os.path.exists(lldb_script_path):
                 os.remove(lldb_script_path)
 
     if os.name == "nt" and (_is_pe_binary(binary) or binary.lower().endswith((".exe", ".dll"))):
         cdb_bin = find_cdb_binary()
         if cdb_bin:
+            stdin_f = open(payload_file, "rb") if payload_file and os.path.isfile(payload_file) else None
             try:
                 pc_reg = "@eip" if _is_pe_32bit(binary) else "@rip"
                 cmd = [cdb_bin, "-g", "-c", f"r;u {pc_reg} L5;k;!analyze -v;q", binary]
                 if extra_args:
                     cmd.extend(shlex.split(extra_args))
-                stdin_f = open(payload_file, "rb") if payload_file and os.path.isfile(payload_file) else None
                 res = subprocess.run(cmd, stdin=stdin_f, capture_output=True, text=True, timeout=15)
-                if stdin_f:
-                    stdin_f.close()
                 return "---CDB_OUTPUT---\n" + res.stdout + "\n" + res.stderr
             except Exception:
                 pass
+            finally:
+                if stdin_f:
+                    stdin_f.close()
 
     return "GDB_NOT_FOUND"
 

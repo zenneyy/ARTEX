@@ -318,9 +318,21 @@ func (s *Server) serveTaskArtifact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "attachment file missing")
 		return
 	}
+	const sandboxedArtifactCSP = "sandbox; default-src 'none'; img-src 'self' data: blob:; style-src 'unsafe-inline'"
+	w.Header().Set("Content-Security-Policy", sandboxedArtifactCSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
 	// MIME 可能为空（历史登记/扫描补登记），此时按 kind 判断——否则图片会被
 	// 当成普通文件走 attachment，浏览器直接报错（v0.4.16 修复）。
-	isImage := a.Kind == "image" || strings.HasPrefix(strings.ToLower(a.Mime), "image/")
+	// 但 SVG/HTML/XML 属于主动内容载体，绝不允许 inline 渲染，强制 attachment 下载。
+	mimeBase := strings.ToLower(strings.TrimSpace(strings.SplitN(a.Mime, ";", 2)[0]))
+	ext := strings.ToLower(filepath.Ext(a.Name))
+	forceAttachment := strings.Contains(mimeBase, "svg") ||
+		strings.Contains(mimeBase, "html") ||
+		strings.Contains(mimeBase, "xml") ||
+		ext == ".svg" || ext == ".html" || ext == ".htm" || ext == ".xhtml" || ext == ".xml"
+
+	isImage := !forceAttachment && (a.Kind == "image" || strings.HasPrefix(mimeBase, "image/"))
 	q := r.URL.Query()
 	switch {
 	case isImage && q.Get("thumb") != "":

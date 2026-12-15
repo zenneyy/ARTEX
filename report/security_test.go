@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -49,3 +50,21 @@ func TestPhase5_FindingsCSV_NeutralizesFormulaInjection(t *testing.T) {
 	}
 }
 
+func TestFindingFilename_UTF8SafeTruncation(t *testing.T) {
+	longCJK := strings.Repeat("漏洞", 50)
+	got := FindingFilename(&db.DBFinding{
+		ID:       42,
+		Severity: "critical",
+		Name:     longCJK,
+	})
+	if !strings.HasSuffix(got, ".md") {
+		t.Fatalf("expected .md suffix, got %q", got)
+	}
+	stem := strings.TrimSuffix(got, ".md")
+	if len(stem) > 120 {
+		t.Fatalf("expected stem <= 120 bytes, got %d bytes: %q", len(stem), stem)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("expected valid UTF-8 filename, got %q", got)
+	}
+}

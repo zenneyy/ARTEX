@@ -6,13 +6,66 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+func shouldUseWSLForTarget(targetPath string) bool {
+	return runtime.GOOS == "windows" && !sandbox.ActiveRunner().IsRemote() && isELFBinary(targetPath)
+}
+
+func shouldUseWSLForCompiler() bool {
+	if runtime.GOOS != "windows" || sandbox.ActiveRunner().IsRemote() {
+		return false
+	}
+	if _, err := exec.LookPath("clang"); err == nil {
+		return false
+	}
+	if _, err := exec.LookPath("gcc"); err == nil {
+		return false
+	}
+	_, err := exec.LookPath("wsl")
+	return err == nil
+}
+
+func appendWSLEnv(baseEnv []string, pathKeys ...string) []string {
+	pathSet := map[string]bool{}
+	for _, pk := range pathKeys {
+		pathSet[pk] = true
+	}
+	var wslKeys []string
+	for _, kv := range baseEnv {
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "" && k != "WSLENV" {
+			if pathSet[k] {
+				wslKeys = append(wslKeys, k+"/u")
+			} else {
+				wslKeys = append(wslKeys, k)
+			}
+		}
+	}
+	if len(wslKeys) == 0 {
+		return baseEnv
+	}
+	return append(append([]string(nil), baseEnv...), "WSLENV="+strings.Join(wslKeys, ":"))
+}
+
+func (t *ToolSet) runWSLPythonTool(ctx context.Context, wslArgs []string, extraEnv []string, baseTimeout time.Duration, wslPathKeys ...string) ([]byte, error) {
+	env := append(t.pythonExecEnv(), extraEnv...)
+	env = appendWSLEnv(env, wslPathKeys...)
+	timeout := ResolvePythonExecTimeout(ctx, env, baseTimeout, 0)
+	return sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program: "wsl",
+		Args:    append([]string{"-e", "python3"}, wslArgs...),
+		Env:     env,
+		Timeout: timeout,
+	})
+}
 
 // fuzzGenerateHarness creates the tool that automatically synthesizes libFuzzer harnesses.
 func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
@@ -188,13 +241,24 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "crash_triage.py")
-			tmpFile, err := os.CreateTemp("", "asan_trace_*.txt")
+			traceDir := t.sharedDir()
+			if traceDir == "" {
+				traceDir = t.defaultWorkPath("fuzz_workspace")
+			}
+			if mkErr := os.MkdirAll(traceDir, 0o770); mkErr == nil {
+				_ = os.Chmod(traceDir, 0o770)
+			}
+			tmpFile, err := os.CreateTemp(traceDir, "asan_trace_*.txt")
 			if err != nil {
-				return jsonResult(map[string]any{"error": err.Error()})
+				tmpFile, err = os.CreateTemp("", "asan_trace_*.txt")
+				if err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
 			}
 			defer os.Remove(tmpFile.Name())
 			_, _ = tmpFile.WriteString(in.TraceText)
 			_ = tmpFile.Close()
+			_ = os.Chmod(tmpFile.Name(), 0o660)
 
 			triageOutDir := t.defaultWorkPath("fuzz_workspace")
 			_ = os.MkdirAll(triageOutDir, 0o755)
@@ -262,7 +326,8 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 					})
 				}
 
-				notifyVerified := strings.EqualFold(res.Triage.Exploitability, "EXPLOITABLE") || strings.EqualFold(res.Triage.Exploitability, "HIGH")
+				tier := normalizeExploitabilityTier(res.Triage.Exploitability)
+				notifyVerified := tier == "CRITICAL" || tier == "EXPLOITABLE" || tier == "HIGH"
 				registered = t.persistPrimitive(in.AssetID, Primitive{
 					Class:      pClass,
 					Name:       fmt.Sprintf("%s (%s)", res.Triage.Description, res.Triage.CrashType),
@@ -779,27 +844,62 @@ func (t *ToolSet) fuzzBuildSanitizerMatrix() actool.CoreTool {
 				extraEnv = append(extraEnv, "ARTEX_INSTRUMENT_SANCOV=1")
 			}
 
-			execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-				Program: resolvePythonBin(),
-				Args:    args,
-				Env:     extraEnv,
-				Timeout: 10 * time.Minute,
-			})
-			if err != nil {
-				return jsonResult(map[string]any{
-					"error": fmt.Sprintf("Sanitizer build failed: %v", err),
+			var outBytes []byte
+			if shouldUseWSLForCompiler() {
+				wslArgs := []string{
+					toWSLPath(scriptPath),
+					"--project-dir", toWSLPath(in.ProjectDir),
+					"--func-name", in.FuncName,
+					"--out-dir", toWSLPath(in.OutDir),
+					"--sanitizer", in.Sanitizer,
+				}
+				if enableSancov {
+					wslArgs = append(wslArgs, "--sancov")
+				}
+				if in.Header != "" {
+					wslArgs = append(wslArgs, "--header", toWSLPath(in.Header))
+				}
+				if in.IsCPP {
+					wslArgs = append(wslArgs, "--is-cpp")
+				}
+				if len(in.ExtraSources) > 0 {
+					wslArgs = append(wslArgs, "--extra-sources")
+					for _, s := range in.ExtraSources {
+						wslArgs = append(wslArgs, toWSLPath(s))
+					}
+				}
+				var wErr error
+				outBytes, wErr = t.runWSLPythonTool(ctx, wslArgs, extraEnv, 10*time.Minute)
+				if wErr != nil {
+					return jsonResult(map[string]any{
+						"error":  fmt.Sprintf("Sanitizer build failed: %v", wErr),
+						"output": string(outBytes),
+					})
+				}
+			} else {
+				execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+					Program: resolvePythonBin(),
+					Args:    args,
+					Env:     append(t.pythonExecEnv(), extraEnv...),
+					Timeout: 10 * time.Minute,
 				})
-			}
-			if execRes.ExitCode != 0 || execRes.Error != "" {
-				return jsonResult(map[string]any{
-					"error":  fmt.Sprintf("Sanitizer build failed (exit %d): %s", execRes.ExitCode, execRes.Error),
-					"output": execRes.Output,
-				})
+				if err != nil {
+					return jsonResult(map[string]any{
+						"error": fmt.Sprintf("Sanitizer build failed: %v", err),
+					})
+				}
+				if execRes.ExitCode != 0 || execRes.Error != "" {
+					return jsonResult(map[string]any{
+						"error":  fmt.Sprintf("Sanitizer build failed (exit %d): %s", execRes.ExitCode, execRes.Error),
+						"output": execRes.Output,
+					})
+				}
+				outBytes = []byte(execRes.Output)
 			}
 
 			var res map[string]any
-			if parseErr := json.Unmarshal([]byte(execRes.Output), &res); parseErr != nil {
-				return jsonResult(map[string]any{"raw_output": execRes.Output})
+			if parseErr := json.Unmarshal(outBytes, &res); parseErr != nil {
+				return jsonResult(map[string]any{"raw_output": string(outBytes)})
 			}
 			res["sanitizer_mode"] = in.Sanitizer
 			res["sancov_enabled"] = enableSancov
@@ -851,7 +951,19 @@ func (t *ToolSet) fuzzDistillCorpus() actool.CoreTool {
 				args = append(args, "--binary", in.Binary)
 			}
 
-			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
+			var out []byte
+			var err error
+			if in.Binary != "" && shouldUseWSLForTarget(in.Binary) {
+				wslArgs := []string{
+					toWSLPath(scriptPath),
+					"--input-dir", toWSLPath(in.InputDir),
+					"--out-dir", toWSLPath(in.OutDir),
+					"--binary", toWSLPath(in.Binary),
+				}
+				out, err = t.runWSLPythonTool(ctx, wslArgs, nil, 120*time.Second)
+			} else {
+				out, err = t.runTaskPythonTool(ctx, in.OutDir, args, nil)
+			}
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Corpus distiller failed: %v", err),
@@ -893,6 +1005,7 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 					"description": "Optional path to baseline bitmap JSON to compute delta edges.",
 				},
 			},
+			"required": []any{"binary"},
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -904,27 +1017,41 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-
-			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "coverage_bitmap_engine.py")
-			var args []string
-			if in.Binary != "" {
-				args = append(args, "--binary", in.Binary)
+			if strings.TrimSpace(in.Binary) == "" {
+				return jsonResult(map[string]any{"error": "binary is required for coverage bitmap extraction"})
 			}
-			if in.Seed != "" {
-				args = append(args, "--seed", in.Seed)
-			}
-			if in.Corpus != "" {
-				args = append(args, "--corpus", in.Corpus)
-			}
-			if in.BaselineBitmap != "" {
-				args = append(args, "--baseline-bitmap", in.BaselineBitmap)
-			}
-
 			if in.Seed == "" && in.Corpus == "" {
 				return jsonResult(map[string]any{"error": "must provide seed or corpus"})
 			}
 
-			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.Binary), append([]string{scriptPath}, args...), nil)
+			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "coverage_bitmap_engine.py")
+			var out []byte
+			var err error
+			if shouldUseWSLForTarget(in.Binary) {
+				wslArgs := []string{toWSLPath(scriptPath), "--binary", toWSLPath(in.Binary)}
+				if in.Seed != "" {
+					wslArgs = append(wslArgs, "--seed", toWSLPath(in.Seed))
+				}
+				if in.Corpus != "" {
+					wslArgs = append(wslArgs, "--corpus", toWSLPath(in.Corpus))
+				}
+				if in.BaselineBitmap != "" {
+					wslArgs = append(wslArgs, "--baseline-bitmap", toWSLPath(in.BaselineBitmap))
+				}
+				out, err = t.runWSLPythonTool(ctx, wslArgs, nil, 120*time.Second)
+			} else {
+				args := []string{scriptPath, "--binary", in.Binary}
+				if in.Seed != "" {
+					args = append(args, "--seed", in.Seed)
+				}
+				if in.Corpus != "" {
+					args = append(args, "--corpus", in.Corpus)
+				}
+				if in.BaselineBitmap != "" {
+					args = append(args, "--baseline-bitmap", in.BaselineBitmap)
+				}
+				out, err = t.runTaskPythonTool(ctx, filepath.Dir(in.Binary), args, nil)
+			}
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Coverage bitmap engine failed: %v", err),

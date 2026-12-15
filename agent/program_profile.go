@@ -531,11 +531,12 @@ func (t *ToolSet) buildScopedRedirectCheck(ctx context.Context, proxyURL string)
 				return fmt.Errorf("redirect egress violation: %w", err)
 			}
 		}
-		if proxyURL != "" {
+		if proxyURL != "" || envProxyActive(req) {
 			if err := verifyProxiedTargetIPs(ctx, t.taskID, nextURL); err != nil {
 				return fmt.Errorf("redirect proxy SSRF violation: %w", err)
 			}
 		}
+		stripCrossOriginRedirectHeaders(req, via)
 		return nil
 	}
 }
@@ -619,7 +620,14 @@ func init() {
 }
 
 func isMCPMutatingTool(toolName string, rawInput json.RawMessage) (mutating bool, isRace bool) {
-	low := strings.ToLower(toolName)
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	mcpTool := low
+	if strings.HasPrefix(low, "mcp__") {
+		parts := strings.SplitN(strings.TrimPrefix(low, "mcp__"), "__", 2)
+		if len(parts) > 1 && parts[1] != "" {
+			mcpTool = parts[1]
+		}
+	}
 	var inMap map[string]any
 	_ = json.Unmarshal(rawInput, &inMap)
 	if m, _ := inMap["method"].(string); strings.TrimSpace(m) != "" {
@@ -630,27 +638,105 @@ func isMCPMutatingTool(toolName string, rawInput json.RawMessage) (mutating bool
 	if strings.Contains(low, "race") || strings.Contains(low, "concurren") {
 		isRace = true
 	}
-	for _, readPat := range []string{
-		"__status", "_status", "__list", "_list", "__get_", "_get_", "_search", "__search",
-		"proxy_history", "websocket_history", "sitemap", "compare", "analyze_tokens",
-		"decode_encode", "extract_principals", "list_bchecks", "coverage_sync",
-		"screenshot", "snapshot", "console", "network_requests", "resolve_cwe",
-	} {
-		if strings.Contains(low, readPat) {
-			return mutating, isRace
-		}
+	if mutating {
+		return true, isRace
 	}
+
+	// Recursive check for passthrough wrapper tools.
+	if strings.Contains(mcpTool, "passthrough") {
+		innerTool, _ := inMap["mcp_tool"].(string)
+		if strings.TrimSpace(innerTool) == "" {
+			return true, isRace
+		}
+		var innerArgs json.RawMessage
+		if rawA, ok := inMap["arguments"]; ok && rawA != nil {
+			innerArgs, _ = json.Marshal(rawA)
+		}
+		innerMut, innerRace := isMCPMutatingTool(innerTool, innerArgs)
+		return innerMut, isRace || innerRace
+	}
+
+	// Action-scoped tools: allow read-only inspection actions, block mutating actions.
+	actLow := strings.ToLower(strings.TrimSpace(fmt.Sprintf("%v", inMap["action"])))
+	if inMap["action"] == nil {
+		actLow = ""
+	}
+	switch {
+	case mcpTool == "burp_organizer" || mcpTool == "organizer":
+		return actLow != "" && actLow != "list", isRace
+	case mcpTool == "burp_proxy_intercept" || mcpTool == "proxy_intercept":
+		return actLow != "" && actLow != "status", isRace
+	case mcpTool == "burp_manage_bcheck" || mcpTool == "manage_bcheck":
+		return actLow != "" && actLow != "list" && actLow != "validate", isRace
+	case mcpTool == "burp_project_options" || mcpTool == "project_options":
+		return actLow != "" && actLow != "get", isRace
+	case mcpTool == "burp_scan_control" || mcpTool == "scan_control":
+		return actLow != "task_engine_get", isRace
+	case mcpTool == "browser_tabs":
+		return actLow != "" && actLow != "list", isRace
+	}
+
+	// Explicit mutating patterns take precedence.
 	for _, mutPat := range []string{
-		"active_scan", "send_repeater", "intruder", "verify", "attack", "exploit",
+		"active_scan", "send_repeater", "send_http", "send_ws", "send_websocket",
+		"intruder", "verify", "attack", "exploit", "replay", "mutate",
 		"create_", "update_", "delete_", "set_", "start", "push", "install",
-		"brute", "fuzz", "sqli", "xss", "hydra", "medusa", "patator", "responder",
-		"pacu", "metasploit", "msfvenom", "audit_jwt", "audit_graphql", "collaborator",
+		"navigate", "click", "type", "fill", "select_option", "press_key",
+		"hover", "drag", "file_upload", "handle_dialog", "close", "resize",
+		"brute", "fuzz", "sqli", "sqlmap", "nuclei", "dalfox", "xss", "hydra", "medusa",
+		"patator", "responder", "pacu", "metasploit", "msfvenom", "audit_jwt",
+		"audit_graphql", "collaborator", "evaluate", "run_command", "run_code",
+		"exec", "write",
 	} {
 		if strings.Contains(low, mutPat) {
 			return true, isRace
 		}
 	}
-	return mutating, isRace
+
+	// Genuine read-only status polling (only when no active attack verb is embedded).
+	isStatusPoll := (strings.Contains(low, "_status") || strings.Contains(low, "__status")) &&
+		!strings.Contains(low, "create_") && !strings.Contains(low, "start_") && !strings.Contains(low, "send_") && !strings.Contains(low, "run_") && !strings.Contains(low, "set_")
+	if isStatusPoll {
+		return false, isRace
+	}
+
+	// Explicit read-only prefix allowlist across Burp, Playwright, HEXStrike & diagnostic MCPs.
+	for _, readPrefix := range []string{
+		"get_", "list_", "search_", "read_", "burp_get_", "burp_list_",
+		"check_", "inspect_", "describe_", "query_", "fetch_", "view_", "output_",
+	} {
+		if strings.HasPrefix(mcpTool, readPrefix) {
+			return false, isRace
+		}
+	}
+
+	// Explicit read-only tool / capability allowlist.
+	switch mcpTool {
+	case "burp_status", "burp_scan_status", "burp_coverage_diff", "coverage_sync",
+		"proxy_history", "websocket_history", "sitemap", "compare", "burp_compare",
+		"analyze_tokens", "burp_analyze_tokens", "decode_encode", "burp_decode_encode",
+		"extract_principals", "burp_extract_principals", "list_bchecks", "burp_list_bchecks",
+		"base64_encode", "base64_decode", "url_encode", "url_decode", "generate_random_string",
+		"browser_snapshot", "browser_take_screenshot", "browser_console_messages",
+		"browser_network_requests", "browser_tabs", "browser_wait_for",
+		"resolve_cwe", "health", "server_health", "check_health", "select_tools",
+		"list_tools", "hexstrike_health", "hexstrike_status",
+		"checksec", "strings", "readelf", "objdump", "exiftool", "binwalk", "whois", "dig":
+		return false, isRace
+	}
+	for _, readPat := range []string{
+		"proxy_history", "websocket_history", "sitemap", "analyze_tokens",
+		"decode_encode", "extract_principals", "list_bchecks", "coverage_sync",
+		"browser_snapshot", "browser_take_screenshot", "browser_console_messages",
+		"browser_network_requests", "browser_wait_for", "resolve_cwe",
+	} {
+		if strings.Contains(mcpTool, readPat) {
+			return false, isRace
+		}
+	}
+
+	// Fail closed under DryRun for any unlisted MCP tool.
+	return true, isRace
 }
 
 func evaluateMCPProgramProfile(ctx context.Context, taskID int64, toolName string, rawInput json.RawMessage, targets []guard.TargetDestination) (string, bool, bool) {

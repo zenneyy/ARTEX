@@ -161,6 +161,9 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 	if err != nil {
 		return nil, fmt.Errorf("diff parse failed: %w", err)
 	}
+	if len(ud.Patches) == 0 {
+		return nil, fmt.Errorf("unified diff contains no patches (empty or no-op diff rejected)")
+	}
 
 	res := &StageResult{
 		TxID:    txID,
@@ -246,6 +249,9 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 		res.FilesTouched = append(res.FilesTouched, targetPath)
 	}
 
+	if res.HunksApplied == 0 && len(res.FilesTouched) == 0 {
+		return nil, fmt.Errorf("unified diff applied 0 hunks and touched 0 files")
+	}
 	tx.UpdatedAt = time.Now().UTC()
 	return res, nil
 }

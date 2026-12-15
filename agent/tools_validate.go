@@ -231,19 +231,34 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			spec.StealthMode = capProf.StealthMode
 			if hostIntel.KnownWAF != "" {
 				var warm []string
+				seenWarm := map[string]bool{}
 				for _, c := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
-					VulnClass: runner,
-					WAFVendor: hostIntel.KnownWAF,
-					Nonce:     token,
-					BaseValue: "1",
+					VulnClass:  runner,
+					WAFVendor:  hostIntel.KnownWAF,
+					Nonce:      token,
+					BaseValue:  "1",
+					TargetHost: extractHostFromRawURL(a.URL),
 				}) {
-					warm = append(warm, c.Payload)
-				}
-				for _, wb := range hostIntel.WinningBypasses {
-					if wb.Encoding != "" && len(warm) > 0 {
-						warm = append([]string{payload.TransformWebPayload(warm[0], wb.Encoding)}, warm...)
+					if !seenWarm[c.Payload] {
+						seenWarm[c.Payload] = true
+						warm = append(warm, c.Payload)
 					}
 				}
+				baseWarm := append([]string(nil), warm...)
+				var boosted []string
+				for _, wb := range hostIntel.WinningBypasses {
+					if wb.Encoding == "" {
+						continue
+					}
+					for _, raw := range baseWarm {
+						tr := payload.TransformWebPayload(raw, wb.Encoding)
+						if tr != "" && !seenWarm[tr] {
+							seenWarm[tr] = true
+							boosted = append(boosted, tr)
+						}
+					}
+				}
+				warm = append(boosted, warm...)
 				if len(warm) > 0 {
 					spec.WarmPayloads = warm
 				}
@@ -253,9 +268,14 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			case "rce":
 				res = validators.RunRCE(ctx, client, a.URL, a.Param, token, spec)
 			case "xss":
+				oob, cleanup := t.buildValidatorOOB("xss-val-"+token, token, a.WaitSeconds)
+				if cleanup != nil {
+					defer cleanup()
+				}
 				res = validators.RunXSS(ctx, client, a.URL, a.Param, token, validators.XSSOptions{
 					Browser:  true,
 					ProxyURL: t.egressProxy,
+					OOBURL:   oob.Base,
 					Spec:     &spec,
 				})
 			case "ssrf":
@@ -365,6 +385,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 					ToolName:        "validate_finding",
 					Class:           outcomeCls,
 					Success:         res.Verdict == validators.VerdictPass,
+					BenignNegative:  outcomeCls == FailNone && res.Verdict != validators.VerdictPass,
 					Technique:       winTech,
 					ErrorSample:     firstErrSample,
 				})

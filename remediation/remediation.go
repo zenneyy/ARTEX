@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -30,27 +32,39 @@ type PatchRequest struct {
 	ApplyToDisk         bool   `json:"apply_to_disk"`         // Whether to apply dual-verified patch to host workspace
 	OutDir              string `json:"out_dir,omitempty"`     // Directory for output patch files
 	CorpusDir           string `json:"corpus_dir,omitempty"`  // Optional corpus dir to drive post-PoV differential fuzz feedback
-	EnableDiffFuzz      bool   `json:"enable_diff_fuzz,omitempty"`
-	DiffMaxInputs       int    `json:"diff_max_inputs,omitempty"`
+	PoVSeed             string `json:"pov_seed,omitempty"`
+	DiffMode            string `json:"diff_mode,omitempty"`
+	DiffCLIArgsTemplate string `json:"diff_cli_args_template,omitempty"`
+	EnableDiffFuzz        bool    `json:"enable_diff_fuzz,omitempty"`
+	DiffMaxInputs         int     `json:"diff_max_inputs,omitempty"`
+	EnableBenchmarkGate   bool    `json:"enable_benchmark_gate,omitempty"`
+	BenchmarkInputFile    string  `json:"benchmark_input_file,omitempty"`
+	BenchmarkArgs         string  `json:"benchmark_args,omitempty"`
+	BenchmarkIterations   int     `json:"benchmark_iterations,omitempty"`
+	BenchmarkCPUThreshold float64 `json:"benchmark_cpu_threshold_pct,omitempty"`
+	BenchmarkRSSThreshold float64 `json:"benchmark_rss_threshold_pct,omitempty"`
 }
 
 // PatchReceipt represents cryptographic and technical verification of a synthesized patch.
 type PatchReceipt struct {
-	ReceiptID             string   `json:"receipt_id"`
-	TransactionID         string   `json:"transaction_id,omitempty"`
-	FilesTouched          []string `json:"files_touched,omitempty"`
-	DualVerified          bool     `json:"dual_verified"`           // True only if BOTH Criterion 1 and Criterion 2 pass
-	PoVNeutralized        bool     `json:"pov_neutralized"`         // Criterion 1: PoV now fails / exploit defeated
-	RegressionTestsPassed bool     `json:"regression_tests_passed"` // Criterion 2: Benign test suite passes cleanly
-	PatchDiff             string   `json:"patch_diff"`              // Unified diff format (remediation.patch)
-	PatchFilePath         string   `json:"patch_file_path"`         // Absolute path to patch file
-	OriginalSourceHash    string   `json:"original_source_hash"`    // SHA-256 of original source
-	PatchedSourceHash     string   `json:"patched_source_hash"`     // SHA-256 of patched source
-	IterationsUsed        int      `json:"iterations_used"`
-	CompilationOutput     string   `json:"compilation_output,omitempty"`
-	TestOutput            string   `json:"test_output,omitempty"`
-	PoVOutput             string   `json:"pov_output,omitempty"`
-	VerifiedAt            string   `json:"verified_at"`
+	ReceiptID             string            `json:"receipt_id"`
+	TransactionID         string            `json:"transaction_id,omitempty"`
+	FilesTouched          []string          `json:"files_touched,omitempty"`
+	DualVerified          bool              `json:"dual_verified"`           // True only if ALL verification criteria pass
+	PoVNeutralized        bool              `json:"pov_neutralized"`         // Criterion 1: PoV now fails / exploit defeated
+	RegressionTestsPassed bool              `json:"regression_tests_passed"` // Criterion 2: Benign test suite passes cleanly
+	BenchmarkPassed       bool              `json:"benchmark_passed"`        // Criterion 3: Performance/RSS overhead gate passes cleanly
+	PatchDiff             string            `json:"patch_diff"`              // Unified diff format (remediation.patch)
+	PatchFilePath         string            `json:"patch_file_path"`         // Absolute path to patch file
+	OriginalSourceHash    string            `json:"original_source_hash"`    // SHA-256 of original source
+	PatchedSourceHash     string            `json:"patched_source_hash"`     // SHA-256 of patched source
+	IterationsUsed        int               `json:"iterations_used"`
+	CompilationOutput     string            `json:"compilation_output,omitempty"`
+	TestOutput            string            `json:"test_output,omitempty"`
+	PoVOutput             string            `json:"pov_output,omitempty"`
+	BenchmarkOutput       string            `json:"benchmark_output,omitempty"`
+	Benchmark             *BenchmarkReceipt `json:"benchmark,omitempty"`
+	VerifiedAt            string            `json:"verified_at"`
 }
 
 // LLMRepairRequest provides AST/crash/compiler/diff context for LLM-guided patch synthesis fallback.
@@ -257,6 +271,14 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			}
 		}
 		patchDiff = normalizeDiffPathForRoot(patchDiff, projDir, req.SourceFile)
+		if strings.TrimSpace(patchDiff) == "" {
+			lastRepairFeedback = fmt.Sprintf("EMPTY_PATCH_DIFF (iter %d): patch synthesizer produced an empty/no-op unified diff. Generate a non-empty unified diff fixing the root cause.", iter)
+			if iter == maxIterations {
+				receipt.DualVerified = false
+				return receipt, nil
+			}
+			continue
+		}
 		receipt.PatchDiff = patchDiff
 		receipt.PatchFilePath = patchFile
 		receipt.PatchedSourceHash = patchedHash
@@ -270,9 +292,9 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 
 		// 3. Stage candidate patch into in-memory VFS (disk untouched)
 		stageRes, err := e.TxManager().StageDiff(tx.ID, patchDiff)
-		if err != nil {
+		if err != nil || stageRes == nil || (stageRes.HunksApplied == 0 && len(stageRes.FilesTouched) == 0) {
 			_ = e.TxManager().RollbackTransaction(tx.ID)
-			lastRepairFeedback = fmt.Sprintf("PATCH_STAGE_FAILURE (iter %d):\n%v\nEnsure unified diff headers match exact existing file paths and lines.", iter, err)
+			lastRepairFeedback = fmt.Sprintf("PATCH_STAGE_FAILURE (iter %d):\n%v\nEnsure unified diff headers match exact existing file paths and modify target code.", iter, err)
 			if iter == maxIterations {
 				receipt.DualVerified = false
 				return receipt, nil
@@ -367,8 +389,8 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		// 7. Criterion 1: PoV Neutralization Gate + Optional Differential Fuzz Counterexample Check
 		// MUST FAIL (PoV must NOT trigger exploitation) against the REBUILT PATCHED binary.
 		var patchedTarget string
-		if req.PoVScript != "" || req.EnableDiffFuzz || req.CorpusDir != "" {
-			patchedTarget = resolvePatchedTargetBinary(projDir, sbx.WorkDir(), req.TargetBinary, buildStartedAt)
+		if req.PoVScript != "" || req.EnableDiffFuzz || req.CorpusDir != "" || req.EnableBenchmarkGate || req.TargetBinary != "" {
+			patchedTarget = resolvePatchedTargetBinary(projDir, sbx.WorkDir(), req.TargetBinary, buildStartedAt, strings.TrimSpace(req.BuildCommand) != "")
 		}
 		if req.PoVScript != "" {
 			verifier := sandbox.NewPoVVerifier(e.sandboxMgr)
@@ -402,22 +424,46 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		}
 
 		// Optional Criterion 3: Differential Fuzz Counterexample Loop (unpatched vs patched)
-		if (req.EnableDiffFuzz || req.CorpusDir != "") && req.TargetBinary != "" && patchedTarget != "" {
-			maxIn := req.DiffMaxInputs
-			if maxIn <= 0 {
-				if req.CorpusDir != "" {
-					maxIn = 750
-				} else {
-					maxIn = 500
+		if req.EnableDiffFuzz || req.CorpusDir != "" {
+			if req.TargetBinary != "" && patchedTarget == "" {
+				lastRepairFeedback = "DIFFERENTIAL_FUZZ_ERROR: rebuild produced no patched target artifact in sandbox"
+				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+				_ = e.TxManager().RollbackTransaction(tx.ID)
+				if iter == maxIterations {
+					receipt.DualVerified = false
+					return receipt, nil
 				}
+				continue
 			}
-			if diffRep, derr := e.RunDifferentialFuzz(ctx, DifferentialFuzzRequest{
-				UnpatchedBinary: req.TargetBinary,
-				PatchedBinary:   patchedTarget,
-				CorpusDir:       req.CorpusDir,
-				MaxInputs:       maxIn,
-				OutDir:          filepath.Join(outDir, fmt.Sprintf("diff_iter_%d", iter)),
-			}); derr == nil && diffRep != nil {
+			if req.TargetBinary != "" && patchedTarget != "" {
+				maxIn := req.DiffMaxInputs
+				if maxIn <= 0 {
+					if req.CorpusDir != "" {
+						maxIn = 750
+					} else {
+						maxIn = 500
+					}
+				}
+				diffRep, derr := e.RunDifferentialFuzz(ctx, DifferentialFuzzRequest{
+					UnpatchedBinary: req.TargetBinary,
+					PatchedBinary:   patchedTarget,
+					Mode:            req.DiffMode,
+					CLIArgsTemplate: req.DiffCLIArgsTemplate,
+					CorpusDir:       req.CorpusDir,
+					PoVSeed:         req.PoVSeed,
+					MaxInputs:       maxIn,
+					OutDir:          filepath.Join(outDir, fmt.Sprintf("diff_iter_%d", iter)),
+				})
+				if derr != nil || diffRep == nil {
+					lastRepairFeedback = fmt.Sprintf("DIFFERENTIAL_FUZZ_EXEC_ERROR: %v", derr)
+					_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+					_ = e.TxManager().RollbackTransaction(tx.ID)
+					if iter == maxIterations {
+						receipt.DualVerified = false
+						return receipt, nil
+					}
+					continue
+				}
 				if diffRep.IncompleteFixDetected || diffRep.RegressionDetected {
 					receipt.PoVNeutralized = !diffRep.IncompleteFixDetected
 					receipt.RegressionTestsPassed = !diffRep.RegressionDetected
@@ -437,10 +483,83 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			}
 		}
 
+		// Criterion 3: Performance & Memory Overhead Benchmark Gate (when compiled binaries are rebuilt or explicitly enabled)
+		runBench := req.EnableBenchmarkGate || (req.TargetBinary != "" && patchedTarget != "" &&
+			isCompiledExecutableArtifact(req.TargetBinary) && isCompiledExecutableArtifact(patchedTarget))
+		if runBench {
+			if req.TargetBinary == "" || patchedTarget == "" {
+				receipt.BenchmarkPassed = false
+				receipt.BenchmarkOutput = "benchmark gate skipped error: missing unpatched or patched executable artifact"
+				lastRepairFeedback = "BENCHMARK_GATE_ERROR: rebuild produced no patched executable artifact in sandbox"
+				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+				_ = e.TxManager().RollbackTransaction(tx.ID)
+				if iter == maxIterations {
+					receipt.DualVerified = false
+					return receipt, nil
+				}
+				continue
+			}
+			iters := req.BenchmarkIterations
+			if iters <= 0 {
+				iters = 5
+			}
+			cpuThr := req.BenchmarkCPUThreshold
+			if cpuThr <= 0 {
+				cpuThr = 50.0
+			}
+			rssThr := req.BenchmarkRSSThreshold
+			if rssThr <= 0 {
+				rssThr = 50.0
+			}
+			benchReceipt, berr := e.RunPatchBenchmark(ctx, BenchmarkRequest{
+				UnpatchedBinary: req.TargetBinary,
+				PatchedBinary:   patchedTarget,
+				InputFile:       req.BenchmarkInputFile,
+				Args:            req.BenchmarkArgs,
+				Iterations:      iters,
+				CPUThresholdPct: cpuThr,
+				RSSThresholdPct: rssThr,
+			})
+			receipt.Benchmark = benchReceipt
+			if berr != nil || benchReceipt == nil {
+				receipt.BenchmarkPassed = false
+				if berr != nil {
+					receipt.BenchmarkOutput = berr.Error()
+				}
+				lastRepairFeedback = fmt.Sprintf("BENCHMARK_EXEC_ERROR: %v", berr)
+				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+				_ = e.TxManager().RollbackTransaction(tx.ID)
+				if iter == maxIterations {
+					receipt.DualVerified = false
+					return receipt, nil
+				}
+				continue
+			}
+			receipt.BenchmarkOutput = fmt.Sprintf(
+				"Status: %s, Passed: %v, TimeDelta: %.2f%% (thr %.2f%%), RSSDelta: %.2f%% (thr %.2f%%)",
+				benchReceipt.Evaluation, benchReceipt.Passed, benchReceipt.TimeDeltaPct, benchReceipt.ThresholdCPUPct,
+				benchReceipt.RSSDeltaPct, benchReceipt.ThresholdRSSPct,
+			)
+			if !benchReceipt.Passed {
+				receipt.BenchmarkPassed = false
+				lastRepairFeedback = "BENCHMARK_OVERHEAD_FAILURE:\n" + receipt.BenchmarkOutput
+				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+				_ = e.TxManager().RollbackTransaction(tx.ID)
+				if iter == maxIterations {
+					receipt.DualVerified = false
+					return receipt, nil
+				}
+				continue
+			}
+			receipt.BenchmarkPassed = true
+		} else {
+			receipt.BenchmarkPassed = true
+		}
+
 		_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 
-		// If BOTH Criterion 1 and Criterion 2 hold:
-		if receipt.RegressionTestsPassed && receipt.PoVNeutralized {
+		// If Criteria 1, 2, and 3 hold:
+		if receipt.RegressionTestsPassed && receipt.PoVNeutralized && receipt.BenchmarkPassed {
 			receipt.DualVerified = true
 
 			// Generate Receipt ID
@@ -449,10 +568,10 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 
 			// Apply to host workspace if requested via atomic transaction commit
 			if req.ApplyToDisk {
-				_, err = e.TxManager().CommitTransaction(tx.ID, true)
-				if err != nil {
-					// Fallback to legacy applicator if needed
-					_, _ = e.SynthesizePatch(ctx, req.SourceFile, req.FaultLine, req.VulnClass, traceFile, outDir, true)
+				if _, cerr := e.TxManager().CommitTransaction(tx.ID, true); cerr != nil {
+					_ = e.TxManager().RollbackTransaction(tx.ID)
+					receipt.DualVerified = false
+					return receipt, fmt.Errorf("atomic commit failed for verified patch: %w", cerr)
 				}
 			} else {
 				// Rollback in-memory VFS cleanly
@@ -466,6 +585,8 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			lastRepairFeedback = "POV_STILL_EXPLOITABLE_ROLLBACK:\n" + receipt.PoVOutput
 		} else if !receipt.RegressionTestsPassed {
 			lastRepairFeedback = "REGRESSION_FAILED_ROLLBACK:\n" + receipt.TestOutput
+		} else if !receipt.BenchmarkPassed {
+			lastRepairFeedback = "BENCHMARK_FAILED_ROLLBACK:\n" + receipt.BenchmarkOutput
 		}
 		_ = e.TxManager().RollbackTransaction(tx.ID)
 	}
@@ -489,48 +610,111 @@ func (e *RemediationEngine) applyDiffToBuffer(orig []byte, diffStr string) ([]by
 	return res.PatchedBytes, nil
 }
 
+// isCompiledExecutableArtifact verifies that path points to a regular compiled
+// binary (ELF, PE, or Mach-O magic bytes + executable bit on Unix) so text
+// sentinel files are not benchmarked as binaries unless EnableBenchmarkGate is set.
+func isCompiledExecutableArtifact(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	fi, err := os.Stat(path)
+	if err != nil || fi.IsDir() || fi.Size() < 4 {
+		return false
+	}
+	if runtime.GOOS != "windows" && fi.Mode()&0o111 == 0 {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var hdr [4]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return false
+	}
+	// ELF (\x7fELF)
+	if hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' {
+		return true
+	}
+	// PE (MZ)
+	if hdr[0] == 'M' && hdr[1] == 'Z' && fi.Size() >= 64 {
+		return true
+	}
+	// Mach-O (32/64 LE/BE or universal fat binary)
+	switch {
+	case hdr[0] == 0xfe && hdr[1] == 0xed && hdr[2] == 0xfa && (hdr[3] == 0xce || hdr[3] == 0xcf):
+		return true
+	case (hdr[0] == 0xce || hdr[0] == 0xcf) && hdr[1] == 0xfa && hdr[2] == 0xed && hdr[3] == 0xfe:
+		return true
+	case hdr[0] == 0xca && hdr[1] == 0xfe && hdr[2] == 0xba && hdr[3] == 0xbe:
+		return true
+	}
+	return false
+}
+
 // resolvePatchedTargetBinary locates the newly compiled binary produced inside sbxDir
 // so Criterion 1 verifies the patched artifact rather than the unpatched host binary.
-func resolvePatchedTargetBinary(projDir, sbxDir, targetBinary string, since time.Time) string {
+func resolvePatchedTargetBinary(projDir, sbxDir, targetBinary string, since time.Time, mustRebuild bool) string {
 	if sbxDir == "" {
+		if mustRebuild {
+			return ""
+		}
 		return targetBinary
 	}
+	// Prefer exact target path inside sandbox when present/rebuilt, then basename match, then newest compiled artifact.
 	if targetBinary != "" {
 		absProj, err1 := filepath.Abs(projDir)
 		absTarget, err2 := filepath.Abs(targetBinary)
 		if err1 == nil && err2 == nil {
 			if rel, err := filepath.Rel(absProj, absTarget); err == nil && !strings.HasPrefix(rel, "..") {
 				cand := filepath.Join(sbxDir, rel)
-				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+				if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && (!mustRebuild || !fi.ModTime().Before(since.Add(-1*time.Second))) {
 					return cand
 				}
 			}
 		}
 		baseCand := filepath.Join(sbxDir, filepath.Base(targetBinary))
-		if fi, err := os.Stat(baseCand); err == nil && !fi.IsDir() {
+		if fi, err := os.Stat(baseCand); err == nil && !fi.IsDir() && (!mustRebuild || !fi.ModTime().Before(since.Add(-1*time.Second))) {
 			return baseCand
 		}
 	}
-
-	// Scan for newly modified/created executable artifacts in sandbox WorkDir.
-	var newestPath string
-	var newestTime time.Time
+	targetBase := filepath.Base(targetBinary)
+	var baseMatchPath, newestPath string
+	var baseMatchTime, newestTime time.Time
+	isIgnoredExt := func(name string) bool {
+		switch strings.ToLower(filepath.Ext(name)) {
+		case ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".go", ".py", ".sh", ".ps1", ".bat", ".txt", ".md", ".json", ".yaml", ".yml", ".o", ".a", ".obj", ".log":
+			return true
+		}
+		return false
+	}
 	_ = filepath.Walk(sbxDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info == nil || info.IsDir() {
+		if err != nil || info == nil || info.IsDir() || isIgnoredExt(info.Name()) {
 			return nil
 		}
-		if info.ModTime().Before(since) {
+		if info.ModTime().Before(since.Add(-1 * time.Second)) {
 			return nil
 		}
 		isExec := info.Mode()&0o111 != 0 || strings.HasSuffix(strings.ToLower(info.Name()), ".exe")
+		if targetBase != "" && info.Name() == targetBase && info.ModTime().After(baseMatchTime) {
+			baseMatchPath = path
+			baseMatchTime = info.ModTime()
+		}
 		if isExec && info.ModTime().After(newestTime) {
 			newestPath = path
 			newestTime = info.ModTime()
 		}
 		return nil
 	})
+	if baseMatchPath != "" {
+		return baseMatchPath
+	}
 	if newestPath != "" {
 		return newestPath
+	}
+	if mustRebuild {
+		return ""
 	}
 	return targetBinary
 }
@@ -619,15 +803,14 @@ func normalizeDiffPathForRoot(diffText, projDir, sourceFile string) string {
 	}
 	slashRel := filepath.ToSlash(rel)
 	base := filepath.Base(absSrc)
-	if slashRel == base {
-		return diffText
-	}
+	absSlash := filepath.ToSlash(absSrc)
+	rawSlash := filepath.ToSlash(filepath.Clean(sourceFile))
 	lines := strings.Split(diffText, "\n")
 	for i, line := range lines {
 		switch {
-		case line == "--- a/"+base || line == "--- "+base:
+		case line == "--- a/"+base || line == "--- "+base || line == "--- a/"+absSlash || line == "--- "+absSlash || line == "--- a/"+rawSlash || line == "--- "+rawSlash:
 			lines[i] = "--- a/" + slashRel
-		case line == "+++ b/"+base || line == "+++ "+base:
+		case line == "+++ b/"+base || line == "+++ "+base || line == "+++ b/"+absSlash || line == "+++ "+absSlash || line == "+++ b/"+rawSlash || line == "+++ "+rawSlash:
 			lines[i] = "+++ b/" + slashRel
 		}
 	}

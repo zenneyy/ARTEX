@@ -36,15 +36,21 @@ import cpg_analyzer
 
 class FuzzForgeCPGTests(unittest.TestCase):
     def test_auto_harness_substitutes_ctx(self):
-        src = auto_harness_synth.synthesize_harness_code({
-            "name": "parse_packet",
-            "params": [
-                {"name": "ctx", "type": "FuzzedContext *"},
-                {"name": "data", "type": "const uint8_t *"},
-                {"name": "size", "type": "size_t"},
-            ],
-        }, "parser.h")
-        self.assertIn("parse_packet(", src)
+        src = auto_harness_synth.synthesize_harness_code(
+            {
+                "name": "parse_packet",
+                "parameters": [
+                    {"name": "ctx", "type": "FuzzedContext *", "role": "CONTEXT_HANDLE"},
+                    {"name": "data", "type": "const uint8_t *", "role": "BUFFER_DATA"},
+                    {"name": "size", "type": "size_t", "role": "BUFFER_SIZE"},
+                ],
+            },
+            "parser.h",
+            lifecycle_info={"init_func": "init_ctx", "cleanup_func": "free_ctx"},
+        )
+        self.assertIn("void *ctx = init_ctx();", src)
+        self.assertIn("parse_packet((FuzzedContext *)ctx,", src)
+        self.assertIn("free_ctx(ctx);", src)
         self.assertIn("LLVMFuzzerTestOneInput", src)
 
     def test_coverage_bitmap_extracts_real_pcs_from_sancov(self):

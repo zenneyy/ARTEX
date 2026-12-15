@@ -60,7 +60,7 @@ func (o *OAST) startDNSListener(addr string) error {
 		peer := remoteHost(w.RemoteAddr().String())
 		for _, q := range r.Question {
 			qname := strings.TrimSuffix(strings.ToLower(q.Name), ".")
-			tok := extractTokenFromLabels(qname)
+			tok := o.extractTokenFromLabels(qname)
 			if tok != "" {
 				qtype := dns.TypeToString[q.Qtype]
 				if qtype == "" {
@@ -115,13 +115,26 @@ func (o *OAST) startCanaryTCPListener(proto, addr string, fn func(net.Conn), bou
 		return err
 	}
 	*boundOut = ln.Addr().String()
+	sem := make(chan struct{}, 64)
+	o.multiWG.Add(1)
 	go func() {
+		defer o.multiWG.Done()
 		for {
 			conn, aerr := ln.Accept()
 			if aerr != nil {
 				return
 			}
-			go fn(conn)
+			select {
+			case sem <- struct{}{}:
+				o.multiWG.Add(1)
+				go func(c net.Conn) {
+					defer o.multiWG.Done()
+					defer func() { <-sem }()
+					fn(c)
+				}(conn)
+			default:
+				_ = conn.Close()
+			}
 		}
 	}()
 	o.multiClosers = append(o.multiClosers, func() { _ = ln.Close() })
@@ -136,7 +149,7 @@ func (o *OAST) handleLDAPConn(conn net.Conn) {
 	n, _ := conn.Read(buf)
 	if n > 0 {
 		data := buf[:n]
-		tok := extractFirstValidToken(string(data))
+		tok := o.extractRegisteredToken(string(data))
 		if tok != "" {
 			o.recordMultiProtoInteraction("ldap", tok, "LDAP", o.ldapAddr, "/ldap", remoteHost(conn.RemoteAddr().String()), "", safeASCIIPreview(data, 512))
 		}
@@ -144,7 +157,7 @@ func (o *OAST) handleLDAPConn(conn net.Conn) {
 		if _, err := conn.Write([]byte{0x30, 0x0c, 0x02, 0x01, 0x01, 0x61, 0x07, 0x0a, 0x01, 0x00, 0x04, 0x00, 0x04, 0x00}); err == nil {
 			n2, _ := conn.Read(buf)
 			if n2 > 0 {
-				if tok2 := extractFirstValidToken(string(buf[:n2])); tok2 != "" {
+				if tok2 := o.extractRegisteredToken(string(buf[:n2])); tok2 != "" {
 					o.recordMultiProtoInteraction("ldap", tok2, "SEARCH", o.ldapAddr, "/ldap/search", remoteHost(conn.RemoteAddr().String()), "", safeASCIIPreview(buf[:n2], 1024))
 				}
 			}
@@ -166,13 +179,13 @@ func (o *OAST) handleRMIConn(conn net.Conn) {
 		_, _ = conn.Write([]byte{0x4e, 0x00, 0x09, '1', '2', '7', '.', '0', '.', '0', '.', '1', 0x00, 0x00, 0x04, 0x4b})
 		n2, _ := conn.Read(buf)
 		if n2 > 0 {
-			if tok := extractFirstValidToken(string(buf[:n2])); tok != "" {
+			if tok := o.extractRegisteredToken(string(buf[:n2])); tok != "" {
 				o.recordMultiProtoInteraction("rmi", tok, "JRMI", o.rmiAddr, "/rmi", remoteHost(conn.RemoteAddr().String()), "", safeASCIIPreview(buf[:n2], 1024))
 				return
 			}
 		}
 	}
-	if tok := extractFirstValidToken(string(buf[:n])); tok != "" {
+	if tok := o.extractRegisteredToken(string(buf[:n])); tok != "" {
 		o.recordMultiProtoInteraction("rmi", tok, "TCP", o.rmiAddr, "/rmi", remoteHost(conn.RemoteAddr().String()), "", safeASCIIPreview(buf[:n], 1024))
 	}
 }
@@ -189,7 +202,7 @@ func (o *OAST) handleSMTPConn(conn net.Conn) {
 	for sc.Scan() {
 		line := sc.Text()
 		captured = append(captured, line)
-		if tok := extractFirstValidToken(line); tok != "" && foundToken == "" {
+		if tok := o.extractRegisteredToken(line); tok != "" && foundToken == "" {
 			foundToken = tok
 		}
 		upper := strings.ToUpper(strings.TrimSpace(line))
@@ -230,11 +243,11 @@ func (o *OAST) handleSMBConn(conn net.Conn) {
 		return
 	}
 	rawASCII := safeASCIIPreview(buf[:n], 1024)
-	tok := extractFirstValidToken(string(buf[:n]))
+	tok := o.extractRegisteredToken(string(buf[:n]))
 	// Also inspect UTF-16LE-ish ASCII stripped bytes (common in Windows SMB SessionSetup/TreeConnect UNC paths)
 	if tok == "" {
 		stripped := strings.ReplaceAll(string(buf[:n]), "\x00", "")
-		tok = extractFirstValidToken(stripped)
+		tok = o.extractRegisteredToken(stripped)
 		if tok != "" {
 			rawASCII = safeASCIIPreview([]byte(stripped), 1024)
 		}
@@ -263,6 +276,40 @@ func (o *OAST) handleSMBConn(conn net.Conn) {
 	if tok != "" {
 		o.recordMultiProtoInteraction("smb", tok, "SMB", o.smbAddr, "/smb/unc", remoteHost(conn.RemoteAddr().String()), "", rawASCII)
 	}
+}
+
+func (o *OAST) extractTokenFromLabels(domain string) string {
+	for _, lbl := range strings.Split(strings.ToLower(domain), ".") {
+		if validToken(lbl) {
+			if o == nil || o.store == nil {
+				return lbl
+			}
+			if row, found, err := o.store.LookupOASTToken(lbl); err == nil && found && !o.now().After(row.ExpiresAt) {
+				return lbl
+			}
+		}
+	}
+	return o.extractRegisteredToken(domain)
+}
+
+func (o *OAST) extractRegisteredToken(raw string) string {
+	firstSyntax := ""
+	for _, m := range base32TokenExtractRE.FindAllString(raw, -1) {
+		low := strings.ToLower(m)
+		if !validToken(low) {
+			continue
+		}
+		if o != nil && o.store != nil {
+			if row, found, err := o.store.LookupOASTToken(low); err == nil && found && !o.now().After(row.ExpiresAt) {
+				return low
+			}
+			continue
+		}
+		if firstSyntax == "" {
+			firstSyntax = low
+		}
+	}
+	return firstSyntax
 }
 
 func extractTokenFromLabels(domain string) string {
@@ -303,11 +350,12 @@ func (o *OAST) recordMultiProtoInteraction(proto, token, method, host, path, pee
 	if o == nil || o.store == nil || !validToken(token) {
 		return
 	}
-	if !o.limiter.allow(token, o.now()) {
-		return
-	}
+	// Lookup valid registered tokens first so unauthenticated noise never pollutes the rate limiter.
 	row, found, err := o.store.LookupOASTToken(token)
 	if err != nil || !found || o.now().After(row.ExpiresAt) {
+		return
+	}
+	if !o.limiter.allow(token, o.now()) {
 		return
 	}
 	bodyText = strings.ToValidUTF8(bodyText, "")

@@ -20,7 +20,7 @@ import shutil
 import subprocess
 
 
-FUNC_RE = re.compile(r'function\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*([^{]*)\{', re.S)
+FUNC_RE = re.compile(r'function\s+([A-Za-z0-9_]+)\s*\([^)]*\)\s*([^{;]*)\{', re.S)
 
 
 def _find_matching_brace(src: str, open_idx: int) -> int:
@@ -125,8 +125,8 @@ def scan_solidity_source(src: str, rel_path: str) -> list[dict]:
                 "detail": "ecrecover() without surrounding nonce and chainid/DOMAIN_SEPARATOR enforcement.",
             })
 
-    # 4. ERC-4626 share inflation indicator
-    if ("convertToShares" in src or "totalAssets" in src) and "decimalsOffset" not in src and "1e3" not in src and "_decimalsOffset" not in src:
+    # 4. ERC-4626 share inflation indicator (concrete contracts only)
+    if re.search(r'\bcontract\s+[A-Za-z0-9_]+', src) and ("convertToShares" in src or "totalAssets" in src) and "decimalsOffset" not in src and "1e3" not in src and "_decimalsOffset" not in src:
         findings.append({
             "type": "erc4626_inflation_risk",
             "severity": "MEDIUM",
@@ -162,7 +162,8 @@ def scan_solidity_source(src: str, rel_path: str) -> list[dict]:
 
         for cm in re.finditer(r'(?m)^[ \t]*(?:[A-Za-z0-9_.\[\]]+)\.(?:call|send)\b[^;\n]*;', body):
             stmt = cm.group(0).strip()
-            if "=" not in stmt.split(".")[0] and not stmt.startswith(("require(", "if (", "assert(", "(")):
+            lhs = stmt.split(".")[0]
+            if re.search(r'(?<![=!<>])=(?!=)', lhs) is None and not stmt.startswith(("require(", "if (", "assert(", "(")):
                 findings.append({
                     "type": "unchecked_external_call",
                     "severity": "MEDIUM",
@@ -275,7 +276,7 @@ def main():
     ap = argparse.ArgumentParser(description="ARTEX Smart Contract Security Auditor")
     ap.add_argument("--config-json", default="")
     args = ap.parse_args()
-    cfg = json.loads(args.config_json) if args.config_json else json.loads(open(0, encoding="utf-8").read() or "{}")
+    cfg = json.loads(args.config_json) if args.config_json else json.loads(sys.stdin.read() or "{}")
     print(json.dumps(audit_contracts(cfg), indent=2, ensure_ascii=False))
 
 

@@ -1077,7 +1077,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
 
   // ── auth：让 demo 直接进主界面 ──
   if (path === "/auth/status") return { initialized: true };
-  if (path === "/auth/login" || path === "/auth/init") return { token: "mock-demo" };
+  if (path === "/auth/login" || path === "/auth/init") return { ok: true };
   if (path === "/auth/change-password") return { ok: true };
 
   // ── task cold archives ──
@@ -2447,12 +2447,45 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       prompt_max_runes: 65535,
     };
   }
+  if (path === "/llm/presets" && m === "GET") {
+    return {
+      presets: [
+        {
+          id: "anthropic-official",
+          name: "Anthropic 官方",
+          category: "official",
+          format: "anthropic",
+          base_url: "https://api.anthropic.com",
+          auth_note: "x-api-key",
+          note: "Claude 4.x 系列官方接口",
+          models: [{ id: "claude-opus-4-8", context_k: 200, reasoning: true, thinking_type: "enabled" }],
+        },
+        {
+          id: "deepseek-official",
+          name: "DeepSeek 官方",
+          category: "official",
+          format: "openai",
+          base_url: "https://api.deepseek.com/v1",
+          auth_note: "Bearer API Key",
+          note: "DeepSeek V3/R1 官方接口",
+          models: [{ id: "deepseek-chat", context_k: 128, reasoning: false }],
+        },
+      ],
+    };
+  }
   if (path === "/llm/profiles" && m === "POST") {
     const pid = Number(b.id) || 0;
     if (pid > 0) {
       setMockProfilePrompt(pid, String(b.prompt ?? ""), String(b.prompt_mode ?? ""), Boolean(b.prompt_apply_inherited));
     }
-    return { id: pid || 3 };
+    const rawBase = String(b.base_url ?? "").trim();
+    const normBase = rawBase.replace(/\/+$/, "");
+    return {
+      id: pid || 3,
+      ...(normBase ? { base_url: normBase } : {}),
+      normalized: rawBase !== normBase,
+      note: rawBase !== normBase ? "已去除末尾斜杠" : "",
+    };
   }
   if (path === "/llm/profiles/active") return { ok: true };
   if (path === "/llm/pool" && m === "GET") return D.llmPool;
@@ -2473,6 +2506,24 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       enabled: true,
     };
   if (seg[0] === "agents" && seg.length === 2 && m === "GET") return D.agentDetail(seg[1]);
+  if (seg[0] === "agents" && seg.length === 2 && m === "PATCH") {
+    const a = D.agents.find((item) => item.key === seg[1]);
+    if (a && !a.builtin) {
+      if (typeof b.name === "string" && b.name.trim()) a.name = b.name.trim();
+      if (typeof b.description === "string") a.description = b.description;
+      if (typeof b.enabled === "boolean") a.enabled = b.enabled;
+    }
+    return { ok: true };
+  }
+  if (seg[0] === "agents" && seg[2] === "config" && m === "PUT") {
+    const a = D.agents.find((item) => item.key === seg[1]);
+    if (a) {
+      if (typeof b.local_exec === "boolean") a.local_exec = b.local_exec;
+      if (typeof b.web_search === "boolean") a.web_search = b.web_search;
+      if (typeof b.interactive_shell === "boolean") a.interactive_shell = b.interactive_shell;
+    }
+    return { ok: true };
+  }
   if (seg[0] === "agents" && seg[2] === "triggers" && m === "GET") return { triggers: [] };
   if (seg[0] === "agents" && seg[2] === "prompt" && seg[3] === "chain" && m === "GET")
     return mockPromptChain(seg[1], q.get("profile_id") ?? undefined);
@@ -2727,6 +2778,38 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg.at(-1) === "side-questions") {
     if (m === "GET") return { items: [], current: null, next_cursor: 0, snapshot: null };
     if (m === "POST") throw new Error("演示模式不支持旁路提问");
+  }
+
+  // ── 安全审计 / HexStrike / Mihomo / PatchWatch（demo stub）──
+  if (path === "/security/audit" && m === "GET") {
+    return {
+      posture: {
+        listen_addr: "127.0.0.1:8787",
+        tls_enabled: false,
+        cors_mode: "same_origin_strict",
+        setup_token_active: false,
+        proxy_auth_enabled: true,
+        runner_isolated: false,
+        bwrap_available: false,
+        secret_dir: "~/.artex/secrets",
+      },
+      events: [],
+    };
+  }
+  if (path === "/hexstrike/status" && m === "GET") {
+    return {
+      status: "ready",
+      groups: { web_surface: { httpx: "/usr/bin/httpx", nuclei: "/usr/bin/nuclei" } },
+      available: ["httpx", "nuclei"],
+      missing: [],
+      default_mcp: { url: "http://127.0.0.1:8888", transport: "stdio" },
+    };
+  }
+  if (path === "/proxypool/mihomo/switch" && m === "POST") {
+    return { ok: true, switched_to: String(b.node ?? "HK-01"), group: String(b.group ?? "PROXY") };
+  }
+  if (path === "/companies/reattribute" && m === "POST") {
+    return { ok: true };
   }
 
   // ── Playwright 交互式浏览器登录控制台（demo stub）──

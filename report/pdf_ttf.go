@@ -19,18 +19,18 @@ type sfntTable struct {
 }
 
 type parsedSFNT struct {
-	tables        map[string][]byte
-	unitsPerEm    uint16
-	xMin, yMin    int16
-	xMax, yMax    int16
-	ascender      int16
-	descender     int16
-	lineGap       int16
-	locaFmt       int16
-	numHMetrics   uint16
-	numGlyphs     uint16
-	locaOffsets   []uint32
-	unicodeToGID  map[rune]uint16
+	tables       map[string][]byte
+	unitsPerEm   uint16
+	xMin, yMin   int16
+	xMax, yMax   int16
+	ascender     int16
+	descender    int16
+	lineGap      int16
+	locaFmt      int16
+	numHMetrics  uint16
+	numGlyphs    uint16
+	locaOffsets  []uint32
+	unicodeToGID map[rune]uint16
 }
 
 type ttfSubset struct {

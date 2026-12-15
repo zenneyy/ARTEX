@@ -251,6 +251,7 @@ func (g *BountyScopeGovernor) ValidateTarget(target string) (bool, string) {
 
 	host := strings.TrimSpace(target)
 	port := 0
+	hasExplicitPort := false
 	if strings.Contains(host, "://") {
 		parsed, err := url.Parse(host)
 		if err != nil {
@@ -259,6 +260,7 @@ func (g *BountyScopeGovernor) ValidateTarget(target string) (bool, string) {
 		}
 		host = parsed.Hostname()
 		if parsed.Port() != "" {
+			hasExplicitPort = true
 			fmt.Sscanf(parsed.Port(), "%d", &port)
 		} else {
 			if parsed.Scheme == "https" {
@@ -275,35 +277,50 @@ func (g *BountyScopeGovernor) ValidateTarget(target string) (bool, string) {
 			h, p, err := net.SplitHostPort(host)
 			if err == nil {
 				host = h
-				fmt.Sscanf(p, "%d", &port)
+				if p != "" {
+					hasExplicitPort = true
+					fmt.Sscanf(p, "%d", &port)
+				}
 			}
 		}
 	}
 	host = strings.Trim(host, "[]")
+	if zIdx := strings.Index(host, "%"); zIdx > 0 && strings.Contains(host, ":") {
+		host = host[:zIdx]
+	}
+	host = strings.TrimSuffix(host, ".")
 	hostLower := strings.ToLower(host)
 	if hostLower == "metadata.google.internal" || hostLower == "metadata" {
 		g.recordAudit(target, false, "cloud metadata host blocked", "")
 		return false, fmt.Sprintf("cloud metadata host %s is unconditionally blocked", host)
 	}
 
-	// 1. Check explicit Out-of-Scope domains
+	ip := NormalizeIP(host)
+	normHost := hostLower
+	if ip != nil {
+		normHost = strings.ToLower(ip.String())
+	}
+
+	// 1. Check explicit Out-of-Scope domains (both raw and canonicalized IP string)
 	for _, outDomain := range g.policy.OutOfScopeDomains {
-		if matchDomainRule(hostLower, strings.ToLower(outDomain)) {
+		od := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(outDomain), "."))
+		if matchDomainRule(hostLower, od) || (normHost != hostLower && matchDomainRule(normHost, od)) {
 			g.recordAudit(target, false, fmt.Sprintf("explicitly out-of-scope domain match: %s", outDomain), "")
 			return false, fmt.Sprintf("domain %s is explicitly excluded from scope", host)
 		}
 	}
 
-	// 2. Check explicit Out-of-Scope regex patterns
+	// 2. Check explicit Out-of-Scope regex patterns against full target URL and canonical host
+	targetLower := strings.ToLower(target)
 	for _, rx := range g.compiledOutRegexes {
-		if rx.MatchString(hostLower) {
+		if rx.MatchString(targetLower) || rx.MatchString(hostLower) || (normHost != hostLower && rx.MatchString(normHost)) {
 			g.recordAudit(target, false, fmt.Sprintf("out-of-scope pattern match: %s", rx.String()), "")
 			return false, fmt.Sprintf("domain %s matches out-of-scope pattern %s", host, rx.String())
 		}
 	}
 
-	// 3. Port check
-	if len(g.policy.InScopePorts) > 0 && port > 0 {
+	// 3. Port check (enforce explicit :0 without false-matching IPv6 colons like 2001:0db8::1)
+	if len(g.policy.InScopePorts) > 0 && (port > 0 || hasExplicitPort) {
 		portOk := false
 		for _, p := range g.policy.InScopePorts {
 			if p == port {
@@ -317,8 +334,7 @@ func (g *BountyScopeGovernor) ValidateTarget(target string) (bool, string) {
 		}
 	}
 
-	// 4. IP check if target is an IP (handles standard, IPv4-mapped IPv6, hex, octal, dword, 2/3-part shorthand)
-	ip := NormalizeIP(host)
+	// 4. IP check if target is an IP (handles standard, IPv4-mapped/NAT64/6to4 IPv6, hex, octal, dword, 2/3-part shorthand)
 	if ip != nil {
 		for _, blocked := range DefaultBlockedCIDRs() {
 			if blocked.Contains(ip) {

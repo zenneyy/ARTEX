@@ -146,7 +146,7 @@ export function ProfileSheet({
   // 保存失败直接显示后端的报错文案（文案里的数字同样来自后端常量）。
   promptMaxRunes?: number;
 }) {
-  const isNew = !profile;
+  const isNew = !profile?.id;
   const confirm = useConfirm();
   // ── 核心字段 ──
   const [name, setName] = React.useState("");
@@ -209,8 +209,14 @@ export function ProfileSheet({
   const [confirmClose, setConfirmClose] = React.useState(false);
   const initialRef = React.useRef("");
 
-  const profileId = profile ? Number(profile.id) : undefined;
+  const profileId = profile?.id ? Number(profile.id) : undefined;
   const uaPresetValue = UA_PRESETS.find((p) => p.ua === userAgent)?.value ?? CUSTOM_UA;
+  const normBaseCmp = (u: string) => u.trim().replace(/\/+$/, "").toLowerCase();
+  const storedCredEndpointMismatch = Boolean(
+    profileId &&
+      !apiKey.trim() &&
+      (normBaseCmp(baseUrl) !== normBaseCmp(profile?.base_url ?? "") || proxy.trim() !== (profile?.proxy ?? "").trim()),
+  );
 
   const coreSnapshot = () =>
     JSON.stringify({
@@ -291,8 +297,8 @@ export function ProfileSheet({
     setBoundAgents([]);
     setUnboundAgents([]);
     setAgentsLoad("loading");
-    if (p) {
-      const pid = Number(p.id);
+    if (profile?.id) {
+      const pid = Number(profile.id);
       api
         .agents()
         .then((as) => {
@@ -324,6 +330,10 @@ export function ProfileSheet({
   // ── 模型列表：直接从 /models 接口拉取，附带 context_k 与 vision 实时元数据 ──
   async function loadModels() {
     if (loadingModels) return;
+    if (storedCredEndpointMismatch) {
+      toast.error("Base URL 或代理已修改，请先保存配置或输入 API Key 再拉取模型");
+      return;
+    }
     setLoadingModels(true);
     setModels([]);
     setModelInfoMap({});
@@ -423,6 +433,10 @@ export function ProfileSheet({
       toast.error("请先填写 API Key 再 Ping 思考");
       return;
     }
+    if (storedCredEndpointMismatch) {
+      toast.error("Base URL 或代理已修改，请先保存配置或输入 API Key 再 Ping 思考");
+      return;
+    }
     setProbingThinking(true);
     try {
       const r = await api.llmThinkingProbe({
@@ -468,6 +482,10 @@ export function ProfileSheet({
     }
     if (!apiKey.trim() && !profileId) {
       toast.error("请先填写 API Key 再 Ping 上下文");
+      return;
+    }
+    if (storedCredEndpointMismatch) {
+      toast.error("Base URL 或代理已修改，请先保存配置或输入 API Key 再 Ping 上下文");
       return;
     }
     setProbingContext(true);
@@ -542,6 +560,10 @@ export function ProfileSheet({
       toast.error("先填写模型名再测试");
       return;
     }
+    if (storedCredEndpointMismatch) {
+      toast.error("Base URL 或代理已修改，请先保存配置或输入 API Key 再测试连接");
+      return;
+    }
     setTesting(true);
     try {
       const r = await api.llmProbe(
@@ -589,6 +611,10 @@ export function ProfileSheet({
     }
     if (!apiKey.trim() && !profileId) {
       toast.error("请先填写 API Key 再测试视觉");
+      return;
+    }
+    if (storedCredEndpointMismatch) {
+      toast.error("Base URL 或代理已修改，请先保存配置或输入 API Key 再测试视觉");
       return;
     }
     setProbing(true);
@@ -669,7 +695,7 @@ export function ProfileSheet({
     setSaving(true);
     try {
       const saved = await api.saveLLMProfile({
-        ...(profile ? { id: Number(profile.id) } : {}),
+        ...(profile?.id ? { id: Number(profile.id) } : {}),
         name: name.trim(),
         format,
         model: model.trim(),
@@ -702,7 +728,13 @@ export function ProfileSheet({
       // 用回传值刷新输入框，避免用户以为没生效。
       if (saved.base_url) {
         setBaseUrl(saved.base_url);
-        if (saved.note) toast.info(`保存时已修正 Base URL：${saved.note}`);
+      }
+      if (saved.normalized || saved.note) {
+        toast.info(
+          saved.note
+            ? `保存时已规范化 Base URL：${saved.note}`
+            : `保存时已规范化 Base URL 为：${saved.base_url ?? baseUrl.trim()}`,
+        );
       }
       if (andActivate && isNew) {
         try {
@@ -724,7 +756,7 @@ export function ProfileSheet({
       // 探测到可用的协议/地址组合时再保存一次修正值，避免「保存成功、跑起来失败」。
       // 用保存后回传的归一地址，避免闭包里还是旧值。
       const effectiveBase = saved.base_url || baseUrl.trim();
-      const pid = profile ? profileId : Number(id);
+      const pid = profile?.id ? profileId : Number(id);
       try {
         const probe = await api.llmProbe(
           format, model.trim(), effectiveBase, apiKey, proxy.trim(),
@@ -912,6 +944,11 @@ export function ProfileSheet({
         <p className="text-muted-foreground text-xs">
           {urlHint.note}
           {urlHint.changed && !urlHint.confident && "（未自动改写，请自行确认）"}
+        </p>
+      )}
+      {storedCredEndpointMismatch && (
+        <p className="text-amber-600 text-xs dark:text-amber-400">
+          Base URL 或代理已变更；探测/拉取模型前请先点击「保存」或重新输入 API Key。
         </p>
       )}
       {urlHint?.suggested_format && urlHint.suggested_format !== format && (

@@ -582,8 +582,8 @@ func truncateUTF8(value string, maxBytes int) string {
 
 func (s *ExplorationStore) SetIntentBlockedReason(id int64, reason string) error {
 	_, err := s.db.Exec(`UPDATE exploration_nodes
-SET state='blocked', blocked_reason=NULLIF($1,''), completed_at=now()
-WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, reason, id, s.expID)
+SET state='blocked', blocked_reason=NULLIF($1,''), completed_at=now(), content_version=content_version+1
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state IN ('open','running','blocked')`, reason, id, s.expID)
 	return err
 }
 

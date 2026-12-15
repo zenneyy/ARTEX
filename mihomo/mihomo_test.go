@@ -76,7 +76,11 @@ func TestWriteConfigRejectsNonClash(t *testing.T) {
 
 func TestFindBinaryConfigured(t *testing.T) {
 	dir := t.TempDir()
-	bin := filepath.Join(dir, "mihomo")
+	toolsDir := filepath.Join(dir, "data", "tools")
+	if err := os.MkdirAll(toolsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(toolsDir, "mihomo")
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
@@ -90,6 +94,9 @@ func TestFindBinaryConfigured(t *testing.T) {
 	}
 	if got != bin {
 		t.Fatalf("FindBinary=%q，期望 %q", got, bin)
+	}
+	if _, err := m.FindBinary(filepath.Join(dir, "sh")); err == nil {
+		t.Fatalf("FindBinary must reject non-mihomo / unconfined paths")
 	}
 }
 

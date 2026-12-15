@@ -51,7 +51,7 @@ import {
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
-import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
+import type { LLMPoolMember, LLMPoolStatus, LLMPreset, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { ProfileSheet } from "./_components/profile-sheet";
@@ -309,6 +309,8 @@ function PoolSheet({
 // 模型配置抽屉（新建 / 编辑共用同一套表单）
 export default function LLMPage() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [presets, setPresets] = React.useState<LLMPreset[]>([]);
+  const [presetsOpen, setPresetsOpen] = React.useState(false);
   // 独立提示词上限由后端下发；0 = 未知（不预校验，保存时以后端文案为准）。
   const [promptMaxRunes, setPromptMaxRunes] = React.useState(0);
   const [pool, setPool] = React.useState<LLMPoolStatus | null>(null);
@@ -346,7 +348,35 @@ export default function LLMPage() {
 
   React.useEffect(() => {
     void load();
+    api
+      .llmPresets()
+      .then((r) => setPresets(r.presets ?? []))
+      .catch(() => setPresets([]));
   }, [load]);
+
+  const openFromPreset = (preset: LLMPreset) => {
+    const firstModel = preset.models?.[0];
+    setPresetsOpen(false);
+    openEditor({
+      id: "",
+      name: preset.name,
+      format: preset.format,
+      base_url: preset.base_url,
+      model: firstModel?.id ?? "",
+      context_window_k: firstModel?.context_k ?? 0,
+      max_tokens: firstModel?.max_tokens ?? preset.max_tokens ?? 0,
+      max_tokens_field: firstModel?.max_tokens_field ?? preset.max_tokens_field ?? "",
+      thinking_type: firstModel?.thinking_type ?? preset.thinking_type ?? "",
+      reasoning_effort: firstModel?.reasoning_effort ?? preset.reasoning_effort ?? "",
+      session_header_key: preset.session_header_key ?? "",
+      user_agent: firstModel?.user_agent ?? preset.user_agent ?? "",
+      preset_id: preset.id,
+      rate_per_second: 0,
+      rate_per_minute: 0,
+      is_default: false,
+      streaming: true,
+    });
+  };
 
   // 卡片上的健康徽章按 profile id 取轮询状态。
   const health = React.useMemo(() => {
@@ -430,6 +460,32 @@ export default function LLMPage() {
               </Badge>
             )}
           </Button>
+          {presets.length > 0 && (
+            <Popover open={presetsOpen} onOpenChange={setPresetsOpen}>
+              <PopoverTrigger asChild>
+                <Button size="sm" variant="outline">
+                  预设模板 ({presets.length})
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="max-h-80 w-80 overflow-y-auto p-1">
+                {presets.map((pr) => (
+                  <button
+                    key={pr.id}
+                    type="button"
+                    onClick={() => openFromPreset(pr)}
+                    className="flex w-full flex-col gap-0.5 rounded-md px-2.5 py-2 text-left text-xs hover:bg-accent"
+                  >
+                    <div className="flex items-center justify-between gap-2 font-medium">
+                      <span>{pr.name}</span>
+                      <Badge variant="outline" className="text-[10px] uppercase">{pr.format}</Badge>
+                    </div>
+                    <span className="truncate font-mono text-[11px] text-muted-foreground">{pr.base_url}</span>
+                    {pr.note && <span className="line-clamp-1 text-[11px] text-muted-foreground">{pr.note}</span>}
+                  </button>
+                ))}
+              </PopoverContent>
+            </Popover>
+          )}
           <Button size="sm" variant="outline" onClick={() => openEditor(null)}>
             <PlusIcon /> 新建
           </Button>
@@ -504,9 +560,15 @@ export default function LLMPage() {
                       <span>
                         {p.rate_per_second}/s · {p.rate_per_minute}/min
                       </span>
+                      {(p.context_window_k ?? 0) > 0 && <span>{p.context_window_k}K 上下文</span>}
                       {p.proxy && <span className="truncate">代理 {p.proxy}</span>}
+                      {p.thinking_type && (
+                        <span>
+                          思考 {p.thinking_type === "enabled" ? "开启" : p.thinking_type === "disabled" ? "关闭" : p.thinking_type}
+                        </span>
+                      )}
                       {p.reasoning_effort && (
-                        <span>思考 {p.reasoning_effort === "off" ? "关" : p.reasoning_effort}</span>
+                        <span>强度 {p.reasoning_effort === "off" ? "关" : p.reasoning_effort}</span>
                       )}
                       {/* 轮询相关的两个字段只在轮询开着时才有意义，关着时不占版面 */}
                       {poolOn &&

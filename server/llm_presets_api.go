@@ -241,7 +241,7 @@ func (s *Server) llmProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	tested := 0
 	model := strings.TrimSpace(req.Model)
-	if model != "" && apiKey != "" {
+	if model != "" && (apiKey != "" || agent.IsLocalAuthlessEndpoint(norm.Normalized, model)) {
 		for _, c := range testOrder {
 			if tested >= 2 || parent.Err() != nil {
 				break
@@ -509,12 +509,11 @@ func (s *Server) llmContextProbe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, code, errMsg)
 		return
 	}
-	if creds.APIKey == "" {
-		writeJSON(w, 200, map[string]any{"ok": false, "status_class": "missing_key", "error": "未提供 API Key"})
-		return
+	primary := strings.TrimSpace(req.Provider)
+	if primary == "" && creds.Profile != nil {
+		primary = creds.Profile.Format
 	}
-
-	primary := probeFormat(req.Provider)
+	primary = probeFormat(primary)
 	base := defaultModelBase(primary, req.BaseURL)
 	if base == "" && creds.Profile != nil && creds.Profile.BaseURL != "" {
 		base = creds.Profile.BaseURL
@@ -528,10 +527,18 @@ func (s *Server) llmContextProbe(w http.ResponseWriter, r *http.Request) {
 	if model == "" && creds.Profile != nil {
 		model = strings.TrimSpace(creds.Profile.Model)
 	}
+	if creds.APIKey == "" && !agent.IsLocalAuthlessEndpoint(effBase, model) {
+		writeJSON(w, 200, map[string]any{"ok": false, "status_class": "missing_key", "error": "未提供 API Key"})
+		return
+	}
+	proxy := strings.TrimSpace(req.Proxy)
+	if proxy == "" && creds.Profile != nil && creds.UsedStoredKey {
+		proxy = creds.Profile.Proxy
+	}
 
 	start := time.Now()
 	modelsCtx, mCancel := context.WithTimeout(r.Context(), 10*time.Second)
-	_, liveInfo, _, _ := fetchProviderModelsWithMeta(modelsCtx, primary, effBase, creds.APIKey, req.Proxy, creds.UserAgent, controlPortsOf(s)...)
+	_, liveInfo, _, _ := fetchProviderModelsWithMeta(modelsCtx, primary, effBase, creds.APIKey, proxy, creds.UserAgent, controlPortsOf(s)...)
 	mCancel()
 	if meta, ok := matchLiveModelMeta(liveInfo, model); ok && meta.ContextK > 0 {
 		writeJSON(w, 200, map[string]any{
@@ -576,9 +583,11 @@ func (s *Server) llmContextProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := agent.ConfigFrom(primary, model, effBase, creds.APIKey, req.Proxy)
+	cfg := agent.ConfigFrom(primary, model, effBase, creds.APIKey, proxy)
 	cfg.UserAgent = creds.UserAgent
 	cfg.SessionHeaderKey = creds.SessionHeaderKey
+	cfg.ThinkingType = strings.TrimSpace(req.ThinkingType)
+	cfg.ReasoningEffort = strings.TrimSpace(req.ReasoningEffort)
 	if req.Streaming != nil {
 		cfg.Stream = *req.Streaming
 	} else {
@@ -593,7 +602,7 @@ func (s *Server) llmContextProbe(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{
 			"ok":           true,
 			"context_k":    agent.MaxContextWindowK,
-			"exact_tokens": agent.MaxContextWindowK * 1024,
+			"exact_tokens": agent.MaxContextWindowK * 1000,
 			"source":       "endpoint_ping",
 			"latency_ms":   latency,
 			"detail":       fmt.Sprintf("Endpoint accepted >2M probe payload (clamped to ARTEX max %dK)", agent.MaxContextWindowK),
@@ -662,10 +671,6 @@ func (s *Server) llmThinkingProbe(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, errMsg)
 			return
 		}
-		if creds.APIKey == "" {
-			writeJSON(w, 200, map[string]any{"ok": false, "thinking_mode": "none", "error": "未提供 API Key"})
-			return
-		}
 		primary := strings.TrimSpace(req.Provider)
 		if primary == "" && creds.Profile != nil {
 			primary = creds.Profile.Format
@@ -686,6 +691,10 @@ func (s *Server) llmThinkingProbe(w http.ResponseWriter, r *http.Request) {
 		base = defaultModelBase(primary, base)
 		if norm := llmpresets.NormalizeBaseURL(primary, base); norm.Confident && norm.Normalized != "" {
 			base = norm.Normalized
+		}
+		if creds.APIKey == "" && !agent.IsLocalAuthlessEndpoint(base, model) {
+			writeJSON(w, 200, map[string]any{"ok": false, "thinking_mode": "none", "error": "未提供 API Key"})
+			return
 		}
 		proxy := strings.TrimSpace(req.Proxy)
 		if proxy == "" && creds.Profile != nil && creds.UsedStoredKey {
@@ -716,7 +725,7 @@ func (s *Server) llmCheck(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if apiKey == "" {
+	if apiKey == "" && !agent.IsLocalAuthlessEndpoint(req.BaseURL, "") {
 		writeJSON(w, 200, map[string]any{
 			"ok": false, "status_class": "missing_key",
 			"error_human": "还没有填写 API Key：粘贴 Key 后重试。",

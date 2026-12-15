@@ -47,6 +47,9 @@ func GitSafeEnv(keepGlobal bool) []string {
 func GitSafeConfigFlags() []string {
 	return []string{
 		"-c", "protocol.ext.allow=never",
+		"-c", "protocol.file.allow=never",
+		"-c", "submodule.recurse=false",
+		"-c", "core.symlinks=false",
 		"-c", "core.hooksPath=" + os.DevNull,
 		"-c", "core.fsmonitor=false",
 	}

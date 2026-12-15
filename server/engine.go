@@ -1168,8 +1168,12 @@ func (e *Engine) runPlannerFnWithTimeout(ectx context.Context, t *Task, runFn fu
 		reason string
 		err    error
 	}
+	trackedInflight := e.beginTaskOperation(t.ID)
 	done := make(chan planRes, 1)
 	go func() {
+		if trackedInflight {
+			defer e.decInflight(t.ID)
+		}
 		met, reason, err := runFn(roundCtx)
 		endLLM()
 		done <- planRes{met: met, reason: reason, err: err}
@@ -1735,12 +1739,15 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	hooks.onPostToolFail = func(toolName string, resBytes []byte) {
 		fc := agent.ClassifyFailureCatchAll(0, nil, string(resBytes), true)
 		switch fc.Class {
-		case agent.FailWAFBlock, agent.FailRateLimited, agent.FailRedirectAuthGate, agent.FailRedirectMethodDrop,
-			agent.FailRedirectLoop, agent.FailSQLOrTemplateSyntax, agent.FailSchemaReject, agent.FailCSPOrSinkBlocked:
+		case agent.FailNone, agent.FailScopeBlock, agent.FailProviderQuota, agent.FailProviderBackoff:
+			return
+		default:
 			if wTaskID > 0 {
 				tb := agent.GetTaskBlackboard(wTaskID)
 				tb.RecordFailure(fc)
-				if fc.Class == agent.FailWAFBlock || fc.Class == agent.FailRateLimited || fc.Class == agent.FailSchemaReject {
+				switch fc.Class {
+				case agent.FailWAFBlock, agent.FailRateLimited, agent.FailSchemaReject,
+					agent.FailFingerprintBlock, agent.FailContentTypeReject, agent.FailCSPOrSinkBlocked:
 					tb.RecordInnerExhaustion(intentHost, string(fc.Class))
 				}
 			}
@@ -2050,7 +2057,7 @@ func taskExecutionPaused(cause error) bool {
 		return false
 	}
 	switch abort.Code {
-	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_race_guard",
+	case "paused_by_user", "paused_by_orchestrator", "paused_on_reload", "paused_by_peak_hold", "paused_race_guard",
 		"queued_for_admission", "llm_unavailable_queued", "task_deleted":
 		return true
 	default:
@@ -2203,7 +2210,7 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 	if dl := t.lifecycleSnapshot().DeadlineAt; dl > 0 && time.Now().Unix() >= dl {
 		return 0
 	}
-	nodes, err := t.Store.ListByKind(db.KindIntent, 300)
+	nodes, err := t.Store.ListByKind(db.KindIntent, 5000)
 	if err != nil || len(nodes) == 0 {
 		return 0
 	}
@@ -2214,6 +2221,21 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 		tb = agent.GetTaskBlackboard(taskIDInt)
 	}
 	var reopened int64
+	rotatedHosts := make(map[string]bool)
+	authRefreshed := false
+	rateSlept := false
+	cooldownWakeScheduled := false
+	rotateHostOnce := func(h, reason string) {
+		if e.onRotateEgress == nil {
+			return
+		}
+		key := strings.ToLower(strings.TrimSpace(h)) + "|" + reason
+		if rotatedHosts[key] {
+			return
+		}
+		rotatedHosts[key] = true
+		_ = e.onRotateEgress(t.ID, h, reason)
+	}
 	for _, n := range nodes {
 		if n == nil {
 			continue
@@ -2257,11 +2279,9 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			steerMsg = fmt.Sprintf("[闭环自愈-续跑推进#%d] 上次意图因步数或超时截断(exhausted)未能完整闭环；请直接从已落盘探索进展继续深化验证/利用，勿从零重复前期侦察。", cnt+1)
 			shouldReopen = true
 		case db.IntentBlockedWAF:
-			if e.onRotateEgress != nil {
-				_ = e.onRotateEgress(t.ID, host, reason)
-			}
+			rotateHostOnce(host, reason)
 			if tb != nil && tb.IsInnerWaveExhausted(host, string(agent.FailWAFBlock)) {
-				steerMsg = fmt.Sprintf("[闭环自愈-正交平面切换#%d] 内层常规 WAF 波次已打满；禁止再重跑同参数 validate_finding。请立即切换平面（web_burp_send_repeater + http/2 降级、web_pw_bridge 真实浏览器上下文、FuzzBrain/APIFuzz 参数走私）。", cnt+1)
+				steerMsg = fmt.Sprintf("[闭环自愈-正交平面切换#%d] 内层常规 WAF 波次已打满；禁止再重跑同参数 validate_finding。请立即切换平面（web_burp_send_repeater + http/2 降级、browser_* Playwright MCP 真实浏览器上下文、FuzzBrain/APIFuzz 参数走私）。", cnt+1)
 			} else {
 				switch cnt % 4 {
 				case 0:
@@ -2294,14 +2314,16 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			steerMsg = fmt.Sprintf("[闭环自愈-协议降级重试#%d] 遭遇 HTTP/2 / gRPC / TLS 应用层协议拒绝；请强制切换 HTTP/1.1、WebSocket 握手或原始 Socket/Burp Repeater 重试。", cnt+1)
 			shouldReopen = true
 		case db.IntentBlockedRateLimited:
-			_ = sleepCtx(ctx, 2*time.Second)
-			if e.onRotateEgress != nil {
-				_ = e.onRotateEgress(t.ID, host, reason)
+			if !rateSlept {
+				rateSlept = true
+				_ = sleepCtx(ctx, 2*time.Second)
 			}
+			rotateHostOnce(host, reason)
 			steerMsg = "[闭环自愈-限流退避] 已退避并切换出口节点，请降低并发速率、错峰或改用轻量端点探测。"
 			shouldReopen = true
 		case db.IntentBlockedAuthStale:
-			if e.onRefreshAuth != nil {
+			if e.onRefreshAuth != nil && !authRefreshed {
+				authRefreshed = true
 				_ = e.onRefreshAuth(ctx, t)
 			}
 			steerMsg = "[闭环自愈-凭证刷新] 已触发认证会话/Token 刷新勾子，请先读取最新凭证后再复验。"
@@ -2312,6 +2334,14 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 		case db.IntentBlockedLLMQuota, db.IntentBlockedLLMExhausted:
 			if waitDur := e.llmCooldownSleepDur(0); waitDur > 0 {
 				if waitDur > 5*time.Second {
+					if !cooldownWakeScheduled {
+						cooldownWakeScheduled = true
+						wakeIn := waitDur
+						if wakeIn > 15*time.Second {
+							wakeIn = 15 * time.Second
+						}
+						time.AfterFunc(wakeIn, t.Notify)
+					}
 					continue // Wait until provider circuit cooldown actually approaches recovery.
 				}
 				_ = sleepCtx(ctx, waitDur)
@@ -2325,9 +2355,7 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			steerMsg = "[闭环自愈-空轮次纠偏] 上次执行未调用任何工具。请立刻调用至少一个具体探测或记录工具（http_request / Bash / record_fact），禁止纯文本回复或空输出。"
 			shouldReopen = true
 		case db.IntentBlockedNetworkTimeout:
-			if e.onRotateEgress != nil {
-				_ = e.onRotateEgress(t.ID, host, reason)
-			}
+			rotateHostOnce(host, reason)
 			steerMsg = "[闭环自愈-网络超时] 目标请求或子进程超时。已轮换出口并请调大超时或改用更轻量的单路径探针/原生验证器重试，避免大批量并发卡死。"
 			shouldReopen = true
 		case db.IntentBlockedSchemaOrCT:
@@ -2337,8 +2365,8 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			steerMsg = "[闭环自愈-构建/移动端受阻] 编译或移动端 Hook 受阻。请读取具体报错行号修复构建依赖，或在移动端切换 spawn/attach、Frida Gadget 方案及静态 JNI 分析。"
 			shouldReopen = true
 		case db.IntentBlockedUnclassified:
-			if e.onRotateEgress != nil && cnt >= 1 {
-				_ = e.onRotateEgress(t.ID, host, reason)
+			if cnt >= 1 {
+				rotateHostOnce(host, reason)
 			}
 			steerMsg = fmt.Sprintf("[闭环自愈-通用屏障适配#%d] 遇到未归类阻塞响应。禁止重复上次完全相同的请求；请检查近期黑板 FailureIntelligence 报错摘要，沿传输层/编码/鉴权/工具平面正交切换策略后重试。", cnt+1)
 			shouldReopen = true

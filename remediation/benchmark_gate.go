@@ -66,7 +66,7 @@ func RunPatchBenchmark(ctx context.Context, req BenchmarkRequest) (*BenchmarkRec
 	}
 
 	execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-		Program: sandbox.ResolvePythonBin(),
+		Program: sandbox.RunnerPythonBin(),
 		Args:    args,
 		Timeout: 5 * time.Minute,
 	})

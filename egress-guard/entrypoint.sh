@@ -89,9 +89,12 @@ cleanup_rules() {
   # Leave any bootstrap deny untouched here: cleanup runs on stop (on_term), where removing it
   # is correct, and on startup before setup, where re-adding happens in bootstrap_deny.
   remove_bootstrap_deny
-  # filter table: detach and delete our chain
+  # filter table: detach and delete our chain and control-port reject rule
   while $IPT -C DOCKER-USER -s "$SUBNET" ! -d "$SUBNET" -j ARTEX-EGRESS 2>/dev/null; do
     $IPT -D DOCKER-USER -s "$SUBNET" ! -d "$SUBNET" -j ARTEX-EGRESS
+  done
+  while $IPT -C DOCKER-USER -s "$SUBNET" -d "$SUBNET" -p tcp --dport "${ARTEX_CONTROL_PORT:-8787}" -j REJECT --reject-with tcp-reset 2>/dev/null; do
+    $IPT -D DOCKER-USER -s "$SUBNET" -d "$SUBNET" -p tcp --dport "${ARTEX_CONTROL_PORT:-8787}" -j REJECT --reject-with tcp-reset
   done
   $IPT -F ARTEX-EGRESS 2>/dev/null || true
   $IPT -X ARTEX-EGRESS 2>/dev/null || true
@@ -147,6 +150,10 @@ apply_rules() {
     $IPT -A ARTEX-EGRESS -j RETURN
   fi
   $IPT -I DOCKER-USER 1 -s "$SUBNET" ! -d "$SUBNET" -j ARTEX-EGRESS
+  # Prevent execution-plane containers on the egress bridge from probing control-plane HTTP API (:8787).
+  if [ "$MODE" = enforce ] && [ "${ARTEX_ALLOW_EGRESS_CONTROL_PORT:-0}" != 1 ]; then
+    $IPT -I DOCKER-USER 1 -s "$SUBNET" -d "$SUBNET" -p tcp --dport "${ARTEX_CONTROL_PORT:-8787}" -j REJECT --reject-with tcp-reset
+  fi
 
   # Optional: close the host-proxy bypass. Traffic from the container to the host/gateway goes
   # through the host INPUT chain, not DOCKER-USER (FORWARD), so a proxy bound on the gateway is

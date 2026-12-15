@@ -127,10 +127,6 @@ func (s *Server) llmVisionProbe(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, code, errMsg)
 			return
 		}
-		if creds.APIKey == "" {
-			writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
-			return
-		}
 		primary := strings.TrimSpace(req.Provider)
 		if primary == "" && creds.Profile != nil {
 			primary = creds.Profile.Format
@@ -151,6 +147,10 @@ func (s *Server) llmVisionProbe(w http.ResponseWriter, r *http.Request) {
 		base = defaultModelBase(primary, base)
 		if norm := llmpresets.NormalizeBaseURL(primary, base); norm.Confident && norm.Normalized != "" {
 			base = norm.Normalized
+		}
+		if creds.APIKey == "" && !agent.IsLocalAuthlessEndpoint(base, model) {
+			writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
+			return
 		}
 		proxy := strings.TrimSpace(req.Proxy)
 		if proxy == "" && creds.Profile != nil && creds.UsedStoredKey {

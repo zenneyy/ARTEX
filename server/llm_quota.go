@@ -231,6 +231,11 @@ func (s *Server) refreshLLMQuota(ctx context.Context, profileID int64) (llmQuota
 	if msg := validateQuotaCredentials(tmpl, creds); msg != "" {
 		return fail(msg)
 	}
+	if strings.TrimSpace(p.Proxy) != "" {
+		if err := validateProxyURL(ctx, p.Proxy, s.activeControlPorts()...); err != nil {
+			return fail("额度查询代理被安全策略拦截: " + err.Error())
+		}
+	}
 	qctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	snap, qerr := tmpl.Query(qctx, *profileForQuotaPtr(p), creds)

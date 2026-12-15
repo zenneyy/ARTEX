@@ -161,7 +161,7 @@ export default function LLMRecordsPage() {
   const [pickedTask, setPickedTask] = React.useState("");
   const [deleteOpen, setDeleteOpen] = React.useState(false);
   const [deleting, setDeleting] = React.useState(false);
-  const [_reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
+  const [reloadTick, setReloadTick] = React.useState(0); // manual refetch trigger
 
   // Load recording toggle state on mount.
   React.useEffect(() => {
@@ -213,6 +213,7 @@ export default function LLMRecordsPage() {
   }, [model, sessionQ, pickedTask]);
 
   // Load list.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick triggers manual refetch after deletion.
   React.useEffect(() => {
     let alive = true;
     setLoading(true);
@@ -230,7 +231,7 @@ export default function LLMRecordsPage() {
       .then((r) => { if (alive) setTasks(r.tasks ?? []); })
       .catch(() => {});
     return () => { alive = false; };
-  }, [page, size, sessionQ, model, pickedTask]);
+  }, [page, size, sessionQ, model, pickedTask, reloadTick]);
 
   // Delete every LLM record for the picked task, then refetch.
   const confirmDelete = () => {

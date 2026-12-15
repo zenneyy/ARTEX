@@ -1164,8 +1164,11 @@ def handle_burp_get_proxy_history(args):
     rest_url = get_rest_url()
     try:
         _, _, data = _rest_request("GET", "/v0.1/proxy/history", timeout=3.5, base_url=rest_url)
+        raw_items = data.get("messages", data if isinstance(data, list) else [])
+        if offset > 0 and isinstance(raw_items, list):
+            raw_items = raw_items[offset:]
         filtered = []
-        for item in data.get("messages", data if isinstance(data, list) else []):
+        for item in raw_items:
             tx = _parse_proxy_item(item)
             if url_pattern and not re.search(url_pattern, tx.get("url", "")):
                 continue
@@ -1435,8 +1438,9 @@ def _replay_raw_bytes_via_proxy_or_direct(
 
     scheme_raw = "https" if use_https else "http"
     has_proxy = bool(proxy_host and proxy_port)
-    _enforce_program_profile(f"{scheme_raw}://{target_host}:{int(target_port)}/", skip_dns=has_proxy)
-    _shared_check_ssrf_host(target_host, skip_dns=has_proxy)
+    allow_int = _allow_internal()
+    _enforce_program_profile(f"{scheme_raw}://{_fmt_host_port(target_host, int(target_port))}/", skip_dns=has_proxy)
+    _shared_check_ssrf_host(target_host, allow_internal=allow_int, skip_dns=has_proxy)
 
     # Try tunneling via Burp Proxy first
     try:
@@ -1445,7 +1449,7 @@ def _replay_raw_bytes_via_proxy_or_direct(
         sock = socket.create_connection((proxy_host, proxy_port), timeout=4.0)
         try:
             if use_https:
-                connect_req = f"CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n\r\n".encode("ascii")
+                connect_req = f"CONNECT {_fmt_host_port(target_host, int(target_port))} HTTP/1.1\r\nHost: {_fmt_host_port(target_host, int(target_port))}\r\n\r\n".encode("ascii")
                 sock.sendall(connect_req)
                 tunnel_resp = sock.recv(4096)
                 if b" 200 " not in tunnel_resp.split(b"\r\n", 1)[0]:
@@ -1461,9 +1465,17 @@ def _replay_raw_bytes_via_proxy_or_direct(
                 pass
     except Exception as proxy_err:
         scheme_raw = "https" if use_https else "http"
-        _enforce_program_profile(f"{scheme_raw}://{target_host}:{int(target_port)}/")
-        _shared_check_ssrf_host(target_host)
-        sock = socket.create_connection((target_host, target_port), timeout=5.0)
+        _enforce_program_profile(f"{scheme_raw}://{_fmt_host_port(target_host, int(target_port))}/", skip_dns=False)
+        _shared_check_ssrf_host(target_host, allow_internal=allow_int, skip_dns=False)
+        dial_host = target_host
+        infos = socket.getaddrinfo(target_host.strip("[]"), int(target_port), type=socket.SOCK_STREAM)
+        resolved_ips = [ai[4][0].split("%")[0] for ai in infos if ai[4]]
+        if not resolved_ips:
+            raise ValueError(f"SSRF Guard: DNS resolution returned no addresses for {target_host!r}")
+        for rip in resolved_ips:
+            _shared_check_ssrf_host(rip, allow_internal=allow_int, skip_dns=True)
+        dial_host = resolved_ips[0]
+        sock = socket.create_connection((dial_host, int(target_port)), timeout=5.0)
         try:
             if use_https:
                 ctx = ssl._create_unverified_context()
@@ -1547,6 +1559,10 @@ def handle_burp_send_repeater(args):
     if not parsed_req and not raw_bytes_b64:
         return {"error": "Invalid raw HTTP request"}
     method, path, header_pairs, body = parsed_req or ("GET", "/", [], "")
+
+    scheme = "https" if use_https else "http"
+    target_full_url = f"{scheme}://{_fmt_host_port(target_host, int(target_port))}{path}"
+    _check_burp_target_url(target_full_url, method=method, skip_dns=True)
 
     crlf_raw = raw_request.replace("\r\n", "\n").replace("\n", "\r\n")
     if crlf_raw and not crlf_raw.endswith("\r\n") and not body:
@@ -2514,20 +2530,15 @@ def handle_burp_proxy_intercept(args):
         rule = args.get("rule")
         if not isinstance(rule, dict) or not rule:
             return {"error": "rule object is required for match_replace_add"}
-        cfg_snippet = {
-            "proxy": {
-                "match_replace_rules": [
-                    {
-                        "enabled": bool(rule.get("enabled", True)),
-                        "is_simple_match": bool(rule.get("is_simple_match", False)),
-                        "rule_type": str(rule.get("rule_type", "request_header")),
-                        "string_match": str(rule.get("string_match", "")),
-                        "string_replace": str(rule.get("string_replace", "")),
-                        "comment": str(rule.get("comment", "ARTEX automated rule")),
-                    }
-                ]
-            }
+        new_rule = {
+            "enabled": bool(rule.get("enabled", True)),
+            "is_simple_match": bool(rule.get("is_simple_match", False)),
+            "rule_type": str(rule.get("rule_type", "request_header")),
+            "string_match": str(rule.get("string_match", "")),
+            "string_replace": str(rule.get("string_replace", "")),
+            "comment": str(rule.get("comment", "ARTEX automated rule")),
         }
+        cfg_snippet = _merge_match_replace_rules([new_rule])
         ok, mcp_url, _, err = _call_official_burp_mcp(
             "set_project_options", {"json": json.dumps(cfg_snippet)}, timeout=5.0
         )
@@ -2605,8 +2616,13 @@ def handle_burp_compare(args):
         elif a["headers"][k] != b["headers"][k]:
             hdr_diff["changed"][k] = {"a": a["headers"][k], "b": b["headers"][k]}
 
-    lines_a = a["body"].splitlines()
-    lines_b = b["body"].splitlines()
+    def _scrub_volatile_compare(txt: str) -> str:
+        t = re.sub(r'\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b', 'TS', txt or "")
+        t = re.sub(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}', 'UUID', t)
+        return re.sub(r'\b[0-9a-fA-F]{24,64}\b', 'HEX', t)
+
+    lines_a = _scrub_volatile_compare(a["body"]).splitlines()
+    lines_b = _scrub_volatile_compare(b["body"]).splitlines()
     similarity = round(difflib.SequenceMatcher(None, lines_a[:300], lines_b[:300]).ratio(), 4)
     udiff = list(difflib.unified_diff(lines_a[:200], lines_b[:200], fromfile="response_a", tofile="response_b", lineterm=""))[:80]
 
@@ -3046,11 +3062,20 @@ def handle_burp_verify_issue(args):
         if verdict != "verified":
             body_l = str(base_resp.get("body", "") or "").lower()
             meta_hits = [ind for ind in ("ami-id", "instance-id", "accesskeyid", "secretaccesskey", "computemetadata") if ind in body_l]
-            if len(meta_hits) >= 2 or ("ami-" in body_l and "169.254.169.254" not in body_l):
+            proof_req_ssrf = str(args.get("proof_request", "") or "")
+            if proof_req_ssrf:
+                ssrf_proof_resp = dict(_send(proof_req_ssrf).get("response") or {})
+                proof_l = str(ssrf_proof_resp.get("body", "") or "").lower()
+                new_hits = [ind for ind in ("ami-id", "instance-id", "accesskeyid", "secretaccesskey", "computemetadata") if ind in proof_l and ind not in body_l]
+                if len(new_hits) >= 2:
+                    verdict = "verified"
+                    confidence = "firm"
+                    evidence_notes.append(f"New cloud metadata fields returned in proof response: {new_hits}.")
+            elif len(meta_hits) >= 2:
                 verdict = "verified"
                 confidence = "firm"
                 evidence_notes.append(f"Multiple cloud metadata fields present in response: {meta_hits}.")
-            else:
+            if verdict != "verified":
                 evidence_notes.append("No confirmed OOB Collaborator callback or multi-field internal metadata response observed.")
 
     elif issue_type in ("sqli", "ssti", "xss", "open_redirect", "cmdi", "rce"):
@@ -3124,12 +3149,23 @@ def handle_burp_verify_issue(args):
                 base_body_s = str(base_resp.get("body", "") or "")
                 probe_err_hit = bool(sql_err_rx.search(str(resp_t.get("body", "")) + str(resp_f.get("body", "")))) and not bool(sql_err_rx.search(base_body_s))
                 bool_diff_confirmed = False
-                if cmp_res.get("significant_difference"):
-                    # 2-of-2 boolean replay confirmation against dynamic noise
+                cmp_base_t = handle_burp_compare({"response_a": base_resp, "response_b": resp_t})
+                cmp_base_f = handle_burp_compare({"response_a": base_resp, "response_b": resp_f})
+                t_matches_baseline = (
+                    int(resp_t.get("status_code") or 0) == int(base_resp.get("status_code") or 0)
+                    and float(cmp_base_t.get("body_similarity_ratio") or 0.0) >= 0.85
+                )
+                if cmp_res.get("significant_difference") and t_matches_baseline and cmp_base_f.get("significant_difference"):
+                    # 2-of-2 boolean replay confirmation against dynamic noise + baseline parity
                     resp_t2 = dict(_send(r_t).get("response") or {})
                     resp_f2 = dict(_send(r_f).get("response") or {})
                     cmp_res2 = handle_burp_compare({"response_a": resp_t2, "response_b": resp_f2})
-                    bool_diff_confirmed = bool(cmp_res2.get("significant_difference"))
+                    cmp_base_t2 = handle_burp_compare({"response_a": base_resp, "response_b": resp_t2})
+                    t2_matches_baseline = (
+                        int(resp_t2.get("status_code") or 0) == int(base_resp.get("status_code") or 0)
+                        and float(cmp_base_t2.get("body_similarity_ratio") or 0.0) >= 0.85
+                    )
+                    bool_diff_confirmed = bool(cmp_res2.get("significant_difference") and t2_matches_baseline)
                 if probe_err_hit or bool_diff_confirmed:
                     verdict = "verified"
                     confidence = "firm"
@@ -3177,20 +3213,27 @@ def handle_burp_verify_issue(args):
                 base_txt = str(base_resp.get("body", "") or "")
                 loc = ""
                 ct_resp = ""
+                xcto = ""
                 for hk, hv in (proof_resp.get("headers") or {}).items():
                     hkl = str(hk).lower()
                     if hkl == "location":
                         loc = str(hv).strip()
                     elif hkl == "content-type":
                         ct_resp = str(hv).lower()
+                    elif hkl == "x-content-type-options":
+                        xcto = str(hv).lower()
                 is_html_ct = (not ct_resp) or ("html" in ct_resp) or ("svg" in ct_resp) or ("xhtml" in ct_resp)
+                if "nosniff" in xcto and ct_resp and not any(t in ct_resp for t in ("html", "svg", "xhtml")):
+                    is_html_ct = False
+                canary = "<artex_xss_verify>"
+                stripped_b_txt = re.sub(r'(?is)<!--.*?-->|<textarea\b[^>]*>.*?</textarea>|<title\b[^>]*>.*?</title>', '', b_txt)
                 loc_host = (urlparse(loc).hostname or "").lower() if loc else ""
                 if issue_type == "ssti" and ssti_prod in b_txt and ssti_prod not in base_txt and ssti_expr not in b_txt:
                     verdict, confidence = "verified", "certain"
                     evidence_notes.append(f"Evaluated SSTI arithmetic expression {{{{{ssti_expr}}}}} -> {ssti_prod} confirmed.")
-                elif issue_type == "xss" and "<artex_xss_verify>" in b_txt and is_html_ct:
+                elif issue_type == "xss" and canary in stripped_b_txt and canary not in base_txt and is_html_ct:
                     verdict, confidence = "verified", "firm"
-                    evidence_notes.append("Unencoded HTML tag canary <artex_xss_verify> reflected in HTML/markup response body.")
+                    evidence_notes.append("Unencoded HTML tag canary <artex_xss_verify> reflected in active HTML/markup context.")
                 elif issue_type == "open_redirect" and loc_host == "evil-artex-redirect.example":
                     verdict, confidence = "verified", "certain"
                     evidence_notes.append(f"Open redirect confirmed in Location header hostname: {loc}")
@@ -3214,7 +3257,9 @@ def handle_burp_verify_issue(args):
         proof_resp = dict(_send(proof_raw).get("response") or {})
         cmp_res = handle_burp_compare({"response_a": base_resp, "response_b": proof_resp})
         if issue_type in ("idor", "auth"):
-            if 200 <= int(base_resp.get("status_code") or 0) < 300 and int(proof_resp.get("status_code") or 0) == int(base_resp.get("status_code") or 0) and cmp_res.get("body_similarity_ratio", 0) > 0.85:
+            proof_body_str = str(proof_resp.get("body", "") or "")
+            soft_auth_re = re.compile(r'(?i)(?:(?:"(?:ok|success|authenticated|authorized)"\s*:\s*false)|"error"\s*:\s*"[^"]*(?:unauth|forbid|denied|login|token|expired|invalid)[^"]*"|<input[^>]+type=["\']?password|\b(?:unauthorized|access\s+denied|please\s+log\s*in|authentication\s+required|invalid\s+token)\b)')
+            if 200 <= int(base_resp.get("status_code") or 0) < 300 and int(proof_resp.get("status_code") or 0) == int(base_resp.get("status_code") or 0) and cmp_res.get("body_similarity_ratio", 0) > 0.85 and not soft_auth_re.search(proof_body_str):
                 verdict, confidence = "verified", "firm"
                 evidence_notes.append("Stripped/alternate principal received equivalent 2xx response to privileged baseline.")
             else:
@@ -3442,12 +3487,73 @@ def handle_burp_coverage_diff(args):
     }
 
 
+def _push_bcheck_to_burp(rules_to_push: list[dict]) -> tuple[bool, str | None, str]:
+    existing_bchecks = []
+    ok_get, _, cur_opts, _ = _call_official_burp_mcp("output_project_options", {}, timeout=3.5)
+    if ok_get:
+        if isinstance(cur_opts, str):
+            try:
+                cur_opts = json.loads(cur_opts)
+            except Exception:
+                cur_opts = {}
+        if isinstance(cur_opts, dict):
+            existing_bchecks = list((cur_opts.get("scanner") or {}).get("bchecks") or [])
+    by_name = {}
+    ordered = []
+    for item in existing_bchecks:
+        if isinstance(item, dict):
+            nm = str(item.get("name") or item.get("filename") or len(ordered))
+            by_name[nm] = len(ordered)
+            ordered.append(item)
+    for r in rules_to_push:
+        nm = str(r.get("name") or r.get("filename") or "")
+        if nm and nm in by_name:
+            ordered[by_name[nm]] = r
+        else:
+            if nm:
+                by_name[nm] = len(ordered)
+            ordered.append(r)
+    cfg = {"scanner": {"bchecks": ordered}}
+    ok, mcp_url, _, err = _call_official_burp_mcp("set_project_options", {"json": json.dumps(cfg)}, timeout=4.0)
+    if not ok:
+        ok2, mcp_url2, _, err2 = _call_official_burp_mcp("set_user_options", {"json": json.dumps({"bchecks": ordered})}, timeout=4.0)
+        if ok2:
+            return True, mcp_url2, ""
+        return False, mcp_url or mcp_url2, err or err2 or ""
+    return True, mcp_url, ""
+
+
 def handle_burp_manage_bcheck(args):
     action = str(args.get("action", "list") or "list").strip().lower()
     if action == "list":
         return handle_burp_list_bchecks(args)
     bchecks_dir = Path(__file__).resolve().parent.parent / "bchecks"
     bchecks_dir.mkdir(parents=True, exist_ok=True)
+    if action == "push":
+        fname = str(args.get("filename", "") or "").strip()
+        rules = []
+        if fname:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\.bcheck", fname) or ".." in fname:
+                return {"error": "Invalid bcheck filename (expected safe [A-Za-z0-9_.-]+.bcheck)"}
+            target_path = (bchecks_dir / fname).resolve()
+            if target_path.parent != bchecks_dir.resolve() or not target_path.exists():
+                return {"error": f"BCheck not found: {fname}"}
+            src = target_path.read_text(encoding="utf-8")
+            meta = _parse_bcheck_metadata(src)
+            rules.append({"enabled": True, "name": meta.get("name") or fname, "filename": fname, "script": src})
+        else:
+            for fpath in sorted(bchecks_dir.glob("*.bcheck")):
+                src = fpath.read_text(encoding="utf-8", errors="replace")
+                meta = _parse_bcheck_metadata(src)
+                rules.append({"enabled": True, "name": meta.get("name") or fpath.name, "filename": fpath.name, "script": src})
+        pushed, mcp_url, push_err = _push_bcheck_to_burp(rules)
+        return {
+            "status": "pushed" if pushed else "generated",
+            "pushed_to_burp": pushed,
+            "count": len(rules),
+            "mcp_url": mcp_url,
+            "error": "" if pushed else push_err,
+        }
     fname = str(args.get("filename", "") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,80}\.bcheck", fname) or ".." in fname:
         return {"error": "Invalid bcheck filename (expected safe [A-Za-z0-9_.-]+.bcheck)"}
@@ -3463,13 +3569,21 @@ def handle_burp_manage_bcheck(args):
         if "metadata:" not in source or "given " not in source:
             return {"error": "BCheck source must define metadata: and given ... then block"}
         target_path.write_text(source, encoding="utf-8")
-        return {"status": "created", "filename": fname, "path": str(target_path), "metadata": _parse_bcheck_metadata(source)}
+        meta = _parse_bcheck_metadata(source)
+        res = {"status": "created", "filename": fname, "path": str(target_path), "metadata": meta}
+        if args.get("push", False):
+            pushed, mcp_url, push_err = _push_bcheck_to_burp([{"enabled": True, "name": meta.get("name") or fname, "filename": fname, "script": source}])
+            res["pushed_to_burp"] = pushed
+            res["mcp_url"] = mcp_url
+            if not pushed and push_err:
+                res["push_error"] = push_err
+        return res
     if action == "delete":
         if target_path.exists():
             target_path.unlink()
             return {"status": "deleted", "filename": fname}
         return {"status": "not_found", "filename": fname}
-    return {"error": f"Unsupported action '{action}'. Use create, validate, list, or delete."}
+    return {"error": f"Unsupported action '{action}'. Use create, validate, list, push, or delete."}
 
 
 def handle_burp_scan_control(args):
@@ -3495,6 +3609,36 @@ def handle_burp_scan_control(args):
         except Exception as e:
             return {"status": "error", "action": action, "task_id": task_id, "error": str(e)}
     return {"error": f"Unsupported action '{action}'."}
+
+
+def _merge_match_replace_rules(new_rules: list[dict]) -> dict:
+    existing_rules: list[dict] = []
+    ok_get, _, cur_opts, _ = _call_official_burp_mcp("output_project_options", {}, timeout=3.5)
+    if ok_get:
+        if isinstance(cur_opts, str):
+            try:
+                cur_opts = json.loads(cur_opts)
+            except Exception:
+                cur_opts = {}
+        if isinstance(cur_opts, dict):
+            raw_existing = (cur_opts.get("proxy") or {}).get("match_replace_rules")
+            if isinstance(raw_existing, list):
+                existing_rules = [r for r in raw_existing if isinstance(r, dict)]
+    merged = list(existing_rules)
+    for nr in new_rules:
+        nr_comment = str(nr.get("comment") or "")
+        nr_key = (str(nr.get("rule_type") or ""), str(nr.get("string_match") or ""))
+        replaced = False
+        for idx, er in enumerate(merged):
+            er_comment = str(er.get("comment") or "")
+            er_key = (str(er.get("rule_type") or ""), str(er.get("string_match") or ""))
+            if (nr_comment and er_comment == nr_comment) or (nr_key[1] and er_key == nr_key):
+                merged[idx] = nr
+                replaced = True
+                break
+        if not replaced:
+            merged.append(nr)
+    return {"proxy": {"match_replace_rules": merged}}
 
 
 def handle_burp_project_options(args):
@@ -3535,7 +3679,7 @@ def handle_burp_project_options(args):
                     "string_replace": f"Cookie: {cookie_str}",
                     "comment": "ARTEX Live Browser Cookie Sync",
                 })
-        cfg_snippet = {"proxy": {"match_replace_rules": rules}}
+        cfg_snippet = _merge_match_replace_rules(rules)
         ok, mcp_url, payload, err = _call_official_burp_mcp("set_project_options", {"json": json.dumps(cfg_snippet)}, timeout=5.0)
         return {"status": "applied" if ok else "generated", "applied_live": ok, "mcp_url": mcp_url, "rules_count": len(rules), "config": cfg_snippet, "error": err}
     if action == "push_scope_config":
@@ -3630,21 +3774,38 @@ def handle_burp_send_websocket(args):
             if any(ch in hks or ch in hvs for ch in ("\r", "\n", "\x00")):
                 return {"error": f"CRLF/control character rejected in WebSocket header {hks!r}"}
             kl = hks.strip().lower()
-            if kl and kl not in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version"):
+            if kl and kl not in ("host", "upgrade", "connection", "sec-websocket-key", "sec-websocket-version", "origin"):
                 hdrs.append(f"{hks}: {hvs}")
     raw_hs = ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8")
 
-    # Resolve & verify safe IP before dialing (eliminating DNS rebinding window)
-    _check_burp_target_url(http_equiv, method="POST")
-    dial_host = host
-    try:
-        resolved_ips = [ai[4][0] for ai in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM) if ai[4]]
-        if resolved_ips:
-            _shared_check_ssrf_host(resolved_ips[0], allow_internal=_allow_internal())
-            dial_host = resolved_ips[0]
-    except Exception:
-        dial_host = host
-    raw_sock = socket.create_connection((dial_host, port), timeout=timeout_sec)
+    # Resolve & verify ALL safe IPs before dialing (fail-closed, never swallow SSRF ValueError; support Burp proxy CONNECT)
+    allow_int = _allow_internal()
+    proxy_url = get_proxy_url()
+    parsed_proxy = urlparse(proxy_url) if proxy_url else None
+    proxy_host = parsed_proxy.hostname if parsed_proxy else ""
+    proxy_port = parsed_proxy.port or 8080 if parsed_proxy else 0
+    raw_sock = None
+    if proxy_host and proxy_port and _probe_tcp(proxy_host, proxy_port, timeout=0.25):
+        _check_burp_target_url(http_equiv, method="POST", skip_dns=True)
+        raw_sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout_sec)
+        connect_req = f"CONNECT {_fmt_host_port(host, int(port))} HTTP/1.1\r\nHost: {_fmt_host_port(host, int(port))}\r\n\r\n".encode("ascii")
+        raw_sock.sendall(connect_req)
+        t_resp = raw_sock.recv(4096)
+        if b" 200 " not in t_resp.split(b"\r\n", 1)[0]:
+            raw_sock.close()
+            return {"error": f"Proxy CONNECT rejected for WebSocket: {t_resp[:120]!r}"}
+    else:
+        _check_burp_target_url(http_equiv, method="POST", skip_dns=False)
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as gai_err:
+            raise ValueError(f"SSRF Guard: DNS resolution failed for '{host}': {gai_err}") from gai_err
+        resolved_ips = [ai[4][0].split("%")[0] for ai in infos if ai[4]]
+        if not resolved_ips:
+            raise ValueError(f"SSRF Guard: DNS resolution returned no addresses for '{host}'")
+        for rip in resolved_ips:
+            _shared_check_ssrf_host(rip, allow_internal=allow_int, skip_dns=True)
+        raw_sock = socket.create_connection((resolved_ips[0], port), timeout=timeout_sec)
     sock = raw_sock
     try:
         if parsed.scheme == "wss":

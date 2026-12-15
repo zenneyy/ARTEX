@@ -191,5 +191,54 @@ contract VulnBank {
             srv.server_close()
 
 
+    def test_cloud_iam_wildcard_list_and_reporter_traversal(self):
+        sys.path.insert(0, os.path.join(ROOT, "cloud-attack-methods", "scripts"))
+        sys.path.insert(0, os.path.join(ROOT, "reporting", "scripts"))
+        import cloud_enum_pivot
+        import audit_reporter
+
+        # List resource WITHOUT '*' must NOT false-positive as iam_privesc_permission_wildcard
+        iam_safe = cloud_enum_pivot.analyze_iam_bundle({
+            "policies": [{
+                "PolicyName": "ScopedLambda",
+                "Document": {
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": ["lambda:UpdateFunctionCode"],
+                        "Resource": ["arn:aws:lambda:us-east-1:123456789012:function:safe-worker"],
+                    }]
+                },
+            }]
+        })
+        self.assertEqual([f for f in iam_safe["findings"] if f["type"] == "iam_privesc_permission_wildcard"], [])
+
+        iam_wild = cloud_enum_pivot.analyze_iam_bundle({
+            "policies": [{
+                "PolicyName": "WildcardPassRole",
+                "Document": {
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Action": ["iam:PassRole"],
+                        "Resource": ["*"],
+                    }]
+                },
+            }]
+        })
+        self.assertTrue(any(f["type"] == "iam_privesc_permission_wildcard" for f in iam_wild["findings"]))
+
+        # audit_reporter must sanitize traversal finding ids cleanly inside output directory
+        with tempfile.TemporaryDirectory() as rep_dir:
+            pkg = audit_reporter.assemble_audit_package(
+                findings=[{"id": "../../escape_attempt", "name": "XSS", "severity": "high", "poc": "print(1)"}],
+                sarif_file="",
+                out_dir=rep_dir,
+            )
+            with open(pkg["manifest_file"], "r", encoding="utf-8") as mf:
+                man = json.load(mf)
+            for item in man.get("items") or []:
+                self.assertNotIn("..", str(item.get("pov_file") or ""))
+                self.assertNotIn("..", str(item.get("receipt_file") or ""))
+
+
 if __name__ == "__main__":
     unittest.main()

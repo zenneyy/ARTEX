@@ -20,6 +20,7 @@ import (
 	"net"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -56,10 +57,12 @@ type Listener struct {
 	StartedAt time.Time  `json:"started_at"`
 	Sessions  []*Session `json:"sessions"`
 
-	mu   sync.Mutex
-	ln   net.Listener
-	ctx  context.Context
-	stop context.CancelFunc
+	mu         sync.Mutex
+	ln         net.Listener
+	ctx        context.Context
+	stop       context.CancelFunc
+	wg         sync.WaitGroup
+	sessionSeq atomic.Int64
 }
 
 // appendSession 记录新连接；会话数达到上限时先淘汰最老的已关闭会话，
@@ -87,11 +90,16 @@ func (l *Listener) appendSession(s *Session) {
 
 // Snapshot 返回会话列表的拷贝（按连接时间倒序，最新的在前）。
 func (l *Listener) Snapshot() []Session {
+	if l == nil {
+		return nil
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := make([]Session, 0, len(l.Sessions))
 	for i := len(l.Sessions) - 1; i >= 0; i-- {
-		out = append(out, *l.Sessions[i])
+		cp := *l.Sessions[i]
+		cp.conn = nil
+		out = append(out, cp)
 	}
 	return out
 }
@@ -158,15 +166,20 @@ func (l *Listener) acceptLoop() {
 			_ = conn.Close()
 			return
 		}
-		go l.handleConn(conn)
+		l.wg.Add(1)
+		go func(c net.Conn) {
+			defer l.wg.Done()
+			l.handleConn(c)
+		}(conn)
 	}
 }
 
 // handleConn 捕获一个会话：远端地址、时间、有界预览。连接保持打开（回连的
 // shell/banner 通常保持连接），远端关闭或监听器停止时收尾。
 func (l *Listener) handleConn(conn net.Conn) {
+	seq := l.sessionSeq.Add(1)
 	s := &Session{
-		ID:          fmt.Sprintf("%d", time.Now().UnixNano()),
+		ID:          fmt.Sprintf("%d-%d", time.Now().UnixNano(), seq),
 		Remote:      conn.RemoteAddr().String(),
 		ConnectedAt: time.Now(),
 		Open:        true,
@@ -224,8 +237,18 @@ func (m *Manager) Stop(name string) ([]Session, error) {
 	m.mu.Unlock()
 	l.stop()
 	_ = l.ln.Close()
-	// 给读 goroutine 一点时间收尾标记 Open=false。
-	time.Sleep(200 * time.Millisecond)
+	l.mu.Lock()
+	var openConns []net.Conn
+	for _, s := range l.Sessions {
+		if s.Open && s.conn != nil {
+			openConns = append(openConns, s.conn)
+		}
+	}
+	l.mu.Unlock()
+	for _, c := range openConns {
+		_ = c.Close()
+	}
+	l.wg.Wait()
 	return l.Snapshot(), nil
 }
 

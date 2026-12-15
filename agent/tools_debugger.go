@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -55,9 +56,16 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 			}
 
 			scriptPath := resolveSkillScript("skills", "debugger", "scripts", "headless_debugger.py")
-			cmdArgs := []string{scriptPath, "--binary", in.Binary}
+			useWSL := in.RawTrace == "" && shouldUseWSLForTarget(in.Binary)
+			conv := func(p string) string {
+				if useWSL && p != "" {
+					return toWSLPath(p)
+				}
+				return p
+			}
+			cmdArgs := []string{conv(scriptPath), "--binary", conv(in.Binary)}
 			if in.Payload != "" {
-				cmdArgs = append(cmdArgs, "--payload", in.Payload)
+				cmdArgs = append(cmdArgs, "--payload", conv(in.Payload))
 			}
 			if in.Args != "" {
 				cmdArgs = append(cmdArgs, "--args", in.Args)
@@ -65,17 +73,33 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 
 			var tmpTraceFile string
 			if in.RawTrace != "" {
-				f, err := os.CreateTemp("", "gdb_trace_*.txt")
+				traceDir := t.sharedDir()
+				if traceDir == "" {
+					traceDir = t.defaultWorkPath("debugger_tmp")
+				} else {
+					traceDir = filepath.Join(traceDir, "debugger_tmp")
+				}
+				if err := os.MkdirAll(traceDir, 0o770); err == nil {
+					_ = os.Chmod(traceDir, 0o770)
+				}
+				f, err := os.CreateTemp(traceDir, "gdb_trace_*.txt")
 				if err == nil {
 					tmpTraceFile = f.Name()
 					_, _ = f.WriteString(in.RawTrace)
 					_ = f.Close()
+					_ = os.Chmod(tmpTraceFile, 0o660)
 					defer os.Remove(tmpTraceFile)
-					cmdArgs = append(cmdArgs, "--raw-trace", tmpTraceFile)
+					cmdArgs = append(cmdArgs, "--raw-trace", conv(tmpTraceFile))
 				}
 			}
 
-			out, err := t.runTaskPythonTool(ctx, "", cmdArgs, nil)
+			var out []byte
+			var err error
+			if useWSL {
+				out, err = t.runWSLPythonTool(ctx, cmdArgs, nil, 120*time.Second)
+			} else {
+				out, err = t.runTaskPythonTool(ctx, "", cmdArgs, nil)
+			}
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("headless debugger failed: %v", err),

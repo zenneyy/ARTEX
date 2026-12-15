@@ -57,6 +57,7 @@ func (t *ToolSet) runSemanticDiffEngine(ctx context.Context, domain, projectDir,
 	if err != nil {
 		tmpDir = os.TempDir()
 	} else {
+		_ = os.Chmod(tmpDir, 0o770)
 		defer os.RemoveAll(tmpDir)
 	}
 	args := []string{scriptPath}
@@ -71,7 +72,8 @@ func (t *ToolSet) runSemanticDiffEngine(ctx context.Context, domain, projectDir,
 			return
 		}
 		p := filepath.Join(tmpDir, name)
-		if werr := os.WriteFile(p, []byte(content), 0o600); werr == nil {
+		if werr := os.WriteFile(p, []byte(content), 0o660); werr == nil {
+			_ = os.Chmod(p, 0o660)
 			args = append(args, flag, p)
 		}
 	}

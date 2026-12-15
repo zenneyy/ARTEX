@@ -39,9 +39,26 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size) {{
 #endif
 """
 
+def _infer_param_role(p: dict) -> str:
+    if p.get("role"):
+        return str(p["role"])
+    pname = str(p.get("name") or "").lower()
+    ptype = str(p.get("type") or "").lower()
+    if "ctx" in pname or "handle" in pname or "state" in pname or "context" in ptype:
+        return "CONTEXT_HANDLE"
+    if "size_t" in ptype or pname in ("size", "len", "length", "cnt", "count"):
+        return "BUFFER_SIZE"
+    if "*" in ptype and ("uint8" in ptype or "void" in ptype or "buf" in pname or "data" in pname):
+        return "BUFFER_DATA"
+    if "char *" in ptype or "char*" in ptype:
+        return "STRING_PARAM"
+    return "SCALAR_NUMERIC"
+
+
 def generate_harness_body(func_info: dict, lifecycle_info: dict = None) -> tuple:
     """Synthesizes the C/C++ invocation logic and calculates minimum size."""
-    params = func_info.get("parameters", [])
+    raw_params = func_info.get("parameters") if func_info.get("parameters") is not None else func_info.get("params", [])
+    params = [{**p, "role": _infer_param_role(p)} for p in (raw_params or [])]
     func_name = func_info["name"]
 
     # Simple case: 0 parameters
@@ -78,10 +95,30 @@ def generate_harness_body(func_info: dict, lifecycle_info: dict = None) -> tuple
         body = f"    {func_name}({cast}Data);"
         return body, 1
 
-    # Case 4: Complex multi-parameter with slicing (FuzzedDataProvider pattern)
+    # Case 4: Complex multi-parameter with slicing (two-pass scalar-first layout to prevent overlap)
     lines = []
-    offset = 0
-    min_size = 0
+    scalar_offsets = {}
+    scalar_sizes = {}
+    total_scalar_bytes = 0
+    for i, p in enumerate(params):
+        role = p["role"]
+        p_type = p["type"]
+        if role in ("SCALAR_NUMERIC", "SCALAR"):
+            pt_low = p_type.lower()
+            if "short" in pt_low or "16" in pt_low:
+                size_bytes = 2
+            elif "char" in pt_low or "8" in pt_low or "bool" in pt_low:
+                size_bytes = 1
+            elif "64" in pt_low or "long" in pt_low or "size_t" in pt_low or "double" in pt_low:
+                size_bytes = 8
+            else:
+                size_bytes = 4
+            scalar_offsets[i] = total_scalar_bytes
+            scalar_sizes[i] = size_bytes
+            total_scalar_bytes += size_bytes
+
+    buf_offset = total_scalar_bytes
+    min_size = total_scalar_bytes
     call_args = []
 
     for i, p in enumerate(params):
@@ -89,38 +126,32 @@ def generate_harness_body(func_info: dict, lifecycle_info: dict = None) -> tuple
         p_name = p["name"]
         p_type = p["type"]
 
-        if role == "SCALAR_NUMERIC":
-            size_bytes = 4
-            if "short" in p_type or "16" in p_type:
-                size_bytes = 2
-            elif "char" in p_type or "8" in p_type:
-                size_bytes = 1
-            elif "64" in p_type or "long" in p_type:
-                size_bytes = 8
-
+        if role in ("SCALAR_NUMERIC", "SCALAR"):
+            sc_off = scalar_offsets[i]
+            sc_sz = scalar_sizes[i]
             var_name = f"arg_{p_name}"
-            lines.append(f"    {p_type} {var_name} = *({p_type} *)(Data + {offset});")
+            lines.append(f"    {p_type} {var_name} = 0;")
+            lines.append(f"    memcpy(&{var_name}, Data + {sc_off}, sizeof({p_type}) <= {sc_sz} ? sizeof({p_type}) : {sc_sz});")
             call_args.append(var_name)
-            offset += size_bytes
-            min_size += size_bytes
 
         elif role == "BUFFER_DATA":
             var_name = f"arg_{p_name}"
             cast = f"({p_type})" if p_type != "const uint8_t *" else ""
-            lines.append(f"    {p_type} {var_name} = {cast}(Data + {offset});")
+            lines.append(f"    {p_type} {var_name} = {cast}(Data + {buf_offset});")
             call_args.append(var_name)
 
         elif role == "BUFFER_SIZE":
             var_name = f"arg_{p_name}"
-            lines.append(f"    size_t {var_name} = Size - {offset};")
+            lines.append(f"    size_t {var_name} = Size >= {buf_offset} ? (Size - {buf_offset}) : 0;")
             call_args.append(var_name)
 
         elif role == "STRING_PARAM":
             var_name = f"arg_{p_name}"
-            lines.append(f"    char *{var_name} = (char *)malloc(Size - {offset} + 1);")
+            lines.append(f"    size_t {var_name}_len = Size >= {buf_offset} ? (Size - {buf_offset}) : 0;")
+            lines.append(f"    char *{var_name} = (char *)malloc({var_name}_len + 1);")
             lines.append(f"    if (!{var_name}) return 0;")
-            lines.append(f"    memcpy({var_name}, Data + {offset}, Size - {offset});")
-            lines.append(f"    {var_name}[Size - {offset}] = '\\0';")
+            lines.append(f"    if ({var_name}_len > 0) memcpy({var_name}, Data + {buf_offset}, {var_name}_len);")
+            lines.append(f"    {var_name}[{var_name}_len] = '\\0';")
             call_args.append(var_name)
 
         else:

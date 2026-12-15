@@ -365,6 +365,24 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 				meta map[string]any
 			}{id: it.ID, kind: it.Kind, user: it.Username, priv: it.Privilege, meta: m})
 		}
+		sealCred := func(s string) string {
+			if strings.TrimSpace(s) == "" || strings.HasPrefix(strings.TrimSpace(s), "vault:v1:") {
+				return s
+			}
+			if out, err := db.SealSecret(strings.TrimSpace(s)); err == nil {
+				return out
+			}
+			return s
+		}
+		openCred := func(s string) string {
+			if plain, _, err := db.OpenSecret(s); err == nil {
+				return plain
+			}
+			if strings.HasPrefix(strings.TrimSpace(s), "vault:v1:") {
+				return ""
+			}
+			return s
+		}
 		// Also inspect live task credentials carrying OAuth2 refresh_token/csrf_url even without explicit Expiry
 		if len(candidates) == 0 {
 			if allCreds, lErr := s.vault.List(ctx, taskID, 0, ""); lErr == nil {
@@ -395,7 +413,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		gov := agent.GetOrInitTaskBountyGovernor(taskID)
 		proxyAddr := ""
 		if s.m != nil {
-			proxyAddr = s.m.AuthenticatedProxyAddr()
+			proxyAddr = s.m.AuthenticatedProxyAddrForTask(taskID)
 		}
 		httpClient, cErr := agent.NewTaskScopedHTTPClient(taskID, 8*time.Second, proxyAddr, false)
 		if cErr != nil {
@@ -410,6 +428,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			tokenURL, _ := c.meta["token_url"].(string)
 			refreshTok, _ := c.meta["refresh_token"].(string)
+			refreshTok = openCred(refreshTok)
 			if refreshTok == "" && strings.EqualFold(c.kind, "refresh_token") {
 				if revealed, rErr := s.vault.Reveal(ctx, c.id, taskID, "auto-auth-refresh"); rErr == nil && revealed != nil {
 					refreshTok = revealed.Secret
@@ -426,7 +445,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 						form.Set("client_id", cid)
 					}
 					if csec, ok := c.meta["client_secret"].(string); ok && csec != "" {
-						form.Set("client_secret", csec)
+						if plainSec := openCred(csec); plainSec != "" {
+							form.Set("client_secret", plainSec)
+						}
 					}
 					req, rErr := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
 					if rErr == nil {
@@ -454,8 +475,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 										for k, v := range c.meta {
 											newMeta[k] = v
 										}
+										if rtRaw, ok := newMeta["refresh_token"].(string); ok && rtRaw != "" {
+											newMeta["refresh_token"] = sealCred(rtRaw)
+										}
+										if csRaw, ok := newMeta["client_secret"].(string); ok && csRaw != "" {
+											newMeta["client_secret"] = sealCred(csRaw)
+										}
 										if nextRT, ok := tokBody["refresh_token"].(string); ok && nextRT != "" {
-											newMeta["refresh_token"] = nextRT
+											newMeta["refresh_token"] = sealCred(nextRT)
 										}
 										var expPtr *time.Time
 										if expSec, ok := tokBody["expires_in"].(float64); ok && expSec > 0 {
@@ -595,6 +622,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.engine.SetOnStopTask(s.stopTaskBrowser)
 	agent.SetGlobalLLMRepairHook(s.buildLLMRepairHook())
 	s.initAuthSecurity()
+	agent.SetLLMBlockedPorts(s.activeControlPorts()...)
 	llmpresets.InitCache(dataDir)
 	agent.SetOAST(m.OAST())
 	if m.pg != nil {
@@ -719,17 +747,17 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.goBackground(s.recoverPendingPreviews)
 		s.startVisionProbeBackfill()
 		s.goBackground(s.llmQuotaLoop)
-		go s.evidenceStore().RunGC(s.ctx)
+		s.goBackground(func() { s.evidenceStore().RunGC(s.ctx) })
 		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
-		go newScheduler(s).Run(s.ctx) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
+		s.goBackground(func() { newScheduler(s).Run(s.ctx) }) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
-		go newNotifier(s).Run(s.ctx)
+		s.goBackground(func() { newNotifier(s).Run(s.ctx) })
 		s.startCleanupWorker(s.ctx)
 		s.startTrafficRetentionWorker()
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
-		go s.discoverEmptyMCPsOnStartup()
+		s.goBackground(s.discoverEmptyMCPsOnStartup)
 		logSink.SetDB(ctx, m.pg) // restore last 100 log rows and enable async persistence
 	}
 	// precedence: persisted DB config > env.
@@ -751,7 +779,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	s.applyResourcePlan()
 	s.restoreTaskRuntimes()
 	s.startPeakValleyScheduler(ctx)
-	go s.reconcileConcurrency()
+	s.goBackground(s.reconcileConcurrency)
 	s.startTaskArchiveWorker()
 	s.StartHostdReconcile()
 	s.goBackground(func() { s.resourceLoop(ctx) })
@@ -775,6 +803,9 @@ func (s *Server) Shutdown() {
 	s.stopOnce.Do(func() {
 		if s.cancel != nil {
 			s.cancel()
+		}
+		if s.c2native != nil {
+			s.c2native.StopAll()
 		}
 		if s.engine != nil {
 			s.engine.StopAll()
@@ -893,7 +924,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.UserAgent = p.UserAgent
 	cfg.Vision = profileVision(p)
 	s.applyProfileRetry(&cfg, p)
-	if cfg.APIKey == "" {
+	if cfg.APIKey == "" && !agent.IsLocalAuthlessEndpoint(cfg.BaseURL, cfg.Model) {
 		return cfg, false
 	}
 	s.cfgMu.Lock()
@@ -1144,7 +1175,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.UserAgent = p.UserAgent
 	cfg.Vision = profileVision(p)
 	s.applyProfileRetry(&cfg, p)
-	if cfg.APIKey == "" {
+	if cfg.APIKey == "" && !agent.IsLocalAuthlessEndpoint(cfg.BaseURL, cfg.Model) {
 		return cfg, false
 	}
 	return cfg, true
@@ -2198,7 +2229,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		cfg.APIKey = s.llmCfg.APIKey // keep existing key if not re-entered
 		s.cfgMu.Unlock()
 	}
-	if cfg.APIKey == "" {
+	if cfg.APIKey == "" && !agent.IsLocalAuthlessEndpoint(cfg.BaseURL, cfg.Model) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
@@ -2308,9 +2339,14 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if cfg.APIKey == "" {
+	if cfg.APIKey == "" && !agent.IsLocalAuthlessEndpoint(cfg.BaseURL, cfg.Model) {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 		return
+	}
+	if !usedStoredKey && cfg.BaseURL != "" {
+		if norm := llmpresets.NormalizeBaseURL(cfg.Provider(), cfg.BaseURL); norm.Confident && norm.Normalized != "" {
+			cfg.BaseURL = norm.Normalized
+		}
 	}
 	// 重试参数【不】带进连接测试:测试有 30s 硬超时,把配置的重试次数/长间隔叠上去
 	// 只会让一个本来能用的端点测成"超时失败"。测试看的是"这个端点通不通",重试节奏
@@ -5122,7 +5158,7 @@ func securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
 		if tlsHSTS.Load() && isHTTPSRequest(r) {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}

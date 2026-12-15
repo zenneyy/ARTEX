@@ -28,7 +28,19 @@ from artex_guard import (
     enforce_program_profile as _enforce_program_profile,
 )
 
-CTX = ssl.create_default_context(); CTX.check_hostname = False; CTX.verify_mode = ssl.CERT_NONE
+def _build_ssl_context():
+    ctx = ssl.create_default_context()
+    has_proxy = bool(
+        os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
+    )
+    if os.environ.get("ARTEX_INSECURE_TLS") == "1" or has_proxy:
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+CTX = _build_ssl_context()
 # 不要在脚本里写死可读标记：UA 会出现在目标的访问日志里。
 # 需要指定 UA 时用环境变量 RECON_UA；缺省值必须中性、不含产品/能力名。
 UA = os.environ.get("RECON_UA") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

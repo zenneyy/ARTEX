@@ -205,7 +205,7 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-		s.expID, kind, string(raw), priority, state, origin).Scan(&id); err != nil {
+		s.expID, kind, string(jsonbClean(raw)), priority, state, origin).Scan(&id); err != nil {
 		return 0, err
 	}
 	for _, a := range anchors {
@@ -806,6 +806,11 @@ func (s *ExplorationStore) CountFinishedIntents() (int, error) {
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state IN ('done','blocked','exhausted')`, s.expID).Scan(&n)
 	return n, err
+}
+
+// CountByKind counts this exploration's nodes of a given kind without truncation.
+func (s *ExplorationStore) CountByKind(kind string) (int, error) {
+	return s.countByKindFiltered(kind, "")
 }
 
 // CountOpenIntents counts this exploration's open intents — graph_overview's

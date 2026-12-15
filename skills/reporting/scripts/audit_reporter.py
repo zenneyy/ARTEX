@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -24,6 +25,19 @@ def roundup(val: float) -> float:
         return int_val / 100000.0
     else:
         return (math.floor(int_val / 10000) + 1) / 10.0
+
+def _coerce_cvss_score(val, fallback: float = 0.0) -> float:
+    """Safely coerce a CVSS score to a finite float within [0.0, 10.0]."""
+    if val is None or isinstance(val, bool):
+        return fallback
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(num):
+        return fallback
+    return max(0.0, min(10.0, num))
+
 
 class CvssCalculator:
     """CVSS v3.1 & v4.0 Base Score Calculator."""
@@ -104,19 +118,20 @@ class CvssCalculator:
     @classmethod
     def infer_from_primitive(cls, vuln_class: str, network: bool = True, auth: bool = False, ui: bool = False, impact_level: str = "high") -> dict:
         """Infer CVSS metrics based on vulnerability class and exposure."""
-        v_class = vuln_class.upper()
+        v_class = str(vuln_class or "GENERIC").upper()
+        impact = str(impact_level or "high").lower()
         av = "N" if network else "L"
         ac = "L"
         pr = "L" if auth else "N"
         user_int = "R" if ui else "N"
         scope = "U"
 
-        if impact_level.lower() == "critical":
+        if impact == "critical":
             c, i, a = "H", "H", "H"
             scope = "C"
-        elif impact_level.lower() == "high":
+        elif impact == "high":
             c, i, a = "H", "H", "H"
-        elif impact_level.lower() == "medium":
+        elif impact == "medium":
             c, i, a = "L", "L", "N"
         else:
             c, i, a = "L", "N", "N"
@@ -161,19 +176,27 @@ class AuditReporter:
             ui = f.get("user_interaction", False)
             sev = (f.get("severity") or "high").lower()
 
+            inferred = CvssCalculator.infer_from_primitive(v_class, network=net, auth=auth, ui=ui, impact_level=sev)
             cvss = f.get("cvss")
-            if not cvss or not isinstance(cvss, dict):
-                cvss = CvssCalculator.infer_from_primitive(v_class, network=net, auth=auth, ui=ui, impact_level=sev)
+            if isinstance(cvss, (int, float, str)) and not isinstance(cvss, bool):
+                score = _coerce_cvss_score(cvss, inferred["score"])
+                cvss_dict = dict(inferred, score=score)
+            elif isinstance(cvss, dict):
+                score = _coerce_cvss_score(cvss.get("score"), inferred["score"])
+                cvss_dict = dict(inferred, **cvss)
+                cvss_dict["score"] = score
+            else:
+                cvss_dict = inferred
 
             f_copy = dict(f)
-            f_copy["cvss_score"] = cvss.get("score", 7.5)
-            f_copy["cvss_vector"] = cvss.get("vector", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
-            f_copy["cvss_severity"] = cvss.get("severity", sev.upper())
+            f_copy["cvss_score"] = _coerce_cvss_score(cvss_dict.get("score"), 0.0)
+            f_copy["cvss_vector"] = cvss_dict.get("vector") or inferred["vector"]
+            f_copy["cvss_severity"] = cvss_dict.get("severity") or sev.upper()
             f_copy["cwe"] = f.get("cwe") or self._infer_cwe(v_name, v_class)
             self.enriched_findings.append(f_copy)
 
         # Sort findings by CVSS score descending
-        self.enriched_findings.sort(key=lambda x: x.get("cvss_score", 0.0), reverse=True)
+        self.enriched_findings.sort(key=lambda x: _coerce_cvss_score(x.get("cvss_score"), 0.0), reverse=True)
 
     def _infer_cwe(self, name: str, v_class: str) -> str:
         text = (name + " " + v_class).lower()
@@ -197,10 +220,10 @@ class AuditReporter:
 
     def generate_markdown(self) -> str:
         """Render comprehensive Markdown Audit Report."""
-        crit_count = sum(1 for f in self.enriched_findings if f.get("cvss_score", 0) >= 9.0)
-        high_count = sum(1 for f in self.enriched_findings if 7.0 <= f.get("cvss_score", 0) < 9.0)
-        med_count = sum(1 for f in self.enriched_findings if 4.0 <= f.get("cvss_score", 0) < 7.0)
-        low_count = sum(1 for f in self.enriched_findings if f.get("cvss_score", 0) < 4.0)
+        crit_count = sum(1 for f in self.enriched_findings if _coerce_cvss_score(f.get("cvss_score"), 0.0) >= 9.0)
+        high_count = sum(1 for f in self.enriched_findings if 7.0 <= _coerce_cvss_score(f.get("cvss_score"), 0.0) < 9.0)
+        med_count = sum(1 for f in self.enriched_findings if 4.0 <= _coerce_cvss_score(f.get("cvss_score"), 0.0) < 7.0)
+        low_count = sum(1 for f in self.enriched_findings if _coerce_cvss_score(f.get("cvss_score"), 0.0) < 4.0)
 
         posture = "CRITICAL RISK" if crit_count > 0 else ("HIGH RISK" if high_count > 0 else "MODERATE RISK")
         pov_count = sum(1 for f in self.enriched_findings if f.get("pov_verified") or f.get("pov_path") or f.get("verified"))
@@ -234,7 +257,7 @@ class AuditReporter:
             name = f.get("name") or f.get("summary") or "Vulnerability"
             v_class = f.get("class") or f.get("vuln_class") or "MEMORY_CORRUPTION"
             cwe = f.get("cwe")
-            score = f.get("cvss_score")
+            score = _coerce_cvss_score(f.get("cvss_score"), 0.0)
             pov_ok = "✅ YES" if (f.get("pov_verified") or f.get("pov_path") or f.get("verified")) else "⚠️ UNVERIFIED"
             patch_ok = "🛡️ SYNTHESIZED" if (f.get("patch") or f.get("ast_patch") or f.get("patch_verified")) else "❌ NONE"
             lines.append(f"| `{fid}` | **{name}** | `{v_class}` | `{cwe}` | **{score:.1f}** | {pov_ok} | {patch_ok} |")
@@ -249,7 +272,7 @@ class AuditReporter:
             name = f.get("name") or f.get("summary") or "Vulnerability"
             v_class = f.get("class") or f.get("vuln_class") or "MEMORY_CORRUPTION"
             cwe = f.get("cwe")
-            score = f.get("cvss_score")
+            score = _coerce_cvss_score(f.get("cvss_score"), 0.0)
             vector = f.get("cvss_vector")
             file_loc = f.get("file") or f.get("sink_file") or "src/target.c"
             line_no = f.get("line") or f.get("sink_line") or 1
@@ -356,7 +379,8 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
 
     # Write PoVs and Patches
     for idx, f in enumerate(reporter.enriched_findings, 1):
-        fid = f.get("id") or f"ARTEX-{idx:03d}"
+        raw_fid = str(f.get("id") or f"ARTEX-{idx:03d}")
+        fid = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_fid).strip("._") or f"ARTEX-{idx:03d}"
         v_name = f.get("name") or "vulnerability"
 
         # PoV file (only emit runnable PoV if verified script exists; never fabricate fake payloads)
@@ -364,7 +388,9 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
         has_real_pov = bool(raw_pov)
         pov_rel = ""
         if has_real_pov:
-            pov_path = os.path.join(povs_dir, f"{fid}_pov.py")
+            pov_path = os.path.abspath(os.path.join(povs_dir, f"{fid}_pov.py"))
+            if os.path.commonpath([os.path.abspath(povs_dir), pov_path]) != os.path.abspath(povs_dir):
+                raise ValueError(f"Unsafe finding id path traversal: {raw_fid!r}")
             with open(pov_path, "w", encoding="utf-8") as pf:
                 pf.write(raw_pov + "\n")
             pov_rel = os.path.relpath(pov_path, out_dir)
@@ -374,14 +400,18 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
         has_real_patch = bool(raw_patch or f.get("patch_verified"))
         patch_rel = ""
         if raw_patch:
-            patch_path = os.path.join(patches_dir, f"{fid}_remediation.patch")
+            patch_path = os.path.abspath(os.path.join(patches_dir, f"{fid}_remediation.patch"))
+            if os.path.commonpath([os.path.abspath(patches_dir), patch_path]) != os.path.abspath(patches_dir):
+                raise ValueError(f"Unsafe finding id path traversal: {raw_fid!r}")
             with open(patch_path, "w", encoding="utf-8") as df:
                 df.write(raw_patch + "\n")
             patch_rel = os.path.relpath(patch_path, out_dir)
 
         # Receipt file
         receipt_hash = hashlib.sha256(f"{fid}:{v_name}:{f.get('cvss_score')}".encode()).hexdigest()
-        receipt_path = os.path.join(receipts_dir, f"{fid}_receipt.json")
+        receipt_path = os.path.abspath(os.path.join(receipts_dir, f"{fid}_receipt.json"))
+        if os.path.commonpath([os.path.abspath(receipts_dir), receipt_path]) != os.path.abspath(receipts_dir):
+            raise ValueError(f"Unsafe finding id path traversal: {raw_fid!r}")
         receipt_data = {
             "primitive_id": fid,
             "vulnerability": v_name,

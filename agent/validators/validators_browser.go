@@ -39,9 +39,10 @@ const __hasCanary = (v) => {
 window.__artex_xss_sink = false;
 window.__artex_sink_detail = '';
 const _mark = (d) => { window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); };
+const __pageHasCanary = () => !__ARTEX_CANARY || String(location.href || '').includes(__ARTEX_CANARY) || (document.documentElement && String(document.documentElement.innerHTML || '').includes(__ARTEX_CANARY));
 for (const fn of ['alert','confirm','prompt']) {
     const orig = window[fn];
-    window[fn] = function(...a){ _mark('dialog:'+fn); return orig ? orig.apply(this, a) : undefined; };
+    window[fn] = function(...a){ if (__hasCanary(a.join(' ')) || __pageHasCanary()) { _mark('dialog:'+fn); } return orig ? orig.apply(this, a) : undefined; };
 }
 const _origEval = window.eval;
 window.eval = function(s){ if (__hasCanary(s)) { _mark('eval'); } return _origEval.call(this, s); };
@@ -154,7 +155,7 @@ func ChromeAvailable() bool {
 }
 
 const remoteXSSDialogScript = `
-import os, sys, json, ipaddress, urllib.parse as _up
+import os, sys, json, ipaddress, socket, urllib.parse as _up
 try:
     from playwright.sync_api import sync_playwright
 except Exception as e:
@@ -170,6 +171,11 @@ probe_canary = os.environ.get("PROBE_CANARY", "")
 base_body_raw = os.environ.get("BASE_BODY", "")
 headers_raw = os.environ.get("PROBE_HEADERS_JSON", "{}").strip()
 allow_internal = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS", "").strip() == "1" or os.environ.get("ARTEX_ALLOW_PRIVATE_LAB", "").strip() == "1"
+def _is_disallowed_ip(ip):
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+
 def _ssrf_blocked(req_url):
     if allow_internal:
         return False
@@ -179,15 +185,35 @@ def _ssrf_blocked(req_url):
             return False
         if pu.scheme not in ("http", "https"):
             return True
-        host = (pu.hostname or "").strip().lower()
+        host = (pu.hostname or "").strip().lower().rstrip(".")
         if not host or host in ("localhost", "metadata.google.internal", "metadata"):
+            return True
+        if host.endswith(".localhost") or host.endswith(".local") or host.endswith(".internal"):
             return True
         try:
             ip = ipaddress.ip_address(host)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                return True
+            return _is_disallowed_ip(ip)
         except ValueError:
             pass
+        try:
+            packed = socket.inet_aton(host)
+            return _is_disallowed_ip(ipaddress.IPv4Address(packed))
+        except OSError:
+            pass
+        if not proxy:
+            try:
+                infos = socket.getaddrinfo(host, None)
+            except Exception:
+                return True
+            if not infos:
+                return True
+            for info in infos:
+                addr = str(info[4][0]).split("%", 1)[0]
+                try:
+                    if _is_disallowed_ip(ipaddress.ip_address(addr)):
+                        return True
+                except ValueError:
+                    return True
     except Exception:
         return True
     return False
@@ -277,9 +303,20 @@ try:
             window.__artex_xss_sink = false;
             window.__artex_sink_detail = '';
             const _mark = (d) => {{ window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); }};
+            const __pageHasCanary = () => !__ARTEX_CANARY || String(location.href || '').includes(__ARTEX_CANARY) || (document.documentElement && String(document.documentElement.innerHTML || '').includes(__ARTEX_CANARY));
             for (const fn of ['alert','confirm','prompt']) {{
                 const orig = window[fn];
-                window[fn] = function(...a){{ _mark('dialog:'+fn); return orig ? orig.apply(this, a) : undefined; }};
+                window[fn] = function(...a){{ if (__hasCanary(a.join(' ')) || __pageHasCanary()) {{ _mark('dialog:'+fn); }} return orig ? orig.apply(this, a) : undefined; }};
+            }}
+            for (const wfn of ['write', 'writeln']) {{
+                const origW = Document.prototype[wfn];
+                if (origW) {{
+                    Document.prototype[wfn] = function(...args) {{ const s = args.join(''); if (/<script|\\bon[a-z]+\\s*=|javascript:/i.test(s) && __hasCanary(s)) {{ _mark('document.'+wfn); }} return origW.apply(this, args); }};
+                }}
+            }}
+            const _origIAH = Element.prototype.insertAdjacentHTML;
+            if (_origIAH) {{
+                Element.prototype.insertAdjacentHTML = function(pos, html) {{ const s = String(html || ''); if (/<script|\\bon[a-z]+\\s*=|javascript:/i.test(s) && __hasCanary(s)) {{ _mark('insertAdjacentHTML'); }} return _origIAH.call(this, pos, html); }};
             }}
             const _origEval = window.eval;
             window.eval = function(s){{ if (__hasCanary(s)) {{ _mark('eval'); }} return _origEval.call(this, s); }};
@@ -324,9 +361,13 @@ try:
             }}
             window.addEventListener('DOMContentLoaded', () => {{ _observeRoot(document.documentElement || document); }});
         """)
+        dialog_msgs = []
         def on_dialog(d):
             nonlocal executed
-            executed = True
+            msg = str(getattr(d, "message", "") or "")
+            dialog_msgs.append(msg)
+            if not probe_canary or (probe_canary in msg):
+                executed = True
             d.accept()
         pg.on("dialog", on_dialog)
         pg.goto(url, timeout=12000, wait_until="domcontentloaded")
@@ -335,6 +376,17 @@ try:
             if pg.evaluate("() => Boolean(window.__artex_xss_sink)"):
                 executed = True
                 sink_detail = str(pg.evaluate("() => String(window.__artex_sink_detail || '')"))
+            elif not executed and dialog_msgs and probe_canary:
+                for fr in pg.frames:
+                    try:
+                        if fr.evaluate("() => Boolean(window.__artex_xss_sink)"):
+                            executed = True
+                            sink_detail = str(fr.evaluate("() => String(window.__artex_sink_detail || '')"))
+                            break
+                    except Exception:
+                        pass
+                if not executed and probe_canary in (pg.content() or ""):
+                    executed = True
         except Exception:
             pass
         browser.close()
@@ -414,6 +466,13 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	if !ok {
 		return BrowserExecResult{Skipped: true, Detail: "本机无 chromium/chrome，执行断言跳过（反射证据维持 warn）"}
 	}
+	allowInternal := os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS") == "1" || os.Getenv("ARTEX_ALLOW_PRIVATE_LAB") == "1"
+	enforceSSRF := strings.TrimSpace(req.ProxyURL) == "" && !allowInternal
+	if enforceSSRF {
+		if err := sandbox.ValidateExternalURL(ctx, probeURL, true, true); err != nil {
+			return BrowserExecResult{Skipped: true, Detail: "浏览器目标被 SSRF 策略拦截: " + err.Error()}
+		}
+	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
@@ -433,20 +492,24 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	defer cancelTask()
 
 	var executed atomic.Bool
+	var dialogSeen atomic.Bool
 	dialogs := chromedp.Events(taskCtx, page.JavascriptDialogOpening)
 	go func() {
-		for _, err := range dialogs {
+		for ev, err := range dialogs {
 			if err != nil {
 				return
 			}
-			executed.Store(true)
+			dialogSeen.Store(true)
+			if canary == "" || strings.Contains(ev.Message, canary) {
+				executed.Store(true)
+			}
 			_, _ = chromedp.Call(taskCtx, page.HandleJavaScriptDialog, page.HandleJavaScriptDialogParams{Accept: true})
 		}
 	}()
 
 	navURL := probeURL
 	useFetchJSON := method == http.MethodPost && req.Param != "" && paramIn == "json"
-	if useFetchJSON {
+	if useFetchJSON || enforceSSRF {
 		paused := chromedp.Events(taskCtx, fetch.RequestPaused)
 		go func() {
 			handled := false
@@ -454,7 +517,19 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 				if err != nil {
 					return
 				}
-				if handled {
+				if enforceSSRF && ev.Request != nil {
+					reqU := strings.TrimSpace(ev.Request.URL)
+					if !strings.HasPrefix(reqU, "data:") && !strings.HasPrefix(reqU, "about:") && !strings.HasPrefix(reqU, "blob:") {
+						if vErr := sandbox.ValidateExternalURL(taskCtx, reqU, true, true); vErr != nil {
+							_, _ = chromedp.Call(taskCtx, fetch.FailRequest, fetch.FailRequestParams{
+								RequestID:   ev.RequestID,
+								ErrorReason: network.ErrorReasonBlockedByClient,
+							})
+							continue
+						}
+					}
+				}
+				if !useFetchJSON || handled {
 					_, _ = chromedp.Call(taskCtx, fetch.ContinueRequest, fetch.ContinueRequestParams{RequestID: ev.RequestID})
 					continue
 				}
@@ -484,7 +559,9 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 					Headers:   hdrs,
 					PostData:  jsonBody,
 				})
-				_, _ = chromedp.Call(taskCtx, fetch.Disable, cdp.Empty{})
+				if !enforceSSRF {
+					_, _ = chromedp.Call(taskCtx, fetch.Disable, cdp.Empty{})
+				}
 			}
 		}()
 	} else if method == http.MethodPost && req.Param != "" && (paramIn == "form" || paramIn == "body" || paramIn == "") {
@@ -520,12 +597,16 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 			return err
 		}))
 	}
-	if useFetchJSON {
+	if useFetchJSON || enforceSSRF {
 		steps = append(steps, cdpStep(func(c context.Context) error {
-			_, err := chromedp.Call(c, fetch.Enable, fetch.EnableParams{
-				Patterns: []*fetch.RequestPattern{
+			var pats []*fetch.RequestPattern
+			if !enforceSSRF {
+				pats = []*fetch.RequestPattern{
 					{ResourceType: network.ResourceTypeDocument, RequestStage: fetch.RequestStageRequest},
-				},
+				}
+			}
+			_, err := chromedp.Call(c, fetch.Enable, fetch.EnableParams{
+				Patterns: pats,
 			})
 			return err
 		}))
@@ -540,6 +621,12 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	sinkDetail, _ := chromedp.Run(taskCtx, chromedp.Evaluate[string](`String(window.__artex_sink_detail || '')`))
 	if sinkTriggered {
 		executed.Store(true)
+	} else if !executed.Load() && dialogSeen.Load() && canary != "" {
+		canaryJSON, _ := json.Marshal(canary)
+		hasCanary, _ := chromedp.Run(taskCtx, chromedp.Evaluate[bool](`Boolean((document.documentElement && document.documentElement.innerHTML.includes(`+string(canaryJSON)+`)) || String(location.href||'').includes(`+string(canaryJSON)+`))`))
+		if hasCanary {
+			executed.Store(true)
+		}
 	}
 	if evErr != nil {
 		if executed.Load() {

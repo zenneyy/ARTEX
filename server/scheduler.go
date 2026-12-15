@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -366,6 +367,10 @@ func (sc *Scheduler) saveFiredGoalSet(set map[int64]bool) {
 	ids := make([]int64, 0, len(set))
 	for id := range set {
 		ids = append(ids, id)
+	}
+	if len(ids) > 4096 {
+		sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
+		ids = ids[:4096]
 	}
 	b, _ := json.Marshal(ids)
 	if err := sc.pg.SetSchedState(schedKeyFiredGoals, string(b)); err != nil {

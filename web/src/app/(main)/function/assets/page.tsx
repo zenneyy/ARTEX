@@ -188,6 +188,21 @@ export default function AssetsPage() {
     setDeleteOpen(true);
   };
 
+  const [reattributing, setReattributing] = React.useState(false);
+
+  const reattributeAll = async () => {
+    setReattributing(true);
+    try {
+      await api.reattributeCompanies();
+      toast.success("已触发全部企业资产重新归因");
+      refresh();
+    } catch (e) {
+      toast.error(`重新归因失败：${String((e as Error)?.message ?? e)}`);
+    } finally {
+      setReattributing(false);
+    }
+  };
+
   const confirmDelete = async () => {
     setDeleting(true);
     try {
@@ -330,6 +345,11 @@ export default function AssetsPage() {
           <Button variant="outline" size="sm" onClick={refresh} disabled={loading}>
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} /> 刷新
           </Button>
+          {tab === "company" && (
+            <Button variant="outline" size="sm" onClick={() => void reattributeAll()} disabled={reattributing}>
+              <RefreshCwIcon className={cn("size-4", reattributing && "animate-spin")} /> 重新归因
+            </Button>
+          )}
           <CompanyDialog onSaved={refresh} />
         </div>
       </div>
@@ -606,15 +626,26 @@ export default function AssetsPage() {
               const svc = a.service_name || (isHttp ? "http" : "") || a.service_type || "";
               let domainCell: React.ReactNode = "—";
               if (isHttp && a.url) {
-                domainCell = (
+                let safeHref: string | null = null;
+                try {
+                  const parsed = new URL(a.url);
+                  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                    safeHref = parsed.href;
+                  }
+                } catch {
+                  safeHref = null;
+                }
+                domainCell = safeHref ? (
                   <a
-                    href={a.url}
+                    href={safeHref}
                     target="_blank"
-                    rel="noreferrer"
+                    rel="noopener noreferrer"
                     className="text-blue-600 hover:underline dark:text-blue-400"
                   >
                     {a.domain || a.url}
                   </a>
+                ) : (
+                  a.domain || a.url
                 );
               } else if (a.domain) {
                 domainCell = a.domain;

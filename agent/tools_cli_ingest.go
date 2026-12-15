@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -40,10 +42,21 @@ func (t *ToolSet) cliIngestScanOutput() actool.CoreTool {
 			raw := strings.TrimSpace(in.OutputText)
 			if raw == "" && strings.TrimSpace(in.FilePath) != "" {
 				fp := strings.TrimSpace(in.FilePath)
+				baseDir := strings.TrimSpace(t.runDir)
+				if !filepath.IsAbs(fp) && baseDir != "" {
+					fp = filepath.Join(baseDir, fp)
+				}
 				if pp, hasPP := guard.PathPolicyFromContext(ctx); hasPP {
-					if reason, blocked := pp.ValidatePath(fp, t.runDir, false); blocked {
+					if reason, blocked := pp.ValidatePath(fp, baseDir, false); blocked {
 						return toolError("【路径策略拦截】" + reason), nil
 					}
+				}
+				if baseDir != "" {
+					confined, cErr := sandbox.ResolveConfinedPath(baseDir, fp, false)
+					if cErr != nil {
+						return toolError("【路径隔离拦截】" + cErr.Error()), nil
+					}
+					fp = confined
 				}
 				b, rerr := os.ReadFile(fp)
 				if rerr != nil {
@@ -161,7 +174,8 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 		}
 	case "trufflehog", "gitleaks":
 		low := strings.ToLower(raw)
-		if strings.Contains(low, "detectorname") || strings.Contains(low, "ruleid") || strings.Contains(low, "secret") {
+		isEmptySummary := strings.Contains(low, "no leaks found") || strings.Contains(low, "0 leaks found") || strings.Contains(low, "0 secrets") || strings.TrimSpace(raw) == "[]"
+		if !isEmptySummary && (strings.Contains(low, `"detectorname":`) || strings.Contains(low, `"ruleid":`) || strings.Contains(low, `"raw":`) || strings.Contains(low, `"verified": true`)) {
 			t.persistPrimitive(assetID, Primitive{
 				Class:      ClassInfoLeak,
 				Name:       fmt.Sprintf("Secret Leak Detected (%s)", toolName),
@@ -172,9 +186,16 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 			}, true)
 			registeredPrimitives++
 		}
-	case "prowler", "kube-hunter":
+	case "prowler", "kube-hunter", "kubescape", "terrascan":
 		low := strings.ToLower(raw)
-		if strings.Contains(low, "critical") || strings.Contains(low, "high") || strings.Contains(low, "vulnerable") || strings.Contains(low, "vulnerabilities") {
+		for _, line := range strings.Split(raw, "\n") {
+			for _, u := range reURL.FindAllString(line, 4) {
+				if _, added, _ := t.ingestDiscoveredEndpoint(ctx, u, "GET", "cli_"+toolName, nil, false, ""); added {
+					ingestedEndpoints++
+				}
+			}
+		}
+		if hasActionableVulnSignal(low) {
 			t.persistPrimitive(assetID, Primitive{
 				Class:      ClassInfoLeak,
 				Name:       fmt.Sprintf("Scanner Finding (%s)", toolName),
@@ -566,7 +587,7 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 				})
 			}
 		}
-	case "nikto", "wpscan", "testssl", "sslscan", "trivy", "checkov":
+	case "nikto", "wpscan", "testssl", "sslscan", "trivy", "checkov", "jaeles", "dotdotpwn", "xsser", "wfuzz", "zap-cli", "zaproxy", "joomscan", "droopescan", "tplmap", "sstimap", "commix", "scout", "cloudmapper", "kube-bench", "docker-bench-security", "clair", "falco", "autorecon", "nbtscan":
 		for _, line := range strings.Split(raw, "\n") {
 			for _, u := range reURL.FindAllString(line, 4) {
 				if _, added, _ := t.ingestDiscoveredEndpoint(ctx, u, "GET", "cli_"+toolName, nil, false, ""); added {
@@ -574,9 +595,17 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 				}
 			}
 			low := strings.ToLower(line)
-			if strings.Contains(low, "critical") || strings.Contains(low, "high") || strings.Contains(low, "vulnerable") || strings.Contains(low, "vulnerabilities") || strings.Contains(low, "cve-") {
+			if hasActionableVulnSignal(low) {
+				pCls := ClassInfoLeak
+				if toolName == "xsser" {
+					pCls = ClassXSS
+				} else if toolName == "commix" || toolName == "tplmap" || toolName == "sstimap" {
+					pCls = ClassCodeExecution
+				} else if toolName == "dotdotpwn" {
+					pCls = ClassArbitraryRead
+				}
 				t.persistPrimitive(assetID, Primitive{
-					Class:      ClassInfoLeak,
+					Class:      pCls,
 					Name:       fmt.Sprintf("%s Finding: %s", strings.ToUpper(toolName), strings.TrimSpace(line[:min(len(line), 120)])),
 					Confidence: "observed",
 					AssetID:    assetID,
@@ -586,9 +615,9 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 				registeredPrimitives++
 			}
 		}
-	case "netexec", "crackmapexec", "bloodhound":
+	case "netexec", "nxc", "crackmapexec", "bloodhound", "bloodhound-python", "enum4linux", "enum4linux-ng", "ldapsearch", "smbmap", "rpcclient", "kerbrute", "impacket-getnpusers", "impacket-getuserspns", "impacket-secretsdump", "impacket-smbclient":
 		low := strings.ToLower(raw)
-		if strings.Contains(low, "pwn3d") || strings.Contains(low, "admin_to") || strings.Contains(low, "genericall") {
+		if strings.Contains(low, "pwn3d") || strings.Contains(low, "admin_to") || strings.Contains(low, "genericall") || strings.Contains(low, "$krb5") {
 			t.persistPrimitive(assetID, Primitive{
 				Class:      ClassPrivEsc,
 				Name:       fmt.Sprintf("Directory Security Path (%s)", toolName),
@@ -611,6 +640,17 @@ func (t *ToolSet) processCLIScanOutput(ctx context.Context, toolName, raw string
 		"registered_primitives": registeredPrimitives,
 		"recorded_techs":        techCount,
 	}, nil
+}
+
+var reNegativeVulnCount = regexp.MustCompile(`(?i)(?:no\s+(?:vulnerabilit|finding|issue|leak|secret)|(?:critical|high|medium|low|vulnerabilities|findings|leaks|secrets|failed)\s*[:=]\s*0\b|\b0\s+(?:vulnerabilit|finding|issue|leak|secret|critical|high))`)
+
+func hasActionableVulnSignal(lowLine string) bool {
+	if strings.TrimSpace(lowLine) == "" || reNegativeVulnCount.MatchString(lowLine) {
+		return false
+	}
+	return strings.Contains(lowLine, "critical") || strings.Contains(lowLine, "high") ||
+		strings.Contains(lowLine, "vulnerable") || strings.Contains(lowLine, "vulnerabilities") ||
+		strings.Contains(lowLine, "cve-")
 }
 
 func splitTechAndVersion(raw string) (string, string) {

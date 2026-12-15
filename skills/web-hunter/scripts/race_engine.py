@@ -30,13 +30,13 @@ from artex_guard import (
 )
 
 
-def _check_ssrf_target(host_or_url: str, method: str = "GET", is_race: bool = False):
+def _check_ssrf_target(host_or_url: str, method: str = "GET", is_race: bool = False, skip_dns: bool = False):
     cleaned_raw = (host_or_url or "").strip()
     if not cleaned_raw:
         raise ValueError("blocked empty SSRF target")
     if "://" in cleaned_raw:
-        _enforce_program_profile(cleaned_raw, method=method, is_race=is_race)
-        _guard_url(cleaned_raw)
+        _enforce_program_profile(cleaned_raw, method=method, is_race=is_race, skip_dns=skip_dns)
+        _guard_url(cleaned_raw, skip_dns=skip_dns)
         return
     scheme = "https" if cleaned_raw.endswith(":443") else "http"
     target_host = cleaned_raw
@@ -47,8 +47,8 @@ def _check_ssrf_target(host_or_url: str, method: str = "GET", is_race: bool = Fa
         except ValueError:
             pass
     probe_u = f"{scheme}://{target_host}/"
-    _enforce_program_profile(probe_u, method=method, is_race=is_race)
-    _guard_url(probe_u)
+    _enforce_program_profile(probe_u, method=method, is_race=is_race, skip_dns=skip_dns)
+    _guard_url(probe_u, skip_dns=skip_dns)
 
 def _decode_chunked_body(raw_body: bytes) -> bytes:
     out = bytearray()
@@ -170,6 +170,7 @@ class RaceWorker(threading.Thread):
         t_done = 0.0
         res_data = b""
 
+        reached_barrier = False
         try:
             # 1. Open raw dual-stack IPv4/IPv6 (or HTTP CONNECT proxied) connection
             raw_sock = _open_proxied_socket(self.host, self.port, self.proxy_url, self.timeout, self.insecure_tls)
@@ -190,8 +191,9 @@ class RaceWorker(threading.Thread):
             if self.pre_bytes:
                 sock.sendall(self.pre_bytes)
 
-            # 3. Synchronize on barrier across all N workers
-            self.barrier.wait()
+            # 3. Synchronize on barrier across all N workers with bounded timeout
+            reached_barrier = True
+            self.barrier.wait(timeout=max(1.0, float(self.timeout)))
 
             # 4. Instantaneous fire: release the final byte
             t_start = time.perf_counter()
@@ -244,6 +246,11 @@ class RaceWorker(threading.Thread):
             res_data = b"".join(chunks)
 
         except Exception as e:
+            if not reached_barrier:
+                try:
+                    self.barrier.abort()
+                except Exception:
+                    pass
             res_data = f"ERROR: {e}".encode("utf-8")
         finally:
             if sock:
@@ -291,7 +298,7 @@ class RaceEngine:
     def _prepare_rfc7230_request(self) -> tuple:
         parsed = urlparse(self.target_url)
         host = parsed.hostname or "127.0.0.1"
-        _check_ssrf_target(self.target_url, method=self.method, is_race=True)
+        _check_ssrf_target(self.target_url, method=self.method, is_race=True, skip_dns=bool(self.proxy))
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         use_ssl = (parsed.scheme == "https")
 
@@ -435,9 +442,9 @@ class RaceEngine:
         if not self.verify_url:
             return None
         try:
-            _check_ssrf_target(self.verify_url)
+            _check_ssrf_target(self.verify_url, skip_dns=bool(self.proxy))
             req_v = urllib.request.Request(self.verify_url, headers=self.headers, method="GET")
-            handlers = [_ScopedRedirectHandler()]
+            handlers = [_ScopedRedirectHandler(skip_dns=bool(self.proxy))]
             if self.proxy:
                 handlers.append(urllib.request.ProxyHandler({"http": self.proxy, "https": self.proxy}))
             if self.insecure_tls or os.environ.get("ARTEX_INSECURE_TLS") == "1":
@@ -481,12 +488,20 @@ class RaceEngine:
                 t.start()
 
             for t in threads:
-                t.join()
+                t.join(timeout=max(5.0, float(self.timeout) * 2.0 + 5.0))
 
         # Telemetry & Anomaly Analysis (filter false-positive HTTP 200 soft-rejections & verify normalized bodies)
         status_counts = collections.Counter(r["status_code"] for r in results)
         successful_statuses = [200, 201, 204]
-        soft_reject_re = re.compile(r'(?i)\b(?:already|duplicate|insufficient|exceeded|rate.?limit|locked|conflict|failed|error)\b|\"(?:ok|success)\"\s*:\s*false')
+        soft_reject_re = re.compile(
+            r'(?i)\b(?:already\s+(?:claimed|redeemed|processed|used|exists)|duplicate\s+(?:request|order|transaction)|'
+            r'insufficient\s+(?:balance|funds|credit|quota)|quota\s+exceeded|rate.?limit(?:ed)?|'
+            r'account\s+locked|resource\s+locked|conflict)\b|'
+            r'\"(?:ok|success)\"\s*:\s*false|'
+            r'\"errors?\"\s*:\s*(?:\"[^\"]+\"|true|\{|\[[^\]]+\])|'
+            r'\"failed\"\s*:\s*(?:true|[1-9]\d*|\"[^\"]+\")|'
+            r'\"status\"\s*:\s*\"(?:error|failed|rejected|denied)\"'
+        )
         confirmed_success_hashes = set()
         effective_success_count = 0
         for r in results:

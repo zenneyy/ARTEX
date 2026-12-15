@@ -169,6 +169,17 @@ def extract_trace_sections(trace_text: str) -> Tuple[str, str, str]:
     return primary, alloc, free
 
 
+def normalize_exploitability_tier(raw: str) -> str:
+    """Extract canonical exploitability tier (CRITICAL, EXPLOITABLE, HIGH, MEDIUM, LOW, UNKNOWN)."""
+    up = (raw or "").strip().upper()
+    if not up:
+        return "UNKNOWN"
+    for tier in ("CRITICAL", "EXPLOITABLE", "HIGH", "MEDIUM", "LOW"):
+        if up == tier or up.startswith(tier + " ") or up.startswith(tier + "(") or up.startswith(tier + ":"):
+            return tier
+    return "UNKNOWN"
+
+
 def normalize_trace(trace_text: str) -> Dict[str, Any]:
     """
     Performs full industrial trace normalization on raw ASan/UBSan stderr.
@@ -183,6 +194,7 @@ def normalize_trace(trace_text: str) -> Dict[str, Any]:
         "access_type": "UNKNOWN",
         "access_size": 0,
         "exploitability": "UNKNOWN",
+        "exploitability_tier": "UNKNOWN",
         "primary_stack": [],
         "alloc_stack": [],
         "free_stack": [],
@@ -194,7 +206,10 @@ def normalize_trace(trace_text: str) -> Dict[str, Any]:
         return info
 
     # 1. Detect Sanitizer Header (ASan / MSan / TSan / UBSan / Jazzer / DEADLYSIGNAL)
-    asan_match = re.search(r"ERROR: AddressSanitizer: ([\w\-]+) on (?:unknown )?address (0x[0-9a-fA-F]+)", trace_text)
+    asan_match = re.search(
+        r"ERROR:\s*AddressSanitizer:\s*(?:attempting\s+)?([\w\-]+)(?:\s+on\s+(?:(?:unknown\s+)?address\s+)?(0x[0-9a-fA-F]+))?",
+        trace_text,
+    )
     msan_match = re.search(r"WARNING: MemorySanitizer:\s*([\w\-]+)", trace_text)
     tsan_match = re.search(r"WARNING: ThreadSanitizer:\s*([\w\- ]+)", trace_text)
     ubsan_match = re.search(r"runtime error:\s*([^\r\n]+)", trace_text)
@@ -205,7 +220,7 @@ def normalize_trace(trace_text: str) -> Dict[str, Any]:
         info["is_sanitizer"] = True
         raw_type = asan_match.group(1).strip()
         info["crash_type"] = raw_type
-        info["fault_address"] = asan_match.group(2).strip()
+        info["fault_address"] = (asan_match.group(2) or "").strip()
     elif msan_match:
         info["is_sanitizer"] = True
         info["crash_type"] = "msan-" + msan_match.group(1).strip()
@@ -269,7 +284,10 @@ def normalize_trace(trace_text: str) -> Dict[str, Any]:
         if info["access_type"] == "WRITE" and info["address_class"] != "null-page":
             info["exploitability"] = "CRITICAL (Controlled Write)"
         elif info["access_type"] == "READ" and info["address_class"] != "null-page":
-            info["exploitability"] = "HIGH (Arbitrary/Out-of-Bounds Read)"
+            if normalize_exploitability_tier(info["exploitability"]) != "CRITICAL":
+                info["exploitability"] = "HIGH (Arbitrary/Out-of-Bounds Read)"
+
+    info["exploitability_tier"] = normalize_exploitability_tier(info["exploitability"])
 
     # 4. Extract Stacks
     primary_sec, alloc_sec, free_sec = extract_trace_sections(trace_text)

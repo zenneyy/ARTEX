@@ -254,8 +254,15 @@ func shouldFailover(ctx context.Context, err error) bool {
 	case code == 0:
 		return true // no status → transport-level failure (reset / DNS / timeout)
 	case code == 400:
-		return false // bad or over-long request: identical everywhere
-	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 429:
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "context_length") || strings.Contains(msg, "maximum context length") ||
+			strings.Contains(msg, "too many tokens") || strings.Contains(msg, "model_not_found") ||
+			strings.Contains(msg, "does not exist") || strings.Contains(msg, "reasoning_effort") ||
+			strings.Contains(msg, "thinking") {
+			return true
+		}
+		return false // malformed generic 400 fails identically everywhere
+	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 413, code == 422, code == 429:
 		return true
 	case code >= 500:
 		return true

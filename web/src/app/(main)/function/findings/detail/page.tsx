@@ -251,6 +251,42 @@ function FindingDetailInner() {
           >
             {exporting ? <Spinner data-icon="inline-start" /> : <FileDownIcon />} {exporting ? "导出中…" : "导出 Word"}
           </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={exporting}
+            onClick={async () => {
+              setExporting(true);
+              try {
+                await api.downloadFindingReport(finding.id, "html");
+                toast.success("HTML 报告已开始下载");
+              } catch (e) {
+                toast.error(`导出失败：${(e as Error).message}`);
+              } finally {
+                setExporting(false);
+              }
+            }}
+          >
+            HTML
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={exporting}
+            onClick={async () => {
+              setExporting(true);
+              try {
+                await api.downloadFindingReport(finding.id, "pdf");
+                toast.success("PDF 报告已开始下载");
+              } catch (e) {
+                toast.error(`导出失败：${(e as Error).message}`);
+              } finally {
+                setExporting(false);
+              }
+            }}
+          >
+            PDF
+          </Button>
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
           {finding.inherited && finding.source_task_id && (

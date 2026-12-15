@@ -258,6 +258,16 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 				Directive:             fmt.Sprintf("HTTP %d redirect to auth gate (%s): refresh session cookies/JWT or test auth-bypass differential before retrying.", statusCode, loc),
 			}
 		}
+		if (statusCode == 301 || statusCode == 302 || statusCode == 303) &&
+			(strings.Contains(combined, "method_drop") || strings.Contains(combined, "post->get") ||
+				strings.Contains(combined, "post_to_get") || strings.Contains(combined, "redirect dropped method")) {
+			return FailureClassification{
+				Class:                 FailRedirectMethodDrop,
+				DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, loc),
+				Pivots:                []string{"follow_307_308_preserve_method", "query_param_fallback", "direct_post_final_hop"},
+				Directive:             fmt.Sprintf("HTTP %d redirect (%s) may rewrite POST->GET: target resolved hop directly, probe query params, or test 307/308 preservation.", statusCode, loc),
+			}
+		}
 		if strings.Contains(combined, "too many redirects") || strings.Contains(combined, "stopped after 10 redirects") {
 			return FailureClassification{
 				Class:                 FailRedirectLoop,
@@ -375,6 +385,16 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 		}
 	}
 
+	// 8c. Target HTTP 5xx server/gateway errors must never trip LLM provider backoff.
+	if statusCode >= 500 && statusCode <= 599 {
+		return FailureClassification{
+			Class:                 FailNetworkTimeout,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"probe_alternate_content_type", "switch_proxy_or_transport", "reduce_payload_complexity"},
+			Directive:             fmt.Sprintf("Target returned HTTP %d: adapt request framing/parameters or retry via alternate egress without blaming LLM provider.", statusCode),
+		}
+	}
+
 	// 9. LLM quota vs transient provider backoff
 	if IsQuotaExhaustedMessage(bodyOrErr) {
 		return FailureClassification{
@@ -382,7 +402,17 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 			Directive: "Provider quota exhausted; rotate failover profile immediately.",
 		}
 	}
-	if strings.Contains(lowBody, "status 5") || strings.Contains(lowBody, "overloaded") || strings.Contains(lowBody, "connection reset") || strings.Contains(lowBody, "timeout") {
+	if statusCode == 0 && (strings.Contains(lowBody, "connection reset") || strings.Contains(lowBody, "read timeout") ||
+		strings.Contains(lowBody, "upstream gateway timeout") || strings.Contains(lowBody, "upstream timed out") ||
+		strings.Contains(lowBody, "dial tcp") || strings.Contains(lowBody, "unexpected eof")) {
+		return FailureClassification{
+			Class:                 FailNetworkTimeout,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"increase_timeout_or_reduce_batch", "switch_proxy_or_transport", "probe_lightweight_endpoint"},
+			Directive:             "Target transport reset or timeout detected: rotate egress proxy or adapt connection pacing without triggering LLM backoff.",
+		}
+	}
+	if statusCode == 0 && (strings.Contains(lowBody, "overloaded") || strings.Contains(lowBody, "provider") || strings.Contains(lowBody, "upstream") || strings.Contains(lowBody, "timeout")) {
 		return FailureClassification{
 			Class:     FailProviderBackoff,
 			Pivots:    []string{"exponential_jitter_backoff", "failover_secondary_profile"},

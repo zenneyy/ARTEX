@@ -13,18 +13,18 @@ import (
 
 // BountySubmissionRequest encapsulates all parameters required to generate an industry-standard disclosure.
 type BountySubmissionRequest struct {
-	Title             string   `json:"title"`
-	VulnClass         string   `json:"vuln_class"`
-	TargetEndpoint    string   `json:"target_endpoint"`
-	CWEID             string   `json:"cwe_id"`
-	CVSSVector        string   `json:"cvss_vector"`
-	CVSSScore         float64  `json:"cvss_score"`
-	Severity          string   `json:"severity"`
-	TechnicalSummary  string   `json:"technical_summary"`
-	ReproductionSteps []string `json:"reproduction_steps"`
-	CurlCommand       string   `json:"curl_command"`
-	PoVPayload        string   `json:"pov_payload"`
-	ExtractedProof    string   `json:"extracted_proof"`
+	Title                string   `json:"title"`
+	VulnClass            string   `json:"vuln_class"`
+	TargetEndpoint       string   `json:"target_endpoint"`
+	CWEID                string   `json:"cwe_id"`
+	CVSSVector           string   `json:"cvss_vector"`
+	CVSSScore            float64  `json:"cvss_score"`
+	Severity             string   `json:"severity"`
+	TechnicalSummary     string   `json:"technical_summary"`
+	ReproductionSteps    []string `json:"reproduction_steps"`
+	CurlCommand          string   `json:"curl_command"`
+	PoVPayload           string   `json:"pov_payload"`
+	ExtractedProof       string   `json:"extracted_proof"`
 	BusinessImpact       string   `json:"business_impact"`
 	Remediation          string   `json:"remediation"`
 	ExploitChain         []string `json:"exploit_chain,omitempty"`

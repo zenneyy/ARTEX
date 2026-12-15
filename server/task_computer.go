@@ -86,6 +86,7 @@ func (s *Server) taskComputerControl(w http.ResponseWriter, r *http.Request) {
 		Mode           string `json:"mode"`
 		AutoReleaseSec int    `json:"auto_release_sec"`
 		InitialURL     string `json:"url"`
+		Role           string `json:"role"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, 400, "invalid JSON payload: "+err.Error())
@@ -100,6 +101,9 @@ func (s *Server) taskComputerControl(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if strings.TrimSpace(in.Role) != "" {
+		sess.SetAuthRole(in.Role)
 	}
 	state := sess.SetMode(r.Context(), mode, in.AutoReleaseSec)
 	if s.engine != nil && t != nil {
@@ -131,7 +135,16 @@ func (s *Server) taskComputerSync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task browser is not active")
 		return
 	}
-	if err := sess.syncAuth(r.Context()); err != nil {
+	role := strings.TrimSpace(r.URL.Query().Get("role"))
+	if r.Body != nil {
+		var in struct {
+			Role string `json:"role"`
+		}
+		if json.NewDecoder(r.Body).Decode(&in) == nil && strings.TrimSpace(in.Role) != "" {
+			role = strings.TrimSpace(in.Role)
+		}
+	}
+	if err := sess.syncAuthWithRole(r.Context(), role); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -157,6 +170,10 @@ func (s *Server) taskComputerSelectTab(w http.ResponseWriter, r *http.Request) {
 	mgr.mu.Unlock()
 	if sess == nil || sess.isClosed() {
 		writeErr(w, 404, "task browser is not active")
+		return
+	}
+	if !sess.touchHumanInput() {
+		writeErr(w, 409, "switch to Take control before switching tabs")
 		return
 	}
 	if err := sess.selectTab(target.ID(strings.TrimSpace(in.TargetID))); err != nil {

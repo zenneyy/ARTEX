@@ -178,6 +178,10 @@ import type {
   PayloadBuildRow,
   PayloadTemplate,
   HostFixState,
+  HexStrikeStatusResponse,
+  MihomoSwitchResponse,
+  ReportExportFormat,
+  SecurityAuditResponse,
   UpdateCheck,
   UpdateProxyTestResult,
   TLSACMEConfig,
@@ -194,6 +198,88 @@ import type {
   WorkspaceListing,
 } from "@/lib/types";
 
+function handleUnauthorizedResponse(path: string, message: string): never {
+  const preserveAuthForm = path === "/auth/login" || (path === "/auth/change-password" && message !== "未授权");
+  if (typeof window !== "undefined" && !preserveAuthForm) {
+    try {
+      localStorage.removeItem("artex_token");
+      sessionStorage.removeItem("artex_user_meta");
+      document.cookie = "artex_token=; path=/; max-age=0";
+    } catch {
+      // Ignore storage restrictions.
+    }
+    const p = window.location.pathname;
+    if (!p.startsWith("/login") && !p.startsWith("/setup")) {
+      window.location.replace("/login");
+    }
+  }
+  throw Object.assign(new Error(message), { status: 401 });
+}
+
+async function readResponseError(r: Response, fallback: string): Promise<string> {
+  try {
+    const raw = await r.text();
+    if (!raw.trim()) return fallback;
+    try {
+      const payload = JSON.parse(raw) as { error?: unknown };
+      if (typeof payload.error === "string" && payload.error.trim()) {
+        return payload.error.trim();
+      }
+    } catch {
+      return raw.trim();
+    }
+  } catch {
+    // Keep status fallback on body read failure.
+  }
+  return fallback;
+}
+
+async function rawFetch(path: string, init?: RequestInit): Promise<Response> {
+  const r = await fetch(`/api${path}`, {
+    ...init,
+    credentials: "include",
+  });
+  if (r.status === 401) {
+    const message = await readResponseError(r, "未授权");
+    handleUnauthorizedResponse(path, message);
+  }
+  if (!r.ok) {
+    const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
+    const message = await readResponseError(r, fallback);
+    // 带上网关状态码：调用方要能区分「资源不存在(404)」与「服务端临时故障(5xx)」。
+    throw Object.assign(new Error(message), { status: r.status });
+  }
+  return r;
+}
+
+async function fetchBlob(
+  path: string,
+  mockBlob?: () => { blob: Blob; filename?: string },
+): Promise<{ blob: Blob; filename: string | null }> {
+  if (MOCK) {
+    const res = mockBlob
+      ? mockBlob()
+      : { blob: new Blob(["（demo）演示文件内容"], { type: "application/octet-stream" }) };
+    return { blob: res.blob, filename: res.filename ?? null };
+  }
+  const r = await rawFetch(path);
+  const disp = r.headers.get("Content-Disposition") ?? "";
+  const m = disp.match(/filename="?([^"]+)"?/);
+  return { blob: await r.blob(), filename: m?.[1] ?? null };
+}
+
+async function fetchText(path: string, mockText?: () => string): Promise<string> {
+  if (MOCK) return mockText ? mockText() : "";
+  const r = await rawFetch(path);
+  return r.text();
+}
+
+async function postForm<T>(path: string, body: FormData, mockResult?: () => T): Promise<T> {
+  if (MOCK && mockResult) return mockResult();
+  const r = await rawFetch(path, { method: "POST", body });
+  return r.json() as Promise<T>;
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   // Mock handler 按需加载:handler 静态引着 242KB 的 demo 数据集(data.ts),无条件
   // import 会把它拖进首屏主包——生产构建(NEXT_PUBLIC_MOCK 未设)白白付出体积。
@@ -202,56 +288,13 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     const { mockHandle } = await import("@/lib/mock/handler");
     return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   }
-  const r = await fetch(`/api${path}`, {
+  const r = await rawFetch(path, {
     ...init,
-    credentials: "include",
     headers: {
       ...(init?.body ? { "Content-Type": "application/json" } : {}),
       ...(init?.headers as Record<string, string> | undefined),
     },
   });
-  if (r.status === 401) {
-    let message = "未授权";
-    try {
-      const payload = (await r.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) {
-        message = payload.error.trim();
-      }
-    } catch {
-      // Keep default unauthorized message for empty or non-JSON 401 responses.
-    }
-    const preserveAuthForm = path === "/auth/login" || (path === "/auth/change-password" && message !== "未授权");
-    if (typeof window !== "undefined" && !preserveAuthForm) {
-      try {
-        localStorage.removeItem("artex_token");
-        sessionStorage.removeItem("artex_user_meta");
-        document.cookie = "artex_token=; path=/; max-age=0";
-      } catch {
-        // Ignore storage restrictions.
-      }
-      const p = window.location.pathname;
-      if (!p.startsWith("/login") && !p.startsWith("/setup")) {
-        window.location.replace("/login");
-      }
-    }
-    throw Object.assign(new Error(message), { status: 401 });
-  }
-  if (!r.ok) {
-    const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
-    let message = fallback;
-    try {
-      const payload = (await r.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) {
-        message = payload.error.trim();
-      }
-    } catch {
-      // Keep the status-based fallback for empty or non-JSON error responses.
-    }
-    // 带上网关状态码：调用方要能区分「资源不存在(404)」与「服务端临时故障(5xx)」——
-    // 前者的正确反应是**停止**对它的轮询，后者的正确反应是继续重试。原来只有
-    // 一句 message，两者无法区分，页面只能对 404 也一直轮询下去。
-    throw Object.assign(new Error(message), { status: r.status });
-  }
   if (r.status === 204) return undefined as T;
   return r.json();
 }
@@ -315,14 +358,28 @@ export function openAuthenticatedSSE(
 ): () => void {
   let closed = false;
   let activeEs: EventSource | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let attempt = 0;
   const target = sseUrl(path);
   const crossOrigin =
     typeof window !== "undefined" &&
     (target.startsWith("http://") || target.startsWith("https://")) &&
     !target.startsWith(`${window.location.origin}/`);
 
+  const scheduleReconnect = () => {
+    if (closed || retryTimer !== null) return;
+    const delayMs = Math.min(1000 * 2 ** attempt, 15_000);
+    attempt = Math.min(attempt + 1, 6);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (!closed) void start();
+    }, delayMs);
+  };
+
   const start = async () => {
+    if (closed) return;
     let urlWithAuth = target;
+    let mintedTicket = false;
     if (crossOrigin && !MOCK) {
       try {
         const res = await post<{ ticket?: string }>("/auth/sse-ticket");
@@ -330,20 +387,42 @@ export function openAuthenticatedSSE(
         if (res?.ticket) {
           const sep = urlWithAuth.includes("?") ? "&" : "?";
           urlWithAuth = `${urlWithAuth}${sep}ticket=${encodeURIComponent(res.ticket)}`;
+          mintedTicket = true;
         }
-      } catch {
+      } catch (err) {
+        const status = (err as { status?: number } | null)?.status;
         onAuthError?.();
+        if (status === 401) return;
+        scheduleReconnect();
+        return;
       }
     }
     if (closed) return;
     const es = new EventSource(urlWithAuth, { withCredentials: true });
     activeEs = es;
     configure(es);
+    es.addEventListener("open", () => {
+      attempt = 0;
+    });
+    es.addEventListener("error", () => {
+      if (closed || activeEs !== es) return;
+      // Single-use SSE tickets cannot be reused by browser EventSource auto-reconnect.
+      // Close the spent EventSource and mint a fresh ticket before reconnecting.
+      if (mintedTicket || es.readyState === EventSource.CLOSED) {
+        es.close();
+        activeEs = null;
+        scheduleReconnect();
+      }
+    });
   };
   void start();
 
   return () => {
     closed = true;
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     activeEs?.close();
     activeEs = null;
   };
@@ -486,9 +565,9 @@ export const api = {
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean; setup_token_required?: boolean }>("/auth/status"),
-  login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
+  login: (username: string, password: string) => post<{ ok: boolean }>("/auth/login", { username, password }),
   initPassword: (password: string, setupToken?: string) =>
-    post<{ token: string }>("/auth/init", setupToken ? { password, setup_token: setupToken } : { password }),
+    post<{ ok: boolean }>("/auth/init", setupToken ? { password, setup_token: setupToken } : { password }),
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
 
@@ -789,36 +868,18 @@ export const api = {
   workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>(`/workspace/mkdir`, { path }),
   workspaceDelete: (path: string) => del<{ ok: boolean }>(`/workspace/delete?path=${encodeURIComponent(path)}`),
   workspaceUpload: async (dir: string, files: File[]) => {
-    if (MOCK) return { uploaded: files.length };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-      const r = await fetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
-      method: "POST",
-      credentials: "include",
-      body: fd,
-    });
-    if (!r.ok) throw new Error(`上传失败: ${r.status}`);
-    return r.json() as Promise<{ uploaded: number }>;
+    return postForm<{ uploaded: number }>(`/workspace/upload?path=${encodeURIComponent(dir)}`, fd, () => ({
+      uploaded: files.length,
+    }));
   },
   workspaceDownload: async (path: string) => {
-    let blob: Blob;
-    if (MOCK) {
-      blob = new Blob([`（demo）${path} 的下载内容示例。`], { type: "text/plain" });
-    } else {
-          const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
-        credentials: "include",
-      });
-      if (!r.ok) throw new Error(`下载失败: ${r.status}`);
-      blob = await r.blob();
-    }
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objUrl;
-    a.download = path.split("/").pop() || "download";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objUrl);
+    const { blob, filename } = await fetchBlob(`/workspace/download?path=${encodeURIComponent(path)}`, () => ({
+      blob: new Blob([`（demo）${path} 的下载内容示例。`], { type: "text/plain" }),
+      filename: path.split("/").pop() || "download",
+    }));
+    triggerBlobDownload(blob, filename || path.split("/").pop() || "download");
   },
 
   // ---- assets ----
@@ -883,6 +944,7 @@ export const api = {
       method: "DELETE",
       body: JSON.stringify({ delete_assets: deleteAssets }),
     }),
+  reattributeCompanies: () => post<{ ok: boolean }>("/companies/reattribute", {}),
 
   // ---- exploration (per task) ----
   frontier: (task?: string) => get<TaskNode[]>(`/exploration/frontier${tq(task)}`).then(arr),
@@ -918,23 +980,11 @@ export const api = {
     } else if (opts.scope === "filtered" && opts.filters) {
       for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
     }
-      const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
-      credentials: "include" ,
-    });
-    if (!r.ok) throw new Error(`export: ${r.status}`);
-    const blob = await r.blob();
-    // 文件名优先取后端 Content-Disposition,取不到则用默认名。
-    const disp = r.headers.get("Content-Disposition") ?? "";
-    const m = disp.match(/filename="?([^"]+)"?/);
-    const filename = m?.[1] ?? `findings-export`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    const { blob, filename } = await fetchBlob(`/exploration/findings/export?${p.toString()}`, () => ({
+      blob: new Blob(["# ARTEX Findings Export (demo)\n"], { type: "text/plain" }),
+      filename: `findings-export.${opts.format === "csv" ? "csv" : opts.format === "json" ? "json" : "txt"}`,
+    }));
+    triggerBlobDownload(blob, filename ?? "findings-export");
   },
   getFinding: (id: string, contextTaskId?: string) =>
     get<Finding>(
@@ -994,21 +1044,14 @@ export const api = {
     side: "request" | "response",
     contextTask?: string,
   ) => {
-      const response = await fetch(
-      `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { credentials: "include" },
+    const { blob, filename } = await fetchBlob(
+      `/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      () => ({
+        blob: new Blob([`（demo）evidence-${bindingId}-${side}`], { type: "application/octet-stream" }),
+        filename: `evidence-${bindingId}-${side}.bin`,
+      }),
     );
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: "下载失败" }));
-      throw new Error(error.error ?? "下载失败");
-    }
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `evidence-${bindingId}-${side}.bin`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    triggerBlobDownload(blob, filename ?? `evidence-${bindingId}-${side}.bin`);
   },
   // 漏洞链路:该漏洞节点回溯到任务初始节点的子图(节点 + 关系)。
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
@@ -1215,6 +1258,16 @@ export const api = {
   trafficRetention: () => get<TrafficRetentionStatus>(`/traffic/retention`),
   trafficRetentionRun: (dryRun = true) =>
     post<TrafficRetentionResult>(`/traffic/retention`, { dry_run: dryRun }),
+  trafficBlobUrl: (hash: string) => `/api/traffic/blob?hash=${encodeURIComponent(hash)}`,
+  downloadTrafficBlob: async (hash: string) => {
+    const { blob, filename } = await fetchBlob(`/traffic/blob?hash=${encodeURIComponent(hash)}`, () => ({
+      blob: new Blob([`（demo）blob sha256:${hash}`], { type: "application/octet-stream" }),
+      filename: `${hash}.bin`,
+    }));
+    triggerBlobDownload(blob, filename ?? `${hash}.bin`);
+  },
+  readTrafficBlobText: (hash: string) =>
+    fetchText(`/traffic/blob?hash=${encodeURIComponent(hash)}`, () => `（demo）blob sha256:${hash}`),
   // 删除后的异步清理队列：流量/LLM/文件在后台分批处理。
   cleanupJobs: (activeOnly = false) =>
     get<{ jobs: CleanupJob[] }>(`/cleanup/jobs${activeOnly ? "?active=1" : ""}`),
@@ -1251,11 +1304,13 @@ export const api = {
   tlsCancelACME: () => post<{ ok: boolean }>(`/tls/acme/cancel`, {}),
   tlsRestart: () => post<{ ok: boolean; restarting: boolean }>(`/tls/restart`, {}),
   downloadTLSCA: async () => {
-      const r = await fetch(`/api/tls/ca.pem`, {
-      credentials: "include",
-    });
-    if (!r.ok) throw new Error(`下载 CA 失败: ${r.status}`);
-    triggerBlobDownload(await r.blob(), "artex-ca.pem");
+    const { blob, filename } = await fetchBlob("/tls/ca.pem", () => ({
+      blob: new Blob(["-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n"], {
+        type: "application/x-pem-file",
+      }),
+      filename: "artex-ca.pem",
+    }));
+    triggerBlobDownload(blob, filename ?? "artex-ca.pem");
   },
   burpSettings: () => get<BurpSettings>("/settings/burp"),
   saveBurpSettings: (patch: {
@@ -1379,6 +1434,8 @@ export const api = {
     }>(`/proxypool/mihomo/start`, payload),
   proxyPoolMihomoStop: () =>
     post<{ ok: boolean; removed: number }>(`/proxypool/mihomo/stop`, {}),
+  proxyPoolMihomoSwitch: (payload: { group?: string; node?: string; target?: string; bad_node?: string }) =>
+    post<MihomoSwitchResponse>(`/proxypool/mihomo/switch`, payload),
   // 节点延迟测速：经 mihomo external-controller 的 /proxies/{name}/delay。
   proxyPoolMihomoDelays: (payload: {
     names?: string[];
@@ -1411,18 +1468,14 @@ export const api = {
   // 诊断包：下载 zip（设置 + 运行指标 + 任务/目标/意图 + 轨迹 + 日志聚合 +
   // 流量/代理/LLM 统计 + 完整性自检）。detail=true 带更大窗口与 worker 轨迹摘要。
   exportDiagnostics: async (opts?: { detail?: boolean }) => {
-    let blob: Blob;
-    if (MOCK) {
-      blob = new Blob(["（demo）诊断包内容"], { type: "application/zip" });
-    } else {
-          const qs = opts?.detail ? "?detail=1" : "";
-      const r = await fetch(`/api/diagnostics/export${qs}`, {
-        credentials: "include",
-      });
-      if (!r.ok) throw new Error(`诊断包导出失败: ${r.status}`);
-      blob = await r.blob();
-    }
-    triggerBlobDownload(blob, `artex-diagnostics-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "")}.zip`);
+    const qs = opts?.detail ? "?detail=1" : "";
+    const { blob, filename } = await fetchBlob(`/diagnostics/export${qs}`, () => ({
+      blob: new Blob(["（demo）诊断包内容"], { type: "application/zip" }),
+    }));
+    triggerBlobDownload(
+      blob,
+      filename ?? `artex-diagnostics-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "")}.zip`,
+    );
   },
   vulnintelStatus: () => get<VulnIntelStatus>(`/vulnintel/status`),
   vulnintelSaveConfig: (payload: VulnIntelConfigPatch) => put<{ ok: boolean }>(`/vulnintel/config`, payload),
@@ -1514,32 +1567,38 @@ export const api = {
     ).then((r) => ({ ...r, deliveries: arr(r.deliveries) }));
   },
   notifyRetryDelivery: (id: number) => post<{ ok: boolean }>(`/notify/deliveries/${id}/retry`),
-  report: async (task?: string) => {
-    if (MOCK) return mockReport(task);
-      const r = await fetch(`/api/report${tq(task)}`, {
-      credentials: "include" ,
-    });
-    if (!r.ok) throw new Error(`report: ${r.status}`);
-    return r.text();
+  report: (task?: string) => fetchText(`/report${tq(task)}`, () => mockReport(task)),
+  // 任务总报告导出（docx / pdf / html）
+  downloadTaskReport: async (task: string, format: ReportExportFormat = "docx") => {
+    const qs = new URLSearchParams();
+    if (task) qs.set("task", task);
+    if (format && format !== "docx") qs.set("format", format);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    const { blob, filename } = await fetchBlob(`/report/export${suffix}`, () => ({
+      blob: new Blob([mockReport(task)], { type: format === "html" ? "text/html" : "application/octet-stream" }),
+      filename: `artex-report-${task || "active"}-${new Date().toISOString().slice(0, 10)}.${format}`,
+    }));
+    triggerBlobDownload(
+      blob,
+      filename ?? `artex-report-${task || "active"}-${new Date().toISOString().slice(0, 10)}.${format}`,
+    );
   },
-  // 任务总报告 Word 导出(浏览器侧触发下载;需带 JWT)
-  downloadTaskDocx: async (task: string) => {
-      const r = await fetch(`/api/report/export${tq(task)}`, {
-      credentials: "include" ,
-    });
-    if (!r.ok) throw new Error(`docx: ${r.status}`);
-    const blob = await r.blob();
-    triggerBlobDownload(blob, `artex-report-${task || "active"}-${new Date().toISOString().slice(0, 10)}.docx`);
+  downloadTaskDocx: (task: string) => api.downloadTaskReport(task, "docx"),
+  // 单漏洞报告导出（docx / pdf / html）
+  downloadFindingReport: async (id: number | string, format: ReportExportFormat = "docx") => {
+    const suffix = format && format !== "docx" ? `?format=${encodeURIComponent(format)}` : "";
+    const { blob, filename } = await fetchBlob(`/findings/${id}/export${suffix}`, () => ({
+      blob: new Blob([`# ARTEX Finding #${id} (${format.toUpperCase()})\n`], {
+        type: format === "html" ? "text/html" : "application/octet-stream",
+      }),
+      filename: `artex-finding-${id}-${new Date().toISOString().slice(0, 10)}.${format}`,
+    }));
+    triggerBlobDownload(
+      blob,
+      filename ?? `artex-finding-${id}-${new Date().toISOString().slice(0, 10)}.${format}`,
+    );
   },
-  // 单漏洞 Word 导出
-  downloadFindingDocx: async (id: number | string) => {
-      const r = await fetch(`/api/findings/${id}/export`, {
-      credentials: "include" ,
-    });
-    if (!r.ok) throw new Error(`docx: ${r.status}`);
-    const blob = await r.blob();
-    triggerBlobDownload(blob, `artex-finding-${id}-${new Date().toISOString().slice(0, 10)}.docx`);
-  },
+  downloadFindingDocx: (id: number | string) => api.downloadFindingReport(id, "docx"),
   chatMentions: (kind: string, query: string, signal?: AbortSignal, cursor = "") =>
     http<{ items: ChatMention[]; next_cursor?: string }>(
       `/chat/mentions?${new URLSearchParams({ kind, q: query, cursor })}`,
@@ -1550,24 +1609,20 @@ export const api = {
   chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
   // 方式1 文件上传:落到会话/任务工作目录 uploads/，返回可供 agent Read 的相对路径。
   chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
-    if (MOCK)
-      return {
+    const fd = new FormData();
+    for (const f of files) fd.append("file", f);
+    return postForm<{ attachments: ChatAttachment[] }>(
+      `/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`,
+      fd,
+      () => ({
         attachments: files.map((f) => ({
           name: f.name,
           path: `uploads/${f.name}`,
           size: f.size,
           abs: `/mock/${f.name}`,
         })),
-      };
-    const fd = new FormData();
-    for (const f of files) fd.append("file", f);
-      const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
-      method: "POST",
-      credentials: "include",
-      body: fd,
-    });
-    if (!r.ok) throw new Error(`上传失败: ${r.status} ${await r.text()}`);
-    return r.json() as Promise<{ attachments: ChatAttachment[] }>;
+      }),
+    );
   },
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
   gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),
@@ -1793,8 +1848,8 @@ export const api = {
   agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),
   getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),
   createAgent: (key: string, name: string, description = "") => post<Agent>("/agents", { key, name, description }),
-  updateAgent: (key: string, name: string, description = "") =>
-    patch<{ ok: boolean }>(`/agents/${key}`, { name, description }),
+  updateAgent: (key: string, name: string, description = "", enabled?: boolean) =>
+    patch<{ ok: boolean }>(`/agents/${key}`, enabled === undefined ? { name, description } : { name, description, enabled }),
   deleteAgent: (key: string) => del<{ deleted: string }>(`/agents/${key}`),
 
   // ---- conversations (chat page) ----
@@ -1946,6 +2001,14 @@ export const api = {
   refreshMcpServer: (id: number) => post<{ tools: MCPTool[] }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
   testMcpServer: (id: number) => post<MCPTestResult>(`/mcp/${id}/test`, {}),
   approveMcpServer: (id: number) => post<{ ok: boolean; quarantined: boolean }>(`/mcp/${id}/approve`, {}),
+  hexstrikeStatus: (opts?: { probe?: boolean; url?: string }) => {
+    const q = new URLSearchParams();
+    if (opts?.probe) q.set("probe", "1");
+    if (opts?.url) q.set("url", opts.url);
+    const qs = q.toString();
+    return get<HexStrikeStatusResponse>(`/hexstrike/status${qs ? `?${qs}` : ""}`);
+  },
+  securityAudit: (limit = 100) => get<SecurityAuditResponse>(`/security/audit?limit=${limit}`),
 
   // ---- 资产同步 (ScopeSentry 数据源) ----
   ssStatus: () =>
@@ -1992,17 +2055,13 @@ export const api = {
   // uploadSkill installs a skill from a .zip (multipart). Surfaces the backend
   // error text (e.g. 已存在 / 缺少 SKILL.md) so the UI can show a precise message.
   uploadSkill: async (file: File, overwrite = false): Promise<{ name: string; files: number }> => {
-    if (MOCK) return { name: file.name.replace(/\.zip$/i, ""), files: 1 };
     const fd = new FormData();
     fd.append("file", file);
-      const r = await fetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
-      method: "POST",
-      body: fd,
-      credentials: "include" ,
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body?.error || `上传失败(${r.status})`);
-    return body;
+    return postForm<{ name: string; files: number }>(
+      `/skills/upload${overwrite ? "?overwrite=true" : ""}`,
+      fd,
+      () => ({ name: file.name.replace(/\.zip$/i, ""), files: 1 }),
+    );
   },
   deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${name}`),
   updateSkillMeta: (
@@ -2081,26 +2140,9 @@ export const api = {
     })),
 
   // ---- intercept tool-config (全局工具拦截范围) ----
-  interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
-    if (MOCK) return { enabled_tools: ["bash"] };
-      const r = await fetch("/api/intercept/tool-config", {
-      credentials: "include" ,
-    });
-    if (!r.ok) throw new Error(await r.text());
-    return r.json();
-  },
-  interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
-    if (MOCK) return;
-      const r = await fetch("/api/intercept/tool-config", {
-      method: "PUT",
-      credentials: "include",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ enabled_tools: enabledTools }),
-    });
-    if (!r.ok) throw new Error(await r.text());
-  },
+  interceptGetToolConfig: () => get<{ enabled_tools: string[] }>("/intercept/tool-config"),
+  interceptSetToolConfig: (enabledTools: string[]) =>
+    put<void>("/intercept/tool-config", { enabled_tools: enabledTools }),
 
   // ---- intercept LLM judge (模型兜底审批,全局配置) ----
   interceptGetJudgeConfig: () => get<JudgeConfig>("/intercept/judge"),

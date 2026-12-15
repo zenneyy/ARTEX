@@ -22,7 +22,7 @@ TAINT_CONFIG = {
             "MEMORY_CORRUPTION": [r"\b(strcpy|strcat|sprintf|vsprintf|memcpy|memmove)\s*\("],
             "ARBITRARY_READ": [r"\b(fopen|open)\s*\("]
         },
-        "sanitizers": [r"\b(snprintf|strncpy|strncat|sanitize|escape|bounds_check|is_safe)\b"]
+        "sanitizers": [r"\b(sanitize|escape|bounds_check|is_safe)\b"]
     },
     "python": {
         "sources": [
@@ -37,7 +37,7 @@ TAINT_CONFIG = {
             "ARBITRARY_READ": [r"\b(open|pathlib\.Path)\s*\("],
             "SSRF_PIVOT": [r"\b(requests\.(get|post|put|delete)|urllib\.request\.urlopen)\s*\("]
         },
-        "sanitizers": [r"\b(shlex\.quote|escape|is_safe|int|float|UUID)\b"]
+        "sanitizers": [r"\b(shlex\.quote|escape|is_safe|UUID)\b"]
     },
     "javascript": {
         "sources": [
@@ -93,6 +93,8 @@ TAINT_CONFIG = {
         "sanitizers": [r"\b(escapeshellarg|escapeshellcmd|intval|htmlspecialchars|basename)\b"]
     }
 }
+TAINT_CONFIG["cpp"] = TAINT_CONFIG["c"]
+TAINT_CONFIG["typescript"] = TAINT_CONFIG["javascript"]
 
 class TaintPath:
     def __init__(self, file_path, source_line, source_text, sink_line, sink_text, sink_class, var_name, sanitized=False):
@@ -146,10 +148,22 @@ def analyze_file(file_path, lang):
             if san_flag and san_depth >= scope_depth:
                 active_taints[tv] = (sline, stext, False, san_depth)
 
+    indent_stack: list[int] = [0]
     for line_idx, line in enumerate(lines, 1):
         stripped = line.strip()
-        if stripped.startswith("//") or stripped.startswith("#"):
+        if not stripped or stripped.startswith("//") or stripped.startswith("#"):
             continue
+        if lang == "python":
+            cur_indent = len(line) - len(line.lstrip(" \t"))
+            while len(indent_stack) > 1 and cur_indent < indent_stack[-1]:
+                indent_stack.pop()
+                level_vars = scope_vars.pop() if len(scope_vars) > 1 else set()
+                scope_depth = max(0, len(indent_stack) - 1)
+                _clear_scope_vars(level_vars)
+            if cur_indent > indent_stack[-1]:
+                indent_stack.append(cur_indent)
+                scope_depth = len(indent_stack) - 1
+                scope_vars.append(set())
         opens = line.count("{")
         closes = line.count("}")
         if opens > closes:

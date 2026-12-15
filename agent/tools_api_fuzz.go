@@ -371,15 +371,18 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 						if reDestructivePath.MatchString(p) {
 							continue
 						}
-						if allowed, _ := t.authorizeWebTarget(ctx, fullURL); !allowed {
+						relSlot, pErr := t.preflightProgramHTTP(ctx, m, fullURL)
+						if pErr != nil {
 							continue
 						}
 						if verifyProxiedTargetIPs(ctx, t.taskID, fullURL) != nil {
+							relSlot()
 							continue
 						}
 						bodyBytes, resolvedCT := serializeAPIFuzzBodyWithSpec(tgt.Body, headerCI(tgt.Headers, "Content-Type"), m, tgt.RawBodyTemplate, tgt.ProtoFields)
 						req, err := http.NewRequestWithContext(ctx, m, fullURL, bytes.NewReader(bodyBytes))
 						if err != nil {
+							relSlot()
 							continue
 						}
 						state := getTaskSessionClientForRun(t.taskID, t.runDir, hDoc.Sessions.Primary, 10*time.Second, proxyURL)
@@ -392,6 +395,7 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 						state.mu.Unlock()
 						cli.Timeout = 10 * time.Second
 						resp, doErr := cli.Do(req)
+						relSlot()
 						if doErr != nil {
 							continue
 						}
@@ -823,14 +827,19 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 							}
 							continue
 						}
-						if allowed, rel, _ := authFn(ctx, anom.Method, anom.URL); !allowed {
+						allowed, rel, _ := authFn(ctx, anom.Method, anom.URL)
+						if !allowed {
+							if rel != nil {
+								rel()
+							}
 							break
-						} else if rel != nil {
-							rel()
 						}
 						bodyBytes, resolvedCT := serializeAPIFuzzBodyWithSpec(anom.RequestBody, headerCI(anom.RequestHeaders, "Content-Type"), anom.Method, anom.RawBodyTemplate, anom.ProtoFields)
 						req, rerr := http.NewRequestWithContext(ctx, anom.Method, anom.URL, bytes.NewReader(bodyBytes))
 						if rerr != nil {
+							if rel != nil {
+								rel()
+							}
 							break
 						}
 						role := anom.SessionRole
@@ -845,6 +854,9 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 							var cerr error
 							cli, cerr = t.buildHTTPClient(nil, false, false, 12*time.Second)
 							if cerr != nil {
+								if rel != nil {
+									rel()
+								}
 								break
 							}
 						} else {
@@ -869,6 +881,9 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 						}
 						t0Replay := time.Now()
 						resp, derr := cli.Do(req)
+						if rel != nil {
+							rel()
+						}
 						if derr != nil {
 							break
 						}
@@ -881,10 +896,34 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 						switch anom.OracleType {
 						case "sqli_5xx_leak":
 							matched = resp.StatusCode >= 500 || reAPI5xxLeak.MatchString(rbStr)
-						case "bola_idor", "bfla_auth_bypass":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && len(strings.TrimSpace(rbStr)) > 2
+						case "bola_idor":
+							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && len(strings.TrimSpace(rbStr)) > 2 && !isSoftRejectAPIBody(rbStr)
+							if matched && len(anom.OwnerMarkers) > 0 {
+								hasLong := false
+								for _, mk := range anom.OwnerMarkers {
+									if len(mk) >= 5 {
+										hasLong = true
+										break
+									}
+								}
+								overlap := false
+								for _, mk := range anom.OwnerMarkers {
+									if hasLong && len(mk) < 5 {
+										continue
+									}
+									if mk != "" && strings.Contains(rbStr, mk) {
+										overlap = true
+										break
+									}
+								}
+								if !overlap {
+									matched = false
+								}
+							}
+						case "bfla_auth_bypass":
+							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && len(strings.TrimSpace(rbStr)) > 2 && !isSoftRejectAPIBody(rbStr)
 						case "mass_assignment":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300
+							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && !isSoftRejectAPIBody(rbStr)
 							if field := strings.TrimPrefix(anom.Evidence, "persisted_"); matched && field != "" && field != anom.Evidence && strings.HasPrefix(strings.TrimSpace(rbStr), "{") {
 								matched = strings.Contains(rbStr, `"`+field+`"`) || resp.StatusCode == anom.Status
 							}
@@ -905,25 +944,32 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 							matched = po != "" && (strings.EqualFold(acao, po) || (acao == "*" && strings.EqualFold(resp.Header.Get("Access-Control-Allow-Credentials"), "true")))
 						case "open_redirect":
 							loc := strings.ToLower(resp.Header.Get("Location"))
-							matched = 300 <= resp.StatusCode && resp.StatusCode < 400 && (strings.Contains(loc, "artex-redirect.invalid") || strings.Contains(loc, "//evil.artex"))
+							ref := strings.ToLower(resp.Header.Get("Refresh"))
+							matched = (300 <= resp.StatusCode && resp.StatusCode < 400 && (strings.Contains(loc, "artex-redirect.invalid") || strings.Contains(loc, "//evil.artex"))) ||
+								(200 <= resp.StatusCode && resp.StatusCode < 400 && (strings.Contains(ref, "artex-redirect.invalid") || strings.Contains(ref, "//evil.artex")))
 						case "ssti_eval":
-							matched = strings.Contains(rbStr, "9801547") || strings.Contains(rbStr, "7777777") || strings.Contains(rbStr, "49")
+							matched = strings.Contains(rbStr, "9801547") || strings.Contains(rbStr, "7777777")
 						case "lfi_traversal", "xxe_disclosure":
 							matched = reAPIFuzzFileLeak.MatchString(rbStr)
 						case "cmdi_output":
 							matched = reAPIFuzzCmdi.MatchString(rbStr)
 						case "xss_reflection":
-							matched = strings.Contains(rbStr, "<artex_xss_canary>")
+							ctLow := strings.ToLower(resp.Header.Get("Content-Type"))
+							htmlish := ctLow == "" || strings.Contains(ctLow, "html") || strings.Contains(ctLow, "svg") || strings.Contains(ctLow, "xhtml")
+							matched = htmlish && strings.Contains(rbStr, "<artex_xss_canary>")
 						case "graphql_exposure_dos":
 							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && (strings.Contains(rbStr, `"__schema"`) || strings.Count(rbStr, `"data"`) >= 3)
 						case "race_idempotency_conflict":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && resp.StatusCode == anom.Status
+							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && resp.StatusCode == anom.Status && !isSoftRejectAPIBody(rbStr)
 						case "graphql_field_suggestion":
 							rbLow := strings.ToLower(rbStr)
 							matched = strings.Contains(rbLow, "did you mean") || strings.Contains(rbLow, "suggestions")
 						case "grpc_reflection_or_unauth":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 &&
-								(strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/grpc") || resp.Header.Get("Grpc-Status") == "0")
+							gs := strings.TrimSpace(resp.Header.Get("Grpc-Status"))
+							ctLow := strings.ToLower(resp.Header.Get("Content-Type"))
+							grpcErr := gs != "" && gs != "0"
+							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && !grpcErr &&
+								(gs == "0" || (strings.Contains(ctLow, "application/grpc") && len(strings.TrimSpace(rbStr)) > 5 && !isSoftRejectAPIBody(rbStr)))
 						case "websocket_cswsh", "ws_cswsh_handshake":
 							matched = resp.StatusCode == http.StatusSwitchingProtocols || (strings.HasPrefix(strings.ToLower(anom.URL), "ws") && resp.StatusCode == anom.Status)
 						case "openapi_excessive_data_exposure":

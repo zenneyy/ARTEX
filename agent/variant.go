@@ -239,19 +239,19 @@ func RecordIssuedValidationMarker(taskID int64, marker string) {
 // cryptographically authenticated via this task's persistent HMAC key OR explicitly registered
 // for this task in issuedMarkers. Reflected target substrings in ToolOutputLedger never validate.
 func ValidateVerifiedMarker(taskID int64, evidence string, ledger *ToolOutputLedger) string {
-	_ = ledger
 	for _, m := range validateMarkerRE.FindAllString(evidence, -1) {
 		if verifyMarkerHMAC(taskID, m) {
-			return m
-		}
-		if taskID <= 0 && verifyMarkerHMAC(0, m) {
 			return m
 		}
 		issuedMarkersMu.RLock()
 		tid, known := issuedMarkers[m]
 		issuedMarkersMu.RUnlock()
-		if known && (tid <= 0 || taskID <= 0 || tid == taskID) {
+		if known && tid == taskID && (taskID > 0 || tid == 0) {
 			return m
+		}
+		// Reflected target substrings in ToolOutputLedger never validate without HMAC or issued registration.
+		if ledger != nil && ledger.ContainsSubstring(m) {
+			continue
 		}
 	}
 	return ""

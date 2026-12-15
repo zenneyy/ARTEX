@@ -11,14 +11,29 @@ import json
 import argparse
 
 CRASH_TYPE_MAP = {
-    "heap-use-after-free": ("MEMORY_CORRUPTION", "Use-After-Free (UAF)"),
-    "heap-buffer-overflow": ("MEMORY_CORRUPTION", "Heap Buffer Overflow"),
-    "stack-buffer-overflow": ("MEMORY_CORRUPTION", "Stack Buffer Overflow"),
-    "global-buffer-overflow": ("MEMORY_CORRUPTION", "Global Buffer Overflow"),
-    "SEGV": ("MEMORY_CORRUPTION", "Segmentation Fault / Null Pointer Dereference"),
-    "double-free": ("MEMORY_CORRUPTION", "Double Free"),
-    "out-of-bounds": ("ARBITRARY_READ", "Out of Bounds Access"),
+    "heap-use-after-free": ("MEMORY_CORRUPTION", "Use-After-Free (UAF)", "CRITICAL"),
+    "heap-buffer-overflow": ("MEMORY_CORRUPTION", "Heap Buffer Overflow", "HIGH"),
+    "stack-buffer-overflow": ("MEMORY_CORRUPTION", "Stack Buffer Overflow", "HIGH"),
+    "global-buffer-overflow": ("MEMORY_CORRUPTION", "Global Buffer Overflow", "HIGH"),
+    "stack-use-after-scope": ("MEMORY_CORRUPTION", "Stack Use-After-Scope", "MEDIUM"),
+    "double-free": ("MEMORY_CORRUPTION", "Double Free", "CRITICAL"),
+    "bad-free": ("MEMORY_CORRUPTION", "Bad / Invalid Free", "HIGH"),
+    "SEGV": ("MEMORY_CORRUPTION", "Segmentation Fault / Null Pointer Dereference", "MEDIUM"),
+    "out-of-bounds": ("ARBITRARY_READ", "Out of Bounds Access", "HIGH"),
+    "null-dereference": ("NULL_POINTER", "Null Pointer Dereference", "LOW"),
 }
+
+
+def normalize_exploitability_tier(raw: str) -> str:
+    """Extract canonical exploitability tier (CRITICAL, EXPLOITABLE, HIGH, MEDIUM, LOW, UNKNOWN)."""
+    up = (raw or "").strip().upper()
+    if not up:
+        return "UNKNOWN"
+    for tier in ("CRITICAL", "EXPLOITABLE", "HIGH", "MEDIUM", "LOW"):
+        if up == tier or up.startswith(tier + " ") or up.startswith(tier + "(") or up.startswith(tier + ":"):
+            return tier
+    return "UNKNOWN"
+
 
 def parse_asan_trace(trace_text):
     info = {
@@ -32,53 +47,86 @@ def parse_asan_trace(trace_text):
         "stack_frames": [],
         "alloc_trace": [],
         "free_trace": [],
-        "exploitability": "UNKNOWN"
+        "exploitability": "UNKNOWN",
+        "exploitability_tier": "UNKNOWN",
     }
 
-    # Match ASan / MSan / TSan / UBSan / Jazzer headers
-    header_match = re.search(r"ERROR:\s*AddressSanitizer:\s*([\w\-]+)(?:\s+on\s+(?:unknown\s+)?address\s+(0x[0-9a-fA-F]+))?", trace_text)
+    # Match ASan / MSan / TSan / UBSan / Jazzer / DEADLYSIGNAL headers
+    header_match = re.search(
+        r"ERROR:\s*AddressSanitizer:\s*(?:attempting\s+)?([\w\-]+)(?:\s+on\s+(?:(?:unknown\s+)?address\s+)?(0x[0-9a-fA-F]+))?",
+        trace_text,
+    )
     msan_match = re.search(r"WARNING:\s*MemorySanitizer:\s*([\w\-]+)", trace_text)
     tsan_match = re.search(r"WARNING:\s*ThreadSanitizer:\s*([\w\- ]+)", trace_text)
     ubsan_match = re.search(r"runtime error:\s*([^\r\n]+)", trace_text)
+    jazzer_match = re.search(r"FuzzerSecurityIssue\w+:\s*([^\r\n]+)", trace_text)
+    segv_match = re.search(r"(?:AddressSanitizer|MemorySanitizer|libFuzzer):\s*(?:DEADLYSIGNAL|deadly signal).*?(SEGV|SIGSEGV|SIGBUS|SIGFPE|SIGABRT)?", trace_text, re.S)
+
     if header_match:
         info["is_asan"] = True
         raw_type = header_match.group(1)
         info["crash_type"] = raw_type
         info["fault_address"] = header_match.group(2) or ""
 
-        # Map to formal PrimitiveClass
-        for k, (p_class, desc) in CRASH_TYPE_MAP.items():
-            if k in raw_type.lower():
+        # Map to formal PrimitiveClass and baseline exploitability tier
+        for k, (p_class, desc, tier) in CRASH_TYPE_MAP.items():
+            if k.lower() in raw_type.lower():
                 info["primitive_class"] = p_class
                 info["description"] = desc
+                info["exploitability"] = f"{tier} ({desc})"
                 break
     elif msan_match:
         info["is_asan"] = True
         info["crash_type"] = "msan-" + msan_match.group(1)
         info["primitive_class"] = "INFO_LEAK"
         info["description"] = "MemorySanitizer: " + msan_match.group(1)
+        info["exploitability"] = "HIGH (Uninitialized Memory Use / Oracle)"
     elif tsan_match:
         info["is_asan"] = True
         info["crash_type"] = tsan_match.group(1).strip()
         info["primitive_class"] = "CONCURRENCY"
         info["description"] = "ThreadSanitizer: " + tsan_match.group(1).strip()
+        info["exploitability"] = "HIGH (Data Race / Concurrency)"
     elif ubsan_match:
         info["is_asan"] = True
         info["crash_type"] = "undefined-behavior"
-        info["primitive_class"] = "MEMORY_CORRUPTION"
+        info["primitive_class"] = "INTEGER_CORRUPTION"
         info["description"] = "UBSan: " + ubsan_match.group(1).strip()
+        info["exploitability"] = "HIGH (Undefined Behavior)"
+    elif jazzer_match:
+        info["is_asan"] = True
+        info["crash_type"] = "jazzer-security-issue"
+        info["primitive_class"] = "CODE_EXECUTION"
+        info["description"] = "Jazzer: " + jazzer_match.group(1).strip()
+        info["exploitability"] = "CRITICAL (JVM Security Sanitizer Hit)"
+    elif segv_match:
+        info["is_asan"] = True
+        info["crash_type"] = (segv_match.group(1) or "SEGV").strip()
+        info["exploitability"] = "MEDIUM (Fatal Signal)"
+
+    is_null_page = False
+    if info["fault_address"]:
+        try:
+            is_null_page = int(info["fault_address"], 16) < 0x1000
+        except ValueError:
+            is_null_page = False
 
     # Match access type: READ of size 8 / WRITE of size 4
     access_match = re.search(r"(READ|WRITE) of size (\d+)", trace_text)
     if access_match:
         info["access_type"] = access_match.group(1)
         info["access_size"] = int(access_match.group(2))
-        if info["access_type"] == "WRITE":
-            info["exploitability"] = "HIGH (Controlled Write)"
+        if is_null_page:
+            info["exploitability"] = "LOW (Null Pointer Dereference / DoS)"
+        elif info["access_type"] == "WRITE":
+            info["exploitability"] = "CRITICAL (Controlled Write)"
         elif info["access_type"] == "READ":
-            info["exploitability"] = "MEDIUM (Information Leak / Memory Read)"
-    elif "SEGV on unknown address 0x000000000000" in trace_text:
+            if normalize_exploitability_tier(info["exploitability"]) != "CRITICAL":
+                info["exploitability"] = "HIGH (Out-of-Bounds Read / Info Leak)"
+    elif is_null_page:
         info["exploitability"] = "LOW (Null Pointer Dereference / DoS)"
+
+    info["exploitability_tier"] = normalize_exploitability_tier(info["exploitability"])
 
     # Extract primary crash stack trace frames: #0 0x... in func file:line
     frames = re.findall(r"#\d+\s+(0x[0-9a-fA-F]+)\s+in\s+([^\n\r]+)", trace_text)

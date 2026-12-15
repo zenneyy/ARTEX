@@ -256,7 +256,7 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 					am, _ := ra.(map[string]any)
 					atype, _ := am["type"].(string)
 					t.persistPrimitive(in.AssetID, Primitive{
-						Class:      ClassAuthBypass,
+						Class:      ClassBusinessLogic,
 						Name:       fmt.Sprintf("Business Logic Invariant Violation: %s", atype),
 						Confidence: "verified",
 						SourceNode: t.ownerNode,
@@ -265,7 +265,7 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 						Context:    am,
 					}, true)
 				}
-				if t.taskID > 0 {
+				if t.taskID > 0 && len(anoms) > 0 {
 					tb := GetTaskBlackboard(t.taskID)
 					host := extractHostFromRawURL(in.URL)
 					tb.RecordAttemptOutcome(AttemptOutcome{
@@ -273,12 +273,10 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 						EndpointPattern: in.URL,
 						ToolName:        "business_invariant_fuzz",
 						Class:           FailNone,
-						Success:         len(anoms) > 0,
+						Success:         true,
 						Technique:       "business_invariant",
 					})
-					if len(anoms) > 0 {
-						tb.RecordBreakthrough(host, "", in.URL, "business_invariant_fuzz", "business_invariant", "", "", "", "", "")
-					}
+					tb.RecordBreakthrough(host, "", in.URL, "business_invariant_fuzz", "business_invariant", "", "", "", "", "")
 				}
 			}
 			return jsonResult(res)
@@ -341,9 +339,11 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 				for _, rf := range fList {
 					fm, _ := rf.(map[string]any)
 					ftype, _ := fm["type"].(string)
-					pClass := ClassInfoLeak
+					pClass := ClassAIInjection
 					if strings.Contains(ftype, "xss") {
 						pClass = ClassXSS
+					} else if strings.Contains(ftype, "vectordb") || strings.Contains(ftype, "rag") {
+						pClass = ClassInfoLeak
 					}
 					t.persistPrimitive(in.AssetID, Primitive{
 						Class:      pClass,
@@ -355,7 +355,7 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 						Context:    fm,
 					}, true)
 				}
-				if t.taskID > 0 {
+				if t.taskID > 0 && len(fList) > 0 {
 					tb := GetTaskBlackboard(t.taskID)
 					host := extractHostFromRawURL(in.URL)
 					tb.RecordAttemptOutcome(AttemptOutcome{
@@ -363,12 +363,10 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 						EndpointPattern: in.URL,
 						ToolName:        "llm_app_audit",
 						Class:           FailNone,
-						Success:         len(fList) > 0,
+						Success:         true,
 						Technique:       "llm_app_boundary",
 					})
-					if len(fList) > 0 {
-						tb.RecordBreakthrough(host, "", in.URL, "llm_app_audit", "llm_app_boundary", "", "", "", "", "")
-					}
+					tb.RecordBreakthrough(host, "", in.URL, "llm_app_audit", "llm_app_boundary", "", "", "", "", "")
 				}
 			}
 			return jsonResult(res)
@@ -443,12 +441,12 @@ func (t *ToolSet) smartContractAudit() actool.CoreTool {
 						Context:    fm,
 					}, true)
 				}
-				if t.taskID > 0 {
+				if t.taskID > 0 && len(fList) > 0 {
 					GetTaskBlackboard(t.taskID).RecordAttemptOutcome(AttemptOutcome{
 						EndpointPattern: proj,
 						ToolName:        "smart_contract_audit",
 						Class:           FailNone,
-						Success:         len(fList) > 0,
+						Success:         true,
 						Technique:       "solidity_defi_audit",
 					})
 				}
@@ -555,8 +553,12 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 				for _, rf := range fList {
 					fm, _ := rf.(map[string]any)
 					ftype, _ := fm["type"].(string)
+					pCls := ClassBusinessLogic
+					if strings.Contains(ftype, "webhook") || strings.Contains(ftype, "idor") {
+						pCls = ClassAuthBypass
+					}
 					t.persistPrimitive(in.AssetID, Primitive{
-						Class:      ClassAuthBypass,
+						Class:      pCls,
 						Name:       fmt.Sprintf("Payment Security Issue: %s", ftype),
 						Confidence: "verified",
 						SourceNode: t.ownerNode,
@@ -565,7 +567,7 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 						Context:    fm,
 					}, true)
 				}
-				if t.taskID > 0 {
+				if t.taskID > 0 && len(fList) > 0 {
 					tb := GetTaskBlackboard(t.taskID)
 					host := extractHostFromRawURL(checkURLs[0])
 					tb.RecordAttemptOutcome(AttemptOutcome{
@@ -573,12 +575,10 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 						EndpointPattern: checkURLs[0],
 						ToolName:        "payment_security_audit",
 						Class:           FailNone,
-						Success:         len(fList) > 0,
+						Success:         true,
 						Technique:       "payment_webhook_idor",
 					})
-					if len(fList) > 0 {
-						tb.RecordBreakthrough(host, "", checkURLs[0], "payment_security_audit", "payment_webhook_idor", "", "", "", "", "")
-					}
+					tb.RecordBreakthrough(host, "", checkURLs[0], "payment_security_audit", "payment_webhook_idor", "", "", "", "", "")
 				}
 			}
 			return jsonResult(res)

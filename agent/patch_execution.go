@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os/exec"
 	"strings"
 	"time"
 
@@ -12,8 +13,69 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/payload"
+	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+func decodeSavedPatchDraft(m map[string]any, baseURL string) (ExploitDraft, bool) {
+	if len(m) == 0 {
+		return ExploitDraft{}, false
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return ExploitDraft{}, false
+	}
+	var d ExploitDraft
+	if json.Unmarshal(raw, &d) != nil || strings.TrimSpace(d.DraftID) == "" {
+		return ExploitDraft{}, false
+	}
+	if strings.TrimSpace(d.TargetRoute) == "" {
+		d.TargetRoute = baseURL
+	}
+	return d, true
+}
+
+func splitQuotedArgs(cmd string) []string {
+	var args []string
+	var cur strings.Builder
+	var quote rune
+	inTok := false
+	escaped := false
+	for _, r := range strings.TrimSpace(cmd) {
+		switch {
+		case escaped:
+			cur.WriteRune(r)
+			escaped = false
+			inTok = true
+		case r == '\\' && quote != '\'':
+			escaped = true
+			inTok = true
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+			inTok = true
+		case r == '\'' || r == '"':
+			quote = r
+			inTok = true
+		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+			if inTok {
+				args = append(args, cur.String())
+				cur.Reset()
+				inTok = false
+			}
+		default:
+			cur.WriteRune(r)
+			inTok = true
+		}
+	}
+	if inTok || cur.Len() > 0 {
+		args = append(args, cur.String())
+	}
+	return args
+}
 
 // patchExecuteLoop performs Stage 3 Closed-Loop Draft A / Draft B execution routed by tri-state version status.
 func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
@@ -56,7 +118,18 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 			if len(drafts) == 0 && in.DiffEventID > 0 && store != nil {
 				if flist, err := store.ListSemanticFindings(ctx, in.DiffEventID); err == nil {
 					for _, f := range flist {
-						drafts = append(drafts, buildDraftsFromFinding(f, tgt)...)
+						loaded := false
+						if da, ok := decodeSavedPatchDraft(f.DraftA, tgt); ok {
+							drafts = append(drafts, da)
+							loaded = true
+						}
+						if dbDraft, ok := decodeSavedPatchDraft(f.DraftB, tgt); ok {
+							drafts = append(drafts, dbDraft)
+							loaded = true
+						}
+						if !loaded {
+							drafts = append(drafts, buildDraftsFromFinding(f, tgt)...)
+						}
 					}
 				}
 			}
@@ -173,6 +246,33 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						return validators.RunSSTI(ctx, client, probeURL, d.Param, tok, spec)
 					case "traversal":
 						return validators.RunTraversal(ctx, client, probeURL, d.Param, tok, spec)
+					case "ssrf":
+						oob, cleanup := t.buildValidatorOOB("pw-ssrf-"+tok, tok, 6)
+						if cleanup != nil {
+							defer cleanup()
+						}
+						oob.Spec = &spec
+						return validators.RunSSRF(ctx, client, probeURL, d.Param, tok, oob)
+					case "deserialization":
+						oob, cleanup := t.buildValidatorOOB("pw-deser-"+tok, tok, 6)
+						if cleanup != nil {
+							defer cleanup()
+						}
+						oob.Spec = &spec
+						return validators.RunDeserialization(ctx, client, probeURL, d.Param, tok, oob, spec)
+					case "xxe":
+						oob, cleanup := t.buildValidatorOOB("pw-xxe-"+tok, tok, 6)
+						if cleanup != nil {
+							defer cleanup()
+						}
+						oob.Spec = &spec
+						return validators.RunXXE(ctx, client, probeURL, d.Param, tok, oob, spec)
+					case "crlf":
+						return validators.RunHTTPDesyncCRLF(ctx, client, probeURL, d.Param, tok, spec)
+					case "open_redirect":
+						return validators.RunOpenRedirect(ctx, client, probeURL, d.Param, tok, spec)
+					case "cors":
+						return validators.RunCORS(ctx, client, probeURL, d.Param, tok, spec)
 					case "prototype_pollution":
 						return validators.RunPrototypePollution(ctx, client, probeURL, d.Param, tok, spec)
 					default:
@@ -206,7 +306,31 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							detailBuf.WriteString(" | " + pr.Detail)
 						}
 					}
-					fc := ClassifyFailureCatchAll(0, nil, detailBuf.String(), res.WAFBlocked || res.RateLimited || detailBuf.Len() > 0)
+					fcStatus := 0
+					var fcHdrs map[string]string
+					if probeURL != "" {
+						probeReq, rErr := http.NewRequestWithContext(ctx, method, probeURL, nil)
+						if rErr == nil {
+							for hk, hv := range spec.Headers {
+								if strings.TrimSpace(hk) != "" {
+									probeReq.Header.Set(hk, hv)
+								}
+							}
+							noRedirCli := *client
+							noRedirCli.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+							if pResp, pDErr := noRedirCli.Do(probeReq); pDErr == nil && pResp != nil {
+								fcStatus = pResp.StatusCode
+								fcHdrs = make(map[string]string, len(pResp.Header))
+								for hk, hvals := range pResp.Header {
+									if len(hvals) > 0 {
+										fcHdrs[hk] = hvals[0]
+									}
+								}
+								_ = pResp.Body.Close()
+							}
+						}
+					}
+					fc := ClassifyFailureCatchAll(fcStatus, fcHdrs, detailBuf.String(), res.WAFBlocked || res.RateLimited || detailBuf.Len() > 0 || fcStatus >= 300)
 					if res.RateLimited {
 						fc.Class = FailRateLimited
 					} else if res.WAFBlocked && fc.Class == FailNone {
@@ -281,14 +405,49 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							})
 							tb.ClearInnerExhaustion(probeHost)
 						}
-						t.persistPrimitive(0, Primitive{
+						var assetIDs []int64
+						var primaryAssetID int64
+						if t.as != nil && strings.TrimSpace(probeURL) != "" {
+							if aid, aerr := t.as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+								URL:    probeURL,
+								TaskID: t.taskID,
+							}); aerr == nil && aid > 0 {
+								primaryAssetID = aid
+								assetIDs = []int64{aid}
+							}
+						}
+						t.persistPrimitive(primaryAssetID, Primitive{
 							Class:      normalizePrimitiveClass(d.VulnClass),
 							Name:       fmt.Sprintf("Patch Execute Verified (%s): %s", d.DraftKind, d.SymbolName),
 							Confidence: "verified",
 							SourceNode: t.ownerNode,
+							AssetID:    primaryAssetID,
 							Yields:     []Capability{{Type: "VALIDATED_VULN", Key: strings.ToUpper(d.VulnClass), Value: marker}},
 							Context:    map[string]any{"draft_id": d.DraftID, "url": probeURL, "marker": marker, "adaptations": adaptedStages},
 						}, true)
+						var findingNodeID int64
+						if t.ts != nil && t.taskID > 0 {
+							sev := "high"
+							if rec, ferr := t.ts.RecordFinding(ctx, db.RecordFindingInput{
+								TaskID:        t.taskID,
+								ExplorationID: t.ts.ID(),
+								IntentID:      t.ownerNode,
+								VulnClass:     d.VulnClass,
+								Name:          fmt.Sprintf("Patch Watch Verified (%s): %s", d.DraftKind, d.SymbolName),
+								Severity:      sev,
+								Summary:       d.Hypothesis,
+								Evidence:      fmt.Sprintf("Verified %s on %s [%s] marker=%s", d.VulnClass, probeURL, d.Param, marker),
+								AssetIDs:      assetIDs,
+								RootCauseKey:  "patch_watch:" + d.DraftID,
+								Endpoint:      probeURL,
+								HTTPMethod:    method,
+								Parameter:     d.Param,
+								Worker:        t.worker,
+							}); ferr == nil && rec != nil {
+								findingNodeID = rec.NodeID
+							}
+						}
+						_, _ = DispatchVariantIntents(t, d.VulnClass, "high", marker, findingNodeID, t.ownerNode, assetIDs)
 					} else if tb != nil && (res.WAFBlocked || res.RateLimited) {
 						cls := FailWAFBlock
 						if res.RateLimited {
@@ -301,13 +460,39 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						})
 					}
 				}
+				standaloneOut := ""
+				if strings.TrimSpace(d.StandaloneCmd) != "" && t.ResolvePostExPosture() != PostExBlockedDryRun {
+					var partsOut []string
+					for _, seg := range strings.Split(d.StandaloneCmd, "&&") {
+						fields := splitQuotedArgs(seg)
+						if len(fields) == 0 {
+							continue
+						}
+						bin := strings.ToLower(fields[0])
+						if bin != "adb" && bin != "kubectl" && bin != "aws" {
+							continue
+						}
+						if binPath, lerr := exec.LookPath(fields[0]); lerr == nil && binPath != "" {
+							if sRes, sErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+								Program:    binPath,
+								Args:       fields[1:],
+								WorkingDir: t.runDir,
+								Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
+							}); sRes != nil && (sErr == nil || sRes.Output != "") {
+								partsOut = append(partsOut, sRes.Output)
+							}
+						}
+					}
+					standaloneOut = strings.Join(partsOut, "\n---\n")
+				}
 				executed = append(executed, map[string]any{
-					"draft_id":     d.DraftID,
-					"draft_kind":   d.DraftKind,
-					"target_url":   probeURL,
-					"vuln_class":   d.VulnClass,
-					"verdict":      verdictStr,
-					"marker":       marker,
+					"draft_id":          d.DraftID,
+					"draft_kind":        d.DraftKind,
+					"target_url":        probeURL,
+					"vuln_class":        d.VulnClass,
+					"verdict":           verdictStr,
+					"marker":            marker,
+					"standalone_output": standaloneOut,
 				})
 			}
 

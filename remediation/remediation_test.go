@@ -3,6 +3,7 @@ package remediation
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -81,11 +82,12 @@ func TestVerifyDualCriteria_Success(t *testing.T) {
 	tmpDir := t.TempDir()
 	srcFile := filepath.Join(tmpDir, "target.c")
 	code := `
-#include <stdio.h>
-int main() {
-    printf("ok\n");
-    return 0;
+#include <string.h>
+void process(const char *src, size_t len) {
+    char buf[64];
+    memcpy(buf, src, len);
 }
+int main() { return 0; }
 `
 	if err := os.WriteFile(srcFile, []byte(code), 0o644); err != nil {
 		t.Fatal(err)
@@ -109,7 +111,7 @@ sys.exit(1)
 		SourceFile:   srcFile,
 		PoVScript:    povFile,
 		VulnClass:    "heap-buffer-overflow",
-		FaultLine:    4,
+		FaultLine:    5,
 		BuildCommand: "echo build_ok",
 		TestCommand:  "echo all_tests_passed",
 		OutDir:       tmpDir,
@@ -120,8 +122,11 @@ sys.exit(1)
 		t.Fatalf("VerifyDualCriteria failed: %v", err)
 	}
 
-	if !receipt.DualVerified {
-		t.Errorf("Expected DualVerified=true, got %+v", receipt)
+	if !receipt.DualVerified || strings.TrimSpace(receipt.PatchDiff) == "" || len(receipt.FilesTouched) == 0 {
+		t.Errorf("Expected DualVerified=true with non-empty diff and FilesTouched, got %+v", receipt)
+	}
+	if receipt.OriginalSourceHash == receipt.PatchedSourceHash {
+		t.Errorf("Expected PatchedSourceHash != OriginalSourceHash on real patch")
 	}
 	if !receipt.PoVNeutralized {
 		t.Error("Expected PoVNeutralized=true")
@@ -132,6 +137,41 @@ sys.exit(1)
 	if receipt.ReceiptID == "" || !strings.HasPrefix(receipt.ReceiptID, "patch_rcpt_") {
 		t.Errorf("Invalid ReceiptID: %s", receipt.ReceiptID)
 	}
+}
+
+func TestVerifyDualCriteria_RejectsNoOpEmptyDiff(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "noop.c")
+	if err := os.WriteFile(srcFile, []byte("int main() { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	povFile := filepath.Join(tmpDir, "pov.py")
+	if err := os.WriteFile(povFile, []byte("import sys\nsys.exit(1)\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mgr := sandbox.NewSandboxManager()
+	engine := NewRemediationEngine(mgr)
+	receipt, err := engine.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:          srcFile,
+		PoVScript:           povFile,
+		VulnClass:           "heap-buffer-overflow",
+		FaultLine:           1,
+		MaxRepairIterations: 1,
+		BuildCommand:        "echo ok",
+		TestCommand:         "echo ok",
+		OutDir:              tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if receipt.DualVerified {
+		t.Fatalf("empty/no-op patch diff must NEVER be marked DualVerified=true")
+	}
+	tx, _ := engine.TxManager().BeginTransaction(tmpDir)
+	if _, serr := engine.TxManager().StageDiff(tx.ID, ""); serr == nil {
+		t.Fatalf("StageDiff(\"\") must reject empty unified diff")
+	}
+	_ = engine.TxManager().RollbackTransaction(tx.ID)
 }
 
 func TestVerifyDualCriteria_IncompletePatchFails(t *testing.T) {
@@ -309,5 +349,127 @@ sys.exit(1 if "SAFE" in data else 0)
 	}
 	if !hookCalled || !receipt.DualVerified || !receipt.PoVNeutralized || receipt.PatchedSourceHash == "" || receipt.PatchedSourceHash == receipt.OriginalSourceHash {
 		t.Fatalf("expected LLM repair fallback to produce updated hash + dual-verified patch, hookCalled=%v receipt=%+v", hookCalled, receipt)
+	}
+}
+
+func TestVerifyDualCriteria_Criterion3BenchmarkGate(t *testing.T) {
+	cc := "gcc"
+	if _, err := exec.LookPath("gcc"); err != nil {
+		cc = "clang"
+		if _, err := exec.LookPath("clang"); err != nil {
+			t.Skip("C compiler unavailable for compiled-binary benchmark test")
+		}
+	}
+
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "work.c")
+	unpatchedSrc := `#include <stdlib.h>
+int main(int argc, char **argv) {
+    int n = argc > 1 ? atoi(argv[1]) : 10;
+    volatile int acc = 0;
+    for (int i = 0; i < 1000; i++) acc += i;
+    if (n < 0) return 42;
+    return 0;
+}
+`
+	if err := os.WriteFile(srcFile, []byte(unpatchedSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unpatchedBin := filepath.Join(tmpDir, "work_bin")
+	if out, err := exec.Command(cc, "-O1", srcFile, "-o", unpatchedBin).CombinedOutput(); err != nil {
+		t.Skipf("compiler failed (%v): %s", err, string(out))
+	}
+
+	// PoV passes when argument -1 triggers return code 42 (unpatched), neutralized when patched returns 1.
+	povFile := filepath.Join(tmpDir, "pov_neg.py")
+	povCode := `import os, subprocess, sys
+target = os.environ.get("ARTEX_VERIFY_TARGET", "")
+if not target:
+    sys.exit(2)
+rc = subprocess.run([target, "-1"]).returncode
+sys.exit(0 if rc == 42 else 1)
+`
+	if err := os.WriteFile(povFile, []byte(povCode), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := sandbox.NewSandboxManager()
+	engine := NewRemediationEngine(mgr)
+
+	// Case 1: Lightweight fix passes Criteria 1, 2, and Criterion 3 Benchmark Gate automatically.
+	engine.SetLLMRepairHook(func(ctx context.Context, req LLMRepairRequest) (string, error) {
+		return `--- a/work.c
++++ b/work.c
+@@ -3,5 +3,5 @@
+     int n = argc > 1 ? atoi(argv[1]) : 10;
+     volatile int acc = 0;
+     for (int i = 0; i < 1000; i++) acc += i;
+-    if (n < 0) return 42;
++    if (n < 0) return 1;
+     return 0;
+ }
+`, nil
+	})
+	receipt, err := engine.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:          srcFile,
+		TargetBinary:        unpatchedBin,
+		PoVScript:           povFile,
+		VulnClass:           "custom-logic-bug",
+		FaultLine:           6,
+		BuildCommand:        cc + " -O1 work.c -o work_bin",
+		TestCommand:         "./work_bin 5",
+		MaxRepairIterations: 2,
+		BenchmarkIterations: 5,
+		OutDir:              tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDualCriteria failed: %v", err)
+	}
+	if !receipt.DualVerified || !receipt.BenchmarkPassed || receipt.Benchmark == nil || !receipt.Benchmark.Passed {
+		t.Fatalf("expected Criterion 3 auto-enabled on ELF executables to pass cleanly, got receipt=%+v bench=%+v", receipt, receipt.Benchmark)
+	}
+
+	// Case 2: Bloated usleep(15000) patch triggers Criterion 3 rejection + rollback when overhead exceeds tight CPU cap.
+	engine.SetLLMRepairHook(func(ctx context.Context, req LLMRepairRequest) (string, error) {
+		return `--- a/work.c
++++ b/work.c
+@@ -1,7 +1,9 @@
+ #include <stdlib.h>
++#include <unistd.h>
+ int main(int argc, char **argv) {
+     int n = argc > 1 ? atoi(argv[1]) : 10;
+     volatile int acc = 0;
+     for (int i = 0; i < 1000; i++) acc += i;
+-    if (n < 0) return 42;
++    usleep(15000);
++    if (n < 0) return 1;
+     return 0;
+ }
+`, nil
+	})
+	bloatedReceipt, err := engine.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:            srcFile,
+		TargetBinary:          unpatchedBin,
+		PoVScript:             povFile,
+		VulnClass:             "custom-logic-bug",
+		FaultLine:             6,
+		BuildCommand:          cc + " -O1 work.c -o work_bin",
+		TestCommand:           "./work_bin 5",
+		MaxRepairIterations:   2,
+		BenchmarkIterations:   3,
+		BenchmarkCPUThreshold: 5.0,
+		BenchmarkRSSThreshold: 50.0,
+		ApplyToDisk:           true,
+		OutDir:                tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("bloated VerifyDualCriteria error: %v", err)
+	}
+	if bloatedReceipt.DualVerified || bloatedReceipt.BenchmarkPassed {
+		t.Fatalf("expected bloated patch to fail Criterion 3 benchmark gate, got receipt=%+v bench=%+v", bloatedReceipt, bloatedReceipt.Benchmark)
+	}
+	diskSrc, _ := os.ReadFile(srcFile)
+	if strings.Contains(string(diskSrc), "usleep") {
+		t.Fatalf("expected failed Criterion 3 transaction to roll back without mutating disk source")
 	}
 }

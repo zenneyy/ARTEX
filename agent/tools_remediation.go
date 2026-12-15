@@ -129,6 +129,18 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 					"type":        "boolean",
 					"description": "Whether to permanently apply the verified patch to host source upon success.",
 				},
+				"enable_benchmark_gate": map[string]any{
+					"type":        "boolean",
+					"description": "Explicitly enforce Criterion 3 micro-benchmark CPU/RSS overhead gate (auto-enabled whenever compiled executables are rebuilt).",
+				},
+				"benchmark_input_file": map[string]any{
+					"type":        "string",
+					"description": "Optional benign workload input file fed on stdin during Criterion 3 benchmark verification.",
+				},
+				"benchmark_args": map[string]any{
+					"type":        "string",
+					"description": "Optional benign CLI arguments passed during Criterion 3 benchmark verification.",
+				},
 				"out_dir": map[string]any{
 					"type":        "string",
 					"description": "Directory to save generated patch receipt and unified diff.",

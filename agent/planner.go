@@ -237,9 +237,9 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "finding":
 			b.WriteString(fmt.Sprintf("\n- 意图 #%d（%s）的 worker 报告了一个 finding：%s", ev.IntentID, intentSummary(ts, ev.IntentID), ev.Detail))
 		case "crs_fuzz_crash":
-			b.WriteString(fmt.Sprintf("\n- 【CRS 实时崩溃告警】FuzzManager 捕获到二进制新崩溃（%s）—— 请立即派发 debugger_triage 意图调用 fuzz_dedup_crashes / fuzz_triage_crash 进行去重归因与可利用性评估。", ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【CRS 实时崩溃告警】FuzzManager 捕获到二进制新崩溃（%s）—— 请立即派发 specialist=\"debugger_triage\" 意图，指示 worker 调用 fuzz_dedup_crashes / fuzz_triage_crash / debugger_triage_binary 进行去重归因与可利用性评估。", ev.Detail))
 		case "crs_fuzz_stagnation":
-			b.WriteString(fmt.Sprintf("\n- 【CRS 模糊测试停滞】FuzzManager 检测到覆盖率长期停滞（%s）—— 请派发 debugger_triage/fuzzer 意图执行：fuzz_get_coverage_bitmap + cpg_extract_semantic_slice -> forge_concolic_solve_path(corpus_dir=..., Driller 自动反转分支) 或 fuzz_generate_grammar_corpus / fuzz_cmp_mutate 注入解锁种子。", ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【CRS 模糊测试停滞】FuzzManager 检测到覆盖率长期停滞（%s）—— 请派发 specialist=\"debugger_triage\" 或 \"fuzzer\" 意图执行：fuzz_get_coverage_bitmap + cpg_extract_semantic_slice -> forge_concolic_solve_path(corpus_dir=..., Driller 自动反转分支) 或 fuzz_generate_grammar_corpus / fuzz_cmp_mutate 注入解锁种子。", ev.Detail))
 		case "crs_api_anomaly":
 			b.WriteString(fmt.Sprintf("\n- 【CRS API 异常告警】API FuzzBrain 发现高价值 API 异常（%s）—— 请立即派发 fuzzer/exploit_architect 意图调用 api_fuzz_triage_anomaly 执行 2/2 清洁重放确证与 Primitive 晋升。", ev.Detail))
 		case "crs_api_stagnation":
@@ -251,7 +251,7 @@ func renderTriggers(ts *db.ExplorationStore, evs []TriggerEvent) string {
 		case "crs_breakthrough":
 			b.WriteString(fmt.Sprintf("\n- 【闭环突破广播】已有工具/worker 成功突破目标屏障（%s）—— 请在后续探索和验证意图中优先沿用该已证实有效的绕过策略/请求头/编码/通道，勿再重复失效打法。", ev.Detail))
 		case "patch_diff":
-			b.WriteString(fmt.Sprintf("\n- 【Stage 1 补丁变更告警】检测到新补丁/版本发布语义差异（%s）—— 请优先派发 target_version_recon 判定目标是否 unpatched/patched，并执行 patch_execute_loop 验证 Draft A（历史 N-day）与 Draft B（新补丁回归）。", ev.Detail))
+			b.WriteString(fmt.Sprintf("\n- 【Stage 1 补丁变更告警】检测到新补丁/版本发布语义差异（%s）—— 请优先派发 worker 意图（specialist=\"exploit_architect\" 或 \"recon\"）运行 target_version_recon 判定目标是否 unpatched/patched，并执行 patch_execute_loop 验证 Draft A（历史 N-day）与 Draft B（新补丁回归）。", ev.Detail))
 		case "autopilot_stall":
 			b.WriteString(fmt.Sprintf("\n- 【Autopilot 探索停滞唤醒】%s —— 请排查当前收敛瓶颈，借助 blackboard_break_plateau / 多维攻击链或新侦察视角打开突破口。", ev.Detail))
 		case "coverage_gap":
@@ -559,7 +559,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 					if brRes, berr := TriggerTaskBreakthrough(ctx, ts, as, taskID, originID, strat, "ooda_auto_plateau_break", nil); berr == nil && brRes != nil {
 						if iid, _ := brRes["dispatched_intent_id"].(int64); iid > 0 {
 							autoStr = fmt.Sprintf("\n\n【OODA 自动破局已入列】已自动切换策略 `%s` 并派发突破意图 #%d。", strat, iid)
+						} else {
+							GetTaskBlackboard(taskID).RollbackAutoBreakthrough(strat)
 						}
+					} else {
+						GetTaskBlackboard(taskID).RollbackAutoBreakthrough(strat)
 					}
 				}
 			}

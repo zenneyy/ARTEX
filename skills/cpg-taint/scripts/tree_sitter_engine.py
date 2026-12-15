@@ -716,8 +716,9 @@ class SemanticASTParser:
                     continue
                 args_str = c_match.group('args').strip()
                 args = [a.strip() for a in args_str.split(',') if a.strip()]
-                is_sink = callee in CRITICAL_SINKS
-                sink_class = CRITICAL_SINKS.get(callee, "")
+                short_callee = callee.split(".")[-1].split("::")[-1]
+                is_sink = callee in CRITICAL_SINKS or short_callee in CRITICAL_SINKS
+                sink_class = CRITICAL_SINKS.get(callee) or CRITICAL_SINKS.get(short_callee, "")
 
                 calls.append({
                     "callee": callee,

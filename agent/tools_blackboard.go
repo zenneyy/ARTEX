@@ -194,7 +194,7 @@ func classifyStaticSink(raw string) (plane string, sinkClass string, httpTemplat
 		return "http", "XSS", "<svg/onload=alert(1)>"
 	case strings.Contains(low, "__proto__") || strings.Contains(low, "prototype") || strings.Contains(low, "deepmerge") || strings.Contains(low, "lodash.merge"):
 		return "http", "PROTOTYPE_POLLUTION", `{"__proto__":{"polluted":"artex"}}`
-	case strings.Contains(low, "open(") || strings.Contains(low, "readfile") || strings.Contains(low, "filepath") || strings.Contains(low, "sendfile") || strings.Contains(low, "file_get_contents"):
+	case strings.Contains(low, "send_file") || strings.Contains(low, "sendfile") || strings.Contains(low, "fs.readfile") || strings.Contains(low, "os.readfile") || strings.Contains(low, "os.open") || strings.Contains(low, "filepath") || strings.Contains(low, "file_get_contents"):
 		return "http", "TRAVERSAL", "../../../../../../etc/passwd"
 	case strings.Contains(low, "xml") || strings.Contains(low, "unmarshal") || strings.Contains(low, "pickle") || strings.Contains(low, "yaml") || strings.Contains(low, "objectinputstream") || strings.Contains(low, "unserialize") || strings.Contains(low, "readobject"):
 		return "http", "DESER_XXE", "<!DOCTYPE x [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><x>&xxe;</x>"
@@ -465,7 +465,7 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 
 	if ts != nil {
 		// Prevent infinite chain re-dispatch while allowing transient blocked/exhausted retries up to ChainBridgeAttempts.
-		if nodes, nerr := ts.ListByKind(db.KindIntent, 200); nerr == nil {
+		if nodes, nerr := ts.ListByKind(db.KindIntent, 2000); nerr == nil {
 			marker := "primitive " + matchedChain.GoalPrimitive.ID
 			finishedAttempts := 0
 			var lastFinished *db.Node
@@ -650,7 +650,7 @@ func selectChainBridgePlan(inc IncompleteExploitChain) (SpecialistRole, string, 
 		case strings.Contains(k, "MOBILE_JNI") || strings.Contains(k, "NATIVE_SO"):
 			role = RoleDebuggerTriage
 			dim = dimMemory
-			actions = append(actions, fmt.Sprintf("%s (extract JNI exports & fuzz native .so binary via mobile_apk_audit / fuzz_start_daemon / forge_concolic_solve_path)", k))
+			actions = append(actions, fmt.Sprintf("%s (dissect native .so binary via forge_dissect_binary_crash / fuzz_inject_seed / fuzz_triage_crash / forge_concolic_solve_path, or pair with mobile_apk_audit)", k))
 		case strings.Contains(k, "HTTP_ENDPOINT"):
 			role = RoleRecon
 			dim = dimRecon
@@ -721,7 +721,7 @@ func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.Expl
 	}
 	var existing []*db.Node
 	if ts != nil {
-		existing, _ = ts.ListByKind(db.KindIntent, 300)
+		existing, _ = ts.ListByKind(db.KindIntent, 2000)
 	}
 
 	results := make([]map[string]any, 0)

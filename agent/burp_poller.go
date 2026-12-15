@@ -320,6 +320,7 @@ func pushLiveAuthToBurp(taskID int64, hdrs map[string]string, cookies []*http.Co
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		ts := &ToolSet{taskID: taskID}
+		hydrateQuickBurpToolSet(ctx, ts)
 		_, _ = ts.callBurpMCPWithCircuit(ctx, "burp_project_options", map[string]any{
 			"action":  "push_session_auth",
 			"headers": hdrs,

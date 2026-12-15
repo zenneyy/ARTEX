@@ -286,16 +286,16 @@ class StateGraphCrawler:
         with sync_playwright() as pw:
             browser = launch_browser(pw, headless=self.headless, proxy=self.proxy)
             context = browser.new_context(
-                ignore_https_errors=(os.environ.get("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1"),
+                ignore_https_errors=(bool(self.proxy) or os.environ.get("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1"),
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 ARTEX-Hunter/2.0"
             )
-            _enforce_program_profile(self.start_url, method="GET")
+            _enforce_program_profile(self.start_url, method="GET", allow_internal=_guard_allow_internal(), skip_dns=bool(self.proxy))
 
             def _ssrf_route_guard(route, request):
                 try:
                     u_req = request.url or ""
                     if u_req.startswith(("http://", "https://", "ws://", "wss://")):
-                        _enforce_program_profile(u_req, method=request.method, allowed_schemes={"http", "https", "ws", "wss"}, allow_internal=_guard_allow_internal())
+                        _enforce_program_profile(u_req, method=request.method, allowed_schemes={"http", "https", "ws", "wss"}, allow_internal=_guard_allow_internal(), skip_dns=bool(self.proxy))
                 except Exception:
                     route.abort()
                     return
@@ -333,7 +333,7 @@ class StateGraphCrawler:
 
             if self.login_url and self.username:
                 try:
-                    _enforce_program_profile(self.login_url, method="GET")
+                    _enforce_program_profile(self.login_url, method="GET", allow_internal=_guard_allow_internal(), skip_dns=bool(self.proxy))
                     page.goto(self.login_url, wait_until="domcontentloaded", timeout=15000)
                     u_sel = page.locator("input[type='email'], input[name*='user' i], input[name*='login' i], input[type='text']").first
                     p_sel = page.locator("input[type='password']").first

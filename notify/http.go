@@ -149,6 +149,12 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 		req.Header.Set("Content-Type", "application/json; charset=utf-8")
 	}
 	for k, v := range headers {
+		if strings.ContainsAny(k, "\r\n\x00") || strings.ContainsAny(v, "\r\n\x00") {
+			return nil, Permanent(errors.New("自定义请求头包含非法控制字符"))
+		}
+		if strings.EqualFold(strings.TrimSpace(k), "Host") || strings.EqualFold(strings.TrimSpace(k), "Content-Length") {
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	resp, err := httpClient.Do(req)

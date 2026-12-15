@@ -324,24 +324,25 @@ func ParseTarget(raw string) (TargetDestination, error) {
 	// Check for URL scheme
 	if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
-		if err == nil && u.Host != "" {
-			host = u.Hostname()
-			pStr := u.Port()
-			if pStr != "" {
-				if p, err := strconv.Atoi(pStr); err == nil {
-					port = p
-				}
-			} else {
-				switch u.Scheme {
-				case "http":
-					port = 80
-				case "https":
-					port = 443
-				case "ssh":
-					port = 22
-				case "ftp":
-					port = 21
-				}
+		if err != nil || u.Host == "" {
+			return TargetDestination{}, fmt.Errorf("%w: %s", ErrInvalidTarget, original)
+		}
+		host = u.Hostname()
+		pStr := u.Port()
+		if pStr != "" {
+			if p, err := strconv.Atoi(pStr); err == nil {
+				port = p
+			}
+		} else {
+			switch strings.ToLower(u.Scheme) {
+			case "http":
+				port = 80
+			case "https":
+				port = 443
+			case "ssh":
+				port = 22
+			case "ftp":
+				port = 21
 			}
 		}
 	}
@@ -363,9 +364,10 @@ func ParseTarget(raw string) (TargetDestination, error) {
 		}
 	}
 
-	// Normalize host (remove brackets and IPv6 zone IDs)
+	// Normalize host (remove brackets, trailing FQDN dot, and IPv6 zone IDs)
 	host = strings.TrimPrefix(host, "[")
 	host = strings.TrimSuffix(host, "]")
+	host = strings.TrimSuffix(host, ".")
 	if zIdx := strings.Index(host, "%"); zIdx > 0 && strings.Contains(host, ":") {
 		host = host[:zIdx]
 	}
@@ -395,17 +397,30 @@ func NormalizeIP(raw string) net.IP {
 	raw = strings.TrimSpace(raw)
 	raw = strings.TrimPrefix(raw, "[")
 	raw = strings.TrimSuffix(raw, "]")
-	if raw == "" {
-		return nil
-	}
 	if zIdx := strings.Index(raw, "%"); zIdx > 0 && strings.Contains(raw, ":") {
 		raw = raw[:zIdx]
 	}
+	raw = strings.TrimSuffix(raw, ".")
+	if raw == "" {
+		return nil
+	}
 
-	// Standard parse
+	// Standard parse + IPv4-in-IPv6 unwrapping (mapped ::ffff:, NAT64 64:ff9b::/96, 6to4 2002::/16)
 	if ip := net.ParseIP(raw); ip != nil {
 		if v4 := ip.To4(); v4 != nil {
 			return v4
+		}
+		if ip16 := ip.To16(); ip16 != nil {
+			// NAT64 well-known prefix 64:ff9b::/96 -> last 4 bytes hold embedded IPv4.
+			if ip16[0] == 0x00 && ip16[1] == 0x64 && ip16[2] == 0xff && ip16[3] == 0x9b &&
+				ip16[4] == 0 && ip16[5] == 0 && ip16[6] == 0 && ip16[7] == 0 &&
+				ip16[8] == 0 && ip16[9] == 0 && ip16[10] == 0 && ip16[11] == 0 {
+				return net.IPv4(ip16[12], ip16[13], ip16[14], ip16[15])
+			}
+			// 6to4 prefix 2002::/16 -> bytes [2:6] hold embedded IPv4.
+			if ip16[0] == 0x20 && ip16[1] == 0x02 {
+				return net.IPv4(ip16[2], ip16[3], ip16[4], ip16[5])
+			}
 		}
 		return ip
 	}

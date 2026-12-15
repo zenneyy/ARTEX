@@ -38,19 +38,37 @@ func (emailChannel) SecretKeys() []string { return []string{"password"} }
 // 要求重新表态密码——顺带让「关掉 TLS」这一步必须显式带上凭据，而不是顺手一改。
 func (emailChannel) DestinationKeys() []string { return []string{"host", "port", "tls"} }
 
+func hasSMTPControlChars(s string) bool {
+	return strings.ContainsAny(s, "\r\n\x00")
+}
+
 func (emailChannel) Validate(cfg map[string]any) error {
-	if cfgString(cfg, "host") == "" {
+	host := cfgString(cfg, "host")
+	if host == "" {
 		return errors.New("缺少 SMTP 服务器地址")
+	}
+	if hasSMTPControlChars(host) {
+		return errors.New("SMTP 服务器地址包含非法控制字符")
 	}
 	port := cfgInt(cfg, "port")
 	if port <= 0 || port > 65535 {
 		return errors.New("SMTP 端口无效（应为 1-65535）")
 	}
-	if cfgString(cfg, "from") == "" {
+	from := cfgString(cfg, "from")
+	if from == "" {
 		return errors.New("缺少发件人地址")
 	}
-	if len(cfgStrings(cfg, "to")) == 0 {
+	if hasSMTPControlChars(from) {
+		return errors.New("发件人地址包含非法控制字符")
+	}
+	to := cfgStrings(cfg, "to")
+	if len(to) == 0 {
 		return errors.New("至少需要一个收件人地址")
+	}
+	for _, rcpt := range to {
+		if hasSMTPControlChars(rcpt) {
+			return errors.New("收件人地址包含非法控制字符")
+		}
 	}
 	return nil
 }

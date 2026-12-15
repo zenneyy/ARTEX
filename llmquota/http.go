@@ -9,7 +9,10 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 const (
@@ -29,7 +32,16 @@ func errOf(kind, msg string) error { return &Error{Kind: kind, Message: msg} }
 
 // testEndpointOverride 只给单元测试用：把任意模板的请求指向本地 httptest。
 // 生产路径永远走各适配器里的真实端点常量。
-var testEndpointOverride string
+var (
+	testEndpointOverride string
+	allowPrivateForTest  atomic.Bool
+)
+
+// SetAllowPrivateForTest permits dialing loopback/private httptest targets in cross-package tests
+// and returns the previous setting for t.Cleanup restoration.
+func SetAllowPrivateForTest(allow bool) bool {
+	return allowPrivateForTest.Swap(allow)
+}
 
 // getJSON 发一次 GET 并解析 JSON 对象。2xx 之外的响应不回传 body，
 // 只把状态码留给调用方分类（body 可能含账号/密钥片段）。
@@ -91,11 +103,18 @@ func buildClient(proxy string) (*http.Client, error) {
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr = base.Clone()
 	}
+	blockPrivate := strings.TrimSpace(testEndpointOverride) == "" && !allowPrivateForTest.Load()
+	tr.DialContext = sandbox.SSRFProtectedDialContext(blockPrivate)
 	tr.Proxy = nil
-	if strings.TrimSpace(proxy) != "" {
-		u, err := url.Parse(strings.TrimSpace(proxy))
+	if p := strings.TrimSpace(proxy); p != "" {
+		u, err := url.Parse(p)
 		if err != nil || u.Host == "" {
 			return nil, errors.New("额度查询代理地址无效")
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5":
+		default:
+			return nil, errors.New("额度查询代理协议无效（仅支持 http/https/socks5）")
 		}
 		tr.Proxy = http.ProxyURL(u)
 	}

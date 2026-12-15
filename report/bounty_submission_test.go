@@ -15,13 +15,13 @@ func TestGenerateBountySubmission(t *testing.T) {
 	defer os.RemoveAll(tempDir)
 
 	req := BountySubmissionRequest{
-		Title:          "AWS IMDSv1 Credential Exfiltration via PDF Export SSRF",
-		VulnClass:      "Server-Side Request Forgery (SSRF)",
-		TargetEndpoint: "https://api.target.com/v1/export/pdf?template_url=",
-		CWEID:          "CWE-918",
-		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:N/A:N",
-		CVSSScore:      8.6,
-		Severity:       "HIGH",
+		Title:            "AWS IMDSv1 Credential Exfiltration via PDF Export SSRF",
+		VulnClass:        "Server-Side Request Forgery (SSRF)",
+		TargetEndpoint:   "https://api.target.com/v1/export/pdf?template_url=",
+		CWEID:            "CWE-918",
+		CVSSVector:       "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:N/A:N",
+		CVSSScore:        8.6,
+		Severity:         "HIGH",
 		TechnicalSummary: "The PDF export service fetches arbitrary external URLs without validating destination addresses. By supplying an encoded representation of the AWS metadata endpoint (http://2852039166/), the attacker can query the metadata service and harvest EC2 IAM role credentials.",
 		ReproductionSteps: []string{
 			"Send HTTP POST to /v1/export/pdf with template_url=http://2852039166/latest/meta-data/iam/security-credentials/",

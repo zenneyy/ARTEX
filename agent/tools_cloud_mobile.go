@@ -170,6 +170,26 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 						}
 					}
 				}
+				if hopCreds, ok := sigAudit["assumed_hop_creds"].([]any); ok {
+					redactedHops := make([]map[string]any, 0, len(hopCreds))
+					for _, hc := range hopCreds {
+						hm, _ := hc.(map[string]any)
+						roleARN, _ := hm["role_arn"].(string)
+						ak, _ := hm["access_key_id"].(string)
+						akPref := ak
+						if len(akPref) > 4 {
+							akPref = akPref[:4] + "***"
+						} else if akPref != "" {
+							akPref = "***"
+						}
+						redactedHops = append(redactedHops, map[string]any{
+							"role_arn":          roleARN,
+							"access_key_prefix": akPref,
+							"secret_redacted":   true,
+						})
+					}
+					sigAudit["assumed_hop_creds"] = redactedHops
+				}
 			}
 			if gaDoc, ok := res["gcp_azure_audit"].(map[string]any); ok {
 				for _, prov := range []string{"gcp", "azure"} {
@@ -442,7 +462,7 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 			}
 			if jf, ok := res["jadx_findings"].([]any); ok && len(jf) > 0 {
 				for idx, rj := range jf {
-					if idx >= 12 {
+					if idx >= 50 {
 						break
 					}
 					jm, _ := rj.(map[string]any)
@@ -468,6 +488,38 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 						Context:    jm,
 					}, true)
 				}
+			}
+			if cpgPaths, ok := res["jadx_cpg_paths"].([]any); ok && len(cpgPaths) > 0 {
+				ingestedCPG := 0
+				for idx, rp := range cpgPaths {
+					if idx >= 25 {
+						break
+					}
+					pm, _ := rp.(map[string]any)
+					if pm == nil {
+						continue
+					}
+					sink, _ := pm["sink"].(string)
+					src, _ := pm["source"].(string)
+					pClass := ClassInfoLeak
+					lowSink := strings.ToLower(sink)
+					if strings.Contains(lowSink, "exec") || strings.Contains(lowSink, "webview") || strings.Contains(lowSink, "loadurl") || strings.Contains(lowSink, "dex") {
+						pClass = ClassCodeExecution
+					} else if strings.Contains(lowSink, "sql") || strings.Contains(lowSink, "query") || strings.Contains(lowSink, "open") {
+						pClass = ClassArbitraryRead
+					}
+					t.persistPrimitive(in.AssetID, Primitive{
+						Class:      pClass,
+						Name:       fmt.Sprintf("APK JADX CPG Taint Flow: %s -> %s", src, sink),
+						Confidence: "observed",
+						SourceNode: t.ownerNode,
+						AssetID:    in.AssetID,
+						Yields:     []Capability{{Type: "MOBILE_CPG_FLOW", Key: strings.ToUpper(sink), Value: src}},
+						Context:    pm,
+					}, true)
+					ingestedCPG++
+				}
+				res["jadx_cpg_ingested"] = ingestedCPG
 			}
 			// Persist APK app asset + version metadata & embedded SDK versions into AssetStore & SBOM.
 			pkgName, _ := res["package_name"].(string)
@@ -625,21 +677,42 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 					}
 				}
 			}
-			// Frida -> Web/API Feedback Loop: sync any intercepted tokens/headers into CRSRuntime + session jars.
+			// Frida -> Web/API Feedback Loop: sync only auth/session/token headers (filter transport noise & CRLF)
+			// into CRSRuntime + session jars.
 			if hdrsRaw, ok := res["captured_headers"].(map[string]any); ok && len(hdrsRaw) > 0 {
 				hdrMap := make(map[string]string)
 				rt := t.CRSRuntime()
 				for hk, hv := range hdrsRaw {
-					if hs, ok := hv.(string); ok && strings.TrimSpace(hs) != "" {
-						hdrMap[hk] = hs
-						if rt != nil {
-							rt.RecordAuthArtifact(CRSAuthArtifact{
-								Kind:          "mobile_frida_token",
-								PrincipalTier: "mobile_user",
-								Header:        hk,
-								Value:         hs,
-							})
-						}
+					hkTrim := strings.TrimSpace(hk)
+					hs, ok := hv.(string)
+					hsTrim := strings.TrimSpace(hs)
+					if !ok || hkTrim == "" || hsTrim == "" || strings.ContainsAny(hkTrim+hsTrim, "\r\n\x00") {
+						continue
+					}
+					hkl := strings.ToLower(hkTrim)
+					switch hkl {
+					case "host", "content-length", "connection", "accept", "accept-encoding",
+						"accept-language", "user-agent", "transfer-encoding", "content-type",
+						"cache-control", "pragma", "origin", "referer":
+						continue
+					}
+					if strings.HasPrefix(hkl, "sec-") || strings.HasPrefix(hkl, ":") {
+						continue
+					}
+					isAuthLike := strings.Contains(hkl, "auth") || strings.Contains(hkl, "cookie") ||
+						strings.Contains(hkl, "token") || strings.Contains(hkl, "session") ||
+						strings.Contains(hkl, "key") || strings.Contains(hkl, "jwt") || strings.Contains(hkl, "bearer")
+					if !isAuthLike {
+						continue
+					}
+					hdrMap[hkTrim] = hsTrim
+					if rt != nil {
+						rt.RecordAuthArtifact(CRSAuthArtifact{
+							Kind:          "mobile_frida_token",
+							PrincipalTier: "mobile_user",
+							Header:        hkTrim,
+							Value:         hsTrim,
+						})
 					}
 				}
 				if len(hdrMap) > 0 {

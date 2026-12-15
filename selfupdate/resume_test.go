@@ -367,3 +367,65 @@ func TestFetchReleaseRetriesOn5xx(t *testing.T) {
 		t.Fatalf("tag=%s calls=%d", rel.TagName, calls.Load())
 	}
 }
+
+// TestDownloadMirrorCheckerWithoutTestBypass verifies real mirrorChecker enforcement
+// inside downloadResilient/downloadOnce without using the permissive testCtx() stub.
+func TestDownloadMirrorCheckerWithoutTestBypass(t *testing.T) {
+	noopProg := func(Phase, int, string) {}
+	payload := bytes.Repeat([]byte("mirror-allowlist-payload-"), 128)
+	wantSum := shaHex(payload)
+	const officialGitHubAsset = "https://github.com/Autumn-27/artex/releases/download/v1.0.0/artex.zip"
+
+	evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("EVIL"))
+	}))
+	t.Cleanup(evilSrv.Close)
+
+	mirrorSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/redirect-evil") {
+			http.Redirect(w, r, evilSrv.URL+"/payload.zip", http.StatusFound)
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(mirrorSrv.Close)
+
+	client := mirrorSrv.Client()
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return checkURLCtx(req.Context(), req.URL)
+	}
+
+	// 1. Valid HTTPS mirror wrapping allowlisted GitHub URL succeeds with empty context.Background().
+	validURL, err := mirrorWrap(mirrorSrv.URL, officialGitHubAsset)
+	if err != nil {
+		t.Fatalf("mirrorWrap valid failed: %v", err)
+	}
+	dst1 := filepath.Join(t.TempDir(), "valid.zip.part")
+	gotSum, err := downloadResilient(context.Background(), client, []string{validURL}, dst1, int64(len(payload)), noopProg, "valid.zip")
+	if err != nil {
+		t.Fatalf("valid mirror download failed without testCtx bypass: %v", err)
+	}
+	if gotSum != wantSum {
+		t.Fatalf("checksum mismatch: got %s want %s", gotSum, wantSum)
+	}
+
+	// 2. Unallowlisted host without GitHub embed is rejected immediately.
+	dst2 := filepath.Join(t.TempDir(), "raw_unallowlisted.zip.part")
+	if _, err := downloadResilient(context.Background(), client, []string{mirrorSrv.URL + "/releases/artex.zip"}, dst2, int64(len(payload)), noopProg, "bad1.zip"); err == nil {
+		t.Fatal("expected unallowlisted mirror URL without GitHub wrap to fail checkURL")
+	}
+
+	// 3. Wrapped non-GitHub URL is rejected immediately.
+	dst3 := filepath.Join(t.TempDir(), "wrapped_non_github.zip.part")
+	wrappedEvil := mirrorSrv.URL + "/https://evil.example.com/Autumn-27/artex/releases/download/v1.0.0/artex.zip"
+	if _, err := downloadResilient(context.Background(), client, []string{wrappedEvil}, dst3, int64(len(payload)), noopProg, "bad2.zip"); err == nil {
+		t.Fatal("expected wrapped non-GitHub URL to fail checkURLCtx")
+	}
+
+	// 4. Mirror redirect to unallowlisted third-party host is rejected by CheckRedirect + checkURLCtx.
+	dst4 := filepath.Join(t.TempDir(), "redirect_evil.zip.part")
+	redirectURL := mirrorSrv.URL + "/redirect-evil/" + officialGitHubAsset
+	if _, err := downloadResilient(context.Background(), client, []string{redirectURL}, dst4, int64(len(payload)), noopProg, "bad3.zip"); err == nil {
+		t.Fatal("expected mirror redirect to unallowlisted host to fail")
+	}
+}

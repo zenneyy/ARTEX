@@ -114,8 +114,8 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
             res = st.get("Resource") or "*"
             cond = st.get("Condition") if isinstance(st.get("Condition"), dict) else {}
             matched = [a for a in acts if a in PRIVESC_ACTIONS or a in ("*", "iam:*")]
-            if matched and (res == "*" or (isinstance(res, list) and "*") or "role" in str(res).lower()):
-                has_restrictive_cond = bool(cond) and (res != "*" and not (isinstance(res, list) and "*"))
+            if matched and (res == "*" or (isinstance(res, list) and "*" in res) or "role" in str(res).lower()):
+                has_restrictive_cond = bool(cond) and (res != "*" and not (isinstance(res, list) and "*" in res))
                 findings.append({
                     "severity": "MEDIUM" if has_restrictive_cond else "HIGH",
                     "type": "iam_privesc_permission_constrained" if has_restrictive_cond else "iam_privesc_permission_wildcard",

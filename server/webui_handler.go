@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io/fs"
@@ -65,9 +66,10 @@ func classifyWebuiPath(p string) webuiClass {
 // The SPA shell is served only for documents that were actually exported, so
 // unknown deep links no longer turn into a 200 homepage.
 type webuiHandler struct {
-	root  fs.FS
-	build string
-	docs  map[string][]byte // "index.html" / "login/index.html" -> injected bytes
+	root    fs.FS
+	build   string
+	docs    map[string][]byte // "index.html" / "login/index.html" -> injected bytes
+	docCSPs map[string]string // per-doc CSP with exact inline <script> sha256 hashes
 	// shellFallback restores the old "unknown document → app shell" behaviour for
 	// the document namespace only (ARTEX_WEBUI_SHELL_FALLBACK=1). Set once, at
 	// construction: one process must not serve two different 404 contracts.
@@ -75,14 +77,14 @@ type webuiHandler struct {
 }
 
 func newWebuiHandler(root fs.FS) *webuiHandler {
-	build, docs := buildWebuiIndex(root)
+	build, docs, docCSPs := buildWebuiIndex(root)
 	BuildWeb = build
-	return &webuiHandler{root: root, build: build, docs: docs, shellFallback: shellFallbackRequested()}
+	return &webuiHandler{root: root, build: build, docs: docs, docCSPs: docCSPs, shellFallback: shellFallbackRequested()}
 }
 
 func shellFallbackRequested() bool { return os.Getenv("ARTEX_WEBUI_SHELL_FALLBACK") == "1" }
 
-func buildWebuiIndex(root fs.FS) (string, map[string][]byte) {
+func buildWebuiIndex(root fs.FS) (string, map[string][]byte, map[string]string) {
 	var paths []string
 	_ = fs.WalkDir(root, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
@@ -110,10 +112,176 @@ func buildWebuiIndex(root fs.FS) (string, map[string][]byte) {
 	}
 	id := hex.EncodeToString(h.Sum(nil))[:16]
 	docs := make(map[string][]byte, len(rawDocs))
+	docCSPs := make(map[string]string, len(rawDocs))
 	for p, b := range rawDocs {
-		docs[p] = injectBuildMeta(b, id)
+		injected := injectBuildMeta(b, id)
+		docs[p] = injected
+		docCSPs[p] = buildDocCSP(injected)
 	}
-	return id, docs
+	return id, docs, docCSPs
+}
+
+// buildDocCSP computes a strict Content-Security-Policy for an HTML document
+// with exact SHA-256 hashes for every inline <script> block (zero 'unsafe-inline' in script-src).
+func buildDocCSP(html []byte) string {
+	hashes := extractInlineScriptHashes(html)
+	scriptSrc := make([]string, 0, 1+len(hashes))
+	scriptSrc = append(scriptSrc, "'self'")
+	scriptSrc = append(scriptSrc, hashes...)
+	return "default-src 'self'; script-src " + strings.Join(scriptSrc, " ") +
+		"; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+}
+
+func extractInlineScriptHashes(html []byte) []string {
+	var hashes []string
+	seen := map[string]struct{}{}
+	n := len(html)
+	i := 0
+	for i < n {
+		rel := indexFold(html[i:], "<script")
+		if rel < 0 {
+			break
+		}
+		start := i + rel
+		afterName := start + len("<script")
+		if afterName >= n {
+			break
+		}
+		// Must be followed by tag end or whitespace to avoid matching <scripted> etc.
+		c := html[afterName]
+		if c != '>' && c != '/' && c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			i = afterName
+			continue
+		}
+		tagEnd, hasSrc, selfClosing := parseScriptOpenTag(html, afterName)
+		if tagEnd < 0 {
+			break
+		}
+		if selfClosing {
+			i = tagEnd + 1
+			continue
+		}
+		closeIdx := findScriptCloseTag(html, tagEnd+1)
+		if closeIdx < 0 {
+			break
+		}
+		if !hasSrc {
+			body := html[tagEnd+1 : closeIdx]
+			sum := sha256.Sum256(body)
+			tok := "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+			if _, ok := seen[tok]; !ok {
+				seen[tok] = struct{}{}
+				hashes = append(hashes, tok)
+			}
+		}
+		// Advance past </script...>
+		closeEnd := bytes.IndexByte(html[closeIdx:], '>')
+		if closeEnd < 0 {
+			break
+		}
+		i = closeIdx + closeEnd + 1
+	}
+	return hashes
+}
+
+func indexFold(b []byte, sub string) int {
+	subLen := len(sub)
+	if subLen == 0 {
+		return 0
+	}
+	if len(b) < subLen {
+		return -1
+	}
+	firstLo := sub[0]
+	if firstLo >= 'A' && firstLo <= 'Z' {
+		firstLo += 'a' - 'A'
+	}
+	firstHi := firstLo
+	if firstLo >= 'a' && firstLo <= 'z' {
+		firstHi = firstLo - ('a' - 'A')
+	}
+	for i := 0; i <= len(b)-subLen; i++ {
+		if b[i] != firstLo && b[i] != firstHi {
+			continue
+		}
+		if bytes.EqualFold(b[i:i+subLen], []byte(sub)) {
+			return i
+		}
+	}
+	return -1
+}
+
+func parseScriptOpenTag(html []byte, pos int) (tagEnd int, hasSrc bool, selfClosing bool) {
+	n := len(html)
+	i := pos
+	var quote byte
+	for i < n {
+		ch := html[i]
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			i++
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			i++
+			continue
+		}
+		if ch == '>' {
+			// Check for trailing '/' before '>'
+			j := i - 1
+			for j >= pos && (html[j] == ' ' || html[j] == '\t' || html[j] == '\r' || html[j] == '\n') {
+				j--
+			}
+			selfClosing = j >= pos && html[j] == '/'
+			return i, hasSrc, selfClosing
+		}
+		// Scan attribute name when at whitespace or start
+		if ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' {
+			i++
+			for i < n && (html[i] == ' ' || html[i] == '\t' || html[i] == '\r' || html[i] == '\n') {
+				i++
+			}
+			if i >= n || html[i] == '>' || html[i] == '/' {
+				continue
+			}
+			nameStart := i
+			for i < n && html[i] != '=' && html[i] != '>' && html[i] != '/' &&
+				html[i] != ' ' && html[i] != '\t' && html[i] != '\r' && html[i] != '\n' {
+				i++
+			}
+			if bytes.EqualFold(html[nameStart:i], []byte("src")) {
+				// Confirm it is an attribute (followed by '=' or whitespace/tag end, which the loop checked)
+				hasSrc = true
+			}
+			continue
+		}
+		i++
+	}
+	return -1, hasSrc, false
+}
+
+func findScriptCloseTag(html []byte, pos int) int {
+	n := len(html)
+	i := pos
+	for i < n {
+		rel := indexFold(html[i:], "</script")
+		if rel < 0 {
+			return -1
+		}
+		idx := i + rel
+		after := idx + len("</script")
+		if after < n {
+			c := html[after]
+			if c == '>' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' {
+				return idx
+			}
+		}
+		i = after
+	}
+	return -1
 }
 
 // injectBuildMeta puts the build identity into <head> before any script runs,
@@ -232,6 +400,9 @@ func (h *webuiHandler) serveDoc(w http.ResponseWriter, r *http.Request, p string
 		// document namespace only. Assets never take this path.
 		if h.shellFallback {
 			if shell, ok := h.docs["index.html"]; ok {
+				if csp := h.docCSPs["index.html"]; csp != "" {
+					w.Header().Set("Content-Security-Policy", csp)
+				}
 				w.Header().Set("Cache-Control", "no-cache")
 				w.Header().Set("Vary", "Accept")
 				http.ServeContent(w, r, "index.html", time.Time{}, bytes.NewReader(shell))
@@ -240,6 +411,9 @@ func (h *webuiHandler) serveDoc(w http.ResponseWriter, r *http.Request, p string
 		}
 		h.serve404Doc(w, r)
 		return
+	}
+	if csp := h.docCSPs[name]; csp != "" {
+		w.Header().Set("Content-Security-Policy", csp)
 	}
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Vary", "Accept")
@@ -257,6 +431,9 @@ func (h *webuiHandler) serve404Doc(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte("页面不存在\n"))
 		return
+	}
+	if csp := h.docCSPs["404.html"]; csp != "" {
+		hdr.Set("Content-Security-Policy", csp)
 	}
 	hdr.Set("Content-Type", "text/html; charset=utf-8")
 	hdr.Set("ETag", `"`+docETag(h.build, "404.html")+`"`)

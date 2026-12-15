@@ -185,7 +185,8 @@ def _recover_wxml_fallback(raw_dir: str) -> int:
         cfg_path = os.path.join(raw_dir, cfg_name)
         if os.path.isfile(cfg_path):
             try:
-                cfg = json.loads(open(cfg_path, "r", encoding="utf-8", errors="replace").read() or "{}")
+                with open(cfg_path, "r", encoding="utf-8", errors="replace") as cfh:
+                    cfg = json.loads(cfh.read() or "{}")
                 for p in (cfg.get("pages") or []):
                     if isinstance(p, str) and p.strip():
                         pages.append(p.strip().lstrip("/"))
@@ -202,7 +203,8 @@ def _recover_wxml_fallback(raw_dir: str) -> int:
         cp = os.path.join(raw_dir, candidate)
         if os.path.isfile(cp) and os.path.getsize(cp) <= 6 * 1024 * 1024:
             try:
-                txt = open(cp, "r", encoding="utf-8", errors="replace").read()
+                with open(cp, "r", encoding="utf-8", errors="replace") as tfh:
+                    txt = tfh.read()
                 for m in re.findall(r"\{\{\s*([A-Za-z0-9_.$]{1,64})\s*\}\}", txt)[:80]:
                     bindings.add(m)
                 for m in re.findall(r"""(?:pages/[A-Za-z0-9_/\-]+\.wxml)""", txt)[:60]:
@@ -249,7 +251,9 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
             "package": pkg_abs,
             "error": str(exc),
         }
-    decrypted = bool(extract_res.get("kind") == "plain" and wxapkg_safe.detect(open(pkg_abs, "rb").read(16)) == "v1mmwx")
+    with open(pkg_abs, "rb") as pkg_f:
+        pkg_head = pkg_f.read(16)
+    decrypted = bool(extract_res.get("kind") == "plain" and wxapkg_safe.detect(pkg_head) == "v1mmwx")
     wxml_recovered = _recover_wxml_fallback(raw_dir)
 
     deobf_files = 0
@@ -281,7 +285,8 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
                     except Exception:
                         pass
                 try:
-                    orig = open(fp, "r", encoding="utf-8", errors="replace").read()
+                    with open(fp, "r", encoding="utf-8", errors="replace") as rf:
+                        orig = rf.read()
                     clean, st = deobfuscate_js_source(orig)
                     if clean != orig:
                         with open(fp, "w", encoding="utf-8") as wf:
@@ -302,6 +307,7 @@ def unpack_and_deobfuscate(pkg_path: str, out_dir: str, appid: str = "", deobfus
         "source_dir": raw_dir,
         "extracted": extract_res,
         "deobfuscated_js_files": deobf_files,
+        "wxml_recovered": wxml_recovered,
         "deobfuscation_stats": total_transforms,
         "ast_backend": ast_backend,
         "external_tool": external_tool,

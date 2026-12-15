@@ -178,7 +178,7 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 					return toolError("【SSRF 拦截】" + vErr.Error()), nil
 				}
 			}
-			if t.dryRun && !dryRunSafeHexStrikeBridgeSuffixes[strings.ToLower(ep)] {
+			if (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun)) && !dryRunSafeHexStrikeBridgeSuffixes[strings.ToLower(ep)] {
 				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止通过桥接调用主动扫描、模糊测试或利用端点: " + ep), nil
 			}
 
@@ -226,7 +226,14 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 				}
 			}
 			if ingestTool != "" {
-				ingested, _ = t.processCLIScanOutput(ctx, ingestTool, respText, in.AssetID)
+				ingestRaw := respText
+				for _, k := range []string{"stdout", "output", "raw_output", "result"} {
+					if s, ok := parsed[k].(string); ok && strings.TrimSpace(s) != "" {
+						ingestRaw = s
+						break
+					}
+				}
+				ingested, _ = t.processCLIScanOutput(ctx, ingestTool, ingestRaw, in.AssetID)
 			}
 			return jsonResult(map[string]any{
 				"status":      "completed",

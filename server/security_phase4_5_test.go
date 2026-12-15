@@ -39,10 +39,14 @@ func TestPhase4_CORSAndSecurityHeaders(t *testing.T) {
 	if acao := wEvil.Header().Get("Access-Control-Allow-Origin"); acao != "" {
 		t.Fatalf("expected empty ACAO on untrusted origin, got %q", acao)
 	}
+	csp := wEvil.Header().Get("Content-Security-Policy")
 	if wEvil.Header().Get("X-Frame-Options") != "DENY" ||
 		wEvil.Header().Get("X-Content-Type-Options") != "nosniff" ||
-		!strings.Contains(wEvil.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		!strings.Contains(csp, "frame-ancestors 'none'") {
 		t.Fatalf("missing security headers: %+v", wEvil.Header())
+	}
+	if strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+		t.Fatalf("API CSP must not allow script-src 'unsafe-inline': %q", csp)
 	}
 	if hsts := wEvil.Header().Get("Strict-Transport-Security"); hsts != "" {
 		t.Fatalf("expected spoofed X-Forwarded-Proto without ARTEX_TRUST_PROXY=1 not to trigger HSTS, got %q", hsts)
@@ -141,11 +145,21 @@ func TestPhase4_RateLimiter_Cookies_SSETicket_And_SecurityAudit(t *testing.T) {
 		t.Fatalf("expected 200 on first SSE ticket use, got %d (%s)", wSSE.Code, wSSE.Body.String())
 	}
 
-	// Second use of same ticket is rejected (single-use)
+	// EventSource auto-reconnect within TTL succeeds cleanly.
 	wReuse := httptest.NewRecorder()
 	protected.ServeHTTP(wReuse, httptest.NewRequest("GET", "/api/logs/stream?ticket="+ticketResp.Ticket, nil))
-	if wReuse.Code != 401 {
-		t.Fatalf("expected 401 on SSE ticket replay, got %d", wReuse.Code)
+	if wReuse.Code != 200 {
+		t.Fatalf("expected 200 on EventSource reconnect within TTL, got %d", wReuse.Code)
+	}
+
+	// Expired ticket is rejected with 401.
+	s.authMu.Lock()
+	s.sseTickets[ticketResp.Ticket] = time.Now().Add(-time.Second)
+	s.authMu.Unlock()
+	wExpired := httptest.NewRecorder()
+	protected.ServeHTTP(wExpired, httptest.NewRequest("GET", "/api/logs/stream?ticket="+ticketResp.Ticket, nil))
+	if wExpired.Code != 401 {
+		t.Fatalf("expected 401 on expired SSE ticket, got %d", wExpired.Code)
 	}
 
 	// Legacy raw ?token=<jwt> query string is rejected
