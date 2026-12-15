@@ -11,6 +11,45 @@ RUN npm ci
 COPY web/ ./
 RUN NEXT_EXPORT=1 npm run build:static
 
+FROM golang:1.26-bookworm AS go-tools-builder
+ARG TARGETARCH
+ENV GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOPATH=/tmp/gopath
+RUN mkdir -p /out/go-bin /tmp/gopath; \
+    export GOARCH="${TARGETARCH:-amd64}"; \
+    unset GOBIN; \
+    for mod in \
+      "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest" \
+      "github.com/projectdiscovery/httpx/cmd/httpx@latest" \
+      "github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest" \
+      "github.com/projectdiscovery/katana/cmd/katana@latest" \
+      "github.com/projectdiscovery/dnsx/cmd/dnsx@latest" \
+      "github.com/projectdiscovery/tlsx/cmd/tlsx@latest" \
+      "github.com/projectdiscovery/naabu/v2/cmd/naabu@latest" \
+      "github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest" \
+      "github.com/projectdiscovery/notify/v2/cmd/notify@latest" \
+      "github.com/lc/gau/v2/cmd/gau@latest" \
+      "github.com/ffuf/ffuf/v2@latest" \
+      "github.com/OJ/gobuster/v3@latest" \
+      "github.com/tomnomnom/waybackurls@latest" \
+      "github.com/tomnomnom/assetfinder@latest" \
+      "github.com/hakluke/hakrawler@latest" \
+      "github.com/hahwul/dalfox/v2@latest" \
+      "github.com/ropnop/kerbrute@latest" \
+      "github.com/jpillora/chisel@latest" \
+      "github.com/nicocha30/ligolo-ng/cmd/proxy@latest" \
+      "github.com/projectdiscovery/shuffledns/cmd/shuffledns@latest"; do \
+      go install -trimpath -ldflags="-s -w" "$mod" || echo "Note: go install skipped $mod"; \
+    done; \
+    for dir in "/tmp/gopath/bin/linux_${GOARCH}" "/tmp/gopath/bin"; do \
+      [ -d "$dir" ] || continue; \
+      for bin in "$dir"/*; do \
+        [ -f "$bin" ] && [ -x "$bin" ] && cp -f "$bin" /out/go-bin/; \
+      done; \
+    done; \
+    if [ -f /out/go-bin/proxy ] && [ ! -f /out/go-bin/ligolo-proxy ]; then \
+      mv /out/go-bin/proxy /out/go-bin/ligolo-proxy; \
+    fi
+
 FROM golang:1.26-bookworm AS go-builder
 ARG TARGETARCH
 ARG ARTEX_BUILD_VERSION=dev
@@ -30,21 +69,38 @@ RUN GOARCH="${TARGETARCH:-amd64}" go build \
 
 FROM python:3.12-slim-bookworm
 ARG TARGETARCH
+ARG ARTEX_INSTALL_HEAVY_TOOLS=0
+ARG ARTEX_GH_TOKEN=""
 
 # 1. System packages: core utilities + recon + C/C++ compilers, debuggers, Java JDK & Maven, bubblewrap sandbox
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates gnupg bubblewrap ripgrep curl wget vim git jq unzip \
-      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+      ca-certificates gnupg bubblewrap ripgrep curl wget vim git jq unzip xz-utils \
+      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap tcpdump \
+      socat proxychains4 openssh-client awscli imagemagick poppler-utils \
       build-essential gcc g++ clang llvm make cmake patch pkg-config \
       gdb lldb python3-dev python-is-python3 default-jdk maven \
+      ruby-full ruby-dev libpcap-dev libxml2-dev libxslt1-dev zlib1g-dev libssl-dev \
+      libffi-dev libsasl2-dev libldap2-dev autoconf automake libtool \
+      libnet-ssleay-perl libjson-perl \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      wireshark-common tshark 2>/dev/null || true; \
+    for pkg in \
+      masscan nbtscan arp-scan dirb hydra john medusa \
+      radare2 binwalk checksec xxd libimage-exiftool-perl foremost steghide outguess \
+      smbclient ldap-utils dnsenum dnsrecon fierce \
+      testssl.sh sshuttle apktool aapt adb; do \
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" \
+        || echo "Note: apt skipped $pkg"; \
+    done \
     && mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
     && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
     && apt-get update && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Python dependencies for CRS engine (pinned versions for reproducible supply chain)
+# 2. Python dependencies for CRS engine (pinned versions for reproducible supply chain) + uv for isolated MCP/CLI tools
 RUN pip install --no-cache-dir \
+      uv \
       networkx==3.7 \
       z3-solver==5.4.1.0 \
       capstone==5.0.9 \
@@ -64,6 +120,100 @@ RUN pip install --no-cache-dir \
       tree-sitter-rust==0.24.0 \
       h2==4.2.0 \
     && (pip install --no-cache-dir angr==10.0.8 || echo "Note: angr wheels unavailable for ${TARGETARCH}; skipping")
+
+# 2a. Go CLI security scanners (from go-tools-builder) + isolated Python/GitHub/Ruby security tools for HexStrike & HostTools
+COPY --from=go-tools-builder /out/go-bin/ /usr/local/bin/
+RUN mkdir -p /opt/uv-tools; \
+    export UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin; \
+    for tool_pkg in \
+      sqlmap \
+      arjun \
+      dirsearch \
+      wafw00f \
+      commix \
+      semgrep \
+      pwntools \
+      ROPgadget \
+      ropper \
+      patator \
+      checkov \
+      prowler \
+      kube-hunter \
+      pacu \
+      scoutsuite \
+      theHarvester \
+      sherlock-project \
+      smbmap \
+      certipy-ad \
+      bloodhound \
+      impacket \
+      frida-tools \
+      objection \
+      xsser \
+      sstimap \
+      "git+https://github.com/Pennyw0rth/NetExec.git" \
+      "git+https://github.com/cddmp/enum4linux-ng.git" \
+      "git+https://github.com/devanshbatham/ParamSpider.git"; do \
+      uv tool install --python python3 "$tool_pkg" || echo "Note: uv tool install skipped $tool_pkg"; \
+    done; \
+    EX_DIR=$(/opt/uv-tools/impacket/bin/python3 -c 'import impacket,os;print(os.path.join(os.path.dirname(impacket.__file__),"examples"))' 2>/dev/null || true); \
+    if [ -n "$EX_DIR" ] && [ -d "$EX_DIR" ]; then \
+      for imp_ex in "$EX_DIR"/*.py; do \
+        [ -f "$imp_ex" ] || continue; \
+        b=$(basename "$imp_ex" .py); \
+        printf '#!/bin/sh\nexec /opt/uv-tools/impacket/bin/python3 "%s" "$@"\n' "$imp_ex" > "/usr/local/bin/impacket-$b"; \
+        chmod +x "/usr/local/bin/impacket-$b"; \
+      done; \
+    fi; \
+    for imp_bin in /opt/uv-tools/impacket/bin/*.py; do \
+      [ -f "$imp_bin" ] || continue; \
+      b=$(basename "$imp_bin" .py); \
+      [ -e "/usr/local/bin/impacket-$b" ] || ln -sf "$imp_bin" "/usr/local/bin/impacket-$b"; \
+    done; \
+    [ -x /usr/local/bin/scoutsuite ] && [ ! -e /usr/local/bin/scout ] && ln -sf /usr/local/bin/scoutsuite /usr/local/bin/scout || true; \
+    chmod -R a+rX /opt/uv-tools /usr/local/bin
+
+# Multi-arch GitHub security binaries (trivy, gitleaks, trufflehog, feroxbuster, kubescape, amass, terrascan, kube-bench) + scripts (nikto, Responder, jwt_tool, checksec, jadx) + Ruby gems
+RUN set -e; \
+    ARCH="${TARGETARCH:-amd64}"; \
+    case "$ARCH" in \
+      amd64) ARCH2=x86_64; ARCH_GO=amd64; ARCH_TRIVY=64bit; ARCH_GL=x64 ;; \
+      arm64) ARCH2=aarch64; ARCH_GO=arm64; ARCH_TRIVY=ARM64; ARCH_GL=arm64 ;; \
+      *) ARCH2=x86_64; ARCH_GO=amd64; ARCH_TRIVY=64bit; ARCH_GL=x64 ;; \
+    esac; \
+    fetch_gh_latest() { \
+      repo="$1"; pattern="$2"; out="$3"; \
+      if [ -n "${ARTEX_GH_TOKEN}" ]; then \
+        api_json=$(curl -fsSL --retry 2 -H "Authorization: Bearer ${ARTEX_GH_TOKEN}" "https://api.github.com/repos/${repo}/releases/latest" || true); \
+      else \
+        api_json=$(curl -fsSL --retry 2 "https://api.github.com/repos/${repo}/releases/latest" || true); \
+      fi; \
+      url=$(printf '%s' "$api_json" | python3 -c 'import json,re,sys; pat=sys.argv[1]; raw=sys.stdin.read().strip(); data=json.loads(raw) if raw else {}; urls=[a.get("browser_download_url","") for a in data.get("assets",[]) if re.search(pat, a.get("name",""))]; print(urls[0] if urls else "")' "$pattern" || true); \
+      [ -n "$url" ] && curl -fsSL --retry 2 -L -o "$out" "$url"; \
+    }; \
+    mkdir -p /tmp/ghdl; \
+    (fetch_gh_latest "aquasecurity/trivy" "Linux-${ARCH_TRIVY}\\.tar\\.gz$" /tmp/ghdl/trivy.tgz && tar -xzf /tmp/ghdl/trivy.tgz -C /tmp/ghdl trivy && install -m 0755 /tmp/ghdl/trivy /usr/local/bin/trivy) || echo "Note: skipped trivy"; \
+    (fetch_gh_latest "gitleaks/gitleaks" "linux_${ARCH_GL}\\.tar\\.gz$" /tmp/ghdl/gitleaks.tgz && tar -xzf /tmp/ghdl/gitleaks.tgz -C /tmp/ghdl gitleaks && install -m 0755 /tmp/ghdl/gitleaks /usr/local/bin/gitleaks) || echo "Note: skipped gitleaks"; \
+    (fetch_gh_latest "trufflesecurity/trufflehog" "linux_${ARCH_GO}\\.tar\\.gz$" /tmp/ghdl/thog.tgz && tar -xzf /tmp/ghdl/thog.tgz -C /tmp/ghdl trufflehog && install -m 0755 /tmp/ghdl/trufflehog /usr/local/bin/trufflehog) || echo "Note: skipped trufflehog"; \
+    (fetch_gh_latest "epi052/feroxbuster" "^${ARCH2}-linux-feroxbuster\\.(zip|tar\\.gz)$" /tmp/ghdl/ferox && { tar -xzf /tmp/ghdl/ferox -C /tmp/ghdl feroxbuster 2>/dev/null || unzip -q -o /tmp/ghdl/ferox feroxbuster -d /tmp/ghdl; } && install -m 0755 /tmp/ghdl/feroxbuster /usr/local/bin/feroxbuster) || echo "Note: skipped feroxbuster"; \
+    (fetch_gh_latest "kubescape/kubescape" "kubescape-${ARCH_GO}-ubuntu-latest$" /tmp/ghdl/kubescape && install -m 0755 /tmp/ghdl/kubescape /usr/local/bin/kubescape) || echo "Note: skipped kubescape"; \
+    (fetch_gh_latest "tenable/terrascan" "Linux_${ARCH2}\\.tar\\.gz$" /tmp/ghdl/terra.tgz && tar -xzf /tmp/ghdl/terra.tgz -C /tmp/ghdl terrascan && install -m 0755 /tmp/ghdl/terrascan /usr/local/bin/terrascan) || echo "Note: skipped terrascan"; \
+    (fetch_gh_latest "aquasecurity/kube-bench" "linux_${ARCH_GO}\\.tar\\.gz$" /tmp/ghdl/kb.tgz && tar -xzf /tmp/ghdl/kb.tgz -C /tmp/ghdl kube-bench && install -m 0755 /tmp/ghdl/kube-bench /usr/local/bin/kube-bench) || echo "Note: skipped kube-bench"; \
+    (fetch_gh_latest "owasp-amass/amass" "amass_[lL]inux_${ARCH_GO}\\.(zip|tar\\.gz)$" /tmp/ghdl/amass && { unzip -q -j -o /tmp/ghdl/amass "*/amass" -d /tmp/ghdl 2>/dev/null || tar -xzf /tmp/ghdl/amass -C /tmp/ghdl; } && find /tmp/ghdl -name amass -type f -exec install -m 0755 {} /usr/local/bin/amass \;) || echo "Note: skipped amass"; \
+    (fetch_gh_latest "skylot/jadx" "jadx-.*\\.zip$" /tmp/ghdl/jadx.zip && mkdir -p /opt/jadx && unzip -q -o /tmp/ghdl/jadx.zip -d /opt/jadx && ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx) || echo "Note: skipped jadx"; \
+    (git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto && chmod +x /opt/nikto/program/nikto.pl && ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto) || echo "Note: skipped nikto"; \
+    (git clone --depth 1 https://github.com/lgandx/Responder.git /opt/Responder && uv venv /opt/Responder-venv --python python3 && ([ -f /opt/Responder/requirements.txt ] && uv pip install --python /opt/Responder-venv/bin/python3 -r /opt/Responder/requirements.txt || true) && chmod +x /opt/Responder/Responder.py && printf '#!/bin/sh\nexec /opt/Responder-venv/bin/python3 /opt/Responder/Responder.py "$@"\n' > /usr/local/bin/responder && chmod +x /usr/local/bin/responder) || echo "Note: skipped Responder"; \
+    (git clone --depth 1 https://github.com/ticarpi/jwt_tool.git /opt/jwt_tool && chmod +x /opt/jwt_tool/jwt_tool.py && printf '#!/bin/sh\nexec python3 /opt/jwt_tool/jwt_tool.py "$@"\n' > /usr/local/bin/jwt_tool && chmod +x /usr/local/bin/jwt_tool) || echo "Note: skipped jwt_tool"; \
+    (command -v checksec >/dev/null 2>&1 || { curl -fsSL -o /usr/local/bin/checksec https://raw.githubusercontent.com/slimm609/checksec.sh/main/checksec && chmod +x /usr/local/bin/checksec; }) || echo "Note: skipped checksec"; \
+    for gem_pkg in wpscan evil-winrm one_gadget zsteg; do \
+      gem install "$gem_pkg" --no-document || echo "Note: gem skipped $gem_pkg"; \
+    done; \
+    if [ "${ARTEX_INSTALL_HEAVY_TOOLS}" = "1" ]; then \
+      (curl -fsSL -o /tmp/ghdl/msfinstall https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb && chmod +x /tmp/ghdl/msfinstall && /tmp/ghdl/msfinstall) || echo "Note: skipped metasploit"; \
+      (fetch_gh_latest "NationalSecurityAgency/ghidra" "ghidra_.*\\.zip$" /tmp/ghdl/ghidra.zip && mkdir -p /opt/ghidra-wrap && unzip -q -o /tmp/ghdl/ghidra.zip -d /opt/ghidra-wrap && ln -sf /opt/ghidra-wrap/*/support/analyzeHeadless /usr/local/bin/analyzeHeadless) || echo "Note: skipped ghidra"; \
+    fi; \
+    chmod -R a+rX /opt /usr/local/bin; \
+    rm -rf /tmp/ghdl /root/.cache /root/.gem/cache /var/lib/apt/lists/*
 
 # 2b. Optional Jazzer JVM standalone fuzzer runtime for Java/Spring harness verification (SHA-256 verified)
 ENV JAZZER_SHA256=75fb506054d97db7b4f24a202003c7ba85db383ad59fd3a8b3f025975f78bab4
