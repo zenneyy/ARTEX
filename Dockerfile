@@ -36,7 +36,6 @@ RUN mkdir -p /out/go-bin /tmp/gopath; \
       "github.com/hahwul/dalfox/v2@latest" \
       "github.com/jaeles-project/jaeles@latest" \
       "github.com/quay/clair/v4/cmd/clair@latest" \
-      "github.com/kubescape/kubescape/v3@latest" \
       "github.com/ropnop/kerbrute@latest" \
       "github.com/jpillora/chisel@latest" \
       "github.com/nicocha30/ligolo-ng/cmd/proxy@latest" \
@@ -83,13 +82,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       build-essential gcc g++ clang llvm make cmake patch pkg-config \
       gdb lldb python3-dev python-is-python3 default-jdk maven \
       ruby-full ruby-dev libpcap-dev libxml2-dev libxslt1-dev zlib1g-dev libssl-dev \
+      libcurl4-openssl-dev libreadline-dev default-libmysqlclient-dev \
       libffi-dev libsasl2-dev libldap2-dev autoconf automake libtool \
       libnet-ssleay-perl libjson-perl \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       wireshark-common tshark 2>/dev/null || true; \
     for pkg in \
       masscan hashcat nbtscan arp-scan dirb hydra john medusa \
-      radare2 binwalk checksec xxd libimage-exiftool-perl foremost steghide outguess \
+      binwalk checksec xxd libimage-exiftool-perl foremost steghide outguess \
       smbclient ldap-utils dnsenum dnsrecon fierce \
       libswitch-perl libwww-perl libtimedate-perl \
       testssl.sh sshuttle apktool aapt adb; do \
@@ -134,7 +134,6 @@ RUN mkdir -p /opt/uv-tools; \
       arjun \
       dirsearch \
       wafw00f \
-      wfuzz \
       zapcli \
       droopescan \
       volatility3 \
@@ -157,14 +156,13 @@ RUN mkdir -p /opt/uv-tools; \
       objection \
       "git+https://github.com/laramies/theHarvester.git" \
       "git+https://github.com/Tib3rius/AutoRecon.git" \
-      "git+https://github.com/lanjelot/patator.git" \
-      "git+https://github.com/vladko312/SSTImap.git" \
       "git+https://github.com/epsylon/xsser.git" \
       "git+https://github.com/Pennyw0rth/NetExec.git" \
       "git+https://github.com/cddmp/enum4linux-ng.git" \
       "git+https://github.com/devanshbatham/ParamSpider.git"; do \
       uv tool install --python python3 "$tool_pkg" || echo "Note: uv tool install skipped $tool_pkg"; \
     done; \
+    uv tool install --python python3 --with setuptools wfuzz || echo "Note: uv tool install skipped wfuzz"; \
     EX_DIR=$(/opt/uv-tools/impacket/bin/python3 -c 'import impacket,os;print(os.path.join(os.path.dirname(impacket.__file__),"examples"))' 2>/dev/null || true); \
     if [ -n "$EX_DIR" ] && [ -d "$EX_DIR" ]; then \
       for imp_ex in "$EX_DIR"/*.py; do \
@@ -206,18 +204,22 @@ RUN set -e; \
     (fetch_gh_latest "gitleaks/gitleaks" "linux_${ARCH_GL}\\.tar\\.gz$" /tmp/ghdl/gitleaks.tgz && tar -xzf /tmp/ghdl/gitleaks.tgz -C /tmp/ghdl gitleaks && install -m 0755 /tmp/ghdl/gitleaks /usr/local/bin/gitleaks) || echo "Note: skipped gitleaks"; \
     (fetch_gh_latest "trufflesecurity/trufflehog" "linux_${ARCH_GO}\\.tar\\.gz$" /tmp/ghdl/thog.tgz && tar -xzf /tmp/ghdl/thog.tgz -C /tmp/ghdl trufflehog && install -m 0755 /tmp/ghdl/trufflehog /usr/local/bin/trufflehog) || echo "Note: skipped trufflehog"; \
     (fetch_gh_latest "epi052/feroxbuster" "^${ARCH2}-linux-feroxbuster\\.(zip|tar\\.gz)$" /tmp/ghdl/ferox && { tar -xzf /tmp/ghdl/ferox -C /tmp/ghdl feroxbuster 2>/dev/null || unzip -q -o /tmp/ghdl/ferox feroxbuster -d /tmp/ghdl; } && install -m 0755 /tmp/ghdl/feroxbuster /usr/local/bin/feroxbuster) || echo "Note: skipped feroxbuster"; \
-    (fetch_gh_latest "kubescape/kubescape" "kubescape-${ARCH_GO}-ubuntu-latest$" /tmp/ghdl/kubescape && install -m 0755 /tmp/ghdl/kubescape /usr/local/bin/kubescape) || echo "Note: skipped kubescape"; \
+    (fetch_gh_latest "kubescape/kubescape" "^kubescape_.*_linux_${ARCH_GO}$" /tmp/ghdl/kubescape && install -m 0755 /tmp/ghdl/kubescape /usr/local/bin/kubescape) || echo "Note: skipped kubescape"; \
     (fetch_gh_latest "tenable/terrascan" "Linux_${ARCH2}\\.tar\\.gz$" /tmp/ghdl/terra.tgz && tar -xzf /tmp/ghdl/terra.tgz -C /tmp/ghdl terrascan && install -m 0755 /tmp/ghdl/terrascan /usr/local/bin/terrascan) || echo "Note: skipped terrascan"; \
     (fetch_gh_latest "aquasecurity/kube-bench" "linux_${ARCH_GO}\\.tar\\.gz$" /tmp/ghdl/kb.tgz && tar -xzf /tmp/ghdl/kb.tgz -C /tmp/ghdl kube-bench && install -m 0755 /tmp/ghdl/kube-bench /usr/local/bin/kube-bench) || echo "Note: skipped kube-bench"; \
     (fetch_gh_latest "owasp-amass/amass" "amass_[lL]inux_${ARCH_GO}\\.(zip|tar\\.gz)$" /tmp/ghdl/amass && mkdir -p /tmp/ghdl/amass_d && { unzip -q -o /tmp/ghdl/amass -d /tmp/ghdl/amass_d 2>/dev/null || tar -xzf /tmp/ghdl/amass -C /tmp/ghdl/amass_d; } && find /tmp/ghdl/amass_d -name amass -type f -exec install -m 0755 {} /usr/local/bin/amass \;) || echo "Note: skipped amass"; \
     (fetch_gh_latest "Findomain/Findomain" "findomain-(linux|aarch64)\\.zip$|findomain-linux-${ARCH_GO}\\.zip$" /tmp/ghdl/findomain.zip && unzip -q -o /tmp/ghdl/findomain.zip -d /tmp/ghdl && install -m 0755 /tmp/ghdl/findomain /usr/local/bin/findomain) || echo "Note: skipped findomain"; \
     (fetch_gh_latest "Sh1Yo/x8" "${ARCH2}.*linux-x8\\.(gz|tar\\.gz|zip)$" /tmp/ghdl/x8pkg && mkdir -p /tmp/ghdl/x8d && { gzip -dc /tmp/ghdl/x8pkg > /tmp/ghdl/x8d/x8 2>/dev/null || tar -xzf /tmp/ghdl/x8pkg -C /tmp/ghdl/x8d 2>/dev/null || unzip -q -o /tmp/ghdl/x8pkg -d /tmp/ghdl/x8d; } && find /tmp/ghdl/x8d -name x8 -type f -exec install -m 0755 {} /usr/local/bin/x8 \;) || echo "Note: skipped x8"; \
-    (fetch_gh_latest "Bee-San/RustScan" "${ARCH_GO}.*linux.*\\.(tar\\.gz|zip|deb)$|rustscan.*${ARCH_GO}\\.tar\\.gz$" /tmp/ghdl/rscan && mkdir -p /tmp/ghdl/rsd && { tar -xzf /tmp/ghdl/rscan -C /tmp/ghdl/rsd 2>/dev/null || unzip -q -o /tmp/ghdl/rscan -d /tmp/ghdl/rsd 2>/dev/null || dpkg-deb -x /tmp/ghdl/rscan /tmp/ghdl/rsd; } && find /tmp/ghdl/rsd -name rustscan -type f -exec install -m 0755 {} /usr/local/bin/rustscan \;) || echo "Note: skipped rustscan"; \
+    (fetch_gh_latest "Bee-San/RustScan" "^${ARCH2}-linux-rustscan(\\.tar\\.gz)?\\.zip$" /tmp/ghdl/rscan.zip && mkdir -p /tmp/ghdl/rsd && unzip -q -o /tmp/ghdl/rscan.zip -d /tmp/ghdl/rsd && for tz in /tmp/ghdl/rsd/*.tar.gz; do [ -f "$tz" ] && tar -xzf "$tz" -C /tmp/ghdl/rsd; done && find /tmp/ghdl/rsd -name rustscan -type f -exec install -m 0755 {} /usr/local/bin/rustscan \;) || echo "Note: skipped rustscan"; \
+    (fetch_gh_latest "radareorg/radare2" "^radare2_[0-9].*_${ARCH_GO}\\.deb$" /tmp/ghdl/radare2.deb && (dpkg -i /tmp/ghdl/radare2.deb || (apt-get update && apt-get install -f -y --no-install-recommends))) || echo "Note: skipped radare2"; \
     (fetch_gh_latest "io12/pwninit" "^pwninit$" /tmp/ghdl/pwninit && install -m 0755 /tmp/ghdl/pwninit /usr/local/bin/pwninit) || echo "Note: skipped pwninit"; \
     (fetch_gh_latest "skylot/jadx" "jadx-.*\\.zip$" /tmp/ghdl/jadx.zip && mkdir -p /opt/jadx && unzip -q -o /tmp/ghdl/jadx.zip -d /opt/jadx && ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx) || echo "Note: skipped jadx"; \
     (git clone --depth 1 https://github.com/urbanadventurer/WhatWeb.git /opt/WhatWeb && chmod +x /opt/WhatWeb/whatweb && ln -sf /opt/WhatWeb/whatweb /usr/local/bin/whatweb) || echo "Note: skipped whatweb"; \
     (command -v dirb >/dev/null 2>&1 || { git clone --depth 1 https://github.com/v0re/dirb.git /tmp/ghdl/dirb && cd /tmp/ghdl/dirb && chmod +x configure && ./configure --prefix=/usr/local && make && make install && mkdir -p /usr/share/dirb && cp -rn /tmp/ghdl/dirb/wordlists /usr/share/dirb/; }) || echo "Note: skipped dirb"; \
-    (git clone --depth 1 https://github.com/bwall/HashPump.git /tmp/ghdl/hashpump && cd /tmp/ghdl/hashpump && make && install -m 0755 hashpump /usr/local/bin/hashpump) || echo "Note: skipped hashpump"; \
+    (git clone --depth 1 https://github.com/miekrr/HashPump.git /tmp/ghdl/hashpump && cd /tmp/ghdl/hashpump && g++ -O2 -Wno-deprecated-declarations *.cpp -lcrypto -o /usr/local/bin/hashpump) || echo "Note: skipped hashpump"; \
+    (git clone --depth 1 https://github.com/vladko312/SSTImap.git /opt/SSTImap && uv venv /opt/SSTImap-venv --python python3 && uv pip install --python /opt/SSTImap-venv/bin/python3 -r /opt/SSTImap/requirements.txt && printf '#!/bin/sh\nexec /opt/SSTImap-venv/bin/python3 /opt/SSTImap/sstimap.py "$@"\n' > /usr/local/bin/sstimap && chmod +x /usr/local/bin/sstimap) || echo "Note: skipped sstimap"; \
+    (git clone --depth 1 https://github.com/lanjelot/patator.git /opt/patator && uv venv /opt/patator-venv --python python3 && uv pip install --python /opt/patator-venv/bin/python3 paramiko pycurl impacket pycryptodomex dnspython IPy ajpy pysnmp && printf '#!/bin/sh\nPYTHONPATH=/opt/patator/src exec /opt/patator-venv/bin/python3 /opt/patator/src/patator/patator.py "$@"\n' > /usr/local/bin/patator && chmod +x /usr/local/bin/patator) || echo "Note: skipped patator"; \
+    (FALCO_TAG=$(curl -fsSL "https://api.github.com/repos/falcosecurity/falco/releases/latest" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("tag_name","").lstrip("v"))') && [ -n "$FALCO_TAG" ] && curl -fsSL -L -o /tmp/ghdl/falco.tgz "https://download.falco.org/packages/bin/${ARCH2}/falco-${FALCO_TAG}-${ARCH2}.tar.gz" && mkdir -p /tmp/ghdl/falco_d && tar -xzf /tmp/ghdl/falco.tgz -C /tmp/ghdl/falco_d && find /tmp/ghdl/falco_d -type f -name falco -exec install -m 0755 {} /usr/local/bin/falco \; && (find /tmp/ghdl/falco_d -type f -name falcoctl -exec install -m 0755 {} /usr/local/bin/falcoctl \; || true)) || echo "Note: skipped falco"; \
     (git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto && chmod +x /opt/nikto/program/nikto.pl && ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto) || echo "Note: skipped nikto"; \
     (git clone --depth 1 https://github.com/wireghoul/dotdotpwn.git /opt/dotdotpwn && chmod +x /opt/dotdotpwn/dotdotpwn.pl && ln -sf /opt/dotdotpwn/dotdotpwn.pl /usr/local/bin/dotdotpwn) || echo "Note: skipped dotdotpwn"; \
     (git clone --depth 1 https://github.com/OWASP/joomscan.git /opt/joomscan && chmod +x /opt/joomscan/joomscan.pl && ln -sf /opt/joomscan/joomscan.pl /usr/local/bin/joomscan) || echo "Note: skipped joomscan"; \
