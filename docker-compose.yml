@@ -91,7 +91,7 @@ services:
       - "-workdir"
       - "/app/data/tasks"
       - "-extra-roots"
-      - "/app/.artex_build,/app/fuzz_workspace,/tmp"
+      - "/app/.artex_build,/app/fuzz_workspace,/app/data/nuclei-templates,/tmp"
     environment:
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?请在 .env 设置 ARTEX_RUNNER_TOKEN}
       BURP_HOST: ${BURP_HOST:-host.docker.internal}
@@ -109,6 +109,7 @@ services:
     volumes:
       - runner_ipc:/run/artex
       - ./data/tasks:/app/data/tasks:rw
+      - ./data/nuclei-templates:/app/data/nuclei-templates:rw
       - ./.artex_build:/app/.artex_build:rw
       - ./skills:/app/skills:ro
     restart: unless-stopped

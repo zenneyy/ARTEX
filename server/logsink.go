@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -224,8 +225,10 @@ func parseLog(line string) LogLine {
 	return LogLine{TS: time.Now().Format(time.RFC3339), Level: levelOf(msg), Tag: tag, Text: msg}
 }
 
+var reZeroFailureCount = regexp.MustCompile(`(?:失败|failed|errors?)[\s:=：]*0(?:$|[\s,，;；)）\]])|\b0\s+(?:failed|errors?)\b`)
+
 func levelOf(msg string) string {
-	low := strings.ToLower(msg)
+	low := reZeroFailureCount.ReplaceAllString(strings.ToLower(msg), " ")
 	for _, k := range []string{"fatal", "panic", "error", "err:", "失败", "丢弃", "拒绝", "✕", "不可达"} {
 		if strings.Contains(low, k) {
 			return "error"
