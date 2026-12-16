@@ -71,7 +71,7 @@ RUN GOARCH="${TARGETARCH:-amd64}" go build \
 
 FROM python:3.12-slim-bookworm
 ARG TARGETARCH
-ARG ARTEX_INSTALL_HEAVY_TOOLS=0
+ARG ARTEX_INSTALL_HEAVY_TOOLS=1
 ARG ARTEX_GH_TOKEN=""
 
 # 1. System packages: core utilities + recon + C/C++ compilers, debuggers, Java JDK & Maven, bubblewrap sandbox
@@ -162,7 +162,6 @@ RUN mkdir -p /opt/uv-tools; \
       "git+https://github.com/devanshbatham/ParamSpider.git"; do \
       uv tool install --python python3 "$tool_pkg" || echo "Note: uv tool install skipped $tool_pkg"; \
     done; \
-    uv tool install --python python3 --with setuptools wfuzz || echo "Note: uv tool install skipped wfuzz"; \
     EX_DIR=$(/opt/uv-tools/impacket/bin/python3 -c 'import impacket,os;print(os.path.join(os.path.dirname(impacket.__file__),"examples"))' 2>/dev/null || true); \
     if [ -n "$EX_DIR" ] && [ -d "$EX_DIR" ]; then \
       for imp_ex in "$EX_DIR"/*.py; do \
@@ -218,6 +217,7 @@ RUN set -e; \
     (command -v dirb >/dev/null 2>&1 || { git clone --depth 1 https://github.com/v0re/dirb.git /tmp/ghdl/dirb && cd /tmp/ghdl/dirb && chmod +x configure && ./configure --prefix=/usr/local && make && make install && mkdir -p /usr/share/dirb && cp -rn /tmp/ghdl/dirb/wordlists /usr/share/dirb/; }) || echo "Note: skipped dirb"; \
     (git clone --depth 1 https://github.com/miekrr/HashPump.git /tmp/ghdl/hashpump && cd /tmp/ghdl/hashpump && g++ -O2 -Wno-deprecated-declarations *.cpp -lcrypto -o /usr/local/bin/hashpump) || echo "Note: skipped hashpump"; \
     (git clone --depth 1 https://github.com/vladko312/SSTImap.git /opt/SSTImap && uv venv /opt/SSTImap-venv --python python3 && uv pip install --python /opt/SSTImap-venv/bin/python3 -r /opt/SSTImap/requirements.txt && printf '#!/bin/sh\nexec /opt/SSTImap-venv/bin/python3 /opt/SSTImap/sstimap.py "$@"\n' > /usr/local/bin/sstimap && chmod +x /usr/local/bin/sstimap) || echo "Note: skipped sstimap"; \
+    (git clone --depth 1 https://github.com/xmendez/wfuzz.git /opt/wfuzz && uv venv /opt/wfuzz-venv --python python3 && uv pip install --python /opt/wfuzz-venv/bin/python3 pycurl six chardet "pyparsing>=2.4,<3.1" "setuptools<71" && printf '#!/bin/sh\nPYTHONPATH=/opt/wfuzz/src exec /opt/wfuzz-venv/bin/python3 -m wfuzz "$@"\n' > /usr/local/bin/wfuzz && chmod +x /usr/local/bin/wfuzz) || echo "Note: skipped wfuzz"; \
     (git clone --depth 1 https://github.com/lanjelot/patator.git /opt/patator && uv venv /opt/patator-venv --python python3 && uv pip install --python /opt/patator-venv/bin/python3 paramiko pycurl impacket pycryptodomex dnspython IPy ajpy pysnmp && printf '#!/bin/sh\nPYTHONPATH=/opt/patator/src exec /opt/patator-venv/bin/python3 /opt/patator/src/patator/patator.py "$@"\n' > /usr/local/bin/patator && chmod +x /usr/local/bin/patator) || echo "Note: skipped patator"; \
     (FALCO_TAG=$(curl -fsSL "https://api.github.com/repos/falcosecurity/falco/releases/latest" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("tag_name","").lstrip("v"))') && [ -n "$FALCO_TAG" ] && curl -fsSL -L -o /tmp/ghdl/falco.tgz "https://download.falco.org/packages/bin/${ARCH2}/falco-${FALCO_TAG}-${ARCH2}.tar.gz" && mkdir -p /tmp/ghdl/falco_d && tar -xzf /tmp/ghdl/falco.tgz -C /tmp/ghdl/falco_d && find /tmp/ghdl/falco_d -type f -name falco -exec install -m 0755 {} /usr/local/bin/falco \; && (find /tmp/ghdl/falco_d -type f -name falcoctl -exec install -m 0755 {} /usr/local/bin/falcoctl \; || true)) || echo "Note: skipped falco"; \
     (git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto && chmod +x /opt/nikto/program/nikto.pl && ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto) || echo "Note: skipped nikto"; \
@@ -234,8 +234,8 @@ RUN set -e; \
       gem install "$gem_pkg" --no-document || echo "Note: gem skipped $gem_pkg"; \
     done; \
     if [ "${ARTEX_INSTALL_HEAVY_TOOLS}" = "1" ]; then \
-      (curl -fsSL -o /tmp/ghdl/msfinstall https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb && chmod +x /tmp/ghdl/msfinstall && /tmp/ghdl/msfinstall) || echo "Note: skipped metasploit"; \
-      (fetch_gh_latest "NationalSecurityAgency/ghidra" "ghidra_.*\\.zip$" /tmp/ghdl/ghidra.zip && mkdir -p /opt/ghidra-wrap && unzip -q -o /tmp/ghdl/ghidra.zip -d /opt/ghidra-wrap && ln -sf /opt/ghidra-wrap/*/support/analyzeHeadless /usr/local/bin/analyzeHeadless) || echo "Note: skipped ghidra"; \
+      (curl -fsSL -o /tmp/ghdl/msfinstall https://raw.githubusercontent.com/rapid7/metasploit-omnibus/master/config/templates/metasploit-framework-wrappers/msfupdate.erb && chmod +x /tmp/ghdl/msfinstall && DEBIAN_FRONTEND=noninteractive /tmp/ghdl/msfinstall) || echo "Note: skipped metasploit"; \
+      (fetch_gh_latest "NationalSecurityAgency/ghidra" "ghidra_.*\\.zip$" /tmp/ghdl/ghidra.zip && mkdir -p /opt/ghidra-wrap && unzip -q -o /tmp/ghdl/ghidra.zip -d /opt/ghidra-wrap && GHIDRA_AH=$(find /opt/ghidra-wrap -maxdepth 3 -name analyzeHeadless -type f | head -n 1) && [ -n "$GHIDRA_AH" ] && chmod +x "$GHIDRA_AH" && printf '#!/bin/sh\nexec "%s" "$@"\n' "$GHIDRA_AH" > /usr/local/bin/analyzeHeadless && chmod +x /usr/local/bin/analyzeHeadless) || echo "Note: skipped ghidra"; \
     fi; \
     chmod -R a+rX /opt /usr/local/bin; \
     rm -rf /tmp/ghdl /root/.cache /root/.gem/cache /var/lib/apt/lists/*
