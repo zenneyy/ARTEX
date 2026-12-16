@@ -361,7 +361,11 @@ export default function MCPPage() {
         probe,
         url: customUrl?.trim() || undefined,
       });
-      setHexstrike(res);
+      setHexstrike({
+        ...res,
+        available: Array.isArray(res.available) ? res.available : [],
+        missing: Array.isArray(res.missing) ? res.missing : [],
+      });
       if (probe && res.server_probe) {
         if (res.server_probe.reachable) {
           toast.success(`HexStrike 回环连通（HTTP ${res.server_probe.status_code ?? 200}）`);
@@ -797,12 +801,12 @@ export default function MCPPage() {
           <CardHeader className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex flex-wrap items-center gap-2">
               <CardTitle className="text-base">HexStrike 工具集与回环探测</CardTitle>
-              <Badge variant={hexstrike.available.length > 0 ? "secondary" : "outline"}>
-                可用 {hexstrike.available.length}
+              <Badge variant={(hexstrike.available?.length ?? 0) > 0 ? "secondary" : "outline"}>
+                可用 {hexstrike.available?.length ?? 0}
               </Badge>
-              {hexstrike.missing.length > 0 && (
-                <Badge variant="outline" title={hexstrike.missing.join(", ")}>
-                  缺失 {hexstrike.missing.length}
+              {(hexstrike.missing?.length ?? 0) > 0 && (
+                <Badge variant="outline" title={(hexstrike.missing ?? []).join(", ")}>
+                  缺失 {hexstrike.missing?.length ?? 0}
                 </Badge>
               )}
               {hexstrike.server_probe?.probed && (

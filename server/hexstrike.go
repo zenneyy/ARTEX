@@ -68,7 +68,8 @@ func probeLoopbackHexStrike(ctx context.Context, rawURL string) map[string]any {
 
 func (s *Server) hexstrikeStatus(w http.ResponseWriter, r *http.Request) {
 	groups := make(map[string]map[string]string, len(hexstrikeCatalog))
-	var available, missing []string
+	available := make([]string, 0)
+	missing := make([]string, 0)
 	for grp, names := range hexstrikeCatalog {
 		m := make(map[string]string, len(names))
 		for _, name := range names {

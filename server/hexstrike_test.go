@@ -29,6 +29,12 @@ func TestHexStrikeStatusEndpoint(t *testing.T) {
 	if body["status"] != "ready" {
 		t.Errorf("expected ready status, got %v", body["status"])
 	}
+	if _, ok := body["available"].([]any); !ok {
+		t.Errorf("expected available to be JSON array, got %T (%v)", body["available"], body["available"])
+	}
+	if _, ok := body["missing"].([]any); !ok {
+		t.Errorf("expected missing to be JSON array, got %T (%v)", body["missing"], body["missing"])
+	}
 	probe, _ := body["server_probe"].(map[string]any)
 	if reach, _ := probe["reachable"].(bool); !reach {
 		t.Errorf("expected loopback probe reachable=true, got %+v", probe)
