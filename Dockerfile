@@ -34,6 +34,9 @@ RUN mkdir -p /out/go-bin /tmp/gopath; \
       "github.com/tomnomnom/assetfinder@latest" \
       "github.com/hakluke/hakrawler@latest" \
       "github.com/hahwul/dalfox/v2@latest" \
+      "github.com/jaeles-project/jaeles@latest" \
+      "github.com/quay/clair/v4/cmd/clair@latest" \
+      "github.com/kubescape/kubescape/v3@latest" \
       "github.com/ropnop/kerbrute@latest" \
       "github.com/jpillora/chisel@latest" \
       "github.com/nicocha30/ligolo-ng/cmd/proxy@latest" \
@@ -85,9 +88,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       wireshark-common tshark 2>/dev/null || true; \
     for pkg in \
-      masscan nbtscan arp-scan dirb hydra john medusa \
+      masscan hashcat nbtscan arp-scan dirb hydra john medusa \
       radare2 binwalk checksec xxd libimage-exiftool-perl foremost steghide outguess \
       smbclient ldap-utils dnsenum dnsrecon fierce \
+      libswitch-perl libwww-perl libtimedate-perl \
       testssl.sh sshuttle apktool aapt adb; do \
       DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg" \
         || echo "Note: apt skipped $pkg"; \
@@ -130,18 +134,20 @@ RUN mkdir -p /opt/uv-tools; \
       arjun \
       dirsearch \
       wafw00f \
+      wfuzz \
+      zapcli \
+      droopescan \
+      volatility3 \
       commix \
       semgrep \
       pwntools \
       ROPgadget \
       ropper \
-      patator \
       checkov \
       prowler \
       kube-hunter \
       pacu \
       scoutsuite \
-      theHarvester \
       sherlock-project \
       smbmap \
       certipy-ad \
@@ -149,8 +155,11 @@ RUN mkdir -p /opt/uv-tools; \
       impacket \
       frida-tools \
       objection \
-      xsser \
-      sstimap \
+      "git+https://github.com/laramies/theHarvester.git" \
+      "git+https://github.com/Tib3rius/AutoRecon.git" \
+      "git+https://github.com/lanjelot/patator.git" \
+      "git+https://github.com/vladko312/SSTImap.git" \
+      "git+https://github.com/epsylon/xsser.git" \
       "git+https://github.com/Pennyw0rth/NetExec.git" \
       "git+https://github.com/cddmp/enum4linux-ng.git" \
       "git+https://github.com/devanshbatham/ParamSpider.git"; do \
@@ -171,6 +180,7 @@ RUN mkdir -p /opt/uv-tools; \
       [ -e "/usr/local/bin/impacket-$b" ] || ln -sf "$imp_bin" "/usr/local/bin/impacket-$b"; \
     done; \
     [ -x /usr/local/bin/scoutsuite ] && [ ! -e /usr/local/bin/scout ] && ln -sf /usr/local/bin/scoutsuite /usr/local/bin/scout || true; \
+    [ -x /usr/local/bin/vol ] && [ ! -e /usr/local/bin/volatility ] && ln -sf /usr/local/bin/vol /usr/local/bin/volatility || true; \
     chmod -R a+rX /opt/uv-tools /usr/local/bin
 
 # Multi-arch GitHub security binaries (trivy, gitleaks, trufflehog, feroxbuster, kubescape, amass, terrascan, kube-bench) + scripts (nikto, Responder, jwt_tool, checksec, jadx) + Ruby gems
@@ -199,12 +209,25 @@ RUN set -e; \
     (fetch_gh_latest "kubescape/kubescape" "kubescape-${ARCH_GO}-ubuntu-latest$" /tmp/ghdl/kubescape && install -m 0755 /tmp/ghdl/kubescape /usr/local/bin/kubescape) || echo "Note: skipped kubescape"; \
     (fetch_gh_latest "tenable/terrascan" "Linux_${ARCH2}\\.tar\\.gz$" /tmp/ghdl/terra.tgz && tar -xzf /tmp/ghdl/terra.tgz -C /tmp/ghdl terrascan && install -m 0755 /tmp/ghdl/terrascan /usr/local/bin/terrascan) || echo "Note: skipped terrascan"; \
     (fetch_gh_latest "aquasecurity/kube-bench" "linux_${ARCH_GO}\\.tar\\.gz$" /tmp/ghdl/kb.tgz && tar -xzf /tmp/ghdl/kb.tgz -C /tmp/ghdl kube-bench && install -m 0755 /tmp/ghdl/kube-bench /usr/local/bin/kube-bench) || echo "Note: skipped kube-bench"; \
-    (fetch_gh_latest "owasp-amass/amass" "amass_[lL]inux_${ARCH_GO}\\.(zip|tar\\.gz)$" /tmp/ghdl/amass && { unzip -q -j -o /tmp/ghdl/amass "*/amass" -d /tmp/ghdl 2>/dev/null || tar -xzf /tmp/ghdl/amass -C /tmp/ghdl; } && find /tmp/ghdl -name amass -type f -exec install -m 0755 {} /usr/local/bin/amass \;) || echo "Note: skipped amass"; \
+    (fetch_gh_latest "owasp-amass/amass" "amass_[lL]inux_${ARCH_GO}\\.(zip|tar\\.gz)$" /tmp/ghdl/amass && mkdir -p /tmp/ghdl/amass_d && { unzip -q -o /tmp/ghdl/amass -d /tmp/ghdl/amass_d 2>/dev/null || tar -xzf /tmp/ghdl/amass -C /tmp/ghdl/amass_d; } && find /tmp/ghdl/amass_d -name amass -type f -exec install -m 0755 {} /usr/local/bin/amass \;) || echo "Note: skipped amass"; \
+    (fetch_gh_latest "Findomain/Findomain" "findomain-(linux|aarch64)\\.zip$|findomain-linux-${ARCH_GO}\\.zip$" /tmp/ghdl/findomain.zip && unzip -q -o /tmp/ghdl/findomain.zip -d /tmp/ghdl && install -m 0755 /tmp/ghdl/findomain /usr/local/bin/findomain) || echo "Note: skipped findomain"; \
+    (fetch_gh_latest "Sh1Yo/x8" "${ARCH2}.*linux-x8\\.(gz|tar\\.gz|zip)$" /tmp/ghdl/x8pkg && mkdir -p /tmp/ghdl/x8d && { gzip -dc /tmp/ghdl/x8pkg > /tmp/ghdl/x8d/x8 2>/dev/null || tar -xzf /tmp/ghdl/x8pkg -C /tmp/ghdl/x8d 2>/dev/null || unzip -q -o /tmp/ghdl/x8pkg -d /tmp/ghdl/x8d; } && find /tmp/ghdl/x8d -name x8 -type f -exec install -m 0755 {} /usr/local/bin/x8 \;) || echo "Note: skipped x8"; \
+    (fetch_gh_latest "Bee-San/RustScan" "${ARCH_GO}.*linux.*\\.(tar\\.gz|zip|deb)$|rustscan.*${ARCH_GO}\\.tar\\.gz$" /tmp/ghdl/rscan && mkdir -p /tmp/ghdl/rsd && { tar -xzf /tmp/ghdl/rscan -C /tmp/ghdl/rsd 2>/dev/null || unzip -q -o /tmp/ghdl/rscan -d /tmp/ghdl/rsd 2>/dev/null || dpkg-deb -x /tmp/ghdl/rscan /tmp/ghdl/rsd; } && find /tmp/ghdl/rsd -name rustscan -type f -exec install -m 0755 {} /usr/local/bin/rustscan \;) || echo "Note: skipped rustscan"; \
+    (fetch_gh_latest "io12/pwninit" "^pwninit$" /tmp/ghdl/pwninit && install -m 0755 /tmp/ghdl/pwninit /usr/local/bin/pwninit) || echo "Note: skipped pwninit"; \
     (fetch_gh_latest "skylot/jadx" "jadx-.*\\.zip$" /tmp/ghdl/jadx.zip && mkdir -p /opt/jadx && unzip -q -o /tmp/ghdl/jadx.zip -d /opt/jadx && ln -sf /opt/jadx/bin/jadx /usr/local/bin/jadx) || echo "Note: skipped jadx"; \
+    (git clone --depth 1 https://github.com/urbanadventurer/WhatWeb.git /opt/WhatWeb && chmod +x /opt/WhatWeb/whatweb && ln -sf /opt/WhatWeb/whatweb /usr/local/bin/whatweb) || echo "Note: skipped whatweb"; \
+    (command -v dirb >/dev/null 2>&1 || { git clone --depth 1 https://github.com/v0re/dirb.git /tmp/ghdl/dirb && cd /tmp/ghdl/dirb && chmod +x configure && ./configure --prefix=/usr/local && make && make install && mkdir -p /usr/share/dirb && cp -rn /tmp/ghdl/dirb/wordlists /usr/share/dirb/; }) || echo "Note: skipped dirb"; \
+    (git clone --depth 1 https://github.com/bwall/HashPump.git /tmp/ghdl/hashpump && cd /tmp/ghdl/hashpump && make && install -m 0755 hashpump /usr/local/bin/hashpump) || echo "Note: skipped hashpump"; \
     (git clone --depth 1 https://github.com/sullo/nikto.git /opt/nikto && chmod +x /opt/nikto/program/nikto.pl && ln -sf /opt/nikto/program/nikto.pl /usr/local/bin/nikto) || echo "Note: skipped nikto"; \
+    (git clone --depth 1 https://github.com/wireghoul/dotdotpwn.git /opt/dotdotpwn && chmod +x /opt/dotdotpwn/dotdotpwn.pl && ln -sf /opt/dotdotpwn/dotdotpwn.pl /usr/local/bin/dotdotpwn) || echo "Note: skipped dotdotpwn"; \
+    (git clone --depth 1 https://github.com/OWASP/joomscan.git /opt/joomscan && chmod +x /opt/joomscan/joomscan.pl && ln -sf /opt/joomscan/joomscan.pl /usr/local/bin/joomscan) || echo "Note: skipped joomscan"; \
+    (git clone --depth 1 https://github.com/CiscoCXSecurity/enum4linux.git /opt/enum4linux && chmod +x /opt/enum4linux/enum4linux.pl && ln -sf /opt/enum4linux/enum4linux.pl /usr/local/bin/enum4linux) || echo "Note: skipped enum4linux"; \
+    (git clone --depth 1 https://github.com/docker/docker-bench-security.git /opt/docker-bench-security && chmod +x /opt/docker-bench-security/docker-bench-security.sh && printf '#!/bin/sh\ncd /opt/docker-bench-security && exec sh /opt/docker-bench-security/docker-bench-security.sh "$@"\n' > /usr/local/bin/docker-bench-security && chmod +x /usr/local/bin/docker-bench-security) || echo "Note: skipped docker-bench-security"; \
+    (git clone --depth 1 https://github.com/duo-labs/cloudmapper.git /opt/cloudmapper && uv venv /opt/cloudmapper-venv --python python3 && ([ -f /opt/cloudmapper/requirements.txt ] && uv pip install --python /opt/cloudmapper-venv/bin/python3 -r /opt/cloudmapper/requirements.txt || true) && printf '#!/bin/sh\nexec /opt/cloudmapper-venv/bin/python3 /opt/cloudmapper/cloudmapper.py "$@"\n' > /usr/local/bin/cloudmapper && chmod +x /usr/local/bin/cloudmapper) || echo "Note: skipped cloudmapper"; \
     (git clone --depth 1 https://github.com/lgandx/Responder.git /opt/Responder && uv venv /opt/Responder-venv --python python3 && ([ -f /opt/Responder/requirements.txt ] && uv pip install --python /opt/Responder-venv/bin/python3 -r /opt/Responder/requirements.txt || true) && chmod +x /opt/Responder/Responder.py && printf '#!/bin/sh\nexec /opt/Responder-venv/bin/python3 /opt/Responder/Responder.py "$@"\n' > /usr/local/bin/responder && chmod +x /usr/local/bin/responder) || echo "Note: skipped Responder"; \
     (git clone --depth 1 https://github.com/ticarpi/jwt_tool.git /opt/jwt_tool && chmod +x /opt/jwt_tool/jwt_tool.py && printf '#!/bin/sh\nexec python3 /opt/jwt_tool/jwt_tool.py "$@"\n' > /usr/local/bin/jwt_tool && chmod +x /usr/local/bin/jwt_tool) || echo "Note: skipped jwt_tool"; \
     (command -v checksec >/dev/null 2>&1 || { curl -fsSL -o /usr/local/bin/checksec https://raw.githubusercontent.com/slimm609/checksec.sh/main/checksec && chmod +x /usr/local/bin/checksec; }) || echo "Note: skipped checksec"; \
+    [ -x /usr/local/bin/zapcli ] && [ ! -e /usr/local/bin/zap-cli ] && ln -sf /usr/local/bin/zapcli /usr/local/bin/zap-cli || true; \
     for gem_pkg in wpscan evil-winrm one_gadget zsteg; do \
       gem install "$gem_pkg" --no-document || echo "Note: gem skipped $gem_pkg"; \
     done; \
