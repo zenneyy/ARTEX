@@ -682,6 +682,13 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				return actool.Errorf("构建登录请求失败: " + err.Error()), nil
 			}
 			prepareSessionHTTPRequest(req, state, headers, false)
+			if mode == "form" && method == http.MethodPost {
+				refURL := a.URL
+				if strings.TrimSpace(refURL) == "" {
+					refURL = postURL
+				}
+				ApplyFormBrowserHeaders(req, refURL)
+			}
 
 			resp, err := reqClient.Do(req)
 			if err != nil {
@@ -717,6 +724,49 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 			}
 
 			formRejected := mode == "form" && LoginResponseRejected(resp.StatusCode, resp.Header, bodyBytes, pf)
+			pwFallbackUsed := false
+			pwDetail := ""
+			if mode == "form" && (formRejected || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+				refURL := a.URL
+				if strings.TrimSpace(refURL) == "" {
+					refURL = postURL
+				}
+				if pwRes, pwErr := RunPlaywrightFormLogin(ctx, PlaywrightFormLoginRequest{
+					LoginURL:      refURL,
+					Username:      user,
+					Password:      pass,
+					UsernameField: uf,
+					PasswordField: pf,
+					Proxy:         t.egressProxy,
+					TimeoutMS:     22000,
+				}); pwErr == nil && pwRes != nil && pwRes.OK {
+					pwFallbackUsed = true
+					pwDetail = pwRes.Detail
+					formRejected = false
+					pwCookies := pwRes.ToHTTPCookies()
+					if len(pwCookies) > 0 {
+						collected = mergeCookiesByName(collected, pwCookies)
+						cookieNames = cookieNames[:0]
+						for _, c := range collected {
+							cookieNames = append(cookieNames, c.Name)
+						}
+						targetHostURL := postURL
+						if pwRes.FinalURL != "" {
+							targetHostURL = pwRes.FinalURL
+						}
+						if uTarget, _ := url.Parse(targetHostURL); uTarget != nil {
+							if state.client != nil && state.client.Jar != nil {
+								state.client.Jar.SetCookies(uTarget, pwCookies)
+							}
+							state.mu.Lock()
+							state.cookies[uTarget.Host] = mergeCookiesByName(state.cookies[uTarget.Host], pwCookies)
+							state.mu.Unlock()
+							persistTaskSession(t.taskID, a.Session, state)
+						}
+					}
+				}
+			}
+
 			outcomeStatus := resp.StatusCode
 			if formRejected {
 				outcomeStatus = http.StatusUnauthorized
@@ -726,12 +776,16 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				"session":       a.Session,
 				"jar":           jarPath,
 				"status":        resp.StatusCode,
-				"authenticated": !formRejected && resp.StatusCode >= 200 && resp.StatusCode < 400,
+				"authenticated": !formRejected && (pwFallbackUsed || (resp.StatusCode >= 200 && resp.StatusCode < 400)),
 				"cookie_names":  cookieNames,
 				"body":          bodySnippet,
 				"body_sha256":   hex.EncodeToString(sum[:8]),
 				"auth_source":   authKindLabel,
 				"auth_mode":     mode,
+			}
+			if pwFallbackUsed {
+				res["browser_fallback"] = true
+				res["browser_detail"] = pwDetail
 			}
 			if formRejected {
 				res["login_form_rerendered"] = true
@@ -773,7 +827,66 @@ var (
 	reHTMLAttrSQ        = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*'([^']*)'`)
 	reHTMLAttrBare      = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*([^\s"'=<>` + "`" + `]+)`)
 	reHTMLPassInputTag  = regexp.MustCompile(`(?is)<input\b[^>]*type\s*=\s*["']?password["']?[^>]*>`)
+	reHTMLFehlerBlock   = regexp.MustCompile(`(?is)<div\b[^>]*\bid\s*=\s*["'](?:fehler|error|login[-_]?error|auth[-_]?error)["'][^>]*>(.*?)</div>`)
+	reHTMLAlertBlock    = regexp.MustCompile(`(?is)<(?:div|p|span)\b[^>]*\b(?:role\s*=\s*["']alert["']|class\s*=\s*["'][^"']*(?:alert-danger|error-message|login-error|wm-form-message--error)[^"']*["'])[^>]*>(.*?)</(?:div|p|span)>`)
+	reHTMLTagsStrip     = regexp.MustCompile(`(?is)<[^>]+>`)
 )
+
+// ApplyFormBrowserHeaders attaches same-origin Origin, Referer, and Accept headers
+// to HTML form POST requests when the caller did not specify them explicitly,
+// matching standard browser form submission behavior expected by CSRF/portal guards.
+func ApplyFormBrowserHeaders(req *http.Request, pageURL string) {
+	if req == nil {
+		return
+	}
+	ref := strings.TrimSpace(pageURL)
+	if ref == "" && req.URL != nil {
+		ref = req.URL.String()
+	}
+	if u, err := url.Parse(ref); err == nil && u != nil && u.Scheme != "" && u.Host != "" {
+		if req.Header.Get("Origin") == "" {
+			req.Header.Set("Origin", u.Scheme+"://"+u.Host)
+		}
+		if req.Header.Get("Referer") == "" {
+			req.Header.Set("Referer", ref)
+		}
+	}
+	if req.Header.Get("Accept") == "" {
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	}
+}
+
+// ExtractLoginErrorHint extracts a short, secret-free diagnostic hint (portal error
+// header or visible error banner text) from a rejected login response.
+func ExtractLoginErrorHint(headers http.Header, body []byte) string {
+	var parts []string
+	if headers != nil {
+		if v := strings.TrimSpace(headers.Get("X-Stdportal-Error")); v != "" {
+			parts = append(parts, "X-Stdportal-Error="+v)
+		}
+	}
+	if len(body) > 0 {
+		s := string(body)
+		cleanText := func(raw string) string {
+			t := html.UnescapeString(reHTMLTagsStrip.ReplaceAllString(raw, " "))
+			t = strings.Join(strings.Fields(t), " ")
+			if len([]rune(t)) > 140 {
+				t = string([]rune(t)[:140]) + "…"
+			}
+			return t
+		}
+		if m := reHTMLFehlerBlock.FindStringSubmatch(s); len(m) > 1 {
+			if msg := cleanText(m[1]); msg != "" {
+				parts = append(parts, msg)
+			}
+		} else if m := reHTMLAlertBlock.FindStringSubmatch(s); len(m) > 1 {
+			if msg := cleanText(m[1]); msg != "" && !strings.EqualFold(msg, "Eingabe erforderlich") {
+				parts = append(parts, msg)
+			}
+		}
+	}
+	return strings.Join(parts, " | ")
+}
 
 func parseHTMLAttrs(attrBlob string) map[string]string {
 	attrs := map[string]string{}
@@ -847,6 +960,10 @@ func PrepareFormLoginContext(
 	}
 
 	postURL := loginURL
+	preflightPageURL := loginURL
+	if resp.Request != nil && resp.Request.URL != nil {
+		preflightPageURL = resp.Request.URL.String()
+	}
 	formAttrs := parseHTMLAttrs(chosen[1])
 	if action := strings.TrimSpace(formAttrs["action"]); action != "" && action != "#" && !strings.HasPrefix(strings.ToLower(action), "javascript:") {
 		if baseU, bErr := url.Parse(loginURL); bErr == nil && baseU != nil {
@@ -895,6 +1012,15 @@ func PrepareFormLoginContext(
 		val := attrs["value"]
 		switch typ {
 		case "hidden":
+			// Portals such as Stadt Wien stdportal leave a hidden original-request-URL field empty
+			// in static HTML and assign window.location.href via inline JS before submit.
+			if val == "" && preflightPageURL != "" {
+				nl := strings.ToLower(name)
+				if strings.Contains(nl, "originalrequesturl") ||
+					(strings.Contains(bodyStr, "window.location.href") && attrs["id"] != "" && strings.Contains(bodyStr, attrs["id"])) {
+					val = preflightPageURL
+				}
+			}
 			addField(name, val)
 		case "submit", "image":
 			if !submitAdded && name != "" {

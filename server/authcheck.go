@@ -180,6 +180,9 @@ func runAuthCheck(cfg *db.TaskAuthConfig, proxyAddr, caCert string) authCheckRes
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", agent.DefaultTargetUserAgent)
 	}
+	if mode == "form" && strings.EqualFold(cfg.Method, http.MethodPost) {
+		agent.ApplyFormBrowserHeaders(req, cfg.LoginURL)
+	}
 	resp, err := client.Do(req)
 	res.ElapsedMS = time.Since(start).Milliseconds()
 	if err != nil {
@@ -201,9 +204,46 @@ func runAuthCheck(cfg *db.TaskAuthConfig, proxyAddr, caCert string) authCheckRes
 	}
 	res.Matched = statusOK && containsOK
 	res.OK = res.Matched
+
+	// Universal headless-browser fallback: when static HTTP form POST is rejected by
+	// JS-populated fields, SPAs, WAF JS cookies, or 2-step SSO portals, retry once in
+	// real headless Chromium via artex-runner without needing per-site HTML hacks.
+	if mode == "form" && !res.OK && (formRejected || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		if pwRes, pwErr := agent.RunPlaywrightFormLogin(context.Background(), agent.PlaywrightFormLoginRequest{
+			LoginURL:        cfg.LoginURL,
+			Username:        cfg.Username,
+			Password:        cfg.Password,
+			UsernameField:   cfg.UsernameField,
+			PasswordField:   cfg.PasswordField,
+			SuccessContains: cfg.SuccessContains,
+			Proxy:           proxyAddr,
+			TimeoutMS:       22000,
+		}); pwErr == nil && pwRes != nil {
+			res.ElapsedMS = time.Since(start).Milliseconds()
+			if pwRes.StatusCode > 0 {
+				res.StatusCode = pwRes.StatusCode
+			}
+			if pwRes.OK {
+				res.OK = true
+				res.Matched = true
+				res.Detail = pwRes.Detail
+				return res
+			}
+			if pwRes.Detail != "" {
+				res.Detail = pwRes.Detail
+				return res
+			}
+		}
+	}
+
 	switch {
 	case formRejected && !res.OK:
-		res.Detail = fmt.Sprintf("登录未通过：HTTP %d 响应仍返回登录表单或鉴权错误（未完成认证）", resp.StatusCode)
+		hint := agent.ExtractLoginErrorHint(resp.Header, body)
+		if hint != "" {
+			res.Detail = fmt.Sprintf("登录未通过：HTTP %d 响应仍返回登录表单或鉴权错误（%s）", resp.StatusCode, hint)
+		} else {
+			res.Detail = fmt.Sprintf("登录未通过：HTTP %d 响应仍返回登录表单或鉴权错误（未完成认证）", resp.StatusCode)
+		}
 	case res.OK && cfg.SuccessStatus > 0:
 		res.Detail = fmt.Sprintf("登录成功（HTTP %d，命中成功状态码）", resp.StatusCode)
 	case res.OK && cfg.SuccessContains != "":
