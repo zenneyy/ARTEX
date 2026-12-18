@@ -159,3 +159,62 @@ func TestRunAuthCheckTokenModes(t *testing.T) {
 		}
 	}
 }
+
+func TestRunAuthCheckPortalFormPreflightAnd200Rejection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			if r.Method == http.MethodGet {
+				http.SetCookie(w, &http.Cookie{Name: "pre_sid", Value: "init-1", Path: "/"})
+				_, _ = w.Write([]byte(`<form method="post" action="/login">
+					<input type="hidden" name="stdportal_PreventTsCreation" value="ok"/>
+					<input type="text" name="auth_uid"/>
+					<input type="password" name="auth_pwd"/>
+					<button type="submit" name="Senden" value="Anmelden">Anmelden</button>
+				</form>`))
+				return
+			}
+			_ = r.ParseForm()
+			cPre, err := r.Cookie("pre_sid")
+			if err != nil || cPre.Value != "init-1" ||
+				r.PostForm.Get("stdportal_PreventTsCreation") != "ok" ||
+				r.PostForm.Get("Senden") != "Anmelden" ||
+				r.PostForm.Get("auth_uid") != "alice" ||
+				r.PostForm.Get("auth_pwd") != "good" {
+				w.Header().Set("X-Stdportal-Error", "AUTHENTICATION_REQUIRED")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<form method="post"><input type="password" name="auth_pwd"/></form>`))
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "auth_sid", Value: "session-ok", Path: "/"})
+			http.Redirect(w, r, "/home", http.StatusFound)
+		case "/home":
+			cAuth, err := r.Cookie("auth_sid")
+			if err != nil || cAuth.Value != "session-ok" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("Logged in dashboard"))
+		}
+	}))
+	defer srv.Close()
+
+	good := &db.TaskAuthConfig{
+		Enabled: true, LoginURL: srv.URL + "/login", Method: "POST",
+		ContentType: "form", AuthMode: "form",
+		UsernameField: "auth_uid", PasswordField: "auth_pwd",
+		Username: "alice", Password: "good",
+	}
+	resGood := runAuthCheck(good, "", "")
+	if !resGood.OK || resGood.StatusCode != http.StatusOK {
+		t.Fatalf("expected portal form preflight login to succeed, got %+v", resGood)
+	}
+
+	bad := *good
+	bad.Password = "wrong"
+	resBad := runAuthCheck(&bad, "", "")
+	if resBad.OK {
+		t.Fatalf("expected HTTP 200 re-rendered login form to fail instead of false-passing: %+v", resBad)
+	}
+}

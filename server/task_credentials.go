@@ -246,7 +246,7 @@ func (s *Server) pgCheckTaskCredential(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "该凭据未启用或不存在")
 		return
 	}
-	res := runAuthCheck(cred.Config, s.m.ProxyAddr(), s.m.ProxyCACert())
+	res := runAuthCheck(cred.Config, s.m.AuthenticatedProxyAddrForTask(taskID), s.m.ProxyCACert())
 	fail := !res.OK && (res.StatusCode == 401 || res.StatusCode == 403 ||
 		(cred.Config.SuccessContains != "" && !res.Matched) ||
 		(cred.Config.SuccessStatus > 0 && res.StatusCode != cred.Config.SuccessStatus))
@@ -273,7 +273,7 @@ func (s *Server) applyTaskCredentialOutcome(ctx context.Context, c *db.TaskCrede
 	status := "failed"
 	note := ""
 	if ok {
-		status, failures, note = "ok", 0, ""
+		status, failures, note, detail = "ok", 0, "", ""
 		if c.FailureCount > 0 {
 			note = "凭据已恢复，失败计数清零"
 		}

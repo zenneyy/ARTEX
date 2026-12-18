@@ -126,3 +126,134 @@ func reqURL(t *testing.T, raw string) *url.URL {
 	}
 	return u
 }
+
+func TestSessionLoginFormPreflightCookiesHiddenAndRedirect(t *testing.T) {
+	var seenSecondarySubmit bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login":
+			if r.Method == http.MethodGet {
+				http.SetCookie(w, &http.Cookie{Name: "pre_sid", Value: "init-cookie-1", Path: "/"})
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				_, _ = w.Write([]byte(`<!doctype html><html><body>
+					<form id="loginForm" method="post" action="/login">
+						<input type="hidden" name="csrf_state" value="state-xyz"/>
+						<input type="text" name="auth_uid"/>
+						<input type="password" name="auth_pwd"/>
+						<button type="submit" name="Senden" value="Anmelden">Anmelden</button>
+						<button type="submit" name="start_eid" value="eid">ID</button>
+					</form></body></html>`))
+				return
+			}
+			_ = r.ParseForm()
+			if r.PostForm.Get("start_eid") != "" {
+				seenSecondarySubmit = true
+			}
+			cPre, err := r.Cookie("pre_sid")
+			if err != nil || cPre.Value != "init-cookie-1" ||
+				r.PostForm.Get("csrf_state") != "state-xyz" ||
+				r.PostForm.Get("Senden") != "Anmelden" ||
+				r.PostForm.Get("auth_uid") != "alice" ||
+				r.PostForm.Get("auth_pwd") != "goodpass" {
+				w.Header().Set("X-Stdportal-Error", "AUTHENTICATION_REQUIRED")
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<form id="loginForm"><input type="password" name="auth_pwd"/></form>`))
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "auth_sid", Value: "logged-in-999", Path: "/"})
+			http.Redirect(w, r, "/dashboard", http.StatusFound)
+		case "/dashboard":
+			cAuth, err := r.Cookie("auth_sid")
+			if err != nil || cAuth.Value != "logged-in-999" {
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte("missing auth cookie"))
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("Welcome Alice"))
+		}
+	}))
+	defer srv.Close()
+
+	workRoot := t.TempDir()
+	runDir := filepath.Join(workRoot, "tasks", "43", "i1")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { CleanupTaskSessions(43) })
+
+	ts := NewToolSet(nil, "worker")
+	ts.SetTaskID(43)
+	ts.SetRunDir(runDir)
+	if _, err := SetTaskBountyPolicy(43, guard.BountyScopePolicy{
+		ProgramName:     "form-preflight-test",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+	t.Cleanup(func() { CleanupTaskBountyGovernor(43) })
+
+	// Valid credentials: GET preflight -> POST hidden+cookie -> 302 Set-Cookie -> /dashboard
+	loginIn, _ := json.Marshal(map[string]any{
+		"session":    "portal_sess",
+		"url":        srv.URL + "/login",
+		"user_field": "auth_uid",
+		"pass_field": "auth_pwd",
+		"username":   "alice",
+		"password":   "goodpass",
+	})
+	res, err := ts.sessionLogin().Call(context.Background(), loginIn, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("session_login valid portal failed: err=%v out=%s", err, res.Flatten())
+	}
+	var out struct {
+		Status        int      `json:"status"`
+		Authenticated bool     `json:"authenticated"`
+		CookieNames   []string `json:"cookie_names"`
+		Body          string   `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("decode output: %v", err)
+	}
+	if seenSecondarySubmit {
+		t.Fatal("secondary submit button should not be submitted")
+	}
+	if !out.Authenticated || out.Status != http.StatusOK || !strings.Contains(out.Body, "Welcome Alice") {
+		t.Fatalf("expected authenticated dashboard after 302 redirect, got: %+v", out)
+	}
+	hasAuthCookie := false
+	for _, n := range out.CookieNames {
+		if n == "auth_sid" {
+			hasAuthCookie = true
+		}
+	}
+	if !hasAuthCookie {
+		t.Fatalf("expected auth_sid cookie captured across 302 redirect, got %+v", out.CookieNames)
+	}
+
+	// Bad credentials returning HTTP 200 login form + X-Stdportal-Error must report authenticated=false
+	badIn, _ := json.Marshal(map[string]any{
+		"session":    "portal_bad",
+		"url":        srv.URL + "/login",
+		"user_field": "auth_uid",
+		"pass_field": "auth_pwd",
+		"username":   "alice",
+		"password":   "wrong",
+	})
+	resBad, err := ts.sessionLogin().Call(context.Background(), badIn, nil)
+	if err != nil || resBad.IsError {
+		t.Fatalf("session_login bad call error: %v %s", err, resBad.Flatten())
+	}
+	var badOut struct {
+		Authenticated bool `json:"authenticated"`
+		Rerendered    bool `json:"login_form_rerendered"`
+	}
+	if err := json.Unmarshal([]byte(resBad.Flatten()), &badOut); err != nil {
+		t.Fatalf("decode bad output: %v", err)
+	}
+	if badOut.Authenticated || !badOut.Rerendered {
+		t.Fatalf("expected failed form login to report authenticated=false & login_form_rerendered=true, got: %+v", badOut)
+	}
+}

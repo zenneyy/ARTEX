@@ -7,11 +7,13 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -563,6 +565,35 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				}
 			}
 
+			state := getTaskSessionClientForRun(t.taskID, t.runDir, a.Session, 20*time.Second, proxyURL)
+			state.mu.Lock()
+			reqClient := *state.client
+			state.mu.Unlock()
+			reqClient.Timeout = 20 * time.Second
+
+			explicitMap := map[string]string{}
+			for _, kv := range strings.Split(a.ExtraFields, "&") {
+				k, v, ok := strings.Cut(kv, "=")
+				if ok && strings.TrimSpace(k) != "" {
+					explicitMap[strings.TrimSpace(k)] = v
+				}
+			}
+			postURL := rawURL
+			var autoFormFields map[string]string
+			if mode == "form" && method == http.MethodPost {
+				postURL, autoFormFields = PrepareFormLoginContext(ctx, &reqClient, rawURL, uf, pf, explicitMap, headers)
+				if postURL != rawURL {
+					if allowed, reason := t.authorizeWebTarget(ctx, postURL); !allowed {
+						return toolError("【范围安全拦截】" + reason), nil
+					}
+					if proxyURL != "" {
+						if err := verifyProxiedTargetIPs(ctx, t.taskID, postURL); err != nil {
+							return toolError("【代理目标 SSRF 拦截】" + err.Error()), nil
+						}
+					}
+				}
+			}
+
 			var bodyStr string
 			switch mode {
 			case "json":
@@ -576,11 +607,8 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				if token != "" {
 					obj["token"] = token
 				}
-				for _, kv := range strings.Split(a.ExtraFields, "&") {
-					k, v, ok := strings.Cut(kv, "=")
-					if ok && strings.TrimSpace(k) != "" {
-						obj[strings.TrimSpace(k)] = v
-					}
+				for k, v := range explicitMap {
+					obj[k] = v
 				}
 				b, _ := json.Marshal(obj)
 				bodyStr = string(b)
@@ -615,6 +643,9 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				headers["Cookie"] = val
 			default: // form
 				vals := url.Values{}
+				for k, v := range autoFormFields {
+					vals.Set(k, v)
+				}
 				if user != "" {
 					vals.Set(uf, user)
 				}
@@ -624,30 +655,22 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				if token != "" {
 					vals.Set("token", token)
 				}
-				for _, kv := range strings.Split(a.ExtraFields, "&") {
-					k, v, ok := strings.Cut(kv, "=")
-					if ok && strings.TrimSpace(k) != "" {
-						vals.Set(strings.TrimSpace(k), v)
-					}
+				for k, v := range explicitMap {
+					vals.Set(k, v)
 				}
 				bodyStr = vals.Encode()
 				headers["Content-Type"] = "application/x-www-form-urlencoded"
 			}
 
-			state := getTaskSessionClientForRun(t.taskID, t.runDir, a.Session, 20*time.Second, proxyURL)
 			var reqBody io.Reader
 			if bodyStr != "" && method != "GET" && method != "HEAD" {
 				reqBody = strings.NewReader(bodyStr)
 			}
-			req, err := http.NewRequestWithContext(ctx, method, rawURL, reqBody)
+			req, err := http.NewRequestWithContext(ctx, method, postURL, reqBody)
 			if err != nil {
 				return actool.Errorf("构建登录请求失败: " + err.Error()), nil
 			}
 			prepareSessionHTTPRequest(req, state, headers, false)
-			state.mu.Lock()
-			reqClient := *state.client
-			state.mu.Unlock()
-			reqClient.Timeout = 20 * time.Second
 
 			resp, err := reqClient.Do(req)
 			if err != nil {
@@ -660,43 +683,66 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				bodySnippet = bodySnippet[:2000] + "…"
 			}
 			sum := sha256.Sum256(bodyBytes)
-			cookieNames := make([]string, 0, len(resp.Cookies()))
-			for _, c := range resp.Cookies() {
+
+			var collected []*http.Cookie
+			collected = mergeCookiesByName(collected, resp.Cookies())
+			if state.client != nil && state.client.Jar != nil {
+				if uPost, _ := url.Parse(postURL); uPost != nil {
+					collected = mergeCookiesByName(collected, state.client.Jar.Cookies(uPost))
+				}
+				if resp.Request != nil && resp.Request.URL != nil {
+					collected = mergeCookiesByName(collected, state.client.Jar.Cookies(resp.Request.URL))
+				}
+			}
+			cookieNames := make([]string, 0, len(collected))
+			for _, c := range collected {
 				cookieNames = append(cookieNames, c.Name)
 			}
-			if u, _ := url.Parse(rawURL); u != nil && len(resp.Cookies()) > 0 {
+			if u, _ := url.Parse(postURL); u != nil && len(collected) > 0 {
 				state.mu.Lock()
-				state.cookies[u.Host] = append(state.cookies[u.Host], resp.Cookies()...)
+				state.cookies[u.Host] = mergeCookiesByName(state.cookies[u.Host], collected)
 				state.mu.Unlock()
 				persistTaskSession(t.taskID, a.Session, state)
 			}
 
+			formRejected := mode == "form" && LoginResponseRejected(resp.StatusCode, resp.Header, bodyBytes, pf)
+			outcomeStatus := resp.StatusCode
+			if formRejected {
+				outcomeStatus = http.StatusUnauthorized
+			}
+
 			res := map[string]any{
-				"session":      a.Session,
-				"jar":          jarPath,
-				"status":       resp.StatusCode,
-				"cookie_names": cookieNames,
-				"body":         bodySnippet,
-				"body_sha256":  hex.EncodeToString(sum[:8]),
-				"auth_source":  authKindLabel,
-				"auth_mode":    mode,
+				"session":       a.Session,
+				"jar":           jarPath,
+				"status":        resp.StatusCode,
+				"authenticated": !formRejected && resp.StatusCode >= 200 && resp.StatusCode < 400,
+				"cookie_names":  cookieNames,
+				"body":          bodySnippet,
+				"body_sha256":   hex.EncodeToString(sum[:8]),
+				"auth_source":   authKindLabel,
+				"auth_mode":     mode,
+			}
+			if formRejected {
+				res["login_form_rerendered"] = true
 			}
 			if taskCred != nil && t.taskCredResolver != nil {
-				if note, rerr := t.taskCredResolver.RecordTaskCredentialLogin(ctx, t.taskID, taskCred.ID, resp.StatusCode); rerr != nil {
+				if note, rerr := t.taskCredResolver.RecordTaskCredentialLogin(ctx, t.taskID, taskCred.ID, outcomeStatus); rerr != nil {
 					res["credential_health_note"] = "凭据健康状态回写失败：" + rerr.Error()
 				} else if note != "" {
 					res["credential_health_note"] = note
 				}
 			}
-			if len(cookieNames) == 0 {
+			if formRejected {
+				res["note"] = "POST 返回 HTTP 200 但响应仍包含登录表单或鉴权错误头（未真正登录成功），请检查表单字段、额外隐藏参数或改用 Cookie / Browser Login。"
+			} else if len(cookieNames) == 0 {
 				res["note"] = "响应没有 Set-Cookie：可能是 token 走响应体的系统，请从 body 提取 token 后通过 http_request headers 注入；或检查登录是否失败。"
 			} else {
 				res["note"] = "会话已写入任务级 Netscape cookie jar；后续 http_request(session=同名) 与 curl -b/-c 自动共用此登录态。"
 			}
 			if breakerKey != "" {
-				switch classifyLoginOutcome(resp.StatusCode) {
+				switch classifyLoginOutcome(outcomeStatus) {
 				case "failure":
-					if note := loginBreakerRecordFailure(breakerKey, breakerHash, resp.StatusCode); note != "" {
+					if note := loginBreakerRecordFailure(breakerKey, breakerHash, outcomeStatus); note != "" {
 						res["note"] = res["note"].(string) + "\n" + note
 					}
 				case "success":
@@ -706,4 +752,188 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 			return jsonResult(res)
 		},
 	)
+}
+
+var (
+	reHTMLFormBlock     = regexp.MustCompile(`(?is)<form\b([^>]*)>(.*?)</form>`)
+	reHTMLInputTag      = regexp.MustCompile(`(?is)<input\b([^>]*)>`)
+	reHTMLButtonTag     = regexp.MustCompile(`(?is)<button\b([^>]*)>`)
+	reHTMLAttrDQ        = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*"([^"]*)"`)
+	reHTMLAttrSQ        = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*'([^']*)'`)
+	reHTMLAttrBare      = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*([^\s"'=<>` + "`" + `]+)`)
+	reHTMLPassInputTag  = regexp.MustCompile(`(?is)<input\b[^>]*type\s*=\s*["']?password["']?[^>]*>`)
+)
+
+func parseHTMLAttrs(attrBlob string) map[string]string {
+	attrs := map[string]string{}
+	for _, m := range reHTMLAttrBare.FindAllStringSubmatch(attrBlob, -1) {
+		attrs[strings.ToLower(m[1])] = html.UnescapeString(m[2])
+	}
+	for _, m := range reHTMLAttrSQ.FindAllStringSubmatch(attrBlob, -1) {
+		attrs[strings.ToLower(m[1])] = html.UnescapeString(m[2])
+	}
+	for _, m := range reHTMLAttrDQ.FindAllStringSubmatch(attrBlob, -1) {
+		attrs[strings.ToLower(m[1])] = html.UnescapeString(m[2])
+	}
+	return attrs
+}
+
+// PrepareFormLoginContext performs a pre-login GET via client (populating any initial
+// session/WAF cookies into client.Jar) and extracts hidden inputs + the primary submit
+// button + same-origin form action from the target HTML login form.
+func PrepareFormLoginContext(
+	ctx context.Context,
+	client *http.Client,
+	loginURL, userField, passField string,
+	explicitFields, customHeaders map[string]string,
+) (string, map[string]string) {
+	if client == nil || strings.TrimSpace(loginURL) == "" {
+		return loginURL, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	getCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(getCtx, http.MethodGet, loginURL, nil)
+	if err != nil {
+		return loginURL, nil
+	}
+	for k, v := range customHeaders {
+		kl := strings.ToLower(strings.TrimSpace(k))
+		if kl == "content-type" || kl == "content-length" || kl == "host" {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", DefaultTargetUserAgent)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return loginURL, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return loginURL, nil
+	}
+	bodyBytes, _, _ := readBoundedHTTPBody(resp, 512*1024, 2*time.Second)
+	bodyStr := string(bodyBytes)
+	forms := reHTMLFormBlock.FindAllStringSubmatch(bodyStr, 10)
+	if len(forms) == 0 {
+		return loginURL, nil
+	}
+
+	chosen := forms[0]
+	for _, f := range forms {
+		fb := f[2]
+		if reHTMLPassInputTag.MatchString(fb) ||
+			(userField != "" && strings.Contains(fb, userField)) ||
+			(passField != "" && strings.Contains(fb, passField)) {
+			chosen = f
+			break
+		}
+	}
+
+	postURL := loginURL
+	formAttrs := parseHTMLAttrs(chosen[1])
+	if action := strings.TrimSpace(formAttrs["action"]); action != "" && action != "#" && !strings.HasPrefix(strings.ToLower(action), "javascript:") {
+		if baseU, bErr := url.Parse(loginURL); bErr == nil && baseU != nil {
+			refU := baseU
+			if resp.Request != nil && resp.Request.URL != nil {
+				refU = resp.Request.URL
+			}
+			if resolved, rErr := refU.Parse(action); rErr == nil &&
+				strings.EqualFold(resolved.Scheme, baseU.Scheme) &&
+				strings.EqualFold(resolved.Host, baseU.Host) {
+				postURL = resolved.String()
+			}
+		}
+	}
+
+	skip := map[string]bool{}
+	if u := strings.TrimSpace(userField); u != "" {
+		skip[u] = true
+	}
+	if p := strings.TrimSpace(passField); p != "" {
+		skip[p] = true
+	}
+	for k := range explicitFields {
+		if tk := strings.TrimSpace(k); tk != "" {
+			skip[tk] = true
+		}
+	}
+
+	extracted := map[string]string{}
+	addField := func(name, val string) {
+		name = strings.TrimSpace(name)
+		if name == "" || skip[name] {
+			return
+		}
+		if _, exists := extracted[name]; !exists {
+			extracted[name] = val
+		}
+	}
+
+	formBody := chosen[2]
+	submitAdded := false
+	for _, m := range reHTMLInputTag.FindAllStringSubmatch(formBody, -1) {
+		attrs := parseHTMLAttrs(m[1])
+		typ := strings.ToLower(strings.TrimSpace(attrs["type"]))
+		name := strings.TrimSpace(attrs["name"])
+		val := attrs["value"]
+		switch typ {
+		case "hidden":
+			addField(name, val)
+		case "submit", "image":
+			if !submitAdded && name != "" {
+				addField(name, val)
+				submitAdded = true
+			}
+		}
+	}
+	if !submitAdded {
+		for _, m := range reHTMLButtonTag.FindAllStringSubmatch(formBody, -1) {
+			attrs := parseHTMLAttrs(m[1])
+			typ := strings.ToLower(strings.TrimSpace(attrs["type"]))
+			name := strings.TrimSpace(attrs["name"])
+			if (typ == "" || typ == "submit") && name != "" {
+				addField(name, attrs["value"])
+				break
+			}
+		}
+	}
+	if len(extracted) == 0 {
+		return postURL, nil
+	}
+	return postURL, extracted
+}
+
+// LoginResponseRejected detects portals that respond HTTP 200 to failed logins while
+// returning an auth-required header or re-rendering an HTML login form with a password input.
+func LoginResponseRejected(statusCode int, headers http.Header, body []byte, passwordField string) bool {
+	if headers != nil {
+		if strings.Contains(strings.ToUpper(headers.Get("X-Stdportal-Error")), "AUTH") {
+			return true
+		}
+	}
+	if statusCode != http.StatusOK || len(body) == 0 {
+		return false
+	}
+	s := string(body)
+	if !reHTMLFormBlock.MatchString(s) {
+		return false
+	}
+	if reHTMLPassInputTag.MatchString(s) {
+		return true
+	}
+	if pf := strings.TrimSpace(passwordField); pf != "" {
+		for _, m := range reHTMLInputTag.FindAllStringSubmatch(s, -1) {
+			attrs := parseHTMLAttrs(m[1])
+			if strings.EqualFold(strings.TrimSpace(attrs["name"]), pf) {
+				return true
+			}
+		}
+	}
+	return false
 }

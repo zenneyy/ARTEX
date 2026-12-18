@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/tls"
@@ -12,12 +13,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 )
@@ -93,11 +96,29 @@ func runAuthCheck(cfg *db.TaskAuthConfig, proxyAddr, caCert string) authCheckRes
 		}
 	}
 
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: proxyTransport(proxyAddr, caCert),
+		Jar:       jar,
+	}
+
+	targetURL := cfg.LoginURL
+	if mode == "form" && !strings.EqualFold(strings.TrimSpace(cfg.ContentType), "json") && !strings.EqualFold(cfg.Method, "GET") {
+		var autoFields map[string]string
+		targetURL, autoFields = agent.PrepareFormLoginContext(context.Background(), client, cfg.LoginURL, cfg.UsernameField, cfg.PasswordField, fields, cfg.Headers)
+		for k, v := range autoFields {
+			if _, exists := fields[k]; !exists {
+				fields[k] = v
+			}
+		}
+	}
+
 	var req *http.Request
 	var err error
 	switch mode {
 	case "basic":
-		req, err = http.NewRequest(cfg.Method, cfg.LoginURL, nil)
+		req, err = http.NewRequest(cfg.Method, targetURL, nil)
 		if err == nil {
 			if cfg.Token != "" && cfg.Username == "" {
 				req.Header.Set("Authorization", "Basic "+cfg.Token)
@@ -106,12 +127,12 @@ func runAuthCheck(cfg *db.TaskAuthConfig, proxyAddr, caCert string) authCheckRes
 			}
 		}
 	case "bearer":
-		req, err = http.NewRequest(cfg.Method, cfg.LoginURL, nil)
+		req, err = http.NewRequest(cfg.Method, targetURL, nil)
 		if err == nil {
 			req.Header.Set("Authorization", "Bearer "+cfg.Token)
 		}
 	case "cookie":
-		req, err = http.NewRequest(cfg.Method, cfg.LoginURL, nil)
+		req, err = http.NewRequest(cfg.Method, targetURL, nil)
 		if err == nil {
 			tok := cfg.Token
 			if !strings.Contains(tok, "=") {
@@ -125,7 +146,7 @@ func runAuthCheck(cfg *db.TaskAuthConfig, proxyAddr, caCert string) authCheckRes
 			for k, v := range fields {
 				q.Set(k, v)
 			}
-			u := cfg.LoginURL
+			u := targetURL
 			if strings.Contains(u, "?") {
 				u += "&" + q.Encode()
 			} else {
@@ -137,13 +158,13 @@ func runAuthCheck(cfg *db.TaskAuthConfig, proxyAddr, caCert string) authCheckRes
 			for k, v := range fields {
 				form.Set(k, v)
 			}
-			req, err = http.NewRequest(http.MethodPost, cfg.LoginURL, strings.NewReader(form.Encode()))
+			req, err = http.NewRequest(http.MethodPost, targetURL, strings.NewReader(form.Encode()))
 			if err == nil {
 				req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			}
 		} else {
 			body, _ := json.Marshal(fields)
-			req, err = http.NewRequest(http.MethodPost, cfg.LoginURL, bytes.NewReader(body))
+			req, err = http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(body))
 			if err == nil {
 				req.Header.Set("Content-Type", "application/json")
 			}
@@ -156,9 +177,8 @@ func runAuthCheck(cfg *db.TaskAuthConfig, proxyAddr, caCert string) authCheckRes
 	for k, v := range cfg.Headers {
 		req.Header.Set(k, v)
 	}
-	client := &http.Client{
-		Timeout:   10 * time.Second,
-		Transport: proxyTransport(proxyAddr, caCert),
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", agent.DefaultTargetUserAgent)
 	}
 	resp, err := client.Do(req)
 	res.ElapsedMS = time.Since(start).Milliseconds()
@@ -170,14 +190,20 @@ func runAuthCheck(cfg *db.TaskAuthConfig, proxyAddr, caCert string) authCheckRes
 	res.StatusCode = resp.StatusCode
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 
+	formRejected := (mode == "form") && agent.LoginResponseRejected(resp.StatusCode, resp.Header, body, cfg.PasswordField)
 	statusOK := cfg.SuccessStatus == 0 || resp.StatusCode == cfg.SuccessStatus
 	if cfg.SuccessStatus == 0 {
 		statusOK = resp.StatusCode >= 200 && resp.StatusCode < 400
 	}
 	containsOK := cfg.SuccessContains == "" || strings.Contains(string(body), cfg.SuccessContains)
+	if formRejected && cfg.SuccessContains == "" && cfg.SuccessStatus == 0 {
+		statusOK = false
+	}
 	res.Matched = statusOK && containsOK
 	res.OK = res.Matched
 	switch {
+	case formRejected && !res.OK:
+		res.Detail = fmt.Sprintf("登录未通过：HTTP %d 响应仍返回登录表单或鉴权错误（未完成认证）", resp.StatusCode)
 	case res.OK && cfg.SuccessStatus > 0:
 		res.Detail = fmt.Sprintf("登录成功（HTTP %d，命中成功状态码）", resp.StatusCode)
 	case res.OK && cfg.SuccessContains != "":
@@ -214,7 +240,7 @@ func (s *Server) taskAuthCheck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "该任务未配置登录凭据")
 		return
 	}
-	writeJSON(w, 200, runAuthCheck(t.AuthConfig, s.m.ProxyAddr(), s.m.ProxyCACert()))
+	writeJSON(w, 200, runAuthCheck(t.AuthConfig, s.m.AuthenticatedProxyAddrForTask(id), s.m.ProxyCACert()))
 }
 
 func proxyTransport(addr, caFile string) *http.Transport {
