@@ -42,8 +42,8 @@ type PlatformTaxonomy struct {
 	DefaultSelectedIDs   []string           `json:"default_selected_ids,omitempty"`
 }
 
-// NormalizeProgramSeverity maps critical/high/medium/low and P1..P4 aliases to
-// ARTEX canonical severities. P5/informative is rejected as a reportable floor.
+// NormalizeProgramSeverity maps critical/high/medium/low/info and P1..P5 aliases to
+// ARTEX canonical severities.
 func NormalizeProgramSeverity(raw string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "critical", "p1":
@@ -54,9 +54,31 @@ func NormalizeProgramSeverity(raw string) (string, bool) {
 		return SeverityMedium, true
 	case "low", "p4":
 		return SeverityLow, true
+	case "info", "informative", "p5":
+		return "info", true
 	default:
 		return "", false
 	}
+}
+
+// AllowsInformative reports whether the operator explicitly enabled Informative (P5) reporting.
+func (p *ProgramProfile) AllowsInformative() bool {
+	if p == nil {
+		return false
+	}
+	for _, s := range p.AllowedSeverities {
+		if norm, ok := NormalizeProgramSeverity(s); ok && norm == "info" {
+			return true
+		}
+	}
+	if p.Platform == "bugcrowd" {
+		for _, c := range p.AllowedTaxonomyCategories {
+			if strings.EqualFold(strings.TrimSpace(c), "P5") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // SeverityRank returns a numeric severity rank (critical=4, high=3, medium=2, low=1, other=0).
@@ -134,6 +156,7 @@ func (p *ProgramProfile) EffectiveAllowedSeverities() map[string]bool {
 				tierAllowed[SeverityLow] = true
 			case "P5":
 				hasTierCat = true
+				tierAllowed["info"] = true
 			}
 		}
 		if hasTierCat {

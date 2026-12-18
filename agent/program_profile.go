@@ -144,7 +144,7 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 	}
 	if allowedSev := p.EffectiveAllowedSeverities(); allowedSev != nil {
 		var list []string
-		for _, s := range []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow} {
+		for _, s := range []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"} {
 			if allowedSev[s] {
 				list = append(list, fmt.Sprintf("%s(%s)", s, db.BugcrowdPriorityForSeverity(s)))
 			}
@@ -199,7 +199,7 @@ func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
 	}
 	if allowedSev := p.EffectiveAllowedSeverities(); allowedSev != nil {
 		var list []string
-		for _, s := range []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow} {
+		for _, s := range []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"} {
 			if allowedSev[s] {
 				list = append(list, fmt.Sprintf("%s/%s", s, db.BugcrowdPriorityForSeverity(s)))
 			}

@@ -144,6 +144,9 @@ func assetsOverlap(a, b []int64) bool {
 }
 
 func isPublicNonSensitiveDisclosureFP(c findingAuditCandidate) (bool, string) {
+	if c.ProgramProfile != nil && c.ProgramProfile.AllowsInformative() {
+		return false, ""
+	}
 	sev := strings.ToLower(strings.TrimSpace(c.Severity))
 	if sev != db.SeverityMedium && sev != db.SeverityHigh && sev != db.SeverityCritical {
 		return false, ""

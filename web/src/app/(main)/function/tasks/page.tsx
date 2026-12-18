@@ -3564,7 +3564,7 @@ function CreateTaskSheet({
   const [progPlatform, setProgPlatform] = React.useState("");
   const [progHandle, setProgHandle] = React.useState("");
   const [progTaxonomyCats, setProgTaxonomyCats] = React.useState<string[]>([]);
-  const [progMinSeverity, setProgMinSeverity] = React.useState("");
+  const [progAllowedSeverities, setProgAllowedSeverities] = React.useState<string[]>([]);
   const [progExcludedVulns, setProgExcludedVulns] = React.useState("");
   const [progStrictTaxonomy, setProgStrictTaxonomy] = React.useState(false);
   const [progRPS, setProgRPS] = React.useState("");
@@ -3664,7 +3664,7 @@ function CreateTaskSheet({
         ...(progPlatform.trim() ? { platform: progPlatform.trim() } : {}),
         ...(progHandle.trim() ? { handle: progHandle.trim() } : {}),
         ...(progTaxonomyCats.length ? { allowed_taxonomy_categories: progTaxonomyCats } : {}),
-        ...(progMinSeverity.trim() ? { min_report_severity: progMinSeverity.trim() } : {}),
+        ...(progAllowedSeverities.length ? { allowed_severities: progAllowedSeverities } : {}),
         ...(splitLines(progExcludedVulns).length ? { excluded_vuln_classes: splitLines(progExcludedVulns) } : {}),
         ...(progStrictTaxonomy ? { strict_taxonomy: true } : {}),
         ...(splitLines(progExcluded).length ? { excluded: splitLines(progExcluded) } : {}),
@@ -3727,7 +3727,7 @@ function CreateTaskSheet({
       setProgPlatform("");
       setProgHandle("");
       setProgTaxonomyCats([]);
-      setProgMinSeverity("");
+      setProgAllowedSeverities([]);
       setProgExcludedVulns("");
       setProgStrictTaxonomy(false);
       setCredSlots(createInitialTwoAccountDrafts());
@@ -4116,14 +4116,14 @@ function CreateTaskSheet({
                   value={{
                     platform: progPlatform,
                     allowedTaxonomyCategories: progTaxonomyCats,
-                    minReportSeverity: progMinSeverity,
+                    allowedSeverities: progAllowedSeverities,
                     excludedVulnClasses: progExcludedVulns,
                     strictTaxonomy: progStrictTaxonomy,
                   }}
                   onChange={(next) => {
                     setProgPlatform(next.platform);
                     setProgTaxonomyCats(next.allowedTaxonomyCategories);
-                    setProgMinSeverity(next.minReportSeverity);
+                    setProgAllowedSeverities(next.allowedSeverities);
                     setProgExcludedVulns(next.excludedVulnClasses);
                     setProgStrictTaxonomy(next.strictTaxonomy);
                   }}

@@ -42,7 +42,11 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ArtifactDataViewerDialog } from "@/components/artifact-data-viewer";
-import { ProgramTaxonomySelector } from "@/components/program-taxonomy-selector";
+import {
+  deriveAllowedSeverities,
+  ProgramTaxonomySelector,
+  SEVERITY_OPTIONS,
+} from "@/components/program-taxonomy-selector";
 import { TaskCredentialDialog } from "@/components/task-credential-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -1425,14 +1429,14 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     timezone: string;
     maxConcurrent: string;
     allowedTaxonomyCategories: string[];
-    minReportSeverity: string;
+    allowedSeverities: string[];
     excludedVulnClasses: string;
     strictTaxonomy: boolean;
   };
   const empty: Form = {
     platform: "", handle: "", scope: "", excluded: "", scanners: "", rps: "", dryRun: false, allowRace: false,
     allowedHosts: "", deniedHosts: "", windowStart: "", windowEnd: "", timezone: "", maxConcurrent: "",
-    allowedTaxonomyCategories: [], minReportSeverity: "", excludedVulnClasses: "", strictTaxonomy: false,
+    allowedTaxonomyCategories: [], allowedSeverities: [], excludedVulnClasses: "", strictTaxonomy: false,
   };
   const fromProfile = (p: ProgramProfile | null): Form => ({
     platform: p?.platform ?? "",
@@ -1450,7 +1454,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     timezone: p?.timezone ?? "",
     maxConcurrent: p?.max_concurrent ? String(p.max_concurrent) : "",
     allowedTaxonomyCategories: p?.allowed_taxonomy_categories ?? [],
-    minReportSeverity: p?.min_report_severity ?? "",
+    allowedSeverities: deriveAllowedSeverities(p?.allowed_severities, p?.min_report_severity),
     excludedVulnClasses: (p?.excluded_vuln_classes ?? []).join(", "),
     strictTaxonomy: !!p?.strict_taxonomy,
   });
@@ -1519,7 +1523,8 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
       timezone: form.timezone.trim(),
       max_concurrent: maxConcurrent,
       allowed_taxonomy_categories: form.allowedTaxonomyCategories,
-      min_report_severity: form.minReportSeverity.trim(),
+      allowed_severities: form.allowedSeverities,
+      min_report_severity: "",
       excluded_vuln_classes: splitList(form.excludedVulnClasses),
       strict_taxonomy: form.strictTaxonomy,
     });
@@ -1529,7 +1534,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     saved.excluded?.length || saved.scanners_allowed?.length || saved.allow_race || saved.dry_run ||
     saved.rps || saved.allowed_hosts?.length || saved.denied_hosts?.length ||
     saved.window_start || saved.max_concurrent || saved.allowed_taxonomy_categories?.length ||
-    saved.min_report_severity || saved.excluded_vuln_classes?.length || saved.strict_taxonomy);
+    saved.allowed_severities?.length || saved.min_report_severity || saved.excluded_vuln_classes?.length || saved.strict_taxonomy);
   const platformLabel: Record<string, string> = {
     hackerone: "HackerOne", bugcrowd: "Bugcrowd", intigriti: "Intigriti", yeswehack: "YesWeHack", other: "其他",
   };
@@ -1547,9 +1552,14 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                 {saved?.allowed_taxonomy_categories?.length ? (
                   <Badge variant="outline">VRT {saved.allowed_taxonomy_categories.length} 类</Badge>
                 ) : null}
-                {saved?.min_report_severity ? (
-                  <Badge variant="outline">≥ {saved.min_report_severity}</Badge>
-                ) : null}
+                {(() => {
+                  const sevs = deriveAllowedSeverities(saved?.allowed_severities, saved?.min_report_severity);
+                  if (!sevs.length) return null;
+                  const tiers = sevs
+                    .map((id) => SEVERITY_OPTIONS.find((o) => o.id === id)?.tier ?? id)
+                    .join("/");
+                  return <Badge variant="outline">{tiers}</Badge>;
+                })()}
                 {saved?.handle ? <span className="text-muted-foreground text-sm">{saved.handle}</span> : null}
                 {saved?.rps ? <Badge variant="secondary">{saved.rps} req/s</Badge> : null}
                 {saved?.dry_run ? <Badge variant="destructive">dry-run</Badge> : null}
@@ -1577,7 +1587,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
               value={{
                 platform: form.platform,
                 allowedTaxonomyCategories: form.allowedTaxonomyCategories,
-                minReportSeverity: form.minReportSeverity,
+                allowedSeverities: form.allowedSeverities,
                 excludedVulnClasses: form.excludedVulnClasses,
                 strictTaxonomy: form.strictTaxonomy,
               }}
@@ -1586,7 +1596,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                   ...form,
                   platform: next.platform,
                   allowedTaxonomyCategories: next.allowedTaxonomyCategories,
-                  minReportSeverity: next.minReportSeverity,
+                  allowedSeverities: next.allowedSeverities,
                   excludedVulnClasses: next.excludedVulnClasses,
                   strictTaxonomy: next.strictTaxonomy,
                 })

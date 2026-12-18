@@ -32,10 +32,48 @@ function loadTaxonomies(): Promise<PlatformTaxonomy[]> {
   return inflightTaxonomies;
 }
 
+export const SEVERITY_OPTIONS: {
+  id: string;
+  label: string;
+  tier: string;
+  dotClass: string;
+}[] = [
+  { id: "critical", label: "Critical", tier: "P1", dotClass: "bg-red-500" },
+  { id: "high", label: "High", tier: "P2", dotClass: "bg-orange-500" },
+  { id: "medium", label: "Medium", tier: "P3", dotClass: "bg-amber-500" },
+  { id: "low", label: "Low", tier: "P4", dotClass: "bg-blue-500" },
+  { id: "info", label: "Informative", tier: "P5", dotClass: "bg-slate-400" },
+];
+
+export function deriveAllowedSeverities(
+  allowed?: string[],
+  minReportSeverity?: string,
+): string[] {
+  if (allowed && allowed.length > 0) {
+    return allowed;
+  }
+  switch ((minReportSeverity ?? "").trim().toLowerCase()) {
+    case "critical":
+    case "p1":
+      return ["critical"];
+    case "high":
+    case "p2":
+      return ["critical", "high"];
+    case "medium":
+    case "p3":
+      return ["critical", "high", "medium"];
+    case "low":
+    case "p4":
+      return ["critical", "high", "medium", "low"];
+    default:
+      return [];
+  }
+}
+
 export interface ProgramTaxonomyValue {
   platform: string;
   allowedTaxonomyCategories: string[];
-  minReportSeverity: string;
+  allowedSeverities: string[];
   excludedVulnClasses: string;
   strictTaxonomy: boolean;
 }
@@ -70,15 +108,36 @@ export function ProgramTaxonomySelector({
   function handlePlatformChange(nextPlatform: string) {
     const found = taxonomies.find((t) => t.platform === nextPlatform);
     const defaultCats = found?.default_selected_ids ?? [];
-    const defaultMin = nextPlatform === "bugcrowd" ? "medium" : value.minReportSeverity;
+    const defaultSevs =
+      value.allowedSeverities.length > 0
+        ? value.allowedSeverities
+        : nextPlatform === "bugcrowd"
+          ? ["critical", "high", "medium"]
+          : nextPlatform === "yeswehack" || nextPlatform === "intigriti" || nextPlatform === "hackerone"
+            ? ["critical", "high", "medium", "low"]
+            : [];
     onChange({
       ...value,
       platform: nextPlatform,
       allowedTaxonomyCategories: defaultCats,
-      minReportSeverity: defaultMin,
+      allowedSeverities: defaultSevs,
       strictTaxonomy: !!found,
     });
     setExpandedCat(null);
+  }
+
+  function toggleSeverity(id: string) {
+    const set = new Set(value.allowedSeverities);
+    if (set.has(id)) {
+      set.delete(id);
+    } else {
+      set.add(id);
+    }
+    const ordered = SEVERITY_OPTIONS.map((o) => o.id).filter((k) => set.has(k));
+    onChange({
+      ...value,
+      allowedSeverities: ordered,
+    });
   }
 
   function toggleCategory(id: string) {
@@ -96,7 +155,7 @@ export function ProgramTaxonomySelector({
 
   return (
     <div className="space-y-3 rounded-md border bg-muted/20 p-3">
-      <div className={`grid gap-2 ${compact ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
+      <div className={`grid gap-2 ${compact ? "sm:grid-cols-2" : "sm:grid-cols-2"}`}>
         <label className="flex flex-col gap-1 text-xs">
           <span className="text-muted-foreground">众测平台 / VRT 体系</span>
           <NativeSelect value={value.platform} onChange={(e) => handlePlatformChange(e.target.value)}>
@@ -110,20 +169,6 @@ export function ProgramTaxonomySelector({
         </label>
 
         <label className="flex flex-col gap-1 text-xs">
-          <span className="text-muted-foreground">最低上报严重度（防止 P4/P5 误报）</span>
-          <NativeSelect
-            value={value.minReportSeverity}
-            onChange={(e) => onChange({ ...value, minReportSeverity: e.target.value })}
-          >
-            <NativeSelectOption value="">不限（仍过滤 P5 公开数据）</NativeSelectOption>
-            <NativeSelectOption value="medium">Medium / P3 及以上（排除 P4/P5）</NativeSelectOption>
-            <NativeSelectOption value="high">High / P2 及以上</NativeSelectOption>
-            <NativeSelectOption value="critical">仅 Critical / P1</NativeSelectOption>
-            <NativeSelectOption value="low">Low / P4 及以上</NativeSelectOption>
-          </NativeSelect>
-        </label>
-
-        <label className={`flex flex-col gap-1 text-xs ${compact ? "sm:col-span-2" : ""}`}>
           <span className="text-muted-foreground">排除漏洞类型（逗号分隔，硬拦截）</span>
           <Input
             value={value.excludedVulnClasses}
@@ -131,6 +176,82 @@ export function ProgramTaxonomySelector({
             placeholder="例如：csrf, reflected_xss, request_smuggling, missing_headers"
           />
         </label>
+      </div>
+
+      {/* Individually checkable severity cards: Critical [P1] .. Informative [P5] */}
+      <div className="space-y-2 border-t pt-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 text-xs font-medium">
+            <span>允许上报的严重度（勾选需要提交的级别）</span>
+            <Badge variant="secondary" className="text-[11px]">
+              {value.allowedSeverities.length === 0
+                ? "默认过滤 P5"
+                : `已选 ${value.allowedSeverities.length}/5`}
+            </Badge>
+          </div>
+          <div className="flex items-center gap-1">
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => onChange({ ...value, allowedSeverities: ["critical", "high", "medium"] })}
+            >
+              P1–P3
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => onChange({ ...value, allowedSeverities: ["critical", "high", "medium", "low"] })}
+            >
+              P1–P4
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              className="h-6 px-2 text-[11px]"
+              onClick={() =>
+                onChange({ ...value, allowedSeverities: SEVERITY_OPTIONS.map((o) => o.id) })
+              }
+            >
+              全选
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              className="h-6 px-2 text-[11px]"
+              onClick={() => onChange({ ...value, allowedSeverities: [] })}
+            >
+              清空
+            </Button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
+          {SEVERITY_OPTIONS.map((opt) => {
+            const checked = value.allowedSeverities.includes(opt.id);
+            return (
+              <label
+                key={opt.id}
+                className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors ${
+                  checked
+                    ? "border-primary/60 bg-primary/5 font-medium"
+                    : "bg-background/80 hover:bg-muted/40"
+                }`}
+              >
+                <Checkbox checked={checked} onCheckedChange={() => toggleSeverity(opt.id)} />
+                <span className={`size-2 shrink-0 rounded-full ${opt.dotClass}`} />
+                <span className="truncate">
+                  {opt.label} <span className="font-mono text-[11px] text-muted-foreground">[{opt.tier}]</span>
+                </span>
+              </label>
+            );
+          })}
+        </div>
       </div>
 
       {activeTax && (

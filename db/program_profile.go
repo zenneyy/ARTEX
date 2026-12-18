@@ -134,7 +134,7 @@ func (p *ProgramProfile) Normalize() error {
 		for _, raw := range p.AllowedSeverities {
 			s, ok := NormalizeProgramSeverity(raw)
 			if !ok {
-				return fmt.Errorf("allowed_severities 非法值: %q (支持 critical/high/medium/low 或 P1-P4)", raw)
+				return fmt.Errorf("allowed_severities 非法值: %q (支持 critical/high/medium/low/info 或 P1-P5)", raw)
 			}
 			if !seenSev[s] {
 				seenSev[s] = true
