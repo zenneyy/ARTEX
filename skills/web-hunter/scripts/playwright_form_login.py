@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""Universal headless Playwright form login helper for ARTEX.
+
+Reads JSON config strictly from stdin (never CLI argv) so credentials never
+appear in process listings. Executes real browser JS, handles hidden/dynamic
+fields, WAF JS cookies, single-page apps, and 2-step (username -> password)
+login flows, then returns verification status + live cookies as JSON on stdout.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import urllib.parse
+from typing import Any
+
+
+def _is_blocked_ip(host: str) -> bool:
+    if os.environ.get("ARTEX_PW_LOGIN_ALLOW_PRIVATE") == "1":
+        return False
+    h = host.strip().strip("[]").lower()
+    if h in ("localhost", "localhost.localdomain", ""):
+        return True
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return False
+    for info in infos:
+        raw = info[4][0]
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return True
+    return False
+
+
+def _clean_text(s: str, limit: int = 160) -> str:
+    t = " ".join((s or "").split())
+    if len(t) > limit:
+        return t[:limit] + "…"
+    return t
+
+
+def _first_visible(page: Any, selectors: list[str], timeout_ms: int = 400) -> Any:
+    for sel in selectors:
+        if not sel:
+            continue
+        try:
+            loc = page.locator(sel)
+            cnt = min(loc.count(), 6)
+            for i in range(cnt):
+                cand = loc.nth(i)
+                try:
+                    if cand.is_visible(timeout=timeout_ms):
+                        return cand
+                except Exception:
+                    continue
+        except Exception:
+            continue
+    return None
+
+
+def _build_user_selectors(username_field: str) -> list[str]:
+    sels: list[str] = []
+    uf = (username_field or "").strip()
+    if uf:
+        esc = uf.replace('"', '\\"')
+        sels.extend([
+            f'input[name="{esc}"]',
+            f'input[id="{esc}"]',
+        ])
+    sels.extend([
+        'input[autocomplete="username"]',
+        'input[autocomplete="email"]',
+        'input[type="email"]',
+        'input[name*="user" i]:not([type="hidden"])',
+        'input[name*="uid" i]:not([type="hidden"])',
+        'input[name*="email" i]:not([type="hidden"])',
+        'input[name*="login" i]:not([type="hidden"])',
+        'input[id*="user" i]:not([type="hidden"])',
+        'input[id*="uid" i]:not([type="hidden"])',
+        'input[id*="email" i]:not([type="hidden"])',
+        'form input[type="text"]',
+        'input[type="text"]',
+    ])
+    return sels
+
+
+def _build_pass_selectors(password_field: str) -> list[str]:
+    sels: list[str] = []
+    pf = (password_field or "").strip()
+    if pf:
+        esc = pf.replace('"', '\\"')
+        sels.extend([
+            f'input[name="{esc}"]',
+            f'input[id="{esc}"]',
+        ])
+    sels.extend([
+        'input[type="password"]',
+        'input[autocomplete="current-password"]',
+        'input[name*="pass" i]:not([type="hidden"])',
+        'input[name*="pwd" i]:not([type="hidden"])',
+    ])
+    return sels
+
+
+def _extract_error_banner(page: Any) -> str:
+    error_selectors = [
+        "#fehler",
+        '[role="alert"]',
+        ".alert-danger",
+        ".error-message",
+        ".login-error",
+        ".form-error",
+        ".invalid-feedback",
+        ".wm-form-message--error",
+    ]
+    for sel in error_selectors:
+        try:
+            loc = page.locator(sel)
+            cnt = min(loc.count(), 4)
+            for i in range(cnt):
+                el = loc.nth(i)
+                if el.is_visible(timeout=200):
+                    txt = _clean_text(el.inner_text(timeout=400))
+                    if txt and txt.lower() not in ("eingabe erforderlich", "required"):
+                        return txt
+        except Exception:
+            continue
+    return ""
+
+
+def _submit_form(page: Any, anchor_input: Any) -> None:
+    # Prefer pressing Enter on the active form input (avoids accidentally clicking
+    # secondary SSO/federated login buttons like "ID Austria" or "Sign in with Google").
+    try:
+        anchor_input.press("Enter")
+        return
+    except Exception:
+        pass
+    btn = _first_visible(
+        page,
+        [
+            'form button[type="submit"]:not([name*="eid" i]):not([id*="eid" i]):not([name*="sso" i])',
+            'form input[type="submit"]',
+            'button[type="submit"]',
+            'input[type="submit"]',
+        ],
+        timeout_ms=400,
+    )
+    if btn is not None:
+        btn.click(timeout=5000)
+
+
+def _normalize_url_key(raw: str) -> tuple[str, str]:
+    p = urllib.parse.urlparse(raw or "")
+    return (p.netloc.lower(), (p.path or "/").rstrip("/") or "/")
+
+
+def run_login(cfg: dict[str, Any]) -> dict[str, Any]:
+    login_url = str(cfg.get("login_url") or "").strip()
+    username = str(cfg.get("username") or "")
+    password = str(cfg.get("password") or "")
+    username_field = str(cfg.get("username_field") or "username").strip()
+    password_field = str(cfg.get("password_field") or "password").strip()
+    success_contains = str(cfg.get("success_contains") or "").strip()
+    proxy = str(cfg.get("proxy") or "").strip()
+    timeout_ms = int(cfg.get("timeout_ms") or 20000)
+    timeout_ms = max(5000, min(timeout_ms, 45000))
+
+    parsed = urllib.parse.urlparse(login_url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return {"ok": False, "detail": "invalid login_url scheme or host"}
+    if _is_blocked_ip(parsed.hostname or ""):
+        return {"ok": False, "detail": "blocked private/loopback target host"}
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except Exception as exc:
+        return {"ok": False, "detail": f"playwright unavailable: {exc}"}
+
+    with sync_playwright() as p:
+        launch_args: dict[str, Any] = {
+            "headless": True,
+            "args": ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        }
+        browser = p.chromium.launch(**launch_args)
+        try:
+            ctx_kwargs: dict[str, Any] = {
+                "viewport": {"width": 1280, "height": 800},
+                "ignore_https_errors": bool(proxy),
+            }
+            if proxy:
+                ctx_kwargs["proxy"] = {"server": proxy}
+            context = browser.new_context(**ctx_kwargs)
+            page = context.new_page()
+            page.set_default_timeout(timeout_ms)
+
+            last_doc_status = 0
+            last_auth_error_hdr = ""
+
+            def on_response(resp: Any) -> None:
+                nonlocal last_doc_status, last_auth_error_hdr
+                try:
+                    if resp.request.resource_type == "document":
+                        last_doc_status = resp.status
+                        hdrs = resp.headers or {}
+                        err_hdr = hdrs.get("x-stdportal-error") or ""
+                        if err_hdr:
+                            last_auth_error_hdr = err_hdr
+                except Exception:
+                    pass
+
+            page.on("response", on_response)
+
+            resp = page.goto(login_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            if resp is not None:
+                last_doc_status = resp.status
+            try:
+                page.wait_for_load_state("networkidle", timeout=3500)
+            except Exception:
+                pass
+
+            before_cookies = {(c.get("name"), c.get("value")) for c in context.cookies()}
+            before_url_key = _normalize_url_key(page.url)
+
+            user_input = _first_visible(page, _build_user_selectors(username_field), timeout_ms=800)
+            pass_input = _first_visible(page, _build_pass_selectors(password_field), timeout_ms=800)
+
+            if user_input is None and pass_input is None:
+                return {
+                    "ok": False,
+                    "status_code": last_doc_status,
+                    "final_url": page.url,
+                    "detail": "未在页面找到可见的登录表单输入框（可能是非标准登录页或已登录/被拦截）",
+                }
+
+            if user_input is not None and username:
+                user_input.click(timeout=3000)
+                user_input.fill(username, timeout=5000)
+
+            # Support 2-step login flows (username -> Next -> password)
+            if pass_input is None and user_input is not None:
+                _submit_form(page, user_input)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=4000)
+                except Exception:
+                    pass
+                pass_input = _first_visible(page, _build_pass_selectors(password_field), timeout_ms=2500)
+
+            if pass_input is None:
+                err_txt = _extract_error_banner(page)
+                return {
+                    "ok": False,
+                    "status_code": last_doc_status,
+                    "final_url": page.url,
+                    "error_hint": err_txt,
+                    "detail": f"未找到可见密码输入框{('：' + err_txt) if err_txt else ''}",
+                }
+
+            last_auth_error_hdr = ""
+            pass_input.click(timeout=3000)
+            pass_input.fill(password, timeout=5000)
+
+            _submit_form(page, pass_input)
+            try:
+                page.wait_for_load_state("networkidle", timeout=8000)
+            except Exception:
+                pass
+            page.wait_for_timeout(800)
+
+            final_url = page.url
+            after_url_key = _normalize_url_key(final_url)
+            after_cookies_raw = context.cookies()
+            after_cookies_set = {(c.get("name"), c.get("value")) for c in after_cookies_raw}
+            cookies_changed = after_cookies_set != before_cookies and len(after_cookies_raw) > 0
+
+            still_has_pass = _first_visible(page, _build_pass_selectors(password_field), timeout_ms=350) is not None
+            err_txt = _extract_error_banner(page)
+            page_content = ""
+            try:
+                page_content = page.content()
+            except Exception:
+                pass
+
+            if success_contains:
+                matched = success_contains in page_content
+                ok = matched and not still_has_pass
+            else:
+                url_changed = after_url_key != before_url_key
+                auth_rejected = bool(last_auth_error_hdr and "auth" in last_auth_error_hdr.lower())
+                ok = (not still_has_pass) and (not auth_rejected) and (url_changed or cookies_changed)
+
+            if not ok:
+                hint_parts = []
+                if last_auth_error_hdr:
+                    hint_parts.append(f"X-Stdportal-Error={last_auth_error_hdr}")
+                if err_txt:
+                    hint_parts.append(err_txt)
+                hint = " | ".join(hint_parts)
+                return {
+                    "ok": False,
+                    "status_code": last_doc_status or 200,
+                    "final_url": final_url,
+                    "error_hint": hint,
+                    "detail": f"无头浏览器提交登录表单后仍未通过认证{('（' + hint + '）') if hint else ''}",
+                }
+
+            out_cookies = []
+            for c in after_cookies_raw:
+                out_cookies.append({
+                    "name": c.get("name", ""),
+                    "value": c.get("value", ""),
+                    "domain": c.get("domain", ""),
+                    "path": c.get("path", "/"),
+                    "expires": c.get("expires", -1),
+                    "httpOnly": bool(c.get("httpOnly", False)),
+                    "secure": bool(c.get("secure", False)),
+                })
+            return {
+                "ok": True,
+                "status_code": last_doc_status or 200,
+                "final_url": final_url,
+                "cookie_count": len(out_cookies),
+                "cookies": out_cookies,
+                "detail": f"无头浏览器登录成功（HTTP {last_doc_status or 200}，跳转到 {final_url}，获取 {len(out_cookies)} 个 Cookie）",
+            }
+        finally:
+            browser.close()
+
+
+def main() -> int:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        print(json.dumps({"ok": False, "detail": "empty stdin payload"}, ensure_ascii=False))
+        return 1
+    try:
+        cfg = json.loads(raw)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "detail": f"invalid json: {exc}"}, ensure_ascii=False))
+        return 1
+    res = run_login(cfg)
+    print(json.dumps(res, ensure_ascii=False))
+    return 0 if res.get("ok") else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
