@@ -140,6 +140,7 @@ import type {
   TaskCategory,
   TaskConstraint,
   TaskEgressResponse,
+  PlatformTaxonomy,
   ProgramProfile,
   TaskGoal,
   TaskLLMResolutions,
@@ -596,6 +597,8 @@ export const api = {
     interceptRules?: AssetInterceptRuleInput[];
     authConfig?: TaskAuthConfigInput;
     programProfile?: ProgramProfile;
+    credentials?: TaskCredentialInput[];
+    verifyCredentials?: boolean;
     capabilityLevel?: number;
     stealthMode?: "inherit" | "off" | "balanced" | "strict";
   }) =>
@@ -615,6 +618,8 @@ export const api = {
       // 任务级登录凭据（v0.4.8）：密码/TOTP 只进 DB，API 永不回传。
       auth_config: input.authConfig?.enabled ? input.authConfig : undefined,
       program_profile: input.programProfile ?? undefined,
+      credentials: input.credentials?.length ? input.credentials : undefined,
+      verify_credentials: input.verifyCredentials ?? false,
       capability_level: input.capabilityLevel ?? 0,
       stealth_mode: input.stealthMode && input.stealthMode !== "inherit" ? input.stealthMode : undefined,
     }),
@@ -1102,6 +1107,10 @@ export const api = {
     get<{ credentials: TaskCredential[] | null }>(`/tasks/${taskId}/credentials`).then((r) => ({
       credentials: arr(r.credentials),
     })),
+  programTaxonomies: () =>
+    get<{ taxonomies: PlatformTaxonomy[] }>("/program-taxonomies").then((r) => arr(r.taxonomies)),
+  previewCheckTaskCredential: (input: TaskCredentialInput) =>
+    post<{ result: AuthCheckResult }>("/tasks/credentials/preview-check", input),
   createTaskCredential: (taskId: string, input: TaskCredentialInput) =>
     post<TaskCredential>(`/tasks/${taskId}/credentials`, input),
   updateTaskCredential: (taskId: string, credentialId: number, input: TaskCredentialInput) =>

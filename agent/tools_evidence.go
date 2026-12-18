@@ -110,6 +110,13 @@ func ReviewEvidenceForTask(taskID int64, severity, vulnclass, evidence string) E
 	// 机验标记：必须通过任务绑定 HMAC 签名（或服务端显式签发台账）校验，禁止裸 `:pass` 字符串伪造。
 	machineVerify := ValidateVerifiedMarker(taskID, evidence, nil) != "" && evMachineVerifyRE.MatchString(evidence)
 
+	bountyMode := false
+	if taskID > 0 {
+		if pp := GetTaskProgramProfile(taskID); pp != nil && pp.IsBountyPlatform() {
+			bountyMode = true
+		}
+	}
+	impactRequired := sev == "critical" || sev == "high" || (bountyMode && sev == "medium")
 	mk := func(id, label string, ok bool, required bool, detail string) EvidenceCheck {
 		return EvidenceCheck{ID: id, Label: label, OK: ok, Required: required, Detail: detail}
 	}
@@ -121,7 +128,7 @@ func ReviewEvidenceForTask(taskID int64, severity, vulnclass, evidence string) E
 		mk("target", "目标地址/主机", target, true, "写明完整 URL、Host 或 IP"),
 		mk("timestamp", "验证时间", stamp, false, "记录验证时间，便于复测与证据时效判断"),
 		mk("no_mask", "数据未脱敏（保留原值）", noMask, true, "证据中不得出现 ***、[redacted]、已脱敏、打码；第一方 SRC 递交需原值"),
-		mk("impact", "实际危害证明（读/写/权限/命令）", impact, sev == "critical" || sev == "high", "至少证明一种真实影响：读到数据、写测试回读、权限差异或命令回显"),
+		mk("impact", "实际危害证明（读/写/权限/命令）", impact, impactRequired, "至少证明一种真实非公开影响：读到敏感数据、写测试回读、越权差异或命令回显"),
 		mk("data_volume", "数据量与敏感字段", impactRead, strings.Contains(vc, "泄露") || strings.Contains(vc, "越权") || strings.Contains(vc, "注入") || strings.Contains(vc, "数据") || strings.Contains(vc, "idor"), "至少 10 条去重记录或全量/总数，并列出敏感字段；只取 1 条不算证明"),
 		mk("write_test", "写操作测试（自建对象+回读+清理）", writeTest && writeReadback, strings.Contains(vc, "上传") || strings.Contains(vc, "写入") || strings.Contains(vc, "逻辑") || strings.Contains(vc, "支付") || strings.Contains(vc, "篡改"), "写测试只能改自建测试对象，记录修改前后值并回读；不得改生产业务数据"),
 		mk("permission", "权限矩阵/越权对照", permission, strings.Contains(vc, "越权") || strings.Contains(vc, "未授权") || strings.Contains(vc, "权限") || strings.Contains(vc, "idor"), "列出匿名/普通用户/管理员等身份对同一接口的响应差异"),

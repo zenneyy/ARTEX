@@ -50,6 +50,12 @@ type ProgramProfile struct {
 	WindowEnd     string   `json:"window_end,omitempty"`
 	Timezone      string   `json:"timezone,omitempty"` // IANA，空=服务器本地
 	MaxConcurrent int      `json:"max_concurrent,omitempty"`
+	// VRT / Platform Taxonomy & Severity Gating (YesWeHack / Bugcrowd / Intigriti / HackerOne)
+	AllowedTaxonomyCategories []string `json:"allowed_taxonomy_categories,omitempty"`
+	AllowedSeverities         []string `json:"allowed_severities,omitempty"`   // critical|high|medium|low (or P1..P4 normalized)
+	MinReportSeverity         string   `json:"min_report_severity,omitempty"`  // critical|high|medium|low
+	ExcludedVulnClasses       []string `json:"excluded_vuln_classes,omitempty"`
+	StrictTaxonomy            bool     `json:"strict_taxonomy,omitempty"`
 }
 
 // Normalize trims/dedupes and rejects values that would bloat prompts or make
@@ -116,6 +122,36 @@ func (p *ProgramProfile) Normalize() error {
 			p.RPS = 0.01
 		}
 	}
+	if p.AllowedTaxonomyCategories, err = normalizeProfileList(p.AllowedTaxonomyCategories, 64, 128); err != nil {
+		return fmt.Errorf("allowed_taxonomy_categories: %w", err)
+	}
+	if p.ExcludedVulnClasses, err = normalizeProfileList(p.ExcludedVulnClasses, 128, 128); err != nil {
+		return fmt.Errorf("excluded_vuln_classes: %w", err)
+	}
+	if len(p.AllowedSeverities) > 0 {
+		normSev := make([]string, 0, len(p.AllowedSeverities))
+		seenSev := map[string]bool{}
+		for _, raw := range p.AllowedSeverities {
+			s, ok := NormalizeProgramSeverity(raw)
+			if !ok {
+				return fmt.Errorf("allowed_severities 非法值: %q (支持 critical/high/medium/low 或 P1-P4)", raw)
+			}
+			if !seenSev[s] {
+				seenSev[s] = true
+				normSev = append(normSev, s)
+			}
+		}
+		p.AllowedSeverities = normSev
+	}
+	if rawMin := strings.TrimSpace(p.MinReportSeverity); rawMin != "" {
+		s, ok := NormalizeProgramSeverity(rawMin)
+		if !ok {
+			return fmt.Errorf("min_report_severity 非法值: %q (支持 critical/high/medium/low 或 P1-P4)", rawMin)
+		}
+		p.MinReportSeverity = s
+	} else {
+		p.MinReportSeverity = ""
+	}
 	return nil
 }
 
@@ -124,7 +160,9 @@ func (p *ProgramProfile) IsZero() bool {
 		len(p.Excluded) == 0 && len(p.ScannersAllowed) == 0 &&
 		len(p.AllowedHosts) == 0 && len(p.DeniedHosts) == 0 &&
 		p.WindowStart == "" && p.WindowEnd == "" && p.Timezone == "" &&
-		!p.AllowRace && !p.DryRun && p.RPS == 0 && p.MaxConcurrent == 0)
+		!p.AllowRace && !p.DryRun && p.RPS == 0 && p.MaxConcurrent == 0 &&
+		len(p.AllowedTaxonomyCategories) == 0 && len(p.AllowedSeverities) == 0 &&
+		p.MinReportSeverity == "" && len(p.ExcludedVulnClasses) == 0 && !p.StrictTaxonomy)
 }
 
 // hasProfileControl rejects CR/LF/TAB/DEL and other C0 controls: profile strings

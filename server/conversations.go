@@ -849,6 +849,13 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
+	if item.agentKey == "reporter" && item.taskID > 0 {
+		if pp, found, perr := pg.GetTaskProgramProfile(strconv.FormatInt(item.taskID, 10)); perr == nil && found && pp != nil && !pp.IsZero() {
+			if taxBlock := agent.RenderReporterTaxonomyBlock(pp); taxBlock != "" {
+				msg += taxBlock
+			}
+		}
+	}
 	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
 		log.Printf("[trigger] append msg failed: %v", err)
 	}

@@ -446,6 +446,33 @@ function TaskDetailInner() {
           <span className="hidden sm:inline-flex">
             <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           </span>
+          {(() => {
+            const pp = task.program_profile;
+            const platKey = (pp?.platform ?? "").trim().toLowerCase();
+            const platNames: Record<string, string> = {
+              yeswehack: "YesWeHack",
+              bugcrowd: "Bugcrowd",
+              intigriti: "Intigriti",
+              hackerone: "HackerOne",
+              other: "Program",
+            };
+            const platLabel = platKey ? (platNames[platKey] ?? pp?.platform?.trim()) : "";
+            const handleLabel = (pp?.handle ?? "").trim();
+            const label = [platLabel, handleLabel].filter(Boolean).join(" · ");
+            if (!label) return null;
+            return (
+              <button
+                type="button"
+                onClick={() => setTab("overview")}
+                className="hidden sm:inline-flex"
+                title={`Program Profile：${label}（点击前往概览配置）`}
+              >
+                <Badge variant="outline" className="max-w-44 truncate text-xs font-medium hover:bg-muted">
+                  {label}
+                </Badge>
+              </button>
+            );
+          })()}
           <span className="hidden sm:inline-flex">
             <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
           </span>

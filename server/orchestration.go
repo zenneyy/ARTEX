@@ -559,6 +559,13 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if nodeID <= 0 {
 				return actool.Errorf("finding_id 无效"), nil
 			}
+			if f, ferr := s.m.pg.GetFindingByIDOrNodeID(ctx, nodeID); ferr == nil && f != nil && f.TaskID != nil && *f.TaskID > 0 {
+				if pp, found, perr := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(*f.TaskID, 10)); perr == nil && found && pp != nil && !pp.IsZero() {
+					if issues := db.ValidateReportAgainstTaxonomy(pp, a.Report); len(issues) > 0 {
+						return actool.Errorf("报告未通过平台 VRT/分类规范校验，请修正后重新调用 update_finding_report：\n- " + strings.Join(issues, "\n- ")), nil
+					}
+				}
+			}
 			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil

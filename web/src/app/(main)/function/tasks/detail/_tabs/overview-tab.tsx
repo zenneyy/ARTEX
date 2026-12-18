@@ -42,6 +42,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ArtifactDataViewerDialog } from "@/components/artifact-data-viewer";
+import { ProgramTaxonomySelector } from "@/components/program-taxonomy-selector";
 import { TaskCredentialDialog } from "@/components/task-credential-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -1423,10 +1424,15 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     windowEnd: string;
     timezone: string;
     maxConcurrent: string;
+    allowedTaxonomyCategories: string[];
+    minReportSeverity: string;
+    excludedVulnClasses: string;
+    strictTaxonomy: boolean;
   };
   const empty: Form = {
     platform: "", handle: "", scope: "", excluded: "", scanners: "", rps: "", dryRun: false, allowRace: false,
     allowedHosts: "", deniedHosts: "", windowStart: "", windowEnd: "", timezone: "", maxConcurrent: "",
+    allowedTaxonomyCategories: [], minReportSeverity: "", excludedVulnClasses: "", strictTaxonomy: false,
   };
   const fromProfile = (p: ProgramProfile | null): Form => ({
     platform: p?.platform ?? "",
@@ -1443,6 +1449,10 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     windowEnd: p?.window_end ?? "",
     timezone: p?.timezone ?? "",
     maxConcurrent: p?.max_concurrent ? String(p.max_concurrent) : "",
+    allowedTaxonomyCategories: p?.allowed_taxonomy_categories ?? [],
+    minReportSeverity: p?.min_report_severity ?? "",
+    excludedVulnClasses: (p?.excluded_vuln_classes ?? []).join(", "),
+    strictTaxonomy: !!p?.strict_taxonomy,
   });
   const splitLines = (s: string) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
   const splitList = (s: string) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
@@ -1508,13 +1518,18 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
       window_end: form.windowEnd,
       timezone: form.timezone.trim(),
       max_concurrent: maxConcurrent,
+      allowed_taxonomy_categories: form.allowedTaxonomyCategories,
+      min_report_severity: form.minReportSeverity.trim(),
+      excluded_vuln_classes: splitList(form.excludedVulnClasses),
+      strict_taxonomy: form.strictTaxonomy,
     });
   }
 
   const configured = !!saved && (saved.platform || saved.handle || saved.scope?.length ||
     saved.excluded?.length || saved.scanners_allowed?.length || saved.allow_race || saved.dry_run ||
     saved.rps || saved.allowed_hosts?.length || saved.denied_hosts?.length ||
-    saved.window_start || saved.max_concurrent);
+    saved.window_start || saved.max_concurrent || saved.allowed_taxonomy_categories?.length ||
+    saved.min_report_severity || saved.excluded_vuln_classes?.length || saved.strict_taxonomy);
   const platformLabel: Record<string, string> = {
     hackerone: "HackerOne", bugcrowd: "Bugcrowd", intigriti: "Intigriti", yeswehack: "YesWeHack", other: "其他",
   };
@@ -1529,6 +1544,12 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
             {configured ? (
               <>
                 {saved?.platform ? <Badge variant="secondary">{platformLabel[saved.platform] ?? saved.platform}</Badge> : null}
+                {saved?.allowed_taxonomy_categories?.length ? (
+                  <Badge variant="outline">VRT {saved.allowed_taxonomy_categories.length} 类</Badge>
+                ) : null}
+                {saved?.min_report_severity ? (
+                  <Badge variant="outline">≥ {saved.min_report_severity}</Badge>
+                ) : null}
                 {saved?.handle ? <span className="text-muted-foreground text-sm">{saved.handle}</span> : null}
                 {saved?.rps ? <Badge variant="secondary">{saved.rps} req/s</Badge> : null}
                 {saved?.dry_run ? <Badge variant="destructive">dry-run</Badge> : null}
@@ -1552,18 +1573,26 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
           <CardContent className="flex flex-col gap-4">
             {loading ? <p className="text-muted-foreground text-sm">加载中…</p> : null}
             {error ? <p className="text-destructive text-sm">读取失败；可重试或直接填写保存。</p> : null}
-            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-              <label className="flex flex-col gap-1.5 text-sm">
-                <span className="text-muted-foreground text-xs">平台</span>
-                <NativeSelect value={form.platform} onChange={(e) => setForm({ ...form, platform: e.target.value })}>
-                  <NativeSelectOption value="">未指定</NativeSelectOption>
-                  <NativeSelectOption value="hackerone">HackerOne</NativeSelectOption>
-                  <NativeSelectOption value="bugcrowd">Bugcrowd</NativeSelectOption>
-                  <NativeSelectOption value="intigriti">Intigriti</NativeSelectOption>
-                  <NativeSelectOption value="yeswehack">YesWeHack</NativeSelectOption>
-                  <NativeSelectOption value="other">其他</NativeSelectOption>
-                </NativeSelect>
-              </label>
+            <ProgramTaxonomySelector
+              value={{
+                platform: form.platform,
+                allowedTaxonomyCategories: form.allowedTaxonomyCategories,
+                minReportSeverity: form.minReportSeverity,
+                excludedVulnClasses: form.excludedVulnClasses,
+                strictTaxonomy: form.strictTaxonomy,
+              }}
+              onChange={(next) =>
+                setForm({
+                  ...form,
+                  platform: next.platform,
+                  allowedTaxonomyCategories: next.allowedTaxonomyCategories,
+                  minReportSeverity: next.minReportSeverity,
+                  excludedVulnClasses: next.excludedVulnClasses,
+                  strictTaxonomy: next.strictTaxonomy,
+                })
+              }
+            />
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
               <label className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">Program handle</span>
                 <Input value={form.handle} onChange={(e) => setForm({ ...form, handle: e.target.value })} placeholder="acme" />

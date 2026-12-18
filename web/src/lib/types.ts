@@ -48,6 +48,7 @@ export interface Task {
   capability_tier?: string;
   stealth_mode?: string;
   effective_stealth_mode?: string;
+  program_profile?: ProgramProfile;
 }
 
 // ---- 任务出口回执（issue #39，只读快照） ----
@@ -155,6 +156,37 @@ export interface TaskEgressResponse {
 }
 
 // ---- SRC/众测 program profile（v0.4.112，任务级） ----
+export interface TaxonomyEntry {
+  category: string;
+  name: string;
+  cwe?: string;
+  priority?: string;
+}
+
+export interface TaxonomyCategory {
+  id: string;
+  label: string;
+  priority?: string;
+  description?: string;
+  entries: TaxonomyEntry[];
+}
+
+export interface CVSSMetric {
+  code: string;
+  name: string;
+  values: string[];
+}
+
+export interface PlatformTaxonomy {
+  platform: string;
+  display_name: string;
+  categories: TaxonomyCategory[];
+  vulnerable_parts?: string[];
+  cvss31_metrics?: CVSSMetric[];
+  evidence_requirements?: string[];
+  default_selected_ids?: string[];
+}
+
 export interface ProgramProfile {
   platform?: string; // hackerone/bugcrowd/intigriti/yeswehack/other
   handle?: string;
@@ -170,6 +202,11 @@ export interface ProgramProfile {
   window_end?: string;
   timezone?: string; // IANA
   max_concurrent?: number; // 0=不限
+  allowed_taxonomy_categories?: string[];
+  allowed_severities?: string[];
+  min_report_severity?: string;
+  excluded_vuln_classes?: string[];
+  strict_taxonomy?: boolean;
 }
 
 export interface TaskProgramProfileResponse {

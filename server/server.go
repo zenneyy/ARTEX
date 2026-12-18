@@ -846,6 +846,19 @@ func (s *Server) restoreTaskRuntimes() {
 		lifecycle := t.lifecycleSnapshot()
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
 			if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
+				if m.dir != "" {
+					// Heal pre-existing task workspace perms so artex (UID 1000) and artex-runner (UID 1001, GID 1002) share rwx.
+					taskRoot := filepath.Join(m.dir, "tasks", fmt.Sprintf("%d", tid))
+					if fi, serr := os.Stat(taskRoot); serr == nil && fi.IsDir() {
+						_ = os.Chmod(taskRoot, os.ModeSetgid|0o770)
+						for _, sub := range []string{"shared", filepath.Join("shared", "sessions"), "artifacts"} {
+							subPath := filepath.Join(taskRoot, sub)
+							if sfi, sErr := os.Stat(subPath); sErr == nil && sfi.IsDir() {
+								_ = os.Chmod(subPath, os.ModeSetgid|0o770)
+							}
+						}
+					}
+				}
 				if rt := agent.GetTaskCRSRuntime(tid, m.PrimitiveStore()); rt != nil {
 					if m.dir != "" {
 						rt.SetWorkRoot(filepath.Join(m.dir, "tasks", fmt.Sprintf("%d", tid)))
@@ -1366,6 +1379,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/vulnintel/recent", s.vulnintelRecent)
 	mux.HandleFunc("GET /api/vulnintel/cves/{id}", s.vulnintelGetCVE)
 
+	mux.HandleFunc("GET /api/program-taxonomies", s.getProgramTaxonomies)
+	mux.HandleFunc("POST /api/tasks/credentials/preview-check", s.pgPreviewCheckTaskCredential)
 	mux.HandleFunc("GET /api/tasks", s.listTasks)
 	mux.HandleFunc("POST /api/tasks", s.createTask)
 	mux.HandleFunc("GET /api/task-categories", s.pgListTaskCategories)
@@ -2388,10 +2403,16 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
-	InterceptRules  []taskInterceptRuleReq `json:"intercept_rules,omitempty"`
-	ProgramProfile  *db.ProgramProfile     `json:"program_profile,omitempty"`
-	CapabilityLevel *int                   `json:"capability_level,omitempty"` // 0/nil=inherit, 1..20 override
-	StealthMode     *string                `json:"stealth_mode,omitempty"`     // inherit/""/off/balanced/strict
+	InterceptRules    []taskInterceptRuleReq    `json:"intercept_rules,omitempty"`
+	ProgramProfile    *db.ProgramProfile        `json:"program_profile,omitempty"`
+	Credentials       []createTaskCredentialReq `json:"credentials,omitempty"`
+	VerifyCredentials bool                      `json:"verify_credentials,omitempty"`
+	CapabilityLevel   *int                      `json:"capability_level,omitempty"` // 0/nil=inherit, 1..20 override
+	StealthMode       *string                   `json:"stealth_mode,omitempty"`     // inherit/""/off/balanced/strict
+}
+
+func (s *Server) getProgramTaxonomies(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, map[string]any{"taxonomies": db.PlatformTaxonomies()})
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -2449,6 +2470,33 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	normalizedCreds := make([]createTaskCredentialReq, 0, len(req.Credentials))
+	seenCredRoles := map[string]bool{}
+	for _, rawCred := range req.Credentials {
+		if rawCred.Config == nil {
+			continue
+		}
+		role := strings.TrimSpace(rawCred.Role)
+		if !taskCredentialRoleRE.MatchString(role) {
+			writeErr(w, 400, fmt.Sprintf("凭据 role %q 无效：需以字母开头，仅含字母/数字/_/-，最多 32 字符", role))
+			return
+		}
+		roleKey := strings.ToLower(role)
+		if seenCredRoles[roleKey] {
+			writeErr(w, 400, fmt.Sprintf("凭据 role %q 重复", role))
+			return
+		}
+		cfg := *rawCred.Config
+		if !cfg.Enabled {
+			continue
+		}
+		if err := cfg.Normalize(); err != nil {
+			writeErr(w, 400, fmt.Sprintf("凭据 %s 配置无效：%v", role, err))
+			return
+		}
+		seenCredRoles[roleKey] = true
+		normalizedCreds = append(normalizedCreds, createTaskCredentialReq{Role: role, Config: &cfg})
+	}
 	capLevel := 0
 	if req.CapabilityLevel != nil {
 		if *req.CapabilityLevel < 0 || *req.CapabilityLevel > db.MaxCapabilityLevel {
@@ -2492,6 +2540,25 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
 			agent.RegisterTaskProgramProfile(tid, req.ProgramProfile)
 			agent.ConfigureProgramRPS(tid, req.ProgramProfile.RPS)
+		}
+	}
+	if len(normalizedCreds) > 0 && s.m.PG() != nil {
+		if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+			for _, item := range normalizedCreds {
+				cred, cerr := s.m.PG().CreateTaskCredential(r.Context(), tid, item.Role, item.Config)
+				if cerr != nil {
+					log.Printf("[task] 创建任务 #%s 写入凭据 %s 失败: %v", t.ID, item.Role, cerr)
+					continue
+				}
+				if req.VerifyCredentials && cred != nil && cred.Config != nil && cred.Config.Enabled {
+					res := runAuthCheck(cred.Config, s.m.AuthenticatedProxyAddrForTask(tid), s.m.ProxyCACert())
+					fail := !res.OK && (res.StatusCode == 401 || res.StatusCode == 403 ||
+						(cred.Config.SuccessContains != "" && !res.Matched) ||
+						(cred.Config.SuccessStatus > 0 && res.StatusCode != cred.Config.SuccessStatus))
+					_, _ = s.applyTaskCredentialOutcome(r.Context(), cred, res.OK, fail, res.Detail)
+				}
+			}
+			s.invalidateTaskAgents()
 		}
 	}
 	log.Printf("[task] 新建任务 #%s «%s» 目标: %s", t.ID, req.Description, req.Goal)
@@ -2699,6 +2766,11 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dto := taskDTO(t, s.resolvedTaskStatus(t))
+	if dto.ProgramProfile == nil && s.m.PG() != nil {
+		if pp, found, err := s.m.PG().GetTaskProgramProfile(t.ID); err == nil && found && pp != nil && !pp.IsZero() {
+			dto.ProgramProfile = pp
+		}
+	}
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
 	writeJSON(w, 200, dto)

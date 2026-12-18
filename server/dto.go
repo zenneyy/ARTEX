@@ -67,6 +67,7 @@ type TaskDTO struct {
 	CapabilityTier           string             `json:"capability_tier,omitempty"`
 	StealthMode              string             `json:"stealth_mode,omitempty"`
 	EffectiveStealthMode     string             `json:"effective_stealth_mode"`
+	ProgramProfile           *db.ProgramProfile `json:"program_profile,omitempty"`
 }
 
 // FindingSeverityDTO 是任务列表里按严重度分档的漏洞计数（严重/高/中/低）。
@@ -147,6 +148,7 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CapabilityTier:           effCap.Tier,
 		StealthMode:              t.StealthMode,
 		EffectiveStealthMode:     effCap.StealthMode,
+		ProgramProfile:           agent.GetTaskProgramProfile(tid),
 	}
 }
 

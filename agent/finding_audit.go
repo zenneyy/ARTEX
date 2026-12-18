@@ -25,14 +25,16 @@ func (p *Planner) SetFindingAuditor(a FindingAuditor)  { p.findingAuditor = a }
 func (m *MainAgent) SetFindingAuditor(a FindingAuditor) { m.findingAuditor = a }
 
 type findingAuditCandidate struct {
-	TaskID      int64
-	VulnClass   string
-	Name        string
-	Severity    string
-	Summary     string
-	Evidence    string
-	AssetIDs    []int64
-	TrafficRefs []db.TrafficRef
+	TaskID         int64
+	VulnClass      string
+	Name           string
+	Severity       string
+	Summary        string
+	Evidence       string
+	RootCauseKey   string
+	AssetIDs       []int64
+	TrafficRefs    []db.TrafficRef
+	ProgramProfile *db.ProgramProfile
 }
 
 type findingAuditReport struct {
@@ -141,8 +143,85 @@ func assetsOverlap(a, b []int64) bool {
 	return false
 }
 
+func isPublicNonSensitiveDisclosureFP(c findingAuditCandidate) (bool, string) {
+	sev := strings.ToLower(strings.TrimSpace(c.Severity))
+	if sev != db.SeverityMedium && sev != db.SeverityHigh && sev != db.SeverityCritical {
+		return false, ""
+	}
+	comb := strings.ToLower(c.VulnClass + "\n" + c.Name + "\n" + c.Summary + "\n" + c.Evidence)
+
+	// Only apply this check to read-only / disclosure / access-control / search claims;
+	// never block real RCE, SQLi, XSS, SSRF, memory corruption, or write/takeover findings.
+	strongExploitSignals := []string{
+		"uid=0", "root:x:0:0", "addresssanitizer", "sigsegv", "use-after-free",
+		"union select", "<script", "alert(", "onerror=", "169.254.169.254",
+		"account takeover", "账号接管", "会话接管", "写入成功", "修改成功", "删除成功",
+		"回读一致", "readback", "rce", "command execution", "命令执行",
+	}
+	for _, s := range strongExploitSignals {
+		if strings.Contains(comb, s) {
+			return false, ""
+		}
+	}
+
+	admitsNoSensitive := false
+	noSensitivePhrases := []string{
+		"未见 pii", "未发现 pii", "无 pii", "不含 pii", "no pii", "without pii",
+		"无敏感字段", "非敏感数据", "non-sensitive", "non sensitive",
+		"公开页面元数据", "公开网页元数据", "公开城市目录", "公开目录型", "公开自动补全",
+		"public website data", "public search", "public autocomplete", "known public information",
+	}
+	for _, ph := range noSensitivePhrases {
+		if strings.Contains(comb, ph) {
+			admitsNoSensitive = true
+			break
+		}
+	}
+	if !admitsNoSensitive {
+		return false, ""
+	}
+
+	admitsReadOnlyOrPublic := strings.Contains(comb, "无写入") ||
+		strings.Contains(comb, "只读") ||
+		strings.Contains(comb, "read-only") ||
+		strings.Contains(comb, "公开") ||
+		strings.Contains(comb, "public") ||
+		strings.Contains(comb, "suggestions") ||
+		strings.Contains(comb, "autocomplete")
+	if !admitsReadOnlyOrPublic {
+		return false, ""
+	}
+
+	return true, "证据与摘要自承返回内容为公开网页/目录/自动补全数据且无 PII、无写入能力；在众测 VRT（Bugcrowd P5: Disclosure of Known Public Information / View Non-Sensitive Information）下属 Informative，不应定级为 medium/high/critical"
+}
+
+func normalizeAuditRootKey(s string) string {
+	s = strings.ToLower(strings.TrimSpace(s))
+	if len(s) < 4 {
+		return ""
+	}
+	return strings.Join(strings.Fields(s), "-")
+}
+
 func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding) findingAuditReport {
 	rep := findingAuditReport{Verdict: "pass", Score: 85}
+
+	if c.ProgramProfile != nil && !c.ProgramProfile.IsZero() {
+		if ok, reason := c.ProgramProfile.IsSeverityAllowed(c.Severity); !ok {
+			rep.Verdict = "reject_false_positive"
+			rep.Score = 15
+			rep.Reasons = append(rep.Reasons, reason)
+			rep.RecommendedAction = "当前任务 Program Profile 已限定允许上报的严重度范围；请勿上报低优先级/P4/P5 发现，也不要虚高定级，改用 record_fact 留痕"
+			return rep
+		}
+		if excluded, reason := c.ProgramProfile.IsVulnClassExcluded(c.VulnClass, c.Name, c.Summary); excluded {
+			rep.Verdict = "reject_false_positive"
+			rep.Score = 15
+			rep.Reasons = append(rep.Reasons, reason)
+			rep.RecommendedAction = "该漏洞类型已被任务 Program Profile 排除，禁止调用 report_finding"
+			return rep
+		}
+	}
 
 	normEv := strings.ToLower(strings.TrimSpace(c.Evidence))
 	if placeholderEvidenceValues[normEv] && len(c.TrafficRefs) == 0 {
@@ -150,6 +229,14 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 		rep.Score = 10
 		rep.Reasons = append(rep.Reasons, "evidence 为空或占位符且未绑定任何 traffic_refs，缺少可复现证明")
 		rep.RecommendedAction = "补充真实命令输出/HTTP 响应对比或 poc_scaffold 结果，再重新审核提交；如仅属猜测请改用 record_fact(inferred)"
+		return rep
+	}
+
+	if fp, fpReason := isPublicNonSensitiveDisclosureFP(c); fp {
+		rep.Verdict = "reject_false_positive"
+		rep.Score = 20
+		rep.Reasons = append(rep.Reasons, fpReason)
+		rep.RecommendedAction = "请先验证是否可读取非公开索引、内部主机、私有用户/PII 数据或存在写入/注入能力；若仅公开搜索/自动补全数据请勿上报，改用 record_fact 记录"
 		return rep
 	}
 
@@ -172,8 +259,15 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 	vcNorm := normalizeAuditKey(c.VulnClass)
 	nameNorm := normalizeAuditKey(c.Name)
 	sumNorm := normalizeAuditKey(c.Summary)
+	rootNorm := normalizeAuditRootKey(c.RootCauseKey)
 	for _, ex := range existing {
 		if ex == nil || ex.Status == db.FindingFalsePositive || ex.Status == db.FindingDuplicate {
+			continue
+		}
+		// Same explicit root_cause_key on the same task (or overlapping assets) is a same-root-cause duplicate.
+		if rootNorm != "" && normalizeAuditRootKey(ex.RootCauseKey) == rootNorm &&
+			(len(c.AssetIDs) == 0 || len(ex.AssetIDs) == 0 || assetsOverlap(c.AssetIDs, ex.AssetIDs)) {
+			rep.SimilarFindingIDs = append(rep.SimilarFindingIDs, ex.ID)
 			continue
 		}
 		if normalizeAuditKey(ex.VulnClass) != vcNorm || !assetsOverlap(c.AssetIDs, ex.AssetIDs) {
@@ -236,19 +330,21 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 		"name":         str("候选漏洞名称"),
 		"severity":     str("critical|high|medium|low"),
 		"summary":      str("候选漏洞摘要"),
-		"evidence":     str("候选证据/PoC/命令输出"),
-		"asset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 ID 列表"},
-		"traffic_refs": map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "可选流量引用列表"},
+		"evidence":       str("候选证据/PoC/命令输出"),
+		"root_cause_key": str("可选：同根因去重短标识"),
+		"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 ID 列表"},
+		"traffic_refs":   map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "可选流量引用列表"},
 	}), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
-			FindingID   json.RawMessage   `json:"finding_id"`
-			VulnClass   string            `json:"vulnclass"`
-			Name        string            `json:"name"`
-			Severity    string            `json:"severity"`
-			Summary     string            `json:"summary"`
-			Evidence    string            `json:"evidence"`
-			AssetIDs    []json.RawMessage `json:"asset_ids"`
-			TrafficRefs []db.TrafficRef   `json:"traffic_refs"`
+			FindingID    json.RawMessage   `json:"finding_id"`
+			VulnClass    string            `json:"vulnclass"`
+			Name         string            `json:"name"`
+			Severity     string            `json:"severity"`
+			Summary      string            `json:"summary"`
+			Evidence     string            `json:"evidence"`
+			RootCauseKey string            `json:"root_cause_key"`
+			AssetIDs     []json.RawMessage `json:"asset_ids"`
+			TrafficRefs  []db.TrafficRef   `json:"traffic_refs"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -286,15 +382,21 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 					refs = append(refs, db.TrafficRef{Role: "proof"})
 				}
 			}
+			effProf := t.programProfile
+			if effProf == nil && taskID > 0 {
+				effProf = GetTaskProgramProfile(taskID)
+			}
 			rep := evaluateFindingCandidate(findingAuditCandidate{
-				TaskID:      taskID,
-				VulnClass:   f.VulnClass,
-				Name:        f.Name,
-				Severity:    f.Severity,
-				Summary:     f.Summary,
-				Evidence:    f.Evidence,
-				AssetIDs:    f.AssetIDs,
-				TrafficRefs: refs,
+				TaskID:         taskID,
+				VulnClass:      f.VulnClass,
+				Name:           f.Name,
+				Severity:       f.Severity,
+				Summary:        f.Summary,
+				Evidence:       f.Evidence,
+				RootCauseKey:   f.RootCauseKey,
+				AssetIDs:       f.AssetIDs,
+				TrafficRefs:    refs,
+				ProgramProfile: effProf,
 			}, existing)
 			var payload map[string]any
 			if resolved.NodeID != nil && t.ts != nil {
@@ -313,15 +415,21 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 		}
 
 		existing = t.existingFindingsForAudit(ctx, taskID)
+		effProf := t.programProfile
+		if effProf == nil && taskID > 0 {
+			effProf = GetTaskProgramProfile(taskID)
+		}
 		rep := evaluateFindingCandidate(findingAuditCandidate{
-			TaskID:      taskID,
-			VulnClass:   a.VulnClass,
-			Name:        a.Name,
-			Severity:    a.Severity,
-			Summary:     a.Summary,
-			Evidence:    a.Evidence,
-			AssetIDs:    pidList(a.AssetIDs),
-			TrafficRefs: a.TrafficRefs,
+			TaskID:         taskID,
+			VulnClass:      a.VulnClass,
+			Name:           a.Name,
+			Severity:       a.Severity,
+			Summary:        a.Summary,
+			Evidence:       a.Evidence,
+			RootCauseKey:   a.RootCauseKey,
+			AssetIDs:       pidList(a.AssetIDs),
+			TrafficRefs:    a.TrafficRefs,
+			ProgramProfile: effProf,
 		}, existing)
 		return jsonResult(map[string]any{"audit": rep})
 	})

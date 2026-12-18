@@ -356,17 +356,33 @@ func workerArtifactSpec(runDir string) string {
 	return "\n\n**中间产物输出规约**：脚本、payload、抓到的响应体、临时数据等一切中间产物，**一律写到本次意图的专属工作目录 " + runDir + "**（已自动建好，直接用相对路径写在这里即可，无需再手动建目录）——**不要写 /tmp、不要用其它绝对路径**。"
 }
 
+// ensureSharedTaskDir creates dir with group-writable setgid permissions (2770)
+// so both control-plane (UID 1000) and isolated artex-runner (UID 1001, shared
+// GID 1002) can chdir, read, and write inside task workspaces without EACCES.
+func ensureSharedTaskDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o770); err != nil {
+		return err
+	}
+	_ = os.Chmod(dir, os.ModeSetgid|0o770)
+	return nil
+}
+
 // ensureRunDir builds and creates an agent's working directory under base:
 // <base>/tasks/<taskID> for planner/main; <base>/tasks/<taskID>/i<intentID> for a
 // worker (intentID<=0 → task dir only). The "tasks/" segment groups per-task dirs
 // symmetrically with the chat agent's "sessions/<sessionID>". Best-effort mkdir — on
 // failure, writes fail the same way an unwritable CWD would.
 func ensureRunDir(base string, taskID, intentID int64) string {
-	dir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
+	taskDir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
+	_ = ensureSharedTaskDir(taskDir)
+	dir := taskDir
 	if intentID > 0 {
-		dir = filepath.Join(dir, "i"+strconv.FormatInt(intentID, 10))
+		dir = filepath.Join(taskDir, "i"+strconv.FormatInt(intentID, 10))
+		_ = ensureSharedTaskDir(dir)
 	}
-	_ = os.MkdirAll(dir, 0o755)
 	return dir
 }
 

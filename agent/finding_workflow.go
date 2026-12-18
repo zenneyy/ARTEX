@@ -17,11 +17,16 @@ const findingIDGuidance = "\n\n**漏洞编号约定**：finding_id 是独立漏�
 const evidenceDisciplineGuidance = `
 
 **证据分级与上报门槛（report_finding 之前先自查）**：
-- 证据分四级：L1 接口有响应、参数被后端处理；L2 证明输入真实影响了后端逻辑（引号闭合、条件差异、报错差异）；L3 真实影响达成（数据外带、越权读到他人数据、命令执行回显、登录绕过）；L4 关键影响（全量数据、系统接管）。
-- **只有达到 L3 才允许报 critical / high**；L2 最多报 medium，并在 evidence 写明利用条件；L1 不报漏洞，记进 TodoWrite 存疑项。
+- 证据分四级：L1 接口有响应、参数被后端处理；L2 证明输入真实影响了后端逻辑（引号闭合、条件差异、报错差异）；L3 真实安全影响达成（读取非公开/他人/内部敏感数据、越权修改他人数据、命令执行回显、非公开接口认证绕过、跨租户接管）；L4 关键影响（全量敏感数据、系统/云/域接管）。
+- **Bugcrowd VRT / 众测 P1–P5 对应口径**：critical=P1、high=P2、medium=P3、low=P4、P5=Informative（禁止上报）。
+- **只有达到 L3 才允许报 critical / high，且在众测（Bugcrowd/YesWeHack/Intigriti/HackerOne）模式下 medium(P3) 同样需要可证实的非公开安全影响**；仅停留在 L1/L2 或无敏感影响时，一律写进 record_fact 留作线索，**严禁降级凑数塞进 medium**。
+- **P5 / Informative 常见误报红线（严禁调用 report_finding）**：
+  1. **公开网站内容不构成漏洞**：公开网站搜索、自动补全（suggestions）、公开目录、公开博客/帮助文档、robots.txt 等，即使缺少 API Key 或仅靠可伪造 ` + "`Origin`" + ` 头放行，只要读出的全部是公开网页元数据且无 PII、无内部数据、无写入能力，均属 P5（Disclosure of Known Public Information / View Non-Sensitive Information），禁止报 medium。
+  2. **匿名 200 vs 错误凭据 401 不是鉴权绕过**：对公开搜索/门户接口（前端页面本身未下发 API Key），匿名请求走公开路由返回 200、而主动携带无效 Basic/ApiKey 头触发后端 401 属于正常鉴权校验行为，除非借此读到非公开索引/私有数据或执行写入，否则不是漏洞。
+  3. **同根因不拆多条**：同一主机/同一网关规则（例如同一 Origin 白名单对 /site 与 /suggestions）必须复用相同 ` + "`root_cause_key`" + ` 合并，不得拆成多条 finding。
 - 被挡住时先问一句：**挡住你的是"安全机制"（输入校验、权限判定、框架/ORM 防护、参数化查询），还是"外部运维约束"（网关、WAF、IP 白名单、组件未部署、网络隔离）？** 安全机制挡住 = 不是漏洞（顶多写加固建议），不要上报；外部约束挡住 = 可以上报，但 evidence 必须写明该前置条件，severity 按"绕过该约束后实际能拿到什么"评估并注明。
 - 观察 ≠ 推断：evidence 只写你**亲眼看到的**请求/响应原文与命令输出；从响应里"推断出"的结论写进 summary 或分析，不能当作证据。
-- severity 自查：给 critical / high 之前自问"最终谁受损、攻击者拿到了什么本不该拿的东西？"如果理由里出现"需要管理员配合 / 影响有限 / 本来就能看到"，那就不该评高危——**你的理由不能反驳你的定级**。critical 只留给：无权限或零前置，直接拿到敏感数据或执行命令。`
+- severity 自查：上报前自问"最终谁受损、攻击者拿到了什么**本不该公开/本不该属于自己**的东西？"如果理由里出现"均为公开数据 / 未发现 PII / 无写入能力 / 本来就能看到"，就**不要**报 medium/high/critical——**你的理由不能反驳你的定级**。`
 
 // reporterEvidenceAnnex 报告结构补充（只在 reporter 上注入，v0.4.5 起）。
 const reporterEvidenceAnnex = `
@@ -32,7 +37,8 @@ const reporterEvidenceAnnex = `
 - ` + "`## 证据`" + ` 只放亲眼看到的原文（请求/响应/命令输出）；推断写进 ` + "`## 根因分析`" + `，不得混入证据。
 - 小节标题只写“缺陷是什么、在哪”，**不写后果**，不用“可能存在 / 疑似 / 理论上”等措辞。
 - 某些验证因环境限制未执行（无内网、无账号、组件不可达）时，在报告末尾加 ` + "`## 未验证范围`" + ` 如实说明；无法验证的部分不得写成已确认。
-- 登记的 severity 与你的判断不一致时，在「影响与危害」中写“建议复核为 X 级”并说明理由，**不得擅自改写登记值**。
+- 登记的 severity 或平台 VRT 分类与你的证据核查不一致时：不得硬为虚高定级辩护；若核实该发现仅暴露公开网页/自动补全/无 PII 数据、属 P4/P5/Informative 或超出任务 Program Profile 选定分类，必须在报告顶部明确标注“**不建议提交：实属 P5/Informative（或超出选定 VRT 范围）**”，说明依据并建议通过 ` + "`triage_finding`" + ` 标记为 ` + "`false_positive`" + ` / ` + "`duplicate`" + `。
+- 若触发上下文附带【平台报告分类与 VRT 严格规范】（YesWeHack / Bugcrowd / Intigriti），必须**只从已勾选分类中精确选用官方漏洞名称与 CWE/CAPEC/VRT 路径**；YesWeHack 报告还必须写明官方 13 选 1 的 **Vulnerable Part**、完整 **CVSS 3.1** 向量及全部证据要素。
 - 现场截图：先用 ` + "`list_artifacts`" + ` 查本任务证据附件（reporter 没有任务上下文，调用时**必须带上当前 finding_id**，例如 ` + "`list_artifacts {\"finding_id\": 123}`" + `，工具会反查所属任务）；把与本漏洞相关（finding_id 匹配）的图片用 ` + "`![具体说明](artifact:<id>)`" + ` 插进「证据」小节。图注写清“什么系统的什么页面、证明了什么”；不要引用无关图片，也不要在没有图片时编造。
 - **存储桶 / 文件读取 / 上传类漏洞必须有图**：如果附件里有从 bucket/接口下载的文件样本（尤其照片），「证据」小节必须嵌入（拼图或单图）；图注写明 bucket/路径、样本数量与文件名（拼图以水印为准）。只有文字描述、没有样本图片时，在「未验证范围」里如实说明“未留存文件样本证据”，不得把“能读/能访问”写成“已获取数据”。
 - **SQL 注入必须有「复测命令」小节**：给出本次 worker 实测跑通的完整 sqlmap 命令（代码块，含 --batch --flush-session、真实 URL/参数/--data/--cookie），注明预期输出（Parameter/Type/DBMS）。命令只能取自证据或执行记录，不得编造；worker 未跑 sqlmap 时，如实写“未取得 sqlmap 复测命令”，不得虚构命令。`

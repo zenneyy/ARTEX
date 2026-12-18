@@ -167,7 +167,11 @@ func (r *CRSRuntime) writeCheckpointLockedSafe() error {
 	if path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	sharedDir := filepath.Dir(path)
+	if taskDir := filepath.Dir(sharedDir); taskDir != "" && taskDir != "." && taskDir != sharedDir {
+		_ = ensureSharedTaskDir(taskDir)
+	}
+	if err := ensureSharedTaskDir(sharedDir); err != nil {
 		return err
 	}
 	cp := r.snapshotCheckpoint()
@@ -176,10 +180,10 @@ func (r *CRSRuntime) writeCheckpointLockedSafe() error {
 		return err
 	}
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	if err := os.WriteFile(tmp, b, 0o660); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmp, 0o600)
+	_ = os.Chmod(tmp, 0o660)
 	return os.Rename(tmp, path)
 }
 

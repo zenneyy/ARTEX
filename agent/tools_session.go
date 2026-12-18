@@ -142,13 +142,19 @@ func (j *jarStore) saveLocked() error {
 		fmt.Fprintf(&b, "%s%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
 			prefix, e.Domain, sub, e.Path, sec, e.Expires, e.Name, e.Value)
 	}
-	if err := os.MkdirAll(filepath.Dir(j.path), 0o700); err != nil {
+	sessDir := filepath.Dir(j.path)
+	if sharedDir := filepath.Dir(sessDir); filepath.Base(sharedDir) == "shared" {
+		_ = ensureSharedTaskDir(filepath.Dir(sharedDir))
+		_ = ensureSharedTaskDir(sharedDir)
+	}
+	if err := ensureSharedTaskDir(sessDir); err != nil {
 		return err
 	}
 	tmp := j.path + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
+	if err := os.WriteFile(tmp, []byte(b.String()), 0o660); err != nil {
 		return err
 	}
+	_ = os.Chmod(tmp, 0o660)
 	return os.Rename(tmp, j.path)
 }
 
@@ -276,14 +282,19 @@ func sharedTaskJarPath(taskID int64, runDir, sessionName string) string {
 		} else if filepath.Base(root) == "shared" {
 			root = filepath.Dir(root)
 		}
+		_ = ensureSharedTaskDir(root)
+		_ = ensureSharedTaskDir(filepath.Join(root, "shared"))
 		dir := filepath.Join(root, "shared", "sessions")
-		if err := os.MkdirAll(dir, 0o700); err == nil {
+		if err := ensureSharedTaskDir(dir); err == nil {
 			return filepath.Join(dir, clean+".jar")
 		}
 	}
 	if base := strings.TrimSpace(os.Getenv("ARTEX_WORK_DIR")); base != "" && taskID > 0 {
-		dir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10), "shared", "sessions")
-		if err := os.MkdirAll(dir, 0o700); err == nil {
+		taskRoot := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
+		_ = ensureSharedTaskDir(taskRoot)
+		_ = ensureSharedTaskDir(filepath.Join(taskRoot, "shared"))
+		dir := filepath.Join(taskRoot, "shared", "sessions")
+		if err := ensureSharedTaskDir(dir); err == nil {
 			return filepath.Join(dir, clean+".jar")
 		}
 	}

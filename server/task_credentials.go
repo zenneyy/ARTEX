@@ -231,6 +231,34 @@ func (s *Server) pgDeleteTaskCredential(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+type createTaskCredentialReq struct {
+	Role   string             `json:"role"`
+	Config *db.TaskAuthConfig `json:"config"`
+}
+
+// POST /api/tasks/credentials/preview-check verifies a target account login before
+// a task is created (using the same SSRF-protected runAuthCheck + hidden-field
+// form-login context used by per-task credential self-examination).
+func (s *Server) pgPreviewCheckTaskCredential(w http.ResponseWriter, r *http.Request) {
+	var req createTaskCredentialReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if req.Config == nil {
+		writeErr(w, 400, "config 必填")
+		return
+	}
+	cfg := *req.Config
+	cfg.Enabled = true
+	if err := cfg.Normalize(); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	res := runAuthCheck(&cfg, s.m.AuthenticatedProxyAddr(), s.m.ProxyCACert())
+	writeJSON(w, 200, map[string]any{"result": res})
+}
+
 func (s *Server) pgCheckTaskCredential(w http.ResponseWriter, r *http.Request) {
 	taskID, ok := s.taskIDFromPath(w, r)
 	if !ok {

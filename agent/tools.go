@@ -2502,8 +2502,22 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			a.Name = a.VulnClass
 		}
 		if strings.TrimSpace(a.Severity) == "" {
-			a.Severity = "medium"
-			normalizedNote += "；未给 severity，按 medium 处理"
+			return actool.Errorf("severity 必填（critical|high|medium|low），禁止省略并默认落入 medium"), nil
+		}
+		if normSev, okSev := db.NormalizeProgramSeverity(a.Severity); okSev {
+			a.Severity = normSev
+		}
+		effProfile := t.programProfile
+		if effProfile == nil && t.taskID > 0 {
+			effProfile = GetTaskProgramProfile(t.taskID)
+		}
+		if effProfile != nil && !effProfile.IsZero() {
+			if okSev, reason := effProfile.IsSeverityAllowed(a.Severity); !okSev {
+				return actool.Errorf("report_finding 被 Program Profile 严重度门控拦截：" + reason), nil
+			}
+			if excluded, reason := effProfile.IsVulnClassExcluded(a.VulnClass, a.Name, a.Summary); excluded {
+				return actool.Errorf("report_finding 被 Program Profile 漏洞分类门控拦截：" + reason), nil
+			}
 		}
 		if msg := validateFindingEvidence(a.Severity, a.Evidence); msg != "" {
 			return actool.Errorf(msg), nil
@@ -2583,14 +2597,16 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if t.findingAuditor != nil {
 			existing := t.existingFindingsForAudit(ctx, t.taskID)
 			rep := evaluateFindingCandidate(findingAuditCandidate{
-				TaskID:      t.taskID,
-				VulnClass:   a.VulnClass,
-				Name:        a.Name,
-				Severity:    a.Severity,
-				Summary:     a.Summary,
-				Evidence:    a.Evidence,
-				AssetIDs:    pidList(a.AssetIDs),
-				TrafficRefs: refs,
+				TaskID:         t.taskID,
+				VulnClass:      a.VulnClass,
+				Name:           a.Name,
+				Severity:       a.Severity,
+				Summary:        a.Summary,
+				Evidence:       a.Evidence,
+				RootCauseKey:   a.RootCauseKey,
+				AssetIDs:       pidList(a.AssetIDs),
+				TrafficRefs:    refs,
+				ProgramProfile: effProfile,
 			}, existing)
 			if rep.Verdict == "reject_false_positive" || rep.Verdict == "duplicate" ||
 				(rep.Verdict == "needs_verification" && (a.Severity == "critical" || a.Severity == "high" || a.Severity == "medium")) {

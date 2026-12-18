@@ -46,6 +46,13 @@ import {
 import { toast } from "sonner";
 
 import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-editor";
+import {
+  CreateTaskCredentialsSection,
+  createInitialTwoAccountDrafts,
+  draftSlotToCredentialInput,
+  type DraftCredentialSlot,
+} from "@/components/create-task-credentials";
+import { ProgramTaxonomySelector } from "@/components/program-taxonomy-selector";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
@@ -3556,6 +3563,10 @@ function CreateTaskSheet({
   const [progExpanded, setProgExpanded] = React.useState(false);
   const [progPlatform, setProgPlatform] = React.useState("");
   const [progHandle, setProgHandle] = React.useState("");
+  const [progTaxonomyCats, setProgTaxonomyCats] = React.useState<string[]>([]);
+  const [progMinSeverity, setProgMinSeverity] = React.useState("");
+  const [progExcludedVulns, setProgExcludedVulns] = React.useState("");
+  const [progStrictTaxonomy, setProgStrictTaxonomy] = React.useState(false);
   const [progRPS, setProgRPS] = React.useState("");
   const [progAllowedHosts, setProgAllowedHosts] = React.useState("");
   const [progDeniedHosts, setProgDeniedHosts] = React.useState("");
@@ -3567,6 +3578,8 @@ function CreateTaskSheet({
   const [progWindowStart, setProgWindowStart] = React.useState("");
   const [progWindowEnd, setProgWindowEnd] = React.useState("");
   const [progTimezone, setProgTimezone] = React.useState("");
+  const [credSlots, setCredSlots] = React.useState<DraftCredentialSlot[]>(() => createInitialTwoAccountDrafts());
+  const [verifyCredsOnCreate, setVerifyCredsOnCreate] = React.useState(true);
   const [capInherit, setCapInherit] = React.useState(true);
   const [capLevel, setCapLevel] = React.useState(20);
   const [stealthOverride, setStealthOverride] = React.useState<TaskStealthOverride>("inherit");
@@ -3650,6 +3663,10 @@ function CreateTaskSheet({
       const optProfile: ProgramProfile = {
         ...(progPlatform.trim() ? { platform: progPlatform.trim() } : {}),
         ...(progHandle.trim() ? { handle: progHandle.trim() } : {}),
+        ...(progTaxonomyCats.length ? { allowed_taxonomy_categories: progTaxonomyCats } : {}),
+        ...(progMinSeverity.trim() ? { min_report_severity: progMinSeverity.trim() } : {}),
+        ...(splitLines(progExcludedVulns).length ? { excluded_vuln_classes: splitLines(progExcludedVulns) } : {}),
+        ...(progStrictTaxonomy ? { strict_taxonomy: true } : {}),
         ...(splitLines(progExcluded).length ? { excluded: splitLines(progExcluded) } : {}),
         ...(splitLines(progScanners).length ? { scanners_allowed: splitLines(progScanners) } : {}),
         ...(splitLines(progAllowedHosts).length ? { allowed_hosts: splitLines(progAllowedHosts) } : {}),
@@ -3665,6 +3682,9 @@ function CreateTaskSheet({
             : {}),
       };
       const hasOptProfile = Object.keys(optProfile).length > 0;
+      const enabledCreds = credSlots
+        .filter((s) => s.enabled)
+        .map((s) => draftSlotToCredentialInput(s));
       await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
@@ -3684,6 +3704,8 @@ function CreateTaskSheet({
           ? { ...authCfg, login_url: authCfg.login_url.trim(), username: authCfg.username?.trim() }
           : undefined,
         programProfile: hasOptProfile ? optProfile : undefined,
+        credentials: enabledCreds.length ? enabledCreds : undefined,
+        verifyCredentials: enabledCreds.length > 0 && verifyCredsOnCreate,
         capabilityLevel: capInherit ? 0 : normalizeGlobalCapabilityLevel(capLevel),
         stealthMode: stealthOverride,
       });
@@ -3704,6 +3726,12 @@ function CreateTaskSheet({
       setProgExpanded(false);
       setProgPlatform("");
       setProgHandle("");
+      setProgTaxonomyCats([]);
+      setProgMinSeverity("");
+      setProgExcludedVulns("");
+      setProgStrictTaxonomy(false);
+      setCredSlots(createInitialTwoAccountDrafts());
+      setVerifyCredsOnCreate(true);
       setProgRPS("");
       setProgAllowedHosts("");
       setProgDeniedHosts("");
@@ -4068,19 +4096,40 @@ function CreateTaskSheet({
               </CollapsibleContent>
             </Collapsible>
 
+            <CreateTaskCredentialsSection
+              slots={credSlots}
+              onChange={setCredSlots}
+              verifyOnCreate={verifyCredsOnCreate}
+              onVerifyOnCreateChange={setVerifyCredsOnCreate}
+            />
+
             <Collapsible open={progExpanded} onOpenChange={setProgExpanded} className="rounded-md border p-3">
               <CollapsibleTrigger asChild>
                 <button type="button" className="flex w-full items-center justify-between text-left text-sm font-medium">
-                  <span>Program Profile（众测 / 速率 / 时间窗，可选）</span>
+                  <span>Program Profile（众测平台 / VRT 分类 / 速率 / 时间窗，可选）</span>
                   <span className="text-muted-foreground text-xs">{progExpanded ? "收起" : "展开"}</span>
                 </button>
               </CollapsibleTrigger>
               <CollapsibleContent className="mt-3 space-y-3">
-                <div className="grid gap-2 sm:grid-cols-2">
-                  <Input value={progPlatform} onChange={(e) => setProgPlatform(e.target.value)} placeholder="平台 (如 hackerone)" />
+                <ProgramTaxonomySelector
+                  compact
+                  value={{
+                    platform: progPlatform,
+                    allowedTaxonomyCategories: progTaxonomyCats,
+                    minReportSeverity: progMinSeverity,
+                    excludedVulnClasses: progExcludedVulns,
+                    strictTaxonomy: progStrictTaxonomy,
+                  }}
+                  onChange={(next) => {
+                    setProgPlatform(next.platform);
+                    setProgTaxonomyCats(next.allowedTaxonomyCategories);
+                    setProgMinSeverity(next.minReportSeverity);
+                    setProgExcludedVulns(next.excludedVulnClasses);
+                    setProgStrictTaxonomy(next.strictTaxonomy);
+                  }}
+                />
+                <div className="grid gap-2 sm:grid-cols-3">
                   <Input value={progHandle} onChange={(e) => setProgHandle(e.target.value)} placeholder="Handle (X-Bug-Bounty)" />
-                </div>
-                <div className="grid gap-2 sm:grid-cols-2">
                   <Input type="number" min={0} max={100} step="0.5" value={progRPS} onChange={(e) => setProgRPS(e.target.value)} placeholder="RPS 上限 (0=不限)" />
                   <Input type="number" min={0} max={32} value={progMaxConcurrent} onChange={(e) => setProgMaxConcurrent(e.target.value)} placeholder="最大并发 (0=不限)" />
                 </div>

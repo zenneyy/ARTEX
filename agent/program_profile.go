@@ -142,6 +142,106 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 		b.WriteString("\n- 允许的扫描器/工具族：" + strings.Join(p.ScannersAllowed, ", ") +
 			"；未列出的扫描器不要主动使用（手工 curl/单请求验证不受此限，但仍受速率与范围约束）。")
 	}
+	if allowedSev := p.EffectiveAllowedSeverities(); allowedSev != nil {
+		var list []string
+		for _, s := range []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow} {
+			if allowedSev[s] {
+				list = append(list, fmt.Sprintf("%s(%s)", s, db.BugcrowdPriorityForSeverity(s)))
+			}
+		}
+		if len(list) > 0 {
+			b.WriteString("\n- **允许上报严重度范围（硬门控）**：" + strings.Join(list, ", ") +
+				"；低于此门槛或 P5/Informative（如公开网站搜索/自动补全、无 PII 公开目录、缺失安全头）严禁调用 report_finding，请改记 record_fact 或直接丢弃。")
+		}
+	}
+	if len(p.ExcludedVulnClasses) > 0 {
+		b.WriteString("\n- **排除的漏洞类别（excluded_vuln_classes，硬拦截）**：" + strings.Join(p.ExcludedVulnClasses, ", ") +
+			"；命中将被 report_finding 直接拒绝。")
+	}
+	if tax, selected := db.SelectedTaxonomyCategories(p); tax != nil {
+		if len(p.AllowedTaxonomyCategories) > 0 && len(selected) > 0 {
+			labels := make([]string, 0, len(selected))
+			for _, c := range selected {
+				labels = append(labels, c.Label)
+			}
+			b.WriteString(fmt.Sprintf("\n- **%s 选定 VRT/分类范围**：仅限 %s；未选中的分类/优先级（如未选 P4/P5）禁止上报。",
+				tax.DisplayName, strings.Join(labels, " | ")))
+		}
+		if p.Platform == "yeswehack" {
+			b.WriteString("\n- **YesWeHack 上报规范**：严格使用所选分类中的官方漏洞名称与 CWE 编号，明确标注 Vulnerable Part（13 项官方下拉值之一）与完整 CVSS 3.1 特征向量，并满足全部证据要求（不得仅提交扫描器输出）。")
+		} else if p.Platform == "bugcrowd" {
+			b.WriteString("\n- **Bugcrowd VRT 定级映射**：critical=P1、high=P2、medium=P3、low=P4、P5=Informative（禁报）。公开页面元数据/搜索自动补全/无敏感数据的读取属 P5，不得抬升为 medium(P3)。")
+		} else if p.Platform == "intigriti" {
+			b.WriteString("\n- **Intigriti 分类规范**：严格从所选 Intigriti 分类中选用对应的 CWE/CAPEC 条目名称，并证明实际安全影响。")
+		}
+	}
+	return b.String()
+}
+
+// RenderReporterTaxonomyBlock renders the exact, filtered platform reporting taxonomy
+// (YesWeHack / Bugcrowd / Intigriti) injected into Reporter runs so the final Markdown
+// report strictly selects only from operator-chosen categories and satisfies platform rules.
+func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
+	if p == nil || p.IsZero() {
+		return ""
+	}
+	tax, selected := db.SelectedTaxonomyCategories(p)
+	if tax == nil && len(p.ExcludedVulnClasses) == 0 && p.EffectiveAllowedSeverities() == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n【平台报告分类与 VRT 严格规范（由任务 Program Profile 强制生效）】")
+	if p.Platform != "" {
+		b.WriteString("\n- 目标平台: " + p.Platform)
+		if p.Handle != "" {
+			b.WriteString(" (" + p.Handle + ")")
+		}
+	}
+	if allowedSev := p.EffectiveAllowedSeverities(); allowedSev != nil {
+		var list []string
+		for _, s := range []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow} {
+			if allowedSev[s] {
+				list = append(list, fmt.Sprintf("%s/%s", s, db.BugcrowdPriorityForSeverity(s)))
+			}
+		}
+		b.WriteString("\n- 允许上报严重度: " + strings.Join(list, ", ") + "（若核查后实属 P4/P5/Informative 或公开无敏感数据，必须在报告顶部明确标注【不建议提交：P5/Informative 或超出允许级别】，并优先通过 triage_finding 标为 false_positive，切勿硬为虚高定级辩护）。")
+	}
+	if len(p.ExcludedVulnClasses) > 0 {
+		b.WriteString("\n- 排除漏洞类型: " + strings.Join(p.ExcludedVulnClasses, ", "))
+	}
+	if tax != nil && len(selected) > 0 {
+		b.WriteString(fmt.Sprintf("\n\n### %s 允许使用的分类与精确条目（仅允许从以下已勾选分类中选择，禁止选用未勾选分类）\n", tax.DisplayName))
+		for _, cat := range selected {
+			b.WriteString(fmt.Sprintf("\n#### %s\n", cat.Label))
+			for i, e := range cat.Entries {
+				if e.CWE != "" && !strings.Contains(strings.ToLower(e.Name), strings.ToLower(e.CWE)) {
+					b.WriteString(fmt.Sprintf("%d. %s — %s\n", i+1, e.Name, e.CWE))
+				} else {
+					b.WriteString(fmt.Sprintf("%d. %s\n", i+1, e.Name))
+				}
+			}
+		}
+		if p.Platform == "yeswehack" {
+			b.WriteString("\n### YesWeHack 必填项（update_finding_report 会强制校验）\n")
+			b.WriteString("1. **Exact Taxonomy Name & CWE**：逐字使用上方所选分类中的官方漏洞名称，并完整保留对应的 CWE 编号。\n")
+			b.WriteString("2. **Vulnerable Part（从以下 13 个下拉值中精确选 1 项）**：" + strings.Join(tax.VulnerableParts, " | ") + "\n")
+			b.WriteString("3. **CVSS 3.1 Characteristics（给出完整向量 CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:... 及各指标值，按实测场景如实评估，严禁虚高）**：\n")
+			for _, m := range tax.CVSS31Metrics {
+				b.WriteString(fmt.Sprintf("   - %s (%s): %s\n", m.Name, m.Code, strings.Join(m.Values, ", ")))
+			}
+			b.WriteString("4. **Evidence Requirements（每条必须落实，未获取项如实写明）**：\n")
+			for _, req := range tax.EvidenceRequirements {
+				b.WriteString("   - " + req + "\n")
+			}
+		} else if p.Platform == "bugcrowd" {
+			b.WriteString("\n### Bugcrowd VRT 报告规范\n")
+			b.WriteString("- 在报告元数据中写明精确匹配的 Bugcrowd VRT 条目路径及对应优先级（P1=critical, P2=high, P3=medium, P4=low）。\n")
+			b.WriteString("- 若实际影响属于未勾选的 P4/P5（例如 `Sensitive Data Exposure > Disclosure of Known Public Information`、`Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > View Non-Sensitive Information`、`Broken Authentication and Session Management > Weak Login Function > Not Operational or Intended Public Access`），明确判为不可提交的 P5/Informative，严禁凑成 P3/medium。\n")
+		} else if p.Platform == "intigriti" {
+			b.WriteString("\n### Intigriti 报告规范\n")
+			b.WriteString("- 在报告元数据中逐字写明上方已勾选 Intigriti 分类中的精确漏洞条目（保留 CWE/CAPEC/LLM/ASI 编号）。\n")
+		}
+	}
 	return b.String()
 }
 

@@ -14,11 +14,11 @@ func validateFindingEvidence(severity, evidence string) string {
 	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case "critical":
 		if n < 200 {
-			return "证据不足以支撑 critical 级别：evidence 至少需要 200 字的可核验原始证据（请求/响应原文、命令输出、回显片段）。请补全证据后重新调用 report_finding；若实际只达到 L2（证明输入影响了后端逻辑但未拿到真实影响），请把 severity 降为 medium 并写明利用条件。"
+			return "证据不足以支撑 critical 级别：evidence 至少需要 200 字的可核验原始证据（请求/响应原文、命令输出、回显片段）。请补全证据后重新调用 report_finding；若仅达 L2 可降为 medium 并证明非公开影响，否则改用 record_fact 记为待验证线索。"
 		}
 	case "high":
 		if n < 120 {
-			return "证据不足以支撑 high 级别：evidence 至少需要 120 字的可核验原始证据（请求/响应原文、命令输出或回显片段）。请补全后重新调用 report_finding；若只是间接推断，请把 severity 降为 medium 并注明。"
+			return "证据不足以支撑 high 级别：evidence 至少需要 120 字的可核验原始证据（请求/响应原文、命令输出或回显片段）。请补全后重新调用 report_finding；若仅达 L2 可降为 medium 并证明非公开影响，否则改用 record_fact 记为线索。"
 		}
 	}
 	return ""

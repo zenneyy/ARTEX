@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 import (
 	"archive/zip"
@@ -615,9 +615,14 @@ func (s *Server) recordArtifactAbs(abs, taskKey string, findingID int64, name, k
 		kind = autoKind
 	}
 	dir := s.taskArtifactsDir(taskKey)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if taskRoot := filepath.Dir(dir); taskRoot != "" && taskRoot != "." && taskRoot != dir {
+		_ = os.MkdirAll(taskRoot, 0o770)
+		_ = os.Chmod(taskRoot, os.ModeSetgid|0o770)
+	}
+	if err := os.MkdirAll(dir, 0o770); err != nil {
 		return nil, fmt.Errorf("创建附件目录失败：%w", err)
 	}
+	_ = os.Chmod(dir, os.ModeSetgid|0o770)
 	storage := filepath.Join("tasks", taskKey, "artifacts",
 		fmt.Sprintf("%d-%s", time.Now().UnixNano(), name))
 	dst := filepath.Join(s.m.dir, storage)
