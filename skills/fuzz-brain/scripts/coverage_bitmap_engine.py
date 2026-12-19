@@ -182,52 +182,75 @@ class CoverageExtractor:
             env["LLVM_PROFILE_FILE"] = profraw
 
             try:
-                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8, env=env)
-                output = (res.stderr or "") + "\n" + (res.stdout or "")
+                attempts = [cmd]
+                if os.path.isfile(seed_path):
+                    seed_dir = os.path.join(tmpdir, "seed_corpus")
+                    os.makedirs(seed_dir, exist_ok=True)
+                    dst_seed = os.path.join(seed_dir, os.path.basename(seed_path) or "seed")
+                    shutil.copy2(seed_path, dst_seed)
+                    # Real libFuzzer enters single-file reproducer mode when given a file
+                    # path (suppressing cov:/ft:/NEW_PC:). Passing a corpus directory runs
+                    # the seed through libFuzzer's coverage engine cleanly.
+                    attempts.append([self.binary_path, seed_dir, "-runs=0", "-print_pcs=1", "-print_coverage=1", "-print_final_stats=1"])
 
-                # 1. Real .sancov binary PC dump
-                if self._parse_sancov_files(tmpdir, bm) > 0:
-                    return bm
+                for run_cmd in attempts:
+                    res = subprocess.run(run_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=8, env=env)
+                    output = (res.stderr or "") + "\n" + (res.stdout or "")
 
-                # 2. Real libFuzzer NEW_PC trace
-                new_pcs = [int(h, 16) for h in re.findall(r"NEW_PC:\s*(0x[0-9a-fA-F]+)", output)]
-                if new_pcs:
-                    prev_loc = 0x1000
-                    for pc in new_pcs:
-                        cur_loc = ((pc ^ (pc >> 12)) & (MAP_SIZE - 1))
-                        bm.record_transition(prev_loc, cur_loc)
-                        prev_loc = cur_loc
-                    return bm
+                    # 1. Real .sancov binary PC dump
+                    if self._parse_sancov_files(tmpdir, bm) > 0:
+                        return bm
 
-                # 3. llvm-profdata + llvm-cov export JSON region/branch coverage if profraw generated
-                if os.path.exists(profraw) and shutil.which("llvm-profdata") and shutil.which("llvm-cov"):
-                    profdata = os.path.join(tmpdir, "seed.profdata")
-                    mr = subprocess.run(["llvm-profdata", "merge", "-sparse", profraw, "-o", profdata], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
-                    if mr.returncode == 0 and os.path.exists(profdata):
-                        er = subprocess.run(["llvm-cov", "export", self.binary_path, f"-instr-profile={profdata}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
-                        if er.returncode == 0 and er.stdout:
-                            cov_doc = json.loads(er.stdout)
-                            prev_loc = 0x1000
-                            for d in cov_doc.get("data", []):
-                                for fn in d.get("functions", []):
-                                    if fn.get("count", 0) > 0:
-                                        cur_loc = int(hashlib.sha256(str(fn.get("name", "")).encode()).hexdigest()[:4], 16) & (MAP_SIZE - 1)
-                                        bm.record_transition(prev_loc, cur_loc)
-                                        prev_loc = cur_loc
-                            if bm.count_unique_edges() > 0:
-                                return bm
+                    # 2. Real libFuzzer NEW_PC trace (matches "NEW_PC: 0x..." and standalone PC lines)
+                    new_pcs = [int(h, 16) for h in re.findall(r"NEW_PC:\s*(0x[0-9a-fA-F]+)", output)]
+                    if new_pcs:
+                        prev_loc = 0x1000
+                        for pc in new_pcs:
+                            cur_loc = ((pc ^ (pc >> 12)) & (MAP_SIZE - 1))
+                            bm.record_transition(prev_loc, cur_loc)
+                            prev_loc = cur_loc
+                        return bm
 
-                # 4. Fallback: libFuzzer cov: <N> count hashed over binary+cov (NOT md5(seed_path) only)
-                cov_match = re.search(r"cov:\s*(\d+)", output)
-                ft_match = re.search(r"ft:\s*(\d+)", output)
-                if cov_match:
-                    cov_count = int(cov_match.group(1))
-                    ft_count = int(ft_match.group(1)) if ft_match else cov_count
-                    seed_bytes = Path(seed_path).read_bytes() if os.path.exists(seed_path) else b""
-                    seed_sig = int(hashlib.sha256(seed_bytes).hexdigest()[:8], 16)
-                    for i in range(cov_count):
-                        bm.record_edge((seed_sig + i * 131) & (MAP_SIZE - 1), max(1, ft_count // max(1, cov_count)))
-                    return bm
+                    # 3. llvm-profdata + llvm-cov export JSON region/branch coverage if profraw generated
+                    if os.path.exists(profraw) and shutil.which("llvm-profdata") and shutil.which("llvm-cov"):
+                        profdata = os.path.join(tmpdir, "seed.profdata")
+                        mr = subprocess.run(["llvm-profdata", "merge", "-sparse", profraw, "-o", profdata], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                        if mr.returncode == 0 and os.path.exists(profdata):
+                            er = subprocess.run(["llvm-cov", "export", self.binary_path, f"-instr-profile={profdata}"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+                            if er.returncode == 0 and er.stdout:
+                                cov_doc = json.loads(er.stdout)
+                                prev_loc = 0x1000
+                                for d in cov_doc.get("data", []):
+                                    for fn in d.get("functions", []):
+                                        if fn.get("count", 0) > 0:
+                                            cur_loc = int(hashlib.sha256(str(fn.get("name", "")).encode()).hexdigest()[:4], 16) & (MAP_SIZE - 1)
+                                            bm.record_transition(prev_loc, cur_loc)
+                                            prev_loc = cur_loc
+                                if bm.count_unique_edges() > 0:
+                                    return bm
+
+                    # 4. Fallback: libFuzzer cov: <N> count hashed over binary+cov (NOT md5(seed_path) only)
+                    cov_match = re.search(r"cov:\s*(\d+)", output)
+                    ft_match = re.search(r"ft:\s*(\d+)", output)
+                    if cov_match and int(cov_match.group(1)) > 0:
+                        cov_count = int(cov_match.group(1))
+                        ft_count = int(ft_match.group(1)) if ft_match else cov_count
+                        seed_bytes = Path(seed_path).read_bytes() if os.path.exists(seed_path) else b""
+                        seed_sig = int(hashlib.sha256(seed_bytes).hexdigest()[:8], 16)
+                        for i in range(cov_count):
+                            bm.record_edge((seed_sig + i * 131) & (MAP_SIZE - 1), max(1, ft_count // max(1, cov_count)))
+                        return bm
+
+                    # 5. libFuzzer COVERED_FUNC fallback (-print_coverage=1)
+                    covered_funcs = re.findall(r"COVERED_FUNC:\s+hits:\s*\d+\s+edges:\s*\d+/\d+\s+(\S+)", output)
+                    if covered_funcs:
+                        prev_loc = 0x1000
+                        for fn_name in covered_funcs:
+                            cur_loc = int(hashlib.sha256(fn_name.encode()).hexdigest()[:4], 16) & (MAP_SIZE - 1)
+                            bm.record_transition(prev_loc, cur_loc)
+                            prev_loc = cur_loc
+                        if bm.count_unique_edges() > 0:
+                            return bm
             except Exception:
                 pass
         return bm

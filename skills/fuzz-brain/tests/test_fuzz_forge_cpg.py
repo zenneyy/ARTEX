@@ -67,6 +67,24 @@ class FuzzForgeCPGTests(unittest.TestCase):
             pcs = coverage_bitmap_engine.CoverageExtractor("")._parse_sancov_files(cdir, bm)
             self.assertEqual(pcs, 3)
 
+            # Simulate real libFuzzer: bare seed file prints no cov:/NEW_PC:, corpus dir prints #1 INITED cov: 3 ft: 4
+            fake_lf = os.path.join(td, "fake_lf.sh")
+            with open(fake_lf, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n")
+                f.write('if [ -d "$1" ]; then\n')
+                f.write('  echo "#1\tINITED cov: 3 ft: 4 corp: 1/12b exec/s: 0 rss: 25Mb" >&2\n')
+                f.write('  echo "COVERED_FUNC: hits: 1 edges: 2/3 cov_target" >&2\n')
+                f.write("else\n")
+                f.write('  echo "Running 1 inputs 1 time(s) each." >&2\n')
+                f.write('  echo "Executed $1 in 0 ms" >&2\n')
+                f.write("fi\n")
+            os.chmod(fake_lf, 0o755)
+            seed_f = os.path.join(td, "seed.bin")
+            with open(seed_f, "wb") as f:
+                f.write(b"SAM_TEST")
+            bm_lf = coverage_bitmap_engine.CoverageExtractor(fake_lf).evaluate_seed(seed_f)
+            self.assertGreater(bm_lf.count_unique_edges(), 0)
+
     def test_dictionary_extractor_parses_c_and_elf_rodata(self):
         with tempfile.TemporaryDirectory() as td:
             src = os.path.join(td, "sample.c")
