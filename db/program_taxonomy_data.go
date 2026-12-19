@@ -636,6 +636,24 @@ func intigritiTaxonomy() PlatformTaxonomy {
 	return PlatformTaxonomy{
 		Platform:    "intigriti",
 		DisplayName: "Intigriti",
+		CVSS31Metrics: []CVSSMetric{
+			{Code: "AV", Name: "Attack Vector", Values: []string{"Network", "Adjacent", "Local", "Physical"}},
+			{Code: "AC", Name: "Attack Complexity", Values: []string{"Low", "High"}},
+			{Code: "PR", Name: "Privileges Required", Values: []string{"None", "Low", "High"}},
+			{Code: "UI", Name: "User Interaction", Values: []string{"None", "Required"}},
+			{Code: "S", Name: "Scope", Values: []string{"Unchanged", "Changed"}},
+			{Code: "C", Name: "Confidentiality", Values: []string{"None", "Low", "High"}},
+			{Code: "I", Name: "Integrity", Values: []string{"None", "Low", "High"}},
+			{Code: "A", Name: "Availability", Values: []string{"None", "Low", "High"}},
+		},
+		SeverityBands: []SeverityBand{
+			{Label: "None", Range: "0.0", InternalSeverity: "info"},
+			{Label: "Low", Range: "0.1 - 3.9", InternalSeverity: SeverityLow},
+			{Label: "Medium", Range: "4.0 - 6.9", InternalSeverity: SeverityMedium},
+			{Label: "High", Range: "7.0 - 8.9", InternalSeverity: SeverityHigh},
+			{Label: "Critical", Range: "9.0 - 9.4", InternalSeverity: SeverityCritical},
+			{Label: "Exceptional", Range: "9.5 - 10.0", InternalSeverity: SeverityCritical},
+		},
 		DefaultSelectedIDs: []string{
 			"Cross site scripting",
 			"Broken Authentication",

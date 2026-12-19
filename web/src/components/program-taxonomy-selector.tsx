@@ -234,6 +234,37 @@ export function ProgramTaxonomySelector({
         <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
           {SEVERITY_OPTIONS.map((opt) => {
             const checked = value.allowedSeverities.includes(opt.id);
+            const plat = value.platform.toLowerCase();
+            const displayLabel =
+              plat === "intigriti"
+                ? opt.id === "critical"
+                  ? "Critical / Exceptional"
+                  : opt.id === "info"
+                    ? "None"
+                    : opt.label
+                : opt.label;
+            const displayTag =
+              plat === "intigriti"
+                ? opt.id === "critical"
+                  ? "9.0–10.0"
+                  : opt.id === "high"
+                    ? "7.0–8.9"
+                    : opt.id === "medium"
+                      ? "4.0–6.9"
+                      : opt.id === "low"
+                        ? "0.1–3.9"
+                        : "0.0"
+                : plat === "yeswehack"
+                  ? opt.id === "critical"
+                    ? "9.0–10.0"
+                    : opt.id === "high"
+                      ? "7.0–8.9"
+                      : opt.id === "medium"
+                        ? "4.0–6.9"
+                        : opt.id === "low"
+                          ? "0.1–3.9"
+                          : "0.0"
+                  : opt.tier;
             return (
               <label
                 key={opt.id}
@@ -246,7 +277,7 @@ export function ProgramTaxonomySelector({
                 <Checkbox checked={checked} onCheckedChange={() => toggleSeverity(opt.id)} />
                 <span className={`size-2 shrink-0 rounded-full ${opt.dotClass}`} />
                 <span className="truncate">
-                  {opt.label} <span className="font-mono text-[11px] text-muted-foreground">[{opt.tier}]</span>
+                  {displayLabel} <span className="font-mono text-[11px] text-muted-foreground">[{displayTag}]</span>
                 </span>
               </label>
             );
@@ -346,6 +377,15 @@ export function ProgramTaxonomySelector({
                 YesWeHack 强校验
               </Badge>
               <span>保留精确名称 + CWE · 13 项 Vulnerable Part 下拉强制选 1 · 完整 CVSS 3.1 特征 · 12 项证据清单</span>
+            </div>
+          )}
+
+          {activeTax.platform === "intigriti" && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded bg-primary/5 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+              <Badge variant="outline" className="text-[10px]">
+                Intigriti CVSS 3.1 强校验
+              </Badge>
+              <span>None (0.0) · Low (0.1–3.9) · Medium (4.0–6.9) · High (7.0–8.9) · Critical (9.0–9.4) · Exceptional (9.5–10.0)</span>
             </div>
           )}
 

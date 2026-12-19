@@ -31,6 +31,13 @@ type CVSSMetric struct {
 	Values []string `json:"values"`
 }
 
+// SeverityBand maps a platform-specific severity label + CVSS range to ARTEX severity.
+type SeverityBand struct {
+	Label            string `json:"label"`
+	Range            string `json:"range"`
+	InternalSeverity string `json:"internal_severity"`
+}
+
 // PlatformTaxonomy holds the full canonical reporting taxonomy for a platform.
 type PlatformTaxonomy struct {
 	Platform             string             `json:"platform"`
@@ -38,15 +45,16 @@ type PlatformTaxonomy struct {
 	Categories           []TaxonomyCategory `json:"categories"`
 	VulnerableParts      []string           `json:"vulnerable_parts,omitempty"`
 	CVSS31Metrics        []CVSSMetric       `json:"cvss31_metrics,omitempty"`
+	SeverityBands        []SeverityBand     `json:"severity_bands,omitempty"`
 	EvidenceRequirements []string           `json:"evidence_requirements,omitempty"`
 	DefaultSelectedIDs   []string           `json:"default_selected_ids,omitempty"`
 }
 
-// NormalizeProgramSeverity maps critical/high/medium/low/info and P1..P5 aliases to
-// ARTEX canonical severities.
+// NormalizeProgramSeverity maps critical/high/medium/low/info, Bugcrowd P1..P5,
+// and Intigriti Exceptional/None aliases to ARTEX canonical severities.
 func NormalizeProgramSeverity(raw string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "critical", "p1":
+	case "critical", "p1", "exceptional":
 		return SeverityCritical, true
 	case "high", "p2":
 		return SeverityHigh, true
@@ -54,7 +62,7 @@ func NormalizeProgramSeverity(raw string) (string, bool) {
 		return SeverityMedium, true
 	case "low", "p4":
 		return SeverityLow, true
-	case "info", "informative", "p5":
+	case "info", "informative", "p5", "none":
 		return "info", true
 	default:
 		return "", false
@@ -389,19 +397,21 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 		}
 	}
 
-	// 2. YesWeHack-specific mandatory fields: Vulnerable Part dropdown + CVSS 3.1 characteristics.
-	if p.Platform == "yeswehack" {
-		matchedPart := false
-		for _, vp := range tax.VulnerableParts {
-			if strings.Contains(lowerReport, strings.ToLower(vp)) {
-				matchedPart = true
-				break
+	// 2. YesWeHack & Intigriti CVSS 3.1 mandatory requirements (plus YesWeHack Vulnerable Part).
+	if p.Platform == "yeswehack" || p.Platform == "intigriti" {
+		if p.Platform == "yeswehack" {
+			matchedPart := false
+			for _, vp := range tax.VulnerableParts {
+				if strings.Contains(lowerReport, strings.ToLower(vp)) {
+					matchedPart = true
+					break
+				}
 			}
-		}
-		if !matchedPart {
-			issues = append(issues, fmt.Sprintf(
-				"YesWeHack 报告必须注明 Vulnerable Part（从官方 13 个下拉选项中精确选择：%s）",
-				strings.Join(tax.VulnerableParts, " / ")))
+			if !matchedPart {
+				issues = append(issues, fmt.Sprintf(
+					"YesWeHack 报告必须注明 Vulnerable Part（从官方 13 个下拉选项中精确选择：%s）",
+					strings.Join(tax.VulnerableParts, " / ")))
+			}
 		}
 
 		hasCVSS := reCVSS31Vector.MatchString(report)
@@ -416,7 +426,9 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 			hasCVSS = allMetrics
 		}
 		if !hasCVSS {
-			issues = append(issues, "YesWeHack 报告必须包含完整的 CVSS 3.1 特征向量（CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:... 或全部 8 项指标 AV/AC/PR/UI/S/C/I/A）")
+			issues = append(issues, fmt.Sprintf(
+				"%s 报告必须包含完整的 CVSS 3.1 特征向量（CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:... 或全部 8 项指标 AV/AC/PR/UI/S/C/I/A）",
+				tax.DisplayName))
 		}
 	}
 

@@ -177,12 +177,19 @@ export interface CVSSMetric {
   values: string[];
 }
 
+export interface SeverityBand {
+  label: string;
+  range: string;
+  internal_severity: string;
+}
+
 export interface PlatformTaxonomy {
   platform: string;
   display_name: string;
   categories: TaxonomyCategory[];
   vulnerable_parts?: string[];
   cvss31_metrics?: CVSSMetric[];
+  severity_bands?: SeverityBand[];
   evidence_requirements?: string[];
   default_selected_ids?: string[];
 }

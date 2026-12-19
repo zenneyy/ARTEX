@@ -172,7 +172,7 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 		} else if p.Platform == "bugcrowd" {
 			b.WriteString("\n- **Bugcrowd VRT 定级映射**：critical=P1、high=P2、medium=P3、low=P4、P5=Informative（禁报）。公开页面元数据/搜索自动补全/无敏感数据的读取属 P5，不得抬升为 medium(P3)。")
 		} else if p.Platform == "intigriti" {
-			b.WriteString("\n- **Intigriti 分类规范**：严格从所选 Intigriti 分类中选用对应的 CWE/CAPEC 条目名称，并证明实际安全影响。")
+			b.WriteString("\n- **Intigriti 分类与 CVSS 3.1 定级规范**：严格从所选 Intigriti 分类中选用对应的 CWE/CAPEC 条目，必须按实际验证场景给出完整 CVSS 3.1 特征向量，并对应 Intigriti 官方分数档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–9.4 / Exceptional 9.5–10.0）。")
 		}
 	}
 	return b.String()
@@ -238,8 +238,17 @@ func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
 			b.WriteString("- 在报告元数据中写明精确匹配的 Bugcrowd VRT 条目路径及对应优先级（P1=critical, P2=high, P3=medium, P4=low）。\n")
 			b.WriteString("- 若实际影响属于未勾选的 P4/P5（例如 `Sensitive Data Exposure > Disclosure of Known Public Information`、`Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > View Non-Sensitive Information`、`Broken Authentication and Session Management > Weak Login Function > Not Operational or Intended Public Access`），明确判为不可提交的 P5/Informative，严禁凑成 P3/medium。\n")
 		} else if p.Platform == "intigriti" {
-			b.WriteString("\n### Intigriti 报告规范\n")
-			b.WriteString("- 在报告元数据中逐字写明上方已勾选 Intigriti 分类中的精确漏洞条目（保留 CWE/CAPEC/LLM/ASI 编号）。\n")
+			b.WriteString("\n### Intigriti 必填项（update_finding_report 会强制校验）\n")
+			b.WriteString("1. **Exact Taxonomy Entry**：在报告元数据中逐字写明上方已勾选 Intigriti 分类中的精确漏洞条目（保留 CWE/CAPEC/LLM/ASI 编号）。\n")
+			b.WriteString("2. **CVSS 3.1 Calculator（必须给出完整向量 CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:... 及全部 8 项指标值，严禁虚高）**：\n")
+			for _, m := range tax.CVSS31Metrics {
+				b.WriteString(fmt.Sprintf("   - %s (%s): %s\n", m.Name, m.Code, strings.Join(m.Values, ", ")))
+			}
+			b.WriteString("3. **Intigriti Severity Selector（按 CVSS 3.1 实测分数对应官方档位标注）**：\n")
+			for _, band := range tax.SeverityBands {
+				b.WriteString(fmt.Sprintf("   - %s (%s)\n", band.Label, band.Range))
+			}
+			b.WriteString("   - Undecided (-)（仅在分数无法确定时说明原因）\n")
 		}
 	}
 	return b.String()

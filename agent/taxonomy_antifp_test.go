@@ -123,4 +123,21 @@ func TestRenderReporterTaxonomyBlock_RespectsSelectedCategories(t *testing.T) {
 	if !strings.Contains(block, "GraphQL Mutation") || !strings.Contains(block, "CVSS:3.1") {
 		t.Fatalf("expected YesWeHack Vulnerable Part dropdown and CVSS 3.1 guidance in block")
 	}
+
+	inti := &db.ProgramProfile{
+		Platform:                  "intigriti",
+		Handle:                    "demo-intigriti",
+		AllowedTaxonomyCategories: []string{"Broken Authentication"},
+		StrictTaxonomy:            true,
+	}
+	intiBlock := RenderReporterTaxonomyBlock(inti)
+	if !strings.Contains(intiBlock, "CAPEC-115 Authentication Bypass (Broken Authentication)") {
+		t.Fatalf("expected Broken Authentication entry in Intigriti block, got:\n%s", intiBlock)
+	}
+	if strings.Contains(intiBlock, "CWE-79 Stored Cross-Site Scripting (Cross site scripting)") {
+		t.Fatalf("unselected Cross site scripting entry must NOT appear in Intigriti block")
+	}
+	if !strings.Contains(intiBlock, "Exceptional (9.5 - 10.0)") || !strings.Contains(intiBlock, "Critical (9.0 - 9.4)") || !strings.Contains(intiBlock, "CVSS:3.1") {
+		t.Fatalf("expected Intigriti CVSS 3.1 and Severity Selector bands in block, got:\n%s", intiBlock)
+	}
 }

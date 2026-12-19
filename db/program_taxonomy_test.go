@@ -59,6 +59,24 @@ func TestPlatformTaxonomiesCompleteness(t *testing.T) {
 	if totalInti < 200 {
 		t.Fatalf("intigriti total entries=%d, expected >=200", totalInti)
 	}
+	if len(inti.CVSS31Metrics) != 8 {
+		t.Fatalf("intigriti cvss31_metrics=%d, want 8", len(inti.CVSS31Metrics))
+	}
+	if len(inti.SeverityBands) != 6 {
+		t.Fatalf("intigriti severity_bands=%d, want 6", len(inti.SeverityBands))
+	}
+	if inti.SeverityBands[4].Label != "Critical" || inti.SeverityBands[4].Range != "9.0 - 9.4" {
+		t.Fatalf("unexpected intigriti critical band: %+v", inti.SeverityBands[4])
+	}
+	if inti.SeverityBands[5].Label != "Exceptional" || inti.SeverityBands[5].Range != "9.5 - 10.0" {
+		t.Fatalf("unexpected intigriti exceptional band: %+v", inti.SeverityBands[5])
+	}
+	if got, ok := NormalizeProgramSeverity("exceptional"); !ok || got != SeverityCritical {
+		t.Fatalf("NormalizeProgramSeverity(exceptional)=(%q,%v), want (%q,true)", got, ok, SeverityCritical)
+	}
+	if got, ok := NormalizeProgramSeverity("none"); !ok || got != "info" {
+		t.Fatalf("NormalizeProgramSeverity(none)=(%q,%v), want (info,true)", got, ok)
+	}
 }
 
 func TestProgramProfileSeverityAndTaxonomyValidation(t *testing.T) {
@@ -109,5 +127,28 @@ func TestProgramProfileSeverityAndTaxonomyValidation(t *testing.T) {
 	}, "\n")
 	if got := ValidateReportAgainstTaxonomy(ywhProf, goodReport); len(got) != 0 {
 		t.Fatalf("expected compliant YesWeHack report, got issues: %v", got)
+	}
+
+	// Intigriti selected category "Broken Authentication": must enforce taxonomy + CVSS 3.1 (without YesWeHack Vulnerable Part requirement)
+	intiProf := &ProgramProfile{
+		Platform:                  "intigriti",
+		AllowedTaxonomyCategories: []string{"Broken Authentication"},
+		StrictTaxonomy:            true,
+	}
+	if err := intiProf.Normalize(); err != nil {
+		t.Fatalf("Normalize intigriti failed: %v", err)
+	}
+	badIntiReport := "# CWE-79 Stored Cross-Site Scripting (Cross site scripting)\nTarget: https://example.com"
+	intiIssues := ValidateReportAgainstTaxonomy(intiProf, badIntiReport)
+	if len(intiIssues) != 2 {
+		t.Fatalf("expected 2 Intigriti validation issues (taxonomy, CVSS 3.1), got %d: %v", len(intiIssues), intiIssues)
+	}
+	goodIntiReport := strings.Join([]string{
+		"# CAPEC-115 Authentication Bypass (Broken Authentication)",
+		"- Severity: Exceptional (9.5 - 10.0)",
+		"- CVSS 3.1: CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+	}, "\n")
+	if got := ValidateReportAgainstTaxonomy(intiProf, goodIntiReport); len(got) != 0 {
+		t.Fatalf("expected compliant Intigriti report, got issues: %v", got)
 	}
 }
