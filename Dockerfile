@@ -153,7 +153,7 @@ RUN pip install --no-cache-dir \
        else \
          pip install --no-cache-dir --only-binary=:all: z3-solver==5.4.1.0; \
        fi \
-    && (pip install --no-cache-dir angr==10.0.8 || echo "Note: angr wheels unavailable for ${TARGETARCH}; skipping")
+    && (pip install --no-cache-dir "angr[unicorn]==10.0.8" || echo "Note: angr wheels unavailable for ${TARGETARCH}; skipping")
 
 # 2a. Go CLI security scanners (from go-tools-builder) + isolated Python/GitHub/Ruby security tools for HexStrike & HostTools
 COPY --from=go-tools-builder /out/go-bin/ /usr/local/bin/
