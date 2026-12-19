@@ -303,9 +303,10 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		if len(want) == 0 {
 			continue
 		}
-		// A failed finding write has no committed finding to report. Keep other
-		// tool-error triggers available for user-defined automation.
-		if e.ToolIsErr && e.Tool == "report_finding" {
+		// A failed or quarantined finding write should not spend Reporter credits.
+		// Quarantined findings remain visible in the Findings table (status=ignored)
+		// for manual inspection/promotion.
+		if e.Tool == "report_finding" && (e.ToolIsErr || isQuarantinedFindingOutput(e.ToolOutput)) {
 			continue
 		}
 		errTag := ""
@@ -322,6 +323,23 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		}
 	}
 	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+}
+
+// isQuarantinedFindingOutput reports whether a report_finding tool result JSON
+// indicates the finding was quarantined (CVSS 0.0 / out-of-band severity),
+// so the scheduler skips firing the expensive Reporter agent.
+func isQuarantinedFindingOutput(out string) bool {
+	idx := strings.IndexByte(out, '{')
+	if idx < 0 {
+		return false
+	}
+	var payload struct {
+		Quarantined bool `json:"quarantined"`
+	}
+	if err := json.Unmarshal([]byte(out[idx:]), &payload); err != nil {
+		return false
+	}
+	return payload.Quarantined
 }
 
 // containsFold reports whether name is in set (case-insensitive).

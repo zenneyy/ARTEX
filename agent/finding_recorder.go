@@ -14,11 +14,11 @@ func validateFindingEvidence(severity, evidence string) string {
 	switch strings.ToLower(strings.TrimSpace(severity)) {
 	case "critical":
 		if n < 200 {
-			return "证据不足以支撑 critical 级别：evidence 至少需要 200 字的可核验原始证据（请求/响应原文、命令输出、回显片段）。请补全证据后重新调用 report_finding；若仅达 L2 可降为 medium 并证明非公开影响，否则改用 record_fact 记为待验证线索。"
+			return "证据不足以支撑 critical 级别：evidence 至少需要 200 字的可核验原始证据（请求/响应原文、命令输出、回显片段）。请补全真实影响证据后重新调用 report_finding；若尚未达成真实安全影响，改用 record_fact 记为待验证线索。"
 		}
 	case "high":
 		if n < 120 {
-			return "证据不足以支撑 high 级别：evidence 至少需要 120 字的可核验原始证据（请求/响应原文、命令输出或回显片段）。请补全后重新调用 report_finding；若仅达 L2 可降为 medium 并证明非公开影响，否则改用 record_fact 记为线索。"
+			return "证据不足以支撑 high 级别：evidence 至少需要 120 字的可核验原始证据（请求/响应原文、命令输出或回显片段）。请补全真实影响证据后重新调用 report_finding；若尚未达成真实安全影响，改用 record_fact 记为线索。"
 		}
 	}
 	return ""
@@ -125,12 +125,12 @@ func validateMechanicalEvidenceForTask(taskID int64, severity, evidence string) 
 	}
 	if hasVersionOnlyEvidence(evidence) {
 		return "证据只有版本/banner 匹配，没有行为级验证——发行版 backport 补丁不改版本号，版本匹配 ≠ 漏洞。" +
-			"请用 http_probe 或 curl 对目标实际发送请求，把 HTTP 状态码/响应特征/命令输出写进 evidence。" +
-			"如果只是版本匹配没有验证，请降为 medium 并注明「版本匹配，行为未验证」。"
+			"请用 http_probe 或 curl 对目标实际发送请求，把 HTTP 状态码/响应特征/命令输出写进 evidence；" +
+			"若尚未完成行为级验证，请先用 record_fact 记录线索而非直接 report_finding。"
 	}
 	return "critical/high 证据缺少可机械复现的验证凭据（HTTP 状态码/curl 命令输出/工具命中结果）。" +
 		"请用工具实际触发目标，把返回的状态码/响应头/关键字段写入 evidence——" +
-		"「可能存在」不是 finding，「实际拿到」才是。或者降级为 medium。"
+		"「可能存在」不是 finding，「实际拿到」才是；未证实前请改用 record_fact。"
 }
 
 // FindingRecorder is injected by the host; agents never synthesize or copy

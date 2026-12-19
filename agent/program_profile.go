@@ -170,7 +170,7 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 		if p.Platform == "yeswehack" {
 			b.WriteString("\n- **YesWeHack 上报规范**：严格使用所选分类中的官方漏洞名称与 CWE 编号，明确标注 Vulnerable Part（13 项官方下拉值之一）与完整 CVSS 3.1 特征向量，并满足全部证据要求（不得仅提交扫描器输出）。")
 		} else if p.Platform == "bugcrowd" {
-			b.WriteString("\n- **Bugcrowd VRT 定级映射**：critical=P1、high=P2、medium=P3、low=P4、P5=Informative（禁报）。公开页面元数据/搜索自动补全/无敏感数据的读取属 P5，不得抬升为 medium(P3)。")
+			b.WriteString("\n- **Bugcrowd VRT 定级规范**：研究者提交表单使用 Bugcrowd VRT（P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational）作为基准并按实际影响校准；CVSS 仅在平台内部/客户侧使用，但上报时仍须用 CVSS 3.1 评估真实 C/I/A 影响（C:N/I:N/A:N 得分 0.0 属 P5 Informational，将被自动隔离）。")
 		} else if p.Platform == "intigriti" {
 			b.WriteString("\n- **Intigriti 分类与 CVSS 3.1 定级规范**：严格从所选 Intigriti 分类中选用对应的 CWE/CAPEC 条目，必须按实际验证场景给出完整 CVSS 3.1 特征向量，并对应 Intigriti 官方分数档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–9.4 / Exceptional 9.5–10.0）。")
 		}
@@ -235,8 +235,8 @@ func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
 			}
 		} else if p.Platform == "bugcrowd" {
 			b.WriteString("\n### Bugcrowd VRT 报告规范\n")
-			b.WriteString("- 在报告元数据中写明精确匹配的 Bugcrowd VRT 条目路径及对应优先级（P1=critical, P2=high, P3=medium, P4=low）。\n")
-			b.WriteString("- 若实际影响属于未勾选的 P4/P5（例如 `Sensitive Data Exposure > Disclosure of Known Public Information`、`Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > View Non-Sensitive Information`、`Broken Authentication and Session Management > Weak Login Function > Not Operational or Intended Public Access`），明确判为不可提交的 P5/Informative，严禁凑成 P3/medium。\n")
+			b.WriteString("- Bugcrowd 研究者提交表单采用 **VRT（Technical Severity: P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational）** 作为基准并按实际影响校准（不要求在研究者报告中填写 CVSS 向量；CVSS 仅由平台/客户侧内部管理）。\n")
+			b.WriteString("- 在报告元数据中写明精确匹配的 Bugcrowd VRT 条目路径及对应优先级；若经实测无实质 C/I/A 影响或超出已勾选的 P1–P5 范围，明确标注不建议提交并建议通过 `triage_finding` 处理。\n")
 		} else if p.Platform == "intigriti" {
 			b.WriteString("\n### Intigriti 必填项（update_finding_report 会强制校验）\n")
 			b.WriteString("1. **Exact Taxonomy Entry**：在报告元数据中逐字写明上方已勾选 Intigriti 分类中的精确漏洞条目（保留 CWE/CAPEC/LLM/ASI 编号）。\n")

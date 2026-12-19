@@ -36,9 +36,9 @@ func TestValidateFindingEvidence(t *testing.T) {
 			if (msg != "") != c.wantErr {
 				t.Fatalf("severity=%q len=%d: got %q, wantErr=%v", c.severity, len([]rune(c.evidence)), msg, c.wantErr)
 			}
-			// 打回消息必须给出可执行的两条出路（补证据 / 降级），模型才能自纠。
-			if msg != "" && !strings.Contains(msg, "降为 medium") {
-				t.Fatalf("打回提示缺少降级指引: %q", msg)
+			// 打回消息必须引导模型补全真实证据或改用 record_fact，严禁诱导把弱证据降级塞进 medium。
+			if msg != "" && (!strings.Contains(msg, "record_fact") || strings.Contains(msg, "降为 medium")) {
+				t.Fatalf("打回提示应引导补证据或 record_fact（不得诱导降级为 medium）: %q", msg)
 			}
 		})
 	}

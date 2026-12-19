@@ -2466,6 +2466,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
+		"cvss_vector":      str("推荐填写（YesWeHack/Intigriti 必填）：官方 FIRST.org CVSS 3.1 基础向量（如 CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N）；系统将按数学公式计算精确分数与平台档位，C:N/I:N/A:N（0.0）将自动隔离"),
 		"root_cause_key":   str("可选：跨端点标识同一根因的稳定短标识"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
@@ -2473,6 +2474,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			CVSSVector                                   string            `json:"cvss_vector"`
 			RootCauseKey                                 string            `json:"root_cause_key"`
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
@@ -2511,19 +2513,68 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if effProfile == nil && t.taskID > 0 {
 			effProfile = GetTaskProgramProfile(t.taskID)
 		}
-		if effProfile != nil && !effProfile.IsZero() {
-			if okSev, reason := effProfile.IsSeverityAllowed(a.Severity); !okSev {
-				return actool.Errorf("report_finding 被 Program Profile 严重度门控拦截：" + reason), nil
+		platform := ""
+		if effProfile != nil {
+			platform = effProfile.Platform
+		}
+		var cvssRes *db.CVSS31Result
+		rawVec := strings.TrimSpace(a.CVSSVector)
+		explicitVec := rawVec != ""
+		if rawVec == "" {
+			rawVec = db.ExtractCVSS31Vector(a.Evidence + "\n" + a.Summary)
+		}
+		if rawVec != "" {
+			res, verr := db.ParseAndScoreCVSS31(rawVec, platform)
+			if verr != nil {
+				if explicitVec {
+					return actool.Errorf("cvss_vector 格式错误（需符合 FIRST.org CVSS 3.1 规范，例如 CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N）: " + verr.Error()), nil
+				}
+			} else {
+				cvssRes = res
+				a.Severity = res.InternalSeverity
+				if !strings.Contains(strings.ToUpper(a.Evidence), res.Vector) {
+					cvssLine := fmt.Sprintf("[CVSS 3.1: %s | Score: %.1f (%s)]", res.Vector, res.Score, res.PlatformRating)
+					if strings.TrimSpace(a.Evidence) == "" {
+						a.Evidence = cvssLine
+					} else {
+						a.Evidence = strings.TrimSpace(a.Evidence) + "\n" + cvssLine
+					}
+				}
 			}
+		}
+
+		quarantined := false
+		quarantineReason := ""
+		if effProfile != nil && !effProfile.IsZero() {
 			if excluded, reason := effProfile.IsVulnClassExcluded(a.VulnClass, a.Name, a.Summary); excluded {
 				return actool.Errorf("report_finding 被 Program Profile 漏洞分类门控拦截：" + reason), nil
 			}
+			if okSev, reason := effProfile.IsSeverityAllowed(a.Severity); !okSev {
+				quarantined = true
+				if cvssRes != nil {
+					quarantineReason = fmt.Sprintf("CVSS 3.1 %s 计算得分 %.1f（%s），%s", cvssRes.Vector, cvssRes.Score, cvssRes.PlatformRating, reason)
+				} else {
+					quarantineReason = reason
+				}
+			}
 		}
-		if msg := validateFindingEvidence(a.Severity, a.Evidence); msg != "" {
-			return actool.Errorf(msg), nil
+		if !quarantined && (a.Severity == "info" || (cvssRes != nil && cvssRes.Score <= 0.0)) {
+			if effProfile == nil || !effProfile.AllowsInformative() {
+				quarantined = true
+				if cvssRes != nil {
+					quarantineReason = fmt.Sprintf("CVSS 3.1 %s 数学得分为 0.0（%s，无实质 C/I/A 影响）", cvssRes.Vector, cvssRes.PlatformRating)
+				} else {
+					quarantineReason = "Informative / P5 级别（无实质安全影响）"
+				}
+			}
 		}
-		if msg := validateMechanicalEvidenceForTask(t.taskID, a.Severity, a.Evidence); msg != "" {
-			return actool.Errorf(msg), nil
+		if !quarantined {
+			if msg := validateFindingEvidence(a.Severity, a.Evidence); msg != "" {
+				return actool.Errorf(msg), nil
+			}
+			if msg := validateMechanicalEvidenceForTask(t.taskID, a.Severity, a.Evidence); msg != "" {
+				return actool.Errorf(msg), nil
+			}
 		}
 		if t.ts == nil {
 			// Taskless interactive solo pentest fallback: store verified findings in local scratch store
@@ -2568,11 +2619,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			matched, total := ledger.VerifyEvidence(a.Evidence)
 			switch evidenceVerdict(matched, total) {
 			case "none":
-				if verifyMode == EvidenceVerifyBlock && (a.Severity == "critical" || a.Severity == "high") {
+				if verifyMode == EvidenceVerifyBlock && !quarantined && (a.Severity == "critical" || a.Severity == "high") {
 					return actool.Errorf(fmt.Sprintf(
 						"证据逐字回验未通过：evidence 里没有任何一行能在本次工具输出中找到出处（已比对 %d 行有效内容）。"+
 							"critical/high 必须带本会话真实命令输出：请把工具回显中的关键行原样粘进 evidence（命令 + 输出特征），"+
-							"或降级为 medium 后再报，或改用 record_fact 记为待验证线索。", total)), nil
+							"或改用 record_fact 记为待验证线索。", total)), nil
 				}
 				verifyNote = fmt.Sprintf("⚠️ 证据出处核对：0/%d 行可在本次工具输出中逐字找到——报告读者将无法复核，建议补粘命令与输出原文。", total)
 			case "partial":
@@ -2601,6 +2652,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				VulnClass:      a.VulnClass,
 				Name:           a.Name,
 				Severity:       a.Severity,
+				CVSSVector:     a.CVSSVector,
 				Summary:        a.Summary,
 				Evidence:       a.Evidence,
 				RootCauseKey:   a.RootCauseKey,
@@ -2608,14 +2660,46 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				TrafficRefs:    refs,
 				ProgramProfile: effProfile,
 			}, existing)
-			if rep.Verdict == "reject_false_positive" || rep.Verdict == "duplicate" ||
+			if rep.Verdict == "quarantine" {
+				quarantined = true
+				if rep.QuarantineReason != "" {
+					quarantineReason = rep.QuarantineReason
+				}
+			} else if rep.Verdict == "reject_false_positive" || rep.Verdict == "duplicate" ||
 				(rep.Verdict == "needs_verification" && (a.Severity == "critical" || a.Severity == "high" || a.Severity == "medium")) {
 				b, _ := json.Marshal(rep)
 				return actool.Errorf(fmt.Sprintf("report_finding 被反误报门控拦截 (%s): %s", rep.Verdict, string(b))), nil
 			}
 			auditRep = &rep
 		}
-		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, RootCauseKey: a.RootCauseKey, Worker: t.worker, AssetIDs: pidList(a.AssetIDs), CrossTaskNotifyDedup: t.CrossTaskNotifyDedup}
+		storedSeverity := a.Severity
+		if !db.ValidSeverity(storedSeverity) {
+			storedSeverity = db.SeverityLow
+		}
+		storedSummary := a.Summary
+		initialStatus := db.FindingPending
+		if quarantined {
+			initialStatus = db.FindingIgnored
+			if !strings.HasPrefix(storedSummary, "[Quarantined") {
+				storedSummary = fmt.Sprintf("[Quarantined · %s] %s", quarantineReason, storedSummary)
+			}
+		}
+		input := db.RecordFindingInput{
+			TaskID:               t.taskID,
+			ExplorationID:        t.ts.ID(),
+			IntentID:             pid(a.IntentID),
+			VulnClass:            a.VulnClass,
+			Name:                 a.Name,
+			Severity:             storedSeverity,
+			Summary:              storedSummary,
+			Evidence:             a.Evidence,
+			RootCauseKey:         a.RootCauseKey,
+			Worker:               t.worker,
+			AssetIDs:             pidList(a.AssetIDs),
+			CrossTaskNotifyDedup: t.CrossTaskNotifyDedup,
+			InitialStatus:        initialStatus,
+			SkipNotification:     quarantined,
+		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
 			recorded, err = t.findingRecorder.Record(ctx, input, refs)
@@ -2644,13 +2728,16 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus string              `json:"evidence_status"`
-			EvidenceNote   string              `json:"evidence_note,omitempty"`
-			ChainIntentID  int64               `json:"chain_intent_id,omitempty"`
-			ChainNote      string              `json:"chain_note,omitempty"`
-			SRCReview      *EvidenceReview     `json:"src_review,omitempty"`
-			Audit          *findingAuditReport `json:"audit,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound", EvidenceNote: normalizedNote, SRCReview: &review, Audit: auditRep}
+			EvidenceStatus   string              `json:"evidence_status"`
+			EvidenceNote     string              `json:"evidence_note,omitempty"`
+			ChainIntentID    int64               `json:"chain_intent_id,omitempty"`
+			ChainNote        string              `json:"chain_note,omitempty"`
+			SRCReview        *EvidenceReview     `json:"src_review,omitempty"`
+			Audit            *findingAuditReport `json:"audit,omitempty"`
+			CVSS             *db.CVSS31Result    `json:"cvss,omitempty"`
+			Quarantined      bool                `json:"quarantined,omitempty"`
+			QuarantineReason string              `json:"quarantine_reason,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", EvidenceNote: normalizedNote, SRCReview: &review, Audit: auditRep, CVSS: cvssRes, Quarantined: quarantined, QuarantineReason: quarantineReason}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
@@ -2658,20 +2745,23 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				result.EvidenceNote = "漏洞已保存。Agent 自动绑定流量已关闭，可在页面人工关联流量。"
 			}
 		}
+		if quarantined {
+			result.EvidenceNote = fmt.Sprintf("⚠️ 已隔离留档（status=ignored，自动跳过 Reporter 撰写报告以节省额度）：%s。如需人工复核并升级，可在 Findings 页面修改状态。", quarantineReason)
+		}
 		if verifyNote != "" {
 			if result.EvidenceNote != "" {
 				result.EvidenceNote += "\n"
 			}
 			result.EvidenceNote += verifyNote
 		}
-		if !recorded.Duplicate {
+		if !recorded.Duplicate && !quarantined {
 			if cid, note := t.dispatchChainIntent(a.VulnClass, a.Name, a.Summary, a.Severity,
 				pidList(a.AssetIDs), recorded.NodeID, pid(a.IntentID), review.Missing); cid > 0 || note != "" {
 				result.ChainIntentID = cid
 				result.ChainNote = note
 			}
 		}
-		if !recorded.Duplicate && (a.Severity == "critical" || a.Severity == "high") {
+		if !recorded.Duplicate && !quarantined && (a.Severity == "critical" || a.Severity == "high") {
 			if marker := ValidateVerifiedMarker(t.taskID, a.Evidence, ledger); marker != "" {
 				if CapturePlaybookFn != nil && t.taskID > 0 && recorded.FindingID > 0 {
 					if pbID, pbErr := CapturePlaybookFn(t.taskID, recorded.FindingID, marker); pbErr == nil && pbID > 0 {

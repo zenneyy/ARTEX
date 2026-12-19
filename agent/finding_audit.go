@@ -29,6 +29,7 @@ type findingAuditCandidate struct {
 	VulnClass      string
 	Name           string
 	Severity       string
+	CVSSVector     string
 	Summary        string
 	Evidence       string
 	RootCauseKey   string
@@ -38,11 +39,14 @@ type findingAuditCandidate struct {
 }
 
 type findingAuditReport struct {
-	Verdict           string   `json:"verdict"` // pass | needs_verification | duplicate | reject_false_positive
-	Score             int      `json:"score"`   // 0..100
-	Reasons           []string `json:"reasons,omitempty"`
-	SimilarFindingIDs []int64  `json:"similar_finding_ids,omitempty"`
-	RecommendedAction string   `json:"recommended_next_step,omitempty"`
+	Verdict           string           `json:"verdict"` // pass | quarantine | needs_verification | duplicate | reject_false_positive
+	Score             int              `json:"score"`   // 0..100
+	Reasons           []string         `json:"reasons,omitempty"`
+	SimilarFindingIDs []int64          `json:"similar_finding_ids,omitempty"`
+	RecommendedAction string           `json:"recommended_next_step,omitempty"`
+	CVSS              *db.CVSS31Result `json:"cvss,omitempty"`
+	Quarantined       bool             `json:"quarantined,omitempty"`
+	QuarantineReason  string           `json:"quarantine_reason,omitempty"`
 }
 
 var placeholderEvidenceValues = map[string]bool{
@@ -143,61 +147,6 @@ func assetsOverlap(a, b []int64) bool {
 	return false
 }
 
-func isPublicNonSensitiveDisclosureFP(c findingAuditCandidate) (bool, string) {
-	if c.ProgramProfile != nil && c.ProgramProfile.AllowsInformative() {
-		return false, ""
-	}
-	sev := strings.ToLower(strings.TrimSpace(c.Severity))
-	if sev != db.SeverityMedium && sev != db.SeverityHigh && sev != db.SeverityCritical {
-		return false, ""
-	}
-	comb := strings.ToLower(c.VulnClass + "\n" + c.Name + "\n" + c.Summary + "\n" + c.Evidence)
-
-	// Only apply this check to read-only / disclosure / access-control / search claims;
-	// never block real RCE, SQLi, XSS, SSRF, memory corruption, or write/takeover findings.
-	strongExploitSignals := []string{
-		"uid=0", "root:x:0:0", "addresssanitizer", "sigsegv", "use-after-free",
-		"union select", "<script", "alert(", "onerror=", "169.254.169.254",
-		"account takeover", "账号接管", "会话接管", "写入成功", "修改成功", "删除成功",
-		"回读一致", "readback", "rce", "command execution", "命令执行",
-	}
-	for _, s := range strongExploitSignals {
-		if strings.Contains(comb, s) {
-			return false, ""
-		}
-	}
-
-	admitsNoSensitive := false
-	noSensitivePhrases := []string{
-		"未见 pii", "未发现 pii", "无 pii", "不含 pii", "no pii", "without pii",
-		"无敏感字段", "非敏感数据", "non-sensitive", "non sensitive",
-		"公开页面元数据", "公开网页元数据", "公开城市目录", "公开目录型", "公开自动补全",
-		"public website data", "public search", "public autocomplete", "known public information",
-	}
-	for _, ph := range noSensitivePhrases {
-		if strings.Contains(comb, ph) {
-			admitsNoSensitive = true
-			break
-		}
-	}
-	if !admitsNoSensitive {
-		return false, ""
-	}
-
-	admitsReadOnlyOrPublic := strings.Contains(comb, "无写入") ||
-		strings.Contains(comb, "只读") ||
-		strings.Contains(comb, "read-only") ||
-		strings.Contains(comb, "公开") ||
-		strings.Contains(comb, "public") ||
-		strings.Contains(comb, "suggestions") ||
-		strings.Contains(comb, "autocomplete")
-	if !admitsReadOnlyOrPublic {
-		return false, ""
-	}
-
-	return true, "证据与摘要自承返回内容为公开网页/目录/自动补全数据且无 PII、无写入能力；在众测 VRT（Bugcrowd P5: Disclosure of Known Public Information / View Non-Sensitive Information）下属 Informative，不应定级为 medium/high/critical"
-}
-
 func normalizeAuditRootKey(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if len(s) < 4 {
@@ -209,19 +158,64 @@ func normalizeAuditRootKey(s string) string {
 func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding) findingAuditReport {
 	rep := findingAuditReport{Verdict: "pass", Score: 85}
 
-	if c.ProgramProfile != nil && !c.ProgramProfile.IsZero() {
-		if ok, reason := c.ProgramProfile.IsSeverityAllowed(c.Severity); !ok {
-			rep.Verdict = "reject_false_positive"
-			rep.Score = 15
-			rep.Reasons = append(rep.Reasons, reason)
-			rep.RecommendedAction = "当前任务 Program Profile 已限定允许上报的严重度范围；请勿上报低优先级/P4/P5 发现，也不要虚高定级，改用 record_fact 留痕"
-			return rep
+	platform := ""
+	if c.ProgramProfile != nil {
+		platform = c.ProgramProfile.Platform
+	}
+	effectiveSev := strings.ToLower(strings.TrimSpace(c.Severity))
+	if normSev, ok := db.NormalizeProgramSeverity(effectiveSev); ok {
+		effectiveSev = normSev
+	}
+
+	// 1. Mathematical FIRST.org CVSS 3.1 evaluation (target-agnostic, zero domain hardcoding).
+	// Whenever a CVSS 3.1 vector is provided (explicitly or embedded in evidence/summary),
+	// its computed Base Score is authoritative over any subjective severity guess.
+	rawVec := strings.TrimSpace(c.CVSSVector)
+	if rawVec == "" {
+		rawVec = db.ExtractCVSS31Vector(c.Evidence + "\n" + c.Summary)
+	}
+	if rawVec != "" {
+		if res, err := db.ParseAndScoreCVSS31(rawVec, platform); err == nil {
+			rep.CVSS = res
+			effectiveSev = res.InternalSeverity
 		}
+	}
+
+	// 2. Program Profile exclusions (hard reject) and severity-band quarantine (non-destructive).
+	if c.ProgramProfile != nil && !c.ProgramProfile.IsZero() {
 		if excluded, reason := c.ProgramProfile.IsVulnClassExcluded(c.VulnClass, c.Name, c.Summary); excluded {
 			rep.Verdict = "reject_false_positive"
 			rep.Score = 15
 			rep.Reasons = append(rep.Reasons, reason)
 			rep.RecommendedAction = "该漏洞类型已被任务 Program Profile 排除，禁止调用 report_finding"
+			return rep
+		}
+		if ok, reason := c.ProgramProfile.IsSeverityAllowed(effectiveSev); !ok {
+			rep.Verdict = "quarantine"
+			rep.Score = 25
+			rep.Quarantined = true
+			if rep.CVSS != nil {
+				rep.QuarantineReason = fmt.Sprintf("CVSS 3.1 %s 计算得分 %.1f（%s），%s", rep.CVSS.Vector, rep.CVSS.Score, rep.CVSS.PlatformRating, reason)
+			} else {
+				rep.QuarantineReason = reason
+			}
+			rep.Reasons = append(rep.Reasons, rep.QuarantineReason)
+			rep.RecommendedAction = "已自动隔离留档并跳过自动报告，避免消耗报告额度；如需升级可在 Findings 页面人工确认"
+			return rep
+		}
+	}
+
+	// Even without a Program Profile, a mathematically 0.0 CVSS score (C:N/I:N/A:N) has zero
+	// CIA security impact and must be quarantined instead of consuming Reporter credits.
+	if rep.CVSS != nil && rep.CVSS.Score <= 0.0 {
+		allowsInfo := c.ProgramProfile != nil && c.ProgramProfile.AllowsInformative()
+		if !allowsInfo {
+			rep.Verdict = "quarantine"
+			rep.Score = 20
+			rep.Quarantined = true
+			rep.QuarantineReason = fmt.Sprintf("CVSS 3.1 %s 数学得分为 0.0（%s，C:N/I:N/A:N 无实质安全影响），已自动隔离并跳过自动撰写报告", rep.CVSS.Vector, rep.CVSS.PlatformRating)
+			rep.Reasons = append(rep.Reasons, rep.QuarantineReason)
+			rep.RecommendedAction = "已隔离留档；仅当实际证明非公开机密性/完整性/可用性影响时才应重新评估"
 			return rep
 		}
 	}
@@ -232,14 +226,6 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 		rep.Score = 10
 		rep.Reasons = append(rep.Reasons, "evidence 为空或占位符且未绑定任何 traffic_refs，缺少可复现证明")
 		rep.RecommendedAction = "补充真实命令输出/HTTP 响应对比或 poc_scaffold 结果，再重新审核提交；如仅属猜测请改用 record_fact(inferred)"
-		return rep
-	}
-
-	if fp, fpReason := isPublicNonSensitiveDisclosureFP(c); fp {
-		rep.Verdict = "reject_false_positive"
-		rep.Score = 20
-		rep.Reasons = append(rep.Reasons, fpReason)
-		rep.RecommendedAction = "请先验证是否可读取非公开索引、内部主机、私有用户/PII 数据或存在写入/注入能力；若仅公开搜索/自动补全数据请勿上报，改用 record_fact 记录"
 		return rep
 	}
 
@@ -331,8 +317,9 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 		"finding_id":   idp("可选：要复核的已有 finding_id 或 finding_node_id；传入时自动读取库内详情审核"),
 		"vulnclass":    str("候选漏洞类别"),
 		"name":         str("候选漏洞名称"),
-		"severity":     str("critical|high|medium|low"),
-		"summary":      str("候选漏洞摘要"),
+		"severity":       str("critical|high|medium|low"),
+		"cvss_vector":    str("可选：官方 FIRST.org CVSS 3.1 基础向量"),
+		"summary":        str("候选漏洞摘要"),
 		"evidence":       str("候选证据/PoC/命令输出"),
 		"root_cause_key": str("可选：同根因去重短标识"),
 		"asset_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 ID 列表"},
@@ -343,6 +330,7 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 			VulnClass    string            `json:"vulnclass"`
 			Name         string            `json:"name"`
 			Severity     string            `json:"severity"`
+			CVSSVector   string            `json:"cvss_vector"`
 			Summary      string            `json:"summary"`
 			Evidence     string            `json:"evidence"`
 			RootCauseKey string            `json:"root_cause_key"`
@@ -427,6 +415,7 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 			VulnClass:      a.VulnClass,
 			Name:           a.Name,
 			Severity:       a.Severity,
+			CVSSVector:     a.CVSSVector,
 			Summary:        a.Summary,
 			Evidence:       a.Evidence,
 			RootCauseKey:   a.RootCauseKey,

@@ -7,47 +7,53 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-func TestEvaluateFindingCandidate_BlocksPublicSearchAndDedupsRootCause(t *testing.T) {
+func TestEvaluateFindingCandidate_CVSSMathQuarantineAndDedup(t *testing.T) {
 	bcProf := &db.ProgramProfile{
 		Platform:                  "bugcrowd",
 		AllowedTaxonomyCategories: []string{"P1", "P2", "P3"},
-		MinReportSeverity:         "medium",
+		AllowedSeverities:         []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium},
 		ExcludedVulnClasses:       []string{"csrf", "request_smuggling"},
 		StrictTaxonomy:            true,
 	}
 
-	// 1. Reproduces City of Vienna /suggestions/_search/template false-positive (public city autocomplete, no PII).
-	fpRep := evaluateFindingCandidate(findingAuditCandidate{
+	// 1. Pure mathematical CVSS 3.1 C:N/I:N/A:N (score 0.0) overrides subjective "medium" and quarantines
+	// without any hardcoded endpoint or keyword list.
+	zeroRep := evaluateFindingCandidate(findingAuditCandidate{
 		TaskID:         1,
 		VulnClass:      "unauth_access",
-		Name:           "search.wien.gv.at /suggestions/_search/template 匿名读取 suggestions 索引文档",
+		Name:           "Anonymous read on public endpoint",
 		Severity:       "medium",
-		Summary:        "伪造 Origin 头读取 139 条公开城市目录型自动补全数据，未见 PII，无写入能力",
-		Evidence:       "curl -X POST https://search.wien.gv.at/suggestions/_search/template HTTP/2 200 OK baseline vs proof",
-		RootCauseKey:   "search-wien-origin-gate",
+		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:N",
+		Summary:        "Endpoint returns non-confidential data with no write or service impact",
+		Evidence:       "curl -X POST https://target.example/api/query HTTP/2 200 OK baseline vs proof",
+		RootCauseKey:   "public-route-zero-cia",
 		AssetIDs:       []int64{55},
 		ProgramProfile: bcProf,
 	}, nil)
-	if fpRep.Verdict != "reject_false_positive" {
-		t.Fatalf("expected reject_false_positive for public autocomplete with no PII, got %+v", fpRep)
+	if zeroRep.Verdict != "quarantine" || !zeroRep.Quarantined {
+		t.Fatalf("expected quarantine for CVSS 0.0 (C:N/I:N/A:N), got %+v", zeroRep)
+	}
+	if zeroRep.CVSS == nil || zeroRep.CVSS.Score != 0.0 {
+		t.Fatalf("expected parsed CVSS 0.0 result, got %+v", zeroRep.CVSS)
 	}
 
-	// 2. Low (P4) rejected by Bugcrowd P1-P3 profile.
+	// 2. Low (P4) is non-destructively quarantined under P1-P3 profile (skipping Reporter, keeping audit trail).
 	lowRep := evaluateFindingCandidate(findingAuditCandidate{
 		TaskID:         1,
 		VulnClass:      "open_redirect",
 		Name:           "GET-Based Open Redirect",
 		Severity:       "low",
+		CVSSVector:     "CVSS:3.1/AV:N/AC:H/PR:N/UI:R/S:U/C:L/I:N/A:N",
 		Summary:        "Redirects to evil.example",
 		Evidence:       "curl -i https://target.example/go?next=https://evil.example HTTP/1.1 302 baseline",
 		AssetIDs:       []int64{10},
 		ProgramProfile: bcProf,
 	}, nil)
-	if lowRep.Verdict != "reject_false_positive" {
-		t.Fatalf("expected P4/low rejected under P1-P3 profile, got %+v", lowRep)
+	if lowRep.Verdict != "quarantine" || !lowRep.Quarantined {
+		t.Fatalf("expected P4/low quarantined under P1-P3 profile, got %+v", lowRep)
 	}
 
-	// 3. Excluded vuln class (csrf) rejected.
+	// 3. Excluded vuln class (csrf) is still hard-rejected.
 	csrfRep := evaluateFindingCandidate(findingAuditCandidate{
 		TaskID:         1,
 		VulnClass:      "csrf",
@@ -67,9 +73,9 @@ func TestEvaluateFindingCandidate_BlocksPublicSearchAndDedupsRootCause(t *testin
 		{
 			ID:           3,
 			VulnClass:    "unauth_access",
-			Name:         "/site/_search/template Origin bypass",
-			Summary:      "Origin header bypass on /site",
-			RootCauseKey: "search-wien-origin-gate",
+			Name:         "/api/v1/export access control bypass",
+			Summary:      "Missing tenant check on export",
+			RootCauseKey: "shared-tenant-middleware",
 			AssetIDs:     []int64{55},
 			Status:       db.FindingPending,
 		},
@@ -77,11 +83,12 @@ func TestEvaluateFindingCandidate_BlocksPublicSearchAndDedupsRootCause(t *testin
 	dupRep := evaluateFindingCandidate(findingAuditCandidate{
 		TaskID:         1,
 		VulnClass:      "idor",
-		Name:           "Different endpoint same origin gate",
+		Name:           "Different endpoint same middleware bypass",
 		Severity:       "high",
-		Summary:        "Reads private admin email records via same gateway bypass",
+		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+		Summary:        "Reads private admin email records via same middleware bypass",
 		Evidence:       `curl -i https://target.example/admin HTTP/2 200 OK {"email":"victim@example.com","token":"abc"}`,
-		RootCauseKey:   "search-wien-origin-gate",
+		RootCauseKey:   "shared-tenant-middleware",
 		AssetIDs:       []int64{55},
 		ProgramProfile: bcProf,
 	}, existing)
@@ -89,20 +96,24 @@ func TestEvaluateFindingCandidate_BlocksPublicSearchAndDedupsRootCause(t *testin
 		t.Fatalf("expected duplicate on matching RootCauseKey, got %+v", dupRep)
 	}
 
-	// 5. Genuine P2/high IDOR reading another user's private PII passes cleanly.
+	// 5. Genuine 0-day / cross-account IDOR with real C:H impact passes cleanly with exact CVSS score (6.5).
 	realRep := evaluateFindingCandidate(findingAuditCandidate{
 		TaskID:         1,
 		VulnClass:      "idor",
 		Name:           "Cross-Account IDOR in /broker/api/profile",
-		Severity:       "high",
+		Severity:       "medium",
+		CVSSVector:     "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
 		Summary:        "Account A reads Account B private email and address",
-		Evidence:       `curl -H "Cookie: sess=user_a" https://mein.wien.gv.at/broker/api/users/2 HTTP/2 200 OK {"email":"user_b@example.at","user_id":2}`,
+		Evidence:       `curl -H "Cookie: sess=user_a" https://target.example/broker/api/users/2 HTTP/2 200 OK {"email":"user_b@example.at","user_id":2}`,
 		RootCauseKey:   "broker-api-user-idor",
 		AssetIDs:       []int64{12},
 		ProgramProfile: bcProf,
 	}, existing)
-	if realRep.Verdict != "pass" {
+	if realRep.Verdict != "pass" || realRep.Quarantined {
 		t.Fatalf("expected genuine IDOR to pass, got %+v", realRep)
+	}
+	if realRep.CVSS == nil || realRep.CVSS.Score != 6.5 {
+		t.Fatalf("expected CVSS 6.5 for authenticated C:H IDOR, got %+v", realRep.CVSS)
 	}
 }
 

@@ -103,7 +103,9 @@ func ReviewEvidenceForTask(taskID int64, severity, vulnclass, evidence string) E
 	impactRead := dataVolume && sensitive
 	writeTest := hasAny(lower, "写测试", "写入", "新增", "创建", "修改", "更新", "删除", "回读", "before", "after", "测试对象", "测试订单", "create", "update", "delete", "insert")
 	writeReadback := hasAny(lower, "回读", "再次查询", "readback", "read back", "对比一致", "一致", "before", "after")
-	permission := hasAny(lower, "越权", "水平", "垂直", "未授权", "匿名", "普通用户", "低权", "管理员", "admin", "idor", "权限矩阵", "身份矩阵", "两个账号", "两个身份", "不同用户")
+	crossIdentity := hasAny(lower, "越权", "水平", "垂直", "普通用户", "低权", "管理员", "admin", "idor", "权限矩阵", "身份矩阵", "两个账号", "两个身份", "不同用户")
+	unauthAccess := hasAny(lower, "未授权", "匿名")
+	permission := crossIdentity || (unauthAccess && (sensitive || (writeTest && writeReadback)))
 	cmdExec := evCmdExecRE.MatchString(lower)
 	impact := impactRead || (writeTest && writeReadback) || permission || cmdExec
 

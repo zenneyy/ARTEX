@@ -341,6 +341,8 @@ type RecordFindingInput struct {
 	HTTPMethod                                           string
 	Parameter                                            string
 	CrossTaskNotifyDedup                                 bool
+	InitialStatus                                        string // optional initial findings.status (defaults to "pending")
+	SkipNotification                                     bool   // true for quarantined low-impact/out-of-band records
 }
 
 type RecordedFinding struct {
@@ -469,8 +471,12 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 	}
 	raw, _ := json.Marshal(assets)
 	rootKey := normalizeRootCauseKey(in.RootCauseKey)
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,fingerprint,root_cause_key)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), fp, rootKey).Scan(&out.FindingID); err != nil {
+	initStatus := FindingPending
+	if s := strings.TrimSpace(in.InitialStatus); s != "" && ValidFindingStatus(s) {
+		initStatus = s
+	}
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,fingerprint,root_cause_key,status)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), fp, rootKey, initStatus).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	if err := insertFindingKeysTx(tx, out.FindingID, keys); err != nil {
@@ -497,7 +503,7 @@ GROUP BY f.task_id ORDER BY f.task_id`, fp, in.TaskID)
 			_ = dupRows.Close()
 		}
 	}
-	if !(in.CrossTaskNotifyDedup && len(out.CrossTaskDupTasks) > 0) {
+	if !in.SkipNotification && !(in.CrossTaskNotifyDedup && len(out.CrossTaskDupTasks) > 0) {
 		RecordNotificationEventTx(ctx, tx, notify.EventFindingCreated, out.FindingID, notify.Snapshot{
 			Kind:      notify.EventFindingCreated,
 			FindingID: out.FindingID,

@@ -414,7 +414,8 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 			}
 		}
 
-		hasCVSS := reCVSS31Vector.MatchString(report)
+		vec := ExtractCVSS31Vector(report)
+		hasCVSS := vec != ""
 		if !hasCVSS {
 			allMetrics := true
 			for _, re := range reCVSS31Metrics {
@@ -429,6 +430,14 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 			issues = append(issues, fmt.Sprintf(
 				"%s 报告必须包含完整的 CVSS 3.1 特征向量（CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:... 或全部 8 项指标 AV/AC/PR/UI/S/C/I/A）",
 				tax.DisplayName))
+		} else if vec != "" {
+			if res, err := ParseAndScoreCVSS31(vec, p.Platform); err == nil {
+				if okSev, reason := p.IsSeverityAllowed(res.InternalSeverity); !okSev {
+					issues = append(issues, fmt.Sprintf(
+						"%s 报告中的 CVSS 3.1 向量 %s 数学计算得分为 %.1f（%s），超出当前任务允许的严重度范围：%s",
+						tax.DisplayName, res.Vector, res.Score, res.PlatformRating, reason))
+				}
+			}
 		}
 	}
 

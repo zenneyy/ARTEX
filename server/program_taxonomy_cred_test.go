@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -122,5 +124,51 @@ func TestCreateTaskWithTwoCredentialsAndTaxonomy(t *testing.T) {
 	roles := creds[0].Role + "," + creds[1].Role
 	if !strings.Contains(roles, "user_a") || !strings.Contains(roles, "user_b") {
 		t.Fatalf("expected user_a and user_b, got %q", roles)
+	}
+}
+
+func TestQuarantinedFindingOutputSkipsReporter(t *testing.T) {
+	quarantinedOut := "finding recorded: 42\n{\"finding_id\":\"7\",\"finding_node_id\":\"42\",\"quarantined\":true,\"quarantine_reason\":\"CVSS 3.1 0.0\"}"
+	normalOut := "finding recorded: 43\n{\"finding_id\":\"8\",\"finding_node_id\":\"43\"}"
+	if !isQuarantinedFindingOutput(quarantinedOut) {
+		t.Fatal("expected quarantined report_finding output to be detected")
+	}
+	if isQuarantinedFindingOutput(normalOut) {
+		t.Fatal("normal report_finding output must not be treated as quarantined")
+	}
+
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer m.Close()
+	d := t.TempDir()
+	s := newTestServer(t, context.Background(), m, d, d, d)
+	task, err := s.m.pg.CreateTask("Quarantine trigger test", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last int64
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(max(id),0) FROM activity`).Scan(&last); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(last, 10)); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.m.pg.Exploration(task.ExplorationID).AppendActivity(db.Activity{
+		Kind:      "tool_result",
+		Tool:      "report_finding",
+		ToolUseID: "quarantine-fixture",
+		IsError:   false,
+		Detail:    quarantinedOut,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A nil *Server makes any attempted Reporter trigger panic immediately.
+	sched := &Scheduler{pg: s.m.pg}
+	sched.fireToolCalls([]*db.AgentTrigger{{OnToolCall: true, ToolNames: []string{"report_finding"}, AgentKey: "reporter"}})
+	if got := sched.mustState(schedKeyLastToolCall); got != fmt.Sprintf("%d", id) {
+		t.Fatalf("expected watermark=%d, got %q", id, got)
 	}
 }
