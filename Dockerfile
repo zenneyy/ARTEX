@@ -69,6 +69,32 @@ RUN GOARCH="${TARGETARCH:-amd64}" go build \
       -o /out/artex \
       ./cmd/artex
 
+# Independent stage for delta Go tools (killwxapkg, notify, ligolo-proxy) so existing
+# web-builder / go-tools-builder / base tool layers remain 100% cache-hit.
+FROM golang:1.26-bookworm AS go-extra-tools
+ARG TARGETARCH
+ENV GOTOOLCHAIN=auto CGO_ENABLED=0 GOOS=linux GOPATH=/tmp/gopath-extra
+RUN set -e; \
+    mkdir -p /out/go-extra-bin "$GOPATH"; \
+    export GOARCH="${TARGETARCH:-amd64}"; \
+    unset GOBIN; \
+    go install -trimpath -ldflags="-s -w" "github.com/projectdiscovery/notify/v2/cmd/notify@latest" || echo "Note: go install skipped notify"; \
+    go install -trimpath -ldflags="-s -w" "github.com/nicocha30/ligolo-ng/cmd/proxy@latest" || echo "Note: go install skipped ligolo-ng"; \
+    for dir in "$GOPATH/bin/linux_${GOARCH}" "$GOPATH/bin"; do \
+      [ -d "$dir" ] || continue; \
+      for bin in "$dir"/*; do \
+        [ -f "$bin" ] && [ -x "$bin" ] && cp -f "$bin" /out/go-extra-bin/; \
+      done; \
+    done; \
+    if [ -f /out/go-extra-bin/proxy ] && [ ! -f /out/go-extra-bin/ligolo-proxy ]; then \
+      mv /out/go-extra-bin/proxy /out/go-extra-bin/ligolo-proxy; \
+    fi; \
+    (git clone --depth 1 --branch v2.4.1 https://github.com/Ackites/KillWxapkg.git /tmp/killwxapkg-src \
+      && cd /tmp/killwxapkg-src \
+      && go build -trimpath -ldflags="-s -w" -o /out/go-extra-bin/killwxapkg . \
+      && rm -rf /tmp/killwxapkg-src) || echo "Note: skipped killwxapkg"; \
+    rm -rf "$GOPATH" /root/.cache/go-build
+
 FROM python:3.12-slim-bookworm
 ARG TARGETARCH
 ARG ARTEX_INSTALL_HEAVY_TOOLS=1
@@ -258,6 +284,115 @@ RUN npm install -g @playwright/mcp@0.0.86 @playwright/cli@0.1.25 playwright@1.65
     && python3 -m playwright install --with-deps chromium \
     && chmod -R a+rX /opt/ms-playwright \
     && rm -rf /var/lib/apt/lists/*
+
+# 3b. Cache-preserving delta layer for remaining HostTools medical-exam items (62/92 -> 91/92;
+#     SecLists is host-mounted read-only via docker-compose.yml at 0 MB image cost).
+#     Placed AFTER Playwright so existing ~18 GB tool layers stay 100% CACHED.
+ARG ARTEX_INSTALL_EXTRA_TOOLS=1
+ARG ARTEX_INSTALL_HEAVY_EXTRAS=1
+COPY --from=go-extra-tools /out/go-extra-bin/ /tmp/go-extra-bin/
+RUN set -e; \
+    if [ "${ARTEX_INSTALL_EXTRA_TOOLS}" != "1" ]; then \
+      rm -rf /tmp/go-extra-bin; \
+      exit 0; \
+    fi; \
+    ARCH="${TARGETARCH:-amd64}"; \
+    case "$ARCH" in \
+      amd64) ARCH_GO=amd64 ;; \
+      arm64) ARCH_GO=arm64 ;; \
+      *) ARCH_GO=amd64 ;; \
+    esac; \
+    fetch_gh_latest_extra() { \
+      repo="$1"; pattern="$2"; out="$3"; \
+      if [ -n "${ARTEX_GH_TOKEN}" ]; then \
+        api_json=$(curl -fsSL --retry 2 -H "Authorization: Bearer ${ARTEX_GH_TOKEN}" "https://api.github.com/repos/${repo}/releases/latest" || true); \
+      else \
+        api_json=$(curl -fsSL --retry 2 "https://api.github.com/repos/${repo}/releases/latest" || true); \
+      fi; \
+      url=$(printf '%s' "$api_json" | python3 -c 'import json,re,sys; pat=sys.argv[1]; raw=sys.stdin.read().strip(); data=json.loads(raw) if raw else {}; urls=[a.get("browser_download_url","") for a in data.get("assets",[]) if re.search(pat, a.get("name",""))]; print(urls[0] if urls else "")' "$pattern" || true); \
+      [ -n "$url" ] && curl -fsSL --retry 2 -L -o "$out" "$url"; \
+    }; \
+    mkdir -p /tmp/extradl /opt/winpeas /opt/ysoserial.net; \
+    for b in notify ligolo-proxy killwxapkg; do \
+      if [ -f "/tmp/go-extra-bin/$b" ] && ! command -v "$b" >/dev/null 2>&1; then \
+        install -m 0755 "/tmp/go-extra-bin/$b" "/usr/local/bin/$b"; \
+      fi; \
+    done; \
+    rm -rf /tmp/go-extra-bin; \
+    if [ -x /usr/local/bin/ligolo-proxy ] && [ ! -e /usr/local/bin/ligolo-ng ]; then \
+      ln -sf /usr/local/bin/ligolo-proxy /usr/local/bin/ligolo-ng; \
+    fi; \
+    if ! command -v notify >/dev/null 2>&1; then \
+      (fetch_gh_latest_extra "projectdiscovery/notify" "^notify_.*_linux_${ARCH_GO}\\.zip$" /tmp/extradl/notify.zip \
+        && unzip -q -o /tmp/extradl/notify.zip -d /tmp/extradl/notify_d \
+        && find /tmp/extradl/notify_d -type f -name notify -exec install -m 0755 {} /usr/local/bin/notify \;) || echo "Note: skipped notify"; \
+    fi; \
+    if ! command -v kubectl >/dev/null 2>&1; then \
+      (KVER=$(curl -fsSL --retry 2 https://dl.k8s.io/release/stable.txt) \
+        && curl -fsSL --retry 2 -L -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KVER}/bin/linux/${ARCH_GO}/kubectl" \
+        && chmod 0755 /usr/local/bin/kubectl) || echo "Note: skipped kubectl"; \
+    fi; \
+    export UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin; \
+    for tool_pkg in ldapdomaindump adidnsdump; do \
+      command -v "$tool_pkg" >/dev/null 2>&1 || uv tool install --python python3 "$tool_pkg" || echo "Note: uv tool install skipped $tool_pkg"; \
+    done; \
+    pip install --no-cache-dir \
+      gmqtt \
+      paho-mqtt \
+      pika \
+      amqpstorm \
+      confluent-kafka \
+      kombu \
+      pymongo \
+      pymysql \
+      psycopg2-binary \
+      redis \
+      zeep \
+      python-gitlab \
+      netmiko \
+      napalm \
+      splunk-sdk || echo "Note: one or more middleware pip packages skipped"; \
+    if [ ! -f /opt/ysoserial.jar ]; then \
+      (curl -fsSL --retry 2 -L -o /opt/ysoserial.jar "https://github.com/frohoff/ysoserial/releases/latest/download/ysoserial-all.jar" \
+        || fetch_gh_latest_extra "frohoff/ysoserial" "ysoserial-all\\.jar$" /opt/ysoserial.jar) || echo "Note: skipped ysoserial"; \
+    fi; \
+    if [ -z "$(ls -A /opt/ysoserial.net 2>/dev/null || true)" ]; then \
+      (fetch_gh_latest_extra "pwntester/ysoserial.net" "\\.zip$" /tmp/extradl/ysnet.zip \
+        && unzip -q -o /tmp/extradl/ysnet.zip -d /opt/ysoserial.net) || echo "Note: skipped ysoserial.net"; \
+    fi; \
+    if ! command -v pspy64 >/dev/null 2>&1; then \
+      curl -fsSL --retry 2 -L -o /usr/local/bin/pspy64 "https://github.com/DominicBreuker/pspy/releases/latest/download/pspy64" \
+        && chmod 0755 /usr/local/bin/pspy64 || echo "Note: skipped pspy64"; \
+    fi; \
+    if ! command -v linpeas >/dev/null 2>&1; then \
+      curl -fsSL --retry 2 -L -o /usr/local/bin/linpeas "https://github.com/peass-ng/PEASS-ng/releases/latest/download/linpeas_linux_${ARCH_GO}" \
+        && chmod 0755 /usr/local/bin/linpeas || echo "Note: skipped linpeas"; \
+    fi; \
+    if [ ! -f /opt/winpeas/winPEASx64.exe ]; then \
+      curl -fsSL --retry 2 -L -o /opt/winpeas/winPEASx64.exe "https://github.com/peass-ng/PEASS-ng/releases/latest/download/winPEASx64.exe" \
+        && chmod 0755 /opt/winpeas/winPEASx64.exe || echo "Note: skipped winpeas"; \
+    fi; \
+    if ! command -v wedecode >/dev/null 2>&1; then \
+      (npm install -g wedecode@0.10.6 && npm cache clean --force) || echo "Note: skipped wedecode"; \
+    fi; \
+    if [ "${ARTEX_INSTALL_HEAVY_EXTRAS}" = "1" ]; then \
+      if ! command -v searchsploit >/dev/null 2>&1; then \
+        (rm -rf /opt/exploitdb \
+          && git clone --depth 1 https://gitlab.com/exploit-database/exploitdb.git /opt/exploitdb \
+          && if [ -f /opt/exploitdb/.searchsploit_rc ]; then sed -i 's|/usr/share/exploitdb|/opt/exploitdb|g' /opt/exploitdb/.searchsploit_rc; fi \
+          && printf '#!/bin/sh\nexec /opt/exploitdb/searchsploit "$@"\n' > /usr/local/bin/searchsploit \
+          && chmod 0755 /opt/exploitdb/searchsploit /usr/local/bin/searchsploit) || echo "Note: skipped searchsploit"; \
+      fi; \
+      if ! command -v libreoffice >/dev/null 2>&1; then \
+        (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+          libreoffice-writer libreoffice-calc libreoffice-impress \
+          && rm -rf /var/lib/apt/lists/*) || echo "Note: skipped libreoffice"; \
+      fi; \
+    fi; \
+    chmod -R a+rX /opt/winpeas /opt/ysoserial.net /opt/uv-tools /usr/local/bin; \
+    [ -f /opt/ysoserial.jar ] && chmod a+r /opt/ysoserial.jar || true; \
+    [ -d /opt/exploitdb ] && chmod -R a+rX /opt/exploitdb || true; \
+    rm -rf /tmp/extradl /root/.cache /root/.npm /var/lib/apt/lists/*
 
 # 4. Dedicated non-root control (UID/GID 1000) & isolated execution runner (UID/GID 1001) + shared IPC group (GID 1002)
 RUN groupadd -g 1000 artex \

@@ -234,27 +234,15 @@ rm -rf /opt/jadx && mkdir -p /opt/jadx && unzip -q -o /tmp/jadx.zip -d /opt/jadx
 `},
 	{Name: "killwxapkg", Bin: "killwxapkg", Purpose: "微信小程序解包（自动解密/分包/还原工程）", Kind: KindScript, Category: CatMobile,
 		Script: `set -e
-case "$(uname -m)" in
-  x86_64|amd64) WXARCH=amd64 ;;
-  aarch64|arm64) WXARCH=arm64 ;;
-  *) echo "killwxapkg: unsupported arch $(uname -m)" >&2; exit 1 ;;
-esac
-TAG=$(curl -fsSL --retry 3 --connect-timeout 15 --max-time 120 https://api.github.com/repos/chu0119/Pojun/releases/latest 2>/dev/null | grep -o '"tag_name": *"[^"]*"' | head -1 | cut -d'"' -f4 || true)
-if [ -n "$TAG" ]; then
-  if curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 -o /tmp/killwxapkg "https://github.com/chu0119/Pojun/releases/download/${TAG}/killwxapkg_linux_${WXARCH}"; then
-    install -m 0755 /tmp/killwxapkg /usr/local/bin/killwxapkg
-    rm -f /tmp/killwxapkg
-    exit 0
-  fi
-fi
 if command -v go >/dev/null 2>&1 && command -v git >/dev/null 2>&1; then
   rm -rf /tmp/killwxapkg-src
   git clone --depth 1 --branch v2.4.1 https://github.com/Ackites/KillWxapkg /tmp/killwxapkg-src
   cd /tmp/killwxapkg-src
   CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /usr/local/bin/killwxapkg .
+  rm -rf /tmp/killwxapkg-src
   exit 0
 fi
-echo "killwxapkg: 无 Release 资产且宿主无 Go 工具链" >&2
+echo "killwxapkg: 需要 Go 工具链与 git 从 Ackites/KillWxapkg 构建" >&2
 exit 1
 `},
 	// wedecode 为 GPL-3.0 外部工具：只作为独立命令调用，不链接进主程序；
@@ -297,9 +285,10 @@ curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 -o /opt/winpeas/winPEAS
 chmod +x /opt/winpeas/winPEASx64.exe
 `},
 	// SecLists 是最大的通用字典集(目录爆破/参数 fuzz 的语料)。apt 源里没有
-	// 稳定包名，只能从 GitHub 克隆；检测按目录存在判定。
+	// 稳定包名（Kali 自带 /usr/share/seclists），优先通过宿主只读挂载零体积复用，
+	// 检测 Discovery 子目录避免空挂载点误报。
 	{Name: "seclists", Purpose: "通用字典集(目录/参数/用户名爆破语料)", Kind: KindScript, Category: CatMaterial,
-		Detect: "dir:/opt/SecLists",
+		Detect: "any:dir:/opt/SecLists/Discovery,dir:/usr/share/seclists/Discovery",
 		Script: `set -e
 if [ ! -d /opt/SecLists/.git ]; then rm -rf /opt/SecLists; git clone --depth 1 https://github.com/danielmiessler/SecLists.git /opt/SecLists; fi
 `},

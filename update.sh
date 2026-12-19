@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-# ARTEX 更新脚本：① Docker 更新（拉新镜像重建）  ② 本地编译更新（重建二进制）
-# 与 install.sh 对应：install 负责首次落地，update 负责升级到新版本。
-# DB 迁移无需手动执行——artex 每次启动都会幂等重跑 schema.sql（含 ADD COLUMN/CREATE
-# INDEX IF NOT EXISTS），所以“重启即迁移”。数据（pgdata 卷、./data、./skills）不受影响。
+# ARTEX 1-command updater:
+#   ./update.sh             # Default: git pull + cached Docker build + recreate + prune dangling layers
+#   ./update.sh --pull      # Pull prebuilt GHCR/custom image (ghcr.io/zenneyy/artex) + recreate
+#   ./update.sh --no-cache  # Force clean Docker rebuild (only when explicitly needed)
+#   ./update.sh --local     # Rebuild bare-metal binary with embedded Next.js UI
+#   ./update.sh --menu      # Interactive selector
+#
+# DB migrations run automatically on startup (idempotent schema.sql).
+# Persistent data (pgdata volume, ./data, ./skills, ./.artex_build) is untouched.
 set -euo pipefail
 cd "$(cd "$(dirname "$0")" && pwd)"
 
@@ -12,71 +17,129 @@ warn(){ printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die(){  printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"; }
 
-# ── 可选：同步仓库到最新代码（compose/脚本/本地编译源码都靠它更新）───────
+MODE="build"
+NO_CACHE=0
+SKIP_PULL_GIT=0
+for arg in "$@"; do
+  case "$arg" in
+    --build)    MODE="build" ;;
+    --pull)     MODE="pull" ;;
+    --local)    MODE="local" ;;
+    --no-cache) MODE="build"; NO_CACHE=1 ;;
+    --skip-git) SKIP_PULL_GIT=1 ;;
+    --menu)     MODE="menu" ;;
+    -h|--help)
+      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *) die "Unknown flag: $arg (use --help)" ;;
+  esac
+done
+
 sync_repo(){
-  [ -d .git ] && command -v git >/dev/null 2>&1 || { warn "非 git 工作副本，跳过 git pull"; return; }
-  [ "$(ask '拉取最新代码 (git pull --ff-only)? (y/n)' y)" = y ] || return
+  [ "$SKIP_PULL_GIT" = "1" ] && return
+  [ -d .git ] && command -v git >/dev/null 2>&1 || { warn "Not a git working copy; skipping git pull"; return; }
+  info "Pulling latest code (git pull --ff-only)..."
   if ! git pull --ff-only; then
-    warn "git pull 未能快进（本地有改动或分支分叉）——请手动处理后重试，本次沿用当前代码"
+    warn "git pull could not fast-forward (local edits or diverged branch); continuing with current working tree"
   fi
 }
 
-# ── ① Docker 更新 ───────────────────────────────
-update_docker(){
+check_seclists(){
+  local dir="${ARTEX_SECLISTS_DIR:-/usr/share/seclists}"
+  if [ ! -d "${dir}/Discovery" ]; then
+    warn "Host SecLists not found at ${dir}/Discovery (0 MB Docker mount ready). On Kali run: sudo apt-get install -y seclists"
+  fi
+}
+
+ensure_dirs(){
+  mkdir -p data/tasks data/nuclei-templates data/playwright_sessions .artex_build skills
+  chmod -R a+rX skills 2>/dev/null || true
+}
+
+build_docker(){
   command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 \
-    || die "未检测到 docker / docker compose，请先用 ./install.sh 安装部署"
-  [ -f .env ] || die "未找到 .env，请先运行 ./install.sh 完成首次部署"
+    || die "docker / docker compose not found; run ./install.sh first"
+  [ -f .env ] || die ".env not found; run ./install.sh first"
 
-  # 可选：升级到指定版本 tag（不填则沿用 .env 中的 ARTEX_TAG，缺省为 latest）
-  local tag; tag="$(ask '目标镜像 tag（回车沿用 .env / latest）' '')"
-  if [ -n "$tag" ]; then
-    if grep -q '^ARTEX_TAG=' .env; then
-      sed -i.bak "s|^ARTEX_TAG=.*|ARTEX_TAG=${tag}|" .env && rm -f .env.bak
-    else
-      printf '\nARTEX_TAG=%s\n' "$tag" >> .env
-    fi
-    ok "已将 ARTEX_TAG 设为 ${tag}"
+  ensure_dirs
+  check_seclists
+
+  if [ "$NO_CACHE" = "1" ]; then
+    warn "Running FULL uncached build (--no-cache)..."
+    docker compose build --no-cache artex
+  else
+    info "Building artex using Docker layer cache (reuses ~18 GB tool layers)..."
+    docker compose build artex
   fi
 
-  # 只动 artex：postgres 是固定的 16-alpine，不需要跟着升级（拉它纯属浪费带宽，
-  # 且大版本变动还会有兼容风险）。artex 声明了 depends_on postgres，所以带服务名
-  # up 时若 pg 没起会自动拉起，已在跑的则原样保留、不重建。
-  info "拉取新镜像（artex + artex-runner）…"
-  docker compose pull artex artex-runner
-  info "重建并启动（artex + artex-runner，自动迁移 schema）…"
-  docker compose up -d artex artex-runner
-  ok "更新完成 → http://localhost:8787"
-  info "查看日志：docker compose logs -f artex"
-  info "清理旧镜像（可选）：docker image prune -f"
+  info "Recreating artex + artex-runner (DB and volumes stay untouched)..."
+  docker compose up -d --pull never --force-recreate artex artex-runner
+
+  info "Pruning dangling old layers to keep disk usage minimal..."
+  docker image prune -f >/dev/null 2>&1 || true
+
+  ok "Update complete -> http://127.0.0.1:8787 (hard-refresh browser: Ctrl+Shift+R)"
+  docker compose ps
+  docker system df
 }
 
-# ── ② 本地编译更新 ──────────────────────────────
+pull_docker(){
+  command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 \
+    || die "docker / docker compose not found; run ./install.sh first"
+  [ -f .env ] || die ".env not found; run ./install.sh first"
+
+  ensure_dirs
+  check_seclists
+
+  if [ -z "${ARTEX_IMAGE:-}" ] && ! grep -q '^ARTEX_IMAGE=' .env; then
+    export ARTEX_IMAGE="ghcr.io/zenneyy/artex"
+  fi
+  info "Pulling prebuilt image (${ARTEX_IMAGE:-from .env}:${ARTEX_TAG:-latest})..."
+  docker compose pull artex artex-runner
+  info "Recreating artex + artex-runner..."
+  docker compose up -d --pull never --force-recreate artex artex-runner
+  docker image prune -f >/dev/null 2>&1 || true
+  ok "Update complete -> http://127.0.0.1:8787 (hard-refresh browser: Ctrl+Shift+R)"
+  docker compose ps
+}
+
 update_local(){
-  command -v go >/dev/null 2>&1 || die "未检测到 Go（>=1.26）：https://go.dev/dl/"
-  [ -f config.json ] || warn "未找到 config.json——若首次部署请改用 ./install.sh"
+  command -v go >/dev/null 2>&1 || die "Go (>=1.26) not found: https://go.dev/dl/"
+  [ -f config.json ] || warn "config.json not found; use ./install.sh for first-time setup"
   ok "Go: $(go version)"
 
   if command -v npm >/dev/null 2>&1; then
-    info "重建前端静态产物…"
+    info "Rebuilding static frontend..."
     ( cd web && npm ci && npm run build:static )
     rm -rf server/webui/dist && cp -r web/out server/webui/dist
-    info "重新编译内嵌单二进制…"
+    info "Rebuilding single embedded binary..."
     CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
   else
-    warn "未检测到 npm：编译**不内嵌前端**的后端（前端需另跑 npm run dev）"
+    warn "npm not found; building backend without embedded UI"
     CGO_ENABLED=0 go build -o artex ./cmd/artex
   fi
-  ok "编译完成 → ./artex"
-  warn "请重启正在运行的 artex 进程以生效（重启时会自动迁移 schema）"
+  ok "Build complete -> ./artex (restart running process to apply)"
 }
 
-echo "=============================="
-echo "  ARTEX 更新"
-echo "  1) Docker 更新（拉新镜像重建）"
-echo "  2) 本地更新（go 重新编译）"
-echo "=============================="
-case "$(ask '选择' 1)" in
-  1) sync_repo; update_docker ;;
-  2) sync_repo; update_local ;;
-  *) die "无效选择" ;;
+if [ "$MODE" = "menu" ]; then
+  echo "=============================="
+  echo "  ARTEX Update"
+  echo "  1) Docker cached build (recommended)"
+  echo "  2) Docker pull from GHCR (ghcr.io/zenneyy/artex)"
+  echo "  3) Local Go binary rebuild"
+  echo "=============================="
+  case "$(ask 'Select' 1)" in
+    1) MODE="build" ;;
+    2) MODE="pull" ;;
+    3) MODE="local" ;;
+    *) die "Invalid choice" ;;
+  esac
+fi
+
+sync_repo
+case "$MODE" in
+  build) build_docker ;;
+  pull)  pull_docker ;;
+  local) update_local ;;
 esac

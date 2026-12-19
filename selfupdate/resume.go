@@ -109,7 +109,7 @@ func downloadOnce(ctx context.Context, c *http.Client, rawURL, dst string, size 
 		if err := checkURLCtx(reqCtx, req.URL); err != nil {
 			return "", false, nonRetryable(err)
 		}
-		req.Header.Set("User-Agent", "pojun-selfupdate")
+		req.Header.Set("User-Agent", "artex-selfupdate")
 		if have > 0 {
 			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
 		}
@@ -211,7 +211,7 @@ func getWithRetry(ctx context.Context, c *http.Client, rawURL string) (io.ReadCl
 		if err := checkURLCtx(ctx, req.URL); err != nil {
 			return nil, err
 		}
-		req.Header.Set("User-Agent", "pojun-selfupdate")
+		req.Header.Set("User-Agent", "artex-selfupdate")
 		resp, err := c.Do(req)
 		if err != nil {
 			lastErr = err

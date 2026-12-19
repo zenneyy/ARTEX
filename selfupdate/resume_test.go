@@ -231,7 +231,7 @@ func TestDownloadRotatesCandidates(t *testing.T) {
 
 // TestMirrorWrapAndEmbedded 验证镜像 URL 拼装与内嵌地址剥离。
 func TestMirrorWrapAndEmbedded(t *testing.T) {
-	const official = "https://github.com/Autumn-27/artex/releases/download/v1/x.zip"
+	const official = "https://github.com/zenneyy/ARTEX/releases/download/v1/x.zip"
 	wrapped, err := mirrorWrap("https://gh-proxy.com", official)
 	if err != nil {
 		t.Fatal(err)
@@ -267,11 +267,11 @@ func TestMirrorCheckerAllowsEmbeddedRejectsForeign(t *testing.T) {
 	mirror, _ := url.Parse("https://gh-proxy.com")
 	chk := mirrorChecker(mirror)
 	// 官方域名直通。
-	if err := chk(mustURL(t, "https://github.com/Autumn-27/artex/releases/download/v1/x.zip")); err != nil {
+	if err := chk(mustURL(t, "https://github.com/zenneyy/ARTEX/releases/download/v1/x.zip")); err != nil {
 		t.Fatalf("official URL must pass: %v", err)
 	}
 	// 镜像 + 内嵌官方地址放行。
-	if err := chk(mustURL(t, "https://gh-proxy.com/https://github.com/Autumn-27/artex/releases/download/v1/x.zip")); err != nil {
+	if err := chk(mustURL(t, "https://gh-proxy.com/https://github.com/zenneyy/ARTEX/releases/download/v1/x.zip")); err != nil {
 		t.Fatalf("mirror with embedded official URL must pass: %v", err)
 	}
 	// 镜像 + 内嵌非法目标拒绝（SSRF 借道）。
@@ -298,7 +298,7 @@ func TestAssetURLCandidatesHealthyMirrorFirst(t *testing.T) {
 	}))
 	t.Cleanup(dead.Close)
 
-	const official = "https://github.com/Autumn-27/artex/releases/download/v1/x.zip"
+	const official = "https://github.com/zenneyy/ARTEX/releases/download/v1/x.zip"
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
 	urls := assetURLCandidates(testCtx(), client,
 		[]string{alive.URL, dead.URL},
@@ -374,7 +374,7 @@ func TestDownloadMirrorCheckerWithoutTestBypass(t *testing.T) {
 	noopProg := func(Phase, int, string) {}
 	payload := bytes.Repeat([]byte("mirror-allowlist-payload-"), 128)
 	wantSum := shaHex(payload)
-	const officialGitHubAsset = "https://github.com/Autumn-27/artex/releases/download/v1.0.0/artex.zip"
+	const officialGitHubAsset = "https://github.com/zenneyy/ARTEX/releases/download/v1.0.0/artex.zip"
 
 	evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("EVIL"))
@@ -417,7 +417,7 @@ func TestDownloadMirrorCheckerWithoutTestBypass(t *testing.T) {
 
 	// 3. Wrapped non-GitHub URL is rejected immediately.
 	dst3 := filepath.Join(t.TempDir(), "wrapped_non_github.zip.part")
-	wrappedEvil := mirrorSrv.URL + "/https://evil.example.com/Autumn-27/artex/releases/download/v1.0.0/artex.zip"
+	wrappedEvil := mirrorSrv.URL + "/https://evil.example.com/zenneyy/ARTEX/releases/download/v1.0.0/artex.zip"
 	if _, err := downloadResilient(context.Background(), client, []string{wrappedEvil}, dst3, int64(len(payload)), noopProg, "bad2.zip"); err == nil {
 		t.Fatal("expected wrapped non-GitHub URL to fail checkURLCtx")
 	}

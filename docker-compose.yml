@@ -20,7 +20,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: zenneyy/artex:${ARTEX_TAG:-latest}
+    image: ${ARTEX_IMAGE:-zenneyy/artex}:${ARTEX_TAG:-latest}
     user: "1000:1000"
     group_add:
       - "1002"
@@ -66,10 +66,11 @@ services:
       - ./data:/app/data
       - ./skills:/app/skills:ro
       - ./.artex_build:/app/.artex_build
+      - ${ARTEX_SECLISTS_DIR:-/usr/share/seclists}:/usr/share/seclists:ro
     restart: unless-stopped
 
   artex-runner:
-    image: zenneyy/artex:${ARTEX_TAG:-latest}
+    image: ${ARTEX_IMAGE:-zenneyy/artex}:${ARTEX_TAG:-latest}
     # UID 1001 stays isolated from control-plane UID 1000; primary GID 1002 (artex-ipc)
     # ensures /run/artex/runner.sock and shared workspace outputs are group-accessible by UID 1000.
     user: "1001:1002"
@@ -113,6 +114,7 @@ services:
       - ./data/playwright_sessions:/app/data/playwright_sessions:rw
       - ./.artex_build:/app/.artex_build:rw
       - ./skills:/app/skills:ro
+      - ${ARTEX_SECLISTS_DIR:-/usr/share/seclists}:/usr/share/seclists:ro
     restart: unless-stopped
 
 networks:

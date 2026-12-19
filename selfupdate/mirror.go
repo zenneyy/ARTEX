@@ -172,7 +172,7 @@ func probeMirror(ctx context.Context, c *http.Client, rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	req.Header.Set("User-Agent", "pojun-selfupdate")
+	req.Header.Set("User-Agent", "artex-selfupdate")
 	req = req.WithContext(withChecker(pctx, mirrorChecker(mu)))
 	resp, err := c.Do(req)
 	if err != nil {
