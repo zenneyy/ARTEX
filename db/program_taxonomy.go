@@ -89,9 +89,96 @@ func (p *ProgramProfile) AllowsInformative() bool {
 	return false
 }
 
-// SeverityRank returns a numeric severity rank (critical=4, high=3, medium=2, low=1, other=0).
+// NormalizeAllowedSeverity normalizes an AllowedSeverities entry while preserving
+// Intigriti's distinct "exceptional" (9.5-10.0) tier alongside critical/high/medium/low/info.
+func NormalizeAllowedSeverity(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "exceptional":
+		return "exceptional", true
+	default:
+		return NormalizeProgramSeverity(raw)
+	}
+}
+
+// PlatformSeverityLabel returns the platform-native display label for a severity key.
+func PlatformSeverityLabel(platform, key string) string {
+	k := strings.ToLower(strings.TrimSpace(key))
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case "intigriti":
+		switch k {
+		case "exceptional":
+			return "Exceptional (9.5 - 10.0)"
+		case SeverityCritical:
+			return "Critical (9.0 - 9.4)"
+		case SeverityHigh:
+			return "High (7.0 - 8.9)"
+		case SeverityMedium:
+			return "Medium (4.0 - 6.9)"
+		case SeverityLow:
+			return "Low (0.1 - 3.9)"
+		default:
+			return "None (0.0)"
+		}
+	case "yeswehack":
+		switch k {
+		case "exceptional", SeverityCritical:
+			return "Critical (9.0 - 10.0)"
+		case SeverityHigh:
+			return "High (7.0 - 8.9)"
+		case SeverityMedium:
+			return "Medium (4.0 - 6.9)"
+		case SeverityLow:
+			return "Low (0.1 - 3.9)"
+		default:
+			return "Informative (0.0)"
+		}
+	case "hackerone":
+		switch k {
+		case "exceptional", SeverityCritical:
+			return "Critical (9.0 - 10.0)"
+		case SeverityHigh:
+			return "High (7.0 - 8.9)"
+		case SeverityMedium:
+			return "Medium (4.0 - 6.9)"
+		case SeverityLow:
+			return "Low (0.1 - 3.9)"
+		default:
+			return "None (0.0)"
+		}
+	case "bugcrowd":
+		switch k {
+		case "exceptional", SeverityCritical, "p1":
+			return "P1 (Critical)"
+		case SeverityHigh, "p2":
+			return "P2 (Severe)"
+		case SeverityMedium, "p3":
+			return "P3 (Moderate)"
+		case SeverityLow, "p4":
+			return "P4 (Low)"
+		default:
+			return "P5 (Informational)"
+		}
+	default:
+		switch k {
+		case "exceptional", SeverityCritical:
+			return "Critical"
+		case SeverityHigh:
+			return "High"
+		case SeverityMedium:
+			return "Medium"
+		case SeverityLow:
+			return "Low"
+		default:
+			return "Informative"
+		}
+	}
+}
+
+// SeverityRank returns a numeric severity rank (exceptional=5, critical=4, high=3, medium=2, low=1, other=0).
 func SeverityRank(sev string) int {
 	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "exceptional":
+		return 5
 	case SeverityCritical, "p1":
 		return 4
 	case SeverityHigh, "p2":
@@ -128,6 +215,7 @@ func (p *ProgramProfile) EffectiveAllowedSeverities() map[string]bool {
 		return nil
 	}
 	allowed := map[string]bool{
+		"exceptional":    true,
 		SeverityCritical: true,
 		SeverityHigh:     true,
 		SeverityMedium:   true,
@@ -139,9 +227,13 @@ func (p *ProgramProfile) EffectiveAllowedSeverities() map[string]bool {
 		restricted = true
 		allowed = map[string]bool{}
 		for _, s := range p.AllowedSeverities {
-			if norm, ok := NormalizeProgramSeverity(s); ok {
+			if norm, ok := NormalizeAllowedSeverity(s); ok {
 				allowed[norm] = true
 			}
+		}
+		// Backward compatibility: non-Intigriti profiles treat "critical" as covering 9.0-10.0.
+		if p.Platform != "intigriti" && allowed[SeverityCritical] {
+			allowed["exceptional"] = true
 		}
 	}
 
@@ -205,19 +297,46 @@ func (p *ProgramProfile) IsSeverityAllowed(sev string) (bool, string) {
 	if p == nil {
 		return true, ""
 	}
-	norm, ok := NormalizeProgramSeverity(sev)
+	norm, ok := NormalizeAllowedSeverity(sev)
 	if !ok {
-		return false, fmt.Sprintf("severity %q 无效（仅支持 critical/high/medium/low）", sev)
+		return false, fmt.Sprintf("severity %q 无效（仅支持 exceptional/critical/high/medium/low/info）", sev)
 	}
 	allowed := p.EffectiveAllowedSeverities()
 	if allowed == nil {
 		return true, ""
 	}
-	if !allowed[norm] {
-		return false, fmt.Sprintf("severity %q (%s) 不在当前 Program Profile 允许上报范围内（已排除低优先级/P4/P5 漏洞，请勿降级凑数或上浮定级）",
-			norm, BugcrowdPriorityForSeverity(norm))
+	if allowed[norm] {
+		return true, ""
 	}
-	return true, ""
+	// On Intigriti, a finding submitted as generic internal "critical" (without CVSS vector)
+	// is allowed if either Critical (9.0-9.4) or Exceptional (9.5-10.0) is enabled.
+	if p.Platform == "intigriti" && norm == SeverityCritical && allowed["exceptional"] {
+		return true, ""
+	}
+	return false, fmt.Sprintf("严重度 %s 不在当前 Program Profile 允许上报范围内", PlatformSeverityLabel(p.Platform, norm))
+}
+
+// IsCVSSAllowed checks a mathematically computed CVSS 3.1 result against the ProgramProfile's
+// platform-native severity selection (preserving Intigriti's Critical 9.0-9.4 vs Exceptional 9.5-10.0 split).
+func (p *ProgramProfile) IsCVSSAllowed(res *CVSS31Result) (bool, string) {
+	if p == nil || res == nil {
+		return true, ""
+	}
+	key := res.PlatformBandKey
+	if key == "" {
+		key = res.InternalSeverity
+	}
+	allowed := p.EffectiveAllowedSeverities()
+	if allowed == nil {
+		if res.Score <= 0.0 && !p.AllowsInformative() {
+			return false, fmt.Sprintf("严重度 %s 不在默认允许上报范围内", res.PlatformRating)
+		}
+		return true, ""
+	}
+	if allowed[key] {
+		return true, ""
+	}
+	return false, fmt.Sprintf("严重度 %s 不在当前 Program Profile 允许上报范围内", PlatformSeverityLabel(p.Platform, key))
 }
 
 // IsVulnClassExcluded checks whether vulnclass / name / summary matches ExcludedVulnClasses.
@@ -432,7 +551,7 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 				tax.DisplayName))
 		} else if vec != "" {
 			if res, err := ParseAndScoreCVSS31(vec, p.Platform); err == nil {
-				if okSev, reason := p.IsSeverityAllowed(res.InternalSeverity); !okSev {
+				if okSev, reason := p.IsCVSSAllowed(res); !okSev {
 					issues = append(issues, fmt.Sprintf(
 						"%s 报告中的 CVSS 3.1 向量 %s 数学计算得分为 %.1f（%s），超出当前任务允许的严重度范围：%s",
 						tax.DisplayName, res.Vector, res.Score, res.PlatformRating, reason))

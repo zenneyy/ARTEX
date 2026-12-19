@@ -15,6 +15,7 @@ type CVSS31Result struct {
 	Score            float64 `json:"score"`
 	Rating           string  `json:"rating"`            // None | Low | Medium | High | Critical
 	PlatformRating   string  `json:"platform_rating"`   // e.g. Intigriti "Exceptional (9.5 - 10.0)", Bugcrowd "P2 (Severe)"
+	PlatformBandKey  string  `json:"platform_band_key"` // exceptional | critical | high | medium | low | info
 	InternalSeverity string  `json:"internal_severity"` // info | low | medium | high | critical
 
 	AV string `json:"av"`
@@ -131,13 +132,14 @@ func ParseAndScoreCVSS31(rawVector, platform string) (*CVSS31Result, error) {
 		scope, metrics["C"], metrics["I"], metrics["A"])
 
 	rating, internal := cvss31StandardRating(score)
-	platRating := cvss31PlatformRating(score, platform)
+	platRating, platBandKey := cvss31PlatformRating(score, platform)
 
 	return &CVSS31Result{
 		Vector:           canonical,
 		Score:            score,
 		Rating:           rating,
 		PlatformRating:   platRating,
+		PlatformBandKey:  platBandKey,
 		InternalSeverity: internal,
 		AV:               metrics["AV"],
 		AC:               metrics["AC"],
@@ -175,51 +177,64 @@ func cvss31StandardRating(score float64) (rating string, internal string) {
 	}
 }
 
-func cvss31PlatformRating(score float64, platform string) string {
+func cvss31PlatformRating(score float64, platform string) (string, string) {
 	switch strings.ToLower(strings.TrimSpace(platform)) {
 	case "intigriti":
 		switch {
 		case score <= 0.0:
-			return "None (0.0)"
+			return "None (0.0)", "info"
 		case score < 4.0:
-			return "Low (0.1 - 3.9)"
+			return "Low (0.1 - 3.9)", SeverityLow
 		case score < 7.0:
-			return "Medium (4.0 - 6.9)"
+			return "Medium (4.0 - 6.9)", SeverityMedium
 		case score < 9.0:
-			return "High (7.0 - 8.9)"
+			return "High (7.0 - 8.9)", SeverityHigh
 		case score < 9.5:
-			return "Critical (9.0 - 9.4)"
+			return "Critical (9.0 - 9.4)", SeverityCritical
 		default:
-			return "Exceptional (9.5 - 10.0)"
+			return "Exceptional (9.5 - 10.0)", "exceptional"
 		}
 	case "yeswehack":
 		switch {
 		case score <= 0.0:
-			return "Informative (0.0)"
+			return "Informative (0.0)", "info"
 		case score < 4.0:
-			return "Low (0.1 - 3.9)"
+			return "Low (0.1 - 3.9)", SeverityLow
 		case score < 7.0:
-			return "Medium (4.0 - 6.9)"
+			return "Medium (4.0 - 6.9)", SeverityMedium
 		case score < 9.0:
-			return "High (7.0 - 8.9)"
+			return "High (7.0 - 8.9)", SeverityHigh
 		default:
-			return "Critical (9.0 - 10.0)"
+			return "Critical (9.0 - 10.0)", SeverityCritical
+		}
+	case "hackerone":
+		switch {
+		case score <= 0.0:
+			return "None (0.0)", "info"
+		case score < 4.0:
+			return "Low (0.1 - 3.9)", SeverityLow
+		case score < 7.0:
+			return "Medium (4.0 - 6.9)", SeverityMedium
+		case score < 9.0:
+			return "High (7.0 - 8.9)", SeverityHigh
+		default:
+			return "Critical (9.0 - 10.0)", SeverityCritical
 		}
 	case "bugcrowd":
 		switch {
 		case score <= 0.0:
-			return "P5 (Informational)"
+			return "P5 (Informational)", "info"
 		case score < 4.0:
-			return "P4 (Low)"
+			return "P4 (Low)", SeverityLow
 		case score < 7.0:
-			return "P3 (Moderate)"
+			return "P3 (Moderate)", SeverityMedium
 		case score < 9.0:
-			return "P2 (Severe)"
+			return "P2 (Severe)", SeverityHigh
 		default:
-			return "P1 (Critical)"
+			return "P1 (Critical)", SeverityCritical
 		}
 	default:
-		r, _ := cvss31StandardRating(score)
-		return fmt.Sprintf("%s (%.1f)", r, score)
+		r, internal := cvss31StandardRating(score)
+		return fmt.Sprintf("%s (%.1f)", r, score), internal
 	}
 }

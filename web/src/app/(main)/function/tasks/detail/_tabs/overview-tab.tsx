@@ -44,8 +44,8 @@ import {
 import { ArtifactDataViewerDialog } from "@/components/artifact-data-viewer";
 import {
   deriveAllowedSeverities,
+  formatPlatformSeveritySummary,
   ProgramTaxonomySelector,
-  SEVERITY_OPTIONS,
 } from "@/components/program-taxonomy-selector";
 import { TaskCredentialDialog } from "@/components/task-credential-dialog";
 import { Badge } from "@/components/ui/badge";
@@ -1454,7 +1454,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     timezone: p?.timezone ?? "",
     maxConcurrent: p?.max_concurrent ? String(p.max_concurrent) : "",
     allowedTaxonomyCategories: p?.allowed_taxonomy_categories ?? [],
-    allowedSeverities: deriveAllowedSeverities(p?.allowed_severities, p?.min_report_severity),
+    allowedSeverities: deriveAllowedSeverities(p?.allowed_severities, p?.min_report_severity, p?.platform),
     excludedVulnClasses: (p?.excluded_vuln_classes ?? []).join(", "),
     strictTaxonomy: !!p?.strict_taxonomy,
   });
@@ -1553,12 +1553,9 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                   <Badge variant="outline">VRT {saved.allowed_taxonomy_categories.length} 类</Badge>
                 ) : null}
                 {(() => {
-                  const sevs = deriveAllowedSeverities(saved?.allowed_severities, saved?.min_report_severity);
+                  const sevs = deriveAllowedSeverities(saved?.allowed_severities, saved?.min_report_severity, saved?.platform);
                   if (!sevs.length) return null;
-                  const tiers = sevs
-                    .map((id) => SEVERITY_OPTIONS.find((o) => o.id === id)?.tier ?? id)
-                    .join("/");
-                  return <Badge variant="outline">{tiers}</Badge>;
+                  return <Badge variant="outline">{formatPlatformSeveritySummary(saved?.platform, sevs)}</Badge>;
                 })()}
                 {saved?.handle ? <span className="text-muted-foreground text-sm">{saved.handle}</span> : null}
                 {saved?.rps ? <Badge variant="secondary">{saved.rps} req/s</Badge> : null}

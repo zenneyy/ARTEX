@@ -147,3 +147,30 @@ func TestValidateReportAgainstTaxonomy_RejectsZeroCVSSScore(t *testing.T) {
 		t.Fatalf("expected 0.0 score explanation, got: %v", issues)
 	}
 }
+
+func TestIntigritiExceptionalVsCriticalBandEnforcement(t *testing.T) {
+	intiProf := &ProgramProfile{
+		Platform:          "intigriti",
+		AllowedSeverities: []string{"exceptional", "high"},
+	}
+	if err := intiProf.Normalize(); err != nil {
+		t.Fatalf("Normalize failed: %v", err)
+	}
+	if len(intiProf.AllowedSeverities) != 2 || intiProf.AllowedSeverities[0] != "exceptional" {
+		t.Fatalf("expected exceptional preserved in AllowedSeverities, got %v", intiProf.AllowedSeverities)
+	}
+	resExceptional, err := ParseAndScoreCVSS31("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", "intigriti") // 9.8
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason := intiProf.IsCVSSAllowed(resExceptional); !ok {
+		t.Fatalf("expected 9.8 Exceptional allowed, got rejected: %s", reason)
+	}
+	resCritical, err := ParseAndScoreCVSS31("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N", "intigriti") // 9.1
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := intiProf.IsCVSSAllowed(resCritical); ok {
+		t.Fatalf("expected 9.1 Critical (9.0-9.4) rejected when only Exceptional+High are enabled")
+	}
+}

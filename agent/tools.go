@@ -2549,7 +2549,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			if excluded, reason := effProfile.IsVulnClassExcluded(a.VulnClass, a.Name, a.Summary); excluded {
 				return actool.Errorf("report_finding 被 Program Profile 漏洞分类门控拦截：" + reason), nil
 			}
-			if okSev, reason := effProfile.IsSeverityAllowed(a.Severity); !okSev {
+			var okSev bool
+			var reason string
+			if cvssRes != nil {
+				okSev, reason = effProfile.IsCVSSAllowed(cvssRes)
+			} else {
+				okSev, reason = effProfile.IsSeverityAllowed(a.Severity)
+			}
+			if !okSev {
 				quarantined = true
 				if cvssRes != nil {
 					quarantineReason = fmt.Sprintf("CVSS 3.1 %s 计算得分 %.1f（%s），%s", cvssRes.Vector, cvssRes.Score, cvssRes.PlatformRating, reason)

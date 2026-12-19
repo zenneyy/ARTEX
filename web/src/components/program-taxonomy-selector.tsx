@@ -32,39 +32,191 @@ function loadTaxonomies(): Promise<PlatformTaxonomy[]> {
   return inflightTaxonomies;
 }
 
-export const SEVERITY_OPTIONS: {
+export interface SeverityOption {
   id: string;
   label: string;
+  shortLabel: string;
   tier: string;
   dotClass: string;
-}[] = [
-  { id: "critical", label: "Critical", tier: "P1", dotClass: "bg-red-500" },
-  { id: "high", label: "High", tier: "P2", dotClass: "bg-orange-500" },
-  { id: "medium", label: "Medium", tier: "P3", dotClass: "bg-amber-500" },
-  { id: "low", label: "Low", tier: "P4", dotClass: "bg-blue-500" },
-  { id: "info", label: "Informative", tier: "P5", dotClass: "bg-slate-400" },
+  bugcrowdCat?: string;
+}
+
+export interface PlatformSeverityPreset {
+  label: string;
+  ids: string[];
+}
+
+export interface PlatformSeverityConfig {
+  title: string;
+  emptyBadge: string;
+  options: SeverityOption[];
+  defaultSelected: string[];
+  presets: PlatformSeverityPreset[];
+  gridClass: string;
+}
+
+export const SEVERITY_OPTIONS: SeverityOption[] = [
+  { id: "critical", label: "Critical", shortLabel: "Critical", tier: "P1", dotClass: "bg-red-500", bugcrowdCat: "P1" },
+  { id: "high", label: "High", shortLabel: "High", tier: "P2", dotClass: "bg-orange-500", bugcrowdCat: "P2" },
+  { id: "medium", label: "Medium", shortLabel: "Medium", tier: "P3", dotClass: "bg-amber-500", bugcrowdCat: "P3" },
+  { id: "low", label: "Low", shortLabel: "Low", tier: "P4", dotClass: "bg-blue-500", bugcrowdCat: "P4" },
+  { id: "info", label: "Informative", shortLabel: "Info", tier: "P5", dotClass: "bg-slate-400", bugcrowdCat: "P5" },
 ];
+
+const BUGCROWD_SEV_TO_CAT: Record<string, string> = {
+  critical: "P1",
+  high: "P2",
+  medium: "P3",
+  low: "P4",
+  info: "P5",
+};
+
+const BUGCROWD_CAT_TO_SEV: Record<string, string> = {
+  P1: "critical",
+  P2: "high",
+  P3: "medium",
+  P4: "low",
+  P5: "info",
+};
+
+export function getPlatformSeverityConfig(platform?: string): PlatformSeverityConfig {
+  switch ((platform ?? "").trim().toLowerCase()) {
+    case "bugcrowd": {
+      const options: SeverityOption[] = [
+        { id: "critical", label: "Critical", shortLabel: "P1", tier: "P1", dotClass: "bg-red-500", bugcrowdCat: "P1" },
+        { id: "high", label: "Severe", shortLabel: "P2", tier: "P2", dotClass: "bg-orange-500", bugcrowdCat: "P2" },
+        { id: "medium", label: "Moderate", shortLabel: "P3", tier: "P3", dotClass: "bg-amber-500", bugcrowdCat: "P3" },
+        { id: "low", label: "Low", shortLabel: "P4", tier: "P4", dotClass: "bg-blue-500", bugcrowdCat: "P4" },
+        { id: "info", label: "Informational", shortLabel: "P5", tier: "P5", dotClass: "bg-slate-400", bugcrowdCat: "P5" },
+      ];
+      return {
+        title: "Bugcrowd VRT 优先级（勾选允许提交的 P1–P5，与下方 VRT 分类同步）",
+        emptyBadge: "默认过滤 P5",
+        options,
+        defaultSelected: ["critical", "high", "medium"],
+        presets: [
+          { label: "P1–P3", ids: ["critical", "high", "medium"] },
+          { label: "P1–P4", ids: ["critical", "high", "medium", "low"] },
+        ],
+        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5",
+      };
+    }
+    case "intigriti": {
+      const options: SeverityOption[] = [
+        { id: "exceptional", label: "Exceptional", shortLabel: "Exceptional", tier: "9.5–10.0", dotClass: "bg-fuchsia-600" },
+        { id: "critical", label: "Critical", shortLabel: "Critical", tier: "9.0–9.4", dotClass: "bg-red-500" },
+        { id: "high", label: "High", shortLabel: "High", tier: "7.0–8.9", dotClass: "bg-orange-500" },
+        { id: "medium", label: "Medium", shortLabel: "Medium", tier: "4.0–6.9", dotClass: "bg-amber-500" },
+        { id: "low", label: "Low", shortLabel: "Low", tier: "0.1–3.9", dotClass: "bg-blue-500" },
+        { id: "info", label: "None", shortLabel: "None", tier: "0.0", dotClass: "bg-slate-400" },
+      ];
+      return {
+        title: "Intigriti Severity Selector（按 CVSS 3.1 分数档位勾选允许上报级别）",
+        emptyBadge: "默认过滤 None (0.0)",
+        options,
+        defaultSelected: ["exceptional", "critical", "high", "medium", "low"],
+        presets: [
+          { label: "Medium+ (4.0–10.0)", ids: ["exceptional", "critical", "high", "medium"] },
+          { label: "Low+ (0.1–10.0)", ids: ["exceptional", "critical", "high", "medium", "low"] },
+        ],
+        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6",
+      };
+    }
+    case "yeswehack": {
+      const options: SeverityOption[] = [
+        { id: "critical", label: "Critical", shortLabel: "Critical", tier: "9.0–10.0", dotClass: "bg-red-500" },
+        { id: "high", label: "High", shortLabel: "High", tier: "7.0–8.9", dotClass: "bg-orange-500" },
+        { id: "medium", label: "Medium", shortLabel: "Medium", tier: "4.0–6.9", dotClass: "bg-amber-500" },
+        { id: "low", label: "Low", shortLabel: "Low", tier: "0.1–3.9", dotClass: "bg-blue-500" },
+        { id: "info", label: "Informative", shortLabel: "Info", tier: "0.0", dotClass: "bg-slate-400" },
+      ];
+      return {
+        title: "YesWeHack CVSS 3.1 严重度（勾选允许提交的分数档位）",
+        emptyBadge: "默认过滤 0.0",
+        options,
+        defaultSelected: ["critical", "high", "medium", "low"],
+        presets: [
+          { label: "Medium+ (4.0–10.0)", ids: ["critical", "high", "medium"] },
+          { label: "Low+ (0.1–10.0)", ids: ["critical", "high", "medium", "low"] },
+        ],
+        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5",
+      };
+    }
+    case "hackerone": {
+      const options: SeverityOption[] = [
+        { id: "critical", label: "Critical", shortLabel: "Critical", tier: "9.0–10.0", dotClass: "bg-red-500" },
+        { id: "high", label: "High", shortLabel: "High", tier: "7.0–8.9", dotClass: "bg-orange-500" },
+        { id: "medium", label: "Medium", shortLabel: "Medium", tier: "4.0–6.9", dotClass: "bg-amber-500" },
+        { id: "low", label: "Low", shortLabel: "Low", tier: "0.1–3.9", dotClass: "bg-blue-500" },
+        { id: "info", label: "None", shortLabel: "None", tier: "0.0", dotClass: "bg-slate-400" },
+      ];
+      return {
+        title: "HackerOne CVSS 3.1 严重度（勾选允许提交的分数档位）",
+        emptyBadge: "默认过滤 None (0.0)",
+        options,
+        defaultSelected: ["critical", "high", "medium", "low"],
+        presets: [
+          { label: "Medium+ (4.0–10.0)", ids: ["critical", "high", "medium"] },
+          { label: "Low+ (0.1–10.0)", ids: ["critical", "high", "medium", "low"] },
+        ],
+        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5",
+      };
+    }
+    default: {
+      const options: SeverityOption[] = [
+        { id: "critical", label: "Critical", shortLabel: "Critical", tier: "9.0–10.0", dotClass: "bg-red-500" },
+        { id: "high", label: "High", shortLabel: "High", tier: "7.0–8.9", dotClass: "bg-orange-500" },
+        { id: "medium", label: "Medium", shortLabel: "Medium", tier: "4.0–6.9", dotClass: "bg-amber-500" },
+        { id: "low", label: "Low", shortLabel: "Low", tier: "0.1–3.9", dotClass: "bg-blue-500" },
+        { id: "info", label: "Informative", shortLabel: "Info", tier: "0.0", dotClass: "bg-slate-400" },
+      ];
+      return {
+        title: "允许上报的严重度（勾选需要提交的级别）",
+        emptyBadge: "默认过滤 0.0 / Info",
+        options,
+        defaultSelected: platform ? ["critical", "high", "medium", "low"] : [],
+        presets: [
+          { label: "Medium+", ids: ["critical", "high", "medium"] },
+          { label: "Low+", ids: ["critical", "high", "medium", "low"] },
+        ],
+        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5",
+      };
+    }
+  }
+}
+
+export function formatPlatformSeveritySummary(platform: string | undefined, severities: string[]): string {
+  const cfg = getPlatformSeverityConfig(platform);
+  return severities
+    .map((id) => cfg.options.find((o) => o.id === id)?.shortLabel ?? id)
+    .join("/");
+}
 
 export function deriveAllowedSeverities(
   allowed?: string[],
   minReportSeverity?: string,
+  platform?: string,
 ): string[] {
+  const isInti = (platform ?? "").trim().toLowerCase() === "intigriti";
   if (allowed && allowed.length > 0) {
     return allowed;
   }
+  const top = isInti ? ["exceptional", "critical"] : ["critical"];
   switch ((minReportSeverity ?? "").trim().toLowerCase()) {
+    case "exceptional":
+      return isInti ? ["exceptional"] : ["critical"];
     case "critical":
     case "p1":
-      return ["critical"];
+      return top;
     case "high":
     case "p2":
-      return ["critical", "high"];
+      return [...top, "high"];
     case "medium":
     case "p3":
-      return ["critical", "high", "medium"];
+      return [...top, "high", "medium"];
     case "low":
     case "p4":
-      return ["critical", "high", "medium", "low"];
+      return [...top, "high", "medium", "low"];
     default:
       return [];
   }
@@ -100,30 +252,47 @@ export function ProgramTaxonomySelector({
     };
   }, []);
 
+  const plat = value.platform.trim().toLowerCase();
+  const sevConfig = React.useMemo(() => getPlatformSeverityConfig(plat), [plat]);
   const activeTax = React.useMemo(
-    () => taxonomies.find((t) => t.platform === value.platform.toLowerCase()) ?? null,
-    [taxonomies, value.platform],
+    () => taxonomies.find((t) => t.platform === plat) ?? null,
+    [taxonomies, plat],
   );
 
+  function syncBugcrowdCategoriesFromSeverities(sevs: string[]): string[] {
+    return sevs.map((id) => BUGCROWD_SEV_TO_CAT[id]).filter(Boolean);
+  }
+
   function handlePlatformChange(nextPlatform: string) {
-    const found = taxonomies.find((t) => t.platform === nextPlatform);
-    const defaultCats = found?.default_selected_ids ?? [];
-    const defaultSevs =
-      value.allowedSeverities.length > 0
-        ? value.allowedSeverities
-        : nextPlatform === "bugcrowd"
-          ? ["critical", "high", "medium"]
-          : nextPlatform === "yeswehack" || nextPlatform === "intigriti" || nextPlatform === "hackerone"
-            ? ["critical", "high", "medium", "low"]
-            : [];
+    const nextPlat = nextPlatform.trim().toLowerCase();
+    const found = taxonomies.find((t) => t.platform === nextPlat);
+    const nextCfg = getPlatformSeverityConfig(nextPlat);
+    const nextSevs = [...nextCfg.defaultSelected];
+    const defaultCats =
+      nextPlat === "bugcrowd"
+        ? syncBugcrowdCategoriesFromSeverities(nextSevs)
+        : (found?.default_selected_ids ?? []);
     onChange({
       ...value,
       platform: nextPlatform,
       allowedTaxonomyCategories: defaultCats,
-      allowedSeverities: defaultSevs,
+      allowedSeverities: nextSevs,
       strictTaxonomy: !!found,
     });
     setExpandedCat(null);
+  }
+
+  function applySeverities(nextSet: Set<string>) {
+    const ordered = sevConfig.options.map((o) => o.id).filter((k) => nextSet.has(k));
+    const nextCats =
+      plat === "bugcrowd"
+        ? syncBugcrowdCategoriesFromSeverities(ordered)
+        : value.allowedTaxonomyCategories;
+    onChange({
+      ...value,
+      allowedSeverities: ordered,
+      allowedTaxonomyCategories: nextCats,
+    });
   }
 
   function toggleSeverity(id: string) {
@@ -133,11 +302,7 @@ export function ProgramTaxonomySelector({
     } else {
       set.add(id);
     }
-    const ordered = SEVERITY_OPTIONS.map((o) => o.id).filter((k) => set.has(k));
-    onChange({
-      ...value,
-      allowedSeverities: ordered,
-    });
+    applySeverities(set);
   }
 
   function toggleCategory(id: string) {
@@ -147,11 +312,28 @@ export function ProgramTaxonomySelector({
     } else {
       set.add(id);
     }
+    const nextCats = Array.from(set);
+    if (plat === "bugcrowd") {
+      const sevSet = new Set(
+        nextCats.map((c) => BUGCROWD_CAT_TO_SEV[c.toUpperCase()]).filter(Boolean),
+      );
+      const orderedSevs = sevConfig.options.map((o) => o.id).filter((k) => sevSet.has(k));
+      onChange({
+        ...value,
+        allowedTaxonomyCategories: nextCats,
+        allowedSeverities: orderedSevs,
+      });
+      return;
+    }
     onChange({
       ...value,
-      allowedTaxonomyCategories: Array.from(set),
+      allowedTaxonomyCategories: nextCats,
     });
   }
+
+  const validSelectedCount = sevConfig.options.filter((o) =>
+    value.allowedSeverities.includes(o.id),
+  ).length;
 
   return (
     <div className="space-y-3 rounded-md border bg-muted/20 p-3">
@@ -178,44 +360,36 @@ export function ProgramTaxonomySelector({
         </label>
       </div>
 
-      {/* Individually checkable severity cards: Critical [P1] .. Informative [P5] */}
+      {/* Platform-native individually checkable severity cards */}
       <div className="space-y-2 border-t pt-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 text-xs font-medium">
-            <span>允许上报的严重度（勾选需要提交的级别）</span>
+            <span>{sevConfig.title}</span>
             <Badge variant="secondary" className="text-[11px]">
-              {value.allowedSeverities.length === 0
-                ? "默认过滤 P5"
-                : `已选 ${value.allowedSeverities.length}/5`}
+              {validSelectedCount === 0
+                ? sevConfig.emptyBadge
+                : `已选 ${validSelectedCount}/${sevConfig.options.length}`}
             </Badge>
           </div>
-          <div className="flex items-center gap-1">
+          <div className="flex flex-wrap items-center gap-1">
+            {sevConfig.presets.map((preset) => (
+              <Button
+                key={preset.label}
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={() => applySeverities(new Set(preset.ids))}
+              >
+                {preset.label}
+              </Button>
+            ))}
             <Button
               type="button"
               variant="outline"
               size="sm"
               className="h-6 px-2 text-[11px]"
-              onClick={() => onChange({ ...value, allowedSeverities: ["critical", "high", "medium"] })}
-            >
-              P1–P3
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-6 px-2 text-[11px]"
-              onClick={() => onChange({ ...value, allowedSeverities: ["critical", "high", "medium", "low"] })}
-            >
-              P1–P4
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="h-6 px-2 text-[11px]"
-              onClick={() =>
-                onChange({ ...value, allowedSeverities: SEVERITY_OPTIONS.map((o) => o.id) })
-              }
+              onClick={() => applySeverities(new Set(sevConfig.options.map((o) => o.id)))}
             >
               全选
             </Button>
@@ -224,47 +398,16 @@ export function ProgramTaxonomySelector({
               variant="ghost"
               size="sm"
               className="h-6 px-2 text-[11px]"
-              onClick={() => onChange({ ...value, allowedSeverities: [] })}
+              onClick={() => applySeverities(new Set())}
             >
               清空
             </Button>
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-3 lg:grid-cols-5">
-          {SEVERITY_OPTIONS.map((opt) => {
+        <div className={`grid gap-1.5 ${sevConfig.gridClass}`}>
+          {sevConfig.options.map((opt) => {
             const checked = value.allowedSeverities.includes(opt.id);
-            const plat = value.platform.toLowerCase();
-            const displayLabel =
-              plat === "intigriti"
-                ? opt.id === "critical"
-                  ? "Critical / Exceptional"
-                  : opt.id === "info"
-                    ? "None"
-                    : opt.label
-                : opt.label;
-            const displayTag =
-              plat === "intigriti"
-                ? opt.id === "critical"
-                  ? "9.0–10.0"
-                  : opt.id === "high"
-                    ? "7.0–8.9"
-                    : opt.id === "medium"
-                      ? "4.0–6.9"
-                      : opt.id === "low"
-                        ? "0.1–3.9"
-                        : "0.0"
-                : plat === "yeswehack"
-                  ? opt.id === "critical"
-                    ? "9.0–10.0"
-                    : opt.id === "high"
-                      ? "7.0–8.9"
-                      : opt.id === "medium"
-                        ? "4.0–6.9"
-                        : opt.id === "low"
-                          ? "0.1–3.9"
-                          : "0.0"
-                  : opt.tier;
             return (
               <label
                 key={opt.id}
@@ -277,12 +420,22 @@ export function ProgramTaxonomySelector({
                 <Checkbox checked={checked} onCheckedChange={() => toggleSeverity(opt.id)} />
                 <span className={`size-2 shrink-0 rounded-full ${opt.dotClass}`} />
                 <span className="truncate">
-                  {displayLabel} <span className="font-mono text-[11px] text-muted-foreground">[{displayTag}]</span>
+                  {opt.label}{" "}
+                  <span className="font-mono text-[11px] text-muted-foreground">[{opt.tier}]</span>
                 </span>
               </label>
             );
           })}
         </div>
+
+        {plat === "hackerone" && (
+          <div className="flex flex-wrap items-center gap-1.5 rounded bg-primary/5 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+            <Badge variant="outline" className="text-[10px]">
+              HackerOne CVSS 3.1
+            </Badge>
+            <span>None (0.0) · Low (0.1–3.9) · Medium (4.0–6.9) · High (7.0–8.9) · Critical (9.0–10.0) · CWE 分类</span>
+          </div>
+        )}
       </div>
 
       {activeTax && (
@@ -301,12 +454,21 @@ export function ProgramTaxonomySelector({
                 variant="outline"
                 size="sm"
                 className="h-6 px-2 text-[11px]"
-                onClick={() =>
-                  onChange({
-                    ...value,
-                    allowedTaxonomyCategories: activeTax.default_selected_ids ?? activeTax.categories.map((c) => c.id),
-                  })
-                }
+                onClick={() => {
+                  const nextCats = activeTax.default_selected_ids ?? activeTax.categories.map((c) => c.id);
+                  if (plat === "bugcrowd") {
+                    const sevSet = new Set(
+                      nextCats.map((c) => BUGCROWD_CAT_TO_SEV[c.toUpperCase()]).filter(Boolean),
+                    );
+                    onChange({
+                      ...value,
+                      allowedTaxonomyCategories: nextCats,
+                      allowedSeverities: sevConfig.options.map((o) => o.id).filter((k) => sevSet.has(k)),
+                    });
+                    return;
+                  }
+                  onChange({ ...value, allowedTaxonomyCategories: nextCats });
+                }}
               >
                 推荐默认
               </Button>
@@ -315,12 +477,18 @@ export function ProgramTaxonomySelector({
                 variant="outline"
                 size="sm"
                 className="h-6 px-2 text-[11px]"
-                onClick={() =>
-                  onChange({
-                    ...value,
-                    allowedTaxonomyCategories: activeTax.categories.map((c) => c.id),
-                  })
-                }
+                onClick={() => {
+                  const nextCats = activeTax.categories.map((c) => c.id);
+                  if (plat === "bugcrowd") {
+                    onChange({
+                      ...value,
+                      allowedTaxonomyCategories: nextCats,
+                      allowedSeverities: sevConfig.options.map((o) => o.id),
+                    });
+                    return;
+                  }
+                  onChange({ ...value, allowedTaxonomyCategories: nextCats });
+                }}
               >
                 全选
               </Button>
@@ -329,7 +497,13 @@ export function ProgramTaxonomySelector({
                 variant="ghost"
                 size="sm"
                 className="h-6 px-2 text-[11px]"
-                onClick={() => onChange({ ...value, allowedTaxonomyCategories: [] })}
+                onClick={() =>
+                  onChange({
+                    ...value,
+                    allowedTaxonomyCategories: [],
+                    ...(plat === "bugcrowd" ? { allowedSeverities: [] } : {}),
+                  })
+                }
               >
                 清空
               </Button>
@@ -377,6 +551,15 @@ export function ProgramTaxonomySelector({
                 YesWeHack 强校验
               </Badge>
               <span>保留精确名称 + CWE · 13 项 Vulnerable Part 下拉强制选 1 · 完整 CVSS 3.1 特征 · 12 项证据清单</span>
+            </div>
+          )}
+
+          {activeTax.platform === "bugcrowd" && (
+            <div className="flex flex-wrap items-center gap-1.5 rounded bg-primary/5 px-2.5 py-1.5 text-[11px] text-muted-foreground">
+              <Badge variant="outline" className="text-[10px]">
+                Bugcrowd VRT
+              </Badge>
+              <span>研究者表单采用 VRT（P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational）；CVSS 3.1 仅用于内部影响核验</span>
             </div>
           )}
 

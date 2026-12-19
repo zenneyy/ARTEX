@@ -143,15 +143,19 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 			"；未列出的扫描器不要主动使用（手工 curl/单请求验证不受此限，但仍受速率与范围约束）。")
 	}
 	if allowedSev := p.EffectiveAllowedSeverities(); allowedSev != nil {
+		keys := []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"}
+		if p.Platform == "intigriti" {
+			keys = []string{"exceptional", db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"}
+		}
 		var list []string
-		for _, s := range []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"} {
+		for _, s := range keys {
 			if allowedSev[s] {
-				list = append(list, fmt.Sprintf("%s(%s)", s, db.BugcrowdPriorityForSeverity(s)))
+				list = append(list, db.PlatformSeverityLabel(p.Platform, s))
 			}
 		}
 		if len(list) > 0 {
-			b.WriteString("\n- **允许上报严重度范围（硬门控）**：" + strings.Join(list, ", ") +
-				"；低于此门槛或 P5/Informative（如公开网站搜索/自动补全、无 PII 公开目录、缺失安全头）严禁调用 report_finding，请改记 record_fact 或直接丢弃。")
+			b.WriteString("\n- **允许上报严重度范围（平台原生档位）**：" + strings.Join(list, ", ") +
+				"；数学计算的 CVSS 3.1 分数若为 0.0 或超出上述勾选范围，将被自动隔离并跳过自动报告。")
 		}
 	}
 	if len(p.ExcludedVulnClasses) > 0 {
@@ -174,6 +178,8 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 		} else if p.Platform == "intigriti" {
 			b.WriteString("\n- **Intigriti 分类与 CVSS 3.1 定级规范**：严格从所选 Intigriti 分类中选用对应的 CWE/CAPEC 条目，必须按实际验证场景给出完整 CVSS 3.1 特征向量，并对应 Intigriti 官方分数档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–9.4 / Exceptional 9.5–10.0）。")
 		}
+	} else if p.Platform == "hackerone" {
+		b.WriteString("\n- **HackerOne CVSS 3.1 定级规范**：按实际验证场景填写完整 CVSS 3.1 特征向量与对应 CWE 分类，并严格对应 HackerOne 严重度档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–10.0）。")
 	}
 	return b.String()
 }
@@ -198,13 +204,17 @@ func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
 		}
 	}
 	if allowedSev := p.EffectiveAllowedSeverities(); allowedSev != nil {
+		keys := []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"}
+		if p.Platform == "intigriti" {
+			keys = []string{"exceptional", db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"}
+		}
 		var list []string
-		for _, s := range []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"} {
+		for _, s := range keys {
 			if allowedSev[s] {
-				list = append(list, fmt.Sprintf("%s/%s", s, db.BugcrowdPriorityForSeverity(s)))
+				list = append(list, db.PlatformSeverityLabel(p.Platform, s))
 			}
 		}
-		b.WriteString("\n- 允许上报严重度: " + strings.Join(list, ", ") + "（若核查后实属 P4/P5/Informative 或公开无敏感数据，必须在报告顶部明确标注【不建议提交：P5/Informative 或超出允许级别】，并优先通过 triage_finding 标为 false_positive，切勿硬为虚高定级辩护）。")
+		b.WriteString("\n- 允许上报严重度（平台原生档位）: " + strings.Join(list, ", ") + "（若实测 C/I/A 影响对应分数为 0.0 或超出上述勾选级别，必须在报告顶部明确标注【不建议提交：超出允许级别】，切勿硬为虚高定级辩护）。")
 	}
 	if len(p.ExcludedVulnClasses) > 0 {
 		b.WriteString("\n- 排除漏洞类型: " + strings.Join(p.ExcludedVulnClasses, ", "))
@@ -250,6 +260,10 @@ func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
 			}
 			b.WriteString("   - Undecided (-)（仅在分数无法确定时说明原因）\n")
 		}
+	} else if p.Platform == "hackerone" {
+		b.WriteString("\n### HackerOne 报告规范\n")
+		b.WriteString("1. **Weakness (CWE)**：明确标注对应 CWE 编号与名称。\n")
+		b.WriteString("2. **CVSS 3.1 Calculator**：给出完整向量 `CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:...` 并对应 HackerOne 档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–10.0）。\n")
 	}
 	return b.String()
 }

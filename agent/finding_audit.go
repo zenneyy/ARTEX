@@ -190,14 +190,21 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 			rep.RecommendedAction = "该漏洞类型已被任务 Program Profile 排除，禁止调用 report_finding"
 			return rep
 		}
-		if ok, reason := c.ProgramProfile.IsSeverityAllowed(effectiveSev); !ok {
+		var sevAllowed bool
+		var sevReason string
+		if rep.CVSS != nil {
+			sevAllowed, sevReason = c.ProgramProfile.IsCVSSAllowed(rep.CVSS)
+		} else {
+			sevAllowed, sevReason = c.ProgramProfile.IsSeverityAllowed(effectiveSev)
+		}
+		if !sevAllowed {
 			rep.Verdict = "quarantine"
 			rep.Score = 25
 			rep.Quarantined = true
 			if rep.CVSS != nil {
-				rep.QuarantineReason = fmt.Sprintf("CVSS 3.1 %s 计算得分 %.1f（%s），%s", rep.CVSS.Vector, rep.CVSS.Score, rep.CVSS.PlatformRating, reason)
+				rep.QuarantineReason = fmt.Sprintf("CVSS 3.1 %s 计算得分 %.1f（%s），%s", rep.CVSS.Vector, rep.CVSS.Score, rep.CVSS.PlatformRating, sevReason)
 			} else {
-				rep.QuarantineReason = reason
+				rep.QuarantineReason = sevReason
 			}
 			rep.Reasons = append(rep.Reasons, rep.QuarantineReason)
 			rep.RecommendedAction = "已自动隔离留档并跳过自动报告，避免消耗报告额度；如需升级可在 Findings 页面人工确认"
