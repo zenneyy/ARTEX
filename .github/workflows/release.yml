@@ -17,6 +17,11 @@ permissions:
   contents: write # 创建 Release 需要
   packages: write # 推送 GHCR 镜像需要
 
+# zenneyy/ARTEX uses SHA-256 git object format; set default hash so
+# actions/checkout@v4 initializes the workspace with sha256 instead of sha1.
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   # ① 前端静态导出（一次），产物给交叉编译各平台复用
   frontend:
@@ -72,7 +77,7 @@ jobs:
           ARTEX_PACKAGE: "1"
           ARTEX_PACKAGE_DIR: dist
         run: |
-          ./build.sh --target "${ARTEX_TARGET_OS}/${ARTEX_TARGET_ARCH}"
+          bash ./build.sh --target "${ARTEX_TARGET_OS}/${ARTEX_TARGET_ARCH}"
       - name: Smoke test Linux amd64 binary
         if: matrix.goos == 'linux' && matrix.goarch == 'amd64'
         run: dist/artex-linux-amd64/artex -h

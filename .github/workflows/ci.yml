@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+# zenneyy/ARTEX uses SHA-256 git object format; set default hash so
+# actions/checkout@v4 initializes the workspace with sha256 instead of sha1.
+env:
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   go-test-and-security:
     name: Go Vet, Race Tests & Vulncheck
@@ -38,7 +43,7 @@ jobs:
       - name: Run go vet
         run: go vet ./...
       - name: Run go test -race with live PostgreSQL
-        run: go test -race -count=1 ./...
+        run: go test -p 1 -race -count=1 -timeout=1200s ./...
       - name: Run govulncheck
         uses: golang/govulncheck-action@v1
 
