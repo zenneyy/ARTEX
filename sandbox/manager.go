@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,8 +61,15 @@ func (m *SandboxManager) AvailableBackends() []BackendType {
 	return m.backends
 }
 
-// DefaultBackend returns the highest-isolation backend available.
+// DefaultBackend returns the highest-isolation backend available, honoring an
+// explicit ARTEX_SANDBOX_BACKEND override ("docker" | "wsl" | "process_jail").
 func (m *SandboxManager) DefaultBackend() BackendType {
+	if raw := strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_SANDBOX_BACKEND"))); raw != "" {
+		switch BackendType(raw) {
+		case BackendDocker, BackendWSL, BackendProcessJail:
+			return BackendType(raw)
+		}
+	}
 	available := m.AvailableBackends()
 	if len(available) > 0 {
 		return available[0]
