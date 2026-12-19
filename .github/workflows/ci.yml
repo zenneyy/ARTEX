@@ -50,7 +50,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends gcc clang binutils
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           python -m pip install --upgrade pip
-          python -m pip install h2 z3-solver networkx capstone pyelftools pefile tree-sitter tree-sitter-javascript
+          python -m pip install h2 z3-solver networkx capstone pyelftools pefile cryptography tree-sitter tree-sitter-javascript
       - name: Run go vet
         run: go vet ./...
       - name: Run go test -race with live PostgreSQL

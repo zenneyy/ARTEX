@@ -12,6 +12,7 @@ import re
 import json
 import shlex
 import argparse
+import tempfile
 import subprocess
 from pathlib import Path
 
@@ -23,10 +24,20 @@ if SCRIPT_DIR not in sys.path:
 from entrypoint_analyzer import EntrypointAnalyzer
 
 def check_compiler_fuzzer_support(compiler: str) -> bool:
-    """Checks whether compiler supports -fsanitize=fuzzer (Clang LibFuzzer)."""
+    """Checks whether compiler can compile AND link -fsanitize=fuzzer (Clang LibFuzzer)."""
     try:
-        res = subprocess.run([compiler, "-fsanitize=fuzzer", "-x", "c", "/dev/null", "-E"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        return res.returncode == 0
+        with tempfile.TemporaryDirectory(prefix="artex_fzchk_") as td:
+            src = os.path.join(td, "probe.c")
+            out = os.path.join(td, "probe")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write("#include <stddef.h>\n#include <stdint.h>\nint LLVMFuzzerTestOneInput(const uint8_t *d, size_t s){ (void)d; (void)s; return 0; }\n")
+            res = subprocess.run(
+                [compiler, "-fsanitize=fuzzer", src, "-o", out],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+            return res.returncode == 0 and os.path.exists(out)
     except Exception:
         return False
 
@@ -410,7 +421,6 @@ ARTEX_NO_SANCOV int main(int argc, char **argv) {{
         flags = list(base_map.get(mode, base_map["asan+ubsan"]))
         if not has_fuzzer:
             flags.append("-DARTEX_STANDALONE_RUNNER=1")
-        if self.sancov or not has_fuzzer:
             flags.append("-DARTEX_ENABLE_CMP_LOG=1")
             flags.append("-fsanitize-coverage=trace-pc-guard,trace-cmp" if is_clang else "-fsanitize-coverage=trace-pc,trace-cmp")
         return flags
