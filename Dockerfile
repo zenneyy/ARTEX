@@ -132,7 +132,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip install --no-cache-dir \
       uv \
       networkx==3.7 \
-      z3-solver==5.4.1.0 \
       capstone==5.0.9 \
       playwright==1.65.3 \
       requests==2.34.2 \
@@ -149,6 +148,11 @@ RUN pip install --no-cache-dir \
       tree-sitter-php==0.24.1 \
       tree-sitter-rust==0.24.0 \
       h2==4.2.0 \
+    && if [ "${TARGETARCH:-amd64}" = "arm64" ]; then \
+         pip install --no-cache-dir --only-binary=:all: z3-solver==4.15.4.0; \
+       else \
+         pip install --no-cache-dir --only-binary=:all: z3-solver==5.4.1.0; \
+       fi \
     && (pip install --no-cache-dir angr==10.0.8 || echo "Note: angr wheels unavailable for ${TARGETARCH}; skipping")
 
 # 2a. Go CLI security scanners (from go-tools-builder) + isolated Python/GitHub/Ruby security tools for HexStrike & HostTools
