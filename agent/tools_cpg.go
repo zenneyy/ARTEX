@@ -721,6 +721,28 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 			routeCands = append(routeCands, hypFuncs...)
 			forwarded := forwardStaticSinksToFuzzers(t, "cpg_hypotheses", hypOps, hypFuncs, collectCPGEndpoints(t, routeCands...))
 
+			recommendedFollowups := make([]map[string]any, 0, minInt(len(rankRes.RankedHypotheses), 8))
+			for _, hyp := range rankRes.RankedHypotheses {
+				if hyp.RiskScore < 60 || len(recommendedFollowups) >= 8 {
+					continue
+				}
+				recTool := "fuzz_generate_harness"
+				lowVC := strings.ToLower(hyp.VulnClass)
+				if strings.Contains(lowVC, "mem") || strings.Contains(lowVC, "overflow") || strings.Contains(lowVC, "uaf") || strings.Contains(lowVC, "auth") {
+					recTool = "forge_concolic_solve_path"
+				} else if strings.Contains(lowVC, "sqli") || strings.Contains(lowVC, "ssrf") || strings.Contains(lowVC, "xss") || strings.Contains(lowVC, "traversal") {
+					recTool = "validate_finding"
+				}
+				recommendedFollowups = append(recommendedFollowups, map[string]any{
+					"hypothesis_id":       hyp.HypothesisID,
+					"target_function":     hyp.TargetFunction,
+					"target_file":         hyp.TargetFile,
+					"suspicious_line":     hyp.SuspiciousLine,
+					"recommended_harness": hyp.RecommendedHarness,
+					"next_tool":           recTool,
+				})
+			}
+
 			return jsonResult(map[string]any{
 				"status":                "success",
 				"project_dir":           rankRes.ProjectDir,
@@ -731,6 +753,7 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 				"ranked_hypotheses":     rankRes.RankedHypotheses,
 				"registered_primitives": registeredPrimitives,
 				"forwarded_to_fuzzers":  forwarded,
+				"recommended_followups": recommendedFollowups,
 			})
 		},
 	)

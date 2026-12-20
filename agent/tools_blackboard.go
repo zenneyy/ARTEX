@@ -518,10 +518,48 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 			tmp.SetAssetStore(as, as.Companies())
 		}
 		tmp.SetNotify(notify)
+		type chainStepSpec struct {
+			Step       int      `json:"step"`
+			ID         string   `json:"primitive_id"`
+			Class      string   `json:"class"`
+			Name       string   `json:"name"`
+			URL        string   `json:"url,omitempty"`
+			Host       string   `json:"host,omitempty"`
+			AssetID    int64    `json:"asset_id,omitempty"`
+			SourceNode int64    `json:"source_node,omitempty"`
+			Yields     []string `json:"yields,omitempty"`
+			Requires   []string `json:"requires,omitempty"`
+		}
+		stepSpecs := make([]chainStepSpec, 0, len(matchedChain.Steps))
+		for idx, st := range matchedChain.Steps {
+			sp := chainStepSpec{
+				Step:       idx + 1,
+				ID:         st.ID,
+				Class:      string(st.Class),
+				Name:       st.Name,
+				AssetID:    st.AssetID,
+				SourceNode: st.SourceNode,
+			}
+			if u, ok := st.Context["url"].(string); ok {
+				sp.URL = u
+			}
+			if h, ok := st.Context["host"].(string); ok {
+				sp.Host = h
+			}
+			for _, y := range st.Yields {
+				sp.Yields = append(sp.Yields, y.Type+":"+y.Key)
+			}
+			for _, r := range st.Requires {
+				sp.Requires = append(sp.Requires, r.Type+":"+r.Key)
+			}
+			stepSpecs = append(stepSpecs, sp)
+		}
+		stepsJSON, _ := json.Marshal(stepSpecs)
 		summary := fmt.Sprintf(
-			"Weaponize satisfied %d-step exploit chain toward [%s] %s (primitive %s) via PoV synthesis and sandbox verification",
-			matchedChain.TotalSteps, matchedChain.GoalPrimitive.Class, matchedChain.GoalPrimitive.Name, matchedChain.GoalPrimitive.ID,
+			"Verify & escalate satisfied %d-step exploit chain toward [%s] %s (primitive %s) using forge_verify_chain_pov (non-destructive causal steps + oracle) before report_finding. chain_steps=%s",
+			matchedChain.TotalSteps, matchedChain.GoalPrimitive.Class, matchedChain.GoalPrimitive.Name, matchedChain.GoalPrimitive.ID, string(stepsJSON),
 		)
+		out["chain_steps"] = stepSpecs
 		if intentID, created, derr := tmp.dispatchBlackboardIntent(summary, RoleExploitArchitect, matchedChain.GoalPrimitive.AssetID, matchedChain.GoalPrimitive.SourceNode, 10); derr == nil && intentID > 0 {
 			tb.MarkChainPromoted(matchedChain.GoalPrimitive.ID, intentID)
 			out["dispatched_intent_id"] = intentID

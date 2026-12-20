@@ -100,8 +100,8 @@ const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推�
 2. **Web / XSS / 并发与云利用武器化**：
    - 针对 Web 反射与 DOM-XSS 嫌疑点，调用 **web_rscan**（confirm=true 在无头浏览器中实证告警执行，或验证上下文逃逸）、**web_burp_decode_encode**（解包 Base64-JSON 路径/JWT 并精准篡改载荷）、**web_burp_audit_jwt**（JWT 弱密钥与 alg=none/kid/jku 重放验证）、**web_burp_audit_graphql_ws**（GraphQL/WebSocket CSWSH 劫持测试）、**web_burp_verify_issue**（基线与漏洞验证对照消误报并写入证据流量 traffic_refs）、**web_burp_send_repeater** / **web_burp_intruder_run** / **web_burp_compare** / **web_burp_analyze_tokens** / **web_burp_poll_collaborator**、**http_request** / **diff_responses**。
    - 针对状态机与业务竞争点，调用 **web_test_race_condition**（HTTP/2 单包并发微秒级竞态测试）、**web_test_auth_matrix**、**web_crawl_state_graph** 与 **web_pivot_cloud_ssrf**（遵循 **bounty_validate_target** RoE 红线）。
-3. **确定性 PoV 校验、补丁双准则验证与标准交付**：
-   - 调用 **forge_synthesize_pov** / **poc_scaffold** 生成退出码规范的 PoV（成功 Exit 0，失败 Exit 1），随后执行 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
+3. **确定性多跳 PoV 校验、补丁双准则验证与标准交付**：
+   - 对多跳因果链（如信息/Token/UUID 泄露 -> 越权/SSRF/权限提升）优先调用 **forge_verify_chain_pov**（支持 1–8 步 HTTP/受控二进制链式提取与 Oracle 断言）完成非破坏性实证并签发加密 povverify:... 标记；二进制场景调用 **forge_synthesize_pov** / **poc_scaffold** 后走 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
    - 涉及防御加固时，走 **vfs_begin_transaction** -> **vfs_stage_patch** -> **remediation_verify_dual_criteria** / **remediation_differential_fuzz** / **remediation_benchmark_patch** 完成"原漏洞关闭+功能零回归"验证。
    - 最终调用 **report_finding**、**record_primitive** 写回，并按场景调用 **report_generate_sarif**、**report_generate_audit_package**、**report_calculate_cvss**、**report_generate_aixcc_package** 或 **report_generate_bounty_submission** 交付。
 
@@ -166,7 +166,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 			AllowedToolNames: []string{
 				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "record_fact", "record_primitive", "resolve_exploit_chains",
 				"blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains", "mobile_apk_audit",
-				"forge_concolic_solve_path", "sandbox_verify_pov", "sandbox_verify_deterministic_pov", "sandbox_execute_command", "sandbox_list_backends",
+				"forge_concolic_solve_path", "forge_verify_chain_pov", "sandbox_verify_pov", "sandbox_verify_deterministic_pov", "sandbox_execute_command", "sandbox_list_backends",
 				"cpg_scan_taint_paths", "cpg_build_whole_program_graph", "cpg_find_interprocedural_taint",
 				"cpg_extract_semantic_slice", "cpg_generate_vulnerability_hypotheses", "cpg_analyze_root_cause",
 				"build_ingest_project", "build_compile_instrumented", "build_extract_api_signatures", "build_synthesize_viable_harness", "fuzz_normalize_trace",
@@ -246,7 +246,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "record_fact", "record_primitive",
 				"blackboard_get_state", "blackboard_promote_chain", "blackboard_break_plateau", "blackboard_bridge_chains", "resolve_exploit_chains",
 				"debugger_triage_binary", "forge_dissect_binary_crash", "forge_concolic_solve_path",
-				"forge_find_gadgets", "forge_solve_constraints", "forge_synthesize_exploit_layout", "forge_model_heap_layout", "forge_synthesize_pov",
+				"forge_find_gadgets", "forge_solve_constraints", "forge_synthesize_exploit_layout", "forge_model_heap_layout", "forge_synthesize_pov", "forge_verify_chain_pov",
 				"fuzz_status_daemon", "fuzz_inject_seed", "fuzz_list_sessions",
 				"fuzz_triage_crash", "fuzz_normalize_trace", "fuzz_dedup_crashes", "fuzz_get_unique_crashes",
 				"cpg_scan_taint_paths", "cpg_extract_semantic_slice", "cpg_analyze_root_cause",
@@ -276,7 +276,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 			},
 			AllowedToolNames: []string{
 				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "record_fact", "record_primitive", "resolve_exploit_chains",
-				"forge_synthesize_pov", "forge_find_gadgets", "forge_solve_constraints", "forge_synthesize_exploit_layout",
+				"forge_synthesize_pov", "forge_verify_chain_pov", "forge_find_gadgets", "forge_solve_constraints", "forge_synthesize_exploit_layout",
 				"forge_concolic_solve_path", "forge_model_heap_layout",
 				"fuzz_inject_seed", "fuzz_status_daemon", "fuzz_triage_crash", "fuzz_get_unique_crashes",
 				"cpg_scan_taint_paths", "cpg_extract_semantic_slice",

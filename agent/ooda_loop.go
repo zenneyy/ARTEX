@@ -42,6 +42,16 @@ func NewOODALoopEngine() *OODALoopEngine {
 // steering Web/API plateaus away from binary-only strategies when API FuzzBrain is active.
 func (e *OODALoopEngine) EvaluateForTask(taskID int64, snap BlackboardSnapshot, frontierOpen int, runningCount int) OODADecision {
 	dec := e.Evaluate(snap, frontierOpen, runningCount)
+	if taskID > 0 && dec.CurrentState == StateExploitVerified {
+		if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+			if n := rt.ReconQueuesSummary()["pending_binary_targets"]; n > 0 {
+				dec.CurrentState = StateAttackSurfaceDiscovery
+				dec.TargetSpecialist = RoleDebuggerTriage
+				dec.SuggestedGoal = fmt.Sprintf("Consume %d queued native binary targets via build_compile_instrumented, fuzz_start_daemon, and debugger_triage_binary.", n)
+				dec.Reasoning = fmt.Sprintf("%d queued CRSBinaryTarget artifacts remain untested despite empty frontier.", n)
+			}
+		}
+	}
 	if dec.CurrentState != StatePlateauBreaking || taskID <= 0 {
 		// Propagate recent failure directives even on Discovery / RequirementHunting / ExploitVerified states.
 		if len(snap.RecentFailures) > 0 {

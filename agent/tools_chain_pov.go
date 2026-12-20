@@ -1,0 +1,484 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cookiejar"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Autumn-27/artex/sandbox"
+	actool "github.com/Autumn-27/norma/tool"
+)
+
+type chainPoVStep struct {
+	Name         string            `json:"name"`
+	Kind         string            `json:"kind,omitempty"` // "http" (default) | "local_binary"
+	Method       string            `json:"method,omitempty"`
+	URL          string            `json:"url,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	Body         string            `json:"body,omitempty"`
+	BinaryPath   string            `json:"binary_path,omitempty"`
+	Args         []string          `json:"args,omitempty"`
+	Extract      map[string]string `json:"extract,omitempty"` // var -> "json:a.b" | "regex:pat" | "header:X-Foo"
+	ExpectStatus []int             `json:"expect_status,omitempty"`
+	PrimitiveID  string            `json:"primitive_id,omitempty"`
+}
+
+type chainPoVOracle struct {
+	ExpectStatus    []int  `json:"expect_status,omitempty"`
+	BodyContains    string `json:"body_contains,omitempty"`
+	BodyNotContains string `json:"body_not_contains,omitempty"`
+	HeaderContains  string `json:"header_contains,omitempty"`
+	MinBodyBytes    int    `json:"min_body_bytes,omitempty"`
+	ExitCode        *int   `json:"exit_code,omitempty"`
+}
+
+// forgeVerifyChainPoV executes an ordered, non-destructive multi-step causal chain
+// (extracting state/tokens from step k into step k+1 and checking the final step
+// against an assertion oracle) and mints a task-bound cryptographic povverify marker.
+func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
+	return writeTool(
+		"forge_verify_chain_pov",
+		"【多跳利用链非破坏性验证器】按因果顺序执行 1–8 步利用链验证（支持 HTTP 链与受控本地二进制验证），将第 k 步提取的变量/Token（json:/regex:/header:）安全注入第 k+1 步（{{step1.var}}），并对最终步运行确定性断言 Oracle。\n"+
+			"严格遵循 task_scope / ProgramProfile / DryRun / SSRF 与沙箱路径边界；全部步骤与断言通过后自动签发加密验证标记（povverify:<nonce>:<hmac12>:pass）并把相关原语状态升级为 verified。",
+		map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"title": map[string]any{
+					"type":        "string",
+					"description": "Chain title describing the causal escalation path",
+				},
+				"chain_goal_primitive_id": map[string]any{
+					"type":        "string",
+					"description": "Optional goal Primitive ID in PrimitiveGraph to promote to verified upon pass",
+				},
+				"follow_redirects": map[string]any{
+					"type":        "boolean",
+					"description": "Follow HTTP redirects within scope (default true)",
+				},
+				"insecure_tls": map[string]any{
+					"type":        "boolean",
+					"description": "Skip TLS certificate chain verification for lab targets (default false)",
+				},
+				"steps": map[string]any{
+					"type":        "array",
+					"description": "Ordered chain verification steps (max 8)",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"name":         map[string]any{"type": "string"},
+							"kind":         map[string]any{"type": "string", "description": "http (default) or local_binary"},
+							"method":       map[string]any{"type": "string"},
+							"url":          map[string]any{"type": "string"},
+							"headers":      map[string]any{"type": "object"},
+							"body":         map[string]any{"type": "string"},
+							"binary_path":  map[string]any{"type": "string"},
+							"args":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"extract":      map[string]any{"type": "object", "description": "Map variable name -> json:<dot.path> | regex:<re> | header:<Name>"},
+							"expect_status": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+							"primitive_id": map[string]any{"type": "string"},
+						},
+					},
+				},
+				"oracle": map[string]any{
+					"type":        "object",
+					"description": "Final step verification oracle",
+					"properties": map[string]any{
+						"expect_status":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+						"body_contains":     map[string]any{"type": "string"},
+						"body_not_contains": map[string]any{"type": "string"},
+						"header_contains":   map[string]any{"type": "string"},
+						"min_body_bytes":    map[string]any{"type": "integer"},
+						"exit_code":         map[string]any{"type": "integer"},
+					},
+				},
+			},
+			"required": []any{"steps"},
+		},
+		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
+			var in struct {
+				Title                string         `json:"title"`
+				ChainGoalPrimitiveID string         `json:"chain_goal_primitive_id"`
+				FollowRedirects      *bool          `json:"follow_redirects"`
+				InsecureTLS          bool           `json:"insecure_tls"`
+				Steps                []chainPoVStep `json:"steps"`
+				Oracle               chainPoVOracle `json:"oracle"`
+			}
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			if len(in.Steps) == 0 {
+				return toolError("steps 不能为空，至少需要 1 个验证步骤"), nil
+			}
+			if len(in.Steps) > 8 {
+				return toolError("steps 最多支持 8 步，请拆分为聚焦验证链"), nil
+			}
+
+			follow := true
+			if in.FollowRedirects != nil {
+				follow = *in.FollowRedirects
+			}
+			jar, _ := cookiejar.New(nil)
+			client, err := t.buildValidatorHTTPClient(jar, follow, in.InsecureTLS, 15*time.Second)
+			if err != nil {
+				return toolErrorf("初始化受控 HTTP 客户端失败: %v", err), nil
+			}
+
+			vars := map[string]string{}
+			stepResults := make([]map[string]any, 0, len(in.Steps))
+			var transcript strings.Builder
+			var lastStatus int
+			var lastBody string
+			var lastHeaders http.Header
+			var lastExitCode int
+
+			for idx, st := range in.Steps {
+				stepLabel := fmt.Sprintf("step%d", idx+1)
+				kind := strings.ToLower(strings.TrimSpace(st.Kind))
+				if kind == "" {
+					kind = "http"
+				}
+
+				switch kind {
+				case "http":
+					method := strings.ToUpper(strings.TrimSpace(st.Method))
+					if method == "" {
+						method = http.MethodGet
+					}
+					resolvedURL := substituteChainVars(strings.TrimSpace(st.URL), vars)
+					if resolvedURL == "" {
+						return jsonResult(map[string]any{
+							"verified": false,
+							"reason":   fmt.Sprintf("%s url 不能为空", stepLabel),
+							"steps":    stepResults,
+						})
+					}
+					rel, pErr := t.preflightProgramHTTP(ctx, method, resolvedURL)
+					if pErr != nil {
+						return toolErrorf("【范围/策略拦截】%s: %v", stepLabel, pErr), nil
+					}
+					if sErr := verifyProxiedTargetIPs(ctx, t.taskID, resolvedURL); sErr != nil {
+						rel()
+						return toolErrorf("【SSRF/范围安全拦截】%s: %v", stepLabel, sErr), nil
+					}
+					resolvedBody := substituteChainVars(st.Body, vars)
+					var bodyReader io.Reader
+					if resolvedBody != "" {
+						bodyReader = strings.NewReader(resolvedBody)
+					}
+					stepCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+					req, rErr := http.NewRequestWithContext(stepCtx, method, resolvedURL, bodyReader)
+					if rErr != nil {
+						cancel()
+						rel()
+						return jsonResult(map[string]any{
+							"verified": false,
+							"reason":   fmt.Sprintf("%s 构造请求失败: %v", stepLabel, rErr),
+							"steps":    stepResults,
+						})
+					}
+					for hk, hv := range st.Headers {
+						req.Header.Set(hk, substituteChainVars(hv, vars))
+					}
+					resp, doErr := client.Do(req)
+					cancel()
+					rel()
+					if doErr != nil {
+						return jsonResult(map[string]any{
+							"verified": false,
+							"reason":   fmt.Sprintf("%s 请求失败: %v", stepLabel, doErr),
+							"steps":    stepResults,
+						})
+					}
+					rawBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+					_ = resp.Body.Close()
+					bodyStr := string(rawBytes)
+					lastStatus = resp.StatusCode
+					lastBody = bodyStr
+					lastHeaders = resp.Header.Clone()
+
+					if len(st.ExpectStatus) > 0 && !intInSlice(resp.StatusCode, st.ExpectStatus) {
+						return jsonResult(map[string]any{
+							"verified": false,
+							"reason":   fmt.Sprintf("%s 状态码 %d 不在预期 %v 中", stepLabel, resp.StatusCode, st.ExpectStatus),
+							"steps":    stepResults,
+						})
+					}
+					extractedKeys := extractChainVars(stepLabel, bodyStr, resp.Header, st.Extract, vars)
+					snippet := bodyStr
+					if len(snippet) > 320 {
+						snippet = snippet[:320]
+					}
+					fmt.Fprintf(&transcript, "[%s] %s %s -> %d (%d bytes)\n", stepLabel, method, resolvedURL, resp.StatusCode, len(rawBytes))
+					stepResults = append(stepResults, map[string]any{
+						"step":           idx + 1,
+						"name":           st.Name,
+						"kind":           kind,
+						"method":         method,
+						"url":            resolvedURL,
+						"status":         resp.StatusCode,
+						"body_bytes":     len(rawBytes),
+						"extracted_vars": extractedKeys,
+						"body_snippet":   snippet,
+					})
+
+				case "local_binary":
+					base := t.defaultWorkPath("fuzz_workspace")
+					relBin := strings.TrimSpace(st.BinaryPath)
+					if relBin == "" {
+						return jsonResult(map[string]any{
+							"verified": false,
+							"reason":   fmt.Sprintf("%s local_binary 需要 binary_path", stepLabel),
+							"steps":    stepResults,
+						})
+					}
+					cleanBin, pathErr := cleanChainBinaryPath(base, relBin)
+					if pathErr != nil {
+						return toolErrorf("【路径安全拦截】%s: %v", stepLabel, pathErr), nil
+					}
+					resolvedArgs := make([]string, len(st.Args))
+					for i, a := range st.Args {
+						resolvedArgs[i] = substituteChainVars(a, vars)
+					}
+					stepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					out, execErr := sandbox.RunToolExec(stepCtx, sandbox.ExecRequest{
+						Program:    cleanBin,
+						Args:       resolvedArgs,
+						WorkingDir: filepath.Dir(cleanBin),
+					})
+					cancel()
+					lastBody = string(out)
+					lastExitCode = 0
+					if execErr != nil {
+						lastExitCode = 1
+					}
+					extractedKeys := extractChainVars(stepLabel, lastBody, nil, st.Extract, vars)
+					fmt.Fprintf(&transcript, "[%s] BIN %s -> exit=%d (%d bytes)\n", stepLabel, filepath.Base(cleanBin), lastExitCode, len(out))
+					stepResults = append(stepResults, map[string]any{
+						"step":           idx + 1,
+						"name":           st.Name,
+						"kind":           kind,
+						"binary":         filepath.Base(cleanBin),
+						"exit_code":      lastExitCode,
+						"extracted_vars": extractedKeys,
+						"output_len":     len(out),
+					})
+
+				default:
+					return toolErrorf("不支持的 step kind: %s", kind), nil
+				}
+			}
+
+			// Evaluate final-step deterministic oracle.
+			if len(in.Oracle.ExpectStatus) > 0 && !intInSlice(lastStatus, in.Oracle.ExpectStatus) {
+				return jsonResult(map[string]any{
+					"verified": false,
+					"reason":   fmt.Sprintf("最终步状态码 %d 不满足 oracle.expect_status %v", lastStatus, in.Oracle.ExpectStatus),
+					"steps":    stepResults,
+				})
+			}
+			if in.Oracle.ExitCode != nil && lastExitCode != *in.Oracle.ExitCode {
+				return jsonResult(map[string]any{
+					"verified": false,
+					"reason":   fmt.Sprintf("最终步退出码 %d != 预期 %d", lastExitCode, *in.Oracle.ExitCode),
+					"steps":    stepResults,
+				})
+			}
+			if in.Oracle.MinBodyBytes > 0 && len(lastBody) < in.Oracle.MinBodyBytes {
+				return jsonResult(map[string]any{
+					"verified": false,
+					"reason":   fmt.Sprintf("最终步响应字节数 %d < min_body_bytes %d", len(lastBody), in.Oracle.MinBodyBytes),
+					"steps":    stepResults,
+				})
+			}
+			if sub := substituteChainVars(in.Oracle.BodyContains, vars); sub != "" && !strings.Contains(lastBody, sub) {
+				return jsonResult(map[string]any{
+					"verified": false,
+					"reason":   fmt.Sprintf("最终步响应未命中 oracle.body_contains=%q", sub),
+					"steps":    stepResults,
+				})
+			}
+			if neg := substituteChainVars(in.Oracle.BodyNotContains, vars); neg != "" && strings.Contains(lastBody, neg) {
+				return jsonResult(map[string]any{
+					"verified": false,
+					"reason":   fmt.Sprintf("最终步响应包含禁止特征 oracle.body_not_contains=%q", neg),
+					"steps":    stepResults,
+				})
+			}
+			if hdrSub := strings.TrimSpace(in.Oracle.HeaderContains); hdrSub != "" {
+				foundHdr := false
+				for k, vs := range lastHeaders {
+					joined := k + ": " + strings.Join(vs, ", ")
+					if strings.Contains(strings.ToLower(joined), strings.ToLower(hdrSub)) {
+						foundHdr = true
+						break
+					}
+				}
+				if !foundHdr {
+					return jsonResult(map[string]any{
+						"verified": false,
+						"reason":   fmt.Sprintf("最终步响应头未命中 oracle.header_contains=%q", hdrSub),
+						"steps":    stepResults,
+					})
+				}
+			}
+
+			marker := MintValidationMarker(t.taskID, "povverify")
+			if ledger, _ := ToolOutputsFromContext(ctx); ledger != nil {
+				ledger.Add(transcript.String() + marker)
+			}
+			if pg := t.PrimitiveGraph(); pg != nil {
+				if !pg.HasStore() && t.ps != nil && t.taskID > 0 {
+					pg.AttachStore(t.taskID, t.ps)
+				}
+				for _, st := range in.Steps {
+					if pid := strings.TrimSpace(st.PrimitiveID); pid != "" {
+						pg.UpdateState(pid, "verified")
+					}
+				}
+				if gid := strings.TrimSpace(in.ChainGoalPrimitiveID); gid != "" {
+					pg.UpdateState(gid, "verified")
+				}
+			}
+			if rt := t.CRSRuntime(); rt != nil {
+				rt.EmitEvent("crs_chain_pov_verified", in.Title, marker)
+			}
+
+			return jsonResult(map[string]any{
+				"verified":     true,
+				"title":        in.Title,
+				"proof_marker": marker,
+				"steps_count":  len(stepResults),
+				"step_results": stepResults,
+				"transcript":   transcript.String(),
+				"guidance":     "多跳利用链非破坏性验证通过！请将 proof_marker 与关键实测输出附入 report_finding.evidence 以完成可核验上报与 playbook 沉淀。",
+			})
+		},
+	)
+}
+
+func substituteChainVars(tmpl string, vars map[string]string) string {
+	out := tmpl
+	for k, v := range vars {
+		out = strings.ReplaceAll(out, "{{"+k+"}}", v)
+	}
+	return out
+}
+
+func extractChainVars(stepLabel, body string, hdrs http.Header, spec map[string]string, dst map[string]string) []string {
+	var extracted []string
+	var parsedJSON any
+	jsonLoaded := false
+	for varName, rule := range spec {
+		vName := strings.TrimSpace(varName)
+		if vName == "" {
+			continue
+		}
+		var val string
+		switch {
+		case strings.HasPrefix(rule, "json:"):
+			if !jsonLoaded {
+				_ = json.Unmarshal([]byte(body), &parsedJSON)
+				jsonLoaded = true
+			}
+			val = lookupJSONDotPath(parsedJSON, strings.TrimSpace(strings.TrimPrefix(rule, "json:")))
+		case strings.HasPrefix(rule, "regex:"):
+			pat := strings.TrimPrefix(rule, "regex:")
+			if re, err := regexp.Compile(pat); err == nil {
+				if m := re.FindStringSubmatch(body); len(m) > 1 {
+					val = m[1]
+				} else if len(m) == 1 {
+					val = m[0]
+				}
+			}
+		case strings.HasPrefix(rule, "header:") && hdrs != nil:
+			hKey := strings.TrimSpace(strings.TrimPrefix(rule, "header:"))
+			val = strings.TrimSpace(hdrs.Get(hKey))
+		}
+		if val != "" {
+			dst[stepLabel+"."+vName] = val
+			dst[vName] = val
+			extracted = append(extracted, stepLabel+"."+vName)
+		}
+	}
+	return extracted
+}
+
+func lookupJSONDotPath(root any, path string) string {
+	cur := root
+	for _, part := range strings.Split(path, ".") {
+		part = strings.TrimSpace(part)
+		if part == "" || cur == nil {
+			return ""
+		}
+		switch typed := cur.(type) {
+		case map[string]any:
+			cur = typed[part]
+		case []any:
+			idx, err := strconv.Atoi(part)
+			if err != nil || idx < 0 || idx >= len(typed) {
+				return ""
+			}
+			cur = typed[idx]
+		default:
+			return ""
+		}
+	}
+	switch v := cur.(type) {
+	case nil:
+		return ""
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case bool:
+		return strconv.FormatBool(v)
+	default:
+		b, _ := json.Marshal(v)
+		return string(b)
+	}
+}
+
+func intInSlice(v int, list []int) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanChainBinaryPath(baseDir, relPath string) (string, error) {
+	baseAbs, err := filepath.Abs(strings.TrimSpace(baseDir))
+	if err != nil {
+		return "", err
+	}
+	cand := relPath
+	if !filepath.IsAbs(cand) {
+		cand = filepath.Join(baseAbs, cand)
+	}
+	candAbs, err := filepath.Abs(cand)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(baseAbs, candAbs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("binary path %q escapes sandbox workspace %q", relPath, baseAbs)
+	}
+	if realBase, bErr := filepath.EvalSymlinks(baseAbs); bErr == nil {
+		if realCand, cErr := filepath.EvalSymlinks(candAbs); cErr == nil {
+			rRel, rErr := filepath.Rel(realBase, realCand)
+			if rErr != nil || rRel == ".." || strings.HasPrefix(rRel, ".."+string(filepath.Separator)) {
+				return "", fmt.Errorf("symlink %q escapes sandbox workspace", relPath)
+			}
+		}
+	}
+	return candAbs, nil
+}

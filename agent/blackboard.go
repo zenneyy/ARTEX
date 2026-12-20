@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"golang.org/x/net/publicsuffix"
 )
 
 // IncompleteExploitChain represents a partial chain that is blocked waiting for prerequisites.
@@ -699,32 +701,73 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 
 	// Host/AssetID isolation + explicit cross-host pivot allowance for Pass-2 compositional chaining.
 	primitiveHostScope := func(p Primitive) string {
-		if p.AssetID > 0 {
-			return fmt.Sprintf("asset:%d", p.AssetID)
-		}
-		for _, k := range []string{"url", "target", "host", "origin_url"} {
+		for _, k := range []string{"url", "target", "host", "origin_url", "endpoint"} {
 			if raw, ok := p.Context[k].(string); ok && strings.TrimSpace(raw) != "" {
-				if h := extractHostFromRawURL(raw); h != "" {
-					return strings.ToLower(h)
+				cand := strings.TrimSpace(raw)
+				if !strings.Contains(cand, "://") {
+					cand = "https://" + cand
+				}
+				if h := extractHostFromRawURL(cand); h != "" {
+					return strings.ToLower(strings.TrimSuffix(h, "."))
 				}
 			}
 		}
 		for _, y := range p.Yields {
 			if strings.Contains(y.Value, "://") {
 				if h := extractHostFromRawURL(y.Value); h != "" {
-					return strings.ToLower(h)
+					return strings.ToLower(strings.TrimSuffix(h, "."))
 				}
 			}
 		}
+		if p.AssetID > 0 {
+			return fmt.Sprintf("asset:%d", p.AssetID)
+		}
 		return ""
 	}
+	sameRootDomain := func(a, b string) bool {
+		if a == "" || b == "" || strings.HasPrefix(a, "asset:") || strings.HasPrefix(b, "asset:") {
+			return false
+		}
+		if net.ParseIP(a) != nil || net.ParseIP(b) != nil {
+			return a == b
+		}
+		ea, errA := publicsuffix.EffectiveTLDPlusOne(a)
+		eb, errB := publicsuffix.EffectiveTLDPlusOne(b)
+		if errA != nil || errB != nil || ea == "" || eb == "" {
+			return a == b
+		}
+		return strings.EqualFold(ea, eb)
+	}
+	hasTransferableYield := func(p Primitive) bool {
+		switch p.Class {
+		case ClassSSRFPivot, ClassCredentialReuse, ClassLateralMovement, ClassCodeExecution,
+			ClassInfoLeak, ClassArbitraryRead, ClassXSS, ClassSmugglingDesync, ClassCachePoisoning, ClassCryptoWeakness:
+			return true
+		}
+		for _, y := range p.Yields {
+			switch strings.ToUpper(y.Type) {
+			case "TOKEN", "SECRET", "AUTH_ACCESS", "INTERNAL_ACCESS", "CLIENT_EXECUTION", "HTTP_DESYNC", "CACHE_POISON", "SERVICE_ACCESS":
+				return true
+			}
+		}
+		return false
+	}
 	sameHostOrCrossBridge := func(from, to Primitive) bool {
+		if from.AssetID > 0 && to.AssetID > 0 && from.AssetID == to.AssetID {
+			return true
+		}
 		hf := primitiveHostScope(from)
 		ht := primitiveHostScope(to)
 		if hf == "" || ht == "" || hf == ht {
 			return true
 		}
-		return from.Class == ClassSSRFPivot || from.Class == ClassCredentialReuse || from.Class == ClassLateralMovement || from.Class == ClassCodeExecution
+		if from.Class == ClassSSRFPivot || from.Class == ClassCredentialReuse || from.Class == ClassLateralMovement || from.Class == ClassCodeExecution {
+			return true
+		}
+		if sameRootDomain(hf, ht) && hasTransferableYield(from) {
+			return true
+		}
+		return false
 	}
 	requiresSatisfiedBy := func(target Primitive, prefix []Primitive) (bool, []Requirement) {
 		if len(target.Requires) == 0 {

@@ -375,6 +375,17 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 							PatchStatus: string(v.PatchStatus),
 							Evidence:    map[string]any{"matched_cves": v.MatchedCVEs, "backport_caution": v.BackportCaution},
 						})
+						if rt := t.CRSRuntime(); rt != nil {
+							targetLabel := rawURL
+							if targetLabel == "" {
+								targetLabel = dom
+							}
+							rt.RecordTechFingerprint(CRSTechFingerprint{
+								Target:  targetLabel,
+								Tech:    v.Product,
+								Version: v.ObservedVersion,
+							})
+						}
 					}
 				}
 			}

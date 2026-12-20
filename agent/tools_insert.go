@@ -745,6 +745,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.debuggerTriageBinary(),
 		// Exploit Forge & PoV Synthesis Tools
 		t.forgeSynthesizePoV(),
+		t.forgeVerifyChainPoV(),
 		t.forgeFindGadgets(),
 		t.forgeSolveConstraints(),
 		t.forgeSynthesizeExploitLayout(),

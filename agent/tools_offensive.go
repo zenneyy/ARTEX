@@ -2444,6 +2444,20 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 				semRes = sem
 			}
 
+			// Structured downstream action bindings for constraint solving, harness synthesis, and non-destructive validation.
+			var patchNextActions []map[string]any
+			for idx, cg := range callGraph {
+				if idx >= 8 {
+					break
+				}
+				patchNextActions = append(patchNextActions, map[string]any{
+					"route":              cg.Route,
+					"handler":            cg.Handler,
+					"inverted_condition": cg.InvertedCondition,
+					"sink":               cg.Sink,
+					"recommended_tools":  []string{"forge_concolic_solve_path", "validate_finding", "poc_scaffold"},
+				})
+			}
 			resPayload := map[string]any{
 				"added_guards":                 allGuards,
 				"ast_guards":                   allASTGuards,
@@ -2458,7 +2472,8 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 				"reachable_api_routes":         reachableRoutes,
 				"call_graph":                   callGraph,
 				"exploit_hypothesis":           hypothesis,
-				"weaponization_blueprint":      "根据上述 AST 逆向反转前置条件，构造故意打破该补丁约束的 Payload，通过 http_request 投递未打补丁的目标端点",
+				"next_actions":                 patchNextActions,
+				"weaponization_blueprint":      "根据上述 AST 逆向反转前置条件，优先用 validate_finding / forge_concolic_solve_path / http_request 做非破坏性可复现验证并获取加密校验标记",
 				"forwarded_to_fuzzers":         forwardStaticSinksToFuzzers(t, "patch_diff", allInversions, affectedSinks, allCandidateRoutes),
 			}
 			if semRes != nil {
@@ -3590,17 +3605,59 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				}
 			}
 
+			suggestedValidators := make([]map[string]any, 0, 6)
+			valSeen := map[string]bool{}
+			for _, an := range anomalies {
+				if an.Severity != "CRITICAL" && an.Severity != "HIGH" {
+					continue
+				}
+				vc := "info_leak"
+				clLow := strings.ToLower(an.Clue)
+				switch {
+				case strings.Contains(clLow, "sql"):
+					vc = "sqli"
+				case strings.Contains(clLow, "ssti"):
+					vc = "ssti"
+				case strings.Contains(clLow, "xss"):
+					vc = "xss"
+				case strings.Contains(clLow, "ssrf"):
+					vc = "ssrf"
+				case strings.Contains(clLow, "rce") || strings.Contains(clLow, "command"):
+					vc = "rce"
+				case strings.Contains(clLow, "鉴权") || strings.Contains(clLow, "auth") || strings.Contains(clLow, "idor"):
+					vc = "auth"
+				case strings.Contains(clLow, "敏感文件") || strings.Contains(clLow, "traversal") || strings.Contains(clLow, "lfi"):
+					vc = "traversal"
+				case strings.Contains(clLow, "xxe"):
+					vc = "xxe"
+				}
+				if valSeen[vc] || len(suggestedValidators) >= 6 {
+					continue
+				}
+				valSeen[vc] = true
+				suggestedValidators = append(suggestedValidators, map[string]any{
+					"tool":       "validate_finding",
+					"vulnclass":  vc,
+					"url":        targetURL,
+					"param":      args.ParamName,
+					"param_in":   paramIn,
+					"method":     method,
+					"anomaly":    an.Clue,
+				})
+			}
+
 			return jsonResult(map[string]any{
-				"target_url":       targetURL,
-				"parameter":        args.ParamName,
-				"param_location":   paramIn,
-				"base_status":      baseStatus,
-				"stack_hint":       stackHint,
-				"waf_adapted":      wafWavesUsed > 0,
-				"tested_mutations": len(mutations),
-				"anomalies_count":  len(anomalies),
-				"anomalies":        anomalies,
-				"guidance":         "已将检测到的高危异变按严重度排序。针对 CRITICAL/HIGH 异变，使用 poc_scaffold 执行自动验证闭环",
+				"target_url":           targetURL,
+				"parameter":            args.ParamName,
+				"param_location":       paramIn,
+				"base_status":          baseStatus,
+				"stack_hint":           stackHint,
+				"waf_adapted":          wafWavesUsed > 0,
+				"tested_mutations":     len(mutations),
+				"anomalies_count":      len(anomalies),
+				"anomalies":            anomalies,
+				"suggested_validators": suggestedValidators,
+				"guidance":             "已将检测到的高危异变按严重度排序。优先按 suggested_validators 调用 validate_finding 获取加密验证标记（validate:...:pass），必要时辅以 poc_scaffold 执行自动闭环验证。",
 			})
 		},
 	)

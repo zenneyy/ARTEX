@@ -632,7 +632,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingAuditTools()         // 补齐 audit_finding / triage_finding 及 reporter 技能可见性(一次性)
 	s.seedTaxonomyLookupTool()        // 补齐 lookup_platform_taxonomy 工具与绑定(一次性)
 	s.seedSpecialistMaxDepthBindings() // 补齐专家跨领域工具集与最大深度能力绑定(一次性)
-	s.seedUpgradedAgentToolBindings() // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
+	s.seedSpecialistChainUpgradeV3() // 补齐多跳链式非破坏验证器 forge_verify_chain_pov 绑定(一次性)
+	s.seedUpgradedAgentToolBindings()  // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 }
 
 // refreshBuiltinToolSchemas propagates code schema/description changes on the
@@ -641,7 +642,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v10_taxonomy_gate"
+	const flag = "tool_schema_refresh_v11_chain_upgrade"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -656,6 +657,9 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		"goal_met": true, "insert_assets": true, "list_facts": true,
 		"validate_finding": true, "record_primitive": true,
 		"resolve_exploit_chains": true, "forge_synthesize_pov": true,
+		"forge_verify_chain_pov": true, "fuzz_param": true,
+		"patch_diff": true, "cpg_generate_vulnerability_hypotheses": true,
+		"blackboard_promote_chain": true, "blackboard_bridge_chains": true,
 		"report_finding": true, "audit_finding": true,
 		"lookup_platform_taxonomy": true, "js_audit": true,
 	}
@@ -791,7 +795,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_crs_rscan_v3"
+	const flag = "planner_prompt_chain_v4"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -821,7 +825,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v4"
+	const flag = "worker_prompt_chain_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -885,7 +889,7 @@ func (s *Server) seedSpecialistToolBindings() {
 // reseedSpecialistPrompts syncs the 5 CRS specialist prompt bodies to the latest code
 // defaults once, preserving version history in agent_prompts.
 func (s *Server) reseedSpecialistPrompts() {
-	const flag = "crs_specialist_prompts_v1"
+	const flag = "crs_specialist_prompts_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -1138,6 +1142,30 @@ func (s *Server) seedSpecialistMaxDepthBindings() {
 	for ak, keys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[tools] 补绑专家 %s 扩展工具失败: %v", ak, err)
+		}
+	}
+}
+
+// seedSpecialistChainUpgradeV3 idempotently seeds and binds forge_verify_chain_pov onto
+// existing worker, pentest, retester, debugger_triage, and exploit_architect rows.
+func (s *Server) seedSpecialistChainUpgradeV3() {
+	const flag = "specialist_tools_chain_upgrade_v3"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if sd.Key != "forge_verify_chain_pov" {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+	for _, ak := range []string{"worker", "pentest", "retester", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"} {
+		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"forge_verify_chain_pov"}); err != nil {
+			log.Printf("[tools] 补绑 %s forge_verify_chain_pov 失败: %v", ak, err)
 		}
 	}
 }

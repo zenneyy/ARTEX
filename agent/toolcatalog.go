@@ -36,7 +36,7 @@ type ToolSeed struct {
 func (t *ToolSet) PentestTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.listAssets(), t.insertAssets(), t.addFinding(), t.auditFinding(), t.triageFinding(), t.lookupPlatformTaxonomy(), t.listFindings(), t.listCompanies(),
-		t.httpRequest(), t.sessionLogin(), t.httpProbe(), t.validateFinding(), t.oastToken(), t.oastPoll(),
+		t.httpRequest(), t.sessionLogin(), t.httpProbe(), t.validateFinding(), t.forgeVerifyChainPoV(), t.oastToken(), t.oastPoll(),
 		t.webBurpStatus(), t.webBurpSendRepeater(), t.webBurpSendWebSocket(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpGetSitemap(),
 		t.targetVersionRecon(), t.patchExecuteLoop(), t.webCrawlSPA(), t.webRscan(),
 		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeSubdomainOSINT(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
@@ -49,7 +49,7 @@ func (t *ToolSet) PentestTools() []actool.CoreTool {
 // RetesterTools returns the verification tool suite mounted by ChatAgent when running as "retester".
 func (t *ToolSet) RetesterTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.httpRequest(), t.sessionLogin(), t.validateFinding(), t.patchExecuteLoop(),
+		t.httpRequest(), t.sessionLogin(), t.validateFinding(), t.forgeVerifyChainPoV(), t.patchExecuteLoop(),
 		t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.oastToken(), t.oastPoll(),
 	}
 }

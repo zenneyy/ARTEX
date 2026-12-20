@@ -878,6 +878,28 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		openCount = fo
 	}
 	out["running_count"] = len(running)
+	if t.taskID > 0 && t.ts != nil {
+		if cm := CoverageMatrixForTask(t.as, t.ts, t.taskID); cm != nil {
+			topGaps := cm.TopGaps
+			if len(topGaps) > 5 {
+				topGaps = topGaps[:5]
+			}
+			var zeroDims []string
+			for _, ds := range cm.ByDimension {
+				if ds.Done == 0 && ds.Finding == 0 && ds.Running == 0 && ds.Open == 0 && dimensionWeight[ds.Dimension] >= 2 {
+					zeroDims = append(zeroDims, ds.Dimension)
+				}
+			}
+			out["coverage_matrix_gaps"] = map[string]any{
+				"assets":                    cm.Assets,
+				"tested":                    cm.Tested,
+				"untested_assets":           cm.UntestedAssets,
+				"findings":                  cm.Findings,
+				"top_gaps":                  topGaps,
+				"zero_coverage_dimensions":  zeroDims,
+			}
+		}
+	}
 	out["ooda"] = NewOODALoopEngine().EvaluateForTask(t.taskID, snap, openCount, len(running))
 	if rt := t.CRSRuntime(); rt != nil {
 		rs := map[string]any{}
@@ -2911,6 +2933,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			*db.RecordedFinding
 			EvidenceStatus   string                 `json:"evidence_status"`
 			EvidenceNote     string                 `json:"evidence_note,omitempty"`
+			PrimitiveID      string                 `json:"primitive_id,omitempty"`
 			ChainIntentID    int64                  `json:"chain_intent_id,omitempty"`
 			ChainNote        string                 `json:"chain_note,omitempty"`
 			SRCReview        *EvidenceReview        `json:"src_review,omitempty"`
@@ -2935,6 +2958,21 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				result.EvidenceNote += "\n"
 			}
 			result.EvidenceNote += verifyNote
+		}
+		// Unify every proven finding (including genuine P4/low enablers) into PrimitiveGraph so
+		// Blackboard/ReadyChains/OODALoopEngine see Bash/manual/diff_responses discoveries alongside validate_finding.
+		if !recorded.Duplicate && (!quarantined || storedSeverity == db.SeverityLow) {
+			aIDs := pidList(a.AssetIDs)
+			var primaryAssetID int64
+			for _, id := range aIDs {
+				if id > 0 {
+					primaryAssetID = id
+					break
+				}
+			}
+			prim := t.buildPrimitiveFromFinding(a.VulnClass, a.Name, a.Summary, a.Evidence, storedSeverity, primaryAssetID, recorded.FindingID, recorded.NodeID, ledger)
+			registeredPrim := t.persistPrimitive(primaryAssetID, prim, !quarantined && review.SRCReady)
+			result.PrimitiveID = registeredPrim.ID
 		}
 		// Allow genuine P4/low enablers (e.g. non-iterable UUIDv4 IDOR) to dispatch an escalation chain intent
 		// even when quarantined from Reporter so ARTEX automatically hunts P4 → P3/P2/P1 upgrades while spending $0 on Reporter.
@@ -2966,6 +3004,68 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		raw, _ := json.Marshal(result)
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
 	})
+}
+
+func (t *ToolSet) buildPrimitiveFromFinding(vulnClass, name, summary, evidence, severity string, assetID, findingID, findingNodeID int64, ledger *ToolOutputLedger) Primitive {
+	vcLow := strings.ToLower(strings.TrimSpace(vulnClass))
+	pClass := normalizePrimitiveClass(vulnClass)
+	// Only re-check name when vulnClass did not explicitly specify info/leak/disclosure.
+	explicitInfo := strings.Contains(vcLow, "info") || strings.Contains(vcLow, "leak") || strings.Contains(vcLow, "disclos") || strings.Contains(vcLow, "expos")
+	if pClass == ClassInfoLeak && !explicitInfo {
+		if alt := normalizePrimitiveClass(name + " " + vulnClass); alt != ClassInfoLeak {
+			pClass = alt
+		}
+	}
+	conf := "observed"
+	if severity == db.SeverityCritical || severity == db.SeverityHigh || severity == db.SeverityMedium {
+		if ValidateVerifiedMarker(t.taskID, evidence, ledger) != "" {
+			conf = "verified"
+		}
+	}
+	ctxMap := map[string]any{
+		"vuln_class":  vulnClass,
+		"severity":    severity,
+		"source_tool": "report_finding",
+	}
+	if findingID > 0 {
+		ctxMap["finding_id"] = findingID
+	}
+	if findingNodeID > 0 {
+		ctxMap["finding_node_id"] = findingNodeID
+	}
+	if urls := extractURLsFromCLIOutput(summary+"\n"+evidence, 4); len(urls) > 0 {
+		ctxMap["url"] = urls[0]
+		if h := extractHostFromRawURL(urls[0]); h != "" {
+			ctxMap["host"] = h
+		}
+	} else if t.as != nil && assetID > 0 {
+		if list, err := t.as.GetByIDs([]int64{assetID}); err == nil && len(list) > 0 && list[0] != nil {
+			a := list[0]
+			switch {
+			case strings.TrimSpace(a.URL) != "":
+				ctxMap["url"] = strings.TrimSpace(a.URL)
+				if h := extractHostFromRawURL(a.URL); h != "" {
+					ctxMap["host"] = h
+				}
+			case strings.TrimSpace(a.Domain) != "":
+				ctxMap["host"] = strings.TrimSpace(a.Domain)
+			case strings.TrimSpace(a.RootDomain) != "":
+				ctxMap["host"] = strings.TrimSpace(a.RootDomain)
+			case strings.TrimSpace(a.IP) != "":
+				ctxMap["host"] = strings.TrimSpace(a.IP)
+			}
+		}
+	}
+	prim := Primitive{
+		Class:      pClass,
+		Name:       name,
+		Confidence: conf,
+		SourceNode: findingNodeID,
+		AssetID:    assetID,
+		Context:    ctxMap,
+	}
+	inferDefaultPrimitiveYields(&prim)
+	return prim
 }
 
 // recordFact writes a general exploration RESULT/conclusion (not a vuln, not a

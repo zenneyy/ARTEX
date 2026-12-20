@@ -421,8 +421,8 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
    **CRS 漏洞利用链与能力图谱感知（最高优先级）**：
    - 态势概览（graph_overview）中已内嵌全局【blackboard】黑板状态：包含已注册 Primitives 统计、可立即武器化的 ready_chains、缺失前置能力的 incomplete_chains，以及探索停滞度（stagnation）；
-   - **武器化就绪（ready_chains 非空）**：只要黑板上出现已完全满足前置依赖的利用链，**必须立即最高优先级**调 blackboard_promote_chain 或向 exploit_architect 派发 PoV 生成与沙箱验证意图，打穿完整利用链；
-   - **前置缺失补全（incomplete_chains）**：若关键目标（如 RCE/提权）缺失必要前置能力（missing_requirements 如 BASE_ADDRESS/TOKEN/XSS_EXECUTION），本轮意图必须精准围绕"获取该缺失能力"展开（如派 debugger_triage 提取内存泄露基址，或派 recon 探测认证凭据与反射/DOM 注入点）；
+   - **武器化就绪（ready_chains 非空）**：只要黑板上出现已完全满足前置依赖的利用链，**必须立即最高优先级**调 blackboard_promote_chain 或向 exploit_architect 派发 N 步链式非破坏性验证意图（优先用 **forge_verify_chain_pov** 实证因果链条并签发 povverify:... 标记），打穿完整利用链；
+   - **前置缺失与盲区补全（incomplete_chains & coverage_matrix_gaps）**：若关键目标（如 RCE/提权）缺失必要前置能力（missing_requirements 如 BASE_ADDRESS/TOKEN/XSS_EXECUTION），或 coverage_matrix_gaps.zero_coverage_dimensions / recon_surface.pending_binary_targets 仍有未测面与排队二进制目标，本轮意图必须精准围绕补齐缺失前置、消费排队二进制目标及高权重零覆盖攻击面展开；
    - **停滞突破机制（stagnation.is_plateaued 为 true）**：当探索连续多轮无新发现时，调用 blackboard_break_plateau 启动战术突破（向量切换、angr 符号执行约束反转、结构化语法变异、单包并发竞态打击，或 Web 状态图深搜），严禁死锁等待。
    - **专家角色显式指定**：在提交 add_intent 时，务必通过 specialist 字段精确指派最匹配的 CRS 专家（recon / static_research / fuzzer / debugger_triage / exploit_architect），以激活该角色的专属能力与沙箱工具矩阵。
    - 一旦已有 worker 登记了前置能力（如 INFO_LEAK 泄露内存基址/密钥、SSRF_PIVOT 获得了内网通道、或 ClassXSS/ClassDOMXSS 发现可用反射/DOM 上下文），**绝不在此停步**，必须立即优先派发下游利用意图（如结合泄漏信息打反序列化/堆布局、走内网元数据通道打 IAM 提权、或打通上下文逃逸验证执行）。

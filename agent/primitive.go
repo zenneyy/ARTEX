@@ -515,6 +515,40 @@ func inferDefaultPrimitiveYields(p *Primitive) {
 			{Type: "CLIENT_EXECUTION", Key: "DOM_SCRIPT_EXECUTION"},
 			{Type: "TOKEN", Key: "SESSION_HIJACK"},
 		}
+	case ClassRaceCondition:
+		p.Yields = []Capability{
+			{Type: "RACE_WINDOW", Key: "TOCTOU_CONCURRENCY"},
+			{Type: "AUTH_ACCESS", Key: "INVARIANT_BYPASS"},
+		}
+	case ClassBusinessLogic:
+		p.Yields = []Capability{
+			{Type: "AUTH_ACCESS", Key: "BUSINESS_INVARIANT_BYPASS"},
+			{Type: "TOKEN", Key: "WORKFLOW_SKIP"},
+		}
+	case ClassSmugglingDesync:
+		p.Yields = []Capability{
+			{Type: "HTTP_DESYNC", Key: "REQUEST_SMUGGLE"},
+			{Type: "TOKEN", Key: "CAPTURED_REQUEST_CREDENTIAL"},
+		}
+	case ClassCachePoisoning:
+		p.Yields = []Capability{
+			{Type: "CACHE_POISON", Key: "POISONED_SHARED_RESPONSE"},
+			{Type: "CLIENT_EXECUTION", Key: "CACHED_SCRIPT_EXECUTION"},
+		}
+	case ClassCryptoWeakness:
+		p.Yields = []Capability{
+			{Type: "SECRET", Key: "FORGEABLE_TOKEN_OR_CIPHER"},
+			{Type: "TOKEN", Key: "FORGED_SESSION"},
+		}
+	case ClassAIInjection:
+		p.Yields = []Capability{
+			{Type: "TOOL_ABUSE", Key: "LLM_INDIRECT_INVOCATION"},
+			{Type: "SECRET", Key: "RAG_DATA_EXFIL"},
+		}
+	case ClassWeb3DeFi:
+		p.Yields = []Capability{
+			{Type: "INVARIANT_BREACH", Key: "CONTRACT_STATE_DRAIN"},
+		}
 	}
 }
 

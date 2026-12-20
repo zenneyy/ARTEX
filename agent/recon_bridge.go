@@ -186,8 +186,18 @@ func correlateTechPriorities(fps []CRSTechFingerprint) []string {
 			add("Apache Shiro 指纹：优先测 RememberMe 反序列化与路径规整化（..;/）鉴权绕过")
 		case strings.Contains(low, "next.js") || strings.Contains(low, "nextjs"):
 			add("Next.js 指纹：优先测 middleware x-middleware-subrequest 绕过与 /_next/static sourcemap")
+		case strings.Contains(low, "liferay"):
+			add("Liferay Portal/DXP 指纹：优先关联 CVE（/o/blogs-web, /api/jsonws）与模板/反序列化检查")
+		case strings.Contains(low, "asp.net") || strings.Contains(low, "iis") || strings.Contains(low, "kestrel"):
+			add("ASP.NET / IIS 指纹：优先测 __VIEWSTATE/MachineKey、Antiforgery 与路由大小写/路径规整差异")
+		case strings.Contains(low, "fastapi") || strings.Contains(low, "django") || strings.Contains(low, "flask"):
+			add("Python Web 栈（FastAPI/Django/Flask）：优先检测 /openapi.json|/docs、SSTI 与 ORM 过滤注入")
+		case strings.Contains(low, "laravel") || strings.Contains(low, "symfony"):
+			add("PHP 现代框架：优先测 _ignition/debug、APP_KEY/Signed URL 与 Mass Assignment")
 		case strings.Contains(low, "graphql"):
 			add("GraphQL 接口：优先使用 web_burp_audit_graphql_ws 与 api_contract 检查 Introspection/CSWSH")
+		case strings.Contains(low, "grpc"):
+			add("gRPC 服务：优先检测 Server Reflection 与 Protobuf 越权/字段混淆")
 		}
 
 		// Automatic Tech/Version -> CVE correlation against vulnintelStore (KEV/CVSS + tri-state patch status)
