@@ -410,15 +410,14 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var savedRunSeconds *int
 	if req.RunSeconds != nil {
-		rs := *req.RunSeconds
-		if rs < 0 {
-			rs = 0
-		}
+		rs := clampAgentRunSeconds(*req.RunSeconds)
 		if err := pg.SetAgentRunSeconds(a.Key, rs); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		savedRunSeconds = &rs
 	}
 	if req.WebSearch != nil {
 		if err := pg.SetAgentWebSearch(a.Key, *req.WebSearch); err != nil {
@@ -475,8 +474,8 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	if req.MaxTurns != nil {
 		resp["max_turns"] = *req.MaxTurns
 	}
-	if req.RunSeconds != nil {
-		resp["run_seconds"] = *req.RunSeconds
+	if savedRunSeconds != nil {
+		resp["run_seconds"] = *savedRunSeconds
 	}
 	writeJSON(w, 200, resp)
 }

@@ -35,7 +35,7 @@ type ToolSeed struct {
 // ChatAgent when running as "pentest" (and seeded in builtinToolsByAgent).
 func (t *ToolSet) PentestTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.listAssets(), t.insertAssets(), t.addFinding(), t.auditFinding(), t.triageFinding(), t.listFindings(), t.listCompanies(),
+		t.listAssets(), t.insertAssets(), t.addFinding(), t.auditFinding(), t.triageFinding(), t.lookupPlatformTaxonomy(), t.listFindings(), t.listCompanies(),
 		t.httpRequest(), t.sessionLogin(), t.httpProbe(), t.validateFinding(), t.oastToken(), t.oastPoll(),
 		t.webBurpStatus(), t.webBurpSendRepeater(), t.webBurpSendWebSocket(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpGetSitemap(),
 		t.targetVersionRecon(), t.patchExecuteLoop(), t.webCrawlSPA(), t.webRscan(),
@@ -70,7 +70,7 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		"goals": {ts.setGoals(), ts.setConstraints()},
 		// auto 默认绑漏洞上报 + 资产管理工具，其他域工具可在 UI 按需勾选。
 		// 新库由此 seed 写入；老库由 seedAutoDefaultBindings 迁移。
-		"auto": {ts.addFinding(), ts.auditFinding(), ts.triageFinding(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
+		"auto": {ts.addFinding(), ts.auditFinding(), ts.triageFinding(), ts.lookupPlatformTaxonomy(), ts.insertAssets(), ts.addCompanyScope(), ts.listAssets(), ts.listCompanies()},
 		// pentest（独立渗透 agent）：完整交互式单兵探测/验证/取证工具套件。
 		"pentest":  ts.PentestTools(),
 		"retester": ts.RetesterTools(),

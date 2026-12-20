@@ -709,7 +709,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		// list_findings 保留：报漏洞前先查本任务已确认漏洞，避免重复上报同一漏洞。
 		t.listFindings(),
-		t.addFinding(), t.auditFinding(), t.recordFact(),
+		t.addFinding(), t.auditFinding(), t.lookupPlatformTaxonomy(), t.recordFact(),
 		// Exploit Capability & Chaining Tools
 		t.recordPrimitive(),
 		t.resolveChains(),
@@ -931,7 +931,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.setConstraints(),
 		// asset management (handlers guard nil store internally)
 		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
-		t.addFinding(), t.auditFinding(), t.triageFinding(), t.recordFact(),
+		t.addFinding(), t.auditFinding(), t.triageFinding(), t.lookupPlatformTaxonomy(), t.recordFact(),
 		t.addTaskScope(),
 		// list_untested_assets：按需查本任务范围内未测资产(类型+分页)，自行决定补测。
 		t.listUntestedAssets(),

@@ -6,8 +6,9 @@ package agent
 //
 // 任务 18（Vue 站点）实测：worker 对前端只有 api-recon 的 JS 逆向前文，没有系统性
 // 的 sourcemap 检测——`//# sourceMappingURL=x.js.map` 指向的 .map 若公开（webpack
-// productionSourceMap 未关），sourcesContent 里是**完整原始源码**（Vue SFC/接口/
-// 密钥/内网地址），属 CWE-540 源码信息泄露，L3 即可报 high；密钥命中直接 critical。
+// productionSourceMap 未关），sourcesContent 里含前端源码与路由/接口/潜在密钥。
+// 仅公开前端 sourcemap（无密钥/无敏感逻辑泄露）属侦察线索（P5/Informative），应记入
+// record_fact 驱动后续 API/越权测试；仅当还原出真实可用密钥或可验证敏感泄露时才上报 finding。
 // 依赖模型"想起来"去 curl .map 不可靠——做成领域工具，一次调用出全链路结论。
 //
 // ## 检测链（脚本内实现，stdlib only）
@@ -1335,8 +1336,9 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 			"脚本自动提取 <script> 与 chunk、检测 sourceMappingURL 与 <js>.map 兜底探测、"+
 			"还原 sourcesContent 原始源码落盘、扫描密钥（AK/SK/私钥/JWT/内网段）并抽取"+
 			"接口与路由清单。本工具返回一条命令，交给 Bash 执行即可（流量录制/审批照常生效）。\n"+
-			"结论口径：sourcemap 命中=CWE-540 源码泄露 high（L3）；还原出真实凭据=critical；"+
-			"接口/路由清单 record_fact 后按 api-security-testing 继续。",
+			"结论口径：仅公开前端 sourcemap 且 secret_signals=0（无真实凭据/无内网敏感泄露）属侦察线索（P5/Informative），"+
+			"请把提取的接口/路由/隐藏参数写入 record_fact 并继续按 api-security-testing 深挖；"+
+			"仅当还原出真实可用凭据（能调通/有效密钥）或可验证的业务安全漏洞时才调用 report_finding。",
 		obj(map[string]any{
 			"urls": map[string]any{
 				"type":        "array",
@@ -1407,8 +1409,9 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 				"run_with_bash": cmd,
 				"count":         len(urls),
 				"note": "输出每行一个 JSON 事件（html/js/sourcemap/secrets/endpoints/warn/summary）。" +
-					"sourcemap found=true → CWE-540：还原源码落盘在 --out 目录，save_evidence 后报 high；" +
-					"secrets 有真实凭据 → critical；endpoints 照常 record_fact 并按 api-security-testing 继续。",
+					"若 sourcemap found=true 但 secret_signals=0（仅前端编译产物/框架源码，无真实凭据或敏感泄露），" +
+					"不要直接报 high/medium——请将提取的 endpoints/路由/隐藏字段写入 record_fact 并转入 API 与越权深测；" +
+					"仅当 secrets 命中真实可用凭据或据此挖出可验证漏洞时再调用 report_finding。",
 			})
 		})
 }

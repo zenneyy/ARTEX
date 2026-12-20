@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
@@ -46,6 +47,8 @@ type Planner struct {
 	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	runTimeout        time.Duration                          // optional per-planning-round wall-clock budget (0 = unlimited)
+	budgetResolver    func() (maxTurns int, runTimeout time.Duration)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 	programProfile    *db.ProgramProfile
 	taskAuthBlock     string
@@ -72,6 +75,21 @@ func (p *Planner) SetEnrich(e EnrichTrigger) { p.enrich = e }
 func (p *Planner) SetPrimitiveStore(ps *db.PrimitiveStore) { p.primitiveStore = ps }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+
+// SetRunTimeout configures an optional wall-clock budget per planning wave (0 = unlimited).
+func (p *Planner) SetRunTimeout(run time.Duration) { p.runTimeout = run }
+
+// SetBudgetResolver wires a dynamic (maxTurns, runTimeout) resolver for planner waves.
+func (p *Planner) SetBudgetResolver(fn func() (maxTurns int, runTimeout time.Duration)) {
+	p.budgetResolver = fn
+}
+
+func (p *Planner) resolveBudget() (int, time.Duration) {
+	if p.budgetResolver != nil {
+		return p.budgetResolver()
+	}
+	return p.maxTurns, p.runTimeout
+}
 
 // SetCompactor wires the cold-node compactor (cold-digest §7). Called each
 // planner wake-up to advance the round counter, maintain cold stamps, and
@@ -592,9 +610,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += constraintBlock(ts) // 操作约束(若有)注入系统提示,框定探索边界
 	}
 	system, boundary := deferredSystem(sysBody, def)
-	// planner 无自身墙钟预算;有 deadline 时把 MaxDuration 夹逼到剩余,让在跑的规划轮在
-	// 任务到点时进收尾(因超时→任务超时词,因步数→per-run 词)。
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
+	// 结合 planner 自身墙钟预算与任务级 deadline 夹逼 MaxDuration，让规划轮在到点时自然进收尾。
+	effMaxTurns, effRunTimeout := p.resolveBudget()
+	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, effRunTimeout)
 	disabledDuringSettle := settlementDisabledTools()
 	settle := wrapupSettlement("planner", disabledDuringSettle)
 	if tc.DeadlineUnix > 0 {
@@ -624,8 +642,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		BashEnv:               workerBashEnv(taskID, effectiveProxyURL(p.proxyAddr, p.proxyAuthAddr), p.proxyCACert), // Bash 子命令默认走代理+信任 CA 且脱敏环境变量
 		WorkingDir:            taskDir,                              // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
-		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
-		MaxDuration:           maxDur,     // 0=不限;有 deadline 时=距 deadline 剩余
+		MaxTurns:              effMaxTurns, // 0 = unlimited (configurable in agent management)
+		MaxDuration:           maxDur,      // 0=不限;按 min(自身预算, 距 deadline 剩余)夹逼
 		Compaction:            compactionConfig(p.compactionWindow()),
 		// 跨唤醒共享的规划待办：让串行链在多轮之间保留（session 是新的，store 不是）。
 		Todos: p.todoFor(ts.ID()),

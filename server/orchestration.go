@@ -630,6 +630,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
 	s.seedFindingWorkflowTools()
 	s.seedFindingAuditTools()         // 补齐 audit_finding / triage_finding 及 reporter 技能可见性(一次性)
+	s.seedTaxonomyLookupTool()        // 补齐 lookup_platform_taxonomy 工具与绑定(一次性)
 	s.seedUpgradedAgentToolBindings() // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 }
 
@@ -639,7 +640,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v9_final_closure"
+	const flag = "tool_schema_refresh_v10_taxonomy_gate"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -654,6 +655,8 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		"goal_met": true, "insert_assets": true, "list_facts": true,
 		"validate_finding": true, "record_primitive": true,
 		"resolve_exploit_chains": true, "forge_synthesize_pov": true,
+		"report_finding": true, "audit_finding": true,
+		"lookup_platform_taxonomy": true, "js_audit": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] && !strings.HasPrefix(sd.Key, "hexstrike_") && !strings.HasPrefix(sd.Key, "web_burp_") {
@@ -1089,6 +1092,35 @@ func (s *Server) seedFindingAuditTools() {
 			if _, e := s.m.pg.Exec(`INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled) VALUES($1, $2, true) ON CONFLICT (agent_id, skill_name) DO NOTHING`, rep.ID, skillName); e != nil {
 				log.Printf("[reporter] 补绑技能 %s 失败: %v", skillName, e)
 			}
+		}
+	}
+}
+
+// seedTaxonomyLookupTool idempotently seeds lookup_platform_taxonomy and binds it onto
+// existing worker/planner/specialist/assistant agents on upgraded databases.
+func (s *Server) seedTaxonomyLookupTool() {
+	const flag = "taxonomy_lookup_tool_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if sd.Key != "lookup_platform_taxonomy" {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+	targetAgents := []string{
+		"planner", "worker", "mainagent",
+		"worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect",
+		"auto", "pentest", "reporter",
+	}
+	for _, ak := range targetAgents {
+		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"lookup_platform_taxonomy"}); err != nil {
+			log.Printf("[tools] 补绑 %s lookup_platform_taxonomy 失败: %v", ak, err)
 		}
 	}
 }

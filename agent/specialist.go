@@ -127,7 +127,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"侦察", "子域", "资产", "端口", "扫描", "爬取", "指纹", "目录", "接口枚举", "越权",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "report_finding", "audit_finding", "triage_finding", "validate_finding", "record_fact", "record_primitive", "insert_assets", "list_assets",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "validate_finding", "record_fact", "record_primitive", "insert_assets", "list_assets",
 				"tls_inspect", "dns_enum", "vhost_probe", "service_fingerprint",
 				"web_crawl_spa", "web_rscan", "web_burp_status", "web_burp_sync_scope",
 				"web_burp_proxy_history", "web_burp_websocket_history", "web_burp_active_scan", "web_burp_scan_status",
@@ -164,7 +164,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"源码审计", "代码审计", "污点", "静态分析", "补丁", "反编译",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive", "resolve_exploit_chains",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "record_fact", "record_primitive", "resolve_exploit_chains",
 				"blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains", "mobile_apk_audit",
 				"forge_concolic_solve_path", "sandbox_verify_pov", "sandbox_verify_deterministic_pov", "sandbox_execute_command", "sandbox_list_backends",
 				"cpg_scan_taint_paths", "cpg_build_whole_program_graph", "cpg_find_interprocedural_taint",
@@ -197,7 +197,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"模糊测试", "语料", "变异", "覆盖率", "协议模糊",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "record_fact", "record_primitive",
 				"blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains",
 				"cli_run_adapted", "business_invariant_fuzz", "llm_app_audit",
 				"forge_concolic_solve_path", "forge_dissect_binary_crash",
@@ -239,7 +239,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"崩溃", "调试", "寄存器", "堆栈", "内存损坏", "根因分析",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "record_fact", "record_primitive",
 				"blackboard_get_state", "blackboard_promote_chain", "blackboard_break_plateau", "blackboard_bridge_chains", "resolve_exploit_chains",
 				"debugger_triage_binary", "forge_dissect_binary_crash", "forge_concolic_solve_path",
 				"forge_find_gadgets", "forge_solve_constraints", "forge_synthesize_exploit_layout", "forge_model_heap_layout", "forge_synthesize_pov",
@@ -271,7 +271,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"利用链", "提权", "横向移动", "竞态", "并发", "接管", "打穿",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "report_finding", "audit_finding", "triage_finding", "record_fact", "record_primitive", "resolve_exploit_chains",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "record_fact", "record_primitive", "resolve_exploit_chains",
 				"forge_synthesize_pov", "forge_find_gadgets", "forge_solve_constraints", "forge_synthesize_exploit_layout",
 				"forge_concolic_solve_path", "forge_model_heap_layout",
 				"fuzz_inject_seed", "fuzz_status_daemon", "fuzz_triage_crash", "fuzz_get_unique_crashes",

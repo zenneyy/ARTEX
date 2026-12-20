@@ -81,11 +81,11 @@ tags:
   `X-HTTP-Method-Override` 改写方法；
 - SSRF：`127.0.0.1` 变体（`2130706433`、`[::1]`、`0x7f000001`）、`#@`、`nip.io` 解析；
   云元数据 `169.254.169.254` / `metadata.google.internal`；`gopher://` 打 Redis/MySQL；
-- 反序列化/模板/上传类结论需带完整利用链或最小回显，否则降级为 medium。
+- 反序列化/模板/上传类结论需带完整利用链或最小执行/读取回显；未证实真实执行前只写 `record_fact` 继续验证，不要降级凑数塞进 medium。
 
 ## 前端
 
-- XSS：HTML/属性/JS 上下文分别构造；DOM XSS 看 `innerHTML`/`document.write`/`eval`；
+- XSS：HTML/属性/JS 上下文分别构造；DOM XSS 看 `innerHTML`/`document.write`/`eval`；客户端漏洞必须在真实浏览器/Headless Chromium 中证实可达且执行（raw socket 可发但浏览器会自动 percent-encode 的路径、或被 WAF 403 拦截未绕过的载荷只写 `record_fact`，不得当已执行 XSS 上报）；
 - 存储型 XSS（客服/工单/IM）：消息经 WebSocket/STOMP 进入 agent 面板，`innerHTML` 渲染 →
   在**管理员浏览器**执行；payload 目标 `document.cookie`、`localStorage` token，外带用 interactsh；
 - CSP 绕过：JSONP 端点、AngularJS CDN 白名单、`base-uri` 缺失；
@@ -104,8 +104,8 @@ tags:
 
 - 每个确认点：`record_fact`（含请求/响应关键行）；确认影响后 `report_finding` 并绑定流量证据；
 - 同一参数多种手法失败 → 落负结果 fact，避免重复打；
-- 想升级严重性必须给出「真实影响」：命令回显、文件内容、越权读到的他人数据；
-  仅有报错/延迟 → 最多 medium 并注明利用条件。
+- 想上报或升级严重性必须给出「真实影响」：命令回显、非公开文件内容、越权读改他人数据、浏览器实测脚本执行；
+  仅有报错/延迟/WAF 拦截/未执行反射 → 写入 `record_fact` 继续深挖绕过或利用链，不得塞进 medium。
 
 ## 前端构建产物泄露（SPA/Vue/React）
 
@@ -116,4 +116,4 @@ tags:
   vue-router `path:"/..."` 全部抽出来当接口清单（未公开接口 = 新攻击面）。
 - 密钥扫描：`LTAI`(阿里云AK)、`AKIA`(AWS)、`-----BEGIN PRIVATE KEY`、
   `eyJ`(JWT)、`accessKey/secretKey/appSecret` 键值对——命中且能调通 = critical。
-- 定级：纯源码结构还原 = high（CWE-540）；含可用密钥/未公开接口 = critical 视影响。
+- 定级：仅公开前端源码结构（无真实凭据/无敏感内网泄露）= 侦察线索（写 `record_fact` 驱动后续 API/越权测试，不报 high/medium）；含真实可用密钥或据此挖出可验证越权/注入漏洞 = 按实证影响报 medium/high/critical。

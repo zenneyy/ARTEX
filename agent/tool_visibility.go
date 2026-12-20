@@ -56,7 +56,7 @@ var essentialToolNames = map[string]bool{
 	"node_detail": true, "list_findings": true,
 	"http_request": true, "session_login": true, "http_probe": true, "js_audit": true,
 	"add_intent": true, "prove_goal": true, "goal_met": true, "graph_overview": true,
-	"list_facts": true, "audit_finding": true, "add_task_scope": true,
+	"list_facts": true, "audit_finding": true, "lookup_platform_taxonomy": true, "add_task_scope": true,
 	"set_goals": true, "add_hint": true,
 	"get_finding_traffic": true, "get_task_node_detail": true,
 	"traffic_search": true, "traffic_get": true, "bind_finding_traffic": true,

@@ -27,9 +27,9 @@ func chainNext(dim string) (string, string) {
 	case dimUpload, dimRCE:
 		return dimCredReuse, "利用已确认的命令执行/上传点在目标主机收集凭据与配置（只读），确认权限级别与内网可达面"
 	case dimAuthz:
-		return dimDataExport, "用已确认的越权点回读他人数据（限证明所需），并验证改状态/改价的业务影响"
+		return dimDataExport, "围绕已确认的越权/BOLA 缺陷深度升级利用链（P4→P3→P2→P1）：(1) 查找对象 ID/UUID 泄露、枚举或可预测路径；(2) 验证部分字段更新回读（省略内容字段是否保留受害者敏感数据）与水平/垂直权限提升；(3) 全面排查同 API 族/同控制器的兄弟端点是否存在同类归属校验缺失"
 	case dimSSRF:
-		return dimRecon, "用 SSRF 探测内网服务与云元数据，找出下一跳可打的服务"
+		return dimRecon, "利用已确认的 SSRF 向纵深升级（P4→P2→P1）：探测内网高价值服务、云元数据凭据与可写内部控制面，找出下一跳可打目标"
 	case dimCredReuse:
 		return dimLateral, "用已拿到的凭据尝试横向下一个系统（先确认授权边界内的目标）"
 	case dimPayment:
@@ -45,7 +45,7 @@ func chainNext(dim string) (string, string) {
 	case dimParserDiff:
 		return dimAuthz, "利用路径规整化（..;/）、头覆盖或 JSON/XML 解析歧义绕过前置鉴权后，访问后台核心功能并取证"
 	case dimXSS:
-		return dimAuthz, "利用已验证的 XSS/DOM 执行能力，尝试凭证窃取、CSRF 状态越权操作或管理会话接管证明"
+		return dimAuthz, "利用已验证的 XSS/DOM 执行能力向纵深升级（P3→P2→P1）：验证会话/Token 窃取、同源高权接口越权操作或管理员会话接管证明"
 	case dimLateral:
 		return dimDataExport, "基于横向移动获得的边界系统/内网服务访问权限，只读取证核心敏感数据或控制面影响范围"
 	default:
@@ -66,16 +66,46 @@ func chainSpecialistForDim(dim string) string {
 	}
 }
 
+// inferFindingDimension classifies a finding's primary dimension by checking its
+// explicit vulnclass first so incidental prose words in summary (like "token" or
+// "payment card" or "no leak found") cannot hijack dimAuthz/dimXSS/dimSSRF.
+func inferFindingDimension(vulnclass, name, summary string) string {
+	if vc := strings.TrimSpace(vulnclass); vc != "" {
+		if d := normalizeDimension(vc); d != "" {
+			// normalizeDimension returns known alias or clean token; check if it maps to a known chain dim.
+			if next, _ := chainNext(d); next != "" {
+				return d
+			}
+		}
+		if d := inferDimension(vc); d != "" && d != dimRecon {
+			return d
+		}
+	}
+	return inferDimension(name + " " + summary)
+}
+
+// isChainEnablerDim reports whether a finding dimension represents a real broken-control
+// security enabler capable of escalating P4/P3 findings upward into P3/P2/P1 chains.
+func isChainEnablerDim(dim string) bool {
+	return dim == dimInfoLeak || dim == dimSSRF || dim == dimCredReuse || dim == dimAuthz ||
+		dim == dimParserDiff || dim == dimRace || dim == dimMemory || dim == dimLateral ||
+		dim == dimInjection || dim == dimXSS
+}
+
 // dispatchChainIntent 生成继任意图。返回 (intentID, note)。intentID<=0 时 note 说明原因。
 // missing 是 SRC 证据审查列出的缺口；有缺口时续跳目标优先补齐影响证明，而不是泛泛“再打穿”。
+// Even when a genuine enabler (e.g. a P4/low GUID-UUID IDOR or internal SSRF) is quarantined
+// to avoid spending Reporter credits, it still dispatches one focused escalation intent to
+// hunt for the missing chain link (UUID leak, sibling APIs, privilege escalation) toward P1-P3.
 func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string, assetIDs []int64, findingNodeID, intentID int64, missing []string) (int64, string) {
 	sev := strings.ToLower(strings.TrimSpace(severity))
-	dim := inferDimension(vulnclass + " " + name + " " + summary)
+	if sev == "info" || sev == "informative" || sev == "p5" || sev == "none" {
+		return 0, ""
+	}
+	dim := inferFindingDimension(vulnclass, name, summary)
 	if sev != "critical" && sev != "high" {
-		// Allow medium-severity enablers (SSRF, InfoLeak, Authz, ParserDiff, CredReuse, Race, Memory, Lateral) to chain upward.
-		enabler := dim == dimInfoLeak || dim == dimSSRF || dim == dimCredReuse || dim == dimAuthz ||
-			dim == dimParserDiff || dim == dimRace || dim == dimMemory || dim == dimLateral
-		if sev != "medium" || !enabler {
+		enabler := isChainEnablerDim(dim)
+		if (sev != "medium" && sev != "low") || !enabler {
 			return 0, ""
 		}
 	}

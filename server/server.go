@@ -186,11 +186,12 @@ type provEntry struct {
 type triggeredRun struct {
 	agentKey  string
 	title     string
-	message   string // 事件正文(触发语 + 工具/入参/返回等);不含任务描述/目标头
-	taskID    int64  // source task for finding/goal triggers; 0 for interval/none
-	taskDesc  string // 任务描述(任务级,同任务相同);合并时只渲染一次
-	taskGoal  string // 任务目标(任务级,同任务相同);合并时只渲染一次
-	mergeable bool   // true for finding/goal event triggers (merge by taskID)
+	message   string  // 事件正文(触发语 + 工具/入参/返回等);不含任务描述/目标头
+	taskID    int64   // source task for finding/goal triggers; 0 for interval/none
+	taskIDs   []int64 // all distinct source task IDs when merged across multiple tasks (merge_mode='all')
+	taskDesc  string  // 任务描述(任务级,同任务相同);合并时只渲染一次
+	taskGoal  string  // 任务目标(任务级,同任务相同);合并时只渲染一次
+	mergeable bool    // true for finding/goal event triggers (merge by taskID)
 }
 
 func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
@@ -903,21 +904,42 @@ func (s *Server) agentMaxTurns(key string) int {
 	return a.MaxTurns
 }
 
+// DefaultAgentRunSeconds is the default per-intent/per-run wall-clock budget (1 hour).
+// MaxAgentRunSeconds is the maximum configurable finite run_seconds cap (2 hours);
+// explicit 0 remains unlimited (still bounded by optional task-level deadline).
+const (
+	DefaultAgentRunSeconds = 3600
+	MaxAgentRunSeconds     = 7200
+)
+
+// clampAgentRunSeconds normalizes a configured run_seconds value: negative → 0
+// (unlimited), positive values above MaxAgentRunSeconds → MaxAgentRunSeconds (7200).
+func clampAgentRunSeconds(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > MaxAgentRunSeconds {
+		return MaxAgentRunSeconds
+	}
+	return v
+}
+
 // agentRunSeconds returns the configured wall-clock run budget (seconds) for an
-// agent key (0 = unlimited; 1200 fallback when no DB or no row, matching schema).
+// agent key (0 = unlimited; DefaultAgentRunSeconds=3600 fallback when no DB or no
+// row, matching schema; capped at MaxAgentRunSeconds=7200 when positive).
 // Preserves explicit 0 (unlimited) on worker_<role> rows and only falls back when no role row exists.
 func (s *Server) agentRunSeconds(key string) int {
 	if s == nil || s.m == nil || s.m.pg == nil {
-		return 1200
+		return DefaultAgentRunSeconds
 	}
 	a, err := s.m.pg.GetAgentByKey(key)
 	if (err != nil || a == nil) && strings.HasPrefix(key, "worker_") {
 		a, err = s.m.pg.GetAgentByKey("worker")
 	}
 	if err != nil || a == nil {
-		return 1200
+		return DefaultAgentRunSeconds
 	}
-	return a.RunSecs
+	return clampAgentRunSeconds(a.RunSecs)
 }
 
 // loadLLMConfig reads the active LLM profile from PG (llm_profiles).

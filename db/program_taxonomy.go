@@ -3,7 +3,17 @@ package db
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
+)
+
+const (
+	// ScoringModeTaxonomyPriority indicates that a taxonomy's own canonical priority
+	// tiers (e.g. P1-P5) govern finding severity rather than raw CVSS 3.1 base scores.
+	ScoringModeTaxonomyPriority = "taxonomy_priority"
+	// ScoringModeCVSS31 indicates that FIRST.org CVSS 3.1 mathematical scoring governs
+	// severity banding alongside selected taxonomy categories.
+	ScoringModeCVSS31 = "cvss31"
 )
 
 // TaxonomyEntry represents a single canonical vulnerability classification entry
@@ -42,12 +52,50 @@ type SeverityBand struct {
 type PlatformTaxonomy struct {
 	Platform             string             `json:"platform"`
 	DisplayName          string             `json:"display_name"`
+	ScoringMode          string             `json:"scoring_mode,omitempty"` // taxonomy_priority | cvss31
 	Categories           []TaxonomyCategory `json:"categories"`
 	VulnerableParts      []string           `json:"vulnerable_parts,omitempty"`
 	CVSS31Metrics        []CVSSMetric       `json:"cvss31_metrics,omitempty"`
 	SeverityBands        []SeverityBand     `json:"severity_bands,omitempty"`
 	EvidenceRequirements []string           `json:"evidence_requirements,omitempty"`
 	DefaultSelectedIDs   []string           `json:"default_selected_ids,omitempty"`
+}
+
+// EffectiveScoringMode returns the platform's scoring authority ("taxonomy_priority" or "cvss31").
+// Platforms without a built-in taxonomy default to "cvss31".
+func (p *ProgramProfile) EffectiveScoringMode() string {
+	if p == nil {
+		return ScoringModeCVSS31
+	}
+	if tax, ok := GetPlatformTaxonomy(p.Platform); ok && tax.ScoringMode != "" {
+		return tax.ScoringMode
+	}
+	return ScoringModeCVSS31
+}
+
+// TaxonomyLookupMatch represents a ranked search hit across a platform's full taxonomy catalog.
+type TaxonomyLookupMatch struct {
+	Platform          string `json:"platform"`
+	CategoryID        string `json:"category_id"`
+	CategoryLabel     string `json:"category_label"`
+	Priority          string `json:"priority,omitempty"`
+	CanonicalSeverity string `json:"canonical_severity,omitempty"`
+	Name              string `json:"name"`
+	CWE               string `json:"cwe,omitempty"`
+	Allowed           bool   `json:"allowed"`
+	Tag               string `json:"tag"` // [ALLOWED] or [DISALLOWED]
+	score             int
+}
+
+// TaxonomyResolution holds a resolved canonical taxonomy entry and whether it is permitted
+// under the task's active ProgramProfile selection.
+type TaxonomyResolution struct {
+	Platform          string           `json:"platform"`
+	ScoringMode       string           `json:"scoring_mode"`
+	Entry             TaxonomyEntry    `json:"entry"`
+	Category          TaxonomyCategory `json:"category"`
+	InSelectedScope   bool             `json:"in_selected_scope"`
+	CanonicalSeverity string           `json:"canonical_severity,omitempty"`
 }
 
 // NormalizeProgramSeverity maps critical/high/medium/low/info, Bugcrowd P1..P5,
@@ -437,9 +485,236 @@ func SelectedTaxonomyCategories(p *ProgramProfile) (*PlatformTaxonomy, []Taxonom
 	return tax, selected
 }
 
+func stripTaxonomySuffix(s string) string {
+	s = strings.TrimSpace(s)
+	lower := strings.ToLower(s)
+	for _, suf := range []string{"[variant]", "[subcategory]"} {
+		if strings.HasSuffix(lower, suf) {
+			s = strings.TrimSpace(s[:len(s)-len(suf)])
+			lower = strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+func normalizeTaxonomyKey(s string) string {
+	s = stripTaxonomySuffix(s)
+	s = strings.ToLower(s)
+	s = strings.ReplaceAll(s, "—", "-")
+	s = strings.ReplaceAll(s, "–", "-")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func taxonomyEntryCanonicalSeverity(cat TaxonomyCategory, e TaxonomyEntry) string {
+	pri := strings.TrimSpace(e.Priority)
+	if pri == "" {
+		pri = strings.TrimSpace(cat.Priority)
+	}
+	if pri == "" {
+		return ""
+	}
+	if norm, ok := NormalizeProgramSeverity(pri); ok {
+		return norm
+	}
+	return ""
+}
+
+func taxonomyCategorySelectedMap(p *ProgramProfile) (*PlatformTaxonomy, map[string]bool) {
+	tax, selected := SelectedTaxonomyCategories(p)
+	if tax == nil {
+		return nil, nil
+	}
+	selMap := make(map[string]bool, len(selected))
+	for _, c := range selected {
+		selMap[strings.ToLower(c.ID)] = true
+	}
+	return tax, selMap
+}
+
+func isTaxonomyEntryAllowed(p *ProgramProfile, cat TaxonomyCategory, e TaxonomyEntry, selMap map[string]bool) bool {
+	if !selMap[strings.ToLower(cat.ID)] {
+		return false
+	}
+	if p == nil {
+		return true
+	}
+	if canonSev := taxonomyEntryCanonicalSeverity(cat, e); canonSev != "" {
+		if ok, _ := p.IsSeverityAllowed(canonSev); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// ResolveTaxonomyEntry resolves rawEntry against the full catalog of p.Platform's built-in
+// taxonomy (both selected and unselected categories) without platform-specific hardcoding.
+func ResolveTaxonomyEntry(p *ProgramProfile, rawEntry string) (TaxonomyResolution, bool) {
+	if p == nil || strings.TrimSpace(rawEntry) == "" {
+		return TaxonomyResolution{}, false
+	}
+	tax, selMap := taxonomyCategorySelectedMap(p)
+	if tax == nil {
+		return TaxonomyResolution{}, false
+	}
+	mode := tax.ScoringMode
+	if mode == "" {
+		mode = ScoringModeCVSS31
+	}
+	normIn := normalizeTaxonomyKey(rawEntry)
+	if normIn == "" {
+		return TaxonomyResolution{}, false
+	}
+	// Strip optional trailing " - cwe-xxx" from input for flexible matching while preserving CWE check.
+	inBase := normIn
+	if idx := strings.LastIndex(inBase, " - cwe-"); idx > 0 {
+		inBase = strings.TrimSpace(inBase[:idx])
+	}
+	for _, cat := range tax.Categories {
+		for _, e := range cat.Entries {
+			normName := normalizeTaxonomyKey(e.Name)
+			cweLow := strings.ToLower(strings.TrimSpace(e.CWE))
+			withCWE := normName
+			if cweLow != "" && !strings.Contains(normName, cweLow) {
+				withCWE = normName + " - " + cweLow
+			}
+			if normIn == normName || normIn == withCWE || inBase == normName {
+				canonSev := taxonomyEntryCanonicalSeverity(cat, e)
+				return TaxonomyResolution{
+					Platform:          tax.Platform,
+					ScoringMode:       mode,
+					Entry:             e,
+					Category:          cat,
+					InSelectedScope:   isTaxonomyEntryAllowed(p, cat, e, selMap),
+					CanonicalSeverity: canonSev,
+				}, true
+			}
+		}
+	}
+	return TaxonomyResolution{}, false
+}
+
+var reTaxQuerySplit = regexp.MustCompile(`[^a-z0-9]+`)
+
+// LookupTaxonomyEntries searches a platform's full built-in taxonomy (selected + unselected)
+// and returns ranked matches tagged [ALLOWED] vs [DISALLOWED].
+func LookupTaxonomyEntries(p *ProgramProfile, query string, limit int) []TaxonomyLookupMatch {
+	if p == nil {
+		return nil
+	}
+	tax, selMap := taxonomyCategorySelectedMap(p)
+	if tax == nil {
+		return nil
+	}
+	if limit <= 0 {
+		limit = 15
+	}
+	if limit > 30 {
+		limit = 30
+	}
+	qNorm := normalizeTaxonomyKey(query)
+	rawTokens := reTaxQuerySplit.Split(qNorm, -1)
+	tokens := make([]string, 0, len(rawTokens))
+	seenTok := map[string]bool{}
+	for _, tok := range rawTokens {
+		if len(tok) < 2 || seenTok[tok] {
+			continue
+		}
+		seenTok[tok] = true
+		tokens = append(tokens, tok)
+	}
+
+	var matches []TaxonomyLookupMatch
+	for _, cat := range tax.Categories {
+		for _, e := range cat.Entries {
+			nameLow := normalizeTaxonomyKey(e.Name)
+			cweLow := strings.ToLower(strings.TrimSpace(e.CWE))
+			catLow := strings.ToLower(cat.ID + " " + cat.Label)
+			hay := nameLow + " " + cweLow + " " + catLow
+
+			score := 0
+			if qNorm == "" {
+				score = 1
+			} else {
+				if nameLow == qNorm || cweLow == qNorm {
+					score += 100
+				}
+				if strings.Contains(nameLow, qNorm) {
+					score += 60
+				} else if cweLow != "" && strings.Contains(cweLow, qNorm) {
+					score += 55
+				} else if strings.Contains(catLow, qNorm) {
+					score += 20
+				}
+				matchedToks := 0
+				for _, tok := range tokens {
+					if strings.Contains(nameLow, tok) {
+						score += 18
+						matchedToks++
+					} else if cweLow != "" && strings.Contains(cweLow, tok) {
+						score += 16
+						matchedToks++
+					} else if strings.Contains(hay, tok) {
+						score += 8
+						matchedToks++
+					}
+				}
+				if len(tokens) > 1 && matchedToks == len(tokens) {
+					score += 25
+				}
+			}
+			if score <= 0 {
+				continue
+			}
+			allowed := isTaxonomyEntryAllowed(p, cat, e, selMap)
+			tag := "[DISALLOWED]"
+			if allowed {
+				tag = "[ALLOWED]"
+			}
+			pri := e.Priority
+			if pri == "" {
+				pri = cat.Priority
+			}
+			matches = append(matches, TaxonomyLookupMatch{
+				Platform:          tax.Platform,
+				CategoryID:        cat.ID,
+				CategoryLabel:     cat.Label,
+				Priority:          pri,
+				CanonicalSeverity: taxonomyEntryCanonicalSeverity(cat, e),
+				Name:              e.Name,
+				CWE:               e.CWE,
+				Allowed:           allowed,
+				Tag:               tag,
+				score:             score,
+			})
+		}
+	}
+
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		if matches[i].Allowed != matches[j].Allowed {
+			return matches[i].Allowed
+		}
+		ri := SeverityRank(matches[i].CanonicalSeverity)
+		rj := SeverityRank(matches[j].CanonicalSeverity)
+		if ri != rj {
+			return ri > rj
+		}
+		return matches[i].Name < matches[j].Name
+	})
+	if len(matches) > limit {
+		matches = matches[:limit]
+	}
+	return matches
+}
+
 var (
-	reCVSS31Vector  = regexp.MustCompile(`(?i)CVSS:3\.1/AV:[NALP]/AC:[LH]/PR:[NLH]/UI:[NR]/S:[UC]/C:[NLH]/I:[NLH]/A:[NLH]`)
-	reCVSS31Metrics = []*regexp.Regexp{
+	reReportDisclaimerLine = regexp.MustCompile(`(?i)(不建议提交|超出选定|超出.{0,12}范围|不在已勾选|不能套用|不满足.{0,12}限定|不属于|最接近已勾选|does\s+not\s+apply|not\s+applicable|do\s+not\s+submit|outside\s+(?:the\s+)?selected|does\s+not\s+qualify|non-qualifying|not\s+eligible|out\s+of\s+scope)`)
+	reVulnPartMetaLine     = regexp.MustCompile(`(?im)(?:vulnerable\s*part|受影响部位|漏洞位置|受影响参数位置)\s*[:：|]\s*(.+)`)
+	reDeclaredTaxonomyLine = regexp.MustCompile(`(?im)^(?:\|\s*|\s*[-*]\s*|\s*\*\*)?(?:bugcrowd\s+vrt|vrt(?:\s*匹配|\s*条目|\s*分类)?|taxonomy(?:\s*entry)?|vulnerability\s*type|漏洞分类|平台分类)\**(?:\s*[:：|]\s*)(.+)$`)
+	reCVSS31Vector         = regexp.MustCompile(`(?i)CVSS:3\.1/AV:[NALP]/AC:[LH]/PR:[NLH]/UI:[NR]/S:[UC]/C:[NLH]/I:[NLH]/A:[NLH]`)
+	reCVSS31Metrics        = []*regexp.Regexp{
 		regexp.MustCompile(`(?i)Attack Vector\s*\(AV\)|AV:[NALP]`),
 		regexp.MustCompile(`(?i)Attack Complexity\s*\(AC\)|AC:[LH]`),
 		regexp.MustCompile(`(?i)Privileges Required\s*\(PR\)|PR:[NLH]`),
@@ -450,6 +725,33 @@ var (
 		regexp.MustCompile(`(?i)Availability\s*\(A\)|A:[NLH]`),
 	}
 )
+
+// containsUndisclaimedEntry reports whether needle appears in lowerReport outside a
+// disclaimer/negation line (preventing "closest VRT X does NOT apply" from passing).
+func containsUndisclaimedEntry(lowerReport, needle string) bool {
+	if needle == "" {
+		return false
+	}
+	lines := strings.Split(lowerReport, "\n")
+	for i, line := range lines {
+		if !strings.Contains(line, needle) {
+			continue
+		}
+		// Check current line and immediately adjacent lines (for blockquote/table disclaimers).
+		ctxWin := line
+		if i > 0 {
+			ctxWin = lines[i-1] + "\n" + ctxWin
+		}
+		if i+1 < len(lines) {
+			ctxWin = ctxWin + "\n" + lines[i+1]
+		}
+		if reReportDisclaimerLine.MatchString(ctxWin) {
+			continue
+		}
+		return true
+	}
+	return false
+}
 
 // ValidateReportAgainstTaxonomy verifies a Markdown report against the task's selected
 // platform taxonomy when StrictTaxonomy or AllowedTaxonomyCategories is active.
@@ -474,23 +776,48 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 	lowerReport := strings.ToLower(report)
 	var issues []string
 
-	// 1. Check that at least one exact entry (Name or CWE+Name) from the SELECTED categories appears in the report.
+	// 0. If the report explicitly declares a taxonomy entry in a metadata line that resolves
+	// to an UNSELECTED category/priority, reject it immediately.
+	for _, m := range reDeclaredTaxonomyLine.FindAllStringSubmatch(report, -1) {
+		if len(m) < 2 {
+			continue
+		}
+		val := strings.TrimSpace(m[1])
+		// Strip Markdown backticks, bold markers, and trailing table pipe / arrow notes.
+		val = strings.Trim(val, "|`* ")
+		if arrow := strings.Index(val, "→"); arrow > 0 {
+			val = strings.TrimSpace(val[:arrow])
+		}
+		if arrow := strings.Index(val, "->"); arrow > 0 {
+			val = strings.TrimSpace(val[:arrow])
+		}
+		if sep := strings.Index(val, "——"); sep > 0 {
+			val = strings.TrimSpace(val[:sep])
+		}
+		val = strings.Trim(val, "|`* ")
+		if res, ok := ResolveTaxonomyEntry(p, val); ok && !res.InSelectedScope {
+			issues = append(issues, fmt.Sprintf(
+				"报告声明的分类条目 %q 属于未选中的 %s 分类 [%s]；若确认属未勾选级别，请改用 triage_finding 标记而不是写入报告",
+				res.Entry.Name, tax.DisplayName, res.Category.Label))
+		}
+	}
+
+	// 1. Check that at least one exact, UNDISCLAIMED entry from the SELECTED categories appears.
 	matchedEntry := false
 	for _, cat := range selected {
 		for _, e := range cat.Entries {
 			nameLow := strings.ToLower(strings.TrimSpace(e.Name))
 			cweLow := strings.ToLower(strings.TrimSpace(e.CWE))
-			if nameLow != "" && strings.Contains(lowerReport, nameLow) {
-				if cweLow == "" || p.Platform != "yeswehack" || strings.Contains(lowerReport, cweLow) {
+			if nameLow != "" && containsUndisclaimedEntry(lowerReport, nameLow) {
+				if cweLow == "" || len(tax.VulnerableParts) == 0 || strings.Contains(lowerReport, cweLow) {
 					matchedEntry = true
 					break
 				}
 			}
-			// For Bugcrowd VRT entries like "Broken Access Control (BAC) > ... [variant]",
-			// also match without the trailing " [variant]"/" [subcategory]" suffix.
-			if p.Platform == "bugcrowd" {
-				trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(nameLow, "[variant]"), "[subcategory]"))
-				if trimmed != "" && strings.Contains(lowerReport, trimmed) {
+			// Also match entries without trailing "[variant]"/"[subcategory]" suffix (e.g. Bugcrowd VRT).
+			trimmed := strings.ToLower(stripTaxonomySuffix(e.Name))
+			if trimmed != "" && trimmed != nameLow && containsUndisclaimedEntry(lowerReport, trimmed) {
+				if cweLow == "" || len(tax.VulnerableParts) == 0 || strings.Contains(lowerReport, cweLow) {
 					matchedEntry = true
 					break
 				}
@@ -505,51 +832,52 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 		for _, c := range selected {
 			catLabels = append(catLabels, c.Label)
 		}
-		if p.Platform == "yeswehack" {
+		if len(tax.VulnerableParts) > 0 {
 			issues = append(issues, fmt.Sprintf(
-				"报告未包含所选 YesWeHack 分类 [%s] 中的精确漏洞名称与对应 CWE 编号（必须逐字保留所选分类中的官方名称和 CWE-XXX）",
-				strings.Join(catLabels, ", ")))
+				"报告未包含所选 %s 分类 [%s] 中的精确漏洞名称与对应 CWE 编号（必须逐字保留所选分类中的官方名称和 CWE-XXX，不得用免责声明/否定句凑匹配）",
+				tax.DisplayName, strings.Join(catLabels, ", ")))
 		} else {
 			issues = append(issues, fmt.Sprintf(
-				"报告未引用所选 %s 分类 [%s] 中的精确 VRT/分类条目名称",
+				"报告未引用所选 %s 分类 [%s] 中的有效（非否定/非免责声明）VRT/分类条目名称",
 				tax.DisplayName, strings.Join(catLabels, ", ")))
 		}
 	}
 
-	// 2. YesWeHack & Intigriti CVSS 3.1 mandatory requirements (plus YesWeHack Vulnerable Part).
-	if p.Platform == "yeswehack" || p.Platform == "intigriti" {
-		if p.Platform == "yeswehack" {
-			matchedPart := false
+	// 2. Schema-driven VulnerablePart validation (e.g. YesWeHack 13 official dropdown options)
+	// strictly on structured metadata lines so generic prose ("path", "header", "others") cannot spoof it.
+	if len(tax.VulnerableParts) > 0 {
+		matchedPart := false
+		for _, m := range reVulnPartMetaLine.FindAllStringSubmatch(report, -1) {
+			if len(m) < 2 {
+				continue
+			}
+			valLow := strings.ToLower(m[1])
 			for _, vp := range tax.VulnerableParts {
-				if strings.Contains(lowerReport, strings.ToLower(vp)) {
+				if strings.Contains(valLow, strings.ToLower(vp)) {
 					matchedPart = true
 					break
 				}
 			}
-			if !matchedPart {
-				issues = append(issues, fmt.Sprintf(
-					"YesWeHack 报告必须注明 Vulnerable Part（从官方 13 个下拉选项中精确选择：%s）",
-					strings.Join(tax.VulnerableParts, " / ")))
+			if matchedPart {
+				break
 			}
 		}
-
-		vec := ExtractCVSS31Vector(report)
-		hasCVSS := vec != ""
-		if !hasCVSS {
-			allMetrics := true
-			for _, re := range reCVSS31Metrics {
-				if !re.MatchString(report) {
-					allMetrics = false
-					break
-				}
-			}
-			hasCVSS = allMetrics
-		}
-		if !hasCVSS {
+		if !matchedPart {
 			issues = append(issues, fmt.Sprintf(
-				"%s 报告必须包含完整的 CVSS 3.1 特征向量（CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:... 或全部 8 项指标 AV/AC/PR/UI/S/C/I/A）",
+				"%s 报告必须在元数据行明确注明 Vulnerable Part（如 `Vulnerable Part: GET Parameter`，从官方选项中精确选择：%s）",
+				tax.DisplayName, strings.Join(tax.VulnerableParts, " / ")))
+		}
+	}
+
+	// 3. Schema-driven CVSS 3.1 mandatory validation for CVSS-scored platforms.
+	// Requires a parseable canonical CVSS:3.1/... vector so mathematical IsCVSSAllowed cannot be bypassed.
+	if tax.ScoringMode == ScoringModeCVSS31 && len(tax.CVSS31Metrics) > 0 {
+		vec := ExtractCVSS31Vector(report)
+		if vec == "" {
+			issues = append(issues, fmt.Sprintf(
+				"%s 报告必须包含可解析的官方 CVSS 3.1 特征向量（CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:...）",
 				tax.DisplayName))
-		} else if vec != "" {
+		} else {
 			if res, err := ParseAndScoreCVSS31(vec, p.Platform); err == nil {
 				if okSev, reason := p.IsCVSSAllowed(res); !okSev {
 					issues = append(issues, fmt.Sprintf(

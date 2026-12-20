@@ -167,8 +167,11 @@ type TaskEvent struct {
 func (d *DB) NewFindingsSince(lastID int64) ([]TaskEvent, error) {
 	rows, err := d.Query(`
 SELECT n.id, t.id, t.description, t.goal, n.payload
-FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
+FROM exploration_nodes n
+JOIN tasks t ON t.exploration_id = n.exploration_id
+LEFT JOIN findings f ON f.node_id = n.id
 WHERE n.kind='finding' AND n.id > $1 AND t.deleted_at IS NULL
+  AND COALESCE(f.status, 'pending') NOT IN ('ignored', 'false_positive', 'duplicate')
 ORDER BY n.id`, lastID)
 	if err != nil {
 		return nil, err

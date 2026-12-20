@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
@@ -30,6 +31,7 @@ type findingAuditCandidate struct {
 	Name           string
 	Severity       string
 	CVSSVector     string
+	TaxonomyEntry  string
 	Summary        string
 	Evidence       string
 	RootCauseKey   string
@@ -39,14 +41,15 @@ type findingAuditCandidate struct {
 }
 
 type findingAuditReport struct {
-	Verdict           string           `json:"verdict"` // pass | quarantine | needs_verification | duplicate | reject_false_positive
-	Score             int              `json:"score"`   // 0..100
-	Reasons           []string         `json:"reasons,omitempty"`
-	SimilarFindingIDs []int64          `json:"similar_finding_ids,omitempty"`
-	RecommendedAction string           `json:"recommended_next_step,omitempty"`
-	CVSS              *db.CVSS31Result `json:"cvss,omitempty"`
-	Quarantined       bool             `json:"quarantined,omitempty"`
-	QuarantineReason  string           `json:"quarantine_reason,omitempty"`
+	Verdict           string                 `json:"verdict"` // pass | quarantine | needs_verification | duplicate | reject_false_positive
+	Score             int                    `json:"score"`   // 0..100
+	Reasons           []string               `json:"reasons,omitempty"`
+	SimilarFindingIDs []int64                `json:"similar_finding_ids,omitempty"`
+	RecommendedAction string                 `json:"recommended_next_step,omitempty"`
+	CVSS              *db.CVSS31Result       `json:"cvss,omitempty"`
+	Taxonomy          *db.TaxonomyResolution `json:"taxonomy,omitempty"`
+	Quarantined       bool                   `json:"quarantined,omitempty"`
+	QuarantineReason  string                 `json:"quarantine_reason,omitempty"`
 }
 
 var placeholderEvidenceValues = map[string]bool{
@@ -65,8 +68,18 @@ var placeholderEvidenceValues = map[string]bool{
 	"-":           true,
 }
 
+func hasProofRoleTrafficRef(refs []db.TrafficRef) bool {
+	for _, r := range refs {
+		role := strings.ToLower(strings.TrimSpace(r.Role))
+		if role == "proof" || role == "verification" {
+			return true
+		}
+	}
+	return false
+}
+
 func hasConcreteProofSignal(evidence, summary string, refs []db.TrafficRef) bool {
-	if len(refs) > 0 {
+	if hasProofRoleTrafficRef(refs) {
 		return true
 	}
 	if hasMechanicalVerification(evidence) {
@@ -74,31 +87,33 @@ func hasConcreteProofSignal(evidence, summary string, refs []db.TrafficRef) bool
 	}
 	comb := strings.ToLower(evidence + "\n" + summary)
 	proofSignals := []string{
-		"curl -", "sqlmap", "nuclei",
+		"sqlmap", "nuclei",
 		"alg\":\"none", "alg': 'none", "alg:none", "access-control-allow-credentials",
 		"collaborator", "interactsh", "dnslog", "169.254.169.254",
-		"<script", "alert(", "onerror=", "onload=", "union select", "root:x:0:0", "uid=0",
+		"union select", "root:x:0:0", "uid=0",
 		"addresssanitizer", "sigsegv", "sigabrt", "sigill", "sigbus", "segmentation fault",
 		"use-after-free", "buffer-overflow", "heap-buffer-overflow", "stack-buffer-overflow",
 		"double-free", "null-dereference", "out-of-bounds", "backtrace",
-		"diff:", "baseline",
 	}
 	for _, sig := range proofSignals {
 		if strings.Contains(comb, sig) {
 			return true
 		}
 	}
-	// Allow concise HTTP JSON/sensitive-data PoCs (e.g. HTTP/1.1 200 OK {"email":...}) without allowing bare 200/403/{
-	hasHTTP := strings.Contains(comb, "http/1.") || strings.Contains(comb, "http/2") || strings.Contains(comb, "status=") || strings.Contains(comb, "200 ok")
+	// Allow concise HTTP JSON/sensitive-data/redirect/diff PoCs without allowing bare 200/403/{ or bare curl
+	hasHTTP := strings.Contains(comb, "http/1.") || strings.Contains(comb, "http/2") ||
+		strings.Contains(comb, "status=") || strings.Contains(comb, "\"status\":") || strings.Contains(comb, "200 ok")
 	if hasHTTP && (strings.Contains(comb, "\"email\"") || strings.Contains(comb, "\"token\"") || strings.Contains(comb, "\"secret\"") ||
-		strings.Contains(comb, "\"password\"") || strings.Contains(comb, "admin") || strings.Contains(comb, "victim")) {
+		strings.Contains(comb, "\"password\"") || strings.Contains(comb, "admin") || strings.Contains(comb, "victim") ||
+		strings.Contains(comb, "besitzerid") || strings.Contains(comb, "location:") ||
+		strings.Contains(comb, "diff:") || strings.Contains(comb, "baseline")) {
 		return true
 	}
 	return false
 }
 
 func isBannerOnlyHeuristic(evidence, summary string, refs []db.TrafficRef) bool {
-	if len(refs) > 0 {
+	if hasProofRoleTrafficRef(refs) {
 		return false
 	}
 	comb := strings.ToLower(evidence + "\n" + summary)
@@ -124,6 +139,91 @@ func isBannerOnlyHeuristic(evidence, summary string, refs []db.TrafficRef) bool 
 		!strings.Contains(comb, "addresssanitizer") &&
 		!strings.Contains(comb, "collaborator interaction") &&
 		!strings.Contains(comb, "uid=0")
+}
+
+var (
+	reStoredTaxonomyTag     = regexp.MustCompile(`(?i)\[Taxonomy:\s*([^|\]]+?)(?:\s*\|[^\]]*)?\]`)
+	reBlockedNoExec         = regexp.MustCompile(`(?i)(has_marker\s*[:=]\s*0|脚本执行.{0,24}(?:未闭环|未达成|被.{0,10}(?:阻断|拦截)|失败)|script\s+execution.{0,24}(?:blocked|not\s+achieved|failed)|waf.{0,30}(?:403|blocked|拦截|阻断).{0,40}(?:not\s+executed|no\s+bypass|未发现可用绕过|未执行|未完成|未闭环)|l3\s+not\s+demonstrated|blocked\s+by\s+waf.{0,30}not\s+executed)`)
+	reBypassSucceeded       = regexp.MustCompile(`(?i)(has_marker\s*[:=]\s*[1-9]|bypass\s+succeeded|waf\s+bypass\s+confirmed|dialog(?:s)?\s*[:=]\s*\[['"]|executed\s+in\s+(?:chromium|browser|dom)|成功绕过\s*waf\s*并执行)`)
+	reRawSocketOnly         = regexp.MustCompile(`(?i)(raw[- ]socket\s+only|only\s+(?:(?:reproducible|triggerable|reachable)\s+)?via\s+raw[- ]socket|browsers?\s+(?:automatically\s+)?(?:percent[- ]?encodes?|encodes?|normalizes?|cannot\s+send)|浏览器(?:自动编码|无法发送|不可达)|仅限原始\s*socket)`)
+	reSourceMapFinding      = regexp.MustCompile(`(?i)(source\s*map|sourcemap|\.js\.map|cwe-540|sourcescontent)`)
+	reNoSecretsFound        = regexp.MustCompile(`(?i)(secret_signals\s*[:=]\s*0|secrets?\s*[:=]\s*0|no\s+(?:live\s+)?secrets?(?:\s+found)?|zero\s+secrets|无密钥|未发现.{0,6}(?:密钥|凭据|secret)|纯源码结构)`)
+	reVerifiedSecretImpact  = regexp.MustCompile(`(?i)(valid(?:ated)?\s+(?:aws|api|cloud|db|admin)\s+(?:key|token|credential)|verified\s+(?:credential|secret|rce|auth\s+bypass)|可用凭据已验证|登录成功|accesskeyid\s*[:=])`)
+	reUUIDNonIterableProof  = regexp.MustCompile(`(?i)(uuid\s*v?4|guid|non-iterable|unguessable|不可枚举|随机\s*uuid|无法枚举)`)
+	reUUIDLeakProven        = regexp.MustCompile(`(?i)(uuid\s+(?:leak|disclos|enumerat)\w*\s+(?:confirmed|verified|proven)|leaked\s+(?:victim'?s?\s+)?uuid|已实证.{0,12}uuid\s*泄露)`)
+	reUUIDNoLeakAdmission   = regexp.MustCompile(`(?i)(未证明.{0,12}(?:枚举|泄露)|未验证.{0,16}(?:uuid|获取面)|no\s+(?:uuid\s+)?(?:leak|enumeration)\s+(?:path|found|proven)|must\s+know\s+(?:the\s+)?victim'?s?\s+uuid)`)
+)
+
+func extractStoredTaxonomyEntry(evidence string) string {
+	if m := reStoredTaxonomyTag.FindStringSubmatch(evidence); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
+}
+
+// evaluateProofConsistency detects unambiguous self-contradictions between a finding's
+// claimed class/taxonomy and its own evidence (works both WITH and WITHOUT a VRT configured).
+// Returns (verdict, quarantine, reason, recommendedAction); empty verdict means consistent.
+func evaluateProofConsistency(c findingAuditCandidate, taxRes *db.TaxonomyResolution) (string, bool, string, string) {
+	claimText := strings.ToLower(strings.TrimSpace(c.VulnClass + " " + c.Name + " " + c.TaxonomyEntry))
+	if taxRes != nil {
+		claimText += " " + strings.ToLower(taxRes.Entry.Name)
+	}
+	evText := strings.TrimSpace(c.Evidence + "\n" + c.Summary)
+	evLow := strings.ToLower(evText)
+
+	// 1. WAF-blocked / unexecuted script or code execution claim (never blocks if a separate bypass succeeded).
+	isExecClaim := strings.Contains(claimText, "xss") || strings.Contains(claimText, "cross-site scripting") ||
+		strings.Contains(claimText, "rce") || strings.Contains(claimText, "command injection") ||
+		strings.Contains(claimText, "ssti") || strings.Contains(claimText, "code execution") ||
+		strings.Contains(claimText, "sqli") || strings.Contains(claimText, "sql injection")
+	if isExecClaim && reBlockedNoExec.MatchString(evText) && !reBypassSucceeded.MatchString(evText) {
+		return "needs_verification", false,
+			"证据明确显示执行被 WAF/网关阻断且尚未完成绕过闭环（如 HAS_MARKER: 0 / 脚本执行未闭环），不能直接按已执行漏洞上报",
+			"请继续用 validate_finding 或变体载荷完成真实绕过与执行验证（或把未闭环线索写入 record_fact）；若仅证明 HTML 标签注入且无脚本执行，请按实际已证实的类别重新定级"
+	}
+
+	// 2. Browser-unreachable / raw-socket-only client-side claim (browsers normalize/encode the syntax).
+	isClientClaim := strings.Contains(claimText, "xss") || strings.Contains(claimText, "cross-site scripting") ||
+		strings.Contains(claimText, "open redirect") || strings.Contains(claimText, "cors") ||
+		strings.Contains(claimText, "client-side")
+	if isClientClaim && reRawSocketOnly.MatchString(evText) && !reBypassSucceeded.MatchString(evText) {
+		return "needs_verification", false,
+			"证据表明该载荷仅在原始 Socket 下触发且现代浏览器会自动编码/无法发送，未构成真实浏览器可利用漏洞",
+			"请验证现代浏览器可直达的复现路径（Headless Chromium 执行证明）；若无法从浏览器触发，改用 record_fact 记录而非 report_finding"
+	}
+
+	// 3. Secret-less public source map / JS bundle disclosure -> Informational (quarantine, never medium/high).
+	if reSourceMapFinding.MatchString(claimText+" "+evLow) && reNoSecretsFound.MatchString(evText) && !reVerifiedSecretImpact.MatchString(evText) {
+		allowsInfo := c.ProgramProfile != nil && c.ProgramProfile.AllowsInformative()
+		if !allowsInfo {
+			return "quarantine", true,
+				"仅暴露公开前端 Source Map / 构建产物且未检出可用密钥或实质安全影响（secret_signals=0），属 Informational / P5 侦察线索，已自动隔离并跳过自动报告",
+				"把还原出的接口与路由写入 record_fact 继续挖掘服务端越权/注入漏洞；仅在验证出真实可用凭据或可利用漏洞后再 report_finding"
+		}
+	}
+
+	// 4. Identifier-model mismatch: claims Iterable Object Identifiers while evidence explicitly
+	// states random UUIDv4 / GUID / non-iterable with no proven leak/enumeration path.
+	if strings.Contains(claimText, "iterable object identifier") && !strings.Contains(claimText, "non-iterable") &&
+		reUUIDNonIterableProof.MatchString(evText) && !reUUIDLeakProven.MatchString(evText) &&
+		(reUUIDNoLeakAdmission.MatchString(evText) || strings.Contains(evLow, "uuid v4") || strings.Contains(evLow, "uuidv4")) {
+		hint := "请改用 Complex Object Identifiers (GUID/UUID) 条目重新分类，或先追查并证明可泄露/枚举受害者 UUID 的利用链后再按 Iterable/Chained 上报"
+		if c.ProgramProfile != nil {
+			if cands := db.LookupTaxonomyEntries(c.ProgramProfile, "IDOR GUID UUID", 3); len(cands) > 0 {
+				var names []string
+				for _, m := range cands {
+					names = append(names, fmt.Sprintf("%s %s (%s)", m.Tag, m.Name, m.CategoryID))
+				}
+				hint = "证据明确说明对象 ID 为随机 UUID/GUID 且未证明枚举或泄露路径，不得套用 Iterable Object Identifiers；候选条目: " + strings.Join(names, "; ")
+			}
+		}
+		return "needs_verification", false,
+			"分类与证据冲突：申报了 Iterable Object Identifiers，但证据显示对象标识符为不可枚举的随机 UUID/GUID 且未证明泄露路径",
+			hint
+	}
+
+	return "", false, "", ""
 }
 
 func normalizeAuditKey(s string) string {
@@ -159,17 +259,42 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 	rep := findingAuditReport{Verdict: "pass", Score: 85}
 
 	platform := ""
+	scoringMode := db.ScoringModeCVSS31
 	if c.ProgramProfile != nil {
 		platform = c.ProgramProfile.Platform
+		scoringMode = c.ProgramProfile.EffectiveScoringMode()
 	}
 	effectiveSev := strings.ToLower(strings.TrimSpace(c.Severity))
 	if normSev, ok := db.NormalizeProgramSeverity(effectiveSev); ok {
 		effectiveSev = normSev
 	}
 
-	// 1. Mathematical FIRST.org CVSS 3.1 evaluation (target-agnostic, zero domain hardcoding).
-	// Whenever a CVSS 3.1 vector is provided (explicitly or embedded in evidence/summary),
-	// its computed Base Score is authoritative over any subjective severity guess.
+	// 1. Resolve platform taxonomy entry (when built-in taxonomy is active) BEFORE CVSS scoring
+	// so taxonomy-priority platforms keep canonical priority authoritative over raw CVSS base scores.
+	rawTaxEntry := strings.TrimSpace(c.TaxonomyEntry)
+	if rawTaxEntry == "" {
+		rawTaxEntry = extractStoredTaxonomyEntry(c.Evidence)
+	}
+	var taxRes *db.TaxonomyResolution
+	hasBuiltInTax := false
+	taxonomyRequired := false
+	if c.ProgramProfile != nil && !c.ProgramProfile.IsZero() {
+		if _, ok := db.GetPlatformTaxonomy(c.ProgramProfile.Platform); ok {
+			hasBuiltInTax = true
+			taxonomyRequired = c.ProgramProfile.StrictTaxonomy || len(c.ProgramProfile.AllowedTaxonomyCategories) > 0
+			if rawTaxEntry != "" {
+				if resolved, ok := db.ResolveTaxonomyEntry(c.ProgramProfile, rawTaxEntry); ok {
+					taxRes = &resolved
+					rep.Taxonomy = taxRes
+				}
+			}
+		}
+	}
+
+	// 2. Mathematical FIRST.org CVSS 3.1 evaluation (target-agnostic, zero domain hardcoding).
+	// On cvss31-authority platforms, computed CVSS score governs severity.
+	// On taxonomy_priority platforms, CVSS 0.0 (zero CIA impact) still quarantines, but raw
+	// CVSS 4.x-6.x CANNOT promote a taxonomy-priority P4/P5 entry into P3.
 	rawVec := strings.TrimSpace(c.CVSSVector)
 	if rawVec == "" {
 		rawVec = db.ExtractCVSS31Vector(c.Evidence + "\n" + c.Summary)
@@ -177,11 +302,16 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 	if rawVec != "" {
 		if res, err := db.ParseAndScoreCVSS31(rawVec, platform); err == nil {
 			rep.CVSS = res
-			effectiveSev = res.InternalSeverity
+			if scoringMode == db.ScoringModeCVSS31 || taxRes == nil || taxRes.CanonicalSeverity == "" {
+				effectiveSev = res.InternalSeverity
+			}
 		}
 	}
+	if taxRes != nil && taxRes.ScoringMode == db.ScoringModeTaxonomyPriority && taxRes.CanonicalSeverity != "" {
+		effectiveSev = taxRes.CanonicalSeverity
+	}
 
-	// 2. Program Profile exclusions (hard reject) and severity-band quarantine (non-destructive).
+	// 3. Program Profile exclusions (hard reject), taxonomy scope check, and severity-band quarantine.
 	if c.ProgramProfile != nil && !c.ProgramProfile.IsZero() {
 		if excluded, reason := c.ProgramProfile.IsVulnClassExcluded(c.VulnClass, c.Name, c.Summary); excluded {
 			rep.Verdict = "reject_false_positive"
@@ -190,9 +320,36 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 			rep.RecommendedAction = "该漏洞类型已被任务 Program Profile 排除，禁止调用 report_finding"
 			return rep
 		}
+		if hasBuiltInTax && rawTaxEntry != "" && taxRes == nil {
+			sugs := db.LookupTaxonomyEntries(c.ProgramProfile, rawTaxEntry+" "+c.VulnClass+" "+c.Name, 5)
+			var lines []string
+			for _, m := range sugs {
+				lines = append(lines, fmt.Sprintf("%s %s (%s)", m.Tag, m.Name, m.CategoryID))
+			}
+			rep.Verdict = "needs_verification"
+			rep.Score = 35
+			rep.Reasons = append(rep.Reasons, fmt.Sprintf("taxonomy_entry %q 不在 %s 官方分类表中", rawTaxEntry, c.ProgramProfile.Platform))
+			if len(lines) > 0 {
+				rep.RecommendedAction = "请先调用 lookup_platform_taxonomy 选择精确条目后重试；候选: " + strings.Join(lines, " | ")
+			} else {
+				rep.RecommendedAction = "请先调用 lookup_platform_taxonomy 检索精确官方条目后重试"
+			}
+			return rep
+		}
+		if taxRes != nil && !taxRes.InSelectedScope {
+			rep.Verdict = "quarantine"
+			rep.Score = 25
+			rep.Quarantined = true
+			rep.QuarantineReason = fmt.Sprintf("平台分类 %q 属于未勾选的 %s（%s）", taxRes.Entry.Name, taxRes.Category.Label, db.PlatformSeverityLabel(platform, effectiveSev))
+			rep.Reasons = append(rep.Reasons, rep.QuarantineReason)
+			rep.RecommendedAction = "已自动隔离留档并跳过自动报告，避免消耗报告额度；若存在可串联的升级路径（如 UUID 泄露或同类端点），可继续升级为允许级别"
+			return rep
+		}
 		var sevAllowed bool
 		var sevReason string
-		if rep.CVSS != nil {
+		if scoringMode == db.ScoringModeTaxonomyPriority && taxRes != nil && taxRes.CanonicalSeverity != "" {
+			sevAllowed, sevReason = c.ProgramProfile.IsSeverityAllowed(taxRes.CanonicalSeverity)
+		} else if rep.CVSS != nil {
 			sevAllowed, sevReason = c.ProgramProfile.IsCVSSAllowed(rep.CVSS)
 		} else {
 			sevAllowed, sevReason = c.ProgramProfile.IsSeverityAllowed(effectiveSev)
@@ -201,7 +358,7 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 			rep.Verdict = "quarantine"
 			rep.Score = 25
 			rep.Quarantined = true
-			if rep.CVSS != nil {
+			if rep.CVSS != nil && !(scoringMode == db.ScoringModeTaxonomyPriority && taxRes != nil && taxRes.CanonicalSeverity != "") {
 				rep.QuarantineReason = fmt.Sprintf("CVSS 3.1 %s 计算得分 %.1f（%s），%s", rep.CVSS.Vector, rep.CVSS.Score, rep.CVSS.PlatformRating, sevReason)
 			} else {
 				rep.QuarantineReason = sevReason
@@ -225,6 +382,22 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 			rep.RecommendedAction = "已隔离留档；仅当实际证明非公开机密性/完整性/可用性影响时才应重新评估"
 			return rep
 		}
+	}
+
+	// 4. Proof-consistency gate (works with OR without a VRT configured): catches self-contradicting
+	// WAF-blocked/unexecuted, browser-unreachable raw-socket-only, secret-less sourcemap, and UUID/Iterable mismatches.
+	if pv, pq, preason, paction := evaluateProofConsistency(c, taxRes); pv != "" {
+		rep.Verdict = pv
+		rep.Quarantined = pq
+		if pq {
+			rep.Score = 20
+			rep.QuarantineReason = preason
+		} else {
+			rep.Score = 35
+		}
+		rep.Reasons = append(rep.Reasons, preason)
+		rep.RecommendedAction = paction
+		return rep
 	}
 
 	normEv := strings.ToLower(strings.TrimSpace(c.Evidence))
@@ -283,6 +456,24 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 		return rep
 	}
 
+	// 5. When strict platform taxonomy is configured, require an explicit taxonomy_entry on new submissions.
+	if taxonomyRequired && rawTaxEntry == "" {
+		sugs := db.LookupTaxonomyEntries(c.ProgramProfile, c.VulnClass+" "+c.Name, 5)
+		var lines []string
+		for _, m := range sugs {
+			lines = append(lines, fmt.Sprintf("%s %s (%s)", m.Tag, m.Name, m.CategoryID))
+		}
+		rep.Verdict = "needs_verification"
+		rep.Score = 40
+		rep.Reasons = append(rep.Reasons, fmt.Sprintf("当前任务启用了 %s 严格分类校验，report_finding 必须传 taxonomy_entry 参数", c.ProgramProfile.Platform))
+		if len(lines) > 0 {
+			rep.RecommendedAction = "请先调用 lookup_platform_taxonomy 确认精确条目并传入 taxonomy_entry；候选: " + strings.Join(lines, " | ")
+		} else {
+			rep.RecommendedAction = "请先调用 lookup_platform_taxonomy 查询并传入精确的 taxonomy_entry"
+		}
+		return rep
+	}
+
 	sev := strings.ToLower(strings.TrimSpace(c.Severity))
 	if (sev == db.SeverityCritical || sev == db.SeverityHigh) && len(c.TrafficRefs) > 0 {
 		hasProof := false
@@ -326,6 +517,7 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 		"name":         str("候选漏洞名称"),
 		"severity":       str("critical|high|medium|low"),
 		"cvss_vector":    str("可选：官方 FIRST.org CVSS 3.1 基础向量"),
+		"taxonomy_entry": str("可选（启用平台 VRT/分类表时必填）：lookup_platform_taxonomy 返回的官方精确条目名称"),
 		"summary":        str("候选漏洞摘要"),
 		"evidence":       str("候选证据/PoC/命令输出"),
 		"root_cause_key": str("可选：同根因去重短标识"),
@@ -336,9 +528,10 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 			FindingID    json.RawMessage   `json:"finding_id"`
 			VulnClass    string            `json:"vulnclass"`
 			Name         string            `json:"name"`
-			Severity     string            `json:"severity"`
-			CVSSVector   string            `json:"cvss_vector"`
-			Summary      string            `json:"summary"`
+			Severity      string            `json:"severity"`
+			CVSSVector    string            `json:"cvss_vector"`
+			TaxonomyEntry string            `json:"taxonomy_entry"`
+			Summary       string            `json:"summary"`
 			Evidence     string            `json:"evidence"`
 			RootCauseKey string            `json:"root_cause_key"`
 			AssetIDs     []json.RawMessage `json:"asset_ids"`
@@ -389,6 +582,8 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 				VulnClass:      f.VulnClass,
 				Name:           f.Name,
 				Severity:       f.Severity,
+				CVSSVector:     a.CVSSVector,
+				TaxonomyEntry:  a.TaxonomyEntry,
 				Summary:        f.Summary,
 				Evidence:       f.Evidence,
 				RootCauseKey:   f.RootCauseKey,

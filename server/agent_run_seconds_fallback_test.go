@@ -4,22 +4,46 @@ import (
 	"testing"
 )
 
-// agentRunSeconds 在读不到 DB / 读不到行时的兜底值必须是 1200（= 种子默认），
-// 不能是 3600。
-//
-// 回归背景（2026-10-21）：兜底值曾是 3600。DB 读失败时所有 agent 的单次
-// run 预算一起涨到 1 小时——而 3600s 实测出来的正是「4 个意图跑满一小时、
-// 4.1 小时机时、零事实产出」。兜底值的作用恰恰是「DB 出问题时别让事情
-// 变得更糟」，所以它必须跟种子默认走，不能跟「曾经有人改过的值」走。
+// agentRunSeconds 在读不到 DB / 读不到行时的兜底值必须是 DefaultAgentRunSeconds（3600 = 1 小时种子默认），
+// 正数上限由 MaxAgentRunSeconds（7200 = 2 小时）夹逼，显式 0（不限时）保留不变。
 func TestAgentRunSecondsFallbackMatchesSeedDefault(t *testing.T) {
-	// 无 DB 的 Server：读不到任何配置 → 落到兜底。
 	s := &Server{}
 	got := s.agentRunSeconds("worker")
-	if got != 1200 {
-		t.Errorf("agentRunSeconds 兜底 = %d, want 1200（必须与种子默认一致）", got)
+	if got != DefaultAgentRunSeconds {
+		t.Errorf("agentRunSeconds 兜底 = %d, want %d（必须与 1 小时种子默认一致）", got, DefaultAgentRunSeconds)
 	}
-	// 兜底值也不能是「不限时」——那等于把预算整个关掉。
 	if got == 0 {
 		t.Error("兜底值不能是 0（不限时）")
+	}
+}
+
+func TestClampAgentRunSeconds(t *testing.T) {
+	cases := []struct {
+		in   int
+		want int
+	}{
+		{-10, 0},
+		{0, 0},
+		{1800, 1800},
+		{3600, 3600},
+		{7200, 7200},
+		{7201, MaxAgentRunSeconds},
+		{86400, MaxAgentRunSeconds},
+	}
+	for _, tc := range cases {
+		if got := clampAgentRunSeconds(tc.in); got != tc.want {
+			t.Errorf("clampAgentRunSeconds(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestMergeAllRunsPreservesDistinctTaskIDs(t *testing.T) {
+	merged := mergeAllRuns([]triggeredRun{
+		{agentKey: "reporter", taskID: 11, message: "finding A"},
+		{agentKey: "reporter", taskID: 22, message: "finding B"},
+		{agentKey: "reporter", taskID: 11, message: "finding C"},
+	})
+	if len(merged.taskIDs) != 2 || merged.taskIDs[0] != 11 || merged.taskIDs[1] != 22 {
+		t.Fatalf("expected distinct taskIDs [11 22], got %v", merged.taskIDs)
 	}
 }

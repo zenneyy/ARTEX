@@ -2461,12 +2461,89 @@ func (t *ToolSet) scopeGuardError(ids []int64) string {
 	return fmt.Sprintf("授权边界守卫拒绝写回：目标资产超出本任务自有范围（source=%s, foreign=%s）；请先在规划端核实归属后写回。", label(source), label(foreign))
 }
 
+func (t *ToolSet) lookupPlatformTaxonomy() actool.CoreTool {
+	return readTool(
+		"lookup_platform_taxonomy",
+		"查询当前任务选定平台（Bugcrowd VRT / YesWeHack / Intigriti）的真实漏洞分类与条目，返回匹配条目及 [ALLOWED]/[DISALLOWED] 范围状态、规范优先级（如 P1–P5）和评分模式（taxonomy_priority / cvss31）。调用 report_finding 之前应先调用此工具确认精确 taxonomy_entry，避免误报未勾选档位或用错变体。",
+		obj(map[string]any{
+			"query":    str("漏洞关键词、漏洞类别、CWE 或特征（例如 IDOR、UUID、XSS、Reflected、source map、SSRF、CWE-79）"),
+			"platform": str("可选：当任务未配置 Program Profile 时指定平台（bugcrowd|yeswehack|intigriti）；任务已配置时自动使用任务平台"),
+			"limit":    map[string]any{"type": "integer", "description": "最多返回条数（默认 15，上限 30）"},
+		}, "query"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Query    string `json:"query"`
+				Platform string `json:"platform"`
+				Limit    int    `json:"limit"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
+			effProfile := t.programProfile
+			if effProfile == nil && t.taskID > 0 {
+				effProfile = GetTaskProgramProfile(t.taskID)
+			}
+			platform := strings.TrimSpace(a.Platform)
+			var allowedCats []string
+			scoringMode := db.ScoringModeCVSS31
+			if effProfile != nil && !effProfile.IsZero() {
+				if effProfile.Platform != "" {
+					platform = effProfile.Platform
+				}
+				allowedCats = effProfile.AllowedTaxonomyCategories
+				scoringMode = effProfile.EffectiveScoringMode()
+			}
+			lookupProf := effProfile
+			if lookupProf == nil || lookupProf.Platform == "" {
+				lookupProf = &db.ProgramProfile{
+					Platform:                  platform,
+					AllowedTaxonomyCategories: allowedCats,
+				}
+			}
+			tax, ok := db.GetPlatformTaxonomy(lookupProf.Platform)
+			if !ok || tax == nil {
+				return jsonResult(map[string]any{
+					"platform":     lookupProf.Platform,
+					"scoring_mode": scoringMode,
+					"has_taxonomy": false,
+					"note":         "当前任务未启用内置 VRT 分类目录（如 HackerOne 或未指定平台），按 FIRST.org CVSS 3.1 实际 C/I/A 影响定级；report_finding 无需填写 taxonomy_entry。",
+				})
+			}
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 15
+			}
+			if limit > 30 {
+				limit = 30
+			}
+			matches := db.LookupTaxonomyEntries(lookupProf, a.Query, limit)
+			guidance := "请选择最精确匹配实际已验证条件的条目（例如对象标识为不可枚举 UUIDv4 时应选 Non-Iterable / Complex Object Identifiers 变体而非 Iterable）。"
+			if tax.ScoringMode == db.ScoringModeTaxonomyPriority {
+				guidance += " 当前平台采用 taxonomy_priority 模式：VRT 条目对应的规范优先级（P1–P5）为权威级别，不可用原始 CVSS 4.x–6.x 强行抬升。"
+			} else {
+				guidance += " 当前平台采用 cvss31 模式：须同时满足已选分类范围与 FIRST.org CVSS 3.1 实测分数档位。"
+			}
+			return jsonResult(map[string]any{
+				"platform":           tax.Platform,
+				"display_name":       tax.DisplayName,
+				"scoring_mode":       tax.ScoringMode,
+				"has_taxonomy":       true,
+				"allowed_categories": allowedCats,
+				"count":              len(matches),
+				"matches":            matches,
+				"guidance":           guidance,
+			})
+		},
+	)
+}
+
 func (t *ToolSet) addFinding() actool.CoreTool {
-	return rawWriteTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
+	return rawWriteTool("report_finding", "记录确认的漏洞，用 evidence 提供命令输出、日志等可验证证据。若任务配置了平台 VRT/分类（Bugcrowd/YesWeHack/Intigriti），请先调 lookup_platform_taxonomy 确认精确条目并传入 taxonomy_entry。任务上下文传当前 intent_id。返回的 finding_id 是独立漏洞记录 ID，finding_node_id 是探索节点 ID（第一行保留该节点编号）。", obj(map[string]any{
 		"vulnclass": str("漏洞类别"), "name": str("漏洞名称"), "severity": str("critical|high|medium|low"), "summary": str("发现摘要"),
 		"intent_id": idp("当前任务的意图 id"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "受影响资产 id"},
 		"evidence":         str("证据/PoC 文本"),
-		"cvss_vector":      str("推荐填写（YesWeHack/Intigriti 必填）：官方 FIRST.org CVSS 3.1 基础向量（如 CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N）；系统将按数学公式计算精确分数与平台档位，C:N/I:N/A:N（0.0）将自动隔离"),
+		"taxonomy_entry":   str("当任务配置了 Bugcrowd/YesWeHack/Intigriti 平台分类时必填：由 lookup_platform_taxonomy 返回的精确官方条目名（例如 Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > Modify Sensitive Information(Iterable Object Identifiers) 或 IDOR (Insecure Direct Object Reference)）"),
+		"cvss_vector":      str("推荐填写（YesWeHack/Intigriti/HackerOne 必填）：官方 FIRST.org CVSS 3.1 基础向量（如 CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N）；C:N/I:N/A:N（0.0）将自动隔离。Bugcrowd 等 taxonomy_priority 平台以 VRT 规范优先级为准，不可用 CVSS 抬升 P4/P5"),
 		"root_cause_key":   str("可选：跨端点标识同一根因的稳定短标识"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
@@ -2474,6 +2551,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 	}, "vulnclass", "severity", "summary"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass, Name, Severity, Summary, Evidence string
+			TaxonomyEntry                                string            `json:"taxonomy_entry"`
 			CVSSVector                                   string            `json:"cvss_vector"`
 			RootCauseKey                                 string            `json:"root_cause_key"`
 			IntentID                                     json.RawMessage   `json:"intent_id"`
@@ -2517,6 +2595,14 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if effProfile != nil {
 			platform = effProfile.Platform
 		}
+		if effProfile != nil && !effProfile.IsZero() {
+			if excluded, reason := effProfile.IsVulnClassExcluded(a.VulnClass, a.Name, a.Summary); excluded {
+				return actool.Errorf("report_finding 被 Program Profile 漏洞分类门控拦截：" + reason), nil
+			}
+		}
+
+		// Parse CVSS 3.1 vector first so we know its exact score (e.g. 0.0), but apply
+		// taxonomy resolution BEFORE deciding whether CVSS may set internal severity.
 		var cvssRes *db.CVSS31Result
 		rawVec := strings.TrimSpace(a.CVSSVector)
 		explicitVec := rawVec != ""
@@ -2531,34 +2617,98 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				}
 			} else {
 				cvssRes = res
-				a.Severity = res.InternalSeverity
-				if !strings.Contains(strings.ToUpper(a.Evidence), res.Vector) {
-					cvssLine := fmt.Sprintf("[CVSS 3.1: %s | Score: %.1f (%s)]", res.Vector, res.Score, res.PlatformRating)
-					if strings.TrimSpace(a.Evidence) == "" {
-						a.Evidence = cvssLine
-					} else {
-						a.Evidence = strings.TrimSpace(a.Evidence) + "\n" + cvssLine
+			}
+		}
+
+		// Pre-Reporter platform taxonomy resolution (zero platform hardcoding; driven by PlatformTaxonomy).
+		var taxRes *db.TaxonomyResolution
+		rawTaxEntry := strings.TrimSpace(a.TaxonomyEntry)
+		if rawTaxEntry == "" {
+			rawTaxEntry = extractStoredTaxonomyEntry(a.Evidence)
+		}
+		if effProfile != nil {
+			if _, hasTax := db.GetPlatformTaxonomy(effProfile.Platform); hasTax {
+				isZeroImpact := a.Severity == "info" || (cvssRes != nil && cvssRes.Score <= 0.0)
+				if rawTaxEntry != "" {
+					resolved, ok := db.ResolveTaxonomyEntry(effProfile, rawTaxEntry)
+					if !ok {
+						matches := db.LookupTaxonomyEntries(effProfile, rawTaxEntry, 6)
+						var sug []string
+						for _, m := range matches {
+							sug = append(sug, fmt.Sprintf("%s %s (%s)", m.Tag, m.Name, m.CategoryLabel))
+						}
+						msg := fmt.Sprintf("taxonomy_entry %q 不存在于 %s 官方分类目录中。请先调用 lookup_platform_taxonomy 查询并传入精确条目名。", rawTaxEntry, effProfile.Platform)
+						if len(sug) > 0 {
+							msg += " 候选匹配：" + strings.Join(sug, " ; ")
+						}
+						return actool.Errorf(msg), nil
 					}
+					taxRes = &resolved
+					taxLine := fmt.Sprintf("[Taxonomy: %s | Category: %s]", taxRes.Entry.Name, taxRes.Category.Label)
+					if !strings.Contains(strings.ToLower(a.Evidence), strings.ToLower(taxRes.Entry.Name)) {
+						if strings.TrimSpace(a.Evidence) == "" {
+							a.Evidence = taxLine
+						} else {
+							a.Evidence = strings.TrimSpace(a.Evidence) + "\n" + taxLine
+						}
+					}
+					if taxRes.ScoringMode == db.ScoringModeTaxonomyPriority && taxRes.CanonicalSeverity != "" {
+						a.Severity = taxRes.CanonicalSeverity
+					}
+				} else if !isZeroImpact && (effProfile.StrictTaxonomy || len(effProfile.AllowedTaxonomyCategories) > 0) {
+					matches := db.LookupTaxonomyEntries(effProfile, a.VulnClass+" "+a.Name, 6)
+					var sug []string
+					for _, m := range matches {
+						sug = append(sug, fmt.Sprintf("%s %s (%s)", m.Tag, m.Name, m.CategoryLabel))
+					}
+					msg := fmt.Sprintf("当前任务启用了 %s 平台分类门控，report_finding 必须传入精确 taxonomy_entry。请先调用 lookup_platform_taxonomy 核实真实条目（含 [ALLOWED]/[DISALLOWED] 标记）。", effProfile.Platform)
+					if len(sug) > 0 {
+						msg += " 候选参考：" + strings.Join(sug, " ; ")
+					}
+					return actool.Errorf(msg), nil
+				}
+			}
+		}
+
+		// Apply CVSS 3.1 internal severity ONLY when not governed by a canonical taxonomy_priority entry
+		// (mathematical 0.0 / C:N/I:N/A:N always downgrades to info/P5 regardless of platform).
+		if cvssRes != nil {
+			if cvssRes.Score <= 0.0 {
+				a.Severity = "info"
+			} else if taxRes == nil || taxRes.ScoringMode != db.ScoringModeTaxonomyPriority || taxRes.CanonicalSeverity == "" {
+				a.Severity = cvssRes.InternalSeverity
+			}
+			if !strings.Contains(strings.ToUpper(a.Evidence), cvssRes.Vector) {
+				cvssLine := fmt.Sprintf("[CVSS 3.1: %s | Score: %.1f (%s)]", cvssRes.Vector, cvssRes.Score, cvssRes.PlatformRating)
+				if strings.TrimSpace(a.Evidence) == "" {
+					a.Evidence = cvssLine
+				} else {
+					a.Evidence = strings.TrimSpace(a.Evidence) + "\n" + cvssLine
 				}
 			}
 		}
 
 		quarantined := false
 		quarantineReason := ""
-		if effProfile != nil && !effProfile.IsZero() {
-			if excluded, reason := effProfile.IsVulnClassExcluded(a.VulnClass, a.Name, a.Summary); excluded {
-				return actool.Errorf("report_finding 被 Program Profile 漏洞分类门控拦截：" + reason), nil
-			}
+		if taxRes != nil && !taxRes.InSelectedScope {
+			quarantined = true
+			quarantineReason = fmt.Sprintf("平台分类 %q (%s) 不在当前 Program Profile 已勾选范围内", taxRes.Entry.Name, taxRes.Category.Label)
+		}
+		if !quarantined && effProfile != nil && !effProfile.IsZero() {
 			var okSev bool
 			var reason string
-			if cvssRes != nil {
+			if effProfile.EffectiveScoringMode() == db.ScoringModeTaxonomyPriority {
+				okSev, reason = effProfile.IsSeverityAllowed(a.Severity)
+			} else if cvssRes != nil {
 				okSev, reason = effProfile.IsCVSSAllowed(cvssRes)
 			} else {
 				okSev, reason = effProfile.IsSeverityAllowed(a.Severity)
 			}
 			if !okSev {
 				quarantined = true
-				if cvssRes != nil {
+				if effProfile.EffectiveScoringMode() == db.ScoringModeTaxonomyPriority && taxRes != nil {
+					quarantineReason = fmt.Sprintf("平台 VRT 条目 %q 规范优先级为 %s（%s），%s", taxRes.Entry.Name, taxRes.Category.Label, db.PlatformSeverityLabel(platform, a.Severity), reason)
+				} else if cvssRes != nil {
 					quarantineReason = fmt.Sprintf("CVSS 3.1 %s 计算得分 %.1f（%s），%s", cvssRes.Vector, cvssRes.Score, cvssRes.PlatformRating, reason)
 				} else {
 					quarantineReason = reason
@@ -2573,6 +2723,29 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				} else {
 					quarantineReason = "Informative / P5 级别（无实质安全影响）"
 				}
+			}
+		}
+		// Self-contradicting claim / proof-consistency gate (works with or without VRT and with or without findingAuditor).
+		if consVerdict, consQuar, consReason, consGuidance := evaluateProofConsistency(findingAuditCandidate{
+			TaskID:         t.taskID,
+			VulnClass:      a.VulnClass,
+			Name:           a.Name,
+			Severity:       a.Severity,
+			TaxonomyEntry:  rawTaxEntry,
+			CVSSVector:     a.CVSSVector,
+			Summary:        a.Summary,
+			Evidence:       a.Evidence,
+			ProgramProfile: effProfile,
+		}, taxRes); consVerdict != "" {
+			switch consVerdict {
+			case "quarantine":
+				if consQuar {
+					a.Severity = "info"
+					quarantined = true
+					quarantineReason = consReason
+				}
+			case "needs_verification":
+				return actool.Errorf(fmt.Sprintf("report_finding 证据一致性校验未通过：%s。%s", consReason, consGuidance)), nil
 			}
 		}
 		if !quarantined {
@@ -2626,10 +2799,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			matched, total := ledger.VerifyEvidence(a.Evidence)
 			switch evidenceVerdict(matched, total) {
 			case "none":
-				if verifyMode == EvidenceVerifyBlock && !quarantined && (a.Severity == "critical" || a.Severity == "high") {
+				if verifyMode == EvidenceVerifyBlock && !quarantined && (a.Severity == "critical" || a.Severity == "high" || a.Severity == "medium") {
 					return actool.Errorf(fmt.Sprintf(
 						"证据逐字回验未通过：evidence 里没有任何一行能在本次工具输出中找到出处（已比对 %d 行有效内容）。"+
-							"critical/high 必须带本会话真实命令输出：请把工具回显中的关键行原样粘进 evidence（命令 + 输出特征），"+
+							"critical/high/medium 必须带本会话真实命令输出：请把工具回显中的关键行原样粘进 evidence（命令 + 输出特征），"+
 							"或改用 record_fact 记为待验证线索。", total)), nil
 				}
 				verifyNote = fmt.Sprintf("⚠️ 证据出处核对：0/%d 行可在本次工具输出中逐字找到——报告读者将无法复核，建议补粘命令与输出原文。", total)
@@ -2659,6 +2832,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				VulnClass:      a.VulnClass,
 				Name:           a.Name,
 				Severity:       a.Severity,
+				TaxonomyEntry:  rawTaxEntry,
 				CVSSVector:     a.CVSSVector,
 				Summary:        a.Summary,
 				Evidence:       a.Evidence,
@@ -2735,16 +2909,17 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		result := struct {
 			*db.RecordedFinding
-			EvidenceStatus   string              `json:"evidence_status"`
-			EvidenceNote     string              `json:"evidence_note,omitempty"`
-			ChainIntentID    int64               `json:"chain_intent_id,omitempty"`
-			ChainNote        string              `json:"chain_note,omitempty"`
-			SRCReview        *EvidenceReview     `json:"src_review,omitempty"`
-			Audit            *findingAuditReport `json:"audit,omitempty"`
-			CVSS             *db.CVSS31Result    `json:"cvss,omitempty"`
-			Quarantined      bool                `json:"quarantined,omitempty"`
-			QuarantineReason string              `json:"quarantine_reason,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound", EvidenceNote: normalizedNote, SRCReview: &review, Audit: auditRep, CVSS: cvssRes, Quarantined: quarantined, QuarantineReason: quarantineReason}
+			EvidenceStatus   string                 `json:"evidence_status"`
+			EvidenceNote     string                 `json:"evidence_note,omitempty"`
+			ChainIntentID    int64                  `json:"chain_intent_id,omitempty"`
+			ChainNote        string                 `json:"chain_note,omitempty"`
+			SRCReview        *EvidenceReview        `json:"src_review,omitempty"`
+			Audit            *findingAuditReport    `json:"audit,omitempty"`
+			CVSS             *db.CVSS31Result       `json:"cvss,omitempty"`
+			Taxonomy         *db.TaxonomyResolution `json:"taxonomy,omitempty"`
+			Quarantined      bool                   `json:"quarantined,omitempty"`
+			QuarantineReason string                 `json:"quarantine_reason,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", EvidenceNote: normalizedNote, SRCReview: &review, Audit: auditRep, CVSS: cvssRes, Taxonomy: taxRes, Quarantined: quarantined, QuarantineReason: quarantineReason}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
 			result.EvidenceNote = "漏洞已保存，未绑定流量。TCP/无包情形可正常继续；若已有核实的 HTTP 流量，请用可用的 bind_finding_traffic 或漏洞页面补绑，再完成证据交接。不要重复创建漏洞。"
@@ -2761,21 +2936,23 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 			result.EvidenceNote += verifyNote
 		}
-		if !recorded.Duplicate && !quarantined {
-			if cid, note := t.dispatchChainIntent(a.VulnClass, a.Name, a.Summary, a.Severity,
+		// Allow genuine P4/low enablers (e.g. non-iterable UUIDv4 IDOR) to dispatch an escalation chain intent
+		// even when quarantined from Reporter so ARTEX automatically hunts P4 → P3/P2/P1 upgrades while spending $0 on Reporter.
+		if !recorded.Duplicate && (!quarantined || storedSeverity == db.SeverityLow) {
+			if cid, note := t.dispatchChainIntent(a.VulnClass, a.Name, a.Summary, storedSeverity,
 				pidList(a.AssetIDs), recorded.NodeID, pid(a.IntentID), review.Missing); cid > 0 || note != "" {
 				result.ChainIntentID = cid
 				result.ChainNote = note
 			}
 		}
-		if !recorded.Duplicate && !quarantined && (a.Severity == "critical" || a.Severity == "high") {
+		if !recorded.Duplicate && !quarantined && (storedSeverity == "critical" || storedSeverity == "high" || storedSeverity == "medium") {
 			if marker := ValidateVerifiedMarker(t.taskID, a.Evidence, ledger); marker != "" {
 				if CapturePlaybookFn != nil && t.taskID > 0 && recorded.FindingID > 0 {
 					if pbID, pbErr := CapturePlaybookFn(t.taskID, recorded.FindingID, marker); pbErr == nil && pbID > 0 {
 						result.EvidenceNote += fmt.Sprintf(" ✅ 成功链路已沉淀为 playbook #%d（同类目标将自动参考）。", pbID)
 					}
 				}
-				if n, vnote := DispatchVariantIntents(t, a.VulnClass, a.Severity, a.Evidence,
+				if n, vnote := DispatchVariantIntents(t, a.VulnClass, storedSeverity, a.Evidence,
 					recorded.NodeID, pid(a.IntentID), pidList(a.AssetIDs)); n > 0 && vnote != "" {
 					result.EvidenceNote += " " + vnote
 				}
@@ -3543,10 +3720,11 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// Exploit Capability & Chaining Tools
 		t.recordPrimitive(),
 		t.resolveChains(),
-		// report_finding + audit_finding / triage_finding：规划态势研判与去误报/分诊工具。
+		// report_finding + audit_finding / triage_finding / lookup_platform_taxonomy：规划态势研判与去误报/分诊工具。
 		t.addFinding(),
 		t.auditFinding(),
 		t.triageFinding(),
+		t.lookupPlatformTaxonomy(),
 		// list_companies：查看企业列表 + scope + 资产数（拿 company_id / 理解归属范围）。
 		t.listCompanies(),
 		// list_assets：规划时按 DSL 检索全资产库（配合 list_untested_assets 的"范围内未测"视角，

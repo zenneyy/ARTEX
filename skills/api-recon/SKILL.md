@@ -464,8 +464,8 @@ Vue/React 单页应用的 dist 产物常把 sourcemap 一起发上线——`.js.
    与接口/路由清单（http URL、`/api/**`、vue-router path）。
 
 **结论口径**：
-- map 命中且 sourcesContent 可还原 = CWE-540 **high**（L3：拿到原始源码）；
-- 还原内容里有**真实可用凭据**（AK/SK 能调通、私钥能解密）= **critical**；
+- 仅公开前端 map/sourcesContent 且无真实可用凭据（`secret_signals: 0`）= **侦察线索（P5/Informative）**：写入 `record_fact` 提取全部隐藏路由/接口/参数并转入 `api_contract` / `api-security-testing` 深测，不要直接报 high/medium；
+- 还原内容里有**真实可用凭据**（AK/SK 能调通、私钥能解密、有效服务 Token）= 按实证影响报 **high / critical**；
 - 只有压缩后 JS 无 map：从 chunk 里抽 `baseURL`/`/api/**`/路由进契约清单
   （接 `api_contract` / `api-security-testing`）。
 

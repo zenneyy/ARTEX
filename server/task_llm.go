@@ -628,6 +628,12 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
+	wk.SetBudgetResolver(func(agentKey string) (int, time.Duration) {
+		if strings.TrimSpace(agentKey) == "" {
+			agentKey = "worker"
+		}
+		return s.agentMaxTurns(agentKey), time.Duration(s.agentRunSeconds(agentKey)) * time.Second
+	})
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetProxyAuth(s.m.AuthenticatedProxyAddr())
 	wk.SetWebSearch(s.webSearchFor("worker"))
@@ -646,6 +652,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	pl.SetVision(plannerRuntime.vision)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
+	pl.SetRunTimeout(time.Duration(s.agentRunSeconds("planner")) * time.Second)
+	pl.SetBudgetResolver(func() (int, time.Duration) {
+		return s.agentMaxTurns("planner"), time.Duration(s.agentRunSeconds("planner")) * time.Second
+	})
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())

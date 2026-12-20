@@ -26,7 +26,8 @@ func TestValidateFindingEvidence(t *testing.T) {
 		{"high-short", "high", strings.Repeat("证", 119), true},
 		{"high-exact", "high", mid, false},
 		{"high-uppercase", " HIGH ", mid, false},
-		{"medium-short", "medium", "一句话说明", false},
+		{"medium-short", "medium", "一句话说明", true},
+		{"medium-exact", "medium", strings.Repeat("据", 80), false},
 		{"low-empty", "low", "", false},
 		{"unknown-passthrough", "unknown", "", false},
 	}

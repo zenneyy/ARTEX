@@ -319,7 +319,7 @@ func DispatchVariantIntents(ts *ToolSet, vulnClass, severity, evidence string, f
 	if VariantIntentsEnabledFn == nil || !VariantIntentsEnabledFn() {
 		return 0, ""
 	}
-	if severity != "critical" && severity != "high" {
+	if severity != "critical" && severity != "high" && severity != "medium" {
 		return 0, ""
 	}
 	if FindingAssetInfoFn == nil || SimilarEndpointsFn == nil || ts == nil {

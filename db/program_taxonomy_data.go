@@ -4,6 +4,7 @@ func yesWeHackTaxonomy() PlatformTaxonomy {
 	return PlatformTaxonomy{
 		Platform:    "yeswehack",
 		DisplayName: "YesWeHack",
+		ScoringMode: ScoringModeCVSS31,
 		DefaultSelectedIDs: []string{
 			"A", "B", "C", "D", "E",
 		},
@@ -199,6 +200,7 @@ func bugcrowdTaxonomy() PlatformTaxonomy {
 	return PlatformTaxonomy{
 		Platform:           "bugcrowd",
 		DisplayName:        "Bugcrowd VRT",
+		ScoringMode:        ScoringModeTaxonomyPriority,
 		DefaultSelectedIDs: []string{"P1", "P2", "P3"},
 		Categories: []TaxonomyCategory{
 			{
@@ -636,6 +638,7 @@ func intigritiTaxonomy() PlatformTaxonomy {
 	return PlatformTaxonomy{
 		Platform:    "intigriti",
 		DisplayName: "Intigriti",
+		ScoringMode: ScoringModeCVSS31,
 		CVSS31Metrics: []CVSSMetric{
 			{Code: "AV", Name: "Attack Vector", Values: []string{"Network", "Adjacent", "Local", "Physical"}},
 			{Code: "AC", Name: "Attack Complexity", Values: []string{"Low", "High"}},

@@ -50,6 +50,7 @@ func (s *Server) recoverEmptyReportsOnce() {
 SELECT f.id, f.node_id, f.severity, left(f.name, 80), f.task_id
 FROM findings f JOIN tasks t ON t.id = f.task_id
 WHERE length(f.report) = 0 AND t.deleted_at IS NULL
+  AND COALESCE(f.status, 'pending') NOT IN ('ignored', 'false_positive', 'duplicate')
   AND f.created_at > now() - interval '7 days'
   -- 只补「确实断掉」的：20 分钟内的新漏洞，触发式 reporter 可能正在写，别重复唤起
   AND f.created_at < now() - interval '20 minutes'

@@ -29,7 +29,7 @@ const (
 
 var dimensionAliases = map[string]string{
 	"recon": "recon", "reconnaissance": "recon", "侦察": "recon", "信息收集": "recon",
-	"authz": "authz", "authorization": "authz", "idor": "authz", "越权": "authz", "权限": "authz",
+	"authz": "authz", "authorization": "authz", "idor": "authz", "bola": "authz", "bfla": "authz", "bac": "authz", "越权": "authz", "权限": "authz", "跨账号": "authz",
 	"injection": "injection", "sqli": "injection", "ssti": "injection", "注入": "injection",
 	"xss": "xss", "dom-xss": "xss", "stored-xss": "xss", "reflected-xss": "xss", "跨站脚本": "xss",
 	"upload": "upload", "上传": "upload", "文件上传": "upload",
@@ -66,7 +66,7 @@ var dimensionInferRules = []struct {
 	{dimXSS, []string{"xss", "dom xss", "stored xss", "跨站脚本", "cswsh"}},
 	{dimInjection, []string{"注入", "sqli", "sql", "越权参数", "injection"}},
 	{dimDataExport, []string{"取数", "导出", "批量数据", "未授权读", "数据面", "export", "dump"}},
-	{dimAuthz, []string{"越权", "idor", "权限绕过", "未授权访问", "authz"}},
+	{dimAuthz, []string{"越权", "idor", "bola", "bfla", "跨账号", "权限绕过", "未授权访问", "authz"}},
 	{dimRecon, []string{"侦察", "枚举", "扫描", "指纹", "目录", "子域", "端口", "recon"}},
 }
 

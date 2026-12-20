@@ -154,8 +154,13 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 			}
 		}
 		if len(list) > 0 {
-			b.WriteString("\n- **允许上报严重度范围（平台原生档位）**：" + strings.Join(list, ", ") +
-				"；数学计算的 CVSS 3.1 分数若为 0.0 或超出上述勾选范围，将被自动隔离并跳过自动报告。")
+			if p.EffectiveScoringMode() == db.ScoringModeTaxonomyPriority {
+				b.WriteString("\n- **允许上报严重度范围（平台原生档位 · taxonomy_priority 模式）**：" + strings.Join(list, ", ") +
+					"；本平台以精确 VRT 条目对应的规范优先级（P1–P5）为权威级别，不可用原始 CVSS 4.x–6.x 抬升未勾选的 P4/P5 条目；超出上述勾选范围的条目将被自动隔离并跳过自动报告（低危跳板将自动派发升级链继续深挖）。")
+			} else {
+				b.WriteString("\n- **允许上报严重度范围（平台原生档位 · cvss31 模式）**：" + strings.Join(list, ", ") +
+					"；数学计算的 CVSS 3.1 分数若为 0.0 或超出上述勾选范围，将被自动隔离并跳过自动报告。")
+			}
 		}
 	}
 	if len(p.ExcludedVulnClasses) > 0 {
@@ -168,15 +173,17 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 			for _, c := range selected {
 				labels = append(labels, c.Label)
 			}
-			b.WriteString(fmt.Sprintf("\n- **%s 选定 VRT/分类范围**：仅限 %s；未选中的分类/优先级（如未选 P4/P5）禁止上报。",
+			b.WriteString(fmt.Sprintf("\n- **%s 选定 VRT/分类范围**：仅限 %s；调用 report_finding 前**必须先调 `lookup_platform_taxonomy`** 查清精确条目名与 [ALLOWED]/[DISALLOWED] 标记，并传入 `taxonomy_entry`；未选中的分类/优先级禁止虚报。",
 				tax.DisplayName, strings.Join(labels, " | ")))
+		} else {
+			b.WriteString(fmt.Sprintf("\n- **%s 分类工具**：调用 report_finding 前可用 `lookup_platform_taxonomy` 查询官方条目并传入精确 `taxonomy_entry`。", tax.DisplayName))
 		}
-		if p.Platform == "yeswehack" {
-			b.WriteString("\n- **YesWeHack 上报规范**：严格使用所选分类中的官方漏洞名称与 CWE 编号，明确标注 Vulnerable Part（13 项官方下拉值之一）与完整 CVSS 3.1 特征向量，并满足全部证据要求（不得仅提交扫描器输出）。")
-		} else if p.Platform == "bugcrowd" {
-			b.WriteString("\n- **Bugcrowd VRT 定级规范**：研究者提交表单使用 Bugcrowd VRT（P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational）作为基准并按实际影响校准；CVSS 仅在平台内部/客户侧使用，但上报时仍须用 CVSS 3.1 评估真实 C/I/A 影响（C:N/I:N/A:N 得分 0.0 属 P5 Informational，将被自动隔离）。")
+		if tax.ScoringMode == db.ScoringModeTaxonomyPriority {
+			b.WriteString(fmt.Sprintf("\n- **%s 优先级规范（taxonomy_priority）**：以该平台官方 VRT 条目对应的规范档位为准（例如不可枚举 UUIDv4 的 IDOR 属 P4 而非 Iterable P1–P3，无密钥前端 source map 属 P5）。若发现真实 P4 跳板，先寻找泄露/枚举/升级链，如实传入真实条目（超出范围将自动隔离跳过 Reporter 并触发升级链）。", tax.DisplayName))
+		} else if p.Platform == "yeswehack" {
+			b.WriteString("\n- **YesWeHack 上报规范（cvss31）**：先用 `lookup_platform_taxonomy` 确认官方漏洞名称与 CWE 编号并传入 `taxonomy_entry`，明确标注 Vulnerable Part（13 项官方下拉值之一）与完整 CVSS 3.1 特征向量，并满足全部证据要求（不得仅提交扫描器输出）。")
 		} else if p.Platform == "intigriti" {
-			b.WriteString("\n- **Intigriti 分类与 CVSS 3.1 定级规范**：严格从所选 Intigriti 分类中选用对应的 CWE/CAPEC 条目，必须按实际验证场景给出完整 CVSS 3.1 特征向量，并对应 Intigriti 官方分数档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–9.4 / Exceptional 9.5–10.0）。")
+			b.WriteString("\n- **Intigriti 分类与 CVSS 3.1 定级规范（cvss31）**：先用 `lookup_platform_taxonomy` 确认对应的 CWE/CAPEC 条目并传入 `taxonomy_entry`，必须按实际验证场景给出完整 CVSS 3.1 特征向量，并对应 Intigriti 官方分数档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–9.4 / Exceptional 9.5–10.0）。")
 		}
 	} else if p.Platform == "hackerone" {
 		b.WriteString("\n- **HackerOne CVSS 3.1 定级规范**：按实际验证场景填写完整 CVSS 3.1 特征向量与对应 CWE 分类，并严格对应 HackerOne 严重度档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–10.0）。")

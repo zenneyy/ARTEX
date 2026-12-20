@@ -81,6 +81,10 @@ type Worker struct {
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
 	runTimeout time.Duration
+	// budgetResolver optionally resolves per-role (maxTurns, runTimeout) dynamically
+	// for each intent execution (e.g. worker_recon / worker_fuzzer / worker) so role
+	// settings in Agent Management apply immediately without task rebuilds.
+	budgetResolver func(agentKey string) (maxTurns int, runTimeout time.Duration)
 	// extraTools are host-provided tools (e.g. traffic query, oast) appended to
 	// the worker's graph write-back tools.
 	extraTools []actool.CoreTool
@@ -194,6 +198,20 @@ func (w *Worker) wantConstraints() bool { return w.injectConstraints == nil || w
 // so facts are never lost to a timeout. Safe to call before Execute.
 func (w *Worker) SetRunTimeout(run time.Duration) {
 	w.runTimeout = run
+}
+
+// SetBudgetResolver wires a dynamic per-agentKey budget resolver (maxTurns, runTimeout)
+// evaluated on every Worker.execute call so specialist roles (worker_recon, worker_fuzzer, etc.)
+// honor their own run_seconds/max_turns configuration.
+func (w *Worker) SetBudgetResolver(fn func(agentKey string) (maxTurns int, runTimeout time.Duration)) {
+	w.budgetResolver = fn
+}
+
+func (w *Worker) resolveBudget(agentKey string) (int, time.Duration) {
+	if w.budgetResolver != nil {
+		return w.budgetResolver(agentKey)
+	}
+	return w.maxTurns, w.runTimeout
 }
 
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
@@ -584,8 +602,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
 	system, boundary := deferredSystem(sysBody, def)
 	// 任务级 deadline(经 ctx 注入)夹逼本 run 的墙钟预算 + 决定收尾词(见 taskclock.go)。
+	effMaxTurns, effRunTimeout := w.resolveBudget(agentKey)
 	tc := taskClockFrom(ctx)
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
+	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, effRunTimeout)
 	disabledDuringSettle := settlementDisabledTools()
 	settle := wrapupSettlement(agentKey, disabledDuringSettle)
 	if tc.DeadlineUnix > 0 {
@@ -617,7 +636,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
 		BashEnv:    workerBashEnv(taskID, effectiveProxyURLForTask(w.proxyAddr, w.proxyAuthAddr, taskID), w.proxyCACert),
 		WorkingDir: runDir,
-		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
+		MaxTurns:   effMaxTurns, // 0 = unlimited (configurable per role in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
 		// 距 deadline 剩余),让本 run 在任务到点时自然进收尾(见 taskclock.go)。
 		MaxDuration: maxDur,

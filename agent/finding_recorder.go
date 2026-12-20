@@ -20,6 +20,10 @@ func validateFindingEvidence(severity, evidence string) string {
 		if n < 120 {
 			return "证据不足以支撑 high 级别：evidence 至少需要 120 字的可核验原始证据（请求/响应原文、命令输出或回显片段）。请补全真实影响证据后重新调用 report_finding；若尚未达成真实安全影响，改用 record_fact 记为线索。"
 		}
+	case "medium":
+		if n < 80 {
+			return "证据不足以支撑 medium 级别：evidence 至少需要 80 字的可核验原始证据（完整请求/响应或命令输出与真实影响对照）。请补全真实复现证据后重新调用 report_finding；若尚未验证达成真实安全影响，改用 record_fact 记为线索。"
+		}
 	}
 	return ""
 }
@@ -52,8 +56,9 @@ func hasMechanicalVerificationBody(evidence string) bool {
 		return true
 	}
 	strongSignals := []string{
-		// Unambiguous protocol / exploit execution proofs
-		"curl -", "sqlmap", "nuclei",
+		// Unambiguous protocol / exploit execution proofs (note: bare "curl -" is intentionally
+		// NOT self-certifying; HTTP proofs must include wire status + substantive corroboration below)
+		"sqlmap", "nuclei",
 		"101 switching", "grpc-status", "alg:none", "alg\":\"none",
 		// Binary / CRS / Sanitizer / Debugger / Sandbox PoV proofs
 		"addresssanitizer", "undefinedbehaviorsanitizer", "memorysanitizer",
@@ -75,16 +80,17 @@ func hasMechanicalVerificationBody(evidence string) bool {
 		}
 	}
 	// HTTP wire proof requires BOTH a protocol/status line AND substantive diff/exploit/sensitive content
-	// (preventing benign 200 OK HTTP banners or raw "status:" prose from self-certifying).
+	// (preventing benign 200 OK HTTP banners, WAF 403 curls, or raw "status:" prose from self-certifying).
 	hasHTTPWire := strings.Contains(lower, "http/1.") || strings.Contains(lower, "http/2") ||
 		strings.Contains(lower, "http/3") || strings.Contains(lower, "status_code") ||
-		strings.Contains(lower, "status=") || strings.Contains(lower, "\"code\":")
+		strings.Contains(lower, "status=") || strings.Contains(lower, "\"status\":") || strings.Contains(lower, "\"code\":")
 	if hasHTTPWire {
 		corroborators := []string{
 			"baseline", "diff:", "differential", "unauthorized", "bypass",
 			"set-cookie:", "access-control-allow-credentials", "x-artex",
-			"root:x:0:0", "ami-", "instance-id", "<script", "alert(", "onerror=",
+			"root:x:0:0", "ami-", "instance-id", "location:", "302 ", "301 ",
 			"sql syntax", "psql:", "sqlite", "email", "password", "secret", "token", "admin",
+			"owner_id", "ownerid", "tenant_id", "user_id", "victim", "account", "has_marker: 1", "dialog",
 		}
 		for _, c := range corroborators {
 			if strings.Contains(lower, c) {
@@ -116,8 +122,8 @@ func validateMechanicalEvidenceForTask(taskID int64, severity, evidence string) 
 	if strings.TrimSpace(evidence) == "" {
 		return ""
 	}
-	lower := strings.ToLower(severity)
-	if lower != "critical" && lower != "high" {
+	lower := strings.ToLower(strings.TrimSpace(severity))
+	if lower != "critical" && lower != "high" && lower != "medium" {
 		return ""
 	}
 	if hasMechanicalVerificationForTask(taskID, evidence) {
@@ -128,7 +134,7 @@ func validateMechanicalEvidenceForTask(taskID int64, severity, evidence string) 
 			"请用 http_probe 或 curl 对目标实际发送请求，把 HTTP 状态码/响应特征/命令输出写进 evidence；" +
 			"若尚未完成行为级验证，请先用 record_fact 记录线索而非直接 report_finding。"
 	}
-	return "critical/high 证据缺少可机械复现的验证凭据（HTTP 状态码/curl 命令输出/工具命中结果）。" +
+	return "critical/high/medium 证据缺少可机械复现的验证凭据（HTTP 状态码+实质差异/命令输出/工具命中结果）。" +
 		"请用工具实际触发目标，把返回的状态码/响应头/关键字段写入 evidence——" +
 		"「可能存在」不是 finding，「实际拿到」才是；未证实前请改用 record_fact。"
 }

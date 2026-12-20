@@ -828,6 +828,7 @@ func mergeAllRuns(items []triggeredRun) triggeredRun {
 		title:     fmt.Sprintf("合并触发 · 全部 · %d 条", len(items)),
 		message:   b.String(),
 		taskID:    first.taskID,
+		taskIDs:   order,
 		mergeable: true,
 		// taskDesc/taskGoal left empty: per-task headers already embedded above.
 	}
@@ -849,10 +850,24 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
-	if item.agentKey == "reporter" && item.taskID > 0 {
-		if pp, found, perr := pg.GetTaskProgramProfile(strconv.FormatInt(item.taskID, 10)); perr == nil && found && pp != nil && !pp.IsZero() {
-			if taxBlock := agent.RenderReporterTaxonomyBlock(pp); taxBlock != "" {
-				msg += taxBlock
+	if item.agentKey == "reporter" {
+		tids := item.taskIDs
+		if len(tids) == 0 && item.taskID > 0 {
+			tids = []int64{item.taskID}
+		}
+		seenTID := map[int64]bool{}
+		for _, tid := range tids {
+			if tid <= 0 || seenTID[tid] {
+				continue
+			}
+			seenTID[tid] = true
+			if pp, found, perr := pg.GetTaskProgramProfile(strconv.FormatInt(tid, 10)); perr == nil && found && pp != nil && !pp.IsZero() {
+				if taxBlock := agent.RenderReporterTaxonomyBlock(pp); taxBlock != "" {
+					if len(tids) > 1 {
+						msg += fmt.Sprintf("\n\n【任务 #%d 专属平台报告规范】", tid)
+					}
+					msg += taxBlock
+				}
 			}
 		}
 	}
