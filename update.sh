@@ -55,6 +55,18 @@ check_seclists(){
 ensure_dirs(){
   mkdir -p data/tasks data/nuclei-templates data/playwright_sessions .artex_build skills
   chmod -R a+rX skills 2>/dev/null || true
+  if [ -d data/nuclei-templates ]; then
+    local nt_uid
+    nt_uid="$(stat -c '%u' data/nuclei-templates 2>/dev/null || echo '')"
+    if [ -n "$nt_uid" ] && [ "$nt_uid" != "1001" ]; then
+      if [ "$(id -u)" = "0" ]; then
+        chown -R 1001:1002 data/nuclei-templates
+        find data/nuclei-templates -type d -exec chmod 2770 {} +
+      else
+        warn "data/nuclei-templates is owned by UID ${nt_uid} (expected 1001 for artex-runner git pull). Run: sudo chown -R 1001:1002 data/nuclei-templates && sudo find data/nuclei-templates -type d -exec chmod 2770 {} +"
+      fi
+    fi
+  fi
 }
 
 build_docker(){

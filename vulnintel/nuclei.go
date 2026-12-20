@@ -63,9 +63,9 @@ func EnsureTemplates(ctx context.Context, dir, proxy string) error {
 			"ALL_PROXY="+proxy, "all_proxy="+proxy)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
-		// update: fetch + fast-forward only, ignore local drift
+		// update: fetch + fast-forward only, ignore local drift and host bind-mount mode bits
 		args := append([]string{}, cfg...)
-		args = append(args, "-C", dir, "pull", "--ff-only", "--quiet")
+		args = append(args, "-c", "core.fileMode=false", "-C", dir, "pull", "--ff-only", "--quiet")
 		out, err := runGitExec(ctx, args, env)
 		if err != nil {
 			// 拉取失败分两类：网络/超时（目录留着下次再 pull）；仓库本身损坏
