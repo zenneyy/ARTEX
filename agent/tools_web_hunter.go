@@ -1532,7 +1532,10 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				}
 			}
 			if in.MaxDepth <= 0 {
-				in.MaxDepth = 3
+				in.MaxDepth = EffectiveCapabilityProfile(t.taskID).CrawlerMaxDepth
+				if in.MaxDepth <= 0 {
+					in.MaxDepth = 3
+				}
 			}
 			headless := true
 			if in.Headless != nil {

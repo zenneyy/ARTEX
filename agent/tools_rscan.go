@@ -445,26 +445,52 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				config.RegisterSecret(cookieHeader)
 				args = append(args, "--cookie", cookieHeader)
 			}
-			if in.Depth > 0 {
-				args = append(args, "--depth", strconv.Itoa(in.Depth))
-			} else {
-				args = append(args, "--depth", "3")
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			effProf := t.programProfile
+			if effProf == nil && t.taskID > 0 {
+				effProf = GetTaskProgramProfile(t.taskID)
 			}
-			if in.MaxPages > 0 {
-				args = append(args, "--max-pages", strconv.Itoa(in.MaxPages))
-			} else {
-				args = append(args, "--max-pages", "50")
+			depth := in.Depth
+			if depth <= 0 {
+				depth = capProf.CrawlerMaxDepth
+				if depth <= 0 {
+					depth = 3
+				}
 			}
-			if in.Concurrency > 0 {
-				args = append(args, "--concurrency", strconv.Itoa(in.Concurrency))
-			} else {
-				args = append(args, "--concurrency", "10")
+			args = append(args, "--depth", strconv.Itoa(depth))
+
+			maxPages := in.MaxPages
+			if maxPages <= 0 {
+				maxPages = capProf.CrawlerMaxPages
+				if maxPages <= 0 {
+					maxPages = 100
+				}
 			}
-			if in.Rate > 0 {
-				args = append(args, "--rate", fmt.Sprintf("%.1f", in.Rate))
-			} else {
-				args = append(args, "--rate", "20.0")
+			args = append(args, "--max-pages", strconv.Itoa(maxPages))
+
+			conc := in.Concurrency
+			if conc <= 0 {
+				conc = 10
 			}
+			if capProf.StealthMaxConcurrent > 0 && conc > capProf.StealthMaxConcurrent {
+				conc = capProf.StealthMaxConcurrent
+			}
+			if effProf != nil && effProf.MaxConcurrent > 0 && conc > effProf.MaxConcurrent {
+				conc = effProf.MaxConcurrent
+			}
+			args = append(args, "--concurrency", strconv.Itoa(conc))
+
+			rate := in.Rate
+			if rate <= 0 {
+				rate = 20.0
+			}
+			if capProf.StealthMaxRPS > 0 && rate > capProf.StealthMaxRPS {
+				rate = capProf.StealthMaxRPS
+			}
+			if effProf != nil && effProf.RPS > 0 && rate > effProf.RPS {
+				rate = effProf.RPS
+			}
+			args = append(args, "--rate", fmt.Sprintf("%.1f", rate))
 
 			// 5. Execute rscan engine inside active runner
 			outBytes, cmdErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{

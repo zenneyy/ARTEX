@@ -209,6 +209,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	if s.llmHealth != nil {
 		s.engine.SetLLMCooldownResolver(s.llmHealth.EarliestOpenUntil)
 	}
+	s.engine.SetPlannerRunSeconds(func() int { return s.agentRunSeconds("planner") })
 	rotateEgressFn := func(taskIDStr, targetHost, reason string) bool {
 		rotated := false
 		tid, _ := strconv.ParseInt(taskIDStr, 10, 64)
@@ -4417,7 +4418,11 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_proxy":         proxy,                       // 独立出口代理(http/https/socks5)，空=直连
 		"global_proxy":             s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
 		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认3)；对之后启动的任务生效
+		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认5)；对之后启动的任务生效
+		"intent_budget_enabled":    intentBudgetFromPG(s.m.pg).Enabled,
+		"intent_budget_tokens":     intentBudgetFromPG(s.m.pg).Tokens,
+		"intent_budget_minutes":    intentBudgetFromPG(s.m.pg).Minutes,
+		"intent_budget_mode":       func() string { if intentBudgetFromPG(s.m.pg).HardMode { return "hard" }; return "soft" }(),
 		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
 		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
@@ -4538,6 +4543,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		TaskBudgetUSD          *float64 `json:"task_budget_usd"`
 		TaskBudgetMinutes      *int     `json:"task_budget_minutes"`
 		TaskBudgetWarnPct      *int     `json:"task_budget_warn_pct"`
+		IntentBudgetEnabled    *bool    `json:"intent_budget_enabled"`
+		IntentBudgetTokens     *int64   `json:"intent_budget_tokens"`
+		IntentBudgetMinutes    *int     `json:"intent_budget_minutes"`
+		IntentBudgetMode       *string  `json:"intent_budget_mode"`
 		AutoResumeRestart      *bool    `json:"auto_resume_on_restart"`
 		EgressHint             *string  `json:"egress_hint"`
 		EgressPortMap          *string  `json:"egress_port_map"`
@@ -4570,6 +4579,45 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	// 推送全局项:投递引擎每轮重新读取,所以即时生效、无需重启。
 	if req.NotifyEnabled != nil {
 		if err := s.m.pg.SetBool(settingNotifyEnabled, *req.NotifyEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.IntentBudgetEnabled != nil {
+		if err := s.m.pg.SetBool(settingIntentBudgetEnabled, *req.IntentBudgetEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.IntentBudgetTokens != nil {
+		toks := *req.IntentBudgetTokens
+		if toks != 0 && (toks < minIntentBudgetTokens || toks > maxIntentBudgetTokens) {
+			writeErr(w, 400, fmt.Sprintf("intent_budget_tokens 必须为 0（不限）或 %d–%d 之间", minIntentBudgetTokens, maxIntentBudgetTokens))
+			return
+		}
+		if err := s.m.pg.SetSetting(settingIntentBudgetTokens, strconv.FormatInt(toks, 10)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.IntentBudgetMinutes != nil {
+		mins := *req.IntentBudgetMinutes
+		if mins < 0 || mins > 240 {
+			writeErr(w, 400, "intent_budget_minutes 必须在 0–240 分钟之间（0=关）")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingIntentBudgetMinutes, strconv.Itoa(mins)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.IntentBudgetMode != nil {
+		mode := strings.TrimSpace(*req.IntentBudgetMode)
+		if mode != "soft" && mode != "hard" {
+			writeErr(w, 400, "intent_budget_mode 仅支持 soft 或 hard")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingIntentBudgetMode, mode); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

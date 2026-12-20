@@ -368,7 +368,7 @@ func workerOutput(ts *db.ExplorationStore, id int64) string {
 	if out == "" {
 		out = pick.Summary
 	}
-	return truncOutput(out, 800)
+	return truncOutput(out, 1600)
 }
 
 // truncOutput caps a worker-output blob so the trigger context doesn't bloat the
@@ -447,7 +447,7 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
    **串行利用链：分步派，别拆成并行。** 强依赖串行链（①→②→③，后一步依赖前一步的实际产出）：不要一次性并行下发（下游拿不到还不存在的前置只会重复/空转）；用 TodoWrite 把整条链记成待办（每步一条），本轮只派"前置已满足"的那步（通常第一步），待它产出 fact 后下次唤醒（提示会带上待办清单）再派下一步并把已满足的标 completed。"同一件事"别拆两条（"确认触发点"和"触发触发点"是同一步）；只有【平行、互不依赖】的维度（如枚举多个不相关端点）才用多意图并行。
 
-5. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，最多 4 个最高价值的，不要逐条多次调）：
+5. **提交**：用【一次】add_intent 批量提交筛出的新方向（intents 数组，默认聚焦最多 4 条最高价值方向；当并发工作 agent 充足且存在互不重叠的独立攻击面时可增至最多 6 条，不要逐条多次调）：
    - **summary**：一句话自然语言描述该方向（测试目标完整地址 + 做什么 + 为什么），不套固定分类；去重主要靠它与已有意图比对。
    - **specialist**：[可选] 指定最匹配本意图的 CRS 专家角色（留空则由系统根据意图自动路由）：
      · recon：外部侦察、资产梳理、端口服务指纹识别、Web/API 接口枚举，以及调用 web_rscan 进行无害语法探针 XSS / DOM-XSS 挖掘与历史快照（Wayback/OTX/URLScan）参数发现；SPA 浏览器爬取（web_crawl_spa）、Web 状态空间探索（web_crawl_state_graph）、认证访问矩阵越权测试（web_test_auth_matrix / web_audit_endpoint_access）、云元数据 SSRF 探测（web_pivot_cloud_ssrf）、赏金 RoE 作用域管控与 HTTP 响应差异分析（diff_responses / api_contract / host_tools）。
@@ -531,6 +531,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// 关键态势（刚完成的意图 + 预取的完整图）改放【本轮 user 输入】(见下方 input)，system
 	// 只留静态规划正文。move-out 让 system 每轮稳定、更利于缓存；代价是若单轮变长，态势可能
 	// 被 compaction 压缩（planner 单轮通常短，风险低）。situational 会拼进下方 input。
+	if taskID > 0 {
+		GetTaskBlackboard(taskID).SetCodeOrBinarySurface(DetectCodeOrBinarySurface(taskID, tsx.PrimitiveGraph(), ts, taskDir))
+	}
 	overviewData := tsx.graphOverviewData()
 	tsx.recordPlanningRound(overviewData)
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(overviewData)

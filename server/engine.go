@@ -163,9 +163,10 @@ type Engine struct {
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
 
-	// Per-round planner wall-clock backstop & escape grace (0 = defaults 15m / 20s).
+	// Per-round planner wall-clock backstop & escape grace (0 = derived dynamically from planner run_seconds + 5m grace, min 30m).
 	plannerRoundTimeout time.Duration
 	plannerEscapeGrace  time.Duration
+	plannerRunSeconds   func() int
 
 	// Closed-loop auto-recovery & cooldown hooks (Phases P2/P4).
 	llmCooldownUntil  func() time.Time
@@ -767,12 +768,14 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 type steerHooks struct {
 	inner harness.HookRunner
 	drain func() (string, bool)
-	// nudges 是本条意图已注入的空转续跑次数，上限 limit。指针:harness 持有的是
-	// steerHooks 的值拷贝，计数必须共享同一份。
-	nudges *atomic.Int64
-	// limit 是空转续跑的次数上限，由 Engine.emptyTurnNudgeLimit() 从「空响应重试
+	// nudges 是本条意图连续空转续跑次数（成功调用任意工具后归零），上限 limit。
+	// totalNudges 是整条意图累计空转续跑安全上限（totalLimit，默认 24），避免长时意图误判阻塞同时防病态振荡。
+	nudges      *atomic.Int64
+	totalNudges *atomic.Int64
+	// limit 是连续空转续跑的次数上限，由 Engine.emptyTurnNudgeLimit() 从「空响应重试
 	// 次数」解析而来。<=0 = 不介入(用户显式关掉了这层)。
-	limit int
+	limit      int
+	totalLimit int
 	// label 形如 "worker-1 · #42"，只用于日志。
 	label           string
 	repeats               *repeatTracker
@@ -795,7 +798,10 @@ type steerHooks struct {
 // 已经限死了连续空转只推一次——推完那一轮若还是空转，Stop 钩子不会再被调到，run 直接
 // 收场;只有真正发生过一次工具回合，配额才刷新(norma/harness/query.go:534)。所以这个
 // 闸挡的是「工具 → 空转 → 推 → 工具 → 空转」这种病态循环，别让它把意图预算耗光。
-const defaultEmptyTurnNudges = 4
+const (
+	defaultEmptyTurnNudges      = 6
+	defaultEmptyTurnTotalLimit  = 24
+)
 
 // emptyTurnNudge 是空转回合注入的续跑指令。
 //
@@ -868,6 +874,11 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 	if h.toolUsed != nil {
 		h.toolUsed.Store(true)
 	}
+	// Successful tool execution resets the consecutive empty-turn streak so long 1-2h reasoning runs
+	// are not prematurely blocked by occasional thinking-only turns.
+	if h.nudges != nil {
+		h.nudges.Store(0)
+	}
 	if isErr && h.onPostToolFail != nil {
 		h.onPostToolFail(name, result)
 	}
@@ -907,8 +918,16 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 		streak = h.zeroToolStreak.Add(1)
 	}
 	n := h.nudges.Add(1)
-	if n > int64(h.limit) {
-		log.Printf("[work %s] 连续零工具回合（含空转/未调工具正文回复）达阈值 (nudges=%d/%d, streak=%d)，转入可恢复阻塞", h.label, n, h.limit, streak)
+	total := int64(0)
+	totalCap := h.totalLimit
+	if totalCap <= 0 {
+		totalCap = defaultEmptyTurnTotalLimit
+	}
+	if h.totalNudges != nil {
+		total = h.totalNudges.Add(1)
+	}
+	if n > int64(h.limit) || (h.totalNudges != nil && total > int64(totalCap)) {
+		log.Printf("[work %s] 连续零工具回合（含空转/未调工具正文回复）达阈值 (nudges=%d/%d, total=%d/%d, streak=%d)，转入可恢复阻塞", h.label, n, h.limit, total, totalCap, streak)
 		if h.emptyExhausted != nil {
 			h.emptyExhausted.Store(true)
 		}
@@ -1120,9 +1139,15 @@ func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 }
 
 const (
-	defaultPlannerRoundTimeout = 15 * time.Minute
+	defaultPlannerRoundTimeout = 30 * time.Minute
+	maxUnlimitedPlannerBackstop = 2 * time.Hour
+	plannerRoundBackstopGrace  = 5 * time.Minute
 	defaultPlannerEscapeGrace  = 20 * time.Second
 )
+
+// SetPlannerRunSeconds wires a live callback returning the planner agent's configured
+// run_seconds (0 = unlimited) so the engine round backstop never cuts off a valid planning wave prematurely.
+func (e *Engine) SetPlannerRunSeconds(fn func() int) { e.plannerRunSeconds = fn }
 
 func (e *Engine) effectivePlannerRoundTimeout() time.Duration {
 	if e.plannerRoundTimeout > 0 {
@@ -1135,6 +1160,17 @@ func (e *Engine) effectivePlannerRoundTimeout() time.Duration {
 		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
 			return time.Duration(secs) * time.Second
 		}
+	}
+	if e.plannerRunSeconds != nil {
+		rs := e.plannerRunSeconds()
+		if rs <= 0 {
+			return maxUnlimitedPlannerBackstop
+		}
+		d := time.Duration(rs)*time.Second + plannerRoundBackstopGrace
+		if d < defaultPlannerRoundTimeout {
+			return defaultPlannerRoundTimeout
+		}
+		return d
 	}
 	return defaultPlannerRoundTimeout
 }
@@ -1720,7 +1756,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		inner:                 t.Guard.Hooks(),
 		drain:                 func() (string, bool) { return e.drainSteer(iid) },
 		nudges:                &atomic.Int64{},
+		totalNudges:           &atomic.Int64{},
 		limit:                 e.emptyTurnNudgeLimit(),
+		totalLimit:            defaultEmptyTurnTotalLimit,
 		label:                 label,
 		repeats:               newRepeatTracker(),
 		emptyExhausted:        &atomic.Bool{},

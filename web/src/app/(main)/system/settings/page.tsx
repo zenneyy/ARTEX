@@ -60,10 +60,10 @@ export default function SystemSettingsPage() {
   const [saving, setSaving] = React.useState(false);
   const [savingKey, setSavingKey] = React.useState(false);
   const [pyInterp, setPyInterp] = React.useState("");
-  const [workers, setWorkers] = React.useState("3");
+  const [workers, setWorkers] = React.useState("5");
   const [savingWorkers, setSavingWorkers] = React.useState(false);
   const [intentBudgetEnabled, setIntentBudgetEnabled] = React.useState(true);
-  const [intentBudgetTokens, setIntentBudgetTokens] = React.useState("3000000");
+  const [intentBudgetTokens, setIntentBudgetTokens] = React.useState("0");
   const [intentBudgetMinutes, setIntentBudgetMinutes] = React.useState("0");
   const [intentBudgetMode, setIntentBudgetMode] = React.useState("soft");
   const [savingIntentBudget, setSavingIntentBudget] = React.useState(false);
@@ -123,7 +123,7 @@ export default function SystemSettingsPage() {
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
     setIntentBudgetEnabled(s.intent_budget_enabled !== false);
-    setIntentBudgetTokens(String(s.intent_budget_tokens ?? 3000000));
+    setIntentBudgetTokens(String(s.intent_budget_tokens ?? 0));
     setIntentBudgetMinutes(String(s.intent_budget_minutes ?? 0));
     setIntentBudgetMode(s.intent_budget_mode === "hard" ? "hard" : "soft");
     setTaskBudgetTokens(String(s.task_budget_tokens ?? 0));
@@ -171,8 +171,8 @@ export default function SystemSettingsPage() {
 
   const saveIntentBudget = () => {
     const tokens = Number(intentBudgetTokens);
-    if (!Number.isInteger(tokens) || tokens < 500000 || tokens > 20000000) {
-      toast.error("意图 token 预算必须在 500000–20000000 之间");
+    if (!Number.isInteger(tokens) || (tokens !== 0 && (tokens < 500000 || tokens > 100000000))) {
+      toast.error("意图 token 预算必须为 0（不限）或 500000–100000000 之间");
       return;
     }
     const mins = Number(intentBudgetMinutes);
@@ -1213,11 +1213,11 @@ export default function SystemSettingsPage() {
             </div>
             <div className="flex flex-wrap items-end gap-3">
               <label className="flex flex-col gap-1 text-sm">
-                <span>单意图 token 预算（500000–20000000）</span>
+                <span>单意图 token 预算（0=不限，或 500000–100000000）</span>
                 <Input
                   type="number"
-                  min={500000}
-                  max={20000000}
+                  min={0}
+                  max={100000000}
                   step={100000}
                   className="w-full font-mono text-sm sm:w-48"
                   value={intentBudgetTokens}

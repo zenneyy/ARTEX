@@ -2,6 +2,8 @@ package agent
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -73,6 +75,8 @@ type TaskBlackboard struct {
 	warmTransferKeys          map[string]bool
 	lastAutoBreakthroughAt    time.Time
 	lastBreakthroughStrat     string
+	hasCodeOrBinarySurface    bool
+	surfaceClassified         bool
 }
 
 // NewTaskBlackboard initializes an empty TaskBlackboard.
@@ -328,6 +332,24 @@ func (tb *TaskBlackboard) RecordChainAttemptOutcome(goalID string, maxAttempts i
 	return attempts, false
 }
 
+var webBreakthroughStrategyCycle = []string{
+	"pivot_to_parser_differential",
+	"pivot_to_js_and_state_graph_deep_dive",
+	"pivot_to_oob_ssrf_and_second_order",
+	"pivot_to_auth_matrix_concurrency",
+	"pivot_to_burp_manual_repeater_and_oob",
+	"pivot_to_api_fuzzbrain",
+}
+
+var binaryBreakthroughStrategyCycle = []string{
+	"pivot_to_static_cpg",
+	"pivot_to_concolic_angr",
+	"pivot_to_grammar_fuzzing",
+}
+
+// breakthroughStrategyCycle preserves rounds 3-6 web/API pivot alignment
+// (auth_matrix -> burp_manual -> api_fuzzbrain -> parser_differential) followed by
+// JS/state-graph & OOB pivots and binary/source-code pivots on code/binary/hybrid targets.
 var breakthroughStrategyCycle = []string{
 	"pivot_to_static_cpg",
 	"pivot_to_concolic_angr",
@@ -336,6 +358,82 @@ var breakthroughStrategyCycle = []string{
 	"pivot_to_burp_manual_repeater_and_oob",
 	"pivot_to_api_fuzzbrain",
 	"pivot_to_parser_differential",
+	"pivot_to_js_and_state_graph_deep_dive",
+	"pivot_to_oob_ssrf_and_second_order",
+}
+
+// SetCodeOrBinarySurface records whether this task has source code, binary, or native mobile
+// artifacts so plateau-breaking rotation selects all 9 CRS strategies on code/binary/hybrid
+// targets and stays 100% web/API/cloud-relevant on pure black-box web engagements.
+func (tb *TaskBlackboard) SetCodeOrBinarySurface(hasCodeOrBinary bool) {
+	if tb == nil {
+		return
+	}
+	tb.mu.Lock()
+	tb.hasCodeOrBinarySurface = hasCodeOrBinary
+	tb.surfaceClassified = true
+	tb.mu.Unlock()
+}
+
+func (tb *TaskBlackboard) activeBreakthroughCycleLocked() []string {
+	if tb != nil && tb.surfaceClassified && !tb.hasCodeOrBinarySurface {
+		return webBreakthroughStrategyCycle
+	}
+	return breakthroughStrategyCycle
+}
+
+// DetectCodeOrBinarySurface dynamically inspects the task's primitives, active binary fuzzers,
+// exploration intents/facts, and workspace directory (source files, ELF/PE binaries, APK/.so)
+// without any hardcoded target names.
+func DetectCodeOrBinarySurface(taskID int64, pg *PrimitiveGraph, ts *db.ExplorationStore, workDir string) bool {
+	if pg != nil {
+		for _, p := range pg.List() {
+			if p.Class == ClassMemoryCorruption || p.Class == ClassArbitraryWrite {
+				return true
+			}
+		}
+	}
+	if taskID > 0 {
+		if rt := PeekTaskCRSRuntime(taskID); rt != nil && rt.FuzzMgr != nil && len(rt.FuzzMgr.ListSessions()) > 0 {
+			return true
+		}
+	}
+	if ts != nil {
+		if intents, err := ts.ListByKind(db.KindIntent, 80); err == nil {
+			for _, it := range intents {
+				if it == nil {
+					continue
+				}
+				low := strings.ToLower(string(it.Payload))
+				if strings.Contains(low, `"static_research"`) || strings.Contains(low, `"debugger_triage"`) ||
+					strings.Contains(low, ".apk") || strings.Contains(low, "native .so") ||
+					strings.Contains(low, "libfuzzer") || strings.Contains(low, "asan") {
+					return true
+				}
+			}
+		}
+	}
+	if strings.TrimSpace(workDir) != "" {
+		entries, err := os.ReadDir(workDir)
+		if err == nil {
+			codeExts := map[string]bool{
+				".c": true, ".cc": true, ".cpp": true, ".h": true, ".hpp": true,
+				".go": true, ".rs": true, ".java": true, ".kt": true, ".apk": true,
+				".ipa": true, ".so": true, ".elf": true, ".bin": true, ".dll": true, ".exe": true,
+			}
+			codeFiles := map[string]bool{
+				"cmakelists.txt": true, "makefile": true, "cargo.toml": true,
+				"go.mod": true, "pom.xml": true, "build.gradle": true,
+			}
+			for _, e := range entries {
+				name := strings.ToLower(e.Name())
+				if codeFiles[name] || codeExts[strings.ToLower(filepath.Ext(name))] {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // TryClaimAutoBreakthrough debounces planner-side StatePlateauBreaking auto-execution so
@@ -362,16 +460,25 @@ func (tb *TaskBlackboard) TryClaimAutoBreakthrough(ts *db.ExplorationStore, pref
 	if !tb.lastAutoBreakthroughAt.IsZero() && time.Since(tb.lastAutoBreakthroughAt) < 20*time.Second {
 		return "", false
 	}
+	cycle := tb.activeBreakthroughCycleLocked()
+	inCycle := func(s string) bool {
+		for _, c := range cycle {
+			if c == s {
+				return true
+			}
+		}
+		return false
+	}
 	chosen := strings.TrimSpace(preferred)
-	if chosen == "" || chosen == "maintain_vector" || chosen == tb.lastBreakthroughStrat {
+	if chosen == "" || chosen == "maintain_vector" || chosen == tb.lastBreakthroughStrat || !inCycle(chosen) {
 		startIdx := 0
-		for i, s := range breakthroughStrategyCycle {
+		for i, s := range cycle {
 			if s == tb.lastBreakthroughStrat {
-				startIdx = (i + 1) % len(breakthroughStrategyCycle)
+				startIdx = (i + 1) % len(cycle)
 				break
 			}
 		}
-		chosen = breakthroughStrategyCycle[startIdx]
+		chosen = cycle[startIdx]
 	}
 	tb.lastAutoBreakthroughAt = time.Now()
 	tb.lastBreakthroughStrat = chosen
@@ -409,23 +516,8 @@ func (tb *TaskBlackboard) stagnationInfoLocked() StagnationTelemetry {
 
 	pivot := "maintain_vector"
 	if isPlateaued {
-		// Cycle breakthrough strategies across all 7 domain vectors (preserving rounds 4 & 5 slots).
-		switch tb.consecutiveStagnantRounds % 7 {
-		case 0:
-			pivot = "pivot_to_static_cpg"
-		case 1:
-			pivot = "pivot_to_concolic_angr"
-		case 2:
-			pivot = "pivot_to_grammar_fuzzing"
-		case 3:
-			pivot = "pivot_to_auth_matrix_concurrency"
-		case 4:
-			pivot = "pivot_to_burp_manual_repeater_and_oob"
-		case 5:
-			pivot = "pivot_to_api_fuzzbrain"
-		case 6:
-			pivot = "pivot_to_parser_differential"
-		}
+		cycle := tb.activeBreakthroughCycleLocked()
+		pivot = cycle[tb.consecutiveStagnantRounds%len(cycle)]
 	}
 
 	return StagnationTelemetry{

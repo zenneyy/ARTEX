@@ -631,6 +631,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedFindingWorkflowTools()
 	s.seedFindingAuditTools()         // 补齐 audit_finding / triage_finding 及 reporter 技能可见性(一次性)
 	s.seedTaxonomyLookupTool()        // 补齐 lookup_platform_taxonomy 工具与绑定(一次性)
+	s.seedSpecialistMaxDepthBindings() // 补齐专家跨领域工具集与最大深度能力绑定(一次性)
 	s.seedUpgradedAgentToolBindings() // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 }
 
@@ -1121,6 +1122,22 @@ func (s *Server) seedTaxonomyLookupTool() {
 	for _, ak := range targetAgents {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"lookup_platform_taxonomy"}); err != nil {
 			log.Printf("[tools] 补绑 %s lookup_platform_taxonomy 失败: %v", ak, err)
+		}
+	}
+}
+
+// seedSpecialistMaxDepthBindings idempotently backfills newly expanded cross-domain tools
+// onto existing specialist agent rows without overriding operator unbinds.
+func (s *Server) seedSpecialistMaxDepthBindings() {
+	const flag = "specialist_tools_max_depth_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for ak, keys := range agent.SpecialistToolKeys() {
+		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
+			log.Printf("[tools] 补绑专家 %s 扩展工具失败: %v", ak, err)
 		}
 	}
 }

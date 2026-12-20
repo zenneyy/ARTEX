@@ -25,7 +25,12 @@ const (
 	settingInjectionGuard      = "tool_output_injection_guard"
 
 	defaultIntentBudgetEnabled = true
-	defaultIntentBudgetTokens  = 3_000_000
+	// 0 = unlimited per-intent token budget by default; wall-clock run_seconds (3600s/7200s),
+	// repeatTracker, and task-level USD/token budgets provide the real safety rails without
+	// prematurely terminating deep cached-context reasoning sessions.
+	defaultIntentBudgetTokens = 0
+	minIntentBudgetTokens     = 500_000
+	maxIntentBudgetTokens     = 100_000_000
 )
 
 const settingIntentRequiresGate = "intent_requires_gate"
@@ -54,7 +59,11 @@ func intentBudgetFromPG(pg *db.DB) intentBudgetConfig {
 		c.Enabled = v == "true" || v == "1"
 	}
 	if n, ok := settingInt(pg, settingIntentBudgetTokens); ok {
-		c.Tokens = int64(clampInt(n, 500_000, 20_000_000))
+		if n <= 0 {
+			c.Tokens = 0
+		} else {
+			c.Tokens = int64(clampInt(n, minIntentBudgetTokens, maxIntentBudgetTokens))
+		}
 	}
 	if n, ok := settingInt(pg, settingIntentBudgetMinutes); ok {
 		c.Minutes = clampInt(n, 0, 240)

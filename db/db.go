@@ -376,6 +376,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.migrateAgentRunSeconds(); err != nil {
 		return fmt.Errorf("migrate agent run seconds: %w", err)
 	}
+	if err := d.migrateIntentBudgetTokens(); err != nil {
+		return fmt.Errorf("migrate intent budget tokens: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -976,6 +979,19 @@ func (d *DB) applyAgentRunSeconds(from, to int) error {
 		return fmt.Errorf("agent run seconds %d->%d: %w", from, to, err)
 	}
 	return nil
+}
+
+func (d *DB) migrateIntentBudgetTokens() error {
+	const flag = "intent_budget_tokens_unlimited_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE settings SET value='0', updated_at=now()
+WHERE key='intent_budget_tokens' AND value IN ('3000000',' 3000000 ')`); err != nil {
+		return fmt.Errorf("intent budget tokens: %w", err)
+	}
+	return d.SetSetting(flag, "done")
 }
 
 func (d *DB) migrateJudgeTimeoutSeconds() error {

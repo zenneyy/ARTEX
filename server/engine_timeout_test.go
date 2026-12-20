@@ -50,3 +50,23 @@ func TestRunPlannerFnWithTimeout_CancelsAndEscapesHungGoroutine(t *testing.T) {
 		t.Fatalf("expected ActiveLLMCalls=0 after stuck-goroutine escape, got %d", got)
 	}
 }
+
+func TestEffectivePlannerRoundTimeoutScalesWithPlannerRunSeconds(t *testing.T) {
+	eng := NewEngine(nil)
+	eng.SetPlannerRunSeconds(func() int { return 3600 })
+	if got := eng.effectivePlannerRoundTimeout(); got != 65*time.Minute {
+		t.Fatalf("3600s planner run_seconds -> %v, want 65m", got)
+	}
+	eng.SetPlannerRunSeconds(func() int { return 7200 })
+	if got := eng.effectivePlannerRoundTimeout(); got != 125*time.Minute {
+		t.Fatalf("7200s planner run_seconds -> %v, want 125m", got)
+	}
+	eng.SetPlannerRunSeconds(func() int { return 0 })
+	if got := eng.effectivePlannerRoundTimeout(); got != 2*time.Hour {
+		t.Fatalf("0 (unlimited) planner run_seconds -> %v, want 2h", got)
+	}
+	eng.SetPlannerRunSeconds(func() int { return 600 })
+	if got := eng.effectivePlannerRoundTimeout(); got != 30*time.Minute {
+		t.Fatalf("600s planner run_seconds -> %v, want 30m floor", got)
+	}
+}

@@ -44,10 +44,10 @@ var catastrophicBashSafetyFloor = []*regexp.Regexp{
 func NewHardenedBashTool() actool.CoreTool {
 	props := map[string]any{
 		"command":    map[string]any{"type": "string", "description": "The shell command to execute."},
-		"timeout_ms": map[string]any{"type": "integer", "description": "Timeout in ms (default 120000, max 600000)."},
+		"timeout_ms": map[string]any{"type": "integer", "description": "Timeout in ms (default 300000, max 1800000)."},
 	}
 	desc := "Executes a shell command in the working directory and returns combined stdout and stderr. Use for running tests, builds, package managers, and git. Prefer the dedicated file tools for file work."
-	prompt := "The command runs through the shell, so you are not limited to one command: chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. For anything beyond a simple one-liner — loops, parsing, string/JSON handling, HTTP logic, computation — prefer writing a short script (Python, Node, shell, etc.) and executing it (e.g. via a heredoc or by writing a file then running it) rather than forcing everything into a single command. A timeout (default 120s, max 600s) applies. Avoid commands needing interactive input."
+	prompt := "The command runs through the shell, so you are not limited to one command: chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. For anything beyond a simple one-liner — loops, parsing, string/JSON handling, HTTP logic, computation — prefer writing a short script (Python, Node, shell, etc.) and executing it (e.g. via a heredoc or by writing a file then running it) rather than forcing everything into a single command. A timeout (default 300s, max 1800s) applies. Avoid commands needing interactive input."
 	if !actool.BackgroundTasksDisabled() {
 		props["run_in_background"] = map[string]any{
 			"type":        "boolean",
@@ -94,11 +94,11 @@ func runHardenedBash(ctx context.Context, input json.RawMessage, tc *actool.Tool
 		return actool.Errorf("Error: command is required"), nil
 	}
 
-	timeout := 120 * time.Second
+	timeout := 300 * time.Second
 	if in.TimeoutMS > 0 {
 		timeout = time.Duration(in.TimeoutMS) * time.Millisecond
-		if timeout > 600*time.Second {
-			timeout = 600 * time.Second
+		if timeout > 1800*time.Second {
+			timeout = 1800 * time.Second
 		}
 	}
 

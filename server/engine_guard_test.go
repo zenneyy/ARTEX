@@ -85,10 +85,17 @@ func TestIntentBudgetWatcher(t *testing.T) {
 	}
 }
 
-// 设置读取失败时用默认值，绝不把预算变成硬故障。
+// 设置读取失败时用默认值（0=不限 token），绝不把预算变成硬故障或提前掐断长意图。
 func TestIntentBudgetDefaults(t *testing.T) {
 	c := intentBudgetFromPG(nil)
 	if !c.Enabled || c.Tokens != defaultIntentBudgetTokens {
-		t.Fatalf("nil pg must yield defaults, got %+v", c)
+		t.Fatalf("nil pg must yield enabled + unlimited (0) tokens default, got %+v", c)
+	}
+	if c.Tokens != 0 {
+		t.Fatalf("defaultIntentBudgetTokens must be 0 (unlimited), got %d", c.Tokens)
+	}
+	// When Tokens == 0 and Minutes == 0, watcher is a no-op (nil) — zero per-intent token cap interference.
+	if w := intentBudgetWatcher(c, func(string) error { return nil }, "test", time.Now(), nil); w != nil {
+		t.Fatal("unlimited default (0 tokens, 0 minutes) must return nil watcher")
 	}
 }

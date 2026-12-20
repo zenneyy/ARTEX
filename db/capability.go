@@ -49,7 +49,9 @@ type CapabilityProfile struct {
 	IntruderRateRetries    int `json:"intruder_rate_retries"`
 	EgressRotationsBurst   int `json:"egress_rotations_burst"`
 	CrawlerMaxPages        int `json:"crawler_max_pages"`
+	CrawlerMaxDepth        int `json:"crawler_max_depth"`
 	CrawlerAuthRetries     int `json:"crawler_auth_retries"`
+	VariantFanoutMax       int `json:"variant_fanout_max"`
 	HarnessCompileRounds   int `json:"harness_compile_rounds"`
 	RemediationRepairIters int `json:"remediation_repair_iters"`
 
@@ -179,7 +181,9 @@ func ResolveCapabilityProfile(level int, stealth string) CapabilityProfile {
 		p.IntruderRateRetries = 1
 		p.EgressRotationsBurst = lerpInt(lvl, 1, 5, 2, 3)
 		p.CrawlerMaxPages = lerpInt(lvl, 1, 5, 60, 100)
+		p.CrawlerMaxDepth = 3
 		p.CrawlerAuthRetries = 2
+		p.VariantFanoutMax = 3
 		p.HarnessCompileRounds = lerpInt(lvl, 1, 5, 2, 3)
 		p.RemediationRepairIters = 2
 	case lvl <= 12:
@@ -204,7 +208,9 @@ func ResolveCapabilityProfile(level int, stealth string) CapabilityProfile {
 		p.IntruderRateRetries = 3
 		p.EgressRotationsBurst = lerpInt(lvl, 6, 12, 4, 6)
 		p.CrawlerMaxPages = lerpInt(lvl, 6, 12, 180, 300)
+		p.CrawlerMaxDepth = 4
 		p.CrawlerAuthRetries = 3
+		p.VariantFanoutMax = 5
 		p.HarnessCompileRounds = 5
 		p.RemediationRepairIters = 4
 	case lvl <= 17:
@@ -229,7 +235,9 @@ func ResolveCapabilityProfile(level int, stealth string) CapabilityProfile {
 		p.IntruderRateRetries = 4
 		p.EgressRotationsBurst = lerpInt(lvl, 13, 17, 8, 10)
 		p.CrawlerMaxPages = lerpInt(lvl, 13, 17, 350, 480)
+		p.CrawlerMaxDepth = 5
 		p.CrawlerAuthRetries = 4
+		p.VariantFanoutMax = 10
 		p.HarnessCompileRounds = lerpInt(lvl, 13, 17, 6, 7)
 		p.RemediationRepairIters = 6
 	default: // 18..20 (20 = default Max CRS)
@@ -254,7 +262,9 @@ func ResolveCapabilityProfile(level int, stealth string) CapabilityProfile {
 		p.IntruderRateRetries = 5
 		p.EgressRotationsBurst = lerpInt(lvl, 18, 20, 12, 15)
 		p.CrawlerMaxPages = lerpInt(lvl, 18, 20, 500, 1000)
+		p.CrawlerMaxDepth = 6
 		p.CrawlerAuthRetries = 5
+		p.VariantFanoutMax = 15
 		p.HarnessCompileRounds = lerpInt(lvl, 18, 20, 8, 10)
 		p.RemediationRepairIters = lerpInt(lvl, 18, 20, 8, 10)
 	}

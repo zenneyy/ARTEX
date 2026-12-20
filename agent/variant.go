@@ -286,10 +286,14 @@ type variantCandidate struct {
 }
 
 func variantCandidates(taskID int64, rootDomain string, simhash int64, techs []string, srcAssetID int64) []variantCandidate {
+	capMax := EffectiveCapabilityProfile(taskID).VariantFanoutMax
+	if capMax <= 0 {
+		capMax = 5
+	}
 	var cands []variantCandidate
 	seen := map[int64]bool{}
 	if rootDomain != "" && simhash != 0 && SimilarEndpointsFn != nil {
-		if list, err := SimilarEndpointsFn(taskID, rootDomain, simhash, srcAssetID, 5); err == nil {
+		if list, err := SimilarEndpointsFn(taskID, rootDomain, simhash, srcAssetID, capMax); err == nil {
 			for _, a := range list {
 				if a.ID != 0 && !seen[a.ID] {
 					seen[a.ID] = true
@@ -298,8 +302,8 @@ func variantCandidates(taskID int64, rootDomain string, simhash int64, techs []s
 			}
 		}
 	}
-	if len(cands) < 5 && len(techs) > 0 && SimilarTechEndpointsFn != nil {
-		if list, err := SimilarTechEndpointsFn(taskID, techs, srcAssetID, 5-len(cands)); err == nil {
+	if len(cands) < capMax && len(techs) > 0 && SimilarTechEndpointsFn != nil {
+		if list, err := SimilarTechEndpointsFn(taskID, techs, srcAssetID, capMax-len(cands)); err == nil {
 			for _, a := range list {
 				if a.ID != 0 && !seen[a.ID] {
 					seen[a.ID] = true
@@ -311,11 +315,16 @@ func variantCandidates(taskID int64, rootDomain string, simhash int64, techs []s
 	return cands
 }
 
-// DispatchVariantIntests 派发变体验证意图族（报告回调调用）。
-// 门禁：开关开 + severity≥high + evidence 含机验 PASS 标记 + 有绑定资产；
-// 候选 = 同簇端点（排除源资产），取 2 个；防重派复用 FindSimilarOpenIntent
-// （经 addOneIntent 的既有三闸）。返回派发数量与提示（进 finding 回执）。
+// DispatchVariantIntents 派发变体验证意图族（兼容无 ledger 调用）。
 func DispatchVariantIntents(ts *ToolSet, vulnClass, severity, evidence string, findingNodeID, intentID int64, assetIDs []int64) (int, string) {
+	return DispatchVariantIntentsWithLedger(ts, vulnClass, severity, evidence, findingNodeID, intentID, assetIDs, nil)
+}
+
+// DispatchVariantIntentsWithLedger 派发变体验证意图族（报告回调调用）。
+// 门禁：开关开 + severity≥medium + 有绑定资产 + 通过真实证明校验：
+//   - 若 evidence 含签名标记模式，必须通过任务级 HMAC 校验（防伪造 :pass 注入）；
+//   - 若无签名标记，允许已通过机械验证且（当有 ledger 时）在当前会话工具输出中有逐字出处的真实脚本/PoC 派发同模式变体。
+func DispatchVariantIntentsWithLedger(ts *ToolSet, vulnClass, severity, evidence string, findingNodeID, intentID int64, assetIDs []int64, ledger *ToolOutputLedger) (int, string) {
 	if VariantIntentsEnabledFn == nil || !VariantIntentsEnabledFn() {
 		return 0, ""
 	}
@@ -325,9 +334,22 @@ func DispatchVariantIntents(ts *ToolSet, vulnClass, severity, evidence string, f
 	if FindingAssetInfoFn == nil || SimilarEndpointsFn == nil || ts == nil {
 		return 0, ""
 	}
-	marker := ValidateVerifiedMarker(ts.taskID, evidence, nil)
+	marker := ValidateVerifiedMarker(ts.taskID, evidence, ledger)
 	if marker == "" {
-		return 0, "" // 未通过任务级 HMAC 机验签发校验不派变体——防止伪造 `:pass` 注入
+		// Strict anti-forgery: any forged/invalid signed marker string immediately blocks fan-out.
+		if reSignedMechanicalMarker.MatchString(evidence) {
+			return 0, ""
+		}
+		// Verified non-marker PoC (e.g. Python/curl/Playwright BOLA or XSS) requires concrete mechanical proof
+		// AND verbatim session tool-output corroboration when a ledger is active.
+		if !hasMechanicalVerificationForTask(ts.taskID, evidence) {
+			return 0, ""
+		}
+		if ledger != nil {
+			if matched, total := ledger.VerifyEvidence(evidence); total == 0 || matched == 0 {
+				return 0, ""
+			}
+		}
 	}
 	findingID := findingNodeID
 	rootDomain, simhash, techs, _, srcAssetID, ok := FindingAssetInfoFn(findingID)

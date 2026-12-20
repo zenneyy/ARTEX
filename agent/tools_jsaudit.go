@@ -115,8 +115,8 @@ class _FallbackScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
         _check_ssrf_url(newurl)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
-MAX_BYTES = 3_000_000
-MAX_MAP_BYTES = 12_000_000
+MAX_BYTES = 15_000_000
+MAX_MAP_BYTES = 64_000_000
 # 目标侧身份：UA 与平台 http_request / poc_scaffold 逐字节一致（Windows x64 Chrome/131
 # 完整串），Accept 与 http_request 同为 */*；旧串缺 "(KHTML, like Gecko)"、版本只有两段，
 # 是全网唯一、可被目标侧跨请求关联的指纹。
@@ -215,7 +215,7 @@ def _decode(raw, enc, cap):
 def fetch(url, cap=MAX_BYTES):
     _check_ssrf_url(url)
     req = urllib.request.Request(url, headers=_headers())
-    with _opener.open(req, timeout=15) as r:
+    with _opener.open(req, timeout=45) as r:
         raw = r.read(cap + 1)
         return r.getcode(), _decode(raw, r.headers.get("Content-Encoding"), cap), r.geturl()
 
@@ -1136,7 +1136,7 @@ def main():
     dirpath = ""
     appid = ""
     do_osv = True
-    max_js = 80
+    max_js = 250
     offset = 0
     i = 0
     while i < len(args):
@@ -1351,7 +1351,7 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 			},
 			"max_js": map[string]any{
 				"type":        "integer",
-				"description": "本批最多审计的 JS 文件数（默认 80）",
+				"description": "本批最多审计的 JS 文件数（默认 250）",
 			},
 			"user_agent": str("自定义 User-Agent（可选；省略则沿用平台默认 Chrome/131 Windows。只替换 User-Agent，Accept/Accept-Language/Accept-Encoding 保持原值；仅可打印 ASCII，≤1024 字节）"),
 		}, "urls"),

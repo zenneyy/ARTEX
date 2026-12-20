@@ -47,6 +47,9 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 	if _, cBody, cHdr, _, cerr := doSpecProbe(ctx, client, targetURL, param, canaryVal, spec); cerr == nil && strings.Contains(cBody, marker) {
 		ctxProbe, surviving = payload.DetectXSSContext(cBody, marker)
 		obsCSP = cHdr.Get("Content-Security-Policy")
+		spec.DetectedContext = ctxProbe
+		spec.SurvivingChars = surviving
+		spec.ObservedCSP = obsCSP
 	}
 
 	defaults := []string{

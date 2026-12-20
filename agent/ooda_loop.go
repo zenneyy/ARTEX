@@ -281,6 +281,22 @@ func (e *OODALoopEngine) executeBreakthroughCore(ctx context.Context, taskID int
 			"target":   RoleExploitArchitect,
 		}, nil
 
+	case "pivot_to_js_and_state_graph_deep_dive":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Launched deep frontend JS bundle/sourcemap route extraction (js_audit), authenticated SPA state-graph traversal (web_crawl_state_graph), and sibling controller BOLA/IDOR matrix sweeps across newly uncovered endpoints.",
+			"target":   RoleRecon,
+		}, nil
+
+	case "pivot_to_oob_ssrf_and_second_order":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Pivoted to blind out-of-band SSRF/cloud metadata (web_pivot_cloud_ssrf + oast_token/poll), second-order stored injection chains, cache-key/host-header differentials, and WebSocket/GraphQL subscription abuse.",
+			"target":   RoleExploitArchitect,
+		}, nil
+
 	default:
 		return map[string]any{
 			"status":   "breakthrough_initiated",

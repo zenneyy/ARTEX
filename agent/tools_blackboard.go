@@ -567,6 +567,8 @@ func (t *ToolSet) blackboardBreakPlateau() actool.CoreTool {
 						"pivot_to_burp_manual_repeater_and_oob",
 						"pivot_to_api_fuzzbrain",
 						"pivot_to_parser_differential",
+						"pivot_to_js_and_state_graph_deep_dive",
+						"pivot_to_oob_ssrf_and_second_order",
 					},
 					"description": "Specific breakthrough strategy to execute (leave empty to use blackboard's auto-recommended pivot).",
 				},

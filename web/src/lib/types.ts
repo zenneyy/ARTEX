@@ -1385,7 +1385,7 @@ export interface Settings {
   intent_budget_enabled?: boolean; // 默认 true
   intent_budget_tokens?: number;
   intent_budget_minutes?: number; // v0.4.92 墙钟预算（0=关）
-  intent_budget_mode?: string;    // soft | hard // 默认 3000000，范围 500000–20000000
+  intent_budget_mode?: string;    // soft | hard; intent_budget_tokens 默认 0（不限），可选范围 500000–100000000
   // 任务级预算（v0.4.101）：0=不限；80% 预警、100% 收尾。
   task_budget_tokens?: number;
   task_budget_usd?: number;

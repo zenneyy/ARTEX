@@ -143,4 +143,37 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 			t.Fatalf("无计数器时不应注入: %v", blocking)
 		}
 	})
+
+	t.Run("执行真实工具后连续空转计数清零", func(t *testing.T) {
+		h := steerHooks{
+			nudges:      &atomic.Int64{},
+			totalNudges: &atomic.Int64{},
+			limit:       2,
+			totalLimit:  5,
+		}
+		for i := 0; i < 2; i++ {
+			if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
+				t.Fatalf("streak %d should nudge", i+1)
+			}
+		}
+		// Productive tool call resets consecutive streak so long sessions survive occasional thinking-only turns.
+		h.PostToolUse(context.Background(), "http_request", nil, nil, false)
+		if got := h.nudges.Load(); got != 0 {
+			t.Fatalf("expected consecutive nudges reset to 0 after tool call, got %d", got)
+		}
+		for i := 0; i < 2; i++ {
+			if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
+				t.Fatalf("post-reset streak %d should nudge", i+1)
+			}
+		}
+		// Reset once more, then hit totalLimit=5 on the 6th overall empty turn.
+		h.PostToolUse(context.Background(), "http_request", nil, nil, false)
+		if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
+			t.Fatal("5th total nudge should still be allowed")
+		}
+		h.PostToolUse(context.Background(), "http_request", nil, nil, false)
+		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
+			t.Fatalf("exceeding totalLimit=5 must stop nudging, got %v", blocking)
+		}
+	})
 }

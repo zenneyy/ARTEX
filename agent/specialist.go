@@ -127,7 +127,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"侦察", "子域", "资产", "端口", "扫描", "爬取", "指纹", "目录", "接口枚举", "越权",
 			},
 			AllowedToolNames: []string{
-				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "validate_finding", "record_fact", "record_primitive", "insert_assets", "list_assets",
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "validate_finding", "record_fact", "record_primitive", "resolve_exploit_chains", "insert_assets", "list_assets",
 				"tls_inspect", "dns_enum", "vhost_probe", "service_fingerprint",
 				"web_crawl_spa", "web_rscan", "web_burp_status", "web_burp_sync_scope",
 				"web_burp_proxy_history", "web_burp_websocket_history", "web_burp_active_scan", "web_burp_scan_status",
@@ -138,7 +138,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_audit_jwt", "web_audit_protocol", "web_burp_coverage_sync", "web_burp_get_sitemap", "web_burp_send_websocket", "web_burp_manage_bcheck", "web_burp_mcp_raw", "web_burp_task_control", "web_burp_project_options", "business_invariant_fuzz", "web_test_auth_matrix", "web_test_race_condition",
 				"web_audit_endpoint_access", "web_crawl_state_graph", "api_recon_harvest_static", "api_recon_spider_mpa", "api_recon_route_perm_tree", "web_pivot_cloud_ssrf",
 				"bounty_set_scope_policy", "bounty_validate_target", "bounty_get_audit_log",
-				"report_generate_bounty_submission", "http_request", "session_login", "http_probe", "cli_ingest_scan_output", "save_script", "run_script", "diff_responses", "api_contract", "api_ingest_surface",
+				"report_generate_bounty_submission", "http_request", "session_login", "http_probe", "cli_ingest_scan_output", "save_script", "run_script", "diff_responses", "api_contract", "api_ingest_surface", "api_synthesize_viable_harness", "api_fuzz_start_daemon", "api_fuzz_status_daemon", "api_fuzz_inject_seed", "api_fuzz_stop_daemon", "api_fuzz_list_sessions", "api_fuzz_dedup_anomalies", "api_fuzz_triage_anomaly", "poc_scaffold", "fuzz_param",
 				"job_start", "job_status", "job_output", "job_stop",
 				"host_tools", "blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains",
 				"cloud_audit_surface", "k8s_surface_audit", "mobile_apk_audit", "mobile_frida_hook",
@@ -217,6 +217,10 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"api_ingest_surface", "api_synthesize_viable_harness",
 				"api_fuzz_start_daemon", "api_fuzz_status_daemon", "api_fuzz_inject_seed",
 				"api_fuzz_stop_daemon", "api_fuzz_list_sessions", "api_fuzz_dedup_anomalies", "api_fuzz_triage_anomaly",
+				"resolve_exploit_chains", "web_rscan", "web_crawl_spa", "web_test_auth_matrix", "web_test_race_condition", "web_audit_endpoint_access",
+				"web_audit_jwt", "web_audit_protocol", "js_audit",
+				"web_burp_status", "web_burp_proxy_history", "web_burp_send_repeater", "web_burp_intruder_run",
+				"web_burp_verify_issue", "web_burp_get_issues", "web_burp_audit_jwt", "web_burp_audit_graphql_ws",
 				"poc_scaffold", "insert_assets", "list_assets",
 				"job_start", "job_status", "job_output", "job_stop", "host_tools",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
@@ -277,7 +281,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"fuzz_inject_seed", "fuzz_status_daemon", "fuzz_triage_crash", "fuzz_get_unique_crashes",
 				"cpg_scan_taint_paths", "cpg_extract_semantic_slice",
 				"debugger_triage_binary", "forge_dissect_binary_crash",
-				"web_rscan", "web_burp_status", "web_burp_proxy_history", "web_burp_websocket_history",
+				"web_rscan", "web_crawl_spa", "tls_inspect", "dns_enum", "vhost_probe", "service_fingerprint", "web_burp_status", "web_burp_proxy_history", "web_burp_websocket_history",
 				"web_burp_active_scan", "web_burp_sync_scope", "web_burp_send_repeater", "web_burp_send_intruder", "web_burp_scan_status",
 				"web_burp_generate_collaborator", "web_burp_poll_collaborator", "web_burp_get_issues",
 				"web_burp_decode_encode", "web_burp_intruder_run", "web_burp_organizer",
@@ -368,7 +372,8 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 		// Check against specialist keyword lists in prioritized order
 		specialists := AllSpecialists()
 
-		// Heuristic checks (ordered from most specialized to general)
+		// Heuristic checks with weighted phrase/word-boundary scoring so generic short words
+		// (e.g. "path", "dir") inside unrelated prose do not hijack specialist routing.
 		type checkOrder struct {
 			role  SpecialistRole
 			score int
@@ -383,18 +388,16 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 			RoleRecon,
 		} {
 			prof := specialists[role]
-			matchCount := 0
+			score := 0
 			for _, kw := range prof.Keywords {
-				if strings.Contains(summaryLower, kw) {
-					matchCount++
-				}
+				score += scoreSpecialistKeyword(summaryLower, kw)
 			}
-			if matchCount > 0 {
-				scores = append(scores, checkOrder{role: role, score: matchCount})
+			if score > 0 {
+				scores = append(scores, checkOrder{role: role, score: score})
 			}
 		}
 
-		// Pick highest matching specialist
+		// Pick highest weighted specialist
 		bestRole := RoleGeneral
 		maxScore := 0
 		for _, sc := range scores {
@@ -409,6 +412,67 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 	}
 
 	return RoleGeneral
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func containsWordBounded(text, kw string) bool {
+	off := 0
+	for {
+		idx := strings.Index(text[off:], kw)
+		if idx < 0 {
+			return false
+		}
+		start := off + idx
+		end := start + len(kw)
+		leftOK := start == 0 || !isASCIIWordByte(text[start-1])
+		rightOK := end == len(text) || !isASCIIWordByte(text[end])
+		if leftOK && rightOK {
+			return true
+		}
+		off = start + 1
+	}
+}
+
+func scoreSpecialistKeyword(summaryLower, kw string) int {
+	if kw == "" {
+		return 0
+	}
+	hasSpaceOrUnder := strings.ContainsAny(kw, " _-")
+	isASCII := true
+	for i := 0; i < len(kw); i++ {
+		if kw[i] >= 128 {
+			isASCII = false
+			break
+		}
+	}
+	if !isASCII {
+		if strings.Contains(summaryLower, kw) {
+			return 2
+		}
+		return 0
+	}
+	if hasSpaceOrUnder {
+		if strings.Contains(summaryLower, kw) {
+			return 3
+		}
+		return 0
+	}
+	if len(kw) <= 4 {
+		if containsWordBounded(summaryLower, kw) {
+			return 1
+		}
+		return 0
+	}
+	if containsWordBounded(summaryLower, kw) {
+		return 2
+	}
+	if strings.Contains(summaryLower, kw) {
+		return 1
+	}
+	return 0
 }
 
 // SpecialistSystem renders the complete system prompt for a specialized worker.

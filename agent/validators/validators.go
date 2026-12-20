@@ -36,6 +36,9 @@ type TargetSpec struct {
 	CustomPayloads   []string
 	WarmPayloads     []string // Pre-warmed bypass payloads from FailureMemory (never disables mid-loop WAF/CSP synthesis)
 	WAFVendor        string
+	DetectedContext  string // Observed reflection/injection context (e.g. html_attr_dq, js_string) propagated across retry waves
+	ObservedCSP      string // Observed Content-Security-Policy header propagated across retry waves
+	SurvivingChars   string // Observed unescaped characters from Stage-1 canary probe
 	AdaptiveWAFWaves int    // Max adaptive WAF evasion waves (resolved from CapabilityProfile 1..20)
 	AdaptiveCSPWaves int    // Max adaptive CSP bypass waves
 	DOMCandidates    int    // Max distinct reflected candidates verified in headless DOM browser

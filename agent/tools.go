@@ -671,10 +671,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		hotAtRender = cg.hotSet()
 	}
 	hidden := func(id int64) bool { _, c := covered[id]; return c && !hotAtRender[id] }
-	const openIntentsCap = 30
+	const openIntentsCap = 60
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC —— 优先级最高的前 N 条；真实总数见 frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
-	all, _ := t.ts.ListByKind(db.KindIntent, 300)
+	all, _ := t.ts.ListByKind(db.KindIntent, 1000)
 	var running, recentDone []*db.Node
 	for _, n := range all {
 		switch n.State {
@@ -718,7 +718,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// 让 planner 每轮判目标时一眼看到最近确认的漏洞；全量/更早的用 list_findings 取。
 	// 每条只留 {id, summary, from_intent?}：from_intent 是产生本漏洞的意图。
 	// evidence/assets/vulnclass/severity/state 等仍可用 list_findings / node_detail(id) 取。
-	const findingListCap = 10
+	const findingListCap = 30
 	findingList := make([]map[string]any, 0, findingListCap)
 	for _, n := range vulnNodes {
 		if len(findingList) >= findingListCap {
@@ -736,7 +736,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// recent_facts：非折叠事实里最新的一窗（≤N，factNodes 按 id 降序即最新在前）。已折进
 	// digest 且仍冷的（hidden）走 cold_digests，不在此重复。每条 {id, summary, from_intent?,
 	// confidence?}；evidence 等详情用 node_detail(id)。更早的用 list_facts 翻。
-	const recentFactsCap = 20
+	const recentFactsCap = 40
 	recentFacts := make([]map[string]any, 0, recentFactsCap)
 	for _, n := range factNodes {
 		if len(recentFacts) >= recentFactsCap {
@@ -762,7 +762,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	out["recent_facts"] = recentFacts
 	// recent_done_intents：非折叠的已结束意图里最新的一窗（≤N，recentDone 已按 id 降序）。
 	// 更早的看 done_intents_total 计数 + node_detail(id)。
-	const recentDoneCap = 12
+	const recentDoneCap = 24
 	if len(recentDone) > recentDoneCap {
 		recentDone = recentDone[:recentDoneCap]
 	}
@@ -774,7 +774,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	// cold-digest §6.1: 折叠冷区的 digest body，按最新成员时间降序取前 N；被截的更旧 digest
 	// 只给裸 id（仍可 expand_digest 展开），避免冷区唯一出口被无限拉长。
-	const coldDigestsCap = 15
+	const coldDigestsCap = 25
 	if cds, more := coldDigestsRecent(t.ts, coldDigestsCap); len(cds) > 0 {
 		out["cold_digests"] = cds // [{id, body, member_count}] —— 直接读 body (§6.1)
 		if len(more) > 0 {
@@ -1487,7 +1487,7 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 // --- planner write tools ---
 
 // intentItem 是 add_intent 批量/单条的一条探索方向。
-const maxIntentSummaryRunes = 400
+const maxIntentSummaryRunes = 800
 
 func clampIntentSummary(s string) string {
 	s = strings.TrimSpace(s)
@@ -2952,10 +2952,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 						result.EvidenceNote += fmt.Sprintf(" ✅ 成功链路已沉淀为 playbook #%d（同类目标将自动参考）。", pbID)
 					}
 				}
-				if n, vnote := DispatchVariantIntents(t, a.VulnClass, storedSeverity, a.Evidence,
-					recorded.NodeID, pid(a.IntentID), pidList(a.AssetIDs)); n > 0 && vnote != "" {
-					result.EvidenceNote += " " + vnote
-				}
+			}
+			if n, vnote := DispatchVariantIntentsWithLedger(t, a.VulnClass, storedSeverity, a.Evidence,
+				recorded.NodeID, pid(a.IntentID), pidList(a.AssetIDs), ledger); n > 0 && vnote != "" {
+				result.EvidenceNote += " " + vnote
 			}
 		}
 		if bindIntent := pid(a.IntentID); bindIntent > 0 && t.taskID > 0 {
