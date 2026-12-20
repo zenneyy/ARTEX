@@ -90,7 +90,7 @@ func TestResourceAPIRequiresExplicitEnablePG(t *testing.T) {
 		return p
 	}
 
-	// 1) 默认：自动调优关闭、计划未生效、有效 workers 仍是 3。
+	// 1) 默认：自动调优关闭、计划未生效、有效 workers 仍是 defaultWorkers (5)。
 	code, out := do("GET", "/api/resource", nil)
 	if code != 200 {
 		t.Fatalf("GET /api/resource = %d (%v)", code, out)
@@ -101,14 +101,14 @@ func TestResourceAPIRequiresExplicitEnablePG(t *testing.T) {
 	if got := planOf(out)["enabled"]; got != false {
 		t.Fatalf("default plan.enabled = %v, want false", got)
 	}
-	if got := out["effective"].(map[string]any)["workers"]; got != float64(3) {
-		t.Fatalf("default effective workers = %v, want 3", got)
+	if got := out["effective"].(map[string]any)["workers"]; got != float64(defaultWorkers) {
+		t.Fatalf("default effective workers = %v, want %d", got, defaultWorkers)
 	}
 	if got := planOf(out)["max_jobs"]; got != float64(0) {
 		t.Fatalf("default plan.max_jobs = %v, want 0 (no gate)", got)
 	}
-	if m.Workers() != 3 {
-		t.Fatalf("Manager.Workers() = %d, want 3", m.Workers())
+	if m.Workers() != defaultWorkers {
+		t.Fatalf("Manager.Workers() = %d, want %d", m.Workers(), defaultWorkers)
 	}
 
 	// 2) 开启自动调优：新库（无 workers 记录）由计划推导 worker。
