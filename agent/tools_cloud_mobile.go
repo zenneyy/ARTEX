@@ -754,6 +754,49 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 			res["queued_jni_binaries"] = queuedJNI
 			res["exported_primitives_recorded"] = exportedPrims
 			res["exploitation_mode"] = mode
+			if pkgName != "" {
+				var expList []map[string]any
+				if rawExp, ok := res["exported_components"].([]any); ok {
+					for _, x := range rawExp {
+						if m, ok2 := x.(map[string]any); ok2 {
+							expList = append(expList, m)
+						}
+					}
+				}
+				var dlList []string
+				if rawDL, ok := res["deep_links"].([]any); ok {
+					for _, x := range rawDL {
+						if s, ok2 := x.(string); ok2 && strings.TrimSpace(s) != "" {
+							dlList = append(dlList, s)
+						}
+					}
+				}
+				var jniList []map[string]any
+				if rawJNI, ok := res["jni_binaries"].([]any); ok {
+					for _, x := range rawJNI {
+						if m, ok2 := x.(map[string]any); ok2 {
+							jniList = append(jniList, m)
+						}
+					}
+				}
+				var pocList []string
+				if rawPocs, ok := res["intent_pocs"].([]any); ok {
+					for _, x := range rawPocs {
+						if s, ok2 := x.(string); ok2 {
+							pocList = append(pocList, s)
+						}
+					}
+				}
+				RecordAndroidSurfaceSnapshot(t.taskID, AndroidSurfaceSnapshot{
+					Package:            pkgName,
+					VersionName:        verName,
+					APKPath:            in.APKPath,
+					ExportedComponents: expList,
+					DeepLinks:          dlList,
+					JNIBinaries:        jniList,
+					IntentPoCs:         pocList,
+				})
+			}
 			if rt != nil {
 				if consumed := rt.ConsumeMobileTarget(in.APKPath, pkgName); consumed > 0 {
 					res["consumed_mobile_targets"] = consumed
@@ -791,14 +834,16 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 		"【自适应 Frida Pinning 绕过与运行时抓包】生成并按策略轮换执行覆盖 OkHttp3/Conscrypt/X509TrustManager/BoringSSL/Cronet 的通用 Hook（自动切换 USB/remote、spawn/attach，并在被反调试拦截时返回 Frida-Gadget 重打包方案），将捕获到的在作用域内 API 自动喂入 CRSRuntime。",
 		obj(map[string]any{
 			"package":  str("Android 应用包名（如 com.example.app）"),
-			"remote":   str("可选：frida-server 地址（默认 127.0.0.1:27042）"),
+			"remote":   str("可选：frida-server 地址（默认使用 Android Lab 配置或 127.0.0.1:27042）"),
+			"profiles": str("可选：逗号分隔的 Frida 诊断探针（crypto,webview,jni）"),
 			"out_dir":  str("可选：Hook 脚本生成目录"),
 		}, "package"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				Package string `json:"package"`
-				Remote  string `json:"remote"`
-				OutDir  string `json:"out_dir"`
+				Package  string `json:"package"`
+				Remote   string `json:"remote"`
+				Profiles string `json:"profiles"`
+				OutDir   string `json:"out_dir"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
@@ -807,21 +852,27 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 			if t.dryRun || mode == db.ExploitationModeDryRun {
 				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行 Frida 运行时插桩 Hook（请改用静态 mobile_apk_audit）"), nil
 			}
-			if strings.TrimSpace(in.Remote) != "" && mode != db.ExploitationModeMaximumDestructive {
+			labCfg := CurrentAndroidLabConfig()
+			remoteAddr := strings.TrimSpace(in.Remote)
+			if remoteAddr == "" && labCfg.Enabled && labCfg.FridaAddr != "" {
+				remoteAddr = labCfg.FridaAddr
+			}
+			isLabEndpoint := IsConfiguredLabFridaAddr(remoteAddr)
+			if remoteAddr != "" && !isLabEndpoint && mode != db.ExploitationModeMaximumDestructive {
 				if t.programProfile != nil && t.programProfile.ExploitationMode == db.ExploitationModeNonDestructive {
-					return toolError("【测试模态拦截】non_destructive 模式禁止连接远端 frida-server（可使用本地 USB 或开启 maximum_destructive）"), nil
+					return toolError("【测试模态拦截】non_destructive 模式禁止连接非 Lab 远端 frida-server（请使用已配置的 Android Lab AVD 或开启 maximum_destructive）"), nil
 				}
 				if t.programProfile != nil && !t.isLabAuthorized() {
-					return toolError("【Program Profile / RoE 拦截】未开启 maximum_destructive 或 PrivateLab 时禁止连接远端 Frida 服务"), nil
+					return toolError("【Program Profile / RoE 拦截】未开启 maximum_destructive 或 PrivateLab 时禁止连接非 Lab 远端 Frida 服务"), nil
 				}
 			}
 			if strings.TrimSpace(in.Package) == "" {
 				return toolError("package 必填"), nil
 			}
-			if r := strings.TrimSpace(in.Remote); r != "" {
-				rHost, _, _ := strings.Cut(r, ":")
+			if remoteAddr != "" && !isLabEndpoint {
+				rHost, _, _ := strings.Cut(remoteAddr, ":")
 				if rHost != "" && rHost != "127.0.0.1" && rHost != "localhost" {
-					if ok, reason := t.authorizeWebTarget(ctx, "http://"+r); !ok {
+					if ok, reason := t.authorizeWebTarget(ctx, "http://"+remoteAddr); !ok {
 						return toolError("【范围安全拦截】remote Frida 服务不在授权范围: " + reason), nil
 					}
 				}
@@ -837,8 +888,11 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 			}
 			scriptPath := resolveSkillScript("skills", "apk-reverse", "scripts", "apk_attack_pipeline.py")
 			args := []string{scriptPath, "--mode", "frida", "--package", in.Package}
-			if in.Remote != "" {
-				args = append(args, "--remote", in.Remote)
+			if remoteAddr != "" {
+				args = append(args, "--remote", remoteAddr)
+			}
+			if strings.TrimSpace(in.Profiles) != "" {
+				args = append(args, "--profiles", strings.TrimSpace(in.Profiles))
 			}
 			if outDir != "" {
 				args = append(args, "--out-dir", outDir)
@@ -935,7 +989,350 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 				}
 			}
 			res["exploitation_mode"] = mode
+			stStr, _ := res["status"].(string)
+			fridaEvStatus := "success"
+			if stStr != "hooked" {
+				fridaEvStatus = "adapted"
+			}
+			PublishAndroidLiveEvent(AndroidLiveEvent{
+				TaskID:       t.taskID,
+				Kind:         "frida_event",
+				Phase:        "Frida Bypass",
+				Title:        fmt.Sprintf("Frida instrumentation (%s) -> %s", in.Package, stStr),
+				What:         fmt.Sprintf("Attached Frida runtime hooks (profiles=%s) to %s on %s.", strings.TrimSpace(in.Profiles), in.Package, remoteAddr),
+				WhyLearnNote: "Dynamic Frida hooks verify whether client-side TLS certificate pinning (OkHttp3, Conscrypt, BoringSSL/libflutter.so) and crypto/WebView APIs enforce security controls at runtime.",
+				CWE:          "CWE-295",
+				Command:      fmt.Sprintf("frida %s -f %s -l artex_universal_ssl_bypass.js", func() string { if remoteAddr != "" { return "-H " + remoteAddr }; return "-U" }(), in.Package),
+				Status:       fridaEvStatus,
+				Package:      in.Package,
+			})
 			return jsonResult(res)
 		},
 	)
+}
+
+// mobileDeviceManage controls the configured host Google AOSP x86_64 AVD lab (status, Play Store
+// acquisition & split-APK pull, APK install, MITM proxy routing, and snapshot save/load).
+func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
+	return writeTool(
+		"mobile_device_manage",
+		"【Android AVD 靶机生命周期与 Play Store / 快照管理器】查询 AOSP x86_64 AVD（含 libndk_translation ARM64 转译、Magisk、Frida）状态、打开 Play Store 或拉取已安装应用的 base+split APK、安装 APK、配置 ARTEX/Burp MITM 代理及保存/恢复干净快照。",
+		obj(map[string]any{
+			"action":        str("操作类型：status | acquire_playstore | prepare_apk | configure_proxy | snapshot_list | snapshot_save | snapshot_load | uninstall"),
+			"package":       str("可选：Android 应用包名或 Google Play Store URL（如 https://play.google.com/store/apps/details?id=com.example.app）"),
+			"apk_path":      str("可选（prepare_apk）：任务目录内的 APK 文件或 split-APK 目录"),
+			"snapshot_name": str("可选（snapshot_save / snapshot_load）：快照名（默认 clean_rooted_base）"),
+			"clear_proxy":   boolp("可选（configure_proxy）：为 true 时清除设备全局代理"),
+		}, "action"),
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				Action       string `json:"action"`
+				Package      string `json:"package"`
+				APKPath      string `json:"apk_path"`
+				SnapshotName string `json:"snapshot_name"`
+				ClearProxy   bool   `json:"clear_proxy"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			action := strings.ToLower(strings.TrimSpace(in.Action))
+			mode := t.EffectiveExploitationMode()
+			cfg := CurrentAndroidLabConfig()
+
+			if action != "status" && action != "snapshot_list" && (t.dryRun || mode == db.ExploitationModeDryRun) {
+				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式仅允许 mobile_device_manage(action=\"status\"|\"snapshot_list\") 只读探查"), nil
+			}
+			if action == "prepare_apk" && !cfg.AllowDeviceInstall && cfg.Enabled {
+				return toolError("【Android Lab 策略拦截】当前设置未开启 allow_device_install，禁止向 AVD 安装 APK"), nil
+			}
+
+			pkg := strings.TrimSpace(in.Package)
+			if extracted := ExtractPlayStorePackageID(pkg); extracted != "" {
+				pkg = extracted
+			}
+			apkPath := strings.TrimSpace(in.APKPath)
+			if apkPath != "" && !filepath.IsAbs(apkPath) && t.runDir != "" {
+				cand := filepath.Join(t.runDir, apkPath)
+				if _, err := os.Stat(cand); err == nil {
+					apkPath = cand
+				}
+			}
+
+			scriptPath := resolveSkillScript("skills", "apk-reverse", "scripts", "android_dynamic_engine.py")
+			args := []string{scriptPath}
+			switch action {
+			case "status":
+				args = append(args, "--action", "status")
+			case "acquire_playstore":
+				if !IsValidAndroidPackageName(pkg) {
+					return toolError("acquire_playstore 需要有效的 Android package 名或 Play Store URL"), nil
+				}
+				outDir := t.runDir
+				if outDir == "" {
+					outDir = os.TempDir()
+				}
+				args = append(args, "--action", "acquire_playstore", "--package", pkg, "--out-dir", outDir)
+			case "prepare_apk":
+				if apkPath == "" {
+					return toolError("prepare_apk 需要提供 apk_path"), nil
+				}
+				args = append(args, "--action", "prepare_apk", "--apk", apkPath)
+			case "configure_proxy":
+				args = append(args, "--action", "configure_proxy")
+				if in.ClearProxy {
+					args = append(args, "--clear-proxy")
+				} else {
+					pAddr, pPort := ResolveAndroidProxyTarget(cfg)
+					if pAddr == "" {
+						return toolError("当前 Android Lab 代理模式为 off，请先在设置中启用 artex / burp / custom 代理"), nil
+					}
+					args = append(args, "--proxy-addr", pAddr, "--proxy-port", fmt.Sprintf("%d", pPort))
+				}
+			case "snapshot_list", "snapshot_save", "snapshot_load":
+				op := strings.TrimPrefix(action, "snapshot_")
+				snap := strings.TrimSpace(in.SnapshotName)
+				if snap == "" {
+					snap = cfg.SnapshotName
+				}
+				args = append(args, "--action", "snapshot", "--snapshot-op", op, "--snapshot-name", snap)
+			case "uninstall":
+				if !IsValidAndroidPackageName(pkg) {
+					return toolError("uninstall 需要有效的 Android package 名"), nil
+				}
+				args = append(args, "--action", "uninstall", "--package", pkg)
+			default:
+				return toolErrorf("不支持的 action: %s", action), nil
+			}
+
+			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			if err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("mobile_device_manage failed: %v", err), "output": string(out)})
+			}
+			var res map[string]any
+			if jerr := json.Unmarshal(out, &res); jerr != nil {
+				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+			publishStepsToAndroidLiveBus(t.taskID, pkg, res["steps"])
+			if baseAPK, _ := res["base_apk"].(string); baseAPK != "" {
+				if rt := t.CRSRuntime(); rt != nil {
+					rt.QueueMobileTarget(CRSMobileTarget{Path: baseAPK, Package: pkg, Source: "playstore_avd_pull"})
+				}
+				res["next_actions"] = []map[string]any{
+					{"tool": "mobile_apk_audit", "apk_path": baseAPK, "reason": "Pulled production Play Store APK; run static Manifest/DEX/JNI audit."},
+					{"tool": "mobile_dynamic_crawl_and_fuzz", "apk_path": baseAPK, "package": pkg, "reason": "Execute full live dynamic AVD assessment with live UI walkthrough."},
+				}
+			}
+			res["exploitation_mode"] = mode
+			return jsonResult(res)
+		},
+	)
+}
+
+// mobileDynamicCrawlAndFuzz orchestrates end-to-end live dynamic Android security assessment on
+// the configured AOSP AVD and streams step-by-step learning annotations to the ARTEX Live UI.
+func (t *ToolSet) mobileDynamicCrawlAndFuzz() actool.CoreTool {
+	return writeTool(
+		"mobile_dynamic_crawl_and_fuzz",
+		"【Android AVD 端到端动态评估与实时教学编排器】在授权 AOSP x86_64 AVD 上自动完成：框架/ABI 指纹识别 → 安装授权 APK → UIAutomator 界面漫游与截图 → 导出组件/DeepLink/ContentProvider 权限审计 → Magisk 私有存储与 Logcat/Tombstone 崩溃取证，实时推送步骤原理解析到 Android Live 界面并串联 API/JNI 后续分析。",
+		obj(map[string]any{
+			"apk_path":    str("可选：本地或已拉取的 APK 文件路径"),
+			"package":     str("可选：Android 应用包名或 Google Play Store URL（若省略则从 APK 解析）"),
+			"install_apk": boolp("可选：是否自动向 AVD 安装该 APK（受 allow_device_install 与 dry_run 约束）"),
+			"crawl_steps": intp("可选：UIAutomator 自动界面探索步数（0..8，默认 4）"),
+			"asset_id":    intp("关联资产 ID"),
+		}),
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var in struct {
+				APKPath    string `json:"apk_path"`
+				Package    string `json:"package"`
+				InstallAPK bool   `json:"install_apk"`
+				CrawlSteps int    `json:"crawl_steps"`
+				AssetID    int64  `json:"asset_id"`
+			}
+			if err := json.Unmarshal(input, &in); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			mode := t.EffectiveExploitationMode()
+			if t.dryRun || mode == db.ExploitationModeDryRun {
+				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行动态 AVD 测试（请改用静态 mobile_apk_audit）"), nil
+			}
+			apkPath := strings.TrimSpace(in.APKPath)
+			if apkPath != "" && !filepath.IsAbs(apkPath) && t.runDir != "" {
+				cand := filepath.Join(t.runDir, apkPath)
+				if _, err := os.Stat(cand); err == nil {
+					apkPath = cand
+				}
+			}
+			pkg := strings.TrimSpace(in.Package)
+			if extracted := ExtractPlayStorePackageID(pkg); extracted != "" {
+				pkg = extracted
+			}
+			outDir := filepath.Join(os.TempDir(), "artex_android_dyn")
+			if t.runDir != "" {
+				outDir = filepath.Join(t.runDir, "android_dynamic")
+			}
+			crawlSteps := in.CrawlSteps
+			if crawlSteps <= 0 {
+				crawlSteps = 4
+			}
+
+			scriptPath := resolveSkillScript("skills", "apk-reverse", "scripts", "android_dynamic_engine.py")
+			args := []string{
+				scriptPath,
+				"--action", "dynamic_audit",
+				"--out-dir", outDir,
+				"--mode", mode,
+				"--crawl-steps", fmt.Sprintf("%d", crawlSteps),
+			}
+			if apkPath != "" {
+				args = append(args, "--apk", apkPath)
+			}
+			if pkg != "" {
+				args = append(args, "--package", pkg)
+			}
+			if in.InstallAPK && CurrentAndroidLabConfig().AllowDeviceInstall {
+				args = append(args, "--install-apk")
+			}
+
+			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			if err != nil {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("mobile_dynamic_crawl_and_fuzz failed: %v", err), "output": string(out)})
+			}
+			var res map[string]any
+			if jerr := json.Unmarshal(out, &res); jerr != nil {
+				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+			resolvedPkg, _ := res["package"].(string)
+			if resolvedPkg == "" {
+				resolvedPkg = pkg
+			}
+			publishStepsToAndroidLiveBus(t.taskID, resolvedPkg, res["steps"])
+
+			// Update Live Playground surface snapshot
+			if resolvedPkg != "" {
+				fw := ""
+				if fp, ok := res["fingerprint"].(map[string]any); ok {
+					fw, _ = fp["framework"].(string)
+				}
+				var expList []map[string]any
+				if rawExp, ok := res["exported_components"].([]any); ok {
+					for _, x := range rawExp {
+						if m, ok2 := x.(map[string]any); ok2 {
+							expList = append(expList, m)
+						}
+					}
+				}
+				var dlList, storList []string
+				if rawDL, ok := res["deep_links"].([]any); ok {
+					for _, x := range rawDL {
+						if s, ok2 := x.(string); ok2 {
+							dlList = append(dlList, s)
+						}
+					}
+				}
+				if rawSF, ok := res["storage_files"].([]any); ok {
+					for _, x := range rawSF {
+						if s, ok2 := x.(string); ok2 {
+							storList = append(storList, s)
+						}
+					}
+				}
+				RecordAndroidSurfaceSnapshot(t.taskID, AndroidSurfaceSnapshot{
+					Package:            resolvedPkg,
+					Framework:          fw,
+					APKPath:            apkPath,
+					ExportedComponents: expList,
+					DeepLinks:          dlList,
+					StorageFiles:       storList,
+				})
+			}
+
+			// Persist verified storage & native crash primitives + queue JNI crash libs into CRSRuntime
+			rt := t.CRSRuntime()
+			if hits, ok := res["storage_secret_hits"].([]any); ok && len(hits) > 0 {
+				t.persistPrimitive(in.AssetID, Primitive{
+					Class:      ClassInfoLeak,
+					Name:       fmt.Sprintf("Android Cleartext Storage Token Indicators in %s (%d)", resolvedPkg, len(hits)),
+					Confidence: "verified",
+					SourceNode: t.ownerNode,
+					AssetID:    in.AssetID,
+					Yields:     []Capability{{Type: "MOBILE_STORAGE", Key: "CLEARTEXT_CREDENTIAL_INDICATOR", Value: resolvedPkg}},
+					Context:    map[string]any{"package": resolvedPkg, "count": len(hits)},
+				}, true)
+			}
+			if diag, ok := res["logcat_diagnostics"].(map[string]any); ok {
+				if crashLibs, ok2 := diag["crash_native_libs"].([]any); ok2 && len(crashLibs) > 0 {
+					for _, rl := range crashLibs {
+						libName, _ := rl.(string)
+						if libName == "" {
+							continue
+						}
+						t.persistPrimitive(in.AssetID, Primitive{
+							Class:      ClassMemoryCorruption,
+							Name:       fmt.Sprintf("Android Native Crash in %s (%s)", libName, resolvedPkg),
+							Confidence: "verified",
+							SourceNode: t.ownerNode,
+							AssetID:    in.AssetID,
+							Yields:     []Capability{{Type: "MOBILE_JNI", Key: "NATIVE_CRASH_SO", Value: libName}},
+							Context:    map[string]any{"package": resolvedPkg, "library": libName},
+						}, true)
+						if rt != nil {
+							rt.QueueBinaryTarget(CRSBinaryTarget{
+								Path:   libName,
+								Kind:   "jni_crash_so",
+								Source: "mobile_dynamic_crawl_and_fuzz:" + resolvedPkg,
+							})
+						}
+					}
+				}
+			}
+			if rt != nil && (apkPath != "" || resolvedPkg != "") {
+				if consumed := rt.ConsumeMobileTarget(apkPath, resolvedPkg); consumed > 0 {
+					res["consumed_mobile_targets"] = consumed
+				}
+			}
+			res["exploitation_mode"] = mode
+			res["next_actions"] = []map[string]any{
+				{"tool": "mobile_frida_hook", "package": resolvedPkg, "profiles": "crypto,webview,jni", "reason": "Run Frida runtime TLS/crypto/WebView/JNI instrumentation on the active AVD."},
+				{"tool": "api_fuzz_start_daemon", "reason": "Fuzz backend APIs discovered through live mobile UI crawling and MITM proxy capture."},
+			}
+			return jsonResult(res)
+		},
+	)
+}
+
+func publishStepsToAndroidLiveBus(taskID int64, pkg string, rawSteps any) {
+	steps, ok := rawSteps.([]any)
+	if !ok || len(steps) == 0 {
+		return
+	}
+	for _, rs := range steps {
+		sm, ok := rs.(map[string]any)
+		if !ok {
+			continue
+		}
+		strVal := func(k string) string { v, _ := sm[k].(string); return v }
+		intVal := func(k string) int {
+			if f, ok := sm[k].(float64); ok {
+				return int(f)
+			}
+			return 0
+		}
+		PublishAndroidLiveEvent(AndroidLiveEvent{
+			TaskID:        taskID,
+			Kind:          "action_event",
+			Phase:         strVal("phase"),
+			Title:         strVal("title"),
+			What:          strVal("what"),
+			WhyLearnNote:  strVal("why_learn_note"),
+			CWE:           strVal("cwe"),
+			Command:       strVal("command"),
+			Status:        strVal("status"),
+			OutputSnippet: strVal("output_snippet"),
+			Package:       pkg,
+			Component:     strVal("component"),
+			TouchX:        intVal("touch_x"),
+			TouchY:        intVal("touch_y"),
+		})
+	}
 }

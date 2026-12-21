@@ -78,6 +78,8 @@ func ScanCrossDomainSurfaceHints(text string, uploadDir string) CrossDomainSurfa
 		low := strings.ToLower(uClean)
 		if strings.HasSuffix(low, ".apk") || strings.HasSuffix(low, ".aab") {
 			addMobile(agent.CRSMobileTarget{URL: uClean, Source: "task_context_url"})
+		} else if playPkg := agent.ExtractPlayStorePackageID(uClean); playPkg != "" {
+			addMobile(agent.CRSMobileTarget{URL: uClean, Package: playPkg, Source: "task_playstore_url"})
 		}
 		if reOpenAPIorSchemaURL.MatchString(low) {
 			addEndpoint(agent.CRSSeedEndpoint{Method: "GET", URL: uClean, Source: "surface_bootstrap_schema"})
@@ -197,7 +199,7 @@ func BootstrapTaskCrossDomainSurfaces(ctx context.Context, t *Task, workDir stri
 
 	queuedMobile, queuedCloud, queuedEP := 0, 0, 0
 	for _, mt := range plan.MobileTargets {
-		if mt.URL != "" && !isScopedURL(mt.URL) {
+		if mt.URL != "" && mt.Source != "task_playstore_url" && !isScopedURL(mt.URL) {
 			continue
 		}
 		if se != nil && se.QueueMobileTarget(mt) {

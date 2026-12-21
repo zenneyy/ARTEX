@@ -206,6 +206,7 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 		"exploitation_mode":  exploitationMode,
 		"recon_queues":       rt.ReconQueuesSummary(),
 		"patch_watch":        patchWatchSummary,
+		"android_lab":        agent.CurrentAndroidLabConfig(),
 		"fuzz_sessions":      fuzzSessions,
 		"api_fuzz_sessions":  apiFuzzSessions,
 		"active_sandboxes":   activeSandboxes,

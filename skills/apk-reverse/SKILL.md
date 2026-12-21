@@ -26,11 +26,10 @@ tags:
 
 - 工具链由 `install.sh` / Docker 镜像 / 宿主环境页装好：`java`、`apktool`、`aapt`、
   `adb`、`jadx`、`frida`、`objection`。
-- **服务器通常没有真机/模拟器**：
-  - 有设备（USB/远程 adb，例如 `adb connect 127.0.0.1:7555`）→ 走真机动态链路；
-  - 无设备 → **静态为主 + 流量模拟**：jadx/apktool 读逻辑，接口用平台流量捕获/代理验证，
-    不做需要真机的 Hook（写清「需要设备后才能完成」）。
-- 不在服务器上装模拟器；需要动态验证时向用户要设备或授权环境。
+- **内置宿主 AOSP `x86_64` AVD 靶机支持（含 `libndk_translation` ARM64 转译、Magisk、Frida 与快照）**：
+  - 先调用 `mobile_device_manage(action="status")` 检测已配置的 Android AVD Lab（或 Play Store URL 调用 `acquire_playstore` 拉取完整 split APK）；
+  - 若设备在线：使用 `mobile_dynamic_crawl_and_fuzz`、`mobile_apk_audit(run_adb=true)` 与 `mobile_frida_hook` 执行完整动态评估（每一步自动同步到 `/function/android-lab` 实时教学屏）；
+  - 无设备在线 → **静态为主 + 流量模拟**：`mobile_apk_audit` / jadx / apktool 分析逻辑，接口用平台工具验证，并在报告写清「未连接 AVD，动态验证待设备就绪」。
 
 ## 自带脚本（优先用）
 

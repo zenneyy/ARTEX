@@ -23,6 +23,7 @@ import type { Settings } from "@/lib/types";
 import { UpdateCard } from "./_components/update-card";
 import { TLSCard } from "./_components/tls-card";
 import { BurpCard } from "./_components/burp-card";
+import { AndroidLabCard } from "./_components/android-lab-card";
 import { PeakValleyCard } from "./_components/peak-valley-card";
 import { ResourceCard } from "./_components/resource-card";
 
@@ -782,6 +783,9 @@ export default function SystemSettingsPage() {
         </div>
         <div className="order-18 lg:col-span-2">
           <BurpCard />
+        </div>
+        <div className="order-19 lg:col-span-2">
+          <AndroidLabCard />
         </div>
 
         <Card className="order-21">

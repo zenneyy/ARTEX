@@ -850,6 +850,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.k8sSurfaceAudit(),
 		t.mobileAPKAudit(),
 		t.mobileFridaHook(),
+		t.mobileDeviceManage(),
+		t.mobileDynamicCrawlAndFuzz(),
 		t.cliRunAdapted(),
 		t.infraMiddlewareAudit(),
 		t.businessInvariantFuzz(),

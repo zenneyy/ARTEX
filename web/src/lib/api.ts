@@ -504,6 +504,92 @@ export function openAuthenticatedComputerWS(
   };
 }
 
+export function openAuthenticatedAndroidLabWS(
+  taskId: string | undefined,
+  handlers: {
+    onOpen?: (ws: WebSocket) => void;
+    onFrame?: (pngBlob: Blob) => void;
+    onMessage?: (msg: {
+      type: string;
+      mode?: string;
+      width?: number;
+      height?: number;
+      connected?: boolean;
+      error?: string;
+      config?: import("./types").AndroidLabConfig;
+      events?: import("./types").AndroidLiveEvent[];
+      event?: import("./types").AndroidLiveEvent;
+      surface?: import("./types").AndroidSurfaceSnapshot | null;
+      line?: string;
+      status?: string;
+      ts?: number;
+    }) => void;
+    onClose?: () => void;
+    onAuthError?: () => void;
+  },
+): () => void {
+  let closed = false;
+  let activeWs: WebSocket | null = null;
+  const overrideBase =
+    process.env.NEXT_PUBLIC_SSE_BASE !== undefined
+      ? process.env.NEXT_PUBLIC_SSE_BASE
+      : process.env.NODE_ENV === "production"
+        ? ""
+        : undefined;
+  const loc =
+    typeof window !== "undefined"
+      ? {
+          protocol: window.location.protocol,
+          hostname: window.location.hostname,
+          host: window.location.host,
+          origin: window.location.origin,
+        }
+      : undefined;
+  const wsPath = taskId ? `/tasks/${encodeURIComponent(taskId)}/android-lab/ws` : "/android-lab/ws";
+  const { url, crossOrigin } = buildComputerWSUrl(wsPath, loc, overrideBase);
+
+  const start = async () => {
+    let targetUrl = url;
+    if (crossOrigin && !MOCK) {
+      try {
+        const res = await post<{ ticket?: string }>("/auth/sse-ticket");
+        if (closed) return;
+        if (res?.ticket) {
+          targetUrl += `?ticket=${encodeURIComponent(res.ticket)}`;
+        }
+      } catch {
+        handlers.onAuthError?.();
+      }
+    }
+    if (closed) return;
+    const ws = new WebSocket(targetUrl);
+    ws.binaryType = "blob";
+    activeWs = ws;
+    ws.onopen = () => handlers.onOpen?.(ws);
+    ws.onmessage = (ev) => {
+      if (ev.data instanceof Blob) {
+        handlers.onFrame?.(ev.data);
+        return;
+      }
+      if (typeof ev.data === "string") {
+        try {
+          handlers.onMessage?.(JSON.parse(ev.data));
+        } catch {
+          // ignore malformed non-JSON frame
+        }
+      }
+    };
+    ws.onclose = () => handlers.onClose?.();
+  };
+  void start();
+
+  return () => {
+    closed = true;
+    activeWs?.close();
+    activeWs = null;
+  };
+}
+
 const get = <T>(p: string) => http<T>(p);
 const post = <T>(p: string, body?: unknown) =>
   http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
@@ -2460,4 +2546,30 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  androidLabSettings: () =>
+    get<import("./types").AndroidLabSettingsResponse>("/settings/android-lab"),
+  updateAndroidLabSettings: (payload: Partial<import("./types").AndroidLabConfig>) =>
+    put<import("./types").AndroidLabSettingsResponse>("/settings/android-lab", payload),
+  testAndroidLab: (payload?: { adb_socket?: string; serial?: string; frida_addr?: string; frida_port?: number }) =>
+    post<import("./types").AndroidLabTestResult>("/settings/android-lab/test", payload ?? {}),
+  androidLabSnapshot: (payload: { action: "list" | "save" | "load"; name?: string; task_id?: number }) =>
+    post<{ ok: boolean; action: string; name: string; output: string; snapshots?: string[] }>("/settings/android-lab/snapshot", payload),
+  androidLabProxy: (payload: { action: "apply" | "clear"; task_id?: number }) =>
+    post<{ ok: boolean; proxy: string; port?: number }>("/settings/android-lab/proxy", payload),
+  androidLabEvents: (taskId?: string, limit = 200) =>
+    get<import("./types").AndroidLabEventsResponse>(
+      `/android-lab/events?limit=${limit}${taskId ? `&task_id=${encodeURIComponent(taskId)}` : ""}`,
+    ),
+  androidLabPlaybookUrl: (taskId?: string) =>
+    taskId
+      ? `/api/tasks/${encodeURIComponent(taskId)}/android-lab/playbook`
+      : "/api/android-lab/playbook",
+  androidLabPlaygroundRun: (payload: {
+    task_id?: number;
+    action: "open_playstore" | "launch_activity" | "open_deeplink" | "query_provider" | "pull_installed_apk" | "list_storage";
+    package?: string;
+    component?: string;
+    uri?: string;
+    authority?: string;
+  }) => post<{ ok: boolean; event: import("./types").AndroidLiveEvent; output: string }>("/android-lab/playground", payload),
 };

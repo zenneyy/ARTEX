@@ -639,13 +639,96 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
     }
 
 
-def run_adaptive_frida(package: str, target_host: str = "127.0.0.1:27042", use_usb: bool = True, work_dir: str = "") -> dict:
+FRIDA_EXTRA_PROFILES = {
+    "crypto": r"""
+// Diagnostic Crypto & Signing Telemetry (OWASP MASVS-CRYPTO verification)
+Java.perform(function () {
+    try {
+        var Cipher = Java.use('javax.crypto.Cipher');
+        Cipher.getInstance.overload('java.lang.String').implementation = function (algo) {
+            send({event: 'crypto_algo', layer: 'Cipher.getInstance', algorithm: String(algo)});
+            return this.getInstance(algo);
+        };
+    } catch (e) {}
+    try {
+        var Mac = Java.use('javax.crypto.Mac');
+        Mac.getInstance.overload('java.lang.String').implementation = function (algo) {
+            send({event: 'crypto_algo', layer: 'Mac.getInstance', algorithm: String(algo)});
+            return this.getInstance(algo);
+        };
+    } catch (e) {}
+    try {
+        var MsgDigest = Java.use('java.security.MessageDigest');
+        MsgDigest.getInstance.overload('java.lang.String').implementation = function (algo) {
+            send({event: 'crypto_algo', layer: 'MessageDigest', algorithm: String(algo)});
+            return this.getInstance(algo);
+        };
+    } catch (e) {}
+});
+""",
+    "webview": r"""
+// Diagnostic WebView & Intent Reachability Telemetry (OWASP MASVS-PLATFORM)
+Java.perform(function () {
+    try {
+        var WebView = Java.use('android.webkit.WebView');
+        WebView.loadUrl.overload('java.lang.String').implementation = function (u) {
+            send({event: 'webview_load', url: String(u)});
+            return this.loadUrl(u);
+        };
+        WebView.addJavascriptInterface.implementation = function (obj, name) {
+            send({event: 'webview_js_bridge', bridge_name: String(name)});
+            return this.addJavascriptInterface(obj, name);
+        };
+    } catch (e) {}
+    try {
+        var WebViewClient = Java.use('android.webkit.WebViewClient');
+        WebViewClient.onReceivedSslError.implementation = function (view, handler, err) {
+            send({event: 'webview_ssl_error', layer: 'WebViewClient'});
+            handler.proceed();
+        };
+    } catch (e) {}
+});
+""",
+    "jni": r"""
+// Diagnostic JNI RegisterNatives Telemetry
+try {
+    var artMod = Process.findModuleByName('libart.so');
+    if (artMod) {
+        artMod.enumerateSymbols().forEach(function (sym) {
+            if (sym.name.indexOf('RegisterNatives') !== -1 && sym.name.indexOf('CheckJNI') === -1) {
+                Interceptor.attach(sym.address, {
+                    onEnter: function (args) {
+                        send({event: 'jni_register_natives', count: args[3].toInt32()});
+                    }
+                });
+            }
+        });
+    }
+} catch (e) {}
+""",
+}
+
+
+def run_adaptive_frida(
+    package: str,
+    target_host: str = "127.0.0.1:27042",
+    use_usb: bool = True,
+    work_dir: str = "",
+    profiles: list[str] | None = None,
+) -> dict:
     """Attempt -> Observe Pinning/Anti-Frida error -> Rotate strategy (spawn/attach, USB/remote, Frida-Gadget fallback)."""
     work = work_dir or tempfile.mkdtemp(prefix="artex_frida_")
     os.makedirs(work, exist_ok=True)
     hook_path = os.path.join(work, "artex_universal_ssl_bypass.js")
+    script_parts = [UNIVERSAL_FRIDA_HOOK.strip()]
+    active_profiles = ["pinning", "network"]
+    for prof in (profiles or []):
+        pl = prof.strip().lower()
+        if pl in FRIDA_EXTRA_PROFILES:
+            script_parts.append(FRIDA_EXTRA_PROFILES[pl].strip())
+            active_profiles.append(pl)
     with open(hook_path, "w", encoding="utf-8") as f:
-        f.write(UNIVERSAL_FRIDA_HOOK.strip() + "\n")
+        f.write("\n\n".join(script_parts) + "\n")
 
     frida_bin = shutil.which("frida")
     attempts = []
@@ -742,8 +825,10 @@ def run_adb_component_checks(package_name: str, exported_components: list) -> li
     adb_bin = shutil.which("adb")
     if not adb_bin or not package_name:
         return []
+    serial = os.environ.get("ANDROID_SERIAL", "").strip()
+    adb_prefix = [adb_bin, "-s", serial] if serial else [adb_bin]
     try:
-        st = subprocess.check_output([adb_bin, "get-state"], stderr=subprocess.DEVNULL, timeout=4).decode().strip()
+        st = subprocess.check_output(adb_prefix + ["get-state"], stderr=subprocess.DEVNULL, timeout=4).decode().strip()
         if st != "device":
             return []
     except Exception:
@@ -755,7 +840,7 @@ def run_adb_component_checks(package_name: str, exported_components: list) -> li
             auth = comp["authorities"]
             try:
                 out = subprocess.check_output(
-                    [adb_bin, "shell", "content", "query", "--uri", f"content://{auth}/", "--where", "1=1"],
+                    adb_prefix + ["shell", "content", "query", "--uri", f"content://{auth}/", "--where", "1=1"],
                     stderr=subprocess.STDOUT, timeout=6,
                 ).decode("utf-8", errors="replace")
                 results.append({"kind": "provider", "authorities": auth, "accessible": "Error" not in out[:120], "sample": out[:200]})
@@ -765,7 +850,7 @@ def run_adb_component_checks(package_name: str, exported_components: list) -> li
             cname = comp["name"]
             try:
                 out = subprocess.check_output(
-                    [adb_bin, "shell", "am", "start", "-W", "-n", f"{package_name}/{cname}"],
+                    adb_prefix + ["shell", "am", "start", "-W", "-n", f"{package_name}/{cname}"],
                     stderr=subprocess.STDOUT, timeout=6,
                 ).decode("utf-8", errors="replace")
                 results.append({"kind": "activity", "name": cname, "launched": "Error:" not in out, "sample": out[:200]})
@@ -781,6 +866,7 @@ def main():
     ap.add_argument("--package", default="")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--remote", default="", help="Optional remote frida-server host:port (disables -U USB preference)")
+    ap.add_argument("--profiles", default="", help="Comma-separated Frida diagnostic profiles (crypto,webview,jni)")
     ap.add_argument("--run-adb", action="store_true", help="Opt-in: test exported components against connected authorized ADB device")
     args = ap.parse_args()
     if args.mode == "apk":
@@ -790,7 +876,8 @@ def main():
         print(json.dumps(rep, indent=2, ensure_ascii=False))
     else:
         remote_addr = args.remote.strip()
-        print(json.dumps(run_adaptive_frida(args.package, remote_addr or "127.0.0.1:27042", use_usb=not bool(remote_addr), work_dir=args.out_dir), indent=2, ensure_ascii=False))
+        profs = [p.strip() for p in args.profiles.split(",") if p.strip()]
+        print(json.dumps(run_adaptive_frida(args.package, remote_addr or "127.0.0.1:27042", use_usb=not bool(remote_addr), work_dir=args.out_dir, profiles=profs), indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

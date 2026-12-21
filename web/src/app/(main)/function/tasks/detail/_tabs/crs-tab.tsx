@@ -237,6 +237,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
   const bb = data?.blackboard;
   const rq = data?.recon_queues;
   const pwSummary = data?.patch_watch;
+  const androidLab = data?.android_lab;
   const expModeMeta = data?.exploitation_mode ? getExploitationModeMeta(data.exploitation_mode) : null;
   const totalPrimitives = bb?.total_primitives ?? primitives.length;
   const primitivesByClass = bb?.primitives_by_class ?? bb?.primitive_summary ?? {};
@@ -347,11 +348,16 @@ export function CRSTab({ taskId }: { taskId: string }) {
                   ))}
                 </div>
               )}
-              {(expModeMeta || rq || pwSummary) && (
+              {(expModeMeta || rq || pwSummary || androidLab?.enabled) && (
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   {expModeMeta && (
                     <Badge variant={expModeMeta.badgeVariant} className="text-[10px]">
                       模态: {expModeMeta.shortLabel}
+                    </Badge>
+                  )}
+                  {androidLab?.enabled && (
+                    <Badge variant="secondary" className="font-mono text-[10px]">
+                      Android AVD: {androidLab.serial || "ready"} ({androidLab.proxy_mode})
                     </Badge>
                   )}
                   {pwSummary && (pwSummary.unpatched_sbom_count > 0 || pwSummary.pending_patch_diffs > 0 || pwSummary.sources_enabled > 0) && (

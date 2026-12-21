@@ -713,6 +713,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			},
 		)
 		s.initBurpSettings()
+		s.initAndroidLabSettings()
 		SetAssemblyRuntimeStores(m.assets, m.PrimitiveStore(), m.browserRuntimeOverlay)
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, s.activeControlPorts) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		s.startScopeSentryScheduler()
@@ -1742,6 +1743,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/settings/burp", s.getBurpSettings)
 	mux.HandleFunc("PUT /api/settings/burp", s.putBurpSettings)
 	mux.HandleFunc("POST /api/settings/burp/test", s.testBurpSettings)
+	mux.HandleFunc("GET /api/settings/android-lab", s.getAndroidLabSettings)
+	mux.HandleFunc("PUT /api/settings/android-lab", s.putAndroidLabSettings)
+	mux.HandleFunc("POST /api/settings/android-lab/test", s.testAndroidLabSettings)
+	mux.HandleFunc("POST /api/settings/android-lab/snapshot", s.androidLabSnapshotAction)
+	mux.HandleFunc("POST /api/settings/android-lab/proxy", s.androidLabProxyAction)
+	mux.HandleFunc("GET /api/android-lab/events", s.androidLabEvents)
+	mux.HandleFunc("GET /api/android-lab/playbook", s.androidLabPlaybook)
+	mux.HandleFunc("POST /api/android-lab/playground", s.androidLabPlaygroundRun)
+	mux.HandleFunc("GET /api/android-lab/ws", s.androidLabWS)
+	mux.HandleFunc("GET /api/tasks/{id}/android-lab/ws", s.taskAndroidLabWS)
+	mux.HandleFunc("GET /api/tasks/{id}/android-lab/playbook", s.androidLabPlaybook)
 	mux.HandleFunc("POST /api/tools/{key}/reset", s.pgResetTool)
 	// MCP CRUD
 	mux.HandleFunc("GET /api/mcp", s.pgListMCP)

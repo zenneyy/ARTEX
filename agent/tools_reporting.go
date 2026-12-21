@@ -61,6 +61,7 @@ func (t *ToolSet) pythonExecEnvForHost(host string) []string {
 		}
 		extraEnv = append(extraEnv, ExportProgramProfileEnv(t.programProfile, t.dryRun)...)
 	}
+	extraEnv = append(extraEnv, AndroidLabExecEnv(CurrentAndroidLabConfig())...)
 	return extraEnv
 }
 

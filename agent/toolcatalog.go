@@ -40,7 +40,7 @@ func (t *ToolSet) PentestTools() []actool.CoreTool {
 		t.webBurpStatus(), t.webBurpSendRepeater(), t.webBurpSendWebSocket(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpGetSitemap(),
 		t.targetVersionRecon(), t.patchResolveUpstreamDiff(), t.patchExecuteLoop(), t.webCrawlSPA(), t.webRscan(),
 		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeSubdomainOSINT(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
-		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(),
+		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
 		t.searchVulns(), t.getVuln(), t.searchRecentCritical(),
 		t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
 	}

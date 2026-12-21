@@ -644,10 +644,15 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 								continue
 							}
 							if binPath, lerr := exec.LookPath(fields[0]); lerr == nil && binPath != "" {
+								var extraEnv []string
+								if bin == "adb" {
+									extraEnv = AndroidLabExecEnv(CurrentAndroidLabConfig())
+								}
 								if sRes, sErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 									Program:    binPath,
 									Args:       fields[1:],
 									WorkingDir: t.runDir,
+									Env:        extraEnv,
 									Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
 								}); sRes != nil && (sErr == nil || sRes.Output != "") {
 									partsOut = append(partsOut, sRes.Output)

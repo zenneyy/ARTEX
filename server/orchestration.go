@@ -634,6 +634,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedSpecialistMaxDepthBindings() // 补齐专家跨领域工具集与最大深度能力绑定(一次性)
 	s.seedSpecialistChainUpgradeV3() // 补齐多跳链式非破坏验证器 forge_verify_chain_pov 绑定(一次性)
 	s.seedSpecialistFullDepthV4()    // 补齐 D1-D5 跨域补丁/云/K8s/Android 工具集与 patch_resolve_upstream_diff 绑定(一次性)
+	s.seedAndroidLabToolsV5()        // 补齐 M1-M5 Android AVD 靶机与动态测试工具集绑定(一次性)
 	s.seedUpgradedAgentToolBindings()  // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 }
 
@@ -643,7 +644,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v12_full_depth"
+	const flag = "tool_schema_refresh_v13_android_lab"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -665,7 +666,8 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		"lookup_platform_taxonomy": true, "js_audit": true,
 		"api_recon_route_perm_tree": true, "cloud_audit_surface": true,
 		"k8s_surface_audit": true, "mobile_apk_audit": true,
-		"mobile_frida_hook": true, "patch_draft_exploits": true,
+		"mobile_frida_hook": true, "mobile_device_manage": true,
+		"mobile_dynamic_crawl_and_fuzz": true, "patch_draft_exploits": true,
 		"patch_execute_loop": true, "patch_resolve_upstream_diff": true,
 		"target_version_recon": true, "api_fuzz_triage_anomaly": true,
 		"web_pivot_cloud_ssrf": true, "web_crawl_state_graph": true,
@@ -879,6 +881,8 @@ func (s *Server) seedSpecialistToolBindings() {
 		"k8s_surface_audit",
 		"mobile_apk_audit",
 		"mobile_frida_hook",
+		"mobile_device_manage",
+		"mobile_dynamic_crawl_and_fuzz",
 		"cli_run_adapted",
 		"infra_middleware_audit",
 		"business_invariant_fuzz",
@@ -1203,6 +1207,35 @@ func (s *Server) seedSpecialistFullDepthV4() {
 	for _, ak := range []string{"worker", "pentest", "mainagent", "planner"} {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"patch_resolve_upstream_diff"}); err != nil {
 			log.Printf("[tools] 补绑 %s patch_resolve_upstream_diff 失败: %v", ak, err)
+		}
+	}
+}
+
+// seedAndroidLabToolsV5 idempotently seeds mobile_device_manage and mobile_dynamic_crawl_and_fuzz
+// and binds them across CRS specialists, worker, pentest, mainagent, and planner.
+func (s *Server) seedAndroidLabToolsV5() {
+	const flag = "specialist_tools_android_lab_v5"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if sd.Key != "mobile_device_manage" && sd.Key != "mobile_dynamic_crawl_and_fuzz" {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+	for ak, keys := range agent.SpecialistToolKeys() {
+		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
+			log.Printf("[tools] 补绑专家 %s Android Lab 工具集失败: %v", ak, err)
+		}
+	}
+	for _, ak := range []string{"worker", "pentest", "mainagent", "planner"} {
+		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"mobile_device_manage", "mobile_dynamic_crawl_and_fuzz"}); err != nil {
+			log.Printf("[tools] 补绑 %s Android Lab 工具失败: %v", ak, err)
 		}
 	}
 }

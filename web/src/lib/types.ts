@@ -3786,6 +3786,7 @@ export interface TaskCRSOverview {
     unpatched_sbom_count: number;
     pending_patch_diffs: number;
   };
+  android_lab?: AndroidLabConfig;
   fuzz_sessions: CRSFuzzTelemetry[];
   api_fuzz_sessions?: CRSAPIFuzzTelemetry[];
   active_sandboxes: number;
@@ -4025,4 +4026,87 @@ export interface MihomoSwitchResponse {
   ok: boolean;
   switched_to: string;
   group: string;
+}
+
+export interface AndroidLabConfig {
+  enabled: boolean;
+  adb_socket: string;
+  serial: string;
+  frida_addr: string;
+  frida_port: number;
+  proxy_mode: "off" | "artex" | "burp" | "custom";
+  proxy_url: string;
+  snapshot_name: string;
+  auto_reset_snapshot: boolean;
+  allow_device_install: boolean;
+}
+
+export interface AndroidLabSettingsResponse {
+  config: AndroidLabConfig;
+  effective_proxy: string;
+  effective_proxy_port: number;
+}
+
+export interface AndroidLabTestResult {
+  ok: boolean;
+  adb_connected: boolean;
+  serial: string;
+  adb_socket: string;
+  frida_addr: string;
+  frida_ok: boolean;
+  frida_process_count?: number;
+  frida_error?: string;
+  root_ok: boolean;
+  root_identity?: string;
+  model?: string;
+  api_level?: string;
+  android_release?: string;
+  abilist?: string;
+  arm64_translation_ok: boolean;
+  play_store_installed: boolean;
+  system_ca_count: number;
+  snapshots: string[];
+  error?: string;
+}
+
+export interface AndroidLiveEvent {
+  id: number;
+  ts: number;
+  task_id: number;
+  kind: "action_event" | "frida_event" | "logcat_line" | "surface_update";
+  phase: string;
+  title: string;
+  what: string;
+  why_learn_note?: string;
+  cwe?: string;
+  command?: string;
+  frida_snippet?: string;
+  status: "info" | "success" | "blocked" | "vuln_signal" | "crash" | "adapted";
+  output_snippet?: string;
+  package?: string;
+  component?: string;
+  touch_x?: number;
+  touch_y?: number;
+  frame_thumb_b64?: string;
+  meta?: Record<string, unknown>;
+}
+
+export interface AndroidSurfaceSnapshot {
+  task_id: number;
+  package: string;
+  version_name?: string;
+  framework?: string;
+  apk_path?: string;
+  exported_components?: Array<{ kind?: string; name?: string; authorities?: string }>;
+  deep_links?: string[];
+  jni_binaries?: Array<Record<string, unknown>>;
+  storage_files?: string[];
+  intent_pocs?: string[];
+  updated_at: number;
+}
+
+export interface AndroidLabEventsResponse {
+  config: AndroidLabConfig;
+  events: AndroidLiveEvent[];
+  surface?: AndroidSurfaceSnapshot | null;
 }

@@ -97,6 +97,8 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.k8sSurfaceAudit(),
 			t.mobileAPKAudit(),
 			t.mobileFridaHook(),
+			t.mobileDeviceManage(),
+			t.mobileDynamicCrawlAndFuzz(),
 			t.cliRunAdapted(),
 			t.infraMiddlewareAudit(),
 			t.llmAppAudit(),
@@ -128,6 +130,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.blackboardPromoteChain(),
 			t.blackboardBridgeChains(),
 			t.mobileAPKAudit(),
+			t.mobileDeviceManage(),
 			t.forgeConcolicSolvePath(),
 			t.sandboxVerifyPoV(),
 			t.sandboxVerifyDeterministicPoV(),
@@ -266,7 +269,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(), t.saveScript(), t.runScript(),
 			t.hexstrikeStatus(), t.hexstrikeBinaryForensics(),
 			t.patchSemanticDiff(), t.patchDraftExploits(), t.targetVersionRecon(), t.patchResolveUpstreamDiff(), t.patchExecuteLoop(),
-			t.forgeVerifyChainPoV(), t.mobileAPKAudit(), t.cloudAuditSurface(), t.k8sSurfaceAudit(),
+			t.forgeVerifyChainPoV(), t.mobileAPKAudit(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(), t.cloudAuditSurface(), t.k8sSurfaceAudit(),
 		}
 
 	case RoleDebuggerTriage:
@@ -321,7 +324,7 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
 			t.repoMap(), t.codeTrace(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(),
 			t.hexstrikeStatus(), t.hexstrikeBinaryForensics(),
-			t.patchSemanticDiff(), t.patchResolveUpstreamDiff(), t.targetVersionRecon(), t.patchExecuteLoop(), t.mobileAPKAudit(),
+			t.patchSemanticDiff(), t.patchResolveUpstreamDiff(), t.targetVersionRecon(), t.patchExecuteLoop(), t.mobileAPKAudit(), t.mobileDeviceManage(),
 		}
 
 	case RoleExploitArchitect:
@@ -418,6 +421,8 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.k8sSurfaceAudit(),
 			t.mobileAPKAudit(),
 			t.mobileFridaHook(),
+			t.mobileDeviceManage(),
+			t.mobileDynamicCrawlAndFuzz(),
 			t.cliRunAdapted(),
 			t.infraMiddlewareAudit(),
 			t.businessInvariantFuzz(),
