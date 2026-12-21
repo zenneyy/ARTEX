@@ -805,8 +805,8 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 		"patch_resolve_upstream_diff",
 		"【3层信号驱动补丁差异解析与跨版本漏洞还原器】基于组件版本/CVE/双版本上传包自动获取真实安全修复前后差异：Tier1 从 vulnintel 关联 CVE/GHSA 拉取公开安全补丁 .patch（GitHub/GitLab/Bitbucket/WP-Trac）；Tier2 仅在缺失 commit 时从允许的公开包仓库（wp_plugin/npm/pypi）按大小上限只读拉取新旧源码对比；Tier3 对比本地/上传的新旧 OpenAPI、IaC/K8s 或 Android Manifest，并自动写入 PatchDiffEvent 驱动 Draft A/B 与验证。",
 		obj(map[string]any{
-			"product":         str("组件/插件/包标识（如 contact-form-7、lodash、django、kubernetes）"),
-			"ecosystem":       str("可选：wp_plugin | npm | pypi | git_repo | api_schema | cloud_iac | k8s | android_apk（默认 auto）"),
+			"product":         str("组件/插件/包标识（如 contact-form-7、lodash、django、symfony/http-kernel、org.apache.logging.log4j:log4j-core、kubernetes）"),
+			"ecosystem":       str("可选：wp_plugin | npm | pypi | composer | maven | gomod | cargo | git_repo | api_schema | cloud_iac | k8s | android_apk（默认 auto）"),
 			"domain_kind":     str("可选：semantic_diff domain_kind（默认按 ecosystem 推断）"),
 			"observed_version": str("可选：目标当前观测版本（old version）"),
 			"fixed_version":   str("可选：已修复或对比新版号（new version，Tier2 缺省取官方最新稳定版）"),

@@ -3706,6 +3706,13 @@ export interface CRSHostIntelligenceEntry {
   updated_at: number;
 }
 
+export interface CRSCrossDomainRecipe {
+  id: string;
+  title: string;
+  trigger_cues: string[];
+  stages: string[];
+}
+
 export interface CRSBlackboardSnapshot {
   task_id: number;
   total_primitives?: number;
@@ -3721,6 +3728,7 @@ export interface CRSBlackboardSnapshot {
   adaptation_directives?: string[];
   host_intelligence?: CRSHostIntelligenceEntry[];
   winning_bypasses?: CRSWinningBypass[];
+  cross_domain_recipes?: CRSCrossDomainRecipe[];
   recommended_next_action?: string;
   computed_at?: string;
 }

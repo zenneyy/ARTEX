@@ -248,6 +248,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
   const winningBypasses = bb?.winning_bypasses ?? [];
   const readyChains = bb?.ready_chains ?? [];
   const incompleteChains = bb?.incomplete_chains ?? [];
+  const crossDomainRecipes = bb?.cross_domain_recipes ?? [];
   const fuzzSessions = data?.fuzz_sessions ?? [];
   const apiFuzzSessions = data?.api_fuzz_sessions ?? [];
   const auditEvents = data?.bounty_audit ?? [];
@@ -585,6 +586,33 @@ export function CRSTab({ taskId }: { taskId: string }) {
               ))}
             </div>
           ) : null}
+
+          {crossDomainRecipes.length > 0 && (
+            <div className="space-y-2">
+              <div className="font-medium text-xs text-muted-foreground">跨域协同攻击链蓝图 ({crossDomainRecipes.length})</div>
+              <div className="grid gap-2 md:grid-cols-3">
+                {crossDomainRecipes.map((rec) => (
+                  <div key={rec.id} className="rounded-md border bg-muted/30 p-2.5 text-xs">
+                    <div className="font-medium">{rec.title}</div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {rec.trigger_cues.slice(0, 5).map((cue) => (
+                        <Badge key={cue} variant="outline" className="px-1 py-0 font-mono text-[10px]">
+                          {cue}
+                        </Badge>
+                      ))}
+                    </div>
+                    <ol className="mt-1.5 list-inside list-decimal space-y-0.5 text-[11px] text-muted-foreground">
+                      {rec.stages.map((st, idx) => (
+                        <li key={idx} className="truncate" title={st}>
+                          {st}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {primitives.length === 0 ? (
             <div className="py-6 text-center text-muted-foreground text-xs">

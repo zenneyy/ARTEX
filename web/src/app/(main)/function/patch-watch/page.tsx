@@ -519,6 +519,10 @@ export default function PatchWatchPage() {
                       <SelectItem value="wp_plugin">wp_plugin (WordPress)</SelectItem>
                       <SelectItem value="npm">npm (Node/JS)</SelectItem>
                       <SelectItem value="pypi">pypi (Python)</SelectItem>
+                      <SelectItem value="composer">composer (PHP / Packagist)</SelectItem>
+                      <SelectItem value="maven">maven (Java / Android SDK / WebJars)</SelectItem>
+                      <SelectItem value="gomod">gomod (Go Module)</SelectItem>
+                      <SelectItem value="cargo">cargo (Rust Crate)</SelectItem>
                       <SelectItem value="git_repo">git_repo</SelectItem>
                       <SelectItem value="api_schema">api_schema (OpenAPI/GraphQL)</SelectItem>
                       <SelectItem value="cloud_iac">cloud_iac (Terraform/IAM)</SelectItem>

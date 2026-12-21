@@ -58,7 +58,7 @@ import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { isBtwCommand } from "@/lib/side-questions";
-import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
+import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 // fmtBytes renders a human file size for attachment chips (mirrors transcript.tsx).
@@ -367,14 +367,17 @@ function LLMProfileRow({
 function DraftChat({
   agents,
   profiles,
+  tasks,
   onStarted,
 }: {
   agents: Agent[];
   profiles: LLMProfile[];
+  tasks: Task[];
   onStarted: (c: Conversation, pending?: { input?: string; attachments?: ChatAttachment[] }) => void;
 }) {
   const [agentKey, setAgentKey] = React.useState("");
   const [llmProfileId, setLlmProfileId] = React.useState<number | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = React.useState<string>("__none__");
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
@@ -385,13 +388,23 @@ function DraftChat({
   }, [agentKey, agents]);
 
   const agent = agents.find((a) => a.key === agentKey);
+  const supportsTaskBind = agentKey === "pentest" || agentKey === "retester";
+  const bindableTasks = React.useMemo(
+    () => tasks.filter((t) => t.status === "created" || t.status === "queued" || t.status === "running" || t.status === "paused"),
+    [tasks],
+  );
+  const resolvedTaskId = React.useMemo(() => {
+    if (!supportsTaskBind || selectedTaskId === "__none__") return null;
+    const n = Number(selectedTaskId);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }, [supportsTaskBind, selectedTaskId]);
 
   async function send() {
     const msg = input.trim();
     if (!msg || !agentKey || sending) return;
     setSending(true);
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
+      const c = await api.createConversation(agentKey, "", llmProfileId, resolvedTaskId);
       await api.sendConversationMessage(c.id, msg);
       onStarted(c);
     } catch (e) {
@@ -409,7 +422,7 @@ function DraftChat({
     if (files.length === 0 || !agentKey || uploading || sending) return;
     setUploading(true);
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
+      const c = await api.createConversation(agentKey, "", llmProfileId, resolvedTaskId);
       const r = await api.chatUpload("session", `conv-${c.id}`, files);
       onStarted(c, { input, attachments: r.attachments });
     } catch (e) {
@@ -419,28 +432,47 @@ function DraftChat({
   }
 
   const agentPicker = (
-    <Select value={agentKey} onValueChange={setAgentKey}>
-      <SelectTrigger className="w-full sm:w-40">
-        <SelectValue placeholder="选择 Agent…" />
-      </SelectTrigger>
-      <SelectContent>
-        <SelectGroup>
-          {agents.map((a) => (
-            <SelectItem key={a.key} value={a.key}>
-              <span className="flex items-center gap-2">
-                <Bot className="size-3.5" />
-                {a.name}
-                {!a.builtin && (
-                  <Badge variant="outline" className="px-1 py-0 text-[9px]">
-                    自定义
-                  </Badge>
-                )}
-              </span>
-            </SelectItem>
-          ))}
-        </SelectGroup>
-      </SelectContent>
-    </Select>
+    <div className="flex flex-wrap items-center gap-1.5">
+      <Select value={agentKey} onValueChange={setAgentKey}>
+        <SelectTrigger className="w-full sm:w-40">
+          <SelectValue placeholder="选择 Agent…" />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectGroup>
+            {agents.map((a) => (
+              <SelectItem key={a.key} value={a.key}>
+                <span className="flex items-center gap-2">
+                  <Bot className="size-3.5" />
+                  {a.name}
+                  {!a.builtin && (
+                    <Badge variant="outline" className="px-1 py-0 text-[9px]">
+                      自定义
+                    </Badge>
+                  )}
+                </span>
+              </SelectItem>
+            ))}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+      {supportsTaskBind && bindableTasks.length > 0 && (
+        <Select value={selectedTaskId} onValueChange={setSelectedTaskId}>
+          <SelectTrigger className="w-full sm:w-44" aria-label="关联任务上下文（可选）">
+            <SelectValue placeholder="独立对话（不关联任务）" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              <SelectItem value="__none__">独立对话（不关联任务）</SelectItem>
+              {bindableTasks.map((t) => (
+                <SelectItem key={t.id} value={String(t.id)}>
+                  任务 #{t.id} · {(t.name || t.description || t.goal || "").slice(0, 18)}
+                </SelectItem>
+              ))}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+      )}
+    </div>
   );
 
   return (
@@ -771,6 +803,11 @@ function ChatView({
             自定义
           </Badge>
         )}
+        {conv.task_id && conv.task_id > 0 && (
+          <Badge variant="secondary" className="shrink-0 px-1.5 py-0 font-mono text-[10px]">
+            任务 #{conv.task_id}
+          </Badge>
+        )}
         {agent?.description && (
           <span className="min-w-0 truncate text-muted-foreground text-xs">{agent.description}</span>
         )}
@@ -930,6 +967,11 @@ const ConversationItem = React.memo(function ConversationItem({
           <div className="flex min-w-0 items-center gap-1.5">
             {pinned && <PinIcon className="size-3 shrink-0 text-primary" aria-label="已置顶" />}
             <div className="truncate text-sm">{conv.title || "新对话"}</div>
+            {conv.task_id && conv.task_id > 0 ? (
+              <Badge variant="outline" className="shrink-0 px-1 py-0 font-mono text-[9px]">
+                #{conv.task_id}
+              </Badge>
+            ) : null}
             {conv.running ? (
               <Badge variant="secondary" className="shrink-0 gap-1" title="Agent 正在运行">
                 <Spinner className="size-3" aria-hidden="true" />
@@ -1045,6 +1087,7 @@ function AgentGroupHeader({
 export default function ChatPage() {
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
+  const [tasks, setTasks] = React.useState<Task[]>([]);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
@@ -1102,6 +1145,12 @@ export default function ChatPage() {
       .then(setProfiles)
       .catch(() => {
         /* The conversation remains usable without profile labels. */
+      });
+    api
+      .tasks()
+      .then((r) => setTasks(r.tasks))
+      .catch(() => {
+        /* Task list is optional for creating standalone conversations. */
       });
   }, []);
 
@@ -1531,6 +1580,7 @@ export default function ChatPage() {
             <DraftChat
               agents={chatAgents}
               profiles={profiles}
+              tasks={tasks}
               onStarted={(c, pending) => {
                 if (agentFilter !== null && agentFilter !== c.agent_key) changeAgentFilter(null);
                 // Insert the new conversation immediately so `selected` resolves to

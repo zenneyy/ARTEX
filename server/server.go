@@ -746,6 +746,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}
+		if err := m.pg.SeedBuiltinSkillVisibility(); err != nil {
+			log.Printf("[skills] sync visibility after agent seeds: %v", err)
+		}
 		s.goBackground(s.recoverEmptyFindingReports)
 		s.goBackground(s.recoverPendingPreviews)
 		s.startVisionProbeBackfill()

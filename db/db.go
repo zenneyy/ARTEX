@@ -439,7 +439,7 @@ var builtinSkillVisibility = map[string][]string{
 	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},
 	"src-acceptance":              {"worker_static_research"},
 	"cpg-taint":                   {"auto", "pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect"},
-	"patch-watch":                 {"planner", "auto", "pentest", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_exploit_architect", "reporter"},
+	"patch-watch":                 {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
 	"vuln-hunting":                {"planner", "auto", "pentest", "worker", "worker_static_research", "worker_recon", "worker_exploit_architect"},
 	"playwright-cli":              {"pentest", "worker", "worker_recon", "worker_bypass"},
 	"threat-modeling":             {"auto", "pentest", "worker", "worker_static_research"},
@@ -463,7 +463,7 @@ var builtinSkillVisibility = map[string][]string{
 	"redteam-ops":                 {"pentest", "worker", "worker_exploit_architect"},
 	"redteam-opsec":               {"pentest", "worker"},
 	// Verification & output standards
-	"pentest-verification":        {"auto", "pentest", "retester", "worker", "worker_recon", "worker_exploit_architect", "reporter"},
+	"pentest-verification":        {"auto", "pentest", "retester", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
 	"pentest-output-standards":    {"auto", "pentest", "worker", "reporter"},
 	"reporting":                   {"auto", "pentest", "worker", "worker_exploit_architect", "reporter"},
 	// Extended tactical / enterprise / fraud / REA skills (from Pojun)
@@ -487,6 +487,12 @@ var builtinSkillVisibility = map[string][]string{
 	"k8s-rbac-and-runtime-escape":         {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
 	"android-mastg-deep-audit":            {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
 	"mobile-firebase-and-backend-audit":   {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
+}
+
+// SeedBuiltinSkillVisibility ensures every built-in agent (including late-seeded reporter/retester)
+// receives its default shipped skill visibility rows idempotently on startup without clobbering user toggles.
+func (d *DB) SeedBuiltinSkillVisibility() error {
+	return d.seedBuiltinSkillVisibility()
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
