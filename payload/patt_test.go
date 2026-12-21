@@ -2,11 +2,16 @@ package payload
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 func createTempPATTRepo(t *testing.T) string {
@@ -130,13 +135,153 @@ func TestEnsurePATTRepo_FullCloneNoShallow(t *testing.T) {
 
 	t.Setenv("ARTEX_PATT_REPO_URL", bareDir)
 	destDir := filepath.Join(t.TempDir(), "payloadsallthethings")
-	// Temporarily allow file:// in local repo URL test? Note EnsurePATTRepo uses honeyguard protocol.file.allow=never,
-	// so verify clone with file:// against honeyguard OR skip if protocol.file.allow blocks local file paths cleanly.
+	// EnsurePATTRepo runs over http:// below with a simulated :ro remote runner too; keep this
+	// file:// check to ensure honeyguard's protocol.file.allow=never defense remains active.
 	_, err := EnsurePATTRepo(context.Background(), destDir, "")
-	if err != nil {
-		// Expected when protocol.file.allow=never blocks file:// bare repo path — validate via HTTP/error message instead!
-		if !strings.Contains(err.Error(), "file") && !strings.Contains(err.Error(), "protocol") && !strings.Contains(err.Error(), "clone failed") {
-			t.Fatalf("unexpected error: %v", err)
+	if err == nil {
+		t.Fatalf("expected protocol.file.allow=never to block bare filesystem path")
+	}
+	if !strings.Contains(err.Error(), "file") && !strings.Contains(err.Error(), "protocol") && !strings.Contains(err.Error(), "clone failed") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+type failReadOnlyRemoteRunner struct{}
+
+func (failReadOnlyRemoteRunner) Exec(context.Context, sandbox.ExecRequest) (*sandbox.ExecResult, error) {
+	return &sandbox.ExecResult{
+		ExitCode: 1,
+		Output:   "/app/data/payloadsallthethings/.git: Read-only file system",
+	}, nil
+}
+
+func (failReadOnlyRemoteRunner) StartBackground(context.Context, string, sandbox.ExecRequest) (*sandbox.BackgroundJobStatus, error) {
+	return nil, errors.New("unexpected remote runner call")
+}
+
+func (failReadOnlyRemoteRunner) StatusBackground(context.Context, string, int) (*sandbox.BackgroundJobStatus, error) {
+	return nil, errors.New("unexpected remote runner call")
+}
+
+func (failReadOnlyRemoteRunner) StopBackground(context.Context, string) error {
+	return errors.New("unexpected remote runner call")
+}
+
+func (failReadOnlyRemoteRunner) StartStream(context.Context, sandbox.ExecRequest) (sandbox.StreamHandle, error) {
+	return nil, errors.New("unexpected remote runner call")
+}
+
+func (failReadOnlyRemoteRunner) Telemetry(context.Context) (*sandbox.RunnerTelemetry, error) {
+	return nil, errors.New("unexpected remote runner call")
+}
+
+func (failReadOnlyRemoteRunner) IsRemote() bool { return true }
+
+func TestEnsurePATTRepo_UsesLocalRunnerAndPreservesMountDir(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	srcWork := createTempPATTRepo(t)
+	bareDir := filepath.Join(t.TempDir(), "patt-upstream.git")
+
+	runGit := func(cwd string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = cwd
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit(srcWork, "init", "-b", "main")
+	runGit(srcWork, "add", ".")
+	runGit(srcWork, "commit", "-m", "initial commit")
+
+	runGit(t.TempDir(), "clone", "--bare", srcWork, bareDir)
+	runGit(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	runGit(bareDir, "update-server-info")
+
+	srv := httptest.NewServer(http.FileServer(http.Dir(bareDir)))
+	defer srv.Close()
+
+	prevRunner := sandbox.ActiveRunner()
+	sandbox.SetActiveRunner(failReadOnlyRemoteRunner{})
+	t.Cleanup(func() { sandbox.SetActiveRunner(prevRunner) })
+
+	// Pre-create empty destination dir (simulating pre-created bind mountpoint) and confirm
+	// full clone succeeds locally without invoking ActiveRunner and preserves the dir inode.
+	destDir := filepath.Join(t.TempDir(), "payloadsallthethings")
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	beforeFI, err := os.Stat(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("ARTEX_PATT_REPO_URL", srv.URL)
+	st1, err := EnsurePATTRepo(context.Background(), destDir, "")
+	if err != nil {
+		t.Fatalf("initial EnsurePATTRepo over HTTP failed: %v", err)
+	}
+	if !st1.Available || !st1.FullHistory || st1.CategoryCount != 3 || st1.CommitSHA == "" {
+		t.Fatalf("unexpected PATT status after clone: %+v", st1)
+	}
+	afterFI, err := os.Stat(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeFI, afterFI) {
+		t.Fatalf("expected pre-created writable directory inode to be preserved across clone")
+	}
+
+	// Push commit 2 and update server info; verify fetch + reset --hard updates locally.
+	if err := os.WriteFile(filepath.Join(srcWork, "SQL Injection", "README.md"), []byte("# SQLi v2\n\n## Stacked\nSELECT 1; SELECT 2;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(srcWork, "add", ".")
+	runGit(srcWork, "commit", "-m", "second commit")
+	runGit(srcWork, "push", bareDir, "main:main")
+	runGit(bareDir, "update-server-info")
+
+	st2, err := EnsurePATTRepo(context.Background(), destDir, "")
+	if err != nil {
+		t.Fatalf("update EnsurePATTRepo failed: %v", err)
+	}
+	if st2.CommitSHA == "" || st2.CommitSHA == st1.CommitSHA {
+		t.Fatalf("expected CommitSHA to advance after update, before=%q after=%q", st1.CommitSHA, st2.CommitSHA)
+	}
+
+	// Verify cleanup of a failed clone preserves an empty writable mountpoint directory.
+	emptyMount := filepath.Join(t.TempDir(), "mount-clean")
+	if err := os.MkdirAll(filepath.Join(emptyMount, "stale-subdir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mountBeforeFI, err := os.Stat(emptyMount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_PATT_REPO_URL", "http://127.0.0.1:1/nonexistent.git")
+	if _, err := EnsurePATTRepo(context.Background(), emptyMount, ""); err == nil {
+		t.Fatalf("expected clone from unreachable URL to fail")
+	}
+	mountAfterFI, err := os.Stat(emptyMount)
+	if err != nil {
+		t.Fatalf("expected writable empty mountpoint dir to be kept on failure: %v", err)
+	}
+	if !os.SameFile(mountBeforeFI, mountAfterFI) {
+		t.Fatalf("expected writable mountpoint directory inode to stay intact on cleanup")
+	}
+	if entries, rErr := os.ReadDir(emptyMount); rErr != nil || len(entries) != 0 {
+		t.Fatalf("expected cleaned directory to have zero entries, got entries=%d err=%v", len(entries), rErr)
 	}
 }

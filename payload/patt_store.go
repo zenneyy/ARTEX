@@ -62,13 +62,24 @@ func PATTRepoURL() string {
 	return DefaultPATTRepoURL
 }
 
-func runPATTGitExec(ctx context.Context, args []string, envPairs []string) ([]byte, error) {
-	return sandbox.RunToolExec(ctx, sandbox.ExecRequest{
-		Program: "git",
-		Args:    args,
-		Env:     envPairs,
-		Timeout: 30 * time.Minute,
-	})
+func runPATTGitExec(ctx context.Context, repoDir string, args []string, envPairs []string) ([]byte, error) {
+	// Run git locally on the control plane against the parent directory rather than via
+	// ActiveRunner(), because artex-runner mounts /app/data/payloadsallthethings as :ro
+	// while the control-plane container mounts ./data read-write.
+	workDir := filepath.Dir(filepath.Clean(strings.TrimSpace(repoDir)))
+	if abs, err := filepath.Abs(workDir); err == nil && strings.TrimSpace(abs) != "" {
+		workDir = abs
+	}
+	if workDir == "" || workDir == "." {
+		workDir = os.TempDir()
+	}
+	return sandbox.RunLocalToolExec(ctx, sandbox.ExecRequest{
+		Program:    "git",
+		Args:       args,
+		WorkingDir: workDir,
+		Env:        envPairs,
+		Timeout:    30 * time.Minute,
+	}, workDir)
 }
 
 func normalizePATTProxy(raw string) (string, error) {
@@ -124,16 +135,65 @@ func pattGitConfigFlags(dir string) []string {
 	return cfg
 }
 
-func cleanDirContentsOrRemove(dir string) {
+func isDirWritable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".artex-write-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+func cleanDirContents(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		_ = os.RemoveAll(dir)
 		return
 	}
 	for _, e := range entries {
 		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
 	}
-	_ = os.Remove(dir)
+}
+
+func cleanDirContentsOrRemove(dir string) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return
+	}
+	if !info.IsDir() {
+		_ = os.RemoveAll(dir)
+		return
+	}
+	cleanDirContents(dir)
+	// Preserve an empty writable mountpoint inode so sibling read-only bind mounts in
+	// artex-runner do not become unlinked/stale across retries; remove only if non-writable.
+	if !isDirWritable(dir) {
+		_ = os.Remove(dir)
+	}
+}
+
+func prepareEmptyCloneDir(cleanDir string) error {
+	info, err := os.Stat(cleanDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !info.IsDir() {
+		return os.Remove(cleanDir)
+	}
+	cleanDirContents(cleanDir)
+	if isDirWritable(cleanDir) {
+		return nil
+	}
+	// Docker auto-creates missing bind-mount directories as root:root; try replacing an
+	// empty non-writable directory when the parent directory (/app/data) is writable.
+	if rmErr := os.Remove(cleanDir); rmErr != nil {
+		return fmt.Errorf("PayloadsAllTheThings directory %s is not writable (run: sudo chown -R 1000:1002 %s): %w", cleanDir, cleanDir, rmErr)
+	}
+	return nil
 }
 
 func recordPATTError(dir string, err error) {
@@ -174,7 +234,7 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 			// Upgrade any prior shallow clone to full git history.
 			fetchArgs = append(fetchArgs, "--unshallow")
 		}
-		if out, fErr := runPATTGitExec(ctx, fetchArgs, env); fErr != nil {
+		if out, fErr := runPATTGitExec(ctx, cleanDir, fetchArgs, env); fErr != nil {
 			// If the working tree has zero categories, treat repo as corrupted and clean for re-clone.
 			if idx, _ := LoadPATTIndex(cleanDir); idx == nil || len(idx.Categories) == 0 {
 				cleanDirContentsOrRemove(cleanDir)
@@ -187,26 +247,26 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 		targetRef := resolvePATTRemoteRef(ctx, cleanDir, cfg, env)
 		resetArgs := append([]string{}, cfg...)
 		resetArgs = append(resetArgs, "-C", cleanDir, "reset", "--hard", targetRef)
-		if out, rErr := runPATTGitExec(ctx, resetArgs, env); rErr != nil {
+		if out, rErr := runPATTGitExec(ctx, cleanDir, resetArgs, env); rErr != nil {
 			wrapped := fmt.Errorf("PayloadsAllTheThings reset --hard %s failed: %v: %s", targetRef, rErr, strings.TrimSpace(string(out)))
 			recordPATTError(cleanDir, wrapped)
 			return nil, wrapped
 		}
 		cleanArgs := append([]string{}, cfg...)
 		cleanArgs = append(cleanArgs, "-C", cleanDir, "clean", "-fd")
-		_, _ = runPATTGitExec(ctx, cleanArgs, env)
+		_, _ = runPATTGitExec(ctx, cleanDir, cleanArgs, env)
 	} else {
 		if mkErr := os.MkdirAll(filepath.Dir(cleanDir), 0o755); mkErr != nil {
 			recordPATTError(cleanDir, mkErr)
 			return nil, mkErr
 		}
-		// Remove leftover non-git dir contents (important if mountpoint is pre-created empty).
-		if entries, rErr := os.ReadDir(cleanDir); rErr == nil && len(entries) > 0 {
-			cleanDirContentsOrRemove(cleanDir)
+		if prepErr := prepareEmptyCloneDir(cleanDir); prepErr != nil {
+			recordPATTError(cleanDir, prepErr)
+			return nil, prepErr
 		}
 		cloneArgs := append([]string{}, cfg...)
 		cloneArgs = append(cloneArgs, "clone", "--quiet", "--", repoURL, cleanDir)
-		if out, cErr := runPATTGitExec(ctx, cloneArgs, env); cErr != nil {
+		if out, cErr := runPATTGitExec(ctx, cleanDir, cloneArgs, env); cErr != nil {
 			cleanDirContentsOrRemove(cleanDir)
 			wrapped := fmt.Errorf("PayloadsAllTheThings full clone failed (leftovers cleaned): %v: %s", cErr, strings.TrimSpace(string(out)))
 			recordPATTError(cleanDir, wrapped)
@@ -235,7 +295,7 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 func resolvePATTRemoteRef(ctx context.Context, dir string, cfg, env []string) string {
 	symArgs := append([]string{}, cfg...)
 	symArgs = append(symArgs, "-C", dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-	if out, err := runPATTGitExec(ctx, symArgs, env); err == nil {
+	if out, err := runPATTGitExec(ctx, dir, symArgs, env); err == nil {
 		if ref := strings.TrimSpace(string(out)); ref != "" {
 			return ref
 		}
@@ -243,7 +303,7 @@ func resolvePATTRemoteRef(ctx context.Context, dir string, cfg, env []string) st
 	for _, cand := range []string{"origin/master", "origin/main", "HEAD"} {
 		chk := append([]string{}, cfg...)
 		chk = append(chk, "-C", dir, "rev-parse", "--verify", "--quiet", cand)
-		if _, err := runPATTGitExec(ctx, chk, env); err == nil {
+		if _, err := runPATTGitExec(ctx, dir, chk, env); err == nil {
 			return cand
 		}
 	}
@@ -282,11 +342,11 @@ func InspectPATT(ctx context.Context, dir string) PATTStatus {
 		env := honeyguard.GitSafeEnv(false)
 
 		shaArgs := append(append([]string{}, cfg...), "-C", cleanDir, "rev-parse", "--short", "HEAD")
-		if out, gErr := runPATTGitExec(qCtx, shaArgs, env); gErr == nil {
+		if out, gErr := runPATTGitExec(qCtx, cleanDir, shaArgs, env); gErr == nil {
 			st.CommitSHA = strings.TrimSpace(string(out))
 		}
 		brArgs := append(append([]string{}, cfg...), "-C", cleanDir, "rev-parse", "--abbrev-ref", "HEAD")
-		if out, gErr := runPATTGitExec(qCtx, brArgs, env); gErr == nil {
+		if out, gErr := runPATTGitExec(qCtx, cleanDir, brArgs, env); gErr == nil {
 			st.Branch = strings.TrimSpace(string(out))
 		}
 	}
