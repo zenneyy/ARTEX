@@ -695,6 +695,14 @@ func selectChainBridgePlan(inc IncompleteExploitChain) (SpecialistRole, string, 
 			role = RoleRecon
 			dim = dimRecon
 			actions = append(actions, fmt.Sprintf("%s (enumerate/verify HTTP endpoint via web_crawl_state_graph / web_crawl_spa / api_contract)", k))
+		case strings.Contains(k, "WAF") || strings.Contains(k, "BYPASS") || strings.Contains(k, "CSP") || strings.Contains(k, "PINNING") || strings.Contains(k, "FILTER"):
+			role = RoleBypassSpecialist
+			dim = dimInjection
+			actions = append(actions, fmt.Sprintf("%s (isolate blocked token/header/TLS pinning via bypass_probe_oracle / mobile_frida_hook & save bypass_record_winning)", k))
+		case strings.Contains(k, "PAYLOAD") || strings.Contains(k, "POLYGLOT") || strings.Contains(k, "XSS_EXECUTION") || strings.Contains(k, "SSTI") || strings.Contains(k, "DESER"):
+			role = RolePayloadCrafter
+			dim = dimInjection
+			actions = append(actions, fmt.Sprintf("%s (craft context-tuned PoV payload via payload_craft_adaptive + payload_transform_pipeline & verify)", k))
 		case strings.Contains(k, "TOKEN") || strings.Contains(k, "SECRET") || strings.Contains(k, "CREDENTIAL") || strings.Contains(k, "AUTH"):
 			if inc.GoalPrimitive.Class == ClassLateralMovement || inc.GoalPrimitive.Class == ClassPrivEsc || inc.GoalPrimitive.Class == ClassCredentialReuse {
 				role = RoleExploitArchitect
@@ -729,6 +737,8 @@ func selectChainBridgePlanWithHistory(inc IncompleteExploitChain, triedSpecialis
 			dim  string
 			note string
 		}{
+			{RoleBypassSpecialist, dimInjection, "alternative WAF/parser/auth/pinning bypass angle"},
+			{RolePayloadCrafter, dimInjection, "alternative adaptive payload crafting & encoding pipeline angle"},
 			{RoleExploitArchitect, dimAuthz, "alternative authz/logic/API exploitation angle"},
 			{RoleRecon, dimRecon, "alternative endpoint/JS/config discovery angle"},
 			{RoleStaticResearch, dimRCE, "alternative CPG/source-sink static analysis angle"},

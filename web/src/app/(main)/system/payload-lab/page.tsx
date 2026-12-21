@@ -16,6 +16,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { PayloadBuildResult, PayloadBuildRow, PayloadTemplate } from "@/lib/types";
+import { PATTExplorerCard } from "@/components/payload-lab/patt-explorer";
 
 // 载荷实验室：模板 + 单层编码 + SHA-256 + 本地静态自检（自检闸门）。
 // 只生成文件，不执行、不自动投递；免杀结论由操作者在隔离环境自行验证并记录。
@@ -106,6 +107,7 @@ export default function PayloadLabPage() {
           </Button>
         }
       />
+      <PATTExplorerCard />
       <Card>
         <CardContent className="grid gap-4 pt-4 lg:grid-cols-2">
           <div className="space-y-3">

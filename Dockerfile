@@ -411,13 +411,22 @@ WORKDIR /app
 
 # Ensure workspace, isolated secret dir, IPC socket dir, and build output directories exist.
 # setgid (2770) on shared IPC/workspace dirs guarantees files/sockets inherit artex-ipc (GID 1002).
-RUN mkdir -p /app/.artex_build /app/fuzz_workspace /app/data/tasks /app/data/nuclei-templates /app/data/playwright_sessions /app/bin /var/lib/artex-secrets /run/artex \
+RUN mkdir -p /app/.artex_build /app/fuzz_workspace /app/data/tasks /app/data/nuclei-templates /app/data/payloadsallthethings /app/data/playwright_sessions /app/bin /var/lib/artex-secrets /run/artex \
     && chown 1000:1000 /var/lib/artex-secrets \
     && chown 1000:1002 /app/data \
-    && chown 0:1002 /run/artex /app/data/tasks /app/data/nuclei-templates /app/data/playwright_sessions /app/.artex_build /app/fuzz_workspace \
+    && chown 0:1002 /run/artex /app/data/tasks /app/data/nuclei-templates /app/data/payloadsallthethings /app/data/playwright_sessions /app/.artex_build /app/fuzz_workspace \
     && chmod 0700 /var/lib/artex-secrets \
     && chmod 0770 /app/data \
-    && chmod 2770 /run/artex /app/data/tasks /app/data/nuclei-templates /app/data/playwright_sessions /app/.artex_build /app/fuzz_workspace
+    && chmod 2770 /run/artex /app/data/tasks /app/data/nuclei-templates /app/data/payloadsallthethings /app/data/playwright_sessions /app/.artex_build /app/fuzz_workspace
+
+# Optional build-time FULL-depth clone of PayloadsAllTheThings (never --depth 1).
+# Default 0 keeps container builds fast and lets runtime / Payload Lab sync into /app/data/payloadsallthethings.
+ARG ARTEX_PRELOAD_PATT=0
+RUN if [ "$ARTEX_PRELOAD_PATT" = "1" ]; then \
+        git clone --quiet https://github.com/swisskyrepo/PayloadsAllTheThings.git /app/data/payloadsallthethings \
+        && chown -R 0:1002 /app/data/payloadsallthethings \
+        && chmod -R 2770 /app/data/payloadsallthethings; \
+    fi
 
 # Built cleanly in Stage 2 with fresh embedded Next.js UI
 COPY --from=go-builder /out/artex /app/artex

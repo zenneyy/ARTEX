@@ -54,6 +54,7 @@ services:
       ARTEX_ANDROID_FRIDA_ADDR: ${ARTEX_ANDROID_FRIDA_ADDR:-}
       ARTEX_PROXY_ALLOW_NONLOCAL: "1"
       ARTEX_PROXY_ADVERTISE_HOST: artex
+      ARTEX_PATT_DIR: ${ARTEX_PATT_DIR:-/app/data/payloadsallthethings}
       PYTHONUNBUFFERED: "1"
     extra_hosts:
       - "host.docker.internal:host-gateway"
@@ -95,9 +96,10 @@ services:
       - "-workdir"
       - "/app/data/tasks"
       - "-extra-roots"
-      - "/app/.artex_build,/app/fuzz_workspace,/app/data/nuclei-templates,/app/data/playwright_sessions,/tmp"
+      - "/app/.artex_build,/app/fuzz_workspace,/app/data/nuclei-templates,/app/data/payloadsallthethings,/app/data/playwright_sessions,/tmp"
     environment:
       ARTEX_RUNNER_TOKEN: ${ARTEX_RUNNER_TOKEN:?请在 .env 设置 ARTEX_RUNNER_TOKEN}
+      ARTEX_PATT_DIR: /app/data/payloadsallthethings
       BURP_HOST: ${BURP_HOST:-host.docker.internal}
       BURP_PROXY_URL: ${BURP_PROXY_URL:-}
       BURP_REST_URL: ${BURP_REST_URL:-}
@@ -117,6 +119,7 @@ services:
       - runner_ipc:/run/artex
       - ./data/tasks:/app/data/tasks:rw
       - ./data/nuclei-templates:/app/data/nuclei-templates:rw
+      - ./data/payloadsallthethings:/app/data/payloadsallthethings:ro
       - ./data/playwright_sessions:/app/data/playwright_sessions:rw
       - ./.artex_build:/app/.artex_build:rw
       - ./skills:/app/skills:ro

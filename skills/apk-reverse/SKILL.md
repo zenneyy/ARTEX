@@ -137,3 +137,8 @@ Java 只是 JNI 包装 / 核心签名在 native / `System.loadLibrary()` 后逻�
 - [ ] 接口清单、签名算法、密钥位置已落 fact
 - [ ] 有设备则完成 Hook 验证；无设备则写明缺设备与替代验证
 - [ ] patch/Hook 的位置与目的写清楚（可复现）
+
+## 深度联动技能与 Live AVD / BaaS 测试
+
+- **OWASP MASTG 全流程与 Live AVD 动态闭环**：需对导出组件、Intent 重定向、FileProvider、WebView、Frida SSL Pinning 绕过及 AVD 动态抓包联调做深度验证时，加载 `Skill("android-mastg-deep-audit")`。
+- **Mobile BaaS (Firebase / Cognito / Supabase) 与多端利用链**：发现 `google-services.json`、Supabase anon key 或移动端专用 API 时，加载 `Skill("mobile-firebase-and-backend-audit")`，并用提取的接口与 Web/API 账号体系交叉验证越权链路。

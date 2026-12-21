@@ -117,3 +117,10 @@ tags:
 - 密钥扫描：`LTAI`(阿里云AK)、`AKIA`(AWS)、`-----BEGIN PRIVATE KEY`、
   `eyJ`(JWT)、`accessKey/secretKey/appSecret` 键值对——命中且能调通 = critical。
 - 定级：仅公开前端源码结构（无真实凭据/无敏感内网泄露）= 侦察线索（写 `record_fact` 驱动后续 API/越权测试，不报 high/medium）；含真实可用密钥或据此挖出可验证越权/注入漏洞 = 按实证影响报 medium/high/critical。
+
+## 深度联动技能与载荷库（绕过与深挖优先加载）
+
+- **PayloadsAllTheThings 离线/在线全量语料库**：遇到过滤/拦截/不常见栈先调用 `payload_corpus_search` / `payload_corpus_get` / `payload_corpus_wordlists` 或 `Skill("payloads-all-the-things")`。
+- **WAF / 解析差异与绕过**：遇 403/406/关键字符过滤，先加载 `Skill("payload-craft-and-waf-bypass")`，结合响应差分定位触发词与替代语法后再用 Burp / Playwright 复验。
+- **高级协议与客户端链**：原型链污染 / DOM Clobbering / Cache Poisoning / H2 走私 / 单包竞态 / OAuth SAML 审计加载 `Skill("web-advanced-protocols-and-client")`。
+- **补丁差异与变体深挖**：识别到具体版本或安全修复 commit 时加载 `Skill("code-variant-and-diff-audit")` 深挖同源兄弟端点漏修变体。

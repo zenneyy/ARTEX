@@ -120,6 +120,8 @@ func BuiltinPromptSeeds() map[string]string {
 		"worker_static_research":   staticResearchTmpl,
 		"worker_fuzzer":            fuzzerOperatorTmpl,
 		"worker_debugger_triage":   debuggerTriageTmpl,
+		"worker_bypass":            bypassSpecialistTmpl,
+		"worker_payload_crafter":   payloadCrafterTmpl,
 		"worker_exploit_architect": exploitArchitectTmpl,
 		"auto":                     autoDefaultTmpl,
 		"pentest":                  pentestDefaultTmpl,

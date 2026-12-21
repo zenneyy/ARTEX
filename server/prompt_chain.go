@@ -361,7 +361,7 @@ func (s *Server) buildAgentPromptChain(pg *db.DB, a *db.Agent, profileParam stri
 	switch a.Key {
 	case "planner":
 		tailOpts = agent.PlannerTailOptions(workDir)
-	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect":
+	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect":
 		caCert := ""
 		if s.m.TrafficEnabled() {
 			caCert = "<ca.pem>"
@@ -564,7 +564,7 @@ func promptChainRuntimeSegments(agentKey string) []agent.PromptSegment {
 			mk("runtime_autopilot", "自主推进提示", "任务开启 autopilot"),
 			mk("runtime_pacing", "派发节流提示", "任务有意图队列上限"),
 		}
-	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect":
+	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect":
 		return []agent.PromptSegment{
 			mk("runtime_constraints", "任务操作约束", "任务配置了操作约束"),
 			mk("runtime_program_profile", "Program Profile", "任务配置了 SRC/众测 profile"),

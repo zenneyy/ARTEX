@@ -635,6 +635,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedSpecialistChainUpgradeV3() // 补齐多跳链式非破坏验证器 forge_verify_chain_pov 绑定(一次性)
 	s.seedSpecialistFullDepthV4()    // 补齐 D1-D5 跨域补丁/云/K8s/Android 工具集与 patch_resolve_upstream_diff 绑定(一次性)
 	s.seedAndroidLabToolsV5()        // 补齐 M1-M5 Android AVD 靶机与动态测试工具集绑定(一次性)
+	s.seedDeepSkillsAndPattV6()      // 补齐 PayloadsAllTheThings 工具集与深度技能绑定(一次性)
+	s.seedBypassAndCrafterV7()      // 补齐 worker_bypass / worker_payload_crafter 工具集与联动绑定(一次性)
 	s.seedUpgradedAgentToolBindings()  // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 }
 
@@ -644,7 +646,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v13_android_lab"
+	const flag = "tool_schema_refresh_v15_bypass_crafter"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -805,7 +807,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_mode_v5"
+	const flag = "planner_prompt_mode_v6_bypass_crafter"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -901,7 +903,7 @@ func (s *Server) seedSpecialistToolBindings() {
 // reseedSpecialistPrompts syncs the 5 CRS specialist prompt bodies to the latest code
 // defaults once, preserving version history in agent_prompts.
 func (s *Server) reseedSpecialistPrompts() {
-	const flag = "crs_specialist_prompts_v4"
+	const flag = "crs_specialist_prompts_v5_bypass_crafter"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -913,6 +915,8 @@ func (s *Server) reseedSpecialistPrompts() {
 		"worker_static_research",
 		"worker_fuzzer",
 		"worker_debugger_triage",
+		"worker_bypass",
+		"worker_payload_crafter",
 		"worker_exploit_architect",
 	} {
 		a, err := s.m.pg.GetAgentByKey(key)
@@ -1237,6 +1241,81 @@ func (s *Server) seedAndroidLabToolsV5() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"mobile_device_manage", "mobile_dynamic_crawl_and_fuzz"}); err != nil {
 			log.Printf("[tools] 补绑 %s Android Lab 工具失败: %v", ak, err)
 		}
+	}
+}
+
+// seedDeepSkillsAndPattV6 idempotently seeds payload_corpus_search/get/wordlists
+// and binds them across CRS specialists, worker, planner, pentest, retester, and mainagent.
+func (s *Server) seedDeepSkillsAndPattV6() {
+	const flag = "specialist_tools_patt_skills_v6"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	pattKeys := []string{"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists"}
+	isPattKey := map[string]bool{
+		"payload_corpus_search":    true,
+		"payload_corpus_get":       true,
+		"payload_corpus_wordlists": true,
+	}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if !isPattKey[sd.Key] {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+	for ak, keys := range agent.SpecialistToolKeys() {
+		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
+			log.Printf("[tools] 补绑专家 %s PATT 工具集失败: %v", ak, err)
+		}
+	}
+	for _, ak := range []string{"worker", "pentest", "retester", "mainagent", "planner"} {
+		if err := s.m.pg.AddAgentToToolBinding(ak, pattKeys); err != nil {
+			log.Printf("[tools] 补绑 %s PATT 工具失败: %v", ak, err)
+		}
+	}
+}
+
+// seedBypassAndCrafterV7 idempotently seeds bypass_probe_oracle, payload_craft_adaptive,
+// payload_transform_pipeline, and bypass_record_winning, and synchronizes all CRS
+// specialist + worker/planner/pentest/retester/mainagent bindings.
+func (s *Server) seedBypassAndCrafterV7() {
+	const flag = "specialist_tools_bypass_crafter_v7"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	bcKeys := []string{"bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning"}
+	isBCKey := map[string]bool{
+		"bypass_probe_oracle":        true,
+		"payload_craft_adaptive":     true,
+		"payload_transform_pipeline": true,
+		"bypass_record_winning":      true,
+	}
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if !isBCKey[sd.Key] {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+	for ak, keys := range agent.SpecialistToolKeys() {
+		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
+			log.Printf("[tools] 补绑专家 %s Bypass/Crafter 工具集失败: %v", ak, err)
+		}
+	}
+	for _, ak := range []string{"worker", "pentest", "retester", "mainagent"} {
+		if err := s.m.pg.AddAgentToToolBinding(ak, bcKeys); err != nil {
+			log.Printf("[tools] 补绑 %s Bypass/Crafter 工具失败: %v", ak, err)
+		}
+	}
+	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"payload_craft_adaptive", "payload_transform_pipeline"}); err != nil {
+		log.Printf("[tools] 补绑 planner Crafter 只读工具失败: %v", err)
 	}
 }
 

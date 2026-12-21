@@ -1,0 +1,13 @@
+{
+  "id": "kb-code-variant-diff",
+  "name": "补丁差异与变体分析实战条目",
+  "version": "1.0.0",
+  "schema": 2,
+  "license": "MIT",
+  "review_status": "approved",
+  "sources": [
+    "https://github.com/trailofbits"
+  ],
+  "entry_count": 3,
+  "sha256": "4029b4338cfb43f479dbfcc9766df2cb33b7a82c95e38d7c1131c02f6cb81f3b"
+}

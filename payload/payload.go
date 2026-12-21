@@ -407,6 +407,67 @@ func TransformWebPayload(raw string, chain ...string) string {
 				fmt.Fprintf(&sb, `\u%04x`, r)
 			}
 			cur = sb.String()
+		case "js_unicode":
+			var sb strings.Builder
+			for _, r := range cur {
+				if r <= 0xff {
+					fmt.Fprintf(&sb, `\u00%02x`, r)
+				} else {
+					fmt.Fprintf(&sb, `\u%04x`, r)
+				}
+			}
+			cur = sb.String()
+		case "json_unicode":
+			var sb strings.Builder
+			for _, r := range cur {
+				switch r {
+				case '<', '>', '&', '\'', '"', '=', '(', ')':
+					fmt.Fprintf(&sb, `\u%04x`, r)
+				default:
+					sb.WriteRune(r)
+				}
+			}
+			cur = sb.String()
+		case "case_alt":
+			b := []byte(cur)
+			upper := true
+			for i := 0; i < len(b); i++ {
+				if b[i] >= 'a' && b[i] <= 'z' {
+					if upper {
+						b[i] -= 'a' - 'A'
+					}
+					upper = !upper
+				} else if b[i] >= 'A' && b[i] <= 'Z' {
+					if !upper {
+						b[i] += 'a' - 'A'
+					}
+					upper = !upper
+				}
+			}
+			cur = string(b)
+		case "sql_versioned":
+			rep := strings.NewReplacer(
+				"UNION", "/*!50000UNION*/",
+				"union", "/*!50000union*/",
+				"SELECT", "/*!50000SELECT*/",
+				"select", "/*!50000select*/",
+				"AND", "/*!50000AND*/",
+				"and", "/*!50000and*/",
+				" ", "/**/",
+			)
+			cur = rep.Replace(cur)
+		case "tab_split":
+			cur = strings.ReplaceAll(strings.ReplaceAll(cur, " ", "\t"), "javascript:", "java\tscript:")
+		case "utf16be_bom":
+			var out []byte
+			out = append(out, 0xFE, 0xFF)
+			for _, r := range cur {
+				u := uint16(r)
+				out = append(out, byte(u>>8), byte(u&0xff))
+			}
+			cur = string(out)
+		case "overlong_utf8":
+			cur = strings.ReplaceAll(strings.ReplaceAll(cur, "/", "%c0%af"), ".", "%c0%ae")
 		case "chunked_comment":
 			cur = strings.ReplaceAll(cur, " ", "/**/")
 		}

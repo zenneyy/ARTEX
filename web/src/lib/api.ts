@@ -178,6 +178,10 @@ import type {
   PayloadBuildResult,
   PayloadBuildRow,
   PayloadTemplate,
+  PATTCategory,
+  PATTFileView,
+  PATTHit,
+  PATTStatus,
   HostFixState,
   HexStrikeStatusResponse,
   MihomoSwitchResponse,
@@ -2350,6 +2354,30 @@ export const api = {
     get<{ builds: PayloadBuildRow[] }>(`/payload-lab/builds${task_id ? `?task_id=${task_id}` : ""}`).then((r) => ({ builds: arr(r.builds) })),
   payloadDownloadUrl: (id: number) => `/api/payload-lab/builds/${id}/download`,
   payloadScan: (source: string) => post<{ findings: { level: string; rule: string; message: string; line?: number }[]; clean: boolean }>("/payload-lab/scan", { source }),
+  pattStatus: () => get<PATTStatus>("/payloads/patt/status"),
+  pattSync: (proxy?: string) =>
+    post<{ ok: boolean; started?: boolean; already_running?: boolean; status: PATTStatus }>("/payloads/patt/sync", proxy ? { proxy } : {}),
+  pattCategories: () =>
+    get<{ categories: PATTCategory[]; status: PATTStatus }>("/payloads/patt/categories").then((r) => ({
+      categories: arr(r.categories),
+      status: r.status,
+    })),
+  pattSearch: (params?: { q?: string; category?: string; wordlists?: boolean; limit?: number }) => {
+    const sp = new URLSearchParams();
+    if (params?.q) sp.set("q", params.q);
+    if (params?.category) sp.set("category", params.category);
+    if (params?.wordlists) sp.set("wordlists", "1");
+    if (params?.limit) sp.set("limit", String(params.limit));
+    return get<{ hits: PATTHit[]; count: number; status: PATTStatus }>(`/payloads/patt/search?${sp}`).then((r) => ({
+      hits: arr(r.hits),
+      count: r.count ?? 0,
+      status: r.status,
+    }));
+  },
+  pattFile: (path: string, start = 1, lines = 300) => {
+    const sp = new URLSearchParams({ path, start: String(start), lines: String(lines) });
+    return get<PATTFileView>(`/payloads/patt/file?${sp}`);
+  },
 
   // ---- 知识库（KB v2）----
   // 列表支持 q/status/layer/origin/tag/product/vuln_class/min_quality 过滤；

@@ -1845,7 +1845,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		obj(map[string]any{
 			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/specialist/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
-			"specialist": str("[可选] 指定执行本意图的 CRS 专家角色：recon (外部侦察), static_research (静态污点审计), fuzzer (模糊测试操作), debugger_triage (调试分流), exploit_architect (利用武器化), general (通用)。留空则由系统智能启发式自动路由。"),
+			"specialist": str("[可选] 指定执行本意图的 CRS 专家角色：recon (外部侦察), static_research (静态污点审计), fuzzer (模糊测试操作), debugger_triage (调试分流), bypass_specialist (WAF/认证/策略/Pinning绕过), payload_crafter (全栈上下文利用载荷锻造), exploit_architect (利用武器化), general (通用)。留空则由系统智能启发式自动路由。"),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"priority":   intp("优先级 0-10，默认5"),
@@ -3878,6 +3878,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.apiIngestSurface(), t.apiFuzzStatusDaemon(), t.apiFuzzInjectSeed(), t.apiFuzzStopDaemon(), t.apiFuzzListSessions(), t.apiFuzzDedupAnomalies(), t.apiFuzzTriageAnomaly(),
 		t.fuzzListSessions(), t.fuzzStatusDaemon(), t.fuzzGetUniqueCrashes(), t.fuzzInjectSeed(), t.fuzzStopDaemon(),
 		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
+		t.payloadCraftAdaptive(), t.payloadTransformPipeline(),
 		t.webBurpStatus(), t.webBurpProxyHistory(), t.webBurpWebsocketHistory(), t.webBurpGetSitemap(),
 		t.webBurpScanStatus(), t.webBurpGetIssues(), t.webBurpListBChecks(), t.webBurpCoverageSync(),
 		t.repoMap(), t.evidenceCheck(), t.listArtifacts(), t.readOutput(), t.hexstrikeStatus(), t.hexstrikePipelineTransform(),

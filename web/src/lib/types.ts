@@ -2057,6 +2057,8 @@ export interface SkillItem {
   mcps?: string[]; // MCP server names this skill unlocks on load
   tags?: SkillTags; // 标准化标签（CWE/ATT&CK/类别）——能力矩阵与按类检索的入口
   files: string[]; // files in the skill directory
+  ref_count?: number;
+  kb_pack_count?: number;
   // 调用统计（skill_usage 账本）。从未被调用过的 skill：calls=0、last_used 缺省。
   calls: number;
   tasks: number; // 加载过它的任务数（chat 会话不计入）
@@ -3334,6 +3336,51 @@ export interface PayloadBuildRow {
   created_by: string;
   created_at: string;
 // ─── LLM 额度卡片（v0.11 移植）───
+}
+
+export interface PATTStatus {
+  available: boolean;
+  dir: string;
+  repo_url: string;
+  full_history: boolean;
+  commit_sha?: string;
+  branch?: string;
+  category_count: number;
+  wordlist_count: number;
+  file_count: number;
+  last_synced_at?: string;
+  last_error?: string;
+  sync_running: boolean;
+  sync_phase?: string;
+}
+
+export interface PATTCategory {
+  slug: string;
+  name: string;
+  markdown_count: number;
+  wordlist_count: number;
+  doc_files?: string[];
+  wordlist_files?: string[];
+}
+
+export interface PATTHit {
+  category: string;
+  slug: string;
+  rel_path: string;
+  section?: string;
+  snippet: string;
+  score: number;
+  is_wordlist: boolean;
+  line_count?: number;
+}
+
+export interface PATTFileView {
+  rel_path: string;
+  abs_path: string;
+  start_line: number;
+  lines: number;
+  total_lines: number;
+  content: string;
 }
 export interface LLMQuotaWindow {
   key: string;

@@ -33,6 +33,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import Link from "next/link";
 import { Badge } from "@/components/ui/badge";
 import {
   Sheet,
@@ -299,6 +300,8 @@ export default function SkillsPage() {
   const [skills, setSkills] = React.useState<SkillItem[]>([]);
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [selected, setSelected] = React.useState<Selected | null>(null);
+  const [skillFilter, setSkillFilter] = React.useState<string>("");
+  const [domainFilter, setDomainFilter] = React.useState<string>("all");
   const [visibility, setVisibility] = React.useState<Record<string, string[]>>({});
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
 
@@ -766,13 +769,72 @@ export default function SkillsPage() {
               <UploadIcon className="size-3.5" />
               {uploading ? "上传中…" : "上传压缩包"}
             </Button>
+            <Input
+              value={skillFilter}
+              onChange={(e) => setSkillFilter(e.target.value)}
+              placeholder="过滤 Skill / CWE / 标签…"
+              className="h-7 text-xs"
+            />
+            <div className="flex flex-wrap gap-1">
+              {[
+                { key: "all", label: "全部" },
+                { key: "web", label: "Web" },
+                { key: "api", label: "API" },
+                { key: "cloud", label: "Cloud" },
+                { key: "android", label: "Android" },
+                { key: "code", label: "Code" },
+              ].map((d) => (
+                <button
+                  key={d.key}
+                  type="button"
+                  onClick={() => setDomainFilter(d.key)}
+                  className={cn(
+                    "rounded border px-1.5 py-0.5 text-[10px] transition",
+                    domainFilter === d.key
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "bg-background text-muted-foreground hover:bg-muted",
+                  )}
+                >
+                  {d.label}
+                </button>
+              ))}
+              <Link
+                href="/system/payload-lab"
+                className="ml-auto rounded border border-dashed px-1.5 py-0.5 text-[10px] text-primary hover:bg-muted"
+              >
+                Payload Lab ↗
+              </Link>
+            </div>
           </div>
           {/* Radix viewport wraps children in a display:table div that grows with
               content — force it to block so long names truncate instead of
               widening the rows past the sidebar. */}
           <ScrollArea className="[&>[data-slot=scroll-area-viewport]>div]:!block flex-1">
             <div className="p-1">
-              {skills.map((s) => {
+              {skills
+                .filter((s) => {
+                  const q = skillFilter.trim().toLowerCase();
+                  if (q) {
+                    const hay = [
+                      s.name,
+                      s.description ?? "",
+                      ...(s.tags?.class ?? []),
+                      ...(s.tags?.cwe ?? []),
+                    ]
+                      .join(" ")
+                      .toLowerCase();
+                    if (!hay.includes(q)) return false;
+                  }
+                  if (domainFilter === "all") return true;
+                  const hay = [s.name, ...(s.tags?.class ?? [])].join(" ").toLowerCase();
+                  if (domainFilter === "web") return hay.includes("web") || hay.includes("waf") || hay.includes("payload") || hay.includes("xss");
+                  if (domainFilter === "api") return hay.includes("api") || hay.includes("graphql") || hay.includes("jwt") || hay.includes("bola");
+                  if (domainFilter === "cloud") return hay.includes("cloud") || hay.includes("k8s") || hay.includes("kubernetes") || hay.includes("iam");
+                  if (domainFilter === "android") return hay.includes("android") || hay.includes("apk") || hay.includes("mastg") || hay.includes("mobile");
+                  if (domainFilter === "code") return hay.includes("code") || hay.includes("cpg") || hay.includes("src") || hay.includes("variant") || hay.includes("patch") || hay.includes("fuzz");
+                  return true;
+                })
+                .map((s) => {
                 const isOpen = expanded.has(s.name);
                 const tree = buildTree(s.files);
                 const isSkillSelected = selected?.skill === s.name && selected.path === null;
@@ -795,6 +857,16 @@ export default function SkillsPage() {
                         : <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
                       }
                       <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>{s.name}</span>
+                      {(s.ref_count ?? 0) > 0 && (
+                        <span className="shrink-0 rounded border px-1 text-[9px] text-muted-foreground" title={`包含 ${s.ref_count} 个参考文档`}>
+                          {s.ref_count}ref
+                        </span>
+                      )}
+                      {(s.kb_pack_count ?? 0) > 0 && (
+                        <span className="shrink-0 rounded border px-1 text-[9px] text-primary" title={`包含 ${s.kb_pack_count} 个 KB 内容包`}>
+                          KB
+                        </span>
+                      )}
                       {s.calls > 0 && (
                         <span
                           className="shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground tabular-nums"

@@ -1,0 +1,13 @@
+{
+  "id": "kb-web-client-protocols",
+  "name": "Web 高级协议、原型链、缓存与 SSO 验证条目",
+  "version": "1.0.0",
+  "schema": 2,
+  "license": "MIT",
+  "review_status": "approved",
+  "sources": [
+    "https://portswigger.net/web-security"
+  ],
+  "entry_count": 4,
+  "sha256": "3e11b3ef27a1e3b68e5fdf932241332f705162bcbb00fd3d4533beefe107c6b0"
+}

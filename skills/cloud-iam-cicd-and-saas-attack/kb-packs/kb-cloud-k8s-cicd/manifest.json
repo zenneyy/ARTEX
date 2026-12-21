@@ -1,0 +1,13 @@
+{
+  "id": "kb-cloud-k8s-cicd",
+  "name": "云安全、Kubernetes RBAC 与 CI/CD 审计条目",
+  "version": "1.0.0",
+  "schema": 2,
+  "license": "MIT",
+  "review_status": "approved",
+  "sources": [
+    "https://kubernetes.io/docs/concepts/security/"
+  ],
+  "entry_count": 4,
+  "sha256": "506ea8d47e2e267b7234d1127bf929e50beb6d32c9bc2f8f410efd317eb1851f"
+}

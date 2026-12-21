@@ -1,0 +1,13 @@
+{
+  "id": "kb-patt-bypass",
+  "name": "PayloadsAllTheThings WAF 绕过与 Fuzz 实战条目",
+  "version": "1.0.0",
+  "schema": 2,
+  "license": "MIT (inspired by swisskyrepo/PayloadsAllTheThings)",
+  "review_status": "approved",
+  "sources": [
+    "https://github.com/swisskyrepo/PayloadsAllTheThings"
+  ],
+  "entry_count": 4,
+  "sha256": "dc2ff360bc657a3901b8f325a8d3cda8945567ed121a0b7a6c2b137e021f0968"
+}

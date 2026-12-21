@@ -56,3 +56,9 @@ tags:
 - 云控制面不做任何写操作（不创建资源、不改策略、不删数据）；
 - 对象存储只取最小样本证明可读；
 - 生产集群的逃逸验证到「可读宿主文件」即止，不横向到其他租户。
+
+## 深度联动技能与载荷库
+
+- **Cloud IAM / IMDS / CI/CD & GitHub Actions 深挖**：遇到云元数据、IAM 信任策略、S3/Blob/GCS 权限、OIDC/CI 工作流风险时加载 `Skill("cloud-iam-cicd-and-saas-attack")`。
+- **Kubernetes RBAC / Kubelet / 容器运行时深挖**：遇到 K8s API/Kubelet/RBAC/Pod 权限与容器逃逸风险时加载 `Skill("k8s-rbac-and-runtime-escape")`。
+- **SSRF 云元数据变体与编码库**：用 `payload_corpus_search(query="metadata ssrf")` 或加载 `Skill("payload-craft-and-waf-bypass")` 获取跨云绕过路径。

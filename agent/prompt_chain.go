@@ -112,7 +112,7 @@ func PreviewVarsFor(agentKey string) any {
 		return GoalsVars{EngagementDescription: "", DataDir: "<数据目录>", Now: nowStr()}
 	case "planner":
 		return PlannerVars{Goal: "<任务目标>", Scope: "", AssetSummary: "", DataDir: "<数据目录>", Now: nowStr()}
-	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect":
+	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect":
 		return WorkerVars{ProxyAddr: "<出口代理>", WorkerName: "", DataDir: "<数据目录>", Now: nowStr()}
 	case "mainagent":
 		return MainVars{Goal: "<任务目标>", AssetSummary: "", FindingsSummary: "", DataDir: "<数据目录>", Now: nowStr()}
@@ -155,7 +155,7 @@ func StaticTailSegments(agentKey string, o TailOptions) []PromptSegment {
 			code("untrusted_output", "不可信工具输出边界", untrustedOutputGuidance),
 		}
 
-	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect":
+	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect":
 		traffic := conditional("traffic_tools", "流量工具说明", "需开启流量捕获", "流量捕获未开启，运行时不会出现 traffic_* 工具")
 		if o.CAEnabled {
 			traffic.Present, traffic.Reason, traffic.Text = true, "", workerTrafficBlock(true)

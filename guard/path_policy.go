@@ -74,10 +74,18 @@ func DefaultTaskPathPolicy(workDir, runDir, skillDir, secretDir, configPath stri
 		addRead("/app/fuzz_workspace")
 	}
 	if skillDir != "" {
-		readRoots = append(readRoots, filepath.Clean(skillDir))
+		cleanSkillDir := filepath.Clean(skillDir)
+		readRoots = append(readRoots, cleanSkillDir)
+		readRoots = append(readRoots, filepath.Join(filepath.Dir(cleanSkillDir), "data", "payloadsallthethings"))
+	}
+	if pattEnv := strings.TrimSpace(os.Getenv("ARTEX_PATT_DIR")); pattEnv != "" {
+		readRoots = append(readRoots, filepath.Clean(pattEnv))
+	}
+	if workDir != "" {
+		readRoots = append(readRoots, filepath.Join(filepath.Clean(workDir), "payloadsallthethings"))
 	}
 	if runtime.GOOS != "windows" {
-		readRoots = append(readRoots, "/usr/include", "/usr/local/include", "/usr/lib", "/opt/jazzer", "/opt/ms-playwright")
+		readRoots = append(readRoots, "/usr/include", "/usr/local/include", "/usr/lib", "/opt/jazzer", "/opt/ms-playwright", "/app/data/payloadsallthethings")
 	}
 
 	denied := []string{

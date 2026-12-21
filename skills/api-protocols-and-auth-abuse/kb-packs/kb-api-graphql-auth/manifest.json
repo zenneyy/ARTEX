@@ -1,0 +1,13 @@
+{
+  "id": "kb-api-graphql-auth",
+  "name": "API 协议 (GraphQL/gRPC/WS) 与越权升级链条目",
+  "version": "1.0.0",
+  "schema": 2,
+  "license": "MIT",
+  "review_status": "approved",
+  "sources": [
+    "https://owasp.org/API-Security/"
+  ],
+  "entry_count": 4,
+  "sha256": "224d3590ea6e482b3c709cbe5f3bd15e526f77b3f1013b40ceb1404d05e5a0fc"
+}

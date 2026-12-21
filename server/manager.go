@@ -28,6 +28,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/mihomo"
 	"github.com/Autumn-27/artex/opsec"
+	"github.com/Autumn-27/artex/payload"
 	"github.com/Autumn-27/artex/port_oast"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/artex/vulnintel"
@@ -295,6 +296,10 @@ type Manager struct {
 	oast        *port_oast.OAST        // OAST callback listener (nil unless oast.enabled)
 	vulnintel   *vulnintel.Store       // public CVE/KEV intel store (agent search_vulns reads it)
 	nucleiDir   string                 // local nuclei-templates checkout (synced on demand)
+	pattDir     string                 // local full-history PayloadsAllTheThings checkout
+	pattSyncRunning atomic.Bool
+	pattSyncPhase   atomic.Value // string
+	pattSyncCancel  atomic.Value // context.CancelFunc
 	vulnSyncMu        sync.Mutex
 	vulnSyncRunning   atomic.Bool
 	vulnSyncStartedAt atomic.Int64
@@ -785,8 +790,13 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	m.syncBrowserMCPProxy()
 	m.vulnintel = vulnintel.New(m.pg)
 	m.nucleiDir = vulnintel.TemplatesDir(m.dir)
+	m.pattDir = payload.DefaultPATTDir(m.dir)
 	agent.SetVulnIntelStore(m.vulnintel)
 	agent.SetNucleiTemplatesDir(m.nucleiDir)
+	agent.SetPATTRepoDir(m.pattDir)
+	if !vulnSyncDisabled && (strings.TrimSpace(os.Getenv("ARTEX_PATT_AUTO_SYNC")) == "1" || pg.GetBool("patt_auto_sync", false)) {
+		go m.runPATTAutoSync()
+	}
 	if pg.GetBool(settingVulnIntelOn, true) && !vulnSyncDisabled {
 		go m.runVulnIntelSync()
 		go m.runVulnIntelFastLane()

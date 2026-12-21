@@ -92,7 +92,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			return ""
 		}
 		desc := loadDesc()
-		const maxRunes = 6000
+		const maxRunes = 10000
 		var b strings.Builder
 		b.WriteString("【技能速查（你已绑定的 skill；命中场景必须先调 Skill 元工具加载全文再动手）】\n")
 		used := len([]rune(b.String()))
@@ -590,6 +590,8 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		"worker_static_research",
 		"worker_fuzzer",
 		"worker_debugger_triage",
+		"worker_bypass",
+		"worker_payload_crafter",
 		"worker_exploit_architect",
 	})
 	for _, t := range traffic.SeedToolMetas() {

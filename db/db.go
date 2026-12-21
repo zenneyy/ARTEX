@@ -246,6 +246,8 @@ var builtinAgents = []builtinAgent{
 	{"worker_static_research", "静态审计专家 (Static)", "worker", "全程序 CPG 污点追踪、Tree-Sitter 语义 AST 切片与事务型 VFS 补丁专家。", workerVars, true, nil},
 	{"worker_fuzzer", "模糊测试专家 (Fuzzer)", "worker", "多消毒器矩阵编译、JVM Jazzer、结构化语法变异与持续模糊测试专家。", workerVars, true, nil},
 	{"worker_debugger_triage", "崩溃调试专家 (Debugger)", "worker", "无头 GDB/LLDB 调试、ASan 栈归一化、符号求解与稳定性校验专家。", workerVars, true, nil},
+	{"worker_bypass", "安全边界绕过专家 (Bypass)", "worker", "全平面 WAF/过滤器差分探针、协议解析差异、CSP/网关规范化绕过与 Android Frida/Pinning 突破专家。", workerVars, true, intp(0)},
+	{"worker_payload_crafter", "利用载荷锻造专家 (Payload Crafter)", "worker", "上下文精确逃逸载荷合成、多阶段编码链、API/Cloud/Android 实战 PoC 与多跳利用链输入锻造专家。", workerVars, true, intp(0)},
 	{"worker_exploit_architect", "武器化架构师 (Exploit)", "worker", "ROP/Z3/angr/堆风水利用链编排、单包并发竞态与确定性 PoV 交付专家。", workerVars, true, nil},
 	// Auto:内置「平台操作」agent。不参与渗透编排循环,经对话页驱动,用工具操作平台。
 	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, nil},
@@ -424,14 +426,14 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 var builtinSkillVisibility = map[string][]string{
 	// Web & API reconnaissance / active exploitation
 	"api-recon":                   {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
-	"api-security-testing":        {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect"},
-	"api-fuzz-brain":              {"worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect"},
-	"attack-surface-recon":        {"auto", "pentest", "worker", "worker_recon"},
-	"web-hunter":                  {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect"},
-	"web-attack-methods":          {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
-	"cloud-attack-methods":        {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
-	"cairn-ooda-hunting":          {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
-	"hexstrike-bridge":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect"},
+	"api-security-testing":        {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"api-fuzz-brain":              {"worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"attack-surface-recon":        {"auto", "pentest", "worker", "worker_recon", "worker_bypass"},
+	"web-hunter":                  {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"web-attack-methods":          {"auto", "pentest", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"cloud-attack-methods":        {"auto", "pentest", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"cairn-ooda-hunting":          {"auto", "pentest", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"hexstrike-bridge":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
 	// Static research, CPG taint, source auditing & remediation
 	"source-code-hunting":         {"auto", "pentest", "worker", "worker_static_research", "worker_exploit_architect"},
 	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},
@@ -453,8 +455,8 @@ var builtinSkillVisibility = map[string][]string{
 	// Specialized ecosystems
 	"active-directory-attack":     {"pentest", "worker", "worker_exploit_architect"},
 	"ai-llm-app-attack":           {"pentest", "worker", "worker_recon", "worker_exploit_architect"},
-	"apk-reverse":                 {"worker", "worker_static_research", "worker_debugger_triage"},
-	"binary-mobile-reversing":     {"worker", "worker_static_research", "worker_debugger_triage"},
+	"apk-reverse":                 {"worker", "worker_static_research", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter"},
+	"binary-mobile-reversing":     {"worker", "worker_static_research", "worker_debugger_triage", "worker_bypass"},
 	"mini-program":                {"pentest", "worker", "worker_recon"},
 	"smart-contract-audit":        {"worker", "worker_static_research", "worker_exploit_architect"},
 	"wireless-hardware-attack":    {"pentest", "worker"},
@@ -475,6 +477,16 @@ var builtinSkillVisibility = map[string][]string{
 	"rea-binary-reversing":        {"pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"},
 	"rea-app-behavior-analysis":   {"planner", "pentest", "worker", "worker_recon", "worker_static_research"},
 	"rea-vuln-verification":       {"pentest", "worker", "worker_recon", "worker_debugger_triage", "worker_exploit_architect"},
+	// Deep P1-P6 offensive research, PATT corpus, protocol & MASTG skills
+	"payloads-all-the-things":             {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"payload-craft-and-waf-bypass":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"web-advanced-protocols-and-client":   {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"code-variant-and-diff-audit":         {"planner", "auto", "pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect"},
+	"api-protocols-and-auth-abuse":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"cloud-iam-cicd-and-saas-attack":      {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"k8s-rbac-and-runtime-escape":         {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"android-mastg-deep-audit":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"mobile-firebase-and-backend-audit":   {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default

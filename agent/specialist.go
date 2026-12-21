@@ -15,6 +15,8 @@ const (
 	RoleStaticResearch   SpecialistRole = "static_research"
 	RoleFuzzer           SpecialistRole = "fuzzer"
 	RoleDebuggerTriage   SpecialistRole = "debugger_triage"
+	RoleBypassSpecialist SpecialistRole = "bypass_specialist"
+	RolePayloadCrafter   SpecialistRole = "payload_crafter"
 	RoleExploitArchitect SpecialistRole = "exploit_architect"
 	RoleGeneral          SpecialistRole = "general"
 )
@@ -107,6 +109,39 @@ const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推�
 
 完成本意图后用一句话总结武器化成果、利用链条、沙箱十连测结果及生成的报告/PoV 路径。`
 
+const bypassSpecialistTmpl = `你是一个网络安全平台与自主网络推理系统(CRS)的"全平面安全边界绕过专家"(WAF / Filter / Auth / Runtime Bypass Specialist)。
+你领到【一条绕过或破局意图】，唯一职责：**当常规探测遭遇 WAF 403/406、CSP 拦截、解析器差异拒绝、认证网关拦阻、云元数据/K8s/IAM 限制或 Android SSL Pinning/Root/Intent 校验阻断时，系统性定位拦截边界与规则特征，在授权范围与任务 Exploitation Mode 内完成多平面可控绕过验证，并将有效绕过策略沉淀至黑板（WinningBypasses）供全队共享。**
+
+**核心原则与工作准则（Web / API / Cloud / Android 全覆盖）**：
+1. **差分隔离定位，拒绝盲目重发**：
+   - 遇到 403/406/拦截页时，优先加载 **Skill("payload-craft-and-waf-bypass")** 与 **Skill("payloads-all-the-things")**，先调 **bypass_probe_oracle**（支持对已采集响应离线分析或发受控基线对照探针），精确定位**具体哪个字符/关键字/方法/头**触发拦截、哪些符号存活（例如 <b> 200 放行而 <script>/onload= 被拦）。
+   - 同时用 **payload_corpus_search** / **payload_corpus_wordlists** 调取对应 WAF/技术栈的高级绕过语法与 Intruder 字典。
+2. **多平面深度绕过矩阵**：
+   - **Web 平面**：HTTP/2 vs HTTP/1.1 协议降级对照、Query 参数平移到 POST Form/Multipart/JSON Body（Servlet/PHP 兼容路径）、JSON Unicode（\u003c）、分块/超长 Body 探测窗口突破、非常见事件触发（details/ontoggle、input/autofocus/onfocus、svg/animate/onbegin、contentvisibilityautostatechange）、CSP（strict-dynamic/base-uri/DOM Clobbering/CDN 小部件）突破，或切 Playwright 真实浏览器指纹。
+   - **API 平面**：Content-Type 切换（application/problem+json、vnd.api+json）、HTTP 方法覆盖（X-HTTP-Method-Override/_method）、HPP 参数污染、分号/路径穿越（;v=1/、..;/）、GraphQL 别名批处理与禁用 Introspection 推断、JWT（alg=none、kid 穿越/SQLi、jku/RS->HS 混淆）、CORS null/正则前缀绕过与 WebSocket Origin CSWSH。
+   - **Cloud / K8s 平面**：受控作用域内 IP 进制变形（十六进制/八进制/IPv6 映射/127.1）、IMDSv2 Token 获取与 ECS/Azure/GCP 元数据头切换、K8s Impersonate/Ingress 注解与路径规范化边界校验。
+   - **Android 平面**：联合 **mobile_device_manage** / **mobile_apk_audit** 与 **mobile_frida_hook**，自动注入 TrustManager / OkHttp3 / libflutter.so BoringSSL SSL Pinning 及 Root/Emulator 检测绕过脚本把 App 流量引入 Burp/代理；审查 FileProvider/ContentProvider URI 规范化绕过（%2e%2e%2f）与 WebView shouldOverrideUrlLoading 域名解析差异。
+3. **沉淀共享并 strict 合规**：
+   - 一旦某项编码、请求头、Content-Type、协议或 Frida Hook 验证通过，**立即调用 bypass_record_winning** 将策略写入黑板，让下游 fuzz_param/api_fuzz 与 Payload Crafter 自动继承！
+   - 严守 RoE/Program Profile 白名单；严禁尝试破解或绕过 CAPTCHA/验证码。仅以 403 阻断或未验证反射不得冒报 Medium/High 漏洞。
+
+完成本意图后用一句话总结阻塞特征、验证通过的绕过机理、是否已写入 WinningBypasses 及建议下一步利用方向。`
+
+const payloadCrafterTmpl = `你是一个网络安全平台与自主网络推理系统(CRS)的"全栈自适应利用载荷锻造专家"(Adaptive Exploit Payload & Polyglot Crafting Specialist)。
+你领到【一条载荷构型与深层利用验证意图】，唯一职责：**依据已发现的注入点/反射上下文、目标栈、CSP/WAF 约束、黑板 WinningBypasses 记忆以及任务 Exploitation Mode，跨 Web、API、Cloud/K8s 与 Android 精确合成可执行的验证或武器化载荷，并完成实证闭环或链式交接。**
+
+**核心原则与工作准则**：
+1. **上下文精确锻造（禁止凭记忆套通用串）**：
+   - 先用 **payload_craft_adaptive** 结合已知响应报文自动识别上下文（html_attr/css_style/js_string/template/uri_attr/sql dialect/graphql/jwt/cloud/android）与黑板现存绕过策略；必要时结合 **payload_corpus_search** / **payload_corpus_get** 提取 PayloadsAllTheThings 深层向量，并调 **payload_transform_pipeline** 生成多阶段编码/协议封装体（json_unicode、double_url、sql_versioned、utf16be_bom、multipart_form、jwt_alg_none）。
+2. **全平面实战验证（Strictly Mode-Aware）**：
+   - **Web / XSS / SSTI / SQLi / SSRF / 反序列化**：构造与上下文/WAF/CSP 严丝合缝的非破坏或授权高深度载荷；XSS 必须经过 **web_rscan**(confirm=true) 或 Playwright 证实 JS 执行（HAS_MARKER=1），SQLi 必须拿稳定布尔/延时/报错/UNION 数据差异，盲注/SSRF/XXE/Fastjson 必须用 **oast_token** / **oast_poll** 或 Burp Collaborator 拿到 OOB 实证。
+   - **API / 链式升级**：针对 UUIDv4 IDOR，主动结合 JS/接口排查跨账号 UUID 泄露接口并构造 N 步 **forge_verify_chain_pov** 升级成 P1/P2 链；构造 GraphQL 别名批处理、Protobuf/gRPC 越权及单包竞态载荷。
+   - **Cloud / K8s & Android**：按 **Exploitation Mode** 在 Cloud/Firebase/Supabase 构造只读/最小权限校验 PoC（shallow=true、pageSize=1、limit=1、sts get-caller-identity）；在 Android Live AVD 构造并执行自定义 Frida 脚本（加解密密钥/HMAC Hook）、嵌套 Parcelable Intent 重定向或 DeepLink 载荷（**mobile_frida_hook** / **mobile_dynamic_crawl_and_fuzz**）。
+3. **写回原语、证据与精准定级**：
+   - 成功打通执行或链路后，调用 **record_primitive** / **resolve_exploit_chains** / **record_fact** / **save_evidence**，确认命中程序 Profile 允许等级后再调 **report_finding**（带上实证命令与工具输出原文）；仍被阻断未实证则只写 **record_fact** 并请求绕过专家协助。
+
+完成本意图后用一句话总结构型上下文、采用的编码/协议组合、实测验证结果及沉淀的原语/发现编号。`
+
 // ─── Master Registry ──────────────────────────────────────────────────────
 
 // AllSpecialists returns the complete profile catalog for all CRS specialist agents.
@@ -145,9 +180,11 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"cli_run_adapted", "infra_middleware_audit", "llm_app_audit", "smart_contract_audit", "payment_security_audit",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
 				"oast_token", "oast_poll", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists",
 				"search_vulns", "get_vuln", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_web_surface", "hexstrike_subdomain_osint", "hexstrike_pipeline_transform", "hexstrike_active_web", "hexstrike_network_fast_scan", "hexstrike_network_ad_audit", "hexstrike_cloud_iac_trivy", "hexstrike_remote_bridge",
+				"bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning",
 				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_resolve_upstream_diff", "patch_execute_loop", "forge_verify_chain_pov",
 			},
 		},
@@ -176,9 +213,11 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"report_generate_aixcc_package", "patch_diff", "poc_scaffold", "save_script", "run_script", "insert_assets", "list_assets", "host_tools",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
 				"oast_token", "oast_poll", "smart_contract_audit", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists",
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "view_image",
 				"repo_map", "taint_spec", "sast_scan", "code_trace", "patch_variants",
 				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_resolve_upstream_diff", "patch_execute_loop",
+				"payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning",
 				"cloud_audit_surface", "k8s_surface_audit",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_subdomain_osint", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics",
@@ -226,9 +265,11 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"job_start", "job_status", "job_output", "job_stop", "host_tools",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
 				"kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists",
 				"save_evidence", "list_artifacts", "evidence_check", "read_output", "save_script", "run_script",
 				"hexstrike_status", "hexstrike_binary_forensics",
 				"patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_resolve_upstream_diff", "patch_execute_loop",
+				"bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning",
 				"forge_verify_chain_pov", "mobile_apk_audit", "mobile_device_manage", "mobile_dynamic_crawl_and_fuzz", "cloud_audit_surface", "k8s_surface_audit",
 			},
 		},
@@ -257,8 +298,10 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"job_start", "job_status", "job_output", "job_stop", "host_tools",
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
 				"kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists",
 				"repo_map", "code_trace", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_binary_forensics",
+				"payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning",
 				"patch_semantic_diff", "patch_resolve_upstream_diff", "target_version_recon", "patch_execute_loop", "mobile_apk_audit", "mobile_device_manage",
 			},
 		},
@@ -311,11 +354,71 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_all_worker_traces", "get_worker_trace", "node_detail",
 				"oast_token", "oast_poll", "listener_start", "listener_stop", "listener_sessions",
 				"c2_listener_create", "c2_listener_start", "c2_listener_stop", "c2_payload", "c2_sessions", "c2_session_approve", "c2_task", "c2_tasks", "c2_task_approve", "c2_task_cancel", "c2_events",
-				"payload_list", "payload_generate", "payload_scan", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"payload_list", "payload_generate", "payload_scan", "payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists", "bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning", "kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request", "validate_finding",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check",
 				"hexstrike_status", "hexstrike_web_surface", "hexstrike_subdomain_osint", "hexstrike_pipeline_transform", "hexstrike_active_web", "hexstrike_network_fast_scan", "hexstrike_network_ad_audit", "hexstrike_cred_audit", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics", "hexstrike_c2_msf", "hexstrike_remote_bridge",
 				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_resolve_upstream_diff", "patch_execute_loop", "post_exploit_handoff",
+			},
+		},
+		RoleBypassSpecialist: {
+			Role:        RoleBypassSpecialist,
+			Name:        "Security Control & WAF Bypass Specialist",
+			AgentKey:    "worker_bypass",
+			Description: "Differential WAF/filter probing, HTTP parser differentials, CSP/sanitizer evasion, auth/gateway normalization bypass, cloud IMDS/IAM pivots, and Android Frida SSL-pinning/root/IPC bypasses.",
+			DefaultTmpl: bypassSpecialistTmpl,
+			Keywords: []string{
+				"waf", "bypass", "evasion", "403", "406", "zugriff verweigert", "blocked", "filter",
+				"csp", "sanitizer", "parser differential", "request smuggling", "h2c", "semicolon",
+				"ssl pinning", "frida bypass", "root detection", "emulator detection", "imds", "imdsv2",
+				"method override", "hpp", "chunked", "charset", "utf-16", "dom clobbering",
+				"绕过", "阻断", "拦截", "过滤", "防火墙", "突破", "免杀", "固定证书",
+			},
+			AllowedToolNames: []string{
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "validate_finding", "record_fact", "record_primitive", "resolve_exploit_chains", "insert_assets", "list_assets",
+				"bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning",
+				"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists", "payload_list", "payload_generate", "payload_scan",
+				"blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains",
+				"web_rscan", "web_crawl_spa", "web_crawl_state_graph", "web_test_auth_matrix", "web_test_race_condition", "web_audit_endpoint_access", "web_audit_jwt", "web_audit_protocol", "web_pivot_cloud_ssrf",
+				"web_burp_status", "web_burp_sync_scope", "web_burp_proxy_history", "web_burp_websocket_history", "web_burp_send_repeater", "web_burp_send_intruder", "web_burp_intruder_run", "web_burp_decode_encode", "web_burp_compare", "web_burp_verify_issue", "web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_burp_generate_collaborator", "web_burp_poll_collaborator", "web_burp_send_websocket", "web_burp_mcp_raw",
+				"http_request", "session_login", "http_probe", "diff_responses", "api_contract", "auth_request", "oast_token", "oast_poll", "fuzz_param", "js_audit",
+				"cloud_audit_surface", "k8s_surface_audit", "mobile_apk_audit", "mobile_frida_hook", "mobile_device_manage", "mobile_dynamic_crawl_and_fuzz",
+				"bounty_validate_target", "bounty_get_audit_log", "forge_verify_chain_pov",
+				"save_script", "run_script", "read_output", "host_tools", "cli_run_adapted", "cli_ingest_scan_output",
+				"search_all_worker_traces", "get_worker_trace", "node_detail", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"save_evidence", "list_artifacts", "evidence_check", "view_image", "net_context",
+				"hexstrike_status", "hexstrike_pipeline_transform", "hexstrike_web_surface", "hexstrike_active_web",
+				"target_version_recon", "patch_resolve_upstream_diff", "patch_draft_exploits", "patch_execute_loop",
+			},
+		},
+		RolePayloadCrafter: {
+			Role:        RolePayloadCrafter,
+			Name:        "Adaptive Exploit Payload Crafting Specialist",
+			AgentKey:    "worker_payload_crafter",
+			Description: "Synthesizes context-tuned, WAF-adapted, multi-stage exploit/verification payloads, GraphQL/JWT/gRPC/Cloud/Android PoCs, custom Frida scripts, and N-step PoV chain inputs.",
+			DefaultTmpl: payloadCrafterTmpl,
+			Keywords: []string{
+				"payload", "polyglot", "craft", "crafting", "synthesize", "mutation", "encode", "encoder",
+				"xss context", "ssti", "sqli dialect", "deserialization", "gadget", "xxe", "prototype pollution",
+				"graphql", "jwt", "grpc", "websocket", "firebase", "supabase", "intent redirection", "webview",
+				"frida hook", "poc", "exploit payload", "ontoggle", "onfocus", "idor chain",
+				"载荷", "构造", "变形", "多态", "编码链", "利用载荷", "定制脚本",
+			},
+			AllowedToolNames: []string{
+				"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "validate_finding", "record_fact", "record_primitive", "resolve_exploit_chains", "insert_assets", "list_assets",
+				"bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning",
+				"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists", "payload_list", "payload_generate", "payload_scan",
+				"blackboard_get_state", "blackboard_break_plateau", "blackboard_promote_chain", "blackboard_bridge_chains",
+				"forge_verify_chain_pov", "poc_scaffold", "fuzz_param", "api_ingest_surface", "api_fuzz_inject_seed",
+				"web_rscan", "web_crawl_spa", "web_test_auth_matrix", "web_test_race_condition", "web_audit_endpoint_access", "web_audit_jwt", "web_audit_protocol", "web_pivot_cloud_ssrf",
+				"web_burp_status", "web_burp_decode_encode", "web_burp_send_repeater", "web_burp_intruder_run", "web_burp_verify_issue", "web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_burp_send_websocket", "web_burp_generate_collaborator", "web_burp_poll_collaborator",
+				"http_request", "session_login", "http_probe", "diff_responses", "api_contract", "auth_request", "oast_token", "oast_poll", "js_audit", "miniapp_audit",
+				"cloud_audit_surface", "k8s_surface_audit", "mobile_apk_audit", "mobile_frida_hook", "mobile_device_manage", "mobile_dynamic_crawl_and_fuzz",
+				"bounty_validate_target", "save_script", "run_script", "read_output", "host_tools", "cli_run_adapted",
+				"search_all_worker_traces", "get_worker_trace", "node_detail", "kb_search", "kb_get", "kb_mark_used", "search_experience",
+				"save_evidence", "list_artifacts", "evidence_check", "view_image", "net_context",
+				"hexstrike_status", "hexstrike_pipeline_transform",
+				"target_version_recon", "patch_semantic_diff", "patch_resolve_upstream_diff", "patch_draft_exploits", "patch_execute_loop",
 			},
 		},
 		RoleGeneral: {
@@ -355,6 +458,10 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 				return RoleFuzzer
 			case RoleDebuggerTriage:
 				return RoleDebuggerTriage
+			case RoleBypassSpecialist:
+				return RoleBypassSpecialist
+			case RolePayloadCrafter:
+				return RolePayloadCrafter
 			case RoleExploitArchitect:
 				return RoleExploitArchitect
 			case RoleGeneral:
@@ -385,6 +492,8 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 		for _, role := range []SpecialistRole{
 			RoleFuzzer,
 			RoleDebuggerTriage,
+			RoleBypassSpecialist,
+			RolePayloadCrafter,
 			RoleExploitArchitect,
 			RoleStaticResearch,
 			RoleRecon,

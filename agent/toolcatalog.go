@@ -42,6 +42,8 @@ func (t *ToolSet) PentestTools() []actool.CoreTool {
 		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeSubdomainOSINT(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
 		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
 		t.searchVulns(), t.getVuln(), t.searchRecentCritical(),
+		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
+		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
 		t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
 	}
 }
@@ -51,6 +53,8 @@ func (t *ToolSet) RetesterTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.httpRequest(), t.sessionLogin(), t.validateFinding(), t.forgeVerifyChainPoV(), t.patchExecuteLoop(),
 		t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.oastToken(), t.oastPoll(),
+		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
+		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
 	}
 }
 
@@ -64,6 +68,8 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		"worker_static_research":   ts.SpecialistTools(RoleStaticResearch),
 		"worker_fuzzer":            ts.SpecialistTools(RoleFuzzer),
 		"worker_debugger_triage":   ts.SpecialistTools(RoleDebuggerTriage),
+		"worker_bypass":            ts.SpecialistTools(RoleBypassSpecialist),
+		"worker_payload_crafter":   ts.SpecialistTools(RolePayloadCrafter),
 		"worker_exploit_architect": ts.SpecialistTools(RoleExploitArchitect),
 		// goals（目标拆解器）默认绑 set_goals + set_constraints：靠它们把拆出的目标、
 		// 抽出的操作约束写进库。与 mainagent 共用同一受管工具，web 端可改描述/schema、按 agent 勾选。
@@ -87,6 +93,8 @@ func SpecialistToolKeys() map[string][]string {
 		"worker_static_research",
 		"worker_fuzzer",
 		"worker_debugger_triage",
+		"worker_bypass",
+		"worker_payload_crafter",
 		"worker_exploit_architect",
 	}
 	out := make(map[string][]string, len(keys))

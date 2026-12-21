@@ -55,3 +55,8 @@ tags:
 
 - 接口**发现**归 `api-recon`（前端路由/JS/参数）；本 skill 负责拿到清单后的**验证**；
 - 发现新接口/新参数顺手 `record_fact`，供后续意图复用。
+
+## 深度联动技能与载荷库
+
+- **GraphQL / gRPC / WebSocket / 多租户与 JWT 深入矩阵**：遇到上述协议或需升级非可枚举 UUID IDOR（寻找 UUID 泄露接口以打通可枚举接管链）时，先加载 `Skill("api-protocols-and-auth-abuse")`。
+- **WAF/Schema 差异与全量语料检索**：调用 `payload_corpus_search` / `payload_corpus_wordlists` 或加载 `Skill("payloads-all-the-things")` 与 `Skill("payload-craft-and-waf-bypass")` 获取 JSON/Multipart 解析差异与绕过向量。

@@ -212,8 +212,8 @@ func TestSpecialistSystem_Rendering(t *testing.T) {
 
 func TestSpecialistProfileCatalog(t *testing.T) {
 	catalog := AllSpecialists()
-	if len(catalog) != 6 {
-		t.Fatalf("Expected 6 specialist profiles, got %d", len(catalog))
+	if len(catalog) != 8 {
+		t.Fatalf("Expected 8 specialist profiles, got %d", len(catalog))
 	}
 
 	for role, prof := range catalog {

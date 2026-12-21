@@ -99,34 +99,39 @@ func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap Blackb
 		last := snap.RecentFailures[len(snap.RecentFailures)-1]
 		switch last.Class {
 		case FailAuthStale, FailRedirectAuthGate:
-			dec.BreakthroughAction = "pivot_to_auth_matrix_concurrency"
-			dec.TargetSpecialist = RoleExploitArchitect
-			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough after auth/redirect block: refresh session & run auth matrix"
+			dec.BreakthroughAction = "pivot_to_waf_auth_mobile_bypass"
+			dec.TargetSpecialist = RoleBypassSpecialist
+			dec.SuggestedGoal = "Execute plateau-breaking bypass after auth/redirect block: refresh auth session, probe X-HTTP-Method-Override/semicolon/Content-Type bypasses via bypass_probe_oracle & record WinningBypass"
 			return dec
 		case FailSQLOrTemplateSyntax, FailSchemaReject, FailContentTypeReject:
-			dec.BreakthroughAction = "pivot_to_parser_differential"
-			dec.TargetSpecialist = RoleFuzzer
-			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on syntax/schema reject: pivot to parser differential & dialect adaptation"
+			dec.BreakthroughAction = "pivot_to_adaptive_payload_craft"
+			dec.TargetSpecialist = RolePayloadCrafter
+			dec.SuggestedGoal = "Execute plateau-breaking payload synthesis on syntax/schema reject: call Skill(\"payload-craft-and-waf-bypass\") + payload_craft_adaptive + payload_transform_pipeline & pivot to parser-tuned payloads"
 			return dec
 		case FailWAFBlock, FailFingerprintBlock, FailRateLimited:
-			dec.BreakthroughAction = "pivot_to_burp_manual_repeater_and_oob"
-			dec.TargetSpecialist = RoleExploitArchitect
-			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on WAF/fingerprint/rate block: switch to HTTP/2/Browser/Burp Repeater & slow pacing"
+			dec.BreakthroughAction = "pivot_to_waf_auth_mobile_bypass"
+			dec.TargetSpecialist = RoleBypassSpecialist
+			dec.SuggestedGoal = "Execute plateau-breaking bypass on WAF/fingerprint/rate block: call bypass_probe_oracle + Skill(\"payload-craft-and-waf-bypass\") + payload_corpus_search, isolate blocked token, record WinningBypass & pivot transport/encoding"
 			return dec
 		case FailCSPOrSinkBlocked:
-			dec.BreakthroughAction = "pivot_to_burp_manual_repeater_and_oob"
-			dec.TargetSpecialist = RoleExploitArchitect
-			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on strict CSP/sink block: hunt DOM clobbering, script gadgets, base-uri & cross-origin pivots"
+			dec.BreakthroughAction = "pivot_to_waf_auth_mobile_bypass"
+			dec.TargetSpecialist = RoleBypassSpecialist
+			dec.SuggestedGoal = "Execute plateau-breaking bypass on strict CSP/sink block: call Skill(\"web-advanced-protocols-and-client\") + bypass_probe_oracle + payload_craft_adaptive to hunt DOM clobbering, script gadgets, prototype pollution & base-uri pivots"
 			return dec
 		case FailOASTBlocked, FailNetworkTimeout, FailRedirectMethodDrop, FailRedirectLoop, FailProtocolOrAppReject:
 			dec.BreakthroughAction = "pivot_to_api_fuzzbrain"
 			dec.TargetSpecialist = RoleFuzzer
-			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on transport/OAST/protocol failure: switch to timing/differential oracles and protocol downgrade"
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough on transport/OAST/protocol failure: load Skill(\"api-protocols-and-auth-abuse\") and switch to timing/differential oracles and protocol downgrade"
 			return dec
-		case FailBuildError, FailMobileHookBlocked, FailToolUnavailable, FailMissingDep:
+		case FailMobileHookBlocked:
+			dec.BreakthroughAction = "pivot_to_waf_auth_mobile_bypass"
+			dec.TargetSpecialist = RoleBypassSpecialist
+			dec.SuggestedGoal = "Execute plateau-breaking mobile bypass on SSL-pinning/root/IPC block: load Skill(\"android-mastg-deep-audit\") and apply payload_craft_adaptive(vuln_class='android_frida') via mobile_frida_hook & mobile_dynamic_crawl_and_fuzz"
+			return dec
+		case FailBuildError, FailToolUnavailable, FailMissingDep:
 			dec.BreakthroughAction = "pivot_to_static_cpg"
 			dec.TargetSpecialist = RoleStaticResearch
-			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough after build/dep/mobile block: perform deep CPG taint slicing & alternate analyzer synthesis"
+			dec.SuggestedGoal = "Execute plateau-breaking tactical breakthrough after build/dep failure: load Skill(\"code-variant-and-diff-audit\") and perform deep CPG taint slicing & alternate analyzer synthesis"
 			return dec
 		}
 	}
@@ -190,6 +195,10 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 			specialist = RoleDebuggerTriage
 		} else if strings.Contains(pivot, "cpg") {
 			specialist = RoleStaticResearch
+		} else if strings.Contains(pivot, "bypass") || strings.Contains(pivot, "waf") {
+			specialist = RoleBypassSpecialist
+		} else if strings.Contains(pivot, "craft") || strings.Contains(pivot, "parser") {
+			specialist = RolePayloadCrafter
 		} else if strings.Contains(pivot, "auth") || strings.Contains(pivot, "concurrency") || strings.Contains(pivot, "burp") || strings.Contains(pivot, "repeater") {
 			specialist = RoleExploitArchitect
 		}
@@ -214,7 +223,11 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 
 		specialist := RoleStaticResearch
 		upperMiss := strings.ToUpper(missing)
-		if strings.Contains(upperMiss, "TOKEN") || strings.Contains(upperMiss, "AUTH") || strings.Contains(upperMiss, "SECRET") || strings.Contains(upperMiss, "CORS") || strings.Contains(upperMiss, "XSS") || strings.Contains(upperMiss, "JWT") {
+		if strings.Contains(upperMiss, "WAF") || strings.Contains(upperMiss, "BYPASS") || strings.Contains(upperMiss, "CSP") || strings.Contains(upperMiss, "PINNING") || strings.Contains(upperMiss, "GATE") {
+			specialist = RoleBypassSpecialist
+		} else if strings.Contains(upperMiss, "PAYLOAD") || strings.Contains(upperMiss, "POLYGLOT") || strings.Contains(upperMiss, "XSS") || strings.Contains(upperMiss, "SSTI") {
+			specialist = RolePayloadCrafter
+		} else if strings.Contains(upperMiss, "TOKEN") || strings.Contains(upperMiss, "AUTH") || strings.Contains(upperMiss, "SECRET") || strings.Contains(upperMiss, "CORS") || strings.Contains(upperMiss, "JWT") {
 			specialist = RoleRecon
 		} else if strings.Contains(upperMiss, "OAST") || strings.Contains(upperMiss, "PIVOT") {
 			specialist = RoleExploitArchitect
@@ -320,8 +333,24 @@ func (e *OODALoopEngine) executeBreakthroughCore(ctx context.Context, taskID int
 		return map[string]any{
 			"status":   "breakthrough_initiated",
 			"strategy": strategy,
-			"action":   "Switched to Cairn parser-differential & path-normalization sweeps (..;/, header overrides, duplicate JSON keys, HPP, SSTI math evaluation).",
-			"target":   RoleExploitArchitect,
+			"action":   "Switched to Cairn parser-differential & adaptive payload crafting sweeps (..;/, header overrides, duplicate JSON keys, HPP, encoding chains, SSTI math evaluation).",
+			"target":   RolePayloadCrafter,
+		}, nil
+
+	case "pivot_to_waf_auth_mobile_bypass":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Dispatched Bypass Specialist (bypass_probe_oracle + bypass_record_winning + Frida/TLS pinning bypass + method/Content-Type/IP obfuscation pivots) across Web, API, Cloud & Android.",
+			"target":   RoleBypassSpecialist,
+		}, nil
+
+	case "pivot_to_adaptive_payload_craft":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Dispatched Adaptive Payload Crafter (payload_craft_adaptive + payload_transform_pipeline + PayloadsAllTheThings) to forge context-exact PoV payloads.",
+			"target":   RolePayloadCrafter,
 		}, nil
 
 	case "pivot_to_js_and_state_graph_deep_dive":

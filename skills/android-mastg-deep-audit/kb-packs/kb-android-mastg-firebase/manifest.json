@@ -1,0 +1,13 @@
+{
+  "id": "kb-android-mastg-firebase",
+  "name": "Android OWASP MASTG、Live AVD 与 BaaS 联动条目",
+  "version": "1.0.0",
+  "schema": 2,
+  "license": "MIT",
+  "review_status": "approved",
+  "sources": [
+    "https://mas.owasp.org/MASTG/"
+  ],
+  "entry_count": 4,
+  "sha256": "6545ceeec39544d62c478e3062d8a37685170b846ad89aff0d3e148becf14a62"
+}

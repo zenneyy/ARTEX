@@ -104,6 +104,15 @@ const skillRoutingGuidance = `
 - 持续模糊测试/崩溃归因与符号执行利用生成 → Skill("fuzz-brain") / Skill("debugger") / Skill("forge")
 - 状态机 API 深度 Fuzz/补丁差分与武器化 → Skill("api-fuzz-brain") / Skill("patch-watch") / Skill("exploit-agent-weaponization")
 - 多平面闭环破局与工具桥接 → Skill("cairn-ooda-hunting") / Skill("hexstrike-bridge")
+- PayloadsAllTheThings 离线/在线全量语料库与 Intruder 字典 → Skill("payloads-all-the-things") + payload_corpus_search / payload_corpus_get / payload_corpus_wordlists
+- WAF 绕过、解析差异（H1/H2/JSON/XML/charset）与防拦截变异 → Skill("payload-craft-and-waf-bypass") + bypass_probe_oracle / payload_craft_adaptive / payload_transform_pipeline / bypass_record_winning
+- 高级 Web 协议与客户端链（原型链污染 / DOM Clobbering / 缓存投毒 / 请求走私 / 单包竞态 / OAuth SAML）→ Skill("web-advanced-protocols-and-client")
+- 补丁差分与变体深挖（兄弟变量遗漏 / 验证前规范化 / 回归利用）→ Skill("code-variant-and-diff-audit")
+- API 深度协议与越权升级（GraphQL / gRPC / WebSocket / JWT / UUIDv4 IDOR 寻找泄露升级链）→ Skill("api-protocols-and-auth-abuse")
+- 云 IAM / IMDS / 对象存储 / CI-CD（GitHub Actions / OIDC 供应链）→ Skill("cloud-iam-cicd-and-saas-attack")
+- Kubernetes RBAC / Kubelet / 容器运行时逃逸合规审计 → Skill("k8s-rbac-and-runtime-escape")
+- Android OWASP MASTG 全流程与 Live AVD 动态闭环 → Skill("android-mastg-deep-audit")
+- 移动端 Firebase / Cognito / Supabase BaaS 与多端 API 利用链 → Skill("mobile-firebase-and-backend-audit")
 规则：意图里出现上述场景时，**第一步就加载对应技能**再动手；技能里的命令模板优先于你现编的命令。
 `
 

@@ -1180,12 +1180,15 @@ func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
 // ---------- skills (文件系统) ----------
 
 type skillFileNode struct {
-	Name          string   `json:"name"`
-	Description   string   `json:"description,omitempty"`
-	License       string   `json:"license,omitempty"`
-	Compatibility string   `json:"compatibility,omitempty"`
-	MCPs          []string `json:"mcps,omitempty"`
-	Files         []string `json:"files"`
+	Name          string     `json:"name"`
+	Description   string     `json:"description,omitempty"`
+	License       string     `json:"license,omitempty"`
+	Compatibility string     `json:"compatibility,omitempty"`
+	MCPs          []string   `json:"mcps,omitempty"`
+	Tags          *SkillTags `json:"tags,omitempty"`
+	Files         []string   `json:"files"`
+	RefCount      int        `json:"ref_count"`
+	KBPackCount   int        `json:"kb_pack_count"`
 	// Usage ledger (db/skill_usage.go). Calls is 0 and LastUsed nil for a skill that
 	// was never invoked — the ledger only has rows for skills agents actually loaded.
 	Calls    int        `json:"calls"`
@@ -1222,6 +1225,7 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 			statBySkill[st.Skill] = st
 		}
 	}
+	tagsByDir := LoadSkillTags(s.skillDir)
 	nodes := []skillFileNode{}
 	for _, e := range entries {
 		if !e.IsDir() {
@@ -1238,9 +1242,27 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 			node.Compatibility = meta.Compatibility
 			node.MCPs = meta.MCPs
 		}
+		if tg, ok := tagsByDir[dirName]; ok && !tg.Empty() {
+			cp := tg
+			node.Tags = &cp
+		}
 		node.Files, _ = walkSkillFiles(filepath.Join(s.skillDir, dirName))
 		if node.Files == nil {
 			node.Files = []string{}
+		}
+		kbSeen := map[string]bool{}
+		for _, f := range node.Files {
+			low := strings.ToLower(filepath.ToSlash(f))
+			if strings.HasPrefix(low, "references/") && strings.HasSuffix(low, ".md") {
+				node.RefCount++
+			}
+			if strings.HasPrefix(low, "kb-packs/") {
+				parts := strings.Split(low, "/")
+				if len(parts) >= 3 && parts[2] == "manifest.json" && !kbSeen[parts[1]] {
+					kbSeen[parts[1]] = true
+					node.KBPackCount++
+				}
+			}
 		}
 		nodes = append(nodes, node)
 	}
