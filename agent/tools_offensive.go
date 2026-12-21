@@ -816,6 +816,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			"timeout_sec":        intp("请求超时时间（秒，默认 15）"),
 			"follow_redirects":   boolp("是否自动跟踪 301/302 重定向（默认 true）"),
 			"route_through_burp": boolp("是否通过 Burp Suite Pro Proxy (:8080) 转发以沉淀代理历史与被动扫描（当配置了 BURP_PROXY_URL/BURP_HOST 时默认 true）"),
+			"use_winning_bypass": boolp("是否自动复用 TaskBlackboard 对该目标学到的历史成功绕过策略（头/Content-Type）；默认 true（仅在已有绕过记录时注入），传 false 可发纯净原始基线请求"),
 		}, "url"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
@@ -827,6 +828,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				TimeoutSec       int               `json:"timeout_sec"`
 				FollowRedirects  *bool             `json:"follow_redirects"`
 				RouteThroughBurp *bool             `json:"route_through_burp"`
+				UseWinningBypass *bool             `json:"use_winning_bypass"`
 			}
 			if err := json.Unmarshal(in, &args); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
@@ -887,14 +889,28 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			if u != nil && u.Path != "" {
 				epPathForPolicy = u.Path
 			}
-			if bp := GetTaskBlackboard(t.taskID).ActiveBypassPolicyForEndpoint(reqHost, epPathForPolicy); bp != nil {
-				if bp.HeaderTrick != "" {
-					if hk, hv, ok := strings.Cut(bp.HeaderTrick, ":"); ok {
-						hk = strings.TrimSpace(hk)
-						hv = strings.TrimSpace(hv)
-						if hk != "" && req.Header.Get(hk) == "" {
-							req.Header.Set(hk, hv)
+			var appliedBypass map[string]any
+			if args.UseWinningBypass == nil || *args.UseWinningBypass {
+				if bp := GetTaskBlackboard(t.taskID).ActiveBypassPolicyForEndpoint(reqHost, epPathForPolicy); bp != nil {
+					appliedMeta := map[string]any{}
+					if bp.HeaderTrick != "" {
+						if hk, hv, ok := strings.Cut(bp.HeaderTrick, ":"); ok {
+							hk = strings.TrimSpace(hk)
+							hv = strings.TrimSpace(hv)
+							if hk != "" && req.Header.Get(hk) == "" {
+								req.Header.Set(hk, hv)
+								appliedMeta["header_trick"] = hk + ": " + hv
+							}
 						}
+					}
+					if bp.ContentType != "" && method != "GET" && method != "HEAD" && req.Header.Get("Content-Type") == "" {
+						req.Header.Set("Content-Type", bp.ContentType)
+						appliedMeta["content_type"] = bp.ContentType
+					}
+					if len(appliedMeta) > 0 {
+						appliedMeta["technique"] = bp.Technique
+						appliedMeta["confidence"] = bp.Confidence
+						appliedBypass = appliedMeta
 					}
 				}
 			}
@@ -1011,6 +1027,9 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				"truncated":            truncated,
 				"headers":              respHeaders,
 				"body":                 bodyPreview,
+			}
+			if appliedBypass != nil {
+				outRes["applied_winning_bypass"] = appliedBypass
 			}
 			if len(redirectHops) > 0 {
 				outRes["redirect_chain"] = redirectHops
@@ -3117,6 +3136,27 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 			// Release initial validation slot immediately so the per-request loop at line 3302
 			// acquires and releases one paced slot per probe without self-deadlocking at MaxConcurrent=1.
 			releaseSlot()
+			mode := t.EffectiveExploitationMode()
+			if (t.dryRun || mode == db.ExploitationModeDryRun) && !isSafeHTTPMethod(method) {
+				return jsonResult(map[string]any{
+					"target_url":        targetURL,
+					"parameter":         args.ParamName,
+					"param_location":    paramIn,
+					"exploitation_mode": mode,
+					"status":            "skipped_dry_run",
+					"reason":            "dry_run mode blocks mutating fuzz_param method " + method,
+				})
+			}
+			if mode == db.ExploitationModeNonDestructive && !isSafeHTTPMethod(method) && reDestructivePath.MatchString(targetURL) {
+				return jsonResult(map[string]any{
+					"target_url":        targetURL,
+					"parameter":         args.ParamName,
+					"param_location":    paramIn,
+					"exploitation_mode": mode,
+					"status":            "skipped_non_destructive",
+					"reason":            "non_destructive mode blocks mutating request to destructive route",
+				})
+			}
 
 			proxyURL := resolveSessionProxyURL(args.RouteThroughBurp)
 			if proxyURL != "" {
@@ -3163,6 +3203,16 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				if len(front) > 0 {
 					mutations = append(front, mutations...)
 				}
+			}
+			if mode == db.ExploitationModeMaximumDestructive {
+				extraMax := []any{
+					map[string]any{"_header": "X-HTTP-Method-Override", "_value": "PUT"},
+					map[string]any{"_header": "X-HTTP-Method-Override", "_value": "PATCH"},
+					map[string]any{"_header": "X-Original-URL", "_value": "/admin"},
+					map[string]any{"_header": "X-Rewrite-URL", "_value": "/admin"},
+					`{"role":"admin","is_admin":true}`,
+				}
+				mutations = append(mutations, extraMax...)
 			}
 
 			// 1. 基线请求 (使用 BaseValue 建立真实正常行为基线 + 快速栈指纹采样)
@@ -3650,6 +3700,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				"target_url":           targetURL,
 				"parameter":            args.ParamName,
 				"param_location":       paramIn,
+				"exploitation_mode":    mode,
 				"base_status":          baseStatus,
 				"stack_hint":           stackHint,
 				"waf_adapted":          wafWavesUsed > 0,

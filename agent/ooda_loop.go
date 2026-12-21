@@ -86,6 +86,21 @@ func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap Blackb
 		}
 	}
 	if dec.CurrentState != StatePlateauBreaking || taskID <= 0 {
+		// Even before full plateau, drain queued Cloud/Mobile/Patch CRS work when frontier is nearly idle.
+		if taskID > 0 && frontierOpen == 0 && runningCount == 0 && dec.CurrentState == StateAttackSurfaceDiscovery {
+			if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+				qSum := rt.ReconQueuesSummary()
+				if qSum["pending_mobile_targets"] > 0 {
+					dec.TargetSpecialist = RoleRecon
+					dec.BreakthroughAction = "pivot_to_mobile_frida_dynamic"
+					dec.SuggestedGoal = fmt.Sprintf("Audit %d queued Android APK/AAB targets via mobile_apk_audit, mobile_dynamic_crawl_and_fuzz, and mobile_frida_hook.", qSum["pending_mobile_targets"])
+				} else if qSum["pending_cloud_surfaces"] > 0 {
+					dec.TargetSpecialist = RoleRecon
+					dec.BreakthroughAction = "pivot_to_cloud_k8s_audit"
+					dec.SuggestedGoal = fmt.Sprintf("Audit %d queued Cloud/Kubernetes surfaces via cloud_audit_surface and k8s_surface_audit.", qSum["pending_cloud_surfaces"])
+				}
+			}
+		}
 		// Propagate recent failure directives even on Discovery / RequirementHunting / ExploitVerified states.
 		if len(snap.RecentFailures) > 0 {
 			last := snap.RecentFailures[len(snap.RecentFailures)-1]
@@ -367,6 +382,22 @@ func (e *OODALoopEngine) executeBreakthroughCore(ctx context.Context, taskID int
 			"strategy": strategy,
 			"action":   "Pivoted to blind out-of-band SSRF/cloud metadata (web_pivot_cloud_ssrf + oast_token/poll), second-order stored injection chains, cache-key/host-header differentials, and WebSocket/GraphQL subscription abuse.",
 			"target":   RoleExploitArchitect,
+		}, nil
+
+	case "pivot_to_cloud_k8s_audit":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Dispatched Cloud IAM/IMDSv2 pivot and Kubernetes RBAC/Kubelet surface auditing (cloud_audit_surface + k8s_surface_audit).",
+			"target":   RoleRecon,
+		}, nil
+
+	case "pivot_to_mobile_frida_dynamic":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Dispatched Android APK reverse engineering, AVD dynamic fuzzing, and adaptive Frida hook/repack pipeline (mobile_apk_audit + mobile_dynamic_crawl_and_fuzz + mobile_frida_hook).",
+			"target":   RoleBypassSpecialist,
 		}, nil
 
 	default:

@@ -227,7 +227,8 @@ def synthesize_component_audit_plan(
     if not package_name or not PKG_RE.match(package_name):
         return plan
 
-    for comp in (exported_components or [])[:20]:
+    comp_limit = 45 if mode == "maximum_destructive" else 25
+    for comp in (exported_components or [])[:comp_limit]:
         kind = str(comp.get("kind") or "").lower()
         name = str(comp.get("name") or "").strip()
         auth = str(comp.get("authorities") or "").strip()
@@ -247,6 +248,21 @@ def synthesize_component_audit_plan(
                 "cwe": "CWE-926",
                 "why": "Exported ContentProvider without readPermission restrictions can leak app database rows or file descriptors to untrusted apps.",
             })
+            if mode == "maximum_destructive":
+                plan.append({
+                    "kind": "provider_sqli",
+                    "target": f"content://{auth}/ (projection)",
+                    "adb_args": ["shell", "content", "query", "--uri", f"content://{auth}/", "--projection", "* FROM sqlite_master--"],
+                    "cwe": "CWE-89",
+                    "why": "Unsanitized ContentProvider projection parameters expose SQLite schema and internal tables via ContentProvider SQL injection.",
+                })
+                plan.append({
+                    "kind": "provider_traversal",
+                    "target": f"content://{auth}/..%2F",
+                    "adb_args": ["shell", "content", "read", "--uri", f"content://{auth}/..%2Fshared_prefs%2F"],
+                    "cwe": "CWE-22",
+                    "why": "FileProvider / ContentProvider openFile() path normalization bugs allow reading arbitrary app-private files.",
+                })
         elif kind == "service" and name and SAFE_TOKEN_RE.match(name):
             if mode == "maximum_destructive":
                 plan.append({
@@ -518,11 +534,12 @@ def action_dynamic_audit(
                 "touch_y": cy,
             })
 
-    # 5. Exported component & Deep Link access-control audit
+    # 5. Exported component & Deep Link access-control audit (scaled by mode)
     comp_results: list[dict[str, Any]] = []
     if mode != "dry_run":
         comp_plan = synthesize_component_audit_plan(package, exported_components, deep_links, mode=mode)
-        for item in comp_plan[:14]:
+        max_comp_exec = 50 if mode == "maximum_destructive" else 25
+        for item in comp_plan[:max_comp_exec]:
             crc, cout = _run_adb(item["adb_args"], timeout=8)
             low = cout.lower()
             accessible = crc == 0 and "securityexception" not in low and "permission denial" not in low and "error:" not in low[:120]
@@ -534,7 +551,7 @@ def action_dynamic_audit(
                 "output": cout[:300],
             })
             steps.append({
-                "phase": "IPC/DeepLink" if item["kind"] != "provider" else "ContentProvider",
+                "phase": "IPC/DeepLink" if not str(item["kind"]).startswith("provider") else "ContentProvider",
                 "title": f"Audited exported {item['kind']}: {item['target']}",
                 "what": f"Tested direct external invocation of {item['target']} ({'reachable without caller permission' if accessible else 'protected/denied'}).",
                 "why_learn_note": item["why"],
@@ -550,14 +567,17 @@ def action_dynamic_audit(
     storage_secret_hits: list[str] = []
     if dev.get("root_ok") and mode != "dry_run":
         src_rc, src_out = _run_adb(
-            ["shell", f"su -c 'find /data/data/{package}/shared_prefs /data/data/{package}/databases /data/data/{package}/files -maxdepth 2 -type f 2>/dev/null'"],
+            ["shell", f"su -c 'find /data/data/{package}/shared_prefs /data/data/{package}/databases /data/data/{package}/files -maxdepth 3 -type f 2>/dev/null'"],
             timeout=8,
         )
         if src_rc == 0 and src_out.strip():
-            storage_files = [ln.strip() for ln in src_out.splitlines() if ln.strip()][:50]
-            # Read-only hygiene scan over XML shared_prefs for cleartext JWT/API key patterns (masked!)
-            for sf in [f for f in storage_files if f.endswith(".xml")][:10]:
-                frc, fout = _run_adb(["shell", f"su -c 'head -c 8192 {shlex.quote(sf)} 2>/dev/null'"], timeout=5)
+            storage_limit = 80 if mode == "maximum_destructive" else 40
+            scan_file_limit = 35 if mode == "maximum_destructive" else 20
+            storage_files = [ln.strip() for ln in src_out.splitlines() if ln.strip()][:storage_limit]
+            # Read-only hygiene scan over XML/JSON/PLIST/SQLite for cleartext tokens (masked!)
+            scan_exts = (".xml", ".json", ".properties") if mode != "maximum_destructive" else (".xml", ".json", ".properties", ".db", ".sqlite")
+            for sf in [f for f in storage_files if f.lower().endswith(scan_exts)][:scan_file_limit]:
+                frc, fout = _run_adb(["shell", f"su -c 'head -c 16384 {shlex.quote(sf)} 2>/dev/null'"], timeout=5)
                 if frc == 0 and fout:
                     for ln in fout.splitlines():
                         if SECRET_LINE_RE.search(ln):
@@ -566,15 +586,16 @@ def action_dynamic_audit(
                 "phase": "Storage/Logcat",
                 "title": f"Audited private storage ({len(storage_files)} files, {len(storage_secret_hits)} cleartext indicators)",
                 "what": f"Enumerated /data/data/{package} shared_prefs, databases, and files via Magisk root for OWASP MASVS-STORAGE hygiene.",
-                "why_learn_note": "Tokens, session cookies, or API keys written in plaintext SharedPreferences XML instead of EncryptedSharedPreferences / Android Keystore are exposed on rooted devices or backups (CWE-312).",
+                "why_learn_note": "Tokens, session cookies, or API keys written in plaintext SharedPreferences XML/SQLite instead of EncryptedSharedPreferences / Android Keystore are exposed on rooted devices or backups (CWE-312).",
                 "cwe": "CWE-312",
                 "command": f"adb shell \"su -c 'ls -la /data/data/{package}/shared_prefs /data/data/{package}/databases'\"",
                 "status": "vuln_signal" if storage_secret_hits else "success",
-                "output_snippet": "\n".join(storage_secret_hits[:8] or storage_files[:12]),
+                "output_snippet": "\n".join(storage_secret_hits[:12] or storage_files[:16]),
             })
 
     # 7. Logcat & Tombstone crash diagnostics
-    _, log_raw = _run_adb(["logcat", "-d", "-v", "time", "-t", "250"], timeout=8)
+    logcat_tail = "600" if mode == "maximum_destructive" else "350"
+    _, log_raw = _run_adb(["logcat", "-d", "-v", "time", "-t", logcat_tail], timeout=8)
     diag = parse_logcat_diagnostics(log_raw)
     if diag["secret_leak_indicators"] or diag["crash_lines"]:
         steps.append({

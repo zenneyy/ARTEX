@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"time"
 
@@ -18,11 +19,12 @@ import (
 // 会话是普通对话线程（activities + transcript），但 agent 拿到任务图谱与一组
 // 只读+控制面工具；永远拿不到执行类工具、WebFetch 或 SDK 默认工具集。
 type TaskChatSpec struct {
-	TaskID    int64
-	Goal      string
-	Store     *db.ExplorationStore
-	Assets    *db.AssetStore
-	Companies *db.CompanyStore
+	TaskID         int64
+	Goal           string
+	Store          *db.ExplorationStore
+	Assets         *db.AssetStore
+	Companies      *db.CompanyStore
+	FindingAuditor FindingAuditor
 	// WorkDir 是本会话的工作目录（<data>/sessions/conv-<id>）；与会话页上传目录一致，
 	// follow-up 消息里的附件路径才能解析。
 	WorkDir   string
@@ -43,14 +45,13 @@ type TaskChatSpec struct {
 func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskChatSpec,
 	message string, maxTurns int, maxDuration time.Duration, webSearch bool,
 	emit func(db.Activity)) (string, error) {
-	if !specPlanReviewOnly(agentKey, &spec) {
+	if !specSupportsTaskChat(agentKey, &spec) {
 		return "", errChatInTaskUnsupported
 	}
 	ws := c.webSearch
 	if !webSearch {
 		ws.Enabled = false
 	}
-	// 规划纠偏永远是只读+控制面。
 	if spec.WorkDir == "" {
 		spec.WorkDir = c.workDir
 	}
@@ -58,9 +59,12 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 	ctx = intercept.WithReviewWorkingDirectory(ctx, spec.WorkDir)
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(c.workDir, spec.WorkDir))
 
-	tsx := NewToolSet(spec.Store, "human")
+	tsx := NewToolSet(spec.Store, agentKey)
 	if spec.Assets != nil {
 		tsx.SetAssetStore(spec.Assets, spec.Companies)
+	}
+	if spec.FindingAuditor != nil {
+		tsx.SetFindingAuditor(spec.FindingAuditor)
 	}
 	tsx.SetVision(c.vision())
 	if spec.KillWork != nil {
@@ -78,47 +82,91 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 	tsx.SetTaskID(spec.TaskID)
 	tsx.SetEgressProxy(c.proxyAddr, c.proxyCACert)
 	tsx.SetRunDir(spec.WorkDir)
-	// RunInfo must exist before tool metering/日志 so this expert run attributes
-	// to the task.
+	// RunInfo must exist before tool metering so this task-bound turn attributes to the task.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: spec.TaskID, ExplorationID: explorationID(spec.Store), SessionID: spec.SessionID, Kind: KindChat})
 
-	// 策展工具集直接用，不走 AugmentTools/ToolResolve：规划纠偏是只读+控制面，
-	// 不加载 skill/MCP，也不受 tools 表绑定过滤（agent key 是内置 planreview，
-	// 绑定表里没有它的行，按绑定过滤会把整套工具全过滤掉）。
-	base := tsx.PlanReviewTools()
+	var (
+		tools     []actool.CoreTool
+		def       DeferredInfo
+		cleanup   = func() {}
+		sysPrompt string
+		hookLabel = KindChat
+	)
+	if agentKey == "planreview" {
+		// 规划纠偏永远是只读+控制面，直接用 PlanReviewTools，不走 AugmentTools。
+		tools = tsx.PlanReviewTools()
+		sysPrompt = planReviewSystem(agentKey, spec.Goal, c.workDir, spec.WorkDir) + StealthPromptBlock(EffectiveCapabilityProfile(spec.TaskID))
+	} else {
+		hookLabel = agentKey
+		base := defaultToolsExcept()
+		switch agentKey {
+		case "pentest":
+			for _, pt := range tsx.PentestTools() {
+				if spec.FindingAuditor == nil && (pt.Name() == "triage_finding" || pt.Name() == "audit_finding") {
+					continue
+				}
+				base = append(base, pt)
+			}
+		case "retester":
+			base = append(base, tsx.RetesterTools()...)
+		}
+		if c.vision() {
+			base = append(base, tsx.viewImage())
+		}
+		tools, def, cleanup = AugmentTools(ctx, agentKey, base)
+		sysPrompt = chatSystemWith(agentKey, c.workDir, spec.WorkDir, ProfilePromptFrom(ctx)) + StealthPromptBlock(EffectiveCapabilityProfile(spec.TaskID))
+		if spec.TaskID > 0 {
+			sysPrompt += fmt.Sprintf("\n\n**已关联任务上下文 (#%d)**\n- 任务目标：%s\n- 当前交互会话直接共享该任务的资产库、探索图、ProgramProfile（ExploitationMode=%s）、CRS 运行时与 TaskBlackboard 失败记忆/已验证绕过策略；发现的新漏洞、事实或绕过经验可直接持久化到本任务。",
+				spec.TaskID, spec.Goal, tsx.EffectiveExploitationMode())
+		}
+		if c.vision() {
+			sysPrompt += visionGuidance
+		}
+	}
+	defer cleanup()
 
-	sysPrompt := planReviewSystem(agentKey, spec.Goal, c.workDir, spec.WorkDir) + StealthPromptBlock(EffectiveCapabilityProfile(spec.TaskID))
 	if spec.TaskID > 0 {
 		if fi := GetTaskBlackboard(spec.TaskID).RenderFailureIntelligencePrompt(""); fi != "" {
 			sysPrompt += fi
 		}
 	}
-	system, boundary := deferredSystem(sysPrompt, DeferredInfo{})
+	system, boundary := deferredSystem(sysPrompt, def)
+	enableWebFetch := agentKey != "planreview"
+	proxyURL := effectiveProxyURLForTask(c.proxyAddr, c.proxyAuthAddr, spec.TaskID)
 	opts := agentcore.Options{
-		Provider:       c.prov,
-		SystemPrompt:   system,
-		DynamicBoundary: boundary,
-		Tools:          base,
-		PermissionMode: permission.ModeBypass,
-		// 只读+控制面：WebFetch/联网搜索一律关闭（能读任意目标 URL 并落盘的工具
-		// 等价于执行面）。
-		EnableWebFetch:  false,
-		EnableWebSearch: false,
-		BashEnv:         workerBashEnv(spec.TaskID, effectiveProxyURLForTask(c.proxyAddr, c.proxyAuthAddr, spec.TaskID), c.proxyCACert),
-		WorkingDir:      spec.WorkDir,
-		MaxTurns:        maxTurns,
-		MaxDuration:     maxDuration,
-		Compaction:      compactionConfig(c.window),
-		Todos:           actool.NewTodoStore(),
-		ToolOutputDir:   cmdOutDir(spec.WorkDir),
-		Settlement:      wrapupSettlement(agentKey, nil),
-		NonStreaming:    c.nonStreaming(),
-		MaxTokens:       c.maxTokens(),
+		Provider:              c.prov,
+		SystemPrompt:          system,
+		DynamicBoundary:       boundary,
+		Tools:                 tools,
+		DeferredTools:         def.Deferred,
+		UnlockSet:             def.Unlock,
+		PermissionMode:        permission.ModeBypass,
+		EnableWebFetch:        enableWebFetch,
+		WebFetchProxy:         proxyURL,
+		WebFetchCACert:        c.proxyCACert,
+		EnableWebSearch:       enableWebFetch && ws.Enabled,
+		WebSearchBackend:      ws.Backend,
+		BraveSearchAPIKey:     ws.BraveKey,
+		TavilySearchAPIKey:    ws.TavilyKey,
+		DeepSeekSearchBaseURL: ws.DeepSeekBaseURL,
+		DeepSeekSearchAPIKey:  ws.DeepSeekAPIKey,
+		DeepSeekSearchModel:   ws.DeepSeekModel,
+		WebSearchProxy:        ws.Proxy,
+		BashEnv:               workerBashEnv(spec.TaskID, proxyURL, c.proxyCACert),
+		WorkingDir:            spec.WorkDir,
+		MaxTurns:              maxTurns,
+		MaxDuration:           maxDuration,
+		Compaction:            compactionConfig(c.window),
+		Todos:                 actool.NewTodoStore(),
+		ToolOutputDir:         cmdOutDir(spec.WorkDir),
+		Settlement:            wrapupSettlement(agentKey, nil),
+		NonStreaming:          c.nonStreaming(),
+		MaxTokens:             c.maxTokens(),
 	}
 	if c.guard != nil {
-		opts.Hooks = wrapToolLog(c.guard.Hooks(), KindChat, "")
+		opts.Hooks = wrapToolLog(c.guard.Hooks(), hookLabel, "")
 	} else {
-		opts.Hooks = toolLogSink(KindChat)
+		opts.Hooks = toolLogSink(hookLabel)
 	}
 	if c.tx != nil && spec.SessionID != "" {
 		opts.Transcript = c.tx
@@ -131,6 +179,9 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 	if c.tx != nil && spec.SessionID != "" {
 		_ = s.Resume(spec.SessionID)
 	}
+	if def.UnlockSkill != nil {
+		seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+	}
 	text, _, err := captureRunSession(ctx, s, message, func(r db.Activity) {
 		if emit != nil {
 			r.Worker = agentKey
@@ -140,19 +191,21 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 	return text, err
 }
 
-// specPlanReviewOnly keeps ChatInTask honest: the public build only mounts the
-// plan-review control-plane conversation. Future task experts must opt in
-// explicitly instead of silently inheriting the expert toolset.
-func specPlanReviewOnly(agentKey string, spec *TaskChatSpec) bool {
-	return agentKey == "planreview" && spec != nil && spec.Store != nil
+// specSupportsTaskChat lists agent keys permitted to run inside a live task context.
+// "planreview" stays strictly read-only + control-plane, while "pentest" and "retester"
+// inherit full task-bound execution context (assets, blackboard, exploitation_mode, CRS).
+func specSupportsTaskChat(agentKey string, spec *TaskChatSpec) bool {
+	if spec == nil || spec.Store == nil {
+		return false
+	}
+	return agentKey == "planreview" || agentKey == "pentest" || agentKey == "retester"
 }
 
-// errChatInTaskUnsupported marks a task-chat request the public build cannot
-// mount (no expert toolset without the internal expert-pack infra).
+// errChatInTaskUnsupported marks a task-chat request for an unsupported agent key.
 var errChatInTaskUnsupported = errChatUnsupported{}
 
 type errChatUnsupported struct{}
 
 func (errChatUnsupported) Error() string {
-	return "任务绑定会话当前仅支持规划纠偏（planreview）"
+	return "任务绑定会话仅支持 planreview、pentest 与 retester"
 }

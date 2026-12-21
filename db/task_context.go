@@ -657,6 +657,23 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, string(b), id, s.expID)
 	return err
 }
 
+// SetIntentSpecialist atomically updates payload.specialist on an intent node
+// so closed-loop recovery routes blocked intents to the right specialized agent persona.
+func (s *ExplorationStore) SetIntentSpecialist(id int64, specialist string) error {
+	specialist = strings.TrimSpace(specialist)
+	if s == nil || s.db == nil || id <= 0 || specialist == "" {
+		return nil
+	}
+	b, err := json.Marshal(specialist)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE exploration_nodes
+SET payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{specialist}', $1::jsonb, true)
+WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, string(b), id, s.expID)
+	return err
+}
+
 // ConsumeIntentSteers reads and clears payload.pending_steers from exploration_nodes atomically.
 func (s *ExplorationStore) ConsumeIntentSteers(id int64) ([]string, error) {
 	if s == nil || s.db == nil || id <= 0 {

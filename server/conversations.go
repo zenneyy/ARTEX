@@ -79,6 +79,7 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		AgentKey     string `json:"agent_key"`
 		Title        string `json:"title"`
 		LLMProfileID *int64 `json:"llm_profile_id"`
+		TaskID       *int64 `json:"task_id,omitempty"`
 	}
 	if !decodeConversationRequest(w, r, &req) {
 		return
@@ -107,6 +108,21 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.TaskID != nil && *req.TaskID > 0 {
+		if req.AgentKey != "pentest" && req.AgentKey != "retester" && req.AgentKey != planReviewAgentKey {
+			writeErr(w, 400, "仅 pentest、retester、planreview 会话支持绑定任务上下文")
+			return
+		}
+		tk, terr := pg.GetTask(*req.TaskID)
+		if terr != nil {
+			writeErr(w, 500, terr.Error())
+			return
+		}
+		if tk == nil {
+			writeErr(w, 404, "指定的任务不存在")
+			return
+		}
+	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
 		title = "新对话"
@@ -115,7 +131,12 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, fmt.Sprintf("标题最多 %d 个字符", maxConversationTitleRunes))
 		return
 	}
-	c, err := pg.CreateConversation(req.AgentKey, title, req.LLMProfileID)
+	var c *db.Conversation
+	if req.TaskID != nil && *req.TaskID > 0 {
+		c, err = pg.CreateTaskConversation(req.AgentKey, title, req.LLMProfileID, *req.TaskID, "chat")
+	} else {
+		c, err = pg.CreateConversation(req.AgentKey, title, req.LLMProfileID)
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -581,33 +602,35 @@ func (s *Server) runTaskConversationTurn(ctx context.Context, c *db.Conversation
 	if c.TaskID == nil || *c.TaskID <= 0 {
 		return errors.New("任务绑定会话缺少任务 id")
 	}
-	if c.AgentKey != planReviewAgentKey {
-		return errors.New("任务绑定会话当前仅支持规划纠偏（planreview）")
+	if c.AgentKey != planReviewAgentKey && c.AgentKey != "pentest" && c.AgentKey != "retester" {
+		return errors.New("任务绑定会话当前仅支持 planreview、pentest 与 retester")
 	}
 	taskID := *c.TaskID
 	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
 	if !ok || t == nil || s.engine.IsDeleting(t.ID) {
-		return errors.New("任务已归档或正在删除，规划纠偏会话不可继续")
+		return errors.New("任务已归档或正在删除，任务绑定会话不可继续")
 	}
 	if isTerminalStatus(t.lifecycleSnapshot().Status) {
-		return errors.New("任务已结束，规划纠偏会话不能继续发送；如需继续请先恢复任务")
+		return errors.New("任务已结束，任务绑定会话不能继续发送；如需继续请先恢复任务")
 	}
 	var compStore *db.CompanyStore
 	if s.m.assets != nil {
 		compStore = s.m.assets.Companies()
 	}
+	sessionID := fmt.Sprintf("exp%d-%s-%d", t.Store.ID(), c.AgentKey, c.ID)
 	spec := agent.TaskChatSpec{
-		TaskID:     taskID,
-		Goal:       t.Goal,
-		Store:      t.Store,
-		Assets:     s.m.assets,
-		Companies:  compStore,
-		WorkDir:    filepath.Join(s.m.dir, "sessions", s.convBusyKey(c.ID)),
-		SessionID:  fmt.Sprintf("exp%d-planreview-%d", t.Store.ID(), c.ID),
-		KillWork:   s.engine.KillWork,
-		SteerWork:  s.engine.SteerWork,
-		Notify:     t.Notify,
-		NotifyHint: t.NotifyHint,
+		TaskID:         taskID,
+		Goal:           t.Goal,
+		Store:          t.Store,
+		Assets:         s.m.assets,
+		Companies:      compStore,
+		FindingAuditor: s.m.pg,
+		WorkDir:        filepath.Join(s.m.dir, "sessions", s.convBusyKey(c.ID)),
+		SessionID:      sessionID,
+		KillWork:       s.engine.KillWork,
+		SteerWork:      s.engine.SteerWork,
+		Notify:         t.Notify,
+		NotifyHint:     t.NotifyHint,
 	}
 	_, err := ca.ChatInTask(ctx, c.AgentKey, spec, msg, maxTurns, maxDuration, webSearch, emit)
 	return err

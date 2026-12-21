@@ -290,7 +290,11 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 					if strict {
 						note = "浏览器执行断言通过（CSP 绕过执行确认）：strict CSP 下 alert()/DOM sink 仍真实触发。"
 					}
-					return finalizeResultFlags(joinProbes("xss", token, probes, note), wafBlocked, rateLimited)
+					r := finalizeResultFlags(joinProbes("xss", token, probes, note), wafBlocked, rateLimited)
+					if surviving != "" {
+						r.SurvivingTokens = []string{surviving}
+					}
+					return r
 				}
 				if bres.Skipped {
 					break
@@ -301,6 +305,10 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 				r.Verdict = VerdictWarn
 				r.Marker = ""
 				r.Note = "反射确认但执行断言跳过（" + lastBres.Detail + "）。"
+				r.BlockingLayer = "browser_skipped"
+				if surviving != "" {
+					r.SurvivingTokens = []string{surviving}
+				}
 				return finalizeResultFlags(r, wafBlocked, rateLimited)
 			}
 			if strict {
@@ -308,12 +316,20 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 				r.Verdict = VerdictWarn
 				r.Marker = ""
 				r.Note = "反射确认但严格 CSP 阻止浏览器执行，降级为 warn。"
+				r.BlockingLayer = "strict_csp"
+				if surviving != "" {
+					r.SurvivingTokens = []string{surviving}
+				}
 				return finalizeResultFlags(r, wafBlocked, rateLimited)
 			}
 			r := joinProbes("xss", token, probes, "")
 			r.Verdict = VerdictFail
 			r.Marker = ""
 			r.Note = "反射确认但浏览器实测未触发弹窗——payload 在真实 DOM 中不执行，降级为疑似。"
+			r.BlockingLayer = "browser_no_exec"
+			if surviving != "" {
+				r.SurvivingTokens = []string{surviving}
+			}
 			return finalizeResultFlags(r, wafBlocked, rateLimited)
 		}
 		if strict {
@@ -327,6 +343,10 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 	case escapedReflection && strings.TrimSpace(xo.StoreVerifyURL) == "":
 		r := joinProbes("xss", token, probes, "")
 		r.Note = "参数有回显但已转义——本组探针无法确认 XSS。"
+		r.BlockingLayer = "escaped"
+		if surviving != "" {
+			r.SurvivingTokens = []string{surviving}
+		}
 		return finalizeResultFlags(r, wafBlocked, rateLimited)
 	}
 	if !rawReflection && strings.TrimSpace(xo.StoreVerifyURL) != "" {
@@ -390,7 +410,14 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 			}
 		}
 	}
-	return finalizeResultFlags(joinProbes("xss", token, probes, ""), wafBlocked, rateLimited)
+	r := joinProbes("xss", token, probes, "")
+	if wafBlocked {
+		r.BlockingLayer = "waf_block"
+	}
+	if surviving != "" {
+		r.SurvivingTokens = []string{surviving}
+	}
+	return finalizeResultFlags(r, wafBlocked, rateLimited)
 }
 
 func cspNote(strict bool, csp string) string {

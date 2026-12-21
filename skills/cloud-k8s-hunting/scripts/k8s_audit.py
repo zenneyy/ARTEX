@@ -57,7 +57,7 @@ def _http_get(url: str, headers: dict | None = None, timeout: float = 5.0, metho
         return {"url": url, "status": 0, "error": str(e)}
 
 
-def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "default") -> dict:
+def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "default", mode: str = "non_destructive") -> dict:
     base = base_url.rstrip("/")
     hdrs = {"User-Agent": "ARTEX-K8sAudit/1.0"}
     if bearer_token:
@@ -66,6 +66,8 @@ def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "def
     ver = _http_get(f"{base}/version", hdrs)
     ns = _http_get(f"{base}/api/v1/namespaces", hdrs)
     pods = _http_get(f"{base}/api/v1/namespaces/{urllib.parse.quote(namespace)}/pods", hdrs)
+    crb = _http_get(f"{base}/apis/rbac.authorization.k8s.io/v1/clusterrolebindings", hdrs)
+    webhooks = _http_get(f"{base}/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations", hdrs)
 
     # SelfSubjectRulesReview (auth can-i --list equivalent)
     ssrr_body = json.dumps({
@@ -76,6 +78,25 @@ def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "def
     ssrr_hdrs = dict(hdrs)
     ssrr_hdrs["Content-Type"] = "application/json"
     ssrr = _http_get(f"{base}/apis/authorization.k8s.io/v1/selfsubjectrulesreviews", ssrr_hdrs, method="POST", body=ssrr_body)
+
+    ssar_results = []
+    attempt_outcomes = []
+    if mode == "maximum_destructive":
+        for verb, res_name in (("create", "pods"), ("create", "pods/exec"), ("get", "secrets"), ("create", "clusterrolebindings")):
+            ssar_body = json.dumps({
+                "apiVersion": "authorization.k8s.io/v1",
+                "kind": "SelfSubjectAccessReview",
+                "spec": {"resourceAttributes": {"namespace": namespace, "verb": verb, "resource": res_name}},
+            }).encode("utf-8")
+            sr = _http_get(f"{base}/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", ssrr_hdrs, method="POST", body=ssar_body)
+            allowed = False
+            if sr.get("status") in (200, 201):
+                try:
+                    allowed = bool((json.loads(sr.get("body") or "{}").get("status") or {}).get("allowed"))
+                except Exception:
+                    allowed = False
+            ssar_results.append({"verb": verb, "resource": res_name, "status": sr.get("status"), "allowed": allowed})
+            attempt_outcomes.append({"strategy": f"k8s_ssar_{verb}_{res_name}", "status": sr.get("status"), "success": allowed})
 
     dangerous_rules = []
     if ssrr.get("status") in (200, 201):
@@ -105,8 +126,12 @@ def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "def
         "platform": ver_platform,
         "namespaces_exposed": ns.get("status") == 200,
         "pods_exposed": pods.get("status") == 200,
+        "clusterrolebindings_exposed": crb.get("status") == 200,
+        "validating_webhooks_exposed": webhooks.get("status") == 200,
         "self_subject_rules_status": ssrr.get("status"),
+        "self_subject_access_reviews": ssar_results,
         "dangerous_can_i_rules": dangerous_rules,
+        "attempt_outcomes": attempt_outcomes,
     }
 
 
@@ -223,15 +248,21 @@ def main():
     apiserver_url = str(cfg.get("apiserver_url") or (f"https://{host}:6443" if host else ""))
     token = str(cfg.get("token") or "")
     namespace = str(cfg.get("namespace") or "default")
+    mode = str(cfg.get("exploitation_mode") or "non_destructive").strip().lower()
+    if mode not in ("dry_run", "non_destructive", "maximum_destructive"):
+        mode = "non_destructive"
 
     findings = []
+    apiserver_res = audit_apiserver(apiserver_url, token, namespace, mode=mode) if apiserver_url else {}
     res = {
         "status": "completed",
-        "apiserver": audit_apiserver(apiserver_url, token, namespace) if apiserver_url else {},
+        "exploitation_mode": mode,
+        "apiserver": apiserver_res,
         "kubelet": audit_kubelet(host, int(cfg.get("kubelet_port") or 10250), token) if host else {},
         "etcd": audit_etcd(host, int(cfg.get("etcd_port") or 2379)) if host else {},
         "docker_tcp": audit_docker_tcp(host, int(cfg.get("docker_port") or 2375)) if host else {},
         "container_posture": audit_local_container_escape_posture() if cfg.get("check_local_posture") else {},
+        "attempt_outcomes": list(apiserver_res.get("attempt_outcomes") or []),
     }
 
     if res["etcd"].get("etcd_exposed") and (res["etcd"].get("v2_keys_readable") or res["etcd"].get("v3_kv_readable")):
@@ -243,6 +274,8 @@ def main():
     if res["apiserver"].get("namespaces_exposed") or res["apiserver"].get("pods_exposed"):
         exposed_parts = [p for p, ok in (("namespaces", res["apiserver"].get("namespaces_exposed")), ("pods", res["apiserver"].get("pods_exposed"))) if ok]
         findings.append({"class": "INFO_LEAK", "severity": "HIGH", "title": f"Kubernetes API Server exposes cluster {'/'.join(exposed_parts)}"})
+    if res["apiserver"].get("clusterrolebindings_exposed"):
+        findings.append({"class": "PRIV_ESCALATION", "severity": "MEDIUM", "title": "Kubernetes ClusterRoleBindings list exposed for RBAC escalation mapping"})
     if res["apiserver"].get("dangerous_can_i_rules"):
         findings.append({"class": "PRIV_ESCALATION", "severity": "HIGH", "title": "Kubernetes RBAC over-privileged SelfSubjectRulesReview capabilities"})
     if res["container_posture"].get("has_cap_sys_admin") or res["container_posture"].get("docker_sock_mounted"):

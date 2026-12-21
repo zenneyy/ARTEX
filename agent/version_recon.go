@@ -57,6 +57,8 @@ var (
 	reScriptBundleURL = regexp.MustCompile(`(?is)<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["']`)
 	reAPISpecLink     = regexp.MustCompile(`(?i)["']([^"']*(?:/openapi\.(?:json|ya?ml)|/swagger\.(?:json|ya?ml)|/v[23]/api-docs|/graphql)[^"']*)["']`)
 	reAPKDownloadLink = regexp.MustCompile(`(?i)["']([^"']+\.(?:apk|aab)(?:\?[^"']*)?)["']`)
+	reWebJarsRef      = regexp.MustCompile(`(?i)/webjars/(?:[A-Za-z0-9._-]+/)?([A-Za-z0-9._-]{1,64})/([0-9]+\.[0-9]+(?:\.[0-9]+)?[A-Za-z0-9._-]*)/`)
+	reCloudStorageRef = regexp.MustCompile(`(?i)https?://([A-Za-z0-9._-]+\.(?:s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com|storage\.googleapis\.com|blob\.core\.windows\.net|firebaseio\.com|supabase\.co)(?:/[^\s"'<>)]*)?)`)
 )
 
 // ExtractedTechSignal holds one component, plugin, API spec, JS bundle, or mobile link extracted from HTTP headers/body.
@@ -112,10 +114,49 @@ func ExtractPageVersionSignals(targetURL string, headers http.Header, body strin
 		}
 		if lp := headers.Get("Liferay-Portal"); lp != "" {
 			if m := reServerProdVer.FindStringSubmatch("liferay " + lp); len(m) == 3 {
-				add(ExtractedTechSignal{Product: "liferay", Ecosystem: "web", Version: m[2]})
+				add(ExtractedTechSignal{Product: "liferay", Ecosystem: "maven", Version: m[2]})
 			} else {
-				add(ExtractedTechSignal{Product: "liferay", Ecosystem: "web", Version: strings.TrimSpace(lp)})
+				add(ExtractedTechSignal{Product: "liferay", Ecosystem: "maven", Version: strings.TrimSpace(lp)})
 			}
+		}
+		if srv := headers.Get("Server"); srv != "" {
+			if m := reServerProdVer.FindStringSubmatch(srv); len(m) == 3 {
+				add(ExtractedTechSignal{Product: strings.ToLower(m[1]), Ecosystem: "web", Version: m[2]})
+			}
+		}
+		if xp := headers.Get("X-Powered-By"); xp != "" {
+			if m := reServerProdVer.FindStringSubmatch(xp); len(m) == 3 {
+				eco := "web"
+				if strings.EqualFold(m[1], "php") {
+					eco = "composer"
+				}
+				add(ExtractedTechSignal{Product: strings.ToLower(m[1]), Ecosystem: eco, Version: m[2]})
+			}
+		}
+		if headers.Get("X-Amzn-RequestId") != "" || headers.Get("X-Amz-Cf-Id") != "" {
+			add(ExtractedTechSignal{Product: "aws", Ecosystem: "cloud_iac", ArtifactURL: targetURL})
+		}
+		if headers.Get("X-Goog-Generation") != "" || headers.Get("X-GUploader-UploadID") != "" {
+			add(ExtractedTechSignal{Product: "gcp", Ecosystem: "cloud_iac", ArtifactURL: targetURL})
+		}
+		if headers.Get("X-Ms-Request-Id") != "" {
+			add(ExtractedTechSignal{Product: "azure", Ecosystem: "cloud_iac", ArtifactURL: targetURL})
+		}
+	}
+
+	if km := reK8sGitVersion.FindStringSubmatch(body); len(km) == 2 {
+		add(ExtractedTechSignal{Product: "kubernetes", Ecosystem: "k8s", Version: km[1], ArtifactURL: targetURL})
+	}
+
+	for _, wjm := range reWebJarsRef.FindAllStringSubmatch(body, 15) {
+		if len(wjm) == 3 {
+			add(ExtractedTechSignal{Product: wjm[1], Ecosystem: "maven", Version: wjm[2]})
+		}
+	}
+
+	for _, cm := range reCloudStorageRef.FindAllStringSubmatch(body, 10) {
+		if len(cm) >= 2 {
+			add(ExtractedTechSignal{Product: cm[1], Ecosystem: "cloud_iac", ArtifactURL: cm[0]})
 		}
 	}
 
@@ -499,6 +540,14 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 						} else if sig.Ecosystem == "android_apk" && sig.ArtifactURL != "" {
 							if ok, _ := t.checkTaskScope(sig.ArtifactURL); ok {
 								rt.QueueMobileTarget(CRSMobileTarget{URL: sig.ArtifactURL, Package: sig.Product, Version: sig.Version, Source: "target_version_recon"})
+							}
+						} else if (sig.Ecosystem == "cloud_iac" || sig.Ecosystem == "k8s") && (sig.ArtifactURL != "" || rawURL != "") {
+							tgt := sig.ArtifactURL
+							if tgt == "" {
+								tgt = rawURL
+							}
+							if ok, _ := t.checkTaskScope(tgt); ok {
+								rt.QueueCloudSurface(CRSCloudSurface{Kind: sig.Ecosystem, Target: tgt, Provider: sig.Product, Source: "target_version_recon"})
 							}
 						}
 					}

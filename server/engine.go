@@ -2312,6 +2312,7 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			reason = "exhausted_continue"
 		}
 		var steerMsg string
+		var targetSpecialist string
 		shouldReopen := false
 		switch reason {
 		case "exhausted_continue":
@@ -2319,14 +2320,22 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			shouldReopen = true
 		case db.IntentBlockedWAF:
 			rotateHostOnce(host, reason)
+			switch cnt % 3 {
+			case 0:
+				targetSpecialist = string(agent.RoleBypassSpecialist)
+			case 1:
+				targetSpecialist = string(agent.RolePayloadCrafter)
+			default:
+				targetSpecialist = string(agent.RoleExploitArchitect)
+			}
 			if tb != nil && tb.IsInnerWaveExhausted(host, string(agent.FailWAFBlock)) {
-				steerMsg = fmt.Sprintf("[闭环自愈-正交平面切换#%d] 内层常规 WAF 波次已打满；禁止再重跑同参数 validate_finding。请立即切换平面（web_burp_send_repeater + http/2 降级、browser_* Playwright MCP 真实浏览器上下文、FuzzBrain/APIFuzz 参数走私）。", cnt+1)
+				steerMsg = fmt.Sprintf("[闭环自愈-正交平面切换#%d] 内层常规 WAF 波次已打满；禁止再重跑同参数 validate_finding。已切换至 %s，请立即调用 bypass_probe_oracle / payload_craft_adaptive 或切换 HTTP/2 降级、browser_* Playwright 与 FuzzBrain 参数走私。", cnt+1, targetSpecialist)
 			} else {
 				switch cnt % 4 {
 				case 0:
-					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 已轮换出口代理与 TLS/UA 指纹；请优先尝试编码变形、参数结构调整或协议头调整重试该意图。", cnt+1)
+					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 已轮换出口代理与 TLS/UA 指纹并指派 %s；请先用 bypass_probe_oracle 定位精确被拦原语，固化 WinningBypass 后用自适应变形载荷重试。", cnt+1, targetSpecialist)
 				case 1:
-					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 常规编码仍受阻；请切换 Content-Type (JSON/XML/Multipart 解析差异) 与分块传输/HTTP 方法重试。", cnt+1)
+					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 常规编码仍受阻；请切换 Content-Type (JSON/XML/Multipart 解析差异) 与分块传输/HTTP 方法覆盖（X-HTTP-Method-Override）并由 %s 生成新多态载荷重试。", cnt+1, targetSpecialist)
 				case 2:
 					steerMsg = fmt.Sprintf("[闭环自愈-策略#%d] 请切换替代接口/WebSocket/GraphQL 入口点或改由原生并发/FuzzBrain 差分子网继续推进，禁止重复原请求。", cnt+1)
 				default:
@@ -2338,10 +2347,20 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			steerMsg = fmt.Sprintf("[闭环自愈-空结果扩面#%d] 原入口/端口探测未命中有效面；请更换资产端点、参数字典、HTTP 方法或端口协议组合再测。", cnt+1)
 			shouldReopen = true
 		case db.IntentBlockedCSPOrSink:
-			steerMsg = fmt.Sprintf("[闭环自愈-CSP/Sink适配#%d] 命中严格 CSP 或 Sink 拦截；请利用允许脚本域/JSONP/Angular/DOM Clobbering/Dangling Markup 或服务端验证链绕过。", cnt+1)
+			if cnt%2 == 0 {
+				targetSpecialist = string(agent.RoleBypassSpecialist)
+			} else {
+				targetSpecialist = string(agent.RolePayloadCrafter)
+			}
+			steerMsg = fmt.Sprintf("[闭环自愈-CSP/Sink适配#%d] 命中严格 CSP 或 Sink 拦截，已调度 %s；请利用允许脚本域/JSONP/Angular/DOM Clobbering/Dangling Markup 或绕过原型污染与服务端链继续推进。", cnt+1, targetSpecialist)
 			shouldReopen = true
 		case db.IntentBlockedSQLOrTemplateSyntax:
-			steerMsg = fmt.Sprintf("[闭环自愈-方言与定界符切换#%d] 目标已暴露数据库或模板引擎语法报错（High Signal）；请根据具体报错字符集切换 SQL/SSTI 定界符（' \" ) }} ${ <%%）、注释符与空格替代编码直接跟进验证。", cnt+1)
+			if cnt%2 == 0 {
+				targetSpecialist = string(agent.RolePayloadCrafter)
+			} else {
+				targetSpecialist = string(agent.RoleBypassSpecialist)
+			}
+			steerMsg = fmt.Sprintf("[闭环自愈-方言与定界符切换#%d] 目标已暴露数据库或模板引擎语法报错（High Signal），已调度 %s；请结合 payload_craft_adaptive 与具体报错字符集切换定界符（' \" ) }} ${ <%%）、注释符与空格替代编码直接跟进验证。", cnt+1, targetSpecialist)
 			shouldReopen = true
 		case db.IntentBlockedRedirectMethodDrop:
 			steerMsg = fmt.Sprintf("[闭环自愈-重定向方法保留#%d] 目标 301/302 重定向导致 POST 请求体被丢弃或降级为 GET；请改用 307/308 状态跟踪、follow_redirects=false 手动重放 Cookie 或改测目标跳转落地接口。", cnt+1)
@@ -2398,10 +2417,16 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 			steerMsg = "[闭环自愈-网络超时] 目标请求或子进程超时。已轮换出口并请调大超时或改用更轻量的单路径探针/原生验证器重试，避免大批量并发卡死。"
 			shouldReopen = true
 		case db.IntentBlockedSchemaOrCT:
-			steerMsg = "[闭环自愈-契约/协议适配] 目标返回 Schema/Content-Type/协议校验拒绝。请检查响应错误字段要求，对齐 JSON/XML/gRPC/GraphQL 契约或切换 HTTP/1.1 与 HTTP/2 后继续推进。"
+			targetSpecialist = string(agent.RolePayloadCrafter)
+			steerMsg = "[闭环自愈-契约/协议适配] 目标返回 Schema/Content-Type/协议校验拒绝，已调度 payload_crafter。请检查响应错误字段要求，对齐 JSON/XML/gRPC/GraphQL 契约或切换 HTTP/1.1 与 HTTP/2 后继续推进。"
 			shouldReopen = true
 		case db.IntentBlockedBuildOrMobile:
-			steerMsg = "[闭环自愈-构建/移动端受阻] 编译或移动端 Hook 受阻。请读取具体报错行号修复构建依赖，或在移动端切换 spawn/attach、Frida Gadget 方案及静态 JNI 分析。"
+			pLow := strings.ToLower(string(n.Payload) + " " + n.BlockedReason)
+			if strings.Contains(pLow, "frida") || strings.Contains(pLow, "mobile") || strings.Contains(pLow, "android") ||
+				strings.Contains(pLow, "apk") || strings.Contains(pLow, "pinning") || strings.Contains(pLow, "adb") {
+				targetSpecialist = string(agent.RoleBypassSpecialist)
+			}
+			steerMsg = "[闭环自愈-构建/移动端受阻] 编译或移动端 Hook 受阻。请读取具体报错行号修复构建依赖，或在移动端切换 spawn/attach、Frida Gadget 重打包方案及静态 JNI 分析。"
 			shouldReopen = true
 		case db.IntentBlockedUnclassified:
 			if cnt >= 1 {
@@ -2412,6 +2437,9 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 		}
 		if !shouldReopen {
 			continue
+		}
+		if targetSpecialist != "" {
+			_ = t.Store.SetIntentSpecialist(n.ID, targetSpecialist)
 		}
 		ok, rErr := t.Store.ReopenBlockedIntentByID(n.ID)
 		if rErr != nil || !ok {

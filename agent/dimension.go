@@ -25,6 +25,9 @@ const (
 	dimParserDiff = "parser-diff"
 	dimXSS        = "xss"
 	dimChain      = "exploit-chain"
+	dimCloud      = "cloud"
+	dimMobile     = "mobile"
+	dimWAFBlocked = "waf-blocked"
 )
 
 var dimensionAliases = map[string]string{
@@ -45,6 +48,9 @@ var dimensionAliases = map[string]string{
 	"race": "race", "toctou": "race", "concurrency": "race", "竞态": "race",
 	"parser-diff": "parser-diff", "smuggling": "parser-diff", "desync": "parser-diff", "normalization": "parser-diff", "解析差异": "parser-diff",
 	"exploit-chain": "exploit-chain", "exploit_chain": "exploit-chain", "chain": "exploit-chain", "利用链": "exploit-chain",
+	"cloud": "cloud", "cloud_iam": "cloud", "aws": "cloud", "gcp": "cloud", "azure": "cloud", "k8s": "cloud", "kubernetes": "cloud", "cloud-k8s": "cloud", "云安全": "cloud",
+	"mobile": "mobile", "android": "mobile", "apk": "mobile", "frida": "mobile", "ipa": "mobile", "mobile-ipc": "mobile", "移动端": "mobile",
+	"waf-blocked": "waf-blocked", "waf_blocked": "waf-blocked", "waf-bypass": "waf-blocked", "csp-blocked": "waf-blocked", "pinning-blocked": "waf-blocked",
 }
 
 // dimensionInferRules 按优先级从高到低匹配 summary。
@@ -65,6 +71,9 @@ var dimensionInferRules = []struct {
 	{dimSSRF, []string{"ssrf", "元数据", "metadata", "内网探测", "回连"}},
 	{dimXSS, []string{"xss", "dom xss", "stored xss", "跨站脚本", "cswsh"}},
 	{dimInjection, []string{"注入", "sqli", "sql", "越权参数", "injection"}},
+	{dimWAFBlocked, []string{"waf block", "waf拦截", "waf 阻断", "zugriff verweigert", "gateway waf", "csp blocked"}},
+	{dimMobile, []string{"android apk", "frida", "contentprovider", "fileprovider", "deeplink", "apk逆向", "mobile_frida", "mobile_apk"}},
+	{dimCloud, []string{"cloud_audit", "k8s_surface", "kubelet", "clusterrolebinding", "iam assumerole", "imds", "kubernetes"}},
 	{dimDataExport, []string{"取数", "导出", "批量数据", "未授权读", "数据面", "export", "dump"}},
 	{dimAuthz, []string{"越权", "idor", "bola", "bfla", "跨账号", "权限绕过", "未授权访问", "authz"}},
 	{dimRecon, []string{"侦察", "枚举", "扫描", "指纹", "目录", "子域", "端口", "recon"}},
@@ -122,7 +131,7 @@ const dimOther = "other"
 var dimensionOrder = []string{
 	dimRecon, dimAuthz, dimInjection, dimXSS, dimUpload, dimSSRF, dimRCE,
 	dimCredReuse, dimDataExport, dimPayment, dimPrivesc, dimLateral,
-	dimMemory, dimInfoLeak, dimRace, dimParserDiff,
+	dimMemory, dimInfoLeak, dimRace, dimParserDiff, dimCloud, dimMobile, dimWAFBlocked,
 }
 
 var dimensionLabels = map[string]string{
@@ -142,6 +151,9 @@ var dimensionLabels = map[string]string{
 	dimInfoLeak:   "敏感泄露/契约",
 	dimRace:       "并发/业务逻辑",
 	dimParserDiff: "解析差异/走私绕过",
+	dimCloud:      "云/K8s控制面",
+	dimMobile:     "Android/移动端",
+	dimWAFBlocked: "WAF/CSP拦截突破",
 	dimOther:      "未归类",
 }
 
@@ -162,6 +174,9 @@ var dimensionTips = map[string]string{
 	dimInfoLeak:   "排查 sourcemap/OpenAPI/GraphQL/actuator/config 与越界读泄露出的密钥、内网路由与 ASLR 基址。",
 	dimRace:       "验证多步骤跳过、幂等失效与（在 AllowRace 允许下）单包微秒级并发竞态。",
 	dimParserDiff: "对网关/反代与后端组合测试路径规整化（..;/）、请求头覆盖与 JSON/XML 解析歧义绕过。",
+	dimCloud:      "探测云元数据（IMDSv1/v2）、IAM AssumeRole 信任图、存储 ACL 与 Kubernetes RBAC/Kubelet 控制面横向。",
+	dimMobile:     "逆向分析 Android APK/Native JNI、Frida 动态解固脱敏、导出组件/ContentProvider 注入与令牌提取复用。",
+	dimWAFBlocked: "针对受 WAF/CSP/TLS Pinning 拦截的已确认注入点，先调 bypass_probe_oracle 定位存活原语再由 payload_crafter 合成绕过 PoV。",
 	dimOther:      "无法归类的发现，人工复核。",
 }
 
@@ -193,7 +208,7 @@ func DimensionKnown(d string) bool {
 // 连续几十次请求、多步链（拿凭据→登录→提权→取数），租约墙钟要放宽。
 func IsExploitDimension(dim string) bool {
 	switch dim {
-	case dimInjection, dimXSS, dimUpload, dimSSRF, dimRCE, dimCredReuse, dimDataExport, dimPayment, dimPrivesc, dimLateral, dimMemory, dimRace, dimParserDiff:
+	case dimInjection, dimXSS, dimUpload, dimSSRF, dimRCE, dimCredReuse, dimDataExport, dimPayment, dimPrivesc, dimLateral, dimMemory, dimRace, dimParserDiff, dimCloud, dimMobile, dimWAFBlocked:
 		return true
 	}
 	return false

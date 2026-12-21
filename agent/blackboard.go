@@ -52,6 +52,54 @@ type BlackboardSnapshot struct {
 	AdaptationDirectives   []string                   `json:"adaptation_directives,omitempty"`
 	HostIntelligence       []HostIntelligenceEntry    `json:"host_intelligence,omitempty"`
 	WinningBypasses        []WinningBypass            `json:"winning_bypasses,omitempty"`
+	CrossDomainRecipes     []CrossDomainChainRecipe   `json:"cross_domain_recipes,omitempty"`
+}
+
+// CrossDomainChainRecipe captures a built-in multi-plane attack chain blueprint across Mobile/API/Cloud/K8s/Binary/PatchDiff.
+type CrossDomainChainRecipe struct {
+	ID          string   `json:"id"`
+	Title       string   `json:"title"`
+	TriggerCues []string `json:"trigger_cues"`
+	Stages      []string `json:"stages"`
+}
+
+// CrossDomainRecipeTemplates returns ARTEX's built-in cross-plane kill-chain blueprints.
+func CrossDomainRecipeTemplates() []CrossDomainChainRecipe {
+	return []CrossDomainChainRecipe{
+		{
+			ID:          "mobile_to_cloud_k8s",
+			Title:       "Android Secret/JWT -> API BOLA -> SSRF -> Cloud IAM -> K8s Escape",
+			TriggerCues: []string{"MOBILE_STORAGE", "MOBILE_IPC", "MOBILE_FRIDA", "TOKEN", "SECRET", "CLOUD_IAM", "K8S_CONTROL"},
+			Stages: []string{
+				"mobile_apk_audit / mobile_frida_hook -> harvest API host, hardcoded keys, JWT/session, exported ContentProvider/DeepLink",
+				"web_test_auth_matrix / fuzz_param -> verify BOLA/IDOR & privilege escalation against extracted API endpoints",
+				"web_pivot_cloud_ssrf / cloud_audit_surface -> pivot internal SSRF/IMDSv2 into IAM AssumeRole credentials",
+				"k8s_surface_audit / forge_verify_chain_pov -> validate cluster/control-plane takeover inside authorized scope",
+			},
+		},
+		{
+			ID:          "patch_diff_waf_bypass_escalation",
+			Title:       "PatchDiff Incomplete Fix -> WAF Bypass -> Context Polyglot -> Tenant/Account Escalation",
+			TriggerCues: []string{"INFO_LEAK", "HTTP_DESYNC", "CLIENT_EXECUTION", "WAF", "BYPASS", "CSP"},
+			Stages: []string{
+				"target_version_recon -> patch_resolve_upstream_diff -> patch_draft_exploits (Draft A/B)",
+				"bypass_probe_oracle / bypass_record_winning -> isolate blocked tokens, header overrides, CT parser mismatch & TLS pinning bypass",
+				"payload_craft_adaptive / payload_transform_pipeline / patch_execute_loop -> craft surviving polyglot & verify execution",
+				"auth_request / web_test_auth_matrix / forge_verify_chain_pov -> chain execution into cross-account/tenant privilege escalation",
+			},
+		},
+		{
+			ID:          "cpg_fuzz_debugger_pov",
+			Title:       "CPG Taint -> Grammar/Sanitizer Fuzz -> Headless GDB Triage -> Deterministic PoV",
+			TriggerCues: []string{"BASE_ADDRESS", "ARBITRARY_WRITE", "MEMORY_CORRUPTION", "MOBILE_JNI", "NATIVE_SO"},
+			Stages: []string{
+				"build_ingest_project -> cpg_find_interprocedural_taint / cpg_generate_vulnerability_hypotheses",
+				"fuzz_build_sanitizer_matrix -> fuzz_extract_dictionary / fuzz_generate_grammar_corpus -> fuzz_start_daemon",
+				"debugger_triage_binary / forge_dissect_binary_crash / forge_concolic_solve_path -> establish RIP/write controllability",
+				"forge_synthesize_pov -> sandbox_verify_deterministic_pov (10x) -> remediation_synthesize_patch",
+			},
+		},
+	}
 }
 
 // TaskBlackboard manages real-time blackboard state for an individual active task.
@@ -746,8 +794,28 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		}
 		for _, y := range p.Yields {
 			switch strings.ToUpper(y.Type) {
-			case "TOKEN", "SECRET", "AUTH_ACCESS", "INTERNAL_ACCESS", "CLIENT_EXECUTION", "HTTP_DESYNC", "CACHE_POISON", "SERVICE_ACCESS":
+			case "TOKEN", "SECRET", "AUTH_ACCESS", "INTERNAL_ACCESS", "CLIENT_EXECUTION",
+				"HTTP_DESYNC", "CACHE_POISON", "SERVICE_ACCESS",
+				"MOBILE_IPC", "MOBILE_STORAGE", "MOBILE_FRIDA", "MOBILE_JNI",
+				"CLOUD_IAM", "K8S_CONTROL", "HTTP_ENDPOINT":
 				return true
+			}
+		}
+		return false
+	}
+	hasCrossPlaneBridgeYield := func(p Primitive) bool {
+		for _, y := range p.Yields {
+			switch strings.ToUpper(strings.TrimSpace(y.Type)) {
+			case "MOBILE_IPC", "MOBILE_STORAGE", "MOBILE_FRIDA", "MOBILE_JNI",
+				"CLOUD_IAM", "K8S_CONTROL", "INTERNAL_ACCESS", "SERVICE_ACCESS":
+				return true
+			}
+		}
+		if p.Context != nil {
+			for _, k := range []string{"package", "cluster", "cloud_provider"} {
+				if v, ok := p.Context[k].(string); ok && strings.TrimSpace(v) != "" {
+					return true
+				}
 			}
 		}
 		return false
@@ -762,6 +830,9 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			return true
 		}
 		if from.Class == ClassSSRFPivot || from.Class == ClassCredentialReuse || from.Class == ClassLateralMovement || from.Class == ClassCodeExecution {
+			return true
+		}
+		if hasCrossPlaneBridgeYield(from) {
 			return true
 		}
 		if sameRootDomain(hf, ht) && hasTransferableYield(from) {
@@ -1154,6 +1225,29 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			Reason:       "Initial attack surface discovery and SPA endpoint mapping.",
 		})
 	}
+	for _, cp := range allPrimitives {
+		for _, y := range cp.Yields {
+			ut := strings.ToUpper(strings.TrimSpace(y.Type))
+			if strings.HasPrefix(ut, "MOBILE_") {
+				recs = append(recs, SpecialistRecommendation{
+					Role:         RoleBypassSpecialist,
+					Priority:     7,
+					TargetVector: "mobile_bridge_to_api",
+					Reason:       fmt.Sprintf("Mobile primitive '%s' (%s) available for Frida/APK secret extraction and API cross-plane chaining.", cp.Name, ut),
+				})
+				break
+			}
+			if strings.HasPrefix(ut, "CLOUD_") || strings.HasPrefix(ut, "K8S_") {
+				recs = append(recs, SpecialistRecommendation{
+					Role:         RoleExploitArchitect,
+					Priority:     8,
+					TargetVector: "cloud_k8s_lateral_chain",
+					Reason:       fmt.Sprintf("Cloud/K8s primitive '%s' (%s) available for cross-plane IAM/cluster lateral chaining.", cp.Name, ut),
+				})
+				break
+			}
+		}
+	}
 
 	var hostEntries []HostIntelligenceEntry
 	var winning []WinningBypass
@@ -1187,5 +1281,6 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		AdaptationDirectives:   append([]string(nil), tb.adaptationDirectives...),
 		HostIntelligence:       hostEntries,
 		WinningBypasses:        winning,
+		CrossDomainRecipes:     CrossDomainRecipeTemplates(),
 	}
 }

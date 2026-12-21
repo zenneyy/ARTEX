@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"strings"
 	"time"
@@ -520,15 +522,19 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							_ = triggerEgressRotate(t.taskID, probeHost, string(fc.Class))
 							_ = opsec.RotateTargetProfile(t.taskID, probeHost)
 						}
-						for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
-							VulnClass: d.VulnClass,
-							WAFVendor: spec.WAFVendor,
-							Nonce:     validators.NewToken(),
-							BaseValue: "1",
-						}) {
-							spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+						if oracleNote, adapted := adaptSpecWithDifferentialOracle(ctx, client, probeURL, d.Param, d.VulnClass, spec.WAFVendor, mode, &spec, tb); adapted {
+							adaptedStages = append(adaptedStages, "diff_oracle_"+oracleNote)
+						} else {
+							for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+								VulnClass: d.VulnClass,
+								WAFVendor: spec.WAFVendor,
+								Nonce:     validators.NewToken(),
+								BaseValue: "1",
+							}) {
+								spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+							}
+							adaptedStages = append(adaptedStages, "egress_opsec_waf_mutation")
 						}
-						adaptedStages = append(adaptedStages, "egress_opsec_waf_mutation")
 					default:
 						// No specific Stage 4 failure signal left to adapt on -> exit loop early cleanly.
 						wave = maxOuterWaves
@@ -624,46 +630,11 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 				}
 				standaloneOut := ""
 				standaloneStatus := ""
+				var standaloneAdaptations []string
 				if strings.TrimSpace(d.StandaloneCmd) != "" {
-					if t.dryRun || mode == db.ExploitationModeDryRun || t.ResolvePostExPosture() == PostExBlockedDryRun {
-						standaloneStatus = "skipped_dry_run"
-					} else {
-						var partsOut []string
-						for _, seg := range strings.Split(d.StandaloneCmd, "&&") {
-							fields := splitQuotedArgs(seg)
-							if len(fields) == 0 {
-								continue
-							}
-							bin := strings.ToLower(fields[0])
-							if bin != "adb" && bin != "kubectl" && bin != "aws" {
-								continue
-							}
-							if mode == db.ExploitationModeNonDestructive && !isSafeStandaloneInspectCmd(fields) {
-								partsOut = append(partsOut, fmt.Sprintf("[skipped_non_destructive] mutating standalone command %q requires maximum_destructive mode", strings.TrimSpace(seg)))
-								standaloneStatus = "partially_skipped_non_destructive"
-								continue
-							}
-							if binPath, lerr := exec.LookPath(fields[0]); lerr == nil && binPath != "" {
-								var extraEnv []string
-								if bin == "adb" {
-									extraEnv = AndroidLabExecEnv(CurrentAndroidLabConfig())
-								}
-								if sRes, sErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-									Program:    binPath,
-									Args:       fields[1:],
-									WorkingDir: t.runDir,
-									Env:        extraEnv,
-									Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
-								}); sRes != nil && (sErr == nil || sRes.Output != "") {
-									partsOut = append(partsOut, sRes.Output)
-								}
-							}
-						}
-						standaloneOut = strings.Join(partsOut, "\n---\n")
-						if standaloneStatus == "" && standaloneOut != "" {
-							standaloneStatus = "executed"
-						}
-					}
+					standaloneOut, standaloneStatus, standaloneAdaptations = executeStandaloneCmdClosedLoop(
+						ctx, t, mode, probeHost, d.StandaloneCmd, tb,
+					)
 				}
 				execItem := map[string]any{
 					"draft_id":          d.DraftID,
@@ -675,6 +646,9 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					"exploitation_mode": mode,
 					"adapted_stages":    adaptedStages,
 					"standalone_output": standaloneOut,
+				}
+				if len(standaloneAdaptations) > 0 {
+					execItem["standalone_adaptations"] = standaloneAdaptations
 				}
 				if standaloneStatus != "" {
 					execItem["standalone_status"] = standaloneStatus
@@ -717,4 +691,231 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 			return jsonResult(resPayload)
 		},
 	)
+}
+
+// adaptSpecWithDifferentialOracle runs a compact differential token/transport probe grid against
+// a WAF-blocked URL and feeds surviving encodings, headers, and alternate transports into TargetSpec.
+func adaptSpecWithDifferentialOracle(ctx context.Context, client *http.Client, probeURL, param, vulnClass, wafVendor, mode string, spec *validators.TargetSpec, tb *TaskBlackboard) (string, bool) {
+	if client == nil || spec == nil || strings.TrimSpace(probeURL) == "" {
+		return "", false
+	}
+	if param == "" {
+		param = "q"
+	}
+	nonce := validators.NewToken()
+	if len(nonce) > 6 {
+		nonce = nonce[:6]
+	}
+	probes := payload.BuildDifferentialProbeSet("web", vulnClass, "1", nonce)
+	if len(probes) > 6 {
+		probes = probes[:6]
+	}
+	var results []payload.ProbeResult
+	for _, dp := range probes {
+		if ctx.Err() != nil {
+			break
+		}
+		m := strings.ToUpper(strings.TrimSpace(dp.Method))
+		if m == "" {
+			m = http.MethodGet
+		}
+		if mode == db.ExploitationModeDryRun && m != http.MethodGet && m != http.MethodHead && m != http.MethodOptions {
+			continue
+		}
+		reqURL := probeURL
+		var reqBody io.Reader
+		if dp.ParamIn == "form" {
+			vals := url.Values{}
+			vals.Set(param, dp.Payload)
+			reqBody = strings.NewReader(vals.Encode())
+		} else if dp.ParamIn == "json" {
+			jb, _ := json.Marshal(map[string]any{param: dp.Payload})
+			reqBody = strings.NewReader(string(jb))
+		} else if u, perr := url.Parse(probeURL); perr == nil && u != nil {
+			q := u.Query()
+			q.Set(param, dp.Payload)
+			u.RawQuery = q.Encode()
+			reqURL = u.String()
+		}
+		req, rErr := http.NewRequestWithContext(ctx, m, reqURL, reqBody)
+		if rErr != nil {
+			continue
+		}
+		for hk, hv := range spec.Headers {
+			if hk != "" {
+				req.Header.Set(hk, hv)
+			}
+		}
+		for hk, hv := range dp.Headers {
+			req.Header.Set(hk, hv)
+		}
+		if dp.ContentType != "" {
+			req.Header.Set("Content-Type", dp.ContentType)
+		}
+		resp, doErr := client.Do(req)
+		if doErr != nil || resp == nil {
+			continue
+		}
+		rawB, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
+		_ = resp.Body.Close()
+		bodyS := string(rawB)
+		clsRes := ClassifyFailure(resp.StatusCode, nil, bodyS)
+		results = append(results, payload.ProbeResult{
+			Probe:         dp,
+			StatusCode:    resp.StatusCode,
+			BodyLen:       len(bodyS),
+			ReflectedRaw:  strings.Contains(bodyS, nonce),
+			BlockedByWAF:  clsRes.Class == FailWAFBlock || clsRes.Class == FailFingerprintBlock || payload.IsLikelyWAFBlock(resp.StatusCode, bodyS),
+			WAFVendor:     clsRes.WAFVendor,
+			BodySnippet:   bodyS,
+		})
+	}
+	if len(results) == 0 {
+		return "", false
+	}
+	var baseline payload.ProbeResult
+	for _, r := range results {
+		if r.Probe.Layer == "baseline" || r.Probe.ID == "base" {
+			baseline = r
+			break
+		}
+	}
+	rep := payload.AnalyzeBypassResponses("web", vulnClass, baseline, results, spec.ObservedCSP)
+	if rep.WinningContentType != "" {
+		spec.PreferredContentType = rep.WinningContentType
+	}
+	if strings.Contains(rep.WinningHeaderTrick, "X-HTTP-Method-Override:") {
+		_, ov, _ := strings.Cut(rep.WinningHeaderTrick, ":")
+		spec.PreferredMethodOverride = strings.TrimSpace(ov)
+	}
+	for _, rc := range rep.RecommendedPayloads {
+		if rc.Payload != "" {
+			spec.WarmPayloads = append(spec.WarmPayloads, rc.Payload)
+		}
+	}
+	if tb != nil && rep.BypassDiscovered {
+		tb.RecordBreakthrough(extractHostFromRawURL(probeURL), wafVendor, probeURL, "patch_execute_loop", rep.WinningTechnique, rep.WinningEncoding, rep.WinningContentType, rep.WinningHeaderTrick, "", "")
+	}
+	if len(rep.RecommendedPayloads) == 0 && !rep.BypassDiscovered {
+		return "", false
+	}
+	note := rep.WinningTechnique
+	if note == "" {
+		note = "surviving_tokens"
+	}
+	return note, true
+}
+
+// executeStandaloneCmdClosedLoop executes allowed aws/kubectl/adb verification commands with
+// Attempt -> Observe Error -> Adapt -> Re-Execute bounded recovery across Cloud/K8s/Android.
+func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probeHost, cmdLine string, tb *TaskBlackboard) (string, string, []string) {
+	if t.dryRun || mode == db.ExploitationModeDryRun || t.ResolvePostExPosture() == PostExBlockedDryRun {
+		return "", "skipped_dry_run", nil
+	}
+	var partsOut []string
+	var adaptations []string
+	status := ""
+	for _, seg := range strings.Split(cmdLine, "&&") {
+		fields := splitQuotedArgs(seg)
+		if len(fields) == 0 {
+			continue
+		}
+		bin := strings.ToLower(fields[0])
+		if bin != "adb" && bin != "kubectl" && bin != "aws" {
+			continue
+		}
+		if mode == db.ExploitationModeNonDestructive && !isSafeStandaloneInspectCmd(fields) {
+			partsOut = append(partsOut, fmt.Sprintf("[skipped_non_destructive] mutating standalone command %q requires maximum_destructive mode", strings.TrimSpace(seg)))
+			status = "partially_skipped_non_destructive"
+			continue
+		}
+		binPath, lerr := exec.LookPath(fields[0])
+		if lerr != nil || binPath == "" {
+			continue
+		}
+		var extraEnv []string
+		if bin == "adb" {
+			extraEnv = AndroidLabExecEnv(CurrentAndroidLabConfig())
+		}
+		sRes, sErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+			Program:    binPath,
+			Args:       fields[1:],
+			WorkingDir: t.runDir,
+			Env:        extraEnv,
+			Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
+		})
+		outText := ""
+		if sRes != nil {
+			outText = sRes.Output
+		}
+		failed := sErr != nil || (sRes != nil && sRes.ExitCode != 0)
+		if failed {
+			low := strings.ToLower(outText)
+			var adaptedArgs []string
+			adaptNote := ""
+			switch bin {
+			case "aws":
+				if strings.Contains(low, "expiredtoken") || strings.Contains(low, "accessdenied") || strings.Contains(low, "could not connect") {
+					adaptedArgs = []string{"sts", "get-caller-identity", "--output", "json"}
+					adaptNote = "aws_sts_identity_fallback"
+				}
+			case "kubectl":
+				if strings.Contains(low, "forbidden") || strings.Contains(low, "unauthorized") || strings.Contains(low, "x509") {
+					adaptedArgs = []string{"auth", "can-i", "--list"}
+					adaptNote = "kubectl_can_i_fallback"
+				}
+			case "adb":
+				if (strings.Contains(low, "securityexception") || strings.Contains(low, "permission denial")) && len(fields) >= 3 {
+					pkg := ""
+					for _, f := range fields {
+						if strings.Contains(f, ".") && !strings.Contains(f, "/") && !strings.HasPrefix(f, "content://") {
+							pkg = f
+							break
+						}
+					}
+					if pkg != "" {
+						adaptedArgs = []string{"shell", "dumpsys", "package", pkg}
+						adaptNote = "adb_dumpsys_surface_fallback"
+					}
+				}
+			}
+			if len(adaptedArgs) > 0 {
+				adaptations = append(adaptations, adaptNote)
+				if tb != nil {
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:      probeHost,
+						ToolName:  "patch_execute_loop_" + bin,
+						Class:     ClassifyFailureCatchAll(0, nil, outText, true).Class,
+						Success:   false,
+						Technique: strings.Join(fields, " "),
+					})
+				}
+				if sRes2, sErr2 := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+					Program:    binPath,
+					Args:       adaptedArgs,
+					WorkingDir: t.runDir,
+					Env:        extraEnv,
+					Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
+				}); sRes2 != nil && (sErr2 == nil || sRes2.Output != "") {
+					outText += "\n[adapted:" + adaptNote + "]\n" + sRes2.Output
+					if sErr2 == nil && sRes2.ExitCode == 0 && tb != nil {
+						tb.RecordAttemptOutcome(AttemptOutcome{
+							Host:      probeHost,
+							ToolName:  "patch_execute_loop_" + bin,
+							Success:   true,
+							Technique: adaptNote,
+						})
+					}
+				}
+			}
+		}
+		if outText != "" {
+			partsOut = append(partsOut, outText)
+		}
+	}
+	joined := strings.Join(partsOut, "\n---\n")
+	if status == "" && joined != "" {
+		status = "executed"
+	}
+	return joined, status, adaptations
 }

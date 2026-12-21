@@ -44,6 +44,12 @@ def test_synthesize_component_audit_plan_modes_and_validation():
     max_dest = mod.synthesize_component_audit_plan("com.demo.app", comps, dls, mode="maximum_destructive")
     kinds_max = [x["kind"] for x in max_dest]
     assert "service" in kinds_max
+    assert "provider_sqli" in kinds_max
+    assert "provider_traversal" in kinds_max
+    assert any("--projection" in " ".join(x["adb_args"]) for x in max_dest if x["kind"] == "provider_sqli")
+    assert any("..%2f" in " ".join(x["adb_args"]).lower() for x in max_dest if x["kind"] == "provider_traversal")
+    assert len(mod.synthesize_component_audit_plan("com.demo.app", [{"kind": "activity", "name": f".Act{i}"} for i in range(40)], [], mode="non_destructive")) >= 25
+    assert len(mod.synthesize_component_audit_plan("com.demo.app", [{"kind": "activity", "name": f".Act{i}"} for i in range(50)], [], mode="maximum_destructive")) >= 45
 
 
 def test_parse_logcat_diagnostics_masks_secrets_and_detects_native_crash():

@@ -17,6 +17,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // chainNext 返回某维度对应的下一跳维度与目标描述（空=不续跳）。
@@ -48,6 +50,12 @@ func chainNext(dim string) (string, string) {
 		return dimAuthz, "利用已验证的 XSS/DOM 执行能力向纵深升级（P3→P2→P1）：验证会话/Token 窃取、同源高权接口越权操作或管理员会话接管证明"
 	case dimLateral:
 		return dimDataExport, "基于横向移动获得的边界系统/内网服务访问权限，只读取证核心敏感数据或控制面影响范围"
+	case dimMobile:
+		return dimCredReuse, "提取 Android APK/沙箱动态分析暴露的硬编码凭据、Token、导出组件/ContentProvider 与 DeepLink，复用到后端 API 并验证跨账号/私有接口越权"
+	case dimCloud:
+		return dimLateral, "将已确认的云配置/IAM/K8s 控制面弱点向高权限角色、密文凭据与跨命名空间/跨账户横向推进（严守授权边界，禁越界探测）"
+	case dimWAFBlocked:
+		return dimInjection, "针对已确认存在注入/属性逃逸/解析差异但被 WAF/CSP/Pinning 拦截的候选点，先调 bypass_probe_oracle 与 payload_craft_adaptive 完成差分绕过，记录 WinningBypass 后用精准多态载荷打出实证执行影响"
 	default:
 		return "", ""
 	}
@@ -57,7 +65,9 @@ func chainSpecialistForDim(dim string) string {
 	switch dim {
 	case dimRecon:
 		return string(RoleRecon)
-	case dimMemory, dimCredReuse, dimPrivesc, dimRCE, dimPayment, dimUpload, dimParserDiff, dimRace:
+	case dimWAFBlocked:
+		return string(RoleBypassSpecialist)
+	case dimMemory, dimCredReuse, dimPrivesc, dimRCE, dimPayment, dimUpload, dimParserDiff, dimRace, dimCloud, dimMobile:
 		return string(RoleExploitArchitect)
 	case dimAuthz, dimDataExport, dimInjection, dimXSS, dimSSRF:
 		return string(RoleExploitArchitect)
@@ -89,7 +99,8 @@ func inferFindingDimension(vulnclass, name, summary string) string {
 func isChainEnablerDim(dim string) bool {
 	return dim == dimInfoLeak || dim == dimSSRF || dim == dimCredReuse || dim == dimAuthz ||
 		dim == dimParserDiff || dim == dimRace || dim == dimMemory || dim == dimLateral ||
-		dim == dimInjection || dim == dimXSS
+		dim == dimInjection || dim == dimXSS || dim == dimMobile || dim == dimCloud ||
+		dim == dimWAFBlocked
 }
 
 // dispatchChainIntent 生成继任意图。返回 (intentID, note)。intentID<=0 时 note 说明原因。
@@ -128,6 +139,23 @@ func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string,
 		goal = "补齐该漏洞的完整危害证据：" + strings.Join(missing, "、") +
 			"；要求原始请求/响应、真实数据条数与敏感字段、权限矩阵或自建测试对象的写测试回读，不脱敏；补不齐就明确记录阻塞原因。"
 	}
+	specialist := chainSpecialistForDim(nextDim)
+	if dim == dimWAFBlocked {
+		specialist = string(RoleBypassSpecialist)
+	}
+	// If missing proof points to a WAF/CSP/pinning block, route the chain step directly through bypass_specialist
+	// so Attempt -> Observe Exact Block -> Adapt -> Re-Execute closes automatically instead of dropping P4 blockers.
+	missLow := strings.ToLower(strings.Join(missing, " ") + " " + summary)
+	if strings.Contains(missLow, "waf") || strings.Contains(missLow, "403") || strings.Contains(missLow, "csp") ||
+		strings.Contains(missLow, "pinning") || strings.Contains(missLow, "阻断") || strings.Contains(missLow, "拦截") {
+		if specialist != string(RoleBypassSpecialist) {
+			specialist = string(RoleBypassSpecialist)
+			goal += " [优先调 bypass_probe_oracle 与 payload_craft_adaptive 完成拦截差分绕过，再调 bypass_record_winning 固化策略并回传 exploit_architect/payload_crafter]"
+		}
+	}
+	if t.EffectiveExploitationMode() == db.ExploitationModeMaximumDestructive {
+		goal += " [mode=maximum_destructive: 在授权边界与自建测试对象前提下，允许执行状态改写回读、并发竞态与深度 PoV 验证]"
+	}
 	// 摘要必须具体：带上漏洞名与维度，避免和别的意图撞车被 dedupe 掉。
 	// name 可能为空（模型只给了 summary），回落到 summary 前 40 字。
 	label := strings.TrimSpace(name)
@@ -135,7 +163,7 @@ func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string,
 		label = trimForSummary(strings.TrimSpace(summary), 40)
 	}
 	sum := fmt.Sprintf("利用「%s」继续打穿：%s", trimForSummary(label, 40), goal)
-	it := intentItem{Summary: sum, Dimension: nextDim, Specialist: chainSpecialistForDim(nextDim), Priority: 8}
+	it := intentItem{Summary: sum, Dimension: nextDim, Specialist: specialist, Priority: 8}
 	for _, id := range assetIDs {
 		if raw, err := json.Marshal(id); err == nil {
 			it.AssetIDs = append(it.AssetIDs, raw)

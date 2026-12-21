@@ -130,12 +130,14 @@ func ExtractPatchRefCandidates(refs []string) []string {
 
 func isAllowedPatchDiffFile(relPath string) bool {
 	low := strings.ToLower(filepath.ToSlash(relPath))
-	if strings.Contains(low, "/node_modules/") || strings.Contains(low, "/vendor/") ||
-		strings.Contains(low, "/.git/") || strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css") {
+	if strings.HasPrefix(low, "node_modules/") || strings.Contains(low, "/node_modules/") ||
+		strings.HasPrefix(low, "vendor/") || strings.Contains(low, "/vendor/") ||
+		strings.HasPrefix(low, ".git/") || strings.Contains(low, "/.git/") ||
+		strings.HasSuffix(low, ".min.js") || strings.HasSuffix(low, ".min.css") {
 		return false
 	}
 	switch strings.ToLower(filepath.Ext(low)) {
-	case ".php", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".java", ".kt", ".rb", ".yaml", ".yml", ".json", ".xml", ".sql":
+	case ".php", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".py", ".go", ".java", ".kt", ".rb", ".rs", ".c", ".cpp", ".h", ".tf", ".hcl", ".smali", ".yaml", ".yml", ".json", ".xml", ".sql":
 		return true
 	default:
 		return false
@@ -577,9 +579,166 @@ func resolveTier2RegistryArchives(ctx context.Context, cli *http.Client, ecosyst
 			return nil, nil, newTgz, oldVer, newVer, nerr
 		}
 		return ob, nb, oldTgz, oldVer, newVer, nil
+
+	case "composer", "packagist":
+		if !strings.Contains(pkg, "/") {
+			return nil, nil, false, oldVer, newVer, fmt.Errorf("composer package must be vendor/name, got %q", pkg)
+		}
+		metaURL := "https://repo.packagist.org/p2/" + strings.ToLower(pkg) + ".json"
+		metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 4<<20, "repo.packagist.org")
+		if merr != nil {
+			return nil, nil, false, "", "", merr
+		}
+		var doc map[string]any
+		if jerr := json.Unmarshal(metaRaw, &doc); jerr != nil {
+			return nil, nil, false, "", "", jerr
+		}
+		pkgsMap, _ := doc["packages"].(map[string]any)
+		entries, _ := pkgsMap[strings.ToLower(pkg)].([]any)
+		findComposerDist := func(wantVer string) (string, string) {
+			for _, item := range entries {
+				m, _ := item.(map[string]any)
+				v, _ := m["version"].(string)
+				vn := strings.TrimPrefix(strings.TrimSpace(v), "v")
+				if wantVer == "" || strings.EqualFold(vn, wantVer) || strings.EqualFold(v, wantVer) {
+					dist, _ := m["dist"].(map[string]any)
+					dl, _ := dist["url"].(string)
+					if dl != "" && !strings.Contains(strings.ToLower(v), "dev") {
+						return vn, dl
+					}
+				}
+			}
+			return "", ""
+		}
+		var newURL string
+		if newVer == "" {
+			newVer, newURL = findComposerDist("")
+		} else {
+			_, newURL = findComposerDist(newVer)
+		}
+		_, oldURL := findComposerDist(oldVer)
+		if oldVer == "" || newVer == "" || strings.EqualFold(oldVer, newVer) || oldURL == "" || newURL == "" {
+			return nil, nil, false, oldVer, newVer, fmt.Errorf("matching composer dist archives unavailable for %s %s vs %s", pkg, oldVer, newVer)
+		}
+		ob, oerr := fetchAllowlistedBytes(ctx, cli, oldURL, maxUpstreamArchiveBytes, "api.github.com", "codeload.github.com", "github.com", "gitlab.com")
+		if oerr != nil {
+			return nil, nil, false, oldVer, newVer, oerr
+		}
+		nb, nerr := fetchAllowlistedBytes(ctx, cli, newURL, maxUpstreamArchiveBytes, "api.github.com", "codeload.github.com", "github.com", "gitlab.com")
+		if nerr != nil {
+			return nil, nil, false, oldVer, newVer, nerr
+		}
+		return ob, nb, false, oldVer, newVer, nil
+
+	case "maven":
+		grp, art, hasColon := strings.Cut(pkg, ":")
+		if !hasColon || grp == "" || art == "" {
+			return nil, nil, false, oldVer, newVer, fmt.Errorf("maven coordinate must be groupId:artifactId, got %q", pkg)
+		}
+		basePath := strings.ReplaceAll(grp, ".", "/") + "/" + art
+		if newVer == "" {
+			metaURL := fmt.Sprintf("https://repo1.maven.org/maven2/%s/maven-metadata.xml", basePath)
+			if metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 1<<20, "repo1.maven.org"); merr == nil {
+				if lm := regexp.MustCompile(`<release>([^<]+)</release>`).FindSubmatch(metaRaw); len(lm) == 2 {
+					newVer = strings.TrimSpace(string(lm[1]))
+				} else if lm := regexp.MustCompile(`<latest>([^<]+)</latest>`).FindSubmatch(metaRaw); len(lm) == 2 {
+					newVer = strings.TrimSpace(string(lm[1]))
+				}
+			}
+		}
+		if oldVer == "" || newVer == "" || strings.EqualFold(oldVer, newVer) {
+			return nil, nil, false, oldVer, newVer, fmt.Errorf("need distinct old/new maven versions (old=%q new=%q)", oldVer, newVer)
+		}
+		oldURL := fmt.Sprintf("https://repo1.maven.org/maven2/%s/%s/%s-%s-sources.jar", basePath, url.PathEscape(oldVer), url.PathEscape(art), url.PathEscape(oldVer))
+		newURL := fmt.Sprintf("https://repo1.maven.org/maven2/%s/%s/%s-%s-sources.jar", basePath, url.PathEscape(newVer), url.PathEscape(art), url.PathEscape(newVer))
+		ob, oerr := fetchAllowlistedBytes(ctx, cli, oldURL, maxUpstreamArchiveBytes, "repo1.maven.org")
+		if oerr != nil {
+			return nil, nil, false, oldVer, newVer, oerr
+		}
+		nb, nerr := fetchAllowlistedBytes(ctx, cli, newURL, maxUpstreamArchiveBytes, "repo1.maven.org")
+		if nerr != nil {
+			return nil, nil, false, oldVer, newVer, nerr
+		}
+		return ob, nb, false, oldVer, newVer, nil
+
+	case "gomod":
+		escapedMod := escapeGoModPath(pkg)
+		if newVer == "" {
+			if latestRaw, lerr := fetchAllowlistedBytes(ctx, cli, fmt.Sprintf("https://proxy.golang.org/%s/@latest", escapedMod), 512<<10, "proxy.golang.org"); lerr == nil {
+				var info struct {
+					Version string `json:"Version"`
+				}
+				if json.Unmarshal(latestRaw, &info) == nil && info.Version != "" {
+					newVer = strings.TrimPrefix(strings.TrimSpace(info.Version), "v")
+				}
+			}
+		}
+		if oldVer == "" || newVer == "" || strings.EqualFold(oldVer, newVer) {
+			return nil, nil, false, oldVer, newVer, fmt.Errorf("need distinct old/new gomod versions (old=%q new=%q)", oldVer, newVer)
+		}
+		oldTag, newTag := "v"+oldVer, "v"+newVer
+		oldURL := fmt.Sprintf("https://proxy.golang.org/%s/@v/%s.zip", escapedMod, url.PathEscape(oldTag))
+		newURL := fmt.Sprintf("https://proxy.golang.org/%s/@v/%s.zip", escapedMod, url.PathEscape(newTag))
+		ob, oerr := fetchAllowlistedBytes(ctx, cli, oldURL, maxUpstreamArchiveBytes, "proxy.golang.org")
+		if oerr != nil {
+			return nil, nil, false, oldTag, newTag, oerr
+		}
+		nb, nerr := fetchAllowlistedBytes(ctx, cli, newURL, maxUpstreamArchiveBytes, "proxy.golang.org")
+		if nerr != nil {
+			return nil, nil, false, oldTag, newTag, nerr
+		}
+		return ob, nb, false, oldTag, newTag, nil
+
+	case "cargo", "crates":
+		metaURL := fmt.Sprintf("https://crates.io/api/v1/crates/%s", url.PathEscape(pkg))
+		if newVer == "" {
+			if metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 2<<20, "crates.io"); merr == nil {
+				var doc struct {
+					Crate struct {
+						MaxStable string `json:"max_stable_version"`
+						Newest    string `json:"newest_version"`
+					} `json:"crate"`
+				}
+				if json.Unmarshal(metaRaw, &doc) == nil {
+					newVer = doc.Crate.MaxStable
+					if newVer == "" {
+						newVer = doc.Crate.Newest
+					}
+				}
+			}
+		}
+		if oldVer == "" || newVer == "" || strings.EqualFold(oldVer, newVer) {
+			return nil, nil, true, oldVer, newVer, fmt.Errorf("need distinct old/new crate versions (old=%q new=%q)", oldVer, newVer)
+		}
+		oldURL := fmt.Sprintf("https://static.crates.io/crates/%s/%s-%s.crate", url.PathEscape(pkg), url.PathEscape(pkg), url.PathEscape(oldVer))
+		newURL := fmt.Sprintf("https://static.crates.io/crates/%s/%s-%s.crate", url.PathEscape(pkg), url.PathEscape(pkg), url.PathEscape(newVer))
+		ob, oerr := fetchAllowlistedBytes(ctx, cli, oldURL, maxUpstreamArchiveBytes, "static.crates.io")
+		if oerr != nil {
+			return nil, nil, true, oldVer, newVer, oerr
+		}
+		nb, nerr := fetchAllowlistedBytes(ctx, cli, newURL, maxUpstreamArchiveBytes, "static.crates.io")
+		if nerr != nil {
+			return nil, nil, true, oldVer, newVer, nerr
+		}
+		return ob, nb, true, oldVer, newVer, nil
+
 	default:
 		return nil, nil, false, oldVer, newVer, fmt.Errorf("unsupported Tier 2 registry ecosystem: %s", ecosystem)
 	}
+}
+
+func escapeGoModPath(mod string) string {
+	var b strings.Builder
+	for i := 0; i < len(mod); i++ {
+		c := mod[i]
+		if c >= 'A' && c <= 'Z' {
+			b.WriteByte('!')
+			b.WriteByte(c + ('a' - 'A'))
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bool, err error) {
@@ -789,6 +948,20 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 						patchSources = append(patchSources, pURL)
 					}
 				}
+				// GitHub owner/repo compare fallback when version pair is provided without commit URLs
+				if combinedPatch.Len() == 0 && strings.Count(strings.TrimSpace(in.Product), "/") == 1 &&
+					rePackageSlugSafe.MatchString(in.Product) && strings.TrimSpace(in.ObservedVersion) != "" &&
+					strings.TrimSpace(in.FixedVersion) != "" && !strings.EqualFold(in.ObservedVersion, in.FixedVersion) {
+					compURL := fmt.Sprintf("https://github.com/%s/compare/%s...%s.diff",
+						strings.TrimSpace(in.Product), url.PathEscape(strings.TrimSpace(in.ObservedVersion)), url.PathEscape(strings.TrimSpace(in.FixedVersion)))
+					if normComp, _, okComp := normalizeUpstreamPatchURL(compURL); okComp {
+						if b, ferr := fetchAllowlistedBytes(ctx, cli, normComp, maxUpstreamPatchBytes, "github.com"); ferr == nil && len(bytes.TrimSpace(b)) > 0 {
+							combinedPatch.Write(b)
+							combinedPatch.WriteByte('\n')
+							patchSources = append(patchSources, normComp)
+						}
+					}
+				}
 				if combinedPatch.Len() > 0 {
 					diffText = combinedPatch.String()
 					tierUsed = "tier1_vulnintel_patch"
@@ -798,40 +971,43 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 			// Tier 2: Bounded registry archive diff fallback (only when Tier 1 found nothing)
 			tier2Note := ""
 			resolvedOld, resolvedNew := in.ObservedVersion, in.FixedVersion
-			if tierUsed == "" && strings.TrimSpace(in.Product) != "" && (eco == "wp_plugin" || eco == "wordpress" || eco == "npm" || eco == "pypi") {
-				ob, nb, isTgz, rOld, rNew, rerr := resolveTier2RegistryArchives(ctx, cli, eco, in.Product, in.ObservedVersion, in.FixedVersion)
-				resolvedOld, resolvedNew = rOld, rNew
-				if rerr == nil {
-					tmpBase := t.runDir
-					if strings.TrimSpace(tmpBase) == "" {
-						tmpBase = os.TempDir()
-					}
-					tmpRoot, terr := os.MkdirTemp(tmpBase, ".tier2diff_")
-					if terr != nil {
-						tmpRoot = os.TempDir()
+			if tierUsed == "" && strings.TrimSpace(in.Product) != "" {
+				switch eco {
+				case "wp_plugin", "wordpress", "npm", "pypi", "composer", "packagist", "maven", "gomod", "cargo", "crates":
+					ob, nb, isTgz, rOld, rNew, rerr := resolveTier2RegistryArchives(ctx, cli, eco, in.Product, in.ObservedVersion, in.FixedVersion)
+					resolvedOld, resolvedNew = rOld, rNew
+					if rerr == nil {
+						tmpBase := t.runDir
+						if strings.TrimSpace(tmpBase) == "" {
+							tmpBase = os.TempDir()
+						}
+						tmpRoot, terr := os.MkdirTemp(tmpBase, ".tier2diff_")
+						if terr != nil {
+							tmpRoot = os.TempDir()
+						} else {
+							defer os.RemoveAll(tmpRoot)
+						}
+						oldDir := filepath.Join(tmpRoot, "old")
+						newDir := filepath.Join(tmpRoot, "new")
+						_ = os.MkdirAll(oldDir, 0o750)
+						_ = os.MkdirAll(newDir, 0o750)
+						if isTgz {
+							_, _ = safeExtractTarGzBytes(ob, oldDir)
+							_, _ = safeExtractTarGzBytes(nb, newDir)
+						} else {
+							_, _ = safeExtractZipBytes(ob, oldDir)
+							_, _ = safeExtractZipBytes(nb, newDir)
+						}
+						diffText = diffSourceTrees(oldDir, newDir, maxUpstreamPatchBytes)
+						if strings.TrimSpace(diffText) != "" {
+							tierUsed = "tier2_registry_diff"
+							patchSources = append(patchSources, fmt.Sprintf("%s:%s@%s->%s", eco, in.Product, rOld, rNew))
+						} else {
+							tier2Note = "archives downloaded cleanly but produced zero source file changes"
+						}
 					} else {
-						defer os.RemoveAll(tmpRoot)
+						tier2Note = rerr.Error()
 					}
-					oldDir := filepath.Join(tmpRoot, "old")
-					newDir := filepath.Join(tmpRoot, "new")
-					_ = os.MkdirAll(oldDir, 0o750)
-					_ = os.MkdirAll(newDir, 0o750)
-					if isTgz {
-						_, _ = safeExtractTarGzBytes(ob, oldDir)
-						_, _ = safeExtractTarGzBytes(nb, newDir)
-					} else {
-						_, _ = safeExtractZipBytes(ob, oldDir)
-						_, _ = safeExtractZipBytes(nb, newDir)
-					}
-					diffText = diffSourceTrees(oldDir, newDir, maxUpstreamPatchBytes)
-					if strings.TrimSpace(diffText) != "" {
-						tierUsed = "tier2_registry_diff"
-						patchSources = append(patchSources, fmt.Sprintf("%s:%s@%s->%s", eco, in.Product, rOld, rNew))
-					} else {
-						tier2Note = "archives downloaded cleanly but produced zero source file changes"
-					}
-				} else {
-					tier2Note = rerr.Error()
 				}
 			}
 

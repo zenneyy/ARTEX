@@ -647,7 +647,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v15_bypass_crafter"
+	const flag = "tool_schema_refresh_v16_closed_loop_depth"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -660,7 +660,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	}
 	refreshBuiltin := map[string]bool{
 		"goal_met": true, "insert_assets": true, "list_facts": true,
-		"validate_finding": true, "record_primitive": true,
+		"http_request": true, "validate_finding": true, "record_primitive": true,
 		"resolve_exploit_chains": true, "forge_synthesize_pov": true,
 		"forge_verify_chain_pov": true, "fuzz_param": true,
 		"patch_diff": true, "cpg_generate_vulnerability_hypotheses": true,

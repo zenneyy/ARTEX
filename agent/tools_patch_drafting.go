@@ -325,14 +325,32 @@ func (t *ToolSet) patchDraftExploits() actool.CoreTool {
 				_ = store.SaveDiffAnalysis(ctx, in.DiffEventID, "drafted", "", map[string]any{"draft_count": len(drafts)}, findings)
 			}
 			forwarded := forwardStaticSinksToFuzzers(t, "patch_draft_exploits", seedPatterns, seedSinks, seedRoutes)
+			forwardedCloud := 0
+			forwardedMobile := 0
+			if rt := t.CRSRuntime(); rt != nil {
+				for _, d := range drafts {
+					switch d.Domain {
+					case "cloud_iac", "k8s":
+						if rt.QueueCloudSurface(CRSCloudSurface{Kind: d.Domain, Target: d.TargetRoute, Detail: d.Hypothesis, Source: "patch_draft_exploits"}) {
+							forwardedCloud++
+						}
+					case "android_apk":
+						if rt.QueueMobileTarget(CRSMobileTarget{URL: d.TargetRoute, Package: d.SymbolName, Source: "patch_draft_exploits"}) {
+							forwardedMobile++
+						}
+					}
+				}
+			}
 
 			return jsonResult(map[string]any{
-				"status":               "drafted",
-				"diff_event_id":        in.DiffEventID,
-				"exploitation_mode":    t.EffectiveExploitationMode(),
-				"draft_count":          len(drafts),
-				"drafts":               drafts,
-				"forwarded_to_fuzzers": forwarded,
+				"status":                    "drafted",
+				"diff_event_id":             in.DiffEventID,
+				"exploitation_mode":         t.EffectiveExploitationMode(),
+				"draft_count":               len(drafts),
+				"drafts":                    drafts,
+				"forwarded_to_fuzzers":      forwarded,
+				"forwarded_cloud_surfaces":  forwardedCloud,
+				"forwarded_mobile_targets":  forwardedMobile,
 			})
 		},
 	)

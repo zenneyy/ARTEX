@@ -39,6 +39,9 @@ type TargetSpec struct {
 	DetectedContext  string // Observed reflection/injection context (e.g. html_attr_dq, js_string) propagated across retry waves
 	ObservedCSP      string // Observed Content-Security-Policy header propagated across retry waves
 	SurvivingChars   string // Observed unescaped characters from Stage-1 canary probe
+	PreferredMethodOverride string // Optional X-HTTP-Method-Override trick for gateway bypass
+	PreferredContentType    string // Optional alternate Content-Type for parser differential bypass
+	HTTP11Fallback          bool   // Force HTTP/1.1 transport fallback when H2 parser/WAF differs
 	AdaptiveWAFWaves int    // Max adaptive WAF evasion waves (resolved from CapabilityProfile 1..20)
 	AdaptiveCSPWaves int    // Max adaptive CSP bypass waves
 	DOMCandidates    int    // Max distinct reflected candidates verified in headless DOM browser
@@ -76,9 +79,11 @@ type Result struct {
 	Probes       []ProbeResult `json:"probes"`
 	Marker       string        `json:"marker,omitempty"`
 	Note         string        `json:"note,omitempty"`
-	WAFBlocked   bool          `json:"waf_blocked,omitempty"`
-	RateLimited  bool          `json:"rate_limited,omitempty"`
-	RetryAfterMs int64         `json:"retry_after_ms,omitempty"`
+	WAFBlocked      bool          `json:"waf_blocked,omitempty"`
+	RateLimited     bool          `json:"rate_limited,omitempty"`
+	RetryAfterMs    int64         `json:"retry_after_ms,omitempty"`
+	BlockingLayer   string        `json:"blocking_layer,omitempty"`   // Structured failure layer: waf_block | strict_csp | escaped | browser_no_exec
+	SurvivingTokens []string      `json:"surviving_tokens,omitempty"` // Observed unescaped tokens/chars from canary probes
 	// Credentials 是云元数据深取提取到的凭据（目标侧泄露物，明文保真）。
 	Credentials []CloudCredentials `json:"credentials,omitempty"`
 }
@@ -246,6 +251,11 @@ func buildSpecRequest(ctx context.Context, targetURL, param, probeValue string, 
 	}
 	if contentType != "" && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", contentType)
+	} else if spec.PreferredContentType != "" && req.Header.Get("Content-Type") == "" && method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("Content-Type", spec.PreferredContentType)
+	}
+	if spec.PreferredMethodOverride != "" && req.Header.Get("X-HTTP-Method-Override") == "" {
+		req.Header.Set("X-HTTP-Method-Override", spec.PreferredMethodOverride)
 	}
 	if paramIn == "header" && param != "" {
 		req.Header.Set(param, probeValue)

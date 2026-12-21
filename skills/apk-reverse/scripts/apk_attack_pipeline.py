@@ -715,6 +715,7 @@ def run_adaptive_frida(
     use_usb: bool = True,
     work_dir: str = "",
     profiles: list[str] | None = None,
+    auto_repack_apk: str = "",
 ) -> dict:
     """Attempt -> Observe Pinning/Anti-Frida error -> Rotate strategy (spawn/attach, USB/remote, Frida-Gadget fallback)."""
     work = work_dir or tempfile.mkdtemp(prefix="artex_frida_")
@@ -801,8 +802,36 @@ def run_adaptive_frida(
             except Exception as e:
                 attempts.append({"strategy": s_name, "error": str(e)})
 
-    # Frida Gadget / Objection fallback recipe when root/frida-server is blocked or unavailable
-    return {
+    # Frida Gadget / Objection fallback (auto-repack & deploy onto authorized Lab AVD when opt-in APK + tooling exist)
+    objection_bin = shutil.which("objection")
+    adb_bin = shutil.which("adb")
+    gadget_deploy = {}
+    if auto_repack_apk and os.path.isfile(auto_repack_apk) and objection_bin:
+        try:
+            op = subprocess.run([objection_bin, "patchapk", "--source", auto_repack_apk, "--architecture", "arm64-v8a"], capture_output=True, text=True, timeout=60, cwd=work)
+            gadget_deploy["objection_returncode"] = op.returncode
+            patched_apk = os.path.splitext(auto_repack_apk)[0] + ".objection.apk"
+            if op.returncode == 0 and os.path.isfile(patched_apk) and adb_bin and frida_bin:
+                ip = subprocess.run([adb_bin, "install", "-r", patched_apk], capture_output=True, text=True, timeout=30)
+                gadget_deploy["adb_install_rc"] = ip.returncode
+                if ip.returncode == 0:
+                    subprocess.run([adb_bin, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True, text=True, timeout=8)
+                    gp = subprocess.run([frida_bin, "-U", "-n", "Gadget", "-l", hook_path, "-q"], input="setTimeout(() => {}, 8000);\n", capture_output=True, text=True, timeout=10)
+                    out_all = (gp.stdout or "") + "\n" + (gp.stderr or "")
+                    if gp.returncode == 0 or "pin_bypass" in out_all:
+                        return {
+                            "status": "hooked",
+                            "strategy_succeeded": "frida_gadget_auto_repack",
+                            "hook_script": hook_path,
+                            "patched_apk": patched_apk,
+                            "captured_urls": captured_urls,
+                            "captured_headers": captured_headers,
+                            "attempts": attempts + [{"strategy": "frida_gadget_auto_repack", "returncode": gp.returncode, "output": out_all[:600]}],
+                        }
+        except Exception as e:
+            gadget_deploy["error"] = str(e)[:200]
+
+    out_fail = {
         "status": "gadget_fallback_recommended",
         "package": package,
         "hook_script": hook_path,
@@ -818,6 +847,9 @@ def run_adaptive_frida(
             ],
         },
     }
+    if gadget_deploy:
+        out_fail["gadget_deploy_attempt"] = gadget_deploy
+    return out_fail
 
 
 def run_adb_component_checks(package_name: str, exported_components: list) -> list:
@@ -867,6 +899,7 @@ def main():
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--remote", default="", help="Optional remote frida-server host:port (disables -U USB preference)")
     ap.add_argument("--profiles", default="", help="Comma-separated Frida diagnostic profiles (crypto,webview,jni)")
+    ap.add_argument("--auto-repack-apk", default="", help="Optional authorized lab APK path for automatic Frida-Gadget objection repack when ptrace is blocked")
     ap.add_argument("--run-adb", action="store_true", help="Opt-in: test exported components against connected authorized ADB device")
     args = ap.parse_args()
     if args.mode == "apk":
@@ -877,7 +910,7 @@ def main():
     else:
         remote_addr = args.remote.strip()
         profs = [p.strip() for p in args.profiles.split(",") if p.strip()]
-        print(json.dumps(run_adaptive_frida(args.package, remote_addr or "127.0.0.1:27042", use_usb=not bool(remote_addr), work_dir=args.out_dir, profiles=profs), indent=2, ensure_ascii=False))
+        print(json.dumps(run_adaptive_frida(args.package, remote_addr or "127.0.0.1:27042", use_usb=not bool(remote_addr), work_dir=args.out_dir, profiles=profs, auto_repack_apk=args.auto_repack_apk.strip()), indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

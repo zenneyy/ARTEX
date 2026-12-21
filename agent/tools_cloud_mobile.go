@@ -22,6 +22,7 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 		obj(map[string]any{
 			"iam_bundle":   map[string]any{"type": "object", "description": "可选：IAM 策略/角色 JSON 文档（含 roles/policies）"},
 			"storage_urls": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "待核查的对象存储 URL 列表（须在任务授权范围内）"},
+			"imds_urls":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：显式作用域内的实例元数据基址列表（先试 IMDSv1，被 401/403 拦截时自动切换 IMDSv2 Token 试探）"},
 			"assume_roles": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：待验证 sts:AssumeRole 的目标角色 ARN"},
 			"aws_env":      map[string]any{"type": "object", "description": "可选：AWS 凭据字典（AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN / AWS_DEFAULT_REGION）"},
 			"gcp_token":    str("可选：GCP OAuth Bearer Token"),
@@ -33,6 +34,7 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 			var in struct {
 				IAMBundle   map[string]any    `json:"iam_bundle"`
 				StorageURLs []string          `json:"storage_urls"`
+				IMDSURLs    []string          `json:"imds_urls"`
 				AssumeRoles []string          `json:"assume_roles"`
 				AWSEnv      map[string]string `json:"aws_env"`
 				GCPToken    string            `json:"gcp_token"`
@@ -43,8 +45,11 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			if len(in.StorageURLs) > 0 {
-				if ok, reason := t.authorizeWebTargets(ctx, in.StorageURLs); !ok {
+			var scopeURLs []string
+			scopeURLs = append(scopeURLs, in.StorageURLs...)
+			scopeURLs = append(scopeURLs, in.IMDSURLs...)
+			if len(scopeURLs) > 0 {
+				if ok, reason := t.authorizeWebTargets(ctx, scopeURLs); !ok {
 					return toolError("【范围安全拦截】" + reason), nil
 				}
 			}
@@ -52,6 +57,7 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 			payloadMap := map[string]any{
 				"iam_bundle":        in.IAMBundle,
 				"storage_urls":      in.StorageURLs,
+				"imds_urls":         in.IMDSURLs,
 				"assume_roles":      in.AssumeRoles,
 				"run_aws_cli":       in.RunAWSCLI,
 				"exploitation_mode": mode,
@@ -231,6 +237,31 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 				}
 			}
 			res["exploitation_mode"] = mode
+			if t.taskID > 0 {
+				if outcomes, ok := res["attempt_outcomes"].([]any); ok {
+					tb := GetTaskBlackboard(t.taskID)
+					for _, ro := range outcomes {
+						om, _ := ro.(map[string]any)
+						if om == nil {
+							continue
+						}
+						succ, _ := om["success"].(bool)
+						strat, _ := om["strategy"].(string)
+						tgt, _ := om["target"].(string)
+						cls := FailNone
+						if !succ {
+							cls = FailAuthStale
+						}
+						tb.RecordAttemptOutcome(AttemptOutcome{
+							Host:      tgt,
+							ToolName:  "cloud_audit_surface",
+							Class:     cls,
+							Success:   succ,
+							Technique: strat,
+						})
+					}
+				}
+			}
 			if rt := t.CRSRuntime(); rt != nil {
 				cloudTargets := make([]string, 0, len(in.StorageURLs)+len(in.AssumeRoles))
 				cloudTargets = append(cloudTargets, in.StorageURLs...)
@@ -409,6 +440,30 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				}
 			}
 			res["exploitation_mode"] = mode
+			if t.taskID > 0 {
+				if outcomes, ok := res["attempt_outcomes"].([]any); ok {
+					tb := GetTaskBlackboard(t.taskID)
+					for _, ro := range outcomes {
+						om, _ := ro.(map[string]any)
+						if om == nil {
+							continue
+						}
+						succ, _ := om["success"].(bool)
+						strat, _ := om["strategy"].(string)
+						cls := FailNone
+						if !succ {
+							cls = FailAuthStale
+						}
+						tb.RecordAttemptOutcome(AttemptOutcome{
+							Host:      strings.TrimSpace(in.Host),
+							ToolName:  "k8s_surface_audit",
+							Class:     cls,
+							Success:   succ,
+							Technique: strat,
+						})
+					}
+				}
+			}
 			if rt := t.CRSRuntime(); rt != nil {
 				k8sTargets := []string{}
 				if strings.TrimSpace(in.Host) != "" {
@@ -834,6 +889,7 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 		"【自适应 Frida Pinning 绕过与运行时抓包】生成并按策略轮换执行覆盖 OkHttp3/Conscrypt/X509TrustManager/BoringSSL/Cronet 的通用 Hook（自动切换 USB/remote、spawn/attach，并在被反调试拦截时返回 Frida-Gadget 重打包方案），将捕获到的在作用域内 API 自动喂入 CRSRuntime。",
 		obj(map[string]any{
 			"package":  str("Android 应用包名（如 com.example.app）"),
+			"apk_path": str("可选：授权 Lab APK 路径（当开启 AllowDeviceInstall 且处于 maximum_destructive 且常规 spawn/attach 被反调试拦截时，自动重打包 Frida-Gadget 并安装触发）"),
 			"remote":   str("可选：frida-server 地址（默认使用 Android Lab 配置或 127.0.0.1:27042）"),
 			"profiles": str("可选：逗号分隔的 Frida 诊断探针（crypto,webview,jni）"),
 			"out_dir":  str("可选：Hook 脚本生成目录"),
@@ -841,6 +897,7 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
 				Package  string `json:"package"`
+				APKPath  string `json:"apk_path"`
 				Remote   string `json:"remote"`
 				Profiles string `json:"profiles"`
 				OutDir   string `json:"out_dir"`
@@ -897,6 +954,16 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 			if outDir != "" {
 				args = append(args, "--out-dir", outDir)
 			}
+			autoRepackPath := strings.TrimSpace(in.APKPath)
+			if autoRepackPath != "" && !filepath.IsAbs(autoRepackPath) && t.runDir != "" {
+				cand := filepath.Join(t.runDir, autoRepackPath)
+				if _, err := os.Stat(cand); err == nil {
+					autoRepackPath = cand
+				}
+			}
+			if autoRepackPath != "" && labCfg.AllowDeviceInstall && mode == db.ExploitationModeMaximumDestructive {
+				args = append(args, "--auto-repack-apk", autoRepackPath)
+			}
 			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("mobile_frida_hook failed: %v", err), "output": string(out)})
@@ -910,6 +977,14 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 					Class:     FailMobileHookBlocked,
 					Pivots:    []string{"frida_gadget_repack", "rotate_spawn_attach"},
 					Directive: "Frida attach/spawn blocked or unavailable; use generated gadget_repack_recipe.",
+				})
+			} else if st == "hooked" && t.taskID > 0 {
+				stratSucc, _ := res["strategy_succeeded"].(string)
+				GetTaskBlackboard(t.taskID).RecordAttemptOutcome(AttemptOutcome{
+					Host:      in.Package,
+					ToolName:  "mobile_frida_hook",
+					Success:   true,
+					Technique: stratSucc,
 				})
 			}
 			if urls, ok := res["captured_urls"].([]any); ok {
