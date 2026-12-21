@@ -1095,6 +1095,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 			}
 			rt.SetEventNotifier(t.NotifyCRSEvent)
 		}
+		_ = BootstrapTaskCrossDomainSurfaces(ctx, t, e.m.dir, e.m.PG(), e.m.PrimitiveStore())
 	}
 	// 自主推进看门狗：每个 Engine 实例仅启动一个后台循环，跟随引擎 ctx 退出。
 	e.autopilotOnce.Do(func() {

@@ -24,6 +24,17 @@ var payloadLab PayloadLabStore
 
 func SetPayloadLabStore(s PayloadLabStore) { payloadLab = s }
 
+func payloadModeGuidance(mode string) string {
+	switch mode {
+	case db.ExploitationModeDryRun:
+		return "dry_run mode active: local payload artifact generation only; network delivery and remote execution remain blocked."
+	case db.ExploitationModeMaximumDestructive:
+		return "maximum_destructive mode active: full authorized PoV delivery permitted within task_scope/RoE."
+	default:
+		return "non_destructive mode active: use payloads strictly for reversible, read-only impact verification."
+	}
+}
+
 func (t *ToolSet) payloadList() actool.CoreTool {
 	return readTool("payload_list",
 		"列出 Payload Lab 的可用模板与最近构建历史（模板 id/语言/参数；历史含 sha256/路径/自检摘要）。",
@@ -47,7 +58,13 @@ func (t *ToolSet) payloadList() actool.CoreTool {
 			if len(rows) > limit {
 				rows = rows[:limit]
 			}
-			return jsonResult(map[string]any{"templates": payload.Templates(), "builds": rows})
+			mode := t.EffectiveExploitationMode()
+			return jsonResult(map[string]any{
+				"templates":         payload.Templates(),
+				"builds":            rows,
+				"exploitation_mode": mode,
+				"mode_guidance":     payloadModeGuidance(mode),
+			})
 		})
 }
 
@@ -81,6 +98,9 @@ func (t *ToolSet) payloadGenerate() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			mode := t.EffectiveExploitationMode()
+			out["exploitation_mode"] = mode
+			out["mode_guidance"] = payloadModeGuidance(mode)
 			return jsonResult(out)
 		})
 }

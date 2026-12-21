@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 )
 
@@ -116,7 +117,62 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	ooda := agent.NewOODALoopEngine().Evaluate(snap, openIntents, runningCount)
+
+	pendingPatchDiffs := 0
+	unpatchedSBOM := 0
+	patchWatchSummary := map[string]any{
+		"sources_total":        0,
+		"sources_enabled":      0,
+		"sbom_total":           0,
+		"unpatched_sbom_count": 0,
+		"pending_patch_diffs":  0,
+	}
+	if pw := s.patchWatchStore(); pw != nil {
+		pwCtx, pwCancel := context.WithTimeout(r.Context(), 2*time.Second)
+		srcs, _ := pw.ListWatchSources(pwCtx, taskID, false)
+		evs, _ := pw.ListDiffEvents(pwCtx, taskID, 0, 15)
+		sbom, _ := pw.ListTechSBOM(pwCtx, taskID)
+		pwCancel()
+		enabledCnt := 0
+		for _, src := range srcs {
+			if src.Enabled {
+				enabledCnt++
+			}
+		}
+		for _, item := range sbom {
+			if item.PatchStatus == "unpatched" {
+				unpatchedSBOM++
+			} else if item.PatchStatus == "unknown" && item.Evidence != nil {
+				if cves, ok := item.Evidence["matched_cves"].([]any); ok && len(cves) > 0 {
+					unpatchedSBOM++
+				} else if cvesStr, ok := item.Evidence["matched_cves"].([]string); ok && len(cvesStr) > 0 {
+					unpatchedSBOM++
+				}
+			}
+		}
+		for _, ev := range evs {
+			if (ev.Status == "pending" || ev.Status == "analyzed" || ev.Status == "drafted") &&
+				ev.ExecutionState != "completed_confirmed" && ev.ExecutionState != "completed_unconfirmed" {
+				pendingPatchDiffs++
+			}
+		}
+		patchWatchSummary = map[string]any{
+			"sources_total":        len(srcs),
+			"sources_enabled":      enabledCnt,
+			"sbom_total":           len(sbom),
+			"unpatched_sbom_count": unpatchedSBOM,
+			"pending_patch_diffs":  pendingPatchDiffs,
+		}
+	}
+
+	ooda := agent.NewOODALoopEngine().EvaluateForTaskWithPatchState(taskID, snap, openIntents, runningCount, pendingPatchDiffs, unpatchedSBOM)
+
+	exploitationMode := db.ExploitationModeNonDestructive
+	if s.m != nil && s.m.pg != nil {
+		if prof, found, err := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(taskID, 10)); err == nil && found && prof != nil {
+			exploitationMode = prof.EffectiveExploitationMode()
+		}
+	}
 
 	var fuzzSessions []agent.FuzzTelemetry
 	if rt.FuzzMgr != nil {
@@ -147,6 +203,9 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 		"primitives":         primitives,
 		"blackboard":         snap,
 		"ooda":               ooda,
+		"exploitation_mode":  exploitationMode,
+		"recon_queues":       rt.ReconQueuesSummary(),
+		"patch_watch":        patchWatchSummary,
 		"fuzz_sessions":      fuzzSessions,
 		"api_fuzz_sessions":  apiFuzzSessions,
 		"active_sandboxes":   activeSandboxes,

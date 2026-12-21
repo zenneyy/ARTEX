@@ -806,6 +806,8 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 			}
 			proxyURL := resolveSessionProxyURL(a.RouteThroughBurp)
 			authFn := t.buildAPIFuzzAuthFunc()
+			mode := t.EffectiveExploitationMode()
+			dryRunMode := t.dryRun || mode == db.ExploitationModeDryRun
 
 			var triaged []map[string]any
 			for _, anom := range anoms {
@@ -813,13 +815,17 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 					continue
 				}
 				confirmed := false
+				skippedReason := ""
 				replayStatuses := make([]int, 0, 2)
 				switch anom.OracleType {
 				case "oast_ssrf", "xxe_oob":
 					// OAST callbacks already proved out-of-band execution once; mark verified.
 					confirmed = true
 				default:
-					passCount := 0
+					if dryRunMode && !isSafeHTTPMethod(anom.Method) {
+						skippedReason = "skipped_dry_run_unsafe_method"
+					} else {
+						passCount := 0
 					for r := 0; r < 2; r++ {
 						if (anom.OracleType == "websocket_cswsh" || anom.OracleType == "ws_cswsh_handshake") &&
 							(strings.HasPrefix(strings.ToLower(anom.URL), "ws://") || strings.HasPrefix(strings.ToLower(anom.URL), "wss://")) {
@@ -1005,9 +1011,11 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 						}
 					}
 					confirmed = passCount == 2
+					}
 				}
 
 				var validationMarker string
+				var primActions []map[string]any
 				if confirmed {
 					validationMarker = MintValidationMarker(t.taskID, "apifuzz")
 					updated, ok := t.APIFuzzMgr().MarkAnomalyVerified(a.SessionID, anom.ID, true, fmt.Sprintf("replays=%v | %s", replayStatuses, validationMarker))
@@ -1015,10 +1023,18 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 						anom = updated
 					}
 					pClass := mapOracleToPrimitiveClass(anom.OracleType)
-					t.persistPrimitive(0, Primitive{
+					var assetID int64
+					if t.as != nil && t.taskID > 0 && anom.URL != "" {
+						dom := extractHostFromRawURL(anom.URL)
+						if ids, aerr := t.as.ResolveHostAssets(t.taskID, []string{dom}, []string{anom.URL}, 1); aerr == nil && len(ids) > 0 {
+							assetID = ids[0]
+						}
+					}
+					t.persistPrimitive(assetID, Primitive{
 						Class:      pClass,
 						Name:       fmt.Sprintf("API %s on %s %s", anom.OracleType, anom.Method, anom.Path),
 						Confidence: "verified",
+						AssetID:    assetID,
 						Yields: []Capability{
 							{Type: "API_CAPABILITY", Key: anom.OracleType, Value: anom.EndpointID},
 						},
@@ -1031,14 +1047,31 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 							"path":              anom.Path,
 						},
 					}, true)
+					switch pClass {
+					case ClassSSRFPivot:
+						primActions = append(primActions, map[string]any{"tool": "web_pivot_cloud_ssrf", "url": anom.URL, "reason": "Pivot verified SSRF anomaly to cloud metadata/K8s tokens."})
+					case ClassAuthBypass:
+						primActions = append(primActions, map[string]any{"tool": "web_test_auth_matrix", "url": anom.URL, "reason": "Confirm multi-principal escalation across roles."})
+					}
+					primActions = append(primActions,
+						map[string]any{"tool": "forge_verify_chain_pov", "reason": "Chain verified API primitive into multi-step impact proof."},
+						map[string]any{"tool": "post_exploit_handoff", "domain": "api", "target_url": anom.URL, "verified_marker": validationMarker, "reason": "Verify downstream scoped post-exploitation impact."},
+					)
 				}
 				entry := map[string]any{
-					"anomaly_id":      anom.ID,
-					"oracle_type":     anom.OracleType,
-					"verified":        confirmed,
-					"replay_statuses": replayStatuses,
-					"url":             anom.URL,
-					"evidence":        anom.Evidence,
+					"anomaly_id":        anom.ID,
+					"oracle_type":       anom.OracleType,
+					"verified":          confirmed,
+					"replay_statuses":   replayStatuses,
+					"url":               anom.URL,
+					"evidence":          anom.Evidence,
+					"exploitation_mode": mode,
+				}
+				if skippedReason != "" {
+					entry["skipped_reason"] = skippedReason
+				}
+				if len(primActions) > 0 {
+					entry["next_actions"] = primActions
 				}
 				if validationMarker != "" {
 					entry["validation_marker"] = validationMarker
@@ -1046,7 +1079,7 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 				}
 				triaged = append(triaged, entry)
 			}
-			return jsonResult(map[string]any{"session_id": a.SessionID, "triaged": triaged, "count": len(triaged)})
+			return jsonResult(map[string]any{"session_id": a.SessionID, "exploitation_mode": mode, "triaged": triaged, "count": len(triaged)})
 		},
 	)
 }

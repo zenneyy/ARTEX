@@ -65,6 +65,24 @@ type CRSTechFingerprint struct {
 	Proto   string `json:"proto,omitempty"`
 }
 
+// CRSMobileTarget tracks discovered/uploaded Android APK/AAB targets pending mobile analysis.
+type CRSMobileTarget struct {
+	Path    string `json:"path,omitempty"`
+	URL     string `json:"url,omitempty"`
+	Package string `json:"package,omitempty"`
+	Version string `json:"version,omitempty"`
+	Source  string `json:"source,omitempty"`
+}
+
+// CRSCloudSurface tracks discovered/uploaded Cloud/Kubernetes/IaC targets pending security auditing.
+type CRSCloudSurface struct {
+	Kind     string `json:"kind"` // cloud_iac | k8s | storage | iam
+	Target   string `json:"target"`
+	Provider string `json:"provider,omitempty"` // aws | gcp | azure | k8s
+	Detail   string `json:"detail,omitempty"`
+	Source   string `json:"source,omitempty"`
+}
+
 type harvestFileMeta struct {
 	ModTime int64
 	Size    int64
@@ -107,6 +125,10 @@ type CRSRuntime struct {
 	pendingAuthArtifacts []CRSAuthArtifact
 	techSeen             map[string]bool
 	discoveredTechs      []CRSTechFingerprint
+	mobileTargetSeen     map[string]bool
+	pendingMobileTargets []CRSMobileTarget
+	cloudSurfaceSeen     map[string]bool
+	pendingCloudSurfaces []CRSCloudSurface
 	harvestCache         map[string]harvestFileMeta
 	workRoot             string
 	fuzzCheckpoints      map[string]FuzzCheckpointSpec
@@ -158,9 +180,11 @@ func NewCRSRuntime(taskID int64, ps *db.PrimitiveStore) *CRSRuntime {
 		endpointSeen: make(map[string]bool),
 		binarySeedSeen: make(map[string]bool),
 		httpSeedSeen: make(map[string]bool),
-		authSeen:     make(map[string]bool),
-		techSeen:     make(map[string]bool),
-		harvestCache: make(map[string]harvestFileMeta),
+		authSeen:         make(map[string]bool),
+		techSeen:         make(map[string]bool),
+		mobileTargetSeen: make(map[string]bool),
+		cloudSurfaceSeen: make(map[string]bool),
+		harvestCache:     make(map[string]harvestFileMeta),
 	}
 	rt.FuzzMgr.SetTaskID(taskID)
 	rt.FuzzMgr.SetEventCallback(rt.handleFuzzManagerEvent)
@@ -486,6 +510,208 @@ func (r *CRSRuntime) PeekTechFingerprints() []CRSTechFingerprint {
 	return append([]CRSTechFingerprint(nil), r.discoveredTechs...)
 }
 
+// QueueMobileTarget records an uploaded or discovered Android APK/AAB target for mobile_apk_audit/Frida testing.
+func (r *CRSRuntime) QueueMobileTarget(m CRSMobileTarget) bool {
+	if r == nil {
+		return false
+	}
+	m.Path = strings.TrimSpace(m.Path)
+	m.URL = strings.TrimSpace(m.URL)
+	m.Package = strings.TrimSpace(m.Package)
+	if m.Path == "" && m.URL == "" && m.Package == "" {
+		return false
+	}
+	key := strings.ToLower(m.Path + "|" + m.URL + "|" + m.Package)
+	r.reconMu.Lock()
+	if r.mobileTargetSeen == nil {
+		r.mobileTargetSeen = make(map[string]bool)
+	}
+	if r.mobileTargetSeen[key] {
+		r.reconMu.Unlock()
+		return false
+	}
+	r.mobileTargetSeen[key] = true
+	r.pendingMobileTargets = append(r.pendingMobileTargets, m)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+	return true
+}
+
+// DrainMobileTargets dequeues up to limit queued mobile targets.
+func (r *CRSRuntime) DrainMobileTargets(limit int) []CRSMobileTarget {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	if len(r.pendingMobileTargets) == 0 {
+		return nil
+	}
+	n := len(r.pendingMobileTargets)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := append([]CRSMobileTarget(nil), r.pendingMobileTargets[:n]...)
+	r.pendingMobileTargets = r.pendingMobileTargets[n:]
+	return out
+}
+
+// PeekMobileTargets returns a non-destructive copy of pending mobile targets.
+func (r *CRSRuntime) PeekMobileTargets() []CRSMobileTarget {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return append([]CRSMobileTarget(nil), r.pendingMobileTargets...)
+}
+
+// ConsumeMobileTarget marks matching queued mobile targets as audited so OODA
+// discovery queues clear when mobile_apk_audit processes an APK/package.
+func (r *CRSRuntime) ConsumeMobileTarget(apkPath, pkgName string) int {
+	if r == nil {
+		return 0
+	}
+	pathLow := strings.ToLower(strings.TrimSpace(apkPath))
+	baseLow := strings.ToLower(filepath.Base(strings.TrimSpace(apkPath)))
+	if baseLow == "." || baseLow == string(filepath.Separator) {
+		baseLow = ""
+	}
+	pkgLow := strings.ToLower(strings.TrimSpace(pkgName))
+
+	r.reconMu.Lock()
+	if len(r.pendingMobileTargets) == 0 {
+		r.reconMu.Unlock()
+		return 0
+	}
+	kept := r.pendingMobileTargets[:0]
+	removed := 0
+	for _, m := range r.pendingMobileTargets {
+		uLow := strings.ToLower(strings.TrimSpace(m.URL))
+		mPkgLow := strings.ToLower(strings.TrimSpace(m.Package))
+		matched := false
+		if pathLow != "" && (uLow == pathLow || (baseLow != "" && strings.HasSuffix(uLow, "/"+baseLow))) {
+			matched = true
+		}
+		if !matched && pkgLow != "" && mPkgLow != "" && mPkgLow == pkgLow {
+			matched = true
+		}
+		if !matched && mPkgLow != "" && pathLow != "" && strings.Contains(pathLow, mPkgLow) {
+			matched = true
+		}
+		if matched {
+			removed++
+			continue
+		}
+		kept = append(kept, m)
+	}
+	r.pendingMobileTargets = kept
+	r.reconMu.Unlock()
+	if removed > 0 {
+		_ = r.writeCheckpointLockedSafe()
+	}
+	return removed
+}
+
+// QueueCloudSurface records a cloud IAM/storage/K8s/IaC target for cloud_audit_surface or k8s_surface_audit.
+func (r *CRSRuntime) QueueCloudSurface(cs CRSCloudSurface) bool {
+	if r == nil {
+		return false
+	}
+	cs.Target = strings.TrimSpace(cs.Target)
+	if cs.Target == "" {
+		return false
+	}
+	cs.Kind = strings.ToLower(strings.TrimSpace(cs.Kind))
+	cs.Provider = strings.ToLower(strings.TrimSpace(cs.Provider))
+	key := cs.Kind + "|" + cs.Provider + "|" + strings.ToLower(cs.Target)
+	r.reconMu.Lock()
+	if r.cloudSurfaceSeen == nil {
+		r.cloudSurfaceSeen = make(map[string]bool)
+	}
+	if r.cloudSurfaceSeen[key] {
+		r.reconMu.Unlock()
+		return false
+	}
+	r.cloudSurfaceSeen[key] = true
+	r.pendingCloudSurfaces = append(r.pendingCloudSurfaces, cs)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+	return true
+}
+
+// DrainCloudSurfaces dequeues up to limit queued cloud/K8s targets.
+func (r *CRSRuntime) DrainCloudSurfaces(limit int) []CRSCloudSurface {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	if len(r.pendingCloudSurfaces) == 0 {
+		return nil
+	}
+	n := len(r.pendingCloudSurfaces)
+	if limit > 0 && limit < n {
+		n = limit
+	}
+	out := append([]CRSCloudSurface(nil), r.pendingCloudSurfaces[:n]...)
+	r.pendingCloudSurfaces = r.pendingCloudSurfaces[n:]
+	return out
+}
+
+// PeekCloudSurfaces returns a non-destructive copy of queued cloud/K8s targets.
+func (r *CRSRuntime) PeekCloudSurfaces() []CRSCloudSurface {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return append([]CRSCloudSurface(nil), r.pendingCloudSurfaces...)
+}
+
+// ConsumeCloudSurface removes matching queued cloud/K8s surfaces after audit completion.
+func (r *CRSRuntime) ConsumeCloudSurface(targets ...string) int {
+	if r == nil || len(targets) == 0 {
+		return 0
+	}
+	want := make(map[string]bool, len(targets)*2)
+	for _, t := range targets {
+		norm := strings.ToLower(strings.TrimRight(strings.TrimSpace(t), "/"))
+		if norm == "" {
+			continue
+		}
+		want[norm] = true
+		if h := strings.ToLower(extractHostFromRawURL(norm)); h != "" {
+			want[h] = true
+		}
+	}
+	if len(want) == 0 {
+		return 0
+	}
+	r.reconMu.Lock()
+	if len(r.pendingCloudSurfaces) == 0 {
+		r.reconMu.Unlock()
+		return 0
+	}
+	kept := r.pendingCloudSurfaces[:0]
+	removed := 0
+	for _, cs := range r.pendingCloudSurfaces {
+		tNorm := strings.ToLower(strings.TrimRight(strings.TrimSpace(cs.Target), "/"))
+		tHost := strings.ToLower(extractHostFromRawURL(tNorm))
+		if want[tNorm] || (tHost != "" && want[tHost]) {
+			removed++
+			continue
+		}
+		kept = append(kept, cs)
+	}
+	r.pendingCloudSurfaces = kept
+	r.reconMu.Unlock()
+	if removed > 0 {
+		_ = r.writeCheckpointLockedSafe()
+	}
+	return removed
+}
+
 // ReconQueuesSummary returns lightweight counters for graph_overview and lifecycle guards.
 func (r *CRSRuntime) ReconQueuesSummary() map[string]int {
 	if r == nil {
@@ -498,6 +724,8 @@ func (r *CRSRuntime) ReconQueuesSummary() map[string]int {
 		"pending_binary_seeds":   len(r.pendingBinarySeeds),
 		"pending_binary_targets": len(r.pendingBinaryTargets),
 		"pending_http_seeds":     len(r.pendingHTTPSeeds),
+		"pending_mobile_targets": len(r.pendingMobileTargets),
+		"pending_cloud_surfaces": len(r.pendingCloudSurfaces),
 		"auth_artifacts":         len(r.pendingAuthArtifacts),
 		"tech_fingerprints":      len(r.discoveredTechs),
 	}

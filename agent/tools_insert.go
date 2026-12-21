@@ -883,6 +883,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.patchWatchManage(),
 		t.patchDraftExploits(),
 		t.targetVersionRecon(),
+		t.patchResolveUpstreamDiff(),
 		t.patchExecuteLoop(),
 		t.postExploitHandoff(),
 		t.pocScaffold(),
@@ -952,7 +953,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.evidenceCheck(), t.listArtifacts(),
 		t.saveScript(), t.runScript(), t.readOutput(),
 		t.patchSemanticDiff(), t.patchWatchManage(), t.patchDraftExploits(),
-		t.targetVersionRecon(), t.patchExecuteLoop(), t.postExploitHandoff(),
+		t.targetVersionRecon(), t.patchResolveUpstreamDiff(), t.patchExecuteLoop(), t.postExploitHandoff(),
 	}
 }
 

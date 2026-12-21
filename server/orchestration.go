@@ -633,6 +633,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedTaxonomyLookupTool()        // 补齐 lookup_platform_taxonomy 工具与绑定(一次性)
 	s.seedSpecialistMaxDepthBindings() // 补齐专家跨领域工具集与最大深度能力绑定(一次性)
 	s.seedSpecialistChainUpgradeV3() // 补齐多跳链式非破坏验证器 forge_verify_chain_pov 绑定(一次性)
+	s.seedSpecialistFullDepthV4()    // 补齐 D1-D5 跨域补丁/云/K8s/Android 工具集与 patch_resolve_upstream_diff 绑定(一次性)
 	s.seedUpgradedAgentToolBindings()  // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 }
 
@@ -642,7 +643,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v11_chain_upgrade"
+	const flag = "tool_schema_refresh_v12_full_depth"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -662,6 +663,13 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		"blackboard_promote_chain": true, "blackboard_bridge_chains": true,
 		"report_finding": true, "audit_finding": true,
 		"lookup_platform_taxonomy": true, "js_audit": true,
+		"api_recon_route_perm_tree": true, "cloud_audit_surface": true,
+		"k8s_surface_audit": true, "mobile_apk_audit": true,
+		"mobile_frida_hook": true, "patch_draft_exploits": true,
+		"patch_execute_loop": true, "patch_resolve_upstream_diff": true,
+		"target_version_recon": true, "api_fuzz_triage_anomaly": true,
+		"web_pivot_cloud_ssrf": true, "web_crawl_state_graph": true,
+		"web_crawl_spa": true, "payload_list": true, "payload_generate": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] && !strings.HasPrefix(sd.Key, "hexstrike_") && !strings.HasPrefix(sd.Key, "web_burp_") {
@@ -889,7 +897,7 @@ func (s *Server) seedSpecialistToolBindings() {
 // reseedSpecialistPrompts syncs the 5 CRS specialist prompt bodies to the latest code
 // defaults once, preserving version history in agent_prompts.
 func (s *Server) reseedSpecialistPrompts() {
-	const flag = "crs_specialist_prompts_v3"
+	const flag = "crs_specialist_prompts_v4"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -1166,6 +1174,35 @@ func (s *Server) seedSpecialistChainUpgradeV3() {
 	for _, ak := range []string{"worker", "pentest", "retester", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"} {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"forge_verify_chain_pov"}); err != nil {
 			log.Printf("[tools] 补绑 %s forge_verify_chain_pov 失败: %v", ak, err)
+		}
+	}
+}
+
+// seedSpecialistFullDepthV4 idempotently seeds patch_resolve_upstream_diff and synchronizes
+// the D1-D5 cross-domain tool bindings across all 5 CRS specialists, worker, planner, pentest, and mainagent.
+func (s *Server) seedSpecialistFullDepthV4() {
+	const flag = "specialist_tools_full_depth_v4"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, sd := range agent.BuiltinToolSeeds() {
+		if sd.Key != "patch_resolve_upstream_diff" {
+			continue
+		}
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+	for ak, keys := range agent.SpecialistToolKeys() {
+		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
+			log.Printf("[tools] 补绑专家 %s D1-D5 工具集失败: %v", ak, err)
+		}
+	}
+	for _, ak := range []string{"worker", "pentest", "mainagent", "planner"} {
+		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"patch_resolve_upstream_diff"}); err != nil {
+			log.Printf("[tools] 补绑 %s patch_resolve_upstream_diff 失败: %v", ak, err)
 		}
 	}
 }

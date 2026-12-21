@@ -77,6 +77,89 @@ func splitQuotedArgs(cmd string) []string {
 	return args
 }
 
+// isSafeStandaloneInspectCmd strictly permits read-only diagnostic subcommands for adb/kubectl/aws under non_destructive mode.
+func isSafeStandaloneInspectCmd(fields []string) bool {
+	if len(fields) < 2 {
+		return false
+	}
+	bin := strings.ToLower(fields[0])
+	sub := strings.ToLower(fields[1])
+	arg2 := ""
+	if len(fields) >= 3 {
+		arg2 = strings.ToLower(fields[2])
+	}
+	arg3 := ""
+	if len(fields) >= 4 {
+		arg3 = strings.ToLower(fields[3])
+	}
+	switch bin {
+	case "adb":
+		if sub != "shell" {
+			return false
+		}
+		if arg2 == "dumpsys" || arg2 == "getprop" {
+			return true
+		}
+		if arg2 == "pm" && arg3 == "list" {
+			return true
+		}
+		if arg2 == "content" && arg3 == "query" {
+			return true
+		}
+		return false
+	case "kubectl":
+		if sub == "get" || sub == "describe" || sub == "version" {
+			return true
+		}
+		return sub == "auth" && arg2 == "can-i"
+	case "aws":
+		if sub == "sts" && arg2 == "get-caller-identity" {
+			return true
+		}
+		if sub == "s3" && arg2 == "ls" {
+			return true
+		}
+		if (sub == "iam" || sub == "eks" || sub == "ec2") && (strings.HasPrefix(arg2, "get-") || strings.HasPrefix(arg2, "list-") || strings.HasPrefix(arg2, "describe-")) {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func patchNextActionsForFailure(cls FailureClass, probeURL string) []map[string]any {
+	switch cls {
+	case FailWAFBlock, FailFingerprintBlock, FailRateLimited:
+		return []map[string]any{
+			{"tool": "web_burp_send_repeater", "reason": "WAF/rate barrier hit in patch_execute_loop; inspect raw request/response & bypass interactively.", "target": probeURL},
+			{"tool": "web_crawl_state_graph", "reason": "Pivot through browser session / alternate endpoint route.", "target": probeURL},
+		}
+	case FailCSPOrSinkBlocked:
+		return []map[string]any{
+			{"tool": "web_rscan", "reason": "Strict CSP/sink blocked basic script probe; run browser DOM/CSP gadget validation.", "target": probeURL},
+			{"tool": "web_crawl_state_graph", "reason": "Inspect DOM state transitions and client-side sinks.", "target": probeURL},
+		}
+	case FailContentTypeReject, FailSchemaReject:
+		return []map[string]any{
+			{"tool": "api_fuzz_start_daemon", "reason": "Server rejected body schema/Content-Type; hand off to grammar-aware APIFuzzBrain.", "target": probeURL},
+			{"tool": "cpg_extract_semantic_slice", "reason": "Check exact controller deserialization/validation rules.", "target": probeURL},
+		}
+	case FailAuthStale, FailRedirectAuthGate:
+		return []map[string]any{
+			{"tool": "session_login", "reason": "Session/auth gate rejected request; refresh credentials cleanly."},
+			{"tool": "web_test_auth_matrix", "reason": "Re-test multi-principal access controls with fresh auth jars.", "target": probeURL},
+		}
+	case FailOASTBlocked:
+		return []map[string]any{
+			{"tool": "cpg_extract_semantic_slice", "reason": "OAST channel unavailable/blocked; verify local sink reachability via CPG or timing oracle.", "target": probeURL},
+			{"tool": "forge_verify_chain_pov", "reason": "Compose stateful in-band verification steps.", "target": probeURL},
+		}
+	default:
+		return nil
+	}
+}
+
 // patchExecuteLoop performs Stage 3 Closed-Loop Draft A / Draft B execution routed by tri-state version status.
 func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 	return writeTool(
@@ -170,6 +253,7 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 			if in.Insecure != nil {
 				insecure = *in.Insecure
 			}
+			mode := t.EffectiveExploitationMode()
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			client, err := t.buildValidatorHTTPClient(nil, false, insecure, t.scaledExecTimeout(ctx, 18*time.Second))
 			if err != nil {
@@ -180,23 +264,38 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 			}
 
 			var executed []map[string]any
+			var nextActions []map[string]any
+			seenNextTool := map[string]bool{}
 			verifiedMarker := ""
 			for _, d := range ordered {
 				method := strings.ToUpper(strings.TrimSpace(d.Method))
 				if method == "" {
 					method = http.MethodGet
 				}
-				if t.dryRun && !isSafeHTTPMethod(method) {
-					executed = append(executed, map[string]any{
-						"draft_id": d.DraftID,
-						"status":   "skipped_dry_run",
-						"method":   method,
-					})
-					continue
-				}
 				probeURL := d.TargetRoute
 				if !strings.HasPrefix(probeURL, "http://") && !strings.HasPrefix(probeURL, "https://") {
 					probeURL = strings.TrimRight(tgt, "/") + "/" + strings.TrimLeft(probeURL, "/")
+				}
+				if (t.dryRun || mode == db.ExploitationModeDryRun) && !isSafeHTTPMethod(method) {
+					executed = append(executed, map[string]any{
+						"draft_id":          d.DraftID,
+						"status":            "skipped_dry_run",
+						"method":            method,
+						"target_url":        probeURL,
+						"exploitation_mode": mode,
+					})
+					continue
+				}
+				if mode == db.ExploitationModeNonDestructive && !isSafeHTTPMethod(method) && reDestructivePath.MatchString(probeURL) {
+					executed = append(executed, map[string]any{
+						"draft_id":          d.DraftID,
+						"status":            "skipped_non_destructive",
+						"method":            method,
+						"target_url":        probeURL,
+						"exploitation_mode": mode,
+						"reason":            "blocked mutating request to destructive route under non_destructive mode",
+					})
+					continue
 				}
 				relSlot, sErr := t.preflightProgramHTTP(ctx, method, probeURL)
 				if sErr != nil {
@@ -288,6 +387,7 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 				}
 				var res *validators.Result
 				var adaptedStages []string
+				var lastFailClass FailureClass
 				for wave := 0; wave < maxOuterWaves; wave++ {
 					if ctx.Err() != nil {
 						break
@@ -295,6 +395,7 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					tok := validators.NewToken()
 					res = runDraftOnce(tok)
 					if res == nil || res.Verdict == validators.VerdictPass {
+						lastFailClass = FailNone
 						break
 					}
 					var detailBuf strings.Builder
@@ -336,24 +437,58 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					} else if res.WAFBlocked && fc.Class == FailNone {
 						fc.Class = FailWAFBlock
 					}
+					lastFailClass = fc.Class
 					if tb != nil && fc.Class != FailNone {
 						tb.RecordFailure(fc)
 					}
 					// Stage 4 Closed-Loop Adaptation before re-execution
 					switch fc.Class {
-					case FailRedirectAuthGate:
+					case FailRedirectAuthGate, FailAuthStale:
 						checkpointAuthMu.RLock()
 						h := checkpointAuthRefreshHook
 						checkpointAuthMu.RUnlock()
 						if h != nil && t.taskID > 0 {
 							_ = h(ctx, t.taskID)
 						}
-						adaptedStages = append(adaptedStages, "auth_refresh")
+						if rt := t.CRSRuntime(); rt != nil {
+							if spec.Headers == nil {
+								spec.Headers = make(map[string]string)
+							}
+							for _, art := range rt.PeekAuthArtifacts() {
+								if strings.TrimSpace(art.Value) == "" {
+									continue
+								}
+								hdrName := strings.TrimSpace(art.Header)
+								if hdrName == "" && art.Kind == "cookie" {
+									hdrName = "Cookie"
+								}
+								if hdrName != "" && spec.Headers[hdrName] == "" {
+									spec.Headers[hdrName] = art.Value
+								}
+							}
+						}
+						adaptedStages = append(adaptedStages, "auth_refresh_in_loop")
 					case FailRedirectMethodDrop:
 						if spec.Method == http.MethodPost {
 							spec.ParamIn = "query"
 						}
 						adaptedStages = append(adaptedStages, "redirect_param_pivot")
+					case FailContentTypeReject, FailSchemaReject:
+						if spec.Headers == nil {
+							spec.Headers = make(map[string]string)
+						}
+						switch strings.ToLower(strings.TrimSpace(spec.ParamIn)) {
+						case "json":
+							spec.ParamIn = "form"
+							spec.Headers["Content-Type"] = "application/x-www-form-urlencoded"
+						case "form":
+							spec.ParamIn = "query"
+							delete(spec.Headers, "Content-Type")
+						default:
+							spec.ParamIn = "json"
+							spec.Headers["Content-Type"] = "application/json"
+						}
+						adaptedStages = append(adaptedStages, "content_type_schema_pivot")
 					case FailSQLOrTemplateSyntax:
 						for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
 							VulnClass: d.VulnClass,
@@ -364,6 +499,22 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
 						}
 						adaptedStages = append(adaptedStages, "syntax_dialect_mutation")
+					case FailCSPOrSinkBlocked, FailOASTBlocked:
+						if spec.Headers == nil {
+							spec.Headers = make(map[string]string)
+						}
+						if spec.Headers["Accept"] == "" {
+							spec.Headers["Accept"] = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
+						}
+						for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+							VulnClass: d.VulnClass,
+							WAFVendor: spec.WAFVendor,
+							Nonce:     validators.NewToken(),
+							BaseValue: "1",
+						}) {
+							spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+						}
+						adaptedStages = append(adaptedStages, "oracle_channel_pivot")
 					case FailWAFBlock, FailRateLimited, FailFingerprintBlock:
 						if t.taskID > 0 {
 							_ = triggerEgressRotate(t.taskID, probeHost, string(fc.Class))
@@ -448,52 +599,85 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							}
 						}
 						_, _ = DispatchVariantIntents(t, d.VulnClass, "high", marker, findingNodeID, t.ownerNode, assetIDs)
-					} else if tb != nil && (res.WAFBlocked || res.RateLimited) {
-						cls := FailWAFBlock
-						if res.RateLimited {
-							cls = FailRateLimited
+					} else {
+						if lastFailClass != FailNone {
+							for _, na := range patchNextActionsForFailure(lastFailClass, probeURL) {
+								tName, _ := na["tool"].(string)
+								if tName != "" && !seenNextTool[tName] {
+									seenNextTool[tName] = true
+									nextActions = append(nextActions, na)
+								}
+							}
 						}
-						tb.RecordInnerExhaustion(probeHost, string(cls))
-						tb.RecordFailure(FailureClassification{
-							Class:     cls,
-							Directive: fmt.Sprintf("patch_execute_loop draft %s blocked after %d waves; pivot orthogonally.", d.DraftID, len(adaptedStages)+1),
-						})
+						if tb != nil && (res.WAFBlocked || res.RateLimited) {
+							cls := FailWAFBlock
+							if res.RateLimited {
+								cls = FailRateLimited
+							}
+							tb.RecordInnerExhaustion(probeHost, string(cls))
+							tb.RecordFailure(FailureClassification{
+								Class:     cls,
+								Directive: fmt.Sprintf("patch_execute_loop draft %s blocked after %d waves; pivot orthogonally.", d.DraftID, len(adaptedStages)+1),
+							})
+						}
 					}
 				}
 				standaloneOut := ""
-				if strings.TrimSpace(d.StandaloneCmd) != "" && t.ResolvePostExPosture() != PostExBlockedDryRun {
-					var partsOut []string
-					for _, seg := range strings.Split(d.StandaloneCmd, "&&") {
-						fields := splitQuotedArgs(seg)
-						if len(fields) == 0 {
-							continue
-						}
-						bin := strings.ToLower(fields[0])
-						if bin != "adb" && bin != "kubectl" && bin != "aws" {
-							continue
-						}
-						if binPath, lerr := exec.LookPath(fields[0]); lerr == nil && binPath != "" {
-							if sRes, sErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-								Program:    binPath,
-								Args:       fields[1:],
-								WorkingDir: t.runDir,
-								Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
-							}); sRes != nil && (sErr == nil || sRes.Output != "") {
-								partsOut = append(partsOut, sRes.Output)
+				standaloneStatus := ""
+				if strings.TrimSpace(d.StandaloneCmd) != "" {
+					if t.dryRun || mode == db.ExploitationModeDryRun || t.ResolvePostExPosture() == PostExBlockedDryRun {
+						standaloneStatus = "skipped_dry_run"
+					} else {
+						var partsOut []string
+						for _, seg := range strings.Split(d.StandaloneCmd, "&&") {
+							fields := splitQuotedArgs(seg)
+							if len(fields) == 0 {
+								continue
+							}
+							bin := strings.ToLower(fields[0])
+							if bin != "adb" && bin != "kubectl" && bin != "aws" {
+								continue
+							}
+							if mode == db.ExploitationModeNonDestructive && !isSafeStandaloneInspectCmd(fields) {
+								partsOut = append(partsOut, fmt.Sprintf("[skipped_non_destructive] mutating standalone command %q requires maximum_destructive mode", strings.TrimSpace(seg)))
+								standaloneStatus = "partially_skipped_non_destructive"
+								continue
+							}
+							if binPath, lerr := exec.LookPath(fields[0]); lerr == nil && binPath != "" {
+								if sRes, sErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+									Program:    binPath,
+									Args:       fields[1:],
+									WorkingDir: t.runDir,
+									Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
+								}); sRes != nil && (sErr == nil || sRes.Output != "") {
+									partsOut = append(partsOut, sRes.Output)
+								}
 							}
 						}
+						standaloneOut = strings.Join(partsOut, "\n---\n")
+						if standaloneStatus == "" && standaloneOut != "" {
+							standaloneStatus = "executed"
+						}
 					}
-					standaloneOut = strings.Join(partsOut, "\n---\n")
 				}
-				executed = append(executed, map[string]any{
+				execItem := map[string]any{
 					"draft_id":          d.DraftID,
 					"draft_kind":        d.DraftKind,
 					"target_url":        probeURL,
 					"vuln_class":        d.VulnClass,
 					"verdict":           verdictStr,
 					"marker":            marker,
+					"exploitation_mode": mode,
+					"adapted_stages":    adaptedStages,
 					"standalone_output": standaloneOut,
-				})
+				}
+				if standaloneStatus != "" {
+					execItem["standalone_status"] = standaloneStatus
+				}
+				if lastFailClass != FailNone {
+					execItem["failure_class"] = string(lastFailClass)
+				}
+				executed = append(executed, execItem)
 			}
 
 			if store != nil {
@@ -510,17 +694,22 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					TargetURL:      tgt,
 					PatchStatus:    string(state),
 					RouteDecision:  fmt.Sprintf("executed_%d_drafts", len(executed)),
-					Evidence:       map[string]any{"executions": executed},
+					Evidence:       map[string]any{"exploitation_mode": mode, "executions": executed, "next_actions": nextActions},
 					VerifiedMarker: verifiedMarker,
 				})
 			}
 
-			return jsonResult(map[string]any{
-				"status":          "completed",
-				"patch_status":    string(state),
-				"executions":      executed,
-				"verified_marker": verifiedMarker,
-			})
+			resPayload := map[string]any{
+				"status":            "completed",
+				"patch_status":      string(state),
+				"exploitation_mode": mode,
+				"executions":        executed,
+				"verified_marker":   verifiedMarker,
+			}
+			if len(nextActions) > 0 {
+				resPayload["next_actions"] = nextActions
+			}
+			return jsonResult(resPayload)
 		},
 	)
 }

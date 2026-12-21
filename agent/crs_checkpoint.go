@@ -70,6 +70,8 @@ type CRSCheckpoint struct {
 	PendingBinarySeeds   []CRSSeedPayload        `json:"pending_binary_seeds,omitempty"`
 	PendingBinaryTargets []CRSBinaryTarget       `json:"pending_binary_targets,omitempty"`
 	PendingHTTPSeeds     []CRSSeedPayload        `json:"pending_http_seeds,omitempty"`
+	PendingMobileTargets []CRSMobileTarget       `json:"pending_mobile_targets,omitempty"`
+	PendingCloudSurfaces []CRSCloudSurface       `json:"pending_cloud_surfaces,omitempty"`
 	BurpHistoryOffset    int                     `json:"burp_history_offset,omitempty"`
 	BurpScanIDs          []string                `json:"burp_scan_ids,omitempty"`
 	BurpCollabIDs        []string                `json:"burp_collab_ids,omitempty"`
@@ -206,6 +208,15 @@ func (r *CRSRuntime) snapshotCheckpoint() CRSCheckpoint {
 		hs.Pattern = config.RedactSecrets(hs.Pattern)
 		cp.PendingHTTPSeeds = append(cp.PendingHTTPSeeds, hs)
 	}
+	for _, mt := range r.pendingMobileTargets {
+		mt.URL = config.RedactSecrets(mt.URL)
+		cp.PendingMobileTargets = append(cp.PendingMobileTargets, mt)
+	}
+	for _, cs := range r.pendingCloudSurfaces {
+		cs.Target = config.RedactSecrets(cs.Target)
+		cs.Detail = config.RedactSecrets(cs.Detail)
+		cp.PendingCloudSurfaces = append(cp.PendingCloudSurfaces, cs)
+	}
 	for _, fs := range r.fuzzCheckpoints {
 		cp.FuzzSpecs = append(cp.FuzzSpecs, fs)
 	}
@@ -291,6 +302,12 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 	}
 	for _, hs := range cp.PendingHTTPSeeds {
 		r.QueueHTTPSeed(hs)
+	}
+	for _, mt := range cp.PendingMobileTargets {
+		r.QueueMobileTarget(mt)
+	}
+	for _, cs := range cp.PendingCloudSurfaces {
+		r.QueueCloudSurface(cs)
 	}
 	if cp.BurpHistoryOffset > 0 || len(cp.BurpScanIDs) > 0 || len(cp.BurpCollabIDs) > 0 || len(cp.BurpSeenIssues) > 0 {
 		r.burpMu.Lock()

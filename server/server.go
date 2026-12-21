@@ -1770,6 +1770,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/patch-watch/analyze", s.analyzeAdhocPatchDiff)
 	mux.HandleFunc("POST /api/patch-watch/events/{id}/draft", s.draftPatchDiffEvent)
 	mux.HandleFunc("POST /api/patch-watch/events/{id}/execute", s.executePatchDiffEvent)
+	mux.HandleFunc("POST /api/patch-watch/resolve-upstream", s.resolveUpstreamPatchDiff)
 	mux.HandleFunc("GET /api/patch-watch/settings", s.getPatchWatchSettings)
 	mux.HandleFunc("PUT /api/patch-watch/settings", s.putPatchWatchSettings)
 	mux.HandleFunc("GET /api/tasks/{id}/version-recon", s.taskVersionRecon)

@@ -2425,8 +2425,34 @@ export const api = {
     post<Record<string, unknown>>(`/patch-watch/events/${id}/execute`, payload),
   taskVersionRecon: (id: string) =>
     get<import("./types").TaskVersionReconResponse>(`/tasks/${encodeURIComponent(id)}/version-recon`),
-  runTaskVersionRecon: (id: string, payload?: { targets?: string[]; product?: string; fixed_version?: string }) =>
-    post<Record<string, unknown>>(`/tasks/${encodeURIComponent(id)}/version-recon`, payload ?? {}),
+  runTaskVersionRecon: (
+    id: string,
+    payload?: {
+      targets?: string[];
+      product?: string;
+      vendor?: string;
+      fixed_version?: string;
+      unpatched_digest?: string;
+      patched_digest?: string;
+      diff_event_id?: number;
+      auto_watch?: boolean;
+    },
+  ) => post<Record<string, unknown>>(`/tasks/${encodeURIComponent(id)}/version-recon`, payload ?? {}),
+  resolveUpstreamPatchDiff: (payload: {
+    task_id?: number;
+    product: string;
+    ecosystem?: string;
+    domain_kind?: string;
+    observed_version?: string;
+    fixed_version?: string;
+    cve_ids?: string[];
+    patch_urls?: string[];
+    old_text?: string;
+    new_text?: string;
+    old_file?: string;
+    new_file?: string;
+    target_base_url?: string;
+  }) => post<Record<string, unknown>>("/patch-watch/resolve-upstream", payload),
   patchWatchSettings: () =>
     get<import("./types").PatchWatchSettings>("/patch-watch/settings"),
   updatePatchWatchSettings: (payload: { github_token?: string; use_vulnintel_github_fallback?: boolean }) =>

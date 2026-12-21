@@ -48,11 +48,14 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 					return toolError("【范围安全拦截】" + reason), nil
 				}
 			}
+			mode := t.EffectiveExploitationMode()
 			payloadMap := map[string]any{
-				"iam_bundle":   in.IAMBundle,
-				"storage_urls": in.StorageURLs,
-				"assume_roles": in.AssumeRoles,
-				"run_aws_cli":  in.RunAWSCLI,
+				"iam_bundle":        in.IAMBundle,
+				"storage_urls":      in.StorageURLs,
+				"assume_roles":      in.AssumeRoles,
+				"run_aws_cli":       in.RunAWSCLI,
+				"exploitation_mode": mode,
+				"allow_destructive": mode == db.ExploitationModeMaximumDestructive,
 			}
 			if strings.TrimSpace(in.GCPToken) != "" {
 				payloadMap["gcp_token"] = strings.TrimSpace(in.GCPToken)
@@ -132,6 +135,15 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 					}
 				}
 			}
+			var cloudNextActions []map[string]any
+			if iamDoc, ok := res["iam_analysis"].(map[string]any); ok {
+				if fList, ok := iamDoc["findings"].([]any); ok && len(fList) > 0 {
+					cloudNextActions = append(cloudNextActions, map[string]any{
+						"tool":   "patch_semantic_diff",
+						"reason": "Compare baseline vs widened IAM role trust policies if IaC manifests are available.",
+					})
+				}
+			}
 			if sigAudit, ok := res["aws_sigv4_audit"].(map[string]any); ok {
 				if pivots, ok := sigAudit["assume_role_pivots"].([]any); ok {
 					for _, rp := range pivots {
@@ -153,7 +165,7 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 					}
 				}
 				if rt := t.CRSRuntime(); rt != nil {
-					if hopCreds, ok := sigAudit["assumed_hop_creds"].([]any); ok {
+					if hopCreds, ok := sigAudit["assumed_hop_creds"].([]any); ok && len(hopCreds) > 0 {
 						for idx, hc := range hopCreds {
 							hm, _ := hc.(map[string]any)
 							ak, _ := hm["access_key_id"].(string)
@@ -168,6 +180,11 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 								}
 							}
 						}
+						cloudNextActions = append(cloudNextActions,
+							map[string]any{"tool": "cloud_audit_surface", "reason": "Hop credentials harvested into CRSRuntime; chain multi-hop STS role assumption or storage enumeration."},
+							map[string]any{"tool": "post_exploit_handoff", "reason": "Validate scoped cloud impact under current exploitation_mode.", "domain": "cloud_k8s"},
+							map[string]any{"tool": "forge_verify_chain_pov", "reason": "Synthesize multi-step cloud privilege escalation PoV."},
+						)
 					}
 				}
 				if hopCreds, ok := sigAudit["assumed_hop_creds"].([]any); ok {
@@ -205,8 +222,25 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 							Yields:     []Capability{{Type: "CLOUD_IAM", Key: strings.ToUpper(prov) + "_TOKEN_ACTIVE", Value: prov}},
 							Context:    pObj,
 						}, true)
+						cloudNextActions = append(cloudNextActions, map[string]any{
+							"tool":   "post_exploit_handoff",
+							"domain": "cloud_k8s",
+							"reason": fmt.Sprintf("Verified %s active token; confirm read-only resource reachability & chain.", strings.ToUpper(prov)),
+						})
 					}
 				}
+			}
+			res["exploitation_mode"] = mode
+			if rt := t.CRSRuntime(); rt != nil {
+				cloudTargets := make([]string, 0, len(in.StorageURLs)+len(in.AssumeRoles))
+				cloudTargets = append(cloudTargets, in.StorageURLs...)
+				cloudTargets = append(cloudTargets, in.AssumeRoles...)
+				if consumed := rt.ConsumeCloudSurface(cloudTargets...); consumed > 0 {
+					res["consumed_cloud_surfaces"] = consumed
+				}
+			}
+			if len(cloudNextActions) > 0 {
+				res["next_actions"] = cloudNextActions
 			}
 			return jsonResult(res)
 		},
@@ -275,12 +309,18 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				}
 				return jsonResult(map[string]any{"status": "c2_posture_parsed", "signals": detected})
 			}
+			mode := t.EffectiveExploitationMode()
 			if in.C2SessionID > 0 {
-				if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+				if t.dryRun || mode == db.ExploitationModeDryRun {
 					return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止通过 C2 会话下发远端容器检查"), nil
 				}
-				if t.programProfile != nil && !t.isLabAuthorized() {
-					return toolError("【Program Profile / RoE 拦截】众测 ProgramProfile 模式下未授权 PrivateLab，禁止通过 C2 会话执行远端容器检查"), nil
+				if mode != db.ExploitationModeMaximumDestructive {
+					if t.programProfile != nil && t.programProfile.ExploitationMode == db.ExploitationModeNonDestructive {
+						return toolError("【测试模态拦截】non_destructive 模式禁止通过 C2 会话下发远端容器侵入检查；如需开启请切换至 maximum_destructive"), nil
+					}
+					if t.programProfile != nil && !t.isLabAuthorized() {
+						return toolError("【Program Profile / RoE 拦截】未开启 maximum_destructive 或 PrivateLab 时，众测 ProgramProfile 模式下禁止通过 C2 会话执行远端容器检查"), nil
+					}
 				}
 				if nativeC2 == nil || t.taskID <= 0 {
 					return toolError("原生 C2 会话不可用或缺少任务上下文"), nil
@@ -324,7 +364,20 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				}
 			}
 			scriptPath := resolveSkillScript("skills", "cloud-k8s-hunting", "scripts", "k8s_audit.py")
-			cfgBytes, _ := json.Marshal(in)
+			cfgBytes, _ := json.Marshal(map[string]any{
+				"host":                in.Host,
+				"apiserver_url":       in.APIServerURL,
+				"token":               in.Token,
+				"namespace":           in.Namespace,
+				"kubelet_port":        in.KubeletPort,
+				"etcd_port":           in.EtcdPort,
+				"docker_port":         in.DockerPort,
+				"check_local_posture": in.CheckLocalPosture,
+				"c2_session_id":       in.C2SessionID,
+				"c2_stdout":           in.C2Stdout,
+				"asset_id":            in.AssetID,
+				"exploitation_mode":   mode,
+			})
 			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("k8s_surface_audit failed: %v", err), "output": string(out)})
@@ -333,7 +386,9 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
+			k8sFindingsCount := 0
 			if fList, ok := res["findings"].([]any); ok {
+				k8sFindingsCount = len(fList)
 				for _, rf := range fList {
 					fm, _ := rf.(map[string]any)
 					clsName, _ := fm["class"].(string)
@@ -353,9 +408,115 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 					}, true)
 				}
 			}
+			res["exploitation_mode"] = mode
+			if rt := t.CRSRuntime(); rt != nil {
+				k8sTargets := []string{}
+				if strings.TrimSpace(in.Host) != "" {
+					k8sTargets = append(k8sTargets, strings.TrimSpace(in.Host), "https://"+strings.TrimSpace(in.Host), "http://"+strings.TrimSpace(in.Host))
+				}
+				if strings.TrimSpace(in.APIServerURL) != "" {
+					k8sTargets = append(k8sTargets, strings.TrimSpace(in.APIServerURL))
+				}
+				if consumed := rt.ConsumeCloudSurface(k8sTargets...); consumed > 0 {
+					res["consumed_cloud_surfaces"] = consumed
+				}
+			}
+			if k8sFindingsCount > 0 {
+				res["next_actions"] = []map[string]any{
+					{"tool": "post_exploit_handoff", "domain": "cloud_k8s", "reason": "Confirmed K8s/container surface findings; pivot to read-only cluster verification or SA chain."},
+					{"tool": "target_version_recon", "reason": "Match discovered K8s gitVersion against known CVEs in vulnintel."},
+					{"tool": "forge_verify_chain_pov", "reason": "Chain K8s/container control-plane findings into verified impact."},
+				}
+			}
 			return jsonResult(res)
 		},
 	)
+}
+
+// recordAPKExportedPrimitives converts exported Android components and deep links from apk_attack_pipeline.py
+// into typed PrimitiveGraph entries (MOBILE_IPC capabilities) for cross-domain chaining.
+func recordAPKExportedPrimitives(t *ToolSet, assetID int64, pkgName string, res map[string]any) int {
+	if t == nil || res == nil {
+		return 0
+	}
+	count := 0
+	if expComps, ok := res["exported_components"].([]any); ok && len(expComps) > 0 {
+		for idx, rc := range expComps {
+			if idx >= 30 {
+				break
+			}
+			cm, _ := rc.(map[string]any)
+			if cm == nil {
+				continue
+			}
+			compKind, _ := cm["kind"].(string)
+			compName, _ := cm["name"].(string)
+			if compName == "" {
+				compName, _ = cm["authorities"].(string)
+			}
+			if compName == "" {
+				continue
+			}
+			pClass := ClassAuthBypass
+			if strings.EqualFold(compKind, "provider") {
+				pClass = ClassInfoLeak
+			}
+			t.persistPrimitive(assetID, Primitive{
+				Class:      pClass,
+				Name:       fmt.Sprintf("Android Exported %s: %s", strings.ToUpper(compKind), compName),
+				Confidence: "observed",
+				SourceNode: t.ownerNode,
+				AssetID:    assetID,
+				Yields: []Capability{
+					{Type: "MOBILE_IPC", Key: "EXPORTED_" + strings.ToUpper(compKind), Value: compName},
+				},
+				Context: map[string]any{
+					"package":     pkgName,
+					"kind":        compKind,
+					"component":   compName,
+					"source_tool": "mobile_apk_audit",
+				},
+			}, false)
+			count++
+		}
+	}
+	if links, ok := res["deep_links"].([]any); ok && len(links) > 0 {
+		for idx, rl := range links {
+			if idx >= 20 {
+				break
+			}
+			var uri string
+			switch v := rl.(type) {
+			case string:
+				uri = strings.TrimSpace(v)
+			case map[string]any:
+				uri, _ = v["uri"].(string)
+				if uri == "" {
+					uri, _ = v["scheme"].(string)
+				}
+			}
+			if uri == "" {
+				continue
+			}
+			t.persistPrimitive(assetID, Primitive{
+				Class:      ClassXSS,
+				Name:       fmt.Sprintf("Android Deep Link Entrypoint: %s", uri),
+				Confidence: "observed",
+				SourceNode: t.ownerNode,
+				AssetID:    assetID,
+				Yields: []Capability{
+					{Type: "MOBILE_IPC", Key: "DEEP_LINK", Value: uri},
+				},
+				Context: map[string]any{
+					"package":     pkgName,
+					"deep_link":   uri,
+					"source_tool": "mobile_apk_audit",
+				},
+			}, false)
+			count++
+		}
+	}
+	return count
 }
 
 // mobileAPKAudit runs skills/apk-reverse/scripts/apk_attack_pipeline.py --mode apk,
@@ -379,6 +540,10 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			mode := t.EffectiveExploitationMode()
+			if in.RunADB && (t.dryRun || mode == db.ExploitationModeDryRun) {
+				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行 --run-adb 动态真机组件测试（请关闭 run_adb 以运行纯静态 APK 审计）"), nil
 			}
 			if !filepath.IsAbs(in.APKPath) && t.runDir != "" {
 				cand := filepath.Join(t.runDir, in.APKPath)
@@ -521,8 +686,9 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 				}
 				res["jadx_cpg_ingested"] = ingestedCPG
 			}
-			// Persist APK app asset + version metadata & embedded SDK versions into AssetStore & SBOM.
 			pkgName, _ := res["package_name"].(string)
+			exportedPrims := recordAPKExportedPrimitives(t, in.AssetID, pkgName, res)
+			// Persist APK app asset + version metadata & embedded SDK versions into AssetStore & SBOM.
 			verName, _ := res["version_name"].(string)
 			verCode, _ := res["version_code"].(string)
 			manDigest, _ := res["manifest_digest"].(string)
@@ -586,8 +752,32 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 			}
 			res["queued_in_scope_endpoints"] = queuedEP
 			res["queued_jni_binaries"] = queuedJNI
+			res["exported_primitives_recorded"] = exportedPrims
+			res["exploitation_mode"] = mode
+			if rt != nil {
+				if consumed := rt.ConsumeMobileTarget(in.APKPath, pkgName); consumed > 0 {
+					res["consumed_mobile_targets"] = consumed
+				}
+			}
 			if appAssetID > 0 {
 				res["app_asset_id"] = appAssetID
+			}
+			var apkNextActions []map[string]any
+			if pkgName != "" {
+				apkNextActions = append(apkNextActions, map[string]any{
+					"tool":    "mobile_frida_hook",
+					"package": pkgName,
+					"reason":  "Attach adaptive Frida SSL pinning bypass & extract runtime bearer/API tokens.",
+				})
+			}
+			if queuedJNI > 0 {
+				apkNextActions = append(apkNextActions,
+					map[string]any{"tool": "cpg_extract_semantic_slice", "reason": "Analyze queued JNI native libraries before fuzzing/concolic solving."},
+					map[string]any{"tool": "forge_concolic_solve_path", "reason": "Solve path constraints into queued JNI harnesses."},
+				)
+			}
+			if len(apkNextActions) > 0 {
+				res["next_actions"] = apkNextActions
 			}
 			return jsonResult(res)
 		},
@@ -613,11 +803,17 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+			mode := t.EffectiveExploitationMode()
+			if t.dryRun || mode == db.ExploitationModeDryRun {
 				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行 Frida 运行时插桩 Hook（请改用静态 mobile_apk_audit）"), nil
 			}
-			if t.programProfile != nil && !t.isLabAuthorized() && strings.TrimSpace(in.Remote) != "" {
-				return toolError("【Program Profile / RoE 拦截】未授权 PrivateLab 时禁止连接远端 Frida 服务"), nil
+			if strings.TrimSpace(in.Remote) != "" && mode != db.ExploitationModeMaximumDestructive {
+				if t.programProfile != nil && t.programProfile.ExploitationMode == db.ExploitationModeNonDestructive {
+					return toolError("【测试模态拦截】non_destructive 模式禁止连接远端 frida-server（可使用本地 USB 或开启 maximum_destructive）"), nil
+				}
+				if t.programProfile != nil && !t.isLabAuthorized() {
+					return toolError("【Program Profile / RoE 拦截】未开启 maximum_destructive 或 PrivateLab 时禁止连接远端 Frida 服务"), nil
+				}
 			}
 			if strings.TrimSpace(in.Package) == "" {
 				return toolError("package 必填"), nil
@@ -717,8 +913,28 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 				}
 				if len(hdrMap) > 0 {
 					UpdateTaskSessionAuth(t.taskID, "default", hdrMap, nil)
+					t.persistPrimitive(0, Primitive{
+						Class:      ClassInfoLeak,
+						Name:       fmt.Sprintf("Frida Captured Auth Credentials for %s (%d headers)", in.Package, len(hdrMap)),
+						Confidence: "verified",
+						SourceNode: t.ownerNode,
+						Yields: []Capability{
+							{Type: "MOBILE_FRIDA", Key: "CAPTURED_AUTH_HEADER", Value: in.Package},
+						},
+						Context: map[string]any{
+							"package":      in.Package,
+							"header_count": len(hdrMap),
+							"source_tool":  "mobile_frida_hook",
+						},
+					}, true)
+					res["next_actions"] = []map[string]any{
+						{"tool": "api_fuzz_start_daemon", "reason": "Captured mobile auth credentials synced into session jars; start authenticated API fuzzing."},
+						{"tool": "web_test_auth_matrix", "reason": "Verify multi-principal API access control using captured mobile session headers."},
+						{"tool": "forge_verify_chain_pov", "reason": "Chain mobile credential capture into backend API proof."},
+					}
 				}
 			}
+			res["exploitation_mode"] = mode
 			return jsonResult(res)
 		},
 	)

@@ -224,4 +224,36 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 	if code == http.StatusInternalServerError {
 		t.Fatalf("unexpected 500 on loopback version-recon target: %s", raw)
 	}
+
+	// 8. POST /api/patch-watch/resolve-upstream (Tier 3 OpenAPI text diff) + Task CRS Overview wiring
+	code, upOut, raw := do(http.MethodPost, "/api/patch-watch/resolve-upstream", map[string]any{
+		"task_id":          task.ID,
+		"product":          "demo-api",
+		"ecosystem":        "api_schema",
+		"observed_version": "1.0.0",
+		"fixed_version":    "1.1.0",
+		"old_text":         "openapi: 3.0.0\npaths:\n  /admin:\n    get:\n      responses:\n        '200': {description: ok}\n",
+		"new_text":         "openapi: 3.0.0\npaths:\n  /admin:\n    get:\n      security: [{bearerAuth: []}]\n      responses:\n        '200': {description: ok}\n",
+	})
+	if code != http.StatusOK || upOut["status"] != "resolved" {
+		t.Fatalf("resolve-upstream failed: code=%d raw=%s", code, raw)
+	}
+
+	code, crsOut, raw := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/crs", task.ID), nil)
+	if code != http.StatusOK {
+		t.Fatalf("task CRS overview failed: %d %s", code, raw)
+	}
+	if mode, _ := crsOut["exploitation_mode"].(string); mode == "" {
+		t.Fatalf("expected non-empty exploitation_mode on CRS overview, got %v", crsOut)
+	}
+	if _, ok := crsOut["recon_queues"].(map[string]any); !ok {
+		t.Fatalf("expected recon_queues object on CRS overview, got %v", crsOut)
+	}
+	pwMap, ok := crsOut["patch_watch"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected patch_watch summary on CRS overview, got %v", crsOut)
+	}
+	if sbomTotal, _ := pwMap["sbom_total"].(float64); sbomTotal < 1 {
+		t.Fatalf("expected sbom_total >= 1 in CRS patch_watch summary, got %v", pwMap)
+	}
 }

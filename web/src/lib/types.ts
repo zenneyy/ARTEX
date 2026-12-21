@@ -3770,6 +3770,22 @@ export interface TaskCRSOverview {
   primitives: CRSPrimitive[];
   blackboard: CRSBlackboardSnapshot;
   ooda: CRSOODADecision;
+  exploitation_mode?: ExploitationMode;
+  recon_queues?: {
+    pending_endpoints: number;
+    pending_js_bundles: number;
+    pending_binaries: number;
+    pending_mobile_targets: number;
+    pending_cloud_surfaces: number;
+    pending_auth_artifacts: number;
+  };
+  patch_watch?: {
+    sources_total: number;
+    sources_enabled: number;
+    sbom_total: number;
+    unpatched_sbom_count: number;
+    pending_patch_diffs: number;
+  };
   fuzz_sessions: CRSFuzzTelemetry[];
   api_fuzz_sessions?: CRSAPIFuzzTelemetry[];
   active_sandboxes: number;

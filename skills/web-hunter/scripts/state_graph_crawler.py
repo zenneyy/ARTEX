@@ -42,7 +42,8 @@ try:
 except ImportError:
     HAS_PLAYWRIGHT = False
 
-# Trap 1: Destructive Action Blacklist - never traverse edges matching these patterns
+# Trap 1: Destructive Action Blacklist - never log out; gate business mutations by ARTEX_PROGRAM_EXPLOITATION_MODE
+SESSION_LOGOUT_PATTERNS = re.compile(r"(log\s*out|sign\s*out)", re.IGNORECASE)
 DESTRUCTIVE_PATTERNS = re.compile(
     r"(log\s*out|sign\s*out|delete|destroy|revoke|leave|cancel\s*sub|deactivate|remove|purge|wipe|terminate)",
     re.IGNORECASE
@@ -275,8 +276,12 @@ class StateGraphCrawler:
             pass
 
     def is_destructive_action(self, label: str, selector: str = "", action_url: str = "") -> bool:
-        """Check if action matches destructive patterns (Trap 1)."""
+        """Check if action matches destructive patterns; unlock business mutations in maximum_destructive mode while always preserving session login."""
         combined = f"{label} {selector} {action_url}".lower()
+        if SESSION_LOGOUT_PATTERNS.search(combined):
+            return True
+        if os.environ.get("ARTEX_PROGRAM_EXPLOITATION_MODE", "").strip().lower() == "maximum_destructive":
+            return False
         return bool(DESTRUCTIVE_PATTERNS.search(combined))
 
     def run(self) -> dict:

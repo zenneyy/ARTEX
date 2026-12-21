@@ -43,6 +43,19 @@ export default function PatchWatchPage() {
   const [diffText, setDiffText] = React.useState("");
   const [adhocFindings, setAdhocFindings] = React.useState<PatchSemanticFinding[]>([]);
 
+  // 3-Tier Upstream Patch Resolver (Tier1 CVE/GHSA, Tier2 Registry, Tier3 Artifact/APK/IaC/OpenAPI)
+  const [upProduct, setUpProduct] = React.useState("");
+  const [upEcosystem, setUpEcosystem] = React.useState("auto");
+  const [upObservedVer, setUpObservedVer] = React.useState("");
+  const [upFixedVer, setUpFixedVer] = React.useState("");
+  const [upCVEs, setUpCVEs] = React.useState("");
+  const [upTargetURL, setUpTargetURL] = React.useState("");
+  const [upOldFile, setUpOldFile] = React.useState("");
+  const [upNewFile, setUpNewFile] = React.useState("");
+  const [upTaskID, setUpTaskID] = React.useState("");
+  const [upResolving, setUpResolving] = React.useState(false);
+  const [upResult, setUpResult] = React.useState<Record<string, unknown> | null>(null);
+
   // Execution target for selected event
   const [execTargetURL, setExecTargetURL] = React.useState("");
   const [execPatchStatus, setExecPatchStatus] = React.useState("unknown");
@@ -139,6 +152,40 @@ export default function PatchWatchPage() {
       await onSelectEvent(id);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "执行失败");
+    }
+  }
+
+  async function onResolveUpstream(e: React.FormEvent) {
+    e.preventDefault();
+    if (!upProduct.trim()) {
+      toast.error("请填写组件/插件/包名 (product)");
+      return;
+    }
+    setUpResolving(true);
+    try {
+      const cves = upCVEs
+        .split(/[,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const tid = Number(upTaskID);
+      const res = await api.resolveUpstreamPatchDiff({
+        task_id: Number.isFinite(tid) && tid > 0 ? tid : undefined,
+        product: upProduct.trim(),
+        ecosystem: upEcosystem === "auto" ? undefined : upEcosystem,
+        observed_version: upObservedVer.trim() || undefined,
+        fixed_version: upFixedVer.trim() || undefined,
+        cve_ids: cves.length > 0 ? cves : undefined,
+        target_base_url: upTargetURL.trim() || undefined,
+        old_file: upOldFile.trim() || undefined,
+        new_file: upNewFile.trim() || undefined,
+      });
+      setUpResult(res);
+      toast.success(`解析完成：${String(res.resolution_tier ?? res.status ?? "resolved")}`);
+      await loadAll();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "上游补丁解析失败");
+    } finally {
+      setUpResolving(false);
     }
   }
 
@@ -451,6 +498,80 @@ export default function PatchWatchPage() {
           <Card>
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base">
+                <Radar className="size-4" /> 三层上游补丁差分自动解析器 (Tier 1 CVE/GHSA · Tier 2 WP/npm/PyPI · Tier 3 OpenAPI/IaC/K8s/APK)
+              </CardTitle>
+              <CardDescription>
+                自动从 vulnintel 关联 CVE/GHSA 或官方包仓库/双版本上传产物提取修复前后差异，写入差分事件并生成 Draft A / Draft B。
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <form onSubmit={onResolveUpstream} className="grid grid-cols-1 gap-3 md:grid-cols-4">
+                <div>
+                  <Label>组件/包名 (product)</Label>
+                  <Input placeholder="contact-form-7 / lodash / com.app" value={upProduct} onChange={(e) => setUpProduct(e.target.value)} required />
+                </div>
+                <div>
+                  <Label>生态 (ecosystem)</Label>
+                  <Select value={upEcosystem} onValueChange={setUpEcosystem}>
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">auto 自动推断</SelectItem>
+                      <SelectItem value="wp_plugin">wp_plugin (WordPress)</SelectItem>
+                      <SelectItem value="npm">npm (Node/JS)</SelectItem>
+                      <SelectItem value="pypi">pypi (Python)</SelectItem>
+                      <SelectItem value="git_repo">git_repo</SelectItem>
+                      <SelectItem value="api_schema">api_schema (OpenAPI/GraphQL)</SelectItem>
+                      <SelectItem value="cloud_iac">cloud_iac (Terraform/IAM)</SelectItem>
+                      <SelectItem value="k8s">k8s (YAML)</SelectItem>
+                      <SelectItem value="android_apk">android_apk (.apk/.aab/Manifest)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div>
+                  <Label>当前观测版本 (old)</Label>
+                  <Input placeholder="e.g. 5.8.0" value={upObservedVer} onChange={(e) => setUpObservedVer(e.target.value)} />
+                </div>
+                <div>
+                  <Label>对比/修复版本 (new, 可选)</Label>
+                  <Input placeholder="留空取官方最新稳定版" value={upFixedVer} onChange={(e) => setUpFixedVer(e.target.value)} />
+                </div>
+                <div className="md:col-span-2">
+                  <Label>关联 CVE 列表（可选，逗号分隔）</Label>
+                  <Input placeholder="CVE-2024-xxxx, CVE-2025-yyyy" value={upCVEs} onChange={(e) => setUpCVEs(e.target.value)} />
+                </div>
+                <div>
+                  <Label>目标 Base URL（可选）</Label>
+                  <Input placeholder="https://target.example.com" value={upTargetURL} onChange={(e) => setUpTargetURL(e.target.value)} />
+                </div>
+                <div>
+                  <Label>关联任务 ID（Tier3 文件路径必需）</Label>
+                  <Input type="number" placeholder="0" value={upTaskID} onChange={(e) => setUpTaskID(e.target.value)} />
+                </div>
+                <div className="md:col-span-2">
+                  <Label>Tier 3 旧版文件（uploads 或任务内相对路径）</Label>
+                  <Input placeholder="uploads/app-v1.apk 或 uploads/openapi-v1.yaml" value={upOldFile} onChange={(e) => setUpOldFile(e.target.value)} />
+                </div>
+                <div className="md:col-span-2">
+                  <Label>Tier 3 新版文件（uploads 或任务内相对路径）</Label>
+                  <Input placeholder="uploads/app-v2.apk 或 uploads/openapi-v2.yaml" value={upNewFile} onChange={(e) => setUpNewFile(e.target.value)} />
+                </div>
+                <div className="md:col-span-4 flex justify-end">
+                  <Button type="submit" disabled={upResolving}>
+                    <GitCompare className="mr-1.5 size-4" /> {upResolving ? "正在解析上游差异..." : "执行 Tier 1/2/3 上游解析"}
+                  </Button>
+                </div>
+              </form>
+              {upResult && (
+                <pre className="max-h-60 overflow-auto rounded-md bg-muted/40 p-3 font-mono text-[11px]">
+                  {JSON.stringify(upResult, null, 2)}
+                </pre>
+              )}
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
                 <GitCompare className="size-4" /> 粘贴 Unified Diff 执行前后语义分析
               </CardTitle>
             </CardHeader>
@@ -462,6 +583,8 @@ export default function PatchWatchPage() {
                     <SelectItem value="web_plugin">Web / JS / PHP / Py</SelectItem>
                     <SelectItem value="git_repo">Git Repo</SelectItem>
                     <SelectItem value="cloud_iac">Cloud IaC / IAM / K8s</SelectItem>
+                    <SelectItem value="api_schema">API Schema</SelectItem>
+                    <SelectItem value="android_apk">Android APK</SelectItem>
                   </SelectContent>
                 </Select>
                 <Button onClick={() => void onRunAdhocDiff()}>分析 Delta & 生成草案</Button>

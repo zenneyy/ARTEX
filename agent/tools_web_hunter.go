@@ -504,6 +504,12 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 						queuedEndpoints++
 					}
 					forwardedFuzz += fwd
+					lowRoute := strings.ToLower(routeStr)
+					if (strings.HasSuffix(lowRoute, ".apk") || strings.HasSuffix(lowRoute, ".aab")) && t.CRSRuntime() != nil {
+						if ok, _ := t.checkTaskScope(routeStr); ok {
+							t.CRSRuntime().QueueMobileTarget(CRSMobileTarget{URL: routeStr, Source: "web_crawl_spa"})
+						}
+					}
 				}
 			}
 
@@ -519,6 +525,10 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				"forwarded_to_fuzzers":  forwardedFuzz,
 				"manifest_file":         in.OutJSON,
 				"registered_primitives": registeredPrimitives,
+				"next_actions": []map[string]any{
+					{"tool": "target_version_recon", "targets": []string{in.URL}, "reason": "Extract framework/CMS plugins, JS bundles, OpenAPI specs, and match CVEs/Tier1 patches."},
+					{"tool": "api_fuzz_start_daemon", "reason": "Fuzz newly discovered SPA endpoints & routes."},
+				},
 			})
 		},
 	)
@@ -1566,6 +1576,31 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 					cookies = resolveAuthStorageState(envState)
 				}
 			}
+			if cookies == "" {
+				if rt := t.CRSRuntime(); rt != nil {
+					var crsCookies []map[string]any
+					for _, art := range rt.PeekAuthArtifacts() {
+						if art.Kind != "cookie" || strings.TrimSpace(art.Value) == "" {
+							continue
+						}
+						for _, part := range strings.Split(art.Value, ";") {
+							k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+							if ok && strings.TrimSpace(k) != "" {
+								crsCookies = append(crsCookies, map[string]any{
+									"name":  strings.TrimSpace(k),
+									"value": strings.TrimSpace(v),
+									"url":   in.URL,
+								})
+							}
+						}
+					}
+					if len(crsCookies) > 0 {
+						if rawC, cerr := json.Marshal(crsCookies); cerr == nil {
+							cookies = string(rawC)
+						}
+					}
+				}
+			}
 			if cookies != "" {
 				args = append(args, "--cookies", cookies)
 			}
@@ -1599,6 +1634,7 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				args = append(args, "--totp-secret", strings.TrimSpace(in.TOTPSecret))
 			}
 
+			mode := t.EffectiveExploitationMode()
 			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, in.MaxStates*3)
 			if err != nil {
 				return jsonResult(map[string]any{
@@ -1642,6 +1678,12 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 					queuedEndpoints++
 				}
 				forwardedFuzz += fwd
+				lowAPI := strings.ToLower(apiURL)
+				if (strings.HasSuffix(lowAPI, ".apk") || strings.HasSuffix(lowAPI, ".aab")) && t.CRSRuntime() != nil {
+					if ok, _ := t.checkTaskScope(apiURL); ok {
+						t.CRSRuntime().QueueMobileTarget(CRSMobileTarget{URL: apiURL, Source: "web_crawl_state_graph"})
+					}
+				}
 
 				prim := t.persistPrimitive(in.AssetID, Primitive{
 					Class:      ClassInfoLeak,
@@ -1675,6 +1717,8 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 			return jsonResult(map[string]any{
 				"status":                    "success",
 				"target":                    graphData.Target,
+				"exploitation_mode":         mode,
+				"destructive_edges_allowed": mode == db.ExploitationModeMaximumDestructive,
 				"total_states":              graphData.TotalStates,
 				"total_transitions":         graphData.TotalTransitions,
 				"total_api_endpoints":       graphData.TotalAPIEndpoints,
@@ -1683,6 +1727,11 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				"queued_crs_endpoints":      queuedEndpoints,
 				"forwarded_to_fuzzers":      forwardedFuzz,
 				"registered_api_primitives": len(registeredPrimitives),
+				"next_actions": []map[string]any{
+					{"tool": "target_version_recon", "targets": []string{in.URL}, "reason": "Inspect stack/plugin/API versions and resolve upstream security diffs."},
+					{"tool": "api_fuzz_start_daemon", "reason": "Fuzz newly discovered state-graph API transitions."},
+					{"tool": "web_test_auth_matrix", "reason": "Test state-graph endpoints across user roles for BOLA/BFLA."},
+				},
 			})
 		},
 	)
@@ -1962,9 +2011,23 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				}
 			}
 
-			return jsonResult(map[string]any{
+			var ssrfNextActions []map[string]any
+			if len(registeredPrimitives) > 0 || len(oobHits) > 0 {
+				if rt := t.CRSRuntime(); rt != nil && len(rt.PeekAuthArtifacts()) > 0 {
+					ssrfNextActions = append(ssrfNextActions,
+						map[string]any{"tool": "cloud_audit_surface", "reason": "Harvested cloud/IMDS credentials are loaded into CRSRuntime; enumerate IAM roles & buckets."},
+						map[string]any{"tool": "k8s_surface_audit", "reason": "Check Kubernetes control-plane & service-account permissions if K8s tokens were captured."},
+					)
+				}
+				ssrfNextActions = append(ssrfNextActions,
+					map[string]any{"tool": "post_exploit_handoff", "domain": "cloud_k8s", "target_url": in.URL, "reason": "Evaluate scoped post-exploitation pivots from SSRF findings."},
+					map[string]any{"tool": "forge_verify_chain_pov", "reason": "Synthesize deterministic multi-hop SSRF->Cloud chain PoV."},
+				)
+			}
+			ssrfRes := map[string]any{
 				"status":                     "success",
 				"target":                     reportData.Target,
+				"exploitation_mode":          t.EffectiveExploitationMode(),
 				"total_exploitable_findings": reportData.TotalExploitableFindings,
 				"findings":                   reportData.Findings,
 				"blind_oob_canary":           reportData.BlindOOBCanary,
@@ -1972,7 +2035,11 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				"oob_hits":                   oobHits,
 				"output_path":                in.OutJSON,
 				"registered_primitives":      len(registeredPrimitives),
-			})
+			}
+			if len(ssrfNextActions) > 0 {
+				ssrfRes["next_actions"] = ssrfNextActions
+			}
+			return jsonResult(ssrfRes)
 		},
 	)
 }

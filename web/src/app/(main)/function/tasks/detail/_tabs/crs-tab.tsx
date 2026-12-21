@@ -29,6 +29,7 @@ import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { getExploitationModeMeta } from "@/lib/exploitation-mode";
 import type { CRSBountyPolicy, CRSBurpStatus, PlaywrightSavedState, TaskCRSOverview } from "@/lib/types";
 
 const BREAKTHROUGH_STRATEGIES = [
@@ -234,6 +235,9 @@ export function CRSTab({ taskId }: { taskId: string }) {
 
   const primitives = data?.primitives ?? [];
   const bb = data?.blackboard;
+  const rq = data?.recon_queues;
+  const pwSummary = data?.patch_watch;
+  const expModeMeta = data?.exploitation_mode ? getExploitationModeMeta(data.exploitation_mode) : null;
   const totalPrimitives = bb?.total_primitives ?? primitives.length;
   const primitivesByClass = bb?.primitives_by_class ?? bb?.primitive_summary ?? {};
   const recommendedSpecialists = bb?.recommended_specialists ?? [];
@@ -341,6 +345,25 @@ export function CRSTab({ taskId }: { taskId: string }) {
                       {cls}: {cnt}
                     </Badge>
                   ))}
+                </div>
+              )}
+              {(expModeMeta || rq || pwSummary) && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {expModeMeta && (
+                    <Badge variant={expModeMeta.badgeVariant} className="text-[10px]">
+                      模态: {expModeMeta.shortLabel}
+                    </Badge>
+                  )}
+                  {pwSummary && (pwSummary.unpatched_sbom_count > 0 || pwSummary.pending_patch_diffs > 0 || pwSummary.sources_enabled > 0) && (
+                    <Badge variant={pwSummary.pending_patch_diffs > 0 || pwSummary.unpatched_sbom_count > 0 ? "destructive" : "outline"} className="font-mono text-[10px]">
+                      PatchWatch: 源{pwSummary.sources_enabled}/{pwSummary.sources_total} · 未修SBOM {pwSummary.unpatched_sbom_count} · 待验证Diff {pwSummary.pending_patch_diffs}
+                    </Badge>
+                  )}
+                  {rq && (rq.pending_endpoints > 0 || rq.pending_js_bundles > 0 || rq.pending_binaries > 0 || rq.pending_mobile_targets > 0 || rq.pending_cloud_surfaces > 0 || rq.pending_auth_artifacts > 0) && (
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      待测队列 EP:{rq.pending_endpoints} JS:{rq.pending_js_bundles} Bin:{rq.pending_binaries} APK:{rq.pending_mobile_targets} Cloud:{rq.pending_cloud_surfaces} Auth:{rq.pending_auth_artifacts}
+                    </Badge>
+                  )}
                 </div>
               )}
             </div>

@@ -103,6 +103,11 @@ func (t *ToolSet) apiReconHarvestStatic() actool.CoreTool {
 				"harvested_auth":      harvestedAuth,
 				"harvested_tech":      harvestedTech,
 				"output":              string(out),
+				"next_actions": []map[string]any{
+					{"tool": "api_recon_route_perm_tree", "js_dir": outDir, "base_url": in.URL, "reason": "Reconstruct frontend admin/RBAC routes from harvested bundles."},
+					{"tool": "target_version_recon", "targets": []string{in.URL}, "reason": "Check detected frameworks/JS bundles against vulnintel."},
+					{"tool": "api_fuzz_start_daemon", "reason": "Launch API FuzzBrain across newly queued static endpoints."},
+				},
 			}
 			if runErr != nil {
 				res["error"] = runErr.Error()
@@ -210,6 +215,11 @@ func (t *ToolSet) apiReconSpiderMPA() actool.CoreTool {
 				"harvested_auth":      harvestedAuth,
 				"harvested_tech":      harvestedTech,
 				"output":              string(out),
+				"next_actions": []map[string]any{
+					{"tool": "api_recon_route_perm_tree", "js_dir": outDir, "base_url": in.URL, "reason": "Reconstruct frontend admin/RBAC routes from harvested bundles."},
+					{"tool": "target_version_recon", "targets": []string{in.URL}, "reason": "Check detected frameworks/JS bundles against vulnintel."},
+					{"tool": "api_fuzz_start_daemon", "reason": "Launch API FuzzBrain across newly queued static endpoints."},
+				},
 			}
 			if runErr != nil {
 				res["error"] = runErr.Error()
@@ -230,6 +240,7 @@ func (t *ToolSet) apiReconRoutePermTree() actool.CoreTool {
 			"out_dir":     str("可选：输出目录（默认与 js_dir 同级或 runDir/api_recon_perm_tree）"),
 			"role":        str("可选：权限树Stub角色标识（默认 SUPER_ADMIN）"),
 			"config_json": str("可选：同时补丁写入的 config.json 路径"),
+			"base_url":    str("可选：授权目标基地址；若提供则将 route_map/permissions_tree 中的相对路由规范化入库并向 PrimitiveGraph 写入特权 BFLA/IDOR 原语"),
 		}, "js_dir"),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -237,6 +248,7 @@ func (t *ToolSet) apiReconRoutePermTree() actool.CoreTool {
 				OutDir     string `json:"out_dir"`
 				Role       string `json:"role"`
 				ConfigJSON string `json:"config_json"`
+				BaseURL    string `json:"base_url"`
 			}
 			if err := json.Unmarshal(raw, &in); err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
@@ -274,16 +286,136 @@ func (t *ToolSet) apiReconRoutePermTree() actool.CoreTool {
 			if rt := t.CRSRuntime(); rt != nil {
 				harvestedEndpoints, harvestedAuth, harvestedTech = rt.HarvestReconArtifacts(outDir, t.reconScopeChecker(ctx))
 			}
+			normalizedRoutesIngested := 0
+			privilegedPrimitives := 0
+			baseURL := strings.TrimSpace(in.BaseURL)
+			if baseURL != "" {
+				if ok, _ := t.checkTaskScope(baseURL); ok {
+					baseParsed, perr := url.Parse(baseURL)
+					if perr != nil {
+						baseParsed = nil
+					}
+					seenNorm := map[string]bool{}
+					ingestRel := func(relPath, roleHint string) {
+						relPath = strings.TrimSpace(relPath)
+						if relPath == "" {
+							return
+						}
+						fullURL := relPath
+						if baseParsed != nil && !strings.HasPrefix(strings.ToLower(relPath), "http://") && !strings.HasPrefix(strings.ToLower(relPath), "https://") {
+							if ref, rerr := url.Parse(relPath); rerr == nil {
+								fullURL = baseParsed.ResolveReference(ref).String()
+							} else {
+								fullURL = strings.TrimRight(baseURL, "/") + "/" + strings.TrimLeft(relPath, "/")
+							}
+						}
+						if seenNorm[fullURL] {
+							return
+						}
+						seenNorm[fullURL] = true
+						if _, qOK, _ := t.ingestDiscoveredEndpoint(ctx, fullURL, http.MethodGet, "api_recon_route_perm_tree", nil, false, baseURL); qOK {
+							normalizedRoutesIngested++
+						}
+						lowPath := strings.ToLower(fullURL + " " + roleHint)
+						if strings.Contains(lowPath, "admin") || strings.Contains(lowPath, "internal") || strings.Contains(lowPath, "manage") || strings.Contains(lowPath, "role") || strings.Contains(lowPath, "super") {
+							if t.PrimitiveGraph() != nil {
+								t.persistPrimitive(0, Primitive{
+									Class:      ClassAuthBypass,
+									Name:       fmt.Sprintf("Frontend Privileged Route Discovered: %s", fullURL),
+									Confidence: "inferred",
+									SourceNode: t.ownerNode,
+									Yields: []Capability{
+										{Type: "API_ENDPOINT", Key: "GET", Value: fullURL},
+										{Type: "PRIVILEGED_ROUTE", Key: "RBAC_CANDIDATE", Value: fullURL},
+									},
+									Context: map[string]any{
+										"url":         fullURL,
+										"role_hint":   roleHint,
+										"source_tool": "api_recon_route_perm_tree",
+									},
+								}, false)
+								privilegedPrimitives++
+							}
+						}
+					}
+					if rawMap, err := os.ReadFile(filepath.Join(outDir, "route_map.json")); err == nil {
+						var doc map[string]any
+						if json.Unmarshal(rawMap, &doc) == nil {
+							for key, val := range doc {
+								if entry, ok := val.(map[string]any); ok {
+									u, _ := entry["link"].(string)
+									if u == "" {
+										u, _ = entry["url"].(string)
+									}
+									if u == "" {
+										u, _ = entry["path"].(string)
+									}
+									r, _ := entry["role"].(string)
+									ingestRel(u, r)
+								} else if strings.HasPrefix(key, "/") {
+									ingestRel(key, "")
+								}
+							}
+						}
+					}
+					if rawPerm, err := os.ReadFile(filepath.Join(outDir, "permissions_tree.json")); err == nil {
+						var arr []any
+						if json.Unmarshal(rawPerm, &arr) == nil {
+							var walk func([]any)
+							walk = func(nodes []any) {
+								for _, rn := range nodes {
+									m, _ := rn.(map[string]any)
+									if m == nil {
+										continue
+									}
+									r, _ := m["role"].(string)
+									for _, fk := range []string{"url", "path", "link", "route"} {
+										if u, _ := m[fk].(string); u != "" {
+											ingestRel(u, r)
+										}
+									}
+									if ch, ok := m["children"].([]any); ok {
+										walk(ch)
+									}
+								}
+							}
+							walk(arr)
+						} else {
+							var doc map[string]any
+							if json.Unmarshal(rawPerm, &doc) == nil {
+								if entries, ok := doc["entries"].(map[string]any); ok {
+									for _, val := range entries {
+										if entry, ok := val.(map[string]any); ok {
+											u, _ := entry["url"].(string)
+											if u == "" {
+												u, _ = entry["path"].(string)
+											}
+											r, _ := entry["role"].(string)
+											ingestRel(u, r)
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 			res := map[string]any{
-				"js_dir":               jsDir,
-				"out_dir":              outDir,
-				"route_map_exists":     fileExists(filepath.Join(outDir, "route_map.json")),
-				"perm_tree_exists":     fileExists(filepath.Join(outDir, "permissions_tree.json")),
-				"harvested_endpoints":  harvestedEndpoints,
-				"harvested_auth":       harvestedAuth,
-				"harvested_tech":       harvestedTech,
-				"extract_route_output": string(routeOut),
-				"build_perm_output":    string(permOut),
+				"js_dir":                     jsDir,
+				"out_dir":                    outDir,
+				"route_map_exists":           fileExists(filepath.Join(outDir, "route_map.json")),
+				"perm_tree_exists":           fileExists(filepath.Join(outDir, "permissions_tree.json")),
+				"harvested_endpoints":        harvestedEndpoints,
+				"harvested_auth":             harvestedAuth,
+				"harvested_tech":             harvestedTech,
+				"normalized_routes_ingested": normalizedRoutesIngested,
+				"privileged_primitives":      privilegedPrimitives,
+				"extract_route_output":       string(routeOut),
+				"build_perm_output":          string(permOut),
+				"next_actions": []map[string]any{
+					{"tool": "web_test_auth_matrix", "reason": "Test extracted privileged/admin frontend routes across multiple user roles for BFLA/IDOR."},
+					{"tool": "api_fuzz_start_daemon", "reason": "Fuzz newly normalized API routes discovered from JS bundles."},
+				},
 			}
 			if routeErr != nil || permErr != nil {
 				res["errors"] = fmt.Sprintf("route=%v perm=%v", routeErr, permErr)

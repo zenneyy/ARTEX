@@ -153,21 +153,39 @@ func (s *Server) patchWatchStore() *db.PatchWatchStore {
 }
 
 func (s *Server) buildPatchToolSet(taskID int64) *agent.ToolSet {
-	ts := agent.NewToolSet(nil, "patch-watch")
+	var expStore *db.ExplorationStore
+	if s.m != nil && taskID > 0 {
+		if task, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && task != nil {
+			expStore = task.Store
+		}
+	}
+	ts := agent.NewToolSet(expStore, "patch-watch")
+	ts.SetTaskID(taskID)
 	if s.m != nil {
-		ts.SetAssetStore(s.m.Assets(), s.m.pg.Companies())
+		if s.m.pg != nil {
+			ts.SetAssetStore(s.m.Assets(), s.m.pg.Companies())
+			if taskID > 0 {
+				if prof, found, err := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(taskID, 10)); err == nil && found && prof != nil {
+					ts.SetProgramProfile(prof)
+				}
+			}
+		} else {
+			ts.SetAssetStore(s.m.Assets(), nil)
+		}
 		if ps := s.m.PrimitiveStore(); ps != nil {
 			ts.SetPrimitiveStore(ps)
 		}
-		if s.m.pg != nil && taskID > 0 {
-			if prof, found, err := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(taskID, 10)); err == nil && found && prof != nil {
-				ts.SetProgramProfile(prof)
-			}
+		if taskID > 0 {
+			s.hydrateTaskCRSSettings(taskID)
+			ts.AttachCRSRuntime(agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore()))
 		}
 	}
-	ts.SetTaskID(taskID)
 	if s.dataDir != "" {
-		ts.SetRunDir(filepath.Join(s.dataDir, "patch_watch_runs"))
+		if taskID > 0 {
+			ts.SetRunDir(filepath.Join(s.dataDir, "tasks", strconv.FormatInt(taskID, 10)))
+		} else {
+			ts.SetRunDir(filepath.Join(s.dataDir, "patch_watch_runs"))
+		}
 	}
 	return ts
 }
@@ -954,6 +972,27 @@ func (s *Server) taskVersionRecon(w http.ResponseWriter, r *http.Request) {
 	ts := s.buildPatchToolSet(taskID)
 	out, isErr, cerr := ts.CallPatchTool(s.withPatchPathPolicy(r.Context(), taskID), "target_version_recon", raw)
 	if cerr != nil || isErr {
+		writeErr(w, 400, out)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, _ = w.Write([]byte(out))
+}
+
+func (s *Server) resolveUpstreamPatchDiff(w http.ResponseWriter, r *http.Request) {
+	var raw json.RawMessage
+	if err := decode(r, &raw); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	var peek struct {
+		TaskID int64 `json:"task_id"`
+	}
+	_ = json.Unmarshal(raw, &peek)
+	ts := s.buildPatchToolSet(peek.TaskID)
+	out, isErr, err := ts.CallPatchTool(s.withPatchPathPolicy(r.Context(), peek.TaskID), "patch_resolve_upstream_diff", raw)
+	if err != nil || isErr {
 		writeErr(w, 400, out)
 		return
 	}

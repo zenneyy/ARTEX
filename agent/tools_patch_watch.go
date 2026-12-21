@@ -390,6 +390,8 @@ func (t *ToolSet) CallPatchTool(ctx context.Context, toolName string, raw json.R
 		tool = t.patchDraftExploits()
 	case "target_version_recon":
 		tool = t.targetVersionRecon()
+	case "patch_resolve_upstream_diff":
+		tool = t.patchResolveUpstreamDiff()
 	case "patch_execute_loop":
 		tool = t.patchExecuteLoop()
 	case "post_exploit_handoff":

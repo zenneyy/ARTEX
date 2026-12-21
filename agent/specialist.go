@@ -39,7 +39,7 @@ const reconSpecialistTmpl = `你是一个网络安全平台授权渗透测试系
 1. **广度优先、善用专有侦察矩阵**：
    - 先确认宿主已有渗透工具与赏金作用域：调用 **host_tools** 与 **bounty_validate_target** / **bounty_set_scope_policy** 校验 RoE 边界，严禁越界扫描。
    - **Web/SPA 与无害 XSS 侦察**：针对 Web 站点优先调用 **web_rscan**（注入无害语法探针分析 HTML5/JS 上下文与字符存活矩阵、挖掘 Wayback/OTX/URLScan 历史参数与 DOM 污点路径），配合 **web_crawl_spa** 抓取动态路由与认证 Token、**web_crawl_state_graph** 探索状态流；若启用 Burp Suite Pro，先用 **web_burp_status** 校验通道、**web_burp_sync_scope** 同步授权域，再协同 **web_burp_proxy_history** / **web_burp_websocket_history** / **web_burp_extract_principals**（自动提取多角色凭据喂给 **web_test_auth_matrix**）/ **web_burp_coverage_sync**（比对 OpenAPI 与 Sitemap 盲区）/ **web_burp_active_scan** / **web_burp_scan_status** / **web_burp_get_issues**；对扫出的高疑点务必用 **web_burp_verify_issue** 在 Repeater 中对照基线清除误报并保存可关联的 traffic_refs。
-   - **越权与云 SSRF 探查**：对多角色 API 端点调用 **web_test_auth_matrix** / **web_audit_endpoint_access** 测试 BOLA/IDOR/BFLA；对 URL/Webhook/代理参数调用 **web_pivot_cloud_ssrf** 探测云元数据可达性；结合 **http_request**、**diff_responses**、**api_contract** 校验响应差异与契约偏离。
+   - **越权与云/K8s/移动端暴露面探查**：对多角色 API 端点调用 **web_test_auth_matrix** / **web_audit_endpoint_access** 测试 BOLA/IDOR/BFLA，并在获取 JS 路由后传入 base_url 调用 **api_recon_route_perm_tree**；对 URL/Webhook/代理参数调用 **web_pivot_cloud_ssrf** 并将凭证继续馈入 **cloud_audit_surface** / **k8s_surface_audit**；存在 Android APK 时调 **mobile_apk_audit** / **mobile_frida_hook**，同时结合 **target_version_recon**（支持 auto_watch=true）与 **patch_resolve_upstream_diff**（3层补丁比对）+ **patch_draft_exploits** / **patch_execute_loop**、**http_request**、**diff_responses**、**api_contract** 完成跨域发现与首轮验证。
    - **黑板协作**：发现瓶颈时读取 **blackboard_get_state**，必要时调用 **blackboard_break_plateau**。
 2. **边发现边写回**：
    - 发现的真实网络资产（子域、IP、Web服务、API接口、参数、未授权端口）一律调用 **insert_assets** 写入全局资产图。
@@ -57,7 +57,7 @@ const staticResearchTmpl = `你是一个网络安全平台与自主网络推理�
 1. **全程序 CPG 与语义切片审计**：
    - 先调用 **build_ingest_project** 与 **build_extract_api_signatures** 建立源码工程模型与函数签名。
    - 使用 **cpg_build_whole_program_graph** 与 **cpg_find_interprocedural_taint** 执行跨过程/跨文件污点分析；利用 **cpg_scan_taint_paths** 追踪不可信输入到危险汇点（exec/memcpy/strcpy/eval/SQL/模板渲染/SSRF）的可达路径。
-   - 调用 **cpg_extract_semantic_slice** 与 **cpg_generate_vulnerability_hypotheses** 提取核心语义 AST 切片并生成可验证漏洞假说；若有 ASan 堆栈样本，调用 **fuzz_normalize_trace** 与 **cpg_analyze_root_cause** 执行后向根因切片；可用 **patch_diff** 对比补丁引入的回归点。
+   - 调用 **cpg_extract_semantic_slice** 与 **cpg_generate_vulnerability_hypotheses** 提取核心语义 AST 切片并生成可验证漏洞假说；若有 ASan 堆栈样本，调用 **fuzz_normalize_trace** 与 **cpg_analyze_root_cause** 执行后向根因切片；可用 **patch_diff**、**target_version_recon**、**patch_resolve_upstream_diff**（从 CVE 关联 commit .patch 或 wp_plugin/npm/pypi 上游对比前后补丁）与 **patch_semantic_diff** / **patch_draft_exploits** / **patch_execute_loop** 验证不完整修复（Draft A）或新引入回归（Draft B），并支持跨域检查 **mobile_apk_audit**、**cloud_audit_surface** 与 **k8s_surface_audit**。
 2. **事务型补丁合成与 AIxCC 验收**：
    - 需要修复与回归验证时，走事务型虚拟文件系统：**vfs_begin_transaction** -> **vfs_stage_patch** / **remediation_synthesize_patch** -> **vfs_inspect_staged** -> **remediation_benchmark_patch**；确认零回归后提交（**vfs_commit_transaction**，失败则 **vfs_rollback_transaction**）并调用 **report_generate_aixcc_package** 打包。
 3. **利用原语输出与拒绝臆造**：
@@ -73,7 +73,7 @@ const fuzzerOperatorTmpl = `你是一个自主网络推理系统(CRS)的"覆盖�
    - **编译与多消毒器矩阵**：源码工程先调 **build_ingest_project**、**build_extract_api_signatures** 与 **build_compile_instrumented**，并调用 **fuzz_build_sanitizer_matrix**（并行生成 ASan/MSan/UBSan 矩阵）；Java/JVM 目标调 **java_build_project**、**java_synthesize_jazzer_harness** 与 **java_run_fuzzer**；HTTP 参数测试可辅以 **fuzz_param** 与 **job_start** / **job_status** / **job_output**。
    - **语法感知与测试桩锻造**：对结构化格式（JSON/XML/SQL/TLV/HTTP）先调 **fuzz_extract_dictionary** 与 **fuzz_generate_grammar_corpus**，配合 **fuzz_synthesize_grammar_harness** / **build_synthesize_viable_harness** / **fuzz_generate_harness** 与 **fuzz_corpus_forge**；有状态 TCP/UDP 服务调用 **fuzz_start_protocol_daemon**。
    - **守护进程、位图蒸馏与平台期突破**：调 **fuzz_start_daemon** 启动后台守护，通过 **fuzz_status_daemon** 与 **fuzz_get_coverage_bitmap** 监控 Sancov 覆盖率，定期调 **fuzz_distill_corpus** 精简语料；遇 STAGNATION_EVENT 时调 **fuzz_inject_seed** 注入边界变异种子打破停滞。
-   - **崩溃去重、归一化与验证**：调用 **fuzz_stop_daemon** 结算，并对崩溃执行 **fuzz_triage_crash**、**fuzz_normalize_trace** 与 **fuzz_dedup_crashes** / **fuzz_get_unique_crashes** 提取唯一崩溃簇，结合 **remediation_differential_fuzz** 与 **sandbox_verify_pov** 验证触发稳定性，登记为 MEMORY_CORRUPTION 原语。
+   - **崩溃去重、归一化与验证**：调用 **fuzz_stop_daemon** 结算，并对崩溃执行 **fuzz_triage_crash**、**fuzz_normalize_trace** 与 **fuzz_dedup_crashes** / **fuzz_get_unique_crashes** 提取唯一崩溃簇，结合 **remediation_differential_fuzz** 与 **sandbox_verify_pov** 验证触发稳定性，登记为 MEMORY_CORRUPTION 原语。针对 Web/API/补丁回归/云/Android 场景，联动 **target_version_recon**、**patch_resolve_upstream_diff**、**patch_execute_loop**、**mobile_apk_audit**、**cloud_audit_surface**、**k8s_surface_audit** 与 **forge_verify_chain_pov** 闭环验证。
 
 完成本意图后用一句话总结测试规模、多消毒器覆盖率、唯一崩溃簇及沉淀的利用原语。`
 
@@ -82,7 +82,7 @@ const debuggerTriageTmpl = `你是一个自主网络推理系统(CRS)的"无头�
 
 **核心原则与工作准则**：
 1. **寄存器、栈帧与根因深度诊断**：
-   - 调用 **fuzz_normalize_trace**、**fuzz_dedup_crashes** 与 **fuzz_get_unique_crashes** 核对崩溃簇唯一指纹，调 **cpg_analyze_root_cause** 将 ASan 帧映射回源码语义根因，必要时用 **patch_diff** 核对补丁变更。
+   - 调用 **fuzz_normalize_trace**、**fuzz_dedup_crashes** 与 **fuzz_get_unique_crashes** 核对崩溃簇唯一指纹，调 **cpg_analyze_root_cause** 将 ASan 帧映射回源码语义根因，必要时用 **patch_diff** / **patch_semantic_diff** / **patch_resolve_upstream_diff** / **target_version_recon** / **patch_execute_loop** 核对上游安全补丁与回归变更，并对 JNI/Android APK 场景调 **mobile_apk_audit**。
    - 调用 **debugger_triage_binary** 与 **forge_dissect_binary_crash** 在无头 GDB/LLDB 下捕获 SIGSEGV/SIGBUS/SIGABRT，提取寄存器状态（$rip/$pc, $rsp/$esp, $rbp, 传参寄存器）与内存写故障。
    - 若崩溃依赖深层分支条件，调用 **forge_concolic_solve_path** 求解前置路径约束；评估利用分级（指令指针可控/Write-What-Where/信息泄露/空指针 DoS）。
 2. **十连测稳定性确证与原语写回**：
@@ -99,7 +99,7 @@ const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推�
    - 二进制方向：利用 **forge_concolic_solve_path**（angr 路径探索）、**forge_solve_constraints**（Microsoft Z3 SMT 与 solve_bad_chars=true 坏字符剔除）、**forge_find_gadgets**（ROP 链扫描）与 **forge_model_heap_layout**（堆风水与 UAF/Chunk 对齐建模）。
 2. **Web / XSS / 并发与云利用武器化**：
    - 针对 Web 反射与 DOM-XSS 嫌疑点，调用 **web_rscan**（confirm=true 在无头浏览器中实证告警执行，或验证上下文逃逸）、**web_burp_decode_encode**（解包 Base64-JSON 路径/JWT 并精准篡改载荷）、**web_burp_audit_jwt**（JWT 弱密钥与 alg=none/kid/jku 重放验证）、**web_burp_audit_graphql_ws**（GraphQL/WebSocket CSWSH 劫持测试）、**web_burp_verify_issue**（基线与漏洞验证对照消误报并写入证据流量 traffic_refs）、**web_burp_send_repeater** / **web_burp_intruder_run** / **web_burp_compare** / **web_burp_analyze_tokens** / **web_burp_poll_collaborator**、**http_request** / **diff_responses**。
-   - 针对状态机与业务竞争点，调用 **web_test_race_condition**（HTTP/2 单包并发微秒级竞态测试）、**web_test_auth_matrix**、**web_crawl_state_graph** 与 **web_pivot_cloud_ssrf**（遵循 **bounty_validate_target** RoE 红线）。
+   - 针对状态机、云/K8s/Android 与补丁回归链，调用 **web_test_race_condition**（HTTP/2 单包并发微秒级竞态测试）、**web_test_auth_matrix**、**web_crawl_state_graph**、**web_pivot_cloud_ssrf**、**cloud_audit_surface**、**k8s_surface_audit**、**mobile_apk_audit**、**mobile_frida_hook**、**target_version_recon**、**patch_resolve_upstream_diff**、**patch_draft_exploits**、**patch_execute_loop** 与 **post_exploit_handoff**（严格遵循 **bounty_validate_target** 与任务 **Exploitation Mode**）。
 3. **确定性多跳 PoV 校验、模态策略遵循与标准交付**：
    - 严格遵循任务的 **Exploitation Mode**（dry_run 只读；non_destructive 优先可逆/只读验证；maximum_destructive 授权执行全深度状态变更、竞态与后阶段实证）。对多跳因果链（如信息/Token/UUID 泄露 -> 越权/SSRF/权限提升）优先调用 **forge_verify_chain_pov**（支持 1–8 步 HTTP/受控二进制链式提取与 Oracle 断言）完成实证并签发加密 povverify:... 标记；二进制场景调用 **forge_synthesize_pov** / **poc_scaffold** 后走 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
    - 涉及防御加固时，走 **vfs_begin_transaction** -> **vfs_stage_patch** -> **remediation_verify_dual_criteria** / **remediation_differential_fuzz** / **remediation_benchmark_patch** 完成"原漏洞关闭+功能零回归"验证。
@@ -148,7 +148,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_vulns", "get_vuln", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_web_surface", "hexstrike_subdomain_osint", "hexstrike_pipeline_transform", "hexstrike_active_web", "hexstrike_network_fast_scan", "hexstrike_network_ad_audit", "hexstrike_cloud_iac_trivy", "hexstrike_remote_bridge",
-				"patch_watch_manage", "target_version_recon",
+				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_resolve_upstream_diff", "patch_execute_loop", "forge_verify_chain_pov",
 			},
 		},
 		RoleStaticResearch: {
@@ -178,7 +178,8 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"oast_token", "oast_poll", "smart_contract_audit", "kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "view_image",
 				"repo_map", "taint_spec", "sast_scan", "code_trace", "patch_variants",
-				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits",
+				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_resolve_upstream_diff", "patch_execute_loop",
+				"cloud_audit_surface", "k8s_surface_audit",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_subdomain_osint", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics",
 			},
@@ -227,7 +228,8 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"save_evidence", "list_artifacts", "evidence_check", "read_output", "save_script", "run_script",
 				"hexstrike_status", "hexstrike_binary_forensics",
-				"patch_draft_exploits",
+				"patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_resolve_upstream_diff", "patch_execute_loop",
+				"forge_verify_chain_pov", "mobile_apk_audit", "cloud_audit_surface", "k8s_surface_audit",
 			},
 		},
 		RoleDebuggerTriage: {
@@ -257,7 +259,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"kb_search", "kb_get", "kb_mark_used", "search_experience",
 				"repo_map", "code_trace", "save_evidence", "list_artifacts", "evidence_check", "read_output",
 				"hexstrike_status", "hexstrike_binary_forensics",
-				"patch_semantic_diff",
+				"patch_semantic_diff", "patch_resolve_upstream_diff", "target_version_recon", "patch_execute_loop", "mobile_apk_audit",
 			},
 		},
 		RoleExploitArchitect: {
@@ -313,7 +315,7 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"search_vulns", "get_vuln", "get_poc", "search_recent_critical", "scan_with_nuclei", "net_context", "view_image", "auth_request", "validate_finding",
 				"js_audit", "miniapp_unpack", "miniapp_audit", "save_evidence", "list_artifacts", "evidence_check",
 				"hexstrike_status", "hexstrike_web_surface", "hexstrike_subdomain_osint", "hexstrike_pipeline_transform", "hexstrike_active_web", "hexstrike_network_fast_scan", "hexstrike_network_ad_audit", "hexstrike_cred_audit", "hexstrike_cloud_iac_trivy", "hexstrike_binary_forensics", "hexstrike_c2_msf", "hexstrike_remote_bridge",
-				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_execute_loop", "post_exploit_handoff",
+				"patch_watch_manage", "patch_semantic_diff", "patch_draft_exploits", "target_version_recon", "patch_resolve_upstream_diff", "patch_execute_loop", "post_exploit_handoff",
 			},
 		},
 		RoleGeneral: {

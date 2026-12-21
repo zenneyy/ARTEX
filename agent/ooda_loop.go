@@ -41,15 +41,48 @@ func NewOODALoopEngine() *OODALoopEngine {
 // EvaluateForTask refines Evaluate with live CRS daemon awareness (without allocating a runtime),
 // steering Web/API plateaus away from binary-only strategies when API FuzzBrain is active.
 func (e *OODALoopEngine) EvaluateForTask(taskID int64, snap BlackboardSnapshot, frontierOpen int, runningCount int) OODADecision {
+	return e.EvaluateForTaskWithPatchState(taskID, snap, frontierOpen, runningCount, 0, 0)
+}
+
+// EvaluateForTaskWithPatchState evaluates OODA state incorporating pending Patch Watch diffs,
+// unpatched SBOM components, and queued cross-domain Android/Cloud surfaces.
+func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap BlackboardSnapshot, frontierOpen int, runningCount int, pendingPatchDiffs int, unpatchedSBOM int) OODADecision {
 	dec := e.Evaluate(snap, frontierOpen, runningCount)
-	if taskID > 0 && dec.CurrentState == StateExploitVerified {
-		if rt := PeekTaskCRSRuntime(taskID); rt != nil {
-			if n := rt.ReconQueuesSummary()["pending_binary_targets"]; n > 0 {
-				dec.CurrentState = StateAttackSurfaceDiscovery
-				dec.TargetSpecialist = RoleDebuggerTriage
-				dec.SuggestedGoal = fmt.Sprintf("Consume %d queued native binary targets via build_compile_instrumented, fuzz_start_daemon, and debugger_triage_binary.", n)
-				dec.Reasoning = fmt.Sprintf("%d queued CRSBinaryTarget artifacts remain untested despite empty frontier.", n)
+	if dec.CurrentState == StateExploitVerified {
+		var qSum map[string]int
+		if taskID > 0 {
+			if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+				qSum = rt.ReconQueuesSummary()
 			}
+		}
+		if qSum != nil && qSum["pending_binary_targets"] > 0 {
+			n := qSum["pending_binary_targets"]
+			dec.CurrentState = StateAttackSurfaceDiscovery
+			dec.TargetSpecialist = RoleDebuggerTriage
+			dec.SuggestedGoal = fmt.Sprintf("Consume %d queued native binary targets via build_compile_instrumented, fuzz_start_daemon, and debugger_triage_binary.", n)
+			dec.Reasoning = fmt.Sprintf("%d queued CRSBinaryTarget artifacts remain untested despite empty frontier.", n)
+		} else if qSum != nil && qSum["pending_mobile_targets"] > 0 {
+			n := qSum["pending_mobile_targets"]
+			dec.CurrentState = StateAttackSurfaceDiscovery
+			dec.TargetSpecialist = RoleRecon
+			dec.SuggestedGoal = fmt.Sprintf("Audit %d queued Android APK/AAB targets via mobile_apk_audit and mobile_frida_hook.", n)
+			dec.Reasoning = fmt.Sprintf("%d queued mobile targets remain unanalyzed despite empty frontier.", n)
+		} else if qSum != nil && qSum["pending_cloud_surfaces"] > 0 {
+			n := qSum["pending_cloud_surfaces"]
+			dec.CurrentState = StateAttackSurfaceDiscovery
+			dec.TargetSpecialist = RoleRecon
+			dec.SuggestedGoal = fmt.Sprintf("Audit %d queued Cloud/Kubernetes surfaces via cloud_audit_surface and k8s_surface_audit.", n)
+			dec.Reasoning = fmt.Sprintf("%d queued cloud/K8s surfaces remain untested despite empty frontier.", n)
+		} else if pendingPatchDiffs > 0 {
+			dec.CurrentState = StateAttackSurfaceDiscovery
+			dec.TargetSpecialist = RoleExploitArchitect
+			dec.SuggestedGoal = fmt.Sprintf("Execute patch_draft_exploits, target_version_recon, and patch_execute_loop across %d unexecuted patch diff events.", pendingPatchDiffs)
+			dec.Reasoning = fmt.Sprintf("%d pending/analyzed/drafted patch diff events remain unverified.", pendingPatchDiffs)
+		} else if unpatchedSBOM > 0 {
+			dec.CurrentState = StateAttackSurfaceDiscovery
+			dec.TargetSpecialist = RoleStaticResearch
+			dec.SuggestedGoal = fmt.Sprintf("Resolve upstream patches via patch_resolve_upstream_diff and verify %d unpatched SBOM components via patch_execute_loop.", unpatchedSBOM)
+			dec.Reasoning = fmt.Sprintf("%d unpatched/CVE-linked SBOM components remain unverified.", unpatchedSBOM)
 		}
 	}
 	if dec.CurrentState != StatePlateauBreaking || taskID <= 0 {

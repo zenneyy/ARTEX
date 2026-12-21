@@ -1447,7 +1447,8 @@ const TaskRow = React.memo(function TaskRow({
         <div className="flex flex-col items-start gap-1">
           <StatusBadge domain="task" value={task.status} dot />
           {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
-          (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ? (
+          (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ||
+          Boolean(task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
             <div className="flex flex-wrap items-center gap-1">
               {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
                 <Badge
@@ -1633,7 +1634,8 @@ function TaskMobileCard({
         <div className="flex flex-col items-end gap-1">
           <StatusBadge domain="task" value={task.status} dot />
           {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
-          (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ? (
+          (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ||
+          Boolean(task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
             <div className="flex flex-wrap justify-end gap-1">
               {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
                 <Badge variant="outline" className="h-4 px-1 font-mono text-[10px]">

@@ -905,7 +905,63 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
-	out["ooda"] = NewOODALoopEngine().EvaluateForTask(t.taskID, snap, openCount, len(running))
+	pendingPatchDiffs := 0
+	unpatchedSBOM := 0
+	var patchWatchOverview map[string]any
+	if pw := getPatchWatchStore(t); pw != nil && t.taskID > 0 {
+		pwCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		srcs, _ := pw.ListWatchSources(pwCtx, t.taskID, false)
+		evs, _ := pw.ListDiffEvents(pwCtx, t.taskID, 0, 15)
+		sbom, _ := pw.ListTechSBOM(pwCtx, t.taskID)
+		if len(srcs) > 0 || len(evs) > 0 || len(sbom) > 0 {
+			enabledCnt := 0
+			for _, s := range srcs {
+				if s.Enabled {
+					enabledCnt++
+				}
+			}
+			for _, item := range sbom {
+				if item.PatchStatus == "unpatched" {
+					unpatchedSBOM++
+				} else if item.PatchStatus == "unknown" && item.Evidence != nil {
+					if cves, ok := item.Evidence["matched_cves"].([]any); ok && len(cves) > 0 {
+						unpatchedSBOM++
+					} else if cvesStr, ok := item.Evidence["matched_cves"].([]string); ok && len(cvesStr) > 0 {
+						unpatchedSBOM++
+					}
+				}
+			}
+			recentEvs := make([]map[string]any, 0, len(evs))
+			for _, ev := range evs {
+				if (ev.Status == "pending" || ev.Status == "analyzed" || ev.Status == "drafted") &&
+					ev.ExecutionState != "completed_confirmed" && ev.ExecutionState != "completed_unconfirmed" {
+					pendingPatchDiffs++
+				}
+				if len(recentEvs) < 5 {
+					recentEvs = append(recentEvs, map[string]any{
+						"id":              ev.ID,
+						"status":          ev.Status,
+						"severity":        ev.Severity,
+						"high_signal":     ev.HighSignalCount,
+						"regressions":     ev.RegressionCount,
+						"execution_state": ev.ExecutionState,
+						"child_task_id":   ev.ChildTaskID,
+					})
+				}
+			}
+			patchWatchOverview = map[string]any{
+				"sources_total":        len(srcs),
+				"sources_enabled":      enabledCnt,
+				"sbom_total":           len(sbom),
+				"sbom_unpatched_count": unpatchedSBOM,
+				"unpatched_sbom_count": unpatchedSBOM,
+				"pending_patch_diffs":  pendingPatchDiffs,
+				"recent_events":        recentEvs,
+			}
+		}
+	}
+	out["ooda"] = NewOODALoopEngine().EvaluateForTaskWithPatchState(t.taskID, snap, openCount, len(running), pendingPatchDiffs, unpatchedSBOM)
 	if rt := t.CRSRuntime(); rt != nil {
 		rs := map[string]any{}
 		for k, v := range rt.ReconQueuesSummary() {
@@ -920,45 +976,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			out["recon_surface"] = rs
 		}
 	}
-	if pw := getPatchWatchStore(t); pw != nil && t.taskID > 0 {
-		pwCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		srcs, _ := pw.ListWatchSources(pwCtx, t.taskID, false)
-		evs, _ := pw.ListDiffEvents(pwCtx, t.taskID, 0, 5)
-		sbom, _ := pw.ListTechSBOM(pwCtx, t.taskID)
-		if len(srcs) > 0 || len(evs) > 0 || len(sbom) > 0 {
-			enabledCnt := 0
-			for _, s := range srcs {
-				if s.Enabled {
-					enabledCnt++
-				}
-			}
-			unpatchedCnt := 0
-			for _, item := range sbom {
-				if item.PatchStatus == "unpatched" {
-					unpatchedCnt++
-				}
-			}
-			recentEvs := make([]map[string]any, 0, len(evs))
-			for _, ev := range evs {
-				recentEvs = append(recentEvs, map[string]any{
-					"id":              ev.ID,
-					"status":          ev.Status,
-					"severity":        ev.Severity,
-					"high_signal":     ev.HighSignalCount,
-					"regressions":     ev.RegressionCount,
-					"execution_state": ev.ExecutionState,
-					"child_task_id":   ev.ChildTaskID,
-				})
-			}
-			out["patch_watch"] = map[string]any{
-				"sources_total":        len(srcs),
-				"sources_enabled":      enabledCnt,
-				"sbom_total":           len(sbom),
-				"sbom_unpatched_count": unpatchedCnt,
-				"recent_events":        recentEvs,
-			}
-		}
+	if patchWatchOverview != nil {
+		out["patch_watch"] = patchWatchOverview
 	}
 
 	return out
@@ -1014,7 +1033,19 @@ func (t *ToolSet) recordPlanningRound(overviewData map[string]any) {
 
 	openCount, _ := overviewData["frontier_open"].(int)
 	runningCount, _ := overviewData["running_count"].(int)
-	overviewData["ooda"] = NewOODALoopEngine().EvaluateForTask(t.taskID, snap, openCount, runningCount)
+	pendingPatchDiffs := 0
+	unpatchedSBOM := 0
+	if pw, ok := overviewData["patch_watch"].(map[string]any); ok && pw != nil {
+		if v, ok := pw["pending_patch_diffs"].(int); ok {
+			pendingPatchDiffs = v
+		}
+		if v, ok := pw["unpatched_sbom_count"].(int); ok {
+			unpatchedSBOM = v
+		} else if v, ok := pw["sbom_unpatched_count"].(int); ok {
+			unpatchedSBOM = v
+		}
+	}
+	overviewData["ooda"] = NewOODALoopEngine().EvaluateForTaskWithPatchState(t.taskID, snap, openCount, runningCount, pendingPatchDiffs, unpatchedSBOM)
 }
 
 func inheritedMap(m map[string]any, sourceTaskID int64) map[string]any {
@@ -3850,6 +3881,6 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.webBurpStatus(), t.webBurpProxyHistory(), t.webBurpWebsocketHistory(), t.webBurpGetSitemap(),
 		t.webBurpScanStatus(), t.webBurpGetIssues(), t.webBurpListBChecks(), t.webBurpCoverageSync(),
 		t.repoMap(), t.evidenceCheck(), t.listArtifacts(), t.readOutput(), t.hexstrikeStatus(), t.hexstrikePipelineTransform(),
-		t.patchWatchManage(), t.patchSemanticDiff(), t.patchDraftExploits(), t.targetVersionRecon(),
+		t.patchWatchManage(), t.patchSemanticDiff(), t.patchDraftExploits(), t.targetVersionRecon(), t.patchResolveUpstreamDiff(),
 	}
 }

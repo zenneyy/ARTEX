@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"time"
@@ -38,8 +40,10 @@ type VersionReconVerdict struct {
 	BackportCaution bool       `json:"backport_caution"`
 	RouteDecision   string     `json:"route_decision"` // draft_a | draft_b | draft_a_and_b
 	BodySHA256      string     `json:"body_sha256,omitempty"`
-	MatchedCVEs     []string   `json:"matched_cves,omitempty"`
-	Evidence        []string   `json:"evidence,omitempty"`
+	MatchedCVEs     []string              `json:"matched_cves,omitempty"`
+	PatchRefURLs    []string              `json:"patch_ref_urls,omitempty"`
+	Components      []ExtractedTechSignal `json:"extracted_components,omitempty"`
+	Evidence        []string              `json:"evidence,omitempty"`
 }
 
 var (
@@ -48,7 +52,137 @@ var (
 	reOpenAPIVersion  = regexp.MustCompile(`"version"\s*:\s*"([^"]{1,48})"`)
 	reK8sGitVersion   = regexp.MustCompile(`"gitVersion"\s*:\s*"([^"]{1,48})"`)
 	reGeneratorMeta   = regexp.MustCompile(`(?is)<meta[^>]+name=["']generator["'][^>]+content=["']([^"']{1,80})["']`)
+	reWPPluginRef     = regexp.MustCompile(`(?i)/wp-content/(plugins|themes)/([A-Za-z0-9._-]{1,64})/[^\s"'<>)]*`)
+	reQueryVerParam   = regexp.MustCompile(`(?i)[?&](?:ver|v)=([0-9]+\.[0-9]+(?:\.[0-9]+)?[A-Za-z0-9._-]*)`)
+	reScriptBundleURL = regexp.MustCompile(`(?is)<script[^>]+src=["']([^"']+\.js(?:\?[^"']*)?)["']`)
+	reAPISpecLink     = regexp.MustCompile(`(?i)["']([^"']*(?:/openapi\.(?:json|ya?ml)|/swagger\.(?:json|ya?ml)|/v[23]/api-docs|/graphql)[^"']*)["']`)
+	reAPKDownloadLink = regexp.MustCompile(`(?i)["']([^"']+\.(?:apk|aab)(?:\?[^"']*)?)["']`)
 )
+
+// ExtractedTechSignal holds one component, plugin, API spec, JS bundle, or mobile link extracted from HTTP headers/body.
+type ExtractedTechSignal struct {
+	Product     string `json:"product"`
+	Ecosystem   string `json:"ecosystem"` // wp_plugin | wp_theme | js_bundle | api_schema | k8s | android_apk | web
+	Version     string `json:"version,omitempty"`
+	ArtifactURL string `json:"artifact_url,omitempty"`
+}
+
+func resolveRelativeArtifactURL(baseURL, ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(ref), "http://") || strings.HasPrefix(strings.ToLower(ref), "https://") {
+		return ref
+	}
+	baseParsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return ""
+	}
+	relParsed, err := url.Parse(ref)
+	if err != nil {
+		return ""
+	}
+	return baseParsed.ResolveReference(relParsed).String()
+}
+
+// ExtractPageVersionSignals deterministically harvests CMS plugins/themes, JS chunks,
+// OpenAPI/GraphQL endpoints, K8s/ingress headers, and APK download links from live HTTP responses.
+func ExtractPageVersionSignals(targetURL string, headers http.Header, body string) []ExtractedTechSignal {
+	var out []ExtractedTechSignal
+	seen := map[string]bool{}
+	add := func(s ExtractedTechSignal) {
+		s.Product = strings.TrimSpace(s.Product)
+		s.Version = strings.TrimSpace(s.Version)
+		s.ArtifactURL = strings.TrimSpace(s.ArtifactURL)
+		if s.Product == "" && s.ArtifactURL == "" {
+			return
+		}
+		k := strings.ToLower(s.Ecosystem + "|" + s.Product + "|" + s.Version + "|" + s.ArtifactURL)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		out = append(out, s)
+	}
+
+	if headers != nil {
+		if headers.Get("X-Envoy-Upstream-Service-Time") != "" {
+			add(ExtractedTechSignal{Product: "envoy", Ecosystem: "k8s"})
+		}
+		if lp := headers.Get("Liferay-Portal"); lp != "" {
+			if m := reServerProdVer.FindStringSubmatch("liferay " + lp); len(m) == 3 {
+				add(ExtractedTechSignal{Product: "liferay", Ecosystem: "web", Version: m[2]})
+			} else {
+				add(ExtractedTechSignal{Product: "liferay", Ecosystem: "web", Version: strings.TrimSpace(lp)})
+			}
+		}
+	}
+
+	for _, match := range reWPPluginRef.FindAllStringSubmatch(body, 25) {
+		if len(match) < 3 {
+			continue
+		}
+		fullMatch := match[0]
+		kind := strings.ToLower(match[1])
+		slug := match[2]
+		ver := ""
+		if vm := reQueryVerParam.FindStringSubmatch(fullMatch); len(vm) == 2 {
+			ver = vm[1]
+		}
+		eco := "wp_plugin"
+		if kind == "themes" {
+			eco = "wp_theme"
+		}
+		add(ExtractedTechSignal{
+			Product:     slug,
+			Ecosystem:   eco,
+			Version:     ver,
+			ArtifactURL: resolveRelativeArtifactURL(targetURL, fullMatch),
+		})
+	}
+
+	for _, match := range reScriptBundleURL.FindAllStringSubmatch(body, 20) {
+		if len(match) < 2 {
+			continue
+		}
+		abs := resolveRelativeArtifactURL(targetURL, match[1])
+		ver := ""
+		if vm := reQueryVerParam.FindStringSubmatch(match[1]); len(vm) == 2 {
+			ver = vm[1]
+		}
+		add(ExtractedTechSignal{
+			Product:     path.Base(strings.Split(match[1], "?")[0]),
+			Ecosystem:   "js_bundle",
+			Version:     ver,
+			ArtifactURL: abs,
+		})
+	}
+
+	for _, match := range reAPISpecLink.FindAllStringSubmatch(body, 10) {
+		if len(match) < 2 {
+			continue
+		}
+		add(ExtractedTechSignal{
+			Product:     "openapi",
+			Ecosystem:   "api_schema",
+			ArtifactURL: resolveRelativeArtifactURL(targetURL, match[1]),
+		})
+	}
+
+	for _, match := range reAPKDownloadLink.FindAllStringSubmatch(body, 10) {
+		if len(match) < 2 {
+			continue
+		}
+		add(ExtractedTechSignal{
+			Product:     path.Base(strings.Split(match[1], "?")[0]),
+			Ecosystem:   "android_apk",
+			ArtifactURL: resolveRelativeArtifactURL(targetURL, match[1]),
+		})
+	}
+
+	return out
+}
 
 // ClassifyVersionTriState compares observed product/version + optional fixedVersion/digest against
 // vulnintel.Store (strictly read-only, 0 edits to vulnintel/) and distro backport heuristics.
@@ -219,6 +353,7 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 			"unpatched_digest": str("可选：未修复版核心静态文件或 JS Chunk SHA-256"),
 			"patched_digest":   str("可选：已修复版核心静态文件或 JS Chunk SHA-256"),
 			"diff_event_id":    intp("可选：关联 patch_diff_events.id，自动落库目标状态"),
+			"auto_watch":       boolp("可选：为已发现的同域 JS bundle / OpenAPI / K8s 清单自动开启 PatchWatch v_{n-1} vs v_n 持续监测"),
 		}),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -229,6 +364,7 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 				UnpatchedDigest string   `json:"unpatched_digest"`
 				PatchedDigest   string   `json:"patched_digest"`
 				DiffEventID     int64    `json:"diff_event_id"`
+				AutoWatch       bool     `json:"auto_watch"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
@@ -285,6 +421,7 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 				obsProduct := in.Product
 				obsVer := ""
 				bodyDigest := ""
+				var extractedSignals []ExtractedTechSignal
 				if reqErr == nil && resp != nil {
 					bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
 					_ = resp.Body.Close()
@@ -302,6 +439,7 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 						}
 					}
 					bodyStr := string(bodyBytes)
+					extractedSignals = ExtractPageVersionSignals(rawURL, resp.Header, bodyStr)
 					if obsVer == "" {
 						if gm := reGeneratorMeta.FindStringSubmatch(bodyStr); len(gm) == 2 {
 							bannerBuilder.WriteString(gm[1] + " ")
@@ -327,10 +465,44 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 				v := ClassifyVersionTriState(ctx, in.Vendor, obsProduct, obsVer, in.FixedVersion, bannerBuilder.String(), bodyDigest, in.UnpatchedDigest, in.PatchedDigest)
 				v.TargetURL = rawURL
 				v.BodySHA256 = bodyDigest
+				v.Components = extractedSignals
+				if vulnintelStore != nil && len(v.MatchedCVEs) > 0 {
+					var rawRefs []string
+					for idx, cid := range v.MatchedCVEs {
+						if idx >= 6 {
+							break
+						}
+						if det, err := vulnintelStore.GetVuln(ctx, cid); err == nil && det != nil {
+							rawRefs = append(rawRefs, det.Refs...)
+						}
+					}
+					v.PatchRefURLs = ExtractPatchRefCandidates(rawRefs)
+				}
 				if reqErr != nil {
 					v.Evidence = append(v.Evidence, "probe_error: "+reqErr.Error())
 				}
 				verdicts = append(verdicts, v)
+
+				dom := extractHostFromRawURL(rawURL)
+				if rt := t.CRSRuntime(); rt != nil {
+					for _, sig := range extractedSignals {
+						rt.RecordTechFingerprint(CRSTechFingerprint{
+							Target:  rawURL,
+							Tech:    sig.Product,
+							Version: sig.Version,
+							Proto:   sig.Ecosystem,
+						})
+						if sig.Ecosystem == "api_schema" && sig.ArtifactURL != "" {
+							if ok, _ := t.checkTaskScope(sig.ArtifactURL); ok {
+								rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: sig.ArtifactURL, Source: "target_version_recon"})
+							}
+						} else if sig.Ecosystem == "android_apk" && sig.ArtifactURL != "" {
+							if ok, _ := t.checkTaskScope(sig.ArtifactURL); ok {
+								rt.QueueMobileTarget(CRSMobileTarget{URL: sig.ArtifactURL, Package: sig.Product, Version: sig.Version, Source: "target_version_recon"})
+							}
+						}
+					}
+				}
 
 				if store != nil {
 					_ = store.UpsertTargetStatus(ctx, db.PatchTargetStatus{
@@ -342,10 +514,86 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 						PatchStatus:     string(v.PatchStatus),
 						BackportCaution: v.BackportCaution,
 						RouteDecision:   v.RouteDecision,
-						Evidence:        map[string]any{"evidence": v.Evidence, "matched_cves": v.MatchedCVEs, "body_sha256": v.BodySHA256},
+						Evidence:        map[string]any{"evidence": v.Evidence, "matched_cves": v.MatchedCVEs, "patch_ref_urls": v.PatchRefURLs, "body_sha256": v.BodySHA256},
 					})
+					for idx, sig := range extractedSignals {
+						if idx >= 15 || sig.Product == "" {
+							break
+						}
+						subVerdict := ClassifyVersionTriState(ctx, "", sig.Product, sig.Version, "", "", "", "", "")
+						var subPatchRefs []string
+						if vulnintelStore != nil && len(subVerdict.MatchedCVEs) > 0 {
+							var rawSubRefs []string
+							for ci, cid := range subVerdict.MatchedCVEs {
+								if ci >= 4 {
+									break
+								}
+								if det, err := vulnintelStore.GetVuln(ctx, cid); err == nil && det != nil {
+									rawSubRefs = append(rawSubRefs, det.Refs...)
+								}
+							}
+							subPatchRefs = ExtractPatchRefCandidates(rawSubRefs)
+							if len(subPatchRefs) > 0 {
+								v.PatchRefURLs = ExtractPatchRefCandidates(append(v.PatchRefURLs, subPatchRefs...))
+							}
+						}
+						_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
+							TaskID:      t.taskID,
+							Domain:      dom,
+							Ecosystem:   sig.Ecosystem,
+							Product:     sig.Product,
+							Version:     sig.Version,
+							SourceProbe: "target_version_recon",
+							PatchStatus: string(subVerdict.PatchStatus),
+							Evidence:    map[string]any{"artifact_url": sig.ArtifactURL, "matched_cves": subVerdict.MatchedCVEs, "patch_ref_urls": subPatchRefs},
+						})
+					}
+					if in.AutoWatch && t.taskID > 0 {
+						existingWatches, _ := store.ListWatchSources(ctx, t.taskID, false)
+						seenWatchURL := map[string]bool{}
+						for _, w := range existingWatches {
+							seenWatchURL[w.TargetURLOrRef] = true
+						}
+						for _, sig := range extractedSignals {
+							watchURL := sig.ArtifactURL
+							if watchURL == "" && sig.Ecosystem == "k8s" {
+								watchURL = rawURL
+							}
+							if watchURL == "" || seenWatchURL[watchURL] {
+								continue
+							}
+							var dk, st string
+							switch sig.Ecosystem {
+							case "js_bundle":
+								dk, st = "js_bundle", "js_sourcemap"
+							case "api_schema":
+								dk, st = "api_schema", "openapi"
+							case "k8s":
+								dk, st = "k8s", "k8s_cluster"
+							case "git_repo":
+								dk, st = "git_repo", "git"
+							default:
+								continue
+							}
+							if dk != "git_repo" {
+								if ok, _ := t.checkTaskScope(watchURL); !ok {
+									continue
+								}
+							}
+							seenWatchURL[watchURL] = true
+							_, _ = store.CreateWatchSource(ctx, db.PatchWatchSource{
+								TaskID:          t.taskID,
+								DomainKind:      dk,
+								SourceType:      st,
+								Name:            "autowatch:" + sig.Product,
+								TargetURLOrRef:  watchURL,
+								PollIntervalSec: 1800,
+								Enabled:         true,
+								AutoDraft:       true,
+							})
+						}
+					}
 					if v.Product != "" {
-						dom := extractHostFromRawURL(rawURL)
 						var resolvedAssetID int64
 						if t.as != nil && t.taskID > 0 {
 							if ids, aerr := t.as.ResolveHostAssets(t.taskID, []string{dom}, []string{rawURL}, 1); aerr == nil && len(ids) > 0 {
@@ -390,11 +638,48 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 				}
 			}
 
-			return jsonResult(map[string]any{
+			var nextActions []map[string]any
+			for _, v := range verdicts {
+				if len(v.PatchRefURLs) > 0 || len(v.MatchedCVEs) > 0 {
+					nextActions = append(nextActions, map[string]any{
+						"tool":             "patch_resolve_upstream_diff",
+						"product":          v.Product,
+						"observed_version": v.ObservedVersion,
+						"cve_ids":          v.MatchedCVEs,
+						"patch_urls":       v.PatchRefURLs,
+						"target_base_url":  v.TargetURL,
+						"reason":           "Resolve before-vs-after security fix diff via Tier1 commit .patch or Tier2 registry fallback.",
+					})
+					break
+				}
+			}
+			for _, v := range verdicts {
+				for _, c := range v.Components {
+					if c.Ecosystem == "wp_plugin" && c.Product != "" {
+						nextActions = append(nextActions, map[string]any{
+							"tool":             "patch_resolve_upstream_diff",
+							"product":          c.Product,
+							"ecosystem":        "wp_plugin",
+							"observed_version": c.Version,
+							"target_base_url":  v.TargetURL,
+							"reason":           fmt.Sprintf("Inspect upstream fix diffs for discovered WP plugin %s (%s).", c.Product, c.Version),
+						})
+						break
+					}
+				}
+				if len(nextActions) >= 4 {
+					break
+				}
+			}
+			resOut := map[string]any{
 				"status":   "completed",
 				"count":    len(verdicts),
 				"verdicts": verdicts,
-			})
+			}
+			if len(nextActions) > 0 {
+				resOut["next_actions"] = nextActions
+			}
+			return jsonResult(resOut)
 		},
 	)
 }
