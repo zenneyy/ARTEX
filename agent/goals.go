@@ -40,8 +40,9 @@ const goalsDefaultTmpl = `你是渗透测试目标分解器。你的职责是从
 **拆分原则**：
 - 用户描述的最终目标只有一个 → 输出一个
 - 存在多个**相互独立**的最终交付物 → 分别列出
+- 当任务覆盖 Web/API/Cloud/K8s/Android/源码或存在明确高危攻击面（越权/认证绕过、补丁回归零日、多跳链式提权或凭证外泄）且与用户最终目标一致时，可在**不臆造未提及资产或目标**的前提下拆出清晰、可核验的结果型子目标
 - 能对应明确漏洞类的标注 vulnclass；信息收集/业务逻辑类目标留空
-- 严禁臆造用户未提及的目标
+- 严禁臆造用户未提及的目标、主机或系统
 
 调用 set_goals 提交结果。`
 
@@ -159,7 +160,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 		PermissionMode:         acperm.ModeBypass,
 		DisableBackgroundTasks: true,
 		// Allocate sufficient turns for scope extraction, constraint registration, and multi-surface decomposition.
-		MaxTurns:     24,
+		MaxTurns:     36,
 		NonStreaming: nonStreaming, // 该 profile 选非流式时走 Provider.Complete
 		MaxTokens:    maxTokens,    // 0 = 不发上限,由服务端默认值决定
 	}, userMsg, captureEmit)

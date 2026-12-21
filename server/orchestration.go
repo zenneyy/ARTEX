@@ -637,6 +637,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedAndroidLabToolsV5()        // 补齐 M1-M5 Android AVD 靶机与动态测试工具集绑定(一次性)
 	s.seedDeepSkillsAndPattV6()      // 补齐 PayloadsAllTheThings 工具集与深度技能绑定(一次性)
 	s.seedBypassAndCrafterV7()      // 补齐 worker_bypass / worker_payload_crafter 工具集与联动绑定(一次性)
+	s.seedAllAgentsMaxDepthV8()     // 全量对齐 17 个内置 agent 的工具/技能/默认提示词至最大深度(一次性)
 	s.seedUpgradedAgentToolBindings()  // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 }
 
@@ -1316,6 +1317,74 @@ func (s *Server) seedBypassAndCrafterV7() {
 	}
 	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"payload_craft_adaptive", "payload_transform_pipeline"}); err != nil {
 		log.Printf("[tools] 补绑 planner Crafter 只读工具失败: %v", err)
+	}
+}
+
+// seedAllAgentsMaxDepthV8 idempotently synchronizes expanded tool sets, audit/taxonomy
+// bindings, deep skill visibility, and updated default prompts across all 17 built-in agents.
+func (s *Server) seedAllAgentsMaxDepthV8() {
+	const flag = "agents_full_depth_upgrade_v8"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, sd := range agent.BuiltinToolSeeds() {
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+
+	ts := agent.NewToolSet(nil, "")
+	toolNames := func(list []actool.CoreTool) []string {
+		out := make([]string, 0, len(list))
+		for _, t := range list {
+			out = append(out, t.Name())
+		}
+		return out
+	}
+	syncBindings := map[string][]string{
+		"worker":    toolNames(ts.WorkerTools()),
+		"planner":   toolNames(ts.PlannerTools()),
+		"mainagent": toolNames(ts.MainAgentTools()),
+		"pentest":   toolNames(ts.PentestTools()),
+		"retester":  toolNames(ts.RetesterTools()),
+		"planreview": {
+			"blackboard_get_state", "resolve_exploit_chains",
+			"search_all_worker_traces", "list_companies", "lookup_platform_taxonomy",
+		},
+	}
+	for ak, keys := range agent.SpecialistToolKeys() {
+		syncBindings[ak] = keys
+	}
+	for ak, keys := range syncBindings {
+		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
+			log.Printf("[v8] sync tools for %s failed: %v", ak, err)
+		}
+	}
+	for _, ak := range []string{"worker_bypass", "worker_payload_crafter", "retester"} {
+		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"audit_finding", "triage_finding", "lookup_platform_taxonomy"}); err != nil {
+			log.Printf("[v8] sync audit/taxonomy tools for %s failed: %v", ak, err)
+		}
+	}
+
+	prompts := agent.BuiltinPromptSeeds()
+	prompts["retester"] = agent.RetesterDefaultPrompt
+	prompts["reporter"] = agent.ReporterDefaultPrompt
+	for ak, tmpl := range prompts {
+		if strings.TrimSpace(tmpl) == "" {
+			continue
+		}
+		a, err := s.m.pg.GetAgentByKey(ak)
+		if err != nil || a == nil {
+			continue
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+			continue
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[v8] refresh prompt for %s failed: %v", ak, err)
+		}
 	}
 }
 

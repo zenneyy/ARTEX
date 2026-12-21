@@ -231,32 +231,32 @@ var builtinAgents = []builtinAgent{
 		{"EngagementDescription", "任务描述（测试对象/背景）", "测试 example.com 站点", "exploration"},
 		// Now 是全局 runtime 变量(见 server.globalPromptVars),不再在各 agent 目录里
 		// 重复定义,否则 withGlobalVars 追加时会与全局项撞名。
-	}, false, nil},
+	}, false, intp(0)},
 	{"planner", "规划", "planner", "读取态势、判定目标，只在确有未覆盖的新方向时补充探索意图（每任务一个规划循环）。", []promptVar{
 		{"Goal", "任务总目标", "拿下 example.com 的管理员权限", "exploration"},
 		{"AssetSummary", "资产计数/类型分布摘要(可选)", "domain:3 ip:5 site:2", "distilled"},
-	}, false, nil},
+	}, true, intp(0)},
 	{"mainagent", "主", "main", "人机接口：观察进展，把人的意图落成 hint 或高优先级意图。", []promptVar{
 		{"Goal", "当前任务目标", "拿下 example.com 的管理员权限", "exploration"},
 		{"AssetSummary", "开局态势摘要(可选)", "domain:3 ip:5", "distilled"},
 		{"FindingsSummary", "已确认漏洞摘要(可选)", "high:1 medium:2", "distilled"},
-	}, false, nil},
-	{"worker", "执行", "worker", "领取一条意图执行，把发现的事实/漏洞写回知识图谱后停止。", workerVars, false, nil},
-	{"worker_recon", "侦察专家 (Recon)", "worker", "外部侦察、资产梳理、web_rscan 无害 XSS/DOM-XSS、SPA 爬取与云元数据 SSRF 专家。", workerVars, true, nil},
-	{"worker_static_research", "静态审计专家 (Static)", "worker", "全程序 CPG 污点追踪、Tree-Sitter 语义 AST 切片与事务型 VFS 补丁专家。", workerVars, true, nil},
-	{"worker_fuzzer", "模糊测试专家 (Fuzzer)", "worker", "多消毒器矩阵编译、JVM Jazzer、结构化语法变异与持续模糊测试专家。", workerVars, true, nil},
-	{"worker_debugger_triage", "崩溃调试专家 (Debugger)", "worker", "无头 GDB/LLDB 调试、ASan 栈归一化、符号求解与稳定性校验专家。", workerVars, true, nil},
+	}, true, intp(0)},
+	{"worker", "执行", "worker", "领取一条意图执行，把发现的事实/漏洞写回知识图谱后停止。", workerVars, true, intp(0)},
+	{"worker_recon", "侦察专家 (Recon)", "worker", "外部侦察、资产梳理、web_rscan 无害 XSS/DOM-XSS、SPA 爬取与云元数据 SSRF 专家。", workerVars, true, intp(0)},
+	{"worker_static_research", "静态审计专家 (Static)", "worker", "全程序 CPG 污点追踪、Tree-Sitter 语义 AST 切片与事务型 VFS 补丁专家。", workerVars, true, intp(0)},
+	{"worker_fuzzer", "模糊测试专家 (Fuzzer)", "worker", "多消毒器矩阵编译、JVM Jazzer、结构化语法变异与持续模糊测试专家。", workerVars, true, intp(0)},
+	{"worker_debugger_triage", "崩溃调试专家 (Debugger)", "worker", "无头 GDB/LLDB 调试、ASan 栈归一化、符号求解与稳定性校验专家。", workerVars, true, intp(0)},
 	{"worker_bypass", "安全边界绕过专家 (Bypass)", "worker", "全平面 WAF/过滤器差分探针、协议解析差异、CSP/网关规范化绕过与 Android Frida/Pinning 突破专家。", workerVars, true, intp(0)},
 	{"worker_payload_crafter", "利用载荷锻造专家 (Payload Crafter)", "worker", "上下文精确逃逸载荷合成、多阶段编码链、API/Cloud/Android 实战 PoC 与多跳利用链输入锻造专家。", workerVars, true, intp(0)},
-	{"worker_exploit_architect", "武器化架构师 (Exploit)", "worker", "ROP/Z3/angr/堆风水利用链编排、单包并发竞态与确定性 PoV 交付专家。", workerVars, true, nil},
+	{"worker_exploit_architect", "武器化架构师 (Exploit)", "worker", "ROP/Z3/angr/堆风水利用链编排、单包并发竞态与确定性 PoV 交付专家。", workerVars, true, intp(0)},
 	// Auto:内置「平台操作」agent。不参与渗透编排循环,经对话页驱动,用工具操作平台。
-	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, nil},
+	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, true, intp(0)},
 	// 渗透测试:内置「独立渗透」agent。经对话页驱动,一人从侦察到收尾走完整条渗透链,自己规划自己执行自己验证。默认开启交互式 shell。
 	{"pentest", "渗透测试", "assistant", "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。", nil, true, intp(0)},
 	// 规划纠偏：任务绑定会话，只读态势 + 调整优先级/暂停恢复/纠偏终止，不创建意图（规划者是唯一意图写者）。
-	{"planreview", "规划纠偏", "assistant", "任务级规划纠偏：读态势、调优先级、暂停/恢复待领意图、给运行中意图纠偏或终止，并把新方向作为提案交给规划者。", nil, false, nil},
+	{"planreview", "规划纠偏", "assistant", "任务级规划纠偏：读态势、调优先级、暂停/恢复待领意图、给运行中意图纠偏或终止，并把新方向作为提案交给规划者。", nil, false, intp(0)},
 	// AI 环境修复：宿主环境页一键触发，读体检、批量安装缺失工具、读进度并汇报失败原因。
-	{"hostfix", "环境修复", "assistant", "宿主环境修复助手：读体检结果、批量安装缺失工具、确认安装结果并解释失败原因。", nil, false, nil},
+	{"hostfix", "环境修复", "assistant", "宿主环境修复助手：读体检结果、批量安装缺失工具、确认安装结果并解释失败原因。", nil, false, intp(0)},
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
@@ -265,7 +265,7 @@ func (d *DB) seedBuiltins() error {
 		var agentID int64
 		err := d.QueryRow(`
 INSERT INTO agents(key, name, description, role, builtin, enabled, interactive_shell, run_seconds)
-VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 3600))
+VALUES ($1, $2, NULLIF($3,''), $4, true, true, $5, COALESCE($6, 0))
 ON CONFLICT (key) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description
 RETURNING id`, a.key, a.name, a.desc, a.role, a.interactiveShell, a.runSeconds).Scan(&agentID)
 		if err != nil {
@@ -438,55 +438,55 @@ var builtinSkillVisibility = map[string][]string{
 	"source-code-hunting":         {"auto", "pentest", "worker", "worker_static_research", "worker_exploit_architect"},
 	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},
 	"src-acceptance":              {"worker_static_research"},
-	"cpg-taint":                   {"auto", "worker", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"},
-	"patch-watch":                 {"planner", "auto", "pentest", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_exploit_architect"},
+	"cpg-taint":                   {"auto", "pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect"},
+	"patch-watch":                 {"planner", "auto", "pentest", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_exploit_architect", "reporter"},
 	"vuln-hunting":                {"planner", "auto", "pentest", "worker", "worker_static_research", "worker_recon", "worker_exploit_architect"},
-	"playwright-cli":              {"pentest", "worker", "worker_recon"},
+	"playwright-cli":              {"pentest", "worker", "worker_recon", "worker_bypass"},
 	"threat-modeling":             {"auto", "pentest", "worker", "worker_static_research"},
-	"component-vuln-intel":        {"auto", "pentest", "worker", "worker_recon", "worker_static_research"},
-	"remediation":                 {"worker", "worker_static_research", "worker_exploit_architect"},
+	"component-vuln-intel":        {"auto", "pentest", "worker", "worker_recon", "worker_static_research", "reporter"},
+	"remediation":                 {"pentest", "worker", "worker_static_research", "worker_payload_crafter", "worker_exploit_architect"},
 	// Build, fuzzing, debugging & exploit weaponization
-	"build-engine":                {"worker", "worker_static_research", "worker_fuzzer"},
-	"fuzz-brain":                  {"worker", "worker_fuzzer", "worker_debugger_triage"},
-	"debugger":                    {"worker", "worker_fuzzer", "worker_debugger_triage"},
-	"forge":                       {"worker", "worker_debugger_triage", "worker_exploit_architect"},
-	"exploit-agent-weaponization": {"worker", "worker_exploit_architect"},
-	"zero-day-research":           {"worker", "worker_static_research", "worker_fuzzer", "worker_exploit_architect"},
+	"build-engine":                {"pentest", "worker", "worker_static_research", "worker_fuzzer"},
+	"fuzz-brain":                  {"pentest", "worker", "worker_fuzzer", "worker_debugger_triage"},
+	"debugger":                    {"pentest", "worker", "worker_fuzzer", "worker_debugger_triage"},
+	"forge":                       {"pentest", "worker", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect"},
+	"exploit-agent-weaponization": {"pentest", "worker", "worker_payload_crafter", "worker_exploit_architect"},
+	"zero-day-research":           {"pentest", "worker", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect"},
 	// Specialized ecosystems
 	"active-directory-attack":     {"pentest", "worker", "worker_exploit_architect"},
 	"ai-llm-app-attack":           {"pentest", "worker", "worker_recon", "worker_exploit_architect"},
-	"apk-reverse":                 {"worker", "worker_static_research", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter"},
-	"binary-mobile-reversing":     {"worker", "worker_static_research", "worker_debugger_triage", "worker_bypass"},
-	"mini-program":                {"pentest", "worker", "worker_recon"},
+	"apk-reverse":                 {"pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter"},
+	"binary-mobile-reversing":     {"pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_bypass"},
+	"mini-program":                {"pentest", "worker", "worker_recon", "worker_fuzzer", "worker_bypass"},
 	"smart-contract-audit":        {"worker", "worker_static_research", "worker_exploit_architect"},
 	"wireless-hardware-attack":    {"pentest", "worker"},
 	"redteam-ops":                 {"pentest", "worker", "worker_exploit_architect"},
 	"redteam-opsec":               {"pentest", "worker"},
 	// Verification & output standards
-	"pentest-verification":        {"auto", "pentest", "worker", "worker_recon", "worker_exploit_architect", "reporter"},
+	"pentest-verification":        {"auto", "pentest", "retester", "worker", "worker_recon", "worker_exploit_architect", "reporter"},
 	"pentest-output-standards":    {"auto", "pentest", "worker", "reporter"},
 	"reporting":                   {"auto", "pentest", "worker", "worker_exploit_architect", "reporter"},
 	// Extended tactical / enterprise / fraud / REA skills (from Pojun)
 	"blackgray-hunting":           {"planner", "pentest", "worker", "mainagent", "worker_recon", "worker_exploit_architect", "reporter"},
 	"business-fraud-testing":      {"planner", "pentest", "worker", "mainagent", "worker_recon", "worker_fuzzer", "worker_exploit_architect", "reporter"},
 	"payment-security":            {"planner", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_exploit_architect", "reporter"},
-	"java-middleware-hunting":     {"planner", "pentest", "worker", "worker_recon", "worker_static_research", "worker_exploit_architect"},
-	"cloud-k8s-hunting":           {"planner", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
+	"java-middleware-hunting":     {"planner", "pentest", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_bypass", "worker_exploit_architect"},
+	"cloud-k8s-hunting":           {"planner", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_exploit_architect", "reporter"},
 	"network-service-enumeration": {"planner", "pentest", "worker", "worker_recon"},
 	"cn-oa-hunting":               {"planner", "pentest", "worker", "worker_recon", "worker_exploit_architect"},
 	"rea-binary-reversing":        {"pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"},
 	"rea-app-behavior-analysis":   {"planner", "pentest", "worker", "worker_recon", "worker_static_research"},
-	"rea-vuln-verification":       {"pentest", "worker", "worker_recon", "worker_debugger_triage", "worker_exploit_architect"},
+	"rea-vuln-verification":       {"pentest", "worker", "worker_recon", "worker_debugger_triage", "worker_bypass", "worker_exploit_architect"},
 	// Deep P1-P6 offensive research, PATT corpus, protocol & MASTG skills
 	"payloads-all-the-things":             {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
-	"payload-craft-and-waf-bypass":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"payload-craft-and-waf-bypass":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
 	"web-advanced-protocols-and-client":   {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
-	"code-variant-and-diff-audit":         {"planner", "auto", "pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect"},
-	"api-protocols-and-auth-abuse":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
-	"cloud-iam-cicd-and-saas-attack":      {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
-	"k8s-rbac-and-runtime-escape":         {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
-	"android-mastg-deep-audit":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
-	"mobile-firebase-and-backend-audit":   {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
+	"code-variant-and-diff-audit":         {"planner", "auto", "pentest", "retester", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
+	"api-protocols-and-auth-abuse":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
+	"cloud-iam-cicd-and-saas-attack":      {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
+	"k8s-rbac-and-runtime-escape":         {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
+	"android-mastg-deep-audit":            {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
+	"mobile-firebase-and-backend-audit":   {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
 }
 
 // seedBuiltinSkillVisibility binds the shipped built-in skills to their default
@@ -971,19 +971,30 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 }
 
 func (d *DB) migrateAgentRunSeconds() error {
-	const flag = "agents_run_seconds_3600_v3"
-	if v, _, _ := d.GetSetting(flag); v == "done" {
+	if v, _, _ := d.GetSetting("agents_run_seconds_3600_v3"); v != "done" {
+		if err := d.applyAgentRunSeconds(1200, 3600); err != nil {
+			return err
+		}
+		if err := d.applyAgentRunSeconds(600, 3600); err != nil {
+			return err
+		}
+		_ = d.SetSetting("agents_run_seconds_3600_v3", "done")
+	}
+	const flagV4 = "agents_run_seconds_unlimited_v4"
+	if v, _, _ := d.GetSetting(flagV4); v == "done" {
 		return nil
 	}
-	// Upgrade untouched historical defaults (1200s / 600s) to 3600s (1 hour),
-	// leaving explicit 0 (unlimited) and user-customized values (e.g. 7200s) intact.
-	if err := d.applyAgentRunSeconds(1200, 3600); err != nil {
-		return err
+	// Unify untouched default run_seconds (3600 / 1200 / 600) to 0 (unlimited; user can still adjust 0..21600 in UI).
+	// Leaves custom user budgets (e.g. 1800, 7200, 14400, 21600) intact.
+	for _, legacyDefault := range []int{3600, 1200, 600} {
+		if err := d.applyAgentRunSeconds(legacyDefault, 0); err != nil {
+			return err
+		}
 	}
-	if err := d.applyAgentRunSeconds(600, 3600); err != nil {
-		return err
+	if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('worker','worker_recon','worker_static_research','worker_fuzzer','worker_debugger_triage','worker_bypass','worker_payload_crafter','worker_exploit_architect','pentest','retester','planner','mainagent','auto')`); err != nil {
+		return fmt.Errorf("enable interactive_shell defaults: %w", err)
 	}
-	return d.SetSetting(flag, "done")
+	return d.SetSetting(flagV4, "done")
 }
 
 func (d *DB) applyAgentRunSeconds(from, to int) error {

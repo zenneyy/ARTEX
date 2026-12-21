@@ -850,7 +850,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
-	if item.agentKey == "reporter" {
+	if item.agentKey == "reporter" || item.agentKey == "pentest" || item.agentKey == "retester" {
 		tids := item.taskIDs
 		if len(tids) == 0 && item.taskID > 0 {
 			tids = []int64{item.taskID}
@@ -862,11 +862,20 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 			}
 			seenTID[tid] = true
 			if pp, found, perr := pg.GetTaskProgramProfile(strconv.FormatInt(tid, 10)); perr == nil && found && pp != nil && !pp.IsZero() {
-				if taxBlock := agent.RenderReporterTaxonomyBlock(pp); taxBlock != "" {
-					if len(tids) > 1 {
-						msg += fmt.Sprintf("\n\n【任务 #%d 专属平台报告规范】", tid)
+				if item.agentKey == "reporter" {
+					if taxBlock := agent.RenderReporterTaxonomyBlock(pp); taxBlock != "" {
+						if len(tids) > 1 {
+							msg += fmt.Sprintf("\n\n【任务 #%d 专属平台报告规范】", tid)
+						}
+						msg += taxBlock
 					}
-					msg += taxBlock
+				} else if profBlock := agent.ProgramProfileBlock(pp); profBlock != "" {
+					msg += profBlock
+				}
+			}
+			if item.agentKey == "pentest" || item.agentKey == "retester" {
+				if fi := agent.GetTaskBlackboard(tid).RenderFailureIntelligencePrompt(""); fi != "" {
+					msg += fi
 				}
 			}
 		}

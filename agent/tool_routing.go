@@ -29,11 +29,19 @@ var toolRoutingExclude = map[string]bool{
 // versatileExplorationTools are core transport/CLI tools whose legitimate probes often encounter
 // expected HTTP 404/4xx responses, timeouts, or schema trial-and-error; raise their risky error bar.
 var versatileExplorationTools = map[string]bool{
-	"http_request":              true,
-	"http_probe":                true,
-	"Bash":                      true,
-	"forge_concolic_solve_path": true,
-	"validate_finding":          true,
+	"http_request":                  true,
+	"http_probe":                    true,
+	"Bash":                          true,
+	"forge_concolic_solve_path":     true,
+	"validate_finding":              true,
+	"bypass_probe_oracle":           true,
+	"fuzz_param":                    true,
+	"web_rscan":                     true,
+	"web_burp_send_intruder":        true,
+	"web_burp_intruder_run":         true,
+	"mobile_dynamic_crawl_and_fuzz": true,
+	"api_fuzz_inject_seed":          true,
+	"cli_run_adapted":               true,
 }
 // toolRoutingBlock renders the dimension-scoped tool history. Empty when there
 // are fewer than two tools or fewer than 8 total uses (not enough signal).

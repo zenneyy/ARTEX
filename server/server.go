@@ -906,16 +906,16 @@ func (s *Server) agentMaxTurns(key string) int {
 	return a.MaxTurns
 }
 
-// DefaultAgentRunSeconds is the default per-intent/per-run wall-clock budget (1 hour).
-// MaxAgentRunSeconds is the maximum configurable finite run_seconds cap (2 hours);
-// explicit 0 remains unlimited (still bounded by optional task-level deadline).
+// DefaultAgentRunSeconds is the default per-intent/per-run wall-clock budget (0 = unlimited, bounded by optional task deadline).
+// MaxAgentRunSeconds is the maximum configurable finite run_seconds cap (21600 = 6 hours);
+// explicit 0 remains unlimited.
 const (
-	DefaultAgentRunSeconds = 3600
-	MaxAgentRunSeconds     = 7200
+	DefaultAgentRunSeconds = 0
+	MaxAgentRunSeconds     = 21600
 )
 
 // clampAgentRunSeconds normalizes a configured run_seconds value: negative → 0
-// (unlimited), positive values above MaxAgentRunSeconds → MaxAgentRunSeconds (7200).
+// (unlimited), positive values above MaxAgentRunSeconds → MaxAgentRunSeconds (21600).
 func clampAgentRunSeconds(v int) int {
 	if v < 0 {
 		return 0
@@ -927,9 +927,8 @@ func clampAgentRunSeconds(v int) int {
 }
 
 // agentRunSeconds returns the configured wall-clock run budget (seconds) for an
-// agent key (0 = unlimited; DefaultAgentRunSeconds=3600 fallback when no DB or no
-// row, matching schema; capped at MaxAgentRunSeconds=7200 when positive).
-// Preserves explicit 0 (unlimited) on worker_<role> rows and only falls back when no role row exists.
+// agent key (0 = unlimited default when no DB or no row; capped at MaxAgentRunSeconds=21600 when positive).
+// Preserves explicit values (0 or 1..21600) on worker_<role> rows and only falls back when no role row exists.
 func (s *Server) agentRunSeconds(key string) int {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return DefaultAgentRunSeconds

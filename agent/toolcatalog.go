@@ -36,25 +36,36 @@ type ToolSeed struct {
 func (t *ToolSet) PentestTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.listAssets(), t.insertAssets(), t.addFinding(), t.auditFinding(), t.triageFinding(), t.lookupPlatformTaxonomy(), t.listFindings(), t.listCompanies(),
-		t.httpRequest(), t.sessionLogin(), t.httpProbe(), t.validateFinding(), t.forgeVerifyChainPoV(), t.oastToken(), t.oastPoll(),
-		t.webBurpStatus(), t.webBurpSendRepeater(), t.webBurpSendWebSocket(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpGetSitemap(),
-		t.targetVersionRecon(), t.patchResolveUpstreamDiff(), t.patchExecuteLoop(), t.webCrawlSPA(), t.webRscan(),
-		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeSubdomainOSINT(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
-		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
-		t.searchVulns(), t.getVuln(), t.searchRecentCritical(),
+		t.recordPrimitive(), t.resolveChains(), t.blackboardGetState(), t.blackboardBreakPlateau(), t.blackboardPromoteChain(), t.blackboardBridgeChains(),
+		t.httpRequest(), t.sessionLogin(), t.httpProbe(), t.diffResponses(), t.apiContract(), t.authRequest(), t.validateFinding(), t.forgeVerifyChainPoV(), t.pocScaffold(), t.fuzzParam(), t.oastToken(), t.oastPoll(),
+		t.apiIngestSurface(), t.apiSynthesizeViableHarness(), t.apiFuzzStartDaemon(), t.apiFuzzStatusDaemon(), t.apiFuzzInjectSeed(), t.apiFuzzStopDaemon(), t.apiFuzzListSessions(), t.apiFuzzDedupAnomalies(), t.apiFuzzTriageAnomaly(),
+		t.webBurpStatus(), t.webBurpProxyHistory(), t.webBurpWebsocketHistory(), t.webBurpActiveScan(), t.webBurpScanStatus(), t.webBurpSendRepeater(), t.webBurpIntruderRun(), t.webBurpDecodeEncode(), t.webBurpSendWebSocket(), t.webBurpVerifyIssue(), t.webBurpExtractPrincipals(), t.webBurpAuditJWT(), t.webBurpAuditGraphQLWS(), t.webBurpCoverageSync(), t.webBurpGetSitemap(), t.webBurpGenerateCollaborator(), t.webBurpPollCollaborator(), t.webBurpListBChecks(), t.webBurpManageBCheck(),
+		t.targetVersionRecon(), t.patchResolveUpstreamDiff(), t.patchSemanticDiff(), t.patchDraftExploits(), t.patchExecuteLoop(), t.postExploitHandoff(),
+		t.webCrawlSPA(), t.webCrawlStateGraph(), t.webRscan(), t.webTestAuthMatrix(), t.webTestRaceCondition(), t.webAuditEndpointAccess(), t.webAuditJWT(), t.webAuditProtocol(), t.webPivotCloudSSRF(),
+		t.apiReconHarvestStatic(), t.apiReconSpiderMPA(), t.apiReconRoutePermTree(), t.jsAudit(), t.miniappUnpack(), t.miniappAudit(),
+		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(), t.hexstrikeSubdomainOSINT(), t.hexstrikePipelineTransform(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(),
+		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(), t.mobileFridaHook(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
+		t.businessInvariantFuzz(), t.llmAppAudit(), t.infraMiddlewareAudit(), t.paymentSecurityAudit(), t.smartContractAudit(),
+		t.cliRunAdapted(), t.cliIngestScanOutput(), t.repoMap(), t.sastScan(), t.codeTrace(), t.patchVariants(), t.cpgScanTaintPaths(), t.cpgExtractSemanticSlice(),
+		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
-		t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
+		t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
+		t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.saveScript(), t.runScript(), t.readOutput(),
 	}
 }
 
 // RetesterTools returns the verification tool suite mounted by ChatAgent when running as "retester".
 func (t *ToolSet) RetesterTools() []actool.CoreTool {
 	return []actool.CoreTool{
-		t.httpRequest(), t.sessionLogin(), t.validateFinding(), t.forgeVerifyChainPoV(), t.patchExecuteLoop(),
-		t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.oastToken(), t.oastPoll(),
+		t.httpRequest(), t.sessionLogin(), t.httpProbe(), t.diffResponses(), t.authRequest(), t.validateFinding(), t.forgeVerifyChainPoV(), t.patchExecuteLoop(),
+		t.auditFinding(), t.triageFinding(), t.lookupPlatformTaxonomy(), t.recordFact(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
+		t.webRscan(), t.webCrawlSPA(), t.webTestAuthMatrix(), t.webTestRaceCondition(), t.webAuditJWT(), t.webAuditProtocol(), t.webPivotCloudSSRF(), t.jsAudit(),
+		t.webBurpSendRepeater(), t.webBurpDecodeEncode(), t.webBurpVerifyIssue(), t.webBurpAuditJWT(), t.webBurpAuditGraphQLWS(), t.oastToken(), t.oastPoll(),
+		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(), t.mobileFridaHook(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
+		t.saveScript(), t.runScript(), t.readOutput(),
 	}
 }
 
@@ -124,7 +135,8 @@ func BuiltinToolSeeds() []ToolSeed {
 	byAgent := builtinToolsByAgent()
 	order := []string{
 		"mainagent", "goals", "planner", "worker",
-		"worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect",
+		"worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage",
+		"worker_bypass", "worker_payload_crafter", "worker_exploit_architect",
 		"auto", "pentest", "retester", "hostfix",
 	}
 

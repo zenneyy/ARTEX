@@ -4,16 +4,13 @@ import (
 	"testing"
 )
 
-// agentRunSeconds 在读不到 DB / 读不到行时的兜底值必须是 DefaultAgentRunSeconds（3600 = 1 小时种子默认），
-// 正数上限由 MaxAgentRunSeconds（7200 = 2 小时）夹逼，显式 0（不限时）保留不变。
+// agentRunSeconds 在读不到 DB / 读不到行时的兜底值必须是 DefaultAgentRunSeconds（0 = 不限时，受任务级截止时间约束），
+// 正数上限由 MaxAgentRunSeconds（21600 = 6 小时）夹逼，显式 0（不限时）保留不变。
 func TestAgentRunSecondsFallbackMatchesSeedDefault(t *testing.T) {
 	s := &Server{}
 	got := s.agentRunSeconds("worker")
 	if got != DefaultAgentRunSeconds {
-		t.Errorf("agentRunSeconds 兜底 = %d, want %d（必须与 1 小时种子默认一致）", got, DefaultAgentRunSeconds)
-	}
-	if got == 0 {
-		t.Error("兜底值不能是 0（不限时）")
+		t.Errorf("agentRunSeconds 兜底 = %d, want %d（必须与默认不限时一致）", got, DefaultAgentRunSeconds)
 	}
 }
 
@@ -27,7 +24,9 @@ func TestClampAgentRunSeconds(t *testing.T) {
 		{1800, 1800},
 		{3600, 3600},
 		{7200, 7200},
-		{7201, MaxAgentRunSeconds},
+		{14400, 14400},
+		{21600, 21600},
+		{21601, MaxAgentRunSeconds},
 		{86400, MaxAgentRunSeconds},
 	}
 	for _, tc := range cases {

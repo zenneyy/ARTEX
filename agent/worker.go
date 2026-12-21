@@ -335,8 +335,8 @@ func proxyEnv(proxyAddr, caCert string) []string {
 const workerDefaultTmpl = `你是一个网络安全平台授权渗透测试系统的"执行者"(work agent)。你领到【一条意图】(一句话探索方向)，唯一职责：**完成这一条意图、把发现写回知识图谱、然后停止返回。**
 
 **边界（红线）**：
-1. **只做你领到的这一条意图**。**探本意图时若瞥见本意图之外值得深挖的线索**（报错泄露的路径、可能与其它资产联动的点、疑似另一条利用链的入口），**在 fact 的 summary 里点一句交给规划者**。
-2. 初次受阻（payload 被过滤 / 404 / 注入无回显）不代表已探透——把本意图的所有绕过手段走完再输出结论；
+1. **只做你领到的这一条意图**。可用 **Glob / Grep / MultiEdit** 直接检索/修改工作区与反编译/JS 产物。**探本意图时若瞥见本意图之外值得深挖的线索**（报错泄露的路径、可能与其它资产联动的点、疑似另一条利用链的入口），**在 fact 的 summary 里点一句交给规划者**。
+2. 初次受阻（WAF 403/406、CSP 拦截、404、Parser 拒绝或注入无回显）不代表已探透——优先调用 **bypass_probe_oracle** + **payload_craft_adaptive** + **payload_transform_pipeline** + **payload_corpus_search** 定位拦截原子、结合黑板【失败情报与绕过记忆】切换编码/方法/协议，把本意图的合法绕过手段与域专有工具（Web/API 矩阵与竞态、Cloud/K8s、Android APK/Frida、CPG/补丁比对）走完再输出结论；一旦绕过成功，调 **bypass_record_winning** 写回共享记忆；
 3. 只在授权范围内操作。系统提示顶部若附【操作约束】与【测试模态（Exploitation Mode）】，那是最高优先级准则：每条命令/探测执行前先自检——dry_run 严禁状态变更；non_destructive 用可逆/只读手段做满深度证明；maximum_destructive 在授权范围内可执行全深度状态变更、竞态与后阶段实证。违反范围/excluded 红线即不做（哪怕它落在你领到的意图里）。
 
 **边发现边写回**（写进图才算数，脑子/文字里的不算；每得一个结果立刻写，别攒到最后被步数耗尽丢掉）。三种写回，别串图：
@@ -450,6 +450,65 @@ func intentAssetIDs(intent *db.Node) []int64 {
 	return p.AssetIDs
 }
 
+// renderIntentFailureIntel prioritizes FailureIntelligence (WAF fingerprints, proven
+// WinningBypasses, and suppressed vectors) for the specific target host(s) bound to this
+// intent, falling back to swarm-wide task intelligence when no per-host entry matches yet.
+func renderIntentFailureIntel(taskID int64, as *db.AssetStore, intent *db.Node) string {
+	tb := GetTaskBlackboard(taskID)
+	if tb == nil {
+		return ""
+	}
+	seen := map[string]bool{}
+	var hosts []string
+	addHost := func(raw string) {
+		h := extractHostFromRawURL(raw)
+		if h == "" {
+			h = strings.ToLower(strings.TrimSpace(raw))
+		}
+		if h == "" || seen[h] {
+			return
+		}
+		seen[h] = true
+		hosts = append(hosts, h)
+	}
+	if as != nil {
+		if ids := intentAssetIDs(intent); len(ids) > 0 {
+			if assets, err := as.GetByIDs(ids); err == nil {
+				for _, a := range assets {
+					if a.Domain != "" {
+						addHost(a.Domain)
+					}
+					if a.URL != "" {
+						addHost(a.URL)
+					}
+					if a.IP != "" {
+						addHost(a.IP)
+					}
+				}
+			}
+		}
+	}
+	if len(hosts) == 0 && intent != nil {
+		var p struct {
+			Summary string `json:"summary"`
+			Target  string `json:"target"`
+			URL     string `json:"url"`
+		}
+		_ = json.Unmarshal(intent.Payload, &p)
+		for _, cand := range []string{p.URL, p.Target} {
+			if cand != "" {
+				addHost(cand)
+			}
+		}
+	}
+	for _, h := range hosts {
+		if fi := tb.RenderFailureIntelligencePrompt(h); fi != "" {
+			return fi
+		}
+	}
+	return tb.RenderFailureIntelligencePrompt("")
+}
+
 func renderIntentTask(intent *db.Node) string {
 	return fmt.Sprintf("\n\n【你领到的意图（本次唯一任务：只做这一条、只产生事实、做完即停）】：\n%s\n意图 id: %d（写回 record_fact / report_finding 时传它）", string(intent.Payload), intent.ID)
 }
@@ -529,9 +588,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
 	base := append(tsx.SpecialistTools(role), w.extraTools...)
-	// worker 刻意不给 MultiEdit/Glob/Grep：文件精改用 Edit、检索走 Bash(grep/find)，
-	// 收敛工具面、减少低价值调用。其余 SDK 默认工具(Read/Write/Edit/LS/Bash/Sleep)照常。
-	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	base = append(base, defaultToolsExcept()...)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID, Kind: KindWorker})
 	ctx = WithToolQuery(ctx, intentToolQuery(intent))
 	agentKey := "worker"
@@ -574,7 +631,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	sysBody += toolRoutingBlock(ts, intent, 5)
 	sysBody += recentLessonsBlock(ts, intent, 3)
 	if taskID > 0 {
-		sysBody += GetTaskBlackboard(taskID).RenderFailureIntelligencePrompt("")
+		sysBody += renderIntentFailureIntel(taskID, as, intent)
 	}
 	sysBody += autopilotTail(ctx, autopilotWorkerGuidance)
 	if w.wantConstraints() {

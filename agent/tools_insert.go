@@ -960,6 +960,10 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.saveScript(), t.runScript(), t.readOutput(),
 		t.patchSemanticDiff(), t.patchWatchManage(), t.patchDraftExploits(),
 		t.targetVersionRecon(), t.patchResolveUpstreamDiff(), t.patchExecuteLoop(), t.postExploitHandoff(),
+		t.resolveChains(), t.blackboardGetState(), t.blackboardPromoteChain(), t.blackboardBridgeChains(),
+		t.webCrawlStateGraph(), t.cloudAuditSurface(), t.k8sSurfaceAudit(),
+		t.mobileAPKAudit(), t.mobileFridaHook(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
+		t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
 	}
 }
 

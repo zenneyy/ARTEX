@@ -56,7 +56,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [skillVisible, setSkillVisible] = React.useState<string[]>([]);
   const [preview, setPreview] = React.useState("");
   const [maxTurns, setMaxTurns] = React.useState("0");
-  const [runSecs, setRunSecs] = React.useState("3600");
+  const [runSecs, setRunSecs] = React.useState("0");
   // "" = 跟随(未绑定)；否则为 profile id 字符串
   const [llmProfileId, setLlmProfileId] = React.useState("");
   const [llmProfiles, setLlmProfiles] = React.useState<NonNullable<AgentDetail["llm_profiles"]>>([]);
@@ -108,7 +108,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setMcpToolsVisible(d.visibility?.mcp_tools ?? {});
         setSkillVisible(d.visibility?.skill ?? []);
         setMaxTurns(String(d.agent?.max_turns ?? 0));
-        setRunSecs(String(d.agent?.run_seconds ?? 3600));
+        setRunSecs(String(d.agent?.run_seconds ?? 0));
         setLlmProfileId(d.agent?.llm_profile_id != null ? String(d.agent.llm_profile_id) : "");
         setLlmProfiles(d.llm_profiles ?? []);
         setWebSearch(!!d.agent?.web_search);
@@ -235,7 +235,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
       };
       if (showConfig) {
         patch.max_turns = Math.max(0, Math.floor(Number(maxTurns) || 0));
-        patch.run_seconds = Math.min(7200, Math.max(0, Math.floor(Number(runSecs) || 0)));
+        patch.run_seconds = Math.min(21600, Math.max(0, Math.floor(Number(runSecs) || 0)));
       }
       if (showWebSearch) patch.web_search = webSearch;
       if (showLocalExec) patch.local_exec = localExec;
@@ -555,9 +555,29 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
                         value={maxTurns} onChange={(e) => setMaxTurns(e.target.value)} />
                     </div>
                     <div className="grid gap-1.5">
-                      <Label htmlFor="run-seconds" className="text-xs">运行时长（秒，默认 3600，上限 7200；0=不限）</Label>
-                      <Input id="run-seconds" type="number" min={0} max={7200} className="h-8 w-36"
-                        value={runSecs} onChange={(e) => setRunSecs(e.target.value)} />
+                      <Label htmlFor="run-seconds" className="text-xs">运行时长（秒，默认 0=不限，上限 21600=6小时）</Label>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Input id="run-seconds" type="number" min={0} max={21600} className="h-8 w-36"
+                          value={runSecs} onChange={(e) => setRunSecs(e.target.value)} />
+                        {([
+                          { label: "不限", val: "0" },
+                          { label: "1h", val: "3600" },
+                          { label: "2h", val: "7200" },
+                          { label: "4h", val: "14400" },
+                          { label: "6h", val: "21600" },
+                        ] as const).map((p) => (
+                          <Button
+                            key={p.val}
+                            type="button"
+                            size="sm"
+                            variant={runSecs === p.val ? "secondary" : "outline"}
+                            className="h-7 px-2 text-xs"
+                            onClick={() => setRunSecs(p.val)}
+                          >
+                            {p.label}
+                          </Button>
+                        ))}
+                      </div>
                     </div>
                   </>
                 )}

@@ -239,9 +239,10 @@ func (t *ToolSet) proposeIntentTool() actool.CoreTool {
 func (t *ToolSet) PlanReviewTools() []actool.CoreTool {
 	return []actool.CoreTool{
 		t.graphOverview(), t.listFacts(), t.listFindings(), t.nodeDetail(),
-		t.expandDigest(), t.listWorkerTraces(), t.getWorkerOutput(), t.getWorkerTrace(),
+		t.expandDigest(), t.listWorkerTraces(), t.getWorkerOutput(), t.getWorkerTrace(), t.searchAllWorkerTraces(),
 		t.listGoals(),
-		t.listAssets(), t.listUntestedAssets(),
+		t.listAssets(), t.listUntestedAssets(), t.listCompanies(),
+		t.blackboardGetState(), t.resolveChains(), t.lookupPlatformTaxonomy(),
 		t.addHint(),
 		t.setIntentPriorityTool(), t.pauseIntentTool(), t.resumeIntentTool(),
 		t.steerWorkTool(), t.killWorkTool(),
@@ -258,13 +259,13 @@ const planReviewDefaultTmpl = `你是授权渗透测试任务的"规划纠偏"�
 - 你只能：读态势、调优先级、暂停/恢复待领意图、给运行中意图注入纠偏、终止跑偏意图、提交新方向提案、写战略提示。
 
 **工作流**：
-1. 先用 graph_overview（view=index）+ list_goals + list_worker_traces 看清：目标是什么、哪些意图在跑/待领、最近有没有产出。
+1. 先用 graph_overview（view=index）+ list_goals + list_worker_traces + blackboard_get_state + resolve_exploit_chains 看清：目标是什么、哪些意图在跑/待领、最近有没有产出、有哪些可升级利用链或停滞点，必要时调 search_all_worker_traces / lookup_platform_taxonomy / list_companies 核对具体卡点与平台 VRT 分类要求。
 2. 判断问题属于哪一类，再用对应工具：
-   - 优先级不对 → set_intent_priority。
+   - 优先级不对 → set_intent_priority（发现 P3/P4→P1 利用链或版本/补丁回归线索时应主动提优）。
    - 低价值方向还没跑 → pause_intent（已经跑起来就 kill_work，理由必填）。
-   - 运行中方向偏了但还能救 → steer_work（说清停什么、转向什么）。
+   - 运行中方向偏了/卡在 WAF/CSP/SSL Pinning 拦截或需要切用专业工具 → steer_work（说清停什么、转向什么，或引导调 bypass_probe_oracle / payload_craft_adaptive / Frida / CPG）。
    - 缺陷方向/前提失效 → kill_work（必须写原因）。
-   - 整个方向缺失/人要求立刻测某目标 → propose_intent（规划者下一轮处理）。
+   - 整个方向缺失（例如缺少 bypass_specialist / payload_crafter 接力、补丁比对、Android/Cloud 面、或人要求立刻测某目标）→ propose_intent（规划者下一轮处理）。
    - 只是战略偏好 → add_hint。
 3. 每次动作后用人话复述：改了什么、为什么、预期下一步。不要堆工具名。
 
