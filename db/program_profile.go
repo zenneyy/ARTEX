@@ -29,7 +29,27 @@ const (
 	ProgramProfileMaxRPS        = 100
 	ProgramProfileMaxHosts      = 200
 	ProgramProfileMaxConcurrent = 32
+
+	ExploitationModeDryRun             = "dry_run"
+	ExploitationModeNonDestructive     = "non_destructive"
+	ExploitationModeMaximumDestructive = "maximum_destructive"
 )
+
+// NormalizeExploitationMode canonicalizes task testing mode values.
+func NormalizeExploitationMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", true
+	case "dry_run", "dry-run", "readonly", "read_only":
+		return ExploitationModeDryRun, true
+	case "non_destructive", "non-destructive", "safe", "standard":
+		return ExploitationModeNonDestructive, true
+	case "maximum_destructive", "maximum-destructive", "destructive", "full":
+		return ExploitationModeMaximumDestructive, true
+	default:
+		return "", false
+	}
+}
 
 var ErrTaskNotFound = errors.New("task not found")
 
@@ -39,8 +59,9 @@ type ProgramProfile struct {
 	Scope           []string `json:"scope,omitempty"`
 	Excluded        []string `json:"excluded,omitempty"`
 	ScannersAllowed []string `json:"scanners_allowed,omitempty"`
-	AllowRace       bool     `json:"allow_race,omitempty"`
-	DryRun          bool     `json:"dry_run,omitempty"`
+	AllowRace        bool     `json:"allow_race,omitempty"`
+	DryRun           bool     `json:"dry_run,omitempty"`
+	ExploitationMode string   `json:"exploitation_mode,omitempty"` // dry_run | non_destructive | maximum_destructive
 	RPS             float64  `json:"rps,omitempty"` // 0 = 不限速
 	// P2-4 第一批：只对原生 HTTP 执行器生效的硬边界。空 allowlist = 不限制；
 	// denied 永远优先。host 支持精确匹配或 *.example.com 通配。
@@ -152,7 +173,35 @@ func (p *ProgramProfile) Normalize() error {
 	} else {
 		p.MinReportSeverity = ""
 	}
+	if strings.TrimSpace(p.ExploitationMode) != "" {
+		normMode, okMode := NormalizeExploitationMode(p.ExploitationMode)
+		if !okMode {
+			return fmt.Errorf("exploitation_mode 非法值: %q (支持 dry_run/non_destructive/maximum_destructive)", p.ExploitationMode)
+		}
+		p.ExploitationMode = normMode
+	}
+	if p.ExploitationMode == ExploitationModeDryRun {
+		p.DryRun = true
+	} else if p.DryRun && p.ExploitationMode == ExploitationModeMaximumDestructive {
+		return fmt.Errorf("dry_run 与 exploitation_mode=maximum_destructive 不能同时开启")
+	} else if p.DryRun && p.ExploitationMode == "" {
+		p.ExploitationMode = ExploitationModeDryRun
+	}
 	return nil
+}
+
+// EffectiveExploitationMode resolves the active mode for a ProgramProfile.
+func (p *ProgramProfile) EffectiveExploitationMode() string {
+	if p == nil {
+		return ExploitationModeNonDestructive
+	}
+	if p.DryRun {
+		return ExploitationModeDryRun
+	}
+	if m, ok := NormalizeExploitationMode(p.ExploitationMode); ok && m != "" {
+		return m
+	}
+	return ExploitationModeNonDestructive
 }
 
 func (p *ProgramProfile) IsZero() bool {
@@ -160,7 +209,7 @@ func (p *ProgramProfile) IsZero() bool {
 		len(p.Excluded) == 0 && len(p.ScannersAllowed) == 0 &&
 		len(p.AllowedHosts) == 0 && len(p.DeniedHosts) == 0 &&
 		p.WindowStart == "" && p.WindowEnd == "" && p.Timezone == "" &&
-		!p.AllowRace && !p.DryRun && p.RPS == 0 && p.MaxConcurrent == 0 &&
+		!p.AllowRace && !p.DryRun && p.ExploitationMode == "" && p.RPS == 0 && p.MaxConcurrent == 0 &&
 		len(p.AllowedTaxonomyCategories) == 0 && len(p.AllowedSeverities) == 0 &&
 		p.MinReportSeverity == "" && len(p.ExcludedVulnClasses) == 0 && !p.StrictTaxonomy)
 }

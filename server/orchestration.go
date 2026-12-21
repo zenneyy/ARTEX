@@ -795,7 +795,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
 // reseedGoalsPrompt 完全同构。
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_chain_v4"
+	const flag = "planner_prompt_mode_v5"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -825,7 +825,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
 // settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_chain_v5"
+	const flag = "worker_prompt_mode_v6"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -889,7 +889,7 @@ func (s *Server) seedSpecialistToolBindings() {
 // reseedSpecialistPrompts syncs the 5 CRS specialist prompt bodies to the latest code
 // defaults once, preserving version history in agent_prompts.
 func (s *Server) reseedSpecialistPrompts() {
-	const flag = "crs_specialist_prompts_v2"
+	const flag = "crs_specialist_prompts_v3"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

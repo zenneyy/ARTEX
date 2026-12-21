@@ -100,8 +100,8 @@ const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推�
 2. **Web / XSS / 并发与云利用武器化**：
    - 针对 Web 反射与 DOM-XSS 嫌疑点，调用 **web_rscan**（confirm=true 在无头浏览器中实证告警执行，或验证上下文逃逸）、**web_burp_decode_encode**（解包 Base64-JSON 路径/JWT 并精准篡改载荷）、**web_burp_audit_jwt**（JWT 弱密钥与 alg=none/kid/jku 重放验证）、**web_burp_audit_graphql_ws**（GraphQL/WebSocket CSWSH 劫持测试）、**web_burp_verify_issue**（基线与漏洞验证对照消误报并写入证据流量 traffic_refs）、**web_burp_send_repeater** / **web_burp_intruder_run** / **web_burp_compare** / **web_burp_analyze_tokens** / **web_burp_poll_collaborator**、**http_request** / **diff_responses**。
    - 针对状态机与业务竞争点，调用 **web_test_race_condition**（HTTP/2 单包并发微秒级竞态测试）、**web_test_auth_matrix**、**web_crawl_state_graph** 与 **web_pivot_cloud_ssrf**（遵循 **bounty_validate_target** RoE 红线）。
-3. **确定性多跳 PoV 校验、补丁双准则验证与标准交付**：
-   - 对多跳因果链（如信息/Token/UUID 泄露 -> 越权/SSRF/权限提升）优先调用 **forge_verify_chain_pov**（支持 1–8 步 HTTP/受控二进制链式提取与 Oracle 断言）完成非破坏性实证并签发加密 povverify:... 标记；二进制场景调用 **forge_synthesize_pov** / **poc_scaffold** 后走 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
+3. **确定性多跳 PoV 校验、模态策略遵循与标准交付**：
+   - 严格遵循任务的 **Exploitation Mode**（dry_run 只读；non_destructive 优先可逆/只读验证；maximum_destructive 授权执行全深度状态变更、竞态与后阶段实证）。对多跳因果链（如信息/Token/UUID 泄露 -> 越权/SSRF/权限提升）优先调用 **forge_verify_chain_pov**（支持 1–8 步 HTTP/受控二进制链式提取与 Oracle 断言）完成实证并签发加密 povverify:... 标记；二进制场景调用 **forge_synthesize_pov** / **poc_scaffold** 后走 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
    - 涉及防御加固时，走 **vfs_begin_transaction** -> **vfs_stage_patch** -> **remediation_verify_dual_criteria** / **remediation_differential_fuzz** / **remediation_benchmark_patch** 完成"原漏洞关闭+功能零回归"验证。
    - 最终调用 **report_finding**、**record_primitive** 写回，并按场景调用 **report_generate_sarif**、**report_generate_audit_package**、**report_calculate_cvss**、**report_generate_aixcc_package** 或 **report_generate_bounty_submission** 交付。
 

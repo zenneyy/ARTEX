@@ -393,12 +393,25 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 			}
 			dryRun := spec.DryRun
 			disableRace := spec.DisableRace
+			allowDestructive := spec.AllowDestructive
 			if pp := GetTaskProgramProfile(r.TaskID); pp != nil {
-				if pp.DryRun {
+				mode := pp.EffectiveExploitationMode()
+				switch mode {
+				case "dry_run":
 					dryRun = true
-				}
-				if !pp.AllowRace {
 					disableRace = true
+					allowDestructive = false
+				case "maximum_destructive":
+					dryRun = false
+					disableRace = false
+					allowDestructive = true
+				default:
+					if !pp.AllowRace {
+						disableRace = true
+					}
+					if pp.ExploitationMode == "non_destructive" {
+						allowDestructive = false
+					}
 				}
 			}
 			req := APIFuzzStartRequest{
@@ -414,7 +427,7 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 				RPSLimit:         spec.RPSLimit,
 				DryRun:           dryRun,
 				DisableRace:      disableRace,
-				AllowDestructive: spec.AllowDestructive,
+				AllowDestructive: allowDestructive,
 				RouteThroughBurp: spec.RouteThroughBurp,
 			}
 			if _, serr := r.APIFuzzMgr.StartSession(r.Context(), req, authFn, oastFn); serr == nil {

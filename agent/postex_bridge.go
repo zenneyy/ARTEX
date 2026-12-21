@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -27,10 +28,16 @@ func (t *ToolSet) ResolvePostExPosture() PostExPosture {
 	if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
 		return PostExBlockedDryRun
 	}
-	if !t.isLabAuthorized() {
+	if t.EffectiveExploitationMode() == db.ExploitationModeMaximumDestructive {
+		return PostExFullAuthorized
+	}
+	if t.programProfile != nil && t.programProfile.ExploitationMode == db.ExploitationModeNonDestructive {
 		return PostExBountySafeProof
 	}
-	return PostExFullAuthorized
+	if t.isLabAuthorized() {
+		return PostExFullAuthorized
+	}
+	return PostExBountySafeProof
 }
 
 // postExploitHandoff routes verified Stage 3/4 findings into scope-gated post-exploitation:

@@ -67,6 +67,25 @@ func GetTaskProgramProfile(taskID int64) *db.ProgramProfile {
 	return &cp
 }
 
+// EffectiveProgramExploitationMode resolves the enforced testing posture from ProgramProfile and dryRun flag.
+func EffectiveProgramExploitationMode(p *db.ProgramProfile, dryRun bool) string {
+	if dryRun || (p != nil && p.DryRun) {
+		return db.ExploitationModeDryRun
+	}
+	if p != nil {
+		return p.EffectiveExploitationMode()
+	}
+	return db.ExploitationModeNonDestructive
+}
+
+// EffectiveExploitationMode returns the active testing posture bound to this ToolSet.
+func (t *ToolSet) EffectiveExploitationMode() string {
+	if t == nil {
+		return db.ExploitationModeNonDestructive
+	}
+	return EffectiveProgramExploitationMode(t.programProfile, t.dryRun)
+}
+
 // ProgramProfileBlock 渲染 program profile 提示块；空 profile 返回空串，
 // 保证未配置 profile 的任务提示词逐字不变。
 func ProgramProfileBlock(p *db.ProgramProfile) string {
@@ -92,6 +111,16 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 	}
 	if p.DryRun {
 		b.WriteString("\n- **dry-run**：只做只读验证，不执行状态变更。原生 http_request 的 POST/PUT/PATCH/DELETE 会被拒绝（session_login 例外，用于建立会话）；Bash/MCP 不在硬拦截范围，必须自觉避免写/删/改。")
+	}
+	switch p.EffectiveExploitationMode() {
+	case db.ExploitationModeDryRun:
+		b.WriteString("\n- **测试模态（Exploitation Mode = dry_run）**：严格只读观察模式；禁止任何状态变更写操作、破坏性路径验证、并发竞态与后渗透操作。")
+	case db.ExploitationModeMaximumDestructive:
+		b.WriteString("\n- **测试模态（Exploitation Mode = maximum_destructive · 最大授权验证模式）**：操作员已明确开启最大验证强度。允许在严格 task_scope / excluded 边界内执行全深度状态变更验证、并发竞态检验、API 破坏性路径检测与授权后阶段验证；仍严禁越出范围、攻击未授权主机或破坏运行宿主环境。")
+	case db.ExploitationModeNonDestructive:
+		if p.ExploitationMode == db.ExploitationModeNonDestructive {
+			b.WriteString("\n- **测试模态（Exploitation Mode = non_destructive · 最大非破坏性模式）**：全深度推进安全发现、注入/越权/SSRF/逻辑与多跳链验证，但使用可逆/只读证明；严禁删除/计费/不可逆数据破坏或导致服务不可用。")
+		}
 	}
 	if p.AllowRace {
 		b.WriteString("\n- 该 program 允许竞态/条件竞争类验证；仍要控制请求量并保留可复现证据。")
@@ -717,6 +746,13 @@ func ExportProgramProfileEnv(p *db.ProgramProfile, dryRun bool) []string {
 		if p.MaxConcurrent > 0 {
 			env = append(env, "ARTEX_PROGRAM_MAX_CONCURRENT="+strconv.Itoa(p.MaxConcurrent))
 		}
+	}
+	mode := EffectiveProgramExploitationMode(p, dryRun)
+	env = append(env, "ARTEX_PROGRAM_EXPLOITATION_MODE="+mode)
+	if mode == db.ExploitationModeMaximumDestructive {
+		env = append(env, "ARTEX_PROGRAM_ALLOW_DESTRUCTIVE=1")
+	} else {
+		env = append(env, "ARTEX_PROGRAM_ALLOW_DESTRUCTIVE=0")
 	}
 	if dryRun {
 		env = append(env, "ARTEX_PROGRAM_DRY_RUN=1")

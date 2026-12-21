@@ -79,8 +79,8 @@ func (s *Server) putTaskProgramProfile(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.invalidateTaskAgents()
-	log.Printf("[program] task %s profile 已更新（platform=%q handle=%q rps=%.2f dry_run=%v）",
-		id, profile.Platform, profile.Handle, profile.RPS, profile.DryRun)
+	log.Printf("[program] task %s profile 已更新（platform=%q handle=%q rps=%.2f dry_run=%v mode=%q）",
+		id, profile.Platform, profile.Handle, profile.RPS, profile.DryRun, profile.EffectiveExploitationMode())
 	// 空 profile 归一为 null，前端可以直接把返回当当前值。
 	if profile.IsZero() {
 		writeJSON(w, http.StatusOK, map[string]any{"task_id": id, "profile": nil})

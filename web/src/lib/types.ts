@@ -194,6 +194,8 @@ export interface PlatformTaxonomy {
   default_selected_ids?: string[];
 }
 
+export type ExploitationMode = "dry_run" | "non_destructive" | "maximum_destructive";
+
 export interface ProgramProfile {
   platform?: string; // hackerone/bugcrowd/intigriti/yeswehack/other
   handle?: string;
@@ -202,6 +204,7 @@ export interface ProgramProfile {
   scanners_allowed?: string[];
   allow_race?: boolean;
   dry_run?: boolean;
+  exploitation_mode?: ExploitationMode;
   rps?: number; // 0/缺省 = 不限速
   allowed_hosts?: string[]; // 原生 HTTP allowlist；空=不限
   denied_hosts?: string[]; // deny 优先

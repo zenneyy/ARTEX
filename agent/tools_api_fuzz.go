@@ -565,6 +565,22 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 				daemonCtx = rt.Context()
 			}
 
+			mode := t.EffectiveExploitationMode()
+			allowDestructive := a.AllowDestructive
+			disableRace := t.programProfile != nil && !t.programProfile.AllowRace
+			switch mode {
+			case db.ExploitationModeDryRun:
+				allowDestructive = false
+				disableRace = true
+			case db.ExploitationModeMaximumDestructive:
+				allowDestructive = true
+				disableRace = false
+			default:
+				if t.programProfile != nil && t.programProfile.ExploitationMode == db.ExploitationModeNonDestructive {
+					allowDestructive = false
+				}
+			}
+
 			tel, err := t.APIFuzzMgr().StartSession(
 				daemonCtx,
 				APIFuzzStartRequest{
@@ -578,10 +594,10 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 					PlateauSec:       a.PlateauTimeout,
 					Workers:          a.Workers,
 					RPSLimit:         float64(a.RPSLimit),
-					DryRun:           t.dryRun,
+					DryRun:           t.dryRun || mode == db.ExploitationModeDryRun,
 					RouteThroughBurp: a.RouteThroughBurp,
-					AllowDestructive: a.AllowDestructive,
-					DisableRace:      t.programProfile != nil && !t.programProfile.AllowRace,
+					AllowDestructive: allowDestructive,
+					DisableRace:      disableRace,
 				},
 				t.buildAPIFuzzAuthFunc(),
 				t.buildAPIFuzzOASTFunc(),
@@ -625,8 +641,9 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 					PlateauSec:       a.PlateauTimeout,
 					Workers:          a.Workers,
 					RPSLimit:         float64(a.RPSLimit),
-					DryRun:           t.dryRun,
-					AllowDestructive: a.AllowDestructive,
+					DryRun:           t.dryRun || mode == db.ExploitationModeDryRun,
+					AllowDestructive: allowDestructive,
+					DisableRace:      disableRace,
 					RouteThroughBurp: a.RouteThroughBurp,
 					StartedAtUnix:    time.Now().Unix(),
 				})

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -431,8 +432,9 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-			if t.programProfile != nil && !t.programProfile.AllowRace {
-				return jsonResult(map[string]any{"error": "Program Profile 未开启 allow_race，拒绝执行并发竞态攻击"})
+			explicitRaceAllowed := t.programProfile != nil && (t.programProfile.AllowRace || t.EffectiveExploitationMode() == db.ExploitationModeMaximumDestructive)
+			if t.programProfile != nil && !explicitRaceAllowed {
+				return jsonResult(map[string]any{"error": "Program Profile 未开启 allow_race（或 maximum_destructive），拒绝执行并发竞态验证"})
 			}
 			if in.Method == "" {
 				in.Method = "POST"
@@ -452,7 +454,6 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			if in.Concurrency <= 0 {
 				in.Concurrency = 10
 			}
-			explicitRaceAllowed := t.programProfile != nil && t.programProfile.AllowRace
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			if capProf.StealthSuppressBrute {
 				if capProf.StealthMaxConcurrent <= 1 && !explicitRaceAllowed {

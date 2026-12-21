@@ -42,6 +42,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { ArtifactDataViewerDialog } from "@/components/artifact-data-viewer";
+import { ExploitationModeSelector } from "@/components/exploitation-mode-selector";
 import {
   deriveAllowedSeverities,
   formatPlatformSeveritySummary,
@@ -57,11 +58,13 @@ import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
+import { applyExploitationModeToFlags, getExploitationModeMeta, resolveExploitationMode } from "@/lib/exploitation-mode";
 import { toast } from "sonner";
 import type {
   AuthCheckResult,
   AssetInterceptKind,
   AssetInterceptRule,
+  ExploitationMode,
   Finding,
   ModelTokenStat,
   Stats,
@@ -1420,6 +1423,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     excluded: string;
     scanners: string;
     rps: string;
+    exploitationMode: ExploitationMode;
     dryRun: boolean;
     allowRace: boolean;
     allowedHosts: string;
@@ -1434,7 +1438,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     strictTaxonomy: boolean;
   };
   const empty: Form = {
-    platform: "", handle: "", scope: "", excluded: "", scanners: "", rps: "", dryRun: false, allowRace: false,
+    platform: "", handle: "", scope: "", excluded: "", scanners: "", rps: "", exploitationMode: "non_destructive", dryRun: false, allowRace: false,
     allowedHosts: "", deniedHosts: "", windowStart: "", windowEnd: "", timezone: "", maxConcurrent: "",
     allowedTaxonomyCategories: [], allowedSeverities: [], excludedVulnClasses: "", strictTaxonomy: false,
   };
@@ -1445,6 +1449,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     excluded: (p?.excluded ?? []).join("\n"),
     scanners: (p?.scanners_allowed ?? []).join(", "),
     rps: p?.rps ? String(p.rps) : "",
+    exploitationMode: resolveExploitationMode(p),
     dryRun: !!p?.dry_run,
     allowRace: !!p?.allow_race,
     allowedHosts: (p?.allowed_hosts ?? []).join("\n"),
@@ -1515,6 +1520,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
       scanners_allowed: splitList(form.scanners),
       allow_race: form.allowRace,
       dry_run: form.dryRun,
+      exploitation_mode: form.exploitationMode,
       rps,
       allowed_hosts: splitLines(form.allowedHosts),
       denied_hosts: splitLines(form.deniedHosts),
@@ -1532,7 +1538,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
 
   const configured = !!saved && (saved.platform || saved.handle || saved.scope?.length ||
     saved.excluded?.length || saved.scanners_allowed?.length || saved.allow_race || saved.dry_run ||
-    saved.rps || saved.allowed_hosts?.length || saved.denied_hosts?.length ||
+    saved.exploitation_mode || saved.rps || saved.allowed_hosts?.length || saved.denied_hosts?.length ||
     saved.window_start || saved.max_concurrent || saved.allowed_taxonomy_categories?.length ||
     saved.allowed_severities?.length || saved.min_report_severity || saved.excluded_vuln_classes?.length || saved.strict_taxonomy);
   const platformLabel: Record<string, string> = {
@@ -1559,7 +1565,12 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                 })()}
                 {saved?.handle ? <span className="text-muted-foreground text-sm">{saved.handle}</span> : null}
                 {saved?.rps ? <Badge variant="secondary">{saved.rps} req/s</Badge> : null}
-                {saved?.dry_run ? <Badge variant="destructive">dry-run</Badge> : null}
+                {saved?.exploitation_mode || saved?.dry_run ? (
+                  (() => {
+                    const meta = getExploitationModeMeta(resolveExploitationMode(saved));
+                    return <Badge variant={meta.badgeVariant}>{meta.shortLabel}</Badge>;
+                  })()
+                ) : null}
                 {saved?.allow_race ? <Badge variant="secondary">允许竞态</Badge> : null}
                 {saved?.window_start ? <Badge variant="outline">{saved.window_start}-{saved.window_end}</Badge> : null}
               </>
@@ -1578,6 +1589,19 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
         </CardHeader>
         <CollapsibleContent>
           <CardContent className="flex flex-col gap-4">
+            <ExploitationModeSelector
+              compact
+              value={form.exploitationMode}
+              onChange={(mode) => {
+                const synced = applyExploitationModeToFlags(mode, form.allowRace);
+                setForm({
+                  ...form,
+                  exploitationMode: synced.exploitation_mode,
+                  dryRun: synced.dry_run,
+                  allowRace: synced.allow_race,
+                });
+              }}
+            />
             {loading ? <p className="text-muted-foreground text-sm">加载中…</p> : null}
             {error ? <p className="text-destructive text-sm">读取失败；可重试或直接填写保存。</p> : null}
             <ProgramTaxonomySelector
@@ -1674,11 +1698,30 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
             </div>
             <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
               <label className="flex items-center gap-2 text-sm">
-                <Switch checked={form.dryRun} onCheckedChange={(v) => setForm({ ...form, dryRun: v })} />
+                <Switch
+                  checked={form.dryRun}
+                  onCheckedChange={(v) => {
+                    const checked = !!v;
+                    setForm({
+                      ...form,
+                      dryRun: checked,
+                      allowRace: checked ? false : form.allowRace,
+                      exploitationMode: checked
+                        ? "dry_run"
+                        : form.exploitationMode === "dry_run"
+                          ? "non_destructive"
+                          : form.exploitationMode,
+                    });
+                  }}
+                />
                 dry-run（原生 http_request 拒绝写方法）
               </label>
               <label className="flex items-center gap-2 text-sm">
-                <Switch checked={form.allowRace} onCheckedChange={(v) => setForm({ ...form, allowRace: v })} />
+                <Switch
+                  checked={form.allowRace}
+                  disabled={form.dryRun}
+                  onCheckedChange={(v) => setForm({ ...form, allowRace: !!v })}
+                />
                 允许竞态/条件竞争
               </label>
               <div className="ml-auto flex gap-2">

@@ -49,14 +49,20 @@ func (t *ToolSet) c2nUnavailable() (actool.Result, bool) {
 }
 
 func (t *ToolSet) enforceC2ProgramGate(action string, mutating bool) (actool.Result, bool) {
-	if t == nil {
+	if t == nil || !mutating {
 		return actool.Result{}, false
 	}
-	if mutating && (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun)) {
+	if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
 		return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行原生 C2 操作: " + action), true
 	}
-	if mutating && t.programProfile != nil && !t.isLabAuthorized() {
-		return toolError("【Program Profile / RoE 拦截】未授权 PrivateLab 时，众测 ProgramProfile 模式下禁止执行原生 C2 操作: " + action), true
+	if t.EffectiveExploitationMode() == db.ExploitationModeMaximumDestructive {
+		return actool.Result{}, false
+	}
+	if t.programProfile != nil && t.programProfile.ExploitationMode == db.ExploitationModeNonDestructive {
+		return toolError("【测试模态拦截】non_destructive 模式禁止执行变更型原生 C2 操作: " + action + "；如需开启请切换至 maximum_destructive 模式"), true
+	}
+	if t.programProfile != nil && !t.isLabAuthorized() {
+		return toolError("【Program Profile / RoE 拦截】未开启 maximum_destructive 或 PrivateLab 时，众测 ProgramProfile 模式下禁止执行原生 C2 操作: " + action), true
 	}
 	return actool.Result{}, false
 }

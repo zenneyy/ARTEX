@@ -21,7 +21,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import { normalizeGlobalCapabilityLevel, type TaskStealthOverride } from "@/lib/capability";
-import type { LLMProfile, ProgramProfile } from "@/lib/types";
+import { applyExploitationModeToFlags, getExploitationModeMeta } from "@/lib/exploitation-mode";
+import type { ExploitationMode, LLMProfile, ProgramProfile } from "@/lib/types";
 
 // 批量建任务（S2 下放自内部版）：每行一个目标；行内可用 "描述 | 目标" 覆盖共享目标。
 // 逐条创建，单条失败不影响其他条目；创建后与单任务走同一 launchTask。
@@ -32,7 +33,7 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
   const [autopilot, setAutopilot] = React.useState(false);
   const [progHandle, setProgHandle] = React.useState("");
   const [progRPS, setProgRPS] = React.useState("");
-  const [progDryRun, setProgDryRun] = React.useState(false);
+  const [exploitationMode, setExploitationMode] = React.useState<ExploitationMode>("non_destructive");
   const [capabilityOverride, setCapabilityOverride] = React.useState<string>("0");
   const [stealthOverride, setStealthOverride] = React.useState<TaskStealthOverride>("inherit");
   const [llmProfileId, setLlmProfileId] = React.useState<string>("default");
@@ -85,14 +86,14 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
       const profileIdNum = llmProfileId !== "default" ? Number(llmProfileId) : 0;
-      const batchProfile: ProgramProfile | undefined =
-        progHandle.trim() || rpsNum > 0 || progDryRun
-          ? {
-              ...(progHandle.trim() ? { handle: progHandle.trim() } : {}),
-              ...(rpsNum > 0 ? { rps: rpsNum } : {}),
-              ...(progDryRun ? { dry_run: true } : {}),
-            }
-          : undefined;
+      const modeFlags = applyExploitationModeToFlags(exploitationMode, false);
+      const batchProfile: ProgramProfile = {
+        ...(progHandle.trim() ? { handle: progHandle.trim() } : {}),
+        ...(rpsNum > 0 ? { rps: rpsNum } : {}),
+        exploitation_mode: modeFlags.exploitation_mode,
+        ...(modeFlags.dry_run ? { dry_run: true } : {}),
+        ...(modeFlags.allow_race ? { allow_race: true } : {}),
+      };
       const capVal = Number(capabilityOverride);
       const r = await api.createTasksBatch({
         items,
@@ -185,11 +186,20 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
           <div className="grid grid-cols-3 gap-2">
             <Input value={progHandle} onChange={(e) => setProgHandle(e.target.value)} placeholder="Program Handle (可选)" />
             <Input type="number" min={0} max={100} step="0.5" value={progRPS} onChange={(e) => setProgRPS(e.target.value)} placeholder="RPS (可选)" />
-            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <input type="checkbox" checked={progDryRun} onChange={(e) => setProgDryRun(e.target.checked)} />
-              dry-run
-            </label>
+            <Select value={exploitationMode} onValueChange={(v) => setExploitationMode(v as ExploitationMode)}>
+              <SelectTrigger className="h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="dry_run">Dry-Run (只读)</SelectItem>
+                <SelectItem value="non_destructive">Safe Max (非破坏 · 默认)</SelectItem>
+                <SelectItem value="maximum_destructive">Max Destructive (全强度)</SelectItem>
+              </SelectContent>
+            </Select>
           </div>
+          <p className="text-[11px] text-muted-foreground">
+            {getExploitationModeMeta(exploitationMode).backendEffect}
+          </p>
           <div className="grid grid-cols-2 gap-2">
             <Select value={capabilityOverride} onValueChange={setCapabilityOverride}>
               <SelectTrigger className="h-8 text-xs">

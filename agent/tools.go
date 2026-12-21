@@ -378,7 +378,11 @@ func (t *ToolSet) SetProgramProfile(p *db.ProgramProfile) {
 		}
 		return
 	}
-	t.programHandle, t.dryRun = strings.TrimSpace(p.Handle), p.DryRun
+	effDryRun := p.DryRun || p.EffectiveExploitationMode() == db.ExploitationModeDryRun
+	if p.EffectiveExploitationMode() == db.ExploitationModeMaximumDestructive {
+		effDryRun = false
+	}
+	t.programHandle, t.dryRun = strings.TrimSpace(p.Handle), effDryRun
 	t.programAllowedHosts, t.programDeniedHosts = p.AllowedHosts, p.DeniedHosts
 	t.programWindowStart, t.programWindowEnd = p.WindowStart, p.WindowEnd
 	t.programMaxConcurrent = p.MaxConcurrent
@@ -878,6 +882,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		openCount = fo
 	}
 	out["running_count"] = len(running)
+	out["exploitation_mode"] = t.EffectiveExploitationMode()
 	if t.taskID > 0 && t.ts != nil {
 		if cm := CoverageMatrixForTask(t.as, t.ts, t.taskID); cm != nil {
 			topGaps := cm.TopGaps

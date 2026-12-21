@@ -52,6 +52,7 @@ import {
   draftSlotToCredentialInput,
   type DraftCredentialSlot,
 } from "@/components/create-task-credentials";
+import { ExploitationModeSelector } from "@/components/exploitation-mode-selector";
 import { ProgramTaxonomySelector } from "@/components/program-taxonomy-selector";
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
@@ -130,6 +131,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { capabilityTierLabel, normalizeGlobalCapabilityLevel, resolveCapabilityProfile, type TaskStealthOverride } from "@/lib/capability";
+import { applyExploitationModeToFlags, getExploitationModeMeta, resolveExploitationMode } from "@/lib/exploitation-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -140,6 +142,7 @@ import type {
   Company,
   DeleteTaskOptions,
   DeleteTaskResult,
+  ExploitationMode,
   LLMProfile,
   ProgramProfile,
   Task,
@@ -1461,6 +1464,16 @@ const TaskRow = React.memo(function TaskRow({
                   Stealth:{task.effective_stealth_mode}
                 </Badge>
               )}
+              {task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run) ? (
+                (() => {
+                  const meta = getExploitationModeMeta(resolveExploitationMode(task.program_profile));
+                  return (
+                    <Badge variant={meta.badgeVariant} className="h-4 px-1 text-[10px]">
+                      {meta.shortLabel}
+                    </Badge>
+                  );
+                })()
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1633,6 +1646,16 @@ function TaskMobileCard({
                   Stealth:{task.effective_stealth_mode}
                 </Badge>
               )}
+              {task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run) ? (
+                (() => {
+                  const meta = getExploitationModeMeta(resolveExploitationMode(task.program_profile));
+                  return (
+                    <Badge variant={meta.badgeVariant} className="h-4 px-1 text-[10px]">
+                      {meta.shortLabel}
+                    </Badge>
+                  );
+                })()
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -3574,6 +3597,7 @@ function CreateTaskSheet({
   const [progScanners, setProgScanners] = React.useState("");
   const [progDryRun, setProgDryRun] = React.useState(false);
   const [progAllowRace, setProgAllowRace] = React.useState(false);
+  const [progExploitationMode, setProgExploitationMode] = React.useState<ExploitationMode>("non_destructive");
   const [progMaxConcurrent, setProgMaxConcurrent] = React.useState("");
   const [progWindowStart, setProgWindowStart] = React.useState("");
   const [progWindowEnd, setProgWindowEnd] = React.useState("");
@@ -3671,6 +3695,7 @@ function CreateTaskSheet({
         ...(splitLines(progScanners).length ? { scanners_allowed: splitLines(progScanners) } : {}),
         ...(splitLines(progAllowedHosts).length ? { allowed_hosts: splitLines(progAllowedHosts) } : {}),
         ...(splitLines(progDeniedHosts).length ? { denied_hosts: splitLines(progDeniedHosts) } : {}),
+        exploitation_mode: progExploitationMode,
         ...(progDryRun ? { dry_run: true } : {}),
         ...(progAllowRace ? { allow_race: true } : {}),
         ...(rpsNum > 0 ? { rps: rpsNum } : {}),
@@ -3739,6 +3764,7 @@ function CreateTaskSheet({
       setProgScanners("");
       setProgDryRun(false);
       setProgAllowRace(false);
+      setProgExploitationMode("non_destructive");
       setProgMaxConcurrent("");
       setProgWindowStart("");
       setProgWindowEnd("");
@@ -4096,6 +4122,16 @@ function CreateTaskSheet({
               </CollapsibleContent>
             </Collapsible>
 
+            <ExploitationModeSelector
+              value={progExploitationMode}
+              onChange={(mode) => {
+                const synced = applyExploitationModeToFlags(mode, progAllowRace);
+                setProgExploitationMode(synced.exploitation_mode);
+                setProgDryRun(synced.dry_run);
+                setProgAllowRace(synced.allow_race);
+              }}
+            />
+
             <CreateTaskCredentialsSection
               slots={credSlots}
               onChange={setCredSlots}
@@ -4149,11 +4185,27 @@ function CreateTaskSheet({
                 </div>
                 <div className="flex flex-wrap gap-4 text-xs">
                   <label className="flex items-center gap-1.5">
-                    <Checkbox checked={progDryRun} onCheckedChange={(v) => setProgDryRun(!!v)} />
+                    <Checkbox
+                      checked={progDryRun}
+                      onCheckedChange={(v) => {
+                        const checked = !!v;
+                        setProgDryRun(checked);
+                        if (checked) {
+                          setProgExploitationMode("dry_run");
+                          setProgAllowRace(false);
+                        } else if (progExploitationMode === "dry_run") {
+                          setProgExploitationMode("non_destructive");
+                        }
+                      }}
+                    />
                     dry-run（禁用写方法）
                   </label>
                   <label className="flex items-center gap-1.5">
-                    <Checkbox checked={progAllowRace} onCheckedChange={(v) => setProgAllowRace(!!v)} />
+                    <Checkbox
+                      checked={progAllowRace}
+                      disabled={progDryRun}
+                      onCheckedChange={(v) => setProgAllowRace(!!v)}
+                    />
                     允许并发竞态测试
                   </label>
                 </div>

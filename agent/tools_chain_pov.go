@@ -7,12 +7,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -163,6 +165,13 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 					rel, pErr := t.preflightProgramHTTP(ctx, method, resolvedURL)
 					if pErr != nil {
 						return toolErrorf("【范围/策略拦截】%s: %v", stepLabel, pErr), nil
+					}
+					mode := t.EffectiveExploitationMode()
+					if mode == db.ExploitationModeNonDestructive && !isSafeHTTPMethod(method) {
+						if u, uErr := url.Parse(resolvedURL); uErr == nil && reDestructivePath.MatchString(u.Path) {
+							rel()
+							return toolErrorf("【测试模态拦截】%s: 当前为 non_destructive 模式，禁止向敏感破坏性路径 (%s) 发送 %s 请求；如需验证请切换至 maximum_destructive 模式", stepLabel, u.Path, method), nil
+						}
 					}
 					if sErr := verifyProxiedTargetIPs(ctx, t.taskID, resolvedURL); sErr != nil {
 						rel()
@@ -352,13 +361,14 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 			}
 
 			return jsonResult(map[string]any{
-				"verified":     true,
-				"title":        in.Title,
-				"proof_marker": marker,
-				"steps_count":  len(stepResults),
-				"step_results": stepResults,
-				"transcript":   transcript.String(),
-				"guidance":     "多跳利用链非破坏性验证通过！请将 proof_marker 与关键实测输出附入 report_finding.evidence 以完成可核验上报与 playbook 沉淀。",
+				"verified":          true,
+				"title":             in.Title,
+				"exploitation_mode": t.EffectiveExploitationMode(),
+				"proof_marker":      marker,
+				"steps_count":       len(stepResults),
+				"step_results":      stepResults,
+				"transcript":        transcript.String(),
+				"guidance":          "多跳利用链验证通过！请将 proof_marker 与关键实测输出附入 report_finding.evidence 以完成可核验上报与 playbook 沉淀。",
 			})
 		},
 	)
