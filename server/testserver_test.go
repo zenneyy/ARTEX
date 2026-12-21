@@ -3,13 +3,20 @@ package server
 import (
 	"context"
 	"testing"
+
+	"github.com/Autumn-27/artex/agent"
 )
 
 // newTestServer builds a Server and registers Shutdown with the test cleanup stack.
 func newTestServer(t *testing.T, ctx context.Context, m *Manager, skillDir, dataDir, keyDir string) *Server {
 	t.Helper()
 	s := New(ctx, m, skillDir, dataDir, keyDir)
-	t.Cleanup(s.Shutdown)
+	t.Cleanup(func() {
+		s.Shutdown()
+		agent.SetToolResolve(nil)
+		agent.ToolAugment = nil
+		agent.SetAndroidLabConfigResolver(nil)
+	})
 	return s
 }
 

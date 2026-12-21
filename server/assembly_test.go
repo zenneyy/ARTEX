@@ -48,8 +48,12 @@ func TestAssembleVisibleSkill(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	agent.SetToolResolve(nil)
 	wireAgentAugment(pg, skillDir, nil)
-	t.Cleanup(func() { agent.ToolAugment = nil })
+	t.Cleanup(func() {
+		agent.ToolAugment = nil
+		agent.SetToolResolve(nil)
+	})
 
 	ag, _ := pg.GetAgentByKey("planner")
 	if ag == nil {

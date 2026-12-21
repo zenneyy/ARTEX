@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -52,11 +53,18 @@ func TestAndroidLabAPI_SettingsEventsPlaybookAndPlayStoreBootstrap(t *testing.T)
 	td := tempDir(t)
 	s := newTestServer(t, context.Background(), m, skillDir, td, td)
 
-	task, err := s.m.pg.CreateTask("Android Lab API 测试", "Test https://play.google.com/store/apps/details?id=com.example.mobile", nil, 0, 0)
+	mgrTask, err := s.m.CreateTask("Android Lab API 测试", "Test https://play.google.com/store/apps/details?id=com.example.mobile", nil, 0, 0)
 	if err != nil {
 		t.Skipf("create task skipped (%v)", err)
 	}
-	t.Cleanup(func() { _ = s.m.pg.DeleteTask(task.ID) })
+	taskID, err := strconv.ParseInt(mgrTask.ID, 10, 64)
+	if err != nil {
+		t.Fatalf("parse created task id %q: %v", mgrTask.ID, err)
+	}
+	t.Cleanup(func() {
+		_ = s.m.pg.SetBool(settingAndroidLabEnabled, false)
+		_ = s.m.pg.DeleteTask(taskID)
+	})
 
 	tok, err := signTestJWT(s)
 	if err != nil {
@@ -114,7 +122,7 @@ func TestAndroidLabAPI_SettingsEventsPlaybookAndPlayStoreBootstrap(t *testing.T)
 
 	// 4. Publish live event -> verify /api/android-lab/events and /api/tasks/{id}/android-lab/playbook
 	agent.PublishAndroidLiveEvent(agent.AndroidLiveEvent{
-		TaskID:       task.ID,
+		TaskID:       taskID,
 		Kind:         "action_event",
 		Phase:        "Triage",
 		Title:        "Fingerprinted com.example.mobile",
@@ -126,7 +134,7 @@ func TestAndroidLabAPI_SettingsEventsPlaybookAndPlayStoreBootstrap(t *testing.T)
 		Package:      "com.example.mobile",
 	})
 
-	code, evRes, raw := do(http.MethodGet, fmt.Sprintf("/api/android-lab/events?task_id=%d", task.ID), nil)
+	code, evRes, raw := do(http.MethodGet, fmt.Sprintf("/api/android-lab/events?task_id=%d", taskID), nil)
 	if code != http.StatusOK {
 		t.Fatalf("GET /api/android-lab/events failed: %d %s", code, raw)
 	}
@@ -134,15 +142,15 @@ func TestAndroidLabAPI_SettingsEventsPlaybookAndPlayStoreBootstrap(t *testing.T)
 		t.Fatalf("expected >= 1 live android event, got %v", evRes)
 	}
 
-	code, _, pbMD := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/android-lab/playbook", task.ID), nil)
+	code, _, pbMD := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/android-lab/playbook", taskID), nil)
 	if code != http.StatusOK || !strings.Contains(pbMD, "Fingerprinted com.example.mobile") || !strings.Contains(pbMD, "CWE-295") {
 		t.Fatalf("unexpected playbook export: code=%d body=%s", code, pbMD)
 	}
 
 	// 5. Verify GET /api/tasks/{id}/crs includes android_lab block
-	code, crsOut, raw := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/crs", task.ID), nil)
+	code, crsOut, raw := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/crs", taskID), nil)
 	if code != http.StatusOK {
-		t.Fatalf("GET /api/tasks/%d/crs failed: %d %s", task.ID, code, raw)
+		t.Fatalf("GET /api/tasks/%d/crs failed: %d %s", taskID, code, raw)
 	}
 	if alMap, ok := crsOut["android_lab"].(map[string]any); !ok || alMap["serial"] != "emulator-5554" {
 		t.Fatalf("expected android_lab config in CRS overview, got %v", crsOut["android_lab"])

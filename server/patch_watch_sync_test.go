@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -28,11 +29,15 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 	td := tempDir(t)
 	s := newTestServer(t, context.Background(), m, skillDir, td, td)
 
-	task, err := s.m.pg.CreateTask("PatchWatch API 测试", "goal", nil, 0, 0)
+	mgrTask, err := s.m.CreateTask("PatchWatch API 测试", "goal", nil, 0, 0)
 	if err != nil {
 		t.Skipf("create task skipped (%v)", err)
 	}
-	t.Cleanup(func() { _ = s.m.pg.DeleteTask(task.ID) })
+	taskID, err := strconv.ParseInt(mgrTask.ID, 10, 64)
+	if err != nil {
+		t.Fatalf("parse created task id %q: %v", mgrTask.ID, err)
+	}
+	t.Cleanup(func() { _ = s.m.pg.DeleteTask(taskID) })
 
 	tok, err := signTestJWT(s)
 	if err != nil {
@@ -58,7 +63,7 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 
 	// 1. SSRF negative control: creating a watch source pointing at loopback must be rejected (400)
 	code, _, raw := do(http.MethodPost, "/api/patch-watch/sources", map[string]any{
-		"task_id":           task.ID,
+		"task_id":           taskID,
 		"name":              "loopback-ssrf",
 		"source_type":       "js_sourcemap",
 		"domain_kind":       "js_bundle",
@@ -71,7 +76,7 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 
 	// 2. Create an opt-in disabled watch source pointing at an external URL
 	code, created, raw := do(http.MethodPost, "/api/patch-watch/sources", map[string]any{
-		"task_id":           task.ID,
+		"task_id":           taskID,
 		"name":              "acme-bundle-js",
 		"source_type":       "js_sourcemap",
 		"domain_kind":       "js_bundle",
@@ -87,7 +92,7 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 	t.Cleanup(func() { _, _, _ = do(http.MethodDelete, fmt.Sprintf("/api/patch-watch/sources/%d", srcID), nil) })
 
 	// 3. List sources filtered by task_id
-	code, listed, raw := do(http.MethodGet, fmt.Sprintf("/api/patch-watch/sources?task_id=%d", task.ID), nil)
+	code, listed, raw := do(http.MethodGet, fmt.Sprintf("/api/patch-watch/sources?task_id=%d", taskID), nil)
 	if code != http.StatusOK {
 		t.Fatalf("list sources failed: %d %s", code, raw)
 	}
@@ -198,7 +203,7 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 
 	// 7. Task Version Recon GET + SSRF negative POST
 	sErr := store.UpsertTechSBOM(context.Background(), db.AssetTechSBOM{
-		TaskID:      task.ID,
+		TaskID:      taskID,
 		Domain:      "web",
 		Ecosystem:   "nginx",
 		Vendor:      "f5",
@@ -211,14 +216,14 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 	if sErr != nil {
 		t.Fatalf("upsert sbom: %v", sErr)
 	}
-	code, vrGet, raw := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/version-recon", task.ID), nil)
+	code, vrGet, raw := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/version-recon", taskID), nil)
 	if code != http.StatusOK {
 		t.Fatalf("version-recon GET failed: %d %s", code, raw)
 	}
 	if sbomRows, _ := vrGet["sbom"].([]any); len(sbomRows) != 1 {
 		t.Fatalf("expected 1 sbom row from version-recon GET, got %v", vrGet)
 	}
-	code, _, raw = do(http.MethodPost, fmt.Sprintf("/api/tasks/%d/version-recon", task.ID), map[string]any{
+	code, _, raw = do(http.MethodPost, fmt.Sprintf("/api/tasks/%d/version-recon", taskID), map[string]any{
 		"targets": []string{"http://127.0.0.1:8080/"},
 	})
 	if code == http.StatusInternalServerError {
@@ -227,7 +232,7 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 
 	// 8. POST /api/patch-watch/resolve-upstream (Tier 3 OpenAPI text diff) + Task CRS Overview wiring
 	code, upOut, raw := do(http.MethodPost, "/api/patch-watch/resolve-upstream", map[string]any{
-		"task_id":          task.ID,
+		"task_id":          taskID,
 		"product":          "demo-api",
 		"ecosystem":        "api_schema",
 		"observed_version": "1.0.0",
@@ -239,7 +244,7 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 		t.Fatalf("resolve-upstream failed: code=%d raw=%s", code, raw)
 	}
 
-	code, crsOut, raw := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/crs", task.ID), nil)
+	code, crsOut, raw := do(http.MethodGet, fmt.Sprintf("/api/tasks/%d/crs", taskID), nil)
 	if code != http.StatusOK {
 		t.Fatalf("task CRS overview failed: %d %s", code, raw)
 	}
