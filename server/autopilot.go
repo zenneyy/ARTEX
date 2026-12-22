@@ -123,6 +123,10 @@ func (e *Engine) autopilotTick(now time.Time) {
 			e.autoTrack.Delete(id)
 			continue
 		}
+		if lc := t.lifecycleSnapshot(); lc.Paused || lc.PeakHold || lc.Queued {
+			e.autoTrack.Delete(id)
+			continue
+		}
 		// 预算只剩不到一半时**提前**延长：在跑的 run 的 TaskClock 是启动时快照的，
 		// 真到点再延长救不回已经把 MaxDuration 夹到接近 0 的那批 worker（它们会照常
 		// 进收尾）。提前延长的次数同样受 autopilot_extensions 守卫。

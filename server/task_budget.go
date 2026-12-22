@@ -107,7 +107,14 @@ func (e *Engine) taskBudgetStatus(t *Task) *taskBudgetStatus {
 		err := e.m.pg.QueryRow(`SELECT GREATEST(0,
   EXTRACT(EPOCH FROM (now() - first_run_at))
   - COALESCE(paused_total_seconds,0)
-  - CASE WHEN paused_at IS NOT NULL THEN EXTRACT(EPOCH FROM (now() - paused_at)) ELSE 0 END)
+  - CASE WHEN paused_at IS NOT NULL THEN EXTRACT(EPOCH FROM (now() - paused_at)) ELSE 0 END
+  - CASE
+      WHEN peak_hold_at IS NOT NULL
+      THEN GREATEST(0, EXTRACT(EPOCH FROM (
+          CASE WHEN paused_at IS NOT NULL THEN LEAST(now(), paused_at) ELSE now() END - peak_hold_at
+      )))
+      ELSE 0
+    END)
 FROM tasks WHERE id=$1 AND first_run_at IS NOT NULL`, t.ID).Scan(&secs)
 		if err != nil {
 			secs = time.Since(time.Unix(lifecycle.FirstRunAt, 0)).Seconds()

@@ -386,12 +386,7 @@ func (t *ToolSet) SetProgramProfile(p *db.ProgramProfile) {
 	t.programAllowedHosts, t.programDeniedHosts = p.AllowedHosts, p.DeniedHosts
 	t.programWindowStart, t.programWindowEnd = p.WindowStart, p.WindowEnd
 	t.programMaxConcurrent = p.MaxConcurrent
-	t.programLoc = time.Local
-	if strings.TrimSpace(p.Timezone) != "" {
-		if loc, err := time.LoadLocation(strings.TrimSpace(p.Timezone)); err == nil {
-			t.programLoc = loc
-		}
-	}
+	t.programLoc = db.ResolveLocationOrUTC(p.Timezone)
 	if t.taskID > 0 {
 		ConfigureProgramRPS(t.taskID, p.RPS)
 	}

@@ -2053,6 +2053,7 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 		return err
 	}
 
+	var syncedDL int64
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
@@ -2075,10 +2076,15 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 			state.DeadlineAt = 0
 			if deadlineAt.Valid {
 				state.DeadlineAt = deadlineAt.Time.Unix()
+				syncedDL = state.DeadlineAt
 			}
 		})
 	}
+	cb := m.onDeadlineSync
 	m.mu.Unlock()
+	if cb != nil && syncedDL > 0 {
+		cb(id, syncedDL)
+	}
 	return nil
 }
 

@@ -491,9 +491,18 @@ func (d *DB) SetPeakHold(id int64, hold bool) error {
 	_, err := d.Exec(`UPDATE tasks SET
 		peak_hold=$1,
 		peak_hold_at=CASE WHEN $1 THEN COALESCE(peak_hold_at, now()) ELSE NULL END,
+		paused_total_seconds=paused_total_seconds + CASE
+			WHEN NOT $1 AND peak_hold_at IS NOT NULL
+			THEN GREATEST(0, EXTRACT(EPOCH FROM (
+				CASE WHEN paused_at IS NOT NULL THEN LEAST(now(), paused_at) ELSE now() END - peak_hold_at
+			))::bigint)
+			ELSE 0
+		END,
 		deadline_at=CASE
 			WHEN NOT $1 AND peak_hold_at IS NOT NULL AND deadline_at IS NOT NULL
-			THEN deadline_at + (now() - peak_hold_at)
+			THEN deadline_at + GREATEST(INTERVAL '0 seconds',
+				CASE WHEN paused_at IS NOT NULL THEN LEAST(now(), paused_at) ELSE now() END - peak_hold_at
+			)
 			ELSE deadline_at
 		END
 		WHERE id=$2`, hold, id)

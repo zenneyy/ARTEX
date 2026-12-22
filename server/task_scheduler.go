@@ -3,19 +3,21 @@ package server
 // 峰谷价调度与重启自动恢复（#99）。
 //
 // 两个功能共用一个调度 goroutine：
-//   1. peak_valley_enabled=true 时，在高峰时段自动暂停所有非用户暂停的运行中
+//   1. peak_valley_enabled=true 时，在高峰时段自动暂停所有非用户暂停的运行中/待启动
 //      任务（写 peak_hold=true），退出高峰时自动恢复（清 peak_hold）。
 //   2. auto_resume_on_restart=true 时，服务启动后自动恢复之前处于 running
-//      状态的任务（restoreTaskRuntimes 已重置残留意图，这里补 Engine.Resume）。
+//      状态的任务；关闭时在重启后将其保持暂停直到人工恢复。
 
 import (
 	"context"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 )
 
 const (
@@ -32,7 +34,7 @@ type peakValleySettings struct {
 	Enabled  bool
 	Start    string // "HH:MM"
 	End      string // "HH:MM"
-	Timezone string // IANA name or "" = system local
+	Timezone string // Canonical UTC/offset/IANA name or "Local"; default "UTC"
 }
 
 func (s *Server) loadPeakValleySettings() peakValleySettings {
@@ -40,20 +42,32 @@ func (s *Server) loadPeakValleySettings() peakValleySettings {
 		Enabled:  false,
 		Start:    "22:00",
 		End:      "06:00",
-		Timezone: "",
+		Timezone: "UTC",
 	}
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return out
 	}
 	out.Enabled = s.m.pg.GetBool(settingPeakValleyEnabled, false)
-	if v, ok, _ := s.m.pg.GetSetting(settingPeakStart); ok && v != "" {
-		out.Start = v
+	if v, ok, _ := s.m.pg.GetSetting(settingPeakStart); ok && strings.TrimSpace(v) != "" {
+		if norm, err := normalizeHHMM(v); err == nil {
+			out.Start = norm
+		} else {
+			out.Start = strings.TrimSpace(v)
+		}
 	}
-	if v, ok, _ := s.m.pg.GetSetting(settingPeakEnd); ok && v != "" {
-		out.End = v
+	if v, ok, _ := s.m.pg.GetSetting(settingPeakEnd); ok && strings.TrimSpace(v) != "" {
+		if norm, err := normalizeHHMM(v); err == nil {
+			out.End = norm
+		} else {
+			out.End = strings.TrimSpace(v)
+		}
 	}
-	if v, ok, _ := s.m.pg.GetSetting(settingPeakTimezone); ok {
-		out.Timezone = v
+	if v, ok, _ := s.m.pg.GetSetting(settingPeakTimezone); ok && strings.TrimSpace(v) != "" {
+		if canon, _, err := db.ResolveTimezone(v); err == nil && canon != "" {
+			out.Timezone = canon
+		} else {
+			out.Timezone = strings.TrimSpace(v)
+		}
 	}
 	return out
 }
@@ -71,22 +85,42 @@ func (s *Server) autoResumeRestart() bool {
 func parseHHMM(s string) (int, int, error) {
 	s = strings.TrimSpace(s)
 	parts := strings.SplitN(s, ":", 2)
-	if len(parts) != 2 {
+	if len(parts) != 2 || len(parts[0]) == 0 || len(parts[0]) > 2 || len(parts[1]) != 2 {
 		return 0, 0, fmt.Errorf("invalid time format %q (want HH:MM)", s)
 	}
-	var h, m int
-	if _, err := fmt.Sscanf(parts[0], "%d", &h); err != nil || h < 0 || h > 23 {
+	h, err := strconv.Atoi(parts[0])
+	if err != nil || h < 0 || h > 23 {
 		return 0, 0, fmt.Errorf("invalid hour in %q", s)
 	}
-	if _, err := fmt.Sscanf(parts[1], "%d", &m); err != nil || m < 0 || m > 59 || len(parts[1]) != 2 {
+	m, err := strconv.Atoi(parts[1])
+	if err != nil || m < 0 || m > 59 {
 		return 0, 0, fmt.Errorf("invalid minute in %q", s)
 	}
 	return h, m, nil
 }
 
-// isPeakNow returns true when the current time in the configured timezone falls
-// within the peak window [start, end). Handles cross-midnight windows.
-func isPeakNow(cfg peakValleySettings) bool {
+func normalizeHHMM(s string) (string, error) {
+	h, m, err := parseHHMM(s)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%02d:%02d", h, m), nil
+}
+
+// resolvePeakLocation resolves cfg.Timezone via db.ResolveTimezone, falling back to time.UTC.
+func resolvePeakLocation(tz string) (string, *time.Location) {
+	canon, loc, err := db.ResolveTimezone(tz)
+	if err != nil || loc == nil {
+		return "UTC", time.UTC
+	}
+	if canon == "" {
+		return "UTC", time.UTC
+	}
+	return canon, loc
+}
+
+// isPeakNowAt evaluates whether instant now falls inside [start, end) in cfg's timezone.
+func isPeakNowAt(cfg peakValleySettings, now time.Time) bool {
 	if !cfg.Enabled {
 		return false
 	}
@@ -98,14 +132,9 @@ func isPeakNow(cfg peakValleySettings) bool {
 	if err != nil {
 		return false
 	}
-	loc := time.Local
-	if cfg.Timezone != "" {
-		if l, lErr := time.LoadLocation(cfg.Timezone); lErr == nil {
-			loc = l
-		}
-	}
-	now := time.Now().In(loc)
-	curMin := now.Hour()*60 + now.Minute()
+	_, loc := resolvePeakLocation(cfg.Timezone)
+	localNow := now.In(loc)
+	curMin := localNow.Hour()*60 + localNow.Minute()
 	startMin := sh*60 + sm
 	endMin := eh*60 + em
 	if startMin == endMin {
@@ -115,6 +144,16 @@ func isPeakNow(cfg peakValleySettings) bool {
 		return curMin >= startMin && curMin < endMin
 	}
 	return curMin >= startMin || curMin < endMin
+}
+
+// isPeakNow returns true when the current time in the configured timezone falls
+// within the peak window [start, end). Handles cross-midnight windows.
+func isPeakNow(cfg peakValleySettings) bool {
+	return isPeakNowAt(cfg, time.Now())
+}
+
+func (s *Server) isPeakWindowActive() bool {
+	return isPeakNow(s.loadPeakValleySettings())
 }
 
 // startPeakValleyScheduler runs a background goroutine that checks the peak
@@ -147,6 +186,9 @@ func (s *Server) startPeakValleyScheduler(ctx context.Context) {
 
 // peakValleyTick runs one scheduling pass.
 func (s *Server) peakValleyTick() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
 	cfg := s.loadPeakValleySettings()
 	if !cfg.Enabled {
 		s.releaseAllPeakHolds()
@@ -160,24 +202,41 @@ func (s *Server) peakValleyTick() {
 }
 
 func (s *Server) applyPeakHold() {
+	if s == nil || s.m == nil {
+		return
+	}
+	heldAny := false
 	for _, t := range s.m.List() {
 		if t == nil {
 			continue
 		}
 		lc := t.lifecycleSnapshot()
-		if lc.Status != "running" || lc.Paused || lc.PeakHold {
+		if isTerminalStatus(lc.Status) || lc.Paused || lc.PeakHold {
+			continue
+		}
+		if lc.Status != "running" && lc.Status != "created" && !lc.Queued {
 			continue
 		}
 		if err := s.m.SetTaskPeakHold(t.ID, true); err != nil {
 			log.Printf("[peak-valley] task %s peak_hold 写入失败: %v", t.ID, err)
 			continue
 		}
-		s.engine.Pause(t.ID, agent.AbortPausedByPeakHold)
+		heldAny = true
+		if s.engine != nil {
+			s.engine.Pause(t.ID, agent.AbortPausedByPeakHold)
+		}
 		log.Printf("[peak-valley] task %s 已因高峰价暂停", t.ID)
+	}
+	if heldAny && s.engine != nil {
+		go s.reconcileConcurrency()
 	}
 }
 
-func (s *Server) releasePeakHold() {
+func (s *Server) releasePeakHoldWithReason(reason string) {
+	if s == nil || s.m == nil {
+		return
+	}
+	releasedAny := false
 	for _, t := range s.m.List() {
 		if t == nil {
 			continue
@@ -190,35 +249,35 @@ func (s *Server) releasePeakHold() {
 			log.Printf("[peak-valley] task %s peak_hold 释放失败: %v", t.ID, err)
 			continue
 		}
-		if !lc.Paused && lc.Status == "running" {
-			s.engine.Resume(t)
-			log.Printf("[peak-valley] task %s 已因高峰价结束恢复", t.ID)
+		releasedAny = true
+		if !lc.Paused && !lc.Queued && !isTerminalStatus(lc.Status) && s.engine != nil {
+			mode := s.resumeAdmissionMode(t)
+			if _, err := s.admitTask(t, mode); err != nil {
+				log.Printf("[peak-valley] task %s %s 恢复准入失败: %v", t.ID, reason, err)
+			} else {
+				log.Printf("[peak-valley] task %s %s", t.ID, reason)
+			}
 		}
+	}
+	if releasedAny && s.engine != nil {
+		go s.reconcileConcurrency()
 	}
 }
 
+func (s *Server) releasePeakHold() {
+	s.releasePeakHoldWithReason("已因高峰价结束恢复")
+}
+
 func (s *Server) releaseAllPeakHolds() {
-	for _, t := range s.m.List() {
-		if t == nil {
-			continue
-		}
-		lc := t.lifecycleSnapshot()
-		if !lc.PeakHold {
-			continue
-		}
-		if err := s.m.SetTaskPeakHold(t.ID, false); err != nil {
-			continue
-		}
-		if !lc.Paused && lc.Status == "running" {
-			s.engine.Resume(t)
-			log.Printf("[peak-valley] 功能已关闭，task %s 释放 peak_hold 并恢复", t.ID)
-		}
-	}
+	s.releasePeakHoldWithReason("功能已关闭，释放 peak_hold 并恢复")
 }
 
 // applyPeakHoldToNewTask marks a newly created task with peak_hold if the
 // current time is in the peak window.
 func (s *Server) applyPeakHoldToNewTask(taskID string) {
+	if s == nil || s.m == nil {
+		return
+	}
 	cfg := s.loadPeakValleySettings()
 	if !cfg.Enabled || !isPeakNow(cfg) {
 		return
@@ -227,11 +286,14 @@ func (s *Server) applyPeakHoldToNewTask(taskID string) {
 		log.Printf("[peak-valley] 新任务 %s peak_hold 写入失败: %v", taskID, err)
 		return
 	}
-	log.Printf("[peak-valley] 新任务 %s 在高峰期创建，已标记 peak_hold", taskID)
+	if s.engine != nil {
+		s.engine.Pause(taskID, agent.AbortPausedByPeakHold)
+	}
+	log.Printf("[peak-valley] 新任务 %s 在高峰期创建，已标记 peak_hold 并暂停执行", taskID)
 }
 
 // autoResumeRunningTasks resumes tasks that were running before the server
-// went down. Called from restoreTaskRuntimes after stale intents are reset.
+// went down (or pauses them when auto_resume_on_restart=false).
 func (s *Server) autoResumeRunningTasks() {
 	if !s.autoResumeRestart() {
 		log.Printf("[engine] auto_resume_on_restart=false，跳过运行中任务自动恢复")

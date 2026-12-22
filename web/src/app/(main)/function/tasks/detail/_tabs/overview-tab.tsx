@@ -49,6 +49,7 @@ import {
   ProgramTaxonomySelector,
 } from "@/components/program-taxonomy-selector";
 import { TaskCredentialDialog } from "@/components/task-credential-dialog";
+import { TimezoneSelector } from "@/components/timezone-selector";
 import { Badge } from "@/components/ui/badge";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ZoomableImageDialog } from "@/components/zoomable-image-dialog";
@@ -1675,21 +1676,15 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                 <span className="text-muted-foreground text-xs">测试时间窗结束（HH:MM）</span>
                 <Input type="time" value={form.windowEnd} onChange={(e) => setForm({ ...form, windowEnd: e.target.value })} />
               </label>
-              <label className="flex flex-col gap-1.5 text-sm">
-                <span className="flex items-center justify-between text-muted-foreground text-xs">
-                  <span>时区（IANA，空=服务器本地）</span>
-                  <button
-                    type="button"
-                    className="text-primary hover:underline"
-                    onClick={() => {
-                      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-                      if (tz) setForm({ ...form, timezone: tz });
-                    }}
-                  >
-                    使用浏览器时区
-                  </button>
-                </span>
-                <Input value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })} placeholder="Asia/Shanghai" />
+              <label htmlFor="prog-timezone" className="flex flex-col gap-1.5 text-sm">
+                <span className="text-muted-foreground text-xs">时区（UTC / 全量偏移 / 国家与地区，空=UTC）</span>
+                <TimezoneSelector
+                  id="prog-timezone"
+                  value={form.timezone}
+                  onChange={(tz) => setForm({ ...form, timezone: tz })}
+                  allowEmpty
+                  emptyLabel="UTC（默认）"
+                />
               </label>
               <label className="flex flex-col gap-1.5 text-sm">
                 <span className="text-muted-foreground text-xs">原生 HTTP 并发上限（0=不限）</span>

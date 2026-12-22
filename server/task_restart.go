@@ -118,18 +118,25 @@ func (s *Server) restartTask(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[restart] task %s 从 timeout 重启（旧预算 %ds，已完成 %d 轮，重置 %d 条残留意图）",
 		t.ID, t.TimeoutSeconds, rounds, resetIntents)
 
+	// 若当前正处峰谷高峰时段，新重启的任务立即挂起为 peak_hold，待低谷时段再启动执行。
+	s.applyPeakHoldToNewTask(t.ID)
+	peakHeld := t.lifecycleSnapshot().PeakHold
+
 	// 引擎启动：与 startAdmittedTask 的 resume 分支同款 —— Run（已启动则只唤醒）、
 	// Resume（清残留暂停屏障 + Notify）、重启 deadline 协调器（resetTerminalRevival
 	// 已清掉旧标记，必须重新登记，否则新预算不会被强制执行）。
-	s.engine.Run(s.ctx, t)
-	s.engine.Resume(t)
+	if !peakHeld {
+		s.engine.Run(s.ctx, t)
+		s.engine.Resume(t)
+		// 复用既有并发治理流程：LLM 不可用时把重启任务按队列语义停靠（reconcileConcurrency）。
+		go s.reconcileConcurrency()
+	}
 	s.engine.startDeadlineCoordinator(s.ctx, t)
-	// 复用既有并发治理流程：LLM 不可用时把重启任务按队列语义停靠（reconcileConcurrency）。
-	go s.reconcileConcurrency()
 
 	writeJSON(w, 200, map[string]any{
 		"id":              t.ID,
-		"status":          "running",
+		"status":          s.resolvedTaskStatus(t),
+		"peak_hold":       peakHeld,
 		"queued":          false,
 		"reset_intents":   resetIntents,
 		"timeout_seconds": t.TimeoutSeconds,

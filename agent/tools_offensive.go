@@ -458,12 +458,7 @@ func getTaskSessionClientForRun(taskID int64, runDir, sessionName string, timeou
 					if ex := checkProgramExcluded(req.URL.String(), prof.Excluded); ex != "" {
 						return fmt.Errorf("redirect excluded by program profile: %s", ex)
 					}
-					loc := time.Local
-					if strings.TrimSpace(prof.Timezone) != "" {
-						if l, lerr := time.LoadLocation(strings.TrimSpace(prof.Timezone)); lerr == nil {
-							loc = l
-						}
-					}
+					loc := db.ResolveLocationOrUTC(prof.Timezone)
 					if err := checkProgramEgress(req.URL.Hostname(), time.Now(), prof.AllowedHosts, prof.DeniedHosts, prof.WindowStart, prof.WindowEnd, loc); err != nil {
 						return fmt.Errorf("redirect egress violation: %w", err)
 					}

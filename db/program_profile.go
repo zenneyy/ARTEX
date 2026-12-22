@@ -127,9 +127,11 @@ func (p *ProgramProfile) Normalize() error {
 	}
 	p.Timezone = strings.TrimSpace(p.Timezone)
 	if p.Timezone != "" {
-		if _, err := time.LoadLocation(p.Timezone); err != nil {
+		canonTZ, _, err := ResolveTimezone(p.Timezone)
+		if err != nil {
 			return fmt.Errorf("timezone 非法: %v", err)
 		}
+		p.Timezone = canonTZ
 	}
 	if p.MaxConcurrent < 0 || p.MaxConcurrent > ProgramProfileMaxConcurrent {
 		return fmt.Errorf("max_concurrent 必须在 0-%d 之间", ProgramProfileMaxConcurrent)

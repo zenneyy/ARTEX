@@ -28,7 +28,7 @@ type AutopilotTaskState struct {
 func (s AutopilotTaskState) Unmet() bool { return s.GoalsMet < s.GoalsTotal || s.GoalsTotal == 0 }
 
 // AutopilotTaskStates 扫描全部「自主推进中」的任务。只回有 autopilot 标记、
-// 正在运行、未暂停未排队、未删除的任务——与看门狗候选条件保持一致。
+// 正在运行、未暂停未排队未处于峰谷暂停、未删除的任务——与看门狗候选条件保持一致。
 func (d *DB) AutopilotTaskStates() (map[string]AutopilotTaskState, error) {
 	rows, err := d.Query(`
 SELECT t.id::text,
@@ -65,7 +65,7 @@ LEFT JOIN LATERAL (
     WHERE n.exploration_id = t.exploration_id AND n.kind='intent'
 ) i ON true
 WHERE t.deleted_at IS NULL AND t.autopilot
-  AND t.status='running' AND NOT t.paused AND NOT t.queued`)
+  AND t.status='running' AND NOT t.paused AND NOT t.queued AND NOT t.peak_hold`)
 	if err != nil {
 		return nil, err
 	}

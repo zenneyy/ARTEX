@@ -33,6 +33,7 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	if seedFirstIntent {
 		s.seedFirstIntent(t)
 	}
+	s.applyPeakHoldToNewTask(t.ID)
 	s.engine.decInflight(t.ID)
 	if _, err := s.admitTask(t, "bootstrap"); err != nil {
 		log.Printf("[concurrency] task %s 启动失败: %v", t.ID, err)
@@ -70,7 +71,7 @@ func (s *Server) occupiesConcurrencySlot(t *Task) bool {
 		return false
 	}
 	lifecycle := t.lifecycleSnapshot()
-	if lifecycle.Queued || lifecycle.Paused || isTerminalStatus(lifecycle.Status) {
+	if lifecycle.Queued || lifecycle.Paused || lifecycle.PeakHold || isTerminalStatus(lifecycle.Status) {
 		return false
 	}
 	// Deletion temporarily pauses the Engine but has not committed yet. Preserve
@@ -133,6 +134,9 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 			return false, fmt.Errorf("终态任务不能执行继续")
 		}
 		if !lifecycle.Paused {
+			if lifecycle.PeakHold {
+				return false, fmt.Errorf("任务处于峰谷高峰暂停期，将在低谷期自动恢复（或可在系统设置关闭峰谷调度）")
+			}
 			return false, fmt.Errorf("仅已暂停的任务可以继续")
 		}
 		mode = s.resumeAdmissionMode(t)
@@ -226,6 +230,10 @@ func (s *Server) hasReadyQueuedTask(excludeID string) bool {
 }
 
 func (s *Server) startAdmittedTask(t *Task, mode string) {
+	if t != nil && t.lifecycleSnapshot().PeakHold {
+		s.engine.Pause(t.ID, agent.AbortPausedByPeakHold)
+		return
+	}
 	if mode == "bootstrap" {
 		if !s.engine.beginTaskOperation(t.ID) {
 			return
@@ -319,12 +327,15 @@ func (s *Server) reconcileConcurrency() {
 		if slots <= 0 {
 			break
 		}
+		if s.isPeakWindowActive() {
+			break
+		}
 		task := entry.task
 		lifecycle := task.lifecycleSnapshot()
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
-		if lifecycle.Paused || (enabled && !s.engine.ReadyFor(task)) {
+		if lifecycle.Paused || lifecycle.PeakHold || (enabled && !s.engine.ReadyFor(task)) {
 			continue
 		}
 		mode := lifecycle.QueueMode

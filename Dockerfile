@@ -102,7 +102,7 @@ ARG ARTEX_GH_TOKEN=""
 
 # 1. System packages: core utilities + recon + C/C++ compilers, debuggers, Java JDK & Maven, bubblewrap sandbox
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates gnupg bubblewrap ripgrep curl wget vim git jq unzip xz-utils \
+      ca-certificates tzdata gnupg bubblewrap ripgrep curl wget vim git jq unzip xz-utils \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap tcpdump \
       socat proxychains4 openssh-client awscli imagemagick poppler-utils \
       build-essential gcc g++ clang llvm make cmake patch pkg-config \

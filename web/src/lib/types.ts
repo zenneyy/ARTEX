@@ -20,6 +20,7 @@ export interface Task {
   completed_unix?: number; // completed_at as unix seconds (0/undef if unfinished)
   last_activity_unix?: number; // unix seconds of the last activity (0/undef if none)
   paused?: boolean;
+  peak_hold?: boolean;
   autopilot?: boolean;
   queued?: boolean;
   active?: boolean;
@@ -1331,7 +1332,11 @@ export interface Settings {
   peak_valley_enabled?: boolean; // 峰谷价调度（默认关）；高峰期自动暂停任务
   peak_start?: string; // 高峰开始时间 HH:MM（默认 22:00）
   peak_end?: string; // 高峰结束时间 HH:MM（默认 06:00）
-  peak_timezone?: string; // IANA 时区（空=系统时区）
+  peak_timezone?: string; // UTC / UTC±HH:MM / IANA 时区（默认 UTC）
+  peak_resolved_timezone?: string; // 后端实际生效时区
+  peak_utc_offset?: string; // 后端当前计算的 UTC 偏移（如 UTC+01:00）
+  peak_active_now?: boolean; // 当前时刻是否处于高峰暂停窗口
+  server_utc_now?: string; // 后端当前 UTC 时间 (RFC3339)
   auto_resume_on_restart?: boolean; // 重启后自动恢复运行中任务（默认 true）
   agent_traffic_binding: boolean; // Agent 自动绑定流量证据，默认关闭；不影响人工绑定
   llm_record: boolean; // LLM 录制开关（默认关）；关闭时不记录任何 LLM 调用

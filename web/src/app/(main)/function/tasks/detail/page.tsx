@@ -288,10 +288,12 @@ function TaskDetailInner() {
           base.goals_total = at.goals_total;
           base.goals_met = at.goals_met;
           base.engine_mode = s?.engine_mode ?? at.engine_mode;
-          base.paused = at.paused;
+          if (typeof (at as { peak_hold?: boolean }).peak_hold === "boolean") {
+            base.peak_hold = (at as { peak_hold?: boolean }).peak_hold;
+          }
         }
         setTask(base);
-        setPaused(at?.paused ?? base.paused ?? false);
+        setPaused(Boolean(base.paused));
         setAutopilot(Boolean(base.autopilot));
       })
       .catch((err: unknown) => {
@@ -397,16 +399,17 @@ function TaskDetailInner() {
 
   const completed = task.status === "done";
   const terminal = ["done", "failed", "timeout"].includes(task.status);
-  const archiveLifecycleEligible = terminal || paused || task.status === "paused";
+  const peakHoldOnly = Boolean(task.peak_hold && !paused);
+  const archiveLifecycleEligible = terminal || paused;
   const canArchive = archiveLifecycleEligible && !task.archive_blocked_by_task_id;
   let archiveDisabledReason = task.queued ? "排队中的任务必须先暂停" : "运行中的任务必须先暂停";
   if (archiveLifecycleEligible && task.archive_blocked_by_task_id) {
     archiveDisabledReason = `任务被未归档任务 #${task.archive_blocked_by_task_id} 直接继承，请先归档依赖任务`;
   }
-  const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
+  const engineMode = paused || peakHoldOnly ? "paused" : (task.engine_mode ?? "idle");
   let controlVariant: "default" | "secondary" | "outline" = "outline";
   let controlIcon = <PauseIcon data-icon="inline-start" />;
-  let controlLabel = "暂停";
+  let controlLabel = peakHoldOnly ? "锁定暂停" : "暂停";
   if (terminal) {
     controlVariant = "secondary";
     controlIcon = <CheckIcon data-icon="inline-start" />;
@@ -475,8 +478,13 @@ function TaskDetailInner() {
               </button>
             );
           })()}
-          <span className="hidden sm:inline-flex">
+          <span className="hidden items-center gap-1 sm:inline-flex">
             <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+            {task.peak_hold && (
+              <Badge variant="secondary" className="text-[11px]" title="峰谷价高峰期自动暂停，低谷期自动恢复">
+                峰谷暂停
+              </Badge>
+            )}
           </span>
           {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
           (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ? (
@@ -588,6 +596,11 @@ function TaskDetailInner() {
         {/* 手机端第二行：状态/模型/归档（桌面在首行） */}
         <div className="flex flex-wrap items-center gap-2 sm:hidden">
           <StatusBadge domain={terminal ? "task" : "engine"} value={terminal ? task.status : engineMode} dot />
+          {task.peak_hold && (
+            <Badge variant="secondary" className="text-[11px]">
+              峰谷暂停
+            </Badge>
+          )}
           <TaskLLMControl task={task} profiles={profiles} onUpdated={load} />
           <span className="inline-flex">{archiveTrigger}</span>
         </div>

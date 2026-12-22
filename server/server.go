@@ -837,6 +837,8 @@ func (s *Server) restoreTaskRuntimes() {
 		}
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+		} else if lifecycle.PeakHold {
+			s.engine.Pause(t.ID, agent.AbortPausedByPeakHold)
 		}
 		// 任务级超时:为每个未终态、带 timeout 的任务起 deadline 协调器,独立于 planner/worker
 		// loop——非活跃任务重启后也能在到点后被收尾(deadline 已过则立即走收尾时序)。
@@ -844,13 +846,27 @@ func (s *Server) restoreTaskRuntimes() {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
 		}
 	}
+	autoResume := s.autoResumeRestart()
 	// Restore every task that had already been admitted before shutdown. Starting
 	// only the active UI task left other non-queued tasks counted as concurrency
 	// occupants without live loops, which could permanently block the persistent
-	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
+	// FIFO. Paused or peak-held loops remain idle; queued tasks are admitted below
+	// as slots allow. When auto_resume_on_restart=false, non-paused running tasks
+	// are persisted paused so the operator can resume them manually from the UI.
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+			shouldPauseOnBoot := !autoResume && !lifecycle.Paused && !lifecycle.PeakHold
+			if shouldPauseOnBoot {
+				s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+				if err := m.ApplyTaskPause(t.ID); err != nil {
+					log.Printf("[engine] auto_resume_on_restart=false，task %s 暂停落库失败: %v", t.ID, err)
+				} else {
+					lifecycle.Paused = true
+					log.Printf("[engine] auto_resume_on_restart=false，task %s 重启后保持暂停（等待手动恢复）", t.ID)
+				}
+			}
+			canRun := !lifecycle.Paused && !lifecycle.PeakHold && autoResume
 			if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
 				if m.dir != "" {
 					// Heal pre-existing task workspace perms so artex (UID 1000) and artex-runner (UID 1001, GID 1002) share rwx.
@@ -879,7 +895,7 @@ func (s *Server) restoreTaskRuntimes() {
 					}
 					agent.RegisterTaskCredentialResolver(tid, s)
 					rt.SetEventNotifier(t.NotifyCRSEvent)
-					if !lifecycle.Paused {
+					if canRun {
 						authFn, oastFn := agent.BuildAPIFuzzCallbacksForTask(tid, m.Assets(), t.Store)
 						rf, ra := rt.RestoreFromCheckpoint(authFn, oastFn)
 						if rf > 0 || ra > 0 {
@@ -888,7 +904,9 @@ func (s *Server) restoreTaskRuntimes() {
 					}
 				}
 			}
-			s.engine.Run(s.ctx, t)
+			if canRun {
+				s.engine.Run(s.ctx, t)
+			}
 		}
 	}
 }
@@ -1972,6 +1990,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		"id": t.ID, "description": t.Description, "goal": t.Goal,
 		"running":       running,
 		"paused":        paused,
+		"peak_hold":     t.lifecycleSnapshot().PeakHold,
 		"engine_mode":   engineMode,
 		"in_flight":     inFlight,
 		"llm_in_flight": activeCalls,
@@ -2054,9 +2073,12 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	}
 	s.m.SyncBrowserMCP()
 	// resume the engine for the opened task (idempotent — no-op if already running).
-	// 排队中的任务:仅设为活跃可查看,不启动引擎(维持并发上限,由 reconcile 补位)。
-	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
-		s.engine.Run(s.ctx, t)
+	// 排队/暂停/峰谷挂起中的任务:仅设为活跃可查看,不启动引擎(维持并发上限与暂停屏障)。
+	if t, ok := s.m.Task(req.ID); ok {
+		lc := t.lifecycleSnapshot()
+		if !lc.Queued && !lc.Paused && !lc.PeakHold {
+			s.engine.Run(s.ctx, t)
+		}
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -4426,6 +4448,9 @@ func (s *Server) settingsPayload() map[string]any {
 	if concLimit == 0 {
 		concLimit = defaultConcurrencyLimit // 关闭时也回显一个合理默认值给 UI
 	}
+	pvCfg := s.loadPeakValleySettings()
+	pvResolvedTZ, pvLoc := resolvePeakLocation(pvCfg.Timezone)
+	now := time.Now()
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"traffic_mode":             s.m.TrafficMode(),
@@ -4472,7 +4497,15 @@ func (s *Server) settingsPayload() map[string]any {
 		"task_budget_usd":            taskBudgetFromPG(s.m.pg).USD,
 		"task_budget_minutes":        taskBudgetFromPG(s.m.pg).Minutes,
 		"task_budget_warn_pct":       taskBudgetFromPG(s.m.pg).WarnPct,
-		"auto_resume_on_restart":     s.m.pg.GetBool(settingAutoResumeRestart, true),
+		"peak_valley_enabled":        pvCfg.Enabled,
+		"peak_start":                 pvCfg.Start,
+		"peak_end":                   pvCfg.End,
+		"peak_timezone":              pvCfg.Timezone,
+		"peak_resolved_timezone":     pvResolvedTZ,
+		"peak_utc_offset":            db.FormatUTCOffset(pvLoc, now),
+		"peak_active_now":            isPeakNowAt(pvCfg, now),
+		"server_utc_now":             now.UTC().Format(time.RFC3339),
+		"auto_resume_on_restart":     s.autoResumeRestart(),
 		"egress_hint":                egressHint(s.m.pg),
 		"egress_port_map":            egressPortMap(s.m.pg),
 		"capability_level":           s.m.pg.GlobalCapabilityLevel(),
@@ -4567,6 +4600,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		IntentBudgetTokens     *int64   `json:"intent_budget_tokens"`
 		IntentBudgetMinutes    *int     `json:"intent_budget_minutes"`
 		IntentBudgetMode       *string  `json:"intent_budget_mode"`
+		PeakValleyEnabled      *bool    `json:"peak_valley_enabled"`
+		PeakStart              *string  `json:"peak_start"`
+		PeakEnd                *string  `json:"peak_end"`
+		PeakTimezone           *string  `json:"peak_timezone"`
 		AutoResumeRestart      *bool    `json:"auto_resume_on_restart"`
 		EgressHint             *string  `json:"egress_hint"`
 		EgressPortMap          *string  `json:"egress_port_map"`
@@ -4641,6 +4678,53 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+	}
+	peakChanged := false
+	if req.PeakValleyEnabled != nil {
+		if err := s.m.pg.SetBool(settingPeakValleyEnabled, *req.PeakValleyEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		peakChanged = true
+	}
+	if req.PeakStart != nil {
+		normStart, err := normalizeHHMM(*req.PeakStart)
+		if err != nil {
+			writeErr(w, 400, fmt.Sprintf("peak_start 格式无效（需 HH:MM）：%v", err))
+			return
+		}
+		if err := s.m.pg.SetSetting(settingPeakStart, normStart); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		peakChanged = true
+	}
+	if req.PeakEnd != nil {
+		normEnd, err := normalizeHHMM(*req.PeakEnd)
+		if err != nil {
+			writeErr(w, 400, fmt.Sprintf("peak_end 格式无效（需 HH:MM）：%v", err))
+			return
+		}
+		if err := s.m.pg.SetSetting(settingPeakEnd, normEnd); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		peakChanged = true
+	}
+	if req.PeakTimezone != nil {
+		canonTZ, _, err := db.ResolveTimezone(*req.PeakTimezone)
+		if err != nil {
+			writeErr(w, 400, fmt.Sprintf("peak_timezone 时区无效：%v", err))
+			return
+		}
+		if canonTZ == "" {
+			canonTZ = "UTC"
+		}
+		if err := s.m.pg.SetSetting(settingPeakTimezone, canonTZ); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		peakChanged = true
 	}
 	if req.AutoResumeRestart != nil {
 		if err := s.m.pg.SetBool(settingAutoResumeRestart, *req.AutoResumeRestart); err != nil {
@@ -4936,6 +5020,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if peakChanged && s.engine != nil {
+		s.peakValleyTick()
 	}
 	writeJSON(w, 200, s.settingsPayload())
 }

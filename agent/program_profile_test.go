@@ -181,3 +181,24 @@ func TestPhase4_ExportProgramProfileEnvAndScannerGate(t *testing.T) {
 		t.Fatal("expected burp to be blocked by scanners_allowed")
 	}
 }
+
+func TestProgramEgressFixedUTCOffsetsAndBlankUTC(t *testing.T) {
+	// 16:45 UTC = 22:15 UTC+05:30 (inside 22:00-23:00), outside 22:00-23:00 in UTC.
+	ref := time.Date(2026, time.January, 15, 16, 45, 0, 0, time.UTC)
+	inOffset := &db.ProgramProfile{
+		WindowStart: "22:00",
+		WindowEnd:   "23:00",
+		Timezone:    "UTC+05:30",
+	}
+	if err := CheckProgramEgressProfile("app.example.com", inOffset, ref); err != nil {
+		t.Fatalf("expected UTC+05:30 window to allow 16:45 UTC (22:15+05:30), got %v", err)
+	}
+	blankUTC := &db.ProgramProfile{
+		WindowStart: "22:00",
+		WindowEnd:   "23:00",
+		Timezone:    "",
+	}
+	if err := CheckProgramEgressProfile("app.example.com", blankUTC, ref); err == nil {
+		t.Fatal("expected blank timezone (UTC) to reject 16:45 UTC outside 22:00-23:00")
+	}
+}

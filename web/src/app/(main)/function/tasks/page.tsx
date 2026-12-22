@@ -58,6 +58,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { TaskTemplateControls } from "@/components/task-template-controls";
+import { TimezoneSelector } from "@/components/timezone-selector";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -359,9 +360,11 @@ const UNCATEGORIZED_VALUE = "uncategorized";
 const PAUSABLE_STATUSES = new Set<TaskStatus>(["created", "queued", "running"]);
 const ARCHIVABLE_STATUSES = new Set<TaskStatus>(["paused", "done", "failed", "timeout"]);
 
-function taskControlAction(status: TaskStatus): "pause" | "resume" | null {
-  if (status === "paused") return "resume";
-  if (PAUSABLE_STATUSES.has(status)) return "pause";
+function taskControlAction(task: Pick<Task, "status" | "paused" | "peak_hold">): "pause" | "resume" | null {
+  if (task.status === "done" || task.status === "failed" || task.status === "timeout") return null;
+  if (task.peak_hold && !task.paused) return "pause";
+  if (task.status === "paused" || task.paused) return "resume";
+  if (PAUSABLE_STATUSES.has(task.status)) return "pause";
   return null;
 }
 
@@ -849,11 +852,11 @@ export default function TasksPage() {
 
   const selectedTasks = React.useMemo(() => tasks.filter((task) => selectedIds.has(task.id)), [tasks, selectedIds]);
   const pausableTaskIDs = React.useMemo(
-    () => selectedTasks.filter((task) => taskControlAction(task.status) === "pause").map((task) => task.id),
+    () => selectedTasks.filter((task) => taskControlAction(task) === "pause").map((task) => task.id),
     [selectedTasks],
   );
   const resumableTaskIDs = React.useMemo(
-    () => selectedTasks.filter((task) => taskControlAction(task.status) === "resume").map((task) => task.id),
+    () => selectedTasks.filter((task) => taskControlAction(task) === "resume").map((task) => task.id),
     [selectedTasks],
   );
   const archivableTaskIDs = React.useMemo(
@@ -1445,7 +1448,18 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell>
         <div className="flex flex-col items-start gap-1">
-          <StatusBadge domain="task" value={task.status} dot />
+          <div className="flex flex-wrap items-center gap-1">
+            <StatusBadge domain="task" value={task.status} dot />
+            {task.peak_hold && (
+              <Badge
+                variant="secondary"
+                className="h-4 px-1 text-[10px]"
+                title="峰谷价高峰期自动暂停，低谷期自动恢复"
+              >
+                峰谷暂停
+              </Badge>
+            )}
+          </div>
           {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
           (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ||
           Boolean(task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
@@ -1632,7 +1646,14 @@ function TaskMobileCard({
           </div>
         </div>
         <div className="flex flex-col items-end gap-1">
-          <StatusBadge domain="task" value={task.status} dot />
+          <div className="flex flex-wrap items-center justify-end gap-1">
+            <StatusBadge domain="task" value={task.status} dot />
+            {task.peak_hold && (
+              <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                峰谷暂停
+              </Badge>
+            )}
+          </div>
           {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
           (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ||
           Boolean(task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
@@ -1928,8 +1949,13 @@ function TaskControlButton({
   onControl: (id: string, action: "pause" | "resume") => Promise<void>;
 }) {
   const [pending, setPending] = React.useState(false);
-  const action = taskControlAction(task.status);
-  const label = action === "resume" ? "继续任务" : "暂停任务";
+  const action = taskControlAction(task);
+  const label =
+    action === "resume"
+      ? "继续任务"
+      : task.peak_hold && !task.paused
+        ? "峰谷暂停中（点击锁定手动暂停）"
+        : "暂停任务";
   return (
     <Button
       size="icon"
@@ -4176,11 +4202,17 @@ function CreateTaskSheet({
                 <Textarea rows={2} value={progDeniedHosts} onChange={(e) => setProgDeniedHosts(e.target.value)} placeholder="denylist host (优先拒绝)" />
                 <Textarea rows={2} value={progExcluded} onChange={(e) => setProgExcluded(e.target.value)} placeholder="excluded 路径或域名" />
                 <div className="space-y-1">
-                  <div className="grid gap-2 sm:grid-cols-3">
+                  <div className="grid gap-2 sm:grid-cols-2">
                     <Input type="time" value={progWindowStart} onChange={(e) => setProgWindowStart(e.target.value)} aria-label="时间窗开始" />
                     <Input type="time" value={progWindowEnd} onChange={(e) => setProgWindowEnd(e.target.value)} aria-label="时间窗结束" />
-                    <Input value={progTimezone} onChange={(e) => setProgTimezone(e.target.value)} placeholder="时区 (如 Asia/Shanghai)" />
                   </div>
+                  <TimezoneSelector
+                    value={progTimezone}
+                    onChange={setProgTimezone}
+                    allowEmpty
+                    emptyLabel="UTC（默认）"
+                    portalContainer={sheetContentRef}
+                  />
                   {Boolean(progWindowStart.trim()) !== Boolean(progWindowEnd.trim()) && (
                     <p className="text-destructive text-xs">时间窗需成对填写开始与结束时间，仅填一项将无法生效。</p>
                   )}

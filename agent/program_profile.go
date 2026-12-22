@@ -159,7 +159,7 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 	if p.WindowStart != "" && p.WindowEnd != "" {
 		tz := p.Timezone
 		if tz == "" {
-			tz = "服务器本地时区"
+			tz = "UTC"
 		}
 		b.WriteString(fmt.Sprintf("\n- 允许测试时间窗：%s-%s（%s）；窗口外 HTTP / MCP 请求会被拒绝。",
 			p.WindowStart, p.WindowEnd, tz))
@@ -345,7 +345,7 @@ func checkProgramEgress(host string, now time.Time, allowed, denied []string, st
 	}
 	if start != "" && end != "" {
 		if loc == nil {
-			loc = time.Local
+			loc = time.UTC
 		}
 		if !inTimeWindow(now.In(loc), start, end) {
 			return fmt.Errorf("当前不在 program 允许的测试时间窗 %s-%s（%s），已拒绝原生 HTTP 请求", start, end, loc.String())
@@ -542,12 +542,7 @@ func CheckProgramEgressProfile(host string, p *db.ProgramProfile, now time.Time)
 	if p == nil {
 		return nil
 	}
-	loc := time.Local
-	if strings.TrimSpace(p.Timezone) != "" {
-		if l, err := time.LoadLocation(strings.TrimSpace(p.Timezone)); err == nil {
-			loc = l
-		}
-	}
+	loc := db.ResolveLocationOrUTC(p.Timezone)
 	return checkProgramEgress(host, now, p.AllowedHosts, p.DeniedHosts, p.WindowStart, p.WindowEnd, loc)
 }
 
@@ -953,12 +948,7 @@ func evaluateMCPProgramProfile(ctx context.Context, taskID int64, toolName strin
 	}
 
 	// 3. Target Excluded, AllowedHosts, DeniedHosts & Time Window checks.
-	loc := time.Local
-	if strings.TrimSpace(prof.Timezone) != "" {
-		if l, err := time.LoadLocation(strings.TrimSpace(prof.Timezone)); err == nil {
-			loc = l
-		}
-	}
+	loc := db.ResolveLocationOrUTC(prof.Timezone)
 	now := time.Now()
 	if len(targets) == 0 && prof.WindowStart != "" && prof.WindowEnd != "" {
 		if !inTimeWindow(now.In(loc), prof.WindowStart, prof.WindowEnd) {
