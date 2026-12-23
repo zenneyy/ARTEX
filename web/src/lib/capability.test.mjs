@@ -1,15 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  CAPABILITY_LEVEL_FINITE_MAX,
+  CAPABILITY_LEVEL_UNLIMITED,
+  CAPABILITY_KNOBS_META,
+  MAX_CAPABILITY_LEVEL,
+  capabilityLevelBadgeLabel,
   capabilityTierLabel,
+  formatCapabilityKnobValue,
   normalizeGlobalCapabilityLevel,
+  normalizeProtectionGuardConfig,
   normalizeStealthMode,
+  normalizeTaskCapabilityLevel,
   resolveCapabilityProfile,
+  resolveCapabilityProfileFull,
 } from "./capability.ts";
 
-test("capability level defaults to 20 (Max CRS) and resolves all 4 tiers accurately", () => {
+test("capability level defaults to 20 (Max CRS) and resolves all 6 tiers accurately", () => {
   assert.equal(normalizeGlobalCapabilityLevel(0), 20);
-  assert.equal(normalizeGlobalCapabilityLevel(99), 20);
+  assert.equal(normalizeGlobalCapabilityLevel(99), MAX_CAPABILITY_LEVEL);
+  assert.equal(MAX_CAPABILITY_LEVEL, 22);
+  assert.equal(normalizeTaskCapabilityLevel(0), 0);
+  assert.equal(normalizeTaskCapabilityLevel(21), CAPABILITY_LEVEL_FINITE_MAX);
+  assert.equal(normalizeTaskCapabilityLevel(99), CAPABILITY_LEVEL_UNLIMITED);
   assert.equal(normalizeStealthMode("STRICT"), "strict");
   assert.equal(normalizeStealthMode("unknown"), "off");
 
@@ -18,6 +31,7 @@ test("capability level defaults to 20 (Max CRS) and resolves all 4 tiers accurat
   assert.equal(fast.max_blocked_auto_recover, 2);
   assert.equal(fast.api_fuzz_max_total_retries, 3);
   assert.equal(fast.remediation_repair_iters, 2);
+  assert.equal(fast.protection.provider_guard_enabled, false);
 
   const bal = resolveCapabilityProfile(10, "off");
   assert.equal(bal.tier, "balanced");
@@ -42,6 +56,51 @@ test("capability level defaults to 20 (Max CRS) and resolves all 4 tiers accurat
   assert.equal(maxCRS.intruder_max_requests, 2000);
   assert.equal(maxCRS.remediation_repair_iters, 10);
   assert.equal(maxCRS.stealth_max_concurrent, 0);
+
+  const finiteMax = resolveCapabilityProfile(21, "off");
+  assert.equal(finiteMax.tier, "finite_max");
+  assert.equal(capabilityTierLabel(finiteMax.tier), "Finite Max");
+  assert.equal(finiteMax.is_unlimited, false);
+  assert.equal(finiteMax.intruder_max_requests, 100000);
+  assert.equal(finiteMax.crawler_max_pages, 25000);
+  assert.equal(finiteMax.protection.provider_guard_enabled, true);
+  assert.equal(finiteMax.protection.target_ban_guard_enabled, true);
+
+  const unlimited = resolveCapabilityProfile(22, "off");
+  assert.equal(unlimited.tier, "unlimited");
+  assert.equal(unlimited.is_unlimited, true);
+  assert.equal(unlimited.max_blocked_auto_recover, 0);
+  assert.equal(unlimited.intruder_max_requests, 0);
+  assert.equal(unlimited.crawler_max_pages, 0);
+  assert.equal(unlimited.bypass_probe_waves, 0);
+  assert.equal(unlimited.validator_rate_retries, 100);
+  assert.equal(unlimited.protection.provider_guard_enabled, true);
+  assert.equal(unlimited.protection.provider_min_interval_ms, 350);
+  assert.equal(formatCapabilityKnobValue(0, true), "∞ (Unlimited)");
+  assert.equal(capabilityLevelBadgeLabel(22, "unlimited", true), "∞ · Unlimited");
+});
+
+test("capability overrides and dual-plane protection normalization apply all 31 knobs safely", () => {
+  assert.equal(CAPABILITY_KNOBS_META.length, 31);
+  const full = resolveCapabilityProfileFull(
+    18,
+    "balanced",
+    { intruder_max_requests: 0, bypass_probe_waves: 12, validator_rate_retries: 0 },
+    { provider_guard_mode: "on", target_ban_guard_mode: "off", unlimited_stall_cutoff: 6 },
+  );
+  assert.equal(full.intruder_max_requests, 0);
+  assert.equal(full.bypass_probe_waves, 12);
+  // allowZero:false knob ignores invalid 0 override
+  assert.notEqual(full.validator_rate_retries, 0);
+  assert.equal(full.protection.provider_guard_enabled, true);
+  assert.equal(full.protection.target_ban_guard_enabled, false);
+  assert.equal(full.protection.unlimited_stall_cutoff, 6);
+
+  const protAuto20 = normalizeProtectionGuardConfig(20, { provider_guard_mode: "auto", target_ban_guard_mode: "auto" });
+  assert.equal(protAuto20.provider_guard_enabled, false);
+  const protAuto22 = normalizeProtectionGuardConfig(22, { provider_guard_mode: "auto", target_ban_guard_mode: "auto" });
+  assert.equal(protAuto22.provider_guard_enabled, true);
+  assert.equal(protAuto22.target_ban_guard_enabled, true);
 });
 
 test("orthogonal stealth mode paces concurrency/RPS/jitter without shrinking capability depth", () => {
