@@ -163,6 +163,42 @@ func ensureGroupReadableTree(root string) {
 	})
 }
 
+func isHexOID(s string, wantLen int) bool {
+	if len(s) != wantLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func detectPATTRemoteObjectFormat(ctx context.Context, cleanDir, repoURL string, cfg, env []string) string {
+	probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	args := append(append([]string{}, cfg...), "ls-remote", "--", repoURL)
+	out, err := runPATTGitExec(probeCtx, cleanDir, args, env)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		if isHexOID(fields[0], 64) {
+			return "sha256"
+		}
+		if isHexOID(fields[0], 40) {
+			return "sha1"
+		}
+	}
+	return ""
+}
+
 func gitSupportsShallowError(out string) bool {
 	low := strings.ToLower(out)
 	return strings.Contains(low, "dumb http transport does not support shallow") ||
@@ -311,7 +347,12 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 			return nil, prepErr
 		}
 		// Mountpoint-safe shallow init + fetch + checkout so an active Docker volume mountpoint is never unlinked.
-		initArgs := append(append([]string{}, cfg...), "init", "-q", cleanDir)
+		// Match upstream object-format (SHA-1 vs SHA-256) so sanitized sandbox env works regardless of GIT_DEFAULT_HASH.
+		initArgs := append(append([]string{}, cfg...), "init", "-q")
+		if detectPATTRemoteObjectFormat(ctx, cleanDir, repoURL, cfg, env) == "sha256" {
+			initArgs = append(initArgs, "--object-format=sha256")
+		}
+		initArgs = append(initArgs, cleanDir)
 		if out, iErr := runPATTGitExec(ctx, cleanDir, initArgs, env); iErr != nil {
 			cleanDirContentsOrRemove(cleanDir)
 			wrapped := fmt.Errorf("PayloadsAllTheThings init failed: %v: %s", iErr, strings.TrimSpace(string(out)))

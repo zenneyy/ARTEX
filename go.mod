@@ -2,7 +2,7 @@ module github.com/Autumn-27/artex
 
 go 1.26.3
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/Autumn-27/norma v0.4.4

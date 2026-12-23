@@ -182,83 +182,88 @@ func TestEnsurePATTRepo_UsesLocalRunnerAndPreservesMountDir(t *testing.T) {
 		t.Skip("git binary unavailable")
 	}
 
-	srcWork := createTempPATTRepo(t)
-	bareDir := filepath.Join(t.TempDir(), "patt-upstream.git")
-
-	runGit := func(cwd string, args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = cwd
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=tester",
-			"GIT_AUTHOR_EMAIL=tester@example.com",
-			"GIT_COMMITTER_NAME=tester",
-			"GIT_COMMITTER_EMAIL=tester@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-
-	runGit(srcWork, "init", "-b", "main")
-	runGit(srcWork, "add", ".")
-	runGit(srcWork, "commit", "-m", "initial commit")
-
-	runGit(t.TempDir(), "clone", "--bare", srcWork, bareDir)
-	runGit(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
-	runGit(bareDir, "update-server-info")
-
-	srv := httptest.NewServer(http.FileServer(http.Dir(bareDir)))
-	defer srv.Close()
-
 	prevRunner := sandbox.ActiveRunner()
 	sandbox.SetActiveRunner(failReadOnlyRemoteRunner{})
 	t.Cleanup(func() { sandbox.SetActiveRunner(prevRunner) })
 
-	// Pre-create empty destination dir (simulating pre-created bind mountpoint) and confirm
-	// full clone succeeds locally without invoking ActiveRunner and preserves the dir inode.
-	destDir := filepath.Join(t.TempDir(), "payloadsallthethings")
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	beforeFI, err := os.Stat(destDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	for _, objFmt := range []string{"sha1", "sha256"} {
+		t.Run(objFmt, func(t *testing.T) {
+			srcWork := createTempPATTRepo(t)
+			bareDir := filepath.Join(t.TempDir(), "patt-upstream.git")
 
-	t.Setenv("ARTEX_PATT_REPO_URL", srv.URL)
-	st1, err := EnsurePATTRepo(context.Background(), destDir, "")
-	if err != nil {
-		t.Fatalf("initial EnsurePATTRepo over HTTP failed: %v", err)
-	}
-	if !st1.Available || st1.CategoryCount != 3 || st1.CommitSHA == "" {
-		t.Fatalf("unexpected PATT status after clone: %+v", st1)
-	}
-	afterFI, err := os.Stat(destDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !os.SameFile(beforeFI, afterFI) {
-		t.Fatalf("expected pre-created writable directory inode to be preserved across clone")
-	}
+			runGit := func(cwd string, args ...string) string {
+				t.Helper()
+				cmd := exec.Command("git", args...)
+				cmd.Dir = cwd
+				cmd.Env = append(os.Environ(),
+					"GIT_DEFAULT_HASH="+objFmt,
+					"GIT_AUTHOR_NAME=tester",
+					"GIT_AUTHOR_EMAIL=tester@example.com",
+					"GIT_COMMITTER_NAME=tester",
+					"GIT_COMMITTER_EMAIL=tester@example.com",
+				)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+				}
+				return strings.TrimSpace(string(out))
+			}
 
-	// Push commit 2 and update server info; verify fetch + reset --hard updates locally.
-	if err := os.WriteFile(filepath.Join(srcWork, "SQL Injection", "README.md"), []byte("# SQLi v2\n\n## Stacked\nSELECT 1; SELECT 2;\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit(srcWork, "add", ".")
-	runGit(srcWork, "commit", "-m", "second commit")
-	runGit(srcWork, "push", bareDir, "main:main")
-	runGit(bareDir, "update-server-info")
+			runGit(srcWork, "init", "--object-format="+objFmt, "-b", "main")
+			runGit(srcWork, "add", ".")
+			runGit(srcWork, "commit", "-m", "initial commit")
 
-	st2, err := EnsurePATTRepo(context.Background(), destDir, "")
-	if err != nil {
-		t.Fatalf("update EnsurePATTRepo failed: %v", err)
-	}
-	if st2.CommitSHA == "" || st2.CommitSHA == st1.CommitSHA {
-		t.Fatalf("expected CommitSHA to advance after update, before=%q after=%q", st1.CommitSHA, st2.CommitSHA)
+			runGit(t.TempDir(), "clone", "--bare", srcWork, bareDir)
+			runGit(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+			runGit(bareDir, "update-server-info")
+
+			srv := httptest.NewServer(http.FileServer(http.Dir(bareDir)))
+			defer srv.Close()
+
+			// Pre-create empty destination dir (simulating pre-created bind mountpoint) and confirm
+			// clone succeeds locally without invoking ActiveRunner and preserves the dir inode.
+			destDir := filepath.Join(t.TempDir(), "payloadsallthethings")
+			if err := os.MkdirAll(destDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			beforeFI, err := os.Stat(destDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			t.Setenv("ARTEX_PATT_REPO_URL", srv.URL)
+			st1, err := EnsurePATTRepo(context.Background(), destDir, "")
+			if err != nil {
+				t.Fatalf("initial EnsurePATTRepo (%s) over HTTP failed: %v", objFmt, err)
+			}
+			if !st1.Available || st1.CategoryCount != 3 || st1.CommitSHA == "" {
+				t.Fatalf("unexpected PATT status after clone (%s): %+v", objFmt, st1)
+			}
+			afterFI, err := os.Stat(destDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !os.SameFile(beforeFI, afterFI) {
+				t.Fatalf("expected pre-created writable directory inode to be preserved across clone (%s)", objFmt)
+			}
+
+			// Push commit 2 and update server info; verify fetch + reset --hard updates locally.
+			if err := os.WriteFile(filepath.Join(srcWork, "SQL Injection", "README.md"), []byte("# SQLi v2\n\n## Stacked\nSELECT 1; SELECT 2;\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			runGit(srcWork, "add", ".")
+			runGit(srcWork, "commit", "-m", "second commit")
+			runGit(srcWork, "push", bareDir, "main:main")
+			runGit(bareDir, "update-server-info")
+
+			st2, err := EnsurePATTRepo(context.Background(), destDir, "")
+			if err != nil {
+				t.Fatalf("update EnsurePATTRepo (%s) failed: %v", objFmt, err)
+			}
+			if st2.CommitSHA == "" || st2.CommitSHA == st1.CommitSHA {
+				t.Fatalf("expected CommitSHA to advance after update (%s), before=%q after=%q", objFmt, st1.CommitSHA, st2.CommitSHA)
+			}
+		})
 	}
 
 	// Verify cleanup of a failed clone preserves an empty writable mountpoint directory.
