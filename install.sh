@@ -80,30 +80,33 @@ ensure_docker(){
     if [ -t 0 ] && [ -z "$MODE" ]; then
       do_inst="$(ask 'Install Docker Engine + Compose plugin automatically? (y/n)' y)"
     fi
-    if [ "$do_inst" = "y" ]; then
-      [ -r /etc/os-release ] || die "Cannot detect Linux distro; install Docker manually"
-      # shellcheck disable=SC1091
-      . /etc/os-release
-      if [ "${ID:-}" = "ubuntu" ] || [ "${ID:-}" = "debian" ] || [ "${ID:-}" = "kali" ]; then
-        local codename="${VERSION_CODENAME:-bookworm}"
-        local repo_os="$ID"
-        [ "$ID" = "kali" ] && { repo_os="debian"; codename="bookworm"; }
-        run_root apt-get update
-        run_root apt-get install -y ca-certificates curl gnupg
-        run_root install -m 0755 -d /etc/apt/keyrings
-        curl -fsSL "https://download.docker.com/linux/${repo_os}/gpg" | run_root gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-        run_root chmod a+r /etc/apt/keyrings/docker.gpg
-        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${repo_os} ${codename} stable" | run_root tee /etc/apt/sources.list.d/docker.list >/dev/null
-        run_root apt-get update
-        run_root apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
-        run_root usermod -aG docker "$USER" || true
-        ok "Docker installed"
-      else
-        die "Install Docker manually for ${ID:-Linux}: https://docs.docker.com/engine/install/"
-      fi
-    else
-      die "Docker is required for container mode"
-    fi
+    case "$do_inst" in
+      [Yy]|[Yy][Ee][Ss])
+        [ -r /etc/os-release ] || die "Cannot detect Linux distro; install Docker manually"
+        # shellcheck disable=SC1091
+        . /etc/os-release
+        if [ "${ID:-}" = "ubuntu" ] || [ "${ID:-}" = "debian" ] || [ "${ID:-}" = "kali" ]; then
+          local codename="${VERSION_CODENAME:-bookworm}"
+          local repo_os="$ID"
+          [ "$ID" = "kali" ] && { repo_os="debian"; codename="bookworm"; }
+          run_root apt-get update
+          run_root apt-get install -y ca-certificates curl gnupg
+          run_root install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL "https://download.docker.com/linux/${repo_os}/gpg" | run_root gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+          run_root chmod a+r /etc/apt/keyrings/docker.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${repo_os} ${codename} stable" | run_root tee /etc/apt/sources.list.d/docker.list >/dev/null
+          run_root apt-get update
+          run_root apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+          run_root usermod -aG docker "$USER" || true
+          ok "Docker installed"
+        else
+          die "Install Docker manually for ${ID:-Linux}: https://docs.docker.com/engine/install/"
+        fi
+        ;;
+      *)
+        die "Docker is required for container mode"
+        ;;
+    esac
   else
     die "Install Docker Desktop first: https://www.docker.com/products/docker-desktop/"
   fi
@@ -196,7 +199,7 @@ wait_for_health_and_token(){
 }
 
 install_docker(){
-  ensure_docke
+  ensure_docker
   if [ "$WIPE" = "1" ]; then
     wipe_stack
   fi
@@ -232,7 +235,7 @@ install_local(){
   echo "  2) Start local PostgreSQL container via Docker"
   case "$(ask 'Choice' 1)" in
     2)
-      ensure_docke
+      ensure_docker
       local pw; pw="$(ask 'Postgres password (Enter = random)' "$(rand)")"
       docker run -d --name artex-pg -p 127.0.0.1:5432:5432 \
         -e POSTGRES_USER=artex -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artex \
@@ -294,7 +297,9 @@ if [ -z "$MODE" ]; then
     *) die "Invalid selection" ;;
   esac
   if [ "$MODE" = "docker" ] && [ -t 0 ]; then
-    [ "$(ask 'Enable Kali Android AVD/USB ADB sidecar (--profile android)? (y/n)' y)" = y ] && ENABLE_ANDROID=1
+    case "$(ask 'Enable Kali Android AVD/USB ADB sidecar (--profile android)? (y/n)' y)" in
+      [Yy]|[Yy][Ee][Ss]) ENABLE_ANDROID=1 ;;
+    esac
   fi
 fi
 
