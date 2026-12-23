@@ -129,6 +129,9 @@ ensure_seclists(){
 ensure_shared_dirs(){
   mkdir -p data/tasks data/nuclei-templates data/playwright_sessions .artex_build skills
   run_root chown -R 1000:1002 data .artex_build || warn "Unable to chown data/.artex_build to 1000:1002"
+  # artex-runner (UID 1001, GID 1002) executes git clone/pull inside data/nuclei-templates; owning
+  # it by 1001:1002 keeps older builds happy too while GID 1002 + 2770 lets artex (1000) read/clean.
+  run_root chown -R 1001:1002 data/nuclei-templates || true
   run_root chmod 0770 data || true
   run_root chmod -R 2770 data/tasks data/nuclei-templates data/playwright_sessions .artex_build || true
   chmod -R a+rX skills 2>/dev/null || true

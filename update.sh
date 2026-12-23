@@ -96,9 +96,9 @@ ensure_dirs(){
   if [ -d data/nuclei-templates ]; then
     local nt_uid
     nt_uid="$(stat -c '%u' data/nuclei-templates 2>/dev/null || echo '')"
-    if [ -n "$nt_uid" ] && [ "$nt_uid" != "1001" ] && [ "$nt_uid" != "1000" ]; then
-      run_root chown -R 1000:1002 data/nuclei-templates 2>/dev/null || true
-      run_root find data/nuclei-templates -type d -exec chmod 2770 {} + 2>/dev/null || true
+    if [ -n "$nt_uid" ] && [ "$nt_uid" != "1001" ]; then
+      run_root chown -R 1001:1002 data/nuclei-templates 2>/dev/null || true
+      run_root chmod -R 2770 data/nuclei-templates 2>/dev/null || true
     fi
   fi
 }

@@ -23,9 +23,60 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 )
 
+// defaultTemplatesRepoURL is the upstream ProjectDiscovery templates repository (overridable in unit tests).
+var defaultTemplatesRepoURL = "https://github.com/projectdiscovery/nuclei-templates.git"
+
 // TemplatesDir 是模板树位置(默认可执行文件旁 nuclei-templates/)。
 func TemplatesDir(dataDir string) string {
 	return filepath.Join(dataDir, "nuclei-templates")
+}
+
+func cleanTemplatesDirContents(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		_ = os.RemoveAll(filepath.Join(dir, e.Name()))
+	}
+}
+
+func resetCorruptTemplatesDir(dir string) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return
+	}
+	if !info.IsDir() {
+		_ = os.RemoveAll(dir)
+		return
+	}
+	// Preserve existing mountpoint inode shared between artex (UID 1000) and artex-runner (UID 1001).
+	cleanTemplatesDirContents(dir)
+	// Try removing only if unmounted empty leftover isn't needed; ignore EBUSY on Docker bind mounts.
+	f, tErr := os.CreateTemp(dir, ".artex-tpl-probe-*")
+	if tErr != nil {
+		_ = os.Remove(dir)
+		return
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+}
+
+func nucleiGitConfigFlags(cleanDir string) []string {
+	cfg := append([]string{}, honeyguard.GitSafeConfigFlags()...)
+	cfg = append(cfg, "-c", "core.fileMode=false", "-c", "core.sharedRepository=group")
+	if strings.TrimSpace(cleanDir) != "" {
+		slash := filepath.ToSlash(cleanDir)
+		cfg = append(cfg, "-c", "safe.directory="+slash)
+		if resolved, err := filepath.EvalSymlinks(cleanDir); err == nil && strings.TrimSpace(resolved) != "" {
+			resSlash := filepath.ToSlash(filepath.Clean(resolved))
+			if resSlash != slash {
+				cfg = append(cfg, "-c", "safe.directory="+resSlash)
+			}
+		}
+	}
+	return cfg
 }
 
 // EnsureTemplates clones or updates the template tree. Best-effort: returns
@@ -49,12 +100,18 @@ func runGitExec(ctx context.Context, args []string, envPairs []string) ([]byte, 
 }
 
 func EnsureTemplates(ctx context.Context, dir, proxy string) error {
+	cleanDir := filepath.Clean(strings.TrimSpace(dir))
+	if cleanDir == "" || cleanDir == "." {
+		return fmt.Errorf("nuclei templates 目录为空")
+	}
 	// git 消毒（issue #118，ArtexPot Class 1）：仓库 config 可声明 filter/ext/
 	// fsmonitor/hooks 等外部程序在 checkout 时执行。模板树是固定官方源，但仍
 	// 做全套消毒——关掉 repo config 执行面，防御供应链投毒与配置注入。
 	env := append([]string{}, honeyguard.GitSafeEnv(false)...)
 	env = append(env, "GIT_HTTP_LOW_SPEED_LIMIT=1000", "GIT_HTTP_LOW_SPEED_TIME=30")
-	cfg := honeyguard.GitSafeConfigFlags()
+	// Add safe.directory + core.sharedRepository=group so artex-runner (UID 1001) and
+	// artex (UID 1000) can safely pull/update the shared bind-mounted /app/data/nuclei-templates.
+	cfg := nucleiGitConfigFlags(cleanDir)
 	if proxy != "" {
 		// git 认的是 http_proxy/https_proxy（大小写都设一份，不同版本读的不一样），
 		// socks5 代理只有 ALL_PROXY 走得通。
@@ -62,45 +119,54 @@ func EnsureTemplates(ctx context.Context, dir, proxy string) error {
 			"http_proxy="+proxy, "https_proxy="+proxy, "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy,
 			"ALL_PROXY="+proxy, "all_proxy="+proxy)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+	if _, err := os.Stat(filepath.Join(cleanDir, ".git")); err == nil {
 		// update: fetch + fast-forward only, ignore local drift and host bind-mount mode bits
 		args := append([]string{}, cfg...)
-		args = append(args, "-c", "core.fileMode=false", "-C", dir, "pull", "--ff-only", "--quiet")
+		args = append(args, "-C", cleanDir, "pull", "--ff-only", "--quiet")
 		out, err := runGitExec(ctx, args, env)
 		if err != nil {
 			// 拉取失败分两类：网络/超时（目录留着下次再 pull）；仓库本身损坏
 			// （pull 反复失败永远修不好，删掉重 clone 才是自愈）。这里保守处理：
 			// 只有目录里一个 yaml 都没有时才视为损坏并清理。
-			if CountTemplates(dir) == 0 {
-				os.RemoveAll(dir)
+			if CountTemplates(cleanDir) == 0 {
+				resetCorruptTemplatesDir(cleanDir)
 				return fmt.Errorf("nuclei templates pull 失败且目录无模板（已清理残留，等下轮重 clone）: %v: %s",
 					err, strings.TrimSpace(string(out)))
 			}
 			return fmt.Errorf("nuclei templates pull: %v: %s", err, strings.TrimSpace(string(out)))
 		}
-		return verifyTemplates(dir)
+		return verifyTemplates(cleanDir)
 	}
-	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(cleanDir), 0o755); err != nil {
 		return err
 	}
+	// Clean any empty/partial leftovers inside cleanDir without unlinking an existing bind mountpoint.
+	cleanTemplatesDirContents(cleanDir)
 	args := append([]string{}, cfg...)
 	args = append(args, "clone", "--depth", "1", "--single-branch", "--quiet",
-		"https://github.com/projectdiscovery/nuclei-templates.git", dir)
+		defaultTemplatesRepoURL, cleanDir)
 	out, err := runGitExec(ctx, args, env)
+	if err != nil && strings.Contains(strings.ToLower(string(out)), "does not support shallow") {
+		cleanTemplatesDirContents(cleanDir)
+		fallbackArgs := append([]string{}, cfg...)
+		fallbackArgs = append(fallbackArgs, "clone", "--single-branch", "--quiet",
+			defaultTemplatesRepoURL, cleanDir)
+		out, err = runGitExec(ctx, fallbackArgs, env)
+	}
 	if err != nil {
 		// clone 失败必留半成品（.git 或部分工作树）——不清理的话下一轮看到 .git
 		// 就走 pull 分支，对着残缺仓库 pull，永远修不好（Kali 实测挂了 14 小时）。
-		os.RemoveAll(dir)
+		resetCorruptTemplatesDir(cleanDir)
 		return fmt.Errorf("nuclei templates clone（残留已清理，等下轮重试）: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	return verifyTemplates(dir)
+	return verifyTemplates(cleanDir)
 }
 
 // verifyTemplates 克隆/拉取成功后的内容校验：模板树一个 yaml 都没有 = 无效
 // （网络代理返回了错误页、磁盘满等场景产出过空工作树），按失败清理。
 func verifyTemplates(dir string) error {
 	if n := CountTemplates(dir); n == 0 {
-		os.RemoveAll(dir)
+		resetCorruptTemplatesDir(dir)
 		return fmt.Errorf("nuclei templates 校验失败：目录无 yaml 模板（已清理残留，等下轮重试）")
 	}
 	return nil

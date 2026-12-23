@@ -2,9 +2,13 @@ package vulnintel
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -233,4 +237,104 @@ func TestBuildNucleiCmdRateLimit(t *testing.T) {
 		t.Fatalf("rate-limited args 末尾 = %v", cmd.Args)
 	}
 	cancel()
+}
+
+func TestNucleiGitConfigFlags_IncludesSafeDirectoryAndSharedRepo(t *testing.T) {
+	flags := nucleiGitConfigFlags("/app/data/nuclei-templates")
+	for _, want := range []string{
+		"protocol.file.allow=never",
+		"protocol.ext.allow=never",
+		"core.fileMode=false",
+		"core.sharedRepository=group",
+		"safe.directory=/app/data/nuclei-templates",
+	} {
+		if !slices.Contains(flags, want) {
+			t.Fatalf("expected %q in nucleiGitConfigFlags(%v)", want, flags)
+		}
+	}
+}
+
+func TestEnsureTemplates_HTTPClonePullAndMountDirPreserved(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	srcWork := t.TempDir()
+	bareDir := filepath.Join(t.TempDir(), "nuclei-upstream.git")
+	tmplDir := filepath.Join(srcWork, "http", "cves", "2026")
+	if err := os.MkdirAll(tmplDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmplDir, "CVE-2026-0001.yaml"), []byte("id: CVE-2026-0001\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit := func(cwd string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = cwd
+		cmd.Env = append(os.Environ(),
+			"GIT_DEFAULT_HASH=sha1",
+			"GIT_AUTHOR_NAME=tester",
+			"GIT_AUTHOR_EMAIL=tester@example.com",
+			"GIT_COMMITTER_NAME=tester",
+			"GIT_COMMITTER_EMAIL=tester@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+
+	runGit(srcWork, "init", "--object-format=sha1", "-b", "main")
+	runGit(srcWork, "add", ".")
+	runGit(srcWork, "commit", "-m", "initial template")
+	runGit(t.TempDir(), "clone", "--bare", srcWork, bareDir)
+	runGit(bareDir, "symbolic-ref", "HEAD", "refs/heads/main")
+	runGit(bareDir, "update-server-info")
+
+	srv := httptest.NewServer(http.FileServer(http.Dir(bareDir)))
+	defer srv.Close()
+
+	prevURL := defaultTemplatesRepoURL
+	defaultTemplatesRepoURL = srv.URL
+	t.Cleanup(func() { defaultTemplatesRepoURL = prevURL })
+
+	destDir := filepath.Join(t.TempDir(), "nuclei-templates")
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	beforeFI, err := os.Stat(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsureTemplates(context.Background(), destDir, ""); err != nil {
+		t.Fatalf("initial EnsureTemplates clone failed: %v", err)
+	}
+	if n := CountTemplates(destDir); n != 1 {
+		t.Fatalf("expected 1 template after clone, got %d", n)
+	}
+	afterFI, err := os.Stat(destDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(beforeFI, afterFI) {
+		t.Fatalf("expected pre-created mountpoint inode to remain intact on clone")
+	}
+
+	// Commit template 2 and verify pull succeeds cleanly without dubious-ownership / drift errors.
+	if err := os.WriteFile(filepath.Join(tmplDir, "CVE-2026-0002.yaml"), []byte("id: CVE-2026-0002\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(srcWork, "add", ".")
+	runGit(srcWork, "commit", "-m", "second template")
+	runGit(srcWork, "push", bareDir, "main:main")
+	runGit(bareDir, "update-server-info")
+
+	if err := EnsureTemplates(context.Background(), destDir, ""); err != nil {
+		t.Fatalf("EnsureTemplates pull failed: %v", err)
+	}
+	if n := CountTemplates(destDir); n != 2 {
+		t.Fatalf("expected 2 templates after pull, got %d", n)
+	}
 }
