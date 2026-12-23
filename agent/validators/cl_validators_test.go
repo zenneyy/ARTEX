@@ -158,3 +158,31 @@ func TestCL_RunAuthBypassRoutesThroughDoSpecProbe429(t *testing.T) {
 		t.Fatalf("expected RunAuthBypass to retry 429 via doSpecProbe and pass with preserved spec.Headers, got %+v", res)
 	}
 }
+
+func TestCL_UnlimitedWAFWavesTerminatesCleanly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("Blocked by generic WAF"))
+	}))
+	defer srv.Close()
+
+	spec := TargetSpec{
+		WAFVendor:         "generic",
+		UnlimitedWAFWaves: true,
+		UnlimitedCSPWaves: true,
+		UnlimitedDOMCands: true,
+		RateRetryLimit:    1,
+	}
+	waves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 8)
+	if waves != 100 {
+		t.Fatalf("expected UnlimitedWAFWaves to resolve to 100 ceiling (stopping early on empty wave), got %d", waves)
+	}
+	// RunXSS must terminate cleanly when adaptiveWAFPayloadsWave runs out of distinct waves.
+	res := RunXSS(context.Background(), srv.Client(), srv.URL+"/?q=1", "q", "tokunlim", XSSOptions{
+		Browser: false,
+		Spec:    &spec,
+	})
+	if res == nil {
+		t.Fatal("expected non-nil RunXSS result on Unlimited WAF wave termination")
+	}
+}

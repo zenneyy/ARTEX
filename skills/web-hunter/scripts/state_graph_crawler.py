@@ -63,16 +63,29 @@ MAX_TRANSITION_DEPTH = 5
 
 
 def _resolve_default_max_states() -> int:
-    """Resolve default state cap from ARTEX_CRAWLER_MAX_PAGES (fallback 50, max 2000)."""
+    """Resolve default state cap from ARTEX_CRAWLER_MAX_PAGES (0 = unlimited, fallback 50)."""
     raw = os.environ.get("ARTEX_CRAWLER_MAX_PAGES")
     if raw is not None and str(raw).strip() != "":
         try:
             n = int(str(raw).strip())
-            if n > 0:
-                return max(1, min(n, 2000))
+            if n >= 0:
+                return n
         except Exception:
             pass
     return MAX_STATES_PER_ORIGIN
+
+
+def _resolve_default_max_depth() -> int:
+    """Resolve default transition depth from ARTEX_CRAWLER_MAX_DEPTH (0 = unlimited)."""
+    raw = os.environ.get("ARTEX_CRAWLER_MAX_DEPTH")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            n = int(str(raw).strip())
+            if n >= 0:
+                return n
+        except Exception:
+            pass
+    return MAX_TRANSITION_DEPTH
 
 
 def _should_disable_chromium_sandbox() -> bool:
@@ -178,7 +191,7 @@ class StructuralDOMNormalizer:
 
 class StateGraphCrawler:
     def __init__(self, start_url: str, cookies: list = None, storage_origins: list = None, headers: dict = None,
-                 max_states: int | None = None, max_depth: int = MAX_TRANSITION_DEPTH,
+                 max_states: int | None = None, max_depth: int | None = None,
                  headless: bool = True, login_url: str = "", username: str = "", password: str = "", totp_secret: str = "",
                  proxy: str = "", output_path: str = ""):
         self.start_url = start_url
@@ -187,11 +200,19 @@ class StateGraphCrawler:
         self.cookies = cookies or []
         self.storage_origins = storage_origins or []
         self.headers = headers or {}
-        if max_states is None or int(max_states) <= 0:
+        if max_states is None:
             self.max_states = _resolve_default_max_states()
         else:
-            self.max_states = max(1, min(int(max_states), 2000))
-        self.max_depth = max_depth
+            self.max_states = max(0, int(max_states))
+        if max_depth is None:
+            self.max_depth = _resolve_default_max_depth()
+        else:
+            self.max_depth = max(0, int(max_depth))
+        try:
+            self.frontier_pattern_max = max(0, int(os.environ.get("ARTEX_FRONTIER_PATTERN_MAX") or (12 if self.max_states == 0 else 0)))
+        except Exception:
+            self.frontier_pattern_max = 12 if self.max_states == 0 else 0
+        self._pattern_counts = {}
         self.headless = headless
         self.login_url = (login_url or "").strip()
         self.username = username or ""
@@ -227,6 +248,35 @@ class StateGraphCrawler:
         self.discovered_apis = []  # captured XHR/Fetch calls mapped to state
         self.discovered_forms = []
         self.visited_states = set()
+
+    def _under_state_cap(self) -> bool:
+        return self.max_states <= 0 or len(self.nodes) < self.max_states
+
+    def _within_depth(self, depth: int) -> bool:
+        return self.max_depth <= 0 or depth <= self.max_depth
+
+    def _enqueue_bfs(self, queue, visited_set, url_str: str, next_depth: int, max_visited_mult: int = 1) -> bool:
+        if url_str in visited_set:
+            return False
+        if self.max_states > 0:
+            cap = self.max_states * max_visited_mult
+            if max_visited_mult == 1 and len(self.nodes) >= self.max_states:
+                return False
+            if max_visited_mult > 1 and len(visited_set) >= cap:
+                return False
+        if self.frontier_pattern_max > 0:
+            p = urlparse(url_str)
+            canon = re.sub(r'/[0-9a-fA-F]{8,}(?=/|$)', '/{hex}', p.path or '/')
+            canon = re.sub(r'/\d+(?=/|$)', '/{id}', canon)
+            qkeys = '&'.join(sorted(k.split('=', 1)[0] for k in (p.query or '').split('&') if k))
+            pkey = f"{canon}?{qkeys}"
+            cnt = self._pattern_counts.get(pkey, 0)
+            if cnt >= self.frontier_pattern_max:
+                return False
+            self._pattern_counts[pkey] = cnt + 1
+        visited_set.add(url_str)
+        queue.append((url_str, next_depth))
+        return True
 
     def _stealth_pause(self, first_request: bool = False):
         """Enforce stealth RPS + jitter delay without shrinking crawler state budgets."""
@@ -402,9 +452,9 @@ class StateGraphCrawler:
             queue = deque([(self.start_url, 0)])
             visited_urls = {self.start_url}
 
-            while queue and len(self.nodes) < self.max_states and not self._stop_requested:
+            while queue and self._under_state_cap() and not self._stop_requested:
                 curr_target, depth = queue.popleft()
-                if depth > self.max_depth:
+                if not self._within_depth(depth):
                     continue
 
                 try:
@@ -456,9 +506,8 @@ class StateGraphCrawler:
                             continue
                         full_href = urljoin(curr_url, shref)
                         p_href = urlparse(full_href)
-                        if f"{p_href.scheme}://{p_href.netloc}" == self.base_origin and full_href not in visited_urls and len(self.nodes) < self.max_states:
-                            visited_urls.add(full_href)
-                            queue.append((full_href, depth + 1))
+                        if f"{p_href.scheme}://{p_href.netloc}" == self.base_origin:
+                            self._enqueue_bfs(queue, visited_urls, full_href, depth + 1, 1)
 
                     # Trigger safe non-destructive clickable controls inside closed shadow DOM as well
                     page.evaluate("""(blockedReSrc) => {
@@ -546,9 +595,7 @@ class StateGraphCrawler:
                                         "traversed": True
                                     })
                                     # Don't immediately renavigate, let BFS manage queue
-                                    if full_href not in visited_urls and len(self.nodes) < self.max_states:
-                                        visited_urls.add(full_href)
-                                        queue.append((full_href, depth + 1))
+                                    self._enqueue_bfs(queue, visited_urls, full_href, depth + 1, 1)
                                 continue
 
                             # For buttons / tabs / ARIA controls: perform non-destructive interaction
@@ -566,7 +613,7 @@ class StateGraphCrawler:
 
                                     if before_dom != after_dom or curr_url != after_url:
                                         next_state_id = f"state_{StructuralDOMNormalizer.compute_dom_hash(after_dom, after_route)}"
-                                        if next_state_id not in self.nodes and len(self.nodes) < self.max_states:
+                                        if next_state_id not in self.nodes and self._under_state_cap():
                                             self.nodes[next_state_id] = {
                                                 "state_id": next_state_id,
                                                 "url": after_url,
@@ -576,9 +623,8 @@ class StateGraphCrawler:
                                                 "title": page.title(),
                                                 "discovered_at": time.time()
                                             }
-                                        if f"{parsed_after.scheme}://{parsed_after.netloc}" == self.base_origin and after_url not in visited_urls and len(self.nodes) < self.max_states:
-                                            visited_urls.add(after_url)
-                                            queue.append((after_url, depth + 1))
+                                        if f"{parsed_after.scheme}://{parsed_after.netloc}" == self.base_origin:
+                                            self._enqueue_bfs(queue, visited_urls, after_url, depth + 1, 1)
                                         self.edges.append({
                                             "from_state": state_id,
                                             "to_state": next_state_id,
@@ -653,9 +699,9 @@ class StateGraphCrawler:
         visited = {self.start_url}
         last_err = None
 
-        while queue and len(self.nodes) < self.max_states and not self._stop_requested:
+        while queue and self._under_state_cap() and not self._stop_requested:
             curr_url, depth = queue.popleft()
-            if depth > self.max_depth:
+            if not self._within_depth(depth):
                 continue
             html = None
             for attempt in range(4):
@@ -749,9 +795,7 @@ class StateGraphCrawler:
                         "destructive": False,
                         "traversed": True,
                     })
-                    if full not in visited and len(visited) < self.max_states * 2:
-                        visited.add(full)
-                        queue.append((full, depth + 1))
+                    self._enqueue_bfs(queue, visited, full, depth + 1, 2)
 
         res = self._format_graph_result()
         res["engine"] = "urllib_fallback"
@@ -784,8 +828,8 @@ def main():
     parser = argparse.ArgumentParser(description="ARTEX State-Space Graph Crawler for Modern SPAs")
     parser.add_argument("--url", required=True, help="Target URL to begin state graph exploration")
     parser.add_argument("--cookies", help="JSON string or file path containing auth cookies")
-    parser.add_argument("--max-states", type=int, default=None, help="Max unique states to explore (default: ARTEX_CRAWLER_MAX_PAGES or 50)")
-    parser.add_argument("--max-depth", type=int, default=MAX_TRANSITION_DEPTH, help="Max transition depth")
+    parser.add_argument("--max-states", type=int, default=None, help="Max unique states to explore (0 = unlimited, default: ARTEX_CRAWLER_MAX_PAGES or 50)")
+    parser.add_argument("--max-depth", type=int, default=None, help="Max transition depth (0 = unlimited, default: ARTEX_CRAWLER_MAX_DEPTH or 5)")
     parser.add_argument("--output", default="state_graph.json", help="Path to write state graph JSON output")
     parser.add_argument("--headless", action=argparse.BooleanOptionalAction, default=True, help="Run browser in headless mode (use --no-headless to disable)")
     parser.add_argument("--login-url", default="", help="Optional login page URL for authenticated crawling")

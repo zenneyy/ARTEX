@@ -223,12 +223,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			hostIntel := tb.QueryHostIntelligence(extractHostFromRawURL(a.URL), a.URL)
 			spec.WAFVendor = hostIntel.KnownWAF
-			spec.AdaptiveWAFWaves = capProf.ValidatorWAFWaves
-			spec.AdaptiveCSPWaves = capProf.ValidatorCSPWaves
-			spec.DOMCandidates = capProf.ValidatorDOMCandidates
-			spec.RateRetryLimit = capProf.ValidatorRateRetries
-			spec.BackoffMaxMs = capProf.ValidatorBackoffMaxMs
-			spec.StealthMode = capProf.StealthMode
+			ApplyCapabilityToTargetSpec(&spec, capProf)
 			if hostIntel.KnownWAF != "" {
 				var warm []string
 				seenWarm := map[string]bool{}

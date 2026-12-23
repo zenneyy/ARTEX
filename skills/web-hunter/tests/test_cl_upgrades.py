@@ -205,6 +205,103 @@ class TestWebClosedLoopUpgrades(unittest.TestCase):
             burp_mcp_server.check_burp_rest_health = orig_rest
             burp_mcp_server._discover_official_burp_mcp = orig_mcp
 
+    def test_unlimited_crawler_intruder_lockout_and_frontier_dedup(self):
+        import spa_crawler
+        import state_graph_crawler
+
+        old_pages = os.environ.get("ARTEX_CRAWLER_MAX_PAGES")
+        old_depth = os.environ.get("ARTEX_CRAWLER_MAX_DEPTH")
+        old_pat = os.environ.get("ARTEX_FRONTIER_PATTERN_MAX")
+        os.environ["ARTEX_CRAWLER_MAX_PAGES"] = "0"
+        os.environ["ARTEX_CRAWLER_MAX_DEPTH"] = "0"
+        os.environ["ARTEX_FRONTIER_PATTERN_MAX"] = "2"
+        try:
+            spa = spa_crawler.SPACrawler("https://example.com/")
+            self.assertEqual(spa.max_pages, 0)
+            self.assertEqual(spa.max_depth, 0)
+            from collections import deque
+            q = deque()
+            self.assertTrue(spa._enqueue_url(q, "https://example.com/items/1", 1))
+            self.assertTrue(spa._enqueue_url(q, "https://example.com/items/2", 1))
+            self.assertFalse(spa._enqueue_url(q, "https://example.com/items/3", 1))
+
+            sg = state_graph_crawler.StateGraphCrawler("https://example.com/")
+            self.assertEqual(sg.max_states, 0)
+            self.assertEqual(sg.max_depth, 0)
+            self.assertTrue(sg._under_state_cap())
+            self.assertTrue(sg._within_depth(99))
+            sq, svis = deque(), set()
+            self.assertTrue(sg._enqueue_bfs(sq, svis, "https://example.com/users/10", 1))
+            self.assertTrue(sg._enqueue_bfs(sq, svis, "https://example.com/users/11", 1))
+            self.assertFalse(sg._enqueue_bfs(sq, svis, "https://example.com/users/12", 1))
+        finally:
+            for k, orig in [("ARTEX_CRAWLER_MAX_PAGES", old_pages), ("ARTEX_CRAWLER_MAX_DEPTH", old_depth), ("ARTEX_FRONTIER_PATTERN_MAX", old_pat)]:
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
+
+    def test_intruder_unlimited_zero_and_lockout_guard(self):
+        class _LockoutHandler(http.server.BaseHTTPRequestHandler):
+            calls = 0
+            def log_message(self, fmt, *args):
+                return
+            def do_GET(self):
+                _LockoutHandler.calls += 1
+                self.send_response(423)
+                self.end_headers()
+                self.wfile.write(b"account locked out")
+
+        old_internal = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS")
+        old_max = os.environ.get("ARTEX_INTRUDER_MAX_REQUESTS")
+        old_guard = os.environ.get("ARTEX_AUTH_LOCKOUT_GUARD")
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        os.environ["ARTEX_INTRUDER_MAX_REQUESTS"] = "0"
+        os.environ["ARTEX_AUTH_LOCKOUT_GUARD"] = "1"
+        try:
+            with socketserver.TCPServer(("127.0.0.1", 0), _LockoutHandler) as httpd:
+                port = httpd.server_address[1]
+                th = threading.Thread(target=httpd.serve_forever, daemon=True)
+                th.start()
+                try:
+                    payloads = [f"v{i}" for i in range(12)]
+                    res = intruder_engine.run_intruder_attack({
+                        "raw_request": f"GET /login?u=\u00a71\u00a7 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                        "target_host": "127.0.0.1",
+                        "target_port": port,
+                        "use_https": False,
+                        "payload_sets": [payloads],
+                        "workers": 1,
+                        "allow_private_lab": True,
+                    })
+                    self.assertTrue(res.get("auth_lockout_triggered"))
+                    self.assertLess(_LockoutHandler.calls, 13)
+                finally:
+                    httpd.shutdown()
+        finally:
+            for k, orig in [("ARTEX_ALLOW_INTERNAL_TARGETS", old_internal), ("ARTEX_INTRUDER_MAX_REQUESTS", old_max), ("ARTEX_AUTH_LOCKOUT_GUARD", old_guard)]:
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
+
+    def test_harness_compiler_unlimited_diag_stall_abort(self):
+        import tempfile
+        sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "build-engine", "scripts")))
+        import harness_compiler_loop  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            loop = harness_compiler_loop.HarnessCompilerLoop(
+                project_dir=tmp, func_name="foo", analysis_data={"parameters": []}, out_dir=tmp
+            )
+            loop._generate_harness_source = lambda: "int main() { return 0; }\n"
+            loop._compile_harness = lambda: (False, "error: undefined reference to foo")
+            loop._diagnose_and_repair = lambda _out: ["noop_fix"]
+            res = loop.run_repair_loop(max_rounds=0)
+            self.assertTrue(res.get("unlimited"))
+            self.assertEqual(res.get("status"), "failed")
+            self.assertEqual(res.get("rounds_used"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

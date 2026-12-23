@@ -155,9 +155,16 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
     opener = urllib.request.build_opener(*handlers)
 
     try:
-        max_rate_retries = max(1, min(int(os.environ.get("ARTEX_INTRUDER_RATE_RETRIES") or 4), 8))
+        stall_cutoff = max(1, int(os.environ.get("ARTEX_STALL_CUTOFF") or 4))
+        raw_rr = os.environ.get("ARTEX_INTRUDER_RATE_RETRIES")
+        if raw_rr is not None and raw_rr.strip() == "0":
+            max_rate_retries = max(stall_cutoff * 4, 16)
+        else:
+            max_rate_retries = max(1, int(raw_rr or 4))
     except Exception:
         max_rate_retries = 4
+    auth_lockout_guard = (os.environ.get("ARTEX_AUTH_LOCKOUT_GUARD") or "0").strip() == "1"
+    lockout_re = re.compile(r"(account.{0,12}(locked|suspended|disabled)|locked\s+out|too\s+many\s+(failed\s+)?(login\s+)?attempts|exceeded\s+maximum\s+login|verify\s+you\s+are\s+human|please\s+complete\s+(the\s+)?captcha)", re.IGNORECASE)
 
     for attempt in range(1 + max_rate_retries):
         _auth_matrix_stealth_pause()
@@ -172,12 +179,14 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
                     "headers": dict(resp.headers),
                     "body": resp_text,
                     "content_length": len(resp_bytes),
+                    "auth_lockout_triggered": bool(auth_lockout_guard and lockout_re.search(resp_text)),
                     "error": None
                 }
         except urllib.error.HTTPError as e:
             resp_bytes = e.read()
             resp_text = resp_bytes.decode("utf-8", errors="replace")
-            if e.code == 429 and attempt < max_rate_retries:
+            locked = bool(auth_lockout_guard and (e.code == 423 or lockout_re.search(resp_text)))
+            if e.code == 429 and not locked and attempt < max_rate_retries:
                 _auth_matrix_backoff_429(attempt, getattr(e, "headers", None))
                 continue
             return {
@@ -186,6 +195,7 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
                 "headers": dict(e.headers),
                 "body": resp_text,
                 "content_length": len(resp_bytes),
+                "auth_lockout_triggered": locked,
                 "error": str(e)
             }
         except Exception as e:

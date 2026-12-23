@@ -5,6 +5,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/llmpool"
 )
 
 // 重试策略的服务端解析，见 docs/LLM重试设计.md。五层里：
@@ -60,6 +61,45 @@ func (s *Server) applyRetryPolicy() {
 	if s.llmHealth != nil {
 		s.llmHealth.SetPolicy(pol.Breaker.Attempts, pol.Breaker.Interval())
 	}
+	s.applyProtectionConfig()
+}
+
+// applyProtectionConfig syncs GlobalProtectionConfig into the live LLM Pacer
+// and single-flight half-open circuit breaker.
+func (s *Server) applyProtectionConfig() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	prot := s.m.pg.GlobalProtectionConfig()
+	if s.llmPacer != nil {
+		s.llmPacer.SetConfig(llmpool.PacerConfig{
+			Enabled:           prot.ProviderGuardEnabled,
+			MaxConcurrent:     prot.ProviderMaxConcurrentCalls,
+			MinIntervalMs:     prot.ProviderMinIntervalMs,
+			RateCooldownSec:   prot.ProviderRateCooldownSec,
+			JitterPct:         prot.ProviderJitterPct,
+			SingleFlightProbe: prot.ProviderSingleFlightProbe,
+		})
+	}
+	if s.llmHealth != nil {
+		s.llmHealth.SetSingleFlightProbe(prot.ProviderSingleFlightProbe)
+	}
+}
+
+func (s *Server) earliestLLMWaitUntil() time.Time {
+	var best time.Time
+	pick := func(t time.Time) {
+		if !t.IsZero() && (best.IsZero() || t.Before(best)) {
+			best = t
+		}
+	}
+	if s != nil && s.llmHealth != nil {
+		pick(s.llmHealth.EarliestOpenUntil())
+	}
+	if s != nil && s.llmPacer != nil {
+		pick(s.llmPacer.EarliestBackoff())
+	}
+	return best
 }
 
 // modelErrorRetryPolicy resolves the intent-level replay knobs (layer ⑤): how

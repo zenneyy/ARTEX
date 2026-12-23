@@ -5,7 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BotIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon, RotateCcwIcon } from "lucide-react";
+import { ArchiveIcon, ArrowLeftIcon, BotIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon, RotateCcwIcon, SlidersHorizontalIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -24,6 +24,7 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
+import { Label } from "@/components/ui/label";
 import {
   Popover,
   PopoverContent,
@@ -32,12 +33,23 @@ import {
   PopoverTitle,
   PopoverTrigger,
 } from "@/components/ui/popover";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
+import {
+  CAPABILITY_LEVEL_FINITE_MAX,
+  CAPABILITY_LEVEL_UNLIMITED,
+  capabilityLevelBadgeLabel,
+  capabilityTierLabel,
+  normalizeTaskCapabilityLevel,
+  resolveCapabilityProfile,
+  type TaskStealthOverride,
+} from "@/lib/capability";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { PlanReviewSheet } from "./plan-review-sheet";
@@ -205,6 +217,139 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           <Button type="button" size="sm" onClick={save} disabled={saving}>
             {saving && <Spinner data-icon="inline-start" />}
             {saveLabel}
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () => void }) {
+  const [open, setOpen] = React.useState(false);
+  const deriveChoice = (lvl?: number): "inherit" | "slider" | "finite_max" | "unlimited" => {
+    if (!lvl || lvl <= 0) return "inherit";
+    if (lvl === CAPABILITY_LEVEL_FINITE_MAX) return "finite_max";
+    if (lvl === CAPABILITY_LEVEL_UNLIMITED) return "unlimited";
+    return "slider";
+  };
+  const [capChoice, setCapChoice] = React.useState<"inherit" | "slider" | "finite_max" | "unlimited">(() => deriveChoice(task.capability_level));
+  const [sliderLvl, setSliderLvl] = React.useState<number>(
+    task.capability_level && task.capability_level > 0 && task.capability_level <= 20 ? task.capability_level : 20,
+  );
+  const [stealth, setStealth] = React.useState<TaskStealthOverride>(
+    (task.stealth_mode && ["off", "balanced", "strict"].includes(task.stealth_mode) ? task.stealth_mode : "inherit") as TaskStealthOverride,
+  );
+  const [saving, setSaving] = React.useState(false);
+
+  const handleOpenChange = (next: boolean) => {
+    if (next) {
+      setCapChoice(deriveChoice(task.capability_level));
+      setSliderLvl(task.capability_level && task.capability_level > 0 && task.capability_level <= 20 ? task.capability_level : 20);
+      setStealth(
+        (task.stealth_mode && ["off", "balanced", "strict"].includes(task.stealth_mode) ? task.stealth_mode : "inherit") as TaskStealthOverride,
+      );
+    }
+    setOpen(next);
+  };
+
+  const save = async () => {
+    setSaving(true);
+    try {
+      const nextLevel =
+        capChoice === "inherit"
+          ? 0
+          : capChoice === "finite_max"
+            ? CAPABILITY_LEVEL_FINITE_MAX
+            : capChoice === "unlimited"
+              ? CAPABILITY_LEVEL_UNLIMITED
+              : normalizeTaskCapabilityLevel(sliderLvl);
+      await api.updateTaskCapability(task.id, {
+        capability_level: nextLevel,
+        stealth_mode: stealth,
+      });
+      toast.success("任务能力等级与潜行模式已实时更新");
+      setOpen(false);
+      onUpdated();
+    } catch (e) {
+      toast.error(`更新失败：${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const effLvl = task.effective_capability_level ?? 20;
+  return (
+    <Popover open={open} onOpenChange={handleOpenChange}>
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className="inline-flex items-center gap-1"
+          title="点击在线切换单任务能力档位（Finite Max / Unlimited）与 Stealth 模式"
+        >
+          <Badge
+            variant={task.is_unlimited || effLvl === CAPABILITY_LEVEL_UNLIMITED ? "destructive" : "outline"}
+            className="cursor-pointer font-mono text-xs hover:bg-muted"
+          >
+            <SlidersHorizontalIcon className="mr-1 size-3" />
+            {capabilityLevelBadgeLabel(effLvl, task.capability_tier, task.is_unlimited)}
+          </Badge>
+          {task.effective_stealth_mode && task.effective_stealth_mode !== "off" && (
+            <Badge variant="secondary" className="text-xs">
+              Stealth:{task.effective_stealth_mode}
+            </Badge>
+          )}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-80 space-y-3 p-4">
+        <PopoverHeader>
+          <PopoverTitle>单任务闭环能力与潜行策略</PopoverTitle>
+          <PopoverDescription>即时写入运行时并同步限速策略（下轮闭环及并发立即生效）。</PopoverDescription>
+        </PopoverHeader>
+        <div className="space-y-2">
+          <Label className="text-xs">能力档位</Label>
+          <Select value={capChoice} onValueChange={(v) => setCapChoice(v as "inherit" | "slider" | "finite_max" | "unlimited")}>
+            <SelectTrigger className="h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="inherit">继承全局配置</SelectItem>
+              <SelectItem value="slider">自定义等级（1–20 滑块）</SelectItem>
+              <SelectItem value="finite_max">Lv.21 · Finite Max（超高上限 + 防护）</SelectItem>
+              <SelectItem value="unlimited">Lv.22 · ∞ Unlimited（无限制收敛 + 双平面防护）</SelectItem>
+            </SelectContent>
+          </Select>
+          {capChoice === "slider" && (
+            <div className="space-y-1.5 pt-1">
+              <div className="flex justify-between text-xs">
+                <span>等级</span>
+                <span className="font-mono text-muted-foreground">
+                  Lv.{sliderLvl} · {capabilityTierLabel(resolveCapabilityProfile(sliderLvl).tier)}
+                </span>
+              </div>
+              <Slider min={1} max={20} step={1} value={[sliderLvl]} onValueChange={(v) => setSliderLvl(v[0] ?? 20)} />
+            </div>
+          )}
+        </div>
+        <div className="space-y-1.5">
+          <Label className="text-xs">Stealth Mode</Label>
+          <Select value={stealth} onValueChange={(v) => setStealth(v as TaskStealthOverride)}>
+            <SelectTrigger className="h-8 text-xs">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="inherit">继承全局</SelectItem>
+              <SelectItem value="off">Off（全速全覆盖）</SelectItem>
+              <SelectItem value="balanced">Balanced（2 RPS）</SelectItem>
+              <SelectItem value="strict">Strict（0.5 RPS 低噪）</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="flex justify-end gap-2">
+          <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
+            取消
+          </Button>
+          <Button type="button" size="sm" disabled={saving} onClick={save}>
+            {saving ? "保存中…" : "保存生效"}
           </Button>
         </div>
       </PopoverContent>
@@ -486,26 +631,9 @@ function TaskDetailInner() {
               </Badge>
             )}
           </span>
-          {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
-          (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ? (
-            <span className="hidden items-center gap-1 md:inline-flex">
-              {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
-                <Badge
-                  variant="outline"
-                  className="font-mono text-xs"
-                  title={task.capability_tier ? `生效能力档位：${task.capability_tier}` : "生效能力等级"}
-                >
-                  L{task.effective_capability_level}
-                  {task.capability_tier ? ` · ${task.capability_tier}` : ""}
-                </Badge>
-              )}
-              {task.effective_stealth_mode && task.effective_stealth_mode !== "off" && (
-                <Badge variant="secondary" className="text-xs">
-                  Stealth:{task.effective_stealth_mode}
-                </Badge>
-              )}
-            </span>
-          ) : null}
+          <span className="hidden items-center gap-1 md:inline-flex">
+            <TaskCapabilityControl task={task} onUpdated={load} />
+          </span>
           <span className="hidden sm:inline-flex">{canArchive ? (
             <AlertDialog>
               <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>

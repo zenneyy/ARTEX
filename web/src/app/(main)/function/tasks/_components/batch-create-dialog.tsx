@@ -20,7 +20,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import { normalizeGlobalCapabilityLevel, type TaskStealthOverride } from "@/lib/capability";
+import { normalizeTaskCapabilityLevel, type TaskStealthOverride } from "@/lib/capability";
 import { applyExploitationModeToFlags, getExploitationModeMeta } from "@/lib/exploitation-mode";
 import type { ExploitationMode, LLMProfile, ProgramProfile } from "@/lib/types";
 
@@ -102,7 +102,7 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
         ...(timeoutSec > 0 ? { timeout_seconds: timeoutSec } : {}),
         autopilot,
         program_profile: batchProfile,
-        ...(capVal > 0 ? { capability_level: normalizeGlobalCapabilityLevel(capVal) } : {}),
+        ...(capVal > 0 ? { capability_level: normalizeTaskCapabilityLevel(capVal) } : {}),
         ...(stealthOverride !== "inherit" ? { stealth_mode: stealthOverride } : {}),
       });
       const failed = r.items.filter((i) => i.error);
@@ -211,6 +211,8 @@ export function BatchCreateDialog({ onCreated }: { onCreated: () => void }) {
                 <SelectItem value="12">Lv.12 · Balanced</SelectItem>
                 <SelectItem value="17">Lv.17 · Deep Offensive</SelectItem>
                 <SelectItem value="20">Lv.20 · Max CRS</SelectItem>
+                <SelectItem value="21">Lv.21 · Finite Max（超高上限 + 防护）</SelectItem>
+                <SelectItem value="22">Lv.22 · ∞ Unlimited（无限制 + 双平面防护）</SelectItem>
               </SelectContent>
             </Select>
             <Select value={stealthOverride} onValueChange={(v) => setStealthOverride(v as TaskStealthOverride)}>

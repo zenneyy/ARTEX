@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/opsec"
+	"github.com/Autumn-27/artex/remediation"
 )
 
 func TestCL_CapabilityProfileTiersAndStealthOrthogonality(t *testing.T) {
@@ -290,5 +292,135 @@ func TestCL_APIFuzzTimeoutPlateauAndCrawlerDefaults(t *testing.T) {
 	scaledDur := ResolveStealthExecTimeout(context.Background(), 900*time.Second, capProf, 1000)
 	if scaledDur < 3600*time.Second {
 		t.Fatalf("expected 1000-request APIFuzz under strict to scale >=3600s, got %s", scaledDur)
+	}
+}
+
+func TestCL_FiniteMaxUnlimitedAndPerTaskOverrides(t *testing.T) {
+	tid := int64(987658)
+	zero := 0
+	craftCap := 150
+	ov := &db.CapabilityOverrides{
+		CrawlerMaxDepth:      &zero,
+		PayloadCraftMaxLimit: &craftCap,
+	}
+	RegisterTaskCapabilityWithOverrides(tid, db.CapabilityLevelFiniteMax, db.StealthOff, ov)
+	defer RegisterTaskCapabilityWithOverrides(tid, 0, "", nil)
+
+	prof := EffectiveCapabilityProfile(tid)
+	if prof.Level != db.CapabilityLevelFiniteMax || prof.Tier != db.TierFiniteMax {
+		t.Fatalf("expected FiniteMax 21, got %+v", prof)
+	}
+	if !prof.IsKnobUnlimited(prof.CrawlerMaxDepth) || prof.PayloadCraftMaxLimit != 150 {
+		t.Fatalf("expected per-task overrides CrawlerMaxDepth=0 (unlimited) and craft=150, got %+v", prof)
+	}
+	if !prof.Protection.ProviderGuardEnabled || !prof.Protection.TargetBanGuardEnabled {
+		t.Fatalf("expected dual-plane protection auto-enabled for FiniteMax")
+	}
+
+	envJoined := strings.Join(EffectiveCapabilityEnv(tid), "\n")
+	for _, want := range []string{
+		"ARTEX_CAPABILITY_LEVEL=21",
+		"ARTEX_CRAWLER_MAX_DEPTH=0",
+		"ARTEX_PAYLOAD_CRAFT_MAX=150",
+		"ARTEX_TARGET_BAN_GUARD=1",
+	} {
+		if !strings.Contains(envJoined, want) {
+			t.Fatalf("env missing %q in:\n%s", want, envJoined)
+		}
+	}
+
+	// Verify Unlimited 22 scaling in ResolveStealthExecTimeout up to 6h ceiling
+	unlim := db.ResolveCapabilityProfile(db.CapabilityLevelUnlimited, db.StealthStrict)
+	unlimDur := ResolveStealthExecTimeout(context.Background(), 120*time.Second, unlim, 0)
+	if unlimDur != 6*time.Hour {
+		t.Fatalf("expected Unlimited+Strict default 15000 expectedRequests to hit 6h ceiling, got %s", unlimDur)
+	}
+}
+
+func TestCL_Plane2TargetGuardAIMDLockoutAndEgressBurst(t *testing.T) {
+	tid := int64(987659)
+	RegisterTaskCapability(tid, db.CapabilityLevelUnlimited, db.StealthOff)
+	defer RegisterTaskCapability(tid, 0, "")
+
+	hostURL := "https://target-guard.example.com/api/login"
+	RecordTargetGuardSignal(tid, hostURL, 429, FailRateLimited, 0, "too many requests")
+	RecordTargetGuardSignal(tid, hostURL, 429, FailRateLimited, 0, "too many requests")
+	st := guardStateFor(tid, hostURL)
+	st.mu.Lock()
+	rpsAfter429 := st.aimdRPS
+	st.mu.Unlock()
+	if rpsAfter429 <= 0 || rpsAfter429 > 4.0 {
+		t.Fatalf("expected AIMD RPS halved on 429, got %v", rpsAfter429)
+	}
+	RecordTargetGuardSuccess(tid, hostURL)
+	st.mu.Lock()
+	rpsRecovered := st.aimdRPS
+	st.mu.Unlock()
+	if rpsRecovered != 0 && rpsRecovered <= rpsAfter429 {
+		t.Fatalf("expected AIMD RPS recovery on 2xx: before=%v after=%v", rpsAfter429, rpsRecovered)
+	}
+
+	// Auth lockout guard triggers on 423 or captcha/lockout strings
+	if !IsAuthLockoutSignal(423, "") || !IsAuthLockoutSignal(403, "Account temporarily locked out") {
+		t.Fatalf("expected auth lockout signal detection")
+	}
+	locked := RecordTargetGuardSignal(tid, hostURL, 423, FailAuthStale, 0, "account locked")
+	if !locked || !IsHostAuthLocked(tid, hostURL) {
+		t.Fatalf("expected IsHostAuthLocked=true after 423 lockout signal")
+	}
+
+	// Egress burst limiter & pool cooldown
+	for i := 0; i < 3; i++ {
+		if ok, _ := CheckEgressRotateBurst(tid, "egress.example.com"); !ok {
+			t.Fatalf("expected burst rotation %d allowed", i)
+		}
+	}
+	MarkEgressPoolExhausted(tid, "egress.example.com")
+	if ok, _ := CheckEgressRotateBurst(tid, "egress.example.com"); ok {
+		t.Fatalf("expected rotation paused during proxy exhaustion cooldown")
+	}
+}
+
+func TestCL_ClosedLoopStallCutoffAndRemediationAbort(t *testing.T) {
+	tid := int64(987660)
+	RegisterTaskCapability(tid, db.CapabilityLevelUnlimited, db.StealthOff)
+	defer RegisterTaskCapability(tid, 0, "")
+	tb := NewTaskBlackboard(tid)
+	cutoff := EffectiveCapabilityProfile(tid).Protection.UnlimitedStallCutoff
+	if cutoff < 2 {
+		t.Fatalf("expected UnlimitedStallCutoff >= 2, got %d", cutoff)
+	}
+	if streak, stalled := tb.RecordClosedLoopProgress("api", "403:waf:cloudflare", false); stalled || streak != 0 {
+		t.Fatalf("baseline observation must record streak=0 stalled=false, got streak=%d stalled=%v", streak, stalled)
+	}
+	for i := 1; i < cutoff; i++ {
+		if streak, stalled := tb.RecordClosedLoopProgress("api", "403:waf:cloudflare", false); stalled || streak != i {
+			t.Fatalf("repeat %d/%d should not stall yet (streak=%d stalled=%v)", i, cutoff, streak, stalled)
+		}
+	}
+	if streak, stalled := tb.RecordClosedLoopProgress("api", "403:waf:cloudflare", false); !stalled || streak != cutoff {
+		t.Fatalf("repeat %d/%d must trigger stall cutoff (streak=%d stalled=%v)", cutoff, cutoff, streak, stalled)
+	}
+	// Novel progress resets streak cleanly
+	if streak, stalled := tb.RecordClosedLoopProgress("api", "200:bypass", true); stalled || streak != 0 {
+		t.Fatalf("novel signature should clear stall streak, got streak=%d stalled=%v", streak, stalled)
+	}
+
+	// Remediation VerifyDualCriteria in Unlimited mode stops early on identical empty/repeated synthesis failure
+	eng := remediation.NewRemediationEngine(nil)
+	tmpFile := t.TempDir() + "/vuln.c"
+	_ = os.WriteFile(tmpFile, []byte("int f(char *s) { return 0; }\n"), 0o644)
+	rec, err := eng.VerifyDualCriteria(context.Background(), remediation.PatchRequest{
+		SourceFile:          tmpFile,
+		VulnClass:           "buffer-overflow",
+		MaxRepairIterations: 0,
+		Unlimited:           true,
+		StallCutoff:         4,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if rec.DualVerified || rec.IterationsUsed > 3 {
+		t.Fatalf("expected unlimited remediation to abort quickly on identical no-op diagnostics, got %+v", rec)
 	}
 }

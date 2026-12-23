@@ -9,6 +9,7 @@ and iteratively repairs compilation and linker errors until 100% clean compilati
 import os
 import sys
 import re
+import hashlib
 import json
 import shlex
 import argparse
@@ -90,11 +91,31 @@ class HarnessCompilerLoop:
         self.harness_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{ext}")
         self.binary_path = os.path.join(self.out_dir, f"fuzz_{self.func_name}{suffix}_bin")
 
-    def run_repair_loop(self, max_rounds: int = 5) -> dict:
+    def run_repair_loop(self, max_rounds: int | None = None) -> dict:
+        if max_rounds is None:
+            env_r = os.environ.get("ARTEX_HARNESS_COMPILE_ROUNDS")
+            if env_r is not None and env_r.strip() != "":
+                try:
+                    max_rounds = max(0, int(env_r.strip()))
+                except Exception:
+                    max_rounds = 5
+            else:
+                max_rounds = 5
+        else:
+            max_rounds = max(0, int(max_rounds))
+
+        unlimited = max_rounds == 0
+        stall_cutoff = max(1, int(os.environ.get("ARTEX_STALL_CUTOFF") or 4))
+        effective_max = max(stall_cutoff * 8, 32) if unlimited else max_rounds
+
         repairs_applied = []
         last_compiler_output = ""
+        rounds_used = 0
+        prev_diag_hash = ""
+        dup_diag_streak = 0
 
-        for round_idx in range(1, max_rounds + 1):
+        for round_idx in range(1, effective_max + 1):
+            rounds_used = round_idx
             # 1. Synthesize current harness source (or use LLM-repaired override code)
             harness_code = self.harness_override_code or self._generate_harness_source()
             with open(self.harness_path, "w", encoding="utf-8") as f:
@@ -111,9 +132,20 @@ class HarnessCompilerLoop:
                     "harness_source": self.harness_path,
                     "harness_binary": self.binary_path,
                     "rounds_used": round_idx,
+                    "unlimited": unlimited,
                     "repairs_applied": repairs_applied,
                     "compiler_output": compiler_out
                 }
+
+            if unlimited:
+                sig = hashlib.sha256((compiler_out.strip() + "\x00" + harness_code.strip()).encode("utf-8", errors="replace")).hexdigest()
+                if sig == prev_diag_hash:
+                    dup_diag_streak += 1
+                    if dup_diag_streak >= 1:
+                        break
+                else:
+                    prev_diag_hash = sig
+                    dup_diag_streak = 0
 
             # 3. Diagnose errors and apply deterministic repairs (clearing override if regenerated)
             self.harness_override_code = ""
@@ -137,7 +169,8 @@ class HarnessCompilerLoop:
             "func_name": self.func_name,
             "harness_source": self.harness_path,
             "harness_binary": self.binary_path if is_built else "",
-            "rounds_used": max_rounds,
+            "rounds_used": rounds_used,
+            "unlimited": unlimited,
             "repairs_applied": repairs_applied,
             "compiler_output": last_compiler_output
         }
@@ -556,7 +589,7 @@ def main():
     parser.add_argument("--header", help="Path to header file")
     parser.add_argument("--compile-commands", help="Path to compile_commands.json")
     parser.add_argument("--out-dir", default="./fuzz_workspace", help="Output directory")
-    parser.add_argument("--max-rounds", type=int, default=5, help="Maximum repair rounds")
+    parser.add_argument("--max-rounds", type=int, default=None, help="Maximum repair rounds (0 = unlimited, default: ARTEX_HARNESS_COMPILE_ROUNDS or 5)")
     parser.add_argument("--is-cpp", action="store_true", help="Compile as C++")
     parser.add_argument("--extra-sources", nargs="*", default=[], help="Extra source or object files")
     parser.add_argument("--sanitizer", default="", help="Sanitizer mode: asan|msan|ubsan|tsan|asan+ubsan")

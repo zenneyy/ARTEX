@@ -660,6 +660,9 @@ func (t *ToolSet) preflightProgramHTTP(ctx context.Context, method, rawURL strin
 			}
 		}
 	}
+	if err := WaitTargetGuard(ctx, t.taskID, rawURL); err != nil {
+		return nil, fmt.Errorf("目标反封锁保护等待被取消: %w", err)
+	}
 	return t.acquireStealthProgramPacing(ctx)
 }
 

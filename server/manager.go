@@ -74,8 +74,9 @@ type Task struct {
 	TimeoutSeconds       int                    `json:"timeout_seconds"`
 	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
 	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
-	CapabilityLevel      int                    `json:"capability_level,omitempty"`
-	StealthMode          string                 `json:"stealth_mode,omitempty"`
+	CapabilityLevel      int                       `json:"capability_level,omitempty"`
+	CapabilityOverrides  *pgdb.CapabilityOverrides `json:"capability_overrides,omitempty"`
+	StealthMode          string                    `json:"stealth_mode,omitempty"`
 	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
 	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
 	Store                *pgdb.ExplorationStore `json:"-"`
@@ -1640,8 +1641,9 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
 		CoverageEnabled: pt.CoverageEnabled,
-		CapabilityLevel: pt.CapabilityLevel,
-		StealthMode:     pt.StealthMode,
+		CapabilityLevel:     pt.CapabilityLevel,
+		CapabilityOverrides: pt.CapabilityOverrides,
+		StealthMode:         pt.StealthMode,
 		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithDefaultScope(ic), notify: make(chan struct{}, 1),
 	}
@@ -1743,7 +1745,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	agent.RegisterTaskCapability(pt.ID, pt.CapabilityLevel, pt.StealthMode)
+	agent.RegisterTaskCapabilityWithOverrides(pt.ID, pt.CapabilityLevel, pt.StealthMode, pt.CapabilityOverrides)
 	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
@@ -1792,6 +1794,42 @@ func (m *Manager) DeleteTaskCategory(id int64) (bool, error) {
 		})
 	}
 	return true, nil
+}
+
+// UpdateTaskCapability persists per-task capability level, stealth mode, and optional overrides,
+// updating the live Task struct, active agent registry, and OPSEC/RPS limits cleanly.
+func (m *Manager) UpdateTaskCapability(taskID string, level int, stealth string, overrides *pgdb.CapabilityOverrides, updateOverrides bool) (*Task, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return nil, fmt.Errorf("invalid task id")
+	}
+	if err := m.pg.SetTaskCapabilityConfigWithOverrides(id, level, stealth, overrides, updateOverrides); err != nil {
+		return nil, err
+	}
+	normLvl := pgdb.NormalizeTaskCapabilityLevel(level)
+	normStealth, _ := pgdb.ValidateStealthModeInput(stealth, true)
+	m.mu.Lock()
+	task := m.tasks[taskID]
+	var effOv *pgdb.CapabilityOverrides
+	if task != nil {
+		task.CapabilityLevel = normLvl
+		task.StealthMode = normStealth
+		if updateOverrides {
+			task.CapabilityOverrides = overrides
+		}
+		effOv = task.CapabilityOverrides
+	} else if updateOverrides {
+		effOv = overrides
+	}
+	m.mu.Unlock()
+	agent.RegisterTaskCapabilityWithOverrides(id, normLvl, normStealth, effOv)
+	agent.SyncTaskStealthRPS(id)
+	if task == nil {
+		return nil, fmt.Errorf("task not found")
+	}
+	return task, nil
 }
 
 // SetTaskCategory updates one live task without interrupting its runtime.

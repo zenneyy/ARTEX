@@ -127,6 +127,8 @@ type TaskBlackboard struct {
 	lastBreakthroughStrat     string
 	hasCodeOrBinarySurface    bool
 	surfaceClassified         bool
+	closedLoopLastSig         map[string]string
+	closedLoopZeroNovelStreak map[string]int
 }
 
 // NewTaskBlackboard initializes an empty TaskBlackboard.
@@ -229,6 +231,9 @@ func (tb *TaskBlackboard) RecordRound(newPrimitiveCount, newFindingCount int) {
 	if hasProgress {
 		tb.consecutiveStagnantRounds = 0
 		tb.lastProgressAt = time.Now()
+		for k := range tb.closedLoopZeroNovelStreak {
+			tb.closedLoopZeroNovelStreak[k] = 0
+		}
 	} else {
 		tb.consecutiveStagnantRounds++
 	}
@@ -260,6 +265,9 @@ func (tb *TaskBlackboard) RecordExplorationMetrics(newPrimitiveCount, newFinding
 	if hasProgress {
 		tb.consecutiveStagnantRounds = 0
 		tb.lastProgressAt = time.Now()
+		for k := range tb.closedLoopZeroNovelStreak {
+			tb.closedLoopZeroNovelStreak[k] = 0
+		}
 	} else {
 		tb.consecutiveStagnantRounds++
 	}
@@ -312,6 +320,9 @@ func (tb *TaskBlackboard) ResetStagnation() {
 	defer tb.mu.Unlock()
 	tb.consecutiveStagnantRounds = 0
 	tb.lastProgressAt = time.Now()
+	for k := range tb.closedLoopZeroNovelStreak {
+		tb.closedLoopZeroNovelStreak[k] = 0
+	}
 }
 
 // RecordInnerExhaustion records that inner adaptive waves (e.g. WAF/Rate/Schema) for a host+axis
@@ -353,6 +364,51 @@ func (tb *TaskBlackboard) ClearInnerExhaustion(host string) {
 			delete(tb.innerExhaustedAxes, k)
 		}
 	}
+	tb.mu.Unlock()
+}
+
+// RecordClosedLoopProgress updates zero-novelty repeat tracking for a closed-loop scope
+// (e.g. "intent:123" or "chain:p1") and reports whether Unlimited retries should yield
+// cleanly once identical unrecoverable failures repeat UnlimitedStallCutoff times.
+func (tb *TaskBlackboard) RecordClosedLoopProgress(scopeKey, sig string, hasNovelty bool) (streak int, shouldYield bool) {
+	if tb == nil || strings.TrimSpace(scopeKey) == "" {
+		return 0, false
+	}
+	normSig := strings.ToLower(strings.TrimSpace(sig))
+	capProf := EffectiveCapabilityProfile(tb.taskID)
+	cutoff := capProf.Protection.UnlimitedStallCutoff
+
+	tb.mu.Lock()
+	if tb.closedLoopLastSig == nil {
+		tb.closedLoopLastSig = make(map[string]string)
+	}
+	if tb.closedLoopZeroNovelStreak == nil {
+		tb.closedLoopZeroNovelStreak = make(map[string]int)
+	}
+	if hasNovelty || (normSig != "" && tb.closedLoopLastSig[scopeKey] != normSig) {
+		tb.closedLoopLastSig[scopeKey] = normSig
+		tb.closedLoopZeroNovelStreak[scopeKey] = 0
+		tb.mu.Unlock()
+		return 0, false
+	}
+	tb.closedLoopZeroNovelStreak[scopeKey]++
+	streak = tb.closedLoopZeroNovelStreak[scopeKey]
+	tb.mu.Unlock()
+
+	if cutoff > 0 && streak >= cutoff {
+		return streak, true
+	}
+	return streak, false
+}
+
+// ResetClosedLoopScope resets the zero-novelty repeat counter for scopeKey after a breakthrough.
+func (tb *TaskBlackboard) ResetClosedLoopScope(scopeKey string) {
+	if tb == nil || strings.TrimSpace(scopeKey) == "" {
+		return
+	}
+	tb.mu.Lock()
+	delete(tb.closedLoopLastSig, scopeKey)
+	delete(tb.closedLoopZeroNovelStreak, scopeKey)
 	tb.mu.Unlock()
 }
 

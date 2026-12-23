@@ -2148,8 +2148,15 @@ func isChainBridgeAttempted(intents []*db.Node, goalID, goalName string) bool {
 }
 
 func isChainBridgeExhausted(intents []*db.Node, taskID int64, goalID, goalName string) bool {
-	maxAttempts := EffectiveCapabilityProfile(taskID).ChainBridgeAttempts
-	if maxAttempts <= 0 {
+	capProf := EffectiveCapabilityProfile(taskID)
+	maxAttempts := capProf.ChainBridgeAttempts
+	if capProf.IsKnobUnlimited(maxAttempts) {
+		cutoff := capProf.Protection.UnlimitedStallCutoff
+		if cutoff <= 0 {
+			return false
+		}
+		maxAttempts = cutoff
+	} else if maxAttempts <= 0 {
 		maxAttempts = 1
 	}
 	cnt, _ := chainBridgeAttemptStats(intents, goalID, goalName)
@@ -2277,7 +2284,12 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 	// 5. Recoverable blocked / exhausted intents still under CapabilityProfile reopen budget
 	if t.ts != nil && t.taskID > 0 {
 		if iNodes, err := t.ts.ListByKind(db.KindIntent, 200); err == nil {
-			maxRecover := EffectiveCapabilityProfile(t.taskID).MaxBlockedAutoRecover
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			maxRecover := capProf.MaxBlockedAutoRecover
+			unlimitedRecover := capProf.IsKnobUnlimited(maxRecover)
+			if unlimitedRecover && capProf.Protection.UnlimitedStallCutoff > 0 {
+				maxRecover = capProf.Protection.UnlimitedStallCutoff
+			}
 			recoverable := 0
 			for _, n := range iNodes {
 				if n == nil {
@@ -2295,7 +2307,7 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 						cnt = meta.RecoverCount
 					}
 				}
-				if cnt < maxRecover {
+				if (unlimitedRecover && capProf.Protection.UnlimitedStallCutoff == 0) || cnt < maxRecover {
 					recoverable++
 				}
 			}

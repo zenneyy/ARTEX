@@ -126,36 +126,35 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 				nonce := shortProbeNonce()
 				probes := payload.BuildDifferentialProbeSet(domain, cls, args.BaseValue, nonce)
 				mode := t.EffectiveExploitationMode()
+				capProf := EffectiveCapabilityProfile(t.taskID)
 				paramName := strings.TrimSpace(args.ParamName)
 				if paramName == "" {
 					paramName = "q"
 				}
-
-				for _, p := range probes {
+				runProbe := func(p payload.DifferentialProbe) (payload.ProbeResult, bool) {
 					m := strings.ToUpper(strings.TrimSpace(p.Method))
 					if m == "" {
 						m = http.MethodGet
 					}
 					if (t.dryRun || mode == db.ExploitationModeDryRun) && !isSafeHTTPMethod(m) {
 						skippedWrites = append(skippedWrites, p.ID)
-						continue
+						return payload.ProbeResult{}, false
 					}
 					relSlot, pErr := t.preflightProgramHTTP(ctx, m, targetURL)
 					if pErr != nil {
 						skippedWrites = append(skippedWrites, p.ID+": "+pErr.Error())
-						continue
+						return payload.ProbeResult{}, false
 					}
-
 					req, reqErr := buildOracleHTTPRequest(m, targetURL, paramName, args.ParamIn, p)
 					if reqErr != nil {
 						relSlot()
-						continue
+						return payload.ProbeResult{}, false
 					}
 					prepareSessionHTTPRequest(req, state, nil, false)
 					resp, err := state.client.Do(req)
 					relSlot()
 					if err != nil {
-						continue
+						return payload.ProbeResult{}, false
 					}
 					bodyBytes, _, _ := readBoundedHTTPBody(resp, 64*1024, 2*time.Second)
 					hdrMap := map[string]string{}
@@ -170,6 +169,11 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 
 					bodyStr := string(bodyBytes)
 					fc := ClassifyFailure(resp.StatusCode, hdrMap, bodyStr)
+					if resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 429 || resp.StatusCode == 503 || fc.Class == FailRateLimited || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock {
+						RecordTargetGuardSignal(t.taskID, targetURL, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyStr)
+					} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						RecordTargetGuardSuccess(t.taskID, targetURL)
+					}
 					refRaw := p.Payload != "" && strings.Contains(bodyStr, p.Payload)
 					pr := payload.ProbeResult{
 						Probe:         p,
@@ -184,7 +188,108 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 					if p.Layer == "baseline" {
 						baseline = pr
 					}
-					probeResults = append(probeResults, pr)
+					return pr, true
+				}
+
+				seenPayloads := make(map[string]bool, len(probes))
+				for _, p := range probes {
+					seenPayloads[p.Method+"|"+p.ParamIn+"|"+p.Payload] = true
+					if pr, ok := runProbe(p); ok {
+						probeResults = append(probeResults, pr)
+					}
+				}
+
+				// Multi-wave Bypass Probe Escalation governed by BypassProbeWaves (0 = Unlimited convergence)
+				unlimitedWaves := capProf.IsKnobUnlimited(capProf.BypassProbeWaves)
+				maxWaves := capProf.BypassProbeWaves
+				if !unlimitedWaves && maxWaves <= 0 {
+					maxWaves = 1
+				}
+				stallCutoff := capProf.Protection.UnlimitedStallCutoff
+				if stallCutoff <= 0 {
+					stallCutoff = 4
+				}
+				waveEncoders := [][]string{
+					{"double_url"},
+					{"html_entity_dec"},
+					{"json_unicode"},
+					{"url", "case_alt"},
+					{"unicode_fullwidth"},
+					{"tab_split"},
+					{"sql_versioned"},
+				}
+				prevRepSig := ""
+				zeroProgressStreak := 0
+				for wave := 1; (unlimitedWaves || wave < maxWaves) && wave < 16; wave++ {
+					if ctx.Err() != nil || IsHostAuthLocked(t.taskID, targetURL) {
+						break
+					}
+					curRep := payload.AnalyzeBypassResponses(domain, cls, baseline, probeResults, args.CSPHeader)
+					if curRep.BypassDiscovered {
+						break
+					}
+					repSig := fmt.Sprintf("%d:%d:%s", len(probeResults), len(curRep.RecommendedPayloads), curRep.DetectedWAF)
+					if repSig == prevRepSig {
+						zeroProgressStreak++
+					} else {
+						prevRepSig = repSig
+						zeroProgressStreak = 0
+					}
+					if unlimitedWaves && zeroProgressStreak >= stallCutoff {
+						break
+					}
+					_ = WaitTargetGuard(ctx, t.taskID, targetURL)
+					if t.taskID > 0 {
+						_ = triggerEgressRotate(t.taskID, extractHostFromRawURL(targetURL), "bypass_probe_wave")
+					}
+					wafHint := curRep.DetectedWAF
+					if wave > 2 && wafHint == "" {
+						wafHint = "generic"
+					}
+					cands := payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+						VulnClass: cls,
+						WAFVendor: wafHint,
+						CSPHeader: args.CSPHeader,
+						BaseValue: args.BaseValue,
+						Nonce:     shortProbeNonce(),
+					})
+					encSet := waveEncoders[(wave-1)%len(waveEncoders)]
+					addedWave := 0
+					for idx, c := range cands {
+						if idx >= 8 && !unlimitedWaves {
+							break
+						}
+						mut := payload.TransformWebPayload(c.Payload, encSet...)
+						if mut == "" {
+							mut = c.Payload
+						}
+						key := "GET|" + args.ParamIn + "|" + mut
+						if seenPayloads[key] {
+							continue
+						}
+						seenPayloads[key] = true
+						dp := payload.DifferentialProbe{
+							ID:          fmt.Sprintf("wave%d_%d", wave, idx),
+							Label:       fmt.Sprintf("adaptive_wave_%d_%s", wave, c.Technique),
+							Layer:       "adaptive_bypass",
+							Method:      http.MethodGet,
+							ParamIn:     args.ParamIn,
+							Payload:     mut,
+							TokenTested: c.Technique,
+						}
+						if wave >= 2 && strings.TrimSpace(args.ParamIn) == "" {
+							dp.ParamIn = "json"
+							dp.Method = http.MethodPost
+							dp.ContentType = "application/json"
+						}
+						if pr, ok := runProbe(dp); ok {
+							probeResults = append(probeResults, pr)
+							addedWave++
+						}
+					}
+					if addedWave == 0 {
+						break
+					}
 				}
 			}
 
@@ -370,9 +475,14 @@ func (t *ToolSet) payloadCraftAdaptive() actool.CoreTool {
 				Transformed string `json:"transformed,omitempty"`
 				EncoderUsed string `json:"encoder_used,omitempty"`
 			}
+			capProf := EffectiveCapabilityProfile(t.taskID)
 			limit := a.Limit
-			if limit <= 0 || limit > 60 {
-				limit = 20
+			unlimitedCraft := a.Limit <= 0 && capProf.IsKnobUnlimited(capProf.PayloadCraftMaxLimit)
+			if limit <= 0 && !unlimitedCraft {
+				limit = capProf.PayloadCraftMaxLimit
+				if limit <= 0 {
+					limit = 20
+				}
 			}
 			outList := make([]craftedPayload, 0, len(cands))
 			var activeEncs []string
@@ -387,7 +497,7 @@ func (t *ToolSet) payloadCraftAdaptive() actool.CoreTool {
 			}
 
 			for _, c := range cands {
-				if len(outList) >= limit {
+				if !unlimitedCraft && len(outList) >= limit {
 					break
 				}
 				cp := craftedPayload{
@@ -408,7 +518,13 @@ func (t *ToolSet) payloadCraftAdaptive() actool.CoreTool {
 				if pq == "" {
 					pq = strings.TrimSpace(a.VulnClass + " " + a.WAFVendor + " " + a.StackHint)
 				}
-				if hits, err := payload.SearchPATT(pattDir, pq, "", false, 5); err == nil {
+				pattLimit := capProf.PATTSearchLimit
+				if capProf.IsKnobUnlimited(pattLimit) {
+					pattLimit = 200
+				} else if pattLimit <= 0 {
+					pattLimit = 5
+				}
+				if hits, err := payload.SearchPATT(pattDir, pq, "", false, pattLimit); err == nil {
 					pattHits = hits
 				}
 			}

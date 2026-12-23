@@ -53,8 +53,10 @@ type Registry struct {
 	// softTrip / cooldown are the operator-set overrides (0 = use the built-in
 	// default / ladder). They live here rather than being read per failure because
 	// Trip runs on the failure path of every request.
-	softTrip int
-	cooldown time.Duration
+	softTrip          int
+	cooldown          time.Duration
+	singleFlightProbe bool
+	probingHalfOpen   map[int64]bool
 }
 
 // SetPolicy overrides the breaker's two knobs. softTrip: how many consecutive
@@ -88,9 +90,49 @@ func (r *Registry) coolFor(trips int) time.Duration {
 	return backoff[len(backoff)-1]
 }
 
+// SetSingleFlightProbe enables or disables single-flight half-open probing on cooling profiles.
+func (r *Registry) SetSingleFlightProbe(on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.singleFlightProbe = on
+}
+
+// AcquireHalfOpenProbe coordinates last-resort probes across concurrent workers when a
+// breaker is cooling down: at most one caller probes the recovering profile at a time
+// when SingleFlightProbe is active.
+func (r *Registry) AcquireHalfOpenProbe(id int64) (release func(), ok bool) {
+	if r == nil {
+		return func() {}, true
+	}
+	r.mu.Lock()
+	if !r.singleFlightProbe {
+		r.mu.Unlock()
+		return func() {}, true
+	}
+	if r.probingHalfOpen == nil {
+		r.probingHalfOpen = make(map[int64]bool)
+	}
+	if r.probingHalfOpen[id] {
+		r.mu.Unlock()
+		return nil, false
+	}
+	r.probingHalfOpen[id] = true
+	r.mu.Unlock()
+	return func() {
+		r.mu.Lock()
+		delete(r.probingHalfOpen, id)
+		r.mu.Unlock()
+	}, true
+}
+
 // NewRegistry builds an empty registry. persist/forget may be nil.
 func NewRegistry(persist func(id int64, st State), forget func(id int64)) *Registry {
-	return &Registry{m: map[int64]*State{}, persist: persist, forget: forget}
+	return &Registry{
+		m:               map[int64]*State{},
+		persist:         persist,
+		forget:          forget,
+		probingHalfOpen: map[int64]bool{},
+	}
 }
 
 // Restore seeds state loaded from the DB at startup (bypasses persistence).

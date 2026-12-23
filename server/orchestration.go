@@ -396,9 +396,11 @@ func (s *Server) spawnInheritedTask(parentTaskID int64, opts inheritedTaskOpts) 
 
 	var capLevel int
 	var stealthMode string
+	var capOverrides *db.CapabilityOverrides
 	if parentTask != nil {
 		capLevel = parentTask.CapabilityLevel
 		stealthMode = parentTask.StealthMode
+		capOverrides = parentTask.CapabilityOverrides
 	}
 
 	var progProf *db.ProgramProfile
@@ -417,6 +419,7 @@ func (s *Server) spawnInheritedTask(parentTaskID int64, opts inheritedTaskOpts) 
 		PlanHeartbeatSeconds: opts.PlanHeartbeatSeconds,
 		ProgramProfile:       progProf,
 		CapabilityLevel:      capLevel,
+		CapabilityOverrides:  capOverrides,
 		StealthMode:          stealthMode,
 	})
 	if err != nil {

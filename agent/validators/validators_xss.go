@@ -110,10 +110,10 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 
 	evalPayloads := payloads
 	wafWavesDone := 0
-	maxWAFWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+	maxWAFWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 	cspWavesDone := 0
-	maxCSPWaves := maxWaveCount(spec.AdaptiveCSPWaves, 1)
-	maxDOMCands := maxWaveCount(spec.DOMCandidates, 1)
+	maxCSPWaves := resolveSpecWaveCount(spec.AdaptiveCSPWaves, spec.UnlimitedCSPWaves, 1)
+	maxDOMCands := resolveSpecWaveCount(spec.DOMCandidates, spec.UnlimitedDOMCands, 1)
 	seenEval := make(map[string]bool, len(evalPayloads)+16)
 	for _, ep := range evalPayloads {
 		seenEval[ep] = true
@@ -143,10 +143,13 @@ func RunXSS(ctx context.Context, client *http.Client, targetURL, param, token st
 		if isWAFBlockStatus(status) {
 			wafBlocked = true
 			if wafWavesDone < maxWAFWaves && len(spec.CustomPayloads) == 0 {
-				for _, av := range adaptiveWAFPayloadsWave("xss", spec, marker, "", wafWavesDone, seenEval) {
-					evalPayloads = append(evalPayloads, av)
+				added := adaptiveWAFPayloadsWave("xss", spec, marker, "", wafWavesDone, seenEval)
+				if len(added) == 0 {
+					wafWavesDone = maxWAFWaves
+				} else {
+					evalPayloads = append(evalPayloads, added...)
+					wafWavesDone++
 				}
-				wafWavesDone++
 			}
 			probes = append(probes, ProbeResult{Name: name, Injected: v, Detail: "触发 WAF/限流拦截 (" + itoa(status) + ")，切入自适应 WAF 绕过变异"})
 			continue

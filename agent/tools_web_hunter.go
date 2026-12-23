@@ -347,12 +347,22 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				defer rel()
 			}
 
+			capProf := EffectiveCapabilityProfile(t.taskID)
 			if in.Depth <= 0 {
-				in.Depth = 3
+				if capProf.IsKnobUnlimited(capProf.CrawlerMaxDepth) {
+					in.Depth = 0
+				} else if capProf.CrawlerMaxDepth > 0 {
+					in.Depth = capProf.CrawlerMaxDepth
+				} else {
+					in.Depth = 3
+				}
 			}
 			if in.MaxPages <= 0 {
-				in.MaxPages = EffectiveCapabilityProfile(t.taskID).CrawlerMaxPages
-				if in.MaxPages <= 0 {
+				if capProf.IsKnobUnlimited(capProf.CrawlerMaxPages) {
+					in.MaxPages = 0
+				} else if capProf.CrawlerMaxPages > 0 {
+					in.MaxPages = capProf.CrawlerMaxPages
+				} else {
 					in.MaxPages = 100
 				}
 			}
@@ -400,7 +410,11 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 				args = append(args, "--storage-state", resolveAuthStorageState(storageState))
 			}
 
-			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, in.MaxPages)
+			execPageBudget := in.MaxPages
+			if execPageBudget <= 0 {
+				execPageBudget = 15000
+			}
+			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, execPageBudget)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":   fmt.Sprintf("spa crawler failed: %v", err),
@@ -1535,15 +1549,22 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 				defer rel()
 			}
 
+			capProf := EffectiveCapabilityProfile(t.taskID)
 			if in.MaxStates <= 0 {
-				in.MaxStates = EffectiveCapabilityProfile(t.taskID).CrawlerMaxPages
-				if in.MaxStates <= 0 {
+				if capProf.IsKnobUnlimited(capProf.CrawlerMaxPages) {
+					in.MaxStates = 0
+				} else if capProf.CrawlerMaxPages > 0 {
+					in.MaxStates = capProf.CrawlerMaxPages
+				} else {
 					in.MaxStates = 100
 				}
 			}
 			if in.MaxDepth <= 0 {
-				in.MaxDepth = EffectiveCapabilityProfile(t.taskID).CrawlerMaxDepth
-				if in.MaxDepth <= 0 {
+				if capProf.IsKnobUnlimited(capProf.CrawlerMaxDepth) {
+					in.MaxDepth = 0
+				} else if capProf.CrawlerMaxDepth > 0 {
+					in.MaxDepth = capProf.CrawlerMaxDepth
+				} else {
 					in.MaxDepth = 3
 				}
 			}
@@ -2404,24 +2425,35 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 		}
 	}
 	scriptPath := resolveWebHunterScript("skills", "web-hunter", "scripts", "intruder_engine.py")
-	reqBudget := EffectiveCapabilityProfile(t.currentTaskID()).IntruderMaxRequests
+	capProf := EffectiveCapabilityProfile(t.currentTaskID())
+	reqBudget := capProf.IntruderMaxRequests
+	unlimitedReq := capProf.IsKnobUnlimited(reqBudget)
 	if rawMax, ok := argsMap["max_requests"]; ok {
 		switch v := rawMax.(type) {
 		case float64:
-			if int(v) > 0 && (reqBudget <= 0 || int(v) < reqBudget) {
+			if int(v) > 0 && (unlimitedReq || reqBudget <= 0 || int(v) < reqBudget) {
 				reqBudget = int(v)
+				unlimitedReq = false
 			}
 		case int:
-			if v > 0 && (reqBudget <= 0 || v < reqBudget) {
+			if v > 0 && (unlimitedReq || reqBudget <= 0 || v < reqBudget) {
 				reqBudget = v
+				unlimitedReq = false
 			}
 		}
 	}
-	if reqBudget <= 0 {
+	if unlimitedReq {
+		reqBudget = 0
+		argsMap["max_requests"] = 0
+	} else if reqBudget <= 0 {
 		reqBudget = 250
 	}
+	execReqBudget := reqBudget
+	if execReqBudget == 0 {
+		execReqBudget = 15000
+	}
 	cfgBytes, _ := json.Marshal(argsMap)
-	out, err := t.runTaskPythonToolWithBudget(ctx, "", []string{scriptPath}, cfgBytes, 120*time.Second, reqBudget)
+	out, err := t.runTaskPythonToolWithBudget(ctx, "", []string{scriptPath}, cfgBytes, 120*time.Second, execReqBudget)
 	if err != nil {
 		if tb != nil && targetHost != "" {
 			fc := ClassifyFailure(0, nil, err.Error()+" "+string(out))
@@ -2476,9 +2508,12 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 			}
 		} else if blockedCnt > 0 || rateCnt > 0 {
 			cls := FailWAFBlock
+			sigCode := 403
 			if rateCnt > blockedCnt {
 				cls = FailRateLimited
+				sigCode = 429
 			}
+			RecordTargetGuardSignal(t.taskID, targetHost, sigCode, cls, 0, "")
 			tb.RecordFailure(FailureClassification{Class: cls, WAFVendor: hostIntel.KnownWAF})
 			tb.RecordAttemptOutcome(AttemptOutcome{
 				Host:            targetHost,
@@ -2489,8 +2524,11 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 				Success:         false,
 				Technique:       "native_intruder",
 			})
-		} else if hostIntel.ConsecutiveBlocks > 0 || hostIntel.KnownWAF != "" {
-			tb.RecordBreakthrough(targetHost, hostIntel.KnownWAF, targetURL, "web_burp_intruder", "native_intruder", "", "", "", "", "")
+		} else {
+			RecordTargetGuardSuccess(t.taskID, targetHost)
+			if hostIntel.ConsecutiveBlocks > 0 || hostIntel.KnownWAF != "" {
+				tb.RecordBreakthrough(targetHost, hostIntel.KnownWAF, targetURL, "web_burp_intruder", "native_intruder", "", "", "", "", "")
+			}
 		}
 	}
 	res["engine"] = "artex_native_intruder_failover"
@@ -2526,15 +2564,9 @@ func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryUR
 		if tb != nil && uHost != "" {
 			hostIntel = tb.QueryHostIntelligence(uHost, u)
 		}
-		spec := validators.TargetSpec{
-			WAFVendor:        hostIntel.KnownWAF,
-			AdaptiveWAFWaves: capProf.ValidatorWAFWaves,
-			AdaptiveCSPWaves: capProf.ValidatorCSPWaves,
-			DOMCandidates:    capProf.ValidatorDOMCandidates,
-			RateRetryLimit:   capProf.ValidatorRateRetries,
-			BackoffMaxMs:     capProf.ValidatorBackoffMaxMs,
-			StealthMode:      capProf.StealthMode,
-		}
+		var spec validators.TargetSpec
+		spec.WAFVendor = hostIntel.KnownWAF
+		ApplyCapabilityToTargetSpec(&spec, capProf)
 		tok := validators.NewToken()
 		for _, r := range []*validators.Result{
 			validators.RunCORS(ctx, client, u, "", tok, spec),

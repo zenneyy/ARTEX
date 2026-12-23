@@ -2,13 +2,14 @@
 
 import * as React from "react";
 
-import { CpuIcon, DatabaseIcon, FlaskConicalIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon, SlidersHorizontalIcon, WalletIcon } from "lucide-react";
+import { CpuIcon, DatabaseIcon, FlaskConicalIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, RotateCcwIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon, SlidersHorizontalIcon, WalletIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
@@ -16,7 +17,27 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
-import { capabilityTierLabel, normalizeGlobalCapabilityLevel, normalizeStealthMode, resolveCapabilityProfile, type StealthMode } from "@/lib/capability";
+import {
+  CAPABILITY_KNOB_GROUP_LABELS,
+  CAPABILITY_KNOB_MAP,
+  CAPABILITY_KNOBS_META,
+  CAPABILITY_LEVEL_FINITE_MAX,
+  CAPABILITY_LEVEL_UNLIMITED,
+  capabilityLevelBadgeLabel,
+  capabilityTierLabel,
+  defaultProtectionGuardConfig,
+  formatCapabilityKnobValue,
+  normalizeGlobalCapabilityLevel,
+  normalizeProtectionGuardConfig,
+  normalizeStealthMode,
+  resolveCapabilityProfileFull,
+  type CapabilityKnobKey,
+  type CapabilityKnobMeta,
+  type CapabilityOverrides,
+  type GuardMode,
+  type ProtectionGuardConfig,
+  type StealthMode,
+} from "@/lib/capability";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Settings } from "@/lib/types";
 
@@ -88,9 +109,13 @@ export default function SystemSettingsPage() {
   const [injectWorker, setInjectWorker] = React.useState(true);
   // 实验功能:noa 上下文压缩(默认关)。
   const [noaCompaction, setNoaCompaction] = React.useState(false);
-  // 闭环能力等级（1..20，默认 20 Max CRS）+ 正交潜行模式（off | balanced | strict）
+  // 闭环能力等级（1..20 + 21 Finite Max + 22 Unlimited）、31 项单参数覆盖、双平面防封禁策略与正交潜行模式
   const [capabilityLevel, setCapabilityLevel] = React.useState<number>(20);
+  const [lastSliderLevel, setLastSliderLevel] = React.useState<number>(20);
   const [stealthMode, setStealthMode] = React.useState<StealthMode>("off");
+  const [capOverrides, setCapOverrides] = React.useState<CapabilityOverrides>({});
+  const [capProtection, setCapProtection] = React.useState<ProtectionGuardConfig>(() => defaultProtectionGuardConfig(20));
+  const [showAllKnobs, setShowAllKnobs] = React.useState(false);
   const [savingCapability, setSavingCapability] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
@@ -131,27 +156,88 @@ export default function SystemSettingsPage() {
     setTaskBudgetUSD(String(s.task_budget_usd ?? 0));
     setTaskBudgetMinutes(String(s.task_budget_minutes ?? 0));
     setTaskBudgetWarnPct(String(s.task_budget_warn_pct ?? 80));
-    setCapabilityLevel(normalizeGlobalCapabilityLevel(s.capability_level ?? 20));
+    const capLvl = normalizeGlobalCapabilityLevel(s.capability_level ?? 20);
+    setCapabilityLevel(capLvl);
+    if (capLvl <= 20) setLastSliderLevel(capLvl);
     setStealthMode(normalizeStealthMode(s.stealth_mode ?? "off"));
+    setCapOverrides(s.capability_overrides ?? {});
+    setCapProtection(normalizeProtectionGuardConfig(capLvl, s.capability_protection));
   }, []);
+
+  const updateCapabilityLevelChoice = (nextRaw: number) => {
+    const nextLvl = normalizeGlobalCapabilityLevel(nextRaw);
+    setCapabilityLevel(nextLvl);
+    if (nextLvl <= 20) setLastSliderLevel(nextLvl);
+    setCapProtection((prev) => normalizeProtectionGuardConfig(nextLvl, prev));
+  };
+
+  const setKnobOverride = (key: CapabilityKnobKey, val: number | undefined) => {
+    setCapOverrides((prev) => {
+      const next = { ...prev };
+      if (val === undefined) {
+        delete next[key];
+      } else {
+        next[key] = val;
+      }
+      return next;
+    });
+  };
 
   const saveCapabilityProfile = () => {
     const lvl = normalizeGlobalCapabilityLevel(capabilityLevel);
+    const cleanedOverrides: CapabilityOverrides = {};
+    for (const [k, rawV] of Object.entries(capOverrides)) {
+      const meta = CAPABILITY_KNOB_MAP[k as CapabilityKnobKey];
+      if (!meta || typeof rawV !== "number" || !Number.isFinite(rawV)) continue;
+      const v = Math.round(rawV);
+      if (v === 0) {
+        if (!meta.allowZero) {
+          toast.error(`${meta.label} 不可设为 0（Unlimited），安全下限为 ${meta.minFinite}`);
+          return;
+        }
+      } else if (v < meta.minFinite || v > meta.maxFinite) {
+        toast.error(`${meta.label} 须在 ${meta.minFinite}..${meta.maxFinite} 之间（当前 ${v}）`);
+        return;
+      }
+      cleanedOverrides[meta.key] = v;
+    }
+    const normProt = normalizeProtectionGuardConfig(lvl, capProtection);
     setSavingCapability(true);
     api
-      .setSettings({ capability_level: lvl, stealth_mode: stealthMode })
+      .setSettings({
+        capability_level: lvl,
+        stealth_mode: stealthMode,
+        capability_overrides: Object.keys(cleanedOverrides).length > 0 ? cleanedOverrides : null,
+        capability_protection: normProt,
+      })
       .then((s) => {
         apply(s);
-        toast.success(`闭环能力等级 (${lvl}/20 · Stealth: ${stealthMode}) 已保存`);
+        const ovCnt = Object.keys(s.capability_overrides ?? {}).length;
+        toast.success(
+          `闭环策略 (${capabilityLevelBadgeLabel(lvl, s.capability_tier, s.is_unlimited)} · Stealth: ${stealthMode}${ovCnt > 0 ? ` · ${ovCnt} 项覆盖` : ""}) 已保存`,
+        );
       })
       .catch((e) => toast.error(e instanceof Error ? e.message : String(e)))
       .finally(() => setSavingCapability(false));
   };
 
   const resolvedCapability = React.useMemo(
-    () => resolveCapabilityProfile(capabilityLevel, stealthMode),
-    [capabilityLevel, stealthMode],
+    () => resolveCapabilityProfileFull(capabilityLevel, stealthMode, capOverrides, capProtection),
+    [capabilityLevel, stealthMode, capOverrides, capProtection],
   );
+  const activeOverrideCount = Object.keys(capOverrides).length;
+  const knobGroups = React.useMemo(() => {
+    const groups: Record<CapabilityKnobMeta["group"], CapabilityKnobMeta[]> = {
+      loop: [],
+      validator: [],
+      api_fuzz: [],
+      param_intruder: [],
+      crawl_patch: [],
+      bypass_cli: [],
+    };
+    for (const m of CAPABILITY_KNOBS_META) groups[m.group].push(m);
+    return groups;
+  }, []);
 
   const saveWorkers = () => {
     const n = Number(workers);
@@ -1108,11 +1194,22 @@ export default function SystemSettingsPage() {
             <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
               <span className="flex items-center gap-2">
                 <SlidersHorizontalIcon className="size-4" />
-                闭环能力等级 (1–20) 与正交潜行模式
+                闭环能力档位（1–20 / Finite Max / Unlimited ∞）、全参数覆盖与双平面防护
               </span>
-              <div className="flex items-center gap-2">
-                <Badge variant={resolvedCapability.level >= 18 ? "default" : "secondary"}>
-                  Lv.{resolvedCapability.level} · {capabilityTierLabel(resolvedCapability.tier)}
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant={resolvedCapability.is_unlimited ? "destructive" : resolvedCapability.level >= 18 ? "default" : "secondary"}>
+                  {capabilityLevelBadgeLabel(resolvedCapability.level, resolvedCapability.tier, resolvedCapability.is_unlimited)}
+                </Badge>
+                {activeOverrideCount > 0 && (
+                  <Badge variant="outline" className="font-mono text-xs">
+                    覆盖 {activeOverrideCount} 项
+                  </Badge>
+                )}
+                <Badge variant={resolvedCapability.protection.provider_guard_enabled ? "secondary" : "outline"} className="text-xs">
+                  Provider护盾: {resolvedCapability.protection.provider_guard_enabled ? "ON" : "OFF"}
+                </Badge>
+                <Badge variant={resolvedCapability.protection.target_ban_guard_enabled ? "secondary" : "outline"} className="text-xs">
+                  Target防封: {resolvedCapability.protection.target_ban_guard_enabled ? "ON" : "OFF"}
                 </Badge>
                 <Badge variant={stealthMode === "off" ? "outline" : "secondary"} className="gap-1">
                   <ShieldCheckIcon className="size-3" />
@@ -1121,32 +1218,61 @@ export default function SystemSettingsPage() {
               </div>
             </CardTitle>
             <CardDescription>
-              控制全链路 <b>Attempt → Observe → Adapt → Re-Execute</b> 闭环预算上限（默认 <b>20 = Max CRS 策略穷尽</b>，仅在真实授权边界或不可恢复重复时止步）。
-              正交 <b>Stealth Mode</b> 仅调整并发速率、请求抖动与噪声抑制，<b>永不削弱</b>漏洞挖掘与利用链深度；任务创建时可按单任务覆盖。
+              控制全链路 <b>Attempt → Observe → Adapt → Re-Execute</b> 闭环预算上限（保留 <b>1–20 四档</b>，新增 <b>Lv.21 Finite Max</b> 与{" "}
+              <b>Lv.22 Unlimited (0 = ∞ 收敛停止)</b>）。31 项闭环/绕过/爬虫/补丁雷达参数均支持单项精确覆盖；正交 <b>Stealth Mode</b>{" "}
+              仅调速与降噪，<b>永不削弱</b>测试深度。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <div className="grid gap-4 md:grid-cols-2">
-              <div className="flex flex-col gap-2 rounded-lg border p-3">
-                <div className="flex items-center justify-between text-sm">
-                  <Label className="font-medium">Capability Level（1–20）</Label>
+              <div className="flex flex-col gap-3 rounded-lg border p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+                  <Label className="font-medium">能力档位与等级（Tier 1–6）</Label>
                   <span className="font-mono text-xs text-muted-foreground">
-                    {capabilityLevel} / 20 ({capabilityTierLabel(resolvedCapability.tier)})
+                    {capabilityLevel === CAPABILITY_LEVEL_UNLIMITED
+                      ? "Lv.22 · ∞ Unlimited"
+                      : capabilityLevel === CAPABILITY_LEVEL_FINITE_MAX
+                        ? "Lv.21 · Finite Max"
+                        : `${capabilityLevel} / 20 (${capabilityTierLabel(resolvedCapability.tier)})`}
                   </span>
                 </div>
-                <Slider
-                  min={1}
-                  max={20}
-                  step={1}
-                  value={[capabilityLevel]}
-                  disabled={!loaded || savingCapability}
-                  onValueChange={(v) => setCapabilityLevel(normalizeGlobalCapabilityLevel(v[0] ?? 20))}
-                />
-                <div className="flex justify-between text-[11px] text-muted-foreground">
-                  <span>1–5 Fast</span>
-                  <span>6–12 Balanced</span>
-                  <span>13–17 Deep</span>
-                  <span>18–20 Max CRS</span>
+                <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+                  {[
+                    { label: "Fast", val: 5, active: capabilityLevel <= 5 },
+                    { label: "Balanced", val: 12, active: capabilityLevel >= 6 && capabilityLevel <= 12 },
+                    { label: "Deep", val: 17, active: capabilityLevel >= 13 && capabilityLevel <= 17 },
+                    { label: "Max CRS", val: 20, active: capabilityLevel >= 18 && capabilityLevel <= 20 },
+                    { label: "Finite Max", val: CAPABILITY_LEVEL_FINITE_MAX, active: capabilityLevel === CAPABILITY_LEVEL_FINITE_MAX },
+                    { label: "Unlimited ∞", val: CAPABILITY_LEVEL_UNLIMITED, active: capabilityLevel === CAPABILITY_LEVEL_UNLIMITED },
+                  ].map((preset) => (
+                    <Button
+                      key={preset.label}
+                      type="button"
+                      size="sm"
+                      variant={preset.active ? "default" : "outline"}
+                      className="h-7 px-2 text-xs"
+                      disabled={!loaded || savingCapability}
+                      onClick={() => updateCapabilityLevelChoice(preset.val)}
+                    >
+                      {preset.label}
+                    </Button>
+                  ))}
+                </div>
+                <div className="space-y-1.5">
+                  <Slider
+                    min={1}
+                    max={20}
+                    step={1}
+                    value={[capabilityLevel <= 20 ? capabilityLevel : lastSliderLevel]}
+                    disabled={!loaded || savingCapability || capabilityLevel > 20}
+                    onValueChange={(v) => updateCapabilityLevelChoice(v[0] ?? 20)}
+                  />
+                  <div className="flex justify-between text-[11px] text-muted-foreground">
+                    <span>1–5 Fast</span>
+                    <span>6–12 Balanced</span>
+                    <span>13–17 Deep</span>
+                    <span>18–20 Max CRS</span>
+                  </div>
                 </div>
               </div>
               <div className="flex flex-col gap-2 rounded-lg border p-3">
@@ -1170,20 +1296,384 @@ export default function SystemSettingsPage() {
                 </p>
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-2 rounded-lg bg-muted/40 p-3 text-xs sm:grid-cols-4">
-              <div><span className="text-muted-foreground">阻塞自愈轮次：</span><span className="font-mono font-medium">{resolvedCapability.max_blocked_auto_recover}</span></div>
-              <div><span className="text-muted-foreground">利用链假设桥接：</span><span className="font-mono font-medium">{resolvedCapability.chain_bridge_attempts}</span></div>
-              <div><span className="text-muted-foreground">Validator WAF/CSP：</span><span className="font-mono font-medium">{resolvedCapability.validator_waf_waves} / {resolvedCapability.validator_csp_waves}</span></div>
-              <div><span className="text-muted-foreground">API Fuzz 重试总预算：</span><span className="font-mono font-medium">{resolvedCapability.api_fuzz_max_total_retries}</span></div>
-              <div><span className="text-muted-foreground">Intruder 请求上限：</span><span className="font-mono font-medium">{resolvedCapability.intruder_max_requests}</span></div>
-              <div><span className="text-muted-foreground">FuzzParam 波次：</span><span className="font-mono font-medium">{resolvedCapability.fuzz_param_waves}×{resolvedCapability.fuzz_param_wave_size}</span></div>
-              <div><span className="text-muted-foreground">Fuzz 停滞逃逸阶数：</span><span className="font-mono font-medium">{resolvedCapability.fuzz_plateau_stages}</span></div>
-              <div><span className="text-muted-foreground">编译 / 修复迭代：</span><span className="font-mono font-medium">{resolvedCapability.harness_compile_rounds} / {resolvedCapability.remediation_repair_iters}</span></div>
+
+            {capabilityLevel === CAPABILITY_LEVEL_UNLIMITED && (
+              <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-amber-500" />
+                <div className="space-y-1">
+                  <p className="font-medium text-amber-700 dark:text-amber-300">
+                    Unlimited (∞) 收敛驱动模式已选中 — 零新增停滞与双平面防封禁护盾自动启用
+                  </p>
+                  <p className="text-muted-foreground">
+                    循环/波次/爬虫参数值为 <b>0</b> 时持续探索直到无新覆盖或达到{" "}
+                    <code className="font-mono">unlimited_stall_cutoff={resolvedCapability.protection.unlimited_stall_cutoff}</code>；429 重试、登录刷新与 PATT 检索保留安全硬界，且下方 LLM Provider 节流与目标站点 AIMD 降速自动护航，避免触发模型商封号或目标 IP/账号封禁。
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {/* 8 headline directly-editable tiles */}
+            <div className="grid grid-cols-1 gap-2 rounded-lg bg-muted/40 p-3 text-xs sm:grid-cols-2 lg:grid-cols-4">
+              {(
+                [
+                  { title: "阻塞自愈轮次", keys: ["max_blocked_auto_recover"] as CapabilityKnobKey[] },
+                  { title: "利用链假设桥接", keys: ["chain_bridge_attempts"] as CapabilityKnobKey[] },
+                  { title: "Validator WAF / CSP", keys: ["validator_waf_waves", "validator_csp_waves"] as CapabilityKnobKey[] },
+                  { title: "API Fuzz 重试总预算", keys: ["api_fuzz_max_total_retries"] as CapabilityKnobKey[] },
+                  { title: "Intruder 请求上限", keys: ["intruder_max_requests"] as CapabilityKnobKey[] },
+                  { title: "FuzzParam 波次 × 规模", keys: ["fuzz_param_waves", "fuzz_param_wave_size"] as CapabilityKnobKey[] },
+                  { title: "Fuzz 停滞逃逸阶数", keys: ["fuzz_plateau_stages"] as CapabilityKnobKey[] },
+                  { title: "编译 / 修复迭代", keys: ["harness_compile_rounds", "remediation_repair_iters"] as CapabilityKnobKey[] },
+                ] as const
+              ).map((card) => (
+                <div key={card.title} className="flex flex-col gap-1.5 rounded-md border bg-background/80 p-2">
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="font-medium text-muted-foreground">{card.title}</span>
+                    {card.keys.some((k) => capOverrides[k] !== undefined) && (
+                      <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                        已覆盖
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {card.keys.map((k) => {
+                      const meta = CAPABILITY_KNOB_MAP[k];
+                      const effVal = resolvedCapability[k];
+                      return (
+                        <div key={k} className="flex min-w-0 flex-1 items-center gap-1">
+                          <Input
+                            type="number"
+                            min={meta.allowZero ? 0 : meta.minFinite}
+                            max={meta.maxFinite}
+                            value={capOverrides[k] ?? effVal}
+                            disabled={!loaded || savingCapability}
+                            title={`${meta.label} (${meta.allowZero ? `0=Unlimited, ${meta.minFinite}..${meta.maxFinite}` : `${meta.minFinite}..${meta.maxFinite}`})`}
+                            onChange={(e) => {
+                              const raw = e.target.value.trim();
+                              if (raw === "") {
+                                setKnobOverride(k, undefined);
+                                return;
+                              }
+                              const num = Number(raw);
+                              if (!Number.isNaN(num)) setKnobOverride(k, Math.round(num));
+                            }}
+                            className="h-7 min-w-[4.5rem] px-1.5 font-mono text-xs"
+                          />
+                          {meta.allowZero && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant={effVal === 0 ? "secondary" : "ghost"}
+                              className="h-7 px-1.5 font-mono text-[11px]"
+                              title="设为 0 (Unlimited ∞)"
+                              disabled={!loaded || savingCapability}
+                              onClick={() => setKnobOverride(k, effVal === 0 ? undefined : 0)}
+                            >
+                              {effVal === 0 ? "∞" : "0=∞"}
+                            </Button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="font-mono text-[10px] text-muted-foreground">
+                    当前: {card.keys.map((k) => formatCapabilityKnobValue(resolvedCapability[k], CAPABILITY_KNOB_MAP[k].allowZero)).join(" / ")}
+                  </div>
+                </div>
+              ))}
             </div>
-            <div>
+
+            {/* Dual-Plane Anti-Block / Anti-Ban Protection Shield */}
+            <div className="grid gap-3 rounded-lg border p-3 lg:grid-cols-2">
+              <div className="flex flex-col gap-2.5 rounded-md bg-muted/30 p-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">Plane 1 · LLM 模型商防封号 / 限流护盾</span>
+                  <Select
+                    value={capProtection.provider_guard_mode}
+                    disabled={!loaded || savingCapability}
+                    onValueChange={(v) =>
+                      setCapProtection((prev) =>
+                        normalizeProtectionGuardConfig(capabilityLevel, { ...prev, provider_guard_mode: v as GuardMode }),
+                      )
+                    }
+                  >
+                    <SelectTrigger className="h-7 w-40 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">Auto（L21/L22 自动开启）</SelectItem>
+                      <SelectItem value="on">Always On（全局常开）</SelectItem>
+                      <SelectItem value="off">Off（手动关闭）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">单账号最大并发</span>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={64}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.provider_max_concurrent_calls}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, provider_max_concurrent_calls: Number(e.target.value) || 1 }))
+                      }
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">请求最小间隔 (ms)</span>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={10000}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.provider_min_interval_ms}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, provider_min_interval_ms: Math.max(0, Number(e.target.value) || 0) }))
+                      }
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">限流保底冷却 (s)</span>
+                    <Input
+                      type="number"
+                      min={2}
+                      max={600}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.provider_rate_cooldown_sec}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, provider_rate_cooldown_sec: Number(e.target.value) || 2 }))
+                      }
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">抖动比例 (%)</span>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={100}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.provider_jitter_pct}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, provider_jitter_pct: Math.max(0, Number(e.target.value) || 0) }))
+                      }
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">无新产出收敛截止</span>
+                    <Input
+                      type="number"
+                      min={0}
+                      max={100}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.unlimited_stall_cutoff}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, unlimited_stall_cutoff: Math.max(0, Number(e.target.value) || 0) }))
+                      }
+                    />
+                  </label>
+                  <div className="flex items-center justify-between gap-2 pt-4">
+                    <span className="text-muted-foreground">单飞探活</span>
+                    <Switch
+                      checked={capProtection.provider_single_flight_probe}
+                      onCheckedChange={(checked) => setCapProtection((p) => ({ ...p, provider_single_flight_probe: checked }))}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2.5 rounded-md bg-muted/30 p-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold">Plane 2 · 目标 / 代理 / 账号防封禁护盾</span>
+                  <Select
+                    value={capProtection.target_ban_guard_mode}
+                    disabled={!loaded || savingCapability}
+                    onValueChange={(v) =>
+                      setCapProtection((prev) =>
+                        normalizeProtectionGuardConfig(capabilityLevel, { ...prev, target_ban_guard_mode: v as GuardMode }),
+                      )
+                    }
+                  >
+                    <SelectTrigger className="h-7 w-40 text-xs">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">Auto（L21/L22 自动开启）</SelectItem>
+                      <SelectItem value="on">Always On（全局常开）</SelectItem>
+                      <SelectItem value="off">Off（手动关闭）</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">AIMD 降速下限 (RPS)</span>
+                    <Input
+                      type="number"
+                      min={0.1}
+                      max={50}
+                      step={0.1}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.target_aimd_min_rps}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, target_aimd_min_rps: Number(e.target.value) || 0.5 }))
+                      }
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">自适应避让暂停 (s)</span>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={300}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.target_adaptive_pause_sec}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, target_adaptive_pause_sec: Number(e.target.value) || 1 }))
+                      }
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">出口耗尽冷却 (s)</span>
+                    <Input
+                      type="number"
+                      min={5}
+                      max={600}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.proxy_exhaust_cooldown_sec}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, proxy_exhaust_cooldown_sec: Number(e.target.value) || 5 }))
+                      }
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-muted-foreground">爬虫路由模式去重上限</span>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={100}
+                      className="h-7 font-mono text-xs"
+                      value={capProtection.frontier_pattern_max_repeats}
+                      onChange={(e) =>
+                        setCapProtection((p) => ({ ...p, frontier_pattern_max_repeats: Number(e.target.value) || 1 }))
+                      }
+                    />
+                  </label>
+                  <div className="col-span-2 flex items-center justify-between gap-2 pt-4 sm:col-span-1">
+                    <span className="text-muted-foreground">登录锁定/CAPTCHA熔断</span>
+                    <Switch
+                      checked={capProtection.auth_lockout_guard}
+                      onCheckedChange={(checked) => setCapProtection((p) => ({ ...p, auth_lockout_guard: checked }))}
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Expandable all-31-knobs table-driven panel */}
+            <Collapsible open={showAllKnobs} onOpenChange={setShowAllKnobs} className="rounded-lg border p-3">
+              <CollapsibleTrigger asChild>
+                <button type="button" className="flex w-full items-center justify-between text-left text-xs font-medium">
+                  <span>
+                    展开 / 配置全部 31 项闭环、Bypass Agent、Payload Crafter、Patch Radar 与爬虫细粒度参数
+                    {activeOverrideCount > 0 ? `（已单独覆盖 ${activeOverrideCount} 项）` : "（当前全部跟随档位默认值）"}
+                  </span>
+                  <span className="text-muted-foreground">{showAllKnobs ? "收起" : "展开全部 31 项"}</span>
+                </button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="mt-3 space-y-4">
+                {(Object.keys(knobGroups) as CapabilityKnobMeta["group"][]).map((grpKey) => (
+                  <div key={grpKey} className="space-y-2">
+                    <div className="text-xs font-semibold text-muted-foreground">{CAPABILITY_KNOB_GROUP_LABELS[grpKey]}</div>
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                      {knobGroups[grpKey].map((meta) => {
+                        const isOverridden = capOverrides[meta.key] !== undefined;
+                        const effVal = resolvedCapability[meta.key];
+                        return (
+                          <div key={meta.key} className="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-xs">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1">
+                                <span className="truncate font-medium" title={meta.key}>
+                                  {meta.label}
+                                </span>
+                                {isOverridden && (
+                                  <Badge variant="outline" className="h-4 px-1 text-[10px]">
+                                    覆盖
+                                  </Badge>
+                                )}
+                              </div>
+                              <div className="font-mono text-[10px] text-muted-foreground">
+                                {meta.allowZero ? `0=∞ · ${meta.minFinite}..${meta.maxFinite}` : `安全区间 ${meta.minFinite}..${meta.maxFinite}`}
+                                {meta.unit ? ` ${meta.unit}` : ""}
+                              </div>
+                            </div>
+                            <div className="flex items-center gap-1">
+                              <Input
+                                type="number"
+                                min={meta.allowZero ? 0 : meta.minFinite}
+                                max={meta.maxFinite}
+                                value={capOverrides[meta.key] ?? effVal}
+                                disabled={!loaded || savingCapability}
+                                onChange={(e) => {
+                                  const raw = e.target.value.trim();
+                                  if (raw === "") {
+                                    setKnobOverride(meta.key, undefined);
+                                    return;
+                                  }
+                                  const num = Number(raw);
+                                  if (!Number.isNaN(num)) setKnobOverride(meta.key, Math.round(num));
+                                }}
+                                className="h-7 w-20 px-1.5 font-mono text-xs"
+                              />
+                              {meta.allowZero && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={effVal === 0 ? "secondary" : "ghost"}
+                                  className="h-7 px-1.5 font-mono text-[11px]"
+                                  title="设为 0 (Unlimited ∞)"
+                                  onClick={() => setKnobOverride(meta.key, effVal === 0 ? undefined : 0)}
+                                >
+                                  ∞
+                                </Button>
+                              )}
+                              {isOverridden && (
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 px-1 text-[10px] text-muted-foreground"
+                                  title="恢复档位默认"
+                                  onClick={() => setKnobOverride(meta.key, undefined)}
+                                >
+                                  ×
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </CollapsibleContent>
+            </Collapsible>
+
+            <div className="flex flex-wrap items-center gap-2">
               <Button onClick={saveCapabilityProfile} disabled={!loaded || savingCapability}>
-                {savingCapability ? "保存中…" : "保存闭环能力与潜行策略"}
+                {savingCapability ? "保存中…" : "保存闭环能力、参数覆盖与防护策略"}
               </Button>
+              {activeOverrideCount > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={!loaded || savingCapability}
+                  onClick={() => setCapOverrides({})}
+                >
+                  <RotateCcwIcon className="mr-1.5 size-3.5" />
+                  清空单参数覆盖
+                </Button>
+              )}
             </div>
           </CardContent>
         </Card>

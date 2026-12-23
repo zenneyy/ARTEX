@@ -88,6 +88,13 @@ func customPayloadsOf(spec TargetSpec, defaults []string) []string {
 }
 
 func maxWaveCount(v, def int) int {
+	return resolveSpecWaveCount(v, false, def)
+}
+
+func resolveSpecWaveCount(v int, unlimited bool, def int) int {
+	if unlimited {
+		return 100
+	}
 	if v > 0 {
 		return v
 	}

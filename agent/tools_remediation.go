@@ -154,10 +154,17 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
+			capProf := EffectiveCapabilityProfile(t.taskID)
 			if in.MaxRepairIterations <= 0 {
-				if iters := EffectiveCapabilityProfile(t.taskID).RemediationRepairIters; iters > 0 {
-					in.MaxRepairIterations = iters
+				if capProf.IsKnobUnlimited(capProf.RemediationRepairIters) {
+					in.MaxRepairIterations = 0
+					in.Unlimited = true
+				} else if capProf.RemediationRepairIters > 0 {
+					in.MaxRepairIterations = capProf.RemediationRepairIters
 				}
+			}
+			if in.StallCutoff <= 0 && capProf.Protection.UnlimitedStallCutoff > 0 {
+				in.StallCutoff = capProf.Protection.UnlimitedStallCutoff
 			}
 			eng := t.RemediationEng()
 			receipt, err := eng.VerifyDualCriteria(ctx, in)

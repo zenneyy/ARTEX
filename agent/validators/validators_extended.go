@@ -103,10 +103,14 @@ func RunSQLi(ctx context.Context, client *http.Client, targetURL, param, token s
 		}
 	}
 	if wafBlockedSQLi {
-		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		maxWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		seenSQLi := map[string]bool{}
 		for wave := 0; wave < maxWaves; wave++ {
-			for _, inj := range adaptiveWAFPayloadsWave("sqli", spec, token, "1", wave, seenSQLi) {
+			batch := adaptiveWAFPayloadsWave("sqli", spec, token, "1", wave, seenSQLi)
+			if len(batch) == 0 {
+				break
+			}
+			for _, inj := range batch {
 				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
 				if err != nil {
 					continue
@@ -290,10 +294,14 @@ func RunTraversal(ctx context.Context, client *http.Client, targetURL, param, to
 		}
 	}
 	if wafBlocked {
-		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		maxWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		seenTrav := map[string]bool{}
 		for wave := 0; wave < maxWaves; wave++ {
-			for _, inj := range adaptiveWAFPayloadsWave("traversal", spec, token, "/etc/passwd", wave, seenTrav) {
+			batch := adaptiveWAFPayloadsWave("traversal", spec, token, "/etc/passwd", wave, seenTrav)
+			if len(batch) == 0 {
+				break
+			}
+			for _, inj := range batch {
 				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
 				if err != nil {
 					continue
@@ -379,10 +387,14 @@ func RunSSTI(ctx context.Context, client *http.Client, targetURL, param, token s
 		}
 	}
 	if wafBlocked {
-		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		maxWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		seenSSTI := map[string]bool{}
 		for wave := 0; wave < maxWaves; wave++ {
-			for _, inj := range adaptiveWAFPayloadsWave("ssti", spec, token, expr, wave, seenSSTI) {
+			batch := adaptiveWAFPayloadsWave("ssti", spec, token, expr, wave, seenSSTI)
+			if len(batch) == 0 {
+				break
+			}
+			for _, inj := range batch {
 				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)
 				if err != nil {
 					continue
@@ -484,11 +496,13 @@ func RunOpenRedirect(ctx context.Context, client *http.Client, targetURL, param,
 		for _, c := range candidates {
 			seenRedir[c] = true
 		}
-		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		maxWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		for wave := 0; wave < maxWaves; wave++ {
-			for _, av := range adaptiveWAFPayloadsWave("redirect", spec, token, "https://"+canaryHost+"/cb", wave, seenRedir) {
-				candidates = append(candidates, av)
+			batch := adaptiveWAFPayloadsWave("redirect", spec, token, "https://"+canaryHost+"/cb", wave, seenRedir)
+			if len(batch) == 0 {
+				break
 			}
+			candidates = append(candidates, batch...)
 		}
 		for _, inj := range candidates {
 			st, _, hdr, _, derr := doSpecProbe(ctx, &noRedir, targetURL, param, inj, spec)

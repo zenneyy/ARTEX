@@ -286,8 +286,11 @@ type variantCandidate struct {
 }
 
 func variantCandidates(taskID int64, rootDomain string, simhash int64, techs []string, srcAssetID int64) []variantCandidate {
-	capMax := EffectiveCapabilityProfile(taskID).VariantFanoutMax
-	if capMax <= 0 {
+	capProf := EffectiveCapabilityProfile(taskID)
+	capMax := capProf.VariantFanoutMax
+	if capProf.IsKnobUnlimited(capMax) {
+		capMax = 1000
+	} else if capMax <= 0 {
 		capMax = 5
 	}
 	var cands []variantCandidate

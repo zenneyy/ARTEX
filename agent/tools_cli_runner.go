@@ -163,56 +163,110 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				outText = res.Output
 			}
 
-			// Detect live WAF / 429 rate-limit signals in CLI output and adapt automatically
+			// Detect live WAF / 429 rate-limit signals in CLI output and adapt automatically up to CLIEvasiveRetries
 			lowOut := strings.ToLower(outText)
 			adapted := false
-			if strings.Contains(lowOut, "429") || strings.Contains(lowOut, "too many requests") || strings.Contains(lowOut, "403 forbidden") || strings.Contains(lowOut, "waf") {
-				adapted = true
-				fc := ClassifyFailureCatchAll(0, nil, outText, true)
-				if fc.Class == FailNone || fc.Class == FailUnclassifiedBarrier {
-					fc = FailureClassification{
-						Class:     FailWAFBlock,
-						WAFVendor: hostIntel.KnownWAF,
-						Pivots:    []string{"rotate_egress", "evasive_rate_limit", "tamper_retry"},
-						Directive: "CLI scanner " + toolName + " hit WAF/429 rate limiting; rotating egress and retrying with evasive throttling.",
-					}
+			hasBlockSignal := func(lo string) bool {
+				return strings.Contains(lo, "429") || strings.Contains(lo, "too many requests") || strings.Contains(lo, "403 forbidden") || strings.Contains(lo, "waf")
+			}
+			if hasBlockSignal(lowOut) {
+				unlimitedCLI := capProf.IsKnobUnlimited(capProf.CLIEvasiveRetries)
+				maxRetries := capProf.CLIEvasiveRetries
+				if !unlimitedCLI && maxRetries <= 0 {
+					maxRetries = 1
 				}
-				tb.RecordFailure(fc)
-				tb.RecordAttemptOutcome(AttemptOutcome{
-					Host:            host,
-					WAFVendor:       fc.WAFVendor,
-					EndpointPattern: scopeURL,
-					ToolName:        "cli_" + toolName,
-					Class:           fc.Class,
-					Success:         false,
-					Technique:       "cli_default",
-					IdentityProfile: prof.ID,
-					Directive:       fc.Directive,
-					ErrorSample:     outText,
-				})
-				_ = triggerEgressRotate(t.taskID, host, "cli_"+toolName+"_blocked")
-				rotProf := opsec.RotateTargetProfile(t.taskID, host)
-				retryEnv := t.buildCLIProxyEnvForProfile(rotProf)
-				evPlan := applyStealthToCLIPlan(RecommendAdaptiveCLIParams(host, scopeURL, tb), capProf)
-				evPlan.WAFEvasive = true
-				retryArgs := buildCLIArgsWithPlanAndStealth(toolName, target, rotProf.UserAgent, evPlan, capProf, safeExtra)
-				if retryRes, rerr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-					Program:    binPath,
-					Args:       retryArgs,
-					Env:        retryEnv,
-					WorkingDir: t.runDir,
-					Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
-				}); rerr == nil && retryRes != nil && len(retryRes.Output) > 0 {
+				stallCutoff := capProf.Protection.UnlimitedStallCutoff
+				if stallCutoff <= 0 {
+					stallCutoff = 4
+				}
+				prevSig := ""
+				zeroProgressStreak := 0
+				for attempt := 0; (unlimitedCLI || attempt < maxRetries) && attempt < 32; attempt++ {
+					if ctx.Err() != nil || IsHostAuthLocked(t.taskID, host) {
+						break
+					}
+					adapted = true
+					fc := ClassifyFailureCatchAll(0, nil, outText, true)
+					if fc.Class == FailNone || fc.Class == FailUnclassifiedBarrier {
+						cls := FailWAFBlock
+						if strings.Contains(lowOut, "429") || strings.Contains(lowOut, "too many requests") {
+							cls = FailRateLimited
+						}
+						fc = FailureClassification{
+							Class:     cls,
+							WAFVendor: hostIntel.KnownWAF,
+							Pivots:    []string{"rotate_egress", "evasive_rate_limit", "tamper_retry"},
+							Directive: "CLI scanner " + toolName + " hit WAF/429 rate limiting; rotating egress and retrying with evasive throttling.",
+						}
+					}
+					sigStatus := 403
+					if fc.Class == FailRateLimited {
+						sigStatus = 429
+					}
+					RecordTargetGuardSignal(t.taskID, host, sigStatus, fc.Class, fc.RetryAfterSec, outText)
+					tb.RecordFailure(fc)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						WAFVendor:       fc.WAFVendor,
+						EndpointPattern: scopeURL,
+						ToolName:        "cli_" + toolName,
+						Class:           fc.Class,
+						Success:         false,
+						Technique:       fmt.Sprintf("cli_adaptive_wave_%d", attempt),
+						IdentityProfile: prof.ID,
+						Directive:       fc.Directive,
+						ErrorSample:     outText,
+					})
+					_ = WaitTargetGuard(ctx, t.taskID, scopeURL)
+					_ = triggerEgressRotate(t.taskID, host, "cli_"+toolName+"_blocked")
+					rotProf := opsec.RotateTargetProfile(t.taskID, host)
+					retryEnv := t.buildCLIProxyEnvForProfile(rotProf)
+					evPlan := applyStealthToCLIPlan(RecommendAdaptiveCLIParams(host, scopeURL, tb), capProf)
+					evPlan.WAFEvasive = true
+					retryArgs := buildCLIArgsWithPlanAndStealth(toolName, target, rotProf.UserAgent, evPlan, capProf, safeExtra)
+					retryRes, rerr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+						Program:    binPath,
+						Args:       retryArgs,
+						Env:        retryEnv,
+						WorkingDir: t.runDir,
+						Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
+					})
+					if rerr != nil || retryRes == nil || len(retryRes.Output) == 0 {
+						zeroProgressStreak++
+						if unlimitedCLI && zeroProgressStreak >= stallCutoff {
+							break
+						}
+						continue
+					}
 					outText = retryRes.Output
 					res = retryRes
 					err = rerr
-					rLow := strings.ToLower(retryRes.Output)
-					if !strings.Contains(rLow, "429") && !strings.Contains(rLow, "too many requests") && !strings.Contains(rLow, "403 forbidden") {
+					lowOut = strings.ToLower(retryRes.Output)
+					if !hasBlockSignal(lowOut) {
+						RecordTargetGuardSuccess(t.taskID, host)
 						tb.RecordBreakthrough(host, fc.WAFVendor, scopeURL, "cli_"+toolName, "cli_evasive_retry", "", "", "", t.egressProxy, rotProf.ID)
+						break
+					}
+					sigSample := lowOut
+					if len(sigSample) > 256 {
+						sigSample = sigSample[:256]
+					}
+					curSig := fmt.Sprintf("%d:%d:%s", retryRes.ExitCode, len(lowOut), sigSample)
+					if curSig == prevSig {
+						zeroProgressStreak++
+					} else {
+						prevSig = curSig
+						zeroProgressStreak = 0
+					}
+					if unlimitedCLI && zeroProgressStreak >= stallCutoff {
+						break
 					}
 				}
-			} else if err == nil && (initialEvasive || hostIntel.ConsecutiveBlocks > 0) {
-				tb.RecordBreakthrough(host, hostIntel.KnownWAF, scopeURL, "cli_"+toolName, "cli_evasive_warm", "", "", "", t.egressProxy, prof.ID)
+			} else if err == nil {
+				RecordTargetGuardSuccess(t.taskID, host)
+				if initialEvasive || hostIntel.ConsecutiveBlocks > 0 {
+					tb.RecordBreakthrough(host, hostIntel.KnownWAF, scopeURL, "cli_"+toolName, "cli_evasive_warm", "", "", "", t.egressProxy, prof.ID)
+				}
 			}
 
 			ingested, _ := t.processCLIScanOutput(ctx, toolName, outText, in.AssetID)
@@ -371,15 +425,9 @@ func (t *ToolSet) cliNativeFailover(ctx context.Context, toolName, scopeURL stri
 		return jsonResult(map[string]any{"status": "failover_error", "tool": toolName, "error": err.Error()})
 	}
 	capProf := EffectiveCapabilityProfile(t.taskID)
-	spec := validators.TargetSpec{
-		WAFVendor:        hostIntel.KnownWAF,
-		AdaptiveWAFWaves: capProf.ValidatorWAFWaves,
-		AdaptiveCSPWaves: capProf.ValidatorCSPWaves,
-		DOMCandidates:    capProf.ValidatorDOMCandidates,
-		RateRetryLimit:   capProf.ValidatorRateRetries,
-		BackoffMaxMs:     capProf.ValidatorBackoffMaxMs,
-		StealthMode:      capProf.StealthMode,
-	}
+	var spec validators.TargetSpec
+	spec.WAFVendor = hostIntel.KnownWAF
+	ApplyCapabilityToTargetSpec(&spec, capProf)
 	tok := validators.NewToken()
 	findings := []map[string]any{}
 	recordHit := func(r *validators.Result, pClass PrimitiveClass) {

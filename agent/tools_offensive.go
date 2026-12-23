@@ -1074,6 +1074,9 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				fc := ClassifyFailureCatchAll(resp.StatusCode, respHeaders, fcSample, allowCatchAll)
 				if fc.Class != FailNone {
 					outRes["block_classification"] = fc
+					if RecordTargetGuardSignal(t.taskID, reqHost, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyPreview) {
+						outRes["auth_lockout_guard_tripped"] = true
+					}
 					tb.RecordFailure(fc)
 					tb.RecordAttemptOutcome(AttemptOutcome{
 						Host:            reqHost,
@@ -1102,6 +1105,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 						}
 					}
 				} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					RecordTargetGuardSuccess(t.taskID, reqHost)
 					sum := tb.QueryHostIntelligence(reqHost, epPath)
 					if sum.ConsecutiveBlocks > 0 {
 						tb.RecordBreakthrough(reqHost, sum.KnownWAF, epPath, "http_request", method+" "+ctSent+" "+hdrTrick, "", ctSent, hdrTrick, proxyURL, prof.ID)
@@ -3271,17 +3275,24 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 
 			anomalies := []Anomaly{}
 			capProf := EffectiveCapabilityProfile(t.taskID)
+			unlimitedWAFWaves := capProf.IsKnobUnlimited(capProf.FuzzParamWaves)
 			maxWAFWaves := capProf.FuzzParamWaves
-			if maxWAFWaves <= 0 {
+			if !unlimitedWAFWaves && maxWAFWaves <= 0 {
 				maxWAFWaves = 1
 			}
+			unlimitedWaveSize := capProf.IsKnobUnlimited(capProf.FuzzParamWaveSize)
 			waveBudget := capProf.FuzzParamWaveSize
-			if waveBudget <= 0 {
+			if !unlimitedWaveSize && waveBudget <= 0 {
 				waveBudget = 96
 			}
+			unlimitedRateRetries := capProf.IsKnobUnlimited(capProf.FuzzParamRateRetries)
 			maxRateRetries := capProf.FuzzParamRateRetries
-			if maxRateRetries <= 0 {
+			if !unlimitedRateRetries && maxRateRetries <= 0 {
 				maxRateRetries = 1
+			}
+			stallCutoff := capProf.Protection.UnlimitedStallCutoff
+			if stallCutoff <= 0 {
+				stallCutoff = 4
 			}
 			wafWavesUsed := 0
 			lastBypassTrigger := ""
@@ -3422,6 +3433,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 
 				if resp.StatusCode == 429 {
 					fHost := extractHostFromRawURL(targetURL)
+					authLocked := RecordTargetGuardSignal(t.taskID, targetURL, 429, FailRateLimited, 0, rawBody)
 					tb.RecordAttemptOutcome(AttemptOutcome{
 						Host:            fHost,
 						EndpointPattern: targetURL,
@@ -3445,12 +3457,17 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					case <-ctx.Done():
 					case <-time.After(time.Duration(waitMs) * time.Millisecond):
 					}
-					if rateRetriesByKey[payloadDesc] < maxRateRetries {
+					_ = WaitTargetGuard(ctx, t.taskID, targetURL)
+					maxRatePerKey := maxRateRetries
+					if unlimitedRateRetries {
+						maxRatePerKey = min(max(stallCutoff*4, 12), 50)
+					}
+					if !authLocked && rateRetriesByKey[payloadDesc] < maxRatePerKey {
 						rateRetriesByKey[payloadDesc]++
 						mutations = append(mutations, p)
 						continue
 					}
-				} else if (resp.StatusCode == 403 || resp.StatusCode == 406) && wafWavesUsed < maxWAFWaves && baseStatus != 403 && baseStatus != 406 {
+				} else if (resp.StatusCode == 403 || resp.StatusCode == 406) && (unlimitedWAFWaves || wafWavesUsed < maxWAFWaves) && baseStatus != 403 && baseStatus != 406 {
 					wafWavesUsed++
 					waveAdded := 0
 					hdrMap := map[string]string{}
@@ -3460,6 +3477,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						}
 					}
 					fc := ClassifyFailure(resp.StatusCode, hdrMap, rawBody)
+					authLocked := RecordTargetGuardSignal(t.taskID, targetURL, resp.StatusCode, fc.Class, fc.RetryAfterSec, rawBody)
 					lastBypassTrigger = fc.WAFVendor
 					fHost := extractHostFromRawURL(targetURL)
 					tb.RecordAttemptOutcome(AttemptOutcome{
@@ -3474,7 +3492,11 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						IdentityProfile: opsec.ActiveProfileForTarget(t.taskID, fHost).ID,
 						ErrorSample:     fmt.Sprintf("HTTP %d (%s)", resp.StatusCode, fc.WAFVendor),
 					})
-					if wafWavesUsed >= 2 {
+					if authLocked {
+						unlimitedWAFWaves = false
+						maxWAFWaves = wafWavesUsed
+					}
+					if wafWavesUsed >= 2 && !authLocked {
 						_ = opsec.RotateTargetProfile(t.taskID, fHost)
 					}
 					vendor := fc.WAFVendor
@@ -3482,13 +3504,16 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						vendor = "generic"
 					}
 					for _, cls := range []string{"sqli", "xss", "rce", "traversal", "ssrf", "deserialization", "prototype_pollution", "crlf"} {
+						if authLocked {
+							break
+						}
 						for _, cand := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
 							VulnClass: cls,
 							WAFVendor: vendor,
 							StackHint: stackHint,
 							BaseValue: args.BaseValue,
 						}) {
-							if waveAdded >= waveBudget {
+							if !unlimitedWaveSize && waveAdded >= waveBudget {
 								break
 							}
 							if !seenAdaptive[cand.Payload] {
@@ -3497,7 +3522,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 								waveAdded++
 							}
 							for _, enc := range []string{"double_url", "chunked_comment", "unicode_fullwidth", "html_entity_dec", "url_case_mix"} {
-								if waveAdded >= waveBudget {
+								if !unlimitedWaveSize && waveAdded >= waveBudget {
 									break
 								}
 								encP := payload.TransformWebPayload(cand.Payload, enc)
@@ -3509,25 +3534,32 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 							}
 						}
 					}
-				} else if wafWavesUsed > 0 && lastBypassTrigger != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.StatusCode != 403 {
-					hdrMap := map[string]string{}
-					for hk, hv := range respHeaders {
-						if len(hv) > 0 {
-							hdrMap[hk] = hv[0]
-						}
+					if waveAdded == 0 {
+						unlimitedWAFWaves = false
+						maxWAFWaves = wafWavesUsed
 					}
-					if softFC := ClassifyFailure(resp.StatusCode, hdrMap, rawBody); softFC.Class == FailNone {
-						fHost := extractHostFromRawURL(targetURL)
-						hdrTrick := ""
-						for _, hk := range []string{"X-Original-URL", "X-Rewrite-URL", "X-Forwarded-For", "X-HTTP-Method-Override"} {
-							if v := req.Header.Get(hk); v != "" {
-								hdrTrick = hk + ": " + v
-								break
+				} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					RecordTargetGuardSuccess(t.taskID, targetURL)
+					if wafWavesUsed > 0 && lastBypassTrigger != "" && resp.StatusCode != 403 {
+						hdrMap := map[string]string{}
+						for hk, hv := range respHeaders {
+							if len(hv) > 0 {
+								hdrMap[hk] = hv[0]
 							}
 						}
-						tb.RecordBreakthrough(fHost, lastBypassTrigger, targetURL, "fuzz_param", payloadDesc, "", req.Header.Get("Content-Type"), hdrTrick, t.egressProxy, opsec.ActiveProfileForTarget(t.taskID, fHost).ID)
-					} else {
-						tb.RecordFailure(softFC)
+						if softFC := ClassifyFailure(resp.StatusCode, hdrMap, rawBody); softFC.Class == FailNone {
+							fHost := extractHostFromRawURL(targetURL)
+							hdrTrick := ""
+							for _, hk := range []string{"X-Original-URL", "X-Rewrite-URL", "X-Forwarded-For", "X-HTTP-Method-Override"} {
+								if v := req.Header.Get(hk); v != "" {
+									hdrTrick = hk + ": " + v
+									break
+								}
+							}
+							tb.RecordBreakthrough(fHost, lastBypassTrigger, targetURL, "fuzz_param", payloadDesc, "", req.Header.Get("Content-Type"), hdrTrick, t.egressProxy, opsec.ActiveProfileForTarget(t.taskID, fHost).ID)
+						} else {
+							tb.RecordFailure(softFC)
+						}
 					}
 				}
 

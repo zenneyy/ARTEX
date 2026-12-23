@@ -219,7 +219,7 @@ def generate_attack_vectors(
                     "payloads": {str(pos_idx): p},
                     "rendered": render_template(parts, vals),
                 })
-                if len(vectors) >= max_requests:
+                if max_requests > 0 and len(vectors) >= max_requests:
                     return baselines, vectors
     elif mode_norm in ("battering_ram", "batteringram"):
         for p in resolved_sets[0]:
@@ -230,7 +230,7 @@ def generate_attack_vectors(
                 "payloads": {str(i): p for i in range(num_pos)},
                 "rendered": render_template(parts, vals),
             })
-            if len(vectors) >= max_requests:
+            if max_requests > 0 and len(vectors) >= max_requests:
                 return baselines, vectors
     elif mode_norm == "pitchfork":
         effective = [resolved_sets[i] if i < len(resolved_sets) else resolved_sets[-1] for i in range(num_pos)]
@@ -242,10 +242,11 @@ def generate_attack_vectors(
                 "payloads": {str(i): v for i, v in enumerate(vals)},
                 "rendered": render_template(parts, vals),
             })
-            if len(vectors) >= max_requests:
+            if max_requests > 0 and len(vectors) >= max_requests:
                 return baselines, vectors
     elif mode_norm in ("cluster_bomb", "clusterbomb"):
         effective = [resolved_sets[i] if i < len(resolved_sets) else resolved_sets[-1] for i in range(num_pos)]
+        cluster_safety_cap = max_requests if max_requests > 0 else 100000
         for combo in itertools.product(*effective):
             vals = list(combo)
             vectors.append({
@@ -254,7 +255,7 @@ def generate_attack_vectors(
                 "payloads": {str(i): v for i, v in enumerate(vals)},
                 "rendered": render_template(parts, vals),
             })
-            if len(vectors) >= max_requests:
+            if len(vectors) >= cluster_safety_cap:
                 return baselines, vectors
     else:
         raise ValueError(f"Unsupported attack_mode '{mode}'. Use sniper, battering_ram, pitchfork, or cluster_bomb.")
@@ -504,14 +505,39 @@ def run_intruder_attack(config: dict) -> dict:
     oob_domain = str(config.get("oob_domain", "") or "")
     transform = config.get("transforms") or config.get("transform", "none") or "none"
     use_http2 = bool(config.get("use_http2", False) or str(config.get("http_version", "")).startswith("2"))
-    env_max_req = max(1, min(int(os.environ.get("ARTEX_INTRUDER_MAX_REQUESTS") or 2000), 5000))
-    max_requests = max(1, min(int(config.get("max_requests") or env_max_req), env_max_req))
+    env_raw_req = os.environ.get("ARTEX_INTRUDER_MAX_REQUESTS")
+    if env_raw_req is not None and env_raw_req.strip() != "":
+        try:
+            env_max_req = max(0, int(env_raw_req.strip()))
+        except Exception:
+            env_max_req = 2000
+    else:
+        env_max_req = 2000
+    cfg_raw_req = config.get("max_requests")
+    if cfg_raw_req is not None and str(cfg_raw_req).strip() != "":
+        cfg_req_int = max(0, int(cfg_raw_req))
+        if cfg_req_int == 0:
+            max_requests = 0
+        elif env_max_req == 0:
+            max_requests = cfg_req_int
+        else:
+            max_requests = min(cfg_req_int, env_max_req)
+    else:
+        max_requests = env_max_req
     workers = max(1, min(int(config.get("workers") or 4), 12))
     stealth_mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
     stealth_max_conc = int(os.environ.get("ARTEX_STEALTH_MAX_CONCURRENT") or 0)
     if stealth_max_conc > 0:
         workers = min(workers, stealth_max_conc)
-    rate_retries = max(1, min(int(os.environ.get("ARTEX_INTRUDER_RATE_RETRIES") or 5), 10))
+    stall_cutoff = max(1, int(os.environ.get("ARTEX_STALL_CUTOFF") or 4))
+    env_rate_raw = os.environ.get("ARTEX_INTRUDER_RATE_RETRIES")
+    if env_rate_raw is not None and env_rate_raw.strip() == "0":
+        rate_retries = max(stall_cutoff * 4, 16)
+    else:
+        rate_retries = max(1, int(env_rate_raw or 5))
+    auth_lockout_guard = (os.environ.get("ARTEX_AUTH_LOCKOUT_GUARD") or "0").strip() == "1"
+    lockout_re = re.compile(r"(account.{0,12}(locked|suspended|disabled)|locked\s+out|too\s+many\s+(failed\s+)?(login\s+)?attempts|exceeded\s+maximum\s+login|verify\s+you\s+are\s+human|please\s+complete\s+(the\s+)?captcha)", re.IGNORECASE)
+    lockout_abort = threading.Event()
     delay_ms = max(0, min(int(config.get("delay_ms") or 0), 15000))
     if stealth_mode != "off":
         try:
@@ -571,16 +597,36 @@ def run_intruder_attack(config: dict) -> dict:
                     time.sleep(wait)
                 last_send[0] = time.monotonic()
 
+        if lockout_abort.is_set():
+            return {
+                "index": idx, "position_index": vec["position_index"], "payloads": vec["payloads"],
+                "status_code": 0, "length": 0, "elapsed_ms": 0.0, "body_hash": "", "similarity_to_baseline": 1.0,
+                "reflected": [], "grep_hits": [], "interesting": False, "reasons": ["auth_lockout_guard_halt"],
+                "structural_sig": "0:lockout_halt", "body_snippet": "", "error": "aborted_by_auth_lockout_guard",
+            }
         resp = _send_single_probe(
             vec["rendered"], target_host, target_port, use_https,
             proxy_url=proxy_url, follow_redirects=follow_redirects,
             allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
         )
-        # Live mid-run adaptive reaction: AIMD pacing + capability-scaled 429 replay & encoding rotation on 403/406 WAF blocks
-        if resp["status_code"] == 429:
+        if auth_lockout_guard and (resp["status_code"] == 423 or lockout_re.search(resp.get("body", ""))):
+            lockout_abort.set()
+        # Live mid-run adaptive reaction: AIMD pacing + Retry-After + capability-scaled 429 replay & encoding rotation on 403/406 WAF blocks
+        if resp["status_code"] == 429 and not lockout_abort.is_set():
             for _retry in range(rate_retries):
+                if lockout_abort.is_set():
+                    break
+                ra_ms = 0.0
+                for hk, hv in (resp.get("headers") or {}).items():
+                    if hk.lower() == "retry-after":
+                        try:
+                            ra_ms = float(str(hv).strip()) * 1000.0
+                        except Exception:
+                            ra_ms = 0.0
+                        break
                 with rate_lock:
-                    dynamic_delay_ms[0] = min(float(stealth_backoff_max), max(float(stealth_backoff_min), dynamic_delay_ms[0] * 1.5 + 150.0))
+                    nxt = max(float(stealth_backoff_min), dynamic_delay_ms[0] * 1.5 + 150.0, ra_ms)
+                    dynamic_delay_ms[0] = min(float(stealth_backoff_max), nxt)
                 sleep_s = min(float(stealth_backoff_max) / 1000.0, dynamic_delay_ms[0] / 1000.0)
                 if jitter_pct > 0:
                     sleep_s *= random.uniform(0.8, 1.0 + jitter_pct / 100.0)
@@ -591,6 +637,9 @@ def run_intruder_attack(config: dict) -> dict:
                     allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
                 )
                 resp = replay_resp
+                if auth_lockout_guard and (resp["status_code"] == 423 or lockout_re.search(resp.get("body", ""))):
+                    lockout_abort.set()
+                    break
                 if resp["status_code"] != 429:
                     with adapt_lock:
                         if len(adapted_bypasses) < 40:
@@ -721,6 +770,7 @@ def run_intruder_attack(config: dict) -> dict:
         "positions_count": len(baselines_out),
         "baseline_values": baselines_out,
         "adapted_bypasses": adapted_bypasses,
+        "auth_lockout_triggered": lockout_abort.is_set(),
         "baseline": {
             "status_code": base_status,
             "length": base_len,

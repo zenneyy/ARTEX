@@ -42,12 +42,15 @@ type TargetSpec struct {
 	PreferredMethodOverride string // Optional X-HTTP-Method-Override trick for gateway bypass
 	PreferredContentType    string // Optional alternate Content-Type for parser differential bypass
 	HTTP11Fallback          bool   // Force HTTP/1.1 transport fallback when H2 parser/WAF differs
-	AdaptiveWAFWaves int    // Max adaptive WAF evasion waves (resolved from CapabilityProfile 1..20)
-	AdaptiveCSPWaves int    // Max adaptive CSP bypass waves
-	DOMCandidates    int    // Max distinct reflected candidates verified in headless DOM browser
-	RateRetryLimit   int    // Max 429 retries per probe
-	BackoffMaxMs     int    // Upper backoff clamp in milliseconds
-	StealthMode      string // off | balanced | strict
+	AdaptiveWAFWaves  int    // Max adaptive WAF evasion waves (resolved from CapabilityProfile)
+	AdaptiveCSPWaves  int    // Max adaptive CSP bypass waves
+	DOMCandidates     int    // Max distinct reflected candidates verified in headless DOM browser
+	UnlimitedWAFWaves bool   // Exhaust all unique generated WAF bypass encodings
+	UnlimitedCSPWaves bool   // Exhaust all unique generated CSP bypass gadgets
+	UnlimitedDOMCands bool   // Verify all discovered unescaped DOM candidates
+	RateRetryLimit    int    // Max 429 retries per probe
+	BackoffMaxMs      int    // Upper backoff clamp in milliseconds
+	StealthMode       string // off | balanced | strict
 }
 
 // Verdict 是一次验证的机器判定：pass=探针断言命中；warn=有部分信号但缺执行级
@@ -377,8 +380,8 @@ func doSpecProbe(ctx context.Context, client *http.Client, targetURL, param, pro
 	if rateRetries <= 0 {
 		rateRetries = 1
 	}
-	if rateRetries > 8 {
-		rateRetries = 8
+	if rateRetries > 200 {
+		rateRetries = 200
 	}
 	maxAttempts := 1 + rateRetries
 	for attempt := 0; attempt < maxAttempts; attempt++ {

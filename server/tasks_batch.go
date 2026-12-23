@@ -25,9 +25,10 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 		LLMProfileID   *int64 `json:"llm_profile_id"`
 		Autopilot       *bool              `json:"autopilot"`
 		TimeoutSeconds  int                `json:"timeout_seconds"`
-		ProgramProfile  *db.ProgramProfile `json:"program_profile,omitempty"`
-		CapabilityLevel *int               `json:"capability_level,omitempty"`
-		StealthMode     *string            `json:"stealth_mode,omitempty"`
+		ProgramProfile      *db.ProgramProfile        `json:"program_profile,omitempty"`
+		CapabilityLevel     *int                      `json:"capability_level,omitempty"`
+		CapabilityOverrides *db.CapabilityOverrides   `json:"capability_overrides,omitempty"`
+		StealthMode         *string                   `json:"stealth_mode,omitempty"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求格式错误")
@@ -42,10 +43,15 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 	capLevel := 0
 	if req.CapabilityLevel != nil {
 		if *req.CapabilityLevel < 0 || *req.CapabilityLevel > db.MaxCapabilityLevel {
-			writeErr(w, 400, "capability_level 必须在 0–20 之间")
+			writeErr(w, 400, "capability_level 必须在 0–22 之间（0=继承全局，21=Finite Max，22=Unlimited）")
 			return
 		}
 		capLevel = *req.CapabilityLevel
+	}
+	normOv, ovErr := db.NormalizeCapabilityOverrides(req.CapabilityOverrides)
+	if ovErr != nil {
+		writeErr(w, 400, "capability_overrides 非法: "+ovErr.Error())
+		return
 	}
 	stealthMode := ""
 	if req.StealthMode != nil {
@@ -98,10 +104,11 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 		}
 		t, err := s.m.CreateTaskWithOptions(desc, goal, db.TaskCreateOptions{
 			Name: strings.TrimSpace(it.Name), LLMProfileIDs: profiles,
-			TimeoutSeconds: timeout,
-			ProgramProfile: req.ProgramProfile,
-			CapabilityLevel: capLevel,
-			StealthMode:     stealthMode,
+			TimeoutSeconds:      timeout,
+			ProgramProfile:      req.ProgramProfile,
+			CapabilityLevel:     capLevel,
+			CapabilityOverrides: normOv,
+			StealthMode:         stealthMode,
 		})
 		if err != nil {
 			msg := err.Error()

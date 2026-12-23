@@ -177,13 +177,17 @@ type Engine struct {
 
 const maxBlockedAutoRecover = 16
 
-func (e *Engine) blockedAutoRecoverLimit(taskID string) int {
+func (e *Engine) blockedAutoRecoverLimit(taskID string) (int, bool) {
 	if tid, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64); err == nil && tid > 0 {
-		if v := agent.EffectiveCapabilityProfile(tid).MaxBlockedAutoRecover; v > 0 {
-			return v
+		capProf := agent.EffectiveCapabilityProfile(tid)
+		if capProf.IsKnobUnlimited(capProf.MaxBlockedAutoRecover) {
+			return 0, true
+		}
+		if capProf.MaxBlockedAutoRecover > 0 {
+			return capProf.MaxBlockedAutoRecover, false
 		}
 	}
-	return maxBlockedAutoRecover
+	return maxBlockedAutoRecover, false
 }
 
 // SetLLMCooldownResolver supplies the earliest recovering LLM profile timestamp from llmpool.Registry.
@@ -1417,9 +1421,14 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 						tb := agent.GetTaskBlackboard(taskIDInt)
 						snap := tb.ComputeSnapshot(rt.PG)
 						intents, _ := t.Store.ListByKind(db.KindIntent, 300)
-						maxChainAttempts := agent.EffectiveCapabilityProfile(taskIDInt).ChainBridgeAttempts
+						capProf := agent.EffectiveCapabilityProfile(taskIDInt)
+						maxChainAttempts := capProf.ChainBridgeAttempts
+						chainUnlimited := capProf.IsKnobUnlimited(maxChainAttempts)
+						if chainUnlimited && capProf.Protection.UnlimitedStallCutoff > 0 {
+							maxChainAttempts = capProf.Protection.UnlimitedStallCutoff
+						}
 						hasChainIntent := func(primID, summaryMarker, primName string) bool {
-							return hasActiveOrSettledChainIntent(intents, tb, primID, summaryMarker, primName, maxChainAttempts)
+							return hasActiveOrSettledChainIntent(intents, tb, primID, summaryMarker, primName, maxChainAttempts, chainUnlimited && capProf.Protection.UnlimitedStallCutoff == 0)
 						}
 						for _, ch := range snap.ReadyChains {
 							if tb.IsChainSettled(ch.GoalPrimitive.ID) || hasChainIntent(ch.GoalPrimitive.ID, "就绪利用链", ch.GoalPrimitive.Name) {
@@ -1474,12 +1483,21 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 					return
 				}
 				if bNodes, bErr := t.Store.ListByKind(db.KindIntent, 100); bErr == nil {
-					maxRecover := e.blockedAutoRecoverLimit(t.ID)
+					maxRecover, unlimitedRecover := e.blockedAutoRecoverLimit(t.ID)
+					tb := agent.GetTaskBlackboard(taskIDInt)
 					for _, bn := range bNodes {
-						if bn != nil && (bn.State == "blocked" || bn.State == "exhausted") && isRecoverableBlockedReason(bn.BlockedReason) && e.intentRecoverCount(bn) < maxRecover {
-							log.Printf("[goalless] task %s 存在可恢复阻塞意图 #%d (%s)，暂缓标 done", t.ID, bn.ID, bn.BlockedReason)
-							zeroIntentStreak++
-							return
+						if bn != nil && (bn.State == "blocked" || bn.State == "exhausted") && isRecoverableBlockedReason(bn.BlockedReason) {
+							if unlimitedRecover {
+								if _, stalled := tb.RecordClosedLoopProgress("goalless_recover:"+strconv.FormatInt(bn.ID, 10), bn.BlockedReason+"|"+intentTargetHost(bn, ""), false); !stalled {
+									log.Printf("[goalless] task %s 存在可恢复阻塞意图 #%d (%s · unlimited)，暂缓标 done", t.ID, bn.ID, bn.BlockedReason)
+									zeroIntentStreak++
+									return
+								}
+							} else if e.intentRecoverCount(bn) < maxRecover {
+								log.Printf("[goalless] task %s 存在可恢复阻塞意图 #%d (%s)，暂缓标 done", t.ID, bn.ID, bn.BlockedReason)
+								zeroIntentStreak++
+								return
+							}
 						}
 					}
 				}
@@ -2301,8 +2319,8 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 				cnt = ci
 			}
 		}
-		maxRecover := e.blockedAutoRecoverLimit(t.ID)
-		if cnt >= maxRecover {
+		maxRecover, unlimitedRecover := e.blockedAutoRecoverLimit(t.ID)
+		if !unlimitedRecover && cnt >= maxRecover {
 			continue
 		}
 
@@ -2310,6 +2328,12 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 		reason := strings.TrimSpace(n.BlockedReason)
 		if isExhausted && reason == "" {
 			reason = "exhausted_continue"
+		}
+		if unlimitedRecover && tb != nil {
+			sig := reason + "|" + host + "|" + string(tb.LatestFailureClassForHost(host))
+			if _, shouldYield := tb.RecordClosedLoopProgress(fmt.Sprintf("intent:%d", n.ID), sig, false); shouldYield {
+				continue
+			}
 		}
 		var steerMsg string
 		var targetSpecialist string
@@ -2464,8 +2488,8 @@ func (e *Engine) recoverBlockedIntents(ctx context.Context, t *Task) int64 {
 	return reopened
 }
 
-func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard, primID, summaryMarker, primName string, maxAttempts int) bool {
-	if maxAttempts <= 0 {
+func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard, primID, summaryMarker, primName string, maxAttempts int, unlimited bool) bool {
+	if !unlimited && maxAttempts <= 0 {
 		maxAttempts = 1
 	}
 	failCount := 0
@@ -2495,7 +2519,7 @@ func hasActiveOrSettledChainIntent(intents []*db.Node, tb *agent.TaskBlackboard,
 			failCount++
 		}
 	}
-	if failCount >= maxAttempts {
+	if !unlimited && failCount >= maxAttempts {
 		if tb != nil && primID != "" {
 			tb.MarkChainSettled(primID)
 		}

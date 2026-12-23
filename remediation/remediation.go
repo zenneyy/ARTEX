@@ -29,6 +29,8 @@ type PatchRequest struct {
 	FaultLine           int    `json:"fault_line,omitempty"`  // Exact line number where defect manifests
 	PrimitiveID         string `json:"primitive_id"`          // Associated Primitive ID to update
 	MaxRepairIterations int    `json:"max_repair_iterations"` // Max self-repair attempts (default 3)
+	Unlimited           bool   `json:"unlimited,omitempty"`   // Convergence-driven unlimited iterations with stall cutoff
+	StallCutoff         int    `json:"stall_cutoff,omitempty"`
 	ApplyToDisk         bool   `json:"apply_to_disk"`         // Whether to apply dual-verified patch to host workspace
 	OutDir              string `json:"out_dir,omitempty"`     // Directory for output patch files
 	CorpusDir           string `json:"corpus_dir,omitempty"`  // Optional corpus dir to drive post-PoV differential fuzz feedback
@@ -184,8 +186,18 @@ func (e *RemediationEngine) SynthesizePatch(ctx context.Context, sourceFile stri
 //   - Criterion 1: Runs PoVScript. MUST FAIL (PoV neutralized).
 //   - Atomic commit on success if ApplyToDisk=true, otherwise atomic rollback.
 func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchRequest) (*PatchReceipt, error) {
+	unlimited := req.Unlimited && req.MaxRepairIterations == 0
 	maxIterations := req.MaxRepairIterations
-	if maxIterations <= 0 {
+	if unlimited {
+		sc := req.StallCutoff
+		if sc <= 0 {
+			sc = 4
+		}
+		maxIterations = sc * 6
+		if maxIterations < 30 {
+			maxIterations = 30
+		}
+	} else if maxIterations <= 0 {
 		maxIterations = 3
 	}
 
@@ -222,6 +234,28 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 	projDir := resolveProjectBuildRoot(req.SourceFile)
 
 	var lastRepairFeedback string
+	prevDiagDiffHash := ""
+	dupDiagDiffStreak := 0
+	shouldAbortUnlimitedStall := func(feedback, diff string) bool {
+		if !unlimited {
+			return false
+		}
+		normFB := feedback
+		if idx := strings.Index(normFB, "(iter "); idx >= 0 {
+			if end := strings.Index(normFB[idx:], ")"); end > 0 {
+				normFB = normFB[:idx] + "(iter _)" + normFB[idx+end+1:]
+			}
+		}
+		h := sha256.Sum256([]byte(normFB + "\x00" + diff))
+		sig := hex.EncodeToString(h[:])
+		if sig == prevDiagDiffHash {
+			dupDiagDiffStreak++
+		} else {
+			prevDiagDiffHash = sig
+			dupDiagDiffStreak = 0
+		}
+		return dupDiagDiffStreak >= 1
+	}
 	for iter := 1; iter <= maxIterations; iter++ {
 		receipt.IterationsUsed = iter
 		receipt.PoVNeutralized = false
@@ -273,7 +307,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		patchDiff = normalizeDiffPathForRoot(patchDiff, projDir, req.SourceFile)
 		if strings.TrimSpace(patchDiff) == "" {
 			lastRepairFeedback = fmt.Sprintf("EMPTY_PATCH_DIFF (iter %d): patch synthesizer produced an empty/no-op unified diff. Generate a non-empty unified diff fixing the root cause.", iter)
-			if iter == maxIterations {
+			if iter == maxIterations || shouldAbortUnlimitedStall(lastRepairFeedback, patchDiff) {
 				receipt.DualVerified = false
 				return receipt, nil
 			}
@@ -295,7 +329,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		if err != nil || stageRes == nil || (stageRes.HunksApplied == 0 && len(stageRes.FilesTouched) == 0) {
 			_ = e.TxManager().RollbackTransaction(tx.ID)
 			lastRepairFeedback = fmt.Sprintf("PATCH_STAGE_FAILURE (iter %d):\n%v\nEnsure unified diff headers match exact existing file paths and modify target code.", iter, err)
-			if iter == maxIterations {
+			if iter == maxIterations || shouldAbortUnlimitedStall(lastRepairFeedback, patchDiff) {
 				receipt.DualVerified = false
 				return receipt, nil
 			}
@@ -589,6 +623,10 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			lastRepairFeedback = "BENCHMARK_FAILED_ROLLBACK:\n" + receipt.BenchmarkOutput
 		}
 		_ = e.TxManager().RollbackTransaction(tx.ID)
+		if shouldAbortUnlimitedStall(lastRepairFeedback, patchDiff) {
+			receipt.DualVerified = false
+			return receipt, nil
+		}
 	}
 
 	receipt.DualVerified = false

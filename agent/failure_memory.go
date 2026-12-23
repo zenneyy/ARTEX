@@ -388,6 +388,9 @@ func (tb *TaskBlackboard) RecordAttemptOutcome(o AttemptOutcome) {
 				}
 			}
 		}
+		for k := range tb.closedLoopZeroNovelStreak {
+			tb.closedLoopZeroNovelStreak[k] = 0
+		}
 	} else {
 		entry.ConsecutiveBlocks++
 		if o.Technique != "" {

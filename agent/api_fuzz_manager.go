@@ -1003,16 +1003,30 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 	}
 	sess.mu.Unlock()
 
-	if needAuthRefresh {
+	capProf := EffectiveCapabilityProfile(sess.taskID)
+	host := extractHostFromRawURL(fullURL)
+	stallCutoff := capProf.Protection.UnlimitedStallCutoff
+	if stallCutoff <= 0 {
+		stallCutoff = 4
+	}
+	maxTotalRetries := capProf.APIFuzzMaxTotalRetries
+	unlimitedTotalRetries := capProf.IsKnobUnlimited(maxTotalRetries)
+	canTotalRetry := func() bool {
+		return (unlimitedTotalRetries && probe.RetryCount < max(stallCutoff*6, 24)) ||
+			(!unlimitedTotalRetries && probe.RetryCount < maxTotalRetries)
+	}
+	if needAuthRefresh && !IsHostAuthLocked(sess.taskID, host) {
 		checkpointAuthMu.RLock()
 		arFn := checkpointAuthRefreshHook
 		checkpointAuthMu.RUnlock()
 		if arFn != nil {
 			_ = arFn(ctx, sess.taskID)
 		}
-		capProf := EffectiveCapabilityProfile(sess.taskID)
-		if probe.AuthRetryCount < capProf.APIFuzzAuthRetries &&
-			probe.RetryCount < capProf.APIFuzzMaxTotalRetries &&
+		maxAuthRetries := capProf.APIFuzzAuthRetries
+		unlimitedAuthRetries := capProf.IsKnobUnlimited(maxAuthRetries)
+		if ((unlimitedAuthRetries && probe.AuthRetryCount < max(stallCutoff*2, 16)) ||
+			(!unlimitedAuthRetries && probe.AuthRetryCount < maxAuthRetries)) &&
+			canTotalRetry() &&
 			!strings.Contains(strings.ToLower(pathStr), "login") {
 			retryProbe := probe
 			retryProbe.AuthRetryCount++
@@ -1022,7 +1036,6 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 	}
 
-	capProf := EffectiveCapabilityProfile(sess.taskID)
 	anonHdrs := anonymizeResponseHeaders(resp.Header)
 	if len(respTrailer) > 0 {
 		if anonHdrs == nil {
@@ -1039,8 +1052,7 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 	}
 	fc := ClassifyFailure(resp.StatusCode, anonHdrs, bodyText)
-	host := extractHostFromRawURL(fullURL)
-	if sess.authFn == nil && capProf.StealthJitterPct > 0 {
+	if capProf.StealthJitterPct > 0 && sess.authFn == nil {
 		_ = WaitStealthJitter(ctx, sess.taskID, 0)
 	}
 	var tb *TaskBlackboard
@@ -1055,7 +1067,9 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 			break
 		}
 	}
-	if resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 429 || fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
+	authLocked := false
+	if resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 429 || resp.StatusCode == 423 || resp.StatusCode == 503 || fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
+		authLocked = RecordTargetGuardSignal(sess.taskID, host, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyText)
 		if tb != nil && fc.Class != FailNone {
 			tb.RecordFailure(fc)
 			tb.RecordAttemptOutcome(AttemptOutcome{
@@ -1072,19 +1086,21 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 				Directive:       fc.Directive,
 				ErrorSample:     bodyText,
 			})
-			if fc.Class == FailFingerprintBlock || strings.Contains(strings.ToLower(fc.WAFVendor), "cloudflare") || strings.Contains(strings.ToLower(fc.WAFVendor), "akamai") {
+			if !authLocked && (fc.Class == FailFingerprintBlock || strings.Contains(strings.ToLower(fc.WAFVendor), "cloudflare") || strings.Contains(strings.ToLower(fc.WAFVendor), "akamai")) {
 				_ = opsec.RotateTargetProfile(sess.taskID, host)
 			}
 		}
-		if sess.consecWAFBlocks.Add(1) >= 3 {
+		if !authLocked && sess.consecWAFBlocks.Add(1) >= 3 {
 			sess.consecWAFBlocks.Store(0)
 			if sess.taskID > 0 {
 				_ = triggerEgressRotate(sess.taskID, host, string(fc.Class))
 			}
 		}
-		if (resp.StatusCode == 403 || resp.StatusCode == 406 || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock) &&
-			probe.WAFRetryCount < capProf.APIFuzzWAFRetries &&
-			probe.RetryCount < capProf.APIFuzzMaxTotalRetries {
+		maxWAFRetries := capProf.APIFuzzWAFRetries
+		unlimitedWAFRetries := capProf.IsKnobUnlimited(maxWAFRetries)
+		if !authLocked && (resp.StatusCode == 403 || resp.StatusCode == 406 || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock) &&
+			((unlimitedWAFRetries && probe.WAFRetryCount < 8) || (!unlimitedWAFRetries && probe.WAFRetryCount < maxWAFRetries)) &&
+			canTotalRetry() {
 			retryProbe := probe
 			wafStage := retryProbe.WAFRetryCount
 			retryProbe.WAFRetryCount++
@@ -1162,8 +1178,10 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 				ErrorSample:     bodyText,
 			})
 		}
-		if probe.SchemaRetryCount < capProf.APIFuzzSchemaRetries &&
-			probe.RetryCount < capProf.APIFuzzMaxTotalRetries &&
+		maxSchemaRetries := capProf.APIFuzzSchemaRetries
+		unlimitedSchemaRetries := capProf.IsKnobUnlimited(maxSchemaRetries)
+		if ((unlimitedSchemaRetries && probe.SchemaRetryCount < max(stallCutoff, 6)) || (!unlimitedSchemaRetries && probe.SchemaRetryCount < maxSchemaRetries)) &&
+			canTotalRetry() &&
 			probe.Method != http.MethodGet && probe.Method != http.MethodHead {
 			retryProbe := probe
 			schemaStage := retryProbe.SchemaRetryCount
@@ -1219,6 +1237,7 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 			sess.enqueueProbe(retryProbe)
 		}
 	} else if 200 <= resp.StatusCode && resp.StatusCode < 300 {
+		RecordTargetGuardSuccess(sess.taskID, host)
 		hadBlocks := sess.consecWAFBlocks.Swap(0) > 0
 		if tb != nil {
 			intel := tb.QueryHostIntelligence(host, pathStr)
@@ -1252,7 +1271,11 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 			next = maxBackoffMs
 		}
 		sess.adaptiveDelayMs.Store(next)
-		if probe.RateRetryCount < capProf.APIFuzzRateRetries && probe.RetryCount < capProf.APIFuzzMaxTotalRetries {
+		maxRateRetries := capProf.APIFuzzRateRetries
+		unlimitedRateRetries := capProf.IsKnobUnlimited(maxRateRetries)
+		if !authLocked && !IsHostAuthLocked(sess.taskID, host) &&
+			((unlimitedRateRetries && probe.RateRetryCount < max(stallCutoff*4, 16)) || (!unlimitedRateRetries && probe.RateRetryCount < maxRateRetries)) &&
+			canTotalRetry() {
 			retryProbe := probe
 			retryProbe.RateRetryCount++
 			retryProbe.RetryCount++

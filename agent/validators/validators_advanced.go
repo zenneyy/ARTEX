@@ -256,10 +256,14 @@ func RunDeserialization(ctx context.Context, client *http.Client, targetURL, par
 		}
 	}
 	if wafBlocked {
-		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		maxWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		seenDeser := map[string]bool{}
 		for wave := 0; wave < maxWaves; wave++ {
-			for _, av := range adaptiveWAFPayloadsWave("deserialization", spec, token, "", wave, seenDeser) {
+			batch := adaptiveWAFPayloadsWave("deserialization", spec, token, "", wave, seenDeser)
+			if len(batch) == 0 {
+				break
+			}
+			for _, av := range batch {
 				pSpec := spec
 				if strings.HasPrefix(strings.TrimSpace(av), "{") || strings.HasPrefix(strings.TrimSpace(av), "[") {
 					pSpec = withBypassHeaders(spec, map[string]string{"Content-Type": "application/json; charset=utf-8"})
@@ -381,7 +385,7 @@ func RunPrototypePollution(ctx context.Context, client *http.Client, targetURL, 
 		}
 	}
 	if wafBlocked {
-		wafWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		wafWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		seenPP := map[string]bool{}
 		jsonVariants := []struct {
 			ct   string
@@ -551,11 +555,13 @@ func RunHTTPDesyncCRLF(ctx context.Context, client *http.Client, targetURL, para
 			"1%e5%98%8a%e5%98%8d" + canaryHdr + ": " + token: true,
 		}
 		crlfWAF := []string{"1%250d%250a" + canaryHdr + ": " + token, "1%e5%98%8a%e5%98%8d" + canaryHdr + ": " + token}
-		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		maxWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		for wave := 0; wave < maxWaves; wave++ {
-			for _, av := range adaptiveWAFPayloadsWave("crlf", spec, token, canaryHdr+": "+token, wave, seenCRLF) {
-				crlfWAF = append(crlfWAF, av)
+			batch := adaptiveWAFPayloadsWave("crlf", spec, token, canaryHdr+": "+token, wave, seenCRLF)
+			if len(batch) == 0 {
+				break
 			}
+			crlfWAF = append(crlfWAF, batch...)
 		}
 		for _, inj := range crlfWAF {
 			st, _, hdr, _, err := doSpecProbe(ctx, client, targetURL, param, inj, spec)

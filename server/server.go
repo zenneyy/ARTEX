@@ -139,6 +139,7 @@ type Server struct {
 	// (saving an unrelated profile, flipping a setting) must not erase what we
 	// learned about which backends are out of credit / rate-limited.
 	llmHealth *llmpool.Registry
+	llmPacer  *llmpool.Pacer
 
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
@@ -205,9 +206,11 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
-	if s.llmHealth != nil {
-		s.engine.SetLLMCooldownResolver(s.llmHealth.EarliestOpenUntil)
+		llmPacer:       llmpool.NewPacer(llmpool.PacerConfig{}),
+		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	s.applyProtectionConfig()
+	if s.llmHealth != nil || s.llmPacer != nil {
+		s.engine.SetLLMCooldownResolver(s.earliestLLMWaitUntil)
 	}
 	s.engine.SetPlannerRunSeconds(func() int { return s.agentRunSeconds("planner") })
 	rotateEgressFn := func(taskIDStr, targetHost, reason string) bool {
@@ -224,6 +227,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 					}
 				}
 			}
+		}
+		if allowedBurst, _ := agent.CheckEgressRotateBurst(tid, targetHost); !allowedBurst {
+			log.Printf("[egress-rotate] task=%d host=%s burst/cooldown active; pausing rotation to avoid exit IP burn (reason=%s)", tid, targetHost, reason)
+			return false
 		}
 		if strings.Contains(reason, "fingerprint") || strings.Contains(reason, "waf") || strings.Contains(reason, "403") || strings.Contains(reason, "406") || strings.Contains(reason, "200_") || strings.Contains(reason, "302_") || strings.Contains(reason, "interstitial") {
 			_ = agent.RotateTargetHTTPProfile(tid, targetHost)
@@ -253,6 +260,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 					rotated = true
 				}
 			}
+		}
+		if !rotated && targetHost != "" {
+			agent.MarkEgressPoolExhausted(tid, targetHost)
 		}
 		return rotated
 	}
@@ -313,6 +323,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			for _, idStr := range activeIDs {
 				rotateEgressFn(idStr, host, reason)
 				if tid, err := strconv.ParseInt(idStr, 10, 64); err == nil && tid > 0 {
+					agent.RecordTargetGuardSignal(tid, host, status, cls, 0, reason)
 					agent.GetTaskBlackboard(tid).RecordAttemptOutcome(agent.AttemptOutcome{
 						Host:        host,
 						WAFVendor:   wafVendor,
@@ -725,6 +736,20 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return m.pg.GlobalCapabilityLevel(), m.pg.GlobalStealthMode()
 		})
+		agent.SetGlobalCapabilityExtensions(
+			func() *db.CapabilityOverrides {
+				if m == nil || m.pg == nil {
+					return nil
+				}
+				return m.pg.GlobalCapabilityOverrides()
+			},
+			func() db.ProtectionGuardConfig {
+				if m == nil || m.pg == nil {
+					return db.DefaultProtectionGuardConfig(db.DefaultCapabilityLevel)
+				}
+				return m.pg.GlobalProtectionConfig()
+			},
+		)
 		agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
 		agent.SetKBStore(m.pg.KB())
 		if seeded, skipped, errs := m.pg.SeedKBPacks(s.skillDir); seeded > 0 || skipped > 0 || len(errs) > 0 {
@@ -886,7 +911,7 @@ func (s *Server) restoreTaskRuntimes() {
 						rt.SetWorkRoot(filepath.Join(m.dir, "tasks", fmt.Sprintf("%d", tid)))
 					}
 					// Ordered boot: hydrate Capability, ProgramProfile, BountyScopePolicy & event notifier BEFORE RestoreFromCheckpoint
-					agent.RegisterTaskCapability(tid, t.CapabilityLevel, t.StealthMode)
+					agent.RegisterTaskCapabilityWithOverrides(tid, t.CapabilityLevel, t.StealthMode, t.CapabilityOverrides)
 					if m.pg != nil {
 						if pp, found, perr := m.pg.GetTaskProgramProfile(t.ID); perr == nil && found && pp != nil {
 							agent.RegisterTaskProgramProfile(tid, pp)
@@ -1102,6 +1127,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Unlock()
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, 0, profName)
+		prov = llmpool.WrapWithPacer(s.llmPacer, 0, prov)
 	}
 	s.cfgMu.Lock()
 	s.llmDirect = prov
@@ -1308,11 +1334,12 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 		log.Printf("[engine] build provider for LLM profile %d failed: %v", id, err)
 		return nil, agent.Config{}, false
 	}
-	// Wrap with recorder, tagged with this profile's name.
+	// Wrap with recorder, tagged with this profile's name, plus anti-block pacer.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
 		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
+	prov = llmpool.WrapWithPacer(s.llmPacer, id, prov)
 	s.provCacheMu.Lock()
 	if generation != s.provCacheGen {
 		s.provCacheMu.Unlock()
@@ -1531,6 +1558,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/crs/burp/status", s.taskCRSBurpStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/crs/burp/sync-scope", s.taskCRSBurpSyncScope)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
+	mux.HandleFunc("PUT /api/tasks/{id}/capability", s.updateTaskCapability)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
@@ -2475,8 +2503,9 @@ type createTaskReq struct {
 	ProgramProfile    *db.ProgramProfile        `json:"program_profile,omitempty"`
 	Credentials       []createTaskCredentialReq `json:"credentials,omitempty"`
 	VerifyCredentials bool                      `json:"verify_credentials,omitempty"`
-	CapabilityLevel   *int                      `json:"capability_level,omitempty"` // 0/nil=inherit, 1..20 override
-	StealthMode       *string                   `json:"stealth_mode,omitempty"`     // inherit/""/off/balanced/strict
+	CapabilityLevel     *int                    `json:"capability_level,omitempty"` // 0/nil=inherit, 1..22 override
+	CapabilityOverrides *db.CapabilityOverrides `json:"capability_overrides,omitempty"`
+	StealthMode         *string                 `json:"stealth_mode,omitempty"` // inherit/""/off/balanced/strict
 }
 
 func (s *Server) getProgramTaxonomies(w http.ResponseWriter, _ *http.Request) {
@@ -2568,10 +2597,15 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	capLevel := 0
 	if req.CapabilityLevel != nil {
 		if *req.CapabilityLevel < 0 || *req.CapabilityLevel > db.MaxCapabilityLevel {
-			writeErr(w, 400, "capability_level 必须在 0–20 之间（0=继承全局）")
+			writeErr(w, 400, "capability_level 必须在 0–22 之间（0=继承全局，21=Finite Max，22=Unlimited）")
 			return
 		}
 		capLevel = *req.CapabilityLevel
+	}
+	normCapOv, ovErr := db.NormalizeCapabilityOverrides(req.CapabilityOverrides)
+	if ovErr != nil {
+		writeErr(w, 400, "capability_overrides 非法："+ovErr.Error())
+		return
 	}
 	stealthMode := ""
 	if req.StealthMode != nil {
@@ -2587,10 +2621,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
 		CoverageEnabled: req.CoverageEnabled,
-		InterceptRules:  interceptRules,
-		ProgramProfile:  req.ProgramProfile,
-		CapabilityLevel: capLevel,
-		StealthMode:     stealthMode,
+		InterceptRules:      interceptRules,
+		ProgramProfile:      req.ProgramProfile,
+		CapabilityLevel:     capLevel,
+		CapabilityOverrides: normCapOv,
+		StealthMode:         stealthMode,
 	})
 	if err != nil {
 		if errors.Is(err, db.ErrTaskCategoryInvalid) || errors.Is(err, db.ErrTaskCategoryNotFound) {
@@ -2648,6 +2683,63 @@ func (s *Server) validateTaskProfileIDs(ids []int64) error {
 		}
 	}
 	return nil
+}
+
+func (s *Server) updateTaskCapability(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	var req struct {
+		CapabilityLevel     *int            `json:"capability_level"`
+		StealthMode         *string         `json:"stealth_mode"`
+		CapabilityOverrides json.RawMessage `json:"capability_overrides"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "bad json: "+err.Error())
+		return
+	}
+	lvl := t.CapabilityLevel
+	if req.CapabilityLevel != nil {
+		if *req.CapabilityLevel < 0 || *req.CapabilityLevel > db.MaxCapabilityLevel {
+			writeErr(w, 400, "capability_level 必须在 0–22 之间（0=继承全局，21=Finite Max，22=Unlimited）")
+			return
+		}
+		lvl = *req.CapabilityLevel
+	}
+	stealth := t.StealthMode
+	if req.StealthMode != nil {
+		normSt, stErr := db.ValidateStealthModeInput(*req.StealthMode, true)
+		if stErr != nil {
+			writeErr(w, 400, stErr.Error())
+			return
+		}
+		stealth = normSt
+	}
+	rawOv := strings.TrimSpace(string(req.CapabilityOverrides))
+	updateOv := rawOv != ""
+	var ovPtr *db.CapabilityOverrides
+	if updateOv && rawOv != "null" && rawOv != "{}" {
+		var parsed db.CapabilityOverrides
+		if err := json.Unmarshal([]byte(rawOv), &parsed); err != nil {
+			writeErr(w, 400, "capability_overrides 格式错误: "+err.Error())
+			return
+		}
+		normOv, oerr := db.NormalizeCapabilityOverrides(&parsed)
+		if oerr != nil {
+			writeErr(w, 400, "capability_overrides 非法: "+oerr.Error())
+			return
+		}
+		ovPtr = normOv
+	}
+	updated, err := s.m.UpdateTaskCapability(t.ID, lvl, stealth, ovPtr, updateOv)
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	updated.Notify()
+	writeJSON(w, 200, taskDTO(updated, s.resolvedTaskStatus(updated)))
 }
 
 func (s *Server) updateTaskLLMProfiles(w http.ResponseWriter, r *http.Request) {
@@ -4454,6 +4546,11 @@ func (s *Server) settingsPayload() map[string]any {
 	pvCfg := s.loadPeakValleySettings()
 	pvResolvedTZ, pvLoc := resolvePeakLocation(pvCfg.Timezone)
 	now := time.Now()
+	gCapLvl := s.m.pg.GlobalCapabilityLevel()
+	gStealth := s.m.pg.GlobalStealthMode()
+	gOverrides := s.m.pg.GlobalCapabilityOverrides()
+	gProt := s.m.pg.GlobalProtectionConfig()
+	effGlobalCap := db.ResolveCapabilityProfileFull(gCapLvl, gStealth, gOverrides, &gProt)
 	return map[string]any{
 		"traffic_capture":          s.m.TrafficEnabled(),
 		"traffic_mode":             s.m.TrafficMode(),
@@ -4511,9 +4608,13 @@ func (s *Server) settingsPayload() map[string]any {
 		"auto_resume_on_restart":     s.autoResumeRestart(),
 		"egress_hint":                egressHint(s.m.pg),
 		"egress_port_map":            egressPortMap(s.m.pg),
-		"capability_level":           s.m.pg.GlobalCapabilityLevel(),
-		"stealth_mode":               s.m.pg.GlobalStealthMode(),
-		"capability_profile":         db.ResolveCapabilityProfile(s.m.pg.GlobalCapabilityLevel(), s.m.pg.GlobalStealthMode()),
+		"capability_level":           gCapLvl,
+		"capability_tier":            effGlobalCap.Tier,
+		"is_unlimited":               effGlobalCap.IsUnlimited,
+		"stealth_mode":               gStealth,
+		"capability_overrides":       gOverrides,
+		"capability_protection":      gProt,
+		"capability_profile":         effGlobalCap,
 	}
 }
 
@@ -4610,8 +4711,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		AutoResumeRestart      *bool    `json:"auto_resume_on_restart"`
 		EgressHint             *string  `json:"egress_hint"`
 		EgressPortMap          *string  `json:"egress_port_map"`
-		CapabilityLevel        *int     `json:"capability_level"`
-		StealthMode            *string  `json:"stealth_mode"`
+		CapabilityLevel      *int                      `json:"capability_level"`
+		StealthMode          *string                   `json:"stealth_mode"`
+		CapabilityOverrides  json.RawMessage           `json:"capability_overrides"`
+		CapabilityProtection *db.ProtectionGuardConfig `json:"capability_protection"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -4823,15 +4926,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	capOrProtChanged := false
 	if req.CapabilityLevel != nil {
 		if *req.CapabilityLevel < db.MinCapabilityLevel || *req.CapabilityLevel > db.MaxCapabilityLevel {
-			writeErr(w, 400, "capability_level 必须在 1–20 之间")
+			writeErr(w, 400, "capability_level 必须在 1–22 之间（21=Finite Max，22=Unlimited）")
 			return
 		}
 		if err := s.m.pg.SetGlobalCapabilityLevel(*req.CapabilityLevel); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		capOrProtChanged = true
 	}
 	if req.StealthMode != nil {
 		if _, stErr := db.ValidateStealthModeInput(*req.StealthMode, false); stErr != nil {
@@ -4842,6 +4947,36 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		capOrProtChanged = true
+	}
+	if rawOv := strings.TrimSpace(string(req.CapabilityOverrides)); rawOv != "" {
+		if rawOv == "null" || rawOv == "{}" {
+			if err := s.m.pg.SetGlobalCapabilityOverrides(nil); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		} else {
+			var parsed db.CapabilityOverrides
+			if err := json.Unmarshal([]byte(rawOv), &parsed); err != nil {
+				writeErr(w, 400, "capability_overrides 格式无效: "+err.Error())
+				return
+			}
+			if err := s.m.pg.SetGlobalCapabilityOverrides(&parsed); err != nil {
+				writeErr(w, 400, "capability_overrides 非法: "+err.Error())
+				return
+			}
+		}
+		capOrProtChanged = true
+	}
+	if req.CapabilityProtection != nil {
+		if err := s.m.pg.SetGlobalProtectionConfig(req.CapabilityProtection); err != nil {
+			writeErr(w, 400, "capability_protection 非法: "+err.Error())
+			return
+		}
+		capOrProtChanged = true
+	}
+	if capOrProtChanged {
+		s.applyProtectionConfig()
 		if pts, lErr := s.m.pg.ListTasks(); lErr == nil {
 			for _, pt := range pts {
 				if pt != nil && pt.ID > 0 {

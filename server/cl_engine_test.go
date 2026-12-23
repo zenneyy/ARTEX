@@ -66,21 +66,25 @@ func TestCL_HasActiveOrSettledChainIntentHandlesExhaustedAndStopped(t *testing.T
 	}
 	// With ChainBridgeAttempts > 1, a single exhausted/stopped attempt must NOT settle prematurely,
 	// nor falsely mark unrelated primitives settled; done always settles immediately.
-	if hasActiveOrSettledChainIntent(intents, tb, "g_exh", "利用链武器化", "test", 3) {
+	if hasActiveOrSettledChainIntent(intents, tb, "g_exh", "利用链武器化", "test", 3, false) {
 		t.Fatal("single exhausted attempt must not settle when ChainBridgeAttempts=3")
 	}
 	if tb.IsChainSettled("g_exh") || tb.IsChainSettled("g_stop") {
 		t.Fatal("must not mark g_exh/g_stop settled before reaching ChainBridgeAttempts")
 	}
-	if !hasActiveOrSettledChainIntent(intents, tb, "g_done", "利用链武器化", "test3", 3) || !tb.IsChainSettled("g_done") {
+	if !hasActiveOrSettledChainIntent(intents, tb, "g_done", "利用链武器化", "test3", 3, false) || !tb.IsChainSettled("g_done") {
 		t.Fatal("done intent must settle immediately")
 	}
-	// Once >= maxAttempts terminal failures accumulate, the chain settles cleanly.
+	// Once >= maxAttempts terminal failures accumulate, the chain settles cleanly in finite mode,
+	// while explicit unlimited=true without stall cutoff keeps retrying.
 	intents = append(intents,
 		&db.Node{ID: 4, State: "failed", Payload: json.RawMessage(`{"goal_primitive_id":"g_exh"}`)},
 		&db.Node{ID: 5, State: "stopped", Payload: json.RawMessage(`{"goal_primitive_id":"g_exh"}`)},
 	)
-	if !hasActiveOrSettledChainIntent(intents, tb, "g_exh", "利用链武器化", "test", 3) || !tb.IsChainSettled("g_exh") {
+	if hasActiveOrSettledChainIntent(intents, tb, "g_exh", "利用链武器化", "test", 0, true) {
+		t.Fatal("unlimited=true should not auto-settle after 3 failed attempts")
+	}
+	if !hasActiveOrSettledChainIntent(intents, tb, "g_exh", "利用链武器化", "test", 3, false) || !tb.IsChainSettled("g_exh") {
 		t.Fatal("expected g_exh to settle once terminal attempts reached ChainBridgeAttempts=3")
 	}
 	if tb.IsChainSettled("g_stop") {
@@ -155,4 +159,46 @@ func TestCL_SettingsAndTaskCapabilityStealthAPI(t *testing.T) {
 	if dto.EffectiveCapabilityLevel != 12 || dto.EffectiveStealthMode != "strict" || dto.CapabilityTier != "balanced" {
 		t.Fatalf("expected task override 12/strict, got %+v", dto)
 	}
+
+	// PUT /api/settings with Finite Max (21), overrides, and protection guard config; reject validator_rate_retries=0
+	wBadOv := httptest.NewRecorder()
+	s.putSettings(wBadOv, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"capability_overrides":{"validator_rate_retries":0}}`)))
+	if wBadOv.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when validator_rate_retries=0, got %d (%s)", wBadOv.Code, wBadOv.Body.String())
+	}
+
+	wFM := httptest.NewRecorder()
+	s.putSettings(wFM, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{
+		"capability_level":21,
+		"capability_overrides":{"intruder_max_requests":0,"bypass_probe_waves":12},
+		"capability_protection":{"provider_guard_mode":"on","target_ban_guard_mode":"auto","unlimited_stall_cutoff":6}
+	}`)))
+	if wFM.Code != http.StatusOK {
+		t.Fatalf("expected 200 setting Finite Max + overrides, got %d (%s)", wFM.Code, wFM.Body.String())
+	}
+	var gotFM map[string]any
+	if err := json.Unmarshal(wFM.Body.Bytes(), &gotFM); err != nil {
+		t.Fatal(err)
+	}
+	if int(gotFM["capability_level"].(float64)) != 21 || gotFM["capability_tier"] != "finite_max" {
+		t.Fatalf("expected Finite Max tier payload, got %+v", gotFM)
+	}
+
+	// Live update task to Unlimited (22) via PUT /api/tasks/{id}/capability
+	wCap := httptest.NewRecorder()
+	reqCap := httptest.NewRequest(http.MethodPut, "/api/tasks/"+dto.ID+"/capability", strings.NewReader(`{"capability_level":22,"stealth_mode":"balanced"}`))
+	reqCap.SetPathValue("id", dto.ID)
+	s.updateTaskCapability(wCap, reqCap)
+	if wCap.Code != http.StatusOK {
+		t.Fatalf("expected 200 on PUT /api/tasks/{id}/capability, got %d (%s)", wCap.Code, wCap.Body.String())
+	}
+	var dtoUnlim TaskDTO
+	if err := json.Unmarshal(wCap.Body.Bytes(), &dtoUnlim); err != nil {
+		t.Fatal(err)
+	}
+	if dtoUnlim.EffectiveCapabilityLevel != 22 || !dtoUnlim.IsUnlimited || dtoUnlim.CapabilityTier != "unlimited" || dtoUnlim.EffectiveStealthMode != "balanced" {
+		t.Fatalf("expected live Unlimited 22 + balanced task DTO, got %+v", dtoUnlim)
+	}
+	// Restore global overrides cleanly on exit
+	_, _ = m.pg.SetGlobalCapabilityOverrides(nil), m.pg.SetGlobalProtectionConfig(nil)
 }

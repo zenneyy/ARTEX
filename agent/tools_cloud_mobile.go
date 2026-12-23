@@ -1284,6 +1284,26 @@ func (t *ToolSet) mobileDynamicCrawlAndFuzz() actool.CoreTool {
 
 			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
 			if err != nil {
+				if t.taskID > 0 {
+					fc := ClassifyFailureCatchAll(0, nil, err.Error()+" "+string(out), true)
+					if fc.Class == FailNone {
+						fc = FailureClassification{
+							Class:     FailMobileHookBlocked,
+							Pivots:    []string{"adb_dumpsys_surface_fallback", "frida_gadget_repack"},
+							Directive: "mobile_dynamic_crawl_and_fuzz failed on AVD/device; inspect adb connectivity, package install flags, or pivot to Frida Gadget.",
+						}
+					}
+					tb := GetTaskBlackboard(t.taskID)
+					tb.RecordFailure(fc)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:        pkg,
+						ToolName:    "mobile_dynamic_crawl_and_fuzz",
+						Class:       fc.Class,
+						Success:     false,
+						Directive:   fc.Directive,
+						ErrorSample: err.Error(),
+					})
+				}
 				return jsonResult(map[string]any{"error": fmt.Sprintf("mobile_dynamic_crawl_and_fuzz failed: %v", err), "output": string(out)})
 			}
 			var res map[string]any
@@ -1293,6 +1313,30 @@ func (t *ToolSet) mobileDynamicCrawlAndFuzz() actool.CoreTool {
 			resolvedPkg, _ := res["package"].(string)
 			if resolvedPkg == "" {
 				resolvedPkg = pkg
+			}
+			if t.taskID > 0 {
+				tb := GetTaskBlackboard(t.taskID)
+				if errMsg, _ := res["error"].(string); strings.TrimSpace(errMsg) != "" {
+					fc := ClassifyFailureCatchAll(0, nil, errMsg, true)
+					if fc.Class == FailNone {
+						fc = FailureClassification{Class: FailMobileHookBlocked, Directive: errMsg}
+					}
+					tb.RecordFailure(fc)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:        resolvedPkg,
+						ToolName:    "mobile_dynamic_crawl_and_fuzz",
+						Class:       fc.Class,
+						Success:     false,
+						ErrorSample: errMsg,
+					})
+				} else {
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:      resolvedPkg,
+						ToolName:  "mobile_dynamic_crawl_and_fuzz",
+						Success:   true,
+						Technique: fmt.Sprintf("crawl_steps=%d", crawlSteps),
+					})
+				}
 			}
 			publishStepsToAndroidLiveBus(t.taskID, resolvedPkg, res["steps"])
 

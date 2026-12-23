@@ -94,6 +94,18 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 		var lastErr error
 		for i, m := range order {
 			wasAlreadyOpen := p.health.IsOpen(m.ID)
+			var probeRelease func()
+			if wasAlreadyOpen {
+				rel, ok := p.health.AcquireHalfOpenProbe(m.ID)
+				if !ok {
+					if lastErr == nil {
+						st := p.health.Get(m.ID)
+						lastErr = fmt.Errorf("profile %s cooling until %s (%s)", m.Name, st.OpenUntil.Format(time.RFC3339), st.LastError)
+					}
+					continue
+				}
+				probeRelease = rel
+			}
 			emitted := false
 			var failed error
 			for ev, err := range m.Prov.Stream(ctx, req) {
@@ -103,11 +115,20 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 				}
 				emitted = true
 				if !yield(ev, err) {
+					if probeRelease != nil {
+						probeRelease()
+					}
 					return // caller stopped consuming (cancel / early exit)
 				}
 				if err != nil {
+					if probeRelease != nil {
+						probeRelease()
+					}
 					return // terminal error already handed to the caller
 				}
+			}
+			if probeRelease != nil {
+				probeRelease()
 			}
 			if failed == nil {
 				p.health.Pass(m.ID)
@@ -145,7 +166,22 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 	var lastErr error
 	for i, m := range order {
 		wasAlreadyOpen := p.health.IsOpen(m.ID)
+		var probeRelease func()
+		if wasAlreadyOpen {
+			rel, ok := p.health.AcquireHalfOpenProbe(m.ID)
+			if !ok {
+				if lastErr == nil {
+					st := p.health.Get(m.ID)
+					lastErr = fmt.Errorf("profile %s cooling until %s (%s)", m.Name, st.OpenUntil.Format(time.RFC3339), st.LastError)
+				}
+				continue
+			}
+			probeRelease = rel
+		}
 		msg, sr, usage, err := m.Prov.Complete(ctx, req)
+		if probeRelease != nil {
+			probeRelease()
+		}
 		if err == nil {
 			p.health.Pass(m.ID)
 			return msg, sr, usage, nil

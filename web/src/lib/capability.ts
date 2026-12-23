@@ -1,11 +1,75 @@
 export type StealthMode = "off" | "balanced" | "strict";
 export type TaskStealthOverride = "inherit" | StealthMode;
-export type CapabilityTier = "fast" | "balanced" | "deep" | "max_crs";
+export type CapabilityTier = "fast" | "balanced" | "deep" | "max_crs" | "finite_max" | "unlimited";
+export type GuardMode = "auto" | "on" | "off";
+
+export const MIN_CAPABILITY_LEVEL = 1;
+export const MAX_SLIDER_CAPABILITY_LEVEL = 20;
+export const DEFAULT_CAPABILITY_LEVEL = 20;
+export const CAPABILITY_LEVEL_FINITE_MAX = 21;
+export const CAPABILITY_LEVEL_UNLIMITED = 22;
+export const MAX_CAPABILITY_LEVEL = 22;
+
+export interface ProtectionGuardConfig {
+  provider_guard_mode: GuardMode;
+  provider_guard_enabled: boolean;
+  provider_max_concurrent_calls: number;
+  provider_min_interval_ms: number;
+  provider_rate_cooldown_sec: number;
+  provider_jitter_pct: number;
+  provider_single_flight_probe: boolean;
+  unlimited_stall_cutoff: number;
+
+  target_ban_guard_mode: GuardMode;
+  target_ban_guard_enabled: boolean;
+  target_aimd_min_rps: number;
+  target_adaptive_pause_sec: number;
+  proxy_exhaust_cooldown_sec: number;
+  auth_lockout_guard: boolean;
+  frontier_pattern_max_repeats: number;
+}
+
+export type CapabilityKnobKey =
+  | "max_blocked_auto_recover"
+  | "chain_bridge_attempts"
+  | "fuzz_plateau_stages"
+  | "validator_waf_waves"
+  | "validator_csp_waves"
+  | "validator_dom_candidates"
+  | "validator_rate_retries"
+  | "validator_backoff_max_ms"
+  | "api_fuzz_max_total_retries"
+  | "api_fuzz_auth_retries"
+  | "api_fuzz_waf_retries"
+  | "api_fuzz_rate_retries"
+  | "api_fuzz_schema_retries"
+  | "fuzz_param_waves"
+  | "fuzz_param_wave_size"
+  | "fuzz_param_rate_retries"
+  | "intruder_max_requests"
+  | "intruder_rate_retries"
+  | "egress_rotations_burst"
+  | "crawler_max_pages"
+  | "crawler_max_depth"
+  | "crawler_auth_retries"
+  | "variant_fanout_max"
+  | "harness_compile_rounds"
+  | "remediation_repair_iters"
+  | "bypass_probe_waves"
+  | "payload_craft_max_limit"
+  | "patt_search_limit"
+  | "patch_outer_waves"
+  | "patch_oracle_probes"
+  | "cli_evasive_retries";
+
+export type CapabilityOverrides = Partial<Record<CapabilityKnobKey, number>>;
 
 export interface CapabilityProfile {
   level: number;
   tier: CapabilityTier;
   stealth_mode: StealthMode;
+  is_unlimited: boolean;
+
   max_blocked_auto_recover: number;
   chain_bridge_attempts: number;
   fuzz_plateau_stages: number;
@@ -26,22 +90,103 @@ export interface CapabilityProfile {
   intruder_rate_retries: number;
   egress_rotations_burst: number;
   crawler_max_pages: number;
+  crawler_max_depth: number;
   crawler_auth_retries: number;
+  variant_fanout_max: number;
   harness_compile_rounds: number;
   remediation_repair_iters: number;
+  bypass_probe_waves: number;
+  payload_craft_max_limit: number;
+  patt_search_limit: number;
+  patch_outer_waves: number;
+  patch_oracle_probes: number;
+  cli_evasive_retries: number;
+
   stealth_max_concurrent: number;
   stealth_max_rps: number;
   stealth_jitter_pct: number;
   stealth_backoff_min_ms: number;
   stealth_backoff_max_ms: number;
   stealth_suppress_brute: boolean;
+
+  protection: ProtectionGuardConfig;
 }
 
-export const DEFAULT_CAPABILITY_LEVEL = 20;
+export interface CapabilityKnobMeta {
+  key: CapabilityKnobKey;
+  label: string;
+  group: "loop" | "validator" | "api_fuzz" | "param_intruder" | "crawl_patch" | "bypass_cli";
+  minFinite: number;
+  maxFinite: number;
+  allowZero: boolean;
+  unit?: string;
+}
+
+export const CAPABILITY_KNOB_GROUP_LABELS: Record<CapabilityKnobMeta["group"], string> = {
+  loop: "闭环自愈、利用链与出口保护",
+  validator: "Validator 多波次自适应验证",
+  api_fuzz: "API Fuzz 状态机与重试",
+  param_intruder: "FuzzParam 与 Native Intruder",
+  crawl_patch: "爬虫、变体追踪、编译与修复",
+  bypass_cli: "Bypass Oracle、Payload 合成、Patch 雷达与 CLI",
+};
+
+export const CAPABILITY_KNOBS_META: CapabilityKnobMeta[] = [
+  { key: "max_blocked_auto_recover", label: "阻塞自动自愈轮次", group: "loop", minFinite: 1, maxFinite: 500, allowZero: true },
+  { key: "chain_bridge_attempts", label: "利用链假设桥接尝试", group: "loop", minFinite: 1, maxFinite: 200, allowZero: true },
+  { key: "fuzz_plateau_stages", label: "Fuzz 停滞逃逸阶数", group: "loop", minFinite: 1, maxFinite: 100, allowZero: true },
+  { key: "egress_rotations_burst", label: "每窗代理切换突发上限", group: "loop", minFinite: 1, maxFinite: 200, allowZero: false },
+
+  { key: "validator_waf_waves", label: "Validator WAF 自适应波次", group: "validator", minFinite: 1, maxFinite: 100, allowZero: true },
+  { key: "validator_csp_waves", label: "Validator CSP 绕过波次", group: "validator", minFinite: 1, maxFinite: 100, allowZero: true },
+  { key: "validator_dom_candidates", label: "DOM XSS 候选载荷数", group: "validator", minFinite: 1, maxFinite: 200, allowZero: true },
+  { key: "validator_rate_retries", label: "Validator 429 重试上限", group: "validator", minFinite: 1, maxFinite: 200, allowZero: false },
+  { key: "validator_backoff_max_ms", label: "Validator 最大退避", group: "validator", minFinite: 500, maxFinite: 300000, allowZero: false, unit: "ms" },
+
+  { key: "api_fuzz_max_total_retries", label: "API Fuzz 单探针总重试", group: "api_fuzz", minFinite: 1, maxFinite: 500, allowZero: true },
+  { key: "api_fuzz_auth_retries", label: "API Fuzz 鉴权刷新重试", group: "api_fuzz", minFinite: 1, maxFinite: 100, allowZero: false },
+  { key: "api_fuzz_waf_retries", label: "API Fuzz WAF 绕过重试", group: "api_fuzz", minFinite: 1, maxFinite: 200, allowZero: true },
+  { key: "api_fuzz_rate_retries", label: "API Fuzz 429 限速重试", group: "api_fuzz", minFinite: 1, maxFinite: 200, allowZero: false },
+  { key: "api_fuzz_schema_retries", label: "API Fuzz Schema 自修复", group: "api_fuzz", minFinite: 1, maxFinite: 100, allowZero: true },
+
+  { key: "fuzz_param_waves", label: "FuzzParam WAF 自适应波次", group: "param_intruder", minFinite: 1, maxFinite: 100, allowZero: true },
+  { key: "fuzz_param_wave_size", label: "FuzzParam 单波扩张载荷数", group: "param_intruder", minFinite: 8, maxFinite: 10000, allowZero: true },
+  { key: "fuzz_param_rate_retries", label: "FuzzParam 429 重试上限", group: "param_intruder", minFinite: 1, maxFinite: 200, allowZero: false },
+  { key: "intruder_max_requests", label: "Intruder 单次最大请求数", group: "param_intruder", minFinite: 10, maxFinite: 500000, allowZero: true },
+  { key: "intruder_rate_retries", label: "Intruder 429 重试上限", group: "param_intruder", minFinite: 1, maxFinite: 200, allowZero: false },
+
+  { key: "crawler_max_pages", label: "爬虫 / 状态图最大页面数", group: "crawl_patch", minFinite: 10, maxFinite: 100000, allowZero: true },
+  { key: "crawler_max_depth", label: "爬虫 / 状态图最大深度", group: "crawl_patch", minFinite: 1, maxFinite: 50, allowZero: true },
+  { key: "crawler_auth_retries", label: "爬虫 401 重登录上限", group: "crawl_patch", minFinite: 1, maxFinite: 50, allowZero: false },
+  { key: "variant_fanout_max", label: "同源变体自动扇出上限", group: "crawl_patch", minFinite: 1, maxFinite: 1000, allowZero: true },
+  { key: "harness_compile_rounds", label: "Harness 编译自修复轮次", group: "crawl_patch", minFinite: 1, maxFinite: 100, allowZero: true },
+  { key: "remediation_repair_iters", label: "补丁双验证修复迭代", group: "crawl_patch", minFinite: 1, maxFinite: 100, allowZero: true },
+
+  { key: "bypass_probe_waves", label: "Bypass Oracle 自适应探测波次", group: "bypass_cli", minFinite: 1, maxFinite: 50, allowZero: true },
+  { key: "payload_craft_max_limit", label: "Payload Crafter 合成上限", group: "bypass_cli", minFinite: 5, maxFinite: 2000, allowZero: true },
+  { key: "patt_search_limit", label: "PATT 语料检索条数上限", group: "bypass_cli", minFinite: 1, maxFinite: 50, allowZero: false },
+  { key: "patch_outer_waves", label: "Patch Execute 外层自适应波次", group: "bypass_cli", minFinite: 1, maxFinite: 50, allowZero: true },
+  { key: "patch_oracle_probes", label: "Patch Oracle 差分探针数", group: "bypass_cli", minFinite: 1, maxFinite: 100, allowZero: true },
+  { key: "cli_evasive_retries", label: "CLI / HexStrike WAF 绕过重试", group: "bypass_cli", minFinite: 1, maxFinite: 30, allowZero: true },
+];
+
+export const CAPABILITY_KNOB_MAP: Record<CapabilityKnobKey, CapabilityKnobMeta> = CAPABILITY_KNOBS_META.reduce(
+  (acc, item) => {
+    acc[item.key] = item;
+    return acc;
+  },
+  {} as Record<CapabilityKnobKey, CapabilityKnobMeta>,
+);
 
 export function normalizeGlobalCapabilityLevel(level: number): number {
   if (!Number.isFinite(level) || level <= 0) return DEFAULT_CAPABILITY_LEVEL;
-  if (level > 20) return 20;
+  if (level > MAX_CAPABILITY_LEVEL) return MAX_CAPABILITY_LEVEL;
+  return Math.round(level);
+}
+
+export function normalizeTaskCapabilityLevel(level: number): number {
+  if (!Number.isFinite(level) || level <= 0) return 0;
+  if (level > MAX_CAPABILITY_LEVEL) return MAX_CAPABILITY_LEVEL;
   return Math.round(level);
 }
 
@@ -49,6 +194,99 @@ export function normalizeStealthMode(raw?: string | null): StealthMode {
   const low = (raw ?? "").trim().toLowerCase();
   if (low === "balanced" || low === "strict") return low;
   return "off";
+}
+
+function normalizeGuardMode(raw?: string | null): GuardMode {
+  const low = (raw ?? "").trim().toLowerCase();
+  if (low === "on" || low === "off") return low;
+  return "auto";
+}
+
+function clampInt(v: number | undefined, minV: number, maxV: number, def: number): number {
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) return def;
+  const r = Math.round(v);
+  if (r < minV) return minV;
+  if (r > maxV) return maxV;
+  return r;
+}
+
+export function defaultProtectionGuardConfig(level: number): ProtectionGuardConfig {
+  const autoActive = level >= CAPABILITY_LEVEL_FINITE_MAX;
+  const maxConc = level === CAPABILITY_LEVEL_UNLIMITED ? 4 : 6;
+  const minInt = level === CAPABILITY_LEVEL_UNLIMITED ? 350 : 150;
+  return {
+    provider_guard_mode: "auto",
+    provider_guard_enabled: autoActive,
+    provider_max_concurrent_calls: maxConc,
+    provider_min_interval_ms: minInt,
+    provider_rate_cooldown_sec: 30,
+    provider_jitter_pct: 30,
+    provider_single_flight_probe: true,
+    unlimited_stall_cutoff: 8,
+
+    target_ban_guard_mode: "auto",
+    target_ban_guard_enabled: autoActive,
+    target_aimd_min_rps: 0.5,
+    target_adaptive_pause_sec: 25,
+    proxy_exhaust_cooldown_sec: 45,
+    auth_lockout_guard: true,
+    frontier_pattern_max_repeats: 8,
+  };
+}
+
+export function normalizeProtectionGuardConfig(level: number, input?: Partial<ProtectionGuardConfig> | null): ProtectionGuardConfig {
+  const def = defaultProtectionGuardConfig(level);
+  if (!input) return def;
+  const pMode = input.provider_guard_mode
+    ? normalizeGuardMode(input.provider_guard_mode)
+    : input.provider_guard_enabled
+      ? "on"
+      : "auto";
+  const tMode = input.target_ban_guard_mode
+    ? normalizeGuardMode(input.target_ban_guard_mode)
+    : input.target_ban_guard_enabled
+      ? "on"
+      : "auto";
+
+  const rawCutoff = input.unlimited_stall_cutoff;
+  let stallCutoff = def.unlimited_stall_cutoff;
+  if (typeof rawCutoff === "number" && Number.isFinite(rawCutoff)) {
+    const r = Math.round(rawCutoff);
+    if (r <= 0) stallCutoff = 0;
+    else if (r === 1) stallCutoff = 2;
+    else if (r > 100) stallCutoff = 100;
+    else stallCutoff = r;
+  }
+
+  let aimd = def.target_aimd_min_rps;
+  if (typeof input.target_aimd_min_rps === "number" && Number.isFinite(input.target_aimd_min_rps) && input.target_aimd_min_rps > 0) {
+    aimd = Math.min(50, Math.max(0.1, input.target_aimd_min_rps));
+  }
+
+  return {
+    provider_guard_mode: pMode,
+    provider_guard_enabled: pMode === "on" || (pMode === "auto" && level >= CAPABILITY_LEVEL_FINITE_MAX),
+    provider_max_concurrent_calls: clampInt(input.provider_max_concurrent_calls, 1, 64, def.provider_max_concurrent_calls),
+    provider_min_interval_ms:
+      typeof input.provider_min_interval_ms === "number" && Number.isFinite(input.provider_min_interval_ms)
+        ? Math.min(10000, Math.max(0, Math.round(input.provider_min_interval_ms)))
+        : def.provider_min_interval_ms,
+    provider_rate_cooldown_sec: clampInt(input.provider_rate_cooldown_sec, 2, 600, def.provider_rate_cooldown_sec),
+    provider_jitter_pct:
+      typeof input.provider_jitter_pct === "number" && Number.isFinite(input.provider_jitter_pct)
+        ? Math.min(100, Math.max(0, Math.round(input.provider_jitter_pct)))
+        : def.provider_jitter_pct,
+    provider_single_flight_probe: input.provider_single_flight_probe ?? def.provider_single_flight_probe,
+    unlimited_stall_cutoff: stallCutoff,
+
+    target_ban_guard_mode: tMode,
+    target_ban_guard_enabled: tMode === "on" || (tMode === "auto" && level >= CAPABILITY_LEVEL_FINITE_MAX),
+    target_aimd_min_rps: aimd,
+    target_adaptive_pause_sec: clampInt(input.target_adaptive_pause_sec, 1, 300, def.target_adaptive_pause_sec),
+    proxy_exhaust_cooldown_sec: clampInt(input.proxy_exhaust_cooldown_sec, 5, 600, def.proxy_exhaust_cooldown_sec),
+    auth_lockout_guard: input.auth_lockout_guard ?? def.auth_lockout_guard,
+    frontier_pattern_max_repeats: clampInt(input.frontier_pattern_max_repeats, 1, 100, def.frontier_pattern_max_repeats),
+  };
 }
 
 function lerpInt(level: number, minLvl: number, maxLvl: number, minVal: number, maxVal: number): number {
@@ -59,6 +297,15 @@ function lerpInt(level: number, minLvl: number, maxLvl: number, minVal: number, 
 }
 
 export function resolveCapabilityProfile(level: number, stealth?: string | null): CapabilityProfile {
+  return resolveCapabilityProfileFull(level, stealth, null, null);
+}
+
+export function resolveCapabilityProfileFull(
+  level: number,
+  stealth?: string | null,
+  overrides?: CapabilityOverrides | null,
+  protection?: Partial<ProtectionGuardConfig> | null,
+): CapabilityProfile {
   const lvl = normalizeGlobalCapabilityLevel(level);
   const st = normalizeStealthMode(stealth);
 
@@ -68,6 +315,7 @@ export function resolveCapabilityProfile(level: number, stealth?: string | null)
       level: lvl,
       tier: "fast",
       stealth_mode: st,
+      is_unlimited: false,
       max_blocked_auto_recover: 2,
       chain_bridge_attempts: 1,
       fuzz_plateau_stages: lerpInt(lvl, 1, 5, 1, 2),
@@ -88,21 +336,31 @@ export function resolveCapabilityProfile(level: number, stealth?: string | null)
       intruder_rate_retries: 1,
       egress_rotations_burst: lerpInt(lvl, 1, 5, 2, 3),
       crawler_max_pages: lerpInt(lvl, 1, 5, 60, 100),
+      crawler_max_depth: 3,
       crawler_auth_retries: 2,
+      variant_fanout_max: 3,
       harness_compile_rounds: lerpInt(lvl, 1, 5, 2, 3),
       remediation_repair_iters: 2,
+      bypass_probe_waves: 1,
+      payload_craft_max_limit: 20,
+      patt_search_limit: 5,
+      patch_outer_waves: 2,
+      patch_oracle_probes: 6,
+      cli_evasive_retries: 1,
       stealth_max_concurrent: 0,
       stealth_max_rps: 0,
       stealth_jitter_pct: 0,
       stealth_backoff_min_ms: 0,
       stealth_backoff_max_ms: 0,
       stealth_suppress_brute: false,
+      protection: defaultProtectionGuardConfig(lvl),
     };
   } else if (lvl <= 12) {
     p = {
       level: lvl,
       tier: "balanced",
       stealth_mode: st,
+      is_unlimited: false,
       max_blocked_auto_recover: 4,
       chain_bridge_attempts: 3,
       fuzz_plateau_stages: lerpInt(lvl, 6, 12, 2, 3),
@@ -123,21 +381,31 @@ export function resolveCapabilityProfile(level: number, stealth?: string | null)
       intruder_rate_retries: 3,
       egress_rotations_burst: lerpInt(lvl, 6, 12, 4, 6),
       crawler_max_pages: lerpInt(lvl, 6, 12, 180, 300),
+      crawler_max_depth: 4,
       crawler_auth_retries: 3,
+      variant_fanout_max: 5,
       harness_compile_rounds: 5,
       remediation_repair_iters: 4,
+      bypass_probe_waves: 2,
+      payload_craft_max_limit: 40,
+      patt_search_limit: 8,
+      patch_outer_waves: 3,
+      patch_oracle_probes: 8,
+      cli_evasive_retries: 1,
       stealth_max_concurrent: 0,
       stealth_max_rps: 0,
       stealth_jitter_pct: 0,
       stealth_backoff_min_ms: 0,
       stealth_backoff_max_ms: 0,
       stealth_suppress_brute: false,
+      protection: defaultProtectionGuardConfig(lvl),
     };
   } else if (lvl <= 17) {
     p = {
       level: lvl,
       tier: "deep",
       stealth_mode: st,
+      is_unlimited: false,
       max_blocked_auto_recover: lerpInt(lvl, 13, 17, 6, 8),
       chain_bridge_attempts: lerpInt(lvl, 13, 17, 4, 5),
       fuzz_plateau_stages: 4,
@@ -158,21 +426,31 @@ export function resolveCapabilityProfile(level: number, stealth?: string | null)
       intruder_rate_retries: 4,
       egress_rotations_burst: lerpInt(lvl, 13, 17, 8, 10),
       crawler_max_pages: lerpInt(lvl, 13, 17, 350, 480),
+      crawler_max_depth: 5,
       crawler_auth_retries: 4,
+      variant_fanout_max: 10,
       harness_compile_rounds: lerpInt(lvl, 13, 17, 6, 7),
       remediation_repair_iters: 6,
+      bypass_probe_waves: 3,
+      payload_craft_max_limit: 60,
+      patt_search_limit: 12,
+      patch_outer_waves: 4,
+      patch_oracle_probes: 10,
+      cli_evasive_retries: 2,
       stealth_max_concurrent: 0,
       stealth_max_rps: 0,
       stealth_jitter_pct: 0,
       stealth_backoff_min_ms: 0,
       stealth_backoff_max_ms: 0,
       stealth_suppress_brute: false,
+      protection: defaultProtectionGuardConfig(lvl),
     };
-  } else {
+  } else if (lvl <= MAX_SLIDER_CAPABILITY_LEVEL) {
     p = {
       level: lvl,
       tier: "max_crs",
       stealth_mode: st,
+      is_unlimited: false,
       max_blocked_auto_recover: lerpInt(lvl, 18, 20, 10, 16),
       chain_bridge_attempts: lerpInt(lvl, 18, 20, 6, 10),
       fuzz_plateau_stages: lerpInt(lvl, 18, 20, 5, 6),
@@ -193,16 +471,128 @@ export function resolveCapabilityProfile(level: number, stealth?: string | null)
       intruder_rate_retries: 5,
       egress_rotations_burst: lerpInt(lvl, 18, 20, 12, 15),
       crawler_max_pages: lerpInt(lvl, 18, 20, 500, 1000),
+      crawler_max_depth: 6,
       crawler_auth_retries: 5,
+      variant_fanout_max: 15,
       harness_compile_rounds: lerpInt(lvl, 18, 20, 8, 10),
       remediation_repair_iters: lerpInt(lvl, 18, 20, 8, 10),
+      bypass_probe_waves: 4,
+      payload_craft_max_limit: 100,
+      patt_search_limit: 15,
+      patch_outer_waves: 4,
+      patch_oracle_probes: 12,
+      cli_evasive_retries: 3,
       stealth_max_concurrent: 0,
       stealth_max_rps: 0,
       stealth_jitter_pct: 0,
       stealth_backoff_min_ms: 0,
       stealth_backoff_max_ms: 0,
       stealth_suppress_brute: false,
+      protection: defaultProtectionGuardConfig(lvl),
     };
+  } else if (lvl === CAPABILITY_LEVEL_FINITE_MAX) {
+    p = {
+      level: lvl,
+      tier: "finite_max",
+      stealth_mode: st,
+      is_unlimited: false,
+      max_blocked_auto_recover: 100,
+      chain_bridge_attempts: 50,
+      fuzz_plateau_stages: 24,
+      validator_waf_waves: 24,
+      validator_csp_waves: 15,
+      validator_dom_candidates: 50,
+      validator_rate_retries: 50,
+      validator_backoff_max_ms: 60000,
+      api_fuzz_max_total_retries: 100,
+      api_fuzz_auth_retries: 15,
+      api_fuzz_waf_retries: 30,
+      api_fuzz_rate_retries: 25,
+      api_fuzz_schema_retries: 15,
+      fuzz_param_waves: 20,
+      fuzz_param_wave_size: 2048,
+      fuzz_param_rate_retries: 25,
+      intruder_max_requests: 100000,
+      intruder_rate_retries: 30,
+      egress_rotations_burst: 50,
+      crawler_max_pages: 25000,
+      crawler_max_depth: 15,
+      crawler_auth_retries: 15,
+      variant_fanout_max: 100,
+      harness_compile_rounds: 30,
+      remediation_repair_iters: 30,
+      bypass_probe_waves: 8,
+      payload_craft_max_limit: 250,
+      patt_search_limit: 40,
+      patch_outer_waves: 12,
+      patch_oracle_probes: 20,
+      cli_evasive_retries: 6,
+      stealth_max_concurrent: 0,
+      stealth_max_rps: 0,
+      stealth_jitter_pct: 0,
+      stealth_backoff_min_ms: 0,
+      stealth_backoff_max_ms: 0,
+      stealth_suppress_brute: false,
+      protection: defaultProtectionGuardConfig(lvl),
+    };
+  } else {
+    p = {
+      level: CAPABILITY_LEVEL_UNLIMITED,
+      tier: "unlimited",
+      stealth_mode: st,
+      is_unlimited: true,
+      max_blocked_auto_recover: 0,
+      chain_bridge_attempts: 0,
+      fuzz_plateau_stages: 0,
+      validator_waf_waves: 0,
+      validator_csp_waves: 0,
+      validator_dom_candidates: 0,
+      validator_rate_retries: 100,
+      validator_backoff_max_ms: 60000,
+      api_fuzz_max_total_retries: 0,
+      api_fuzz_auth_retries: 15,
+      api_fuzz_waf_retries: 0,
+      api_fuzz_rate_retries: 50,
+      api_fuzz_schema_retries: 0,
+      fuzz_param_waves: 0,
+      fuzz_param_wave_size: 0,
+      fuzz_param_rate_retries: 50,
+      intruder_max_requests: 0,
+      intruder_rate_retries: 50,
+      egress_rotations_burst: 50,
+      crawler_max_pages: 0,
+      crawler_max_depth: 0,
+      crawler_auth_retries: 15,
+      variant_fanout_max: 0,
+      harness_compile_rounds: 0,
+      remediation_repair_iters: 0,
+      bypass_probe_waves: 0,
+      payload_craft_max_limit: 0,
+      patt_search_limit: 50,
+      patch_outer_waves: 0,
+      patch_oracle_probes: 0,
+      cli_evasive_retries: 0,
+      stealth_max_concurrent: 0,
+      stealth_max_rps: 0,
+      stealth_jitter_pct: 0,
+      stealth_backoff_min_ms: 0,
+      stealth_backoff_max_ms: 0,
+      stealth_suppress_brute: false,
+      protection: defaultProtectionGuardConfig(CAPABILITY_LEVEL_UNLIMITED),
+    };
+  }
+
+  if (overrides) {
+    for (const meta of CAPABILITY_KNOBS_META) {
+      const ov = overrides[meta.key];
+      if (typeof ov !== "number" || !Number.isFinite(ov)) continue;
+      const r = Math.round(ov);
+      if (r === 0 && meta.allowZero) {
+        p[meta.key] = 0;
+      } else if (r >= meta.minFinite && r <= meta.maxFinite) {
+        p[meta.key] = r;
+      }
+    }
   }
 
   if (st === "balanced") {
@@ -223,10 +613,16 @@ export function resolveCapabilityProfile(level: number, stealth?: string | null)
     p.validator_backoff_max_ms = Math.max(p.validator_backoff_max_ms, p.stealth_backoff_max_ms);
   }
 
+  p.protection = normalizeProtectionGuardConfig(lvl, protection);
   return p;
 }
 
-export function capabilityTierLabel(tier: CapabilityTier): string {
+export function formatCapabilityKnobValue(val: number, allowZero = true, unit = ""): string {
+  if (val === 0 && allowZero) return "∞ (Unlimited)";
+  return unit ? `${val} ${unit}` : String(val);
+}
+
+export function capabilityTierLabel(tier: CapabilityTier | string): string {
   switch (tier) {
     case "fast":
       return "Fast Triage";
@@ -236,5 +632,21 @@ export function capabilityTierLabel(tier: CapabilityTier): string {
       return "Deep Offensive";
     case "max_crs":
       return "Max CRS";
+    case "finite_max":
+      return "Finite Max";
+    case "unlimited":
+      return "Unlimited (∞)";
+    default:
+      return String(tier);
   }
+}
+
+export function capabilityLevelBadgeLabel(level: number, tier?: string | null, isUnlimited?: boolean): string {
+  if (isUnlimited || level === CAPABILITY_LEVEL_UNLIMITED || tier === "unlimited") {
+    return "∞ · Unlimited";
+  }
+  if (level === CAPABILITY_LEVEL_FINITE_MAX || tier === "finite_max") {
+    return "L21 · Finite Max";
+  }
+  return `L${level}${tier ? ` · ${tier}` : ""}`;
 }

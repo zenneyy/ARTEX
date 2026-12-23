@@ -105,10 +105,14 @@ func RunRCE(ctx context.Context, client *http.Client, targetURL, param, token st
 		}
 	}
 	if wafBlocked {
-		maxWaves := maxWaveCount(spec.AdaptiveWAFWaves, 1)
+		maxWaves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 1)
 		seenWAF := map[string]bool{}
 		for wave := 0; wave < maxWaves; wave++ {
-			for _, v := range adaptiveWAFPayloadsWave("rce", spec, token, "echo "+token, wave, seenWAF) {
+			batch := adaptiveWAFPayloadsWave("rce", spec, token, "echo "+token, wave, seenWAF)
+			if len(batch) == 0 {
+				break
+			}
+			for _, v := range batch {
 				st, body, _, _, err := doSpecProbe(ctx, client, targetURL, param, v, spec)
 				if err != nil {
 					continue

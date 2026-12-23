@@ -145,23 +145,51 @@ def launch_browser(pw, headless=True, extra_args=None):
     raise RuntimeError("Failed to launch Chromium/Chrome: no working browser executable detected.")
 
 class SPACrawler:
-    def __init__(self, entry_url: str, depth: int = 3, max_pages: int | None = None,
+    def __init__(self, entry_url: str, depth: int | None = None, max_pages: int | None = None,
                  proxy: str = None, storage_state: str = None,
                  timeout_ms: int = 30000, headless: bool = True,
                  user_agent: str = None, login_url: str = "",
                  username: str = "", password: str = "", totp_secret: str = ""):
         self.entry_url = normalize_url(entry_url)
-        self.max_depth = depth
-        if max_pages is None or int(max_pages) <= 0:
-            try:
-                max_pages = int(os.environ.get("ARTEX_CRAWLER_MAX_PAGES") or 25)
-            except Exception:
+        if depth is None:
+            raw_d = os.environ.get("ARTEX_CRAWLER_MAX_DEPTH")
+            if raw_d is not None and raw_d.strip() != "":
+                try:
+                    self.max_depth = max(0, int(raw_d.strip()))
+                except Exception:
+                    self.max_depth = 3
+            else:
+                self.max_depth = 3
+        else:
+            self.max_depth = max(0, int(depth))
+        if max_pages is None:
+            raw_p = os.environ.get("ARTEX_CRAWLER_MAX_PAGES")
+            if raw_p is not None and raw_p.strip() != "":
+                try:
+                    max_pages = max(0, int(raw_p.strip()))
+                except Exception:
+                    max_pages = 25
+            else:
                 max_pages = 25
-        self.max_pages = max(1, min(int(max_pages), 2000))
+        else:
+            max_pages = max(0, int(max_pages))
+        self.max_pages = max_pages  # 0 = Unlimited convergence-driven crawl
+        stall_cutoff = max(1, int(os.environ.get("ARTEX_STALL_CUTOFF") or 4))
+        raw_ar = os.environ.get("ARTEX_CRAWLER_AUTH_RETRIES")
+        if raw_ar is not None and raw_ar.strip() == "0":
+            self.max_auth_retries = max(stall_cutoff * 2, 16)
+        else:
+            try:
+                self.max_auth_retries = max(1, int(raw_ar or 5))
+            except Exception:
+                self.max_auth_retries = 5
         try:
-            self.max_auth_retries = max(1, min(int(os.environ.get("ARTEX_CRAWLER_AUTH_RETRIES") or 5), 10))
+            self.frontier_pattern_max = max(0, int(os.environ.get("ARTEX_FRONTIER_PATTERN_MAX") or (12 if self.max_pages == 0 else 0)))
         except Exception:
-            self.max_auth_retries = 5
+            self.frontier_pattern_max = 12 if self.max_pages == 0 else 0
+        self.auth_lockout_guard = (os.environ.get("ARTEX_AUTH_LOCKOUT_GUARD") or "0").strip() == "1"
+        self._auth_locked = False
+        self._pattern_counts = {}
         self._auth_relogin_count = 0
         self._last_auth_relogin_at = 0.0
         self._auth_in_flight = False
@@ -396,6 +424,23 @@ class SPACrawler:
             pass
         return list(discovered)
 
+    def _enqueue_url(self, frontier, u: str, next_depth: int):
+        if u in self.visited_urls:
+            return False
+        if self.frontier_pattern_max > 0:
+            p = urlparse(u)
+            canon = re.sub(r'/[0-9a-fA-F]{8,}(?=/|$)', '/{hex}', p.path or '/')
+            canon = re.sub(r'/\d+(?=/|$)', '/{id}', canon)
+            qkeys = '&'.join(sorted(k.split('=', 1)[0] for k in (p.query or '').split('&') if k))
+            pkey = f"{canon}?{qkeys}"
+            cnt = self._pattern_counts.get(pkey, 0)
+            if cnt >= self.frontier_pattern_max:
+                return False
+            self._pattern_counts[pkey] = cnt + 1
+        self.visited_urls.add(u)
+        frontier.append((u, next_depth))
+        return True
+
     def _stealth_pause(self, page_index: int):
         """Apply unified stealth RPS + jitter pacing across both Playwright and urllib fallback."""
         if self.stealth_mode == "off" or self.stealth_max_rps <= 0:
@@ -493,7 +538,7 @@ class SPACrawler:
         self.visited_urls.add(self.entry_url)
         page_count = 0
 
-        while frontier and page_count < self.max_pages and not self._stop_requested:
+        while frontier and (self.max_pages <= 0 or page_count < self.max_pages) and not self._stop_requested:
             current_url, depth = frontier.popleft()
             page_count += 1
             self._stealth_pause(page_count)
@@ -553,12 +598,11 @@ class SPACrawler:
                             "parameters": [inp["name"] for inp in form["inputs"] if inp["name"]]
                         }
 
-                    if depth < self.max_depth:
+                    if self.max_depth <= 0 or depth < self.max_depth:
                         for link in parser.links:
                             resolved = normalize_url(urljoin(current_url, link))
-                            if is_same_origin(self.entry_url, resolved) and resolved not in self.visited_urls:
-                                self.visited_urls.add(resolved)
-                                frontier.append((resolved, depth + 1))
+                            if is_same_origin(self.entry_url, resolved):
+                                self._enqueue_url(frontier, resolved, depth + 1)
             except Exception as e:
                 sys.stderr.write(f"[-] Fallback error fetching {current_url}: {e}\n")
             self._flush_checkpoint(page_count, engine="fallback_urllib")
@@ -627,7 +671,10 @@ class SPACrawler:
             self._perform_auth_login(page)
 
             def _on_response_auth_check(resp):
-                if resp.status != 401 or not is_same_origin(self.entry_url, resp.url):
+                if self.auth_lockout_guard and resp.status == 423:
+                    self._auth_locked = True
+                    return
+                if resp.status != 401 or self._auth_locked or not is_same_origin(self.entry_url, resp.url):
                     return
                 if self.login_url and resp.url.rstrip("/") == self.login_url.rstrip("/"):
                     return
@@ -647,11 +694,12 @@ class SPACrawler:
             page.on("response", _on_response_auth_check)
 
             page_count = 0
-            while frontier and page_count < self.max_pages and not self._stop_requested:
+            while frontier and (self.max_pages <= 0 or page_count < self.max_pages) and not self._stop_requested:
                 current_url, depth = frontier.popleft()
                 page_count += 1
                 self._stealth_pause(page_count)
-                sys.stderr.write(f"[*] [{page_count}/{self.max_pages}] [depth={depth}] Visiting: {current_url}\n")
+                max_lbl = "unlimited" if self.max_pages <= 0 else str(self.max_pages)
+                sys.stderr.write(f"[*] [{page_count}/{max_lbl}] [depth={depth}] Visiting: {current_url}\n")
 
                 try:
                     page.goto(current_url, wait_until="load", timeout=self.timeout_ms)
@@ -675,12 +723,10 @@ class SPACrawler:
                     self._extract_storage_state(page)
 
                     # Extract DOM links if depth limit not reached
-                    if depth < self.max_depth:
+                    if self.max_depth <= 0 or depth < self.max_depth:
                         links = self._extract_interactive_links(page, final_url)
                         for link in links:
-                            if link not in self.visited_urls:
-                                self.visited_urls.add(link)
-                                frontier.append((link, depth + 1))
+                            self._enqueue_url(frontier, link, depth + 1)
 
                         # Attempt to click non-link interactive buttons (including inside closed shadow DOM) to surface SPA routes
                         shadow_btn_count = page.evaluate("""() => {
@@ -707,9 +753,8 @@ class SPACrawler:
                         if shadow_btn_count:
                             time.sleep(0.25)
                             after_shadow_url = normalize_url(page.url)
-                            if after_shadow_url not in self.visited_urls and is_same_origin(self.entry_url, after_shadow_url):
-                                self.visited_urls.add(after_shadow_url)
-                                frontier.append((after_shadow_url, depth + 1))
+                            if is_same_origin(self.entry_url, after_shadow_url):
+                                self._enqueue_url(frontier, after_shadow_url, depth + 1)
 
                         buttons = page.query_selector_all("button, [role='button'], .nav-item")
                         for btn in buttons[:8]:  # Limit clicks per page to prevent infinite re-renders
@@ -718,9 +763,8 @@ class SPACrawler:
                                     btn.click(timeout=1500)
                                     time.sleep(0.3)
                                     after_click_url = normalize_url(page.url)
-                                    if after_click_url not in self.visited_urls and is_same_origin(self.entry_url, after_click_url):
-                                        self.visited_urls.add(after_click_url)
-                                        frontier.append((after_click_url, depth + 1))
+                                    if is_same_origin(self.entry_url, after_click_url):
+                                        self._enqueue_url(frontier, after_click_url, depth + 1)
                             except Exception:
                                 continue
 
@@ -770,7 +814,7 @@ class SPACrawler:
 def main():
     parser = argparse.ArgumentParser(description="ARTEX Autonomous Playwright SPA Crawler")
     parser.add_argument("--url", required=True, help="Target URL to crawl")
-    parser.add_argument("--depth", type=int, default=3, help="Max crawl depth (default: 3)")
+    parser.add_argument("--depth", type=int, default=None, help="Max crawl depth (0 = unlimited, default: ARTEX_CRAWLER_MAX_DEPTH or 3)")
     parser.add_argument("--max-pages", type=int, default=None, help="Max pages to visit (default: ARTEX_CRAWLER_MAX_PAGES or 25)")
     parser.add_argument("--proxy", default=None, help="Upstream HTTP proxy (e.g. http://127.0.0.1:8080)")
     parser.add_argument("--storage-state", default=None, help="Path to storage state JSON file")

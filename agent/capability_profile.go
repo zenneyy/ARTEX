@@ -12,20 +12,24 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/agent/validators"
 	"github.com/Autumn-27/artex/db"
 )
 
 type taskCapabilityOverride struct {
-	Level   int
-	Stealth string
+	Level     int
+	Stealth   string
+	Overrides *db.CapabilityOverrides
 }
 
 var (
 	taskCapMu        sync.RWMutex
 	taskCapOverrides = map[int64]taskCapabilityOverride{}
 
-	globalCapMu  sync.RWMutex
-	globalCapFn  func() (int, string)
+	globalCapMu         sync.RWMutex
+	globalCapFn         func() (int, string)
+	globalCapOverrideFn func() *db.CapabilityOverrides
+	globalProtFn        func() db.ProtectionGuardConfig
 )
 
 // SetGlobalCapabilityDefaults registers a live callback returning global (capability_level, stealth_mode).
@@ -35,8 +39,17 @@ func SetGlobalCapabilityDefaults(fn func() (int, string)) {
 	globalCapMu.Unlock()
 }
 
-// RegisterTaskCapability sets a task's optional (capability_level, stealth_mode) override.
-// level<=0 or stealth=="" means inherit from global defaults.
+// SetGlobalCapabilityExtensions registers live callbacks returning global per-knob overrides
+// and the dual-plane anti-block/anti-ban ProtectionGuardConfig.
+func SetGlobalCapabilityExtensions(ovFn func() *db.CapabilityOverrides, protFn func() db.ProtectionGuardConfig) {
+	globalCapMu.Lock()
+	globalCapOverrideFn = ovFn
+	globalProtFn = protFn
+	globalCapMu.Unlock()
+}
+
+// RegisterTaskCapability sets a task's optional (capability_level, stealth_mode) override,
+// preserving any previously registered per-knob CapabilityOverrides.
 func RegisterTaskCapability(taskID int64, level int, stealth string) {
 	if taskID <= 0 {
 		return
@@ -44,16 +57,42 @@ func RegisterTaskCapability(taskID int64, level int, stealth string) {
 	lvl := db.NormalizeTaskCapabilityLevel(level)
 	st := db.NormalizeTaskStealthMode(stealth)
 	taskCapMu.Lock()
-	if lvl == 0 && st == "" {
+	existing := taskCapOverrides[taskID]
+	if lvl == 0 && st == "" && (existing.Overrides == nil || existing.Overrides.IsEmpty()) {
 		delete(taskCapOverrides, taskID)
 	} else {
-		taskCapOverrides[taskID] = taskCapabilityOverride{Level: lvl, Stealth: st}
+		taskCapOverrides[taskID] = taskCapabilityOverride{
+			Level:     lvl,
+			Stealth:   st,
+			Overrides: existing.Overrides,
+		}
 	}
 	taskCapMu.Unlock()
 }
 
-// EffectiveCapabilityProfile resolves the effective (1..20 level, stealth_mode) and all
-// derived closed-loop budgets for taskID (inheriting global defaults or env overrides when unset).
+// RegisterTaskCapabilityWithOverrides sets a task's capability level, stealth mode, and optional overrides.
+func RegisterTaskCapabilityWithOverrides(taskID int64, level int, stealth string, ov *db.CapabilityOverrides) {
+	if taskID <= 0 {
+		return
+	}
+	lvl := db.NormalizeTaskCapabilityLevel(level)
+	st := db.NormalizeTaskStealthMode(stealth)
+	normOv, _ := db.NormalizeCapabilityOverrides(ov)
+	taskCapMu.Lock()
+	if lvl == 0 && st == "" && (normOv == nil || normOv.IsEmpty()) {
+		delete(taskCapOverrides, taskID)
+	} else {
+		taskCapOverrides[taskID] = taskCapabilityOverride{
+			Level:     lvl,
+			Stealth:   st,
+			Overrides: normOv,
+		}
+	}
+	taskCapMu.Unlock()
+}
+
+// EffectiveCapabilityProfile resolves the effective (1..22 level, stealth_mode),
+// optional per-knob overrides, ProtectionGuardConfig, and all derived closed-loop budgets for taskID.
 func EffectiveCapabilityProfile(taskID int64) db.CapabilityProfile {
 	level := db.DefaultCapabilityLevel
 	stealth := db.StealthOff
@@ -63,13 +102,22 @@ func EffectiveCapabilityProfile(taskID int64) db.CapabilityProfile {
 			level = db.NormalizeGlobalCapabilityLevel(n)
 		}
 	}
+	if strings.TrimSpace(os.Getenv("ARTEX_UNLIMITED_MODE")) == "1" {
+		level = db.CapabilityLevelUnlimited
+	}
 	if raw := strings.TrimSpace(os.Getenv("ARTEX_STEALTH_MODE")); raw != "" {
 		stealth = db.NormalizeStealthMode(raw)
 	}
 
+	var globalOv *db.CapabilityOverrides
+	var protCfg *db.ProtectionGuardConfig
+
 	globalCapMu.RLock()
 	gfn := globalCapFn
+	govFn := globalCapOverrideFn
+	gprotFn := globalProtFn
 	globalCapMu.RUnlock()
+
 	if gfn != nil {
 		glvl, gst := gfn()
 		if glvl > 0 {
@@ -79,7 +127,15 @@ func EffectiveCapabilityProfile(taskID int64) db.CapabilityProfile {
 			stealth = db.NormalizeStealthMode(gst)
 		}
 	}
+	if govFn != nil {
+		globalOv = govFn()
+	}
+	if gprotFn != nil {
+		p := gprotFn()
+		protCfg = &p
+	}
 
+	var taskOv *db.CapabilityOverrides
 	if taskID > 0 {
 		taskCapMu.RLock()
 		ov, ok := taskCapOverrides[taskID]
@@ -91,22 +147,28 @@ func EffectiveCapabilityProfile(taskID int64) db.CapabilityProfile {
 			if ov.Stealth != "" {
 				stealth = ov.Stealth
 			}
+			taskOv = ov.Overrides
 		}
 	}
 
-	return db.ResolveCapabilityProfile(level, stealth)
+	mergedOv := db.MergeCapabilityOverrides(globalOv, taskOv)
+	return db.ResolveCapabilityProfileFull(level, stealth, mergedOv, protCfg)
 }
 
-// EffectiveCapabilityEnv exports resolved capability & stealth budgets to Python/Bash child tools.
+// EffectiveCapabilityEnv exports resolved capability, stealth, bypass/patch, and anti-ban
+// guard budgets to Python/Bash child tools.
 func EffectiveCapabilityEnv(taskID int64) []string {
 	p := EffectiveCapabilityProfile(taskID)
-	suppress := "0"
-	if p.StealthSuppressBrute {
-		suppress = "1"
+	boolEnv := func(b bool) string {
+		if b {
+			return "1"
+		}
+		return "0"
 	}
 	return []string{
 		"ARTEX_CAPABILITY_LEVEL=" + strconv.Itoa(p.Level),
 		"ARTEX_CAPABILITY_TIER=" + p.Tier,
+		"ARTEX_UNLIMITED_MODE=" + boolEnv(p.IsUnlimited),
 		"ARTEX_STEALTH_MODE=" + p.StealthMode,
 		"ARTEX_INTRUDER_MAX_REQUESTS=" + strconv.Itoa(p.IntruderMaxRequests),
 		"ARTEX_INTRUDER_RATE_RETRIES=" + strconv.Itoa(p.IntruderRateRetries),
@@ -115,12 +177,24 @@ func EffectiveCapabilityEnv(taskID int64) []string {
 		"ARTEX_CRAWLER_MAX_DEPTH=" + strconv.Itoa(p.CrawlerMaxDepth),
 		"ARTEX_CRAWLER_AUTH_RETRIES=" + strconv.Itoa(p.CrawlerAuthRetries),
 		"ARTEX_HARNESS_COMPILE_ROUNDS=" + strconv.Itoa(p.HarnessCompileRounds),
+		"ARTEX_BYPASS_PROBE_WAVES=" + strconv.Itoa(p.BypassProbeWaves),
+		"ARTEX_PAYLOAD_CRAFT_MAX=" + strconv.Itoa(p.PayloadCraftMaxLimit),
+		"ARTEX_PATT_SEARCH_LIMIT=" + strconv.Itoa(p.PATTSearchLimit),
+		"ARTEX_PATCH_OUTER_WAVES=" + strconv.Itoa(p.PatchOuterWaves),
+		"ARTEX_PATCH_ORACLE_PROBES=" + strconv.Itoa(p.PatchOracleProbes),
+		"ARTEX_CLI_EVASIVE_RETRIES=" + strconv.Itoa(p.CLIEvasiveRetries),
+		"ARTEX_STALL_CUTOFF=" + strconv.Itoa(p.Protection.UnlimitedStallCutoff),
+		"ARTEX_TARGET_BAN_GUARD=" + boolEnv(p.Protection.TargetBanGuardEnabled),
+		"ARTEX_TARGET_AIMD_MIN_RPS=" + strconv.FormatFloat(p.Protection.TargetAIMDMinRPS, 'f', 2, 64),
+		"ARTEX_TARGET_PAUSE_SEC=" + strconv.Itoa(p.Protection.TargetAdaptivePauseSec),
+		"ARTEX_AUTH_LOCKOUT_GUARD=" + boolEnv(p.Protection.AuthLockoutGuard),
+		"ARTEX_FRONTIER_PATTERN_MAX=" + strconv.Itoa(p.Protection.FrontierPatternMaxRepeats),
 		"ARTEX_STEALTH_MAX_CONCURRENT=" + strconv.Itoa(p.StealthMaxConcurrent),
 		"ARTEX_STEALTH_MAX_RPS=" + strconv.FormatFloat(p.StealthMaxRPS, 'f', 2, 64),
 		"ARTEX_STEALTH_JITTER_PCT=" + strconv.Itoa(p.StealthJitterPct),
 		"ARTEX_STEALTH_BACKOFF_MIN_MS=" + strconv.Itoa(p.StealthBackoffMinMs),
 		"ARTEX_STEALTH_BACKOFF_MAX_MS=" + strconv.Itoa(p.StealthBackoffMaxMs),
-		"ARTEX_STEALTH_SUPPRESS_BRUTE=" + suppress,
+		"ARTEX_STEALTH_SUPPRESS_BRUTE=" + boolEnv(p.StealthSuppressBrute),
 	}
 }
 
@@ -194,6 +268,9 @@ func ResolveStealthExecTimeout(ctx context.Context, base time.Duration, p db.Cap
 			scaled = (base * 3) / 2
 		}
 	}
+	if p.IsUnlimited && expectedRequests == 0 {
+		expectedRequests = 15000
+	}
 	if expectedRequests > 0 {
 		rps := p.StealthMaxRPS
 		if rps <= 0 {
@@ -213,7 +290,7 @@ func ResolveStealthExecTimeout(ctx context.Context, base time.Duration, p db.Cap
 			scaled = budgetDur
 		}
 	}
-	const maxStealthExecTimeout = 4 * time.Hour
+	const maxStealthExecTimeout = 6 * time.Hour
 	if scaled > maxStealthExecTimeout {
 		scaled = maxStealthExecTimeout
 	}
@@ -248,6 +325,9 @@ func ResolvePythonExecTimeout(ctx context.Context, extraEnv []string, base time.
 			lvl = db.NormalizeGlobalCapabilityLevel(n)
 		}
 	}
+	if envVal("ARTEX_UNLIMITED_MODE") == "1" {
+		lvl = db.CapabilityLevelUnlimited
+	}
 	st := db.NormalizeStealthMode(envVal("ARTEX_STEALTH_MODE"))
 	p := db.ResolveCapabilityProfile(lvl, st)
 	if raw := envVal("ARTEX_STEALTH_MAX_RPS"); raw != "" {
@@ -263,14 +343,28 @@ func ResolvePythonExecTimeout(ctx context.Context, extraEnv []string, base time.
 	return ResolveStealthExecTimeout(ctx, base, p, expectedRequests)
 }
 
-func (t *ToolSet) scaledExecTimeout(ctx context.Context, base time.Duration, expectedRequests ...int) time.Duration {
+func (t *ToolSet) scaledExecTimeout(ctx context.Context, base time.Duration) time.Duration {
 	var tid int64
 	if t != nil {
-		tid = t.currentTaskID()
+		tid = t.taskID
 	}
-	reqs := 0
-	if len(expectedRequests) > 0 && expectedRequests[0] > 0 {
-		reqs = expectedRequests[0]
+	return ResolveStealthExecTimeout(ctx, base, EffectiveCapabilityProfile(tid), 0)
+}
+
+// ApplyCapabilityToTargetSpec populates all closed-loop validator depth, rate-retry,
+// backoff, and Unlimited wave flags consistently across validate_finding, patch_execute_loop,
+// CLI failover, and Burp active scan.
+func ApplyCapabilityToTargetSpec(spec *validators.TargetSpec, capProf db.CapabilityProfile) {
+	if spec == nil {
+		return
 	}
-	return ResolveStealthExecTimeout(ctx, base, EffectiveCapabilityProfile(tid), reqs)
+	spec.AdaptiveWAFWaves = capProf.ValidatorWAFWaves
+	spec.AdaptiveCSPWaves = capProf.ValidatorCSPWaves
+	spec.DOMCandidates = capProf.ValidatorDOMCandidates
+	spec.UnlimitedWAFWaves = capProf.IsKnobUnlimited(capProf.ValidatorWAFWaves)
+	spec.UnlimitedCSPWaves = capProf.IsKnobUnlimited(capProf.ValidatorCSPWaves)
+	spec.UnlimitedDOMCands = capProf.IsKnobUnlimited(capProf.ValidatorDOMCandidates)
+	spec.RateRetryLimit = capProf.ValidatorRateRetries
+	spec.BackoffMaxMs = capProf.ValidatorBackoffMaxMs
+	spec.StealthMode = capProf.StealthMode
 }

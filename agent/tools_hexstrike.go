@@ -643,42 +643,99 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 			}
 			lowOut := strings.ToLower(outText)
 			adapted := false
-			if strings.Contains(lowOut, "429") || strings.Contains(lowOut, "too many requests") || strings.Contains(lowOut, "403 forbidden") {
-				adapted = true
-				fc := ClassifyFailure(0, nil, outText)
-				if fc.Class == FailNone {
-					fc = FailureClassification{
-						Class:     FailWAFBlock,
-						WAFVendor: hostIntel.KnownWAF,
-						Pivots:    []string{"rotate_egress", "evasive_rate_limit"},
-						Directive: "HexStrike active scanner " + toolName + " hit WAF/429; rotating egress & retrying throttled.",
-					}
+			hasHexBlock := func(lo string) bool {
+				return strings.Contains(lo, "429") || strings.Contains(lo, "too many requests") || strings.Contains(lo, "403 forbidden")
+			}
+			if hasHexBlock(lowOut) {
+				unlimitedCLI := capProf.IsKnobUnlimited(capProf.CLIEvasiveRetries)
+				maxRetries := capProf.CLIEvasiveRetries
+				if !unlimitedCLI && maxRetries <= 0 {
+					maxRetries = 1
 				}
-				tb.RecordFailure(fc)
-				tb.RecordAttemptOutcome(AttemptOutcome{
-					Host:            host,
-					WAFVendor:       fc.WAFVendor,
-					EndpointPattern: scopeURL,
-					ToolName:        "hexstrike_" + toolName,
-					Class:           fc.Class,
-					Success:         false,
-					Technique:       "default",
-					IdentityProfile: prof.ID,
-					ErrorSample:     previewToolOutput(outText, 400),
-				})
-				_ = triggerEgressRotate(t.taskID, host, "hexstrike_"+toolName+"_blocked")
-				rotProf := opsec.RotateTargetProfile(t.taskID, host)
-				if rRes, rErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-					Program:    binPath,
-					Args:       buildArgs(rotProf.UserAgent, true),
-					Env:        t.buildCLIProxyEnvForProfile(rotProf),
-					WorkingDir: t.runDir,
-					Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
-				}); rErr == nil && rRes != nil {
+				stallCutoff := capProf.Protection.UnlimitedStallCutoff
+				if stallCutoff <= 0 {
+					stallCutoff = 4
+				}
+				prevSig := ""
+				zeroProgressStreak := 0
+				for attempt := 0; (unlimitedCLI || attempt < maxRetries) && attempt < 32; attempt++ {
+					if ctx.Err() != nil || IsHostAuthLocked(t.taskID, host) {
+						break
+					}
+					adapted = true
+					fc := ClassifyFailure(0, nil, outText)
+					if fc.Class == FailNone {
+						cls := FailWAFBlock
+						if strings.Contains(lowOut, "429") || strings.Contains(lowOut, "too many requests") {
+							cls = FailRateLimited
+						}
+						fc = FailureClassification{
+							Class:     cls,
+							WAFVendor: hostIntel.KnownWAF,
+							Pivots:    []string{"rotate_egress", "evasive_rate_limit"},
+							Directive: "HexStrike active scanner " + toolName + " hit WAF/429; rotating egress & retrying throttled.",
+						}
+					}
+					sigStatus := 403
+					if fc.Class == FailRateLimited {
+						sigStatus = 429
+					}
+					RecordTargetGuardSignal(t.taskID, host, sigStatus, fc.Class, fc.RetryAfterSec, outText)
+					tb.RecordFailure(fc)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            host,
+						WAFVendor:       fc.WAFVendor,
+						EndpointPattern: scopeURL,
+						ToolName:        "hexstrike_" + toolName,
+						Class:           fc.Class,
+						Success:         false,
+						Technique:       fmt.Sprintf("evasive_wave_%d", attempt),
+						IdentityProfile: prof.ID,
+						ErrorSample:     previewToolOutput(outText, 400),
+					})
+					_ = WaitTargetGuard(ctx, t.taskID, scopeURL)
+					_ = triggerEgressRotate(t.taskID, host, "hexstrike_"+toolName+"_blocked")
+					rotProf := opsec.RotateTargetProfile(t.taskID, host)
+					rRes, rErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+						Program:    binPath,
+						Args:       buildArgs(rotProf.UserAgent, true),
+						Env:        t.buildCLIProxyEnvForProfile(rotProf),
+						WorkingDir: t.runDir,
+						Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
+					})
+					if rErr != nil || rRes == nil {
+						zeroProgressStreak++
+						if unlimitedCLI && zeroProgressStreak >= stallCutoff {
+							break
+						}
+						continue
+					}
 					outText = rRes.Output
 					exitCode = rRes.ExitCode
 					execErr = nil
+					lowOut = strings.ToLower(outText)
+					if !hasHexBlock(lowOut) {
+						RecordTargetGuardSuccess(t.taskID, host)
+						tb.RecordBreakthrough(host, fc.WAFVendor, scopeURL, "hexstrike_"+toolName, "evasive_retry", "", "", "", t.egressProxy, rotProf.ID)
+						break
+					}
+					sigSample := lowOut
+					if len(sigSample) > 256 {
+						sigSample = sigSample[:256]
+					}
+					curSig := fmt.Sprintf("%d:%d:%s", exitCode, len(lowOut), sigSample)
+					if curSig == prevSig {
+						zeroProgressStreak++
+					} else {
+						prevSig = curSig
+						zeroProgressStreak = 0
+					}
+					if unlimitedCLI && zeroProgressStreak >= stallCutoff {
+						break
+					}
 				}
+			} else if execErr == nil {
+				RecordTargetGuardSuccess(t.taskID, host)
 			}
 			if execErr != nil && outText == "" {
 				return jsonResult(map[string]any{

@@ -495,11 +495,15 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 					lastFinished = n
 				}
 			}
-			maxChainAttempts := EffectiveCapabilityProfile(taskID).ChainBridgeAttempts
-			if maxChainAttempts <= 0 {
+			capProf := EffectiveCapabilityProfile(taskID)
+			maxChainAttempts := capProf.ChainBridgeAttempts
+			chainUnlimited := capProf.IsKnobUnlimited(maxChainAttempts)
+			if chainUnlimited && capProf.Protection.UnlimitedStallCutoff > 0 {
+				maxChainAttempts = capProf.Protection.UnlimitedStallCutoff
+			} else if !chainUnlimited && maxChainAttempts <= 0 {
 				maxChainAttempts = 1
 			}
-			if finishedAttempts >= maxChainAttempts && lastFinished != nil {
+			if (!chainUnlimited || capProf.Protection.UnlimitedStallCutoff > 0) && finishedAttempts >= maxChainAttempts && lastFinished != nil {
 				tb.MarkChainSettled(matchedChain.GoalPrimitive.ID)
 				pg.UpdateState(matchedChain.GoalPrimitive.ID, "consumed")
 				return map[string]any{
@@ -765,8 +769,12 @@ func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.Expl
 	}
 	tb := GetTaskBlackboard(taskID)
 	snap := tb.ComputeSnapshot(pg)
-	maxBridgeAttempts := EffectiveCapabilityProfile(taskID).ChainBridgeAttempts
-	if maxBridgeAttempts <= 0 {
+	capProf := EffectiveCapabilityProfile(taskID)
+	maxBridgeAttempts := capProf.ChainBridgeAttempts
+	bridgeUnlimited := capProf.IsKnobUnlimited(maxBridgeAttempts)
+	if bridgeUnlimited && capProf.Protection.UnlimitedStallCutoff > 0 {
+		maxBridgeAttempts = capProf.Protection.UnlimitedStallCutoff
+	} else if !bridgeUnlimited && maxBridgeAttempts <= 0 {
 		maxBridgeAttempts = 1
 	}
 	var existing []*db.Node
@@ -798,7 +806,7 @@ func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.Expl
 			"plan":              planText,
 			"attempt":           attempts + 1,
 		}
-		if len(existing) > 0 && attempts >= maxBridgeAttempts {
+		if (!bridgeUnlimited || capProf.Protection.UnlimitedStallCutoff > 0) && len(existing) > 0 && attempts >= maxBridgeAttempts {
 			item["status"] = "already_attempted"
 			results = append(results, item)
 			continue

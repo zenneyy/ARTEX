@@ -47,6 +47,8 @@ export interface Task {
   capability_level?: number;
   effective_capability_level?: number;
   capability_tier?: string;
+  is_unlimited?: boolean;
+  capability_overrides?: import("./capability").CapabilityOverrides | null;
   stealth_mode?: string;
   effective_stealth_mode?: string;
   program_profile?: ProgramProfile;
@@ -1422,8 +1424,13 @@ export interface Settings {
   // ---- 漏洞情报/回连（net_context 工具读取展示给 agent）----
   egress_hint?: string; // 对外可达地址说明(公网 IP/宿主内网地址等,自由文本)
   egress_port_map?: string; // 端口映射说明(容器端口→宿主端口)
-  capability_level?: number; // 1..20（默认 20 Max CRS）
+  capability_level?: number; // 1..20, 21=Finite Max, 22=Unlimited
+  capability_tier?: import("./capability").CapabilityTier;
+  is_unlimited?: boolean;
   stealth_mode?: "off" | "balanced" | "strict"; // 正交潜行模式（默认 off）
+  capability_overrides?: import("./capability").CapabilityOverrides | null;
+  capability_protection?: import("./capability").ProtectionGuardConfig;
+  capability_profile?: import("./capability").CapabilityProfile;
 }
 
 // ---- 漏洞 IM 推送 ----

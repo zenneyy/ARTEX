@@ -114,9 +114,10 @@ type managedFuzzSession struct {
 	// Channel for event notifications (crashes, stagnation)
 	eventCh         chan map[string]any
 	done            chan struct{}
-	suppressEvents  atomic.Bool
-	plateauInFlight atomic.Bool
-	lastPlateauAt   atomic.Int64
+	suppressEvents    atomic.Bool
+	plateauInFlight   atomic.Bool
+	lastPlateauAt     atomic.Int64
+	zeroYieldPlateaus atomic.Int32
 }
 
 func (s *managedFuzzSession) isRunning() bool {
@@ -564,11 +565,15 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 	}
 }
 
-func (m *FuzzManager) plateauStagesLimit() int {
-	if v := EffectiveCapabilityProfile(m.taskID).FuzzPlateauStages; v > 0 {
-		return v
+func (m *FuzzManager) plateauStagesLimit() (int, bool) {
+	prof := EffectiveCapabilityProfile(m.taskID)
+	if prof.IsKnobUnlimited(prof.FuzzPlateauStages) {
+		return 0, true
 	}
-	return 6
+	if prof.FuzzPlateauStages > 0 {
+		return prof.FuzzPlateauStages, false
+	}
+	return 6, false
 }
 
 // maybeTriggerPlateauEscape autonomously launches bounded CMP/dictionary mutation (Stage 1),
@@ -578,8 +583,15 @@ func (m *FuzzManager) maybeTriggerPlateauEscape(sess *managedFuzzSession, sessio
 	if m == nil || sess == nil || !sess.isRunning() || binaryPath == "" || corpusDir == "" {
 		return
 	}
-	maxStages := m.plateauStagesLimit()
-	if stagCount > maxStages {
+	maxStages, unlimitedStages := m.plateauStagesLimit()
+	if !unlimitedStages && stagCount > maxStages {
+		return
+	}
+	stallCutoff := EffectiveCapabilityProfile(m.taskID).Protection.UnlimitedStallCutoff
+	if stallCutoff <= 0 {
+		stallCutoff = 4
+	}
+	if unlimitedStages && int(sess.zeroYieldPlateaus.Load()) >= stallCutoff {
 		return
 	}
 	nowUnix := time.Now().Unix()
@@ -698,7 +710,7 @@ func (m *FuzzManager) maybeTriggerPlateauEscape(sess *managedFuzzSession, sessio
 		}
 
 		// Stage 3+: Grammar-structured corpus synthesis (JSON/XML/TLV/HTTP) up to FuzzPlateauStages
-		if maxStages >= 3 && (stagCount >= 3 || injected == 0) {
+		if (unlimitedStages || maxStages >= 3) && (stagCount >= 3 || injected == 0) {
 			grammars := []string{"json", "xml", "tlv", "http", "sql", "binary"}
 			gKind := grammars[(stagCount-1)%len(grammars)]
 			grammarOut := filepath.Join(workRoot, fmt.Sprintf("auto_grammar_%s_%d", gKind, stagCount))
@@ -731,6 +743,11 @@ func (m *FuzzManager) maybeTriggerPlateauEscape(sess *managedFuzzSession, sessio
 					}
 				}
 			}
+		}
+		if injected == 0 {
+			sess.zeroYieldPlateaus.Add(1)
+		} else {
+			sess.zeroYieldPlateaus.Store(0)
 		}
 	}()
 }

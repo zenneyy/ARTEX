@@ -63,11 +63,13 @@ type TaskDTO struct {
 	ArchiveBlockedBy   string             `json:"archive_blocked_by_task_id,omitempty"`
 	CompanyIDs               []int64            `json:"company_ids"`
 	CoverageEnabled          bool               `json:"coverage_enabled"` // 资产覆盖度功能开关(创建时定)
-	CapabilityLevel          int                `json:"capability_level,omitempty"`
-	EffectiveCapabilityLevel int                `json:"effective_capability_level"`
-	CapabilityTier           string             `json:"capability_tier,omitempty"`
-	StealthMode              string             `json:"stealth_mode,omitempty"`
-	EffectiveStealthMode     string             `json:"effective_stealth_mode"`
+	CapabilityLevel          int                     `json:"capability_level,omitempty"`
+	EffectiveCapabilityLevel int                     `json:"effective_capability_level"`
+	CapabilityTier           string                  `json:"capability_tier,omitempty"`
+	IsUnlimited              bool                    `json:"is_unlimited,omitempty"`
+	CapabilityOverrides      *db.CapabilityOverrides `json:"capability_overrides,omitempty"`
+	StealthMode              string                  `json:"stealth_mode,omitempty"`
+	EffectiveStealthMode     string                  `json:"effective_stealth_mode"`
 	ProgramProfile           *db.ProgramProfile `json:"program_profile,omitempty"`
 }
 
@@ -148,6 +150,8 @@ func taskDTO(t *Task, status string) TaskDTO {
 		CapabilityLevel:          t.CapabilityLevel,
 		EffectiveCapabilityLevel: effCap.Level,
 		CapabilityTier:           effCap.Tier,
+		IsUnlimited:              effCap.IsUnlimited,
+		CapabilityOverrides:      t.CapabilityOverrides,
 		StealthMode:              t.StealthMode,
 		EffectiveStealthMode:     effCap.StealthMode,
 		ProgramProfile:           agent.GetTaskProgramProfile(tid),

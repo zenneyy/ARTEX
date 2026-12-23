@@ -690,6 +690,7 @@ export const api = {
     credentials?: TaskCredentialInput[];
     verifyCredentials?: boolean;
     capabilityLevel?: number;
+    capabilityOverrides?: import("./capability").CapabilityOverrides | null;
     stealthMode?: "inherit" | "off" | "balanced" | "strict";
   }) =>
     post<Task>("/tasks", {
@@ -711,6 +712,7 @@ export const api = {
       credentials: input.credentials?.length ? input.credentials : undefined,
       verify_credentials: input.verifyCredentials ?? false,
       capability_level: input.capabilityLevel ?? 0,
+      capability_overrides: input.capabilityOverrides ?? undefined,
       stealth_mode: input.stealthMode && input.stealthMode !== "inherit" ? input.stealthMode : undefined,
     }),
   // 批量建任务（S2）：每行一个目标（描述 | 目标），逐条创建；单条失败不影响其他条目。
@@ -722,12 +724,21 @@ export const api = {
     timeout_seconds?: number;
     program_profile?: ProgramProfile;
     capability_level?: number;
+    capability_overrides?: import("./capability").CapabilityOverrides | null;
     stealth_mode?: "inherit" | "off" | "balanced" | "strict";
   }) =>
     post<{ items: { index: number; id?: string; error?: string }[]; created: number; total: number }>(
       "/tasks/batch",
       payload,
     ),
+  updateTaskCapability: (
+    id: string,
+    payload: {
+      capability_level?: number;
+      stealth_mode?: "inherit" | "off" | "balanced" | "strict";
+      capability_overrides?: import("./capability").CapabilityOverrides | null;
+    },
+  ) => put<Task>(`/tasks/${encodeURIComponent(id)}/capability`, payload),
   // 侧栏态势（S2）：低频轮询计数。
   sidebarStatus: () => get<{ tasks_running: number; c2_online: number; proxy_usable: number }>("/sidebar-status"),
   // 规划纠偏（S2）：任务绑定会话（幂等复用同一条线程）+ 当前计划快照。

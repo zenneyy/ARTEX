@@ -131,7 +131,16 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import { capabilityTierLabel, normalizeGlobalCapabilityLevel, resolveCapabilityProfile, type TaskStealthOverride } from "@/lib/capability";
+import {
+  CAPABILITY_LEVEL_FINITE_MAX,
+  CAPABILITY_LEVEL_UNLIMITED,
+  capabilityLevelBadgeLabel,
+  capabilityTierLabel,
+  normalizeGlobalCapabilityLevel,
+  normalizeTaskCapabilityLevel,
+  resolveCapabilityProfile,
+  type TaskStealthOverride,
+} from "@/lib/capability";
 import { applyExploitationModeToFlags, getExploitationModeMeta, resolveExploitationMode } from "@/lib/exploitation-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
@@ -1659,9 +1668,8 @@ function TaskMobileCard({
           Boolean(task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
             <div className="flex flex-wrap justify-end gap-1">
               {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
-                <Badge variant="outline" className="h-4 px-1 font-mono text-[10px]">
-                  L{task.effective_capability_level}
-                  {task.capability_tier ? `·${task.capability_tier}` : ""}
+                <Badge variant={task.is_unlimited || task.effective_capability_level === CAPABILITY_LEVEL_UNLIMITED ? "destructive" : "outline"} className="h-4 px-1 font-mono text-[10px]">
+                  {capabilityLevelBadgeLabel(task.effective_capability_level, task.capability_tier, task.is_unlimited)}
                 </Badge>
               )}
               {task.effective_stealth_mode && task.effective_stealth_mode !== "off" && (
@@ -3632,7 +3640,7 @@ function CreateTaskSheet({
   const [progTimezone, setProgTimezone] = React.useState("");
   const [credSlots, setCredSlots] = React.useState<DraftCredentialSlot[]>(() => createInitialTwoAccountDrafts());
   const [verifyCredsOnCreate, setVerifyCredsOnCreate] = React.useState(true);
-  const [capInherit, setCapInherit] = React.useState(true);
+  const [capChoice, setCapChoice] = React.useState<"inherit" | "slider" | "finite_max" | "unlimited">("inherit");
   const [capLevel, setCapLevel] = React.useState(20);
   const [stealthOverride, setStealthOverride] = React.useState<TaskStealthOverride>("inherit");
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
@@ -3759,7 +3767,14 @@ function CreateTaskSheet({
         programProfile: hasOptProfile ? optProfile : undefined,
         credentials: enabledCreds.length ? enabledCreds : undefined,
         verifyCredentials: enabledCreds.length > 0 && verifyCredsOnCreate,
-        capabilityLevel: capInherit ? 0 : normalizeGlobalCapabilityLevel(capLevel),
+        capabilityLevel:
+          capChoice === "inherit"
+            ? 0
+            : capChoice === "finite_max"
+              ? CAPABILITY_LEVEL_FINITE_MAX
+              : capChoice === "unlimited"
+                ? CAPABILITY_LEVEL_UNLIMITED
+                : normalizeTaskCapabilityLevel(capLevel),
         stealthMode: stealthOverride,
       });
       toast.success("任务已创建");
@@ -3775,6 +3790,9 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
+      setCapChoice("inherit");
+      setCapLevel(20);
+      setStealthOverride("inherit");
       setAuthCfg({ enabled: false, login_url: "", method: "POST", content_type: "json", username: "", password: "" });
       setProgExpanded(false);
       setProgPlatform("");
@@ -3797,7 +3815,7 @@ function CreateTaskSheet({
       setProgWindowStart("");
       setProgWindowEnd("");
       setProgTimezone("");
-      setCapInherit(true);
+      setCapChoice("inherit");
       setCapLevel(20);
       setStealthOverride("inherit");
       setInterceptRules([]);
@@ -4108,14 +4126,21 @@ function CreateTaskSheet({
                   </p>
                 </div>
                 <div className="grid gap-2 rounded-md border p-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <Label className="text-sm font-medium">闭环能力等级（可选覆盖）</Label>
-                    <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <Checkbox checked={capInherit} onCheckedChange={(v) => setCapInherit(!!v)} />
-                      继承全局设置（默认 20 Max CRS）
-                    </label>
+                    <Select value={capChoice} onValueChange={(v) => setCapChoice(v as "inherit" | "slider" | "finite_max" | "unlimited")}>
+                      <SelectTrigger className="h-8 w-56 text-xs">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="inherit">继承全局设置（默认）</SelectItem>
+                        <SelectItem value="slider">自定义等级（1–20 滑块）</SelectItem>
+                        <SelectItem value="finite_max">Lv.21 · Finite Max（超高上限 + 防护）</SelectItem>
+                        <SelectItem value="unlimited">Lv.22 · ∞ Unlimited（无限制收敛 + 双平面防护）</SelectItem>
+                      </SelectContent>
+                    </Select>
                   </div>
-                  {!capInherit && (
+                  {capChoice === "slider" && (
                     <div className="space-y-1.5">
                       <div className="flex items-center justify-between text-xs">
                         <span>单任务能力等级</span>
@@ -4128,7 +4153,7 @@ function CreateTaskSheet({
                         max={20}
                         step={1}
                         value={[capLevel]}
-                        onValueChange={(v) => setCapLevel(normalizeGlobalCapabilityLevel(v[0] ?? 20))}
+                        onValueChange={(v) => setCapLevel(Math.min(20, normalizeGlobalCapabilityLevel(v[0] ?? 20)))}
                       />
                     </div>
                   )}
