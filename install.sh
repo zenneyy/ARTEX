@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
-# ARTEX 安装脚本：① 全部 Docker  ② 本地编译运行
+# ARTEX 1-command installer & clean scratch launcher:
+#   ./install.sh                         # Interactive menu (Docker pull / Docker build / Local Go)
+#   ./install.sh --pull                  # Non-interactive GHCR pull + start (keeps existing volumes)
+#   ./install.sh --wipe --pull           # Clean scratch reset (wipe volumes/data + pull GHCR + start + print setup token)
+#   ./install.sh --wipe --pull --android # Clean scratch reset + Android ADB/USB/AVD bridge (--profile android)
+#   ./install.sh --build [--android]     # Local Docker build + start
+#   ./install.sh --local                 # Bare-metal Go + PostgreSQL build & run
 set -euo pipefail
 cd "$(cd "$(dirname "$0")" && pwd)"
 
@@ -9,90 +15,238 @@ warn(){ printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die(){  printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
 ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"; }
 rand(){ head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
+hex32(){ head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'; }
 
-# ── docker 环境检测 / 自动安装 ───────────────────
+MODE=""
+USE_PULL=0
+WIPE=0
+ENABLE_ANDROID=0
+IMAGE_TAG=""
+IMAGE_REPO="${ARTEX_IMAGE:-ghcr.io/zenneyy/artex}"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --pull)    MODE="docker"; USE_PULL=1; shift ;;
+    --build)   MODE="docker"; USE_PULL=0; shift ;;
+    --docker)  MODE="docker"; shift ;;
+    --local)   MODE="local"; shift ;;
+    --wipe|--from-scratch) WIPE=1; [ -z "$MODE" ] && MODE="docker"; shift ;;
+    --android) ENABLE_ANDROID=1; [ -z "$MODE" ] && MODE="docker"; shift ;;
+    --tag)
+      [ "$#" -ge 2 ] || die "--tag requires a value (e.g. latest or v0.3.22)"
+      IMAGE_TAG="$2"; shift 2 ;;
+    --image)
+      [ "$#" -ge 2 ] || die "--image requires a repository value"
+      IMAGE_REPO="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
+    *) die "Unknown flag: $1 (use --help)" ;;
+  esac
+done
+
+run_root(){
+  if [ "$(id -u)" = "0" ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
+
+upsert_env(){
+  local key="$1" val="$2"
+  touch .env
+  if grep -q "^${key}=" .env; then
+    sed -i.bak "s|^${key}=.*|${key}=${val}|" .env && rm -f .env.bak
+  else
+    printf '%s=%s\n' "$key" "$val" >> .env
+  fi
+}
+
+env_val(){
+  local key="$1"
+  grep -E "^${key}=" .env 2>/dev/null | head -n1 | cut -d= -f2- || true
+}
+
 ensure_docker(){
   if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
-    ok "已检测到 docker 与 docker compose"; return
+    ok "Detected docker & docker compose"; return
   fi
-  warn "未检测到 docker / docker compose"
-  case "$(uname -s)" in
-    Linux)
-      if [ "$(ask '自动安装 Docker? (y/n)' y)" = y ]; then
-        if [ -r /etc/os-release ]; then
-          . /etc/os-release
-          if [ "${ID:-}" = "ubuntu" ] || [ "${ID:-}" = "debian" ]; then
-            sudo apt-get update
-            sudo apt-get install -y ca-certificates curl gnupg
-            sudo install -m 0755 -d /etc/apt/keyrings
-            curl -fsSL "https://download.docker.com/linux/${ID}/gpg" | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-            sudo chmod a+r /etc/apt/keyrings/docker.gpg
-            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
-            sudo apt-get update
-            sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
-            sudo usermod -aG docker "$USER" || true
-            ok "Docker 安装完成（用户组变更需重新登录后免 sudo）"
-          else
-            die "请参考官方文档为 ${ID:-Linux} 安装 Docker Engine 与 Compose 插件: https://docs.docker.com/engine/install/"
-          fi
-        else
-          die "无法识别系统发行版，请按官方指南安装 Docker: https://docs.docker.com/engine/install/"
-        fi
+  warn "docker / docker compose not found"
+  if [ "$(uname -s)" = "Linux" ]; then
+    local do_inst="y"
+    if [ -t 0 ] && [ -z "$MODE" ]; then
+      do_inst="$(ask 'Install Docker Engine + Compose plugin automatically? (y/n)' y)"
+    fi
+    if [ "$do_inst" = "y" ]; then
+      [ -r /etc/os-release ] || die "Cannot detect Linux distro; install Docker manually"
+      # shellcheck disable=SC1091
+      . /etc/os-release
+      if [ "${ID:-}" = "ubuntu" ] || [ "${ID:-}" = "debian" ] || [ "${ID:-}" = "kali" ]; then
+        local codename="${VERSION_CODENAME:-bookworm}"
+        local repo_os="$ID"
+        [ "$ID" = "kali" ] && { repo_os="debian"; codename="bookworm"; }
+        run_root apt-get update
+        run_root apt-get install -y ca-certificates curl gnupg
+        run_root install -m 0755 -d /etc/apt/keyrings
+        curl -fsSL "https://download.docker.com/linux/${repo_os}/gpg" | run_root gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+        run_root chmod a+r /etc/apt/keyrings/docker.gpg
+        echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${repo_os} ${codename} stable" | run_root tee /etc/apt/sources.list.d/docker.list >/dev/null
+        run_root apt-get update
+        run_root apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+        run_root usermod -aG docker "$USER" || true
+        ok "Docker installed"
       else
-        die "请自行安装 docker 后重试"
-      fi ;;
-    Darwin) die "macOS 请安装 Docker Desktop：https://www.docker.com/products/docker-desktop/" ;;
-    *)      die "请自行安装 docker 后重试" ;;
-  esac
-}
-
-# ── ① 全部 Docker ───────────────────────────────
-install_docker(){
-  ensure_docker
-  if [ ! -f .env ]; then
-    cp .env.example .env 2>/dev/null || true
-    local pw rtok key
-    pw="$(ask 'Postgres 密码（回车随机生成）' "$(rand)")"
-    rtok="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    key="$(ask 'ANTHROPIC_API_KEY（可留空，后续在 UI 配）' '')"
-    sed -i.bak "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${pw}|" .env
-    sed -i.bak "s|^ARTEX_RUNNER_TOKEN=.*|ARTEX_RUNNER_TOKEN=${rtok}|" .env
-    sed -i.bak "s|^ANTHROPIC_API_KEY=.*|ANTHROPIC_API_KEY=${key}|" .env
-    rm -f .env.bak
-    ok "已生成 .env（POSTGRES_PASSWORD 与 ARTEX_RUNNER_TOKEN 已设置）"
+        die "Install Docker manually for ${ID:-Linux}: https://docs.docker.com/engine/install/"
+      fi
+    else
+      die "Docker is required for container mode"
+    fi
   else
-    info "沿用已存在的 .env"
+    die "Install Docker Desktop first: https://www.docker.com/products/docker-desktop/"
   fi
-  info "拉取镜像并启动…"
-  docker compose pull || true
-  docker compose up -d
-  ok "启动完成 → http://localhost:8787"
-  info "查看日志：docker compose logs -f artex"
 }
 
-# ── ② 本地编译运行 ──────────────────────────────
+ensure_seclists(){
+  local sl_dir="${ARTEX_SECLISTS_DIR:-/usr/share/seclists}"
+  if [ -d "${sl_dir}/Discovery" ]; then
+    ok "Detected SecLists at ${sl_dir}"
+    return
+  fi
+  if command -v apt-get >/dev/null 2>&1; then
+    info "Installing seclists for read-only /usr/share/seclists mount..."
+    run_root apt-get update && run_root apt-get install -y seclists || warn "Could not install seclists via apt-get; continuing"
+  else
+    warn "SecLists not found at ${sl_dir}/Discovery (optional host mount)"
+  fi
+}
+
+ensure_shared_dirs(){
+  mkdir -p data/tasks data/nuclei-templates data/playwright_sessions .artex_build skills
+  run_root chown -R 1000:1002 data .artex_build || warn "Unable to chown data/.artex_build to 1000:1002"
+  run_root chmod 0770 data || true
+  run_root chmod -R 2770 data/tasks data/nuclei-templates data/playwright_sessions .artex_build || true
+  chmod -R a+rX skills 2>/dev/null || true
+}
+
+prepare_env(){
+  if [ ! -f .env ]; then
+    [ -f .env.example ] && cp .env.example .env || touch .env
+    chmod 600 .env
+  fi
+
+  local cur_pw cur_tok
+  cur_pw="$(env_val POSTGRES_PASSWORD)"
+  cur_tok="$(env_val ARTEX_RUNNER_TOKEN)"
+  if [ -z "$cur_pw" ] || [ "$cur_pw" = "change-me-please" ]; then
+    upsert_env POSTGRES_PASSWORD "$(rand)"
+  fi
+  if [ -z "$cur_tok" ] || [ "$cur_tok" = "change-me-runner-token" ]; then
+    upsert_env ARTEX_RUNNER_TOKEN "$(hex32)"
+  fi
+
+  if [ "$USE_PULL" = "1" ]; then
+    upsert_env ARTEX_IMAGE "$IMAGE_REPO"
+    upsert_env ARTEX_TAG "${IMAGE_TAG:-latest}"
+  elif [ -n "$IMAGE_TAG" ]; then
+    upsert_env ARTEX_TAG "$IMAGE_TAG"
+  fi
+
+  if [ "$ENABLE_ANDROID" = "1" ]; then
+    upsert_env ARTEX_ANDROID_BRIDGE "1"
+    upsert_env ARTEX_ANDROID_DEVICE_MODE "auto"
+    upsert_env ARTEX_ANDROID_ADB_SOCKET "tcp:host.docker.internal:5037"
+    upsert_env ARTEX_ANDROID_FRIDA_ADDR "host.docker.internal:27042"
+    [ -z "$(env_val ARTEX_PROXY_BIND_IP)" ] && upsert_env ARTEX_PROXY_BIND_IP "127.0.0.1"
+  fi
+  chmod 600 .env
+}
+
+wipe_stack(){
+  warn "Wiping existing containers, volumes (DB, secrets, IPC, PATT corpus), and local data/.artex_build..."
+  docker compose --profile android down -v --remove-orphans 2>/dev/null || docker compose down -v --remove-orphans 2>/dev/null || true
+  for vol in artex_pgdata artex_artex_secrets artex_runner_ipc artex_patt_corpus pgdata artex_secrets runner_ipc patt_corpus; do
+    docker volume rm "$vol" 2>/dev/null || true
+  done
+  run_root rm -rf data .artex_build 2>/dev/null || rm -rf data .artex_build
+}
+
+wait_for_health_and_token(){
+  local bind_ip port url i
+  bind_ip="$(env_val ARTEX_BIND_IP)"
+  [ -z "$bind_ip" ] || [ "$bind_ip" = "0.0.0.0" ] && bind_ip="127.0.0.1"
+  url="http://${bind_ip}:8787/api/health"
+  info "Waiting for ARTEX control plane (${url})..."
+  for i in $(seq 1 30); do
+    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+      ok "ARTEX healthcheck OK"
+      break
+    fi
+    sleep 2
+  done
+  docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} ps
+  info "One-time admin setup token (empty if admin already initialized):"
+  docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} exec -T artex cat /var/lib/artex-secrets/setup.token 2>/dev/null \
+    || echo "  (Admin already initialized or still finishing startup; run: docker compose exec artex cat /var/lib/artex-secrets/setup.token)"
+  echo ""
+  ok "Web UI -> ${url%/api/health}"
+  info "Click 'Sync / Connect' in /system/payload-lab for PayloadsAllTheThings, and /system/settings for Android AVD / Rooted Physical Device."
+}
+
+install_docker(){
+  ensure_docke
+  if [ "$WIPE" = "1" ]; then
+    wipe_stack
+  fi
+  ensure_seclists
+  prepare_env
+  ensure_shared_dirs
+
+  COMPOSE_ARGS=()
+  if [ "$ENABLE_ANDROID" = "1" ]; then
+    COMPOSE_ARGS=(--profile android)
+    if command -v adb >/dev/null 2>&1; then
+      info "Stopping any host adb daemon so isolated artex-adb sidecar owns :5037..."
+      adb kill-server 2>/dev/null || true
+    fi
+  fi
+
+  if [ "$USE_PULL" = "1" ]; then
+    info "Pulling prebuilt images from GHCR ($(env_val ARTEX_IMAGE):$(env_val ARTEX_TAG))..."
+    docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} pull
+    docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} up -d --pull never --force-recreate
+  else
+    info "Building ARTEX Docker image locally and starting stack..."
+    docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} build artex
+    docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} up -d --force-recreate
+  fi
+
+  wait_for_health_and_token
+}
+
 install_local(){
-  echo "数据库安装方式："
-  echo "  1) 连接已有 PostgreSQL"
-  echo "  2) 用 Docker 起一个 PostgreSQL（需要 docker）"
-  case "$(ask '选择' 1)" in
+  echo "Database mode:"
+  echo "  1) Connect existing PostgreSQL"
+  echo "  2) Start local PostgreSQL container via Docker"
+  case "$(ask 'Choice' 1)" in
     2)
-      ensure_docker
-      local pw; pw="$(ask 'Postgres 密码（回车随机）' "$(rand)")"
+      ensure_docke
+      local pw; pw="$(ask 'Postgres password (Enter = random)' "$(rand)")"
       docker run -d --name artex-pg -p 127.0.0.1:5432:5432 \
         -e POSTGRES_USER=artex -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artex \
         -v artex-pg:/var/lib/postgresql/data postgres:16-alpine
-      DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=artex DB_PASS="$pw" DB_NAME=artex DB_SSL=disable ;;
+      DB_HOST=127.0.0.1; DB_PORT=5432; DB_USER=artex; DB_PASS="$pw"; DB_NAME=artex; DB_SSL=disable ;;
     *)
-      DB_HOST="$(ask '数据库地址' 127.0.0.1)"
-      DB_PORT="$(ask '端口' 5432)"
-      DB_USER="$(ask '账号' artex)"
-      DB_PASS="$(ask '密码' '')"
-      DB_NAME="$(ask '数据库名' artex)"
+      DB_HOST="$(ask 'DB host' 127.0.0.1)"
+      DB_PORT="$(ask 'DB port' 5432)"
+      DB_USER="$(ask 'DB user' artex)"
+      DB_PASS="$(ask 'DB password' '')"
+      DB_NAME="$(ask 'DB name' artex)"
       DB_SSL="$(ask 'sslmode (disable/require)' disable)" ;;
   esac
 
-  # 生成 config.json
   cat > config.json <<JSON
 {
   "database": {
@@ -106,36 +260,45 @@ install_local(){
 }
 JSON
   chmod 600 config.json
-  ok "已生成 config.json (0600)"
+  ok "Wrote config.json (0600)"
 
-  # go 环境检查
-  command -v go >/dev/null 2>&1 || die "未检测到 Go，请先安装 Go（>=1.26）：https://go.dev/dl/"
+  command -v go >/dev/null 2>&1 || die "Go (>=1.26) required: https://go.dev/dl/"
   ok "Go: $(go version)"
-
-  # 内嵌前端需要 node 出静态产物
   if command -v npm >/dev/null 2>&1; then
-    info "构建前端静态产物…"
+    info "Building static frontend..."
     ( cd web && npm ci && npm run build:static )
     rm -rf server/webui/dist && cp -r web/out server/webui/dist
-    info "编译内嵌单二进制…"
+    info "Compiling single binary with embedded UI..."
     CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
   else
-    warn "未检测到 npm：将编译**不内嵌前端**的后端（前端需另跑 npm run dev）"
+    warn "npm missing; building backend without embedded UI"
     CGO_ENABLED=0 go build -o artex ./cmd/artex
   fi
-  ok "编译完成 → ./artex"
-
-  info "启动…（Ctrl-C 退出）"
+  ok "Build complete -> ./artex"
   ./artex
 }
 
-echo "=============================="
-echo "  ARTEX 安装"
-echo "  1) 全部 Docker 安装"
-echo "  2) 本地运行（go 编译）"
-echo "=============================="
-case "$(ask '选择' 1)" in
-  1) install_docker ;;
-  2) install_local ;;
-  *) die "无效选择" ;;
+if [ -z "$MODE" ]; then
+  echo "=============================="
+  echo "  ARTEX Installer"
+  echo "  1) Docker pull from GHCR (recommended)"
+  echo "  2) Docker pull + wipe clean from scratch"
+  echo "  3) Docker build locally"
+  echo "  4) Bare-metal Go build & run"
+  echo "=============================="
+  case "$(ask 'Select' 1)" in
+    1) MODE="docker"; USE_PULL=1 ;;
+    2) MODE="docker"; USE_PULL=1; WIPE=1 ;;
+    3) MODE="docker"; USE_PULL=0 ;;
+    4) MODE="local" ;;
+    *) die "Invalid selection" ;;
+  esac
+  if [ "$MODE" = "docker" ] && [ -t 0 ]; then
+    [ "$(ask 'Enable Kali Android AVD/USB ADB sidecar (--profile android)? (y/n)' y)" = y ] && ENABLE_ANDROID=1
+  fi
+fi
+
+case "$MODE" in
+  docker) install_docker ;;
+  local)  install_local ;;
 esac

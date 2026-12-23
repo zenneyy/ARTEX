@@ -155,4 +155,296 @@ func TestAndroidLabAPI_SettingsEventsPlaybookAndPlayStoreBootstrap(t *testing.T)
 	if alMap, ok := crsOut["android_lab"].(map[string]any); !ok || alMap["serial"] != "emulator-5554" {
 		t.Fatalf("expected android_lab config in CRS overview, got %v", crsOut["android_lab"])
 	}
+
+	// 6. Verify validation & physical-device snapshot guardrails on discover / pair / sync / snapshot
+	code, _, raw = do(http.MethodPost, "/api/settings/android-lab/pair", map[string]any{
+		"pair_addr": "badaddr;rm",
+		"code":      "123456",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid pair_addr, got %d %s", code, raw)
+	}
+	code, _, raw = do(http.MethodPut, "/api/settings/android-lab", map[string]any{
+		"device_mode": "physical_wifi",
+		"device_kind": "physical",
+		"serial":      "192.168.1.50:5555",
+		"wifi_addr":   "192.168.1.50:5555",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("PUT physical_wifi config failed: %d %s", code, raw)
+	}
+	code, _, raw = do(http.MethodPost, "/api/settings/android-lab/snapshot", map[string]any{
+		"action": "load",
+		"name":   "clean_rooted_base",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when attempting emulator snapshot on physical device, got %d %s", code, raw)
+	}
+	code, snapListOut, raw := do(http.MethodPost, "/api/settings/android-lab/snapshot", map[string]any{
+		"action": "list",
+	})
+	if code != http.StatusOK || snapListOut["snapshots_supported"] != false {
+		t.Fatalf("expected snapshots_supported=false on physical list, got %d %s", code, raw)
+	}
+}
+
+func TestAndroidLab_ParseADBDevicesAndSyncWithMockBinaries(t *testing.T) {
+	parsed := parseADBDevicesLong(strings.Join([]string{
+		"List of devices attached",
+		"emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:1",
+		"192.168.1.77:5555      device product:panther model:Pixel_7 device:panther transport_id:2",
+		"2A141FDH200123         device usb:1-2 product:panther model:Pixel_7 device:panther transport_id:3",
+	}, "\n"), "tcp:host.docker.internal:5037")
+	if len(parsed) != 3 {
+		t.Fatalf("expected 3 parsed devices, got %d (%+v)", len(parsed), parsed)
+	}
+	if !parsed[0].IsEmulator || parsed[0].DeviceKind != "avd" {
+		t.Fatalf("expected emulator-5554 as avd, got %+v", parsed[0])
+	}
+	if parsed[1].IsEmulator || parsed[1].Transport != "tcp" || parsed[1].DeviceKind != "physical" {
+		t.Fatalf("expected Wi-Fi device as physical tcp, got %+v", parsed[1])
+	}
+	if parsed[2].IsEmulator || parsed[2].Transport != "usb" || parsed[2].DeviceKind != "physical" {
+		t.Fatalf("expected USB device as physical usb, got %+v", parsed[2])
+	}
+
+	m, err := NewManager(tempDir(t), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	// Stage fake adb & frida-ps scripts in temp PATH to exercise full discover -> pair -> sync flow.
+	binDir := tempDir(t)
+	fakeADB := filepath.Join(binDir, "adb")
+	fakeFrida := filepath.Join(binDir, "frida-ps")
+	adbScript := `#!/usr/bin/env bash
+set -e
+args="$*"
+case "$args" in
+  *"devices -l"*)
+    printf "List of devices attached\n192.168.1.77:5555 device product:panther model:Pixel_7 device:panther transport_id:2\n"
+    ;;
+  *"get-state"*)
+    printf "device\n"
+    ;;
+  *"pair "*)
+    printf "Successfully paired to 192.168.1.77:37123\n"
+    ;;
+  *"connect "*)
+    printf "connected to 192.168.1.77:5555\n"
+    ;;
+  *"getprop ro.product.model"*)
+    printf "Pixel 7\n"
+    ;;
+  *"getprop ro.build.version.sdk"*)
+    printf "34\n"
+    ;;
+  *"getprop ro.build.version.release"*)
+    printf "14\n"
+    ;;
+  *"getprop ro.product.cpu.abilist"*)
+    printf "arm64-v8a,armeabi-v7a,armeabi\n"
+    ;;
+  *"getprop ro.kernel.qemu"*)
+    printf "\n"
+    ;;
+  *"su -c id"*)
+    printf "uid=0(root) gid=0(root) groups=0(root)\n"
+    ;;
+  *"pm path com.android.vending"*)
+    printf "package:/product/priv-app/Phonesky/Phonesky.apk\n"
+    ;;
+  *"cacerts"*)
+    printf "128\n"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`
+	fridaScript := `#!/usr/bin/env bash
+printf " PID  Name\n1234  com.example.target\n"
+`
+	if err := os.WriteFile(fakeADB, []byte(adbScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeFrida, []byte(fridaScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_DISABLE_BWRAP", "1")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	td := tempDir(t)
+	s := newTestServer(t, context.Background(), m, td, td, td)
+	t.Cleanup(func() {
+		_ = s.m.pg.SetBool(settingAndroidLabEnabled, false)
+		_ = s.m.pg.SetSetting(settingAndroidLabDeviceMode, "auto")
+		_ = s.m.pg.SetSetting(settingAndroidLabDeviceKind, "")
+		_ = s.m.pg.SetSetting(settingAndroidLabSerial, "")
+		_ = s.m.pg.SetSetting(settingAndroidLabWifiAddr, "")
+		_ = s.m.pg.SetSetting(settingAndroidLabADBSocket, "")
+		_ = s.m.pg.SetSetting(settingAndroidLabFridaAddr, "")
+	})
+
+	tok, err := signTestJWT(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	do := func(method, path string, body any) (int, map[string]any, string) {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(method, path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out, rec.Body.String()
+	}
+
+	code, syncRes, raw := do(http.MethodPost, "/api/settings/android-lab/sync", map[string]any{
+		"device_mode": "physical_wifi",
+		"wifi_addr":   "192.168.1.77:5555",
+		"proxy_mode":  "artex",
+	})
+	if code != http.StatusOK || syncRes["ok"] != true {
+		t.Fatalf("syncAndroidLab failed: %d %s", code, raw)
+	}
+	cfgMap, _ := syncRes["config"].(map[string]any)
+	probeMap, _ := syncRes["probe"].(map[string]any)
+	if cfgMap["device_kind"] != "physical" || cfgMap["serial"] != "192.168.1.77:5555" || cfgMap["frida_addr"] != "192.168.1.77:27042" {
+		t.Fatalf("unexpected synced physical config: %+v", cfgMap)
+	}
+	if probeMap["root_ok"] != true || probeMap["frida_ok"] != true || probeMap["snapshots_supported"] != false {
+		t.Fatalf("unexpected synced physical probe: %+v", probeMap)
+	}
+}
+
+func TestAndroidLab_SyncModeSwitchBetweenAVDUSBAndWifi(t *testing.T) {
+	m, err := NewManager(tempDir(t), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+
+	binDir := tempDir(t)
+	fakeADB := filepath.Join(binDir, "adb")
+	fakeFrida := filepath.Join(binDir, "frida-ps")
+	adbScript := `#!/usr/bin/env bash
+set -e
+args="$*"
+case "$args" in
+  *"devices -l"*)
+    printf "List of devices attached\nemulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86_64 device:emu64xa transport_id:1\n2A141FDH200123         device usb:1-2 product:panther model:Pixel_7 device:panther transport_id:2\n192.168.1.77:5555      device product:panther model:Pixel_7_WiFi device:panther transport_id:3\n"
+    ;;
+  *"get-state"*)
+    printf "device\n"
+    ;;
+  *"connect "*)
+    printf "connected to 192.168.1.77:5555\n"
+    ;;
+  *"-s emulator-5554 shell getprop ro.kernel.qemu"*)
+    printf "1\n"
+    ;;
+  *"getprop ro.kernel.qemu"*)
+    printf "\n"
+    ;;
+  *"getprop ro.product.model"*)
+    printf "TestDevice\n"
+    ;;
+  *"getprop ro.build.version.sdk"*)
+    printf "34\n"
+    ;;
+  *"getprop ro.build.version.release"*)
+    printf "14\n"
+    ;;
+  *"getprop ro.product.cpu.abilist"*)
+    printf "arm64-v8a\n"
+    ;;
+  *"su -c id"*)
+    printf "uid=0(root)\n"
+    ;;
+  *"pm path com.android.vending"*)
+    printf "package:/product/priv-app/Phonesky/Phonesky.apk\n"
+    ;;
+  *"cacerts"*)
+    printf "100\n"
+    ;;
+  *"emu avd snapshot list"*)
+    printf "1 clean_rooted_base 100M\n"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+`
+	fridaScript := "#!/usr/bin/env bash\nprintf \" PID  Name\\n101  system_server\\n\"\n"
+	if err := os.WriteFile(fakeADB, []byte(adbScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeFrida, []byte(fridaScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ARTEX_DISABLE_BWRAP", "1")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	td := tempDir(t)
+	s := newTestServer(t, context.Background(), m, td, td, td)
+	t.Cleanup(func() {
+		_ = s.m.pg.SetBool(settingAndroidLabEnabled, false)
+		_ = s.m.pg.SetSetting(settingAndroidLabDeviceMode, "auto")
+		_ = s.m.pg.SetSetting(settingAndroidLabDeviceKind, "")
+		_ = s.m.pg.SetSetting(settingAndroidLabSerial, "")
+		_ = s.m.pg.SetSetting(settingAndroidLabWifiAddr, "")
+		_ = s.m.pg.SetSetting(settingAndroidLabADBSocket, "")
+		_ = s.m.pg.SetSetting(settingAndroidLabFridaAddr, "")
+	})
+	tok, err := signTestJWT(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	postSync := func(body map[string]any) (map[string]any, map[string]any) {
+		b, _ := json.Marshal(body)
+		req := httptest.NewRequest(http.MethodPost, "/api/settings/android-lab/sync", bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		if rec.Code != http.StatusOK || out["ok"] != true {
+			t.Fatalf("sync %+v failed: %d %s", body, rec.Code, rec.Body.String())
+		}
+		return out["config"].(map[string]any), out["probe"].(map[string]any)
+	}
+
+	// 1. AVD mode picks emulator-5554
+	cfg, probe := postSync(map[string]any{"device_mode": "avd"})
+	if cfg["serial"] != "emulator-5554" || cfg["device_kind"] != "avd" || probe["snapshots_supported"] != true {
+		t.Fatalf("avd sync mismatch: cfg=%+v probe=%+v", cfg, probe)
+	}
+
+	// 2. Switching to physical_usb with stale serial/frida_addr ignores stale emulator-5554 and picks USB phone
+	cfg, probe = postSync(map[string]any{
+		"device_mode": "physical_usb",
+		"serial":      "emulator-5554",
+		"frida_addr":  "",
+	})
+	if cfg["serial"] != "2A141FDH200123" || cfg["device_kind"] != "physical" || cfg["frida_addr"] != "127.0.0.1:27042" || probe["snapshots_supported"] != false {
+		t.Fatalf("physical_usb switch mismatch: cfg=%+v probe=%+v", cfg, probe)
+	}
+
+	// 3. Switching to physical_wifi connects Wi-Fi phone and sets phone IP Frida target
+	cfg, probe = postSync(map[string]any{
+		"device_mode": "physical_wifi",
+		"wifi_addr":   "192.168.1.77:5555",
+	})
+	if cfg["serial"] != "192.168.1.77:5555" || cfg["device_kind"] != "physical" || cfg["frida_addr"] != "192.168.1.77:27042" || probe["snapshots_supported"] != false {
+		t.Fatalf("physical_wifi switch mismatch: cfg=%+v probe=%+v", cfg, probe)
+	}
+
+	// 4. Switching back to avd replaces stale phone Frida IP with AVD Frida target cleanly
+	cfg, probe = postSync(map[string]any{"device_mode": "avd"})
+	if cfg["serial"] != "emulator-5554" || cfg["device_kind"] != "avd" || cfg["frida_addr"] != "127.0.0.1:27042" || probe["snapshots_supported"] != true {
+		t.Fatalf("switch back to avd mismatch: cfg=%+v probe=%+v", cfg, probe)
+	}
 }

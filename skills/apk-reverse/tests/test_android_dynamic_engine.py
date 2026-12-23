@@ -79,3 +79,33 @@ def test_parse_uiautomator_nodes_and_snapshots():
 
     snaps = mod.parse_snapshot_list("List of snapshots present on all disks:\nID TAG VM SIZE DATE\n1 clean_rooted_base 120M 2026-12-21\nOK\n")
     assert snaps == ["clean_rooted_base"]
+
+
+def test_action_status_physical_vs_avd(monkeypatch):
+    def fake_adb_physical(args, timeout=15):
+        joined = " ".join(args)
+        if "get-state" in joined:
+            return 0, "device"
+        if "ro.kernel.qemu" in joined:
+            return 0, ""
+        if "ro.product.model" in joined:
+            return 0, "Pixel 7"
+        if "ro.product.cpu.abilist" in joined:
+            return 0, "arm64-v8a"
+        if "su -c id" in joined:
+            return 0, "uid=0(root)"
+        if "com.android.vending" in joined:
+            return 0, "package:/product/priv-app/Phonesky/Phonesky.apk"
+        if "emu avd snapshot" in joined:
+            raise AssertionError("emu snapshot command must NOT run on physical device")
+        return 0, ""
+
+    monkeypatch.setenv("ANDROID_SERIAL", "192.168.1.50:5555")
+    monkeypatch.setattr(mod, "_run_adb", fake_adb_physical)
+    st = mod.action_status()
+    assert st["adb_connected"] is True
+    assert st["is_emulator"] is False
+    assert st["device_kind"] == "physical"
+    assert st["snapshots_supported"] is False
+    assert st["root_ok"] is True
+    assert st["snapshots"] == []

@@ -295,13 +295,23 @@ def synthesize_component_audit_plan(
     return plan
 
 
+def _detect_is_emulator(serial: str = "") -> bool:
+    s = (serial or os.environ.get("ANDROID_SERIAL", "")).strip().lower()
+    if s.startswith("emulator-"):
+        return True
+    _, qemu = _run_adb(["shell", "getprop", "ro.kernel.qemu"], timeout=4)
+    return qemu.strip() == "1"
+
+
 def action_status() -> dict[str, Any]:
     rc, st = _run_adb(["get-state"], timeout=6)
     connected = rc == 0 and st.strip() == "device"
+    serial = os.environ.get("ANDROID_SERIAL", "")
     res: dict[str, Any] = {
         "adb_connected": connected,
-        "serial": os.environ.get("ANDROID_SERIAL", ""),
+        "serial": serial,
         "adb_socket": os.environ.get("ADB_SERVER_SOCKET", ""),
+        "device_mode": os.environ.get("ARTEX_ANDROID_DEVICE_MODE", "auto"),
         "state": st.strip(),
     }
     if not connected:
@@ -314,13 +324,20 @@ def action_status() -> dict[str, Any]:
     ):
         _, val = _run_adb(["shell", "getprop", prop], timeout=4)
         res[key] = val.strip()
+    is_emu = _detect_is_emulator(serial)
+    res["is_emulator"] = is_emu
+    res["device_kind"] = "avd" if is_emu else "physical"
+    res["snapshots_supported"] = is_emu
     res["arm64_translation_ok"] = "arm64-v8a" in res.get("abilist", "").lower()
     _, id_out = _run_adb(["shell", "su -c id 2>/dev/null || id"], timeout=4)
     res["root_ok"] = "uid=0" in id_out
     _, pm_play = _run_adb(["shell", "pm", "path", "com.android.vending"], timeout=4)
     res["play_store_installed"] = "package:" in pm_play
-    _, snap_out = _run_adb(["emu", "avd", "snapshot", "list"], timeout=6)
-    res["snapshots"] = parse_snapshot_list(snap_out)
+    if is_emu:
+        _, snap_out = _run_adb(["emu", "avd", "snapshot", "list"], timeout=6)
+        res["snapshots"] = parse_snapshot_list(snap_out)
+    else:
+        res["snapshots"] = []
     return res
 
 
@@ -420,7 +437,7 @@ def action_dynamic_audit(
         return {
             "status": "device_unavailable",
             "device": dev,
-            "error": "No connected Android AVD found. Start host AVD and configure System Settings -> Android AVD Lab.",
+            "error": "No connected Android device found. Start Kali AVD or connect a rooted physical phone and click Sync in System Settings -> Android Lab.",
             "steps": steps,
         }
 
@@ -664,15 +681,20 @@ def main() -> None:
             rc, txt = _run_adb(["shell", "settings", "put", "global", "http_proxy", addr], timeout=8)
             out = {"status": "configured" if rc == 0 else "error", "proxy": addr, "output": txt}
     elif args.action == "snapshot":
-        if args.snapshot_op == "list":
+        if not _detect_is_emulator():
+            if args.snapshot_op == "list":
+                out = {"status": "ok", "snapshots_supported": False, "snapshots": []}
+            else:
+                out = {"status": "unsupported", "snapshots_supported": False, "error": "AVD snapshots require an emulator; connected device is physical hardware"}
+        elif args.snapshot_op == "list":
             rc, txt = _run_adb(["emu", "avd", "snapshot", "list"], timeout=10)
-            out = {"status": "ok" if rc == 0 else "error", "snapshots": parse_snapshot_list(txt), "output": txt}
+            out = {"status": "ok" if rc == 0 else "error", "snapshots_supported": True, "snapshots": parse_snapshot_list(txt), "output": txt}
         else:
             if not SNAP_RE.match(args.snapshot_name):
                 out = {"error": "invalid snapshot name"}
             else:
                 rc, txt = _run_adb(["emu", "avd", "snapshot", args.snapshot_op, args.snapshot_name], timeout=25)
-                out = {"status": "ok" if rc == 0 else "error", "op": args.snapshot_op, "name": args.snapshot_name, "output": txt}
+                out = {"status": "ok" if rc == 0 else "error", "snapshots_supported": True, "op": args.snapshot_op, "name": args.snapshot_name, "output": txt}
     elif args.action == "uninstall":
         if not PKG_RE.match(args.package):
             out = {"error": "invalid package name"}

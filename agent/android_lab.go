@@ -10,12 +10,16 @@ import (
 	"sync"
 )
 
-// AndroidLabConfig describes the host/networked Android AOSP AVD lab target
-// (e.g. Google AOSP x86_64 google_apis_playstore + rootAVD/Magisk + libndk_translation).
+// AndroidLabConfig describes the host/networked Android target — either a local AOSP AVD
+// emulator (google_apis_playstore + rootAVD/Magisk + libndk_translation + snapshots)
+// or a rooted physical Android device connected via USB ADB bridge or Wi-Fi/TCP ADB.
 type AndroidLabConfig struct {
 	Enabled            bool   `json:"enabled"`
+	DeviceMode         string `json:"device_mode"` // auto | avd | physical_usb | physical_wifi
+	DeviceKind         string `json:"device_kind"` // "" | avd | physical
 	ADBSocket          string `json:"adb_socket"`
 	Serial             string `json:"serial"`
+	WifiAddr           string `json:"wifi_addr"`
 	FridaAddr          string `json:"frida_addr"`
 	FridaPort          int    `json:"frida_port"`
 	ProxyMode          string `json:"proxy_mode"` // off | artex | burp | custom
@@ -23,6 +27,7 @@ type AndroidLabConfig struct {
 	SnapshotName       string `json:"snapshot_name"`
 	AutoResetSnapshot  bool   `json:"auto_reset_snapshot"`
 	AllowDeviceInstall bool   `json:"allow_device_install"`
+	AutoSetupFrida     bool   `json:"auto_setup_frida"`
 }
 
 var (
@@ -38,7 +43,7 @@ func SetAndroidLabConfigResolver(fn func() AndroidLabConfig) {
 }
 
 // CurrentAndroidLabConfig resolves the active AndroidLabConfig combining DB settings with
-// environment defaults (ARTEX_ANDROID_ADB_SOCKET, ARTEX_ANDROID_SERIAL, ARTEX_ANDROID_FRIDA_ADDR).
+// environment defaults (ARTEX_ANDROID_DEVICE_MODE, ARTEX_ANDROID_ADB_SOCKET, ARTEX_ANDROID_SERIAL, ARTEX_ANDROID_FRIDA_ADDR).
 func CurrentAndroidLabConfig() AndroidLabConfig {
 	androidLabMu.RLock()
 	fn := androidLabResolver
@@ -47,6 +52,13 @@ func CurrentAndroidLabConfig() AndroidLabConfig {
 	var cfg AndroidLabConfig
 	if fn != nil {
 		cfg = fn()
+	} else {
+		cfg.AutoSetupFrida = true
+	}
+	if strings.TrimSpace(cfg.DeviceMode) == "" {
+		if envMode := strings.TrimSpace(os.Getenv("ARTEX_ANDROID_DEVICE_MODE")); envMode != "" {
+			cfg.DeviceMode = envMode
+		}
 	}
 	if strings.TrimSpace(cfg.ADBSocket) == "" {
 		if envSock := strings.TrimSpace(os.Getenv("ARTEX_ANDROID_ADB_SOCKET")); envSock != "" {
@@ -62,12 +74,17 @@ func CurrentAndroidLabConfig() AndroidLabConfig {
 			cfg.Serial = envSer
 		}
 	}
+	if strings.TrimSpace(cfg.WifiAddr) == "" {
+		if envWifi := strings.TrimSpace(os.Getenv("ARTEX_ANDROID_WIFI_ADDR")); envWifi != "" {
+			cfg.WifiAddr = envWifi
+		}
+	}
 	if strings.TrimSpace(cfg.FridaAddr) == "" {
 		if envFr := strings.TrimSpace(os.Getenv("ARTEX_ANDROID_FRIDA_ADDR")); envFr != "" {
 			cfg.FridaAddr = envFr
 		}
 	}
-	if !cfg.Enabled && (cfg.ADBSocket != "" || cfg.Serial != "" || cfg.FridaAddr != "") && fn == nil {
+	if !cfg.Enabled && (cfg.ADBSocket != "" || cfg.Serial != "" || cfg.WifiAddr != "" || cfg.FridaAddr != "") && fn == nil {
 		cfg.Enabled = true
 	}
 	return NormalizeAndroidLabConfig(cfg)
@@ -85,13 +102,34 @@ func NormalizeAndroidLabConfig(cfg AndroidLabConfig) AndroidLabConfig {
 		}, s)
 		return s
 	}
+	cfg.DeviceMode = strings.ToLower(clean(cfg.DeviceMode))
+	switch cfg.DeviceMode {
+	case "auto", "avd", "physical_usb", "physical_wifi":
+	default:
+		cfg.DeviceMode = "auto"
+	}
+	cfg.DeviceKind = strings.ToLower(clean(cfg.DeviceKind))
+	switch cfg.DeviceKind {
+	case "avd", "physical":
+	default:
+		cfg.DeviceKind = ""
+	}
 	cfg.ADBSocket = clean(cfg.ADBSocket)
 	cfg.Serial = clean(cfg.Serial)
+	cfg.WifiAddr = clean(cfg.WifiAddr)
 	cfg.FridaAddr = clean(cfg.FridaAddr)
 	cfg.ProxyURL = clean(cfg.ProxyURL)
 	cfg.SnapshotName = clean(cfg.SnapshotName)
 	if cfg.SnapshotName == "" {
 		cfg.SnapshotName = "clean_rooted_base"
+	}
+	if cfg.DeviceKind == "" {
+		switch {
+		case strings.HasPrefix(strings.ToLower(cfg.Serial), "emulator-") || cfg.DeviceMode == "avd":
+			cfg.DeviceKind = "avd"
+		case cfg.DeviceMode == "physical_usb" || cfg.DeviceMode == "physical_wifi":
+			cfg.DeviceKind = "physical"
+		}
 	}
 	if cfg.FridaPort <= 0 || cfg.FridaPort > 65535 {
 		cfg.FridaPort = 27042
@@ -108,7 +146,7 @@ func NormalizeAndroidLabConfig(cfg AndroidLabConfig) AndroidLabConfig {
 // AndroidLabExecEnv returns child-process environment overrides for ADB/Frida tools.
 func AndroidLabExecEnv(cfg AndroidLabConfig) []string {
 	cfg = NormalizeAndroidLabConfig(cfg)
-	if !cfg.Enabled && cfg.ADBSocket == "" && cfg.Serial == "" && cfg.FridaAddr == "" {
+	if !cfg.Enabled && cfg.ADBSocket == "" && cfg.Serial == "" && cfg.WifiAddr == "" && cfg.FridaAddr == "" {
 		return nil
 	}
 	var env []string
@@ -118,14 +156,21 @@ func AndroidLabExecEnv(cfg AndroidLabConfig) []string {
 	if cfg.Serial != "" {
 		env = append(env, "ANDROID_SERIAL="+cfg.Serial)
 	}
+	if cfg.WifiAddr != "" {
+		env = append(env, "ARTEX_ANDROID_WIFI_ADDR="+cfg.WifiAddr)
+	}
 	if cfg.FridaAddr != "" {
 		env = append(env, "ARTEX_ANDROID_FRIDA_ADDR="+cfg.FridaAddr)
 	}
 	env = append(env,
+		"ARTEX_ANDROID_DEVICE_MODE="+cfg.DeviceMode,
 		"ARTEX_ANDROID_FRIDA_PORT="+strconv.Itoa(cfg.FridaPort),
 		"ARTEX_ANDROID_SNAPSHOT="+cfg.SnapshotName,
 		"ARTEX_ANDROID_PROXY_MODE="+cfg.ProxyMode,
 	)
+	if cfg.DeviceKind != "" {
+		env = append(env, "ARTEX_ANDROID_DEVICE_KIND="+cfg.DeviceKind)
+	}
 	if cfg.ProxyURL != "" {
 		env = append(env, "ARTEX_ANDROID_PROXY_URL="+cfg.ProxyURL)
 	}
@@ -139,7 +184,7 @@ func AndroidLabExecEnv(cfg AndroidLabConfig) []string {
 }
 
 // IsConfiguredLabFridaAddr reports whether addr refers to the user's explicitly
-// enabled local/host Android AVD lab Frida endpoint (never an external attack target).
+// enabled local/host Android AVD or paired physical device Frida endpoint (never an external attack target).
 func IsConfiguredLabFridaAddr(addr string) bool {
 	addr = strings.ToLower(strings.TrimSpace(addr))
 	if addr == "" {
@@ -150,33 +195,24 @@ func IsConfiguredLabFridaAddr(addr string) bool {
 		return false
 	}
 	host, _, _ := strings.Cut(addr, ":")
-	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+	if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "host.docker.internal" {
 		return true
 	}
-	if cfg.FridaAddr != "" {
-		cfgAddr := strings.ToLower(strings.TrimSpace(cfg.FridaAddr))
-		if addr == cfgAddr {
+	matchEndpointHost := func(ep string) bool {
+		ep = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ep)), "tcp:")
+		if ep == "" {
+			return false
+		}
+		if addr == ep {
 			return true
 		}
-		cfgHost, _, _ := strings.Cut(cfgAddr, ":")
-		if cfgHost != "" && host == cfgHost {
-			return true
-		}
+		h, _, _ := strings.Cut(ep, ":")
+		return h != "" && host == h
 	}
-	if cfg.ADBSocket != "" {
-		sock := strings.TrimPrefix(strings.ToLower(cfg.ADBSocket), "tcp:")
-		sockHost, _, _ := strings.Cut(sock, ":")
-		if sockHost != "" && host == sockHost {
-			return true
-		}
-	}
-	if cfg.Serial != "" {
-		serHost, _, _ := strings.Cut(strings.ToLower(cfg.Serial), ":")
-		if serHost != "" && host == serHost {
-			return true
-		}
-	}
-	return false
+	return matchEndpointHost(cfg.FridaAddr) ||
+		matchEndpointHost(cfg.ADBSocket) ||
+		matchEndpointHost(cfg.Serial) ||
+		matchEndpointHost(cfg.WifiAddr)
 }
 
 var reAndroidPkgName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$`)

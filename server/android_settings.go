@@ -17,8 +17,11 @@ import (
 
 const (
 	settingAndroidLabEnabled           = "android_lab_enabled"
+	settingAndroidLabDeviceMode        = "android_lab_device_mode"
+	settingAndroidLabDeviceKind        = "android_lab_device_kind"
 	settingAndroidLabADBSocket         = "android_lab_adb_socket"
 	settingAndroidLabSerial            = "android_lab_serial"
+	settingAndroidLabWifiAddr          = "android_lab_wifi_addr"
 	settingAndroidLabFridaAddr         = "android_lab_frida_addr"
 	settingAndroidLabFridaPort         = "android_lab_frida_port"
 	settingAndroidLabProxyMode         = "android_lab_proxy_mode"
@@ -26,9 +29,34 @@ const (
 	settingAndroidLabSnapshotName      = "android_lab_snapshot_name"
 	settingAndroidLabAutoResetSnapshot = "android_lab_auto_reset_snapshot"
 	settingAndroidLabAllowInstall      = "android_lab_allow_device_install"
+	settingAndroidLabAutoSetupFrida    = "android_lab_auto_setup_frida"
 )
 
-var reSafeSnapshotName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+var (
+	reSafeSnapshotName = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+	reSafeADBToken     = regexp.MustCompile(`^[A-Za-z0-9._:\[\]-]{1,160}$`)
+	reSafePairCode     = regexp.MustCompile(`^[A-Za-z0-9_-]{4,16}$`)
+)
+
+// DiscoveredAndroidDevice represents an attached Android emulator or rooted physical device
+// enumerated via `adb devices -l` and lightweight property inspection.
+type DiscoveredAndroidDevice struct {
+	Serial             string `json:"serial"`
+	State              string `json:"state"`
+	Model              string `json:"model,omitempty"`
+	Product            string `json:"product,omitempty"`
+	DeviceName         string `json:"device_name,omitempty"`
+	Transport          string `json:"transport,omitempty"` // usb | tcp | emulator
+	DeviceKind         string `json:"device_kind"`         // avd | physical
+	IsEmulator         bool   `json:"is_emulator"`
+	ADBSocket          string `json:"adb_socket,omitempty"`
+	API                string `json:"api_level,omitempty"`
+	AndroidRelease     string `json:"android_release,omitempty"`
+	ABI                string `json:"abilist,omitempty"`
+	RootOK             bool   `json:"root_ok"`
+	PlayStoreInstalled bool   `json:"play_store_installed"`
+	FridaOK            bool   `json:"frida_ok"`
+}
 
 func (s *Server) initAndroidLabSettings() {
 	if s == nil || s.m == nil || s.m.pg == nil {
@@ -42,12 +70,16 @@ func (s *Server) initAndroidLabSettings() {
 func (s *Server) loadAndroidLabConfig() agent.AndroidLabConfig {
 	var cfg agent.AndroidLabConfig
 	if s == nil || s.m == nil || s.m.pg == nil {
+		cfg.AutoSetupFrida = true
 		return agent.NormalizeAndroidLabConfig(cfg)
 	}
 	pg := s.m.pg
 	cfg.Enabled = pg.GetBool(settingAndroidLabEnabled, false)
+	cfg.DeviceMode = settingString(pg, settingAndroidLabDeviceMode)
+	cfg.DeviceKind = settingString(pg, settingAndroidLabDeviceKind)
 	cfg.ADBSocket = settingString(pg, settingAndroidLabADBSocket)
 	cfg.Serial = settingString(pg, settingAndroidLabSerial)
+	cfg.WifiAddr = settingString(pg, settingAndroidLabWifiAddr)
 	cfg.FridaAddr = settingString(pg, settingAndroidLabFridaAddr)
 	if rawPort := settingString(pg, settingAndroidLabFridaPort); rawPort != "" {
 		if p, err := strconv.Atoi(rawPort); err == nil && p > 0 && p <= 65535 {
@@ -59,7 +91,55 @@ func (s *Server) loadAndroidLabConfig() agent.AndroidLabConfig {
 	cfg.SnapshotName = settingString(pg, settingAndroidLabSnapshotName)
 	cfg.AutoResetSnapshot = pg.GetBool(settingAndroidLabAutoResetSnapshot, false)
 	cfg.AllowDeviceInstall = pg.GetBool(settingAndroidLabAllowInstall, true)
+	cfg.AutoSetupFrida = pg.GetBool(settingAndroidLabAutoSetupFrida, true)
 	return agent.NormalizeAndroidLabConfig(cfg)
+}
+
+func isValidADBToken(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return s == "" || reSafeADBToken.MatchString(s)
+}
+
+func (s *Server) saveAndroidLabConfigToPG(cfg agent.AndroidLabConfig) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return fmt.Errorf("settings store unavailable")
+	}
+	cfg = agent.NormalizeAndroidLabConfig(cfg)
+	pg := s.m.pg
+	pairs := []struct {
+		k string
+		v string
+	}{
+		{settingAndroidLabDeviceMode, cfg.DeviceMode},
+		{settingAndroidLabDeviceKind, cfg.DeviceKind},
+		{settingAndroidLabADBSocket, cfg.ADBSocket},
+		{settingAndroidLabSerial, cfg.Serial},
+		{settingAndroidLabWifiAddr, cfg.WifiAddr},
+		{settingAndroidLabFridaAddr, cfg.FridaAddr},
+		{settingAndroidLabFridaPort, strconv.Itoa(cfg.FridaPort)},
+		{settingAndroidLabProxyMode, cfg.ProxyMode},
+		{settingAndroidLabProxyURL, cfg.ProxyURL},
+		{settingAndroidLabSnapshotName, cfg.SnapshotName},
+	}
+	for _, kv := range pairs {
+		if err := pg.SetSetting(kv.k, kv.v); err != nil {
+			return err
+		}
+	}
+	for _, bv := range []struct {
+		k string
+		v bool
+	}{
+		{settingAndroidLabEnabled, cfg.Enabled},
+		{settingAndroidLabAutoResetSnapshot, cfg.AutoResetSnapshot},
+		{settingAndroidLabAllowInstall, cfg.AllowDeviceInstall},
+		{settingAndroidLabAutoSetupFrida, cfg.AutoSetupFrida},
+	} {
+		if err := pg.SetBool(bv.k, bv.v); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) runAndroidLabADB(ctx context.Context, cfg agent.AndroidLabConfig, timeout time.Duration, args ...string) ([]byte, error) {
@@ -80,12 +160,133 @@ func (s *Server) runAndroidLabADB(ctx context.Context, cfg agent.AndroidLabConfi
 	})
 }
 
+func runADBOnSocket(ctx context.Context, adbSocket string, timeout time.Duration, args ...string) ([]byte, error) {
+	if timeout <= 0 {
+		timeout = 4 * time.Second
+	}
+	var env []string
+	if sock := strings.TrimSpace(adbSocket); sock != "" {
+		env = append(env, "ADB_SERVER_SOCKET="+sock)
+	}
+	return sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		Program: "adb",
+		Args:    args,
+		Env:     env,
+		Timeout: timeout,
+	})
+}
+
+func candidateADBSockets(preferred string) []string {
+	raw := []string{
+		strings.TrimSpace(preferred),
+		strings.TrimSpace(os.Getenv("ARTEX_ANDROID_ADB_SOCKET")),
+		"",
+		"tcp:host.docker.internal:5037",
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func parseADBDevicesLong(raw string, adbSocket string) []DiscoveredAndroidDevice {
+	var out []DiscoveredAndroidDevice
+	for _, ln := range strings.Split(raw, "\n") {
+		ln = strings.TrimSpace(ln)
+		if ln == "" || strings.HasPrefix(ln, "List of devices") || strings.HasPrefix(ln, "*") {
+			continue
+		}
+		fields := strings.Fields(ln)
+		if len(fields) < 2 {
+			continue
+		}
+		serial := strings.TrimSpace(fields[0])
+		state := strings.TrimSpace(fields[1])
+		dev := DiscoveredAndroidDevice{
+			Serial:    serial,
+			State:     state,
+			ADBSocket: adbSocket,
+		}
+		for _, f := range fields[2:] {
+			k, v, ok := strings.Cut(f, ":")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "model":
+				dev.Model = v
+			case "product":
+				dev.Product = v
+			case "device":
+				dev.DeviceName = v
+			}
+		}
+		isEmu := strings.HasPrefix(strings.ToLower(serial), "emulator-")
+		dev.IsEmulator = isEmu
+		if isEmu {
+			dev.DeviceKind = "avd"
+			dev.Transport = "emulator"
+		} else if strings.Contains(serial, ":") {
+			dev.DeviceKind = "physical"
+			dev.Transport = "tcp"
+		} else {
+			dev.DeviceKind = "physical"
+			dev.Transport = "usb"
+		}
+		out = append(out, dev)
+	}
+	return out
+}
+
+func adbSocketHost(adbSocket string) string {
+	s := strings.TrimSpace(adbSocket)
+	s = strings.TrimPrefix(s, "tcp:")
+	if h, _, ok := strings.Cut(s, ":"); ok && h != "" {
+		return h
+	}
+	return ""
+}
+
+func resolveFridaTargetForConfig(cfg agent.AndroidLabConfig, isEmulator bool) (fridaTarget string, useADBForward bool) {
+	cfg = agent.NormalizeAndroidLabConfig(cfg)
+	port := cfg.FridaPort
+	if port <= 0 {
+		port = 27042
+	}
+	if cfg.FridaAddr != "" {
+		// Explicit host:port (keep ADB forward active when backed by local/bridged ADB socket)
+		useForward := !strings.Contains(cfg.Serial, ":") || isEmulator || cfg.ADBSocket != ""
+		return cfg.FridaAddr, useForward
+	}
+	if sockHost := adbSocketHost(cfg.ADBSocket); sockHost != "" {
+		return fmt.Sprintf("%s:%d", sockHost, port), true
+	}
+	if strings.Contains(cfg.Serial, ":") && !isEmulator {
+		if h, _, ok := strings.Cut(cfg.Serial, ":"); ok && h != "" {
+			return fmt.Sprintf("%s:%d", h, port), false
+		}
+	}
+	// Only fall back to saved WifiAddr when actively targeting Wi-Fi mode (not when attached to an AVD or USB device).
+	if cfg.WifiAddr != "" && !isEmulator && cfg.DeviceMode == "physical_wifi" {
+		if h, _, ok := strings.Cut(cfg.WifiAddr, ":"); ok && h != "" {
+			return fmt.Sprintf("%s:%d", h, port), false
+		}
+	}
+	return fmt.Sprintf("127.0.0.1:%d", port), true
+}
+
 func (s *Server) getAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 	cfg := agent.CurrentAndroidLabConfig()
 	proxyHost, proxyPort := agent.ResolveAndroidProxyTarget(cfg)
 	writeJSON(w, 200, map[string]any{
-		"config":              cfg,
-		"effective_proxy":     proxyHost,
+		"config":               cfg,
+		"effective_proxy":      proxyHost,
 		"effective_proxy_port": proxyPort,
 	})
 }
@@ -97,8 +298,11 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Enabled            *bool   `json:"enabled"`
+		DeviceMode         *string `json:"device_mode"`
+		DeviceKind         *string `json:"device_kind"`
 		ADBSocket          *string `json:"adb_socket"`
 		Serial             *string `json:"serial"`
+		WifiAddr           *string `json:"wifi_addr"`
 		FridaAddr          *string `json:"frida_addr"`
 		FridaPort          *int    `json:"frida_port"`
 		ProxyMode          *string `json:"proxy_mode"`
@@ -106,6 +310,7 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 		SnapshotName       *string `json:"snapshot_name"`
 		AutoResetSnapshot  *bool   `json:"auto_reset_snapshot"`
 		AllowDeviceInstall *bool   `json:"allow_device_install"`
+		AutoSetupFrida     *bool   `json:"auto_setup_frida"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -118,20 +323,72 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.DeviceMode != nil {
+		dm := strings.ToLower(strings.TrimSpace(*req.DeviceMode))
+		switch dm {
+		case "auto", "avd", "physical_usb", "physical_wifi":
+			if err := pg.SetSetting(settingAndroidLabDeviceMode, dm); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		default:
+			writeErr(w, 400, "invalid device_mode (must be auto|avd|physical_usb|physical_wifi)")
+			return
+		}
+	}
+	if req.DeviceKind != nil {
+		dk := strings.ToLower(strings.TrimSpace(*req.DeviceKind))
+		switch dk {
+		case "", "avd", "physical":
+			if err := pg.SetSetting(settingAndroidLabDeviceKind, dk); err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+		default:
+			writeErr(w, 400, "invalid device_kind (must be avd|physical)")
+			return
+		}
+	}
 	if req.ADBSocket != nil {
-		if err := pg.SetSetting(settingAndroidLabADBSocket, strings.TrimSpace(*req.ADBSocket)); err != nil {
+		val := strings.TrimSpace(*req.ADBSocket)
+		if !isValidADBToken(val) {
+			writeErr(w, 400, "invalid adb_socket")
+			return
+		}
+		if err := pg.SetSetting(settingAndroidLabADBSocket, val); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 	}
 	if req.Serial != nil {
-		if err := pg.SetSetting(settingAndroidLabSerial, strings.TrimSpace(*req.Serial)); err != nil {
+		val := strings.TrimSpace(*req.Serial)
+		if !isValidADBToken(val) {
+			writeErr(w, 400, "invalid serial")
+			return
+		}
+		if err := pg.SetSetting(settingAndroidLabSerial, val); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.WifiAddr != nil {
+		val := strings.TrimSpace(*req.WifiAddr)
+		if !isValidADBToken(val) {
+			writeErr(w, 400, "invalid wifi_addr")
+			return
+		}
+		if err := pg.SetSetting(settingAndroidLabWifiAddr, val); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 	}
 	if req.FridaAddr != nil {
-		if err := pg.SetSetting(settingAndroidLabFridaAddr, strings.TrimSpace(*req.FridaAddr)); err != nil {
+		val := strings.TrimSpace(*req.FridaAddr)
+		if !isValidADBToken(val) {
+			writeErr(w, 400, "invalid frida_addr")
+			return
+		}
+		if err := pg.SetSetting(settingAndroidLabFridaAddr, val); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -189,40 +446,26 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.AutoSetupFrida != nil {
+		if err := pg.SetBool(settingAndroidLabAutoSetupFrida, *req.AutoSetupFrida); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
 	s.getAndroidLabSettings(w, r)
 }
 
-func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
-	cfg := agent.CurrentAndroidLabConfig()
-	var override struct {
-		ADBSocket string `json:"adb_socket"`
-		Serial    string `json:"serial"`
-		FridaAddr string `json:"frida_addr"`
-		FridaPort int    `json:"frida_port"`
-	}
-	_ = decode(r, &override)
-	if strings.TrimSpace(override.ADBSocket) != "" {
-		cfg.ADBSocket = strings.TrimSpace(override.ADBSocket)
-	}
-	if strings.TrimSpace(override.Serial) != "" {
-		cfg.Serial = strings.TrimSpace(override.Serial)
-	}
-	if strings.TrimSpace(override.FridaAddr) != "" {
-		cfg.FridaAddr = strings.TrimSpace(override.FridaAddr)
-	}
-	if override.FridaPort > 0 {
-		cfg.FridaPort = override.FridaPort
-	}
+func (s *Server) runAndroidLabProbe(ctx context.Context, cfg agent.AndroidLabConfig) map[string]any {
 	cfg = agent.NormalizeAndroidLabConfig(cfg)
-
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-
 	res := map[string]any{
 		"ok":                   false,
 		"adb_connected":        false,
 		"serial":               cfg.Serial,
 		"adb_socket":           cfg.ADBSocket,
+		"device_mode":          cfg.DeviceMode,
+		"device_kind":          cfg.DeviceKind,
+		"is_emulator":          false,
+		"snapshots_supported":  false,
 		"frida_addr":           cfg.FridaAddr,
 		"frida_ok":             false,
 		"root_ok":              false,
@@ -232,7 +475,7 @@ func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) 
 		"snapshots":            []string{},
 	}
 
-	// If serial looks like host:port and no ADBSocket override, attempt adb connect first.
+	// If serial looks like host:port and no remote ADBSocket bridge, attempt adb connect first.
 	if cfg.ADBSocket == "" && strings.Contains(cfg.Serial, ":") {
 		_, _ = sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 			Program: "adb",
@@ -245,8 +488,7 @@ func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) 
 	stOut, stErr := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "get-state")
 	if stErr != nil || strings.TrimSpace(string(stOut)) != "device" {
 		res["error"] = fmt.Sprintf("adb device unavailable: %s %v", strings.TrimSpace(string(stOut)), stErr)
-		writeJSON(w, 200, res)
-		return
+		return res
 	}
 	res["adb_connected"] = true
 
@@ -261,10 +503,20 @@ func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) 
 	apiLevel := getProp("ro.build.version.sdk")
 	androidRelease := getProp("ro.build.version.release")
 	abilist := getProp("ro.product.cpu.abilist")
+	qemu := getProp("ro.kernel.qemu")
+	isEmu := qemu == "1" || strings.HasPrefix(strings.ToLower(cfg.Serial), "emulator-")
+	devKind := "physical"
+	if isEmu {
+		devKind = "avd"
+	}
+
 	res["model"] = model
 	res["api_level"] = apiLevel
 	res["android_release"] = androidRelease
 	res["abilist"] = abilist
+	res["is_emulator"] = isEmu
+	res["device_kind"] = devKind
+	res["snapshots_supported"] = isEmu
 	res["arm64_translation_ok"] = strings.Contains(strings.ToLower(abilist), "arm64-v8a")
 
 	if idOut, err := s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "su -c id 2>/dev/null || id"); err == nil {
@@ -280,16 +532,18 @@ func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) 
 			res["system_ca_count"] = n
 		}
 	}
-	if snapOut, err := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "emu", "avd", "snapshot", "list"); err == nil {
-		res["snapshots"] = parseAVDSnapshotList(string(snapOut))
+	if isEmu {
+		if snapOut, err := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "emu", "avd", "snapshot", "list"); err == nil {
+			res["snapshots"] = parseAVDSnapshotList(string(snapOut))
+		}
 	}
 
 	// Probe Frida server via frida-ps
-	fridaTarget := cfg.FridaAddr
-	if fridaTarget == "" {
+	fridaTarget, useForward := resolveFridaTargetForConfig(cfg, isEmu)
+	if useForward {
 		_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "forward", fmt.Sprintf("tcp:%d", cfg.FridaPort), fmt.Sprintf("tcp:%d", cfg.FridaPort))
-		fridaTarget = fmt.Sprintf("127.0.0.1:%d", cfg.FridaPort)
 	}
+	res["frida_addr"] = fridaTarget
 	fOut, fErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 		Program: "frida-ps",
 		Args:    []string{"-H", fridaTarget},
@@ -306,8 +560,471 @@ func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	res["ok"] = res["adb_connected"].(bool)
-	writeJSON(w, 200, res)
+	res["ok"] = true
+	return res
+}
+
+func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
+	cfg := agent.CurrentAndroidLabConfig()
+	var override struct {
+		DeviceMode string `json:"device_mode"`
+		ADBSocket  string `json:"adb_socket"`
+		Serial     string `json:"serial"`
+		WifiAddr   string `json:"wifi_addr"`
+		FridaAddr  string `json:"frida_addr"`
+		FridaPort  int    `json:"frida_port"`
+	}
+	_ = decode(r, &override)
+	if strings.TrimSpace(override.DeviceMode) != "" {
+		cfg.DeviceMode = strings.TrimSpace(override.DeviceMode)
+	}
+	if strings.TrimSpace(override.ADBSocket) != "" {
+		cfg.ADBSocket = strings.TrimSpace(override.ADBSocket)
+	}
+	if strings.TrimSpace(override.Serial) != "" {
+		cfg.Serial = strings.TrimSpace(override.Serial)
+	}
+	if strings.TrimSpace(override.WifiAddr) != "" {
+		cfg.WifiAddr = strings.TrimSpace(override.WifiAddr)
+	}
+	if strings.TrimSpace(override.FridaAddr) != "" {
+		cfg.FridaAddr = strings.TrimSpace(override.FridaAddr)
+	}
+	if override.FridaPort > 0 {
+		cfg.FridaPort = override.FridaPort
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 18*time.Second)
+	defer cancel()
+	writeJSON(w, 200, s.runAndroidLabProbe(ctx, cfg))
+}
+
+func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket string) (devices []DiscoveredAndroidDevice, probed []string, recSocket string) {
+	seenDev := map[string]bool{}
+	for _, sock := range candidateADBSockets(preferredSocket) {
+		label := sock
+		if label == "" {
+			label = "local:5037"
+		}
+		probed = append(probed, label)
+		out, err := runADBOnSocket(ctx, sock, 3*time.Second, "devices", "-l")
+		if err != nil {
+			continue
+		}
+		parsed := parseADBDevicesLong(string(out), sock)
+		if len(parsed) > 0 && recSocket == "" {
+			recSocket = sock
+		}
+		for _, dev := range parsed {
+			key := dev.Serial + "|" + dev.ADBSocket
+			if seenDev[key] {
+				continue
+			}
+			seenDev[key] = true
+			if dev.State == "device" {
+				devCfg := agent.AndroidLabConfig{
+					ADBSocket: sock,
+					Serial:    dev.Serial,
+				}
+				getP := func(prop string) string {
+					b, pErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "getprop", prop)
+					if pErr != nil {
+						return ""
+					}
+					return strings.TrimSpace(string(b))
+				}
+				if m := getP("ro.product.model"); m != "" {
+					dev.Model = m
+				}
+				dev.API = getP("ro.build.version.sdk")
+				dev.AndroidRelease = getP("ro.build.version.release")
+				dev.ABI = getP("ro.product.cpu.abilist")
+				if getP("ro.kernel.qemu") == "1" {
+					dev.IsEmulator = true
+					dev.DeviceKind = "avd"
+				}
+				if idOut, idErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "su -c id 2>/dev/null || id"); idErr == nil {
+					dev.RootOK = strings.Contains(string(idOut), "uid=0")
+				}
+				if pmOut, pmErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "pm", "path", "com.android.vending"); pmErr == nil {
+					dev.PlayStoreInstalled = strings.Contains(string(pmOut), "package:")
+				}
+			}
+			devices = append(devices, dev)
+		}
+	}
+	return devices, probed, recSocket
+}
+
+func (s *Server) discoverAndroidLabDevices(w http.ResponseWriter, r *http.Request) {
+	cfg := agent.CurrentAndroidLabConfig()
+	var req struct {
+		ADBSocket string `json:"adb_socket"`
+	}
+	_ = decode(r, &req)
+	pref := cfg.ADBSocket
+	if strings.TrimSpace(req.ADBSocket) != "" {
+		if !isValidADBToken(req.ADBSocket) {
+			writeErr(w, 400, "invalid adb_socket")
+			return
+		}
+		pref = strings.TrimSpace(req.ADBSocket)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 18*time.Second)
+	defer cancel()
+	devices, probed, recSock := s.enumerateAndroidDevices(ctx, pref)
+	if devices == nil {
+		devices = []DiscoveredAndroidDevice{}
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":                 len(devices) > 0,
+		"devices":            devices,
+		"probed_sockets":     probed,
+		"recommended_socket": recSock,
+		"config":             cfg,
+	})
+}
+
+func (s *Server) pairAndroidLabDevice(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PairAddr    string `json:"pair_addr"`
+		Code        string `json:"code"`
+		ConnectAddr string `json:"connect_addr"`
+		ADBSocket   string `json:"adb_socket"`
+	}
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	pairAddr := strings.TrimSpace(req.PairAddr)
+	code := strings.TrimSpace(req.Code)
+	connAddr := strings.TrimSpace(req.ConnectAddr)
+	adbSock := strings.TrimSpace(req.ADBSocket)
+	if pairAddr == "" || !reSafeADBToken.MatchString(pairAddr) || !strings.Contains(pairAddr, ":") {
+		writeErr(w, 400, "pair_addr must be host:port (e.g. 192.168.1.50:37123)")
+		return
+	}
+	if !reSafePairCode.MatchString(code) {
+		writeErr(w, 400, "invalid pairing code")
+		return
+	}
+	if connAddr != "" && (!reSafeADBToken.MatchString(connAddr) || !strings.Contains(connAddr, ":")) {
+		writeErr(w, 400, "invalid connect_addr")
+		return
+	}
+	if !isValidADBToken(adbSock) {
+		writeErr(w, 400, "invalid adb_socket")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	pOut, pErr := runADBOnSocket(ctx, adbSock, 12*time.Second, "pair", pairAddr, code)
+	pairText := strings.TrimSpace(string(pOut))
+	if pErr != nil || strings.Contains(strings.ToLower(pairText), "failed") {
+		writeJSON(w, 200, map[string]any{
+			"ok":     false,
+			"paired": false,
+			"error":  fmt.Sprintf("adb pair failed: %s %v", pairText, pErr),
+			"output": pairText,
+		})
+		return
+	}
+
+	resp := map[string]any{
+		"ok":     true,
+		"paired": true,
+		"output": pairText,
+	}
+	if connAddr != "" {
+		cOut, cErr := runADBOnSocket(ctx, adbSock, 10*time.Second, "connect", connAddr)
+		connText := strings.TrimSpace(string(cOut))
+		connected := cErr == nil && (strings.Contains(strings.ToLower(connText), "connected to") || strings.Contains(strings.ToLower(connText), "already connected"))
+		resp["connected"] = connected
+		resp["connect_output"] = connText
+		if connected {
+			cfg := agent.CurrentAndroidLabConfig()
+			cfg.Enabled = true
+			cfg.DeviceMode = "physical_wifi"
+			cfg.DeviceKind = "physical"
+			cfg.ADBSocket = adbSock
+			cfg.Serial = connAddr
+			cfg.WifiAddr = connAddr
+			cfg = agent.NormalizeAndroidLabConfig(cfg)
+			_ = s.saveAndroidLabConfigToPG(cfg)
+			resp["config"] = cfg
+		}
+	}
+	writeJSON(w, 200, resp)
+}
+
+func (s *Server) bootstrapRootedFridaServer(ctx context.Context, cfg agent.AndroidLabConfig, isEmulator bool) (started bool, note string) {
+	cfg = agent.NormalizeAndroidLabConfig(cfg)
+	port := cfg.FridaPort
+	if port <= 0 {
+		port = 27042
+	}
+	// Check standard locations for existing frida-server on the rooted AVD or physical device.
+	findCmd := `for p in /data/local/tmp/frida-server* /data/adb/modules/*frida*/frida-server* /data/adb/frida-server* /system/bin/frida-server; do if [ -x "$p" ]; then echo "$p"; break; fi; done`
+	out, err := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "shell", "su -c '"+findCmd+"' 2>/dev/null || "+findCmd)
+	binPath := strings.TrimSpace(string(out))
+	if err != nil || binPath == "" || strings.ContainsAny(binPath, "\r\n\x00'\"`$;|&<>") {
+		return false, "no executable frida-server found under /data/local/tmp or /data/adb"
+	}
+
+	listenFlag := ""
+	if !isEmulator && strings.Contains(cfg.Serial, ":") && cfg.ADBSocket == "" {
+		// Physical Wi-Fi phone reached across container egress_net needs 0.0.0.0 listener.
+		listenFlag = fmt.Sprintf("-l 0.0.0.0:%d ", port)
+	}
+	startCmd := fmt.Sprintf(`su -c 'pkill -f frida-server 2>/dev/null || true; nohup %s %s-D </dev/null >/dev/null 2>&1 &'`, binPath, listenFlag)
+	if _, sErr := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", startCmd); sErr != nil {
+		return false, fmt.Sprintf("failed to launch %s: %v", binPath, sErr)
+	}
+	time.Sleep(800 * time.Millisecond)
+	return true, fmt.Sprintf("started %s", binPath)
+}
+
+func (s *Server) syncAndroidLab(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		DeviceMode         string `json:"device_mode"`
+		ADBSocket          string `json:"adb_socket"`
+		Serial             string `json:"serial"`
+		WifiAddr           string `json:"wifi_addr"`
+		FridaAddr          string `json:"frida_addr"`
+		FridaPort          int    `json:"frida_port"`
+		ProxyMode          string `json:"proxy_mode"`
+		ProxyURL           string `json:"proxy_url"`
+		AutoSetupFrida     *bool  `json:"auto_setup_frida"`
+		AllowDeviceInstall *bool  `json:"allow_device_install"`
+		AutoResetSnapshot  *bool  `json:"auto_reset_snapshot"`
+		TaskID             int64  `json:"task_id"`
+	}
+	_ = decode(r, &req)
+
+	cfg := agent.CurrentAndroidLabConfig()
+	prevSerial := cfg.Serial
+	prevMode := cfg.DeviceMode
+	if strings.TrimSpace(req.DeviceMode) != "" {
+		cfg.DeviceMode = strings.ToLower(strings.TrimSpace(req.DeviceMode))
+	}
+	if !isValidADBToken(req.ADBSocket) || !isValidADBToken(req.Serial) || !isValidADBToken(req.WifiAddr) || !isValidADBToken(req.FridaAddr) {
+		writeErr(w, 400, "invalid ADB/Frida endpoint parameter")
+		return
+	}
+	if req.ADBSocket != "" {
+		cfg.ADBSocket = strings.TrimSpace(req.ADBSocket)
+	} else if req.DeviceMode != "" && req.DeviceMode != prevMode && req.DeviceMode != "physical_wifi" && cfg.ADBSocket == "" {
+		if envSock := strings.TrimSpace(os.Getenv("ARTEX_ANDROID_ADB_SOCKET")); envSock != "" {
+			cfg.ADBSocket = envSock
+		}
+	}
+	if req.Serial != "" {
+		cfg.Serial = strings.TrimSpace(req.Serial)
+	} else if req.DeviceMode != "" && req.DeviceMode != prevMode {
+		cfg.Serial = ""
+	}
+	if req.WifiAddr != "" {
+		cfg.WifiAddr = strings.TrimSpace(req.WifiAddr)
+		if req.Serial == "" && cfg.DeviceMode == "physical_wifi" {
+			cfg.Serial = cfg.WifiAddr
+		}
+	} else if req.DeviceMode == "physical_wifi" && cfg.WifiAddr != "" && req.Serial == "" {
+		cfg.Serial = cfg.WifiAddr
+	}
+	if req.FridaAddr != "" {
+		cfg.FridaAddr = strings.TrimSpace(req.FridaAddr)
+	}
+	if req.FridaPort > 0 && req.FridaPort <= 65535 {
+		cfg.FridaPort = req.FridaPort
+	}
+	if strings.TrimSpace(req.ProxyMode) != "" {
+		cfg.ProxyMode = strings.ToLower(strings.TrimSpace(req.ProxyMode))
+	}
+	if req.ProxyURL != "" {
+		cfg.ProxyURL = strings.TrimSpace(req.ProxyURL)
+	}
+	if req.AutoSetupFrida != nil {
+		cfg.AutoSetupFrida = *req.AutoSetupFrida
+	}
+	if req.AllowDeviceInstall != nil {
+		cfg.AllowDeviceInstall = *req.AllowDeviceInstall
+	}
+	if req.AutoResetSnapshot != nil {
+		cfg.AutoResetSnapshot = *req.AutoResetSnapshot
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+	defer cancel()
+
+	actions := make([]string, 0, 8)
+	var discovered []DiscoveredAndroidDevice
+
+	// 1. Direct Wi-Fi / TCP ADB connection when requested or wifi_addr given
+	wifiTarget := strings.TrimSpace(cfg.WifiAddr)
+	if wifiTarget == "" && cfg.DeviceMode == "physical_wifi" && strings.Contains(cfg.Serial, ":") {
+		wifiTarget = cfg.Serial
+	}
+	if cfg.DeviceMode == "physical_wifi" && wifiTarget != "" {
+		// Connect via runner's direct network ADB unless user pinned an explicit ADB socket bridge
+		if req.ADBSocket == "" {
+			cfg.ADBSocket = ""
+		}
+		cOut, cErr := runADBOnSocket(ctx, cfg.ADBSocket, 10*time.Second, "connect", wifiTarget)
+		cTxt := strings.TrimSpace(string(cOut))
+		actions = append(actions, fmt.Sprintf("adb connect %s -> %s", wifiTarget, cTxt))
+		if cErr == nil && (strings.Contains(strings.ToLower(cTxt), "connected to") || strings.Contains(strings.ToLower(cTxt), "already connected")) {
+			cfg.Serial = wifiTarget
+			cfg.WifiAddr = wifiTarget
+			cfg.DeviceKind = "physical"
+			if req.FridaAddr == "" {
+				if h, _, ok := strings.Cut(wifiTarget, ":"); ok && h != "" {
+					cfg.FridaAddr = fmt.Sprintf("%s:%d", h, cfg.FridaPort)
+				}
+			}
+		}
+	}
+
+	// 2. Discover online devices across local/bridged ADB sockets
+	devs, probed, _ := s.enumerateAndroidDevices(ctx, cfg.ADBSocket)
+	discovered = devs
+	var chosen *DiscoveredAndroidDevice
+	deviceMatchesMode := func(mode string, d DiscoveredAndroidDevice) bool {
+		switch mode {
+		case "avd":
+			return d.IsEmulator
+		case "physical_usb":
+			return !d.IsEmulator && d.Transport == "usb"
+		case "physical_wifi":
+			return !d.IsEmulator && d.Transport == "tcp"
+		default:
+			return true
+		}
+	}
+	pickDevice := func(match func(d DiscoveredAndroidDevice) bool) *DiscoveredAndroidDevice {
+		for i := range devs {
+			if devs[i].State == "device" && match(devs[i]) {
+				return &devs[i]
+			}
+		}
+		return nil
+	}
+	if cfg.Serial != "" {
+		chosen = pickDevice(func(d DiscoveredAndroidDevice) bool {
+			return strings.EqualFold(d.Serial, cfg.Serial) && deviceMatchesMode(cfg.DeviceMode, d)
+		})
+	}
+	if chosen == nil {
+		switch cfg.DeviceMode {
+		case "avd":
+			chosen = pickDevice(func(d DiscoveredAndroidDevice) bool { return d.IsEmulator })
+		case "physical_usb":
+			chosen = pickDevice(func(d DiscoveredAndroidDevice) bool { return !d.IsEmulator && d.Transport == "usb" })
+			if chosen == nil {
+				chosen = pickDevice(func(d DiscoveredAndroidDevice) bool { return !d.IsEmulator })
+			}
+		case "physical_wifi":
+			chosen = pickDevice(func(d DiscoveredAndroidDevice) bool { return !d.IsEmulator && d.Transport == "tcp" })
+			if chosen == nil {
+				chosen = pickDevice(func(d DiscoveredAndroidDevice) bool { return !d.IsEmulator })
+			}
+		default: // auto
+			chosen = pickDevice(func(d DiscoveredAndroidDevice) bool { return true })
+		}
+	}
+
+	if chosen == nil {
+		writeJSON(w, 200, map[string]any{
+			"ok":             false,
+			"error":          "no online Android device found (start Kali AVD with `--profile android` or connect rooted phone via Wi-Fi ADB)",
+			"devices":        discovered,
+			"probed_sockets": probed,
+			"actions":        actions,
+			"config":         agent.NormalizeAndroidLabConfig(cfg),
+		})
+		return
+	}
+
+	cfg.Enabled = true
+	cfg.ADBSocket = chosen.ADBSocket
+	cfg.Serial = chosen.Serial
+	cfg.DeviceKind = chosen.DeviceKind
+	if !chosen.IsEmulator && strings.Contains(chosen.Serial, ":") {
+		cfg.WifiAddr = chosen.Serial
+	}
+	// Clear stale FridaAddr across device/mode switches unless explicitly pinned in this request.
+	if req.FridaAddr == "" || !strings.EqualFold(prevSerial, chosen.Serial) || (req.DeviceMode != "" && req.DeviceMode != prevMode) {
+		cfg.FridaAddr = ""
+	}
+	actions = append(actions, fmt.Sprintf("selected %s (%s via %s)", chosen.Serial, chosen.DeviceKind, func() string {
+		if chosen.ADBSocket != "" {
+			return chosen.ADBSocket
+		}
+		return "direct"
+	}()))
+
+	// 3. Ensure Frida endpoint & forward + optional auto-start on rooted device
+	fridaTarget, useForward := resolveFridaTargetForConfig(cfg, chosen.IsEmulator)
+	if useForward {
+		_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "forward", fmt.Sprintf("tcp:%d", cfg.FridaPort), fmt.Sprintf("tcp:%d", cfg.FridaPort))
+		actions = append(actions, fmt.Sprintf("adb forward tcp:%d tcp:%d", cfg.FridaPort, cfg.FridaPort))
+	}
+	cfg.FridaAddr = fridaTarget
+
+	probe := s.runAndroidLabProbe(ctx, cfg)
+	if fridaOK, _ := probe["frida_ok"].(bool); !fridaOK && cfg.AutoSetupFrida {
+		if rootOK, _ := probe["root_ok"].(bool); rootOK {
+			started, fNote := s.bootstrapRootedFridaServer(ctx, cfg, chosen.IsEmulator)
+			actions = append(actions, "frida bootstrap: "+fNote)
+			if started {
+				if useForward {
+					_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "forward", fmt.Sprintf("tcp:%d", cfg.FridaPort), fmt.Sprintf("tcp:%d", cfg.FridaPort))
+				}
+				probe = s.runAndroidLabProbe(ctx, cfg)
+			}
+		} else {
+			actions = append(actions, "frida bootstrap skipped: device is not rooted (uid=0 required)")
+		}
+	}
+
+	// 4. Auto-apply MITM proxy reverse tunnel when enabled
+	if cfg.ProxyMode != "off" {
+		if pAddr, pPort := agent.ResolveAndroidProxyTarget(cfg); pAddr != "" && pPort > 0 {
+			_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "reverse", fmt.Sprintf("tcp:%d", pPort), fmt.Sprintf("tcp:%d", pPort))
+			_, _ = s.runAndroidLabADB(ctx, cfg, 5*time.Second, "shell", "settings", "put", "global", "http_proxy", pAddr)
+			actions = append(actions, fmt.Sprintf("proxy wired -> %s (adb reverse tcp:%d)", pAddr, pPort))
+		}
+	}
+
+	// Disable AVD-only snapshot auto-reset warning when attached to physical device
+	if !chosen.IsEmulator && cfg.AutoResetSnapshot {
+		actions = append(actions, "note: auto_reset_snapshot ignored on physical hardware (AVD only)")
+	}
+
+	cfg = agent.NormalizeAndroidLabConfig(cfg)
+	if err := s.saveAndroidLabConfigToPG(cfg); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+
+	agent.PublishAndroidLiveEvent(agent.AndroidLiveEvent{
+		TaskID:        req.TaskID,
+		Kind:          "action_event",
+		Phase:         "Install/Proxy",
+		Title:         fmt.Sprintf("Connected %s target %s", cfg.DeviceKind, cfg.Serial),
+		What:          strings.Join(actions, " | "),
+		WhyLearnNote:  "One-click Android Lab Sync aligns ADB transport, Frida instrumentation, and MITM traffic routing across AVDs (snapshot-capable) and rooted physical ARM64 phones.",
+		Command:       fmt.Sprintf("adb -s %s get-state && frida-ps -H %s", cfg.Serial, cfg.FridaAddr),
+		Status:        "success",
+		OutputSnippet: strings.Join(actions, "\n"),
+	})
+
+	writeJSON(w, 200, map[string]any{
+		"ok":      probe["ok"],
+		"config":  cfg,
+		"probe":   probe,
+		"devices": discovered,
+		"actions": actions,
+	})
 }
 
 func parseAVDSnapshotList(raw string) []string {
@@ -353,6 +1070,29 @@ func (s *Server) androidLabSnapshotAction(w http.ResponseWriter, r *http.Request
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 
+	// Physical Android devices do not support QEMU AVD snapshots (`adb emu avd snapshot ...`).
+	isPhysical := strings.EqualFold(cfg.DeviceKind, "physical") ||
+		(cfg.Serial != "" && !strings.HasPrefix(strings.ToLower(cfg.Serial), "emulator-") && cfg.DeviceMode != "avd")
+	if isPhysical {
+		if qOut, qErr := s.runAndroidLabADB(ctx, cfg, 3*time.Second, "shell", "getprop", "ro.kernel.qemu"); qErr == nil && strings.TrimSpace(string(qOut)) == "1" {
+			isPhysical = false
+		}
+	}
+	if isPhysical {
+		if action == "list" {
+			writeJSON(w, 200, map[string]any{
+				"ok":                  true,
+				"action":              "list",
+				"snapshots_supported": false,
+				"snapshots":           []string{},
+				"output":              "physical device connected: QEMU/AVD snapshots disabled",
+			})
+			return
+		}
+		writeErr(w, 400, "AVD snapshots require an AOSP emulator; attached target is a physical device")
+		return
+	}
+
 	var out []byte
 	var err error
 	var cmdStr string
@@ -388,10 +1128,11 @@ func (s *Server) androidLabSnapshotAction(w http.ResponseWriter, r *http.Request
 		})
 	}
 	resp := map[string]any{
-		"ok":     true,
-		"action": action,
-		"name":   name,
-		"output": strings.TrimSpace(string(out)),
+		"ok":                  true,
+		"action":              action,
+		"name":                name,
+		"snapshots_supported": true,
+		"output":              strings.TrimSpace(string(out)),
 	}
 	if action == "list" {
 		resp["snapshots"] = parseAVDSnapshotList(string(out))

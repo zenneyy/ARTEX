@@ -2583,10 +2583,27 @@ export const api = {
     get<import("./types").AndroidLabSettingsResponse>("/settings/android-lab"),
   updateAndroidLabSettings: (payload: Partial<import("./types").AndroidLabConfig>) =>
     put<import("./types").AndroidLabSettingsResponse>("/settings/android-lab", payload),
-  testAndroidLab: (payload?: { adb_socket?: string; serial?: string; frida_addr?: string; frida_port?: number }) =>
-    post<import("./types").AndroidLabTestResult>("/settings/android-lab/test", payload ?? {}),
+  testAndroidLab: (payload?: {
+    device_mode?: string;
+    adb_socket?: string;
+    serial?: string;
+    wifi_addr?: string;
+    frida_addr?: string;
+    frida_port?: number;
+  }) => post<import("./types").AndroidLabTestResult>("/settings/android-lab/test", payload ?? {}),
+  discoverAndroidLab: (payload?: { adb_socket?: string }) =>
+    post<import("./types").AndroidLabDiscoverResponse>("/settings/android-lab/discover", payload ?? {}),
+  pairAndroidLab: (payload: {
+    pair_addr: string;
+    code: string;
+    connect_addr?: string;
+    adb_socket?: string;
+  }) => post<import("./types").AndroidLabPairResponse>("/settings/android-lab/pair", payload),
+  syncAndroidLab: (
+    payload?: Partial<import("./types").AndroidLabConfig> & { task_id?: number },
+  ) => post<import("./types").AndroidLabSyncResponse>("/settings/android-lab/sync", payload ?? {}),
   androidLabSnapshot: (payload: { action: "list" | "save" | "load"; name?: string; task_id?: number }) =>
-    post<{ ok: boolean; action: string; name: string; output: string; snapshots?: string[] }>("/settings/android-lab/snapshot", payload),
+    post<{ ok: boolean; action: string; name: string; output: string; snapshots_supported?: boolean; snapshots?: string[] }>("/settings/android-lab/snapshot", payload),
   androidLabProxy: (payload: { action: "apply" | "clear"; task_id?: number }) =>
     post<{ ok: boolean; proxy: string; port?: number }>("/settings/android-lab/proxy", payload),
   androidLabEvents: (taskId?: string, limit = 200) =>

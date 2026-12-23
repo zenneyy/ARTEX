@@ -38,6 +38,10 @@ var safeEnvPrefixes = []string{
 	"BURP_PROXY_URL=",
 	"BURP_REST_URL=",
 	"BURP_MCP_URL=",
+	"ARTEX_ANDROID_",
+	"ADB_SERVER_SOCKET=",
+	"ANDROID_SERIAL=",
+	"ARTEX_PATT_DIR=",
 }
 
 // sensitiveExactKeys and sensitiveKeyTokens ensure secrets are never leaked even if

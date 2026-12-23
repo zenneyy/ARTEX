@@ -46,6 +46,41 @@ func TestAndroidLab_ConfigPlayStoreAndLiveBus(t *testing.T) {
 		t.Fatal("arbitrary external IP must NOT be treated as configured Lab Frida endpoint")
 	}
 
+	// Verify physical Wi-Fi phone IP in WifiAddr/Serial is treated as authorized Lab Frida endpoint.
+	SetAndroidLabConfigResolver(func() AndroidLabConfig {
+		return AndroidLabConfig{
+			Enabled:    true,
+			DeviceMode: "physical_wifi",
+			DeviceKind: "physical",
+			Serial:     "192.168.1.50:5555",
+			WifiAddr:   "192.168.1.50:5555",
+			FridaPort:  27042,
+		}
+	})
+	if !IsConfiguredLabFridaAddr("192.168.1.50:27042") {
+		t.Fatal("configured physical Wi-Fi device IP must be recognized as Lab Frida endpoint")
+	}
+	physEnv := strings.Join(AndroidLabExecEnv(CurrentAndroidLabConfig()), ";")
+	if !strings.Contains(physEnv, "ARTEX_ANDROID_DEVICE_MODE=physical_wifi") ||
+		!strings.Contains(physEnv, "ARTEX_ANDROID_DEVICE_KIND=physical") ||
+		!strings.Contains(physEnv, "ARTEX_ANDROID_WIFI_ADDR=192.168.1.50:5555") {
+		t.Fatalf("missing physical device env vars: %s", physEnv)
+	}
+	SetAndroidLabConfigResolver(func() AndroidLabConfig {
+		return AndroidLabConfig{
+			Enabled:            true,
+			DeviceMode:         "avd",
+			ADBSocket:          "tcp:host.docker.internal:5037",
+			Serial:             "emulator-5554",
+			FridaAddr:          "host.docker.internal:27042",
+			FridaPort:          27042,
+			ProxyMode:          "artex",
+			SnapshotName:       "clean_rooted_base",
+			AllowDeviceInstall: true,
+		}
+	})
+	cfg = CurrentAndroidLabConfig()
+
 	if pkg := ExtractPlayStorePackageID("https://play.google.com/store/apps/details?id=com.vienna.citizen&hl=en"); pkg != "com.vienna.citizen" {
 		t.Fatalf("expected Play Store package com.vienna.citizen, got %q", pkg)
 	}

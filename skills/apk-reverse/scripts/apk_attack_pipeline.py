@@ -816,7 +816,7 @@ def run_adaptive_frida(
                 gadget_deploy["adb_install_rc"] = ip.returncode
                 if ip.returncode == 0:
                     subprocess.run([adb_bin, "shell", "monkey", "-p", package, "-c", "android.intent.category.LAUNCHER", "1"], capture_output=True, text=True, timeout=8)
-                    gp = subprocess.run([frida_bin, "-U", "-n", "Gadget", "-l", hook_path, "-q"], input="setTimeout(() => {}, 8000);\n", capture_output=True, text=True, timeout=10)
+                    gp = subprocess.run([frida_bin, *spawn_flag, "-n", "Gadget", "-l", hook_path, "-q"], input="setTimeout(() => {}, 8000);\n", capture_output=True, text=True, timeout=10)
                     out_all = (gp.stdout or "") + "\n" + (gp.stderr or "")
                     if gp.returncode == 0 or "pin_bypass" in out_all:
                         return {
@@ -908,7 +908,7 @@ def main():
             rep["adb_live_checks"] = run_adb_component_checks(rep["package_name"], rep.get("exported_components") or [])
         print(json.dumps(rep, indent=2, ensure_ascii=False))
     else:
-        remote_addr = args.remote.strip()
+        remote_addr = args.remote.strip() or os.environ.get("ARTEX_ANDROID_FRIDA_ADDR", "").strip()
         profs = [p.strip() for p in args.profiles.split(",") if p.strip()]
         print(json.dumps(run_adaptive_frida(args.package, remote_addr or "127.0.0.1:27042", use_usb=not bool(remote_addr), work_dir=args.out_dir, profiles=profs, auto_repack_apk=args.auto_repack_apk.strip()), indent=2, ensure_ascii=False))
 

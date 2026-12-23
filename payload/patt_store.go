@@ -127,12 +127,46 @@ func pattGitEnv(proxy string) ([]string, error) {
 
 func pattGitConfigFlags(dir string) []string {
 	cfg := append([]string{}, honeyguard.GitSafeConfigFlags()...)
-	cfg = append(cfg, "-c", "core.fileMode=false")
+	cfg = append(cfg, "-c", "core.fileMode=false", "-c", "core.sharedRepository=group")
 	if strings.TrimSpace(dir) != "" {
 		clean := filepath.Clean(dir)
 		cfg = append(cfg, "-c", "safe.directory="+filepath.ToSlash(clean))
 	}
 	return cfg
+}
+
+func ensureGroupReadableTree(root string) {
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		mode := info.Mode().Perm()
+		if d.IsDir() {
+			want := mode | 0o750
+			if want != mode {
+				_ = os.Chmod(p, want)
+			}
+		} else {
+			want := mode | 0o640
+			if mode&0o100 != 0 {
+				want |= 0o050
+			}
+			if want != mode {
+				_ = os.Chmod(p, want)
+			}
+		}
+		return nil
+	})
+}
+
+func gitSupportsShallowError(out string) bool {
+	low := strings.ToLower(out)
+	return strings.Contains(low, "dumb http transport does not support shallow") ||
+		strings.Contains(low, "does not support shallow")
 }
 
 func isDirWritable(dir string) bool {
@@ -166,8 +200,8 @@ func cleanDirContentsOrRemove(dir string) {
 		return
 	}
 	cleanDirContents(dir)
-	// Preserve an empty writable mountpoint inode so sibling read-only bind mounts in
-	// artex-runner do not become unlinked/stale across retries; remove only if non-writable.
+	// Never remove an existing writable mountpoint directory (such as a Docker named volume
+	// or sibling bind mount shared with artex-runner); only remove non-mount unreadable leftovers.
 	if !isDirWritable(dir) {
 		_ = os.Remove(dir)
 	}
@@ -177,12 +211,15 @@ func prepareEmptyCloneDir(cleanDir string) error {
 	info, err := os.Stat(cleanDir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil
+			return os.MkdirAll(cleanDir, 0o775)
 		}
 		return err
 	}
 	if !info.IsDir() {
-		return os.Remove(cleanDir)
+		if rmErr := os.Remove(cleanDir); rmErr != nil {
+			return rmErr
+		}
+		return os.MkdirAll(cleanDir, 0o775)
 	}
 	cleanDirContents(cleanDir)
 	if isDirWritable(cleanDir) {
@@ -191,9 +228,9 @@ func prepareEmptyCloneDir(cleanDir string) error {
 	// Docker auto-creates missing bind-mount directories as root:root; try replacing an
 	// empty non-writable directory when the parent directory (/app/data) is writable.
 	if rmErr := os.Remove(cleanDir); rmErr != nil {
-		return fmt.Errorf("PayloadsAllTheThings directory %s is not writable (run: sudo chown -R 1000:1002 %s): %w", cleanDir, cleanDir, rmErr)
+		return fmt.Errorf("PayloadsAllTheThings directory %s is not writable (ensure named volume patt_corpus or run: sudo chown -R 1000:1002 %s): %w", cleanDir, cleanDir, rmErr)
 	}
-	return nil
+	return os.MkdirAll(cleanDir, 0o775)
 }
 
 func recordPATTError(dir string, err error) {
@@ -206,9 +243,8 @@ func recordPATTError(dir string, err error) {
 	}
 }
 
-// EnsurePATTRepo clones or hard-syncs the full-depth PayloadsAllTheThings git repository.
-// It deliberately performs a FULL clone (never --depth 1) for complete history/corpus depth,
-// and unshallows existing shallow clones during update.
+// EnsurePATTRepo clones or updates swisskyrepo/PayloadsAllTheThings into dir using fast
+// shallow sync (--depth 1 by default), preserving Docker volume mountpoint inodes safely.
 func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error) {
 	cleanDir := filepath.Clean(strings.TrimSpace(dir))
 	if cleanDir == "" || cleanDir == "." {
@@ -226,16 +262,26 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 	cfg := pattGitConfigFlags(cleanDir)
 	repoURL := PATTRepoURL()
 
-	gitMarker := filepath.Join(cleanDir, ".git")
-	if _, statErr := os.Stat(gitMarker); statErr == nil {
-		fetchArgs := append([]string{}, cfg...)
-		fetchArgs = append(fetchArgs, "-C", cleanDir, "fetch", "--all", "--prune", "--quiet")
-		if _, shErr := os.Stat(filepath.Join(gitMarker, "shallow")); shErr == nil {
-			// Upgrade any prior shallow clone to full git history.
-			fetchArgs = append(fetchArgs, "--unshallow")
+	fetchShallowOrFallback := func(extraFetchArgs ...string) ([]byte, error) {
+		shallowArgs := append(append([]string{}, cfg...), "-C", cleanDir, "fetch", "--depth", "1", "--no-tags")
+		shallowArgs = append(shallowArgs, extraFetchArgs...)
+		out, fErr := runPATTGitExec(ctx, cleanDir, shallowArgs, env)
+		if fErr != nil && gitSupportsShallowError(string(out)) {
+			fullArgs := append(append([]string{}, cfg...), "-C", cleanDir, "fetch", "--no-tags")
+			fullArgs = append(fullArgs, extraFetchArgs...)
+			return runPATTGitExec(ctx, cleanDir, fullArgs, env)
 		}
-		if out, fErr := runPATTGitExec(ctx, cleanDir, fetchArgs, env); fErr != nil {
-			// If the working tree has zero categories, treat repo as corrupted and clean for re-clone.
+		return out, fErr
+	}
+
+	gitMarker := filepath.Join(cleanDir, ".git")
+	if _, statErr := os.Stat(gitMarker); statErr == nil && isDirWritable(cleanDir) {
+		setURLArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "set-url", "origin", repoURL)
+		if _, sErr := runPATTGitExec(ctx, cleanDir, setURLArgs, env); sErr != nil {
+			addArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "add", "origin", repoURL)
+			_, _ = runPATTGitExec(ctx, cleanDir, addArgs, env)
+		}
+		if out, fErr := fetchShallowOrFallback("--prune", "--quiet", "origin"); fErr != nil {
 			if idx, _ := LoadPATTIndex(cleanDir); idx == nil || len(idx.Categories) == 0 {
 				cleanDirContentsOrRemove(cleanDir)
 			}
@@ -264,16 +310,45 @@ func EnsurePATTRepo(ctx context.Context, dir, proxy string) (*PATTStatus, error)
 			recordPATTError(cleanDir, prepErr)
 			return nil, prepErr
 		}
-		cloneArgs := append([]string{}, cfg...)
-		cloneArgs = append(cloneArgs, "clone", "--quiet", "--", repoURL, cleanDir)
-		if out, cErr := runPATTGitExec(ctx, cleanDir, cloneArgs, env); cErr != nil {
+		// Mountpoint-safe shallow init + fetch + checkout so an active Docker volume mountpoint is never unlinked.
+		initArgs := append(append([]string{}, cfg...), "init", "-q", cleanDir)
+		if out, iErr := runPATTGitExec(ctx, cleanDir, initArgs, env); iErr != nil {
 			cleanDirContentsOrRemove(cleanDir)
-			wrapped := fmt.Errorf("PayloadsAllTheThings full clone failed (leftovers cleaned): %v: %s", cErr, strings.TrimSpace(string(out)))
+			wrapped := fmt.Errorf("PayloadsAllTheThings init failed: %v: %s", iErr, strings.TrimSpace(string(out)))
+			recordPATTError(cleanDir, wrapped)
+			return nil, wrapped
+		}
+		addArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "add", "origin", repoURL)
+		if out, aErr := runPATTGitExec(ctx, cleanDir, addArgs, env); aErr != nil {
+			cleanDirContentsOrRemove(cleanDir)
+			wrapped := fmt.Errorf("PayloadsAllTheThings remote add failed: %v: %s", aErr, strings.TrimSpace(string(out)))
+			recordPATTError(cleanDir, wrapped)
+			return nil, wrapped
+		}
+		if out, fErr := fetchShallowOrFallback("--quiet", "origin"); fErr != nil {
+			cleanDirContentsOrRemove(cleanDir)
+			wrapped := fmt.Errorf("PayloadsAllTheThings shallow sync failed (leftovers cleaned): %v: %s", fErr, strings.TrimSpace(string(out)))
+			recordPATTError(cleanDir, wrapped)
+			return nil, wrapped
+		}
+		setHeadArgs := append(append([]string{}, cfg...), "-C", cleanDir, "remote", "set-head", "origin", "-a")
+		_, _ = runPATTGitExec(ctx, cleanDir, setHeadArgs, env)
+
+		targetRef := resolvePATTRemoteRef(ctx, cleanDir, cfg, env)
+		branch := strings.TrimPrefix(targetRef, "origin/")
+		if branch == "" || branch == "HEAD" || strings.Contains(branch, "/") {
+			branch = "master"
+		}
+		checkoutArgs := append(append([]string{}, cfg...), "-C", cleanDir, "checkout", "-f", "-B", branch, targetRef)
+		if out, coErr := runPATTGitExec(ctx, cleanDir, checkoutArgs, env); coErr != nil {
+			cleanDirContentsOrRemove(cleanDir)
+			wrapped := fmt.Errorf("PayloadsAllTheThings checkout %s failed: %v: %s", targetRef, coErr, strings.TrimSpace(string(out)))
 			recordPATTError(cleanDir, wrapped)
 			return nil, wrapped
 		}
 	}
 
+	ensureGroupReadableTree(cleanDir)
 	InvalidatePATTIndex(cleanDir)
 	idx, err := LoadPATTIndex(cleanDir)
 	if err != nil || idx == nil || len(idx.Categories) == 0 {

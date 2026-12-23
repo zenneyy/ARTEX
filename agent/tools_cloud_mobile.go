@@ -911,8 +911,18 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 			}
 			labCfg := CurrentAndroidLabConfig()
 			remoteAddr := strings.TrimSpace(in.Remote)
-			if remoteAddr == "" && labCfg.Enabled && labCfg.FridaAddr != "" {
-				remoteAddr = labCfg.FridaAddr
+			if remoteAddr == "" && labCfg.Enabled {
+				if labCfg.FridaAddr != "" {
+					remoteAddr = labCfg.FridaAddr
+				} else if labCfg.DeviceKind == "physical" && strings.Contains(labCfg.Serial, ":") {
+					if h, _, ok := strings.Cut(labCfg.Serial, ":"); ok && h != "" {
+						port := labCfg.FridaPort
+						if port <= 0 {
+							port = 27042
+						}
+						remoteAddr = fmt.Sprintf("%s:%d", h, port)
+					}
+				}
 			}
 			isLabEndpoint := IsConfiguredLabFridaAddr(remoteAddr)
 			if remoteAddr != "" && !isLabEndpoint && mode != db.ExploitationModeMaximumDestructive {
@@ -1086,12 +1096,12 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 	)
 }
 
-// mobileDeviceManage controls the configured host Google AOSP x86_64 AVD lab (status, Play Store
-// acquisition & split-APK pull, APK install, MITM proxy routing, and snapshot save/load).
+// mobileDeviceManage controls the configured host AOSP AVD or rooted physical device lab
+// (status, Play Store acquisition & split-APK pull, APK install, MITM proxy routing, and AVD snapshots).
 func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 	return writeTool(
 		"mobile_device_manage",
-		"【Android AVD 靶机生命周期与 Play Store / 快照管理器】查询 AOSP x86_64 AVD（含 libndk_translation ARM64 转译、Magisk、Frida）状态、打开 Play Store 或拉取已安装应用的 base+split APK、安装 APK、配置 ARTEX/Burp MITM 代理及保存/恢复干净快照。",
+		"【Android AVD / 已Root真机 生命周期与 Play Store 管理器】查询已连接的 AOSP x86_64 AVD（含快照）或已 Root 实体手机（USB / Wi-Fi ADB）状态、打开 Play Store 或拉取已安装应用的 base+split APK、安装 APK、配置 ARTEX/Burp MITM 代理及（仅 AVD）保存/恢复干净快照。",
 		obj(map[string]any{
 			"action":        str("操作类型：status | acquire_playstore | prepare_apk | configure_proxy | snapshot_list | snapshot_save | snapshot_load | uninstall"),
 			"package":       str("可选：Android 应用包名或 Google Play Store URL（如 https://play.google.com/store/apps/details?id=com.example.app）"),
@@ -1165,6 +1175,9 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 				}
 			case "snapshot_list", "snapshot_save", "snapshot_load":
 				op := strings.TrimPrefix(action, "snapshot_")
+				if cfg.DeviceKind == "physical" && op != "list" {
+					return toolError("【物理真机限制】当前连接设备为已 Root 物理真机（非 AVD 模拟器），不支持 QEMU 快照保存/回滚；请直接继续动态/Frida/IPC 测试"), nil
+				}
 				snap := strings.TrimSpace(in.SnapshotName)
 				if snap == "" {
 					snap = cfg.SnapshotName

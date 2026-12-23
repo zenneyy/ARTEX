@@ -49,11 +49,12 @@ services:
       BURP_REST_URL: ${BURP_REST_URL:-}
       BURP_MCP_URL: ${BURP_MCP_URL:-}
       BURP_API_KEY: ${BURP_API_KEY:-}
+      ARTEX_ANDROID_DEVICE_MODE: ${ARTEX_ANDROID_DEVICE_MODE:-auto}
       ARTEX_ANDROID_ADB_SOCKET: ${ARTEX_ANDROID_ADB_SOCKET:-}
       ARTEX_ANDROID_SERIAL: ${ARTEX_ANDROID_SERIAL:-}
       ARTEX_ANDROID_FRIDA_ADDR: ${ARTEX_ANDROID_FRIDA_ADDR:-}
       ARTEX_PROXY_ALLOW_NONLOCAL: "1"
-      ARTEX_PROXY_ADVERTISE_HOST: artex
+      ARTEX_PROXY_ADVERTISE_HOST: ${ARTEX_PROXY_ADVERTISE_HOST:-artex}
       ARTEX_PATT_DIR: ${ARTEX_PATT_DIR:-/app/data/payloadsallthethings}
       PYTHONUNBUFFERED: "1"
     extra_hosts:
@@ -63,11 +64,13 @@ services:
       - egress_net
     ports:
       - "${ARTEX_BIND_IP:-127.0.0.1}:8787:8787"
+      - "${ARTEX_PROXY_BIND_IP:-127.0.0.1}:8788:8788"
     command: ["-addr", "0.0.0.0:8787", "-proxy", "0.0.0.0:8788"]
     volumes:
       - artex_secrets:/var/lib/artex-secrets
       - runner_ipc:/run/artex
       - ./data:/app/data
+      - patt_corpus:/app/data/payloadsallthethings:rw
       - ./skills:/app/skills:ro
       - ./.artex_build:/app/.artex_build
       - ${ARTEX_SECLISTS_DIR:-/usr/share/seclists}:/usr/share/seclists:ro
@@ -104,6 +107,7 @@ services:
       BURP_PROXY_URL: ${BURP_PROXY_URL:-}
       BURP_REST_URL: ${BURP_REST_URL:-}
       BURP_MCP_URL: ${BURP_MCP_URL:-}
+      ARTEX_ANDROID_DEVICE_MODE: ${ARTEX_ANDROID_DEVICE_MODE:-auto}
       ARTEX_ANDROID_ADB_SOCKET: ${ARTEX_ANDROID_ADB_SOCKET:-}
       ARTEX_ANDROID_SERIAL: ${ARTEX_ANDROID_SERIAL:-}
       ARTEX_ANDROID_FRIDA_ADDR: ${ARTEX_ANDROID_FRIDA_ADDR:-}
@@ -119,11 +123,27 @@ services:
       - runner_ipc:/run/artex
       - ./data/tasks:/app/data/tasks:rw
       - ./data/nuclei-templates:/app/data/nuclei-templates:rw
-      - ./data/payloadsallthethings:/app/data/payloadsallthethings:ro
+      - patt_corpus:/app/data/payloadsallthethings:ro
       - ./data/playwright_sessions:/app/data/playwright_sessions:rw
       - ./.artex_build:/app/.artex_build:rw
       - ./skills:/app/skills:ro
       - ${ARTEX_SECLISTS_DIR:-/usr/share/seclists}:/usr/share/seclists:ro
+    restart: unless-stopped
+
+  # Optional isolated host-USB / AVD ADB + Frida bridge (enable via `docker compose --profile android up -d`
+  # or `./install.sh --android`). Keeps artex control plane and artex-runner unprivileged (`cap_drop: ALL`).
+  artex-adb:
+    image: ${ARTEX_IMAGE:-zenneyy/artex}:${ARTEX_TAG:-latest}
+    profiles: ["android"]
+    network_mode: host
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        socat TCP-LISTEN:27042,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:27042 &
+        exec adb -a -P 5037 nodaemon server
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
     restart: unless-stopped
 
 networks:
@@ -135,3 +155,4 @@ volumes:
   pgdata:
   artex_secrets:
   runner_ipc:
+  patt_corpus:

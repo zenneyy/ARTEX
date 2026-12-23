@@ -45,14 +45,14 @@ func pattUnavailableResult(dir string) map[string]any {
 		"available": false,
 		"dir":       dir,
 		"error":     "PayloadsAllTheThings local corpus is not synced yet",
-		"remedy":    "Sync full-depth PayloadsAllTheThings via Payload Lab (/system/payload-lab) or POST /api/payloads/patt/sync, or load Skill(\"payload-craft-and-waf-bypass\")",
+		"remedy":    "Click Sync / Update on Payload Lab (/system/payload-lab) or POST /api/payloads/patt/sync to automatically clone/connect PayloadsAllTheThings, or load Skill(\"payload-craft-and-waf-bypass\")",
 	}
 }
 
 func (t *ToolSet) payloadCorpusSearch() actool.CoreTool {
 	return readTool(
 		"payload_corpus_search",
-		"Search ARTEX's local full-depth swisskyrepo/PayloadsAllTheThings repository by vulnerability class, WAF bypass technique, parser differential, or payload keywords. Prefer this before guessing payloads when filters/WAFs block probes; follow up with payload_corpus_get on interesting rel_path sections.",
+		"Search ARTEX's synced local swisskyrepo/PayloadsAllTheThings corpus by vulnerability class, WAF bypass technique, parser differential, or payload keywords. Prefer this before guessing payloads when filters/WAFs block probes; follow up with payload_corpus_get on interesting rel_path sections.",
 		obj(map[string]any{
 			"query":          str("Search keywords (e.g. 'svg xss waf', 'jinja2 ssti filter', 'gopher redis ssrf', 'jackson deserialization')"),
 			"category":       str("Optional top-level topic filter substring or slug (e.g. 'XSS Injection', 'sql-injection')"),

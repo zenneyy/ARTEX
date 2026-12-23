@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
-	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/gorilla/websocket"
 )
 
@@ -136,17 +136,20 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 			if pid != "" {
 				args = append(args, "--pid="+pid)
 			}
-			cmd := exec.CommandContext(lctx, "adb", args...)
-			cmd.Env = append(cmd.Environ(), agent.AndroidLabExecEnv(cfg)...)
-			stdout, pErr := cmd.StdoutPipe()
-			if pErr != nil {
+			runner := sandbox.ActiveRunner()
+			if runner == nil {
 				return
 			}
-			if sErr := cmd.Start(); sErr != nil {
+			stream, sErr := runner.StartStream(lctx, sandbox.ExecRequest{
+				Program: "adb",
+				Args:    args,
+				Env:     agent.AndroidLabExecEnv(cfg),
+			})
+			if sErr != nil {
 				return
 			}
-			defer func() { _ = cmd.Wait() }()
-			sc := bufio.NewScanner(stdout)
+			defer func() { _ = stream.Close() }()
+			sc := bufio.NewScanner(stream.StdoutReader())
 			sc.Buffer(make([]byte, 0, 16*1024), 128*1024)
 			for sc.Scan() {
 				line := strings.TrimSpace(sc.Text())
@@ -251,7 +254,7 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 			cfg := agent.CurrentAndroidLabConfig()
 			frameOut, fErr := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "exec-out", "screencap", "-p")
 			if fErr != nil || len(frameOut) < 64 || string(frameOut[:4]) != "\x89PNG" {
-				msg := "AVD screen unavailable (check ADB socket / emulator running)"
+				msg := "Android device screen unavailable (check ADB / run Sync in Android Lab Settings)"
 				if fErr != nil {
 					msg = fErr.Error()
 				}

@@ -419,11 +419,11 @@ RUN mkdir -p /app/.artex_build /app/fuzz_workspace /app/data/tasks /app/data/nuc
     && chmod 0770 /app/data \
     && chmod 2770 /run/artex /app/data/tasks /app/data/nuclei-templates /app/data/payloadsallthethings /app/data/playwright_sessions /app/.artex_build /app/fuzz_workspace
 
-# Optional build-time FULL-depth clone of PayloadsAllTheThings (never --depth 1).
-# Default 0 keeps container builds fast and lets runtime / Payload Lab sync into /app/data/payloadsallthethings.
+# Optional build-time shallow clone (--depth 1) of PayloadsAllTheThings.
+# Default 0 keeps container builds fast and lets runtime / Payload Lab Sync click clone directly into patt_corpus volume.
 ARG ARTEX_PRELOAD_PATT=0
 RUN if [ "$ARTEX_PRELOAD_PATT" = "1" ]; then \
-        git clone --quiet https://github.com/swisskyrepo/PayloadsAllTheThings.git /app/data/payloadsallthethings \
+        git clone --depth 1 --quiet https://github.com/swisskyrepo/PayloadsAllTheThings.git /app/data/payloadsallthethings \
         && chown -R 0:1002 /app/data/payloadsallthethings \
         && chmod -R 2770 /app/data/payloadsallthethings; \
     fi

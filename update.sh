@@ -1,13 +1,11 @@
 #!/usr/bin/env bash
-# ARTEX 1-command updater:
-#   ./update.sh             # Default: git pull + cached Docker build + recreate + prune dangling layers
-#   ./update.sh --pull      # Pull prebuilt GHCR/custom image (ghcr.io/zenneyy/artex) + recreate
-#   ./update.sh --no-cache  # Force clean Docker rebuild (only when explicitly needed)
+# ARTEX 1-command updater (preserves DB, secrets, PATT corpus, and local task data):
+#   ./update.sh             # Default: git pull + cached Docker build + recreate + prune
+#   ./update.sh --pull      # Pull prebuilt GHCR image (ghcr.io/zenneyy/artex) + recreate
+#   ./update.sh --android   # Also start/update isolated artex-adb sidecar (--profile android)
+#   ./update.sh --no-cache  # Force clean Docker rebuild
 #   ./update.sh --local     # Rebuild bare-metal binary with embedded Next.js UI
-#   ./update.sh --menu      # Interactive selector
-#
-# DB migrations run automatically on startup (idempotent schema.sql).
-# Persistent data (pgdata volume, ./data, ./skills, ./.artex_build) is untouched.
+#   ./update.sh --menu      # Interactive selecto
 set -euo pipefail
 cd "$(cd "$(dirname "$0")" && pwd)"
 
@@ -20,21 +18,53 @@ ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"
 MODE="build"
 NO_CACHE=0
 SKIP_PULL_GIT=0
-for arg in "$@"; do
+ENABLE_ANDROID=0
+IMAGE_TAG=""
+
+for ((idx=1; idx<=$#; idx++)); do
+  arg="${!idx}"
   case "$arg" in
     --build)    MODE="build" ;;
     --pull)     MODE="pull" ;;
     --local)    MODE="local" ;;
     --no-cache) MODE="build"; NO_CACHE=1 ;;
     --skip-git) SKIP_PULL_GIT=1 ;;
+    --android)  ENABLE_ANDROID=1 ;;
+    --tag)
+      next=$((idx+1))
+      [ "$next" -le "$#" ] || die "--tag requires a value"
+      IMAGE_TAG="${!next}"
+      idx=$next ;;
     --menu)     MODE="menu" ;;
     -h|--help)
-      sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
-      exit 0
-      ;;
+      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'
+      exit 0 ;;
     *) die "Unknown flag: $arg (use --help)" ;;
   esac
 done
+
+run_root(){
+  if [ "$(id -u)" = "0" ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    "$@"
+  fi
+}
+
+upsert_env(){
+  local key="$1" val="$2"
+  if grep -q "^${key}=" .env; then
+    sed -i.bak "s|^${key}=.*|${key}=${val}|" .env && rm -f .env.bak
+  else
+    printf '%s=%s\n' "$key" "$val" >> .env
+  fi
+}
+
+env_val(){
+  grep -E "^${1}=" .env 2>/dev/null | head -n1 | cut -d= -f2- || true
+}
 
 sync_repo(){
   [ "$SKIP_PULL_GIT" = "1" ] && return
@@ -55,18 +85,56 @@ check_seclists(){
 ensure_dirs(){
   mkdir -p data/tasks data/nuclei-templates data/playwright_sessions .artex_build skills
   chmod -R a+rX skills 2>/dev/null || true
+  local dir_uid
+  dir_uid="$(stat -c '%u' data/tasks 2>/dev/null || echo '')"
+  if [ -n "$dir_uid" ] && [ "$dir_uid" != "1000" ]; then
+    run_root chown -R 1000:1002 data .artex_build 2>/dev/null \
+      || warn "data/tasks owned by UID ${dir_uid}; run: sudo chown -R 1000:1002 data .artex_build && sudo chmod -R 2770 data/tasks data/playwright_sessions .artex_build"
+  fi
+  run_root chmod 0770 data 2>/dev/null || true
+  run_root chmod -R 2770 data/tasks data/playwright_sessions .artex_build 2>/dev/null || true
   if [ -d data/nuclei-templates ]; then
     local nt_uid
     nt_uid="$(stat -c '%u' data/nuclei-templates 2>/dev/null || echo '')"
-    if [ -n "$nt_uid" ] && [ "$nt_uid" != "1001" ]; then
-      if [ "$(id -u)" = "0" ]; then
-        chown -R 1001:1002 data/nuclei-templates
-        find data/nuclei-templates -type d -exec chmod 2770 {} +
-      else
-        warn "data/nuclei-templates is owned by UID ${nt_uid} (expected 1001 for artex-runner git pull). Run: sudo chown -R 1001:1002 data/nuclei-templates && sudo find data/nuclei-templates -type d -exec chmod 2770 {} +"
-      fi
+    if [ -n "$nt_uid" ] && [ "$nt_uid" != "1001" ] && [ "$nt_uid" != "1000" ]; then
+      run_root chown -R 1000:1002 data/nuclei-templates 2>/dev/null || true
+      run_root find data/nuclei-templates -type d -exec chmod 2770 {} + 2>/dev/null || true
     fi
   fi
+}
+
+detect_compose_args(){
+  COMPOSE_ARGS=()
+  COMPOSE_SERVICES=(artex artex-runner)
+  if [ "$ENABLE_ANDROID" = "1" ] \
+    || [ "$(env_val ARTEX_ANDROID_BRIDGE)" = "1" ] \
+    || docker ps -a --filter "label=com.docker.compose.service=artex-adb" --filter "label=com.docker.compose.project.working_dir=$(pwd)" --format '{{.Names}}' 2>/dev/null | grep -q .; then
+    ENABLE_ANDROID=1
+    upsert_env ARTEX_ANDROID_BRIDGE "1"
+    COMPOSE_ARGS=(--profile android)
+    COMPOSE_SERVICES=(artex artex-runner artex-adb)
+  fi
+}
+
+prepare_android_bridge_if_needed(){
+  if [ "$ENABLE_ANDROID" = "1" ] && command -v adb >/dev/null 2>&1; then
+    adb kill-server 2>/dev/null || true
+  fi
+}
+
+wait_for_health(){
+  local bind_ip url i
+  bind_ip="$(env_val ARTEX_BIND_IP)"
+  [ -z "$bind_ip" ] || [ "$bind_ip" = "0.0.0.0" ] && bind_ip="127.0.0.1"
+  url="http://${bind_ip}:8787/api/health"
+  for i in $(seq 1 25); do
+    if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then
+      ok "ARTEX healthcheck OK -> ${url%/api/health}"
+      return 0
+    fi
+    sleep 2
+  done
+  warn "Healthcheck did not return within 50s; inspect: docker compose logs --tail=40 artex"
 }
 
 build_docker(){
@@ -76,24 +144,25 @@ build_docker(){
 
   ensure_dirs
   check_seclists
+  detect_compose_args
+  prepare_android_bridge_if_needed
 
   if [ "$NO_CACHE" = "1" ]; then
     warn "Running FULL uncached build (--no-cache)..."
-    docker compose build --no-cache artex
+    docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} build --no-cache artex
   else
-    info "Building artex using Docker layer cache (reuses ~18 GB tool layers)..."
-    docker compose build artex
+    info "Building artex using Docker layer cache (reuses tool layers)..."
+    docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} build artex
   fi
 
-  info "Recreating artex + artex-runner (DB and volumes stay untouched)..."
-  docker compose up -d --pull never --force-recreate artex artex-runner
+  info "Recreating ${COMPOSE_SERVICES[*]} (pgdata, artex_secrets, patt_corpus preserved)..."
+  docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} up -d --pull never --force-recreate "${COMPOSE_SERVICES[@]}"
 
-  info "Pruning dangling old layers to keep disk usage minimal..."
+  info "Pruning dangling old layers..."
   docker image prune -f >/dev/null 2>&1 || true
 
-  ok "Update complete -> http://127.0.0.1:8787 (hard-refresh browser: Ctrl+Shift+R)"
-  docker compose ps
-  docker system df
+  wait_for_health
+  docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} ps
 }
 
 pull_docker(){
@@ -103,17 +172,26 @@ pull_docker(){
 
   ensure_dirs
   check_seclists
+  detect_compose_args
+  prepare_android_bridge_if_needed
 
-  if [ -z "${ARTEX_IMAGE:-}" ] && ! grep -q '^ARTEX_IMAGE=' .env; then
-    export ARTEX_IMAGE="ghcr.io/zenneyy/artex"
+  if [ -z "$(env_val ARTEX_IMAGE)" ]; then
+    upsert_env ARTEX_IMAGE "ghcr.io/zenneyy/artex"
   fi
-  info "Pulling prebuilt image (${ARTEX_IMAGE:-from .env}:${ARTEX_TAG:-latest})..."
-  docker compose pull artex artex-runner
-  info "Recreating artex + artex-runner..."
-  docker compose up -d --pull never --force-recreate artex artex-runner
+  if [ -n "$IMAGE_TAG" ]; then
+    upsert_env ARTEX_TAG "$IMAGE_TAG"
+  elif [ -z "$(env_val ARTEX_TAG)" ]; then
+    upsert_env ARTEX_TAG "latest"
+  fi
+
+  info "Pulling prebuilt image ($(env_val ARTEX_IMAGE):$(env_val ARTEX_TAG))..."
+  docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} pull "${COMPOSE_SERVICES[@]}"
+  info "Recreating ${COMPOSE_SERVICES[*]} (pgdata, artex_secrets, patt_corpus preserved)..."
+  docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} up -d --pull never --force-recreate "${COMPOSE_SERVICES[@]}"
   docker image prune -f >/dev/null 2>&1 || true
-  ok "Update complete -> http://127.0.0.1:8787 (hard-refresh browser: Ctrl+Shift+R)"
-  docker compose ps
+
+  wait_for_health
+  docker compose ${COMPOSE_ARGS[@]+"${COMPOSE_ARGS[@]}"} ps
 }
 
 update_local(){

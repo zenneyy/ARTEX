@@ -1,7 +1,7 @@
 ---
 name: payloads-all-the-things
 description: >
-  Offline & live full-history corpus retrieval for swisskyrepo/PayloadsAllTheThings (MIT).
+  Synced local corpus retrieval for swisskyrepo/PayloadsAllTheThings (MIT).
   Use WHENEVER hunting, bypassing filters/WAFs, fuzzing parameters, or building custom PoCs across Web,
   API, Cloud, Serialization, Injection, Smuggling, and Client-Side classes instead of guessing payloads
   from stale memory. Pairs native `payload_corpus_search` / `payload_corpus_get` /
@@ -16,8 +16,8 @@ tags:
 
 # PayloadsAllTheThings Deep Corpus Playbook
 
-Swissky's `PayloadsAllTheThings` is mounted in full git history inside `/app/data/payloadsallthethings`
-(or `ARTEX_PATT_DIR`) with zero `--depth 1` truncation. Do **not** dump large raw markdown files into your
+Swissky's `PayloadsAllTheThings` is synced locally inside `/app/data/payloadsallthethings`
+(or `ARTEX_PATT_DIR`) via shallow clone (`--depth 1`, containing every payload guide and Intruder wordlist). Do **not** dump large raw markdown files into your
 context window; query selectively and chain results straight into active testing.
 
 ## Fast Tool Workflow

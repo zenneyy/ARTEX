@@ -304,6 +304,32 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
     toast.success("已复制命令到剪贴板");
   };
 
+  const runQuickSync = async (nextDeviceMode?: AndroidLabConfig["device_mode"]) => {
+    setBusyAction("sync");
+    try {
+      const res = await api.syncAndroidLab({
+        ...(nextDeviceMode
+          ? {
+              device_mode: nextDeviceMode,
+              adb_socket: nextDeviceMode === "physical_wifi" ? "" : config?.adb_socket || undefined,
+              wifi_addr: nextDeviceMode === "physical_wifi" ? config?.wifi_addr : undefined,
+            }
+          : {}),
+        task_id: numericTaskId,
+      });
+      if (res.config) setConfig(res.config);
+      if (res.ok) {
+        toast.success(`已自动切换并连接：${res.config.serial}（${res.config.device_kind === "physical" ? "已 Root 真机" : "AVD"}）`);
+      } else {
+        toast.error(res.error || "同步失败，请前往设置检查设备");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "同步失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
   const timelineEvents = React.useMemo(
     () => filterAndroidEvents(events, phaseFilter, onlySignals),
     [events, phaseFilter, onlySignals],
@@ -318,11 +344,16 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
           <div className="flex flex-wrap items-center justify-between gap-2">
             <CardTitle className="flex items-center gap-2 text-base">
               <SmartphoneIcon className="size-4 text-emerald-500" />
-              AOSP AVD 实时屏幕
+              {config?.device_kind === "physical" ? "已 Root 真机实时屏幕" : "Android 实时屏幕"}
             </CardTitle>
             <div className="flex items-center gap-1.5">
+              {config?.serial && (
+                <Badge variant="outline" className="max-w-32 truncate font-mono text-[10px]">
+                  {config.device_kind === "physical" ? "真机" : "AVD"} · {config.serial}
+                </Badge>
+              )}
               <Badge variant={screenConnected ? "secondary" : "outline"} className="text-[10px]">
-                {screenConnected ? "画面在线" : wsConnected ? "等待 AVD 画面" : "离线"}
+                {screenConnected ? "画面在线" : wsConnected ? "等待设备画面" : "离线"}
               </Badge>
               <Badge variant={mode === "control" ? "destructive" : "outline"} className="text-[10px]">
                 {mode === "control" ? "接管控制" : "实时观摩"}
@@ -363,9 +394,36 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                 <SelectItem value="4">4 FPS</SelectItem>
               </SelectContent>
             </Select>
-            <Link href="/system/settings" className="ml-auto text-primary text-xs hover:underline">
-              AVD 设置 →
-            </Link>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <Select
+                value={config?.device_mode || "auto"}
+                disabled={Boolean(busyAction)}
+                onValueChange={(v) => void runQuickSync(v as AndroidLabConfig["device_mode"])}
+              >
+                <SelectTrigger className="h-7 w-32 text-xs" title="切换 Android 设备模式并自动同步">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="auto">自动识别</SelectItem>
+                  <SelectItem value="avd">Kali AVD</SelectItem>
+                  <SelectItem value="physical_usb">USB 真机</SelectItem>
+                  <SelectItem value="physical_wifi">Wi-Fi 真机</SelectItem>
+                </SelectContent>
+              </Select>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 px-2 text-xs"
+                disabled={Boolean(busyAction)}
+                onClick={() => void runQuickSync()}
+              >
+                <RefreshCwIcon className={`mr-1 size-3 ${busyAction === "sync" ? "animate-spin" : ""}`} /> 一键同步
+              </Button>
+              <Link href="/system/settings" className="text-primary text-xs hover:underline">
+                设备设置 →
+              </Link>
+            </div>
           </div>
         </CardHeader>
 
@@ -381,8 +439,8 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
             {!screenConnected && (
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 p-4 text-center text-xs text-zinc-400">
                 <SmartphoneIcon className="size-8 opacity-40" />
-                <p className="font-medium text-zinc-200">等待 AOSP x86_64 AVD 连接</p>
-                <p className="text-[11px]">{screenError || "启动宿主 AVD 并在「系统设置 → Android AVD 靶机」填入 ADB Socket 后即自动串流。"}</p>
+                <p className="font-medium text-zinc-200">等待 Android 设备连接</p>
+                <p className="text-[11px]">{screenError || "在右上角切换 AVD / USB 真机 / Wi-Fi 真机并点击「一键同步」，或在系统设置配对接入后自动串流。"}</p>
               </div>
             )}
             {overlayTouch && frameSizeRef.current.width > 0 && (
@@ -435,10 +493,24 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
 
           {/* Snapshot & Proxy Controls */}
           <div className="flex flex-wrap items-center gap-1.5 border-t pt-2.5">
-            <Button size="sm" variant="secondary" className="h-7 px-2 text-xs" disabled={Boolean(busyAction)} onClick={() => void runSnapshot("load")}>
+            <Button
+              size="sm"
+              variant="secondary"
+              className="h-7 px-2 text-xs"
+              disabled={Boolean(busyAction) || config?.device_kind === "physical"}
+              title={config?.device_kind === "physical" ? "物理真机不支持 AVD 快照" : undefined}
+              onClick={() => void runSnapshot("load")}
+            >
               <RotateCcwIcon className="mr-1 size-3" /> 恢复干净快照
             </Button>
-            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={Boolean(busyAction)} onClick={() => void runSnapshot("save")}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-xs"
+              disabled={Boolean(busyAction) || config?.device_kind === "physical"}
+              title={config?.device_kind === "physical" ? "物理真机不支持 AVD 快照" : undefined}
+              onClick={() => void runSnapshot("save")}
+            >
               <SaveIcon className="mr-1 size-3" /> 保存快照
             </Button>
             <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={Boolean(busyAction)} onClick={() => void runProxy("apply")}>

@@ -4090,8 +4090,11 @@ export interface MihomoSwitchResponse {
 
 export interface AndroidLabConfig {
   enabled: boolean;
+  device_mode: "auto" | "avd" | "physical_usb" | "physical_wifi";
+  device_kind: "" | "avd" | "physical";
   adb_socket: string;
   serial: string;
+  wifi_addr: string;
   frida_addr: string;
   frida_port: number;
   proxy_mode: "off" | "artex" | "burp" | "custom";
@@ -4099,6 +4102,7 @@ export interface AndroidLabConfig {
   snapshot_name: string;
   auto_reset_snapshot: boolean;
   allow_device_install: boolean;
+  auto_setup_frida: boolean;
 }
 
 export interface AndroidLabSettingsResponse {
@@ -4112,6 +4116,10 @@ export interface AndroidLabTestResult {
   adb_connected: boolean;
   serial: string;
   adb_socket: string;
+  device_mode?: string;
+  device_kind?: string;
+  is_emulator?: boolean;
+  snapshots_supported?: boolean;
   frida_addr: string;
   frida_ok: boolean;
   frida_process_count?: number;
@@ -4127,6 +4135,52 @@ export interface AndroidLabTestResult {
   system_ca_count: number;
   snapshots: string[];
   error?: string;
+}
+
+export interface DiscoveredAndroidDevice {
+  serial: string;
+  state: string;
+  model?: string;
+  product?: string;
+  device_name?: string;
+  transport?: "usb" | "tcp" | "emulator" | string;
+  device_kind: "avd" | "physical" | string;
+  is_emulator: boolean;
+  adb_socket?: string;
+  api_level?: string;
+  android_release?: string;
+  abilist?: string;
+  root_ok: boolean;
+  play_store_installed: boolean;
+  frida_ok: boolean;
+}
+
+export interface AndroidLabDiscoverResponse {
+  ok: boolean;
+  devices: DiscoveredAndroidDevice[];
+  probed_sockets: string[];
+  recommended_socket: string;
+  config: AndroidLabConfig;
+}
+
+export interface AndroidLabPairResponse {
+  ok: boolean;
+  paired: boolean;
+  connected?: boolean;
+  output?: string;
+  connect_output?: string;
+  error?: string;
+  config?: AndroidLabConfig;
+}
+
+export interface AndroidLabSyncResponse {
+  ok: boolean;
+  error?: string;
+  config: AndroidLabConfig;
+  probe?: AndroidLabTestResult;
+  devices?: DiscoveredAndroidDevice[];
+  probed_sockets?: string[];
+  actions?: string[];
 }
 
 export interface AndroidLiveEvent {

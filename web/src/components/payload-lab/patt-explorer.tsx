@@ -78,7 +78,7 @@ export function PATTExplorerCard() {
     try {
       const res = await api.pattSync();
       setStatus(res.status);
-      toast.info(res.already_running ? "PayloadsAllTheThings 正在后台同步中..." : "已启动 PayloadsAllTheThings 全历史深度克隆/更新");
+      toast.info(res.already_running ? "PayloadsAllTheThings 正在后台同步中..." : "已启动 PayloadsAllTheThings 自动克隆 / 同步");
     } catch (e) {
       setSyncing(false);
       toast.error(`触发同步失败: ${(e as Error).message}`);
@@ -126,17 +126,17 @@ export function PATTExplorerCard() {
           <div>
             <CardTitle className="flex items-center gap-2 text-base">
               <FolderTree className="h-4 w-4" />
-              PayloadsAllTheThings 全历史深度语料库（MIT）
+              PayloadsAllTheThings 攻击载荷语料库（MIT）
             </CardTitle>
             <CardDescription className="mt-1">
-              完整 git clone 仓库检索、WAF 绕过向量与 Intruder/Intruders 字典浏览器；Agent 与 Burp/ffuf 共用同一本地只读语料库。
+              点击同步即自动浅克隆并挂载最新版本、WAF 绕过向量与 Intruder/Intruders 字典；Agent 与 Burp/ffuf 共用同一本地只读语料库。
             </CardDescription>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {status?.available ? (
               <>
                 <Badge variant="outline">
-                  {status.full_history ? "Full History" : "Shallow"}
+                  {status.full_history ? "Full History" : "Shallow (--depth 1)"}
                 </Badge>
                 {status.commit_sha && (
                   <Badge variant="secondary" className="font-mono text-xs">
@@ -156,7 +156,7 @@ export function PATTExplorerCard() {
               disabled={syncing || Boolean(status?.sync_running)}
             >
               <RefreshCw className={`mr-1.5 h-3.5 w-3.5 ${(syncing || status?.sync_running) ? "animate-spin" : ""}`} />
-              {syncing || status?.sync_running ? (status?.sync_phase || "全量同步中...") : "全量同步 / 更新"}
+              {syncing || status?.sync_running ? (status?.sync_phase || "同步中...") : "同步 / 连接"}
             </Button>
           </div>
         </div>
@@ -170,7 +170,7 @@ export function PATTExplorerCard() {
       <CardContent className="space-y-4">
         {!status?.available ? (
           <div className="rounded-md border border-dashed p-4 text-xs text-muted-foreground">
-            尚未在 <span className="font-mono">{status?.dir || "/app/data/payloadsallthethings"}</span> 检测到 PayloadsAllTheThings 语料库。点击右上角「全量同步 / 更新」执行完整 git 克隆（保留全部历史提交与 Intruder 字典），或设置构建参数 <span className="font-mono">ARTEX_PRELOAD_PATT=1</span>。
+            尚未在 <span className="font-mono">{status?.dir || "/app/data/payloadsallthethings"}</span> 检测到 PayloadsAllTheThings 语料库。无需提前手动克隆——点击右上角「同步 / 连接」即可自动拉取最新语料库与 Intruder 字典。
           </div>
         ) : (
           <>
