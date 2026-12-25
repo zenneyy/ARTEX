@@ -252,6 +252,7 @@ export default function FindingsPage() {
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
   const [exportFormat, setExportFormat] = React.useState<"md-single" | "md-zip" | "docx-zip" | "csv" | "json">("md-single");
+  const [exportLang, setExportLang] = React.useState<"auto" | "en" | "zh">("auto");
   const [exporting, setExporting] = React.useState(false);
 
   const toggleSelected = React.useCallback((id: string, checked: boolean) => {
@@ -288,6 +289,7 @@ export default function FindingsPage() {
         scope: exportScope,
         filters: { severity, status, vulnclass, task, query, sort },
         ids: [...selectedIds],
+        lang: exportLang,
       });
       setExportOpen(false);
       toast.success("已开始下载导出文件");
@@ -1246,6 +1248,21 @@ export default function FindingsPage() {
                 </label>
                 <label htmlFor="export-format-json" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-json" value="json" /> JSON（.json）
+                </label>
+              </RadioGroup>
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <span className="text-muted-foreground text-xs">报告语言 (Report Language)</span>
+              <RadioGroup value={exportLang} onValueChange={(v) => setExportLang(v as typeof exportLang)}>
+                <label htmlFor="export-lang-auto" className="flex items-center gap-2 text-sm">
+                  <RadioGroupItem id="export-lang-auto" value="auto" /> 自动（按任务配置 / 漏洞原语言）
+                </label>
+                <label htmlFor="export-lang-en" className="flex items-center gap-2 text-sm">
+                  <RadioGroupItem id="export-lang-en" value="en" /> English (Bug Bounty / Universal Standard)
+                </label>
+                <label htmlFor="export-lang-zh" className="flex items-center gap-2 text-sm">
+                  <RadioGroupItem id="export-lang-zh" value="zh" /> 中文（专业渗透测试报告）
                 </label>
               </RadioGroup>
             </div>

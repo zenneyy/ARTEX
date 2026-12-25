@@ -340,6 +340,15 @@ type RecordFindingInput struct {
 	Endpoint                                             string
 	HTTPMethod                                           string
 	Parameter                                            string
+	CVSSVector                                           string
+	CVSSScore                                            float64
+	CWEID                                                string
+	TaxonomyEntry                                        string
+	VulnerablePart                                       string
+	Preconditions                                        string
+	AuditVerdict                                         string
+	TriageReason                                         string
+	ReportLang                                           string
 	CrossTaskNotifyDedup                                 bool
 	InitialStatus                                        string // optional initial findings.status (defaults to "pending")
 	SkipNotification                                     bool   // true for quarantined low-impact/out-of-band records
@@ -475,8 +484,14 @@ VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string
 	if s := strings.TrimSpace(in.InitialStatus); s != "" && ValidFindingStatus(s) {
 		initStatus = s
 	}
-	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,fingerprint,root_cause_key,status)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id`, in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), fp, rootKey, initStatus).Scan(&out.FindingID); err != nil {
+	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,fingerprint,root_cause_key,status,cvss_vector,cvss_score,cwe_id,taxonomy_entry,target_endpoint,http_method,parameter,vulnerable_part,preconditions,verification_strategy,audit_verdict,triage_reason,report_lang)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25) RETURNING id`,
+		in.TaskID, out.NodeID, in.VulnClass, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw), fp, rootKey, initStatus,
+		strings.TrimSpace(in.CVSSVector), in.CVSSScore, strings.TrimSpace(in.CWEID), strings.TrimSpace(in.TaxonomyEntry),
+		strings.TrimSpace(in.Endpoint), strings.TrimSpace(in.HTTPMethod), strings.TrimSpace(in.Parameter),
+		strings.TrimSpace(in.VulnerablePart), strings.TrimSpace(in.Preconditions), strings.TrimSpace(in.VerificationStrategy),
+		strings.TrimSpace(in.AuditVerdict), strings.TrimSpace(in.TriageReason), strings.TrimSpace(in.ReportLang),
+	).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	if err := insertFindingKeysTx(tx, out.FindingID, keys); err != nil {

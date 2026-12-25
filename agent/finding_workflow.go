@@ -29,22 +29,20 @@ const evidenceDisciplineGuidance = `
 - **仅停留在 L1/L2、客户端执行被 WAF 拦截未绕过、仅原始 TCP/raw socket 可构造而真实浏览器会自动 percent-encode、或无密钥的公开前端 source map**：一律写进 ` + "`record_fact`" + ` 留作线索并继续深挖绕过/升级链，严禁降级凑数塞进 ` + "`medium`" + `。
 - **同根因不拆多条**：同一主机/同一机制引起的多个入口必须复用相同 ` + "`root_cause_key`" + ` 合并，不得拆成多条 finding。
 - 被挡住时先问一句：**挡住你的是"安全机制"（输入校验、权限判定、框架/ORM 防护、参数化查询），还是"外部运维约束"（网关、WAF、IP 白名单、组件未部署、网络隔离）？** 安全机制挡住 = 不是漏洞，不要上报；遇到外部运维约束（例如网关 WAF 403 拦截）时，先尝试真实绕过以达成 L3 执行闭环；若确实无法绕过且未达成真实执行/影响，必须记录到 ` + "`record_fact`" + `，不得按已达成 L3 影响上报。
+- **IDOR / 信息泄露防虚高自查**：宣称敏感数据泄露或可枚举 IDOR（` + "`P1–P3`" + ` / ` + "`Medium+`" + `）时，必须先证明两件事：(1) 返回内容包含真实私密 PII/凭据（邮箱、手机、地址、密码、Token、API Key、财务或受限后台数据）而非仅用户名/组织/学校/团队/公开布尔标签，且通过对照证明其非公开；(2) 若属 numeric/object ID 越权，须实测至少 2 个跨对象 ID 或列表/公开 ID 泄露路径以证明可枚举性（避免单 ID 猜测被按 ` + "`AT:P`" + ` 或 ` + "`P4 Complex Object Identifiers`" + ` 降级）。Android 本地利用严禁在 PoC 中使用 ` + "`su`" + `/` + "`sudo`" + ` 冒充无权限 ` + "`PR:N`" + `。
 - 观察 ≠ 推断：evidence 只写你**亲眼看到的**请求/响应原文与命令输出；从响应里"推断出"的结论写进 summary 或分析，不能当作证据。`
 
 // reporterEvidenceAnnex 报告结构补充（只在 reporter 上注入，v0.4.5 起）。
 const reporterEvidenceAnnex = `
 
-**报告结构补充**：
-- 在「复现步骤」之后加 ` + "`## 前置条件`" + `：复现所需账号/权限/网络位置/特殊配置；确实没有写“无”。
-- 加 ` + "`## 影响证明`" + `：用编号逐条列出“已实际达成的可验证影响”（例：读出 2731 条用户数据含身份证号、接管 admin 会话），每条对应证据出处；这是严重度的依据，不写推测。
-- ` + "`## 证据`" + ` 只放亲眼看到的原文（请求/响应/命令输出）；推断写进 ` + "`## 根因分析`" + `，不得混入证据。
-- 小节标题只写“缺陷是什么、在哪”，**不写后果**，不用“可能存在 / 疑似 / 理论上”等措辞。
-- 某些验证因环境限制未执行（无内网、无账号、组件不可达）时，在报告末尾加 ` + "`## 未验证范围`" + ` 如实说明；无法验证的部分不得写成已确认。
-- 登记的 severity 或平台 VRT 分类与你的证据核查不一致时：不得硬为虚高定级辩护；若核实该发现仅暴露公开网页/无密钥 sourcemap/未绕过 WAF/仅原始 socket 不可浏览器触发，或属 P4/P5/Informative/超出任务 Program Profile 选定分类，**直接调用 ` + "`triage_finding`" + ` 标记为 ` + "`ignored`" + ` 或 ` + "`false_positive`" + ` 并写清理由，不要再往 ` + "`update_finding_report`" + ` 强行塞入免责声明绕过分类校验**。
-- 若触发上下文附带【平台报告分类与 VRT 严格规范】（YesWeHack / Bugcrowd / Intigriti），必须**只从已勾选分类中精确选用官方漏洞名称与 CWE/CAPEC/VRT 路径**：YesWeHack 报告必须写明官方 13 选 1 的 **Vulnerable Part** 与完整 **CVSS 3.1** 向量；Intigriti 报告必须写明完整 **CVSS 3.1** 向量与精确 **Severity Selector** 档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–9.4 / Exceptional 9.5–10.0）；Bugcrowd 面向研究者的报告采用 **VRT（P1–P5）** 基准并按实际影响校准（不要求在提交表单中填写 CVSS）。
-- 现场截图：先用 ` + "`list_artifacts`" + ` 查本任务证据附件（reporter 没有任务上下文，调用时**必须带上当前 finding_id**，例如 ` + "`list_artifacts {\"finding_id\": 123}`" + `，工具会反查所属任务）；把与本漏洞相关（finding_id 匹配）的图片用 ` + "`![具体说明](artifact:<id>)`" + ` 插进「证据」小节。图注写清“什么系统的什么页面、证明了什么”；不要引用无关图片，也不要在没有图片时编造。
-- **存储桶 / 文件读取 / 上传类漏洞必须有图**：如果附件里有从 bucket/接口下载的文件样本（尤其照片），「证据」小节必须嵌入（拼图或单图）；图注写明 bucket/路径、样本数量与文件名（拼图以水印为准）。只有文字描述、没有样本图片时，在「未验证范围」里如实说明“未留存文件样本证据”，不得把“能读/能访问”写成“已获取数据”。
-- **SQL 注入必须有「复测命令」小节**：给出本次 worker 实测跑通的完整 sqlmap 命令（代码块，含 --batch --flush-session、真实 URL/参数/--data/--cookie），注明预期输出（Parameter/Type/DBMS）。命令只能取自证据或执行记录，不得编造；worker 未跑 sqlmap 时，如实写“未取得 sqlmap 复测命令”，不得虚构命令。`
+**Universal Submission Report Quality & Hygiene Rules**:
+- Strictly honor the task's ` + "`report_language`" + ` (` + "`en`" + ` = pure professional English from ` + "`## Executive Summary`" + `; ` + "`zh`" + ` = 专业中文从 ` + "`## 漏洞概述`" + ` 开始).
+- Keep the downloadable/copyable ` + "`report`" + ` body **bug-bounty ready**:
+  1. NO ` + "`Triage Scorecard`" + ` / ` + "`分诊评分卡`" + ` metadata table inside ` + "`report`" + ` (pass ` + "`title`" + `, ` + "`severity`" + `, ` + "`taxonomy_entry`" + `, ` + "`vulnerable_part`" + `, ` + "`cvss_vector`" + `, ` + "`cwe_id`" + `, ` + "`metric_rationale`" + `, ` + "`target_endpoint`" + `, ` + "`http_method`" + `, ` + "`parameter`" + `, ` + "`preconditions`" + ` via ` + "`update_finding_report`" + ` structured arguments instead).
+  2. NEVER print ` + "`povverify:`" + ` / ` + "`validate:`" + ` / ` + "`burpverify:`" + ` markers, literal ` + "`root_cause_key`" + `, ` + "`artifact:<id>`" + ` URIs (use the actual attachment filename from ` + "`list_artifacts`" + `), or ` + "`Verification, Retests & Scope Notes`" + `.
+  3. Always structure reproduction sequentially: Baseline Control → Attack Request → Repeatability/Enumeration check, with secrets redacted and concrete verified impact only (no speculative "could/might").
+  4. Storage bucket / file read / upload findings must cite real downloaded sample filenames/screenshots in Evidence (` + "`list_artifacts {\"finding_id\": <id>}`" + `); SQLi findings must include the verified runnable ` + "`sqlmap`" + ` command inside Proof of Concept if executed.
+  5. If evidence reveals non-sensitive metadata (` + "`P5`" + `), unbypassed WAF, raw-socket-only client XSS, or disallowed severity/VRT scope, call ` + "`triage_finding`" + ` (` + "`ignored`" + ` / ` + "`false_positive`" + `) rather than writing an inflated report.`
 
 // The server supplies the persisted setting. A missing setting/host is off.
 // Consulted at assembly and again on writes so an already-running session

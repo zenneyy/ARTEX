@@ -15,35 +15,27 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// TaskDocxInput 是总报告的输入。
+// TaskDocxInput configures full task report rendering (DOCX / HTML / PDF).
 type TaskDocxInput struct {
-	TaskID      int64
-	Title       string
-	Goal        string
-	GeneratedAt time.Time
-	AssetCounts map[string]int
-	Findings    []*db.DBFinding
-	// Goals 是逐条任务目标及其达成状态（红队版 v0.6.31 下放）；nil = 报告省略「目标达成情况」。
-	Goals []GoalLine
-	// AssetNames 资产 id → 可读名（域名/IP/URL）。nil/缺项回退 "id:N"（A8）。
-	AssetNames map[int64]string
-	// Retests finding id → 复测记录（最新在前）。报告带「复测记录」小节（A9）。
-	Retests map[int64][]*db.FindingRetest
-	// Customer 委托方（企业名，逗号连接；空 = 封面省略该行）。A12
-	Customer string
-	// TestWindow 测试窗口描述（如「2026-10-29 ~ 2026-10-31」；空 = 只给生成时间）。A12
-	TestWindow string
-	// AppendixAssets 附录资产清单：类型 → 可读名列表（A16；nil = 无附录）。
+	TaskID         int64
+	Title          string
+	Goal           string
+	GeneratedAt    time.Time
+	AssetCounts    map[string]int
+	Findings       []*db.DBFinding
+	Goals          []GoalLine
+	AssetNames     map[int64]string
+	ArtifactNames  map[int64]string
+	Retests        map[int64][]*db.FindingRetest
+	Customer       string
+	TestWindow     string
 	AppendixAssets map[string][]string
-	// Classification 密级/用途占位（空 = 默认「内部资料 · 仅限授权方」）。A12
 	Classification string
-	// PageHeader 页眉文字（空 = 「渗透测试报告」）。
-	PageHeader string
-	// ArtifactImage 证据附件图片解析器（v0.5.0）：Markdown 里
-	// ![说明](artifact:<id>) 会内嵌为图片；nil = 降级为文字说明。
-	ArtifactImage func(id int64) (data []byte, caption string, ok bool)
-	// Coverage 是「覆盖与排除」小节（v0.4.100）；nil = 省略。
-	Coverage *CoverageSection
+	PageHeader     string
+	ArtifactImage  func(id int64) (data []byte, caption string, ok bool)
+	Coverage       *CoverageSection
+	ProgramProfile *db.ProgramProfile
+	Lang           string
 }
 
 func sevRankKey(f *db.DBFinding) int {
@@ -67,40 +59,51 @@ func sevRankKey(f *db.DBFinding) int {
 // 四、修复优先级路线图 → 附录 A 资产清单。
 // 同类漏洞×多主机的重复上报在类别层折叠呈现。
 func BuildTaskDocx(in TaskDocxInput) *Docx {
+	lang := ResolveLang(in.Lang, in.ProgramProfile, in.Findings...)
+	lp := getLangPack(lang)
+
 	d := NewDocx()
-	embedGongwenFonts(d) // 公文字体随文档嵌入（GB/T 9704 全链路）
+	embedGongwenFonts(d)
 	d.SetArtifactImageResolver(in.ArtifactImage)
 	if in.PageHeader != "" {
 		d.SetHeaderText(in.PageHeader)
+	} else {
+		d.SetHeaderText(lp.DocTitlePrefix + " — " + nz(in.Title, lp.UnnamedTask))
 	}
 
-	// ── 封面页（A3）：居中大标题 + 元信息，替代原来的首行 H1 ──
+	// Cover Page
 	for i := 0; i < 6; i++ {
-		d.CoverLine("", 0, false) // 垂直下压
+		d.CoverLine("", 0, false)
 	}
-	d.CoverLine(in.Title, 52, true)
+	d.CoverLine(nz(in.Title, lp.DocTitlePrefix), 52, true)
 	d.CoverLine("", 0, false)
 	if in.Customer != "" {
-		d.CoverLine("委托方:"+in.Customer, 28, false)
+		d.CoverLine(lp.Client+":"+in.Customer, 28, false)
 	}
 	classification := in.Classification
 	if classification == "" {
-		classification = "内部资料 · 仅限授权方"
+		classification = lp.ClassificationDefault
 	}
 	d.CoverLine(classification, 24, false)
 	d.CoverLine("", 0, false)
-	d.CoverLine("报告生成时间:"+FormatTimeUTC(in.GeneratedAt), 24, false)
-	d.CoverLine(fmt.Sprintf("漏洞总数:%d(严重 %d / 高危 %d / 中危 %d / 低危 %d)",
-		len(in.Findings), countSev(in.Findings, "critical"), countSev(in.Findings, "high"),
-		countSev(in.Findings, "medium"), countSev(in.Findings, "low")), 24, false)
+	d.CoverLine(lp.GeneratedAt+":"+FormatTimeUTC(in.GeneratedAt), 24, false)
+	if lang == db.ReportLangEN {
+		d.CoverLine(fmt.Sprintf("%s: %d (Critical %d / High %d / Medium %d / Low %d)",
+			lp.TotalFindings, len(in.Findings), countSev(in.Findings, "critical"), countSev(in.Findings, "high"),
+			countSev(in.Findings, "medium"), countSev(in.Findings, "low")), 24, false)
+	} else {
+		d.CoverLine(fmt.Sprintf("漏洞总数:%d(严重 %d / 高危 %d / 中危 %d / 低危 %d)",
+			len(in.Findings), countSev(in.Findings, "critical"), countSev(in.Findings, "high"),
+			countSev(in.Findings, "medium"), countSev(in.Findings, "low")), 24, false)
+	}
 	d.PageBreak()
 
-	// ── 目录页（A4）：TOC 字段，settings.xml updateFields 打开自动刷新 ──
+	// Table of Contents
 	d.TOC()
 	d.PageBreak()
 
-	// ── 一、评估概览 ──
-	d.H1("一、评估概览")
+	// Section 1: Assessment Overview
+	d.H1(lp.EvalOverviewTitle)
 	if len(in.AssetCounts) > 0 {
 		types := make([]string, 0, len(in.AssetCounts))
 		for k := range in.AssetCounts {
@@ -110,85 +113,93 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 		rows := make([][]string, 0, len(types))
 		total := 0
 		for _, ty := range types {
-			rows = append(rows, []string{assetTypeCN(ty), fmt.Sprint(in.AssetCounts[ty])})
+			rows = append(rows, []string{assetTypeLabel(ty, lang), fmt.Sprint(in.AssetCounts[ty])})
 			total += in.AssetCounts[ty]
 		}
-		d.Table([]string{"资产类型", "数量"}, rows)
-		d.P(fmt.Sprintf("资产合计:%d", total))
+		d.Table([]string{lp.AssetTypeCol, lp.CountCol}, rows)
+		if lang == db.ReportLangEN {
+			d.P(fmt.Sprintf("Total Assets: %d", total))
+		} else {
+			d.P(fmt.Sprintf("资产合计:%d", total))
+		}
 	}
-	// 严重度分布表（行底色随严重度，A2）
-	d.H2("漏洞严重度分布")
+	d.H2(lp.SevDistTitle)
 	rows := make([][]string, 0, 4)
 	fills := make([]string, 0, 4)
 	for _, sev := range []string{"critical", "high", "medium", "low"} {
 		n := countSev(in.Findings, sev)
 		if n > 0 {
-			rows = append(rows, []string{SeverityCN(sev), fmt.Sprint(n)})
+			rows = append(rows, []string{severityLabel(sev, lang), fmt.Sprint(n)})
 			fills = append(fills, SeverityHexSoft(sev))
 		}
 	}
-	d.TableFills([]string{"严重度", "数量"}, rows, fills)
+	d.TableFills([]string{lp.SevCol, lp.CountCol}, rows, fills)
 
-	// 漏洞类别分布(同类别多主机上报在这里折叠成一行——"永恒之蓝×16 主机"
-	// 在总览就是一个数字,不用翻 16 页明细)
 	if groups := groupByClass(in.Findings); len(groups) > 0 {
-		d.H2("漏洞类别分布")
+		d.H2(lp.ClassDistTitle)
 		rows := make([][]string, 0, len(groups))
 		for _, g := range groups {
 			rows = append(rows, []string{g.class, fmt.Sprint(len(g.items)), fmt.Sprint(len(g.assets))})
 		}
-		d.Table([]string{"漏洞类别", "条数", "涉及资产数"}, rows)
+		d.Table([]string{lp.ClassCol, lp.CountCol, lp.AffectedAssetsCol}, rows)
 	}
 	d.PageBreak()
 
-	// ── 二、测试范围与方法论（A14：数据都在，组章即可）──
-	d.H1("二、测试范围与方法论")
+	// Section 2: Scope & Methodology
+	d.H1(lp.ScopeMethodologyTitle)
 	if in.Goal != "" {
-		d.H2("任务目标")
+		d.H2(lp.TaskGoal)
 		d.P(in.Goal)
 	}
-	// 目标达成情况（红队版 v0.6.31 下放）：逐条列出是否被证明，未全部达成时明确标注。
 	if len(in.Goals) > 0 {
 		met, total := GoalTally(in.Goals)
-		d.H2("目标达成情况")
-		if met < total {
-			d.P(fmt.Sprintf("共 %d 个任务目标，已证明达成 %d 个；未达成目标如实记录，本次任务按「未完成」归档。", total, met))
-		} else {
-			d.P(fmt.Sprintf("共 %d 个任务目标，全部已由可复现证据证明达成。", total))
-		}
+		d.H2(lp.GoalStatus)
+		d.P(fmt.Sprintf(lp.GoalsTotalMet, total, met) + func() string {
+			if met < total {
+				return lp.GoalsIncompleteNote
+			}
+			return ""
+		}())
 		rows := make([][]string, 0, len(in.Goals))
 		for _, g := range in.Goals {
-			state := "未达成"
+			state := lp.GoalUnmet
 			if g.Met() {
-				state = "已达成"
+				state = lp.GoalMet
 			}
 			rows = append(rows, []string{g.Text, state, nz(g.Criteria, "—")})
 		}
-		d.Table([]string{"目标", "状态", "验收标准"}, rows)
+		if lang == db.ReportLangEN {
+			d.Table([]string{"Objective", lp.StatusCol, lp.AcceptanceCriteria}, rows)
+		} else {
+			d.Table([]string{"目标", "状态", "验收标准"}, rows)
+		}
 	}
-	d.H2("测试窗口")
+	d.H2(lp.TestWindowHeading)
 	if in.TestWindow != "" {
-		d.P("测试执行窗口:" + in.TestWindow)
+		d.P(lp.TestWindow + ":" + in.TestWindow)
 	}
-	d.P("报告生成时间:" + FormatTimeUTC(in.GeneratedAt))
-	// 覆盖与排除（v0.4.100）：与 planner 态势/引擎提醒同源，明确“没测什么”。
+	d.P(lp.GeneratedAt + ":" + FormatTimeUTC(in.GeneratedAt))
 	if c := in.Coverage; c != nil {
-		d.H2("覆盖与排除")
-		d.P(fmt.Sprintf("范围内资产 %d 个，已触达 %d 个，进行中 %d 个，确认漏洞 %d 个。", c.Assets, c.Tested, c.InProgress, c.Findings))
+		d.H2(lp.CoverageTitle)
+		d.P(fmt.Sprintf(lp.CoverageStatsFmt, c.Assets, c.Tested, c.InProgress, c.Findings))
 		if len(c.Rows) > 0 {
 			rows := make([][]string, 0, len(c.Rows))
 			for _, r := range c.Rows {
-				rows = append(rows, []string{r.Dimension, assetTypeCN(r.AssetType), fmt.Sprint(r.Untested), nz(r.Samples, "—")})
+				rows = append(rows, []string{r.Dimension, assetTypeLabel(r.AssetType, lang), fmt.Sprint(r.Untested), nz(r.Samples, "—")})
 			}
-			d.Table([]string{"未测维度", "资产类型", "未测数量", "样本资产"}, rows)
+			d.Table([]string{lp.CoverageColDim, lp.CoverageColType, lp.CoverageColUntested, lp.CoverageColSamples}, rows)
 		}
 		if c.Note != "" {
 			d.P(c.Note)
 		}
 	}
 	if len(in.AssetCounts) > 0 {
-		d.H2("测试范围")
-		d.P("本次测试覆盖以下资产类型（明细见附录 A）:")
+		d.H2(lp.TestScopeHeading)
+		if lang == db.ReportLangEN {
+			d.P("Assets covered in this assessment (see Appendix A for inventory):")
+		} else {
+			d.P("本次测试覆盖以下资产类型（明细见附录 A）:")
+		}
 		types := make([]string, 0, len(in.AssetCounts))
 		for k := range in.AssetCounts {
 			types = append(types, k)
@@ -196,74 +207,88 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 		sort.Strings(types)
 		parts := make([]string, 0, len(types))
 		for _, ty := range types {
-			parts = append(parts, fmt.Sprintf("%s ×%d", assetTypeCN(ty), in.AssetCounts[ty]))
+			parts = append(parts, fmt.Sprintf("%s ×%d", assetTypeLabel(ty, lang), in.AssetCounts[ty]))
 		}
-		d.Bullet(strings.Join(parts, "；"))
+		sep := "；"
+		if lang == db.ReportLangEN {
+			sep = "; "
+		}
+		d.Bullet(strings.Join(parts, sep))
 	}
-	d.H2("方法论")
-	d.P("本次评估由 AI 多 Agent 自主渗透平台 POJUN 执行:规划 Agent 依据目标与资产态势派发探" +
-		"测意图,执行 Agent 以真实工具(nmap/httpx/nuclei/ffuf/sqlmap 等)完成侦察、漏洞验证" +
-		"与利用,全程流量经记录代理留痕;漏洞结论均要求可复现证据(PoC 命令/请求响应)支撑," +
-		"critical/high 级发现建议按复测记录进行独立复验。")
-	d.P("严重度评定参照 CVSS v3.1 结合业务影响人工校准;修复优先级建议见第四章。")
+	d.H2(lp.MethodologyHeading)
+	d.P(lp.MethodologyBody1)
+	d.P(lp.MethodologyBody2)
 	d.PageBreak()
 
-	// ── 三、漏洞明细:按类别分组折叠(类内按严重度降序),类别按条数降序──
-	d.H1("三、漏洞明细")
+	// Section 3: Vulnerability Findings
+	d.H1(lp.FindingsDetailTitle)
+	isBounty := in.ProgramProfile != nil && in.ProgramProfile.IsBountyPlatform()
 	groups := groupByClass(in.Findings)
 	for gi, g := range groups {
-		d.H2(fmt.Sprintf("3.%d %s(共 %d 条)", gi+1, g.class, len(g.items)))
+		if lang == db.ReportLangEN {
+			d.H2(fmt.Sprintf("3.%d %s (%d)", gi+1, g.class, len(g.items)))
+		} else {
+			d.H2(fmt.Sprintf("3.%d %s(共 %d 条)", gi+1, g.class, len(g.items)))
+		}
 		for fi, f := range g.items {
-			// 严重度着色（A2）：标题颜色随级别，一眼分诊
+			itemLang := lang
+			if in.Lang == "" {
+				itemLang = ResolveLang("", in.ProgramProfile, f)
+			}
+			itemLP := getLangPack(itemLang)
 			if hex := SeverityHex(f.Severity); hex != "" {
-				d.headingColored(fmt.Sprintf("3.%d.%d [%s] %s", gi+1, fi+1, SeverityCN(f.Severity), findingTitle(f)), 3, hex)
+				d.headingColored(fmt.Sprintf("3.%d.%d [%s] %s", gi+1, fi+1, severityLabel(f.Severity, itemLang), findingTitle(f)), 3, hex)
 			} else {
-				d.H3(fmt.Sprintf("3.%d.%d [%s] %s", gi+1, fi+1, SeverityCN(f.Severity), findingTitle(f)))
+				d.H3(fmt.Sprintf("3.%d.%d [%s] %s", gi+1, fi+1, severityLabel(f.Severity, itemLang), findingTitle(f)))
 			}
-			d.P(fmt.Sprintf("漏洞类别:%s", nz(f.VulnClass, "未分类")))
+			d.P(fmt.Sprintf("%s:%s", itemLP.CategoryLabel, nz(f.VulnClass, itemLP.None)))
 			if len(f.AssetIDs) > 0 {
-				d.P(fmt.Sprintf("影响资产:%s", assetNames(f.AssetIDs, in.AssetNames)))
+				d.P(fmt.Sprintf("%s:%s", itemLP.AssetsAffectedLabel, assetNames(f.AssetIDs, in.AssetNames)))
 			}
-			d.P(fmt.Sprintf("发现时间:%s · 发现者:%s", FormatTimeUTC(f.CreatedAt), nz(f.Worker, "-")))
-			if strings.TrimSpace(f.Summary) != "" {
-				d.H4("摘要")
-				d.P(f.Summary)
+			if itemLang == db.ReportLangEN {
+				d.P(fmt.Sprintf("Discovered:%s · Worker:%s", FormatTimeUTC(f.CreatedAt), nz(f.Worker, "-")))
+			} else {
+				d.P(fmt.Sprintf("发现时间:%s · 发现者:%s", FormatTimeUTC(f.CreatedAt), nz(f.Worker, "-")))
 			}
-			if body := strings.TrimSpace(f.Report); body != "" {
-				d.H4("详细报告")
-				writeMarkdownish(d, body)
+			cleanBody := RenderCleanFindingBody(f, in.ArtifactNames, itemLang)
+			if cleanBody != "" {
+				writeMarkdownish(d, cleanBody)
 			}
-			if ev := strings.TrimSpace(f.Evidence); ev != "" {
-				d.H4("证据 / PoC")
-				d.Code(ev)
+			if strings.TrimSpace(f.Report) == "" {
+				writeTrafficEvidenceDocxLang(d, f, itemLang)
 			}
-			writeTrafficEvidenceDocx(d, f)
-			writeRetestDocx(d, f, in.Retests)
+			if !isBounty {
+				writeRetestDocxLang(d, f, in.Retests, itemLang)
+			}
 			d.P("")
 		}
 	}
 	d.PageBreak()
 
-	// ── 四、修复优先级路线图（A15：立即/计划/择机三档）──
-	d.H1("四、修复优先级路线图")
-	writeRemediationRoadmap(d, in.Findings)
+	// Section 4: Remediation Roadmap
+	d.H1(lp.RoadmapTitle)
+	writeRemediationRoadmapLang(d, in.Findings, lang)
 
-	// ── 附录 A：资产清单（A16）──
+	// Appendix A: Asset Inventory
 	if len(in.AppendixAssets) > 0 {
 		d.PageBreak()
-		d.H1("附录 A 资产清单")
+		d.H1(lp.AppendixTitle)
 		types := make([]string, 0, len(in.AppendixAssets))
 		for k := range in.AppendixAssets {
 			types = append(types, k)
 		}
 		sort.Strings(types)
-		const appendixCap = 200 // 单类型最多列 200 条,超出提示去平台查看
+		const appendixCap = 200
 		for _, ty := range types {
 			names := in.AppendixAssets[ty]
 			if len(names) == 0 {
 				continue
 			}
-			d.H2(assetTypeCN(ty) + fmt.Sprintf("(共 %d)", len(names)))
+			if lang == db.ReportLangEN {
+				d.H2(assetTypeLabel(ty, lang) + fmt.Sprintf(" (%d)", len(names)))
+			} else {
+				d.H2(assetTypeLabel(ty, lang) + fmt.Sprintf("(共 %d)", len(names)))
+			}
 			shown := names
 			if len(shown) > appendixCap {
 				shown = shown[:appendixCap]
@@ -272,33 +297,25 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 			for i, n := range shown {
 				rows = append(rows, []string{fmt.Sprint(i + 1), n})
 			}
-			d.Table([]string{"#", "资产"}, rows)
+			d.Table([]string{"#", lp.AssetCol}, rows)
 			if len(names) > appendixCap {
-				d.P(fmt.Sprintf("（其余 %d 条略，可在平台「资产」页查看全部。）", len(names)-appendixCap))
+				d.P(fmt.Sprintf(lp.OmittedAssetsFmt, len(names)-appendixCap))
 			}
 		}
 	}
 	return d
 }
 
-// writeRemediationRoadmap 修复优先级三档表（A15）。
-// v1 用「清单+通用指引」形态——每条漏洞的专项修复建议已在详细报告正文的
-// 「修复建议」节，这里解决的是“先修哪个”的排序问题。
-func writeRemediationRoadmap(d *Docx, fs []*db.DBFinding) {
+func writeRemediationRoadmapLang(d *Docx, fs []*db.DBFinding, lang string) {
+	lp := getLangPack(lang)
 	tiers := []struct {
 		title  string
 		sevs   []string
 		advice string
 	}{
-		{"立即整改(建议 7 天内)", []string{"critical", "high"},
-			"存在被直接利用/造成数据泄露风险,建议立即安排修复并临时缓解(WAF 规则/下线/访问控制收紧)。",
-		},
-		{"近期计划(建议 30 天内)", []string{"medium"},
-			"需特定条件利用或影响有限,纳入常规迭代修复,修复后走复测验证。",
-		},
-		{"择机安排", []string{"low", "info"},
-			"风险较低或为加固建议,随版本迭代处理;涉及配置类项目可先行调整。",
-		},
+		{lp.ImmediateTitle, []string{"exceptional", "critical", "high"}, lp.ImmediateAdvice},
+		{lp.PlannedTitle, []string{"medium"}, lp.PlannedAdvice},
+		{lp.BacklogTitle, []string{"low", "info", "informative", "none"}, lp.BacklogAdvice},
 	}
 	for _, tier := range tiers {
 		var items []*db.DBFinding
@@ -312,16 +329,16 @@ func writeRemediationRoadmap(d *Docx, fs []*db.DBFinding) {
 		}
 		d.H2(tier.title)
 		if len(items) == 0 {
-			d.P("本档暂无。")
+			d.P(lp.NoneInTier)
 			continue
 		}
 		d.P(tier.advice)
 		sort.SliceStable(items, func(i, j int) bool { return sevRankKey(items[i]) < sevRankKey(items[j]) })
 		rows := make([][]string, 0, len(items))
 		for i, f := range items {
-			rows = append(rows, []string{fmt.Sprint(i + 1), findingTitle(f), SeverityCN(f.Severity), statusCN(f.Status)})
+			rows = append(rows, []string{fmt.Sprint(i + 1), findingTitle(f), severityLabel(f.Severity, lang), triageStatusLabel(f.Status, lang)})
 		}
-		d.TableFills([]string{"#", "漏洞", "严重度", "当前状态"}, rows, nil)
+		d.TableFills([]string{"#", lp.VulnCol, lp.SevCol, lp.StatusCol}, rows, nil)
 	}
 }
 
@@ -378,65 +395,64 @@ func retestVerdictCN(v string) string {
 	}
 }
 
-// writeRetestDocx 复测记录小节（A9）：最新一次结论在前，历史条数附注。
-func writeRetestDocx(d *Docx, f *db.DBFinding, retests map[int64][]*db.FindingRetest) {
+func writeRetestDocxLang(d *Docx, f *db.DBFinding, retests map[int64][]*db.FindingRetest, lang string) {
 	rs := retests[f.ID]
 	if len(rs) == 0 {
 		return
 	}
+	lp := getLangPack(lang)
 	latest := rs[0]
-	d.H4("复测记录")
-	line := fmt.Sprintf("最近复测:%s · %s", retestVerdictCN(latest.Verdict), FormatTimeUTC(latest.CreatedAt))
+	d.H4(lp.RetestSectionTitle)
+	line := fmt.Sprintf("%s:%s · %s", lp.RetestLatestPrefix, retestVerdictLabel(latest.Verdict, lang), FormatTimeUTC(latest.CreatedAt))
 	if s := strings.TrimSpace(latest.Summary); s != "" {
 		line += " · " + s
 	}
 	d.P(line)
 	if len(rs) > 1 {
-		d.P(fmt.Sprintf("历史复测共 %d 次（可在平台「发现 → 复测」查看全过程）。", len(rs)))
+		d.P(fmt.Sprintf(lp.RetestHistoryFmt, len(rs)))
 	}
 }
 
-// trafficRoleCN 流量证据角色中文（A10）。
-func trafficRoleCN(role string) string {
-	switch strings.ToLower(strings.TrimSpace(role)) {
-	case "baseline":
-		return "正常对照"
-	case "proof":
-		return "漏洞证明"
-	case "verification":
-		return "补充验证"
-	case "supporting":
-		return "辅助证据"
-	default:
-		return nz(role, "-")
-	}
-}
-
-// writeTrafficEvidenceDocx 流量证据小节（A10）：md 导出（report/findings.go）已有
-// 此逻辑，这里在 Word 侧同构呈现——绑定元信息 + 请求/响应头代码块。报文正文
-// 体积大且含二进制形态，交付件保留头部与快照元信息（正文走 md 导出的附件文件）。
-func writeTrafficEvidenceDocx(d *Docx, f *db.DBFinding) {
+func writeTrafficEvidenceDocxLang(d *Docx, f *db.DBFinding, lang string) {
 	if len(f.TrafficBindings) == 0 {
 		return
 	}
+	lp := getLangPack(lang)
 	stale := f.Report != "" && f.EvidenceVersion != f.ReportEvidenceVersion
-	d.H4("关联流量证据")
-	d.P(fmt.Sprintf("证据版本:%d · 绑定 %d 条", f.EvidenceVersion, len(f.TrafficBindings)))
+	d.H4(lp.TrafficSectionTitle)
+	d.P(fmt.Sprintf(lp.TrafficBindFmt, f.EvidenceVersion, len(f.TrafficBindings)))
 	if stale {
-		d.P("⚠ 证据已变更，详细报告待更新。")
+		d.P("⚠ " + lp.StaleWarning)
 	}
 	for i, b := range f.TrafficBindings {
-		d.P(fmt.Sprintf("%d. 证据 #%d · %s — %s %s · 状态码 %d",
-			i+1, b.ID, trafficRoleCN(b.Role), nz(b.Snapshot.Method, "GET"), b.Snapshot.URL, b.Snapshot.Status))
+		if lang == db.ReportLangEN {
+			d.P(fmt.Sprintf("%d. Evidence #%d · %s — %s %s · Status %d",
+				i+1, b.ID, trafficRoleLabel(b.Role, lang), nz(b.Snapshot.Method, "GET"), b.Snapshot.URL, b.Snapshot.Status))
+		} else {
+			d.P(fmt.Sprintf("%d. 证据 #%d · %s — %s %s · 状态码 %d",
+				i+1, b.ID, trafficRoleLabel(b.Role, lang), nz(b.Snapshot.Method, "GET"), b.Snapshot.URL, b.Snapshot.Status))
+		}
 		if n := strings.TrimSpace(b.Note); n != "" {
-			d.PRich("   说明:" + n)
+			if lang == db.ReportLangEN {
+				d.PRich("   Note: " + n)
+			} else {
+				d.PRich("   说明:" + n)
+			}
 		}
 		if h := strings.TrimSpace(b.Snapshot.ReqHead); h != "" {
-			d.P("请求头:")
+			if lang == db.ReportLangEN {
+				d.P("Request Headers:")
+			} else {
+				d.P("请求头:")
+			}
 			d.Code(h)
 		}
 		if h := strings.TrimSpace(b.Snapshot.RespHead); h != "" {
-			d.P("响应头:")
+			if lang == db.ReportLangEN {
+				d.P("Response Headers:")
+			} else {
+				d.P("响应头:")
+			}
 			d.Code(h)
 		}
 	}
@@ -487,91 +503,80 @@ func groupByClass(fs []*db.DBFinding) []classGroup {
 	return out
 }
 
-// FindingDocxInput 是单漏洞报告的输入（v0.4.0：与总报告同级的封面/页眉）。
+// FindingDocxInput configures single-finding DOCX/HTML/PDF deliverable generation.
 type FindingDocxInput struct {
-	Finding *db.DBFinding
-	// ArtifactImage 证据附件图片解析器（v0.5.0，见 TaskDocxInput.ArtifactImage）。
+	Finding        *db.DBFinding
 	ArtifactImage  func(id int64) (data []byte, caption string, ok bool)
 	GeneratedAt    time.Time
 	AssetNameMap   map[int64]string
+	ArtifactNames  map[int64]string
 	Retests        []*db.FindingRetest
-	Customer       string // 委托方（空 = 省略该行）
-	Classification string // 密级占位（空 = 默认「内部资料 · 仅限授权方」）
+	Customer       string
+	Classification string
+	ProgramProfile *db.ProgramProfile
+	Lang           string
 }
 
-// BuildFindingDocx 渲染单漏洞报告(复现步骤/证据/修复建议的自包含文档)。
-// v0.4.0：补真封面页（居中标题/委托方/密级/日期）+ 页眉（漏洞名）——与总报告
-// 同一交付标准；正文里的请求/响应/复测章节沿用 v0.3.93 的渲染。
+// BuildFindingDocx renders a standalone single-finding DOCX report in EN or ZH.
 func BuildFindingDocx(in FindingDocxInput) *Docx {
 	f := in.Finding
+	lang := ResolveLang(in.Lang, in.ProgramProfile, f)
+	lp := getLangPack(lang)
+	isBounty := in.ProgramProfile != nil && in.ProgramProfile.IsBountyPlatform()
+
 	generatedAt := in.GeneratedAt
 	d := NewDocx()
-	embedGongwenFonts(d) // 公文字体随文档嵌入（GB/T 9704 全链路）
+	embedGongwenFonts(d)
 	d.SetArtifactImageResolver(in.ArtifactImage)
-	d.SetHeaderText("渗透测试报告 — " + findingTitle(f))
+	d.SetHeaderText(lp.DocTitlePrefix + " — " + findingTitle(f))
 
-	// 封面页（与总报告同版式）
+	// Cover Page
 	for i := 0; i < 6; i++ {
 		d.CoverLine("", 0, false)
 	}
 	if hex := SeverityHex(f.Severity); hex != "" {
-		d.CoverLineColored(fmt.Sprintf("[%s] %s", SeverityCN(f.Severity), findingTitle(f)), 44, hex, true)
+		d.CoverLineColored(fmt.Sprintf("[%s] %s", severityLabel(f.Severity, lang), findingTitle(f)), 44, hex, true)
 	} else {
-		d.CoverLine(fmt.Sprintf("[%s] %s", SeverityCN(f.Severity), findingTitle(f)), 44, true)
+		d.CoverLine(fmt.Sprintf("[%s] %s", severityLabel(f.Severity, lang), findingTitle(f)), 44, true)
 	}
 	d.CoverLine("", 0, false)
 	if in.Customer != "" {
-		d.CoverLine("委托方:"+in.Customer, 28, false)
+		d.CoverLine(lp.Client+":"+in.Customer, 28, false)
 	}
 	classification := in.Classification
 	if classification == "" {
-		classification = "内部资料 · 仅限授权方"
+		classification = lp.ClassificationDefault
 	}
 	d.CoverLine(classification, 24, false)
 	d.CoverLine("", 0, false)
-	d.CoverLine("报告生成时间:"+FormatTimeUTC(generatedAt), 24, false)
+	d.CoverLine(lp.GeneratedAt+":"+FormatTimeUTC(generatedAt), 24, false)
 	d.PageBreak()
 
-	// 目录页（与总报告一致：TOC 字段，settings updateFields 打开自动刷新）
+	// TOC
 	d.TOC()
 	d.PageBreak()
 
-	d.P(fmt.Sprintf("漏洞类别:%s · 严重度:%s · 状态:%s", nz(f.VulnClass, "未分类"), SeverityCN(f.Severity), statusCN(f.Status)))
+	d.P(fmt.Sprintf("%s:%s · %s:%s · %s:%s",
+		lp.CategoryLabel, nz(f.VulnClass, lp.None),
+		lp.SevCol, severityLabel(f.Severity, lang),
+		lp.StatusCol, triageStatusLabel(f.Status, lang)))
 	if len(f.AssetIDs) > 0 {
-		d.P(fmt.Sprintf("影响资产:%s", assetNames(f.AssetIDs, in.AssetNameMap)))
+		d.P(fmt.Sprintf("%s:%s", lp.AssetsAffectedLabel, assetNames(f.AssetIDs, in.AssetNameMap)))
 	}
-	d.P(fmt.Sprintf("发现时间:%s · 发现者:%s", FormatTimeUTC(f.CreatedAt), nz(f.Worker, "-")))
-	if s := strings.TrimSpace(f.Summary); s != "" {
-		d.Hei1("一、漏洞概述")
-		d.P(s)
-	}
-	if body := strings.TrimSpace(f.Report); body != "" {
-		d.Hei1("二、详细报告")
-		writeMarkdownish(d, body)
-	}
-	if ev := strings.TrimSpace(f.Evidence); ev != "" {
-		d.Hei1("三、证据 / PoC")
-		d.Code(ev)
-	}
-	// 四、流量证据 / 五、复测记录 —— 与总报告同源（A9/A10）
-	writeTrafficEvidenceDocx(d, f)
-	if len(in.Retests) > 0 {
-		d.Hei1("复测记录")
-		latest := in.Retests[0]
-		line := fmt.Sprintf("最近复测:%s · %s", retestVerdictCN(latest.Verdict), FormatTimeUTC(latest.CreatedAt))
-		if s := strings.TrimSpace(latest.Summary); s != "" {
-			line += " · " + s
-		}
-		d.P(line)
-		if len(in.Retests) > 1 {
-			d.P(fmt.Sprintf("历史复测共 %d 次。", len(in.Retests)))
-		}
+	if lang == db.ReportLangEN {
+		d.P(fmt.Sprintf("Discovered:%s · Worker:%s", FormatTimeUTC(f.CreatedAt), nz(f.Worker, "-")))
 	} else {
-		// 未复测标注（v0.4.27）：pending 且没有任何复测记录的漏洞，报告里明确标出
-		// 「待人工复核」，避免读报告的人把模型结论当成已验证事实。
-		if strings.EqualFold(f.Status, "pending") {
-			d.P("复测记录:未复测（待人工复核）")
-		}
+		d.P(fmt.Sprintf("发现时间:%s · 发现者:%s", FormatTimeUTC(f.CreatedAt), nz(f.Worker, "-")))
+	}
+	cleanBody := RenderCleanFindingBody(f, in.ArtifactNames, lang)
+	if cleanBody != "" {
+		writeMarkdownish(d, cleanBody)
+	}
+	if strings.TrimSpace(f.Report) == "" {
+		writeTrafficEvidenceDocxLang(d, f, lang)
+	}
+	if !isBounty && len(in.Retests) > 0 {
+		writeRetestDocxLang(d, f, map[int64][]*db.FindingRetest{f.ID: in.Retests}, lang)
 	}
 	return d
 }

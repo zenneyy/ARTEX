@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -109,10 +110,26 @@ ORDER BY f.created_at DESC LIMIT 20`)
 		if nodeID > 0 {
 			where = fmt.Sprintf("finding #%d，探索节点 %d", it.findingID, nodeID)
 		}
-		msg := fmt.Sprintf("【报告补写】漏洞 %s（%s）的报告仍为空——上次撰写被中断（后端重启/会话崩溃）。"+
-			"请核对已有证据/流量，调用 update_finding_report(finding_id=%d, report=<完整 Markdown>) 写完；"+
-			"证据不足也要写完并在「未验证范围」如实标注。",
-			it.severity, where, it.findingID)
+		lang := "zh"
+		platformLabel := "default"
+		if pp, found, perr := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(it.taskID, 10)); perr == nil && found && pp != nil {
+			lang = pp.EffectiveReportLanguage()
+			if strings.TrimSpace(pp.Platform) != "" {
+				platformLabel = pp.Platform
+			}
+		}
+		var msg string
+		if lang == "en" {
+			msg = fmt.Sprintf("[Report Recovery] Finding %s (%s) still has an empty report due to an earlier interruption. "+
+				"Inspect evidence via get_finding_traffic and task trace, then call update_finding_report(finding_id=%d, report=<clean 8-section English Markdown starting at ## Executive Summary>, report_lang=\"en\") for platform=%s. "+
+				"Do NOT include any scorecard table, internal markers (povverify:/root_cause_key), or retest boilerplate in the Markdown body.",
+				it.severity, where, it.findingID, platformLabel)
+		} else {
+			msg = fmt.Sprintf("【报告补写】漏洞 %s（%s）的报告仍为空——上次撰写被中断（后端重启/会话崩溃）。"+
+				"请通过 get_finding_traffic 核对已有证据与流量，调用 update_finding_report(finding_id=%d, report=<从 ## 漏洞概述 开始的 8 节干净中文 Markdown>, report_lang=\"zh\") 写完（目标平台=%s）；"+
+				"正文禁止包含评分卡表、内部标记或复测记录模板。",
+				it.severity, where, it.findingID, platformLabel)
+		}
 		triggered++
 		log.Printf("[reporter] 补写空报告：finding #%d（node %d）", it.findingID, nodeID)
 		// 公开版 StartTriggeredRun 无 findingNodeID 参数：finding 锚定已写在 message 里

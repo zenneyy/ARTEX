@@ -5,16 +5,22 @@ import * as React from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 
-import { ArrowLeftIcon, ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon, FileDownIcon, ShieldAlertIcon } from "lucide-react";
-import { Spinner } from "@/components/ui/spinner";
+import {
+  ArrowLeftIcon,
+  ArrowUpRightIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  FileDownIcon,
+  RefreshCwIcon,
+  ShieldAlertIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
-import { CopyButton } from "@/components/copy-button";
-import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { ArtifactDataViewerDialog } from "@/components/artifact-data-viewer";
-import { ZoomableImageDialog } from "@/components/zoomable-image-dialog";
+import { CopyButton } from "@/components/copy-button";
+import { FindingPlatformPanel } from "@/components/finding-platform-panel";
+import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
-import { EvidenceView } from "@/components/evidence-view";
 import { Markdown } from "@/components/markdown";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -25,11 +31,21 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
+import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { ZoomableImageDialog } from "@/components/zoomable-image-dialog";
 import { api } from "@/lib/api";
 import { findingBackTarget } from "@/lib/finding-navigation";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingRegressionResponse, FindingStatus, Severity, TaskArtifact } from "@/lib/types";
+import type {
+  Finding,
+  FindingRegressionResponse,
+  FindingStatus,
+  ProgramProfile,
+  ReportLanguage,
+  Severity,
+  TaskArtifact,
+} from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
 
@@ -45,11 +61,20 @@ function FindingRegressionCard({ findingId, readOnly }: { findingId: string; rea
   React.useEffect(() => {
     let alive = true;
     setLoading(true);
-    api.findingRegression(findingId)
-      .then((r) => { if (alive) setData(r); })
-      .catch(() => { if (alive) setData(null); })
-      .finally(() => { if (alive) setLoading(false); });
-    return () => { alive = false; };
+    api
+      .findingRegression(findingId)
+      .then((r) => {
+        if (alive) setData(r);
+      })
+      .catch(() => {
+        if (alive) setData(null);
+      })
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, [findingId]);
 
   const reg = data?.regression ?? null;
@@ -84,8 +109,12 @@ function FindingRegressionCard({ findingId, readOnly }: { findingId: string; rea
           <>
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <Badge variant="outline">{reg.assertion}</Badge>
-              <code className="truncate font-mono">{reg.method} {reg.url}</code>
-              {reg.last_verdict ? <Badge variant={reg.last_verdict === "pass" ? "secondary" : "destructive"}>{reg.last_verdict}</Badge> : null}
+              <code className="truncate font-mono">
+                {reg.method} {reg.url}
+              </code>
+              {reg.last_verdict ? (
+                <Badge variant={reg.last_verdict === "pass" ? "secondary" : "destructive"}>{reg.last_verdict}</Badge>
+              ) : null}
             </div>
             {reg.last_note ? <p className="text-muted-foreground text-xs">{reg.last_note}</p> : null}
             <div className="flex flex-wrap items-center gap-3">
@@ -95,13 +124,18 @@ function FindingRegressionCard({ findingId, readOnly }: { findingId: string; rea
                   允许重放状态变更请求（{reg.method}）
                 </label>
               ) : null}
-              <Button size="sm" variant="outline" disabled={checking || readOnly || (!safe && !allowWrite)} onClick={() => void runCheck()}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={checking || readOnly || (!safe && !allowWrite)}
+                onClick={() => void runCheck()}
+              >
                 {checking ? "检查中…" : "运行回归检查"}
               </Button>
               {readOnly ? <span className="text-muted-foreground text-xs">继承漏洞只读</span> : null}
             </div>
             {result ? (
-              <p className={result.verdict === "pass" ? "text-xs text-emerald-600" : "text-xs text-destructive"}>
+              <p className={result.verdict === "pass" ? "text-emerald-600 text-xs" : "text-destructive text-xs"}>
                 {result.verdict} · HTTP {result.status} · {result.note}
               </p>
             ) : null}
@@ -146,7 +180,10 @@ function FindingDetailInner() {
   const contextTab = searchParams.get("context_tab") ?? "";
   const backTarget = findingBackTarget(contextTaskId, contextTab);
   const [exporting, setExporting] = React.useState(false);
+  const [regenerating, setRegenerating] = React.useState(false);
   const [finding, setFinding] = React.useState<Finding | null>(null);
+  const [programProfile, setProgramProfile] = React.useState<ProgramProfile | null>(null);
+  const [reportLang, setReportLang] = React.useState<ReportLanguage>("zh");
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState("overview");
 
@@ -157,13 +194,52 @@ function FindingDetailInner() {
     }
     api
       .getFinding(id, contextTaskId || undefined)
-      .then((f) => setFinding(f))
+      .then((f) => {
+        setFinding(f);
+        if (f?.report_lang === "en" || f?.report_lang === "zh") {
+          setReportLang(f.report_lang);
+        }
+        const tid = f?.task_id || contextTaskId;
+        if (tid) {
+          api
+            .taskProgramProfile(String(tid))
+            .then((res) => {
+              setProgramProfile(res.profile);
+              if (!f?.report_lang && res.profile) {
+                if (res.profile.report_language) {
+                  setReportLang(res.profile.report_language);
+                } else if (
+                  res.profile.platform &&
+                  ["bugcrowd", "hackerone", "intigriti", "yeswehack"].includes(res.profile.platform.toLowerCase())
+                ) {
+                  setReportLang("en");
+                }
+              }
+            })
+            .catch(() => setProgramProfile(null));
+        }
+      })
       .catch(() => setFinding(null))
       .finally(() => setLoaded(true));
   }, [contextTaskId, id]);
   React.useEffect(() => {
     load();
   }, [load]);
+
+  const regenerateReport = React.useCallback(async () => {
+    if (!finding || finding.inherited) return;
+    setRegenerating(true);
+    try {
+      await api.regenerateFindingReport(finding.id, reportLang);
+      toast.success(
+        `已加入 Reporter 重写队列（目标语言：${reportLang === "en" ? "English" : "中文"}），请稍后刷新查看。`,
+      );
+    } catch (e) {
+      toast.error(`触发重写失败：${(e as Error).message}`);
+    } finally {
+      setRegenerating(false);
+    }
+  }, [finding, reportLang]);
 
   const changeSeverity = React.useCallback(
     async (next: Severity) => {
@@ -233,6 +309,38 @@ function FindingDetailInner() {
           </h1>
           <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-muted-foreground text-xs">#{finding.id}</code>
           <Separator orientation="vertical" className="mx-1 h-4" />
+          <div className="inline-flex rounded-md border bg-muted/40 p-0.5 text-xs">
+            {(
+              [
+                ["en", "EN"],
+                ["zh", "中文"],
+              ] as const
+            ).map(([k, label]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => setReportLang(k)}
+                className={`rounded px-2 py-1 transition-colors ${
+                  reportLang === k
+                    ? "bg-background font-medium shadow-xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          {!finding.inherited && (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={regenerating}
+              onClick={() => void regenerateReport()}
+              title="按当前所选语言重写干净 8 节赏金/分诊报告正文"
+            >
+              <RefreshCwIcon className={regenerating ? "animate-spin" : ""} /> {regenerating ? "提交中…" : "重写报告"}
+            </Button>
+          )}
           <Button
             size="sm"
             variant="outline"
@@ -240,7 +348,25 @@ function FindingDetailInner() {
             onClick={async () => {
               setExporting(true);
               try {
-                await api.downloadFindingDocx(finding.id);
+                await api.downloadFindingReport(finding.id, "md", reportLang);
+                toast.success("Markdown 报告已开始下载");
+              } catch (e) {
+                toast.error(`导出失败：${(e as Error).message}`);
+              } finally {
+                setExporting(false);
+              }
+            }}
+          >
+            Markdown
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={exporting}
+            onClick={async () => {
+              setExporting(true);
+              try {
+                await api.downloadFindingDocx(finding.id, reportLang);
                 toast.success("Word 已开始下载（含证据附件，文件较大请稍候）");
               } catch (e) {
                 toast.error(`导出失败：${(e as Error).message}`);
@@ -258,7 +384,7 @@ function FindingDetailInner() {
             onClick={async () => {
               setExporting(true);
               try {
-                await api.downloadFindingReport(finding.id, "html");
+                await api.downloadFindingReport(finding.id, "html", reportLang);
                 toast.success("HTML 报告已开始下载");
               } catch (e) {
                 toast.error(`导出失败：${(e as Error).message}`);
@@ -276,7 +402,7 @@ function FindingDetailInner() {
             onClick={async () => {
               setExporting(true);
               try {
-                await api.downloadFindingReport(finding.id, "pdf");
+                await api.downloadFindingReport(finding.id, "pdf", reportLang);
                 toast.success("PDF 报告已开始下载");
               } catch (e) {
                 toast.error(`导出失败：${(e as Error).message}`);
@@ -306,51 +432,44 @@ function FindingDetailInner() {
           <div className="grid gap-4 lg:grid-cols-3">
             {/* 左栏 */}
             <div className="flex flex-col gap-4 lg:col-span-2">
+              {/* 干净的报告正文：严格以 Executive Summary / 漏洞概述 开头，可直接复制提交赏金平台 */}
               <Card>
-                <CardHeader>
-                  <CardTitle className="text-sm">摘要</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <p className="whitespace-pre-wrap text-sm leading-relaxed">{finding.summary || "（无摘要）"}</p>
-                </CardContent>
-              </Card>
-              {/* 现场截图（v0.4.9）：关键照片在详情页直接可见，不用翻 Word。
-                  只展示 finding_id 归属本漏洞的图片附件。 */}
-              <FindingShots
-                taskId={finding.task_id ? String(finding.task_id) : contextTaskId}
-                findingId={String(id)}
-              />
-              <Card>
-                <CardHeader>
-                  <CardTitle className="text-sm">证据 / PoC</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  {finding.evidence ? (
-                    <EvidenceView text={finding.evidence} className="max-h-[60vh] overflow-y-auto pr-1" />
-                  ) : (
-                    <p className="text-muted-foreground text-sm">（无证据）</p>
-                  )}
-                </CardContent>
-              </Card>
-              {/* 证据下方：详细报告(Markdown 渲染) */}
-              <Card>
-                <CardHeader className="flex-row items-center justify-between">
-                  <CardTitle className="text-sm">详细报告</CardTitle>
-                  {finding.report && <CopyButton text={finding.report} successMessage="已复制详细报告" />}
+                <CardHeader className="flex-row flex-wrap items-center justify-between gap-2">
+                  <CardTitle className="text-sm">报告正文（可直接复制提交）</CardTitle>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {finding.report_lang ? (
+                      <Badge variant="outline" className="text-[11px]">
+                        {finding.report_lang === "en" ? "English" : "中文"}
+                      </Badge>
+                    ) : null}
+                    {finding.report && (
+                      <CopyButton text={finding.report} label="复制报告正文" successMessage="已复制干净报告正文" />
+                    )}
+                  </div>
                 </CardHeader>
                 <CardContent>
                   {finding.report_stale ? (
-                    <Alert>
-                      <AlertDescription>流量证据已变更，详细报告待更新。</AlertDescription>
+                    <Alert className="mb-3">
+                      <AlertDescription>流量证据已变更，建议点击右上角「重写报告」同步最新实证。</AlertDescription>
                     </Alert>
                   ) : null}
                   {finding.report ? (
                     <Markdown text={finding.report} />
                   ) : (
-                    <p className="text-muted-foreground text-sm">暂无详细报告。</p>
+                    <div className="space-y-2 text-muted-foreground text-sm">
+                      <p>Reporter 尚未生成干净正文，请点击上方「重写报告」或下载 Markdown 导出获取结构化初稿。</p>
+                      {finding.summary ? (
+                        <p className="rounded border bg-muted/20 p-3 text-foreground">{finding.summary}</p>
+                      ) : null}
+                    </div>
                   )}
                 </CardContent>
               </Card>
+              {/* 现场截图（v0.4.9）：关键照片在详情页直接可见，不用翻 Word。
+                  只展示 finding_id 归属本漏洞的图片附件。 */}
+              <FindingShots taskId={finding.task_id ? String(finding.task_id) : contextTaskId} findingId={String(id)} />
+              {/* 平台外置助手面板 + 原始扫描证据（外置于报告正文之外） */}
+              <FindingPlatformPanel finding={finding} programProfile={programProfile} />
               {/* 关联流量放在报告之后（v0.4.9）：先看结论与叙事，再下钻原始报文；
                   v0.4.11 起默认折叠——要看时点「查看详细流量」，不占阅读篇幅。 */}
               <FindingTrafficPanel
@@ -493,7 +612,6 @@ export default function FindingDetailPage() {
   );
 }
 
-
 // FindingShots 漏洞现场截图（v0.4.9 起；v0.4.15 交互重做）：默认折叠，
 // 缩略图走服务端缩略图（原图太大，一次加载几十张会破图），悬停放大、
 // 点击弹层看细节；下载在弹层里单独给按钮。
@@ -520,18 +638,14 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
   const isDoc = (a: TaskArtifact) =>
     ["document", "spreadsheet", "presentation", "pdf"].includes(a.kind) ||
     /\.(docx?|xlsx?|pptx?|pdf|odt|ods|odp|csv|rtf)$/i.test(a.name);
-  const own = all.filter(
-    (a) => String(a.finding_id ?? "") === findingId && (a.kind === "image" || isDoc(a)),
-  );
+  const own = all.filter((a) => String(a.finding_id ?? "") === findingId && (a.kind === "image" || isDoc(a)));
   const [dataPreview, setDataPreview] = React.useState<TaskArtifact | null>(null);
   const dataOwn = own.filter((a) => a.kind === "data" || a.kind === "log");
   const images = own.filter((a) => a.kind === "image");
   const docs = own.filter((a) => a.kind !== "image" && isDoc(a));
   // 本漏洞已归属但不是可视证据的附件（JSON/日志/HTML），空态时要说清楚，
   // 避免用户误以为“这个漏洞什么都没留下”。
-  const otherOwn = all.filter(
-    (a) => String(a.finding_id ?? "") === findingId && a.kind !== "image" && !isDoc(a),
-  );
+  const otherOwn = all.filter((a) => String(a.finding_id ?? "") === findingId && a.kind !== "image" && !isDoc(a));
   // 可供挑选的任务级证据（未归属的图片/文档）。
   const candidates = all.filter((a) => !a.finding_id && (a.kind === "image" || isDoc(a)));
   const thumbUrl = (id: number) => `${api.artifactUrl(taskId!, id)}?thumb=1`;
@@ -604,15 +718,18 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
                       className="absolute top-1.5 left-1.5 z-10 size-4 accent-primary"
                       checked={checked}
                       onChange={() =>
-                        setPickSelected((cur) =>
-                          cur.includes(a.id) ? cur.filter((x) => x !== a.id) : [...cur, a.id],
-                        )
+                        setPickSelected((cur) => (cur.includes(a.id) ? cur.filter((x) => x !== a.id) : [...cur, a.id]))
                       }
                     />
                     <span className="flex aspect-[4/3] items-center justify-center bg-muted/40">
                       {a.kind === "image" ? (
                         // eslint-disable-next-line @next/next/no-img-element
-                        <img src={thumbUrl(a.id)} alt={a.note || a.name} loading="lazy" className="h-full w-full object-cover" />
+                        <img
+                          src={thumbUrl(a.id)}
+                          alt={a.note || a.name}
+                          loading="lazy"
+                          className="h-full w-full object-cover"
+                        />
                       ) : a.preview_state === "ready" ? (
                         // eslint-disable-next-line @next/next/no-img-element
                         <img
@@ -656,7 +773,7 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
     return (
       <>
         <Card>
-          <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4 text-sm text-muted-foreground">
+          <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4 text-muted-foreground text-sm">
             <span>
               {otherOwn.length > 0
                 ? `本漏洞有 ${otherOwn.length} 个数据/日志附件，但没有可预览的图片或文档。`
@@ -728,7 +845,9 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
               {dataOwn.map((a) => (
                 <div key={a.id} className="flex min-w-0 items-center gap-2 px-3 py-2 text-sm">
                   <span className="shrink-0 rounded bg-muted px-1.5 py-0.5 text-muted-foreground text-xs">数据</span>
-                  <span className="min-w-0 flex-1 truncate" title={a.note || a.name}>{a.name}</span>
+                  <span className="min-w-0 flex-1 truncate" title={a.note || a.name}>
+                    {a.name}
+                  </span>
                   <span className="shrink-0 text-muted-foreground text-xs">{(a.size_bytes / 1024).toFixed(0)}KB</span>
                   <Button size="sm" variant="outline" onClick={() => setDataPreview(a)}>
                     查看数据

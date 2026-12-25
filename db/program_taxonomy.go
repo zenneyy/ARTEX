@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -889,4 +891,209 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 	}
 
 	return issues
+}
+
+// ReportStructuredMeta carries structured platform/triage fields passed alongside
+// update_finding_report (stored on findings columns so findings.report stays a clean
+// Executive Summary -> Remediation body without internal scorecards).
+type ReportStructuredMeta struct {
+	Title           string
+	Severity        string
+	TaxonomyEntry   string
+	VulnerablePart  string
+	CVSSVector      string
+	CWEID           string
+	MetricRationale string
+	TargetEndpoint  string
+	HTTPMethod      string
+	Parameter       string
+	Preconditions   string
+	ReportLang      string
+}
+
+var (
+	reLeakInternalMarker = regexp.MustCompile(`(?i)\b(?:validate|povverify|pov|burpverify|burp|apifuzz|fuzz):[a-z0-9_.:-]+:[a-f0-9]{8,}:(?:pass|confirmed|verified)\b`)
+	reLeakRootCauseKey   = regexp.MustCompile(`(?i)\broot_cause_key\b`)
+	reLeakScorecardHead  = regexp.MustCompile(`(?im)^##+\s*(?:\d+\.\s*)?(?:Triage Scorecard|分诊评分卡|Verification,\s*Retests|复测记录与未验证边界)`)
+	reLeakArtifactURI    = regexp.MustCompile(`(?i)\]\(artifact:\d+\)`)
+	rePlaceholderToken   = regexp.MustCompile(`(?im)(?:\bTBD\b|\bTODO\b|<insert\b|\bplaceholder\b|\[insert\b)`)
+	reFencedCodeBlock = regexp.MustCompile("(?s)```.*?```")
+	reInlineCodeSpan  = regexp.MustCompile("`[^`\n]+`")
+)
+
+// SanitizeReportBody removes internal pipeline markers (povverify:/validate: lines,
+// inline [Taxonomy:] / [CVSS 3.1:] bracket tags) and replaces artifact:<id> image
+// links with uploaded filenames when resolved via artifactNames.
+func SanitizeReportBody(md string, artifactNames map[int64]string) string {
+	out := strings.ReplaceAll(md, "\r\n", "\n")
+	if len(artifactNames) > 0 {
+		reArt := regexp.MustCompile(`!\[([^\]]*)\]\(artifact:(\d+)\)`)
+		out = reArt.ReplaceAllStringFunc(out, func(m string) string {
+			sub := reArt.FindStringSubmatch(m)
+			if len(sub) != 3 {
+				return m
+			}
+			id, _ := strconv.ParseInt(sub[2], 10, 64)
+			if name := strings.TrimSpace(artifactNames[id]); name != "" {
+				return fmt.Sprintf("![%s](%s)", sub[1], name)
+			}
+			return m
+		})
+	}
+	lines := strings.Split(out, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		trim := strings.TrimSpace(ln)
+		if strings.HasPrefix(trim, "[Taxonomy:") || strings.HasPrefix(trim, "[CVSS 3.1:") {
+			continue
+		}
+		if reLeakInternalMarker.MatchString(trim) && (strings.Contains(strings.ToLower(trim), "marker") || strings.Contains(trim, "校验标记") || strings.HasPrefix(trim, "-") || strings.HasPrefix(trim, "*")) {
+			continue
+		}
+		kept = append(kept, ln)
+	}
+	return strings.TrimSpace(strings.Join(kept, "\n"))
+}
+
+// reportNarrativeStats counts Han runes vs ASCII letters in prose lines
+// (excluding fenced code blocks, inline code spans, and URLs).
+func reportNarrativeStats(md string) (han int, latin int) {
+	stripped := reFencedCodeBlock.ReplaceAllString(md, "")
+	stripped = reInlineCodeSpan.ReplaceAllString(stripped, "")
+	for _, ln := range strings.Split(stripped, "\n") {
+		trim := strings.TrimSpace(ln)
+		if trim == "" || strings.HasPrefix(trim, "http://") || strings.HasPrefix(trim, "https://") {
+			continue
+		}
+		for _, r := range trim {
+			if unicode.Is(unicode.Han, r) {
+				han++
+			} else if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') {
+				latin++
+			}
+		}
+	}
+	return han, latin
+}
+
+// ValidateUniversalTriageReport validates a report drafted by Reporter against
+// the requested language (en/zh), 8-section bug-bounty structure, anti-internal-leak
+// rules, and platform taxonomy/VRT/CVSS rules (combining structured metadata + Markdown).
+func ValidateUniversalTriageReport(p *ProgramProfile, reportMd, lang string, meta *ReportStructuredMeta, f *DBFinding) []string {
+	var issues []string
+	body := strings.TrimSpace(reportMd)
+	if body == "" {
+		return []string{"报告正文不能为空"}
+	}
+	normLang, _ := NormalizeReportLanguage(lang)
+	if normLang == "" && p != nil {
+		normLang = p.EffectiveReportLanguage()
+	}
+	if normLang == "" {
+		normLang = ReportLangZH
+	}
+
+	// 1. Strict Language Check (EN vs ZH).
+	han, latin := reportNarrativeStats(body)
+	if normLang == ReportLangEN {
+		if strings.Contains(body, "## 漏洞概述") || strings.Contains(body, "## 复现步骤") || strings.Contains(body, "## 修复建议") || strings.Contains(body, "## 根因分析") || han > 40 {
+			issues = append(issues, "当前任务配置为英文报告（report_language=en），请全篇使用专业英文撰写（不得包含中文标题或大段中文正文），从 `## Executive Summary` 开始。")
+		}
+	} else if normLang == ReportLangZH {
+		if strings.Contains(body, "## Executive Summary") || strings.Contains(body, "## Step-by-Step Reproduction") || (han < 15 && latin > 120) {
+			issues = append(issues, "当前任务配置为中文报告（report_language=zh），请使用专业中文撰写章节标题与正文，从 `## 漏洞概述` 开始。")
+		}
+	}
+
+	// 2. Clean Bug-Bounty Structure Checks.
+	if reLeakScorecardHead.MatchString(body) {
+		issues = append(issues, "报告正文不得包含 `Triage Scorecard`、`分诊评分卡` 或 `Verification, Retests` 表格/小节（平台字段由平台助手外置展示）；报告应直接从 Executive Summary / 漏洞概述开始并止步于 Remediation Guidance / 修复建议。")
+	}
+	if reLeakInternalMarker.MatchString(body) {
+		issues = append(issues, "报告正文不得包含内部验证签名串（povverify:/validate:/burpverify:）；请移除内部流水线标记。")
+	}
+	if reLeakRootCauseKey.MatchString(body) {
+		issues = append(issues, "根因分析正文不得出现内部字段名 `root_cause_key`，请用自然语言写「存在相同根因的其他受影响端点」。")
+	}
+	if reLeakArtifactURI.MatchString(body) {
+		issues = append(issues, "截图引用请写实际截图文件名（例如 `![说明](screenshot.png)`），不要在对外报告正文残留内部 `artifact:<id>` 占位。")
+	}
+	// Strip code blocks when checking placeholder words so code comments don't false-trigger.
+	proseOnly := reFencedCodeBlock.ReplaceAllString(body, "")
+	if rePlaceholderToken.MatchString(proseOnly) {
+		issues = append(issues, "报告存在未完成的占位符（TBD / TODO / placeholder / <insert>）；请替换为真实验证内容或移除未验证陈述。")
+	}
+
+	low := strings.ToLower(body)
+	if normLang == ReportLangEN {
+		if !strings.Contains(low, "executive summary") && !strings.Contains(low, "## summary") {
+			issues = append(issues, "英文报告必须直接以 `## Executive Summary` 开头。")
+		}
+		if !strings.Contains(low, "reproduction") && !strings.Contains(low, "steps to reproduce") {
+			issues = append(issues, "英文报告缺少 `## Step-by-Step Reproduction` 章节。")
+		}
+		if !strings.Contains(low, "remediation") {
+			issues = append(issues, "英文报告缺少 `## Remediation Guidance` 章节。")
+		}
+	} else {
+		if !strings.Contains(body, "漏洞概述") && !strings.Contains(body, "## 概述") {
+			issues = append(issues, "中文报告必须从 `## 漏洞概述` 开始。")
+		}
+		if !strings.Contains(body, "复现步骤") {
+			issues = append(issues, "中文报告缺少 `## 分步复现步骤` 章节。")
+		}
+		if !strings.Contains(body, "修复建议") {
+			issues = append(issues, "中文报告缺少 `## 修复建议` 章节。")
+		}
+	}
+
+	// 3. Validate platform taxonomy, VulnerablePart, CVSS vector & severity bounds
+	// using combined structured metadata + findings columns + report body so the report
+	// text itself doesn't have to include a Scorecard table to satisfy ValidateReportAgainstTaxonomy.
+	if p != nil && !p.IsZero() {
+		var syn strings.Builder
+		syn.WriteString(body)
+		syn.WriteByte('\n')
+		addMeta := func(k, v string) {
+			if s := strings.TrimSpace(v); s != "" {
+				syn.WriteString(k)
+				syn.WriteString(": ")
+				syn.WriteString(s)
+				syn.WriteByte('\n')
+			}
+		}
+		if meta != nil {
+			addMeta("Taxonomy Entry", meta.TaxonomyEntry)
+			addMeta("Vulnerable Part", meta.VulnerablePart)
+			addMeta("CVSS Vector", meta.CVSSVector)
+			addMeta("CWE", meta.CWEID)
+		}
+		if f != nil {
+			addMeta("Taxonomy Entry", f.TaxonomyEntry)
+			addMeta("Vulnerable Part", f.VulnerablePart)
+			addMeta("CVSS Vector", f.CVSSVector)
+			addMeta("CWE", f.CWEID)
+			if f.Evidence != "" {
+				if taxTag := ExtractTaxonomyTagFromEvidence(f.Evidence); taxTag != "" {
+					addMeta("Taxonomy Entry", taxTag)
+				}
+				if vec := ExtractCVSS31Vector(f.Evidence); vec != "" {
+					addMeta("CVSS Vector", vec)
+				}
+			}
+		}
+		issues = append(issues, ValidateReportAgainstTaxonomy(p, syn.String())...)
+	}
+
+	return issues
+}
+
+var reEvidenceTaxTag = regexp.MustCompile(`(?i)\[Taxonomy:\s*([^|\]]+?)(?:\s*\|[^\]]*)?\]`)
+
+// ExtractTaxonomyTagFromEvidence extracts a stored `[Taxonomy: ...]` entry from evidence.
+func ExtractTaxonomyTagFromEvidence(evidence string) string {
+	if m := reEvidenceTaxTag.FindStringSubmatch(evidence); len(m) >= 2 {
+		return strings.TrimSpace(m[1])
+	}
+	return ""
 }

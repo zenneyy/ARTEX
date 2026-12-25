@@ -33,7 +33,24 @@ const (
 	ExploitationModeDryRun             = "dry_run"
 	ExploitationModeNonDestructive     = "non_destructive"
 	ExploitationModeMaximumDestructive = "maximum_destructive"
+
+	ReportLangEN = "en"
+	ReportLangZH = "zh"
 )
+
+// NormalizeReportLanguage canonicalizes report language settings ("en" | "zh" | "").
+func NormalizeReportLanguage(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", true
+	case "en", "eng", "english", "en-us", "en_us", "en-gb":
+		return ReportLangEN, true
+	case "zh", "cn", "zh-cn", "zh_cn", "zh-hans", "chinese":
+		return ReportLangZH, true
+	default:
+		return "", false
+	}
+}
 
 // NormalizeExploitationMode canonicalizes task testing mode values.
 func NormalizeExploitationMode(raw string) (string, bool) {
@@ -77,6 +94,7 @@ type ProgramProfile struct {
 	MinReportSeverity         string   `json:"min_report_severity,omitempty"`  // critical|high|medium|low
 	ExcludedVulnClasses       []string `json:"excluded_vuln_classes,omitempty"`
 	StrictTaxonomy            bool     `json:"strict_taxonomy,omitempty"`
+	ReportLanguage            string   `json:"report_language,omitempty"` // "" (auto: bounty=en, internal=zh) | "en" | "zh"
 }
 
 // Normalize trims/dedupes and rejects values that would bloat prompts or make
@@ -189,7 +207,27 @@ func (p *ProgramProfile) Normalize() error {
 	} else if p.DryRun && p.ExploitationMode == "" {
 		p.ExploitationMode = ExploitationModeDryRun
 	}
+	if normLang, okLang := NormalizeReportLanguage(p.ReportLanguage); !okLang {
+		return fmt.Errorf("report_language 非法值: %q (仅支持 en / zh)", p.ReportLanguage)
+	} else {
+		p.ReportLanguage = normLang
+	}
 	return nil
+}
+
+// EffectiveReportLanguage resolves the active report language ("en" or "zh").
+// Explicit profile selection wins; otherwise bug bounty platforms default to English
+// and internal/unspecified tasks default to Chinese.
+func (p *ProgramProfile) EffectiveReportLanguage() string {
+	if p != nil {
+		if norm, ok := NormalizeReportLanguage(p.ReportLanguage); ok && norm != "" {
+			return norm
+		}
+		if p.IsBountyPlatform() {
+			return ReportLangEN
+		}
+	}
+	return ReportLangZH
 }
 
 // EffectiveExploitationMode resolves the active mode for a ProgramProfile.
@@ -213,7 +251,8 @@ func (p *ProgramProfile) IsZero() bool {
 		p.WindowStart == "" && p.WindowEnd == "" && p.Timezone == "" &&
 		!p.AllowRace && !p.DryRun && p.ExploitationMode == "" && p.RPS == 0 && p.MaxConcurrent == 0 &&
 		len(p.AllowedTaxonomyCategories) == 0 && len(p.AllowedSeverities) == 0 &&
-		p.MinReportSeverity == "" && len(p.ExcludedVulnClasses) == 0 && !p.StrictTaxonomy)
+		p.MinReportSeverity == "" && len(p.ExcludedVulnClasses) == 0 && !p.StrictTaxonomy &&
+		p.ReportLanguage == "")
 }
 
 // hasProfileControl rejects CR/LF/TAB/DEL and other C0 controls: profile strings

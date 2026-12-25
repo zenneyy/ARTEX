@@ -55,12 +55,7 @@ export interface Task {
 }
 
 // ---- 任务出口回执（issue #39，只读快照） ----
-export type TaskEgressKind =
-  | "recording_proxy"
-  | "proxy_pool"
-  | "global_proxy"
-  | "direct"
-  | "strict_block";
+export type TaskEgressKind = "recording_proxy" | "proxy_pool" | "global_proxy" | "direct" | "strict_block";
 
 export interface TaskEgressEndpoint {
   scheme?: string;
@@ -199,6 +194,8 @@ export interface PlatformTaxonomy {
 
 export type ExploitationMode = "dry_run" | "non_destructive" | "maximum_destructive";
 
+export type ReportLanguage = "en" | "zh";
+
 export interface ProgramProfile {
   platform?: string; // hackerone/bugcrowd/intigriti/yeswehack/other
   handle?: string;
@@ -220,6 +217,7 @@ export interface ProgramProfile {
   min_report_severity?: string;
   excluded_vuln_classes?: string[];
   strict_taxonomy?: boolean;
+  report_language?: ReportLanguage;
 }
 
 export interface TaskProgramProfileResponse {
@@ -705,6 +703,19 @@ export interface Finding {
   summary: string;
   evidence: string;
   report?: string; // 详细报告(Markdown);仅详情接口返回,列表为空
+  cvss_vector?: string;
+  cvss_score?: number;
+  cwe_id?: string;
+  taxonomy_entry?: string;
+  target_endpoint?: string;
+  http_method?: string;
+  parameter?: string;
+  vulnerable_part?: string;
+  preconditions?: string;
+  verification_strategy?: string;
+  audit_verdict?: string;
+  triage_reason?: string;
+  report_lang?: ReportLanguage | "";
   intent_id?: string;
   param_id?: string;
   task_id?: string;
@@ -1395,7 +1406,7 @@ export interface Settings {
   intent_budget_enabled?: boolean; // 默认 true
   intent_budget_tokens?: number;
   intent_budget_minutes?: number; // v0.4.92 墙钟预算（0=关）
-  intent_budget_mode?: string;    // soft | hard; intent_budget_tokens 默认 0（不限），可选范围 500000–100000000
+  intent_budget_mode?: string; // soft | hard; intent_budget_tokens 默认 0（不限），可选范围 500000–100000000
   // 任务级预算（v0.4.101）：0=不限；80% 预警、100% 收尾。
   task_budget_tokens?: number;
   task_budget_usd?: number;
@@ -2533,7 +2544,20 @@ export interface HostTool {
   install?: string;
   kind: "apt" | "github" | "pip" | "script" | "manual";
   /** 攻击面分类，页面按它分组。 */
-  category: "network" | "dns" | "web" | "cred" | "code" | "pivot" | "oob" | "exploit" | "mobile" | "material" | "runtime" | "middleware" | "";
+  category:
+    | "network"
+    | "dns"
+    | "web"
+    | "cred"
+    | "code"
+    | "pivot"
+    | "oob"
+    | "exploit"
+    | "mobile"
+    | "material"
+    | "runtime"
+    | "middleware"
+    | "";
 }
 
 export type InstallSourcePreset = "" | "tencent" | "tuna";
@@ -2859,8 +2883,6 @@ export interface SSHProvider {
   socks_addr?: string;
   started_at?: string;
 }
-
-
 
 // ---- Agent × LLM 配置的 effort 覆盖 ----
 export interface AgentEffortProfile {
@@ -3347,7 +3369,7 @@ export interface PayloadBuildRow {
   path: string;
   created_by: string;
   created_at: string;
-// ─── LLM 额度卡片（v0.11 移植）───
+  // ─── LLM 额度卡片（v0.11 移植）───
 }
 
 export interface PATTStatus {
@@ -3459,7 +3481,6 @@ export interface LLMQuotasResponse {
   quotas: LLMQuotaView[];
   templates: LLMQuotaTemplateMeta[];
 }
-
 
 // ---- WebShell 台账（S2）----
 export interface WebShellRow {
@@ -4048,7 +4069,7 @@ export interface PatchWatchSettings {
   vulnintel_github_token_set: boolean;
 }
 
-export type ReportExportFormat = "docx" | "pdf" | "html";
+export type ReportExportFormat = "md" | "docx" | "pdf" | "html";
 
 export interface SecurityPosture {
   listen_addr: string;

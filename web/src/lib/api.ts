@@ -7,14 +7,11 @@ import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import type {
   ActiveFindingRetest,
-  RetestCandidate,
-  DataPreviewPayload,
-  RetestState,
   Activity,
   Agent,
   AgentDetail,
-  AgentLLMRoute,
   AgentEffortOverrides,
+  AgentLLMRoute,
   AgentPromptChain,
   AgentTrigger,
   ArchiveBatchItem,
@@ -22,21 +19,31 @@ import type {
   AssetInterceptRule,
   AssetInterceptRuleInput,
   Audit,
+  AuthCheckResult,
   BatchCategoryItem,
   BatchControlItem,
+  BurpSettings,
+  BurpTestResult,
+  C2Config,
+  C2ConfigPatch,
+  C2NativeEvent,
+  C2NativeListener,
+  C2NativeSession,
+  C2NativeTask,
   ChatAttachment,
+  CleanupJob,
   CommandRecord,
   Company,
   CompanyScopeMutation,
   CompanyScopeRule,
   Conversation,
   ConvTokenSummary,
-  PlanReviewState,
-  WebShellRow,
-  WebShellStats,
   CoverageAssetRefs,
   CoverageGraphData,
+  CRSBountyPolicy,
+  CRSBurpStatus,
   DailyTokenBucket,
+  DataPreviewPayload,
   DeleteTaskOptions,
   DeleteTaskResult,
   Edge,
@@ -48,19 +55,20 @@ import type {
   FindingDeepenResponse,
   FindingGroupsPage,
   FindingQuery,
+  FindingRegressionCheck,
+  FindingRegressionResponse,
   FindingRetest,
   FindingStats,
   FindingStatus,
   FindingsPage,
-  FindingRegressionCheck,
-  FindingRegressionResponse,
   FindingTraffic,
   FindingTrafficDetail,
+  HexStrikeStatusResponse,
   HostenvStatus,
+  HostFixState,
   HostInstallSources,
   InstallBatchResult,
   InstallJob,
-  ProxyCheckResult,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -73,7 +81,16 @@ import type {
   KnowledgeEntryInput,
   KnowledgeFacets,
   KnowledgeRetrievalStats,
+  ListenerSession,
+  ListenerStartResp,
+  ListenerView,
+  LLMCheckResult,
+  LLMContextProbeResult,
+  LLMModelLiveMeta,
+  LLMModelMeta,
   LLMPoolStatus,
+  LLMPreset,
+  LLMProbeResult,
   LLMProfile,
   LLMQuotasResponse,
   LLMQuotaView,
@@ -82,72 +99,84 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
-  BurpSettings,
-  BurpTestResult,
+  LLMThinkingProbeResult,
+  LLMURLHint,
+  LLMVisionProbeResult,
+  LocalProxyCandidate,
   MCPServer,
   MCPTestResult,
   MCPTool,
+  MihomoStatus,
+  MihomoSwitchResponse,
   MissingSkill,
   ModelTokenStat,
   NotificationChannel,
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
-  PromptVar,
+  PATTCategory,
+  PATTFileView,
+  PATTHit,
+  PATTStatus,
+  PayloadBuildResult,
+  PayloadBuildRow,
+  PayloadTemplate,
+  PlanReviewState,
+  PlatformTaxonomy,
   PlaywrightSavedState,
   PlaywrightSession,
   PlaywrightSessionsResp,
   PlaywrightSnapshot,
+  ProgramProfile,
+  PromptVar,
   PromptVersion,
-  TaskBrowserState,
-  SandboxStatusResponse,
-  SandboxVerifyReport,
-  CRSBurpStatus,
-  CRSBountyPolicy,
-  TaskCRSOverview,
+  ProxyCheckResult,
+  ProxyPoolState,
+  ProxyPoolSubscription,
+  ReportExportFormat,
   ResourceManual,
   ResourceStatus,
+  RetestCandidate,
+  RetestState,
+  SandboxStatusResponse,
+  SandboxVerifyReport,
+  SecurityAuditResponse,
   SessionTokenUsage,
   Settings,
-  SSSyncSchedule,
-  LLMPreset,
-  LLMModelMeta,
-  LLMModelLiveMeta,
-  LLMContextProbeResult,
-  LLMVisionProbeResult,
-  LLMThinkingProbeResult,
-  LLMCheckResult,
-  LLMURLHint,
-  LLMProbeResult,
-  AuthCheckResult,
-  TaskCredential,
-  TaskCredentialCheck,
-  TaskCredentialInput,
-  TaskAuthConfigInput,
-  TaskArtifact,
-  TaskCostEstimate,
   Severity,
   SkillCall,
   SkillItem,
+  SSHProvider,
   SSProject,
+  SSSyncSchedule,
   SSTask,
   Stats,
   Task,
   TaskArchive,
   TaskArchivePage,
+  TaskArtifact,
   TaskAssetMutation,
   TaskAssetScopeMutation,
+  TaskAuthConfigInput,
+  TaskBrowserState,
   TaskCategory,
   TaskConstraint,
+  TaskCostEstimate,
+  TaskCRSOverview,
+  TaskCredential,
+  TaskCredentialCheck,
+  TaskCredentialInput,
   TaskEgressResponse,
-  PlatformTaxonomy,
-  ProgramProfile,
   TaskGoal,
   TaskLLMResolutions,
-  TaskProgramProfileResponse,
   TaskNode,
+  TaskProgramProfileResponse,
   TaskScopeRow,
   TaskTemplate,
+  TLSACMEConfig,
+  TLSCertInfo,
+  TLSSettings,
+  TLSStatusResp,
   TokenTotal,
   TokenUsage,
   Tool,
@@ -159,46 +188,16 @@ import type {
   TrafficResp,
   TrafficRetentionResult,
   TrafficRetentionStatus,
-  CleanupJob,
-  ProxyPoolState,
-  LocalProxyCandidate,
-  MihomoStatus,
-  ProxyPoolSubscription,
-  SSHProvider,
-  C2Config,
-  C2ConfigPatch,
-  ConnectBack,
-  ListenerSession,
-  ListenerStartResp,
-  ListenerView,
-  C2NativeEvent,
-  C2NativeListener,
-  C2NativeSession,
-  C2NativeTask,
-  PayloadBuildResult,
-  PayloadBuildRow,
-  PayloadTemplate,
-  PATTCategory,
-  PATTFileView,
-  PATTHit,
-  PATTStatus,
-  HostFixState,
-  HexStrikeStatusResponse,
-  MihomoSwitchResponse,
-  ReportExportFormat,
-  SecurityAuditResponse,
   UpdateCheck,
   UpdateProxyTestResult,
-  TLSACMEConfig,
-  TLSCertInfo,
-  TLSSettings,
-  TLSStatusResp,
   UsageStats,
   VulnIntelConfigPatch,
   VulnIntelDetail,
   VulnIntelHit,
   VulnIntelPoC,
   VulnIntelStatus,
+  WebShellRow,
+  WebShellStats,
   WorkspaceFile,
   WorkspaceListing,
 } from "@/lib/types";
@@ -445,12 +444,7 @@ export function openAuthenticatedComputerWS(
 ): () => void {
   let closed = false;
   let activeWs: WebSocket | null = null;
-  const overrideBase =
-    process.env.NEXT_PUBLIC_SSE_BASE !== undefined
-      ? process.env.NEXT_PUBLIC_SSE_BASE
-      : process.env.NODE_ENV === "production"
-        ? ""
-        : undefined;
+  const overrideBase = process.env.NEXT_PUBLIC_SSE_BASE ?? (process.env.NODE_ENV === "production" ? "" : undefined);
   const loc =
     typeof window !== "undefined"
       ? {
@@ -534,12 +528,7 @@ export function openAuthenticatedAndroidLabWS(
 ): () => void {
   let closed = false;
   let activeWs: WebSocket | null = null;
-  const overrideBase =
-    process.env.NEXT_PUBLIC_SSE_BASE !== undefined
-      ? process.env.NEXT_PUBLIC_SSE_BASE
-      : process.env.NODE_ENV === "production"
-        ? ""
-        : undefined;
+  const overrideBase = process.env.NEXT_PUBLIC_SSE_BASE ?? (process.env.NODE_ENV === "production" ? "" : undefined);
   const loc =
     typeof window !== "undefined"
       ? {
@@ -743,7 +732,8 @@ export const api = {
   sidebarStatus: () => get<{ tasks_running: number; c2_online: number; proxy_usable: number }>("/sidebar-status"),
   // 规划纠偏（S2）：任务绑定会话（幂等复用同一条线程）+ 当前计划快照。
   getTaskPlanReview: (taskId: string) => get<PlanReviewState>(`/tasks/${encodeURIComponent(taskId)}/plan-review`),
-  startTaskPlanReview: (taskId: string) => post<PlanReviewState>(`/tasks/${encodeURIComponent(taskId)}/plan-review`, {}),
+  startTaskPlanReview: (taskId: string) =>
+    post<PlanReviewState>(`/tasks/${encodeURIComponent(taskId)}/plan-review`, {}),
 
   // ---- WebShell 台账（S2，管理员手工）----
   webshells: (p?: { q?: string; status?: "alive" | "dead" | "unchecked"; task_id?: number }) => {
@@ -774,21 +764,27 @@ export const api = {
   deleteWebshell: (id: number) => del<{ ok: boolean }>(`/webshells/${id}`),
   execWebshell: (id: number, command: string) =>
     post<{ status: number; body: string; note?: string }>(`/webshells/${id}/exec`, { command }),
-  updateWebshell: (id: number, payload: {
-    name?: string;
-    url?: string;
-    method?: string;
-    body_template?: string;
-    encoding?: "raw" | "base64";
-    kind?: string;
-    host?: string;
-    os?: string;
-    privilege?: string;
-    path?: string;
-    note?: string;
-  }) => put<{ ok: boolean }>(`/webshells/${id}`, payload),
+  updateWebshell: (
+    id: number,
+    payload: {
+      name?: string;
+      url?: string;
+      method?: string;
+      body_template?: string;
+      encoding?: "raw" | "base64";
+      kind?: string;
+      host?: string;
+      os?: string;
+      privilege?: string;
+      path?: string;
+      note?: string;
+    },
+  ) => put<{ ok: boolean }>(`/webshells/${id}`, payload),
   probeWebshell: (id: number) =>
-    post<{ id: number; alive: boolean; status: number; error?: string; checked_at?: string }>(`/webshells/${id}/probe`, {}),
+    post<{ id: number; alive: boolean; status: number; error?: string; checked_at?: string }>(
+      `/webshells/${id}/probe`,
+      {},
+    ),
   probeAllWebshells: () =>
     post<{ items: { id: number; alive: boolean; status?: number; error?: string }[] }>(`/webshells/probe-all`, {}),
   registerWebshellAsset: (id: number, asset_id: number) =>
@@ -843,7 +839,10 @@ export const api = {
       {},
     ),
   setTaskAutopilot: (id: string, enabled: boolean, resume: boolean) =>
-    post<{ ok: boolean; autopilot: boolean; resumed: boolean; status: string }>(`/tasks/${id}/autopilot`, { enabled, resume }),
+    post<{ ok: boolean; autopilot: boolean; resumed: boolean; status: string }>(`/tasks/${id}/autopilot`, {
+      enabled,
+      resume,
+    }),
   controlTasksBatch: (taskIds: string[], action: "pause" | "resume") =>
     post<{ items: BatchControlItem[] }>("/tasks/control/batch", { task_ids: taskIds, action }),
   taskArchives: (input?: { page?: number; size?: number; q?: string; state?: string }) => {
@@ -1079,8 +1078,12 @@ export const api = {
     scope: "filtered" | "all" | "selected";
     filters?: Omit<FindingQuery, "page" | "pageSize">;
     ids?: string[];
+    lang?: "en" | "zh" | "auto";
   }) => {
     const p = new URLSearchParams({ format: opts.format, scope: opts.scope });
+    if (opts.lang && opts.lang !== "auto") {
+      p.set("lang", opts.lang);
+    }
     if (opts.scope === "selected") {
       p.set("ids", (opts.ids ?? []).join(","));
     } else if (opts.scope === "filtered" && opts.filters) {
@@ -1096,8 +1099,7 @@ export const api = {
     get<Finding>(
       `/exploration/findings/${id}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
     ),
-  findingRegression: (id: string) =>
-    get<FindingRegressionResponse>(`/findings/${encodeURIComponent(id)}/regression`),
+  findingRegression: (id: string) => get<FindingRegressionResponse>(`/findings/${encodeURIComponent(id)}/regression`),
   checkFindingRegression: (id: string, allowWrite = false) =>
     post<FindingRegressionCheck>(`/findings/${encodeURIComponent(id)}/regression/check`, { allow_write: allowWrite }),
   findingTraffic: (id: string, contextTask?: string) =>
@@ -1166,8 +1168,19 @@ export const api = {
   // 一次保存漏洞的名称/类别/严重等级(发现列表行内编辑用),只传出现的字段。
   updateFinding: (
     id: string,
-    fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus },
+    fields: {
+      name?: string;
+      vulnclass?: string;
+      severity?: Severity;
+      status?: FindingStatus;
+      report_lang?: "en" | "zh";
+    },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
+  regenerateFindingReport: (id: number | string, lang?: "en" | "zh") =>
+    post<{ queued: boolean; finding_id: number; lang: "en" | "zh" }>(
+      `/findings/${encodeURIComponent(String(id))}/report/regenerate`,
+      lang ? { lang } : {},
+    ),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
   findingRetests: (id: string) =>
@@ -1366,8 +1379,7 @@ export const api = {
   trafficDeleteAll: () => del<{ deleted: number; reclaimed: number }>(`/traffic/all`),
   // 未引用流量 TTL：GET 计算 dry-run；POST 显式 dry_run=false 才删除。
   trafficRetention: () => get<TrafficRetentionStatus>(`/traffic/retention`),
-  trafficRetentionRun: (dryRun = true) =>
-    post<TrafficRetentionResult>(`/traffic/retention`, { dry_run: dryRun }),
+  trafficRetentionRun: (dryRun = true) => post<TrafficRetentionResult>(`/traffic/retention`, { dry_run: dryRun }),
   trafficBlobUrl: (hash: string) => `/api/traffic/blob?hash=${encodeURIComponent(hash)}`,
   downloadTrafficBlob: async (hash: string) => {
     const { blob, filename } = await fetchBlob(`/traffic/blob?hash=${encodeURIComponent(hash)}`, () => ({
@@ -1379,8 +1391,7 @@ export const api = {
   readTrafficBlobText: (hash: string) =>
     fetchText(`/traffic/blob?hash=${encodeURIComponent(hash)}`, () => `（demo）blob sha256:${hash}`),
   // 删除后的异步清理队列：流量/LLM/文件在后台分批处理。
-  cleanupJobs: (activeOnly = false) =>
-    get<{ jobs: CleanupJob[] }>(`/cleanup/jobs${activeOnly ? "?active=1" : ""}`),
+  cleanupJobs: (activeOnly = false) => get<{ jobs: CleanupJob[] }>(`/cleanup/jobs${activeOnly ? "?active=1" : ""}`),
   retryCleanupJob: (id: number) => post<{ ok: boolean }>(`/cleanup/jobs/${id}/retry`, {}),
 
   // ---- app settings (runtime toggles) ----
@@ -1410,7 +1421,8 @@ export const api = {
     }),
   tlsSelfSigned: (sans: string[]) =>
     post<{ ok: boolean; cert: TLSCertInfo; needs_restart: boolean }>(`/tls/selfsigned`, { sans }),
-  tlsIssueACME: (cfg: TLSACMEConfig) => post<{ ok: boolean; running: boolean; needs_restart?: boolean }>(`/tls/acme`, cfg),
+  tlsIssueACME: (cfg: TLSACMEConfig) =>
+    post<{ ok: boolean; running: boolean; needs_restart?: boolean }>(`/tls/acme`, cfg),
   tlsCancelACME: () => post<{ ok: boolean }>(`/tls/acme/cancel`, {}),
   tlsRestart: () => post<{ ok: boolean; restarting: boolean }>(`/tls/restart`, {}),
   downloadTLSCA: async () => {
@@ -1500,14 +1512,8 @@ export const api = {
       candidates: LocalProxyCandidate[];
       added: number;
     }>(`/proxypool/detect-local`, payload ?? {}),
-  proxyPoolMihomoStatus: () =>
-    get<{ ok: boolean; status: MihomoStatus; path: string }>(`/proxypool/mihomo`),
-  proxyPoolMihomoInstall: (payload?: {
-    proxy?: string;
-    url?: string;
-    sha256?: string;
-    path?: string;
-  }) =>
+  proxyPoolMihomoStatus: () => get<{ ok: boolean; status: MihomoStatus; path: string }>(`/proxypool/mihomo`),
+  proxyPoolMihomoInstall: (payload?: { proxy?: string; url?: string; sha256?: string; path?: string }) =>
     post<{
       ok: boolean;
       install: {
@@ -1542,16 +1548,11 @@ export const api = {
       added: boolean;
       note?: string;
     }>(`/proxypool/mihomo/start`, payload),
-  proxyPoolMihomoStop: () =>
-    post<{ ok: boolean; removed: number }>(`/proxypool/mihomo/stop`, {}),
+  proxyPoolMihomoStop: () => post<{ ok: boolean; removed: number }>(`/proxypool/mihomo/stop`, {}),
   proxyPoolMihomoSwitch: (payload: { group?: string; node?: string; target?: string; bad_node?: string }) =>
     post<MihomoSwitchResponse>(`/proxypool/mihomo/switch`, payload),
   // 节点延迟测速：经 mihomo external-controller 的 /proxies/{name}/delay。
-  proxyPoolMihomoDelays: (payload: {
-    names?: string[];
-    target?: string;
-    timeout_seconds?: number;
-  }) =>
+  proxyPoolMihomoDelays: (payload: { names?: string[]; target?: string; timeout_seconds?: number }) =>
     post<{
       target: string;
       results: { name: string; delay_ms: number; error?: string }[];
@@ -1559,7 +1560,15 @@ export const api = {
   proxyPoolCheck: (payload: { urls?: string[]; target?: string; timeout_seconds?: number; break_on_fail?: boolean }) =>
     post<{
       target: string;
-      results: { index: number; url: string; ok: boolean; latency_ms: number; exit_ip?: string; error?: string; checked_at: string }[];
+      results: {
+        index: number;
+        url: string;
+        ok: boolean;
+        latency_ms: number;
+        exit_ip?: string;
+        error?: string;
+        checked_at: string;
+      }[];
     }>(`/proxypool/check`, payload),
   // ---- SSH 跳板（v0.7.1）----
   sshProviders: () => get<{ providers: SSHProvider[] }>(`/egress/ssh`),
@@ -1596,7 +1605,15 @@ export const api = {
     post<{
       proxy: string;
       effective: boolean;
-      results: { source: string; target: string; ok: boolean; status: number; latency_ms: number; error?: string; hint?: string }[];
+      results: {
+        source: string;
+        target: string;
+        ok: boolean;
+        status: number;
+        latency_ms: number;
+        error?: string;
+        hint?: string;
+      }[];
     }>(`/vulnintel/probe`, payload ?? {}),
   vulnintelSearch: (params: { product: string; vendor?: string; version?: string; limit?: number }) => {
     const q = new URLSearchParams();
@@ -1614,7 +1631,9 @@ export const api = {
     return get<{ hits: VulnIntelHit[]; days: number; count: number }>(`/vulnintel/recent${s ? `?${s}` : ""}`);
   },
   vulnintelGetCVE: (cveId: string) =>
-    get<{ detail: VulnIntelDetail; pocs?: VulnIntelPoC[]; templates?: string[] }>(`/vulnintel/cves/${encodeURIComponent(cveId)}`),
+    get<{ detail: VulnIntelDetail; pocs?: VulnIntelPoC[]; templates?: string[] }>(
+      `/vulnintel/cves/${encodeURIComponent(cveId)}`,
+    ),
   // 宿主工具体检:本机 PATH 里的渗透工具可用性(二进制部署形态的家底)
   toolsInventory: () =>
     get<{
@@ -1639,8 +1658,7 @@ export const api = {
       proxy: proxy ?? "",
       use_current: useCurrent ?? false,
     }),
-  notifyChannels: () =>
-    get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
+  notifyChannels: () => get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
   notifyCreateChannel: (payload: {
     name: string;
     kind: string;
@@ -1677,15 +1695,24 @@ export const api = {
     ).then((r) => ({ ...r, deliveries: arr(r.deliveries) }));
   },
   notifyRetryDelivery: (id: number) => post<{ ok: boolean }>(`/notify/deliveries/${id}/retry`),
-  report: (task?: string) => fetchText(`/report${tq(task)}`, () => mockReport(task)),
-  // 任务总报告导出（docx / pdf / html）
-  downloadTaskReport: async (task: string, format: ReportExportFormat = "docx") => {
+  report: (task?: string, lang?: "en" | "zh") => {
+    const qs = new URLSearchParams();
+    if (task) qs.set("task", task);
+    if (lang) qs.set("lang", lang);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return fetchText(`/report${suffix}`, () => mockReport(task));
+  },
+  // 任务总报告导出（md / docx / pdf / html）
+  downloadTaskReport: async (task: string, format: ReportExportFormat = "docx", lang?: "en" | "zh") => {
     const qs = new URLSearchParams();
     if (task) qs.set("task", task);
     if (format && format !== "docx") qs.set("format", format);
+    if (lang) qs.set("lang", lang);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const { blob, filename } = await fetchBlob(`/report/export${suffix}`, () => ({
-      blob: new Blob([mockReport(task)], { type: format === "html" ? "text/html" : "application/octet-stream" }),
+      blob: new Blob([mockReport(task)], {
+        type: format === "html" ? "text/html" : format === "md" ? "text/markdown" : "application/octet-stream",
+      }),
       filename: `artex-report-${task || "active"}-${new Date().toISOString().slice(0, 10)}.${format}`,
     }));
     triggerBlobDownload(
@@ -1693,22 +1720,22 @@ export const api = {
       filename ?? `artex-report-${task || "active"}-${new Date().toISOString().slice(0, 10)}.${format}`,
     );
   },
-  downloadTaskDocx: (task: string) => api.downloadTaskReport(task, "docx"),
-  // 单漏洞报告导出（docx / pdf / html）
-  downloadFindingReport: async (id: number | string, format: ReportExportFormat = "docx") => {
-    const suffix = format && format !== "docx" ? `?format=${encodeURIComponent(format)}` : "";
+  downloadTaskDocx: (task: string, lang?: "en" | "zh") => api.downloadTaskReport(task, "docx", lang),
+  // 单漏洞报告导出（md / docx / pdf / html）
+  downloadFindingReport: async (id: number | string, format: ReportExportFormat = "docx", lang?: "en" | "zh") => {
+    const qs = new URLSearchParams();
+    if (format && format !== "docx") qs.set("format", format);
+    if (lang) qs.set("lang", lang);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const { blob, filename } = await fetchBlob(`/findings/${id}/export${suffix}`, () => ({
       blob: new Blob([`# ARTEX Finding #${id} (${format.toUpperCase()})\n`], {
-        type: format === "html" ? "text/html" : "application/octet-stream",
+        type: format === "html" ? "text/html" : format === "md" ? "text/markdown" : "application/octet-stream",
       }),
       filename: `artex-finding-${id}-${new Date().toISOString().slice(0, 10)}.${format}`,
     }));
-    triggerBlobDownload(
-      blob,
-      filename ?? `artex-finding-${id}-${new Date().toISOString().slice(0, 10)}.${format}`,
-    );
+    triggerBlobDownload(blob, filename ?? `artex-finding-${id}-${new Date().toISOString().slice(0, 10)}.${format}`);
   },
-  downloadFindingDocx: (id: number | string) => api.downloadFindingReport(id, "docx"),
+  downloadFindingDocx: (id: number | string, lang?: "en" | "zh") => api.downloadFindingReport(id, "docx", lang),
   chatMentions: (kind: string, query: string, signal?: AbortSignal, cursor = "") =>
     http<{ items: ChatMention[]; next_cursor?: string }>(
       `/chat/mentions?${new URLSearchParams({ kind, q: query, cursor })}`,
@@ -1844,11 +1871,7 @@ export const api = {
           session_header_key?: string;
           user_agent?: string;
         },
-  ) =>
-    post<LLMVisionProbeResult>(
-      "/llm/vision-probe",
-      typeof target === "number" ? { profile_id: target } : target,
-    ),
+  ) => post<LLMVisionProbeResult>("/llm/vision-probe", typeof target === "number" ? { profile_id: target } : target),
   llmContextProbe: (p: {
     profile_id?: number;
     provider: string;
@@ -1898,15 +1921,25 @@ export const api = {
   // 全局重试策略（五层各自的次数+间隔）。全 0 = 全部走内置默认。
   llmRetryPolicy: () => get<LLMRetryPolicy>("/llm/retry-policy"),
   saveLLMRetryPolicy: (p: LLMRetryPolicy) => post<LLMRetryPolicy>("/llm/retry-policy", p),
-  fetchLLMModels: (provider: string, base_url: string, api_key: string, proxy = "", profile_id?: number, user_agent = "") =>
-    post<{ ok: boolean; error?: string; models?: string[]; model_info?: Record<string, LLMModelLiveMeta> }>("/llm/models", {
-      provider,
-      base_url,
-      api_key,
-      proxy,
-      profile_id,
-      user_agent,
-    }),
+  fetchLLMModels: (
+    provider: string,
+    base_url: string,
+    api_key: string,
+    proxy = "",
+    profile_id?: number,
+    user_agent = "",
+  ) =>
+    post<{ ok: boolean; error?: string; models?: string[]; model_info?: Record<string, LLMModelLiveMeta> }>(
+      "/llm/models",
+      {
+        provider,
+        base_url,
+        api_key,
+        proxy,
+        profile_id,
+        user_agent,
+      },
+    ),
 
   // 厂商知识层（v0.4.91）：预设清单 / 模型元数据推断 / 连通分诊 / 地址归一与探测
   llmPresets: () => get<{ presets: LLMPreset[] }>("/llm/presets"),
@@ -1959,7 +1992,10 @@ export const api = {
   getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),
   createAgent: (key: string, name: string, description = "") => post<Agent>("/agents", { key, name, description }),
   updateAgent: (key: string, name: string, description = "", enabled?: boolean) =>
-    patch<{ ok: boolean }>(`/agents/${key}`, enabled === undefined ? { name, description } : { name, description, enabled }),
+    patch<{ ok: boolean }>(
+      `/agents/${key}`,
+      enabled === undefined ? { name, description } : { name, description, enabled },
+    ),
   deleteAgent: (key: string) => del<{ deleted: string }>(`/agents/${key}`),
 
   // ---- conversations (chat page) ----
@@ -2050,8 +2086,7 @@ export const api = {
       `/agents/${key}/prompt/chain${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
     ),
   // (Agent, LLM 配置) 的 effort 覆盖：GET 同时返回每个配置的解析结果，避免 N+1。
-  agentEffortOverrides: (key: string) =>
-    get<AgentEffortOverrides>(`/agents/${key}/llm-effort-overrides`),
+  agentEffortOverrides: (key: string) => get<AgentEffortOverrides>(`/agents/${key}/llm-effort-overrides`),
   setAgentEffortOverride: (key: string, profileId: number, effort: string) =>
     http<void>(`/agents/${key}/llm-effort-overrides/${profileId}`, {
       method: "PUT",
@@ -2062,9 +2097,10 @@ export const api = {
   // (Agent × LLM 配置) 的独立提示词覆盖：无行 = 继承配置默认；prompt="" = 本 Agent
   // 不注入；非空 = 覆盖默认。覆盖不受配置的 prompt_apply_inherited 限制。
   agentPromptOverrides: (key: string) =>
-    get<{ agent_key: string; overrides: { profile_id: number; prompt: string; prompt_mode: string; updated_at?: string }[] }>(
-      `/agents/${key}/llm-prompt-overrides`,
-    ),
+    get<{
+      agent_key: string;
+      overrides: { profile_id: number; prompt: string; prompt_mode: string; updated_at?: string }[];
+    }>(`/agents/${key}/llm-prompt-overrides`),
   setAgentPromptOverride: (key: string, profileId: number, prompt: string, mode: string) =>
     http<void>(`/agents/${key}/llm-prompt-overrides/${profileId}`, {
       method: "PUT",
@@ -2172,11 +2208,10 @@ export const api = {
   uploadSkill: async (file: File, overwrite = false): Promise<{ name: string; files: number }> => {
     const fd = new FormData();
     fd.append("file", file);
-    return postForm<{ name: string; files: number }>(
-      `/skills/upload${overwrite ? "?overwrite=true" : ""}`,
-      fd,
-      () => ({ name: file.name.replace(/\.zip$/i, ""), files: 1 }),
-    );
+    return postForm<{ name: string; files: number }>(`/skills/upload${overwrite ? "?overwrite=true" : ""}`, fd, () => ({
+      name: file.name.replace(/\.zip$/i, ""),
+      files: 1,
+    }));
   },
   deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${name}`),
   updateSkillMeta: (
@@ -2319,8 +2354,7 @@ export const api = {
   // 监听器：list 自带各监听器的会话快照；start 返回解析后的回连地址 connect_back
   // ——payload 里的 LHOST/LPORT 以它为准（direct/ssh 中继/manual 由平台判定）。
   listeners: () => get<{ listeners: ListenerView[] }>(`/listeners`),
-  startListener: (name: string, port: number) =>
-    post<ListenerStartResp>(`/listeners`, { name, port }),
+  startListener: (name: string, port: number) => post<ListenerStartResp>(`/listeners`, { name, port }),
   stopListener: (name: string) =>
     post<{ stopped: string; sessions: ListenerSession[] }>(`/listeners/${encodeURIComponent(name)}/stop`),
   listenerSessions: (name: string) =>
@@ -2329,7 +2363,9 @@ export const api = {
   // ---- 原生 C2（脚本植入体）----
   // 植入体注册是 pending，必须经 sessions approve 放行；拒绝是终态。
   c2NativeListeners: (task_id?: number) =>
-    get<{ listeners: C2NativeListener[] }>(`/c2n/listeners${task_id ? `?task_id=${task_id}` : ""}`).then((r) => ({ listeners: arr(r.listeners) })),
+    get<{ listeners: C2NativeListener[] }>(`/c2n/listeners${task_id ? `?task_id=${task_id}` : ""}`).then((r) => ({
+      listeners: arr(r.listeners),
+    })),
   c2NativeCreateListener: (payload: {
     task_id: number;
     name?: string;
@@ -2342,37 +2378,61 @@ export const api = {
   c2NativeStop: (id: number) => post<{ ok: boolean }>(`/c2n/listeners/${id}/stop`, {}),
   c2NativeDelete: (id: number) => del<{ ok: boolean }>(`/c2n/listeners/${id}`),
   c2NativePayload: (id: number, payload: { os: string; format?: string; ttl_minutes?: number }) =>
-    post<{ payload_id: number; script: string; expires_at: string; note?: string }>(`/c2n/listeners/${id}/payload`, payload),
+    post<{ payload_id: number; script: string; expires_at: string; note?: string }>(
+      `/c2n/listeners/${id}/payload`,
+      payload,
+    ),
   c2NativeSessions: (p?: { task_id?: number; listener_id?: number }) => {
     const s = new URLSearchParams();
     if (p?.task_id) s.set("task_id", String(p.task_id));
     if (p?.listener_id) s.set("listener_id", String(p.listener_id));
     const q = s.toString();
-    return get<{ sessions: C2NativeSession[] }>(`/c2n/sessions${q ? `?${q}` : ""}`).then((r) => ({ sessions: arr(r.sessions) }));
+    return get<{ sessions: C2NativeSession[] }>(`/c2n/sessions${q ? `?${q}` : ""}`).then((r) => ({
+      sessions: arr(r.sessions),
+    }));
   },
   c2NativeApproveSession: (id: number, approve: boolean) =>
     post<{ ok: boolean; status: string }>(`/c2n/sessions/${id}/approve`, { approve }),
   c2NativeTasks: (sessionId: number) =>
     get<{ tasks: C2NativeTask[] }>(`/c2n/sessions/${sessionId}/tasks`).then((r) => ({ tasks: arr(r.tasks) })),
   c2NativeRun: (sessionId: number, command: string, require_approval = false) =>
-    post<{ task_id: number; approval_status: string }>(`/c2n/sessions/${sessionId}/tasks`, { command, require_approval }),
+    post<{ task_id: number; approval_status: string }>(`/c2n/sessions/${sessionId}/tasks`, {
+      command,
+      require_approval,
+    }),
   c2NativeApprove: (taskId: number, approve: boolean) =>
     post<{ ok: boolean; approval_status?: string; status?: string }>(`/c2n/tasks/${taskId}/approve`, { approve }),
   c2NativeCancel: (taskId: number) => post<{ ok: boolean }>(`/c2n/tasks/${taskId}/cancel`, {}),
   c2NativeEvents: (listener_id?: number) =>
-    get<{ events: C2NativeEvent[] }>(`/c2n/events${listener_id ? `?listener_id=${listener_id}` : ""}`).then((r) => ({ events: arr(r.events) })),
+    get<{ events: C2NativeEvent[] }>(`/c2n/events${listener_id ? `?listener_id=${listener_id}` : ""}`).then((r) => ({
+      events: arr(r.events),
+    })),
 
   // ---- Payload Lab ----
-  payloadTemplates: () => get<{ templates: PayloadTemplate[] }>("/payload-lab/templates").then((r) => ({ templates: arr(r.templates) })),
-  payloadBuild: (payload: { task_id?: number; template: string; params: Record<string, string>; encoders?: string[] }) =>
-    post<{ build: PayloadBuildRow; result: PayloadBuildResult }>("/payload-lab/build", payload),
+  payloadTemplates: () =>
+    get<{ templates: PayloadTemplate[] }>("/payload-lab/templates").then((r) => ({ templates: arr(r.templates) })),
+  payloadBuild: (payload: {
+    task_id?: number;
+    template: string;
+    params: Record<string, string>;
+    encoders?: string[];
+  }) => post<{ build: PayloadBuildRow; result: PayloadBuildResult }>("/payload-lab/build", payload),
   payloadBuilds: (task_id?: number) =>
-    get<{ builds: PayloadBuildRow[] }>(`/payload-lab/builds${task_id ? `?task_id=${task_id}` : ""}`).then((r) => ({ builds: arr(r.builds) })),
+    get<{ builds: PayloadBuildRow[] }>(`/payload-lab/builds${task_id ? `?task_id=${task_id}` : ""}`).then((r) => ({
+      builds: arr(r.builds),
+    })),
   payloadDownloadUrl: (id: number) => `/api/payload-lab/builds/${id}/download`,
-  payloadScan: (source: string) => post<{ findings: { level: string; rule: string; message: string; line?: number }[]; clean: boolean }>("/payload-lab/scan", { source }),
+  payloadScan: (source: string) =>
+    post<{ findings: { level: string; rule: string; message: string; line?: number }[]; clean: boolean }>(
+      "/payload-lab/scan",
+      { source },
+    ),
   pattStatus: () => get<PATTStatus>("/payloads/patt/status"),
   pattSync: (proxy?: string) =>
-    post<{ ok: boolean; started?: boolean; already_running?: boolean; status: PATTStatus }>("/payloads/patt/sync", proxy ? { proxy } : {}),
+    post<{ ok: boolean; started?: boolean; already_running?: boolean; status: PATTStatus }>(
+      "/payloads/patt/sync",
+      proxy ? { proxy } : {},
+    ),
   pattCategories: () =>
     get<{ categories: PATTCategory[]; status: PATTStatus }>("/payloads/patt/categories").then((r) => ({
       categories: arr(r.categories),
@@ -2421,22 +2481,17 @@ export const api = {
     if (params?.min_quality !== undefined) sp.set("min_quality", String(params.min_quality));
     sp.set("page", String(params?.page ?? 1));
     sp.set("page_size", String(params?.page_size ?? 20));
-    return get<{ entries: KnowledgeEntry[]; total: number; page: number; page_size: number }>(
-      `/knowledge?${sp}`,
-    );
+    return get<{ entries: KnowledgeEntry[]; total: number; page: number; page_size: number }>(`/knowledge?${sp}`);
   },
-  knowledgeStats: () =>
-    get<{ counts: Record<string, number> }>(`/knowledge/stats`).then((r) => r.counts),
+  knowledgeStats: () => get<{ counts: Record<string, number> }>(`/knowledge/stats`).then((r) => r.counts),
   knowledgeFacets: (status?: string) =>
-    get<{ facets: KnowledgeFacets }>(
-      `/knowledge/facets${status ? `?status=${encodeURIComponent(status)}` : ""}`,
-    ).then((r) => r.facets),
+    get<{ facets: KnowledgeFacets }>(`/knowledge/facets${status ? `?status=${encodeURIComponent(status)}` : ""}`).then(
+      (r) => r.facets,
+    ),
   // days 由后端以文本参数绑定到 interval，不会触发 pgx int→text 500。
-  knowledgeRetrievalStats: (days = 7) =>
-    get<KnowledgeRetrievalStats>(`/knowledge/retrieval-stats?days=${days}`),
+  knowledgeRetrievalStats: (days = 7) => get<KnowledgeRetrievalStats>(`/knowledge/retrieval-stats?days=${days}`),
   createKnowledge: (input: KnowledgeEntryInput) => post<KnowledgeEntry>(`/knowledge`, input),
-  updateKnowledge: (id: number, input: KnowledgeEntryInput) =>
-    patch<KnowledgeEntry>(`/knowledge/${id}`, input),
+  updateKnowledge: (id: number, input: KnowledgeEntryInput) => patch<KnowledgeEntry>(`/knowledge/${id}`, input),
   deleteKnowledge: (id: number) => del<{ deleted?: boolean }>(`/knowledge/${id}`),
 
   // ---- Playwright interactive manual login & auth state vault ----
@@ -2463,21 +2518,14 @@ export const api = {
       { name },
     ),
   playwrightClearActions: (id: string) =>
-    del<{ ok: boolean; session: PlaywrightSession }>(
-      `/playwright/sessions/${encodeURIComponent(id)}/actions`,
-    ),
+    del<{ ok: boolean; session: PlaywrightSession }>(`/playwright/sessions/${encodeURIComponent(id)}/actions`),
   playwrightCloseSession: (id: string) =>
     del<{ ok: boolean; closed: string }>(`/playwright/sessions/${encodeURIComponent(id)}`),
   playwrightGetState: (name: string) =>
     get<{ meta: PlaywrightSavedState; raw: string }>(`/playwright/states/${encodeURIComponent(name)}`),
-  playwrightImportState: (payload: {
-    name: string;
-    url?: string;
-    cookie_header?: string;
-    storage_state?: string;
-  }) => post<{ ok: boolean; state: PlaywrightSavedState }>("/playwright/states", payload),
-  playwrightDeleteState: (name: string) =>
-    del<{ ok: boolean }>(`/playwright/states/${encodeURIComponent(name)}`),
+  playwrightImportState: (payload: { name: string; url?: string; cookie_header?: string; storage_state?: string }) =>
+    post<{ ok: boolean; state: PlaywrightSavedState }>("/playwright/states", payload),
+  playwrightDeleteState: (name: string) => del<{ ok: boolean }>(`/playwright/states/${encodeURIComponent(name)}`),
 
   // ---- CRS Exploit Graph, Blackboard OODA, Fuzz Daemons & Task Auth/RoE ----
   taskCRS: (id: string) => get<TaskCRSOverview>(`/tasks/${encodeURIComponent(id)}/crs`),
@@ -2496,8 +2544,7 @@ export const api = {
       `/tasks/${encodeURIComponent(id)}/playwright-profile`,
       { profile },
     ),
-  taskCRSBurpStatus: (id: string) =>
-    get<CRSBurpStatus>(`/tasks/${encodeURIComponent(id)}/crs/burp/status`),
+  taskCRSBurpStatus: (id: string) => get<CRSBurpStatus>(`/tasks/${encodeURIComponent(id)}/crs/burp/status`),
   taskCRSBurpSyncScope: (id: string) =>
     post<Record<string, unknown>>(`/tasks/${encodeURIComponent(id)}/crs/burp/sync-scope`, {}),
 
@@ -2505,8 +2552,10 @@ export const api = {
   taskComputerState: (id: string) => get<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/state`),
   taskComputerOpen: (id: string, url?: string) =>
     post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/open`, { url }),
-  taskComputerControl: (id: string, payload: { mode: "watching" | "take_control"; auto_release_sec?: number; url?: string }) =>
-    post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/control`, payload),
+  taskComputerControl: (
+    id: string,
+    payload: { mode: "watching" | "take_control"; auto_release_sec?: number; url?: string },
+  ) => post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/control`, payload),
   taskComputerSync: (id: string) => post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/sync`, {}),
   taskComputerSelectTab: (id: string, target_id: string) =>
     post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/tab`, { target_id }),
@@ -2530,25 +2579,34 @@ export const api = {
   updatePatchWatchSource: (
     id: number,
     payload: { enabled?: boolean; auto_draft?: boolean; auto_execute?: boolean; poll_interval_sec?: number },
-  ) => http<import("./types").PatchWatchSource>(`/patch-watch/sources/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
-  deletePatchWatchSource: (id: number) =>
-    del<{ deleted: boolean; id: number }>(`/patch-watch/sources/${id}`),
+  ) =>
+    http<import("./types").PatchWatchSource>(`/patch-watch/sources/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deletePatchWatchSource: (id: number) => del<{ deleted: boolean; id: number }>(`/patch-watch/sources/${id}`),
   pollPatchWatchSource: (id: number) =>
-    post<{ watch_id: number; changed: boolean; diff_event?: import("./types").PatchDiffEvent }>(`/patch-watch/sources/${id}/poll`, {}),
+    post<{ watch_id: number; changed: boolean; diff_event?: import("./types").PatchDiffEvent }>(
+      `/patch-watch/sources/${id}/poll`,
+      {},
+    ),
   patchWatchEvents: (taskId?: string, watchId?: number) => {
     const q = new URLSearchParams();
     if (taskId) q.set("task_id", taskId);
     if (watchId) q.set("watch_id", String(watchId));
     const qs = q.toString();
-    return get<{ events: import("./types").PatchDiffEvent[] }>(`/patch-watch/events${qs ? `?${qs}` : ""}`).then((r) => arr(r?.events));
+    return get<{ events: import("./types").PatchDiffEvent[] }>(`/patch-watch/events${qs ? `?${qs}` : ""}`).then((r) =>
+      arr(r?.events),
+    );
   },
-  patchWatchEventDetail: (id: number) =>
-    get<import("./types").PatchWatchDiffDetail>(`/patch-watch/events/${id}`),
+  patchWatchEventDetail: (id: number) => get<import("./types").PatchWatchDiffDetail>(`/patch-watch/events/${id}`),
   analyzePatchDiff: (payload: Record<string, unknown>) =>
-    post<{ status: string; total_findings: number; by_kind: Record<string, number>; findings: import("./types").PatchSemanticFinding[] }>(
-      "/patch-watch/analyze",
-      payload,
-    ),
+    post<{
+      status: string;
+      total_findings: number;
+      by_kind: Record<string, number>;
+      findings: import("./types").PatchSemanticFinding[];
+    }>("/patch-watch/analyze", payload),
   draftPatchDiffEvent: (id: number, target_base_url = "") =>
     post<Record<string, unknown>>(`/patch-watch/events/${id}/draft`, { target_base_url }),
   executePatchDiffEvent: (id: number, payload: { target_url: string; patch_status?: string }) =>
@@ -2583,15 +2641,13 @@ export const api = {
     new_file?: string;
     target_base_url?: string;
   }) => post<Record<string, unknown>>("/patch-watch/resolve-upstream", payload),
-  patchWatchSettings: () =>
-    get<import("./types").PatchWatchSettings>("/patch-watch/settings"),
+  patchWatchSettings: () => get<import("./types").PatchWatchSettings>("/patch-watch/settings"),
   updatePatchWatchSettings: (payload: { github_token?: string; use_vulnintel_github_fallback?: boolean }) =>
     http<import("./types").PatchWatchSettings>("/patch-watch/settings", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  androidLabSettings: () =>
-    get<import("./types").AndroidLabSettingsResponse>("/settings/android-lab"),
+  androidLabSettings: () => get<import("./types").AndroidLabSettingsResponse>("/settings/android-lab"),
   updateAndroidLabSettings: (payload: Partial<import("./types").AndroidLabConfig>) =>
     put<import("./types").AndroidLabSettingsResponse>("/settings/android-lab", payload),
   testAndroidLab: (payload?: {
@@ -2604,17 +2660,19 @@ export const api = {
   }) => post<import("./types").AndroidLabTestResult>("/settings/android-lab/test", payload ?? {}),
   discoverAndroidLab: (payload?: { adb_socket?: string }) =>
     post<import("./types").AndroidLabDiscoverResponse>("/settings/android-lab/discover", payload ?? {}),
-  pairAndroidLab: (payload: {
-    pair_addr: string;
-    code: string;
-    connect_addr?: string;
-    adb_socket?: string;
-  }) => post<import("./types").AndroidLabPairResponse>("/settings/android-lab/pair", payload),
-  syncAndroidLab: (
-    payload?: Partial<import("./types").AndroidLabConfig> & { task_id?: number },
-  ) => post<import("./types").AndroidLabSyncResponse>("/settings/android-lab/sync", payload ?? {}),
+  pairAndroidLab: (payload: { pair_addr: string; code: string; connect_addr?: string; adb_socket?: string }) =>
+    post<import("./types").AndroidLabPairResponse>("/settings/android-lab/pair", payload),
+  syncAndroidLab: (payload?: Partial<import("./types").AndroidLabConfig> & { task_id?: number }) =>
+    post<import("./types").AndroidLabSyncResponse>("/settings/android-lab/sync", payload ?? {}),
   androidLabSnapshot: (payload: { action: "list" | "save" | "load"; name?: string; task_id?: number }) =>
-    post<{ ok: boolean; action: string; name: string; output: string; snapshots_supported?: boolean; snapshots?: string[] }>("/settings/android-lab/snapshot", payload),
+    post<{
+      ok: boolean;
+      action: string;
+      name: string;
+      output: string;
+      snapshots_supported?: boolean;
+      snapshots?: string[];
+    }>("/settings/android-lab/snapshot", payload),
   androidLabProxy: (payload: { action: "apply" | "clear"; task_id?: number }) =>
     post<{ ok: boolean; proxy: string; port?: number }>("/settings/android-lab/proxy", payload),
   androidLabEvents: (taskId?: string, limit = 200) =>
@@ -2622,15 +2680,23 @@ export const api = {
       `/android-lab/events?limit=${limit}${taskId ? `&task_id=${encodeURIComponent(taskId)}` : ""}`,
     ),
   androidLabPlaybookUrl: (taskId?: string) =>
-    taskId
-      ? `/api/tasks/${encodeURIComponent(taskId)}/android-lab/playbook`
-      : "/api/android-lab/playbook",
+    taskId ? `/api/tasks/${encodeURIComponent(taskId)}/android-lab/playbook` : "/api/android-lab/playbook",
   androidLabPlaygroundRun: (payload: {
     task_id?: number;
-    action: "open_playstore" | "launch_activity" | "open_deeplink" | "query_provider" | "pull_installed_apk" | "list_storage";
+    action:
+      | "open_playstore"
+      | "launch_activity"
+      | "open_deeplink"
+      | "query_provider"
+      | "pull_installed_apk"
+      | "list_storage";
     package?: string;
     component?: string;
     uri?: string;
     authority?: string;
-  }) => post<{ ok: boolean; event: import("./types").AndroidLiveEvent; output: string }>("/android-lab/playground", payload),
+  }) =>
+    post<{ ok: boolean; event: import("./types").AndroidLiveEvent; output: string }>(
+      "/android-lab/playground",
+      payload,
+    ),
 };

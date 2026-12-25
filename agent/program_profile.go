@@ -217,22 +217,94 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 	} else if p.Platform == "hackerone" {
 		b.WriteString("\n- **HackerOne CVSS 3.1 定级规范**：按实际验证场景填写完整 CVSS 3.1 特征向量与对应 CWE 分类，并严格对应 HackerOne 严重度档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–10.0）。")
 	}
+	lang := p.EffectiveReportLanguage()
+	b.WriteString("\n- **报告输出语言（report_language）**：`" + lang + "`（`" + map[string]string{"en": "English", "zh": "中文"}[lang] + "`）；`update_finding_report` 必须严格使用该语言输出纯提交正文（直接从 Executive Summary / 漏洞概述开始，禁止在正文中夹带评分卡表或内部标记）。")
 	return b.String()
 }
 
 // RenderReporterTaxonomyBlock renders the exact, filtered platform reporting taxonomy
-// (YesWeHack / Bugcrowd / Intigriti) injected into Reporter runs so the final Markdown
-// report strictly selects only from operator-chosen categories and satisfies platform rules.
+// (YesWeHack / Bugcrowd / Intigriti / HackerOne) and report language directive injected
+// into Reporter runs so the final Markdown strictly adheres to language and platform rules.
 func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
 	if p == nil || p.IsZero() {
 		return ""
 	}
 	tax, selected := db.SelectedTaxonomyCategories(p)
-	if tax == nil && len(p.ExcludedVulnClasses) == 0 && p.EffectiveAllowedSeverities() == nil {
+	lang := p.EffectiveReportLanguage()
+	if tax == nil && len(p.ExcludedVulnClasses) == 0 && p.EffectiveAllowedSeverities() == nil && p.ReportLanguage == "" && p.Platform == "" {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("\n\n【平台报告分类与 VRT 严格规范（由任务 Program Profile 强制生效）】")
+	if lang == db.ReportLangEN {
+		b.WriteString("\n\n[Strict Platform Taxonomy, Severity & Report Language Directive (Enforced by Task Program Profile)]")
+		b.WriteString("\n- Required Report Language: **English (en)** — write ALL headings and prose strictly in professional English, starting directly at `## Executive Summary`.")
+		if p.Platform != "" {
+			b.WriteString("\n- Target Platform: " + p.Platform)
+			if p.Handle != "" {
+				b.WriteString(" (" + p.Handle + ")")
+			}
+		}
+		if allowedSev := p.EffectiveAllowedSeverities(); allowedSev != nil {
+			keys := []string{db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"}
+			if p.Platform == "intigriti" {
+				keys = []string{"exceptional", db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "info"}
+			}
+			var list []string
+			for _, s := range keys {
+				if allowedSev[s] {
+					list = append(list, db.PlatformSeverityLabel(p.Platform, s))
+				}
+			}
+			b.WriteString("\n- Allowed Severity / Priority Tiers: " + strings.Join(list, ", ") + " (never inflate non-sensitive metadata IDORs or unverified findings; if verified impact is outside allowed tiers, call `triage_finding` to mark ignored/false_positive instead of writing an inflated report).")
+		}
+		if len(p.ExcludedVulnClasses) > 0 {
+			b.WriteString("\n- Excluded Vulnerability Classes: " + strings.Join(p.ExcludedVulnClasses, ", "))
+		}
+		if tax != nil && len(selected) > 0 {
+			b.WriteString(fmt.Sprintf("\n\n### Allowed %s Categories & Canonical Entries (Choose ONLY from selected entries below)\n", tax.DisplayName))
+			for _, cat := range selected {
+				b.WriteString(fmt.Sprintf("\n#### %s\n", cat.Label))
+				for i, e := range cat.Entries {
+					if e.CWE != "" && !strings.Contains(strings.ToLower(e.Name), strings.ToLower(e.CWE)) {
+						b.WriteString(fmt.Sprintf("%d. %s — %s\n", i+1, e.Name, e.CWE))
+					} else {
+						b.WriteString(fmt.Sprintf("%d. %s\n", i+1, e.Name))
+					}
+				}
+			}
+			if p.Platform == "yeswehack" {
+				b.WriteString("\n### YesWeHack Mandatory Structured Fields (Pass via update_finding_report parameters)\n")
+				b.WriteString("1. **taxonomy_entry & cwe_id**: Pass the exact official taxonomy name and CWE above.\n")
+				b.WriteString("2. **vulnerable_part (Exact 1 of 13)**: " + strings.Join(tax.VulnerableParts, " | ") + "\n")
+				b.WriteString("3. **cvss_vector (Full `CVSS:3.1/...` vector matching verified CIA)**:\n")
+				for _, m := range tax.CVSS31Metrics {
+					b.WriteString(fmt.Sprintf("   - %s (%s): %s\n", m.Name, m.Code, strings.Join(m.Values, ", ")))
+				}
+				b.WriteString("4. **Evidence Requirements (Must be satisfied in Reproduction / Evidence sections)**:\n")
+				for _, req := range tax.EvidenceRequirements {
+					b.WriteString("   - " + req + "\n")
+				}
+			} else if p.Platform == "bugcrowd" {
+				b.WriteString("\n### Bugcrowd VRT Reporting Rules\n")
+				b.WriteString("- Bugcrowd grades by **VRT Technical Severity (P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational)** rather than CVSS.\n")
+				b.WriteString("- Pass the exact matching Bugcrowd VRT entry in `update_finding_report.taxonomy_entry`; never misclassify `View Non-Sensitive Information (P5)` or unenumerated UUID IDORs (`P4`) as `P3 View Sensitive Information`.\n")
+			} else if p.Platform == "intigriti" {
+				b.WriteString("\n### Intigriti Mandatory Structured Fields (Pass via update_finding_report parameters)\n")
+				b.WriteString("1. **taxonomy_entry & cwe_id**: Exact selected Intigriti entry above.\n")
+				b.WriteString("2. **cvss_vector (`CVSS:3.1/...`) & Intigriti Severity Selector Bands**:\n")
+				for _, band := range tax.SeverityBands {
+					b.WriteString(fmt.Sprintf("   - %s (%s)\n", band.Label, band.Range))
+				}
+			}
+		} else if p.Platform == "hackerone" {
+			b.WriteString("\n### HackerOne Reporting Rules\n")
+			b.WriteString("- Pass exact **CWE (`cwe_id`)** and verified **CVSS 3.1 (`cvss_vector`)** matching HackerOne bands (None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–10.0) in `update_finding_report` parameters.\n")
+		}
+		return b.String()
+	}
+
+	b.WriteString("\n\n【平台报告分类、VRT 与输出语言严格规范（由任务 Program Profile 强制生效）】")
+	b.WriteString("\n- 报告输出语言：**中文（zh）** — 全部章节标题与正文均须使用专业中文撰写，直接从 `## 漏洞概述` 开始。")
 	if p.Platform != "" {
 		b.WriteString("\n- 目标平台: " + p.Platform)
 		if p.Handle != "" {
@@ -250,7 +322,7 @@ func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
 				list = append(list, db.PlatformSeverityLabel(p.Platform, s))
 			}
 		}
-		b.WriteString("\n- 允许上报严重度（平台原生档位）: " + strings.Join(list, ", ") + "（若实测 C/I/A 影响对应分数为 0.0 或超出上述勾选级别，必须在报告顶部明确标注【不建议提交：超出允许级别】，切勿硬为虚高定级辩护）。")
+		b.WriteString("\n- 允许上报严重度（平台原生档位）: " + strings.Join(list, ", ") + "（若实测 C/I/A 影响对应分数为 0.0 或超出上述勾选级别，请改用 `triage_finding` 标记并写清理由，切勿硬为虚高定级辩护）。")
 	}
 	if len(p.ExcludedVulnClasses) > 0 {
 		b.WriteString("\n- 排除漏洞类型: " + strings.Join(p.ExcludedVulnClasses, ", "))
@@ -268,38 +340,32 @@ func RenderReporterTaxonomyBlock(p *db.ProgramProfile) string {
 			}
 		}
 		if p.Platform == "yeswehack" {
-			b.WriteString("\n### YesWeHack 必填项（update_finding_report 会强制校验）\n")
-			b.WriteString("1. **Exact Taxonomy Name & CWE**：逐字使用上方所选分类中的官方漏洞名称，并完整保留对应的 CWE 编号。\n")
-			b.WriteString("2. **Vulnerable Part（从以下 13 个下拉值中精确选 1 项）**：" + strings.Join(tax.VulnerableParts, " | ") + "\n")
-			b.WriteString("3. **CVSS 3.1 Characteristics（给出完整向量 CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:... 及各指标值，按实测场景如实评估，严禁虚高）**：\n")
+			b.WriteString("\n### YesWeHack 必填字段（通过 update_finding_report 结构化参数传回，勿塞入报告正文表格）\n")
+			b.WriteString("1. **taxonomy_entry & cwe_id**：逐字使用上方官方漏洞名称与 CWE 编号。\n")
+			b.WriteString("2. **vulnerable_part（从以下 13 项精确选 1）**：" + strings.Join(tax.VulnerableParts, " | ") + "\n")
+			b.WriteString("3. **cvss_vector（完整 CVSS:3.1/... 向量，严禁虚高）**：\n")
 			for _, m := range tax.CVSS31Metrics {
 				b.WriteString(fmt.Sprintf("   - %s (%s): %s\n", m.Name, m.Code, strings.Join(m.Values, ", ")))
 			}
-			b.WriteString("4. **Evidence Requirements（每条必须落实，未获取项如实写明）**：\n")
+			b.WriteString("4. **证据要求**：\n")
 			for _, req := range tax.EvidenceRequirements {
 				b.WriteString("   - " + req + "\n")
 			}
 		} else if p.Platform == "bugcrowd" {
 			b.WriteString("\n### Bugcrowd VRT 报告规范\n")
-			b.WriteString("- Bugcrowd 研究者提交表单采用 **VRT（Technical Severity: P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational）** 作为基准并按实际影响校准（不要求在研究者报告中填写 CVSS 向量；CVSS 仅由平台/客户侧内部管理）。\n")
-			b.WriteString("- 在报告元数据中写明精确匹配的 Bugcrowd VRT 条目路径及对应优先级；若经实测无实质 C/I/A 影响或超出已勾选的 P1–P5 范围，明确标注不建议提交并建议通过 `triage_finding` 处理。\n")
+			b.WriteString("- Bugcrowd 采用 **VRT（Technical Severity: P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational）** 作为基准（不强求填写 CVSS；严禁将普通非敏感元数据 `View Non-Sensitive Information (P5)` 或无枚举 UUID IDOR `P4` 强行抬升为 `P3`）。\n")
+			b.WriteString("- 请在 `update_finding_report.taxonomy_entry` 传回精确匹配的 Bugcrowd VRT 条目，正文中保持纯漏洞报告叙事。\n")
 		} else if p.Platform == "intigriti" {
-			b.WriteString("\n### Intigriti 必填项（update_finding_report 会强制校验）\n")
-			b.WriteString("1. **Exact Taxonomy Entry**：在报告元数据中逐字写明上方已勾选 Intigriti 分类中的精确漏洞条目（保留 CWE/CAPEC/LLM/ASI 编号）。\n")
-			b.WriteString("2. **CVSS 3.1 Calculator（必须给出完整向量 CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:... 及全部 8 项指标值，严禁虚高）**：\n")
-			for _, m := range tax.CVSS31Metrics {
-				b.WriteString(fmt.Sprintf("   - %s (%s): %s\n", m.Name, m.Code, strings.Join(m.Values, ", ")))
-			}
-			b.WriteString("3. **Intigriti Severity Selector（按 CVSS 3.1 实测分数对应官方档位标注）**：\n")
+			b.WriteString("\n### Intigriti 必填字段（通过 update_finding_report 结构化参数传回）\n")
+			b.WriteString("1. **taxonomy_entry & cwe_id**：逐字传回上方已选 Intigriti 条目与 CWE/CAPEC 编号。\n")
+			b.WriteString("2. **cvss_vector & Severity Selector**：\n")
 			for _, band := range tax.SeverityBands {
 				b.WriteString(fmt.Sprintf("   - %s (%s)\n", band.Label, band.Range))
 			}
-			b.WriteString("   - Undecided (-)（仅在分数无法确定时说明原因）\n")
 		}
 	} else if p.Platform == "hackerone" {
 		b.WriteString("\n### HackerOne 报告规范\n")
-		b.WriteString("1. **Weakness (CWE)**：明确标注对应 CWE 编号与名称。\n")
-		b.WriteString("2. **CVSS 3.1 Calculator**：给出完整向量 `CVSS:3.1/AV:.../AC:.../PR:.../UI:.../S:.../C:.../I:.../A:...` 并对应 HackerOne 档位（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–10.0）。\n")
+		b.WriteString("1. 通过 `update_finding_report` 的 `cwe_id` 与 `cvss_vector` 传入精确 CWE 与 `CVSS:3.1/...` 向量，严重度按实际影响对应（None 0.0 / Low 0.1–3.9 / Medium 4.0–6.9 / High 7.0–8.9 / Critical 9.0–10.0）。\n")
 	}
 	return b.String()
 }

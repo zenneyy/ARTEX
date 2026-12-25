@@ -20,21 +20,34 @@ type DBFinding struct {
 	ReportEvidenceVersion int64
 	TrafficBindings       []FindingTrafficBinding // populated only for export
 
-	ID              int64
-	TaskID          *int64
-	NodeID          *int64
-	VulnClass       string
-	Name            string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
-	Severity        string
-	Summary         string
-	Evidence        string
-	RootCauseKey    string
-	Worker          string
-	AssetIDs        []int64
-	Status          string
-	Report          string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
-	CreatedAt       time.Time
-	TaskDescription string // populated via LEFT JOIN on tasks
+	ID                   int64
+	TaskID               *int64
+	NodeID               *int64
+	VulnClass            string
+	Name                 string // 漏洞名称(可读标题);为空时前端回退展示 VulnClass
+	Severity             string
+	Summary              string
+	Evidence             string
+	RootCauseKey         string
+	Worker               string
+	AssetIDs             []int64
+	Status               string
+	Report               string // 详细报告(Markdown);仅 GetFinding 填充,列表查询不带
+	CreatedAt            time.Time
+	TaskDescription      string // populated via LEFT JOIN on tasks
+	CVSSVector           string
+	CVSSScore            float64
+	CWEID                string
+	TaxonomyEntry        string
+	TargetEndpoint       string
+	HTTPMethod           string
+	Parameter            string
+	VulnerablePart       string
+	Preconditions        string
+	VerificationStrategy string
+	AuditVerdict         string
+	TriageReason         string
+	ReportLang           string
 }
 
 // Finding triage states (findings.status).
@@ -106,7 +119,11 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 const findingSelectCols = `f.id, f.task_id, f.node_id, f.vulnclass, COALESCE(f.name, ''), f.severity, f.summary,
 	       f.evidence, COALESCE(f.root_cause_key, ''), f.worker, f.asset_ids, COALESCE(f.status, 'pending'), f.created_at,
 	       COALESCE(t.description, '') AS task_description, f.evidence_version, f.report_evidence_version,
- (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id)`
+ (SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id),
+	       COALESCE(f.cvss_vector, ''), COALESCE(f.cvss_score, 0), COALESCE(f.cwe_id, ''), COALESCE(f.taxonomy_entry, ''),
+	       COALESCE(f.target_endpoint, ''), COALESCE(f.http_method, ''), COALESCE(f.parameter, ''),
+	       COALESCE(f.vulnerable_part, ''), COALESCE(f.preconditions, ''), COALESCE(f.verification_strategy, ''),
+	       COALESCE(f.audit_verdict, ''), COALESCE(f.triage_reason, ''), COALESCE(f.report_lang, '')`
 
 // scanFindings materializes rows selected via findingSelectCols.
 func scanFindings(rows interface {
@@ -119,7 +136,11 @@ func scanFindings(rows interface {
 		f := &DBFinding{}
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
-			&f.Summary, &f.Evidence, &f.RootCauseKey, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount); err != nil {
+			&f.Summary, &f.Evidence, &f.RootCauseKey, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt, &f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+			&f.CVSSVector, &f.CVSSScore, &f.CWEID, &f.TaxonomyEntry,
+			&f.TargetEndpoint, &f.HTTPMethod, &f.Parameter,
+			&f.VulnerablePart, &f.Preconditions, &f.VerificationStrategy,
+			&f.AuditVerdict, &f.TriageReason, &f.ReportLang); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -527,7 +548,11 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		var aidsJSON string
 		if err := rows.Scan(&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 			&f.Summary, &f.Evidence, &f.RootCauseKey, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report); err != nil {
+			&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+			&f.CVSSVector, &f.CVSSScore, &f.CWEID, &f.TaxonomyEntry,
+			&f.TargetEndpoint, &f.HTTPMethod, &f.Parameter,
+			&f.VulnerablePart, &f.Preconditions, &f.VerificationStrategy,
+			&f.AuditVerdict, &f.TriageReason, &f.ReportLang, &f.Report); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
@@ -655,7 +680,11 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.RootCauseKey, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
-		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount, &f.Report)
+		&f.TaskDescription, &f.EvidenceVersion, &f.ReportEvidenceVersion, &f.TrafficCount,
+		&f.CVSSVector, &f.CVSSScore, &f.CWEID, &f.TaxonomyEntry,
+		&f.TargetEndpoint, &f.HTTPMethod, &f.Parameter,
+		&f.VulnerablePart, &f.Preconditions, &f.VerificationStrategy,
+		&f.AuditVerdict, &f.TriageReason, &f.ReportLang, &f.Report)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -818,6 +847,82 @@ func (d *DB) SetFindingName(id int64, name string) (int64, error) {
 // SetFindingVulnClass updates one finding's 漏洞类别 (+ node payload sync).
 func (d *DB) SetFindingVulnClass(id int64, vulnclass string) (int64, error) {
 	return d.setFindingCol(id, "vulnclass", "vulnclass", vulnclass)
+}
+
+// FindingMetadataPatch holds optional non-empty triage & platform metadata written
+// by reporter (via update_finding_report) or triage workflows.
+type FindingMetadataPatch struct {
+	Title          string
+	Severity       string
+	CVSSVector     string
+	CVSSScore      float64
+	CWEID          string
+	TaxonomyEntry  string
+	TargetEndpoint string
+	HTTPMethod     string
+	Parameter      string
+	VulnerablePart string
+	Preconditions  string
+	TriageReason   string
+	ReportLang     string
+}
+
+// UpdateFindingMetadataByNodeID persists structured platform/triage fields on the finding
+// matched by node_id or finding.id (leaving existing values intact for empty fields).
+func (d *DB) UpdateFindingMetadataByNodeID(ctx context.Context, nodeOrFindingID int64, p FindingMetadataPatch) error {
+	var id int64
+	err := d.QueryRowContext(ctx, `SELECT id FROM findings WHERE node_id=$1 OR id=$1 ORDER BY (node_id=$1) DESC LIMIT 1`, nodeOrFindingID).Scan(&id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	_, err = d.ExecContext(ctx, `UPDATE findings SET
+		name            = CASE WHEN $2 <> '' THEN $2 ELSE name END,
+		severity        = CASE WHEN $3 <> '' THEN $3 ELSE severity END,
+		cvss_vector     = CASE WHEN $4 <> '' THEN $4 ELSE cvss_vector END,
+		cvss_score      = CASE WHEN $5 > 0  THEN $5 ELSE cvss_score END,
+		cwe_id          = CASE WHEN $6 <> '' THEN $6 ELSE cwe_id END,
+		taxonomy_entry  = CASE WHEN $7 <> '' THEN $7 ELSE taxonomy_entry END,
+		target_endpoint = CASE WHEN $8 <> '' THEN $8 ELSE target_endpoint END,
+		http_method     = CASE WHEN $9 <> '' THEN $9 ELSE http_method END,
+		parameter       = CASE WHEN $10 <> '' THEN $10 ELSE parameter END,
+		vulnerable_part = CASE WHEN $11 <> '' THEN $11 ELSE vulnerable_part END,
+		preconditions   = CASE WHEN $12 <> '' THEN $12 ELSE preconditions END,
+		triage_reason   = CASE WHEN $13 <> '' THEN $13 ELSE triage_reason END,
+		report_lang     = CASE WHEN $14 <> '' THEN $14 ELSE report_lang END
+	WHERE id=$1`, id,
+		strings.TrimSpace(p.Title),
+		strings.TrimSpace(p.Severity),
+		strings.TrimSpace(p.CVSSVector),
+		p.CVSSScore,
+		strings.TrimSpace(p.CWEID),
+		strings.TrimSpace(p.TaxonomyEntry),
+		strings.TrimSpace(p.TargetEndpoint),
+		strings.TrimSpace(p.HTTPMethod),
+		strings.TrimSpace(p.Parameter),
+		strings.TrimSpace(p.VulnerablePart),
+		strings.TrimSpace(p.Preconditions),
+		strings.TrimSpace(p.TriageReason),
+		strings.TrimSpace(p.ReportLang),
+	)
+	if err == nil && strings.TrimSpace(p.Title) != "" {
+		_, _ = d.setFindingCol(id, "name", "name", strings.TrimSpace(p.Title))
+	}
+	if err == nil && strings.TrimSpace(p.Severity) != "" {
+		_, _ = d.setFindingCol(id, "severity", "severity", strings.TrimSpace(p.Severity))
+	}
+	return err
+}
+
+// SetFindingTriageReason persists triage justification text on a finding row.
+func (d *DB) SetFindingTriageReason(ctx context.Context, id int64, reason string) error {
+	if id <= 0 || strings.TrimSpace(reason) == "" {
+		return nil
+	}
+	_, err := d.ExecContext(ctx, `UPDATE findings SET triage_reason=$2 WHERE id=$1`, id, strings.TrimSpace(reason))
+	return err
 }
 
 // FindingMeta is the standalone-row data (id, triage state, anchored assets) the

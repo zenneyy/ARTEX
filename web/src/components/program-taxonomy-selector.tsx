@@ -10,7 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { api } from "@/lib/api";
-import type { PlatformTaxonomy } from "@/lib/types";
+import type { PlatformTaxonomy, ReportLanguage } from "@/lib/types";
 
 let cachedTaxonomies: PlatformTaxonomy[] | null = null;
 let inflightTaxonomies: Promise<PlatformTaxonomy[]> | null = null;
@@ -87,7 +87,14 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
         { id: "high", label: "Severe", shortLabel: "P2", tier: "P2", dotClass: "bg-orange-500", bugcrowdCat: "P2" },
         { id: "medium", label: "Moderate", shortLabel: "P3", tier: "P3", dotClass: "bg-amber-500", bugcrowdCat: "P3" },
         { id: "low", label: "Low", shortLabel: "P4", tier: "P4", dotClass: "bg-blue-500", bugcrowdCat: "P4" },
-        { id: "info", label: "Informational", shortLabel: "P5", tier: "P5", dotClass: "bg-slate-400", bugcrowdCat: "P5" },
+        {
+          id: "info",
+          label: "Informational",
+          shortLabel: "P5",
+          tier: "P5",
+          dotClass: "bg-slate-400",
+          bugcrowdCat: "P5",
+        },
       ];
       return {
         title: "Bugcrowd VRT 优先级（勾选允许提交的 P1–P5，与下方 VRT 分类同步）",
@@ -98,12 +105,18 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
           { label: "P1–P3", ids: ["critical", "high", "medium"] },
           { label: "P1–P4", ids: ["critical", "high", "medium", "low"] },
         ],
-        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5",
+        gridClass: "flex flex-wrap gap-1.5",
       };
     }
     case "intigriti": {
       const options: SeverityOption[] = [
-        { id: "exceptional", label: "Exceptional", shortLabel: "Exceptional", tier: "9.5–10.0", dotClass: "bg-fuchsia-600" },
+        {
+          id: "exceptional",
+          label: "Exceptional",
+          shortLabel: "Exceptional",
+          tier: "9.5–10.0",
+          dotClass: "bg-fuchsia-600",
+        },
         { id: "critical", label: "Critical", shortLabel: "Critical", tier: "9.0–9.4", dotClass: "bg-red-500" },
         { id: "high", label: "High", shortLabel: "High", tier: "7.0–8.9", dotClass: "bg-orange-500" },
         { id: "medium", label: "Medium", shortLabel: "Medium", tier: "4.0–6.9", dotClass: "bg-amber-500" },
@@ -119,7 +132,7 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
           { label: "Medium+ (4.0–10.0)", ids: ["exceptional", "critical", "high", "medium"] },
           { label: "Low+ (0.1–10.0)", ids: ["exceptional", "critical", "high", "medium", "low"] },
         ],
-        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-6",
+        gridClass: "flex flex-wrap gap-1.5",
       };
     }
     case "yeswehack": {
@@ -139,7 +152,7 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
           { label: "Medium+ (4.0–10.0)", ids: ["critical", "high", "medium"] },
           { label: "Low+ (0.1–10.0)", ids: ["critical", "high", "medium", "low"] },
         ],
-        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5",
+        gridClass: "flex flex-wrap gap-1.5",
       };
     }
     case "hackerone": {
@@ -159,7 +172,7 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
           { label: "Medium+ (4.0–10.0)", ids: ["critical", "high", "medium"] },
           { label: "Low+ (0.1–10.0)", ids: ["critical", "high", "medium", "low"] },
         ],
-        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5",
+        gridClass: "flex flex-wrap gap-1.5",
       };
     }
     default: {
@@ -179,7 +192,7 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
           { label: "Medium+", ids: ["critical", "high", "medium"] },
           { label: "Low+", ids: ["critical", "high", "medium", "low"] },
         ],
-        gridClass: "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5",
+        gridClass: "flex flex-wrap gap-1.5",
       };
     }
   }
@@ -187,16 +200,10 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
 
 export function formatPlatformSeveritySummary(platform: string | undefined, severities: string[]): string {
   const cfg = getPlatformSeverityConfig(platform);
-  return severities
-    .map((id) => cfg.options.find((o) => o.id === id)?.shortLabel ?? id)
-    .join("/");
+  return severities.map((id) => cfg.options.find((o) => o.id === id)?.shortLabel ?? id).join("/");
 }
 
-export function deriveAllowedSeverities(
-  allowed?: string[],
-  minReportSeverity?: string,
-  platform?: string,
-): string[] {
+export function deriveAllowedSeverities(allowed?: string[], minReportSeverity?: string, platform?: string): string[] {
   const isInti = (platform ?? "").trim().toLowerCase() === "intigriti";
   if (allowed && allowed.length > 0) {
     return allowed;
@@ -228,6 +235,7 @@ export interface ProgramTaxonomyValue {
   allowedSeverities: string[];
   excludedVulnClasses: string;
   strictTaxonomy: boolean;
+  reportLanguage?: ReportLanguage | "";
 }
 
 export function ProgramTaxonomySelector({
@@ -254,10 +262,7 @@ export function ProgramTaxonomySelector({
 
   const plat = value.platform.trim().toLowerCase();
   const sevConfig = React.useMemo(() => getPlatformSeverityConfig(plat), [plat]);
-  const activeTax = React.useMemo(
-    () => taxonomies.find((t) => t.platform === plat) ?? null,
-    [taxonomies, plat],
-  );
+  const activeTax = React.useMemo(() => taxonomies.find((t) => t.platform === plat) ?? null, [taxonomies, plat]);
 
   function syncBugcrowdCategoriesFromSeverities(sevs: string[]): string[] {
     return sevs.map((id) => BUGCROWD_SEV_TO_CAT[id]).filter(Boolean);
@@ -269,15 +274,22 @@ export function ProgramTaxonomySelector({
     const nextCfg = getPlatformSeverityConfig(nextPlat);
     const nextSevs = [...nextCfg.defaultSelected];
     const defaultCats =
-      nextPlat === "bugcrowd"
-        ? syncBugcrowdCategoriesFromSeverities(nextSevs)
-        : (found?.default_selected_ids ?? []);
+      nextPlat === "bugcrowd" ? syncBugcrowdCategoriesFromSeverities(nextSevs) : (found?.default_selected_ids ?? []);
+    const isBounty = ["bugcrowd", "hackerone", "intigriti", "yeswehack"].includes(nextPlat);
+    const prevWasBounty = ["bugcrowd", "hackerone", "intigriti", "yeswehack"].includes(plat);
+    let nextLang = value.reportLanguage ?? "";
+    if (isBounty && !nextLang) {
+      nextLang = "en";
+    } else if (!isBounty && prevWasBounty && value.reportLanguage === "en") {
+      nextLang = "";
+    }
     onChange({
       ...value,
       platform: nextPlatform,
       allowedTaxonomyCategories: defaultCats,
       allowedSeverities: nextSevs,
       strictTaxonomy: !!found,
+      reportLanguage: nextLang,
     });
     setExpandedCat(null);
   }
@@ -285,9 +297,7 @@ export function ProgramTaxonomySelector({
   function applySeverities(nextSet: Set<string>) {
     const ordered = sevConfig.options.map((o) => o.id).filter((k) => nextSet.has(k));
     const nextCats =
-      plat === "bugcrowd"
-        ? syncBugcrowdCategoriesFromSeverities(ordered)
-        : value.allowedTaxonomyCategories;
+      plat === "bugcrowd" ? syncBugcrowdCategoriesFromSeverities(ordered) : value.allowedTaxonomyCategories;
     onChange({
       ...value,
       allowedSeverities: ordered,
@@ -314,9 +324,7 @@ export function ProgramTaxonomySelector({
     }
     const nextCats = Array.from(set);
     if (plat === "bugcrowd") {
-      const sevSet = new Set(
-        nextCats.map((c) => BUGCROWD_CAT_TO_SEV[c.toUpperCase()]).filter(Boolean),
-      );
+      const sevSet = new Set(nextCats.map((c) => BUGCROWD_CAT_TO_SEV[c.toUpperCase()]).filter(Boolean));
       const orderedSevs = sevConfig.options.map((o) => o.id).filter((k) => sevSet.has(k));
       onChange({
         ...value,
@@ -331,22 +339,32 @@ export function ProgramTaxonomySelector({
     });
   }
 
-  const validSelectedCount = sevConfig.options.filter((o) =>
-    value.allowedSeverities.includes(o.id),
-  ).length;
+  const validSelectedCount = sevConfig.options.filter((o) => value.allowedSeverities.includes(o.id)).length;
 
   return (
     <div className="space-y-3 rounded-md border bg-muted/20 p-3">
-      <div className={`grid gap-2 ${compact ? "sm:grid-cols-2" : "sm:grid-cols-2"}`}>
+      <div className={`grid gap-2 ${compact ? "sm:grid-cols-3" : "sm:grid-cols-3"}`}>
         <label className="flex flex-col gap-1 text-xs">
           <span className="text-muted-foreground">众测平台 / VRT 体系</span>
           <NativeSelect value={value.platform} onChange={(e) => handlePlatformChange(e.target.value)}>
-            <NativeSelectOption value="">未指定</NativeSelectOption>
+            <NativeSelectOption value="">未指定（内部通用报告）</NativeSelectOption>
             <NativeSelectOption value="yeswehack">YesWeHack</NativeSelectOption>
             <NativeSelectOption value="bugcrowd">Bugcrowd (VRT P1–P5)</NativeSelectOption>
             <NativeSelectOption value="intigriti">Intigriti</NativeSelectOption>
             <NativeSelectOption value="hackerone">HackerOne</NativeSelectOption>
             <NativeSelectOption value="other">其他</NativeSelectOption>
+          </NativeSelect>
+        </label>
+
+        <label className="flex flex-col gap-1 text-xs">
+          <span className="text-muted-foreground">报告输出语言 (Report Language)</span>
+          <NativeSelect
+            value={value.reportLanguage ?? ""}
+            onChange={(e) => onChange({ ...value, reportLanguage: e.target.value as ReportLanguage | "" })}
+          >
+            <NativeSelectOption value="">自动（众测平台默认 English · 内部默认中文）</NativeSelectOption>
+            <NativeSelectOption value="en">English (Bug Bounty / Triage Standard)</NativeSelectOption>
+            <NativeSelectOption value="zh">中文（专业渗透测试 / 分诊报告）</NativeSelectOption>
           </NativeSelect>
         </label>
 
@@ -363,7 +381,7 @@ export function ProgramTaxonomySelector({
       {/* Platform-native individually checkable severity cards */}
       <div className="space-y-2 border-t pt-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-xs font-medium">
+          <div className="flex items-center gap-1.5 font-medium text-xs">
             <span>{sevConfig.title}</span>
             <Badge variant="secondary" className="text-[11px]">
               {validSelectedCount === 0
@@ -405,23 +423,20 @@ export function ProgramTaxonomySelector({
           </div>
         </div>
 
-        <div className={`grid gap-1.5 ${sevConfig.gridClass}`}>
+        <div className={sevConfig.gridClass}>
           {sevConfig.options.map((opt) => {
             const checked = value.allowedSeverities.includes(opt.id);
             return (
               <label
                 key={opt.id}
-                className={`flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-2 text-xs transition-colors ${
-                  checked
-                    ? "border-primary/60 bg-primary/5 font-medium"
-                    : "bg-background/80 hover:bg-muted/40"
+                className={`flex shrink-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-md border px-2.5 py-2 text-xs transition-colors ${
+                  checked ? "border-primary/60 bg-primary/5 font-medium" : "bg-background/80 hover:bg-muted/40"
                 }`}
               >
                 <Checkbox checked={checked} onCheckedChange={() => toggleSeverity(opt.id)} />
                 <span className={`size-2 shrink-0 rounded-full ${opt.dotClass}`} />
-                <span className="truncate">
-                  {opt.label}{" "}
-                  <span className="font-mono text-[11px] text-muted-foreground">[{opt.tier}]</span>
+                <span className="whitespace-nowrap">
+                  {opt.label} <span className="font-mono text-[11px] text-muted-foreground">[{opt.tier}]</span>
                 </span>
               </label>
             );
@@ -441,7 +456,7 @@ export function ProgramTaxonomySelector({
       {activeTax && (
         <div className="space-y-2 border-t pt-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 text-xs font-medium">
+            <div className="flex items-center gap-1.5 font-medium text-xs">
               <ShieldCheckIcon className="size-3.5 text-primary" />
               <span>{activeTax.display_name} 可选分类（报告仅允许从已勾选分类中选取）</span>
               <Badge variant="secondary" className="text-[11px]">
@@ -457,9 +472,7 @@ export function ProgramTaxonomySelector({
                 onClick={() => {
                   const nextCats = activeTax.default_selected_ids ?? activeTax.categories.map((c) => c.id);
                   if (plat === "bugcrowd") {
-                    const sevSet = new Set(
-                      nextCats.map((c) => BUGCROWD_CAT_TO_SEV[c.toUpperCase()]).filter(Boolean),
-                    );
+                    const sevSet = new Set(nextCats.map((c) => BUGCROWD_CAT_TO_SEV[c.toUpperCase()]).filter(Boolean));
                     onChange({
                       ...value,
                       allowedTaxonomyCategories: nextCats,
@@ -523,7 +536,7 @@ export function ProgramTaxonomySelector({
                     </label>
                     <button
                       type="button"
-                      className="text-muted-foreground hover:text-foreground inline-flex items-center gap-0.5 text-[11px]"
+                      className="inline-flex items-center gap-0.5 text-[11px] text-muted-foreground hover:text-foreground"
                       onClick={() => setExpandedCat(isOpen ? null : cat.id)}
                       title="查看该分类包含的条目"
                     >
@@ -534,7 +547,11 @@ export function ProgramTaxonomySelector({
                   {isOpen && (
                     <ul className="mt-2 max-h-32 space-y-0.5 overflow-y-auto border-t pt-1.5 font-mono text-[11px] text-muted-foreground">
                       {cat.entries.map((e, idx) => (
-                        <li key={`${cat.id}-${idx}`} className="truncate" title={e.cwe ? `${e.name} — ${e.cwe}` : e.name}>
+                        <li
+                          key={`${cat.id}-${idx}`}
+                          className="truncate"
+                          title={e.cwe ? `${e.name} — ${e.cwe}` : e.name}
+                        >
                           {e.cwe && !e.name.includes(e.cwe) ? `${e.name} — ${e.cwe}` : e.name}
                         </li>
                       ))}
@@ -559,7 +576,10 @@ export function ProgramTaxonomySelector({
               <Badge variant="outline" className="text-[10px]">
                 Bugcrowd VRT
               </Badge>
-              <span>研究者表单采用 VRT（P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational）；CVSS 3.1 仅用于内部影响核验</span>
+              <span>
+                研究者表单采用 VRT（P1 Critical / P2 Severe / P3 Moderate / P4 Low / P5 Informational）；CVSS 3.1
+                仅用于内部影响核验
+              </span>
             </div>
           )}
 
@@ -568,7 +588,10 @@ export function ProgramTaxonomySelector({
               <Badge variant="outline" className="text-[10px]">
                 Intigriti CVSS 3.1 强校验
               </Badge>
-              <span>None (0.0) · Low (0.1–3.9) · Medium (4.0–6.9) · High (7.0–8.9) · Critical (9.0–9.4) · Exceptional (9.5–10.0)</span>
+              <span>
+                None (0.0) · Low (0.1–3.9) · Medium (4.0–6.9) · High (7.0–8.9) · Critical (9.0–9.4) · Exceptional
+                (9.5–10.0)
+              </span>
             </div>
           )}
 

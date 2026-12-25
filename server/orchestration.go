@@ -11,6 +11,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -545,38 +546,112 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 // task-agnostic, so this host tool needs no task_id / exploration store.
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
-		"为已登记的漏洞写入/更新【详细报告】(Markdown 全文,整段覆盖旧内容)。finding_id 传 report_finding 返回的那个 id(\"finding recorded: <id>\" 里的数字)。报告建议包含:漏洞概述、影响与危害、复现步骤、证据/PoC、修复建议。",
+		"为已登记的漏洞写入/更新【详细报告正文】(Markdown 正文直接从 ## Executive Summary / ## 漏洞概述 开始，止步于 Remediation Guidance / 修复建议；严禁在正文写入评分卡表/内部标记/root_cause_key/原始证据堆砌)。平台与分诊元数据请通过本工具的结构化参数单独传入。finding_id 传 report_finding 返回的 id。",
 		objSchema(map[string]any{
-			"finding_id":       map[string]any{"type": "integer", "description": "目标漏洞 id(report_finding 返回的 id)"},
-			"report":           strParam("详细报告全文,Markdown 格式"),
+			"finding_id":       map[string]any{"type": "integer", "description": "目标漏洞 id(report_finding 返回的 finding_node_id 或 finding_id)"},
+			"report":           strParam("干净的 8 节通用渗透测试/赏金报告正文（Markdown，EN 从 `## Executive Summary` 开始，ZH 从 `## 漏洞概述` 开始）"),
 			"evidence_version": map[string]any{"type": "integer", "description": "get_finding_traffic 返回的证据 version；用于防止报告覆盖新的证据变更"},
+			"report_lang":      strParam("报告语言（en 或 zh；应与任务 ProgramProfile.report_language 一致）"),
+			"title":            strParam("规范化的漏洞提交标题"),
+			"severity":         strParam("按平台标尺校准后的内部严重度（critical|high|medium|low|info）"),
+			"taxonomy_entry":   strParam("严格匹配的平台分类 / Bugcrowd VRT 条目，如 Broken Access Control > IDOR"),
+			"vulnerable_part":  strParam("平台受影响组件位置（如 API Endpoint / Parameter / Header / Mobile IPC）"),
+			"cvss_vector":      strParam("FIRST CVSS v3.1 向量，如 CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:N/A:N"),
+			"cwe_id":           strParam("CWE 编号，如 CWE-639"),
+			"metric_rationale": strParam("CVSS/VRT 评分依据（将保存在平台外置助手面板中，不混入对外正文）"),
+			"target_endpoint":  strParam("受影响 URL / 组件 / 路由"),
+			"http_method":      strParam("HTTP 方法或传输方式（GET/POST/PUT/GraphQL/Intent 等）"),
+			"parameter":        strParam("攻击者可控参数或入口名"),
+			"preconditions":    strParam("所需前置权限与环境条件（如 None (unauthenticated) / Low-privileged user account）"),
 		}, "finding_id", "report"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				EvidenceVersion *int64          `json:"evidence_version"`
 				FindingID       json.RawMessage `json:"finding_id"`
 				Report          string          `json:"report"`
+				ReportLang      string          `json:"report_lang"`
+				Title           string          `json:"title"`
+				Severity        string          `json:"severity"`
+				TaxonomyEntry   string          `json:"taxonomy_entry"`
+				VulnerablePart  string          `json:"vulnerable_part"`
+				CVSSVector      string          `json:"cvss_vector"`
+				CWEID           string          `json:"cwe_id"`
+				MetricRationale string          `json:"metric_rationale"`
+				TargetEndpoint  string          `json:"target_endpoint"`
+				HTTPMethod      string          `json:"http_method"`
+				Parameter       string          `json:"parameter"`
+				Preconditions   string          `json:"preconditions"`
 			}
 			_ = json.Unmarshal(in, &a)
 			nodeID := parseProfileID(a.FindingID) // 复用「数字或数字字符串」解析
 			if nodeID <= 0 {
 				return actool.Errorf("finding_id 无效"), nil
 			}
-			if f, ferr := s.m.pg.GetFindingByIDOrNodeID(ctx, nodeID); ferr == nil && f != nil && f.TaskID != nil && *f.TaskID > 0 {
-				if pp, found, perr := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(*f.TaskID, 10)); perr == nil && found && pp != nil && !pp.IsZero() {
-					if issues := db.ValidateReportAgainstTaxonomy(pp, a.Report); len(issues) > 0 {
-						return actool.Errorf("报告未通过平台 VRT/分类规范校验，请修正后重新调用 update_finding_report：\n- " + strings.Join(issues, "\n- ")), nil
-					}
+			f, ferr := s.m.pg.GetFindingByIDOrNodeID(ctx, nodeID)
+			var pp *db.ProgramProfile
+			var artNames map[int64]string
+			if ferr == nil && f != nil && f.TaskID != nil && *f.TaskID > 0 {
+				taskIDStr := strconv.FormatInt(*f.TaskID, 10)
+				artNames = s.reportArtifactNames(taskIDStr)
+				if profile, found, perr := s.m.pg.GetTaskProgramProfile(taskIDStr); perr == nil && found && profile != nil && !profile.IsZero() {
+					pp = profile
 				}
 			}
-			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
+			cleanReport := db.SanitizeReportBody(a.Report, artNames)
+			lang := report.ResolveLang(a.ReportLang, pp, f)
+			vec := db.ExtractCVSS31Vector(a.CVSSVector)
+			var cvssScore float64
+			platformName := ""
+			if pp != nil {
+				platformName = pp.Platform
+			}
+			if vec != "" {
+				if res, cerr := db.ParseAndScoreCVSS31(vec, platformName); cerr == nil && res != nil {
+					cvssScore = res.Score
+				}
+			}
+			meta := db.ReportStructuredMeta{
+				Title:           strings.TrimSpace(a.Title),
+				Severity:        strings.ToLower(strings.TrimSpace(a.Severity)),
+				TaxonomyEntry:   strings.TrimSpace(a.TaxonomyEntry),
+				VulnerablePart:  strings.TrimSpace(a.VulnerablePart),
+				CVSSVector:      vec,
+				CWEID:           strings.TrimSpace(a.CWEID),
+				MetricRationale: strings.TrimSpace(a.MetricRationale),
+				TargetEndpoint:  strings.TrimSpace(a.TargetEndpoint),
+				HTTPMethod:      strings.TrimSpace(a.HTTPMethod),
+				Parameter:       strings.TrimSpace(a.Parameter),
+				Preconditions:   strings.TrimSpace(a.Preconditions),
+				ReportLang:      lang,
+			}
+			if issues := db.ValidateUniversalTriageReport(pp, cleanReport, lang, &meta, f); len(issues) > 0 {
+				return actool.Errorf("报告未通过结构化质量/语言/平台规范校验，请修正后重新调用 update_finding_report：\n- " + strings.Join(issues, "\n- ")), nil
+			}
+			if patchErr := s.m.pg.UpdateFindingMetadataByNodeID(ctx, nodeID, db.FindingMetadataPatch{
+				Title:          meta.Title,
+				Severity:       meta.Severity,
+				CVSSVector:     meta.CVSSVector,
+				CVSSScore:      cvssScore,
+				CWEID:          meta.CWEID,
+				TaxonomyEntry:  meta.TaxonomyEntry,
+				TargetEndpoint: meta.TargetEndpoint,
+				HTTPMethod:     meta.HTTPMethod,
+				Parameter:      meta.Parameter,
+				VulnerablePart: meta.VulnerablePart,
+				Preconditions:  meta.Preconditions,
+				TriageReason:   meta.MetricRationale,
+				ReportLang:     lang,
+			}); patchErr != nil {
+				log.Printf("[reporter] finding=%d 结构化元数据更新警告: %v", nodeID, patchErr)
+			}
+			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, cleanReport, a.EvidenceVersion)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			if n == 0 {
 				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(先用 report_finding 登记)", nodeID)), nil
 			}
-			return actool.Text(fmt.Sprintf("finding %d report updated (%d chars)", nodeID, len(a.Report))), nil
+			return actool.Text(fmt.Sprintf("finding %d report updated (lang=%s, %d chars)", nodeID, lang, len(cleanReport))), nil
 		})
 }
 

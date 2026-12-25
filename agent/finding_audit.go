@@ -223,6 +223,47 @@ func evaluateProofConsistency(c findingAuditCandidate, taxRes *db.TaxonomyResolu
 			hint
 	}
 
+	// 5. IDOR / Info-Disclosure Sensitivity Gate: prevent P5 / non-sensitive metadata (user_name,
+	// org/school, team, display flags) from being over-claimed as View Sensitive Information (P1–P3 / Medium+).
+	isSensitiveDataClaim := (strings.Contains(claimText, "view sensitive information") ||
+		strings.Contains(claimText, "sensitive data exposure") ||
+		strings.Contains(claimText, "pii") ||
+		((strings.Contains(claimText, "idor") || strings.Contains(claimText, "info_disclosure")) &&
+			(strings.EqualFold(c.Severity, db.SeverityCritical) || strings.EqualFold(c.Severity, db.SeverityHigh) || strings.EqualFold(c.Severity, db.SeverityMedium)))) &&
+		!strings.Contains(claimText, "view non-sensitive information")
+	if isSensitiveDataClaim {
+		hasNonSensitiveMeta := regexp.MustCompile(`(?i)\b(?:user_name|user_orgs|user_team|user_trained_status|user_is_student|display_name|avatar|bio)\b`).MatchString(evText)
+		hasSensitivePIIOrWrite := regexp.MustCompile(`(?i)\b(?:email|e-mail|phone|mobile|address|ssn|passport|birth|dob|iban|credit_card|card_number|invoice|payment|balance|salary|medical|password|passwd|secret|token|api_key|accesskey|private_key|private_message|admin|modify|updated|deleted|written|write|overwrite|union\s+select|root:x:0:0|uid=0)\b`).MatchString(evText) ||
+			strings.Contains(evLow, "not public") || strings.Contains(evLow, "非公开") || strings.Contains(evLow, "private") || strings.Contains(evLow, "身份证") || strings.Contains(evLow, "手机号")
+		if hasNonSensitiveMeta && !hasSensitivePIIOrWrite && !hasProofRoleTrafficRef(c.TrafficRefs) {
+			return "needs_verification", false,
+				"证据仅展示普通用户元数据（如用户名/组织/团队/培训或学生标记），未证明包含私密 PII（邮箱/手机/地址/凭据/财务）或非公开状态对比，不得高估为 Sensitive Information (P3/Medium+)",
+				"若存在真实私密 PII 字段或页面权限对照请写入 evidence；若仅属公开/非敏感元数据，请按 Bugcrowd VRT P5 `View Non-Sensitive Information` 如实定级或降级记录到 record_fact"
+		}
+	}
+
+	// 6. IDOR Enumeration / AT:N Proof Gate: prevent single-opaque-ID lookup claims from claiming
+	// Iterable (P1-P3) or AT:N without multi-ID or listing/leak proof.
+	if (strings.Contains(claimText, "iterable object identifier") || strings.Contains(claimText, "idor")) &&
+		!strings.Contains(claimText, "view non-sensitive information") &&
+		!reUUIDNonIterableProof.MatchString(evText) &&
+		(strings.EqualFold(c.Severity, db.SeverityCritical) || strings.EqualFold(c.Severity, db.SeverityHigh) || strings.EqualFold(c.Severity, db.SeverityMedium)) {
+		cleanedIDScan := regexp.MustCompile(`(?i)\bHTTP/\d(?:\.\d)?\b|/v\d+(?:/|\b)`).ReplaceAllString(evText, " ")
+		idHits := regexp.MustCompile(`(?i)(?:\b(?:id|user_id|account_id|invoice_id|draft_id|order_id|q)\s*[:=]\s*\d+\b|/\d{1,12}\b)`).FindAllString(cleanedIDScan, 6)
+		uniqueIDs := map[string]bool{}
+		for _, h := range idHits {
+			uniqueIDs[strings.ToLower(strings.TrimSpace(h))] = true
+		}
+		hasMultiOrLeak := len(uniqueIDs) >= 2 ||
+			len(c.TrafficRefs) >= 2 ||
+			regexp.MustCompile(`(?i)(?:sequential|enumerat|adjacent|iterable|account\s+a.*account\s+b|user\s+a.*user\s+b|账号\s*a.*账号\s*b|用户\s*a.*用户\s*b|/list|/search|/users|measurement\s+data)`).MatchString(evText)
+		if !hasMultiOrLeak && strings.Contains(claimText, "iterable") {
+			return "needs_verification", false,
+				"申报 Iterable Object Identifiers 缺少可枚举性证明：仅演示单一静态 ID 且未展示至少两个跨对象 ID、列表接口或公开 ID 泄露源（复核时易被按 AT:P 降级）",
+				"补充至少第二个跨账号/相邻 ID 查询对比或列表/公开泄露接口证明可枚举性后再上报，否则请按 Complex Object Identifiers (P4) 处理"
+		}
+	}
+
 	return "", false, "", ""
 }
 
@@ -304,6 +345,14 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 			rep.CVSS = res
 			if scoringMode == db.ScoringModeCVSS31 || taxRes == nil || taxRes.CanonicalSeverity == "" {
 				effectiveSev = res.InternalSeverity
+			}
+			// Enforce conservative CVSS over-claim prevention on CVSS-scored platforms (or explicit CVSS checks).
+			if overclaims := db.AssessCVSSOverclaimRisks(res, c.VulnClass, c.Name, c.Summary, c.Evidence); len(overclaims) > 0 {
+				rep.Verdict = "needs_verification"
+				rep.Score = 35
+				rep.Reasons = append(rep.Reasons, overclaims...)
+				rep.RecommendedAction = "请按实测条件修正 CVSS 3.1 向量或补充对应可复现非特权/远程实证（避免 AV:N/PR:N/S:C/C:H 虚高被驳回）"
+				return rep
 			}
 		}
 	}
@@ -675,6 +724,13 @@ func (t *ToolSet) triageFinding() actool.CoreTool {
 			return actool.Errorf(fmt.Sprintf("未找到 finding #%d", f.ID)), nil
 		}
 		guard.RecordSecurityEvent("finding_triage", "info", fmt.Sprintf("finding_id=%d from=%s to=%s by=%s reason=%q", f.ID, from, status, t.worker, reason))
+		if rr, ok := t.findingAuditor.(interface {
+			SetFindingTriageReason(context.Context, int64, string) error
+		}); ok {
+			_ = rr.SetFindingTriageReason(ctx, f.ID, reason)
+		} else if pg := t.toolPG(); pg != nil {
+			_ = pg.SetFindingTriageReason(ctx, f.ID, reason)
+		}
 		if t.ts != nil {
 			summary := fmt.Sprintf("漏洞分诊 #%d（node #%v）: %s -> %s", f.ID, f.NodeID, from, status)
 			if _, aErr := t.ts.AppendActivity(db.Activity{

@@ -2609,6 +2609,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"evidence":         str("证据/PoC 文本"),
 		"taxonomy_entry":   str("当任务配置了 Bugcrowd/YesWeHack/Intigriti 平台分类时必填：由 lookup_platform_taxonomy 返回的精确官方条目名（例如 Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > Modify Sensitive Information(Iterable Object Identifiers) 或 IDOR (Insecure Direct Object Reference)）"),
 		"cvss_vector":      str("推荐填写（YesWeHack/Intigriti/HackerOne 必填）：官方 FIRST.org CVSS 3.1 基础向量（如 CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N）；C:N/I:N/A:N（0.0）将自动隔离。Bugcrowd 等 taxonomy_priority 平台以 VRT 规范优先级为准，不可用 CVSS 抬升 P4/P5"),
+		"cwe_id":           str("可选：CWE 编号（如 CWE-639）"),
+		"target_endpoint":  str("可选：受影响完整 URL / API 路径 / Android 组件 / Cloud 资源"),
+		"http_method":      str("可选：HTTP 方法或传输方式（GET/POST/PUT/Binder/...）"),
+		"parameter":        str("可选：受控参数名或字段路径（如 q / invoice_id）"),
+		"vulnerable_part":  str("可选（YesWeHack 建议填写）：13 选 1 受影响部位（如 GET Parameter / POST Parameter / Path / Header / Cookie / Others）"),
+		"preconditions":    str("可选：利用前置条件与鉴权要求（无则填 None (Unauthenticated)）"),
 		"root_cause_key":   str("可选：跨端点标识同一根因的稳定短标识"),
 		"evidence_hint_id": idp("可选：本任务中对应此漏洞的提示节点 ID，自动携带其结构化 traffic_refs；不能引用继承提示或其他漏洞的提示"),
 		"traffic_refs": map[string]any{"type": "array", "description": "可选；HTTP/HTTPS 漏洞先检索并逐条核实请求/响应确实支持漏洞结论，再按复现顺序填写真实 ID。TCP 等非 HTTP 漏洞、未采集或找不到确切记录时省略或传 []，不阻止上报；可在 evidence 说明原因并提供其他可验证证据。不要猜测 ID、按域名/时间推定关联或仅为补包重复探测。用途 baseline 正常对照 / proof 漏洞证明 / verification 补充验证 / supporting 辅助证据。",
@@ -2618,6 +2624,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			VulnClass, Name, Severity, Summary, Evidence string
 			TaxonomyEntry                                string            `json:"taxonomy_entry"`
 			CVSSVector                                   string            `json:"cvss_vector"`
+			CWEID                                        string            `json:"cwe_id"`
+			TargetEndpoint                               string            `json:"target_endpoint"`
+			HTTPMethod                                   string            `json:"http_method"`
+			Parameter                                    string            `json:"parameter"`
+			VulnerablePart                               string            `json:"vulnerable_part"`
+			Preconditions                                string            `json:"preconditions"`
 			RootCauseKey                                 string            `json:"root_cause_key"`
 			IntentID                                     json.RawMessage   `json:"intent_id"`
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
@@ -2930,6 +2942,32 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				storedSummary = fmt.Sprintf("[Quarantined · %s] %s", quarantineReason, storedSummary)
 			}
 		}
+		resolvedTax := rawTaxEntry
+		if taxRes != nil && strings.TrimSpace(taxRes.Entry.Name) != "" {
+			resolvedTax = taxRes.Entry.Name
+		}
+		resolvedCWE := strings.TrimSpace(a.CWEID)
+		if resolvedCWE == "" && taxRes != nil && strings.TrimSpace(taxRes.Entry.CWE) != "" {
+			resolvedCWE = strings.TrimSpace(taxRes.Entry.CWE)
+		}
+		resolvedCVSSVec := strings.TrimSpace(rawVec)
+		var resolvedCVSSScore float64
+		if cvssRes != nil {
+			resolvedCVSSVec = cvssRes.Vector
+			resolvedCVSSScore = cvssRes.Score
+		}
+		resolvedAuditVerdict := ""
+		resolvedTriageReason := quarantineReason
+		if auditRep != nil {
+			resolvedAuditVerdict = auditRep.Verdict
+			if resolvedTriageReason == "" && len(auditRep.Reasons) > 0 {
+				resolvedTriageReason = strings.Join(auditRep.Reasons, "; ")
+			}
+		}
+		resolvedLang := db.ReportLangZH
+		if effProfile != nil {
+			resolvedLang = effProfile.EffectiveReportLanguage()
+		}
 		input := db.RecordFindingInput{
 			TaskID:               t.taskID,
 			ExplorationID:        t.ts.ID(),
@@ -2942,6 +2980,18 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			RootCauseKey:         a.RootCauseKey,
 			Worker:               t.worker,
 			AssetIDs:             pidList(a.AssetIDs),
+			Endpoint:             strings.TrimSpace(a.TargetEndpoint),
+			HTTPMethod:           strings.TrimSpace(a.HTTPMethod),
+			Parameter:            strings.TrimSpace(a.Parameter),
+			CVSSVector:           resolvedCVSSVec,
+			CVSSScore:            resolvedCVSSScore,
+			CWEID:                resolvedCWE,
+			TaxonomyEntry:        resolvedTax,
+			VulnerablePart:       strings.TrimSpace(a.VulnerablePart),
+			Preconditions:        strings.TrimSpace(a.Preconditions),
+			AuditVerdict:         resolvedAuditVerdict,
+			TriageReason:         resolvedTriageReason,
+			ReportLang:           resolvedLang,
 			CrossTaskNotifyDedup: t.CrossTaskNotifyDedup,
 			InitialStatus:        initialStatus,
 			SkipNotification:     quarantined,

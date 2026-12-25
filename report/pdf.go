@@ -32,7 +32,8 @@ func BuildTaskPDF(in TaskDocxInput) []byte {
 	items := append([]*db.DBFinding(nil), in.Findings...)
 	sortFindingsForExport(items)
 
-	blocks := buildTaskPDFBlocks(in, items, genAt)
+	lang := ResolveLang(in.Lang, in.ProgramProfile, items...)
+	blocks := buildTaskPDFBlocks(in, items, genAt, lang)
 
 	font, err := loadEmbeddedFont()
 	if err != nil {
@@ -47,7 +48,7 @@ func BuildTaskPDF(in TaskDocxInput) []byte {
 	for _, b := range blocks {
 		texts = append(texts, b.text)
 	}
-	texts = append(texts, "ARTEX 第 页 / 共 页 0123456789")
+	texts = append(texts, "ARTEX 第 页 / 共 | Page / 0123456789")
 	subset, err := font.subsetForText(texts)
 	if err != nil {
 		var plain []string
@@ -57,11 +58,12 @@ func BuildTaskPDF(in TaskDocxInput) []byte {
 		return renderLinesToPDF(plain)
 	}
 
-	return renderBlocksToPDF(blocks, subset)
+	return renderBlocksToPDF(blocks, subset, lang)
 }
 
 // BuildFindingPDF renders a single-finding PDF 1.4 deliverable with full CJK font support.
 func BuildFindingPDF(in FindingDocxInput) []byte {
+	lang := ResolveLang(in.Lang, in.ProgramProfile, in.Finding)
 	if in.Finding == nil {
 		return BuildTaskPDF(TaskDocxInput{
 			Title:          "Single Finding Report",
@@ -69,25 +71,37 @@ func BuildFindingPDF(in FindingDocxInput) []byte {
 			GeneratedAt:    in.GeneratedAt,
 			Customer:       in.Customer,
 			Classification: in.Classification,
+			Lang:           lang,
+			ProgramProfile: in.ProgramProfile,
 		})
 	}
 	var retests map[int64][]*db.FindingRetest
 	if len(in.Retests) > 0 {
 		retests = map[int64][]*db.FindingRetest{in.Finding.ID: in.Retests}
 	}
+	defaultGoal := "单漏洞验证与复现交付报告"
+	if lang == db.ReportLangEN {
+		defaultGoal = "Single-finding security assessment and reproduction deliverable"
+	}
 	return BuildTaskPDF(TaskDocxInput{
 		Title:          findingTitle(in.Finding),
-		Goal:           nz(in.Finding.TaskDescription, "单漏洞验证与复现交付报告"),
+		Goal:           nz(in.Finding.TaskDescription, defaultGoal),
 		GeneratedAt:    in.GeneratedAt,
 		Findings:       []*db.DBFinding{in.Finding},
 		AssetNames:     in.AssetNameMap,
+		ArtifactNames:  in.ArtifactNames,
 		Retests:        retests,
 		Customer:       in.Customer,
 		Classification: in.Classification,
+		Lang:           lang,
+		ProgramProfile: in.ProgramProfile,
 	})
 }
 
-func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time) []pdfStyledLine {
+func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time, lang string) []pdfStyledLine {
+	lp := getLangPack(lang)
+	isBounty := in.ProgramProfile != nil && in.ProgramProfile.IsBountyPlatform()
+
 	var out []pdfStyledLine
 	addHeading := func(size float64, text string, ruleAbove bool) {
 		out = append(out, pdfStyledLine{
@@ -113,30 +127,38 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 		out = append(out, pdfStyledLine{text: "", fontSize: 9, spaceAfter: 5})
 	}
 
-	addHeading(15, fmt.Sprintf("ARTEX 渗透测试报告 — %s", nz(in.Title, "未命名任务")), false)
+	addHeading(15, fmt.Sprintf("ARTEX %s — %s", lp.DocTitlePrefix, nz(in.Title, lp.UnnamedTask)), false)
 	if cls := strings.TrimSpace(in.Classification); cls != "" {
-		addPara("密级标识: "+cls, 9.5, 0, 2)
+		addPara(lp.Classification+": "+cls, 9.5, 0, 2)
 	}
 	if cust := strings.TrimSpace(in.Customer); cust != "" {
-		addPara("委托方: "+cust, 9.5, 0, 2)
+		addPara(lp.Client+": "+cust, 9.5, 0, 2)
 	}
 	if tw := strings.TrimSpace(in.TestWindow); tw != "" {
-		addPara("测试窗口: "+tw, 9.5, 0, 2)
+		addPara(lp.TestWindow+": "+tw, 9.5, 0, 2)
 	}
-	addPara("生成时间: "+genAt.Format("2006-01-02 15:04:05"), 9.5, 0, 2)
+	addPara(lp.GeneratedAt+": "+FormatTimeUTC(genAt), 9.5, 0, 2)
 	if goal := strings.TrimSpace(in.Goal); goal != "" {
-		addPara("测试目标: "+goal, 9.5, 0, 4)
+		addPara(lp.TaskGoal+": "+goal, 9.5, 0, 4)
 	}
 
 	counts := map[string]int{}
 	for _, f := range items {
 		counts[strings.ToLower(nz(f.Severity, "info"))]++
 	}
-	addHeading(12, "一、执行摘要", true)
-	addPara(fmt.Sprintf(
-		"确认漏洞总数: %d （严重 %d / 高危 %d / 中危 %d / 低危 %d / 信息 %d）",
-		len(items), counts["critical"], counts["high"], counts["medium"], counts["low"], counts["info"],
-	), 9.5, 8, 3)
+	if lang == db.ReportLangEN {
+		addHeading(12, "1. Executive Summary", true)
+		addPara(fmt.Sprintf(
+			"Confirmed Findings: %d (Critical %d / High %d / Medium %d / Low %d / Info %d)",
+			len(items), counts["critical"], counts["high"], counts["medium"], counts["low"], counts["info"],
+		), 9.5, 8, 3)
+	} else {
+		addHeading(12, "一、执行摘要", true)
+		addPara(fmt.Sprintf(
+			"确认漏洞总数: %d （严重 %d / 高危 %d / 中危 %d / 低危 %d / 信息 %d）",
+			len(items), counts["critical"], counts["high"], counts["medium"], counts["low"], counts["info"],
+		), 9.5, 8, 3)
+	}
 
 	if len(in.AssetCounts) > 0 {
 		types := make([]string, 0, len(in.AssetCounts))
@@ -146,52 +168,63 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 		sort.Strings(types)
 		var parts []string
 		for _, k := range types {
-			parts = append(parts, fmt.Sprintf("%s %d", k, in.AssetCounts[k]))
+			parts = append(parts, fmt.Sprintf("%s %d", assetTypeLabel(k, lang), in.AssetCounts[k]))
 		}
-		addPara("纳管资产统计: "+strings.Join(parts, "、"), 9.5, 8, 4)
+		if lang == db.ReportLangEN {
+			addPara("Managed Assets: "+strings.Join(parts, ", "), 9.5, 8, 4)
+		} else {
+			addPara("纳管资产统计: "+strings.Join(parts, "、"), 9.5, 8, 4)
+		}
 	}
 
 	if len(in.Goals) > 0 {
 		met, total := GoalTally(in.Goals)
-		addHeading(12, "二、目标达成情况", true)
-		addPara(fmt.Sprintf("目标总数: %d；已达成: %d", total, met), 9.5, 8, 3)
+		addHeading(12, lp.GoalStatus, true)
+		addPara(fmt.Sprintf(lp.GoalsTotalMet, total, met), 9.5, 8, 3)
 		for i, g := range in.Goals {
-			mark := "未达成"
+			mark := lp.GoalUnmet
 			if g.Met() {
-				mark = "已达成"
+				mark = lp.GoalMet
 			}
 			line := fmt.Sprintf("%d. [%s] %s", i+1, mark, g.Text)
 			if strings.TrimSpace(g.Criteria) != "" {
-				line += "（验收标准: " + strings.TrimSpace(g.Criteria) + "）"
+				if lang == db.ReportLangEN {
+					line += " (" + lp.AcceptanceCriteria + ": " + strings.TrimSpace(g.Criteria) + ")"
+				} else {
+					line += "（" + lp.AcceptanceCriteria + ": " + strings.TrimSpace(g.Criteria) + "）"
+				}
 			}
 			addPara(line, 9.5, 10, 2)
 		}
 	}
 
 	if c := in.Coverage; c != nil {
-		addHeading(12, "三、测试覆盖与排除说明", true)
-		addPara(fmt.Sprintf(
-			"范围内资产: %d 个；已触达: %d 个；进行中: %d 个；确认漏洞: %d 个。",
-			c.Assets, c.Tested, c.InProgress, c.Findings,
-		), 9.5, 8, 3)
+		addHeading(12, lp.CoverageTitle, true)
+		addPara(fmt.Sprintf(lp.CoverageStatsFmt, c.Assets, c.Tested, c.InProgress, c.Findings), 9.5, 8, 3)
 		for _, row := range c.Rows {
 			addPara(fmt.Sprintf(
-				"- [%s / %s] 未测数量: %d | 样本: %s",
-				nz(row.Dimension, "-"), nz(row.AssetType, "-"), row.Untested, nz(row.Samples, "无"),
+				"- [%s / %s] %s: %d | %s: %s",
+				nz(row.Dimension, "-"), assetTypeLabel(nz(row.AssetType, "-"), lang),
+				lp.CoverageColUntested, row.Untested, lp.CoverageColSamples, nz(row.Samples, lp.None),
 			), 9, 12, 2)
 		}
 		if strings.TrimSpace(c.Note) != "" {
-			addPara("说明: "+strings.TrimSpace(c.Note), 9, 8, 4)
+			addPara(c.Note, 9, 8, 4)
 		}
 	}
 
-	addHeading(12, "四、漏洞发现明细", true)
+	addHeading(12, lp.FindingsDetailTitle, true)
 	if len(items) == 0 {
-		addPara("本次评估未确认有效漏洞。", 9.5, 8, 6)
+		addPara(lp.NoFindings, 9.5, 8, 6)
 	} else {
 		for idx, f := range items {
+			itemLang := lang
+			if in.Lang == "" {
+				itemLang = ResolveLang("", in.ProgramProfile, f)
+			}
+			itemLP := getLangPack(itemLang)
 			addHeading(10.5, fmt.Sprintf("%d. [%s] %s", idx+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f)), idx > 0)
-			meta := fmt.Sprintf("类别: %s | 状态: %s", nz(f.VulnClass, "未分类"), nz(f.Status, "pending"))
+			meta := fmt.Sprintf("%s: %s | %s: %s", itemLP.CategoryLabel, nz(f.VulnClass, itemLP.None), itemLP.StatusCol, triageStatusLabel(f.Status, itemLang))
 			if len(f.AssetIDs) > 0 && len(in.AssetNames) > 0 {
 				var assets []string
 				for _, aid := range f.AssetIDs {
@@ -200,23 +233,22 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 					}
 				}
 				if len(assets) > 0 {
-					meta += " | 影响资产: " + strings.Join(assets, ", ")
+					meta += " | " + itemLP.AssetsAffectedLabel + ": " + strings.Join(assets, ", ")
 				}
 			}
 			addPara(meta, 9, 8, 2)
-			if sum := strings.TrimSpace(f.Summary); sum != "" {
-				addPara("摘要: "+sum, 9, 8, 2)
+			cleanBody := RenderCleanFindingBody(f, in.ArtifactNames, itemLang)
+			if cleanBody != "" {
+				for _, ln := range strings.Split(clipPDF(cleanBody, 5500), "\n") {
+					addPara(ln, 9, 8, 1.5)
+				}
 			}
-			if ev := strings.TrimSpace(f.Evidence); ev != "" {
-				addPara("证据 / PoC:\n"+clipPDF(ev, 2400), 8.5, 14, 3)
-			}
-			if rep := strings.TrimSpace(f.Report); rep != "" {
-				addPara("详细分析:\n"+clipPDF(rep, 2400), 9, 8, 3)
-			}
-			if rts := in.Retests[f.ID]; len(rts) > 0 {
-				for _, rt := range rts {
-					ts := rt.CreatedAt.Format("2006-01-02 15:04")
-					addPara(fmt.Sprintf("复测记录 [%s] %s: %s", rt.Verdict, ts, strings.TrimSpace(rt.Notes)), 8.5, 14, 2)
+			if !isBounty {
+				if rts := in.Retests[f.ID]; len(rts) > 0 {
+					for _, rt := range rts {
+						ts := rt.CreatedAt.Format("2006-01-02 15:04")
+						addPara(fmt.Sprintf("%s [%s] %s: %s", itemLP.RetestSectionTitle, rt.Verdict, ts, strings.TrimSpace(rt.Notes)), 8.5, 14, 2)
+					}
 				}
 			}
 			addGap()
@@ -224,7 +256,7 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 	}
 
 	if len(in.AppendixAssets) > 0 {
-		addHeading(12, "五、附录：纳管资产清单", true)
+		addHeading(12, lp.AppendixTitle, true)
 		types := make([]string, 0, len(in.AppendixAssets))
 		for k := range in.AppendixAssets {
 			types = append(types, k)
@@ -232,13 +264,13 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 		sort.Strings(types)
 		for _, k := range types {
 			vals := in.AppendixAssets[k]
-			addPara(fmt.Sprintf("%s（%d 项）:", k, len(vals)), 9.5, 8, 2)
+			addPara(fmt.Sprintf("%s (%d):", assetTypeLabel(k, lang), len(vals)), 9.5, 8, 2)
 			limit := min(len(vals), 40)
 			for i := 0; i < limit; i++ {
 				addPara("- "+vals[i], 8.5, 16, 1)
 			}
 			if len(vals) > limit {
-				addPara(fmt.Sprintf("... 其余 %d 项已省略（完整列表见 DOCX/HTML 附件）", len(vals)-limit), 8.5, 16, 3)
+				addPara(fmt.Sprintf(lp.OmittedAssetsFmt, len(vals)-limit), 8.5, 16, 3)
 			}
 		}
 	}
@@ -246,7 +278,7 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 	return out
 }
 
-func renderBlocksToPDF(blocks []pdfStyledLine, subset *ttfSubset) []byte {
+func renderBlocksToPDF(blocks []pdfStyledLine, subset *ttfSubset, lang string) []byte {
 	const (
 		pageW    = 595.0
 		pageH    = 842.0
@@ -326,6 +358,9 @@ func renderBlocksToPDF(blocks []pdfStyledLine, subset *ttfSubset) []byte {
 		}
 		// Footer
 		footer := fmt.Sprintf("ARTEX | 第 %d / %d 页", pIdx+1, totalPages)
+		if lang == db.ReportLangEN {
+			footer = fmt.Sprintf("ARTEX | Page %d / %d", pIdx+1, totalPages)
+		}
 		sb.WriteString("q\n0.45 0.48 0.55 rg\nBT\n")
 		fmt.Fprintf(&sb, "/F1 8.50 Tf\n1 0 0 1 %.2f %.2f Tm\n", marginL, 32.0)
 		sb.WriteString(subset.encodePDFHex(footer))

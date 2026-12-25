@@ -238,3 +238,59 @@ func cvss31PlatformRating(score float64, platform string) (string, string) {
 		return fmt.Sprintf("%s (%.1f)", r, score), internal
 	}
 }
+
+var (
+	reLocalADBOrIPCEvidence = regexp.MustCompile(`(?i)\b(?:adb\s+shell|content\s+query|content\s+update|am\s+start|binder|content://|localhost|127\.0\.0\.1)\b`)
+	reRemoteHTTPEvidence    = regexp.MustCompile(`(?i)\bhttps?://(?:[^/\s:]+)(?::\d+)?/`)
+	reRootOrSuInPoC         = regexp.MustCompile(`(?i)(?:^|\s)(?:su\s+\d+|su\s+-c|sudo\s+)`)
+	reAuthTokenInPoC        = regexp.MustCompile(`(?im)^(?:cookie|authorization|x-auth-token|x-api-key)\s*:`)
+	reHighImpactProof       = regexp.MustCompile(`(?i)(?:uid=0|root:x:0:0|dump(?:ed)?\s+\d+|all\s+users|bulk|account\s+takeover|admin\s+(?:session|token|panel)|password|secret_key|accesskeyid|aws_secret|remote\s+code\s+execution|rce|reverse\s+shell|union\s+select|\d{2,}\s+records?|email|phone|mobile|address|ssn|passport|credit_card|iban|invoice|payment|balance|private)`)
+	reCrossBoundaryPivot    = regexp.MustCompile(`(?i)(?:xss|cross-site|document\.cookie|alert\(|has_marker\s*[:=]\s*1|169\.254\.169\.254|metadata/identity|assumerole|kube-system|ssr[f]?\s+pivot|downstream)`)
+)
+
+// AssessCVSSOverclaimRisks checks whether a submitted CVSS 3.1 vector asserts
+// stronger exploitability or impact than the observed evidence justifies
+// (e.g., AV:N for ADB-local PoC, PR:N with auth headers or su, S:C without cross-boundary impact,
+// or C:H/I:H on single partial records without mass/admin/secret/RCE proof).
+func AssessCVSSOverclaimRisks(res *CVSS31Result, vulnClass, name, summary, evidence string) []string {
+	if res == nil {
+		return nil
+	}
+	comb := strings.TrimSpace(vulnClass + "\n" + name + "\n" + summary + "\n" + evidence)
+	evLow := strings.ToLower(evidence + "\n" + summary)
+	var issues []string
+
+	if res.AV == "N" && reLocalADBOrIPCEvidence.MatchString(evidence) && !reRemoteHTTPEvidence.MatchString(evidence) &&
+		!strings.Contains(evLow, "ngrok") && !strings.Contains(evLow, "callback") {
+		issues = append(issues, "CVSS AV:N 虚高：当前证据仅展示本地 IPC / adb / localhost 访问路径，无远程网络可达证明，应下调为 AV:L 或补齐远程利用路径")
+	}
+
+	if res.PR == "N" {
+		if reRootOrSuInPoC.MatchString(evidence) {
+			issues = append(issues, "CVSS PR:N 自相矛盾：PoC 使用了 root/su/sudo 提权命令，不能宣称零权限第三方应用或无鉴权利用；请改用非特权上下文验证或下调 PR")
+		}
+		if reAuthTokenInPoC.MatchString(evidence) &&
+			!strings.Contains(evLow, "without cookie") && !strings.Contains(evLow, "no cookie") &&
+			!strings.Contains(evLow, "unauthenticated") && !strings.Contains(evLow, "anonymous") &&
+			!strings.Contains(evLow, "未登录") && !strings.Contains(evLow, "无鉴权") && !strings.Contains(evLow, "无需登录") {
+			issues = append(issues, "CVSS PR:N 疑点：证据请求携带了 Cookie/Authorization 等凭据，如确需已登录态才能触发请将 PR 设为 L/H")
+		}
+	}
+
+	if res.S == "C" && !reCrossBoundaryPivot.MatchString(comb) {
+		issues = append(issues, "CVSS S:C 虚高：未证明跨出受漏洞组件的信任边界（如浏览器 XSS、云凭证窃取或横向接管其他系统），单组件内部影响应设为 S:U")
+	}
+
+	if (res.C == "H" || res.I == "H") && !reHighImpactProof.MatchString(comb) &&
+		!strings.Contains(strings.ToLower(vulnClass+name), "rce") &&
+		!strings.Contains(strings.ToLower(vulnClass+name), "takeover") {
+		// Single-record read/write IDOR without sensitive PII dump/admin/RCE proof caps at C:L / I:L.
+		if strings.Contains(strings.ToLower(vulnClass+name), "idor") ||
+			strings.Contains(strings.ToLower(vulnClass+name), "draft") ||
+			strings.Contains(strings.ToLower(vulnClass+name), "metadata") ||
+			strings.Contains(strings.ToLower(vulnClass+name), "info") {
+			issues = append(issues, "CVSS C:H/I:H 虚高：当前证据仅证明单条或局部非高敏记录读写，未证明全量拖库、核心凭据/接管或任意代码执行，建议按 C:L/I:L 保守定级")
+		}
+	}
+	return issues
+}

@@ -338,7 +338,20 @@ type FindingDTO struct {
 	Status    string `json:"status"`         // pending | in_progress | confirmed | resolved | fixed | false_positive | ignored | duplicate | risk_accepted
 	Summary   string `json:"summary"`
 	Evidence  string `json:"evidence"`
-	Report    string `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	Report                string                     `json:"report,omitempty"` // 详细报告(Markdown);仅详情接口返回,列表为空
+	CVSSVector            string                     `json:"cvss_vector,omitempty"`
+	CVSSScore             float64                    `json:"cvss_score,omitempty"`
+	CWEID                 string                     `json:"cwe_id,omitempty"`
+	TaxonomyEntry         string                     `json:"taxonomy_entry,omitempty"`
+	TargetEndpoint        string                     `json:"target_endpoint,omitempty"`
+	HTTPMethod            string                     `json:"http_method,omitempty"`
+	Parameter             string                     `json:"parameter,omitempty"`
+	VulnerablePart        string                     `json:"vulnerable_part,omitempty"`
+	Preconditions         string                     `json:"preconditions,omitempty"`
+	VerificationStrategy  string                     `json:"verification_strategy,omitempty"`
+	AuditVerdict          string                     `json:"audit_verdict,omitempty"`
+	TriageReason          string                     `json:"triage_reason,omitempty"`
+	ReportLang            string                     `json:"report_lang,omitempty"`
 
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
@@ -473,10 +486,23 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		Name:      f.Name,
 		Severity:  f.Severity,
 		Status:    status,
-		Summary:   f.Summary,
-		Evidence:  f.Evidence,
-		Report:    f.Report,
-		TS:        rfc3339(f.CreatedAt),
+		Summary:               f.Summary,
+		Evidence:              f.Evidence,
+		Report:                f.Report,
+		CVSSVector:            f.CVSSVector,
+		CVSSScore:             f.CVSSScore,
+		CWEID:                 f.CWEID,
+		TaxonomyEntry:         f.TaxonomyEntry,
+		TargetEndpoint:        f.TargetEndpoint,
+		HTTPMethod:            f.HTTPMethod,
+		Parameter:             f.Parameter,
+		VulnerablePart:        f.VulnerablePart,
+		Preconditions:         f.Preconditions,
+		VerificationStrategy:  f.VerificationStrategy,
+		AuditVerdict:          f.AuditVerdict,
+		TriageReason:          f.TriageReason,
+		ReportLang:            f.ReportLang,
+		TS:                    rfc3339(f.CreatedAt),
 	}
 	d.Assets = findingAssetDTOs(f.AssetIDs, assets)
 	if f.TaskID != nil {

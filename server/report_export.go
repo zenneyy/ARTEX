@@ -132,6 +132,36 @@ func (s *Server) reportRetests(findings []*db.DBFinding) map[int64][]*db.Finding
 }
 
 // exportTaskDocx 任务总报告(Word)。
+func (s *Server) reportArtifactNames(taskID string) map[int64]string {
+	pg := s.m.PG()
+	if pg == nil || strings.TrimSpace(taskID) == "" {
+		return nil
+	}
+	arts, err := pg.ListTaskArtifacts(strings.TrimSpace(taskID))
+	if err != nil || len(arts) == 0 {
+		return nil
+	}
+	out := make(map[int64]string, len(arts))
+	for _, a := range arts {
+		if a.ID > 0 && strings.TrimSpace(a.Name) != "" {
+			out[a.ID] = strings.TrimSpace(a.Name)
+		}
+	}
+	return out
+}
+
+func (s *Server) taskProgramProfileByID(taskID int64) *db.ProgramProfile {
+	pg := s.m.PG()
+	if pg == nil || taskID <= 0 {
+		return nil
+	}
+	pp, found, err := pg.GetTaskProgramProfile(strconv.FormatInt(taskID, 10))
+	if err != nil || !found {
+		return nil
+	}
+	return pp
+}
+
 func (s *Server) exportTaskDocx(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
@@ -160,23 +190,59 @@ func (s *Server) exportTaskDocx(w http.ResponseWriter, r *http.Request) {
 		appendix[ty] = names
 	}
 	goals, _ := t.Store.ListByKind(db.KindGoal, 1000)
+	langOverride := strings.TrimSpace(r.URL.Query().Get("lang"))
+	var pp *db.ProgramProfile
+	if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+		pp = s.taskProgramProfileByID(tid)
+	}
+	artNames := s.reportArtifactNames(t.ID)
+	effLang := report.ResolveLang(langOverride, pp, findings...)
+	titlePrefix := "渗透测试报告"
+	if effLang == db.ReportLangEN {
+		titlePrefix = "Security Assessment Report"
+	}
+	assetNames := s.reportAssetNames(findings)
+	cov := s.reportCoverage(t)
 	inDoc := report.TaskDocxInput{
-		Title:          fmt.Sprintf("渗透测试报告 — %s", t.Description),
+		Title:          fmt.Sprintf("%s — %s", titlePrefix, t.Description),
 		Goal:           t.Goal,
 		GeneratedAt:    time.Now(),
 		AssetCounts:    counts,
 		Findings:       findings,
 		Goals:          report.GoalLines(goals),
-		AssetNames:     s.reportAssetNames(findings),
+		AssetNames:     assetNames,
+		ArtifactNames:  artNames,
 		Retests:        s.reportRetests(findings),
 		Customer:       s.taskCustomerNames(t),
 		TestWindow:     taskTestWindow(t),
 		AppendixAssets: appendix,
-		PageHeader:     fmt.Sprintf("渗透测试报告 — %s", t.Description),
+		PageHeader:     fmt.Sprintf("%s — %s", titlePrefix, t.Description),
 		ArtifactImage:  s.artifactImageResolver(t.ID, 0),
-		Coverage:       s.reportCoverage(t),
+		Coverage:       cov,
+		ProgramProfile: pp,
+		Lang:           langOverride,
 	}
 	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format"))) {
+	case "md":
+		md := report.Markdown(report.Input{
+			Title:          t.Description,
+			Goal:           t.Goal,
+			GeneratedAt:    inDoc.GeneratedAt,
+			AssetCounts:    counts,
+			DBFindings:     findings,
+			Goals:          inDoc.Goals,
+			Coverage:       cov,
+			ProgramProfile: pp,
+			AssetNames:     assetNames,
+			ArtifactNames:  artNames,
+			Lang:           langOverride,
+		})
+		name := fmt.Sprintf("artex-report-task%s-%s.md", t.ID, time.Now().Format("20060102"))
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Content-Disposition", attachmentDisposition(name))
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(md))
+		return
 	case "html":
 		out := report.BuildTaskHTML(inDoc)
 		name := fmt.Sprintf("artex-report-task%s-%s.html", t.ID, time.Now().Format("20060102"))
@@ -305,7 +371,6 @@ func taskTestWindow(t *Task) string {
 	return start + " 起（任务未收尾，数据截至报告生成时刻）"
 }
 
-// exportFindingDocx 单漏洞报告(Word)。
 func (s *Server) exportFindingDocx(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
@@ -323,11 +388,24 @@ func (s *Server) exportFindingDocx(w http.ResponseWriter, r *http.Request) {
 	}
 	names := s.reportAssetNames([]*db.DBFinding{f})
 	retests, _ := s.m.pg.ListFindingRetests(f.ID)
+	langOverride := strings.TrimSpace(r.URL.Query().Get("lang"))
+	var pp *db.ProgramProfile
+	var artNames map[int64]string
 	customer := ""
-	classification := ""
 	if f.TaskID != nil && *f.TaskID > 0 {
-		if t := s.m.ResolveTask(strconv.FormatInt(*f.TaskID, 10)); t != nil {
+		taskIDStr := strconv.FormatInt(*f.TaskID, 10)
+		pp = s.taskProgramProfileByID(*f.TaskID)
+		artNames = s.reportArtifactNames(taskIDStr)
+		if t := s.m.ResolveTask(taskIDStr); t != nil {
 			customer = s.taskCustomerNames(t)
+		}
+	}
+	effLang := report.ResolveLang(langOverride, pp, f)
+	classification := ""
+	if customer != "" {
+		if effLang == db.ReportLangEN {
+			classification = "Confidential · Authorized Engagement Only"
+		} else {
 			classification = "内部资料 · 仅限授权方"
 		}
 	}
@@ -335,19 +413,33 @@ func (s *Server) exportFindingDocx(w http.ResponseWriter, r *http.Request) {
 		Finding:        f,
 		GeneratedAt:    time.Now(),
 		AssetNameMap:   names,
+		ArtifactNames:  artNames,
 		Retests:        retests,
 		Customer:       customer,
 		Classification: classification,
+		ProgramProfile: pp,
+		Lang:           langOverride,
 		ArtifactImage: func() func(int64) ([]byte, string, bool) {
 			if f.TaskID == nil || *f.TaskID <= 0 {
 				return nil
 			}
-			// 单漏洞报告严格只嵌归属本漏洞的图（v0.4.20）：不再回退任务级图；
-			// 历史照片可在任务「证据附件」里批量改归属。
 			return s.artifactImageResolver(strconv.FormatInt(*f.TaskID, 10), f.ID)
 		}(),
 	}
 	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format"))) {
+	case "md":
+		md := report.SingleFindingMarkdownWithOptions(f, inF.GeneratedAt, report.RenderOptions{
+			Lang:           langOverride,
+			ProgramProfile: pp,
+			AssetNames:     names,
+			ArtifactNames:  artNames,
+		})
+		name := fmt.Sprintf("artex-finding-%d-%s.md", f.ID, time.Now().Format("20060102"))
+		w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+		w.Header().Set("Content-Disposition", attachmentDisposition(name))
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(md))
+		return
 	case "html":
 		out := report.BuildFindingHTML(inF)
 		name := fmt.Sprintf("artex-finding-%d-%s.html", f.ID, time.Now().Format("20060102"))

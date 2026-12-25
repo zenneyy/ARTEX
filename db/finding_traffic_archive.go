@@ -75,9 +75,18 @@ func normalizeArchivedFindingVersions(raw json.RawMessage) (json.RawMessage, err
 		return nil, err
 	}
 	for _, row := range rows {
-		for _, key := range []string{"evidence_version", "report_evidence_version"} {
+		for _, key := range []string{"evidence_version", "report_evidence_version", "cvss_score"} {
 			if row[key] == nil {
 				row[key] = 0
+			}
+		}
+		for _, key := range []string{
+			"cvss_vector", "cwe_id", "taxonomy_entry", "target_endpoint", "http_method",
+			"parameter", "vulnerable_part", "preconditions", "verification_strategy",
+			"audit_verdict", "triage_reason", "report_lang",
+		} {
+			if row[key] == nil {
+				row[key] = ""
 			}
 		}
 	}

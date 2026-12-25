@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/db"
 )
 
 // BountySubmissionRequest encapsulates all parameters required to generate an industry-standard disclosure.
@@ -20,12 +22,15 @@ type BountySubmissionRequest struct {
 	CVSSVector           string   `json:"cvss_vector"`
 	CVSSScore            float64  `json:"cvss_score"`
 	Severity             string   `json:"severity"`
+	Lang                 string   `json:"lang,omitempty"`
+	Preconditions        string   `json:"preconditions,omitempty"`
 	TechnicalSummary     string   `json:"technical_summary"`
 	ReproductionSteps    []string `json:"reproduction_steps"`
 	CurlCommand          string   `json:"curl_command"`
 	PoVPayload           string   `json:"pov_payload"`
 	ExtractedProof       string   `json:"extracted_proof"`
 	BusinessImpact       string   `json:"business_impact"`
+	RootCause            string   `json:"root_cause,omitempty"`
 	Remediation          string   `json:"remediation"`
 	ExploitChain         []string `json:"exploit_chain,omitempty"`
 	DualCriteriaVerified bool     `json:"dual_criteria_verified,omitempty"`
@@ -73,7 +78,6 @@ func GenerateBountySubmission(req BountySubmissionRequest) (*BountySubmissionPac
 		return nil, fmt.Errorf("failed to create submission out dir: %w", err)
 	}
 
-	// 1. Generate Structured Markdown Report
 	mdContent := formatMarkdownReport(req)
 	safeTitle := sanitizeFilename(req.Title)
 	mdFileName := fmt.Sprintf("bounty_report_%s.md", safeTitle)
@@ -83,12 +87,10 @@ func GenerateBountySubmission(req BountySubmissionRequest) (*BountySubmissionPac
 		return nil, fmt.Errorf("failed to write bounty markdown report: %w", err)
 	}
 
-	// 2. Compute SHA-256 Checksum
 	h := sha256.New()
 	h.Write([]byte(mdContent))
 	checksum := hex.EncodeToString(h.Sum(nil))
 
-	// 3. Generate JSON Manifest
 	jsonFileName := fmt.Sprintf("bounty_submission_%s.json", safeTitle)
 	jsonPath := filepath.Join(req.OutDir, jsonFileName)
 
@@ -121,36 +123,60 @@ func GenerateBountySubmission(req BountySubmissionRequest) (*BountySubmissionPac
 }
 
 func formatMarkdownReport(r BountySubmissionRequest) string {
+	lang := db.ReportLangEN
+	if norm, ok := db.NormalizeReportLanguage(r.Lang); ok && norm != "" {
+		lang = norm
+	}
+	lp := getLangPack(lang)
+
 	var sb strings.Builder
-
-	sb.WriteString(fmt.Sprintf("# %s\n\n", r.Title))
-	sb.WriteString("## Vulnerability Metadata\n")
-	sb.WriteString(fmt.Sprintf("- **Vulnerability Class:** %s\n", r.VulnClass))
-	sb.WriteString(fmt.Sprintf("- **Severity:** %s (CVSS %0.1f)\n", r.Severity, r.CVSSScore))
-	sb.WriteString(fmt.Sprintf("- **CVSS v3.1 Vector:** `%s`\n", r.CVSSVector))
-	sb.WriteString(fmt.Sprintf("- **CWE Identifier:** %s\n", r.CWEID))
-	sb.WriteString(fmt.Sprintf("- **Target Asset:** `%s`\n", r.TargetEndpoint))
-	if r.DualCriteriaVerified {
-		sb.WriteString("- **Dual-Criteria Verification:** Verified (Target impact + Independent verification artifact)\n")
-	}
-	sb.WriteString(fmt.Sprintf("- **Report Timestamp:** %s UTC\n\n", time.Now().UTC().Format(time.RFC850)))
-
-	if len(r.ExploitChain) > 0 {
-		sb.WriteString("## Compositional Exploit Chain (N-Hop Attack Path)\n")
-		for i, hop := range r.ExploitChain {
-			sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, hop))
-		}
-		sb.WriteString("\n")
+	fmt.Fprintf(&sb, "# %s\n\n", r.Title)
+	if lang == db.ReportLangEN {
+		sb.WriteString("## Vulnerability Metadata\n")
+		sb.WriteString(fmt.Sprintf("- **Vulnerability Class:** %s\n", r.VulnClass))
+		sb.WriteString(fmt.Sprintf("- **Severity:** %s (CVSS %0.1f)\n", r.Severity, r.CVSSScore))
+		sb.WriteString(fmt.Sprintf("- **CVSS v3.1 Vector:** `%s`\n", r.CVSSVector))
+		sb.WriteString(fmt.Sprintf("- **CWE Identifier:** %s\n", r.CWEID))
+		sb.WriteString(fmt.Sprintf("- **Target Asset:** `%s`\n", r.TargetEndpoint))
+		sb.WriteString(fmt.Sprintf("- **Report Timestamp:** %s\n\n", time.Now().UTC().Format(time.RFC850)))
+	} else {
+		sb.WriteString("## 漏洞元数据\n")
+		sb.WriteString(fmt.Sprintf("- **漏洞类别:** %s\n", r.VulnClass))
+		sb.WriteString(fmt.Sprintf("- **严重等级:** %s (CVSS %0.1f)\n", r.Severity, r.CVSSScore))
+		sb.WriteString(fmt.Sprintf("- **CVSS v3.1 向量:** `%s`\n", r.CVSSVector))
+		sb.WriteString(fmt.Sprintf("- **CWE 编号:** %s\n", r.CWEID))
+		sb.WriteString(fmt.Sprintf("- **目标端点:** `%s`\n", r.TargetEndpoint))
+		sb.WriteString(fmt.Sprintf("- **报告时间:** %s\n\n", time.Now().UTC().Format(time.RFC850)))
 	}
 
-	sb.WriteString("## 1. Summary\n")
+	sb.WriteString(lp.ExecSummaryHeading + "\n\n")
 	if r.TechnicalSummary != "" {
 		sb.WriteString(r.TechnicalSummary + "\n\n")
 	} else {
 		sb.WriteString(classDefaultSummary(r.VulnClass, r.TargetEndpoint) + "\n\n")
 	}
 
-	sb.WriteString("## 2. Step-by-Step Reproduction\n")
+	sb.WriteString(lp.TargetScopeHeading + "\n\n")
+	fmt.Fprintf(&sb, "- **%s:** `%s`\n", lp.TargetLabel, nz(r.TargetEndpoint, "N/A"))
+	fmt.Fprintf(&sb, "- **%s:** %s\n\n", lp.PreconditionsLabel, nz(r.Preconditions, lp.None))
+
+	if len(r.ExploitChain) > 0 || r.CurlCommand != "" || r.PoVPayload != "" {
+		sb.WriteString(lp.PoCHeading + "\n\n")
+		for i, hop := range r.ExploitChain {
+			sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, hop))
+		}
+		if len(r.ExploitChain) > 0 {
+			sb.WriteString("\n")
+		}
+		if r.CurlCommand != "" {
+			sb.WriteString("```bash\n" + r.CurlCommand + "\n```\n\n")
+		}
+		if r.PoVPayload != "" {
+			sb.WriteString("```text\n" + r.PoVPayload + "\n```\n\n")
+		}
+	}
+
+	sb.WriteString(lp.ReproHeading + "\n\n")
 	if len(r.ReproductionSteps) > 0 {
 		for i, step := range r.ReproductionSteps {
 			sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, step))
@@ -160,44 +186,37 @@ func formatMarkdownReport(r BountySubmissionRequest) string {
 		sb.WriteString(classDefaultReproduction(r.VulnClass) + "\n\n")
 	}
 
-	if r.CurlCommand != "" {
-		sb.WriteString("### Reproduction Command (`curl`)\n")
-		sb.WriteString("```bash\n")
-		sb.WriteString(r.CurlCommand + "\n")
-		sb.WriteString("```\n\n")
-	}
-
-	if r.PoVPayload != "" {
-		sb.WriteString("### Injected Payload\n")
-		sb.WriteString("```\n")
-		sb.WriteString(r.PoVPayload + "\n")
-		sb.WriteString("```\n\n")
-	}
-
-	sb.WriteString("## 3. Proof of Concept & Evidence\n")
+	sb.WriteString(lp.EvidenceHeading + "\n\n")
 	if r.ExtractedProof != "" {
-		sb.WriteString("```json\n")
-		sb.WriteString(r.ExtractedProof + "\n")
-		sb.WriteString("```\n\n")
+		sb.WriteString("```json\n" + r.ExtractedProof + "\n```\n\n")
+	} else if lang == db.ReportLangEN {
+		sb.WriteString("*(Refer to attached request/response captures.)*\n\n")
 	} else {
-		sb.WriteString("*(Refer to response logs and canary interaction receipts)*\n\n")
+		sb.WriteString("*（完整请求与响应报文见附带证据片段。）*\n\n")
 	}
 
-	sb.WriteString("## 4. Impact Analysis\n")
+	sb.WriteString(lp.ImpactHeading + "\n\n")
 	if r.BusinessImpact != "" {
 		sb.WriteString(r.BusinessImpact + "\n\n")
 	} else {
-		sb.WriteString(classDefaultImpact(r.VulnClass) + "\n\n")
+		sb.WriteString(classDefaultImpactFallback(r.VulnClass, lang) + "\n\n")
 	}
 
-	sb.WriteString("## 5. Remediation Guidance\n")
+	sb.WriteString(lp.RootCauseHeading + "\n\n")
+	if strings.TrimSpace(r.RootCause) != "" {
+		sb.WriteString(strings.TrimSpace(r.RootCause) + "\n\n")
+	} else if lang == db.ReportLangEN {
+		sb.WriteString("The endpoint lacked strict server-side validation and authorization enforcement for untrusted input across this handler and any affected sibling endpoints sharing the same root cause.\n\n")
+	} else {
+		sb.WriteString("受影响接口在处理用户输入或对象引用时缺少严格的服务端校验与权限校验；排查时需一并覆盖存在相同根因的其他受影响端点。\n\n")
+	}
+
+	sb.WriteString(lp.RemediationHeading + "\n\n")
 	if r.Remediation != "" {
 		sb.WriteString(r.Remediation + "\n\n")
 	} else {
-		sb.WriteString(classDefaultRemediation(r.VulnClass) + "\n\n")
+		sb.WriteString(classDefaultRemediationFallback(r.VulnClass, lang) + "\n\n")
 	}
-
-	sb.WriteString("---\n*Automated and verified by ARTEX Autonomous Cyber Reasoning System.*\n")
 	return sb.String()
 }
 

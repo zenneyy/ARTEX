@@ -16,15 +16,19 @@ import (
 )
 
 func writeFindingsEvidenceZip(out io.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
+	return writeFindingsEvidenceZipWithOptions(out, findings, stage, now, report.RenderOptions{})
+}
+
+func writeFindingsEvidenceZipWithOptions(out io.Writer, findings []*db.DBFinding, stage string, now time.Time, opt report.RenderOptions) error {
 	zw := zip.NewWriter(out)
-	if err := writeFindingsZipEntries(zw, findings, stage, now); err != nil {
+	if err := writeFindingsZipEntriesWithOptions(zw, findings, stage, now, opt); err != nil {
 		zw.Close()
 		return err
 	}
 	return zw.Close()
 }
 
-func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time) error {
+func writeFindingsZipEntriesWithOptions(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time, opt report.RenderOptions) error {
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
 	used := map[string]int{}
 	for _, f := range findings {
@@ -38,7 +42,7 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 		if err != nil {
 			return err
 		}
-		if _, err = io.WriteString(w, report.SingleFindingMarkdown(f, now)); err != nil {
+		if _, err = io.WriteString(w, report.SingleFindingMarkdownWithOptions(f, now, opt)); err != nil {
 			return err
 		}
 		for _, b := range f.TrafficBindings {
@@ -90,11 +94,15 @@ func writeFindingsZipEntries(zw *zip.Writer, findings []*db.DBFinding, stage str
 }
 
 func buildFindingsEvidenceZip(path string, findings []*db.DBFinding, stage string, now time.Time) error {
+	return buildFindingsEvidenceZipWithOptions(path, findings, stage, now, report.RenderOptions{})
+}
+
+func buildFindingsEvidenceZipWithOptions(path string, findings []*db.DBFinding, stage string, now time.Time, opt report.RenderOptions) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	writeErr := writeFindingsEvidenceZip(f, findings, stage, now)
+	writeErr := writeFindingsEvidenceZipWithOptions(f, findings, stage, now, opt)
 	syncErr := f.Sync()
 	closeErr := f.Close()
 	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {

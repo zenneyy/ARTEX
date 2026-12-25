@@ -71,6 +71,7 @@ import type {
   Stats,
   Task,
   ProgramProfile,
+  ReportLanguage,
   TaskConstraint,
   TaskEgressResponse,
   TaskEgressSnapshot,
@@ -1437,11 +1438,13 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     allowedSeverities: string[];
     excludedVulnClasses: string;
     strictTaxonomy: boolean;
+    reportLanguage: ReportLanguage | "";
   };
   const empty: Form = {
     platform: "", handle: "", scope: "", excluded: "", scanners: "", rps: "", exploitationMode: "non_destructive", dryRun: false, allowRace: false,
     allowedHosts: "", deniedHosts: "", windowStart: "", windowEnd: "", timezone: "", maxConcurrent: "",
     allowedTaxonomyCategories: [], allowedSeverities: [], excludedVulnClasses: "", strictTaxonomy: false,
+    reportLanguage: "",
   };
   const fromProfile = (p: ProgramProfile | null): Form => ({
     platform: p?.platform ?? "",
@@ -1463,6 +1466,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     allowedSeverities: deriveAllowedSeverities(p?.allowed_severities, p?.min_report_severity, p?.platform),
     excludedVulnClasses: (p?.excluded_vuln_classes ?? []).join(", "),
     strictTaxonomy: !!p?.strict_taxonomy,
+    reportLanguage: p?.report_language ?? "",
   });
   const splitLines = (s: string) => s.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
   const splitList = (s: string) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
@@ -1534,6 +1538,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
       min_report_severity: "",
       excluded_vuln_classes: splitList(form.excludedVulnClasses),
       strict_taxonomy: form.strictTaxonomy,
+      ...(form.reportLanguage ? { report_language: form.reportLanguage } : {}),
     });
   }
 
@@ -1541,7 +1546,8 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
     saved.excluded?.length || saved.scanners_allowed?.length || saved.allow_race || saved.dry_run ||
     saved.exploitation_mode || saved.rps || saved.allowed_hosts?.length || saved.denied_hosts?.length ||
     saved.window_start || saved.max_concurrent || saved.allowed_taxonomy_categories?.length ||
-    saved.allowed_severities?.length || saved.min_report_severity || saved.excluded_vuln_classes?.length || saved.strict_taxonomy);
+    saved.allowed_severities?.length || saved.min_report_severity || saved.excluded_vuln_classes?.length ||
+    saved.strict_taxonomy || saved.report_language);
   const platformLabel: Record<string, string> = {
     hackerone: "HackerOne", bugcrowd: "Bugcrowd", intigriti: "Intigriti", yeswehack: "YesWeHack", other: "其他",
   };
@@ -1556,6 +1562,9 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
             {configured ? (
               <>
                 {saved?.platform ? <Badge variant="secondary">{platformLabel[saved.platform] ?? saved.platform}</Badge> : null}
+                {saved?.report_language ? (
+                  <Badge variant="outline">{saved.report_language === "en" ? "EN 报告" : "中文报告"}</Badge>
+                ) : null}
                 {saved?.allowed_taxonomy_categories?.length ? (
                   <Badge variant="outline">VRT {saved.allowed_taxonomy_categories.length} 类</Badge>
                 ) : null}
@@ -1612,6 +1621,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                 allowedSeverities: form.allowedSeverities,
                 excludedVulnClasses: form.excludedVulnClasses,
                 strictTaxonomy: form.strictTaxonomy,
+                reportLanguage: form.reportLanguage,
               }}
               onChange={(next) =>
                 setForm({
@@ -1621,6 +1631,7 @@ function TaskProgramProfileCard({ taskId }: { taskId: string }) {
                   allowedSeverities: next.allowedSeverities,
                   excludedVulnClasses: next.excludedVulnClasses,
                   strictTaxonomy: next.strictTaxonomy,
+                  reportLanguage: next.reportLanguage ?? "",
                 })
               }
             />

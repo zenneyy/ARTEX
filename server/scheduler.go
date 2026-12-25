@@ -313,8 +313,34 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		if e.ToolIsErr {
 			errTag = "[error] "
 		}
-		msgCtx := fmt.Sprintf("\n\n【本次由工具调用触发】\n工具: %s\n入参: %s\n返回: %s%s",
-			e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
+		langDirective := ""
+		if strings.EqualFold(e.Tool, "report_finding") {
+			lang := db.ReportLangZH
+			platformLabel := "internal / default"
+			strictTax := false
+			if pp, found, perr := sc.pg.GetTaskProgramProfile(strconv.FormatInt(e.TaskID, 10)); perr == nil && found && pp != nil {
+				lang = pp.EffectiveReportLanguage()
+				if strings.TrimSpace(pp.Platform) != "" {
+					platformLabel = pp.Platform
+				}
+				strictTax = pp.StrictTaxonomy
+			}
+			if lang == db.ReportLangEN {
+				langDirective = fmt.Sprintf(
+					"\n[Reporting Directive] Required Output Language: English (en) | Platform: %s | StrictTaxonomy: %v | "+
+						"Write the clean 8-section body starting directly at `## Executive Summary` (NO scorecard table, NO internal markers `povverify:`/`root_cause_key`, NO raw evidence dump). "+
+						"Pass platform/triage fields (title, taxonomy_entry, vulnerable_part, cvss_vector, cwe_id, metric_rationale, target_endpoint, http_method, parameter, preconditions, report_lang=\"en\") cleanly as parameters of update_finding_report.",
+					platformLabel, strictTax)
+			} else {
+				langDirective = fmt.Sprintf(
+					"\n[报告语言指令] 要求输出语言: 中文 (zh) | 目标平台: %s | StrictTaxonomy: %v | "+
+						"正文必须严格以 `## 漏洞概述` 开头的 8 节通用结构输出（正文禁止包含评分卡表、内部验证标记、root_cause_key 字样或原始证据大段堆砌）；"+
+						"平台字段与 CVSS/VRT 元数据请通过 update_finding_report 结构化参数传递（含 report_lang=\"zh\"）。",
+					platformLabel, strictTax)
+			}
+		}
+		msgCtx := fmt.Sprintf("\n\n【本次由工具调用触发】%s\n工具: %s\n入参: %s\n返回: %s%s",
+			langDirective, e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
 		for _, tr := range want {
 			if !containsFold(tr.ToolNames, e.Tool) {
 				continue

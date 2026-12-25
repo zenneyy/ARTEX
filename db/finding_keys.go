@@ -403,10 +403,27 @@ func mergeReportIntoTargetTx(ctx context.Context, tx *sql.Tx, targetID int64, in
     ELSE severity END,
   asset_ids = $4::jsonb,
   root_cause_key = CASE WHEN COALESCE(root_cause_key,'')='' THEN $5 ELSE root_cause_key END,
+  cvss_vector = CASE WHEN COALESCE(cvss_vector,'')='' THEN $6 ELSE cvss_vector END,
+  cvss_score = CASE WHEN COALESCE(cvss_score,0)=0 THEN $7 ELSE cvss_score END,
+  cwe_id = CASE WHEN COALESCE(cwe_id,'')='' THEN $8 ELSE cwe_id END,
+  taxonomy_entry = CASE WHEN COALESCE(taxonomy_entry,'')='' THEN $9 ELSE taxonomy_entry END,
+  target_endpoint = CASE WHEN COALESCE(target_endpoint,'')='' THEN $10 ELSE target_endpoint END,
+  http_method = CASE WHEN COALESCE(http_method,'')='' THEN $11 ELSE http_method END,
+  parameter = CASE WHEN COALESCE(parameter,'')='' THEN $12 ELSE parameter END,
+  vulnerable_part = CASE WHEN COALESCE(vulnerable_part,'')='' THEN $13 ELSE vulnerable_part END,
+  preconditions = CASE WHEN COALESCE(preconditions,'')='' THEN $14 ELSE preconditions END,
+  verification_strategy = CASE WHEN COALESCE(verification_strategy,'')='' THEN $15 ELSE verification_strategy END,
+  audit_verdict = CASE WHEN COALESCE(audit_verdict,'')='' THEN $16 ELSE audit_verdict END,
+  triage_reason = CASE WHEN COALESCE(triage_reason,'')='' THEN $17 ELSE triage_reason END,
+  report_lang = CASE WHEN COALESCE(report_lang,'')='' THEN $18 ELSE report_lang END,
   merge_count = merge_count + 1,
   last_merged_at = now(),
   evidence_version = evidence_version + 1
-WHERE id=$1`, targetID, appendix, in.Severity, assetsJSONString(assets), root); err != nil {
+WHERE id=$1`, targetID, appendix, in.Severity, assetsJSONString(assets), root,
+		strings.TrimSpace(in.CVSSVector), in.CVSSScore, strings.TrimSpace(in.CWEID), strings.TrimSpace(in.TaxonomyEntry),
+		strings.TrimSpace(in.Endpoint), strings.TrimSpace(in.HTTPMethod), strings.TrimSpace(in.Parameter),
+		strings.TrimSpace(in.VulnerablePart), strings.TrimSpace(in.Preconditions), strings.TrimSpace(in.VerificationStrategy),
+		strings.TrimSpace(in.AuditVerdict), strings.TrimSpace(in.TriageReason), strings.TrimSpace(in.ReportLang)); err != nil {
 		return nil, err
 	}
 	if err := appendEvidenceToFindingNodeTx(tx, nodeID, appendix, in.Severity, assets); err != nil {

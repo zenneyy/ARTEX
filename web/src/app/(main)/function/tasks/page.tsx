@@ -155,6 +155,7 @@ import type {
   ExploitationMode,
   LLMProfile,
   ProgramProfile,
+  ReportLanguage,
   Task,
   TaskArchive,
   TaskArchiveState,
@@ -3638,6 +3639,7 @@ function CreateTaskSheet({
   const [progWindowStart, setProgWindowStart] = React.useState("");
   const [progWindowEnd, setProgWindowEnd] = React.useState("");
   const [progTimezone, setProgTimezone] = React.useState("");
+  const [progReportLanguage, setProgReportLanguage] = React.useState<ReportLanguage | "">("");
   const [credSlots, setCredSlots] = React.useState<DraftCredentialSlot[]>(() => createInitialTwoAccountDrafts());
   const [verifyCredsOnCreate, setVerifyCredsOnCreate] = React.useState(true);
   const [capChoice, setCapChoice] = React.useState<"inherit" | "slider" | "finite_max" | "unlimited">("inherit");
@@ -3727,6 +3729,7 @@ function CreateTaskSheet({
         ...(progAllowedSeverities.length ? { allowed_severities: progAllowedSeverities } : {}),
         ...(splitLines(progExcludedVulns).length ? { excluded_vuln_classes: splitLines(progExcludedVulns) } : {}),
         ...(progStrictTaxonomy ? { strict_taxonomy: true } : {}),
+        ...(progReportLanguage ? { report_language: progReportLanguage } : {}),
         ...(splitLines(progExcluded).length ? { excluded: splitLines(progExcluded) } : {}),
         ...(splitLines(progScanners).length ? { scanners_allowed: splitLines(progScanners) } : {}),
         ...(splitLines(progAllowedHosts).length ? { allowed_hosts: splitLines(progAllowedHosts) } : {}),
@@ -3815,6 +3818,7 @@ function CreateTaskSheet({
       setProgWindowStart("");
       setProgWindowEnd("");
       setProgTimezone("");
+      setProgReportLanguage("");
       setCapChoice("inherit");
       setCapLevel(20);
       setStealthOverride("inherit");
@@ -4192,31 +4196,34 @@ function CreateTaskSheet({
               onVerifyOnCreateChange={setVerifyCredsOnCreate}
             />
 
+            <ProgramTaxonomySelector
+              compact
+              value={{
+                platform: progPlatform,
+                allowedTaxonomyCategories: progTaxonomyCats,
+                allowedSeverities: progAllowedSeverities,
+                excludedVulnClasses: progExcludedVulns,
+                strictTaxonomy: progStrictTaxonomy,
+                reportLanguage: progReportLanguage,
+              }}
+              onChange={(next) => {
+                setProgPlatform(next.platform);
+                setProgTaxonomyCats(next.allowedTaxonomyCategories);
+                setProgAllowedSeverities(next.allowedSeverities);
+                setProgExcludedVulns(next.excludedVulnClasses);
+                setProgStrictTaxonomy(next.strictTaxonomy);
+                setProgReportLanguage(next.reportLanguage ?? "");
+              }}
+            />
+
             <Collapsible open={progExpanded} onOpenChange={setProgExpanded} className="rounded-md border p-3">
               <CollapsibleTrigger asChild>
                 <button type="button" className="flex w-full items-center justify-between text-left text-sm font-medium">
-                  <span>Program Profile（众测平台 / VRT 分类 / 速率 / 时间窗，可选）</span>
+                  <span>Program 速率、域名白黑名单与时间窗（高级，可选）</span>
                   <span className="text-muted-foreground text-xs">{progExpanded ? "收起" : "展开"}</span>
                 </button>
               </CollapsibleTrigger>
               <CollapsibleContent className="mt-3 space-y-3">
-                <ProgramTaxonomySelector
-                  compact
-                  value={{
-                    platform: progPlatform,
-                    allowedTaxonomyCategories: progTaxonomyCats,
-                    allowedSeverities: progAllowedSeverities,
-                    excludedVulnClasses: progExcludedVulns,
-                    strictTaxonomy: progStrictTaxonomy,
-                  }}
-                  onChange={(next) => {
-                    setProgPlatform(next.platform);
-                    setProgTaxonomyCats(next.allowedTaxonomyCategories);
-                    setProgAllowedSeverities(next.allowedSeverities);
-                    setProgExcludedVulns(next.excludedVulnClasses);
-                    setProgStrictTaxonomy(next.strictTaxonomy);
-                  }}
-                />
                 <div className="grid gap-2 sm:grid-cols-3">
                   <Input value={progHandle} onChange={(e) => setProgHandle(e.target.value)} placeholder="Handle (X-Bug-Bounty)" />
                   <Input type="number" min={0} max={100} step="0.5" value={progRPS} onChange={(e) => setProgRPS(e.target.value)} placeholder="RPS 上限 (0=不限)" />

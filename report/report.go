@@ -1,5 +1,6 @@
-// Package report renders a deliverable Markdown report from the exploration
-// graph: confirmed findings (with severity/evidence) (docs §15 P5).
+// Package report renders a deliverable Markdown report from confirmed findings
+// (docs §15 P5), supporting bilingual (en/zh) universal penetration-testing
+// and bug-bounty formatting via ProgramProfile.ReportLanguage.
 package report
 
 import (
@@ -12,15 +13,20 @@ import (
 	"github.com/Autumn-27/artex/db"
 )
 
-// Input bundles what the report needs.
+// Input bundles what the task Markdown report needs.
 type Input struct {
-	Title       string
-	Goal        string
-	GeneratedAt time.Time
-	AssetCounts map[string]int
-	Findings    []*db.Node
-	Goals       []GoalLine
-	Coverage    *CoverageSection
+	Title          string
+	Goal           string
+	GeneratedAt    time.Time
+	AssetCounts    map[string]int
+	Findings       []*db.Node
+	DBFindings     []*db.DBFinding
+	Goals          []GoalLine
+	Coverage       *CoverageSection
+	ProgramProfile *db.ProgramProfile
+	AssetNames     map[int64]string
+	ArtifactNames  map[int64]string
+	Lang           string
 }
 
 type CoverageRow struct {
@@ -61,56 +67,80 @@ func parseFinding(n *db.Node) findingView {
 	return findingView{p.VulnClass, p.Name, p.Severity, p.Summary, p.Evidence.PoC}
 }
 
-var sevRank = map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4, "": 5}
+var sevRank = map[string]int{"exceptional": 0, "critical": 1, "high": 2, "medium": 3, "low": 4, "info": 5, "informative": 5, "none": 6, "": 7}
 
 func severityRank(sev string) int {
 	k := strings.ToLower(strings.TrimSpace(sev))
 	if r, ok := sevRank[k]; ok {
 		return r
 	}
-	return 5
+	return 7
 }
 
-// Markdown renders the report.
+// Markdown renders the task-level Markdown report in EN or ZH.
 func Markdown(in Input) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "# 渗透测试报告 — %s\n\n", nz(in.Title, "未命名任务"))
-	fmt.Fprintf(&b, "- **任务目标**：%s\n", nz(in.Goal, "（未指定）"))
-	fmt.Fprintf(&b, "- **生成时间**：%s\n\n", in.GeneratedAt.Format("2006-01-02 15:04:05"))
+	lang := ResolveLang(in.Lang, in.ProgramProfile, in.DBFindings...)
+	lp := getLangPack(lang)
 
-	// summary
-	fmt.Fprintf(&b, "## 摘要\n\n")
-	fmt.Fprintf(&b, "- 确认发现：**%d** 个\n", len(in.Findings))
-	fmt.Fprintf(&b, "- 资产：")
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s — %s\n\n", lp.DocTitlePrefix, nz(in.Title, lp.UnnamedTask))
+	unspecified := "（未指定）"
+	if lang == db.ReportLangEN {
+		unspecified = "(Not specified)"
+	}
+	fmt.Fprintf(&b, "- **%s:** %s\n", lp.TaskGoal, nz(in.Goal, unspecified))
+	fmt.Fprintf(&b, "- **%s:** %s\n\n", lp.GeneratedAt, FormatTimeUTC(in.GeneratedAt))
+
+	totalFindings := len(in.DBFindings)
+	if totalFindings == 0 {
+		totalFindings = len(in.Findings)
+	}
+
+	// Summary
+	fmt.Fprintf(&b, "## %s\n\n", lp.Summary)
+	fmt.Fprintf(&b, "- **%s:** %d\n", lp.ConfirmedFindings, totalFindings)
+	fmt.Fprintf(&b, "- **%s:** ", lp.Assets)
 	var types []string
 	for t := range in.AssetCounts {
 		types = append(types, t)
 	}
 	sort.Strings(types)
-	for i, t := range types {
-		if i > 0 {
-			b.WriteString("、")
+	if len(types) == 0 {
+		b.WriteString(lp.None)
+	} else {
+		sep := "、"
+		if lang == db.ReportLangEN {
+			sep = ", "
 		}
-		fmt.Fprintf(&b, "%s %d", t, in.AssetCounts[t])
+		for i, t := range types {
+			if i > 0 {
+				b.WriteString(sep)
+			}
+			fmt.Fprintf(&b, "%s %d", assetTypeLabel(t, lang), in.AssetCounts[t])
+		}
 	}
 	b.WriteString("\n\n")
 
 	if len(in.Goals) > 0 {
 		met, total := GoalTally(in.Goals)
-		fmt.Fprintf(&b, "## 目标达成情况\n\n")
-		fmt.Fprintf(&b, "- 目标总数：**%d**；已证明达成：**%d**", total, met)
+		fmt.Fprintf(&b, "## %s\n\n", lp.GoalStatus)
+		fmt.Fprintf(&b, "- "+lp.GoalsTotalMet, total, met)
 		if met < total {
-			b.WriteString("（**未全部达成**，任务按「未完成」记录）")
+			b.WriteString(lp.GoalsIncompleteNote)
 		}
 		b.WriteString("\n\n")
 		for i, g := range in.Goals {
-			mark := "未达成"
+			mark := lp.GoalUnmet
 			if g.Met() {
-				mark = "已达成"
+				mark = lp.GoalMet
 			}
 			fmt.Fprintf(&b, "%d. [%s] %s", i+1, mark, g.Text)
 			if g.Criteria != "" {
-				fmt.Fprintf(&b, "（验收标准：%s）", g.Criteria)
+				if lang == db.ReportLangEN {
+					fmt.Fprintf(&b, " (%s: %s)", lp.AcceptanceCriteria, g.Criteria)
+				} else {
+					fmt.Fprintf(&b, "（%s：%s）", lp.AcceptanceCriteria, g.Criteria)
+				}
 			}
 			b.WriteString("\n")
 		}
@@ -118,12 +148,21 @@ func Markdown(in Input) string {
 	}
 
 	if c := in.Coverage; c != nil {
-		fmt.Fprintf(&b, "## 覆盖与排除\n\n")
-		fmt.Fprintf(&b, "- 范围内资产：**%d** 个；已触达：**%d** 个；进行中：**%d** 个；确认漏洞：**%d** 个。\n\n", c.Assets, c.Tested, c.InProgress, c.Findings)
+		fmt.Fprintf(&b, "## %s\n\n", lp.CoverageTitle)
+		if lang == db.ReportLangEN {
+			fmt.Fprintf(&b, "- In-Scope Assets: **%d**; Probed: **%d**; In Progress: **%d**; Confirmed Findings: **%d**.\n\n", c.Assets, c.Tested, c.InProgress, c.Findings)
+		} else {
+			fmt.Fprintf(&b, "- 范围内资产：**%d** 个；已触达：**%d** 个；进行中：**%d** 个；确认漏洞：**%d** 个。\n\n", c.Assets, c.Tested, c.InProgress, c.Findings)
+		}
 		if len(c.Rows) > 0 {
-			b.WriteString("| 未测维度 | 资产类型 | 未测数量 | 样本 |\n|---|---|---:|---|\n")
+			fmt.Fprintf(&b, "| %s | %s | %s | %s |\n|---|---|---:|---|\n",
+				lp.CoverageColDim, lp.CoverageColType, lp.CoverageColUntested, lp.CoverageColSamples)
 			for _, r := range c.Rows {
-				fmt.Fprintf(&b, "| %s | %s | %d | %s |\n", r.Dimension, r.AssetType, r.Untested, r.Samples)
+				at := r.AssetType
+				if lang == db.ReportLangEN {
+					at = assetTypeLabel(r.AssetType, lang)
+				}
+				fmt.Fprintf(&b, "| %s | %s | %d | %s |\n", r.Dimension, at, r.Untested, nz(r.Samples, lp.None))
 			}
 			b.WriteString("\n")
 		}
@@ -132,26 +171,83 @@ func Markdown(in Input) string {
 		}
 	}
 
-	// findings
-	fmt.Fprintf(&b, "## 发现\n\n")
-	if len(in.Findings) == 0 {
-		b.WriteString("_本次未确认漏洞。_\n\n")
-	} else {
-		fs := make([]findingView, 0, len(in.Findings))
-		for _, n := range in.Findings {
-			fs = append(fs, parseFinding(n))
+	// Findings
+	fmt.Fprintf(&b, "## %s\n\n", lp.FindingsSection)
+	if len(in.DBFindings) > 0 {
+		items := append([]*db.DBFinding(nil), in.DBFindings...)
+		sortFindingsForExport(items)
+		for i, f := range items {
+			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), findingTitle(f))
+			body := RenderCleanFindingBody(f, in.ArtifactNames, lang)
+			if body != "" {
+				b.WriteString(demoteMarkdownHeadings(body, 2))
+				b.WriteString("\n\n")
+			}
+			if i < len(items)-1 {
+				b.WriteString("---\n\n")
+			}
 		}
-		sort.SliceStable(fs, func(i, j int) bool { return severityRank(fs[i].Severity) < severityRank(fs[j].Severity) })
-		for i, f := range fs {
-			fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "未分类")))
-			fmt.Fprintf(&b, "%s\n\n", nz(f.Summary, ""))
-			if f.PoC != "" {
+		return cleanText(b.String())
+	}
+
+	if len(in.Findings) == 0 {
+		fmt.Fprintf(&b, "_%s_\n\n", lp.NoFindings)
+		return cleanText(b.String())
+	}
+
+	fs := make([]findingView, 0, len(in.Findings))
+	for _, n := range in.Findings {
+		fs = append(fs, parseFinding(n))
+	}
+	sort.SliceStable(fs, func(i, j int) bool { return severityRank(fs[i].Severity) < severityRank(fs[j].Severity) })
+	for i, f := range fs {
+		fmt.Fprintf(&b, "### %d. [%s] %s\n\n", i+1, strings.ToUpper(nz(f.Severity, "info")), nz(f.Name, nz(f.VulnClass, "Untitled")))
+		if strings.TrimSpace(f.Summary) != "" {
+			fmt.Fprintf(&b, "%s\n\n", f.Summary)
+		}
+		if f.PoC != "" {
+			if lang == db.ReportLangEN {
+				fmt.Fprintf(&b, "**Proof / PoC:**\n\n```\n%s\n```\n\n", f.PoC)
+			} else {
 				fmt.Fprintf(&b, "**PoC / 证据：**\n\n```\n%s\n```\n\n", f.PoC)
 			}
 		}
 	}
 
-	return b.String()
+	return cleanText(b.String())
+}
+
+func demoteMarkdownHeadings(md string, extraHashes int) string {
+	if extraHashes <= 0 || md == "" {
+		return md
+	}
+	prefix := strings.Repeat("#", extraHashes)
+	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
+	inCode := false
+	for i, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if strings.HasPrefix(tr, "```") {
+			inCode = !inCode
+			continue
+		}
+		if inCode {
+			continue
+		}
+		if strings.HasPrefix(tr, "#") {
+			// Cap heading level at ###### (H6).
+			hashes := 0
+			for hashes < len(tr) && tr[hashes] == '#' {
+				hashes++
+			}
+			newLevel := hashes + extraHashes
+			if newLevel > 6 {
+				newLevel = 6
+			}
+			lines[i] = strings.Repeat("#", newLevel) + tr[hashes:]
+			_ = prefix
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func nz(s, d string) string {

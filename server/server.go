@@ -1611,6 +1611,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/export", s.findingsExport)
 	mux.HandleFunc("GET /api/report/export", s.exportTaskDocx)
 	mux.HandleFunc("GET /api/findings/{id}/export", s.exportFindingDocx)
+	mux.HandleFunc("POST /api/findings/{id}/report/regenerate", s.regenerateFindingReport)
 	mux.HandleFunc("GET /api/findings/{id}/regression", s.findingRegression)
 	mux.HandleFunc("POST /api/findings/{id}/regression/check", s.checkFindingRegression)
 	s.registerFindingTraffic(mux)
@@ -3354,13 +3355,16 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	}
 
+	langOverride := strings.TrimSpace(q.Get("lang"))
+	exportOpt := s.renderOptionsForFindings(fs, filter.TaskID, langOverride)
+
 	switch format {
 	case "md-single":
 		setDownload("text/markdown; charset=utf-8", "findings-"+stamp+".md")
-		_, _ = w.Write([]byte(report.FindingsMarkdown(fs, now)))
+		_, _ = w.Write([]byte(report.FindingsMarkdownWithOptions(fs, now, exportOpt)))
 	case "md-zip":
 		path := filepath.Join(stage, "findings.zip")
-		if err := buildFindingsEvidenceZip(path, fs, stage, now); err != nil {
+		if err := buildFindingsEvidenceZipWithOptions(path, fs, stage, now, exportOpt); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -3378,19 +3382,35 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 			names := s.reportAssetNames([]*db.DBFinding{&fCopy})
 			retests, _ := s.m.pg.ListFindingRetests(fCopy.ID)
 			customer := ""
-			classification := "内部资料 · 仅限授权方"
+			classification := ""
+			var itemPP *db.ProgramProfile
+			var itemArts map[int64]string
 			if fCopy.TaskID != nil && *fCopy.TaskID > 0 {
-				if tt := s.m.ResolveTask(strconv.FormatInt(*fCopy.TaskID, 10)); tt != nil {
+				taskIDStr := strconv.FormatInt(*fCopy.TaskID, 10)
+				itemPP = s.taskProgramProfileByID(*fCopy.TaskID)
+				itemArts = s.reportArtifactNames(taskIDStr)
+				if tt := s.m.ResolveTask(taskIDStr); tt != nil {
 					customer = s.taskCustomerNames(tt)
+				}
+			}
+			itemLang := report.ResolveLang(langOverride, itemPP, &fCopy)
+			if customer != "" {
+				if itemLang == db.ReportLangEN {
+					classification = "Confidential · Authorized Engagement Only"
+				} else {
+					classification = "内部资料 · 仅限授权方"
 				}
 			}
 			doc := report.BuildFindingDocx(report.FindingDocxInput{
 				Finding:        &fCopy,
 				GeneratedAt:    now,
 				AssetNameMap:   names,
+				ArtifactNames:  itemArts,
 				Retests:        retests,
 				Customer:       customer,
 				Classification: classification,
+				ProgramProfile: itemPP,
+				Lang:           langOverride,
 				ArtifactImage: func() func(int64) ([]byte, string, bool) {
 					if fCopy.TaskID == nil || *fCopy.TaskID <= 0 {
 						return nil
@@ -3427,7 +3447,7 @@ func (s *Server) findingsExport(w http.ResponseWriter, r *http.Request) {
 		http.ServeContent(w, r, "findings-word.zip", now, file)
 	case "csv":
 		setDownload("text/csv; charset=utf-8", "findings-"+stamp+".csv")
-		_, _ = w.Write(report.FindingsCSV(fs))
+		_, _ = w.Write(report.FindingsCSVWithOptions(fs, exportOpt))
 	case "json":
 		assets := s.resolveFindingAssets(fs)
 		out := make([]FindingDTO, 0, len(fs))
@@ -3507,6 +3527,114 @@ func (s *Server) findingLineage(w http.ResponseWriter, r *http.Request) {
 // The id is the standalone findings-table id (DTO finding_id). Severity edits are
 // mirrored onto the originating exploration node so the per-task view stays in
 // sync. Returns the updated finding DTO.
+func (s *Server) renderOptionsForFindings(fs []*db.DBFinding, filterTaskID, langOverride string) report.RenderOptions {
+	opt := report.RenderOptions{Lang: langOverride}
+	if s == nil || s.m == nil {
+		return opt
+	}
+	artNames := map[int64]string{}
+	taskSeen := map[int64]bool{}
+	var soleTaskID int64
+	if strings.TrimSpace(filterTaskID) != "" {
+		if tid, err := strconv.ParseInt(strings.TrimSpace(filterTaskID), 10, 64); err == nil && tid > 0 {
+			soleTaskID = tid
+			opt.ProgramProfile = s.taskProgramProfileByID(tid)
+			for k, v := range s.reportArtifactNames(strconv.FormatInt(tid, 10)) {
+				artNames[k] = v
+			}
+			taskSeen[tid] = true
+		}
+	}
+	for _, f := range fs {
+		if f.TaskID == nil || *f.TaskID <= 0 || taskSeen[*f.TaskID] {
+			continue
+		}
+		taskSeen[*f.TaskID] = true
+		if soleTaskID == 0 {
+			soleTaskID = *f.TaskID
+		}
+		for k, v := range s.reportArtifactNames(strconv.FormatInt(*f.TaskID, 10)) {
+			artNames[k] = v
+		}
+	}
+	if opt.ProgramProfile == nil && len(taskSeen) == 1 && soleTaskID > 0 {
+		opt.ProgramProfile = s.taskProgramProfileByID(soleTaskID)
+	}
+	if len(artNames) > 0 {
+		opt.ArtifactNames = artNames
+	}
+	return opt
+}
+
+func (s *Server) regenerateFindingReport(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "bad finding id")
+		return
+	}
+	f, err := s.m.pg.GetFinding(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if f == nil {
+		writeErr(w, 404, "finding not found")
+		return
+	}
+	var req struct {
+		Lang string `json:"lang"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	var taskID int64
+	var pp *db.ProgramProfile
+	taskDesc, taskGoal := f.TaskDescription, ""
+	if f.TaskID != nil && *f.TaskID > 0 {
+		taskID = *f.TaskID
+		pp = s.taskProgramProfileByID(taskID)
+		if t := s.m.ResolveTask(strconv.FormatInt(taskID, 10)); t != nil {
+			taskDesc = t.Description
+			taskGoal = t.Goal
+		}
+	}
+	targetLang := report.ResolveLang(req.Lang, pp, f)
+	if norm, ok := db.NormalizeReportLanguage(req.Lang); ok {
+		targetLang = norm
+		_ = s.m.pg.UpdateFindingMetadataByNodeID(r.Context(), f.ID, db.FindingMetadataPatch{ReportLang: norm})
+	}
+	nodeID := int64(0)
+	if f.NodeID != nil && *f.NodeID > 0 {
+		nodeID = *f.NodeID
+	}
+	targetID := f.ID
+	if nodeID > 0 {
+		targetID = nodeID
+	}
+	platformLabel := "default"
+	if pp != nil && strings.TrimSpace(pp.Platform) != "" {
+		platformLabel = pp.Platform
+	}
+	var msg string
+	if targetLang == db.ReportLangEN {
+		msg = fmt.Sprintf("[Manual Report Regeneration] Rewrite the detailed report for finding #%d (node/update_id=%d, severity=%s, title=%q) in professional English. "+
+			"Platform: %s. First inspect existing traffic via get_finding_traffic(finding_id=%d) (and get_task_node_detail if node_id=%d > 0), then save a clean 8-section Markdown report starting strictly at `## Executive Summary` and ending at `## Remediation Guidance` via update_finding_report(finding_id=%d, report=..., evidence_version=..., report_lang=\"en\", taxonomy_entry=..., vulnerable_part=..., cvss_vector=..., cwe_id=..., metric_rationale=..., target_endpoint=..., http_method=..., parameter=..., preconditions=...). "+
+			"Do NOT embed any Triage Scorecard table, internal verification markers (povverify:/validate:), literal root_cause_key text, Verification/Retest section, or raw evidence dumps.",
+			f.ID, targetID, f.Severity, f.Name, platformLabel, f.ID, nodeID, targetID)
+	} else {
+		msg = fmt.Sprintf("【手动重生成报告】请用专业中文重写漏洞 #%d（更新 ID=%d，严重度=%s，标题=%q）的详细报告（目标平台=%s）。"+
+			"请先调用 get_finding_traffic(finding_id=%d) 读取现有流量证据及 version（若 node_id=%d > 0 可辅以 get_task_node_detail），然后调用 update_finding_report(finding_id=%d, report=<从 ## 漏洞概述 开始的 8 节干净中文 Markdown>, evidence_version=..., report_lang=\"zh\", taxonomy_entry=..., vulnerable_part=..., cvss_vector=..., cwe_id=..., metric_rationale=..., target_endpoint=..., http_method=..., parameter=..., preconditions=...) 保存。"+
+			"正文严禁出现分诊评分卡表、内部验证标记（povverify:/validate:）、root_cause_key 字样、复测记录小节或原始证据大段堆砌。",
+			f.ID, targetID, f.Severity, f.Name, platformLabel, f.ID, nodeID, targetID)
+	}
+	s.StartTriggeredRun("reporter", fmt.Sprintf("报告重写 · finding#%d (%s)", f.ID, targetLang), msg, taskID, false, taskDesc, taskGoal)
+	writeJSON(w, 202, map[string]any{
+		"queued":     true,
+		"finding_id": f.ID,
+		"lang":       targetLang,
+	})
+}
+
 func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 	id := int64(atoiDefault(r.PathValue("id"), 0))
 	if id <= 0 {
@@ -3514,17 +3642,28 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Status    *string `json:"status"`
-		Severity  *string `json:"severity"`
-		Name      *string `json:"name"`
-		VulnClass *string `json:"vulnclass"`
+		Status         *string `json:"status"`
+		Severity       *string `json:"severity"`
+		Name           *string `json:"name"`
+		VulnClass      *string `json:"vulnclass"`
+		ReportLang     *string `json:"report_lang"`
+		CVSSVector     *string `json:"cvss_vector"`
+		CWEID          *string `json:"cwe_id"`
+		TaxonomyEntry  *string `json:"taxonomy_entry"`
+		TargetEndpoint *string `json:"target_endpoint"`
+		HTTPMethod     *string `json:"http_method"`
+		Parameter      *string `json:"parameter"`
+		VulnerablePart *string `json:"vulnerable_part"`
+		Preconditions  *string `json:"preconditions"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
 		return
 	}
-	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil {
-		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass")
+	hasMeta := body.ReportLang != nil || body.CVSSVector != nil || body.CWEID != nil || body.TaxonomyEntry != nil ||
+		body.TargetEndpoint != nil || body.HTTPMethod != nil || body.Parameter != nil || body.VulnerablePart != nil || body.Preconditions != nil
+	if body.Status == nil && body.Severity == nil && body.Name == nil && body.VulnClass == nil && !hasMeta {
+		writeErr(w, 400, "nothing to update: provide status/severity/name/vulnclass/metadata")
 		return
 	}
 	if body.Status != nil {
@@ -3582,6 +3721,53 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		}
 		if n == 0 {
 			writeErr(w, 404, "finding not found")
+			return
+		}
+	}
+	if hasMeta {
+		var patch db.FindingMetadataPatch
+		if body.ReportLang != nil {
+			norm, ok := db.NormalizeReportLanguage(*body.ReportLang)
+			if !ok {
+				writeErr(w, 400, "bad report_lang: expected en or zh")
+				return
+			}
+			patch.ReportLang = norm
+		}
+		if body.CVSSVector != nil {
+			vec := db.ExtractCVSS31Vector(*body.CVSSVector)
+			if vec == "" && strings.TrimSpace(*body.CVSSVector) != "" {
+				writeErr(w, 400, "bad cvss_vector")
+				return
+			}
+			patch.CVSSVector = vec
+			if res, cerr := db.ParseAndScoreCVSS31(vec, ""); cerr == nil && res != nil {
+				patch.CVSSScore = res.Score
+			}
+		}
+		if body.CWEID != nil {
+			patch.CWEID = strings.TrimSpace(*body.CWEID)
+		}
+		if body.TaxonomyEntry != nil {
+			patch.TaxonomyEntry = strings.TrimSpace(*body.TaxonomyEntry)
+		}
+		if body.TargetEndpoint != nil {
+			patch.TargetEndpoint = strings.TrimSpace(*body.TargetEndpoint)
+		}
+		if body.HTTPMethod != nil {
+			patch.HTTPMethod = strings.TrimSpace(*body.HTTPMethod)
+		}
+		if body.Parameter != nil {
+			patch.Parameter = strings.TrimSpace(*body.Parameter)
+		}
+		if body.VulnerablePart != nil {
+			patch.VulnerablePart = strings.TrimSpace(*body.VulnerablePart)
+		}
+		if body.Preconditions != nil {
+			patch.Preconditions = strings.TrimSpace(*body.Preconditions)
+		}
+		if err := s.m.pg.UpdateFindingMetadataByNodeID(r.Context(), id, patch); err != nil {
+			writeErr(w, 500, err.Error())
 			return
 		}
 	}
@@ -5454,7 +5640,14 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "no active task")
 		return
 	}
-	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	dbFindings, err := s.m.pg.ListFindingsForExport(db.FindingFilter{TaskID: t.ID, ExcludeStatuses: exportExcludeStatuses}, nil)
+	if err != nil {
+		dbFindings = nil
+	}
+	var nodeFindings []*db.Node
+	if len(dbFindings) == 0 {
+		nodeFindings, _ = t.Store.ListByKind(db.KindFinding, 1000)
+	}
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
 		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
@@ -5462,9 +5655,24 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 			counts[ty] = len(ns)
 		}
 	}
+	goals, _ := t.Store.ListByKind(db.KindGoal, 1000)
+	var pp *db.ProgramProfile
+	if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+		pp = s.taskProgramProfileByID(tid)
+	}
 	md := report.Markdown(report.Input{
-		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
-		AssetCounts: counts, Findings: findings,
+		Title:          t.Description,
+		Goal:           t.Goal,
+		GeneratedAt:    time.Now(),
+		AssetCounts:    counts,
+		Findings:       nodeFindings,
+		DBFindings:     dbFindings,
+		Goals:          report.GoalLines(goals),
+		Coverage:       s.reportCoverage(t),
+		ProgramProfile: pp,
+		AssetNames:     s.reportAssetNames(dbFindings),
+		ArtifactNames:  s.reportArtifactNames(t.ID),
+		Lang:           strings.TrimSpace(r.URL.Query().Get("lang")),
 	})
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(200)
