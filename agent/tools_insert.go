@@ -912,6 +912,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.payloadList(), t.payloadGenerate(), t.payloadScan(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
+		t.requestHumanBrowserClearance(),
 		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(),
 		t.viewImage(), t.authRequest(), t.validateFinding(),
 		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
@@ -948,6 +949,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.payloadList(), t.payloadGenerate(), t.payloadScan(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
+		t.requestHumanBrowserClearance(),
 		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(),
 		t.viewImage(), t.authRequest(), t.validateFinding(),
 		t.kbSearch(), t.kbGet(), t.kbMarkUsed(),
@@ -963,6 +965,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.resolveChains(), t.blackboardGetState(), t.blackboardPromoteChain(), t.blackboardBridgeChains(),
 		t.webCrawlStateGraph(), t.cloudAuditSurface(), t.k8sSurfaceAudit(),
 		t.mobileAPKAudit(), t.mobileFridaHook(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
+		t.requestHumanBrowserClearance(),
 		t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
 	}
 }

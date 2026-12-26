@@ -584,16 +584,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// Default binding = worker (preserves prior behavior). Their runtime availability
 	// is still gated by the global capture switch (hostTools() returns them only when
 	// capture is on), so an off-capture binding simply never surfaces the tool.
-	trafficAgents, _ := json.Marshal([]string{
-		"worker",
-		"worker_recon",
-		"worker_static_research",
-		"worker_fuzzer",
-		"worker_debugger_triage",
-		"worker_bypass",
-		"worker_payload_crafter",
-		"worker_exploit_architect",
-	})
+	trafficAgents, _ := json.Marshal(append([]string{"worker"}, agent.SpecialistAgentKeys()...))
 	for _, t := range traffic.SeedToolMetas() {
 		schema, _ := json.Marshal(t.InputSchema())
 		if err := pg.SeedTool(t.Name(), t.Description(), schema, trafficAgents); err != nil {

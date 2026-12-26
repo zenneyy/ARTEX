@@ -12,6 +12,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -717,6 +718,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedBypassAndCrafterV7()      // 补齐 worker_bypass / worker_payload_crafter 工具集与联动绑定(一次性)
 	s.seedAllAgentsMaxDepthV8()     // 全量对齐 17 个内置 agent 的工具/技能/默认提示词至最大深度(一次性)
 	s.seedUpgradedAgentToolBindings()  // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
+	s.reseedBypassCrafterChainPromptsV6() // 刷齐 bypass / payload_crafter / exploit_architect 深度闭合与链接提示词(一次性)
+	s.seedChainingSpecialistV9()          // 补齐 worker_chaining 工具/技能/提示词及全量专家对齐(一次性)
 }
 
 // refreshBuiltinToolSchemas propagates code schema/description changes on the
@@ -725,7 +728,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v17_complete_wiring"
+	const flag = "tool_schema_refresh_v18_dynamic_chaining_hitl"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -753,6 +756,8 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		"target_version_recon": true, "api_fuzz_triage_anomaly": true,
 		"web_pivot_cloud_ssrf": true, "web_crawl_state_graph": true,
 		"web_crawl_spa": true, "payload_list": true, "payload_generate": true,
+		"bypass_probe_oracle": true, "payload_craft_adaptive": true, "payload_transform_pipeline": true,
+		"blackboard_break_plateau": true, "add_intent": true, "request_human_browser_clearance": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] && !strings.HasPrefix(sd.Key, "hexstrike_") && !strings.HasPrefix(sd.Key, "web_burp_") {
@@ -1011,6 +1016,84 @@ func (s *Server) reseedSpecialistPrompts() {
 		}
 		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 			log.Printf("[prompts] %s 提示词重刷失败: %v", key, err)
+		}
+	}
+}
+
+// reseedBypassCrafterChainPromptsV6 refreshes worker_bypass, worker_payload_crafter, and
+// worker_exploit_architect default prompts once when upgraded with closed-loop negative
+// memory, constraint-aware synthesis, and N-hop chain PoV variable piping.
+func (s *Server) reseedBypassCrafterChainPromptsV6() {
+	const flag = "crs_specialist_prompts_v6_bypass_crafter_chain"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	seeds := agent.BuiltinPromptSeeds()
+	for _, key := range agent.SpecialistAgentKeys() {
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		tmpl := seeds[key]
+		if tmpl == "" {
+			continue
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+			continue
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] %s v6 提示词重刷失败: %v", key, err)
+		}
+	}
+}
+
+// seedChainingSpecialistV9 idempotently synchronizes worker_chaining, planner/bypass/crafter
+// updated default prompts, and dynamic tool/skill bindings across all registered specialists.
+func (s *Server) seedChainingSpecialistV9() {
+	const flag = "crs_chaining_and_zero_hardcoding_v9"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, sd := range agent.BuiltinToolSeeds() {
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+	for ak, keys := range agent.SpecialistToolKeys() {
+		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
+			log.Printf("[v9] sync tools for %s failed: %v", ak, err)
+		}
+	}
+	var trafficKeys []string
+	for _, tm := range traffic.SeedToolMetas() {
+		trafficKeys = append(trafficKeys, tm.Name())
+	}
+	if len(trafficKeys) > 0 {
+		for _, ak := range agent.SpecialistAgentKeys() {
+			_ = s.m.pg.AddAgentToToolBinding(ak, trafficKeys)
+		}
+	}
+	_, _ = s.m.pg.Exec(`UPDATE agents SET interactive_shell=true WHERE key='worker_chaining'`)
+	_ = s.m.pg.SeedBuiltinSkillVisibility()
+
+	prompts := agent.BuiltinPromptSeeds()
+	for _, key := range append([]string{"planner", "pentest", "retester"}, agent.SpecialistAgentKeys()...) {
+		tmpl := prompts[key]
+		if strings.TrimSpace(tmpl) == "" {
+			continue
+		}
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+			continue
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[v9] refresh prompt for %s failed: %v", key, err)
 		}
 	}
 }

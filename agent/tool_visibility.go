@@ -16,15 +16,19 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"hash/fnv"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
 )
 
-const defaultToolVisibilityLimit = 0 // 默认关闭；设置 POJUN_TOOL_VISIBILITY_LIMIT=30 才启用
+const defaultToolVisibilityLimit = 48 // Retain core + intent-matched domain tools eagerly; defer long-tail niche schemas to search_tools (POJUN_TOOL_VISIBILITY_LIMIT=0 disables).
 
 // ToolVisibilityLimit is a package hook so the server can later wire a setting.
 // nil/unset = env POJUN_TOOL_VISIBILITY_LIMIT (0=off, default off).
@@ -60,6 +64,13 @@ var essentialToolNames = map[string]bool{
 	"set_goals": true, "add_hint": true,
 	"get_finding_traffic": true, "get_task_node_detail": true,
 	"traffic_search": true, "traffic_get": true, "bind_finding_traffic": true,
+	"blackboard_get_state": true, "blackboard_promote_chain": true, "blackboard_bridge_chains": true, "blackboard_break_plateau": true,
+	"resolve_exploit_chains": true, "record_primitive": true, "forge_verify_chain_pov": true, "diff_responses": true,
+	"bypass_probe_oracle": true, "payload_craft_adaptive": true, "payload_transform_pipeline": true, "bypass_record_winning": true,
+	"payload_corpus_search": true, "payload_corpus_get": true, "payload_corpus_wordlists": true,
+	"request_human_browser_clearance": true,
+	"web_test_auth_matrix": true, "web_test_race_condition": true, "web_rscan": true, "web_crawl_spa": true,
+	"fuzz_param": true, "post_exploit_handoff": true,
 }
 
 type toolQueryCtxKey struct{}
@@ -115,9 +126,10 @@ func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def Defer
 
 	selected := map[string]bool{}
 	query := toolQueryFromContext(ctx)
+	var cachedIdx *bm25Index
 	if query != "" && need > 0 {
-		idx := buildToolBM25(tools)
-		for _, n := range idx.search(query, need) {
+		cachedIdx = buildToolBM25(tools)
+		for _, n := range cachedIdx.search(query, need) {
 			selected[n] = true
 		}
 	}
@@ -158,11 +170,49 @@ func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def Defer
 		return tools, def
 	}
 	// BM25 discovery tool: supplemental to the SDK's keyword SearchExtraTools.
-	tools = append(tools, buildToolSearchTool(tools, deferredSet))
+	tools = append(tools, buildToolSearchToolWithIndex(tools, deferredSet, cachedIdx))
 	return tools, def
 }
 
+var (
+	toolBM25Mu    sync.RWMutex
+	toolBM25Cache = map[string]*bm25Index{}
+)
+
+func toolSetBM25Signature(tools []actool.CoreTool) string {
+	h := fnv.New64a()
+	for _, t := range tools {
+		h.Write([]byte(t.Name()))
+		h.Write([]byte{0})
+		h.Write([]byte(t.Description()))
+		h.Write([]byte{0})
+		h.Write([]byte(t.Prompt()))
+		h.Write([]byte{0})
+		if s := t.InputSchema(); len(s) > 0 {
+			keys := make([]string, 0, len(s))
+			for k := range s {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				h.Write([]byte(k))
+				h.Write([]byte{1})
+			}
+		}
+		h.Write([]byte{2})
+	}
+	return fmt.Sprintf("%d:%016x", len(tools), h.Sum64())
+}
+
 func buildToolBM25(tools []actool.CoreTool) *bm25Index {
+	sig := toolSetBM25Signature(tools)
+	toolBM25Mu.RLock()
+	cached := toolBM25Cache[sig]
+	toolBM25Mu.RUnlock()
+	if cached != nil {
+		return cached
+	}
+
 	names := make([]string, 0, len(tools))
 	texts := make([]string, 0, len(tools))
 	for _, t := range tools {
@@ -175,18 +225,33 @@ func buildToolBM25(tools []actool.CoreTool) *bm25Index {
 		}
 		texts = append(texts, t.Name()+" "+t.Description()+" "+t.Prompt()+" "+schema)
 	}
-	return newBM25Index(names, texts)
+	idx := newBM25Index(names, texts)
+
+	toolBM25Mu.Lock()
+	if len(toolBM25Cache) >= 64 {
+		toolBM25Cache = make(map[string]*bm25Index, 16)
+	}
+	toolBM25Cache[sig] = idx
+	toolBM25Mu.Unlock()
+	return idx
 }
 
 // buildToolSearchTool exposes BM25 ranking to the model when some tools are
 // deferred. It returns name/description/schema so the model can then invoke the
 // tool via the SDK's ExecuteExtraTool.
 func buildToolSearchTool(tools []actool.CoreTool, deferred map[string]bool) actool.CoreTool {
+	return buildToolSearchToolWithIndex(tools, deferred, nil)
+}
+
+func buildToolSearchToolWithIndex(tools []actool.CoreTool, deferred map[string]bool, prebuilt *bm25Index) actool.CoreTool {
 	byName := make(map[string]actool.CoreTool, len(tools))
 	for _, t := range tools {
 		byName[t.Name()] = t
 	}
-	idx := buildToolBM25(tools)
+	idx := prebuilt
+	if idx == nil {
+		idx = buildToolBM25(tools)
+	}
 	return actool.Build(actool.Spec{
 		Name: "search_tools",
 		Description: "BM25 搜索工具（包括当前被延迟、schema 未加载的工具）。" +

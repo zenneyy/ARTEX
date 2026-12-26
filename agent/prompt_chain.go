@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"strings"
@@ -105,6 +105,9 @@ func RuntimeSystem(agentKey, def string, vars any, pp ProfilePrompt, o TailOptio
 // PreviewVarsFor returns the sample template variables for an agent. Exported so
 // tests can rebuild a runtime assembly with exactly the values the preview shows.
 func PreviewVarsFor(agentKey string) any {
+	if IsWorkerAgentKey(agentKey) {
+		return WorkerVars{ProxyAddr: "<出口代理>", WorkerName: "", DataDir: "<数据目录>", Now: nowStr()}
+	}
 	switch agentKey {
 	case "goals":
 		// EngagementDescription is registered in the catalog but the runtime
@@ -112,8 +115,6 @@ func PreviewVarsFor(agentKey string) any {
 		return GoalsVars{EngagementDescription: "", DataDir: "<数据目录>", Now: nowStr()}
 	case "planner":
 		return PlannerVars{Goal: "<任务目标>", Scope: "", AssetSummary: "", DataDir: "<数据目录>", Now: nowStr()}
-	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect":
-		return WorkerVars{ProxyAddr: "<出口代理>", WorkerName: "", DataDir: "<数据目录>", Now: nowStr()}
 	case "mainagent":
 		return MainVars{Goal: "<任务目标>", AssetSummary: "", FindingsSummary: "", DataDir: "<数据目录>", Now: nowStr()}
 	default:
@@ -142,20 +143,7 @@ func StaticTailSegments(agentKey string, o TailOptions) []PromptSegment {
 		return PromptSegment{Key: key, Title: title, Source: "code", Gate: gate, Present: false, Available: true, Reason: reason}
 	}
 
-	switch agentKey {
-	case "planner":
-		return []PromptSegment{
-			code("artifact_spec", "中间产物输出规约", artifactSpec(workDir)),
-			code("coverage_matrix", "漏洞覆盖矩阵", coverageMatrixPlannerGuidance),
-			code("scope_verify", "授权边界与复核优先", scopeVerifyPlannerGuidance),
-			code("exec_face_planner", "执行面编排", execFacePlannerGuidance),
-			code("engagement_framing", "交战框定", engagementFraming),
-			code("impact_orchestration", "影响编排", impactOrchestrationGuidance),
-			code("blackboard", "规划黑板", blackboardPlannerGuidance),
-			code("untrusted_output", "不可信工具输出边界", untrustedOutputGuidance),
-		}
-
-	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect":
+	if IsWorkerAgentKey(agentKey) {
 		traffic := conditional("traffic_tools", "流量工具说明", "需开启流量捕获", "流量捕获未开启，运行时不会出现 traffic_* 工具")
 		if o.CAEnabled {
 			traffic.Present, traffic.Reason, traffic.Text = true, "", workerTrafficBlock(true)
@@ -179,6 +167,20 @@ func StaticTailSegments(agentKey string, o TailOptions) []PromptSegment {
 		}
 		out = append(out, hostToolsSegment(o))
 		return out
+	}
+
+	switch agentKey {
+	case "planner":
+		return []PromptSegment{
+			code("artifact_spec", "中间产物输出规约", artifactSpec(workDir)),
+			code("coverage_matrix", "漏洞覆盖矩阵", coverageMatrixPlannerGuidance),
+			code("scope_verify", "授权边界与复核优先", scopeVerifyPlannerGuidance),
+			code("exec_face_planner", "执行面编排", execFacePlannerGuidance),
+			code("engagement_framing", "交战框定", engagementFraming),
+			code("impact_orchestration", "影响编排", impactOrchestrationGuidance),
+			code("blackboard", "规划黑板", blackboardPlannerGuidance),
+			code("untrusted_output", "不可信工具输出边界", untrustedOutputGuidance),
+		}
 
 	case "mainagent":
 		out := []PromptSegment{

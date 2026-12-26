@@ -290,3 +290,23 @@ func TestEnsurePATTRepo_UsesLocalRunnerAndPreservesMountDir(t *testing.T) {
 		t.Fatalf("expected cleaned directory to have zero entries, got entries=%d err=%v", len(entries), rErr)
 	}
 }
+
+func BenchmarkSearchPATT(b *testing.B) {
+	dir := b.TempDir()
+	for i := 0; i < 60; i++ {
+		sub := filepath.Join(dir, "Cat"+string(rune('A'+i%26)), "doc.md")
+		_ = os.MkdirAll(filepath.Dir(sub), 0o755)
+		_ = os.WriteFile(sub, []byte("# Title\n## WAF Bypass\n```html\n<details open ontoggle=confirm(1)>\n```\n"), 0o644)
+	}
+	InvalidatePATTIndex(dir)
+	_, err := SearchPATT(dir, "ontoggle waf", "", false, 10)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := SearchPATT(dir, "ontoggle waf", "", false, 10); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

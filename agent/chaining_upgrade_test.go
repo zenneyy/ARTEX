@@ -292,3 +292,123 @@ func TestC5C6_PatchDiffNextActionsAndToolRegistrations(t *testing.T) {
 		t.Fatal("BuiltinToolSeeds missing forge_verify_chain_pov")
 	}
 }
+
+func TestChainCookieExtractionAndPromoteBypassPropagation(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/login/leak":
+			http.SetCookie(w, &http.Cookie{Name: "artex_sid", Value: "tok+abc/123=", Path: "/"})
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"issued"}`))
+		case "/admin/check":
+			if r.URL.Query().Get("s") != "tok+abc/123=" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"admin_panel":"unlocked"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	const taskID int64 = 88109
+	defer func() {
+		globalBlackboardRegistry.mu.Lock()
+		delete(globalBlackboardRegistry.tasks, taskID)
+		globalBlackboardRegistry.mu.Unlock()
+	}()
+	if gov := getOrInitTaskBountyGovernor(taskID); gov != nil {
+		_ = gov.SetPolicy(guard.BountyScopePolicy{
+			ProgramName:        "ChainLab",
+			InScopeDomains:     []string{"*"},
+			DisallowPrivateIPs: false,
+			AllowPrivateLab:    true,
+		})
+	}
+	defer CleanupTaskBountyGovernor(taskID)
+
+	ts := NewToolSet(nil, "chain-cookie-test")
+	ts.SetTaskID(taskID)
+	ledger := NewToolOutputLedger()
+	ctx := WithToolOutputs(context.Background(), ledger, EvidenceVerifyBlock)
+
+	payload, _ := json.Marshal(map[string]any{
+		"title": "Cookie extract + urlencode propagation chain",
+		"steps": []map[string]any{
+			{
+				"name":   "Capture leaked cookie",
+				"method": "GET",
+				"url":    srv.URL + "/login/leak",
+				"extract": map[string]string{
+					"sid": "cookie:artex_sid",
+				},
+				"expect_status": []int{200},
+			},
+			{
+				"name":          "Replay URL-encoded cookie token into admin check",
+				"method":        "GET",
+				"url":           srv.URL + "/admin/check?s={{urlencode:step1.sid}}",
+				"expect_status": []int{200},
+			},
+		},
+		"oracle": map[string]any{
+			"expect_status": []int{200},
+			"body_contains": "admin_panel",
+		},
+	})
+	res, err := ts.forgeVerifyChainPoV().Call(ctx, payload, nil)
+	if err != nil {
+		t.Fatalf("forge_verify_chain_pov err: %v", err)
+	}
+	if !strings.Contains(res.Flatten(), `"verified":true`) {
+		t.Fatalf("expected verified=true for cookie:+urlencode chain, got:\n%s", res.Flatten())
+	}
+
+	// Verify Promoted chain carries context + host WinningBypass
+	tb := GetTaskBlackboard(taskID)
+	tb.RecordAttemptOutcome(AttemptOutcome{
+		Host:            "portal.chain.local",
+		WAFVendor:       "cloudflare",
+		EndpointPattern: "/api/v1",
+		ToolName:        "bypass_probe_oracle",
+		Class:           FailWAFBlock,
+		Success:         true,
+		Technique:       "encoding:json_unicode",
+		Encoding:        "json_unicode",
+	})
+	pg := NewPrimitiveGraph()
+	pLeak := pg.Register(Primitive{
+		ID:     "prim_c1",
+		Class:  ClassInfoLeak,
+		Name:   "CORS Token Leak",
+		Yields: []Capability{{Type: "TOKEN", Key: "SESSION_HIJACK"}},
+		Context: map[string]any{
+			"host":   "portal.chain.local",
+			"url":    "https://portal.chain.local/oauth/token",
+			"method": "GET",
+		},
+	})
+	pAdmin := pg.Register(Primitive{
+		ID:       "prim_c2",
+		Class:    ClassAuthBypass,
+		Name:     "Admin API Escalation",
+		Requires: []Requirement{{Type: "TOKEN", Key: "SESSION_HIJACK"}},
+		Context: map[string]any{
+			"host":   "portal.chain.local",
+			"url":    "https://portal.chain.local/api/admin",
+			"param":  "role",
+			"method": "POST",
+		},
+	})
+	_ = pLeak
+	promRes, perr := PromoteTaskExploitChain(context.Background(), pg, nil, nil, taskID, pAdmin.ID, nil)
+	if perr != nil || promRes["status"] != "promoted" {
+		t.Fatalf("PromoteTaskExploitChain err=%v res=%+v", perr, promRes)
+	}
+	rawProm, _ := json.Marshal(promRes)
+	if !strings.Contains(string(rawProm), `"param":"role"`) || !strings.Contains(string(rawProm), `"encoding":"json_unicode"`) {
+		t.Fatalf("expected promoted chain steps + inherited winning_bypasses, got %s", string(rawProm))
+	}
+}

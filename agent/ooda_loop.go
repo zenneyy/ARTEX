@@ -179,6 +179,78 @@ func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap Blackb
 	return dec
 }
 
+// ReadyChainSpecialist selects the optimal specialist for a solved exploit chain:
+// memory/binary chains go to RoleExploitArchitect, while Web/API/Cloud/Mobile chains go to RoleChaining.
+func ReadyChainSpecialist(chain ExploitChain) SpecialistRole {
+	checkPrim := func(p Primitive) bool {
+		if p.Class == ClassMemoryCorruption || p.Class == ClassArbitraryWrite {
+			return true
+		}
+		for _, r := range p.Requires {
+			u := strings.ToUpper(strings.TrimSpace(r.Type + ":" + r.Key))
+			if strings.Contains(u, "BASE_ADDRESS") || strings.Contains(u, "KASLR") || strings.Contains(u, "SAVED_RIP") || strings.Contains(u, "ARBITRARY_WRITE") || strings.Contains(u, "MEMORY") || strings.Contains(u, "STACK_") || strings.Contains(u, "CANARY") || strings.Contains(u, "HEAP_") || strings.HasPrefix(u, "ADDRESS:") {
+				return true
+			}
+		}
+		for _, y := range p.Yields {
+			u := strings.ToUpper(strings.TrimSpace(y.Type + ":" + y.Key))
+			if strings.Contains(u, "BASE_ADDRESS") || strings.Contains(u, "KASLR") || strings.Contains(u, "SAVED_RIP") || strings.Contains(u, "ARBITRARY_WRITE") || strings.Contains(u, "MEMORY") || strings.Contains(u, "STACK_") || strings.Contains(u, "CANARY") || strings.Contains(u, "HEAP_") || strings.HasPrefix(u, "ADDRESS:") {
+				return true
+			}
+		}
+		return false
+	}
+	if checkPrim(chain.GoalPrimitive) {
+		return RoleExploitArchitect
+	}
+	for _, st := range chain.Steps {
+		if checkPrim(st) {
+			return RoleExploitArchitect
+		}
+	}
+	return RoleChaining
+}
+
+// BreakthroughStrategyDescriptor documents one plateau-breaking strategy dynamically
+// for both agent schemas and UI overview panels (single source of truth).
+type BreakthroughStrategyDescriptor struct {
+	Key        string `json:"key"`
+	Label      string `json:"label"`
+	Category   string `json:"category"`
+	Specialist string `json:"specialist"`
+	Hint       string `json:"hint"`
+}
+
+// BreakthroughStrategyCatalog returns the canonical list of OODA plateau-breaking strategies.
+func BreakthroughStrategyCatalog() []BreakthroughStrategyDescriptor {
+	return []BreakthroughStrategyDescriptor{
+		{Key: "pivot_to_waf_auth_mobile_bypass", Label: "WAF / Auth / Pinning Bypass", Category: "bypass", Specialist: string(RoleBypassSpecialist), Hint: "Isolate blocked tokens/parser differentials via bypass_probe_oracle & record WinningBypass"},
+		{Key: "pivot_to_adaptive_payload_craft", Label: "Adaptive Payload Craft", Category: "payload", Specialist: string(RolePayloadCrafter), Hint: "Synthesize constraint-aware & context-escaped payloads via payload_craft_adaptive"},
+		{Key: "pivot_to_cross_domain_chain", Label: "Cross-Domain Exploit Chaining", Category: "chaining", Specialist: string(RoleChaining), Hint: "Escalate P4/P3 primitives (IDOR/XSS/SSRF/InfoLeak/Cloud/Mobile) into multi-hop P1 PoV"},
+		{Key: "pivot_to_parser_differential", Label: "Parser Differential", Category: "bypass", Specialist: string(RolePayloadCrafter), Hint: "HTTP path normalization, duplicate JSON keys, HPP & multipart boundaries"},
+		{Key: "pivot_to_auth_matrix_concurrency", Label: "Auth Matrix & Race Strike", Category: "web", Specialist: string(RoleExploitArchitect), Hint: "BOLA/BFLA matrix sweep & single-packet TOCTOU race testing"},
+		{Key: "pivot_to_burp_manual_repeater_and_oob", Label: "Burp Repeater & OOB", Category: "web", Specialist: string(RoleExploitArchitect), Hint: "Active-proxy traffic diffing & Collaborator OOB probing"},
+		{Key: "pivot_to_js_and_state_graph_deep_dive", Label: "JS Bundle & SPA State Graph", Category: "recon", Specialist: string(RoleRecon), Hint: "Webpack/sourcemap route extraction & deep authenticated UI crawling"},
+		{Key: "pivot_to_oob_ssrf_and_second_order", Label: "OOB SSRF & Second-Order", Category: "chaining", Specialist: string(RoleChaining), Hint: "Blind SSRF/IMDSv2 pivots & second-order stored execution"},
+		{Key: "pivot_to_api_fuzzbrain", Label: "API FuzzBrain Schema Sweep", Category: "fuzzer", Specialist: string(RoleFuzzer), Hint: "OpenAPI/GraphQL/gRPC stateful resource dependency fuzzing"},
+		{Key: "pivot_to_cloud_k8s_audit", Label: "Cloud IAM & K8s Audit", Category: "cloud", Specialist: string(RoleRecon), Hint: "IAM AssumeRole, storage ACL & K8s/Kubelet surface enumeration"},
+		{Key: "pivot_to_mobile_frida_dynamic", Label: "Mobile APK & Frida Hook", Category: "mobile", Specialist: string(RoleBypassSpecialist), Hint: "AVD dynamic instrumentation, SSL pinning bypass & crypto key hooks"},
+		{Key: "pivot_to_static_cpg", Label: "Static CPG Taint Slice", Category: "code", Specialist: string(RoleStaticResearch), Hint: "Code Property Graph interprocedural taint & AST hypothesis search"},
+		{Key: "pivot_to_concolic_angr", Label: "Concolic / Symbolic Solver", Category: "binary", Specialist: string(RoleDebuggerTriage), Hint: "angr/Z3 symbolic constraint inversion for hard branch checks"},
+		{Key: "pivot_to_grammar_fuzzing", Label: "Grammar Corpus Mutation", Category: "binary", Specialist: string(RoleFuzzer), Hint: "Dictionary/grammar-aware fuzzing & Sancov plateau escape"},
+	}
+}
+
+// BreakthroughStrategyKeys returns canonical strategy keys in catalog order.
+func BreakthroughStrategyKeys() []string {
+	cat := BreakthroughStrategyCatalog()
+	keys := make([]string, 0, len(cat))
+	for _, c := range cat {
+		keys = append(keys, c.Key)
+	}
+	return keys
+}
+
 // Evaluate performs the Observe -> Orient -> Decide cycle on the blackboard snapshot.
 func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, runningCount int) OODADecision {
 	now := time.Now()
@@ -188,9 +260,9 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 		topChain := snap.ReadyChains[0]
 		return OODADecision{
 			CurrentState:     StateWeaponizationReady,
-			TargetSpecialist: RoleExploitArchitect,
+			TargetSpecialist: ReadyChainSpecialist(topChain),
 			SuggestedGoal: fmt.Sprintf(
-				"Synthesize standalone executable PoV for chain '%s' (Goal: %s) and verify in ephemeral sandbox.",
+				"Synthesize standalone executable PoV for chain '%s' (Goal: %s) and verify deterministically.",
 				topChain.GoalPrimitive.Name, topChain.GoalPrimitive.Class,
 			),
 			ChainToWeaponize: &topChain,
@@ -214,6 +286,8 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 			specialist = RoleBypassSpecialist
 		} else if strings.Contains(pivot, "craft") || strings.Contains(pivot, "parser") {
 			specialist = RolePayloadCrafter
+		} else if strings.Contains(pivot, "chain") || strings.Contains(pivot, "oob_ssrf") {
+			specialist = RoleChaining
 		} else if strings.Contains(pivot, "auth") || strings.Contains(pivot, "concurrency") || strings.Contains(pivot, "burp") || strings.Contains(pivot, "repeater") {
 			specialist = RoleExploitArchitect
 		}
@@ -368,6 +442,14 @@ func (e *OODALoopEngine) executeBreakthroughCore(ctx context.Context, taskID int
 			"target":   RolePayloadCrafter,
 		}, nil
 
+	case "pivot_to_cross_domain_chain":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Dispatched Exploit Chaining Specialist (blackboard_resolve_chains + forge_verify_chain_pov + web_test_auth_matrix + web_pivot_cloud_ssrf) to escalate P4/P3 primitives into verified multi-hop P1/P2 impact.",
+			"target":   RoleChaining,
+		}, nil
+
 	case "pivot_to_js_and_state_graph_deep_dive":
 		return map[string]any{
 			"status":   "breakthrough_initiated",
@@ -381,7 +463,7 @@ func (e *OODALoopEngine) executeBreakthroughCore(ctx context.Context, taskID int
 			"status":   "breakthrough_initiated",
 			"strategy": strategy,
 			"action":   "Pivoted to blind out-of-band SSRF/cloud metadata (web_pivot_cloud_ssrf + oast_token/poll), second-order stored injection chains, cache-key/host-header differentials, and WebSocket/GraphQL subscription abuse.",
-			"target":   RoleExploitArchitect,
+			"target":   RoleChaining,
 		}, nil
 
 	case "pivot_to_cloud_k8s_audit":

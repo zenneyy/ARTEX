@@ -50,7 +50,7 @@ import {
   resolveCapabilityProfile,
   type TaskStealthOverride,
 } from "@/lib/capability";
-import type { LLMProfile, Task } from "@/lib/types";
+import type { LLMProfile, Task, TaskBrowserPendingChallenge } from "@/lib/types";
 
 import { PlanReviewSheet } from "./plan-review-sheet";
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -366,6 +366,8 @@ function TaskDetailInner() {
   const [loaded, setLoaded] = React.useState(false);
   const [tab, setTab] = React.useState(searchParams.get("tab") || "sessions");
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
+  const [pendingChallenge, setPendingChallenge] = React.useState<TaskBrowserPendingChallenge | null>(null);
+  const [resolvingChallenge, setResolvingChallenge] = React.useState(false);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
   const [restarting, setRestarting] = React.useState(false);
@@ -398,7 +400,7 @@ function TaskDetailInner() {
   React.useEffect(() => {
     if (taskMissing) return;
     let alive = true;
-    const load = () => {
+    const loadPending = () => {
       api
         .interceptTask(id)
         .then((rows) => {
@@ -407,9 +409,17 @@ function TaskDetailInner() {
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
+      api
+        .taskComputerState(id)
+        .then((st) => {
+          if (alive) setPendingChallenge(st.pending_challenge ?? null);
+        })
+        .catch(() => {
+          // Polling is best-effort; ignore transient errors.
+        });
     };
-    void load();
-    const t = setInterval(load, 5000);
+    void loadPending();
+    const t = setInterval(loadPending, 5000);
     return () => {
       alive = false;
       clearInterval(t);
@@ -733,12 +743,64 @@ function TaskDetailInner() {
           <span className="inline-flex">{archiveTrigger}</span>
         </div>
         <p className="line-clamp-2 text-muted-foreground text-xs sm:truncate">{task.goal}</p>
+        {pendingChallenge && (
+          <Alert className="border-amber-500/60 bg-amber-500/10 py-2 text-amber-950 dark:text-amber-100">
+            <CircleAlertIcon className="size-4 text-amber-500" />
+            <AlertTitle className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
+              <span>
+                人工验证阻塞（{pendingChallenge.worker_role || "worker"}）：检测到{" "}
+                {pendingChallenge.challenge_type || "CAPTCHA/验证页"}
+              </span>
+              <span className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  className="h-6 px-2 text-[11px]"
+                  onClick={() => setTab("computer")}
+                >
+                  打开 Computer Use 完成验证
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={resolvingChallenge}
+                  className="h-6 px-2 text-[11px]"
+                  onClick={async () => {
+                    setResolvingChallenge(true);
+                    try {
+                      const next = await api.taskComputerResolveChallenge(id, {
+                        challenge_id: pendingChallenge.challenge_id,
+                        action: "solved",
+                      });
+                      setPendingChallenge(next.pending_challenge ?? null);
+                      toast.success(`已同步认证并恢复 ${pendingChallenge.worker_role || "worker"} 执行`);
+                    } catch (err) {
+                      toast.error(`恢复失败：${(err as Error).message}`);
+                    } finally {
+                      setResolvingChallenge(false);
+                    }
+                  }}
+                >
+                  Solved — Resume {pendingChallenge.worker_role || "Worker"}
+                </Button>
+              </span>
+            </AlertTitle>
+            <AlertDescription className="truncate font-mono text-[11px] opacity-90">
+              {pendingChallenge.url}
+              {pendingChallenge.reason ? ` — ${pendingChallenge.reason}` : ""}
+            </AlertDescription>
+          </Alert>
+        )}
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto max-sm:[mask-image:linear-gradient(to_right,#000_88%,transparent)]">
           <TabsList variant="default" className="min-w-max">
             {TABS.map((t) => (
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
+                {t.value === "computer" && pendingChallenge && (
+                  <span className="ml-1.5 inline-flex size-2 rounded-full bg-amber-500 animate-pulse" />
+                )}
                 {t.value === "intercept" && interceptPendingCount > 0 && (
                   <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 font-semibold text-[10px] text-white leading-none">
                     {interceptPendingCount > 99 ? "99+" : interceptPendingCount}

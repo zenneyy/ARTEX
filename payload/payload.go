@@ -5,7 +5,9 @@
 package payload
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -331,12 +333,63 @@ func decodeCandidates(source string) []string {
 	return out
 }
 
+// SupportedWebEncoders returns every encoding/digest/signing step supported by TransformWebPayload.
+func SupportedWebEncoders() []string {
+	return []string{
+		"url",
+		"double_url",
+		"url_case_mix",
+		"url_full_hex",
+		"base64",
+		"hex",
+		"html_entity",
+		"html_entity_dec",
+		"xml_entity_hex",
+		"unicode_fullwidth",
+		"utf16",
+		"utf16be_bom",
+		"js_unicode",
+		"json_unicode",
+		"js_fromcharcode",
+		"js_octal",
+		"css_hex",
+		"case_alt",
+		"sql_versioned",
+		"sql_hex",
+		"sql_char",
+		"tab_split",
+		"whitespace_tab_nl",
+		"overlong_utf8",
+		"chunked_comment",
+		"path_semicolon",
+		"multipart_safe_pad",
+		"oversize_json_pad",
+		"sha256_hex",
+		"hmac_sha256:<key>",
+		"hmac_sha512:<key>",
+	}
+}
+
+// SupportedWrapModes returns every HTTP/token framing wrapper supported by payload_transform_pipeline.
+func SupportedWrapModes() []string {
+	return []string{
+		"raw",
+		"json_field",
+		"multipart_form",
+		"xml_utf16be",
+		"jwt_alg_none",
+		"hpp",
+		"oversize_json",
+	}
+}
+
 // TransformWebPayload applies composable multi-encoder transforms (url, double_url,
-// unicode_fullwidth, html_entity, utf16, base64, hex, chunked_comment) for adaptive probes.
+// unicode_fullwidth, html_entity, utf16, base64, hex, chunked_comment, sha256_hex, hmac_sha256:<key>) for adaptive probes.
 func TransformWebPayload(raw string, chain ...string) string {
 	cur := raw
 	for _, enc := range chain {
-		switch strings.ToLower(strings.TrimSpace(enc)) {
+		encSpec := strings.TrimSpace(enc)
+		switch strings.ToLower(encSpec) {
 		case "", "none":
 			continue
 		case "url":
@@ -470,6 +523,79 @@ func TransformWebPayload(raw string, chain ...string) string {
 			cur = strings.ReplaceAll(strings.ReplaceAll(cur, "/", "%c0%af"), ".", "%c0%ae")
 		case "chunked_comment":
 			cur = strings.ReplaceAll(cur, " ", "/**/")
+		case "css_hex":
+			var sb strings.Builder
+			for _, r := range cur {
+				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+					sb.WriteRune(r)
+				} else {
+					fmt.Fprintf(&sb, "\\%x ", r)
+				}
+			}
+			cur = sb.String()
+		case "js_fromcharcode":
+			if cur != "" {
+				codes := make([]string, 0, len(cur))
+				for _, r := range cur {
+					codes = append(codes, fmt.Sprintf("%d", r))
+				}
+				cur = "String.fromCharCode(" + strings.Join(codes, ",") + ")"
+			}
+		case "js_octal":
+			var sb strings.Builder
+			for i := 0; i < len(cur); i++ {
+				fmt.Fprintf(&sb, "\\%o", cur[i])
+			}
+			cur = sb.String()
+		case "sql_hex":
+			cur = fmt.Sprintf("0x%x", cur)
+		case "sql_char":
+			if cur == "" {
+				cur = "CHAR()"
+			} else {
+				codes := make([]string, 0, len(cur))
+				for i := 0; i < len(cur); i++ {
+					codes = append(codes, fmt.Sprintf("%d", cur[i]))
+				}
+				cur = "CHAR(" + strings.Join(codes, ",") + ")"
+			}
+		case "url_full_hex":
+			var sb strings.Builder
+			for i := 0; i < len(cur); i++ {
+				fmt.Fprintf(&sb, "%%%02x", cur[i])
+			}
+			cur = sb.String()
+		case "whitespace_tab_nl":
+			cur = strings.ReplaceAll(cur, " ", "%09")
+		case "path_semicolon":
+			cur = strings.ReplaceAll(cur, "/", "/..;/")
+		case "xml_entity_hex":
+			var sb strings.Builder
+			for _, r := range cur {
+				fmt.Fprintf(&sb, "&#x%x;", r)
+			}
+			cur = sb.String()
+		case "multipart_safe_pad":
+			cur = strings.Repeat(" ", 64) + cur
+		case "oversize_json_pad":
+			pad := strings.Repeat("a", 8200)
+			cur = fmt.Sprintf(`{"_pad":%q,"q":%q}`, pad, cur)
+		case "sha256_hex":
+			sum := sha256.Sum256([]byte(cur))
+			cur = hex.EncodeToString(sum[:])
+		default:
+			lowEnc := strings.ToLower(encSpec)
+			if strings.HasPrefix(lowEnc, "hmac_sha256:") {
+				secretKey := encSpec[len("hmac_sha256:"):]
+				mac := hmac.New(sha256.New, []byte(secretKey))
+				_, _ = mac.Write([]byte(cur))
+				cur = hex.EncodeToString(mac.Sum(nil))
+			} else if strings.HasPrefix(lowEnc, "hmac_sha512:") {
+				secretKey := encSpec[len("hmac_sha512:"):]
+				mac := hmac.New(sha512.New, []byte(secretKey))
+				_, _ = mac.Write([]byte(cur))
+				cur = hex.EncodeToString(mac.Sum(nil))
+			}
 		}
 	}
 	return cur

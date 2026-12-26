@@ -244,3 +244,48 @@ func (s *Server) taskComputerBurpChain(w http.ResponseWriter, r *http.Request) {
 		"upstream_proxy": maskProxyURL(proxyURL),
 	})
 }
+
+// POST /api/tasks/{id}/computer/challenge/resolve signals that the operator completed (or skipped)
+// an interactive CAPTCHA/MFA/login gate in Computer Use, syncs cookies/JWT, and resumes the waiting worker.
+func (s *Server) taskComputerResolveChallenge(w http.ResponseWriter, r *http.Request) {
+	t, taskID, ok := s.resolveTaskNumericID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		ChallengeID string `json:"challenge_id"`
+		Action      string `json:"action"` // "solved" (default) | "skipped"
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&in)
+	}
+	mgr := s.taskBrowsers()
+	mgr.mu.Lock()
+	sess := mgr.sessions[taskID]
+	mgr.mu.Unlock()
+	if sess == nil || sess.isClosed() {
+		writeErr(w, 404, "task browser is not active")
+		return
+	}
+	resolved, err := sess.resolvePendingChallenge(r.Context(), in.Action, strings.TrimSpace(in.ChallengeID))
+	if err != nil {
+		writeErr(w, 409, err.Error())
+		return
+	}
+	if s.engine != nil && t != nil {
+		actLabel := "已人工完成验证并同步会话，恢复执行"
+		if strings.EqualFold(in.Action, "skipped") {
+			actLabel = "操作员选择跳过当前验证并恢复"
+		}
+		worker := resolved.WorkerRole
+		if worker == "" {
+			worker = "worker"
+		}
+		s.engine.emitActivity(t, db.Activity{
+			Worker:  worker,
+			Kind:    "text",
+			Summary: actLabel + " (" + worker + ")",
+		})
+	}
+	writeJSON(w, 200, sess.DTO())
+}

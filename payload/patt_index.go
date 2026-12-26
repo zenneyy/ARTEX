@@ -106,6 +106,45 @@ func isMarkdownRelPath(relSlash string) bool {
 	return ext == ".md" || ext == ".markdown"
 }
 
+type pattLowerChunk struct {
+	catLow  string
+	secLow  string
+	pathLow string
+	bodyLow string
+	hasCode bool
+}
+
+var (
+	pattBuildMu    sync.Mutex
+	pattLowerCache = map[*PATTIndex][]pattLowerChunk{}
+)
+
+func getPATTLowerChunks(idx *PATTIndex) []pattLowerChunk {
+	if idx == nil {
+		return nil
+	}
+	pattIndexMu.RLock()
+	cached := pattLowerCache[idx]
+	pattIndexMu.RUnlock()
+	if len(cached) == len(idx.Chunks) {
+		return cached
+	}
+	built := make([]pattLowerChunk, len(idx.Chunks))
+	for i, ch := range idx.Chunks {
+		built[i] = pattLowerChunk{
+			catLow:  strings.ToLower(ch.Category),
+			secLow:  strings.ToLower(ch.Section),
+			pathLow: strings.ToLower(ch.RelPath),
+			bodyLow: strings.ToLower(ch.Content),
+			hasCode: strings.Contains(ch.Content, "```") || strings.Contains(ch.Content, "~~~"),
+		}
+	}
+	pattIndexMu.Lock()
+	pattLowerCache[idx] = built
+	pattIndexMu.Unlock()
+	return built
+}
+
 // LoadPATTIndex returns the cached PATTIndex for dir or builds it lazily.
 func LoadPATTIndex(dir string) (*PATTIndex, error) {
 	cleanDir := filepath.Clean(strings.TrimSpace(dir))
@@ -119,10 +158,21 @@ func LoadPATTIndex(dir string) (*PATTIndex, error) {
 	}
 	pattIndexMu.RUnlock()
 
+	// Serialize cold index builds per process so concurrent specialists share one walk.
+	pattBuildMu.Lock()
+	defer pattBuildMu.Unlock()
+	pattIndexMu.RLock()
+	if cached, ok := pattIndexCache[cleanDir]; ok {
+		pattIndexMu.RUnlock()
+		return cached, nil
+	}
+	pattIndexMu.RUnlock()
+
 	idx, err := buildPATTIndex(cleanDir)
 	if err != nil {
 		return nil, err
 	}
+	_ = getPATTLowerChunks(idx)
 	pattIndexMu.Lock()
 	pattIndexCache[cleanDir] = idx
 	pattIndexMu.Unlock()
@@ -348,20 +398,20 @@ func SearchPATT(dir, query, category string, wordlistsOnly bool, limit int) ([]P
 	q := strings.ToLower(strings.TrimSpace(query))
 	catFilter := strings.ToLower(strings.TrimSpace(category))
 	tokens := tokenizeQuery(q)
+	lowered := getPATTLowerChunks(idx)
 
 	var hits []PATTHit
-	for _, ch := range idx.Chunks {
+	for i, ch := range idx.Chunks {
 		if wordlistsOnly && !ch.IsWordlist {
 			continue
 		}
+		lc := lowered[i]
 		if catFilter != "" {
-			catLow := strings.ToLower(ch.Category)
-			slugLow := strings.ToLower(ch.Slug)
-			if !strings.Contains(catLow, catFilter) && !strings.Contains(slugLow, catFilter) {
+			if !strings.Contains(lc.catLow, catFilter) && !strings.Contains(strings.ToLower(ch.Slug), catFilter) {
 				continue
 			}
 		}
-		score := scoreChunk(ch, q, tokens)
+		score := scoreLowerChunk(ch, lc, q, tokens)
 		if q != "" && score == 0 {
 			continue
 		}
@@ -478,44 +528,51 @@ func tokenizeQuery(q string) []string {
 }
 
 func scoreChunk(ch PATTChunk, fullQuery string, tokens []string) int {
+	lc := pattLowerChunk{
+		catLow:  strings.ToLower(ch.Category),
+		secLow:  strings.ToLower(ch.Section),
+		pathLow: strings.ToLower(ch.RelPath),
+		bodyLow: strings.ToLower(ch.Content),
+		hasCode: strings.Contains(ch.Content, "```") || strings.Contains(ch.Content, "~~~"),
+	}
+	return scoreLowerChunk(ch, lc, fullQuery, tokens)
+}
+
+func scoreLowerChunk(ch PATTChunk, lc pattLowerChunk, fullQuery string, tokens []string) int {
 	if fullQuery == "" {
 		return 1
 	}
-	catLow := strings.ToLower(ch.Category)
-	secLow := strings.ToLower(ch.Section)
-	pathLow := strings.ToLower(ch.RelPath)
-	bodyLow := strings.ToLower(ch.Content)
 
 	score := 0
-	if strings.Contains(catLow, fullQuery) {
+	if strings.Contains(lc.catLow, fullQuery) {
+		score += 45
+	}
+	if strings.Contains(lc.secLow, fullQuery) {
 		score += 40
 	}
-	if strings.Contains(secLow, fullQuery) {
-		score += 35
+	if strings.Contains(lc.pathLow, fullQuery) {
+		score += 22
 	}
-	if strings.Contains(pathLow, fullQuery) {
-		score += 20
-	}
-	if strings.Contains(bodyLow, fullQuery) {
-		score += 25
+	if strings.Contains(lc.bodyLow, fullQuery) {
+		score += 28
 	}
 
 	matched := 0
 	for _, tok := range tokens {
 		hit := false
-		if strings.Contains(catLow, tok) {
+		if strings.Contains(lc.catLow, tok) {
 			score += 18
 			hit = true
 		}
-		if strings.Contains(secLow, tok) {
-			score += 14
+		if strings.Contains(lc.secLow, tok) {
+			score += 16
 			hit = true
 		}
-		if strings.Contains(pathLow, tok) {
+		if strings.Contains(lc.pathLow, tok) {
 			score += 10
 			hit = true
 		}
-		if strings.Contains(bodyLow, tok) {
+		if strings.Contains(lc.bodyLow, tok) {
 			score += 8
 			hit = true
 		}
@@ -524,10 +581,16 @@ func scoreChunk(ch PATTChunk, fullQuery string, tokens []string) int {
 		}
 	}
 	if len(tokens) > 1 && matched == len(tokens) {
-		score += 20
+		score += 24
 	}
-	if len(tokens) > 0 && matched == 0 && !strings.Contains(bodyLow, fullQuery) && !strings.Contains(catLow, fullQuery) {
+	if len(tokens) > 0 && matched == 0 && !strings.Contains(lc.bodyLow, fullQuery) && !strings.Contains(lc.catLow, fullQuery) {
 		return 0
+	}
+	if lc.hasCode {
+		score += 6 // Prefer actionable payload code sections over pure prose references.
+	}
+	if ch.IsWordlist && (strings.Contains(fullQuery, "bypass") || strings.Contains(fullQuery, "fuzz") || strings.Contains(fullQuery, "wordlist") || strings.Contains(fullQuery, "waf")) {
+		score += 8
 	}
 	return score
 }

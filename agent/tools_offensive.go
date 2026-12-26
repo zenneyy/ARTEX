@@ -1073,6 +1073,43 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				allowCatchAll := resp.StatusCode >= 400 && resp.StatusCode != http.StatusNotFound
 				fc := ClassifyFailureCatchAll(resp.StatusCode, respHeaders, fcSample, allowCatchAll)
 				if fc.Class != FailNone {
+					if fc.Class == FailHumanChallenge {
+						if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil {
+							outRes["human_clearance"] = clr
+							if clr.Resolved {
+								state = getTaskSessionClientForRun(t.taskID, t.runDir, args.Session, timeout, proxyURL)
+								var retryBody io.Reader
+								if len(args.Body) > 0 && method != "GET" && method != "HEAD" {
+									retryBody = strings.NewReader(args.Body)
+								}
+								if retryReq, rErr := http.NewRequestWithContext(ctx, method, rawURL, retryBody); rErr == nil {
+									prepareSessionHTTPRequest(retryReq, state, args.Headers, true)
+									if rt := t.CRSRuntime(); rt != nil {
+										for _, art := range rt.PeekAuthArtifacts() {
+											if strings.TrimSpace(art.Value) == "" {
+												continue
+											}
+											hk := strings.TrimSpace(art.Header)
+											if hk == "" && art.Kind == "cookie" {
+												hk = "Cookie"
+											}
+											if hk != "" && retryReq.Header.Get(hk) == "" {
+												retryReq.Header.Set(hk, art.Value)
+											}
+										}
+									}
+									if retryResp, dErr := reqClient.Do(retryReq); dErr == nil && retryResp != nil {
+										rb, _, _ := readBoundedHTTPBody(retryResp, 512*1024, 2*time.Second)
+										_ = retryResp.Body.Close()
+										outRes["post_clearance_status_code"] = retryResp.StatusCode
+										outRes["post_clearance_body"] = string(rb)
+										outRes["status_code"] = retryResp.StatusCode
+										outRes["body"] = string(rb)
+									}
+								}
+							}
+						}
+					}
 					outRes["block_classification"] = fc
 					if RecordTargetGuardSignal(t.taskID, reqHost, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyPreview) {
 						outRes["auth_lockout_guard_tripped"] = true

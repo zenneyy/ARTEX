@@ -93,28 +93,43 @@ type TaskBrowserAuthEvent struct {
 	OriginURL     string `json:"origin_url,omitempty"`
 }
 
+// TaskBrowserPendingChallenge describes an active human-in-the-loop gate
+// (CAPTCHA, MFA, or interactive login) waiting in Computer Use before resuming a worker.
+type TaskBrowserPendingChallenge struct {
+	ChallengeID   string `json:"challenge_id"`
+	TaskID        int64  `json:"task_id"`
+	URL           string `json:"url"`
+	ChallengeType string `json:"challenge_type"`
+	WorkerRole    string `json:"worker_role,omitempty"`
+	IntentID      int64  `json:"intent_id,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	StatusCode    int    `json:"status_code,omitempty"`
+	CreatedAt     string `json:"created_at"`
+}
+
 // TaskBrowserStateDTO is the UI-facing snapshot of a task's hybrid Chromium Computer tab.
 type TaskBrowserStateDTO struct {
-	TaskID                   int64                      `json:"task_id"`
-	Running                  bool                       `json:"running"`
-	Mode                     string                     `json:"mode"`
-	CDPEndpoint              string                     `json:"cdp_endpoint,omitempty"`
-	CurrentURL               string                     `json:"current_url,omitempty"`
-	Title                    string                     `json:"title,omitempty"`
-	ActiveTargetID           string                     `json:"active_target_id,omitempty"`
-	Tabs                     []BrowserTabInfo           `json:"tabs"`
-	ViewerCount              int                        `json:"viewer_count"`
-	ScreencastActive         bool                       `json:"screencast_active"`
-	AutoReleaseSec           int                        `json:"auto_release_sec"`
-	AutoReleaseRemainingSec  int                        `json:"auto_release_remaining_sec"`
-	CookieCount              int                        `json:"cookie_count"`
-	JWTCount                 int                        `json:"jwt_count"`
-	DiscoveredEndpointsCount int                        `json:"discovered_endpoints_count"`
-	ProxyChained             bool                       `json:"proxy_chained"`
-	UpstreamProxy            string                     `json:"upstream_proxy,omitempty"`
-	RecentActions            []TaskBrowserAction        `json:"recent_actions"`
-	RecentEndpoints          []TaskBrowserEndpointEvent `json:"recent_endpoints"`
-	RecentAuth               []TaskBrowserAuthEvent     `json:"recent_auth"`
+	TaskID                   int64                        `json:"task_id"`
+	Running                  bool                         `json:"running"`
+	Mode                     string                       `json:"mode"`
+	CDPEndpoint              string                       `json:"cdp_endpoint,omitempty"`
+	CurrentURL               string                       `json:"current_url,omitempty"`
+	Title                    string                       `json:"title,omitempty"`
+	ActiveTargetID           string                       `json:"active_target_id,omitempty"`
+	Tabs                     []BrowserTabInfo             `json:"tabs"`
+	ViewerCount              int                          `json:"viewer_count"`
+	ScreencastActive         bool                         `json:"screencast_active"`
+	AutoReleaseSec           int                          `json:"auto_release_sec"`
+	AutoReleaseRemainingSec  int                          `json:"auto_release_remaining_sec"`
+	CookieCount              int                          `json:"cookie_count"`
+	JWTCount                 int                          `json:"jwt_count"`
+	DiscoveredEndpointsCount int                          `json:"discovered_endpoints_count"`
+	ProxyChained             bool                         `json:"proxy_chained"`
+	UpstreamProxy            string                       `json:"upstream_proxy,omitempty"`
+	PendingChallenge         *TaskBrowserPendingChallenge `json:"pending_challenge,omitempty"`
+	RecentActions            []TaskBrowserAction          `json:"recent_actions"`
+	RecentEndpoints          []TaskBrowserEndpointEvent   `json:"recent_endpoints"`
+	RecentAuth               []TaskBrowserAuthEvent       `json:"recent_auth"`
 }
 
 type taskBrowserTarget struct {
@@ -250,6 +265,8 @@ type taskBrowserSession struct {
 	endpoints          []TaskBrowserEndpointEvent
 	authEvents         []TaskBrowserAuthEvent
 	lastPlannerWake    time.Time
+	pendingChallenge   *TaskBrowserPendingChallenge
+	pendingChallengeCh chan string
 }
 
 type taskBrowserManager struct {
@@ -268,6 +285,7 @@ func (s *Server) wireTaskBrowserHooks() {
 	agent.SetBrowserControlWaitHook(s.waitForTaskBrowserControl)
 	agent.SetBrowserActionObserver(s.observeTaskBrowserAction)
 	agent.SetTaskBrowserEndpointResolver(s.resolveTaskBrowserCDPEndpoint)
+	agent.SetHumanBrowserClearanceHook(s.requestHumanBrowserClearance)
 }
 
 func (s *Server) stopAllTaskBrowsers() {
@@ -631,6 +649,15 @@ func (sess *taskBrowserSession) close() {
 		close(sess.waitCh)
 		sess.waitCh = nil
 	}
+	if sess.pendingChallengeCh != nil {
+		select {
+		case sess.pendingChallengeCh <- "closed":
+		default:
+		}
+		close(sess.pendingChallengeCh)
+		sess.pendingChallengeCh = nil
+	}
+	sess.pendingChallenge = nil
 	for id, sub := range sess.viewers {
 		sub.close()
 		delete(sess.viewers, id)
@@ -1904,6 +1931,176 @@ func (sess *taskBrowserSession) broadcastState() {
 	}
 }
 
+func (s *Server) requestHumanBrowserClearance(ctx context.Context, req agent.HumanClearanceRequest) (agent.HumanClearanceResult, error) {
+	if s == nil || req.TaskID <= 0 {
+		return agent.HumanClearanceResult{URL: req.URL, WorkerRole: req.WorkerRole, Message: "taskID required"}, nil
+	}
+	targetURL := strings.TrimSpace(req.URL)
+	sess, err := s.ensureTaskBrowser(ctx, req.TaskID, targetURL)
+	if err != nil {
+		return agent.HumanClearanceResult{URL: targetURL, WorkerRole: req.WorkerRole, Message: err.Error()}, err
+	}
+	challengeID := fmt.Sprintf("chl-%d-%d", req.TaskID, time.Now().UnixNano())
+	ctype := strings.TrimSpace(req.ChallengeType)
+	if ctype == "" {
+		ctype = "captcha"
+	}
+	role := strings.TrimSpace(req.WorkerRole)
+	if role == "" {
+		role = "worker"
+	}
+	ch := make(chan string, 1)
+	pending := &TaskBrowserPendingChallenge{
+		ChallengeID:   challengeID,
+		TaskID:        req.TaskID,
+		URL:           targetURL,
+		ChallengeType: ctype,
+		WorkerRole:    role,
+		IntentID:      req.IntentID,
+		Reason:        strings.TrimSpace(req.Reason),
+		StatusCode:    req.StatusCode,
+		CreatedAt:     time.Now().Format(time.RFC3339),
+	}
+
+	sess.mu.Lock()
+	if sess.pendingChallengeCh != nil {
+		select {
+		case sess.pendingChallengeCh <- "superseded":
+		default:
+		}
+		close(sess.pendingChallengeCh)
+	}
+	sess.pendingChallenge = pending
+	sess.pendingChallengeCh = ch
+	sess.appendActionLocked("agent", "human_challenge", fmt.Sprintf("worker=%s type=%s waiting for manual solve", role, ctype), targetURL)
+	sess.mu.Unlock()
+
+	holdSec := req.TimeoutSec
+	if holdSec < 600 {
+		holdSec = 600
+	}
+	sess.SetMode(ctx, BrowserModeHumanControl, holdSec)
+	if s.engine != nil && s.m != nil {
+		if t, ok := s.m.Task(strconv.FormatInt(req.TaskID, 10)); ok && t != nil {
+			s.engine.emitActivity(t, db.Activity{
+				Worker:  role,
+				Kind:    "text",
+				Summary: fmt.Sprintf("需要人工处理人机验证/登录 (%s)：已在 Computer Use 打开 %s，请完成后点击「Solved — Resume %s」继续。", ctype, config.RedactSecrets(targetURL), role),
+			})
+		}
+	}
+
+	if !req.Wait {
+		return agent.HumanClearanceResult{
+			ChallengeID: challengeID,
+			Opened:      true,
+			Resolved:    false,
+			URL:         targetURL,
+			WorkerRole:  role,
+			Message:     "Opened page in Computer Use and alerted operator; not blocking",
+		}, nil
+	}
+
+	waitTimeout := time.Duration(req.TimeoutSec) * time.Second
+	if waitTimeout <= 0 {
+		waitTimeout = 300 * time.Second
+	}
+	timer := time.NewTimer(waitTimeout)
+	defer timer.Stop()
+
+	select {
+	case outcome, ok := <-ch:
+		if !ok || outcome == "closed" || outcome == "superseded" {
+			return agent.HumanClearanceResult{
+				ChallengeID: challengeID,
+				Opened:      true,
+				Resolved:    false,
+				URL:         targetURL,
+				WorkerRole:  role,
+				Message:     "Browser challenge waiter ended: " + outcome,
+			}, nil
+		}
+		if outcome == "skipped" {
+			return agent.HumanClearanceResult{
+				ChallengeID: challengeID,
+				Opened:      true,
+				Resolved:    false,
+				Skipped:     true,
+				URL:         targetURL,
+				WorkerRole:  role,
+				Message:     "Operator skipped human challenge",
+			}, nil
+		}
+		return agent.HumanClearanceResult{
+			ChallengeID: challengeID,
+			Opened:      true,
+			Resolved:    true,
+			URL:         targetURL,
+			WorkerRole:  role,
+			Message:     fmt.Sprintf("Operator completed challenge in Computer Use; synced auth & resumed %s", role),
+		}, nil
+	case <-timer.C:
+		return agent.HumanClearanceResult{
+			ChallengeID: challengeID,
+			Opened:      true,
+			Resolved:    false,
+			TimedOut:    true,
+			URL:         targetURL,
+			WorkerRole:  role,
+			Message:     fmt.Sprintf("Timed out after %ds waiting for manual Computer Use completion", int(waitTimeout.Seconds())),
+		}, nil
+	case <-ctx.Done():
+		return agent.HumanClearanceResult{
+			ChallengeID: challengeID,
+			Opened:      true,
+			Resolved:    false,
+			URL:         targetURL,
+			WorkerRole:  role,
+			Message:     ctx.Err().Error(),
+		}, ctx.Err()
+	}
+}
+
+func (sess *taskBrowserSession) resolvePendingChallenge(ctx context.Context, action string, challengeID string) (*TaskBrowserPendingChallenge, error) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "" {
+		act = "solved"
+	}
+	if act != "solved" && act != "skipped" {
+		return nil, fmt.Errorf("action must be 'solved' or 'skipped'")
+	}
+
+	sess.mu.Lock()
+	cur := sess.pendingChallenge
+	if cur == nil {
+		sess.mu.Unlock()
+		return nil, fmt.Errorf("no active pending challenge")
+	}
+	if challengeID != "" && cur.ChallengeID != challengeID {
+		sess.mu.Unlock()
+		return nil, fmt.Errorf("challenge_id mismatch")
+	}
+	resolvedCopy := *cur
+	ch := sess.pendingChallengeCh
+	sess.pendingChallenge = nil
+	sess.pendingChallengeCh = nil
+	sess.appendActionLocked("human", "challenge_"+act, fmt.Sprintf("worker=%s challenge=%s", resolvedCopy.WorkerRole, resolvedCopy.ChallengeID), resolvedCopy.URL)
+	sess.mu.Unlock()
+
+	if act == "solved" {
+		_ = sess.syncAuth(ctx)
+	}
+	sess.SetMode(ctx, BrowserModeWatching, defaultBrowserAutoReleaseSec)
+	if ch != nil {
+		select {
+		case ch <- act:
+		default:
+		}
+		close(ch)
+	}
+	return &resolvedCopy, nil
+}
+
 func (sess *taskBrowserSession) DTO() TaskBrowserStateDTO {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
@@ -1938,6 +2135,13 @@ func (sess *taskBrowserSession) DTO() TaskBrowserStateDTO {
 			chained = sess.s.m.TrafficEnabled()
 		}
 	}
+	var pendingCopy *TaskBrowserPendingChallenge
+	if sess.pendingChallenge != nil {
+		cp := *sess.pendingChallenge
+		cp.URL = config.RedactSecrets(cp.URL)
+		cp.Reason = config.RedactSecrets(cp.Reason)
+		pendingCopy = &cp
+	}
 	return TaskBrowserStateDTO{
 		TaskID:                   sess.taskID,
 		Running:                  !sess.closed,
@@ -1956,6 +2160,7 @@ func (sess *taskBrowserSession) DTO() TaskBrowserStateDTO {
 		DiscoveredEndpointsCount: sess.endpointCount,
 		ProxyChained:             chained,
 		UpstreamProxy:            upstream,
+		PendingChallenge:         pendingCopy,
 		RecentActions:            append([]TaskBrowserAction(nil), sess.actions...),
 		RecentEndpoints:          append([]TaskBrowserEndpointEvent(nil), sess.endpoints...),
 		RecentAuth:               append([]TaskBrowserAuthEvent(nil), sess.authEvents...),

@@ -3622,6 +3622,18 @@ export interface TaskBrowserAuthEvent {
   origin_url?: string;
 }
 
+export interface TaskBrowserPendingChallenge {
+  challenge_id: string;
+  task_id: number;
+  url: string;
+  challenge_type: string;
+  worker_role?: string;
+  intent_id?: number;
+  reason?: string;
+  status_code?: number;
+  created_at: string;
+}
+
 export interface TaskBrowserState {
   task_id: number;
   running: boolean;
@@ -3640,6 +3652,7 @@ export interface TaskBrowserState {
   discovered_endpoints_count: number;
   proxy_chained: boolean;
   upstream_proxy?: string;
+  pending_challenge?: TaskBrowserPendingChallenge | null;
   recent_actions: TaskBrowserAction[];
   recent_endpoints: TaskBrowserEndpointEvent[];
   recent_auth: TaskBrowserAuthEvent[];
@@ -3853,6 +3866,20 @@ export interface CRSAPIFuzzTelemetry {
   status?: string;
 }
 
+export interface CRSBreakthroughStrategyDescriptor {
+  key: string;
+  label: string;
+  category?: string;
+  specialist?: string;
+  hint?: string;
+}
+
+export interface CRSSpecialistDescriptor {
+  role: string;
+  agent_key: string;
+  display_name?: string;
+}
+
 export interface TaskCRSOverview {
   task_id: number;
   primitives: CRSPrimitive[];
@@ -3881,6 +3908,8 @@ export interface TaskCRSOverview {
   bounty_policy: CRSBountyPolicy;
   bounty_audit: CRSBountyAuditEvent[];
   playwright_profile: string;
+  available_strategies?: CRSBreakthroughStrategyDescriptor[];
+  available_specialists?: CRSSpecialistDescriptor[];
 }
 
 export interface SandboxContainerInfo {

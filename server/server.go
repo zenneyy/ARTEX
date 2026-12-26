@@ -1554,6 +1554,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/computer/sync", s.taskComputerSync)
 	mux.HandleFunc("POST /api/tasks/{id}/computer/tab", s.taskComputerSelectTab)
 	mux.HandleFunc("POST /api/tasks/{id}/computer/burp-chain", s.taskComputerBurpChain)
+	mux.HandleFunc("POST /api/tasks/{id}/computer/challenge/resolve", s.taskComputerResolveChallenge)
 	mux.HandleFunc("GET /api/tasks/{id}/computer/ws", s.taskComputerWS)
 	mux.HandleFunc("GET /api/tasks/{id}/crs/burp/status", s.taskCRSBurpStatus)
 	mux.HandleFunc("POST /api/tasks/{id}/crs/burp/sync-scope", s.taskCRSBurpSyncScope)

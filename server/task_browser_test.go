@@ -664,3 +664,77 @@ func TestTaskComputerWS_MiddlewareHijackAndInputGate(t *testing.T) {
 		t.Fatalf("expected Take control rejection over WS in Watching mode, got msg=%s", gotReject)
 	}
 }
+
+func TestHumanBrowserChallengeResolveAndDynamicCRSStrategies(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s := &Server{
+		m:   &Manager{dir: t.TempDir(), tasks: map[string]*Task{"77": {ID: "77", Status: "running"}}},
+		ctx: ctx,
+	}
+	ch := make(chan string, 1)
+	sess := &taskBrowserSession{
+		s:                  s,
+		taskID:             77,
+		ctx:                ctx,
+		mode:               BrowserModeHumanControl,
+		targets:            make(map[target.ID]*taskBrowserTarget),
+		viewers:            make(map[int64]*browserFrameSubscriber),
+		pendingChallengeCh: ch,
+		pendingChallenge: &TaskBrowserPendingChallenge{
+			ChallengeID:   "chl-test-77",
+			TaskID:        77,
+			URL:           "https://example.com/login",
+			ChallengeType: "captcha",
+			WorkerRole:    "worker_bypass",
+			CreatedAt:     time.Now().Format(time.RFC3339),
+		},
+	}
+	mgr := s.taskBrowsers()
+	mgr.mu.Lock()
+	mgr.sessions[77] = sess
+	mgr.mu.Unlock()
+	defer s.stopTaskBrowser(77)
+
+	dtoBefore := sess.DTO()
+	if dtoBefore.PendingChallenge == nil || dtoBefore.PendingChallenge.ChallengeID != "chl-test-77" {
+		t.Fatalf("expected pending_challenge in DTO, got %+v", dtoBefore.PendingChallenge)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/77/computer/challenge/resolve", strings.NewReader(`{"challenge_id":"chl-test-77","action":"solved"}`))
+	req.SetPathValue("id", "77")
+	rec := httptest.NewRecorder()
+	s.taskComputerResolveChallenge(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("expected 200 from resolve challenge, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var dtoAfter TaskBrowserStateDTO
+	if err := json.Unmarshal(rec.Body.Bytes(), &dtoAfter); err != nil {
+		t.Fatal(err)
+	}
+	if dtoAfter.PendingChallenge != nil || dtoAfter.Mode != BrowserModeWatching {
+		t.Fatalf("expected cleared pending_challenge & Watching mode, got challenge=%+v mode=%q", dtoAfter.PendingChallenge, dtoAfter.Mode)
+	}
+	select {
+	case sig := <-ch:
+		if sig != "solved" {
+			t.Fatalf("expected 'solved' signal, got %q", sig)
+		}
+	default:
+		t.Fatal("expected resolve handler to unblock pendingChallengeCh")
+	}
+
+	// Verify dynamic CRS overview includes available_strategies & worker_chaining.
+	crsReq := httptest.NewRequest(http.MethodGet, "/api/tasks/77/crs", nil)
+	crsReq.SetPathValue("id", "77")
+	crsRec := httptest.NewRecorder()
+	s.taskCRSOverview(crsRec, crsReq)
+	if crsRec.Code != 200 {
+		t.Fatalf("expected 200 from taskCRSOverview, got %d body=%s", crsRec.Code, crsRec.Body.String())
+	}
+	body := crsRec.Body.String()
+	if !strings.Contains(body, "pivot_to_cross_domain_chain") || !strings.Contains(body, "worker_chaining") {
+		t.Fatalf("expected dynamic strategies & worker_chaining in CRS overview: %s", body)
+	}
+}

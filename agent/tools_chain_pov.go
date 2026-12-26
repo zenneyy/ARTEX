@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/payload"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -28,7 +29,7 @@ type chainPoVStep struct {
 	Body         string            `json:"body,omitempty"`
 	BinaryPath   string            `json:"binary_path,omitempty"`
 	Args         []string          `json:"args,omitempty"`
-	Extract      map[string]string `json:"extract,omitempty"` // var -> "json:a.b" | "regex:pat" | "header:X-Foo"
+	Extract      map[string]string `json:"extract,omitempty"` // var -> "json:a.b" | "regex:pat" | "header:X-Foo" | "cookie:session"
 	ExpectStatus []int             `json:"expect_status,omitempty"`
 	PrimitiveID  string            `json:"primitive_id,omitempty"`
 }
@@ -83,7 +84,7 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 							"body":         map[string]any{"type": "string"},
 							"binary_path":  map[string]any{"type": "string"},
 							"args":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"extract":      map[string]any{"type": "object", "description": "Map variable name -> json:<dot.path> | regex:<re> | header:<Name>"},
+							"extract":      map[string]any{"type": "object", "description": "Map variable name -> json:<dot.path> | regex:<re> | header:<Name> | cookie:<Name> (reuse via {{step1.var}} or {{urlencode:step1.var}})"},
 							"expect_status": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
 							"primitive_id": map[string]any{"type": "string"},
 						},
@@ -374,11 +375,39 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 	)
 }
 
+var (
+	reChainSHA256  = regexp.MustCompile(`\{\{sha256:([^{}]*)\}\}`)
+	reChainHMAC256 = regexp.MustCompile(`\{\{hmac_sha256:([^:{}]+):([^{}]*)\}\}`)
+	reChainHMAC512 = regexp.MustCompile(`\{\{hmac_sha512:([^:{}]+):([^{}]*)\}\}`)
+)
+
 func substituteChainVars(tmpl string, vars map[string]string) string {
 	out := tmpl
 	for k, v := range vars {
 		out = strings.ReplaceAll(out, "{{"+k+"}}", v)
+		out = strings.ReplaceAll(out, "{{urlencode:"+k+"}}", url.QueryEscape(v))
 	}
+	out = reChainSHA256.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reChainSHA256.FindStringSubmatch(m)
+		if len(sub) < 2 {
+			return m
+		}
+		return payload.TransformWebPayload(sub[1], "sha256_hex")
+	})
+	out = reChainHMAC256.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reChainHMAC256.FindStringSubmatch(m)
+		if len(sub) < 3 {
+			return m
+		}
+		return payload.TransformWebPayload(sub[2], "hmac_sha256:"+sub[1])
+	})
+	out = reChainHMAC512.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reChainHMAC512.FindStringSubmatch(m)
+		if len(sub) < 3 {
+			return m
+		}
+		return payload.TransformWebPayload(sub[2], "hmac_sha512:"+sub[1])
+	})
 	return out
 }
 
@@ -411,6 +440,19 @@ func extractChainVars(stepLabel, body string, hdrs http.Header, spec map[string]
 		case strings.HasPrefix(rule, "header:") && hdrs != nil:
 			hKey := strings.TrimSpace(strings.TrimPrefix(rule, "header:"))
 			val = strings.TrimSpace(hdrs.Get(hKey))
+		case strings.HasPrefix(rule, "cookie:") && hdrs != nil:
+			cKey := strings.TrimSpace(strings.TrimPrefix(rule, "cookie:"))
+			for _, sc := range hdrs.Values("Set-Cookie") {
+				semi := strings.IndexByte(sc, ';')
+				kv := sc
+				if semi >= 0 {
+					kv = sc[:semi]
+				}
+				if eq := strings.IndexByte(kv, '='); eq > 0 && strings.EqualFold(strings.TrimSpace(kv[:eq]), cKey) {
+					val = strings.TrimSpace(kv[eq+1:])
+					break
+				}
+			}
 		}
 		if val != "" {
 			dst[stepLabel+"."+vName] = val

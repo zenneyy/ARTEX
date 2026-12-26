@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 // 攻击链自动续跳（v0.7.0）：report_finding 成功后，按漏洞类别自动派一条
 // 「继续打穿」的意图，把「漏洞存在」推进到「拿到影响」。
@@ -67,10 +67,12 @@ func chainSpecialistForDim(dim string) string {
 		return string(RoleRecon)
 	case dimWAFBlocked:
 		return string(RoleBypassSpecialist)
-	case dimMemory, dimCredReuse, dimPrivesc, dimRCE, dimPayment, dimUpload, dimParserDiff, dimRace, dimCloud, dimMobile:
+	case dimParserDiff:
+		return string(RolePayloadCrafter)
+	case dimMemory, dimPrivesc, dimRCE:
 		return string(RoleExploitArchitect)
-	case dimAuthz, dimDataExport, dimInjection, dimXSS, dimSSRF:
-		return string(RoleExploitArchitect)
+	case dimAuthz, dimDataExport, dimInjection, dimXSS, dimSSRF, dimCredReuse, dimPayment, dimUpload, dimRace, dimCloud, dimMobile:
+		return string(RoleChaining)
 	default:
 		return ""
 	}

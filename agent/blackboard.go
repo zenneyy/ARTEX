@@ -440,6 +440,9 @@ func (tb *TaskBlackboard) RecordChainAttemptOutcome(goalID string, maxAttempts i
 
 var webBreakthroughStrategyCycle = []string{
 	"pivot_to_parser_differential",
+	"pivot_to_waf_auth_mobile_bypass",
+	"pivot_to_adaptive_payload_craft",
+	"pivot_to_cross_domain_chain",
 	"pivot_to_js_and_state_graph_deep_dive",
 	"pivot_to_oob_ssrf_and_second_order",
 	"pivot_to_auth_matrix_concurrency",
@@ -455,7 +458,7 @@ var binaryBreakthroughStrategyCycle = []string{
 
 // breakthroughStrategyCycle preserves rounds 3-6 web/API pivot alignment
 // (auth_matrix -> burp_manual -> api_fuzzbrain -> parser_differential) followed by
-// JS/state-graph & OOB pivots and binary/source-code pivots on code/binary/hybrid targets.
+// bypass/crafting/chaining/JS/OOB pivots and binary/source-code pivots on code/binary/hybrid targets.
 var breakthroughStrategyCycle = []string{
 	"pivot_to_static_cpg",
 	"pivot_to_concolic_angr",
@@ -464,6 +467,9 @@ var breakthroughStrategyCycle = []string{
 	"pivot_to_burp_manual_repeater_and_oob",
 	"pivot_to_api_fuzzbrain",
 	"pivot_to_parser_differential",
+	"pivot_to_waf_auth_mobile_bypass",
+	"pivot_to_adaptive_payload_craft",
+	"pivot_to_cross_domain_chain",
 	"pivot_to_js_and_state_graph_deep_dive",
 	"pivot_to_oob_ssrf_and_second_order",
 }
@@ -958,27 +964,27 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		}
 		switch from {
 		case ClassSSRFPivot:
-			return to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassMemoryCorruption || to == ClassXSS
+			return to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassMemoryCorruption || to == ClassXSS || to == ClassSmugglingDesync || to == ClassBusinessLogic
 		case ClassInfoLeak, ClassArbitraryRead:
-			return to == ClassMemoryCorruption || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS
+			return to == ClassMemoryCorruption || to == ClassCredentialReuse || to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS || to == ClassCryptoWeakness || to == ClassBusinessLogic
 		case ClassCredentialReuse:
-			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS
+			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassXSS || to == ClassBusinessLogic
 		case ClassAuthBypass:
-			return to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassSSRFPivot || to == ClassLateralMovement || to == ClassXSS
+			return to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassSSRFPivot || to == ClassLateralMovement || to == ClassXSS || to == ClassArbitraryRead || to == ClassBusinessLogic
 		case ClassXSS:
-			return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassInfoLeak
+			return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassBusinessLogic || to == ClassCachePoisoning
 		case ClassPrivEsc:
-			return to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement
+			return to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassArbitraryRead
 		case ClassMemoryCorruption:
 			return to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassPrivEsc
 		case ClassArbitraryWrite:
-			return to == ClassCodeExecution || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassXSS
+			return to == ClassCodeExecution || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassXSS || to == ClassAuthBypass
 		case ClassCodeExecution:
 			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassInfoLeak || to == ClassArbitraryRead
 		case ClassLateralMovement:
 			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassArbitraryRead || to == ClassInfoLeak || to == ClassSSRFPivot
 		case ClassRaceCondition, ClassBusinessLogic, ClassSmugglingDesync, ClassCachePoisoning, ClassCryptoWeakness, ClassAIInjection, ClassCustomAnomaly:
-			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot
+			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot || to == ClassBusinessLogic
 		case ClassWeb3DeFi:
 			return to == ClassWeb3DeFi
 		default:
@@ -1230,7 +1236,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	var recs []SpecialistRecommendation
 	if len(readyChains) > 0 {
 		recs = append(recs, SpecialistRecommendation{
-			Role:         RoleExploitArchitect,
+			Role:         ReadyChainSpecialist(readyChains[0]),
 			Priority:     10,
 			TargetVector: "exploit_chain_weaponization",
 			Reason:       fmt.Sprintf("%d exploit chain(s) fully satisfied and ready for PoV synthesis.", len(readyChains)),
@@ -1246,10 +1252,10 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	}
 	if summary[string(ClassAuthBypass)] > 0 {
 		recs = append(recs, SpecialistRecommendation{
-			Role:         RoleExploitArchitect,
+			Role:         RoleChaining,
 			Priority:     8,
 			TargetVector: "auth_matrix_concurrency_escalation",
-			Reason:       "Authorization bypass identified; chain into privilege escalation or race condition strike.",
+			Reason:       "Authorization bypass identified; chain into privilege escalation, account takeover, or cross-tenant proof.",
 		})
 	}
 	if stagnation.IsPlateaued {
@@ -1266,8 +1272,12 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		if len(first.UnsatisfiedRequirements) > 0 {
 			missingDesc = fmt.Sprintf("%s:%s", first.UnsatisfiedRequirements[0].Type, first.UnsatisfiedRequirements[0].Key)
 		}
+		bridgeRole := RoleChaining
+		if first.GoalPrimitive.Class == ClassMemoryCorruption || first.GoalPrimitive.Class == ClassArbitraryWrite {
+			bridgeRole = RoleExploitArchitect
+		}
 		recs = append(recs, SpecialistRecommendation{
-			Role:         RoleExploitArchitect,
+			Role:         bridgeRole,
 			Priority:     9,
 			TargetVector: "bridge_incomplete_chains",
 			Reason:       fmt.Sprintf("%d incomplete chain(s) awaiting prerequisites (e.g. %s missing %s); invoke blackboard_bridge_chains.", len(incompleteChains), first.GoalPrimitive.Name, missingDesc),

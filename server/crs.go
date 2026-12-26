@@ -108,12 +108,15 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 	tb := agent.GetTaskBlackboard(taskID)
 	snap := tb.ComputeSnapshot(pg)
 
-	openIntents, _ := t.Store.CountOpenIntents()
+	var openIntents int
 	runningCount := 0
-	if allIntents, err := t.Store.ListByKind("intent", 200); err == nil {
-		for _, n := range allIntents {
-			if n.State == "running" {
-				runningCount++
+	if t != nil && t.Store != nil {
+		openIntents, _ = t.Store.CountOpenIntents()
+		if allIntents, err := t.Store.ListByKind("intent", 200); err == nil {
+			for _, n := range allIntents {
+				if n.State == "running" {
+					runningCount++
+				}
 			}
 		}
 	}
@@ -199,20 +202,22 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 	pwProfile := s.m.TaskPlaywrightProfile(taskID)
 
 	writeJSON(w, 200, map[string]any{
-		"task_id":            taskID,
-		"primitives":         primitives,
-		"blackboard":         snap,
-		"ooda":               ooda,
-		"exploitation_mode":  exploitationMode,
-		"recon_queues":       rt.ReconQueuesSummary(),
-		"patch_watch":        patchWatchSummary,
-		"android_lab":        agent.CurrentAndroidLabConfig(),
-		"fuzz_sessions":      fuzzSessions,
-		"api_fuzz_sessions":  apiFuzzSessions,
-		"active_sandboxes":   activeSandboxes,
-		"bounty_policy":      bountyPolicy,
-		"bounty_audit":       bountyAudit,
-		"playwright_profile": pwProfile,
+		"task_id":               taskID,
+		"primitives":            primitives,
+		"blackboard":            snap,
+		"ooda":                  ooda,
+		"exploitation_mode":     exploitationMode,
+		"recon_queues":          rt.ReconQueuesSummary(),
+		"patch_watch":           patchWatchSummary,
+		"android_lab":           agent.CurrentAndroidLabConfig(),
+		"fuzz_sessions":         fuzzSessions,
+		"api_fuzz_sessions":     apiFuzzSessions,
+		"active_sandboxes":      activeSandboxes,
+		"bounty_policy":         bountyPolicy,
+		"bounty_audit":          bountyAudit,
+		"playwright_profile":    pwProfile,
+		"available_strategies":  agent.BreakthroughStrategyCatalog(),
+		"available_specialists": agent.RegisteredSpecialistsOrdered(),
 	})
 }
 

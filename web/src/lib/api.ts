@@ -2564,6 +2564,10 @@ export const api = {
       `/tasks/${encodeURIComponent(id)}/computer/burp-chain`,
       payload,
     ),
+  taskComputerResolveChallenge: (
+    id: string,
+    payload: { challenge_id?: string; action?: "solved" | "skipped" } = {},
+  ) => post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/challenge/resolve`, payload),
 
   // ---- Sandbox Containers & Live Isolation Verification ----
   sandboxStatus: () => get<SandboxStatusResponse>("/sandbox/status"),

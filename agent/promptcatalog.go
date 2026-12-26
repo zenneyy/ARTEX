@@ -105,21 +105,18 @@ Every trigger includes:
 // when an agent has no prompt yet), so the DB becomes the authoritative, editable
 // source while the same string stays as the in-code render fallback.
 func BuiltinPromptSeeds() map[string]string {
-	return map[string]string{
-		"goals":                    goalsDefaultTmpl,
-		"planner":                  plannerDefaultTmpl,
-		"mainagent":                mainAgentDefaultTmpl,
-		"worker":                   workerDefaultTmpl,
-		"worker_recon":             reconSpecialistTmpl,
-		"worker_static_research":   staticResearchTmpl,
-		"worker_fuzzer":            fuzzerOperatorTmpl,
-		"worker_debugger_triage":   debuggerTriageTmpl,
-		"worker_bypass":            bypassSpecialistTmpl,
-		"worker_payload_crafter":   payloadCrafterTmpl,
-		"worker_exploit_architect": exploitArchitectTmpl,
-		"auto":                     autoDefaultTmpl,
-		"pentest":                  pentestDefaultTmpl,
-		"hostfix":                  hostFixSystem("{{.WorkDir}}"),
-		"planreview":               planReviewDefaultTmpl,
+	out := map[string]string{
+		"goals":      goalsDefaultTmpl,
+		"planner":    plannerDefaultTmpl,
+		"mainagent":  mainAgentDefaultTmpl,
+		"worker":     workerDefaultTmpl,
+		"auto":       autoDefaultTmpl,
+		"pentest":    pentestDefaultTmpl,
+		"hostfix":    hostFixSystem("{{.WorkDir}}"),
+		"planreview": planReviewDefaultTmpl,
 	}
+	for k, v := range BuiltinSpecialistPromptSeeds() {
+		out[k] = v
+	}
+	return out
 }

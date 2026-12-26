@@ -50,6 +50,7 @@ func (t *ToolSet) PentestTools() []actool.CoreTool {
 		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
+		t.requestHumanBrowserClearance(),
 		t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
 		t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.saveScript(), t.runScript(), t.readOutput(),
 	}
@@ -65,23 +66,17 @@ func (t *ToolSet) RetesterTools() []actool.CoreTool {
 		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(), t.mobileFridaHook(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
+		t.requestHumanBrowserClearance(),
 		t.saveScript(), t.runScript(), t.readOutput(),
 	}
 }
 
 func builtinToolsByAgent() map[string][]actool.CoreTool {
 	ts := NewToolSet(nil, "")
-	return map[string][]actool.CoreTool{
-		"mainagent":                ts.MainAgentTools(),
-		"planner":                  ts.PlannerTools(),
-		"worker":                   ts.WorkerTools(),
-		"worker_recon":             ts.SpecialistTools(RoleRecon),
-		"worker_static_research":   ts.SpecialistTools(RoleStaticResearch),
-		"worker_fuzzer":            ts.SpecialistTools(RoleFuzzer),
-		"worker_debugger_triage":   ts.SpecialistTools(RoleDebuggerTriage),
-		"worker_bypass":            ts.SpecialistTools(RoleBypassSpecialist),
-		"worker_payload_crafter":   ts.SpecialistTools(RolePayloadCrafter),
-		"worker_exploit_architect": ts.SpecialistTools(RoleExploitArchitect),
+	m := map[string][]actool.CoreTool{
+		"mainagent": ts.MainAgentTools(),
+		"planner":   ts.PlannerTools(),
+		"worker":    ts.WorkerTools(),
 		// goals（目标拆解器）默认绑 set_goals + set_constraints：靠它们把拆出的目标、
 		// 抽出的操作约束写进库。与 mainagent 共用同一受管工具，web 端可改描述/schema、按 agent 勾选。
 		"goals": {ts.setGoals(), ts.setConstraints()},
@@ -93,21 +88,17 @@ func builtinToolsByAgent() map[string][]actool.CoreTool {
 		"retester": ts.RetesterTools(),
 		"hostfix":  ts.HostEnvTools(),
 	}
+	for _, sp := range RegisteredSpecialistsOrdered() {
+		m[sp.AgentKey] = ts.SpecialistTools(sp.Role)
+	}
+	return m
 }
 
 // SpecialistToolKeys returns the map of specialist agent key (e.g. "worker_recon")
 // to its slice of bound built-in tool keys, used for idempotent DB backfill.
 func SpecialistToolKeys() map[string][]string {
 	byAgent := builtinToolsByAgent()
-	keys := []string{
-		"worker_recon",
-		"worker_static_research",
-		"worker_fuzzer",
-		"worker_debugger_triage",
-		"worker_bypass",
-		"worker_payload_crafter",
-		"worker_exploit_architect",
-	}
+	keys := SpecialistAgentKeys()
 	out := make(map[string][]string, len(keys))
 	for _, k := range keys {
 		tools := byAgent[k]
@@ -133,12 +124,9 @@ var defaultUnbound = map[string]bool{"goal_met": true}
 // 多个 agent 都有）合成一条，Agents 取并集；defaultUnbound 里的工具则强制绑定为空。
 func BuiltinToolSeeds() []ToolSeed {
 	byAgent := builtinToolsByAgent()
-	order := []string{
-		"mainagent", "goals", "planner", "worker",
-		"worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage",
-		"worker_bypass", "worker_payload_crafter", "worker_exploit_architect",
-		"auto", "pentest", "retester", "hostfix",
-	}
+	order := []string{"mainagent", "goals", "planner", "worker"}
+	order = append(order, SpecialistAgentKeys()...)
+	order = append(order, "auto", "pentest", "retester", "hostfix")
 
 	type acc struct {
 		tool   actool.CoreTool

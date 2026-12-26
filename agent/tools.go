@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1840,7 +1842,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		obj(map[string]any{
 			"intents":    map[string]any{"type": "array", "description": "【优先用这个】要新增的探索方向数组，按顺序处理。每个元素字段同下方顶层字段（summary/specialist/asset_ids/parent_ids/priority）。返回 ids 与本数组等长、同序。", "items": map[string]any{"type": "object"}},
 			"summary":    str("[单条] 一句话描述这个探索方向：做什么+为什么。已写清方向即可，不依赖资产 id。"),
-			"specialist": str("[可选] 指定执行本意图的 CRS 专家角色：recon (外部侦察), static_research (静态污点审计), fuzzer (模糊测试操作), debugger_triage (调试分流), bypass_specialist (WAF/认证/策略/Pinning绕过), payload_crafter (全栈上下文利用载荷锻造), exploit_architect (利用武器化), general (通用)。留空则由系统智能启发式自动路由。"),
+			"specialist": str(FormatSpecialistSchemaDescription()),
 			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "本方向要测试/攻击的【目标资产 id】（**尽量传**，0/1/多个；是 list_assets 返回的资产 id，不是探索节点 id）：这条探索方向针对哪些资产（站点/接口/参数/主机等）。只要方向围绕某些具体资产就务必传上——它是「这条探索打哪些目标」的结构化标记，用于覆盖去重、把意图连入资产链路。仅当纯全局侦察、确实没有具体目标资产时才留空。"},
 			"parent_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "上游锚点 id（可选，0/1/多个）：本方向由哪些【已确认的事实(fact)/发现(finding)】综合得出。**只能填已存在的 fact/finding 节点 id,不能填意图/目标/提示**——意图必须锚在已确认知识上,发现驱动而非凭空规划。多个事实共同产生一个新意图就传多个;顶层全新侦察方向请留空（会自动挂到任务起点 origin fact）。"},
 			"priority":   intp("优先级 0-10，默认5"),
@@ -3131,6 +3133,9 @@ func (t *ToolSet) buildPrimitiveFromFinding(vulnClass, name, summary, evidence, 
 		if h := extractHostFromRawURL(urls[0]); h != "" {
 			ctxMap["host"] = h
 		}
+		if path := extractURLPathSafe(urls[0]); path != "" {
+			ctxMap["endpoint"] = path
+		}
 	} else if t.as != nil && assetID > 0 {
 		if list, err := t.as.GetByIDs([]int64{assetID}); err == nil && len(list) > 0 && list[0] != nil {
 			a := list[0]
@@ -3139,6 +3144,9 @@ func (t *ToolSet) buildPrimitiveFromFinding(vulnClass, name, summary, evidence, 
 				ctxMap["url"] = strings.TrimSpace(a.URL)
 				if h := extractHostFromRawURL(a.URL); h != "" {
 					ctxMap["host"] = h
+				}
+				if path := extractURLPathSafe(a.URL); path != "" {
+					ctxMap["endpoint"] = path
 				}
 			case strings.TrimSpace(a.Domain) != "":
 				ctxMap["host"] = strings.TrimSpace(a.Domain)
@@ -3149,6 +3157,7 @@ func (t *ToolSet) buildPrimitiveFromFinding(vulnClass, name, summary, evidence, 
 			}
 		}
 	}
+	populateHTTPContextHintsFromText(summary+"\n"+evidence, ctxMap)
 	prim := Primitive{
 		Class:      pClass,
 		Name:       name,
@@ -3159,6 +3168,48 @@ func (t *ToolSet) buildPrimitiveFromFinding(vulnClass, name, summary, evidence, 
 	}
 	inferDefaultPrimitiveYields(&prim)
 	return prim
+}
+
+var (
+	reHTTPMethodURL   = regexp.MustCompile(`(?i)\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?://[^\s"'<>]+|/[^\s"'<>?]+(?:\?[^\s"'<>]+)?)`)
+	reParamKVHint     = regexp.MustCompile(`(?i)(?:\bparam(?:eter)?\s*[:=]\s*|\?[a-zA-Z0-9_.\-]+=|&\s*)([a-zA-Z_][a-zA-Z0-9_.\-]{0,40})`)
+	reWAFBypassHint   = regexp.MustCompile(`(?i)\b(?:waf_bypass|winning_bypass|bypass_technique|header_trick|encoding)\s*[:=]\s*([^\s,;\n"']+)`)
+)
+
+func extractURLPathSafe(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Path == "" {
+		return ""
+	}
+	return u.Path
+}
+
+func populateHTTPContextHintsFromText(text string, dst map[string]any) {
+	if strings.TrimSpace(text) == "" || dst == nil {
+		return
+	}
+	if m := reHTTPMethodURL.FindStringSubmatch(text); len(m) >= 3 {
+		if _, exists := dst["method"]; !exists {
+			dst["method"] = strings.ToUpper(m[1])
+		}
+		if _, exists := dst["endpoint"]; !exists {
+			if p := extractURLPathSafe(m[2]); p != "" {
+				dst["endpoint"] = p
+			} else if strings.HasPrefix(m[2], "/") {
+				dst["endpoint"] = m[2]
+			}
+		}
+	}
+	if m := reParamKVHint.FindStringSubmatch(text); len(m) >= 2 {
+		if _, exists := dst["param"]; !exists {
+			dst["param"] = strings.TrimSpace(m[1])
+		}
+	}
+	if m := reWAFBypassHint.FindStringSubmatch(text); len(m) >= 2 {
+		if _, exists := dst["waf_bypass"]; !exists {
+			dst["waf_bypass"] = strings.TrimSpace(m[1])
+		}
+	}
 }
 
 // recordFact writes a general exploration RESULT/conclusion (not a vuln, not a

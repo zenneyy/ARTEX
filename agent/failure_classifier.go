@@ -4,10 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // FailureClass identifies the standardized root-cause block/failure plane across
@@ -18,6 +20,7 @@ const (
 	FailNone              FailureClass = ""
 	FailWAFBlock          FailureClass = "waf_block"
 	FailFingerprintBlock  FailureClass = "tls_or_ua_fingerprint_block"
+	FailHumanChallenge    FailureClass = "human_challenge"
 	FailRateLimited       FailureClass = "rate_limited"
 	FailAuthStale         FailureClass = "auth_stale"
 	FailSchemaReject      FailureClass = "schema_reject"
@@ -85,8 +88,9 @@ var (
 	reMobileHookErr   = regexp.MustCompile(`(?i)(ssl.?pinning|certificate.?pinner|trustmanager|frida.?(detect|timeout|failed|spawn)|unable to connect to remote frida|device offline|no devices/emulators found|selinux|tracerpid|ptrace|play.?integrity|magisk|install_failed_|securityexception|permission denial|classnotfoundexception|unsatisfiedlinkerror)`)
 	reTLSError        = regexp.MustCompile(`(?i)(tls handshake|ssl_error|x509:|certificate verify failed|tlsv1 alert)`)
 	reResourceExhaust = regexp.MustCompile(`(?i)(cannot allocate memory|out of memory|too many open files|no space left on device|resource temporarily unavailable)`)
-	reTargetTimeout   = regexp.MustCompile(`(?i)(\[command timed out|context deadline exceeded|i/o timeout|dial tcp[^\n]*timeout|exit status 124|timed out after \d+)`)
-	reSoftInterstitial = regexp.MustCompile(`(?i)(datadome|perimeterx|kasada|please enable javascript|verify you are human|captcha required|bot detection|access temporarily restricted)`)
+	reTargetTimeout    = regexp.MustCompile(`(?i)(\[command timed out|context deadline exceeded|i/o timeout|dial tcp[^\n]*timeout|exit status 124|timed out after \d+)`)
+	reHumanChallenge   = regexp.MustCompile(`(?i)(verify you are human|complete.*security check|human verification|captcha required|hcaptcha|g-recaptcha|recaptcha|cf-turnstile|challenges\.cloudflare\.com/turnstile|arkose|funcaptcha|geetest|mfa required|two-factor verification|enter verification code|one-time password|please log in to continue|sign in to continue)`)
+	reSoftInterstitial = regexp.MustCompile(`(?i)(datadome|perimeterx|kasada|please enable javascript|bot detection|access temporarily restricted)`)
 	reProtocolError   = regexp.MustCompile(`(?i)(rst_stream|goaway|enhance_your_calm|persistedquerynotfound|query depth|max depth exceeded|graphql_validation_failed|cannot query field|did you mean|introspection is not allowed|grpc.*(unimplemented|permission_denied|unavailable)|code\s*=\s*(unimplemented|permissiondenied)|nonce.*(expired|invalid|replay)|timestamp.*(expired|skew)|invalid signature|hmac.*mismatch|accessdenied|accessdeniedexception|expiredtoken|invalidclienttokenid|signaturedoesnotmatch|unauthorizedoperation|permission_denied|authorizationfailed|imdsv2|rbac.*forbidden|system:anonymous|"reason"\s*:\s*"(forbidden|unauthorized)"|cannot (get|list|create) .* at the cluster scope)`)
 	reSQLOrSSTIErr    = regexp.MustCompile(`(?i)(you have an error in your sql syntax|sqlstate\[|pg_query|ora-\d{4,5}|sqlite error|unclosed quotation mark after|jinja2\.exceptions|templatesyntaxerror|freemarker\.core|velocityexception|spelEvaluationException|twig_error_syntax)`)
 	reRedirectAuthLoc = regexp.MustCompile(`(?i)/(login|signin|sign-in|auth|oauth|sso|cas|saml|session/new|account/login)([/?#]|$)`)
@@ -235,6 +239,17 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 			Class:     FailContentTypeReject,
 			Pivots:    []string{"application/json", "application/x-www-form-urlencoded", "multipart/form-data", "application/xml", "text/plain"},
 			Directive: "HTTP 415 unsupported media type: rotate Content-Type negotiation across JSON/form/multipart/XML encodings.",
+		}
+	}
+
+	// Explicit interactive CAPTCHA / human verification / MFA gates route to Computer Use HITL instead of automated evasion.
+	if matchHumanChallengeGate(combined) && (statusCode == 200 || (statusCode >= 301 && statusCode <= 308) || statusCode == 403 || statusCode == 429 || statusCode == 503 || statusCode == 0) {
+		return FailureClassification{
+			Class:                 FailHumanChallenge,
+			WAFVendor:             wafVendor,
+			DiagnosticFingerprint: buildDiagnosticFingerprint(statusCode, headers, bodyOrErr),
+			Pivots:                []string{"request_human_browser_clearance", "computer_use_manual_solve"},
+			Directive:             "Interactive CAPTCHA/human-verification or MFA/login challenge encountered: open this page in Computer Use and notify operator for manual completion before resuming this worker.",
 		}
 	}
 
@@ -465,6 +480,25 @@ func ClassifyFailure(statusCode int, headers map[string]string, bodyOrErr string
 		}
 	}
 	return FailureClassification{Class: FailNone}
+}
+
+var (
+	customHumanChallengeOnce sync.Once
+	customHumanChallengeRe   *regexp.Regexp
+)
+
+func matchHumanChallengeGate(combined string) bool {
+	if reHumanChallenge.MatchString(combined) {
+		return true
+	}
+	customHumanChallengeOnce.Do(func() {
+		if pat := strings.TrimSpace(os.Getenv("ARTEX_HUMAN_CHALLENGE_PATTERNS")); pat != "" {
+			if re, err := regexp.Compile("(?i)(" + pat + ")"); err == nil {
+				customHumanChallengeRe = re
+			}
+		}
+	})
+	return customHumanChallengeRe != nil && customHumanChallengeRe.MatchString(combined)
 }
 
 // buildDiagnosticFingerprint computes a stable, redacted structural key over status,

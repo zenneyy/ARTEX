@@ -641,13 +641,42 @@ def audit_apk(apk_path: str, out_dir: str = "") -> dict:
 
 FRIDA_EXTRA_PROFILES = {
     "crypto": r"""
-// Diagnostic Crypto & Signing Telemetry (OWASP MASVS-CRYPTO verification)
+// Diagnostic Crypto, Key Material & Signing Telemetry (OWASP MASVS-CRYPTO verification)
+function bytesToHexSample(arr, maxLen) {
+    if (!arr) return '';
+    var n = Math.min(arr.length, maxLen || 128);
+    var out = '';
+    for (var i = 0; i < n; i++) {
+        var b = arr[i] & 0xff;
+        out += (b < 16 ? '0' : '') + b.toString(16);
+    }
+    return out;
+}
 Java.perform(function () {
+    try {
+        var SecretKeySpec = Java.use('javax.crypto.spec.SecretKeySpec');
+        SecretKeySpec.$init.overload('[B', 'java.lang.String').implementation = function (keyBytes, algo) {
+            send({event: 'crypto_key_spec', algorithm: String(algo), key_len: keyBytes ? keyBytes.length : 0, key_hex: bytesToHexSample(keyBytes, 64)});
+            return this.$init(keyBytes, algo);
+        };
+    } catch (e) {}
+    try {
+        var IvSpec = Java.use('javax.crypto.spec.IvParameterSpec');
+        IvSpec.$init.overload('[B').implementation = function (ivBytes) {
+            send({event: 'crypto_iv_spec', iv_len: ivBytes ? ivBytes.length : 0, iv_hex: bytesToHexSample(ivBytes, 32)});
+            return this.$init(ivBytes);
+        };
+    } catch (e) {}
     try {
         var Cipher = Java.use('javax.crypto.Cipher');
         Cipher.getInstance.overload('java.lang.String').implementation = function (algo) {
             send({event: 'crypto_algo', layer: 'Cipher.getInstance', algorithm: String(algo)});
             return this.getInstance(algo);
+        };
+        Cipher.doFinal.overload('[B').implementation = function (input) {
+            var res = this.doFinal(input);
+            send({event: 'crypto_cipher_dofinal', input_hex: bytesToHexSample(input, 96), output_hex: bytesToHexSample(res, 96)});
+            return res;
         };
     } catch (e) {}
     try {
@@ -656,6 +685,11 @@ Java.perform(function () {
             send({event: 'crypto_algo', layer: 'Mac.getInstance', algorithm: String(algo)});
             return this.getInstance(algo);
         };
+        Mac.doFinal.overload('[B').implementation = function (input) {
+            var res = this.doFinal(input);
+            send({event: 'crypto_mac_dofinal', input_hex: bytesToHexSample(input, 96), output_hex: bytesToHexSample(res, 64)});
+            return res;
+        };
     } catch (e) {}
     try {
         var MsgDigest = Java.use('java.security.MessageDigest');
@@ -663,8 +697,25 @@ Java.perform(function () {
             send({event: 'crypto_algo', layer: 'MessageDigest', algorithm: String(algo)});
             return this.getInstance(algo);
         };
+        MsgDigest.digest.overload('[B').implementation = function (input) {
+            var res = this.digest(input);
+            send({event: 'crypto_digest', input_hex: bytesToHexSample(input, 96), output_hex: bytesToHexSample(res, 64)});
+            return res;
+        };
     } catch (e) {}
 });
+try {
+    ['HMAC', 'EVP_DigestUpdate'].forEach(function (fnName) {
+        var addr = Module.findExportByName(null, fnName);
+        if (addr) {
+            Interceptor.attach(addr, {
+                onEnter: function (args) {
+                    send({event: 'crypto_native_call', symbol: fnName});
+                }
+            });
+        }
+    });
+} catch (e) {}
 """,
     "webview": r"""
 // Diagnostic WebView & Intent Reachability Telemetry (OWASP MASVS-PLATFORM)

@@ -7,6 +7,21 @@ import (
 // SpecialistTools returns the tailored, domain-specific toolset for a designated specialist role.
 // This prevents prompt token bloat and avoids confusing the model with irrelevant capabilities.
 func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
+	tools := t.specialistToolsCore(role)
+	hasClearance := false
+	for _, tl := range tools {
+		if tl != nil && tl.Name() == "request_human_browser_clearance" {
+			hasClearance = true
+			break
+		}
+	}
+	if !hasClearance {
+		tools = append(tools, t.requestHumanBrowserClearance())
+	}
+	return tools
+}
+
+func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 	switch role {
 	case RoleRecon:
 		return []actool.CoreTool{
@@ -539,6 +554,20 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 			t.hexstrikeStatus(), t.hexstrikePipelineTransform(),
 			t.targetVersionRecon(), t.patchSemanticDiff(), t.patchResolveUpstreamDiff(), t.patchDraftExploits(), t.patchExecuteLoop(),
 		}
+
+	case RoleChaining:
+		// Build single-source tool slice for worker_chaining mapped cleanly against domain registry.
+		byName := make(map[string]actool.CoreTool)
+		for _, dt := range t.AllDomainTools() {
+			byName[dt.Name()] = dt
+		}
+		out := make([]actool.CoreTool, 0, len(specialistChainingToolKeys))
+		for _, key := range specialistChainingToolKeys {
+			if tl, ok := byName[key]; ok {
+				out = append(out, tl)
+			}
+		}
+		return out
 
 	default: // RoleGeneral or unknown
 		return t.WorkerTools()

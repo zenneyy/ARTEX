@@ -32,16 +32,6 @@ import { api } from "@/lib/api";
 import { getExploitationModeMeta } from "@/lib/exploitation-mode";
 import type { CRSBountyPolicy, CRSBurpStatus, PlaywrightSavedState, TaskCRSOverview } from "@/lib/types";
 
-const BREAKTHROUGH_STRATEGIES = [
-  { value: "", label: "自动选择（按 Blackboard 推荐）" },
-  { value: "pivot_to_static_cpg", label: "切换至全程序 CPG 污点审计 (static_research)" },
-  { value: "pivot_to_concolic_angr", label: "切换至 angr 符号执行路径逆向 (debugger_triage)" },
-  { value: "pivot_to_grammar_fuzzing", label: "切换至语法感知/比较导向模糊测试 (fuzzer)" },
-  { value: "pivot_to_api_fuzzbrain", label: "切换至 API FuzzBrain 全链路状态机模糊测试 (fuzzer)" },
-  { value: "pivot_to_auth_matrix_concurrency", label: "切换至越权矩阵与微秒并发竞态 (exploit_architect)" },
-  { value: "pivot_to_burp_manual_repeater_and_oob", label: "切换至 Burp 手工 Repeater/Decoder/OAST 深度突破 (exploit_architect)" },
-];
-
 function splitCSV(text: string): string[] {
   return text
     .split(/[,\n]/)
@@ -376,9 +366,10 @@ export function CRSTab({ taskId }: { taskId: string }) {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <NativeSelect value={strategy} onChange={(e) => setStrategy(e.target.value)} className="min-w-0 flex-1">
-                {BREAKTHROUGH_STRATEGIES.map((s) => (
-                  <NativeSelectOption key={s.value} value={s.value}>
-                    {s.label}
+                <NativeSelectOption value="">自动选择（按 Blackboard 推荐）</NativeSelectOption>
+                {(data?.available_strategies ?? []).map((s) => (
+                  <NativeSelectOption key={s.key} value={s.key}>
+                    {s.label} ({s.specialist || s.category || "auto"})
                   </NativeSelectOption>
                 ))}
               </NativeSelect>

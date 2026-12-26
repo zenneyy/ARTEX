@@ -105,3 +105,45 @@ func containsTool(tools []actool.CoreTool, name string) bool {
 	}
 	return false
 }
+
+func TestDefaultToolVisibilityDefersExcessWhilePinningSpecialistCores(t *testing.T) {
+	t.Setenv("POJUN_TOOL_VISIBILITY_LIMIT", "")
+	ts := NewToolSet(nil, "vis-specialist-test")
+	base := ts.SpecialistTools(RoleExploitArchitect)
+	out, def := applyToolVisibility(WithToolQuery(context.Background(), "chain oauth token to admin api bypass waf"), base, DeferredInfo{})
+	if len(def.Deferred) == 0 {
+		t.Fatalf("expected large RoleExploitArchitect toolset (%d) to defer niche tools under default visibility limit", len(base))
+	}
+	visible := VisibleToolCount(out, def.Deferred)
+	if visible > defaultToolVisibilityLimit+1 {
+		t.Fatalf("expected visible <= %d (limit+search_tools), got %d", defaultToolVisibilityLimit+1, visible)
+	}
+	for _, core := range []string{"forge_verify_chain_pov", "blackboard_promote_chain", "blackboard_bridge_chains", "bypass_probe_oracle", "payload_craft_adaptive", "http_request", "record_primitive"} {
+		if containsTool(out, core) {
+			for _, d := range def.Deferred {
+				if d == core {
+					t.Errorf("core tool %q must remain eager (non-deferred), found in deferred list", core)
+				}
+			}
+		}
+	}
+	if !containsTool(out, "request_human_browser_clearance") {
+		t.Fatalf("expected request_human_browser_clearance pinned in essential visible tools")
+	}
+}
+
+func BenchmarkApplyToolVisibility(b *testing.B) {
+	b.Setenv("POJUN_TOOL_VISIBILITY_LIMIT", "")
+	ts := NewToolSet(nil, "bench-chaining")
+	tools := ts.SpecialistTools(RoleChaining)
+	ctx := WithToolQuery(context.Background(), "chain oauth token cors idor to admin api bypass waf")
+	// Warm once so we measure steady-state turn cost with BM25 caching.
+	applyToolVisibility(ctx, tools, DeferredInfo{})
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, def := applyToolVisibility(ctx, tools, DeferredInfo{})
+		if len(out) == 0 || len(def.Deferred) == 0 {
+			b.Fatalf("unexpected visibility result: out=%d deferred=%d", len(out), len(def.Deferred))
+		}
+	}
+}

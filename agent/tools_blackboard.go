@@ -450,17 +450,97 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 		return nil, fmt.Errorf("no chain found for goal primitive '%s'", goalID)
 	}
 
+	type chainStepSpec struct {
+		Step        int      `json:"step"`
+		ID          string   `json:"primitive_id"`
+		Class       string   `json:"class"`
+		Name        string   `json:"name"`
+		URL         string   `json:"url,omitempty"`
+		Host        string   `json:"host,omitempty"`
+		Endpoint    string   `json:"endpoint,omitempty"`
+		Method      string   `json:"method,omitempty"`
+		Param       string   `json:"param,omitempty"`
+		PayloadHint string   `json:"payload_hint,omitempty"`
+		AuthTrick   string   `json:"auth_trick,omitempty"`
+		AssetID     int64    `json:"asset_id,omitempty"`
+		SourceNode  int64    `json:"source_node,omitempty"`
+		Yields      []string `json:"yields,omitempty"`
+		Requires    []string `json:"requires,omitempty"`
+	}
+	stepSpecs := make([]chainStepSpec, 0, len(matchedChain.Steps))
+	seenHosts := map[string]bool{}
+	for idx, st := range matchedChain.Steps {
+		sp := chainStepSpec{
+			Step:       idx + 1,
+			ID:         st.ID,
+			Class:      string(st.Class),
+			Name:       st.Name,
+			AssetID:    st.AssetID,
+			SourceNode: st.SourceNode,
+		}
+		if u, ok := st.Context["url"].(string); ok {
+			sp.URL = u
+		}
+		if h, ok := st.Context["host"].(string); ok {
+			sp.Host = h
+			if h != "" {
+				seenHosts[strings.ToLower(strings.TrimSpace(h))] = true
+			}
+		}
+		if ep, ok := st.Context["endpoint"].(string); ok {
+			sp.Endpoint = ep
+		}
+		if m, ok := st.Context["method"].(string); ok {
+			sp.Method = m
+		}
+		if pm, ok := st.Context["param"].(string); ok {
+			sp.Param = pm
+		}
+		if pl, ok := st.Context["payload"].(string); ok {
+			if len(pl) > 220 {
+				pl = pl[:220]
+			}
+			sp.PayloadHint = pl
+		}
+		if at, ok := st.Context["header"].(string); ok {
+			sp.AuthTrick = at
+		} else if at, ok := st.Context["waf_bypass"].(string); ok {
+			sp.AuthTrick = at
+		}
+		for _, y := range st.Yields {
+			sp.Yields = append(sp.Yields, y.Type+":"+y.Key)
+		}
+		for _, r := range st.Requires {
+			sp.Requires = append(sp.Requires, r.Type+":"+r.Key)
+		}
+		stepSpecs = append(stepSpecs, sp)
+	}
+	var matchedBypasses []WinningBypass
+	for _, wb := range snap.WinningBypasses {
+		if len(seenHosts) == 0 || seenHosts[strings.ToLower(strings.TrimSpace(wb.Host))] {
+			matchedBypasses = append(matchedBypasses, wb)
+			if len(matchedBypasses) >= 4 {
+				break
+			}
+		}
+	}
+
+	targetRole := ReadyChainSpecialist(*matchedChain)
+
 	out := map[string]any{
 		"status":              "promoted",
-		"target_specialist":   RoleExploitArchitect,
+		"target_specialist":   targetRole,
 		"goal_primitive":      matchedChain.GoalPrimitive,
 		"steps_count":         matchedChain.TotalSteps,
-		"chain_steps":         matchedChain.Steps,
-		"suggested_toolchain": []string{"forge_synthesize_pov", "sandbox_verify_pov", "remediation_synthesize_patch"},
+		"chain_steps":         stepSpecs,
+		"suggested_toolchain": []string{"forge_verify_chain_pov", "forge_synthesize_pov", "sandbox_verify_pov", "remediation_synthesize_patch"},
 		"directive": fmt.Sprintf(
-			"Synthesize weaponized PoV for %s against %s. Pass through sandbox verification.",
+			"Synthesize weaponized PoV for %s against %s. Reuse winning_bypasses & pipe step tokens cleanly via forge_verify_chain_pov.",
 			matchedChain.GoalPrimitive.Class, matchedChain.GoalPrimitive.Name,
 		),
+	}
+	if len(matchedBypasses) > 0 {
+		out["winning_bypasses"] = matchedBypasses
 	}
 
 	if ts != nil {
@@ -522,49 +602,18 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 			tmp.SetAssetStore(as, as.Companies())
 		}
 		tmp.SetNotify(notify)
-		type chainStepSpec struct {
-			Step       int      `json:"step"`
-			ID         string   `json:"primitive_id"`
-			Class      string   `json:"class"`
-			Name       string   `json:"name"`
-			URL        string   `json:"url,omitempty"`
-			Host       string   `json:"host,omitempty"`
-			AssetID    int64    `json:"asset_id,omitempty"`
-			SourceNode int64    `json:"source_node,omitempty"`
-			Yields     []string `json:"yields,omitempty"`
-			Requires   []string `json:"requires,omitempty"`
-		}
-		stepSpecs := make([]chainStepSpec, 0, len(matchedChain.Steps))
-		for idx, st := range matchedChain.Steps {
-			sp := chainStepSpec{
-				Step:       idx + 1,
-				ID:         st.ID,
-				Class:      string(st.Class),
-				Name:       st.Name,
-				AssetID:    st.AssetID,
-				SourceNode: st.SourceNode,
-			}
-			if u, ok := st.Context["url"].(string); ok {
-				sp.URL = u
-			}
-			if h, ok := st.Context["host"].(string); ok {
-				sp.Host = h
-			}
-			for _, y := range st.Yields {
-				sp.Yields = append(sp.Yields, y.Type+":"+y.Key)
-			}
-			for _, r := range st.Requires {
-				sp.Requires = append(sp.Requires, r.Type+":"+r.Key)
-			}
-			stepSpecs = append(stepSpecs, sp)
-		}
 		stepsJSON, _ := json.Marshal(stepSpecs)
+		bypassSuffix := ""
+		if len(matchedBypasses) > 0 {
+			if bj, err := json.Marshal(matchedBypasses); err == nil {
+				bypassSuffix = " winning_bypasses=" + string(bj)
+			}
+		}
 		summary := fmt.Sprintf(
-			"Verify & escalate satisfied %d-step exploit chain toward [%s] %s (primitive %s) using forge_verify_chain_pov (non-destructive causal steps + oracle) before report_finding. chain_steps=%s",
-			matchedChain.TotalSteps, matchedChain.GoalPrimitive.Class, matchedChain.GoalPrimitive.Name, matchedChain.GoalPrimitive.ID, string(stepsJSON),
+			"Verify & escalate satisfied %d-step exploit chain toward [%s] %s (primitive %s) using forge_verify_chain_pov (non-destructive causal steps + cookie:/json:/regex: extractors) before report_finding. chain_steps=%s%s",
+			matchedChain.TotalSteps, matchedChain.GoalPrimitive.Class, matchedChain.GoalPrimitive.Name, matchedChain.GoalPrimitive.ID, string(stepsJSON), bypassSuffix,
 		)
-		out["chain_steps"] = stepSpecs
-		if intentID, created, derr := tmp.dispatchBlackboardIntent(summary, RoleExploitArchitect, matchedChain.GoalPrimitive.AssetID, matchedChain.GoalPrimitive.SourceNode, 10); derr == nil && intentID > 0 {
+		if intentID, created, derr := tmp.dispatchBlackboardIntent(summary, targetRole, matchedChain.GoalPrimitive.AssetID, matchedChain.GoalPrimitive.SourceNode, 10); derr == nil && intentID > 0 {
 			tb.MarkChainPromoted(matchedChain.GoalPrimitive.ID, intentID)
 			out["dispatched_intent_id"] = intentID
 			out["intent_created"] = created
@@ -600,18 +649,8 @@ func (t *ToolSet) blackboardBreakPlateau() actool.CoreTool {
 			"type": "object",
 			"properties": map[string]any{
 				"strategy": map[string]any{
-					"type": "string",
-					"enum": []string{
-						"pivot_to_static_cpg",
-						"pivot_to_concolic_angr",
-						"pivot_to_grammar_fuzzing",
-						"pivot_to_auth_matrix_concurrency",
-						"pivot_to_burp_manual_repeater_and_oob",
-						"pivot_to_api_fuzzbrain",
-						"pivot_to_parser_differential",
-						"pivot_to_js_and_state_graph_deep_dive",
-						"pivot_to_oob_ssrf_and_second_order",
-					},
+					"type":        "string",
+					"enum":        BreakthroughStrategyKeys(),
 					"description": "Specific breakthrough strategy to execute (leave empty to use blackboard's auto-recommended pivot).",
 				},
 				"reason": map[string]any{
@@ -741,9 +780,10 @@ func selectChainBridgePlanWithHistory(inc IncompleteExploitChain, triedSpecialis
 			dim  string
 			note string
 		}{
+			{RoleChaining, dimAuthz, "alternative cross-domain P4->P1 exploit chaining & multi-hop escalation angle"},
 			{RoleBypassSpecialist, dimInjection, "alternative WAF/parser/auth/pinning bypass angle"},
 			{RolePayloadCrafter, dimInjection, "alternative adaptive payload crafting & encoding pipeline angle"},
-			{RoleExploitArchitect, dimAuthz, "alternative authz/logic/API exploitation angle"},
+			{RoleExploitArchitect, dimRCE, "alternative binary/heap/race-condition weaponization angle"},
 			{RoleRecon, dimRecon, "alternative endpoint/JS/config discovery angle"},
 			{RoleStaticResearch, dimRCE, "alternative CPG/source-sink static analysis angle"},
 			{RoleFuzzer, dimInjection, "alternative stateful FuzzBrain/fuzzing angle"},

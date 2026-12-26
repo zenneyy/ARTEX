@@ -8,17 +8,75 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Autumn-27/artex/guard"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// HumanClearanceRequest describes an interactive challenge (CAPTCHA, MFA, manual login gate)
+// that must be solved manually by the operator in the task's Computer Use browser.
+type HumanClearanceRequest struct {
+	TaskID        int64  `json:"task_id"`
+	URL           string `json:"url"`
+	ChallengeType string `json:"challenge_type,omitempty"`
+	WorkerRole    string `json:"worker_role,omitempty"`
+	IntentID      int64  `json:"intent_id,omitempty"`
+	Reason        string `json:"reason,omitempty"`
+	StatusCode    int    `json:"status_code,omitempty"`
+	Wait          bool   `json:"wait,omitempty"`
+	TimeoutSec    int    `json:"timeout_sec,omitempty"`
+}
+
+// HumanClearanceResult captures the operator clearance outcome before resuming the requesting worker.
+type HumanClearanceResult struct {
+	ChallengeID string `json:"challenge_id,omitempty"`
+	Opened      bool   `json:"opened"`
+	Resolved    bool   `json:"resolved"`
+	Skipped     bool   `json:"skipped,omitempty"`
+	TimedOut    bool   `json:"timed_out,omitempty"`
+	URL         string `json:"url"`
+	WorkerRole  string `json:"worker_role,omitempty"`
+	Message     string `json:"message,omitempty"`
+}
 
 var (
 	browserGateMu             sync.RWMutex
 	browserControlWaitHook    func(ctx context.Context, taskID int64) error
 	browserActionObserver     func(taskID int64, toolName, phase, summary string)
 	taskBrowserEndpointHook   func(ctx context.Context, taskID int64) string
+	humanBrowserClearanceHook func(ctx context.Context, req HumanClearanceRequest) (HumanClearanceResult, error)
 )
+
+// SetHumanBrowserClearanceHook registers the server-side bridge that opens a URL in Computer Use,
+// notifies the operator, waits (when req.Wait is true) for manual completion, syncs session auth,
+// and returns control to the requesting worker.
+func SetHumanBrowserClearanceHook(fn func(ctx context.Context, req HumanClearanceRequest) (HumanClearanceResult, error)) {
+	browserGateMu.Lock()
+	humanBrowserClearanceHook = fn
+	browserGateMu.Unlock()
+}
+
+// RequestHumanBrowserClearance opens req.URL in the task Computer Use tab and alerts the operator
+// to solve the gate manually before resuming req.WorkerRole. Never bypasses CAPTCHAs automatically.
+func RequestHumanBrowserClearance(ctx context.Context, req HumanClearanceRequest) (HumanClearanceResult, error) {
+	if req.TaskID <= 0 {
+		return HumanClearanceResult{URL: req.URL, WorkerRole: req.WorkerRole, Message: "taskID unset"}, nil
+	}
+	browserGateMu.RLock()
+	fn := humanBrowserClearanceHook
+	browserGateMu.RUnlock()
+	if fn == nil {
+		return HumanClearanceResult{
+			Opened:     false,
+			Resolved:   false,
+			URL:        req.URL,
+			WorkerRole: req.WorkerRole,
+			Message:    "Computer Use human-clearance bridge is unavailable in offline/headless mode",
+		}, nil
+	}
+	return fn(ctx, req)
+}
 
 // SetBrowserControlWaitHook registers the server-side arbitrator that pauses ONLY
 // agent browser actions (mcp__browser__*) while a human holds "Take control".
@@ -205,4 +263,111 @@ func TaskScopedPythonEnv(taskID int64) []string {
 		extra = append(extra, ExportProgramProfileEnv(prof, prof.DryRun)...)
 	}
 	return extra
+}
+
+var (
+	recentChallengeMu   sync.Mutex
+	recentChallengeSeen = map[string]time.Time{}
+)
+
+func (t *ToolSet) maybeTriggerHumanClearance(ctx context.Context, rawURL string, statusCode int, fc FailureClassification, wait bool) *HumanClearanceResult {
+	if t == nil || t.taskID <= 0 || fc.Class != FailHumanChallenge {
+		return nil
+	}
+	cleanURL := strings.TrimSpace(rawURL)
+	if cleanURL == "" {
+		return nil
+	}
+	role := strings.TrimSpace(t.worker)
+	if role == "" {
+		role = "worker"
+	}
+	dedupKey := fmt.Sprintf("%d|%s|%s", t.taskID, role, extractHostFromRawURL(cleanURL))
+	recentChallengeMu.Lock()
+	if last, ok := recentChallengeSeen[dedupKey]; ok && time.Since(last) < 20*time.Second {
+		recentChallengeMu.Unlock()
+		return nil
+	}
+	recentChallengeSeen[dedupKey] = time.Now()
+	recentChallengeMu.Unlock()
+
+	timeoutSec := 300
+	if !wait {
+		timeoutSec = 0
+	}
+	res, err := RequestHumanBrowserClearance(ctx, HumanClearanceRequest{
+		TaskID:        t.taskID,
+		URL:           cleanURL,
+		ChallengeType: "captcha_or_verification",
+		WorkerRole:    role,
+		IntentID:      t.ownerNode,
+		Reason:        fc.Directive,
+		StatusCode:    statusCode,
+		Wait:          wait,
+		TimeoutSec:    timeoutSec,
+	})
+	if err != nil {
+		return &HumanClearanceResult{URL: cleanURL, WorkerRole: role, Message: err.Error()}
+	}
+	return &res
+}
+
+func (t *ToolSet) requestHumanBrowserClearance() actool.CoreTool {
+	return writeTool(
+		"request_human_browser_clearance",
+		"Whenever hitting a CAPTCHA, Cloudflare Turnstile, human verification, MFA, or interactive login gate, immediately open the target URL in the task's Computer Use browser tab, alert the user to solve it manually, sync session cookies/JWT/storage once solved, and resume THIS exact worker/agent.",
+		obj(map[string]any{
+			"url":            str("Target URL displaying the CAPTCHA, MFA, or interactive login gate"),
+			"challenge_type": str("Challenge category: captcha | turnstile | mfa | login_gate | interstitial (default captcha)"),
+			"reason":         str("Short explanation shown to the user in the Computer Use banner"),
+			"wait_for_solve": boolp("Wait until the user resolves the challenge in Computer Use and clicks Resume (default true)"),
+			"timeout_sec":    intp("Max seconds to wait for manual completion before continuing (default 300)"),
+		}, "url"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var args struct {
+				URL           string `json:"url"`
+				ChallengeType string `json:"challenge_type"`
+				Reason        string `json:"reason"`
+				WaitForSolve  *bool  `json:"wait_for_solve"`
+				TimeoutSec    int    `json:"timeout_sec"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return toolErrorf("invalid arguments: %v", err), nil
+			}
+			targetURL := strings.TrimSpace(args.URL)
+			if targetURL == "" {
+				return toolError("url is required"), nil
+			}
+			if ok, reason := ValidateTaskTargetURL(t.taskID, targetURL); !ok {
+				return toolErrorf("URL outside task RoE scope: %s", reason), nil
+			}
+			wait := args.WaitForSolve == nil || *args.WaitForSolve
+			timeoutSec := args.TimeoutSec
+			if timeoutSec <= 0 && wait {
+				timeoutSec = 300
+			}
+			ctype := strings.TrimSpace(args.ChallengeType)
+			if ctype == "" {
+				ctype = "captcha"
+			}
+			role := strings.TrimSpace(t.worker)
+			if role == "" {
+				role = "worker"
+			}
+			res, err := RequestHumanBrowserClearance(ctx, HumanClearanceRequest{
+				TaskID:        t.taskID,
+				URL:           targetURL,
+				ChallengeType: ctype,
+				WorkerRole:    role,
+				IntentID:      t.ownerNode,
+				Reason:        strings.TrimSpace(args.Reason),
+				Wait:          wait,
+				TimeoutSec:    timeoutSec,
+			})
+			if err != nil {
+				return jsonResult(map[string]any{"ok": false, "error": err.Error(), "result": res})
+			}
+			return jsonResult(map[string]any{"ok": true, "result": res})
+		},
+	)
 }

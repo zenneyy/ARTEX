@@ -18,16 +18,19 @@ When a sink is confirmed (for example, unescaped reflection or SQL syntax disrup
 ## 4-Step Systematic Bypass Loop
 
 1. **Isolate the Exact Trigger Token**:
-   - Send controlled canary decomposition probes: benign tag `"><b>1</b>`, bare attribute `" onmouseover="x`, event-less elements `<svg>`, `<details open ontoggle=...>`, `<math>`, `<iframe srcdoc=...>`, JS pseudo-URI, SQL comment splits `/*!50000...*/`, etc.
+   - Inspect Blackboard `HostIntelligence` (`WinningBypass` + `SuppressedVectors`) first so you never repeat blocked vectors.
+   - Send controlled canary decomposition probes via `bypass_probe_oracle`: benign tag `"><b>1</b>`, bare attribute `" onmouseover="x`, non-standard event `<details open ontoggle=...>`, `<svg><animate onbegin=...>`, paren-less template literal ``onerror=alert`1` ``, HPP duplicates, path normalization `..;/`, and JSON/form/multipart switches.
    - Compare status code, body length, `x-*-request-id`, and response time to map the exact WAF signature rule (keyword vs regex vs structural rule).
-2. **Switch HTTP Parser / Normalization Layer**:
-   - Try HTTP/2 vs HTTP/1.1 downgrades (`--http1.1`), chunked transfer padding, duplicate Content-Type headers, multipart `form-data` vs `application/x-www-form-urlencoded` vs JSON unicode escapes `\u003c`, charset shifts (`charset=utf-7` / `utf-16be` / `ibm037`), oversize JSON padding (>8KB / >64KB WAF inspection cutoff), and HPP (HTTP Parameter Pollution).
+2. **Constraint-Aware Adaptive Synthesis & Independent Replay**:
+   - Feed isolated `blocked_tokens` / `surviving_chars` straight into `payload_craft_adaptive` so payloads containing blocked characters/keywords are filtered/demoted.
+   - Never merge incompatible historical `WinningBypass` encodings into one mangled string; replay each independent `WinningBypass` (`Encoding`, `ContentType`, `HeaderTrick`) cleanly.
+   - Try HTTP/2 vs HTTP/1.1 downgrades (`--http1.1`), chunked transfer padding, JSON unicode escapes `\u003c`, charset shifts (`utf-16be_bom` / `overlong_utf8`), `css_hex`, `js_fromcharcode`, `sql_hex`, `sql_char`, `url_full_hex`, and `path_semicolon`.
 3. **Pull Target-Specific Vectors from PayloadsAllTheThings**:
    - Call `payload_corpus_search(query="<vuln> bypass <waf_or_stack>")` to fetch polyglots, lesser-known event handlers (`onfocus`/`autofocus`, `oncontentvisibilityautostatechange`, `ontoggle`, popover `onbeforetoggle`), SQL function aliases, and SSTI class-hierarchy chains.
 4. **Verify Real Execution — Never Fake Pass**:
    - XSS must prove DOM/JS execution in headless browser or real sink execution (`HAS_MARKER: 1`).
    - SQLi must prove boolean/time/union/error data delta, not generic 500s.
-   - SSRF/XXE/CMDi must prove OOB DNS/HTTP/LDAP telemetry or verifiable internal response/output.
+   - SSRF/XXE/CMDi/multi-step escalations must prove OOB DNS/HTTP telemetry, verifiable internal output, or deterministic `forge_verify_chain_pov` (`cookie:`, `json:`, `regex:`, `{{urlencode:...}}`) execution.
 
 ## Reference Playbooks
 

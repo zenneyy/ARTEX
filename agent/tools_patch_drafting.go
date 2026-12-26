@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/payload"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -116,7 +117,7 @@ func synthesizeDraftPayloads(sinkClass, findingKind string) (method, param, para
 	}
 }
 
-func buildDraftsFromFinding(f db.PatchSemanticFinding, targetBaseURL string) []ExploitDraft {
+func buildDraftsFromFindingWithIntel(f db.PatchSemanticFinding, targetBaseURL string, tb *TaskBlackboard) []ExploitDraft {
 	route := strings.TrimSpace(f.RouteOrEntrypoint)
 	if route == "" {
 		route = "/"
@@ -127,6 +128,54 @@ func buildDraftsFromFinding(f db.PatchSemanticFinding, targetBaseURL string) []E
 	if targetBaseURL != "" && strings.HasPrefix(route, "/") {
 		fullTarget = strings.TrimRight(targetBaseURL, "/") + route
 	}
+	var wafVendor string
+	var blocked []string
+	var hostBypasses []WinningBypass
+	if tb != nil && fullTarget != "" {
+		intel := tb.QueryHostIntelligence(extractHostFromRawURL(fullTarget), fullTarget)
+		wafVendor = intel.KnownWAF
+		hostBypasses = intel.WinningBypasses
+		for _, sv := range intel.SuppressedVectors {
+			if strings.HasPrefix(sv, "blocked_token:") {
+				blocked = append(blocked, strings.TrimPrefix(sv, "blocked_token:"))
+			}
+		}
+	}
+	// Enrich draft payloads dynamically with adaptive procedural synthesis + learned host WinningBypasses.
+	adaptiveCands := payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
+		VulnClass:     strings.ToLower(vcls),
+		WAFVendor:     wafVendor,
+		BaseValue:     "1",
+		TargetHost:    extractHostFromRawURL(fullTarget),
+		BlockedTokens: blocked,
+	})
+	seenP := map[string]bool{}
+	var enriched []string
+	addUniqueP := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seenP[p] {
+			return
+		}
+		seenP[p] = true
+		enriched = append(enriched, p)
+	}
+	for _, p := range payloads {
+		addUniqueP(p)
+	}
+	for idx, ac := range adaptiveCands {
+		if idx >= 6 {
+			break
+		}
+		if ac.ConstraintsMet {
+			addUniqueP(ac.Payload)
+			for _, wb := range hostBypasses {
+				if wb.Encoding != "" {
+					addUniqueP(payload.TransformWebPayload(ac.Payload, wb.Encoding))
+				}
+			}
+		}
+	}
+	payloads = enriched
 
 	var out []ExploitDraft
 	if f.FindingKind == "added_guard" || f.FindingKind == "removed_guard" || f.FindingKind == "weakened_check" {
@@ -184,18 +233,22 @@ func buildDraftsFromFinding(f db.PatchSemanticFinding, targetBaseURL string) []E
 			ParamIn:     paramIn,
 			Payloads:    payloads,
 			PrereqSteps: []map[string]any{
-				{"step": 1, "action": "regression_probe", "method": method, "url": fullTarget},
-			},
-			SuccessCriteria:  criteria,
-			StandaloneCmd:    cmd,
-			Hypothesis:       fmt.Sprintf("Draft B (regression on patched/unknown): %s %s (%s)", f.FindingKind, f.SinkClass, f.SymbolName),
-			FindingKind:      f.FindingKind,
-			FilePath:         f.FilePath,
-			SymbolName:       f.SymbolName,
-			RecommendedTools: recommendedToolsForDomain(f.DomainKind, f.FindingKind, vcls),
-		})
+			{"step": 1, "action": "regression_probe", "method": method, "url": fullTarget},
+		},
+		SuccessCriteria:  criteria,
+		StandaloneCmd:    cmd,
+		Hypothesis:       fmt.Sprintf("Draft B (regression on patched/unknown): %s %s (%s)", f.FindingKind, f.SinkClass, f.SymbolName),
+		FindingKind:      f.FindingKind,
+		FilePath:         f.FilePath,
+		SymbolName:       f.SymbolName,
+		RecommendedTools: recommendedToolsForDomain(f.DomainKind, f.FindingKind, vcls),
+	})
 	}
 	return out
+}
+
+func buildDraftsFromFinding(f db.PatchSemanticFinding, targetBaseURL string) []ExploitDraft {
+	return buildDraftsFromFindingWithIntel(f, targetBaseURL, nil)
 }
 
 // patchDraftExploits synthesizes Stage 2 Draft A + Draft B verification plans across Web/API/Cloud/Android
@@ -237,10 +290,14 @@ func (t *ToolSet) patchDraftExploits() actool.CoreTool {
 				return toolError("请提供 diff_event_id 或非空 findings 列表"), nil
 			}
 
+			var tb *TaskBlackboard
+			if t.taskID > 0 {
+				tb = GetTaskBlackboard(t.taskID)
+			}
 			var drafts []ExploitDraft
 			var seedPatterns, seedSinks, seedRoutes []string
 			for i := range findings {
-				built := buildDraftsFromFinding(findings[i], in.TargetBaseURL)
+				built := buildDraftsFromFindingWithIntel(findings[i], in.TargetBaseURL, tb)
 				for _, d := range built {
 					drafts = append(drafts, d)
 					if d.TargetRoute != "" {

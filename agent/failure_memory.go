@@ -100,6 +100,26 @@ func extractHostFromRawURL(rawURL string) string {
 	return strings.ToLower(u.Hostname())
 }
 
+func endpointPatternMatches(wantEP, storedEP string) bool {
+	if strings.Contains(wantEP, storedEP) || strings.Contains(storedEP, wantEP) {
+		return true
+	}
+	normPath := func(raw string) string {
+		if i := strings.IndexByte(raw, '#'); i >= 0 {
+			raw = raw[:i]
+		}
+		if u, err := url.Parse(raw); err == nil && u.Path != "" {
+			return u.Path
+		}
+		if q := strings.IndexByte(raw, '?'); q >= 0 {
+			raw = raw[:q]
+		}
+		return raw
+	}
+	wp, sp := normPath(wantEP), normPath(storedEP)
+	return wp != "" && sp != "" && (strings.Contains(wp, sp) || strings.Contains(sp, wp))
+}
+
 func appendUniqueCapped(dst []string, val string, maxLen int) []string {
 	val = strings.TrimSpace(val)
 	if val == "" {
@@ -565,7 +585,7 @@ func (tb *TaskBlackboard) QueryHostIntelligence(host, endpoint string) HostIntel
 		if wantHost != "" && e.Host != wantHost && e.Host != "" {
 			continue
 		}
-		if wantEP != "" && e.EndpointPattern != "" && !strings.Contains(wantEP, e.EndpointPattern) && !strings.Contains(e.EndpointPattern, wantEP) {
+		if wantEP != "" && e.EndpointPattern != "" && !endpointPatternMatches(wantEP, e.EndpointPattern) {
 			continue
 		}
 		if e.WAFVendor != "" && out.KnownWAF == "" {

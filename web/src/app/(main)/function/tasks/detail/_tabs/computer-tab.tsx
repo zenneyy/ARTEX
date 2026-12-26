@@ -13,6 +13,7 @@ import {
   PlayIcon,
   RefreshCwIcon,
   RotateCwIcon,
+  ShieldAlertIcon,
   ShieldCheckIcon,
   WaypointsIcon,
 } from "lucide-react";
@@ -247,6 +248,28 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
     }
   };
 
+  const handleResolveChallenge = async (action: "solved" | "skipped") => {
+    const ch = state?.pending_challenge;
+    if (!taskId || !ch || busy) return;
+    setBusy(true);
+    try {
+      const next = await api.taskComputerResolveChallenge(taskId, {
+        challenge_id: ch.challenge_id,
+        action,
+      });
+      setState(next);
+      toast.success(
+        action === "solved"
+          ? `已同步浏览凭据并恢复 ${ch.worker_role || "worker"} 继续执行`
+          : `已跳过验证并通知 ${ch.worker_role || "worker"} 继续`,
+      );
+    } catch (e) {
+      toast.error(`操作失败：${(e as Error).message}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const dispatchPointer = (cmd: "mouse_down" | "mouse_up" | "mouse_move", e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!interactive) return;
     const canvas = canvasRef.current;
@@ -294,6 +317,46 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
   };
 
   return (
+    <div className="space-y-4">
+      {state?.pending_challenge && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-500/60 bg-amber-500/10 px-4 py-3 text-xs">
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center gap-2 font-semibold text-amber-700 dark:text-amber-300">
+              <ShieldAlertIcon className="size-4 shrink-0" />
+              <span>
+                {state.pending_challenge.worker_role || "worker"} 请求人工处理人机验证 / 登录（
+                {state.pending_challenge.challenge_type}）
+              </span>
+            </div>
+            <p className="truncate font-mono text-[11px] text-muted-foreground">
+              {state.pending_challenge.url}
+              {state.pending_challenge.reason ? ` · ${state.pending_challenge.reason}` : ""}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              disabled={busy}
+              onClick={() => void handleResolveChallenge("solved")}
+              className="h-7 gap-1 text-xs"
+            >
+              <PlayIcon className="size-3" />
+              Solved — Resume {state.pending_challenge.worker_role || "Worker"}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void handleResolveChallenge("skipped")}
+              className="h-7 text-xs"
+            >
+              Skip
+            </Button>
+          </div>
+        </div>
+      )}
     <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
       {/* Main browser window card */}
       <Card className="overflow-hidden">
@@ -657,6 +720,7 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
           </div>
         </CardContent>
       </Card>
+    </div>
     </div>
   );
 }

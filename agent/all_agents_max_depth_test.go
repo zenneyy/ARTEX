@@ -1,13 +1,17 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 )
 
-func TestAll17AgentsMaxDepthParity(t *testing.T) {
+func TestAll18AgentsMaxDepthParity(t *testing.T) {
 	ts := NewToolSet(nil, "")
 	toMap := func(list []string) map[string]bool {
 		m := make(map[string]bool, len(list))
@@ -17,15 +21,23 @@ func TestAll17AgentsMaxDepthParity(t *testing.T) {
 		return m
 	}
 
-	// 1. BuiltinToolSeeds includes all 7 CRS specialists and has no missing roles.
+	// 1. BuiltinToolSeeds includes all 8 CRS specialists (including worker_chaining) and dynamic specialist schema.
 	seedMap := map[string]map[string]bool{}
 	for _, sd := range BuiltinToolSeeds() {
 		seedMap[sd.Key] = toMap(sd.Agents)
 	}
-	for _, roleKey := range []string{"worker_bypass", "worker_payload_crafter"} {
+	for _, roleKey := range SpecialistAgentKeys() {
+		if !seedMap["request_human_browser_clearance"][roleKey] {
+			t.Errorf("expected request_human_browser_clearance seed to include %s", roleKey)
+		}
+	}
+	for _, roleKey := range []string{"worker_bypass", "worker_payload_crafter", "worker_chaining"} {
 		if !seedMap["bypass_probe_oracle"][roleKey] {
 			t.Errorf("expected bypass_probe_oracle seed to include %s", roleKey)
 		}
+	}
+	if !strings.Contains(FormatSpecialistSchemaDescription(), "chaining") {
+		t.Errorf("expected FormatSpecialistSchemaDescription to advertise chaining dynamically")
 	}
 
 	// 2. RoleExploitArchitect has zero duplicate tool registrations.
@@ -125,4 +137,76 @@ func TestAll17AgentsMaxDepthParity(t *testing.T) {
 	if fi == "" {
 		t.Fatal("expected non-empty host-scoped failure intelligence")
 	}
+
+	// 9. RoleChaining specialist routing vs Binary RoleExploitArchitect routing.
+	specKeys["worker_chaining"] = toMapList(specKeys["worker_chaining"])
+	checkHasTools("RoleChaining", toMap(specKeys["worker_chaining"]),
+		"forge_verify_chain_pov", "resolve_exploit_chains", "web_test_auth_matrix", "web_pivot_cloud_ssrf", "request_human_browser_clearance")
+	if got := ReadyChainSpecialist(ExploitChain{
+		GoalPrimitive: Primitive{Class: ClassAuthBypass, Name: "CORS+IDOR ATO"},
+	}); got != RoleChaining {
+		t.Fatalf("expected Web/API chain to route to RoleChaining, got %s", got)
+	}
+	if got := ReadyChainSpecialist(ExploitChain{
+		GoalPrimitive: Primitive{Class: ClassCodeExecution, Requires: []Requirement{{Type: "ARBITRARY_WRITE", Key: "SAVED_RIP"}}},
+	}); got != RoleExploitArchitect {
+		t.Fatalf("expected binary chain to route to RoleExploitArchitect, got %s", got)
+	}
+
+	// 10. buildPrimitiveFromFinding preserves HTTP method, endpoint, param & waf_bypass hints.
+	prim := ts.buildPrimitiveFromFinding("xss", "Reflected Search", "GET https://app.example.com/search?q=1", "parameter=q waf_bypass=json_unicode", db.SeverityHigh, 0, 10, 20, nil)
+	if prim.Context["method"] != "GET" || prim.Context["endpoint"] != "/search" || prim.Context["param"] != "q" || prim.Context["waf_bypass"] != "json_unicode" {
+		t.Fatalf("unexpected primitive HTTP context hints: %+v", prim.Context)
+	}
+
+	// 11. FailHumanChallenge classifies Turnstile/CAPTCHA gates separately and triggers Computer Use hook cleanly.
+	fc := ClassifyFailure(200, nil, `<html><div class="cf-turnstile">Verify you are human</div></html>`)
+	if fc.Class != FailHumanChallenge {
+		t.Fatalf("expected FailHumanChallenge, got %s", fc.Class)
+	}
+	var hookCalled bool
+	var capturedURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") == "cf_clearance=ok" {
+			w.WriteHeader(200)
+			_, _ = w.Write([]byte("OK_CLEARED"))
+			return
+		}
+		w.WriteHeader(403)
+		_, _ = w.Write([]byte("Please verify you are human (CAPTCHA required)"))
+	}))
+	defer srv.Close()
+
+	t.Setenv("ARTEX_ALLOW_INTERNAL_TARGETS", "1")
+	SetHumanBrowserClearanceHook(func(_ context.Context, req HumanClearanceRequest) (HumanClearanceResult, error) {
+		hookCalled = true
+		capturedURL = req.URL
+		GetTaskCRSRuntime(req.TaskID, nil).RecordAuthArtifact(CRSAuthArtifact{
+			Kind: "cookie", Header: "Cookie", Value: "cf_clearance=ok", PrincipalTier: "user",
+		})
+		return HumanClearanceResult{ChallengeID: "c1", Opened: true, Resolved: true, URL: req.URL, WorkerRole: req.WorkerRole}, nil
+	})
+	defer SetHumanBrowserClearanceHook(nil)
+
+	tsLive := NewToolSet(nil, "worker_bypass")
+	tsLive.SetTaskID(887766)
+	res, err := tsLive.httpRequest().Call(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/protected"}`), nil)
+	if err != nil {
+		t.Fatalf("http_request failed: %v", err)
+	}
+	if !hookCalled || !strings.Contains(capturedURL, "/protected") || !strings.Contains(res.Flatten(), "OK_CLEARED") {
+		t.Fatalf("expected human clearance hook + cleared replay, hook=%v url=%q out=%s", hookCalled, capturedURL, res.Flatten())
+	}
+
+	// 12. bypass_probe_oracle custom_probes + payload_craft_adaptive custom_candidates work offline with zero PATT dependency.
+	bpRes, bpErr := tsLive.bypassProbeOracle().Call(context.Background(), json.RawMessage(`{"url":"`+srv.URL+`/search","probe_mode":"atomic_profile","custom_probes":[{"id":"cp1","label":"custom_hpp","method":"GET","param_in":"hpp","payload":"axtest"}]}`), nil)
+	if bpErr != nil || !strings.Contains(bpRes.Flatten(), "atomic") {
+		t.Fatalf("atomic_profile bypass_probe_oracle failed: err=%v out=%s", bpErr, bpRes.Flatten())
+	}
+	pcRes, pcErr := tsLive.payloadCraftAdaptive().Call(context.Background(), json.RawMessage(`{"vuln_class":"custom_graphql","include_patt":false,"blocked_tokens":["__schema"],"custom_candidates":["{ __typename }","{ __schema { types { name } } }"]}`), nil)
+	if pcErr != nil || !strings.Contains(pcRes.Flatten(), "__typename") {
+		t.Fatalf("payload_craft_adaptive failed: err=%v out=%s", pcErr, pcRes.Flatten())
+	}
 }
+
+func toMapList(in []string) []string { return in }

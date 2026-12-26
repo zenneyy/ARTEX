@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 import (
 	"errors"
@@ -361,19 +361,21 @@ func (s *Server) buildAgentPromptChain(pg *db.DB, a *db.Agent, profileParam stri
 	switch a.Key {
 	case "planner":
 		tailOpts = agent.PlannerTailOptions(workDir)
-	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect":
-		caCert := ""
-		if s.m.TrafficEnabled() {
-			caCert = "<ca.pem>"
-		}
-		tailOpts = agent.WorkerTailOptions(proxyAddr, caCert, runDir)
 	case "mainagent":
 		tailOpts = agent.MainAgentTailOptions(workDir)
 	case "goals":
 		// The static view has no task context here, so the scope tail stays gated.
 		tailOpts = agent.GoalsTailOptions(false)
 	default:
-		tailOpts = agent.ChatTailOptions(workDir)
+		if agent.IsWorkerAgentKey(a.Key) {
+			caCert := ""
+			if s.m.TrafficEnabled() {
+				caCert = "<ca.pem>"
+			}
+			tailOpts = agent.WorkerTailOptions(proxyAddr, caCert, runDir)
+		} else {
+			tailOpts = agent.ChatTailOptions(workDir)
+		}
 	}
 	segments = append(segments, agent.StaticTailSegments(a.Key, tailOpts)...)
 	if proxyAddr != "" {
@@ -564,19 +566,6 @@ func promptChainRuntimeSegments(agentKey string) []agent.PromptSegment {
 			mk("runtime_autopilot", "自主推进提示", "任务开启 autopilot"),
 			mk("runtime_pacing", "派发节流提示", "任务有意图队列上限"),
 		}
-	case "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect":
-		return []agent.PromptSegment{
-			mk("runtime_constraints", "任务操作约束", "任务配置了操作约束"),
-			mk("runtime_program_profile", "Program Profile", "任务配置了 SRC/众测 profile"),
-			mk("runtime_task_auth", "任务登录凭据", "任务配置了登录凭据（正文永不在此展示）"),
-			mk("runtime_artifact_guidance", "产物附件纪律", "每次 worker run 注入"),
-			mk("runtime_sqlmap", "sqlmap 专项提示", "每次 worker run 注入"),
-			mk("runtime_intent", "意图与资产快照", "每次 worker run 按领取的意图注入"),
-			mk("runtime_facts", "既有事实", "图上已有相关 fact"),
-			mk("runtime_lessons", "终态经验", "匹配到同资产/同维度的终态经验"),
-			mk("runtime_autopilot", "自主推进提示", "任务开启 autopilot"),
-			mk("runtime_launch", "启动指令", "每次 worker run 末尾追加"),
-		}
 	case "mainagent":
 		return []agent.PromptSegment{
 			mk("runtime_program_profile", "Program Profile", "任务配置了 SRC/众测 profile"),
@@ -584,6 +573,20 @@ func promptChainRuntimeSegments(agentKey string) []agent.PromptSegment {
 	case "goals":
 		return nil
 	default:
+		if agent.IsWorkerAgentKey(agentKey) {
+			return []agent.PromptSegment{
+				mk("runtime_constraints", "任务操作约束", "任务配置了操作约束"),
+				mk("runtime_program_profile", "Program Profile", "任务配置了 SRC/众测 profile"),
+				mk("runtime_task_auth", "任务登录凭据", "任务配置了登录凭据（正文永不在此展示）"),
+				mk("runtime_artifact_guidance", "产物附件纪律", "每次 worker run 注入"),
+				mk("runtime_sqlmap", "sqlmap 专项提示", "每次 worker run 注入"),
+				mk("runtime_intent", "意图与资产快照", "每次 worker run 按领取的意图注入"),
+				mk("runtime_facts", "既有事实", "图上已有相关 fact"),
+				mk("runtime_lessons", "终态经验", "匹配到同资产/同维度的终态经验"),
+				mk("runtime_autopilot", "自主推进提示", "任务开启 autopilot"),
+				mk("runtime_launch", "启动指令", "每次 worker run 末尾追加"),
+			}
+		}
 		return nil
 	}
 }

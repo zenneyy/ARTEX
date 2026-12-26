@@ -550,6 +550,32 @@ func inferDefaultPrimitiveYields(p *Primitive) {
 			{Type: "INVARIANT_BREACH", Key: "CONTRACT_STATE_DRAIN"},
 		}
 	}
+	// Augment with domain-specific yields hinted by primitive name when generic class defaults ran
+	lowName := strings.ToLower(p.Name)
+	addUniqueYield := func(t, k string) {
+		for _, existing := range p.Yields {
+			if strings.EqualFold(existing.Type, t) && strings.EqualFold(existing.Key, k) {
+				return
+			}
+		}
+		p.Yields = append(p.Yields, Capability{Type: t, Key: k})
+	}
+	switch {
+	case strings.Contains(lowName, "cors") || strings.Contains(lowName, "open redirect") || strings.Contains(lowName, "oauth"):
+		addUniqueYield("TOKEN", "OAUTH_OR_CROSS_ORIGIN_TOKEN")
+		addUniqueYield("AUTH_ACCESS", "SESSION_PIVOT")
+	case strings.Contains(lowName, "apk") || strings.Contains(lowName, "webview") || strings.Contains(lowName, "exported") || strings.Contains(lowName, "provider") || strings.Contains(lowName, "firebase"):
+		addUniqueYield("SECRET", "MOBILE_TOKEN_OR_CONFIG")
+		addUniqueYield("AUTH_ACCESS", "EXPORTED_IPC_OR_BACKEND")
+	case strings.Contains(lowName, "imds") || strings.Contains(lowName, "iam") || strings.Contains(lowName, "kube") || strings.Contains(lowName, "metadata"):
+		addUniqueYield("SECRET", "CLOUD_IAM_CREDENTIALS")
+		addUniqueYield("INTERNAL_ACCESS", "CLOUD_OR_CLUSTER_PIVOT")
+	case strings.Contains(lowName, "jwt") || strings.Contains(lowName, "kid") || strings.Contains(lowName, "jwk"):
+		addUniqueYield("TOKEN", "FORGED_JWT_CLAIM")
+		addUniqueYield("AUTH_ACCESS", "PRIVILEGED_SESSION")
+	case strings.Contains(lowName, "ssti") || strings.Contains(lowName, "deserial") || strings.Contains(lowName, "xxe"):
+		addUniqueYield("INTERNAL_ACCESS", "SERVER_SIDE_FILE_OR_EXEC")
+	}
 }
 
 // AvailableCapabilities aggregates all capabilities currently satisfied by active/consumed (non-mitigated) primitives.

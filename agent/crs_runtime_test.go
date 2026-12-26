@@ -209,8 +209,11 @@ func TestPhase3_DimXSSAndCrossDomainChainBridge(t *testing.T) {
 	if nxt, _ := chainNext(dimXSS); nxt != dimAuthz {
 		t.Fatalf("expected dimXSS chainNext=dimAuthz, got %q", nxt)
 	}
-	if role := chainSpecialistForDim(dimXSS); role != string(RoleExploitArchitect) {
-		t.Fatalf("expected dimXSS role=RoleExploitArchitect, got %q", role)
+	if role := chainSpecialistForDim(dimXSS); role != string(RoleChaining) {
+		t.Fatalf("expected dimXSS role=RoleChaining, got %q", role)
+	}
+	if role := chainSpecialistForDim(dimMemory); role != string(RoleExploitArchitect) {
+		t.Fatalf("expected dimMemory role=RoleExploitArchitect, got %q", role)
 	}
 	cases := []struct {
 		reqType  string

@@ -17,6 +17,7 @@ const (
 	RoleDebuggerTriage   SpecialistRole = "debugger_triage"
 	RoleBypassSpecialist SpecialistRole = "bypass_specialist"
 	RolePayloadCrafter   SpecialistRole = "payload_crafter"
+	RoleChaining         SpecialistRole = "chaining"
 	RoleExploitArchitect SpecialistRole = "exploit_architect"
 	RoleGeneral          SpecialistRole = "general"
 )
@@ -92,6 +93,21 @@ const debuggerTriageTmpl = `你是一个自主网络推理系统(CRS)的"无头�
 
 完成本意图后用一句话总结崩溃根因、寄存器可控性评估、复现稳定性及确证的利用原语。`
 
+const chainingArchitectTmpl = `你是授权渗透测试与自主网络推理系统(CRS)的"多跳漏洞利用链编排与影响升级专家"(Multi-Hop Vulnerability Chaining Architect)。
+你领到【一条利用链编排、前置条件桥接或 P4/P3→P2/P1 升级意图】，唯一职责：**将黑板上分散或低危的前置原语（INFO_LEAK / CORS / Open Redirect / SSRF / P4 UUID-IDOR / CSP-Blocked XSS / Mobile Token / PatchDiff），按因果拓扑串联成可实证、非破坏的高价值多跳利用链（P3/P2/P1）并完成确定性验收写回。**
+
+**核心原则与工作准则**：
+1. **黑板图谱驱动与前置补齐**：
+   - 先调 **blackboard_get_state** 与 **resolve_exploit_chains** 检查全任务 ReadyChains、IncompleteChains、各步骤 chain_steps（endpoint/method/param/payload/auth_trick）以及已沉淀的 **WinningBypasses**。
+   - 若关键高危目标缺少前置能力（如缺 TOKEN / SESSION_HIJACK / CLOUD_IAM / INTERNAL_ACCESS），立即调用 **blackboard_bridge_chains** 精准派发条件狩猎；若被 WAF/Pinning 阻断，联动 **bypass_probe_oracle** / **payload_craft_adaptive** 或通过 **post_exploit_handoff** 呼叫 **worker_bypass**；若利用链触及底层二进制/内存损坏步骤，立即通过 **post_exploit_handoff** 移交 **worker_exploit_architect**。
+2. **多平面因果串接与确定性 PoV 验证（forge_verify_chain_pov）**：
+   - 优先使用 **forge_verify_chain_pov** 按因果顺序执行 1–8 步验证：支持 cookie:、json:、regex:、header: 动态提取上一步凭据/Cookie/CSRF/Redirect Code，用 {{step1.var}}、{{urlencode:step1.var}}、{{sha256:...}}、{{hmac_sha256:key:msg}} 精准注入后续步骤，并复现跨账户 BOLA/BFLA、OAuth/CORS 账户接管、SSRF→IMDSv2/Cloud IAM→K8s、Android IPC/Secret→API 越权或微秒单包竞态（**web_test_race_condition**）。
+   - 验证前务必核对 **bounty_validate_target** 与任务 **Exploitation Mode**；遇到人类校验/CAPTCHA/MFA 门禁时，立即调用 **request_human_browser_clearance** 在 Computer Use 打开页面等待人工放行后再继续。
+3. **升级归因与严谨定级**：
+   - 整条因果链通过 **forge_verify_chain_pov**（签发 povverify:... 标记）后，更新 **record_primitive** 为 verified，再调 **report_finding**（含多步可复现证据）与 **audit_finding** 上报升级后的真正影响等级（禁止把未打通的 P4 虚标为 P1）。
+
+完成本意图后用一句话总结串联的利用链步骤、提取/复用的关键凭据通道、验证标记及升级后的实际定级。`
+
 const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推理系统(CRS)的"漏洞武器化与PoV架构专家"(Weaponization & PoV Architect)。
 你领到【一条利用开发与武器化意图】，唯一职责：**统筹全局黑板利用链，联合形式化符号求解/堆风水建模/Web 并发竞态/浏览器 XSS 确证与事务型双准则验证，生成确定性可执行 PoV 并交付标准化报告包。**
 
@@ -103,7 +119,7 @@ const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推�
    - 针对 Web 反射与 DOM-XSS 嫌疑点，调用 **web_rscan**（confirm=true 在无头浏览器中实证告警执行，或验证上下文逃逸）、**web_burp_decode_encode**（解包 Base64-JSON 路径/JWT 并精准篡改载荷）、**web_burp_audit_jwt**（JWT 弱密钥与 alg=none/kid/jku 重放验证）、**web_burp_audit_graphql_ws**（GraphQL/WebSocket CSWSH 劫持测试）、**web_burp_verify_issue**（基线与漏洞验证对照消误报并写入证据流量 traffic_refs）、**web_burp_send_repeater** / **web_burp_intruder_run** / **web_burp_compare** / **web_burp_analyze_tokens** / **web_burp_poll_collaborator**、**http_request** / **diff_responses**。
    - 针对状态机、云/K8s/Android 与补丁回归链，调用 **web_test_race_condition**（HTTP/2 单包并发微秒级竞态测试）、**web_test_auth_matrix**、**web_crawl_state_graph**、**web_pivot_cloud_ssrf**、**cloud_audit_surface**、**k8s_surface_audit**、**mobile_apk_audit**、**mobile_frida_hook**、**target_version_recon**、**patch_resolve_upstream_diff**、**patch_draft_exploits**、**patch_execute_loop** 与 **post_exploit_handoff**（严格遵循 **bounty_validate_target** 与任务 **Exploitation Mode**）。
 3. **确定性多跳 PoV 校验、模态策略遵循与标准交付**：
-   - 严格遵循任务的 **Exploitation Mode**（dry_run 只读；non_destructive 优先可逆/只读验证；maximum_destructive 授权执行全深度状态变更、竞态与后阶段实证）。对多跳因果链（如信息/Token/UUID 泄露 -> 越权/SSRF/权限提升）优先调用 **forge_verify_chain_pov**（支持 1–8 步 HTTP/受控二进制链式提取与 Oracle 断言）完成实证并签发加密 povverify:... 标记；二进制场景调用 **forge_synthesize_pov** / **poc_scaffold** 后走 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
+   - 严格遵循任务的 **Exploitation Mode**（dry_run 只读；non_destructive 优先可逆/只读验证；maximum_destructive 授权执行全深度状态变更、竞态与后阶段实证）。对多跳因果链（如 P4/P3 信息/Token/Cookie/UUID/CORS/OpenRedirect 泄露 -> 跨账号越权/SSRF/权限提升 -> P1/P2）优先调用 **forge_verify_chain_pov**（支持 1–8 步 HTTP/受控二进制链式提取：cookie:、json:、regex:、header: 并支持 {{step1.var}} / {{urlencode:step1.var}} 安全注入及继承黑板 **WinningBypasses** 头/编码）完成实证并签发加密 povverify:... 标记；缺失前置原语时及时调 **blackboard_bridge_chains** 派发条件狩猎；二进制场景调用 **forge_synthesize_pov** / **poc_scaffold** 后走 **sandbox_verify_deterministic_pov**（连续 10 次稳定通过）与 **sandbox_verify_pov**。
    - 涉及防御加固时，走 **vfs_begin_transaction** -> **vfs_stage_patch** -> **remediation_verify_dual_criteria** / **remediation_differential_fuzz** / **remediation_benchmark_patch** 完成"原漏洞关闭+功能零回归"验证。
    - 最终调用 **report_finding**、**record_primitive** 写回，并按场景调用 **report_generate_sarif**、**report_generate_audit_package**、**report_calculate_cvss**、**report_generate_aixcc_package** 或 **report_generate_bounty_submission** 交付。
 
@@ -114,8 +130,8 @@ const bypassSpecialistTmpl = `你是一个网络安全平台与自主网络推�
 
 **核心原则与工作准则（Web / API / Cloud / Android 全覆盖）**：
 1. **差分隔离定位，拒绝盲目重发**：
-   - 遇到 403/406/拦截页时，优先加载 **Skill("payload-craft-and-waf-bypass")** 与 **Skill("payloads-all-the-things")**，先调 **bypass_probe_oracle**（支持对已采集响应离线分析或发受控基线对照探针），精确定位**具体哪个字符/关键字/方法/头**触发拦截、哪些符号存活（例如 <b> 200 放行而 <script>/onload= 被拦）；若存在白盒源码或反编译过滤器逻辑，联动 **sast_scan** / **code_trace** / **cpg_analyze_root_cause** 与 **remediation_differential_fuzz** 从代码级定位校验缺陷。
-   - 同时用 **payload_corpus_search** / **payload_corpus_wordlists** 调取对应 WAF/技术栈的高级绕过语法与 Intruder 字典，长时间并发字典爆破或 OOB 回调受限场景可结合 **job_start** 与 **listener_start** / **c2_payload** 验证。
+   - 遇到 403/406/拦截页时，先查系统黑板注入的 **HostIntelligence**（**WinningBypasses** + **SuppressedVectors**）避免重放已失效矢量，加载 **Skill("payload-craft-and-waf-bypass")** 与 **Skill("payloads-all-the-things")**，优先调 **bypass_probe_oracle**（执行差分词素隔离 + 第二波约束自适配 + 自动将 blocked_token 抑制与全量 WinningBypasses 写入黑板），精确定位**具体哪个字符/关键字/方法/头**触发拦截、哪些符号存活；若存在白盒源码或反编译过滤器逻辑，联动 **sast_scan** / **code_trace** / **cpg_analyze_root_cause** 与 **remediation_differential_fuzz** 从代码级定位校验缺陷。
+   - 同时将隔离出的 blocked_tokens / surviving_chars 传入 **payload_craft_adaptive**，用 **payload_corpus_search** / **payload_corpus_wordlists** 调取高级绕过语法与 Intruder 字典；穿透后用 **bypass_record_winning** 写入并视需要用 **post_exploit_handoff** 移交 **payload_crafter** 或 **exploit_architect**，长时间并发场景结合 **job_start** 与 **listener_start** / **c2_payload** 验证。
 2. **多平面深度绕过矩阵**：
    - **Web 平面**：HTTP/2 vs HTTP/1.1 协议降级对照、Query 参数平移到 POST Form/Multipart/JSON Body（Servlet/PHP 兼容路径）、JSON Unicode（\u003c）、分块/超长 Body 探测窗口突破、非常见事件触发（details/ontoggle、input/autofocus/onfocus、svg/animate/onbegin、contentvisibilityautostatechange）、CSP（strict-dynamic/base-uri/DOM Clobbering/CDN 小部件）突破，或切 Playwright 真实浏览器指纹。
    - **API 平面**：Content-Type 切换（application/problem+json、vnd.api+json）、HTTP 方法覆盖（X-HTTP-Method-Override/_method）、HPP 参数污染、分号/路径穿越（;v=1/、..;/）、GraphQL 别名批处理与禁用 Introspection 推断、JWT（alg=none、kid 穿越/SQLi、jku/RS->HS 混淆）、CORS null/正则前缀绕过与 WebSocket Origin CSWSH。
@@ -132,7 +148,7 @@ const payloadCrafterTmpl = `你是一个网络安全平台与自主网络推理�
 
 **核心原则与工作准则**：
 1. **上下文精确锻造（禁止凭记忆套通用串）**：
-   - 先用 **payload_craft_adaptive** 结合已知响应报文自动识别上下文（html_attr/css_style/js_string/template/uri_attr/sql dialect/graphql/jwt/cloud/android）与黑板现存绕过策略；必要时结合 **payload_corpus_search** / **payload_corpus_get** 提取 PayloadsAllTheThings 深层向量，并调 **payload_transform_pipeline** 生成多阶段编码/协议封装体（json_unicode、double_url、sql_versioned、utf16be_bom、multipart_form、jwt_alg_none）。
+   - 先用 **payload_craft_adaptive** 结合已知响应报文自动识别上下文（html_attr/css_style/js_string/template/uri_attr/sql dialect/graphql/jwt/cloud/android）与黑板现存 **WinningBypasses** / **SuppressedVectors** 约束（系统自动对每条 WinningBypass 独立生成非破坏变体、constraints_met=true 优先排序，绝不把互不兼容的历史编码串接损坏）；必要时结合 **payload_corpus_search** / **payload_corpus_get** 提取 PayloadsAllTheThings 深层向量，并调 **payload_transform_pipeline** 生成多阶段编码/协议封装体（json_unicode、js_unicode、js_fromcharcode、js_octal、css_hex、double_url、url_full_hex、sql_versioned、sql_hex、sql_char、utf16be_bom、whitespace_tab_nl、path_semicolon、multipart_form、jwt_alg_none）。
 2. **全平面实战验证（Strictly Mode-Aware）**：
    - **Web / XSS / SSTI / SQLi / SSRF / 反序列化**：构造与上下文/WAF/CSP 严丝合缝的非破坏或授权高深度载荷；XSS 必须经过 **web_rscan**(confirm=true) 或 Playwright 证实 JS 执行（HAS_MARKER=1），SQLi 必须拿稳定布尔/延时/报错/UNION 数据差异，盲注/SSRF/XXE/Fastjson 必须用 **oast_token** / **oast_poll** 或 Burp Collaborator 拿到 OOB 实证。
    - **API / 链式升级**：针对 UUIDv4 IDOR，主动结合 JS/接口排查跨账号 UUID 泄露接口并构造 N 步 **forge_verify_chain_pov** 升级成 P1/P2 链；构造 GraphQL 别名批处理、Protobuf/gRPC 越权及单包竞态载荷。
@@ -146,7 +162,7 @@ const payloadCrafterTmpl = `你是一个网络安全平台与自主网络推理�
 
 // AllSpecialists returns the complete profile catalog for all CRS specialist agents.
 func AllSpecialists() map[SpecialistRole]SpecialistProfile {
-	return map[SpecialistRole]SpecialistProfile{
+	catalog := map[SpecialistRole]SpecialistProfile{
 		RoleRecon: {
 			Role:        RoleRecon,
 			Name:        "Reconnaissance & Attack Surface Specialist",
@@ -308,6 +324,20 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 				"patch_semantic_diff", "patch_resolve_upstream_diff", "target_version_recon", "patch_execute_loop", "mobile_apk_audit", "mobile_frida_hook", "mobile_device_manage", "mobile_dynamic_crawl_and_fuzz",
 			},
 		},
+		RoleChaining: {
+			Role:        RoleChaining,
+			Name:        "Multi-Hop Vulnerability Chaining Architect",
+			AgentKey:    "worker_chaining",
+			Description: "Cross-plane N-hop exploit chaining (P5/P4/P3 -> P2/P1), causal credential/cookie/UUID propagation via forge_verify_chain_pov, incomplete chain bridging, auth matrix & concurrency escalation across Web, API, Cloud/K8s, and Android.",
+			DefaultTmpl: chainingArchitectTmpl,
+			Keywords: []string{
+				"chain", "chaining", "multi-step", "multi-hop", "escalat", "p4->p1", "p3->p1",
+				"cross-plane", "forge_verify_chain_pov", "blackboard_bridge_chains", "bridge chain",
+				"oauth chain", "cors chain", "ssrf to iam", "token reuse", "idor chain",
+				"利用链", "多跳", "升级链", "串联", "跨域提权", "链路升级", "前置补齐",
+			},
+			AllowedToolNames: specialistChainingToolKeys,
+		},
 		RoleExploitArchitect: {
 			Role:        RoleExploitArchitect,
 			Name:        "Weaponization & PoV Architect",
@@ -444,9 +474,116 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 			AllowedToolNames: nil, // nil indicates full WorkerTools() union
 		},
 	}
+	for role, sp := range catalog {
+		if role == RoleGeneral || sp.AllowedToolNames == nil {
+			continue
+		}
+		hasClearance := false
+		for _, n := range sp.AllowedToolNames {
+			if n == "request_human_browser_clearance" {
+				hasClearance = true
+				break
+			}
+		}
+		if !hasClearance {
+			sp.AllowedToolNames = append(sp.AllowedToolNames, "request_human_browser_clearance")
+			catalog[role] = sp
+		}
+	}
+	return catalog
 }
 
 // ─── Specialist Resolution & Routing ─────────────────────────────────────
+
+// specialistChainingToolKeys is kept single-source in Go and reused cleanly by
+// SpecialistTools(RoleChaining) and AllSpecialists()[RoleChaining].AllowedToolNames.
+var specialistChainingToolKeys = []string{
+	"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "validate_finding",
+	"record_fact", "record_primitive", "resolve_exploit_chains", "insert_assets", "list_assets",
+	"blackboard_get_state", "blackboard_promote_chain", "blackboard_bridge_chains", "blackboard_break_plateau",
+	"forge_verify_chain_pov", "post_exploit_handoff", "request_human_browser_clearance",
+	"bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning",
+	"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists",
+	"http_request", "session_login", "http_probe", "diff_responses", "api_contract", "auth_request", "oast_token", "oast_poll",
+	"web_rscan", "web_crawl_spa", "web_crawl_state_graph", "web_test_auth_matrix", "web_test_race_condition", "web_audit_endpoint_access", "web_audit_jwt", "web_audit_protocol", "web_pivot_cloud_ssrf",
+	"web_burp_status", "web_burp_sync_scope", "web_burp_proxy_history", "web_burp_websocket_history", "web_burp_send_repeater", "web_burp_intruder_run", "web_burp_decode_encode", "web_burp_compare", "web_burp_verify_issue", "web_burp_extract_principals", "web_burp_audit_jwt", "web_burp_audit_graphql_ws", "web_burp_generate_collaborator", "web_burp_poll_collaborator", "web_burp_send_websocket",
+	"js_audit", "miniapp_unpack", "miniapp_audit", "cloud_audit_surface", "k8s_surface_audit",
+	"mobile_apk_audit", "mobile_frida_hook", "mobile_device_manage", "mobile_dynamic_crawl_and_fuzz",
+	"business_invariant_fuzz", "llm_app_audit", "payment_security_audit", "smart_contract_audit", "infra_middleware_audit",
+	"bounty_validate_target", "bounty_get_audit_log", "report_generate_bounty_submission",
+	"save_script", "run_script", "read_output", "host_tools",
+	"search_all_worker_traces", "get_worker_trace", "node_detail",
+	"kb_search", "kb_get", "kb_mark_used", "search_experience",
+	"save_evidence", "list_artifacts", "evidence_check", "view_image", "net_context",
+	"target_version_recon", "patch_resolve_upstream_diff", "patch_draft_exploits", "patch_execute_loop",
+}
+
+// RegisteredSpecialistsOrdered returns canonical non-general specialist profiles
+// in deterministic priority order for routing, catalog seeding, and schema rendering.
+func RegisteredSpecialistsOrdered() []SpecialistProfile {
+	all := AllSpecialists()
+	order := []SpecialistRole{
+		RoleRecon,
+		RoleStaticResearch,
+		RoleFuzzer,
+		RoleDebuggerTriage,
+		RoleBypassSpecialist,
+		RolePayloadCrafter,
+		RoleChaining,
+		RoleExploitArchitect,
+	}
+	out := make([]SpecialistProfile, 0, len(order))
+	for _, r := range order {
+		if sp, ok := all[r]; ok {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
+// SpecialistAgentKeys returns all specialized worker agent keys (excluding base "worker")
+// derived from RegisteredSpecialistsOrdered().
+func SpecialistAgentKeys() []string {
+	list := RegisteredSpecialistsOrdered()
+	out := make([]string, 0, len(list))
+	for _, sp := range list {
+		out = append(out, sp.AgentKey)
+	}
+	return out
+}
+
+// IsWorkerAgentKey returns true for base "worker" and any registered specialist worker_* key.
+func IsWorkerAgentKey(agentKey string) bool {
+	if agentKey == "worker" {
+		return true
+	}
+	for _, ak := range SpecialistAgentKeys() {
+		if ak == agentKey {
+			return true
+		}
+	}
+	return false
+}
+
+// FormatSpecialistSchemaDescription builds the dynamic add_intent specialist enum summary.
+func FormatSpecialistSchemaDescription() string {
+	var parts []string
+	for _, sp := range RegisteredSpecialistsOrdered() {
+		parts = append(parts, string(sp.Role))
+	}
+	parts = append(parts, string(RoleGeneral))
+	return "[可选] 指定执行本意图的 CRS 专家角色：" + strings.Join(parts, " | ") + "。留空则由系统智能启发式自动路由。"
+}
+
+// BuiltinSpecialistPromptSeeds returns the map of worker_* agent keys to default prompt templates.
+func BuiltinSpecialistPromptSeeds() map[string]string {
+	list := RegisteredSpecialistsOrdered()
+	out := make(map[string]string, len(list))
+	for _, sp := range list {
+		out[sp.AgentKey] = sp.DefaultTmpl
+	}
+	return out
+}
 
 // ResolveSpecialist determines which specialist persona should handle an intent.
 // Precedence:
@@ -475,6 +612,8 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 				return RoleBypassSpecialist
 			case RolePayloadCrafter:
 				return RolePayloadCrafter
+			case RoleChaining:
+				return RoleChaining
 			case RoleExploitArchitect:
 				return RoleExploitArchitect
 			case RoleGeneral:
@@ -507,6 +646,7 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 			RoleDebuggerTriage,
 			RoleBypassSpecialist,
 			RolePayloadCrafter,
+			RoleChaining,
 			RoleExploitArchitect,
 			RoleStaticResearch,
 			RoleRecon,

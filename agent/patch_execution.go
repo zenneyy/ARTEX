@@ -463,7 +463,40 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					}
 					// Stage 4 Closed-Loop Adaptation before re-execution
 					doneOuter := false
+					var blockedToks []string
+					var survChars string
+					if tb != nil {
+						intel := tb.QueryHostIntelligence(probeHost, probeURL)
+						for _, sv := range intel.SuppressedVectors {
+							if strings.HasPrefix(sv, "blocked_token:") {
+								blockedToks = append(blockedToks, strings.TrimPrefix(sv, "blocked_token:"))
+							}
+						}
+					}
 					switch fc.Class {
+					case FailHumanChallenge:
+						if clr := t.maybeTriggerHumanClearance(ctx, probeURL, fcStatus, fc, true); clr != nil && clr.Resolved {
+							if rt := t.CRSRuntime(); rt != nil {
+								if spec.Headers == nil {
+									spec.Headers = make(map[string]string)
+								}
+								for _, art := range rt.PeekAuthArtifacts() {
+									if strings.TrimSpace(art.Value) == "" {
+										continue
+									}
+									hdrName := strings.TrimSpace(art.Header)
+									if hdrName == "" && art.Kind == "cookie" {
+										hdrName = "Cookie"
+									}
+									if hdrName != "" {
+										spec.Headers[hdrName] = art.Value
+									}
+								}
+							}
+							adaptedStages = append(adaptedStages, "human_browser_clearance")
+						} else {
+							doneOuter = true
+						}
 					case FailRedirectAuthGate, FailAuthStale:
 						checkpointAuthMu.RLock()
 						h := checkpointAuthRefreshHook
@@ -512,12 +545,17 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						adaptedStages = append(adaptedStages, "content_type_schema_pivot")
 					case FailSQLOrTemplateSyntax:
 						for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
-							VulnClass: d.VulnClass,
-							WAFVendor: spec.WAFVendor,
-							Nonce:     validators.NewToken(),
-							BaseValue: "1",
+							VulnClass:      d.VulnClass,
+							WAFVendor:      spec.WAFVendor,
+							Nonce:          validators.NewToken(),
+							BaseValue:      "1",
+							TargetHost:     probeHost,
+							BlockedTokens:  blockedToks,
+							SurvivingChars: survChars,
 						}) {
-							spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+							if ac.ConstraintsMet {
+								spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+							}
 						}
 						adaptedStages = append(adaptedStages, "syntax_dialect_mutation")
 					case FailCSPOrSinkBlocked, FailOASTBlocked:
@@ -528,12 +566,17 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							spec.Headers["Accept"] = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8"
 						}
 						for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
-							VulnClass: d.VulnClass,
-							WAFVendor: spec.WAFVendor,
-							Nonce:     validators.NewToken(),
-							BaseValue: "1",
+							VulnClass:      d.VulnClass,
+							WAFVendor:      spec.WAFVendor,
+							Nonce:          validators.NewToken(),
+							BaseValue:      "1",
+							TargetHost:     probeHost,
+							BlockedTokens:  blockedToks,
+							SurvivingChars: survChars,
 						}) {
-							spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+							if ac.ConstraintsMet {
+								spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+							}
 						}
 						adaptedStages = append(adaptedStages, "oracle_channel_pivot")
 					case FailWAFBlock, FailRateLimited, FailFingerprintBlock:
@@ -546,14 +589,31 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							adaptedStages = append(adaptedStages, "diff_oracle_"+oracleNote)
 						} else {
 							for _, ac := range payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
-								VulnClass: d.VulnClass,
-								WAFVendor: spec.WAFVendor,
-								Nonce:     validators.NewToken(),
-								BaseValue: "1",
+								VulnClass:      d.VulnClass,
+								WAFVendor:      spec.WAFVendor,
+								Nonce:          validators.NewToken(),
+								BaseValue:      "1",
+								TargetHost:     probeHost,
+								BlockedTokens:  blockedToks,
+								SurvivingChars: survChars,
 							}) {
-								spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+								if ac.ConstraintsMet {
+									spec.WarmPayloads = append(spec.WarmPayloads, ac.Payload)
+								}
 							}
 							adaptedStages = append(adaptedStages, "egress_opsec_waf_mutation")
+						}
+						if tb != nil && len(blockedToks) == 0 && len(spec.WarmPayloads) > 0 {
+							tb.RecordAttemptOutcome(AttemptOutcome{
+								Host:            probeHost,
+								WAFVendor:       spec.WAFVendor,
+								EndpointPattern: probeURL,
+								ToolName:        "patch_execute_loop",
+								Class:           fc.Class,
+								Success:         false,
+								Technique:       strings.Join(adaptedStages, "->"),
+								Directive:       fc.Directive,
+							})
 						}
 					default:
 						// No specific Stage 4 failure signal left to adapt on -> exit loop early cleanly.
@@ -574,6 +634,14 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							verifiedMarker = marker
 						}
 						if tb != nil && len(adaptedStages) > 0 {
+							ctHeader := spec.Headers["Content-Type"]
+							var hdrTrick string
+							for hk, hv := range spec.Headers {
+								if !strings.EqualFold(hk, "Content-Type") {
+									hdrTrick = hk + ": " + hv
+									break
+								}
+							}
 							tb.RecordAttemptOutcome(AttemptOutcome{
 								Host:            probeHost,
 								WAFVendor:       spec.WAFVendor,
@@ -582,6 +650,8 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 								Class:           FailWAFBlock,
 								Success:         true,
 								Technique:       strings.Join(adaptedStages, " -> "),
+								ContentType:     ctHeader,
+								HeaderTrick:     hdrTrick,
 							})
 							tb.ClearInnerExhaustion(probeHost)
 						}
