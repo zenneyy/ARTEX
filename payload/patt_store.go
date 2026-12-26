@@ -109,7 +109,7 @@ func pattGitEnv(proxy string) ([]string, error) {
 	env := append([]string{}, honeyguard.GitSafeEnv(false)...)
 	env = append(env,
 		"GIT_HTTP_LOW_SPEED_LIMIT=1000",
-		"GIT_HTTP_LOW_SPEED_TIME=60",
+		"GIT_HTTP_LOW_SPEED_TIME=180",
 	)
 	norm, err := normalizePATTProxy(proxy)
 	if err != nil {
@@ -127,11 +127,19 @@ func pattGitEnv(proxy string) ([]string, error) {
 
 func pattGitConfigFlags(dir string) []string {
 	cfg := append([]string{}, honeyguard.GitSafeConfigFlags()...)
-	cfg = append(cfg, "-c", "core.fileMode=false", "-c", "core.sharedRepository=group")
+	cfg = append(cfg,
+		"-c", "core.fileMode=false",
+		"-c", "core.sharedRepository=group",
+		"-c", "http.version=HTTP/1.1",
+		"-c", "http.postBuffer=524288000",
+		"-c", "http.lowSpeedLimit=1000",
+		"-c", "http.lowSpeedTime=180",
+	)
 	if strings.TrimSpace(dir) != "" {
 		clean := filepath.Clean(dir)
 		cfg = append(cfg, "-c", "safe.directory="+filepath.ToSlash(clean))
 	}
+	cfg = append(cfg, "-c", "safe.directory=*")
 	return cfg
 }
 

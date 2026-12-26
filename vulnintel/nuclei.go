@@ -65,7 +65,14 @@ func resetCorruptTemplatesDir(dir string) {
 
 func nucleiGitConfigFlags(cleanDir string) []string {
 	cfg := append([]string{}, honeyguard.GitSafeConfigFlags()...)
-	cfg = append(cfg, "-c", "core.fileMode=false", "-c", "core.sharedRepository=group")
+	cfg = append(cfg,
+		"-c", "core.fileMode=false",
+		"-c", "core.sharedRepository=group",
+		"-c", "http.version=HTTP/1.1",
+		"-c", "http.postBuffer=524288000",
+		"-c", "http.lowSpeedLimit=1000",
+		"-c", "http.lowSpeedTime=180",
+	)
 	if strings.TrimSpace(cleanDir) != "" {
 		slash := filepath.ToSlash(cleanDir)
 		cfg = append(cfg, "-c", "safe.directory="+slash)
@@ -76,7 +83,20 @@ func nucleiGitConfigFlags(cleanDir string) []string {
 			}
 		}
 	}
+	cfg = append(cfg, "-c", "safe.directory=*")
 	return cfg
+}
+
+func isTransientGitTransferErr(out string) bool {
+	low := strings.ToLower(out)
+	return strings.Contains(low, "rpc failed") ||
+		strings.Contains(low, "curl 28") ||
+		strings.Contains(low, "bad pack header") ||
+		strings.Contains(low, "early eof") ||
+		strings.Contains(low, "index-pack failed") ||
+		strings.Contains(low, "operation too slow") ||
+		strings.Contains(low, "http/2 stream") ||
+		strings.Contains(low, "remote end hung up unexpectedly")
 }
 
 // EnsureTemplates clones or updates the template tree. Best-effort: returns
@@ -108,7 +128,7 @@ func EnsureTemplates(ctx context.Context, dir, proxy string) error {
 	// fsmonitor/hooks 等外部程序在 checkout 时执行。模板树是固定官方源，但仍
 	// 做全套消毒——关掉 repo config 执行面，防御供应链投毒与配置注入。
 	env := append([]string{}, honeyguard.GitSafeEnv(false)...)
-	env = append(env, "GIT_HTTP_LOW_SPEED_LIMIT=1000", "GIT_HTTP_LOW_SPEED_TIME=30")
+	env = append(env, "GIT_HTTP_LOW_SPEED_LIMIT=1000", "GIT_HTTP_LOW_SPEED_TIME=180")
 	// Add safe.directory + core.sharedRepository=group so artex-runner (UID 1001) and
 	// artex (UID 1000) can safely pull/update the shared bind-mounted /app/data/nuclei-templates.
 	cfg := nucleiGitConfigFlags(cleanDir)
@@ -124,6 +144,20 @@ func EnsureTemplates(ctx context.Context, dir, proxy string) error {
 		args := append([]string{}, cfg...)
 		args = append(args, "-C", cleanDir, "pull", "--ff-only", "--quiet")
 		out, err := runGitExec(ctx, args, env)
+		if err != nil && isTransientGitTransferErr(string(out)) && ctx.Err() == nil {
+			// Retry via shallow single-commit fetch (smaller pack than pull history delta) when pack stream stalls.
+			fetchArgs := append([]string{}, cfg...)
+			fetchArgs = append(fetchArgs, "-C", cleanDir, "fetch", "--depth", "1", "--no-tags", "--quiet", "origin")
+			if fOut, fErr := runGitExec(ctx, fetchArgs, env); fErr == nil {
+				resetArgs := append([]string{}, cfg...)
+				resetArgs = append(resetArgs, "-C", cleanDir, "reset", "--hard", "FETCH_HEAD", "--quiet")
+				out, err = runGitExec(ctx, resetArgs, env)
+			} else if strings.Contains(strings.ToLower(string(fOut)), "does not support shallow") {
+				out, err = runGitExec(ctx, args, env)
+			} else {
+				out, err = fOut, fErr
+			}
+		}
 		if err != nil {
 			// 拉取失败分两类：网络/超时（目录留着下次再 pull）；仓库本身损坏
 			// （pull 反复失败永远修不好，删掉重 clone 才是自愈）。这里保守处理：
@@ -146,6 +180,10 @@ func EnsureTemplates(ctx context.Context, dir, proxy string) error {
 	args = append(args, "clone", "--depth", "1", "--single-branch", "--quiet",
 		defaultTemplatesRepoURL, cleanDir)
 	out, err := runGitExec(ctx, args, env)
+	if err != nil && isTransientGitTransferErr(string(out)) && ctx.Err() == nil {
+		cleanTemplatesDirContents(cleanDir)
+		out, err = runGitExec(ctx, args, env)
+	}
 	if err != nil && strings.Contains(strings.ToLower(string(out)), "does not support shallow") {
 		cleanTemplatesDirContents(cleanDir)
 		fallbackArgs := append([]string{}, cfg...)

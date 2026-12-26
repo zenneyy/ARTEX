@@ -246,11 +246,18 @@ func TestNucleiGitConfigFlags_IncludesSafeDirectoryAndSharedRepo(t *testing.T) {
 		"protocol.ext.allow=never",
 		"core.fileMode=false",
 		"core.sharedRepository=group",
+		"http.version=HTTP/1.1",
+		"http.postBuffer=524288000",
+		"http.lowSpeedTime=180",
 		"safe.directory=/app/data/nuclei-templates",
+		"safe.directory=*",
 	} {
 		if !slices.Contains(flags, want) {
 			t.Fatalf("expected %q in nucleiGitConfigFlags(%v)", want, flags)
 		}
+	}
+	if !isTransientGitTransferErr("error: RPC failed; curl 28 Operation too slow. Less than 1000 bytes/sec transferred the last 30 seconds\nfatal: protocol error: bad pack header") {
+		t.Fatal("expected curl 28 + bad pack header to classify as transient git transfer error")
 	}
 }
 
