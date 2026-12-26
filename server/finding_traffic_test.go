@@ -455,7 +455,8 @@ func TestFindingTrafficUTF8SegmentsAndInheritedWrites(t *testing.T) {
 	if _, err = s.m.traffic.DeleteHost("evidence.local"); err != nil {
 		t.Fatal(err)
 	}
-	result, err := s.toolUpdateFindingReport().Call(ctx, json.RawMessage(fmt.Sprintf(`{"finding_id":%d,"evidence_version":1,"report":"## 证据报告\n\n证据 #%d：已验证完整请求响应"}`, f.NodeID, list.Bindings[0].ID)), nil)
+	reportBody := fmt.Sprintf("## 漏洞概述\n\n证据 #%d：已验证完整请求响应。\n\n## 分步复现步骤\n\n1. 发送基线对照与验证请求。\n\n## 修复建议\n\n校验访问控制权限。", list.Bindings[0].ID)
+	result, err := s.toolUpdateFindingReport().Call(ctx, json.RawMessage(fmt.Sprintf(`{"finding_id":%d,"evidence_version":1,"report":%q}`, f.NodeID, reportBody)), nil)
 	if err != nil || result.IsError {
 		t.Fatal(result, err)
 	}

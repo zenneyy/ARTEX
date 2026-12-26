@@ -16,10 +16,11 @@ import (
 // RenderOptions configures language, ProgramProfile taxonomy calibration, and
 // resolved asset/artifact display names for finding Markdown/CSV exports.
 type RenderOptions struct {
-	Lang           string
-	ProgramProfile *db.ProgramProfile
-	AssetNames     map[int64]string
-	ArtifactNames  map[int64]string
+	Lang             string
+	ProgramProfile   *db.ProgramProfile
+	AssetNames       map[int64]string
+	ArtifactNames    map[int64]string
+	ZipEvidenceLinks bool
 }
 
 func sortFindingsForExport(fs []*db.DBFinding) {
@@ -108,7 +109,24 @@ func SingleFindingMarkdownWithOptions(f *db.DBFinding, _ time.Time, opt RenderOp
 		return ""
 	}
 	lang := ResolveLang(opt.Lang, opt.ProgramProfile, f)
-	return RenderCleanFindingBody(f, opt.ArtifactNames, lang)
+	out := RenderCleanFindingBody(f, opt.ArtifactNames, lang)
+	if opt.ZipEvidenceLinks && len(f.TrafficBindings) > 0 {
+		var b strings.Builder
+		b.WriteString(strings.TrimRight(out, "\n"))
+		if lang == db.ReportLangEN {
+			b.WriteString("\n\n### Bundled Raw Traffic Attachments\n\n")
+		} else {
+			b.WriteString("\n\n### 随包附带原始流量文件\n\n")
+		}
+		for _, tb := range f.TrafficBindings {
+			prefix := fmt.Sprintf("evidence/%d/%d/", f.ID, tb.ID)
+			fmt.Fprintf(&b, "- #%d (%s): [%srequest.http](%srequest.http) · [%sresponse.http](%sresponse.http) · [%sresponse.bin](%sresponse.bin)\n",
+				tb.ID, nz(tb.Role, "supporting"), prefix, prefix, prefix, prefix, prefix, prefix)
+		}
+		b.WriteByte('\n')
+		out = b.String()
+	}
+	return out
 }
 
 var unsafeFilenameChars = regexp.MustCompile(`[^\p{Han}\p{L}\p{N}._-]+`)

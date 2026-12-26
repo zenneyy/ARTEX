@@ -30,6 +30,7 @@ func writeFindingsEvidenceZipWithOptions(out io.Writer, findings []*db.DBFinding
 
 func writeFindingsZipEntriesWithOptions(zw *zip.Writer, findings []*db.DBFinding, stage string, now time.Time, opt report.RenderOptions) error {
 	store := evidence.New(nil, nil, stage) // private export copy; not subject to GC
+	opt.ZipEvidenceLinks = true
 	used := map[string]int{}
 	for _, f := range findings {
 		base := report.FindingFilename(f)
