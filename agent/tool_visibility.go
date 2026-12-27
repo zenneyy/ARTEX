@@ -38,7 +38,11 @@ func toolVisibilityLimit() int {
 	if ToolVisibilityLimit != nil {
 		return ToolVisibilityLimit()
 	}
-	if v := strings.TrimSpace(os.Getenv("POJUN_TOOL_VISIBILITY_LIMIT")); v != "" {
+	v := strings.TrimSpace(os.Getenv("ARTEX_TOOL_VISIBILITY_LIMIT"))
+	if v == "" {
+		v = strings.TrimSpace(os.Getenv("POJUN_TOOL_VISIBILITY_LIMIT"))
+	}
+	if v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
 			if n < 0 {
 				return 0

@@ -827,7 +827,29 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 
 	reqCT := headerCI(probe.Headers, "Content-Type")
 	if sess.taskID > 0 {
-		hostIntel := GetTaskBlackboard(sess.taskID).QueryHostIntelligence(extractHostFromRawURL(fullURL), pathStr)
+		tb := GetTaskBlackboard(sess.taskID)
+		targetHost := extractHostFromRawURL(fullURL)
+		if bp := tb.ActiveBypassPolicyForEndpoint(targetHost, pathStr); bp != nil {
+			if bp.ContentType != "" && reqCT == "" {
+				if probe.Headers == nil {
+					probe.Headers = map[string]string{}
+				}
+				probe.Headers["Content-Type"] = bp.ContentType
+				reqCT = bp.ContentType
+			}
+			if bp.HeaderTrick != "" {
+				if hk, hv, ok := strings.Cut(bp.HeaderTrick, ":"); ok {
+					if probe.Headers == nil {
+						probe.Headers = map[string]string{}
+					}
+					hk = strings.TrimSpace(hk)
+					if _, exists := probe.Headers[hk]; !exists {
+						probe.Headers[hk] = strings.TrimSpace(hv)
+					}
+				}
+			}
+		}
+		hostIntel := tb.QueryHostIntelligence(targetHost, pathStr)
 		for _, wb := range hostIntel.WinningBypasses {
 			if wb.ContentType != "" && reqCT == "" {
 				if probe.Headers == nil {
@@ -941,6 +963,9 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 	}
 
+	if err := WaitTargetGuard(ctx, sess.taskID, fullURL); err != nil {
+		return failRes(err.Error())
+	}
 	t0 := time.Now()
 	resp, err := reqClient.Do(req)
 	latencyMs := time.Since(t0).Milliseconds()
@@ -1068,6 +1093,20 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 	}
 	authLocked := false
+	if fc.Class == FailHumanChallenge {
+		if clr := MaybeTriggerHumanClearanceForTask(ctx, sess.taskID, "api_fuzzer", 0, fullURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved {
+			if probe.RetryCount < 4 && canTotalRetry() {
+				retryProbe := probe
+				retryProbe.RetryCount++
+				if retryProbe.OracleHint != "" {
+					retryProbe.OracleHint += "|human_browser_clearance"
+				} else {
+					retryProbe.OracleHint = "human_browser_clearance"
+				}
+				sess.enqueueProbe(retryProbe)
+			}
+		}
+	}
 	if resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 429 || resp.StatusCode == 423 || resp.StatusCode == 503 || fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
 		authLocked = RecordTargetGuardSignal(sess.taskID, host, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyText)
 		if tb != nil && fc.Class != FailNone {
@@ -1436,6 +1475,7 @@ func (m *APIFuzzManager) evaluateOracles(
 				if len(cBodyBytes) > 0 && cCT != "" && cReq.Header.Get("Content-Type") == "" {
 					cReq.Header.Set("Content-Type", cCT)
 				}
+				_ = WaitTargetGuard(ctx, sess.taskID, fullURL)
 				if cResp, cDoErr := client.Do(cReq); cDoErr == nil {
 					_, _, _ = readBoundedHTTPBody(cResp, 4096, 200*time.Millisecond)
 					_ = cResp.Body.Close()
@@ -2783,6 +2823,7 @@ func checkParallelRaceDup(ctx context.Context, sess *managedAPIFuzzSession, clie
 			if len(bodyBytes) > 0 && ct != "" && req.Header.Get("Content-Type") == "" {
 				req.Header.Set("Content-Type", ct)
 			}
+			_ = WaitTargetGuard(ctx, sess.taskID, fullURL)
 			resp, err := client.Do(req)
 			if err != nil {
 				return

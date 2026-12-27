@@ -165,7 +165,7 @@ def resolve_store_download_url(source_url: str, allow_internal: bool = False) ->
         slug = m_amo.group(1)
         api_url = f"https://addons.mozilla.org/api/v5/addons/addon/{urllib.parse.quote(slug)}/"
         _check_ssrf_url(api_url, allow_internal=allow_internal)
-        req = urllib.request.Request(api_url, headers={"User-Agent": "ARTEX-ExtensionAuditor/1.0"})
+        req = urllib.request.Request(api_url, headers={"User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"})
         with _safe_urlopen(req, timeout=25, allow_internal=allow_internal) as resp:
             meta = json.loads(resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace"))
         cur = meta.get("current_version") or {}

@@ -8,8 +8,52 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+func (t *ToolSet) processDomainSuiteGuardFeedback(ctx context.Context, toolName, targetURL string, res map[string]any) {
+	if t == nil || t.taskID <= 0 || strings.TrimSpace(targetURL) == "" || res == nil {
+		return
+	}
+	host := extractHostFromRawURL(targetURL)
+	tb := GetTaskBlackboard(t.taskID)
+	statusCode := 0
+	if st, ok := res["status_code"].(float64); ok {
+		statusCode = int(st)
+	} else if st, ok := res["http_status"].(float64); ok {
+		statusCode = int(st)
+	}
+	errText, _ := res["error"].(string)
+	bodyText, _ := res["body_snippet"].(string)
+	sample := strings.TrimSpace(errText + " " + bodyText)
+	if statusCode >= 400 || sample != "" {
+		fc := ClassifyFailureCatchAll(statusCode, nil, sample, statusCode >= 400)
+		if fc.Class == FailHumanChallenge {
+			if clr := t.maybeTriggerHumanClearance(ctx, targetURL, statusCode, fc, false); clr != nil {
+				res["human_clearance"] = clr
+			}
+			return
+		}
+		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden || statusCode == http.StatusNotAcceptable || fc.Class != FailNone {
+			RecordTargetGuardSignal(t.taskID, targetURL, statusCode, fc.Class, fc.RetryAfterSec, sample)
+			tb.RecordFailure(fc)
+			tb.RecordAttemptOutcome(AttemptOutcome{
+				Host:            host,
+				EndpointPattern: targetURL,
+				ToolName:        toolName,
+				Class:           fc.Class,
+				Success:         false,
+				Directive:       fc.Directive,
+				ErrorSample:     sample,
+			})
+			return
+		}
+	}
+	if statusCode >= 200 && statusCode < 300 {
+		RecordTargetGuardSuccess(t.taskID, targetURL)
+	}
+}
 
 // infraMiddlewareAudit analyzes Java/enterprise middleware exposure (Actuator, Nacos, Shiro, Redis)
 // and Active Directory BloodHound/NetExec attack-path exports within authorized task scope.
@@ -189,9 +233,13 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			dryRun := t.dryRun
+			mode := t.EffectiveExploitationMode()
+			dryRun := t.dryRun || mode == db.ExploitationModeDryRun
 			if t.programProfile != nil && t.programProfile.DryRun {
 				dryRun = true
+			}
+			if mode == db.ExploitationModeMaximumDestructive && (t.programProfile == nil || !t.programProfile.DryRun) {
+				dryRun = false
 			}
 			allowRace := true
 			if t.programProfile != nil {
@@ -243,6 +291,11 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 				"dry_run":           dryRun,
 				"allow_race":        allowRace,
 			})
+			if t.taskID > 0 && strings.TrimSpace(in.URL) != "" {
+				if err := WaitTargetGuard(ctx, t.taskID, in.URL); err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
+			}
 			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("business_invariant_fuzz failed: %v", err), "output": string(out)})
@@ -251,6 +304,7 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
+			t.processDomainSuiteGuardFeedback(ctx, "business_invariant_fuzz", in.URL, res)
 			if anoms, ok := res["anomalies"].([]any); ok {
 				for _, ra := range anoms {
 					am, _ := ra.(map[string]any)
@@ -325,6 +379,11 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 					relV()
 				}
 			}
+			if t.taskID > 0 && strings.TrimSpace(in.URL) != "" {
+				if err := WaitTargetGuard(ctx, t.taskID, in.URL); err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
+			}
 			scriptPath := resolveSkillScript("skills", "ai-llm-app-attack", "scripts", "llm_app_auditor.py")
 			cfgBytes, _ := json.Marshal(in)
 			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
@@ -335,6 +394,7 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
+			t.processDomainSuiteGuardFeedback(ctx, "llm_app_audit", in.URL, res)
 			if fList, ok := res["findings"].([]any); ok {
 				for _, rf := range fList {
 					fm, _ := rf.(map[string]any)
@@ -503,9 +563,13 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 			if ok, reason := t.authorizeWebTargets(ctx, checkURLs); !ok {
 				return toolError("【范围安全拦截】" + reason), nil
 			}
-			dryRun := t.dryRun
+			mode := t.EffectiveExploitationMode()
+			dryRun := t.dryRun || mode == db.ExploitationModeDryRun
 			if t.programProfile != nil && t.programProfile.DryRun {
 				dryRun = true
+			}
+			if mode == db.ExploitationModeMaximumDestructive && (t.programProfile == nil || !t.programProfile.DryRun) {
+				dryRun = false
 			}
 			checkMethod := http.MethodPost
 			if dryRun {
@@ -541,6 +605,11 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 				"signature_header": in.SignatureHeader,
 				"dry_run":          dryRun,
 			})
+			if t.taskID > 0 && len(checkURLs) > 0 {
+				if err := WaitTargetGuard(ctx, t.taskID, checkURLs[0]); err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
+			}
 			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("payment_security_audit failed: %v", err), "output": string(out)})
@@ -549,6 +618,7 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
+			t.processDomainSuiteGuardFeedback(ctx, "payment_security_audit", checkURLs[0], res)
 			if fList, ok := res["findings"].([]any); ok {
 				for _, rf := range fList {
 					fm, _ := rf.(map[string]any)

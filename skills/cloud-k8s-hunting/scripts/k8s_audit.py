@@ -59,7 +59,7 @@ def _http_get(url: str, headers: dict | None = None, timeout: float = 5.0, metho
 
 def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "default", mode: str = "non_destructive") -> dict:
     base = base_url.rstrip("/")
-    hdrs = {"User-Agent": "ARTEX-K8sAudit/1.0"}
+    hdrs = {"User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
     if bearer_token:
         hdrs["Authorization"] = f"Bearer {bearer_token}"
 
@@ -136,9 +136,10 @@ def audit_apiserver(base_url: str, bearer_token: str = "", namespace: str = "def
 
 
 def audit_kubelet(host: str, port: int = 10250, bearer_token: str = "") -> dict:
-    hdr_sets = [("unauth", {"User-Agent": "ARTEX-K8sAudit/1.0"})]
+    _ua = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    hdr_sets = [("unauth", {"User-Agent": _ua})]
     if bearer_token:
-        hdr_sets.append(("bearer", {"User-Agent": "ARTEX-K8sAudit/1.0", "Authorization": f"Bearer {bearer_token}"}))
+        hdr_sets.append(("bearer", {"User-Agent": _ua, "Authorization": f"Bearer {bearer_token}"}))
     for auth_kind, hdrs in hdr_sets:
         for p in (port, 10255):
             for scheme in ("https", "http"):

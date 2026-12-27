@@ -32,8 +32,8 @@ REA_SKILL_PATH=".agents/skills/reverse-engineer-anything"
 
 REA_REPO="${REA_REPO:-$REA_REPO_DEFAULT}"
 REA_RETRIES="${REA_RETRIES:-3}"
-POJUN_CACHE_DIR="${POJUN_CACHE_DIR:-${HOME:-/tmp}/.cache/pojun}"
-REA_CACHE_DIR="${REA_CACHE_DIR:-$POJUN_CACHE_DIR/rea-upstream}"
+ARTEX_CACHE_DIR="${ARTEX_CACHE_DIR:-${POJUN_CACHE_DIR:-${HOME:-/tmp}/.cache/artex}}"
+REA_CACHE_DIR="${REA_CACHE_DIR:-$ARTEX_CACHE_DIR/rea-upstream}"
 
 # 网络卡死时快速失败（10 秒内速度 <1KB/s 即中断），让代理阶梯尽快换下一档。
 export GIT_HTTP_LOW_SPEED_LIMIT="${GIT_HTTP_LOW_SPEED_LIMIT:-1000}"

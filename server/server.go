@@ -130,9 +130,10 @@ type Server struct {
 	// limiter. applyLLM also resolves the persisted global-active profile through this
 	// cache, so global fallback and task chains do not accidentally double the
 	// configured request rate. Cleared on profile edits, then repopulated by active reapply.
-	provCacheMu   sync.Mutex
-	provByProfile map[int64]*provEntry
-	provCacheGen  uint64
+	provCacheMu       sync.Mutex
+	provByProfile     map[int64]*provEntry
+	provByAgentEffort map[string]*provEntry
+	provCacheGen      uint64
 
 	// llmHealth is the process-wide circuit-breaker state for LLM failover (轮询).
 	// It deliberately lives OUTSIDE the provider caches: rebuilding the chain
@@ -636,6 +637,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	agent.SetGlobalLLMRepairHook(s.buildLLMRepairHook())
 	s.initAuthSecurity()
 	agent.SetLLMBlockedPorts(s.activeControlPorts()...)
+	llmpresets.SetModelsDevProxy(s.maintenanceProxy())
 	llmpresets.InitCache(dataDir)
 	agent.SetOAST(m.OAST())
 	if m.pg != nil {
@@ -1125,7 +1127,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 		s.cfgMu.Lock()
 		profName := s.llmProf
 		s.cfgMu.Unlock()
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, profName, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).SetBodyMode(s.m.LLMRecordBodyMode)
 		prov = bindSideProvider(prov, cfg, 0, profName)
 		prov = llmpool.WrapWithPacer(s.llmPacer, 0, prov)
 	}
@@ -1336,7 +1338,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	// Wrap with recorder, tagged with this profile's name, plus anti-block pacer.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).SetBodyMode(s.m.LLMRecordBodyMode)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
 	prov = llmpool.WrapWithPacer(s.llmPacer, id, prov)
@@ -1350,6 +1352,67 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	} else {
 		s.provByProfile[id] = &provEntry{prov: prov, cfg: cfg}
 		log.Printf("[engine] built provider for LLM profile %d (%s / %s)", id, cfg.Provider(), cfg.Model)
+	}
+	s.provCacheMu.Unlock()
+	return prov, cfg, true
+}
+
+// providerForAgentProfile resolves a provider for profile id applying any per-agent
+// ReasoningEffort override while sharing the same per-profile rate limiter (s.llmPacer).
+// When no agent-specific effort override differs from the profile baseline, delegates
+// directly to providerForProfile(id) with zero duplicate cache entry.
+func (s *Server) providerForAgentProfile(agentKey string, id int64) (llm.Provider, agent.Config, bool) {
+	key := strings.TrimSpace(agentKey)
+	if key == "" || s.m == nil || s.m.pg == nil {
+		return s.providerForProfile(id)
+	}
+	cfg, ok := s.loadProfileConfig(id)
+	if !ok {
+		return nil, agent.Config{}, false
+	}
+	p, err := s.m.pg.ProfileByID(id)
+	if err != nil || p == nil {
+		return s.providerForProfile(id)
+	}
+	eff, src := s.resolveEffort(key, p)
+	if src == string(EffortSourceUnset) && strings.HasPrefix(key, "worker_") {
+		eff, src = s.resolveEffort("worker", p)
+	}
+	if eff == "" || eff == cfg.ReasoningEffort {
+		return s.providerForProfile(id)
+	}
+	cacheKey := fmt.Sprintf("%s#%d", key, id)
+	s.provCacheMu.Lock()
+	if e := s.provByAgentEffort[cacheKey]; e != nil {
+		s.provCacheMu.Unlock()
+		return e.prov, e.cfg, true
+	}
+	generation := s.provCacheGen
+	s.provCacheMu.Unlock()
+
+	cfg = applyEffortToConfig(cfg, eff)
+	prov, berr := cfg.NewProvider()
+	if berr != nil {
+		log.Printf("[engine] build provider for agent %s profile %d (effort=%s) failed: %v", key, id, eff, berr)
+		return s.providerForProfile(id)
+	}
+	prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+	prov = bindSideProvider(prov, cfg, id, p.Name)
+	prov = llmpool.WrapWithPacer(s.llmPacer, id, prov)
+
+	s.provCacheMu.Lock()
+	if generation != s.provCacheGen {
+		s.provCacheMu.Unlock()
+		return s.providerForAgentProfile(key, id)
+	}
+	if s.provByAgentEffort == nil {
+		s.provByAgentEffort = map[string]*provEntry{}
+	}
+	if e := s.provByAgentEffort[cacheKey]; e != nil {
+		prov, cfg = e.prov, e.cfg
+	} else {
+		s.provByAgentEffort[cacheKey] = &provEntry{prov: prov, cfg: cfg}
+		log.Printf("[engine] built effort-overridden provider for agent %s -> profile %d (%s / effort=%s)", key, id, cfg.Model, eff)
 	}
 	s.provCacheMu.Unlock()
 	return prov, cfg, true
@@ -1398,6 +1461,7 @@ func (s *Server) invalidateProfileAgents() {
 	s.provCacheMu.Lock()
 	s.provCacheGen++
 	s.provByProfile = map[int64]*provEntry{}
+	s.provByAgentEffort = map[string]*provEntry{}
 	s.provCacheMu.Unlock()
 	s.invalidateTaskAgents()
 }
@@ -1440,6 +1504,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/update/apply", s.updateApply)
 	mux.HandleFunc("POST /api/update/rollback", s.updateRollback)
 	mux.HandleFunc("GET /api/update/stream", s.updateStream)
+	mux.HandleFunc("POST /api/update/proxy-test", s.updateProxyTest)
 
 	mux.HandleFunc("GET /api/vulnintel/status", s.vulnintelStatus)
 	mux.HandleFunc("PUT /api/vulnintel/config", s.vulnintelSaveConfig)
@@ -1623,6 +1688,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
 	mux.HandleFunc("GET /api/exploration/findings/retests/active", s.listActiveFindingRetests)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/retests", s.startFindingRetest)
+	mux.HandleFunc("GET /api/tasks/{id}/retest-candidates", s.listTaskRetestCandidates)
 	mux.HandleFunc("PATCH /api/exploration/findings/{id}", s.patchFinding)
 	mux.HandleFunc("DELETE /api/exploration/findings/{id}", s.deleteFinding)
 	mux.HandleFunc("GET /api/exploration/intents", s.intents)
@@ -2532,6 +2598,67 @@ func (s *Server) extensionBrowsersMatrix(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, 200, res)
 }
 
+func (s *Server) migrateTaskStagingUploads(taskID int64, artifacts []createTaskTargetArtifactReq) bool {
+	if s == nil || s.m == nil || s.m.dir == "" || taskID <= 0 || len(artifacts) == 0 {
+		return false
+	}
+	draftsRoot := filepath.Join(s.m.dir, "drafts")
+	taskUploadDir := filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10), "uploads")
+	changed := false
+	for i := range artifacts {
+		raw := strings.TrimSpace(artifacts[i].Path)
+		if raw == "" {
+			continue
+		}
+		cleanSlash := filepath.ToSlash(raw)
+		if !strings.Contains(cleanSlash, "drafts/") {
+			continue
+		}
+		var srcAbs string
+		if filepath.IsAbs(raw) {
+			srcAbs = filepath.Clean(raw)
+		} else {
+			srcAbs = filepath.Clean(filepath.Join(s.m.dir, filepath.FromSlash(strings.TrimLeft(cleanSlash, "/"))))
+		}
+		rel, err := filepath.Rel(draftsRoot, srcAbs)
+		if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		if _, serr := os.Stat(srcAbs); serr != nil {
+			continue
+		}
+		if mkErr := os.MkdirAll(taskUploadDir, 0o770); mkErr != nil {
+			continue
+		}
+		_ = os.Chmod(taskUploadDir, 0o2770)
+		dest := uniqueUploadPath(taskUploadDir, filepath.Base(srcAbs))
+		if mvErr := os.Rename(srcAbs, dest); mvErr != nil {
+			// Cross-filesystem fallback: copy and remove staging source.
+			inF, oErr := os.Open(srcAbs)
+			if oErr != nil {
+				continue
+			}
+			outF, cErr := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o660)
+			if cErr != nil {
+				_ = inF.Close()
+				continue
+			}
+			_, cpErr := io.Copy(outF, inF)
+			_ = outF.Close()
+			_ = inF.Close()
+			if cpErr != nil {
+				_ = os.Remove(dest)
+				continue
+			}
+			_ = os.Remove(srcAbs)
+		}
+		_ = os.Chmod(dest, 0o660)
+		artifacts[i].Path = "uploads/" + filepath.Base(dest)
+		changed = true
+	}
+	return changed
+}
+
 func formatTargetArtifactsBlock(artifacts []createTaskTargetArtifactReq) string {
 	var lines []string
 	for _, a := range artifacts {
@@ -2726,6 +2853,17 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(req.TargetArtifacts) > 0 {
 		if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+			if migrated := s.migrateTaskStagingUploads(tid, req.TargetArtifacts); migrated {
+				// Update stored description with rewritten uploads/ paths after moving staging artifacts.
+				if idx := strings.Index(t.Description, "\n\n【结构化目标产物"); idx >= 0 {
+					baseDesc := t.Description[:idx]
+					updatedDesc := baseDesc + formatTargetArtifactsBlock(req.TargetArtifacts)
+					t.Description = updatedDesc
+					if pg := s.m.PG(); pg != nil {
+						_, _ = pg.Exec(`UPDATE tasks SET description=$2 WHERE id=$1`, tid, updatedDesc)
+					}
+				}
+			}
 			s.seedTaskTargetArtifacts(tid, req.TargetArtifacts)
 		}
 	}
@@ -4820,19 +4958,42 @@ func (s *Server) settingsPayload() map[string]any {
 	gOverrides := s.m.pg.GlobalCapabilityOverrides()
 	gProt := s.m.pg.GlobalProtectionConfig()
 	effGlobalCap := db.ResolveCapabilityProfileFull(gCapLvl, gStealth, gOverrides, &gProt)
+	updProxySaved, updProxyEff, updProxySrc := s.updateProxyInfo()
+	updMirrorsSaved, _, _ := s.m.pg.GetSetting(settingUpdateMirrors)
+	instProxySaved, _, _ := s.m.pg.GetSetting(settingInstallProxy)
+	compTokens, compTimeout, compMembers := s.m.CompactionSettings()
 	return map[string]any{
-		"traffic_capture":          s.m.TrafficEnabled(),
-		"traffic_mode":             s.m.TrafficMode(),
-		"agent_traffic_binding":    s.m.pg.GetBool(settingAgentTrafficBinding, false),
-		"llm_record":               s.m.LLMRecordEnabled(),
-		"web_search_enabled":       on,
-		"web_search_backend":       backend,
-		"brave_key_set":            strings.TrimSpace(braveKey) != "",
-		"tavily_key_set":           strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":         proxy,                       // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":             s.m.GlobalProxy(),           // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
-		"python_interpreter":       strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
-		"workers":                  s.m.Workers(),               // 并发工作 agent 数(默认5)；对之后启动的任务生效
+		"traffic_capture":                s.m.TrafficEnabled(),
+		"traffic_mode":                   s.m.TrafficMode(),
+		"traffic_direct_record_fallback": s.m.pg.GetBool(settingEgressDirectFallback, false),
+		"traffic_retention_days":         s.trafficRetentionDays(),
+		"traffic_evidence_window_hours":  s.trafficEvidenceHours(),
+		"traffic_evidence_max_gb":        s.trafficEvidenceMaxGB(),
+		"storage_llm_keep_days":          s.llmKeepDays(),
+		"storage_llm_max_rows":           s.llmMaxRows(),
+		"agent_traffic_binding":          s.m.pg.GetBool(settingAgentTrafficBinding, false),
+		"llm_record":                     s.m.LLMRecordEnabled(),
+		"llm_record_body_mode":           s.m.LLMRecordBodyMode(),
+		"web_search_enabled":             on,
+		"web_search_backend":             backend,
+		"brave_key_set":                  strings.TrimSpace(braveKey) != "",
+		"tavily_key_set":                 strings.TrimSpace(tavilyKey) != "",
+		"web_search_proxy":               proxy,                         // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":                   s.m.GlobalProxy(),             // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"install_proxy":                  strings.TrimSpace(instProxySaved),
+		"update_proxy":                   updProxySaved,
+		"update_mirrors":                 strings.TrimSpace(updMirrorsSaved),
+		"update_proxy_effective":         updProxyEff,
+		"update_proxy_source":            updProxySrc,
+		"update_mirrors_effective":       s.updateMirrors(),
+		"python_interpreter":             strings.TrimSpace(pyStored),   // 用户/自动设的值(空=用运行时检测)
+		"workers":                        s.m.Workers(),                 // 并发工作 agent 数(默认5)；对之后启动的任务生效
+		"compaction_max_tokens":          compTokens,
+		"compaction_timeout_seconds":     compTimeout,
+		"compaction_max_members":         compMembers,
+		"compactor_profile_id":           s.m.CompactorProfileID(),
+		"finding_evidence_verify":        evidenceVerifyModeFromPG(s.m.pg).String(),
+		"tool_output_injection_guard":    injectionGuardFromPG(s.m.pg),
 		"intent_budget_enabled":    intentBudgetFromPG(s.m.pg).Enabled,
 		"intent_budget_tokens":     intentBudgetFromPG(s.m.pg).Tokens,
 		"intent_budget_minutes":    intentBudgetFromPG(s.m.pg).Minutes,
@@ -4858,10 +5019,14 @@ func (s *Server) settingsPayload() map[string]any {
 		"variant_intents_enabled":    variantIntentsFromPG(s.m.pg),
 		"artifact_max_count":         func() int { c, _ := s.m.pg.ArtifactQuota(); return c }(),
 		"artifact_max_bytes":         func() int64 { _, b := s.m.pg.ArtifactQuota(); return b }(),
-		"autopilot_default":          s.m.pg.GetBool(settingAutopilotDefault, false),
-		"autopilot_stall_minutes":    autopilotConfigFromPG(s.m.pg).StallMinutes,
-		"autopilot_max_extensions":   autopilotConfigFromPG(s.m.pg).MaxExtensions,
-		"autopilot_extend_waves":     autopilotExtendWavesFromPG(s.m.pg),
+		"autopilot_default":           s.m.pg.GetBool(settingAutopilotDefault, false),
+		"autopilot_stall_minutes":     autopilotConfigFromPG(s.m.pg).StallMinutes,
+		"autopilot_max_extensions":    autopilotConfigFromPG(s.m.pg).MaxExtensions,
+		"autopilot_extend_waves":      autopilotExtendWavesFromPG(s.m.pg),
+		"autopilot_relentless":        autopilotRelentlessFromPG(s.m.pg),
+		"autopilot_intent_max_hours":  autopilotIntentMaxHoursFromPG(s.m.pg),
+		"depth_nudge_enabled":         s.m.pg.GetBool("depth_nudge_enabled", true),
+		"patt_auto_sync":              s.m.pg.GetBool("patt_auto_sync", false),
 		"task_budget_tokens":         taskBudgetFromPG(s.m.pg).Tokens,
 		"task_budget_usd":            taskBudgetFromPG(s.m.pg).USD,
 		"task_budget_minutes":        taskBudgetFromPG(s.m.pg).Minutes,
@@ -4926,10 +5091,19 @@ func (s *Server) pgDetectPython(w http.ResponseWriter, r *http.Request) {
 // off, agents get no proxy config, no traffic tools, and no proxy prompt content.
 func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		TrafficCapture      *bool   `json:"traffic_capture"`
-		TrafficMode         *string `json:"traffic_mode"`
-		AgentTrafficBinding *bool   `json:"agent_traffic_binding"`
-		LLMRecord           *bool `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
+		TrafficCapture           *bool   `json:"traffic_capture"`
+		TrafficMode              *string `json:"traffic_mode"`
+		TrafficDirectFallback    *bool   `json:"traffic_direct_record_fallback"`
+		TrafficRetentionDays     *int    `json:"traffic_retention_days"`
+		TrafficEvidenceHours     *int    `json:"traffic_evidence_window_hours"`
+		TrafficEvidenceMaxGB     *int    `json:"traffic_evidence_max_gb"`
+		StorageLLMKeepDays       *int    `json:"storage_llm_keep_days"`
+		StorageLLMMaxRows        *int    `json:"storage_llm_max_rows"`
+		AgentTrafficBinding      *bool   `json:"agent_traffic_binding"`
+		LLMRecord                *bool   `json:"llm_record"` // LLM 录制开关（默认关）；即时生效，无需重建 agent
+		LLMRecordBodyMode        *string `json:"llm_record_body_mode"`
+		FindingEvidenceVerify    *string `json:"finding_evidence_verify"`
+		ToolOutputInjectionGuard *bool   `json:"tool_output_injection_guard"`
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
 		WebSearchEnabled *bool   `json:"web_search_enabled"`
@@ -4938,8 +5112,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		TavilyKey        *string `json:"tavily_search_api_key"`
 		WebSearchProxy   *string `json:"web_search_proxy"`   // 独立出口代理(http/https/socks5)；null=不改，""=清空
 		GlobalProxy      *string `json:"global_proxy"`       // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
+		InstallProxy     *string `json:"install_proxy"`
+		UpdateProxy      *string `json:"update_proxy"`
+		UpdateMirrors    *string `json:"update_mirrors"`
+		UpdateGHKey      *string `json:"update_github_token"`
 		PythonInterp     *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
 		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
+		CompactionTokens  *int   `json:"compaction_max_tokens"`
+		CompactionTimeout *int   `json:"compaction_timeout_seconds"`
+		CompactionMembers *int   `json:"compaction_max_members"`
+		CompactorProfile  *int64 `json:"compactor_profile_id"`
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
@@ -4965,6 +5147,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		AutopilotStallMinutes  *int  `json:"autopilot_stall_minutes"`
 		AutopilotMaxExtensions *int     `json:"autopilot_max_extensions"`
 		AutopilotExtendWaves   *int     `json:"autopilot_extend_waves"`
+		AutopilotRelentless    *bool    `json:"autopilot_relentless"`
+		AutopilotIntentMaxHours *int    `json:"autopilot_intent_max_hours"`
+		DepthNudgeEnabled      *bool    `json:"depth_nudge_enabled"`
+		PattAutoSync           *bool    `json:"patt_auto_sync"`
 		TaskBudgetTokens       *int64   `json:"task_budget_tokens"`
 		TaskBudgetUSD          *float64 `json:"task_budget_usd"`
 		TaskBudgetMinutes      *int     `json:"task_budget_minutes"`
@@ -5153,6 +5339,43 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		if err := s.m.pg.SetSetting(settingAutopilotExtendWaves, strconv.Itoa(*req.AutopilotExtendWaves)); err != nil {
 			writeErr(w, 500, err.Error())
 			return
+		}
+	}
+	if req.AutopilotRelentless != nil {
+		if err := s.m.pg.SetBool("autopilot_relentless", *req.AutopilotRelentless); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.AutopilotIntentMaxHours != nil {
+		if *req.AutopilotIntentMaxHours < 0 || *req.AutopilotIntentMaxHours > 24 {
+			writeErr(w, 400, "autopilot_intent_max_hours 必须在 0–24 之间（0=不限）")
+			return
+		}
+		if err := s.m.pg.SetSetting("autopilot_intent_max_hours", strconv.Itoa(*req.AutopilotIntentMaxHours)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.DepthNudgeEnabled != nil {
+		if err := s.m.pg.SetBool("depth_nudge_enabled", *req.DepthNudgeEnabled); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.PattAutoSync != nil {
+		if err := s.m.pg.SetBool("patt_auto_sync", *req.PattAutoSync); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TrafficDirectFallback != nil {
+		if err := s.m.pg.SetBool(settingEgressDirectFallback, *req.TrafficDirectFallback); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		if s.m.traffic != nil {
+			s.m.traffic.SetDirectRecordFallback(*req.TrafficDirectFallback)
 		}
 	}
 	if req.TaskBudgetTokens != nil {
@@ -5349,6 +5572,160 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if req.LLMRecordBodyMode != nil {
+		if err := s.m.SetLLMRecordBodyMode(*req.LLMRecordBodyMode); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	if req.TrafficRetentionDays != nil {
+		if *req.TrafficRetentionDays < 0 || *req.TrafficRetentionDays > maxTrafficRetentionDays {
+			writeErr(w, 400, fmt.Sprintf("traffic_retention_days 必须在 0–%d 之间", maxTrafficRetentionDays))
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTrafficRetentionDays, strconv.Itoa(*req.TrafficRetentionDays)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TrafficEvidenceHours != nil {
+		if *req.TrafficEvidenceHours < 0 || *req.TrafficEvidenceHours > maxTrafficEvidenceHours {
+			writeErr(w, 400, fmt.Sprintf("traffic_evidence_window_hours 必须在 0–%d 之间", maxTrafficEvidenceHours))
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTrafficEvidenceHours, strconv.Itoa(*req.TrafficEvidenceHours)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.TrafficEvidenceMaxGB != nil {
+		if *req.TrafficEvidenceMaxGB < 0 || *req.TrafficEvidenceMaxGB > maxTrafficEvidenceMaxGB {
+			writeErr(w, 400, fmt.Sprintf("traffic_evidence_max_gb 必须在 0–%d 之间", maxTrafficEvidenceMaxGB))
+			return
+		}
+		if err := s.m.pg.SetSetting(settingTrafficEvidenceMaxGB, strconv.Itoa(*req.TrafficEvidenceMaxGB)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.StorageLLMKeepDays != nil {
+		if *req.StorageLLMKeepDays < 0 || *req.StorageLLMKeepDays > maxStorageLLMKeepDays {
+			writeErr(w, 400, fmt.Sprintf("storage_llm_keep_days 必须在 0–%d 之间", maxStorageLLMKeepDays))
+			return
+		}
+		if err := s.m.pg.SetSetting(settingStorageLLMKeepDays, strconv.Itoa(*req.StorageLLMKeepDays)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.StorageLLMMaxRows != nil {
+		if *req.StorageLLMMaxRows < 0 || *req.StorageLLMMaxRows > maxStorageLLMMaxRows {
+			writeErr(w, 400, fmt.Sprintf("storage_llm_max_rows 必须在 0–%d 之间", maxStorageLLMMaxRows))
+			return
+		}
+		if err := s.m.pg.SetSetting(settingStorageLLMMaxRows, strconv.Itoa(*req.StorageLLMMaxRows)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.CompactionTokens != nil {
+		if *req.CompactionTokens < 0 || *req.CompactionTokens > 200000 {
+			writeErr(w, 400, "compaction_max_tokens 必须在 0–200000 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingCompactionMaxTokens, strconv.Itoa(*req.CompactionTokens)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.CompactionTimeout != nil {
+		if *req.CompactionTimeout < 0 || *req.CompactionTimeout > 7200 {
+			writeErr(w, 400, "compaction_timeout_seconds 必须在 0–7200 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingCompactionTimeoutSec, strconv.Itoa(*req.CompactionTimeout)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.CompactionMembers != nil {
+		if *req.CompactionMembers < 0 || *req.CompactionMembers > 500 {
+			writeErr(w, 400, "compaction_max_members 必须在 0–500 之间")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingCompactionMaxMembers, strconv.Itoa(*req.CompactionMembers)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.CompactorProfile != nil {
+		if err := s.m.SetCompactorProfileID(*req.CompactorProfile); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.FindingEvidenceVerify != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.FindingEvidenceVerify))
+		if mode != "off" && mode != "warn" && mode != "block" {
+			writeErr(w, 400, "finding_evidence_verify 仅支持 off / warn / block")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingEvidenceVerify, mode); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.ToolOutputInjectionGuard != nil {
+		if err := s.m.pg.SetBool(settingInjectionGuard, *req.ToolOutputInjectionGuard); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.InstallProxy != nil {
+		p := strings.TrimSpace(*req.InstallProxy)
+		if p != "" {
+			if err := validateProxyURL(r.Context(), p, s.activeControlPorts()...); err != nil {
+				writeErr(w, 400, "install_proxy 无效: "+err.Error())
+				return
+			}
+		}
+		if err := s.m.pg.SetSetting(settingInstallProxy, p); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		llmpresets.SetModelsDevProxy(s.maintenanceProxy())
+	}
+	if req.UpdateProxy != nil {
+		p := strings.TrimSpace(*req.UpdateProxy)
+		if p != "" {
+			if err := validateProxyURL(r.Context(), p, s.activeControlPorts()...); err != nil {
+				writeErr(w, 400, "update_proxy 无效: "+err.Error())
+				return
+			}
+		}
+		if err := s.m.pg.SetSetting(settingUpdateProxy, p); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		relCache.invalidate()
+	}
+	if req.UpdateMirrors != nil {
+		if err := s.m.pg.SetSetting(settingUpdateMirrors, strings.TrimSpace(*req.UpdateMirrors)); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.UpdateGHKey != nil {
+		tok := strings.TrimSpace(*req.UpdateGHKey)
+		if tok != "" {
+			config.RegisterSecret(tok)
+		}
+		if err := s.m.pg.SetSetting("update_github_token", tok); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		relCache.invalidate()
+	}
 	changed := false
 	if req.LLMPoolEnabled != nil {
 		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
@@ -5399,6 +5776,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, err.Error())
 			return
 		}
+		llmpresets.SetModelsDevProxy(s.maintenanceProxy())
 		changed = true // capture-off egress is baked into agents at build time → rebuild
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {

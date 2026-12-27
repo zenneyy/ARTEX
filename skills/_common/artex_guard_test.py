@@ -442,9 +442,67 @@ void parse_input(char *user_buf) {
                     skip_dns=True,
                 )
             self.assertGreaterEqual(_time.monotonic() - t0, 0.06)
+
+            # 6. safe_urlopen wrapper honors ProgramProfile + guardrails
+            with artex_guard.safe_urlopen(
+                _ul.Request(f"http://127.0.0.1:{port}/ok"),
+                allow_internal=True,
+                skip_dns=True,
+            ) as resp:
+                self.assertEqual(resp.status, 200)
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_opsec_user_agent_and_target_guard_aimd(self):
+        import time as _time
+        prev_ua = os.environ.get("ARTEX_OPSEC_USER_AGENT")
+        prev_mode = os.environ.get("ARTEX_STEALTH_MODE")
+        prev_conc = os.environ.get("ARTEX_STEALTH_MAX_CONCURRENT")
+        prev_min_rps = os.environ.get("ARTEX_TARGET_AIMD_MIN_RPS")
+        try:
+            os.environ.pop("ARTEX_OPSEC_USER_AGENT", None)
+            ua_default = artex_guard.default_user_agent()
+            self.assertNotIn("ARTEX", ua_default.upper())
+            self.assertIn("Mozilla/", ua_default)
+
+            os.environ["ARTEX_OPSEC_USER_AGENT"] = "CustomBrowser/1.0"
+            self.assertEqual(artex_guard.default_user_agent(), "CustomBrowser/1.0")
+
+            os.environ["ARTEX_STEALTH_MODE"] = "low"
+            os.environ["ARTEX_STEALTH_MAX_CONCURRENT"] = "4"
+            os.environ["ARTEX_TARGET_AIMD_MIN_RPS"] = "0.5"
+            cfg = artex_guard.stealth_config()
+            self.assertEqual(cfg["mode"], "low")
+            self.assertEqual(cfg["max_concurrent"], 4)
+            self.assertTrue(cfg["ban_guard"])
+
+            host = "aimd-test.example.invalid"
+            artex_guard.record_target_guard_signal(f"https://{host}/a", 429, retry_after_sec=0.05)
+            artex_guard.record_target_guard_signal(f"https://{host}/a", 429, retry_after_sec=0.05)
+            t0 = _time.monotonic()
+            artex_guard.wait_target_guard(host)
+            elapsed = _time.monotonic() - t0
+            self.assertGreaterEqual(elapsed, 0.03)
+            artex_guard.record_target_guard_success(host)
+            artex_guard.record_target_guard_success(host)
+        finally:
+            if prev_ua is None:
+                os.environ.pop("ARTEX_OPSEC_USER_AGENT", None)
+            else:
+                os.environ["ARTEX_OPSEC_USER_AGENT"] = prev_ua
+            if prev_mode is None:
+                os.environ.pop("ARTEX_STEALTH_MODE", None)
+            else:
+                os.environ["ARTEX_STEALTH_MODE"] = prev_mode
+            if prev_conc is None:
+                os.environ.pop("ARTEX_STEALTH_MAX_CONCURRENT", None)
+            else:
+                os.environ["ARTEX_STEALTH_MAX_CONCURRENT"] = prev_conc
+            if prev_min_rps is None:
+                os.environ.pop("ARTEX_TARGET_AIMD_MIN_RPS", None)
+            else:
+                os.environ["ARTEX_TARGET_AIMD_MIN_RPS"] = prev_min_rps
 
 
 if __name__ == "__main__":

@@ -322,17 +322,24 @@ type DockerSandbox struct {
 	image string
 }
 
+// defaultDockerImage resolves the container image used by DockerSandbox.
+func defaultDockerImage(override string) string {
+	if img := strings.TrimSpace(override); img != "" {
+		return img
+	}
+	if envImg := strings.TrimSpace(os.Getenv("ARTEX_SANDBOX_DOCKER_IMAGE")); envImg != "" {
+		return envImg
+	}
+	return "ubuntu:24.04"
+}
+
 // NewDockerSandbox creates an ephemeral Docker container sandbox.
 func NewDockerSandbox(cfg SandboxConfig) (*DockerSandbox, error) {
 	jail, err := NewProcessJailSandbox(cfg)
 	if err != nil {
 		return nil, err
 	}
-	img := cfg.DockerImage
-	if img == "" {
-		img = "ubuntu:24.04"
-	}
-	return &DockerSandbox{jail: jail, image: img}, nil
+	return &DockerSandbox{jail: jail, image: defaultDockerImage(cfg.DockerImage)}, nil
 }
 
 func (d *DockerSandbox) ID() string             { return d.jail.ID() }

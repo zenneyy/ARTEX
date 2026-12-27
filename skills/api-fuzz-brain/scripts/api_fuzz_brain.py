@@ -31,6 +31,10 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import default_user_agent as _default_user_agent, stealth_config as _stealth_config  # noqa: E402
 from api_harness_synth import parse_validation_feedback  # noqa: E402
 
 UUID_KEY_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
@@ -259,6 +263,8 @@ class APIFuzzBrainEngine:
         hdrs = copy.deepcopy(target.get("headers") or {})
         if headers:
             hdrs.update(headers)
+        if not any(k.lower() == "user-agent" for k in hdrs):
+            hdrs["User-Agent"] = _default_user_agent()
         q = copy.deepcopy(target.get("query") or {})
         if query:
             q.update(query)
@@ -565,9 +571,16 @@ class APIFuzzBrainEngine:
             )
 
     def next_batch(self, batch_size: int = 8) -> list[dict]:
+        st_cfg = _stealth_config()
+        eff_batch = batch_size
+        if st_cfg.get("max_concurrent", 0) > 0:
+            eff_batch = min(eff_batch, max(1, int(st_cfg["max_concurrent"])))
+        suppress_brute = os.environ.get("ARTEX_STEALTH_SUPPRESS_BRUTE") == "1"
         out: list[dict] = []
-        while self.queue and len(out) < batch_size and self.total_emitted < self.max_requests:
+        while self.queue and len(out) < eff_batch and self.total_emitted < self.max_requests:
             probe = self.queue.popleft()
+            if suppress_brute and probe.get("oracle_hint") in ("sqli_sleep", "sqli_pg_sleep", "xss_canary", "xxe_oob"):
+                continue
             self.pending[probe["probe_id"]] = probe
             self.total_emitted += 1
             out.append(probe)

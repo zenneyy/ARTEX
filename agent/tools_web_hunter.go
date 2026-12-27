@@ -2287,6 +2287,9 @@ func (t *ToolSet) executeNativeRepeaterFailoverWithWire(ctx context.Context, raw
 	if err := verifyProxiedTargetIPs(ctx, t.taskID, fullURL); err != nil {
 		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
 	}
+	if err := WaitTargetGuard(ctx, t.taskID, fullURL); err != nil {
+		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
+	}
 	client, err := t.buildHTTPClient(nil, false, true, 15*time.Second)
 	if err != nil {
 		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
@@ -2349,12 +2352,29 @@ func (t *ToolSet) executeNativeRepeaterFailoverWithWire(ctx context.Context, raw
 	}
 	defer resp.Body.Close()
 	rb, _, _ := readBoundedHTTPBody(resp, 128*1024, time.Second)
+	hdrFlat := make(map[string]string, len(resp.Header))
+	for hk, hvals := range resp.Header {
+		if len(hvals) > 0 {
+			hdrFlat[hk] = hvals[0]
+		}
+	}
+	fc := ClassifyFailureCatchAll(resp.StatusCode, hdrFlat, string(rb), resp.StatusCode >= 400)
+	if fc.Class == FailHumanChallenge {
+		_ = t.maybeTriggerHumanClearance(ctx, fullURL, resp.StatusCode, fc, true)
+	}
+	if resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 429 || resp.StatusCode == 503 || fc.Class == FailRateLimited || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock {
+		RecordTargetGuardSignal(t.taskID, host, resp.StatusCode, fc.Class, fc.RetryAfterSec, string(rb))
+	} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		RecordTargetGuardSuccess(t.taskID, host)
+	}
 	if tb != nil {
-		cls := FailNone
-		if resp.StatusCode == http.StatusTooManyRequests {
-			cls = FailRateLimited
-		} else if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable {
-			cls = FailWAFBlock
+		cls := fc.Class
+		if cls == FailNone {
+			if resp.StatusCode == http.StatusTooManyRequests {
+				cls = FailRateLimited
+			} else if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable {
+				cls = FailWAFBlock
+			}
 		}
 		tb.RecordAttemptOutcome(AttemptOutcome{
 			Host:            strings.ToLower(strings.TrimSpace(host)),

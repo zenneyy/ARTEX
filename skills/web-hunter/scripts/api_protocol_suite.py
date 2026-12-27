@@ -676,7 +676,7 @@ def audit_soap(cfg: dict) -> dict:
     action = str(cfg.get("soap_action") or "GetInfo")
     operation = str(cfg.get("operation") or action.rsplit("/", 1)[-1] or "GetInfo")
     oob_url = str(cfg.get("oob_url") or "")
-    base_hdrs = {"User-Agent": "ARTEX-ProtocolSuite/1.0", "Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{action}"'}
+    base_hdrs = {"User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "Content-Type": "text/xml; charset=utf-8", "SOAPAction": f'"{action}"'}
     for k, v in (cfg.get("headers") or {}).items():
         base_hdrs[str(k)] = str(v)
     envelopes = [

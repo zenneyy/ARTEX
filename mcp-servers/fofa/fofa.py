@@ -25,7 +25,10 @@ load_dotenv()
 mcp = FastMCP("fofasearch")
 
 FOFA_API_BASE = "https://fofa.info/api/v1/search/all"
-USER_AGENT = "fofa-mcp/1.0"
+USER_AGENT = (
+    os.getenv("ARTEX_OPSEC_USER_AGENT", "").strip()
+    or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 # Prefer env (Grok config.toml env=...); fall back to .env file.
 FOFA_EMAIL = os.getenv("FOFA_EMAIL", "").strip()
@@ -175,7 +178,7 @@ async def get_alerts(
     accounts = _account_list()
     if not accounts:
         return {
-            "error": "未配置 FOFA_KEY。请在 mcp-servers/fofa_MCP/.env 中设置 FOFA_EMAIL 与 FOFA_KEY（或 Claude MCP `fofa` 配置的 env）；备用号用 FOFA_KEY_BACKUP / FOFA_KEY_BACKUP2。"
+            "error": "未配置 FOFA_KEY。请在 mcp-servers/fofa/.env 中设置 FOFA_EMAIL 与 FOFA_KEY（或 Claude MCP `fofa` 配置的 env）；备用号用 FOFA_KEY_BACKUP / FOFA_KEY_BACKUP2。"
         }
 
     query_parts: list[str] = []
@@ -376,7 +379,7 @@ async def _onefox_post_query(client: httpx.AsyncClient, query: str, size: int) -
 async def _onefox_search_impl(query: str, size: int) -> dict[str, Any]:
     if not ONEFOX_PASSWORD:
         return {
-            "error": "未配置 ONEFOX_PASSWORD。请在 mcp-servers/fofa_MCP/.env 加入 ONEFOX_PASSWORD（ONE-FOX 星球访问密码）。"
+            "error": "未配置 ONEFOX_PASSWORD。请在 mcp-servers/fofa/.env 加入 ONEFOX_PASSWORD（ONE-FOX 星球访问密码）。"
         }
 
     size = _onefox_nearest_size(int(size))
@@ -390,7 +393,7 @@ async def _onefox_search_impl(query: str, size: int) -> dict[str, Any]:
 
         result: dict[str, Any] | None = None
         async with httpx.AsyncClient(
-            trust_env=False,
+            trust_env=True,
             follow_redirects=True,
             cookies=state.get("cookies") or {},
             headers={"User-Agent": ONEFOX_UA},

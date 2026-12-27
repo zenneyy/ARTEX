@@ -232,7 +232,7 @@ func querySub2API(ctx context.Context, p Profile, c Credentials) (Snapshot, erro
 	}
 	status, body, err := getJSON(ctx, base+"/v1/usage", map[string]string{
 		"Authorization": "Bearer " + bearer(c),
-		"User-Agent":    "pojun/1.0",
+		"User-Agent":    "artex/1.0",
 	}, c.Proxy)
 	if err != nil {
 		return Snapshot{}, err

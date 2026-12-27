@@ -4,16 +4,16 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
 )
 
-// models.dev 的 api.json：顶层 provider id → { models: { model id → entry } }。
-// entry 里我们只关心 limit.context / limit.output / reasoning 三个字段，
-// 其余（价格/模态/作者）忽略。
+// models.dev api.json: provider id -> { models: { model id -> entry } }.
 type modelsDevFile struct {
 	Providers map[string]struct {
 		Models map[string]struct {
@@ -21,27 +21,62 @@ type modelsDevFile struct {
 				Context int `json:"context"`
 				Output  int `json:"output"`
 			} `json:"limit"`
-			Reasoning bool `json:"reasoning"`
+			Reasoning  bool `json:"reasoning"`
+			Cost       struct {
+				Input  float64 `json:"input"`
+				Output float64 `json:"output"`
+			} `json:"cost"`
+			Modalities struct {
+				Input  []string `json:"input"`
+				Output []string `json:"output"`
+			} `json:"modalities"`
 		} `json:"models"`
 	} `json:"providers"`
 }
 
-var fetchClient = &http.Client{
-	Timeout: 60 * time.Second,
-	Transport: &http.Transport{
+var (
+	fetchClientMu sync.RWMutex
+	fetchClient   = buildModelsDevClient("")
+)
+
+func buildModelsDevClient(proxyURL string) *http.Client {
+	tr := &http.Transport{
 		DialContext: sandbox.SSRFProtectedDialContext(false),
-	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= 5 || !strings.EqualFold(req.URL.Scheme, "https") {
-			return http.ErrUseLastResponse
+	}
+	if raw := strings.TrimSpace(proxyURL); raw != "" {
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
 		}
-		return nil
-	},
+		if pu, err := url.Parse(raw); err == nil && pu.Host != "" {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+	}
+	return &http.Client{
+		Timeout:   60 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 || !strings.EqualFold(req.URL.Scheme, "https") {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
 }
 
-// fetchModelsDev 拉全量 api.json（约几 MB），失败返回 error 由调用方静默兜底。
+// SetModelsDevProxy configures the outbound proxy used for fetching models.dev metadata.
+func SetModelsDevProxy(proxyURL string) {
+	cli := buildModelsDevClient(proxyURL)
+	fetchClientMu.Lock()
+	fetchClient = cli
+	fetchClientMu.Unlock()
+}
+
+// fetchModelsDev fetches https://models.dev/api.json; returns an error on failure so callers fall back cleanly.
 func fetchModelsDev() ([]byte, error) {
-	resp, err := fetchClient.Get("https://models.dev/api.json")
+	fetchClientMu.RLock()
+	cli := fetchClient
+	fetchClientMu.RUnlock()
+	resp, err := cli.Get("https://models.dev/api.json")
 	if err != nil {
 		return nil, err
 	}
@@ -63,10 +98,20 @@ func parseModelsDev(body []byte) map[string]MetaEntry {
 			if id == "" || m.Limit.Context <= 0 {
 				continue
 			}
+			hasVision := false
+			for _, mod := range m.Modalities.Input {
+				if strings.EqualFold(strings.TrimSpace(mod), "image") {
+					hasVision = true
+					break
+				}
+			}
 			e := MetaEntry{
-				ContextK:  m.Limit.Context / 1000,
-				MaxOutput: m.Limit.Output / 1000,
-				Reasoning: m.Reasoning,
+				ContextK:   m.Limit.Context / 1000,
+				MaxOutput:  m.Limit.Output / 1000,
+				Reasoning:  m.Reasoning,
+				Vision:     hasVision,
+				InputCost:  m.Cost.Input,
+				OutputCost: m.Cost.Output,
 			}
 			if e.ContextK <= 0 {
 				e.ContextK = 1 // 极小窗口（<1000）也标记为已知，避免当未知处理

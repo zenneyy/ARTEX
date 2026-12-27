@@ -311,7 +311,7 @@ class RaceEngine:
         if "host" not in req_headers and "Host" not in req_headers:
             req_headers["Host"] = f"{host_hdr}:{port}" if parsed.port else host_hdr
         if "user-agent" not in req_headers and "User-Agent" not in req_headers:
-            req_headers["User-Agent"] = "ARTEX-RaceEngine/1.0 (Microsecond Concurrency CRS)"
+            req_headers["User-Agent"] = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         if "connection" not in req_headers and "Connection" not in req_headers:
             req_headers["Connection"] = "close"
 

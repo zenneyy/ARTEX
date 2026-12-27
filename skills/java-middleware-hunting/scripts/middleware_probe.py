@@ -29,6 +29,7 @@ if _COMMON_DIR not in sys.path:
 from artex_guard import (
     allow_internal_targets as _guard_allow_internal,
     check_ssrf_host as _guard_host,
+    default_user_agent as _default_ua,
     guarded_urlopen as _guarded_urlopen,
     enforce_program_profile as _enforce_program_profile,
 )
@@ -73,7 +74,7 @@ def _probe_request(url: str, method: str = "GET", headers: dict | None = None, b
         _enforce_program_profile(url, method=method, allow_internal=_guard_allow_internal())
     except Exception:
         return 0, "", ""
-    hdrs = {"User-Agent": "ARTEX-MW-Audit/1.0"}
+    hdrs = {"User-Agent": _default_ua()}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=body, method=method, headers=hdrs)

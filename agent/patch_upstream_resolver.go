@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -381,18 +382,34 @@ func diffSourceTrees(oldDir, newDir string, maxBytes int) string {
 	return out.String()
 }
 
-func upstreamSafeHTTPClient() *http.Client {
+func upstreamSafeHTTPClient(proxyURL ...string) *http.Client {
+	tr := &http.Transport{
+		DialContext: sandbox.SSRFProtectedDialContext(true),
+	}
+	if len(proxyURL) > 0 {
+		if rawProxy := strings.TrimSpace(proxyURL[0]); rawProxy != "" {
+			if !strings.Contains(rawProxy, "://") {
+				rawProxy = "http://" + rawProxy
+			}
+			if pu, perr := url.Parse(rawProxy); perr == nil && pu.Host != "" {
+				tr.Proxy = http.ProxyURL(pu)
+			}
+		}
+	}
 	return &http.Client{
-		Timeout: upstreamHTTPTimeout,
-		Transport: &http.Transport{
-			DialContext: sandbox.SSRFProtectedDialContext(true),
-		},
+		Timeout:   upstreamHTTPTimeout,
+		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 6 {
 				return fmt.Errorf("too many redirects")
 			}
 			if !strings.EqualFold(req.URL.Scheme, "https") {
 				return fmt.Errorf("non-https upstream redirect blocked")
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("Proxy-Authorization")
 			}
 			return sandbox.ValidateExternalURL(req.Context(), req.URL.String(), false, true)
 		},
@@ -422,8 +439,13 @@ func fetchAllowlistedBytes(ctx context.Context, cli *http.Client, rawURL string,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "ARTEX-PatchIntel/2.0")
+	req.Header.Set("User-Agent", opsec.DefaultUserAgent)
 	req.Header.Set("Accept", "application/json, text/plain, application/octet-stream, */*")
+	if host == "github.com" || host == "api.github.com" {
+		if ghTok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); ghTok != "" {
+			req.Header.Set("Authorization", "Bearer "+ghTok)
+		}
+	}
 	resp, err := cli.Do(req)
 	if err != nil {
 		return nil, err
@@ -741,6 +763,211 @@ func escapeGoModPath(mod string) string {
 	return b.String()
 }
 
+// FetchRegistryWatchSnapshot polls an upstream package registry or browser extension store,
+// computing an immutable version/digest snapshot and extracting a unified diff when prevVer != newVer.
+func FetchRegistryWatchSnapshot(ctx context.Context, cli *http.Client, ecosystem, pkgOrRef, prevVer string) (versionLabel, digest, diffText string, manifest map[string]any, err error) {
+	if cli == nil {
+		cli = upstreamSafeHTTPClient()
+	}
+	eco := strings.ToLower(strings.TrimSpace(ecosystem))
+	pkg := strings.TrimSpace(pkgOrRef)
+	prevVer = strings.TrimPrefix(strings.TrimSpace(prevVer), "v")
+	if pkg == "" {
+		return "", "", "", nil, fmt.Errorf("registry watch target_url_or_ref is required")
+	}
+
+	var latestVer, distMeta string
+	switch eco {
+	case "wp_plugin", "wordpress":
+		if !rePackageSlugSafe.MatchString(pkg) {
+			return "", "", "", nil, fmt.Errorf("invalid wp_plugin slug %q", pkg)
+		}
+		metaURL := fmt.Sprintf("https://api.wordpress.org/plugins/info/1.2/?action=plugin_information&request[slug]=%s", url.QueryEscape(pkg))
+		metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 2<<20, "api.wordpress.org")
+		if merr != nil {
+			return "", "", "", nil, merr
+		}
+		var doc map[string]any
+		if jerr := json.Unmarshal(metaRaw, &doc); jerr != nil {
+			return "", "", "", nil, jerr
+		}
+		latestVer, _ = doc["version"].(string)
+		distMeta, _ = doc["download_link"].(string)
+	case "npm":
+		if !rePackageSlugSafe.MatchString(pkg) {
+			return "", "", "", nil, fmt.Errorf("invalid npm package %q", pkg)
+		}
+		escaped := strings.ReplaceAll(url.PathEscape(pkg), "%2F", "/")
+		metaURL := "https://registry.npmjs.org/" + escaped
+		metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 4<<20, "registry.npmjs.org")
+		if merr != nil {
+			return "", "", "", nil, merr
+		}
+		var doc map[string]any
+		if jerr := json.Unmarshal(metaRaw, &doc); jerr != nil {
+			return "", "", "", nil, jerr
+		}
+		if dt, ok := doc["dist-tags"].(map[string]any); ok {
+			latestVer, _ = dt["latest"].(string)
+		}
+		if vers, ok := doc["versions"].(map[string]any); ok && latestVer != "" {
+			if vm, ok := vers[latestVer].(map[string]any); ok {
+				if dist, ok := vm["dist"].(map[string]any); ok {
+					distMeta, _ = dist["integrity"].(string)
+					if distMeta == "" {
+						distMeta, _ = dist["shasum"].(string)
+					}
+				}
+			}
+		}
+	case "pypi":
+		if !rePackageSlugSafe.MatchString(pkg) {
+			return "", "", "", nil, fmt.Errorf("invalid pypi package %q", pkg)
+		}
+		metaURL := fmt.Sprintf("https://pypi.org/pypi/%s/json", url.PathEscape(pkg))
+		metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 4<<20, "pypi.org")
+		if merr != nil {
+			return "", "", "", nil, merr
+		}
+		var doc map[string]any
+		if jerr := json.Unmarshal(metaRaw, &doc); jerr != nil {
+			return "", "", "", nil, jerr
+		}
+		if info, ok := doc["info"].(map[string]any); ok {
+			latestVer, _ = info["version"].(string)
+		}
+		distMeta = latestVer
+	case "composer", "packagist":
+		if !rePackageSlugSafe.MatchString(pkg) || !strings.Contains(pkg, "/") {
+			return "", "", "", nil, fmt.Errorf("invalid composer package %q", pkg)
+		}
+		metaURL := "https://repo.packagist.org/p2/" + strings.ToLower(pkg) + ".json"
+		metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 4<<20, "repo.packagist.org")
+		if merr != nil {
+			return "", "", "", nil, merr
+		}
+		var doc map[string]any
+		if jerr := json.Unmarshal(metaRaw, &doc); jerr != nil {
+			return "", "", "", nil, jerr
+		}
+		if pkgsMap, ok := doc["packages"].(map[string]any); ok {
+			if entries, ok := pkgsMap[strings.ToLower(pkg)].([]any); ok {
+				for _, item := range entries {
+					m, _ := item.(map[string]any)
+					v, _ := m["version"].(string)
+					if v != "" && !strings.Contains(strings.ToLower(v), "dev") {
+						latestVer = strings.TrimPrefix(strings.TrimSpace(v), "v")
+						if dist, ok := m["dist"].(map[string]any); ok {
+							distMeta, _ = dist["shasum"].(string)
+							if distMeta == "" {
+								distMeta, _ = dist["reference"].(string)
+							}
+						}
+						break
+					}
+				}
+			}
+		}
+	case "maven":
+		grp, art, hasColon := strings.Cut(pkg, ":")
+		if !hasColon || grp == "" || art == "" {
+			return "", "", "", nil, fmt.Errorf("maven coordinate must be groupId:artifactId, got %q", pkg)
+		}
+		basePath := strings.ReplaceAll(grp, ".", "/") + "/" + art
+		metaURL := fmt.Sprintf("https://repo1.maven.org/maven2/%s/maven-metadata.xml", basePath)
+		metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 1<<20, "repo1.maven.org")
+		if merr != nil {
+			return "", "", "", nil, merr
+		}
+		if lm := regexp.MustCompile(`<release>([^<]+)</release>`).FindSubmatch(metaRaw); len(lm) == 2 {
+			latestVer = strings.TrimSpace(string(lm[1]))
+		} else if lm := regexp.MustCompile(`<latest>([^<]+)</latest>`).FindSubmatch(metaRaw); len(lm) == 2 {
+			latestVer = strings.TrimSpace(string(lm[1]))
+		}
+		sum := sha256.Sum256(metaRaw)
+		distMeta = hex.EncodeToString(sum[:8])
+	case "gomod":
+		escapedMod := escapeGoModPath(pkg)
+		latestRaw, lerr := fetchAllowlistedBytes(ctx, cli, fmt.Sprintf("https://proxy.golang.org/%s/@latest", escapedMod), 512<<10, "proxy.golang.org")
+		if lerr != nil {
+			return "", "", "", nil, lerr
+		}
+		var info struct {
+			Version string `json:"Version"`
+			Time    string `json:"Time"`
+		}
+		if jerr := json.Unmarshal(latestRaw, &info); jerr != nil {
+			return "", "", "", nil, jerr
+		}
+		latestVer = strings.TrimPrefix(strings.TrimSpace(info.Version), "v")
+		distMeta = info.Time
+	case "cargo", "crates":
+		if !rePackageSlugSafe.MatchString(pkg) {
+			return "", "", "", nil, fmt.Errorf("invalid cargo crate %q", pkg)
+		}
+		metaURL := fmt.Sprintf("https://crates.io/api/v1/crates/%s", url.PathEscape(pkg))
+		metaRaw, merr := fetchAllowlistedBytes(ctx, cli, metaURL, 2<<20, "crates.io")
+		if merr != nil {
+			return "", "", "", nil, merr
+		}
+		var doc struct {
+			Crate struct {
+				MaxStable string `json:"max_stable_version"`
+				Newest    string `json:"newest_version"`
+			} `json:"crate"`
+		}
+		if jerr := json.Unmarshal(metaRaw, &doc); jerr != nil {
+			return "", "", "", nil, jerr
+		}
+		latestVer = doc.Crate.MaxStable
+		if latestVer == "" {
+			latestVer = doc.Crate.Newest
+		}
+		distMeta = latestVer
+	default:
+		return "", "", "", nil, fmt.Errorf("unsupported registry ecosystem %q", ecosystem)
+	}
+
+	latestVer = strings.TrimPrefix(strings.TrimSpace(latestVer), "v")
+	if latestVer == "" {
+		return "", "", "", nil, fmt.Errorf("empty latest version returned for %s:%s", eco, pkg)
+	}
+	versionLabel = latestVer
+	dSum := sha256.Sum256([]byte(eco + "|" + pkg + "|" + latestVer + "|" + distMeta))
+	digest = "sha256:" + hex.EncodeToString(dSum[:])
+
+	if prevVer != "" && !strings.EqualFold(prevVer, latestVer) {
+		ob, nb, isTgz, _, _, rerr := resolveTier2RegistryArchives(ctx, cli, eco, pkg, prevVer, latestVer)
+		if rerr == nil && len(ob) > 0 && len(nb) > 0 {
+			tmpRoot, terr := os.MkdirTemp("", "artex_regwatch_*")
+			if terr == nil {
+				defer os.RemoveAll(tmpRoot)
+				oldDir := filepath.Join(tmpRoot, "old")
+				newDir := filepath.Join(tmpRoot, "new")
+				_ = os.MkdirAll(oldDir, 0o750)
+				_ = os.MkdirAll(newDir, 0o750)
+				if isTgz {
+					_, _ = safeExtractTarGzBytes(ob, oldDir)
+					_, _ = safeExtractTarGzBytes(nb, newDir)
+				} else {
+					_, _ = safeExtractZipBytes(ob, oldDir)
+					_, _ = safeExtractZipBytes(nb, newDir)
+				}
+				diffText = diffSourceTrees(oldDir, newDir, maxUpstreamPatchBytes)
+			}
+		}
+	}
+	manifest = map[string]any{
+		"ecosystem":  eco,
+		"package":    pkg,
+		"version":    versionLabel,
+		"dist_meta":  distMeta,
+		"diff_bytes": len(diffText),
+		"preview":    diffText,
+	}
+	return versionLabel, digest, diffText, manifest, nil
+}
+
 func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bool, err error) {
 	resolved, rerr := t.codeAuditResolve(strings.TrimSpace(rawPath))
 	if rerr != nil {
@@ -751,6 +978,49 @@ func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bo
 		return "", false, serr
 	}
 	low := strings.ToLower(resolved)
+	if strings.HasSuffix(low, ".crx") || strings.HasSuffix(low, ".xpi") {
+		if fi.Size() > 30<<20 {
+			return "", false, fmt.Errorf("extension archive exceeds 30 MiB limit")
+		}
+		rawBytes, oerr := os.ReadFile(resolved)
+		if oerr != nil {
+			return "", false, oerr
+		}
+		zipBytes := rawBytes
+		if strings.HasPrefix(string(rawBytes), "Cr24") {
+			if idx := bytes.Index(rawBytes, []byte("PK\x03\x04")); idx > 0 {
+				zipBytes = rawBytes[idx:]
+			} else {
+				return "", false, fmt.Errorf("invalid CRX archive: ZIP payload signature missing")
+			}
+		}
+		zr, zerr := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+		if zerr != nil {
+			return "", false, fmt.Errorf("open extension archive: %w", zerr)
+		}
+		var sb strings.Builder
+		var scriptNames []string
+		for _, f := range zr.File {
+			if strings.EqualFold(filepath.ToSlash(f.Name), "manifest.json") || strings.EqualFold(filepath.Base(f.Name), "manifest.json") {
+				if rc, errOpen := f.Open(); errOpen == nil {
+					mBytes, _ := io.ReadAll(io.LimitReader(rc, 512<<10))
+					_ = rc.Close()
+					sb.Write(mBytes)
+					sb.WriteByte('\n')
+				}
+			} else if strings.HasSuffix(strings.ToLower(f.Name), ".js") || strings.HasSuffix(strings.ToLower(f.Name), ".mjs") {
+				scriptNames = append(scriptNames, f.Name)
+			}
+		}
+		if sb.Len() == 0 {
+			return "", false, fmt.Errorf("manifest.json not found in %s", filepath.Base(resolved))
+		}
+		if len(scriptNames) > 0 {
+			sort.Strings(scriptNames)
+			sb.WriteString("\n// extension_scripts: " + strings.Join(scriptNames, ", ") + "\n")
+		}
+		return sb.String(), false, nil
+	}
 	if strings.HasSuffix(low, ".apk") || strings.HasSuffix(low, ".aab") {
 		if fi.Size() > 30<<20 {
 			return "", true, fmt.Errorf("APK/AAB file exceeds 30 MiB limit")
@@ -806,7 +1076,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 		"【3层信号驱动补丁差异解析与跨版本漏洞还原器】基于组件版本/CVE/双版本上传包自动获取真实安全修复前后差异：Tier1 从 vulnintel 关联 CVE/GHSA 拉取公开安全补丁 .patch（GitHub/GitLab/Bitbucket/WP-Trac）；Tier2 仅在缺失 commit 时从允许的公开包仓库（wp_plugin/npm/pypi）按大小上限只读拉取新旧源码对比；Tier3 对比本地/上传的新旧 OpenAPI、IaC/K8s 或 Android Manifest，并自动写入 PatchDiffEvent 驱动 Draft A/B 与验证。",
 		obj(map[string]any{
 			"product":         str("组件/插件/包标识（如 contact-form-7、lodash、django、symfony/http-kernel、org.apache.logging.log4j:log4j-core、kubernetes）"),
-			"ecosystem":       str("可选：wp_plugin | npm | pypi | composer | maven | gomod | cargo | git_repo | api_schema | cloud_iac | k8s | android_apk（默认 auto）"),
+			"ecosystem":       str("可选：wp_plugin | npm | pypi | composer | maven | gomod | cargo | git_repo | api_schema | cloud_iac | k8s | android_apk | browser_extension（默认 auto）"),
 			"domain_kind":     str("可选：semantic_diff domain_kind（默认按 ecosystem 推断）"),
 			"observed_version": str("可选：目标当前观测版本（old version）"),
 			"fixed_version":   str("可选：已修复或对比新版号（new version，Tier2 缺省取官方最新稳定版）"),
@@ -814,7 +1084,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 			"patch_urls":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：显式指定 allowlist 内的上游 commit/PR/diff URL"},
 			"old_text":        str("可选（Tier3）：旧版文本（schema/IaC/manifest/JS）"),
 			"new_text":        str("可选（Tier3）：新版文本（schema/IaC/manifest/JS）"),
-			"old_file":        str("可选（Tier3）：任务目录或 uploads 内旧版文件路径（支持 .apk/.aab 自动提取 AndroidManifest.xml、OpenAPI/Swagger、K8s/IaC/JS 文件）"),
+			"old_file":        str("可选（Tier3）：任务目录或 uploads 内旧版文件路径（支持 .apk/.aab 自动提取 AndroidManifest.xml、.crx/.xpi 自动提取 manifest.json、OpenAPI/Swagger、K8s/IaC/JS 文件）"),
 			"new_file":        str("可选（Tier3）：任务目录或 uploads 内新版文件路径（与 old_file 配对对比）"),
 			"target_base_url": str("可选：当前测试目标 URL（用于把生成的 DiffEvent 与目标关联）"),
 		}),
@@ -856,9 +1126,15 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 					domain = "k8s"
 				case "android_apk":
 					domain = "android_apk"
+				case "browser_extension":
+					domain = "browser_extension"
 				default:
 					domain = "git_repo"
 				}
+			}
+			if in.DomainKind == "" && (strings.HasSuffix(strings.ToLower(in.OldFile), ".crx") || strings.HasSuffix(strings.ToLower(in.OldFile), ".xpi") ||
+				strings.HasSuffix(strings.ToLower(in.NewFile), ".crx") || strings.HasSuffix(strings.ToLower(in.NewFile), ".xpi")) {
+				domain = "browser_extension"
 			}
 
 			var diffText, oldManifest, newManifest, oldSchema, newSchema, oldIaC, newIaC string
@@ -900,7 +1176,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 				}
 			}
 
-			cli := upstreamSafeHTTPClient()
+			cli := upstreamSafeHTTPClient(t.egressProxy)
 
 			// Tier 1: Explicit patch_urls OR vulnintel CVE/GHSA commit .patch/.diff URLs
 			if tierUsed == "" {
@@ -1028,6 +1304,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 			}
 
 			var persistedEventID int64
+			var persistWarning string
 			if store := getPatchWatchStore(t); store != nil && t.taskID > 0 {
 				srcURL := in.TargetBaseURL
 				if len(patchSources) > 0 && strings.HasPrefix(patchSources[0], "https://") {
@@ -1050,10 +1327,7 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 					}
 				}
 				if existingWatchID == 0 {
-					st := "git"
-					if eco != "" && eco != "auto" {
-						st = eco
-					}
+					st := normalizePatchWatchSourceType(eco, domain)
 					if ws, cerr := store.CreateWatchSource(ctx, db.PatchWatchSource{
 						TaskID:         t.taskID,
 						DomainKind:     domain,
@@ -1064,6 +1338,8 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 						AutoDraft:      true,
 					}); cerr == nil && ws != nil {
 						existingWatchID = ws.ID
+					} else if cerr != nil {
+						persistWarning = cerr.Error()
 					}
 				}
 				if existingWatchID > 0 {
@@ -1122,9 +1398,53 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 				"patch_sources":     patchSources,
 				"diff_bytes":        len(diffText),
 				"diff_event_id":     persistedEventID,
+				"persist_warning":   persistWarning,
 				"semantic_analysis": semRes,
 				"next_actions":      nextActions,
 			})
 		},
 	)
+}
+
+func normalizePatchWatchSourceType(eco, domain string) string {
+	switch strings.ToLower(strings.TrimSpace(eco)) {
+	case "wordpress", "wp_plugin", "web_plugin":
+		return "wp_plugin"
+	case "packagist", "composer":
+		return "composer"
+	case "crates", "cargo":
+		return "cargo"
+	case "npm", "pypi", "maven", "gomod", "git", "js_sourcemap", "openapi", "graphql", "proto", "iac_helm", "container_digest", "apk", "browser_extension", "cloud_iam", "k8s_cluster", "web_target":
+		return strings.ToLower(strings.TrimSpace(eco))
+	case "git_repo":
+		return "git"
+	case "api_schema":
+		return "openapi"
+	case "cloud_iac":
+		return "iac_helm"
+	case "k8s":
+		return "k8s_cluster"
+	case "android_apk":
+		return "apk"
+	case "js_bundle":
+		return "js_sourcemap"
+	}
+	switch strings.ToLower(strings.TrimSpace(domain)) {
+	case "web_plugin":
+		return "wp_plugin"
+	case "js_bundle":
+		return "js_sourcemap"
+	case "api_schema":
+		return "openapi"
+	case "cloud_iac":
+		return "cloud_iam"
+	case "k8s":
+		return "k8s_cluster"
+	case "android_apk":
+		return "apk"
+	case "browser_extension":
+		return "browser_extension"
+	default:
+		return "git"
+	}
 }

@@ -274,8 +274,37 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 				if method == "" {
 					method = http.MethodGet
 				}
-				probeURL := d.TargetRoute
+				probeURL := strings.TrimSpace(d.TargetRoute)
+				isHTTPTarget := strings.HasPrefix(probeURL, "http://") || strings.HasPrefix(probeURL, "https://") || strings.HasPrefix(probeURL, "/")
+				if (d.Domain == "android_apk" || d.Domain == "k8s" || d.Domain == "cloud_iac" || d.Domain == "browser_extension") && !isHTTPTarget {
+					tools := recommendedToolsForDomain(d.Domain, d.FindingKind, d.VulnClass)
+					for _, rn := range tools {
+						if !seenNextTool[rn] {
+							seenNextTool[rn] = true
+							nextActions = append(nextActions, map[string]any{
+								"tool":           rn,
+								"draft_id":       d.DraftID,
+								"domain":         d.Domain,
+								"standalone_cmd": d.StandaloneCmd,
+								"reason":         d.Hypothesis,
+							})
+						}
+					}
+					executed = append(executed, map[string]any{
+						"draft_id":          d.DraftID,
+						"domain":            d.Domain,
+						"status":            "delegated_domain_tool",
+						"target_route":      probeURL,
+						"standalone_cmd":    d.StandaloneCmd,
+						"recommended_tools": tools,
+					})
+					continue
+				}
 				if !strings.HasPrefix(probeURL, "http://") && !strings.HasPrefix(probeURL, "https://") {
+					if strings.TrimSpace(tgt) == "" {
+						executed = append(executed, map[string]any{"draft_id": d.DraftID, "status": "skipped_no_http_target", "target_route": probeURL})
+						continue
+					}
 					probeURL = strings.TrimRight(tgt, "/") + "/" + strings.TrimLeft(probeURL, "/")
 				}
 				if (t.dryRun || mode == db.ExploitationModeDryRun) && !isSafeHTTPMethod(method) {
@@ -393,6 +422,7 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 				var res *validators.Result
 				var adaptedStages []string
 				var lastFailClass FailureClass
+				var lastAdaptiveFailClass FailureClass
 				zeroProgressStreak := 0
 				prevFailSig := ""
 				for wave := 0; (unlimitedOuter || wave < maxOuterWaves) && wave < 32; wave++ {
@@ -448,6 +478,9 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						fc.Class = FailWAFBlock
 					}
 					lastFailClass = fc.Class
+					if fc.Class != FailNone {
+						lastAdaptiveFailClass = fc.Class
+					}
 					if probeHost != "" && (fcStatus == 403 || fcStatus == 406 || fcStatus == 429 || fcStatus == 503 || fc.Class == FailRateLimited || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock) {
 						RecordTargetGuardSignal(t.taskID, probeHost, fcStatus, fc.Class, fc.RetryAfterSec, detailBuf.String())
 					}
@@ -642,12 +675,16 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 									break
 								}
 							}
+							creditClass := lastAdaptiveFailClass
+							if creditClass == FailNone || creditClass == "" {
+								creditClass = FailWAFBlock
+							}
 							tb.RecordAttemptOutcome(AttemptOutcome{
 								Host:            probeHost,
 								WAFVendor:       spec.WAFVendor,
 								EndpointPattern: probeURL,
 								ToolName:        "patch_execute_loop",
-								Class:           FailWAFBlock,
+								Class:           creditClass,
 								Success:         true,
 								Technique:       strings.Join(adaptedStages, " -> "),
 								ContentType:     ctHeader,

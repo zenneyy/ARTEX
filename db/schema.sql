@@ -2109,8 +2109,8 @@ CREATE TABLE IF NOT EXISTS patch_watch_sources (
     id                BIGSERIAL PRIMARY KEY,
     company_id        BIGINT REFERENCES companies(id) ON DELETE SET NULL,
     task_id           BIGINT NOT NULL DEFAULT 0,
-    domain_kind       TEXT NOT NULL CHECK (domain_kind IN ('web_plugin','js_bundle','api_schema','cloud_iac','k8s','android_apk','git_repo')),
-    source_type       TEXT NOT NULL CHECK (source_type IN ('git','npm','pypi','wp_plugin','composer','maven','js_sourcemap','openapi','graphql','proto','iac_helm','container_digest','apk','cloud_iam','k8s_cluster','web_target')),
+    domain_kind       TEXT NOT NULL CHECK (domain_kind IN ('web_plugin','js_bundle','api_schema','cloud_iac','k8s','android_apk','browser_extension','git_repo')),
+    source_type       TEXT NOT NULL CHECK (source_type IN ('git','npm','pypi','wp_plugin','composer','maven','gomod','cargo','js_sourcemap','openapi','graphql','proto','iac_helm','container_digest','apk','browser_extension','cloud_iam','k8s_cluster','web_target')),
     name              TEXT NOT NULL,
     target_url_or_ref TEXT NOT NULL,
     locator_json      JSONB NOT NULL DEFAULT '{}'::jsonb,
@@ -2171,7 +2171,7 @@ CREATE INDEX IF NOT EXISTS idx_patch_diff_events_task ON patch_diff_events(task_
 CREATE TABLE IF NOT EXISTS patch_semantic_findings (
     id                   BIGSERIAL PRIMARY KEY,
     diff_event_id        BIGINT NOT NULL REFERENCES patch_diff_events(id) ON DELETE CASCADE,
-    finding_kind         TEXT NOT NULL CHECK (finding_kind IN ('added_guard','weakened_check','removed_guard','new_sink_regression','schema_drift','iam_widening','manifest_exposure','caller_callee_1_2_hop')),
+    finding_kind         TEXT NOT NULL CHECK (finding_kind IN ('added_guard','weakened_check','removed_guard','new_sink_regression','schema_drift','iam_widening','manifest_exposure','extension_manifest_widening','caller_callee_1_2_hop')),
     domain_kind          TEXT NOT NULL,
     language             TEXT NOT NULL DEFAULT '',
     file_path            TEXT NOT NULL DEFAULT '',
@@ -2220,3 +2220,43 @@ CREATE TABLE IF NOT EXISTS asset_tech_sbom (
     UNIQUE (task_id, domain, ecosystem, product, version)
 );
 CREATE INDEX IF NOT EXISTS idx_asset_tech_sbom_task ON asset_tech_sbom(task_id, observed_at DESC);
+
+-- Idempotent CHECK constraint evolution for existing databases.
+DO $$
+DECLARE
+    c RECORD;
+BEGIN
+    FOR c IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'patch_watch_sources'::regclass
+          AND contype = 'c'
+          AND (
+              pg_get_constraintdef(oid) LIKE '%domain_kind%'
+              OR pg_get_constraintdef(oid) LIKE '%source_type%'
+          )
+    LOOP
+        EXECUTE format('ALTER TABLE patch_watch_sources DROP CONSTRAINT IF EXISTS %I', c.conname);
+    END LOOP;
+
+    ALTER TABLE patch_watch_sources
+        ADD CONSTRAINT patch_watch_sources_domain_kind_check
+        CHECK (domain_kind IN ('web_plugin','js_bundle','api_schema','cloud_iac','k8s','android_apk','browser_extension','git_repo'));
+    ALTER TABLE patch_watch_sources
+        ADD CONSTRAINT patch_watch_sources_source_type_check
+        CHECK (source_type IN ('git','npm','pypi','wp_plugin','composer','maven','gomod','cargo','js_sourcemap','openapi','graphql','proto','iac_helm','container_digest','apk','browser_extension','cloud_iam','k8s_cluster','web_target'));
+
+    FOR c IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'patch_semantic_findings'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%finding_kind%'
+    LOOP
+        EXECUTE format('ALTER TABLE patch_semantic_findings DROP CONSTRAINT IF EXISTS %I', c.conname);
+    END LOOP;
+
+    ALTER TABLE patch_semantic_findings
+        ADD CONSTRAINT patch_semantic_findings_finding_kind_check
+        CHECK (finding_kind IN ('added_guard','weakened_check','removed_guard','new_sink_regression','schema_drift','iam_widening','manifest_exposure','extension_manifest_widening','caller_callee_1_2_hop'));
+END $$;

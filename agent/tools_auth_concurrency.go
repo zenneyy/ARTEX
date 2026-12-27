@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -109,17 +110,23 @@ func extractEndpointURLsFromFile(path string) ([]string, error) {
 	return out, nil
 }
 
-// resolveSkillScript locates an absolute script path either from current directory,
-// parent directory, ARTEX_SKILLS_PATH, or /app container path so WorkingDir changes never break relative lookups.
+// resolveSkillScript locates an absolute script path via configured skillDir (config.SkillDir()),
+// ARTEX_SKILLS_PATH, relative CWD/parent paths, or /app container path so non-Docker installs never break.
 func resolveSkillScript(parts ...string) string {
-	candidates := []string{
+	var candidates []string
+	if len(parts) > 1 && parts[0] == "skills" {
+		if cfgDir := strings.TrimSpace(config.SkillDir()); cfgDir != "" {
+			candidates = append(candidates, filepath.Join(append([]string{cfgDir}, parts[1:]...)...))
+		}
+		if envPath := strings.TrimSpace(os.Getenv("ARTEX_SKILLS_PATH")); envPath != "" {
+			candidates = append(candidates, filepath.Join(append([]string{envPath}, parts[1:]...)...))
+		}
+	}
+	candidates = append(candidates,
 		filepath.Join(parts...),
 		filepath.Join(append([]string{".."}, parts...)...),
 		filepath.Join(append([]string{"/app"}, parts...)...),
-	}
-	if envPath := os.Getenv("ARTEX_SKILLS_PATH"); envPath != "" && len(parts) > 1 && parts[0] == "skills" {
-		candidates = append(candidates, filepath.Join(append([]string{envPath}, parts[1:]...)...))
-	}
+	)
 	for _, cand := range candidates {
 		if _, err := os.Stat(cand); err == nil {
 			if abs, aerr := filepath.Abs(cand); aerr == nil {

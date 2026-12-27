@@ -23,8 +23,9 @@ if _COMMON_DIR not in sys.path:
     sys.path.insert(0, _COMMON_DIR)
 from artex_guard import (
     check_ssrf_url as _shared_check_ssrf_url,
-    ScopedRedirectHandler as _SharedRedirectHandler,
+    default_user_agent as _default_ua,
     enforce_program_profile as _enforce_program_profile,
+    guarded_urlopen as _guarded_urlopen,
 )
 
 def _build_ssl_context(insecure: bool = False):
@@ -55,9 +56,8 @@ def _is_blocked_metadata(url_str: str) -> bool:
         return True
 
 CTX = _build_ssl_context(False)
-# 不要在脚本里写死可读标记：UA 会出现在目标的访问日志里。
-# 需要指定 UA 时用环境变量 RECON_UA；缺省值必须中性、不含产品/能力名。
-UA = os.environ.get("RECON_UA") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+# Never embed product markers in User-Agent; honour RECON_UA / ARTEX_OPSEC_USER_AGENT.
+UA = os.environ.get("RECON_UA") or _default_ua()
 SKIP_EXT = re.compile(r'\.(css|png|jpe?g|gif|svg|ico|woff2?|ttf|pdf|zip|mp4|webp|js)(\?|$)', re.I)
 API_HINT = re.compile(r'/(?:api|rest|service|ajax|action|do|rpc|graphql|v\d|admin|backend)\b', re.I)
 
@@ -65,13 +65,8 @@ def fetch(url, cookie):
     h = {"User-Agent": UA}
     if cookie: h["Cookie"] = cookie
     try:
-        _enforce_program_profile(url, method="GET")
-        _shared_check_ssrf_url(url)
-        opener = urllib.request.build_opener(
-            _SharedRedirectHandler(),
-            urllib.request.HTTPSHandler(context=CTX),
-        )
-        with opener.open(urllib.request.Request(url, headers=h), timeout=20) as r:
+        req = urllib.request.Request(url, headers=h)
+        with _guarded_urlopen(req, timeout=20, context=CTX, method="GET") as r:
             ct = r.headers.get("Content-Type", "")
             if "html" not in ct and "xml" not in ct: return "", ct
             return r.read().decode("utf-8", "ignore"), ct

@@ -383,7 +383,7 @@ func (m *Manager) acmeClient(ctx context.Context, cfg ACMEConfig) (*lego.Client,
 	if cfg.Staging {
 		config.CADirURL = lego.DirectoryURLLetsEncryptStaging
 	}
-	config.UserAgent = "pojun-tls"
+	config.UserAgent = "artex-tls"
 	client, err := lego.NewClient(config)
 	if err != nil {
 		return nil, err

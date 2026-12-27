@@ -162,7 +162,7 @@ privilege=$9,path=$10,note=$11,credential_id=$12,updated_at=now(),last_error='' 
 func probeCommandToken() string {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
-	return "pojun_probe_" + hex.EncodeToString(b)
+	return "chk_" + hex.EncodeToString(b)
 }
 
 // probeOne runs a unique echo through the shell and records the outcome. HTTP 2xx

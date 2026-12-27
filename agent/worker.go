@@ -88,6 +88,13 @@ type Worker struct {
 	// extraTools are host-provided tools (e.g. traffic query, oast) appended to
 	// the worker's graph write-back tools.
 	extraTools []actool.CoreTool
+	// Role-aware config resolvers evaluated per intent execution for specialist
+	// agents (worker_recon, worker_bypass, worker_chaining, worker_extension, etc.).
+	windowForRoleFn       func(agentKey string) int
+	nonStreamingForRoleFn func(agentKey string) bool
+	visionForRoleFn       func(agentKey string) bool
+	maxTokensForRoleFn    func(agentKey string) int
+	webSearchForRoleFn    func(agentKey string) WebSearchOpts
 	// injectConstraints resolves whether this task's operation constraints get
 	// injected into the worker system prompt. Read per run so the settings toggle
 	// takes effect without rebuilding the agent. nil = inject (default).
@@ -246,6 +253,81 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 }
 
 func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
+
+// SetCompactionWindowForRole wires a role-aware compaction window resolver for specialists.
+func (w *Worker) SetCompactionWindowForRole(fn func(string) int) { w.windowForRoleFn = fn }
+
+// SetNonStreamingForRole wires a role-aware non-streaming resolver for specialists.
+func (w *Worker) SetNonStreamingForRole(fn func(string) bool) { w.nonStreamingForRoleFn = fn }
+
+// SetVisionForRole wires a role-aware vision resolver for specialists.
+func (w *Worker) SetVisionForRole(fn func(string) bool) { w.visionForRoleFn = fn }
+
+// SetMaxTokensForRole wires a role-aware max_tokens resolver for specialists.
+func (w *Worker) SetMaxTokensForRole(fn func(string) int) { w.maxTokensForRoleFn = fn }
+
+// SetWebSearchForRole wires a role-aware web_search resolver for specialists.
+func (w *Worker) SetWebSearchForRole(fn func(string) WebSearchOpts) { w.webSearchForRoleFn = fn }
+
+type agentKeyCtxKey struct{}
+
+// WithAgentKey attaches the concrete executing agent/specialist key (e.g. "worker_bypass")
+// to ctx so dynamic task LLM routers resolve per-specialist profile & effort bindings.
+func WithAgentKey(ctx context.Context, key string) context.Context {
+	k := strings.TrimSpace(key)
+	if ctx == nil || k == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, agentKeyCtxKey{}, k)
+}
+
+// AgentKeyFromContext returns the executing agent/specialist key carried on ctx, if any.
+func AgentKeyFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(agentKeyCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func (w *Worker) compactionWindowFor(agentKey string) int {
+	if w.windowForRoleFn != nil && strings.TrimSpace(agentKey) != "" {
+		if win := w.windowForRoleFn(agentKey); win > 0 {
+			return win
+		}
+	}
+	return w.compactionWindow()
+}
+
+func (w *Worker) nonStreamingFor(agentKey string) bool {
+	if w.nonStreamingForRoleFn != nil && strings.TrimSpace(agentKey) != "" {
+		return w.nonStreamingForRoleFn(agentKey)
+	}
+	return w.nonStreaming()
+}
+
+func (w *Worker) visionFor(agentKey string) bool {
+	if w.visionForRoleFn != nil && strings.TrimSpace(agentKey) != "" {
+		return w.visionForRoleFn(agentKey)
+	}
+	return w.vision()
+}
+
+func (w *Worker) maxTokensFor(agentKey string) int {
+	if w.maxTokensForRoleFn != nil && strings.TrimSpace(agentKey) != "" {
+		return w.maxTokensForRoleFn(agentKey)
+	}
+	return w.maxTokens()
+}
+
+func (w *Worker) webSearchFor(agentKey string) WebSearchOpts {
+	if w.webSearchForRoleFn != nil && strings.TrimSpace(agentKey) != "" {
+		return w.webSearchForRoleFn(agentKey)
+	}
+	return w.webSearch
+}
 
 func (w *Worker) compactionWindow() int {
 	if w.windowFn != nil {
@@ -595,6 +677,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if role != RoleGeneral {
 		agentKey = string("worker_" + role)
 	}
+	ctx = WithAgentKey(ctx, agentKey)
+	effVision := w.visionFor(agentKey)
+	effWebSearch := w.webSearchFor(agentKey)
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
 	defer cleanup()
 
@@ -608,7 +693,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	tsx.SetRunDir(runDir)
 	tsx.SetEgressProxy(w.proxyAddr, w.proxyCACert)
-	tsx.SetVision(w.vision())
+	tsx.SetVision(effVision)
 	tsx.SetProgramProfile(w.programProfile)
 	tsx.SetArtifactRecorder(w.artifactRecorder)
 	tsx.SetTaskCredentialResolver(w.taskCredResolver)
@@ -624,7 +709,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.taskAuthBlock != "" {
 		sysBody += w.taskAuthBlock
 	}
-	if w.vision() {
+	if effVision {
 		sysBody += visionGuidance
 	}
 	sysBody += artifactGuidance
@@ -683,14 +768,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
-		EnableWebSearch:       w.webSearch.Enabled,
-		WebSearchBackend:      w.webSearch.Backend,
-		BraveSearchAPIKey:     w.webSearch.BraveKey,
-		TavilySearchAPIKey:    w.webSearch.TavilyKey,
-		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
-		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
-		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
-		WebSearchProxy:        w.webSearch.Proxy,
+		EnableWebSearch:       effWebSearch.Enabled,
+		WebSearchBackend:      effWebSearch.Backend,
+		BraveSearchAPIKey:     effWebSearch.BraveKey,
+		TavilySearchAPIKey:    effWebSearch.TavilyKey,
+		DeepSeekSearchBaseURL: effWebSearch.DeepSeekBaseURL,
+		DeepSeekSearchAPIKey:  effWebSearch.DeepSeekAPIKey,
+		DeepSeekSearchModel:   effWebSearch.DeepSeekModel,
+		WebSearchProxy:        effWebSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
 		BashEnv:    workerBashEnv(taskID, effectiveProxyURLForTask(w.proxyAddr, w.proxyAuthAddr, taskID), w.proxyCACert),
 		WorkingDir: runDir,
@@ -705,10 +790,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. 截断上限用 SDK 默认(30000 字符)。
 		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
+		Compaction:    compactionConfig(w.compactionWindowFor(agentKey)), // long tool-heavy runs stay within the window
 		Todos:         actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
-		NonStreaming:  w.nonStreaming(),                       // 该 profile 选非流式时走 Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = 不发上限,由服务端默认值决定
+		NonStreaming:  w.nonStreamingFor(agentKey),            // 该 profile 选非流式时走 Provider.Complete
+		MaxTokens:     w.maxTokensFor(agentKey),               // 0 = 不发上限,由服务端默认值决定
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = wrapToolLog(hooks, KindWorker, fmt.Sprintf("%s · #%d", name, intent.ID))

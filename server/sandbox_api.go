@@ -424,7 +424,11 @@ func (s *Server) sandboxVerify(w http.ResponseWriter, r *http.Request) {
 				Transport: &http.Transport{Proxy: http.ProxyURL(pu)},
 				Timeout:   2 * time.Second,
 			}
-			resp, rerr := hc.Get("http://127.0.0.1:8787/api/health")
+			ctrlPort := 8787
+			if ports := s.activeControlPorts(); len(ports) > 0 && ports[0] > 0 {
+				ctrlPort = ports[0]
+			}
+			resp, rerr := hc.Get(fmt.Sprintf("http://127.0.0.1:%d/api/health", ctrlPort))
 			got407 := false
 			code := 0
 			if rerr == nil {

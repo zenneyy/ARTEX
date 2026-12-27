@@ -106,11 +106,10 @@ var identityPresets = []IdentityProfile{
 	},
 }
 
-	var targetLastIdx = map[int64]int{}
-
 var (
 	targetProfileMu  sync.RWMutex
 	targetProfileIdx = map[string]int{}
+	taskLastIdx      = map[int64]int{}
 )
 
 func targetProfileKey(taskID int64, host string) string {
@@ -118,16 +117,14 @@ func targetProfileKey(taskID int64, host string) string {
 }
 
 // ActiveProfileForTarget returns the currently selected IdentityProfile for (taskID, host),
-// preserving strict per-host isolation when host is non-empty and falling back to the
-// task's most recently rotated preset when host is empty (e.g. Bash/Python child envs).
+// preserving strict per-host and per-task isolation while letting empty-host child calls
+// inherit the task's latest rotated preset.
 func ActiveProfileForTarget(taskID int64, host string) IdentityProfile {
 	normHost := strings.ToLower(strings.TrimSpace(host))
 	targetProfileMu.RLock()
 	idx, ok := targetProfileIdx[targetProfileKey(taskID, normHost)]
-	if !ok && normHost == "" && taskID > 0 {
-		if lastIdx, lok := targetLastIdx[taskID]; lok {
-			idx = lastIdx
-		}
+	if !ok && normHost == "" {
+		idx = taskLastIdx[taskID]
 	}
 	targetProfileMu.RUnlock()
 	if idx < 0 || idx >= len(identityPresets) {
@@ -137,15 +134,13 @@ func ActiveProfileForTarget(taskID int64, host string) IdentityProfile {
 }
 
 // RotateTargetProfile advances (taskID, host) to the next coherent header/TLS preset and returns it,
-// without mutating other explicit host keys.
+// without mutating other explicit host keys or leaking across tasks.
 func RotateTargetProfile(taskID int64, host string) IdentityProfile {
 	k := targetProfileKey(taskID, host)
 	targetProfileMu.Lock()
 	next := (targetProfileIdx[k] + 1) % len(identityPresets)
 	targetProfileIdx[k] = next
-	if taskID > 0 {
-		targetLastIdx[taskID] = next
-	}
+	taskLastIdx[taskID] = next
 	targetProfileMu.Unlock()
 	return identityPresets[next]
 }
@@ -817,7 +812,9 @@ func SensitiveEnvKey(key string) bool {
 		return false
 	}
 	switch k {
-	case "POJUN_PG_DSN", "POJUN_VAULT_KEY", "POJUN_JWT_KEY",
+	case "ARTEX_PG_DSN", "ARTEX_VAULT_KEY", "ARTEX_JWT_KEY", "ARTEX_MARKER_HMAC_KEY",
+		"ARTEX_RUNNER_TOKEN", "ARTEX_ADMIN_PASSWORD", "ARTEX_SETUP_TOKEN",
+		"POJUN_PG_DSN", "POJUN_VAULT_KEY", "POJUN_JWT_KEY",
 		"PGPASSWORD", "DATABASE_URL",
 		"GITHUB_TOKEN", "GH_TOKEN", "FOFA_KEY",
 		"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",

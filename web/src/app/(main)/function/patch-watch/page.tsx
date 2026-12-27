@@ -141,6 +141,16 @@ export default function PatchWatchPage() {
     }
   }
 
+  async function onDraftEvent(id: number) {
+    try {
+      await api.draftPatchDiffEvent(id, execTargetURL.trim());
+      toast.success("已生成 Draft A / Draft B 验证草案");
+      await onSelectEvent(id);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "生成草案失败");
+    }
+  }
+
   async function onExecuteEvent(id: number) {
     if (!execTargetURL.trim()) {
       toast.error("请填写授权目标 URL");
@@ -259,6 +269,7 @@ export default function PatchWatchPage() {
                       <SelectItem value="cloud_iac">Cloud / IAM / IaC</SelectItem>
                       <SelectItem value="k8s">Kubernetes 清单</SelectItem>
                       <SelectItem value="android_apk">Android APK</SelectItem>
+                      <SelectItem value="browser_extension">浏览器扩展 (CRX/XPI)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -270,11 +281,19 @@ export default function PatchWatchPage() {
                       <SelectItem value="git">git</SelectItem>
                       <SelectItem value="web_target">web_target</SelectItem>
                       <SelectItem value="js_sourcemap">js_sourcemap</SelectItem>
+                      <SelectItem value="npm">npm</SelectItem>
+                      <SelectItem value="pypi">pypi</SelectItem>
+                      <SelectItem value="wp_plugin">wp_plugin</SelectItem>
+                      <SelectItem value="composer">composer</SelectItem>
+                      <SelectItem value="maven">maven</SelectItem>
+                      <SelectItem value="gomod">gomod</SelectItem>
+                      <SelectItem value="cargo">cargo</SelectItem>
                       <SelectItem value="openapi">openapi</SelectItem>
                       <SelectItem value="graphql">graphql</SelectItem>
                       <SelectItem value="k8s_cluster">k8s_cluster</SelectItem>
                       <SelectItem value="cloud_iam">cloud_iam</SelectItem>
                       <SelectItem value="apk">apk</SelectItem>
+                      <SelectItem value="browser_extension">browser_extension</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -466,6 +485,9 @@ export default function PatchWatchPage() {
                         </SelectContent>
                       </Select>
                     </div>
+                    <Button variant="outline" onClick={() => void onDraftEvent(selectedDetail.event.id)}>
+                      <GitCompare className="mr-1 size-4" /> 生成 Draft A/B
+                    </Button>
                     <Button onClick={() => void onExecuteEvent(selectedDetail.event.id)}>
                       <Play className="mr-1 size-4" /> 执行闭环验证
                     </Button>
@@ -528,6 +550,7 @@ export default function PatchWatchPage() {
                       <SelectItem value="cloud_iac">cloud_iac (Terraform/IAM)</SelectItem>
                       <SelectItem value="k8s">k8s (YAML)</SelectItem>
                       <SelectItem value="android_apk">android_apk (.apk/.aab/Manifest)</SelectItem>
+                      <SelectItem value="browser_extension">browser_extension (.crx/.xpi/manifest.json)</SelectItem>
                     </SelectContent>
                   </Select>
                 </div>
@@ -589,6 +612,7 @@ export default function PatchWatchPage() {
                     <SelectItem value="cloud_iac">Cloud IaC / IAM / K8s</SelectItem>
                     <SelectItem value="api_schema">API Schema</SelectItem>
                     <SelectItem value="android_apk">Android APK</SelectItem>
+                    <SelectItem value="browser_extension">浏览器扩展 (CRX/XPI)</SelectItem>
                   </SelectContent>
                 </Select>
                 <Button onClick={() => void onRunAdhocDiff()}>分析 Delta & 生成草案</Button>

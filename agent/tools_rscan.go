@@ -527,6 +527,21 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 			}
 
 			// 7. Auto-Ingest Discovered Endpoints into ARTEX Asset Graph
+			if t.taskID > 0 && report.Summary.BlockedRequests > 0 {
+				rHost := extractHostFromRawURL(in.Target)
+				if rHost == "" {
+					rHost = strings.TrimSpace(in.Target)
+				}
+				RecordTargetGuardSignal(t.taskID, rHost, 403, FailWAFBlock, 0, fmt.Sprintf("web_rscan blocked_requests=%d", report.Summary.BlockedRequests))
+				GetTaskBlackboard(t.taskID).RecordAttemptOutcome(AttemptOutcome{
+					Host:            rHost,
+					EndpointPattern: in.Target,
+					ToolName:        "web_rscan",
+					Class:           FailWAFBlock,
+					Success:         false,
+					ErrorSample:     fmt.Sprintf("rscan reported %d blocked requests", report.Summary.BlockedRequests),
+				})
+			}
 			registeredAssets := 0
 			if len(report.Findings) > 0 && t.as != nil {
 				assetItems := make([]map[string]any, 0, len(report.Findings))

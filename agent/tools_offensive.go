@@ -116,6 +116,9 @@ func resolveSessionProxyURL(routeThroughBurp *bool) string {
 		}
 		return defaultBurpProxyURL()
 	}
+	if cfg := ResolveBurpConfig(); cfg.ProxyURL != "" && (cfg.Enabled || cfg.AutoChain) {
+		return cfg.ProxyURL
+	}
 	if v := strings.TrimSpace(os.Getenv("BURP_PROXY_URL")); v != "" {
 		return v
 	}
@@ -3468,6 +3471,20 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				rawBody := string(body)
 				bodyStr := strings.ToLower(rawBody)
 
+				hdrFlat := make(map[string]string, len(respHeaders))
+				for hk, hv := range respHeaders {
+					if len(hv) > 0 {
+						hdrFlat[hk] = hv[0]
+					}
+				}
+				preFC := ClassifyFailureCatchAll(resp.StatusCode, hdrFlat, rawBody, resp.StatusCode >= 400)
+				if preFC.Class == FailHumanChallenge && t.taskID > 0 {
+					if clr := t.maybeTriggerHumanClearance(ctx, targetURL, resp.StatusCode, preFC, true); clr != nil && clr.Resolved {
+						mutations = append(mutations, p)
+						continue
+					}
+				}
+
 				if resp.StatusCode == 429 {
 					fHost := extractHostFromRawURL(targetURL)
 					authLocked := RecordTargetGuardSignal(t.taskID, targetURL, 429, FailRateLimited, 0, rawBody)
@@ -3535,6 +3552,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					}
 					if wafWavesUsed >= 2 && !authLocked {
 						_ = opsec.RotateTargetProfile(t.taskID, fHost)
+						_ = triggerEgressRotate(t.taskID, fHost, string(fc.Class))
 					}
 					vendor := fc.WAFVendor
 					if wafWavesUsed > 3 && vendor != "generic" {

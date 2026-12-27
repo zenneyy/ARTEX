@@ -22,9 +22,12 @@ import (
 // (→planner) or direct high-priority intents (→frontier). It does NOT run the
 // autonomous intent-generation loop (that is the planner's job).
 type MainAgent struct {
-	findingRecorder FindingRecorder
-	findingAuditor  FindingAuditor
-	primitiveStore  *db.PrimitiveStore
+	findingRecorder  FindingRecorder
+	findingAuditor   FindingAuditor
+	artifactRecorder ArtifactRecorder
+	taskCredResolver TaskCredentialResolver
+	enrich           EnrichTrigger
+	primitiveStore   *db.PrimitiveStore
 	prov            llm.Provider
 	model           string
 	tx              *transcript.Store                      // raw LLM conversation persistence (nil = off)
@@ -77,6 +80,15 @@ func (m *MainAgent) maxTokens() int {
 func NewMainAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *MainAgent {
 	return &MainAgent{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns}
 }
+
+// SetArtifactRecorder injects the host-backed evidence artifact recorder into MainAgent.
+func (m *MainAgent) SetArtifactRecorder(r ArtifactRecorder) { m.artifactRecorder = r }
+
+// SetTaskCredentialResolver injects the task credential pool resolver into MainAgent.
+func (m *MainAgent) SetTaskCredentialResolver(r TaskCredentialResolver) { m.taskCredResolver = r }
+
+// SetEnrich attaches the async DNS/HTTP asset enricher into MainAgent.
+func (m *MainAgent) SetEnrich(e EnrichTrigger) { m.enrich = e }
 
 // SetPrimitiveStore wires the persistent PostgreSQL primitive store for task CRS runtimes.
 func (m *MainAgent) SetPrimitiveStore(ps *db.PrimitiveStore) { m.primitiveStore = ps }
@@ -153,6 +165,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx := NewToolSet(ts, "human")
 	tsx.SetFindingRecorder(m.findingRecorder)
 	tsx.SetFindingAuditor(m.findingAuditor)
+	tsx.SetArtifactRecorder(m.artifactRecorder)
+	tsx.SetTaskCredentialResolver(m.taskCredResolver)
+	tsx.SetEnrich(m.enrich)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}

@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/opsec"
 
 	"github.com/miekg/dns"
 	"github.com/projectdiscovery/dnsx/libs/dnsx"
@@ -330,7 +331,7 @@ func (e *Engine) doHTTPWithGate(id int64, rawURL string, gate func(rawURL string
 	if err != nil {
 		return
 	}
-	req.Header.Set("User-Agent", "artex-enrich/1.0")
+	req.Header.Set("User-Agent", opsec.DefaultUserAgent)
 	e.gateMu.RLock()
 	cli := e.client
 	e.gateMu.RUnlock()

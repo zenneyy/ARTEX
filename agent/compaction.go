@@ -33,12 +33,15 @@ import (
 
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
-	prov     llm.Provider
-	model    string
-	params   coldParams
-	n, m     int           // minor / major thresholds (§7 N=20, M=8)
-	cooldown time.Duration // min gap between compactions per task (§7 60s)
-	maxDur   time.Duration // hard cap on one background compaction
+	prov       llm.Provider
+	model      string
+	params     coldParams
+	n, m       int           // minor / major thresholds (§7 N=20, M=8)
+	cooldown   time.Duration // min gap between compactions per task (§7 60s)
+	maxDur     time.Duration // hard cap on one background compaction
+	maxTokens  int
+	maxMembers int
+	dynCfgFn   func() (maxTokens, timeoutSeconds, maxMembers int)
 
 	mu      sync.Mutex
 	running map[int64]bool
@@ -49,16 +52,51 @@ type Compactor struct {
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
 func NewCompactor(prov llm.Provider, model string) *Compactor {
 	return &Compactor{
-		prov:     prov,
-		model:    model,
-		params:   defaultColdParams(),
-		n:        20,
-		m:        8,
-		cooldown: 60 * time.Second,
-		maxDur:   5 * time.Minute,
-		running:  map[int64]bool{},
-		lastRun:  map[int64]time.Time{},
+		prov:       prov,
+		model:      model,
+		params:     defaultColdParams(),
+		n:          20,
+		m:          8,
+		cooldown:   60 * time.Second,
+		maxDur:     20 * time.Minute,
+		maxTokens:  32768,
+		maxMembers: 9,
+		running:    map[int64]bool{},
+		lastRun:    map[int64]time.Time{},
 	}
+}
+
+// SetDynamicConfig wires a live resolver returning (maxTokens, timeoutSeconds, maxMembers).
+func (c *Compactor) SetDynamicConfig(fn func() (maxTokens, timeoutSeconds, maxMembers int)) *Compactor {
+	if c != nil {
+		c.dynCfgFn = fn
+	}
+	return c
+}
+
+func (c *Compactor) effectiveLimits() (maxTokens int, dur time.Duration, maxMembers int) {
+	maxTokens = c.maxTokens
+	if maxTokens <= 0 {
+		maxTokens = 32768
+	}
+	dur = c.maxDur
+	if dur <= 0 {
+		dur = 20 * time.Minute
+	}
+	maxMembers = c.maxMembers
+	if c != nil && c.dynCfgFn != nil {
+		t, ts, mm := c.dynCfgFn()
+		if t > 0 {
+			maxTokens = t
+		}
+		if ts > 0 {
+			dur = time.Duration(ts) * time.Second
+		}
+		if mm > 0 {
+			maxMembers = mm
+		}
+	}
+	return maxTokens, dur, maxMembers
 }
 
 // OnPlannerRound is the single entry the planner calls each wake-up. It bumps the
@@ -84,7 +122,8 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 	}
 	go func() {
 		defer c.finish(ts.ID())
-		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.maxDur)
+		_, dur, _ := c.effectiveLimits()
+		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), dur)
 		defer cancel()
 		// 压缩是裸 provider 调用（compress 里直接 prov.Complete），不经过 agentcore
 		// 的会话循环，所以 ctx 上没有 session id；按 session-id 头做提示缓存/粘性
@@ -253,7 +292,48 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 // liveness recheck (§ concurrency): between grouping and write the graph may have
 // changed, so any member that has since gone hot (revived) is dropped from the
 // covers set. If the block dissolves below K it is skipped.
+// foldBlock compresses one block (splitting blocks exceeding compaction_max_members into balanced chunks)
+// and writes its digest — with a commit-time liveness recheck (§ concurrency).
 func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+	_, _, maxMembers := c.effectiveLimits()
+	chunks := splitBlockByMaxMembers(b, maxMembers, c.params.K)
+	for _, chunk := range chunks {
+		c.foldSingleBlock(ctx, ts, g, chunk, nodeByID, cvers, generation)
+	}
+}
+
+func splitBlockByMaxMembers(b block, maxMembers, minK int) []block {
+	if maxMembers <= 0 || len(b.Members) <= maxMembers {
+		return []block{b}
+	}
+	if minK < 2 {
+		minK = 2
+	}
+	if maxMembers < minK {
+		maxMembers = minK
+	}
+	var out []block
+	for i := 0; i < len(b.Members); i += maxMembers {
+		end := i + maxMembers
+		if end > len(b.Members) {
+			end = len(b.Members)
+		}
+		if len(b.Members)-end > 0 && len(b.Members)-end < minK {
+			// Balance tail so the last chunk also satisfies >= K without singletons.
+			end = len(b.Members) - minK
+			if end <= i {
+				end = len(b.Members)
+			}
+		}
+		sub := make([]int64, end-i)
+		copy(sub, b.Members[i:end])
+		out = append(out, block{Members: sub, Anchors: b.Anchors})
+		i = end - maxMembers // loop increment adds maxMembers -> next index is end
+	}
+	return out
+}
+
+func (c *Compactor) foldSingleBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
 		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
@@ -535,10 +615,14 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 // compress runs the §4 body LLM call on one block. Uses the same model the agent
 // runs on; thinking disabled (a pure summarization step).
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
+	maxTokens, _, _ := c.effectiveLimits()
+	if maxTokens <= 0 {
+		maxTokens = 32768
+	}
 	req := llm.CompletionRequest{
 		System:    []string{compressionSystemPrompt},
 		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
-		MaxTokens: 1500,
+		MaxTokens: maxTokens,
 		Thinking:  "disabled",
 	}
 	msg, _, _, err := c.prov.Complete(ctx, req)

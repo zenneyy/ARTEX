@@ -614,23 +614,34 @@ func (s *Server) runTaskConversationTurn(ctx context.Context, c *db.Conversation
 		return errors.New("任务已结束，任务绑定会话不能继续发送；如需继续请先恢复任务")
 	}
 	var compStore *db.CompanyStore
+	var progProf *db.ProgramProfile
 	if s.m.assets != nil {
 		compStore = s.m.assets.Companies()
 	}
+	if s.m.pg != nil {
+		if p, found, err := s.m.pg.GetTaskProgramProfile(t.ID); err == nil && found {
+			progProf = p
+		}
+	}
 	sessionID := fmt.Sprintf("exp%d-%s-%d", t.Store.ID(), c.AgentKey, c.ID)
 	spec := agent.TaskChatSpec{
-		TaskID:         taskID,
-		Goal:           t.Goal,
-		Store:          t.Store,
-		Assets:         s.m.assets,
-		Companies:      compStore,
-		FindingAuditor: s.m.pg,
-		WorkDir:        filepath.Join(s.m.dir, "sessions", s.convBusyKey(c.ID)),
-		SessionID:      sessionID,
-		KillWork:       s.engine.KillWork,
-		SteerWork:      s.engine.SteerWork,
-		Notify:         t.Notify,
-		NotifyHint:     t.NotifyHint,
+		TaskID:             taskID,
+		Goal:               t.Goal,
+		Store:              t.Store,
+		Assets:             s.m.assets,
+		Companies:          compStore,
+		PrimitiveStore:     s.m.PrimitiveStore(),
+		ProgramProfile:     progProf,
+		FindingRecorder:    s.evidenceStore(),
+		FindingAuditor:     s.m.pg,
+		ArtifactRecorder:   s,
+		CredentialResolver: s,
+		WorkDir:            filepath.Join(s.m.dir, "sessions", s.convBusyKey(c.ID)),
+		SessionID:          sessionID,
+		KillWork:           s.engine.KillWork,
+		SteerWork:          s.engine.SteerWork,
+		Notify:             t.Notify,
+		NotifyHint:         t.NotifyHint,
 	}
 	_, err := ca.ChatInTask(ctx, c.AgentKey, spec, msg, maxTurns, maxDuration, webSearch, emit)
 	return err

@@ -479,7 +479,7 @@ def action_download_and_prepare(
         safe_name += ".apk"
     local_path = out_p / safe_name
 
-    req = urllib.request.Request(url, headers={"User-Agent": "ARTEX-AndroidProvisioner/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"})
     total = 0
     with _safe_urlopen(req, timeout=90, allow_internal=allow_internal) as resp, open(local_path, "wb") as fh:
         while True:

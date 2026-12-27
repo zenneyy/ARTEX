@@ -339,7 +339,7 @@ export default function ClashNodesPage() {
         outbound:
           r.status.outbound ||
           outbound ||
-          (mode === "load-balance" || mode === "url-test" || mode === "fallback" ? "POJUN-AUTO" : ""),
+          (mode === "load-balance" || mode === "url-test" || mode === "fallback" ? "ARTEX-AUTO" : ""),
         nodes: r.status.nodes?.length ? r.status.nodes : nodesArr,
         at: new Date().toISOString(),
       };
@@ -354,6 +354,19 @@ export default function ClashNodesPage() {
       load();
     } catch (e) {
       toast.error("启动失败: " + String(e), { duration: 10000 });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const switchNode = async (nodeName: string) => {
+    setBusy(true);
+    try {
+      const r = await api.proxyPoolMihomoSwitch({ node: nodeName });
+      toast.success(r.switched_to ? `已切换至节点 ${r.switched_to}` : `已切换节点 ${nodeName}`);
+      load();
+    } catch (e) {
+      toast.error("切换节点失败: " + String(e));
     } finally {
       setBusy(false);
     }
@@ -625,6 +638,22 @@ export default function ClashNodesPage() {
                               className={"size-3.5" + (testingOne === n.name ? " animate-pulse" : "")}
                             />
                           </Button>
+                          {status?.running && !active && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              className="h-7 px-2 text-xs"
+                              title="实时切换到此节点"
+                              disabled={busy || testing}
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                void switchNode(n.name);
+                              }}
+                            >
+                              切换
+                            </Button>
+                          )}
                         </label>
                       );
                     })

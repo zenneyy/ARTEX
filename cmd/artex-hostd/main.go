@@ -173,7 +173,7 @@ func firstNonEmpty(vals ...string) string {
 
 // runCheck 不启动服务,只报告环境是否满足安装条件——供部署脚本与排障用。
 func runCheck(socketPath, group string, mgr hostd.PkgMgr) {
-	fmt.Printf("pojun-hostd %s\n", version)
+	fmt.Printf("artex-hostd %s\n", version)
 	fmt.Printf("euid        : %d (需要 0)\n", os.Geteuid())
 	fmt.Printf("pkg_mgr     : %q (apt/dnf 用于系统源工具)\n", string(mgr))
 	fmt.Printf("socket      : %s\n", socketPath)

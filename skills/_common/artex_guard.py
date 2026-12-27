@@ -9,6 +9,7 @@ shared across all ARTEX Python scanners, fuzzers, and crawlers.
 
 import ipaddress
 import os
+import random
 import re
 import socket
 import sys
@@ -17,6 +18,117 @@ import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse
+
+DEFAULT_OPSEC_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def default_user_agent() -> str:
+    ua = (os.environ.get("ARTEX_OPSEC_USER_AGENT") or "").strip()
+    return ua if ua else DEFAULT_OPSEC_USER_AGENT
+
+
+def stealth_config() -> dict:
+    mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
+    def _int_env(k: str, dflt: int) -> int:
+        try:
+            return int(os.environ.get(k) or dflt)
+        except Exception:
+            return dflt
+    def _float_env(k: str, dflt: float) -> float:
+        try:
+            return float(os.environ.get(k) or dflt)
+        except Exception:
+            return dflt
+    return {
+        "mode": mode,
+        "max_concurrent": max(0, _int_env("ARTEX_STEALTH_MAX_CONCURRENT", 0)),
+        "max_rps": max(0.0, _float_env("ARTEX_STEALTH_MAX_RPS", 0.0)),
+        "jitter_pct": max(0, _int_env("ARTEX_STEALTH_JITTER_PCT", 0)),
+        "backoff_min_ms": max(100, _int_env("ARTEX_STEALTH_BACKOFF_MIN_MS", 250)),
+        "backoff_max_ms": max(500, _int_env("ARTEX_STEALTH_BACKOFF_MAX_MS", 10000)),
+        "ban_guard": (os.environ.get("ARTEX_TARGET_BAN_GUARD") or "1").strip() not in ("0", "false", "False"),
+        "aimd_min_rps": max(0.05, _float_env("ARTEX_TARGET_AIMD_MIN_RPS", 0.5)),
+        "pause_sec": max(1, _int_env("ARTEX_TARGET_PAUSE_SEC", 15)),
+    }
+
+
+_TARGET_GUARD_LOCK = threading.Lock()
+_TARGET_GUARD_STATE: dict[str, dict] = {}
+
+
+def wait_target_guard(raw_url_or_host: str) -> None:
+    cfg = stealth_config()
+    host = (urlparse(raw_url_or_host).hostname if "://" in str(raw_url_or_host) else str(raw_url_or_host) or "").strip().lower()
+    wait_dur = 0.0
+    if host and cfg["ban_guard"]:
+        with _TARGET_GUARD_LOCK:
+            st = _TARGET_GUARD_STATE.get(host)
+            now = time.monotonic()
+            if st:
+                if st.get("pause_until", 0.0) > now:
+                    wait_dur = max(wait_dur, st["pause_until"] - now)
+                aimd_rps = st.get("aimd_rps", 0.0)
+                if aimd_rps > 0:
+                    min_gap = 1.0 / aimd_rps
+                    last_ts = st.get("last_ts", 0.0)
+                    if last_ts > 0 and now < last_ts + min_gap:
+                        wait_dur = max(wait_dur, (last_ts + min_gap) - now)
+                st["last_ts"] = now + wait_dur
+            else:
+                _TARGET_GUARD_STATE[host] = {"last_ts": now, "aimd_rps": 0.0, "pause_until": 0.0, "signals": 0}
+    if cfg["max_rps"] > 0:
+        min_gap = 1.0 / cfg["max_rps"]
+        if cfg["jitter_pct"] > 0:
+            j_factor = 1.0 + random.uniform(0.0, cfg["jitter_pct"] / 100.0)
+            min_gap *= j_factor
+        with _RATE_LOCK:
+            global _LAST_REQ_TS
+            now = time.monotonic()
+            w = min_gap - (now - _LAST_REQ_TS)
+            if w > wait_dur:
+                wait_dur = w
+            _LAST_REQ_TS = max(now, _LAST_REQ_TS + min_gap)
+    if wait_dur > 0:
+        time.sleep(min(wait_dur, 30.0))
+
+
+def record_target_guard_signal(raw_url_or_host: str, status_code: int, retry_after_sec: float = 0.0) -> None:
+    cfg = stealth_config()
+    if not cfg["ban_guard"]:
+        return
+    host = (urlparse(raw_url_or_host).hostname if "://" in str(raw_url_or_host) else str(raw_url_or_host) or "").strip().lower()
+    if not host:
+        return
+    now = time.monotonic()
+    with _TARGET_GUARD_LOCK:
+        st = _TARGET_GUARD_STATE.setdefault(host, {"last_ts": 0.0, "aimd_rps": 0.0, "pause_until": 0.0, "signals": 0})
+        st["signals"] = st.get("signals", 0) + 1
+        cur_rps = st.get("aimd_rps", 0.0)
+        new_rps = max(cfg["aimd_min_rps"], (cur_rps / 2.0) if cur_rps > 0 else max(cfg["aimd_min_rps"], 2.0))
+        st["aimd_rps"] = new_rps
+        if status_code == 429 or retry_after_sec > 0 or st["signals"] >= 3:
+            pause = float(retry_after_sec) if retry_after_sec > 0 else float(min(cfg["pause_sec"], 5))
+            if st["signals"] >= 5:
+                pause = float(cfg["pause_sec"])
+            st["pause_until"] = max(st.get("pause_until", 0.0), now + min(pause, 30.0))
+
+
+def record_target_guard_success(raw_url_or_host: str) -> None:
+    host = (urlparse(raw_url_or_host).hostname if "://" in str(raw_url_or_host) else str(raw_url_or_host) or "").strip().lower()
+    if not host:
+        return
+    with _TARGET_GUARD_LOCK:
+        st = _TARGET_GUARD_STATE.get(host)
+        if not st:
+            return
+        st["signals"] = max(0, st.get("signals", 0) - 1)
+        if st.get("aimd_rps", 0.0) > 0:
+            st["aimd_rps"] = st["aimd_rps"] + 0.5
+            if st["aimd_rps"] >= 10.0 and st["signals"] == 0:
+                st["aimd_rps"] = 0.0
 
 
 _ALLOWED_SCHEMES = {"http", "https", "ws", "wss", "ldap", "ldaps", "smb", "tcp", "udp"}
@@ -348,6 +460,13 @@ def guarded_urlopen(
     eff_proxy = (proxy or "").strip()
     eff_skip_dns = False if skip_dns is None else bool(skip_dns)
     enforce_program_profile(target_url, method=eff_method, profile=eff_profile, allow_internal=allow_internal, skip_dns=eff_skip_dns)
+    wait_target_guard(target_url)
+    if hasattr(req_or_url, "has_header") and hasattr(req_or_url, "add_header"):
+        if not req_or_url.has_header("User-Agent"):
+            req_or_url.add_header("User-Agent", default_user_agent())
+        acc_lang = (os.environ.get("ARTEX_OPSEC_ACCEPT_LANGUAGE") or "").strip()
+        if acc_lang and not req_or_url.has_header("Accept-Language"):
+            req_or_url.add_header("Accept-Language", acc_lang)
     if eff_profile and eff_profile.get("handle") and hasattr(req_or_url, "add_header"):
         if not req_or_url.has_header("X-bug-bounty") and not req_or_url.has_header("X-Bug-Bounty"):
             req_or_url.add_header("X-Bug-Bounty", str(eff_profile["handle"]))
@@ -357,7 +476,32 @@ def guarded_urlopen(
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
     opener = urllib.request.build_opener(*handlers)
-    max_conc = int((eff_profile or {}).get("max_concurrent") or 0)
+    cfg = stealth_config()
+    prof_conc = int((eff_profile or {}).get("max_concurrent") or 0)
+    st_conc = int(cfg["max_concurrent"] or 0)
+    max_conc = prof_conc if st_conc <= 0 else (st_conc if prof_conc <= 0 else min(prof_conc, st_conc))
+
+    def _do_open():
+        try:
+            resp = opener.open(req_or_url, timeout=timeout)
+            code = getattr(resp, "status", 200) or 200
+            if 200 <= code < 300:
+                record_target_guard_success(target_url)
+            elif code in (403, 406, 429, 503):
+                record_target_guard_signal(target_url, code)
+            return resp
+        except urllib.error.HTTPError as he:
+            if he.code in (403, 406, 429, 503):
+                ra = 0.0
+                try:
+                    ra_raw = (he.headers.get("Retry-After") or "").strip() if he.headers else ""
+                    if ra_raw.isdigit():
+                        ra = float(ra_raw)
+                except Exception:
+                    pass
+                record_target_guard_signal(target_url, he.code, ra)
+            raise
+
     if max_conc > 0:
         with _CONC_LOCK:
             sem = _CONC_SEMS.get(max_conc)
@@ -365,10 +509,32 @@ def guarded_urlopen(
                 sem = threading.Semaphore(max_conc)
                 _CONC_SEMS[max_conc] = sem
         with sem:
-            return opener.open(req_or_url, timeout=timeout)
-    return opener.open(req_or_url, timeout=timeout)
+            return _do_open()
+    return _do_open()
 
 
 def guarded_create_connection(host: str, port: int, timeout: float = 5.0, scheme: str = "tcp", allow_internal: bool | None = None):
     enforce_program_profile(f"{scheme}://{host}:{int(port)}/", method="GET", allowed_schemes={scheme, "tcp", "udp", "ldap", "ldaps", "smb", "http", "https"}, allow_internal=allow_internal)
     return socket.create_connection((host, int(port)), timeout=timeout)
+
+
+def safe_urlopen(
+    req_or_url,
+    timeout: float = 20.0,
+    allow_internal: bool | None = None,
+    context=None,
+    method: str = "",
+    profile: dict | None = None,
+    skip_dns: bool | None = None,
+    proxy: str = "",
+):
+    return guarded_urlopen(
+        req_or_url,
+        timeout=timeout,
+        context=context,
+        method=method,
+        profile=profile,
+        allow_internal=allow_internal,
+        skip_dns=skip_dns,
+        proxy=proxy,
+    )

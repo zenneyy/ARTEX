@@ -270,19 +270,21 @@ var (
 	recentChallengeSeen = map[string]time.Time{}
 )
 
-func (t *ToolSet) maybeTriggerHumanClearance(ctx context.Context, rawURL string, statusCode int, fc FailureClassification, wait bool) *HumanClearanceResult {
-	if t == nil || t.taskID <= 0 || fc.Class != FailHumanChallenge {
+// MaybeTriggerHumanClearanceForTask dispatches a host-deduped Computer Use clearance gate
+// whenever any HTTP component (ToolSet tools or API FuzzBrain daemon) encounters a human challenge.
+func MaybeTriggerHumanClearanceForTask(ctx context.Context, taskID int64, workerRole string, ownerNode int64, rawURL string, statusCode int, fc FailureClassification, wait bool) *HumanClearanceResult {
+	if taskID <= 0 || fc.Class != FailHumanChallenge {
 		return nil
 	}
 	cleanURL := strings.TrimSpace(rawURL)
 	if cleanURL == "" {
 		return nil
 	}
-	role := strings.TrimSpace(t.worker)
+	role := strings.TrimSpace(workerRole)
 	if role == "" {
 		role = "worker"
 	}
-	dedupKey := fmt.Sprintf("%d|%s|%s", t.taskID, role, extractHostFromRawURL(cleanURL))
+	dedupKey := fmt.Sprintf("%d|%s|%s", taskID, role, extractHostFromRawURL(cleanURL))
 	recentChallengeMu.Lock()
 	if last, ok := recentChallengeSeen[dedupKey]; ok && time.Since(last) < 20*time.Second {
 		recentChallengeMu.Unlock()
@@ -296,11 +298,11 @@ func (t *ToolSet) maybeTriggerHumanClearance(ctx context.Context, rawURL string,
 		timeoutSec = 0
 	}
 	res, err := RequestHumanBrowserClearance(ctx, HumanClearanceRequest{
-		TaskID:        t.taskID,
+		TaskID:        taskID,
 		URL:           cleanURL,
 		ChallengeType: "captcha_or_verification",
 		WorkerRole:    role,
-		IntentID:      t.ownerNode,
+		IntentID:      ownerNode,
 		Reason:        fc.Directive,
 		StatusCode:    statusCode,
 		Wait:          wait,
@@ -310,6 +312,13 @@ func (t *ToolSet) maybeTriggerHumanClearance(ctx context.Context, rawURL string,
 		return &HumanClearanceResult{URL: cleanURL, WorkerRole: role, Message: err.Error()}
 	}
 	return &res
+}
+
+func (t *ToolSet) maybeTriggerHumanClearance(ctx context.Context, rawURL string, statusCode int, fc FailureClassification, wait bool) *HumanClearanceResult {
+	if t == nil {
+		return nil
+	}
+	return MaybeTriggerHumanClearanceForTask(ctx, t.taskID, t.worker, t.ownerNode, rawURL, statusCode, fc, wait)
 }
 
 func (t *ToolSet) requestHumanBrowserClearance() actool.CoreTool {

@@ -32,7 +32,9 @@ func readCapacity(procRoot, sysRoot string, hostCPU float64) Capacity {
 	if _, err := os.Stat("/.dockerenv"); err == nil {
 		c.InContainer = true
 	}
-	if v := strings.TrimSpace(os.Getenv("POJUN_RESOURCE_CONTAINER")); v == "1" {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_RESOURCE_CONTAINER")); v == "1" {
+		c.InContainer = true
+	} else if v := strings.TrimSpace(os.Getenv("POJUN_RESOURCE_CONTAINER")); v == "1" {
 		c.InContainer = true
 	}
 

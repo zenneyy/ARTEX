@@ -33,10 +33,13 @@ func NewSandboxManager() *SandboxManager {
 func (m *SandboxManager) detectBackends() []BackendType {
 	var list []BackendType
 
-	// 1. Probe Docker
-	ctx, cancel := contextWithTimeout(2 * time.Second)
+	// 1. Probe Docker only if daemon is up, sandbox image exists locally, and supports non-root python3 PoVs
+	ctx, cancel := contextWithTimeout(4 * time.Second)
 	defer cancel()
-	if err := exec.CommandContext(ctx, "docker", "version").Run(); err == nil {
+	dockerImg := defaultDockerImage("")
+	if exec.CommandContext(ctx, "docker", "version").Run() == nil &&
+		exec.CommandContext(ctx, "docker", "image", "inspect", dockerImg).Run() == nil &&
+		exec.CommandContext(ctx, "docker", "run", "--rm", "--network=none", "--user", "65534:65534", dockerImg, "python3", "--version").Run() == nil {
 		list = append(list, BackendDocker)
 	}
 

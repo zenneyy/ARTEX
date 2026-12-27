@@ -199,9 +199,14 @@ func (t *ToolSet) FuzzMgr() *FuzzManager {
 	return t.fuzzMgr
 }
 
-// APIFuzzMgr returns the active APIFuzzManager, initializing a default if nil.
+// APIFuzzMgr returns the active APIFuzzManager, preferring the shared task CRSRuntime
+// singleton when bound (or resolvable via taskID) so all callers share one manager.
 func (t *ToolSet) APIFuzzMgr() *APIFuzzManager {
 	if t.apiFuzzMgr == nil {
+		if rt := t.CRSRuntime(); rt != nil && rt.APIFuzzMgr != nil {
+			t.apiFuzzMgr = rt.APIFuzzMgr
+			return t.apiFuzzMgr
+		}
 		t.apiFuzzMgr = NewAPIFuzzManager()
 		t.apiFuzzMgr.SetPrimitiveCallback(func(p Primitive, promote bool) {
 			t.persistPrimitive(0, p, promote)
@@ -224,34 +229,35 @@ func (t *ToolSet) SandboxMgr() *sandbox.SandboxManager {
 // SetRemediationEngine attaches the automated remediation and patching engine.
 func (t *ToolSet) SetRemediationEngine(re *remediation.RemediationEngine) { t.remediationEng = re }
 
-// AttachCRSRuntime wires all shared task-level CRS managers (PrimitiveGraph,
-// PrimitiveStore, FuzzManager, SandboxManager, RemediationEngine) onto this ToolSet.
+// AttachCRSRuntime wires shared task-level CRS managers (PrimitiveGraph,
+// PrimitiveStore, FuzzManager, SandboxManager, RemediationEngine) onto this ToolSet
+// without overwriting any graph/manager already explicitly injected by the caller.
 func (t *ToolSet) AttachCRSRuntime(rt *CRSRuntime) {
 	if t == nil || rt == nil {
 		return
 	}
 	t.crsRuntime = rt
-	if rt.PG != nil {
+	if t.primitiveGraph == nil && rt.PG != nil {
 		t.primitiveGraph = rt.PG
 	}
-	if rt.PS != nil {
+	if t.ps == nil && rt.PS != nil {
 		t.ps = rt.PS
 	}
-	if rt.FuzzMgr != nil {
+	if t.fuzzMgr == nil && rt.FuzzMgr != nil {
 		t.fuzzMgr = rt.FuzzMgr
 	}
-	if rt.APIFuzzMgr != nil {
+	if t.apiFuzzMgr == nil && rt.APIFuzzMgr != nil {
 		t.apiFuzzMgr = rt.APIFuzzMgr
 	}
-	if rt.SandboxMgr != nil {
+	if t.sandboxMgr == nil && rt.SandboxMgr != nil {
 		t.sandboxMgr = rt.SandboxMgr
 	}
-	if rt.RemEng != nil {
+	if t.remediationEng == nil && rt.RemEng != nil {
 		t.remediationEng = rt.RemEng
 	}
 }
 
-// CRSRuntime returns the attached shared runtime or resolves the task's global runtime.
+// CRSRuntime returns the attached shared runtime or resolves and binds the task's global runtime.
 func (t *ToolSet) CRSRuntime() *CRSRuntime {
 	if t == nil {
 		return nil
@@ -261,7 +267,7 @@ func (t *ToolSet) CRSRuntime() *CRSRuntime {
 	}
 	if t.taskID > 0 {
 		rt := GetTaskCRSRuntime(t.taskID, t.ps)
-		t.crsRuntime = rt
+		t.AttachCRSRuntime(rt)
 		return rt
 	}
 	return nil

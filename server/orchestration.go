@@ -729,7 +729,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v19_extension_android_targets"
+	const flag = "tool_schema_refresh_v20_all_builtin"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -740,38 +740,14 @@ func (s *Server) refreshBuiltinToolSchemas() {
 			log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
 		}
 	}
-	refreshBuiltin := map[string]bool{
-		"goal_met": true, "insert_assets": true, "list_facts": true,
-		"http_request": true, "validate_finding": true, "record_primitive": true,
-		"resolve_exploit_chains": true, "forge_synthesize_pov": true,
-		"forge_verify_chain_pov": true, "fuzz_param": true,
-		"patch_diff": true, "cpg_generate_vulnerability_hypotheses": true,
-		"blackboard_promote_chain": true, "blackboard_bridge_chains": true,
-		"report_finding": true, "audit_finding": true,
-		"lookup_platform_taxonomy": true, "js_audit": true,
-		"api_recon_route_perm_tree": true, "cloud_audit_surface": true,
-		"k8s_surface_audit": true, "mobile_apk_audit": true,
-		"mobile_frida_hook": true, "mobile_device_manage": true,
-		"mobile_dynamic_crawl_and_fuzz": true, "patch_draft_exploits": true,
-		"patch_execute_loop": true, "patch_resolve_upstream_diff": true,
-		"target_version_recon": true, "api_fuzz_triage_anomaly": true,
-		"web_pivot_cloud_ssrf": true, "web_crawl_state_graph": true,
-		"web_crawl_spa": true, "payload_list": true, "payload_generate": true,
-		"bypass_probe_oracle": true, "payload_craft_adaptive": true, "payload_transform_pipeline": true,
-		"blackboard_break_plateau": true, "add_intent": true, "request_human_browser_clearance": true,
-		"ext_browser_matrix": true, "ext_acquire_and_audit": true, "ext_dynamic_probe": true, "ext_craft_ipc_fuzz": true,
-	}
 	for _, sd := range agent.BuiltinToolSeeds() {
-		if !refreshBuiltin[sd.Key] && !strings.HasPrefix(sd.Key, "hexstrike_") && !strings.HasPrefix(sd.Key, "web_burp_") {
-			continue
-		}
 		schema, _ := json.Marshal(sd.Schema)
 		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
 			log.Printf("[tools] refresh %s desc failed: %v", sd.Key, err)
 		}
 	}
 	_ = s.m.pg.SetSetting(flag, "true")
-	log.Printf("[tools] 已刷新 orchestration/platform/hexstrike/burp/openworld 工具 schema 到代码默认(一次性)")
+	log.Printf("[tools] 已刷新全部 builtin/orchestration/platform 工具 schema 到代码默认(一次性)")
 }
 
 // seedUpgradedAgentToolBindings ensures upgraded DBs receive newly added pentest,

@@ -342,7 +342,7 @@ class StateGraphCrawler:
             browser = launch_browser(pw, headless=self.headless, proxy=self.proxy)
             context = browser.new_context(
                 ignore_https_errors=(bool(self.proxy) or os.environ.get("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1"),
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36 ARTEX-Hunter/2.0"
+                user_agent=(os.environ.get("ARTEX_OPSEC_USER_AGENT") or "").strip() or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             )
             _enforce_program_profile(self.start_url, method="GET", allow_internal=_guard_allow_internal(), skip_dns=bool(self.proxy))
 
@@ -708,7 +708,7 @@ class StateGraphCrawler:
                 try:
                     _ssrf_ok(curr_url)
                     self._stealth_pause(first_request=(len(self.nodes) == 0 and attempt == 0))
-                    hdrs = {"User-Agent": "ARTEX-StateGraph-HTTP/2.0"}
+                    hdrs = {"User-Agent": (os.environ.get("ARTEX_OPSEC_USER_AGENT") or "").strip() or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"}
                     hdrs.update(self.headers)
                     if self.cookies:
                         hdrs.setdefault("Cookie", "; ".join(f"{c.get('name')}={c.get('value')}" for c in self.cookies if c.get("name")))

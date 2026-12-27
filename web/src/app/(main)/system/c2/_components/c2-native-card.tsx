@@ -465,6 +465,19 @@ export function C2NativeCard() {
                         </Button>
                       </>
                     )}
+                    {(t.status === "pending" || t.status === "running") && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-6 px-2 text-destructive"
+                        onClick={() => void api.c2NativeCancel(t.id).then(() => {
+                          toast.success(`任务 #${t.id} 已取消`);
+                          return loadTasks(selectedSession!.id);
+                        })}
+                      >
+                        取消
+                      </Button>
+                    )}
                   </div>
                   {t.output && <pre className="mt-1 max-h-32 overflow-auto break-words whitespace-pre-wrap">{t.output}</pre>}
                   {t.error && <p className="mt-1 text-destructive">{t.error}</p>}

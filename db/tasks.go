@@ -761,8 +761,73 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		}
 		result.FindingsDeleted, _ = res.RowsAffected()
 	}
+	taskStr := strconv.FormatInt(id, 10)
+	// Clean up non-cascading task-scoped tables so deleted tasks leave zero orphan rows.
+	if _, err := tx.Exec(`DELETE FROM autopilot_events WHERE task_id=$1`, taskStr); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_progress WHERE task_id=$1`, taskStr); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_artifacts WHERE task_id=$1`, taskStr); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM credential_access_log WHERE task_id=$1 OR credential_id IN (SELECT id FROM credentials WHERE task_id=$1)`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM credentials WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM cleanup_jobs WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM kb_retrieval_logs WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM payload_builds WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM webshell_audit WHERE task_id=$1 OR webshell_id IN (SELECT id FROM webshells WHERE task_id=$1)`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM webshells WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM oast_interactions WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM oast_tokens WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM c2_events WHERE listener_id IN (SELECT id FROM c2_listeners WHERE task_id=$1)`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM c2_listeners WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_target_status WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_semantic_findings WHERE diff_event_id IN (SELECT id FROM patch_diff_events WHERE task_id=$1)`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_diff_events WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_snapshots WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_watch_sources WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM asset_tech_sbom WHERE task_id=$1`, id); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, taskStr); err != nil {
+		return result, err
+	}
 	if deleteLLMRecords {
-		res, err := tx.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
+		res, err := tx.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, taskStr)
 		if err != nil {
 			return result, err
 		}

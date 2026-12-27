@@ -77,6 +77,17 @@ const (
 
 var relCache = &releaseCache{}
 
+func (c *releaseCache) invalidate() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.rel = nil
+	c.err = nil
+	c.at = time.Time{}
+	c.mu.Unlock()
+}
+
 const (
 	settingUpdateProxy   = "update_proxy"
 	settingUpdateLastRun = "update_last_run"
@@ -248,20 +259,39 @@ func (s *Server) updateCheck(w http.ResponseWriter, r *http.Request) {
 		mode = "docker"
 	}
 	boot := bootUpdateState()
+	savedProxy, effProxy, proxySrc := s.updateProxyInfo()
+	savedMirrors := ""
+	if s.m != nil && s.m.pg != nil {
+		savedMirrors, _, _ = s.m.pg.GetSetting(settingUpdateMirrors)
+	}
+	effMirrors := s.updateMirrors()
+	ghTok := ""
+	if s.m != nil && s.m.pg != nil {
+		ghTok = strings.TrimSpace(settingString(s.m.pg, "update_github_token"))
+	}
 	out := map[string]any{
-		"current":     current,
-		"mode":        mode,
-		"os":          runtime.GOOS,
-		"arch":        runtime.GOARCH,
-		"has_backup":  selfupdate.HasBackup(),
-		"repo":        selfupdate.Repo,
-		"boot_notice": boot.Detail,
-		"rolled_back": boot.RolledBack,
+		"current":                  current,
+		"mode":                     mode,
+		"os":                       runtime.GOOS,
+		"arch":                     runtime.GOARCH,
+		"has_backup":               selfupdate.HasBackup(),
+		"repo":                     selfupdate.Repo,
+		"boot_notice":              boot.Detail,
+		"rolled_back":              boot.RolledBack,
+		"proxy":                    effProxy,
+		"update_proxy":             savedProxy,
+		"update_proxy_effective":   effProxy,
+		"update_proxy_source":      proxySrc,
+		"mirrors":                  effMirrors,
+		"update_mirrors":           savedMirrors,
+		"update_mirrors_effective": effMirrors,
+		"github_token_set":         ghTok != "",
 	}
 
 	// 顶栏提示走缓存（默认）；用户点"检查更新"时带 force=1 强制回源。
 	force := r.URL.Query().Get("force") != ""
-	client := selfupdate.NewClient(s.m.GlobalProxy())
+	selfupdate.SetGitHubToken(ghTok)
+	client := selfupdate.NewClient(effProxy)
 	rel, err := relCache.get(r.Context(), client, force)
 	if err != nil {
 		out["error"] = err.Error()
@@ -305,7 +335,9 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	current := BuildVersion
 
 	// 走缓存：确保装上的就是用户在界面上看到并确认的那个版本。
-	client := selfupdate.NewClient(s.m.GlobalProxy())
+	selfupdate.SetGitHubToken(strings.TrimSpace(settingString(s.m.pg, "update_github_token")))
+	client := selfupdate.NewClient(s.updateProxy())
+	mirrors := s.updateMirrors()
 	rel, err := relCache.get(r.Context(), client, false)
 	if err != nil {
 		writeErr(w, 502, err.Error())
@@ -328,7 +360,7 @@ func (s *Server) updateApply(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		// 刻意用 s.ctx 而不是请求的 ctx：HTTP 响应一返回请求就结束了，
 		// 挂在它上面下载会立刻被取消。
-		err := selfupdate.Stage(s.ctx, client, rel, current, func(ph selfupdate.Phase, pct int, msg string) {
+		err := selfupdate.StageWithMirrors(s.ctx, client, rel, mirrors, current, func(ph selfupdate.Phase, pct int, msg string) {
 			updHub.publish(ph, pct, msg)
 		})
 		updHub.finish(err)
@@ -405,4 +437,38 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// updateProxyTest tests connectivity to GitHub Releases via the specified (or effective) update proxy.
+func (s *Server) updateProxyTest(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Proxy string `json:"proxy"`
+	}
+	_ = decode(r, &body)
+	proxy := strings.TrimSpace(body.Proxy)
+	if proxy == "" {
+		proxy = s.updateProxy()
+	}
+	if s != nil && s.m != nil && s.m.pg != nil {
+		selfupdate.SetGitHubToken(strings.TrimSpace(settingString(s.m.pg, "update_github_token")))
+	}
+	cli := selfupdate.NewClient(proxy)
+	t0 := time.Now()
+	rel, err := selfupdate.FetchLatest(r.Context(), cli)
+	lat := time.Since(t0).Milliseconds()
+	if err != nil {
+		writeJSON(w, 200, map[string]any{
+			"ok":         false,
+			"proxy":      proxy,
+			"latency_ms": lat,
+			"error":      err.Error(),
+		})
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"ok":         true,
+		"proxy":      proxy,
+		"latest":     rel.TagName,
+		"latency_ms": lat,
+	})
 }

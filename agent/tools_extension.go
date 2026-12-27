@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,13 +92,17 @@ func (t *ToolSet) extAcquireAndAudit() actool.CoreTool {
 				}
 			}
 			if srcURL != "" {
-				// Allow well-known extension store hosts even when task scope focuses on the extension's backend domain,
+				// Allow well-known extension store hosts (exact hostname over https) even when task scope focuses on the backend domain,
 				// while still enforcing SSRF/IP guards in Python.
-				lowU := strings.ToLower(srcURL)
-				isPublicStore := strings.Contains(lowU, "chromewebstore.google.com") ||
-					strings.Contains(lowU, "chrome.google.com/webstore") ||
-					strings.Contains(lowU, "microsoftedge.microsoft.com/addons") ||
-					strings.Contains(lowU, "addons.mozilla.org")
+				isPublicStore := false
+				if u, uErr := url.Parse(srcURL); uErr == nil && strings.EqualFold(u.Scheme, "https") {
+					host := strings.ToLower(u.Hostname())
+					p := strings.ToLower(u.Path)
+					isPublicStore = host == "chromewebstore.google.com" ||
+						host == "addons.mozilla.org" ||
+						(host == "chrome.google.com" && (p == "/webstore" || strings.HasPrefix(p, "/webstore/"))) ||
+						(host == "microsoftedge.microsoft.com" && (p == "/addons" || strings.HasPrefix(p, "/addons/")))
+				}
 				if !isPublicStore {
 					if ok, reason := t.checkTaskScope(srcURL); !ok {
 						return toolErrorf("【范围安全拦截】extension source_url rejected by scope policy: %s", reason), nil
@@ -124,6 +129,9 @@ func (t *ToolSet) extAcquireAndAudit() actool.CoreTool {
 			pol := TaskScopedBountyPolicy(t.taskID)
 			if pol.AllowPrivateLab || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" {
 				args = append(args, "--allow-internal-targets")
+			}
+			if srcURL != "" && t.taskID > 0 {
+				_ = WaitTargetGuard(ctx, t.taskID, srcURL)
 			}
 
 			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
@@ -370,7 +378,13 @@ func (t *ToolSet) extDynamicProbe() actool.CoreTool {
 				if ok, reason := t.checkTaskScope(targetURL); !ok {
 					return toolErrorf("【范围安全拦截】target_url rejected by scope policy: %s", reason), nil
 				}
+				if t.taskID > 0 {
+					if err := WaitTargetGuard(ctx, t.taskID, targetURL); err != nil {
+						return toolErrorf("目标防护等待中断: %v", err), nil
+					}
+				}
 			}
+			_ = EffectiveCapabilityProfile(t.taskID)
 
 			ipcRaw, _ := json.Marshal(in.IPCMessages)
 			scriptPath := resolveSkillScript("skills", "browser-extension-audit", "scripts", "ext_dynamic_driver.py")

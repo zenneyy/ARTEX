@@ -726,6 +726,113 @@ def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "Andro
     return findings
 
 
+_EXT_HIGH_RISK_PERMS = {
+    "cookies", "webrequest", "webrequestblocking", "declarativenetrequest",
+    "debugger", "management", "nativemessaging", "downloads", "clipboardread",
+    "<all_urls>", "http://*/*", "https://*/*", "*://*/*", "tabs", "scripting",
+}
+
+
+def diff_extension_manifests(prev_text: str, curr_text: str, file_path: str = "manifest.json") -> List[Dict[str, Any]]:
+    """Semantically diffs two WebExtension manifest.json files for permission/host/WAR/connectable/CSP widening."""
+    findings: List[Dict[str, Any]] = []
+    # Strip trailing comment annotations added by archive inspector if present
+    def _parse_manifest(txt: str) -> Dict[str, Any]:
+        cleaned = txt.split("\n// extension_scripts:", 1)[0].strip()
+        return json.loads(cleaned or "{}")
+
+    try:
+        prev_m = _parse_manifest(prev_text)
+        curr_m = _parse_manifest(curr_text)
+    except Exception:
+        return findings
+
+    prev_perms = {str(x).lower() for x in (prev_m.get("permissions") or []) + (prev_m.get("host_permissions") or []) + (prev_m.get("optional_permissions") or [])}
+    curr_perms_raw = (curr_m.get("permissions") or []) + (curr_m.get("host_permissions") or []) + (curr_m.get("optional_permissions") or [])
+    for raw_p in curr_perms_raw:
+        p = str(raw_p)
+        pl = p.lower()
+        if pl not in prev_perms and (pl in _EXT_HIGH_RISK_PERMS or pl.startswith(("http://", "https://", "*://"))):
+            f = {
+                "finding_kind": "extension_manifest_widening",
+                "domain_kind": "browser_extension",
+                "language": "json",
+                "file_path": file_path,
+                "symbol_name": f"permission:{p}",
+                "route_or_entrypoint": f"manifest.permissions:{p}",
+                "sink_class": "EXT_MANIFEST",
+                "confidence": 0.92,
+                "ast_delta_json": {"added_permission": p},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+
+    # web_accessible_resources exposure check (MV2 array of strings vs MV3 array of objects)
+    prev_war = json.dumps(prev_m.get("web_accessible_resources") or [], sort_keys=True)
+    curr_war = curr_m.get("web_accessible_resources") or []
+    curr_war_s = json.dumps(curr_war, sort_keys=True)
+    if curr_war and curr_war_s != prev_war:
+        has_wild = "<all_urls>" in curr_war_s or "*://*/*" in curr_war_s or "https://*/*" in curr_war_s
+        f = {
+            "finding_kind": "extension_manifest_widening",
+            "domain_kind": "browser_extension",
+            "language": "json",
+            "file_path": file_path,
+            "symbol_name": "web_accessible_resources",
+            "route_or_entrypoint": "manifest.web_accessible_resources",
+            "sink_class": "EXT_MANIFEST",
+            "confidence": 0.90 if has_wild else 0.80,
+            "ast_delta_json": {"wildcard_matches": has_wild, "curr": curr_war[:10] if isinstance(curr_war, list) else curr_war},
+            "call_chain_json": [],
+        }
+        f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+        findings.append(f)
+
+    # externally_connectable widening check
+    prev_ec = prev_m.get("externally_connectable") or {}
+    curr_ec = curr_m.get("externally_connectable") or {}
+    if isinstance(curr_ec, dict) and curr_ec != prev_ec:
+        added_matches = sorted(set(str(x) for x in (curr_ec.get("matches") or [])) - set(str(x) for x in (prev_ec.get("matches") or [])))
+        added_ids = sorted(set(str(x) for x in (curr_ec.get("ids") or [])) - set(str(x) for x in (prev_ec.get("ids") or [])))
+        if added_matches or added_ids:
+            f = {
+                "finding_kind": "extension_manifest_widening",
+                "domain_kind": "browser_extension",
+                "language": "json",
+                "file_path": file_path,
+                "symbol_name": "externally_connectable",
+                "route_or_entrypoint": "manifest.externally_connectable",
+                "sink_class": "EXT_IPC",
+                "confidence": 0.93 if ("*" in added_ids or any("*." in m or "<all_urls>" in m for m in added_matches)) else 0.84,
+                "ast_delta_json": {"added_matches": added_matches, "added_ids": added_ids},
+                "call_chain_json": [],
+            }
+            f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+            findings.append(f)
+
+    # content_security_policy weakening check
+    prev_csp = json.dumps(prev_m.get("content_security_policy") or "", sort_keys=True)
+    curr_csp = json.dumps(curr_m.get("content_security_policy") or "", sort_keys=True)
+    if curr_csp != prev_csp and any(tok in curr_csp for tok in ("unsafe-eval", "unsafe-inline", "wasm-unsafe-eval", "http://", "*")):
+        f = {
+            "finding_kind": "extension_manifest_widening",
+            "domain_kind": "browser_extension",
+            "language": "json",
+            "file_path": file_path,
+            "symbol_name": "content_security_policy",
+            "route_or_entrypoint": "manifest.content_security_policy",
+            "sink_class": "EXT_CSP",
+            "confidence": 0.89,
+            "ast_delta_json": {"prev_csp": prev_m.get("content_security_policy"), "curr_csp": curr_m.get("content_security_policy")},
+            "call_chain_json": [],
+        }
+        f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
+        findings.append(f)
+
+    return findings
+
+
 def analyze_diff(
     diff_text: str = "",
     domain_kind: str = "git_repo",
@@ -753,6 +860,11 @@ def analyze_diff(
                 fp.endswith((".yaml", ".yml")) and re.search(r"(?:apiVersion|kind:|privileged|hostPID|hostNetwork|hostIPC|NetworkPolicy|capabilities|allowPrivilegeEscalation)", combined_hunk, re.I)
             ):
                 findings.extend(diff_cloud_k8s_manifests(rem_text, add_text, h["file"]))
+            elif fp.endswith("manifest.json") and ('"manifest_version"' in combined_hunk or domain_kind == "browser_extension"):
+                try:
+                    findings.extend(diff_extension_manifests(rem_text or "{}", add_text or "{}", h["file"]))
+                except Exception:
+                    findings.extend(analyze_code_hunk(h, domain_kind=domain_kind, project_dir=project_dir))
             elif fp.endswith(".json") and ('"paths"' in combined_hunk or '"__schema"' in combined_hunk):
                 try:
                     findings.extend(diff_api_schemas(json.loads(rem_text or "{}"), json.loads(add_text or "{}"), Path(fp).stem))
@@ -768,7 +880,10 @@ def analyze_diff(
     if prev_iac and curr_iac:
         findings.extend(diff_cloud_k8s_manifests(prev_iac, curr_iac))
     if prev_manifest and curr_manifest:
-        findings.extend(diff_android_manifests(prev_manifest, curr_manifest))
+        if (domain_kind or "").lower() == "browser_extension" or '"manifest_version"' in curr_manifest:
+            findings.extend(diff_extension_manifests(prev_manifest, curr_manifest))
+        else:
+            findings.extend(diff_android_manifests(prev_manifest, curr_manifest))
 
     by_kind: Dict[str, int] = {}
     for f in findings:

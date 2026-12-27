@@ -1396,12 +1396,18 @@ export interface Settings {
   // 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
   task_concurrency_enabled?: boolean; // 默认 false
   task_concurrency_limit?: number; // 开启后默认 5
-  // 任务自动收尾（v0.5.0）：连续无新增 / 覆盖率达标 / 最大规划轮数。
-  auto_finish_enabled?: boolean; // 默认 true
-  auto_finish_idle_rounds?: number; // 默认 3，范围 2–20
-  auto_finish_min_rounds?: number; // 默认 5，范围 1–50
-  auto_finish_coverage_pct?: number; // 默认 0=关闭，1–100
-  auto_finish_max_rounds?: number; // 默认 80，0=不限
+  // 无人值守与深挖自治（Autopilot / Playbook / Variant / Sync / Fallback）
+  autopilot_default?: boolean;
+  autopilot_stall_minutes?: number;
+  autopilot_max_extensions?: number;
+  autopilot_extend_waves?: number;
+  autopilot_relentless?: boolean;
+  autopilot_intent_max_hours?: number;
+  depth_nudge_enabled?: boolean;
+  playbook_inject_enabled?: boolean;
+  variant_intents_enabled?: boolean;
+  patt_auto_sync?: boolean;
+  traffic_direct_record_fallback?: boolean;
   // 意图级软预算（v0.4.28）：单意图累计 token 到顶注入收尾提醒（不杀进程）。
   intent_budget_enabled?: boolean; // 默认 true
   intent_budget_tokens?: number;
@@ -3997,7 +4003,7 @@ export interface PatchWatchSource {
   id: number;
   company_id?: number;
   task_id: number;
-  domain_kind: "web_plugin" | "js_bundle" | "api_schema" | "cloud_iac" | "k8s" | "android_apk" | "git_repo";
+  domain_kind: "web_plugin" | "js_bundle" | "api_schema" | "cloud_iac" | "k8s" | "android_apk" | "browser_extension" | "git_repo";
   source_type: string;
   name: string;
   target_url_or_ref: string;

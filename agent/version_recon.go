@@ -455,9 +455,41 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 					}
 					continue
 				}
+				if t.taskID > 0 {
+					if werr := WaitTargetGuard(ctx, t.taskID, rawURL); werr != nil {
+						rel()
+						return toolErrorf("目标防护等待中断: %v", werr), nil
+					}
+				}
 				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 				resp, reqErr := client.Do(req)
 				rel()
+				if reqErr == nil && resp != nil && t.taskID > 0 {
+					hdrMap := make(map[string]string, len(resp.Header))
+					for hk, hv := range resp.Header {
+						if len(hv) > 0 {
+							hdrMap[hk] = hv[0]
+						}
+					}
+					peekBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+					_ = resp.Body.Close()
+					resp.Body = io.NopCloser(strings.NewReader(string(peekBytes)))
+					fc := ClassifyFailureCatchAll(resp.StatusCode, hdrMap, string(peekBytes), resp.StatusCode >= 400)
+					if fc.Class == FailHumanChallenge {
+						if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved {
+							if werr := WaitTargetGuard(ctx, t.taskID, rawURL); werr == nil {
+								req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+								if resp2, rerr2 := client.Do(req2); rerr2 == nil && resp2 != nil {
+									resp = resp2
+								}
+							}
+						}
+					} else if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable || fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
+						RecordTargetGuardSignal(t.taskID, rawURL, resp.StatusCode, fc.Class, fc.RetryAfterSec, string(peekBytes))
+					} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+						RecordTargetGuardSuccess(t.taskID, rawURL)
+					}
+				}
 				var bannerBuilder strings.Builder
 				obsProduct := in.Product
 				obsVer := ""

@@ -690,6 +690,9 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				ApplyFormBrowserHeaders(req, refURL)
 			}
 
+			if err := WaitTargetGuard(ctx, t.taskID, postURL); err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
 			resp, err := reqClient.Do(req)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("登录请求失败：%v", err)), nil
@@ -772,16 +775,64 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				outcomeStatus = http.StatusUnauthorized
 			}
 
+			hdrFlat := make(map[string]string, len(resp.Header))
+			for hk, hv := range resp.Header {
+				if len(hv) > 0 {
+					hdrFlat[hk] = hv[0]
+				}
+			}
+			fc := ClassifyFailureCatchAll(resp.StatusCode, hdrFlat, bodySnippet, formRejected || resp.StatusCode >= 400)
+			if t.taskID > 0 {
+				if resp.StatusCode == 429 || resp.StatusCode == 403 || resp.StatusCode == 406 || fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
+					RecordTargetGuardSignal(t.taskID, postURL, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodySnippet)
+				} else if !formRejected && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					RecordTargetGuardSuccess(t.taskID, postURL)
+				}
+			}
+			var humanClearance *HumanClearanceResult
+			if !pwFallbackUsed && fc.Class == FailHumanChallenge && t.taskID > 0 {
+				gateURL := postURL
+				if strings.TrimSpace(a.URL) != "" {
+					gateURL = a.URL
+				}
+				if clr := t.maybeTriggerHumanClearance(ctx, gateURL, resp.StatusCode, fc, true); clr != nil {
+					humanClearance = clr
+					if clr.Resolved {
+						formRejected = false
+						outcomeStatus = http.StatusOK
+						if state != nil && state.client != nil && state.client.Jar != nil {
+							if uTarget, _ := url.Parse(gateURL); uTarget != nil {
+								jarCookies := state.client.Jar.Cookies(uTarget)
+								if len(jarCookies) > 0 {
+									collected = mergeCookiesByName(collected, jarCookies)
+									cookieNames = cookieNames[:0]
+									for _, c := range collected {
+										cookieNames = append(cookieNames, c.Name)
+									}
+									state.mu.Lock()
+									state.cookies[uTarget.Host] = mergeCookiesByName(state.cookies[uTarget.Host], collected)
+									state.mu.Unlock()
+									persistTaskSession(t.taskID, a.Session, state)
+								}
+							}
+						}
+					}
+				}
+			}
+
 			res := map[string]any{
 				"session":       a.Session,
 				"jar":           jarPath,
 				"status":        resp.StatusCode,
-				"authenticated": !formRejected && (pwFallbackUsed || (resp.StatusCode >= 200 && resp.StatusCode < 400)),
+				"authenticated": !formRejected && (pwFallbackUsed || (humanClearance != nil && humanClearance.Resolved) || (resp.StatusCode >= 200 && resp.StatusCode < 400)),
 				"cookie_names":  cookieNames,
 				"body":          bodySnippet,
 				"body_sha256":   hex.EncodeToString(sum[:8]),
 				"auth_source":   authKindLabel,
 				"auth_mode":     mode,
+			}
+			if humanClearance != nil {
+				res["human_clearance"] = humanClearance
 			}
 			if pwFallbackUsed {
 				res["browser_fallback"] = true

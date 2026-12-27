@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -197,10 +198,22 @@ func run() int {
 		srv.EnsureTLS(ctx)
 	}
 	httpPort := extractListenPort(listenAddr, 8787)
-	controlPorts := []int{httpPort, 5432}
-	if proxyPort := extractListenPort(*proxy, 8788); proxyPort > 0 && proxyPort != httpPort {
-		controlPorts = append(controlPorts, proxyPort)
+	pgPort := 5432
+	if dsn, _, derr := config.PostgresDSN(); derr == nil {
+		pgPort = extractDSNPort(dsn, 5432)
 	}
+	controlPortsForAddr := func(addr string) []int {
+		hp := extractListenPort(addr, httpPort)
+		ports := []int{hp}
+		if pgPort > 0 && pgPort != hp {
+			ports = append(ports, pgPort)
+		}
+		if proxyPort := extractListenPort(*proxy, 8788); proxyPort > 0 && proxyPort != hp {
+			ports = append(ports, proxyPort)
+		}
+		return ports
+	}
+	controlPorts := controlPortsForAddr(listenAddr)
 	tm := srv.TLSManager()
 	tlsModeValue := tlsmgr.ModeOff
 	if tm != nil {
@@ -249,6 +262,7 @@ func run() int {
 			if actualAddr != listenAddr {
 				log.Printf("[tls] 监听 %s 失败，回退到启动参数 %s", listenAddr, actualAddr)
 				listenAddr = actualAddr
+				srv.SetNetworkPosture(listenAddr, tlsEnabled || useManagedTLS, controlPortsForAddr(listenAddr)...)
 				httpSrv.Handler = tlsmgr.RedirectHandler(srv.Handler(), listenAddr, tlsRedirectHosts(tm)...)
 			}
 			sniff := &tlsmgr.SniffListener{Listener: ln, TLSConfig: httpSrv.TLSConfig}
@@ -275,6 +289,7 @@ func run() int {
 		}
 		if actualAddr != listenAddr {
 			listenAddr = actualAddr
+			srv.SetNetworkPosture(listenAddr, false, controlPortsForAddr(listenAddr)...)
 		}
 		srv.SetPlainRuntime(listenAddr)
 		log.Printf("ARTEX %s backend listening on http://%s (data=%s, workers=%d, tls=false)", version, listenAddr, *dataDir, mgr.Workers())
@@ -388,4 +403,30 @@ func wireRemoteHostToolsProbe(runner sandbox.Runner) {
 		res, err := runner.Exec(ctx, req)
 		return err == nil && res.ExitCode == 0
 	})
+}
+
+func extractDSNPort(dsn string, fallback int) int {
+	raw := strings.TrimSpace(dsn)
+	if raw == "" {
+		return fallback
+	}
+	if strings.Contains(raw, "://") {
+		if u, err := url.Parse(raw); err == nil {
+			if pStr := strings.TrimSpace(u.Port()); pStr != "" {
+				if p, perr := strconv.Atoi(pStr); perr == nil && p > 0 && p <= 65535 {
+					return p
+				}
+			}
+		}
+	}
+	for _, field := range strings.Fields(raw) {
+		k, v, ok := strings.Cut(field, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "port") {
+			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			if p, perr := strconv.Atoi(v); perr == nil && p > 0 && p <= 65535 {
+				return p
+			}
+		}
+	}
+	return fallback
 }

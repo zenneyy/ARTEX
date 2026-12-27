@@ -83,16 +83,16 @@ check_seclists(){
 }
 
 ensure_dirs(){
-  mkdir -p data/tasks data/nuclei-templates data/playwright_sessions .artex_build skills
+  mkdir -p data/tasks data/uploads data/drafts data/sessions data/android_pulled data/rules data/nuclei-templates data/playwright_sessions .artex_build skills
   chmod -R a+rX skills 2>/dev/null || true
   local dir_uid
   dir_uid="$(stat -c '%u' data/tasks 2>/dev/null || echo '')"
   if [ -n "$dir_uid" ] && [ "$dir_uid" != "1000" ]; then
     run_root chown -R 1000:1002 data .artex_build 2>/dev/null \
-      || warn "data/tasks owned by UID ${dir_uid}; run: sudo chown -R 1000:1002 data .artex_build && sudo chmod -R 2770 data/tasks data/playwright_sessions .artex_build"
+      || warn "data/tasks owned by UID ${dir_uid}; run: sudo chown -R 1000:1002 data .artex_build && sudo chmod -R 2770 data/tasks data/uploads data/drafts data/sessions data/android_pulled data/rules data/playwright_sessions .artex_build"
   fi
   run_root chmod 0770 data 2>/dev/null || true
-  run_root chmod -R 2770 data/tasks data/playwright_sessions .artex_build 2>/dev/null || true
+  run_root chmod -R 2770 data/tasks data/uploads data/drafts data/sessions data/android_pulled data/rules data/playwright_sessions .artex_build 2>/dev/null || true
   if [ -d data/nuclei-templates ]; then
     local nt_uid
     nt_uid="$(stat -c '%u' data/nuclei-templates 2>/dev/null || echo '')"
@@ -111,6 +111,9 @@ detect_compose_args(){
     || docker ps -a --filter "label=com.docker.compose.service=artex-adb" --filter "label=com.docker.compose.project.working_dir=$(pwd)" --format '{{.Names}}' 2>/dev/null | grep -q .; then
     ENABLE_ANDROID=1
     upsert_env ARTEX_ANDROID_BRIDGE "1"
+    [ -z "$(env_val ARTEX_ANDROID_DEVICE_MODE)" ] && upsert_env ARTEX_ANDROID_DEVICE_MODE "auto"
+    [ -z "$(env_val ARTEX_ANDROID_ADB_SOCKET)" ] && upsert_env ARTEX_ANDROID_ADB_SOCKET "tcp:127.0.0.1:5037"
+    [ -z "$(env_val ARTEX_ANDROID_FRIDA_ADDR)" ] && upsert_env ARTEX_ANDROID_FRIDA_ADDR "127.0.0.1:27042"
     COMPOSE_ARGS=(--profile android)
     COMPOSE_SERVICES=(artex artex-runner artex-adb)
   fi

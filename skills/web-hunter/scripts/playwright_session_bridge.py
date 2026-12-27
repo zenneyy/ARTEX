@@ -27,6 +27,7 @@ if _COMMON_DIR not in sys.path:
 from artex_guard import (
     allow_internal_targets as _guard_allow_internal,
     check_ssrf_url as _shared_check_ssrf_url,
+    default_user_agent as _default_user_agent,
     enforce_program_profile as _enforce_program_profile,
 )
 
@@ -61,9 +62,11 @@ def resolve_chromium_executable():
 
     pw_roots = [
         os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
-        "/root/.cache/ms-playwright",
         os.path.join(os.path.expanduser("~"), ".cache", "ms-playwright"),
     ]
+    for env_root in ("/ms-playwright", "/root/.cache/ms-playwright"):
+        if os.path.isdir(env_root) and env_root not in pw_roots:
+            pw_roots.append(env_root)
     for root in pw_roots:
         if not root:
             continue
@@ -398,6 +401,7 @@ def main():
         ctx_kwargs = {
             "ignore_https_errors": ignore_tls,
             "viewport": {"width": 1280, "height": 720},
+            "user_agent": _default_user_agent(),
         }
         if args.proxy:
             ctx_kwargs["proxy"] = _playwright_proxy_config(args.proxy)

@@ -16,10 +16,31 @@ import (
 
 // runRunner starts ARTEX in isolated execution-plane mode (no database, no LLM keys, no JWT secret).
 func runRunner(args []string) int {
+	baseData := strings.TrimSpace(os.Getenv("ARTEX_DATA_DIR"))
+	if baseData == "" {
+		baseData = config.BaseDir()
+	}
+	if strings.TrimSpace(baseData) == "" {
+		baseData = "/app/data"
+	}
+	defaultWorkdir := filepath.Join(baseData, "tasks")
+	defaultExtraRoots := strings.Join([]string{
+		"/app/.artex_build",
+		"/app/fuzz_workspace",
+		filepath.Join(baseData, "uploads"),
+		filepath.Join(baseData, "drafts"),
+		filepath.Join(baseData, "sessions"),
+		filepath.Join(baseData, "android_pulled"),
+		filepath.Join(baseData, "rules"),
+		filepath.Join(baseData, "playwright_sessions"),
+		filepath.Join(baseData, "nuclei-templates"),
+		filepath.Join(baseData, "payloadsallthethings"),
+		"/tmp",
+	}, ",")
 	fs := flag.NewFlagSet("runner", flag.ContinueOnError)
 	listen := fs.String("listen", envOr("ARTEX_RUNNER_LISTEN", "unix:///run/artex/runner.sock"), "runner listen address (unix:///path or host:port)")
-	workdir := fs.String("workdir", envOr("ARTEX_RUNNER_WORKDIR", "/app/data/tasks"), "confined execution workspace root")
-	extraRoots := fs.String("extra-roots", envOr("ARTEX_RUNNER_EXTRA_ROOTS", "/app/.artex_build,/app/fuzz_workspace,/tmp"), "comma-separated additional allowed working roots")
+	workdir := fs.String("workdir", envOr("ARTEX_RUNNER_WORKDIR", defaultWorkdir), "confined execution workspace root")
+	extraRoots := fs.String("extra-roots", envOr("ARTEX_RUNNER_EXTRA_ROOTS", defaultExtraRoots), "comma-separated additional allowed working roots")
 	token := fs.String("token", os.Getenv("ARTEX_RUNNER_TOKEN"), "bearer token required on runner RPC requests")
 	if err := fs.Parse(args); err != nil {
 		return 2

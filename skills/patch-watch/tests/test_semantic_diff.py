@@ -55,6 +55,34 @@ class SemanticDiffEngineTests(unittest.TestCase):
         self.assertIn("activity:.ExportedActivity", syms)
         self.assertIn("application.debuggable", syms)
 
+    def test_extension_manifest_widening_diff(self):
+        prev_manifest = json.dumps({
+            "manifest_version": 3,
+            "name": "DemoExt",
+            "permissions": ["storage"],
+            "host_permissions": ["https://example.com/*"],
+            "web_accessible_resources": [{"resources": ["ui.html"], "matches": ["https://example.com/*"]}],
+        })
+        curr_manifest = json.dumps({
+            "manifest_version": 3,
+            "name": "DemoExt",
+            "permissions": ["storage", "cookies", "debugger"],
+            "host_permissions": ["https://example.com/*", "<all_urls>"],
+            "web_accessible_resources": [{"resources": ["*"], "matches": ["<all_urls>"]}],
+            "externally_connectable": {"matches": ["https://*.attacker.example/*"]},
+        })
+        findings = sde.diff_extension_manifests(prev_manifest, curr_manifest, "manifest.json")
+        self.assertTrue(findings, "expected extension_manifest_widening findings")
+        for f in findings:
+            self.assertEqual(f["finding_kind"], "extension_manifest_widening")
+            self.assertEqual(f["domain_kind"], "browser_extension")
+            self.assertIn("draft_a_json", f)
+            self.assertIn("draft_b_json", f)
+        syms = {f["symbol_name"] for f in findings}
+        self.assertIn("permission:cookies", syms)
+        self.assertIn("permission:debugger", syms)
+        self.assertIn("web_accessible_resources", syms)
+
 
 if __name__ == "__main__":
     unittest.main()

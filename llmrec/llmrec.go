@@ -71,7 +71,8 @@ type Recorder struct {
 	// CompletionRequest 上,故 Recorder 需在此单独带一份,序列化时写进录制。
 	thinkingType    string
 	reasoningEffort string
-	enabled         func() bool // reports whether recording is currently on; nil = always record
+	enabled         func() bool   // reports whether recording is currently on; nil = always record
+	bodyMode        func() string // optional: "off" | "errors" | "full"
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
@@ -83,6 +84,31 @@ func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasonin
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
 	}
+}
+
+// SetBodyMode configures the persisted request/response body mode ("off", "errors", "full").
+func (r *Recorder) SetBodyMode(fn func() string) *Recorder {
+	if r != nil {
+		r.bodyMode = fn
+	}
+	return r
+}
+
+func (r *Recorder) resolvedBodyMode() string {
+	if r.enabled != nil && !r.enabled() {
+		return "off"
+	}
+	if r.bodyMode != nil {
+		switch strings.ToLower(strings.TrimSpace(r.bodyMode())) {
+		case "off":
+			return "off"
+		case "errors":
+			return "errors"
+		case "full":
+			return "full"
+		}
+	}
+	return "full"
 }
 
 // parseSession extracts task id and worker role from session strings like
@@ -120,7 +146,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 	// llm_record setting. Lightweight usage metering always runs — it powers token
 	// stats and must be complete even for interrupted/failed runs, so it is NOT
 	// gated. Only body serialization + response accumulation are skipped when off.
-	recordBodies := r.enabled == nil || r.enabled()
+	mode := r.resolvedBodyMode()
+	recordBodies := mode != "off"
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
 	parsedID, worker := parseSession(session)
@@ -168,8 +195,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			}
 			// Lightweight metering row — always written.
 			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
-			// Heavy trace row — only when body recording is on.
-			if recordBodies {
+			// Heavy trace row — obey body mode ("off" | "errors" | "full").
+			if recordBodies && (mode == "full" || (mode == "errors" && err != nil)) {
 				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
 			}
 		}
@@ -220,7 +247,8 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 // Complete implements the atomic completion path while preserving the same
 // usage metering, normalized body recording and raw wire capture as Stream.
 func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	recordBodies := r.enabled == nil || r.enabled()
+	mode := r.resolvedBodyMode()
+	recordBodies := mode != "off"
 	start := time.Now()
 	session := transcript.SessionIDFrom(ctx)
 	parsedID, worker := parseSession(session)
@@ -246,7 +274,7 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 		status = "error"
 	}
 	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
-	if recordBodies {
+	if recordBodies && (mode == "full" || (mode == "errors" && err != nil)) {
 		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
 	return msg, stopReason, usage, err

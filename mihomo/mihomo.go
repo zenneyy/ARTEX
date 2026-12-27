@@ -181,7 +181,11 @@ func (m *Manager) FindBinary(configured string) (string, error) {
 			candidates = append(candidates, p)
 		}
 	}
-	if envPath := strings.TrimSpace(os.Getenv("POJUN_MIHOMO_PATH")); envPath != "" {
+	envPath := strings.TrimSpace(os.Getenv("ARTEX_MIHOMO_PATH"))
+	if envPath == "" {
+		envPath = strings.TrimSpace(os.Getenv("POJUN_MIHOMO_PATH"))
+	}
+	if envPath != "" {
 		if safeEnv, err := m.ValidateBinaryPath(envPath); err == nil {
 			add(safeEnv)
 		}
@@ -274,7 +278,10 @@ type StartOptions struct {
 	ControllerSecret string
 }
 
-const autoGroupName = "POJUN-AUTO"
+const (
+	autoGroupName       = "ARTEX-AUTO"
+	legacyAutoGroupName = "POJUN-AUTO"
+)
 
 // Start 用整份 Clash YAML 启动 mihomo，并等 mixed-port 真正可连。
 // requestedPort=0 时自动选一个空闲端口。
@@ -590,7 +597,7 @@ func applyOutboundPlan(cfg map[string]any, opts StartOptions) (string, error) {
 		if old, ok := cfg["proxy-groups"].([]any); ok {
 			for _, item := range old {
 				if m, ok := item.(map[string]any); ok {
-					if name, _ := m["name"].(string); name == autoGroupName {
+					if name, _ := m["name"].(string); name == autoGroupName || name == legacyAutoGroupName {
 						continue // 覆盖旧的自建组
 					}
 				}
@@ -782,7 +789,7 @@ func (m *Manager) Install(ctx context.Context, proxyURL string, mirrors []string
 	defer cancelAPI()
 	req, _ := http.NewRequestWithContext(apiCtx, http.MethodGet, api, nil)
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "pojun-mihomo-installer")
+	req.Header.Set("User-Agent", "artex-mihomo-installer")
 	resp, err := client.Do(req)
 	if err != nil {
 		return InstallResult{}, fmt.Errorf("查询 mihomo 最新版本失败: %w", err)

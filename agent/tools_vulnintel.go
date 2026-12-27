@@ -25,6 +25,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/resource"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/selfupdate"
@@ -335,7 +336,7 @@ func lookupLiveNVDCVE(ctx context.Context, cveID string) map[string]any {
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("User-Agent", "ARTEX-Security-Agent/2.0")
+	req.Header.Set("User-Agent", opsec.DefaultUserAgent)
 	hc := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{DialContext: sandbox.SSRFProtectedDialContext(true)}}
 	resp, err := hc.Do(req)
 	if err != nil {
@@ -383,7 +384,7 @@ func lookupLiveGitHubPoCs(ctx context.Context, cveID string) []map[string]any {
 		return nil
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "ARTEX-Security-Agent/2.0")
+	req.Header.Set("User-Agent", opsec.DefaultUserAgent)
 	hc := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{DialContext: sandbox.SSRFProtectedDialContext(true)}}
 	resp, err := hc.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {

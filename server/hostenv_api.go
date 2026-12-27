@@ -32,7 +32,7 @@ func (s *Server) hostdProbe(ctx context.Context) (bool, string) {
 	}
 	resp, err := hostdClient().Do(req)
 	if err != nil {
-		return false, "宿主助手未运行（未安装 pojun-hostd，或当前是 Docker 部署）"
+		return false, "宿主助手未运行（未安装 artex-hostd，或当前是 Docker 部署）"
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -52,6 +52,9 @@ func (s *Server) installProxy() string {
 		if t := strings.TrimSpace(v); t != "" {
 			return t
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("ARTEX_INSTALL_PROXY")); v != "" {
+		return v
 	}
 	return strings.TrimSpace(os.Getenv("POJUN_INSTALL_PROXY"))
 }
@@ -100,7 +103,10 @@ func (s *Server) updateProxyInfo() (saved, effective, source string) {
 			saved = strings.TrimSpace(v)
 		}
 	}
-	env := strings.TrimSpace(os.Getenv("POJUN_UPDATE_PROXY"))
+	env := strings.TrimSpace(os.Getenv("ARTEX_UPDATE_PROXY"))
+	if env == "" {
+		env = strings.TrimSpace(os.Getenv("POJUN_UPDATE_PROXY"))
+	}
 	install := s.installProxy()
 	global := ""
 	if s != nil && s.m != nil {
@@ -166,7 +172,7 @@ func (s *Server) hostenvStatus(w http.ResponseWriter, r *http.Request) {
 	ver := info.Version
 	reason := ""
 	if !present {
-		reason = "宿主助手未运行（未安装 pojun-hostd，或当前是 Docker 部署）"
+		reason = "宿主助手未运行（未安装 artex-hostd，或当前是 Docker 部署）"
 	}
 	writeJSON(w, 200, map[string]any{
 		"tools":       hosttools.Inventory(),
@@ -417,7 +423,7 @@ type hostdUnavailable struct{ msg string }
 func (e hostdUnavailable) Error() string { return e.msg }
 
 func errConnectHostd(err error) error {
-	return hostdUnavailable{"宿主助手不可用（未安装 pojun-hostd，或当前是 Docker 部署）: " + err.Error()}
+	return hostdUnavailable{"宿主助手不可用（未安装 artex-hostd，或当前是 Docker 部署）: " + err.Error()}
 }
 
 // hostdVersion 查询助手版本。

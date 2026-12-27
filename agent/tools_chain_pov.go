@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/payload"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
@@ -179,37 +180,206 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 						return toolErrorf("【SSRF/范围安全拦截】%s: %v", stepLabel, sErr), nil
 					}
 					resolvedBody := substituteChainVars(st.Body, vars)
-					var bodyReader io.Reader
-					if resolvedBody != "" {
-						bodyReader = strings.NewReader(resolvedBody)
-					}
-					stepCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					req, rErr := http.NewRequestWithContext(stepCtx, method, resolvedURL, bodyReader)
-					if rErr != nil {
-						cancel()
-						rel()
-						return jsonResult(map[string]any{
-							"verified": false,
-							"reason":   fmt.Sprintf("%s 构造请求失败: %v", stepLabel, rErr),
-							"steps":    stepResults,
-						})
-					}
+					stepHeaders := make(map[string]string, len(st.Headers)+4)
 					for hk, hv := range st.Headers {
-						req.Header.Set(hk, substituteChainVars(hv, vars))
+						stepHeaders[hk] = substituteChainVars(hv, vars)
 					}
-					resp, doErr := client.Do(req)
-					cancel()
+					parsedStepURL, _ := url.Parse(resolvedURL)
+					stepHost := ""
+					stepPath := ""
+					if parsedStepURL != nil {
+						stepHost = parsedStepURL.Hostname()
+						stepPath = parsedStepURL.Path
+					}
+					var tb *TaskBlackboard
+					if t.taskID > 0 {
+						tb = GetTaskBlackboard(t.taskID)
+						if bp := tb.ActiveBypassPolicyForEndpoint(stepHost, stepPath); bp != nil {
+							if bp.ContentType != "" && headerCI(stepHeaders, "Content-Type") == "" {
+								stepHeaders["Content-Type"] = bp.ContentType
+							}
+							if bp.HeaderTrick != "" {
+								if hk, hv, ok := strings.Cut(bp.HeaderTrick, ":"); ok {
+									hk = strings.TrimSpace(hk)
+									if headerCI(stepHeaders, hk) == "" {
+										stepHeaders[hk] = strings.TrimSpace(hv)
+									}
+								}
+							}
+						}
+					}
+
+					capProf := EffectiveCapabilityProfile(t.taskID)
+					maxStepWaves := capProf.ValidatorWAFWaves
+					if capProf.IsKnobUnlimited(maxStepWaves) {
+						maxStepWaves = 6
+					} else if maxStepWaves < 2 {
+						maxStepWaves = 2
+					} else if maxStepWaves > 6 {
+						maxStepWaves = 6
+					}
+
+					var resp *http.Response
+					var doErr error
+					var rawBytes []byte
+					var bodyStr string
+					var fc FailureClassification
+					adaptedTechniques := make([]string, 0, maxStepWaves)
+					var lastStepFailClass FailureClass
+
+					for wave := 0; wave < maxStepWaves; wave++ {
+						if err := WaitTargetGuard(ctx, t.taskID, resolvedURL); err != nil {
+							rel()
+							return toolErrorf("%s guard wait aborted: %v", stepLabel, err), nil
+						}
+						var bodyReader io.Reader
+						if resolvedBody != "" {
+							bodyReader = strings.NewReader(resolvedBody)
+						}
+						stepCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+						req, rErr := http.NewRequestWithContext(stepCtx, method, resolvedURL, bodyReader)
+						if rErr != nil {
+							cancel()
+							rel()
+							return jsonResult(map[string]any{
+								"verified": false,
+								"reason":   fmt.Sprintf("%s 构造请求失败: %v", stepLabel, rErr),
+								"steps":    stepResults,
+							})
+						}
+						for hk, hv := range stepHeaders {
+							req.Header.Set(hk, hv)
+						}
+						if rt := t.CRSRuntime(); rt != nil {
+							for _, art := range rt.PeekAuthArtifacts() {
+								if strings.TrimSpace(art.Value) == "" {
+									continue
+								}
+								hk := strings.TrimSpace(art.Header)
+								if hk == "" && art.Kind == "cookie" {
+									hk = "Cookie"
+								}
+								if hk != "" && req.Header.Get(hk) == "" {
+									req.Header.Set(hk, art.Value)
+								}
+							}
+						}
+						resp, doErr = client.Do(req)
+						if doErr == nil && resp != nil {
+							rawBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+							_ = resp.Body.Close()
+							bodyStr = string(rawBytes)
+						}
+						cancel()
+						if doErr != nil || resp == nil {
+							break
+						}
+						statusMatched := len(st.ExpectStatus) == 0 || intInSlice(resp.StatusCode, st.ExpectStatus)
+						hdrFlat := make(map[string]string, len(resp.Header))
+						for hk, hvals := range resp.Header {
+							if len(hvals) > 0 {
+								hdrFlat[hk] = hvals[0]
+							}
+						}
+						fc = ClassifyFailureCatchAll(resp.StatusCode, hdrFlat, bodyStr, !statusMatched && resp.StatusCode >= 400)
+						if statusMatched && fc.Class != FailHumanChallenge {
+							if stepHost != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+								RecordTargetGuardSuccess(t.taskID, stepHost)
+							}
+							if tb != nil && len(adaptedTechniques) > 0 && resp.StatusCode < 400 {
+								ctSent := headerCI(stepHeaders, "Content-Type")
+								tb.RecordAttemptOutcome(AttemptOutcome{
+									Host:            stepHost,
+									WAFVendor:       fc.WAFVendor,
+									EndpointPattern: stepPath,
+									ToolName:        "forge_verify_chain_pov",
+									Class:           lastStepFailClass,
+									Success:         true,
+									Technique:       strings.Join(adaptedTechniques, "->"),
+									ContentType:     ctSent,
+								})
+							}
+							break
+						}
+
+						if resp.StatusCode == 403 || resp.StatusCode == 406 || resp.StatusCode == 423 || resp.StatusCode == 429 || resp.StatusCode == 503 ||
+							fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
+							RecordTargetGuardSignal(t.taskID, stepHost, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyStr)
+						}
+						if tb != nil && fc.Class != FailNone {
+							lastStepFailClass = fc.Class
+							tb.RecordFailure(fc)
+							tb.RecordAttemptOutcome(AttemptOutcome{
+								Host:            stepHost,
+								WAFVendor:       fc.WAFVendor,
+								EndpointPattern: stepPath,
+								ToolName:        "forge_verify_chain_pov",
+								Class:           fc.Class,
+								Success:         false,
+								Technique:       method,
+								ErrorSample:     bodyStr,
+							})
+						}
+						if wave+1 >= maxStepWaves || statusMatched {
+							break
+						}
+						if fc.Class == FailHumanChallenge {
+							if clr := t.maybeTriggerHumanClearance(ctx, resolvedURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved {
+								adaptedTechniques = append(adaptedTechniques, "human_browser_clearance")
+								continue
+							}
+							break
+						}
+						if fc.Class == FailRateLimited || resp.StatusCode == 429 {
+							backoff := time.Duration(min(15, 2*(wave+1))) * time.Second
+							if fc.RetryAfterSec > 0 && time.Duration(fc.RetryAfterSec)*time.Second > backoff && fc.RetryAfterSec <= 30 {
+								backoff = time.Duration(fc.RetryAfterSec) * time.Second
+							}
+							select {
+							case <-ctx.Done():
+								rel()
+								return toolErrorf("%s aborted while backing off 429: %v", stepLabel, ctx.Err()), nil
+							case <-time.After(backoff):
+							}
+							adaptedTechniques = append(adaptedTechniques, "rate_limit_backoff")
+							continue
+						}
+						if fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock || fc.Class == FailContentTypeReject {
+							_ = opsec.RotateTargetProfile(t.taskID, stepHost)
+							if t.taskID > 0 {
+								_ = triggerEgressRotate(t.taskID, stepHost, string(fc.Class))
+							}
+							switch wave % 3 {
+							case 0:
+								if headerCI(stepHeaders, "X-Original-URL") == "" && stepPath != "" {
+									stepHeaders["X-Original-URL"] = stepPath
+								}
+								if headerCI(stepHeaders, "X-Forwarded-For") == "" {
+									stepHeaders["X-Forwarded-For"] = "127.0.0.1"
+								}
+								adaptedTechniques = append(adaptedTechniques, "waf_header_pivot")
+							case 1:
+								if strings.EqualFold(headerCI(stepHeaders, "Content-Type"), "application/json") {
+									stepHeaders["Content-Type"] = "application/x-www-form-urlencoded"
+								} else if headerCI(stepHeaders, "Content-Type") == "" && resolvedBody != "" {
+									stepHeaders["Content-Type"] = "application/json; charset=utf-8"
+								}
+								adaptedTechniques = append(adaptedTechniques, "content_type_pivot")
+							default:
+								adaptedTechniques = append(adaptedTechniques, "egress_opsec_rotate")
+							}
+							continue
+						}
+						break
+					}
 					rel()
-					if doErr != nil {
+					if doErr != nil || resp == nil {
 						return jsonResult(map[string]any{
 							"verified": false,
 							"reason":   fmt.Sprintf("%s 请求失败: %v", stepLabel, doErr),
 							"steps":    stepResults,
 						})
 					}
-					rawBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-					_ = resp.Body.Close()
-					bodyStr := string(rawBytes)
 					lastStatus = resp.StatusCode
 					lastBody = bodyStr
 					lastHeaders = resp.Header.Clone()

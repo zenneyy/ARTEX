@@ -159,12 +159,17 @@ def run_http_target(base_url: str, input_bytes: bytes, timeout_sec: float, metho
     else:
         data = input_bytes[:65536]
     if _GUARD is not None:
+        _GUARD.wait_target_guard(url)
         _GUARD.enforce_program_profile(url, method=m)
     hdrs = dict(headers or {})
-    hdrs.setdefault("User-Agent", "ARTEX-DiffFuzz/1.0")
+    ua = _GUARD.default_user_agent() if _GUARD is not None and hasattr(_GUARD, "default_user_agent") else (
+        os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
+    hdrs.setdefault("User-Agent", ua)
     req = urllib.request.Request(url, data=data, headers=hdrs, method=m)
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        open_fn = _GUARD.guarded_urlopen if _GUARD is not None else urllib.request.urlopen
+        with open_fn(req, timeout=timeout_sec) as resp:
             body = resp.read(65536)
             err_sig = any(tok in body for tok in (b"Traceback", b"SQLSTATE", b"SyntaxError", b"NullPointerException", b"panic:"))
             return int(getattr(resp, "status", 200)), body, b"", err_sig

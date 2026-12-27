@@ -117,6 +117,20 @@ export default function SystemSettingsPage() {
   const [capProtection, setCapProtection] = React.useState<ProtectionGuardConfig>(() => defaultProtectionGuardConfig(20));
   const [showAllKnobs, setShowAllKnobs] = React.useState(false);
   const [savingCapability, setSavingCapability] = React.useState(false);
+  const [evidenceVerify, setEvidenceVerify] = React.useState<"off" | "warn" | "block">("warn");
+  const [injectionGuard, setInjectionGuard] = React.useState(true);
+  const [autopilotDefault, setAutopilotDefault] = React.useState(false);
+  const [autopilotRelentless, setAutopilotRelentless] = React.useState(true);
+  const [autopilotStallMin, setAutopilotStallMin] = React.useState("15");
+  const [autopilotMaxExt, setAutopilotMaxExt] = React.useState("10");
+  const [autopilotExtendWaves, setAutopilotExtendWaves] = React.useState("10");
+  const [autopilotMaxHours, setAutopilotMaxHours] = React.useState("0");
+  const [depthNudge, setDepthNudge] = React.useState(true);
+  const [playbookInject, setPlaybookInject] = React.useState(true);
+  const [variantIntents, setVariantIntents] = React.useState(true);
+  const [pattAutoSync, setPattAutoSync] = React.useState(false);
+  const [directRecordFallback, setDirectRecordFallback] = React.useState(false);
+  const [savingSecGuards, setSavingSecGuards] = React.useState(false);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
@@ -162,6 +176,19 @@ export default function SystemSettingsPage() {
     setStealthMode(normalizeStealthMode(s.stealth_mode ?? "off"));
     setCapOverrides(s.capability_overrides ?? {});
     setCapProtection(normalizeProtectionGuardConfig(capLvl, s.capability_protection));
+    setEvidenceVerify(s.finding_evidence_verify ?? "warn");
+    setInjectionGuard(s.tool_output_injection_guard !== false);
+    setAutopilotDefault(!!s.autopilot_default);
+    setAutopilotRelentless(s.autopilot_relentless !== false);
+    setAutopilotStallMin(String(s.autopilot_stall_minutes ?? 15));
+    setAutopilotMaxExt(String(s.autopilot_max_extensions ?? 10));
+    setAutopilotExtendWaves(String(s.autopilot_extend_waves ?? 10));
+    setAutopilotMaxHours(String(s.autopilot_intent_max_hours ?? 0));
+    setDepthNudge(s.depth_nudge_enabled !== false);
+    setPlaybookInject(s.playbook_inject_enabled !== false);
+    setVariantIntents(s.variant_intents_enabled !== false);
+    setPattAutoSync(!!s.patt_auto_sync);
+    setDirectRecordFallback(!!s.traffic_direct_record_fallback);
   }, []);
 
   const updateCapabilityLevelChoice = (nextRaw: number) => {
@@ -1946,6 +1973,283 @@ export default function SystemSettingsPage() {
                 ))}
               </SelectContent>
             </Select>
+          </CardContent>
+        </Card>
+
+        <Card className="order-44">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldCheckIcon className="size-4" />
+              证据回验与提示注入防护
+            </CardTitle>
+            <CardDescription>
+              控制报告提交前的逐字证据出处校验（off / warn / block）以及工具输出中的间接 Prompt Injection 告警。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <Label htmlFor="evidence-verify-mode" className="text-sm">
+                漏洞证据逐字回验策略
+              </Label>
+              <Select
+                value={evidenceVerify}
+                disabled={!loaded || savingSecGuards}
+                onValueChange={(v) => {
+                  const mode = v as "off" | "warn" | "block";
+                  const prev = evidenceVerify;
+                  setEvidenceVerify(mode);
+                  setSavingSecGuards(true);
+                  api
+                    .setSettings({ finding_evidence_verify: mode })
+                    .then((s) => {
+                      apply(s);
+                      toast.success(`证据回验策略已设为 ${mode}`);
+                    })
+                    .catch((e) => {
+                      setEvidenceVerify(prev);
+                      toast.error(`保存失败：${(e as Error).message}`);
+                    })
+                    .finally(() => setSavingSecGuards(false));
+                }}
+              >
+                <SelectTrigger id="evidence-verify-mode" className="w-60">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="warn">warn（告警提示，默认）</SelectItem>
+                  <SelectItem value="block">block（关键漏洞无出处打回）</SelectItem>
+                  <SelectItem value="off">off（关闭回验）</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="flex items-center justify-between gap-4 rounded-md border px-3 py-2">
+              <div className="min-w-0">
+                <div className="text-sm">工具输出间接注入告警 (Prompt Injection Guard)</div>
+                <div className="text-muted-foreground text-xs">
+                  检测到网页/响应中含有高置信度指令注入模式时，向 Agent 注入“当数据不当指令”提醒。
+                </div>
+              </div>
+              <Switch
+                checked={injectionGuard}
+                disabled={!loaded || savingSecGuards}
+                onCheckedChange={(v) => {
+                  const prev = injectionGuard;
+                  setInjectionGuard(v);
+                  setSavingSecGuards(true);
+                  api
+                    .setSettings({ tool_output_injection_guard: v })
+                    .then((s) => {
+                      apply(s);
+                      toast.success(`工具输出注入告警已${v ? "启用" : "关闭"}`);
+                    })
+                    .catch((e) => {
+                      setInjectionGuard(prev);
+                      toast.error(`保存失败：${(e as Error).message}`);
+                    })
+                    .finally(() => setSavingSecGuards(false));
+                }}
+              />
+            </div>
+            <div className="grid gap-3 pt-2 sm:grid-cols-2">
+              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+                <span className="text-sm">新建任务默认开启 Autopilot</span>
+                <Switch
+                  checked={autopilotDefault}
+                  disabled={!loaded || savingSecGuards}
+                  onCheckedChange={(v) => {
+                    const prev = autopilotDefault;
+                    setAutopilotDefault(v);
+                    setSavingSecGuards(true);
+                    api
+                      .setSettings({ autopilot_default: v })
+                      .then(apply)
+                      .catch((e) => {
+                        setAutopilotDefault(prev);
+                        toast.error(`保存失败：${(e as Error).message}`);
+                      })
+                      .finally(() => setSavingSecGuards(false));
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+                <span className="text-sm">Relentless 不间断续跑模式</span>
+                <Switch
+                  checked={autopilotRelentless}
+                  disabled={!loaded || savingSecGuards}
+                  onCheckedChange={(v) => {
+                    const prev = autopilotRelentless;
+                    setAutopilotRelentless(v);
+                    setSavingSecGuards(true);
+                    api
+                      .setSettings({ autopilot_relentless: v })
+                      .then(apply)
+                      .catch((e) => {
+                        setAutopilotRelentless(prev);
+                        toast.error(`保存失败：${(e as Error).message}`);
+                      })
+                      .finally(() => setSavingSecGuards(false));
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+                <span className="text-sm">深度停滞催促 (Depth Nudge)</span>
+                <Switch
+                  checked={depthNudge}
+                  disabled={!loaded || savingSecGuards}
+                  onCheckedChange={(v) => {
+                    const prev = depthNudge;
+                    setDepthNudge(v);
+                    setSavingSecGuards(true);
+                    api
+                      .setSettings({ depth_nudge_enabled: v })
+                      .then(apply)
+                      .catch((e) => {
+                        setDepthNudge(prev);
+                        toast.error(`保存失败：${(e as Error).message}`);
+                      })
+                      .finally(() => setSavingSecGuards(false));
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+                <span className="text-sm">Playbook 经验注入与变体衍生</span>
+                <Switch
+                  checked={playbookInject && variantIntents}
+                  disabled={!loaded || savingSecGuards}
+                  onCheckedChange={(v) => {
+                    const prevP = playbookInject;
+                    const prevV = variantIntents;
+                    setPlaybookInject(v);
+                    setVariantIntents(v);
+                    setSavingSecGuards(true);
+                    api
+                      .setSettings({ playbook_inject_enabled: v, variant_intents_enabled: v })
+                      .then(apply)
+                      .catch((e) => {
+                        setPlaybookInject(prevP);
+                        setVariantIntents(prevV);
+                        toast.error(`保存失败：${(e as Error).message}`);
+                      })
+                      .finally(() => setSavingSecGuards(false));
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+                <span className="text-sm">PayloadsAllTheThings 自动同步</span>
+                <Switch
+                  checked={pattAutoSync}
+                  disabled={!loaded || savingSecGuards}
+                  onCheckedChange={(v) => {
+                    const prev = pattAutoSync;
+                    setPattAutoSync(v);
+                    setSavingSecGuards(true);
+                    api
+                      .setSettings({ patt_auto_sync: v })
+                      .then(apply)
+                      .catch((e) => {
+                        setPattAutoSync(prev);
+                        toast.error(`保存失败：${(e as Error).message}`);
+                      })
+                      .finally(() => setSavingSecGuards(false));
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+                <span className="text-sm">直连回落记录 HTTP 流量</span>
+                <Switch
+                  checked={directRecordFallback}
+                  disabled={!loaded || savingSecGuards}
+                  onCheckedChange={(v) => {
+                    const prev = directRecordFallback;
+                    setDirectRecordFallback(v);
+                    setSavingSecGuards(true);
+                    api
+                      .setSettings({ traffic_direct_record_fallback: v })
+                      .then(apply)
+                      .catch((e) => {
+                        setDirectRecordFallback(prev);
+                        toast.error(`保存失败：${(e as Error).message}`);
+                      })
+                      .finally(() => setSavingSecGuards(false));
+                  }}
+                />
+              </div>
+            </div>
+            <div className="grid gap-3 pt-1 sm:grid-cols-4">
+              <div className="space-y-1">
+                <Label className="text-xs">Autopilot 停滞阈值(分 3–120)</Label>
+                <Input
+                  type="number"
+                  min={3}
+                  max={120}
+                  value={autopilotStallMin}
+                  onChange={(e) => setAutopilotStallMin(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">最大延长次数(0–100)</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={autopilotMaxExt}
+                  onChange={(e) => setAutopilotMaxExt(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">续杯波次上限(0–100)</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={autopilotExtendWaves}
+                  onChange={(e) => setAutopilotExtendWaves(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1">
+                <Label className="text-xs">单意图上限小时(0=不限)</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  max={24}
+                  value={autopilotMaxHours}
+                  onChange={(e) => setAutopilotMaxHours(e.target.value)}
+                />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={!loaded || savingSecGuards}
+                onClick={() => {
+                  const stall = Number(autopilotStallMin);
+                  const ext = Number(autopilotMaxExt);
+                  const waves = Number(autopilotExtendWaves);
+                  const hrs = Number(autopilotMaxHours);
+                  if (stall < 3 || stall > 120 || ext < 0 || ext > 100 || waves < 0 || waves > 100 || hrs < 0 || hrs > 24) {
+                    toast.error("Autopilot 数值超出有效范围");
+                    return;
+                  }
+                  setSavingSecGuards(true);
+                  api
+                    .setSettings({
+                      autopilot_stall_minutes: Math.round(stall),
+                      autopilot_max_extensions: Math.round(ext),
+                      autopilot_extend_waves: Math.round(waves),
+                      autopilot_intent_max_hours: Math.round(hrs),
+                    })
+                    .then((s) => {
+                      apply(s);
+                      toast.success("Autopilot 参数已保存");
+                    })
+                    .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
+                    .finally(() => setSavingSecGuards(false));
+                }}
+              >
+                保存 Autopilot 参数
+              </Button>
+            </div>
           </CardContent>
         </Card>
 

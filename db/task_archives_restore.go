@@ -81,7 +81,52 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM task_failure_intelligence WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM credential_access_log WHERE task_id=$1 OR credential_id IN (SELECT id FROM credentials WHERE task_id=$1)`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM credentials WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_credentials WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM autopilot_events WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_progress WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_intercept_rules WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM task_artifacts WHERE task_id=$1`, strconv.FormatInt(taskID, 10)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM asset_tech_sbom WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_target_status WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_semantic_findings WHERE diff_event_id IN (SELECT id FROM patch_diff_events WHERE task_id=$1)`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_diff_events WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_snapshots WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM patch_watch_sources WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM task_primitives WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM finding_regressions WHERE task_id=$1 OR finding_id IN (SELECT id FROM findings WHERE task_id=$1)`, taskID); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
@@ -270,9 +315,24 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "findings", "task_primitives", "task_primitive_edges"} {
-		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
-			return nil, fmt.Errorf("restore %s: %w", table, err)
+	for _, table := range []string{"task_asset_links", "task_intercept_rules", "task_credentials", "findings", "finding_retests", "finding_regressions", "task_primitives", "task_primitive_edges", "task_failure_intelligence", "credentials", "credential_access_log", "task_artifacts", "task_progress", "autopilot_events", "asset_tech_sbom"} {
+		if len(remappedTables[table]) > 0 {
+			if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+				return nil, fmt.Errorf("restore %s: %w", table, err)
+			}
+		}
+	}
+	if len(remappedTables["patch_watch_sources"]) > 0 {
+		// Force enabled=false on restore so archived watches do not unexpectedly start polling.
+		if disabledWatchRaw, derr := disableWatchSourceRows(remappedTables["patch_watch_sources"]); derr == nil {
+			remappedTables["patch_watch_sources"] = disabledWatchRaw
+		}
+	}
+	for _, table := range []string{"patch_watch_sources", "patch_snapshots", "patch_diff_events", "patch_semantic_findings", "patch_target_status"} {
+		if len(remappedTables[table]) > 0 {
+			if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+				return nil, fmt.Errorf("restore %s: %w", table, err)
+			}
 		}
 	}
 	if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('task_primitives','id'), COALESCE((SELECT MAX(id) FROM task_primitives), 1))`); err != nil {
@@ -402,8 +462,12 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	}
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
-		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
+		"task_constraints": true, "activity": true, "task_asset_links": true,
+		"findings": true, "finding_retests": true,
 		"task_primitives": true, "task_primitive_edges": true,
+		"task_failure_intelligence": true, "credentials": true, "task_artifacts": true,
+		"asset_tech_sbom": true, "patch_watch_sources": true, "patch_snapshots": true,
+		"patch_diff_events": true, "patch_semantic_findings": true, "patch_target_status": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
 	}
@@ -415,6 +479,21 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	}
 	_, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
 	return err
+}
+
+func disableWatchSourceRows(raw json.RawMessage) (json.RawMessage, error) {
+	rows, err := decodeArchiveRows(raw)
+	if err != nil || len(rows) == 0 {
+		return raw, err
+	}
+	for _, r := range rows {
+		r["enabled"] = false
+	}
+	out, merr := json.Marshal(rows)
+	if merr != nil {
+		return raw, merr
+	}
+	return out, nil
 }
 
 func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (int64, error) {

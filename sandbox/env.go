@@ -91,7 +91,7 @@ func IsSensitiveEnvKey(envVarName string) bool {
 	}
 	if upper == "ARTEX_CONFIG" || upper == "ARTEX_SECRET_DIR" || upper == "ARTEX_PG_DSN" ||
 		upper == "POJUN_PG_DSN" || upper == "ARTEX_VAULT_KEY" || upper == "POJUN_VAULT_KEY" ||
-		upper == "ARTEX_MARKER_HMAC_KEY" || upper == "POJUN_JWT_KEY" {
+		upper == "ARTEX_MARKER_HMAC_KEY" || upper == "ARTEX_JWT_KEY" || upper == "POJUN_JWT_KEY" {
 		return true
 	}
 	for _, tok := range sensitiveKeyTokens {

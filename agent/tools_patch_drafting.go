@@ -43,6 +43,8 @@ func recommendedToolsForDomain(domain, findingKind, vulnClass string) []string {
 		return []string{"k8s_surface_audit", "cloud_audit_surface", "patch_execute_loop", "post_exploit_handoff"}
 	case "android_apk":
 		return []string{"mobile_apk_audit", "mobile_frida_hook", "cpg_extract_semantic_slice", "patch_execute_loop"}
+	case "browser_extension":
+		return []string{"ext_acquire_and_audit", "ext_dynamic_probe", "ext_craft_ipc_fuzz", "patch_execute_loop"}
 	case "api_schema":
 		return []string{"api_fuzz_start_daemon", "api_recon_route_perm_tree", "web_test_auth_matrix", "patch_execute_loop", "forge_verify_chain_pov"}
 	case "web_plugin", "js_bundle":
@@ -80,8 +82,10 @@ func mapFindingToVulnClass(sinkClass, findingKind string) string {
 		return "deserialization"
 	case "PROTOTYPE_POLLUTION":
 		return "prototype_pollution"
-	case "AUTHZ", "MASS_ASSIGNMENT_OR_PARAM":
+	case "AUTHZ", "MASS_ASSIGNMENT_OR_PARAM", "EXT_MANIFEST", "EXT_IPC":
 		return "auth"
+	case "EXT_CSP":
+		return "XSS"
 	default:
 		if findingKind == "weakened_check" || findingKind == "removed_guard" {
 			return "auth"
@@ -207,7 +211,7 @@ func buildDraftsFromFindingWithIntel(f db.PatchSemanticFinding, targetBaseURL st
 	}
 
 	if f.FindingKind == "new_sink_regression" || f.FindingKind == "weakened_check" ||
-		f.FindingKind == "schema_drift" || f.FindingKind == "iam_widening" || f.FindingKind == "manifest_exposure" {
+		f.FindingKind == "schema_drift" || f.FindingKind == "iam_widening" || f.FindingKind == "manifest_exposure" || f.FindingKind == "extension_manifest_widening" {
 		cmd := ""
 		switch f.DomainKind {
 		case "android_apk":
@@ -217,6 +221,8 @@ func buildDraftsFromFindingWithIntel(f db.PatchSemanticFinding, targetBaseURL st
 			} else if route != "" {
 				cmd = fmt.Sprintf("adb shell am start -n '%s'", route)
 			}
+		case "browser_extension":
+			cmd = "ext_acquire_and_audit / ext_dynamic_probe / ext_craft_ipc_fuzz (check permissions, externally_connectable, web_accessible_resources)"
 		case "k8s":
 			cmd = "kubectl auth can-i --list && kubectl get pods,secrets --all-namespaces"
 		case "cloud_iac":

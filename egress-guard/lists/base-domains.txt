@@ -56,6 +56,28 @@ registry.npmjs.org       # npm 索引（npx/playwright 类依赖）
 proxy.golang.org         # Go module 代理
 deb.debian.org           # Debian apt 源（容器内工具补齐）
 
+# --- Model Metadata & Package Registries (llmpresets / PatchWatch) ---
+models.dev               # LLM context/vision/pricing catalog
+api.wordpress.org        # WordPress plugin registry metadata
+downloads.wordpress.org  # WordPress plugin archives
+plugins.trac.wordpress.org # WordPress Trac changesets
+repo.packagist.org       # Composer / PHP Packagist metadata
+repo1.maven.org          # Maven Central artifacts
+crates.io                # Rust crate registry API
+static.crates.io         # Rust crate archives
+gitlab.com               # GitLab commits / patches
+bitbucket.org            # Bitbucket commits / patches
+
+# --- Browser Extension Stores (ext_acquire_and_audit / PatchWatch browser_extension) ---
+chromewebstore.google.com        # Chrome Web Store pages
+chrome.google.com                # Legacy Chrome Web Store paths
+clients2.google.com              # CRX download endpoint
+clients2.googleusercontent.com     # CRX CDN redirect target
+microsoftedge.microsoft.com      # Edge Add-ons store
+edge.microsoft.com               # Edge CRX download endpoint
+addons.mozilla.org               # Firefox AMO store & API
+addons.cdn.mozilla.net           # Firefox XPI CDN
+
 # --- Nuclei / Interactsh out-of-band testing (OAST)。不用 OAST 检查请删除：
 #     这些服务器接受任意数据，同时也是潜在外传通道。 ---
 oast.pro

@@ -126,7 +126,7 @@ class CloudSSRFSuite:
     def dispatch_probe(self, payload_url: str, extra_headers: Optional[Dict[str, str]] = None, http_method: str = "") -> Tuple[int, str, Dict]:
         """Dispatch HTTP request to target endpoint carrying SSRF payload."""
         headers = {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) ARTEX-CloudPivot/2.0",
+            "User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept": "*/*"
         }
         if extra_headers:

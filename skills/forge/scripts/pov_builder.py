@@ -72,9 +72,21 @@ def test_http_target():
     req = urllib.request.Request(url, data=data, method=method)
     for k, v in HTTP_HEADERS.items():
         req.add_header(str(k), str(v))
+    try:
+        _common_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+        if os.path.isdir(_common_dir) and _common_dir not in sys.path:
+            sys.path.insert(0, _common_dir)
+        from artex_guard import guarded_urlopen as _open, default_user_agent as _ua
+    except Exception:
+        def _open(req_obj, timeout=8.0, context=None, **kw):
+            return urllib.request.urlopen(req_obj, timeout=timeout, context=context)
+        def _ua():
+            return os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    if not req.has_header("User-Agent"):
+        req.add_header("User-Agent", _ua())
     ctx = ssl._create_unverified_context() if ALLOW_INSECURE_TLS else ssl.create_default_context()
     try:
-        with urllib.request.urlopen(req, timeout=8.0, context=ctx) as resp:
+        with _open(req, timeout=8.0, context=ctx) as resp:
             response = resp.read(262144)
             rc = resp.status
     except urllib.error.HTTPError as e:

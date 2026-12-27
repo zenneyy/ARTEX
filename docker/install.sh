@@ -86,17 +86,21 @@ if ! command -v jazzer >/dev/null 2>&1; then
     fi
 fi
 
-# 7. Install Playwright browser and shared library dependencies
+# 7. Install Playwright browser, Selenium/Firefox extension testing stack, and shared libs
 echo -e "${INFO} Installing Playwright Node tools and Chromium browser with system dependencies..."
 npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest
 python3 -m playwright install --with-deps chromium
+pip3 install --no-cache-dir --break-system-packages selenium==4.28.1 || pip3 install --no-cache-dir selenium==4.28.1 || true
+if command -v apt-get >/dev/null 2>&1; then
+    apt-get update && apt-get install -y --no-install-recommends firefox-esr || apt-get install -y --no-install-recommends firefox || true
+fi
 
 # 8. Configure permissions on compiler wrappers and skills
 echo -e "${INFO} Configuring executable permissions on CRS compiler wrappers and skill scripts..."
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 
-mkdir -p .artex_build fuzz_workspace data
+mkdir -p .artex_build fuzz_workspace data/tasks data/uploads data/drafts data/sessions data/android_pulled data/rules data/nuclei-templates data/playwright_sessions
 
 chmod +x skills/build-engine/scripts/artex-cc 2>/dev/null || true
 chmod +x skills/build-engine/scripts/artex-cxx 2>/dev/null || true

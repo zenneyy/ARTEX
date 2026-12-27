@@ -33,16 +33,6 @@ const (
 	maxIntentBudgetTokens     = 100_000_000
 )
 
-const settingIntentRequiresGate = "intent_requires_gate"
-
-func intentRequiresGateFromPG(pg *db.DB) bool {
-	if pg == nil {
-		return false
-	}
-	v, ok := settingInt(pg, settingIntentRequiresGate)
-	return ok && v == 1
-}
-
 type intentBudgetConfig struct {
 	Enabled  bool
 	Tokens   int64

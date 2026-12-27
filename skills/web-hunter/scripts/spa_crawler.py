@@ -214,10 +214,10 @@ class SPACrawler:
         self.username = username or ""
         self.password = password or ""
         self.totp_secret = (totp_secret or "").strip()
-        self.user_agent = user_agent or (
+        self.user_agent = user_agent or (os.environ.get("ARTEX_OPSEC_USER_AGENT") or "").strip() or (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36 ARTEX-Hunter/1.0"
+            "Chrome/131.0.0.0 Safari/537.36"
         )
         self.out_json_path = ""
         self._stop_requested = False

@@ -11,9 +11,9 @@ tags:
 
 > **出处**：本技能的方法论翻译并适配自 [morluto/rea](https://github.com/morluto/rea)
 > （MIT License）的 `reverse-engineer-anything` 技能及其
-> `references/evidence-workflows.md`（上游提交 eac728f39d5daa45654ba29363b13fe45a383973）。
+> `references/evidence-workflows.zh.md`（上游提交 eac728f39d5daa45654ba29363b13fe45a383973）。
 > 只做方法论与工具链映射，不搬运 rea 代码。上游原文镜像在 `references/upstream/`，
-> 由 `scripts/sync-rea-skills.sh` 按 pin 版本维护。
+> 由仓库根目录 `scripts/sync-rea-skills.sh` 按 pin 版本维护。
 
 ## 触发条件
 

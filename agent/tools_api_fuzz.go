@@ -484,12 +484,16 @@ func BuildAPIFuzzCallbacksForTask(taskID int64, as *db.AssetStore, ts *db.Explor
 		t.SetProgramProfile(pp)
 	}
 	if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+		t.AttachCRSRuntime(rt)
 		if root := rt.WorkRoot(); root != "" {
 			t.SetRunDir(root)
 		}
 		if credRes := GetTaskCredentialResolver(taskID); credRes != nil {
 			t.SetTaskCredentialResolver(credRes)
 		}
+	}
+	if px := strings.TrimSpace(firstNonEmptyEnv("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy")); px != "" {
+		t.SetEgressProxy(px, strings.TrimSpace(os.Getenv("ARTEX_PROXY_CA_CERT")))
 	}
 	return t.buildAPIFuzzAuthFunc(), t.buildAPIFuzzOASTFunc()
 }

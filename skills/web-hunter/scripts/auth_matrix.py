@@ -142,7 +142,7 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
 
     # Default User-Agent if none provided
     if "User-Agent" not in req_headers and "user-agent" not in req_headers:
-        req_headers["User-Agent"] = "ARTEX-AuthMatrix/1.0 (Cyber Reasoning System)"
+        req_headers["User-Agent"] = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     handlers = [_ScopedRedirectHandler(skip_dns=bool(proxy))]
     if proxy:

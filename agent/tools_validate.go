@@ -224,6 +224,22 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			hostIntel := tb.QueryHostIntelligence(extractHostFromRawURL(a.URL), a.URL)
 			spec.WAFVendor = hostIntel.KnownWAF
 			ApplyCapabilityToTargetSpec(&spec, capProf)
+			if bp := tb.ActiveBypassPolicyForEndpoint(extractHostFromRawURL(a.URL), a.URL); bp != nil {
+				if spec.Headers == nil {
+					spec.Headers = map[string]string{}
+				}
+				if bp.ContentType != "" && headerCI(spec.Headers, "Content-Type") == "" {
+					spec.Headers["Content-Type"] = bp.ContentType
+				}
+				if bp.HeaderTrick != "" {
+					if hk, hv, ok := strings.Cut(bp.HeaderTrick, ":"); ok {
+						hk = strings.TrimSpace(hk)
+						if headerCI(spec.Headers, hk) == "" {
+							spec.Headers[hk] = strings.TrimSpace(hv)
+						}
+					}
+				}
+			}
 			if hostIntel.KnownWAF != "" {
 				var warm []string
 				seenWarm := map[string]bool{}
@@ -304,7 +320,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			case "cors":
 				res = validators.RunCORS(ctx, client, a.URL, a.Param, token, spec)
 			case "generic_invariant":
-				res = runGenericInvariantDiff(ctx, client, a.URL, a.Method, a.Headers, a.Body, a.BaselineURL, a.BaselineHeaders, a.BaselineBody, a.ExpectStatus, a.ExpectContains, a.ExpectAbsent, a.ExpectHeader, a.MinDeltaMs, token, spec)
+				res = runGenericInvariantDiffForTool(t, ctx, client, a.URL, a.Method, a.Headers, a.Body, a.BaselineURL, a.BaselineHeaders, a.BaselineBody, a.ExpectStatus, a.ExpectContains, a.ExpectAbsent, a.ExpectHeader, a.MinDeltaMs, token, spec)
 			}
 
 			var regPrimID string
@@ -346,6 +362,12 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 				}
 				valHost := extractHostFromRawURL(a.URL)
 				if outcomeCls != FailNone {
+					if outcomeCls == FailHumanChallenge {
+						_ = t.maybeTriggerHumanClearance(ctx, a.URL, 0, FailureClassification{
+							Class:     FailHumanChallenge,
+							Directive: firstErrSample,
+						}, true)
+					}
 					pivots := []string{"rotate_egress", "waf_evasion_encoding"}
 					directive := "Validator observed blocking (" + firstErrSample + "); rotate egress or mutate encoding/Content-Type."
 					switch outcomeCls {
@@ -663,6 +685,25 @@ func runGenericInvariantDiff(
 	token string,
 	opts ...validators.TargetSpec,
 ) *validators.Result {
+	return runGenericInvariantDiffForTool(nil, ctx, client, probeURL, method, probeHeaders, probeBody, baselineURL, baselineHeaders, baselineBody, expectStatus, expectContains, expectAbsent, expectHeader, minDeltaMs, token, opts...)
+}
+
+func runGenericInvariantDiffForTool(
+	t *ToolSet,
+	ctx context.Context,
+	client *http.Client,
+	probeURL, method string,
+	probeHeaders map[string]string,
+	probeBody string,
+	baselineURL string,
+	baselineHeaders map[string]string,
+	baselineBody string,
+	expectStatus int,
+	expectContains, expectAbsent, expectHeader string,
+	minDeltaMs int,
+	token string,
+	opts ...validators.TargetSpec,
+) *validators.Result {
 	var spec validators.TargetSpec
 	if len(opts) > 0 {
 		spec = opts[0]
@@ -694,8 +735,18 @@ func runGenericInvariantDiff(
 	if maxBackoffMs <= 0 {
 		maxBackoffMs = 6000
 	}
+	valHost := extractHostFromRawURL(probeURL)
+	var guardTaskID int64
+	if t != nil {
+		guardTaskID = t.taskID
+	}
 	doReq := func(rawURL, bodyStr string, hdrs map[string]string) (int, http.Header, string, int64, error) {
 		for attempt := 0; attempt <= rateLimitRetries; attempt++ {
+			if guardTaskID > 0 {
+				if err := WaitTargetGuard(ctx, guardTaskID, rawURL); err != nil {
+					return 0, nil, "", 0, err
+				}
+			}
 			var rdr io.Reader
 			if bodyStr != "" && m != http.MethodGet && m != http.MethodHead {
 				rdr = strings.NewReader(bodyStr)
@@ -722,8 +773,24 @@ func runGenericInvariantDiff(
 			}
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
 			_ = resp.Body.Close()
-			if resp.StatusCode == http.StatusTooManyRequests {
+			bodyText := string(b)
+			hdrFlat := make(map[string]string, len(resp.Header))
+			for hk, hvals := range resp.Header {
+				if len(hvals) > 0 {
+					hdrFlat[hk] = hvals[0]
+				}
+			}
+			fc := ClassifyFailureCatchAll(resp.StatusCode, hdrFlat, bodyText, resp.StatusCode >= 400)
+			if t != nil && fc.Class == FailHumanChallenge {
+				if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved && attempt < rateLimitRetries {
+					continue
+				}
+			}
+			if resp.StatusCode == http.StatusTooManyRequests || fc.Class == FailRateLimited {
 				res.RateLimited = true
+				if guardTaskID > 0 {
+					RecordTargetGuardSignal(guardTaskID, valHost, resp.StatusCode, FailRateLimited, fc.RetryAfterSec, bodyText)
+				}
 				if attempt < rateLimitRetries {
 					delay := time.Duration(min(maxBackoffMs, 500*(1<<attempt))) * time.Millisecond
 					if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
@@ -737,16 +804,23 @@ func runGenericInvariantDiff(
 					}
 					select {
 					case <-ctx.Done():
-						return resp.StatusCode, resp.Header, string(b), ms, ctx.Err()
+						return resp.StatusCode, resp.Header, bodyText, ms, ctx.Err()
 					case <-time.After(delay):
 						continue
 					}
 				}
 			}
-			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable {
+			if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock {
 				res.WAFBlocked = true
+				if guardTaskID > 0 {
+					RecordTargetGuardSignal(guardTaskID, valHost, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyText)
+				}
+			} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+				if guardTaskID > 0 {
+					RecordTargetGuardSuccess(guardTaskID, valHost)
+				}
 			}
-			return resp.StatusCode, resp.Header, string(b), ms, nil
+			return resp.StatusCode, resp.Header, bodyText, ms, nil
 		}
 		return 0, nil, "", 0, fmt.Errorf("generic invariant retries exhausted")
 	}

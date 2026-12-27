@@ -178,9 +178,12 @@ func ResolveVisionStored(model, mode, probe, probeSig, sig string) (supported bo
 
 // MetaEntry 是一个模型的推断元数据。
 type MetaEntry struct {
-	ContextK  int  `json:"context_k"`
-	MaxOutput int  `json:"max_output,omitempty"` // 单位 K；0=未知
-	Reasoning bool `json:"reasoning,omitempty"`
+	ContextK   int     `json:"context_k"`
+	MaxOutput  int     `json:"max_output,omitempty"` // 单位 K；0=未知
+	Reasoning  bool    `json:"reasoning,omitempty"`
+	Vision     bool    `json:"vision,omitempty"`
+	InputCost  float64 `json:"input_cost,omitempty"`
+	OutputCost float64 `json:"output_cost,omitempty"`
 }
 
 // MetaSource 说明推断结果的出处：meta=元数据表命中；preset=厂商预设模型条目

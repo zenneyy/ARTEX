@@ -126,7 +126,7 @@ MAX_MAP_BYTES = 64_000_000
 # 可区分度，而不是与 http_request 头集合逐字节相同）。
 # Accept-Encoding 与 scheme 无关：Chrome 在 http/https 下都声明 br/zstd；stdlib 无法解码，
 # 故只声明 gzip/deflate 并由 _decode 真解压——明文目标上同样存在这处残留差异，与 TLS 无关。
-UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+UA = {"User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
       "Accept": "*/*",
       "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
       "Accept-Encoding": "gzip, deflate"}

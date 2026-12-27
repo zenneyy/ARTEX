@@ -26,6 +26,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/honeyguard"
+	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -162,8 +163,14 @@ func (s *Server) buildPatchToolSet(taskID int64) *agent.ToolSet {
 	ts := agent.NewToolSet(expStore, "patch-watch")
 	ts.SetTaskID(taskID)
 	if s.m != nil {
+		if paddr := s.m.ProxyAddr(); paddr != "" {
+			ts.SetEgressProxy(paddr, s.m.ProxyCACert())
+		} else if gp := s.m.GlobalProxy(); gp != "" {
+			ts.SetEgressProxy(gp, "")
+		}
 		if s.m.pg != nil {
 			ts.SetAssetStore(s.m.Assets(), s.m.pg.Companies())
+			ts.SetFindingAuditor(s.m.pg)
 			if taskID > 0 {
 				if prof, found, err := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(taskID, 10)); err == nil && found && prof != nil {
 					ts.SetProgramProfile(prof)
@@ -172,6 +179,7 @@ func (s *Server) buildPatchToolSet(taskID int64) *agent.ToolSet {
 		} else {
 			ts.SetAssetStore(s.m.Assets(), nil)
 		}
+		ts.SetFindingRecorder(s.evidenceStore())
 		if ps := s.m.PrimitiveStore(); ps != nil {
 			ts.SetPrimitiveStore(ps)
 		}
@@ -180,6 +188,7 @@ func (s *Server) buildPatchToolSet(taskID int64) *agent.ToolSet {
 			ts.AttachCRSRuntime(agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore()))
 		}
 	}
+	ts.SetTaskCredentialResolver(s)
 	if s.dataDir != "" {
 		if taskID > 0 {
 			ts.SetRunDir(filepath.Join(s.dataDir, "tasks", strconv.FormatInt(taskID, 10)))
@@ -285,17 +294,56 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 	var manifest map[string]any
 	var diffText string
 
+	watchProxy := ""
+	var watchCACert string
+	if s.m != nil {
+		watchProxy = strings.TrimSpace(s.m.ProxyAddr())
+		if watchProxy == "" {
+			watchProxy = strings.TrimSpace(s.m.GlobalProxy())
+		}
+		watchCACert = s.m.ProxyCACert()
+	}
+
 	target := strings.TrimSpace(src.TargetURLOrRef)
-	if src.SourceType == "git" || src.DomainKind == "git_repo" {
-		if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
-			store.RecordWatchPollError(ctx, src.ID, "git watch target must be http(s) URL")
-			return nil, fmt.Errorf("git watch target must be http(s) URL")
+	srcTypeLower := strings.ToLower(strings.TrimSpace(src.SourceType))
+	switch srcTypeLower {
+	case "npm", "pypi", "wp_plugin", "composer", "maven", "gomod", "cargo":
+		tr := proxyTransport(watchProxy, watchCACert)
+		tr.DialContext = sandbox.SSRFProtectedDialContext(true, s.activeControlPorts()...)
+		regCli := &http.Client{
+			Timeout:   20 * time.Second,
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 6 {
+					return fmt.Errorf("too many redirects")
+				}
+				if !strings.EqualFold(req.URL.Scheme, "https") {
+					return fmt.Errorf("non-https upstream redirect blocked")
+				}
+				return sandbox.ValidateExternalURL(req.Context(), req.URL.String(), false, true, s.activeControlPorts()...)
+			},
 		}
-		if vErr := sandbox.ValidateExternalURL(ctx, target, false, true, s.activeControlPorts()...); vErr != nil {
-			store.RecordWatchPollError(ctx, src.ID, vErr.Error())
-			return nil, vErr
+		var rErr error
+		versionLabel, digest, diffText, manifest, rErr = agent.FetchRegistryWatchSnapshot(ctx, regCli, srcTypeLower, target, src.CurrentVersion)
+		if rErr != nil {
+			errMsg := config.RedactSecrets(rErr.Error())
+			store.RecordWatchPollError(ctx, src.ID, errMsg)
+			return nil, fmt.Errorf("%s", errMsg)
 		}
-		env := append(sandbox.SafeGitEnv(), honeyguard.GitSafeEnv(false)...)
+	default:
+		if srcTypeLower == "git" || src.DomainKind == "git_repo" {
+			if !strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://") {
+				store.RecordWatchPollError(ctx, src.ID, "git watch target must be http(s) URL")
+				return nil, fmt.Errorf("git watch target must be http(s) URL")
+			}
+			if vErr := sandbox.ValidateExternalURL(ctx, target, false, true, s.activeControlPorts()...); vErr != nil {
+				store.RecordWatchPollError(ctx, src.ID, vErr.Error())
+				return nil, vErr
+			}
+			env := append(sandbox.SafeGitEnv(), honeyguard.GitSafeEnv(false)...)
+			if watchProxy != "" {
+				env = append(env, "HTTPS_PROXY="+watchProxy, "HTTP_PROXY="+watchProxy)
+			}
 		if secret != "" {
 			if uParsed, pErr := url.Parse(target); pErr == nil && uParsed.Host != "" {
 				originPrefix := fmt.Sprintf("http.%s://%s/.extraheader", strings.ToLower(uParsed.Scheme), uParsed.Host)
@@ -429,11 +477,11 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			return nil, vErr
 		}
 		initURL, _ := url.Parse(target)
+		tr := proxyTransport(watchProxy, watchCACert)
+		tr.DialContext = sandbox.SSRFProtectedDialContext(false, s.activeControlPorts()...)
 		client := &http.Client{
-			Timeout: 15 * time.Second,
-			Transport: &http.Transport{
-				DialContext: sandbox.SSRFProtectedDialContext(false, s.activeControlPorts()...),
-			},
+			Timeout:   15 * time.Second,
+			Transport: tr,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
 				if len(via) >= 8 {
 					return fmt.Errorf("too many redirects")
@@ -457,14 +505,14 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 				req.Header.Set("Authorization", "Bearer "+secret)
 			}
 		}
-		req.Header.Set("User-Agent", "ARTEX-PatchWatch/1.0")
+		req.Header.Set("User-Agent", opsec.DefaultUserAgent)
 		resp, rErr := client.Do(req)
 		if rErr != nil {
 			errMsg := config.RedactSecrets(rErr.Error())
 			store.RecordWatchPollError(ctx, src.ID, errMsg)
 			return nil, fmt.Errorf("%s", errMsg)
 		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 		_ = resp.Body.Close()
 		if resp.StatusCode >= 400 {
 			preview := config.RedactSecrets(strings.TrimSpace(string(body[:minIntPW(len(body), 240)])))
@@ -495,6 +543,7 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 			"preview":     string(body[:minIntPW(len(body), 262144)]),
 		}
 	}
+	} // end switch srcTypeLower default
 
 	prevSnapID := src.LastSnapshotID
 	snap, createdNew, diffEv, recErr := store.RecordSnapshotIfChanged(ctx, src.ID, versionLabel, digest, "", manifest, manifest)
@@ -523,7 +572,7 @@ func (s *Server) pollSinglePatchWatch(ctx context.Context, watchID int64) (map[s
 		} else if src.DomainKind == "cloud_iac" || src.DomainKind == "k8s" {
 			reqMap["old_iac"] = prevText
 			reqMap["new_iac"] = currText
-		} else if src.DomainKind == "android_apk" {
+		} else if src.DomainKind == "android_apk" || src.DomainKind == "browser_extension" {
 			reqMap["old_manifest"] = prevText
 			reqMap["new_manifest"] = currText
 		} else if prevText != "" && currText != "" && diffText == "" {
@@ -688,16 +737,270 @@ func writeEphemeralGitAskpass(username, secret string) (string, error) {
 	return p, nil
 }
 
+type unifiedDiffOp struct {
+	kind byte // ' ', '-', '+'
+	line string
+}
+
+// buildUnifiedLineDiff computes a minimal context-preserving unified diff (3-line context)
+// between prevText and currText so downstream semantic analyzers only see real changed hunks.
 func buildUnifiedLineDiff(name, prevText, currText string) string {
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n", name, name))
-	for _, l := range strings.Split(prevText, "\n") {
-		b.WriteString("-" + l + "\n")
+	prevText = strings.ReplaceAll(prevText, "\r\n", "\n")
+	currText = strings.ReplaceAll(currText, "\r\n", "\n")
+	if prevText == currText {
+		return ""
 	}
-	for _, l := range strings.Split(currText, "\n") {
-		b.WriteString("+" + l + "\n")
+	prevLines := strings.Split(prevText, "\n")
+	currLines := strings.Split(currText, "\n")
+	if len(prevLines) > 0 && prevLines[len(prevLines)-1] == "" {
+		prevLines = prevLines[:len(prevLines)-1]
+	}
+	if len(currLines) > 0 && currLines[len(currLines)-1] == "" {
+		currLines = currLines[:len(currLines)-1]
+	}
+
+	// Trim identical prefix and suffix in O(N) before running LCS on the changed middle span.
+	prefix := 0
+	for prefix < len(prevLines) && prefix < len(currLines) && prevLines[prefix] == currLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(prevLines)-prefix && suffix < len(currLines)-prefix &&
+		prevLines[len(prevLines)-1-suffix] == currLines[len(currLines)-1-suffix] {
+		suffix++
+	}
+
+	midPrev := prevLines[prefix : len(prevLines)-suffix]
+	midCurr := currLines[prefix : len(currLines)-suffix]
+
+	ops := make([]unifiedDiffOp, 0, len(prevLines)+len(currLines))
+	for i := 0; i < prefix; i++ {
+		ops = append(ops, unifiedDiffOp{kind: ' ', line: prevLines[i]})
+	}
+	ops = append(ops, diffMiddleLines(midPrev, midCurr)...)
+	for i := len(prevLines) - suffix; i < len(prevLines); i++ {
+		ops = append(ops, unifiedDiffOp{kind: ' ', line: prevLines[i]})
+	}
+
+	const ctxLines = 3
+	type hunkRange struct{ start, end int }
+	var hunks []hunkRange
+	for i := 0; i < len(ops); {
+		if ops[i].kind == ' ' {
+			i++
+			continue
+		}
+		hStart := i - ctxLines
+		if hStart < 0 {
+			hStart = 0
+		}
+		j := i
+		lastChange := i
+		for j < len(ops) {
+			if ops[j].kind != ' ' {
+				lastChange = j
+				j++
+				continue
+			}
+			if j-lastChange > ctxLines*2 {
+				break
+			}
+			j++
+		}
+		hEnd := lastChange + 1 + ctxLines
+		if hEnd > len(ops) {
+			hEnd = len(ops)
+		}
+		if len(hunks) > 0 && hStart <= hunks[len(hunks)-1].end {
+			if hEnd > hunks[len(hunks)-1].end {
+				hunks[len(hunks)-1].end = hEnd
+			}
+		} else {
+			hunks = append(hunks, hunkRange{start: hStart, end: hEnd})
+		}
+		i = hEnd
+	}
+	if len(hunks) == 0 {
+		return ""
+	}
+
+	// Precompute 1-based line coordinates before each op index.
+	oldPos := make([]int, len(ops)+1)
+	newPos := make([]int, len(ops)+1)
+	oLine, nLine := 1, 1
+	for idx, op := range ops {
+		oldPos[idx] = oLine
+		newPos[idx] = nLine
+		if op.kind == ' ' || op.kind == '-' {
+			oLine++
+		}
+		if op.kind == ' ' || op.kind == '+' {
+			nLine++
+		}
+	}
+	oldPos[len(ops)] = oLine
+	newPos[len(ops)] = nLine
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("--- a/%s\n+++ b/%s\n", name, name))
+	for _, h := range hunks {
+		oldCount, newCount := 0, 0
+		for k := h.start; k < h.end; k++ {
+			if ops[k].kind == ' ' || ops[k].kind == '-' {
+				oldCount++
+			}
+			if ops[k].kind == ' ' || ops[k].kind == '+' {
+				newCount++
+			}
+		}
+		oldStart := oldPos[h.start]
+		newStart := newPos[h.start]
+		if oldCount == 0 && oldStart > 0 {
+			oldStart--
+		}
+		if newCount == 0 && newStart > 0 {
+			newStart--
+		}
+		b.WriteString(fmt.Sprintf("@@ -%d,%d +%d,%d @@\n", oldStart, oldCount, newStart, newCount))
+		for k := h.start; k < h.end; k++ {
+			b.WriteByte(ops[k].kind)
+			b.WriteString(ops[k].line)
+			b.WriteByte('\n')
+		}
 	}
 	return b.String()
+}
+
+func diffMiddleLines(a, b []string) []unifiedDiffOp {
+	n, m := len(a), len(b)
+	if n == 0 && m == 0 {
+		return nil
+	}
+	if n == 0 {
+		out := make([]unifiedDiffOp, 0, m)
+		for _, l := range b {
+			out = append(out, unifiedDiffOp{kind: '+', line: l})
+		}
+		return out
+	}
+	if m == 0 {
+		out := make([]unifiedDiffOp, 0, n)
+		for _, l := range a {
+			out = append(out, unifiedDiffOp{kind: '-', line: l})
+		}
+		return out
+	}
+	// Exact LCS DP up to ~1.5M cells; linear patience-anchor fallback for huge minified/bundle diffs.
+	if n*m > 1_500_000 {
+		return diffLargeByUniqueAnchors(a, b)
+	}
+	cols := m + 1
+	dp := make([]int32, (n+1)*cols)
+	for i := n - 1; i >= 0; i-- {
+		row := i * cols
+		nextRow := (i + 1) * cols
+		for j := m - 1; j >= 0; j-- {
+			if a[i] == b[j] {
+				dp[row+j] = dp[nextRow+j+1] + 1
+			} else if dp[nextRow+j] >= dp[row+j+1] {
+				dp[row+j] = dp[nextRow+j]
+			} else {
+				dp[row+j] = dp[row+j+1]
+			}
+		}
+	}
+	out := make([]unifiedDiffOp, 0, n+m)
+	i, j := 0, 0
+	for i < n && j < m {
+		if a[i] == b[j] {
+			out = append(out, unifiedDiffOp{kind: ' ', line: a[i]})
+			i++
+			j++
+		} else if dp[(i+1)*cols+j] >= dp[i*cols+j+1] {
+			out = append(out, unifiedDiffOp{kind: '-', line: a[i]})
+			i++
+		} else {
+			out = append(out, unifiedDiffOp{kind: '+', line: b[j]})
+			j++
+		}
+	}
+	for i < n {
+		out = append(out, unifiedDiffOp{kind: '-', line: a[i]})
+		i++
+	}
+	for j < m {
+		out = append(out, unifiedDiffOp{kind: '+', line: b[j]})
+		j++
+	}
+	return out
+}
+
+func diffLargeByUniqueAnchors(a, b []string) []unifiedDiffOp {
+	aCounts := make(map[string]int, len(a))
+	bCounts := make(map[string]int, len(b))
+	for _, s := range a {
+		aCounts[s]++
+	}
+	for _, s := range b {
+		bCounts[s]++
+	}
+	bIdx := make(map[string]int, len(b))
+	for j, s := range b {
+		if aCounts[s] == 1 && bCounts[s] == 1 {
+			bIdx[s] = j
+		}
+	}
+	type pair struct{ ai, bi int }
+	var anchors []pair
+	lastB := -1
+	for i, s := range a {
+		if j, ok := bIdx[s]; ok && j > lastB {
+			anchors = append(anchors, pair{ai: i, bi: j})
+			lastB = j
+		}
+	}
+	if len(anchors) == 0 {
+		out := make([]unifiedDiffOp, 0, len(a)+len(b))
+		for _, l := range a {
+			out = append(out, unifiedDiffOp{kind: '-', line: l})
+		}
+		for _, l := range b {
+			out = append(out, unifiedDiffOp{kind: '+', line: l})
+		}
+		return out
+	}
+	out := make([]unifiedDiffOp, 0, len(a)+len(b))
+	ai, bi := 0, 0
+	for _, anc := range anchors {
+		subA := a[ai:anc.ai]
+		subB := b[bi:anc.bi]
+		if len(subA)*len(subB) <= 250_000 {
+			out = append(out, diffMiddleLines(subA, subB)...)
+		} else {
+			for _, l := range subA {
+				out = append(out, unifiedDiffOp{kind: '-', line: l})
+			}
+			for _, l := range subB {
+				out = append(out, unifiedDiffOp{kind: '+', line: l})
+			}
+		}
+		out = append(out, unifiedDiffOp{kind: ' ', line: a[anc.ai]})
+		ai = anc.ai + 1
+		bi = anc.bi + 1
+	}
+	subA := a[ai:]
+	subB := b[bi:]
+	if len(subA)*len(subB) <= 250_000 {
+		out = append(out, diffMiddleLines(subA, subB)...)
+	} else {
+		for _, l := range subA {
+			out = append(out, unifiedDiffOp{kind: '-', line: l})
+		}
+		for _, l := range subB {
+			out = append(out, unifiedDiffOp{kind: '+', line: l})
+		}
+	}
+	return out
 }
 
 func minIntPW(a, b int) int {

@@ -100,17 +100,40 @@ type taskLLMSelection struct {
 
 type taskLLMStreamHooks struct {
 	current    func() (taskLLMSelection, error)
+	currentCtx func(context.Context) (taskLLMSelection, error)
 	exhaust    func(taskLLMSelection, error) (db.TaskLLMTransition, error)
 	transition func(taskLLMSelection, db.TaskLLMTransition, error)
 }
 
-// current resolves the provider this role runs on, by precedence:
-// Agent 绑定 → 任务 LLM 配置链 → 全局/环境配置。
-// 绑定优先于任务链：某个角色被显式指定了模型，就一直跑在那个模型上；绑定不存在或
-// 构建失败时才降级到任务链，任务链为空时再降级到全局配置。
-// 返回的 profile id 只有走任务链时才非零 —— streamTaskLLM 以此判断额度错误是否
-// 应该推进任务的故障转移状态（绑定/全局路径不改任务链状态，沿用既有语义）。
+func (r *taskLLMRuntime) effectiveAgentKey(ctx context.Context) string {
+	if k := strings.TrimSpace(agent.AgentKeyFromContext(ctx)); k != "" {
+		return k
+	}
+	return r.agentKey
+}
+
+func (r *taskLLMRuntime) resolveAgentBindingFor(agentKey string) (llm.Provider, agent.Config, bool) {
+	if strings.TrimSpace(agentKey) != "" {
+		if prov, cfg, ok := r.s.agentBindingProvider(agentKey); ok {
+			return prov, cfg, true
+		}
+	}
+	if r.agentKey != "" && r.agentKey != agentKey {
+		return r.s.agentBindingProvider(r.agentKey)
+	}
+	return nil, agent.Config{}, false
+}
+
+// current resolves the provider this role runs on, using r.agentKey.
 func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
+	return r.currentFor(context.Background())
+}
+
+// currentFor resolves the provider for the effective role (including specialist keys
+// like worker_bypass carried via context), by precedence:
+// Agent 绑定 (specialist -> worker) → 任务 LLM 配置链 → 全局/环境配置。
+func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, error) {
+	effKey := r.effectiveAgentKey(ctx)
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return taskLLMSelection{}, err
@@ -131,7 +154,7 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 			return sel, nil
 		}
 	}
-	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if prov, cfg, ok := r.resolveAgentBindingFor(effKey); ok {
 		sel.provider, sel.retry = prov, cfg.Retry
 		return sel, nil
 	}
@@ -168,6 +191,10 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 // the caller. If failover switches profiles, the change takes effect on the next
 // agent run (a fresh Session is built per run in captureRun).
 func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
+	return r.activeCfgFor(r.agentKey)
+}
+
+func (r *taskLLMRuntime) activeCfgFor(agentKey string) (agent.Config, bool) {
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return agent.Config{}, false
@@ -176,7 +203,7 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	if err != nil || pt == nil {
 		return agent.Config{}, false
 	}
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	if _, cfg, ok := r.resolveAgentBindingFor(agentKey); ok {
 		return cfg, true
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
@@ -190,22 +217,24 @@ func (r *taskLLMRuntime) activeCfg() (agent.Config, bool) {
 	return agent.Config{}, false
 }
 
-// nonStreaming reports whether the task's currently-active LLM source is set to
-// non-streaming. Unresolvable → streaming (false), the safe default.
-func (r *taskLLMRuntime) nonStreaming() bool {
-	cfg, ok := r.activeCfg()
+func (r *taskLLMRuntime) nonStreaming() bool { return r.nonStreamingFor(r.agentKey) }
+
+func (r *taskLLMRuntime) nonStreamingFor(agentKey string) bool {
+	cfg, ok := r.activeCfgFor(agentKey)
 	return ok && !cfg.Stream
 }
 
-// maxTokens returns the currently-active source's per-reply output cap.
-// Unresolvable → 0, i.e. send no cap, matching the pre-setting behaviour.
-func (r *taskLLMRuntime) maxTokens() int {
-	cfg, _ := r.activeCfg() // 未解析出配置时是零值 0
+func (r *taskLLMRuntime) maxTokens() int { return r.maxTokensFor(r.agentKey) }
+
+func (r *taskLLMRuntime) maxTokensFor(agentKey string) int {
+	cfg, _ := r.activeCfgFor(agentKey)
 	return cfg.MaxTokens
 }
 
-func (r *taskLLMRuntime) vision() bool {
-	cfg, ok := r.activeCfg()
+func (r *taskLLMRuntime) vision() bool { return r.visionFor(r.agentKey) }
+
+func (r *taskLLMRuntime) visionFor(agentKey string) bool {
+	cfg, ok := r.activeCfgFor(agentKey)
 	return ok && cfg.Vision
 }
 
@@ -222,7 +251,8 @@ func parseTaskID(id string) (int64, error) {
 // exhausted, and how to emit a failover transition.
 func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 	return taskLLMStreamHooks{
-		current: r.current,
+		current:    r.current,
+		currentCtx: r.currentFor,
 		exhaust: func(selection taskLLMSelection, cause error) (db.TaskLLMTransition, error) {
 			taskNum, _ := parseTaskID(r.taskID)
 			transition, err := r.s.m.pg.MarkTaskLLMProfileQuotaExhaustedAtRevision(taskNum, selection.profileID, selection.revision, cause.Error())
@@ -257,7 +287,15 @@ func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest
 
 func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) (llm.Message, string, llm.Usage, error) {
 	for {
-		selection, err := hooks.current()
+		var (
+			selection taskLLMSelection
+			err       error
+		)
+		if hooks.currentCtx != nil {
+			selection, err = hooks.currentCtx(ctx)
+		} else {
+			selection, err = hooks.current()
+		}
 		if err != nil {
 			return llm.Message{}, "", llm.Usage{}, err
 		}
@@ -308,7 +346,15 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
 		for {
-			selection, err := hooks.current()
+			var (
+				selection taskLLMSelection
+				err       error
+			)
+			if hooks.currentCtx != nil {
+				selection, err = hooks.currentCtx(ctx)
+			} else {
+				selection, err = hooks.current()
+			}
 			if err != nil {
 				yield(llm.StreamEvent{}, err)
 				return
@@ -489,7 +535,11 @@ func isRetryableStreamError(err error) bool {
 // CompactionWindow mirrors current()'s precedence so the context window always
 // matches the provider the role will actually stream on.
 func (r *taskLLMRuntime) CompactionWindow() int {
-	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+	return r.CompactionWindowFor(r.agentKey)
+}
+
+func (r *taskLLMRuntime) CompactionWindowFor(agentKey string) int {
+	if _, cfg, ok := r.resolveAgentBindingFor(agentKey); ok {
 		return cfg.CompactionWindow()
 	}
 	taskNum, err := parseTaskID(r.taskID)
@@ -531,7 +581,7 @@ func (s *Server) agentBindingProvider(agentKey string) (llm.Provider, agent.Conf
 	if id == nil {
 		return nil, agent.Config{}, false
 	}
-	prov, cfg, ok := s.providerForProfile(*id)
+	prov, cfg, ok := s.providerForAgentProfile(agentKey, *id)
 	if !ok {
 		return nil, agent.Config{}, false
 	}
@@ -623,9 +673,13 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetPrimitiveStore(s.m.PrimitiveStore())
 	wk.SetProgramProfile(programProfile)
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
+	wk.SetCompactionWindowForRole(workerRuntime.CompactionWindowFor)
 	wk.SetNonStreaming(workerRuntime.nonStreaming) // 按任务当前激活 profile 的流式开关(每轮读)
+	wk.SetNonStreamingForRole(workerRuntime.nonStreamingFor)
 	wk.SetVision(workerRuntime.vision)
+	wk.SetVisionForRole(workerRuntime.visionFor)
 	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
+	wk.SetMaxTokensForRole(workerRuntime.maxTokensFor)
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetBudgetResolver(func(agentKey string) (int, time.Duration) {
@@ -637,6 +691,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetProxyAuth(s.m.AuthenticatedProxyAddr())
 	wk.SetWebSearch(s.webSearchFor("worker"))
+	wk.SetWebSearchForRole(s.webSearchFor)
 	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
 	wk.SetTaskAuthBlock(authBlock)
 	wk.SetTaskCredentialResolver(s)
@@ -669,10 +724,13 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	if pin := s.m.CompactorProfileID(); pin > 0 {
 		compactorRuntime = &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner", pin: pin}
 	}
-	pl.SetCompactor(agent.NewCompactor(compactorRuntime, "task-router"))
+	pl.SetCompactor(agent.NewCompactor(compactorRuntime, "task-router").SetDynamicConfig(s.m.CompactionSettings))
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetFindingAuditor(s.m.pg)
+	main.SetArtifactRecorder(s)
+	main.SetTaskCredentialResolver(s)
+	main.SetEnrich(s.m.Enrich())
 	main.SetPrimitiveStore(s.m.PrimitiveStore())
 	main.SetProgramProfile(programProfile)
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)

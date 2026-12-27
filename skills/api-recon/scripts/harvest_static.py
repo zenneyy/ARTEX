@@ -24,8 +24,9 @@ if _COMMON_DIR not in sys.path:
     sys.path.insert(0, _COMMON_DIR)
 from artex_guard import (
     check_ssrf_url as _guard_url,
-    ScopedRedirectHandler as _ScopedRedirectHandler,
+    default_user_agent as _default_ua,
     enforce_program_profile as _enforce_program_profile,
+    guarded_urlopen as _guarded_urlopen,
 )
 
 def _build_ssl_context():
@@ -41,20 +42,13 @@ def _build_ssl_context():
 
 
 CTX = _build_ssl_context()
-# 不要在脚本里写死可读标记：UA 会出现在目标的访问日志里。
-# 需要指定 UA 时用环境变量 RECON_UA；缺省值必须中性、不含产品/能力名。
-UA = os.environ.get("RECON_UA") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+# Never embed product markers in User-Agent; honour RECON_UA / ARTEX_OPSEC_USER_AGENT.
+UA = os.environ.get("RECON_UA") or _default_ua()
 
 def fetch(url, binary=False):
     try:
-        _enforce_program_profile(url, method="GET")
-        _guard_url(url)
         req = urllib.request.Request(url, headers={"User-Agent": UA})
-        opener = urllib.request.build_opener(
-            _ScopedRedirectHandler(),
-            urllib.request.HTTPSHandler(context=CTX),
-        )
-        with opener.open(req, timeout=25) as r:
+        with _guarded_urlopen(req, timeout=25, context=CTX, method="GET") as r:
             data = r.read()
             return (data if binary else data.decode("utf-8", "ignore")), r.status
     except Exception as e:

@@ -1386,8 +1386,21 @@ func (sess *taskBrowserSession) harvestObservedURL(method, rawURL, contentType s
 
 	ts := agent.NewToolSet(nil, "computer_browser")
 	ts.SetTaskID(sess.taskID)
-	if sess.s != nil && sess.s.m != nil && sess.s.m.assets != nil {
-		ts.SetAssetStore(sess.s.m.assets, sess.s.m.assets.Companies())
+	if sess.s != nil && sess.s.m != nil {
+		if sess.s.m.assets != nil {
+			ts.SetAssetStore(sess.s.m.assets, sess.s.m.assets.Companies())
+		}
+		if sess.s.m.pg != nil {
+			if p, found, err := sess.s.m.pg.GetTaskProgramProfile(strconv.FormatInt(sess.taskID, 10)); err == nil && found && p != nil {
+				ts.SetProgramProfile(p)
+			}
+		}
+		if ps := sess.s.m.PrimitiveStore(); ps != nil {
+			ts.SetPrimitiveStore(ps)
+			ts.AttachCRSRuntime(agent.GetTaskCRSRuntime(sess.taskID, ps))
+		} else {
+			ts.AttachCRSRuntime(agent.GetTaskCRSRuntime(sess.taskID, nil))
+		}
 	}
 	var seedMeta agent.CRSSeedEndpoint
 	if contentType != "" {

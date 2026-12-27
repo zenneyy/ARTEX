@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,46 @@ func (s *Server) listActiveFindingRetests(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, 200, map[string]any{"retests": items})
+}
+
+func (s *Server) listTaskRetestCandidates(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	taskID, ok := pathInt(r, "id")
+	if !ok || taskID <= 0 {
+		writeErr(w, 400, "bad task id")
+		return
+	}
+	var severities []string
+	if rawSev := strings.TrimSpace(r.URL.Query().Get("severities")); rawSev != "" {
+		for _, part := range strings.Split(rawSev, ",") {
+			if p := strings.ToLower(strings.TrimSpace(part)); p != "" {
+				severities = append(severities, p)
+			}
+		}
+	} else {
+		severities = []string{"critical", "high"}
+	}
+	cands, err := pg.RetestCandidates(taskID, severities, 200)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	statesMap, err := pg.RetestStatesByTask(taskID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	states := make([]db.RetestState, 0, len(statesMap))
+	for _, st := range statesMap {
+		states = append(states, st)
+	}
+	writeJSON(w, 200, map[string]any{
+		"candidates":    cands,
+		"retest_states": states,
+	})
 }
 
 func (s *Server) listFindingRetests(w http.ResponseWriter, r *http.Request) {
@@ -214,6 +255,23 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				}
 				ts := agent.NewToolSet(nil, "retester")
 				ts.SetTaskID(taskID)
+				if s.m != nil {
+					if taskID > 0 && s.m.dir != "" {
+						ts.SetRunDir(filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10)))
+					}
+					if paddr := s.m.ProxyAddr(); paddr != "" {
+						ts.SetEgressProxy(paddr, s.m.ProxyCACert())
+					} else if gp := s.m.GlobalProxy(); gp != "" {
+						ts.SetEgressProxy(gp, "")
+					}
+					if s.m.pg != nil && taskID > 0 {
+						if prof, found, err := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(taskID, 10)); err == nil && found && prof != nil {
+							ts.SetProgramProfile(prof)
+						}
+					}
+					ts.AttachCRSRuntime(agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore()))
+				}
+				ts.SetTaskCredentialResolver(s)
 				if as := s.m.Assets(); as != nil {
 					ts.SetAssetStore(as, as.Companies())
 				}

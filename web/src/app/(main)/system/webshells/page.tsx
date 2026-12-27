@@ -4,6 +4,7 @@ import * as React from "react";
 
 import {
   HeartPulseIcon,
+  Link2Icon,
   Loader2Icon,
   PencilIcon,
   PlayIcon,
@@ -57,6 +58,9 @@ export default function WebShellsPage() {
     name: "", url: "", method: "POST", encoding: "raw", kind: "", host: "", os: "", privilege: "", path: "", note: "", body_template: "",
   });
   const [editSaving, setEditSaving] = React.useState(false);
+  const [assetTarget, setAssetTarget] = React.useState<WebShellRow | null>(null);
+  const [assetIdInput, setAssetIdInput] = React.useState("");
+  const [bindingAsset, setBindingAsset] = React.useState(false);
   const [form, setForm] = React.useState({
     task_id: "",
     asset_id: "",
@@ -96,6 +100,27 @@ export default function WebShellsPage() {
       void load();
     } catch (e) {
       toast.error(`探活失败：${String(e)}`);
+    }
+  };
+
+  const bindAsset = async () => {
+    if (!assetTarget) return;
+    const aid = Number(assetIdInput.trim());
+    if (!Number.isFinite(aid) || aid <= 0) {
+      toast.error("请输入有效的资产 ID (>0)");
+      return;
+    }
+    setBindingAsset(true);
+    try {
+      await api.registerWebshellAsset(assetTarget.id, aid);
+      toast.success(`WebShell#${assetTarget.id} 已关联资产 #${aid}`);
+      setAssetTarget(null);
+      setAssetIdInput("");
+      void load();
+    } catch (e) {
+      toast.error(`关联资产失败：${String(e)}`);
+    } finally {
+      setBindingAsset(false);
     }
   };
 
@@ -320,6 +345,9 @@ export default function WebShellsPage() {
                       <Button variant="ghost" size="icon" title="编辑" onClick={() => openEdit(r)}>
                         <PencilIcon className="size-4" />
                       </Button>
+                      <Button variant="ghost" size="icon" title="关联资产" onClick={() => { setAssetTarget(r); setAssetIdInput(r.asset_id ? String(r.asset_id) : ""); }}>
+                        <Link2Icon className="size-4" />
+                      </Button>
                       <Button variant="ghost" size="icon" title="执行" onClick={() => { setExec(r); setCommand(""); setOutput(""); }}>
                         <PlayIcon className="size-4" />
                       </Button>
@@ -400,6 +428,32 @@ export default function WebShellsPage() {
           <DialogFooter>
             <Button variant="outline" onClick={() => setAddOpen(false)}>取消</Button>
             <Button onClick={() => void add()} disabled={saving}>{saving ? "保存中…" : "保存"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={!!assetTarget} onOpenChange={(o) => !o && setAssetTarget(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>关联资产 · WebShell#{assetTarget?.id}</DialogTitle>
+            <DialogDescription>将此 WebShell 锚定到现有资产图谱节点 ID。</DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label>目标资产 ID</Label>
+            <Input
+              type="number"
+              min={1}
+              value={assetIdInput}
+              onChange={(e) => setAssetIdInput(e.target.value)}
+              placeholder="输入资产数字 ID"
+              className="font-mono text-xs"
+            />
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAssetTarget(null)}>取消</Button>
+            <Button onClick={() => void bindAsset()} disabled={bindingAsset}>
+              {bindingAsset ? "绑定中…" : "确认绑定"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>

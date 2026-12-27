@@ -558,6 +558,66 @@ func (m *Manager) SetWorkers(n int) error {
 func (m *Manager) Enrich() *enrich.Engine { return m.enrich }
 
 const settingCompactorProfileID = "compactor_profile_id"
+const (
+	settingLLMRecordBodyMode    = "llm_record_body_mode"
+	settingCompactionMaxTokens  = "compaction_max_tokens"
+	settingCompactionTimeoutSec = "compaction_timeout_seconds"
+	settingCompactionMaxMembers = "compaction_max_members"
+)
+
+// LLMRecordBodyMode returns the persisted LLM body capture mode ("off" | "errors" | "full"), defaulting to "errors".
+func (m *Manager) LLMRecordBodyMode() string {
+	if m == nil || m.pg == nil {
+		return "errors"
+	}
+	v, ok, err := m.pg.GetSetting(settingLLMRecordBodyMode)
+	if err != nil || !ok {
+		return "errors"
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "off":
+		return "off"
+	case "full":
+		return "full"
+	case "errors":
+		return "errors"
+	default:
+		return "errors"
+	}
+}
+
+// SetLLMRecordBodyMode validates and persists the LLM body recording strategy.
+func (m *Manager) SetLLMRecordBodyMode(mode string) error {
+	if m == nil || m.pg == nil {
+		return fmt.Errorf("数据库未就绪")
+	}
+	norm := strings.ToLower(strings.TrimSpace(mode))
+	switch norm {
+	case "off", "errors", "full":
+		return m.pg.SetSetting(settingLLMRecordBodyMode, norm)
+	default:
+		return fmt.Errorf("llm_record_body_mode 仅支持 off / errors / full")
+	}
+}
+
+// CompactionSettings returns the configured (maxTokens, timeoutSeconds, maxMembers); 0 = use defaults.
+func (m *Manager) CompactionSettings() (int, int, int) {
+	if m == nil || m.pg == nil {
+		return 0, 0, 0
+	}
+	readInt := func(k string) int {
+		v, ok, err := m.pg.GetSetting(k)
+		if err != nil || !ok {
+			return 0
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil || n < 0 {
+			return 0
+		}
+		return n
+	}
+	return readInt(settingCompactionMaxTokens), readInt(settingCompactionTimeoutSec), readInt(settingCompactionMaxMembers)
+}
 
 // CompactorProfileID returns the pinned LLM profile id for cold-node compaction (0 = follow task planner).
 func (m *Manager) CompactorProfileID() int64 {

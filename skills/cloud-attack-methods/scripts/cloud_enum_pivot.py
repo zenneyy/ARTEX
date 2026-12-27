@@ -156,8 +156,9 @@ def probe_object_storage_url(url: str, timeout: float = 6.0) -> dict:
         ("s3_list", f"{base}/?list-type=2&max-keys=5"),
         ("azure_blob_list", f"{base}/?restype=container&comp=list&maxresults=5"),
     ]
+    _opsec_ua = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     for kind, probe_url in probes:
-        req = urllib.request.Request(probe_url, method="GET", headers={"User-Agent": "ARTEX-CloudAudit/1.0"})
+        req = urllib.request.Request(probe_url, method="GET", headers={"User-Agent": _opsec_ua})
         try:
             with _guarded_urlopen(req, timeout=timeout) as resp:
                 body = resp.read(16384).decode("utf-8", errors="replace")
@@ -242,7 +243,7 @@ def sign_aws_v4_request(
         "X-Amz-Date": amz_date,
         "X-Amz-Content-SHA256": payload_hash,
         "Authorization": f"AWS4-HMAC-SHA256 Credential={access_key}/{cred_scope}, SignedHeaders={signed_hdrs}, Signature={sig}",
-        "User-Agent": "ARTEX-CloudAudit/2.0",
+        "User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     }
     if session_token:
         out_headers["X-Amz-Security-Token"] = session_token
@@ -399,11 +400,12 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
     """Read-only GCP Cloud Resource Manager / GCS & Azure ARM Storage/KeyVault enumeration when OAuth bearer tokens are supplied."""
     out = {}
     gcp_tok = str(cfg.get("gcp_token") or "").strip()
+    _ua = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     if gcp_tok:
         gcp_url = "https://cloudresourcemanager.googleapis.com/v1/projects"
         req = urllib.request.Request(
             gcp_url,
-            headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": "ARTEX-CloudAudit/2.0"},
+            headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": _ua},
         )
         try:
             with _guarded_urlopen(req, timeout=6.0) as resp:
@@ -415,7 +417,7 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
                         pid = proj.get("projectId")
                         if pid:
                             burl = f"https://storage.googleapis.com/storage/v1/b?project={urllib.parse.quote(str(pid))}"
-                            breq = urllib.request.Request(burl, headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": "ARTEX-CloudAudit/2.0"})
+                            breq = urllib.request.Request(burl, headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": _ua})
                             with _guarded_urlopen(breq, timeout=5.0) as br:
                                 out["gcp"]["gcs_buckets_status"] = br.status
                                 out["gcp"]["gcs_buckets_sample"] = br.read(4096).decode("utf-8", errors="replace")
@@ -428,7 +430,7 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
         az_url = "https://management.azure.com/subscriptions?api-version=2020-01-01"
         req = urllib.request.Request(
             az_url,
-            headers={"Authorization": f"Bearer {az_tok}", "User-Agent": "ARTEX-CloudAudit/2.0"},
+            headers={"Authorization": f"Bearer {az_tok}", "User-Agent": _ua},
         )
         try:
             with _guarded_urlopen(req, timeout=6.0) as resp:
@@ -440,7 +442,7 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
                         sid = sub.get("subscriptionId")
                         if sid:
                             rg_url = f"https://management.azure.com/subscriptions/{urllib.parse.quote(str(sid))}/resources?api-version=2021-04-01"
-                            rg_req = urllib.request.Request(rg_url, headers={"Authorization": f"Bearer {az_tok}", "User-Agent": "ARTEX-CloudAudit/2.0"})
+                            rg_req = urllib.request.Request(rg_url, headers={"Authorization": f"Bearer {az_tok}", "User-Agent": _ua})
                             with _guarded_urlopen(rg_req, timeout=5.0) as rr:
                                 out["azure"]["resources_status"] = rr.status
                                 out["azure"]["resources_sample"] = rr.read(4096).decode("utf-8", errors="replace")
@@ -482,10 +484,11 @@ def _probe_imds_fallback(cfg: dict) -> dict:
         return {"skipped": True, "reason": "no_imds_urls"}
     findings = []
     attempts = []
+    _ua = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     for base in urls[:4]:
         b = base.rstrip("/")
         # Attempt 1: IMDSv1 direct GET
-        req1 = urllib.request.Request(f"{b}/latest/meta-data/iam/security-credentials/", method="GET", headers={"User-Agent": "ARTEX-CloudAudit/2.0"})
+        req1 = urllib.request.Request(f"{b}/latest/meta-data/iam/security-credentials/", method="GET", headers={"User-Agent": _ua})
         try:
             with _guarded_urlopen(req1, timeout=4.0) as r1:
                 body1 = r1.read(4096).decode("utf-8", errors="replace")
@@ -499,7 +502,7 @@ def _probe_imds_fallback(cfg: dict) -> dict:
                 tok_req = urllib.request.Request(
                     f"{b}/latest/api/token",
                     method="PUT",
-                    headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600", "User-Agent": "ARTEX-CloudAudit/2.0"},
+                    headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600", "User-Agent": _ua},
                 )
                 try:
                     with _guarded_urlopen(tok_req, timeout=4.0) as tr:
@@ -508,7 +511,7 @@ def _probe_imds_fallback(cfg: dict) -> dict:
                             meta_req = urllib.request.Request(
                                 f"{b}/latest/meta-data/iam/security-credentials/",
                                 method="GET",
-                                headers={"X-aws-ec2-metadata-token": tok, "User-Agent": "ARTEX-CloudAudit/2.0"},
+                                headers={"X-aws-ec2-metadata-token": tok, "User-Agent": _ua},
                             )
                             with _guarded_urlopen(meta_req, timeout=4.0) as mr:
                                 mbody = mr.read(4096).decode("utf-8", errors="replace")
