@@ -356,9 +356,9 @@ export function CRSTab({ taskId }: { taskId: string }) {
                       PatchWatch: 源{pwSummary.sources_enabled}/{pwSummary.sources_total} · 未修SBOM {pwSummary.unpatched_sbom_count} · 待验证Diff {pwSummary.pending_patch_diffs}
                     </Badge>
                   )}
-                  {rq && (rq.pending_endpoints > 0 || rq.pending_js_bundles > 0 || rq.pending_binaries > 0 || rq.pending_mobile_targets > 0 || rq.pending_cloud_surfaces > 0 || rq.pending_auth_artifacts > 0) && (
+                  {rq && (rq.pending_endpoints > 0 || rq.pending_js_bundles > 0 || rq.pending_binaries > 0 || rq.pending_mobile_targets > 0 || (rq.pending_extension_targets ?? 0) > 0 || rq.pending_cloud_surfaces > 0 || rq.pending_auth_artifacts > 0) && (
                     <Badge variant="outline" className="font-mono text-[10px]">
-                      待测队列 EP:{rq.pending_endpoints} JS:{rq.pending_js_bundles} Bin:{rq.pending_binaries} APK:{rq.pending_mobile_targets} Cloud:{rq.pending_cloud_surfaces} Auth:{rq.pending_auth_artifacts}
+                      待测队列 EP:{rq.pending_endpoints} JS:{rq.pending_js_bundles} Bin:{rq.pending_binaries} APK:{rq.pending_mobile_targets}{(rq.pending_extension_targets ?? 0) > 0 ? ` Ext:${rq.pending_extension_targets}` : ""} Cloud:{rq.pending_cloud_surfaces} Auth:{rq.pending_auth_artifacts}
                     </Badge>
                   )}
                 </div>

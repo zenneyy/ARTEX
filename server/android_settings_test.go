@@ -448,3 +448,70 @@ esac
 		t.Fatalf("switch back to avd mismatch: cfg=%+v probe=%+v", cfg, probe)
 	}
 }
+
+func TestTargetArtifactsBlock_SeedQueuesAndExtensionBrowserMatrix(t *testing.T) {
+	artifacts := []createTaskTargetArtifactReq{
+		{
+			Kind: "web",
+			URL:  "https://app.example.com",
+		},
+		{
+			Kind:            "android",
+			URL:             "https://play.google.com/store/apps/details?id=com.example.hybrid",
+			Path:            "/tmp/hybrid.apk",
+			InstallToDevice: true,
+		},
+		{
+			Kind:           "extension",
+			URL:            "https://chromewebstore.google.com/detail/demo/abcdefghijklmnopabcdefghijklmnop",
+			Path:           "/tmp/demo.crx",
+			BrowserEngines: []string{"chromium", "firefox"},
+		},
+	}
+
+	block := formatTargetArtifactsBlock(artifacts)
+	for _, want := range []string{
+		"【结构化目标产物",
+		"[Web/API] url=https://app.example.com",
+		"[Android]",
+		"apk_path=/tmp/hybrid.apk",
+		"auto_install=true",
+		"[BrowserExtension]",
+		"source=/tmp/demo.crx",
+		"engines=chromium,firefox",
+	} {
+		if !strings.Contains(block, want) {
+			t.Errorf("formatTargetArtifactsBlock missing %q in:\n%s", want, block)
+		}
+	}
+
+	// Verify seedTaskTargetArtifacts populates CRSRuntime queues cleanly even without PG.
+	s := &Server{m: &Manager{}}
+	const tid int64 = 776655
+	s.seedTaskTargetArtifacts(tid, artifacts)
+	rt := agent.GetTaskCRSRuntime(tid, nil)
+	summary := rt.ReconQueuesSummary()
+	if summary["pending_endpoints"] < 1 || summary["pending_mobile_targets"] < 1 || summary["pending_extension_targets"] < 1 {
+		t.Fatalf("expected all 3 planes seeded into CRSRuntime, got %+v", summary)
+	}
+	mobs := rt.PeekMobileTargets()
+	if len(mobs) == 0 || mobs[0].Package != "com.example.hybrid" {
+		t.Fatalf("expected Play Store package extracted into CRSMobileTarget, got %+v", mobs)
+	}
+
+	// Verify extensionBrowsersMatrix handler returns valid JSON matrix.
+	t.Setenv("ARTEX_DISABLE_BWRAP", "1")
+	req := httptest.NewRequest(http.MethodGet, "/api/tools/extension-browsers", nil)
+	rec := httptest.NewRecorder()
+	s.extensionBrowsersMatrix(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("extensionBrowsersMatrix status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var mat map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &mat); err != nil {
+		t.Fatalf("invalid JSON from extensionBrowsersMatrix: %v body=%s", err, rec.Body.String())
+	}
+	if _, ok := mat["engines"]; !ok {
+		t.Fatalf("expected engines field in extensionBrowsersMatrix response: %+v", mat)
+	}
+}

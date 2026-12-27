@@ -90,12 +90,14 @@ def _is_blocked_ip(ip_obj, allow_internal: bool) -> bool:
     return False
 
 
-def _validate_nav_url(raw_url: str, allow_internal: bool = False, has_proxy: bool = False) -> str:
+def _validate_nav_url(raw_url: str, allow_internal: bool = False, has_proxy: bool = False, allow_extension_scheme: bool = False) -> str:
     trimmed = (raw_url or "").strip()
     if not trimmed:
         return "about:blank"
     low = trimmed.lower()
     if low.startswith("about:") or low.startswith("data:"):
+        return trimmed
+    if allow_extension_scheme and (low.startswith("chrome-extension://") or low.startswith("chrome://extensions")):
         return trimmed
     if low.startswith("blob:"):
         inner = trimmed[5:].strip()
@@ -177,13 +179,21 @@ def _should_disable_chromium_sandbox() -> bool:
     return callable(geteuid) and geteuid() == 0
 
 
-def _launch_args(cdp_port: int = 0):
+def _launch_args(cdp_port: int = 0, load_extensions: list[str] | None = None):
     args = [
         "--disable-dev-shm-usage",
         "--disable-gpu",
         "--no-first-run",
         "--no-default-browser-check",
     ]
+    valid_exts = [str(d).strip() for d in (load_extensions or []) if d and os.path.isdir(str(d).strip())]
+    if valid_exts:
+        joined = ",".join(valid_exts)
+        args.extend([
+            "--headless=new",
+            f"--disable-extensions-except={joined}",
+            f"--load-extension={joined}",
+        ])
     if cdp_port and int(cdp_port) > 0:
         args.extend([
             f"--remote-debugging-port={int(cdp_port)}",
@@ -210,11 +220,18 @@ def launch_browser(pw, headless=True, cdp_port: int = 0):
     return pw.chromium.launch(headless=headless, args=args)
 
 
-def launch_persistent_cdp_context(pw, user_data_dir: str, headless=True, cdp_port: int = 0, ctx_kwargs=None):
-    args = _launch_args(cdp_port=cdp_port)
+def launch_persistent_cdp_context(pw, user_data_dir: str, headless=True, cdp_port: int = 0, ctx_kwargs=None, load_extensions=None):
+    args = _launch_args(cdp_port=cdp_port, load_extensions=load_extensions)
     kw = dict(ctx_kwargs or {})
-    kw["headless"] = headless
+    has_exts = bool([d for d in (load_extensions or []) if d and os.path.isdir(str(d).strip())])
+    # Full Chromium with --headless=new requires headless=False in Playwright so it does not fall back to headless_shell.
+    kw["headless"] = False if has_exts else headless
     kw["args"] = args
+    if has_exts:
+        exe = resolve_chromium_executable()
+        if exe and "headless_shell" not in exe:
+            kw["executable_path"] = exe
+        return pw.chromium.launch_persistent_context(user_data_dir, **kw)
     for extra in ({}, {"channel": "chrome"}):
         try:
             merged = dict(kw)
@@ -358,6 +375,7 @@ def main():
     parser.add_argument("--ignore-https-errors", action="store_true", help="Explicitly allow untrusted TLS certificates")
     parser.add_argument("--cdp-port", type=int, default=0, help="Bind loopback Chromium CDP port for hybrid Go/MCP sharing")
     parser.add_argument("--user-data-dir", default="", help="Persistent Chromium profile dir when using --cdp-port")
+    parser.add_argument("--load-extension", default="", help="Optional comma-separated unpacked extension dirs to load in persistent Chromium")
     parser.add_argument("--no-initial-screenshot", action="store_true", help="Skip initial screenshot when started headless for MCP-only CDP sharing")
     args = parser.parse_args()
     if sync_playwright is None:
@@ -368,7 +386,9 @@ def main():
     headless = not args.headed
     allow_internal = bool(args.allow_internal_targets or _guard_allow_internal())
     has_proxy = bool((args.proxy or "").strip())
-    initial_url = _validate_nav_url(args.url, allow_internal=allow_internal, has_proxy=has_proxy)
+    load_extensions = [x.strip() for x in (args.load_extension or "").split(",") if x.strip() and os.path.isdir(x.strip())]
+    allow_ext_scheme = bool(load_extensions)
+    initial_url = _validate_nav_url(args.url, allow_internal=allow_internal, has_proxy=has_proxy, allow_extension_scheme=allow_ext_scheme)
     allowed_state_roots = [args.state_dir, os.environ.get("ARTEX_WORK_DIR", ""), os.getcwd(), tempfile.gettempdir()]
     ignore_tls = bool(args.ignore_https_errors or os.environ.get("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1" or args.proxy)
     cdp_port = int(args.cdp_port or 0)
@@ -383,14 +403,14 @@ def main():
             ctx_kwargs["proxy"] = _playwright_proxy_config(args.proxy)
 
         browser = None
-        if cdp_port > 0:
+        if cdp_port > 0 or load_extensions:
             profile_dir = (args.user_data_dir or "").strip()
             if not profile_dir:
                 temp_profile_dir = tempfile.mkdtemp(prefix="artex_cdp_prof_")
                 profile_dir = temp_profile_dir
             else:
                 os.makedirs(profile_dir, exist_ok=True)
-            context = launch_persistent_cdp_context(pw, profile_dir, headless=headless, cdp_port=cdp_port, ctx_kwargs=ctx_kwargs)
+            context = launch_persistent_cdp_context(pw, profile_dir, headless=headless, cdp_port=cdp_port, ctx_kwargs=ctx_kwargs, load_extensions=load_extensions)
             if args.storage_state and os.path.isfile(args.storage_state):
                 _hydrate_persistent_storage_state(context, args.storage_state)
             page = context.pages[0] if context.pages else context.new_page()
@@ -403,7 +423,7 @@ def main():
 
         def _ssrf_route_guard(route, request):
             try:
-                _validate_nav_url(request.url, allow_internal=allow_internal, has_proxy=has_proxy)
+                _validate_nav_url(request.url, allow_internal=allow_internal, has_proxy=has_proxy, allow_extension_scheme=allow_ext_scheme)
             except Exception:
                 route.abort()
                 return
@@ -440,7 +460,7 @@ def main():
                 elif cmd == "goto":
                     target = str(req.get("url", "")).strip()
                     if target:
-                        target = _validate_nav_url(target, allow_internal=allow_internal, has_proxy=has_proxy)
+                        target = _validate_nav_url(target, allow_internal=allow_internal, has_proxy=has_proxy, allow_extension_scheme=allow_ext_scheme)
                         page.goto(target, wait_until="domcontentloaded", timeout=25000)
                         page.wait_for_timeout(300)
                     res.update(collect_telemetry(page, context, include_screenshot=True))

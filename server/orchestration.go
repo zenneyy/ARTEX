@@ -720,6 +720,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedUpgradedAgentToolBindings()  // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
 	s.reseedBypassCrafterChainPromptsV6() // 刷齐 bypass / payload_crafter / exploit_architect 深度闭合与链接提示词(一次性)
 	s.seedChainingSpecialistV9()          // 补齐 worker_chaining 工具/技能/提示词及全量专家对齐(一次性)
+	s.seedExtensionSpecialistV10()        // 补齐 worker_extension 工具/技能/提示词与浏览器扩展能力(一次性)
 }
 
 // refreshBuiltinToolSchemas propagates code schema/description changes on the
@@ -728,7 +729,7 @@ func (s *Server) seedOrchestrationTools() {
 // reaches an old DB otherwise. Preserves each tool's agent binding + enabled flag.
 // Bump the flag whenever these tools' schemas/descriptions change in code.
 func (s *Server) refreshBuiltinToolSchemas() {
-	const flag = "tool_schema_refresh_v18_dynamic_chaining_hitl"
+	const flag = "tool_schema_refresh_v19_extension_android_targets"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -758,6 +759,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 		"web_crawl_spa": true, "payload_list": true, "payload_generate": true,
 		"bypass_probe_oracle": true, "payload_craft_adaptive": true, "payload_transform_pipeline": true,
 		"blackboard_break_plateau": true, "add_intent": true, "request_human_browser_clearance": true,
+		"ext_browser_matrix": true, "ext_acquire_and_audit": true, "ext_dynamic_probe": true, "ext_craft_ipc_fuzz": true,
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] && !strings.HasPrefix(sd.Key, "hexstrike_") && !strings.HasPrefix(sd.Key, "web_burp_") {
@@ -1094,6 +1096,60 @@ func (s *Server) seedChainingSpecialistV9() {
 		}
 		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 			log.Printf("[v9] refresh prompt for %s failed: %v", key, err)
+		}
+	}
+}
+
+// seedExtensionSpecialistV10 idempotently seeds worker_extension, ext_* tool bindings,
+// traffic tools, interactive_shell, browser-extension-audit skill visibility, and refreshed prompts.
+func (s *Server) seedExtensionSpecialistV10() {
+	const flag = "crs_extension_auditor_v10"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	for _, sd := range agent.BuiltinToolSeeds() {
+		schema, _ := json.Marshal(sd.Schema)
+		agentsJSON, _ := json.Marshal(sd.Agents)
+		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+	}
+	for ak, keys := range agent.SpecialistToolKeys() {
+		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
+			log.Printf("[v10] sync tools for %s failed: %v", ak, err)
+		}
+	}
+	extKeys := []string{"ext_browser_matrix", "ext_acquire_and_audit", "ext_dynamic_probe", "ext_craft_ipc_fuzz"}
+	for _, ak := range []string{"worker", "mainagent", "pentest", "retester", "worker_chaining", "worker_extension"} {
+		_ = s.m.pg.AddAgentToToolBinding(ak, extKeys)
+	}
+	var trafficKeys []string
+	for _, tm := range traffic.SeedToolMetas() {
+		trafficKeys = append(trafficKeys, tm.Name())
+	}
+	if len(trafficKeys) > 0 {
+		for _, ak := range agent.SpecialistAgentKeys() {
+			_ = s.m.pg.AddAgentToToolBinding(ak, trafficKeys)
+		}
+	}
+	_, _ = s.m.pg.Exec(`UPDATE agents SET interactive_shell=true WHERE key='worker_extension'`)
+	_ = s.m.pg.SeedBuiltinSkillVisibility()
+
+	prompts := agent.BuiltinPromptSeeds()
+	for _, key := range append([]string{"planner", "pentest", "retester"}, agent.SpecialistAgentKeys()...) {
+		tmpl := prompts[key]
+		if strings.TrimSpace(tmpl) == "" {
+			continue
+		}
+		a, err := s.m.pg.GetAgentByKey(key)
+		if err != nil || a == nil {
+			continue
+		}
+		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+			continue
+		}
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[v10] refresh prompt for %s failed: %v", key, err)
 		}
 	}
 }

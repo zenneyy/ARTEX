@@ -68,3 +68,42 @@ Cluster hint: https://k8s.example.com:6443
 		t.Fatalf("expected pending_endpoints>=1, got %d", sum["pending_endpoints"])
 	}
 }
+
+func TestScanCrossDomainSurfaceHints_BrowserExtensionsAndSplitAPKs(t *testing.T) {
+	workRoot := t.TempDir()
+	upDir := filepath.Join(workRoot, "tasks", "99102", "uploads")
+	if err := os.MkdirAll(upDir, 0o750); err != nil {
+		t.Fatalf("mkdir uploads: %v", err)
+	}
+	for _, fn := range []string{"bundle.xapk", "signed.crx", "addon.xpi"} {
+		if err := os.WriteFile(filepath.Join(upDir, fn), []byte("stub"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", fn, err)
+		}
+	}
+	taskText := `
+Android split bundle: https://cdn.acme.test/releases/app.apkm?v=2
+Chrome extension: https://chromewebstore.google.com/detail/acme/abcdefghijklmnopabcdefghijklmnop
+Firefox addon: https://addons.mozilla.org/en-US/firefox/addon/acme-helper/
+`
+	plan := ScanCrossDomainSurfaceHints(taskText, upDir)
+	if len(plan.MobileTargets) != 2 {
+		t.Fatalf("expected 2 split mobile targets (.xapk + .apkm URL), got %+v", plan.MobileTargets)
+	}
+	if len(plan.ExtensionTargets) != 4 {
+		t.Fatalf("expected 4 extension targets (.crx, .xpi, CWS, AMO), got %+v", plan.ExtensionTargets)
+	}
+	task := &Task{
+		ID:          "99102",
+		Description: taskText,
+		Goal:        "Audit mobile app and browser extensions",
+	}
+	_ = BootstrapTaskCrossDomainSurfaces(context.Background(), task, workRoot, nil, nil)
+	rt := agent.PeekTaskCRSRuntime(99102)
+	if rt == nil {
+		t.Fatal("expected CRSRuntime initialized")
+	}
+	sum := rt.ReconQueuesSummary()
+	if sum["pending_mobile_targets"] < 2 || sum["pending_extension_targets"] < 4 {
+		t.Fatalf("expected mobile>=2 & extension>=4 queued, got %+v", sum)
+	}
+}

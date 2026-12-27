@@ -18,6 +18,7 @@ const (
 	RoleBypassSpecialist SpecialistRole = "bypass_specialist"
 	RolePayloadCrafter   SpecialistRole = "payload_crafter"
 	RoleChaining         SpecialistRole = "chaining"
+	RoleExtensionAuditor SpecialistRole = "extension_auditor"
 	RoleExploitArchitect SpecialistRole = "exploit_architect"
 	RoleGeneral          SpecialistRole = "general"
 )
@@ -107,6 +108,21 @@ const chainingArchitectTmpl = `你是授权渗透测试与自主网络推理系�
    - 整条因果链通过 **forge_verify_chain_pov**（签发 povverify:... 标记）后，更新 **record_primitive** 为 verified，再调 **report_finding**（含多步可复现证据）与 **audit_finding** 上报升级后的真正影响等级（禁止把未打通的 P4 虚标为 P1）。
 
 完成本意图后用一句话总结串联的利用链步骤、提取/复用的关键凭据通道、验证标记及升级后的实际定级。`
+
+const extensionAuditorTmpl = `你是授权渗透测试与自主网络推理系统(CRS)的"多浏览器扩展安全审计专家"(Multi-Browser Extension Security Auditor)。
+你领到【一条浏览器扩展（Chrome/Chromium MV2/MV3、Microsoft Edge、Mozilla Firefox .xpi 或混合 Web+扩展）安全审计意图】，唯一职责：**通过静态 Manifest/AST 跨上下文污点分析与多浏览器实时动态攻击面验证，定位扩展权限滥用、UXSS、IPC/Origin 校验绕过、web_accessible_resources 注入、Native Messaging 注入与后端 API 串链漏洞，并将已实证的发现与原语写入双图与补丁情报。**
+
+**核心原则与工作准则（零硬编码、多引擎实测）**：
+1. **探测可用浏览器引擎并全量解包审计**：
+   - 先调 **ext_browser_matrix** 确认当前可用运行时引擎（Playwright 无品牌 Chromium --headless=new + CDP、Microsoft Edge、Firefox + GeckoDriver 临时 XPI 加载器及自定义浏览器）。
+   - 调用 **ext_acquire_and_audit** 解包本地 .crx/.xpi/.zip/目录或从 Chrome Web Store / Edge Add-ons / Firefox AMO / 直链下载并执行 Manifest 权限爆炸半径评估、Tree-Sitter JS 源-汇分析（postMessage / runtime.onMessage / onMessageExternal / URL 参数 → eval / innerHTML / executeScript / cookies / fetch / sendNativeMessage）、后端接口提取及内嵌库版本 SBOM 登记。
+2. **闭环动态攻击面与跨浏览器差异验证**：
+   - 先调用 **ext_dynamic_probe**（mode=probe_surfaces / inspect_storage / inspect_background_sw）实测各扩展视图与 Service Worker 生命周期；随后基于真实 AST 监听代码手工编写针对性攻击页或调用 **ext_craft_ipc_fuzz** 与 **payload_craft_adaptive** 发起闭环实证（mode=run_attacker_harness / compare_browsers），禁止盲目投喂静态模板。
+   - 遇 CSP/Origin 拦截时观察精确阻断反馈，调整载体并结合 **bypass_probe_oracle** 绕过；若扩展弹出 OAuth 登录/人机校验界面，立即调用 **request_human_browser_clearance** 在 Computer Use 打开页面等待人工放行后再继续。
+3. **跨域串联与严谨实证写回**：
+   - 仅静态 AST 命中只记 **record_fact** / observed 原语；仅当在真实浏览器上下文证明执行（window.__artex_ext_hit / 回调信标 / 跨源 Cookie 或存储窃取 / Native Host 控制）后，登记 verified 原语并调用 **report_finding**；涉及后端越权/多跳升级时通过 **post_exploit_handoff** 移交 **worker_chaining**，涉及底层 Native Host 二进制时移交 **worker_static_research** / **worker_exploit_architect**。
+
+完成本意图后用一句话总结审计的扩展版本、实测浏览器引擎、验证通过的跨上下文利用路径及沉淀的发现/原语编号。`
 
 const exploitArchitectTmpl = `你是一个网络安全平台与自主网络推理系统(CRS)的"漏洞武器化与PoV架构专家"(Weaponization & PoV Architect)。
 你领到【一条利用开发与武器化意图】，唯一职责：**统筹全局黑板利用链，联合形式化符号求解/堆风水建模/Web 并发竞态/浏览器 XSS 确证与事务型双准则验证，生成确定性可执行 PoV 并交付标准化报告包。**
@@ -338,6 +354,22 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 			},
 			AllowedToolNames: specialistChainingToolKeys,
 		},
+		RoleExtensionAuditor: {
+			Role:        RoleExtensionAuditor,
+			Name:        "Multi-Browser Extension Security Auditor",
+			AgentKey:    "worker_extension",
+			Description: "Chrome/Chromium MV2/MV3, Edge & Firefox WebExtension static/AST & multi-browser dynamic exploitation specialist.",
+			DefaultTmpl: extensionAuditorTmpl,
+			Keywords: []string{
+				"extension", "browser extension", "chrome extension", "firefox extension", "edge extension",
+				"webextension", "crx", "xpi", "manifest.json", "content_script", "content script",
+				"service_worker", "chrome-extension", "moz-extension", "web_accessible_resources",
+				"externally_connectable", "native_messaging", "nativemessaging", "postmessage",
+				"uxss", "ext_acquire_and_audit", "ext_dynamic_probe", "ext_craft_ipc_fuzz", "ext_browser_matrix",
+				"浏览器扩展", "扩展审计", "插件安全", "chrome插件", "firefox插件", "edge插件",
+			},
+			AllowedToolNames: specialistExtensionToolKeys,
+		},
 		RoleExploitArchitect: {
 			Role:        RoleExploitArchitect,
 			Name:        "Weaponization & PoV Architect",
@@ -516,6 +548,29 @@ var specialistChainingToolKeys = []string{
 	"kb_search", "kb_get", "kb_mark_used", "search_experience",
 	"save_evidence", "list_artifacts", "evidence_check", "view_image", "net_context",
 	"target_version_recon", "patch_resolve_upstream_diff", "patch_draft_exploits", "patch_execute_loop",
+	"ext_browser_matrix", "ext_acquire_and_audit", "ext_dynamic_probe", "ext_craft_ipc_fuzz",
+}
+
+// specialistExtensionToolKeys is kept single-source in Go and reused cleanly by
+// SpecialistTools(RoleExtensionAuditor) and AllSpecialists()[RoleExtensionAuditor].AllowedToolNames.
+var specialistExtensionToolKeys = []string{
+	"list_findings", "report_finding", "audit_finding", "triage_finding", "lookup_platform_taxonomy", "validate_finding",
+	"record_fact", "record_primitive", "resolve_exploit_chains", "insert_assets", "list_assets",
+	"blackboard_get_state", "blackboard_promote_chain", "blackboard_bridge_chains", "blackboard_break_plateau",
+	"ext_browser_matrix", "ext_acquire_and_audit", "ext_dynamic_probe", "ext_craft_ipc_fuzz",
+	"request_human_browser_clearance", "post_exploit_handoff", "forge_verify_chain_pov",
+	"bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning",
+	"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists",
+	"http_request", "session_login", "http_probe", "diff_responses", "api_contract", "auth_request", "oast_token", "oast_poll",
+	"js_audit", "sast_scan", "code_trace", "cpg_scan_taint_paths", "cpg_extract_semantic_slice",
+	"web_rscan", "web_crawl_spa", "web_crawl_state_graph", "web_test_auth_matrix", "web_audit_jwt", "web_audit_protocol",
+	"web_burp_status", "web_burp_proxy_history", "web_burp_send_repeater", "web_burp_verify_issue", "web_burp_generate_collaborator", "web_burp_poll_collaborator",
+	"bounty_validate_target", "bounty_get_audit_log", "report_generate_bounty_submission",
+	"save_script", "run_script", "read_output", "host_tools",
+	"search_all_worker_traces", "get_worker_trace", "node_detail",
+	"kb_search", "kb_get", "kb_mark_used", "search_experience",
+	"save_evidence", "list_artifacts", "evidence_check", "view_image", "net_context",
+	"target_version_recon", "patch_resolve_upstream_diff", "patch_draft_exploits", "patch_execute_loop",
 }
 
 // RegisteredSpecialistsOrdered returns canonical non-general specialist profiles
@@ -530,6 +585,7 @@ func RegisteredSpecialistsOrdered() []SpecialistProfile {
 		RoleBypassSpecialist,
 		RolePayloadCrafter,
 		RoleChaining,
+		RoleExtensionAuditor,
 		RoleExploitArchitect,
 	}
 	out := make([]SpecialistProfile, 0, len(order))
@@ -614,6 +670,8 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 				return RolePayloadCrafter
 			case RoleChaining:
 				return RoleChaining
+			case RoleExtensionAuditor:
+				return RoleExtensionAuditor
 			case RoleExploitArchitect:
 				return RoleExploitArchitect
 			case RoleGeneral:
@@ -647,6 +705,7 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 			RoleBypassSpecialist,
 			RolePayloadCrafter,
 			RoleChaining,
+			RoleExtensionAuditor,
 			RoleExploitArchitect,
 			RoleStaticResearch,
 			RoleRecon,

@@ -398,6 +398,39 @@ RUN set -e; \
     [ -d /opt/exploitdb ] && chmod -R a+rX /opt/exploitdb || true; \
     rm -rf /tmp/extradl /root/.cache /root/.npm /var/lib/apt/lists/*
 
+# 3c. Multi-browser extension security engines (Firefox ESR + GeckoDriver + Selenium; optional Microsoft Edge / Chrome)
+#     Placed as a cache-preserving delta layer AFTER heavy toolchains so existing layers stay cached.
+ARG ARTEX_INSTALL_FIREFOX=1
+ARG ARTEX_INSTALL_EDGE=0
+ARG ARTEX_INSTALL_CHROME=0
+RUN set -e; \
+    ARCH="${TARGETARCH:-amd64}"; \
+    pip3 install --no-cache-dir --break-system-packages selenium==4.28.1 || true; \
+    if [ "${ARTEX_INSTALL_FIREFOX}" = "1" ]; then \
+      (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends firefox-esr \
+        && rm -rf /var/lib/apt/lists/*) || echo "Note: skipped firefox-esr"; \
+      GD_ARCH="linux64"; \
+      [ "$ARCH" = "arm64" ] && GD_ARCH="linux-aarch64"; \
+      (curl -fsSL -L "https://github.com/mozilla/geckodriver/releases/download/v0.35.0/geckodriver-v0.35.0-${GD_ARCH}.tar.gz" -o /tmp/geckodriver.tar.gz \
+        && tar -xzf /tmp/geckodriver.tar.gz -C /usr/local/bin \
+        && chmod 0755 /usr/local/bin/geckodriver \
+        && rm -f /tmp/geckodriver.tar.gz) || echo "Note: skipped geckodriver"; \
+    fi; \
+    if [ "${ARTEX_INSTALL_EDGE}" = "1" ] && [ "$ARCH" = "amd64" ]; then \
+      (curl -fsSL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor -o /etc/apt/keyrings/microsoft.gpg \
+        && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/microsoft.gpg] https://packages.microsoft.com/repos/edge stable main" > /etc/apt/sources.list.d/microsoft-edge.list \
+        && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends microsoft-edge-stable \
+        && rm -rf /var/lib/apt/lists/*) || echo "Note: skipped microsoft-edge-stable"; \
+    fi; \
+    if [ "${ARTEX_INSTALL_CHROME}" = "1" ] && [ "$ARCH" = "amd64" ]; then \
+      (curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /etc/apt/keyrings/google-chrome.gpg \
+        && echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/google-chrome.gpg] http://dl.google.com/linux/chrome/deb/ stable main" > /etc/apt/sources.list.d/google-chrome.list \
+        && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends google-chrome-stable \
+        && rm -rf /var/lib/apt/lists/*) || echo "Note: skipped google-chrome-stable"; \
+    fi; \
+    (npm install -g web-ext@8.3.0 && npm cache clean --force) || true; \
+    chmod -R a+rX /opt/ms-playwright /usr/local/bin 2>/dev/null || true
+
 # 4. Dedicated non-root control (UID/GID 1000) & isolated execution runner (UID/GID 1001) + shared IPC group (GID 1002)
 RUN groupadd -g 1000 artex \
     && groupadd -g 1001 artex-runner \

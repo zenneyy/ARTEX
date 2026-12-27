@@ -74,6 +74,20 @@ type CRSMobileTarget struct {
 	Source  string `json:"source,omitempty"`
 }
 
+// CRSExtensionTarget tracks discovered/uploaded browser extensions (.crx/.xpi/.zip/unpacked dir)
+// pending multi-browser security auditing and optional Computer Use auto-loading.
+type CRSExtensionTarget struct {
+	Path           string   `json:"path,omitempty"`
+	URL            string   `json:"url,omitempty"`
+	Name           string   `json:"name,omitempty"`
+	Version        string   `json:"version,omitempty"`
+	ManifestVer    int      `json:"manifest_ver,omitempty"`
+	ExtensionID    string   `json:"extension_id,omitempty"`
+	BrowserEngines []string `json:"browser_engines,omitempty"`
+	Source         string   `json:"source,omitempty"`
+	Audited        bool     `json:"audited,omitempty"`
+}
+
 // CRSCloudSurface tracks discovered/uploaded Cloud/Kubernetes/IaC targets pending security auditing.
 type CRSCloudSurface struct {
 	Kind     string `json:"kind"` // cloud_iac | k8s | storage | iam
@@ -125,10 +139,12 @@ type CRSRuntime struct {
 	pendingAuthArtifacts []CRSAuthArtifact
 	techSeen             map[string]bool
 	discoveredTechs      []CRSTechFingerprint
-	mobileTargetSeen     map[string]bool
-	pendingMobileTargets []CRSMobileTarget
-	cloudSurfaceSeen     map[string]bool
-	pendingCloudSurfaces []CRSCloudSurface
+	mobileTargetSeen        map[string]bool
+	pendingMobileTargets    []CRSMobileTarget
+	extensionTargetSeen     map[string]bool
+	pendingExtensionTargets []CRSExtensionTarget
+	cloudSurfaceSeen        map[string]bool
+	pendingCloudSurfaces    []CRSCloudSurface
 	harvestCache         map[string]harvestFileMeta
 	workRoot             string
 	fuzzCheckpoints      map[string]FuzzCheckpointSpec
@@ -613,6 +629,130 @@ func (r *CRSRuntime) ConsumeMobileTarget(apkPath, pkgName string) int {
 	return removed
 }
 
+// QueueExtensionTarget records an uploaded or discovered browser extension target
+// for worker_extension auditing and Computer Use extension loading.
+// If an earlier pre-unpack stub matches by URL, Path, or ExtensionID, it enriches in-place.
+func (r *CRSRuntime) QueueExtensionTarget(e CRSExtensionTarget) bool {
+	if r == nil {
+		return false
+	}
+	e.Path = strings.TrimSpace(e.Path)
+	e.URL = strings.TrimSpace(e.URL)
+	e.Name = strings.TrimSpace(e.Name)
+	e.ExtensionID = strings.TrimSpace(e.ExtensionID)
+	if e.Path == "" && e.URL == "" && e.ExtensionID == "" {
+		return false
+	}
+	key := strings.ToLower(e.Path + "|" + e.URL + "|" + e.ExtensionID)
+	r.reconMu.Lock()
+	if r.extensionTargetSeen == nil {
+		r.extensionTargetSeen = make(map[string]bool)
+	}
+	for i := range r.pendingExtensionTargets {
+		cur := &r.pendingExtensionTargets[i]
+		sameURL := e.URL != "" && strings.EqualFold(cur.URL, e.URL)
+		samePath := e.Path != "" && strings.EqualFold(cur.Path, e.Path)
+		sameID := e.ExtensionID != "" && strings.EqualFold(cur.ExtensionID, e.ExtensionID)
+		if sameURL || samePath || sameID {
+			changed := false
+			if e.Path != "" && (cur.Path == "" || !strings.EqualFold(cur.Path, e.Path)) {
+				cur.Path = e.Path
+				changed = true
+			}
+			if e.URL != "" && cur.URL == "" {
+				cur.URL = e.URL
+				changed = true
+			}
+			if e.Name != "" && cur.Name == "" {
+				cur.Name = e.Name
+				changed = true
+			}
+			if e.Version != "" && cur.Version == "" {
+				cur.Version = e.Version
+				changed = true
+			}
+			if e.ManifestVer > 0 && cur.ManifestVer == 0 {
+				cur.ManifestVer = e.ManifestVer
+				changed = true
+			}
+			if e.ExtensionID != "" && cur.ExtensionID == "" {
+				cur.ExtensionID = e.ExtensionID
+				changed = true
+			}
+			if len(e.BrowserEngines) > 0 && len(cur.BrowserEngines) == 0 {
+				cur.BrowserEngines = append([]string(nil), e.BrowserEngines...)
+				changed = true
+			}
+			if e.Audited && !cur.Audited {
+				cur.Audited = true
+				changed = true
+			}
+			r.extensionTargetSeen[key] = true
+			r.reconMu.Unlock()
+			if changed {
+				_ = r.writeCheckpointLockedSafe()
+			}
+			return changed
+		}
+	}
+	if r.extensionTargetSeen[key] {
+		r.reconMu.Unlock()
+		return false
+	}
+	r.extensionTargetSeen[key] = true
+	r.pendingExtensionTargets = append(r.pendingExtensionTargets, e)
+	r.reconMu.Unlock()
+	_ = r.writeCheckpointLockedSafe()
+	return true
+}
+
+// MarkExtensionTargetAudited marks matching extension targets as dynamically audited so
+// pending_extension_targets drains for OODA while preserving unpacked paths for Computer Use.
+func (r *CRSRuntime) MarkExtensionTargetAudited(refs ...string) int {
+	if r == nil || len(refs) == 0 {
+		return 0
+	}
+	need := map[string]bool{}
+	for _, ref := range refs {
+		if s := strings.ToLower(strings.TrimSpace(ref)); s != "" {
+			need[s] = true
+		}
+	}
+	if len(need) == 0 {
+		return 0
+	}
+	r.reconMu.Lock()
+	marked := 0
+	for i := range r.pendingExtensionTargets {
+		et := &r.pendingExtensionTargets[i]
+		if et.Audited {
+			continue
+		}
+		if (et.Path != "" && need[strings.ToLower(et.Path)]) ||
+			(et.URL != "" && need[strings.ToLower(et.URL)]) ||
+			(et.ExtensionID != "" && need[strings.ToLower(et.ExtensionID)]) ||
+			(et.Name != "" && need[strings.ToLower(et.Name)]) {
+			et.Audited = true
+			marked++
+		}
+	}
+	r.reconMu.Unlock()
+	if marked > 0 {
+		_ = r.writeCheckpointLockedSafe()
+	}
+	return marked
+}
+
+// PeekExtensionTargets returns a non-destructive copy of queued browser extension targets.
+func (r *CRSRuntime) PeekExtensionTargets() []CRSExtensionTarget {
+	if r == nil {
+		return nil
+	}
+	r.reconMu.Lock()
+	defer r.reconMu.Unlock()
+	return append([]CRSExtensionTarget(nil), r.pendingExtensionTargets...)
+}
+
 // QueueCloudSurface records a cloud IAM/storage/K8s/IaC target for cloud_audit_surface or k8s_surface_audit.
 func (r *CRSRuntime) QueueCloudSurface(cs CRSCloudSurface) bool {
 	if r == nil {
@@ -719,15 +859,22 @@ func (r *CRSRuntime) ReconQueuesSummary() map[string]int {
 	}
 	r.reconMu.Lock()
 	defer r.reconMu.Unlock()
+	pendingExt := 0
+	for _, et := range r.pendingExtensionTargets {
+		if !et.Audited {
+			pendingExt++
+		}
+	}
 	return map[string]int{
-		"pending_endpoints":      len(r.pendingEndpoints),
-		"pending_binary_seeds":   len(r.pendingBinarySeeds),
-		"pending_binary_targets": len(r.pendingBinaryTargets),
-		"pending_http_seeds":     len(r.pendingHTTPSeeds),
-		"pending_mobile_targets": len(r.pendingMobileTargets),
-		"pending_cloud_surfaces": len(r.pendingCloudSurfaces),
-		"auth_artifacts":         len(r.pendingAuthArtifacts),
-		"tech_fingerprints":      len(r.discoveredTechs),
+		"pending_endpoints":         len(r.pendingEndpoints),
+		"pending_binary_seeds":      len(r.pendingBinarySeeds),
+		"pending_binary_targets":    len(r.pendingBinaryTargets),
+		"pending_http_seeds":        len(r.pendingHTTPSeeds),
+		"pending_mobile_targets":    len(r.pendingMobileTargets),
+		"pending_extension_targets": pendingExt,
+		"pending_cloud_surfaces":    len(r.pendingCloudSurfaces),
+		"auth_artifacts":            len(r.pendingAuthArtifacts),
+		"tech_fingerprints":         len(r.discoveredTechs),
 	}
 }
 

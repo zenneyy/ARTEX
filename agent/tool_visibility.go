@@ -69,6 +69,7 @@ var essentialToolNames = map[string]bool{
 	"bypass_probe_oracle": true, "payload_craft_adaptive": true, "payload_transform_pipeline": true, "bypass_record_winning": true,
 	"payload_corpus_search": true, "payload_corpus_get": true, "payload_corpus_wordlists": true,
 	"request_human_browser_clearance": true,
+	"ext_browser_matrix": true, "ext_acquire_and_audit": true, "ext_dynamic_probe": true, "ext_craft_ipc_fuzz": true,
 	"web_test_auth_matrix": true, "web_test_race_condition": true, "web_rscan": true, "web_crawl_spa": true,
 	"fuzz_param": true, "post_exploit_handoff": true,
 }

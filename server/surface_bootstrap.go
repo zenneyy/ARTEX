@@ -16,11 +16,12 @@ import (
 
 // CrossDomainSurfacePlan holds deterministic local & scoped attack-surface hints discovered at task startup.
 type CrossDomainSurfacePlan struct {
-	MobileTargets []agent.CRSMobileTarget
-	CloudSurfaces []agent.CRSCloudSurface
-	Endpoints     []agent.CRSSeedEndpoint
-	TechHints     []agent.CRSTechFingerprint
-	RepoWatchURLs []string
+	MobileTargets    []agent.CRSMobileTarget
+	ExtensionTargets []agent.CRSExtensionTarget
+	CloudSurfaces    []agent.CRSCloudSurface
+	Endpoints        []agent.CRSSeedEndpoint
+	TechHints        []agent.CRSTechFingerprint
+	RepoWatchURLs    []string
 }
 
 var (
@@ -35,6 +36,7 @@ var (
 func ScanCrossDomainSurfaceHints(text string, uploadDir string) CrossDomainSurfacePlan {
 	var plan CrossDomainSurfacePlan
 	seenMobile := map[string]bool{}
+	seenExt := map[string]bool{}
 	seenCloud := map[string]bool{}
 	seenEP := map[string]bool{}
 	seenTech := map[string]bool{}
@@ -47,6 +49,14 @@ func ScanCrossDomainSurfaceHints(text string, uploadDir string) CrossDomainSurfa
 		}
 		seenMobile[k] = true
 		plan.MobileTargets = append(plan.MobileTargets, m)
+	}
+	addExtension := func(e agent.CRSExtensionTarget) {
+		k := strings.ToLower(e.Path + "|" + e.URL)
+		if k == "|" || seenExt[k] {
+			return
+		}
+		seenExt[k] = true
+		plan.ExtensionTargets = append(plan.ExtensionTargets, e)
 	}
 	addCloud := func(c agent.CRSCloudSurface) {
 		k := strings.ToLower(c.Kind + "|" + c.Target)
@@ -76,10 +86,26 @@ func ScanCrossDomainSurfaceHints(text string, uploadDir string) CrossDomainSurfa
 	for _, rawURL := range reHTTPURLText.FindAllString(text, 40) {
 		uClean := strings.TrimRight(rawURL, ".,;:")
 		low := strings.ToLower(uClean)
-		if strings.HasSuffix(low, ".apk") || strings.HasSuffix(low, ".aab") {
+		lowPath := low
+		if qIdx := strings.IndexAny(lowPath, "?#"); qIdx > 0 {
+			lowPath = lowPath[:qIdx]
+		}
+		if strings.HasSuffix(lowPath, ".apk") || strings.HasSuffix(lowPath, ".aab") || strings.HasSuffix(lowPath, ".xapk") || strings.HasSuffix(lowPath, ".apkm") {
 			addMobile(agent.CRSMobileTarget{URL: uClean, Source: "task_context_url"})
 		} else if playPkg := agent.ExtractPlayStorePackageID(uClean); playPkg != "" {
 			addMobile(agent.CRSMobileTarget{URL: uClean, Package: playPkg, Source: "task_playstore_url"})
+		}
+		if strings.HasSuffix(lowPath, ".crx") || strings.HasSuffix(lowPath, ".xpi") ||
+			strings.Contains(low, "chromewebstore.google.com/") ||
+			strings.Contains(low, "chrome.google.com/webstore/") ||
+			strings.Contains(low, "microsoftedge.microsoft.com/addons/") ||
+			strings.Contains(low, "addons.mozilla.org/") {
+			srcTag := "task_extension_url"
+			if strings.Contains(low, "chromewebstore.google.com/") || strings.Contains(low, "chrome.google.com/webstore/") ||
+				strings.Contains(low, "microsoftedge.microsoft.com/addons/") || strings.Contains(low, "addons.mozilla.org/") {
+				srcTag = "task_extension_store_url"
+			}
+			addExtension(agent.CRSExtensionTarget{URL: uClean, Source: srcTag})
 		}
 		if reOpenAPIorSchemaURL.MatchString(low) {
 			addEndpoint(agent.CRSSeedEndpoint{Method: "GET", URL: uClean, Source: "surface_bootstrap_schema"})
@@ -132,8 +158,10 @@ func ScanCrossDomainSurfaceHints(text string, uploadDir string) CrossDomainSurfa
 				low := strings.ToLower(name)
 				full := filepath.Join(uploadDir, name)
 				switch {
-				case strings.HasSuffix(low, ".apk") || strings.HasSuffix(low, ".aab"):
+				case strings.HasSuffix(low, ".apk") || strings.HasSuffix(low, ".aab") || strings.HasSuffix(low, ".xapk") || strings.HasSuffix(low, ".apkm"):
 					addMobile(agent.CRSMobileTarget{Path: full, Source: "task_upload"})
+				case strings.HasSuffix(low, ".crx") || strings.HasSuffix(low, ".xpi"):
+					addExtension(agent.CRSExtensionTarget{Path: full, Name: name, Source: "task_upload"})
 				case strings.Contains(low, "openapi") || strings.Contains(low, "swagger") ||
 					strings.HasSuffix(low, ".graphql") || strings.HasSuffix(low, ".gql") || strings.HasSuffix(low, ".proto"):
 					addTech(agent.CRSTechFingerprint{Target: full, Tech: "api_schema"})
@@ -197,13 +225,21 @@ func BootstrapTaskCrossDomainSurfaces(ctx context.Context, t *Task, workDir stri
 		return t.Guard.ScopeEngine().CheckTarget(ctx, raw) == nil
 	}
 
-	queuedMobile, queuedCloud, queuedEP := 0, 0, 0
+	queuedMobile, queuedExt, queuedCloud, queuedEP := 0, 0, 0, 0
 	for _, mt := range plan.MobileTargets {
 		if mt.URL != "" && mt.Source != "task_playstore_url" && !isScopedURL(mt.URL) {
 			continue
 		}
 		if se != nil && se.QueueMobileTarget(mt) {
 			queuedMobile++
+		}
+	}
+	for _, et := range plan.ExtensionTargets {
+		if et.URL != "" && et.Source != "task_extension_store_url" && !isScopedURL(et.URL) {
+			continue
+		}
+		if se != nil && se.QueueExtensionTarget(et) {
+			queuedExt++
 		}
 	}
 	for _, cs := range plan.CloudSurfaces {
@@ -280,23 +316,33 @@ func BootstrapTaskCrossDomainSurfaces(ctx context.Context, t *Task, workDir stri
 			mobilePaths = append(mobilePaths, mt.Path)
 		}
 	}
+	var extRefs []string
+	for _, et := range plan.ExtensionTargets {
+		if et.Path != "" {
+			extRefs = append(extRefs, et.Path)
+		} else if et.URL != "" {
+			extRefs = append(extRefs, et.URL)
+		}
+	}
 	dualAPKReady := len(mobilePaths) >= 2
-	if t.Store != nil && (queuedMobile > 0 || queuedCloud > 0 || queuedEP > 0 || len(plan.RepoWatchURLs) > 0) {
-		summary := fmt.Sprintf("【跨领域启动引导】检测到任务预设攻击面：mobile_apk=%d，cloud_k8s=%d，api_schema=%d，upstream_repo=%d —— 已自动入队 CRSRuntime；请优先调度对应 specialist 执行 mobile_apk_audit / cloud_audit_surface / k8s_surface_audit / api_fuzz_start_daemon / target_version_recon + patch_resolve_upstream_diff。",
-			queuedMobile, queuedCloud, queuedEP, len(plan.RepoWatchURLs))
+	if t.Store != nil && (queuedMobile > 0 || queuedExt > 0 || queuedCloud > 0 || queuedEP > 0 || len(plan.RepoWatchURLs) > 0) {
+		summary := fmt.Sprintf("【跨领域启动引导】检测到任务预设攻击面：mobile_apk=%d，browser_ext=%d，cloud_k8s=%d，api_schema=%d，upstream_repo=%d —— 已自动入队 CRSRuntime；请优先调度对应 specialist 执行 mobile_apk_audit / ext_acquire_and_audit + ext_dynamic_probe / cloud_audit_surface / k8s_surface_audit / api_fuzz_start_daemon / target_version_recon + patch_resolve_upstream_diff。",
+			queuedMobile, queuedExt, queuedCloud, queuedEP, len(plan.RepoWatchURLs))
 		if dualAPKReady {
 			summary += fmt.Sprintf(" 检测到双版本 APK/AAB（%s vs %s），可直接调用 patch_resolve_upstream_diff(old_file=..., new_file=..., domain_kind=\"android_apk\") 比对 AndroidManifest 暴露面回归。", filepath.Base(mobilePaths[0]), filepath.Base(mobilePaths[1]))
 		}
 		_, _ = t.Store.AddNode("fact", map[string]any{
-			"kind":               "surface_bootstrap",
-			"summary":            summary,
-			"mobile_targets":     queuedMobile,
-			"mobile_paths":       mobilePaths,
+			"kind":                "surface_bootstrap",
+			"summary":             summary,
+			"mobile_targets":      queuedMobile,
+			"mobile_paths":        mobilePaths,
+			"browser_extensions":  queuedExt,
+			"extension_refs":      extRefs,
 			"dual_apk_diff_ready": dualAPKReady,
-			"cloud_surfaces":     queuedCloud,
-			"api_endpoints":      queuedEP,
-			"upstream_repos":     plan.RepoWatchURLs,
-			"recommended_next":   []string{"mobile_apk_audit", "cloud_audit_surface", "k8s_surface_audit", "target_version_recon", "patch_resolve_upstream_diff", "api_fuzz_start_daemon"},
+			"cloud_surfaces":      queuedCloud,
+			"api_endpoints":       queuedEP,
+			"upstream_repos":      plan.RepoWatchURLs,
+			"recommended_next":    []string{"mobile_apk_audit", "ext_acquire_and_audit", "ext_dynamic_probe", "cloud_audit_surface", "k8s_surface_audit", "target_version_recon", "patch_resolve_upstream_diff", "api_fuzz_start_daemon"},
 		}, 0, "done", "surface_bootstrap", nil)
 	}
 	return plan

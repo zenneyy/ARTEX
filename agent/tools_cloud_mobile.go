@@ -581,14 +581,18 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 		"mobile_apk_audit",
 		"【Android APK 逆向、Intent PoC 与 JNI 二进制自动衔接】解包并审计目标 APK：提取 AndroidManifest 导出组件并生成 ADB Intent/content:// 复现命令、提取 API 端点并自动送入 APIFuzzBrain 队列、自动解包 JNI `lib/<abi>/*.so` 识别导出函数并喂入二进制模糊/Driller 管道。",
 		obj(map[string]any{
-			"apk_path": str("APK 文件路径"),
+			"apk_path": str("可选：本地 APK / .xapk / .apkm 文件路径"),
+			"apk_url":  str("可选：直接下载目标 APK / .xapk / .apkm 的 HTTP(S) URL"),
+			"package":  str("可选：已安装在物理机或 AVD 上的 Android 包名或 Play Store URL（若未提供 apk_path/apk_url 将自动通过 adb pull 拉取）"),
 			"out_dir":  str("可选：解包与 JNI .so 输出目录"),
 			"run_adb":  boolp("可选：是否在已授权 ADB 设备上实时探测导出 Activity / ContentProvider"),
 			"asset_id": intp("关联资产 ID"),
-		}, "apk_path"),
+		}),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
 				APKPath string `json:"apk_path"`
+				APKURL  string `json:"apk_url"`
+				Package string `json:"package"`
 				OutDir  string `json:"out_dir"`
 				RunADB  bool   `json:"run_adb"`
 				AssetID int64  `json:"asset_id"`
@@ -599,6 +603,63 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 			mode := t.EffectiveExploitationMode()
 			if in.RunADB && (t.dryRun || mode == db.ExploitationModeDryRun) {
 				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行 --run-adb 动态真机组件测试（请关闭 run_adb 以运行纯静态 APK 审计）"), nil
+			}
+			in.APKPath = strings.TrimSpace(in.APKPath)
+			in.APKURL = strings.TrimSpace(in.APKURL)
+			in.Package = strings.TrimSpace(in.Package)
+			if in.APKPath == "" && in.APKURL == "" && in.Package == "" {
+				return toolError("需要提供 apk_path、apk_url 或 package 之一"), nil
+			}
+			if in.APKPath == "" && in.APKURL != "" {
+				if ok, reason := t.checkTaskScope(in.APKURL); !ok {
+					return toolErrorf("【范围安全拦截】apk_url 超出任务授权范围: %s", reason), nil
+				}
+				dlScript := resolveSkillScript("skills", "apk-reverse", "scripts", "android_dynamic_engine.py")
+				dlOutDir := t.runDir
+				if dlOutDir == "" {
+					dlOutDir = os.TempDir()
+				}
+				dlArgs := []string{dlScript, "--action", "download_and_prepare", "--apk-url", in.APKURL, "--out-dir", dlOutDir}
+				pol := TaskScopedBountyPolicy(t.taskID)
+				if pol.AllowPrivateLab || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" {
+					dlArgs = append(dlArgs, "--allow-internal-targets")
+				}
+				if dlOut, dlErr := t.runTaskPythonTool(ctx, t.runDir, dlArgs, nil); dlErr == nil {
+					var dlRes map[string]any
+					if json.Unmarshal(dlOut, &dlRes) == nil {
+						if bp, _ := dlRes["base_apk"].(string); bp != "" {
+							in.APKPath = bp
+						} else {
+							return jsonResult(dlRes)
+						}
+					} else {
+						return jsonResult(map[string]any{"error": "download_and_prepare returned non-JSON output", "raw_output": string(dlOut)})
+					}
+				} else {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("download_and_prepare failed: %v", dlErr), "output": string(dlOut)})
+				}
+			} else if in.APKPath == "" && in.Package != "" {
+				pkg := in.Package
+				if extracted := ExtractPlayStorePackageID(pkg); extracted != "" {
+					pkg = extracted
+				}
+				dlScript := resolveSkillScript("skills", "apk-reverse", "scripts", "android_dynamic_engine.py")
+				dlOutDir := t.runDir
+				if dlOutDir == "" {
+					dlOutDir = os.TempDir()
+				}
+				if dlOut, dlErr := t.runTaskPythonTool(ctx, t.runDir, []string{dlScript, "--action", "acquire_playstore", "--package", pkg, "--out-dir", dlOutDir}, nil); dlErr == nil {
+					var dlRes map[string]any
+					if json.Unmarshal(dlOut, &dlRes) == nil {
+						if bp, _ := dlRes["base_apk"].(string); bp != "" {
+							in.APKPath = bp
+						} else {
+							return jsonResult(dlRes)
+						}
+					}
+				} else {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("pull package APK failed: %v", dlErr), "output": string(dlOut)})
+				}
 			}
 			if !filepath.IsAbs(in.APKPath) && t.runDir != "" {
 				cand := filepath.Join(t.runDir, in.APKPath)
@@ -1103,9 +1164,11 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 		"mobile_device_manage",
 		"【Android AVD / 已Root真机 生命周期与 Play Store 管理器】查询已连接的 AOSP x86_64 AVD（含快照）或已 Root 实体手机（USB / Wi-Fi ADB）状态、打开 Play Store 或拉取已安装应用的 base+split APK、安装 APK、配置 ARTEX/Burp MITM 代理及（仅 AVD）保存/恢复干净快照。",
 		obj(map[string]any{
-			"action":        str("操作类型：status | acquire_playstore | prepare_apk | configure_proxy | snapshot_list | snapshot_save | snapshot_load | uninstall"),
+			"action":        str("操作类型：status | acquire_playstore | prepare_apk | download_and_prepare | configure_proxy | snapshot_list | snapshot_save | snapshot_load | uninstall"),
 			"package":       str("可选：Android 应用包名或 Google Play Store URL（如 https://play.google.com/store/apps/details?id=com.example.app）"),
-			"apk_path":      str("可选（prepare_apk）：任务目录内的 APK 文件或 split-APK 目录"),
+			"apk_path":      str("可选（prepare_apk）：任务目录内的 APK / .xapk / .apkm 文件或 split-APK 目录"),
+			"apk_url":       str("可选（download_and_prepare）：直接下载 .apk / .xapk / .apkm 的 HTTP(S) URL"),
+			"install_apk":   boolp("可选（download_and_prepare）：下载后是否立即通过 adb install / install-multiple 安装到已连接物理机或 AVD（默认 true）"),
 			"snapshot_name": str("可选（snapshot_save / snapshot_load）：快照名（默认 clean_rooted_base）"),
 			"clear_proxy":   boolp("可选（configure_proxy）：为 true 时清除设备全局代理"),
 		}, "action"),
@@ -1114,6 +1177,8 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 				Action       string `json:"action"`
 				Package      string `json:"package"`
 				APKPath      string `json:"apk_path"`
+				APKURL       string `json:"apk_url"`
+				InstallAPK   *bool  `json:"install_apk"`
 				SnapshotName string `json:"snapshot_name"`
 				ClearProxy   bool   `json:"clear_proxy"`
 			}
@@ -1127,8 +1192,8 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 			if action != "status" && action != "snapshot_list" && (t.dryRun || mode == db.ExploitationModeDryRun) {
 				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式仅允许 mobile_device_manage(action=\"status\"|\"snapshot_list\") 只读探查"), nil
 			}
-			if action == "prepare_apk" && !cfg.AllowDeviceInstall && cfg.Enabled {
-				return toolError("【Android Lab 策略拦截】当前设置未开启 allow_device_install，禁止向 AVD 安装 APK"), nil
+			if (action == "prepare_apk" || (action == "download_and_prepare" && (in.InstallAPK == nil || *in.InstallAPK))) && !cfg.AllowDeviceInstall && cfg.Enabled {
+				return toolError("【Android Lab 策略拦截】当前设置未开启 allow_device_install，禁止向设备安装 APK"), nil
 			}
 
 			pkg := strings.TrimSpace(in.Package)
@@ -1162,6 +1227,26 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 					return toolError("prepare_apk 需要提供 apk_path"), nil
 				}
 				args = append(args, "--action", "prepare_apk", "--apk", apkPath)
+			case "download_and_prepare":
+				apkURL := strings.TrimSpace(in.APKURL)
+				if apkURL == "" {
+					return toolError("download_and_prepare 需要提供 apk_url"), nil
+				}
+				if ok, reason := t.checkTaskScope(apkURL); !ok {
+					return toolErrorf("【范围安全拦截】apk_url 超出任务授权范围: %s", reason), nil
+				}
+				outDir := t.runDir
+				if outDir == "" {
+					outDir = os.TempDir()
+				}
+				args = append(args, "--action", "download_and_prepare", "--apk-url", apkURL, "--out-dir", outDir)
+				if in.InstallAPK == nil || *in.InstallAPK {
+					args = append(args, "--install-apk")
+				}
+				pol := TaskScopedBountyPolicy(t.taskID)
+				if pol.AllowPrivateLab || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" {
+					args = append(args, "--allow-internal-targets")
+				}
 			case "configure_proxy":
 				args = append(args, "--action", "configure_proxy")
 				if in.ClearProxy {
@@ -1202,12 +1287,16 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 			}
 			publishStepsToAndroidLiveBus(t.taskID, pkg, res["steps"])
 			if baseAPK, _ := res["base_apk"].(string); baseAPK != "" {
+				srcTag := action
+				if srcTag == "acquire_playstore" {
+					srcTag = "playstore_avd_pull"
+				}
 				if rt := t.CRSRuntime(); rt != nil {
-					rt.QueueMobileTarget(CRSMobileTarget{Path: baseAPK, Package: pkg, Source: "playstore_avd_pull"})
+					rt.QueueMobileTarget(CRSMobileTarget{Path: baseAPK, URL: strings.TrimSpace(in.APKURL), Package: pkg, Source: srcTag})
 				}
 				res["next_actions"] = []map[string]any{
-					{"tool": "mobile_apk_audit", "apk_path": baseAPK, "reason": "Pulled production Play Store APK; run static Manifest/DEX/JNI audit."},
-					{"tool": "mobile_dynamic_crawl_and_fuzz", "apk_path": baseAPK, "package": pkg, "reason": "Execute full live dynamic AVD assessment with live UI walkthrough."},
+					{"tool": "mobile_apk_audit", "apk_path": baseAPK, "reason": "Acquired APK artifact; run static Manifest/DEX/JNI/endpoint audit."},
+					{"tool": "mobile_dynamic_crawl_and_fuzz", "apk_path": baseAPK, "package": pkg, "reason": "Execute live dynamic assessment on connected physical device or AVD."},
 				}
 			}
 			res["exploitation_mode"] = mode

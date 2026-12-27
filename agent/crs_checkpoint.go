@@ -70,8 +70,9 @@ type CRSCheckpoint struct {
 	PendingBinarySeeds   []CRSSeedPayload        `json:"pending_binary_seeds,omitempty"`
 	PendingBinaryTargets []CRSBinaryTarget       `json:"pending_binary_targets,omitempty"`
 	PendingHTTPSeeds     []CRSSeedPayload        `json:"pending_http_seeds,omitempty"`
-	PendingMobileTargets []CRSMobileTarget       `json:"pending_mobile_targets,omitempty"`
-	PendingCloudSurfaces []CRSCloudSurface       `json:"pending_cloud_surfaces,omitempty"`
+	PendingMobileTargets    []CRSMobileTarget       `json:"pending_mobile_targets,omitempty"`
+	PendingExtensionTargets []CRSExtensionTarget    `json:"pending_extension_targets,omitempty"`
+	PendingCloudSurfaces    []CRSCloudSurface       `json:"pending_cloud_surfaces,omitempty"`
 	BurpHistoryOffset    int                     `json:"burp_history_offset,omitempty"`
 	BurpScanIDs          []string                `json:"burp_scan_ids,omitempty"`
 	BurpCollabIDs        []string                `json:"burp_collab_ids,omitempty"`
@@ -212,6 +213,10 @@ func (r *CRSRuntime) snapshotCheckpoint() CRSCheckpoint {
 		mt.URL = config.RedactSecrets(mt.URL)
 		cp.PendingMobileTargets = append(cp.PendingMobileTargets, mt)
 	}
+	for _, et := range r.pendingExtensionTargets {
+		et.URL = config.RedactSecrets(et.URL)
+		cp.PendingExtensionTargets = append(cp.PendingExtensionTargets, et)
+	}
 	for _, cs := range r.pendingCloudSurfaces {
 		cs.Target = config.RedactSecrets(cs.Target)
 		cs.Detail = config.RedactSecrets(cs.Detail)
@@ -305,6 +310,9 @@ func (r *CRSRuntime) RestoreFromCheckpoint(authFn APIFuzzAuthFunc, oastFn APIFuz
 	}
 	for _, mt := range cp.PendingMobileTargets {
 		r.QueueMobileTarget(mt)
+	}
+	for _, et := range cp.PendingExtensionTargets {
+		r.QueueExtensionTarget(et)
 	}
 	for _, cs := range cp.PendingCloudSurfaces {
 		r.QueueCloudSurface(cs)

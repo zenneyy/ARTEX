@@ -50,6 +50,7 @@ import type {
   EvidenceBodyPreview,
   ExplorationNodePage,
   ExplorationNodeQuery,
+  ExtensionBrowserMatrixResponse,
   Finding,
   FindingAssetTree,
   FindingDeepenResponse,
@@ -172,6 +173,7 @@ import type {
   TaskNode,
   TaskProgramProfileResponse,
   TaskScopeRow,
+  TaskTargetArtifactInput,
   TaskTemplate,
   TLSACMEConfig,
   TLSCertInfo,
@@ -678,6 +680,7 @@ export const api = {
     programProfile?: ProgramProfile;
     credentials?: TaskCredentialInput[];
     verifyCredentials?: boolean;
+    targetArtifacts?: TaskTargetArtifactInput[];
     capabilityLevel?: number;
     capabilityOverrides?: import("./capability").CapabilityOverrides | null;
     stealthMode?: "inherit" | "off" | "balanced" | "strict";
@@ -700,6 +703,7 @@ export const api = {
       program_profile: input.programProfile ?? undefined,
       credentials: input.credentials?.length ? input.credentials : undefined,
       verify_credentials: input.verifyCredentials ?? false,
+      target_artifacts: input.targetArtifacts?.length ? input.targetArtifacts : undefined,
       capability_level: input.capabilityLevel ?? 0,
       capability_overrides: input.capabilityOverrides ?? undefined,
       stealth_mode: input.stealthMode && input.stealthMode !== "inherit" ? input.stealthMode : undefined,
@@ -2703,4 +2707,5 @@ export const api = {
       "/android-lab/playground",
       payload,
     ),
+  extensionBrowsers: () => get<ExtensionBrowserMatrixResponse>("/tools/extension-browsers"),
 };

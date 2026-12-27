@@ -33,10 +33,12 @@ import {
   PinOffIcon,
   PlayIcon,
   PlusIcon,
+  PuzzleIcon,
   RotateCcwIcon,
   SaveIcon,
   SearchIcon,
   SlidersHorizontalIcon,
+  SmartphoneIcon,
   StarIcon,
   TagsIcon,
   Trash2Icon,
@@ -145,6 +147,7 @@ import { applyExploitationModeToFlags, getExploitationModeMeta, resolveExploitat
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
+  AndroidLabConfig,
   TaskAuthConfigInput,
   AssetInterceptRuleInput,
   ChatAttachment,
@@ -153,6 +156,7 @@ import type {
   DeleteTaskOptions,
   DeleteTaskResult,
   ExploitationMode,
+  ExtensionBrowserEngineInfo,
   LLMProfile,
   ProgramProfile,
   ReportLanguage,
@@ -161,6 +165,7 @@ import type {
   TaskArchiveState,
   TaskCategory,
   TaskStatus,
+  TaskTargetArtifactInput,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { BatchCreateDialog } from "./_components/batch-create-dialog";
@@ -3648,8 +3653,25 @@ function CreateTaskSheet({
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
+  // 结构化多平面目标产物（Android APK/URL/包名 + 浏览器扩展 .crx/.xpi/.zip/商店URL，可与 Web 目标组合）
+  const [artifactsExpanded, setArtifactsExpanded] = React.useState(false);
+  const [androidEnabled, setAndroidEnabled] = React.useState(false);
+  const [androidApkPath, setAndroidApkPath] = React.useState("");
+  const [androidApkUrl, setAndroidApkUrl] = React.useState("");
+  const [androidPackage, setAndroidPackage] = React.useState("");
+  const [androidInstallToDevice, setAndroidInstallToDevice] = React.useState(true);
+  const [androidUploading, setAndroidUploading] = React.useState(false);
+  const [androidLabCfg, setAndroidLabCfg] = React.useState<AndroidLabConfig | null>(null);
+  const [extEnabled, setExtEnabled] = React.useState(false);
+  const [extSourcePath, setExtSourcePath] = React.useState("");
+  const [extSourceUrl, setExtSourceUrl] = React.useState("");
+  const [extEngines, setExtEngines] = React.useState<ExtensionBrowserEngineInfo[]>([]);
+  const [extSelectedEngines, setExtSelectedEngines] = React.useState<string[]>([]);
+  const [extUploading, setExtUploading] = React.useState(false);
   const draftIdRef = React.useRef<string>("");
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+  const androidFileInputRef = React.useRef<HTMLInputElement>(null);
+  const extFileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
 
   // load LLM profiles once for the create-task profile picker.
@@ -3663,6 +3685,60 @@ function CreateTaskSheet({
       .then(setCompanies)
       .catch(() => setCompanies([]));
   }, []);
+
+  // Dynamically probe installed extension browsers & current Android Lab device status when drawer opens (zero hardcoding).
+  React.useEffect(() => {
+    if (!open) return;
+    api
+      .androidLabSettings()
+      .then((res) => setAndroidLabCfg(res.config))
+      .catch(() => setAndroidLabCfg(null));
+    api
+      .extensionBrowsers()
+      .then((res) => {
+        const list = res.engines ?? [];
+        setExtEngines(list);
+        setExtSelectedEngines((prev) =>
+          prev.length > 0 ? prev : (res.available_engines ?? []).slice(),
+        );
+      })
+      .catch(() => setExtEngines([]));
+  }, [open]);
+
+  async function pickArtifactFile(kind: "android" | "extension", files: FileList | null) {
+    if (!files || files.length === 0) return;
+    if (!draftIdRef.current) {
+      draftIdRef.current =
+        globalThis.crypto?.randomUUID?.() ?? `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    }
+    if (kind === "android") setAndroidUploading(true);
+    else setExtUploading(true);
+    try {
+      const r = await api.chatUpload("staging", draftIdRef.current, Array.from(files));
+      const first = r.attachments[0];
+      const absPath = first?.abs ?? first?.path ?? "";
+      if (kind === "android") {
+        setAndroidEnabled(true);
+        if (absPath) setAndroidApkPath(absPath);
+      } else {
+        setExtEnabled(true);
+        if (absPath) setExtSourcePath(absPath);
+      }
+      setDescription((prev) => appendUploads(prev, r.attachments));
+      setUploadCount((n) => n + r.attachments.length);
+      toast.success(kind === "android" ? "APK 产物已暂存并关联" : "浏览器扩展包已暂存并关联");
+    } catch (e) {
+      toast.error(`产物上传失败：${(e as Error).message}`);
+    } finally {
+      if (kind === "android") {
+        setAndroidUploading(false);
+        if (androidFileInputRef.current) androidFileInputRef.current.value = "";
+      } else {
+        setExtUploading(false);
+        if (extFileInputRef.current) extFileInputRef.current.value = "";
+      }
+    }
+  }
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
@@ -3687,8 +3763,29 @@ function CreateTaskSheet({
   }
 
   async function createTask() {
-    if (!description.trim() || !goal.trim()) {
-      toast.error("请填写描述与目标");
+    const hasStructuredArtifact = Boolean(
+      androidApkPath.trim() ||
+        androidApkUrl.trim() ||
+        androidPackage.trim() ||
+        extSourcePath.trim() ||
+        extSourceUrl.trim(),
+    );
+    const effectiveDescription =
+      description.trim() ||
+      (hasStructuredArtifact
+        ? [
+            androidApkPath.trim() || androidApkUrl.trim() || androidPackage.trim()
+              ? `Android 目标：${androidPackage.trim() || androidApkUrl.trim() || androidApkPath.trim()}`
+              : "",
+            extSourcePath.trim() || extSourceUrl.trim()
+              ? `浏览器扩展目标：${extSourceUrl.trim() || extSourcePath.trim()}`
+              : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : "");
+    if (!effectiveDescription || !goal.trim()) {
+      toast.error("请填写描述（或附加 Android/扩展目标）与测试目标");
       return;
     }
     if (profiles.length === 0) {
@@ -3749,10 +3846,32 @@ function CreateTaskSheet({
       const enabledCreds = credSlots
         .filter((s) => s.enabled)
         .map((s) => draftSlotToCredentialInput(s));
+      const targetArtifacts: TaskTargetArtifactInput[] = [];
+      if (androidEnabled || androidApkPath.trim() || androidApkUrl.trim() || androidPackage.trim()) {
+        if (androidApkPath.trim() || androidApkUrl.trim() || androidPackage.trim()) {
+          targetArtifacts.push({
+            kind: "android",
+            path: androidApkPath.trim() || undefined,
+            url: androidApkUrl.trim() || undefined,
+            package_name: androidPackage.trim() || undefined,
+            install_to_device: androidInstallToDevice,
+          });
+        }
+      }
+      if (extEnabled || extSourcePath.trim() || extSourceUrl.trim()) {
+        if (extSourcePath.trim() || extSourceUrl.trim()) {
+          targetArtifacts.push({
+            kind: "extension",
+            path: extSourcePath.trim() || undefined,
+            url: extSourceUrl.trim() || undefined,
+            browser_engines: extSelectedEngines.length ? extSelectedEngines : undefined,
+          });
+        }
+      }
       await api.createTask({
         name: name.trim(),
         categoryId: categoryID,
-        description: description.trim(),
+        description: effectiveDescription,
         goal: goal.trim(),
         llmProfileIds: llmProfileIDs.map(Number),
         sourceTaskIds: sourceTaskIDs,
@@ -3770,6 +3889,7 @@ function CreateTaskSheet({
         programProfile: hasOptProfile ? optProfile : undefined,
         credentials: enabledCreds.length ? enabledCreds : undefined,
         verifyCredentials: enabledCreds.length > 0 && verifyCredsOnCreate,
+        targetArtifacts: targetArtifacts.length ? targetArtifacts : undefined,
         capabilityLevel:
           capChoice === "inherit"
             ? 0
@@ -3806,6 +3926,15 @@ function CreateTaskSheet({
       setProgStrictTaxonomy(false);
       setCredSlots(createInitialTwoAccountDrafts());
       setVerifyCredsOnCreate(true);
+      setArtifactsExpanded(false);
+      setAndroidEnabled(false);
+      setAndroidApkPath("");
+      setAndroidApkUrl("");
+      setAndroidPackage("");
+      setAndroidInstallToDevice(true);
+      setExtEnabled(false);
+      setExtSourcePath("");
+      setExtSourceUrl("");
       setProgRPS("");
       setProgAllowedHosts("");
       setProgDeniedHosts("");
@@ -3936,6 +4065,177 @@ function CreateTaskSheet({
                 onChange={(e) => setGoal(e.target.value)}
               />
             </div>
+
+            {/* 可组合多平面目标产物（Web + Android APK/URL/真机 + Chrome/Edge/Firefox 扩展） */}
+            <Collapsible
+              open={artifactsExpanded}
+              onOpenChange={setArtifactsExpanded}
+              className="rounded-md border p-3"
+            >
+              <CollapsibleTrigger asChild>
+                <button type="button" className="flex w-full items-center justify-between text-left text-sm font-medium">
+                  <span className="flex items-center gap-2">
+                    <SmartphoneIcon className="size-4 text-emerald-500" />
+                    <PuzzleIcon className="size-4 text-violet-500" />
+                    多平面目标产物：Android APK / URL 与 浏览器扩展（可选，可与 Web 组合）
+                  </span>
+                  <span className="text-muted-foreground text-xs">
+                    {artifactsExpanded ? "收起" : androidEnabled || extEnabled ? "已配置" : "展开"}
+                  </span>
+                </button>
+              </CollapsibleTrigger>
+              <CollapsibleContent className="mt-3 space-y-4">
+                {/* Android APK / Direct URL / Play Store / Physical Device */}
+                <div className="space-y-2.5 rounded-md border bg-muted/20 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 font-medium text-sm">
+                      <Checkbox checked={androidEnabled} onCheckedChange={(v) => setAndroidEnabled(!!v)} />
+                      Android 目标（APK / XAPK / 直链 URL / Play Store / 包名）
+                    </label>
+                    <div className="flex items-center gap-1.5 text-[11px]">
+                      <Badge variant={androidLabCfg?.enabled ? "secondary" : "outline"} className="font-mono text-[10px]">
+                        {androidLabCfg?.enabled
+                          ? `${androidLabCfg.device_kind === "physical" ? "真机" : androidLabCfg.device_mode} · ${androidLabCfg.serial || "auto"}`
+                          : "Android 未同步"}
+                      </Badge>
+                      <Link href="/function/android-lab" target="_blank" rel="noreferrer" className="text-primary underline">
+                        连接真机/AVD
+                      </Link>
+                    </div>
+                  </div>
+                  {androidEnabled && (
+                    <div className="grid gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          ref={androidFileInputRef}
+                          type="file"
+                          accept=".apk,.xapk,.apkm,.zip"
+                          className="hidden"
+                          onChange={(e) => void pickArtifactFile("android", e.target.files)}
+                        />
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={androidUploading}
+                          onClick={() => androidFileInputRef.current?.click()}
+                        >
+                          {androidUploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
+                          上传 .apk / .xapk / .apkm
+                        </Button>
+                        <Input
+                          className="min-w-44 flex-1 font-mono text-xs"
+                          placeholder="或填写容器内 APK 本地路径（如 /app/data/.../target.apk）"
+                          value={androidApkPath}
+                          onChange={(e) => setAndroidApkPath(e.target.value)}
+                        />
+                      </div>
+                      <Input
+                        className="font-mono text-xs"
+                        placeholder="APK 直链 HTTPS URL 或 Google Play Store URL（如 https://.../app.apk 或 https://play.google.com/store/apps/details?id=...）"
+                        value={androidApkUrl}
+                        onChange={(e) => setAndroidApkUrl(e.target.value)}
+                      />
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input
+                          className="min-w-48 flex-1 font-mono text-xs"
+                          placeholder="已安装或目标包名（可选，如 com.example.app）"
+                          value={androidPackage}
+                          onChange={(e) => setAndroidPackage(e.target.value)}
+                        />
+                        <label className="flex items-center gap-1.5 text-xs">
+                          <Checkbox
+                            checked={androidInstallToDevice}
+                            onCheckedChange={(v) => setAndroidInstallToDevice(!!v)}
+                          />
+                          自动安装到当前真机 / AVD（含 Split ABI）
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Browser Extension (Chrome / Chromium / Edge / Firefox) */}
+                <div className="space-y-2.5 rounded-md border bg-muted/20 p-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 font-medium text-sm">
+                      <Checkbox checked={extEnabled} onCheckedChange={(v) => setExtEnabled(!!v)} />
+                      浏览器扩展目标（.crx / .xpi / .zip / Chrome·Edge·Firefox 商店链接）
+                    </label>
+                    <Badge variant="outline" className="font-mono text-[10px]">
+                      已探测引擎: {extEngines.filter((e) => e.available).map((e) => e.engine).join(", ") || "探测中..."}
+                    </Badge>
+                  </div>
+                  {extEnabled && (
+                    <div className="grid gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          ref={extFileInputRef}
+                          type="file"
+                          accept=".crx,.xpi,.zip"
+                          className="hidden"
+                          onChange={(e) => void pickArtifactFile("extension", e.target.files)}
+                        />
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={extUploading}
+                          onClick={() => extFileInputRef.current?.click()}
+                        >
+                          {extUploading ? <Loader2Icon className="animate-spin" /> : <PaperclipIcon />}
+                          上传 .crx / .xpi / .zip
+                        </Button>
+                        <Input
+                          className="min-w-44 flex-1 font-mono text-xs"
+                          placeholder="或填写本地扩展包 / 解压目录路径"
+                          value={extSourcePath}
+                          onChange={(e) => setExtSourcePath(e.target.value)}
+                        />
+                      </div>
+                      <Input
+                        className="font-mono text-xs"
+                        placeholder="商店链接（Chrome Web Store / Edge Add-ons / Firefox AMO）或直链 .crx/.xpi URL"
+                        value={extSourceUrl}
+                        onChange={(e) => setExtSourceUrl(e.target.value)}
+                      />
+                      {extEngines.length > 0 && (
+                        <div className="space-y-1">
+                          <span className="text-muted-foreground text-xs">动态探测到的浏览器测试矩阵（自动跳过未安装引擎）：</span>
+                          <div className="flex flex-wrap gap-2">
+                            {extEngines.map((eng) => {
+                              const checked = extSelectedEngines.includes(eng.engine);
+                              return (
+                                <label
+                                  key={eng.engine}
+                                  title={eng.notes || eng.driver || eng.binary || ""}
+                                  className={cn(
+                                    "flex items-center gap-1.5 rounded border px-2 py-1 text-xs",
+                                    eng.available ? "bg-background" : "opacity-50",
+                                  )}
+                                >
+                                  <Checkbox
+                                    disabled={!eng.available}
+                                    checked={checked && eng.available}
+                                    onCheckedChange={(v) => {
+                                      setExtSelectedEngines((prev) =>
+                                        v ? Array.from(new Set([...prev, eng.engine])) : prev.filter((x) => x !== eng.engine),
+                                      );
+                                    }}
+                                  />
+                                  <span className="font-mono">{eng.engine}</span>
+                                  {!eng.available && <span className="text-[10px] text-muted-foreground">(未安装)</span>}
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </CollapsibleContent>
+            </Collapsible>
             <Field>
               <FieldLabel htmlFor="source-tasks">关联任务</FieldLabel>
               <SourceTaskPicker
@@ -4284,7 +4584,7 @@ function CreateTaskSheet({
           <SheetClose asChild>
             <Button variant="outline">取消</Button>
           </SheetClose>
-          <Button onClick={createTask} disabled={creating || uploading}>
+          <Button onClick={createTask} disabled={creating || uploading || androidUploading || extUploading}>
             {creating && <Spinner data-icon="inline-start" />}
             {creating ? "创建中" : "创建"}
           </Button>

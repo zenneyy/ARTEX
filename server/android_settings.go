@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -488,6 +489,15 @@ func (s *Server) runAndroidLabProbe(ctx context.Context, cfg agent.AndroidLabCon
 	stOut, stErr := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "get-state")
 	if stErr != nil || strings.TrimSpace(string(stOut)) != "device" {
 		res["error"] = fmt.Sprintf("adb device unavailable: %s %v", strings.TrimSpace(string(stOut)), stErr)
+		res["connection_checklist"] = map[string]any{
+			"adb_connected":             false,
+			"device_kind":               cfg.DeviceKind,
+			"root_ok":                   false,
+			"frida_ok":                  false,
+			"gadget_fallback_available": true,
+			"usb_bridge_hint":           "USB: start with `./install.sh --android` or `./update.sh --android`, enable USB Debugging, accept RSA prompt, then select physical_usb & click Sync.",
+			"wifi_bridge_hint":          "Wi-Fi (Android 11+): enable Wireless Debugging, pair via Pair Wi-Fi ADB (ip:pair_port + 6-digit code), then select physical_wifi (ip:connect_port) & click Sync.",
+		}
 		return res
 	}
 	res["adb_connected"] = true
@@ -561,7 +571,94 @@ func (s *Server) runAndroidLabProbe(ctx context.Context, cfg agent.AndroidLabCon
 	}
 
 	res["ok"] = true
+	res["connection_checklist"] = map[string]any{
+		"adb_connected":             true,
+		"device_kind":               devKind,
+		"root_ok":                   res["root_ok"],
+		"frida_ok":                  res["frida_ok"],
+		"gadget_fallback_available": true,
+		"usb_bridge_hint":           "USB: start with `./install.sh --android` or `./update.sh --android`, enable USB Debugging, accept RSA prompt, then select physical_usb & click Sync.",
+		"wifi_bridge_hint":          "Wi-Fi (Android 11+): enable Wireless Debugging, pair via Pair Wi-Fi ADB (ip:pair_port + 6-digit code), then select physical_wifi (ip:connect_port) & click Sync.",
+	}
 	return res
+}
+
+// seedTaskTargetArtifacts registers structured Web, Android (APK/URL/package), and Browser Extension
+// targets into the task's CRSRuntime queues and Dual Graph AssetStore immediately on task creation.
+func (s *Server) seedTaskTargetArtifacts(taskID int64, artifacts []createTaskTargetArtifactReq) {
+	if s == nil || s.m == nil || taskID <= 0 || len(artifacts) == 0 {
+		return
+	}
+	rt := agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore())
+	as := s.m.Assets()
+	for _, a := range artifacts {
+		kind := strings.ToLower(strings.TrimSpace(a.Kind))
+		u := strings.TrimSpace(a.URL)
+		p := strings.TrimSpace(a.Path)
+		pkg := strings.TrimSpace(a.PackageName)
+		if pkg == "" && u != "" {
+			if extracted := agent.ExtractPlayStorePackageID(u); extracted != "" {
+				pkg = extracted
+			}
+		}
+		switch kind {
+		case "android":
+			if rt != nil {
+				rt.QueueMobileTarget(agent.CRSMobileTarget{
+					Path:    p,
+					URL:     u,
+					Package: pkg,
+					Source:  "task_create",
+				})
+			}
+			if as != nil && (pkg != "" || p != "" || u != "") {
+				name := pkg
+				if name == "" && p != "" {
+					name = filepath.Base(p)
+				}
+				if name == "" {
+					name = u
+				}
+				_, _ = as.UpsertApp(db.UpsertAppReq{
+					Name:        name,
+					BundleID:    pkg,
+					Category:    "android_apk",
+					Description: strings.TrimSpace("task_create " + u + " " + p),
+					TaskID:      taskID,
+				})
+			}
+		case "extension":
+			if rt != nil {
+				rt.QueueExtensionTarget(agent.CRSExtensionTarget{
+					Path:           p,
+					URL:            u,
+					Name:           filepath.Base(p),
+					BrowserEngines: append([]string(nil), a.BrowserEngines...),
+					Source:         "task_create",
+				})
+			}
+			if as != nil && (p != "" || u != "") {
+				name := filepath.Base(p)
+				if name == "" || name == "." {
+					name = u
+				}
+				_, _ = as.UpsertApp(db.UpsertAppReq{
+					Name:        name,
+					Category:    "browser_extension",
+					Description: strings.TrimSpace("task_create " + u + " " + p),
+					TaskID:      taskID,
+				})
+			}
+		default:
+			if rt != nil && u != "" {
+				rt.QueueEndpoint(agent.CRSSeedEndpoint{
+					Method: "GET",
+					URL:    u,
+					Source: "task_create",
+				})
+			}
+		}
+	}
 }
 
 func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) {

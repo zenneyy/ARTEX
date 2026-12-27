@@ -520,6 +520,28 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
               关闭代理
             </Button>
           </div>
+
+          {/* Physical Phone Quick-Connect Checklist (USB / Wi-Fi / Non-Root Gadget) */}
+          <details className="rounded-md border bg-muted/30 px-2.5 py-2 text-[11px] text-muted-foreground">
+            <summary className="cursor-pointer select-none font-medium text-foreground">
+              物理真机接入引导（USB / Wi-Fi 无线调试 / 非 Root Gadget）
+            </summary>
+            <ol className="mt-2 list-decimal space-y-1 pl-4 leading-relaxed">
+              <li>
+                <span className="font-medium text-foreground">USB 直连（推荐）：</span>手机开启「开发者选项 → USB 调试」并点击信任此电脑 RSA 指纹；Kali 宿主机使用{" "}
+                <code className="rounded bg-muted px-1 font-mono text-[10px]">./install.sh --android</code> 或{" "}
+                <code className="rounded bg-muted px-1 font-mono text-[10px]">./update.sh --android</code> 启动 ADB 桥接，随后上方切换「USB 物理真机」并点「一键同步」。
+              </li>
+              <li>
+                <span className="font-medium text-foreground">Wi-Fi 无线调试（Android 11+，免 USB 线）：</span>开启「无线调试 → 使用配对码配对设备」，前往{" "}
+                <Link href="/system/settings" className="text-primary underline">系统设置 → Android 真机/AVD</Link> 填入配对地址 + 6 位配对码完成配对，再点「一键同步」。
+              </li>
+              <li>
+                <span className="font-medium text-foreground">Root vs 非 Root 真机：</span>Magisk/KernelSU Root 真机同步时自动部署{" "}
+                <code className="rounded bg-muted px-1 font-mono text-[10px]">frida-server</code> 与系统 CA；非 Root 手机仍支持 APK/URL 安装、UI 巡检、Intent/DeepLink/Provider 测试及 MITM 代理，并在需要 Frida 时自动提示 Frida Gadget 重打包路径。
+              </li>
+            </ol>
+          </details>
         </CardContent>
       </Card>
 

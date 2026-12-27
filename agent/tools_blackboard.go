@@ -734,6 +734,10 @@ func selectChainBridgePlan(inc IncompleteExploitChain) (SpecialistRole, string, 
 			role = RoleDebuggerTriage
 			dim = dimMemory
 			actions = append(actions, fmt.Sprintf("%s (dissect native .so binary via forge_dissect_binary_crash / fuzz_inject_seed / fuzz_triage_crash / forge_concolic_solve_path, or pair with mobile_apk_audit)", k))
+		case strings.Contains(k, "BROWSER_EXTENSION") || strings.Contains(k, "EXT_"):
+			role = RoleExtensionAuditor
+			dim = dimXSS
+			actions = append(actions, fmt.Sprintf("%s (audit browser extension across Chromium/Edge/Firefox via ext_acquire_and_audit / ext_dynamic_probe / ext_craft_ipc_fuzz)", k))
 		case strings.Contains(k, "HTTP_ENDPOINT"):
 			role = RoleRecon
 			dim = dimRecon
@@ -781,6 +785,7 @@ func selectChainBridgePlanWithHistory(inc IncompleteExploitChain, triedSpecialis
 			note string
 		}{
 			{RoleChaining, dimAuthz, "alternative cross-domain P4->P1 exploit chaining & multi-hop escalation angle"},
+			{RoleExtensionAuditor, dimXSS, "alternative multi-browser extension cross-context IPC/WAR/SW audit angle"},
 			{RoleBypassSpecialist, dimInjection, "alternative WAF/parser/auth/pinning bypass angle"},
 			{RolePayloadCrafter, dimInjection, "alternative adaptive payload crafting & encoding pipeline angle"},
 			{RoleExploitArchitect, dimRCE, "alternative binary/heap/race-condition weaponization angle"},

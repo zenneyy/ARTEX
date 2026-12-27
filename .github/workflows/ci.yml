@@ -71,7 +71,7 @@ jobs:
       - name: Install Python test & CRS dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest h2 z3-solver networkx capstone pyelftools pefile tree-sitter tree-sitter-javascript
+          python -m pip install pytest selenium h2 z3-solver networkx capstone pyelftools pefile tree-sitter tree-sitter-javascript
       - name: Compile-check all skills Python scripts
         run: find skills -name "*.py" | sort | xargs python -B -m py_compile
       - name: Run Python unittest & pytest suites
@@ -81,6 +81,7 @@ jobs:
           python -m unittest discover -s skills/api-fuzz-brain/tests -p "test_*.py" -v
           python -m unittest discover -s skills/web-hunter/tests -p "test_*.py" -v
           python -m unittest discover -s skills/fuzz-brain/tests -p "test_*.py" -v
+          python -m unittest discover -s skills/browser-extension-audit/tests -p "test_*.py" -v
           python -m pytest -v skills/_common/artex_guard_test.py skills/*/tests
 
   web-typegen-and-build:

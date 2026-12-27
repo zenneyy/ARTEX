@@ -249,6 +249,7 @@ var builtinAgents = []builtinAgent{
 	{"worker_bypass", "安全边界绕过专家 (Bypass)", "worker", "全平面 WAF/过滤器差分探针、协议解析差异、CSP/网关规范化绕过与 Android Frida/Pinning 突破专家。", workerVars, true, intp(0)},
 	{"worker_payload_crafter", "利用载荷锻造专家 (Payload Crafter)", "worker", "上下文精确逃逸载荷合成、多阶段编码链、API/Cloud/Android 实战 PoC 与多跳利用链输入锻造专家。", workerVars, true, intp(0)},
 	{"worker_chaining", "漏洞串联专家 (Chaining)", "worker", "Web/API/Cloud/Mobile 多原语漏洞串联升级（P4/P3→P2→P1）与跨平面因果链实证专家。", workerVars, true, intp(0)},
+	{"worker_extension", "浏览器扩展安全审计专家 (Extension)", "worker", "Chrome/Chromium MV2/MV3、Microsoft Edge 与 Firefox (.xpi) 扩展解包、Tree-Sitter 污点与多浏览器动态攻击面实证专家。", workerVars, true, intp(0)},
 	{"worker_exploit_architect", "武器化架构师 (Exploit)", "worker", "ROP/Z3/angr/堆风水利用链编排、单包并发竞态与确定性 PoV 交付专家。", workerVars, true, intp(0)},
 	// Auto:内置「平台操作」agent。不参与渗透编排循环,经对话页驱动,用工具操作平台。
 	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, true, intp(0)},
@@ -430,17 +431,17 @@ var builtinSkillVisibility = map[string][]string{
 	"api-security-testing":        {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_exploit_architect"},
 	"api-fuzz-brain":              {"worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
 	"attack-surface-recon":        {"auto", "pentest", "worker", "worker_recon", "worker_bypass"},
-	"web-hunter":                  {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
-	"web-attack-methods":          {"auto", "pentest", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
+	"web-hunter":                  {"auto", "pentest", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect"},
+	"web-attack-methods":          {"auto", "pentest", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect"},
 	"cloud-attack-methods":        {"auto", "pentest", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
-	"cairn-ooda-hunting":          {"auto", "pentest", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
-	"hexstrike-bridge":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
+	"cairn-ooda-hunting":          {"auto", "pentest", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect"},
+	"hexstrike-bridge":            {"planner", "auto", "pentest", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect"},
 	// Static research, CPG taint, source auditing & remediation
 	"source-code-hunting":         {"auto", "pentest", "worker", "worker_static_research", "worker_exploit_architect"},
 	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},
 	"src-acceptance":              {"worker_static_research"},
-	"cpg-taint":                   {"auto", "pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect"},
-	"patch-watch":                 {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect", "reporter"},
+	"cpg-taint":                   {"auto", "pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_extension", "worker_exploit_architect"},
+	"patch-watch":                 {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect", "reporter"},
 	"vuln-hunting":                {"planner", "auto", "pentest", "worker", "worker_static_research", "worker_recon", "worker_exploit_architect"},
 	"playwright-cli":              {"pentest", "worker", "worker_recon", "worker_bypass"},
 	"threat-modeling":             {"auto", "pentest", "worker", "worker_static_research"},
@@ -464,7 +465,7 @@ var builtinSkillVisibility = map[string][]string{
 	"redteam-ops":                 {"pentest", "worker", "worker_exploit_architect"},
 	"redteam-opsec":               {"pentest", "worker"},
 	// Verification & output standards
-	"pentest-verification":        {"auto", "pentest", "retester", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect", "reporter"},
+	"pentest-verification":        {"auto", "pentest", "retester", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect", "reporter"},
 	"pentest-output-standards":    {"auto", "pentest", "worker", "reporter"},
 	"reporting":                   {"auto", "pentest", "worker", "worker_exploit_architect", "reporter"},
 	// Extended tactical / enterprise / fraud / REA skills (from Pojun)
@@ -479,11 +480,12 @@ var builtinSkillVisibility = map[string][]string{
 	"rea-app-behavior-analysis":   {"planner", "pentest", "worker", "worker_recon", "worker_static_research"},
 	"rea-vuln-verification":       {"pentest", "worker", "worker_recon", "worker_debugger_triage", "worker_bypass", "worker_chaining", "worker_exploit_architect"},
 	// Deep P1-P6 offensive research, PATT corpus, protocol & MASTG skills
-	"payloads-all-the-things":             {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
-	"payload-craft-and-waf-bypass":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect", "reporter"},
-	"web-advanced-protocols-and-client":   {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
-	"code-variant-and-diff-audit":         {"planner", "auto", "pentest", "retester", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect", "reporter"},
-	"api-protocols-and-auth-abuse":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect", "reporter"},
+	"payloads-all-the-things":             {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect"},
+	"payload-craft-and-waf-bypass":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect", "reporter"},
+	"web-advanced-protocols-and-client":   {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect"},
+	"browser-extension-audit":             {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect", "reporter"},
+	"code-variant-and-diff-audit":         {"planner", "auto", "pentest", "retester", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_extension", "worker_exploit_architect", "reporter"},
+	"api-protocols-and-auth-abuse":        {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_fuzzer", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect", "reporter"},
 	"cloud-iam-cicd-and-saas-attack":      {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect", "reporter"},
 	"k8s-rbac-and-runtime-escape":         {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_static_research", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect", "reporter"},
 	"android-mastg-deep-audit":            {"planner", "auto", "pentest", "retester", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect", "reporter"},
@@ -998,7 +1000,7 @@ func (d *DB) migrateAgentRunSeconds() error {
 			return err
 		}
 	}
-	if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('worker','worker_recon','worker_static_research','worker_fuzzer','worker_debugger_triage','worker_bypass','worker_payload_crafter','worker_chaining','worker_exploit_architect','pentest','retester','planner','mainagent','auto')`); err != nil {
+	if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('worker','worker_recon','worker_static_research','worker_fuzzer','worker_debugger_triage','worker_bypass','worker_payload_crafter','worker_chaining','worker_extension','worker_exploit_architect','pentest','retester','planner','mainagent','auto')`); err != nil {
 		return fmt.Errorf("enable interactive_shell defaults: %w", err)
 	}
 	return d.SetSetting(flagV4, "done")

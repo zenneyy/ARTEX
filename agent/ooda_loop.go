@@ -67,6 +67,13 @@ func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap Blackb
 			dec.TargetSpecialist = RoleRecon
 			dec.SuggestedGoal = fmt.Sprintf("Audit %d queued Android APK/AAB targets via mobile_apk_audit and mobile_frida_hook.", n)
 			dec.Reasoning = fmt.Sprintf("%d queued mobile targets remain unanalyzed despite empty frontier.", n)
+		} else if qSum != nil && qSum["pending_extension_targets"] > 0 {
+			n := qSum["pending_extension_targets"]
+			dec.CurrentState = StateAttackSurfaceDiscovery
+			dec.TargetSpecialist = RoleExtensionAuditor
+			dec.BreakthroughAction = "pivot_to_browser_extension_audit"
+			dec.SuggestedGoal = fmt.Sprintf("Audit %d queued browser extension target(s) across Chromium/Edge/Firefox via ext_browser_matrix, ext_acquire_and_audit, ext_dynamic_probe, and ext_craft_ipc_fuzz.", n)
+			dec.Reasoning = fmt.Sprintf("%d queued browser extension targets remain unaudited despite empty frontier.", n)
 		} else if qSum != nil && qSum["pending_cloud_surfaces"] > 0 {
 			n := qSum["pending_cloud_surfaces"]
 			dec.CurrentState = StateAttackSurfaceDiscovery
@@ -94,6 +101,10 @@ func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap Blackb
 					dec.TargetSpecialist = RoleRecon
 					dec.BreakthroughAction = "pivot_to_mobile_frida_dynamic"
 					dec.SuggestedGoal = fmt.Sprintf("Audit %d queued Android APK/AAB targets via mobile_apk_audit, mobile_dynamic_crawl_and_fuzz, and mobile_frida_hook.", qSum["pending_mobile_targets"])
+				} else if qSum["pending_extension_targets"] > 0 {
+					dec.TargetSpecialist = RoleExtensionAuditor
+					dec.BreakthroughAction = "pivot_to_browser_extension_audit"
+					dec.SuggestedGoal = fmt.Sprintf("Audit %d queued browser extension targets via ext_browser_matrix, ext_acquire_and_audit, ext_dynamic_probe, and ext_craft_ipc_fuzz.", qSum["pending_extension_targets"])
 				} else if qSum["pending_cloud_surfaces"] > 0 {
 					dec.TargetSpecialist = RoleRecon
 					dec.BreakthroughAction = "pivot_to_cloud_k8s_audit"
@@ -151,6 +162,14 @@ func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap Blackb
 		}
 	}
 	rt := PeekTaskCRSRuntime(taskID)
+	if rt != nil {
+		if qSum := rt.ReconQueuesSummary(); qSum["pending_extension_targets"] > 0 {
+			dec.BreakthroughAction = "pivot_to_browser_extension_audit"
+			dec.TargetSpecialist = RoleExtensionAuditor
+			dec.SuggestedGoal = fmt.Sprintf("Execute plateau-breaking multi-browser extension audit for %d queued extension target(s) via ext_acquire_and_audit, ext_dynamic_probe, and ext_craft_ipc_fuzz", qSum["pending_extension_targets"])
+			return dec
+		}
+	}
 	hasBinary := rt != nil && rt.FuzzMgr != nil && len(rt.FuzzMgr.ListSessions()) > 0
 	hasAPISessions := rt != nil && rt.APIFuzzMgr != nil && len(rt.APIFuzzMgr.ListSessions()) > 0
 	hasQueuedWeb := rt != nil && len(rt.SnapshotEndpoints()) > 0
@@ -235,6 +254,7 @@ func BreakthroughStrategyCatalog() []BreakthroughStrategyDescriptor {
 		{Key: "pivot_to_api_fuzzbrain", Label: "API FuzzBrain Schema Sweep", Category: "fuzzer", Specialist: string(RoleFuzzer), Hint: "OpenAPI/GraphQL/gRPC stateful resource dependency fuzzing"},
 		{Key: "pivot_to_cloud_k8s_audit", Label: "Cloud IAM & K8s Audit", Category: "cloud", Specialist: string(RoleRecon), Hint: "IAM AssumeRole, storage ACL & K8s/Kubelet surface enumeration"},
 		{Key: "pivot_to_mobile_frida_dynamic", Label: "Mobile APK & Frida Hook", Category: "mobile", Specialist: string(RoleBypassSpecialist), Hint: "AVD dynamic instrumentation, SSL pinning bypass & crypto key hooks"},
+		{Key: "pivot_to_browser_extension_audit", Label: "Multi-Browser Extension Audit", Category: "extension", Specialist: string(RoleExtensionAuditor), Hint: "Unpack CRX/XPI, Tree-Sitter JS cross-context tainting & Chromium/Edge/Firefox attacker harness"},
 		{Key: "pivot_to_static_cpg", Label: "Static CPG Taint Slice", Category: "code", Specialist: string(RoleStaticResearch), Hint: "Code Property Graph interprocedural taint & AST hypothesis search"},
 		{Key: "pivot_to_concolic_angr", Label: "Concolic / Symbolic Solver", Category: "binary", Specialist: string(RoleDebuggerTriage), Hint: "angr/Z3 symbolic constraint inversion for hard branch checks"},
 		{Key: "pivot_to_grammar_fuzzing", Label: "Grammar Corpus Mutation", Category: "binary", Specialist: string(RoleFuzzer), Hint: "Dictionary/grammar-aware fuzzing & Sancov plateau escape"},
@@ -286,6 +306,8 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 			specialist = RoleBypassSpecialist
 		} else if strings.Contains(pivot, "craft") || strings.Contains(pivot, "parser") {
 			specialist = RolePayloadCrafter
+		} else if strings.Contains(pivot, "extension") {
+			specialist = RoleExtensionAuditor
 		} else if strings.Contains(pivot, "chain") || strings.Contains(pivot, "oob_ssrf") {
 			specialist = RoleChaining
 		} else if strings.Contains(pivot, "auth") || strings.Contains(pivot, "concurrency") || strings.Contains(pivot, "burp") || strings.Contains(pivot, "repeater") {
@@ -480,6 +502,14 @@ func (e *OODALoopEngine) executeBreakthroughCore(ctx context.Context, taskID int
 			"strategy": strategy,
 			"action":   "Dispatched Android APK reverse engineering, AVD dynamic fuzzing, and adaptive Frida hook/repack pipeline (mobile_apk_audit + mobile_dynamic_crawl_and_fuzz + mobile_frida_hook).",
 			"target":   RoleBypassSpecialist,
+		}, nil
+
+	case "pivot_to_browser_extension_audit":
+		return map[string]any{
+			"status":   "breakthrough_initiated",
+			"strategy": strategy,
+			"action":   "Dispatched Multi-Browser Extension Auditor (ext_browser_matrix + ext_acquire_and_audit + ext_dynamic_probe + ext_craft_ipc_fuzz) across Chromium, Edge, and Firefox.",
+			"target":   RoleExtensionAuditor,
 		}, nil
 
 	default:

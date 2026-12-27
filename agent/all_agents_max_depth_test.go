@@ -39,6 +39,9 @@ func TestAll18AgentsMaxDepthParity(t *testing.T) {
 	if !strings.Contains(FormatSpecialistSchemaDescription(), "chaining") {
 		t.Errorf("expected FormatSpecialistSchemaDescription to advertise chaining dynamically")
 	}
+	if !strings.Contains(FormatSpecialistSchemaDescription(), "extension_auditor") {
+		t.Errorf("expected FormatSpecialistSchemaDescription to advertise extension_auditor dynamically")
+	}
 
 	// 2. RoleExploitArchitect has zero duplicate tool registrations.
 	archSeen := map[string]int{}
@@ -64,6 +67,7 @@ func TestAll18AgentsMaxDepthParity(t *testing.T) {
 	checkHasTools("RoleDebuggerTriage", toMap(specKeys["worker_debugger_triage"]), "bypass_probe_oracle", "diff_responses", "mobile_frida_hook", "mobile_dynamic_crawl_and_fuzz", "post_exploit_handoff")
 	checkHasTools("RoleBypassSpecialist", toMap(specKeys["worker_bypass"]), "job_start", "listener_start", "c2_payload", "sast_scan", "cpg_analyze_root_cause")
 	checkHasTools("RolePayloadCrafter", toMap(specKeys["worker_payload_crafter"]), "forge_find_gadgets", "forge_concolic_solve_path", "forge_model_heap_layout", "forge_synthesize_pov", "cpg_scan_taint_paths", "job_start")
+	checkHasTools("RoleExtensionAuditor", toMap(specKeys["worker_extension"]), "ext_browser_matrix", "ext_acquire_and_audit", "ext_dynamic_probe", "ext_craft_ipc_fuzz", "bypass_probe_oracle", "payload_craft_adaptive", "request_human_browser_clearance")
 
 	// 4. Pentest, Retester, MainAgent, PlanReview interactive depth.
 	namesOf := func(ts []string) map[string]bool { return toMap(ts) }
@@ -206,6 +210,32 @@ func TestAll18AgentsMaxDepthParity(t *testing.T) {
 	pcRes, pcErr := tsLive.payloadCraftAdaptive().Call(context.Background(), json.RawMessage(`{"vuln_class":"custom_graphql","include_patt":false,"blocked_tokens":["__schema"],"custom_candidates":["{ __typename }","{ __schema { types { name } } }"]}`), nil)
 	if pcErr != nil || !strings.Contains(pcRes.Flatten(), "__typename") {
 		t.Fatalf("payload_craft_adaptive failed: err=%v out=%s", pcErr, pcRes.Flatten())
+	}
+
+	// 13. Browser extension CRS queue + breakthrough strategy + specialist routing.
+	rtExt := GetTaskCRSRuntime(887767, nil)
+	rtExt.QueueExtensionTarget(CRSExtensionTarget{
+		Path:           "/tmp/demo.crx",
+		Name:           "DemoExt",
+		ManifestVer:    3,
+		BrowserEngines: []string{"chromium", "firefox"},
+		Source:         "unit_test",
+	})
+	if len(rtExt.PeekExtensionTargets()) == 0 {
+		t.Fatal("expected queued extension target in CRSRuntime")
+	}
+	if summary := rtExt.ReconQueuesSummary(); summary["pending_extension_targets"] < 1 {
+		t.Fatalf("expected pending_extension_targets >= 1, got %+v", summary)
+	}
+	foundExtBreakthrough := false
+	for _, b := range BreakthroughStrategyCatalog() {
+		if b.Key == "pivot_to_browser_extension_audit" && b.Specialist == string(RoleExtensionAuditor) {
+			foundExtBreakthrough = true
+			break
+		}
+	}
+	if !foundExtBreakthrough {
+		t.Fatal("expected pivot_to_browser_extension_audit in BreakthroughStrategyCatalog")
 	}
 }
 

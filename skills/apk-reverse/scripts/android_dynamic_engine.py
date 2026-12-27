@@ -22,10 +22,33 @@ import shlex
 import shutil
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any
+
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+try:
+    from artex_guard import (
+        allow_internal_targets as _guard_allow_internal,
+        check_ssrf_url as _check_ssrf_url,
+        safe_urlopen as _safe_urlopen,
+    )
+except Exception:
+    def _guard_allow_internal() -> bool:
+        return os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS") == "1"
+
+    def _check_ssrf_url(url: str, allow_internal: bool = False, skip_dns: bool = False):
+        return url
+
+    def _safe_urlopen(req, timeout=30, allow_internal=False):
+        return urllib.request.urlopen(req, timeout=timeout)
+
+MAX_APK_DOWNLOAD_BYTES = 512 * 1024 * 1024
 
 
 PKG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$")
@@ -400,22 +423,133 @@ def action_acquire_playstore(package: str, out_dir: str) -> dict[str, Any]:
     }
 
 
+def _extract_split_bundle(bundle_path: Path, extract_dir: Path) -> list[Path]:
+    """Safely extract .xapk / .apkm / .zip split-APK bundles with ZIP-slip protection."""
+    extract_dir.mkdir(parents=True, exist_ok=True)
+    resolved = extract_dir.resolve()
+    apks: list[Path] = []
+    with zipfile.ZipFile(bundle_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            norm = info.filename.replace("\\", "/").lstrip("/")
+            if not norm.lower().endswith(".apk"):
+                continue
+            dest = (resolved / Path(norm).name).resolve()
+            if not str(dest).startswith(str(resolved) + os.sep):
+                raise ValueError(f"ZIP-slip path rejected: {info.filename}")
+            with zf.open(info, "r") as src_f, open(dest, "wb") as dst_f:
+                shutil.copyfileobj(src_f, dst_f)
+            apks.append(dest)
+    return sorted(apks)
+
+
+def _select_abi_compatible_apks(apks: list[Path]) -> list[Path]:
+    """Filter split APKs to match the connected physical/AVD CPU ABI list when multiple arch splits exist."""
+    if len(apks) <= 1:
+        return apks
+    rc, raw_abis = _run_adb(["shell", "getprop", "ro.product.cpu.abilist"], timeout=6)
+    dev_abis = [a.strip().lower().replace("-", "_") for a in raw_abis.split(",") if a.strip()] if rc == 0 else []
+    known_abis = ("arm64_v8a", "armeabi_v7a", "armeabi", "x86_64", "x86")
+    selected: list[Path] = []
+    for p in apks:
+        lname = p.name.lower().replace("-", "_")
+        matched_abi = next((ab for ab in known_abis if ab in lname), "")
+        if not matched_abi or not dev_abis or matched_abi in dev_abis:
+            selected.append(p)
+    return selected or apks
+
+
+def action_download_and_prepare(
+    apk_url: str,
+    out_dir: str,
+    install_to_device: bool = False,
+    allow_internal: bool = False,
+) -> dict[str, Any]:
+    url = (apk_url or "").strip()
+    if not url:
+        return {"error": "apk_url is required"}
+    _check_ssrf_url(url, allow_internal=allow_internal)
+    out_p = Path(out_dir or ".").resolve() / "apk_downloaded"
+    out_p.mkdir(parents=True, exist_ok=True)
+    parsed = urllib.parse.urlparse(url)
+    base_name = Path(parsed.path).name or "target.apk"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", base_name).strip("._") or "target.apk"
+    if not safe_name.lower().endswith((".apk", ".xapk", ".apkm", ".zip")):
+        safe_name += ".apk"
+    local_path = out_p / safe_name
+
+    req = urllib.request.Request(url, headers={"User-Agent": "ARTEX-AndroidProvisioner/1.0"})
+    total = 0
+    with _safe_urlopen(req, timeout=90, allow_internal=allow_internal) as resp, open(local_path, "wb") as fh:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_APK_DOWNLOAD_BYTES:
+                raise ValueError(f"APK download exceeds {MAX_APK_DOWNLOAD_BYTES} bytes limit")
+            fh.write(chunk)
+
+    resolved_target: Path = local_path
+    base_apk = str(local_path)
+    extracted_apks: list[str] = []
+    if safe_name.lower().endswith((".xapk", ".apkm", ".zip")):
+        split_dir = out_p / (local_path.stem + "_splits")
+        splits = _extract_split_bundle(local_path, split_dir)
+        extracted_apks = [str(x) for x in splits]
+        if splits:
+            resolved_target = split_dir
+            base_apk = next((str(x) for x in splits if x.name.lower() == "base.apk"), str(splits[0]))
+
+    res: dict[str, Any] = {
+        "status": "downloaded",
+        "apk_url": url,
+        "downloaded_path": str(local_path),
+        "base_apk": base_apk,
+        "downloaded_bytes": total,
+        "split_apks": extracted_apks,
+        "fingerprint": fingerprint_apk_artifact(base_apk) if Path(base_apk).is_file() else {},
+    }
+    if install_to_device:
+        inst = action_prepare_apk(str(resolved_target), grant_perms=True)
+        res["install"] = inst
+        if inst.get("status") == "installed":
+            res["status"] = "downloaded_and_installed"
+    return res
+
+
 def action_prepare_apk(apk_path: str, grant_perms: bool = True) -> dict[str, Any]:
     p = Path(apk_path)
     if not p.exists():
         return {"error": f"APK/dir not found: {apk_path}"}
+    apks: list[Path] = []
     if p.is_dir():
-        apks = sorted(str(x) for x in p.glob("*.apk"))
+        apks = _select_abi_compatible_apks(sorted(p.glob("*.apk")))
         if not apks:
             return {"error": f"no .apk files in directory {apk_path}"}
-        args = ["install-multiple", "-r"] + (["-g"] if grant_perms else []) + apks
+    elif p.suffix.lower() in (".xapk", ".apkm", ".zip"):
+        splits = _extract_split_bundle(p, p.parent / (p.stem + "_splits"))
+        if not splits:
+            return {"error": f"no .apk files found inside bundle {apk_path}"}
+        apks = _select_abi_compatible_apks(splits)
     else:
-        args = ["install", "-r"] + (["-g"] if grant_perms else []) + [str(p)]
-    rc, out = _run_adb(args, timeout=45)
+        apks = [p]
+
+    if len(apks) > 1:
+        args = ["install-multiple", "-r"] + (["-g"] if grant_perms else []) + [str(x) for x in apks]
+    else:
+        args = ["install", "-r"] + (["-g"] if grant_perms else []) + [str(apks[0])]
+    rc, out = _run_adb(args, timeout=60)
+    dev = action_status()
     return {
         "status": "installed" if rc == 0 else "error",
         "returncode": rc,
         "output": out[:800],
+        "apks_used": [str(x) for x in apks],
+        "device_kind": dev.get("device_kind"),
+        "root_ok": dev.get("root_ok", False),
+        "gadget_repack_recommended": bool(dev.get("adb_connected") and not dev.get("root_ok")),
         "command": "adb " + " ".join(shlex.quote(a) for a in args),
     }
 
@@ -648,9 +782,10 @@ def main() -> None:
     ap.add_argument(
         "--action",
         required=True,
-        choices=["status", "fingerprint", "acquire_playstore", "prepare_apk", "configure_proxy", "snapshot", "uninstall", "dynamic_audit"],
+        choices=["status", "fingerprint", "acquire_playstore", "prepare_apk", "download_and_prepare", "configure_proxy", "snapshot", "uninstall", "dynamic_audit"],
     )
     ap.add_argument("--apk", default="")
+    ap.add_argument("--apk-url", default="")
     ap.add_argument("--package", default="")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--mode", default="non_destructive")
@@ -660,6 +795,7 @@ def main() -> None:
     ap.add_argument("--snapshot-op", default="list", choices=["list", "save", "load"])
     ap.add_argument("--snapshot-name", default="clean_rooted_base")
     ap.add_argument("--install-apk", action="store_true")
+    ap.add_argument("--allow-internal-targets", action="store_true")
     ap.add_argument("--crawl-steps", type=int, default=4)
     args = ap.parse_args()
 
@@ -671,6 +807,13 @@ def main() -> None:
         out = action_acquire_playstore(args.package, args.out_dir)
     elif args.action == "prepare_apk":
         out = action_prepare_apk(args.apk)
+    elif args.action == "download_and_prepare":
+        out = action_download_and_prepare(
+            args.apk_url,
+            args.out_dir,
+            install_to_device=bool(args.install_apk),
+            allow_internal=bool(args.allow_internal_targets or _guard_allow_internal()),
+        )
     elif args.action == "configure_proxy":
         if args.clear_proxy:
             rc, txt = _run_adb(["shell", "settings", "put", "global", "http_proxy", ":0"], timeout=8)

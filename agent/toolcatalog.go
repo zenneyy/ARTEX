@@ -50,6 +50,7 @@ func (t *ToolSet) PentestTools() []actool.CoreTool {
 		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
+		t.extBrowserMatrix(), t.extAcquireAndAudit(), t.extDynamicProbe(), t.extCraftIPCFuzz(),
 		t.requestHumanBrowserClearance(),
 		t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
 		t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.saveScript(), t.runScript(), t.readOutput(),
@@ -66,6 +67,7 @@ func (t *ToolSet) RetesterTools() []actool.CoreTool {
 		t.cloudAuditSurface(), t.k8sSurfaceAudit(), t.mobileAPKAudit(), t.mobileFridaHook(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
+		t.extBrowserMatrix(), t.extAcquireAndAudit(), t.extDynamicProbe(), t.extCraftIPCFuzz(),
 		t.requestHumanBrowserClearance(),
 		t.saveScript(), t.runScript(), t.readOutput(),
 	}

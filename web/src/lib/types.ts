@@ -3891,6 +3891,7 @@ export interface TaskCRSOverview {
     pending_js_bundles: number;
     pending_binaries: number;
     pending_mobile_targets: number;
+    pending_extension_targets?: number;
     pending_cloud_surfaces: number;
     pending_auth_artifacts: number;
   };
@@ -4168,6 +4169,16 @@ export interface AndroidLabSettingsResponse {
   effective_proxy_port: number;
 }
 
+export interface AndroidConnectionChecklist {
+  adb_connected: boolean;
+  device_kind?: string;
+  root_ok?: boolean;
+  frida_ok?: boolean;
+  gadget_fallback_available?: boolean;
+  usb_bridge_hint?: string;
+  wifi_bridge_hint?: string;
+}
+
 export interface AndroidLabTestResult {
   ok: boolean;
   adb_connected: boolean;
@@ -4191,6 +4202,37 @@ export interface AndroidLabTestResult {
   play_store_installed: boolean;
   system_ca_count: number;
   snapshots: string[];
+  connection_checklist?: AndroidConnectionChecklist;
+  error?: string;
+}
+
+export interface TaskTargetArtifactInput {
+  kind: "web" | "android" | "extension";
+  url?: string;
+  path?: string;
+  package_name?: string;
+  browser_engines?: string[];
+  install_to_device?: boolean;
+}
+
+export interface ExtensionBrowserEngineInfo {
+  engine: string;
+  label: string;
+  available: boolean;
+  binary?: string;
+  driver?: string;
+  supports_mv2?: boolean;
+  supports_mv3?: boolean;
+  supports_unpacked?: boolean;
+  notes?: string;
+}
+
+export interface ExtensionBrowserMatrixResponse {
+  status: string;
+  playwright_ready?: boolean;
+  selenium_ready?: boolean;
+  available_engines: string[];
+  engines: ExtensionBrowserEngineInfo[];
   error?: string;
 }
 

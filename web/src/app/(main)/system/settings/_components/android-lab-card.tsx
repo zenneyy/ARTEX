@@ -600,6 +600,15 @@ export function AndroidLabCard() {
             )}
             {probe.error && <div className="text-destructive">{probe.error}</div>}
             {!probe.frida_ok && probe.frida_error && <div className="text-amber-600 dark:text-amber-400">Frida: {probe.frida_error}</div>}
+            {probe.connection_checklist && (!probe.adb_connected || !probe.root_ok) && (
+              <div className="space-y-1 border-t pt-2 text-[11px] text-muted-foreground">
+                {probe.connection_checklist.usb_bridge_hint && <div>• {probe.connection_checklist.usb_bridge_hint}</div>}
+                {probe.connection_checklist.wifi_bridge_hint && <div>• {probe.connection_checklist.wifi_bridge_hint}</div>}
+                {!probe.root_ok && probe.connection_checklist.gadget_fallback_available && (
+                  <div>• 非 Root 物理机可继续 APK/URL 安装、UI 巡检、Intent/Provider 与 MITM 代理；需深度 Frida Hook 时支持 Frida Gadget 重打包模式。</div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </CardContent>

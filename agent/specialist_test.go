@@ -18,6 +18,8 @@ func TestResolveSpecialist_Explicit(t *testing.T) {
 		{"debugger_triage", RoleDebuggerTriage},
 		{"exploit_architect", RoleExploitArchitect},
 		{"recon", RoleRecon},
+		{"chaining", RoleChaining},
+		{"extension_auditor", RoleExtensionAuditor},
 		{"general", RoleGeneral},
 		{"FUZZER", RoleFuzzer},
 		{" ReCon ", RoleRecon},
@@ -61,6 +63,7 @@ func TestResolveSpecialist_Heuristics(t *testing.T) {
 		{"Compile MSan and UBSan sanitizer matrix for Jazzer JVM target with sancov bitmap", RoleFuzzer},
 		{"Run backward slice on ASan crash stack with normalize_trace", RoleDebuggerTriage},
 		{"Run angr concolic path solve and deterministic_pov verification with confirm xss", RoleExploitArchitect},
+		{"Audit Chrome MV3 browser extension crx manifest content script and chrome.runtime.onMessageExternal IPC", RoleExtensionAuditor},
 		{"Generic exploratory penetration testing round", RoleGeneral},
 	}
 
@@ -212,8 +215,8 @@ func TestSpecialistSystem_Rendering(t *testing.T) {
 
 func TestSpecialistProfileCatalog(t *testing.T) {
 	catalog := AllSpecialists()
-	if len(catalog) != 9 {
-		t.Fatalf("Expected 9 specialist profiles, got %d", len(catalog))
+	if len(catalog) != 10 {
+		t.Fatalf("Expected 10 specialist profiles, got %d", len(catalog))
 	}
 
 	for role, prof := range catalog {

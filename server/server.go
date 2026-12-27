@@ -1572,6 +1572,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/llm/test", s.testLLM)
 	mux.HandleFunc("GET /api/tokens/cost", s.pgUsageCost)
 	mux.HandleFunc("GET /api/tools/inventory", s.toolsInventory)
+	mux.HandleFunc("GET /api/tools/extension-browsers", s.extensionBrowsersMatrix)
 	mux.HandleFunc("GET /api/hexstrike/status", s.hexstrikeStatus)
 	mux.HandleFunc("GET /api/agents/{key}/llm-prompt-overrides", s.pgAgentPromptOverrides)
 	mux.HandleFunc("PUT /api/agents/{key}/llm-prompt-overrides/{profile_id}", s.pgSaveAgentPromptOverride)
@@ -2487,6 +2488,15 @@ func truncateReply(s string) string {
 	return string(r[:max]) + "…"
 }
 
+type createTaskTargetArtifactReq struct {
+	Kind            string   `json:"kind"` // web | android | extension
+	URL             string   `json:"url,omitempty"`
+	Path            string   `json:"path,omitempty"`
+	PackageName     string   `json:"package_name,omitempty"`
+	BrowserEngines  []string `json:"browser_engines,omitempty"`
+	InstallToDevice bool     `json:"install_to_device,omitempty"`
+}
+
 type createTaskReq struct {
 	Name                 string   `json:"name,omitempty"` // 可选任务名称;省略/空=未命名
 	CategoryID           *int64   `json:"category_id,omitempty"`
@@ -2501,13 +2511,77 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
-	InterceptRules    []taskInterceptRuleReq    `json:"intercept_rules,omitempty"`
-	ProgramProfile    *db.ProgramProfile        `json:"program_profile,omitempty"`
-	Credentials       []createTaskCredentialReq `json:"credentials,omitempty"`
-	VerifyCredentials bool                      `json:"verify_credentials,omitempty"`
+	InterceptRules    []taskInterceptRuleReq        `json:"intercept_rules,omitempty"`
+	ProgramProfile    *db.ProgramProfile            `json:"program_profile,omitempty"`
+	Credentials       []createTaskCredentialReq     `json:"credentials,omitempty"`
+	VerifyCredentials bool                          `json:"verify_credentials,omitempty"`
+	TargetArtifacts   []createTaskTargetArtifactReq `json:"target_artifacts,omitempty"`
 	CapabilityLevel     *int                    `json:"capability_level,omitempty"` // 0/nil=inherit, 1..22 override
 	CapabilityOverrides *db.CapabilityOverrides `json:"capability_overrides,omitempty"`
 	StealthMode         *string                 `json:"stealth_mode,omitempty"` // inherit/""/off/balanced/strict
+}
+
+func (s *Server) extensionBrowsersMatrix(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+	defer cancel()
+	res, err := agent.DetectExtensionBrowsers(ctx)
+	if err != nil {
+		writeJSON(w, 200, map[string]any{"status": "error", "error": err.Error(), "available_engines": []string{}, "engines": []any{}})
+		return
+	}
+	writeJSON(w, 200, res)
+}
+
+func formatTargetArtifactsBlock(artifacts []createTaskTargetArtifactReq) string {
+	var lines []string
+	for _, a := range artifacts {
+		kind := strings.ToLower(strings.TrimSpace(a.Kind))
+		u := strings.TrimSpace(a.URL)
+		p := strings.TrimSpace(a.Path)
+		pkg := strings.TrimSpace(a.PackageName)
+		if u == "" && p == "" && pkg == "" {
+			continue
+		}
+		switch kind {
+		case "android":
+			var parts []string
+			if p != "" {
+				parts = append(parts, "apk_path="+p)
+			}
+			if u != "" {
+				parts = append(parts, "apk_url="+u)
+			}
+			if pkg != "" {
+				parts = append(parts, "package="+pkg)
+			}
+			if a.InstallToDevice {
+				parts = append(parts, "auto_install=true")
+			}
+			lines = append(lines, "- [Android] "+strings.Join(parts, " · "))
+		case "extension":
+			var parts []string
+			if p != "" {
+				parts = append(parts, "source="+p)
+			}
+			if u != "" {
+				parts = append(parts, "source_url="+u)
+			}
+			if len(a.BrowserEngines) > 0 {
+				parts = append(parts, "engines="+strings.Join(a.BrowserEngines, ","))
+			}
+			lines = append(lines, "- [BrowserExtension] "+strings.Join(parts, " · "))
+		default:
+			if u != "" {
+				lines = append(lines, "- [Web/API] url="+u)
+			} else if p != "" {
+				lines = append(lines, "- [Artifact] path="+p)
+			}
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	return "\n\n【结构化目标产物（已自动写入 CRS 队列）】\n" + strings.Join(lines, "\n") + "\n"
 }
 
 func (s *Server) getProgramTaxonomies(w http.ResponseWriter, _ *http.Request) {
@@ -2522,6 +2596,9 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.Description) == "" {
 		req.Description = "未命名任务"
+	}
+	if block := formatTargetArtifactsBlock(req.TargetArtifacts); block != "" && !strings.Contains(req.Description, "【结构化目标产物") {
+		req.Description = strings.TrimRight(req.Description, "\r\n") + block
 	}
 	if len(req.LLMProfileIDs) == 0 && req.LLMProfileID != nil {
 		req.LLMProfileIDs = []int64{*req.LLMProfileID}
@@ -2645,6 +2722,11 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
 			agent.RegisterTaskProgramProfile(tid, req.ProgramProfile)
 			agent.ConfigureProgramRPS(tid, req.ProgramProfile.RPS)
+		}
+	}
+	if len(req.TargetArtifacts) > 0 {
+		if tid, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && tid > 0 {
+			s.seedTaskTargetArtifacts(tid, req.TargetArtifacts)
 		}
 	}
 	if len(normalizedCreds) > 0 && s.m.PG() != nil {

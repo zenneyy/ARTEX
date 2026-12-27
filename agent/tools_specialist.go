@@ -569,6 +569,19 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 		}
 		return out
 
+	case RoleExtensionAuditor:
+		byName := make(map[string]actool.CoreTool)
+		for _, dt := range t.AllDomainTools() {
+			byName[dt.Name()] = dt
+		}
+		out := make([]actool.CoreTool, 0, len(specialistExtensionToolKeys))
+		for _, key := range specialistExtensionToolKeys {
+			if tl, ok := byName[key]; ok {
+				out = append(out, tl)
+			}
+		}
+		return out
+
 	default: // RoleGeneral or unknown
 		return t.WorkerTools()
 	}

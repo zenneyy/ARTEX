@@ -1303,6 +1303,15 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 				})
 				break
 			}
+			if ut == "BROWSER_EXTENSION" || strings.HasPrefix(ut, "EXT_") {
+				recs = append(recs, SpecialistRecommendation{
+					Role:         RoleExtensionAuditor,
+					Priority:     8,
+					TargetVector: "browser_extension_cross_context",
+					Reason:       fmt.Sprintf("Browser extension primitive '%s' (%s) ready for Chromium/Edge/Firefox dynamic harness and cross-origin chaining.", cp.Name, ut),
+				})
+				break
+			}
 			if strings.HasPrefix(ut, "CLOUD_") || strings.HasPrefix(ut, "K8S_") {
 				recs = append(recs, SpecialistRecommendation{
 					Role:         RoleExploitArchitect,

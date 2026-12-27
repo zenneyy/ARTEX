@@ -447,13 +447,23 @@ func (s *Server) ensureTaskBrowser(ctx context.Context, taskID int64, initialURL
 		if !pwSchemePrefixRe.MatchString(targetURL) {
 			targetURL = "https://" + targetURL
 		}
-		pol := agent.TaskScopedBountyPolicy(taskID)
-		if err := sandbox.ValidateExternalURL(ctx, targetURL, false, !pol.AllowPrivateLab, s.activeControlPorts()...); err != nil {
-			guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked task browser URL %q: %v", targetURL, err))
-			return nil, fmt.Errorf("target URL blocked by scope/SSRF policy: %w", err)
+		lowTarget := strings.ToLower(targetURL)
+		isExtPage := strings.HasPrefix(lowTarget, "chrome-extension://") || strings.HasPrefix(lowTarget, "chrome://extensions")
+		hasLoadedExt := false
+		if isExtPage {
+			if rt := agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore()); rt != nil && len(rt.PeekExtensionTargets()) > 0 {
+				hasLoadedExt = true
+			}
 		}
-		if ok, reason := agent.ValidateTaskTargetURL(taskID, targetURL); !ok {
-			return nil, fmt.Errorf("target URL out of task RoE scope: %s", reason)
+		if !isExtPage || !hasLoadedExt {
+			pol := agent.TaskScopedBountyPolicy(taskID)
+			if err := sandbox.ValidateExternalURL(ctx, targetURL, false, !pol.AllowPrivateLab, s.activeControlPorts()...); err != nil {
+				guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked task browser URL %q: %v", targetURL, err))
+				return nil, fmt.Errorf("target URL blocked by scope/SSRF policy: %w", err)
+			}
+			if ok, reason := agent.ValidateTaskTargetURL(taskID, targetURL); !ok {
+				return nil, fmt.Errorf("target URL out of task RoE scope: %s", reason)
+			}
 		}
 	}
 
@@ -471,6 +481,21 @@ func (s *Server) ensureTaskBrowser(ctx context.Context, taskID int64, initialURL
 		"--cdp-port", strconv.Itoa(cdpPort),
 		"--user-data-dir", profDir,
 		"--no-initial-screenshot",
+	}
+	if rt := agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore()); rt != nil {
+		var extDirs []string
+		for _, et := range rt.PeekExtensionTargets() {
+			p := strings.TrimSpace(et.Path)
+			if p == "" {
+				continue
+			}
+			if _, mfErr := os.Stat(filepath.Join(p, "manifest.json")); mfErr == nil {
+				extDirs = append(extDirs, p)
+			}
+		}
+		if len(extDirs) > 0 {
+			args = append(args, "--load-extension", strings.Join(extDirs, ","))
+		}
 	}
 	if sd := s.pwSessionsDir(); sd != "" {
 		args = append(args, "--state-dir", sd)
@@ -1124,13 +1149,23 @@ func (sess *taskBrowserSession) navigate(ctx context.Context, rawURL string, req
 	if !pwSchemePrefixRe.MatchString(u) {
 		u = "https://" + u
 	}
-	pol := agent.TaskScopedBountyPolicy(sess.taskID)
-	if err := sandbox.ValidateExternalURL(ctx, u, false, !pol.AllowPrivateLab, sess.s.activeControlPorts()...); err != nil {
-		guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked task browser navigate %q: %v", u, err))
-		return err
+	lowU := strings.ToLower(u)
+	isExtPage := strings.HasPrefix(lowU, "chrome-extension://") || strings.HasPrefix(lowU, "chrome://extensions")
+	hasLoadedExt := false
+	if isExtPage {
+		if rt := agent.GetTaskCRSRuntime(sess.taskID, sess.s.m.PrimitiveStore()); rt != nil && len(rt.PeekExtensionTargets()) > 0 {
+			hasLoadedExt = true
+		}
 	}
-	if ok, reason := agent.ValidateTaskTargetURL(sess.taskID, u); !ok {
-		return fmt.Errorf("target URL outside task RoE scope: %s", reason)
+	if !isExtPage || !hasLoadedExt {
+		pol := agent.TaskScopedBountyPolicy(sess.taskID)
+		if err := sandbox.ValidateExternalURL(ctx, u, false, !pol.AllowPrivateLab, sess.s.activeControlPorts()...); err != nil {
+			guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked task browser navigate %q: %v", u, err))
+			return err
+		}
+		if ok, reason := agent.ValidateTaskTargetURL(sess.taskID, u); !ok {
+			return fmt.Errorf("target URL outside task RoE scope: %s", reason)
+		}
 	}
 	if requireHumanMode {
 		sess.mu.Lock()
