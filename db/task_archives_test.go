@@ -120,6 +120,195 @@ func TestTaskArchiveFormatCompatibility(t *testing.T) {
 	}
 }
 
+func TestInsertArchiveRowsAllowsAllRestoredTables(t *testing.T) {
+	for _, group := range [][]string{
+		archiveGraphTables,
+		archiveSideQuestionTables,
+		archiveTaskScopedTables,
+		archivePatchWatchTables,
+		archiveUsageTables,
+		{"llm_records"},
+	} {
+		for _, table := range group {
+			for _, emptyPayload := range []json.RawMessage{nil, json.RawMessage(`[]`)} {
+				if err := insertArchiveRows(nil, table, emptyPayload); err != nil {
+					t.Fatalf("insertArchiveRows(%q, %q) = %v, want nil", table, string(emptyPayload), err)
+				}
+			}
+		}
+	}
+	if err := insertArchiveRows(nil, "unknown_table", json.RawMessage(`[]`)); err == nil || !strings.Contains(err.Error(), "not allowed") {
+		t.Fatalf("unexpected error for disallowed table: %v", err)
+	}
+}
+
+func TestTaskArchiveExtendedTablesRoundTrip(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+	if err := d.EnsureLLMRecordsTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.EnsureLLMUsageTable(); err != nil {
+		t.Fatal(err)
+	}
+	task, err := d.CreateTaskWithOptions("archive extended tables", "roundtrip all task-scoped tables", TaskCreateOptions{Name: "extended archive task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var companyID int64
+	if err := d.QueryRow(`INSERT INTO companies(name,nkey) VALUES($1,$2) RETURNING id`,
+		fmt.Sprintf("ext-archive-company-%d", task.ID), fmt.Sprintf("ext-archive-company-%d", task.ID)).Scan(&companyID); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = d.Exec(`DELETE FROM task_archives WHERE task_id=$1`, task.ID)
+		_ = d.DeleteTask(task.ID)
+		_, _ = d.Exec(`DELETE FROM companies WHERE id=$1`, companyID)
+	}()
+	if err := d.SetPaused(task.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	finding, err := d.Exploration(task.ExplorationID).RecordFinding(t.Context(), RecordFindingInput{
+		TaskID: task.ID, ExplorationID: task.ExplorationID, VulnClass: "idor", Name: "extended finding", Severity: SeverityHigh, Summary: "summary", Evidence: "proof", Worker: "worker",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var convID int64
+	if err := d.QueryRow(`INSERT INTO conversations(agent_key,title,task_id) VALUES('main','retest conv',$1) RETURNING id`, task.ID).Scan(&convID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO task_intercept_rules(task_id,enabled,action,kind,pattern,note) VALUES($1,true,'block','exact_domain','blocked.example','rule')`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO task_credentials(task_id,role,config,status) VALUES($1,'user','{"user":"alice"}','ok')`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO finding_retests(finding_id,conversation_id,status,verdict,notes,snapshot) VALUES($1,$2,'completed','reproduced','ok','{}')`, finding.FindingID, convID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO finding_regressions(finding_id,task_id,vulnclass,proof_traffic_id,method,url,assertion,expected_status) VALUES($1,$2,'idor','tr-1','GET','https://ext.example/api','status',200)`, finding.FindingID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	var credID int64
+	if err := d.QueryRow(`INSERT INTO credentials(task_id,asset_id,kind,username,secret_enc,secret_hint) VALUES($1,0,'cookie','alice','\x0102'::bytea,'hint') RETURNING id`, task.ID).Scan(&credID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO credential_access_log(credential_id,task_id,actor,action) VALUES($1,$2,'worker','read')`, credID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	taskStr := fmt.Sprint(task.ID)
+	if _, err := d.Exec(`INSERT INTO task_artifacts(task_id,name,kind,storage_path) VALUES($1,'proof.bin','other','uploads/proof.bin')`, taskStr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO task_progress(task_id,round_no,idle_rounds,fact_count,finding_count,tested_count) VALUES($1,3,0,2,1,5)`, taskStr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO autopilot_events(task_id,kind,detail) VALUES($1,'extend','ok')`, taskStr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO task_failure_intelligence(task_id,host,waf_vendor,endpoint_pattern,tool_name,failure_class,attempts) VALUES($1,'ext.example','cf','/api','ffuf','waf_block',1)`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO asset_tech_sbom(task_id,asset_id,domain,ecosystem,product,version) VALUES($1,0,'ext.example','npm','next','16.5.0')`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	var watchID, snap1ID, snap2ID, diffID int64
+	if err := d.QueryRow(`INSERT INTO patch_watch_sources(company_id,task_id,domain_kind,source_type,name,target_url_or_ref,enabled) VALUES($1,$2,'web_plugin','git','plugin','https://git.example/repo',true) RETURNING id`, companyID, task.ID).Scan(&watchID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`INSERT INTO patch_snapshots(watch_id,task_id,version_seq,content_digest) VALUES($1,$2,1,'sha256:1') RETURNING id`, watchID, task.ID).Scan(&snap1ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`INSERT INTO patch_snapshots(watch_id,task_id,version_seq,content_digest,parent_snapshot_id) VALUES($1,$2,2,'sha256:2',$3) RETURNING id`, watchID, task.ID, snap1ID).Scan(&snap2ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`INSERT INTO patch_diff_events(watch_id,task_id,prev_snapshot_id,curr_snapshot_id,status) VALUES($1,$2,$3,$4,'analyzed') RETURNING id`, watchID, task.ID, snap1ID, snap2ID).Scan(&diffID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO patch_semantic_findings(diff_event_id,finding_kind,domain_kind) VALUES($1,'weakened_check','web_plugin')`, diffID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO patch_target_status(task_id,diff_event_id,target_url,product,patch_status) VALUES($1,$2,'https://ext.example','plugin','unpatched')`, task.ID, diffID); err != nil {
+		t.Fatal(err)
+	}
+
+	archive, err := d.QueueTaskArchive(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := d.ClaimTaskArchiveJob(t.Context())
+	if err != nil || claimed == nil || claimed.ID != archive.ID {
+		t.Fatalf("claim archive = %+v, %v", claimed, err)
+	}
+	var llmRecords bytes.Buffer
+	snapshot, err := d.SnapshotTaskArchiveWithLLMRecords(task.ID, &llmRecords)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.CompleteTaskArchive(archive.ID, snapshot, "/tmp/extended-test.tar.zst", "def", 100, 50); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM companies WHERE id=$1`, companyID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`DELETE FROM conversations WHERE id=$1`, convID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimTaskArchiveJob(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	warnings, err := d.RestoreTaskArchiveWithLLMRecords(archive.ID, snapshot, 0, bytes.NewReader(llmRecords.Bytes()))
+	if err != nil {
+		t.Fatalf("RestoreTaskArchiveWithLLMRecords failed: %v", err)
+	}
+	var watchEnabled bool
+	var watchCompany *int64
+	if err := d.QueryRow(`SELECT enabled, company_id FROM patch_watch_sources WHERE id=$1`, watchID).Scan(&watchEnabled, &watchCompany); err != nil {
+		t.Fatal(err)
+	}
+	if watchEnabled || watchCompany != nil {
+		t.Fatalf("watch source restored enabled=%v company_id=%v, want false / nil", watchEnabled, watchCompany)
+	}
+	var retestConv *int64
+	if err := d.QueryRow(`SELECT conversation_id FROM finding_retests WHERE finding_id=$1`, finding.FindingID).Scan(&retestConv); err != nil {
+		t.Fatal(err)
+	}
+	if retestConv != nil {
+		t.Fatalf("deleted conversation restored on finding_retests: %v", *retestConv)
+	}
+	if len(warnings) < 2 {
+		t.Fatalf("expected warnings for deleted company and conversation, got %v", warnings)
+	}
+	for _, check := range []struct {
+		name  string
+		query string
+		arg   any
+	}{
+		{"task_intercept_rules", `SELECT count(*) FROM task_intercept_rules WHERE task_id=$1`, task.ID},
+		{"task_credentials", `SELECT count(*) FROM task_credentials WHERE task_id=$1`, task.ID},
+		{"finding_regressions", `SELECT count(*) FROM finding_regressions WHERE task_id=$1`, task.ID},
+		{"credential_access_log", `SELECT count(*) FROM credential_access_log WHERE task_id=$1`, task.ID},
+		{"task_progress", `SELECT count(*) FROM task_progress WHERE task_id=$1`, taskStr},
+		{"autopilot_events", `SELECT count(*) FROM autopilot_events WHERE task_id=$1`, taskStr},
+		{"patch_semantic_findings", `SELECT count(*) FROM patch_semantic_findings WHERE diff_event_id=$1`, diffID},
+	} {
+		var count int
+		if err := d.QueryRow(check.query, check.arg).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("%s count=%d, want 1", check.name, count)
+		}
+	}
+}
+
 func TestTaskArchiveDatabaseRoundTrip(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {

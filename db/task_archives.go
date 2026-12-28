@@ -596,7 +596,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"task_failure_intelligence", `SELECT * FROM task_failure_intelligence WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"task_credentials", `SELECT * FROM task_credentials WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"credentials", `SELECT * FROM credentials WHERE task_id=$1 ORDER BY id`, []any{taskID}},
-		{"credential_access_log", `SELECT * FROM credential_access_log WHERE task_id=$1 ORDER BY id`, []any{taskID}},
+		{"credential_access_log", `SELECT * FROM credential_access_log WHERE task_id=$1 OR credential_id IN (SELECT id FROM credentials WHERE task_id=$1) ORDER BY id`, []any{taskID}},
 		{"patch_watch_sources", `SELECT * FROM patch_watch_sources WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"patch_snapshots", `SELECT * FROM patch_snapshots WHERE task_id=$1 ORDER BY id`, []any{taskID}},
 		{"patch_diff_events", `SELECT * FROM patch_diff_events WHERE task_id=$1 ORDER BY id`, []any{taskID}},

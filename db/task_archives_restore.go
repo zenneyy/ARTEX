@@ -12,6 +12,47 @@ import (
 	"time"
 )
 
+var (
+	archiveGraphTables = []string{
+		"exploration_nodes", "exploration_edges", "exploration_anchors",
+		"task_constraints", "activity",
+	}
+	archiveSideQuestionTables = []string{
+		"side_question_sessions", "side_question_requests",
+	}
+	archiveTaskScopedTables = []string{
+		"task_asset_links", "task_intercept_rules", "task_credentials",
+		"findings", "finding_retests", "finding_regressions",
+		"task_primitives", "task_primitive_edges", "task_failure_intelligence",
+		"credentials", "credential_access_log", "task_artifacts",
+		"task_progress", "autopilot_events", "asset_tech_sbom",
+	}
+	archivePatchWatchTables = []string{
+		"patch_watch_sources", "patch_snapshots", "patch_diff_events",
+		"patch_semantic_findings", "patch_target_status",
+	}
+	archiveUsageTables = []string{
+		"llm_usage", "skill_usage", "tool_usage",
+	}
+	// Derive the allowlist directly from the restore table groups so new task
+	// tables cannot be added to restoreTaskArchive without being permitted.
+	allowedArchiveRestoreTables = func() map[string]bool {
+		allowed := map[string]bool{"llm_records": true}
+		for _, group := range [][]string{
+			archiveGraphTables,
+			archiveSideQuestionTables,
+			archiveTaskScopedTables,
+			archivePatchWatchTables,
+			archiveUsageTables,
+		} {
+			for _, table := range group {
+				allowed[table] = true
+			}
+		}
+		return allowed
+	}()
+)
+
 // CompleteTaskArchive performs the hot-store compaction only after the external
 // package has been fully written and checksummed. The task/exploration rows remain
 // as minimal ID stubs; all heavyweight task-owned rows move into the package.
@@ -290,7 +331,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	}
 	// Insert graph rows in foreign-key order. The archived stub has no graph rows,
 	// so an ID conflict signals external corruption and must stop the restore.
-	for _, table := range []string{"exploration_nodes", "exploration_edges", "exploration_anchors", "task_constraints", "activity"} {
+	for _, table := range archiveGraphTables {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -300,7 +341,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
+	for _, table := range archiveSideQuestionTables {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -315,24 +356,28 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "task_intercept_rules", "task_credentials", "findings", "finding_retests", "finding_regressions", "task_primitives", "task_primitive_edges", "task_failure_intelligence", "credentials", "credential_access_log", "task_artifacts", "task_progress", "autopilot_events", "asset_tech_sbom"} {
-		if len(remappedTables[table]) > 0 {
-			if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
-				return nil, fmt.Errorf("restore %s: %w", table, err)
-			}
+	if sanitizedRetests, retestWarnings, err := sanitizeRestoredFindingRetests(tx, remappedTables["finding_retests"]); err != nil {
+		return nil, fmt.Errorf("sanitize finding_retests: %w", err)
+	} else {
+		remappedTables["finding_retests"] = sanitizedRetests
+		warnings = append(warnings, retestWarnings...)
+	}
+	for _, table := range archiveTaskScopedTables {
+		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
-	if len(remappedTables["patch_watch_sources"]) > 0 {
-		// Force enabled=false on restore so archived watches do not unexpectedly start polling.
-		if disabledWatchRaw, derr := disableWatchSourceRows(remappedTables["patch_watch_sources"]); derr == nil {
-			remappedTables["patch_watch_sources"] = disabledWatchRaw
-		}
+	// Force enabled=false on restore so archived watches do not unexpectedly start
+	// polling, and clear deleted company references before FK enforcement.
+	if preparedWatches, watchWarnings, err := prepareRestoredWatchSources(tx, remappedTables["patch_watch_sources"]); err != nil {
+		return nil, fmt.Errorf("prepare patch_watch_sources: %w", err)
+	} else {
+		remappedTables["patch_watch_sources"] = preparedWatches
+		warnings = append(warnings, watchWarnings...)
 	}
-	for _, table := range []string{"patch_watch_sources", "patch_snapshots", "patch_diff_events", "patch_semantic_findings", "patch_target_status"} {
-		if len(remappedTables[table]) > 0 {
-			if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
-				return nil, fmt.Errorf("restore %s: %w", table, err)
-			}
+	for _, table := range archivePatchWatchTables {
+		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
+			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
 	}
 	if _, err := tx.Exec(`SELECT setval(pg_get_serial_sequence('task_primitives','id'), COALESCE((SELECT MAX(id) FROM task_primitives), 1))`); err != nil {
@@ -355,7 +400,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else if err := insertArchiveRows(tx, "llm_records", remappedTables["llm_records"]); err != nil {
 		return nil, fmt.Errorf("restore llm_records: %w", err)
 	}
-	for _, table := range []string{"llm_usage", "skill_usage", "tool_usage"} {
+	for _, table := range archiveUsageTables {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -429,7 +474,7 @@ func decodeArchiveRows(raw json.RawMessage) ([]map[string]any, error) {
 }
 
 func rowExists(tx *sql.Tx, table string, id int64) bool {
-	if table != "task_categories" && table != "llm_profiles" && table != "companies" && table != "tasks" && table != "assets" {
+	if table != "task_categories" && table != "llm_profiles" && table != "companies" && table != "tasks" && table != "assets" && table != "conversations" {
 		return false
 	}
 	var exists bool
@@ -438,9 +483,15 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 }
 
 func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
+	if !allowedArchiveRestoreTables[table] {
+		return fmt.Errorf("archive restore table %q is not allowed", table)
+	}
+	if rawRowCount(raw) == 0 {
+		return nil
+	}
 	// json_populate_recordset inserts NULL for absent columns, bypassing SQL
 	// defaults. Preserve compatibility with v3 archives predating side memory.
-	if (table == "side_question_sessions" || table == "side_question_requests") && len(raw) > 0 {
+	if table == "side_question_sessions" || table == "side_question_requests" {
 		var rows []map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &rows); err != nil {
 			return err
@@ -460,40 +511,60 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 			return err
 		}
 	}
-	allowed := map[string]bool{
-		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
-		"task_constraints": true, "activity": true, "task_asset_links": true,
-		"findings": true, "finding_retests": true,
-		"task_primitives": true, "task_primitive_edges": true,
-		"task_failure_intelligence": true, "credentials": true, "task_artifacts": true,
-		"asset_tech_sbom": true, "patch_watch_sources": true, "patch_snapshots": true,
-		"patch_diff_events": true, "patch_semantic_findings": true, "patch_target_status": true,
-		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
-		"side_question_sessions": true, "side_question_requests": true,
-	}
-	if !allowed[table] {
-		return fmt.Errorf("archive restore table %q is not allowed", table)
-	}
-	if rawRowCount(raw) == 0 {
-		return nil
-	}
 	_, err := tx.Exec(`INSERT INTO `+table+` SELECT * FROM json_populate_recordset(NULL::`+table+`,$1::json)`, string(raw))
 	return err
 }
 
-func disableWatchSourceRows(raw json.RawMessage) (json.RawMessage, error) {
+func prepareRestoredWatchSources(tx *sql.Tx, raw json.RawMessage) (json.RawMessage, []string, error) {
+	if rawRowCount(raw) == 0 {
+		return raw, nil, nil
+	}
 	rows, err := decodeArchiveRows(raw)
 	if err != nil || len(rows) == 0 {
-		return raw, err
+		return raw, nil, err
 	}
+	var warnings []string
 	for _, r := range rows {
 		r["enabled"] = false
+		if companyID, ok := jsonInt64(r["company_id"]); ok && companyID > 0 && !rowExists(tx, "companies", companyID) {
+			r["company_id"] = nil
+			watchID, _ := jsonInt64(r["id"])
+			warnings = append(warnings, fmt.Sprintf("补丁监控源 %d 的企业 %d 已删除，企业关联已跳过", watchID, companyID))
+		}
 	}
 	out, merr := json.Marshal(rows)
 	if merr != nil {
-		return raw, merr
+		return raw, nil, merr
 	}
-	return out, nil
+	return out, warnings, nil
+}
+
+func sanitizeRestoredFindingRetests(tx *sql.Tx, raw json.RawMessage) (json.RawMessage, []string, error) {
+	if rawRowCount(raw) == 0 {
+		return raw, nil, nil
+	}
+	rows, err := decodeArchiveRows(raw)
+	if err != nil || len(rows) == 0 {
+		return raw, nil, err
+	}
+	var warnings []string
+	modified := false
+	for _, r := range rows {
+		if convID, ok := jsonInt64(r["conversation_id"]); ok && convID > 0 && !rowExists(tx, "conversations", convID) {
+			r["conversation_id"] = nil
+			findingID, _ := jsonInt64(r["finding_id"])
+			warnings = append(warnings, fmt.Sprintf("漏洞 %d 的复测会话 %d 已删除，会话关联已跳过", findingID, convID))
+			modified = true
+		}
+	}
+	if !modified {
+		return raw, nil, nil
+	}
+	out, merr := json.Marshal(rows)
+	if merr != nil {
+		return raw, nil, merr
+	}
+	return out, warnings, nil
 }
 
 func insertArchiveJSONSequenceRows(tx *sql.Tx, table string, reader io.Reader) (int64, error) {
@@ -645,13 +716,16 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 	for name, raw := range tables {
 		out[name] = raw
 	}
-	for _, table := range []string{"exploration_anchors", "task_asset_links", "task_primitives"} {
+	for _, table := range []string{"exploration_anchors", "task_asset_links", "task_primitives", "asset_tech_sbom", "credentials"} {
+		if rawRowCount(tables[table]) == 0 {
+			continue
+		}
 		rows, err := decodeArchiveRows(tables[table])
 		if err != nil {
 			return nil, err
 		}
 		for _, row := range rows {
-			if old, ok := jsonInt64(row["asset_id"]); ok {
+			if old, ok := jsonInt64(row["asset_id"]); ok && old > 0 {
 				if replacement, exists := mapping[old]; exists {
 					row["asset_id"] = replacement
 				}
