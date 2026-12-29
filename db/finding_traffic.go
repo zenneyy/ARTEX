@@ -51,7 +51,7 @@ func (d *DB) WithFindingEvidenceTx(ctx context.Context, findingID int64, fn func
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock(hashtextextended('ev:' || $2::text, 0))`, findingEvidenceLockKey, findingID); err != nil {
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock(hashtextextended($2, 0))`, findingEvidenceLockKey, "ev:"+strconv.FormatInt(findingID, 10)); err != nil {
 		return err
 	}
 	if err = fn(tx); err != nil {
@@ -67,7 +67,7 @@ func (d *DB) WithTaskEvidenceTx(ctx context.Context, taskID int64, fn func(*sql.
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock(hashtextextended('evtask:' || $2::text, 0))`, findingEvidenceLockKey, taskID); err != nil {
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock(hashtextextended($2, 0))`, findingEvidenceLockKey, "evtask:"+strconv.FormatInt(taskID, 10)); err != nil {
 		return err
 	}
 	if err = fn(tx); err != nil {

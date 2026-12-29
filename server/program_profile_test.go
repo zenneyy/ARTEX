@@ -64,9 +64,15 @@ func TestTaskProgramProfileHandlers(t *testing.T) {
 	if payload.Profile == nil || payload.Profile.Platform != "hackerone" || payload.Profile.Handle != "acme" || payload.Profile.RPS != 2.5 || !payload.Profile.DryRun {
 		t.Fatalf("profile payload = %s", rec.Body.String())
 	}
-	// 非法 RPS -> 400；空对象 -> 清除。
-	if rec := put(task.ID, `{"rps":999}`); rec.Code != http.StatusBadRequest {
+	// High authorized RPS (999 <= 10000) succeeds; out-of-range/negative RPS -> 400; empty object -> clear.
+	if rec := put(task.ID, `{"rps":999}`); rec.Code != http.StatusOK {
+		t.Fatalf("high rps = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := put(task.ID, `{"rps":99999}`); rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad rps = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := put(task.ID, `{"rps":-1}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative rps = %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := put(task.ID, `{}`); rec.Code != http.StatusOK {
 		t.Fatalf("clear = %d %s", rec.Code, rec.Body.String())

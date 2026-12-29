@@ -243,12 +243,12 @@ func TestWorkerVariantSkillInheritanceAndSuppression(t *testing.T) {
 	if err != nil {
 		t.Skipf("postgres unavailable (%v) — skipping", err)
 	}
-	defer d.Close()
+	t.Cleanup(func() { _ = d.Close() })
 
 	suffix := time.Now().UnixNano()
 	agentKey := fmt.Sprintf("worker_test_%d", suffix)
 	var agentID int64
-	if err := d.QueryRow(`INSERT INTO agents(key, name, role) VALUES($1,$1,'worker') RETURNING id`, agentKey).Scan(&agentID); err != nil {
+	if err := d.QueryRow(`INSERT INTO agents(key, name, role, builtin) VALUES($1,$1,'worker',false) RETURNING id`, agentKey).Scan(&agentID); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM agents WHERE id=$1`, agentID) })

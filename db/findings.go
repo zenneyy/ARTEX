@@ -243,9 +243,10 @@ func (f FindingFilter) where() (string, []any) {
 		// (资产已被删除)。两类都进资产树的未关联桶,这里必须同样收下,否则桶上
 		// 的计数会大于点开后能查到的条数。
 		conds = append(conds, `(
-			jsonb_array_length(COALESCE(f.asset_ids, '[]'::jsonb)) = 0
+			jsonb_typeof(f.asset_ids) <> 'array'
+			OR jsonb_array_length(f.asset_ids) = 0
 			OR NOT EXISTS (
-				SELECT 1 FROM jsonb_array_elements_text(f.asset_ids) e(v)
+				SELECT 1 FROM jsonb_array_elements_text(CASE WHEN jsonb_typeof(f.asset_ids)='array' THEN f.asset_ids ELSE '[]'::jsonb END) e(v)
 				JOIN assets a ON e.v ~ '^[0-9]+$' AND a.id = e.v::bigint
 			)
 		)`)

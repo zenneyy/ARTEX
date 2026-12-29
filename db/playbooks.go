@@ -269,8 +269,8 @@ ON CONFLICT (key, root_domain, task_id) DO UPDATE SET
     last_used_at = now(),
     techs = (SELECT ARRAY(SELECT DISTINCT unnest(playbooks.techs || EXCLUDED.techs))),
     severity = $11,
-    steps = CASE WHEN jsonb_array_length(playbooks.steps) < $12
-                 THEN playbooks.steps || EXCLUDED.steps ELSE playbooks.steps END
+    steps = CASE WHEN jsonb_typeof(playbooks.steps) <> 'array' OR jsonb_array_length(playbooks.steps) < $12
+                 THEN CASE WHEN jsonb_typeof(playbooks.steps) = 'array' THEN playbooks.steps ELSE '[]'::jsonb END || EXCLUDED.steps ELSE playbooks.steps END
 RETURNING id`,
 		name, key, f.VulnClass, sev, rootDomain, techs, urlPattern, stepsJSON, findingID, taskID, sev, maxSteps,
 	).Scan(&id)

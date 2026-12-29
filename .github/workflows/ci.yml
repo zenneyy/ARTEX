@@ -71,7 +71,7 @@ jobs:
       - name: Install Python test & CRS dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest selenium h2 z3-solver networkx capstone pyelftools pefile tree-sitter tree-sitter-javascript
+          python -m pip install pytest selenium h2 z3-solver networkx capstone pyelftools pefile cryptography tree-sitter tree-sitter-javascript angr
       - name: Compile-check all skills Python scripts
         run: find skills -name "*.py" | sort | xargs python -B -m py_compile
       - name: Run Python unittest & pytest suites

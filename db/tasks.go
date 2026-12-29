@@ -709,6 +709,14 @@ func (d *DB) deleteTaskCascadePreparedOnce(
 		return result, err
 	}
 
+	// SHARE ROW EXCLUSIVE allows concurrent SELECT reads while blocking INSERT/UPDATE/DELETE
+	// on assets and exploration_anchors during task deletion, preventing phantom asset races.
+	if deleteAssets || prepare != nil {
+		if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+			return result, err
+		}
+	}
+
 	if prepare != nil {
 		hosts, err := hostsForTaskDeletion(tx, id, expID)
 		if err != nil {

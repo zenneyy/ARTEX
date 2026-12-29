@@ -72,7 +72,7 @@ func TestOpenSeed(t *testing.T) {
 	defer d.Close()
 
 	// Clean up any stale temporary override-test agent rows left by pre-fix aborted runs.
-	_, _ = d.Exec(`DELETE FROM agents WHERE key LIKE 't_app_%' OR key LIKE 't_eff_%'`)
+	_, _ = d.Exec(`DELETE FROM agents WHERE key LIKE 't_app_%' OR key LIKE 't_eff_%' OR key LIKE 'worker_test_%'`)
 
 	wantAgents := len(builtinAgents)
 	var agents int

@@ -86,6 +86,9 @@ func TestListenerRuleRepairedOnUpgrade(t *testing.T) {
 	if err := d.SetSetting(flag, "done"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := d.Exec(`DELETE FROM settings WHERE key=$1`, "intercept_default_rules_v4_listener_v2"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Exec(`DELETE FROM intercept_rules WHERE name=$1`, "[内置] 启停回连接收器"); err != nil {
 		t.Fatal(err)
 	}

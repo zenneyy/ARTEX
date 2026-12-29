@@ -161,11 +161,18 @@ func TestCL_SettingsAndTaskCapabilityStealthAPI(t *testing.T) {
 		t.Fatalf("expected task override 12/strict, got %+v", dto)
 	}
 
-	// PUT /api/settings with Finite Max (21), overrides, and protection guard config; reject validator_rate_retries=0
+	// PUT /api/settings with Finite Max (21), overrides, and protection guard config;
+	// 0 is accepted as Unlimited/disabled while negative overrides are rejected.
 	wBadOv := httptest.NewRecorder()
-	s.putSettings(wBadOv, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"capability_overrides":{"validator_rate_retries":0}}`)))
+	s.putSettings(wBadOv, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"capability_overrides":{"validator_rate_retries":-1}}`)))
 	if wBadOv.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 when validator_rate_retries=0, got %d (%s)", wBadOv.Code, wBadOv.Body.String())
+		t.Fatalf("expected 400 when validator_rate_retries=-1, got %d (%s)", wBadOv.Code, wBadOv.Body.String())
+	}
+
+	wZeroOv := httptest.NewRecorder()
+	s.putSettings(wZeroOv, httptest.NewRequest(http.MethodPut, "/api/settings", strings.NewReader(`{"capability_overrides":{"validator_rate_retries":0}}`)))
+	if wZeroOv.Code != http.StatusOK {
+		t.Fatalf("expected 200 when validator_rate_retries=0 (unlimited/disabled), got %d (%s)", wZeroOv.Code, wZeroOv.Body.String())
 	}
 
 	wFM := httptest.NewRecorder()

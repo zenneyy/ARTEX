@@ -335,8 +335,10 @@ func (s *Server) validateWebshellTargetURL(ctx context.Context, taskID int64, ra
 		RespectInternalTargetsConfig: true,
 		BlockedPorts:                 s.activeControlPorts(),
 	}
+	hasProf := false
 	if taskID > 0 && s.m != nil && s.m.pg != nil {
 		if prof, found, _ := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(taskID, 10)); found && prof != nil {
+			hasProf = true
 			if u, err := url.Parse(cleanURL); err == nil {
 				if perr := agent.CheckProgramEgressProfile(u.Hostname(), prof, time.Now()); perr != nil {
 					return perr
@@ -348,7 +350,13 @@ func (s *Server) validateWebshellTargetURL(ctx context.Context, taskID int64, ra
 	if err := sandbox.ValidateExternalURLWithOptions(ctx, cleanURL, opts); err != nil {
 		return fmt.Errorf("webshell url 安全校验失败: %w", err)
 	}
-	if taskID > 0 {
+	hasCustomScope := hasProf ||
+		(pol.ProgramName != "" && pol.ProgramName != "DefaultProgram") ||
+		len(pol.InScopeCIDRs) > 0 ||
+		len(pol.InScopePorts) > 0 ||
+		len(pol.OutOfScopeDomains) > 0 ||
+		len(pol.OutOfScopePatterns) > 0
+	if taskID > 0 && hasCustomScope {
 		if ok, reason := agent.ValidateTaskTargetURL(taskID, cleanURL); !ok {
 			return fmt.Errorf("webshell url 超出任务授权范围: %s", reason)
 		}

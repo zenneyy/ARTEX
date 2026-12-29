@@ -282,7 +282,7 @@ func diagFindingsCtx(ctx context.Context, pg *db.DB, limit int, since time.Time)
 		       COALESCE(f.status,'') AS status, COALESCE(f.severity,'') AS severity,
 		       COALESCE(f.vulnclass,'') AS vulnclass, left(COALESCE(f.name,''),160) AS name,
 		       left(COALESCE(f.fingerprint,''),64) AS fingerprint,
-		       COALESCE(jsonb_array_length(f.asset_ids),0) AS asset_count,
+		       CASE WHEN jsonb_typeof(f.asset_ids) = 'array' THEN jsonb_array_length(f.asset_ids) ELSE 0 END AS asset_count,
 		       (COALESCE(f.report,'') <> '') AS has_report,
 		       length(COALESCE(f.report,'')) AS report_len,
 		       length(COALESCE(f.evidence,'')) AS evidence_len,

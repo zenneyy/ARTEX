@@ -3,7 +3,26 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"sync/atomic"
 )
+
+var toolMutationHook atomic.Pointer[func()]
+
+// RegisterToolMutationHook installs a lock-free invalidation callback fired
+// whenever built-in or custom tool catalog rows change.
+func RegisterToolMutationHook(fn func()) {
+	if fn == nil {
+		toolMutationHook.Store(nil)
+		return
+	}
+	toolMutationHook.Store(&fn)
+}
+
+func notifyToolMutated() {
+	if p := toolMutationHook.Load(); p != nil && *p != nil {
+		(*p)()
+	}
+}
 
 // Tool is one row of the built-in tool catalog. key + handler live in code; this
 // row carries only the page-editable surface: description, parameter schema
@@ -39,6 +58,9 @@ func (d *DB) SeedTool(key, desc string, schema, agents json.RawMessage) error {
 INSERT INTO tools(key, system, description, schema, agents, enabled)
 VALUES ($1, true, $2, $3, $4, true)
 ON CONFLICT (key) DO NOTHING`, key, desc, schema, agents)
+	if err == nil {
+		notifyToolMutated()
+	}
 	return err
 }
 
@@ -58,6 +80,9 @@ UPDATE tools SET
   description = $4
 WHERE key=$1
   AND NOT (coalesce(schema->'properties','{}'::jsonb) ? $2)`, key, prop, string(raw), desc)
+	if err == nil {
+		notifyToolMutated()
+	}
 	return err
 }
 
@@ -70,6 +95,7 @@ func (d *DB) AddAgentToToolBinding(agentKey string, keys []string) error {
 			return err
 		}
 	}
+	notifyToolMutated()
 	return nil
 }
 
@@ -78,6 +104,9 @@ func (d *DB) AddAgentToToolBinding(agentKey string, keys []string) error {
 // binding. Uses jsonb `-` (remove array element) guarded by `?` (membership).
 func (d *DB) RemoveAgentFromToolBindings(agentKey string) error {
 	_, err := d.Exec(`UPDATE tools SET agents = agents - $1 WHERE agents ? $1`, agentKey)
+	if err == nil {
+		notifyToolMutated()
+	}
 	return err
 }
 
@@ -86,6 +115,9 @@ func (d *DB) RemoveAgentFromToolBindings(agentKey string) error {
 // (SeedTool is first-insert-only, so a changed default never reaches a seeded row).
 func (d *DB) RemoveAgentFromTool(agentKey, toolKey string) error {
 	_, err := d.Exec(`UPDATE tools SET agents = agents - $1 WHERE key=$2 AND agents ? $1`, agentKey, toolKey)
+	if err == nil {
+		notifyToolMutated()
+	}
 	return err
 }
 
@@ -107,6 +139,9 @@ ON CONFLICT (key) DO UPDATE
       schema      = EXCLUDED.schema,
       agents      = EXCLUDED.agents,
       enabled     = true`, key, desc, schema, agents)
+	if err == nil {
+		notifyToolMutated()
+	}
 	return err
 }
 
@@ -120,6 +155,9 @@ func (d *DB) RefreshToolDefaults(key, desc string, schema json.RawMessage) error
 		schema = json.RawMessage("{}")
 	}
 	_, err := d.Exec(`UPDATE tools SET description=$2, schema=$3, updated_at=now() WHERE key=$1 AND system`, key, desc, schema)
+	if err == nil {
+		notifyToolMutated()
+	}
 	return err
 }
 
@@ -185,6 +223,9 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred)
 VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
 		utf8Clean(t.Key), utf8Clean(t.Description), schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+	if err == nil {
+		notifyToolMutated()
+	}
 	return err
 }
 
@@ -215,12 +256,16 @@ WHERE key=$1 AND system=false`,
 	} else if n == 0 {
 		return sql.ErrNoRows
 	}
+	notifyToolMutated()
 	return nil
 }
 
 // DeleteCustomTool removes a custom tool (system=false only; built-ins protected).
 func (d *DB) DeleteCustomTool(key string) error {
 	_, err := d.Exec(`DELETE FROM tools WHERE key=$1 AND system=false`, key)
+	if err == nil {
+		notifyToolMutated()
+	}
 	return err
 }
 
@@ -263,5 +308,6 @@ UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
 	} else if n == 0 {
 		return sql.ErrNoRows
 	}
+	notifyToolMutated()
 	return nil
 }

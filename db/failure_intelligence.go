@@ -176,7 +176,7 @@ SELECT id, task_id, host, waf_vendor, endpoint_pattern, tool_name, failure_class
 FROM task_failure_intelligence
 WHERE task_id <> $1
   AND (($2 <> '' AND host = $2) OR ($3 <> '' AND waf_vendor = $3))
-  AND (winning_bypass <> '{}'::jsonb OR jsonb_array_length(failed_techniques) > 0)
+  AND (winning_bypass <> '{}'::jsonb OR (jsonb_typeof(failed_techniques) = 'array' AND jsonb_array_length(failed_techniques) > 0))
 ORDER BY CASE WHEN winning_bypass <> '{}'::jsonb THEN 0 ELSE 1 END, confidence DESC, updated_at DESC
 LIMIT $4`, excludeTaskID, host, wafVendor, limit)
 	if err != nil {
