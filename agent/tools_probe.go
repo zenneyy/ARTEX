@@ -162,7 +162,8 @@ def probe_one(u):
         except Exception:
             pass
         pu = urlparse(cur_u)
-        if pu.scheme == "https" and pu.hostname:
+        _has_proxy = any(os.environ.get(k, "").strip() for k in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"))
+        if pu.scheme == "https" and pu.hostname and not _has_proxy:
             try:
                 _check_ssrf(cur_u)
                 ctx = ssl.create_default_context()

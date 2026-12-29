@@ -129,8 +129,29 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace")
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			var pErr error
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.ProjectDir != "" {
+				if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.Header != "" {
+				if in.Header, pErr = t.resolveConfinedBinToolPath(ctx, in.Header, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.CompileCommands != "" {
+				if in.CompileCommands, pErr = t.resolveConfinedBinToolPath(ctx, in.CompileCommands, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			for i, s := range in.Sources {
+				if in.Sources[i], pErr = t.resolveConfinedBinToolPath(ctx, s, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			var epAnalysis map[string]any
@@ -143,48 +164,115 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 				if in.CompileCommands != "" {
 					epArgs = append(epArgs, "--compile-commands", in.CompileCommands)
 				}
-				if epOut, epErr := t.runTaskPythonTool(ctx, in.ProjectDir, epArgs, nil); epErr == nil {
-					if json.Unmarshal(epOut, &epAnalysis) == nil {
-						if in.Header == "" {
-							if h, _ := epAnalysis["header"].(string); h != "" {
-								in.Header = h
-							} else if fn, ok := epAnalysis["function"].(map[string]any); ok {
-								if h, _ := fn["header"].(string); h != "" {
-									in.Header = h
-								}
-								if !in.IsCPP {
-									if cpp, _ := fn["is_cpp"].(bool); cpp {
-										in.IsCPP = true
-									}
-								}
-							}
+				epOut, epErr := t.runTaskPythonTool(ctx, in.ProjectDir, epArgs, nil)
+				if epErr != nil {
+					return jsonResult(map[string]any{
+						"error":  fmt.Sprintf("entrypoint_analyzer failed: %v", epErr),
+						"output": string(epOut),
+					})
+				}
+				if uErr := json.Unmarshal(epOut, &epAnalysis); uErr != nil {
+					return jsonResult(map[string]any{
+						"error":  fmt.Sprintf("invalid JSON from entrypoint_analyzer: %v", uErr),
+						"output": string(epOut),
+					})
+				}
+				if in.Header == "" {
+					if h, _ := epAnalysis["header"].(string); h != "" {
+						in.Header = h
+					} else if fn, ok := epAnalysis["function"].(map[string]any); ok {
+						if h, _ := fn["header"].(string); h != "" {
+							in.Header = h
 						}
 						if !in.IsCPP {
-							if cpp, _ := epAnalysis["is_cpp"].(bool); cpp {
+							if cpp, _ := fn["is_cpp"].(bool); cpp {
 								in.IsCPP = true
 							}
 						}
 					}
 				}
+				if !in.IsCPP {
+					if cpp, _ := epAnalysis["is_cpp"].(bool); cpp {
+						in.IsCPP = true
+					}
+				}
+				if params, ok := epAnalysis["parameters"].([]any); ok && len(params) == 1 {
+					if pm, ok := params[0].(map[string]any); ok {
+						if role, _ := pm["role"].(string); strings.EqualFold(role, "STRING_PARAM") {
+							in.IsString = true
+						}
+					}
+				}
 			}
 
-			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "harness_generator.py")
-			args := []string{scriptPath, "--func", in.Func, "--out-dir", in.OutDir}
-			if in.Header != "" {
-				args = append(args, "--header", in.Header)
+			var rawParams []any
+			var lifecycleMap map[string]any
+			if epAnalysis != nil {
+				rawParams, _ = epAnalysis["parameters"].([]any)
+				lifecycleMap, _ = epAnalysis["lifecycle"].(map[string]any)
 			}
-			if len(in.Sources) > 0 {
-				args = append(args, "--sources")
-				args = append(args, in.Sources...)
-			}
-			if in.IsString {
-				args = append(args, "--is-string")
-			}
-			if in.IsCPP {
-				args = append(args, "--is-cpp")
-			}
+			initFn, _ := lifecycleMap["init_func"].(string)
+			cleanFn, _ := lifecycleMap["cleanup_func"].(string)
+			useTypedSynth := len(rawParams) > 2 || initFn != "" || cleanFn != ""
 
-			out, err := t.runTaskPythonTool(ctx, in.OutDir, args, nil)
+			var out []byte
+			var err error
+			if useTypedSynth {
+				_ = os.MkdirAll(in.OutDir, 0o755)
+				sigDoc := map[string]any{
+					"fuzzable_candidates": []map[string]any{{
+						"name":       in.Func,
+						"parameters": rawParams,
+					}},
+				}
+				if initFn != "" || cleanFn != "" {
+					sigDoc["lifecycle_pairs"] = []map[string]any{{
+						"init_func":    initFn,
+						"target_func":  in.Func,
+						"cleanup_func": cleanFn,
+					}}
+				}
+				sigBytes, _ := json.Marshal(sigDoc)
+				sigFile, sErr := os.CreateTemp(in.OutDir, "ep_sigs_*.json")
+				if sErr == nil {
+					_, _ = sigFile.Write(sigBytes)
+					_ = sigFile.Close()
+					defer os.Remove(sigFile.Name())
+				}
+				synthScript := resolveSkillScript("skills", "build-engine", "scripts", "auto_harness_synth.py")
+				synthArgs := []string{synthScript, "--func-name", in.Func, "--out-dir", in.OutDir}
+				if sigFile != nil {
+					synthArgs = append(synthArgs, "--signatures-json", sigFile.Name())
+				}
+				if in.Header != "" {
+					synthArgs = append(synthArgs, "--header", in.Header)
+				}
+				if in.IsCPP {
+					synthArgs = append(synthArgs, "--is-cpp")
+				}
+				if len(in.Sources) > 0 {
+					synthArgs = append(synthArgs, "--extra-sources")
+					synthArgs = append(synthArgs, in.Sources...)
+				}
+				out, err = t.runTaskPythonTool(ctx, in.OutDir, synthArgs, nil)
+			} else {
+				scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "harness_generator.py")
+				args := []string{scriptPath, "--func", in.Func, "--out-dir", in.OutDir}
+				if in.Header != "" {
+					args = append(args, "--header", in.Header)
+				}
+				if len(in.Sources) > 0 {
+					args = append(args, "--sources")
+					args = append(args, in.Sources...)
+				}
+				if in.IsString {
+					args = append(args, "--is-string")
+				}
+				if in.IsCPP {
+					args = append(args, "--is-cpp")
+				}
+				out, err = t.runTaskPythonTool(ctx, in.OutDir, args, nil)
+			}
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("harness generator failed: %v", err),
@@ -193,9 +281,20 @@ func (t *ToolSet) fuzzGenerateHarness() actool.CoreTool {
 			}
 
 			var res map[string]any
-			_ = json.Unmarshal(out, &res)
-			if res != nil && epAnalysis != nil {
+			if uErr := json.Unmarshal(out, &res); uErr != nil || res == nil {
+				return jsonResult(map[string]any{
+					"error":  fmt.Sprintf("invalid JSON from harness generator: %v", uErr),
+					"output": string(out),
+				})
+			}
+			if epAnalysis != nil {
 				res["entrypoint_analysis"] = epAnalysis
+				if _, ok := res["parameters"]; !ok {
+					res["parameters"] = epAnalysis["parameters"]
+				}
+				if _, ok := res["lifecycle"]; !ok {
+					res["lifecycle"] = epAnalysis["lifecycle"]
+				}
 			}
 			return jsonResult(res)
 		},
@@ -239,6 +338,17 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.CrashInput != "" {
+				if in.CrashInput, pErr = t.resolveConfinedBinToolPath(ctx, in.CrashInput, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.Binary != "" {
+				if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "crash_triage.py")
 			traceDir := t.sharedDir()
@@ -260,8 +370,13 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 			_ = tmpFile.Close()
 			_ = os.Chmod(tmpFile.Name(), 0o660)
 
-			triageOutDir := t.defaultWorkPath("fuzz_workspace")
-			_ = os.MkdirAll(triageOutDir, 0o755)
+			triageBaseDir := t.defaultWorkPath("fuzz_workspace")
+			_ = os.MkdirAll(triageBaseDir, 0o755)
+			triageOutDir, mkTmpErr := os.MkdirTemp(triageBaseDir, "triage_*")
+			if mkTmpErr != nil {
+				triageOutDir = filepath.Join(triageBaseDir, fmt.Sprintf("triage_%d", time.Now().UnixNano()))
+				_ = os.MkdirAll(triageOutDir, 0o755)
+			}
 			args := []string{scriptPath, "--trace-file", tmpFile.Name(), "--out-dir", triageOutDir}
 			if in.CrashInput != "" {
 				args = append(args, "--crash-input", in.CrashInput)
@@ -336,21 +451,21 @@ func (t *ToolSet) fuzzTriageCrash() actool.CoreTool {
 					AssetID:    in.AssetID,
 					Yields:     yields,
 					Context: map[string]any{
-						"fault_address":   res.Triage.FaultAddress,
-						"access_type":     res.Triage.AccessType,
-						"access_size":     res.Triage.AccessSize,
-						"exploitability":  res.Triage.Exploitability,
-						"pov_script":      res.PoVReproducer,
-						"primary_frame":   strings.Join(res.Triage.StackFrames, " -> "),
-						"source_tool":     "fuzz_triage_crash",
+						"fault_address":  res.Triage.FaultAddress,
+						"access_type":    res.Triage.AccessType,
+						"access_size":    res.Triage.AccessSize,
+						"exploitability": res.Triage.Exploitability,
+						"pov_script":     res.PoVReproducer,
+						"primary_frame":  strings.Join(res.Triage.StackFrames, " -> "),
+						"source_tool":    "fuzz_triage_crash",
 					},
 				}, notifyVerified)
 			}
 
 			return jsonResult(map[string]any{
-				"status":             "success",
-				"triage":             res.Triage,
-				"pov_reproducer":     res.PoVReproducer,
+				"status":               "success",
+				"triage":               res.Triage,
+				"pov_reproducer":       res.PoVReproducer,
 				"registered_primitive": registered,
 			})
 		},
@@ -426,6 +541,23 @@ func (t *ToolSet) fuzzStartDaemon() actool.CoreTool {
 			}
 			if in.SessionID == "" {
 				in.SessionID = fmt.Sprintf("fuzz_%d", time.Now().UnixNano())
+			}
+			var pErr error
+			if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.CorpusDir, pErr = t.resolveConfinedBinToolPath(ctx, in.CorpusDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.DictPath != "" {
+				if in.DictPath, pErr = t.resolveConfinedBinToolPath(ctx, in.DictPath, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.ArtifactDir != "" {
+				if in.ArtifactDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ArtifactDir, "", true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			mgr := t.FuzzMgr()
@@ -521,9 +653,9 @@ func (t *ToolSet) fuzzStatusDaemon() actool.CoreTool {
 			stagEvents, _ := mgr.GetStagnationEvents(in.SessionID)
 
 			return jsonResult(map[string]any{
-				"telemetry":          tel,
-				"crashes":            crashes,
-				"stagnation_events":  stagEvents,
+				"telemetry":         tel,
+				"crashes":           crashes,
+				"stagnation_events": stagEvents,
 			})
 		},
 	)
@@ -619,20 +751,32 @@ func (t *ToolSet) fuzzStopDaemon() actool.CoreTool {
 			if err != nil {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}
-			if rt := t.CRSRuntime(); rt != nil {
+			rt := t.CRSRuntime()
+			if rt != nil {
 				rt.RemoveFuzzCheckpoint(in.SessionID)
 			}
 
-			// Auto-register crashes into PrimitiveGraph
+			// Auto-register crashes into PrimitiveGraph & wire Driller/Concolic seeds via CRSRuntime
 			var registeredPrimitives []Primitive
+			drillerQueued := false
 			for _, crash := range summary.Crashes {
 				if crash.CrashType == "" || crash.CrashType == "UNKNOWN" {
 					continue
 				}
+				if rt != nil && crash.CrashInputPath != "" {
+					if rawSeed, rErr := os.ReadFile(crash.CrashInputPath); rErr == nil && len(rawSeed) > 0 {
+						rt.QueueBinarySeed(CRSSeedPayload{
+							Kind:      "binary",
+							SinkClass: "MEMORY",
+							RawBytes:  rawSeed,
+							Source:    "fuzz_stop_daemon",
+						})
+					}
+				}
 				prim := t.persistPrimitive(0, Primitive{
 					Class:      ClassMemoryCorruption,
 					Name:       fmt.Sprintf("FuzzDaemon Candidate Crash: %s", crash.CrashType),
-					Confidence: "suspected",
+					Confidence: "observed",
 					SourceNode: t.ownerNode,
 					Yields: []Capability{
 						{
@@ -644,18 +788,39 @@ func (t *ToolSet) fuzzStopDaemon() actool.CoreTool {
 					Context: map[string]any{
 						"fault_address": crash.FaultAddress,
 						"crash_input":   crash.CrashInputPath,
-						"trace_excerpt": crash.TraceExcerpt[:min(len(crash.TraceExcerpt), 512)],
+						"trace_excerpt": truncateUTF8Bytes(crash.TraceExcerpt, 512),
 						"session_id":    in.SessionID,
 						"source_tool":   "fuzz_stop_daemon",
 					},
-				}, true)
+				}, false)
 				registeredPrimitives = append(registeredPrimitives, prim)
 			}
+			if rt != nil && summary.Binary != "" && (len(summary.StagnationEventList) > 0 || len(summary.Crashes) == 0) {
+				kind := "elf"
+				if strings.HasSuffix(strings.ToLower(summary.Binary), ".exe") {
+					kind = "pe"
+				} else if strings.HasSuffix(strings.ToLower(summary.Binary), ".so") {
+					kind = "jni_so"
+				}
+				drillerQueued = rt.QueueBinaryTarget(CRSBinaryTarget{
+					Path:   summary.Binary,
+					Kind:   kind,
+					Source: "fuzz_stop_daemon",
+				})
+				if len(summary.StagnationEventList) > 0 {
+					rt.EmitEvent("crs_fuzz_stagnation", in.SessionID, fmt.Sprintf("session=%s binary=%s corpus=%s ACTION=forge_concolic_solve_path", in.SessionID, summary.Binary, summary.CorpusDir))
+				}
+			}
 
-			return jsonResult(map[string]any{
+			outPayload := map[string]any{
 				"summary":               summary,
 				"registered_primitives": registeredPrimitives,
-			})
+				"driller_queued":        drillerQueued,
+			}
+			if drillerQueued {
+				outPayload["recommended_next"] = "forge_concolic_solve_path"
+			}
+			return jsonResult(outPayload)
 		},
 	)
 }
@@ -718,6 +883,10 @@ func (t *ToolSet) fuzzCorpusForge() actool.CoreTool {
 			if in.Proto == "" {
 				in.Proto = "binary"
 			}
+			var pErr error
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "corpus_forge.py")
 			args := []string{scriptPath, "--out-dir", in.OutDir, "--proto", in.Proto}
@@ -735,7 +904,12 @@ func (t *ToolSet) fuzzCorpusForge() actool.CoreTool {
 			}
 
 			var res map[string]any
-			_ = json.Unmarshal(out, &res)
+			if uErr := json.Unmarshal(out, &res); uErr != nil || res == nil {
+				return jsonResult(map[string]any{
+					"error":  fmt.Sprintf("invalid JSON from corpus_forge: %v", uErr),
+					"output": string(out),
+				})
+			}
 			return jsonResult(res)
 		},
 	)
@@ -806,11 +980,25 @@ func (t *ToolSet) fuzzBuildSanitizerMatrix() actool.CoreTool {
 			if in.Sanitizer == "" {
 				in.Sanitizer = "asan"
 			}
+			var pErr error
+			if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace", in.Sanitizer)
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.Header != "" {
+				if in.Header, pErr = t.resolveConfinedBinToolPath(ctx, in.Header, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			for i, s := range in.ExtraSources {
+				if in.ExtraSources[i], pErr = t.resolveConfinedBinToolPath(ctx, s, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 			enableSancov := true
 			if in.Sancov != nil {
@@ -940,6 +1128,18 @@ func (t *ToolSet) fuzzDistillCorpus() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.InputDir, pErr = t.resolveConfinedBinToolPath(ctx, in.InputDir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.Binary != "" {
+				if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "corpus_distiller.py")
 			args := []string{
@@ -1004,6 +1204,10 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 					"type":        "string",
 					"description": "Optional path to baseline bitmap JSON to compute delta edges.",
 				},
+				"session_id": map[string]any{
+					"type":        "string",
+					"description": "Optional running FuzzManager session ID to receive drained Driller/CRS binary seeds.",
+				},
 			},
 			"required": []any{"binary"},
 		},
@@ -1013,6 +1217,7 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 				Seed           string `json:"seed"`
 				Corpus         string `json:"corpus"`
 				BaselineBitmap string `json:"baseline_bitmap"`
+				SessionID      string `json:"session_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -1022,6 +1227,25 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 			}
 			if in.Seed == "" && in.Corpus == "" {
 				return jsonResult(map[string]any{"error": "must provide seed or corpus"})
+			}
+			var pErr error
+			if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.Seed != "" {
+				if in.Seed, pErr = t.resolveConfinedBinToolPath(ctx, in.Seed, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.Corpus != "" {
+				if in.Corpus, pErr = t.resolveConfinedBinToolPath(ctx, in.Corpus, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.BaselineBitmap != "" {
+				if in.BaselineBitmap, pErr = t.resolveConfinedBinToolPath(ctx, in.BaselineBitmap, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "coverage_bitmap_engine.py")
@@ -1062,6 +1286,60 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 			var res map[string]any
 			if parseErr := json.Unmarshal(out, &res); parseErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+			if rt := t.CRSRuntime(); rt != nil {
+				totalEdges, _ := res["total_edges"].(float64)
+				deltaEdges, hasDelta := res["delta_edges"].(float64)
+				if in.Seed != "" && totalEdges > 0 && (!hasDelta || deltaEdges > 0) {
+					if seedBytes, rErr := os.ReadFile(in.Seed); rErr == nil && len(seedBytes) > 0 {
+						rt.QueueBinarySeed(CRSSeedPayload{
+							Kind:      "binary",
+							SinkClass: "COVERAGE_SEED",
+							RawBytes:  seedBytes,
+							Source:    "fuzz_get_coverage_bitmap",
+						})
+					}
+				}
+				mgr := t.FuzzMgr()
+				drainedInjected := 0
+				for _, bs := range rt.DrainBinarySeeds(16) {
+					injected := false
+					if in.SessionID != "" && mgr != nil {
+						if _, ierr := mgr.InjectSeed(in.SessionID, bs.RawBytes, bs.Source); ierr == nil {
+							drainedInjected++
+							injected = true
+						}
+					} else if mgr != nil {
+						for _, sess := range mgr.ListSessions() {
+							if sess.IsRunning {
+								if _, ierr := mgr.InjectSeed(sess.SessionID, bs.RawBytes, bs.Source); ierr == nil {
+									drainedInjected++
+									injected = true
+								}
+							}
+						}
+					}
+					if !injected {
+						rt.QueueBinarySeed(bs)
+						break
+					}
+				}
+				if drainedInjected > 0 {
+					res["driller_seeds_injected"] = drainedInjected
+				}
+				if totalEdges == 0 || (hasDelta && deltaEdges <= 0) {
+					kind := "elf"
+					if strings.HasSuffix(strings.ToLower(in.Binary), ".exe") {
+						kind = "pe"
+					}
+					rt.QueueBinaryTarget(CRSBinaryTarget{
+						Path:   in.Binary,
+						Kind:   kind,
+						Source: "fuzz_get_coverage_bitmap",
+					})
+					res["driller_recommended"] = true
+					res["recommended_next"] = "forge_concolic_solve_path"
+				}
 			}
 			return jsonResult(res)
 		},
@@ -1122,6 +1400,10 @@ func (t *ToolSet) fuzzDedupCrashes() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.CrashDir, pErr = t.resolveConfinedBinToolPath(ctx, in.CrashDir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 
 			res, err := t.CrashRegistry().ClusterBatch(ctx, in.CrashDir)
 			if err != nil {
@@ -1143,9 +1425,9 @@ func (t *ToolSet) fuzzGetUniqueCrashes() actool.CoreTool {
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			clusters := t.CrashRegistry().GetClusters()
 			return jsonResult(map[string]any{
-				"status":       "success",
-				"unique_bugs":  len(clusters),
-				"clusters":     clusters,
+				"status":      "success",
+				"unique_bugs": len(clusters),
+				"clusters":    clusters,
 			})
 		},
 	)
@@ -1194,6 +1476,10 @@ func (t *ToolSet) fuzzCMPMutate() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.Seed, pErr = t.resolveConfinedBinToolPath(ctx, in.Seed, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 			if strings.TrimSpace(in.OutDir) == "" {
 				if strings.TrimSpace(in.Seed) != "" {
 					in.OutDir = filepath.Join(filepath.Dir(in.Seed), "cmp_mutated")
@@ -1201,8 +1487,13 @@ func (t *ToolSet) fuzzCMPMutate() actool.CoreTool {
 					in.OutDir = t.defaultWorkPath("cmp_mutated")
 				}
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.TraceLog != "" {
+				if in.TraceLog, pErr = t.resolveConfinedBinToolPath(ctx, in.TraceLog, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "cmp_directed_mutator.py")

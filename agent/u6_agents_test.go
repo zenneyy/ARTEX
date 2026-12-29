@@ -43,6 +43,25 @@ func TestU6_PentestTasklessScratchFindingStoreAndPrompts(t *testing.T) {
 		t.Fatalf("expected solo_findings.jsonl persisted in runDir: %v", serr)
 	}
 
+	// Invalid severity must be rejected rather than silently downgraded.
+	badBytes, _ := json.Marshal(map[string]any{
+		"vulnclass": "AUTH_BYPASS",
+		"name":      "Bad Severity",
+		"severity":  "bogus_sev",
+		"summary":   "invalid severity test",
+		"evidence":  ev,
+	})
+	if badRes, err := ts.addFinding().Call(context.Background(), badBytes, nil); err != nil || !badRes.IsError {
+		t.Fatalf("expected invalid severity error, got err=%v IsError=%v out=%s", err, badRes.IsError, badRes.Flatten())
+	}
+
+	if err := ts.CleanupSoloScratchFindings(); err != nil {
+		t.Fatalf("CleanupSoloScratchFindings err: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(dir, "solo_findings.jsonl")); !os.IsNotExist(serr) {
+		t.Fatalf("expected solo_findings.jsonl removed after cleanup, stat err=%v", serr)
+	}
+
 	// Verify hostfix and planreview are seeded in BuiltinPromptSeeds.
 	seeds := BuiltinPromptSeeds()
 	if strings.TrimSpace(seeds["hostfix"]) == "" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,17 +50,29 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 			scopeURLs = append(scopeURLs, in.StorageURLs...)
 			scopeURLs = append(scopeURLs, in.IMDSURLs...)
 			if len(scopeURLs) > 0 {
-				if ok, reason := t.authorizeWebTargets(ctx, scopeURLs); !ok {
+				ok, rel, reason := t.authorizeWebTargetsHeld(ctx, scopeURLs)
+				if !ok {
 					return toolError("【范围安全拦截】" + reason), nil
+				}
+				defer rel()
+				if t.taskID > 0 {
+					if err := WaitTargetGuard(ctx, t.taskID, scopeURLs[0]); err != nil {
+						return jsonResult(map[string]any{"error": err.Error()})
+					}
 				}
 			}
 			mode := t.EffectiveExploitationMode()
+			dryRun := t.dryRun || mode == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun)
+			if mode == db.ExploitationModeMaximumDestructive && (t.programProfile == nil || !t.programProfile.DryRun) {
+				dryRun = false
+			}
 			payloadMap := map[string]any{
 				"iam_bundle":        in.IAMBundle,
 				"storage_urls":      in.StorageURLs,
 				"imds_urls":         in.IMDSURLs,
 				"assume_roles":      in.AssumeRoles,
 				"run_aws_cli":       in.RunAWSCLI,
+				"dry_run":           dryRun,
 				"exploitation_mode": mode,
 				"allow_destructive": mode == db.ExploitationModeMaximumDestructive,
 			}
@@ -98,7 +111,7 @@ func (t *ToolSet) cloudAuditSurface() actool.CoreTool {
 			}
 			scriptPath := resolveSkillScript("skills", "cloud-attack-methods", "scripts", "cloud_enum_pivot.py")
 			cfgBytes, _ := json.Marshal(payloadMap)
-			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{scriptPath}, cfgBytes, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), len(scopeURLs)+len(in.AssumeRoles))
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("cloud_audit_surface failed: %v", err), "output": string(out)})
 			}
@@ -353,10 +366,11 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 						return toolError("【Program Profile / RoE 拦截】未开启 maximum_destructive 或 PrivateLab 时，众测 ProgramProfile 模式下禁止通过 C2 会话执行远端容器检查"), nil
 					}
 				}
-				if nativeC2 == nil || t.taskID <= 0 {
+				c2Store := getNativeC2Store()
+				if c2Store == nil || t.taskID <= 0 {
 					return toolError("原生 C2 会话不可用或缺少任务上下文"), nil
 				}
-				sessions, serr := nativeC2.C2ListSessions(ctx, t.taskID, 0)
+				sessions, serr := c2Store.C2ListSessions(ctx, t.taskID, 0)
 				if serr != nil {
 					return toolErrorf("查询 C2 会话失败: %v", serr), nil
 				}
@@ -371,7 +385,7 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 					return toolError(fmt.Sprintf("【权限/边界拦截】C2 会话 #%d 未处于 approved+online 状态，禁止派发远端容器检查", in.C2SessionID)), nil
 				}
 				inspectCmd := `sh -c 'grep -E "CapEff" /proc/self/status 2>/dev/null; ls -la /var/run/docker.sock /var/run/secrets/kubernetes.io/serviceaccount/namespace 2>/dev/null; head -n 5 /proc/1/cgroup 2>/dev/null'`
-				c2Task, err := nativeC2.C2EnqueueTask(ctx, t.taskID, in.C2SessionID, inspectCmd, false)
+				c2Task, err := c2Store.C2EnqueueTask(ctx, t.taskID, in.C2SessionID, inspectCmd, false)
 				if err != nil {
 					return toolErrorf("C2 容器姿态检查下发失败: %v", err), nil
 				}
@@ -390,9 +404,20 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				checkURLs = append(checkURLs, strings.TrimSpace(in.APIServerURL))
 			}
 			if len(checkURLs) > 0 {
-				if ok, reason := t.authorizeWebTargets(ctx, checkURLs); !ok {
+				ok, rel, reason := t.authorizeWebTargetsHeld(ctx, checkURLs)
+				if !ok {
 					return toolError("【范围安全拦截】" + reason), nil
 				}
+				defer rel()
+				if t.taskID > 0 {
+					if err := WaitTargetGuard(ctx, t.taskID, checkURLs[0]); err != nil {
+						return jsonResult(map[string]any{"error": err.Error()})
+					}
+				}
+			}
+			dryRun := t.dryRun || mode == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun)
+			if mode == db.ExploitationModeMaximumDestructive && (t.programProfile == nil || !t.programProfile.DryRun) {
+				dryRun = false
 			}
 			scriptPath := resolveSkillScript("skills", "cloud-k8s-hunting", "scripts", "k8s_audit.py")
 			cfgBytes, _ := json.Marshal(map[string]any{
@@ -407,9 +432,10 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 				"c2_session_id":       in.C2SessionID,
 				"c2_stdout":           in.C2Stdout,
 				"asset_id":            in.AssetID,
+				"dry_run":             dryRun,
 				"exploitation_mode":   mode,
 			})
-			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{scriptPath}, cfgBytes, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), len(checkURLs))
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("k8s_surface_audit failed: %v", err), "output": string(out)})
 			}
@@ -488,6 +514,68 @@ func (t *ToolSet) k8sSurfaceAudit() actool.CoreTool {
 	)
 }
 
+// extractAPKDeepLinks normalizes deep_links from explicit deep_links, exported_components, and intent_pocs.
+func extractAPKDeepLinks(res map[string]any) []string {
+	if res == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	addURI := func(raw string) {
+		u := strings.TrimSpace(strings.Trim(raw, `"'`))
+		if u == "" || !strings.Contains(u, "://") || seen[u] {
+			return
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	if links, ok := res["deep_links"].([]any); ok {
+		for _, rl := range links {
+			switch v := rl.(type) {
+			case string:
+				addURI(v)
+			case map[string]any:
+				if uri, _ := v["uri"].(string); uri != "" {
+					addURI(uri)
+				} else if sch, _ := v["scheme"].(string); sch != "" {
+					addURI(sch)
+				}
+			}
+		}
+	}
+	if expComps, ok := res["exported_components"].([]any); ok {
+		for _, rc := range expComps {
+			cm, _ := rc.(map[string]any)
+			if cm == nil {
+				continue
+			}
+			if u, _ := cm["uri"].(string); u != "" {
+				addURI(u)
+			}
+			if dls, ok := cm["deep_links"].([]any); ok {
+				for _, d := range dls {
+					if ds, _ := d.(string); ds != "" {
+						addURI(ds)
+					}
+				}
+			}
+		}
+	}
+	if pocs, ok := res["intent_pocs"].([]any); ok {
+		for _, rp := range pocs {
+			ps, _ := rp.(string)
+			if idx := strings.Index(ps, " -d "); idx >= 0 {
+				rest := strings.TrimSpace(ps[idx+4:])
+				fields := strings.Fields(rest)
+				if len(fields) > 0 {
+					addURI(fields[0])
+				}
+			}
+		}
+	}
+	return out
+}
+
 // recordAPKExportedPrimitives converts exported Android components and deep links from apk_attack_pipeline.py
 // into typed PrimitiveGraph entries (MOBILE_IPC capabilities) for cross-domain chaining.
 func recordAPKExportedPrimitives(t *ToolSet, assetID int64, pkgName string, res map[string]any) int {
@@ -535,41 +623,26 @@ func recordAPKExportedPrimitives(t *ToolSet, assetID int64, pkgName string, res 
 			count++
 		}
 	}
-	if links, ok := res["deep_links"].([]any); ok && len(links) > 0 {
-		for idx, rl := range links {
-			if idx >= 20 {
-				break
-			}
-			var uri string
-			switch v := rl.(type) {
-			case string:
-				uri = strings.TrimSpace(v)
-			case map[string]any:
-				uri, _ = v["uri"].(string)
-				if uri == "" {
-					uri, _ = v["scheme"].(string)
-				}
-			}
-			if uri == "" {
-				continue
-			}
-			t.persistPrimitive(assetID, Primitive{
-				Class:      ClassXSS,
-				Name:       fmt.Sprintf("Android Deep Link Entrypoint: %s", uri),
-				Confidence: "observed",
-				SourceNode: t.ownerNode,
-				AssetID:    assetID,
-				Yields: []Capability{
-					{Type: "MOBILE_IPC", Key: "DEEP_LINK", Value: uri},
-				},
-				Context: map[string]any{
-					"package":     pkgName,
-					"deep_link":   uri,
-					"source_tool": "mobile_apk_audit",
-				},
-			}, false)
-			count++
+	for idx, uri := range extractAPKDeepLinks(res) {
+		if idx >= 20 {
+			break
 		}
+		t.persistPrimitive(assetID, Primitive{
+			Class:      ClassXSS,
+			Name:       fmt.Sprintf("Android Deep Link Entrypoint: %s", uri),
+			Confidence: "observed",
+			SourceNode: t.ownerNode,
+			AssetID:    assetID,
+			Yields: []Capability{
+				{Type: "MOBILE_IPC", Key: "DEEP_LINK", Value: uri},
+			},
+			Context: map[string]any{
+				"package":     pkgName,
+				"deep_link":   uri,
+				"source_tool": "mobile_apk_audit",
+			},
+		}, false)
+		count++
 	}
 	return count
 }
@@ -610,21 +683,31 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 			if in.APKPath == "" && in.APKURL == "" && in.Package == "" {
 				return toolError("需要提供 apk_path、apk_url 或 package 之一"), nil
 			}
+			pyTimeout := RuntimeConfigSnapshot().EffectivePythonExecTimeout()
+			workRoot := t.taskWorkRoot()
+			if workRoot == "" {
+				workRoot = t.runDir
+			}
 			if in.APKPath == "" && in.APKURL != "" {
-				if ok, reason := t.checkTaskScope(in.APKURL); !ok {
-					return toolErrorf("【范围安全拦截】apk_url 超出任务授权范围: %s", reason), nil
+				rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, in.APKURL)
+				if pErr != nil {
+					return toolErrorf("【范围安全拦截】apk_url 超出任务授权范围: %s", pErr.Error()), nil
+				}
+				defer rel()
+				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.APKURL); vErr != nil {
+					return toolErrorf("【SSRF/范围安全拦截】%s", vErr.Error()), nil
 				}
 				dlScript := resolveSkillScript("skills", "apk-reverse", "scripts", "android_dynamic_engine.py")
-				dlOutDir := t.runDir
-				if dlOutDir == "" {
-					dlOutDir = os.TempDir()
+				dlOutDir, dErr := resolveConfinedTaskPath(ctx, t.runDir, ".", true)
+				if dErr != nil {
+					return toolError("【路径安全拦截】" + dErr.Error()), nil
 				}
 				dlArgs := []string{dlScript, "--action", "download_and_prepare", "--apk-url", in.APKURL, "--out-dir", dlOutDir}
 				pol := TaskScopedBountyPolicy(t.taskID)
 				if pol.AllowPrivateLab || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" {
 					dlArgs = append(dlArgs, "--allow-internal-targets")
 				}
-				if dlOut, dlErr := t.runTaskPythonTool(ctx, t.runDir, dlArgs, nil); dlErr == nil {
+				if dlOut, dlErr := t.runTaskPythonToolWithBudget(ctx, t.runDir, dlArgs, nil, pyTimeout, 1); dlErr == nil {
 					var dlRes map[string]any
 					if json.Unmarshal(dlOut, &dlRes) == nil {
 						if bp, _ := dlRes["base_apk"].(string); bp != "" {
@@ -633,10 +716,10 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 							return jsonResult(dlRes)
 						}
 					} else {
-						return jsonResult(map[string]any{"error": "download_and_prepare returned non-JSON output", "raw_output": string(dlOut)})
+						return jsonResult(map[string]any{"error": "download_and_prepare returned non-JSON output", "raw_output": truncateUTF8Bytes(string(dlOut), 2000)})
 					}
 				} else {
-					return jsonResult(map[string]any{"error": fmt.Sprintf("download_and_prepare failed: %v", dlErr), "output": string(dlOut)})
+					return jsonResult(map[string]any{"error": fmt.Sprintf("download_and_prepare failed: %v", dlErr), "output": truncateUTF8Bytes(string(dlOut), 2000)})
 				}
 			} else if in.APKPath == "" && in.Package != "" {
 				pkg := in.Package
@@ -644,11 +727,11 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 					pkg = extracted
 				}
 				dlScript := resolveSkillScript("skills", "apk-reverse", "scripts", "android_dynamic_engine.py")
-				dlOutDir := t.runDir
-				if dlOutDir == "" {
-					dlOutDir = os.TempDir()
+				dlOutDir, dErr := resolveConfinedTaskPath(ctx, t.runDir, ".", true)
+				if dErr != nil {
+					return toolError("【路径安全拦截】" + dErr.Error()), nil
 				}
-				if dlOut, dlErr := t.runTaskPythonTool(ctx, t.runDir, []string{dlScript, "--action", "acquire_playstore", "--package", pkg, "--out-dir", dlOutDir}, nil); dlErr == nil {
+				if dlOut, dlErr := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{dlScript, "--action", "acquire_playstore", "--package", pkg, "--out-dir", dlOutDir}, nil, pyTimeout, 0); dlErr == nil {
 					var dlRes map[string]any
 					if json.Unmarshal(dlOut, &dlRes) == nil {
 						if bp, _ := dlRes["base_apk"].(string); bp != "" {
@@ -658,28 +741,29 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 						}
 					}
 				} else {
-					return jsonResult(map[string]any{"error": fmt.Sprintf("pull package APK failed: %v", dlErr), "output": string(dlOut)})
+					return jsonResult(map[string]any{"error": fmt.Sprintf("pull package APK failed: %v", dlErr), "output": truncateUTF8Bytes(string(dlOut), 2000)})
 				}
 			}
-			if !filepath.IsAbs(in.APKPath) && t.runDir != "" {
-				cand := filepath.Join(t.runDir, in.APKPath)
-				if _, err := os.Stat(cand); err == nil {
-					in.APKPath = cand
-				}
+			confinedAPK, apkErr := resolveConfinedTaskPath(ctx, workRoot, in.APKPath, false)
+			if apkErr != nil {
+				return toolError("【路径安全拦截】" + apkErr.Error()), nil
 			}
+			in.APKPath = confinedAPK
 			outDir := strings.TrimSpace(in.OutDir)
-			if outDir == "" && t.runDir != "" {
-				outDir = filepath.Join(t.runDir, "apk_audit")
+			if outDir == "" {
+				outDir = "apk_audit"
 			}
+			confinedOut, outErr := resolveConfinedTaskPath(ctx, workRoot, outDir, true)
+			if outErr != nil {
+				return toolError("【路径安全拦截】" + outErr.Error()), nil
+			}
+			outDir = confinedOut
 			scriptPath := resolveSkillScript("skills", "apk-reverse", "scripts", "apk_attack_pipeline.py")
-			args := []string{scriptPath, "--mode", "apk", "--apk", in.APKPath}
-			if outDir != "" {
-				args = append(args, "--out-dir", outDir)
-			}
+			args := []string{scriptPath, "--mode", "apk", "--apk", in.APKPath, "--out-dir", outDir}
 			if in.RunADB {
 				args = append(args, "--run-adb")
 			}
-			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, args, nil, pyTimeout, 0)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("mobile_apk_audit failed: %v", err), "output": string(out)})
 			}
@@ -825,21 +909,24 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 					TaskID: t.taskID,
 				})
 				if store := getPatchWatchStore(t); store != nil {
+					var sbomItems []sbomPendingItem
 					if verName != "" || verCode != "" {
 						ver := verName
 						if ver == "" {
 							ver = verCode
 						}
-						_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
-							TaskID:      t.taskID,
-							AssetID:     appAssetID,
-							Domain:      pkgName,
-							Ecosystem:   "android",
-							Product:     pkgName,
-							Version:     ver,
-							SourceProbe: "mobile_apk_audit",
-							PatchStatus: "unknown",
-							Evidence:    map[string]any{"version_code": verCode, "manifest_digest": manDigest},
+						sbomItems = append(sbomItems, sbomPendingItem{
+							row: db.AssetTechSBOM{
+								TaskID:      t.taskID,
+								AssetID:     appAssetID,
+								Domain:      pkgName,
+								Ecosystem:   "android",
+								Product:     pkgName,
+								Version:     ver,
+								SourceProbe: "mobile_apk_audit",
+								PatchStatus: "unknown",
+								Evidence:    map[string]any{"version_code": verCode, "manifest_digest": manDigest},
+							},
 						})
 					}
 					if sdks, ok := res["sdk_versions"].([]any); ok {
@@ -851,18 +938,23 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 							prod, _ := sm["product"].(string)
 							ver, _ := sm["version"].(string)
 							if prod != "" {
-								_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
-									TaskID:      t.taskID,
-									AssetID:     appAssetID,
-									Domain:      pkgName,
-									Ecosystem:   "maven",
-									Product:     prod,
-									Version:     ver,
-									SourceProbe: "apk_meta_inf",
-									PatchStatus: "unknown",
+								sbomItems = append(sbomItems, sbomPendingItem{
+									row: db.AssetTechSBOM{
+										TaskID:      t.taskID,
+										AssetID:     appAssetID,
+										Domain:      pkgName,
+										Ecosystem:   "maven",
+										Product:     prod,
+										Version:     ver,
+										SourceProbe: "apk_meta_inf",
+										PatchStatus: "unknown",
+									},
 								})
 							}
 						}
+					}
+					if len(sbomItems) > 0 {
+						upsertTechSBOMBatch(ctx, t, store, sbomItems)
 					}
 				}
 			}
@@ -879,14 +971,7 @@ func (t *ToolSet) mobileAPKAudit() actool.CoreTool {
 						}
 					}
 				}
-				var dlList []string
-				if rawDL, ok := res["deep_links"].([]any); ok {
-					for _, x := range rawDL {
-						if s, ok2 := x.(string); ok2 && strings.TrimSpace(s) != "" {
-							dlList = append(dlList, s)
-						}
-					}
-				}
+				dlList := extractAPKDeepLinks(res)
 				var jniList []map[string]any
 				if rawJNI, ok := res["jni_binaries"].([]any); ok {
 					for _, x := range rawJNI {
@@ -1000,8 +1085,13 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 			if remoteAddr != "" && !isLabEndpoint {
 				rHost, _, _ := strings.Cut(remoteAddr, ":")
 				if rHost != "" && rHost != "127.0.0.1" && rHost != "localhost" {
-					if ok, reason := t.authorizeWebTarget(ctx, "http://"+remoteAddr); !ok {
-						return toolError("【范围安全拦截】remote Frida 服务不在授权范围: " + reason), nil
+					rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, "http://"+remoteAddr)
+					if pErr != nil {
+						return toolError("【范围安全拦截】remote Frida 服务不在授权范围: " + pErr.Error()), nil
+					}
+					defer rel()
+					if vErr := verifyProxiedTargetIPs(ctx, t.taskID, "http://"+remoteAddr); vErr != nil {
+						return toolError("【SSRF/范围安全拦截】" + vErr.Error()), nil
 					}
 				}
 			}
@@ -1010,10 +1100,19 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 					return toolError("【参数安全拦截】非法 Android 包名格式"), nil
 				}
 			}
-			outDir := strings.TrimSpace(in.OutDir)
-			if outDir == "" && t.runDir != "" {
-				outDir = filepath.Join(t.runDir, "frida_hooks")
+			workRoot := t.taskWorkRoot()
+			if workRoot == "" {
+				workRoot = t.runDir
 			}
+			outDir := strings.TrimSpace(in.OutDir)
+			if outDir == "" {
+				outDir = "frida_hooks"
+			}
+			confinedOut, oErr := resolveConfinedTaskPath(ctx, workRoot, outDir, true)
+			if oErr != nil {
+				return toolError("【路径安全拦截】" + oErr.Error()), nil
+			}
+			outDir = confinedOut
 			scriptPath := resolveSkillScript("skills", "apk-reverse", "scripts", "apk_attack_pipeline.py")
 			args := []string{scriptPath, "--mode", "frida", "--package", in.Package}
 			if remoteAddr != "" {
@@ -1022,20 +1121,19 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 			if strings.TrimSpace(in.Profiles) != "" {
 				args = append(args, "--profiles", strings.TrimSpace(in.Profiles))
 			}
-			if outDir != "" {
-				args = append(args, "--out-dir", outDir)
-			}
+			args = append(args, "--out-dir", outDir)
 			autoRepackPath := strings.TrimSpace(in.APKPath)
-			if autoRepackPath != "" && !filepath.IsAbs(autoRepackPath) && t.runDir != "" {
-				cand := filepath.Join(t.runDir, autoRepackPath)
-				if _, err := os.Stat(cand); err == nil {
-					autoRepackPath = cand
+			if autoRepackPath != "" {
+				confinedAPK, aErr := resolveConfinedTaskPath(ctx, workRoot, autoRepackPath, false)
+				if aErr != nil {
+					return toolError("【路径安全拦截】" + aErr.Error()), nil
 				}
+				autoRepackPath = confinedAPK
 			}
 			if autoRepackPath != "" && labCfg.AllowDeviceInstall && mode == db.ExploitationModeMaximumDestructive {
 				args = append(args, "--auto-repack-apk", autoRepackPath)
 			}
-			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, args, nil, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 0)
 			if err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("mobile_frida_hook failed: %v", err), "output": string(out)})
 			}
@@ -1148,9 +1246,14 @@ func (t *ToolSet) mobileFridaHook() actool.CoreTool {
 				What:         fmt.Sprintf("Attached Frida runtime hooks (profiles=%s) to %s on %s.", strings.TrimSpace(in.Profiles), in.Package, remoteAddr),
 				WhyLearnNote: "Dynamic Frida hooks verify whether client-side TLS certificate pinning (OkHttp3, Conscrypt, BoringSSL/libflutter.so) and crypto/WebView APIs enforce security controls at runtime.",
 				CWE:          "CWE-295",
-				Command:      fmt.Sprintf("frida %s -f %s -l artex_universal_ssl_bypass.js", func() string { if remoteAddr != "" { return "-H " + remoteAddr }; return "-U" }(), in.Package),
-				Status:       fridaEvStatus,
-				Package:      in.Package,
+				Command: fmt.Sprintf("frida %s -f %s -l artex_universal_ssl_bypass.js", func() string {
+					if remoteAddr != "" {
+						return "-H " + remoteAddr
+					}
+					return "-U"
+				}(), in.Package),
+				Status:  fridaEvStatus,
+				Package: in.Package,
 			})
 			return jsonResult(res)
 		},
@@ -1200,12 +1303,17 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 			if extracted := ExtractPlayStorePackageID(pkg); extracted != "" {
 				pkg = extracted
 			}
+			workRoot := t.taskWorkRoot()
+			if workRoot == "" {
+				workRoot = t.runDir
+			}
 			apkPath := strings.TrimSpace(in.APKPath)
-			if apkPath != "" && !filepath.IsAbs(apkPath) && t.runDir != "" {
-				cand := filepath.Join(t.runDir, apkPath)
-				if _, err := os.Stat(cand); err == nil {
-					apkPath = cand
+			if apkPath != "" {
+				confinedAPK, aErr := resolveConfinedTaskPath(ctx, workRoot, apkPath, false)
+				if aErr != nil {
+					return toolError("【路径安全拦截】" + aErr.Error()), nil
 				}
+				apkPath = confinedAPK
 			}
 
 			scriptPath := resolveSkillScript("skills", "apk-reverse", "scripts", "android_dynamic_engine.py")
@@ -1217,9 +1325,9 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 				if !IsValidAndroidPackageName(pkg) {
 					return toolError("acquire_playstore 需要有效的 Android package 名或 Play Store URL"), nil
 				}
-				outDir := t.runDir
-				if outDir == "" {
-					outDir = os.TempDir()
+				outDir, oErr := resolveConfinedTaskPath(ctx, t.runDir, ".", true)
+				if oErr != nil {
+					return toolError("【路径安全拦截】" + oErr.Error()), nil
 				}
 				args = append(args, "--action", "acquire_playstore", "--package", pkg, "--out-dir", outDir)
 			case "prepare_apk":
@@ -1232,12 +1340,17 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 				if apkURL == "" {
 					return toolError("download_and_prepare 需要提供 apk_url"), nil
 				}
-				if ok, reason := t.checkTaskScope(apkURL); !ok {
-					return toolErrorf("【范围安全拦截】apk_url 超出任务授权范围: %s", reason), nil
+				rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, apkURL)
+				if pErr != nil {
+					return toolErrorf("【范围安全拦截】apk_url 超出任务授权范围: %s", pErr.Error()), nil
 				}
-				outDir := t.runDir
-				if outDir == "" {
-					outDir = os.TempDir()
+				defer rel()
+				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, apkURL); vErr != nil {
+					return toolErrorf("【SSRF/范围安全拦截】%s", vErr.Error()), nil
+				}
+				outDir, oErr := resolveConfinedTaskPath(ctx, t.runDir, ".", true)
+				if oErr != nil {
+					return toolError("【路径安全拦截】" + oErr.Error()), nil
 				}
 				args = append(args, "--action", "download_and_prepare", "--apk-url", apkURL, "--out-dir", outDir)
 				if in.InstallAPK == nil || *in.InstallAPK {
@@ -1277,9 +1390,9 @@ func (t *ToolSet) mobileDeviceManage() actool.CoreTool {
 				return toolErrorf("不支持的 action: %s", action), nil
 			}
 
-			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, args, nil, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 0)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("mobile_device_manage failed: %v", err), "output": string(out)})
+				return jsonResult(map[string]any{"error": fmt.Sprintf("mobile_device_manage failed: %v", err), "output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
@@ -1333,20 +1446,25 @@ func (t *ToolSet) mobileDynamicCrawlAndFuzz() actool.CoreTool {
 			if t.dryRun || mode == db.ExploitationModeDryRun {
 				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止执行动态 AVD 测试（请改用静态 mobile_apk_audit）"), nil
 			}
+			workRoot := t.taskWorkRoot()
+			if workRoot == "" {
+				workRoot = t.runDir
+			}
 			apkPath := strings.TrimSpace(in.APKPath)
-			if apkPath != "" && !filepath.IsAbs(apkPath) && t.runDir != "" {
-				cand := filepath.Join(t.runDir, apkPath)
-				if _, err := os.Stat(cand); err == nil {
-					apkPath = cand
+			if apkPath != "" {
+				confinedAPK, aErr := resolveConfinedTaskPath(ctx, workRoot, apkPath, false)
+				if aErr != nil {
+					return toolError("【路径安全拦截】" + aErr.Error()), nil
 				}
+				apkPath = confinedAPK
 			}
 			pkg := strings.TrimSpace(in.Package)
 			if extracted := ExtractPlayStorePackageID(pkg); extracted != "" {
 				pkg = extracted
 			}
-			outDir := filepath.Join(os.TempDir(), "artex_android_dyn")
-			if t.runDir != "" {
-				outDir = filepath.Join(t.runDir, "android_dynamic")
+			outDir, oErr := resolveConfinedTaskPath(ctx, workRoot, "android_dynamic", true)
+			if oErr != nil {
+				return toolError("【路径安全拦截】" + oErr.Error()), nil
 			}
 			crawlSteps := in.CrawlSteps
 			if crawlSteps <= 0 {
@@ -1371,7 +1489,7 @@ func (t *ToolSet) mobileDynamicCrawlAndFuzz() actool.CoreTool {
 				args = append(args, "--install-apk")
 			}
 
-			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, args, nil, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 0)
 			if err != nil {
 				if t.taskID > 0 {
 					fc := ClassifyFailureCatchAll(0, nil, err.Error()+" "+string(out), true)

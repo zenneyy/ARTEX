@@ -20,8 +20,8 @@ import (
 // same shape as recent_facts / recent_done_intents (§6.1 middle level). store is
 // the digest's OWNING store (the current task, or a read-only source task §2).
 func (t *ToolSet) digestMemberEntry(store *db.ExplorationStore, id int64) map[string]any {
-	n, _ := store.GetNode(id)
-	if n == nil {
+	n, err := store.GetNode(id)
+	if err != nil || n == nil {
 		return map[string]any{"id": id, "missing": true}
 	}
 	m := compactNode(n)
@@ -131,7 +131,12 @@ func (t *ToolSet) expandDigest() actool.CoreTool {
 			var in struct {
 				ID int64 `json:"id"`
 			}
-			_ = json.Unmarshal(raw, &in)
+			if err := json.Unmarshal(raw, &in); err != nil {
+				return actool.Errorf(fmt.Sprintf("参数解析失败: %v", err)), nil
+			}
+			if in.ID <= 0 {
+				return actool.Errorf("id 必须是正整数"), nil
+			}
 			n, store, srcTaskID := t.resolveDigest(in.ID)
 			if n == nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("#%d 不是 digest 节点（本任务或直接关联任务里都没找到）", in.ID)})

@@ -66,15 +66,15 @@ func TestU3_ValidateFinding_GenericInvariantDiffMintsMarker(t *testing.T) {
 	_ = getOrInitTaskBountyGovernor(98301).SetPolicy(guard.BountyScopePolicy{AllowPrivateLab: true})
 
 	payloadBytes, _ := json.Marshal(map[string]any{
-		"vulnclass":       "business_logic_double_credit",
-		"url":             srv.URL + "/checkout",
-		"method":          "POST",
-		"headers":         map[string]string{"X-Discount-Replay": "2"},
-		"baseline_url":    srv.URL + "/checkout",
+		"vulnclass":        "business_logic_double_credit",
+		"url":              srv.URL + "/checkout",
+		"method":           "POST",
+		"headers":          map[string]string{"X-Discount-Replay": "2"},
+		"baseline_url":     srv.URL + "/checkout",
 		"baseline_headers": map[string]string{"X-Discount-Replay": "1"},
-		"expect_status":   200,
-		"expect_contains": "credited_twice",
-		"expect_header":   "X-Invariant-Breach: double-credit",
+		"expect_status":    200,
+		"expect_contains":  "credited_twice",
+		"expect_header":    "X-Invariant-Breach: double-credit",
 	})
 	res, err := ts.validateFinding().Call(context.Background(), payloadBytes, nil)
 	if err != nil {
@@ -96,13 +96,13 @@ func TestU3_ValidateFinding_GenericInvariantDiffMintsMarker(t *testing.T) {
 	}))
 	defer srvClean.Close()
 	fpPayload, _ := json.Marshal(map[string]any{
-		"vulnclass":        "business_logic_double_credit",
-		"url":              srvClean.URL + "/checkout",
-		"method":           "POST",
-		"baseline_url":     srvClean.URL + "/checkout",
-		"expect_status":    200,
-		"expect_contains":  "credited_twice",
-		"expect_header":    "X-Invariant-Breach: double-credit",
+		"vulnclass":       "business_logic_double_credit",
+		"url":             srvClean.URL + "/checkout",
+		"method":          "POST",
+		"baseline_url":    srvClean.URL + "/checkout",
+		"expect_status":   200,
+		"expect_contains": "credited_twice",
+		"expect_header":   "X-Invariant-Breach: double-credit",
 	})
 	fpRes, err := ts.validateFinding().Call(context.Background(), fpPayload, nil)
 	if err != nil {

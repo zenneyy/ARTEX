@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
+	"time"
 
 	actool "github.com/Autumn-27/norma/tool"
 
@@ -34,7 +36,7 @@ func (t *ToolSet) authRequest() actool.CoreTool {
 			"header":     str("附加请求头（可选，格式 'Key: Value'，多行用 \\n 分隔）"),
 			"auth_index": intp("用该资产上的第几条凭据（从 0 开始；不传则用第一条可用凭据）"),
 		}, "asset_id", "url"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.as == nil {
 				return actool.Errorf("auth_request 未启用: AssetStore 未初始化"), nil
 			}
@@ -53,10 +55,20 @@ func (t *ToolSet) authRequest() actool.CoreTool {
 			if strings.TrimSpace(a.URL) == "" {
 				return actool.Errorf("url 不能为空"), nil
 			}
-			if err := verifyProxiedTargetIPs(context.Background(), t.taskID, a.URL); err != nil {
+			if allowed, reason := t.authorizeWebTarget(ctx, a.URL); !allowed {
+				return actool.Errorf("【范围安全拦截】" + reason), nil
+			}
+			if t.programProfile != nil {
+				if u, perr := url.Parse(strings.TrimSpace(a.URL)); perr == nil {
+					if err := checkProgramEgress(u.Hostname(), time.Now(), t.programAllowedHosts, t.programDeniedHosts, t.programWindowStart, t.programWindowEnd, t.programLoc); err != nil {
+						return actool.Errorf("Program Profile 出口拦截: " + err.Error()), nil
+					}
+				}
+			}
+			if err := verifyProxiedTargetIPs(ctx, t.taskID, a.URL); err != nil {
 				return actool.Errorf("目标未通过 RoE/SSRF 校验: " + err.Error()), nil
 			}
-			list, err := t.as.GetByIDs([]int64{a.AssetID})
+			list, err := t.as.GetByIDsInScope(t.taskID, []int64{a.AssetID})
 			if err != nil {
 				return actool.Errorf("读取资产失败: " + err.Error()), nil
 			}
@@ -98,26 +110,54 @@ func buildAuthCurl(rawURL, method, body, extraHeader string, e authEntry) (strin
 	q := func(s string) string {
 		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 	}
+	cleanURL := strings.TrimSpace(rawURL)
+	if cleanURL == "" || strings.HasPrefix(cleanURL, "-") || strings.ContainsAny(cleanURL, "\r\n\x00") {
+		return "", fmt.Errorf("url 非法")
+	}
+	u, err := url.Parse(cleanURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("url 必须为合法 http(s) 绝对地址")
+	}
 	method = strings.ToUpper(strings.TrimSpace(method))
 	if method == "" {
 		method = "GET"
 	}
+	if strings.ContainsAny(method, " \t\r\n\x00") || strings.HasPrefix(method, "-") {
+		return "", fmt.Errorf("method 非法")
+	}
 	parts := []string{"curl", "-sS", "-i", "--max-time", "20"}
 	parts = append(parts, "-X", q(method))
-	parts = append(parts, q(rawURL))
+	parts = append(parts, q(cleanURL))
 
 	if e.Token != "" {
+		if strings.ContainsAny(e.Token, "\r\n\x00") {
+			return "", fmt.Errorf("token 包含非法控制字符")
+		}
 		lowerType := strings.ToLower(e.Type)
 		if strings.Contains(lowerType, "cookie") || strings.Contains(lowerType, "session") {
-			parts = append(parts, "-H", q("Cookie: "+e.Token))
+			hdrLine := "Cookie: " + e.Token
+			if _, err := normalizeHeaderValue(hdrLine); err != nil {
+				return "", fmt.Errorf("cookie token 校验失败: %v", err)
+			}
+			parts = append(parts, "-H", q(hdrLine))
 		} else if strings.Contains(lowerType, "basic") {
 			parts = append(parts, "-u", q(e.Token))
 		} else {
-			parts = append(parts, "-H", q("Authorization: Bearer "+e.Token))
+			hdrLine := "Authorization: Bearer " + e.Token
+			if _, err := normalizeHeaderValue(hdrLine); err != nil {
+				return "", fmt.Errorf("bearer token 校验失败: %v", err)
+			}
+			parts = append(parts, "-H", q(hdrLine))
 		}
 	} else if e.Username != "" && e.Password != "" {
+		if strings.ContainsAny(e.Username+e.Password, "\r\n\x00") {
+			return "", fmt.Errorf("username/password 包含非法控制字符")
+		}
 		parts = append(parts, "-u", q(e.Username+":"+e.Password))
 	} else if e.Username != "" {
+		if strings.ContainsAny(e.Username, "\r\n\x00") {
+			return "", fmt.Errorf("username 包含非法控制字符")
+		}
 		parts = append(parts, "-u", q(e.Username))
 	}
 

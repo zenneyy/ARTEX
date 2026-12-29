@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -449,11 +450,11 @@ func TestFuzzManager_ProcessEvent_Crash(t *testing.T) {
 
 	// Simulate a stagnation event
 	stagEvt := map[string]any{
-		"event":               "STAGNATION_EVENT",
-		"stagnation_seconds":  float64(65),
-		"corpus_dir":          "/tmp/corpus",
-		"timestamp":           "2026-11-29T22:01:00Z",
-		"last_coverage":       map[string]any{"edge_cov": float64(142)},
+		"event":              "STAGNATION_EVENT",
+		"stagnation_seconds": float64(65),
+		"corpus_dir":         "/tmp/corpus",
+		"timestamp":          "2026-11-29T22:01:00Z",
+		"last_coverage":      map[string]any{"edge_cov": float64(142)},
 	}
 	mgr.processEvent("evt_test", stagEvt)
 
@@ -492,10 +493,10 @@ func TestFuzzManager_ProcessEvent_Crash(t *testing.T) {
 
 	// Simulate stop event
 	stopEvt := map[string]any{
-		"status":          "stopped",
-		"is_running":      false,
-		"exit_code":       float64(0),
-		"total_execs":     float64(100000),
+		"status":           "stopped",
+		"is_running":       false,
+		"exit_code":        float64(0),
+		"total_execs":      float64(100000),
 		"current_coverage": float64(300),
 		"coverage_progression": map[string]any{
 			"initial_edges": float64(0),
@@ -522,12 +523,12 @@ func TestWorkerTools_IncludesFuzzDaemon(t *testing.T) {
 	tools := ts.WorkerTools()
 
 	expectedTools := map[string]bool{
-		"fuzz_start_daemon":   false,
-		"fuzz_status_daemon":  false,
-		"fuzz_inject_seed":    false,
-		"fuzz_stop_daemon":    false,
-		"fuzz_list_sessions":  false,
-		"fuzz_corpus_forge":   false,
+		"fuzz_start_daemon":  false,
+		"fuzz_status_daemon": false,
+		"fuzz_inject_seed":   false,
+		"fuzz_stop_daemon":   false,
+		"fuzz_list_sessions": false,
+		"fuzz_corpus_forge":  false,
 	}
 
 	for _, tool := range tools {
@@ -540,5 +541,64 @@ func TestWorkerTools_IncludesFuzzDaemon(t *testing.T) {
 		if !found {
 			t.Errorf("WorkerTools() missing expected tool: %s", name)
 		}
+	}
+}
+
+func TestFuzzStopDaemon_DrillerCRSIntegrationAndUTF8Safe(t *testing.T) {
+	ts := NewToolSet(nil, "worker-fuzzer")
+	mgr := NewFuzzManager()
+	ts.SetFuzzManager(mgr)
+	pg := NewPrimitiveGraph()
+	ts.SetPrimitiveGraph(pg)
+	rt := GetTaskCRSRuntime(998803, nil)
+	defer CloseTaskCRSRuntime(998803)
+	ts.taskID = 998803
+	ts.AttachCRSRuntime(rt)
+
+	tmpDir := t.TempDir()
+	corpusDir := filepath.Join(tmpDir, "corpus")
+	_ = os.MkdirAll(corpusDir, 0o755)
+	dummyBin := filepath.Join(tmpDir, "target_bin")
+	_ = os.WriteFile(dummyBin, []byte("\x7fELF"), 0o755)
+	crashSeed := filepath.Join(tmpDir, "crash-1")
+	_ = os.WriteFile(crashSeed, []byte("CRASH_PAYLOAD"), 0o644)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dummyScript := filepath.Join(tmpDir, "sleep.py")
+	_ = os.WriteFile(dummyScript, []byte("import time; time.sleep(30)\n"), 0o644)
+	if _, err := mgr.StartSession(ctx, "sess_driller", "python", corpusDir, "libfuzzer", "", 10, 5, "", []string{dummyScript}); err != nil {
+		t.Fatalf("StartSession failed: %v", err)
+	}
+	// Inject synthetic crash & stagnation event directly
+	mgr.processEvent("sess_driller", map[string]any{
+		"event":            "CRASH_DETECTED",
+		"crash_type":       "heap-buffer-overflow",
+		"fault_address":    "0x1234",
+		"trace_excerpt":    "错误" + strings.Repeat("x", 600),
+		"crash_input_path": crashSeed,
+	})
+	mgr.processEvent("sess_driller", map[string]any{
+		"event":              "STAGNATION_EVENT",
+		"stagnation_seconds": float64(60),
+		"corpus_dir":         corpusDir,
+	})
+
+	res, err := ts.fuzzStopDaemon().Call(context.Background(), json.RawMessage(`{"session_id":"sess_driller"}`), nil)
+	if err != nil {
+		t.Fatalf("fuzzStopDaemon Call failed: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if out["driller_queued"] != true {
+		t.Fatalf("expected driller_queued=true on stagnated stop, got: %+v", out)
+	}
+	if len(rt.DrainBinarySeeds(4)) == 0 {
+		t.Fatal("expected crash seed queued into CRSRuntime binary seed plane")
+	}
+	if len(rt.DrainBinaryTargets(4)) == 0 {
+		t.Fatal("expected stalled binary target queued for Driller analysis")
 	}
 }

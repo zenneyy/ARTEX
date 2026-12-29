@@ -98,11 +98,11 @@ public class PacketParser {
 	}
 
 	var out struct {
-		Status          string `json:"status"`
-		BuildTool       string `json:"build_tool"`
-		ProjectName     string `json:"project_name"`
-		EntrypointsCount int   `json:"entrypoints_count"`
-		Entrypoints     []struct {
+		Status           string `json:"status"`
+		BuildTool        string `json:"build_tool"`
+		ProjectName      string `json:"project_name"`
+		EntrypointsCount int    `json:"entrypoints_count"`
+		Entrypoints      []struct {
 			ClassName    string `json:"class_name"`
 			MethodName   string `json:"method_name"`
 			HasFuzzInput bool   `json:"has_fuzz_input"`
@@ -273,5 +273,35 @@ func TestParseJazzerTelemetry(t *testing.T) {
 	}
 	if len(issues) == 0 {
 		t.Fatalf("expected critical security issue to be extracted")
+	}
+}
+
+func TestJavaRunFuzzer_IncludesCustomHooksWhenPresent(t *testing.T) {
+	tempDir := t.TempDir()
+	dummyHarness := filepath.Join(tempDir, "FuzzTest.java")
+	_ = os.WriteFile(dummyHarness, []byte("// dummy"), 0o644)
+	_ = os.WriteFile(filepath.Join(tempDir, "ArtexSecurityHooks.java"), []byte("package fuzz.sanitizers; public class ArtexSecurityHooks {}"), 0o644)
+
+	ts := NewToolSet(nil, "worker-test")
+	input, _ := json.Marshal(map[string]any{
+		"harness_file": dummyHarness,
+		"prepare_only": true,
+	})
+	res, err := ts.javaRunFuzzer().Call(context.Background(), input, nil)
+	if err != nil {
+		t.Fatalf("java_run_fuzzer failed: %v", err)
+	}
+	var out struct {
+		RunScript string `json:"run_script"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	scriptBytes, err := os.ReadFile(out.RunScript)
+	if err != nil {
+		t.Fatalf("read run_script: %v", err)
+	}
+	if !containsStr(string(scriptBytes), "--custom_hooks=fuzz.sanitizers.ArtexSecurityHooks") {
+		t.Fatalf("expected --custom_hooks=fuzz.sanitizers.ArtexSecurityHooks in run_jazzer.sh, got:\n%s", string(scriptBytes))
 	}
 }

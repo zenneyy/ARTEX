@@ -132,8 +132,8 @@ func TestCorpusDistiller_SetCoverMinimization(t *testing.T) {
 
 	// Create 4 seeds: seed1, seed2 (duplicate of 1), seed3 (distinct), seed4 (subset of 1)
 	_ = os.WriteFile(filepath.Join(inDir, "seed1.bin"), []byte("UNIQUE_SEED_ALPHA_123"), 0644)
-	_ = os.WriteFile(filepath.Join(inDir, "seed2.bin"), []byte("UNIQUE_SEED_ALPHA_123"), 0644) // Duplicate
-	_ = os.WriteFile(filepath.Join(inDir, "seed3.bin"), []byte("DIFFERENT_SEED_BETA_999"), 0644)  // Distinct
+	_ = os.WriteFile(filepath.Join(inDir, "seed2.bin"), []byte("UNIQUE_SEED_ALPHA_123"), 0644)   // Duplicate
+	_ = os.WriteFile(filepath.Join(inDir, "seed3.bin"), []byte("DIFFERENT_SEED_BETA_999"), 0644) // Distinct
 	_ = os.WriteFile(filepath.Join(inDir, "seed4.bin"), []byte("UNIQUE_SEED_ALPHA"), 0644)       // Subset
 
 	ts := NewToolSet(nil, "worker-test")

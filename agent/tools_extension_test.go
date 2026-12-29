@@ -10,9 +10,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 )
 
@@ -86,10 +88,10 @@ func buildSyntheticXAPK(t *testing.T) []byte {
 	var out bytes.Buffer
 	zw := zip.NewWriter(&out)
 	for name, data := range map[string][]byte{
-		"manifest.json":       []byte(`{"package_name":"com.example.splitapp","version_name":"1.0.0"}`),
-		"base.apk":            makeMiniAPK("base"),
+		"manifest.json":        []byte(`{"package_name":"com.example.splitapp","version_name":"1.0.0"}`),
+		"base.apk":             makeMiniAPK("base"),
 		"config.arm64_v8a.apk": makeMiniAPK("arm64"),
-		"config.x86.apk":      makeMiniAPK("x86"),
+		"config.x86.apk":       makeMiniAPK("x86"),
 	} {
 		w, err := zw.Create(name)
 		if err != nil {
@@ -215,5 +217,55 @@ func TestExtensionTools_AcquireAuditDualGraphAndBrowserMatrix(t *testing.T) {
 	mobs := rt.PeekMobileTargets()
 	if len(mobs) == 0 {
 		t.Fatalf("expected downloaded APK queued into CRSRuntime mobile targets")
+	}
+}
+
+func TestExtensionAndMobileHelpers_ProxyConfinementAndDeepLinks(t *testing.T) {
+	merged := mergeLoopbackNoProxyEnv([]string{"HTTP_PROXY=http://127.0.0.1:8080", "NO_PROXY=corp.local"})
+	joined := strings.Join(merged, "\n")
+	for _, want := range []string{"NO_PROXY=corp.local,127.0.0.1,localhost,::1", "no_proxy=corp.local,127.0.0.1,localhost,::1"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected %q in merged env, got: %s", want, joined)
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		if got := normalizeCrossOSPath("/mnt/c/Users/test"); got != `C:\Users\test` {
+			t.Fatalf("normalizeCrossOSPath = %q, want C:\\Users\\test", got)
+		}
+	} else {
+		if got := normalizeCrossOSPath(`C:\Users\test`); got != "/mnt/c/Users/test" {
+			t.Fatalf("normalizeCrossOSPath = %q, want /mnt/c/Users/test", got)
+		}
+	}
+
+	tmp := t.TempDir()
+	ctx := guard.WithPathPolicy(context.Background(), guard.DefaultTaskPathPolicy(tmp, tmp, "", "", ""))
+	ts := NewToolSet(nil, "ext-confinement-test")
+	ts.SetRunDir(tmp)
+
+	res, err := ts.extAcquireAndAudit().Call(ctx, json.RawMessage(`{"source":"/etc/passwd"}`), nil)
+	if err != nil || !strings.Contains(res.Flatten(), "路径安全拦截") {
+		t.Fatalf("expected PathPolicy confinement block on ext_acquire_and_audit, err=%v out=%s", err, res.Flatten())
+	}
+	resProbe, err := ts.extDynamicProbe().Call(ctx, json.RawMessage(`{"ext_dir":"../outside","mode":"probe_surfaces"}`), nil)
+	if err != nil || !strings.Contains(resProbe.Flatten(), "路径安全拦截") {
+		t.Fatalf("expected PathPolicy confinement block on ext_dynamic_probe, err=%v out=%s", err, resProbe.Flatten())
+	}
+
+	ts.SetProgramProfile(&db.ProgramProfile{DryRun: true})
+	resDry, err := ts.extCraftIPCFuzz().Call(ctx, json.RawMessage(`{"ext_dir":"."}`), nil)
+	if err != nil || !strings.Contains(resDry.Flatten(), "Dry-Run") {
+		t.Fatalf("expected dry-run block on ext_craft_ipc_fuzz, err=%v out=%s", err, resDry.Flatten())
+	}
+
+	links := extractAPKDeepLinks(map[string]any{
+		"intent_pocs": []any{`adb shell am start -W -a android.intent.action.VIEW -d 'myapp://open/profile'`},
+		"exported_components": []any{
+			map[string]any{"kind": "activity", "uri": "customscheme://auth/callback"},
+		},
+	})
+	if len(links) != 2 || links[0] != "customscheme://auth/callback" && links[1] != "customscheme://auth/callback" {
+		t.Fatalf("expected extracted deep links from intent_pocs & exported_components, got: %v", links)
 	}
 }

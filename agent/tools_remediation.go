@@ -58,6 +58,15 @@ func (t *ToolSet) remediationSynthesizePatch() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.SourceFile, pErr = t.resolveConfinedBinToolPath(ctx, in.SourceFile, "", in.Apply); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.OutDir != "" {
+				if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			var traceFile string
 			if in.TraceText != "" {
@@ -153,6 +162,23 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.SourceFile, pErr = t.resolveConfinedBinToolPath(ctx, in.SourceFile, "", in.ApplyToDisk); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.TargetBinary != "" {
+				if in.TargetBinary, pErr = t.resolveConfinedBinToolPath(ctx, in.TargetBinary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.PoVScript, pErr = t.resolveConfinedBinToolPath(ctx, in.PoVScript, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.OutDir != "" {
+				if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			if in.MaxRepairIterations <= 0 {
@@ -190,12 +216,12 @@ func (t *ToolSet) remediationVerifyDualCriteria() actool.CoreTool {
 			}
 
 			return jsonResult(map[string]any{
-				"status":              "completed",
-				"dual_verified":       receipt.DualVerified,
-				"pov_neutralized":     receipt.PoVNeutralized,
-				"tests_passed":        receipt.RegressionTestsPassed,
-				"receipt":             receipt,
-				"primitive_promoted":  promoted,
+				"status":             "completed",
+				"dual_verified":      receipt.DualVerified,
+				"pov_neutralized":    receipt.PoVNeutralized,
+				"tests_passed":       receipt.RegressionTestsPassed,
+				"receipt":            receipt,
+				"primitive_promoted": promoted,
 			})
 		},
 	)
@@ -238,18 +264,33 @@ func (t *ToolSet) remediationApplyPatch() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.SourceFile, pErr = t.resolveConfinedBinToolPath(ctx, in.SourceFile, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 
 			if in.Rollback {
-				// Revert using backup
-				orig := in.SourceFile + ".orig"
-				if _, err := os.Stat(orig); err != nil {
+				// Revert using backup while preserving original file mode
+				orig, oErr := t.resolveConfinedBinToolPath(ctx, in.SourceFile+".orig", "", false)
+				if oErr != nil {
+					return jsonResult(map[string]any{"error": oErr.Error()})
+				}
+				origInfo, err := os.Stat(orig)
+				if err != nil {
 					return jsonResult(map[string]any{"error": "no .orig backup file found for rollback"})
+				}
+				perm := origInfo.Mode().Perm()
+				if curInfo, cerr := os.Stat(in.SourceFile); cerr == nil && curInfo.Mode().Perm() != 0 {
+					perm = curInfo.Mode().Perm()
+				}
+				if perm == 0 {
+					perm = 0o644
 				}
 				data, err := os.ReadFile(orig)
 				if err != nil {
 					return jsonResult(map[string]any{"error": err.Error()})
 				}
-				if err := os.WriteFile(in.SourceFile, data, 0o644); err != nil {
+				if err := os.WriteFile(in.SourceFile, data, perm); err != nil {
 					return jsonResult(map[string]any{"error": err.Error()})
 				}
 				_ = os.Remove(orig)
@@ -296,6 +337,10 @@ func (t *ToolSet) vfsBeginTransaction() actool.CoreTool {
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			var pErr error
+			if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
 			tx, err := remediation.DefaultTxManager.BeginTransaction(in.ProjectDir)
@@ -534,6 +579,22 @@ func (t *ToolSet) remediationDifferentialFuzz() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.UnpatchedBinary != "" {
+				if in.UnpatchedBinary, pErr = t.resolveConfinedBinToolPath(ctx, in.UnpatchedBinary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.PatchedBinary != "" {
+				if in.PatchedBinary, pErr = t.resolveConfinedBinToolPath(ctx, in.PatchedBinary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.OutDir != "" {
+				if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 			if strings.EqualFold(strings.TrimSpace(in.Mode), "http") {
 				if ok, reason := t.authorizeWebTargets(ctx, []string{in.UnpatchedURL, in.PatchedURL}); !ok {
 					return toolError("【范围安全拦截】" + reason), nil
@@ -606,6 +667,18 @@ func (t *ToolSet) remediationBenchmarkPatch() actool.CoreTool {
 			var in remediation.BenchmarkRequest
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			var pErr error
+			if in.UnpatchedBinary, pErr = t.resolveConfinedBinToolPath(ctx, in.UnpatchedBinary, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.PatchedBinary, pErr = t.resolveConfinedBinToolPath(ctx, in.PatchedBinary, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.InputFile != "" {
+				if in.InputFile, pErr = t.resolveConfinedBinToolPath(ctx, in.InputFile, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			receipt, err := remediation.RunPatchBenchmark(ctx, in)

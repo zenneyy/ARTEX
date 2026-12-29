@@ -1,11 +1,18 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 )
 
 func TestExpandTargetHostsBoundedAndWordlists(t *testing.T) {
@@ -41,5 +48,46 @@ func TestProbeTCPServiceBannerHTTPAndTLS(t *testing.T) {
 	if svc == "" && banner == "" {
 		// probeTCPServiceBanner sends HTTP GET only on standard HTTP ports unless generic tcp banner responds;
 		// verify it does not panic and handles non-HTTP banners cleanly.
+	}
+}
+
+func TestServiceFingerprintDryRunAndScannerPolicy(t *testing.T) {
+	const taskID int64 = 99851
+	if _, err := SetTaskBountyPolicy(taskID, guard.BountyScopePolicy{
+		ProgramName:     "recon-policy-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+	defer CleanupTaskBountyGovernor(taskID)
+
+	ts := NewToolSet(nil, "worker")
+	ts.SetTaskID(taskID)
+	ts.SetProgramProfile(&db.ProgramProfile{
+		ExploitationMode: db.ExploitationModeDryRun,
+	})
+	resDry, err := ts.serviceFingerprint().Call(context.Background(), json.RawMessage(`{"host":"127.0.0.1","ports":[80]}`), nil)
+	if err != nil {
+		t.Fatalf("serviceFingerprint err: %v", err)
+	}
+	if !resDry.IsError || !strings.Contains(resDry.Flatten(), "dry-run") {
+		t.Fatalf("expected service_fingerprint blocked in dry_run mode, got: %s", resDry.Flatten())
+	}
+
+	ts.SetProgramProfile(&db.ProgramProfile{
+		ExploitationMode: db.ExploitationModeNonDestructive,
+		ScannersAllowed:  []string{"nuclei"},
+	})
+	resNmap, err := ts.serviceFingerprint().Call(context.Background(), json.RawMessage(`{"host":"127.0.0.1","ports":[80],"use_nmap":true}`), nil)
+	if err != nil {
+		t.Fatalf("serviceFingerprint nmap policy err: %v", err)
+	}
+	if !resNmap.IsError || !strings.Contains(resNmap.Flatten(), "nmap") {
+		t.Fatalf("expected ProgramProfile scanners_allowed to block explicit use_nmap=true, got: %s", resNmap.Flatten())
+	}
+
+	if r := newProxiedDNSResolver("socks5h://127.0.0.1:1081", 2*time.Second); r == nil || !r.PreferGo || r.Dial == nil {
+		t.Fatalf("expected newProxiedDNSResolver for socks5h to return PreferGo custom Dial resolver")
 	}
 }

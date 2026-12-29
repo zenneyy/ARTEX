@@ -82,21 +82,24 @@ type ToolSet struct {
 	runDir               string
 	retiredThisRun       int
 	as                   *db.AssetStore   // asset store (optional; nil = asset tools not available)
-	cs              *db.CompanyStore // company store (optional)
-	ts              *db.ExplorationStore
-	ps              *db.PrimitiveStore // persistent PostgreSQL primitive store
-	crsRuntime      *CRSRuntime        // shared task CRS runtime (lazy fallback to GetTaskCRSRuntime when taskID>0)
-	primitiveGraph  *PrimitiveGraph    // typed exploit capability & chaining graph
-	fuzzMgr         *FuzzManager       // continuous fuzzing daemon session manager
-	apiFuzzMgr      *APIFuzzManager    // continuous stateful API fuzzing engine manager
-	crashMu         sync.Mutex
-	crashReg        *CrashBucketRegistry // per-task isolated crash deduplication registry
-	scratchMu       sync.Mutex
-	scratchFindings []map[string]any // taskless solo pentest finding store (t.ts == nil)
-	sandboxMgr      *sandbox.SandboxManager // ephemeral sandbox verification cluster manager
-	remediationEng  *remediation.RemediationEngine // automated dual-use remediation & patching engine
-	worker          string
-	taskID          int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
+	cs                   *db.CompanyStore // company store (optional)
+	ts                   *db.ExplorationStore
+	ps                   *db.PrimitiveStore // persistent PostgreSQL primitive store
+	crsRuntime           *CRSRuntime        // shared task CRS runtime (lazy fallback to GetTaskCRSRuntime when taskID>0)
+	primitiveGraph       *PrimitiveGraph    // typed exploit capability & chaining graph
+	fuzzMgr              *FuzzManager       // continuous fuzzing daemon session manager
+	apiFuzzMgr           *APIFuzzManager    // continuous stateful API fuzzing engine manager
+	crashMu              sync.Mutex
+	crashReg             *CrashBucketRegistry // per-task isolated crash deduplication registry
+	scratchMu            sync.Mutex
+	scratchFindings      []map[string]any // taskless solo pentest finding store (t.ts == nil)
+	toolCacheMu          sync.RWMutex
+	cachedRoleTools      map[SpecialistRole][]actool.CoreTool
+	cachedDomainByName   map[string]actool.CoreTool
+	sandboxMgr           *sandbox.SandboxManager        // ephemeral sandbox verification cluster manager
+	remediationEng       *remediation.RemediationEngine // automated dual-use remediation & patching engine
+	worker               string
+	taskID               int64 // PG tasks.id; 0 when unknown (tests / orchestrator cross-task reads)
 	// coverageDisabled mirrors tasks.coverage_enabled=false. Stored inverted so the
 	// zero value (all existing ToolSet constructions) means ENABLED — matching the
 	// DB default (true). When true: graphOverviewData drops the coverage block, the
@@ -523,34 +526,53 @@ func idp(desc string) map[string]any {
 }
 
 func readTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
-	return actool.Build(actool.Spec{
-		Name: name, Description: desc, Schema: schema,
-		ReadOnly:    func(json.RawMessage) bool { return true },
-		Concurrent:  func(json.RawMessage) bool { return true },
-		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return run(ctx, in)
+	caps, _ := LookupToolCapabilities(name)
+	caps.ReadOnly = true
+	return BuildTool(ToolSpec{
+		Spec: actool.Spec{
+			Name: name, Description: desc, Schema: schema,
+			ReadOnly:    func(json.RawMessage) bool { return true },
+			Concurrent:  func(json.RawMessage) bool { return true },
+			Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
+			Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+				return run(ctx, in)
+			},
 		},
+		Capabilities: caps,
 	})
 }
 
 func rawWriteTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
-	return actool.Build(actool.Spec{
-		Name: name, Description: desc, Schema: schema, RawInput: true,
-		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return run(ctx, in)
+	caps, _ := LookupToolCapabilities(name)
+	if !caps.ReadOnly {
+		caps.Mutating = true
+	}
+	return BuildTool(ToolSpec{
+		Spec: actool.Spec{
+			Name: name, Description: desc, Schema: schema, RawInput: true,
+			Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
+			Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+				return run(ctx, in)
+			},
 		},
+		Capabilities: caps,
 	})
 }
 
 func writeTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
-	return actool.Build(actool.Spec{
-		Name: name, Description: desc, Schema: schema,
-		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
-		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			return run(ctx, in)
+	caps, _ := LookupToolCapabilities(name)
+	if !caps.ReadOnly {
+		caps.Mutating = true
+	}
+	return BuildTool(ToolSpec{
+		Spec: actool.Spec{
+			Name: name, Description: desc, Schema: schema,
+			Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },
+			Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+				return run(ctx, in)
+			},
 		},
+		Capabilities: caps,
 	})
 }
 
@@ -899,12 +921,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				}
 			}
 			out["coverage_matrix_gaps"] = map[string]any{
-				"assets":                    cm.Assets,
-				"tested":                    cm.Tested,
-				"untested_assets":           cm.UntestedAssets,
-				"findings":                  cm.Findings,
-				"top_gaps":                  topGaps,
-				"zero_coverage_dimensions":  zeroDims,
+				"assets":                   cm.Assets,
+				"tested":                   cm.Tested,
+				"untested_assets":          cm.UntestedAssets,
+				"findings":                 cm.Findings,
+				"top_gaps":                 topGaps,
+				"zero_coverage_dimensions": zeroDims,
 			}
 		}
 	}
@@ -1398,13 +1420,34 @@ func compactFinding(n *db.Node) map[string]any {
 	return m
 }
 
+// CleanupSoloScratchFindings clears in-memory and on-disk solo scratch findings for this ToolSet.
+func (t *ToolSet) CleanupSoloScratchFindings() error {
+	if t == nil {
+		return nil
+	}
+	t.scratchMu.Lock()
+	defer t.scratchMu.Unlock()
+	t.scratchFindings = nil
+	if dir := strings.TrimSpace(t.runDir); dir != "" {
+		p := filepath.Join(dir, "solo_findings.jsonl")
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 // loadSoloScratchFindingsLocked hydrates t.scratchFindings from <runDir>/solo_findings.jsonl
 // when starting a fresh ChatAgent turn so solo findings persist across turns with monotonic IDs.
 func (t *ToolSet) loadSoloScratchFindingsLocked() {
 	if len(t.scratchFindings) > 0 || strings.TrimSpace(t.runDir) == "" {
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(t.runDir, "solo_findings.jsonl"))
+	p, err := sandbox.ResolveConfinedPath(t.runDir, "solo_findings.jsonl", false)
+	if err != nil {
+		return
+	}
+	raw, err := os.ReadFile(p)
 	if err != nil || len(raw) == 0 {
 		return
 	}
@@ -1560,7 +1603,6 @@ func clampIntentSummary(s string) string {
 }
 
 const maxContinuationDepth = 8
-const maxIntentRetirePerRun = 24
 
 func hasContinuationProductiveYield(ts *db.ExplorationStore, intentID int64) bool {
 	if ts == nil || intentID <= 0 {
@@ -1627,10 +1669,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			if len(src) < 40 {
 				continue
 			}
-			probe := src
-			if len(probe) > 60 {
-				probe = probe[:60]
-			}
+			probe := truncateUTF8Bytes(src, 60)
 			if strings.Contains(summary, probe) {
 				return 0, fmt.Errorf(
 					"意图 summary 是任务目标/描述的复读，不是可执行的子步骤。" +
@@ -2155,16 +2194,25 @@ func isChainBridgeAttempted(intents []*db.Node, goalID, goalName string) bool {
 	return cnt > 0
 }
 
+func isHighImpactChainClass(c PrimitiveClass) bool {
+	switch c {
+	case ClassCodeExecution, ClassAuthBypass, ClassSSRFPivot,
+		ClassArbitraryWrite, ClassArbitraryRead, ClassMemoryCorruption,
+		ClassCredentialReuse, ClassPrivEsc, ClassLateralMovement:
+		return true
+	default:
+		return false
+	}
+}
+
 func isChainBridgeExhausted(intents []*db.Node, taskID int64, goalID, goalName string) bool {
 	capProf := EffectiveCapabilityProfile(taskID)
 	maxAttempts := capProf.ChainBridgeAttempts
 	if capProf.IsKnobUnlimited(maxAttempts) {
 		cutoff := capProf.Protection.UnlimitedStallCutoff
-		if cutoff <= 0 {
-			return false
-		}
-		maxAttempts = cutoff
-	} else if maxAttempts <= 0 {
+		return cutoff > 0 && GetTaskBlackboard(taskID).StagnationInfo().ConsecutiveStagnantRounds >= cutoff
+	}
+	if maxAttempts <= 0 {
 		maxAttempts = 1
 	}
 	cnt, _ := chainBridgeAttemptStats(intents, goalID, goalName)
@@ -2210,16 +2258,7 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 		snap := tb.ComputeSnapshot(pg)
 		chainReadyBlocked := false
 		for _, ch := range snap.ReadyChains {
-			if !tb.IsChainSettled(ch.GoalPrimitive.ID) &&
-				(ch.GoalPrimitive.Class == ClassCodeExecution ||
-					ch.GoalPrimitive.Class == ClassAuthBypass ||
-					ch.GoalPrimitive.Class == ClassSSRFPivot ||
-					ch.GoalPrimitive.Class == ClassArbitraryWrite ||
-					ch.GoalPrimitive.Class == ClassArbitraryRead ||
-					ch.GoalPrimitive.Class == ClassMemoryCorruption ||
-					ch.GoalPrimitive.Class == ClassCredentialReuse ||
-					ch.GoalPrimitive.Class == ClassPrivEsc ||
-					ch.GoalPrimitive.Class == ClassLateralMovement) {
+			if !tb.IsChainSettled(ch.GoalPrimitive.ID) && isHighImpactChainClass(ch.GoalPrimitive.Class) {
 				obligations = append(obligations, fmt.Sprintf("黑板存在尚未武器化验证的就绪利用链 [%s: %s]", ch.GoalPrimitive.Class, ch.GoalPrimitive.Name))
 				chainReadyBlocked = true
 				break
@@ -2231,12 +2270,7 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 				if tb.IsChainSettled(inc.GoalPrimitive.ID) || len(inc.UnsatisfiedRequirements) == 0 {
 					continue
 				}
-				if inc.GoalPrimitive.Class != ClassCodeExecution &&
-					inc.GoalPrimitive.Class != ClassMemoryCorruption &&
-					inc.GoalPrimitive.Class != ClassSSRFPivot &&
-					inc.GoalPrimitive.Class != ClassPrivEsc &&
-					inc.GoalPrimitive.Class != ClassLateralMovement &&
-					inc.GoalPrimitive.Class != ClassCredentialReuse {
+				if !isHighImpactChainClass(inc.GoalPrimitive.Class) {
 					continue
 				}
 				if isChainBridgeExhausted(intents, t.taskID, inc.GoalPrimitive.ID, inc.GoalPrimitive.Name) {
@@ -2251,7 +2285,7 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 		}
 	}
 
-	// 3. Shallow High/Critical findings missing L3/L4 impact evidence (including empty evidence)
+	// 3. Shallow High/Critical (and impact-required Medium) findings missing L3/L4 impact evidence
 	if t.ts != nil && t.taskID > 0 {
 		if fNodes, err := t.ts.ListByKind(db.KindFinding, 500); err == nil {
 			intents, _ := t.ts.ListByKind(db.KindIntent, 500)
@@ -2265,19 +2299,31 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 				}
 				_ = json.Unmarshal(n.Payload, &p)
 				sev := strings.ToLower(strings.TrimSpace(p.Severity))
-				if sev != "critical" && sev != "high" {
+				if sev != "critical" && sev != "high" && sev != "medium" {
 					continue
+				}
+				rev := ReviewEvidenceForTask(t.taskID, sev, p.VulnClass, p.Evidence)
+				if sev == "medium" {
+					impactReq := false
+					for _, chk := range rev.Checks {
+						if chk.ID == "impact" && chk.Required {
+							impactReq = true
+							break
+						}
+					}
+					if !impactReq {
+						continue
+					}
 				}
 				if isShallowFindingWaived(n, p.Evidence, intents, reflections) {
 					continue
 				}
-				rev := ReviewEvidenceForTask(t.taskID, sev, p.VulnClass, p.Evidence)
 				if strings.TrimSpace(p.Evidence) == "" || len(rev.Missing) > 0 {
 					shallowCount++
 				}
 			}
 			if shallowCount > 0 {
-				obligations = append(obligations, fmt.Sprintf("有 %d 条 critical/high 漏洞尚停在存在性证据、缺少 L3/L4 全量危害证明", shallowCount))
+				obligations = append(obligations, fmt.Sprintf("有 %d 条高影响漏洞尚停在存在性证据、缺少 L3/L4 全量危害证明", shallowCount))
 			}
 		}
 	}
@@ -2295,8 +2341,12 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			maxRecover := capProf.MaxBlockedAutoRecover
 			unlimitedRecover := capProf.IsKnobUnlimited(maxRecover)
-			if unlimitedRecover && capProf.Protection.UnlimitedStallCutoff > 0 {
-				maxRecover = capProf.Protection.UnlimitedStallCutoff
+			stalledUnlimited := false
+			if unlimitedRecover {
+				cutoff := capProf.Protection.UnlimitedStallCutoff
+				if cutoff > 0 && GetTaskBlackboard(t.taskID).StagnationInfo().ConsecutiveStagnantRounds >= cutoff {
+					stalledUnlimited = true
+				}
 			}
 			recoverable := 0
 			for _, n := range iNodes {
@@ -2315,7 +2365,7 @@ func (t *ToolSet) checkCompletionObligations(ctx context.Context) string {
 						cnt = meta.RecoverCount
 					}
 				}
-				if (unlimitedRecover && capProf.Protection.UnlimitedStallCutoff == 0) || cnt < maxRecover {
+				if (unlimitedRecover && !stalledUnlimited) || (!unlimitedRecover && cnt < maxRecover) {
 					recoverable++
 				}
 			}
@@ -2335,10 +2385,10 @@ func (t *ToolSet) retireIntent() actool.CoreTool {
 		"退役【尚未开始】的排队意图（open）。当你的新事实已否定某条意图的前提时调用，例如目标被证实是死目标、"+
 			"真实业务入口已在别处定位到、或该方向已被结论排除。退役不删除证据/血缘，只置为 deleted 并记录原因，"+
 			"之后不会再被 worker 领取。正在执行的意图不能退役——先用 kill_work 终止。\n"+
-			"护栏：每轮最多 6 条；因『重复』退役必须用 superseded_by 指明存活的替代意图（不能指向已退役的）；"+
+			"护栏：每轮上限由运行配置决定（默认 24 条）；因『重复』退役必须用 superseded_by 指明存活的替代意图（不能指向已退役的）；"+
 			"声称『前提失效』时必须在 reason 里引用否定它的事实/finding 节点号。",
 		obj(map[string]any{
-			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "要退役的意图节点 id（必须是 open 状态，可多条；本轮累计最多 6 条）"},
+			"ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "要退役的意图节点 id（必须是 open 状态，可多条；受每轮累计上限约束）"},
 			"reason": str("退役原因（必填）：写清哪条事实否定了它的前提，或为什么不再需要这条方向"),
 			"superseded_by": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
 				"description": "【因重复而退役时必填】替代它的存活意图 id（open/running/done）。禁止指向已 deleted 的意图——那会造成覆盖断链。前提失效类退役不需要填。"},
@@ -2359,8 +2409,9 @@ func (t *ToolSet) retireIntent() actool.CoreTool {
 			if reason == "" {
 				return actool.Errorf("reason 必填：写清是哪条事实/结论否定了它的前提"), nil
 			}
-			if remaining := maxIntentRetirePerRun - t.retiredThisRun; remaining <= 0 {
-				return actool.Errorf(fmt.Sprintf("本轮退役已达上限 %d 条：先让 worker 消化积压，下一轮再清理（避免一轮清空导致链式误伤）", maxIntentRetirePerRun)), nil
+			retireLimit := EffectiveMaxIntentRetirePerRun()
+			if remaining := retireLimit - t.retiredThisRun; remaining <= 0 {
+				return actool.Errorf(fmt.Sprintf("本轮退役已达上限 %d 条：先让 worker 消化积压，下一轮再清理（避免一轮清空导致链式误伤）", retireLimit)), nil
 			} else if len(ids) > remaining {
 				return actool.Errorf(fmt.Sprintf("本轮最多还能退役 %d 条，本次提交 %d 条：请分轮处理，优先保留证据更完整的替代方向", remaining, len(ids))), nil
 			}
@@ -2421,7 +2472,7 @@ func (t *ToolSet) retireIntent() actool.CoreTool {
 				t.retiredThisRun++
 				retired = append(retired, id)
 			}
-			out := map[string]any{"retired": retired, "retired_this_round": t.retiredThisRun, "round_limit": maxIntentRetirePerRun}
+			out := map[string]any{"retired": retired, "retired_this_round": t.retiredThisRun, "round_limit": retireLimit}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}
@@ -2672,6 +2723,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if normSev, okSev := db.NormalizeProgramSeverity(a.Severity); okSev {
 			a.Severity = normSev
 		}
+		if !db.ValidSeverity(a.Severity) {
+			return actool.Errorf(fmt.Sprintf("severity %q 非法；仅允许 critical|high|medium|low|info（或 P1–P5）", a.Severity)), nil
+		}
 		effProfile := t.programProfile
 		if effProfile == nil && t.taskID > 0 {
 			effProfile = GetTaskProgramProfile(t.taskID)
@@ -2844,37 +2898,62 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if t.ts == nil {
 			// Taskless interactive solo pentest fallback: store verified findings in local scratch store
 			// (+ solo_findings.jsonl when runDir is set) instead of failing on nil exploration store.
-			t.scratchMu.Lock()
-			t.loadSoloScratchFindingsLocked()
-			maxSoloNum := len(t.scratchFindings)
-			for _, sf := range t.scratchFindings {
-				if idStr, _ := sf["id"].(string); strings.HasPrefix(idStr, "solo-") {
-					if n, perr := strconv.Atoi(strings.TrimPrefix(idStr, "solo-")); perr == nil && n >= maxSoloNum {
-						maxSoloNum = n
+			statusLabel := "recorded_solo_scratch"
+			if quarantined {
+				statusLabel = "quarantined_solo_scratch"
+			}
+			rec := func() map[string]any {
+				t.scratchMu.Lock()
+				defer t.scratchMu.Unlock()
+				t.loadSoloScratchFindingsLocked()
+				maxSoloNum := len(t.scratchFindings)
+				for _, sf := range t.scratchFindings {
+					if idStr, _ := sf["id"].(string); strings.HasPrefix(idStr, "solo-") {
+						if n, perr := strconv.Atoi(strings.TrimPrefix(idStr, "solo-")); perr == nil && n >= maxSoloNum {
+							maxSoloNum = n
+						}
 					}
 				}
-			}
-			soloID := fmt.Sprintf("solo-%d", maxSoloNum+1)
-			rec := map[string]any{
-				"id":        soloID,
-				"vulnclass": a.VulnClass,
-				"name":      a.Name,
-				"severity":  a.Severity,
-				"summary":   a.Summary,
-				"evidence":  a.Evidence,
-				"status":    "recorded_solo_scratch",
-				"ts":        time.Now().UTC().Format(time.RFC3339),
-			}
-			t.scratchFindings = append(t.scratchFindings, rec)
-			if strings.TrimSpace(t.runDir) != "" {
-				if line, merr := json.Marshal(rec); merr == nil {
-					if f, ferr := os.OpenFile(filepath.Join(t.runDir, "solo_findings.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); ferr == nil {
-						_, _ = f.Write(append(line, '\n'))
-						_ = f.Close()
+				soloID := fmt.Sprintf("solo-%d", maxSoloNum+1)
+				rec := map[string]any{
+					"id":        soloID,
+					"vulnclass": a.VulnClass,
+					"name":      a.Name,
+					"severity":  a.Severity,
+					"summary":   a.Summary,
+					"evidence":  a.Evidence,
+					"status":    statusLabel,
+					"ts":        time.Now().UTC().Format(time.RFC3339),
+				}
+				if quarantined && quarantineReason != "" {
+					rec["quarantine_reason"] = quarantineReason
+				}
+				t.scratchFindings = append(t.scratchFindings, rec)
+				if strings.TrimSpace(t.runDir) != "" {
+					if dstPath, perr := sandbox.ResolveConfinedPath(t.runDir, "solo_findings.jsonl", false); perr == nil {
+						if line, merr := json.Marshal(rec); merr == nil {
+							if f, ferr := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); ferr == nil {
+								_, _ = f.Write(append(line, '\n'))
+								_ = f.Close()
+							}
+						}
 					}
 				}
+				return rec
+			}()
+			t.writes.Findings++
+			if !quarantined {
+				RecordKBTechniqueAsync(KBTechniqueInput{
+					Title:       a.Name,
+					Description: a.Summary,
+					Detail:      a.Evidence,
+					VulnClass:   a.VulnClass,
+					Source:      "report_finding",
+					TaskID:      t.taskID,
+					CreatedBy:   t.worker,
+				})
 			}
-			t.scratchMu.Unlock()
+			soloID, _ := rec["id"].(string)
 			respJSON, _ := json.Marshal(rec)
 			return actool.Text("finding recorded (solo_scratch): " + soloID + "\n" + string(respJSON)), nil
 		}
@@ -2940,7 +3019,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		storedSeverity := a.Severity
 		if !db.ValidSeverity(storedSeverity) {
-			storedSeverity = db.SeverityLow
+			return actool.Errorf(fmt.Sprintf("severity %q 非法；仅允许 critical|high|medium|low|info", storedSeverity)), nil
 		}
 		storedSummary := a.Summary
 		initialStatus := db.FindingPending
@@ -3097,6 +3176,18 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				result.EvidenceNote += " " + vnote
 			}
 		}
+		if !recorded.Duplicate && !quarantined {
+			RecordKBTechniqueAsync(KBTechniqueInput{
+				Title:       a.Name,
+				Description: a.Summary,
+				Detail:      a.Evidence,
+				VulnClass:   a.VulnClass,
+				Source:      "report_finding",
+				TaskID:      t.taskID,
+				FindingID:   recorded.FindingID,
+				CreatedBy:   t.worker,
+			})
+		}
 		if bindIntent := pid(a.IntentID); bindIntent > 0 && t.taskID > 0 {
 			if n, rErr := t.ts.RetroBindIntentEvidence(t.taskID, bindIntent, recorded.FindingID); rErr == nil && n > 0 {
 				result.EvidenceNote += fmt.Sprintf(" ✨ 自动归属了本意图的 %d 条历史证据。", n)
@@ -3177,9 +3268,9 @@ func (t *ToolSet) buildPrimitiveFromFinding(vulnClass, name, summary, evidence, 
 }
 
 var (
-	reHTTPMethodURL   = regexp.MustCompile(`(?i)\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?://[^\s"'<>]+|/[^\s"'<>?]+(?:\?[^\s"'<>]+)?)`)
-	reParamKVHint     = regexp.MustCompile(`(?i)(?:\bparam(?:eter)?\s*[:=]\s*|\?[a-zA-Z0-9_.\-]+=|&\s*)([a-zA-Z_][a-zA-Z0-9_.\-]{0,40})`)
-	reWAFBypassHint   = regexp.MustCompile(`(?i)\b(?:waf_bypass|winning_bypass|bypass_technique|header_trick|encoding)\s*[:=]\s*([^\s,;\n"']+)`)
+	reHTTPMethodURL = regexp.MustCompile(`(?i)\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(https?://[^\s"'<>]+|/[^\s"'<>?]+(?:\?[^\s"'<>]+)?)`)
+	reParamKVHint   = regexp.MustCompile(`(?i)(?:\bparam(?:eter)?\s*[:=]\s*|\?[a-zA-Z0-9_.\-]+=|&\s*)([a-zA-Z_][a-zA-Z0-9_.\-]{0,40})`)
+	reWAFBypassHint = regexp.MustCompile(`(?i)\b(?:waf_bypass|winning_bypass|bypass_technique|header_trick|encoding)\s*[:=]\s*([^\s,;\n"']+)`)
 )
 
 func extractURLPathSafe(raw string) string {
@@ -3991,7 +4082,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.authRequest(), t.diffResponses(), t.apiContract(), t.validateFinding(),
 		t.apiIngestSurface(), t.apiFuzzStatusDaemon(), t.apiFuzzInjectSeed(), t.apiFuzzStopDaemon(), t.apiFuzzListSessions(), t.apiFuzzDedupAnomalies(), t.apiFuzzTriageAnomaly(),
 		t.fuzzListSessions(), t.fuzzStatusDaemon(), t.fuzzGetUniqueCrashes(), t.fuzzInjectSeed(), t.fuzzStopDaemon(),
-		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 		t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 		t.payloadCraftAdaptive(), t.payloadTransformPipeline(),
 		t.webBurpStatus(), t.webBurpProxyHistory(), t.webBurpWebsocketHistory(), t.webBurpGetSitemap(),

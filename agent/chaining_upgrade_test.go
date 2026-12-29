@@ -412,3 +412,27 @@ func TestChainCookieExtractionAndPromoteBypassPropagation(t *testing.T) {
 		t.Fatalf("expected promoted chain steps + inherited winning_bypasses, got %s", string(rawProm))
 	}
 }
+
+func TestCoreToolsHardeningHelpers(t *testing.T) {
+	if got := inferPrimitiveSeverity("info", "medium"); got != db.SeverityInfo {
+		t.Fatalf("inferPrimitiveSeverity(info) = %q, want info", got)
+	}
+	if got := inferPrimitiveSeverity("cors", "low"); got != db.SeverityLow {
+		t.Fatalf("inferPrimitiveSeverity(cors) = %q, want low", got)
+	}
+	if got := httpMethodForSinkClass("PROTOTYPE_POLLUTION"); got != http.MethodPost {
+		t.Fatalf("httpMethodForSinkClass(PROTOTYPE_POLLUTION) = %q, want POST", got)
+	}
+	if got := httpMethodForSinkClass("DESER"); got != http.MethodPost {
+		t.Fatalf("httpMethodForSinkClass(DESER) = %q, want POST", got)
+	}
+	if got := normalizeSeverityText("p4"); got != db.SeverityLow {
+		t.Fatalf("normalizeSeverityText(p4) = %q, want low", got)
+	}
+	if got := normalizeSeverityText("p5"); got != db.SeverityInfo {
+		t.Fatalf("normalizeSeverityText(p5) = %q, want info", got)
+	}
+	if !isHighImpactChainClass(ClassCodeExecution) || !isHighImpactChainClass(ClassAuthBypass) {
+		t.Fatal("expected code_execution and auth_bypass to be recognized as high-impact chain classes")
+	}
+}

@@ -37,6 +37,10 @@ func (t *ToolSet) fuzzExtractDictionary() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 
 			if in.OutDict == "" {
 				if strings.TrimSpace(in.ProjectDir) != "" {
@@ -44,6 +48,9 @@ func (t *ToolSet) fuzzExtractDictionary() actool.CoreTool {
 				} else {
 					in.OutDict = t.defaultWorkPath(".artex_build", "fuzz.dict")
 				}
+			}
+			if in.OutDict, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDict, in.ProjectDir, true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "dictionary_extractor.py")
@@ -106,8 +113,9 @@ func (t *ToolSet) fuzzGenerateGrammarCorpus() actool.CoreTool {
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace", fmt.Sprintf("corpus_%s", in.Grammar))
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			var pErr error
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "grammar_engine.py")
@@ -181,8 +189,19 @@ func (t *ToolSet) fuzzSynthesizeGrammarHarness() actool.CoreTool {
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace")
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			var pErr error
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.Header != "" {
+				if in.Header, pErr = t.resolveConfinedBinToolPath(ctx, in.Header, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.ManifestJSON != "" {
+				if in.ManifestJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.ManifestJSON, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			// Path to in-process custom mutator source
@@ -250,7 +269,7 @@ func (t *ToolSet) fuzzStartProtocolDaemon() actool.CoreTool {
 				},
 				"iterations": map[string]any{
 					"type":        "integer",
-					"description": "Number of test iterations to execute (defaults to 200).",
+					"description": "Number of test iterations to execute (defaults to CapabilityProfile/RuntimeConfig, 200 baseline, 0 = exhaustion-driven).",
 				},
 				"timeout": map[string]any{
 					"type":        "number",
@@ -269,7 +288,7 @@ func (t *ToolSet) fuzzStartProtocolDaemon() actool.CoreTool {
 				Port       int     `json:"port"`
 				Proto      string  `json:"proto"`
 				Grammar    string  `json:"grammar"`
-				Iterations int     `json:"iterations"`
+				Iterations *int    `json:"iterations"`
 				Timeout    float64 `json:"timeout"`
 				OutDir     string  `json:"out_dir"`
 			}
@@ -286,17 +305,43 @@ func (t *ToolSet) fuzzStartProtocolDaemon() actool.CoreTool {
 			if in.Grammar == "" {
 				in.Grammar = "json"
 			}
-			if in.Iterations <= 0 {
-				in.Iterations = 50
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			rc := RuntimeConfigSnapshot()
+			iterations := 200
+			exhaustionDriven := false
+			if in.Iterations != nil {
+				if *in.Iterations <= 0 {
+					exhaustionDriven = true
+				} else {
+					iterations = *in.Iterations
+				}
+			} else if capProf.IsUnlimited || capProf.IsKnobUnlimited(capProf.IntruderMaxRequests) {
+				exhaustionDriven = true
+			} else if capProf.IntruderMaxRequests > 0 && capProf.IntruderMaxRequests < iterations {
+				iterations = capProf.IntruderMaxRequests
+			}
+			if exhaustionDriven {
+				stallCutoff := capProf.Protection.UnlimitedStallCutoff
+				if stallCutoff <= 0 {
+					stallCutoff = 4
+				}
+				iterations = stallCutoff * 250
+				if rc != nil && rc.MaxFieldBytes > 0 && rc.MaxFieldBytes < iterations {
+					iterations = rc.MaxFieldBytes
+				}
 			}
 			if in.Timeout <= 0 {
 				in.Timeout = 1.5
+				if rc != nil && rc.TimeoutScale > 0 && rc.TimeoutScale != 1.0 {
+					in.Timeout = in.Timeout * rc.TimeoutScale
+				}
 			}
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace", "protocol_fuzz")
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			var pErr error
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
 			scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "protocol_daemon.py")
@@ -306,7 +351,7 @@ func (t *ToolSet) fuzzStartProtocolDaemon() actool.CoreTool {
 				"--port", fmt.Sprintf("%d", in.Port),
 				"--proto", in.Proto,
 				"--grammar", in.Grammar,
-				"--iterations", fmt.Sprintf("%d", in.Iterations),
+				"--iterations", fmt.Sprintf("%d", iterations),
 				"--timeout", fmt.Sprintf("%.2f", in.Timeout),
 				"--out-dir", in.OutDir,
 			}

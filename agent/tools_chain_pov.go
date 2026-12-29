@@ -2,19 +2,26 @@ package agent
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/payload"
 	"github.com/Autumn-27/artex/sandbox"
@@ -42,6 +49,9 @@ type chainPoVOracle struct {
 	HeaderContains  string `json:"header_contains,omitempty"`
 	MinBodyBytes    int    `json:"min_body_bytes,omitempty"`
 	ExitCode        *int   `json:"exit_code,omitempty"`
+	JSONPath        string `json:"json_path,omitempty"`
+	JSONEquals      string `json:"json_equals,omitempty"`
+	DiffFromStep    int    `json:"diff_from_step,omitempty"`
 }
 
 // forgeVerifyChainPoV executes an ordered, non-destructive multi-step causal chain
@@ -77,17 +87,17 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"name":         map[string]any{"type": "string"},
-							"kind":         map[string]any{"type": "string", "description": "http (default) or local_binary"},
-							"method":       map[string]any{"type": "string"},
-							"url":          map[string]any{"type": "string"},
-							"headers":      map[string]any{"type": "object"},
-							"body":         map[string]any{"type": "string"},
-							"binary_path":  map[string]any{"type": "string"},
-							"args":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"extract":      map[string]any{"type": "object", "description": "Map variable name -> json:<dot.path> | regex:<re> | header:<Name> | cookie:<Name> (reuse via {{step1.var}} or {{urlencode:step1.var}})"},
+							"name":          map[string]any{"type": "string"},
+							"kind":          map[string]any{"type": "string", "description": "http (default) or local_binary"},
+							"method":        map[string]any{"type": "string"},
+							"url":           map[string]any{"type": "string"},
+							"headers":       map[string]any{"type": "object"},
+							"body":          map[string]any{"type": "string"},
+							"binary_path":   map[string]any{"type": "string"},
+							"args":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"extract":       map[string]any{"type": "object", "description": "Map variable name -> json:<dot.path> | regex:<re> | header:<Name> | cookie:<Name> (reuse via {{step1.var}} or {{urlencode:step1.var}})"},
 							"expect_status": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
-							"primitive_id": map[string]any{"type": "string"},
+							"primitive_id":  map[string]any{"type": "string"},
 						},
 					},
 				},
@@ -101,6 +111,9 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 						"header_contains":   map[string]any{"type": "string"},
 						"min_body_bytes":    map[string]any{"type": "integer"},
 						"exit_code":         map[string]any{"type": "integer"},
+						"json_path":         map[string]any{"type": "string", "description": "JSON dot-path (supports * wildcard, e.g. users.*.role)"},
+						"json_equals":       map[string]any{"type": "string"},
+						"diff_from_step":    map[string]any{"type": "integer", "description": "1-indexed earlier step number whose body/status must differ from final step (state-diff oracle)"},
 					},
 				},
 			},
@@ -125,23 +138,36 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 				return toolError("steps 最多支持 8 步，请拆分为聚焦验证链"), nil
 			}
 
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			rc := RuntimeConfigSnapshot()
+			stepTimeout := 15 * time.Second
+			if capProf.IsUnlimited || capProf.Level >= 16 {
+				stepTimeout = 25 * time.Second
+			}
+			if rc != nil && rc.TimeoutScale > 0 && rc.TimeoutScale != 1.0 {
+				stepTimeout = max(time.Second, time.Duration(float64(stepTimeout)*rc.TimeoutScale))
+			}
+
 			follow := true
 			if in.FollowRedirects != nil {
 				follow = *in.FollowRedirects
 			}
 			jar, _ := cookiejar.New(nil)
-			client, err := t.buildValidatorHTTPClient(jar, follow, in.InsecureTLS, 15*time.Second)
+			client, err := t.buildValidatorHTTPClient(jar, follow, in.InsecureTLS, stepTimeout)
 			if err != nil {
 				return toolErrorf("初始化受控 HTTP 客户端失败: %v", err), nil
 			}
 
 			vars := map[string]string{}
 			stepResults := make([]map[string]any, 0, len(in.Steps))
+			stepBodies := make([]string, len(in.Steps))
+			stepStatuses := make([]int, len(in.Steps))
 			var transcript strings.Builder
 			var lastStatus int
 			var lastBody string
 			var lastHeaders http.Header
 			var lastExitCode int
+			var lastExecErr string
 
 			for idx, st := range in.Steps {
 				stepLabel := fmt.Sprintf("step%d", idx+1)
@@ -209,14 +235,16 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 						}
 					}
 
-					capProf := EffectiveCapabilityProfile(t.taskID)
 					maxStepWaves := capProf.ValidatorWAFWaves
-					if capProf.IsKnobUnlimited(maxStepWaves) {
-						maxStepWaves = 6
-					} else if maxStepWaves < 2 {
-						maxStepWaves = 2
-					} else if maxStepWaves > 6 {
-						maxStepWaves = 6
+					unlimitedWaves := capProf.IsKnobUnlimited(maxStepWaves) || capProf.IsUnlimited
+					stallCutoff := capProf.Protection.UnlimitedStallCutoff
+					if stallCutoff <= 0 {
+						stallCutoff = 4
+					}
+					if unlimitedWaves {
+						maxStepWaves = max(stallCutoff*3, 12)
+					} else if maxStepWaves <= 0 {
+						maxStepWaves = 3
 					}
 
 					var resp *http.Response
@@ -226,6 +254,7 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 					var fc FailureClassification
 					adaptedTechniques := make([]string, 0, maxStepWaves)
 					var lastStepFailClass FailureClass
+					sameFailStreak := 0
 
 					for wave := 0; wave < maxStepWaves; wave++ {
 						if err := WaitTargetGuard(ctx, t.taskID, resolvedURL); err != nil {
@@ -236,7 +265,7 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 						if resolvedBody != "" {
 							bodyReader = strings.NewReader(resolvedBody)
 						}
-						stepCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+						stepCtx, cancel := context.WithTimeout(ctx, stepTimeout)
 						req, rErr := http.NewRequestWithContext(stepCtx, method, resolvedURL, bodyReader)
 						if rErr != nil {
 							cancel()
@@ -253,6 +282,9 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 						if rt := t.CRSRuntime(); rt != nil {
 							for _, art := range rt.PeekAuthArtifacts() {
 								if strings.TrimSpace(art.Value) == "" {
+									continue
+								}
+								if artHost := extractHostFromRawURL(art.OriginURL); artHost != "" && stepHost != "" && !chainHostMatches(stepHost, artHost) {
 									continue
 								}
 								hk := strings.TrimSpace(art.Header)
@@ -274,7 +306,12 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 						if doErr != nil || resp == nil {
 							break
 						}
-						statusMatched := len(st.ExpectStatus) == 0 || intInSlice(resp.StatusCode, st.ExpectStatus)
+						statusMatched := false
+						if len(st.ExpectStatus) > 0 {
+							statusMatched = intInSlice(resp.StatusCode, st.ExpectStatus)
+						} else {
+							statusMatched = resp.StatusCode < 400
+						}
 						hdrFlat := make(map[string]string, len(resp.Header))
 						for hk, hvals := range resp.Header {
 							if len(hvals) > 0 {
@@ -306,6 +343,11 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 							fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
 							RecordTargetGuardSignal(t.taskID, stepHost, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyStr)
 						}
+						if fc.Class != FailNone && fc.Class == lastStepFailClass {
+							sameFailStreak++
+						} else {
+							sameFailStreak = 1
+						}
 						if tb != nil && fc.Class != FailNone {
 							lastStepFailClass = fc.Class
 							tb.RecordFailure(fc)
@@ -320,7 +362,7 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 								ErrorSample:     bodyStr,
 							})
 						}
-						if wave+1 >= maxStepWaves || statusMatched {
+						if wave+1 >= maxStepWaves || statusMatched || (unlimitedWaves && sameFailStreak >= stallCutoff) {
 							break
 						}
 						if fc.Class == FailHumanChallenge {
@@ -331,8 +373,13 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 							break
 						}
 						if fc.Class == FailRateLimited || resp.StatusCode == 429 {
-							backoff := time.Duration(min(15, 2*(wave+1))) * time.Second
-							if fc.RetryAfterSec > 0 && time.Duration(fc.RetryAfterSec)*time.Second > backoff && fc.RetryAfterSec <= 30 {
+							maxBackoffSec := 30
+							if capProf.ValidatorBackoffMaxMs > 0 {
+								maxBackoffSec = max(2, capProf.ValidatorBackoffMaxMs/1000)
+							}
+							shift := min(wave+1, 5)
+							backoff := time.Duration(min(maxBackoffSec, 1<<shift)) * time.Second
+							if fc.RetryAfterSec > 0 && fc.RetryAfterSec <= maxBackoffSec && time.Duration(fc.RetryAfterSec)*time.Second > backoff {
 								backoff = time.Duration(fc.RetryAfterSec) * time.Second
 							}
 							select {
@@ -344,7 +391,7 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 							adaptedTechniques = append(adaptedTechniques, "rate_limit_backoff")
 							continue
 						}
-						if fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock || fc.Class == FailContentTypeReject {
+						if fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock || fc.Class == FailContentTypeReject || resp.StatusCode == 403 || resp.StatusCode == 500 {
 							_ = opsec.RotateTargetProfile(t.taskID, stepHost)
 							if t.taskID > 0 {
 								_ = triggerEgressRotate(t.taskID, stepHost, string(fc.Class))
@@ -383,6 +430,8 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 					lastStatus = resp.StatusCode
 					lastBody = bodyStr
 					lastHeaders = resp.Header.Clone()
+					stepBodies[idx] = bodyStr
+					stepStatuses[idx] = resp.StatusCode
 
 					if len(st.ExpectStatus) > 0 && !intInSlice(resp.StatusCode, st.ExpectStatus) {
 						return jsonResult(map[string]any{
@@ -392,10 +441,7 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 						})
 					}
 					extractedKeys := extractChainVars(stepLabel, bodyStr, resp.Header, st.Extract, vars)
-					snippet := bodyStr
-					if len(snippet) > 320 {
-						snippet = snippet[:320]
-					}
+					snippet := truncateUTF8Bytes(bodyStr, 320)
 					fmt.Fprintf(&transcript, "[%s] %s %s -> %d (%d bytes)\n", stepLabel, method, resolvedURL, resp.StatusCode, len(rawBytes))
 					stepResults = append(stepResults, map[string]any{
 						"step":           idx + 1,
@@ -423,25 +469,50 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 					if pathErr != nil {
 						return toolErrorf("【路径安全拦截】%s: %v", stepLabel, pathErr), nil
 					}
+					if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+						if reason, blocked := pp.ValidatePath(cleanBin, base, false); blocked {
+							return toolErrorf("【路径安全拦截】%s: %s", stepLabel, reason), nil
+						}
+					}
 					resolvedArgs := make([]string, len(st.Args))
 					for i, a := range st.Args {
 						resolvedArgs[i] = substituteChainVars(a, vars)
 					}
-					stepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					binTimeout := 10 * time.Second
+					if rc != nil && rc.TimeoutScale > 0 && rc.TimeoutScale != 1.0 {
+						binTimeout = max(time.Second, time.Duration(float64(binTimeout)*rc.TimeoutScale))
+					}
+					stepCtx, cancel := context.WithTimeout(ctx, binTimeout)
 					out, execErr := sandbox.RunToolExec(stepCtx, sandbox.ExecRequest{
 						Program:    cleanBin,
 						Args:       resolvedArgs,
 						WorkingDir: filepath.Dir(cleanBin),
+						Timeout:    binTimeout,
 					})
 					cancel()
 					lastBody = string(out)
 					lastExitCode = 0
+					lastExecErr = ""
 					if execErr != nil {
 						lastExitCode = 1
+						var ee *exec.ExitError
+						if errors.As(execErr, &ee) && ee.ExitCode() != 0 {
+							lastExitCode = ee.ExitCode()
+						}
+						lastExecErr = execErr.Error()
+						if strings.TrimSpace(lastBody) == "" {
+							lastBody = lastExecErr
+						}
 					}
+					stepBodies[idx] = lastBody
+					stepStatuses[idx] = lastExitCode
 					extractedKeys := extractChainVars(stepLabel, lastBody, nil, st.Extract, vars)
-					fmt.Fprintf(&transcript, "[%s] BIN %s -> exit=%d (%d bytes)\n", stepLabel, filepath.Base(cleanBin), lastExitCode, len(out))
-					stepResults = append(stepResults, map[string]any{
+					if lastExecErr != "" {
+						fmt.Fprintf(&transcript, "[%s] BIN %s -> exit=%d (%d bytes, err=%s)\n", stepLabel, filepath.Base(cleanBin), lastExitCode, len(out), lastExecErr)
+					} else {
+						fmt.Fprintf(&transcript, "[%s] BIN %s -> exit=%d (%d bytes)\n", stepLabel, filepath.Base(cleanBin), lastExitCode, len(out))
+					}
+					stepRec := map[string]any{
 						"step":           idx + 1,
 						"name":           st.Name,
 						"kind":           kind,
@@ -449,7 +520,11 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 						"exit_code":      lastExitCode,
 						"extracted_vars": extractedKeys,
 						"output_len":     len(out),
-					})
+					}
+					if lastExecErr != "" {
+						stepRec["error"] = lastExecErr
+					}
+					stepResults = append(stepResults, stepRec)
 
 				default:
 					return toolErrorf("不支持的 step kind: %s", kind), nil
@@ -465,9 +540,13 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 				})
 			}
 			if in.Oracle.ExitCode != nil && lastExitCode != *in.Oracle.ExitCode {
+				reason := fmt.Sprintf("最终步退出码 %d != 预期 %d", lastExitCode, *in.Oracle.ExitCode)
+				if lastExecErr != "" {
+					reason += " (" + lastExecErr + ")"
+				}
 				return jsonResult(map[string]any{
 					"verified": false,
-					"reason":   fmt.Sprintf("最终步退出码 %d != 预期 %d", lastExitCode, *in.Oracle.ExitCode),
+					"reason":   reason,
 					"steps":    stepResults,
 				})
 			}
@@ -491,6 +570,42 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 					"reason":   fmt.Sprintf("最终步响应包含禁止特征 oracle.body_not_contains=%q", neg),
 					"steps":    stepResults,
 				})
+			}
+			if jp := strings.TrimSpace(in.Oracle.JSONPath); jp != "" {
+				var parsedFinal any
+				if json.Unmarshal([]byte(lastBody), &parsedFinal) != nil {
+					return jsonResult(map[string]any{
+						"verified": false,
+						"reason":   "最终步响应非合法 JSON，无法断言 oracle.json_path",
+						"steps":    stepResults,
+					})
+				}
+				gotVal := lookupJSONDotPath(parsedFinal, jp)
+				wantVal := substituteChainVars(in.Oracle.JSONEquals, vars)
+				if gotVal == "" || (wantVal != "" && gotVal != wantVal) {
+					return jsonResult(map[string]any{
+						"verified": false,
+						"reason":   fmt.Sprintf("oracle.json_path=%q 实际值 %q != 预期 %q", jp, gotVal, wantVal),
+						"steps":    stepResults,
+					})
+				}
+			}
+			if in.Oracle.DiffFromStep > 0 {
+				refIdx := in.Oracle.DiffFromStep - 1
+				if refIdx < 0 || refIdx >= len(stepBodies)-1 {
+					return jsonResult(map[string]any{
+						"verified": false,
+						"reason":   fmt.Sprintf("oracle.diff_from_step=%d 超出前置步骤范围", in.Oracle.DiffFromStep),
+						"steps":    stepResults,
+					})
+				}
+				if lastBody == stepBodies[refIdx] && lastStatus == stepStatuses[refIdx] {
+					return jsonResult(map[string]any{
+						"verified": false,
+						"reason":   fmt.Sprintf("最终步状态/响应体与 step%d 完全相同，未观察到状态差异", in.Oracle.DiffFromStep),
+						"steps":    stepResults,
+					})
+				}
 			}
 			if hdrSub := strings.TrimSpace(in.Oracle.HeaderContains); hdrSub != "" {
 				foundHdr := false
@@ -520,11 +635,11 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 				}
 				for _, st := range in.Steps {
 					if pid := strings.TrimSpace(st.PrimitiveID); pid != "" {
-						pg.UpdateState(pid, "verified")
+						pg.UpdateConfidence(pid, "verified")
 					}
 				}
 				if gid := strings.TrimSpace(in.ChainGoalPrimitiveID); gid != "" {
-					pg.UpdateState(gid, "verified")
+					pg.UpdateConfidence(gid, "verified")
 				}
 			}
 			if rt := t.CRSRuntime(); rt != nil {
@@ -549,13 +664,51 @@ var (
 	reChainSHA256  = regexp.MustCompile(`\{\{sha256:([^{}]*)\}\}`)
 	reChainHMAC256 = regexp.MustCompile(`\{\{hmac_sha256:([^:{}]+):([^{}]*)\}\}`)
 	reChainHMAC512 = regexp.MustCompile(`\{\{hmac_sha512:([^:{}]+):([^{}]*)\}\}`)
+	reChainJWTHS   = regexp.MustCompile(`\{\{jwt_hs256:([^:{}]*):(.+?)\}\}`)
+	reChainJWTNone = regexp.MustCompile(`\{\{jwt_none:(.+?)\}\}`)
 )
+
+func chainHostMatches(stepHost, artifactHost string) bool {
+	sh := strings.ToLower(strings.TrimSpace(stepHost))
+	ah := strings.ToLower(strings.TrimSpace(artifactHost))
+	if sh == "" || ah == "" {
+		return false
+	}
+	return sh == ah || strings.HasSuffix(sh, "."+ah) || strings.HasSuffix(ah, "."+sh)
+}
+
+func mintJWT(alg, secret, payloadJSON string) string {
+	hdrJSON := fmt.Sprintf(`{"alg":%q,"typ":"JWT"}`, alg)
+	hdrB64 := base64.RawURLEncoding.EncodeToString([]byte(hdrJSON))
+	payB64 := base64.RawURLEncoding.EncodeToString([]byte(payloadJSON))
+	signingInput := hdrB64 + "." + payB64
+	if strings.EqualFold(alg, "none") {
+		return signingInput + "."
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(signingInput))
+	sigB64 := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return signingInput + "." + sigB64
+}
 
 func substituteChainVars(tmpl string, vars map[string]string) string {
 	out := tmpl
-	for k, v := range vars {
-		out = strings.ReplaceAll(out, "{{"+k+"}}", v)
-		out = strings.ReplaceAll(out, "{{urlencode:"+k+"}}", url.QueryEscape(v))
+	if len(vars) > 0 {
+		keys := make([]string, 0, len(vars))
+		for k := range vars {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if len(keys[i]) != len(keys[j]) {
+				return len(keys[i]) > len(keys[j])
+			}
+			return keys[i] < keys[j]
+		})
+		for _, k := range keys {
+			v := vars[k]
+			out = strings.ReplaceAll(out, "{{"+k+"}}", v)
+			out = strings.ReplaceAll(out, "{{urlencode:"+k+"}}", url.QueryEscape(v))
+		}
 	}
 	out = reChainSHA256.ReplaceAllStringFunc(out, func(m string) string {
 		sub := reChainSHA256.FindStringSubmatch(m)
@@ -577,6 +730,20 @@ func substituteChainVars(tmpl string, vars map[string]string) string {
 			return m
 		}
 		return payload.TransformWebPayload(sub[2], "hmac_sha512:"+sub[1])
+	})
+	out = reChainJWTHS.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reChainJWTHS.FindStringSubmatch(m)
+		if len(sub) < 3 {
+			return m
+		}
+		return mintJWT("HS256", sub[1], sub[2])
+	})
+	out = reChainJWTNone.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reChainJWTNone.FindStringSubmatch(m)
+		if len(sub) < 2 {
+			return m
+		}
+		return mintJWT("none", "", sub[1])
 	})
 	return out
 }
@@ -634,21 +801,51 @@ func extractChainVars(stepLabel, body string, hdrs http.Header, spec map[string]
 }
 
 func lookupJSONDotPath(root any, path string) string {
-	cur := root
-	for _, part := range strings.Split(path, ".") {
+	parts := strings.Split(path, ".")
+	return lookupJSONParts(root, parts)
+}
+
+func lookupJSONParts(cur any, parts []string) string {
+	for idx, part := range parts {
 		part = strings.TrimSpace(part)
 		if part == "" || cur == nil {
 			return ""
+		}
+		if part == "*" {
+			rest := parts[idx+1:]
+			switch typed := cur.(type) {
+			case []any:
+				for _, elem := range typed {
+					if val := lookupJSONParts(elem, rest); val != "" {
+						return val
+					}
+				}
+				return ""
+			case map[string]any:
+				keys := make([]string, 0, len(typed))
+				for k := range typed {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					if val := lookupJSONParts(typed[k], rest); val != "" {
+						return val
+					}
+				}
+				return ""
+			default:
+				return ""
+			}
 		}
 		switch typed := cur.(type) {
 		case map[string]any:
 			cur = typed[part]
 		case []any:
-			idx, err := strconv.Atoi(part)
-			if err != nil || idx < 0 || idx >= len(typed) {
+			n, err := strconv.Atoi(part)
+			if err != nil || n < 0 || n >= len(typed) {
 				return ""
 			}
-			cur = typed[idx]
+			cur = typed[n]
 		default:
 			return ""
 		}

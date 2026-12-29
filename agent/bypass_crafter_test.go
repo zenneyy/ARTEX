@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
@@ -140,7 +141,7 @@ func TestBypassProbeOracleLiveWAFAndAdaptiveCraftIntegration(t *testing.T) {
 	eng := NewOODALoopEngine()
 	for _, cls := range []FailureClass{FailWAFBlock, FailCSPOrSinkBlocked, FailMobileHookBlocked} {
 		dec := eng.EvaluateForTaskWithPatchState(taskID, BlackboardSnapshot{
-			Stagnation: StagnationTelemetry{IsPlateaued: true, ConsecutiveStagnantRounds: 3, StagnationScore: 1.0},
+			Stagnation:     StagnationTelemetry{IsPlateaued: true, ConsecutiveStagnantRounds: 3, StagnationScore: 1.0},
 			RecentFailures: []FailureClassification{{Class: cls}},
 		}, 0, 0, 0, 0)
 		if dec.TargetSpecialist != RoleBypassSpecialist {
@@ -272,5 +273,40 @@ func TestPayloadCraftAdaptiveIndependentWinningBypassesAndNegativeMemory(t *test
 	}
 	if len(intel.WinningBypasses) == 0 {
 		t.Fatalf("expected WinningBypasses recorded on TaskBlackboard")
+	}
+}
+
+func TestTruncateOracleSnippetUTF8AndBypassRecordScope(t *testing.T) {
+	prevCfg := RuntimeConfigSnapshot()
+	SetRuntimeConfig(&RuntimeConfig{MaxFieldBytes: 10})
+	defer SetRuntimeConfig(prevCfg)
+
+	s := truncateOracleSnippet("测试边界字符串数据", 360)
+	if !utf8.ValidString(s) {
+		t.Fatalf("truncateOracleSnippet produced invalid UTF-8: %q", s)
+	}
+
+	const taskID int64 = 99815
+	if _, err := SetTaskBountyPolicy(taskID, guard.BountyScopePolicy{
+		ProgramName:    "bypass-scope-test",
+		InScopeDomains: []string{"allowed.example.com"},
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+	defer CleanupTaskBountyGovernor(taskID)
+
+	ts := NewToolSet(nil, "worker_bypass")
+	ts.SetTaskID(taskID)
+
+	badIn, _ := json.Marshal(map[string]any{
+		"target_url": "https://evil.example.org/login",
+		"technique":  "header_override",
+	})
+	badRes, err := ts.bypassRecordWinning().Call(context.Background(), badIn, nil)
+	if err != nil {
+		t.Fatalf("bypassRecordWinning err: %v", err)
+	}
+	if !badRes.IsError || !strings.Contains(badRes.Flatten(), "范围安全拦截") {
+		t.Fatalf("expected out-of-scope target in bypass_record_winning to be blocked, got: %s", badRes.Flatten())
 	}
 }

@@ -8,11 +8,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/listener"
 )
 
-func findNamedTool(t *testing.T, ts *ToolSet, name string) (func(context.Context, json.RawMessage) (string, error)) {
+func findNamedTool(t *testing.T, ts *ToolSet, name string) func(context.Context, json.RawMessage) (string, error) {
 	t.Helper()
 	for _, tool := range ts.WorkerTools() {
 		if tool.Name() == name {
@@ -198,5 +201,118 @@ func TestHexStrike_Phase4DomainToolsBridgeAndAdaptiveParams(t *testing.T) {
 	plan := RecommendAdaptiveCLIParams("example.com", "https://example.com/login", tb)
 	if !plan.WAFEvasive || plan.RateLimit > 10 || !strings.Contains(plan.ExtraTamper, "charencode") {
 		t.Fatalf("expected Cloudflare-tuned adaptive CLI plan, got: %+v", plan)
+	}
+}
+
+func TestWave2B_CLIArgsIngestUploadBridgeAndIsolation(t *testing.T) {
+	// 1. sanitizeCLIExtraArgs blocks -t, -w, --file-write, --os-pwn, --os-bof, and '='
+	for _, bad := range []string{"-t", "-w", "--file-write", "--os-pwn", "--os-bof", "--eval=1", "--tamper=bad"} {
+		if _, err := sanitizeCLIExtraArgs([]string{bad}); err == nil {
+			t.Fatalf("expected sanitizeCLIExtraArgs to reject %q", bad)
+		}
+	}
+
+	// 2. previewToolOutput preserves valid UTF-8 on multi-byte truncation
+	s := strings.Repeat("安全测试", 40)
+	prev := previewToolOutput(s, 17)
+	if !utf8.ValidString(prev) {
+		t.Fatalf("expected UTF-8 valid preview, got invalid UTF-8: %q", prev)
+	}
+
+	// 3. checkov requires confined target_path (no fallback to target)
+	dir := t.TempDir()
+	ctx := guard.WithPathPolicy(context.Background(), guard.DefaultTaskPathPolicy(dir, dir, "", "", ""))
+	ts := NewToolSet(nil, "wave2b-hex-test")
+	ts.SetTaskID(9903)
+	ts.SetRunDir(dir)
+	if _, err := SetTaskBountyPolicy(ts.taskID, guard.BountyScopePolicy{
+		ProgramName:     "wave2b-lab",
+		InScopeDomains:  []string{"example.com", "127.0.0.1"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runIaC := findNamedTool(t, ts, "hexstrike_cloud_iac_trivy")
+	outCheckov, err := runIaC(ctx, json.RawMessage(`{"tool":"checkov","target":"https://example.com"}`))
+	if err != nil || !strings.Contains(outCheckov, "target_path") {
+		t.Fatalf("expected checkov to require confined target_path, err=%v out=%s", err, outCheckov)
+	}
+
+	// 4. Bridge extracts rhost/cidr/callback/webhook/oob_url targets and rejects out-of-scope targets
+	runBridge := findNamedTool(t, ts, "hexstrike_remote_bridge")
+	outBridge, _ := runBridge(ctx, json.RawMessage(`{"endpoint":"/api/tools/nmap","payload":{"rhost":"169.254.169.254"}}`))
+	if !strings.Contains(outBridge, "拦截") {
+		t.Fatalf("expected bridge to block out-of-scope rhost, got: %s", outBridge)
+	}
+	outWebhook, _ := runBridge(ctx, json.RawMessage(`{"endpoint":"/api/tools/nuclei","payload":{"webhook_url":"https://evil.invalid/cb"}}`))
+	if !strings.Contains(outWebhook, "拦截") {
+		t.Fatalf("expected bridge to block out-of-scope webhook_url, got: %s", outWebhook)
+	}
+
+	// 5. CLI ingest handles multi-line JSON, relative paths, non-GET methods, medium severity, and OSINT tools
+	defer CloseTaskCRSRuntime(ts.taskID)
+	multiJSON := "{\n  \"url\": \"https://example.com/api/orders\",\n  \"method\": \"POST\"\n}"
+	ing, err := ts.processCLIScanOutput(ctx, "httpx", multiJSON, 0)
+	if err != nil || ing["ingested_endpoints"].(int) != 1 {
+		t.Fatalf("expected multi-line JSON ingest=1, err=%v ing=%+v", err, ing)
+	}
+	medIng, err := ts.processCLIScanOutput(ctx, "nikto", "+ /admin [MEDIUM] Outdated admin endpoint\n", 0)
+	if err != nil || medIng["registered_primitives"].(int) != 1 {
+		t.Fatalf("expected medium severity primitive=1, err=%v ing=%+v", err, medIng)
+	}
+	relIng, err := ts.processCLIScanOutput(ctx, "gobuster", "/internal/metrics (Status: 200)\n", 0)
+	if err != nil || relIng["ingested_endpoints"].(int) != 1 {
+		t.Fatalf("expected relative path ingest=1, err=%v ing=%+v", err, relIng)
+	}
+
+	// 6. File upload probe rejects soft-reject 200 and verifies readback when canary served
+	softSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"success":false,"error":"invalid file type"}`))
+	}))
+	defer softSrv.Close()
+	t.Setenv("ARTEX_ALLOW_INTERNAL_TARGETS", "1")
+	softRes, err := ts.runHexStrikeFileUploadProbes(ctx, softSrv.URL+"/upload", 0)
+	if err != nil {
+		t.Fatalf("soft upload probe error: %v", err)
+	}
+	if !strings.Contains(softRes.Flatten(), `"accepted_probes":0`) && !strings.Contains(softRes.Flatten(), `"accepted_probes": 0`) {
+		t.Fatalf("expected soft-reject 200 to yield accepted_probes=0, got: %s", softRes.Flatten())
+	}
+
+	// 7. Domain suites dry_run rejects POST instead of silently downgrading to GET
+	ts.dryRun = true
+	bizTool := ts.businessInvariantFuzz()
+	bizDry, err := bizTool.Call(ctx, json.RawMessage(`{"url":"https://example.com/pay","method":"POST"}`), nil)
+	if err != nil || !strings.Contains(bizDry.Flatten(), "Dry-Run") {
+		t.Fatalf("expected business_invariant_fuzz dry-run to block POST without downgrading to GET, err=%v out=%s", err, bizDry.Flatten())
+	}
+	ts.dryRun = false
+	ts.SetProgramProfile(&db.ProgramProfile{DryRun: true})
+	payDry, err := ts.paymentSecurityAudit().Call(ctx, json.RawMessage(`{"checkout_url":"https://example.com/checkout"}`), nil)
+	if err != nil || !strings.Contains(payDry.Flatten(), "Dry-Run") {
+		t.Fatalf("expected payment_security_audit dry-run to block checkout POST, err=%v out=%s", err, payDry.Flatten())
+	}
+	ts.SetProgramProfile(nil)
+
+	// 8. Listener task isolation prevents cross-task stop/get
+	mgr := listener.NewManager()
+	SetListenerManager(mgr)
+	t.Cleanup(func() { SetListenerManager(nil) })
+	tsOwner := NewToolSet(nil, "owner")
+	tsOwner.SetTaskID(101)
+	tsOther := NewToolSet(nil, "other")
+	tsOther.SetTaskID(202)
+	startRes, err := tsOwner.listenerStart().Call(ctx, json.RawMessage(`{"name":"task101-cb","port":0,"bind_host":"127.0.0.1"}`), nil)
+	if err == nil && !strings.Contains(startRes.Flatten(), "1024-") {
+		// port 0 is rejected by 1024..65535 validation
+		t.Fatalf("expected port 0 rejection, got: %s", startRes.Flatten())
+	}
+	if l, lerr := mgr.StartWithOptions(listener.StartOptions{Name: "task101-iso", BindHost: "127.0.0.1", Port: 19444, TaskID: 101}); lerr == nil {
+		defer func() { _, _ = mgr.Stop(l.Name) }()
+		isoRes, _ := tsOther.listenerStop().Call(ctx, json.RawMessage(`{"name":"task101-iso"}`), nil)
+		if !strings.Contains(isoRes.Flatten(), "其他任务") {
+			t.Fatalf("expected cross-task listener_stop block, got: %s", isoRes.Flatten())
+		}
 	}
 }

@@ -34,7 +34,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 		obj(map[string]any{
 			"vulnclass": map[string]any{
 				"type":        "string",
-				"description": "漏洞类别（RCE/XSS/SSRF/SQLi/目录穿越/SSTI/开放重定向/JWT越权/XXE/Deserialization/PrototypePollution/CRLF/CORS）",
+				"description": "漏洞类别（RCE/XSS/SSRF/SQLi/目录穿越/SSTI/开放重定向/JWT越权/XXE/Deserialization/PrototypePollution/CRLF/CORS/CachePoisoning）",
 			},
 			"url":      map[string]any{"type": "string", "description": "含参数或目标路径的 URL；探针按 param_in 注入到对应位置"},
 			"param":    map[string]any{"type": "string", "description": "要注入的参数/字段/Header/Cookie 名（cors/xml-body/auth 场景可省略）"},
@@ -53,6 +53,10 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			"insecure": map[string]any{
 				"type":        "boolean",
 				"description": "可选：跳过 TLS 证书校验（自签名目标用）",
+			},
+			"http11_fallback": map[string]any{
+				"type":        "boolean",
+				"description": "可选：强制回退 HTTP/1.1 传输以探测 H2/H1 解析器差异",
 			},
 			"baseline_url": map[string]any{
 				"type":        "string",
@@ -99,6 +103,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 				Payload         string            `json:"payload"`
 				WaitSeconds     int               `json:"wait_seconds"`
 				Insecure        bool              `json:"insecure"`
+				HTTP11Fallback  bool              `json:"http11_fallback"`
 				BaselineURL     string            `json:"baseline_url"`
 				BaselineHeaders map[string]string `json:"baseline_headers"`
 				BaselineBody    string            `json:"baseline_body"`
@@ -117,49 +122,20 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 				return actool.Errorf("url 必填"), nil
 			}
 			hasInvariantPred := a.ExpectStatus > 0 || a.ExpectContains != "" || a.ExpectAbsent != "" || a.ExpectHeader != "" || a.MinDeltaMs > 0 || strings.TrimSpace(a.BaselineURL) != ""
-			exactBuiltIn := map[string]bool{
-				"xxe": true, "deserialization": true, "prototype_pollution": true, "crlf": true,
-				"cors": true, "sqli": true, "ssti": true, "traversal": true, "lfi": true,
-				"redirect": true, "auth": true, "jwt": true, "rce": true, "xss": true, "ssrf": true,
-			}
+			builtInRunner := classifyBuiltInValidatorRunner(lowRaw, vc)
 			var runner string
-			if hasInvariantPred && !exactBuiltIn[strings.ToLower(strings.TrimSpace(a.VulnClass))] {
+			if hasInvariantPred && builtInRunner == "" {
+				runner = "generic_invariant"
+			} else if builtInRunner != "" {
+				if hasInvariantPred && (strings.Contains(lowRaw, "invariant") || strings.Contains(lowRaw, "logic") || strings.Contains(lowRaw, "race")) {
+					runner = "generic_invariant"
+				} else {
+					runner = builtInRunner
+				}
+			} else if hasInvariantPred || strings.Contains(lowRaw, "invariant") || strings.Contains(lowRaw, "logic") || strings.Contains(lowRaw, "cache") || strings.Contains(lowRaw, "race") || strings.Contains(lowRaw, "custom") {
 				runner = "generic_invariant"
 			} else {
-				switch {
-				case strings.Contains(lowRaw, "xxe") || strings.Contains(lowRaw, "外部实体"):
-					runner = "xxe"
-				case strings.Contains(lowRaw, "deserial") || strings.Contains(lowRaw, "反序列化") || strings.Contains(lowRaw, "pickle") || strings.Contains(lowRaw, "gadget"):
-					runner = "deserialization"
-				case strings.Contains(lowRaw, "proto") || strings.Contains(lowRaw, "原型"):
-					runner = "prototype_pollution"
-				case strings.Contains(lowRaw, "crlf") || strings.Contains(lowRaw, "smuggl") || strings.Contains(lowRaw, "desync") || strings.Contains(lowRaw, "走私") || strings.Contains(lowRaw, "响应拆分"):
-					runner = "crlf"
-				case strings.Contains(lowRaw, "cors") || strings.Contains(lowRaw, "跨域资源"):
-					runner = "cors"
-				case strings.Contains(lowRaw, "sql") || vc == "SQL注入":
-					runner = "sqli"
-				case strings.Contains(lowRaw, "ssti") || strings.Contains(lowRaw, "模板"):
-					runner = "ssti"
-				case strings.Contains(lowRaw, "travers") || strings.Contains(lowRaw, "lfi") || strings.Contains(lowRaw, "穿越") || strings.Contains(lowRaw, "文件读取"):
-					runner = "traversal"
-				case strings.Contains(lowRaw, "redirect") || strings.Contains(lowRaw, "重定向"):
-					runner = "redirect"
-				case strings.Contains(lowRaw, "jwt") || strings.Contains(lowRaw, "auth") || strings.Contains(lowRaw, "越权") || strings.Contains(lowRaw, "未授权"):
-					runner = "auth"
-				case vc == "RCE" || vc == "注入" || vc == "命令注入" || vc == "代码注入":
-					runner = "rce"
-				case vc == "XSS":
-					runner = "xss"
-				case vc == "SSRF":
-					runner = "ssrf"
-				default:
-					if hasInvariantPred || strings.Contains(lowRaw, "invariant") || strings.Contains(lowRaw, "logic") || strings.Contains(lowRaw, "cache") || strings.Contains(lowRaw, "race") || strings.Contains(lowRaw, "custom") {
-						runner = "generic_invariant"
-					} else {
-						return actool.Errorf(fmt.Sprintf("类别 %q（归一自 %q）暂无内置专有 validator；可补充 expect_status / expect_contains / expect_header / min_delta_ms 或 baseline_url 启用通用差分不变量验证（generic_invariant）", vc, a.VulnClass)), nil
-					}
-				}
+				return actool.Errorf(fmt.Sprintf("类别 %q（归一自 %q）暂无内置专有 validator；可补充 expect_status / expect_contains / expect_header / min_delta_ms 或 baseline_url 启用通用差分不变量验证（generic_invariant）", vc, a.VulnClass)), nil
 			}
 			paramIn := strings.ToLower(strings.TrimSpace(a.ParamIn))
 			if paramIn == "" {
@@ -170,17 +146,19 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 			default:
 				return actool.Errorf(fmt.Sprintf("不支持的 param_in %q；支持 query|form|json|xml|multipart|header|cookie|path", a.ParamIn)), nil
 			}
-			if runner != "auth" && runner != "cors" && runner != "xxe" && runner != "crlf" && runner != "deserialization" && runner != "generic_invariant" && strings.TrimSpace(a.Param) == "" {
-				return actool.Errorf("param 必填（auth/cors/xxe/crlf/deserialization/generic_invariant 类别可省略）"), nil
+			if runner != "auth" && runner != "cors" && runner != "xxe" && runner != "crlf" && runner != "deserialization" && runner != "cache_poisoning" && runner != "generic_invariant" && strings.TrimSpace(a.Param) == "" {
+				return actool.Errorf("param 必填（auth/cors/xxe/crlf/deserialization/cache_poisoning/generic_invariant 类别可省略）"), nil
 			}
 			spec := validators.TargetSpec{
-				Method:   strings.ToUpper(strings.TrimSpace(a.Method)),
-				ParamIn:  paramIn,
-				Headers:  a.Headers,
-				BaseBody: a.Body,
+				Method:         strings.ToUpper(strings.TrimSpace(a.Method)),
+				ParamIn:        paramIn,
+				Headers:        a.Headers,
+				BaseBody:       a.Body,
+				HTTP11Fallback: a.HTTP11Fallback,
+				TaskID:         t.taskID,
 			}
 			if strings.TrimSpace(a.Payload) != "" {
-				spec.CustomPayloads = []string{a.Payload}
+				spec.HintPayloads = []string{a.Payload}
 			}
 			preMethod := spec.Method
 			if preMethod == "" {
@@ -213,7 +191,7 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("baseline_url rejected by RoE/SSRF guard: %v", err)), nil
 				}
 			}
-			client, err := t.buildValidatorHTTPClient(nil, false, a.Insecure, 30*time.Second)
+			client, err := t.buildValidatorHTTPClient(nil, false, a.Insecure, t.scaledExecTimeout(ctx, 30*time.Second))
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("构建探针客户端失败: %v", err)), nil
 			}
@@ -319,6 +297,8 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 				res = validators.RunHTTPDesyncCRLF(ctx, client, a.URL, a.Param, token, spec)
 			case "cors":
 				res = validators.RunCORS(ctx, client, a.URL, a.Param, token, spec)
+			case "cache_poisoning":
+				res = validators.RunCachePoisoning(ctx, client, a.URL, a.Param, token, spec)
 			case "generic_invariant":
 				res = runGenericInvariantDiffForTool(t, ctx, client, a.URL, a.Method, a.Headers, a.Body, a.BaselineURL, a.BaselineHeaders, a.BaselineBody, a.ExpectStatus, a.ExpectContains, a.ExpectAbsent, a.ExpectHeader, a.MinDeltaMs, token, spec)
 			}
@@ -419,6 +399,8 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 					pClass = ClassAuthBypass
 				case "crlf":
 					pClass = ClassSmugglingDesync
+				case "cache_poisoning":
+					pClass = ClassCachePoisoning
 				case "traversal", "redirect", "xxe", "sqli":
 					pClass = ClassArbitraryRead
 				case "rce", "ssti", "deserialization":
@@ -517,6 +499,22 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 								}
 							}
 						}
+						if azJSON := cr.Fields["token_or_instance_json"]; azJSON != "" {
+							yields = append(yields, Capability{Type: "SECRET", Key: "AZURE_TOKEN_OR_INSTANCE_JSON", Value: azJSON})
+							var azObj map[string]any
+							if json.Unmarshal([]byte(azJSON), &azObj) == nil {
+								if tok, _ := azObj["access_token"].(string); tok != "" && rt != nil {
+									rt.RecordAuthArtifact(CRSAuthArtifact{
+										Kind:          "bearer",
+										PrincipalTier: "cloud_azure",
+										Header:        "Authorization",
+										Value:         "Bearer " + tok,
+										OriginURL:     a.URL,
+									})
+									UpdateTaskSessionAuth(t.taskID, "default", map[string]string{"Authorization": "Bearer " + tok}, nil)
+								}
+							}
+						}
 						if metaJSON := cr.Fields["metadata_json"]; metaJSON != "" {
 							yields = append(yields, Capability{Type: "SECRET", Key: prov + "_METADATA_SECRET", Value: cr.Provider})
 						}
@@ -548,6 +546,21 @@ func (t *ToolSet) validateFinding() actool.CoreTool {
 				"note":    res.Note,
 				"hint":    hintFor(res),
 			}
+			if res.WAFBlocked {
+				respMap["waf_blocked"] = true
+			}
+			if res.RateLimited {
+				respMap["rate_limited"] = true
+			}
+			if res.RetryAfterMs > 0 {
+				respMap["retry_after_ms"] = res.RetryAfterMs
+			}
+			if res.BlockingLayer != "" {
+				respMap["blocking_layer"] = res.BlockingLayer
+			}
+			if len(res.SurvivingTokens) > 0 {
+				respMap["surviving_tokens"] = res.SurvivingTokens
+			}
 			if regPrimID != "" {
 				respMap["primitive_id"] = regPrimID
 			}
@@ -572,12 +585,33 @@ func hintFor(res *validators.Result) string {
 
 // buildValidatorOOB provisions a shared OOB listener or OAST callback for SSRF, XXE, and deserialization validators.
 func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) (validators.SSRFOOB, func()) {
+	rc := RuntimeConfigSnapshot()
+	scale := 1.0
+	if rc != nil && rc.TimeoutScale > 0 {
+		scale = rc.TimeoutScale
+	}
 	wait := 8 * time.Second
 	if waitSeconds > 0 {
 		wait = time.Duration(min(max(waitSeconds, 3), 30)) * time.Second
 	}
+	if scale != 1.0 {
+		wait = time.Duration(float64(wait) * scale)
+		if wait < time.Second {
+			wait = time.Second
+		}
+	}
+	oastPollInterval := time.Duration(float64(500*time.Millisecond) * scale)
+	if oastPollInterval < 100*time.Millisecond {
+		oastPollInterval = 100 * time.Millisecond
+	}
+	listenerPollInterval := time.Duration(float64(250*time.Millisecond) * scale)
+	if listenerPollInterval < 50*time.Millisecond {
+		listenerPollInterval = 50 * time.Millisecond
+	}
+
 	if om := getOAST(); om != nil {
-		tok, err := om.Mint(t.taskID, labelPrefix, 2*time.Minute)
+		mintTTL := max(2*time.Minute, wait*4)
+		tok, err := om.Mint(t.taskID, labelPrefix, mintTTL)
 		if err == nil {
 			cbBase := strings.TrimRight(tok.CallbackURL, "/")
 			var altURLs []string
@@ -595,14 +629,31 @@ func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) 
 				AltBases: altURLs,
 				Wait:     wait,
 				WaitOOB: func(_ string, timeout time.Duration) bool {
+					cur := getOAST()
+					if cur == nil {
+						return false
+					}
+					subCh, unsub := cur.Subscribe(t.taskID)
+					defer unsub()
+					if hits, herr := cur.Poll(t.taskID, tok.Token, 0, 10); herr == nil && len(hits) > 0 {
+						return true
+					}
 					deadline := time.Now().Add(timeout)
+					ticker := time.NewTicker(oastPollInterval)
+					defer ticker.Stop()
 					for time.Now().Before(deadline) {
-						if om := getOAST(); om != nil {
-							if hits, err := om.Poll(t.taskID, tok.Token, 0, 10); err == nil && len(hits) > 0 {
+						select {
+						case it, ok := <-subCh:
+							if ok && (it.Token == tok.Token || strings.Contains(it.Proto+it.Method+it.Host+it.Path+it.Peer+it.UserAgent+it.Body, tok.Token)) {
 								return true
 							}
+						case <-ticker.C:
+							if c2 := getOAST(); c2 != nil {
+								if hits, herr := c2.Poll(t.taskID, tok.Token, 0, 10); herr == nil && len(hits) > 0 {
+									return true
+								}
+							}
 						}
-						time.Sleep(500 * time.Millisecond)
 					}
 					return false
 				},
@@ -634,7 +685,9 @@ func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) 
 					Wait: wait,
 					WaitOOB: func(tok string, timeout time.Duration) bool {
 						deadline := time.Now().Add(timeout)
-						for time.Now().Before(deadline) {
+						ticker := time.NewTicker(listenerPollInterval)
+						defer ticker.Stop()
+						for {
 							if sessions, ok := listenerMgr.Get(name); ok {
 								for _, s := range sessions {
 									if tok == "" || strings.Contains(s.Preview, tok) {
@@ -642,9 +695,11 @@ func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) 
 									}
 								}
 							}
-							time.Sleep(250 * time.Millisecond)
+							if !time.Now().Before(deadline) {
+								return false
+							}
+							<-ticker.C
 						}
-						return false
 					},
 				}, func() { _, _ = listenerMgr.Stop(name) }
 			}
@@ -653,6 +708,41 @@ func (t *ToolSet) buildValidatorOOB(labelPrefix, token string, waitSeconds int) 
 	return validators.SSRFOOB{
 		Note: "回连监听器与 OAST 均未启用，OOB 探针跳过，仅跑响应型探针。",
 	}, nil
+}
+
+func classifyBuiltInValidatorRunner(lowRaw, vc string) string {
+	switch {
+	case strings.Contains(lowRaw, "xxe") || strings.Contains(lowRaw, "外部实体"):
+		return "xxe"
+	case strings.Contains(lowRaw, "deserial") || strings.Contains(lowRaw, "反序列化") || strings.Contains(lowRaw, "pickle") || strings.Contains(lowRaw, "gadget"):
+		return "deserialization"
+	case strings.Contains(lowRaw, "proto") || strings.Contains(lowRaw, "原型"):
+		return "prototype_pollution"
+	case strings.Contains(lowRaw, "crlf") || strings.Contains(lowRaw, "smuggl") || strings.Contains(lowRaw, "desync") || strings.Contains(lowRaw, "走私") || strings.Contains(lowRaw, "响应拆分"):
+		return "crlf"
+	case strings.Contains(lowRaw, "cache_poison") || strings.Contains(lowRaw, "cache-poison") || strings.Contains(lowRaw, "cache poisoning") || strings.Contains(lowRaw, "缓存投毒"):
+		return "cache_poisoning"
+	case strings.Contains(lowRaw, "cors") || strings.Contains(lowRaw, "跨域资源"):
+		return "cors"
+	case strings.Contains(lowRaw, "sql") || vc == "SQL注入":
+		return "sqli"
+	case strings.Contains(lowRaw, "ssti") || strings.Contains(lowRaw, "模板"):
+		return "ssti"
+	case strings.Contains(lowRaw, "travers") || strings.Contains(lowRaw, "lfi") || strings.Contains(lowRaw, "穿越") || strings.Contains(lowRaw, "遍历") || strings.Contains(lowRaw, "文件读取"):
+		return "traversal"
+	case strings.Contains(lowRaw, "redirect") || strings.Contains(lowRaw, "重定向"):
+		return "redirect"
+	case strings.Contains(lowRaw, "jwt") || strings.Contains(lowRaw, "auth") || strings.Contains(lowRaw, "越权") || strings.Contains(lowRaw, "未授权"):
+		return "auth"
+	case vc == "RCE" || vc == "注入" || vc == "命令注入" || vc == "代码注入" || strings.Contains(lowRaw, "rce") || strings.Contains(lowRaw, "command_injection") || strings.Contains(lowRaw, "cmd_inject") || strings.Contains(lowRaw, "命令执行") || strings.Contains(lowRaw, "代码执行"):
+		return "rce"
+	case vc == "XSS" || strings.Contains(lowRaw, "xss") || strings.Contains(lowRaw, "跨站脚本"):
+		return "xss"
+	case vc == "SSRF" || strings.Contains(lowRaw, "ssrf") || strings.Contains(lowRaw, "服务端请求伪造"):
+		return "ssrf"
+	default:
+		return ""
+	}
 }
 
 // runSSRFValidate 把 listener 回连通道接到 validators.RunSSRF（工具层职责：
@@ -726,10 +816,24 @@ func runGenericInvariantDiffForTool(
 		}
 	}
 	rateLimitRetries := spec.RateRetryLimit
-	if rateLimitRetries < 0 {
-		rateLimitRetries = 0
-	} else if rateLimitRetries == 0 {
-		rateLimitRetries = 2
+	unlimitedRateRetries := false
+	if t != nil {
+		capProf := EffectiveCapabilityProfile(t.taskID)
+		if spec.RateRetryLimit == 0 && capProf.IsKnobUnlimited(capProf.ValidatorRateRetries) {
+			unlimitedRateRetries = true
+		} else if rateLimitRetries == 0 {
+			rateLimitRetries = capProf.ValidatorRateRetries
+		}
+		if spec.BackoffMaxMs <= 0 && capProf.ValidatorBackoffMaxMs > 0 {
+			spec.BackoffMaxMs = capProf.ValidatorBackoffMaxMs
+		}
+	}
+	if !unlimitedRateRetries {
+		if rateLimitRetries < 0 {
+			rateLimitRetries = 0
+		} else if rateLimitRetries == 0 {
+			rateLimitRetries = 2
+		}
 	}
 	maxBackoffMs := spec.BackoffMaxMs
 	if maxBackoffMs <= 0 {
@@ -741,8 +845,22 @@ func runGenericInvariantDiffForTool(
 		guardTaskID = t.taskID
 	}
 	doReq := func(rawURL, bodyStr string, hdrs map[string]string) (int, http.Header, string, int64, error) {
-		for attempt := 0; attempt <= rateLimitRetries; attempt++ {
-			if guardTaskID > 0 {
+		for attempt := 0; unlimitedRateRetries || attempt <= rateLimitRetries; attempt++ {
+			if ctx != nil && ctx.Err() != nil {
+				return 0, nil, "", 0, ctx.Err()
+			}
+			var relSlot func()
+			if t != nil {
+				rel, pErr := t.preflightProgramHTTP(ctx, m, rawURL)
+				if pErr != nil {
+					return 0, nil, "", 0, pErr
+				}
+				relSlot = rel
+				if err := verifyProxiedTargetIPs(ctx, guardTaskID, rawURL); err != nil {
+					relSlot()
+					return 0, nil, "", 0, err
+				}
+			} else if guardTaskID > 0 {
 				if err := WaitTargetGuard(ctx, guardTaskID, rawURL); err != nil {
 					return 0, nil, "", 0, err
 				}
@@ -753,36 +871,59 @@ func runGenericInvariantDiffForTool(
 			}
 			req, err := http.NewRequestWithContext(ctx, m, rawURL, rdr)
 			if err != nil {
+				if relSlot != nil {
+					relSlot()
+				}
 				return 0, nil, "", 0, err
 			}
-			for k, v := range spec.Headers {
-				if strings.TrimSpace(k) != "" {
-					req.Header.Set(k, v)
+			if spec.HTTP11Fallback {
+				req.Proto = "HTTP/1.1"
+				req.ProtoMajor = 1
+				req.ProtoMinor = 1
+			}
+			applyHeaders := func(src map[string]string) {
+				for k, v := range src {
+					kt := strings.TrimSpace(k)
+					if kt == "" {
+						continue
+					}
+					if strings.EqualFold(kt, "Host") {
+						if vt := strings.TrimSpace(v); vt != "" {
+							req.Host = vt
+						}
+						continue
+					}
+					req.Header.Set(kt, v)
 				}
 			}
-			for k, v := range hdrs {
-				if strings.TrimSpace(k) != "" {
-					req.Header.Set(k, v)
-				}
-			}
+			applyHeaders(spec.Headers)
+			applyHeaders(hdrs)
 			t0 := time.Now()
 			resp, err := client.Do(req)
 			ms := time.Since(t0).Milliseconds()
 			if err != nil {
+				if relSlot != nil {
+					relSlot()
+				}
 				return 0, nil, "", ms, err
 			}
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+			maxRead := int64(max(EffectiveMaxFieldBytes()*8, 128*1024))
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, maxRead))
 			_ = resp.Body.Close()
+			if relSlot != nil {
+				relSlot()
+			}
 			bodyText := string(b)
 			hdrFlat := make(map[string]string, len(resp.Header))
 			for hk, hvals := range resp.Header {
 				if len(hvals) > 0 {
-					hdrFlat[hk] = hvals[0]
+					hdrFlat[hk] = strings.Join(hvals, ", ")
 				}
 			}
 			fc := ClassifyFailureCatchAll(resp.StatusCode, hdrFlat, bodyText, resp.StatusCode >= 400)
+			canRetryMore := unlimitedRateRetries || attempt < rateLimitRetries
 			if t != nil && fc.Class == FailHumanChallenge {
-				if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved && attempt < rateLimitRetries {
+				if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved && canRetryMore {
 					continue
 				}
 			}
@@ -791,8 +932,9 @@ func runGenericInvariantDiffForTool(
 				if guardTaskID > 0 {
 					RecordTargetGuardSignal(guardTaskID, valHost, resp.StatusCode, FailRateLimited, fc.RetryAfterSec, bodyText)
 				}
-				if attempt < rateLimitRetries {
-					delay := time.Duration(min(maxBackoffMs, 500*(1<<attempt))) * time.Millisecond
+				if canRetryMore {
+					shift := min(attempt, 10)
+					delay := time.Duration(min(maxBackoffMs, 500*(1<<shift))) * time.Millisecond
 					if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
 						if sec, serr := strconv.Atoi(ra); serr == nil && sec > 0 {
 							d := time.Duration(sec) * time.Second
@@ -883,10 +1025,10 @@ func runGenericInvariantDiffForTool(
 		hk, hv, _ := strings.Cut(expectHeader, ":")
 		hk = strings.TrimSpace(hk)
 		hv = strings.TrimSpace(hv)
-		got := pHdr.Get(hk)
+		got := strings.Join(pHdr.Values(hk), ", ")
 		baseGot := ""
 		if bHdr != nil {
-			baseGot = bHdr.Get(hk)
+			baseGot = strings.Join(bHdr.Values(hk), ", ")
 		}
 		ok := got != "" && got != baseGot && (hv == "" || strings.Contains(strings.ToLower(got), strings.ToLower(hv)))
 		if ok {

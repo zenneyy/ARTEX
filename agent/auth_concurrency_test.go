@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 )
 
@@ -295,5 +297,95 @@ func TestAuditEndpointAccess_ToolExecution(t *testing.T) {
 	flattened := res.Flatten()
 	if len(flattened) == 0 {
 		t.Fatalf("expected non-empty output")
+	}
+}
+
+func TestRaceCondition_BountyGateAndCapabilityCaps(t *testing.T) {
+	// 1. Restricted bounty policy (programProfile == nil, AllowPrivateLab == false) must reject race bursts without maximum_destructive
+	ts := NewToolSet(nil, "race-gate")
+	ts.SetTaskID(88103)
+	t.Cleanup(func() {
+		CleanupTaskBountyGovernor(88103)
+		RegisterTaskCapability(88103, 0, "")
+	})
+	if _, serr := SetTaskBountyPolicy(88103, guard.BountyScopePolicy{
+		ProgramName:     "strict-bounty",
+		InScopeDomains:  []string{"example.com"},
+		AllowPrivateLab: false,
+	}); serr != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", serr)
+	}
+	res, err := ts.webTestRaceCondition().Call(context.Background(), json.RawMessage(`{"url":"https://example.com/redeem","concurrency":10}`), nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !strings.Contains(res.Flatten(), "maximum_destructive") {
+		t.Fatalf("expected restricted bounty posture to require maximum_destructive for race bursts, got: %s", res.Flatten())
+	}
+
+	// 2. DryRun mode must block even GET race bursts
+	ts.dryRun = true
+	resDry, err := ts.webTestRaceCondition().Call(context.Background(), json.RawMessage(`{"url":"https://example.com/redeem","method":"GET","concurrency":4}`), nil)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !strings.Contains(resDry.Flatten(), "dry-run") {
+		t.Fatalf("expected dry-run block on race burst, got: %s", resDry.Flatten())
+	}
+	ts.dryRun = false
+
+	// 3. Strict stealth without AllowRace suppresses race bursts cleanly without nil-deref when programProfile == nil
+	tsLab := NewToolSet(nil, "race-cap")
+	tsLab.SetTaskID(88104)
+	t.Cleanup(func() {
+		CleanupTaskBountyGovernor(88104)
+		RegisterTaskCapability(88104, 0, "")
+	})
+	RegisterTaskCapability(88104, 4, db.StealthStrict)
+	if _, serr := SetTaskBountyPolicy(88104, guard.BountyScopePolicy{
+		ProgramName:     "lab",
+		InScopeDomains:  []string{"127.0.0.1"},
+		AllowPrivateLab: true,
+	}); serr != nil {
+		t.Fatalf("SetTaskBountyPolicy failed: %v", serr)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	})}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	outPath := filepath.Join(t.TempDir(), "race_cap.json")
+	callArgs := fmt.Sprintf(`{"url":"http://127.0.0.1:%d/r","concurrency":20,"out_json":%q}`, port, outPath)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	strictRes, err := tsLab.webTestRaceCondition().Call(ctx, json.RawMessage(callArgs), nil)
+	if err != nil {
+		t.Fatalf("strict race call failed: %v", err)
+	}
+	if !strings.Contains(strictRes.Flatten(), "stealth_suppressed") {
+		t.Fatalf("expected StealthStrict without AllowRace to return stealth_suppressed, got: %s", strictRes.Flatten())
+	}
+
+	// 4. Balanced stealth + Level 4 capability with unrestricted authorized lab caps concurrency <= 3 (StealthMaxConcurrent=3) without nil-deref
+	RegisterTaskCapability(88104, 4, db.StealthBalanced)
+	capRes, err := tsLab.webTestRaceCondition().Call(ctx, json.RawMessage(callArgs), nil)
+	if err != nil {
+		t.Fatalf("race call failed: %v", err)
+	}
+	var parsed map[string]any
+	if jErr := json.Unmarshal([]byte(capRes.Flatten()), &parsed); jErr != nil {
+		t.Fatalf("invalid json: %v (%s)", jErr, capRes.Flatten())
+	}
+	tgt, _ := parsed["target"].(map[string]any)
+	if tgt == nil || int(tgt["concurrency"].(float64)) > 3 {
+		t.Fatalf("expected balanced stealth + level-4 cap <= 3 applied without nil deref, got target=%v (full=%s)", tgt, capRes.Flatten())
 	}
 }

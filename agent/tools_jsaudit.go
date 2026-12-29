@@ -27,10 +27,13 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
@@ -733,8 +736,8 @@ def _shannon_entropy(s):
 def secret_scan(text, src):
     hits = {}
     for label, pat in SECRET_PATTERNS:
-        m = pat.search(text)
-        if m:
+        vals = []
+        for m in pat.finditer(text):
             s = m.group(0)[:120]
             val = m.group(1) if m.lastindex and m.lastindex >= 1 else s
             if "AKIAIOSFODNN7EXAMPLE" in s or _PLACEHOLDER_SECRET_RE.search(val):
@@ -743,13 +746,18 @@ def secret_scan(text, src):
                 continue
             if label == "generic_secret_kv" and _shannon_entropy(val) < 3.0:
                 continue
-            hits[label] = s
+            if s not in vals:
+                vals.append(s)
+                if len(vals) >= 10:
+                    break
+        if vals:
+            hits[label] = vals[0] if len(vals) == 1 else vals
     if hits:
         emit({"type": "secrets", "source": src, "hits": hits,
               "note": "确认是真实凭据（能调通接口/解密数据）再升级报告，先 record_fact"})
     return len(hits)
 
-def endpoint_scan(js, url):
+def endpoint_scan(js, url, collector=None):
     def _ep_score(p):
         low = p.lower()
         s = 0
@@ -760,6 +768,11 @@ def endpoint_scan(js, url):
     urls = sorted(list(dict.fromkeys(URL_RE.findall(js))), key=_ep_score)[:60]
     apis = sorted(list(dict.fromkeys(API_RE.findall(js))), key=_ep_score)[:60]
     routes = sorted(list(dict.fromkeys(ROUTER_RE.findall(js))), key=_ep_score)[:40]
+    if collector is not None:
+        for u in urls:
+            collector.append({"method": "GET", "url": u, "source": url})
+        for p in apis + routes:
+            collector.append({"method": "GET", "url": p, "source": url})
     if urls or apis or routes:
         emit({"type": "endpoints", "url": url, "urls": urls, "api_paths": apis, "router_paths": routes})
     return len(urls) + len(apis) + len(routes)
@@ -901,7 +914,7 @@ def analyze_map(raw, js_url, map_url, outdir, tag):
     n = secret_scan(raw.decode("utf-8", "replace"), "map:" + map_url)
     return True, n
 
-def audit_js(url, outdir, seen_dirs):
+def audit_js(url, outdir, seen_dirs, state=None):
     try:
         code, body, final = fetch(url)
     except Exception as e:
@@ -910,10 +923,24 @@ def audit_js(url, outdir, seen_dirs):
     js = body.decode("utf-8", "replace")
     emit({"type": "js", "url": final, "status": code, "bytes": len(body)})
     hits = secret_scan(js, "js:" + final)
-    n_ep = endpoint_scan(js, final)
+    ep_coll = state["endpoints"] if state is not None else None
+    n_ep = endpoint_scan(js, final, collector=ep_coll)
     dom_hits = dom_xss_scan(js, "js:" + final)
     if dom_hits:
         emit({"type": "dom_xss", "source": "js:" + final, "hits": dom_hits})
+        if state is not None and len(state["dom_xss_candidates"]) < 100:
+            state["dom_xss_candidates"].extend(dom_hits[:100 - len(state["dom_xss_candidates"])])
+    if state is not None and len(state["sign_candidates"]) < 200:
+        for m in SIGN_RE.finditer(js):
+            if len(state["sign_candidates"]) >= 200:
+                break
+            ctx = js[max(0, m.start() - 50):m.end() + 80].replace("\n", " ")
+            state["sign_candidates"].append({
+                "keyword": m.group(1).lower(),
+                "file": final,
+                "line": _line_of(js, m.start()),
+                "context": ctx[:160],
+            })
     secrets_n = hits
     eps_n = 1 if n_ep else 0
     found = False
@@ -1219,6 +1246,7 @@ def main():
     total_discovered = len(js_candidates)
     window = list(js_candidates[offset:offset + max_js])
     deferred = []
+    state = {"endpoints": [], "dom_xss_candidates": [], "sign_candidates": []}
     idx = 0
     while idx < len(window) and js_n < max_js:
         url = window[idx]
@@ -1226,7 +1254,7 @@ def main():
         if url in fetched:
             continue
         fetched.add(url)
-        found_n, chunks, sec_n, ep_n = audit_js(url, outdir, seen_dirs)
+        found_n, chunks, sec_n, ep_n = audit_js(url, outdir, seen_dirs, state=state)
         maps += found_n
         secrets_total += sec_n
         ep_total += ep_n
@@ -1239,7 +1267,35 @@ def main():
                     window.append(cu)
                 else:
                     deferred.append(cu)
-    osv_check(outdir)
+    dedup_eps = []
+    seen_ep_u = set()
+    for ep in state["endpoints"]:
+        eu = (ep.get("url") or "").strip()
+        if eu and eu not in seen_ep_u:
+            seen_ep_u.add(eu)
+            dedup_eps.append(ep)
+    target_origin = urls[0] if urls else ""
+    url_report = {
+        "target": target_origin,
+        "js_audited": js_n,
+        "sourcemaps_found": maps,
+        "endpoints": dedup_eps[:1000],
+        "dom_xss_candidates": state["dom_xss_candidates"][:100],
+        "sign_candidates": state["sign_candidates"][:200],
+        "summary": {
+            "endpoints": len(dedup_eps[:1000]),
+            "dom_xss_candidates": len(state["dom_xss_candidates"][:100]),
+            "sign_candidates": len(state["sign_candidates"][:200]),
+            "secret_signals": secrets_total,
+        },
+    }
+    with open(os.path.join(outdir, "report.json"), "w", encoding="utf-8") as rf:
+        json.dump(url_report, rf, ensure_ascii=False, indent=2)
+    with open(os.path.join(outdir, "endpoints.txt"), "w", encoding="utf-8") as ef:
+        for ep in dedup_eps[:1000]:
+            ef.write("%s %s\n" % (ep.get("method", "GET"), ep.get("url", "")))
+    if do_osv:
+        osv_check(outdir)
     next_offset = offset + len(window)
     has_more = (offset + max_js < total_discovered) or (len(deferred) > 0)
     emit({"type": "summary", "js_audited": js_n, "total_discovered": total_discovered,
@@ -1292,7 +1348,12 @@ def osv_check(dirpath):
                 data=json.dumps({"queries": queries}).encode(),
                 headers={"Content-Type": "application/json"})
             if _GUARD is not None:
-                resp_obj = _GUARD.guarded_urlopen(req, timeout=30, method="POST")
+                resp_obj = _GUARD.guarded_urlopen(
+                    req,
+                    timeout=30,
+                    method="POST",
+                    profile={"allowed_hosts": ["api.osv.dev"]},
+                )
             else:
                 _check_ssrf_url("https://api.osv.dev/v1/querybatch")
                 resp_obj = urllib.request.urlopen(req, timeout=30)
@@ -1353,6 +1414,10 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 				"type":        "integer",
 				"description": "本批最多审计的 JS 文件数（默认 250）",
 			},
+			"no_osv": map[string]any{
+				"type":        "boolean",
+				"description": "是否跳过 api.osv.dev 依赖漏洞查询（离线或纯内网环境设 true）",
+			},
 			"user_agent": str("自定义 User-Agent（可选；省略则沿用平台默认 Chrome/131 Windows。只替换 User-Agent，Accept/Accept-Language/Accept-Encoding 保持原值；仅可打印 ASCII，≤1024 字节）"),
 		}, "urls"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -1360,6 +1425,7 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 				URLs      []string `json:"urls"`
 				Offset    int      `json:"offset"`
 				MaxJS     int      `json:"max_js"`
+				NoOSV     bool     `json:"no_osv"`
 				UserAgent string   `json:"user_agent"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
@@ -1385,15 +1451,29 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 			if ok, reason := t.authorizeWebTargets(ctx, urls); !ok {
 				return actool.Errorf("【范围安全拦截】" + reason), nil
 			}
+			for _, u := range urls {
+				if err := verifyProxiedTargetIPs(ctx, t.taskID, u); err != nil {
+					return actool.Errorf("【SSRF/代理 IP 校验拦截】" + err.Error()), nil
+				}
+			}
 			script := t.ensureJsAuditScript()
 			if script == "" {
 				return actool.Errorf("js_audit 未启用: 本次 run 没有可用的工作目录"), nil
+			}
+			sortedURLs := append([]string(nil), urls...)
+			sort.Strings(sortedURLs)
+			sum := sha256.Sum256([]byte(strings.Join(sortedURLs, "\n")))
+			out := filepath.Join(t.runDir, "jsmap-"+hex.EncodeToString(sum[:4]))
+			if rt := t.CRSRuntime(); rt != nil {
+				for _, u := range urls {
+					rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: u, Source: "js_audit"})
+				}
+				ingestJSAuditArtifactsToCRS(t, out)
 			}
 			quoted := make([]string, len(urls))
 			for i, u := range urls {
 				quoted[i] = quoteShell(u)
 			}
-			out := filepath.Join(t.runDir, "jsmap")
 			extraFlags := ""
 			if a.Offset > 0 {
 				extraFlags += fmt.Sprintf(" --offset %d", a.Offset)
@@ -1401,12 +1481,16 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 			if a.MaxJS > 0 {
 				extraFlags += fmt.Sprintf(" --max-js %d", a.MaxJS)
 			}
+			if a.NoOSV {
+				extraFlags += " --no-osv"
+			}
 			if ua != "" {
 				extraFlags += fmt.Sprintf(" --ua %s", quoteShell(ua))
 			}
 			cmd := fmt.Sprintf("python3 %s --out %s%s %s", quoteShell(script), quoteShell(out), extraFlags, strings.Join(quoted, " "))
 			return jsonResult(map[string]any{
 				"run_with_bash": cmd,
+				"out_dir":       out,
 				"count":         len(urls),
 				"note": "输出每行一个 JSON 事件（html/js/sourcemap/secrets/endpoints/warn/summary）。" +
 					"若 sourcemap found=true 但 secret_signals=0（仅前端编译产物/框架源码，无真实凭据或敏感泄露），" +
@@ -1414,4 +1498,114 @@ func (t *ToolSet) jsAudit() actool.CoreTool {
 					"仅当 secrets 命中真实可用凭据或据此挖出可验证漏洞时再调用 report_finding。",
 			})
 		})
+}
+
+// ingestJSAuditArtifactsToCRS ingests dom_xss_candidates, endpoints, and HMAC sign_candidates
+// from a js_audit report.json into CRSRuntime and PrimitiveGraph.
+func ingestJSAuditArtifactsToCRS(t *ToolSet, outDir string) (epCount, domCount, signCount int) {
+	if t == nil || strings.TrimSpace(outDir) == "" {
+		return 0, 0, 0
+	}
+	rt := t.CRSRuntime()
+	if rt == nil {
+		return 0, 0, 0
+	}
+	raw, err := os.ReadFile(filepath.Join(outDir, "report.json"))
+	if err != nil {
+		return 0, 0, 0
+	}
+	var doc struct {
+		Target           string `json:"target"`
+		Endpoints        []any  `json:"endpoints"`
+		DomXSSCandidates []struct {
+			Source     string `json:"source"`
+			Sink       string `json:"sink"`
+			Flow       string `json:"flow"`
+			File       string `json:"file"`
+			Line       int    `json:"line"`
+			Confidence string `json:"confidence"`
+			Excerpt    string `json:"excerpt"`
+		} `json:"dom_xss_candidates"`
+		SignCandidates []struct {
+			Keyword string `json:"keyword"`
+			File    string `json:"file"`
+			Line    int    `json:"line"`
+			Context string `json:"context"`
+		} `json:"sign_candidates"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return 0, 0, 0
+	}
+	for _, item := range doc.Endpoints {
+		switch v := item.(type) {
+		case string:
+			if rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: v, Source: "js_audit"}) {
+				epCount++
+			}
+		case map[string]any:
+			u, _ := v["url"].(string)
+			m, _ := v["method"].(string)
+			if m == "" {
+				m = "GET"
+			}
+			if u != "" && rt.QueueEndpoint(CRSSeedEndpoint{Method: m, URL: u, Source: "js_audit"}) {
+				epCount++
+			}
+		}
+	}
+	for _, dx := range doc.DomXSSCandidates {
+		if rt.QueueHTTPSeed(CRSSeedPayload{
+			Kind:      "http",
+			SinkClass: "XSS",
+			Method:    "GET",
+			Path:      doc.Target,
+			Param:     dx.Source,
+			Pattern:   "<svg/onload=alert(1)>",
+			Source:    "js_audit_dom_xss",
+		}) {
+			domCount++
+		}
+		t.persistPrimitive(0, Primitive{
+			Class:      ClassXSS,
+			Name:       fmt.Sprintf("JS DOM-XSS Candidate (%s -> %s)", dx.Source, dx.Sink),
+			Confidence: "inferred",
+			SourceNode: t.ownerNode,
+			Context: map[string]any{
+				"source_tool": "js_audit",
+				"file":        dx.File,
+				"line":        dx.Line,
+				"flow":        dx.Flow,
+				"excerpt":     truncateUTF8Bytes(dx.Excerpt, 256),
+			},
+		}, false)
+	}
+	for _, sc := range doc.SignCandidates {
+		if rt.QueueHTTPSeed(CRSSeedPayload{
+			Kind:      "http",
+			SinkClass: "CRYPTO_WEAKNESS",
+			Method:    "POST",
+			Path:      doc.Target,
+			Param:     sc.Keyword,
+			Pattern:   truncateUTF8Bytes(sc.Context, 160),
+			Source:    "js_audit_sign_candidate",
+		}) {
+			signCount++
+		}
+		if strings.Contains(strings.ToLower(sc.Keyword), "hmac") || strings.Contains(strings.ToLower(sc.Keyword), "sign") {
+			t.persistPrimitive(0, Primitive{
+				Class:      ClassCryptoWeakness,
+				Name:       fmt.Sprintf("Client-Side Signing/HMAC Candidate (%s)", sc.Keyword),
+				Confidence: "inferred",
+				SourceNode: t.ownerNode,
+				Context: map[string]any{
+					"source_tool": "js_audit",
+					"keyword":     sc.Keyword,
+					"file":        sc.File,
+					"line":        sc.Line,
+					"context":     truncateUTF8Bytes(sc.Context, 256),
+				},
+			}, false)
+		}
+	}
+	return epCount, domCount, signCount
 }

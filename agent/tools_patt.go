@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -71,7 +72,18 @@ func (t *ToolSet) payloadCorpusSearch() actool.CoreTool {
 			if dir == "" {
 				return jsonResult(pattUnavailableResult(dir))
 			}
-			hits, err := payload.SearchPATT(dir, a.Query, a.Category, a.WordlistsOnly, a.Limit)
+			limit := a.Limit
+			if limit <= 0 {
+				capProf := EffectiveCapabilityProfile(t.taskID)
+				if capProf.IsKnobUnlimited(capProf.PATTSearchLimit) {
+					limit = math.MaxInt32
+				} else if capProf.PATTSearchLimit > 0 {
+					limit = capProf.PATTSearchLimit
+				} else {
+					limit = 8
+				}
+			}
+			hits, err := payload.SearchPATT(dir, a.Query, a.Category, a.WordlistsOnly, limit)
 			if err != nil {
 				res := pattUnavailableResult(dir)
 				res["error"] = err.Error()
@@ -131,6 +143,11 @@ func (t *ToolSet) payloadCorpusGet() actool.CoreTool {
 			if end > totalLines {
 				end = totalLines
 			}
+			truncated := false
+			if tLim := EffectiveTruncateLimit(); tLim > 0 && len(content) > tLim {
+				content = truncateUTF8Bytes(content, tLim)
+				truncated = true
+			}
 			out := map[string]any{
 				"rel_path":    resolvedRel,
 				"abs_path":    filepath.Join(dir, filepath.FromSlash(resolvedRel)),
@@ -138,6 +155,9 @@ func (t *ToolSet) payloadCorpusGet() actool.CoreTool {
 				"end_line":    end,
 				"total_lines": totalLines,
 				"content":     content,
+			}
+			if truncated {
+				out["truncated"] = true
 			}
 			if end < totalLines {
 				out["next_hint"] = "More lines remain; call payload_corpus_get again with start_line=" + jsonInt(end+1)
@@ -169,7 +189,14 @@ func (t *ToolSet) payloadCorpusWordlists() actool.CoreTool {
 			}
 			limit := a.Limit
 			if limit <= 0 {
-				limit = 15
+				capProf := EffectiveCapabilityProfile(t.taskID)
+				if capProf.IsKnobUnlimited(capProf.PATTSearchLimit) {
+					limit = math.MaxInt32
+				} else if capProf.PATTSearchLimit > 0 {
+					limit = capProf.PATTSearchLimit
+				} else {
+					limit = 15
+				}
 			}
 			hits, err := payload.ListPATTWordlists(dir, a.Category, a.Query, limit)
 			if err != nil {

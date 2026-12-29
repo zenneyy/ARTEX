@@ -4,11 +4,74 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+var (
+	dockerPythonProbeMu    sync.Mutex
+	dockerPythonProbeCache = map[string]bool{}
+)
+
+func hasSandboxBackend(backends []sandbox.BackendType, target sandbox.BackendType) bool {
+	for _, b := range backends {
+		if b == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *ToolSet) selectVerificationBackend(ctx context.Context, mgr *sandbox.SandboxManager, requested, povScript, targetBinary string) (string, string) {
+	req := strings.TrimSpace(requested)
+	if req != "" {
+		return req, ""
+	}
+	if mgr == nil {
+		return "", ""
+	}
+	def := mgr.DefaultBackend()
+	if def != sandbox.BackendDocker {
+		return string(def), ""
+	}
+	avail := mgr.AvailableBackends()
+	if !hasSandboxBackend(avail, sandbox.BackendProcessJail) {
+		return string(def), ""
+	}
+	if targetBinary != "" && runtime.GOOS == "windows" && !isELFBinary(targetBinary) {
+		return string(sandbox.BackendProcessJail), "target binary is non-ELF on Windows host; using process_jail"
+	}
+	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(povScript)), ".py") {
+		dockerPythonProbeMu.Lock()
+		hasPy, cached := dockerPythonProbeCache["default"]
+		dockerPythonProbeMu.Unlock()
+		if !cached {
+			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			sbx, err := mgr.CreateSandbox(sandbox.SandboxConfig{
+				Backend: sandbox.BackendDocker,
+				Timeout: 4 * time.Second,
+			})
+			if err == nil {
+				res, execErr := sbx.Execute(probeCtx, []string{"python3", "--version"}, nil, nil)
+				hasPy = execErr == nil && res != nil && res.ExitCode == 0
+				_ = mgr.DestroySandbox(sbx.ID())
+			}
+			cancel()
+			dockerPythonProbeMu.Lock()
+			dockerPythonProbeCache["default"] = hasPy
+			dockerPythonProbeMu.Unlock()
+		}
+		if !hasPy {
+			return string(sandbox.BackendProcessJail), "default docker image lacks python3 runtime; using process_jail"
+		}
+	}
+	return string(def), ""
+}
 
 // sandboxVerifyPoV provides automated, isolated verification of candidate exploits.
 func (t *ToolSet) sandboxVerifyPoV() actool.CoreTool {
@@ -83,12 +146,23 @@ func (t *ToolSet) sandboxVerifyPoV() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.PoVScript, pErr = t.resolveConfinedBinToolPath(ctx, in.PoVScript, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.TargetBinary != "" {
+				if in.TargetBinary, pErr = t.resolveConfinedBinToolPath(ctx, in.TargetBinary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			if in.TimeoutSec <= 0 {
 				in.TimeoutSec = 15
 			}
+			mgr := t.SandboxMgr()
+			backend, backendNote := t.selectVerificationBackend(ctx, mgr, in.Backend, in.PoVScript, in.TargetBinary)
 
-			verifier := sandbox.NewPoVVerifier(t.SandboxMgr())
+			verifier := sandbox.NewPoVVerifier(mgr)
 			req := sandbox.VerificationRequest{
 				TargetBinary:        in.TargetBinary,
 				PoVScript:           in.PoVScript,
@@ -96,9 +170,10 @@ func (t *ToolSet) sandboxVerifyPoV() actool.CoreTool {
 				Port:                in.Port,
 				VerifyURL:           in.VerifyURL,
 				TimeoutSec:          in.TimeoutSec,
+				MaxOutputBytes:      RuntimeConfigSnapshot().EffectiveMaxFieldBytes(),
 				ExpectedVulnClass:   in.ExpectedVulnClass,
 				PrimitiveID:         in.PrimitiveID,
-				Backend:             in.Backend,
+				Backend:             backend,
 				Trials:              in.Trials,
 				RequiredSuccessRate: in.RequiredSuccessRate,
 			}
@@ -124,13 +199,20 @@ func (t *ToolSet) sandboxVerifyPoV() actool.CoreTool {
 				}
 			}
 
-			return jsonResult(map[string]any{
-				"status":              "completed",
-				"verified":            receipt.Verified,
-				"oracle_status":       receipt.OracleStatus,
-				"receipt":             receipt,
-				"primitive_promoted":  promoted,
-			})
+			out := map[string]any{
+				"status":             "completed",
+				"verified":           receipt.Verified,
+				"oracle_status":      receipt.OracleStatus,
+				"receipt":            receipt,
+				"primitive_promoted": promoted,
+			}
+			if backendNote != "" {
+				out["backend_note"] = backendNote
+			}
+			if !receipt.Verified && strings.TrimSpace(receipt.StderrExcerpt) != "" {
+				out["diagnostic"] = receipt.StderrExcerpt
+			}
+			return jsonResult(out)
 		},
 	)
 }
@@ -179,6 +261,11 @@ func (t *ToolSet) sandboxVerifyDeterministicPoV() actool.CoreTool {
 					"type":        "string",
 					"description": "Primitive ID to promote upon deterministic certification.",
 				},
+				"backend": map[string]any{
+					"type":        "string",
+					"enum":        []any{"docker", "wsl", "process_jail"},
+					"description": "Isolation backend engine. Default: auto-detect best available.",
+				},
 			},
 			"required": []any{"pov_script", "target_binary"},
 		},
@@ -193,9 +280,17 @@ func (t *ToolSet) sandboxVerifyDeterministicPoV() actool.CoreTool {
 				TimeoutSec          int     `json:"timeout_sec"`
 				ExpectedVulnClass   string  `json:"expected_vuln_class"`
 				PrimitiveID         string  `json:"primitive_id"`
+				Backend             string  `json:"backend"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			var pErr error
+			if in.PoVScript, pErr = t.resolveConfinedBinToolPath(ctx, in.PoVScript, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.TargetBinary, pErr = t.resolveConfinedBinToolPath(ctx, in.TargetBinary, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
 			if in.Trials <= 0 {
@@ -207,16 +302,20 @@ func (t *ToolSet) sandboxVerifyDeterministicPoV() actool.CoreTool {
 			if in.TimeoutSec <= 0 {
 				in.TimeoutSec = 15
 			}
+			mgr := t.SandboxMgr()
+			backend, backendNote := t.selectVerificationBackend(ctx, mgr, in.Backend, in.PoVScript, in.TargetBinary)
 
-			verifier := sandbox.NewPoVVerifier(t.SandboxMgr())
+			verifier := sandbox.NewPoVVerifier(mgr)
 			req := sandbox.VerificationRequest{
 				TargetBinary:        in.TargetBinary,
 				PoVScript:           in.PoVScript,
 				BenignInput:         []byte(in.BenignInput),
 				VerifyURL:           in.VerifyURL,
 				TimeoutSec:          in.TimeoutSec,
+				MaxOutputBytes:      RuntimeConfigSnapshot().EffectiveMaxFieldBytes(),
 				ExpectedVulnClass:   in.ExpectedVulnClass,
 				PrimitiveID:         in.PrimitiveID,
+				Backend:             backend,
 				Trials:              in.Trials,
 				RequiredSuccessRate: in.RequiredSuccessRate,
 			}
@@ -249,6 +348,12 @@ func (t *ToolSet) sandboxVerifyDeterministicPoV() actool.CoreTool {
 				"oracle_status":      receipt.OracleStatus,
 				"receipt":            receipt,
 				"primitive_promoted": promoted,
+			}
+			if backendNote != "" {
+				outPayload["backend_note"] = backendNote
+			}
+			if !receipt.Verified && strings.TrimSpace(receipt.StderrExcerpt) != "" {
+				outPayload["diagnostic"] = receipt.StderrExcerpt
 			}
 			if receipt.Verified {
 				marker := MintValidationMarker(t.taskID, "povverify")
@@ -324,12 +429,12 @@ func (t *ToolSet) sandboxExecuteCommand() actool.CoreTool {
 			}
 
 			return jsonResult(map[string]any{
-				"exit_code":       res.ExitCode,
-				"stdout":          string(res.Stdout),
-				"stderr":          string(res.Stderr),
-				"duration_ms":     res.Duration.Milliseconds(),
-				"timed_out":       res.TimedOut,
-				"backend_used":    string(sbx.Backend()),
+				"exit_code":    res.ExitCode,
+				"stdout":       string(res.Stdout),
+				"stderr":       string(res.Stderr),
+				"duration_ms":  res.Duration.Milliseconds(),
+				"timed_out":    res.TimedOut,
+				"backend_used": string(sbx.Backend()),
 			})
 		},
 	)

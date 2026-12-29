@@ -145,6 +145,23 @@ func (t *ToolSet) forgeConcolicSolvePath() actool.CoreTool {
 			if in.CorpusDir != "" && in.OutDir == "" {
 				in.OutDir = filepath.Join(filepath.Dir(filepath.Clean(in.CorpusDir)), "driller_frontier")
 			}
+			var pErr error
+			if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.OutFile, pErr = t.resolveConfinedBinToolPath(ctx, in.OutFile, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.CorpusDir != "" {
+				if in.CorpusDir, pErr = t.resolveConfinedBinToolPath(ctx, in.CorpusDir, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.OutDir != "" {
+				if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "concolic_engine.py")
 			useWSL := shouldUseWSLForTarget(in.Binary)
@@ -309,6 +326,10 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 			if in.Window <= 0 {
 				in.Window = 8
 			}
+			var pErr error
+			if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "binary_dissector.py")
 			var out []byte
@@ -328,7 +349,7 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 					"--address", in.Address,
 					"--window", fmt.Sprintf("%d", in.Window),
 				}
-				out, err = t.runTaskPythonTool(ctx, "", cmdArgs, nil)
+				out, err = t.runTaskPythonTool(ctx, filepath.Dir(in.Binary), cmdArgs, nil)
 			}
 			if err != nil {
 				return jsonResult(map[string]any{
@@ -340,6 +361,28 @@ func (t *ToolSet) forgeDissectBinaryCrash() actool.CoreTool {
 			var res map[string]any
 			if parseErr := json.Unmarshal(out, &res); parseErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+			if pg := t.PrimitiveGraph(); pg != nil {
+				if st, _ := res["status"].(string); st == "success" {
+					t.persistPrimitive(0, Primitive{
+						Class:      ClassMemoryCorruption,
+						Name:       fmt.Sprintf("Binary Dissection @ %s (%s)", in.Address, filepath.Base(in.Binary)),
+						Confidence: "inferred",
+						SourceNode: t.ownerNode,
+						Yields: []Capability{{
+							Type:  "BINARY_DISSECT",
+							Key:   in.Address,
+							Value: filepath.Base(in.Binary),
+						}},
+						Context: map[string]any{
+							"source_tool":        "forge_dissect_binary_crash",
+							"binary":             in.Binary,
+							"address":            in.Address,
+							"instructions_count": res["instructions_count"],
+							"write_primitives":   res["write_primitives"],
+						},
+					}, false)
+				}
 			}
 			return jsonResult(res)
 		},
@@ -396,6 +439,14 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if len(in.Allocations) == 0 {
+				return jsonResult(map[string]any{"error": "allocations must be a non-empty array of chunk sizes"})
+			}
+			for i, alloc := range in.Allocations {
+				if alloc <= 0 {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("allocations[%d] must be positive, got %d", i, alloc)})
+				}
+			}
 
 			if in.BaseAddr == "" {
 				in.BaseAddr = "0x55555555a000"
@@ -417,7 +468,7 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 				args = append(args, "--safe-link-target", in.SafeLinkTarget, "--safe-link-storage", in.SafeLinkStorage)
 			}
 
-			out, err := t.runTaskPythonTool(ctx, "", args, nil)
+			out, err := t.runTaskPythonTool(ctx, t.defaultWorkPath("fuzz_workspace"), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Heap modeler failed: %v", err),
@@ -428,6 +479,27 @@ func (t *ToolSet) forgeModelHeapLayout() actool.CoreTool {
 			var res map[string]any
 			if parseErr := json.Unmarshal(out, &res); parseErr != nil {
 				return jsonResult(map[string]any{"raw_output": string(out)})
+			}
+			if pg := t.PrimitiveGraph(); pg != nil {
+				if st, _ := res["status"].(string); st == "success" {
+					t.persistPrimitive(0, Primitive{
+						Class:      ClassMemoryCorruption,
+						Name:       fmt.Sprintf("Heap Layout Model (src=%d -> dst=%d)", in.SrcIdx, in.DstIdx),
+						Confidence: "inferred",
+						SourceNode: t.ownerNode,
+						Yields: []Capability{{
+							Type:  "HEAP_MODEL",
+							Key:   fmt.Sprintf("src_%d_dst_%d", in.SrcIdx, in.DstIdx),
+							Value: in.BaseAddr,
+						}},
+						Context: map[string]any{
+							"source_tool":  "forge_model_heap_layout",
+							"base_addr":    in.BaseAddr,
+							"displacement": res["displacement"],
+							"safe_linking": res["safe_linking"],
+						},
+					}, false)
+				}
 			}
 			return jsonResult(res)
 		},

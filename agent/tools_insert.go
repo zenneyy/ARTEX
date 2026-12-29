@@ -403,7 +403,10 @@ func (t *ToolSet) insertAssets() actool.CoreTool {
 						if pErr != nil {
 							return false
 						}
-						rel()
+						defer rel()
+						if err := verifyProxiedTargetIPs(pCtx, t.taskID, rawURL); err != nil {
+							return false
+						}
 						return true
 					}
 					switch typ {
@@ -578,6 +581,9 @@ func (t *ToolSet) listUntestedAssets() actool.CoreTool {
 			if a.PageSize <= 0 {
 				a.PageSize = 10
 			}
+			if a.PageSize > 200 {
+				a.PageSize = 200
+			}
 			offset := (a.Page - 1) * a.PageSize
 			assets, total, err := t.as.ListUntestedAssetsWithSources(t.taskID, strings.TrimSpace(a.Type), a.PageSize, offset)
 			if err != nil {
@@ -622,6 +628,9 @@ func (t *ToolSet) listAssets() actool.CoreTool {
 			_ = json.Unmarshal(in, &a)
 			if a.Limit <= 0 {
 				a.Limit = 10
+			}
+			if a.Limit > 200 {
+				a.Limit = 200
 			}
 
 			var assets []*db.Asset
@@ -841,7 +850,6 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.apiReconSpiderMPA(),
 		t.apiReconRoutePermTree(),
 		t.webPivotCloudSSRF(),
-		t.bountySetScopePolicy(),
 		t.bountyValidateTarget(),
 		t.bountyGetAuditLog(),
 		t.reportGenerateBountySubmission(),
@@ -916,7 +924,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.requestHumanBrowserClearance(),
 		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(),
 		t.viewImage(), t.authRequest(), t.validateFinding(),
-		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 		t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
 		t.repoMap(), t.taintSpec(), t.sastScan(), t.codeTrace(), t.patchVariants(),
 		t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeSubdomainOSINT(), t.hexstrikePipelineTransform(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkFastScan(), t.hexstrikeNetworkADAudit(), t.hexstrikeCredAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(), t.hexstrikeC2MSF(), t.hexstrikeRemoteBridge(),
@@ -954,7 +962,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.requestHumanBrowserClearance(),
 		t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(),
 		t.viewImage(), t.authRequest(), t.validateFinding(),
-		t.kbSearch(), t.kbGet(), t.kbMarkUsed(),
+		t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(),
 		t.webBurpStatus(), t.webBurpProxyHistory(), t.webBurpWebsocketHistory(), t.webBurpGetSitemap(),
 		t.webBurpScanStatus(), t.webBurpGetIssues(), t.webBurpListBChecks(), t.webBurpCoverageSync(),
 		t.apiIngestSurface(), t.apiSynthesizeViableHarness(),
@@ -967,8 +975,6 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.resolveChains(), t.blackboardGetState(), t.blackboardPromoteChain(), t.blackboardBridgeChains(),
 		t.webCrawlStateGraph(), t.cloudAuditSurface(), t.k8sSurfaceAudit(),
 		t.mobileAPKAudit(), t.mobileFridaHook(), t.mobileDeviceManage(), t.mobileDynamicCrawlAndFuzz(),
-		t.extBrowserMatrix(), t.extAcquireAndAudit(), t.extDynamicProbe(), t.extCraftIPCFuzz(),
-		t.requestHumanBrowserClearance(),
 		t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
 	}
 }

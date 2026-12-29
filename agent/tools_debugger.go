@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/guard"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -54,6 +55,21 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if strings.TrimSpace(in.Binary) == "" {
+				return jsonResult(map[string]any{"error": "binary is required"})
+			}
+			if _, hasPP := guard.PathPolicyFromContext(ctx); hasPP || strings.TrimSpace(in.RawTrace) == "" {
+				var pErr error
+				if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.Payload != "" {
+				var pErr error
+				if in.Payload, pErr = t.resolveConfinedBinToolPath(ctx, in.Payload, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "debugger", "scripts", "headless_debugger.py")
 			useWSL := in.RawTrace == "" && shouldUseWSLForTarget(in.Binary)
@@ -98,7 +114,11 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 			if useWSL {
 				out, err = t.runWSLPythonTool(ctx, cmdArgs, nil, 120*time.Second)
 			} else {
-				out, err = t.runTaskPythonTool(ctx, "", cmdArgs, nil)
+				dbgWorkDir := t.defaultWorkPath("debugger_tmp")
+				if in.RawTrace == "" && strings.TrimSpace(in.Binary) != "" {
+					dbgWorkDir = filepath.Dir(in.Binary)
+				}
+				out, err = t.runTaskPythonTool(ctx, dbgWorkDir, cmdArgs, nil)
 			}
 			if err != nil {
 				return jsonResult(map[string]any{
@@ -126,13 +146,19 @@ func (t *ToolSet) debuggerTriageBinary() actool.CoreTool {
 				return jsonResult(map[string]any{"raw_output": string(out)})
 			}
 
-			// Automatically register into PrimitiveGraph!
+			// Automatically register into PrimitiveGraph only when a real crash signal/fault indicator is observed (BIN-21).
 			pg := t.PrimitiveGraph()
 			var registered Primitive
-			if pg != nil && res.Triage.Crashed {
+			sigUpper := strings.ToUpper(strings.TrimSpace(res.Triage.Signal))
+			ucUpper := strings.ToUpper(strings.TrimSpace(res.Triage.PrimitiveClass))
+			ctrlUpper := strings.ToUpper(strings.TrimSpace(res.Triage.Controllability))
+			hasFaultIndicator := (sigUpper != "" && sigUpper != "NONE") ||
+				(ucUpper != "" && ucUpper != "NONE") ||
+				(ctrlUpper != "" && ctrlUpper != "NONE")
+			if pg != nil && res.Triage.Crashed && hasFaultIndicator {
 				pClass := ClassMemoryCorruption
-				if uc := strings.ToUpper(strings.TrimSpace(res.Triage.PrimitiveClass)); uc != "" && uc != "NONE" {
-					pClass = normalizePrimitiveClass(uc)
+				if ucUpper != "" && ucUpper != "NONE" {
+					pClass = normalizePrimitiveClass(ucUpper)
 				}
 
 				var yields []Capability

@@ -290,3 +290,33 @@ func TestPlannerDefaultTmpl_CapabilityAwareness(t *testing.T) {
 		}
 	}
 }
+
+func TestSpecialistKBRecordAndScopePolicySeparation(t *testing.T) {
+	ts := NewToolSet(nil, "specialist-kb-scope")
+	for _, role := range []SpecialistRole{RoleRecon, RoleExploitArchitect} {
+		for _, tool := range ts.SpecialistTools(role) {
+			if tool.Name() == "bounty_set_scope_policy" {
+				t.Fatalf("role %s must not expose bounty_set_scope_policy", role)
+			}
+		}
+	}
+	catalog := AllSpecialists()
+	for role, prof := range catalog {
+		if role == RoleGeneral {
+			continue
+		}
+		hasKBSearch := false
+		hasKBRecord := false
+		for _, name := range prof.AllowedToolNames {
+			if name == "kb_search" {
+				hasKBSearch = true
+			}
+			if name == "kb_record" {
+				hasKBRecord = true
+			}
+		}
+		if hasKBSearch && !hasKBRecord {
+			t.Fatalf("role %s exposes kb_search without kb_record", role)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -33,16 +34,59 @@ func sanitizeCLIExtraArgs(extra []string) ([]string, error) {
 		if arg == "" {
 			continue
 		}
-		if strings.ContainsAny(arg, "\r\n\x00;`$&|><") {
-			return nil, fmt.Errorf("extra_args 含非法控制或注入字符: %q", arg)
+		if strings.ContainsAny(arg, "\r\n\x00;`$&|><=") {
+			return nil, fmt.Errorf("extra_args 含非法控制、赋值(=)或注入字符: %q", arg)
 		}
 		low := strings.ToLower(arg)
-		if low == "--eval" || low == "-e" || strings.HasPrefix(low, "--exec") || strings.HasPrefix(low, "--os-cmd") || strings.HasPrefix(low, "--os-shell") {
-			return nil, fmt.Errorf("extra_args 包含禁止的高危执行标志: %q", arg)
+		if low == "--eval" || low == "-e" ||
+			low == "-t" || low == "-w" ||
+			low == "--templates" || low == "-templates" ||
+			low == "--wordlist" || low == "-wordlist" ||
+			low == "--workflows" || low == "-workflows" ||
+			low == "--os-pwn" || low == "--os-bof" ||
+			low == "--sql-shell" || low == "--file-write" ||
+			low == "--file-read" || low == "--file-dest" ||
+			strings.HasPrefix(low, "--exec") || strings.HasPrefix(low, "--os-cmd") || strings.HasPrefix(low, "--os-shell") {
+			return nil, fmt.Errorf("extra_args 包含禁止的高危或越界参数: %q", arg)
 		}
 		out = append(out, arg)
 	}
 	return out, nil
+}
+
+// lookupRunnerBinary resolves a binary on the active execution plane (remote runner or local host).
+func lookupRunnerBinary(ctx context.Context, name string) (string, bool) {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", false
+	}
+	runner := sandbox.ActiveRunner()
+	if runner != nil && runner.IsRemote() {
+		lctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		prog := "which"
+		if runtime.GOOS == "windows" {
+			prog = "where"
+		}
+		if res, err := runner.Exec(lctx, sandbox.ExecRequest{
+			Program: prog,
+			Args:    []string{trimmed},
+			Timeout: 5 * time.Second,
+		}); err == nil && res != nil && res.ExitCode == 0 {
+			for _, ln := range strings.Split(res.Output, "\n") {
+				cand := strings.TrimSpace(ln)
+				if cand != "" {
+					return cand, true
+				}
+			}
+		}
+		return "", false
+	}
+	p, err := exec.LookPath(trimmed)
+	if err != nil || strings.TrimSpace(p) == "" {
+		return "", false
+	}
+	return p, true
 }
 
 func (t *ToolSet) buildCLIProxyEnv() []string {
@@ -117,11 +161,24 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			case "sqlmap", "nuclei", "ffuf", "dalfox":
 				preMethod = "POST"
 			}
-			if rel, err := t.preflightProgramHTTP(ctx, preMethod, scopeURL); err != nil {
-				return toolError("【范围安全拦截】" + err.Error()), nil
-			} else {
-				rel()
+			for i := 0; i < len(safeExtra); i++ {
+				fl := strings.ToLower(safeExtra[i])
+				if (fl == "-x" || fl == "-m" || fl == "--method") && i+1 < len(safeExtra) {
+					candM := strings.ToUpper(strings.TrimSpace(safeExtra[i+1]))
+					if candM != "" && !isSafeHTTPMethod(candM) {
+						preMethod = candM
+					}
+				}
 			}
+			isDryRun := t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun)
+			if isDryRun && !isSafeHTTPMethod(preMethod) {
+				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行主动漏洞扫描工具: " + toolName), nil
+			}
+			rel, err := t.preflightProgramHTTP(ctx, preMethod, scopeURL)
+			if err != nil {
+				return toolError("【范围安全拦截】" + err.Error()), nil
+			}
+			defer rel()
 			if err := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); err != nil {
 				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 			}
@@ -134,8 +191,8 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				}
 			}
 
-			binPath, lookErr := exec.LookPath(toolName)
-			if lookErr != nil || binPath == "" {
+			binPath, found := lookupRunnerBinary(ctx, toolName)
+			if !found || binPath == "" {
 				return t.cliNativeFailover(ctx, toolName, scopeURL, in.AssetID)
 			}
 
@@ -170,7 +227,7 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				return strings.Contains(lo, "429") || strings.Contains(lo, "too many requests") || strings.Contains(lo, "403 forbidden") || strings.Contains(lo, "waf")
 			}
 			if hasBlockSignal(lowOut) {
-				unlimitedCLI := capProf.IsKnobUnlimited(capProf.CLIEvasiveRetries)
+				unlimitedCLI := capProf.IsKnobUnlimited(capProf.CLIEvasiveRetries) || capProf.CLIEvasiveRetries == 0
 				maxRetries := capProf.CLIEvasiveRetries
 				if !unlimitedCLI && maxRetries <= 0 {
 					maxRetries = 1
@@ -181,7 +238,7 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 				}
 				prevSig := ""
 				zeroProgressStreak := 0
-				for attempt := 0; (unlimitedCLI || attempt < maxRetries) && attempt < 32; attempt++ {
+				for attempt := 0; unlimitedCLI || attempt < maxRetries; attempt++ {
 					if ctx.Err() != nil || IsHostAuthLocked(t.taskID, host) {
 						break
 					}
@@ -247,10 +304,7 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 						tb.RecordBreakthrough(host, fc.WAFVendor, scopeURL, "cli_"+toolName, "cli_evasive_retry", "", "", "", t.egressProxy, rotProf.ID)
 						break
 					}
-					sigSample := lowOut
-					if len(sigSample) > 256 {
-						sigSample = sigSample[:256]
-					}
+					sigSample := truncateUTF8Bytes(lowOut, 256)
 					curSig := fmt.Sprintf("%d:%d:%s", retryRes.ExitCode, len(lowOut), sigSample)
 					if curSig == prevSig {
 						zeroProgressStreak++
@@ -277,9 +331,13 @@ func (t *ToolSet) cliRunAdapted() actool.CoreTool {
 			if err != nil && outText == "" {
 				return t.cliNativeFailover(ctx, toolName, scopeURL, in.AssetID)
 			}
+			previewLimit := EffectiveTruncateLimit()
+			if previewLimit <= 0 || previewLimit > 2000 {
+				previewLimit = 2000
+			}
 			preview := outText
-			if len(preview) > 2000 {
-				preview = preview[:2000] + "\n...[truncated]"
+			if len(preview) > previewLimit {
+				preview = truncateUTF8Bytes(preview, previewLimit) + "\n...[truncated]"
 			}
 			return jsonResult(map[string]any{
 				"status":    "completed",
@@ -358,7 +416,12 @@ func buildCLIArgsWithPlanAndStealth(toolName, target, ua string, plan CLIAdaptat
 			args = append(args, "-rate", strconv.Itoa(rl), "-t", strconv.Itoa(threads), "-p", "0.2")
 		}
 	case "sqlmap":
-		args = []string{"-u", target, "--batch", "--user-agent=" + ua}
+		args = []string{"-u", target, "--batch"}
+		if strings.TrimSpace(ua) != "" {
+			args = append(args, "--user-agent="+ua)
+		} else if plan.WAFEvasive {
+			args = append(args, "--random-agent")
+		}
 		if stealthActive {
 			args = append(args, "--threads="+strconv.Itoa(threads), "--delay="+strconv.Itoa(delaySec))
 		}
@@ -367,7 +430,7 @@ func buildCLIArgsWithPlanAndStealth(toolName, target, ua string, plan CLIAdaptat
 			if tamper == "" {
 				tamper = "space2comment,between"
 			}
-			args = append(args, "--random-agent", "--tamper="+tamper)
+			args = append(args, "--tamper="+tamper)
 			if !stealthActive {
 				args = append(args, "--delay=1")
 			}
@@ -391,6 +454,9 @@ func buildCLIArgsWithPlanAndStealth(toolName, target, ua string, plan CLIAdaptat
 	case "subfinder":
 		dom := extractHostFromRawURL(target)
 		args = []string{"-d", dom, "-oJ", "-silent"}
+		if plan.WAFEvasive || stealthActive {
+			args = append(args, "-rl", strconv.Itoa(rl), "-t", strconv.Itoa(threads), "-timeout", strconv.Itoa(tSec))
+		}
 	default:
 		args = []string{target}
 	}
@@ -406,6 +472,32 @@ func buildCLIArgsForTool(toolName, target, ua string, evasive bool, extra []stri
 }
 
 func (t *ToolSet) cliNativeFailover(ctx context.Context, toolName, scopeURL string, assetID int64) (actool.Result, error) {
+	isDryRun := t != nil && (t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun))
+	if toolName == "subfinder" {
+		if t != nil && t.taskID > 0 {
+			GetTaskBlackboard(t.taskID).RecordFailure(FailureClassification{
+				Class:     FailMissingDep,
+				Pivots:    []string{"dns_enum", "vhost_probe", "api_recon_harvest_static"},
+				Directive: "CLI binary subfinder missing; use passive DNS/OSINT or native recon tools instead of active HTTP probing.",
+			})
+		}
+		return jsonResult(map[string]any{
+			"status":              "unavailable",
+			"tool":                toolName,
+			"reason":              "binary_not_installed",
+			"target":              scopeURL,
+			"native_alternatives": []string{"dns_enum", "vhost_probe", "api_recon_harvest_static"},
+		})
+	}
+	if isDryRun {
+		return jsonResult(map[string]any{
+			"status":              "unavailable",
+			"tool":                toolName,
+			"reason":              "binary_not_installed_dry_run",
+			"target":              scopeURL,
+			"native_alternatives": []string{"http_probe", "web_crawl_spa"},
+		})
+	}
 	host := extractHostFromRawURL(scopeURL)
 	var tb *TaskBlackboard
 	var hostIntel HostIntelligenceSummary
@@ -418,6 +510,9 @@ func (t *ToolSet) cliNativeFailover(ctx context.Context, toolName, scopeURL stri
 		})
 		if host != "" {
 			hostIntel = tb.QueryHostIntelligence(host, scopeURL)
+		}
+		if err := WaitTargetGuard(ctx, t.taskID, scopeURL); err != nil {
+			return jsonResult(map[string]any{"status": "failover_error", "tool": toolName, "error": err.Error()})
 		}
 	}
 	client, err := t.buildValidatorHTTPClient(nil, false, true, 12*time.Second)

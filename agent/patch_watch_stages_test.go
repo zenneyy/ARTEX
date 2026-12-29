@@ -123,6 +123,59 @@ func TestPD1ToPD6_EndToEndSecurityAndLoopGuarantees(t *testing.T) {
 	}
 }
 
+func TestPatchDrafting_SeparatesPathHeaderMutationsAndAddsDeserExtPayloads(t *testing.T) {
+	ts := NewToolSet(nil, "worker-patch")
+	pg := NewPrimitiveGraph()
+	ts.SetPrimitiveGraph(pg)
+	ctx := context.Background()
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"target_base_url": "https://acme.test",
+		"findings": []map[string]any{
+			{
+				"finding_kind":        "added_guard",
+				"domain_kind":         "api_schema",
+				"symbol_name":         "AdminHandler",
+				"route_or_entrypoint": "/api/admin/export",
+				"sink_class":          "DESER_XXE",
+			},
+			{
+				"finding_kind":        "new_sink_regression",
+				"domain_kind":         "browser_extension",
+				"symbol_name":         "onMessageExternal",
+				"route_or_entrypoint": "/ext/ipc",
+				"sink_class":          "EXT_IPC",
+			},
+		},
+	})
+	res, err := ts.patchDraftExploits().Call(ctx, reqBody, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("patch_draft_exploits failed: err=%v out=%s", err, res.Flatten())
+	}
+	var out struct {
+		DraftCount int            `json:"draft_count"`
+		Drafts     []ExploitDraft `json:"drafts"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("decode drafts: %v", err)
+	}
+	if out.DraftCount < 2 {
+		t.Fatalf("expected at least 2 drafts, got %d", out.DraftCount)
+	}
+	for _, d := range out.Drafts {
+		if d.DraftKind == "A_unpatched" {
+			if len(d.PathMutations) == 0 || len(d.HeaderMutations) == 0 {
+				t.Fatalf("expected separate path_mutations and header_mutations on Draft A, got %+v", d)
+			}
+			for _, p := range d.Payloads {
+				if strings.HasPrefix(p, "..;") {
+					t.Fatalf("path mutation leaked into query/body Payloads: %q", p)
+				}
+			}
+		}
+	}
+}
+
 func mustJSONBytes(v any) []byte {
 	b, _ := json.Marshal(v)
 	return b

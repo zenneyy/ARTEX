@@ -153,3 +153,17 @@ int parse_protocol_packet(const char *buf, int len) {
 		t.Errorf("expected custom_mutator_linked to be true")
 	}
 }
+
+func TestGrammarFuzz_PathPolicyConfinement(t *testing.T) {
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	ts := NewToolSet(nil, "worker-test")
+	ts.SetRunDir(workDir)
+	res, err := ts.fuzzGenerateGrammarCorpus().Call(context.Background(), json.RawMessage(`{"grammar":"json","out_dir":`+mustMarshalJSONString(outsideDir)+`}`), nil)
+	if err != nil {
+		t.Fatalf("Call failed: %v", err)
+	}
+	if !strings.Contains(res.Flatten(), "error") {
+		t.Fatalf("expected confinement error for out_dir outside runDir, got: %s", res.Flatten())
+	}
+}

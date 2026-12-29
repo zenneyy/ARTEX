@@ -69,11 +69,11 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				VulnClass string `json:"vuln_class"`
-				Target    string `json:"target"`
-				Port      int    `json:"port"`
-				Payload   string `json:"payload"`
-				Check     string `json:"check"`
+				VulnClass   string `json:"vuln_class"`
+				Target      string `json:"target"`
+				Port        int    `json:"port"`
+				Payload     string `json:"payload"`
+				Check       string `json:"check"`
 				OutDir      string `json:"out_dir"`
 				AssetID     int64  `json:"asset_id"`
 				Method      string `json:"method"`
@@ -84,15 +84,29 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			in.VulnClass = strings.TrimSpace(in.VulnClass)
+			in.Target = strings.TrimSpace(in.Target)
+			if in.VulnClass == "" || in.Target == "" {
+				return jsonResult(map[string]any{"error": "vuln_class and target are required"})
+			}
 
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace")
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			var pErr error
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
-			if in.Check == "" {
+			lowTarget := strings.ToLower(in.Target)
+			if in.Port == 0 && !strings.HasPrefix(lowTarget, "http://") && !strings.HasPrefix(lowTarget, "https://") {
+				if in.Target, pErr = t.resolveConfinedBinToolPath(ctx, in.Target, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			defaultOracleUsed := false
+			if strings.TrimSpace(in.Check) == "" {
 				in.Check = "len(response) > 0"
+				defaultOracleUsed = true
 			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "pov_builder.py")
@@ -131,20 +145,56 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 				PoVFile   string `json:"pov_file"`
 				Target    string `json:"target"`
 				VulnClass string `json:"vuln_class"`
+				Error     string `json:"error"`
 			}
 			if err := json.Unmarshal(out, &res); err != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid JSON from pov_builder: %v", err), "raw_output": string(out)})
+			}
+			if res.Status != "success" || strings.TrimSpace(res.PoVFile) == "" {
+				msg := res.Error
+				if msg == "" {
+					msg = fmt.Sprintf("pov_builder did not succeed (status=%q)", res.Status)
+				}
+				return jsonResult(map[string]any{"error": msg, "status": res.Status, "raw_output": string(out)})
 			}
 
-			// Automatically register weaponized PoV into PrimitiveGraph via t.persistPrimitive
+			// Collect upstream binary_dissector / rop_forge / heap_modeler context from PrimitiveGraph
+			var upstreamForgeCtx []map[string]any
+			if pg := t.PrimitiveGraph(); pg != nil {
+				for _, p := range pg.List() {
+					srcTool, _ := p.Context["source_tool"].(string)
+					switch srcTool {
+					case "forge_dissect_binary_crash", "forge_find_gadgets", "forge_model_heap_layout":
+						upstreamForgeCtx = append(upstreamForgeCtx, map[string]any{
+							"primitive_id": p.ID,
+							"source_tool":  srcTool,
+							"name":         p.Name,
+							"context":      p.Context,
+						})
+					}
+				}
+			}
+
+			// Synthesizing a PoV script does not execute or verify it yet: keep Confidence "observed"
+			// until sandbox_verify_pov / sandbox_verify_deterministic_pov confirms runtime success.
 			pClass := ClassCodeExecution
 			if strings.TrimSpace(in.VulnClass) != "" {
 				pClass = normalizePrimitiveClass(in.VulnClass)
 			}
+			ctxMap := map[string]any{
+				"pov_script":          res.PoVFile,
+				"target":              in.Target,
+				"port":                in.Port,
+				"default_oracle_used": defaultOracleUsed,
+				"source_tool":         "forge_synthesize_pov",
+			}
+			if len(upstreamForgeCtx) > 0 {
+				ctxMap["upstream_forge_context"] = upstreamForgeCtx
+			}
 			registered := t.persistPrimitive(in.AssetID, Primitive{
 				Class:      pClass,
 				Name:       fmt.Sprintf("Weaponized PoV: %s on %s", in.VulnClass, filepath.Base(in.Target)),
-				Confidence: "verified",
+				Confidence: "observed",
 				SourceNode: t.ownerNode,
 				AssetID:    in.AssetID,
 				Yields: []Capability{
@@ -154,18 +204,25 @@ func (t *ToolSet) forgeSynthesizePoV() actool.CoreTool {
 						Value: res.PoVFile,
 					},
 				},
-				Context: map[string]any{
-					"pov_script": res.PoVFile,
-					"target":     in.Target,
-					"port":       in.Port,
-				},
-			}, true)
+				Context: ctxMap,
+			}, false)
 
-			return jsonResult(map[string]any{
+			outMap := map[string]any{
 				"status":               res.Status,
 				"pov_file":             res.PoVFile,
+				"target":               in.Target,
+				"vuln_class":           in.VulnClass,
+				"default_oracle_used":  defaultOracleUsed,
+				"verification_status":  "unverified_synthesized_only",
 				"registered_primitive": registered,
-			})
+			}
+			if defaultOracleUsed {
+				outMap["oracle_warning"] = "check defaulted to weak 'len(response) > 0'; supply an explicit exploit assertion and confirm with sandbox_verify_pov / sandbox_verify_deterministic_pov"
+			}
+			if len(upstreamForgeCtx) > 0 {
+				outMap["upstream_forge_context"] = upstreamForgeCtx
+			}
+			return jsonResult(outMap)
 		},
 	)
 }
@@ -201,6 +258,12 @@ func (t *ToolSet) forgeFindGadgets() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			if in.Binary != "" {
+				var pErr error
+				if in.Binary, pErr = t.resolveConfinedBinToolPath(ctx, in.Binary, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "rop_forge.py")
 			var out []byte
@@ -226,7 +289,11 @@ func (t *ToolSet) forgeFindGadgets() actool.CoreTool {
 				if in.FindOffset != "" {
 					cmdArgs = append(cmdArgs, "--find-offset", in.FindOffset)
 				}
-				out, err = t.runTaskPythonTool(ctx, "", cmdArgs, nil)
+				workDir := t.defaultWorkPath("fuzz_workspace")
+				if in.Binary != "" {
+					workDir = filepath.Dir(in.Binary)
+				}
+				out, err = t.runTaskPythonTool(ctx, workDir, cmdArgs, nil)
 			}
 			if err != nil {
 				return jsonResult(map[string]any{
@@ -236,7 +303,33 @@ func (t *ToolSet) forgeFindGadgets() actool.CoreTool {
 			}
 
 			var res map[string]any
-			_ = json.Unmarshal(out, &res)
+			if uErr := json.Unmarshal(out, &res); uErr != nil || res == nil {
+				return jsonResult(map[string]any{
+					"error":  fmt.Sprintf("invalid JSON from rop_forge: %v", uErr),
+					"output": string(out),
+				})
+			}
+			if pg := t.PrimitiveGraph(); pg != nil {
+				if st, _ := res["status"].(string); st == "success" && (in.Binary != "" || res["offset"] != nil) {
+					t.persistPrimitive(0, Primitive{
+						Class:      ClassMemoryCorruption,
+						Name:       fmt.Sprintf("ROP/Cyclic Context (%s)", filepath.Base(in.Binary)),
+						Confidence: "inferred",
+						SourceNode: t.ownerNode,
+						Yields: []Capability{{
+							Type:  "ROP_GADGETS",
+							Key:   in.FindOffset,
+							Value: filepath.Base(in.Binary),
+						}},
+						Context: map[string]any{
+							"source_tool": "forge_find_gadgets",
+							"binary":      in.Binary,
+							"offset":      res["offset"],
+							"find_offset": in.FindOffset,
+						},
+					}, false)
+				}
+			}
 			return jsonResult(res)
 		},
 	)
@@ -263,8 +356,8 @@ func (t *ToolSet) forgeSolveConstraints() actool.CoreTool {
 					"description": "Bit-vector variable symbols with their bit-widths (e.g. 8, 16, 32, 64).",
 				},
 				"constraints": map[string]any{
-					"type": "array",
-					"items": map[string]any{"type": "string"},
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
 					"description": "Python/Z3 boolean expressions over the variables (e.g. [\"(x ^ 0x5a) == 0x22\", \"x + y == 0x100\"]).",
 				},
 				"solve_bad_chars": map[string]any{
@@ -284,11 +377,11 @@ func (t *ToolSet) forgeSolveConstraints() actool.CoreTool {
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				Variables      []map[string]any `json:"variables"`
-				Constraints    []string         `json:"constraints"`
-				SolveBadChars  bool             `json:"solve_bad_chars"`
-				Length         int              `json:"length"`
-				BadChars       []string         `json:"bad_chars"`
+				Variables     []map[string]any `json:"variables"`
+				Constraints   []string         `json:"constraints"`
+				SolveBadChars bool             `json:"solve_bad_chars"`
+				Length        int              `json:"length"`
+				BadChars      []string         `json:"bad_chars"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -316,7 +409,7 @@ func (t *ToolSet) forgeSolveConstraints() actool.CoreTool {
 				stdinBytes, _ = json.Marshal(payload)
 			}
 
-			out, err := t.runTaskPythonTool(ctx, "", cmdArgs, stdinBytes)
+			out, err := t.runTaskPythonTool(ctx, t.defaultWorkPath("fuzz_workspace"), cmdArgs, stdinBytes)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("SMT solver failed: %v", err),
@@ -362,14 +455,18 @@ func (t *ToolSet) forgeSynthesizeExploitLayout() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-			binPath := strings.TrimSpace(in.BinaryPath)
-			if !filepath.IsAbs(binPath) && t.runDir != "" {
-				binPath = filepath.Join(t.runDir, binPath)
+			var pErr error
+			binPath, pErr := t.resolveConfinedBinToolPath(ctx, in.BinaryPath, "", false)
+			if pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 			scriptPath := resolveSkillScript("skills", "forge", "scripts", "exploit_synth.py")
 			outDir := strings.TrimSpace(in.OutDir)
 			if outDir == "" {
-				outDir = t.runDir
+				outDir = t.defaultWorkPath("fuzz_workspace")
+			}
+			if outDir, pErr = t.resolveConfinedBinToolPath(ctx, outDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 			var out []byte
 			var err error

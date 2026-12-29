@@ -192,3 +192,55 @@ func TestForgeSolveConstraints_BadCharacters(t *testing.T) {
 		}
 	}
 }
+
+func TestForgeSynthesizePoV_TruthfulnessAndValidation(t *testing.T) {
+	ts := NewToolSet(nil, "worker-exploit-forge")
+	pg := NewPrimitiveGraph()
+	ts.SetPrimitiveGraph(pg)
+	tool := ts.forgeSynthesizePoV()
+	ctx := context.Background()
+
+	// 1. Missing target or vuln_class must fail cleanly
+	badRes, err := tool.Call(ctx, json.RawMessage(`{"vuln_class":"CODE_EXECUTION","target":""}`), nil)
+	if err != nil {
+		t.Fatalf("Call failed: %v", err)
+	}
+	if !strings.Contains(badRes.Flatten(), "required") {
+		t.Fatalf("expected error on absent target, got: %s", badRes.Flatten())
+	}
+
+	// 2. Seed upstream heap/ROP primitive and verify PoV synthesis stays unverified/observed
+	pg.Register(Primitive{
+		Class:      ClassMemoryCorruption,
+		Name:       "Upstream ROP Context",
+		Confidence: "inferred",
+		Context:    map[string]any{"source_tool": "forge_find_gadgets", "offset": 72},
+	})
+	tmpDir := t.TempDir()
+	inJSON, _ := json.Marshal(map[string]any{
+		"vuln_class": "CODE_EXECUTION",
+		"target":     "127.0.0.1",
+		"port":       9001,
+		"payload":    "AAAA",
+		"out_dir":    tmpDir,
+	})
+	res, err := tool.Call(ctx, inJSON, nil)
+	if err != nil {
+		t.Fatalf("Call failed: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("decode failed: %v", err)
+	}
+	if out["default_oracle_used"] != true || out["verification_status"] != "unverified_synthesized_only" {
+		t.Fatalf("expected truthfulness flags for defaulted check, got: %+v", out)
+	}
+	if _, hasUpstream := out["upstream_forge_context"]; !hasUpstream {
+		t.Fatalf("expected upstream_forge_context wired into forge_synthesize_pov, got: %+v", out)
+	}
+	for _, p := range pg.List() {
+		if p.Name == "Weaponized PoV: CODE_EXECUTION on 127.0.0.1" && p.Confidence == "verified" {
+			t.Fatalf("synthesized PoV must not be marked Confidence=verified before sandbox verification")
+		}
+	}
+}

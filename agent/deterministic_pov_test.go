@@ -6,7 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/guard"
 )
 
 func TestAgentDeterministicPoVTool(t *testing.T) {
@@ -142,5 +145,29 @@ func TestAgentAIxCCPackagerTool(t *testing.T) {
 
 	if !out.Success || out.PackageDir == "" || len(out.FilesCreated) < 4 {
 		t.Errorf("unexpected packager output: %+v", out)
+	}
+}
+
+func TestDeterministicPoV_PathPolicyAndMaxOutputBytes(t *testing.T) {
+	workDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsidePoV := filepath.Join(outsideDir, "outside.py")
+	_ = os.WriteFile(outsidePoV, []byte("import sys; sys.exit(0)\n"), 0o644)
+
+	ts := NewToolSet(nil, "worker-architect")
+	ts.SetRunDir(workDir)
+	pp := guard.DefaultTaskPathPolicy(workDir, workDir, "", "", "")
+	ctx := guard.WithPathPolicy(context.Background(), pp)
+
+	in, _ := json.Marshal(map[string]any{
+		"pov_script":    outsidePoV,
+		"target_binary": filepath.Join(workDir, "target"),
+	})
+	res, err := ts.sandboxVerifyDeterministicPoV().Call(ctx, in, nil)
+	if err != nil {
+		t.Fatalf("Call failed: %v", err)
+	}
+	if !strings.Contains(res.Flatten(), "error") {
+		t.Fatalf("expected PathPolicy confinement error for outside pov_script, got: %s", res.Flatten())
 	}
 }

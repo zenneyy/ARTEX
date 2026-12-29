@@ -232,3 +232,18 @@ exit 1`
 	}
 	return string(out), true
 }
+
+func TestBuildAuthCurlRejectsHeaderInjectionAndInvalidURLs(t *testing.T) {
+	if _, err := buildAuthCurl("https://t.example.com/x", "GET", "", "", authEntry{Token: "abc\r\nX-Evil: 1"}); err == nil {
+		t.Fatal("expected CR/LF in token to be rejected")
+	}
+	if _, err := buildAuthCurl("https://t.example.com/x", "GET", "", "", authEntry{Type: "cookie", Token: "sid=1\nX-Evil: 2"}); err == nil {
+		t.Fatal("expected LF in cookie token to be rejected")
+	}
+	if _, err := buildAuthCurl("-o/tmp/pwn", "GET", "", "", authEntry{Token: "tok"}); err == nil {
+		t.Fatal("expected flag-like URL to be rejected")
+	}
+	if _, err := buildAuthCurl("file:///etc/passwd", "GET", "", "", authEntry{Token: "tok"}); err == nil {
+		t.Fatal("expected non-http(s) URL to be rejected")
+	}
+}

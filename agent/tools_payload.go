@@ -10,9 +10,9 @@ import (
 	"os"
 	"strings"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/payload"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 type PayloadLabStore interface {
@@ -75,7 +75,6 @@ func (t *ToolSet) payloadGenerate() actool.CoreTool {
 			"template": str("模板 id，如 php-eval / ps1-iex"),
 			"params":   map[string]any{"type": "object", "description": "模板参数，如 {\"param\":\"c\"} 或 {\"url\":\"https://...\"}"},
 			"encoders": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选单层编码：base64 / hex / xor:<key>"},
-			"task_id":  idp("可选：绑定任务（默认当前任务）"),
 		}, "template"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if payloadLab == nil {
@@ -85,14 +84,9 @@ func (t *ToolSet) payloadGenerate() actool.CoreTool {
 				Template string            `json:"template"`
 				Params   map[string]string `json:"params"`
 				Encoders []string          `json:"encoders"`
-				TaskID   json.RawMessage   `json:"task_id"`
 			}
 			_ = json.Unmarshal(in, &a)
-			taskID := t.taskID
-			if id := pid(a.TaskID); id > 0 {
-				taskID = id
-			}
-			out, err := payloadLab.PayloadBuild(ctx, taskID, payload.BuildInput{
+			out, err := payloadLab.PayloadBuild(ctx, t.taskID, payload.BuildInput{
 				Template: a.Template, Params: a.Params, Encoders: a.Encoders,
 			})
 			if err != nil {
@@ -120,7 +114,7 @@ func (t *ToolSet) payloadScan() actool.CoreTool {
 			_ = json.Unmarshal(in, &a)
 			src := a.Source
 			if strings.TrimSpace(a.Path) != "" {
-				p, err := t.codeAuditResolve(a.Path)
+				p, err := t.codeAuditResolveWithContext(ctx, a.Path)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}

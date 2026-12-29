@@ -3,14 +3,18 @@ package agent
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,30 +27,30 @@ func TestWorkerTools_IncludesWebHunter(t *testing.T) {
 	tools := ts.WorkerTools()
 
 	expected := map[string]bool{
-		"web_crawl_spa":                 false,
-		"web_burp_status":               false,
-		"web_burp_proxy_history":        false,
-		"web_burp_websocket_history":    false,
-		"web_burp_send_repeater":        false,
-		"web_burp_send_intruder":        false,
-		"web_burp_active_scan":          false,
-		"web_burp_scan_status":          false,
+		"web_crawl_spa":                  false,
+		"web_burp_status":                false,
+		"web_burp_proxy_history":         false,
+		"web_burp_websocket_history":     false,
+		"web_burp_send_repeater":         false,
+		"web_burp_send_intruder":         false,
+		"web_burp_active_scan":           false,
+		"web_burp_scan_status":           false,
 		"web_burp_generate_collaborator": false,
-		"web_burp_poll_collaborator":    false,
-		"web_burp_get_issues":           false,
-		"web_burp_sync_scope":           false,
-		"web_burp_decode_encode":        false,
-		"web_burp_intruder_run":         false,
-		"web_burp_organizer":            false,
-		"web_burp_proxy_intercept":      false,
-		"web_burp_compare":              false,
-		"web_burp_analyze_tokens":       false,
-		"web_burp_list_bchecks":         false,
-		"web_burp_verify_issue":         false,
-		"web_burp_extract_principals":   false,
-		"web_burp_audit_jwt":            false,
-		"web_burp_audit_graphql_ws":     false,
-		"web_burp_coverage_sync":        false,
+		"web_burp_poll_collaborator":     false,
+		"web_burp_get_issues":            false,
+		"web_burp_sync_scope":            false,
+		"web_burp_decode_encode":         false,
+		"web_burp_intruder_run":          false,
+		"web_burp_organizer":             false,
+		"web_burp_proxy_intercept":       false,
+		"web_burp_compare":               false,
+		"web_burp_analyze_tokens":        false,
+		"web_burp_list_bchecks":          false,
+		"web_burp_verify_issue":          false,
+		"web_burp_extract_principals":    false,
+		"web_burp_audit_jwt":             false,
+		"web_burp_audit_graphql_ws":      false,
+		"web_burp_coverage_sync":         false,
 	}
 
 	for _, tool := range tools {
@@ -554,10 +558,248 @@ func TestWebHunter_PhaseCChainsOODAAndSyntheticEvidence(t *testing.T) {
 		t.Fatalf("expected verified + promoted primitive, got %s", res.Flatten())
 	}
 	updated, ok := pg.Get(prim.ID)
-	if !ok || updated.Confidence != "verified" {
-		t.Fatalf("expected primitive confidence promoted to verified, got %+v", updated)
+	if !ok || updated.Confidence != "verified" || updated.State != "active" {
+		t.Fatalf("expected primitive confidence=verified state=active, got %+v", updated)
 	}
 	if rec.recorded < 2 {
 		t.Fatalf("expected baseline + proof transcripts recorded into SyntheticTrafficRecorder, got %d", rec.recorded)
 	}
+}
+
+func TestWebHunter_PerTaskBurpCircuitBreakerIsolation(t *testing.T) {
+	tsA := NewToolSet(nil, "circuit-a")
+	tsA.taskID = 99101
+	tsB := NewToolSet(nil, "circuit-b")
+	tsB.taskID = 99102
+	t.Cleanup(func() {
+		resetBurpCircuitForTask(99101)
+		resetBurpCircuitForTask(99102)
+	})
+
+	tripBurpCircuit(tsA, "burp_status", "connection refused")
+	if !tsA.isBurpCircuitOpen() {
+		t.Fatalf("expected task A circuit to be open")
+	}
+	if tsB.isBurpCircuitOpen() {
+		t.Fatalf("task A tripping Burp circuit must not open task B circuit")
+	}
+	if isBurpCircuitOpen() {
+		t.Fatalf("task-scoped Burp circuit trip must not trip global circuit")
+	}
+
+	resetBurpCircuitForTask(99101)
+	if tsA.isBurpCircuitOpen() {
+		t.Fatalf("expected task A circuit to reset cleanly")
+	}
+}
+
+func TestWebHunter_ClassifyBurpIssueForGraph_Classes(t *testing.T) {
+	cases := []struct {
+		name string
+		want PrimitiveClass
+	}{
+		{"Cross-site scripting (reflected)", ClassXSS},
+		{"Stored XSS via comment", ClassXSS},
+		{"Web Cache Poisoning via X-Forwarded-Host", ClassCachePoisoning},
+		{"HTTP Request Smuggling CL.TE", ClassSmugglingDesync},
+		{"CRLF Response Splitting", ClassSmugglingDesync},
+		{"Coupon Race Condition", ClassRaceCondition},
+	}
+	for _, tc := range cases {
+		got, _, _ := classifyBurpIssueForGraph(tc.name, "https://example.com/app")
+		if got != tc.want {
+			t.Fatalf("classifyBurpIssueForGraph(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestWebHunter_TryUnifiedBurpFailover_SitemapWireAndTLSOptIn(t *testing.T) {
+	ts := NewToolSet(nil, "failover-test")
+	ts.taskID = 99103
+	rt := NewCRSRuntime(99103, nil)
+	ts.AttachCRSRuntime(rt)
+	t.Cleanup(func() {
+		rt.Close()
+		CleanupTaskBountyGovernor(99103)
+	})
+	_ = getOrInitTaskBountyGovernor(99103).SetPolicy(guard.BountyScopePolicy{
+		ProgramName:     "failover-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	})
+
+	rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: "http://127.0.0.1:8080/api/v1/users"})
+	rt.QueueEndpoint(CRSSeedEndpoint{Method: "POST", URL: "http://127.0.0.1:8080/api/v1/orders"})
+	rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: "http://127.0.0.1:8080/admin/health"})
+
+	smRes, ok := ts.tryUnifiedBurpFailover(context.Background(), "burp_get_sitemap", map[string]any{
+		"url_prefix": "http://127.0.0.1:8080/api/v1",
+		"limit":      float64(1),
+	})
+	if !ok {
+		t.Fatalf("expected burp_get_sitemap failover to succeed")
+	}
+	var smMap map[string]any
+	if err := json.Unmarshal([]byte(smRes.Flatten()), &smMap); err != nil {
+		t.Fatalf("invalid sitemap json: %v", err)
+	}
+	eps, _ := smMap["endpoints"].([]any)
+	if len(eps) != 1 || !strings.Contains(fmt.Sprint(eps[0]), "/api/v1/") {
+		t.Fatalf("expected url_prefix + limit=1 honored, got %+v", eps)
+	}
+
+	// Verify burp_send_repeater failover preserves raw_bytes_b64 + http_version
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	gotWire := make(chan string, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr != nil {
+			return
+		}
+		defer c.Close()
+		buf := make([]byte, 512)
+		n, _ := c.Read(buf)
+		gotWire <- string(buf[:n])
+		_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+	}()
+	tcpPort := ln.Addr().(*net.TCPAddr).Port
+	b64 := base64.StdEncoding.EncodeToString([]byte("POST /wire HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wire: kept\r\n\r\n"))
+	repRes, okRep := ts.tryUnifiedBurpFailover(context.Background(), "burp_send_repeater", map[string]any{
+		"target_host":   "127.0.0.1",
+		"target_port":   float64(tcpPort),
+		"use_https":     false,
+		"raw_bytes_b64": b64,
+		"http_version":  "1.1",
+	})
+	if !okRep {
+		t.Fatalf("expected burp_send_repeater raw_bytes_b64 failover to run")
+	}
+	if !strings.Contains(repRes.Flatten(), "artex_native_raw_wire_failover") {
+		t.Fatalf("expected raw wire engine, got %s", repRes.Flatten())
+	}
+	if !strings.Contains(<-gotWire, "X-Wire: kept") {
+		t.Fatalf("expected raw wire payload preserved")
+	}
+
+	// Verify TLS verification is strict by default and succeeds only with opt-in
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("tls-ok"))
+	}))
+	defer tlsSrv.Close()
+	tu, _ := url.Parse(tlsSrv.URL)
+	thost, tportStr, _ := net.SplitHostPort(tu.Host)
+	tport := 0
+	for _, ch := range tportStr {
+		tport = tport*10 + int(ch-'0')
+	}
+
+	strictRes, _ := ts.executeNativeRepeaterFailoverWithWire(context.Background(), "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "", thost, tport, true, "1.1")
+	if !strings.Contains(strictRes.Flatten(), `"error"`) {
+		t.Fatalf("expected self-signed TLS to fail without insecure opt-in, got %s", strictRes.Flatten())
+	}
+	optInRes, _ := ts.executeNativeRepeaterFailoverWithWire(withRepeaterInsecureTLS(context.Background(), true), "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", "", thost, tport, true, "1.1")
+	if !strings.Contains(optInRes.Flatten(), `"status_code":200`) {
+		t.Fatalf("expected self-signed TLS to succeed with insecure opt-in, got %s", optInRes.Flatten())
+	}
+}
+
+func TestWebHunter_ActiveScanFailover_DrainsCRSOver8AndCustomParams(t *testing.T) {
+	var mu sync.Mutex
+	hitPaths := map[string]bool{}
+	hitCustomParam := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hitPaths[r.Method+" "+r.URL.Path] = true
+		if r.URL.Path == "/ep10" && r.URL.Query().Get("custom_filter") != "" {
+			hitCustomParam = true
+		}
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	ts := NewToolSet(nil, "activescan-drain")
+	ts.taskID = 99104
+	rt := NewCRSRuntime(99104, nil)
+	ts.AttachCRSRuntime(rt)
+	t.Cleanup(func() {
+		rt.Close()
+		CleanupTaskBountyGovernor(99104)
+	})
+	_ = getOrInitTaskBountyGovernor(99104).SetPolicy(guard.BountyScopePolicy{
+		ProgramName:     "drain-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	})
+
+	for i := 1; i <= 10; i++ {
+		params := []string{"p"}
+		method := "GET"
+		if i == 10 {
+			params = []string{"custom_filter"}
+			method = "POST"
+		}
+		rt.QueueEndpoint(CRSSeedEndpoint{
+			Method: method,
+			URL:    fmt.Sprintf("%s/ep%d", srv.URL, i),
+			Params: params,
+		})
+	}
+
+	res, err := ts.executeNativeActiveScanFailover(context.Background(), srv.URL+"/primary", nil)
+	if err != nil {
+		t.Fatalf("executeNativeActiveScanFailover failed: %v", err)
+	}
+	var outMap map[string]any
+	if err := json.Unmarshal([]byte(res.Flatten()), &outMap); err != nil {
+		t.Fatalf("invalid json: %v (%s)", err, res.Flatten())
+	}
+	audited, _ := outMap["audited"].(float64)
+	if int(audited) < 11 {
+		t.Fatalf("expected >= 11 audited endpoints (1 primary + 10 CRS drained, no 8-URL cap), got %v (%s)", audited, res.Flatten())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !hitPaths["POST /ep10"] {
+		t.Fatalf("expected 10th CRS endpoint with POST method to be audited, hits=%v", hitPaths)
+	}
+	if !hitCustomParam {
+		t.Fatalf("expected custom_filter parameter on /ep10 to be probed instead of static q/id")
+	}
+	if len(rt.SnapshotEndpoints()) != 0 {
+		t.Fatalf("expected CRSRuntime endpoints to be drained, remaining=%d", len(rt.SnapshotEndpoints()))
+	}
+}
+
+func TestWebHunter_PlaywrightSlotReleasedBeforeCrawl(t *testing.T) {
+	ts := NewToolSet(nil, "pw-slot")
+	ts.taskID = 99105
+	ts.programMaxConcurrent = 1
+	t.Cleanup(func() { CleanupTaskBountyGovernor(99105) })
+	_ = getOrInitTaskBountyGovernor(99105).SetPolicy(guard.BountyScopePolicy{
+		ProgramName:     "pw-slot-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	})
+
+	rel, err := ts.preflightProgramHTTP(context.Background(), "GET", "http://127.0.0.1:8080/app")
+	if err != nil {
+		t.Fatalf("preflightProgramHTTP failed: %v", err)
+	}
+	rel()
+
+	// After release, another caller with maxConcurrent=1 must immediately acquire the slot without blocking.
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	rel2, err2 := ts.preflightProgramHTTP(ctx, "GET", "http://127.0.0.1:8080/app2")
+	if err2 != nil {
+		t.Fatalf("expected slot released and re-acquirable immediately: %v", err2)
+	}
+	rel2()
 }

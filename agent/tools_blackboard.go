@@ -38,7 +38,41 @@ func TriggerTaskBreakthrough(ctx context.Context, ts *db.ExplorationStore, as *d
 		if reason != "" {
 			summary += " Reason: " + reason
 		}
-		if intentID, created, derr := tmp.dispatchBlackboardIntent(summary, specialist, 0, ownerNode, 9); derr == nil && intentID > 0 {
+		var breakthroughAssetID int64
+		if ownerNode > 0 {
+			if ownerN, nerr := ts.GetNodeWithSources(ownerNode); nerr == nil && ownerN != nil {
+				for _, aid := range ownerN.Anchors {
+					if aid > 0 {
+						breakthroughAssetID = aid
+						break
+					}
+				}
+				if breakthroughAssetID == 0 && len(ownerN.Payload) > 0 {
+					var op struct {
+						AssetIDs []int64 `json:"asset_ids"`
+					}
+					if json.Unmarshal(ownerN.Payload, &op) == nil {
+						for _, aid := range op.AssetIDs {
+							if aid > 0 {
+								breakthroughAssetID = aid
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		if breakthroughAssetID == 0 {
+			if rt := PeekTaskCRSRuntime(taskID); rt != nil && rt.PG != nil {
+				for _, p := range rt.PG.List() {
+					if p.AssetID > 0 {
+						breakthroughAssetID = p.AssetID
+						break
+					}
+				}
+			}
+		}
+		if intentID, created, derr := tmp.dispatchBlackboardIntent(summary, specialist, breakthroughAssetID, ownerNode, 9); derr == nil && intentID > 0 {
 			res["dispatched_intent_id"] = intentID
 			res["intent_created"] = created
 			intentCreated = created
@@ -196,8 +230,12 @@ func classifyStaticSink(raw string) (plane string, sinkClass string, httpTemplat
 		return "http", "PROTOTYPE_POLLUTION", `{"__proto__":{"polluted":"artex"}}`
 	case strings.Contains(low, "send_file") || strings.Contains(low, "sendfile") || strings.Contains(low, "fs.readfile") || strings.Contains(low, "os.readfile") || strings.Contains(low, "os.open") || strings.Contains(low, "filepath") || strings.Contains(low, "file_get_contents"):
 		return "http", "TRAVERSAL", "../../../../../../etc/passwd"
-	case strings.Contains(low, "xml") || strings.Contains(low, "unmarshal") || strings.Contains(low, "pickle") || strings.Contains(low, "yaml") || strings.Contains(low, "objectinputstream") || strings.Contains(low, "unserialize") || strings.Contains(low, "readobject"):
+	case strings.Contains(low, "xml") || strings.Contains(low, "xxe") || strings.Contains(low, "saxparser") || strings.Contains(low, "domparser") || strings.Contains(low, "documentbuilder") || strings.Contains(low, "etree"):
 		return "http", "DESER_XXE", "<!DOCTYPE x [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><x>&xxe;</x>"
+	case strings.Contains(low, "yaml"):
+		return "http", "DESER", "!!python/object/apply:str ['artex_yaml_deser']"
+	case strings.Contains(low, "pickle") || strings.Contains(low, "unserialize") || strings.Contains(low, "objectinputstream") || strings.Contains(low, "readobject") || strings.Contains(low, "fastjson") || strings.Contains(low, "jackson") || strings.Contains(low, "unmarshal") || strings.Contains(low, "deser"):
+		return "http", "DESER", `{"@type":"java.net.Inet4Address","val":"__OAST_URL__"}`
 	case strings.Contains(low, "memcpy") || strings.Contains(low, "strcpy") || strings.Contains(low, "sprintf") || strings.Contains(low, "gets") || strings.Contains(low, "malloc") || strings.Contains(low, "free"):
 		return "binary", "MEMORY", ""
 	default:
@@ -231,9 +269,7 @@ func forwardStaticSinksToFuzzers(t *ToolSet, sourceTool string, patterns, sinks,
 		if raw == "" {
 			return
 		}
-		if len(raw) > 256 {
-			raw = raw[:256]
-		}
+		raw = truncateUTF8Bytes(raw, 256)
 		plane, sClass, httpTmpl := classifyStaticSink(raw)
 		if plane == "http" && httpTmpl != "" {
 			key := sClass + "|" + httpTmpl + "|" + raw
@@ -293,7 +329,10 @@ func forwardStaticSinksToFuzzers(t *ToolSet, sourceTool string, patterns, sinks,
 			count := 0
 			for i, bs := range binSeeds {
 				if i >= 8 {
-					break
+					if rt.QueueBinarySeed(bs) {
+						queuedBin++
+					}
+					continue
 				}
 				if _, err := rt.FuzzMgr.InjectSeed(sess.SessionID, bs.RawBytes, sourceTool); err == nil {
 					count++
@@ -345,52 +384,81 @@ func forwardStaticSinksToFuzzers(t *ToolSet, sourceTool string, patterns, sinks,
 			}
 		}
 	} else {
+		buildAPISeed := func(pathPart string, hs CRSSeedPayload) map[string]any {
+			tmpl := hs.Pattern
+			if tmpl == "" {
+				tmpl = "' OR 1=1--"
+			}
+			sinkClass := hs.SinkClass
+			if sinkClass == "" {
+				sinkClass = "SQLI"
+			}
+			method := httpMethodForSinkClass(sinkClass)
+			seed := map[string]any{
+				"method": method,
+				"path":   pathPart,
+			}
+			switch sinkClass {
+			case "SSRF":
+				seed["query"] = map[string]any{"url": "__OAST_URL__", "callback": "__OAST_URL__"}
+			case "TRAVERSAL":
+				seed["query"] = map[string]any{"file": tmpl, "path": tmpl}
+			case "DESER_XXE":
+				seed["headers"] = map[string]string{"Content-Type": "application/xml"}
+				seed["body"] = tmpl
+			case "DESER":
+				if strings.HasPrefix(strings.TrimSpace(tmpl), "!!") {
+					seed["headers"] = map[string]string{"Content-Type": "application/x-yaml"}
+					seed["body"] = tmpl
+				} else {
+					seed["headers"] = map[string]string{"Content-Type": "application/json"}
+					seed["body"] = tmpl
+				}
+			case "PROTOTYPE_POLLUTION":
+				seed["headers"] = map[string]string{"Content-Type": "application/json"}
+				seed["body"] = tmpl
+			default:
+				if method == "POST" {
+					seed["body"] = map[string]any{"input": tmpl, "cmd": tmpl, "query": tmpl}
+				} else {
+					seed["query"] = map[string]any{"input": tmpl, "q": tmpl}
+				}
+			}
+			return seed
+		}
+
+		seedTargets := epList
+		if len(seedTargets) == 0 {
+			seedTargets = []string{"/"}
+		}
+		seedsToSend := httpSeeds
+		if len(seedsToSend) == 0 {
+			seedsToSend = []CRSSeedPayload{{Kind: "http", SinkClass: "SQLI", Method: "POST", Pattern: "' OR 1=1--"}}
+		}
 		for _, sess := range rt.APIFuzzMgr.ListSessions() {
 			if !sess.IsRunning {
 				continue
 			}
 			count := 0
-			for i, ep := range epList {
-				if i >= 6 {
-					break
-				}
+			sent := 0
+			for _, ep := range seedTargets {
 				pathPart := ep
 				if !strings.HasPrefix(pathPart, "http") && !strings.HasPrefix(pathPart, "/") {
 					pathPart = "/" + pathPart
 				}
-				tmpl := "' OR 1=1--"
-				sinkClass := "SQLI"
-				if len(httpSeeds) > 0 {
-					hs := httpSeeds[i%len(httpSeeds)]
-					if hs.Pattern != "" {
-						tmpl = hs.Pattern
+				for _, hs := range seedsToSend {
+					if sent >= 24 {
+						hsCopy := hs
+						hsCopy.Path = pathPart
+						if rt.QueueHTTPSeed(hsCopy) {
+							queuedHTTP++
+						}
+						continue
 					}
-					if hs.SinkClass != "" {
-						sinkClass = hs.SinkClass
+					sent++
+					if err := rt.APIFuzzMgr.InjectSeed(sess.SessionID, buildAPISeed(pathPart, hs)); err == nil {
+						count++
 					}
-				}
-				method := httpMethodForSinkClass(sinkClass)
-				seed := map[string]any{
-					"method": method,
-					"path":   pathPart,
-				}
-				switch sinkClass {
-				case "SSRF":
-					seed["query"] = map[string]any{"url": "__OAST_URL__", "callback": "__OAST_URL__"}
-				case "TRAVERSAL":
-					seed["query"] = map[string]any{"file": tmpl, "path": tmpl}
-				case "DESER_XXE":
-					seed["headers"] = map[string]string{"Content-Type": "application/xml"}
-					seed["body"] = tmpl
-				default:
-					if method == "POST" {
-						seed["body"] = map[string]any{"input": tmpl, "cmd": tmpl, "query": tmpl}
-					} else {
-						seed["query"] = map[string]any{"input": tmpl, "q": tmpl}
-					}
-				}
-				if err := rt.APIFuzzMgr.InjectSeed(sess.SessionID, seed); err == nil {
-					count++
 				}
 			}
 			if count > 0 {
@@ -410,7 +478,7 @@ func forwardStaticSinksToFuzzers(t *ToolSet, sourceTool string, patterns, sinks,
 
 func httpMethodForSinkClass(sinkClass string) string {
 	switch sinkClass {
-	case "DESER_XXE", "CMDI", "SSTI", "SQLI":
+	case "DESER_XXE", "DESER", "XXE", "CMDI", "SSTI", "SQLI", "PROTOTYPE_POLLUTION", "UPLOAD":
 		return "POST"
 	default:
 		return "GET"
@@ -497,10 +565,7 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 			sp.Param = pm
 		}
 		if pl, ok := st.Context["payload"].(string); ok {
-			if len(pl) > 220 {
-				pl = pl[:220]
-			}
-			sp.PayloadHint = pl
+			sp.PayloadHint = truncateUTF8Bytes(pl, 220)
 		}
 		if at, ok := st.Context["header"].(string); ok {
 			sp.AuthTrick = at
@@ -578,12 +643,14 @@ func PromoteTaskExploitChain(ctx context.Context, pg *PrimitiveGraph, ts *db.Exp
 			capProf := EffectiveCapabilityProfile(taskID)
 			maxChainAttempts := capProf.ChainBridgeAttempts
 			chainUnlimited := capProf.IsKnobUnlimited(maxChainAttempts)
-			if chainUnlimited && capProf.Protection.UnlimitedStallCutoff > 0 {
-				maxChainAttempts = capProf.Protection.UnlimitedStallCutoff
-			} else if !chainUnlimited && maxChainAttempts <= 0 {
+			if !chainUnlimited && maxChainAttempts <= 0 {
 				maxChainAttempts = 1
 			}
-			if (!chainUnlimited || capProf.Protection.UnlimitedStallCutoff > 0) && finishedAttempts >= maxChainAttempts && lastFinished != nil {
+			stalledUnlimited := false
+			if chainUnlimited && capProf.Protection.UnlimitedStallCutoff > 0 {
+				stalledUnlimited = tb.StagnationInfo().ConsecutiveStagnantRounds >= capProf.Protection.UnlimitedStallCutoff
+			}
+			if ((!chainUnlimited && finishedAttempts >= maxChainAttempts) || stalledUnlimited) && lastFinished != nil {
 				tb.MarkChainSettled(matchedChain.GoalPrimitive.ID)
 				pg.UpdateState(matchedChain.GoalPrimitive.ID, "consumed")
 				return map[string]any{
@@ -817,10 +884,12 @@ func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.Expl
 	capProf := EffectiveCapabilityProfile(taskID)
 	maxBridgeAttempts := capProf.ChainBridgeAttempts
 	bridgeUnlimited := capProf.IsKnobUnlimited(maxBridgeAttempts)
-	if bridgeUnlimited && capProf.Protection.UnlimitedStallCutoff > 0 {
-		maxBridgeAttempts = capProf.Protection.UnlimitedStallCutoff
-	} else if !bridgeUnlimited && maxBridgeAttempts <= 0 {
+	if !bridgeUnlimited && maxBridgeAttempts <= 0 {
 		maxBridgeAttempts = 1
+	}
+	stalledUnlimited := false
+	if bridgeUnlimited && capProf.Protection.UnlimitedStallCutoff > 0 {
+		stalledUnlimited = tb.StagnationInfo().ConsecutiveStagnantRounds >= capProf.Protection.UnlimitedStallCutoff
 	}
 	var existing []*db.Node
 	if ts != nil {
@@ -851,7 +920,7 @@ func BridgeIncompleteChains(ctx context.Context, pg *PrimitiveGraph, ts *db.Expl
 			"plan":              planText,
 			"attempt":           attempts + 1,
 		}
-		if (!bridgeUnlimited || capProf.Protection.UnlimitedStallCutoff > 0) && len(existing) > 0 && attempts >= maxBridgeAttempts {
+		if (!bridgeUnlimited && len(existing) > 0 && attempts >= maxBridgeAttempts) || stalledUnlimited {
 			item["status"] = "already_attempted"
 			results = append(results, item)
 			continue

@@ -1,13 +1,14 @@
-﻿package agent
+package agent
 
 import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
 	"testing"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func kbToolResultText(t *testing.T, res actool.Result) string {
@@ -22,10 +23,12 @@ func kbToolResultText(t *testing.T, res actool.Result) string {
 }
 
 type fakeKBStore struct {
+	mu         sync.Mutex
 	lastQuery  db.KBSearchQuery
 	searchHits []*db.KBSearchHit
 	entry      *db.KBEntry
 	marked     int64
+	learned    []db.KBEntryInput
 	err        error
 }
 
@@ -50,6 +53,16 @@ func (f *fakeKBStore) MarkUsed(id int64) error {
 	}
 	f.marked = id
 	return nil
+}
+
+func (f *fakeKBStore) UpsertLearned(in db.KBEntryInput) (*db.KBEntry, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, false, f.err
+	}
+	f.learned = append(f.learned, in)
+	return &db.KBEntry{ID: int64(len(f.learned)), Title: in.Title}, true, nil
 }
 
 func withFakeKB(t *testing.T, f *fakeKBStore) {
@@ -176,10 +189,66 @@ func TestKBToolsBoundToAllRoles(t *testing.T) {
 		for _, tl := range tools {
 			found[tl.Name()] = true
 		}
-		for _, want := range []string{"kb_search", "kb_get", "kb_mark_used"} {
+		for _, want := range []string{"kb_search", "kb_get", "kb_mark_used", "kb_record"} {
 			if !found[want] {
 				t.Fatalf("%s 缺少工具 %s", name, want)
 			}
 		}
+	}
+}
+
+func TestKBRecordAndAsyncDedup(t *testing.T) {
+	f := &fakeKBStore{}
+	withFakeKB(t, f)
+	resetKBDedupForTest()
+	t.Cleanup(resetKBDedupForTest)
+
+	in := KBTechniqueInput{
+		VulnClass: "AUTH_BYPASS",
+		Product:   "Nacos",
+		Title:     "Nacos filter bypass",
+		Detail:    "Append ;/ to bypass auth filter",
+		Source:    "finding",
+	}
+	queued1, key1 := RecordKBTechniqueAsync(in)
+	queued2, key2 := RecordKBTechniqueAsync(in)
+	if !queued1 {
+		t.Fatal("expected first RecordKBTechniqueAsync call to queue")
+	}
+	if queued2 || key1 == "" || key1 != key2 {
+		t.Fatalf("expected second identical technique to dedup: queued2=%v key1=%q key2=%q", queued2, key1, key2)
+	}
+	if err := flushKBAsyncForTest(context.Background()); err != nil {
+		t.Fatalf("flushKBAsyncForTest failed: %v", err)
+	}
+	f.mu.Lock()
+	gotLearned1 := len(f.learned)
+	f.mu.Unlock()
+	if gotLearned1 != 1 {
+		t.Fatalf("expected 1 persisted learned entry, got %d", gotLearned1)
+	}
+
+	ts := NewToolSet(nil, "worker")
+	payload, _ := json.Marshal(map[string]any{
+		"vuln_class": "SQLI",
+		"product":    "CustomAPI",
+		"title":      "Union select filter bypass",
+		"detail":     "Inline comment /**/ bypasses keyword filter",
+	})
+	res, err := ts.kbRecord().Call(context.Background(), payload, nil)
+	if err != nil {
+		t.Fatalf("kb_record Call error: %v", err)
+	}
+	if res.IsError {
+		t.Fatalf("kb_record unexpected error: %s", res.Flatten())
+	}
+	if err := flushKBAsyncForTest(context.Background()); err != nil {
+		t.Fatalf("flushKBAsyncForTest 2nd failed: %v", err)
+	}
+	f.mu.Lock()
+	gotLearned2 := len(f.learned)
+	f.mu.Unlock()
+	if gotLearned2 != 2 {
+		t.Fatalf("expected kb_record to persist 2nd entry, got %d", gotLearned2)
 	}
 }

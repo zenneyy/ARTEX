@@ -1,13 +1,16 @@
-﻿package agent
+package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/guard"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // ArtifactRecorder 由 host（server）实现：校验路径边界与限额、复制到任务附件
@@ -94,14 +97,29 @@ func (t *ToolSet) saveEvidence() actool.CoreTool {
 			if t.runDir == "" {
 				return actool.Errorf("save_evidence 需要当前运行目录（内部未注入）"), nil
 			}
+			if strings.TrimSpace(a.Path) == "" {
+				return actool.Errorf("path 必填"), nil
+			}
+			if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+				if reason, blocked := pp.ValidatePath(strings.TrimSpace(a.Path), t.runDir, false); blocked {
+					return actool.Errorf("路径策略拦截: " + reason), nil
+				}
+			}
+			maxField := EffectiveMaxFieldBytes()
+			a.Name = truncateUTF8Bytes(strings.TrimSpace(a.Name), maxField)
+			a.Note = truncateUTF8Bytes(strings.TrimSpace(a.Note), maxField)
+			a.SourceURL = truncateUTF8Bytes(strings.TrimSpace(a.SourceURL), maxField)
 			rec, err := t.artifactRecorder.RecordArtifact(t.taskID, a.FindingID, t.runDir, a.Path, a.Name, a.Kind, a.SourceURL, a.Note)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			out, _ := json.Marshal(map[string]any{
+			out, merr := json.Marshal(map[string]any{
 				"artifact_id": rec.ID, "name": rec.Name, "kind": rec.Kind,
 				"size_bytes": rec.SizeBytes, "note": rec.Note,
 			})
+			if merr != nil {
+				return actool.Errorf(merr.Error()), nil
+			}
 			return actool.Text(fmt.Sprintf("evidence saved: artifact %d\n%s\n报告撰写时可用 ![说明](artifact:%d) 引用这张图。", rec.ID, out, rec.ID)), nil
 		})
 }
@@ -117,7 +135,11 @@ func (t *ToolSet) listArtifacts() actool.CoreTool {
 			var a struct {
 				FindingID int64 `json:"finding_id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if len(bytes.TrimSpace(in)) > 0 {
+				if err := json.Unmarshal(in, &a); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+			}
 			taskID := t.taskID
 			if taskID <= 0 && a.FindingID > 0 && FindingTaskID != nil {
 				if tid, err := FindingTaskID(a.FindingID); err == nil && tid != "" {
@@ -138,7 +160,6 @@ func (t *ToolSet) listArtifacts() actool.CoreTool {
 				qc, qb, qmc, qmb := TaskArtifactQuota(fmt.Sprint(taskID))
 				payload["quota"] = map[string]any{"count": qc, "bytes": qb, "max_count": qmc, "max_bytes": qmb}
 			}
-			out, _ := json.Marshal(payload)
-			return actool.Text(string(out)), nil
+			return jsonResult(payload)
 		})
 }

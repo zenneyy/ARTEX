@@ -320,14 +320,14 @@ func (t *ToolSet) webTestAuthMatrix() actool.CoreTool {
 						},
 					},
 					Context: map[string]any{
-						"vulnerability": f.Vulnerability,
-						"severity":      f.Severity,
-						"endpoint":      f.Endpoint,
-							"resolved_url":      f.ResolvedURL,
-							"method":            f.Method,
-							"owner_role":        f.OwnerRole,
-							"attacker_role":     f.AttackerRole,
-							"status_code":       f.StatusCode,
+						"vulnerability":     f.Vulnerability,
+						"severity":          f.Severity,
+						"endpoint":          f.Endpoint,
+						"resolved_url":      f.ResolvedURL,
+						"method":            f.Method,
+						"owner_role":        f.OwnerRole,
+						"attacker_role":     f.AttackerRole,
+						"status_code":       f.StatusCode,
 						"description":       f.Description,
 						"curl_reproduction": f.CurlReproduction,
 					},
@@ -439,9 +439,8 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-			explicitRaceAllowed := t.programProfile != nil && (t.programProfile.AllowRace || t.EffectiveExploitationMode() == db.ExploitationModeMaximumDestructive)
-			if t.programProfile != nil && !explicitRaceAllowed {
-				return jsonResult(map[string]any{"error": "Program Profile 未开启 allow_race（或 maximum_destructive），拒绝执行并发竞态验证"})
+			if t.ResolvePostExPosture() == PostExBlockedDryRun {
+				return jsonResult(map[string]any{"error": "dry-run 模式禁止执行并发竞态验证"})
 			}
 			if in.Method == "" {
 				in.Method = "POST"
@@ -458,27 +457,64 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 				}
 				relV()
 			}
-			if in.Concurrency <= 0 {
-				in.Concurrency = 10
-			}
+			explicitProgramRace := (t.programProfile != nil && t.programProfile.AllowRace) ||
+				t.EffectiveExploitationMode() == db.ExploitationModeMaximumDestructive
 			capProf := EffectiveCapabilityProfile(t.taskID)
-			if capProf.StealthSuppressBrute {
-				if capProf.StealthMaxConcurrent <= 1 && !explicitRaceAllowed {
-					return jsonResult(map[string]any{
-						"status": "stealth_suppressed",
-						"error":  "Stealth Mode (strict) 抑制高频并发竞态脉冲（仅允许低噪序列验证；如需并发压测请开启 Program Profile allow_race 或切至 balanced/off）。",
-					})
+			if capProf.StealthMaxConcurrent > 0 && capProf.StealthSuppressBrute && capProf.StealthMaxConcurrent <= 1 && !explicitProgramRace {
+				return jsonResult(map[string]any{
+					"status": "stealth_suppressed",
+					"error":  "Stealth Mode (strict) 抑制高频并发竞态脉冲（仅允许低噪序列验证；如需并发压测请开启 Program Profile allow_race 或切至 balanced/off）。",
+				})
+			}
+			if t.programProfile != nil {
+				if !explicitProgramRace {
+					return jsonResult(map[string]any{"error": "Program Profile 未开启 allow_race（或 maximum_destructive），拒绝执行并发竞态验证"})
 				}
+			} else {
+				posture := t.ResolvePostExPosture()
+				if t.EffectiveExploitationMode() != db.ExploitationModeMaximumDestructive && posture != PostExFullAuthorized {
+					return jsonResult(map[string]any{"error": "当前受限众测策略未开启 maximum_destructive 或完整授权测试模式，拒绝执行高并发竞态验证"})
+				}
+			}
+			if in.Concurrency <= 0 {
+				switch {
+				case capProf.IsUnlimited:
+					in.Concurrency = 20
+				case capProf.Level > 0 && capProf.Level <= 4:
+					in.Concurrency = 4
+				case capProf.Level > 0 && capProf.Level <= 12:
+					in.Concurrency = 8
+				default:
+					in.Concurrency = 10
+				}
+			}
+			if !capProf.IsUnlimited {
+				maxCap := 64
+				if capProf.Level > 0 && capProf.Level <= 4 {
+					maxCap = 8
+				} else if capProf.Level > 0 && capProf.Level <= 12 {
+					maxCap = 16
+				} else if capProf.EgressRotationsBurst > 0 && capProf.EgressRotationsBurst < maxCap {
+					maxCap = max(capProf.EgressRotationsBurst, 10)
+				}
+				if in.Concurrency > maxCap {
+					in.Concurrency = maxCap
+				}
+			}
+			if capProf.StealthMaxConcurrent > 0 {
 				effRaceConc := capProf.StealthMaxConcurrent
-				if explicitRaceAllowed && effRaceConc < 2 {
+				if explicitProgramRace && effRaceConc < 2 {
 					effRaceConc = 2
-					if t.programProfile.MaxConcurrent >= 2 && t.programProfile.MaxConcurrent <= 3 {
+					if t.programProfile != nil && t.programProfile.MaxConcurrent >= 2 && t.programProfile.MaxConcurrent <= 3 {
 						effRaceConc = t.programProfile.MaxConcurrent
 					}
 				}
 				if in.Concurrency > effRaceConc {
 					in.Concurrency = effRaceConc
 				}
+			}
+			if t.programMaxConcurrent > 0 && in.Concurrency > t.programMaxConcurrent {
+				in.Concurrency = t.programMaxConcurrent
 			}
 			if in.ExpectedSuccess <= 0 {
 				in.ExpectedSuccess = 1
@@ -587,15 +623,15 @@ func (t *ToolSet) webTestRaceCondition() actool.CoreTool {
 						},
 					},
 					Context: map[string]any{
-						"vulnerability":     report.Summary.VulnerabilityType,
-						"severity":          report.Summary.Severity,
-						"description":       report.Summary.Description,
-						"url":               in.URL,
-						"method":            in.Method,
-						"success_count":     report.Summary.SuccessCount,
-						"expected_success":  in.ExpectedSuccess,
-						"concurrency":       in.Concurrency,
-						"arrival_spread_ms": report.Summary.ArrivalSpreadMS,
+						"vulnerability":       report.Summary.VulnerabilityType,
+						"severity":            report.Summary.Severity,
+						"description":         report.Summary.Description,
+						"url":                 in.URL,
+						"method":              in.Method,
+						"success_count":       report.Summary.SuccessCount,
+						"expected_success":    in.ExpectedSuccess,
+						"concurrency":         in.Concurrency,
+						"arrival_spread_ms":   report.Summary.ArrivalSpreadMS,
 						"status_distribution": report.Summary.StatusDistribution,
 					},
 				}, true)
@@ -727,7 +763,7 @@ func (t *ToolSet) webAuditEndpointAccess() actool.CoreTool {
 			if t.strictDNSEnabled() {
 				args = append(args, "--strict-dns")
 			}
-			out, err := t.runTaskPythonTool(ctx, filepath.Dir(reportFile), args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(reportFile), args, nil, 120*time.Second, 4)
 			if err != nil {
 				if t.taskID > 0 {
 					fc := ClassifyFailure(0, nil, err.Error()+" "+string(out))
@@ -770,9 +806,9 @@ func (t *ToolSet) webAuditEndpointAccess() actool.CoreTool {
 							{Type: "ACCESS", Key: "AUTHORIZATION_BYPASS", Value: fmt.Sprintf("%s %s", meth, ep)},
 						},
 						Context: map[string]any{
-							"url":      in.URL,
-							"method":   meth,
-							"finding":  fm,
+							"url":     in.URL,
+							"method":  meth,
+							"finding": fm,
 						},
 					}, true)
 					regPrims = append(regPrims, prim)

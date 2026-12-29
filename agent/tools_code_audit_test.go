@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"context"
@@ -451,5 +451,82 @@ func TestParseAuditUnifiedDiffKeepsSQLCommentRemoval(t *testing.T) {
 	}
 	if len(got.Added) != 0 || len(got.Files) != 1 || got.Files[0] != "db/init.sql" {
 		t.Fatalf("files=%v added=%+v", got.Files, got.Added)
+	}
+}
+
+func TestCodeAuditWave2B_CargoTomlSiblingVariantsRecursiveTraceAndCRS(t *testing.T) {
+	ts := codeAuditToolSet(t, map[string]string{
+		"Cargo.toml": "[dependencies]\naxum = \"0.7\"\n",
+		"src/A.java": "class A {\n    void run(String c) throws Exception {\n        Runtime.getRuntime().exec(c);\n    }\n    void sibling(String d) throws Exception {\n        Runtime.getRuntime().exec(d);\n    }\n}\n",
+		"src/rec.go": "package main\n\nimport \"os/exec\"\n\nfunc Recurse(n int, cmd string) {\n\tif n > 0 {\n\t\tRecurse(n-1, cmd)\n\t\treturn\n\t}\n\texec.Command(cmd)\n}\n",
+	})
+	pg := NewPrimitiveGraph()
+	ts.SetPrimitiveGraph(pg)
+	rt := GetTaskCRSRuntime(998801, nil)
+	defer CloseTaskCRSRuntime(998801)
+	ts.taskID = 998801
+	ts.AttachCRSRuntime(rt)
+
+	// 1. Cargo.toml lowercase manifest matching in repo_map
+	rmRes, err := ts.repoMap().Call(context.Background(), json.RawMessage(`{"dir":"code"}`), nil)
+	if err != nil || rmRes.IsError {
+		t.Fatalf("repo_map failed: err=%v out=%s", err, rmRes.Flatten())
+	}
+	if !strings.Contains(rmRes.Flatten(), "Axum") {
+		t.Fatalf("expected Cargo.toml -> Axum detection, got: %s", rmRes.Flatten())
+	}
+
+	// 2. taint_spec uses artex- prefix (never pojun-) and emits typed CRSSeedPayload + Primitive
+	spRes, err := ts.taintSpec().Call(context.Background(), json.RawMessage(`{"language":"java","preset":"java-cmd"}`), nil)
+	if err != nil || spRes.IsError {
+		t.Fatalf("taint_spec failed: err=%v out=%s", err, spRes.Flatten())
+	}
+	if strings.Contains(spRes.Flatten(), "pojun-") {
+		t.Fatalf("taint_spec must not use pojun- branding: %s", spRes.Flatten())
+	}
+	if !strings.Contains(spRes.Flatten(), "artex-java-") {
+		t.Fatalf("expected artex-java- rule_id, got: %s", spRes.Flatten())
+	}
+	if len(pg.List()) == 0 {
+		t.Fatalf("expected taint_spec to register candidate Primitive")
+	}
+
+	// 3. patch_variants includes sibling lines inside the modified file itself
+	diff := "--- a/src/A.java\n+++ b/src/A.java\n@@ -2,3 +2,3 @@ class A {\n     void run(String c) throws Exception {\n-        Runtime.getRuntime().exec(c);\n+        safe(c);\n     }\n }\n"
+	pvIn, _ := json.Marshal(map[string]any{"dir": "code", "diff": diff})
+	pvRes, err := ts.patchVariants().Call(context.Background(), pvIn, nil)
+	if err != nil || pvRes.IsError {
+		t.Fatalf("patch_variants failed: err=%v out=%s", err, pvRes.Flatten())
+	}
+	if !strings.Contains(pvRes.Flatten(), "src/A.java") || !strings.Contains(pvRes.Flatten(), "exec(d)") {
+		t.Fatalf("expected sibling call site in modified file src/A.java, got: %s", pvRes.Flatten())
+	}
+
+	// 4. code_trace single-pass supports recursive self-calls
+	ctIn := json.RawMessage(`{"dir":"code","sink":"exec\\.Command","source":"Recurse","max_depth":3}`)
+	ctRes, err := ts.codeTrace().Call(context.Background(), ctIn, nil)
+	if err != nil || ctRes.IsError {
+		t.Fatalf("code_trace failed: err=%v out=%s", err, ctRes.Flatten())
+	}
+	var ctOut struct {
+		Paths []struct {
+			Nodes []struct {
+				Func string `json:"func"`
+				Line int    `json:"line"`
+			} `json:"nodes"`
+		} `json:"paths"`
+	}
+	if err := json.Unmarshal([]byte(ctRes.Flatten()), &ctOut); err != nil {
+		t.Fatalf("decode code_trace: %v", err)
+	}
+	foundSelf := false
+	for _, p := range ctOut.Paths {
+		if len(p.Nodes) >= 2 && p.Nodes[0].Func == "Recurse" && p.Nodes[1].Func == "Recurse" {
+			foundSelf = true
+			break
+		}
+	}
+	if !foundSelf {
+		t.Fatalf("expected recursive self-call path in code_trace, got: %s", ctRes.Flatten())
 	}
 }

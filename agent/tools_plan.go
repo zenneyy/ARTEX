@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // 规划纠偏（S2 下放自内部版 tools_plan.go）：任务绑定会话的只读+控制面工具集。
@@ -55,10 +55,17 @@ func (t *ToolSet) setIntentPriorityTool() actool.CoreTool {
 				Priority int             `json:"priority"`
 				Reason   string          `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if trimmed := strings.TrimSpace(string(in)); trimmed != "" {
+				if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
+					return actool.Errorf("参数解析失败: " + err.Error()), nil
+				}
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
+			}
+			if a.Priority < 0 || a.Priority > 10 {
+				return actool.Errorf("priority 必须在 0-10 之间"), nil
 			}
 			n, err := t.ts.GetNode(id)
 			if err != nil || n == nil || n.Kind != db.KindIntent {
@@ -71,7 +78,7 @@ func (t *ToolSet) setIntentPriorityTool() actool.CoreTool {
 			if !ok {
 				return actool.Errorf(fmt.Sprintf("意图 %d 当前状态为 %s：只有 open/running/paused 的意图可以调整优先级", id, n.State)), nil
 			}
-			reason := strings.TrimSpace(a.Reason)
+			reason := truncateUTF8Bytes(strings.TrimSpace(a.Reason), EffectiveMaxFieldBytes())
 			t.planChangeActivity(id, "set_intent_priority", fmt.Sprintf("意图 #%d 优先级调整为 %d%s", id, a.Priority, planReasonSuffix(reason)))
 			return actool.Text(fmt.Sprintf("已将意图 %d 的优先级调整为 %d。", id, a.Priority)), nil
 		})
@@ -99,7 +106,11 @@ func (t *ToolSet) pauseIntentTool() actool.CoreTool {
 				IntentID json.RawMessage `json:"intent_id"`
 				Reason   string          `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if trimmed := strings.TrimSpace(string(in)); trimmed != "" {
+				if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
+					return actool.Errorf("参数解析失败: " + err.Error()), nil
+				}
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
@@ -124,7 +135,7 @@ func (t *ToolSet) pauseIntentTool() actool.CoreTool {
 			if !ok {
 				return actool.Errorf(fmt.Sprintf("意图 %d 状态已变化，暂停未生效（可能刚被领取）", id)), nil
 			}
-			t.planChangeActivity(id, "pause_intent", "暂停意图 #"+strconv.FormatInt(id, 10)+planReasonSuffix(strings.TrimSpace(a.Reason)))
+			t.planChangeActivity(id, "pause_intent", "暂停意图 #"+strconv.FormatInt(id, 10)+planReasonSuffix(truncateUTF8Bytes(strings.TrimSpace(a.Reason), EffectiveMaxFieldBytes())))
 			return actool.Text(fmt.Sprintf("已暂停意图 %d。", id)), nil
 		})
 }
@@ -141,7 +152,11 @@ func (t *ToolSet) resumeIntentTool() actool.CoreTool {
 				IntentID json.RawMessage `json:"intent_id"`
 				Reason   string          `json:"reason"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if trimmed := strings.TrimSpace(string(in)); trimmed != "" {
+				if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
+					return actool.Errorf("参数解析失败: " + err.Error()), nil
+				}
+			}
 			id := pid(a.IntentID)
 			if id <= 0 {
 				return actool.Errorf("intent_id 必填"), nil
@@ -160,7 +175,7 @@ func (t *ToolSet) resumeIntentTool() actool.CoreTool {
 			if !ok {
 				return actool.Errorf(fmt.Sprintf("意图 %d 状态已变化，恢复未生效", id)), nil
 			}
-			t.planChangeActivity(id, "resume_intent", "恢复意图 #"+strconv.FormatInt(id, 10)+planReasonSuffix(strings.TrimSpace(a.Reason)))
+			t.planChangeActivity(id, "resume_intent", "恢复意图 #"+strconv.FormatInt(id, 10)+planReasonSuffix(truncateUTF8Bytes(strings.TrimSpace(a.Reason), EffectiveMaxFieldBytes())))
 			return actool.Text(fmt.Sprintf("已恢复意图 %d，等待调度领取。", id)), nil
 		})
 }
@@ -186,25 +201,31 @@ func (t *ToolSet) proposeIntentTool() actool.CoreTool {
 				Priority        int     `json:"priority"`
 				AssetIDs        []int64 `json:"asset_ids"`
 			}
-			_ = json.Unmarshal(in, &a)
-			summary := strings.TrimSpace(a.Summary)
+			if trimmed := strings.TrimSpace(string(in)); trimmed != "" {
+				if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
+					return actool.Errorf("参数解析失败: " + err.Error()), nil
+				}
+			}
+			summary := truncateUTF8Bytes(strings.TrimSpace(a.Summary), EffectiveMaxFieldBytes())
 			if summary == "" {
 				return actool.Errorf("summary 必填"), nil
 			}
 			prio := a.Priority
 			if prio <= 0 {
 				prio = 6
+			} else if prio > 10 {
+				prio = 10
 			}
 			var b strings.Builder
 			b.WriteString("【规划提案｜建议优先级 ")
 			b.WriteString(strconv.Itoa(prio))
 			b.WriteString("】")
 			b.WriteString(summary)
-			if h := strings.TrimSpace(a.Hypothesis); h != "" {
+			if h := truncateUTF8Bytes(strings.TrimSpace(a.Hypothesis), EffectiveMaxFieldBytes()); h != "" {
 				b.WriteString("\n依据：")
 				b.WriteString(h)
 			}
-			if sc := strings.TrimSpace(a.SuccessCriteria); sc != "" {
+			if sc := truncateUTF8Bytes(strings.TrimSpace(a.SuccessCriteria), EffectiveMaxFieldBytes()); sc != "" {
 				b.WriteString("\n成功标准：")
 				b.WriteString(sc)
 			}

@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"context"
@@ -165,4 +165,69 @@ func toolResultJSON(t *testing.T, res actool.Result) map[string]any {
 		t.Fatalf("工具结果不是 JSON: %v\n%s", err, toolResultText(t, res))
 	}
 	return m
+}
+
+func TestJsAuditWave2B_FinditerNoOSVUniqueDirAndCRSIngest(t *testing.T) {
+	dir := t.TempDir()
+	ts := NewToolSet(nil, "worker")
+	ts.SetRunDir(dir)
+	pg := NewPrimitiveGraph()
+	ts.SetPrimitiveGraph(pg)
+	rt := GetTaskCRSRuntime(998802, nil)
+	defer CloseTaskCRSRuntime(998802)
+	ts.taskID = 998802
+	ts.AttachCRSRuntime(rt)
+
+	// 1. Unique deterministic jsmap dir + --no-osv flag (IPv4 TEST-NET-3 literals avoid offline DNS lookup)
+	in1, _ := json.Marshal(map[string]any{"urls": []string{"https://203.0.113.10/"}, "no_osv": true})
+	in2, _ := json.Marshal(map[string]any{"urls": []string{"https://203.0.113.11/"}, "no_osv": true})
+	r1, err := ts.jsAudit().Call(context.Background(), in1, nil)
+	if err != nil || r1.IsError {
+		t.Fatalf("js_audit 1 failed: err=%v out=%s", err, r1.Flatten())
+	}
+	r2, err := ts.jsAudit().Call(context.Background(), in2, nil)
+	if err != nil || r2.IsError {
+		t.Fatalf("js_audit 2 failed: err=%v out=%s", err, r2.Flatten())
+	}
+	j1 := toolResultJSON(t, r1)
+	j2 := toolResultJSON(t, r2)
+	if j1["out_dir"] == j2["out_dir"] {
+		t.Fatalf("expected distinct jsmap dirs for different targets, got %v", j1["out_dir"])
+	}
+	if !strings.Contains(j1["run_with_bash"].(string), "--no-osv") {
+		t.Fatalf("expected --no-osv in command: %v", j1["run_with_bash"])
+	}
+
+	// 2. Verify secret_scan uses finditer and api.osv.dev exemption is emitted in script
+	scriptBytes, err := os.ReadFile(filepath.Join(dir, jsAuditScriptName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptStr := string(scriptBytes)
+	if !strings.Contains(scriptStr, "pat.finditer(text)") {
+		t.Fatal("expected secret_scan to use pat.finditer(text)")
+	}
+	if !strings.Contains(scriptStr, `"allowed_hosts": ["api.osv.dev"]`) {
+		t.Fatal("expected osv_check to exempt api.osv.dev from target ProgramProfile domain lock")
+	}
+
+	// 3. ingestJSAuditArtifactsToCRS pushes endpoints, dom_xss, and HMAC sign_candidates into CRSRuntime + PrimitiveGraph
+	outDir := j1["out_dir"].(string)
+	_ = os.MkdirAll(outDir, 0o755)
+	rep := `{
+		"target": "https://a.example.com/",
+		"endpoints": [{"method": "POST", "url": "https://a.example.com/api/checkout"}],
+		"dom_xss_candidates": [{"source": "location.hash", "sink": "innerHTML", "flow": "location.hash -> render", "file": "app.js", "line": 42, "excerpt": "el.innerHTML = hash"}],
+		"sign_candidates": [{"keyword": "hmac", "file": "sign.js", "line": 12, "context": "CryptoJS.HmacSHA256(body, secret)"}]
+	}`
+	if err := os.WriteFile(filepath.Join(outDir, "report.json"), []byte(rep), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	epN, domN, signN := ingestJSAuditArtifactsToCRS(ts, outDir)
+	if epN != 1 || domN != 1 || signN != 1 {
+		t.Fatalf("unexpected CRS ingest counts: ep=%d dom=%d sign=%d", epN, domN, signN)
+	}
+	if len(pg.List()) < 2 {
+		t.Fatalf("expected dom_xss and hmac sign primitives in PrimitiveGraph, got %d", len(pg.List()))
+	}
 }

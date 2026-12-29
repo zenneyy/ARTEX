@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"encoding/json"
@@ -91,7 +91,29 @@ func normalizeMapFields(m map[string]any, wrappers ...string) {
 			}
 		}
 	}
-	// 2. aliases (canonical wins)
+	// 2. aliases (canonical wins); preserve both request and response if both provided without evidence
+	if _, hasEv := m["evidence"]; !hasEv {
+		var reqStr, respStr string
+		for _, rk := range []string{"request_response", "http_request", "request"} {
+			if rv, ok := m[rk]; ok {
+				if s := coerceText(rv); s != "" && reqStr == "" {
+					reqStr = s
+				}
+				delete(m, rk)
+			}
+		}
+		if rsv, ok := m["response"]; ok {
+			respStr = coerceText(rsv)
+			delete(m, "response")
+		}
+		if reqStr != "" && respStr != "" {
+			m["evidence"] = "Request:\n" + reqStr + "\n\nResponse:\n" + respStr
+		} else if reqStr != "" {
+			m["evidence"] = reqStr
+		} else if respStr != "" {
+			m["evidence"] = respStr
+		}
+	}
 	for canonical, aliases := range toolFieldAliases {
 		if _, ok := m[canonical]; ok {
 			continue
@@ -168,28 +190,37 @@ func coerceText(v any) string {
 
 func normalizeSeverityText(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
+	if norm, ok := db.NormalizeProgramSeverity(s); ok {
+		return norm
+	}
 	switch s {
-	case "critical", "严重", "危急", "p0":
+	case "严重", "危急", "p0":
 		return "critical"
-	case "high", "高", "高危", "p1":
+	case "高", "高危":
 		return "high"
-	case "medium", "中", "中危", "moderate", "p2":
+	case "中", "中危", "moderate":
 		return "medium"
-	case "low", "低", "低危", "info", "informational", "p3":
+	case "低", "低危":
 		return "low"
+	case "informational", "信息":
+		return "info"
 	}
 	return s
 }
 
-// coerceIDValue turns "12"/12/12.0 into a JSON number for intent_id.
+// coerceIDValue turns "12"/12/12.0/"#12" into a JSON number for intent_id.
 func coerceIDValue(v any) any {
 	switch x := v.(type) {
+	case int:
+		return json.Number(strconv.Itoa(x))
+	case int64:
+		return json.Number(strconv.FormatInt(x, 10))
 	case float64:
 		return json.Number(strconv.FormatInt(int64(x), 10))
 	case json.Number:
 		return x
 	case string:
-		s := strings.TrimSpace(x)
+		s := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(x), "#"))
 		if _, err := strconv.ParseInt(s, 10, 64); err == nil {
 			return json.Number(s)
 		}
@@ -248,8 +279,12 @@ func coerceIDList(v any) []any {
 func deriveVulnClass(text string) string {
 	low := strings.ToLower(text)
 	switch {
-	case strings.Contains(low, "sql") && (strings.Contains(low, "注入") || strings.Contains(low, "inject")):
+	case strings.Contains(low, "sqli") || (strings.Contains(low, "sql") && (strings.Contains(low, "注入") || strings.Contains(low, "inject"))):
 		return "注入"
+	case strings.Contains(low, "ssti") || strings.Contains(low, "模板注入") || strings.Contains(low, "template inject"):
+		return "注入"
+	case strings.Contains(low, "xxe") || strings.Contains(low, "xml external entity") || strings.Contains(low, "外部实体"):
+		return "XXE"
 	case strings.Contains(low, "xss") || strings.Contains(low, "跨站脚本"):
 		return "XSS"
 	case strings.Contains(low, "ssrf") || strings.Contains(low, "服务端请求伪造"):
@@ -268,10 +303,10 @@ func deriveVulnClass(text string) string {
 		return "弱口令"
 	case strings.Contains(low, "认证绕过") || strings.Contains(low, "auth bypass"):
 		return "认证绕过"
-	case strings.Contains(low, "反序列化"):
+	case strings.Contains(low, "反序列化") || strings.Contains(low, "deserial"):
 		return "反序列化"
-	case strings.Contains(low, "csrf"):
-		return "其他"
+	case strings.Contains(low, "csrf") || strings.Contains(low, "跨站请求伪造"):
+		return "CSRF"
 	}
 	return ""
 }

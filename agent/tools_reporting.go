@@ -78,7 +78,7 @@ func (t *ToolSet) runTaskPythonToolWithBudget(ctx context.Context, workDir strin
 }
 
 func runPythonToolWithEnv(ctx context.Context, workDir string, args []string, extraEnv []string, stdin []byte) ([]byte, error) {
-	return runPythonToolWithTimeout(ctx, workDir, args, extraEnv, stdin, 120*time.Second, 0)
+	return runPythonToolWithTimeout(ctx, workDir, args, extraEnv, stdin, EffectivePythonExecTimeout(), 0)
 }
 
 func runPythonToolWithTimeout(ctx context.Context, workDir string, args []string, extraEnv []string, stdin []byte, baseTimeout time.Duration, expectedRequests int) ([]byte, error) {
@@ -232,7 +232,7 @@ func (t *ToolSet) collectTaskFindings(ctx context.Context, taskID int64, assetID
 }
 
 func inferPrimitiveSeverity(class, confidence string) string {
-	c := strings.ToLower(class)
+	c := strings.ToLower(strings.TrimSpace(class))
 	switch {
 	case strings.Contains(c, "rce"), strings.Contains(c, "exec"), strings.Contains(c, "uaf"), strings.Contains(c, "overflow"), strings.Contains(c, "sqli"):
 		if strings.ToLower(confidence) == "verified" {
@@ -241,10 +241,12 @@ func inferPrimitiveSeverity(class, confidence string) string {
 		return "high"
 	case strings.Contains(c, "ssrf"), strings.Contains(c, "idor"), strings.Contains(c, "bola"), strings.Contains(c, "auth"), strings.Contains(c, "ssti"), strings.Contains(c, "xss"):
 		return "high"
-	case strings.Contains(c, "info"), strings.Contains(c, "disclosure"), strings.Contains(c, "cors"):
-		return "medium"
+	case strings.Contains(c, "info"), strings.Contains(c, "disclosure"):
+		return "info"
+	case strings.Contains(c, "cors"):
+		return "low"
 	default:
-		return "medium"
+		return "low"
 	}
 }
 
@@ -263,6 +265,15 @@ func (t *ToolSet) confineReportPath(ctx context.Context, rawPath string, isWrite
 	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
 		if reason, blocked := pp.ValidatePath(cleaned, baseDir, isWrite); blocked {
 			return "", fmt.Errorf("【路径策略拦截】%s", reason)
+		}
+		if baseDir != "" {
+			return sandbox.ResolveConfinedPath(baseDir, cleaned, false)
+		}
+		if realP, rerr := filepath.EvalSymlinks(cleaned); rerr == nil {
+			if reason, blocked := pp.ValidatePath(realP, baseDir, isWrite); blocked {
+				return "", fmt.Errorf("【路径策略拦截】%s", reason)
+			}
+			return realP, nil
 		}
 		return filepath.Clean(cleaned), nil
 	}

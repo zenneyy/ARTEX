@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,6 +16,40 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+func mergeLoopbackNoProxyEnv(baseEnv []string) []string {
+	reqHosts := []string{"127.0.0.1", "localhost", "::1"}
+	seen := make(map[string]bool)
+	var entries []string
+	addCSV := func(csv string) {
+		for _, part := range strings.Split(csv, ",") {
+			p := strings.TrimSpace(part)
+			if p != "" && !seen[p] {
+				seen[p] = true
+				entries = append(entries, p)
+			}
+		}
+	}
+	addCSV(os.Getenv("NO_PROXY"))
+	addCSV(os.Getenv("no_proxy"))
+	out := make([]string, 0, len(baseEnv)+2)
+	for _, kv := range baseEnv {
+		if k, v, ok := strings.Cut(kv, "="); ok && strings.EqualFold(k, "NO_PROXY") {
+			addCSV(v)
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, h := range reqHosts {
+		if !seen[h] {
+			seen[h] = true
+			entries = append(entries, h)
+		}
+	}
+	joined := strings.Join(entries, ",")
+	out = append(out, "NO_PROXY="+joined, "no_proxy="+joined)
+	return out
+}
+
 // DetectExtensionBrowsers probes available local/container browser engines
 // (Chromium, Microsoft Edge, Mozilla Firefox + GeckoDriver, Chrome, or custom ARTEX_*_BIN)
 // via ext_dynamic_driver.py --mode detect. Shared by ext_browser_matrix and HTTP API.
@@ -24,14 +59,15 @@ func DetectExtensionBrowsers(ctx context.Context) (map[string]any, error) {
 	out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 		Program: pyBin,
 		Args:    []string{scriptPath, "--mode", "detect"},
-		Env:     []string{"PYTHONDONTWRITEBYTECODE=1"},
+		Env:     mergeLoopbackNoProxyEnv([]string{"PYTHONDONTWRITEBYTECODE=1"}),
+		Timeout: RuntimeConfigSnapshot().EffectivePythonExecTimeout(),
 	})
 	if err != nil && len(out) == 0 {
 		return nil, fmt.Errorf("ext_browser_matrix failed: %w", err)
 	}
 	var res map[string]any
 	if jerr := json.Unmarshal(out, &res); jerr != nil {
-		return map[string]any{"status": "error", "raw_output": string(out), "error": jerr.Error()}, nil
+		return map[string]any{"status": "error", "raw_output": truncateUTF8Bytes(string(out), 2000), "error": jerr.Error()}, nil
 	}
 	return res, nil
 }
@@ -44,13 +80,14 @@ func (t *ToolSet) extBrowserMatrix() actool.CoreTool {
 		obj(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 			scriptPath := resolveSkillScript("skills", "browser-extension-audit", "scripts", "ext_dynamic_driver.py")
-			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath, "--mode", "detect"}, nil)
+			env := mergeLoopbackNoProxyEnv(t.pythonExecEnv())
+			out, err := runPythonToolWithTimeout(ctx, t.runDir, []string{scriptPath, "--mode", "detect"}, env, nil, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 0)
 			if err != nil && len(out) == 0 {
 				return jsonResult(map[string]any{"status": "error", "error": err.Error()})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"raw_output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			return jsonResult(res)
 		},
@@ -80,39 +117,87 @@ func (t *ToolSet) extAcquireAndAudit() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("invalid arguments: %v", err), nil
 			}
-			src := strings.TrimSpace(in.Source)
+			srcRaw := strings.TrimSpace(in.Source)
 			srcURL := strings.TrimSpace(in.SourceURL)
-			if src == "" && srcURL == "" {
-				return toolError("either source (local path) or source_url (store/direct URL) is required"), nil
+			if srcURL == "" && (strings.HasPrefix(strings.ToLower(srcRaw), "http://") || strings.HasPrefix(strings.ToLower(srcRaw), "https://")) {
+				srcURL = srcRaw
+				srcRaw = ""
 			}
-			if src != "" && !filepath.IsAbs(src) && t.runDir != "" {
-				cand := filepath.Join(t.runDir, src)
-				if _, err := os.Stat(cand); err == nil {
-					src = cand
-				}
+			if srcRaw == "" && srcURL == "" {
+				return toolError("either source (local path) or source_url (store/direct URL) is required"), nil
 			}
 			if srcURL != "" {
 				// Allow well-known extension store hosts (exact hostname over https) even when task scope focuses on the backend domain,
 				// while still enforcing SSRF/IP guards in Python.
 				isPublicStore := false
-				if u, uErr := url.Parse(srcURL); uErr == nil && strings.EqualFold(u.Scheme, "https") {
-					host := strings.ToLower(u.Hostname())
-					p := strings.ToLower(u.Path)
-					isPublicStore = host == "chromewebstore.google.com" ||
-						host == "addons.mozilla.org" ||
-						(host == "chrome.google.com" && (p == "/webstore" || strings.HasPrefix(p, "/webstore/"))) ||
-						(host == "microsoftedge.microsoft.com" && (p == "/addons" || strings.HasPrefix(p, "/addons/")))
+				var parsedHost string
+				if u, uErr := url.Parse(srcURL); uErr == nil {
+					parsedHost = strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+					if strings.EqualFold(u.Scheme, "https") {
+						p := strings.ToLower(u.Path)
+						isPublicStore = parsedHost == "chromewebstore.google.com" ||
+							parsedHost == "addons.mozilla.org" ||
+							(parsedHost == "chrome.google.com" && (p == "/webstore" || strings.HasPrefix(p, "/webstore/"))) ||
+							(parsedHost == "microsoftedge.microsoft.com" && (p == "/addons" || strings.HasPrefix(p, "/addons/")))
+					}
 				}
 				if !isPublicStore {
-					if ok, reason := t.checkTaskScope(srcURL); !ok {
-						return toolErrorf("【范围安全拦截】extension source_url rejected by scope policy: %s", reason), nil
+					rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, srcURL)
+					if pErr != nil {
+						return toolErrorf("【范围安全拦截】extension source_url rejected by scope policy: %s", pErr.Error()), nil
 					}
+					defer rel()
+					if t.programProfile != nil && len(t.programProfile.Scope) > 0 && parsedHost != "" {
+						var scopePatterns []string
+						for _, sc := range t.programProfile.Scope {
+							sc = strings.TrimSpace(sc)
+							if sc == "" {
+								continue
+							}
+							if strings.Contains(sc, "://") {
+								if su, sErr := url.Parse(sc); sErr == nil && su.Hostname() != "" {
+									scopePatterns = append(scopePatterns, su.Hostname())
+									continue
+								}
+							}
+							scopePatterns = append(scopePatterns, stripHostPort(sc))
+						}
+						if len(scopePatterns) > 0 && !hostInList(parsedHost, scopePatterns) {
+							return toolErrorf("【范围安全拦截】extension source_url rejected by scope policy: host %s is not in allowed scope", parsedHost), nil
+						}
+					}
+					if vErr := verifyProxiedTargetIPs(ctx, t.taskID, srcURL); vErr != nil {
+						return toolErrorf("【SSRF/范围安全拦截】%s", vErr.Error()), nil
+					}
+				} else if t.taskID > 0 {
+					_ = WaitTargetGuard(ctx, t.taskID, srcURL)
 				}
 			}
 
-			outDir := strings.TrimSpace(in.OutDir)
-			if outDir == "" && t.runDir != "" {
-				outDir = filepath.Join(t.runDir, "extensions")
+			workRoot := t.taskWorkRoot()
+			if workRoot == "" {
+				workRoot = t.runDir
+			}
+			var src string
+			if srcRaw != "" {
+				confinedSrc, sErr := resolveConfinedTaskPath(ctx, workRoot, srcRaw, false)
+				if sErr != nil {
+					return toolError("【路径安全拦截】" + sErr.Error()), nil
+				}
+				src = confinedSrc
+			}
+
+			outDirRaw := strings.TrimSpace(in.OutDir)
+			var outDir string
+			if outDirRaw != "" || workRoot != "" {
+				if outDirRaw == "" {
+					outDirRaw = "extensions"
+				}
+				confinedOut, oErr := resolveConfinedTaskPath(ctx, workRoot, outDirRaw, true)
+				if oErr != nil {
+					return toolError("【路径安全拦截】" + oErr.Error()), nil
+				}
+				outDir = confinedOut
 			}
 
 			scriptPath := resolveSkillScript("skills", "browser-extension-audit", "scripts", "ext_static_and_unpack.py")
@@ -130,17 +215,14 @@ func (t *ToolSet) extAcquireAndAudit() actool.CoreTool {
 			if pol.AllowPrivateLab || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" {
 				args = append(args, "--allow-internal-targets")
 			}
-			if srcURL != "" && t.taskID > 0 {
-				_ = WaitTargetGuard(ctx, t.taskID, srcURL)
-			}
 
-			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, args, nil, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 1)
 			if err != nil && len(out) == 0 {
 				return jsonResult(map[string]any{"status": "error", "error": fmt.Sprintf("ext_acquire_and_audit failed: %v", err)})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"raw_output": truncateUTF8Bytes(string(out), EffectiveMaxFieldBytes())})
 			}
 			if st, _ := res["status"].(string); st != "ok" {
 				return jsonResult(res)
@@ -150,7 +232,11 @@ func (t *ToolSet) extAcquireAndAudit() actool.CoreTool {
 			manifest, _ := res["manifest"].(map[string]any)
 			extName, _ := manifest["name"].(string)
 			extVersion, _ := manifest["version"].(string)
-			extRoot, _ := manifest["extension_root"].(string)
+			extRootRaw, _ := manifest["extension_root"].(string)
+			extRoot := normalizeCrossOSPath(extRootRaw)
+			if extRoot != "" {
+				manifest["extension_root"] = extRoot
+			}
 			extIDHint, _ := manifest["extension_id_hint"].(string)
 			manDigest, _ := manifest["manifest_digest"].(string)
 
@@ -210,22 +296,24 @@ func (t *ToolSet) extAcquireAndAudit() actool.CoreTool {
 				}
 			}
 
-			// 3. Patch Intelligence: Feed extension version + bundled npm/JS libraries into Tech SBOM.
+			// 3. Patch Intelligence: Feed extension version + bundled npm/JS libraries into Tech SBOM (batched).
 			sbomCount := 0
 			if store := getPatchWatchStore(t); store != nil && t.taskID > 0 {
+				var sbomItems []sbomPendingItem
 				if extName != "" && extVersion != "" {
-					_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
-						TaskID:      t.taskID,
-						AssetID:     appAssetID,
-						Domain:      extName,
-						Ecosystem:   "browser_extension",
-						Product:     extName,
-						Version:     extVersion,
-						SourceProbe: "ext_acquire_and_audit",
-						PatchStatus: "unknown",
-						Evidence:    map[string]any{"manifest_digest": manDigest, "extension_id_hint": extIDHint},
+					sbomItems = append(sbomItems, sbomPendingItem{
+						row: db.AssetTechSBOM{
+							TaskID:      t.taskID,
+							AssetID:     appAssetID,
+							Domain:      extName,
+							Ecosystem:   "browser_extension",
+							Product:     extName,
+							Version:     extVersion,
+							SourceProbe: "ext_acquire_and_audit",
+							PatchStatus: "unknown",
+							Evidence:    map[string]any{"manifest_digest": manDigest, "extension_id_hint": extIDHint},
+						},
 					})
-					sbomCount++
 				}
 				if libs, ok := res["bundled_libraries"].([]any); ok {
 					for _, rawLib := range libs {
@@ -240,27 +328,38 @@ func (t *ToolSet) extAcquireAndAudit() actool.CoreTool {
 							eco = "npm"
 						}
 						if prod != "" {
-							_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
-								TaskID:      t.taskID,
-								AssetID:     appAssetID,
-								Domain:      extName,
-								Ecosystem:   eco,
-								Product:     prod,
-								Version:     ver,
-								SourceProbe: "ext_bundled_lib",
-								PatchStatus: "unknown",
+							sbomItems = append(sbomItems, sbomPendingItem{
+								row: db.AssetTechSBOM{
+									TaskID:      t.taskID,
+									AssetID:     appAssetID,
+									Domain:      extName,
+									Ecosystem:   eco,
+									Product:     prod,
+									Version:     ver,
+									SourceProbe: "ext_bundled_lib",
+									PatchStatus: "unknown",
+								},
 							})
-							sbomCount++
 						}
 					}
 				}
+				if len(sbomItems) > 0 {
+					sbomCount = upsertTechSBOMBatch(ctx, t, store, sbomItems)
+				}
 			}
 
-			// 4. Dual Graph Primitives: Record high-signal extension cross-context chains for worker_extension / worker_chaining.
+			// 4. Dual Graph Primitives: Record high-signal extension cross-context chains parameterized by CapabilityProfile.
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			maxChains := 15
+			if capProf.IsUnlimited || capProf.IsKnobUnlimited(capProf.PayloadCraftMaxLimit) {
+				maxChains = 0
+			} else if capProf.PayloadCraftMaxLimit > maxChains {
+				maxChains = capProf.PayloadCraftMaxLimit
+			}
 			primsRecorded := 0
 			if chains, ok := res["cross_context_chains"].([]any); ok {
 				for idx, rawCh := range chains {
-					if idx >= 15 {
+					if maxChains > 0 && idx >= maxChains {
 						break
 					}
 					cm, _ := rawCh.(map[string]any)
@@ -329,15 +428,15 @@ func (t *ToolSet) extDynamicProbe() actool.CoreTool {
 		"ext_dynamic_probe",
 		"Load an unpacked browser extension into live Chromium (--headless=new + CDP), Microsoft Edge, and/or Mozilla Firefox (Selenium + GeckoDriver temporary XPI) to probe surfaces, inspect MV3 Service Workers & storage, run custom cross-origin attacker HTML/JS/IPC harnesses, or compare cross-browser behavior. Integrates with TaskBlackboard closed-loop failure classification and Computer Use HITL clearance.",
 		obj(map[string]any{
-			"ext_dir":          str("Unpacked extension directory containing manifest.json (from ext_acquire_and_audit)"),
-			"mode":             str("probe_surfaces | run_attacker_harness | inspect_storage | inspect_background_sw | compare_browsers (default probe_surfaces)"),
-			"engines":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Engines to run: chromium, msedge, firefox, chrome, custom, or all_available"},
-			"target_url":       str("Optional authorized in-scope webpage to visit before running the attacker harness"),
-			"attacker_html":    str("Optional custom HTML page served on the controlled attacker origin (supports {{EXT_ID}} and {{BEACON_URL}})"),
-			"attacker_script":  str("Optional custom JS snippet executed inside the controlled attacker origin (set window.__artex_ext_hit on proof)"),
-			"ipc_messages":     map[string]any{"type": "array", "description": "Optional JSON message payloads dispatched to window.postMessage and runtime.sendMessage(extId, msg)", "items": map[string]any{}},
+			"ext_dir":            str("Unpacked extension directory containing manifest.json (from ext_acquire_and_audit)"),
+			"mode":               str("probe_surfaces | run_attacker_harness | inspect_storage | inspect_background_sw | compare_browsers (default probe_surfaces)"),
+			"engines":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Engines to run: chromium, msedge, firefox, chrome, custom, or all_available"},
+			"target_url":         str("Optional authorized in-scope webpage to visit before running the attacker harness"),
+			"attacker_html":      str("Optional custom HTML page served on the controlled attacker origin (supports {{EXT_ID}} and {{BEACON_URL}})"),
+			"attacker_script":    str("Optional custom JS snippet executed inside the controlled attacker origin (set window.__artex_ext_hit on proof)"),
+			"ipc_messages":       map[string]any{"type": "array", "description": "Optional JSON message payloads dispatched to window.postMessage and runtime.sendMessage(extId, msg)", "items": map[string]any{}},
 			"route_through_burp": boolp("Route browser traffic through configured Burp/ARTEX proxy (default true)"),
-			"timeout_sec":      intp("Per-engine launch/probe timeout in seconds (default 15)"),
+			"timeout_sec":        intp("Per-engine launch/probe timeout in seconds (default 15)"),
 		}, "ext_dir"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -354,34 +453,32 @@ func (t *ToolSet) extDynamicProbe() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("invalid arguments: %v", err), nil
 			}
-			extDir := strings.TrimSpace(in.ExtDir)
-			if extDir == "" {
-				return toolError("ext_dir is required"), nil
+			workRoot := t.taskWorkRoot()
+			if workRoot == "" {
+				workRoot = t.runDir
 			}
-			if !filepath.IsAbs(extDir) && t.runDir != "" {
-				cand := filepath.Join(t.runDir, extDir)
-				if _, err := os.Stat(cand); err == nil {
-					extDir = cand
-				}
+			extDir, eErr := resolveConfinedTaskPath(ctx, workRoot, in.ExtDir, false)
+			if eErr != nil {
+				return toolError("【路径安全拦截】" + eErr.Error()), nil
 			}
 			mode := strings.TrimSpace(in.Mode)
 			if mode == "" {
 				mode = "probe_surfaces"
 			}
-			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun {
+			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun) {
 				if mode == "run_attacker_harness" || mode == "compare_browsers" {
 					return toolError("【Dry-Run 拦截】dry-run 模式仅允许 probe_surfaces / inspect_storage / inspect_background_sw 只读探测"), nil
 				}
 			}
 			targetURL := strings.TrimSpace(in.TargetURL)
 			if targetURL != "" {
-				if ok, reason := t.checkTaskScope(targetURL); !ok {
-					return toolErrorf("【范围安全拦截】target_url rejected by scope policy: %s", reason), nil
+				rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, targetURL)
+				if pErr != nil {
+					return toolErrorf("【范围安全拦截】target_url rejected by scope policy: %s", pErr.Error()), nil
 				}
-				if t.taskID > 0 {
-					if err := WaitTargetGuard(ctx, t.taskID, targetURL); err != nil {
-						return toolErrorf("目标防护等待中断: %v", err), nil
-					}
+				defer rel()
+				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, targetURL); vErr != nil {
+					return toolErrorf("【SSRF/范围安全拦截】%s", vErr.Error()), nil
 				}
 			}
 			_ = EffectiveCapabilityProfile(t.taskID)
@@ -417,13 +514,15 @@ func (t *ToolSet) extDynamicProbe() actool.CoreTool {
 				args = append(args, "--allow-internal-targets")
 			}
 
-			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			// Bypass Burp/global proxy for ephemeral loopback attacker harness origins (BIN-06).
+			env := mergeLoopbackNoProxyEnv(t.pythonExecEnv())
+			out, err := runPythonToolWithTimeout(ctx, t.runDir, args, env, nil, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), len(in.IPCMessages)+1)
 			if err != nil && len(out) == 0 {
 				return jsonResult(map[string]any{"status": "error", "error": fmt.Sprintf("ext_dynamic_probe failed: %v", err)})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"raw_output": truncateUTF8Bytes(string(out), EffectiveMaxFieldBytes())})
 			}
 
 			// Mark target as dynamically audited once live runtime probing executed so OODA queue drains
@@ -434,57 +533,65 @@ func (t *ToolSet) extDynamicProbe() actool.CoreTool {
 				}
 			}
 
-			// Closed-Loop Feedback: classify CSP blocks, human challenges, or verified hits into TaskBlackboard.
-			if t.taskID > 0 {
-				tb := GetTaskBlackboard(t.taskID)
-				hostKey := "ext:" + filepath.Base(extDir)
-				if results, ok := res["results"].([]any); ok {
-					for _, rr := range results {
-						rm, _ := rr.(map[string]any)
-						if rm == nil {
-							continue
-						}
-						eng, _ := rm["engine"].(string)
-						cspBlocked, _ := rm["csp_blocked"].(bool)
-						harness, _ := rm["harness"].(map[string]any)
-						evalState, _ := harness["eval_state"].(map[string]any)
-						beacons, _ := harness["beacon_hits"].([]any)
-						hasProof := (evalState != nil && evalState["hit"] != nil) || len(beacons) > 0
+			// Closed-Loop Feedback: classify CSP blocks, human challenges, or verified hits into TaskBlackboard + PrimitiveGraph.
+			hostKey := "ext:" + filepath.Base(extDir)
+			if results, ok := res["results"].([]any); ok {
+				for _, rr := range results {
+					rm, _ := rr.(map[string]any)
+					if rm == nil {
+						continue
+					}
+					eng, _ := rm["engine"].(string)
+					cspBlocked, _ := rm["csp_blocked"].(bool)
+					harness, _ := rm["harness"].(map[string]any)
+					evalState, _ := harness["eval_state"].(map[string]any)
+					beacons, _ := harness["beacon_hits"].([]any)
+					hasProof := (evalState != nil && evalState["hit"] != nil) || len(beacons) > 0
 
-						if hasProof {
-							tb.RecordBreakthrough(hostKey, "extension_runtime", "/"+mode, "ext_dynamic_probe", eng+"_"+mode, "", "", "", "", "")
-							res["proof_detected"] = true
-						} else if cspBlocked {
-							fc := ClassifyFailure(200, map[string]string{"content-security-policy": "blocked inline"}, "content-security-policy: blocked inline")
-							tb.RecordFailure(fc)
-							tb.RecordAttemptOutcome(AttemptOutcome{
-								Host:            hostKey,
-								EndpointPattern: "/" + mode,
-								ToolName:        "ext_dynamic_probe",
-								Class:           fc.Class,
-								Success:         false,
-								Technique:       eng + "_" + mode,
-								Directive:       fc.Directive,
-								ErrorSample:     "Extension CSP blocked inline/eval execution on " + eng,
-							})
-						} else if evalState != nil {
-							bodyText, _ := evalState["body_text"].(string)
-							if fc := ClassifyFailure(200, nil, bodyText); fc.Class == FailHumanChallenge && targetURL != "" {
-								if clr := t.maybeTriggerHumanClearance(ctx, targetURL, 200, fc, false); clr != nil {
-									res["human_clearance"] = clr
-								}
-							}
-						} else if errMsg, _ := rm["error"].(string); strings.TrimSpace(errMsg) != "" {
-							tb.RecordAttemptOutcome(AttemptOutcome{
-								Host:            hostKey,
-								EndpointPattern: "/" + mode,
-								ToolName:        "ext_dynamic_probe",
-								Class:           FailToolUnavailable,
-								Success:         false,
-								Technique:       eng + "_" + mode,
-								ErrorSample:     errMsg,
-							})
+					if hasProof {
+						res["proof_detected"] = true
+						t.persistPrimitive(0, Primitive{
+							Class:      ClassXSS,
+							Name:       fmt.Sprintf("Verified Extension Runtime Proof (%s/%s on %s)", filepath.Base(extDir), mode, eng),
+							Confidence: "verified",
+							SourceNode: t.ownerNode,
+							Yields:     []Capability{{Type: "BROWSER_EXTENSION", Key: "EXT_RUNTIME_PROOF", Value: eng}},
+							Context:    map[string]any{"ext_dir": extDir, "engine": eng, "mode": mode, "beacon_hits": len(beacons)},
+						}, true)
+						if t.taskID > 0 {
+							GetTaskBlackboard(t.taskID).RecordBreakthrough(hostKey, "extension_runtime", "/"+mode, "ext_dynamic_probe", eng+"_"+mode, "", "", "", "", "")
 						}
+					} else if cspBlocked && t.taskID > 0 {
+						tb := GetTaskBlackboard(t.taskID)
+						fc := ClassifyFailure(200, map[string]string{"content-security-policy": "blocked inline"}, "content-security-policy: blocked inline")
+						tb.RecordFailure(fc)
+						tb.RecordAttemptOutcome(AttemptOutcome{
+							Host:            hostKey,
+							EndpointPattern: "/" + mode,
+							ToolName:        "ext_dynamic_probe",
+							Class:           fc.Class,
+							Success:         false,
+							Technique:       eng + "_" + mode,
+							Directive:       fc.Directive,
+							ErrorSample:     "Extension CSP blocked inline/eval execution on " + eng,
+						})
+					} else if evalState != nil && t.taskID > 0 {
+						bodyText, _ := evalState["body_text"].(string)
+						if fc := ClassifyFailure(200, nil, bodyText); fc.Class == FailHumanChallenge && targetURL != "" {
+							if clr := t.maybeTriggerHumanClearance(ctx, targetURL, 200, fc, false); clr != nil {
+								res["human_clearance"] = clr
+							}
+						}
+					} else if errMsg, _ := rm["error"].(string); strings.TrimSpace(errMsg) != "" && t.taskID > 0 {
+						GetTaskBlackboard(t.taskID).RecordAttemptOutcome(AttemptOutcome{
+							Host:            hostKey,
+							EndpointPattern: "/" + mode,
+							ToolName:        "ext_dynamic_probe",
+							Class:           FailToolUnavailable,
+							Success:         false,
+							Technique:       eng + "_" + mode,
+							ErrorSample:     truncateUTF8Bytes(errMsg, 400),
+						})
 					}
 				}
 			}
@@ -500,14 +607,14 @@ func (t *ToolSet) extCraftIPCFuzz() actool.CoreTool {
 		"ext_craft_ipc_fuzz",
 		"Run closed-loop adaptive IPC / postMessage / WAR parameter fuzzing against a live browser extension across Chromium, Edge, or Firefox. Combines caller-supplied message templates (derived from static AST listeners) with constraint-aware adaptive payload mutations and TaskBlackboard negative-memory suppression (zero hardcoded extension catalogs).",
 		obj(map[string]any{
-			"ext_dir":        str("Unpacked extension directory containing manifest.json"),
-			"engines":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target engines (default chromium)"},
-			"message_field":  str("Target JSON key inside message template where payloads are injected (e.g. html, url, cmd, payload)"),
-			"base_message":   map[string]any{"type": "object", "description": "JSON message envelope discovered from AST (e.g. {\"type\":\"RENDER\",\"html\":\"\"})"},
-			"vuln_class":     str("Target sink class for adaptive mutation: xss | redirect | cmdi | ssrf | sqli | custom (default xss)"),
+			"ext_dir":         str("Unpacked extension directory containing manifest.json"),
+			"engines":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Target engines (default chromium)"},
+			"message_field":   str("Target JSON key inside message template where payloads are injected (e.g. html, url, cmd, payload)"),
+			"base_message":    map[string]any{"type": "object", "description": "JSON message envelope discovered from AST (e.g. {\"type\":\"RENDER\",\"html\":\"\"})"},
+			"vuln_class":      str("Target sink class for adaptive mutation: xss | redirect | cmdi | ssrf | sqli | custom (default xss)"),
 			"custom_payloads": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional agent-authored payloads to test & mutate"},
-			"blocked_tokens": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Known blocked tokens/patterns to avoid"},
-			"target_url":     str("Optional in-scope page where content script runs"),
+			"blocked_tokens":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Known blocked tokens/patterns to avoid"},
+			"target_url":      str("Optional in-scope page where content script runs"),
 		}, "ext_dir"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -523,18 +630,16 @@ func (t *ToolSet) extCraftIPCFuzz() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("invalid arguments: %v", err), nil
 			}
-			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun {
+			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun) {
 				return toolError("【Dry-Run 拦截】dry-run 模式禁止执行动态 IPC 变异测试"), nil
 			}
-			extDir := strings.TrimSpace(in.ExtDir)
-			if extDir == "" {
-				return toolError("ext_dir is required"), nil
+			workRoot := t.taskWorkRoot()
+			if workRoot == "" {
+				workRoot = t.runDir
 			}
-			if !filepath.IsAbs(extDir) && t.runDir != "" {
-				cand := filepath.Join(t.runDir, extDir)
-				if _, err := os.Stat(cand); err == nil {
-					extDir = cand
-				}
+			extDir, eErr := resolveConfinedTaskPath(ctx, workRoot, in.ExtDir, false)
+			if eErr != nil {
+				return toolError("【路径安全拦截】" + eErr.Error()), nil
 			}
 			cls := strings.TrimSpace(in.VulnClass)
 			if cls == "" {
@@ -556,6 +661,12 @@ func (t *ToolSet) extCraftIPCFuzz() actool.CoreTool {
 				}
 			}
 
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			maxPayloads := capProf.PayloadCraftMaxLimit
+			if capProf.IsUnlimited || capProf.IsKnobUnlimited(capProf.PayloadCraftMaxLimit) || maxPayloads <= 0 {
+				maxPayloads = 0
+			}
+
 			spec := payload.AdaptiveSpec{
 				VulnClass:     cls,
 				Nonce:         shortProbeNonce(),
@@ -565,7 +676,7 @@ func (t *ToolSet) extCraftIPCFuzz() actool.CoreTool {
 			seen := map[string]bool{}
 			addP := func(p string) {
 				p = strings.TrimSpace(p)
-				if p == "" || seen[p] || len(testPayloads) >= 12 {
+				if p == "" || seen[p] || (maxPayloads > 0 && len(testPayloads) >= maxPayloads) {
 					return
 				}
 				seen[p] = true
@@ -611,19 +722,33 @@ func (t *ToolSet) extCraftIPCFuzz() actool.CoreTool {
 				parsed["fuzzed_field"] = field
 				parsed["dispatched_count"] = len(ipcMsgs)
 				parsed["blocked_tokens_applied"] = blocked
-				if t.taskID > 0 {
-					if proof, _ := parsed["proof_detected"].(bool); !proof {
-						tb := GetTaskBlackboard(t.taskID)
-						tb.RecordAttemptOutcome(AttemptOutcome{
-							Host:            "ext:" + filepath.Base(extDir),
-							EndpointPattern: "/ipc_fuzz",
-							ToolName:        "ext_craft_ipc_fuzz",
-							Class:           FailProtocolOrAppReject,
-							Success:         false,
-							Technique:       cls + ":" + field,
-							ErrorSample:     fmt.Sprintf("dispatched %d IPC mutations on field %q without observed sink execution", len(ipcMsgs), field),
-						})
+				proof, _ := parsed["proof_detected"].(bool)
+				if proof {
+					pClass := ClassXSS
+					if strings.EqualFold(cls, "cmdi") || strings.EqualFold(cls, "rce") {
+						pClass = ClassCodeExecution
+					} else if strings.EqualFold(cls, "redirect") || strings.EqualFold(cls, "ssrf") {
+						pClass = ClassSSRFPivot
 					}
+					t.persistPrimitive(0, Primitive{
+						Class:      pClass,
+						Name:       fmt.Sprintf("Verified Extension IPC Fuzz Proof [%s.%s]", filepath.Base(extDir), field),
+						Confidence: "verified",
+						SourceNode: t.ownerNode,
+						Yields:     []Capability{{Type: "BROWSER_EXTENSION", Key: "EXT_IPC_PROOF", Value: field}},
+						Context:    map[string]any{"ext_dir": extDir, "field": field, "vuln_class": cls, "dispatched": len(ipcMsgs)},
+					}, true)
+				} else if t.taskID > 0 {
+					tb := GetTaskBlackboard(t.taskID)
+					tb.RecordAttemptOutcome(AttemptOutcome{
+						Host:            "ext:" + filepath.Base(extDir),
+						EndpointPattern: "/ipc_fuzz",
+						ToolName:        "ext_craft_ipc_fuzz",
+						Class:           FailProtocolOrAppReject,
+						Success:         false,
+						Technique:       cls + ":" + field,
+						ErrorSample:     fmt.Sprintf("dispatched %d IPC mutations on field %q without observed sink execution", len(ipcMsgs), field),
+					})
 				}
 				return jsonResult(parsed)
 			}

@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -15,26 +16,66 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent/validators"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
-	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
-var burpCircuitOpenUntil atomic.Int64 // unix nanos until next Burp probe retries
+var (
+	burpCircuitOpenUntil atomic.Int64 // global unix nanos until next Burp probe retries (taskID==0)
+	burpTaskCircuitMu    sync.RWMutex
+	burpTaskCircuitUntil = map[int64]int64{} // per-task unix nanos until next Burp probe retries
+)
 
 func isBurpCircuitOpen() bool {
 	until := burpCircuitOpenUntil.Load()
 	return until > 0 && time.Now().UnixNano() < until
 }
 
-func tripBurpCircuit(t *ToolSet, mcpTool string, reason string) {
-	burpCircuitOpenUntil.Store(time.Now().Add(30 * time.Second).UnixNano())
+func isBurpCircuitOpenForTask(taskID int64) bool {
+	if taskID <= 0 {
+		return isBurpCircuitOpen()
+	}
+	burpTaskCircuitMu.RLock()
+	until := burpTaskCircuitUntil[taskID]
+	burpTaskCircuitMu.RUnlock()
+	return until > 0 && time.Now().UnixNano() < until
+}
+
+func (t *ToolSet) isBurpCircuitOpen() bool {
 	if t != nil && t.taskID > 0 {
+		return isBurpCircuitOpenForTask(t.taskID)
+	}
+	return isBurpCircuitOpen()
+}
+
+func resetBurpCircuitForTask(taskID int64) {
+	if taskID <= 0 {
+		burpCircuitOpenUntil.Store(0)
+		return
+	}
+	burpTaskCircuitMu.Lock()
+	delete(burpTaskCircuitUntil, taskID)
+	burpTaskCircuitMu.Unlock()
+}
+
+func tripBurpCircuit(t *ToolSet, mcpTool string, reason string) {
+	until := time.Now().Add(30 * time.Second).UnixNano()
+	if t != nil && t.taskID > 0 {
+		now := time.Now().UnixNano()
+		burpTaskCircuitMu.Lock()
+		for k, v := range burpTaskCircuitUntil {
+			if v <= now {
+				delete(burpTaskCircuitUntil, k)
+			}
+		}
+		burpTaskCircuitUntil[t.taskID] = until
+		burpTaskCircuitMu.Unlock()
 		tb := GetTaskBlackboard(t.taskID)
 		tb.RecordFailure(FailureClassification{
 			Class:     FailToolUnavailable,
@@ -48,7 +89,9 @@ func tripBurpCircuit(t *ToolSet, mcpTool string, reason string) {
 			Success:     false,
 			ErrorSample: reason,
 		})
+		return
 	}
+	burpCircuitOpenUntil.Store(until)
 }
 
 // resolveWebHunterScript locates a script path either from current directory, parent directory, or /app container path.
@@ -129,7 +172,7 @@ func isBurpConnectivityFailure(errMsg string, probeDoc map[string]any) bool {
 }
 
 func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, argsMap map[string]any, allowProbeWhenOpen bool) ([]byte, error) {
-	if isBurpCircuitOpen() && !allowProbeWhenOpen && !isLocalBurpTool(mcpTool) {
+	if t.isBurpCircuitOpen() && !allowProbeWhenOpen && !isLocalBurpTool(mcpTool) {
 		return nil, fmt.Errorf("burp circuit open")
 	}
 	var extraEnv []string
@@ -169,7 +212,11 @@ func (t *ToolSet) callBurpMCPWithCircuit(ctx context.Context, mcpTool string, ar
 			}
 		}
 	}
-	burpCircuitOpenUntil.Store(0)
+	var tid int64
+	if t != nil {
+		tid = t.taskID
+	}
+	resetBurpCircuitForTask(tid)
 	return out, nil
 }
 
@@ -344,7 +391,11 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			} else {
-				defer rel()
+				// Release the Go concurrency slot before launching Playwright so multi-minute browser crawls do not starve sibling HTTP tools.
+				rel()
+			}
+			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.URL); vErr != nil {
+				return jsonResult(map[string]any{"error": vErr.Error()})
 			}
 
 			capProf := EffectiveCapabilityProfile(t.taskID)
@@ -414,7 +465,7 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 			if execPageBudget <= 0 {
 				execPageBudget = 15000
 			}
-			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, execPageBudget)
+			out, err := runPythonToolWithTimeout(ctx, filepath.Dir(in.OutJSON), args, t.pythonExecEnvForHost(extractHostFromRawURL(in.URL)), nil, 120*time.Second, execPageBudget)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":   fmt.Sprintf("spa crawler failed: %v", err),
@@ -433,16 +484,16 @@ func (t *ToolSet) webCrawlSPA() actool.CoreTool {
 			}
 
 			var manifest struct {
-				Target         string `json:"target"`
-				Summary        map[string]any `json:"summary"`
-				DiscoveredRoutes []any `json:"discovered_routes"`
-				DiscoveredEndpoints []any `json:"discovered_endpoints"`
-				Forms          []any `json:"forms"`
-				AuthArtifacts  struct {
-					Cookies       []map[string]any `json:"cookies"`
-					LocalStorage  map[string]any   `json:"local_storage"`
-					SessionStorage map[string]any  `json:"session_storage"`
-					JWTTokens     []string         `json:"jwt_tokens"`
+				Target              string         `json:"target"`
+				Summary             map[string]any `json:"summary"`
+				DiscoveredRoutes    []any          `json:"discovered_routes"`
+				DiscoveredEndpoints []any          `json:"discovered_endpoints"`
+				Forms               []any          `json:"forms"`
+				AuthArtifacts       struct {
+					Cookies        []map[string]any `json:"cookies"`
+					LocalStorage   map[string]any   `json:"local_storage"`
+					SessionStorage map[string]any   `json:"session_storage"`
+					JWTTokens      []string         `json:"jwt_tokens"`
 				} `json:"auth_artifacts"`
 			}
 			_ = json.Unmarshal(manifestData, &manifest)
@@ -820,6 +871,10 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 					"type":        "string",
 					"description": "Optional base64-encoded raw wire bytes (preserving exact non-ASCII or malformed framing) to replay when testing low-level parsers.",
 				},
+				"insecure": map[string]any{
+					"type":        "boolean",
+					"description": "Allow self-signed/untrusted TLS certificates on native failover (default: false).",
+				},
 				"prereq_request": map[string]any{
 					"type":        "object",
 					"description": "Optional Step-A macro request object ({raw_request, target_host, target_port, use_https}) executed immediately before main request to extract fresh tokens/nonces.",
@@ -842,6 +897,7 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 				TabName       string         `json:"tab_name"`
 				StreamWaitSec float64        `json:"stream_wait_sec"`
 				RawBytesB64   string         `json:"raw_bytes_b64"`
+				Insecure      bool           `json:"insecure"`
 				PrereqRequest map[string]any `json:"prereq_request"`
 				ExtractVars   map[string]any `json:"extract_vars"`
 			}
@@ -893,12 +949,13 @@ func (t *ToolSet) webBurpSendRepeater() actool.CoreTool {
 
 			out, err := t.callBurpMCPWithCircuit(ctx, "burp_send_repeater", reqArgs, false)
 			if err != nil {
+				failCtx := withRepeaterInsecureTLS(ctx, in.Insecure)
 				effRaw := in.RawRequest
 				var extracted map[string]string
 				if len(in.PrereqRequest) > 0 && len(in.ExtractVars) > 0 {
-					effRaw, extracted = t.applyNativeRepeaterMacroChain(ctx, effRaw, in.PrereqRequest, in.ExtractVars)
+					effRaw, extracted = t.applyNativeRepeaterMacroChain(failCtx, effRaw, in.PrereqRequest, in.ExtractVars)
 				}
-				resFail, fErr := t.executeNativeRepeaterFailoverWithWire(ctx, effRaw, in.RawBytesB64, in.TargetHost, in.TargetPort, in.UseHTTPS, in.HTTPVersion)
+				resFail, fErr := t.executeNativeRepeaterFailoverWithWire(failCtx, effRaw, in.RawBytesB64, in.TargetHost, in.TargetPort, in.UseHTTPS, in.HTTPVersion)
 				if len(extracted) > 0 && fErr == nil {
 					var m map[string]any
 					if json.Unmarshal([]byte(resFail.Flatten()), &m) == nil {
@@ -1086,7 +1143,7 @@ func (t *ToolSet) webBurpActiveScan() actool.CoreTool {
 				"resource_pool":           in.ResourcePool,
 			}, false)
 			if err != nil {
-				return t.executeNativeActiveScanFailover(ctx, in.TargetURL, in.URLs)
+				return t.executeNativeActiveScanFailoverWithPoints(ctx, in.TargetURL, in.URLs, in.InsertionPoints)
 			}
 
 			var res map[string]any
@@ -1546,7 +1603,11 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.URL); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			} else {
-				defer rel()
+				// Release the Go concurrency slot before launching Playwright so multi-minute browser crawls do not starve sibling HTTP tools.
+				rel()
+			}
+			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.URL); vErr != nil {
+				return jsonResult(map[string]any{"error": vErr.Error()})
 			}
 
 			capProf := EffectiveCapabilityProfile(t.taskID)
@@ -1597,29 +1658,119 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 					cookies = resolveAuthStorageState(envState)
 				}
 			}
-			if cookies == "" {
-				if rt := t.CRSRuntime(); rt != nil {
-					var crsCookies []map[string]any
-					for _, art := range rt.PeekAuthArtifacts() {
-						if art.Kind != "cookie" || strings.TrimSpace(art.Value) == "" {
-							continue
-						}
-						for _, part := range strings.Split(art.Value, ";") {
+			authHeaders := map[string]string{}
+			var crsCookies []map[string]any
+			var storageLS []map[string]string
+			seenCookieKeys := map[string]bool{}
+			seenLSKeys := map[string]bool{}
+			appendCookiePair := func(name, val string) {
+				name = strings.TrimSpace(name)
+				if name == "" || seenCookieKeys[name] {
+					return
+				}
+				seenCookieKeys[name] = true
+				crsCookies = append(crsCookies, map[string]any{
+					"name":  name,
+					"value": strings.TrimSpace(val),
+					"url":   in.URL,
+				})
+			}
+			appendLocalStorage := func(name, val string) {
+				name = strings.TrimSpace(name)
+				val = strings.TrimSpace(val)
+				if name == "" || val == "" || seenLSKeys[name] {
+					return
+				}
+				seenLSKeys[name] = true
+				storageLS = append(storageLS, map[string]string{"name": name, "value": val})
+			}
+			if t.taskID > 0 {
+				snapHdrs, snapCookies := GetTaskSessionAuthSnapshot(t.taskID, "user_a")
+				for hk, hv := range snapHdrs {
+					if strings.TrimSpace(hk) != "" && strings.TrimSpace(hv) != "" {
+						authHeaders[strings.TrimSpace(hk)] = strings.TrimSpace(hv)
+					}
+				}
+				for _, c := range snapCookies {
+					if c != nil {
+						appendCookiePair(c.Name, c.Value)
+					}
+				}
+			}
+			if rt := t.CRSRuntime(); rt != nil {
+				for _, art := range rt.PeekAuthArtifacts() {
+					val := strings.TrimSpace(art.Value)
+					if val == "" {
+						continue
+					}
+					kind := strings.ToLower(strings.TrimSpace(art.Kind))
+					hdrName := strings.TrimSpace(art.Header)
+					switch kind {
+					case "cookie":
+						for _, part := range strings.Split(val, ";") {
 							k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-							if ok && strings.TrimSpace(k) != "" {
-								crsCookies = append(crsCookies, map[string]any{
-									"name":  strings.TrimSpace(k),
-									"value": strings.TrimSpace(v),
-									"url":   in.URL,
-								})
+							if ok {
+								appendCookiePair(k, v)
 							}
 						}
-					}
-					if len(crsCookies) > 0 {
-						if rawC, cerr := json.Marshal(crsCookies); cerr == nil {
-							cookies = string(rawC)
+					case "jwt", "bearer", "oauth":
+						if hdrName == "" {
+							hdrName = "Authorization"
 						}
+						hdrVal := val
+						rawTok := val
+						if strings.EqualFold(hdrName, "Authorization") && !strings.HasPrefix(strings.ToLower(val), "bearer ") {
+							hdrVal = "Bearer " + val
+						} else if strings.HasPrefix(strings.ToLower(val), "bearer ") {
+							rawTok = strings.TrimSpace(val[len("bearer "):])
+						}
+						authHeaders[hdrName] = hdrVal
+						if kind == "jwt" {
+							appendLocalStorage("jwt", rawTok)
+							appendLocalStorage("token", rawTok)
+							appendLocalStorage("access_token", rawTok)
+						} else {
+							appendLocalStorage("access_token", rawTok)
+							appendLocalStorage("token", rawTok)
+							appendLocalStorage("auth_token", rawTok)
+						}
+					case "api_key":
+						if hdrName == "" {
+							hdrName = "X-API-Key"
+						}
+						authHeaders[hdrName] = val
+						appendLocalStorage("api_key", val)
+						appendLocalStorage(strings.ToLower(strings.ReplaceAll(hdrName, "-", "_")), val)
+					case "session_token", "header":
+						if hdrName == "" {
+							hdrName = "Authorization"
+						}
+						authHeaders[hdrName] = val
+						appendLocalStorage("session_token", val)
+						appendLocalStorage(strings.ToLower(strings.ReplaceAll(hdrName, "-", "_")), val)
 					}
+				}
+			}
+			if cookies == "" && (len(crsCookies) > 0 || len(storageLS) > 0) {
+				if len(storageLS) > 0 {
+					targetOrigin := in.URL
+					if pu, uErr := url.Parse(in.URL); uErr == nil && pu.Scheme != "" && pu.Host != "" {
+						targetOrigin = pu.Scheme + "://" + pu.Host
+					}
+					stateObj := map[string]any{
+						"cookies": crsCookies,
+						"origins": []map[string]any{
+							{
+								"origin":       targetOrigin,
+								"localStorage": storageLS,
+							},
+						},
+					}
+					if rawS, serr := json.Marshal(stateObj); serr == nil {
+						cookies = string(rawS)
+					}
+				} else if rawC, cerr := json.Marshal(crsCookies); cerr == nil {
+					cookies = string(rawC)
 				}
 			}
 			if cookies != "" {
@@ -1656,7 +1807,28 @@ func (t *ToolSet) webCrawlStateGraph() actool.CoreTool {
 			}
 
 			mode := t.EffectiveExploitationMode()
-			out, err := t.runTaskPythonToolWithBudget(ctx, filepath.Dir(in.OutJSON), args, nil, 120*time.Second, in.MaxStates*3)
+			extraEnv := t.pythonExecEnvForHost(extractHostFromRawURL(in.URL))
+			extraEnv = append(extraEnv, "ARTEX_PROGRAM_EXPLOITATION_MODE="+mode)
+			if len(authHeaders) > 0 {
+				if hdrRaw, herr := json.Marshal(authHeaders); herr == nil {
+					extraEnv = append(extraEnv,
+						"ARTEX_EXTRA_HEADERS="+string(hdrRaw),
+						"ARTEX_STATE_GRAPH_AUTH_HEADERS="+string(hdrRaw),
+					)
+				}
+			}
+			if proxy != "" {
+				extraEnv = append(extraEnv, "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy)
+			}
+			execStatesBudget := in.MaxStates * 3
+			if execStatesBudget <= 0 {
+				if capProf.IsUnlimited {
+					execStatesBudget = 15000
+				} else {
+					execStatesBudget = 150
+				}
+			}
+			out, err := runPythonToolWithTimeout(ctx, filepath.Dir(in.OutJSON), args, extraEnv, nil, 120*time.Second, execStatesBudget)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("state graph crawler execution failed: %v", err),
@@ -1782,6 +1954,14 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 					"type":        "string",
 					"description": "Custom OOB listener domain for blind SSRF canary callbacks (optional).",
 				},
+				"proxy": map[string]any{
+					"type":        "string",
+					"description": "Optional upstream HTTP proxy URL (passed via HTTP_PROXY/HTTPS_PROXY).",
+				},
+				"insecure": map[string]any{
+					"type":        "boolean",
+					"description": "Allow self-signed TLS certificates (sets ARTEX_INSECURE_TLS=1).",
+				},
 				"out_json": map[string]any{
 					"type":        "string",
 					"description": "Path to write cloud_ssrf_report.json (defaults to .artex_build/cloud_ssrf_report.json).",
@@ -1799,6 +1979,8 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				Param     string `json:"param"`
 				Method    string `json:"method"`
 				OOBDomain string `json:"oob_domain"`
+				Proxy     string `json:"proxy"`
+				Insecure  bool   `json:"insecure"`
 				OutJSON   string `json:"out_json"`
 				AssetID   int64  `json:"asset_id"`
 			}
@@ -1812,10 +1994,16 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 			if in.Method == "" {
 				in.Method = "GET"
 			}
+			if in.Method != http.MethodGet && in.Method != http.MethodPost {
+				return jsonResult(map[string]any{"error": fmt.Sprintf("unsupported cloud_ssrf_pivot method %q (expected GET or POST)", in.Method)})
+			}
 			if rel, pErr := t.preflightProgramHTTP(ctx, in.Method, in.URL); pErr != nil {
 				return jsonResult(map[string]any{"error": pErr.Error()})
 			} else {
 				defer rel()
+			}
+			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, in.URL); vErr != nil {
+				return jsonResult(map[string]any{"error": vErr.Error()})
 			}
 			var oastToken string
 			if om := getOAST(); in.OOBDomain == "" && om != nil {
@@ -1839,7 +2027,6 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 			}
 
 			scriptPath := resolveSkillScript("skills", "web-hunter", "scripts", "cloud_ssrf_pivot.py")
-			pythonBin := resolvePythonBin()
 
 			args := []string{
 				scriptPath,
@@ -1852,12 +2039,22 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 				args = append(args, "--oob-domain", in.OOBDomain)
 			}
 
-			out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
-				Program:    pythonBin,
-				Args:       args,
-				WorkingDir: filepath.Dir(in.OutJSON),
-				Env:        t.pythonExecEnv(),
-			})
+			extraEnv := t.pythonExecEnvForHost(extractHostFromRawURL(in.URL))
+			proxy := strings.TrimSpace(in.Proxy)
+			if proxy == "" {
+				proxy = strings.TrimSpace(t.egressProxy)
+			}
+			if proxy == "" {
+				proxy = resolveSessionProxyURL(nil)
+			}
+			if proxy != "" {
+				extraEnv = append(extraEnv, "HTTP_PROXY="+proxy, "HTTPS_PROXY="+proxy)
+			}
+			if in.Insecure {
+				extraEnv = append(extraEnv, "ARTEX_INSECURE_TLS=1")
+			}
+
+			out, err := runPythonToolWithTimeout(ctx, filepath.Dir(in.OutJSON), args, extraEnv, nil, 120*time.Second, 40)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("cloud ssrf pivot execution failed: %v", err),
@@ -2067,7 +2264,7 @@ func (t *ToolSet) webPivotCloudSSRF() actool.CoreTool {
 
 // invokeBurpMCPJSON invokes a burp_mcp_server.py tool and returns decoded JSON output with automatic failover metadata.
 func (t *ToolSet) invokeBurpMCPJSON(ctx context.Context, mcpTool string, argsMap map[string]any, errPrefix string) (actool.Result, error) {
-	if isBurpCircuitOpen() && mcpTool != "burp_status" && !isLocalBurpTool(mcpTool) {
+	if t.isBurpCircuitOpen() && mcpTool != "burp_status" && !isLocalBurpTool(mcpTool) {
 		if res, ok := t.tryUnifiedBurpFailover(ctx, mcpTool, argsMap); ok {
 			return res, nil
 		}
@@ -2091,12 +2288,66 @@ func (t *ToolSet) invokeBurpMCPJSON(ctx context.Context, mcpTool string, argsMap
 	return jsonResult(res)
 }
 
+type repeaterInsecureTLSKey struct{}
+
+func withRepeaterInsecureTLS(ctx context.Context, insecure bool) context.Context {
+	if !insecure || ctx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, repeaterInsecureTLSKey{}, true)
+}
+
+func isRepeaterInsecureTLS(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(repeaterInsecureTLSKey{}).(bool)
+	return v
+}
+
+func extractStringSliceArg(argsMap map[string]any, key string) []string {
+	if argsMap == nil {
+		return nil
+	}
+	switch v := argsMap[key].(type) {
+	case []string:
+		return append([]string(nil), v...)
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
 func (t *ToolSet) tryUnifiedBurpFailover(ctx context.Context, mcpTool string, argsMap map[string]any) (actool.Result, bool) {
 	switch mcpTool {
 	case "burp_send_repeater":
 		host, port, useHTTPS, rawReq, ok := extractLiveReqSpec(argsMap)
 		if ok {
-			res, _ := t.executeNativeRepeaterFailover(ctx, rawReq, host, port, useHTTPS)
+			rawBytesB64, _ := argsMap["raw_bytes_b64"].(string)
+			httpVersion, _ := argsMap["http_version"].(string)
+			insecure, _ := argsMap["insecure"].(bool)
+			failCtx := withRepeaterInsecureTLS(ctx, insecure)
+			effRaw := rawReq
+			var extracted map[string]string
+			if prereq, okP := argsMap["prereq_request"].(map[string]any); okP && len(prereq) > 0 {
+				if evars, okE := argsMap["extract_vars"].(map[string]any); okE && len(evars) > 0 {
+					effRaw, extracted = t.applyNativeRepeaterMacroChain(failCtx, effRaw, prereq, evars)
+				}
+			}
+			res, fErr := t.executeNativeRepeaterFailoverWithWire(failCtx, effRaw, rawBytesB64, host, port, useHTTPS, httpVersion)
+			if len(extracted) > 0 && fErr == nil {
+				var m map[string]any
+				if json.Unmarshal([]byte(res.Flatten()), &m) == nil {
+					m["macro_extracted"] = extracted
+					res, _ = jsonResult(m)
+				}
+			}
 			return res, true
 		}
 	case "burp_intruder_run", "burp_send_intruder":
@@ -2109,8 +2360,10 @@ func (t *ToolSet) tryUnifiedBurpFailover(ctx context.Context, mcpTool string, ar
 		return res, true
 	case "burp_active_scan":
 		targetURL, _ := argsMap["target_url"].(string)
-		if targetURL != "" {
-			res, _ := t.executeNativeActiveScanFailover(ctx, targetURL, nil)
+		extraURLs := extractStringSliceArg(argsMap, "urls")
+		insertionPoints := extractStringSliceArg(argsMap, "insertion_points")
+		if targetURL != "" || len(extraURLs) > 0 || t.CRSRuntime() != nil {
+			res, _ := t.executeNativeActiveScanFailoverWithPoints(ctx, targetURL, extraURLs, insertionPoints)
 			return res, true
 		}
 	case "burp_generate_collaborator":
@@ -2170,17 +2423,55 @@ func (t *ToolSet) tryUnifiedBurpFailover(ctx context.Context, mcpTool string, ar
 			}
 		}
 	case "burp_get_sitemap":
-		var endpoints []string
-		if rt := t.CRSRuntime(); rt != nil {
-			for _, ep := range rt.SnapshotEndpoints() {
-				endpoints = append(endpoints, ep.Method+" "+ep.URL)
+		urlPrefix := ""
+		if p, _ := argsMap["url_prefix"].(string); strings.TrimSpace(p) != "" {
+			urlPrefix = strings.TrimSpace(p)
+		}
+		limit := 200
+		switch lv := argsMap["limit"].(type) {
+		case float64:
+			if int(lv) > 0 {
+				limit = int(lv)
+			}
+		case int:
+			if lv > 0 {
+				limit = lv
 			}
 		}
-		if t.as != nil && t.taskID > 0 {
-			if rows, _, err := t.as.ListUntestedAssetsWithSources(t.taskID, "endpoint", 200, 0); err == nil {
+		var endpoints []string
+		seenEP := map[string]bool{}
+		addSitemapEntry := func(entry string) {
+			entry = strings.TrimSpace(entry)
+			if entry == "" || (limit > 0 && len(endpoints) >= limit) {
+				return
+			}
+			epURL := entry
+			if sp := strings.IndexByte(entry, ' '); sp > 0 {
+				epURL = strings.TrimSpace(entry[sp+1:])
+			}
+			if urlPrefix != "" && !strings.HasPrefix(epURL, urlPrefix) {
+				return
+			}
+			if seenEP[entry] {
+				return
+			}
+			seenEP[entry] = true
+			endpoints = append(endpoints, entry)
+		}
+		if rt := t.CRSRuntime(); rt != nil {
+			for _, ep := range rt.SnapshotEndpoints() {
+				addSitemapEntry(ep.Method + " " + ep.URL)
+				if len(endpoints) >= limit {
+					break
+				}
+			}
+		}
+		if t.as != nil && t.taskID > 0 && len(endpoints) < limit {
+			if rows, _, err := t.as.ListUntestedAssetsWithSources(t.taskID, "endpoint", limit, 0); err == nil {
 				for _, row := range rows {
-					if strings.TrimSpace(row.Label) != "" {
-						endpoints = append(endpoints, row.Label)
+					addSitemapEntry(row.Label)
+					if len(endpoints) >= limit {
+						break
 					}
 				}
 			}
@@ -2195,11 +2486,14 @@ func (t *ToolSet) tryUnifiedBurpFailover(ctx context.Context, mcpTool string, ar
 		}
 	case "burp_verify_issue":
 		if host, port, useHTTPS, rawReq, ok := extractLiveReqSpec(argsMap); ok {
-			res, _ := t.executeNativeRepeaterFailover(ctx, rawReq, host, port, useHTTPS)
+			rawBytesB64, _ := argsMap["raw_bytes_b64"].(string)
+			httpVersion, _ := argsMap["http_version"].(string)
+			insecure, _ := argsMap["insecure"].(bool)
+			res, _ := t.executeNativeRepeaterFailoverWithWire(withRepeaterInsecureTLS(ctx, insecure), rawReq, rawBytesB64, host, port, useHTTPS, httpVersion)
 			return res, true
 		}
 		if targetURL, _ := argsMap["url"].(string); strings.TrimSpace(targetURL) != "" {
-			res, _ := t.executeNativeActiveScanFailover(ctx, targetURL, nil)
+			res, _ := t.executeNativeActiveScanFailoverWithPoints(ctx, targetURL, nil, extractStringSliceArg(argsMap, "insertion_points"))
 			return res, true
 		}
 	}
@@ -2211,6 +2505,9 @@ func (t *ToolSet) executeNativeRepeaterFailover(ctx context.Context, rawReq, hos
 }
 
 func (t *ToolSet) executeNativeRepeaterFailoverWithWire(ctx context.Context, rawReq, rawBytesB64, host string, port int, useHTTPS bool, httpVersion string) (actool.Result, error) {
+	insecureTLS := isRepeaterInsecureTLS(ctx) ||
+		strings.TrimSpace(os.Getenv("ARTEX_INSECURE_TLS")) == "1" ||
+		strings.TrimSpace(os.Getenv("BURP_INSECURE_TLS")) == "1"
 	if strings.TrimSpace(rawBytesB64) != "" {
 		rawBytes, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(rawBytesB64))
 		if decErr != nil {
@@ -2240,7 +2537,19 @@ func (t *ToolSet) executeNativeRepeaterFailoverWithWire(ctx context.Context, raw
 		}
 		defer conn.Close()
 		if useHTTPS {
-			tlsConn := tls.Client(conn, &tls.Config{ServerName: strings.TrimSpace(host), InsecureSkipVerify: true, MinVersion: tls.VersionTLS12})
+			tlsCfg := &tls.Config{ServerName: strings.TrimSpace(host), InsecureSkipVerify: insecureTLS, MinVersion: tls.VersionTLS12}
+			if t != nil && t.egressCA != "" {
+				if pem, rErr := os.ReadFile(t.egressCA); rErr == nil {
+					pool, _ := x509.SystemCertPool()
+					if pool == nil {
+						pool = x509.NewCertPool()
+					}
+					if pool.AppendCertsFromPEM(pem) {
+						tlsCfg.RootCAs = pool
+					}
+				}
+			}
+			tlsConn := tls.Client(conn, tlsCfg)
 			if herr := tlsConn.HandshakeContext(ctx); herr != nil {
 				return jsonResult(map[string]any{"error": herr.Error(), "elapsed_ms": time.Since(t0).Milliseconds(), "engine": "artex_native_raw_wire_failover"})
 			}
@@ -2290,7 +2599,7 @@ func (t *ToolSet) executeNativeRepeaterFailoverWithWire(ctx context.Context, raw
 	if err := WaitTargetGuard(ctx, t.taskID, fullURL); err != nil {
 		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
 	}
-	client, err := t.buildHTTPClient(nil, false, true, 15*time.Second)
+	client, err := t.buildHTTPClient(nil, false, insecureTLS, 15*time.Second)
 	if err != nil {
 		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
 	}
@@ -2464,16 +2773,19 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 	}
 	if unlimitedReq {
 		reqBudget = 0
-		argsMap["max_requests"] = 0
-	} else if reqBudget <= 0 {
-		reqBudget = 250
+		delete(argsMap, "max_requests")
+	} else {
+		if reqBudget <= 0 {
+			reqBudget = 250
+		}
+		argsMap["max_requests"] = reqBudget
 	}
 	execReqBudget := reqBudget
 	if execReqBudget == 0 {
 		execReqBudget = 15000
 	}
 	cfgBytes, _ := json.Marshal(argsMap)
-	out, err := t.runTaskPythonToolWithBudget(ctx, "", []string{scriptPath}, cfgBytes, 120*time.Second, execReqBudget)
+	out, err := runPythonToolWithTimeout(ctx, "", []string{scriptPath}, t.pythonExecEnvForHost(targetHost), cfgBytes, 120*time.Second, execReqBudget)
 	if err != nil {
 		if tb != nil && targetHost != "" {
 			fc := ClassifyFailure(0, nil, err.Error()+" "+string(out))
@@ -2556,43 +2868,307 @@ func (t *ToolSet) executeNativeIntruderFailover(ctx context.Context, argsMap map
 }
 
 func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryURL string, extraURLs []string) (actool.Result, error) {
-	targets := append([]string{primaryURL}, extraURLs...)
-	client, err := t.buildValidatorHTTPClient(nil, false, true, 12*time.Second)
+	return t.executeNativeActiveScanFailoverWithPoints(ctx, primaryURL, extraURLs, nil)
+}
+
+func (t *ToolSet) executeNativeActiveScanFailoverWithPoints(ctx context.Context, primaryURL string, extraURLs, insertionPoints []string) (actool.Result, error) {
+	insecureTLS := isRepeaterInsecureTLS(ctx) ||
+		strings.TrimSpace(os.Getenv("ARTEX_INSECURE_TLS")) == "1" ||
+		strings.TrimSpace(os.Getenv("BURP_INSECURE_TLS")) == "1"
+	client, err := t.buildValidatorHTTPClient(nil, false, insecureTLS, 12*time.Second)
 	if err != nil {
 		return jsonResult(map[string]any{"error": err.Error(), "engine": "artex_native_failover"})
 	}
+	type scanParamSpec struct {
+		name    string
+		paramIn string
+	}
+	type nativeScanTarget struct {
+		url          string
+		method       string
+		params       []string
+		bodyFields   []string
+		contentTypes []string
+		headers      map[string]string
+	}
+	targetMap := map[string]*nativeScanTarget{}
+	targetOrder := make([]string, 0, 16)
+	var baseParsed *url.URL
+	if strings.TrimSpace(primaryURL) != "" {
+		if pu, pErr := url.Parse(strings.TrimSpace(primaryURL)); pErr == nil && pu.Scheme != "" && pu.Host != "" {
+			baseParsed = pu
+		}
+	}
+	resolveURL := func(raw string) string {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			return ""
+		}
+		if strings.Contains(s, "://") {
+			return s
+		}
+		if baseParsed != nil {
+			if ref, rErr := url.Parse(s); rErr == nil {
+				return baseParsed.ResolveReference(ref).String()
+			}
+		}
+		return s
+	}
+	appendUnique := func(dst []string, items ...string) []string {
+		seen := make(map[string]bool, len(dst))
+		for _, v := range dst {
+			seen[v] = true
+		}
+		for _, item := range items {
+			it := strings.TrimSpace(item)
+			if it != "" && !seen[it] {
+				seen[it] = true
+				dst = append(dst, it)
+			}
+		}
+		return dst
+	}
+	addTarget := func(rawURL, method string, params, bodyFields, contentTypes []string, hdrs map[string]string) {
+		resolved := resolveURL(rawURL)
+		if resolved == "" {
+			return
+		}
+		m := strings.ToUpper(strings.TrimSpace(method))
+		if m == "" {
+			m = http.MethodGet
+		}
+		key := m + " " + resolved
+		tgt, ok := targetMap[key]
+		if !ok {
+			tgt = &nativeScanTarget{
+				url:     resolved,
+				method:  m,
+				headers: map[string]string{},
+			}
+			targetMap[key] = tgt
+			targetOrder = append(targetOrder, key)
+		}
+		tgt.params = appendUnique(tgt.params, params...)
+		tgt.bodyFields = appendUnique(tgt.bodyFields, bodyFields...)
+		tgt.contentTypes = appendUnique(tgt.contentTypes, contentTypes...)
+		for hk, hv := range hdrs {
+			if strings.TrimSpace(hk) != "" && strings.TrimSpace(hv) != "" {
+				tgt.headers[strings.TrimSpace(hk)] = strings.TrimSpace(hv)
+			}
+		}
+	}
+
+	if strings.TrimSpace(primaryURL) != "" {
+		addTarget(primaryURL, http.MethodGet, insertionPoints, nil, nil, nil)
+	}
+	for _, u := range extraURLs {
+		if strings.TrimSpace(u) != "" {
+			addTarget(u, http.MethodGet, insertionPoints, nil, nil, nil)
+		}
+	}
+
+	sharedAuthHeaders := map[string]string{}
+	if t != nil && t.taskID > 0 {
+		snapHdrs, snapCookies := GetTaskSessionAuthSnapshot(t.taskID, "user_a")
+		for hk, hv := range snapHdrs {
+			if strings.TrimSpace(hk) != "" && strings.TrimSpace(hv) != "" {
+				sharedAuthHeaders[strings.TrimSpace(hk)] = strings.TrimSpace(hv)
+			}
+		}
+		if len(snapCookies) > 0 {
+			var parts []string
+			for _, c := range snapCookies {
+				if c != nil && strings.TrimSpace(c.Name) != "" {
+					parts = append(parts, strings.TrimSpace(c.Name)+"="+strings.TrimSpace(c.Value))
+				}
+			}
+			if len(parts) > 0 && headerCI(sharedAuthHeaders, "Cookie") == "" {
+				sharedAuthHeaders["Cookie"] = strings.Join(parts, "; ")
+			}
+		}
+	}
+
+	drainedCRSEndpoints := 0
+	drainedCRSSeeds := 0
+	if rt := t.CRSRuntime(); rt != nil {
+		for _, art := range rt.PeekAuthArtifacts() {
+			val := strings.TrimSpace(art.Value)
+			if val == "" {
+				continue
+			}
+			kind := strings.ToLower(strings.TrimSpace(art.Kind))
+			hdrName := strings.TrimSpace(art.Header)
+			switch kind {
+			case "cookie":
+				if existing := sharedAuthHeaders["Cookie"]; existing == "" {
+					sharedAuthHeaders["Cookie"] = val
+				} else if !strings.Contains(existing, val) {
+					sharedAuthHeaders["Cookie"] = existing + "; " + val
+				}
+			case "jwt", "bearer", "oauth":
+				if hdrName == "" {
+					hdrName = "Authorization"
+				}
+				if headerCI(sharedAuthHeaders, hdrName) == "" {
+					if strings.EqualFold(hdrName, "Authorization") && !strings.HasPrefix(strings.ToLower(val), "bearer ") {
+						sharedAuthHeaders[hdrName] = "Bearer " + val
+					} else {
+						sharedAuthHeaders[hdrName] = val
+					}
+				}
+			case "api_key", "session_token", "header":
+				if hdrName == "" {
+					hdrName = "X-API-Key"
+				}
+				if headerCI(sharedAuthHeaders, hdrName) == "" {
+					sharedAuthHeaders[hdrName] = val
+				}
+			}
+		}
+		for _, ep := range rt.DrainEndpoints(0) {
+			drainedCRSEndpoints++
+			epHdrs := map[string]string{}
+			if len(ep.Cookies) > 0 {
+				epHdrs["Cookie"] = strings.Join(ep.Cookies, "; ")
+			}
+			addTarget(ep.URL, ep.Method, append(append([]string(nil), ep.Params...), insertionPoints...), ep.BodyFields, ep.ContentTypes, epHdrs)
+		}
+		for _, hs := range rt.DrainHTTPSeeds(0) {
+			if strings.TrimSpace(hs.Path) == "" {
+				continue
+			}
+			drainedCRSSeeds++
+			var pList, bList []string
+			if strings.TrimSpace(hs.Param) != "" {
+				m := strings.ToUpper(strings.TrimSpace(hs.Method))
+				if m == http.MethodPost || m == http.MethodPut || m == http.MethodPatch {
+					bList = []string{hs.Param}
+				} else {
+					pList = []string{hs.Param}
+				}
+			}
+			addTarget(hs.Path, hs.Method, pList, bList, nil, nil)
+		}
+	}
+
 	capProf := EffectiveCapabilityProfile(t.taskID)
 	findings := []map[string]any{}
 	var tb *TaskBlackboard
 	if t != nil && t.taskID > 0 {
 		tb = GetTaskBlackboard(t.taskID)
 	}
-	for idx, u := range targets {
-		if idx >= 8 || strings.TrimSpace(u) == "" {
+	auditedTargets := 0
+	paramsProbed := 0
+	corsTestedURLs := map[string]bool{}
+
+	for _, key := range targetOrder {
+		if ctx.Err() != nil {
 			break
 		}
-		relSlot, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, u)
+		tgt := targetMap[key]
+		if tgt == nil || strings.TrimSpace(tgt.url) == "" {
+			continue
+		}
+		relSlot, pErr := t.preflightProgramHTTP(ctx, tgt.method, tgt.url)
 		if pErr != nil {
 			continue
 		}
 		relSlot()
-		if vErr := verifyProxiedTargetIPs(ctx, t.taskID, u); vErr != nil {
+		if vErr := verifyProxiedTargetIPs(ctx, t.taskID, tgt.url); vErr != nil {
 			continue
 		}
-		uHost := extractHostFromRawURL(u)
+		auditedTargets++
+		uHost := extractHostFromRawURL(tgt.url)
 		var hostIntel HostIntelligenceSummary
 		if tb != nil && uHost != "" {
-			hostIntel = tb.QueryHostIntelligence(uHost, u)
+			hostIntel = tb.QueryHostIntelligence(uHost, tgt.url)
 		}
-		var spec validators.TargetSpec
-		spec.WAFVendor = hostIntel.KnownWAF
-		ApplyCapabilityToTargetSpec(&spec, capProf)
-		tok := validators.NewToken()
-		for _, r := range []*validators.Result{
-			validators.RunCORS(ctx, client, u, "", tok, spec),
-			validators.RunXSS(ctx, client, u, "q", tok, validators.XSSOptions{Spec: &spec}),
-			validators.RunSQLi(ctx, client, u, "id", tok, spec),
-		} {
+
+		baseHdrs := make(map[string]string, len(sharedAuthHeaders)+len(tgt.headers))
+		for hk, hv := range sharedAuthHeaders {
+			baseHdrs[hk] = hv
+		}
+		for hk, hv := range tgt.headers {
+			baseHdrs[hk] = hv
+		}
+		var baseSpec validators.TargetSpec
+		baseSpec.Method = tgt.method
+		if len(baseHdrs) > 0 {
+			baseSpec.Headers = baseHdrs
+		}
+		baseSpec.WAFVendor = hostIntel.KnownWAF
+		baseSpec.TaskID = t.taskID
+		ApplyCapabilityToTargetSpec(&baseSpec, capProf)
+
+		var probeParams []scanParamSpec
+		seenProbe := map[string]bool{}
+		addProbeParam := func(name, paramIn string) {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				return
+			}
+			pk := paramIn + ":" + name
+			if seenProbe[pk] {
+				return
+			}
+			seenProbe[pk] = true
+			probeParams = append(probeParams, scanParamSpec{name: name, paramIn: paramIn})
+		}
+		if pu, uErr := url.Parse(tgt.url); uErr == nil {
+			for qk := range pu.Query() {
+				addProbeParam(qk, "query")
+			}
+		}
+		for _, p := range tgt.params {
+			addProbeParam(p, "query")
+		}
+		bodyParamIn := "form"
+		for _, ct := range tgt.contentTypes {
+			if strings.Contains(strings.ToLower(ct), "json") {
+				bodyParamIn = "json"
+				break
+			}
+		}
+		if len(tgt.contentTypes) == 0 && (tgt.method == http.MethodPost || tgt.method == http.MethodPut || tgt.method == http.MethodPatch) {
+			bodyParamIn = "json"
+		}
+		for _, bf := range tgt.bodyFields {
+			addProbeParam(bf, bodyParamIn)
+		}
+
+		var results []*validators.Result
+		if !corsTestedURLs[tgt.url] {
+			corsTestedURLs[tgt.url] = true
+			corsSpec := baseSpec
+			corsSpec.Method = http.MethodGet
+			results = append(results, validators.RunCORS(ctx, client, tgt.url, "", validators.NewToken(), corsSpec))
+		}
+
+		if len(probeParams) > 0 {
+			for _, pp := range probeParams {
+				if ctx.Err() != nil {
+					break
+				}
+				paramsProbed++
+				pSpec := baseSpec
+				pSpec.ParamIn = pp.paramIn
+				if (pp.paramIn == "json" || pp.paramIn == "form") && (pSpec.Method == "" || pSpec.Method == http.MethodGet) {
+					pSpec.Method = http.MethodPost
+				}
+				results = append(results,
+					validators.RunXSS(ctx, client, tgt.url, pp.name, validators.NewToken(), validators.XSSOptions{Spec: &pSpec}),
+					validators.RunSQLi(ctx, client, tgt.url, pp.name, validators.NewToken(), pSpec),
+				)
+			}
+		} else {
+			paramsProbed += 2
+			results = append(results,
+				validators.RunXSS(ctx, client, tgt.url, "q", validators.NewToken(), validators.XSSOptions{Spec: &baseSpec}),
+				validators.RunSQLi(ctx, client, tgt.url, "id", validators.NewToken(), baseSpec),
+			)
+		}
+
+		for _, r := range results {
 			if r != nil && tb != nil {
 				cls := FailNone
 				if r.RateLimited {
@@ -2603,7 +3179,7 @@ func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryUR
 				tb.RecordAttemptOutcome(AttemptOutcome{
 					Host:            uHost,
 					WAFVendor:       hostIntel.KnownWAF,
-					EndpointPattern: u,
+					EndpointPattern: tgt.url,
 					ToolName:        "web_burp_active_scan_" + r.Class,
 					Class:           cls,
 					Success:         r.Verdict == validators.VerdictPass,
@@ -2613,7 +3189,8 @@ func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryUR
 			if r != nil && r.Verdict == validators.VerdictPass {
 				marker := MintValidationMarkerWithNonce(t.taskID, "burpverify", r.Token)
 				findings = append(findings, map[string]any{
-					"url":    u,
+					"url":    tgt.url,
+					"method": tgt.method,
 					"class":  r.Class,
 					"marker": marker,
 					"note":   r.Note,
@@ -2622,11 +3199,14 @@ func (t *ToolSet) executeNativeActiveScanFailover(ctx context.Context, primaryUR
 		}
 	}
 	return jsonResult(map[string]any{
-		"status":   "completed_via_native_failover",
-		"engine":   "artex_native_failover",
-		"audited":  min(len(targets), 8),
-		"findings": findings,
-		"note":     "Burp Suite Pro MCP unavailable; executed targeted ARTEX native validator baseline automatically.",
+		"status":                "completed_via_native_failover",
+		"engine":                "artex_native_failover",
+		"audited":               auditedTargets,
+		"drained_crs_endpoints": drainedCRSEndpoints,
+		"drained_crs_seeds":     drainedCRSSeeds,
+		"params_probed":         paramsProbed,
+		"findings":              findings,
+		"note":                  "Burp Suite Pro MCP unavailable; executed targeted ARTEX native validator baseline automatically across explicit and CRSRuntime-drained endpoints.",
 	})
 }
 
@@ -2667,7 +3247,7 @@ func classifyBurpIssueForGraph(issName, issURL string) (PrimitiveClass, []Capabi
 		pClass = ClassAuthBypass
 		yields = append(yields, Capability{Type: "CROSS_ORIGIN", Key: "CREDENTIALED_READ", Value: issURL})
 	case strings.Contains(lowerName, "xss") || strings.Contains(lowerName, "cross-site scripting"):
-		pClass = ClassAuthBypass
+		pClass = ClassXSS
 		yields = append(yields, Capability{Type: "SESSION", Key: "VICTIM_DOM_ACCESS", Value: issURL})
 	case strings.Contains(lowerName, "csrf") || strings.Contains(lowerName, "idor") || strings.Contains(lowerName, "bola") || strings.Contains(lowerName, "jwt") || strings.Contains(lowerName, "auth"):
 		pClass = ClassAuthBypass
@@ -2678,9 +3258,18 @@ func classifyBurpIssueForGraph(issName, issURL string) (PrimitiveClass, []Capabi
 	case strings.Contains(lowerName, "secret") || strings.Contains(lowerName, "token") || strings.Contains(lowerName, "disclosure") || strings.Contains(lowerName, "source") || strings.Contains(lowerName, "introspection"):
 		pClass = ClassInfoLeak
 		yields = append(yields, Capability{Type: "SECRET", Key: "SIGNING_OR_API_KEY", Value: issURL})
-	case strings.Contains(lowerName, "cache") || strings.Contains(lowerName, "redirect") || strings.Contains(lowerName, "smuggl"):
+	case strings.Contains(lowerName, "cache"):
+		pClass = ClassCachePoisoning
+		yields = append(yields, Capability{Type: "DELIVERY", Key: "CACHE_POISONING", Value: issURL})
+	case strings.Contains(lowerName, "smuggl") || strings.Contains(lowerName, "desync") || strings.Contains(lowerName, "crlf"):
+		pClass = ClassSmugglingDesync
+		yields = append(yields, Capability{Type: "DELIVERY", Key: "REQUEST_SMUGGLING_DESYNC", Value: issURL})
+	case strings.Contains(lowerName, "race") || strings.Contains(lowerName, "toctou"):
+		pClass = ClassRaceCondition
+		yields = append(yields, Capability{Type: "RACE_CONDITION", Key: "LIMIT_OVERRUN", Value: issURL})
+	case strings.Contains(lowerName, "redirect"):
 		pClass = ClassAuthBypass
-		yields = append(yields, Capability{Type: "DELIVERY", Key: "CACHE_OR_ORIGIN_PIVOT", Value: issURL})
+		yields = append(yields, Capability{Type: "DELIVERY", Key: "OPEN_REDIRECT_PIVOT", Value: issURL})
 	}
 	return pClass, yields, requires
 }
@@ -3079,6 +3668,7 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 				"primitive_id":     map[string]any{"type": "string", "description": "Optional Primitive ID in PrimitiveGraph to promote ('verified') or downgrade."},
 				"create_tab":       map[string]any{"type": "boolean"},
 				"tab_name":         map[string]any{"type": "string"},
+				"insecure":         map[string]any{"type": "boolean", "description": "Allow self-signed/untrusted TLS certificates on native failover (default: false)."},
 			},
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
@@ -3089,6 +3679,7 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 				TargetHost  string `json:"target_host"`
 				TargetPort  int    `json:"target_port"`
 				UseHTTPS    bool   `json:"use_https"`
+				Insecure    bool   `json:"insecure"`
 				PrimitiveID string `json:"primitive_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
@@ -3099,9 +3690,9 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 			}
 			if strings.TrimSpace(in.RawRequest) != "" && strings.TrimSpace(in.TargetHost) != "" {
 				if sErr := t.checkProgramScannerAllowed("burp"); sErr != nil {
-				return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
-			}
-			if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
+					return jsonResult(map[string]any{"error": "ProgramProfile scanner policy: " + sErr.Error()})
+				}
+				if allowed, reason := t.authorizeRawHTTPTarget(ctx, in.TargetHost, in.TargetPort, in.UseHTTPS, in.RawRequest); !allowed {
 					return jsonResult(map[string]any{"error": reason})
 				}
 			} else if strings.TrimSpace(in.URL) != "" {
@@ -3114,7 +3705,9 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 			out, err := t.callBurpMCPWithCircuit(ctx, "burp_verify_issue", argsMap, false)
 			if err != nil {
 				if strings.TrimSpace(in.RawRequest) != "" && strings.TrimSpace(in.TargetHost) != "" {
-					if failRes, ferr := t.executeNativeRepeaterFailover(ctx, in.RawRequest, in.TargetHost, in.TargetPort, in.UseHTTPS); ferr == nil {
+					rawBytesB64, _ := argsMap["raw_bytes_b64"].(string)
+					httpVersion, _ := argsMap["http_version"].(string)
+					if failRes, ferr := t.executeNativeRepeaterFailoverWithWire(withRepeaterInsecureTLS(ctx, in.Insecure), in.RawRequest, rawBytesB64, in.TargetHost, in.TargetPort, in.UseHTTPS, httpVersion); ferr == nil {
 						return failRes, nil
 					}
 				}
@@ -3141,7 +3734,7 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 				switch verdict {
 				case "verified":
 					pg.UpdateConfidence(in.PrimitiveID, "verified")
-					pg.UpdateState(in.PrimitiveID, "verified")
+					pg.UpdateState(in.PrimitiveID, "active")
 					resMap["primitive_updated"] = "verified"
 				case "false_positive":
 					pg.UpdateConfidence(in.PrimitiveID, "mitigated")
@@ -3154,7 +3747,7 @@ func (t *ToolSet) webBurpVerifyIssue() actool.CoreTool {
 					Class:      pClass,
 					Name:       fmt.Sprintf("Verified Burp Issue: %s (%s)", issueType, in.URL),
 					Confidence: "verified",
-					State:      "verified",
+					State:      "active",
 					Yields:     []Capability{{Type: "VERIFIED_WEB_EXPLOIT", Key: strings.ToUpper(issueType), Value: in.URL}},
 					Context:    map[string]any{"url": in.URL, "issue_type": issueType, "source": "web_burp_verify_issue"},
 				}, true)

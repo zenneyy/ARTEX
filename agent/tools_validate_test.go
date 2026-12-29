@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,5 +53,23 @@ func TestBuildValidatorOOB_ListenerFallback(t *testing.T) {
 
 	if !oob.WaitOOB(token, 2*time.Second) {
 		t.Fatalf("expected listener fallback WaitOOB to observe HTTP token %q at %s", token, oob.Base)
+	}
+}
+
+func TestClassifyBuiltInValidatorRunner_NonEnglishAndCachePoisoning(t *testing.T) {
+	cases := []struct {
+		vulnClass string
+		want      string
+	}{
+		{"SQL注入", "sqli"},
+		{"反射型XSS", "xss"},
+		{"服务端请求伪造", "ssrf"},
+		{"cache_poisoning", "cache_poisoning"},
+		{"缓存投毒", "cache_poisoning"},
+	}
+	for _, tc := range cases {
+		if got := classifyBuiltInValidatorRunner(strings.ToLower(tc.vulnClass), tc.vulnClass); got != tc.want {
+			t.Errorf("classifyBuiltInValidatorRunner(%q) = %q, want %q", tc.vulnClass, got, tc.want)
+		}
 	}
 }

@@ -219,10 +219,10 @@ void handle_packet(const char *in, int offset, int chunk_len) {
 	}
 
 	var sliceOut struct {
-		Status            string   `json:"status"`
-		TargetFunction    string   `json:"target_function"`
-		SliceLines        []int    `json:"slice_lines"`
-		FormattedCode     string   `json:"formatted_code"`
+		Status            string `json:"status"`
+		TargetFunction    string `json:"target_function"`
+		SliceLines        []int  `json:"slice_lines"`
+		FormattedCode     string `json:"formatted_code"`
 		ControlPredicates []struct {
 			Line      int    `json:"line"`
 			Condition string `json:"condition"`
@@ -329,10 +329,10 @@ void dispatch_system_exec(char *user_input) {
 	}
 
 	var out struct {
-		Status               string      `json:"status"`
-		TotalScanned         int         `json:"total_scanned"`
-		TotalHypotheses      int         `json:"total_hypotheses"`
-		RankedHypotheses     []struct {
+		Status           string `json:"status"`
+		TotalScanned     int    `json:"total_scanned"`
+		TotalHypotheses  int    `json:"total_hypotheses"`
+		RankedHypotheses []struct {
 			HypothesisID       string `json:"hypothesis_id"`
 			VulnClass          string `json:"vuln_class"`
 			TargetFunction     string `json:"target_function"`

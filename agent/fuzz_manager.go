@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -68,16 +69,18 @@ type FuzzCrash struct {
 
 // FuzzStagnation represents a coverage plateau event.
 type FuzzStagnation struct {
-	Event              string         `json:"event"`
-	StagnationSeconds  float64        `json:"stagnation_seconds"`
-	LastCoverage       map[string]any `json:"last_coverage"`
-	CorpusDir          string         `json:"corpus_dir"`
-	Timestamp          string         `json:"timestamp"`
+	Event             string         `json:"event"`
+	StagnationSeconds float64        `json:"stagnation_seconds"`
+	LastCoverage      map[string]any `json:"last_coverage"`
+	CorpusDir         string         `json:"corpus_dir"`
+	Timestamp         string         `json:"timestamp"`
 }
 
 // FuzzSessionSummary is the final summary from a stopped session.
 type FuzzSessionSummary struct {
 	FuzzTelemetry
+	Binary              string           `json:"binary,omitempty"`
+	CorpusDir           string           `json:"corpus_dir,omitempty"`
 	Status              string           `json:"status"`
 	ExitCode            *int             `json:"exit_code"`
 	Crashes             []FuzzCrash      `json:"crashes"`
@@ -112,8 +115,8 @@ type managedFuzzSession struct {
 	finalSummary     *FuzzSessionSummary
 
 	// Channel for event notifications (crashes, stagnation)
-	eventCh         chan map[string]any
-	done            chan struct{}
+	eventCh           chan map[string]any
+	done              chan struct{}
 	suppressEvents    atomic.Bool
 	plateauInFlight   atomic.Bool
 	lastPlateauAt     atomic.Int64
@@ -325,20 +328,29 @@ func (m *FuzzManager) StartSession(
 	telCopy := *sess.latestTelemetry
 	sess.mu.Unlock()
 
-	// Background goroutine: read streaming JSON events from daemon stdout
+	// Background goroutine: read streaming JSON events from daemon stdout (unbounded line length with safe cap)
 	go func() {
 		defer close(sess.done)
 		stdout := stream.StdoutReader()
 		if stdout != nil {
-			scanner := bufio.NewScanner(stdout)
-			scanner.Buffer(make([]byte, 1024*1024), 1024*1024) // 1MB line buffer for large traces
-			for scanner.Scan() {
-				line := scanner.Bytes()
-				var evt map[string]any
-				if err := json.Unmarshal(line, &evt); err != nil {
-					continue
+			reader := bufio.NewReaderSize(stdout, 64*1024)
+			for {
+				line, err := reader.ReadBytes('\n')
+				if len(line) > 0 {
+					trimmed := strings.TrimSpace(string(line))
+					if trimmed != "" {
+						var evt map[string]any
+						if uErr := json.Unmarshal([]byte(trimmed), &evt); uErr == nil {
+							m.processEvent(sessionID, evt)
+						}
+					}
 				}
-				m.processEvent(sessionID, evt)
+				if err != nil {
+					if err != io.EOF {
+						break
+					}
+					break
+				}
 			}
 		}
 		_ = stream.Close()
@@ -473,6 +485,8 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 			tel.IsRunning = false
 			summary := &FuzzSessionSummary{
 				FuzzTelemetry:       *tel,
+				Binary:              sess.binary,
+				CorpusDir:           sess.corpusDir,
 				Status:              "stopped",
 				Crashes:             sess.crashes,
 				StagnationEventList: sess.stagnationEvents,
@@ -509,11 +523,11 @@ func (m *FuzzManager) processEvent(sessionID string, evt map[string]any) {
 	}
 	suppressed := m.suppressEvents.Load() || sess.suppressEvents.Load()
 	var (
-		triggerEsc      bool
-		escBin          string
-		escCorpus       string
-		escArtifactDir  string
-		escStagCount    int
+		triggerEsc     bool
+		escBin         string
+		escCorpus      string
+		escArtifactDir string
+		escStagCount   int
 	)
 	stagBin := sess.binary
 	stagCount := len(sess.stagnationEvents)
@@ -702,6 +716,15 @@ func (m *FuzzManager) maybeTriggerPlateauEscape(sess *managedFuzzSession, sessio
 						if raw, ferr := os.ReadFile(filepath.Join(drillerOut, e.Name())); ferr == nil && len(raw) > 0 {
 							if _, ierr := m.InjectSeed(sessionID, raw, "auto_driller_angr"); ierr == nil {
 								injected++
+							} else if m.taskID > 0 {
+								if rt := PeekTaskCRSRuntime(m.taskID); rt != nil {
+									rt.QueueBinarySeed(CRSSeedPayload{
+										Kind:      "binary",
+										SinkClass: "CONCOLIC_BRANCH",
+										RawBytes:  raw,
+										Source:    "auto_driller_angr",
+									})
+								}
 							}
 						}
 					}
@@ -913,6 +936,8 @@ func (m *FuzzManager) StopSession(sessionID string) (*FuzzSessionSummary, error)
 		tel.RuntimeSeconds = time.Since(sess.started).Seconds()
 		summary = &FuzzSessionSummary{
 			FuzzTelemetry:       *tel,
+			Binary:              sess.binary,
+			CorpusDir:           sess.corpusDir,
 			Status:              "stopped",
 			Crashes:             sess.crashes,
 			StagnationEventList: sess.stagnationEvents,

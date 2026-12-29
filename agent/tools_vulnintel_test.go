@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/vulnintel"
 )
 
@@ -157,5 +159,40 @@ func TestNucleiEgressNote(t *testing.T) {
 	got := nucleiEgressNote("http://127.0.0.1:8788")
 	if !strings.Contains(got, "-proxy") || !strings.Contains(got, "proxy_status") {
 		t.Fatalf("非空代理提示应含 -proxy 与 proxy_status, got %q", got)
+	}
+}
+
+func TestVulnIntel_CWESkillsProxyAndNucleiScope(t *testing.T) {
+	SetCweSkillIndex(map[string][]string{"CWE-79": {"xss-skill"}})
+	t.Cleanup(func() { SetCweSkillIndex(nil) })
+
+	cwes := extractCWEsFromNVDObject(map[string]any{
+		"weaknesses": []any{
+			map[string]any{
+				"description": []any{
+					map[string]any{"value": "CWE-79"},
+				},
+			},
+		},
+	})
+	if !reflect.DeepEqual(cwes, []string{"CWE-79"}) {
+		t.Fatalf("extractCWEsFromNVDObject = %v", cwes)
+	}
+	if skills := relatedSkillsFor(cwes); !reflect.DeepEqual(skills, []string{"xss-skill"}) {
+		t.Fatalf("relatedSkillsFor = %v", skills)
+	}
+
+	ts := NewToolSet(nil, "vulnintel-scope-test")
+	ts.SetTaskID(9904)
+	ts.SetEgressProxy("http://127.0.0.1:8788", "")
+	ts.SetProgramProfile(&db.ProgramProfile{RPS: 3.0, ScannersAllowed: []string{"httpx"}})
+
+	hc, prof := vulnIntelHTTPClient(context.Background(), ts, "https://services.nvd.nist.gov/rest/json/cves/2.0")
+	if hc == nil || prof.UserAgent == "" {
+		t.Fatalf("expected valid HTTP client and OPSEC profile")
+	}
+	args := ts.nucleiScanArgs("https://example.com", "", "")
+	if args.RateLimit > 3 {
+		t.Fatalf("expected ProgramProfile RPS to cap nuclei RateLimit <= 3, got %d", args.RateLimit)
 	}
 }

@@ -15,6 +15,56 @@ import (
 	actool "github.com/Autumn-27/norma/tool"
 )
 
+func normalizeMiniAppRoutePath(raw string) string {
+	norm := strings.TrimSpace(raw)
+	if norm == "" || strings.ContainsAny(norm, "\r\n\x00\t \"'<>`") {
+		return ""
+	}
+	norm = strings.ReplaceAll(norm, `\/`, "/")
+	if strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") {
+		return norm
+	}
+	if strings.HasPrefix(norm, "//") {
+		norm = "/" + strings.TrimLeft(norm, "/")
+	} else if !strings.HasPrefix(norm, "/") {
+		if !strings.Contains(norm, "/") {
+			return ""
+		}
+		norm = "/" + strings.TrimLeft(norm, "/")
+	}
+	return norm
+}
+
+func resolveMiniAppAuthHeader(kind, explicitHdr, val string) (string, string, bool) {
+	k := strings.ToLower(strings.TrimSpace(kind))
+	h := strings.TrimSpace(explicitHdr)
+	v := strings.TrimSpace(val)
+	if v == "" || strings.Contains(v, "***") || strings.ContainsAny(k+h+v, "\r\n\x00") {
+		return "", "", false
+	}
+	if h == "" {
+		switch {
+		case k == "jwt" || k == "bearer":
+			h = "Authorization"
+			if !strings.HasPrefix(strings.ToLower(v), "bearer ") {
+				v = "Bearer " + v
+			}
+		case k == "cookie" || k == "session_cookie":
+			h = "Cookie"
+		case k == "api_key" || k == "apikey" || k == "x-api-key":
+			h = "X-API-Key"
+		default:
+			h = strings.TrimSpace(kind)
+		}
+	} else if strings.EqualFold(h, "authorization") && (k == "jwt" || k == "bearer") && !strings.HasPrefix(strings.ToLower(v), "bearer ") {
+		v = "Bearer " + v
+	}
+	if h == "" || strings.ContainsAny(h+v, "\r\n\x00") {
+		return "", "", false
+	}
+	return h, v, true
+}
+
 // miniapp_audit（v0.4.99）：微信小程序解包产物静态审计。
 // 直接执行内置 Python AST/正则审计管线（js_audit.py --dir），支持 <dir>/raw 与
 // <dir>/source 两种布局，并把提取到的路由、接口、硬编码密钥与云函数自动回灌入资产与事实表。
@@ -38,7 +88,7 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("参数解析失败: " + err.Error()), nil
 			}
-			dir := strings.TrimSpace(a.Dir)
+			dir := normalizeCrossOSPath(a.Dir)
 			if dir == "" {
 				return actool.Errorf("dir 不能为空"), nil
 			}
@@ -48,7 +98,7 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 			if strings.TrimSpace(t.runDir) == "" {
 				return actool.Errorf("miniapp_audit 未启用: 本次 run 没有可用的工作目录"), nil
 			}
-			runDir := t.runDir
+			runDir := normalizeCrossOSPath(t.runDir)
 			taskRoot := runDir
 			// worker 的 runDir 形如 tasks/<id>/i<N>；任务根是它的父目录。
 			if ok, _ := regexp.MatchString(`^i[0-9]+$`, filepath.Base(runDir)); ok {
@@ -86,16 +136,19 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 					}
 				}
 			}
-			if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-				abs = resolved
+			if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+				if reason, blocked := pp.ValidatePath(abs, taskRoot, false); blocked {
+					return actool.Errorf(fmt.Sprintf("dir 超出任务目录范围: %s (%s)", a.Dir, reason)), nil
+				}
 			}
-			if resolved, err := filepath.EvalSymlinks(taskRoot); err == nil {
-				taskRoot = resolved
-			}
-			rel, err := filepath.Rel(taskRoot, abs)
-			if err != nil || strings.HasPrefix(rel, "..") {
+			confinedDir, cErr := sandbox.ResolveConfinedPath(taskRoot, abs, true)
+			if cErr != nil {
+				if os.IsNotExist(cErr) {
+					return actool.Errorf(fmt.Sprintf("目录不存在或不可读: %v", cErr)), nil
+				}
 				return actool.Errorf(fmt.Sprintf("dir 超出任务目录范围: %s", a.Dir)), nil
 			}
+			abs = confinedDir
 			info, err := os.Stat(abs)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("目录不存在或不可读: %v", err)), nil
@@ -103,11 +156,14 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 			if !info.IsDir() {
 				return actool.Errorf(fmt.Sprintf("dir 不是目录: %s", a.Dir)), nil
 			}
+			outDir, outErr := resolveConfinedTaskPath(ctx, runDir, "miniapp-audit", true)
+			if outErr != nil {
+				return actool.Errorf(fmt.Sprintf("out_dir 超出任务目录范围: %v", outErr)), nil
+			}
 			script := t.ensureJsAuditScript()
 			if script == "" {
 				return actool.Errorf("miniapp_audit 未启用: 脚本落盘失败"), nil
 			}
-			outDir := filepath.Join(runDir, "miniapp-audit")
 			pyArgs := []string{script, "--dir", abs, "--out", outDir}
 			quotedParts := []string{"python3", quoteShell(script), "--dir", quoteShell(abs), "--out", quoteShell(outDir)}
 			if appid := strings.TrimSpace(a.AppID); appid != "" {
@@ -119,7 +175,11 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 				quotedParts = append(quotedParts, "--no-osv")
 			}
 			runCmd := strings.Join(quotedParts, " ")
-			execOut, execErr := runPythonToolWithEnv(ctx, runDir, pyArgs, append(t.pythonExecEnv(), "ARTEX_RAW_AUTH_SIDECAR=1"), nil)
+			execOut, execErr := runPythonToolWithTimeout(
+				ctx, runDir, pyArgs,
+				append(t.pythonExecEnv(), "ARTEX_RAW_AUTH_SIDECAR=1"),
+				nil, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 0,
+			)
 			rawSidecarPath := filepath.Join(outDir, "raw_auth_artifacts.json")
 			defer os.Remove(rawSidecarPath)
 			reportPath := filepath.Join(outDir, "report.json")
@@ -135,6 +195,7 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 					if arr, ok := reportDoc[k].([]any); ok {
 						for _, item := range arr {
 							var epURL string
+							epMethod := "GET"
 							switch v := item.(type) {
 							case string:
 								epURL = strings.TrimSpace(v)
@@ -143,26 +204,19 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 								if epURL == "" {
 									epURL, _ = v["path"].(string)
 								}
+								if m, _ := v["method"].(string); strings.TrimSpace(m) != "" {
+									epMethod = normalizeHTTPMethodOrGET(m)
+								}
 							}
-							if epURL != "" {
-								norm := epURL
-								if !strings.HasPrefix(norm, "http://") && !strings.HasPrefix(norm, "https://") && !strings.HasPrefix(norm, "/") {
-									if !strings.Contains(norm, "/") || strings.ContainsAny(norm, " \t\r\n") {
-										norm = ""
-									} else {
-										norm = "/" + strings.TrimLeft(norm, "/")
+							if norm := normalizeMiniAppRoutePath(epURL); norm != "" {
+								if strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") {
+									if _, added, _ := t.ingestDiscoveredEndpoint(ctx, norm, epMethod, "miniapp_audit", nil, false, ""); added {
+										ingestedEndpoints++
+										continue
 									}
 								}
-								if norm != "" {
-									if strings.HasPrefix(norm, "http://") || strings.HasPrefix(norm, "https://") {
-										if _, added, _ := t.ingestDiscoveredEndpoint(ctx, norm, "GET", "miniapp_audit", nil, false, ""); added {
-											ingestedEndpoints++
-											continue
-										}
-									}
-									if rt != nil && rt.QueueEndpoint(CRSSeedEndpoint{Method: "GET", URL: norm, Source: "miniapp_audit"}) {
-										ingestedEndpoints++
-									}
+								if rt != nil && rt.QueueEndpoint(CRSSeedEndpoint{Method: epMethod, URL: norm, Source: "miniapp_audit"}) {
+									ingestedEndpoints++
 								}
 							}
 						}
@@ -173,14 +227,11 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 					if json.Unmarshal(sideRaw, &rawSecs) == nil {
 						for _, mObj := range rawSecs {
 							kind, _ := mObj["type"].(string)
+							explicitHdr, _ := mObj["header"].(string)
 							val, _ := mObj["value"].(string)
-							if strings.TrimSpace(val) == "" || strings.Contains(val, "***") {
+							hdr, hVal, ok := resolveMiniAppAuthHeader(kind, explicitHdr, val)
+							if !ok {
 								continue
-							}
-							hdr, hVal := kind, val
-							if strings.EqualFold(kind, "jwt") && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(val)), "bearer ") {
-								hdr = "Authorization"
-								hVal = "Bearer " + strings.TrimSpace(val)
 							}
 							if rt != nil && rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: hdr, Value: hVal}) {
 								ingestedSecrets++
@@ -199,27 +250,31 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 					for _, item := range secs {
 						if mObj, ok := item.(map[string]any); ok {
 							kind, _ := mObj["type"].(string)
+							explicitHdr, _ := mObj["header"].(string)
 							val, _ := mObj["value"].(string)
 							if strings.TrimSpace(val) == "" {
 								val, _ = mObj["snippet"].(string)
 							}
-							if val != "" && !strings.Contains(val, "***") {
-								if rt != nil && rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: kind, Value: val}) {
-									ingestedSecrets++
-								}
-								t.persistPrimitive(0, Primitive{
-									Class:      ClassInfoLeak,
-									Name:       fmt.Sprintf("MiniApp Secret Exposure (%s)", kind),
-									Confidence: "observed",
-									SourceNode: t.ownerNode,
-									Yields:     []Capability{{Type: "SECRET", Key: strings.ToUpper(kind), Value: kind}},
-									Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "type": kind},
-								}, false)
+							hdr, hVal, ok := resolveMiniAppAuthHeader(kind, explicitHdr, val)
+							if !ok {
+								continue
 							}
+							if rt != nil && rt.RecordAuthArtifact(CRSAuthArtifact{Kind: kind, PrincipalTier: "miniapp_secret", Header: hdr, Value: hVal}) {
+								ingestedSecrets++
+							}
+							t.persistPrimitive(0, Primitive{
+								Class:      ClassInfoLeak,
+								Name:       fmt.Sprintf("MiniApp Secret Exposure (%s)", kind),
+								Confidence: "observed",
+								SourceNode: t.ownerNode,
+								Yields:     []Capability{{Type: "SECRET", Key: strings.ToUpper(kind), Value: hdr}},
+								Context:    map[string]any{"source": "miniapp_audit", "appid": a.AppID, "type": kind},
+							}, false)
 						}
 					}
 				}
 				if store := getPatchWatchStore(t); store != nil {
+					var sbomItems []sbomPendingItem
 					for _, depKey := range []string{"dependencies", "packages", "osv_vulnerabilities"} {
 						if arr, ok := reportDoc[depKey].([]any); ok {
 							for _, item := range arr {
@@ -233,18 +288,23 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 								}
 								ver, _ := dm["version"].(string)
 								if strings.TrimSpace(prod) != "" {
-									_ = store.UpsertTechSBOM(ctx, db.AssetTechSBOM{
-										TaskID:      t.taskID,
-										Domain:      a.AppID,
-										Ecosystem:   "npm",
-										Product:     prod,
-										Version:     ver,
-										SourceProbe: "miniapp_audit",
-										PatchStatus: "unknown",
+									sbomItems = append(sbomItems, sbomPendingItem{
+										row: db.AssetTechSBOM{
+											TaskID:      t.taskID,
+											Domain:      a.AppID,
+											Ecosystem:   "npm",
+											Product:     prod,
+											Version:     ver,
+											SourceProbe: "miniapp_audit",
+											PatchStatus: "unknown",
+										},
 									})
 								}
 							}
 						}
+					}
+					if len(sbomItems) > 0 {
+						upsertTechSBOMBatch(ctx, t, store, sbomItems)
 					}
 				}
 				if t.ts != nil && (ingestedEndpoints > 0 || ingestedSecrets > 0) {
@@ -265,13 +325,20 @@ func (t *ToolSet) miniappAudit() actool.CoreTool {
 				"run_with_bash":      runCmd,
 				"ingested_endpoints": ingestedEndpoints,
 				"ingested_secrets":   ingestedSecrets,
-				"stdout":             string(execOut),
+				"stdout":             truncateUTF8Bytes(string(execOut), 4000),
 			}
 			if reportDoc != nil {
 				resMap["report"] = reportDoc
 			}
-			if execErr != nil {
-				resMap["status"] = "partial_fallback"
+			if reportDoc == nil {
+				resMap["status"] = "error"
+				if execErr != nil {
+					resMap["error"] = execErr.Error()
+				} else {
+					resMap["error"] = "report.json was not generated"
+				}
+			} else if execErr != nil {
+				resMap["status"] = "error"
 				resMap["error"] = execErr.Error()
 			}
 			return jsonResult(resMap)
@@ -302,47 +369,57 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 			if strings.TrimSpace(t.runDir) == "" {
 				return toolError("miniapp_unpack 未启用: 缺少任务工作目录"), nil
 			}
-			rawPkg := strings.TrimSpace(a.PkgPath)
+			rawPkg := normalizeCrossOSPath(a.PkgPath)
 			if rawPkg == "" || guard.IsUnsafePartialOrRootedPath(rawPkg) {
 				return actool.Errorf(fmt.Sprintf("pkg_path 超出任务目录范围: %s", a.PkgPath)), nil
 			}
+			runDir := normalizeCrossOSPath(t.runDir)
 			absPkg := filepath.Clean(rawPkg)
 			if !filepath.IsAbs(absPkg) {
-				absPkg = filepath.Join(t.runDir, absPkg)
+				absPkg = filepath.Join(runDir, absPkg)
 			}
-			taskRoot := t.runDir
-			if ok, _ := regexp.MatchString(`^i[0-9]+$`, filepath.Base(t.runDir)); ok {
-				taskRoot = filepath.Dir(t.runDir)
+			taskRoot := runDir
+			if ok, _ := regexp.MatchString(`^i[0-9]+$`, filepath.Base(runDir)); ok {
+				taskRoot = filepath.Dir(runDir)
 			}
-			taskRootAbs, _ := filepath.Abs(taskRoot)
-			if taskRootReal, err := filepath.EvalSymlinks(taskRootAbs); err == nil {
-				taskRootAbs = taskRootReal
+			if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+				if reason, blocked := pp.ValidatePath(absPkg, taskRoot, false); blocked {
+					return actool.Errorf(fmt.Sprintf("pkg_path 超出任务目录范围: %s (%s)", a.PkgPath, reason)), nil
+				}
 			}
-			absPkgFull, _ := filepath.Abs(absPkg)
-			if realPkg, err := filepath.EvalSymlinks(absPkgFull); err == nil {
-				absPkgFull = realPkg
+			confinedPkg, pErr := sandbox.ResolveConfinedPath(taskRoot, absPkg, true)
+			if pErr != nil {
+				return actool.Errorf(fmt.Sprintf("pkg_path 超出任务目录范围或不可读: %s (%v)", a.PkgPath, pErr)), nil
 			}
-			if rel, rerr := filepath.Rel(taskRootAbs, absPkgFull); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return actool.Errorf(fmt.Sprintf("pkg_path 超出任务目录范围: %s", a.PkgPath)), nil
-			}
-			absPkg = absPkgFull
-			outDir := strings.TrimSpace(a.OutDir)
+			absPkg = confinedPkg
+
+			outDir := normalizeCrossOSPath(a.OutDir)
 			if outDir == "" {
 				tag := strings.TrimSpace(a.AppID)
 				if tag == "" {
 					tag = strings.TrimSuffix(filepath.Base(absPkg), filepath.Ext(absPkg))
 				}
-				outDir = filepath.Join(t.runDir, "miniapp", tag)
+				outDir = filepath.Join(runDir, "miniapp", tag)
 			} else {
 				if guard.IsUnsafePartialOrRootedPath(outDir) {
 					return actool.Errorf(fmt.Sprintf("out_dir 超出任务目录范围: %s", a.OutDir)), nil
 				}
+				if !filepath.IsAbs(outDir) {
+					outDir = filepath.Join(runDir, outDir)
+				}
 			}
-			outDirAbs, cErr := sandbox.ResolveConfinedPath(taskRootAbs, outDir, false)
+			if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+				if reason, blocked := pp.ValidatePath(outDir, taskRoot, true); blocked {
+					return actool.Errorf(fmt.Sprintf("out_dir 超出任务目录范围: %s (%s)", a.OutDir, reason)), nil
+				}
+			}
+			outDirAbs, cErr := sandbox.ResolveConfinedPath(taskRoot, outDir, false)
 			if cErr != nil {
 				return actool.Errorf(fmt.Sprintf("out_dir 超出任务目录范围: %s (%v)", a.OutDir, cErr)), nil
 			}
 			outDir = outDirAbs
+
+			pyTimeout := RuntimeConfigSnapshot().EffectivePythonExecTimeout()
 			scriptPath := resolveSkillScript("skills", "mini-program", "scripts", "miniapp_unpack_deobf.py")
 			args := []string{scriptPath, "--in", absPkg, "--out", outDir}
 			if strings.TrimSpace(a.AppID) != "" {
@@ -351,15 +428,16 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 			if a.Deobf != nil && !*a.Deobf {
 				args = append(args, "--no-deobf")
 			}
-			out, err := t.runTaskPythonTool(ctx, t.runDir, args, nil)
+			out, err := t.runTaskPythonToolWithBudget(ctx, runDir, args, nil, pyTimeout, 0)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("miniapp_unpack failed: %v", err), "output": string(out)})
+				return jsonResult(map[string]any{"status": "error", "error": fmt.Sprintf("miniapp_unpack failed: %v", err), "output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"status": "error", "error": fmt.Sprintf("miniapp_unpack invalid JSON: %v", jerr), "raw_output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			if srcDir, ok := res["source_dir"].(string); ok && srcDir != "" {
+				srcDir = normalizeCrossOSPath(srcDir)
 				res["audit_dir"] = srcDir
 				qgTarget := outDir
 				if _, err := os.Stat(filepath.Join(srcDir, "app.json")); err == nil {
@@ -368,16 +446,16 @@ func (t *ToolSet) miniappUnpack() actool.CoreTool {
 					qgTarget = srcDir
 				}
 				qgScript := resolveSkillScript("skills", "mini-program", "scripts", "quality_gate.py")
-				qgOut, qgErr := t.runTaskPythonTool(ctx, t.runDir, []string{qgScript, "--dir", qgTarget}, nil)
+				qgOut, qgErr := t.runTaskPythonToolWithBudget(ctx, runDir, []string{qgScript, "--dir", qgTarget}, nil, pyTimeout, 0)
 				var qgDoc map[string]any
 				if len(qgOut) > 0 && json.Unmarshal(qgOut, &qgDoc) == nil {
 					res["quality_gate"] = qgDoc
 				} else if qgErr == nil {
-					res["quality_gate_raw"] = string(qgOut)
+					res["quality_gate_raw"] = truncateUTF8Bytes(string(qgOut), 2000)
 				} else {
 					res["quality_gate_error"] = qgErr.Error()
 					if len(qgOut) > 0 {
-						res["quality_gate_raw"] = string(qgOut)
+						res["quality_gate_raw"] = truncateUTF8Bytes(string(qgOut), 2000)
 					}
 				}
 			}

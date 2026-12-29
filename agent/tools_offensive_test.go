@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/opsec"
 )
 
 func TestWorkerTools_IncludesAllOffensiveTools(t *testing.T) {
@@ -239,5 +244,231 @@ func TestOffensiveTools_ReadBoundedSSE(t *testing.T) {
 	}
 	if !isSSE || !strings.Contains(string(captured), `"ok":true`) {
 		t.Fatalf("unexpected SSE capture: isSSE=%v body=%q", isSSE, string(captured))
+	}
+}
+
+func TestSessionStateTransportPoolingAndCookieDedup(t *testing.T) {
+	const taskID int64 = 99881
+	CleanupTaskSessions(taskID)
+	defer CleanupTaskSessions(taskID)
+
+	state := getTaskSessionClientForRun(taskID, t.TempDir(), "pool_sess", 5*time.Second, "")
+	prof1 := opsec.IdentityProfile{ID: "chrome-win"}
+	prof2 := opsec.IdentityProfile{ID: "firefox-linux"}
+
+	tr1a := state.pooledTransport(taskID, "api.example.com", "", prof1, state.client.Transport)
+	tr1b := state.pooledTransport(taskID, "api.example.com", "", prof1, state.client.Transport)
+	tr2 := state.pooledTransport(taskID, "api.example.com", "", prof2, state.client.Transport)
+	if tr1a == nil || tr1a != tr1b {
+		t.Fatalf("expected pooledTransport to reuse *http.Transport for identical (taskID, host, proxy, prof.ID)")
+	}
+	if tr2 == nil || tr2 == tr1a {
+		t.Fatalf("expected pooledTransport to isolate distinct IdentityProfile")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "sid", Value: "v2", Path: "/"})
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("中", 1500)))
+	}))
+	defer srv.Close()
+
+	if _, err := SetTaskBountyPolicy(taskID, guard.BountyScopePolicy{
+		ProgramName:     "pool-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+	defer CleanupTaskBountyGovernor(taskID)
+
+	ts := NewToolSet(nil, "worker")
+	ts.SetTaskID(taskID)
+	ts.SetRunDir(t.TempDir())
+
+	state.mu.Lock()
+	state.cookies[srv.Listener.Addr().String()] = []*http.Cookie{{Name: "sid", Value: "v1", Path: "/"}}
+	state.mu.Unlock()
+
+	prevCfg := RuntimeConfigSnapshot()
+	SetRuntimeConfig(&RuntimeConfig{TruncateLimit: 50})
+	defer SetRuntimeConfig(prevCfg)
+
+	in, _ := json.Marshal(map[string]any{"url": srv.URL + "/ok", "session": "pool_sess"})
+	res, err := ts.httpRequest().Call(context.Background(), in, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("http_request err=%v out=%s", err, res.Flatten())
+	}
+	var out struct {
+		Body      string `json:"body"`
+		Truncated bool   `json:"truncated"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !out.Truncated || !utf8.ValidString(out.Body) {
+		t.Fatalf("expected UTF-8 safe truncated preview, got truncated=%v valid=%v", out.Truncated, utf8.ValidString(out.Body))
+	}
+
+	state.mu.Lock()
+	cks := state.cookies[srv.Listener.Addr().String()]
+	state.mu.Unlock()
+	if len(cks) != 1 || cks[0].Value != "v2" {
+		t.Fatalf("expected mergeCookiesByName to deduplicate sid cookie to v2, got %+v", cks)
+	}
+}
+
+func TestHTTPRequestPostClearance200DoesNotPoisonGuard(t *testing.T) {
+	const taskID int64 = 99882
+	if _, err := SetTaskBountyPolicy(taskID, guard.BountyScopePolicy{
+		ProgramName:     "clearance-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+	defer CleanupTaskBountyGovernor(taskID)
+	defer CleanupTaskSessions(taskID)
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.Header().Set("cf-mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("Just a moment... cf-turnstile"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"data":"clean-ok"}`))
+	}))
+	defer srv.Close()
+
+	var hookFired atomic.Int32
+	SetHumanBrowserClearanceHook(func(_ context.Context, req HumanClearanceRequest) (HumanClearanceResult, error) {
+		hookFired.Add(1)
+		return HumanClearanceResult{ChallengeID: "c1", Opened: true, Resolved: true, URL: req.URL, WorkerRole: req.WorkerRole}, nil
+	})
+	defer SetHumanBrowserClearanceHook(nil)
+
+	ts := NewToolSet(nil, "worker")
+	ts.SetTaskID(taskID)
+	ts.SetRunDir(t.TempDir())
+
+	in, _ := json.Marshal(map[string]any{"url": srv.URL + "/protected"})
+	res, err := ts.httpRequest().Call(context.Background(), in, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("http_request err=%v out=%s", err, res.Flatten())
+	}
+	if hookFired.Load() != 1 {
+		t.Fatalf("expected human clearance hook to fire once, got %d", hookFired.Load())
+	}
+	outText := res.Flatten()
+	if strings.Contains(outText, "block_classification") {
+		t.Fatalf("post-clearance 200 OK must not retain stale block_classification:\n%s", outText)
+	}
+	if !strings.Contains(outText, `"status_code":200`) || !strings.Contains(outText, "clean-ok") {
+		t.Fatalf("expected 200 OK retry body in output:\n%s", outText)
+	}
+	if IsHostAuthLocked(taskID, srv.URL) {
+		t.Fatal("post-clearance 200 OK must not trip auth lock")
+	}
+}
+
+func TestDiffResponsesIncludesValueChangesAndBGJobEviction(t *testing.T) {
+	ts := &ToolSet{}
+	res, err := ts.diffResponses().Call(context.Background(), json.RawMessage(`{"text_a":"{\"count\":1}","text_b":"{\"count\":2}"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("diffResponses err=%v out=%s", err, res.Flatten())
+	}
+	if !strings.Contains(res.Flatten(), `"value_changes"`) {
+		t.Fatalf("expected value_changes field in diff_responses output: %s", res.Flatten())
+	}
+
+	bgJobsMu.Lock()
+	bgJobs["old-done-job"] = &bgJob{
+		ID:          "old-done-job",
+		TaskID:      1,
+		Done:        true,
+		CompletedAt: time.Now().Add(-20 * time.Minute),
+		StartTime:   time.Now().Add(-21 * time.Minute),
+	}
+	evictCompletedBGJobsLocked(time.Now())
+	_, stillThere := bgJobs["old-done-job"]
+	bgJobsMu.Unlock()
+	if stillThere {
+		t.Fatal("expected expired completed bgJob to be evicted")
+	}
+}
+
+func TestFuzzParamBaselineSubtractsStaticSigsAndStopsOnAuthLock(t *testing.T) {
+	const taskID int64 = 99883
+	RegisterTaskCapability(taskID, db.DefaultCapabilityLevel, db.StealthBalanced)
+	defer RegisterTaskCapability(taskID, 0, "")
+	if _, err := SetTaskBountyPolicy(taskID, guard.BountyScopePolicy{
+		ProgramName:     "fuzz-baseline-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+	defer CleanupTaskBountyGovernor(taskID)
+	defer CleanupTaskTargetGuards(taskID)
+	if !EffectiveCapabilityProfile(taskID).Protection.AuthLockoutGuard {
+		t.Fatal("expected AuthLockoutGuard=true under StealthBalanced")
+	}
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		if n == 1 {
+			// Baseline contains static "root:x:" and "artex_xss_canary" strings.
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("static doc mentions root:x: and artex_xss_canary"))
+			return
+		}
+		if r.URL.Query().Get("q") == "lockme" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("account locked too many invalid login attempts"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("static doc mentions root:x: and artex_xss_canary"))
+	}))
+	defer srv.Close()
+
+	ts := NewToolSet(nil, "worker")
+	ts.SetTaskID(taskID)
+
+	in, _ := json.Marshal(map[string]any{
+		"url":             srv.URL + "/search",
+		"param_name":      "q",
+		"base_value":      "normal",
+		"category":        "none",
+		"custom_payloads": []string{"probe1", "lockme", "should_not_run"},
+	})
+	res, err := ts.fuzzParam().Call(context.Background(), in, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("fuzz_param err=%v out=%s", err, res.Flatten())
+	}
+	out := res.Flatten()
+	if strings.Contains(out, "敏感文件读取或命令执行回显") || strings.Contains(out, "未转义 XSS Canary") {
+		t.Fatalf("expected baseline-present root:x:/artex_xss_canary to be subtracted, got:\n%s", out)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected fuzz_param outer loop to stop immediately on authLocked (baseline + probe1 + lockme = 3), got %d hits", hits.Load())
+	}
+}
+
+func TestPocScaffoldRequiresProofBeyondExitZeroAndJobStartDryRun(t *testing.T) {
+	ts := NewToolSet(nil, "worker")
+	ts.SetTaskID(99884)
+	ts.SetProgramProfile(&db.ProgramProfile{ExploitationMode: db.ExploitationModeDryRun})
+
+	jobRes, err := ts.jobStart().Call(context.Background(), json.RawMessage(`{"command":"echo ok"}`), nil)
+	if err != nil {
+		t.Fatalf("jobStart err: %v", err)
+	}
+	if !jobRes.IsError || !strings.Contains(jobRes.Flatten(), "dry-run") {
+		t.Fatalf("expected job_start blocked under ExploitationModeDryRun, got: %s", jobRes.Flatten())
 	}
 }

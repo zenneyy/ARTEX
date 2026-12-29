@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"context"
@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/guard"
 )
 
 // v0.4.99：miniapp_audit 只做路径校验与命令组装，扫描复用 js_audit.py 的 --dir 分支。
@@ -161,5 +163,36 @@ var jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnopqrst
 	}
 	if _, err := os.Stat(filepath.Join(out, "secrets.txt")); err != nil {
 		t.Fatalf("secrets.txt: %v", err)
+	}
+}
+
+func TestMiniappHelpers_RouteAuthAndUnpackConfinement(t *testing.T) {
+	if got := normalizeMiniAppRoutePath(`\/api\/v1\/users`); got != "/api/v1/users" {
+		t.Fatalf("normalizeMiniAppRoutePath escaped slash = %q, want /api/v1/users", got)
+	}
+	if got := normalizeMiniAppRoutePath(`//evil.example/path`); got != "/evil.example/path" {
+		t.Fatalf("normalizeMiniAppRoutePath protocol-relative = %q", got)
+	}
+	if got := normalizeMiniAppRoutePath("/bad\r\npath"); got != "" {
+		t.Fatalf("expected CRLF route rejected, got %q", got)
+	}
+
+	if h, v, ok := resolveMiniAppAuthHeader("jwt", "", "tok123"); !ok || h != "Authorization" || v != "Bearer tok123" {
+		t.Fatalf("resolveMiniAppAuthHeader jwt = (%q, %q, %v)", h, v, ok)
+	}
+	if _, _, ok := resolveMiniAppAuthHeader("api_key", "X-API-Key", "bad\r\nval"); ok {
+		t.Fatal("expected CRLF auth header value rejected")
+	}
+
+	runDir := t.TempDir()
+	ctx := guard.WithPathPolicy(context.Background(), guard.DefaultTaskPathPolicy(runDir, runDir, "", "", ""))
+	ts := NewToolSet(nil, "miniapp-unpack-test")
+	ts.SetRunDir(runDir)
+	res, err := ts.miniappUnpack().Call(ctx, json.RawMessage(`{"pkg_path":"/etc/passwd"}`), nil)
+	if err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if !strings.Contains(toolResultText(t, res), "超出任务目录范围") {
+		t.Fatalf("expected pkg_path confinement block, got: %s", toolResultText(t, res))
 	}
 }

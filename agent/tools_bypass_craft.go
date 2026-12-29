@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -125,7 +126,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 					return toolError("【范围安全拦截】" + reason), nil
 				}
 				proxyURL := resolveSessionProxyURL(args.RouteThroughBurp)
-				if proxyURL != "" {
+				if proxyURL != "" || envProxyActive(nil) {
 					if err := verifyProxiedTargetIPs(ctx, t.taskID, targetURL); err != nil {
 						return toolError("【代理目标 SSRF 拦截】" + err.Error()), nil
 					}
@@ -176,6 +177,10 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 				if paramName == "" {
 					paramName = "q"
 				}
+				oracleBodyCap := int64(64 * 1024)
+				if fb := int64(EffectiveMaxFieldBytes()); fb > oracleBodyCap {
+					oracleBodyCap = fb
+				}
 				runProbe := func(p payload.DifferentialProbe) (payload.ProbeResult, bool) {
 					m := strings.ToUpper(strings.TrimSpace(p.Method))
 					if m == "" {
@@ -185,12 +190,16 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 						skippedWrites = append(skippedWrites, p.ID)
 						return payload.ProbeResult{}, false
 					}
+					if mode == db.ExploitationModeNonDestructive && !isSafeHTTPMethod(m) && reDestructivePath.MatchString(targetURL) {
+						skippedWrites = append(skippedWrites, p.ID+": non_destructive")
+						return payload.ProbeResult{}, false
+					}
 					relSlot, pErr := t.preflightProgramHTTP(ctx, m, targetURL)
 					if pErr != nil {
 						skippedWrites = append(skippedWrites, p.ID+": "+pErr.Error())
 						return payload.ProbeResult{}, false
 					}
-					req, reqErr := buildOracleHTTPRequest(m, targetURL, paramName, args.ParamIn, p)
+					req, reqErr := buildOracleHTTPRequest(ctx, m, targetURL, paramName, args.ParamIn, p)
 					if reqErr != nil {
 						relSlot()
 						return payload.ProbeResult{}, false
@@ -201,7 +210,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 					if err != nil {
 						return payload.ProbeResult{}, false
 					}
-					bodyBytes, _, _ := readBoundedHTTPBody(resp, 64*1024, 2*time.Second)
+					bodyBytes, _, _ := readBoundedHTTPBody(resp, oracleBodyCap, 2*time.Second)
 					hdrMap := map[string]string{}
 					for k := range resp.Header {
 						hdrMap[strings.ToLower(k)] = resp.Header.Get(k)
@@ -217,7 +226,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 					if fc.Class == FailHumanChallenge {
 						if clr := t.maybeTriggerHumanClearance(ctx, targetURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved {
 							state = getTaskSessionClientForRun(t.taskID, t.runDir, args.Session, 12*time.Second, proxyURL)
-							if retryReq, rErr := buildOracleHTTPRequest(m, targetURL, paramName, args.ParamIn, p); rErr == nil {
+							if retryReq, rErr := buildOracleHTTPRequest(ctx, m, targetURL, paramName, args.ParamIn, p); rErr == nil {
 								prepareSessionHTTPRequest(retryReq, state, nil, false)
 								if rt := t.CRSRuntime(); rt != nil {
 									for _, art := range rt.PeekAuthArtifacts() {
@@ -234,7 +243,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 									}
 								}
 								if retryResp, dErr := state.client.Do(retryReq); dErr == nil && retryResp != nil {
-									if rb, _, _ := readBoundedHTTPBody(retryResp, 64*1024, 2*time.Second); len(rb) > 0 || retryResp.StatusCode > 0 {
+									if rb, _, _ := readBoundedHTTPBody(retryResp, oracleBodyCap, 2*time.Second); len(rb) > 0 || retryResp.StatusCode > 0 {
 										resp.StatusCode = retryResp.StatusCode
 										bodyBytes = rb
 										bodyStr = string(rb)
@@ -291,7 +300,7 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 				}
 				prevRepSig := ""
 				zeroProgressStreak := 0
-				for wave := 1; (unlimitedWaves || wave < maxWaves); wave++ {
+				for wave := 1; unlimitedWaves || wave < maxWaves; wave++ {
 					if ctx.Err() != nil || IsHostAuthLocked(t.taskID, targetURL) {
 						break
 					}
@@ -364,6 +373,9 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 					encSet := tracks[(wave-1)%len(tracks)]
 					addedWave := 0
 					for idx, c := range cands {
+						if ctx.Err() != nil || IsHostAuthLocked(t.taskID, targetURL) {
+							break
+						}
 						if !c.ConstraintsMet && idx >= 4 {
 							continue
 						}
@@ -491,21 +503,24 @@ func (t *ToolSet) bypassProbeOracle() actool.CoreTool {
 			}
 
 			return jsonResult(map[string]any{
-				"report":                   report,
-				"probes_executed":          len(probeResults),
-				"probe_results":            probeResults,
-				"skipped_probes_dry_run":   skippedWrites,
-				"exploitation_mode":        t.EffectiveExploitationMode(),
-				"mode_guidance":            payloadModeGuidance(t.EffectiveExploitationMode()),
+				"report":                 report,
+				"probes_executed":        len(probeResults),
+				"probe_results":          probeResults,
+				"skipped_probes_dry_run": skippedWrites,
+				"exploitation_mode":      t.EffectiveExploitationMode(),
+				"mode_guidance":          payloadModeGuidance(t.EffectiveExploitationMode()),
 			})
 		},
 	)
 }
 
-func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p payload.DifferentialProbe) (*http.Request, error) {
+func buildOracleHTTPRequest(ctx context.Context, method, targetURL, paramName, overrideIn string, p payload.DifferentialProbe) (*http.Request, error) {
 	inLoc := strings.ToLower(strings.TrimSpace(p.ParamIn))
 	if overrideIn != "" && p.Layer == "baseline" {
 		inLoc = strings.ToLower(strings.TrimSpace(overrideIn))
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	var req *http.Request
 	var err error
@@ -513,7 +528,7 @@ func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p p
 	case "json":
 		doc := map[string]any{paramName: p.Payload}
 		jb, _ := json.Marshal(doc)
-		req, err = http.NewRequest(method, targetURL, bytes.NewReader(jb))
+		req, err = http.NewRequestWithContext(ctx, method, targetURL, bytes.NewReader(jb))
 		if req != nil {
 			ct := p.ContentType
 			if ct == "" {
@@ -524,7 +539,7 @@ func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p p
 	case "form":
 		fv := url.Values{}
 		fv.Set(paramName, p.Payload)
-		req, err = http.NewRequest(method, targetURL, strings.NewReader(fv.Encode()))
+		req, err = http.NewRequestWithContext(ctx, method, targetURL, strings.NewReader(fv.Encode()))
 		if req != nil {
 			ct := p.ContentType
 			if ct == "" {
@@ -535,7 +550,7 @@ func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p p
 	case "multipart":
 		boundary := "----ArtexOracleBoundary8x3m"
 		bodyStr := fmt.Sprintf("--%s\r\nContent-Disposition: form-data; name=%q\r\n\r\n%s\r\n--%s--\r\n", boundary, paramName, p.Payload, boundary)
-		req, err = http.NewRequest(method, targetURL, strings.NewReader(bodyStr))
+		req, err = http.NewRequestWithContext(ctx, method, targetURL, strings.NewReader(bodyStr))
 		if req != nil {
 			req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
 		}
@@ -544,7 +559,7 @@ func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p p
 		if !strings.HasPrefix(strings.TrimSpace(bodyStr), "<") {
 			bodyStr = fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><request><%s>%s</%s></request>`, paramName, bodyStr, paramName)
 		}
-		req, err = http.NewRequest(method, targetURL, strings.NewReader(bodyStr))
+		req, err = http.NewRequestWithContext(ctx, method, targetURL, strings.NewReader(bodyStr))
 		if req != nil {
 			ct := p.ContentType
 			if ct == "" {
@@ -561,9 +576,9 @@ func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p p
 		q.Add(paramName, "1")
 		q.Add(paramName, p.Payload)
 		u.RawQuery = q.Encode()
-		req, err = http.NewRequest(method, u.String(), nil)
+		req, err = http.NewRequestWithContext(ctx, method, u.String(), nil)
 	case "cookie":
-		req, err = http.NewRequest(method, targetURL, nil)
+		req, err = http.NewRequestWithContext(ctx, method, targetURL, nil)
 		if req != nil {
 			req.AddCookie(&http.Cookie{Name: paramName, Value: p.Payload})
 		}
@@ -577,9 +592,9 @@ func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p p
 			seg = ";" + paramName + "=" + url.QueryEscape(seg)
 		}
 		u.Path = strings.TrimRight(u.Path, "/") + seg
-		req, err = http.NewRequest(method, u.String(), nil)
+		req, err = http.NewRequestWithContext(ctx, method, u.String(), nil)
 	case "header":
-		req, err = http.NewRequest(method, targetURL, nil)
+		req, err = http.NewRequestWithContext(ctx, method, targetURL, nil)
 		if req != nil {
 			req.Header.Set(paramName, p.Payload)
 		}
@@ -591,7 +606,7 @@ func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p p
 		q := u.Query()
 		q.Set(paramName, p.Payload)
 		u.RawQuery = q.Encode()
-		req, err = http.NewRequest(method, u.String(), nil)
+		req, err = http.NewRequestWithContext(ctx, method, u.String(), nil)
 	}
 	if err != nil || req == nil {
 		return nil, err
@@ -602,16 +617,18 @@ func buildOracleHTTPRequest(method, targetURL, paramName, overrideIn string, p p
 	return req, nil
 }
 
-func truncateOracleSnippet(s string, maxRunes int) string {
+func truncateOracleSnippet(s string, maxBytes int) string {
 	s = strings.TrimSpace(s)
-	if maxRunes <= 0 || len(s) <= maxRunes {
+	if fb := EffectiveMaxFieldBytes(); fb > 0 && (maxBytes <= 0 || fb < maxBytes) {
+		maxBytes = fb
+	}
+	if tLim := EffectiveTruncateLimit(); tLim > 0 && (maxBytes <= 0 || tLim < maxBytes) {
+		maxBytes = tLim
+	}
+	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
 	}
-	r := []rune(s)
-	if len(r) <= maxRunes {
-		return s
-	}
-	return string(r[:maxRunes]) + "..."
+	return truncateUTF8Bytes(s, maxBytes) + "..."
 }
 
 func (t *ToolSet) payloadCraftAdaptive() actool.CoreTool {
@@ -744,7 +761,7 @@ func (t *ToolSet) payloadCraftAdaptive() actool.CoreTool {
 					}
 					pattLimit := capProf.PATTSearchLimit
 					if capProf.IsKnobUnlimited(pattLimit) {
-						pattLimit = 200
+						pattLimit = math.MaxInt32
 					} else if pattLimit <= 0 {
 						pattLimit = 5
 					}
@@ -1011,15 +1028,30 @@ func (t *ToolSet) bypassRecordWinning() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return toolErrorf("invalid arguments: %v", err), nil
 			}
-			host := extractHostFromRawURL(a.TargetURL)
+			rawTarget := strings.TrimSpace(a.TargetURL)
+			if rawTarget == "" {
+				return toolError("target_url is required"), nil
+			}
+			scopeURL := rawTarget
+			if !strings.Contains(scopeURL, "://") {
+				scopeURL = "https://" + scopeURL
+			}
+			if allowed, reason := t.checkTaskScope(scopeURL); !allowed {
+				return toolError("【范围安全拦截】" + reason), nil
+			}
+			host := extractHostFromRawURL(rawTarget)
 			if host == "" {
-				host = strings.ToLower(strings.TrimSpace(a.TargetURL))
+				host = strings.ToLower(rawTarget)
+			}
+			proofSummary := a.ProofSummary
+			if fb := EffectiveMaxFieldBytes(); fb > 0 && len(proofSummary) > fb {
+				proofSummary = truncateUTF8Bytes(proofSummary, fb)
 			}
 			tb := GetTaskBlackboard(t.taskID)
 			tb.RecordAttemptOutcome(AttemptOutcome{
 				Host:            host,
 				WAFVendor:       a.WAFVendor,
-				EndpointPattern: a.TargetURL,
+				EndpointPattern: rawTarget,
 				ToolName:        "bypass_record_winning",
 				Class:           FailWAFBlock,
 				Success:         true,
@@ -1028,13 +1060,13 @@ func (t *ToolSet) bypassRecordWinning() actool.CoreTool {
 				ContentType:     a.ContentType,
 				HeaderTrick:     a.HeaderTrick,
 				IdentityProfile: a.IdentityProfile,
-				Directive:       a.ProofSummary,
+				Directive:       proofSummary,
 			})
-			intel := tb.QueryHostIntelligence(host, a.TargetURL)
+			intel := tb.QueryHostIntelligence(host, rawTarget)
 			return jsonResult(map[string]any{
-				"recorded":    true,
-				"host":        host,
-				"host_intel":  intel,
+				"recorded":   true,
+				"host":       host,
+				"host_intel": intel,
 			})
 		},
 	)

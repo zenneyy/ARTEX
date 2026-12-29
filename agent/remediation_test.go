@@ -141,11 +141,24 @@ sys.exit(1)
 
 func TestRemediationApplyPatchTool_ApplyAndRollback(t *testing.T) {
 	ts := NewToolSet(nil, "worker-research")
-	ts.SetRunDir(t.TempDir())
+	runDir := t.TempDir()
+	ts.SetRunDir(runDir)
 	tool := ts.remediationApplyPatch()
 
-	tmpDir := t.TempDir()
-	srcFile := filepath.Join(tmpDir, "simple.c")
+	// Out-of-tree paths must be rejected by PathPolicy/confinement.
+	outsideFile := filepath.Join(t.TempDir(), "outside.c")
+	_ = os.WriteFile(outsideFile, []byte("int main(void){return 0;}\n"), 0o644)
+	outsideJSON, _ := json.Marshal(map[string]any{
+		"source_file": outsideFile,
+		"vuln_class":  "heap-use-after-free",
+		"line":        1,
+		"rollback":    false,
+	})
+	if resOut, errOut := tool.Call(context.Background(), outsideJSON, nil); errOut == nil && !resOut.IsError && !strings.Contains(resOut.Flatten(), "error") {
+		t.Fatalf("Expected out-of-tree source_file to be rejected, got: %s", resOut.Flatten())
+	}
+
+	srcFile := filepath.Join(runDir, "simple.c")
 	code := `
 #include <stdlib.h>
 void cleanup(void *p) {

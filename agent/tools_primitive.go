@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -50,8 +51,8 @@ func (t *ToolSet) recordPrimitive() actool.CoreTool {
 					"items": map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"type": map[string]any{"type": "string"},
-							"key":  map[string]any{"type": "string"},
+							"type":  map[string]any{"type": "string"},
+							"key":   map[string]any{"type": "string"},
 							"value": map[string]any{"type": "string"},
 						},
 						"required": []any{"type", "key"},
@@ -81,6 +82,11 @@ func (t *ToolSet) recordPrimitive() actool.CoreTool {
 			var in RecordPrimitiveInput
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			in.Class = strings.TrimSpace(in.Class)
+			in.Name = truncateUTF8Bytes(strings.TrimSpace(in.Name), EffectiveMaxFieldBytes())
+			if in.Class == "" || in.Name == "" {
+				return jsonResult(map[string]any{"error": "class and name are required"})
 			}
 
 			pg := t.PrimitiveGraph()
@@ -128,7 +134,11 @@ func (t *ToolSet) resolveChains() actool.CoreTool {
 			var in struct {
 				TargetClass string `json:"target_class"`
 			}
-			_ = json.Unmarshal(input, &in)
+			if len(bytes.TrimSpace(input)) > 0 {
+				if err := json.Unmarshal(input, &in); err != nil {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+				}
+			}
 			if in.TargetClass == "" {
 				in.TargetClass = string(ClassCodeExecution)
 			}

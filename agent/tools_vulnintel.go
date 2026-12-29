@@ -8,9 +8,12 @@ package agent
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -25,6 +28,7 @@ import (
 
 	actool "github.com/Autumn-27/norma/tool"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/resource"
 	"github.com/Autumn-27/artex/sandbox"
@@ -111,7 +115,7 @@ func (t *ToolSet) searchVulns() actool.CoreTool {
 			// "invalid tool input: limit: expected object"，这个工具等于废了一半。
 			"limit": intp("返回条数上限(默认 20，最大 50)"),
 		}, "product"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if vulnintelStore == nil {
 				return actool.Errorf("search_vulns 未启用: 漏洞情报库未初始化"), nil
 			}
@@ -121,11 +125,13 @@ func (t *ToolSet) searchVulns() actool.CoreTool {
 				Version string `json:"version"`
 				Limit   int    `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
 			if strings.TrimSpace(a.Product) == "" {
 				return actool.Errorf("product 不能为空"), nil
 			}
-			hits, err := vulnintelStore.SearchVulns(context.Background(), a.Vendor, a.Product, a.Version, a.Limit)
+			hits, err := vulnintelStore.SearchVulns(ctx, a.Vendor, a.Product, a.Version, a.Limit)
 			if err != nil {
 				return actool.Errorf("检索漏洞失败: " + err.Error()), nil
 			}
@@ -171,23 +177,25 @@ func (t *ToolSet) getVuln() actool.CoreTool {
 		obj(map[string]any{
 			"cve_id": str("CVE 编号，如 CVE-2021-41773"),
 		}, "cve_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if vulnintelStore == nil {
 				return actool.Errorf("get_vuln 未启用: 漏洞情报库未初始化"), nil
 			}
 			var a struct {
 				CVEID string `json:"cve_id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
 			if strings.TrimSpace(a.CVEID) == "" {
 				return actool.Errorf("cve_id 不能为空"), nil
 			}
-			d, err := vulnintelStore.GetVuln(context.Background(), a.CVEID)
+			d, err := vulnintelStore.GetVuln(ctx, a.CVEID)
 			if err != nil {
 				return actool.Errorf("查询漏洞失败: " + err.Error()), nil
 			}
 			if d == nil {
-				if live := lookupLiveNVDCVE(context.Background(), a.CVEID); live != nil {
+				if live := lookupLiveNVDCVEWithToolSet(ctx, t, a.CVEID); live != nil {
 					return jsonResult(live)
 				}
 				return actool.Errorf(a.CVEID + " 不在情报库中（库只收录公开同步的数据源）"), nil
@@ -233,7 +241,7 @@ func (t *ToolSet) searchRecentCritical() actool.CoreTool {
 			"days":  intp("回看天数(默认 7,最大 90)。刚披露的漏洞用小值(3~14)即可"),
 			"limit": intp("返回条数上限(默认 20,最大 100)"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if vulnintelStore == nil {
 				return actool.Errorf("search_recent_critical 未启用: 漏洞情报库未初始化"), nil
 			}
@@ -241,14 +249,16 @@ func (t *ToolSet) searchRecentCritical() actool.CoreTool {
 				Days  int `json:"days"`
 				Limit int `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
 			if a.Days < 0 {
 				return actool.Errorf("days 不能为负"), nil
 			}
 			if a.Days > 90 {
 				a.Days = 90
 			}
-			hits, err := vulnintelStore.SearchRecentCritical(context.Background(), a.Days, a.Limit)
+			hits, err := vulnintelStore.SearchRecentCritical(ctx, a.Days, a.Limit)
 			if err != nil {
 				return actool.Errorf("查询近期高危漏洞失败: " + err.Error()), nil
 			}
@@ -285,23 +295,25 @@ func (t *ToolSet) getPoc() actool.CoreTool {
 		obj(map[string]any{
 			"cve_id": str("CVE 编号，如 CVE-2021-41773"),
 		}, "cve_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if vulnintelStore == nil {
 				return actool.Errorf("get_poc 未启用: 漏洞情报库未初始化"), nil
 			}
 			var a struct {
 				CVEID string `json:"cve_id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
 			if strings.TrimSpace(a.CVEID) == "" {
 				return actool.Errorf("cve_id 不能为空"), nil
 			}
-			hits, err := vulnintelStore.GetPoCs(context.Background(), a.CVEID)
+			hits, err := vulnintelStore.GetPoCs(ctx, a.CVEID)
 			if err != nil {
 				return actool.Errorf("查询 PoC 失败: " + err.Error()), nil
 			}
 			if len(hits) == 0 {
-				if livePocs := lookupLiveGitHubPoCs(context.Background(), a.CVEID); len(livePocs) > 0 {
+				if livePocs := lookupLiveGitHubPoCsWithToolSet(ctx, t, a.CVEID); len(livePocs) > 0 {
 					return jsonResult(map[string]any{
 						"count":  len(livePocs),
 						"source": "github_live_fallback",
@@ -319,9 +331,71 @@ func (t *ToolSet) getPoc() actool.CoreTool {
 
 var cveStrictFormatRE = regexp.MustCompile(`^CVE-\d{4}-\d{4,}$`)
 
+func vulnIntelHTTPClient(ctx context.Context, t *ToolSet, rawURL string) (*http.Client, opsec.IdentityProfile) {
+	var taskID int64
+	var proxyRaw, caPath string
+	if t != nil {
+		taskID = t.taskID
+		proxyRaw = strings.TrimSpace(t.egressProxy)
+		caPath = strings.TrimSpace(t.egressCA)
+	}
+	host := extractHostFromRawURL(rawURL)
+	prof := opsec.ActiveProfileForTarget(taskID, host)
+	tr := &http.Transport{
+		DialContext: sandbox.SSRFProtectedDialContext(true),
+	}
+	if proxyRaw != "" {
+		if !strings.Contains(proxyRaw, "://") {
+			proxyRaw = "http://" + proxyRaw
+		}
+		if pu, err := url.Parse(proxyRaw); err == nil {
+			tr.Proxy = http.ProxyURL(pu)
+			tr.DialContext = (&net.Dialer{Timeout: 4 * time.Second}).DialContext
+		}
+	} else {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	if caPath != "" {
+		if pemBytes, err := os.ReadFile(caPath); err == nil {
+			pool := x509.NewCertPool()
+			if pool.AppendCertsFromPEM(pemBytes) {
+				tr.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+			}
+		}
+	}
+	return &http.Client{Timeout: 4 * time.Second, Transport: tr}, prof
+}
+
+func extractCWEsFromNVDObject(cveObj map[string]any) []string {
+	if cveObj == nil {
+		return nil
+	}
+	weaknesses, _ := cveObj["weaknesses"].([]any)
+	seen := make(map[string]bool)
+	var out []string
+	for _, rw := range weaknesses {
+		wm, _ := rw.(map[string]any)
+		descs, _ := wm["description"].([]any)
+		for _, rd := range descs {
+			dm, _ := rd.(map[string]any)
+			val, _ := dm["value"].(string)
+			val = strings.ToUpper(strings.TrimSpace(val))
+			if strings.HasPrefix(val, "CWE-") && !seen[val] {
+				seen[val] = true
+				out = append(out, val)
+			}
+		}
+	}
+	return out
+}
+
 // lookupLiveNVDCVE performs a bounded read-only NVD API v2 lookup when local vulnintelStore
 // has no record for a newly disclosed CVE (leaves vulnintel/ sync workflows completely untouched).
 func lookupLiveNVDCVE(ctx context.Context, cveID string) map[string]any {
+	return lookupLiveNVDCVEWithToolSet(ctx, nil, cveID)
+}
+
+func lookupLiveNVDCVEWithToolSet(ctx context.Context, t *ToolSet, cveID string) map[string]any {
 	id := strings.ToUpper(strings.TrimSpace(cveID))
 	if !cveStrictFormatRE.MatchString(id) {
 		return nil
@@ -336,8 +410,15 @@ func lookupLiveNVDCVE(ctx context.Context, cveID string) map[string]any {
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("User-Agent", opsec.DefaultUserAgent)
-	hc := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{DialContext: sandbox.SSRFProtectedDialContext(true)}}
+	hc, prof := vulnIntelHTTPClient(ctx, t, u)
+	ua := prof.UserAgent
+	if strings.TrimSpace(ua) == "" {
+		ua = opsec.DefaultUserAgent
+	}
+	req.Header.Set("User-Agent", ua)
+	if prof.AcceptLanguage != "" {
+		req.Header.Set("Accept-Language", prof.AcceptLanguage)
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil
@@ -346,7 +427,11 @@ func lookupLiveNVDCVE(ctx context.Context, cveID string) map[string]any {
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 131072))
+	maxRead := int64(EffectiveMaxFieldBytes())
+	if maxRead < 131072 {
+		maxRead = 131072
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxRead))
 	var doc map[string]any
 	if json.Unmarshal(b, &doc) != nil {
 		return nil
@@ -360,15 +445,27 @@ func lookupLiveNVDCVE(ctx context.Context, cveID string) map[string]any {
 	if cveObj == nil {
 		return nil
 	}
-	return map[string]any{
+	out := map[string]any{
 		"cve_id": id,
 		"source": "nvd_v2_live_fallback",
 		"cve":    cveObj,
 	}
+	if cwes := extractCWEsFromNVDObject(cveObj); len(cwes) > 0 {
+		out["cwes"] = cwes
+		if skills := relatedSkillsFor(cwes); len(skills) > 0 {
+			out["related_skills"] = skills
+			out["skill_note"] = "这些方法论 skill 打标了该漏洞的 CWE 编号——深挖验证前可用 Skill 工具加载对应维度（越权/注入/竞态等的验证步骤与证据要求）"
+		}
+	}
+	return out
 }
 
 // lookupLiveGitHubPoCs queries public GitHub repository search for a CVE when local GetPoCs returns empty.
 func lookupLiveGitHubPoCs(ctx context.Context, cveID string) []map[string]any {
+	return lookupLiveGitHubPoCsWithToolSet(ctx, nil, cveID)
+}
+
+func lookupLiveGitHubPoCsWithToolSet(ctx context.Context, t *ToolSet, cveID string) []map[string]any {
 	id := strings.ToUpper(strings.TrimSpace(cveID))
 	if !cveStrictFormatRE.MatchString(id) {
 		return nil
@@ -383,9 +480,16 @@ func lookupLiveGitHubPoCs(ctx context.Context, cveID string) []map[string]any {
 	if err != nil {
 		return nil
 	}
+	hc, prof := vulnIntelHTTPClient(ctx, t, u)
+	ua := prof.UserAgent
+	if strings.TrimSpace(ua) == "" {
+		ua = opsec.DefaultUserAgent
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", opsec.DefaultUserAgent)
-	hc := &http.Client{Timeout: 4 * time.Second, Transport: &http.Transport{DialContext: sandbox.SSRFProtectedDialContext(true)}}
+	req.Header.Set("User-Agent", ua)
+	if prof.AcceptLanguage != "" {
+		req.Header.Set("Accept-Language", prof.AcceptLanguage)
+	}
 	resp, err := hc.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
@@ -394,7 +498,11 @@ func lookupLiveGitHubPoCs(ctx context.Context, cveID string) []map[string]any {
 		return nil
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(io.LimitReader(resp.Body, 131072))
+	maxRead := int64(EffectiveMaxFieldBytes())
+	if maxRead < 131072 {
+		maxRead = 131072
+	}
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, maxRead))
 	var doc struct {
 		Items []struct {
 			FullName    string `json:"full_name"`
@@ -436,6 +544,22 @@ func shellJoinArgs(args []string) string {
 // 出口只在这一处接线：egressProxy 由 SetEgressProxy 注入（worker/planner/mainagent
 // 三处装配），与 Bash 的 HTTP(S)_PROXY 同源。单独成函数是为了无 nuclei、无 PG 也能断言。
 func (t *ToolSet) nucleiScanArgs(target, cveID, severity string) vulnintel.ScanArgs {
+	rl := resource.NucleiRateLimit(150)
+	if t != nil {
+		capProf := EffectiveCapabilityProfile(t.taskID)
+		if capProf.StealthMaxRPS > 0 {
+			capRL := max(1, int(math.Ceil(capProf.StealthMaxRPS)))
+			if rl == 0 || capRL < rl {
+				rl = capRL
+			}
+		}
+		if t.programProfile != nil && t.programProfile.RPS > 0 {
+			profRL := max(1, int(math.Ceil(t.programProfile.RPS)))
+			if rl == 0 || profRL < rl {
+				rl = profRL
+			}
+		}
+	}
 	return vulnintel.ScanArgs{
 		Target:       target,
 		CVEID:        cveID,
@@ -444,7 +568,7 @@ func (t *ToolSet) nucleiScanArgs(target, cveID, severity string) vulnintel.ScanA
 		Proxy:        t.egressProxy,
 		// 资源自适应（默认关闭）：容量小按计划降速；未启用时为 0，不添加
 		// -rate-limit，命令与升级前一致。150 是 nuclei 的常见默认量级。
-		RateLimit: resource.NucleiRateLimit(150),
+		RateLimit: rl,
 	}
 }
 
@@ -465,7 +589,11 @@ func lookupTimeoutBin() (string, bool) {
 }
 
 func nucleiBashCommand(templatesDir string, a vulnintel.ScanArgs) (string, error) {
-	cmd, cancel, err := vulnintel.BuildNucleiCmd(context.Background(), templatesDir, a)
+	return nucleiBashCommandWithContext(context.Background(), templatesDir, a)
+}
+
+func nucleiBashCommandWithContext(ctx context.Context, templatesDir string, a vulnintel.ScanArgs) (string, error) {
+	cmd, cancel, err := vulnintel.BuildNucleiCmd(ctx, templatesDir, a)
 	if err != nil {
 		return "", err
 	}
@@ -506,7 +634,7 @@ func (t *ToolSet) scanWithNuclei() actool.CoreTool {
 			"cve_id":   str("CVE 编号(可选,推荐):只跑命中该 CVE 的模板,如 CVE-2021-41773"),
 			"severity": str("严重度过滤(可选):critical,high,medium,low 逗号组合"),
 		}, "target"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if nucleiTemplatesDir == "" {
 				return actool.Errorf("scan_with_nuclei 未启用: 模板库路径未配置"), nil
 			}
@@ -518,18 +646,34 @@ func (t *ToolSet) scanWithNuclei() actool.CoreTool {
 				CVEID    string `json:"cve_id"`
 				Severity string `json:"severity"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败: " + err.Error()), nil
+			}
 			// target/severity 来自模型（可能被目标响应二次注入）：先做语义校验，
 			// 拼 shell 命令时再逐参数单引号包裹，避免 &/;/$() 改变命令含义。
 			u, uerr := url.Parse(strings.TrimSpace(a.Target))
 			if uerr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 				return actool.Errorf("target 必须是 http(s) URL"), nil
 			}
+			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止组装主动 nuclei 漏洞扫描命令"), nil
+			}
+			if sErr := t.checkProgramScannerAllowed("nuclei"); sErr != nil {
+				return toolError("【Program Profile 扫描器限制】" + sErr.Error()), nil
+			}
+			rel, pErr := t.preflightProgramHTTP(ctx, http.MethodPost, u.String())
+			if pErr != nil {
+				return toolError("【范围安全拦截】" + pErr.Error()), nil
+			}
+			defer rel()
+			if vErr := verifyProxiedTargetIPs(ctx, t.taskID, u.String()); vErr != nil {
+				return toolError("【SSRF/范围安全拦截】" + vErr.Error()), nil
+			}
 			if a.Severity != "" && !nucleiSeverityRE.MatchString(strings.TrimSpace(a.Severity)) {
 				return actool.Errorf("severity 只允许 critical/high/medium/low/info 的逗号组合"), nil
 			}
-			args := t.nucleiScanArgs(a.Target, a.CVEID, a.Severity)
-			run, err := nucleiBashCommand(nucleiTemplatesDir, args)
+			args := t.nucleiScanArgs(u.String(), a.CVEID, a.Severity)
+			run, err := nucleiBashCommandWithContext(ctx, nucleiTemplatesDir, args)
 			if err != nil {
 				return actool.Errorf("组装扫描命令失败: " + err.Error()), nil
 			}

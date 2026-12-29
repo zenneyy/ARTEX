@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -78,13 +80,15 @@ func (t *ToolSet) saveScript() actool.CoreTool {
 			"content": str("脚本正文（≤256KB）。可含占位符；不要把凭据硬编码进脚本"),
 			"lang":    str("bash|python，默认 bash"),
 		}, "name", "content"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Name    string `json:"name"`
 				Content string `json:"content"`
 				Lang    string `json:"lang"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if uErr := json.Unmarshal(in, &a); uErr != nil {
+				return actool.Errorf("参数解析失败: " + uErr.Error()), nil
+			}
 			name := sanitizeScriptName(a.Name)
 			if name == "" {
 				return actool.Errorf("name 非法：只允许字母/数字/-/_/.，且不能包含路径分隔符"), nil
@@ -92,8 +96,14 @@ func (t *ToolSet) saveScript() actool.CoreTool {
 			if strings.TrimSpace(a.Content) == "" {
 				return actool.Errorf("content 不能为空"), nil
 			}
-			if len(a.Content) > 256<<10 {
-				return actool.Errorf("脚本超过 256KB，请拆分或改为从工作目录读取数据文件"), nil
+			maxScriptBytes := 256 << 10
+			if rc := RuntimeConfigSnapshot(); rc != nil {
+				if fb := rc.EffectiveMaxFieldBytes(); fb > maxScriptBytes {
+					maxScriptBytes = fb
+				}
+			}
+			if len(a.Content) > maxScriptBytes {
+				return actool.Errorf(fmt.Sprintf("脚本超过 %dKB 上限，请拆分或改为从工作目录读取数据文件", maxScriptBytes>>10)), nil
 			}
 			lang := strings.ToLower(strings.TrimSpace(a.Lang))
 			if lang == "" {
@@ -120,7 +130,16 @@ func (t *ToolSet) saveScript() actool.CoreTool {
 			if dir == "" {
 				return actool.Errorf("任务共享目录不可用（runDir 未注入）"), nil
 			}
-			path := filepath.Join(dir, "scripts", name)
+			scriptsRoot := filepath.Join(dir, "scripts")
+			path, pErr := sandbox.ResolveConfinedPath(scriptsRoot, name, false)
+			if pErr != nil {
+				return actool.Errorf("路径安全拦截: " + pErr.Error()), nil
+			}
+			if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+				if reason, blocked := pp.ValidatePath(path, dir, true); blocked {
+					return actool.Errorf("路径安全拦截: " + reason), nil
+				}
+			}
 			if err := os.WriteFile(path, []byte(a.Content), 0o755); err != nil {
 				return actool.Errorf("写入脚本失败: " + err.Error()), nil
 			}
@@ -140,15 +159,17 @@ func (t *ToolSet) runScript() actool.CoreTool {
 		obj(map[string]any{
 			"path":    str("脚本路径（save_script 返回的 path，或相对 shared/scripts 的文件名）"),
 			"args":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "参数列表（可选）"},
-			"timeout": intp("超时秒数，默认 120，最大 1800"),
+			"timeout": intp("超时秒数，默认读取 RuntimeConfig，上限受 EffectiveBashTimeouts 约束"),
 		}, "path"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Path    string   `json:"path"`
 				Args    []string `json:"args"`
 				Timeout int      `json:"timeout"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if uErr := json.Unmarshal(in, &a); uErr != nil {
+				return actool.Errorf("参数解析失败: " + uErr.Error()), nil
+			}
 			dir := t.sharedDir()
 			if dir == "" {
 				return actool.Errorf("任务共享目录不可用（runDir 未注入）"), nil
@@ -157,27 +178,37 @@ func (t *ToolSet) runScript() actool.CoreTool {
 			if p == "" {
 				return actool.Errorf("path 必填"), nil
 			}
+			scriptsRoot := filepath.Join(dir, "scripts")
 			if !filepath.IsAbs(p) {
-				p = filepath.Join(dir, "scripts", sanitizeScriptName(p))
+				cleanName := sanitizeScriptName(p)
+				if cleanName == "" {
+					return actool.Errorf("只允许执行 shared/scripts 下的脚本"), nil
+				}
+				p = cleanName
 			}
-			abs, err := filepath.Abs(p)
+			abs, err := sandbox.ResolveConfinedPath(scriptsRoot, p, true)
 			if err != nil {
-				return actool.Errorf("路径解析失败"), nil
+				return actool.Errorf("只允许执行 shared/scripts 下的脚本: " + err.Error()), nil
 			}
-			scriptsRoot, _ := filepath.Abs(filepath.Join(dir, "scripts"))
-			rel, err := filepath.Rel(scriptsRoot, abs)
-			if err != nil || strings.HasPrefix(rel, "..") {
-				return actool.Errorf("只允许执行 shared/scripts 下的脚本"), nil
+			if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+				if reason, blocked := pp.ValidatePath(abs, dir, false); blocked {
+					return actool.Errorf("路径安全拦截: " + reason), nil
+				}
 			}
 			if info, err := os.Stat(abs); err != nil || !info.Mode().IsRegular() {
 				return actool.Errorf("脚本不存在: " + abs), nil
 			}
+			rc := RuntimeConfigSnapshot()
 			timeout := a.Timeout
 			if timeout <= 0 {
-				timeout = 120
+				timeout = int(rc.EffectivePythonExecTimeout().Seconds())
+				if timeout <= 0 {
+					timeout = 120
+				}
 			}
-			if timeout > 1800 {
-				timeout = 1800
+			_, maxBash := rc.EffectiveBashTimeouts()
+			if maxBash > 0 && timeout > int(maxBash.Seconds()) {
+				timeout = int(maxBash.Seconds())
 			}
 			q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 			parts := []string{"timeout", fmt.Sprint(timeout), "bash", q(abs)}

@@ -85,3 +85,30 @@ eflags         0x10202             [ IF RF ]
 		t.Errorf("Expected Yield Key=CONTROLLED_PROGRAM_COUNTER, got %+v", prim.Yields)
 	}
 }
+
+func TestDebuggerTriageBinary_IgnoresNonCrashSignalNone(t *testing.T) {
+	ts := NewToolSet(nil, "worker-debugger")
+	pg := NewPrimitiveGraph()
+	ts.SetPrimitiveGraph(pg)
+	tool := ts.debuggerTriageBinary()
+
+	normalExitTrace := `
+---GDB_CRASH_INFO_START---
+[Inferior 1 (process 123) exited normally]
+---GDB_REGISTERS_START---
+---GDB_DISASM_START---
+---GDB_BT_START---
+---GDB_INFO_END---
+`
+	inJSON, _ := json.Marshal(map[string]any{
+		"binary":    "/normal_binary",
+		"raw_trace": normalExitTrace,
+	})
+	res, err := tool.Call(context.Background(), inJSON, nil)
+	if err != nil {
+		t.Fatalf("Call failed: %v", err)
+	}
+	if len(pg.List()) != 0 {
+		t.Fatalf("expected 0 primitives when Signal == NONE (normal exit), got %d (%s)", len(pg.List()), res.Flatten())
+	}
+}

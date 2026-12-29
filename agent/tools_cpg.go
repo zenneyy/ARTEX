@@ -102,6 +102,15 @@ func (t *ToolSet) cpgBuildWholeProgramGraph() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.CompileCommands != "" {
+				if in.CompileCommands, pErr = t.resolveConfinedBinToolPath(ctx, in.CompileCommands, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			if in.OutJSON == "" {
 				if strings.TrimSpace(in.ProjectDir) != "" {
@@ -109,6 +118,9 @@ func (t *ToolSet) cpgBuildWholeProgramGraph() actool.CoreTool {
 				} else {
 					in.OutJSON = t.defaultWorkPath(".artex_cpg", "call_graph.json")
 				}
+			}
+			if in.OutJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.OutJSON, in.ProjectDir, true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
 			scriptPath := resolveSkillScript("skills", "cpg-taint", "scripts", "cpg_graph_builder.py")
@@ -172,9 +184,16 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.CallGraph, pErr = t.resolveConfinedBinToolPath(ctx, in.CallGraph, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 
 			if in.OutJSON == "" {
 				in.OutJSON = filepath.Join(filepath.Dir(in.CallGraph), "taint_candidates.json")
+			}
+			if in.OutJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.OutJSON, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
 			// Step A: Run interprocedural taint propagation
@@ -198,18 +217,18 @@ func (t *ToolSet) cpgFindInterproceduralTaint() actool.CoreTool {
 				UnmitigatedCount int    `json:"unmitigated_count"`
 				SanitizedCount   int    `json:"sanitized_count"`
 				Candidates       []struct {
-					CandidateID   string   `json:"candidate_id"`
-					VulnClass     string   `json:"vuln_class"`
-					SinkFunction  string   `json:"sink_function"`
-					SinkFile      string   `json:"sink_file"`
-					SinkLine      int      `json:"sink_line"`
-					SinkCall      string   `json:"sink_call"`
-					SourceFunc    string   `json:"source_function"`
-					SourceFile    string   `json:"source_file"`
-					SourceLine    int      `json:"source_line"`
-					CallChain     []string `json:"call_chain"`
-					IsSanitized   bool     `json:"is_sanitized"`
-					Score         int      `json:"exploitability_score"`
+					CandidateID  string   `json:"candidate_id"`
+					VulnClass    string   `json:"vuln_class"`
+					SinkFunction string   `json:"sink_function"`
+					SinkFile     string   `json:"sink_file"`
+					SinkLine     int      `json:"sink_line"`
+					SinkCall     string   `json:"sink_call"`
+					SourceFunc   string   `json:"source_function"`
+					SourceFile   string   `json:"source_file"`
+					SourceLine   int      `json:"source_line"`
+					CallChain    []string `json:"call_chain"`
+					IsSanitized  bool     `json:"is_sanitized"`
+					Score        int      `json:"exploitability_score"`
 				} `json:"candidates"`
 			}
 
@@ -340,6 +359,15 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			var pErr error
+			if in.Dir, pErr = t.resolveConfinedBinToolPath(ctx, in.Dir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.File != "" {
+				if in.File, pErr = t.resolveConfinedBinToolPath(ctx, in.File, in.Dir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			scriptPath := resolveSkillScript("skills", "cpg-taint", "scripts", "cpg_analyzer.py")
@@ -513,6 +541,15 @@ func (t *ToolSet) cpgExtractSemanticSlice() actool.CoreTool {
 			if in.MaxDepth <= 0 {
 				in.MaxDepth = 15
 			}
+			var pErr error
+			if in.File, pErr = t.resolveConfinedBinToolPath(ctx, in.File, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.OutJSON != "" {
+				if in.OutJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.OutJSON, "", true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "cpg-taint", "scripts", "slice_extractor.py")
 			args := []string{
@@ -529,7 +566,7 @@ func (t *ToolSet) cpgExtractSemanticSlice() actool.CoreTool {
 				args = append(args, "--out-json", in.OutJSON)
 			}
 
-			out, err := t.runTaskPythonTool(ctx, "", args, nil)
+			out, err := t.runTaskPythonTool(ctx, filepath.Dir(in.File), args, nil)
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Semantic slice extractor failed: %v", err),
@@ -603,6 +640,22 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 			if in.ProjectDir == "" && in.File == "" {
 				return jsonResult(map[string]any{"error": "must provide project_dir or file"})
 			}
+			var pErr error
+			if in.ProjectDir != "" {
+				if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.File != "" {
+				if in.File, pErr = t.resolveConfinedBinToolPath(ctx, in.File, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.OutJSON != "" {
+				if in.OutJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.OutJSON, in.ProjectDir, true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			scriptPath := resolveSkillScript("skills", "cpg-taint", "scripts", "suspicious_point_ranker.py")
 			args := []string{
@@ -629,25 +682,25 @@ func (t *ToolSet) cpgGenerateVulnerabilityHypotheses() actool.CoreTool {
 			}
 
 			var rankRes struct {
-				Status             string `json:"status"`
-				ProjectDir         string `json:"project_dir"`
-				TotalScanned       int    `json:"total_functions_scanned"`
-				TotalHypotheses    int    `json:"total_hypotheses_generated"`
-				HighRiskCount      int    `json:"high_risk_hypotheses_count"`
-				AverageScore       float64 `json:"average_risk_score"`
-				RankedHypotheses   []struct {
-					HypothesisID       string   `json:"hypothesis_id"`
-					VulnClass          string   `json:"vuln_class"`
-					SubType            string   `json:"sub_type"`
-					TargetFunction     string   `json:"target_function"`
-					TargetFile         string   `json:"target_file"`
-					LineRange          []int    `json:"line_range"`
-					SuspiciousLine     int      `json:"suspicious_line"`
-					SuspiciousOp       string   `json:"suspicious_operation"`
-					RiskScore          int      `json:"risk_score"`
-					Rationale          string   `json:"rationale"`
+				Status           string  `json:"status"`
+				ProjectDir       string  `json:"project_dir"`
+				TotalScanned     int     `json:"total_functions_scanned"`
+				TotalHypotheses  int     `json:"total_hypotheses_generated"`
+				HighRiskCount    int     `json:"high_risk_hypotheses_count"`
+				AverageScore     float64 `json:"average_risk_score"`
+				RankedHypotheses []struct {
+					HypothesisID       string         `json:"hypothesis_id"`
+					VulnClass          string         `json:"vuln_class"`
+					SubType            string         `json:"sub_type"`
+					TargetFunction     string         `json:"target_function"`
+					TargetFile         string         `json:"target_file"`
+					LineRange          []int          `json:"line_range"`
+					SuspiciousLine     int            `json:"suspicious_line"`
+					SuspiciousOp       string         `json:"suspicious_operation"`
+					RiskScore          int            `json:"risk_score"`
+					Rationale          string         `json:"rationale"`
 					SlicingCriterion   map[string]any `json:"slicing_criterion"`
-					RecommendedHarness string   `json:"recommended_harness_entry"`
+					RecommendedHarness string         `json:"recommended_harness_entry"`
 				} `json:"ranked_hypotheses"`
 			}
 

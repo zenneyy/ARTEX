@@ -7,6 +7,17 @@ import (
 // SpecialistTools returns the tailored, domain-specific toolset for a designated specialist role.
 // This prevents prompt token bloat and avoids confusing the model with irrelevant capabilities.
 func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
+	if t != nil {
+		t.toolCacheMu.RLock()
+		cached := t.cachedRoleTools[role]
+		t.toolCacheMu.RUnlock()
+		if len(cached) > 0 {
+			out := make([]actool.CoreTool, len(cached))
+			copy(out, cached)
+			return out
+		}
+	}
+
 	tools := t.specialistToolsCore(role)
 	hasClearance := false
 	for _, tl := range tools {
@@ -18,7 +29,46 @@ func (t *ToolSet) SpecialistTools(role SpecialistRole) []actool.CoreTool {
 	if !hasClearance {
 		tools = append(tools, t.requestHumanBrowserClearance())
 	}
+
+	if t != nil {
+		stored := make([]actool.CoreTool, len(tools))
+		copy(stored, tools)
+		t.toolCacheMu.Lock()
+		if t.cachedRoleTools == nil {
+			t.cachedRoleTools = make(map[SpecialistRole][]actool.CoreTool, 10)
+		}
+		t.cachedRoleTools[role] = stored
+		t.toolCacheMu.Unlock()
+	}
 	return tools
+}
+
+func (t *ToolSet) cachedDomainToolByName() map[string]actool.CoreTool {
+	if t != nil {
+		t.toolCacheMu.RLock()
+		cached := t.cachedDomainByName
+		t.toolCacheMu.RUnlock()
+		if len(cached) > 0 {
+			return cached
+		}
+	}
+	all := t.AllDomainTools()
+	byName := make(map[string]actool.CoreTool, len(all))
+	for _, dt := range all {
+		if dt != nil {
+			byName[dt.Name()] = dt
+		}
+	}
+	if t != nil {
+		t.toolCacheMu.Lock()
+		if len(t.cachedDomainByName) == 0 {
+			t.cachedDomainByName = byName
+		} else {
+			byName = t.cachedDomainByName
+		}
+		t.toolCacheMu.Unlock()
+	}
+	return byName
 }
 
 func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
@@ -83,7 +133,6 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.apiReconSpiderMPA(),
 			t.apiReconRoutePermTree(),
 			t.webPivotCloudSSRF(),
-			t.bountySetScopePolicy(),
 			t.bountyValidateTarget(),
 			t.bountyGetAuditLog(),
 			t.reportGenerateBountySubmission(),
@@ -124,7 +173,7 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.nodeDetail(),
 			t.oastToken(), t.oastPoll(),
 			t.searchVulns(), t.getVuln(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(), t.viewImage(), t.authRequest(),
-			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 			t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 			t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
@@ -189,7 +238,7 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.oastToken(), t.oastPoll(),
 			t.smartContractAudit(),
 			t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.viewImage(),
-			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 			t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 			t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassProbeOracle(), t.bypassRecordWinning(),
 			t.apiReconHarvestStatic(), t.postExploitHandoff(),
@@ -285,7 +334,7 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.searchAllWorkerTraces(),
 			t.getWorkerTrace(),
 			t.nodeDetail(),
-			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 			t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 			t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
 			t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.readOutput(), t.saveScript(), t.runScript(),
@@ -344,7 +393,7 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.searchAllWorkerTraces(),
 			t.getWorkerTrace(),
 			t.nodeDetail(),
-			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 			t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 			t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassProbeOracle(), t.bypassRecordWinning(),
 			t.diffResponses(), t.webAuditProtocol(), t.postExploitHandoff(),
@@ -422,7 +471,6 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.apiReconSpiderMPA(),
 			t.apiReconRoutePermTree(),
 			t.webPivotCloudSSRF(),
-			t.bountySetScopePolicy(),
 			t.bountyValidateTarget(),
 			t.bountyGetAuditLog(),
 			t.reportGenerateBountySubmission(),
@@ -501,7 +549,7 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.payloadCorpusSearch(), t.payloadCorpusGet(), t.payloadCorpusWordlists(),
 			t.bypassProbeOracle(), t.payloadCraftAdaptive(), t.payloadTransformPipeline(), t.bypassRecordWinning(),
 			t.searchVulns(), t.getVuln(), t.getPoc(), t.searchRecentCritical(), t.scanWithNuclei(), t.netContext(), t.viewImage(), t.authRequest(), t.validateFinding(),
-			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+			t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 			t.jsAudit(), t.miniappUnpack(), t.miniappAudit(), t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(),
 			t.hexstrikeStatus(), t.hexstrikeWebSurface(), t.hexstrikeSubdomainOSINT(), t.hexstrikePipelineTransform(), t.hexstrikeActiveWeb(), t.hexstrikeNetworkFastScan(), t.hexstrikeNetworkADAudit(), t.hexstrikeCredAudit(), t.hexstrikeCloudIaCTrivy(), t.hexstrikeBinaryForensics(), t.hexstrikeC2MSF(), t.hexstrikeRemoteBridge(),
 			t.patchWatchManage(), t.patchSemanticDiff(), t.patchDraftExploits(), t.targetVersionRecon(), t.patchResolveUpstreamDiff(), t.patchExecuteLoop(), t.postExploitHandoff(),
@@ -525,7 +573,7 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.c2ListenerCreate(), t.c2ListenerStart(), t.c2ListenerStop(), t.c2Payload(), t.c2Sessions(), t.c2Task(), t.c2Tasks(), t.c2Events(),
 			t.saveScript(), t.runScript(), t.readOutput(), t.hostTools(), t.cliRunAdapted(), t.cliIngestScanOutput(),
 			t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
-			t.searchAllWorkerTraces(), t.getWorkerTrace(), t.nodeDetail(), t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+			t.searchAllWorkerTraces(), t.getWorkerTrace(), t.nodeDetail(), t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 			t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.viewImage(), t.netContext(),
 			t.hexstrikeStatus(), t.hexstrikePipelineTransform(), t.hexstrikeWebSurface(), t.hexstrikeActiveWeb(),
 			t.targetVersionRecon(), t.patchResolveUpstreamDiff(), t.patchDraftExploits(), t.patchExecuteLoop(), t.postExploitHandoff(),
@@ -549,18 +597,15 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 			t.listenerStart(), t.listenerStop(), t.listenerSessions(), t.c2Payload(), t.postExploitHandoff(),
 			t.bountyValidateTarget(), t.saveScript(), t.runScript(), t.readOutput(), t.hostTools(), t.cliRunAdapted(),
 			t.jobStart(), t.jobStatus(), t.jobOutput(), t.jobStop(),
-			t.searchAllWorkerTraces(), t.getWorkerTrace(), t.nodeDetail(), t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.searchExperience(),
+			t.searchAllWorkerTraces(), t.getWorkerTrace(), t.nodeDetail(), t.kbSearch(), t.kbGet(), t.kbMarkUsed(), t.kbRecord(), t.searchExperience(),
 			t.saveEvidence(), t.listArtifacts(), t.evidenceCheck(), t.viewImage(), t.netContext(),
 			t.hexstrikeStatus(), t.hexstrikePipelineTransform(),
 			t.targetVersionRecon(), t.patchSemanticDiff(), t.patchResolveUpstreamDiff(), t.patchDraftExploits(), t.patchExecuteLoop(),
 		}
 
 	case RoleChaining:
-		// Build single-source tool slice for worker_chaining mapped cleanly against domain registry.
-		byName := make(map[string]actool.CoreTool)
-		for _, dt := range t.AllDomainTools() {
-			byName[dt.Name()] = dt
-		}
+		// Build single-source tool slice for worker_chaining mapped cleanly against cached domain registry.
+		byName := t.cachedDomainToolByName()
 		out := make([]actool.CoreTool, 0, len(specialistChainingToolKeys))
 		for _, key := range specialistChainingToolKeys {
 			if tl, ok := byName[key]; ok {
@@ -570,10 +615,7 @@ func (t *ToolSet) specialistToolsCore(role SpecialistRole) []actool.CoreTool {
 		return out
 
 	case RoleExtensionAuditor:
-		byName := make(map[string]actool.CoreTool)
-		for _, dt := range t.AllDomainTools() {
-			byName[dt.Name()] = dt
-		}
+		byName := t.cachedDomainToolByName()
 		out := make([]actool.CoreTool, 0, len(specialistExtensionToolKeys))
 		for _, key := range specialistExtensionToolKeys {
 			if tl, ok := byName[key]; ok {

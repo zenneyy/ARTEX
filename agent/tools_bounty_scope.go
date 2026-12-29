@@ -178,14 +178,18 @@ func (t *ToolSet) bountySetScopePolicy() actool.CoreTool {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
 
-			// Preserve server/admin-authorized private lab flag; LLM args can only tighten DisallowPrivateIPs=true, never lower it.
+			// Preserve server/admin-authorized private lab flag, operator exclusions, port restrictions,
+			// and RPS caps; tool args can tighten boundaries but must never clear or widen them.
 			allowLab := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1" ||
-		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1"
+				strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1"
 			disallowPrivate := !allowLab
+			var prevPol guard.BountyScopePolicy
+			hasExistingCustomPol := false
 			if prevGov := getOrInitTaskBountyGovernor(t.taskID); prevGov != nil {
-				prevPol := prevGov.Policy()
+				prevPol = prevGov.Policy()
 				allowLab = prevPol.AllowPrivateLab
 				disallowPrivate = prevPol.DisallowPrivateIPs
+				hasExistingCustomPol = prevPol.ProgramName != "" && prevPol.ProgramName != "DefaultProgram"
 			}
 			if in.DisallowPrivateIPs != nil && *in.DisallowPrivateIPs {
 				disallowPrivate = true
@@ -200,13 +204,87 @@ func (t *ToolSet) bountySetScopePolicy() actool.CoreTool {
 				rps = 10.0
 			}
 
+			outDomains := append([]string(nil), in.OutOfScopeDomains...)
+			outPatterns := append([]string(nil), in.OutOfScopePatterns...)
+			inPorts := append([]int(nil), in.InScopePorts...)
+
+			if hasExistingCustomPol {
+				seenDom := make(map[string]bool, len(outDomains))
+				for _, d := range outDomains {
+					seenDom[strings.ToLower(strings.TrimSpace(d))] = true
+				}
+				for _, d := range prevPol.OutOfScopeDomains {
+					k := strings.ToLower(strings.TrimSpace(d))
+					if k != "" && !seenDom[k] {
+						seenDom[k] = true
+						outDomains = append(outDomains, d)
+					}
+				}
+				seenPat := make(map[string]bool, len(outPatterns))
+				for _, p := range outPatterns {
+					seenPat[strings.TrimSpace(p)] = true
+				}
+				for _, p := range prevPol.OutOfScopePatterns {
+					pt := strings.TrimSpace(p)
+					if pt != "" && !seenPat[pt] {
+						seenPat[pt] = true
+						outPatterns = append(outPatterns, p)
+					}
+				}
+				if len(prevPol.InScopePorts) > 0 {
+					allowedPorts := make(map[int]bool, len(prevPol.InScopePorts))
+					for _, port := range prevPol.InScopePorts {
+						allowedPorts[port] = true
+					}
+					if len(inPorts) == 0 {
+						inPorts = append([]int(nil), prevPol.InScopePorts...)
+					} else {
+						filtered := make([]int, 0, len(inPorts))
+						for _, port := range inPorts {
+							if allowedPorts[port] {
+								filtered = append(filtered, port)
+							}
+						}
+						inPorts = filtered
+					}
+				}
+				if prevPol.EnforceRateLimit {
+					enforceLimit = true
+					if prevPol.MaxRequestsPerSec > 0 && rps > prevPol.MaxRequestsPerSec {
+						rps = prevPol.MaxRequestsPerSec
+					}
+				}
+			}
+
+			if prof := t.programProfile; prof != nil {
+				if len(prof.Excluded) > 0 {
+					seenDom := make(map[string]bool, len(outDomains))
+					for _, d := range outDomains {
+						seenDom[strings.ToLower(strings.TrimSpace(d))] = true
+					}
+					for _, ex := range prof.Excluded {
+						k := strings.ToLower(strings.TrimSpace(ex))
+						if k != "" && !seenDom[k] {
+							seenDom[k] = true
+							outDomains = append(outDomains, ex)
+						}
+					}
+				}
+				if prof.RPS > 0 {
+					enforceLimit = true
+					if rps > prof.RPS {
+						rps = prof.RPS
+					}
+				}
+			}
+
 			policy := guard.BountyScopePolicy{
 				ProgramName:        in.ProgramName,
 				InScopeDomains:     in.InScopeDomains,
 				InScopeCIDRs:       in.InScopeCIDRs,
-				InScopePorts:       in.InScopePorts,
-				OutOfScopeDomains:  in.OutOfScopeDomains,
-				OutOfScopePatterns: in.OutOfScopePatterns,
+				InScopePorts:       inPorts,
+				OutOfScopeDomains:  outDomains,
+				OutOfScopePatterns: outPatterns,
 				DisallowPrivateIPs: disallowPrivate,
 				AllowPrivateLab:    allowLab,
 				StrictDNS:          disallowPrivate && !allowLab && strings.TrimSpace(os.Getenv("ARTEX_STRICT_DNS")) != "0",

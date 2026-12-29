@@ -7,14 +7,15 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
@@ -81,7 +82,7 @@ func resolveConfinedHexStrikeWritePath(ctx context.Context, runDir, rawPath stri
 }
 
 func resolveConfinedHexStrikePathMode(ctx context.Context, runDir, rawPath string, isWrite bool) (string, error) {
-	cleaned := strings.TrimSpace(rawPath)
+	cleaned := normalizeCrossOSPath(rawPath)
 	if cleaned == "" {
 		return "", fmt.Errorf("本地路径不能为空")
 	}
@@ -93,22 +94,40 @@ func resolveConfinedHexStrikePathMode(ctx context.Context, runDir, rawPath strin
 	if strings.TrimSpace(runDir) == "" {
 		return "", fmt.Errorf("缺少 runDir，拒绝访问本地文件系统")
 	}
-	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
-		if reason, blocked := pp.ValidatePath(cleaned, runDir, isWrite); blocked {
-			return "", fmt.Errorf("路径 %q 超出任务 PathPolicy 隔离边界: %s", rawPath, reason)
-		}
-		candidate := cleaned
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(runDir, candidate)
-		}
-		if abs, err := sandbox.ResolveConfinedPath(runDir, candidate, false); err == nil {
-			return abs, nil
-		}
+	return resolveConfinedTaskPath(ctx, runDir, cleaned, isWrite)
+}
+
+// preflightNetworkHost validates host/IP/CIDR targets against CLI flag injection, scope, CIDR bounds, and SSRF.
+func preflightNetworkHost(ctx context.Context, t *ToolSet, rawHost string) (string, func(), error) {
+	target := strings.TrimSpace(rawHost)
+	if target == "" {
+		return "", func() {}, fmt.Errorf("host 必填")
 	}
-	if strings.TrimSpace(runDir) != "" {
-		return sandbox.ResolveConfinedPath(runDir, cleaned, false)
+	if strings.HasPrefix(target, "-") || strings.ContainsAny(target, " \t\r\n\x00;`$&|><") {
+		return "", func() {}, fmt.Errorf("host 包含非法参数或控制字符: %q", rawHost)
 	}
-	return "", fmt.Errorf("缺少 PathPolicy 与 runDir，拒绝访问本地文件系统")
+	if _, cidr, err := net.ParseCIDR(target); err == nil && cidr != nil {
+		if gov := getOrInitTaskBountyGovernor(t.taskID); gov != nil {
+			if ipErr := gov.CheckIPScope(cidr.IP); ipErr != nil {
+				return "", func() {}, fmt.Errorf("CIDR 目标超出范围: %w", ipErr)
+			}
+		}
+		target = cidr.IP.String()
+	}
+	scopeURL := normalizeHexStrikeScopeURL(target)
+	rel, err := t.preflightProgramHTTP(ctx, http.MethodGet, scopeURL)
+	if err != nil {
+		return "", func() {}, err
+	}
+	if vErr := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); vErr != nil {
+		rel()
+		return "", func() {}, vErr
+	}
+	cleanHost := extractHostFromRawURL(scopeURL)
+	if cleanHost == "" {
+		cleanHost = target
+	}
+	return cleanHost, rel, nil
 }
 
 func isLoopbackProbeURL(rawURL string) (string, bool) {
@@ -165,12 +184,15 @@ func normalizeHexStrikeScopeURL(raw string) string {
 
 func previewToolOutput(out string, limit int) string {
 	if limit <= 0 {
+		limit = EffectiveMaxFieldBytes()
+	}
+	if limit <= 0 {
 		limit = 2500
 	}
 	if len(out) <= limit {
 		return out
 	}
-	return out[:limit] + "\n...[truncated]"
+	return truncateUTF8Bytes(out, limit) + "\n...[truncated]"
 }
 
 func extractURLsFromCLIOutput(raw string, max int) []string {
@@ -245,7 +267,7 @@ func (t *ToolSet) hexstrikeStatus() actool.CoreTool {
 			for grp, names := range hexstrikeInventoryCatalog {
 				m := make(map[string]string, len(names))
 				for _, name := range names {
-					if p, err := exec.LookPath(name); err == nil && p != "" {
+					if p, ok := lookupRunnerBinary(ctx, name); ok && p != "" {
 						m[name] = p
 						available = append(available, name)
 					} else {
@@ -342,8 +364,28 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 			if target == "" {
 				return toolError("target 必填"), nil
 			}
+			isDryRun := t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun)
+			preMethod := http.MethodGet
+			switch toolName {
+			case "feroxbuster", "ffuf", "gobuster", "dirb", "dirsearch", "arjun", "x8":
+				if isDryRun {
+					return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行目录爆破或主动参数探测工具: " + toolName), nil
+				}
+			}
+			for i := 0; i < len(safeExtra); i++ {
+				fl := strings.ToLower(safeExtra[i])
+				if (fl == "-x" || fl == "-m" || fl == "--method") && i+1 < len(safeExtra) {
+					candM := strings.ToUpper(strings.TrimSpace(safeExtra[i+1]))
+					if candM != "" && !isSafeHTTPMethod(candM) {
+						preMethod = candM
+					}
+				}
+			}
+			if isDryRun && !isSafeHTTPMethod(preMethod) {
+				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止非安全 HTTP 方法: " + preMethod), nil
+			}
 			scopeURL := normalizeHexStrikeScopeURL(target)
-			rel, err := t.preflightProgramHTTP(ctx, http.MethodGet, scopeURL)
+			rel, err := t.preflightProgramHTTP(ctx, preMethod, scopeURL)
 			if err != nil {
 				return toolError("【范围安全拦截】" + err.Error()), nil
 			}
@@ -352,9 +394,9 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 			}
 
-			binPath, lookErr := exec.LookPath(toolName)
+			binPath, found := lookupRunnerBinary(ctx, toolName)
 			alts := []string{"web_crawl_spa", "web_crawl_state_graph", "api_recon_harvest_static", "http_probe"}
-			if lookErr != nil || binPath == "" {
+			if !found || binPath == "" {
 				t.recordMissingHexStrikeTool(toolName, strings.Join(alts, ", "))
 				return unavailableHexStrikeResult(toolName, alts, "binary not found in PATH"), nil
 			}
@@ -404,35 +446,52 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 				}
 				args = []string{"-u", scopeURL, "-oJ", "-", "-t", threads}
 			case "feroxbuster":
-				args = []string{"-u", scopeURL, "--silent", "--json", "-t", "10", "-A"}
+				args = []string{"-u", scopeURL, "--silent", "--json", "-A", "-H", "User-Agent: " + prof.UserAgent}
+				if stealthActive {
+					args = append(args, "-t", strconv.Itoa(stealthConc), "--rate-limit", strconv.Itoa(stealthRL))
+				} else {
+					args = append(args, "-t", "10")
+				}
 			case "ffuf":
 				args = []string{"-u", strings.TrimRight(scopeURL, "/") + "/FUZZ", "-of", "json", "-s", "-H", "User-Agent: " + prof.UserAgent}
+				if stealthActive {
+					args = append(args, "-rate", strconv.Itoa(stealthRL), "-t", strconv.Itoa(stealthConc), "-p", "0.2")
+				}
 			case "httpx":
 				args = []string{"-u", scopeURL, "-json", "-silent", "-H", "User-Agent: " + prof.UserAgent}
 				if stealthActive {
 					args = append(args, "-rl", strconv.Itoa(stealthRL), "-threads", strconv.Itoa(stealthConc))
 				}
 			case "gobuster":
-				args = []string{"dir", "-u", scopeURL, "-q", "--no-error"}
+				args = []string{"dir", "-u", scopeURL, "-q", "--no-error", "-a", prof.UserAgent}
+				if stealthActive {
+					args = append(args, "-t", strconv.Itoa(stealthConc), "--delay", strconv.Itoa(max(200, stealthDelaySec*1000))+"ms")
+				}
 			case "dirb":
-				args = []string{scopeURL, "-S"}
+				args = []string{scopeURL, "-S", "-a", prof.UserAgent}
 			case "dirsearch":
-				args = []string{"-u", scopeURL, "--format=json", "-q"}
+				args = []string{"-u", scopeURL, "--format=json", "-q", "--user-agent", prof.UserAgent}
+				if stealthActive {
+					args = append(args, "-t", strconv.Itoa(stealthConc), "--delay", strconv.Itoa(max(1, stealthDelaySec)))
+				}
 			case "waybackurls":
 				args = []string{host}
 			case "paramspider":
 				args = []string{"-d", host, "-s"}
 			case "x8":
 				args = []string{"-u", scopeURL, "-O", "json"}
+				if stealthActive {
+					args = append(args, "-c", strconv.Itoa(stealthConc))
+				}
 			case "hakrawler":
 				args = []string{"-u", scopeURL, "-d", "2", "-insecure"}
 				if stealthActive {
 					args = append(args, "-t", strconv.Itoa(stealthConc))
 				}
 			case "wafw00f":
-				args = []string{scopeURL, "-o", "-", "-f", "json"}
+				args = []string{scopeURL, "-o", "-", "-f", "json", "-H", "User-Agent: " + prof.UserAgent}
 			case "whatweb":
-				args = []string{scopeURL, "--log-json=-", "-q"}
+				args = []string{scopeURL, "--log-json=-", "-q", "--user-agent", prof.UserAgent}
 			}
 			args = append(args, safeExtra...)
 
@@ -480,7 +539,7 @@ func (t *ToolSet) hexstrikeWebSurface() actool.CoreTool {
 				"discovered_inscope": len(inScope),
 				"sample_endpoints":   inScope,
 				"ingested":           ingested,
-				"output":             previewToolOutput(outText, 2500),
+				"output":             previewToolOutput(outText, 0),
 			})
 		},
 	)
@@ -507,7 +566,7 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun) {
 				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行主动 Web 漏洞扫描工具（hexstrike_active_web）"), nil
 			}
 			toolName := strings.ToLower(strings.TrimSpace(in.Tool))
@@ -546,9 +605,9 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				releaseOnce()
 				return t.runHexStrikeFileUploadProbes(ctx, in.Target, in.AssetID)
 			}
-			binPath, lookErr := exec.LookPath(toolName)
+			binPath, found := lookupRunnerBinary(ctx, toolName)
 			alts := []string{"validate_finding", "web_rscan", "cli_run_adapted"}
-			if lookErr != nil || binPath == "" {
+			if !found || binPath == "" {
 				t.recordMissingHexStrikeTool(toolName, strings.Join(alts, ", "))
 				return unavailableHexStrikeResult(toolName, alts, "binary not found in PATH"), nil
 			}
@@ -647,7 +706,7 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				return strings.Contains(lo, "429") || strings.Contains(lo, "too many requests") || strings.Contains(lo, "403 forbidden")
 			}
 			if hasHexBlock(lowOut) {
-				unlimitedCLI := capProf.IsKnobUnlimited(capProf.CLIEvasiveRetries)
+				unlimitedCLI := capProf.IsKnobUnlimited(capProf.CLIEvasiveRetries) || capProf.CLIEvasiveRetries == 0
 				maxRetries := capProf.CLIEvasiveRetries
 				if !unlimitedCLI && maxRetries <= 0 {
 					maxRetries = 1
@@ -658,7 +717,7 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				}
 				prevSig := ""
 				zeroProgressStreak := 0
-				for attempt := 0; (unlimitedCLI || attempt < maxRetries) && attempt < 32; attempt++ {
+				for attempt := 0; unlimitedCLI || attempt < maxRetries; attempt++ {
 					if ctx.Err() != nil || IsHostAuthLocked(t.taskID, host) {
 						break
 					}
@@ -719,10 +778,7 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 						tb.RecordBreakthrough(host, fc.WAFVendor, scopeURL, "hexstrike_"+toolName, "evasive_retry", "", "", "", t.egressProxy, rotProf.ID)
 						break
 					}
-					sigSample := lowOut
-					if len(sigSample) > 256 {
-						sigSample = sigSample[:256]
-					}
+					sigSample := truncateUTF8Bytes(lowOut, 256)
 					curSig := fmt.Sprintf("%d:%d:%s", exitCode, len(lowOut), sigSample)
 					if curSig == prevSig {
 						zeroProgressStreak++
@@ -755,7 +811,7 @@ func (t *ToolSet) hexstrikeActiveWeb() actool.CoreTool {
 				"adapted":   adapted,
 				"exit_code": exitCode,
 				"ingested":  ingested,
-				"output":    previewToolOutput(outText, 2500),
+				"output":    previewToolOutput(outText, 0),
 			})
 		},
 	)
@@ -771,6 +827,7 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 			"host":       str("目标主机名或 IP（须在任务授权作用域内）"),
 			"base_dn":    str("可选：LDAP 查询 Base DN（用于 ldapsearch）"),
 			"extra_args": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：附加安全 CLI 参数"},
+			"asset_id":   intp("可选：关联资产 ID"),
 		}, "tool", "host"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -778,6 +835,7 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 				Host      string   `json:"host"`
 				BaseDN    string   `json:"base_dn"`
 				ExtraArgs []string `json:"extra_args"`
+				AssetID   int64    `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
@@ -793,38 +851,36 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 			if argErr != nil {
 				return toolError("【参数安全拦截】" + argErr.Error()), nil
 			}
-			host := strings.TrimSpace(in.Host)
-			if host == "" {
-				return toolError("host 必填"), nil
-			}
-			scopeURL := normalizeHexStrikeScopeURL(host)
-			rel, err := t.preflightProgramHTTP(ctx, http.MethodGet, scopeURL)
-			if err != nil {
-				return toolError("【范围安全拦截】" + err.Error()), nil
-			}
-			defer rel()
-			if err := verifyProxiedTargetIPs(ctx, t.taskID, scopeURL); err != nil {
-				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
-			}
-
-			if (toolName == "responder" || toolName == "evil-winrm" || toolName == "impacket-secretsdump") && (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) || !t.isLabAuthorized()) {
+			isDryRun := t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun)
+			if (toolName == "responder" || toolName == "evil-winrm" || toolName == "impacket-secretsdump") && (isDryRun || !t.isLabAuthorized()) {
 				return toolError("【授权拦截】" + toolName + " 仅允许在 AllowPrivateLab=true 且非 dry_run 模式下执行"), nil
 			}
+			if isDryRun {
+				switch toolName {
+				case "netexec", "nxc", "crackmapexec", "bloodhound-python", "kerbrute", "impacket-getnpusers", "impacket-getuserspns":
+					return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行主动 AD/SMB 枚举与认证测试工具: " + toolName), nil
+				}
+			}
+			cleanHost, rel, pErr := preflightNetworkHost(ctx, t, in.Host)
+			if pErr != nil {
+				return toolError("【范围/网络安全拦截】" + pErr.Error()), nil
+			}
+			defer rel()
+
 			execName := toolName
-			binPath, lookErr := exec.LookPath(execName)
-			if lookErr != nil && strings.HasPrefix(toolName, "impacket-") {
+			binPath, found := lookupRunnerBinary(ctx, execName)
+			if !found && strings.HasPrefix(toolName, "impacket-") {
 				altPy := strings.TrimPrefix(toolName, "impacket-") + ".py"
-				if p2, err2 := exec.LookPath(altPy); err2 == nil {
-					binPath, lookErr = p2, nil
+				if p2, ok2 := lookupRunnerBinary(ctx, altPy); ok2 {
+					binPath, found = p2, true
 				}
 			}
 			alts := []string{"infra_middleware_audit", "service_fingerprint", "tls_inspect"}
-			if lookErr != nil || binPath == "" {
+			if !found || binPath == "" {
 				t.recordMissingHexStrikeTool(toolName, strings.Join(alts, ", "))
 				return unavailableHexStrikeResult(toolName, alts, "binary not found in PATH"), nil
 			}
 
-			cleanHost := extractHostFromRawURL(scopeURL)
 			var args []string
 			switch toolName {
 			case "enum4linux-ng":
@@ -859,9 +915,11 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 			}
 			args = append(args, safeExtra...)
 
+			prof := opsec.ActiveProfileForTarget(t.taskID, cleanHost)
 			res, execErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 				Program:    binPath,
 				Args:       args,
+				Env:        t.buildCLIProxyEnvForProfile(prof),
 				WorkingDir: t.runDir,
 				Timeout:    t.scaledExecTimeout(ctx, 60*time.Second),
 			})
@@ -874,13 +932,15 @@ func (t *ToolSet) hexstrikeNetworkADAudit() actool.CoreTool {
 			if execErr != nil && outText == "" {
 				return jsonResult(map[string]any{"status": "error", "tool": toolName, "error": execErr.Error(), "fallback": alts})
 			}
+			ingested, _ := t.processCLIScanOutput(ctx, toolName, outText, in.AssetID)
 			return jsonResult(map[string]any{
 				"status":    "completed",
 				"tool":      toolName,
 				"binary":    binPath,
 				"host":      cleanHost,
 				"exit_code": exitCode,
-				"output":    previewToolOutput(outText, 2500),
+				"ingested":  ingested,
+				"output":    previewToolOutput(outText, 0),
 			})
 		},
 	)
@@ -945,13 +1005,23 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 			if safePath == "" && strings.TrimSpace(in.Target) == "" && strings.TrimSpace(in.Provider) == "" {
 				return toolError("必须提供 target_path、target 或 provider 之一"), nil
 			}
+			if toolName == "checkov" && safePath == "" {
+				return toolError("checkov 必须提供 target_path 指向工作区内受控目录（不允许回退至 target）"), nil
+			}
+			if toolName == "terrascan" && safePath == "" {
+				return toolError("terrascan 需要 target_path 指向 confined 目录"), nil
+			}
 
-			if toolName == "pacu" && (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) || !t.isLabAuthorized()) {
+			isDryRun := t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun)
+			if toolName == "pacu" && (isDryRun || !t.isLabAuthorized()) {
 				return toolError("【授权拦截】pacu 仅允许在 AllowPrivateLab=true 且非 dry_run 模式下运行"), nil
 			}
-			binPath, lookErr := exec.LookPath(toolName)
+			if toolName == "kube-hunter" && isDryRun {
+				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行主动远端集群探测 kube-hunter"), nil
+			}
+			binPath, found := lookupRunnerBinary(ctx, toolName)
 			alts := []string{"cloud_audit_surface", "k8s_surface_audit", "sast_scan"}
-			if lookErr != nil || binPath == "" {
+			if !found || binPath == "" {
 				t.recordMissingHexStrikeTool(toolName, strings.Join(alts, ", "))
 				return unavailableHexStrikeResult(toolName, alts, "binary not found in PATH"), nil
 			}
@@ -965,14 +1035,10 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 					args = []string{"image", "--format", "json", "--quiet", strings.TrimSpace(in.Target)}
 				}
 			case "checkov":
-				scanDir := safePath
-				if scanDir == "" {
-					if strings.TrimSpace(in.Target) == "" {
-						return toolError("checkov 需要 target_path 指向 confined 目录或 target"), nil
-					}
-					scanDir = strings.TrimSpace(in.Target)
+				if safePath == "" {
+					return toolError("checkov 必须提供 target_path 指向工作区内受控目录（不允许回退至 target）"), nil
 				}
-				args = []string{"-d", scanDir, "-o", "json", "--quiet"}
+				args = []string{"-d", safePath, "-o", "json", "--quiet"}
 			case "prowler":
 				prov := strings.TrimSpace(in.Provider)
 				if prov == "" {
@@ -1033,21 +1099,44 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 			}
 
 			primsCreated := 0
-			var parsed map[string]any
-			if json.Unmarshal([]byte(outText), &parsed) == nil {
+			for _, parsed := range decodeCLIJSONObjects(outText) {
+				findingCount := 0
 				if results, ok := parsed["Results"].([]any); ok && len(results) > 0 {
+					findingCount += len(results)
+				}
+				if resObj, ok := parsed["results"].(map[string]any); ok {
+					for _, k := range []string{"failed_checks", "violations"} {
+						if arr, ok2 := resObj[k].([]any); ok2 && len(arr) > 0 {
+							findingCount += len(arr)
+						}
+					}
+				}
+				for _, k := range []string{"vulnerabilities", "failed_checks", "findings", "Controls", "controls", "tests"} {
+					if arr, ok := parsed[k].([]any); ok && len(arr) > 0 {
+						findingCount += len(arr)
+					}
+				}
+				if statusCode, _ := parsed["status_code"].(string); strings.EqualFold(statusCode, "FAIL") {
+					findingCount++
+				}
+				if statusStr, _ := parsed["Status"].(string); strings.EqualFold(statusStr, "FAIL") {
+					findingCount++
+				}
+				if findingCount > 0 {
 					t.persistPrimitive(in.AssetID, Primitive{
 						Class:      ClassInfoLeak,
-						Name:       fmt.Sprintf("%s IaC/Image Audit Findings", toolName),
-						Confidence: "verified",
+						Name:       fmt.Sprintf("%s IaC/Image Audit Findings (%d)", toolName, findingCount),
+						Confidence: "observed",
 						SourceNode: t.ownerNode,
 						AssetID:    in.AssetID,
 						Yields:     []Capability{{Type: "CLOUD_IAM", Key: "IAC_AUDIT", Value: toolName}},
-						Context:    map[string]any{"result_groups": len(results)},
-					}, true)
+						Context:    map[string]any{"finding_count": findingCount, "source": "hexstrike_" + toolName},
+					}, false)
 					primsCreated++
+					break
 				}
 			}
+			ingested, _ := t.processCLIScanOutput(ctx, toolName, outText, in.AssetID)
 
 			return jsonResult(map[string]any{
 				"status":             "completed",
@@ -1055,7 +1144,8 @@ func (t *ToolSet) hexstrikeCloudIaCTrivy() actool.CoreTool {
 				"binary":             binPath,
 				"exit_code":          exitCode,
 				"primitives_created": primsCreated,
-				"output":             previewToolOutput(outText, 2500),
+				"ingested":           ingested,
+				"output":             previewToolOutput(outText, 0),
 			})
 		},
 	)
@@ -1107,11 +1197,19 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 			case "ropgadget":
 				execName = "ROPgadget"
 			}
-			binPath, lookErr := exec.LookPath(execName)
+			binPath, found := lookupRunnerBinary(ctx, execName)
 			alts := []string{"debugger_triage_binary", "forge_find_gadgets", "cpg_build_whole_program_graph", "build_extract_api_signatures"}
-			if lookErr != nil || binPath == "" {
+			if !found || binPath == "" {
 				t.recordMissingHexStrikeTool(execName, strings.Join(alts, ", "))
 				return unavailableHexStrikeResult(execName, alts, "binary not found in PATH"), nil
+			}
+
+			resolveConfinedSiblingWrite := func(name string) (string, error) {
+				cand := filepath.Join(filepath.Dir(safeBin), name)
+				if p, err := resolveConfinedHexStrikeWritePath(ctx, t.runDir, cand); err == nil {
+					return p, nil
+				}
+				return resolveConfinedHexStrikeWritePath(ctx, t.runDir, name)
 			}
 
 			var args []string
@@ -1123,7 +1221,10 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 			case "checksec":
 				args = []string{"--format=json", "--file=" + safeBin}
 			case "analyzeheadless":
-				outDir := filepath.Dir(safeBin)
+				outDir, wErr := resolveConfinedSiblingWrite("ghidra_proj")
+				if wErr != nil {
+					return toolError("【路径安全拦截】" + wErr.Error()), nil
+				}
 				args = []string{outDir, "artex_proj", "-import", safeBin, "-readOnly"}
 			case "gdb", "gdb-peda":
 				args = []string{"-batch", "-ex", "info file", "-ex", "info functions", safeBin}
@@ -1156,9 +1257,17 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 			case "zsteg":
 				args = []string{"-a", safeBin}
 			case "outguess":
-				args = []string{"-r", safeBin, filepath.Join(filepath.Dir(safeBin), "outguess_extracted.bin")}
+				outFile, wErr := resolveConfinedSiblingWrite("outguess_extracted.bin")
+				if wErr != nil {
+					return toolError("【路径安全拦截】" + wErr.Error()), nil
+				}
+				args = []string{"-r", safeBin, outFile}
 			case "foremost":
-				args = []string{"-t", "all", "-i", safeBin, "-o", filepath.Join(filepath.Dir(safeBin), "foremost_out")}
+				outDir, wErr := resolveConfinedSiblingWrite("foremost_out")
+				if wErr != nil {
+					return toolError("【路径安全拦截】" + wErr.Error()), nil
+				}
+				args = []string{"-t", "all", "-i", safeBin, "-o", outDir}
 			case "exiftool":
 				args = []string{"-j", safeBin}
 			case "tshark":
@@ -1171,6 +1280,7 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 			res, execErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 				Program:    binPath,
 				Args:       args,
+				Env:        t.buildCLIProxyEnv(),
 				WorkingDir: t.runDir,
 				Timeout:    t.scaledExecTimeout(ctx, 90*time.Second),
 			})
@@ -1189,7 +1299,7 @@ func (t *ToolSet) hexstrikeBinaryForensics() actool.CoreTool {
 				"binary":      binPath,
 				"binary_path": safeBin,
 				"exit_code":   exitCode,
-				"output":      previewToolOutput(outText, 2500),
+				"output":      previewToolOutput(outText, 0),
 			})
 		},
 	)

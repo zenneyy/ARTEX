@@ -193,4 +193,19 @@ void parser_free(TargetParser *parser) {
 	if len(harnessCode) < 50 {
 		t.Errorf("harness code suspiciously short: %s", harnessCode)
 	}
+
+	// 4. Test min_score=0 is preserved (not overwritten to 30)
+	zeroRes, err := extractTool.Call(ctx, json.RawMessage(`{"project_dir":`+mustMarshalJSONString(tempDir)+`,"min_score":0}`), nil)
+	if err != nil {
+		t.Fatalf("min_score=0 call failed: %v", err)
+	}
+	var zeroJSON map[string]any
+	if err := json.Unmarshal([]byte(zeroRes.Flatten()), &zeroJSON); err != nil || zeroJSON["status"] != "success" {
+		t.Fatalf("expected success with min_score=0, got %s", zeroRes.Flatten())
+	}
+}
+
+func mustMarshalJSONString(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }

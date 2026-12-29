@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 )
 
@@ -255,5 +257,65 @@ func TestSessionLoginFormPreflightCookiesHiddenAndRedirect(t *testing.T) {
 	}
 	if badOut.Authenticated || !badOut.Rerendered {
 		t.Fatalf("expected failed form login to report authenticated=false & login_form_rerendered=true, got: %+v", badOut)
+	}
+}
+
+func TestSessionLoginUTF8SafeSnippetAndDryRun(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(strings.Repeat("汉", 1500)))
+	}))
+	defer srv.Close()
+
+	workRoot := t.TempDir()
+	runDir := filepath.Join(workRoot, "tasks", "44", "i1")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { CleanupTaskSessions(44) })
+
+	ts := NewToolSet(nil, "worker")
+	ts.SetTaskID(44)
+	ts.SetRunDir(runDir)
+	if _, err := SetTaskBountyPolicy(44, guard.BountyScopePolicy{
+		ProgramName:     "session-utf8-lab",
+		InScopeDomains:  []string{"127.0.0.1", "localhost"},
+		AllowPrivateLab: true,
+	}); err != nil {
+		t.Fatalf("SetTaskBountyPolicy: %v", err)
+	}
+	t.Cleanup(func() { CleanupTaskBountyGovernor(44) })
+
+	prevCfg := RuntimeConfigSnapshot()
+	SetRuntimeConfig(&RuntimeConfig{TruncateLimit: 100})
+	defer SetRuntimeConfig(prevCfg)
+
+	loginIn, _ := json.Marshal(map[string]any{
+		"session":  "utf8_sess",
+		"url":      srv.URL + "/login",
+		"username": "alice",
+		"password": "pw",
+	})
+	res, err := ts.sessionLogin().Call(context.Background(), loginIn, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("session_login failed: err=%v out=%s", err, res.Flatten())
+	}
+	var out struct {
+		Body string `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !utf8.ValidString(out.Body) {
+		t.Fatalf("session_login body snippet split UTF-8 rune: %q", out.Body)
+	}
+
+	ts.SetProgramProfile(&db.ProgramProfile{ExploitationMode: db.ExploitationModeDryRun})
+	dryRes, err := ts.sessionLogin().Call(context.Background(), loginIn, nil)
+	if err != nil {
+		t.Fatalf("dryRun session_login err: %v", err)
+	}
+	if !dryRes.IsError || !strings.Contains(dryRes.Flatten(), "dry-run") {
+		t.Fatalf("expected dry-run to block POST session_login, got: %s", dryRes.Flatten())
 	}
 }

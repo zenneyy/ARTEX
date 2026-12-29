@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
 
@@ -28,24 +30,24 @@ var blockedHexStrikeRemotePrefixes = []string{
 }
 
 var blockedHexStrikeToolTokens = map[string]bool{
-	"burpsuite_scan":                     true,
-	"zero_day_research":                  true,
+	"burpsuite_scan":                       true,
+	"zero_day_research":                    true,
 	"vulnerability_intelligence_dashboard": true,
-	"create_scan_summary":                true,
-	"test_error_recovery":                true,
-	"_find_vulnerabilities_by_pattern":   true,
-	"_execute_parallel_step":             true,
-	"threat-feeds":                       true,
+	"create_scan_summary":                  true,
+	"test_error_recovery":                  true,
+	"_find_vulnerabilities_by_pattern":     true,
+	"_execute_parallel_step":               true,
+	"threat-feeds":                         true,
 }
 
 var allowedHexStrikeIntelligenceRoutes = map[string]bool{
-	"/health":                              true,
-	"/api/health":                          true,
+	"/health":                                true,
+	"/api/health":                            true,
 	"/api/intelligence/technology-detection": true,
-	"/api/intelligence/select-tools":       true,
-	"/api/intelligence/optimize-parameters": true,
-	"/api/vuln-intel/cve-monitor":          true,
-	"/api/error-handling/classify-error":   true,
+	"/api/intelligence/select-tools":         true,
+	"/api/intelligence/optimize-parameters":  true,
+	"/api/vuln-intel/cve-monitor":            true,
+	"/api/error-handling/classify-error":     true,
 }
 
 // Read-only passive / intelligence routes permitted during dry-run mode.
@@ -169,6 +171,18 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 			var targets []string
 			collectHexStrikePayloadTargets(in.Payload, "", &targets)
 			for _, target := range targets {
+				rawHost := extractHostFromRawURL(target)
+				if _, cidr, cErr := net.ParseCIDR(rawHost); cErr == nil && cidr != nil {
+					if gov := getOrInitTaskBountyGovernor(t.taskID); gov != nil {
+						if ipErr := gov.CheckIPScope(cidr.IP); ipErr != nil {
+							return toolError("【CIDR/范围安全拦截】" + ipErr.Error()), nil
+						}
+					}
+					if ok, reason := t.checkTaskScope(target); !ok {
+						return toolError("【范围/ProgramProfile 拦截】" + reason), nil
+					}
+					continue
+				}
 				if rel, pErr := t.preflightProgramHTTP(ctx, http.MethodPost, target); pErr != nil {
 					return toolError("【范围/ProgramProfile 拦截】" + pErr.Error()), nil
 				} else {
@@ -178,7 +192,8 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 					return toolError("【SSRF 拦截】" + vErr.Error()), nil
 				}
 			}
-			if (t.dryRun || (t.programProfile != nil && t.programProfile.DryRun)) && !dryRunSafeHexStrikeBridgeSuffixes[strings.ToLower(ep)] {
+			isDryRun := t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun || (t.programProfile != nil && t.programProfile.DryRun)
+			if isDryRun && !dryRunSafeHexStrikeBridgeSuffixes[strings.ToLower(ep)] {
 				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止通过桥接调用主动扫描、模糊测试或利用端点: " + ep), nil
 			}
 
@@ -206,7 +221,11 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 				return unavailableHexStrikeResult("hexstrike_remote_bridge", []string{"hexstrike_web_surface", "hexstrike_active_web", "hexstrike_subdomain_osint"}, dErr.Error()), nil
 			}
 			defer resp.Body.Close()
-			respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 262144))
+			maxRead := int64(EffectiveMaxFieldBytes())
+			if maxRead < 262144 {
+				maxRead = 262144
+			}
+			respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, maxRead))
 			respText := string(respBytes)
 
 			var parsed map[string]any
@@ -221,7 +240,11 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 				switch cand {
 				case "katana", "gau", "nuclei", "httpx", "nmap", "nmap_advanced", "rustscan", "masscan",
 					"whatweb", "wafw00f", "arjun", "ffuf", "dalfox", "sqlmap", "http_probe",
-					"subfinder", "amass", "feroxbuster", "dirsearch", "gobuster", "nikto", "wpscan", "trivy", "checkov":
+					"subfinder", "amass", "feroxbuster", "dirsearch", "gobuster", "nikto", "wpscan",
+					"trivy", "checkov", "prowler", "kubescape", "terrascan", "kube-hunter",
+					"theharvester", "fierce", "dnsenum", "dnsrecon", "sherlock",
+					"netexec", "nxc", "crackmapexec", "bloodhound", "bloodhound-python", "enum4linux", "enum4linux-ng",
+					"ldapsearch", "smbmap", "rpcclient", "hydra", "medusa", "patator", "john", "hashcat":
 					ingestTool = cand
 				}
 			}
@@ -241,7 +264,7 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 				"http_status": resp.StatusCode,
 				"ingested":    ingested,
 				"result":      parsed,
-				"output":      previewToolOutput(respText, 2500),
+				"output":      previewToolOutput(respText, 0),
 			})
 		},
 	)
@@ -250,7 +273,10 @@ func (t *ToolSet) hexstrikeRemoteBridge() actool.CoreTool {
 func collectHexStrikePayloadTargets(v any, keyHint string, out *[]string) {
 	isTargetKey := func(k string) bool {
 		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "url", "urls", "target", "targets", "target_url", "target_urls", "domain", "domains", "host", "hosts", "ip", "ips", "endpoint", "endpoints":
+		case "url", "urls", "target", "targets", "target_url", "target_urls",
+			"domain", "domains", "host", "hosts", "ip", "ips", "endpoint", "endpoints",
+			"rhost", "rhosts", "cidr", "cidrs", "callback", "callbacks", "callback_url",
+			"webhook", "webhooks", "webhook_url", "oob_url", "oob":
 			return true
 		}
 		return false

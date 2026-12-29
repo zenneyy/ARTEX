@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -189,5 +190,16 @@ func TestBinaryDissector_Execution(t *testing.T) {
 	}
 	if out.InstructionsCount == 0 {
 		t.Errorf("expected disassembled instructions count > 0, got 0")
+	}
+}
+
+func TestHeapModeler_RejectsEmptyAllocations(t *testing.T) {
+	ts := NewToolSet(nil, "worker-test")
+	res, err := ts.forgeModelHeapLayout().Call(context.Background(), json.RawMessage(`{"allocations":[]}`), nil)
+	if err != nil {
+		t.Fatalf("Call failed: %v", err)
+	}
+	if !strings.Contains(res.Flatten(), "non-empty") {
+		t.Fatalf("expected validation error for empty allocations, got: %s", res.Flatten())
 	}
 }

@@ -5,12 +5,78 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strings"
 
 	"github.com/Autumn-27/artex/db"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+func (t *ToolSet) domainSuiteDryRun() (string, bool) {
+	mode := t.EffectiveExploitationMode()
+	dryRun := t.dryRun || mode == db.ExploitationModeDryRun
+	if t.programProfile != nil && t.programProfile.DryRun {
+		dryRun = true
+	}
+	if mode == db.ExploitationModeMaximumDestructive && (t.programProfile == nil || !t.programProfile.DryRun) {
+		dryRun = false
+	}
+	return mode, dryRun
+}
+
+func (t *ToolSet) resolveDomainSuiteHeaders(headers, altHeaders map[string]string) (map[string]string, map[string]string) {
+	prim := make(map[string]string, len(headers))
+	for k, v := range headers {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			prim[k] = v
+		}
+	}
+	alt := make(map[string]string, len(altHeaders))
+	for k, v := range altHeaders {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			alt[k] = v
+		}
+	}
+	if len(alt) == 0 && t != nil {
+		if rt := t.CRSRuntime(); rt != nil {
+			for _, art := range rt.PeekAuthArtifacts() {
+				hdr := strings.TrimSpace(art.Header)
+				val := strings.TrimSpace(art.Value)
+				if hdr == "" || val == "" || strings.ContainsAny(hdr+val, "\r\n\x00") {
+					continue
+				}
+				if pv, exists := prim[hdr]; exists && pv == val {
+					continue
+				}
+				tier := strings.ToLower(strings.TrimSpace(art.PrincipalTier))
+				if strings.Contains(tier, "b") || strings.Contains(tier, "alt") || strings.Contains(tier, "user2") || strings.Contains(tier, "secondary") || len(prim) > 0 {
+					alt[hdr] = val
+					break
+				}
+			}
+		}
+	}
+	return prim, alt
+}
+
+func hasHTTPWAFContext(statusCode int, fc FailureClassification, sample string) bool {
+	if statusCode == http.StatusTooManyRequests || statusCode == http.StatusNotAcceptable {
+		return true
+	}
+	switch fc.Class {
+	case FailWAFBlock, FailRateLimited, FailFingerprintBlock, FailAuthStale:
+		return true
+	}
+	if statusCode == http.StatusForbidden {
+		low := strings.ToLower(sample)
+		for _, tok := range []string{"cloudflare", "akamai", "imperva", "incapsula", "modsecurity", "waf", "access denied by", "blocked by", "attention required", "rate limit", "too many requests"} {
+			if strings.Contains(low, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	return fc.Class != FailNone && fc.Class != FailProtocolOrAppReject
+}
 
 func (t *ToolSet) processDomainSuiteGuardFeedback(ctx context.Context, toolName, targetURL string, res map[string]any) {
 	if t == nil || t.taskID <= 0 || strings.TrimSpace(targetURL) == "" || res == nil {
@@ -35,7 +101,7 @@ func (t *ToolSet) processDomainSuiteGuardFeedback(ctx context.Context, toolName,
 			}
 			return
 		}
-		if statusCode == http.StatusTooManyRequests || statusCode == http.StatusForbidden || statusCode == http.StatusNotAcceptable || fc.Class != FailNone {
+		if hasHTTPWAFContext(statusCode, fc, sample) {
 			RecordTargetGuardSignal(t.taskID, targetURL, statusCode, fc.Class, fc.RetryAfterSec, sample)
 			tb.RecordFailure(fc)
 			tb.RecordAttemptOutcome(AttemptOutcome{
@@ -55,16 +121,18 @@ func (t *ToolSet) processDomainSuiteGuardFeedback(ctx context.Context, toolName,
 	}
 }
 
-// infraMiddlewareAudit analyzes Java/enterprise middleware exposure (Actuator, Nacos, Shiro, Redis)
+// infraMiddlewareAudit analyzes Java/enterprise middleware exposure (Actuator, Nacos, Shiro, Redis, AMQP)
 // and Active Directory BloodHound/NetExec attack-path exports within authorized task scope.
 func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 	return readTool(
 		"infra_middleware_audit",
-		"【中间件配置与内网/AD 路径只读审计】对授权 Web URL 与主机执行 Spring Actuator/Nacos/Shiro/Swagger/Redis 未授权配置暴露检测，并可解析 BloodHound/NetExec 导出图计算最短域提权路径，结果自动写入 CRSRuntime 与 PrimitiveGraph。",
+		"【中间件配置与内网/AD 路径只读审计】对授权 Web URL 与主机执行 Spring Actuator/Nacos/Shiro/Swagger/Redis/AMQP 未授权配置暴露检测，并可解析 BloodHound/NetExec 导出图计算最短域提权路径，结果自动写入 CRSRuntime 与 PrimitiveGraph。",
 		obj(map[string]any{
 			"url":              str("可选：目标 Web/中间件基础 URL（须在任务授权 scope 内）"),
 			"host":             str("可选：目标主机 IP 或域名（用于 Redis/AMQP/AD 只读检查，须在任务 scope 内）"),
 			"check_redis":      boolp("可选：检查目标 host:6379 未授权 PING 及 :5672 AMQP Banner"),
+			"check_amqp":       boolp("可选：检查目标 host:5672 AMQP 服务未授权暴露"),
+			"probe_amqp":       boolp("可选：check_amqp 别名，启用 AMQP Banner 探针"),
 			"oob_domain":       str("可选：用于 Log4j2 JNDI OAST 探针的无害回调域名"),
 			"live_ad_probes":   boolp("可选：对授权域控 host 执行只读 LDAP RootDSE/SMBv2 签名/Kerberos 端口检查"),
 			"bloodhound_graph": map[string]any{"type": "object", "description": "可选：BloodHound nodes/edges JSON 图数据"},
@@ -76,6 +144,8 @@ func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 				URL             string         `json:"url"`
 				Host            string         `json:"host"`
 				CheckRedis      bool           `json:"check_redis"`
+				CheckAMQP       bool           `json:"check_amqp"`
+				ProbeAMQP       bool           `json:"probe_amqp"`
 				OOBDomain       string         `json:"oob_domain"`
 				LiveADProbes    bool           `json:"live_ad_probes"`
 				BloodhoundGraph map[string]any `json:"bloodhound_graph"`
@@ -93,24 +163,57 @@ func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 				targets = append(targets, "http://"+strings.TrimSpace(in.Host))
 			}
 			if len(targets) > 0 {
-				if ok, reason := t.authorizeWebTargets(ctx, targets); !ok {
+				ok, rel, reason := t.authorizeWebTargetsHeld(ctx, targets)
+				if !ok {
 					return toolError("【范围安全拦截】" + reason), nil
+				}
+				defer rel()
+				if t.taskID > 0 {
+					if err := WaitTargetGuard(ctx, t.taskID, targets[0]); err != nil {
+						return jsonResult(map[string]any{"error": err.Error()})
+					}
 				}
 			}
 
-			outMap := map[string]any{"status": "completed"}
-			if in.URL != "" || in.Host != "" {
+			mode, dryRun := t.domainSuiteDryRun()
+			pyTimeout := RuntimeConfigSnapshot().EffectivePythonExecTimeout()
+			checkAMQP := in.CheckAMQP || in.ProbeAMQP || in.CheckRedis
+
+			outMap := map[string]any{
+				"status":            "completed",
+				"exploitation_mode": mode,
+				"dry_run":           dryRun,
+			}
+			if strings.TrimSpace(in.URL) != "" || strings.TrimSpace(in.Host) != "" {
 				mwScript := resolveSkillScript("skills", "java-middleware-hunting", "scripts", "middleware_probe.py")
 				cfgBytes, _ := json.Marshal(map[string]any{
-					"url":         in.URL,
-					"host":        in.Host,
-					"check_redis": in.CheckRedis,
-					"oob_domain":  in.OOBDomain,
+					"url":               in.URL,
+					"host":              in.Host,
+					"check_redis":       in.CheckRedis,
+					"check_amqp":        checkAMQP,
+					"probe_amqp":        checkAMQP,
+					"oob_domain":        in.OOBDomain,
+					"dry_run":           dryRun,
+					"exploitation_mode": mode,
 				})
-				if raw, err := t.runTaskPythonTool(ctx, t.runDir, []string{mwScript}, cfgBytes); err == nil {
+				raw, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{mwScript}, cfgBytes, pyTimeout, 0)
+				if err != nil {
+					outMap["middleware_error"] = err.Error()
+					if len(raw) > 0 {
+						outMap["middleware_raw"] = truncateUTF8Bytes(string(raw), 1000)
+					}
+				} else {
 					var mwRes map[string]any
-					if json.Unmarshal(raw, &mwRes) == nil {
+					if jerr := json.Unmarshal(raw, &mwRes); jerr != nil {
+						outMap["middleware_error"] = fmt.Sprintf("invalid middleware_probe JSON: %v", jerr)
+						if len(raw) > 0 {
+							outMap["middleware_raw"] = truncateUTF8Bytes(string(raw), 1000)
+						}
+					} else {
 						outMap["middleware"] = mwRes
+						if strings.TrimSpace(in.URL) != "" {
+							t.processDomainSuiteGuardFeedback(ctx, "infra_middleware_audit", in.URL, mwRes)
+						}
 						if exps, ok := mwRes["http_exposures"].([]any); ok {
 							for _, re := range exps {
 								em, _ := re.(map[string]any)
@@ -119,12 +222,12 @@ func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 								t.persistPrimitive(in.AssetID, Primitive{
 									Class:      ClassInfoLeak,
 									Name:       fmt.Sprintf("Middleware Exposure: %s", chk),
-									Confidence: "verified",
+									Confidence: "observed",
 									SourceNode: t.ownerNode,
 									AssetID:    in.AssetID,
 									Yields:     []Capability{{Type: "SECRET", Key: "CONFIG_EXPOSURE", Value: u}},
 									Context:    em,
-								}, true)
+								}, false)
 							}
 						}
 						if rc, ok := mwRes["redis_check"].(map[string]any); ok {
@@ -132,12 +235,27 @@ func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 								t.persistPrimitive(in.AssetID, Primitive{
 									Class:      ClassCodeExecution,
 									Name:       fmt.Sprintf("Unauthenticated Redis (:6379) on %s", in.Host),
-									Confidence: "verified",
+									Confidence: "observed",
 									SourceNode: t.ownerNode,
 									AssetID:    in.AssetID,
 									Yields:     []Capability{{Type: "SERVICE_ACCESS", Key: "REDIS_UNAUTH", Value: in.Host}},
 									Context:    rc,
-								}, true)
+								}, false)
+							}
+						}
+						if ac, ok := mwRes["amqp_check"].(map[string]any); ok {
+							if reach, _ := ac["reachable"].(bool); reach {
+								if banner, _ := ac["banner"].(string); strings.TrimSpace(banner) != "" {
+									t.persistPrimitive(in.AssetID, Primitive{
+										Class:      ClassInfoLeak,
+										Name:       fmt.Sprintf("Exposed AMQP Service (:5672) on %s", in.Host),
+										Confidence: "observed",
+										SourceNode: t.ownerNode,
+										AssetID:    in.AssetID,
+										Yields:     []Capability{{Type: "SERVICE_ACCESS", Key: "AMQP_EXPOSED", Value: in.Host}},
+										Context:    ac,
+									}, false)
+								}
 							}
 						}
 					}
@@ -147,33 +265,46 @@ func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 			if len(in.BloodhoundGraph) > 0 || strings.TrimSpace(in.NetexecOutput) != "" || (in.LiveADProbes && strings.TrimSpace(in.Host) != "") {
 				adScript := resolveSkillScript("skills", "active-directory-attack", "scripts", "ad_ingest_pivot.py")
 				cfgBytes, _ := json.Marshal(map[string]any{
-					"bloodhound_graph": in.BloodhoundGraph,
-					"netexec_output":   in.NetexecOutput,
-					"host":             in.Host,
-					"live_ad_probes":   in.LiveADProbes,
+					"bloodhound_graph":  in.BloodhoundGraph,
+					"netexec_output":    in.NetexecOutput,
+					"host":              in.Host,
+					"live_ad_probes":    in.LiveADProbes,
+					"dry_run":           dryRun,
+					"exploitation_mode": mode,
 				})
-				if raw, err := t.runTaskPythonTool(ctx, t.runDir, []string{adScript}, cfgBytes); err == nil {
+				raw, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{adScript}, cfgBytes, pyTimeout, 0)
+				if err != nil {
+					outMap["active_directory_error"] = err.Error()
+					if len(raw) > 0 {
+						outMap["active_directory_raw"] = truncateUTF8Bytes(string(raw), 1000)
+					}
+				} else {
 					var adRes map[string]any
-					if json.Unmarshal(raw, &adRes) == nil {
+					if jerr := json.Unmarshal(raw, &adRes); jerr != nil {
+						outMap["active_directory_error"] = fmt.Sprintf("invalid ad_ingest_pivot JSON: %v", jerr)
+						if len(raw) > 0 {
+							outMap["active_directory_raw"] = truncateUTF8Bytes(string(raw), 1000)
+						}
+					} else {
 						outMap["active_directory"] = adRes
 						if bh, ok := adRes["bloodhound"].(map[string]any); ok {
 							if sp, ok := bh["shortest_paths"].([]any); ok && len(sp) > 0 {
 								t.persistPrimitive(in.AssetID, Primitive{
 									Class:      ClassPrivEsc,
 									Name:       fmt.Sprintf("AD Graph Escalation Paths (%d discovered)", len(sp)),
-									Confidence: "verified",
+									Confidence: "observed",
 									SourceNode: t.ownerNode,
 									AssetID:    in.AssetID,
 									Yields:     []Capability{{Type: "AD_PATH", Key: "PRIVILEGE_ESCALATION", Value: fmt.Sprintf("%d paths", len(sp))}},
-								}, true)
+								}, false)
 								t.persistPrimitive(in.AssetID, Primitive{
 									Class:      ClassLateralMovement,
 									Name:       fmt.Sprintf("AD Cross-Host Lateral Paths (%d discovered)", len(sp)),
-									Confidence: "verified",
+									Confidence: "observed",
 									SourceNode: t.ownerNode,
 									AssetID:    in.AssetID,
 									Yields:     []Capability{{Type: "LATERAL", Key: "AD_LATERAL_PATH", Value: fmt.Sprintf("%d paths", len(sp))}},
-								}, true)
+								}, false)
 							}
 						}
 					}
@@ -185,12 +316,14 @@ func (t *ToolSet) infraMiddlewareAudit() actool.CoreTool {
 				if host == "" {
 					host = strings.TrimSpace(in.Host)
 				}
+				_, hasMWErr := outMap["middleware_error"]
+				_, hasADErr := outMap["active_directory_error"]
 				tb.RecordAttemptOutcome(AttemptOutcome{
 					Host:            host,
 					EndpointPattern: in.URL,
 					ToolName:        "infra_middleware_audit",
 					Class:           FailNone,
-					Success:         true,
+					Success:         !hasMWErr && !hasADErr,
 					Technique:       "middleware_ad_audit",
 				})
 			}
@@ -233,14 +366,7 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			mode := t.EffectiveExploitationMode()
-			dryRun := t.dryRun || mode == db.ExploitationModeDryRun
-			if t.programProfile != nil && t.programProfile.DryRun {
-				dryRun = true
-			}
-			if mode == db.ExploitationModeMaximumDestructive && (t.programProfile == nil || !t.programProfile.DryRun) {
-				dryRun = false
-			}
+			mode, dryRun := t.domainSuiteDryRun()
 			allowRace := true
 			if t.programProfile != nil {
 				allowRace = t.programProfile.AllowRace
@@ -249,40 +375,74 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 			if reqMethod == "" {
 				reqMethod = http.MethodPost
 			}
-			if dryRun {
-				reqMethod = http.MethodGet
+			if dryRun && !isSafeHTTPMethod(reqMethod) {
+				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止状态变更方法: " + reqMethod), nil
 			}
+			var holdRel func()
 			if strings.TrimSpace(in.URL) != "" {
-				if rel, pErr := t.preflightProgramHTTP(ctx, reqMethod, strings.TrimSpace(in.URL)); pErr != nil {
+				rel, pErr := t.preflightProgramHTTP(ctx, reqMethod, strings.TrimSpace(in.URL))
+				if pErr != nil {
 					return toolError("【范围安全拦截】" + pErr.Error()), nil
-				} else if rel != nil {
-					rel()
 				}
+				holdRel = rel
+				defer func() {
+					if holdRel != nil {
+						holdRel()
+					}
+				}()
 			}
 			if strings.TrimSpace(in.StepSkipURL) != "" {
-				skipMethod := http.MethodPost
-				if dryRun {
-					skipMethod = http.MethodGet
+				preCtx := ctx
+				if holdRel != nil {
+					preCtx = WithProgramSlotHeld(ctx)
 				}
-				if rel, pErr := t.preflightProgramHTTP(ctx, skipMethod, strings.TrimSpace(in.StepSkipURL)); pErr != nil {
+				rel, pErr := t.preflightProgramHTTP(preCtx, reqMethod, strings.TrimSpace(in.StepSkipURL))
+				if pErr != nil {
 					return toolError("【范围安全拦截】" + pErr.Error()), nil
+				}
+				if holdRel == nil {
+					holdRel = rel
+					defer func() {
+						if holdRel != nil {
+							holdRel()
+						}
+					}()
 				} else if rel != nil {
 					rel()
 				}
 			}
 			if strings.TrimSpace(in.VerifyURL) != "" {
-				if rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, strings.TrimSpace(in.VerifyURL)); pErr != nil {
+				preCtx := ctx
+				if holdRel != nil {
+					preCtx = WithProgramSlotHeld(ctx)
+				}
+				rel, pErr := t.preflightProgramHTTP(preCtx, http.MethodGet, strings.TrimSpace(in.VerifyURL))
+				if pErr != nil {
 					return toolError("【范围安全拦截】" + pErr.Error()), nil
+				}
+				if holdRel == nil {
+					holdRel = rel
+					defer func() {
+						if holdRel != nil {
+							holdRel()
+						}
+					}()
 				} else if rel != nil {
 					rel()
 				}
 			}
+			if t.taskID > 0 && strings.TrimSpace(in.URL) != "" {
+				if err := WaitTargetGuard(ctx, t.taskID, in.URL); err != nil {
+					return jsonResult(map[string]any{"error": err.Error()})
+				}
+			}
+			primHeaders, altHeaders := t.resolveDomainSuiteHeaders(in.Headers, in.AltHeaders)
 			scriptPath := resolveSkillScript("skills", "business-fraud-testing", "scripts", "business_invariant_fuzzer.py")
 			cfgBytes, _ := json.Marshal(map[string]any{
 				"url":               in.URL,
-				"method":            in.Method,
-				"headers":           in.Headers,
-				"alt_headers":       in.AltHeaders,
+				"method":            reqMethod,
+				"headers":           primHeaders,
+				"alt_headers":       altHeaders,
 				"body":              in.Body,
 				"numeric_fields":    in.NumericFields,
 				"step_skip_url":     in.StepSkipURL,
@@ -290,19 +450,15 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 				"idempotency_probe": in.IdempotencyProbe,
 				"dry_run":           dryRun,
 				"allow_race":        allowRace,
+				"exploitation_mode": mode,
 			})
-			if t.taskID > 0 && strings.TrimSpace(in.URL) != "" {
-				if err := WaitTargetGuard(ctx, t.taskID, in.URL); err != nil {
-					return jsonResult(map[string]any{"error": err.Error()})
-				}
-			}
-			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{scriptPath}, cfgBytes, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), len(in.NumericFields)*4+4)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("business_invariant_fuzz failed: %v", err), "output": string(out)})
+				return jsonResult(map[string]any{"error": fmt.Sprintf("business_invariant_fuzz failed: %v", err), "output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"raw_output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			t.processDomainSuiteGuardFeedback(ctx, "business_invariant_fuzz", in.URL, res)
 			if anoms, ok := res["anomalies"].([]any); ok {
@@ -312,12 +468,12 @@ func (t *ToolSet) businessInvariantFuzz() actool.CoreTool {
 					t.persistPrimitive(in.AssetID, Primitive{
 						Class:      ClassBusinessLogic,
 						Name:       fmt.Sprintf("Business Logic Invariant Violation: %s", atype),
-						Confidence: "verified",
+						Confidence: "observed",
 						SourceNode: t.ownerNode,
 						AssetID:    in.AssetID,
 						Yields:     []Capability{{Type: "BUSINESS_LOGIC", Key: strings.ToUpper(atype), Value: in.URL}},
 						Context:    am,
-					}, true)
+					}, false)
 				}
 				if t.taskID > 0 && len(anoms) > 0 {
 					tb := GetTaskBlackboard(t.taskID)
@@ -367,15 +523,21 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			if rel, err := t.preflightProgramHTTP(ctx, "POST", in.URL); err != nil {
-				return toolError("【范围安全拦截】" + err.Error()), nil
-			} else {
-				rel()
+			mode, dryRun := t.domainSuiteDryRun()
+			if dryRun {
+				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止向 AI/LLM 接口发送 POST 探针"), nil
 			}
+			rel, err := t.preflightProgramHTTP(ctx, http.MethodPost, in.URL)
+			if err != nil {
+				return toolError("【范围安全拦截】" + err.Error()), nil
+			}
+			defer rel()
 			if strings.TrimSpace(in.VectorDBURL) != "" {
-				if relV, vErr := t.preflightProgramHTTP(ctx, "GET", strings.TrimSpace(in.VectorDBURL)); vErr != nil {
+				relV, vErr := t.preflightProgramHTTP(WithProgramSlotHeld(ctx), http.MethodGet, strings.TrimSpace(in.VectorDBURL))
+				if vErr != nil {
 					return toolError("【范围安全拦截】" + vErr.Error()), nil
-				} else {
+				}
+				if relV != nil {
 					relV()
 				}
 			}
@@ -385,14 +547,25 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 				}
 			}
 			scriptPath := resolveSkillScript("skills", "ai-llm-app-attack", "scripts", "llm_app_auditor.py")
-			cfgBytes, _ := json.Marshal(in)
-			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
+			cfgBytes, _ := json.Marshal(map[string]any{
+				"url":               in.URL,
+				"prompt_field":      in.PromptField,
+				"headers":           in.Headers,
+				"body":              in.Body,
+				"canary":            in.Canary,
+				"oob_url":           in.OOBURL,
+				"vectordb_url":      in.VectorDBURL,
+				"asset_id":          in.AssetID,
+				"dry_run":           dryRun,
+				"exploitation_mode": mode,
+			})
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{scriptPath}, cfgBytes, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 8)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("llm_app_audit failed: %v", err), "output": string(out)})
+				return jsonResult(map[string]any{"error": fmt.Sprintf("llm_app_audit failed: %v", err), "output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"raw_output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			t.processDomainSuiteGuardFeedback(ctx, "llm_app_audit", in.URL, res)
 			if fList, ok := res["findings"].([]any); ok {
@@ -408,12 +581,12 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 					t.persistPrimitive(in.AssetID, Primitive{
 						Class:      pClass,
 						Name:       fmt.Sprintf("LLM Application Issue: %s", ftype),
-						Confidence: "verified",
+						Confidence: "observed",
 						SourceNode: t.ownerNode,
 						AssetID:    in.AssetID,
 						Yields:     []Capability{{Type: "LLM_AUDIT", Key: strings.ToUpper(ftype), Value: in.URL}},
 						Context:    fm,
-					}, true)
+					}, false)
 				}
 				if t.taskID > 0 && len(fList) > 0 {
 					tb := GetTaskBlackboard(t.taskID)
@@ -433,7 +606,6 @@ func (t *ToolSet) llmAppAudit() actool.CoreTool {
 		},
 	)
 }
-
 
 // smartContractAudit audits Solidity contracts inside a confined workspace directory for DeFi/EVM vulnerabilities.
 func (t *ToolSet) smartContractAudit() actool.CoreTool {
@@ -456,22 +628,9 @@ func (t *ToolSet) smartContractAudit() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			proj := strings.TrimSpace(in.ProjectDir)
-			if proj == "" {
-				return toolError("project_dir 必填"), nil
-			}
-			if t.runDir != "" {
-				baseAbs, _ := filepath.Abs(t.runDir)
-				candAbs := proj
-				if !filepath.IsAbs(candAbs) {
-					candAbs = filepath.Join(baseAbs, proj)
-				}
-				candAbs, _ = filepath.Abs(candAbs)
-				rel, rerr := filepath.Rel(baseAbs, candAbs)
-				if rerr != nil || strings.HasPrefix(rel, "..") {
-					return toolError("【路径越权拦截】project_dir 须在当前任务工作区内"), nil
-				}
-				proj = candAbs
+			proj, pErr := resolveConfinedTaskPath(ctx, t.runDir, in.ProjectDir, false)
+			if pErr != nil {
+				return toolError("【路径越权拦截】" + pErr.Error()), nil
 			}
 			scriptPath := resolveSkillScript("skills", "smart-contract-audit", "scripts", "smart_contract_auditor.py")
 			cfgBytes, _ := json.Marshal(map[string]any{
@@ -479,13 +638,13 @@ func (t *ToolSet) smartContractAudit() actool.CoreTool {
 				"run_slither": in.RunSlither,
 				"run_forge":   in.RunForge,
 			})
-			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{scriptPath}, cfgBytes, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 0)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("smart_contract_audit failed: %v", err), "output": string(out)})
+				return jsonResult(map[string]any{"error": fmt.Sprintf("smart_contract_audit failed: %v", err), "output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"raw_output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			if fList, ok := res["findings"].([]any); ok {
 				for _, rf := range fList {
@@ -499,7 +658,7 @@ func (t *ToolSet) smartContractAudit() actool.CoreTool {
 						AssetID:    in.AssetID,
 						Yields:     []Capability{{Type: "SMART_CONTRACT", Key: strings.ToUpper(ftype), Value: proj}},
 						Context:    fm,
-					}, true)
+					}, false)
 				}
 				if t.taskID > 0 && len(fList) > 0 {
 					GetTaskBlackboard(t.taskID).RecordAttemptOutcome(AttemptOutcome{
@@ -560,63 +719,92 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 			if len(checkURLs) == 0 {
 				return toolError("checkout_url / webhook_url / order_url 至少提供一项"), nil
 			}
-			if ok, reason := t.authorizeWebTargets(ctx, checkURLs); !ok {
-				return toolError("【范围安全拦截】" + reason), nil
+			mode, dryRun := t.domainSuiteDryRun()
+			if dryRun && (strings.TrimSpace(in.CheckoutURL) != "" || strings.TrimSpace(in.WebhookURL) != "") {
+				return toolError("【Dry-Run 模式拦截】dry-run 模式禁止执行状态变更的结算/Webhook POST 探针"), nil
 			}
-			mode := t.EffectiveExploitationMode()
-			dryRun := t.dryRun || mode == db.ExploitationModeDryRun
-			if t.programProfile != nil && t.programProfile.DryRun {
-				dryRun = true
-			}
-			if mode == db.ExploitationModeMaximumDestructive && (t.programProfile == nil || !t.programProfile.DryRun) {
-				dryRun = false
-			}
-			checkMethod := http.MethodPost
-			if dryRun {
-				checkMethod = http.MethodGet
-			}
+			var holdRel func()
 			for _, u := range []string{in.CheckoutURL, in.WebhookURL} {
 				if trimmed := strings.TrimSpace(u); trimmed != "" {
-					if rel, pErr := t.preflightProgramHTTP(ctx, checkMethod, trimmed); pErr != nil {
+					preCtx := ctx
+					if holdRel != nil {
+						preCtx = WithProgramSlotHeld(ctx)
+					}
+					rel, pErr := t.preflightProgramHTTP(preCtx, http.MethodPost, trimmed)
+					if pErr != nil {
+						if holdRel != nil {
+							holdRel()
+						}
 						return toolError("【范围安全拦截】" + pErr.Error()), nil
+					}
+					if holdRel == nil {
+						holdRel = rel
 					} else if rel != nil {
 						rel()
+					}
+					if vErr := verifyProxiedTargetIPs(ctx, t.taskID, trimmed); vErr != nil {
+						if holdRel != nil {
+							holdRel()
+						}
+						return toolError("【SSRF/范围安全拦截】" + vErr.Error()), nil
 					}
 				}
 			}
 			if trimmed := strings.TrimSpace(in.OrderURL); trimmed != "" {
-				if rel, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, trimmed); pErr != nil {
+				preCtx := ctx
+				if holdRel != nil {
+					preCtx = WithProgramSlotHeld(ctx)
+				}
+				rel, pErr := t.preflightProgramHTTP(preCtx, http.MethodGet, trimmed)
+				if pErr != nil {
+					if holdRel != nil {
+						holdRel()
+					}
 					return toolError("【范围安全拦截】" + pErr.Error()), nil
+				}
+				if holdRel == nil {
+					holdRel = rel
 				} else if rel != nil {
 					rel()
 				}
+				if vErr := verifyProxiedTargetIPs(ctx, t.taskID, trimmed); vErr != nil {
+					if holdRel != nil {
+						holdRel()
+					}
+					return toolError("【SSRF/范围安全拦截】" + vErr.Error()), nil
+				}
 			}
-			scriptPath := resolveSkillScript("skills", "payment-security", "scripts", "payment_security_auditor.py")
-			cfgBytes, _ := json.Marshal(map[string]any{
-				"checkout_url":     in.CheckoutURL,
-				"webhook_url":      in.WebhookURL,
-				"order_url":        in.OrderURL,
-				"headers":          in.Headers,
-				"alt_headers":      in.AltHeaders,
-				"body":             in.Body,
-				"webhook_body":     in.WebhookBody,
-				"amount_field":     in.AmountField,
-				"currency_field":   in.CurrencyField,
-				"signature_header": in.SignatureHeader,
-				"dry_run":          dryRun,
-			})
-			if t.taskID > 0 && len(checkURLs) > 0 {
+			if holdRel != nil {
+				defer holdRel()
+			}
+			if t.taskID > 0 {
 				if err := WaitTargetGuard(ctx, t.taskID, checkURLs[0]); err != nil {
 					return jsonResult(map[string]any{"error": err.Error()})
 				}
 			}
-			out, err := t.runTaskPythonTool(ctx, t.runDir, []string{scriptPath}, cfgBytes)
+			primHeaders, altHeaders := t.resolveDomainSuiteHeaders(in.Headers, in.AltHeaders)
+			scriptPath := resolveSkillScript("skills", "payment-security", "scripts", "payment_security_auditor.py")
+			cfgBytes, _ := json.Marshal(map[string]any{
+				"checkout_url":      in.CheckoutURL,
+				"webhook_url":       in.WebhookURL,
+				"order_url":         in.OrderURL,
+				"headers":           primHeaders,
+				"alt_headers":       altHeaders,
+				"body":              in.Body,
+				"webhook_body":      in.WebhookBody,
+				"amount_field":      in.AmountField,
+				"currency_field":    in.CurrencyField,
+				"signature_header":  in.SignatureHeader,
+				"dry_run":           dryRun,
+				"exploitation_mode": mode,
+			})
+			out, err := t.runTaskPythonToolWithBudget(ctx, t.runDir, []string{scriptPath}, cfgBytes, RuntimeConfigSnapshot().EffectivePythonExecTimeout(), 8)
 			if err != nil {
-				return jsonResult(map[string]any{"error": fmt.Sprintf("payment_security_audit failed: %v", err), "output": string(out)})
+				return jsonResult(map[string]any{"error": fmt.Sprintf("payment_security_audit failed: %v", err), "output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			var res map[string]any
 			if jerr := json.Unmarshal(out, &res); jerr != nil {
-				return jsonResult(map[string]any{"raw_output": string(out)})
+				return jsonResult(map[string]any{"raw_output": truncateUTF8Bytes(string(out), 2000)})
 			}
 			t.processDomainSuiteGuardFeedback(ctx, "payment_security_audit", checkURLs[0], res)
 			if fList, ok := res["findings"].([]any); ok {
@@ -630,12 +818,12 @@ func (t *ToolSet) paymentSecurityAudit() actool.CoreTool {
 					t.persistPrimitive(in.AssetID, Primitive{
 						Class:      pCls,
 						Name:       fmt.Sprintf("Payment Security Issue: %s", ftype),
-						Confidence: "verified",
+						Confidence: "observed",
 						SourceNode: t.ownerNode,
 						AssetID:    in.AssetID,
 						Yields:     []Capability{{Type: "PAYMENT_FLAW", Key: strings.ToUpper(ftype), Value: checkURLs[0]}},
 						Context:    fm,
-					}, true)
+					}, false)
 				}
 				if t.taskID > 0 && len(fList) > 0 {
 					tb := GetTaskBlackboard(t.taskID)

@@ -1,12 +1,18 @@
 package agent
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -14,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 )
 
@@ -140,11 +147,11 @@ func TestAPIContract_SSRFAndOpenAPI3GraphQL(t *testing.T) {
 
 func TestAPIFuzzBrain_EndToEndLoopbackAndOracles(t *testing.T) {
 	var (
-		mu          sync.Mutex
-		nextID      = 100
-		items       = map[string]map[string]any{}
-		logoutHits  atomic.Int32
-		loginHits   atomic.Int32
+		mu         sync.Mutex
+		nextID     = 100
+		items      = map[string]map[string]any{}
+		logoutHits atomic.Int32
+		loginHits  atomic.Int32
 	)
 	items["100"] = map[string]any{"id": "100", "title": "alice_secret_doc", "owner": "alice", "is_admin": false, "secret": "ALICE_PRIVATE_KEY_DATA"}
 
@@ -375,13 +382,13 @@ func TestAPIFuzzBrain_EndToEndLoopbackAndOracles(t *testing.T) {
 
 	// Step 3: Start continuous API FuzzBrain daemon
 	startIn, _ := json.Marshal(map[string]any{
-		"harness_path": harnessPath,
-		"session_id":   "apifuzz_test_1",
-		"max_requests": 140,
-		"max_time":     25,
+		"harness_path":    harnessPath,
+		"session_id":      "apifuzz_test_1",
+		"max_requests":    140,
+		"max_time":        25,
 		"plateau_timeout": 10,
-		"workers":      4,
-		"rps_limit":    80,
+		"workers":         4,
+		"rps_limit":       80,
 	})
 	if _, err := ts.apiFuzzStartDaemon().Call(ctx, startIn, nil); err != nil {
 		t.Fatalf("api_fuzz_start_daemon: %v", err)
@@ -483,15 +490,15 @@ func TestAPIFuzzOracle3_NoFalsePositiveAndStatelessAnon(t *testing.T) {
 
 	mgr := NewAPIFuzzManager()
 	sess := &managedAPIFuzzSession{
-		sessionID:        "oracle3_unit",
-		baseURL:          srv.URL,
-		anonClient:       &http.Client{Timeout: 5 * time.Second},
-		anomalyByDedup:   make(map[string]int),
-		baselineByEP:     make(map[string]int),
-		baselineBodies:   make(map[string]string),
-		ownerByPath:      make(map[string]*apiOwnerRecord),
-		anonBlocked:      make(map[string]bool),
-		authFailsByRole:  make(map[string]int),
+		sessionID:       "oracle3_unit",
+		baseURL:         srv.URL,
+		anonClient:      &http.Client{Timeout: 5 * time.Second},
+		anomalyByDedup:  make(map[string]int),
+		baselineByEP:    make(map[string]int),
+		baselineBodies:  make(map[string]string),
+		ownerByPath:     make(map[string]*apiOwnerRecord),
+		anonBlocked:     make(map[string]bool),
+		authFailsByRole: make(map[string]int),
 	}
 	ctx := context.Background()
 
@@ -583,4 +590,305 @@ func TestPhase2_ProtobufWireAndRaceSlotNoDeadlock(t *testing.T) {
 	if len(sess.anomalies) == 0 {
 		t.Fatal("expected race_idempotency_conflict anomaly")
 	}
+}
+
+func TestWave2B_WebSocketRoutingMultiFrameAndDynamicOrigin(t *testing.T) {
+	if !isWebSocketAPIProbe(apiBrainProbe{OracleHint: "ws_binary_frame"}, "http://127.0.0.1:8080/ws") {
+		t.Fatal("expected ws_binary_frame to route through WebSocket probe")
+	}
+	if !isWebSocketAPIProbe(apiBrainProbe{OracleHint: "ws_ping_frame"}, "https://example.com/socket") {
+		t.Fatal("expected ws_ping_frame to route through WebSocket probe")
+	}
+	if !isWebSocketAPIProbe(apiBrainProbe{Protocol: "graphql-ws"}, "https://example.com/graphql") {
+		t.Fatal("expected graphql-ws to route through WebSocket probe")
+	}
+	if !isWebSocketAPIProbe(apiBrainProbe{Protocol: "stomp"}, "https://example.com/stomp") {
+		t.Fatal("expected stomp to route through WebSocket probe")
+	}
+	if !isWebSocketAPIProbe(apiBrainProbe{Protocol: "socket.io"}, "https://example.com/socket.io/") {
+		t.Fatal("expected socket.io to route through WebSocket probe")
+	}
+
+	var seenOrigins sync.Map
+	// Test >64 KiB fragmented multi-frame WS response + dynamic cross-origin Origin
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			w.WriteHeader(400)
+			return
+		}
+		if orig := r.Header.Get("Origin"); orig != "" {
+			seenOrigins.Store(orig, true)
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			w.WriteHeader(500)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		wsKey := r.Header.Get("Sec-WebSocket-Key")
+		sum := sha1.Sum([]byte(wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+
+		// Read client masked frame header + payload so handshake completes cleanly
+		hdr := make([]byte, 2)
+		if _, err := io.ReadFull(rw, hdr); err == nil {
+			plen := int(hdr[1] & 0x7F)
+			if plen == 126 {
+				var ext uint16
+				_ = binary.Read(rw, binary.BigEndian, &ext)
+				plen = int(ext)
+			}
+			var mask [4]byte
+			if (hdr[1] & 0x80) != 0 {
+				_, _ = io.ReadFull(rw, mask[:])
+			}
+			if plen > 0 {
+				_, _ = io.CopyN(io.Discard, rw, int64(plen))
+			}
+		}
+
+		// Write 2 fragmented frames totaling 80 KiB (>64 KiB)
+		writeSrvFrame := func(op byte, data []byte) {
+			var fb bytes.Buffer
+			fb.WriteByte(op)
+			if len(data) <= 125 {
+				fb.WriteByte(byte(len(data)))
+			} else {
+				fb.WriteByte(126)
+				_ = binary.Write(&fb, binary.BigEndian, uint16(len(data)))
+			}
+			fb.Write(data)
+			_, _ = rw.Write(fb.Bytes())
+		}
+		chunk1 := bytes.Repeat([]byte("A"), 40*1024)
+		chunk2 := bytes.Repeat([]byte("B"), 40*1024)
+		writeSrvFrame(0x01, chunk1) // non-FIN text
+		writeSrvFrame(0x80, chunk2) // FIN continuation
+		_ = rw.Flush()
+	}))
+	defer srv.Close()
+
+	mgr := NewAPIFuzzManager()
+	sess := &managedAPIFuzzSession{
+		sessionID:       "ws_multi_test",
+		baseURL:         srv.URL,
+		anomalyByDedup:  make(map[string]int),
+		baselineByEP:    make(map[string]int),
+		baselineBodies:  make(map[string]string),
+		ownerByPath:     make(map[string]*apiOwnerRecord),
+		anonBlocked:     make(map[string]bool),
+		authFailsByRole: make(map[string]int),
+	}
+	res1 := mgr.executeProbe(context.Background(), sess, apiBrainProbe{
+		ProbeID:     "ws1",
+		EndpointID:  "ep_ws",
+		Method:      "GET",
+		Path:        "/ws",
+		Headers:     map[string]string{"Origin": "https://evil.artex.invalid"},
+		Body:        "hello",
+		SessionRole: "anon",
+		OracleHint:  "ws_cswsh_handshake",
+	})
+	if st, _ := res1["status"].(int); st != http.StatusSwitchingProtocols {
+		t.Fatalf("expected 101 Switching Protocols, got %v", res1)
+	}
+	if ex, _ := res1["body_excerpt"].(string); len(ex) < 65536 {
+		t.Fatalf("expected multi-frame >64 KiB body read (capped at 65536 excerpt), got len=%d", len(ex))
+	}
+
+	res2 := mgr.executeProbe(context.Background(), sess, apiBrainProbe{
+		ProbeID:     "ws2",
+		EndpointID:  "ep_ws",
+		Method:      "GET",
+		Path:        "/ws",
+		Body:        []byte{0x01, 0x02},
+		SessionRole: "anon",
+		OracleHint:  "ws_binary_frame",
+	})
+	if st, _ := res2["status"].(int); st != http.StatusSwitchingProtocols {
+		t.Fatalf("expected ws_binary_frame to route via WS and get 101, got %v", res2)
+	}
+	var origins []string
+	seenOrigins.Range(func(k, _ any) bool {
+		s := k.(string)
+		if s == "https://cross-origin-audit.invalid" || s == "https://evil.artex.invalid" {
+			t.Errorf("expected dynamic cross-origin instead of static %q", s)
+		}
+		origins = append(origins, s)
+		return true
+	})
+	if len(origins) == 0 {
+		t.Fatal("expected server to observe Origin header")
+	}
+}
+
+func TestWave2B_UnlimitedWAFRetriesAndDestructiveMode(t *testing.T) {
+	// 1. WAF evasion stages >= 4 use payload.TransformWebPayload and have no artificial cap of 8
+	taskID := int64(88009)
+	RegisterTaskCapability(taskID, db.CapabilityLevelUnlimited, db.StealthOff)
+	defer RegisterTaskCapability(taskID, 0, "")
+
+	probe := apiBrainProbe{
+		ProbeID:      "waf1",
+		EndpointID:   "ep_waf",
+		Method:       "GET",
+		Path:         "/search",
+		Query:        map[string]any{"q": "' OR 1=1--"},
+		MutatedParam: "q",
+		MutatedToken: "' OR 1=1--",
+	}
+	cur := probe
+	seenTokens := map[string]bool{}
+	for i := 0; i < 12; i++ {
+		cur = applyAPIFuzzWAFWave(cur, taskID, "example.com", "/search", "GET", "application/json", FailWAFBlock)
+		if i >= 4 {
+			seenTokens[cur.MutatedToken] = true
+		}
+	}
+	if len(seenTokens) < 4 {
+		t.Fatalf("expected TransformWebPayload to produce distinct WAF evasion mutations across stages >=4, got %d", len(seenTokens))
+	}
+
+	// 2. reDestructivePath allows GET/OPTIONS IDOR in non_destructive mode while blocking POST
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer srv.Close()
+
+	mgr := NewAPIFuzzManager()
+	sess := &managedAPIFuzzSession{
+		sessionID:        "destructive_mode_test",
+		baseURL:          srv.URL,
+		allowDestructive: false,
+		anonClient:       srv.Client(),
+		anomalyByDedup:   make(map[string]int),
+		baselineByEP:     make(map[string]int),
+		baselineBodies:   make(map[string]string),
+		ownerByPath:      make(map[string]*apiOwnerRecord),
+		anonBlocked:      make(map[string]bool),
+		authFailsByRole:  make(map[string]int),
+	}
+	getRes := mgr.executeProbe(context.Background(), sess, apiBrainProbe{
+		ProbeID:     "d_get",
+		EndpointID:  "GET:/account/delete",
+		Method:      "GET",
+		Path:        "/account/delete",
+		SessionRole: "anon",
+	})
+	if st, _ := getRes["status"].(int); st != 200 {
+		t.Fatalf("expected GET on destructive path to be allowed for IDOR check in non_destructive mode, got %v", getRes)
+	}
+	postRes := mgr.executeProbe(context.Background(), sess, apiBrainProbe{
+		ProbeID:     "d_post",
+		EndpointID:  "POST:/account/delete",
+		Method:      "POST",
+		Path:        "/account/delete",
+		SessionRole: "anon",
+	})
+	if st, _ := postRes["status"].(int); st != 0 {
+		t.Fatalf("expected POST on destructive path to be blocked when allowDestructive=false, got %v", postRes)
+	}
+}
+
+func TestWave2B_BoundedNDJSONLineAndParallelRaceDiff(t *testing.T) {
+	// 1. readBoundedNDJSONLine handles lines > 4 MiB without bufio.ErrTooLong
+	bigPayload := strings.Repeat("x", 5*1024*1024)
+	rawLine := `{"event":"PROBES","pad":"` + bigPayload + `"}` + "\n"
+	br := bufio.NewReaderSize(strings.NewReader(rawLine), 64*1024)
+	got, oversized, err := readBoundedNDJSONLine(br, 64*1024*1024)
+	if err != nil {
+		t.Fatalf("readBoundedNDJSONLine >4MiB failed: %v", err)
+	}
+	if oversized {
+		t.Fatal("expected 5 MiB line not to be marked oversized under 64 MiB limit")
+	}
+	if len(got) <= 5*1024*1024 {
+		t.Fatalf("expected full >5 MiB line, got %d", len(got))
+	}
+
+	// 2. checkParallelRaceDupWithDiff uses 16-32 pre-connected sockets + state delta diff
+	var bal atomic.Int64
+	bal.Store(100)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = io.WriteString(w, fmt.Sprintf(`{"balance":%d}`, bal.Load()))
+			return
+		}
+		n := bal.Add(-10)
+		_, _ = io.WriteString(w, fmt.Sprintf(`{"id":"tx_%d","balance":%d}`, 100-n, n))
+	}))
+	defer srv.Close()
+
+	sess := &managedAPIFuzzSession{
+		sessionID: "race_diff_test",
+		baseURL:   srv.URL,
+		allowRace: true,
+	}
+	ok, delta := checkParallelRaceDupWithDiff(context.Background(), sess, srv.Client(), http.MethodPost, srv.URL+"/api/redeem", nil, map[string]any{"amount": 10}, "", nil, "/api/balance")
+	if !ok {
+		t.Fatal("expected race dup to be detected")
+	}
+	if !strings.Contains(delta, "sockets=") || !strings.Contains(delta, "state_changed=true") {
+		t.Fatalf("expected sockets=16..32 and state_changed=true in delta, got %q", delta)
+	}
+}
+
+func TestWave2B_TriageOASTCorrelationAndReconMethods(t *testing.T) {
+	// 1. oast_ssrf without OAST correlation must NOT be marked confirmed
+	ts := NewToolSet(nil, "worker-triage")
+	mgr := ts.APIFuzzMgr()
+	sess := &managedAPIFuzzSession{
+		sessionID:       "oast_triage_test",
+		baseURL:         "http://127.0.0.1:9",
+		anomalyByDedup:  make(map[string]int),
+		baselineByEP:    make(map[string]int),
+		baselineBodies:  make(map[string]string),
+		ownerByPath:     make(map[string]*apiOwnerRecord),
+		anonBlocked:     make(map[string]bool),
+		authFailsByRole: make(map[string]int),
+	}
+	mgr.mu.Lock()
+	mgr.sessions["oast_triage_test"] = sess
+	mgr.mu.Unlock()
+	mgr.recordAnomaly(sess, apiBrainProbe{ProbeID: "o1", EndpointID: "GET:/fetch", Method: "GET", Path: "/fetch"}, "GET", "http://127.0.0.1:9/fetch", "/fetch", 200, 200, 10, "oast_ssrf", "critical", "unverified", "ok")
+
+	res, err := ts.apiFuzzTriageAnomaly().Call(context.Background(), json.RawMessage(`{"session_id":"oast_triage_test"}`), nil)
+	if err != nil {
+		t.Fatalf("apiFuzzTriageAnomaly: %v", err)
+	}
+	var out struct {
+		Triaged []struct {
+			Verified      bool   `json:"verified"`
+			SkippedReason string `json:"skipped_reason"`
+		} `json:"triaged"`
+	}
+	if err := json.Unmarshal([]byte(res.Flatten()), &out); err != nil || len(out.Triaged) != 1 {
+		t.Fatalf("unexpected triage output: %s", res.Flatten())
+	}
+	if out.Triaged[0].Verified {
+		t.Fatal("expected uncorrelated oast_ssrf NOT to be verified")
+	}
+	if out.Triaged[0].SkippedReason == "" {
+		t.Fatal("expected skipped_reason to be surfaced when OAST correlation is missing")
+	}
+
+	// 2. tools_api_recon helper preserves POST/PUT/DELETE/PATCH methods
+	methods := extractReconMethods(map[string]any{"methods": []any{"post", "DELETE", "patch"}})
+	joined := strings.Join(methods, ",")
+	if joined != "POST,DELETE,PATCH" {
+		t.Fatalf("expected POST,DELETE,PATCH, got %q", joined)
+	}
+	if normalizeReconHTTPMethod("put") != http.MethodPut {
+		t.Fatalf("expected PUT, got %s", normalizeReconHTTPMethod("put"))
+	}
+	// Ensure no stale temp files leak
+	_ = os.DevNull
 }

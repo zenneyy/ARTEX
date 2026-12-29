@@ -33,6 +33,8 @@ import (
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
+	"github.com/Autumn-27/artex/payload"
+	"github.com/Autumn-27/artex/resource"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -83,6 +85,8 @@ type APIFuzzAnomaly struct {
 	Verified         bool                `json:"verified"`
 	Occurrences      int                 `json:"occurrences"`
 	OwnerMarkers     []string            `json:"owner_markers,omitempty"`
+	OASTCorrelated   bool                `json:"oast_correlated,omitempty"`
+	OASTCallbackURL  string              `json:"oast_callback_url,omitempty"`
 	Timestamp        string              `json:"timestamp"`
 }
 
@@ -190,27 +194,28 @@ type managedAPIFuzzSession struct {
 	cancel     context.CancelFunc
 	started    time.Time
 
-	telemetry       APIFuzzTelemetry
-	anomalies       []APIFuzzAnomaly
-	anomalyByDedup  map[string]int
-	stagnations     []APIFuzzStagnation
-	baselineByEP    map[string]int
-	baselineBodies  map[string]string
-	ownerByPath     map[string]*apiOwnerRecord
+	telemetry           APIFuzzTelemetry
+	anomalies           []APIFuzzAnomaly
+	anomalyByDedup      map[string]int
+	stagnations         []APIFuzzStagnation
+	baselineByEP        map[string]int
+	baselineBodies      map[string]string
+	ownerByPath         map[string]*apiOwnerRecord
 	anonBlocked         map[string]bool
 	authFailsByRole     map[string]int
 	lastAuthRefreshUnix map[string]int64
 	consecWAFBlocks     atomic.Int64
 
-	queueMu        sync.Mutex
-	probeQueue     []apiBrainProbe
-	probeWake      chan struct{}
-	probeClosed    bool
-	done           chan struct{}
-	closed         atomic.Bool
-	suppressEvents atomic.Bool
-	adaptiveDelayMs atomic.Int64
-	droppedProbes  atomic.Int64
+	queueMu            sync.Mutex
+	probeQueue         []apiBrainProbe
+	probeWake          chan struct{}
+	probeClosed        bool
+	done               chan struct{}
+	closed             atomic.Bool
+	suppressEvents     atomic.Bool
+	adaptiveDelayMs    atomic.Int64
+	nextDispatchUnixNs atomic.Int64
+	droppedProbes      atomic.Int64
 }
 
 const maxAPIFuzzQueueCap = 4096
@@ -386,8 +391,8 @@ func (m *APIFuzzManager) lookupSession(sessionID string) (*managedAPIFuzzSession
 }
 
 var (
-	reAPI5xxLeak = regexp.MustCompile(`(?i)(SQL syntax|SQLSTATE\[|PSQLException|ORA-\d{5}|pg_query\(|mysql_fetch|You have an error in your SQL|HibernateException|freemarker\.template|TemplateSyntaxError|Traceback \(most recent call|NullPointerException|System\.NullReferenceException|unterminated quoted string|Fatal error:.*on line \d+)`)
-	reAPISecret  = regexp.MustCompile(`(-----BEGIN [A-Z ]*PRIVATE KEY-----|A(?:KI|SI)A[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})`)
+	reAPI5xxLeak      = regexp.MustCompile(`(?i)(SQL syntax|SQLSTATE\[|PSQLException|ORA-\d{5}|pg_query\(|mysql_fetch|You have an error in your SQL|HibernateException|freemarker\.template|TemplateSyntaxError|Traceback \(most recent call|NullPointerException|System\.NullReferenceException|unterminated quoted string|Fatal error:.*on line \d+)`)
+	reAPISecret       = regexp.MustCompile(`(-----BEGIN [A-Z ]*PRIVATE KEY-----|A(?:KI|SI)A[0-9A-Z]{16}|eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,})`)
 	reDestructivePath = regexp.MustCompile(`(?i)(?:^|/)(?:logout|signout|auth/logout|account/delete|billing/charge)(?:/|$)`)
 	reAPIHexNorm      = regexp.MustCompile(`(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{12,}`)
 )
@@ -427,12 +432,8 @@ func (m *APIFuzzManager) StartSession(
 		return nil, fmt.Errorf("base_url missing in request and harness")
 	}
 
-	if req.MaxRequests <= 0 {
-		dyn := len(harnessDoc.Targets) * 40
-		if dyn < 1000 {
-			dyn = 1000
-		}
-		req.MaxRequests = dyn
+	if req.MaxRequests < 0 {
+		req.MaxRequests = 0
 	}
 	capStartProf := EffectiveCapabilityProfile(req.TaskID)
 	if req.MaxTimeSec <= 0 {
@@ -463,33 +464,27 @@ func (m *APIFuzzManager) StartSession(
 		}
 	}
 	if req.Workers <= 0 {
-		req.Workers = 8
-	}
-	if req.Workers > 32 {
-		req.Workers = 32
-	}
-	if req.RPSLimit <= 0 {
-		req.RPSLimit = 20
+		req.Workers = resolveAPIFuzzDefaultWorkers()
 	}
 	if capStartProf.StealthMaxConcurrent > 0 && req.Workers > capStartProf.StealthMaxConcurrent {
 		req.Workers = capStartProf.StealthMaxConcurrent
 	}
-	if capStartProf.StealthMaxRPS > 0 && req.RPSLimit > capStartProf.StealthMaxRPS {
+	if capStartProf.StealthMaxRPS > 0 && (req.RPSLimit <= 0 || req.RPSLimit > capStartProf.StealthMaxRPS) {
 		req.RPSLimit = capStartProf.StealthMaxRPS
 	}
 	if pp := GetTaskProgramProfile(req.TaskID); pp != nil {
 		if pp.MaxConcurrent > 0 && req.Workers > pp.MaxConcurrent {
 			req.Workers = pp.MaxConcurrent
 		}
-		if pp.RPS > 0 && req.RPSLimit > pp.RPS {
+		if pp.RPS > 0 && (req.RPSLimit <= 0 || req.RPSLimit > pp.RPS) {
 			req.RPSLimit = pp.RPS
 		}
 	}
 	if req.Workers < 1 {
 		req.Workers = 1
 	}
-	if req.RPSLimit <= 0 {
-		req.RPSLimit = 1
+	if req.RPSLimit < 0 {
+		req.RPSLimit = 0
 	}
 
 	m.mu.Lock()
@@ -511,11 +506,13 @@ func (m *APIFuzzManager) StartSession(
 	}
 
 	workDir := filepath.Dir(req.HarnessPath)
+	streamEnv := EffectiveCapabilityEnv(req.TaskID)
+	streamEnv = append(streamEnv, ExportProgramProfileEnv(GetTaskProgramProfile(req.TaskID), req.DryRun)...)
 	stream, err := sandbox.ActiveRunner().StartStream(daemonCtx, sandbox.ExecRequest{
 		Program:    resolvePythonBin(),
 		Args:       cmdArgs,
 		WorkingDir: workDir,
-		Env:        EffectiveCapabilityEnv(req.TaskID),
+		Env:        streamEnv,
 	})
 	if err != nil {
 		m.mu.Unlock()
@@ -572,15 +569,15 @@ func (m *APIFuzzManager) StartSession(
 			EndpointsTotal: len(harnessDoc.Targets),
 			Status:         "running",
 		},
-		anomalyByDedup:  make(map[string]int),
-		baselineByEP:    make(map[string]int),
-		baselineBodies:  make(map[string]string),
-		ownerByPath:     make(map[string]*apiOwnerRecord),
+		anomalyByDedup:      make(map[string]int),
+		baselineByEP:        make(map[string]int),
+		baselineBodies:      make(map[string]string),
+		ownerByPath:         make(map[string]*apiOwnerRecord),
 		anonBlocked:         make(map[string]bool),
 		authFailsByRole:     make(map[string]int),
 		lastAuthRefreshUnix: make(map[string]int64),
 		probeWake:           make(chan struct{}, 1),
-		done:            make(chan struct{}),
+		done:                make(chan struct{}),
 	}
 	m.sessions[req.SessionID] = sess
 	m.mu.Unlock()
@@ -630,13 +627,14 @@ func (m *APIFuzzManager) superviseSession(ctx context.Context, sess *managedAPIF
 		sess.writeMu.Unlock()
 	}
 
-	// Token-bucket style ticker shared across workers
-	interval := time.Duration(float64(time.Second) / rps)
-	if interval < 5*time.Millisecond {
-		interval = 5 * time.Millisecond
+	// Lock-free atomic dispatch reservation; rps <= 0 hits 0ms fast path when no adaptive backoff is active.
+	var baseIntervalNs int64
+	if rps > 0 {
+		baseIntervalNs = int64(float64(time.Second) / rps)
+		if baseIntervalNs < 1 {
+			baseIntervalNs = 1
+		}
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 
 	var wg sync.WaitGroup
 	for i := 0; i < workers; i++ {
@@ -648,19 +646,38 @@ func (m *APIFuzzManager) superviseSession(ctx context.Context, sess *managedAPIF
 				if !ok {
 					return
 				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-				}
+				stepNs := baseIntervalNs
 				if dMs := sess.adaptiveDelayMs.Load(); dMs > 0 {
-					t := time.NewTimer(time.Duration(dMs) * time.Millisecond)
-					select {
-					case <-ctx.Done():
-						t.Stop()
-						return
-					case <-t.C:
+					if dNs := dMs * int64(time.Millisecond); dNs > stepNs {
+						stepNs = dNs
 					}
+				}
+				if stepNs > 0 {
+					for {
+						if ctx.Err() != nil {
+							return
+						}
+						nowNs := time.Now().UnixNano()
+						curNs := sess.nextDispatchUnixNs.Load()
+						slotNs := curNs
+						if nowNs > slotNs {
+							slotNs = nowNs
+						}
+						if sess.nextDispatchUnixNs.CompareAndSwap(curNs, slotNs+stepNs) {
+							if waitNs := slotNs - nowNs; waitNs > 0 {
+								t := time.NewTimer(time.Duration(waitNs))
+								select {
+								case <-ctx.Done():
+									t.Stop()
+									return
+								case <-t.C:
+								}
+							}
+							break
+						}
+					}
+				} else if ctx.Err() != nil {
+					return
 				}
 				resMsg := m.executeProbe(ctx, sess, probe)
 				sendToBrain(resMsg)
@@ -670,71 +687,76 @@ func (m *APIFuzzManager) superviseSession(ctx context.Context, sess *managedAPIF
 
 	stdout := sess.stream.StdoutReader()
 	if stdout != nil {
-		scanner := bufio.NewScanner(stdout)
-		scanner.Buffer(make([]byte, 512*1024), 4*1024*1024)
-		for scanner.Scan() {
-			var evt map[string]any
-			if err := json.Unmarshal(scanner.Bytes(), &evt); err != nil {
-				continue
-			}
-			evType, _ := evt["event"].(string)
-			switch evType {
-			case "PROBES":
-				rawBatch, _ := json.Marshal(evt["batch"])
-				var batch []apiBrainProbe
-				if json.Unmarshal(rawBatch, &batch) == nil {
-					for _, p := range batch {
-						if ctx.Err() != nil {
-							break
+		br := bufio.NewReaderSize(stdout, 256*1024)
+		const maxBrainLineBytes = 64 * 1024 * 1024
+		for {
+			lineBytes, oversized, readErr := readBoundedNDJSONLine(br, maxBrainLineBytes)
+			if len(lineBytes) > 0 && !oversized {
+				var evt map[string]any
+				if err := json.Unmarshal(lineBytes, &evt); err == nil {
+					evType, _ := evt["event"].(string)
+					switch evType {
+					case "PROBES":
+						rawBatch, _ := json.Marshal(evt["batch"])
+						var batch []apiBrainProbe
+						if json.Unmarshal(rawBatch, &batch) == nil {
+							for _, p := range batch {
+								if ctx.Err() != nil {
+									break
+								}
+								sess.enqueueProbe(p)
+							}
 						}
-						sess.enqueueProbe(p)
+					case "STAGNATION_EVENT":
+						stag := APIFuzzStagnation{
+							Event:             "STAGNATION_EVENT",
+							StagnationSeconds: floatVal(evt, "stagnation_seconds"),
+							Timestamp:         time.Now().UTC().Format(time.RFC3339),
+						}
+						if lc, ok := evt["last_coverage"].(map[string]any); ok {
+							stag.LastCoverage = lc
+						}
+						sess.mu.Lock()
+						sess.stagnations = append(sess.stagnations, stag)
+						sess.telemetry.IsStagnated = true
+						shapes := sess.telemetry.UniqueResponseShapes
+						epTested := sess.telemetry.EndpointsTested
+						suppressed := m.suppressEvents.Load() || sess.suppressEvents.Load()
+						sess.mu.Unlock()
+						if !suppressed {
+							m.mu.RLock()
+							cb := m.eventCb
+							m.mu.RUnlock()
+							if cb != nil {
+								cb("crs_api_stagnation", sess.sessionID, fmt.Sprintf("session=%s stagnation_sec=%.1f unique_shapes=%d endpoints_tested=%d", sess.sessionID, stag.StagnationSeconds, shapes, epTested))
+							}
+						}
+					case "TELEMETRY", "BRAIN_DONE":
+						sess.mu.Lock()
+						if v, ok := evt["unique_shapes"].(float64); ok {
+							sess.telemetry.UniqueResponseShapes = int(v)
+						}
+						if v, ok := evt["endpoints_tested"].(float64); ok {
+							sess.telemetry.EndpointsTested = int(v)
+						}
+						if v, ok := evt["is_stagnated"].(bool); ok {
+							sess.telemetry.IsStagnated = v
+						}
+						sess.telemetry.RuntimeSeconds = time.Since(sess.started).Seconds()
+						if evType == "BRAIN_DONE" {
+							sess.telemetry.Status = "completed"
+						}
+						sess.mu.Unlock()
+						if evType == "BRAIN_DONE" {
+							sess.closeProbeQueue()
+							wg.Wait()
+							return
+						}
 					}
 				}
-			case "STAGNATION_EVENT":
-				stag := APIFuzzStagnation{
-					Event:             "STAGNATION_EVENT",
-					StagnationSeconds: floatVal(evt, "stagnation_seconds"),
-					Timestamp:         time.Now().UTC().Format(time.RFC3339),
-				}
-				if lc, ok := evt["last_coverage"].(map[string]any); ok {
-					stag.LastCoverage = lc
-				}
-				sess.mu.Lock()
-				sess.stagnations = append(sess.stagnations, stag)
-				sess.telemetry.IsStagnated = true
-				shapes := sess.telemetry.UniqueResponseShapes
-				epTested := sess.telemetry.EndpointsTested
-				suppressed := m.suppressEvents.Load() || sess.suppressEvents.Load()
-				sess.mu.Unlock()
-				if !suppressed {
-					m.mu.RLock()
-					cb := m.eventCb
-					m.mu.RUnlock()
-					if cb != nil {
-						cb("crs_api_stagnation", sess.sessionID, fmt.Sprintf("session=%s stagnation_sec=%.1f unique_shapes=%d endpoints_tested=%d", sess.sessionID, stag.StagnationSeconds, shapes, epTested))
-					}
-				}
-			case "TELEMETRY", "BRAIN_DONE":
-				sess.mu.Lock()
-				if v, ok := evt["unique_shapes"].(float64); ok {
-					sess.telemetry.UniqueResponseShapes = int(v)
-				}
-				if v, ok := evt["endpoints_tested"].(float64); ok {
-					sess.telemetry.EndpointsTested = int(v)
-				}
-				if v, ok := evt["is_stagnated"].(bool); ok {
-					sess.telemetry.IsStagnated = v
-				}
-				sess.telemetry.RuntimeSeconds = time.Since(sess.started).Seconds()
-				if evType == "BRAIN_DONE" {
-					sess.telemetry.Status = "completed"
-				}
-				sess.mu.Unlock()
-				if evType == "BRAIN_DONE" {
-					sess.closeProbeQueue()
-					wg.Wait()
-					return
-				}
+			}
+			if readErr != nil {
+				break
 			}
 		}
 	}
@@ -775,8 +797,9 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 	}
 
-	// RoE & Safety Gate on EVERY dynamically synthesized URL/method
-	if !sess.allowDestructive && reDestructivePath.MatchString(pathStr) {
+	// RoE & Safety Gate on EVERY dynamically synthesized URL/method:
+	// allow non-destructive GET/OPTIONS/HEAD IDOR checks even on reDestructivePath when !allowDestructive.
+	if !sess.allowDestructive && reDestructivePath.MatchString(pathStr) && !isSafeHTTPMethod(method) {
 		return failRes("blocked sensitive/destructive endpoint")
 	}
 	if sess.dryRun && !isSafeHTTPMethod(method) {
@@ -872,12 +895,9 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 			break
 		}
 	}
-	// Route WebSocket (ws/wss) or CSWSH handshake probes through stdlib RFC 6455 transport
+	// Route WebSocket (ws/wss, ws_*, GraphQL-WS, STOMP, Socket.IO) probes through RFC 6455 transport
 	lowProto := strings.ToLower(strings.TrimSpace(probe.Protocol))
-	if lowProto == "ws" || lowProto == "wss" ||
-		strings.HasPrefix(strings.ToLower(fullURL), "ws://") ||
-		strings.HasPrefix(strings.ToLower(fullURL), "wss://") ||
-		probe.OracleHint == "ws_cswsh_handshake" {
+	if isWebSocketAPIProbe(probe, fullURL) {
 		return m.executeWebSocketProbe(ctx, sess, probe, fullURL, bodyVal, failRes)
 	}
 
@@ -1037,8 +1057,14 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 	maxTotalRetries := capProf.APIFuzzMaxTotalRetries
 	unlimitedTotalRetries := capProf.IsKnobUnlimited(maxTotalRetries)
 	canTotalRetry := func() bool {
-		return (unlimitedTotalRetries && probe.RetryCount < max(stallCutoff*6, 24)) ||
-			(!unlimitedTotalRetries && probe.RetryCount < maxTotalRetries)
+		if ctx.Err() != nil {
+			return false
+		}
+		return unlimitedTotalRetries || probe.RetryCount < maxTotalRetries
+	}
+	var tb *TaskBlackboard
+	if sess.taskID > 0 {
+		tb = GetTaskBlackboard(sess.taskID)
 	}
 	if needAuthRefresh && !IsHostAuthLocked(sess.taskID, host) {
 		checkpointAuthMu.RLock()
@@ -1049,8 +1075,11 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 		maxAuthRetries := capProf.APIFuzzAuthRetries
 		unlimitedAuthRetries := capProf.IsKnobUnlimited(maxAuthRetries)
-		if ((unlimitedAuthRetries && probe.AuthRetryCount < max(stallCutoff*2, 16)) ||
-			(!unlimitedAuthRetries && probe.AuthRetryCount < maxAuthRetries)) &&
+		authStalled := false
+		if unlimitedAuthRetries && tb != nil {
+			_, authStalled = tb.RecordClosedLoopProgress("apifuzz_auth:"+probe.EndpointID+":"+probe.SessionRole, fmt.Sprintf("%d", resp.StatusCode), false)
+		}
+		if ((unlimitedAuthRetries && !authStalled) || (!unlimitedAuthRetries && probe.AuthRetryCount < maxAuthRetries)) &&
 			canTotalRetry() &&
 			!strings.Contains(strings.ToLower(pathStr), "login") {
 			retryProbe := probe
@@ -1080,10 +1109,6 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 	if capProf.StealthJitterPct > 0 && sess.authFn == nil {
 		_ = WaitStealthJitter(ctx, sess.taskID, 0)
 	}
-	var tb *TaskBlackboard
-	if sess.taskID > 0 {
-		tb = GetTaskBlackboard(sess.taskID)
-	}
 	hdrTrick := ""
 	for hk, hv := range probe.Headers {
 		lhk := strings.ToLower(strings.TrimSpace(hk))
@@ -1095,7 +1120,7 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 	authLocked := false
 	if fc.Class == FailHumanChallenge {
 		if clr := MaybeTriggerHumanClearanceForTask(ctx, sess.taskID, "api_fuzzer", 0, fullURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved {
-			if probe.RetryCount < 4 && canTotalRetry() {
+			if canTotalRetry() {
 				retryProbe := probe
 				retryProbe.RetryCount++
 				if retryProbe.OracleHint != "" {
@@ -1137,55 +1162,15 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 		maxWAFRetries := capProf.APIFuzzWAFRetries
 		unlimitedWAFRetries := capProf.IsKnobUnlimited(maxWAFRetries)
+		wafExhausted := probe.WAFRetryCount >= 4+len(apiFuzzWAFTransformChains)
+		wafStalled := false
+		if unlimitedWAFRetries && tb != nil {
+			_, wafStalled = tb.RecordClosedLoopProgress("apifuzz_waf:"+probe.EndpointID+":"+probe.MutatedParam, fmt.Sprintf("%d:%s", resp.StatusCode, fc.WAFVendor), probe.WAFRetryCount == 0)
+		}
 		if !authLocked && (resp.StatusCode == 403 || resp.StatusCode == 406 || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock) &&
-			((unlimitedWAFRetries && probe.WAFRetryCount < 8) || (!unlimitedWAFRetries && probe.WAFRetryCount < maxWAFRetries)) &&
+			((unlimitedWAFRetries && !wafExhausted && !wafStalled) || (!unlimitedWAFRetries && probe.WAFRetryCount < maxWAFRetries)) &&
 			canTotalRetry() {
-			retryProbe := probe
-			wafStage := retryProbe.WAFRetryCount
-			retryProbe.WAFRetryCount++
-			retryProbe.RetryCount++
-			stageTag := fmt.Sprintf("waf_bypass_wave_%d", wafStage+1)
-			if retryProbe.OracleHint != "" && !strings.Contains(retryProbe.OracleHint, stageTag) {
-				retryProbe.OracleHint += "|" + stageTag
-			} else if retryProbe.OracleHint == "" {
-				retryProbe.OracleHint = stageTag
-			}
-			hdrCopy := make(map[string]string, len(probe.Headers)+4)
-			for k, v := range probe.Headers {
-				hdrCopy[k] = v
-			}
-			switch wafStage % 4 {
-			case 0:
-				if _, ok := hdrCopy["X-Original-URL"]; !ok && pathStr != "" {
-					hdrCopy["X-Original-URL"] = pathStr
-				}
-				if _, ok := hdrCopy["X-Forwarded-For"]; !ok {
-					hdrCopy["X-Forwarded-For"] = "127.0.0.1"
-				}
-			case 1:
-				if _, ok := hdrCopy["X-Rewrite-URL"]; !ok && pathStr != "" {
-					hdrCopy["X-Rewrite-URL"] = pathStr
-				}
-				hdrCopy["X-Custom-IP-Authorization"] = "127.0.0.1"
-				if method != http.MethodGet {
-					hdrCopy["X-HTTP-Method-Override"] = method
-				}
-			case 2:
-				_ = opsec.RotateTargetProfile(sess.taskID, host)
-				if strings.EqualFold(resolvedCT, "application/json") {
-					hdrCopy["Content-Type"] = "application/x-www-form-urlencoded"
-				} else if resolvedCT != "" {
-					hdrCopy["Content-Type"] = "application/json; charset=utf-8"
-				}
-			default:
-				if sess.taskID > 0 {
-					_ = triggerEgressRotate(sess.taskID, host, string(fc.Class))
-				}
-				if strings.HasPrefix(retryProbe.Path, "/") && !strings.Contains(retryProbe.Path, "..;/") {
-					retryProbe.Path = "/..;" + retryProbe.Path
-				}
-			}
-			retryProbe.Headers = hdrCopy
+			retryProbe := applyAPIFuzzWAFWave(probe, sess.taskID, host, pathStr, method, resolvedCT, fc.Class)
 			sess.enqueueProbe(retryProbe)
 		}
 	} else if (resp.StatusCode == 400 || resp.StatusCode == 415 || resp.StatusCode == 422 || fc.Class == FailSchemaReject || fc.Class == FailContentTypeReject) &&
@@ -1219,7 +1204,11 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 		maxSchemaRetries := capProf.APIFuzzSchemaRetries
 		unlimitedSchemaRetries := capProf.IsKnobUnlimited(maxSchemaRetries)
-		if ((unlimitedSchemaRetries && probe.SchemaRetryCount < max(stallCutoff, 6)) || (!unlimitedSchemaRetries && probe.SchemaRetryCount < maxSchemaRetries)) &&
+		schemaStalled := false
+		if unlimitedSchemaRetries && tb != nil {
+			_, schemaStalled = tb.RecordClosedLoopProgress("apifuzz_schema:"+probe.EndpointID+":"+method, fmt.Sprintf("%d:%s", resp.StatusCode, resolvedCT), probe.SchemaRetryCount == 0)
+		}
+		if ((unlimitedSchemaRetries && probe.SchemaRetryCount < 6 && !schemaStalled) || (!unlimitedSchemaRetries && probe.SchemaRetryCount < maxSchemaRetries)) &&
 			canTotalRetry() &&
 			probe.Method != http.MethodGet && probe.Method != http.MethodHead {
 			retryProbe := probe
@@ -1279,6 +1268,10 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		RecordTargetGuardSuccess(sess.taskID, host)
 		hadBlocks := sess.consecWAFBlocks.Swap(0) > 0
 		if tb != nil {
+			tb.ResetClosedLoopScope("apifuzz_auth:" + probe.EndpointID + ":" + probe.SessionRole)
+			tb.ResetClosedLoopScope("apifuzz_waf:" + probe.EndpointID + ":" + probe.MutatedParam)
+			tb.ResetClosedLoopScope("apifuzz_schema:" + probe.EndpointID + ":" + method)
+			tb.ResetClosedLoopScope("apifuzz_rate:" + probe.EndpointID)
 			intel := tb.QueryHostIntelligence(host, pathStr)
 			if hadBlocks || probe.RetryCount > 0 || (intel.ConsecutiveBlocks > 0 && (hdrTrick != "" || strings.Contains(probe.OracleHint, "adaptive_schema_repair") || strings.Contains(probe.OracleHint, "waf_bypass") || strings.Contains(probe.OracleHint, "waf_header"))) {
 				idProf := opsec.ActiveProfileForTarget(sess.taskID, host).ID
@@ -1312,8 +1305,12 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		sess.adaptiveDelayMs.Store(next)
 		maxRateRetries := capProf.APIFuzzRateRetries
 		unlimitedRateRetries := capProf.IsKnobUnlimited(maxRateRetries)
+		rateStalled := false
+		if unlimitedRateRetries && tb != nil {
+			_, rateStalled = tb.RecordClosedLoopProgress("apifuzz_rate:"+probe.EndpointID, fmt.Sprintf("%d:%d", resp.StatusCode, next), probe.RateRetryCount == 0)
+		}
 		if !authLocked && !IsHostAuthLocked(sess.taskID, host) &&
-			((unlimitedRateRetries && probe.RateRetryCount < max(stallCutoff*4, 16)) || (!unlimitedRateRetries && probe.RateRetryCount < maxRateRetries)) &&
+			((unlimitedRateRetries && !rateStalled) || (!unlimitedRateRetries && probe.RateRetryCount < maxRateRetries)) &&
 			canTotalRetry() {
 			retryProbe := probe
 			retryProbe.RateRetryCount++
@@ -1326,12 +1323,9 @@ func (m *APIFuzzManager) executeProbe(ctx context.Context, sess *managedAPIFuzzS
 		}
 	}
 
-	m.evaluateOracles(ctx, sess, probe, fullURL, pathStr, method, resp.StatusCode, resp.Header, respTrailer, latencyMs, baseStatus, hasBase, baseBody, bodyText, reqClient, oastPoll)
+	m.evaluateOraclesWithOAST(ctx, sess, probe, fullURL, pathStr, method, resp.StatusCode, resp.Header, respTrailer, latencyMs, baseStatus, hasBase, baseBody, bodyText, reqClient, oastPoll, oastToken)
 
-	excerpt := config.RedactSecrets(bodyText)
-	if len(excerpt) > 8192 {
-		excerpt = excerpt[:8192]
-	}
+	excerpt := truncateUTF8Bytes(config.RedactSecrets(bodyText), 8192)
 	res := map[string]any{
 		"event":          "RESULT",
 		"probe_id":       probe.ProbeID,
@@ -1369,6 +1363,25 @@ func (m *APIFuzzManager) evaluateOracles(
 	baseBody, bodyText string,
 	client *http.Client,
 	oastPoll func(time.Duration) bool,
+) {
+	m.evaluateOraclesWithOAST(ctx, sess, probe, fullURL, pathStr, method, status, respHdr, respTrailer, latencyMs, baseStatus, hasBase, baseBody, bodyText, client, oastPoll, "")
+}
+
+func (m *APIFuzzManager) evaluateOraclesWithOAST(
+	ctx context.Context,
+	sess *managedAPIFuzzSession,
+	probe apiBrainProbe,
+	fullURL, pathStr, method string,
+	status int,
+	respHdr http.Header,
+	respTrailer http.Header,
+	latencyMs int64,
+	baseStatus int,
+	hasBase bool,
+	baseBody, bodyText string,
+	client *http.Client,
+	oastPoll func(time.Duration) bool,
+	oastURL string,
 ) {
 	hintLow := strings.ToLower(probe.OracleHint)
 
@@ -1456,9 +1469,9 @@ func (m *APIFuzzManager) evaluateOracles(
 	// Oracle 5: Out-of-Band SSRF / Blind XXE Callback Verification
 	if oastPoll != nil && oastPoll(1200*time.Millisecond) {
 		if strings.Contains(hintLow, "xxe") {
-			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "xxe_oob", "critical", "oob_xxe_dtd_callback", bodyText)
+			m.recordAnomalyWithOAST(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "xxe_oob", "critical", "oob_xxe_dtd_callback", bodyText, oastURL)
 		} else {
-			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "oast_ssrf", "critical", "oob_http_callback", bodyText)
+			m.recordAnomalyWithOAST(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "oast_ssrf", "critical", "oob_http_callback", bodyText, oastURL)
 		}
 	}
 
@@ -1583,8 +1596,12 @@ func (m *APIFuzzManager) evaluateOracles(
 
 	// Oracle 17: Race / Idempotency Conflict on non-idempotent routes (when AllowRace permits)
 	if sess.allowRace && !sess.dryRun && strings.Contains(hintLow, "race") && method == http.MethodPost && 200 <= status && status < 300 && !isSoftRejectAPIBody(bodyText) && client != nil {
-		if checkParallelRaceDup(ctx, sess, client, method, fullURL, probe.Headers, probe.Body, probe.RawBodyTemplate, probe.ProtoFields) {
-			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "race_idempotency_conflict", "high", "parallel_duplicate_2xx", bodyText)
+		if dup, deltaSig := checkParallelRaceDupWithDiff(ctx, sess, client, method, fullURL, probe.Headers, probe.Body, probe.RawBodyTemplate, probe.ProtoFields, probe.FollowupGetPath); dup {
+			sig := "parallel_duplicate_2xx"
+			if deltaSig != "" {
+				sig += "|" + deltaSig
+			}
+			m.recordAnomaly(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, "race_idempotency_conflict", "high", sig, bodyText)
 		}
 	}
 
@@ -1734,14 +1751,22 @@ func (m *APIFuzzManager) recordAnomaly(
 	latencyMs int64,
 	oracleType, severity, sig, bodyText string,
 ) {
+	m.recordAnomalyWithOAST(sess, probe, method, fullURL, pathStr, status, baseStatus, latencyMs, oracleType, severity, sig, bodyText, "")
+}
+
+func (m *APIFuzzManager) recordAnomalyWithOAST(
+	sess *managedAPIFuzzSession,
+	probe apiBrainProbe,
+	method, fullURL, pathStr string,
+	status, baseStatus int,
+	latencyMs int64,
+	oracleType, severity, sig, bodyText, oastURL string,
+) {
 	dedupRaw := fmt.Sprintf("%s|%s|%s|%s", method, probe.EndpointID, oracleType, sig)
 	sum := sha256.Sum256([]byte(dedupRaw))
 	dedupKey := hex.EncodeToString(sum[:8])
 
-	excerpt := config.RedactSecrets(bodyText)
-	if len(excerpt) > 4096 {
-		excerpt = excerpt[:4096]
-	}
+	excerpt := truncateUTF8Bytes(config.RedactSecrets(bodyText), 4096)
 
 	sess.mu.Lock()
 	if idx, exists := sess.anomalyByDedup[dedupKey]; exists {
@@ -1791,6 +1816,8 @@ func (m *APIFuzzManager) recordAnomaly(
 		BodyExcerpt:     excerpt,
 		Occurrences:     1,
 		OwnerMarkers:    mergedMarkers,
+		OASTCorrelated:  oastURL != "",
+		OASTCallbackURL: oastURL,
 		Timestamp:       time.Now().UTC().Format(time.RFC3339),
 	}
 	sess.anomalyByDedup[dedupKey] = len(sess.anomalies)
@@ -2538,8 +2565,10 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 			}
 		}
 	}
-	if err := verifyProxiedTargetIPs(ctx, taskID, fullURL); err != nil {
-		return failRes("ws SSRF/scope blocked: " + err.Error())
+	if taskID > 0 {
+		if err := verifyProxiedTargetIPs(ctx, taskID, fullURL); err != nil {
+			return failRes("ws SSRF/scope blocked: " + err.Error())
+		}
 	}
 	useTLS := strings.EqualFold(u.Scheme, "wss") || strings.EqualFold(u.Scheme, "https")
 	hostPort := u.Host
@@ -2552,7 +2581,17 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 			hostPort = net.JoinHostPort(u.Hostname(), "80")
 		}
 	}
-	dialer, parsedProxy, proxyHostPort, dErr := newScopeControlledDialer(taskID, 8*time.Second, proxyURL)
+	var (
+		dialer        *net.Dialer
+		parsedProxy   *url.URL
+		proxyHostPort string
+		dErr          error
+	)
+	if taskID > 0 || proxyURL != "" {
+		dialer, parsedProxy, proxyHostPort, dErr = newScopeControlledDialer(taskID, 8*time.Second, proxyURL)
+	} else {
+		dialer = &net.Dialer{Timeout: 8 * time.Second, KeepAlive: 30 * time.Second}
+	}
 	if dErr != nil {
 		return failRes("ws proxy config error: " + dErr.Error())
 	}
@@ -2619,7 +2658,10 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 	var hs bytes.Buffer
 	hs.WriteString(fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n", reqPath, u.Host, wsKey))
 	hasOrigin := false
-	isCSWSH := strings.Contains(strings.ToLower(probe.OracleHint), "ws_cswsh")
+	hasSubProto := false
+	lowProto := strings.ToLower(strings.TrimSpace(probe.Protocol))
+	lowHint := strings.ToLower(strings.TrimSpace(probe.OracleHint))
+	isCSWSH := strings.Contains(lowHint, "ws_cswsh") || strings.Contains(lowHint, "cswsh")
 	seenWSHeaders := map[string]bool{}
 	for hk, hv := range probe.Headers {
 		if strings.ContainsAny(hk, "\r\n\x00") || strings.ContainsAny(hv, "\r\n\x00") {
@@ -2629,10 +2671,15 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 		if kl == "" || seenWSHeaders[kl] || kl == "host" || kl == "upgrade" || kl == "connection" || kl == "sec-websocket-version" || kl == "sec-websocket-key" {
 			continue
 		}
+		if kl == "sec-websocket-protocol" {
+			hasSubProto = true
+		}
 		if kl == "origin" {
 			if isCSWSH {
-				// Force cross-origin Origin for CSWSH checks: drop any same-origin Origin header.
-				if ou, oerr := url.Parse(strings.TrimSpace(hv)); oerr != nil || strings.EqualFold(ou.Hostname(), u.Hostname()) || ou.Hostname() == "" {
+				// Force a dynamic cross-origin Origin for CSWSH checks: drop same-origin or static placeholder origins.
+				hvLow := strings.ToLower(strings.TrimSpace(hv))
+				isStaticPlaceholder := hvLow == "https://evil.artex.invalid" || hvLow == "https://cross-origin-audit.invalid" || hvLow == "https://evil.artex.test"
+				if ou, oerr := url.Parse(strings.TrimSpace(hv)); isStaticPlaceholder || oerr != nil || strings.EqualFold(ou.Hostname(), u.Hostname()) || ou.Hostname() == "" {
 					continue
 				}
 			}
@@ -2641,9 +2688,17 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 		seenWSHeaders[kl] = true
 		hs.WriteString(fmt.Sprintf("%s: %s\r\n", hk, hv))
 	}
+	if !hasSubProto {
+		switch {
+		case lowProto == "graphql-ws" || lowProto == "graphql_ws" || strings.Contains(lowHint, "graphql-ws") || strings.Contains(lowHint, "graphql_ws"):
+			hs.WriteString("Sec-WebSocket-Protocol: graphql-transport-ws, graphql-ws\r\n")
+		case lowProto == "stomp" || strings.Contains(lowHint, "stomp"):
+			hs.WriteString("Sec-WebSocket-Protocol: v12.stomp, v11.stomp, v10.stomp\r\n")
+		}
+	}
 	if !hasOrigin {
 		if isCSWSH {
-			hs.WriteString("Origin: https://cross-origin-audit.invalid\r\n")
+			hs.WriteString(fmt.Sprintf("Origin: https://cswsh-%s.cross-origin.invalid\r\n", randomHex(4)))
 		} else {
 			scheme := "http"
 			if useTLS {
@@ -2678,19 +2733,37 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 	var bodyOut string
 	var respOpcode byte
 	var wsClosed bool
-	if wsAccepted && bodyVal != nil {
-		payloadStr := fmt.Sprintf("%v", bodyVal)
-		if b, mErr := json.Marshal(bodyVal); mErr == nil && (strings.HasPrefix(string(b), "{") || strings.HasPrefix(string(b), "[")) {
-			payloadStr = string(b)
+	sendPayloadVal := bodyVal
+	if sendPayloadVal == nil && wsAccepted {
+		switch {
+		case lowProto == "graphql-ws" || lowProto == "graphql_ws" || strings.Contains(lowHint, "graphql-ws") || strings.Contains(lowHint, "graphql_ws"):
+			sendPayloadVal = map[string]any{"type": "connection_init", "payload": map[string]any{}}
+		case lowProto == "stomp" || strings.Contains(lowHint, "stomp"):
+			sendPayloadVal = "CONNECT\naccept-version:1.2,1.1,1.0\n\n\x00"
+		case lowProto == "socket.io" || lowProto == "socketio" || strings.Contains(lowHint, "socket.io") || strings.Contains(lowHint, "socketio"):
+			sendPayloadVal = "40"
 		}
-		payloadBytes := []byte(payloadStr)
+	}
+	if wsAccepted && sendPayloadVal != nil {
+		var payloadBytes []byte
+		switch pv := sendPayloadVal.(type) {
+		case []byte:
+			payloadBytes = pv
+		case string:
+			payloadBytes = []byte(pv)
+		default:
+			payloadStr := fmt.Sprintf("%v", sendPayloadVal)
+			if b, mErr := json.Marshal(sendPayloadVal); mErr == nil && (strings.HasPrefix(string(b), "{") || strings.HasPrefix(string(b), "[")) {
+				payloadStr = string(b)
+			}
+			payloadBytes = []byte(payloadStr)
+		}
 		opcode := byte(0x81) // FIN + text frame
-		hintL := strings.ToLower(probe.OracleHint)
-		if strings.Contains(hintL, "binary") {
+		if strings.Contains(lowHint, "binary") {
 			opcode = 0x82
-		} else if strings.Contains(hintL, "ping") {
+		} else if strings.Contains(lowHint, "ping") {
 			opcode = 0x89
-		} else if strings.Contains(hintL, "fragment") {
+		} else if strings.Contains(lowHint, "fragment") {
 			opcode = 0x01 // non-FIN text start
 		}
 		writeWSFrame := func(op byte, data []byte) {
@@ -2723,38 +2796,98 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 			writeWSFrame(opcode, payloadBytes)
 		}
 
+		// Multi-frame RFC 6455 reader supporting >64 KiB fragmented and control-interleaved responses.
+		const maxWSResponseBytes = 1024 * 1024 // 1 MiB cap
+		var payloadBuf bytes.Buffer
 		hdrBuf := make([]byte, 2)
-		if _, err := io.ReadFull(br, hdrBuf); err == nil {
-			respOpcode = hdrBuf[0] & 0x0F
-			rlen := int(hdrBuf[1] & 0x7F)
-			if rlen == 126 {
+		for frames := 0; frames < 256 && payloadBuf.Len() < maxWSResponseBytes; frames++ {
+			if _, err := io.ReadFull(br, hdrBuf); err != nil {
+				break
+			}
+			fin := (hdrBuf[0] & 0x80) != 0
+			op := hdrBuf[0] & 0x0F
+			masked := (hdrBuf[1] & 0x80) != 0
+			rlen64 := uint64(hdrBuf[1] & 0x7F)
+			if rlen64 == 126 {
 				var ext uint16
-				if binary.Read(br, binary.BigEndian, &ext) == nil {
-					rlen = int(ext)
+				if binary.Read(br, binary.BigEndian, &ext) != nil {
+					break
 				}
-			} else if rlen == 127 {
+				rlen64 = uint64(ext)
+			} else if rlen64 == 127 {
 				var ext uint64
-				if binary.Read(br, binary.BigEndian, &ext) == nil && ext <= 65536 {
-					rlen = int(ext)
-				} else {
-					rlen = 0
+				if binary.Read(br, binary.BigEndian, &ext) != nil {
+					break
+				}
+				rlen64 = ext
+			}
+			var maskKey [4]byte
+			if masked {
+				if _, err := io.ReadFull(br, maskKey[:]); err != nil {
+					break
 				}
 			}
-			if rlen > 0 && rlen <= 65536 {
-				rbuf := make([]byte, rlen)
-				_, _ = io.ReadFull(br, rbuf)
-				if respOpcode == 0x08 {
-					wsClosed = true
-					if len(rbuf) >= 2 {
-						closeCode := binary.BigEndian.Uint16(rbuf[:2])
-						bodyOut = fmt.Sprintf("ws_close(%d): %s", closeCode, string(rbuf[2:]))
+			remBudget := uint64(maxWSResponseBytes - payloadBuf.Len())
+			if rlen64 > uint64(maxWSResponseBytes) {
+				break
+			}
+			toRead := int(rlen64)
+			if rlen64 > remBudget {
+				toRead = int(remBudget)
+			}
+			var frameData []byte
+			if toRead > 0 {
+				frameData = make([]byte, toRead)
+				if _, err := io.ReadFull(br, frameData); err != nil {
+					break
+				}
+				if masked {
+					for i := range frameData {
+						frameData[i] ^= maskKey[i%4]
 					}
-				} else {
-					bodyOut = string(rbuf)
 				}
-			} else if respOpcode == 0x08 {
-				wsClosed = true
 			}
+			if extra := int64(rlen64) - int64(toRead); extra > 0 {
+				if _, err := io.CopyN(io.Discard, br, extra); err != nil {
+					break
+				}
+			}
+			if op == 0x08 {
+				wsClosed = true
+				respOpcode = op
+				if len(frameData) >= 2 {
+					closeCode := binary.BigEndian.Uint16(frameData[:2])
+					bodyOut = fmt.Sprintf("ws_close(%d): %s", closeCode, string(frameData[2:]))
+				}
+				break
+			}
+			if op == 0x09 {
+				// Reply to server Ping with Pong and continue reading the message.
+				writeWSFrame(0x8A, frameData)
+				continue
+			}
+			if op == 0x0A {
+				respOpcode = op
+				if len(frameData) > 0 {
+					payloadBuf.Write(frameData)
+				}
+				if strings.Contains(lowHint, "ping") {
+					break
+				}
+				continue
+			}
+			if op != 0x00 {
+				respOpcode = op
+			}
+			if len(frameData) > 0 {
+				payloadBuf.Write(frameData)
+			}
+			if fin {
+				break
+			}
+		}
+		if !wsClosed && payloadBuf.Len() > 0 {
+			bodyOut = payloadBuf.String()
 		}
 	}
 	latencyMs := time.Since(t0).Milliseconds()
@@ -2776,20 +2909,225 @@ func (m *APIFuzzManager) executeWebSocketProbe(ctx context.Context, sess *manage
 		"path":         u.Path,
 		"status":       status,
 		"latency_ms":   latencyMs,
-		"body_excerpt": bodyOut,
+		"body_excerpt": truncateUTF8Bytes(bodyOut, 65536),
 		"ws_accepted":  wsAccepted && !wsClosed,
 		"ws_opcode":    respOpcode,
 		"ws_closed":    wsClosed,
 	}
 }
 
-func checkParallelRaceDup(ctx context.Context, sess *managedAPIFuzzSession, client *http.Client, method, fullURL string, hdrs map[string]string, bodyVal any, rawBodyTemplate string, protoFields []apiProtoFieldSpec) bool {
-	if client == nil {
-		return false
+func resolveAPIFuzzDefaultWorkers() int {
+	if p := resource.PlanNow(); p.Enabled && p.Workers > 0 {
+		return p.Workers
 	}
+	cap := resource.Detect("")
+	w := resource.BuildOffensive(cap).Workers
+	if w < 2 {
+		w = 2
+	}
+	return w
+}
+
+func readBoundedNDJSONLine(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	if maxBytes <= 0 {
+		maxBytes = 64 * 1024 * 1024
+	}
+	var buf []byte
+	oversized := false
+	for {
+		frag, err := br.ReadSlice('\n')
+		if !oversized {
+			if len(buf)+len(frag) > maxBytes {
+				oversized = true
+				buf = nil
+			} else if len(frag) > 0 {
+				buf = append(buf, frag...)
+			}
+		}
+		if err == nil {
+			break
+		}
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return bytes.TrimRight(buf, "\r\n"), oversized, err
+	}
+	return bytes.TrimRight(buf, "\r\n"), oversized, nil
+}
+
+func isWebSocketAPIProbe(probe apiBrainProbe, fullURL string) bool {
+	lowProto := strings.ToLower(strings.TrimSpace(probe.Protocol))
+	switch lowProto {
+	case "ws", "wss", "websocket", "graphql-ws", "graphql_ws", "stomp", "socket.io", "socketio":
+		return true
+	}
+	lowURL := strings.ToLower(strings.TrimSpace(fullURL))
+	if strings.HasPrefix(lowURL, "ws://") || strings.HasPrefix(lowURL, "wss://") {
+		return true
+	}
+	lowHint := strings.ToLower(strings.TrimSpace(probe.OracleHint))
+	if strings.HasPrefix(lowHint, "ws_") ||
+		strings.Contains(lowHint, "ws_cswsh") ||
+		strings.Contains(lowHint, "graphql-ws") ||
+		strings.Contains(lowHint, "graphql_ws") ||
+		strings.Contains(lowHint, "stomp") ||
+		strings.Contains(lowHint, "socket.io") ||
+		strings.Contains(lowHint, "socketio") {
+		return true
+	}
+	return false
+}
+
+var apiFuzzWAFTransformChains = [][]string{
+	{"url"},
+	{"double_url"},
+	{"url_case_mix"},
+	{"unicode_fullwidth"},
+	{"json_unicode"},
+	{"utf16"},
+	{"chunked_comment"},
+	{"sql_versioned"},
+	{"whitespace_tab_nl"},
+	{"path_semicolon"},
+	{"overlong_utf8"},
+	{"html_entity"},
+	{"base64"},
+	{"oversize_json_pad"},
+}
+
+func setNestedMapFieldClone(src map[string]any, dottedKey string, val any) map[string]any {
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return src
+	}
+	var cloned map[string]any
+	if json.Unmarshal(raw, &cloned) != nil || cloned == nil {
+		return src
+	}
+	parts := strings.Split(dottedKey, ".")
+	cur := cloned
+	for i := 0; i < len(parts)-1; i++ {
+		sub, ok := cur[parts[i]].(map[string]any)
+		if !ok {
+			sub = map[string]any{}
+			cur[parts[i]] = sub
+		}
+		cur = sub
+	}
+	if len(parts) > 0 && parts[len(parts)-1] != "" {
+		cur[parts[len(parts)-1]] = val
+	}
+	return cloned
+}
+
+func applyAPIFuzzWAFWave(probe apiBrainProbe, taskID int64, host, pathStr, method, resolvedCT string, fcClass FailureClass) apiBrainProbe {
+	retryProbe := probe
+	wafStage := retryProbe.WAFRetryCount
+	retryProbe.WAFRetryCount++
+	retryProbe.RetryCount++
+	stageTag := fmt.Sprintf("waf_bypass_wave_%d", wafStage+1)
+	if retryProbe.OracleHint != "" && !strings.Contains(retryProbe.OracleHint, stageTag) {
+		retryProbe.OracleHint += "|" + stageTag
+	} else if retryProbe.OracleHint == "" {
+		retryProbe.OracleHint = stageTag
+	}
+	hdrCopy := make(map[string]string, len(probe.Headers)+4)
+	for k, v := range probe.Headers {
+		hdrCopy[k] = v
+	}
+	if wafStage < 4 {
+		switch wafStage {
+		case 0:
+			if _, ok := hdrCopy["X-Original-URL"]; !ok && pathStr != "" {
+				hdrCopy["X-Original-URL"] = pathStr
+			}
+			if _, ok := hdrCopy["X-Forwarded-For"]; !ok {
+				hdrCopy["X-Forwarded-For"] = "127.0.0.1"
+			}
+		case 1:
+			if _, ok := hdrCopy["X-Rewrite-URL"]; !ok && pathStr != "" {
+				hdrCopy["X-Rewrite-URL"] = pathStr
+			}
+			hdrCopy["X-Custom-IP-Authorization"] = "127.0.0.1"
+			if method != http.MethodGet {
+				hdrCopy["X-HTTP-Method-Override"] = method
+			}
+		case 2:
+			_ = opsec.RotateTargetProfile(taskID, host)
+			if strings.EqualFold(resolvedCT, "application/json") {
+				hdrCopy["Content-Type"] = "application/x-www-form-urlencoded"
+			} else if resolvedCT != "" {
+				hdrCopy["Content-Type"] = "application/json; charset=utf-8"
+			}
+		case 3:
+			if taskID > 0 {
+				_ = triggerEgressRotate(taskID, host, string(fcClass))
+			}
+			if strings.HasPrefix(retryProbe.Path, "/") && !strings.Contains(retryProbe.Path, "..;/") {
+				retryProbe.Path = "/..;" + retryProbe.Path
+			}
+		}
+	} else {
+		chainIdx := (wafStage - 4) % len(apiFuzzWAFTransformChains)
+		chain := apiFuzzWAFTransformChains[chainIdx]
+		if retryProbe.MutatedToken != "" {
+			transformed := payload.TransformWebPayload(retryProbe.MutatedToken, chain...)
+			retryProbe.MutatedToken = transformed
+			if retryProbe.MutatedParam != "" {
+				if _, inQ := retryProbe.Query[retryProbe.MutatedParam]; inQ {
+					qCopy := make(map[string]any, len(retryProbe.Query))
+					for k, v := range retryProbe.Query {
+						qCopy[k] = v
+					}
+					qCopy[retryProbe.MutatedParam] = transformed
+					retryProbe.Query = qCopy
+				} else if mBody, ok := retryProbe.Body.(map[string]any); ok {
+					retryProbe.Body = setNestedMapFieldClone(mBody, retryProbe.MutatedParam, transformed)
+				} else if _, inH := hdrCopy[retryProbe.MutatedParam]; inH && !strings.ContainsAny(transformed, "\r\n\x00") {
+					hdrCopy[retryProbe.MutatedParam] = transformed
+				}
+			}
+		} else if strings.HasPrefix(retryProbe.Path, "/") {
+			retryProbe.Path = payload.TransformWebPayload(retryProbe.Path, chain...)
+		}
+	}
+	retryProbe.Headers = hdrCopy
+	return retryProbe
+}
+
+func checkParallelRaceDup(ctx context.Context, sess *managedAPIFuzzSession, client *http.Client, method, fullURL string, hdrs map[string]string, bodyVal any, rawBodyTemplate string, protoFields []apiProtoFieldSpec) bool {
+	ok, _ := checkParallelRaceDupWithDiff(ctx, sess, client, method, fullURL, hdrs, bodyVal, rawBodyTemplate, protoFields, "")
+	return ok
+}
+
+type preconnectedRaceSocket struct {
+	conn net.Conn
+	h2   bool
+}
+
+func checkParallelRaceDupWithDiff(
+	ctx context.Context,
+	sess *managedAPIFuzzSession,
+	client *http.Client,
+	method, fullURL string,
+	hdrs map[string]string,
+	bodyVal any,
+	rawBodyTemplate string,
+	protoFields []apiProtoFieldSpec,
+	followupGetPath string,
+) (bool, string) {
+	if client == nil {
+		return false, ""
+	}
+	var taskID int64
+	var proxyURL string
+	var insecureTLS bool
 	if sess != nil {
+		taskID = sess.taskID
+		proxyURL = strings.TrimSpace(sess.proxyURL)
+		insecureTLS = sess.insecureTLS
 		if !sess.allowRace || sess.dryRun {
-			return false
+			return false, ""
 		}
 		if sess.authFn != nil && !isProgramSlotHeld(ctx) {
 			ok, rel, _ := sess.authFn(ctx, method, fullURL)
@@ -2797,47 +3135,413 @@ func checkParallelRaceDup(ctx context.Context, sess *managedAPIFuzzSession, clie
 				if rel != nil {
 					rel()
 				}
-				return false
+				return false, ""
 			}
 			if rel != nil {
 				defer rel()
 			}
 		}
 	}
-	bodyBytes, ct := serializeAPIFuzzBodyWithSpec(bodyVal, headerCI(hdrs, "Content-Type"), method, rawBodyTemplate, protoFields)
-	var wg sync.WaitGroup
-	var ok2xx atomic.Int32
-	startCh := make(chan struct{})
-	for i := 0; i < 3; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-startCh
-			req, err := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(bodyBytes))
-			if err != nil {
-				return
-			}
-			for hk, hv := range hdrs {
-				req.Header.Set(hk, hv)
-			}
-			if len(bodyBytes) > 0 && ct != "" && req.Header.Get("Content-Type") == "" {
-				req.Header.Set("Content-Type", ct)
-			}
-			_ = WaitTargetGuard(ctx, sess.taskID, fullURL)
-			resp, err := client.Do(req)
-			if err != nil {
-				return
-			}
-			_, _, _ = readBoundedHTTPBody(resp, 4096, 150*time.Millisecond)
-			_ = resp.Body.Close()
-			if 200 <= resp.StatusCode && resp.StatusCode < 300 {
-				ok2xx.Add(1)
-			}
-		}()
+	burstN := 24
+	if taskID > 0 {
+		cp := EffectiveCapabilityProfile(taskID)
+		if cp.StealthMode == db.StealthBalanced {
+			burstN = 16
+		} else if cp.IsUnlimited || cp.Level >= 18 {
+			burstN = 32
+		}
 	}
-	close(startCh)
-	wg.Wait()
-	return ok2xx.Load() >= 2
+	if burstN < 16 {
+		burstN = 16
+	}
+	if burstN > 32 {
+		burstN = 32
+	}
+
+	bodyBytes, ct := serializeAPIFuzzBodyWithSpec(bodyVal, headerCI(hdrs, "Content-Type"), method, rawBodyTemplate, protoFields)
+
+	u, uErr := url.Parse(fullURL)
+	_, isStdTransport := client.Transport.(*http.Transport)
+	canPreconnect := uErr == nil && (strings.EqualFold(u.Scheme, "http") || strings.EqualFold(u.Scheme, "https")) &&
+		(client.Transport == nil || isStdTransport)
+
+	// Snapshot pre-burst state when followup GET path is provided and safe.
+	var preStateBody string
+	followupURL := ""
+	if followupGetPath != "" && uErr == nil && sess != nil && sess.baseURL != "" {
+		if strings.HasPrefix(followupGetPath, "http://") || strings.HasPrefix(followupGetPath, "https://") {
+			followupURL = followupGetPath
+		} else if strings.HasPrefix(followupGetPath, "/") {
+			followupURL = strings.TrimRight(sess.baseURL, "/") + followupGetPath
+		}
+	}
+	snapshotState := func(target string) string {
+		if target == "" {
+			return ""
+		}
+		gReq, gErr := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if gErr != nil {
+			return ""
+		}
+		for hk, hv := range hdrs {
+			if !strings.EqualFold(hk, "Content-Length") && !strings.EqualFold(hk, "Content-Type") {
+				gReq.Header.Set(hk, hv)
+			}
+		}
+		_ = WaitTargetGuard(ctx, taskID, target)
+		gResp, doErr := client.Do(gReq)
+		if doErr != nil {
+			return ""
+		}
+		b, _, _ := readBoundedHTTPBody(gResp, 32768, 200*time.Millisecond)
+		_ = gResp.Body.Close()
+		if 200 <= gResp.StatusCode && gResp.StatusCode < 300 {
+			return string(b)
+		}
+		return ""
+	}
+	if followupURL != "" {
+		preStateBody = snapshotState(followupURL)
+	}
+
+	var preSockets []*preconnectedRaceSocket
+	if canPreconnect {
+		if taskID > 0 {
+			if verifyProxiedTargetIPs(ctx, taskID, fullURL) != nil {
+				return false, ""
+			}
+		}
+		useTLS := strings.EqualFold(u.Scheme, "https")
+		hostPort := u.Host
+		if p := u.Port(); p != "" {
+			hostPort = net.JoinHostPort(u.Hostname(), p)
+		} else if useTLS {
+			hostPort = net.JoinHostPort(u.Hostname(), "443")
+		} else {
+			hostPort = net.JoinHostPort(u.Hostname(), "80")
+		}
+		var (
+			dialer        *net.Dialer
+			parsedProxy   *url.URL
+			proxyHostPort string
+			dErr          error
+		)
+		if taskID > 0 || proxyURL != "" {
+			dialer, parsedProxy, proxyHostPort, dErr = newScopeControlledDialer(taskID, 5*time.Second, proxyURL)
+		} else {
+			dialer = &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
+		}
+		if dErr == nil {
+			sockCh := make(chan *preconnectedRaceSocket, burstN)
+			var dialWG sync.WaitGroup
+			for i := 0; i < burstN; i++ {
+				dialWG.Add(1)
+				go func() {
+					defer dialWG.Done()
+					var c net.Conn
+					var err error
+					if proxyHostPort != "" {
+						c, err = dialer.DialContext(ctx, "tcp", proxyHostPort)
+						if err != nil {
+							return
+						}
+						_ = c.SetDeadline(time.Now().Add(8 * time.Second))
+						isSocks := parsedProxy != nil && strings.HasPrefix(strings.ToLower(parsedProxy.Scheme), "socks")
+						if isSocks {
+							if dialSOCKS5Tunnel(c, u.Hostname(), portOfHostPort(hostPort, useTLS), parsedProxy.User) != nil {
+								_ = c.Close()
+								return
+							}
+						} else {
+							var cb bytes.Buffer
+							cb.WriteString(fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", hostPort, hostPort))
+							if parsedProxy != nil && parsedProxy.User != nil {
+								pw, _ := parsedProxy.User.Password()
+								cred := base64.StdEncoding.EncodeToString([]byte(parsedProxy.User.Username() + ":" + pw))
+								cb.WriteString("Proxy-Authorization: Basic " + cred + "\r\n")
+							}
+							cb.WriteString("\r\n")
+							if _, werr := c.Write(cb.Bytes()); werr != nil {
+								_ = c.Close()
+								return
+							}
+							sl, rerr := bufio.NewReader(c).ReadString('\n')
+							if rerr != nil || !strings.Contains(sl, " 200 ") {
+								_ = c.Close()
+								return
+							}
+						}
+						if useTLS {
+							tlsCfg := &tls.Config{
+								ServerName:         u.Hostname(),
+								MinVersion:         tls.VersionTLS12,
+								NextProtos:         []string{"h2", "http/1.1"},
+								InsecureSkipVerify: proxyURL != "" || insecureTLS,
+							}
+							tc := tls.Client(c, tlsCfg)
+							if tc.HandshakeContext(ctx) != nil {
+								_ = c.Close()
+								return
+							}
+							sockCh <- &preconnectedRaceSocket{
+								conn: tc,
+								h2:   tc.ConnectionState().NegotiatedProtocol == "h2",
+							}
+							return
+						}
+						sockCh <- &preconnectedRaceSocket{conn: c}
+						return
+					}
+					if useTLS {
+						tc, err := tls.DialWithDialer(dialer, "tcp", hostPort, &tls.Config{
+							ServerName:         u.Hostname(),
+							MinVersion:         tls.VersionTLS12,
+							NextProtos:         []string{"h2", "http/1.1"},
+							InsecureSkipVerify: insecureTLS,
+						})
+						if err != nil {
+							return
+						}
+						sockCh <- &preconnectedRaceSocket{
+							conn: tc,
+							h2:   tc.ConnectionState().NegotiatedProtocol == "h2",
+						}
+						return
+					}
+					c, err = dialer.DialContext(ctx, "tcp", hostPort)
+					if err != nil {
+						return
+					}
+					sockCh <- &preconnectedRaceSocket{conn: c}
+				}()
+			}
+			dialWG.Wait()
+			close(sockCh)
+			for s := range sockCh {
+				preSockets = append(preSockets, s)
+			}
+		}
+		if len(preSockets) < 2 {
+			for _, s := range preSockets {
+				_ = s.conn.Close()
+			}
+			preSockets = nil
+		}
+	}
+
+	buildRawHTTP1Request := func() []byte {
+		reqPath := u.RequestURI()
+		if reqPath == "" {
+			reqPath = "/"
+		}
+		var reqBuf bytes.Buffer
+		reqBuf.WriteString(fmt.Sprintf("%s %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n", method, reqPath, u.Host))
+		hasCT := false
+		hasCookie := false
+		for hk, hv := range hdrs {
+			if strings.ContainsAny(hk, "\r\n\x00") || strings.ContainsAny(hv, "\r\n\x00") {
+				continue
+			}
+			lk := strings.ToLower(strings.TrimSpace(hk))
+			if lk == "host" || lk == "connection" || lk == "content-length" {
+				continue
+			}
+			if lk == "content-type" {
+				hasCT = true
+			}
+			if lk == "cookie" {
+				hasCookie = true
+			}
+			reqBuf.WriteString(fmt.Sprintf("%s: %s\r\n", hk, hv))
+		}
+		if !hasCookie && client.Jar != nil {
+			if cks := client.Jar.Cookies(u); len(cks) > 0 {
+				parts := make([]string, 0, len(cks))
+				for _, ck := range cks {
+					parts = append(parts, ck.Name+"="+ck.Value)
+				}
+				reqBuf.WriteString("Cookie: " + strings.Join(parts, "; ") + "\r\n")
+			}
+		}
+		if len(bodyBytes) > 0 && ct != "" && !hasCT {
+			reqBuf.WriteString("Content-Type: " + ct + "\r\n")
+		}
+		if len(bodyBytes) > 0 || method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
+			reqBuf.WriteString(fmt.Sprintf("Content-Length: %d\r\n", len(bodyBytes)))
+		}
+		reqBuf.WriteString("\r\n")
+		reqBuf.Write(bodyBytes)
+		return reqBuf.Bytes()
+	}
+
+	var (
+		readyWG sync.WaitGroup
+		doneWG  sync.WaitGroup
+		ok2xx   atomic.Int32
+		resMu   sync.Mutex
+		shapes  = map[string]bool{}
+		idsSeen = map[string]bool{}
+	)
+	startCh := make(chan struct{})
+	recordBurstResp := func(status int, b []byte) {
+		if status < 200 || status >= 300 {
+			return
+		}
+		bodyStr := string(b)
+		if isSoftRejectAPIBody(bodyStr) {
+			return
+		}
+		ok2xx.Add(1)
+		norm := normalizeAPIFuzzBodyDiff(bodyStr)
+		vars := extractResponseResourceVars(bodyStr)
+		resMu.Lock()
+		if norm != "" {
+			shapes[norm] = true
+		}
+		for _, v := range vars {
+			if v != "" {
+				idsSeen[v] = true
+			}
+		}
+		resMu.Unlock()
+	}
+
+	if len(preSockets) >= 2 {
+		var rawReq []byte
+		_ = WaitTargetGuard(ctx, taskID, fullURL)
+		for _, ps := range preSockets {
+			sock := ps
+			if !sock.h2 && rawReq == nil {
+				rawReq = buildRawHTTP1Request()
+			}
+			readyWG.Add(1)
+			doneWG.Add(1)
+			go func() {
+				defer doneWG.Done()
+				defer sock.conn.Close()
+				_ = sock.conn.SetDeadline(time.Now().Add(10 * time.Second))
+				if sock.h2 {
+					var once sync.Once
+					tr := &http.Transport{
+						ForceAttemptHTTP2: true,
+						DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+							var c net.Conn
+							once.Do(func() { c = sock.conn })
+							if c == nil {
+								return nil, fmt.Errorf("single-shot race socket consumed")
+							}
+							return c, nil
+						},
+					}
+					defer tr.CloseIdleConnections()
+					h2Cli := &http.Client{Transport: tr, Timeout: 10 * time.Second, Jar: client.Jar}
+					req, rerr := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(bodyBytes))
+					if rerr != nil {
+						readyWG.Done()
+						return
+					}
+					for hk, hv := range hdrs {
+						req.Header.Set(hk, hv)
+					}
+					if len(bodyBytes) > 0 && ct != "" && req.Header.Get("Content-Type") == "" {
+						req.Header.Set("Content-Type", ct)
+					}
+					readyWG.Done()
+					<-startCh
+					resp, err := h2Cli.Do(req)
+					if err != nil {
+						return
+					}
+					b, _, _ := readBoundedHTTPBody(resp, 8192, 200*time.Millisecond)
+					_ = resp.Body.Close()
+					recordBurstResp(resp.StatusCode, b)
+					return
+				}
+				// HTTP/1.1 last-byte synchronization over pre-connected socket
+				if len(rawReq) > 1 {
+					if _, werr := sock.conn.Write(rawReq[:len(rawReq)-1]); werr != nil {
+						readyWG.Done()
+						return
+					}
+				}
+				readyWG.Done()
+				<-startCh
+				if len(rawReq) > 0 {
+					tail := rawReq[len(rawReq)-1:]
+					if _, werr := sock.conn.Write(tail); werr != nil {
+						return
+					}
+				}
+				reqStub, _ := http.NewRequestWithContext(ctx, method, fullURL, nil)
+				resp, rerr := http.ReadResponse(bufio.NewReader(sock.conn), reqStub)
+				if rerr != nil {
+					return
+				}
+				b, _, _ := readBoundedHTTPBody(resp, 8192, 200*time.Millisecond)
+				_ = resp.Body.Close()
+				recordBurstResp(resp.StatusCode, b)
+			}()
+		}
+		readyWG.Wait()
+		close(startCh)
+		doneWG.Wait()
+	} else {
+		for i := 0; i < burstN; i++ {
+			readyWG.Add(1)
+			doneWG.Add(1)
+			go func() {
+				defer doneWG.Done()
+				req, err := http.NewRequestWithContext(ctx, method, fullURL, bytes.NewReader(bodyBytes))
+				if err != nil {
+					readyWG.Done()
+					return
+				}
+				for hk, hv := range hdrs {
+					req.Header.Set(hk, hv)
+				}
+				if len(bodyBytes) > 0 && ct != "" && req.Header.Get("Content-Type") == "" {
+					req.Header.Set("Content-Type", ct)
+				}
+				readyWG.Done()
+				<-startCh
+				_ = WaitTargetGuard(ctx, taskID, fullURL)
+				resp, err := client.Do(req)
+				if err != nil {
+					return
+				}
+				b, _, _ := readBoundedHTTPBody(resp, 8192, 200*time.Millisecond)
+				_ = resp.Body.Close()
+				recordBurstResp(resp.StatusCode, b)
+			}()
+		}
+		readyWG.Wait()
+		close(startCh)
+		doneWG.Wait()
+	}
+
+	okCount := int(ok2xx.Load())
+	if okCount < 2 {
+		return false, ""
+	}
+	postDelta := ""
+	if followupURL != "" {
+		if postStateBody := snapshotState(followupURL); postStateBody != "" && preStateBody != "" {
+			if normalizeAPIFuzzBodyDiff(postStateBody) != normalizeAPIFuzzBodyDiff(preStateBody) {
+				postDelta = "|state_changed=true"
+			} else {
+				postDelta = "|state_changed=false"
+			}
+		}
+	}
+	resMu.Lock()
+	uniqShapes := len(shapes)
+	uniqIDs := len(idsSeen)
+	resMu.Unlock()
+	totalSock := len(preSockets)
+	if totalSock == 0 {
+		totalSock = burstN
+	}
+	return true, fmt.Sprintf("sockets=%d_ok2xx=%d_shapes=%d_ids=%d%s", totalSock, okCount, uniqShapes, uniqIDs, postDelta)
 }
 
 func portOfHostPort(hostPort string, useTLS bool) uint16 {

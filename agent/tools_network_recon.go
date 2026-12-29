@@ -1,29 +1,134 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+func effectiveProxyForRecon(explicitProxy string) string {
+	if p := strings.TrimSpace(explicitProxy); p != "" {
+		return p
+	}
+	for _, k := range []string{"ALL_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "all_proxy", "https_proxy", "http_proxy"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func newProxiedDNSResolver(explicitProxy string, perQueryTimeout time.Duration) *net.Resolver {
+	rawProxy := effectiveProxyForRecon(explicitProxy)
+	if rawProxy == "" {
+		return net.DefaultResolver
+	}
+	if !strings.Contains(rawProxy, "://") {
+		rawProxy = "http://" + rawProxy
+	}
+	pu, proxyHostPort, _, err := resolveProxyAllowEndpoints(rawProxy)
+	if err != nil || pu == nil || proxyHostPort == "" {
+		return net.DefaultResolver
+	}
+	dnsTarget := strings.TrimSpace(os.Getenv("ARTEX_REMOTE_DNS"))
+	if dnsTarget == "" {
+		if snap := config.Snapshot(); snap != nil {
+			dnsTarget = strings.TrimSpace(snap.Config.Egress.Transparent.RemoteDNS)
+		}
+	}
+	if dnsTarget == "" {
+		dnsTarget = "1.1.1.1:53"
+	}
+	if _, _, serr := net.SplitHostPort(dnsTarget); serr != nil {
+		dnsTarget = net.JoinHostPort(dnsTarget, "53")
+	}
+	dnsHost, dnsPortStr, _ := net.SplitHostPort(dnsTarget)
+	dnsPortNum, _ := strconv.Atoi(dnsPortStr)
+	if dnsPortNum <= 0 || dnsPortNum > 65535 {
+		dnsPortNum = 53
+	}
+	if perQueryTimeout <= 0 {
+		perQueryTimeout = 4 * time.Second
+	}
+	scheme := strings.ToLower(pu.Scheme)
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(dctx context.Context, _, _ string) (net.Conn, error) {
+			dialer := &net.Dialer{Timeout: perQueryTimeout}
+			conn, derr := dialer.DialContext(dctx, "tcp", proxyHostPort)
+			if derr != nil {
+				return nil, derr
+			}
+			if dl, ok := dctx.Deadline(); ok {
+				_ = conn.SetDeadline(dl)
+			} else {
+				_ = conn.SetDeadline(time.Now().Add(perQueryTimeout))
+			}
+			switch scheme {
+			case "socks5", "socks5h":
+				if serr := dialSOCKS5Tunnel(conn, dnsHost, uint16(dnsPortNum), pu.User); serr != nil {
+					_ = conn.Close()
+					return nil, serr
+				}
+				return conn, nil
+			case "http", "https":
+				var hdr strings.Builder
+				fmt.Fprintf(&hdr, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", dnsTarget, dnsTarget)
+				if pu.User != nil {
+					pw, _ := pu.User.Password()
+					cred := base64.StdEncoding.EncodeToString([]byte(pu.User.Username() + ":" + pw))
+					fmt.Fprintf(&hdr, "Proxy-Authorization: Basic %s\r\n", cred)
+				}
+				hdr.WriteString("\r\n")
+				if _, werr := io.WriteString(conn, hdr.String()); werr != nil {
+					_ = conn.Close()
+					return nil, werr
+				}
+				br := bufio.NewReader(conn)
+				statusLine, rerr := br.ReadString('\n')
+				if rerr != nil || !strings.Contains(statusLine, " 200") {
+					_ = conn.Close()
+					return nil, fmt.Errorf("HTTP CONNECT DNS tunnel failed: %v (%s)", rerr, strings.TrimSpace(statusLine))
+				}
+				for {
+					ln, lerr := br.ReadString('\n')
+					if lerr != nil || ln == "\r\n" || ln == "\n" {
+						break
+					}
+				}
+				return conn, nil
+			default:
+				_ = conn.Close()
+				return nil, fmt.Errorf("unsupported DNS proxy scheme %q", scheme)
+			}
+		},
+	}
+}
 
 // 1. tls_inspect — Scoped TLS Certificate, SANs, Cipher & ALPN Inspector
 func (t *ToolSet) tlsInspect() actool.CoreTool {
@@ -31,8 +136,8 @@ func (t *ToolSet) tlsInspect() actool.CoreTool {
 		"tls_inspect",
 		"【作用域受控 TLS/SAN 证书与协议勘测】对目标 host:port 或 HTTPS URL 发起安全 TLS 握手，提取证书 Subject/Issuer/有效期/DNS SANs（自动发现同域子域名 SANs）、ALPN（h2/http/1.1/grpc）、TLS 版本及弱加密套件提示。严格受 checkTaskScope 与 SSRF IP 策略约束。",
 		obj(map[string]any{
-			"target":              str("目标 URL 或 host[:port]（如 https://api.target.com 或 target.com:8443）"),
-			"server_name":         str("可选：自定义 SNI ServerName"),
+			"target":               str("目标 URL 或 host[:port]（如 https://api.target.com 或 target.com:8443）"),
+			"server_name":          str("可选：自定义 SNI ServerName"),
 			"insecure_skip_verify": boolp("可选：跳过证书链校验以便分析自签名/过期证书（默认 true）"),
 		}, "target"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -48,9 +153,11 @@ func (t *ToolSet) tlsInspect() actool.CoreTool {
 			if err != nil {
 				return toolErrorf("%v", err), nil
 			}
-			if allowed, reason := t.authorizeWebTarget(ctx, probeURL); !allowed {
-				return toolError("【范围安全拦截】" + reason), nil
+			relSlot, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, probeURL)
+			if pErr != nil {
+				return toolError("【范围安全拦截】" + pErr.Error()), nil
 			}
+			defer relSlot()
 			if err := verifyProxiedTargetIPs(ctx, t.taskID, probeURL); err != nil {
 				return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 			}
@@ -63,15 +170,16 @@ func (t *ToolSet) tlsInspect() actool.CoreTool {
 			if a.InsecureSkipVerify != nil {
 				skipVerify = *a.InsecureSkipVerify
 			}
-			dialer, _, _, derr := newScopeControlledDialer(t.taskID, 8*time.Second, t.egressProxy)
+			dialer, _, _, derr := newScopeControlledDialer(t.taskID, t.scaledExecTimeout(ctx, 8*time.Second), t.egressProxy)
 			if derr != nil || dialer == nil {
 				return toolErrorf("安全拨号器初始化失败 (fail-closed): %v", derr), nil
 			}
-			conn, err := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, port), &tls.Config{
-				ServerName:         sni,
-				InsecureSkipVerify: skipVerify,
-				NextProtos:         []string{"h2", "http/1.1", "h3"},
-			})
+			prof := opsec.ActiveProfileForTarget(t.taskID, host)
+			tlsCfg := opsec.TLSConfigForProfile(prof, skipVerify)
+			tlsCfg.ServerName = sni
+			tlsCfg.NextProtos = []string{"h2", "http/1.1", "h3"}
+			tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+			rawConn, err := tlsDialer.DialContext(ctx, "tcp", net.JoinHostPort(host, port))
 			if err != nil {
 				fc := ClassifyFailure(0, nil, err.Error())
 				if fc.Class == FailNone {
@@ -82,6 +190,7 @@ func (t *ToolSet) tlsInspect() actool.CoreTool {
 				})
 				return toolErrorf("TLS 握手失败: %v", err), nil
 			}
+			conn := rawConn.(*tls.Conn)
 			defer conn.Close()
 
 			st := conn.ConnectionState()
@@ -175,73 +284,105 @@ func (t *ToolSet) dnsEnum() actool.CoreTool {
 					domain = u.Hostname()
 				}
 			}
-			if ok, reason := t.authorizeWebTarget(ctx, "https://"+domain); !ok {
-				return toolError("【范围安全拦截】" + reason), nil
+			relSlot, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, "https://"+domain)
+			if pErr != nil {
+				return toolError("【范围安全拦截】" + pErr.Error()), nil
 			}
+			defer relSlot()
 
-			r := net.DefaultResolver
-			resCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
+			perQueryTimeout := t.scaledExecTimeout(ctx, 4*time.Second)
+			if perQueryTimeout <= 0 {
+				perQueryTimeout = 4 * time.Second
+			}
+			r := newProxiedDNSResolver(t.egressProxy, perQueryTimeout)
+			allowInternal := config.AllowInternalTargets() || TaskScopedBountyPolicy(t.taskID).AllowPrivateLab
 
 			var ipv4, ipv6, mxs, txts, nss []string
-			if ips, err := r.LookupIPAddr(resCtx, domain); err == nil {
+			qCtx0, qCancel0 := context.WithTimeout(ctx, perQueryTimeout)
+			ips, err := r.LookupIPAddr(qCtx0, domain)
+			qCancel0()
+			if err == nil {
 				for _, ip := range ips {
 					if ip.IP.To4() != nil {
 						ipv4 = append(ipv4, ip.IP.String())
 					} else {
 						ipv6 = append(ipv6, ip.IP.String())
 					}
-					if t.as != nil && !ip.IP.IsLoopback() && !ip.IP.IsPrivate() {
+					if t.as != nil &&
+						(allowInternal || (!ip.IP.IsLoopback() && !ip.IP.IsPrivate())) &&
+						!ip.IP.IsLinkLocalUnicast() && !ip.IP.IsLinkLocalMulticast() && !ip.IP.IsUnspecified() {
 						_, _ = t.as.UpsertIP(db.UpsertIPReq{IP: ip.IP.String(), BoundDomains: []string{domain}, TaskID: t.taskID})
 					}
 				}
 			}
-			cname, _ := r.LookupCNAME(resCtx, domain)
+			qCtxC, qCancelC := context.WithTimeout(ctx, perQueryTimeout)
+			cname, _ := r.LookupCNAME(qCtxC, domain)
+			qCancelC()
 			cname = strings.TrimSuffix(cname, ".")
-			if recs, err := r.LookupMX(resCtx, domain); err == nil {
+			qCtxM, qCancelM := context.WithTimeout(ctx, perQueryTimeout)
+			if recs, err := r.LookupMX(qCtxM, domain); err == nil {
 				for _, mx := range recs {
 					mxs = append(mxs, fmt.Sprintf("%d %s", mx.Pref, strings.TrimSuffix(mx.Host, ".")))
 				}
 			}
-			if ts, err := r.LookupTXT(resCtx, domain); err == nil {
+			qCancelM()
+			qCtxT, qCancelT := context.WithTimeout(ctx, perQueryTimeout)
+			if ts, err := r.LookupTXT(qCtxT, domain); err == nil {
 				txts = append(txts, ts...)
 			}
-			if dmarc, err := r.LookupTXT(resCtx, "_dmarc."+domain); err == nil {
+			qCancelT()
+			qCtxD, qCancelD := context.WithTimeout(ctx, perQueryTimeout)
+			if dmarc, err := r.LookupTXT(qCtxD, "_dmarc."+domain); err == nil {
 				for _, d := range dmarc {
 					txts = append(txts, "DMARC: "+d)
 				}
 			}
-			if nrec, err := r.LookupNS(resCtx, domain); err == nil {
+			qCancelD()
+			qCtxN, qCancelN := context.WithTimeout(ctx, perQueryTimeout)
+			if nrec, err := r.LookupNS(qCtxN, domain); err == nil {
 				for _, n := range nrec {
 					nss = append(nss, strings.TrimSuffix(n.Host, "."))
 				}
 			}
+			qCancelN()
 
 			danglingCue := ""
 			if cname != "" && cname != domain && len(ipv4) == 0 && len(ipv6) == 0 {
 				danglingCue = fmt.Sprintf("CNAME -> %s 解析无 A/AAAA 记录，存在潜在子域接管风险", cname)
 			}
 
-			// Wildcard canary + SRV + reverse PTR enrichment
+			// Wildcard canary + SRV + reverse PTR enrichment (each with isolated per-query timeout)
 			wildcardIPs := map[string]bool{}
-			if wips, werr := r.LookupHost(resCtx, "artex-wildcard-canary-9482."+domain); werr == nil {
+			qCtxW, qCancelW := context.WithTimeout(ctx, perQueryTimeout)
+			if wips, werr := r.LookupHost(qCtxW, "artex-wildcard-canary-9482."+domain); werr == nil {
 				for _, wip := range wips {
 					wildcardIPs[wip] = true
 				}
 			}
+			qCancelW()
 			srvRecords := []string{}
 			for _, svc := range []string{"_http._tcp", "_https._tcp", "_grpc._tcp", "_ldap._tcp", "_sip._tcp"} {
-				if _, addrs, serr := r.LookupSRV(resCtx, "", "", svc+"."+domain); serr == nil {
+				if ctx.Err() != nil {
+					break
+				}
+				qCtxS, qCancelS := context.WithTimeout(ctx, perQueryTimeout)
+				if _, addrs, serr := r.LookupSRV(qCtxS, "", "", svc+"."+domain); serr == nil {
 					for _, sr := range addrs {
 						srvRecords = append(srvRecords, fmt.Sprintf("%s -> %s:%d", svc, strings.TrimSuffix(sr.Target, "."), sr.Port))
 					}
 				}
+				qCancelS()
 			}
 			ptrRecords := []string{}
 			for _, ipStr := range ipv4 {
-				if names, perr := r.LookupAddr(resCtx, ipStr); perr == nil && len(names) > 0 {
+				if ctx.Err() != nil {
+					break
+				}
+				qCtxP, qCancelP := context.WithTimeout(ctx, perQueryTimeout)
+				if names, perr := r.LookupAddr(qCtxP, ipStr); perr == nil && len(names) > 0 {
 					ptrRecords = append(ptrRecords, ipStr+" -> "+strings.TrimSuffix(names[0], "."))
 				}
+				qCancelP()
 			}
 
 			subdomains := a.Subdomains
@@ -253,7 +394,7 @@ func (t *ToolSet) dnsEnum() actool.CoreTool {
 			sem := make(chan struct{}, 24)
 			var wg sync.WaitGroup
 			for i, sub := range subdomains {
-				if i >= 500 {
+				if i >= 500 || ctx.Err() != nil {
 					break
 				}
 				sub = strings.Trim(strings.TrimSpace(sub), ".")
@@ -272,7 +413,9 @@ func (t *ToolSet) dnsEnum() actool.CoreTool {
 					defer wg.Done()
 					sem <- struct{}{}
 					defer func() { <-sem }()
-					ips, err := r.LookupHost(resCtx, targetFQDN)
+					qCtxSub, qCancelSub := context.WithTimeout(ctx, perQueryTimeout)
+					ips, err := r.LookupHost(qCtxSub, targetFQDN)
+					qCancelSub()
 					if err != nil || len(ips) == 0 {
 						return
 					}
@@ -345,6 +488,46 @@ func (t *ToolSet) vhostProbe() actool.CoreTool {
 			if err != nil {
 				return toolErrorf("构建 HTTP 客户端失败: %v", err), nil
 			}
+			prof := opsec.ActiveProfileForTarget(t.taskID, hostOfURL(a.URL))
+			var sniMu sync.Mutex
+			sniClients := make(map[string]*http.Client)
+			sniTransports := make([]*http.Transport, 0)
+			defer func() {
+				for _, tr := range sniTransports {
+					tr.CloseIdleConnections()
+				}
+			}()
+			getSNIClient := func(hostHdr string) *http.Client {
+				sniMu.Lock()
+				defer sniMu.Unlock()
+				if c, ok := sniClients[hostHdr]; ok {
+					return c
+				}
+				tr := unwrapHTTPTransport(cli.Transport)
+				if tr == nil {
+					return cli
+				}
+				trCopy := tr.Clone()
+				var rootCAs = tr.TLSClientConfig
+				tlsCfg := opsec.TLSConfigForProfile(prof, a.Insecure)
+				if rootCAs != nil && rootCAs.RootCAs != nil {
+					tlsCfg.RootCAs = rootCAs.RootCAs
+				}
+				tlsCfg.ServerName = hostHdr
+				trCopy.TLSClientConfig = tlsCfg
+				sniTransports = append(sniTransports, trCopy)
+				ua := prof.UserAgent
+				if ua == "" {
+					ua = opsec.DefaultUserAgent
+				}
+				sniCli := &http.Client{
+					Transport:     opsec.WrapBrowserHeaders(trCopy, ua),
+					Timeout:       cli.Timeout,
+					CheckRedirect: cli.CheckRedirect,
+				}
+				sniClients[hostHdr] = sniCli
+				return sniCli
+			}
 
 			probeWithHost := func(hostHdr string) (int, int, string, error) {
 				relSlot, pErr := t.preflightProgramHTTP(ctx, http.MethodGet, a.URL)
@@ -356,28 +539,24 @@ func (t *ToolSet) vhostProbe() actool.CoreTool {
 				if rerr != nil {
 					return 0, 0, "", rerr
 				}
+				for hk, hvals := range opsec.BrowserHeadersForProfile(prof) {
+					if req.Header.Get(hk) == "" && len(hvals) > 0 {
+						req.Header.Set(hk, hvals[0])
+					}
+				}
 				if hostHdr != "" {
 					req.Host = hostHdr
-					// On HTTPS targets, use a dedicated SNI-matching client clone so TLS-routed vhosts differ accurately
+					// On HTTPS targets, use a pooled SNI-matching client so TLS-routed vhosts differ accurately
 					if strings.HasPrefix(strings.ToLower(a.URL), "https://") {
-						if tr := unwrapHTTPTransport(cli.Transport); tr != nil {
-							trCopy := tr.Clone()
-							if trCopy.TLSClientConfig == nil {
-								trCopy.TLSClientConfig = &tls.Config{InsecureSkipVerify: a.Insecure}
-							} else {
-								trCopy.TLSClientConfig = trCopy.TLSClientConfig.Clone()
-							}
-							trCopy.TLSClientConfig.ServerName = hostHdr
-							sniCli := &http.Client{Transport: opsec.WrapBrowserHeaders(trCopy, opsec.DefaultUserAgent), Timeout: cli.Timeout, CheckRedirect: cli.CheckRedirect}
-							resp, derr := sniCli.Do(req)
-							if derr != nil {
-								return 0, 0, "", derr
-							}
-							b, _, _ := readBoundedHTTPBody(resp, 32768, 200*time.Millisecond)
-							_ = resp.Body.Close()
-							sum := sha256.Sum256(b)
-							return resp.StatusCode, len(b), hex.EncodeToString(sum[:8]), nil
+						sniCli := getSNIClient(hostHdr)
+						resp, derr := sniCli.Do(req)
+						if derr != nil {
+							return 0, 0, "", derr
 						}
+						b, _, _ := readBoundedHTTPBody(resp, 32768, 200*time.Millisecond)
+						_ = resp.Body.Close()
+						sum := sha256.Sum256(b)
+						return resp.StatusCode, len(b), hex.EncodeToString(sum[:8]), nil
 					}
 				}
 				resp, derr := cli.Do(req)
@@ -479,13 +658,23 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 			if err := json.Unmarshal(in, &a); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
+			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun {
+				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止主动端口与服务指纹扫描 service_fingerprint"), nil
+			}
+			if strings.HasPrefix(strings.TrimSpace(a.Host), "-") || strings.ContainsAny(a.Host, "\r\n\t \x00") {
+				return toolError("【参数安全拦截】host 包含非法字符或前导 '-'"), nil
+			}
 			targetHosts, cidrErr := expandTargetHostsBounded(a.Host, 64)
 			if cidrErr != nil {
 				return toolErrorf("%v", cidrErr), nil
 			}
 			host := targetHosts[0]
 			authorizedHosts := make([]string, 0, len(targetHosts))
+			var holdRel func()
 			for _, h := range targetHosts {
+				if strings.HasPrefix(h, "-") {
+					continue
+				}
 				probeURL := "https://" + net.JoinHostPort(h, "443")
 				if strings.Contains(a.Host, "://") {
 					_, _, u, _ := parseNetworkTarget(a.Host, "80")
@@ -493,19 +682,38 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 						probeURL = u
 					}
 				}
-				if allowed, reason := t.authorizeWebTarget(ctx, probeURL); !allowed {
+				preCtx := ctx
+				if holdRel != nil {
+					preCtx = WithProgramSlotHeld(ctx)
+				}
+				rel, pErr := t.preflightProgramHTTP(preCtx, http.MethodGet, probeURL)
+				if pErr != nil {
 					if len(targetHosts) == 1 {
-						return toolError("【范围安全拦截】" + reason), nil
+						if holdRel != nil {
+							holdRel()
+						}
+						return toolError("【范围安全拦截】" + pErr.Error()), nil
 					}
 					continue
 				}
+				if holdRel == nil {
+					holdRel = rel
+				} else {
+					rel()
+				}
 				if err := verifyProxiedTargetIPs(ctx, t.taskID, probeURL); err != nil {
 					if len(targetHosts) == 1 {
+						if holdRel != nil {
+							holdRel()
+						}
 						return toolError("【SSRF/范围安全拦截】" + err.Error()), nil
 					}
 					continue
 				}
 				authorizedHosts = append(authorizedHosts, h)
+			}
+			if holdRel != nil {
+				defer holdRel()
 			}
 			if len(authorizedHosts) == 0 {
 				return toolError("【范围安全拦截】无合法且授权的目标主机"), nil
@@ -535,12 +743,28 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 			if a.UseNmap != nil {
 				tryNmap = *a.UseNmap
 			}
+			nmapSkippedReason := ""
+			if tryNmap && len(authorizedHosts) == 1 {
+				if sErr := t.checkProgramScannerAllowed("nmap"); sErr != nil {
+					if a.UseNmap != nil && *a.UseNmap {
+						return toolError("【Program Profile 拦截】" + sErr.Error()), nil
+					}
+					nmapSkippedReason = sErr.Error()
+					tryNmap = false
+				}
+			}
 			if tryNmap && len(authorizedHosts) == 1 {
 				if nmapPath, nerr := exec.LookPath("nmap"); nerr == nil && nmapPath != "" {
+					workDir := ""
+					if strings.TrimSpace(t.runDir) != "" {
+						workDir = filepath.Clean(t.runDir)
+					}
 					if res, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
-						Program: nmapPath,
-						Args:    []string{"-sV", "-Pn", "-T4", "--version-light", "-p", strings.Join(portStrs, ","), "-oX", "-", host},
-						Timeout: 45 * time.Second,
+						Program:    nmapPath,
+						Args:       []string{"-sV", "-Pn", "-T4", "--version-light", "-p", strings.Join(portStrs, ","), "-oX", "-", "--", host},
+						WorkingDir: workDir,
+						Env:        workerBashEnv(t.taskID, t.egressProxy, t.egressCA),
+						Timeout:    t.scaledExecTimeout(ctx, 45*time.Second),
 					}); err == nil && res.ExitCode == 0 {
 						parsedSvcs := parseNmapXMLServices([]byte(res.Output))
 						for _, ps := range parsedSvcs {
@@ -568,14 +792,23 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 				pSem := make(chan struct{}, 24)
 				var pWg sync.WaitGroup
 				for _, tgtHost := range authorizedHosts {
+					if ctx.Err() != nil {
+						break
+					}
 					for _, ps := range portStrs {
+						if ctx.Err() != nil {
+							break
+						}
 						pnum, _ := strconv.Atoi(ps)
 						pWg.Add(1)
 						go func(hTarget string, portNum int) {
 							defer pWg.Done()
 							pSem <- struct{}{}
 							defer func() { <-pSem }()
-							if svc, prod, banner := probeTCPServiceBannerWithTask(t.taskID, hTarget, portNum); svc != "" {
+							if svc, prod, banner := probeTCPServiceBannerWithTaskCtx(ctx, t.taskID, t.egressProxy, hTarget, portNum); svc != "" {
+								if fb := EffectiveMaxFieldBytes(); fb > 0 && len(banner) > fb {
+									banner = truncateUTF8Bytes(banner, fb)
+								}
 								ver := extractBannerVersion(banner)
 								svcMu.Lock()
 								services = append(services, map[string]any{"host": hTarget, "port": portNum, "proto": "tcp", "service": svc, "product": prod, "version": ver, "banner": banner})
@@ -602,13 +835,22 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 				var uWg sync.WaitGroup
 				udpPorts := []int{53, 69, 123, 161, 1900}
 				for _, tgtHost := range authorizedHosts {
+					if ctx.Err() != nil {
+						break
+					}
 					for _, up := range udpPorts {
+						if ctx.Err() != nil {
+							break
+						}
 						uWg.Add(1)
 						go func(hTarget string, uPort int) {
 							defer uWg.Done()
 							uSem <- struct{}{}
 							defer func() { <-uSem }()
-							if svc, prod, banner := probeUDPServiceBannerWithTask(t.taskID, hTarget, uPort); svc != "" {
+							if svc, prod, banner := probeUDPServiceBannerWithTaskCtx(ctx, t.taskID, t.egressProxy, hTarget, uPort); svc != "" {
+								if fb := EffectiveMaxFieldBytes(); fb > 0 && len(banner) > fb {
+									banner = truncateUTF8Bytes(banner, fb)
+								}
 								udpMu.Lock()
 								services = append(services, map[string]any{"host": hTarget, "port": uPort, "proto": "udp", "service": svc, "product": prod, "banner": banner})
 								fp := CRSTechFingerprint{Target: hTarget, Tech: prod, Port: uPort, Proto: svc}
@@ -643,7 +885,7 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 					Technique: fmt.Sprintf("open_services_%d", len(services)),
 				})
 			}
-			return jsonResult(map[string]any{
+			resOut := map[string]any{
 				"host":               host,
 				"services":           services,
 				"tech_cues_and_cves": cues,
@@ -652,7 +894,11 @@ func (t *ToolSet) serviceFingerprint() actool.CoreTool {
 				"port_offset":        max(0, a.PortOffset),
 				"next_port_offset":   nextOffset,
 				"has_more":           hasMore,
-			})
+			}
+			if nmapSkippedReason != "" {
+				resOut["nmap_skipped_reason"] = nmapSkippedReason
+			}
+			return jsonResult(resOut)
 		},
 	)
 }
@@ -904,16 +1150,20 @@ func expandTargetHostsBounded(raw string, maxHosts int) ([]string, error) {
 }
 
 func probeUDPServiceBanner(host string, port int) (service, product, banner string) {
-	return probeUDPServiceBannerWithTask(0, host, port)
+	return probeUDPServiceBannerWithTaskCtx(context.Background(), 0, "", host, port)
 }
 
 func probeUDPServiceBannerWithTask(taskID int64, host string, port int) (service, product, banner string) {
+	return probeUDPServiceBannerWithTaskCtx(context.Background(), taskID, "", host, port)
+}
+
+func probeUDPServiceBannerWithTaskCtx(ctx context.Context, taskID int64, proxyURL, host string, port int) (service, product, banner string) {
 	addr := net.JoinHostPort(host, strconv.Itoa(port))
-	dialer, _, _, derr := newScopeControlledDialer(taskID, 1200*time.Millisecond, "")
+	dialer, _, _, derr := newScopeControlledDialer(taskID, 1200*time.Millisecond, proxyURL)
 	if derr != nil || dialer == nil {
 		return "", "", ""
 	}
-	conn, err := dialer.Dial("udp", addr)
+	conn, err := dialer.DialContext(ctx, "udp", addr)
 	if err != nil {
 		return "", "", ""
 	}
@@ -961,17 +1211,26 @@ func probeUDPServiceBannerWithTask(taskID int64, host string, port int) (service
 }
 
 func probeTCPServiceBanner(host string, port int) (service, product, banner string) {
-	return probeTCPServiceBannerWithTask(0, host, port)
+	return probeTCPServiceBannerWithTaskCtx(context.Background(), 0, "", host, port)
 }
 
 func probeTCPServiceBannerWithTask(taskID int64, host string, port int) (service, product, banner string) {
-	dialer, _, _, derr := newScopeControlledDialer(taskID, 1500*time.Millisecond, "")
+	return probeTCPServiceBannerWithTaskCtx(context.Background(), taskID, "", host, port)
+}
+
+func probeTCPServiceBannerWithTaskCtx(ctx context.Context, taskID int64, proxyURL, host string, port int) (service, product, banner string) {
+	dialer, _, _, derr := newScopeControlledDialer(taskID, 1500*time.Millisecond, proxyURL)
 	if derr != nil || dialer == nil {
 		return "", "", ""
 	}
 	if port == 443 || port == 6443 || port == 8443 || port == 993 || port == 995 || port == 465 {
-		tconn, terr := tls.DialWithDialer(dialer, "tcp", net.JoinHostPort(host, strconv.Itoa(port)), &tls.Config{ServerName: host, InsecureSkipVerify: true})
+		prof := opsec.ActiveProfileForTarget(taskID, host)
+		tlsCfg := opsec.TLSConfigForProfile(prof, true)
+		tlsCfg.ServerName = host
+		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsCfg}
+		rawTConn, terr := tlsDialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		if terr == nil {
+			tconn := rawTConn.(*tls.Conn)
 			defer tconn.Close()
 			_ = tconn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
 			_, _ = fmt.Fprintf(tconn, "GET / HTTP/1.0\r\nHost: %s\r\n\r\n", host)
@@ -992,7 +1251,7 @@ func probeTCPServiceBannerWithTask(taskID int64, host string, port int) (service
 			return "https", "TLS-Service", b
 		}
 	}
-	conn, err := dialer.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 	if err != nil {
 		return "", "", ""
 	}

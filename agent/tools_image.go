@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/norma/llm"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -43,7 +44,7 @@ func (t *ToolSet) VisionEnabled() bool { return t.vision }
 // resolveTaskFile resolves a path inside the task directory and additionally
 // resolves symlinks, so a link planted in the workspace cannot turn an image
 // read into an arbitrary host-file read.
-func (t *ToolSet) resolveTaskFile(p string) (string, error) {
+func (t *ToolSet) resolveTaskFile(ctx context.Context, p string) (string, error) {
 	target, err := t.codeAuditResolve(p)
 	if err != nil {
 		return "", err
@@ -70,6 +71,11 @@ func (t *ToolSet) resolveTaskFile(p string) (string, error) {
 	rel, err := filepath.Rel(realRoot, real)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 		return "", fmt.Errorf("路径必须位于任务工作目录内（含符号链接解析后）")
+	}
+	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+		if reason, blocked := pp.ValidatePath(real, t.runDir, false); blocked {
+			return "", fmt.Errorf("路径策略拦截：%s", reason)
+		}
 	}
 	info, err := os.Stat(real)
 	if err != nil || !info.Mode().IsRegular() {
@@ -108,7 +114,7 @@ func (t *ToolSet) viewImage() actool.CoreTool {
 				"description": "图片路径列表（相对任务工作目录或任务内绝对路径，1-4 张）",
 			},
 		}, "paths"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Paths []string `json:"paths"`
 			}
@@ -144,7 +150,7 @@ func (t *ToolSet) viewImage() actool.CoreTool {
 			var images []llm.ContentBlock
 			total := 0
 			for _, p := range paths {
-				real, err := t.resolveTaskFile(p)
+				real, err := t.resolveTaskFile(ctx, p)
 				if err != nil {
 					header.WriteString("- " + p + "：跳过（" + err.Error() + "）\n")
 					continue

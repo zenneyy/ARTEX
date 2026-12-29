@@ -71,6 +71,21 @@ func TestReadOutputWindowAndScope(t *testing.T) {
 	if res, _ := ts2.readOutput().Call(context.Background(), json.RawMessage(`{"file":"a.txt"}`), nil); !strings.Contains(res.Flatten(), "没有工作目录") {
 		t.Fatal("无 runDir 应报错")
 	}
+	// 7) 字节偏移回读（byte_offset + byte_limit）
+	out = call(`{"file":"output-1.txt","byte_offset":0,"byte_limit":16}`)
+	if !strings.Contains(out, "line-1") {
+		t.Fatalf("byte_offset 回读应包含 line-1: %s", out)
+	}
+	// 8) 符号链接越界拒绝（best-effort on OS supporting symlinks）
+	linkPath := filepath.Join(outDir, "escape.txt")
+	if err := os.Symlink(filepath.Join(dir, "secret.txt"), linkPath); err == nil {
+		out = call(`{"file":"escape.txt"}`)
+		if !strings.Contains(out, "越界") && !strings.Contains(out, "拒绝") && !strings.Contains(out, "PathPolicy") && !strings.Contains(out, "outside") {
+			if strings.Contains(out, "top secret") {
+				t.Fatalf("symlink escaped cmd-output confinement: %s", out)
+			}
+		}
+	}
 }
 
 // clipStr 截断字符串防止 Fatalf 里 slice panic。

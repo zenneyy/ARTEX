@@ -311,9 +311,15 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 			}
 			_ = os.Chmod(harnessPath, 0o660)
 
-			// Closed-loop live HTTP calibration + validation healing
+			// Closed-loop live HTTP calibration + validation healing across primary + SessionB + anon + PeekAuthArtifacts()
+			skippedTargets := map[string]string{}
 			if verify {
 				proxyURL := resolveSessionProxyURL(a.RouteThroughBurp)
+				mode := t.EffectiveExploitationMode()
+				var authArtifacts []CRSAuthArtifact
+				if rt := t.CRSRuntime(); rt != nil {
+					authArtifacts = rt.PeekAuthArtifacts()
+				}
 				for round := 0; round < a.MaxRepairRounds; round++ {
 					rawH, rerr := os.ReadFile(harnessPath)
 					if rerr != nil {
@@ -323,7 +329,9 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 						BaseURL        string  `json:"base_url"`
 						ViabilityScore float64 `json:"viability_score"`
 						Sessions       struct {
-							Primary string `json:"primary"`
+							Primary   string   `json:"primary"`
+							Secondary string   `json:"secondary"`
+							Roles     []string `json:"roles"`
 						} `json:"sessions"`
 						Targets []struct {
 							EndpointID      string              `json:"endpoint_id"`
@@ -342,6 +350,29 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 					if json.Unmarshal(rawH, &hDoc) != nil || hDoc.BaseURL == "" || len(hDoc.Targets) == 0 {
 						break
 					}
+					calibSeen := map[string]bool{}
+					var calibRoles []string
+					addCalibRole := func(r string) {
+						r = strings.TrimSpace(r)
+						if r != "" && !calibSeen[r] {
+							calibSeen[r] = true
+							calibRoles = append(calibRoles, r)
+						}
+					}
+					addCalibRole(hDoc.Sessions.Primary)
+					addCalibRole(hDoc.Sessions.Secondary)
+					addCalibRole(a.SessionB)
+					for _, art := range authArtifacts {
+						addCalibRole(art.PrincipalTier)
+					}
+					for _, rr := range hDoc.Sessions.Roles {
+						addCalibRole(rr)
+					}
+					addCalibRole("anon")
+					if len(calibRoles) == 0 {
+						calibRoles = []string{"default", "anon"}
+					}
+
 					base := strings.TrimRight(hDoc.BaseURL, "/")
 					var feedbacks []map[string]any
 					for _, tgt := range hDoc.Targets {
@@ -349,7 +380,8 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 							continue
 						}
 						m := strings.ToUpper(tgt.Method)
-						if t.dryRun && !isSafeHTTPMethod(m) {
+						if (t.dryRun || mode == db.ExploitationModeDryRun) && !isSafeHTTPMethod(m) {
+							skippedTargets[tgt.EndpointID] = "skipped_dry_run_unsafe_method"
 							continue
 						}
 						p := tgt.Path
@@ -368,45 +400,89 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 								fullURL = u.String()
 							}
 						}
-						if reDestructivePath.MatchString(p) {
-							continue
-						}
-						relSlot, pErr := t.preflightProgramHTTP(ctx, m, fullURL)
-						if pErr != nil {
+						if mode != db.ExploitationModeMaximumDestructive && reDestructivePath.MatchString(p) && !isSafeHTTPMethod(m) {
+							skippedTargets[tgt.EndpointID] = "skipped_destructive_path"
 							continue
 						}
 						if verifyProxiedTargetIPs(ctx, t.taskID, fullURL) != nil {
-							relSlot()
+							skippedTargets[tgt.EndpointID] = "blocked_ssrf_or_scope"
 							continue
 						}
 						bodyBytes, resolvedCT := serializeAPIFuzzBodyWithSpec(tgt.Body, headerCI(tgt.Headers, "Content-Type"), m, tgt.RawBodyTemplate, tgt.ProtoFields)
-						req, err := http.NewRequestWithContext(ctx, m, fullURL, bytes.NewReader(bodyBytes))
-						if err != nil {
+
+						var bestFB map[string]any
+						for _, role := range calibRoles {
+							relSlot, pErr := t.preflightProgramHTTP(ctx, m, fullURL)
+							if pErr != nil {
+								skippedTargets[tgt.EndpointID] = "preflight_blocked: " + pErr.Error()
+								break
+							}
+							req, err := http.NewRequestWithContext(ctx, m, fullURL, bytes.NewReader(bodyBytes))
+							if err != nil {
+								relSlot()
+								continue
+							}
+							var cli *http.Client
+							if strings.EqualFold(role, "anon") {
+								for hk, hv := range tgt.Headers {
+									if strings.EqualFold(hk, "Authorization") || strings.EqualFold(hk, "Cookie") {
+										continue
+									}
+									req.Header.Set(hk, hv)
+								}
+								c, cerr := t.buildHTTPClient(nil, false, false, 10*time.Second)
+								if cerr != nil {
+									relSlot()
+									continue
+								}
+								cli = c
+							} else {
+								state := getTaskSessionClientForRun(t.taskID, t.runDir, role, 10*time.Second, proxyURL)
+								prepareSessionHTTPRequest(req, state, tgt.Headers, false)
+								for _, art := range authArtifacts {
+									if art.Header != "" && art.Value != "" && (strings.EqualFold(art.PrincipalTier, role) || (role == hDoc.Sessions.Primary && art.PrincipalTier == "")) {
+										if req.Header.Get(art.Header) == "" {
+											req.Header.Set(art.Header, art.Value)
+										}
+									}
+								}
+								state.mu.Lock()
+								c := *state.client
+								state.mu.Unlock()
+								c.Timeout = 10 * time.Second
+								cli = &c
+							}
+							if len(bodyBytes) > 0 && resolvedCT != "" && (strings.HasPrefix(resolvedCT, "multipart/form-data;") || req.Header.Get("Content-Type") == "") {
+								req.Header.Set("Content-Type", resolvedCT)
+							}
+							resp, doErr := cli.Do(req)
 							relSlot()
-							continue
+							if doErr != nil {
+								continue
+							}
+							rawB, _, _ := readBoundedHTTPBody(resp, 8192, 200*time.Millisecond)
+							_ = resp.Body.Close()
+							fb := map[string]any{
+								"endpoint_id":  tgt.EndpointID,
+								"status":       resp.StatusCode,
+								"headers":      anonymizeResponseHeaders(resp.Header),
+								"body_excerpt": config.RedactSecrets(string(rawB)),
+								"role":         role,
+							}
+							if bestFB == nil || (200 <= resp.StatusCode && resp.StatusCode < 300) {
+								bestFB = fb
+							}
+							if 200 <= resp.StatusCode && resp.StatusCode < 300 {
+								delete(skippedTargets, tgt.EndpointID)
+								break
+							}
+							if resp.StatusCode != 401 && resp.StatusCode != 403 {
+								break
+							}
 						}
-						state := getTaskSessionClientForRun(t.taskID, t.runDir, hDoc.Sessions.Primary, 10*time.Second, proxyURL)
-						prepareSessionHTTPRequest(req, state, tgt.Headers, false)
-						if len(bodyBytes) > 0 && resolvedCT != "" && (strings.HasPrefix(resolvedCT, "multipart/form-data;") || req.Header.Get("Content-Type") == "") {
-							req.Header.Set("Content-Type", resolvedCT)
+						if bestFB != nil {
+							feedbacks = append(feedbacks, bestFB)
 						}
-						state.mu.Lock()
-						cli := *state.client
-						state.mu.Unlock()
-						cli.Timeout = 10 * time.Second
-						resp, doErr := cli.Do(req)
-						relSlot()
-						if doErr != nil {
-							continue
-						}
-						rawB, _, _ := readBoundedHTTPBody(resp, 8192, 200*time.Millisecond)
-						_ = resp.Body.Close()
-						feedbacks = append(feedbacks, map[string]any{
-							"endpoint_id":  tgt.EndpointID,
-							"status":       resp.StatusCode,
-							"headers":      anonymizeResponseHeaders(resp.Header),
-							"body_excerpt": config.RedactSecrets(string(rawB)),
-						})
 					}
 					if len(feedbacks) == 0 {
 						break
@@ -428,7 +504,7 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 			}
 			var summary map[string]any
 			if json.Unmarshal(finalH, &summary) == nil {
-				return jsonResult(map[string]any{
+				res := map[string]any{
 					"status":               "ok",
 					"harness_path":         harnessPath,
 					"base_url":             summary["base_url"],
@@ -436,7 +512,11 @@ func (t *ToolSet) apiSynthesizeViableHarness() actool.CoreTool {
 					"viability_score":      summary["viability_score"],
 					"repaired_constraints": summary["repaired_constraints"],
 					"target_count":         len(asSlice(summary["targets"])),
-				})
+				}
+				if len(skippedTargets) > 0 {
+					res["skipped_endpoints"] = skippedTargets
+				}
+				return jsonResult(res)
 			}
 			return jsonResult(map[string]any{"status": "ok", "harness_path": harnessPath})
 		},
@@ -536,11 +616,11 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 			"harness_path":       str("api_synthesize_viable_harness 生成的 api_harness.json 路径"),
 			"base_url":           str("可选：覆盖目标基础 URL"),
 			"session_id":         str("可选：自定义会话 ID（默认自动生成）"),
-			"max_requests":       intp("最大请求总预算（默认 300）"),
-			"max_time":           intp("最大持续运行秒数（默认 300）"),
-			"plateau_timeout":    intp("连续无新响应 AST 覆盖停滞触发秒数（默认 45）"),
-			"workers":            intp("并发 HTTP 执行协程数（默认 4，上限 16）"),
-			"rps_limit":          intp("每秒请求速率上限 RPS（默认 10）"),
+			"max_requests":       intp("最大请求总预算（0 或 <=0 表示无上限，默认 0）"),
+			"max_time":           intp("最大持续运行秒数（默认随能力档位/隐匿策略自适应）"),
+			"plateau_timeout":    intp("连续无新响应 AST 覆盖停滞触发秒数（默认 60）"),
+			"workers":            intp("并发 HTTP 执行协程数（默认按 resource.Detect() CPU 核数自适应）"),
+			"rps_limit":          intp("每秒请求速率上限 RPS（0 表示不限速；默认随 Program/Stealth 策略）"),
 			"allow_destructive":  boolp("是否允许访问敏感退出/账务端点（默认 false）"),
 			"route_through_burp": boolp("是否经过 Burp Proxy 记录流量（默认跟随配置）"),
 		}, "harness_path"),
@@ -585,6 +665,10 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 				}
 			}
 
+			workers := a.Workers
+			if workers <= 0 {
+				workers = resolveAPIFuzzDefaultWorkers()
+			}
 			tel, err := t.APIFuzzMgr().StartSession(
 				daemonCtx,
 				APIFuzzStartRequest{
@@ -596,7 +680,7 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 					MaxRequests:      a.MaxRequests,
 					MaxTimeSec:       a.MaxTime,
 					PlateauSec:       a.PlateauTimeout,
-					Workers:          a.Workers,
+					Workers:          workers,
 					RPSLimit:         float64(a.RPSLimit),
 					DryRun:           t.dryRun || mode == db.ExploitationModeDryRun,
 					RouteThroughBurp: a.RouteThroughBurp,
@@ -643,7 +727,7 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 					MaxRequests:      a.MaxRequests,
 					MaxTimeSec:       a.MaxTime,
 					PlateauSec:       a.PlateauTimeout,
-					Workers:          a.Workers,
+					Workers:          workers,
 					RPSLimit:         float64(a.RPSLimit),
 					DryRun:           t.dryRun || mode == db.ExploitationModeDryRun,
 					AllowDestructive: allowDestructive,
@@ -810,6 +894,7 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 			}
 			proxyURL := resolveSessionProxyURL(a.RouteThroughBurp)
 			authFn := t.buildAPIFuzzAuthFunc()
+			oastFn := t.buildAPIFuzzOASTFunc()
 			mode := t.EffectiveExploitationMode()
 			dryRunMode := t.dryRun || mode == db.ExploitationModeDryRun
 
@@ -821,200 +906,325 @@ func (t *ToolSet) apiFuzzTriageAnomaly() actool.CoreTool {
 				confirmed := false
 				skippedReason := ""
 				replayStatuses := make([]int, 0, 2)
-				switch anom.OracleType {
-				case "oast_ssrf", "xxe_oob":
-					// OAST callbacks already proved out-of-band execution once; mark verified.
-					confirmed = true
-				default:
-					if dryRunMode && !isSafeHTTPMethod(anom.Method) {
-						skippedReason = "skipped_dry_run_unsafe_method"
-					} else {
-						passCount := 0
-					for r := 0; r < 2; r++ {
-						if (anom.OracleType == "websocket_cswsh" || anom.OracleType == "ws_cswsh_handshake") &&
-							(strings.HasPrefix(strings.ToLower(anom.URL), "ws://") || strings.HasPrefix(strings.ToLower(anom.URL), "wss://")) {
-							wsRes := t.APIFuzzMgr().executeWebSocketProbe(ctx, &managedAPIFuzzSession{
-								taskID:   t.taskID,
-								proxyURL: proxyURL,
-								authFn:   authFn,
-							}, apiBrainProbe{
-								ProbeID:    fmt.Sprintf("triage_%s_%d", anom.ID, r),
-								EndpointID: anom.EndpointID,
-								Method:     "GET",
-								Headers:    anom.RequestHeaders,
-								Body:       anom.RequestBody,
-								OracleHint: "ws_cswsh_handshake",
-							}, anom.URL, anom.RequestBody, func(reason string) map[string]any {
-								return map[string]any{"status": 0, "error": reason}
-							})
-							stWS, _ := wsRes["status"].(int)
-							replayStatuses = append(replayStatuses, stWS)
-							if stWS == http.StatusSwitchingProtocols || (stWS > 0 && stWS == anom.Status) {
-								passCount++
+				if dryRunMode && !isSafeHTTPMethod(anom.Method) {
+					skippedReason = "skipped_dry_run_unsafe_method"
+				} else if mode != db.ExploitationModeMaximumDestructive && reDestructivePath.MatchString(anom.Path) && !isSafeHTTPMethod(anom.Method) {
+					skippedReason = "skipped_destructive_path"
+				} else {
+					switch anom.OracleType {
+					case "oast_ssrf", "xxe_oob":
+						// Require real OAST correlation before marking oast_ssrf / xxe_oob confirmed.
+						cbURL, pollFn := oastFn(ctx, "triage-"+anom.ID)
+						if cbURL != "" && pollFn != nil {
+							targetURL := anom.URL
+							if anom.OASTCallbackURL != "" {
+								targetURL = strings.ReplaceAll(targetURL, anom.OASTCallbackURL, cbURL)
+								targetURL = strings.ReplaceAll(targetURL, url.QueryEscape(anom.OASTCallbackURL), url.QueryEscape(cbURL))
 							}
-							continue
-						}
-						allowed, rel, _ := authFn(ctx, anom.Method, anom.URL)
-						if !allowed {
-							if rel != nil {
-								rel()
-							}
-							break
-						}
-						bodyBytes, resolvedCT := serializeAPIFuzzBodyWithSpec(anom.RequestBody, headerCI(anom.RequestHeaders, "Content-Type"), anom.Method, anom.RawBodyTemplate, anom.ProtoFields)
-						req, rerr := http.NewRequestWithContext(ctx, anom.Method, anom.URL, bytes.NewReader(bodyBytes))
-						if rerr != nil {
-							if rel != nil {
-								rel()
-							}
-							break
-						}
-						role := anom.SessionRole
-						var cli *http.Client
-						if role == "anon" {
+							targetURL = strings.ReplaceAll(targetURL, "__OAST_URL__", url.QueryEscape(cbURL))
+
+							reqHeaders := make(map[string]string, len(anom.RequestHeaders))
 							for hk, hv := range anom.RequestHeaders {
-								if strings.EqualFold(hk, "Authorization") || strings.EqualFold(hk, "Cookie") {
-									continue
+								if anom.OASTCallbackURL != "" {
+									hv = strings.ReplaceAll(hv, anom.OASTCallbackURL, cbURL)
 								}
-								req.Header.Set(hk, hv)
+								hv = strings.ReplaceAll(hv, "__OAST_URL__", cbURL)
+								reqHeaders[hk] = hv
 							}
-							var cerr error
-							cli, cerr = t.buildHTTPClient(nil, false, false, 12*time.Second)
-							if cerr != nil {
+							reqBody := anom.RequestBody
+							if reqBody != nil && (anom.OASTCallbackURL != "" || bytes.Contains([]byte(fmt.Sprintf("%v", reqBody)), []byte("__OAST_URL__"))) {
+								if rawB, merr := json.Marshal(reqBody); merr == nil {
+									repB := rawB
+									if anom.OASTCallbackURL != "" {
+										repB = bytes.ReplaceAll(repB, []byte(anom.OASTCallbackURL), []byte(cbURL))
+									}
+									repB = bytes.ReplaceAll(repB, []byte("__OAST_URL__"), []byte(cbURL))
+									var updatedBody any
+									if json.Unmarshal(repB, &updatedBody) == nil {
+										reqBody = updatedBody
+									}
+								}
+							}
+							allowed, rel, reason := authFn(ctx, anom.Method, targetURL)
+							if !allowed {
 								if rel != nil {
 									rel()
 								}
-								break
-							}
-						} else {
-							st := getTaskSessionClientForRun(t.taskID, t.runDir, role, 12*time.Second, proxyURL)
-							prepareSessionHTTPRequest(req, st, anom.RequestHeaders, false)
-							if rt := t.CRSRuntime(); rt != nil {
-								for _, art := range rt.PeekAuthArtifacts() {
-									if art.Header != "" && art.Value != "" && strings.EqualFold(art.PrincipalTier, role) {
-										if req.Header.Get(art.Header) == "" {
-											req.Header.Set(art.Header, art.Value)
+								skippedReason = "blocked_by_scope_or_roe"
+								if reason != "" {
+									skippedReason += ": " + reason
+								}
+							} else {
+								bodyBytes, resolvedCT := serializeAPIFuzzBodyWithSpec(reqBody, headerCI(reqHeaders, "Content-Type"), anom.Method, anom.RawBodyTemplate, anom.ProtoFields)
+								req, rerr := http.NewRequestWithContext(ctx, anom.Method, targetURL, bytes.NewReader(bodyBytes))
+								if rerr != nil {
+									if rel != nil {
+										rel()
+									}
+									skippedReason = "invalid_request: " + rerr.Error()
+								} else {
+									var cli *http.Client
+									var cerr error
+									if anom.SessionRole == "anon" {
+										for hk, hv := range reqHeaders {
+											if strings.EqualFold(hk, "Authorization") || strings.EqualFold(hk, "Cookie") {
+												continue
+											}
+											req.Header.Set(hk, hv)
+										}
+										cli, cerr = t.buildHTTPClient(nil, false, false, 12*time.Second)
+									} else {
+										st := getTaskSessionClientForRun(t.taskID, t.runDir, anom.SessionRole, 12*time.Second, proxyURL)
+										prepareSessionHTTPRequest(req, st, reqHeaders, false)
+										if rt := t.CRSRuntime(); rt != nil {
+											for _, art := range rt.PeekAuthArtifacts() {
+												if art.Header != "" && art.Value != "" && strings.EqualFold(art.PrincipalTier, anom.SessionRole) {
+													if req.Header.Get(art.Header) == "" {
+														req.Header.Set(art.Header, art.Value)
+													}
+												}
+											}
+										}
+										st.mu.Lock()
+										c := *st.client
+										st.mu.Unlock()
+										cli = &c
+									}
+									if cerr != nil {
+										if rel != nil {
+											rel()
+										}
+										skippedReason = "http_client_error: " + cerr.Error()
+									} else {
+										if len(bodyBytes) > 0 && resolvedCT != "" && (strings.HasPrefix(resolvedCT, "multipart/form-data;") || req.Header.Get("Content-Type") == "") {
+											req.Header.Set("Content-Type", resolvedCT)
+										}
+										_ = WaitTargetGuard(ctx, t.taskID, targetURL)
+										resp, derr := cli.Do(req)
+										if rel != nil {
+											rel()
+										}
+										if derr != nil {
+											skippedReason = "request_failed: " + derr.Error()
+										} else {
+											_, _, _ = readBoundedHTTPBody(resp, 8192, 200*time.Millisecond)
+											_ = resp.Body.Close()
+											replayStatuses = append(replayStatuses, resp.StatusCode)
+											if pollFn(1500 * time.Millisecond) {
+												confirmed = true
+											} else {
+												skippedReason = "oast_callback_not_observed"
+											}
 										}
 									}
 								}
 							}
-							st.mu.Lock()
-							c := *st.client
-							st.mu.Unlock()
-							cli = &c
+						} else if anom.OASTCorrelated && anom.OASTCallbackURL != "" && strings.Contains(anom.Evidence, "oob_") {
+							confirmed = true
+						} else {
+							skippedReason = "oast_correlation_missing"
 						}
-						if len(bodyBytes) > 0 && resolvedCT != "" && (strings.HasPrefix(resolvedCT, "multipart/form-data;") || req.Header.Get("Content-Type") == "") {
-							req.Header.Set("Content-Type", resolvedCT)
-						}
-						t0Replay := time.Now()
-						resp, derr := cli.Do(req)
-						if rel != nil {
-							rel()
-						}
-						if derr != nil {
-							break
-						}
-						replayDur := time.Since(t0Replay)
-						rb, _, _ := readBoundedHTTPBody(resp, 32768, 250*time.Millisecond)
-						_ = resp.Body.Close()
-						replayStatuses = append(replayStatuses, resp.StatusCode)
-						rbStr := string(rb)
-						matched := false
-						switch anom.OracleType {
-						case "sqli_5xx_leak":
-							matched = resp.StatusCode >= 500 || reAPI5xxLeak.MatchString(rbStr)
-						case "bola_idor":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && len(strings.TrimSpace(rbStr)) > 2 && !isSoftRejectAPIBody(rbStr)
-							if matched && len(anom.OwnerMarkers) > 0 {
-								hasLong := false
-								for _, mk := range anom.OwnerMarkers {
-									if len(mk) >= 5 {
-										hasLong = true
-										break
-									}
+					default:
+						passCount := 0
+						for r := 0; r < 2; r++ {
+							if isWebSocketAPIProbe(apiBrainProbe{Protocol: anom.Protocol, OracleHint: anom.OracleType}, anom.URL) {
+								hint := anom.OracleType
+								if hint == "websocket_cswsh" {
+									hint = "ws_cswsh_handshake"
 								}
-								overlap := false
-								for _, mk := range anom.OwnerMarkers {
-									if hasLong && len(mk) < 5 {
+								wsRes := t.APIFuzzMgr().executeWebSocketProbe(ctx, &managedAPIFuzzSession{
+									taskID:   t.taskID,
+									proxyURL: proxyURL,
+									authFn:   authFn,
+								}, apiBrainProbe{
+									ProbeID:    fmt.Sprintf("triage_%s_%d", anom.ID, r),
+									EndpointID: anom.EndpointID,
+									Method:     "GET",
+									Protocol:   anom.Protocol,
+									Headers:    anom.RequestHeaders,
+									Body:       anom.RequestBody,
+									OracleHint: hint,
+								}, anom.URL, anom.RequestBody, func(reason string) map[string]any {
+									return map[string]any{"status": 0, "error": reason}
+								})
+								stWS, _ := wsRes["status"].(int)
+								replayStatuses = append(replayStatuses, stWS)
+								if stWS == http.StatusSwitchingProtocols || (stWS > 0 && stWS == anom.Status) {
+									passCount++
+								} else if errStr, _ := wsRes["error"].(string); errStr != "" && skippedReason == "" {
+									skippedReason = errStr
+								}
+								continue
+							}
+							allowed, rel, reason := authFn(ctx, anom.Method, anom.URL)
+							if !allowed {
+								if rel != nil {
+									rel()
+								}
+								skippedReason = "blocked_by_scope_or_roe"
+								if reason != "" {
+									skippedReason += ": " + reason
+								}
+								break
+							}
+							bodyBytes, resolvedCT := serializeAPIFuzzBodyWithSpec(anom.RequestBody, headerCI(anom.RequestHeaders, "Content-Type"), anom.Method, anom.RawBodyTemplate, anom.ProtoFields)
+							req, rerr := http.NewRequestWithContext(ctx, anom.Method, anom.URL, bytes.NewReader(bodyBytes))
+							if rerr != nil {
+								if rel != nil {
+									rel()
+								}
+								skippedReason = "invalid_request: " + rerr.Error()
+								break
+							}
+							role := anom.SessionRole
+							var cli *http.Client
+							if role == "anon" {
+								for hk, hv := range anom.RequestHeaders {
+									if strings.EqualFold(hk, "Authorization") || strings.EqualFold(hk, "Cookie") {
 										continue
 									}
-									if mk != "" && strings.Contains(rbStr, mk) {
-										overlap = true
-										break
+									req.Header.Set(hk, hv)
+								}
+								var cerr error
+								cli, cerr = t.buildHTTPClient(nil, false, false, 12*time.Second)
+								if cerr != nil {
+									if rel != nil {
+										rel()
+									}
+									skippedReason = "http_client_error: " + cerr.Error()
+									break
+								}
+							} else {
+								st := getTaskSessionClientForRun(t.taskID, t.runDir, role, 12*time.Second, proxyURL)
+								prepareSessionHTTPRequest(req, st, anom.RequestHeaders, false)
+								if rt := t.CRSRuntime(); rt != nil {
+									for _, art := range rt.PeekAuthArtifacts() {
+										if art.Header != "" && art.Value != "" && strings.EqualFold(art.PrincipalTier, role) {
+											if req.Header.Get(art.Header) == "" {
+												req.Header.Set(art.Header, art.Value)
+											}
+										}
 									}
 								}
-								if !overlap {
-									matched = false
+								st.mu.Lock()
+								c := *st.client
+								st.mu.Unlock()
+								cli = &c
+							}
+							if len(bodyBytes) > 0 && resolvedCT != "" && (strings.HasPrefix(resolvedCT, "multipart/form-data;") || req.Header.Get("Content-Type") == "") {
+								req.Header.Set("Content-Type", resolvedCT)
+							}
+							t0Replay := time.Now()
+							resp, derr := cli.Do(req)
+							if rel != nil {
+								rel()
+							}
+							if derr != nil {
+								skippedReason = "request_failed: " + derr.Error()
+								break
+							}
+							replayDur := time.Since(t0Replay)
+							rb, _, _ := readBoundedHTTPBody(resp, 32768, 250*time.Millisecond)
+							_ = resp.Body.Close()
+							replayStatuses = append(replayStatuses, resp.StatusCode)
+							rbStr := string(rb)
+							matched := false
+							switch anom.OracleType {
+							case "sqli_5xx_leak":
+								matched = resp.StatusCode >= 500 || reAPI5xxLeak.MatchString(rbStr)
+							case "bola_idor":
+								matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && len(strings.TrimSpace(rbStr)) > 2 && !isSoftRejectAPIBody(rbStr)
+								if matched && len(anom.OwnerMarkers) > 0 {
+									hasLong := false
+									for _, mk := range anom.OwnerMarkers {
+										if len(mk) >= 5 {
+											hasLong = true
+											break
+										}
+									}
+									overlap := false
+									for _, mk := range anom.OwnerMarkers {
+										if hasLong && len(mk) < 5 {
+											continue
+										}
+										if mk != "" && strings.Contains(rbStr, mk) {
+											overlap = true
+											break
+										}
+									}
+									if !overlap {
+										matched = false
+									}
 								}
-							}
-						case "bfla_auth_bypass":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && len(strings.TrimSpace(rbStr)) > 2 && !isSoftRejectAPIBody(rbStr)
-						case "mass_assignment":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && !isSoftRejectAPIBody(rbStr)
-							if field := strings.TrimPrefix(anom.Evidence, "persisted_"); matched && field != "" && field != anom.Evidence && strings.HasPrefix(strings.TrimSpace(rbStr), "{") {
-								matched = strings.Contains(rbStr, `"`+field+`"`) || resp.StatusCode == anom.Status
-							}
-						case "xxe_oob", "oast_ssrf":
-							matched = resp.StatusCode < 500 && resp.StatusCode == anom.Status
-						case "timing_blind":
-							matched = replayDur >= 3500*time.Millisecond || (resp.StatusCode == anom.Status && replayDur >= 2500*time.Millisecond)
-						case "sensitive_exposure":
-							matched = reAPISecret.MatchString(rbStr)
-						case "nosql_auth_bypass":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 &&
-								(strings.Contains(rbStr, `"token"`) || strings.Contains(rbStr, `"user"`) || strings.Contains(rbStr, `"id"`) || strings.Contains(rbStr, `"email"`))
-						case "crlf_header_injection":
-							matched = resp.Header.Get("X-Artex-CRLF") != "" || strings.Contains(strings.ToLower(strings.Join(resp.Header.Values("Set-Cookie"), ";")), "artex_crlf")
-						case "cors_misconfig":
-							po := headerCI(anom.RequestHeaders, "Origin")
-							acao := strings.TrimSpace(resp.Header.Get("Access-Control-Allow-Origin"))
-							matched = po != "" && (strings.EqualFold(acao, po) || (acao == "*" && strings.EqualFold(resp.Header.Get("Access-Control-Allow-Credentials"), "true")))
-						case "open_redirect":
-							loc := strings.ToLower(resp.Header.Get("Location"))
-							ref := strings.ToLower(resp.Header.Get("Refresh"))
-							matched = (300 <= resp.StatusCode && resp.StatusCode < 400 && (strings.Contains(loc, "artex-redirect.invalid") || strings.Contains(loc, "//evil.artex"))) ||
-								(200 <= resp.StatusCode && resp.StatusCode < 400 && (strings.Contains(ref, "artex-redirect.invalid") || strings.Contains(ref, "//evil.artex")))
-						case "ssti_eval":
-							matched = strings.Contains(rbStr, "9801547") || strings.Contains(rbStr, "7777777")
-						case "lfi_traversal", "xxe_disclosure":
-							matched = reAPIFuzzFileLeak.MatchString(rbStr)
-						case "cmdi_output":
-							matched = reAPIFuzzCmdi.MatchString(rbStr)
-						case "xss_reflection":
-							ctLow := strings.ToLower(resp.Header.Get("Content-Type"))
-							htmlish := ctLow == "" || strings.Contains(ctLow, "html") || strings.Contains(ctLow, "svg") || strings.Contains(ctLow, "xhtml")
-							matched = htmlish && strings.Contains(rbStr, "<artex_xss_canary>")
-						case "graphql_exposure_dos":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && (strings.Contains(rbStr, `"__schema"`) || strings.Count(rbStr, `"data"`) >= 3)
-						case "race_idempotency_conflict":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && resp.StatusCode == anom.Status && !isSoftRejectAPIBody(rbStr)
-						case "graphql_field_suggestion":
-							rbLow := strings.ToLower(rbStr)
-							matched = strings.Contains(rbLow, "did you mean") || strings.Contains(rbLow, "suggestions")
-						case "grpc_reflection_or_unauth":
-							gs := strings.TrimSpace(resp.Header.Get("Grpc-Status"))
-							ctLow := strings.ToLower(resp.Header.Get("Content-Type"))
-							grpcErr := gs != "" && gs != "0"
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && !grpcErr &&
-								(gs == "0" || (strings.Contains(ctLow, "application/grpc") && len(strings.TrimSpace(rbStr)) > 5 && !isSoftRejectAPIBody(rbStr)))
-						case "websocket_cswsh", "ws_cswsh_handshake":
-							matched = resp.StatusCode == http.StatusSwitchingProtocols || (strings.HasPrefix(strings.ToLower(anom.URL), "ws") && resp.StatusCode == anom.Status)
-						case "openapi_excessive_data_exposure":
-							matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && strings.HasPrefix(strings.TrimSpace(rbStr), "{")
-							if matched && anom.Evidence != "" {
-								firstKey := strings.TrimSpace(strings.Split(anom.Evidence, ",")[0])
-								if firstKey != "" && !strings.Contains(rbStr, `"`+firstKey+`"`) {
-									matched = false
+							case "bfla_auth_bypass":
+								matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && len(strings.TrimSpace(rbStr)) > 2 && !isSoftRejectAPIBody(rbStr)
+							case "mass_assignment":
+								matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && !isSoftRejectAPIBody(rbStr)
+								if field := strings.TrimPrefix(anom.Evidence, "persisted_"); matched && field != "" && field != anom.Evidence && strings.HasPrefix(strings.TrimSpace(rbStr), "{") {
+									matched = strings.Contains(rbStr, `"`+field+`"`) || resp.StatusCode == anom.Status
 								}
+							case "timing_blind":
+								matched = replayDur >= 3500*time.Millisecond || (resp.StatusCode == anom.Status && replayDur >= 2500*time.Millisecond)
+							case "sensitive_exposure":
+								matched = reAPISecret.MatchString(rbStr)
+							case "nosql_auth_bypass":
+								matched = 200 <= resp.StatusCode && resp.StatusCode < 300 &&
+									(strings.Contains(rbStr, `"token"`) || strings.Contains(rbStr, `"user"`) || strings.Contains(rbStr, `"id"`) || strings.Contains(rbStr, `"email"`))
+							case "crlf_header_injection":
+								matched = resp.Header.Get("X-Artex-CRLF") != "" || strings.Contains(strings.ToLower(strings.Join(resp.Header.Values("Set-Cookie"), ";")), "artex_crlf")
+							case "cors_misconfig":
+								po := headerCI(anom.RequestHeaders, "Origin")
+								acao := strings.TrimSpace(resp.Header.Get("Access-Control-Allow-Origin"))
+								matched = po != "" && (strings.EqualFold(acao, po) || (acao == "*" && strings.EqualFold(resp.Header.Get("Access-Control-Allow-Credentials"), "true")))
+							case "open_redirect":
+								loc := strings.ToLower(resp.Header.Get("Location"))
+								ref := strings.ToLower(resp.Header.Get("Refresh"))
+								matched = (300 <= resp.StatusCode && resp.StatusCode < 400 && (strings.Contains(loc, "artex-redirect.invalid") || strings.Contains(loc, "//evil.artex"))) ||
+									(200 <= resp.StatusCode && resp.StatusCode < 400 && (strings.Contains(ref, "artex-redirect.invalid") || strings.Contains(ref, "//evil.artex")))
+							case "ssti_eval":
+								matched = strings.Contains(rbStr, "9801547") || strings.Contains(rbStr, "7777777")
+							case "lfi_traversal", "xxe_disclosure":
+								matched = reAPIFuzzFileLeak.MatchString(rbStr)
+							case "cmdi_output":
+								matched = reAPIFuzzCmdi.MatchString(rbStr)
+							case "xss_reflection":
+								ctLow := strings.ToLower(resp.Header.Get("Content-Type"))
+								htmlish := ctLow == "" || strings.Contains(ctLow, "html") || strings.Contains(ctLow, "svg") || strings.Contains(ctLow, "xhtml")
+								matched = htmlish && strings.Contains(rbStr, "<artex_xss_canary>")
+							case "graphql_exposure_dos":
+								matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && (strings.Contains(rbStr, `"__schema"`) || strings.Count(rbStr, `"data"`) >= 3)
+							case "race_idempotency_conflict":
+								matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && resp.StatusCode == anom.Status && !isSoftRejectAPIBody(rbStr)
+							case "graphql_field_suggestion":
+								rbLow := strings.ToLower(rbStr)
+								matched = strings.Contains(rbLow, "did you mean") || strings.Contains(rbLow, "suggestions")
+							case "grpc_reflection_or_unauth":
+								gs := strings.TrimSpace(resp.Header.Get("Grpc-Status"))
+								ctLow := strings.ToLower(resp.Header.Get("Content-Type"))
+								grpcErr := gs != "" && gs != "0"
+								matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && !grpcErr &&
+									(gs == "0" || (strings.Contains(ctLow, "application/grpc") && len(strings.TrimSpace(rbStr)) > 5 && !isSoftRejectAPIBody(rbStr)))
+							case "websocket_cswsh", "ws_cswsh_handshake":
+								matched = resp.StatusCode == http.StatusSwitchingProtocols || (strings.HasPrefix(strings.ToLower(anom.URL), "ws") && resp.StatusCode == anom.Status)
+							case "openapi_excessive_data_exposure":
+								matched = 200 <= resp.StatusCode && resp.StatusCode < 300 && strings.HasPrefix(strings.TrimSpace(rbStr), "{")
+								if matched && anom.Evidence != "" {
+									firstKey := strings.TrimSpace(strings.Split(anom.Evidence, ",")[0])
+									if firstKey != "" && !strings.Contains(rbStr, `"`+firstKey+`"`) {
+										matched = false
+									}
+								}
+							default:
+								matched = resp.StatusCode == anom.Status
 							}
-						default:
-							matched = resp.StatusCode == anom.Status
+							if matched {
+								passCount++
+							}
 						}
-						if matched {
-							passCount++
+						confirmed = passCount == 2
+						if !confirmed && skippedReason == "" {
+							skippedReason = fmt.Sprintf("replay_oracle_mismatch_%d_of_2", passCount)
 						}
-					}
-					confirmed = passCount == 2
 					}
 				}
 

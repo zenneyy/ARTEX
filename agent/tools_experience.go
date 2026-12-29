@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"context"
@@ -37,8 +37,10 @@ func (t *ToolSet) searchExperience() actool.CoreTool {
 				Techs     []string `json:"techs"`
 				Limit     int      `json:"limit"`
 			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf(err.Error()), nil
+			if trimmed := strings.TrimSpace(string(in)); trimmed != "" {
+				if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
 			}
 			limit := a.Limit
 			if limit <= 0 {
@@ -47,7 +49,7 @@ func (t *ToolSet) searchExperience() actool.CoreTool {
 			if limit > 30 {
 				limit = 30
 			}
-			q := strings.ToLower(strings.TrimSpace(a.Query))
+			q := strings.ToLower(truncateUTF8Bytes(strings.TrimSpace(a.Query), EffectiveMaxFieldBytes()))
 			dim := IntentDimension(a.Dimension, "")
 			lessons := []map[string]any{}
 			if items, err := t.ts.RecentReflections(200); err == nil {

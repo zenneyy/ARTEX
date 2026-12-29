@@ -87,11 +87,39 @@ var (
 )
 
 type sessionState struct {
-	mu      sync.Mutex
-	taskID  int64
-	client  *http.Client
-	cookies map[string][]*http.Cookie
-	headers map[string]string
+	mu         sync.Mutex
+	taskID     int64
+	client     *http.Client
+	cookies    map[string][]*http.Cookie
+	headers    map[string]string
+	transports map[string]*http.Transport
+}
+
+func (s *sessionState) pooledTransport(taskID int64, host, proxyURL string, prof opsec.IdentityProfile, baseRT http.RoundTripper) http.RoundTripper {
+	if s == nil || prof.ID == "" {
+		return baseRT
+	}
+	key := fmt.Sprintf("t%d|%s|%s|%s", taskID, strings.ToLower(strings.TrimSpace(host)), strings.TrimSpace(proxyURL), prof.ID)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.transports == nil {
+		s.transports = make(map[string]*http.Transport)
+	}
+	if tr, ok := s.transports[key]; ok && tr != nil {
+		return tr
+	}
+	baseTr := opsec.UnwrapTransport(baseRT)
+	if baseTr == nil {
+		return baseRT
+	}
+	clonedTr := baseTr.Clone()
+	tlsCfg := opsec.TLSConfigForProfile(prof, true)
+	if baseTr.TLSClientConfig != nil && baseTr.TLSClientConfig.RootCAs != nil {
+		tlsCfg.RootCAs = baseTr.TLSClientConfig.RootCAs
+	}
+	clonedTr.TLSClientConfig = tlsCfg
+	s.transports[key] = clonedTr
+	return clonedTr
 }
 
 type persistedSessionData struct {
@@ -199,13 +227,33 @@ func CleanupTaskSessions(taskID int64) {
 		return
 	}
 	prefix := fmt.Sprintf("t%d:", taskID)
+	var removed []*sessionState
 	sessionJarsLock.Lock()
-	for k := range sessionJars {
+	for k, st := range sessionJars {
 		if strings.HasPrefix(k, prefix) {
+			removed = append(removed, st)
 			delete(sessionJars, k)
 		}
 	}
 	sessionJarsLock.Unlock()
+	for _, st := range removed {
+		if st == nil {
+			continue
+		}
+		st.mu.Lock()
+		if st.client != nil {
+			if tr := opsec.UnwrapTransport(st.client.Transport); tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
+		for _, tr := range st.transports {
+			if tr != nil {
+				tr.CloseIdleConnections()
+			}
+		}
+		st.transports = nil
+		st.mu.Unlock()
+	}
 	_ = os.RemoveAll(getTaskSessionDir(taskID))
 }
 
@@ -868,7 +916,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				reqBody = strings.NewReader(args.Body)
 			}
 
-			req, err := http.NewRequest(method, rawURL, reqBody)
+			req, err := http.NewRequestWithContext(ctx, method, rawURL, reqBody)
 			if err != nil {
 				return toolErrorf("构建请求失败: %v", err), nil
 			}
@@ -920,11 +968,7 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			reqClient := *state.client
 			state.mu.Unlock()
 			if prof.ID != "" {
-				if baseTr := opsec.UnwrapTransport(reqClient.Transport); baseTr != nil {
-					clonedTr := baseTr.Clone()
-					clonedTr.TLSClientConfig = opsec.TLSConfigForProfile(prof, true)
-					reqClient.Transport = clonedTr
-				}
+				reqClient.Transport = state.pooledTransport(t.taskID, reqHost, proxyURL, prof, reqClient.Transport)
 			}
 			reqClient.Timeout = timeout
 
@@ -989,13 +1033,17 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 			if u != nil {
 				if newCookies := resp.Cookies(); len(newCookies) > 0 {
 					state.mu.Lock()
-					state.cookies[u.Host] = append(state.cookies[u.Host], newCookies...)
+					state.cookies[u.Host] = mergeCookiesByName(state.cookies[u.Host], newCookies)
 					state.mu.Unlock()
 					persistTaskSession(t.taskID, args.Session, state)
 				}
 			}
 
-			bodyBytes, isSSE, err := readBoundedHTTPBody(resp, 512*1024, 2*time.Second)
+			maxBodyBytes := int64(512 * 1024)
+			if fb := int64(EffectiveMaxFieldBytes()); fb > maxBodyBytes {
+				maxBodyBytes = fb
+			}
+			bodyBytes, isSSE, err := readBoundedHTTPBody(resp, maxBodyBytes, 2*time.Second)
 			if err != nil {
 				return toolErrorf("读取响应失败: %v", err), nil
 			}
@@ -1005,10 +1053,14 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				respHeaders[k] = strings.Join(vals, ", ")
 			}
 
+			previewCap := 4000
+			if tLim := EffectiveTruncateLimit(); tLim > 0 && tLim < previewCap {
+				previewCap = tLim
+			}
 			bodyPreview := string(bodyBytes)
 			truncated := false
-			if len(bodyPreview) > 4000 {
-				bodyPreview = bodyPreview[:4000] + fmt.Sprintf("\n... [响应过长截断，全长 %d 字节]", len(bodyBytes))
+			if len(bodyPreview) > previewCap {
+				bodyPreview = truncateUTF8Bytes(bodyPreview, previewCap) + fmt.Sprintf("\n... [响应过长截断，全长 %d 字节]", len(bodyBytes))
 				truncated = true
 			}
 
@@ -1075,44 +1127,66 @@ func (t *ToolSet) httpRequest() actool.CoreTool {
 				}
 				allowCatchAll := resp.StatusCode >= 400 && resp.StatusCode != http.StatusNotFound
 				fc := ClassifyFailureCatchAll(resp.StatusCode, respHeaders, fcSample, allowCatchAll)
-				if fc.Class != FailNone {
-					if fc.Class == FailHumanChallenge {
-						if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil {
-							outRes["human_clearance"] = clr
-							if clr.Resolved {
-								state = getTaskSessionClientForRun(t.taskID, t.runDir, args.Session, timeout, proxyURL)
-								var retryBody io.Reader
-								if len(args.Body) > 0 && method != "GET" && method != "HEAD" {
-									retryBody = strings.NewReader(args.Body)
-								}
-								if retryReq, rErr := http.NewRequestWithContext(ctx, method, rawURL, retryBody); rErr == nil {
-									prepareSessionHTTPRequest(retryReq, state, args.Headers, true)
-									if rt := t.CRSRuntime(); rt != nil {
-										for _, art := range rt.PeekAuthArtifacts() {
-											if strings.TrimSpace(art.Value) == "" {
-												continue
-											}
-											hk := strings.TrimSpace(art.Header)
-											if hk == "" && art.Kind == "cookie" {
-												hk = "Cookie"
-											}
-											if hk != "" && retryReq.Header.Get(hk) == "" {
-												retryReq.Header.Set(hk, art.Value)
-											}
+				if fc.Class == FailHumanChallenge {
+					if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil {
+						outRes["human_clearance"] = clr
+						if clr.Resolved {
+							state = getTaskSessionClientForRun(t.taskID, t.runDir, args.Session, timeout, proxyURL)
+							var retryBody io.Reader
+							if len(args.Body) > 0 && method != "GET" && method != "HEAD" {
+								retryBody = strings.NewReader(args.Body)
+							}
+							if retryReq, rErr := http.NewRequestWithContext(ctx, method, rawURL, retryBody); rErr == nil {
+								prepareSessionHTTPRequest(retryReq, state, args.Headers, true)
+								if rt := t.CRSRuntime(); rt != nil {
+									for _, art := range rt.PeekAuthArtifacts() {
+										if strings.TrimSpace(art.Value) == "" {
+											continue
+										}
+										hk := strings.TrimSpace(art.Header)
+										if hk == "" && art.Kind == "cookie" {
+											hk = "Cookie"
+										}
+										if hk != "" && retryReq.Header.Get(hk) == "" {
+											retryReq.Header.Set(hk, art.Value)
 										}
 									}
-									if retryResp, dErr := reqClient.Do(retryReq); dErr == nil && retryResp != nil {
-										rb, _, _ := readBoundedHTTPBody(retryResp, 512*1024, 2*time.Second)
-										_ = retryResp.Body.Close()
-										outRes["post_clearance_status_code"] = retryResp.StatusCode
-										outRes["post_clearance_body"] = string(rb)
-										outRes["status_code"] = retryResp.StatusCode
-										outRes["body"] = string(rb)
+								}
+								if retryResp, dErr := reqClient.Do(retryReq); dErr == nil && retryResp != nil {
+									rb, retrySSE, _ := readBoundedHTTPBody(retryResp, maxBodyBytes, 2*time.Second)
+									_ = retryResp.Body.Close()
+									retryHeaders := make(map[string]string, len(retryResp.Header))
+									for k, vals := range retryResp.Header {
+										retryHeaders[k] = strings.Join(vals, ", ")
 									}
+									retryPreview := string(rb)
+									retryTruncated := false
+									if len(retryPreview) > previewCap {
+										retryPreview = truncateUTF8Bytes(retryPreview, previewCap) + fmt.Sprintf("\n... [响应过长截断，全长 %d 字节]", len(rb))
+										retryTruncated = true
+									}
+									outRes["post_clearance_status_code"] = retryResp.StatusCode
+									outRes["post_clearance_body"] = retryPreview
+									outRes["status_code"] = retryResp.StatusCode
+									outRes["body"] = retryPreview
+									outRes["headers"] = retryHeaders
+									outRes["response_length"] = len(rb)
+									outRes["truncated"] = retryTruncated
+									outRes["is_sse"] = retrySSE
+									if retryResp.Request != nil && retryResp.Request.URL != nil {
+										outRes["effective_url"] = retryResp.Request.URL.String()
+									}
+									resp.StatusCode = retryResp.StatusCode
+									respHeaders = retryHeaders
+									bodyPreview = retryPreview
+									retryAllowCatchAll := retryResp.StatusCode >= 400 && retryResp.StatusCode != http.StatusNotFound
+									fc = ClassifyFailureCatchAll(retryResp.StatusCode, retryHeaders, string(rb), retryAllowCatchAll)
 								}
 							}
 						}
 					}
+				}
+				if fc.Class != FailNone {
 					outRes["block_classification"] = fc
 					if RecordTargetGuardSignal(t.taskID, reqHost, resp.StatusCode, fc.Class, fc.RetryAfterSec, bodyPreview) {
 						outRes["auth_lockout_guard_tripped"] = true
@@ -1354,6 +1428,7 @@ func (t *ToolSet) diffResponses() actool.CoreTool {
 					"added_fields":        rep.AddedFields,
 					"removed_fields":      rep.RemovedFields,
 					"type_mismatches":     rep.TypeMismatches,
+					"value_changes":       rep.ValueChanges,
 					"value_changes_count": len(rep.ValueChanges),
 					"verdict":             verdict,
 				})
@@ -1486,7 +1561,11 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 					return toolErrorf("抓取契约失败: %v", err), nil
 				}
 				defer resp.Body.Close()
-				b, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+				contractMaxBytes := int64(4 * 1024 * 1024)
+				if tLim := int64(EffectiveTruncateLimit()) * 256; tLim > contractMaxBytes {
+					contractMaxBytes = tLim
+				}
+				b, _ := io.ReadAll(io.LimitReader(resp.Body, contractMaxBytes))
 				content = string(b)
 			}
 
@@ -1582,9 +1661,13 @@ func (t *ToolSet) apiContract() actool.CoreTool {
 				return nil
 			}
 
+			maxSchemaFields := 256
+			if fb := EffectiveMaxFieldBytes(); fb > 0 {
+				maxSchemaFields = max(64, min(4096, fb/64))
+			}
 			var collectSchemaFields func(schema map[string]any, prefix string, depth int, out *[]map[string]any)
 			collectSchemaFields = func(schema map[string]any, prefix string, depth int, out *[]map[string]any) {
-				if schema == nil || depth > 12 || len(*out) >= 256 {
+				if schema == nil || depth > 12 || len(*out) >= maxSchemaFields {
 					return
 				}
 				if ref, ok := schema["$ref"].(string); ok {
@@ -2343,7 +2426,7 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 			"new_ref":       str("新版本提交/标签（配合 repo_path，如 v1.1）"),
 			"target_routes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "目标 API 路径清单（如由 api_contract 提取的端点路径列表），用于自动交叉映射计算 Sink-to-Route 可达性"},
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
 				DiffText     string   `json:"diff_text"`
 				RepoPath     string   `json:"repo_path"`
@@ -2371,7 +2454,7 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 				gitArgs := append(append([]string{}, honeyguard.GitSafeConfigFlags()...),
 					"diff", "--no-ext-diff", "--no-textconv", "--unified=5", "--", oldRef+".."+newRef)
 				gitEnv := append(sandbox.SafeGitEnv(), honeyguard.GitSafeEnv(false)...)
-				out, err := sandbox.RunToolExec(context.Background(), sandbox.ExecRequest{
+				out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 					Program:    "git",
 					Args:       gitArgs,
 					Env:        gitEnv,
@@ -2498,7 +2581,10 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 
 			// Enrich with Python semantic_diff_engine.py (detecting weakened_check, new_sink_regression, and Draft A/B)
 			var semRes map[string]any
-			if sem, serr := t.runSemanticDiffEngine(context.Background(), "git_repo", args.RepoPath, diffText, "", "", "", "", "", "", ""); serr == nil && sem != nil {
+			var semErr error
+			if sem, serr := t.runSemanticDiffEngine(ctx, "git_repo", args.RepoPath, diffText, "", "", "", "", "", "", ""); serr != nil {
+				semErr = serr
+			} else if sem != nil {
 				semRes = sem
 			}
 
@@ -2517,25 +2603,28 @@ func (t *ToolSet) patchDiff() actool.CoreTool {
 				})
 			}
 			resPayload := map[string]any{
-				"added_guards":                 allGuards,
-				"ast_guards":                   allASTGuards,
-				"inverted_preconditions":       allInversions,
-				"formal_inverted_constraints":  allInversions,
-				"affected_sinks":               affectedSinks,
-				"guards_added":                 allGuards,
-				"inverted_constraints":         allInversions,
-				"enclosing_functions":          affectedFunctions,
-				"identified_sinks":             allSinks,
-				"hunks_analyzed":               len(hunks),
-				"reachable_api_routes":         reachableRoutes,
-				"call_graph":                   callGraph,
-				"exploit_hypothesis":           hypothesis,
-				"next_actions":                 patchNextActions,
-				"weaponization_blueprint":      "根据上述 AST 逆向反转前置条件，优先用 validate_finding / forge_concolic_solve_path / http_request 做非破坏性可复现验证并获取加密校验标记",
-				"forwarded_to_fuzzers":         forwardStaticSinksToFuzzers(t, "patch_diff", allInversions, affectedSinks, allCandidateRoutes),
+				"added_guards":                allGuards,
+				"ast_guards":                  allASTGuards,
+				"inverted_preconditions":      allInversions,
+				"formal_inverted_constraints": allInversions,
+				"affected_sinks":              affectedSinks,
+				"guards_added":                allGuards,
+				"inverted_constraints":        allInversions,
+				"enclosing_functions":         affectedFunctions,
+				"identified_sinks":            allSinks,
+				"hunks_analyzed":              len(hunks),
+				"reachable_api_routes":        reachableRoutes,
+				"call_graph":                  callGraph,
+				"exploit_hypothesis":          hypothesis,
+				"next_actions":                patchNextActions,
+				"weaponization_blueprint":     "根据上述 AST 逆向反转前置条件，优先用 validate_finding / forge_concolic_solve_path / http_request 做非破坏性可复现验证并获取加密校验标记",
+				"forwarded_to_fuzzers":        forwardStaticSinksToFuzzers(t, "patch_diff", allInversions, affectedSinks, allCandidateRoutes),
 			}
 			if semRes != nil {
 				resPayload["semantic_diff"] = semRes
+			}
+			if semErr != nil {
+				resPayload["semantic_diff_error"] = semErr.Error()
 			}
 			return jsonResult(resPayload)
 		},
@@ -2898,7 +2987,7 @@ if __name__ == "__main__":
 				Program:    pyBin,
 				Args:       []string{targetPath},
 				WorkingDir: filepath.Dir(targetPath),
-				Env:        sandbox.ScrubEnvironment(append(workerBashEnv(t.taskID, "", ""), t.pythonExecEnvForHost(execHost)...)),
+				Env:        sandbox.ScrubEnvironment(append(workerBashEnv(t.taskID, t.egressProxy, t.egressCA), t.pythonExecEnvForHost(execHost)...)),
 				Timeout:    t.scaledExecTimeout(ctx, 20*time.Second),
 			})
 			durMs := time.Since(execStart).Milliseconds()
@@ -2917,7 +3006,10 @@ if __name__ == "__main__":
 				}
 			}
 
-			isConfirmed := exitCode == 0
+			crit := strings.TrimSpace(args.SuccessCriteria)
+			hasProof := strings.TrimSpace(stdoutStr) != "" &&
+				(strings.Contains(stdoutStr, "[CONFIRMED]") || (crit != "" && strings.Contains(stdoutStr, crit)))
+			isConfirmed := runErr == nil && exitCode == 0 && hasProof
 			verdict := "CONFIRMED_VULNERABLE"
 			action := "漏洞确定性成立！已获取确凿执行回显，请立即调用 report_finding 登记漏洞并串联下一步权限利用"
 			validationMarker := ""
@@ -3168,13 +3260,9 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				}
 			}
 			targetURL := strings.TrimSpace(args.URL)
-			releaseSlot, pErr := t.preflightProgramHTTP(ctx, method, targetURL)
-			if pErr != nil {
-				return toolError("【范围安全拦截】" + pErr.Error()), nil
+			if allowed, reason := t.authorizeWebTarget(ctx, targetURL); !allowed {
+				return toolError("【范围安全拦截】" + reason), nil
 			}
-			// Release initial validation slot immediately so the per-request loop at line 3302
-			// acquires and releases one paced slot per probe without self-deadlocking at MaxConcurrent=1.
-			releaseSlot()
 			mode := t.EffectiveExploitationMode()
 			if (t.dryRun || mode == db.ExploitationModeDryRun) && !isSafeHTTPMethod(method) {
 				return jsonResult(map[string]any{
@@ -3196,9 +3284,16 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					"reason":            "non_destructive mode blocks mutating request to destructive route",
 				})
 			}
+			releaseSlot, pErr := t.preflightProgramHTTP(ctx, method, targetURL)
+			if pErr != nil {
+				return toolError("【范围安全拦截】" + pErr.Error()), nil
+			}
+			// Release initial validation slot immediately so the per-request loop
+			// acquires and releases one paced slot per probe without self-deadlocking at MaxConcurrent=1.
+			releaseSlot()
 
 			proxyURL := resolveSessionProxyURL(args.RouteThroughBurp)
-			if proxyURL != "" {
+			if proxyURL != "" || envProxyActive(nil) {
 				if err := verifyProxiedTargetIPs(ctx, t.taskID, targetURL); err != nil {
 					return toolError("【代理目标 SSRF 拦截】" + err.Error()), nil
 				}
@@ -3266,13 +3361,17 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					}
 					doc = setJSONPath(doc, args.ParamName, args.BaseValue)
 					jb, _ := json.Marshal(doc)
-					baseReq, _ = http.NewRequest(method, baseURL, bytes.NewReader(jb))
-					baseReq.Header.Set("Content-Type", "application/json")
+					baseReq, _ = http.NewRequestWithContext(ctx, method, baseURL, bytes.NewReader(jb))
+					if baseReq != nil {
+						baseReq.Header.Set("Content-Type", "application/json")
+					}
 				} else if paramIn == "form" {
 					fv := url.Values{}
 					fv.Set(args.ParamName, args.BaseValue)
-					baseReq, _ = http.NewRequest(method, baseURL, strings.NewReader(fv.Encode()))
-					baseReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					baseReq, _ = http.NewRequestWithContext(ctx, method, baseURL, strings.NewReader(fv.Encode()))
+					if baseReq != nil {
+						baseReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+					}
 				} else if u, uerr := url.Parse(baseURL); uerr == nil && u != nil {
 					q := u.Query()
 					q.Set(args.ParamName, args.BaseValue)
@@ -3281,21 +3380,28 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				}
 			}
 			if baseReq == nil {
-				baseReq, _ = http.NewRequest(method, baseURL, nil)
+				baseReq, _ = http.NewRequestWithContext(ctx, method, baseURL, nil)
 				if paramIn == "json" && args.RawBody != "" {
-					baseReq, _ = http.NewRequest(method, baseURL, strings.NewReader(args.RawBody))
-					baseReq.Header.Set("Content-Type", "application/json")
+					baseReq, _ = http.NewRequestWithContext(ctx, method, baseURL, strings.NewReader(args.RawBody))
+					if baseReq != nil {
+						baseReq.Header.Set("Content-Type", "application/json")
+					}
 				}
+			}
+			if err := WaitTargetGuard(ctx, t.taskID, baseURL); err != nil {
+				return toolErrorf("基线请求反封锁等待被取消: %v", err), nil
 			}
 			prepareSessionHTTPRequest(baseReq, state, nil, false)
 			baseResp, err := state.client.Do(baseReq)
 			baseStatus := 0
 			baseLen := 0
 			baseBodyStr := ""
+			baseHasCRLFHeader := false
 			stackHint := ""
 			baseDuration := time.Since(baselineStart).Milliseconds()
 			if err == nil {
 				baseStatus = baseResp.StatusCode
+				baseHasCRLFHeader = baseResp.Header.Get("X-Artex-CRLF") == "1"
 				stackHint = strings.ToLower(strings.TrimSpace(baseResp.Header.Get("Server") + " " + baseResp.Header.Get("X-Powered-By")))
 				b, _, _ := readBoundedHTTPBody(baseResp, 128*1024, 1500*time.Millisecond)
 				baseLen = len(b)
@@ -3339,6 +3445,9 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 			rateRetriesByKey := map[string]int{}
 
 			for idx := 0; idx < len(mutations); idx++ {
+				if ctx.Err() != nil || IsHostAuthLocked(t.taskID, targetURL) {
+					break
+				}
 				p := mutations[idx]
 				var req *http.Request
 				payloadDesc := fmt.Sprintf("%v", p)
@@ -3346,7 +3455,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				if mMap, ok := p.(map[string]any); ok {
 					if hName, hasH := mMap["_header"].(string); hasH && hName != "" {
 						hVal := fmt.Sprintf("%v", mMap["_value"])
-						req, _ = http.NewRequest(method, targetURL, nil)
+						req, _ = http.NewRequestWithContext(ctx, method, targetURL, nil)
 						if req != nil {
 							req.Header.Set(hName, hVal)
 						}
@@ -3358,7 +3467,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 								q.Add(args.ParamName, hv)
 							}
 							u.RawQuery = q.Encode()
-							req, _ = http.NewRequest(method, u.String(), nil)
+							req, _ = http.NewRequestWithContext(ctx, method, u.String(), nil)
 						}
 					}
 				}
@@ -3383,13 +3492,13 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 								q.Set(args.ParamName, valStr)
 								u.RawQuery = q.Encode()
 							}
-							req, _ = http.NewRequest(method, u.String(), nil)
+							req, _ = http.NewRequestWithContext(ctx, method, u.String(), nil)
 						}
 					case "path":
 						if u, perr := url.Parse(targetURL); perr == nil && u != nil {
 							seg := strings.ReplaceAll(fmt.Sprintf("%v", p), " ", "%20")
 							u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(seg, "/")
-							req, _ = http.NewRequest(method, u.String(), nil)
+							req, _ = http.NewRequestWithContext(ctx, method, u.String(), nil)
 						}
 					case "json":
 						var jsonObj any
@@ -3401,8 +3510,10 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						}
 						modified := setJSONPath(jsonObj, args.ParamName, p)
 						mBytes, _ := json.Marshal(modified)
-						req, _ = http.NewRequest(method, targetURL, bytes.NewReader(mBytes))
-						req.Header.Set("Content-Type", "application/json")
+						req, _ = http.NewRequestWithContext(ctx, method, targetURL, bytes.NewReader(mBytes))
+						if req != nil {
+							req.Header.Set("Content-Type", "application/json")
+						}
 					case "xml":
 						xmlVal := fmt.Sprintf("%v", p)
 						bodyStr := xmlVal
@@ -3413,22 +3524,26 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 							}
 							bodyStr = fmt.Sprintf("<root><%s>%s</%s></root>", tag, xmlVal, tag)
 						}
-						req, _ = http.NewRequest(method, targetURL, strings.NewReader(bodyStr))
-						req.Header.Set("Content-Type", "application/xml")
+						req, _ = http.NewRequestWithContext(ctx, method, targetURL, strings.NewReader(bodyStr))
+						if req != nil {
+							req.Header.Set("Content-Type", "application/xml")
+						}
 					case "multipart":
 						var buf bytes.Buffer
 						mw := multipart.NewWriter(&buf)
 						_ = mw.WriteField(args.ParamName, fmt.Sprintf("%v", p))
 						_ = mw.Close()
-						req, _ = http.NewRequest(method, targetURL, &buf)
-						req.Header.Set("Content-Type", mw.FormDataContentType())
+						req, _ = http.NewRequestWithContext(ctx, method, targetURL, &buf)
+						if req != nil {
+							req.Header.Set("Content-Type", mw.FormDataContentType())
+						}
 					case "header":
-						req, _ = http.NewRequest(method, targetURL, nil)
+						req, _ = http.NewRequestWithContext(ctx, method, targetURL, nil)
 						if req != nil {
 							req.Header.Set(args.ParamName, fmt.Sprintf("%v", p))
 						}
 					case "cookie":
-						req, _ = http.NewRequest(method, targetURL, nil)
+						req, _ = http.NewRequestWithContext(ctx, method, targetURL, nil)
 						if req != nil {
 							req.AddCookie(&http.Cookie{Name: args.ParamName, Value: fmt.Sprintf("%v", p)})
 						}
@@ -3440,8 +3555,10 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 							}
 						}
 						data.Set(args.ParamName, fmt.Sprintf("%v", p))
-						req, _ = http.NewRequest(method, targetURL, strings.NewReader(data.Encode()))
-						req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+						req, _ = http.NewRequestWithContext(ctx, method, targetURL, strings.NewReader(data.Encode()))
+						if req != nil {
+							req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+						}
 					}
 				}
 
@@ -3516,7 +3633,10 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					if unlimitedRateRetries {
 						maxRatePerKey = min(max(stallCutoff*4, 12), 50)
 					}
-					if !authLocked && rateRetriesByKey[payloadDesc] < maxRatePerKey {
+					if authLocked {
+						break
+					}
+					if rateRetriesByKey[payloadDesc] < maxRatePerKey {
 						rateRetriesByKey[payloadDesc]++
 						mutations = append(mutations, p)
 						continue
@@ -3531,7 +3651,11 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						}
 					}
 					fc := ClassifyFailure(resp.StatusCode, hdrMap, rawBody)
-					authLocked := RecordTargetGuardSignal(t.taskID, targetURL, resp.StatusCode, fc.Class, fc.RetryAfterSec, rawBody)
+					guardClass := fc.Class
+					if guardClass == FailWAFBlock && fc.WAFVendor == "" && IsAuthLockoutSignal(resp.StatusCode, rawBody) {
+						guardClass = FailAuthStale
+					}
+					authLocked := RecordTargetGuardSignal(t.taskID, targetURL, resp.StatusCode, guardClass, fc.RetryAfterSec, rawBody)
 					lastBypassTrigger = fc.WAFVendor
 					fHost := extractHostFromRawURL(targetURL)
 					tb.RecordAttemptOutcome(AttemptOutcome{
@@ -3539,7 +3663,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						WAFVendor:       fc.WAFVendor,
 						EndpointPattern: targetURL,
 						ToolName:        "fuzz_param",
-						Class:           fc.Class,
+						Class:           guardClass,
 						Success:         false,
 						Technique:       payloadDesc,
 						ContentType:     req.Header.Get("Content-Type"),
@@ -3549,6 +3673,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					if authLocked {
 						unlimitedWAFWaves = false
 						maxWAFWaves = wafWavesUsed
+						break
 					}
 					if wafWavesUsed >= 2 && !authLocked {
 						_ = opsec.RotateTargetProfile(t.taskID, fHost)
@@ -3592,6 +3717,9 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					if waveAdded == 0 {
 						unlimitedWAFWaves = false
 						maxWAFWaves = wafWavesUsed
+					}
+					if authLocked {
+						break
 					}
 				} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 					RecordTargetGuardSuccess(t.taskID, targetURL)
@@ -3638,11 +3766,11 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					clue += " [SSTI 模板算术求值执行]"
 				}
 
-				if strings.Contains(rawBody, "artex_xss_canary") && !strings.Contains(rawBody, "&lt;svg") {
+				if strings.Contains(rawBody, "artex_xss_canary") && !strings.Contains(baseBodyStr, "artex_xss_canary") && !strings.Contains(rawBody, "&lt;svg") {
 					severity = "HIGH"
 					clue += " [未转义 XSS Canary 反射]"
 				}
-				if respHeaders != nil && respHeaders.Get("X-Artex-CRLF") == "1" {
+				if respHeaders != nil && respHeaders.Get("X-Artex-CRLF") == "1" && !baseHasCRLFHeader {
 					severity = "HIGH"
 					clue += " [CRLF 响应头拆分注入]"
 				}
@@ -3662,9 +3790,13 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					}
 				}
 
-				if strings.Contains(bodyStr, "root:x:") || strings.Contains(bodyStr, "[extensions]") || strings.Contains(bodyStr, "uid=") {
-					severity = "CRITICAL"
-					clue += " [敏感文件读取或命令执行回显]"
+				payloadLow := strings.ToLower(payloadDesc)
+				for _, rceSig := range []string{"root:x:", "[extensions]", "uid="} {
+					if strings.Contains(bodyStr, rceSig) && !strings.Contains(baseBodyStr, rceSig) && !strings.Contains(payloadLow, rceSig) {
+						severity = "CRITICAL"
+						clue += " [敏感文件读取或命令执行回显]"
+						break
+					}
 				}
 
 				if clue == "" && absInt(delta) > 150 {
@@ -3673,8 +3805,12 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				}
 
 				if clue != "" {
+					descOut := payloadDesc
+					if fb := EffectiveMaxFieldBytes(); fb > 0 && len(descOut) > fb {
+						descOut = truncateUTF8Bytes(descOut, fb)
+					}
 					anomalies = append(anomalies, Anomaly{
-						PayloadDescription: payloadDesc,
+						PayloadDescription: descOut,
 						StatusCode:         resp.StatusCode,
 						ResponseLength:     len(body),
 						DeltaBytes:         delta,
@@ -3683,7 +3819,6 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 						Clue:               clue,
 					})
 				}
-				time.Sleep(30 * time.Millisecond)
 			}
 
 			sort.Slice(anomalies, func(i, j int) bool {
@@ -3768,13 +3903,13 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 				}
 				valSeen[vc] = true
 				suggestedValidators = append(suggestedValidators, map[string]any{
-					"tool":       "validate_finding",
-					"vulnclass":  vc,
-					"url":        targetURL,
-					"param":      args.ParamName,
-					"param_in":   paramIn,
-					"method":     method,
-					"anomaly":    an.Clue,
+					"tool":      "validate_finding",
+					"vulnclass": vc,
+					"url":       targetURL,
+					"param":     args.ParamName,
+					"param_in":  paramIn,
+					"method":    method,
+					"anomaly":   an.Clue,
 				})
 			}
 
@@ -3801,21 +3936,95 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 // ============================================================================
 
 type bgJob struct {
-	ID        string     `json:"id"`
-	TaskID    int64      `json:"task_id,omitempty"`
-	Command   string     `json:"command"`
-	Cmd       *exec.Cmd  `json:"-"`
-	LogFile   string     `json:"log_file"`
-	StartTime time.Time  `json:"start_time"`
-	Done      bool       `json:"done"`
-	ExitCode  int        `json:"exit_code"`
-	mu        sync.Mutex `json:"-"`
+	ID          string        `json:"id"`
+	TaskID      int64         `json:"task_id,omitempty"`
+	Command     string        `json:"command"`
+	Cmd         *exec.Cmd     `json:"-"`
+	LogFile     string        `json:"log_file"`
+	StartTime   time.Time     `json:"start_time"`
+	CompletedAt time.Time     `json:"-"`
+	Done        bool          `json:"done"`
+	ExitCode    int           `json:"exit_code"`
+	stopCh      chan struct{} `json:"-"`
+	stopOnce    sync.Once     `json:"-"`
+	mu          sync.Mutex    `json:"-"`
 }
+
+func (j *bgJob) signalStop() {
+	if j == nil {
+		return
+	}
+	j.stopOnce.Do(func() {
+		if j.stopCh != nil {
+			close(j.stopCh)
+		}
+	})
+}
+
+const (
+	maxTrackedBGJobs     = 128
+	bgJobRetentionWindow = 10 * time.Minute
+)
 
 var (
 	bgJobsMu sync.Mutex
 	bgJobs   = make(map[string]*bgJob)
 )
+
+// evictCompletedBGJobsLocked removes expired completed jobs and enforces maxTrackedBGJobs.
+// Caller must hold bgJobsMu.
+func evictCompletedBGJobsLocked(now time.Time) {
+	for id, j := range bgJobs {
+		if j == nil {
+			delete(bgJobs, id)
+			continue
+		}
+		j.mu.Lock()
+		done := j.Done
+		completedAt := j.CompletedAt
+		startTime := j.StartTime
+		j.mu.Unlock()
+		if !done {
+			continue
+		}
+		ref := completedAt
+		if ref.IsZero() {
+			ref = startTime
+		}
+		if now.Sub(ref) > bgJobRetentionWindow {
+			delete(bgJobs, id)
+		}
+	}
+	if len(bgJobs) <= maxTrackedBGJobs {
+		return
+	}
+	type doneEntry struct {
+		id string
+		ts time.Time
+	}
+	var finished []doneEntry
+	for id, j := range bgJobs {
+		j.mu.Lock()
+		done := j.Done
+		ts := j.CompletedAt
+		if ts.IsZero() {
+			ts = j.StartTime
+		}
+		j.mu.Unlock()
+		if done {
+			finished = append(finished, doneEntry{id: id, ts: ts})
+		}
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		return finished[i].ts.Before(finished[j].ts)
+	})
+	for _, item := range finished {
+		if len(bgJobs) <= maxTrackedBGJobs {
+			break
+		}
+		delete(bgJobs, item.id)
+	}
+}
 
 func bgJobVisibleToTask(job *bgJob, taskID int64) bool {
 	if job == nil {
@@ -3844,6 +4053,7 @@ func StopTaskBackgroundJobs(taskID int64) {
 	bgJobsMu.Unlock()
 
 	for _, job := range victims {
+		job.signalStop()
 		job.mu.Lock()
 		done := job.Done
 		job.mu.Unlock()
@@ -3852,6 +4062,9 @@ func StopTaskBackgroundJobs(taskID int64) {
 			job.mu.Lock()
 			job.Done = true
 			job.ExitCode = -9
+			if job.CompletedAt.IsZero() {
+				job.CompletedAt = time.Now()
+			}
 			job.mu.Unlock()
 		}
 	}
@@ -3867,7 +4080,7 @@ func (t *ToolSet) jobStart() actool.CoreTool {
 			"command": str("要在后台执行的完整命令（例：python test_fuzz.py 或 nuclei -u http://target...）"),
 			"job_id":  str("自定义作业标识（可选，留空则自动生成）"),
 		}, "command"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
 				Command string `json:"command"`
 				JobID   string `json:"job_id"`
@@ -3880,7 +4093,7 @@ func (t *ToolSet) jobStart() actool.CoreTool {
 			if cmdStr == "" {
 				return toolError("command 必填"), nil
 			}
-			if t.dryRun || (t.programProfile != nil && t.programProfile.DryRun) {
+			if t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun {
 				return toolError("【Dry-Run / Program Profile 拦截】dry-run 模式禁止启动异步后台执行作业 job_start"), nil
 			}
 
@@ -3889,7 +4102,7 @@ func (t *ToolSet) jobStart() actool.CoreTool {
 			if cap.MemAvailable > 0 && cap.MemAvailable < 128*1024*1024 {
 				return toolErrorf("宿主可用内存不足 128MB (%d MB 可用)，为防 OOM 拒绝启动新后台作业", cap.MemAvailable/(1024*1024)), nil
 			}
-			release, err := resource.AcquireJob(context.Background(), t.taskID)
+			release, err := resource.AcquireJob(ctx, t.taskID)
 			if err != nil {
 				return toolErrorf("后台作业资源限制: %v", err), nil
 			}
@@ -3899,25 +4112,14 @@ func (t *ToolSet) jobStart() actool.CoreTool {
 				jobID = fmt.Sprintf("job_%d", time.Now().UnixNano())
 			}
 
-			st, startErr := sandbox.ActiveRunner().StartBackground(context.Background(), jobID, sandbox.ExecRequest{
+			st, startErr := sandbox.ActiveRunner().StartBackground(ctx, jobID, sandbox.ExecRequest{
 				ShellCommand: cmdStr,
-				Env:          workerBashEnv(t.taskID, "", ""),
+				Env:          workerBashEnv(t.taskID, t.egressProxy, t.egressCA),
 			})
 			if startErr != nil {
 				release()
 				return toolErrorf("启动后台进程失败: %v", startErr), nil
 			}
-			// Release job capacity slot once background process terminates.
-			go func(id string, rel func()) {
-				defer rel()
-				for {
-					time.Sleep(500 * time.Millisecond)
-					cur, err := sandbox.ActiveRunner().StatusBackground(context.Background(), id, 64)
-					if err != nil || cur.Done {
-						break
-					}
-				}
-			}(st.JobID, release)
 
 			job := &bgJob{
 				ID:        st.JobID,
@@ -3925,11 +4127,48 @@ func (t *ToolSet) jobStart() actool.CoreTool {
 				Command:   cmdStr,
 				LogFile:   st.LogFile,
 				StartTime: time.Now(),
+				stopCh:    make(chan struct{}),
 			}
 
 			bgJobsMu.Lock()
+			evictCompletedBGJobsLocked(time.Now())
 			bgJobs[st.JobID] = job
 			bgJobsMu.Unlock()
+
+			// Release job capacity slot once background process terminates or ctx/stopCh cancels.
+			go func(j *bgJob, rel func()) {
+				defer rel()
+				ticker := time.NewTicker(500 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-j.stopCh:
+						return
+					case <-ticker.C:
+						cur, err := sandbox.ActiveRunner().StatusBackground(ctx, j.ID, 64)
+						if err != nil || (cur != nil && cur.Done) {
+							j.mu.Lock()
+							j.Done = true
+							if cur != nil {
+								j.ExitCode = cur.ExitCode
+								if cur.LogFile != "" {
+									j.LogFile = cur.LogFile
+								}
+							}
+							if j.CompletedAt.IsZero() {
+								j.CompletedAt = time.Now()
+							}
+							j.mu.Unlock()
+							bgJobsMu.Lock()
+							evictCompletedBGJobsLocked(time.Now())
+							bgJobsMu.Unlock()
+							return
+						}
+					}
+				}
+			}(job, release)
 
 			return jsonResult(map[string]any{
 				"job_id":     st.JobID,
@@ -3951,7 +4190,7 @@ func (t *ToolSet) jobStatus() actool.CoreTool {
 		obj(map[string]any{
 			"job_id": str("作业唯一标识（留空返回所有作业）"),
 		}),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
 				JobID string `json:"job_id"`
 			}
@@ -3959,18 +4198,22 @@ func (t *ToolSet) jobStatus() actool.CoreTool {
 
 			bgJobsMu.Lock()
 			defer bgJobsMu.Unlock()
+			evictCompletedBGJobsLocked(time.Now())
 
 			if args.JobID != "" {
 				job, ok := bgJobs[args.JobID]
 				if !ok || !bgJobVisibleToTask(job, t.taskID) {
 					return toolErrorf("未找到 job_id 为 %s 的作业", args.JobID), nil
 				}
-				if st, serr := sandbox.ActiveRunner().StatusBackground(context.Background(), job.ID, 64); serr == nil && st != nil {
+				if st, serr := sandbox.ActiveRunner().StatusBackground(ctx, job.ID, 64); serr == nil && st != nil {
 					job.mu.Lock()
 					job.Done = st.Done
 					job.ExitCode = st.ExitCode
 					if st.LogFile != "" {
 						job.LogFile = st.LogFile
+					}
+					if st.Done && job.CompletedAt.IsZero() {
+						job.CompletedAt = time.Now()
 					}
 					job.mu.Unlock()
 				}
@@ -4000,10 +4243,13 @@ func (t *ToolSet) jobStatus() actool.CoreTool {
 				if !bgJobVisibleToTask(job, t.taskID) {
 					continue
 				}
-				if st, serr := sandbox.ActiveRunner().StatusBackground(context.Background(), job.ID, 64); serr == nil && st != nil {
+				if st, serr := sandbox.ActiveRunner().StatusBackground(ctx, job.ID, 64); serr == nil && st != nil {
 					job.mu.Lock()
 					job.Done = st.Done
 					job.ExitCode = st.ExitCode
+					if st.Done && job.CompletedAt.IsZero() {
+						job.CompletedAt = time.Now()
+					}
 					job.mu.Unlock()
 				}
 				job.mu.Lock()
@@ -4030,7 +4276,7 @@ func (t *ToolSet) jobOutput() actool.CoreTool {
 			"job_id": str("作业唯一标识"),
 			"tail":   intp("读取尾部最大行数（默认 100）"),
 		}, "job_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
 				JobID string `json:"job_id"`
 				Tail  int    `json:"tail"`
@@ -4048,12 +4294,19 @@ func (t *ToolSet) jobOutput() actool.CoreTool {
 			}
 
 			rawOut := ""
-			if st, serr := sandbox.ActiveRunner().StatusBackground(context.Background(), job.ID, 256*1024); serr == nil && st != nil {
+			maxOutBytes := 256 * 1024
+			if tLim := EffectiveTruncateLimit(); tLim > 0 && tLim > maxOutBytes {
+				maxOutBytes = tLim
+			}
+			if st, serr := sandbox.ActiveRunner().StatusBackground(ctx, job.ID, maxOutBytes); serr == nil && st != nil {
 				job.mu.Lock()
 				job.Done = st.Done
 				job.ExitCode = st.ExitCode
 				if st.LogFile != "" {
 					job.LogFile = st.LogFile
+				}
+				if st.Done && job.CompletedAt.IsZero() {
+					job.CompletedAt = time.Now()
 				}
 				job.mu.Unlock()
 				rawOut = st.Output
@@ -4081,12 +4334,17 @@ func (t *ToolSet) jobOutput() actool.CoreTool {
 			code := job.ExitCode
 			job.mu.Unlock()
 
+			outStr := strings.Join(lines, "\n")
+			if tLim := EffectiveTruncateLimit(); tLim > 0 && len(outStr) > tLim {
+				outStr = truncateUTF8Bytes(outStr, tLim)
+			}
+
 			return jsonResult(map[string]any{
 				"job_id":      job.ID,
 				"done":        done,
 				"exit_code":   code,
 				"lines_count": len(lines),
-				"output":      strings.Join(lines, "\n"),
+				"output":      outStr,
 			})
 		},
 	)
@@ -4099,7 +4357,7 @@ func (t *ToolSet) jobStop() actool.CoreTool {
 		obj(map[string]any{
 			"job_id": str("要终止的作业唯一标识"),
 		}, "job_id"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var args struct {
 				JobID string `json:"job_id"`
 			}
@@ -4115,6 +4373,7 @@ func (t *ToolSet) jobStop() actool.CoreTool {
 				return toolErrorf("未找到作业: %s", args.JobID), nil
 			}
 
+			job.signalStop()
 			job.mu.Lock()
 			defer job.mu.Unlock()
 
@@ -4122,9 +4381,12 @@ func (t *ToolSet) jobStop() actool.CoreTool {
 				return jsonResult(map[string]any{"job_id": job.ID, "status": "already_finished"})
 			}
 
-			_ = sandbox.ActiveRunner().StopBackground(context.Background(), job.ID)
+			_ = sandbox.ActiveRunner().StopBackground(ctx, job.ID)
 			job.Done = true
 			job.ExitCode = -9
+			if job.CompletedAt.IsZero() {
+				job.CompletedAt = time.Now()
+			}
 
 			return jsonResult(map[string]any{"job_id": job.ID, "status": "killed"})
 		},

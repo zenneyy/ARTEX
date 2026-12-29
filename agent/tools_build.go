@@ -11,11 +11,81 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/remediation"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// resolveConfinedBinToolPath validates rawPath against ctx's guard.PathPolicy (when present)
+// and rejects partial/rooted/symlink escapes via EvalSymlinks.
+func (t *ToolSet) resolveConfinedBinToolPath(ctx context.Context, rawPath, baseDir string, isWrite bool) (string, error) {
+	cleaned := strings.TrimSpace(rawPath)
+	if cleaned == "" {
+		return "", nil
+	}
+	if guard.IsUnsafePartialOrRootedPath(cleaned) {
+		return "", fmt.Errorf("拒绝使用不安全的驱动器相对或根相对路径: %s", rawPath)
+	}
+	effBase := strings.TrimSpace(baseDir)
+	if effBase == "" && t != nil {
+		effBase = strings.TrimSpace(t.runDir)
+	}
+	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+		if reason, blocked := pp.ValidatePath(cleaned, effBase, isWrite); blocked {
+			return "", fmt.Errorf("%s", reason)
+		}
+		cand := cleaned
+		if !filepath.IsAbs(cand) && effBase != "" {
+			cand = filepath.Join(effBase, cand)
+		}
+		if abs, err := filepath.Abs(cand); err == nil {
+			cand = abs
+		}
+		if resolved, rerr := filepath.EvalSymlinks(cand); rerr == nil {
+			return resolved, nil
+		}
+		if parentResolved, perr := filepath.EvalSymlinks(filepath.Dir(cand)); perr == nil {
+			return filepath.Join(parentResolved, filepath.Base(cand)), nil
+		}
+		return cand, nil
+	}
+	if taskRoot := t.taskWorkRoot(); taskRoot != "" {
+		cand := cleaned
+		if !filepath.IsAbs(cand) && effBase != "" {
+			cand = filepath.Join(effBase, cand)
+		}
+		return sandbox.ResolveConfinedPath(taskRoot, cand, false)
+	}
+	abs, err := filepath.Abs(cleaned)
+	if err != nil {
+		return "", fmt.Errorf("路径解析失败 %q: %w", rawPath, err)
+	}
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		return resolved, nil
+	}
+	if parentResolved, perr := filepath.EvalSymlinks(filepath.Dir(abs)); perr == nil {
+		return filepath.Join(parentResolved, filepath.Base(abs)), nil
+	}
+	return abs, nil
+}
+
+// truncateUTF8Tail truncates s from the front so at most maxBytes of tail remain without splitting a UTF-8 rune.
+func truncateUTF8Tail(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
 
 func splitCommandArgsBuild(cmd string) []string {
 	var args []string
@@ -90,13 +160,19 @@ func (t *ToolSet) buildIngestProject() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-
+			var pErr error
+			if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 			if in.OutDir == "" {
 				if strings.TrimSpace(in.ProjectDir) != "" {
 					in.OutDir = filepath.Join(in.ProjectDir, ".artex_build")
 				} else {
 					in.OutDir = t.defaultWorkPath(".artex_build")
 				}
+			}
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 			if in.BuildType == "" {
 				in.BuildType = "auto"
@@ -205,6 +281,15 @@ func (t *ToolSet) buildCompileInstrumented() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.LogFile != "" {
+				if in.LogFile, pErr = t.resolveConfinedBinToolPath(ctx, in.LogFile, in.ProjectDir, true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
 			if in.BuildCmd == "" {
 				in.BuildCmd = "make"
@@ -228,10 +313,10 @@ func (t *ToolSet) buildCompileInstrumented() actool.CoreTool {
 			if len(tokens) == 0 {
 				tokens = []string{"make"}
 			}
-			extraEnv := []string{
+			extraEnv := append(t.pythonExecEnv(),
 				fmt.Sprintf("CC=%s", ccPath),
 				fmt.Sprintf("CXX=%s", cxxPath),
-			}
+			)
 			if in.EnableCoverage {
 				extraEnv = append(extraEnv, "ARTEX_INSTRUMENT_COVERAGE=1")
 			}
@@ -303,19 +388,39 @@ func (t *ToolSet) buildExtractAPISignatures() actool.CoreTool {
 			var in struct {
 				ProjectDir string   `json:"project_dir"`
 				Headers    []string `json:"headers"`
-				MinScore   int      `json:"min_score"`
+				MinScore   *int     `json:"min_score"`
 				OutJSON    string   `json:"out_json"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
+			var pErr error
+			if in.ProjectDir != "" {
+				if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			for i, h := range in.Headers {
+				if in.Headers[i], pErr = t.resolveConfinedBinToolPath(ctx, h, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.OutJSON != "" {
+				if in.OutJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.OutJSON, in.ProjectDir, true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
 
-			if in.MinScore <= 0 {
-				in.MinScore = 30
+			minScore := 30
+			if in.MinScore != nil {
+				minScore = *in.MinScore
+				if minScore < 0 {
+					minScore = 0
+				}
 			}
 
 			scriptPath := resolveSkillScript("skills", "build-engine", "scripts", "type_extractor.py")
-			args := []string{scriptPath, "--min-score", fmt.Sprintf("%d", in.MinScore)}
+			args := []string{scriptPath, "--min-score", fmt.Sprintf("%d", minScore)}
 
 			if len(in.Headers) > 0 {
 				args = append(args, "--headers")
@@ -414,8 +519,29 @@ func (t *ToolSet) buildSynthesizeHarness() actool.CoreTool {
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace")
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			var pErr error
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.Header != "" {
+				if in.Header, pErr = t.resolveConfinedBinToolPath(ctx, in.Header, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.SignaturesJSON != "" {
+				if in.SignaturesJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.SignaturesJSON, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			if in.ManifestJSON != "" {
+				if in.ManifestJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.ManifestJSON, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			for i, s := range in.ExtraSources {
+				if in.ExtraSources[i], pErr = t.resolveConfinedBinToolPath(ctx, s, "", false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			scriptPath := resolveSkillScript("skills", "build-engine", "scripts", "auto_harness_synth.py")
@@ -568,7 +694,7 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				FuncName        string   `json:"func_name"`
 				Header          string   `json:"header"`
 				CompileCommands string   `json:"compile_commands"`
-				MaxRepairRounds int      `json:"max_repair_rounds"`
+				MaxRepairRounds *int     `json:"max_repair_rounds"`
 				VerifyViability *bool    `json:"verify_viability"`
 				OutDir          string   `json:"out_dir"`
 				IsCPP           bool     `json:"is_cpp"`
@@ -579,19 +705,40 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
 			}
-
+			var pErr error
+			if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace")
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
-			if in.MaxRepairRounds <= 0 {
-				in.MaxRepairRounds = EffectiveCapabilityProfile(t.taskID).HarnessCompileRounds
-				if in.MaxRepairRounds <= 0 {
-					in.MaxRepairRounds = 5
+			if in.Header != "" {
+				if in.Header, pErr = t.resolveConfinedBinToolPath(ctx, in.Header, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
 				}
 			}
+			if in.CompileCommands != "" {
+				if in.CompileCommands, pErr = t.resolveConfinedBinToolPath(ctx, in.CompileCommands, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+			for i, s := range in.ExtraSources {
+				if in.ExtraSources[i], pErr = t.resolveConfinedBinToolPath(ctx, s, in.ProjectDir, false); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
+			}
+
+			maxRepairRounds := HarnessCompileRoundsFor(t.taskID)
+			if in.MaxRepairRounds != nil {
+				maxRepairRounds = *in.MaxRepairRounds
+				if maxRepairRounds < 0 {
+					maxRepairRounds = 0
+				}
+			}
+			unlimitedRounds := maxRepairRounds == 0
 			doVerify := true
 			if in.VerifyViability != nil {
 				doVerify = *in.VerifyViability
@@ -648,7 +795,7 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				return t.runTaskPythonTool(ctx, in.OutDir, args, nil)
 			}
 
-			out, err := runLoop(buildLoopArgs("", in.MaxRepairRounds))
+			out, err := runLoop(buildLoopArgs("", maxRepairRounds))
 			if err != nil {
 				return jsonResult(map[string]any{
 					"error":  fmt.Sprintf("Harness compiler repair loop failed: %v", err),
@@ -675,8 +822,8 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 			if loopRes.Status != "success" && loopRes.HarnessSource != "" {
 				if hook := getGlobalLLMRepairHook(); hook != nil {
 					maxLLMRounds := 2
-					if in.MaxRepairRounds > 0 && in.MaxRepairRounds < maxLLMRounds {
-						maxLLMRounds = in.MaxRepairRounds
+					if !unlimitedRounds && maxRepairRounds > 0 && maxRepairRounds < maxLLMRounds {
+						maxLLMRounds = maxRepairRounds
 					}
 					for attempt := 1; attempt <= maxLLMRounds && loopRes.Status != "success"; attempt++ {
 						origBytes, rErr := os.ReadFile(loopRes.HarnessSource)
@@ -702,7 +849,11 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 						if wErr := os.WriteFile(overridePath, repairedBytes, 0o644); wErr != nil {
 							break
 						}
-						reOut, reErr := runLoop(buildLoopArgs(overridePath, max(1, in.MaxRepairRounds-loopRes.RoundsUsed)))
+						nextRounds := 0
+						if !unlimitedRounds {
+							nextRounds = max(1, maxRepairRounds-loopRes.RoundsUsed)
+						}
+						reOut, reErr := runLoop(buildLoopArgs(overridePath, nextRounds))
 						if reErr != nil {
 							break
 						}
@@ -776,6 +927,15 @@ func (t *ToolSet) javaBuildProject() actool.CoreTool {
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
+			}
+			var pErr error
+			if in.ProjectDir, pErr = t.resolveConfinedBinToolPath(ctx, in.ProjectDir, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
+			}
+			if in.OutJSON != "" {
+				if in.OutJSON, pErr = t.resolveConfinedBinToolPath(ctx, in.OutJSON, in.ProjectDir, true); pErr != nil {
+					return jsonResult(map[string]any{"error": pErr.Error()})
+				}
 			}
 
 			if in.BuildTool == "" {
@@ -860,8 +1020,9 @@ func (t *ToolSet) javaSynthesizeJazzerHarness() actool.CoreTool {
 			if in.OutDir == "" {
 				in.OutDir = t.defaultWorkPath("fuzz_workspace", "jazzer")
 			}
-			if absOut, err := filepath.Abs(in.OutDir); err == nil {
-				in.OutDir = absOut
+			var pErr error
+			if in.OutDir, pErr = t.resolveConfinedBinToolPath(ctx, in.OutDir, "", true); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 			if in.ParamTypes == "" {
 				in.ParamTypes = "byte[]"
@@ -1064,8 +1225,9 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 			if strings.TrimSpace(in.HarnessFile) == "" {
 				return jsonResult(map[string]any{"error": "harness_file is required"})
 			}
-			if !filepath.IsAbs(in.HarnessFile) {
-				in.HarnessFile = t.defaultWorkPath(in.HarnessFile)
+			var pErr error
+			if in.HarnessFile, pErr = t.resolveConfinedBinToolPath(ctx, in.HarnessFile, "", false); pErr != nil {
+				return jsonResult(map[string]any{"error": pErr.Error()})
 			}
 
 			harnessDir := filepath.Dir(in.HarnessFile)
@@ -1077,10 +1239,28 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 				cp = harnessDir + string(os.PathListSeparator) + cp
 			}
 
+			hooksFile := filepath.Join(harnessDir, "ArtexSecurityHooks.java")
+			if _, statErr := os.Stat(hooksFile); statErr != nil {
+				altHooks := filepath.Join(harnessDir, "sanitizers", "ArtexSecurityHooks.java")
+				if _, aErr := os.Stat(altHooks); aErr == nil {
+					hooksFile = altHooks
+				}
+			}
+			hasHooks := false
+			if _, statErr := os.Stat(hooksFile); statErr == nil {
+				hasHooks = true
+			} else if _, classErr := os.Stat(filepath.Join(harnessDir, "fuzz", "sanitizers", "ArtexSecurityHooks.class")); classErr == nil {
+				hasHooks = true
+			}
+
 			// Always write reproducible launch script
 			runScript := filepath.Join(harnessDir, "run_jazzer.sh")
-			scriptContent := fmt.Sprintf("#!/usr/bin/env bash\n# Jazzer JVM Fuzzer Launcher\njazzer --cp=%s --target_class=%s -runs=%d -max_total_time=%d\n",
-				cp, targetClass, in.Runs, in.Timeout)
+			customHookFlag := ""
+			if hasHooks {
+				customHookFlag = " --custom_hooks=fuzz.sanitizers.ArtexSecurityHooks"
+			}
+			scriptContent := fmt.Sprintf("#!/usr/bin/env bash\n# Jazzer JVM Fuzzer Launcher\njazzer --cp=%s --target_class=%s%s -runs=%d -max_total_time=%d\n",
+				cp, targetClass, customHookFlag, in.Runs, in.Timeout)
 			_ = os.WriteFile(runScript, []byte(scriptContent), 0755)
 
 			rt := resolveJazzerRuntime()
@@ -1114,13 +1294,6 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 					compileCP = compileCP + string(os.PathListSeparator) + rt.JarPath
 				}
 				javaFiles := []string{in.HarnessFile}
-				hooksFile := filepath.Join(harnessDir, "ArtexSecurityHooks.java")
-				if _, statErr := os.Stat(hooksFile); statErr != nil {
-					altHooks := filepath.Join(harnessDir, "sanitizers", "ArtexSecurityHooks.java")
-					if _, aErr := os.Stat(altHooks); aErr == nil {
-						hooksFile = altHooks
-					}
-				}
 				if _, statErr := os.Stat(hooksFile); statErr == nil {
 					javaFiles = append(javaFiles, hooksFile)
 				}
@@ -1129,6 +1302,7 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 					if compOut, compErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 						Program:    "javac",
 						Args:       compileArgs,
+						Env:        t.pythonExecEnv(),
 						WorkingDir: harnessDir,
 					}); compErr != nil {
 						return jsonResult(map[string]any{
@@ -1144,6 +1318,7 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 					if compOut, compErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
 						Program:    javacBin,
 						Args:       compileArgs,
+						Env:        t.pythonExecEnv(),
 						WorkingDir: harnessDir,
 					}); compErr != nil {
 						return jsonResult(map[string]any{
@@ -1167,6 +1342,9 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 				fmt.Sprintf("-runs=%d", in.Runs),
 				fmt.Sprintf("-max_total_time=%d", in.Timeout),
 			}
+			if hasHooks {
+				jazzerArgs = append(jazzerArgs, "--custom_hooks=fuzz.sanitizers.ArtexSecurityHooks")
+			}
 			prog := rt.JavaBin
 			runArgs := append([]string{"-cp", cp + string(os.PathListSeparator) + rt.JarPath, "com.code_intelligence.jazzer.Jazzer"}, jazzerArgs...)
 			if rt.BinPath != "" {
@@ -1177,6 +1355,7 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 			execRes, execErr := sandbox.ActiveRunner().Exec(runCtx, sandbox.ExecRequest{
 				Program:    prog,
 				Args:       runArgs,
+				Env:        t.pythonExecEnv(),
 				WorkingDir: harnessDir,
 				Timeout:    time.Duration(in.Timeout+15) * time.Second,
 			})
@@ -1210,9 +1389,7 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 				}
 			}
 
-			if len(outStr) > 6000 {
-				outStr = outStr[len(outStr)-6000:]
-			}
+			outStr = truncateUTF8Tail(outStr, 6000)
 			status := "completed"
 			if len(issues) > 0 {
 				status = "crash_found"

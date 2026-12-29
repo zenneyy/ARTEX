@@ -4,15 +4,19 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/opsec"
 )
@@ -24,10 +28,46 @@ func (t *ToolSet) SetEgressProxy(addr, caCert string) {
 	t.egressCA = strings.TrimSpace(caCert)
 }
 
+const (
+	proxyAllowCacheTTL     = 30 * time.Second
+	proxyAllowCacheMaxSize = 128
+)
+
+type cachedProxyEndpoints struct {
+	parsedURL     *url.URL
+	proxyHostPort string
+	allowed       map[string]bool
+	expiresAt     time.Time
+}
+
+var (
+	proxyAllowCacheMu sync.RWMutex
+	proxyAllowCache   = make(map[string]cachedProxyEndpoints)
+)
+
+func cloneURL(u *url.URL) *url.URL {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	return &cp
+}
+
+func cloneAllowedSet(src map[string]bool) map[string]bool {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
 // resolveProxyAllowEndpoints parses an operator proxy URL into a URL plus the
 // exact resolved IP:port tuples permitted by the dial-time Control hook (normalizing
 // localhost/::1 and pre-resolving proxy hostnames so arbitrary ports on the proxy host
-// can never bypass RoE).
+// can never bypass RoE), caching resolved entries safely with a short TTL.
 func resolveProxyAllowEndpoints(rawProxy string) (*url.URL, string, map[string]bool, error) {
 	pu := strings.TrimSpace(rawProxy)
 	if pu == "" {
@@ -36,6 +76,15 @@ func resolveProxyAllowEndpoints(rawProxy string) (*url.URL, string, map[string]b
 	if !strings.Contains(pu, "://") {
 		pu = "http://" + pu
 	}
+
+	now := time.Now()
+	proxyAllowCacheMu.RLock()
+	if ent, ok := proxyAllowCache[pu]; ok && now.Before(ent.expiresAt) {
+		proxyAllowCacheMu.RUnlock()
+		return cloneURL(ent.parsedURL), ent.proxyHostPort, cloneAllowedSet(ent.allowed), nil
+	}
+	proxyAllowCacheMu.RUnlock()
+
 	u, err := url.Parse(pu)
 	if err != nil || u.Host == "" {
 		return nil, "", nil, fmt.Errorf("出口代理解析失败: %v", err)
@@ -73,7 +122,49 @@ func resolveProxyAllowEndpoints(rawProxy string) (*url.URL, string, map[string]b
 			allowed[strings.ToLower(net.JoinHostPort(ip.String(), port))] = true
 		}
 	}
+
+	proxyAllowCacheMu.Lock()
+	if len(proxyAllowCache) >= proxyAllowCacheMaxSize {
+		for k, ent := range proxyAllowCache {
+			if !now.Before(ent.expiresAt) {
+				delete(proxyAllowCache, k)
+			}
+		}
+		if len(proxyAllowCache) >= proxyAllowCacheMaxSize {
+			clear(proxyAllowCache)
+		}
+	}
+	proxyAllowCache[pu] = cachedProxyEndpoints{
+		parsedURL:     cloneURL(u),
+		proxyHostPort: proxyHostPort,
+		allowed:       cloneAllowedSet(allowed),
+		expiresAt:     now.Add(proxyAllowCacheTTL),
+	}
+	proxyAllowCacheMu.Unlock()
+
 	return u, proxyHostPort, allowed, nil
+}
+
+// proxyAllowsAddr checks whether addr matches a cached/resolved proxy endpoint without copying the map on cache hit.
+func proxyAllowsAddr(rawProxy, addr string) bool {
+	pu := strings.TrimSpace(rawProxy)
+	if pu == "" {
+		return false
+	}
+	if !strings.Contains(pu, "://") {
+		pu = "http://" + pu
+	}
+	lowAddr := strings.ToLower(addr)
+	now := time.Now()
+	proxyAllowCacheMu.RLock()
+	if ent, ok := proxyAllowCache[pu]; ok && now.Before(ent.expiresAt) {
+		okAddr := ent.allowed[lowAddr]
+		proxyAllowCacheMu.RUnlock()
+		return okAddr
+	}
+	proxyAllowCacheMu.RUnlock()
+	_, _, allowed, err := resolveProxyAllowEndpoints(pu)
+	return err == nil && allowed[lowAddr]
 }
 
 func stripCrossOriginRedirectHeaders(req *http.Request, via []*http.Request) {
@@ -108,7 +199,7 @@ func newScopeControlledDialer(taskID int64, timeout time.Duration, proxyURL stri
 			if len(allowedProxyAddrs) == 0 {
 				for _, envKey := range []string{"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"} {
 					if ep := strings.TrimSpace(os.Getenv(envKey)); ep != "" {
-						if _, _, envAllowed, eerr := resolveProxyAllowEndpoints(ep); eerr == nil && envAllowed[strings.ToLower(address)] {
+						if proxyAllowsAddr(ep, address) {
 							return nil
 						}
 					}
@@ -135,7 +226,27 @@ func newScopeControlledDialer(taskID int64, timeout time.Duration, proxyURL stri
 // with dial-time RoE/scope enforcement, redirect validation, and OPSEC header
 // normalization via opsec.WrapBrowserHeaders.
 func (t *ToolSet) buildHTTPClient(jar http.CookieJar, follow, insecure bool, timeout time.Duration) (*http.Client, error) {
-	dialer, parsedProxy, _, err := newScopeControlledDialer(t.taskID, 10*time.Second, t.egressProxy)
+	rc := RuntimeConfigSnapshot()
+	scaleTimeout := func(d time.Duration) time.Duration {
+		if d <= 0 {
+			return d
+		}
+		if rc != nil && rc.TimeoutScale > 0 && rc.TimeoutScale != 1.0 {
+			scaled := time.Duration(float64(d) * rc.TimeoutScale)
+			if scaled < time.Second {
+				scaled = time.Second
+			}
+			return scaled
+		}
+		return d
+	}
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	timeout = scaleTimeout(timeout)
+
+	dialTimeout := scaleTimeout(10 * time.Second)
+	dialer, parsedProxy, _, err := newScopeControlledDialer(t.taskID, dialTimeout, t.egressProxy)
 	if err != nil {
 		return nil, err
 	}
@@ -147,13 +258,24 @@ func (t *ToolSet) buildHTTPClient(jar http.CookieJar, follow, insecure bool, tim
 
 	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: insecure}
 	if t.egressCA != "" {
-		if pem, err := os.ReadFile(t.egressCA); err == nil {
-			pool, _ := x509.SystemCertPool()
-			if pool == nil {
-				pool = x509.NewCertPool()
+		caPath := filepath.Clean(t.egressCA)
+		caMaxBytes := int64(1 << 20)
+		if rc != nil {
+			if fb := int64(rc.EffectiveMaxFieldBytes()); fb > caMaxBytes {
+				caMaxBytes = fb
 			}
-			if pool.AppendCertsFromPEM(pem) {
-				tlsCfg.RootCAs = pool
+		}
+		if f, err := os.Open(caPath); err == nil {
+			pem, rerr := io.ReadAll(io.LimitReader(f, caMaxBytes))
+			_ = f.Close()
+			if rerr == nil && len(pem) > 0 {
+				pool, _ := x509.SystemCertPool()
+				if pool == nil {
+					pool = x509.NewCertPool()
+				}
+				if pool.AppendCertsFromPEM(pem) {
+					tlsCfg.RootCAs = pool
+				}
 			}
 		}
 	}
@@ -162,8 +284,8 @@ func (t *ToolSet) buildHTTPClient(jar http.CookieJar, follow, insecure bool, tim
 		Proxy:                 proxyFn,
 		DialContext:           dialer.DialContext,
 		MaxIdleConns:          32,
-		IdleConnTimeout:       30 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
+		IdleConnTimeout:       scaleTimeout(30 * time.Second),
+		TLSHandshakeTimeout:   scaleTimeout(15 * time.Second),
 		ExpectContinueTimeout: 2 * time.Second,
 		ForceAttemptHTTP2:     true,
 		TLSClientConfig:       tlsCfg,
@@ -184,11 +306,13 @@ func (t *ToolSet) buildHTTPClient(jar http.CookieJar, follow, insecure bool, tim
 		if allowed, reason := t.authorizeWebTarget(req.Context(), req.URL.String()); !allowed {
 			return fmt.Errorf("redirect scope violation: %s", reason)
 		}
-		if err := verifyProxiedTargetIPs(req.Context(), t.taskID, req.URL.String()); err != nil {
-			return err
+		if parsedProxy != nil || envProxyActive(req) {
+			if err := verifyProxiedTargetIPs(req.Context(), t.taskID, req.URL.String()); err != nil {
+				return err
+			}
 		}
 		stripCrossOriginRedirectHeaders(req, via)
-		if t != nil && t.dryRun && !isSafeHTTPMethod(req.Method) {
+		if t != nil && (t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun) && !isSafeHTTPMethod(req.Method) {
 			return fmt.Errorf("redirect dry-run blocks method %s", req.Method)
 		}
 		if t != nil && t.programProfile != nil {
@@ -291,7 +415,13 @@ func unwrapHTTPTransport(rt http.RoundTripper) *http.Transport {
 }
 
 func (p *pacingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	if p.ts != nil && p.ts.taskID > 0 {
+	if p.ts != nil && req != nil && req.URL != nil {
+		rel, err := p.ts.preflightProgramHTTP(req.Context(), req.Method, req.URL.String())
+		if err != nil {
+			return nil, err
+		}
+		defer rel()
+	} else if p.ts != nil && p.ts.taskID > 0 {
 		rel, err := p.ts.acquireStealthProgramPacing(req.Context())
 		if err != nil {
 			return nil, err

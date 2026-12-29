@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"fmt"
@@ -36,13 +36,22 @@ const DefaultTargetUserAgent = opsec.DefaultUserAgent
 //
 // 唯一的归一化是去掉首尾空白；其余字节原样保留。错误信息只给位置与字节值，
 // 不回显 UA 原文，避免把恶意内容写进日志。
+func effectiveToolUserAgentMaxBytes() int {
+	maxBytes := toolUserAgentMaxBytes
+	if fb := EffectiveMaxFieldBytes(); fb > 0 && fb < maxBytes {
+		maxBytes = fb
+	}
+	return maxBytes
+}
+
 func normalizeToolUserAgent(raw string) (string, error) {
 	ua := strings.TrimSpace(raw)
 	if ua == "" {
 		return "", nil
 	}
-	if len(ua) > toolUserAgentMaxBytes {
-		return "", fmt.Errorf("user_agent 过长：%d 字节，上限 %d 字节", len(ua), toolUserAgentMaxBytes)
+	maxBytes := effectiveToolUserAgentMaxBytes()
+	if len(ua) > maxBytes {
+		return "", fmt.Errorf("user_agent 过长：%d 字节，上限 %d 字节", len(ua), maxBytes)
 	}
 	for i := 0; i < len(ua); i++ {
 		if b := ua[i]; b < 0x20 || b > 0x7e {

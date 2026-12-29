@@ -65,6 +65,10 @@ func (t *ToolSet) runSemanticDiffEngine(ctx context.Context, domain, projectDir,
 		args = append(args, "--domain", domain)
 	}
 	if projectDir != "" {
+		var pErr error
+		if projectDir, pErr = t.resolveConfinedBinToolPath(ctx, projectDir, "", false); pErr != nil {
+			return nil, pErr
+		}
 		args = append(args, "--project-dir", projectDir)
 	}
 	writeTmp := func(name, content string, flag string) {
@@ -85,15 +89,19 @@ func (t *ToolSet) runSemanticDiffEngine(ctx context.Context, domain, projectDir,
 	writeTmp("old_iac.txt", oldIaC, "--old-iac")
 	writeTmp("new_iac.txt", newIaC, "--new-iac")
 	if outJSON != "" {
+		var pErr error
+		if outJSON, pErr = t.resolveConfinedBinToolPath(ctx, outJSON, "", true); pErr != nil {
+			return nil, pErr
+		}
 		args = append(args, "--out-json", outJSON)
 	}
 	rawOut, runErr := t.runTaskPythonTool(ctx, workDir, args, nil)
-	if runErr != nil && len(rawOut) == 0 {
-		return nil, runErr
+	if runErr != nil {
+		return nil, fmt.Errorf("semantic_diff_engine failed: %w (%s)", runErr, truncateUTF8Bytes(strings.TrimSpace(string(rawOut)), 512))
 	}
 	var parsed map[string]any
 	if jerr := json.Unmarshal(rawOut, &parsed); jerr != nil {
-		return nil, fmt.Errorf("invalid semantic_diff_engine output: %w (%s)", jerr, string(rawOut))
+		return nil, fmt.Errorf("invalid semantic_diff_engine output: %w (%s)", jerr, truncateUTF8Bytes(string(rawOut), 512))
 	}
 	return parsed, nil
 }
@@ -146,6 +154,9 @@ func (t *ToolSet) patchWatchManage() actool.CoreTool {
 						return toolError("【范围安全拦截】" + reason), nil
 					}
 				} else if tgt != "" {
+					if _, pErr := t.resolveConfinedBinToolPath(ctx, tgt, "", false); pErr != nil {
+						return toolError("【路径安全拦截】" + pErr.Error()), nil
+					}
 					if pp, ok := guard.PathPolicyFromContext(ctx); ok {
 						checkPayload, _ := json.Marshal(map[string]any{"local_path": tgt})
 						if reason, blocked := pp.ValidateToolCall("patch_watch_manage", checkPayload); blocked {
@@ -247,20 +258,20 @@ func (t *ToolSet) patchSemanticDiff() actool.CoreTool {
 		"patch_semantic_diff",
 		"【Stage 1 多域全量语义补丁差分引擎】对 Code（Go/JS/TS/PHP/Py/Java/C）、API Contract（OpenAPI/GraphQL）、Cloud/IaC/K8s 清单或 AndroidManifest/JADX/JNI 执行前后对比；识别 added_guard、weakened_check、removed_guard 与新增 + 行 new_sink_regression，解析 1-2 跳调用链并同步生成 Draft A 与 Draft B 蓝图。",
 		obj(map[string]any{
-			"domain":       str("目标域：git_repo | web_plugin | js_bundle | api_schema | cloud_iac | k8s | android_apk | browser_extension"),
-			"diff_text":    str("可选：unified diff 文本"),
-			"repo_path":    str("可选：本地 Git 仓库路径（配合 old_ref / new_ref）"),
-			"project_dir":  str("可选：完整源码根目录，用于 1-2 跳 caller/callee 路由解析"),
-			"old_ref":      str("可选：旧版本 Git ref"),
-			"new_ref":      str("可选：新版本 Git ref"),
-			"old_schema":   str("可选：旧版 OpenAPI/GraphQL JSON 文本"),
-			"new_schema":   str("可选：新版 OpenAPI/GraphQL JSON 文本"),
-			"old_iac":      str("可选：旧版 Cloud/IAM/K8s/Terraform 文本"),
-			"new_iac":      str("可选：新版 Cloud/IAM/K8s/Terraform 文本"),
-			"old_manifest": str("可选：旧版 AndroidManifest.xml 文本"),
-			"new_manifest": str("可选：新版 AndroidManifest.xml 文本"),
+			"domain":        str("目标域：git_repo | web_plugin | js_bundle | api_schema | cloud_iac | k8s | android_apk | browser_extension"),
+			"diff_text":     str("可选：unified diff 文本"),
+			"repo_path":     str("可选：本地 Git 仓库路径（配合 old_ref / new_ref）"),
+			"project_dir":   str("可选：完整源码根目录，用于 1-2 跳 caller/callee 路由解析"),
+			"old_ref":       str("可选：旧版本 Git ref"),
+			"new_ref":       str("可选：新版本 Git ref"),
+			"old_schema":    str("可选：旧版 OpenAPI/GraphQL JSON 文本"),
+			"new_schema":    str("可选：新版 OpenAPI/GraphQL JSON 文本"),
+			"old_iac":       str("可选：旧版 Cloud/IAM/K8s/Terraform 文本"),
+			"new_iac":       str("可选：新版 Cloud/IAM/K8s/Terraform 文本"),
+			"old_manifest":  str("可选：旧版 AndroidManifest.xml 文本"),
+			"new_manifest":  str("可选：新版 AndroidManifest.xml 文本"),
 			"diff_event_id": intp("可选：关联的 patch_diff_events.id，自动落库语义结果"),
-			"out_json":     str("可选：结果输出路径"),
+			"out_json":      str("可选：结果输出路径"),
 		}),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -281,6 +292,12 @@ func (t *ToolSet) patchSemanticDiff() actool.CoreTool {
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			if in.RepoPath != "" {
+				var pErr error
+				if in.RepoPath, pErr = t.resolveConfinedBinToolPath(ctx, in.RepoPath, "", false); pErr != nil {
+					return toolErrorf("【路径安全拦截】repo_path: %v", pErr), nil
+				}
 			}
 			diffText := in.DiffText
 			if diffText == "" && in.RepoPath != "" && in.OldRef != "" && in.NewRef != "" {

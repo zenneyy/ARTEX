@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 // 知识库工具：kb_search / kb_get / kb_mark_used。
 //
@@ -12,11 +12,14 @@
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 
 	actool "github.com/Autumn-27/norma/tool"
 
@@ -30,12 +33,281 @@ type KBStore interface {
 	MarkUsed(id int64) error
 }
 
+// KBLearnedWriter is an optional extension implemented by *db.KBStore for
+// persisting learned techniques without breaking read-only KBStore mocks.
+type KBLearnedWriter interface {
+	UpsertLearned(in db.KBEntryInput) (*db.KBEntry, bool, error)
+}
+
 var kbStore KBStore
 
 // SetKBStore wires the shared knowledge base; nil disables the tools.
 func SetKBStore(s KBStore) { kbStore = s }
 
 const kbUnavailable = "知识库未启用：服务端没有初始化知识库存储"
+
+// KBTechniqueInput carries a distilled technique (WAF bypass, auth chain, or verified finding)
+// queued asynchronously into KB v2 via RecordKBTechniqueAsync.
+type KBTechniqueInput struct {
+	Title       string
+	Description string
+	Detail      string
+	Commands    []string
+	Tags        []string
+	Layer       string
+	Confidence  string
+	Source      string
+	Product     string
+	Products    []string
+	VulnClass   string
+	VulnClasses []string
+	Platforms   []string
+	CVEIDs      []string
+	TaskID      int64
+	FindingID   int64
+	CreatedBy   string
+}
+
+type kbAsyncItem struct {
+	writer KBLearnedWriter
+	entry  db.KBEntryInput
+	done   chan struct{}
+}
+
+const (
+	kbAsyncQueueCap = 256
+	kbDedupCacheCap = 4096
+)
+
+var (
+	kbAsyncOnce sync.Once
+	kbAsyncCh   chan kbAsyncItem
+
+	kbDedupMu    sync.Mutex
+	kbDedupSet   = make(map[string]struct{})
+	kbDedupOrder []string
+)
+
+func initKBAsyncWorker() {
+	kbAsyncCh = make(chan kbAsyncItem, kbAsyncQueueCap)
+	go func() {
+		for item := range kbAsyncCh {
+			if item.writer != nil {
+				if _, _, err := item.writer.UpsertLearned(item.entry); err != nil {
+					log.Printf("[kb] async distill upsert: %v", err)
+				}
+			}
+			if item.done != nil {
+				close(item.done)
+			}
+		}
+	}()
+}
+
+func truncateKBRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || s == "" {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func computeKBTechniqueHash(title, desc, detail string, commands []string) string {
+	norm := func(s string) string {
+		return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
+	}
+	var b strings.Builder
+	b.WriteString(norm(title))
+	b.WriteByte('\n')
+	b.WriteString(norm(desc))
+	b.WriteByte('\n')
+	b.WriteString(norm(detail))
+	for _, c := range commands {
+		nc := norm(c)
+		if nc != "" {
+			b.WriteByte('\n')
+			b.WriteString(nc)
+		}
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:16])
+}
+
+func claimKBDedupKey(key string) bool {
+	kbDedupMu.Lock()
+	defer kbDedupMu.Unlock()
+	if _, exists := kbDedupSet[key]; exists {
+		return false
+	}
+	if len(kbDedupOrder) >= kbDedupCacheCap {
+		evict := kbDedupOrder[0]
+		kbDedupOrder = kbDedupOrder[1:]
+		delete(kbDedupSet, evict)
+	}
+	kbDedupSet[key] = struct{}{}
+	kbDedupOrder = append(kbDedupOrder, key)
+	return true
+}
+
+func resetKBDedupForTest() {
+	kbDedupMu.Lock()
+	kbDedupSet = make(map[string]struct{})
+	kbDedupOrder = nil
+	kbDedupMu.Unlock()
+}
+
+func prepareKBTechniqueEntry(in KBTechniqueInput) (db.KBEntryInput, string, bool) {
+	title := truncateKBRunes(strings.Join(strings.Fields(in.Title), " "), db.MaxKBTitleRunes)
+	detail := truncateKBRunes(in.Detail, db.MaxKBDetailRunes)
+	if title == "" || detail == "" {
+		return db.KBEntryInput{}, "", false
+	}
+	desc := truncateKBRunes(in.Description, db.MaxKBDescriptionRunes)
+
+	vc := strings.TrimSpace(db.NormalizeVulnClass(in.VulnClass))
+	if vc == "" && len(in.VulnClasses) > 0 {
+		vc = strings.TrimSpace(db.NormalizeVulnClass(in.VulnClasses[0]))
+	}
+	vcKey := strings.ToLower(vc)
+	if vcKey == "" {
+		vcKey = "general"
+	}
+
+	prod := strings.TrimSpace(in.Product)
+	if prod == "" && len(in.Products) > 0 {
+		prod = strings.TrimSpace(in.Products[0])
+	}
+	prodKey := strings.ToLower(prod)
+	if prodKey == "" {
+		prodKey = "generic"
+	}
+
+	cmds := make([]string, 0, min(len(in.Commands), db.MaxKBCommands))
+	for _, c := range in.Commands {
+		c = truncateKBRunes(c, db.MaxKBCommandRunes)
+		if c != "" {
+			cmds = append(cmds, c)
+			if len(cmds) >= db.MaxKBCommands {
+				break
+			}
+		}
+	}
+
+	tags := make([]string, 0, min(len(in.Tags), db.MaxKBTags))
+	seenTag := make(map[string]bool, len(in.Tags))
+	for _, tg := range in.Tags {
+		tg = strings.ToLower(truncateKBRunes(tg, db.MaxKBTagRunes))
+		if tg != "" && !seenTag[tg] {
+			seenTag[tg] = true
+			tags = append(tags, tg)
+			if len(tags) >= db.MaxKBTags {
+				break
+			}
+		}
+	}
+
+	products := make([]string, 0, len(in.Products)+1)
+	if prod != "" {
+		products = append(products, prod)
+	}
+	products = append(products, in.Products...)
+
+	vulnClasses := make([]string, 0, len(in.VulnClasses)+1)
+	if vc != "" {
+		vulnClasses = append(vulnClasses, vc)
+	}
+	vulnClasses = append(vulnClasses, in.VulnClasses...)
+
+	layer := strings.TrimSpace(in.Layer)
+	if !db.ValidKBLayer(layer) {
+		if vc != "" {
+			layer = db.KBLayerWeakness
+		} else {
+			layer = db.KBLayerGeneral
+		}
+	}
+	conf := strings.TrimSpace(in.Confidence)
+	if !db.ValidKBConfidence(conf) {
+		conf = db.KBConfidenceObserved
+	}
+
+	var taskPtr, findingPtr *int64
+	if in.TaskID > 0 {
+		v := in.TaskID
+		taskPtr = &v
+	}
+	if in.FindingID > 0 {
+		v := in.FindingID
+		findingPtr = &v
+	}
+
+	techHash := computeKBTechniqueHash(title, desc, detail, cmds)
+	dedupKey := vcKey + "|" + prodKey + "|" + techHash
+
+	entry := db.KBEntryInput{
+		Title:       title,
+		Description: desc,
+		Detail:      detail,
+		Commands:    cmds,
+		Tags:        tags,
+		Layer:       layer,
+		Origin:      db.KBOriginLearned,
+		Confidence:  conf,
+		Source:      strings.TrimSpace(in.Source),
+		TaskID:      taskPtr,
+		FindingID:   findingPtr,
+		CreatedBy:   strings.TrimSpace(in.CreatedBy),
+		Products:    products,
+		VulnClasses: vulnClasses,
+		Platforms:   in.Platforms,
+		CVEIDs:      in.CVEIDs,
+	}
+	return entry, dedupKey, true
+}
+
+// RecordKBTechniqueAsync non-blockingly distills a novel bypass, auth chain, or
+// verified exploitation technique into KB v2, deduped by (vuln_class, product, technique_hash).
+// Adds zero DB latency to hot paths (report_finding / bypass_record_winning).
+func RecordKBTechniqueAsync(in KBTechniqueInput) (queued bool, dedupKey string) {
+	writer, ok := kbStore.(KBLearnedWriter)
+	if !ok || writer == nil {
+		return false, ""
+	}
+	entry, key, valid := prepareKBTechniqueEntry(in)
+	if !valid {
+		return false, ""
+	}
+	if !claimKBDedupKey(key) {
+		return false, key
+	}
+	kbAsyncOnce.Do(initKBAsyncWorker)
+	select {
+	case kbAsyncCh <- kbAsyncItem{writer: writer, entry: entry}:
+		return true, key
+	default:
+		return false, key
+	}
+}
+
+func flushKBAsyncForTest(ctx context.Context) error {
+	kbAsyncOnce.Do(initKBAsyncWorker)
+	done := make(chan struct{})
+	select {
+	case kbAsyncCh <- kbAsyncItem{done: done}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
 // kbSearch 检索知识库。只回摘要（title/description/tags），正文用 kb_get 取，
 // 避免一次检索就把上下文撑满。
@@ -224,6 +496,117 @@ func (t *ToolSet) kbMarkUsed() actool.CoreTool {
 				return kbToolError("记录采纳", err)
 			}
 			return actool.Text(fmt.Sprintf("kb entry %d marked used", a.ID)), nil
+		},
+	)
+}
+
+// kbRecord non-blockingly queues a newly discovered bypass, auth chain, or
+// verified exploitation technique for async distillation into KB v2.
+func (t *ToolSet) kbRecord() actool.CoreTool {
+	return writeTool(
+		"kb_record",
+		"将新发现的 WAF 绕过、多跳认证链、组件特征或零日利用技巧异步沉淀入内部知识库（非阻塞、按漏洞类+产品+技术指纹自动去重，不拖慢探测热路径）。"+
+			"只记录已实证有效的关键方法/命令与约束条件，避免写入无根据猜测。",
+		obj(map[string]any{
+			"title":        str("技巧标题（简洁可检索，如「Cloudflare 双重 URL 编码绕过 SQLi 拦截」）"),
+			"detail":       str("完整技巧正文：触发条件、绕过原理、验证方法与边界"),
+			"description":  str("可选：一句话摘要"),
+			"commands":     map[string]any{"type": "array", "items": str("命令或可复现 payload"), "description": "可复现命令/payload 列表"},
+			"tags":         map[string]any{"type": "array", "items": str("标签"), "description": "检索标签，如 [\"waf\",\"cloudflare\",\"sqli\"]"},
+			"layer":        str("可选：知识分层 general|object|infra|weakness|evidence（默认按 vuln_class 归入 weakness）"),
+			"confidence":   str("可选：observed|inferred（默认 observed）"),
+			"product":      str("可选：关联产品/WAF/组件名，如 cloudflare / spring / shiro"),
+			"products":     map[string]any{"type": "array", "items": str("产品名"), "description": "关联产品列表"},
+			"vuln_class":   str("可选：主要漏洞类别，如 sqli / xss / auth_bypass / rce"),
+			"vuln_classes": map[string]any{"type": "array", "items": str("漏洞类"), "description": "漏洞类别列表"},
+			"platforms":    map[string]any{"type": "array", "items": str("平台"), "description": "适用平台/技术栈，如 [\"linux\",\"java\"]"},
+			"cve_ids":      map[string]any{"type": "array", "items": str("CVE"), "description": "关联 CVE 编号列表"},
+			"source":       str("可选：来源说明（默认 kb_record）"),
+			"finding_id":   idp("可选：关联的已确认漏洞 finding_id"),
+		}, "title", "detail"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if kbStore == nil {
+				return jsonResult(map[string]any{
+					"queued":  false,
+					"enabled": false,
+					"note":    kbUnavailable + "。已跳过知识库写入。",
+				})
+			}
+			if _, ok := kbStore.(KBLearnedWriter); !ok {
+				return actool.Errorf("kb_record 未启用：当前知识库存储不支持写入"), nil
+			}
+			var a struct {
+				Title       string   `json:"title"`
+				Detail      string   `json:"detail"`
+				Description string   `json:"description"`
+				Commands    []string `json:"commands"`
+				Tags        []string `json:"tags"`
+				Layer       string   `json:"layer"`
+				Confidence  string   `json:"confidence"`
+				Product     string   `json:"product"`
+				Products    []string `json:"products"`
+				VulnClass   string   `json:"vuln_class"`
+				VulnClasses []string `json:"vuln_classes"`
+				Platforms   []string `json:"platforms"`
+				CVEIDs      []string `json:"cve_ids"`
+				Source      string   `json:"source"`
+				FindingID   int64    `json:"finding_id"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("参数解析失败"), nil
+			}
+			if strings.TrimSpace(a.Title) == "" || strings.TrimSpace(a.Detail) == "" {
+				return actool.Errorf("title 和 detail 必填"), nil
+			}
+			if l := strings.TrimSpace(a.Layer); l != "" && !db.ValidKBLayer(l) {
+				return actool.Errorf(fmt.Sprintf("不支持的 layer %q；仅允许 general|object|infra|weakness|evidence", a.Layer)), nil
+			}
+			if c := strings.TrimSpace(a.Confidence); c != "" && !db.ValidKBConfidence(c) {
+				return actool.Errorf(fmt.Sprintf("不支持的 confidence %q；仅允许 observed|inferred", a.Confidence)), nil
+			}
+			ri := RunInfoFrom(ctx)
+			taskID := t.taskID
+			if taskID == 0 {
+				taskID = ri.TaskID
+			}
+			actor := t.worker
+			if actor == "" {
+				actor = ri.Kind
+			}
+			src := strings.TrimSpace(a.Source)
+			if src == "" {
+				src = "kb_record"
+			}
+			queued, dedupKey := RecordKBTechniqueAsync(KBTechniqueInput{
+				Title:       a.Title,
+				Description: a.Description,
+				Detail:      a.Detail,
+				Commands:    a.Commands,
+				Tags:        a.Tags,
+				Layer:       a.Layer,
+				Confidence:  a.Confidence,
+				Source:      src,
+				Product:     a.Product,
+				Products:    a.Products,
+				VulnClass:   a.VulnClass,
+				VulnClasses: a.VulnClasses,
+				Platforms:   a.Platforms,
+				CVEIDs:      a.CVEIDs,
+				TaskID:      taskID,
+				FindingID:   a.FindingID,
+				CreatedBy:   actor,
+			})
+			return jsonResult(map[string]any{
+				"queued":    queued,
+				"deduped":   !queued && dedupKey != "",
+				"dedup_key": dedupKey,
+				"status": func() string {
+					if queued {
+						return "queued_async"
+					}
+					return "deduped_or_dropped"
+				}(),
+			})
 		},
 	)
 }

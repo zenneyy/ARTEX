@@ -341,20 +341,20 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 		},
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
-				Target       string  `json:"target"`
-				Wildcard     bool    `json:"wildcard"`
-				Confirm      bool    `json:"confirm"`
-				NoBrowser    bool    `json:"no_browser"`
-				NoPassive    bool    `json:"no_passive"`
-				Depth        int     `json:"depth"`
-				MaxPages     int     `json:"max_pages"`
-				Rate         float64 `json:"rate"`
-				Concurrency  int     `json:"concurrency"`
-				OutJSON      string  `json:"out_json"`
-				BrowserPath  string  `json:"browser_path"`
-				Cookie       string  `json:"cookie"`
-				StorageState string  `json:"storage_state"`
-				AssetID      int64   `json:"asset_id"`
+				Target       string   `json:"target"`
+				Wildcard     bool     `json:"wildcard"`
+				Confirm      bool     `json:"confirm"`
+				NoBrowser    bool     `json:"no_browser"`
+				NoPassive    bool     `json:"no_passive"`
+				Depth        *int     `json:"depth"`
+				MaxPages     *int     `json:"max_pages"`
+				Rate         *float64 `json:"rate"`
+				Concurrency  int      `json:"concurrency"`
+				OutJSON      string   `json:"out_json"`
+				BrowserPath  string   `json:"browser_path"`
+				Cookie       string   `json:"cookie"`
+				StorageState string   `json:"storage_state"`
+				AssetID      int64    `json:"asset_id"`
 			}
 			if err := json.Unmarshal(input, &in); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("invalid input: %v", err)})
@@ -376,15 +376,15 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 					"scope_check": "denied",
 				})
 			}
-			if rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.Target); pErr != nil {
+			rel, pErr := t.preflightProgramHTTP(ctx, "GET", in.Target)
+			if pErr != nil {
 				return jsonResult(map[string]any{
 					"error":       pErr.Error(),
 					"target":      in.Target,
 					"scope_check": "denied",
 				})
-			} else {
-				rel()
 			}
+			defer rel()
 
 			// 2. Locate rscan executable
 			binPath, err := resolveRscanBinary()
@@ -392,9 +392,13 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				return jsonResult(map[string]any{"error": err.Error()})
 			}
 
-			// 3. Setup output file path
+			// 3. Setup confined output file path
 			if in.OutJSON == "" {
 				in.OutJSON = t.defaultWorkPath(".artex_build", "rscan_report.json")
+			}
+			var pathErr error
+			if in.OutJSON, pathErr = t.resolveConfinedBinToolPath(ctx, in.OutJSON, "", true); pathErr != nil {
+				return jsonResult(map[string]any{"error": pathErr.Error()})
 			}
 			if err := os.MkdirAll(filepath.Dir(in.OutJSON), 0o755); err != nil {
 				return jsonResult(map[string]any{"error": fmt.Sprintf("failed to create output directory: %v", err)})
@@ -441,30 +445,36 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 				resolvedState := resolveAuthStorageState(storageState)
 				cookieHeader = extractAuthFromStorageState(resolvedState)
 			}
-			if cookieHeader != "" {
-				config.RegisterSecret(cookieHeader)
-				args = append(args, "--cookie", cookieHeader)
-			}
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			effProf := t.programProfile
 			if effProf == nil && t.taskID > 0 {
 				effProf = GetTaskProgramProfile(t.taskID)
 			}
-			depth := in.Depth
-			if depth <= 0 {
-				depth = capProf.CrawlerMaxDepth
-				if depth <= 0 {
-					depth = 3
+			depth := 3
+			if in.Depth != nil {
+				if *in.Depth <= 0 {
+					depth = 0
+				} else {
+					depth = *in.Depth
 				}
+			} else if capProf.IsKnobUnlimited(capProf.CrawlerMaxDepth) || capProf.IsUnlimited {
+				depth = 0
+			} else if capProf.CrawlerMaxDepth > 0 {
+				depth = capProf.CrawlerMaxDepth
 			}
 			args = append(args, "--depth", strconv.Itoa(depth))
 
-			maxPages := in.MaxPages
-			if maxPages <= 0 {
-				maxPages = capProf.CrawlerMaxPages
-				if maxPages <= 0 {
-					maxPages = 100
+			maxPages := 100
+			if in.MaxPages != nil {
+				if *in.MaxPages <= 0 {
+					maxPages = 0
+				} else {
+					maxPages = *in.MaxPages
 				}
+			} else if capProf.IsKnobUnlimited(capProf.CrawlerMaxPages) || capProf.IsUnlimited {
+				maxPages = 0
+			} else if capProf.CrawlerMaxPages > 0 {
+				maxPages = capProf.CrawlerMaxPages
 			}
 			args = append(args, "--max-pages", strconv.Itoa(maxPages))
 
@@ -480,22 +490,54 @@ func (t *ToolSet) webRscan() actool.CoreTool {
 			}
 			args = append(args, "--concurrency", strconv.Itoa(conc))
 
-			rate := in.Rate
-			if rate <= 0 {
-				rate = 20.0
+			rate := 20.0
+			if in.Rate != nil {
+				if *in.Rate <= 0 {
+					rate = 0
+				} else {
+					rate = *in.Rate
+				}
+			} else if capProf.IsUnlimited {
+				rate = 0
 			}
-			if capProf.StealthMaxRPS > 0 && rate > capProf.StealthMaxRPS {
+			if capProf.StealthMaxRPS > 0 && (rate == 0 || rate > capProf.StealthMaxRPS) {
 				rate = capProf.StealthMaxRPS
 			}
-			if effProf != nil && effProf.RPS > 0 && rate > effProf.RPS {
+			if effProf != nil && effProf.RPS > 0 && (rate == 0 || rate > effProf.RPS) {
 				rate = effProf.RPS
 			}
 			args = append(args, "--rate", fmt.Sprintf("%.1f", rate))
 
+			execProg := binPath
+			execArgs := args
+			execEnv := t.pythonExecEnvForHost(extractHostFromRawURL(in.Target))
+			if cookieHeader != "" {
+				config.RegisterSecret(cookieHeader)
+				cookieFile, cfErr := os.CreateTemp(filepath.Dir(in.OutJSON), ".rscan_cookie_*")
+				if cfErr != nil {
+					return jsonResult(map[string]any{"error": fmt.Sprintf("failed to stage cookie file: %v", cfErr)})
+				}
+				cookiePath := cookieFile.Name()
+				_, _ = cookieFile.WriteString(cookieHeader)
+				_ = cookieFile.Close()
+				_ = os.Chmod(cookiePath, 0o600)
+				defer os.Remove(cookiePath)
+
+				execEnv = append(execEnv, "RSCAN_COOKIE_FILE="+cookiePath)
+				if runtime.GOOS != "windows" || sandbox.ActiveRunner().IsRemote() {
+					execProg = "/bin/sh"
+					execArgs = append([]string{"-c", `c=$(cat "$1"); shift; b=$1; shift; exec "$b" "$@" --cookie "$c"`, "_", cookiePath, binPath}, args...)
+				} else {
+					execProg = "powershell"
+					execArgs = append([]string{"-NoProfile", "-Command", `$c = ([System.IO.File]::ReadAllText($env:RSCAN_COOKIE_FILE)).Trim(); $b = $args[0]; $rest = @(); if ($args.Length -gt 1) { $rest = $args[1..($args.Length-1)] }; & $b @rest --cookie $c`, binPath}, args...)
+				}
+			}
+
 			// 5. Execute rscan engine inside active runner
 			outBytes, cmdErr := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
-				Program:    binPath,
-				Args:       args,
+				Program:    execProg,
+				Args:       execArgs,
+				Env:        execEnv,
 				WorkingDir: filepath.Dir(in.OutJSON),
 			})
 			// If rscan finishes with findings or partial warnings, outJSON is still written

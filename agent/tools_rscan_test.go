@@ -283,3 +283,65 @@ func TestWebRscan_ReportParsingAndIngestion(t *testing.T) {
 		t.Errorf("expected location.href DOM sink, got %s", parsed.Findings[1].DOMSink)
 	}
 }
+
+func TestWebRscan_PathPolicyAndCookieEnvAndUnlimitedOverrides(t *testing.T) {
+	tmpDir := t.TempDir()
+	workDir := filepath.Join(tmpDir, "work")
+	_ = os.MkdirAll(workDir, 0o755)
+	fakeRscan := filepath.Join(workDir, "rscan_fake.sh")
+	markerOut := filepath.Join(workDir, "captured_args.txt")
+	script := "#!/bin/sh\n" +
+		"printf 'ARGS=%s\\nENV_COOKIE_FILE=%s\\nENV_COOKIE=%s\\n' \"$*\" \"$RSCAN_COOKIE_FILE\" \"$RSCAN_COOKIE\" > " + markerOut + "\n" +
+		"out=\"\"\nprev=\"\"\nfor a in \"$@\"; do if [ \"$prev\" = \"--json\" ]; then out=\"$a\"; fi; prev=\"$a\"; done\n" +
+		"printf '{\"tool\":\"rscan\",\"findings\":[],\"endpoints\":[]}' > \"$out\"\n"
+	if err := os.WriteFile(fakeRscan, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := NewToolSet(nil, "rscan-test")
+	ts.SetRunDir(workDir)
+	pp := guard.DefaultTaskPathPolicy(workDir, workDir, "", "", "")
+	ctx := guard.WithPathPolicy(context.Background(), pp)
+
+	// 1. OutJSON outside PathPolicy must be rejected
+	badOut := filepath.Join(tmpDir, "outside.json")
+	badIn, _ := json.Marshal(map[string]any{"target": "http://127.0.0.1:8080/", "out_json": badOut})
+	t.Setenv("RSCAN_BIN", fakeRscan)
+	t.Setenv("ARTEX_ALLOW_INTERNAL_TARGETS", "1")
+	resBad, err := ts.webRscan().Call(ctx, badIn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resBad.Flatten(), "error") {
+		t.Fatalf("expected PathPolicy error for out_json outside workDir, got: %s", resBad.Flatten())
+	}
+
+	// 2. Verify cookie is NOT in Go ExecRequest args (passed via env/temp file) and depth<=0 / rate<=0 honored
+	goodOut := filepath.Join(workDir, "report.json")
+	goodIn, _ := json.Marshal(map[string]any{
+		"target":   "http://example.com/",
+		"out_json": goodOut,
+		"cookie":   "sid=supersecret",
+		"depth":    0,
+		"rate":     0,
+	})
+	resGood, err := ts.webRscan().Call(ctx, goodIn, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// If running on Windows without /bin/sh, skip shell execution check while still verifying no error on PathPolicy
+	if captured, rErr := os.ReadFile(markerOut); rErr == nil {
+		capStr := string(captured)
+		if !strings.Contains(capStr, "ENV_COOKIE_FILE="+workDir) || !strings.Contains(capStr, "ENV_COOKIE=\n") {
+			t.Fatalf("expected RSCAN_COOKIE_FILE forwarded and RSCAN_COOKIE absent/scrubbed, got: %s", capStr)
+		}
+		if !strings.Contains(capStr, "--cookie sid=supersecret") {
+			t.Fatalf("expected shell wrapper to supply --cookie sid=supersecret from RSCAN_COOKIE_FILE, got: %s", capStr)
+		}
+		if !strings.Contains(capStr, "--depth 0") || !strings.Contains(capStr, "--rate 0.0") {
+			t.Fatalf("expected --depth 0 and --rate 0.0 unlimited overrides, got: %s", capStr)
+		}
+	} else {
+		_ = resGood
+	}
+}

@@ -44,7 +44,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/hosttools"
+	"github.com/Autumn-27/artex/resource"
 	"github.com/Autumn-27/artex/sandbox"
 	actool "github.com/Autumn-27/norma/tool"
 )
@@ -88,8 +90,8 @@ type codeFile struct {
 // codeAuditDir 把 agent 给的路径解析到任务工作目录内。相对路径以任务根为基准
 // （worker 的 runDir 是 tasks/<id>/iN，planner 是 tasks/<id>；两者都要能定位到
 // tasks/<id>/code）。绝对路径只允许落在任务根内，避免把 /etc 之类读进模型。
-func (t *ToolSet) codeAuditDir(p string) (string, error) {
-	target, err := t.codeAuditResolve(p)
+func (t *ToolSet) codeAuditDir(ctx context.Context, p string) (string, error) {
+	target, err := t.codeAuditResolveWithContext(ctx, p)
 	if err != nil {
 		return "", err
 	}
@@ -106,6 +108,15 @@ func (t *ToolSet) codeAuditDir(p string) (string, error) {
 // codeAuditResolve 只做"落在任务目录内 + 存在"校验，文件/目录都接受
 // （sast_scan 的 config 既可能是规则文件也可能是规则目录）。
 func (t *ToolSet) codeAuditResolve(p string) (string, error) {
+	return t.codeAuditResolveWithContext(context.Background(), p)
+}
+
+func (t *ToolSet) codeAuditResolveWithContext(ctx context.Context, p string) (string, error) {
+	if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+		if reason, blocked := pp.ValidatePath(strings.TrimSpace(p), t.runDir, false); blocked {
+			return "", fmt.Errorf("路径超出任务工作目录或 PathPolicy 限制：%s", reason)
+		}
+	}
 	if strings.TrimSpace(t.runDir) == "" {
 		return "", fmt.Errorf("本次 run 没有工作目录")
 	}
@@ -154,6 +165,17 @@ func (t *ToolSet) codeAuditResolve(p string) (string, error) {
 	candidates := []string{filepath.Join(t.runDir, clean), filepath.Join(root, clean)}
 	if t.runDir == root {
 		candidates = candidates[:1]
+	} else if !filepath.IsAbs(clean) && clean == "code" {
+		// When taint_spec/sast_scan already created an empty/rules-only <runDir>/code,
+		// prefer the workspace source directory <root>/code if it holds non-rule files.
+		runCode := candidates[0]
+		rootCode := candidates[1]
+		if st1, err1 := os.Stat(runCode); err1 == nil && st1.IsDir() {
+			if st2, err2 := os.Stat(rootCode); err2 == nil && st2.IsDir() &&
+				!dirHasNonRuleEntries(runCode) && dirHasNonRuleEntries(rootCode) {
+				candidates = []string{rootCode, runCode}
+			}
+		}
 	}
 	for _, c := range candidates {
 		if !within(c) {
@@ -167,6 +189,22 @@ func (t *ToolSet) codeAuditResolve(p string) (string, error) {
 		}
 	}
 	return "", fmt.Errorf("路径不存在：%s（已尝试 %s；源码先 clone/解压到 code/）", p, strings.Join(candidates, " 与 "))
+}
+
+func dirHasNonRuleEntries(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		switch e.Name() {
+		case "rules", "repo_map.json", "sast_scan.json", "patch_variants.json", "code_trace.json":
+			continue
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // walkCodeRepo 有界遍历源码目录；truncated=true 表示命中文件数上限。
@@ -193,7 +231,7 @@ func walkCodeRepo(root string, maxFiles int) (files []codeFile, totalBytes int64
 			// （package.json / pom.xml / .env / application.yml …），必须收进来。
 			base := filepath.Base(d.Name())
 			switch {
-			case len(codeManifestFrameworks[base]) > 0, codeSecretNameRe.MatchString(base):
+			case len(lookupManifestFrameworks(base)) > 0, codeSecretNameRe.MatchString(base):
 				lang = "config"
 			default:
 				return nil
@@ -322,12 +360,19 @@ var codeControllerMarkerRe = regexp.MustCompile(`@RestController|@Controller\b|H
 var codeSecretNameRe = regexp.MustCompile(`(?i)^(\.env(\..*)?|config\.(php|json|yml|yaml|js|ts)|settings\.py|local_settings\.py|application(-[\w]+)?\.(yml|yaml|properties)|appsettings\.json|wp-config\.php|database\.yml|\.npmrc|\.pypirc|id_rsa|id_dsa)$`)
 var codeSecretValueRe = regexp.MustCompile(`(?i)(password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|token)\s*[:=]\s*["'][^"']{6,}["']`)
 
+func lookupManifestFrameworks(base string) []codeFrameworkRule {
+	if rules, ok := codeManifestFrameworks[base]; ok {
+		return rules
+	}
+	return codeManifestFrameworks[strings.ToLower(base)]
+}
+
 func codeDetectFrameworks(root string, files []codeFile) (frameworks, manifests []string) {
 	seen := map[string]bool{}
 	for _, f := range files {
 		base := filepath.Base(f.Abs)
-		rules, ok := codeManifestFrameworks[base]
-		if !ok {
+		rules := lookupManifestFrameworks(base)
+		if len(rules) == 0 {
 			continue
 		}
 		manifests = append(manifests, f.Rel)
@@ -459,7 +504,7 @@ func (t *ToolSet) repoMap() actool.CoreTool {
 			"dir":       str("源码目录（相对任务工作目录，如 code）"),
 			"max_files": intp("最多扫描文件数（默认 5000，上限 20000）"),
 		}, "dir"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Dir      string `json:"dir"`
 				MaxFiles int    `json:"max_files"`
@@ -467,7 +512,7 @@ func (t *ToolSet) repoMap() actool.CoreTool {
 			if uErr := json.Unmarshal(in, &a); uErr != nil {
 				return actool.Errorf(fmt.Sprintf("参数不是合法 JSON：%v", uErr)), nil
 			}
-			root, err := t.codeAuditDir(a.Dir)
+			root, err := t.codeAuditDir(ctx, a.Dir)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
@@ -504,6 +549,21 @@ func (t *ToolSet) repoMap() actool.CoreTool {
 				return langs[i].Lang < langs[j].Lang
 			})
 			frameworks, manifests := codeDetectFrameworks(root, files)
+			routes := codeScanRoutes(files, 200)
+			boundaries := codeTrustBoundaries(files, 100)
+			if rt := t.CRSRuntime(); rt != nil {
+				for _, r := range routes {
+					authReq := strings.Contains(strings.ToLower(r.Path), "admin") ||
+						strings.Contains(strings.ToLower(r.Path), "user") ||
+						strings.Contains(strings.ToLower(r.File), "auth")
+					rt.QueueEndpoint(CRSSeedEndpoint{
+						Method:       "GET",
+						URL:          r.Path,
+						AuthRequired: authReq,
+						Source:       "repo_map:" + r.Source,
+					})
+				}
+			}
 			report := map[string]any{
 				"root":         a.Dir,
 				"files":        len(files),
@@ -513,8 +573,8 @@ func (t *ToolSet) repoMap() actool.CoreTool {
 				"frameworks":   frameworks,
 				"manifests":    manifests,
 				"entrypoints":  codeEntrypoints(files, 50),
-				"routes":       codeScanRoutes(files, 200),
-				"boundaries":   codeTrustBoundaries(files, 100),
+				"routes":       routes,
+				"boundaries":   boundaries,
 				"secret_spots": codeSecretHotspots(files, 50),
 			}
 			indexPath := ""
@@ -722,7 +782,7 @@ func (t *ToolSet) taintSpec() actool.CoreTool {
 			"message":    str("命中时给模型/报告看的说明"),
 			"severity":   str("ERROR/WARNING/INFO（默认 ERROR）"),
 		}, "language"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Language   string   `json:"language"`
 				Preset     string   `json:"preset"`
@@ -767,7 +827,7 @@ func (t *ToolSet) taintSpec() actool.CoreTool {
 			}
 			ruleID := strings.TrimSpace(a.RuleID)
 			if ruleID == "" {
-				ruleID = fmt.Sprintf("pojun-%s-%d", lang, time.Now().Unix())
+				ruleID = fmt.Sprintf("artex-%s-%d", lang, time.Now().Unix())
 			}
 			severity := strings.ToUpper(strings.TrimSpace(a.Severity))
 			if severity == "" {
@@ -786,11 +846,17 @@ func (t *ToolSet) taintSpec() actool.CoreTool {
 				return actool.Errorf(fmt.Sprintf("创建规则目录失败：%v", err)), nil
 			}
 			path := filepath.Join(ruleDir, ruleID+".yaml")
+			if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+				if reason, blocked := pp.ValidatePath(path, t.runDir, true); blocked {
+					return actool.Errorf(fmt.Sprintf("规则写入路径超出 PathPolicy 隔离边界：%s", reason)), nil
+				}
+			}
 			if err := os.WriteFile(path, []byte(yamlText), 0o644); err != nil {
 				return actool.Errorf(fmt.Sprintf("写入规则失败：%v", err)), nil
 			}
 			candRoutes := extractCandidateRoutesFromTexts(sources, sinks)
 			forwarded := forwardStaticSinksToFuzzers(t, "taint_spec", sources, sinks, candRoutes)
+			emitStaticFindingsToCRS(t, "taint_spec", lang, ruleID, "", 0, strings.Join(sources, "; "), strings.Join(sinks, "; "), candRoutes, "", false, a.Message)
 			outMap := map[string]any{
 				"rule_id":     ruleID,
 				"language":    lang,
@@ -943,7 +1009,7 @@ func (t *ToolSet) sastScan() actool.CoreTool {
 			if uErr := json.Unmarshal(in, &a); uErr != nil {
 				return actool.Errorf(fmt.Sprintf("参数不是合法 JSON：%v", uErr)), nil
 			}
-			root, err := t.codeAuditDir(a.Dir)
+			root, err := t.codeAuditDir(ctx, a.Dir)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
@@ -958,13 +1024,18 @@ func (t *ToolSet) sastScan() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("创建规则目录失败：%v", err)), nil
 				}
 				path := filepath.Join(ruleDir, fmt.Sprintf("inline-%d.yaml", time.Now().UnixNano()))
+				if pp, ok := guard.PathPolicyFromContext(ctx); ok {
+					if reason, blocked := pp.ValidatePath(path, t.runDir, true); blocked {
+						return actool.Errorf(fmt.Sprintf("规则写入路径超出 PathPolicy 隔离边界：%s", reason)), nil
+					}
+				}
 				if err := os.WriteFile(path, []byte(a.Rules), 0o644); err != nil {
 					return actool.Errorf(fmt.Sprintf("写入规则失败：%v", err)), nil
 				}
 				cfg = path
 			}
 			if cfg != "" {
-				if p, err := t.codeAuditResolve(cfg); err == nil {
+				if p, err := t.codeAuditResolveWithContext(ctx, cfg); err == nil {
 					cfg = p
 				} else if !regexp.MustCompile(`^p/[a-z0-9-]+$`).MatchString(cfg) {
 					return actool.Errorf(fmt.Sprintf("config 必须是任务内规则路径或 p/<pack>：%v", err)), nil
@@ -993,16 +1064,24 @@ func (t *ToolSet) sastScan() actool.CoreTool {
 			}
 			runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 			defer cancel()
+			semgrepJobs := 1
+			if p := resource.PlanNow(); resource.Initialized() && p.Enabled && p.Workers > 0 {
+				semgrepJobs = p.Workers
+			} else if cores := int(resource.Detect(root).CPUCores); cores > 1 {
+				semgrepJobs = min(cores, 8)
+			}
 			args := []string{
 				"--quiet", "--json", "--metrics=off", "--disable-version-check",
-				"--timeout", "300", "--max-target-bytes", "2000000", "--jobs", "1",
+				"--timeout", "300", "--max-target-bytes", "2000000", "--jobs", strconv.Itoa(semgrepJobs),
 				"--config", cfg,
 			}
 			rawJSONOut := ""
-			if codeDir := ensureCodeDir(t.runDir); codeDir != "" {
-				rawJSONOut = filepath.Join(codeDir, fmt.Sprintf(".sast-raw-%d.json", time.Now().UnixNano()))
-				args = append(args, "--output", rawJSONOut)
-				defer os.Remove(rawJSONOut)
+			if !sandbox.ActiveRunner().IsRemote() {
+				if codeDir := ensureCodeDir(t.runDir); codeDir != "" {
+					rawJSONOut = filepath.Join(codeDir, fmt.Sprintf(".sast-raw-%d.json", time.Now().UnixNano()))
+					args = append(args, "--output", rawJSONOut)
+					defer os.Remove(rawJSONOut)
+				}
 			}
 			args = append(args, root)
 			execRes, execErr := sandbox.ActiveRunner().Exec(runCtx, sandbox.ExecRequest{
@@ -1065,7 +1144,16 @@ func (t *ToolSet) sastScan() actool.CoreTool {
 					_ = os.WriteFile(reportPath, b, 0o644)
 				}
 			}
-			return jsonResult(map[string]any{
+			var sastForwarded []map[string]any
+			for i, f := range findings {
+				if i >= 20 {
+					break
+				}
+				routes := extractCandidateRoutesFromTexts([]string{f.Code, f.Message, f.Path})
+				fwd := emitStaticFindingsToCRS(t, "sast_scan", codeLangByExt[strings.ToLower(filepath.Ext(f.Path))], f.CheckID, f.Path, f.Line, f.Code, f.Message, routes, f.Code, strings.Contains(strings.ToLower(f.Path+f.Code), "auth"), f.Message)
+				sastForwarded = append(sastForwarded, fwd...)
+			}
+			resMap := map[string]any{
 				"config":       cfg,
 				"total":        total,
 				"returned":     len(findings),
@@ -1077,7 +1165,11 @@ func (t *ToolSet) sastScan() actool.CoreTool {
 				"semgrep_exit": fmt.Sprint(runErr),
 				"note": "静态命中=候选。逐条用 code_trace 定位调用链、能在动态面复现的才 report_finding；" +
 					"报告里带规则 ID + 文件:行 + 原始片段。规则噪音高时给 sinks 加限定（如特定库调用）或补 sanitizer。",
-			})
+			}
+			if len(sastForwarded) > 0 {
+				resMap["forwarded_to_fuzzers"] = sastForwarded
+			}
+			return jsonResult(resMap)
 		})
 }
 
@@ -1187,7 +1279,7 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 			"diff":           str("unified diff 原文；若给的是任务内文件路径（如 code/fix.patch）则读该文件"),
 			"max_candidates": intp("每类最多返回多少条（默认 30，上限 100）"),
 		}, "dir", "diff"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Dir           string `json:"dir"`
 				Diff          string `json:"diff"`
@@ -1196,7 +1288,7 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 			if uErr := json.Unmarshal(in, &a); uErr != nil {
 				return actool.Errorf(fmt.Sprintf("参数不是合法 JSON：%v", uErr)), nil
 			}
-			root, err := t.codeAuditDir(a.Dir)
+			root, err := t.codeAuditDir(ctx, a.Dir)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
@@ -1206,7 +1298,7 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 			}
 			// 允许把 diff 存成任务内文件（长 diff 粘贴不方便）。
 			if !strings.Contains(diff, "diff --git") && !strings.Contains(diff, "--- ") && !strings.Contains(diff, "@@") {
-				if p, pErr := t.codeAuditResolve(diff); pErr == nil {
+				if p, pErr := t.codeAuditResolveWithContext(ctx, diff); pErr == nil {
 					if body := readCodeText(p, 4<<20); body != "" {
 						diff = body
 					}
@@ -1241,9 +1333,16 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 				Pattern  string `json:"pattern,omitempty"`
 				Relation string `json:"relation"` // copy_paste|same_call
 			}
-			changed := map[string]bool{}
-			for _, f := range parsed.Files {
-				changed[f] = true
+			patchedLines := map[string]bool{}
+			for _, pl := range parsed.Removed {
+				if pl.Line > 0 {
+					patchedLines[pl.File+":"+strconv.Itoa(pl.Line)] = true
+				}
+			}
+			for _, pl := range parsed.Added {
+				if pl.Line > 0 {
+					patchedLines[pl.File+":"+strconv.Itoa(pl.Line)] = true
+				}
 			}
 			var copyPaste, sameCall []variantHit
 			// same_call：删除行里调用的函数名。
@@ -1263,7 +1362,11 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 			for _, f := range files {
 				lines := strings.Split(readCodeText(f.Abs, codeAuditMaxFileBytes), "\n")
 				for i, line := range lines {
-					if len(copyPaste) < maxCands && !changed[f.Rel] {
+					lineKey := f.Rel + ":" + strconv.Itoa(i+1)
+					if patchedLines[lineKey] {
+						continue
+					}
+					if len(copyPaste) < maxCands {
 						if sig := patchLineSignature(line); sig != "" {
 							if pat, ok := sigToPattern[sig]; ok {
 								copyPaste = append(copyPaste, variantHit{
@@ -1273,7 +1376,7 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 							}
 						}
 					}
-					if len(sameCall) < maxCands && !changed[f.Rel] {
+					if len(sameCall) < maxCands {
 						for _, m := range patchIdentRE.FindAllStringSubmatch(line, 5) {
 							name := m[1]
 							if !idents[name] {
@@ -1343,14 +1446,26 @@ func (t *ToolSet) patchVariants() actool.CoreTool {
 			}
 			candRoutes := extractCandidateRoutesFromTexts(varPatterns, sinkLines)
 			forwarded := forwardStaticSinksToFuzzers(t, "patch_variants", varPatterns, sinkLines, candRoutes)
+			for i, cp := range copyPaste {
+				if i >= 12 {
+					break
+				}
+				emitStaticFindingsToCRS(t, "patch_variants", codeLangByExt[strings.ToLower(filepath.Ext(cp.File))], "copy_paste", cp.File, cp.Line, cp.Pattern, cp.Snippet, candRoutes, cp.Snippet, false, "copy-paste of removed vulnerable code")
+			}
+			for i, sc := range sameCall {
+				if i >= 12 {
+					break
+				}
+				emitStaticFindingsToCRS(t, "patch_variants", codeLangByExt[strings.ToLower(filepath.Ext(sc.File))], "same_call", sc.File, sc.Line, sc.Pattern, sc.Snippet, candRoutes, sc.Snippet, false, "sibling call site of patched function")
+			}
 			outMap := map[string]any{
-				"changed_files":        parsed.Files,
-				"removed_lines":        len(parsed.Removed),
-				"added_lines":          len(parsed.Added),
-				"copy_paste":           copyPaste,
-				"same_call":            sameCall,
-				"added_regressions":    addedSinks,
-				"report_file":          reportPath,
+				"changed_files":     parsed.Files,
+				"removed_lines":     len(parsed.Removed),
+				"added_lines":       len(parsed.Added),
+				"copy_paste":        copyPaste,
+				"same_call":         sameCall,
+				"added_regressions": addedSinks,
+				"report_file":       reportPath,
 				"note": "copy_paste=其他文件里存在与修复前完全相同的代码行（优先确认是否同样可控）；" +
 					"same_call=同一函数在别处也被调用（需要看调用方参数是否来自外部输入）；added_regressions=补丁新增 + 行中引入的潜在回归 Sink（patched/unknown 均应探测）。" +
 					"三类都只是候选：用 code_trace 查数据流，能动态复现才 report_finding。",
@@ -1454,7 +1569,7 @@ func (t *ToolSet) codeTrace() actool.CoreTool {
 			"max_depth": intp("向上追几层调用（1-5，默认 3）"),
 			"max_nodes": intp("最多访问多少个函数节点（默认 200，上限 500）"),
 		}, "dir", "sink"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				Dir      string `json:"dir"`
 				Sink     string `json:"sink"`
@@ -1465,7 +1580,7 @@ func (t *ToolSet) codeTrace() actool.CoreTool {
 			if uErr := json.Unmarshal(in, &a); uErr != nil {
 				return actool.Errorf(fmt.Sprintf("参数不是合法 JSON：%v", uErr)), nil
 			}
-			root, err := t.codeAuditDir(a.Dir)
+			root, err := t.codeAuditDir(ctx, a.Dir)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
@@ -1490,71 +1605,77 @@ func (t *ToolSet) codeTrace() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("遍历源码失败：%v", err)), nil
 			}
-			// 两遍读、不驻留全文：5000 文件 × 256KB 全存内存会到 GB 级。
-			// 第一遍拿 source 文件集；第二遍逐文件找 sink 命中；第三遍按合并后的
-			// 调用正则找调用点。单文件读取有界，重读的代价远小于内存风险。
+			// 单遍磁盘读取（-66% I/O，同时支持多跳调用与递归自调用）：
+			// 每文件只读一次正文并切行，同时提取 sourceFiles、sink sites 与 bounded 调用图。
 			sourceRe := (*regexp.Regexp)(nil)
 			if strings.TrimSpace(a.Source) != "" {
 				sourceRe = compileLooseRegex(a.Source)
 			}
-			sourceFiles := map[string]bool{}
-			if sourceRe != nil {
-				for _, f := range files {
-					if sourceRe.MatchString(readCodeText(f.Abs, codeAuditMaxFileBytes)) {
-						sourceFiles[f.Rel] = true
-					}
-				}
-			}
 			sinkRe := compileLooseRegex(a.Sink)
-			// 1) 定位 sink 命中与所在函数。
+			sourceFiles := map[string]bool{}
 			var sites []codeTraceNode
+			allCallers := map[string][]codeTraceNode{}
+			const maxIndexedCallEdges = 150000
+			indexedEdges := 0
 			for _, f := range files {
-				lines := strings.Split(readCodeText(f.Abs, codeAuditMaxFileBytes), "\n")
+				body := readCodeText(f.Abs, codeAuditMaxFileBytes)
+				if body == "" {
+					continue
+				}
+				if sourceRe != nil && sourceRe.MatchString(body) {
+					sourceFiles[f.Rel] = true
+				}
+				lines := strings.Split(body, "\n")
 				for i, line := range lines {
+					var fn string
+					var defLine int
+					gotFunc := false
+					resolveEnclosing := func() (string, int) {
+						if !gotFunc {
+							fn, defLine = enclosingCodeFunc(lines, i, f.Lang)
+							gotFunc = true
+						}
+						return fn, defLine
+					}
 					if sinkRe.MatchString(line) {
-						fn, _ := enclosingCodeFunc(lines, i, f.Lang)
-						sites = append(sites, codeTraceNode{File: f.Rel, Line: i + 1, Func: fn})
+						sFn, _ := resolveEnclosing()
+						sites = append(sites, codeTraceNode{File: f.Rel, Line: i + 1, Func: sFn})
+					}
+					if indexedEdges < maxIndexedCallEdges && strings.IndexByte(line, '(') >= 0 {
+						for _, m := range patchIdentRE.FindAllStringSubmatch(line, 6) {
+							callee := m[1]
+							if isCodeKeyword(callee) || len(callee) < 2 {
+								continue
+							}
+							callerFn, cDefLine := resolveEnclosing()
+							// 仅跳过函数定义签名行本身；函数体内对自身的递归调用（callerFn == callee && i+1 != cDefLine）予以保留。
+							if callerFn == callee && i+1 == cDefLine {
+								continue
+							}
+							allCallers[callee] = append(allCallers[callee], codeTraceNode{File: f.Rel, Line: i + 1, Func: callerFn})
+							indexedEdges++
+							if indexedEdges >= maxIndexedCallEdges {
+								break
+							}
+						}
 					}
 				}
 			}
-			// 2) 建"谁调用了谁"的反向索引。函数名先合并成一条 alternation 正则，
-			// 每行只匹配一次（逐名字匹配是 files×lines×names 的三重循环）。
-			names := map[string]bool{}
+			hasSiteFunc := false
 			for _, s := range sites {
 				if s.Func != "" {
-					names[s.Func] = true
+					hasSiteFunc = true
+					break
 				}
 			}
-			if len(names) == 0 {
+			if !hasSiteFunc {
 				return jsonResult(map[string]any{
 					"sink": a.Sink, "hits": len(sites), "paths": []any{},
 					"note": "sink 命中的位置不在可识别函数内（脚本/顶层代码），无法向上追调用链；" +
 						"可直接看命中行的上下文，或换一个包含调用点的函数名作为 sink。",
 				})
 			}
-			nameList := make([]string, 0, len(names))
-			for n := range names {
-				nameList = append(nameList, regexp.QuoteMeta(n))
-			}
-			sort.Strings(nameList)
-			callRe := regexp.MustCompile(`\b(` + strings.Join(nameList, "|") + `)\s*\(`)
-			funcCallers := map[string][]codeTraceNode{} // 函数名 → 调用点
-			for _, f := range files {
-				lines := strings.Split(readCodeText(f.Abs, codeAuditMaxFileBytes), "\n")
-				for i, line := range lines {
-					m := callRe.FindStringSubmatch(line)
-					if len(m) < 2 {
-						continue
-					}
-					n := m[1]
-					fn, _ := enclosingCodeFunc(lines, i, f.Lang)
-					if fn == n { // 定义行本身，不算调用
-						continue
-					}
-					funcCallers[n] = append(funcCallers[n], codeTraceNode{File: f.Rel, Line: i + 1, Func: fn})
-				}
-			}
-			// 3) 从每个 sink 站点向上 BFS。
+			// 3) 从每个 sink 站点向上 BFS（支持递归自调用一次展开，不陷入环）。
 			type state struct {
 				nodes []codeTraceNode
 				front codeTraceNode
@@ -1567,17 +1688,25 @@ func (t *ToolSet) codeTrace() actool.CoreTool {
 				}
 				queue := []state{{nodes: []codeTraceNode{site}, front: site}}
 				seen := map[string]bool{site.Func + "@" + site.File: true}
+				selfRecorded := map[string]bool{}
 				for d := 0; d < depth && len(queue) > 0; d++ {
 					var next []state
 					for _, st := range queue {
-						callers := funcCallers[st.front.Func]
+						callers := allCallers[st.front.Func]
 						if len(callers) == 0 {
-							// 没有调用者：路径到这里就是顶层入口，作为一条完整路径。
 							paths = append(paths, makeTracePath(a.Sink, a.Source, st.nodes, sourceFiles))
 							continue
 						}
 						for _, c := range callers {
 							key := c.Func + "@" + c.File
+							if c.Func == st.front.Func && c.File == st.front.File {
+								if !selfRecorded[key] {
+									selfRecorded[key] = true
+									selfNodes := append(append([]codeTraceNode{}, st.nodes...), c)
+									paths = append(paths, makeTracePath(a.Sink, a.Source, selfNodes, sourceFiles))
+								}
+								continue
+							}
 							if seen[key] {
 								continue
 							}
@@ -1612,6 +1741,13 @@ func (t *ToolSet) codeTrace() actool.CoreTool {
 			dist := map[string]int{}
 			for _, p := range paths {
 				dist[p.Confidence]++
+			}
+			for i, p := range paths {
+				if i >= 10 || p.Confidence == "low" || len(p.Nodes) == 0 {
+					continue
+				}
+				routes := extractCandidateRoutesFromTexts([]string{p.Nodes[0].File, p.Nodes[len(p.Nodes)-1].Func})
+				emitStaticFindingsToCRS(t, "code_trace", codeLangByExt[strings.ToLower(filepath.Ext(p.Nodes[0].File))], a.Sink, p.Nodes[0].File, p.Nodes[0].Line, a.Source, a.Sink, routes, p.Nodes[len(p.Nodes)-1].Func, false, "static call-chain trace")
 			}
 			return jsonResult(map[string]any{
 				"sink":       a.Sink,
@@ -1700,4 +1836,130 @@ func traceKey(p codeTracePath) string {
 		fmt.Fprintf(&b, "%s:%d>", n.File, n.Line)
 	}
 	return b.String()
+}
+
+var reAuditParamName = regexp.MustCompile(`(?i)(?:getParameter|getHeader|args\.get|form\.get|\$_(?:GET|POST|REQUEST|COOKIE)|(?:req|request)\.(?:query|body|params))\[?["'\.]?([A-Za-z0-9_.-]{1,40})`)
+
+func emitStaticFindingsToCRS(
+	t *ToolSet,
+	sourceTool, lang, ruleID, file string,
+	line int,
+	sourceExpr, sinkExpr string,
+	routes []string,
+	constraintHint string,
+	authRequired bool,
+	summary string,
+) []map[string]any {
+	if t == nil {
+		return nil
+	}
+	plane, sinkClass, httpTmpl := classifyStaticSink(sinkExpr + " " + ruleID + " " + summary)
+	if sinkClass == "GENERIC_SINK" {
+		lowRule := strings.ToLower(ruleID + " " + summary + " " + sinkExpr)
+		switch {
+		case strings.Contains(lowRule, "ssrf"):
+			plane, sinkClass, httpTmpl = "http", "SSRF", "__OAST_URL__"
+		case strings.Contains(lowRule, "sqli") || strings.Contains(lowRule, "sql"):
+			plane, sinkClass, httpTmpl = "http", "SQLI", "' OR 1=1--"
+		case strings.Contains(lowRule, "xss"):
+			plane, sinkClass, httpTmpl = "http", "XSS", "<svg/onload=alert(1)>"
+		case strings.Contains(lowRule, "cmd") || strings.Contains(lowRule, "exec") || strings.Contains(lowRule, "rce"):
+			plane, sinkClass, httpTmpl = "http", "CMDI", ";echo __ARTEX_CMD__;id"
+		case strings.Contains(lowRule, "travers") || strings.Contains(lowRule, "path") || strings.Contains(lowRule, "lfi"):
+			plane, sinkClass, httpTmpl = "http", "TRAVERSAL", "../../../../../../etc/passwd"
+		case strings.Contains(lowRule, "deser") || strings.Contains(lowRule, "xxe"):
+			plane, sinkClass, httpTmpl = "http", "DESER_XXE", "<!DOCTYPE x [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><x>&xxe;</x>"
+		}
+	}
+	param := "input"
+	if m := reAuditParamName.FindStringSubmatch(sourceExpr); len(m) >= 2 && m[1] != "" {
+		param = m[1]
+	}
+	method := httpMethodForSinkClass(sinkClass)
+	if strings.Contains(strings.ToUpper(sourceExpr), "GET") && method == "POST" && (sinkClass == "SQLI" || sinkClass == "XSS" || sinkClass == "TRAVERSAL") {
+		method = "GET"
+	}
+
+	rt := t.CRSRuntime()
+	if rt != nil {
+		if plane == "http" && httpTmpl != "" {
+			if len(routes) > 0 {
+				for _, r := range routes {
+					rt.QueueEndpoint(CRSSeedEndpoint{
+						Method:       method,
+						URL:          r,
+						Params:       []string{param},
+						AuthRequired: authRequired,
+						Source:       sourceTool,
+					})
+					rt.QueueHTTPSeed(CRSSeedPayload{
+						Kind:      "http",
+						SinkClass: sinkClass,
+						Method:    method,
+						Path:      r,
+						Param:     param,
+						Pattern:   httpTmpl,
+						Source:    sourceTool,
+					})
+				}
+			} else {
+				rt.QueueHTTPSeed(CRSSeedPayload{
+					Kind:      "http",
+					SinkClass: sinkClass,
+					Method:    method,
+					Param:     param,
+					Pattern:   httpTmpl,
+					Source:    sourceTool,
+				})
+			}
+		} else if raw := strings.TrimSpace(sinkExpr); raw != "" {
+			rt.QueueBinarySeed(CRSSeedPayload{
+				Kind:      "binary",
+				SinkClass: sinkClass,
+				Method:    method,
+				Param:     param,
+				Pattern:   truncateUTF8Bytes(raw, 256),
+				RawBytes:  []byte(truncateUTF8Bytes(raw, 256)),
+				Source:    sourceTool,
+			})
+		}
+	}
+
+	pClass := normalizePrimitiveClass(sinkClass)
+	if sinkClass == "GENERIC_SINK" || sinkClass == "MEMORY" {
+		pClass = ClassMemoryCorruption
+		if plane == "http" {
+			pClass = ClassCodeExecution
+		}
+	}
+	nameLoc := ruleID
+	if file != "" {
+		nameLoc = fmt.Sprintf("%s (%s:%d)", ruleID, filepath.Base(file), line)
+	}
+	t.persistPrimitive(0, Primitive{
+		Class:      pClass,
+		Name:       fmt.Sprintf("Static Audit Candidate: %s", nameLoc),
+		Confidence: "inferred",
+		SourceNode: t.ownerNode,
+		Yields: []Capability{{
+			Type:  "STATIC_SINK_CANDIDATE",
+			Key:   sinkClass,
+			Value: truncateUTF8Bytes(sinkExpr, 200),
+		}},
+		Context: map[string]any{
+			"source_tool":     sourceTool,
+			"language":        lang,
+			"rule_id":         ruleID,
+			"file":            file,
+			"line":            line,
+			"sink_class":      sinkClass,
+			"param":           param,
+			"method":          method,
+			"auth_required":   authRequired,
+			"constraint_hint": truncateUTF8Bytes(strings.TrimSpace(constraintHint), 256),
+			"routes":          routes,
+		},
+	}, false)
+
+	return forwardStaticSinksToFuzzers(t, sourceTool, []string{sourceExpr}, []string{sinkExpr}, routes)
 }

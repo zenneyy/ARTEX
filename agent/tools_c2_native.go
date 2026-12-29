@@ -12,10 +12,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
+	"regexp"
 	"strings"
+	"sync"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 type NativeC2Store interface {
@@ -34,12 +38,27 @@ type NativeC2Store interface {
 	C2ListEvents(ctx context.Context, taskID, listenerID int64) ([]db.C2Event, error)
 }
 
-var nativeC2 NativeC2Store
+var (
+	nativeC2Mu sync.RWMutex
+	nativeC2   NativeC2Store
+	reC2JWT    = regexp.MustCompile(`^[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}$`)
+)
 
-func SetNativeC2Store(s NativeC2Store) { nativeC2 = s }
+func SetNativeC2Store(s NativeC2Store) {
+	nativeC2Mu.Lock()
+	nativeC2 = s
+	nativeC2Mu.Unlock()
+}
+
+func getNativeC2Store() NativeC2Store {
+	nativeC2Mu.RLock()
+	s := nativeC2
+	nativeC2Mu.RUnlock()
+	return s
+}
 
 func (t *ToolSet) c2nUnavailable() (actool.Result, bool) {
-	if nativeC2 == nil {
+	if getNativeC2Store() == nil {
 		return actool.Errorf("原生 C2 未启用（服务端未初始化）"), true
 	}
 	if t.taskID <= 0 {
@@ -89,8 +108,29 @@ func (t *ToolSet) c2ListenerCreate() actool.CoreTool {
 				Port     int    `json:"port"`
 				BaseURL  string `json:"base_url"`
 			}
-			_ = json.Unmarshal(in, &a)
-			l, err := nativeC2.C2CreateListener(ctx, t.taskID, a.Name, a.BindHost, a.BaseURL, a.Port)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
+			a.Name = strings.TrimSpace(a.Name)
+			if len(a.Name) > 64 || strings.ContainsAny(a.Name, "\r\n\x00") {
+				return actool.Errorf("name 长度须 <=64 且不能含控制字符"), nil
+			}
+			a.BindHost = strings.TrimSpace(a.BindHost)
+			if a.BindHost != "" && a.BindHost != "localhost" && net.ParseIP(a.BindHost) == nil {
+				return actool.Errorf("bind_host 必须是有效 IP 地址或 localhost"), nil
+			}
+			if a.Port < 1024 || a.Port > 65535 {
+				return actool.Errorf("port 须在 1024-65535 之间"), nil
+			}
+			a.BaseURL = strings.TrimSpace(a.BaseURL)
+			if strings.ContainsAny(a.BaseURL, " \t\r\n\x00") {
+				return actool.Errorf("base_url 不能含空白或控制字符"), nil
+			}
+			u, uErr := url.Parse(a.BaseURL)
+			if uErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return actool.Errorf("base_url 必须是有效的 http(s) 地址"), nil
+			}
+			l, err := getNativeC2Store().C2CreateListener(ctx, t.taskID, a.Name, a.BindHost, a.BaseURL, a.Port)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -113,7 +153,7 @@ func (t *ToolSet) c2ListenerStart() actool.CoreTool {
 			if id <= 0 {
 				return actool.Errorf("listener_id 必填"), nil
 			}
-			if err := nativeC2.C2StartListener(ctx, t.taskID, id); err != nil {
+			if err := getNativeC2Store().C2StartListener(ctx, t.taskID, id); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text(fmt.Sprintf("监听器 %d 已启动", id)), nil
@@ -131,7 +171,7 @@ func (t *ToolSet) c2ListenerStop() actool.CoreTool {
 			if id <= 0 {
 				return actool.Errorf("listener_id 必填"), nil
 			}
-			if err := nativeC2.C2StopListener(ctx, t.taskID, id); err != nil {
+			if err := getNativeC2Store().C2StopListener(ctx, t.taskID, id); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text(fmt.Sprintf("监听器 %d 已停止", id)), nil
@@ -157,12 +197,29 @@ func (t *ToolSet) c2Payload() actool.CoreTool {
 				Format     string          `json:"format"`
 				TTLMinutes int             `json:"ttl_minutes"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
 			id := pid(a.ListenerID)
 			if id <= 0 {
 				return actool.Errorf("listener_id 必填"), nil
 			}
-			out, err := nativeC2.C2GeneratePayload(ctx, t.taskID, id, a.OS, a.Format, a.TTLMinutes)
+			osNorm := strings.ToLower(strings.TrimSpace(a.OS))
+			switch osNorm {
+			case "windows", "win", "linux", "unix", "macos", "darwin":
+			default:
+				return toolErrorf("不支持的目标 OS %q（仅允许 windows / linux）", a.OS), nil
+			}
+			fmtNorm := strings.ToLower(strings.TrimSpace(a.Format))
+			switch fmtNorm {
+			case "", "python", "powershell":
+			default:
+				return toolErrorf("不支持的 format %q（仅允许 python 或 powershell）", a.Format), nil
+			}
+			if a.TTLMinutes < 0 || a.TTLMinutes > 43200 {
+				return actool.Errorf("ttl_minutes 须在 0..43200 之间"), nil
+			}
+			out, err := getNativeC2Store().C2GeneratePayload(ctx, t.taskID, id, osNorm, fmtNorm, a.TTLMinutes)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -177,7 +234,7 @@ func (t *ToolSet) c2Sessions() actool.CoreTool {
 			if r, bad := t.c2nUnavailable(); bad {
 				return r, nil
 			}
-			rows, err := nativeC2.C2ListSessions(ctx, t.taskID, c2Pid(in, "listener_id"))
+			rows, err := getNativeC2Store().C2ListSessions(ctx, t.taskID, c2Pid(in, "listener_id"))
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -201,7 +258,9 @@ func (t *ToolSet) c2SessionApprove() actool.CoreTool {
 				SessionID json.RawMessage `json:"session_id"`
 				Approve   bool            `json:"approve"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
 			if r, blocked := t.enforceC2ProgramGate("c2_session_approve", a.Approve); blocked {
 				return r, nil
 			}
@@ -209,12 +268,13 @@ func (t *ToolSet) c2SessionApprove() actool.CoreTool {
 			if id <= 0 {
 				return actool.Errorf("session_id 必填"), nil
 			}
+			c2Store := getNativeC2Store()
 			if a.Approve {
-				if err := nativeC2.C2ApproveSession(ctx, t.taskID, id); err != nil {
+				if err := c2Store.C2ApproveSession(ctx, t.taskID, id); err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
 				var matched *db.C2Session
-				if rows, lerr := nativeC2.C2ListSessions(ctx, t.taskID, 0); lerr == nil {
+				if rows, lerr := c2Store.C2ListSessions(ctx, t.taskID, 0); lerr == nil {
 					for i := range rows {
 						if rows[i].ID == id {
 							matched = &rows[i]
@@ -237,7 +297,7 @@ func (t *ToolSet) c2SessionApprove() actool.CoreTool {
 					"message":            fmt.Sprintf("会话 %d 已批准上线，已自动登记 CODE_EXECUTION 原语并推入下一跳利用链", id),
 				})
 			}
-			if err := nativeC2.C2RejectSession(ctx, t.taskID, id); err != nil {
+			if err := c2Store.C2RejectSession(ctx, t.taskID, id); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text(fmt.Sprintf("会话 %d 已拒绝（终态）", id)), nil
@@ -264,12 +324,14 @@ func (t *ToolSet) c2Task() actool.CoreTool {
 				Command         string          `json:"command"`
 				RequireApproval bool            `json:"require_approval"`
 			}
-			_ = json.Unmarshal(in, &a)
-			sid := pid(a.SessionID)
-			if sid <= 0 || strings.TrimSpace(a.Command) == "" {
-				return actool.Errorf("session_id 与 command 必填"), nil
+			if err := json.Unmarshal(in, &a); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			task, err := nativeC2.C2EnqueueTask(ctx, t.taskID, sid, a.Command, a.RequireApproval)
+			sid := pid(a.SessionID)
+			if sid <= 0 || strings.TrimSpace(a.Command) == "" || strings.ContainsRune(a.Command, '\x00') {
+				return actool.Errorf("session_id 与合法 command 必填"), nil
+			}
+			task, err := getNativeC2Store().C2EnqueueTask(ctx, t.taskID, sid, a.Command, a.RequireApproval)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -284,7 +346,7 @@ func (t *ToolSet) c2Tasks() actool.CoreTool {
 			if r, bad := t.c2nUnavailable(); bad {
 				return r, nil
 			}
-			rows, err := nativeC2.C2ListTasks(ctx, t.taskID, c2Pid(in, "session_id"))
+			rows, err := getNativeC2Store().C2ListTasks(ctx, t.taskID, c2Pid(in, "session_id"))
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -314,12 +376,19 @@ func (t *ToolSet) c2Tasks() actool.CoreTool {
 						Context:    map[string]any{"c2_session_id": row.SessionID, "c2_task_id": row.ID, "command": row.Command},
 					}, true)
 					if rt := t.CRSRuntime(); rt != nil {
-						for _, tok := range strings.Fields(outTxt) {
-							if strings.HasPrefix(tok, "eyJ") && strings.Count(tok, ".") == 2 && len(tok) > 24 {
-								rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "jwt", PrincipalTier: "c2_loot", Header: "Authorization", Value: "Bearer " + tok})
-								UpdateTaskSessionAuth(t.taskID, "default", map[string]string{"Authorization": "Bearer " + tok}, nil)
-								break
+						seenTok := make(map[string]bool)
+						var latestTok string
+						for _, rawTok := range strings.Fields(outTxt) {
+							tok := strings.Trim(rawTok, `"'.,;:()[]{}<>`)
+							if !strings.HasPrefix(tok, "eyJ") || strings.ContainsAny(tok, "\r\n\x00") || !reC2JWT.MatchString(tok) || seenTok[tok] {
+								continue
 							}
+							seenTok[tok] = true
+							latestTok = tok
+							rt.RecordAuthArtifact(CRSAuthArtifact{Kind: "jwt", PrincipalTier: "c2_loot", Header: "Authorization", Value: "Bearer " + tok})
+						}
+						if latestTok != "" && t.taskID > 0 {
+							UpdateTaskSessionAuth(t.taskID, "default", map[string]string{"Authorization": "Bearer " + latestTok}, nil)
 						}
 					}
 				}
@@ -352,7 +421,9 @@ func (t *ToolSet) c2TaskApprove() actool.CoreTool {
 				TaskID  json.RawMessage `json:"task_id"`
 				Approve bool            `json:"approve"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return toolErrorf("参数解析失败: %v", err), nil
+			}
 			if r, blocked := t.enforceC2ProgramGate("c2_task_approve", a.Approve); blocked {
 				return r, nil
 			}
@@ -360,7 +431,7 @@ func (t *ToolSet) c2TaskApprove() actool.CoreTool {
 			if id <= 0 {
 				return actool.Errorf("task_id 必填"), nil
 			}
-			if err := nativeC2.C2ApproveTask(ctx, t.taskID, id, a.Approve); err != nil {
+			if err := getNativeC2Store().C2ApproveTask(ctx, t.taskID, id, a.Approve); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text(fmt.Sprintf("任务 %d 审批状态已更新", id)), nil
@@ -378,7 +449,7 @@ func (t *ToolSet) c2TaskCancel() actool.CoreTool {
 			if id <= 0 {
 				return actool.Errorf("task_id 必填"), nil
 			}
-			if err := nativeC2.C2CancelTask(ctx, t.taskID, id); err != nil {
+			if err := getNativeC2Store().C2CancelTask(ctx, t.taskID, id); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
 			return actool.Text(fmt.Sprintf("任务 %d 已取消", id)), nil
@@ -392,7 +463,7 @@ func (t *ToolSet) c2Events() actool.CoreTool {
 			if r, bad := t.c2nUnavailable(); bad {
 				return r, nil
 			}
-			rows, err := nativeC2.C2ListEvents(ctx, t.taskID, c2Pid(in, "listener_id"))
+			rows, err := getNativeC2Store().C2ListEvents(ctx, t.taskID, c2Pid(in, "listener_id"))
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

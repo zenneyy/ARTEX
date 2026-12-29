@@ -249,3 +249,20 @@ func TestHTTPProbeUserAgentPassesSingleArgv(t *testing.T) {
 		t.Fatalf("URL 应是最后一个位置参数: %q", args)
 	}
 }
+
+func TestHTTPProbeSkipsDirectTLSSocketWhenProxyEnvActive(t *testing.T) {
+	dir := t.TempDir()
+	ts := NewToolSet(nil, "worker")
+	ts.SetRunDir(dir)
+	p := ts.ensureProbeScript()
+	if p == "" {
+		t.Fatal("ensureProbeScript returned empty path")
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read probe.sh: %v", err)
+	}
+	if !strings.Contains(string(raw), "_has_proxy") || !strings.Contains(string(raw), "not _has_proxy") {
+		t.Fatalf("expected probe.sh to gate direct socket.create_connection when proxy env is active")
+	}
+}

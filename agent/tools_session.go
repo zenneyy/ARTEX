@@ -542,7 +542,7 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				return toolError("【范围安全拦截】" + reason), nil
 			}
 			proxyURL := resolveSessionProxyURL(a.RouteThroughBurp)
-			if proxyURL != "" {
+			if proxyURL != "" || envProxyActive(nil) {
 				if err := verifyProxiedTargetIPs(ctx, t.taskID, rawURL); err != nil {
 					return toolError("【代理目标 SSRF 拦截】" + err.Error()), nil
 				}
@@ -563,6 +563,12 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 			if method == "" {
 				method = "POST"
 			}
+			relSlot, pErr := t.preflightProgramHTTP(ctx, method, rawURL)
+			if pErr != nil {
+				return toolError("【范围安全拦截】" + pErr.Error()), nil
+			}
+			// Release initial slot immediately so preflight GET + login POST acquire paced slots without deadlocking MaxConcurrent=1.
+			relSlot()
 
 			headers := map[string]string{
 				"User-Agent": DefaultTargetUserAgent,
@@ -597,7 +603,7 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 					if allowed, reason := t.authorizeWebTarget(ctx, postURL); !allowed {
 						return toolError("【范围安全拦截】" + reason), nil
 					}
-					if proxyURL != "" {
+					if proxyURL != "" || envProxyActive(nil) {
 						if err := verifyProxiedTargetIPs(ctx, t.taskID, postURL); err != nil {
 							return toolError("【代理目标 SSRF 拦截】" + err.Error()), nil
 						}
@@ -690,18 +696,28 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				ApplyFormBrowserHeaders(req, refURL)
 			}
 
-			if err := WaitTargetGuard(ctx, t.taskID, postURL); err != nil {
-				return actool.Errorf(err.Error()), nil
+			postRel, postErr := t.preflightProgramHTTP(ctx, method, postURL)
+			if postErr != nil {
+				return actool.Errorf(postErr.Error()), nil
 			}
 			resp, err := reqClient.Do(req)
+			postRel()
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("登录请求失败：%v", err)), nil
 			}
 			defer resp.Body.Close()
-			bodyBytes, _, _ := readBoundedHTTPBody(resp, 512*1024, 2*time.Second)
+			bodyCap := int64(512 * 1024)
+			if fb := int64(EffectiveMaxFieldBytes()); fb > bodyCap {
+				bodyCap = fb
+			}
+			bodyBytes, _, _ := readBoundedHTTPBody(resp, bodyCap, 2*time.Second)
 			bodySnippet := string(bodyBytes)
-			if len(bodySnippet) > 2000 {
-				bodySnippet = bodySnippet[:2000] + "…"
+			snippetCap := 2000
+			if tLim := EffectiveTruncateLimit(); tLim > 0 && tLim < snippetCap {
+				snippetCap = tLim
+			}
+			if len(bodySnippet) > snippetCap {
+				bodySnippet = truncateUTF8Bytes(bodySnippet, snippetCap) + "…"
 			}
 			sum := sha256.Sum256(bodyBytes)
 
@@ -729,7 +745,7 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 			formRejected := mode == "form" && LoginResponseRejected(resp.StatusCode, resp.Header, bodyBytes, pf)
 			pwFallbackUsed := false
 			pwDetail := ""
-			if mode == "form" && (formRejected || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			if mode == "form" && !(t.dryRun || t.EffectiveExploitationMode() == db.ExploitationModeDryRun) && (formRejected || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
 				refURL := a.URL
 				if strings.TrimSpace(refURL) == "" {
 					refURL = postURL
@@ -767,6 +783,9 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 							persistTaskSession(t.taskID, a.Session, state)
 						}
 					}
+					if t.taskID > 0 {
+						RecordTargetGuardSuccess(t.taskID, postURL)
+					}
 				}
 			}
 
@@ -800,6 +819,7 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 					if clr.Resolved {
 						formRejected = false
 						outcomeStatus = http.StatusOK
+						RecordTargetGuardSuccess(t.taskID, gateURL)
 						if state != nil && state.client != nil && state.client.Jar != nil {
 							if uTarget, _ := url.Parse(gateURL); uTarget != nil {
 								jarCookies := state.client.Jar.Cookies(uTarget)
@@ -871,16 +891,16 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 }
 
 var (
-	reHTMLFormBlock     = regexp.MustCompile(`(?is)<form\b([^>]*)>(.*?)</form>`)
-	reHTMLInputTag      = regexp.MustCompile(`(?is)<input\b([^>]*)>`)
-	reHTMLButtonTag     = regexp.MustCompile(`(?is)<button\b([^>]*)>`)
-	reHTMLAttrDQ        = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*"([^"]*)"`)
-	reHTMLAttrSQ        = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*'([^']*)'`)
-	reHTMLAttrBare      = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*([^\s"'=<>` + "`" + `]+)`)
-	reHTMLPassInputTag  = regexp.MustCompile(`(?is)<input\b[^>]*type\s*=\s*["']?password["']?[^>]*>`)
-	reHTMLFehlerBlock   = regexp.MustCompile(`(?is)<div\b[^>]*\bid\s*=\s*["'](?:fehler|error|login[-_]?error|auth[-_]?error)["'][^>]*>(.*?)</div>`)
-	reHTMLAlertBlock    = regexp.MustCompile(`(?is)<(?:div|p|span)\b[^>]*\b(?:role\s*=\s*["']alert["']|class\s*=\s*["'][^"']*(?:alert-danger|error-message|login-error|wm-form-message--error)[^"']*["'])[^>]*>(.*?)</(?:div|p|span)>`)
-	reHTMLTagsStrip     = regexp.MustCompile(`(?is)<[^>]+>`)
+	reHTMLFormBlock    = regexp.MustCompile(`(?is)<form\b([^>]*)>(.*?)</form>`)
+	reHTMLInputTag     = regexp.MustCompile(`(?is)<input\b([^>]*)>`)
+	reHTMLButtonTag    = regexp.MustCompile(`(?is)<button\b([^>]*)>`)
+	reHTMLAttrDQ       = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*"([^"]*)"`)
+	reHTMLAttrSQ       = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*'([^']*)'`)
+	reHTMLAttrBare     = regexp.MustCompile(`(?i)\b([a-z0-9_:-]+)\s*=\s*([^\s"'=<>` + "`" + `]+)`)
+	reHTMLPassInputTag = regexp.MustCompile(`(?is)<input\b[^>]*type\s*=\s*["']?password["']?[^>]*>`)
+	reHTMLFehlerBlock  = regexp.MustCompile(`(?is)<div\b[^>]*\bid\s*=\s*["'](?:fehler|error|login[-_]?error|auth[-_]?error)["'][^>]*>(.*?)</div>`)
+	reHTMLAlertBlock   = regexp.MustCompile(`(?is)<(?:div|p|span)\b[^>]*\b(?:role\s*=\s*["']alert["']|class\s*=\s*["'][^"']*(?:alert-danger|error-message|login-error|wm-form-message--error)[^"']*["'])[^>]*>(.*?)</(?:div|p|span)>`)
+	reHTMLTagsStrip    = regexp.MustCompile(`(?is)<[^>]+>`)
 )
 
 // ApplyFormBrowserHeaders attaches same-origin Origin, Referer, and Accept headers
