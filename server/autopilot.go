@@ -53,23 +53,34 @@ type autopilotConfig struct {
 	MaxExtensions int
 }
 
+// autopilotDefaultFromPG 返回任务自主推进开关的全局默认值（统一为 true）。
+func autopilotDefaultFromPG(pg *db.DB) bool {
+	if pg == nil {
+		return true
+	}
+	return pg.GetBool(settingAutopilotDefault, true)
+}
+
 // autopilotConfigFromPG 读全局设置并夹逼到安全范围；读库失败用默认值，
 // 绝不能因为设置查询失败让看门狗停摆。
 func autopilotConfigFromPG(pg *db.DB) autopilotConfig {
 	c := autopilotConfig{
-		Default:       true,
+		Default:       autopilotDefaultFromPG(pg),
 		StallMinutes:  defaultAutopilotStallMinutes,
 		MaxExtensions: defaultAutopilotMaxExtensions,
 	}
 	if pg == nil {
 		return c
 	}
-	c.Default = pg.GetBool(settingAutopilotDefault, true)
 	if n, ok := settingInt(pg, settingAutopilotStallMinutes); ok {
 		c.StallMinutes = clampInt(n, 3, 120)
 	}
 	if n, ok := settingInt(pg, settingAutopilotMaxExtensions); ok {
-		c.MaxExtensions = clampInt(n, 0, 50)
+		if n < 0 {
+			c.MaxExtensions = 0
+		} else {
+			c.MaxExtensions = n
+		}
 	}
 	return c
 }
@@ -116,6 +127,16 @@ func (e *Engine) autopilotTick(now time.Time) {
 	}
 	cfg := autopilotConfigFromPG(pg)
 	stall := time.Duration(cfg.StallMinutes) * time.Minute
+
+	// Evict autoTrack entries for tasks that are no longer active/autopilot-running (e.g. completed/deleted).
+	e.autoTrack.Range(func(key, _ any) bool {
+		if id, ok := key.(string); ok {
+			if _, active := states[id]; !active {
+				e.autoTrack.Delete(id)
+			}
+		}
+		return true
+	})
 
 	for id, st := range states {
 		t, ok := e.m.Task(id)

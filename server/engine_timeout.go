@@ -201,6 +201,12 @@ func taskGoalProgress(t *Task) (met, total int) {
 	if t == nil || t.Store == nil {
 		return 0, 0
 	}
+	if sqlDB := t.Store.DB(); sqlDB != nil {
+		if err := sqlDB.QueryRow(`SELECT COUNT(*), COUNT(*) FILTER (WHERE state='met')
+FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal'`, t.Store.ID()).Scan(&total, &met); err == nil {
+			return met, total
+		}
+	}
 	goals, err := t.Store.ListByKind(db.KindGoal, 1000)
 	if err != nil {
 		return 0, 0
@@ -283,6 +289,7 @@ func (e *Engine) settleTaskWithReason(ctx context.Context, t *Task, reason, deta
 	case err != nil:
 		log.Printf("[deadline] task %s 落终态失败: %v", t.ID, err)
 	case won:
+		e.cleanupFinishedTaskState(t.ID)
 		if tid, pErr := strconv.ParseInt(t.ID, 10, 64); pErr == nil && tid > 0 {
 			if rt := agent.PeekTaskCRSRuntime(tid); rt != nil {
 				rt.StopAllDaemonsCleanly()

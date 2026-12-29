@@ -176,4 +176,20 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 			t.Fatalf("exceeding totalLimit=5 must stop nudging, got %v", blocking)
 		}
 	})
+
+	t.Run("totalUnlimited=true 不受 24 轮总上限截断", func(t *testing.T) {
+		h := steerHooks{
+			nudges:         &atomic.Int64{},
+			totalNudges:    &atomic.Int64{},
+			limit:          2,
+			totalLimit:     0,
+			totalUnlimited: true,
+		}
+		for i := 0; i < 30; i++ {
+			if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
+				t.Fatalf("turn %d should still nudge when totalUnlimited=true", i+1)
+			}
+			h.PostToolUse(context.Background(), "http_request", nil, nil, false)
+		}
+	})
 }

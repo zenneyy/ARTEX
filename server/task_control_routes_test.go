@@ -45,3 +45,14 @@ func TestWorkerControlRoutes(t *testing.T) {
 		t.Fatalf("batch control route still registered: status=%d body=%s", batch.Code, batch.Body.String())
 	}
 }
+
+func TestControlTasksBatchReturns413OnOversize(t *testing.T) {
+	s := &Server{}
+	oversize := `{"action":"pause","task_ids":["` + strings.Repeat("1", 300<<10) + `"]}`
+	req := httptest.NewRequest(http.MethodPost, "/api/tasks/control/batch", strings.NewReader(oversize))
+	rec := httptest.NewRecorder()
+	s.controlTasksBatch(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status=%d want=413 body=%s", rec.Code, rec.Body.String())
+	}
+}

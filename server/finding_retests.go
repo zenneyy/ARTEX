@@ -50,7 +50,7 @@ func (s *Server) listTaskRetestCandidates(w http.ResponseWriter, r *http.Request
 			}
 		}
 	} else {
-		severities = []string{"critical", "high"}
+		severities = []string{"exceptional", "critical", "high"}
 	}
 	cands, err := pg.RetestCandidates(taskID, severities, 200)
 	if err != nil {
@@ -153,7 +153,7 @@ func (s *Server) startFindingRetest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, s.chatUnavailableReason())
 		return
 	}
-	if s.ctx.Err() != nil {
+	if s.ctx != nil && s.ctx.Err() != nil {
 		writeErr(w, 503, "服务正在停止")
 		return
 	}
@@ -253,13 +253,19 @@ func (s *Server) findingRetestTools() []actool.CoreTool {
 				if taskID > 0 {
 					s.hydrateTaskCRSSettings(taskID)
 				}
-				ts := agent.NewToolSet(nil, "retester")
+				var store *db.ExplorationStore
+				if s.m != nil && taskID > 0 {
+					if task, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && task != nil {
+						store = task.Store
+					}
+				}
+				ts := agent.NewToolSet(store, "retester")
 				ts.SetTaskID(taskID)
 				if s.m != nil {
 					if taskID > 0 && s.m.dir != "" {
 						ts.SetRunDir(filepath.Join(s.m.dir, "tasks", strconv.FormatInt(taskID, 10)))
 					}
-					if paddr := s.m.ProxyAddr(); paddr != "" {
+					if paddr := s.m.AuthenticatedProxyAddrForTask(taskID); paddr != "" {
 						ts.SetEgressProxy(paddr, s.m.ProxyCACert())
 					} else if gp := s.m.GlobalProxy(); gp != "" {
 						ts.SetEgressProxy(gp, "")

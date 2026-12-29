@@ -65,8 +65,50 @@ func TestEffectivePlannerRoundTimeoutScalesWithPlannerRunSeconds(t *testing.T) {
 	if got := eng.effectivePlannerRoundTimeout(); got != 2*time.Hour {
 		t.Fatalf("0 (unlimited) planner run_seconds -> %v, want 2h", got)
 	}
+	eng.SetUnlimitedPlannerBackstop(0)
+	if got := eng.effectivePlannerRoundTimeout(); got != 0 {
+		t.Fatalf("unlimited backstop=0 -> %v, want 0 (no 2h wall)", got)
+	}
+	eng.SetUnlimitedPlannerBackstop(4 * time.Hour)
+	if got := eng.effectivePlannerRoundTimeout(); got != 4*time.Hour {
+		t.Fatalf("unlimited backstop=4h -> %v, want 4h", got)
+	}
 	eng.SetPlannerRunSeconds(func() int { return 600 })
 	if got := eng.effectivePlannerRoundTimeout(); got != 30*time.Minute {
 		t.Fatalf("600s planner run_seconds -> %v, want 30m floor", got)
+	}
+}
+
+func TestPlanHeartbeatIntervalZeroAnd60sFloor(t *testing.T) {
+	if got := plannerHeartbeatInterval(&Task{PlanHeartbeatSeconds: 0}); got != 0 {
+		t.Fatalf("PlanHeartbeatSeconds=0 must stay 0 (disabled), got %v", got)
+	}
+	if got := plannerHeartbeatInterval(&Task{PlanHeartbeatSeconds: 30}); got != 60*time.Second {
+		t.Fatalf("PlanHeartbeatSeconds=30 must clamp to 60s, got %v", got)
+	}
+	if got := plannerHeartbeatInterval(&Task{PlanHeartbeatSeconds: 600}); got != 600*time.Second {
+		t.Fatalf("PlanHeartbeatSeconds=600 -> %v, want 600s", got)
+	}
+	if got := effectivePlannerWakeInterval(&Task{PlanHeartbeatSeconds: 0}, 0); got != 0 {
+		t.Fatalf("idle zero-heartbeat task must return 0, got %v", got)
+	}
+	if got := effectivePlannerWakeInterval(&Task{PlanHeartbeatSeconds: 0}, 1); got != 15*time.Second {
+		t.Fatalf("deadlock streak 1 on zero-heartbeat task must return 15s, got %v", got)
+	}
+}
+
+func TestRunPlannerFnWithTimeout_ZeroBackstopNoWall(t *testing.T) {
+	eng := NewEngine(nil)
+	eng.SetPlannerRunSeconds(func() int { return 0 })
+	eng.SetUnlimitedPlannerBackstop(0)
+	tk := &Task{ID: "99"}
+	met, reason, err := eng.runPlannerFnWithTimeout(context.Background(), tk, func(rctx context.Context) (bool, string, error) {
+		if _, hasDeadline := rctx.Deadline(); hasDeadline {
+			t.Fatal("expected no deadline when unlimitedPlannerBackstop=0")
+		}
+		return true, "ok", nil
+	})
+	if err != nil || !met || reason != "ok" {
+		t.Fatalf("unexpected result: met=%v reason=%q err=%v", met, reason, err)
 	}
 }

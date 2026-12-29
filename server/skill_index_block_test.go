@@ -27,6 +27,7 @@ func TestSkillIndexBlockCoversBindings(t *testing.T) {
 	if err := s.m.pg.SetAgentSkillVisibility(worker.ID, []string{"vuln-hunting", "web-attack-methods"}); err != nil {
 		t.Fatal(err)
 	}
+	InvalidateAssemblySnapshot()
 	sib := agent.GetSkillIndexBlock()
 	blk := ""
 	if sib != nil {

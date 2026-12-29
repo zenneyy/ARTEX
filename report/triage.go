@@ -20,6 +20,17 @@ var (
 // root_cause_key references, Retest/Scope boilerplate, and raw finding.evidence dumps
 // once Reporter prose (`f.Report`) is populated.
 func RenderCleanFindingBody(f *db.DBFinding, artifactNames map[int64]string, lang string) string {
+	return renderCleanFindingBody(f, artifactNames, lang, false)
+}
+
+// RenderCleanFindingBodyPreservingArtifacts is identical to RenderCleanFindingBody
+// except it preserves `![alt](artifact:<id>)` image markers so DOCX assembly can
+// resolve and embed proof screenshots directly from artifact storage.
+func RenderCleanFindingBodyPreservingArtifacts(f *db.DBFinding, artifactNames map[int64]string, lang string) string {
+	return renderCleanFindingBody(f, artifactNames, lang, true)
+}
+
+func renderCleanFindingBody(f *db.DBFinding, artifactNames map[int64]string, lang string, preserveArtifacts bool) string {
 	if f == nil {
 		return ""
 	}
@@ -27,9 +38,13 @@ func RenderCleanFindingBody(f *db.DBFinding, artifactNames map[int64]string, lan
 		lang = ResolveLang("", nil, f)
 	}
 	lp := getLangPack(lang)
+	sanitizeNames := artifactNames
+	if preserveArtifacts {
+		sanitizeNames = nil
+	}
 
 	if rep := strings.TrimSpace(f.Report); rep != "" {
-		cleaned := db.SanitizeReportBody(rep, artifactNames)
+		cleaned := db.SanitizeReportBody(rep, sanitizeNames)
 		cleaned = stripInternalSections(cleaned, lang)
 		return cleanText(cleaned)
 	}
@@ -39,8 +54,9 @@ func RenderCleanFindingBody(f *db.DBFinding, artifactNames map[int64]string, lan
 	// while keeping [Taxonomy:] / [CVSS 3.1:] / povverify: markers scrubbed.
 	var b strings.Builder
 	b.WriteString(lp.ExecSummaryHeading + "\n\n")
-	if sum := strings.TrimSpace(db.SanitizeReportBody(f.Summary, artifactNames)); sum != "" {
-		b.WriteString(sum + "\n\n")
+	sumClean := strings.TrimSpace(db.SanitizeReportBody(f.Summary, sanitizeNames))
+	if sumClean != "" {
+		b.WriteString(sumClean + "\n\n")
 	} else {
 		b.WriteString(findingTitle(f) + "\n\n")
 	}
@@ -61,7 +77,7 @@ func RenderCleanFindingBody(f *db.DBFinding, artifactNames map[int64]string, lan
 	}
 	fmt.Fprintf(&b, "- **%s:** %s\n\n", lp.PreconditionsLabel, pre)
 
-	evClean := db.SanitizeReportBody(f.Evidence, artifactNames)
+	evClean := db.SanitizeReportBody(f.Evidence, sanitizeNames)
 	if len(f.TrafficBindings) > 0 {
 		b.WriteString(lp.PoCHeading + "\n\n")
 		if lang == db.ReportLangEN {
@@ -117,8 +133,8 @@ func RenderCleanFindingBody(f *db.DBFinding, artifactNames map[int64]string, lan
 	}
 
 	b.WriteString(lp.ImpactHeading + "\n\n")
-	if sum := strings.TrimSpace(f.Summary); sum != "" {
-		b.WriteString(sum + "\n\n")
+	if sumClean != "" {
+		b.WriteString(sumClean + "\n\n")
 	} else {
 		b.WriteString(classDefaultImpactFallback(f.VulnClass, lang) + "\n\n")
 	}
@@ -135,33 +151,143 @@ func RenderCleanFindingBody(f *db.DBFinding, artifactNames map[int64]string, lan
 	return cleanText(strings.TrimSpace(b.String()))
 }
 
-func removeMatchedSectionKeepingNextHeading(out string, re *regexp.Regexp) string {
-	for {
-		loc := re.FindStringIndex(out)
-		if loc == nil {
-			return out
+var (
+	reStripScorecardHeading = regexp.MustCompile(`(?i)^##\s*(?:\d+\.\s*)?(?:Triage Scorecard(?:\s*&\s*Classification)?|分诊评分卡(?:与平台元数据)?)\b`)
+	reStripRetestHeading    = regexp.MustCompile(`(?i)^##\s*(?:\d+\.\s*)?(?:Verification,\s*Retests(?:\s*&\s*Scope Notes)?|复测记录与未验证边界)\b`)
+)
+
+func isFencedToggle(trimmed string, curFence rune, curLen int) (toggled bool, nextFence rune, nextLen int) {
+	if len(trimmed) < 3 {
+		return false, curFence, curLen
+	}
+	ch := rune(trimmed[0])
+	if ch != '`' && ch != '~' {
+		return false, curFence, curLen
+	}
+	n := 0
+	for n < len(trimmed) && rune(trimmed[n]) == ch {
+		n++
+	}
+	if n < 3 {
+		return false, curFence, curLen
+	}
+	if curFence == 0 {
+		// Opening backtick fence must not contain backticks in the info string.
+		if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+			return false, curFence, curLen
 		}
-		matched := out[loc[0]:loc[1]]
-		tail := out[loc[1]:]
-		prefix := out[:loc[0]]
-		// If the regex terminated by consuming the next section's leading "## " (or "##"), restore it.
-		if tail != "" && (strings.HasSuffix(matched, "## ") || strings.HasSuffix(matched, "##\t")) {
-			out = prefix + "## " + tail
-		} else {
-			out = prefix + tail
+		return true, ch, n
+	}
+	if ch == curFence && n >= curLen && strings.TrimSpace(trimmed[n:]) == "" {
+		return true, 0, 0
+	}
+	return false, curFence, curLen
+}
+
+func isMarkdownH2Line(trimmed string) bool {
+	if !strings.HasPrefix(trimmed, "##") {
+		return false
+	}
+	if len(trimmed) == 2 {
+		return true
+	}
+	next := trimmed[2]
+	return next == ' ' || next == '\t'
+}
+
+func removeMatchedSectionKeepingNextHeading(out string, re *regexp.Regexp) string {
+	norm := strings.ReplaceAll(out, "\r\n", "\n")
+	for {
+		lines := strings.Split(norm, "\n")
+		maskedLines := make([]string, len(lines))
+		var fenceChar rune
+		var fenceLen int
+		for i, ln := range lines {
+			tr := strings.TrimSpace(ln)
+			if toggled, nf, nl := isFencedToggle(tr, fenceChar, fenceLen); toggled {
+				fenceChar, fenceLen = nf, nl
+				maskedLines[i] = strings.Repeat(" ", len(ln))
+				continue
+			}
+			if fenceChar != 0 {
+				maskedLines[i] = strings.Repeat(" ", len(ln))
+				continue
+			}
+			maskedLines[i] = ln
+		}
+		masked := strings.Join(maskedLines, "\n")
+		loc := re.FindStringIndex(masked)
+		if loc == nil {
+			return norm
+		}
+		matched := norm[loc[0]:loc[1]]
+		tail := norm[loc[1]:]
+		prefix := norm[:loc[0]]
+		switch {
+		case tail != "" && strings.HasSuffix(matched, "##\n"):
+			norm = prefix + "##\n" + tail
+		case tail != "" && strings.HasSuffix(matched, "##\t"):
+			norm = prefix + "##\t" + tail
+		case tail != "" && strings.HasSuffix(matched, "## "):
+			norm = prefix + "## " + tail
+		default:
+			norm = prefix + tail
 		}
 	}
 }
 
-func stripInternalSections(md, lang string) string {
-	out := removeMatchedSectionKeepingNextHeading(md, reStripScorecardBlock)
-	out = removeMatchedSectionKeepingNextHeading(out, reStripRetestSection)
-	if lang == db.ReportLangEN {
-		out = reStripRootCauseKey.ReplaceAllString(out, ", plus any affected sibling endpoints sharing the same root cause")
-	} else {
-		out = reStripRootCauseKey.ReplaceAllString(out, "，并覆盖存在相同根因的其他受影响端点")
+func stripMatchingMarkdownSections(md string, isTargetHeading func(trimmed string) bool) string {
+	norm := strings.ReplaceAll(md, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	kept := make([]string, 0, len(lines))
+	var fenceChar rune
+	var fenceLen int
+	skipping := false
+	for _, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if toggled, nf, nl := isFencedToggle(tr, fenceChar, fenceLen); toggled {
+			fenceChar, fenceLen = nf, nl
+			if !skipping {
+				kept = append(kept, ln)
+			}
+			continue
+		}
+		if fenceChar == 0 && isMarkdownH2Line(tr) {
+			if isTargetHeading(tr) {
+				skipping = true
+				continue
+			}
+			skipping = false
+		}
+		if !skipping {
+			kept = append(kept, ln)
+		}
 	}
-	return strings.TrimSpace(out)
+	return strings.Join(kept, "\n")
+}
+
+func stripInternalSections(md, lang string) string {
+	out := stripMatchingMarkdownSections(md, func(tr string) bool {
+		return reStripScorecardHeading.MatchString(tr) || reStripRetestHeading.MatchString(tr)
+	})
+	rootCauseReplacement := "，并覆盖存在相同根因的其他受影响端点"
+	if lang == db.ReportLangEN {
+		rootCauseReplacement = ", plus any affected sibling endpoints sharing the same root cause"
+	}
+	lines := strings.Split(out, "\n")
+	var fenceChar rune
+	var fenceLen int
+	for i, ln := range lines {
+		tr := strings.TrimSpace(ln)
+		if toggled, nf, nl := isFencedToggle(tr, fenceChar, fenceLen); toggled {
+			fenceChar, fenceLen = nf, nl
+			continue
+		}
+		if fenceChar == 0 {
+			lines[i] = reStripRootCauseKey.ReplaceAllString(ln, rootCauseReplacement)
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 func classDefaultImpactFallback(vulnClass, lang string) string {

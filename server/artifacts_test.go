@@ -1,7 +1,8 @@
-﻿package server
+package server
 
 import (
 	"bytes"
+	"context"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -15,7 +16,8 @@ import (
 func TestArtifactKindDocument(t *testing.T) {
 	cases := map[string]string{
 		"a.docx": "document", "a.xlsx": "spreadsheet", "a.pptx": "presentation", "a.pdf": "pdf", "a.csv": "spreadsheet",
-		"a.png": "image", "a.json": "data", "a.bin": "other",
+		"a.png": "image", "a.json": "data", "a.jsonl": "data", "a.xml": "data", "a.pcap": "data",
+		"a.apk": "data", "a.zip": "data", "a.txt": "log", "a.log": "log", "a.bin": "other",
 	}
 	for name, want := range cases {
 		if got, _ := artifactKindByExt(name); got != want {
@@ -63,5 +65,21 @@ func TestWriteThumbnail(t *testing.T) {
 	_ = os.WriteFile(bad, []byte("not-an-image"), 0o644)
 	if err := writeThumbnail(bad, filepath.Join(dir, "bad.thumb.jpg"), 480); err == nil {
 		t.Fatal("invalid image must error")
+	}
+	// 已取消上下文应立即返回错误。
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := writeThumbnailCtx(cancelled, src, filepath.Join(dir, "cancel.thumb.jpg"), 480); err == nil {
+		t.Fatal("cancelled ctx must error")
+	}
+}
+
+func TestExtractHostsStripsNonHostExts(t *testing.T) {
+	hosts := extractHosts("api.target.com.csv\norders.json\nhttps://admin.example.org/users")
+	if !hosts["api.target.com"] || !hosts["admin.example.org"] {
+		t.Fatalf("expected target hosts extracted, got %v", hosts)
+	}
+	if hosts["orders.json"] || hosts["api.target.com.csv"] {
+		t.Fatalf("non-host file extensions leaked into host set: %v", hosts)
 	}
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -28,6 +29,10 @@ type profileCost struct {
 // 否则返回全站按 profile 聚合 + 总计。所有金额都是"内置参考价估算"，响应里
 // 原样带 unpriced_models 让前端提示哪些模型无法定价（而不是把它们算成免费）。
 func (s *Server) pgUsageCost(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.m == nil {
+		writeJSON(w, 200, map[string]any{"total_cost_usd": 0})
+		return
+	}
 	pg := s.m.PG()
 	if pg == nil {
 		writeJSON(w, 200, map[string]any{"total_cost_usd": 0})
@@ -108,7 +113,7 @@ func (s *Server) pgUsageCost(w http.ResponseWriter, r *http.Request) {
 }
 
 func round4(v float64) float64 {
-	return float64(int64(v*10000+0.5)) / 10000
+	return math.Round(v*10000) / 10000
 }
 
 func keysOf(m map[string]bool) []string {

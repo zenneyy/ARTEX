@@ -2,6 +2,7 @@ package remediation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -603,5 +604,31 @@ func TestRemediationConfigOverrides(t *testing.T) {
 	}
 	if got := resolveSkillScript("skills", "remediation", "scripts", "custom_only_script.py"); filepath.Clean(got) != filepath.Clean(scriptFile) {
 		t.Fatalf("resolveSkillScript = %q, want %q", got, scriptFile)
+	}
+}
+
+func TestVerifyDualCriteria_UnlimitedStallsOnRepeatedLLMHookError(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "err_stall.c")
+	if err := os.WriteFile(srcFile, []byte("int f() { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	engine := NewRemediationEngine(sandbox.NewSandboxManager())
+	engine.SetLLMRepairHook(func(ctx context.Context, req LLMRepairRequest) (string, error) {
+		return "", errors.New("backend unavailable")
+	})
+	receipt, err := engine.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:  srcFile,
+		VulnClass:   "custom",
+		FaultLine:   1,
+		Unlimited:   true,
+		StallCutoff: 2,
+		OutDir:      tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDualCriteria error: %v", err)
+	}
+	if receipt.DualVerified || receipt.IterationsUsed != 2 {
+		t.Fatalf("expected stall abort at iter 2 on repeated LLM hook error, got verified=%v iters=%d", receipt.DualVerified, receipt.IterationsUsed)
 	}
 }

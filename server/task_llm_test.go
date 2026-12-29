@@ -6,6 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -711,5 +715,61 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 	state := task.llmStateSnapshot()
 	if len(state.ProfileIDs) != 0 || state.FailoverState != "default" {
 		t.Fatalf("task did not return to fallback state: %+v", state)
+	}
+}
+
+func TestTaskAuthConfigPromptBlockUnit(t *testing.T) {
+	var nilCfg *db.TaskAuthConfig
+	if got := nilCfg.PromptBlock(); got != "" {
+		t.Fatalf("nil config produced non-empty prompt block: %q", got)
+	}
+	disabled := &db.TaskAuthConfig{Enabled: false, LoginURL: "https://example.test/login"}
+	if got := disabled.PromptBlock(); got != "" {
+		t.Fatalf("disabled config produced non-empty prompt block: %q", got)
+	}
+	enabled := &db.TaskAuthConfig{
+		Enabled:       true,
+		AuthMode:      "form",
+		LoginURL:      "https://example.test/login",
+		Method:        "POST",
+		ContentType:   "application/x-www-form-urlencoded",
+		UsernameField: "user",
+		PasswordField: "pass",
+		Username:      "alice",
+		Password:      "secret",
+	}
+	blk := enabled.PromptBlock()
+	if !strings.Contains(blk, "https://example.test/login") || !strings.Contains(blk, "alice") {
+		t.Fatalf("enabled config missing expected details: %q", blk)
+	}
+}
+
+func TestDecodeConversationRequest413OnOversize(t *testing.T) {
+	oversize := `{"message":"` + strings.Repeat("x", maxConversationRequestBytes+1024) + `"}`
+	req := httptest.NewRequest(http.MethodPost, "/api/conversations/1/messages", strings.NewReader(oversize))
+	rec := httptest.NewRecorder()
+	var body struct {
+		Message string `json:"message"`
+	}
+	if decodeConversationRequest(rec, req, &body) {
+		t.Fatal("expected oversize conversation request to fail decoding")
+	}
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status=%d want=413 body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUniqueUploadPathCollision(t *testing.T) {
+	dir := t.TempDir()
+	first := uniqueUploadPath(dir, "poc.txt")
+	if filepath.Base(first) != "poc.txt" {
+		t.Fatalf("first=%q", first)
+	}
+	if err := os.WriteFile(first, []byte("a"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	second := uniqueUploadPath(dir, "poc.txt")
+	if filepath.Base(second) != "poc-1.txt" {
+		t.Fatalf("second=%q", second)
 	}
 }

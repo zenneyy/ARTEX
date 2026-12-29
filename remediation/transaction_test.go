@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/sandbox"
 )
@@ -304,5 +305,53 @@ func TestTryPythonVFSPatchDrift_UsesActiveRunner(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "return 2;") {
 		t.Fatalf("unexpected patched bytes: %s", string(out))
+	}
+}
+
+func TestTransactionManager_TTLEvictionAndBoundedCache(t *testing.T) {
+	projDir := t.TempDir()
+	tm := NewTransactionManager()
+	tm.SetRetention(20*time.Millisecond, 2)
+
+	txActive, err := tm.BeginTransaction(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txDone1, err := tm.BeginTransaction(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tm.RollbackTransaction(txDone1.ID); err != nil {
+		t.Fatal(err)
+	}
+	txDone2, err := tm.BeginTransaction(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tm.RollbackTransaction(txDone2.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capacity bound (maxEntries=2) should evict the oldest finished transaction (txDone1),
+	// while keeping the active transaction (txActive).
+	tx3, err := tm.BeginTransaction(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tm.GetTransaction(txDone1.ID); err == nil {
+		t.Fatal("expected oldest finished transaction txDone1 to be evicted when over maxEntries")
+	}
+	if _, err := tm.GetTransaction(txActive.ID); err != nil {
+		t.Fatalf("expected active transaction txActive to remain retained, got %v", err)
+	}
+	if err := tm.RollbackTransaction(tx3.ID); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(35 * time.Millisecond)
+	if evicted := tm.Prune(); evicted < 2 {
+		t.Fatalf("expected TTL prune to evict finished expired transactions, evicted=%d", evicted)
+	}
+	if _, err := tm.GetTransaction(txActive.ID); err != nil {
+		t.Fatalf("expected active transaction to survive TTL prune, got %v", err)
 	}
 }

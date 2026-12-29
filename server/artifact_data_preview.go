@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 // 数据文件在线查看（v0.4.41）：task_artifacts 里 60%+ 是 json/csv/txt/log 类
 // 数据证据，此前只能下载、无法在页面上看——「把数据扒下来展示」的关键缺口。
@@ -10,7 +10,6 @@
 
 import (
 	"archive/zip"
-	"bytes"
 	"compress/gzip"
 	"encoding/csv"
 	"encoding/json"
@@ -280,7 +279,11 @@ func (s *Server) serveArtifactDataPreview(w http.ResponseWriter, r *http.Request
 		writeErr(w, 404, "artifact not found")
 		return
 	}
-	abs := filepath.Join(s.m.dir, a.Storage)
+	abs, err := s.resolveStoredArtifactPath(a.Storage)
+	if err != nil {
+		writeErr(w, 404, "artifact file missing")
+		return
+	}
 	st, err := os.Stat(abs)
 	if err != nil || !st.Mode().IsRegular() {
 		writeErr(w, 404, "artifact file missing")
@@ -314,7 +317,7 @@ func innerPreviewName(name string) string {
 	return strings.TrimSuffix(strings.ToLower(name), ".gz")
 }
 
-// expandArtifact 读取文件并按需解包：.gz 自动 gunzip；.zip 返回条目清单。
+// expandArtifact 读取文件并按需解包：.gz 自动 gunzip；.zip 流式读取中心目录，避免 >20MB zip 截断或爆内存。
 // 返回 (内容, 内层文件名, zip条目, 错误)。
 func expandArtifact(abs string, name string) (string, string, *dataParseResult, error) {
 	f, err := os.Open(abs)
@@ -322,7 +325,8 @@ func expandArtifact(abs string, name string) (string, string, *dataParseResult, 
 		return "", "", nil, err
 	}
 	defer f.Close()
-	if strings.HasSuffix(strings.ToLower(name), ".gz") {
+	lower := strings.ToLower(name)
+	if strings.HasSuffix(lower, ".gz") {
 		zr, err := gzip.NewReader(f)
 		if err != nil {
 			return "", "", nil, err
@@ -334,14 +338,21 @@ func expandArtifact(abs string, name string) (string, string, *dataParseResult, 
 		}
 		return string(raw), innerPreviewName(name), nil, nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(f, dataPreviewMaxBytes))
-	if err != nil {
-		return "", "", nil, err
-	}
-	if strings.HasSuffix(strings.ToLower(name), ".zip") {
-		zr, err := zip.NewReader(bytes.NewReader(raw), st64(abs))
+	if strings.HasSuffix(lower, ".zip") {
+		st, err := f.Stat()
 		if err != nil {
-			// 不是合法 zip → 当文本
+			return "", "", nil, err
+		}
+		zr, err := zip.NewReader(f, st.Size())
+		if err != nil {
+			// 不是合法 zip → 回退到有界文本预览
+			if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+				return "", "", nil, serr
+			}
+			raw, rerr := io.ReadAll(io.LimitReader(f, dataPreviewMaxBytes))
+			if rerr != nil {
+				return "", "", nil, rerr
+			}
 			return string(raw), name, nil, nil
 		}
 		res := &dataParseResult{Type: "zip", Columns: []string{"文件名", "大小", "修改时间"}}
@@ -357,6 +368,10 @@ func expandArtifact(abs string, name string) (string, string, *dataParseResult, 
 		}
 		return "", name, res, nil
 	}
+	raw, err := io.ReadAll(io.LimitReader(f, dataPreviewMaxBytes))
+	if err != nil {
+		return "", "", nil, err
+	}
 	return string(raw), name, nil, nil
 }
 
@@ -369,11 +384,4 @@ func fmtBytes64(n uint64) string {
 	default:
 		return fmt.Sprintf("%dB", n)
 	}
-}
-
-func st64(path string) int64 {
-	if st, err := os.Stat(path); err == nil {
-		return st.Size()
-	}
-	return 0
 }

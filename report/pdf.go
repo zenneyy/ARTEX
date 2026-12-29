@@ -144,19 +144,31 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 
 	counts := map[string]int{}
 	for _, f := range items {
-		counts[strings.ToLower(nz(f.Severity, "info"))]++
+		sev := strings.ToLower(strings.TrimSpace(nz(f.Severity, "info")))
+		if sev == "informative" || sev == "none" {
+			sev = "info"
+		}
+		counts[sev]++
 	}
 	if lang == db.ReportLangEN {
 		addHeading(12, "1. Executive Summary", true)
+		excepPrefix := ""
+		if counts["exceptional"] > 0 {
+			excepPrefix = fmt.Sprintf("Exceptional %d / ", counts["exceptional"])
+		}
 		addPara(fmt.Sprintf(
-			"Confirmed Findings: %d (Critical %d / High %d / Medium %d / Low %d / Info %d)",
-			len(items), counts["critical"], counts["high"], counts["medium"], counts["low"], counts["info"],
+			"Confirmed Findings: %d (%sCritical %d / High %d / Medium %d / Low %d / Info %d)",
+			len(items), excepPrefix, counts["critical"], counts["high"], counts["medium"], counts["low"], counts["info"],
 		), 9.5, 8, 3)
 	} else {
 		addHeading(12, "一、执行摘要", true)
+		excepPrefix := ""
+		if counts["exceptional"] > 0 {
+			excepPrefix = fmt.Sprintf("超危 %d / ", counts["exceptional"])
+		}
 		addPara(fmt.Sprintf(
-			"确认漏洞总数: %d （严重 %d / 高危 %d / 中危 %d / 低危 %d / 信息 %d）",
-			len(items), counts["critical"], counts["high"], counts["medium"], counts["low"], counts["info"],
+			"确认漏洞总数: %d （%s严重 %d / 高危 %d / 中危 %d / 低危 %d / 信息 %d）",
+			len(items), excepPrefix, counts["critical"], counts["high"], counts["medium"], counts["low"], counts["info"],
 		), 9.5, 8, 3)
 	}
 
@@ -239,15 +251,21 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 			addPara(meta, 9, 8, 2)
 			cleanBody := RenderCleanFindingBody(f, in.ArtifactNames, itemLang)
 			if cleanBody != "" {
-				for _, ln := range strings.Split(clipPDF(cleanBody, 5500), "\n") {
+				for _, ln := range strings.Split(clipPDF(cleanBody, in.PDFBodyMaxChars), "\n") {
 					addPara(ln, 9, 8, 1.5)
 				}
 			}
 			if !isBounty {
 				if rts := in.Retests[f.ID]; len(rts) > 0 {
 					for _, rt := range rts {
-						ts := rt.CreatedAt.Format("2006-01-02 15:04")
-						addPara(fmt.Sprintf("%s [%s] %s: %s", itemLP.RetestSectionTitle, rt.Verdict, ts, strings.TrimSpace(rt.Notes)), 8.5, 14, 2)
+						ts := FormatTimeUTC(rt.CreatedAt)
+						verdict := retestVerdictLabel(rt.Verdict, itemLang)
+						detail := retestDetailText(rt)
+						if detail != "" {
+							addPara(fmt.Sprintf("%s [%s] %s: %s", itemLP.RetestSectionTitle, verdict, ts, detail), 8.5, 14, 2)
+						} else {
+							addPara(fmt.Sprintf("%s [%s] %s", itemLP.RetestSectionTitle, verdict, ts), 8.5, 14, 2)
+						}
 					}
 				}
 			}
@@ -265,11 +283,14 @@ func buildTaskPDFBlocks(in TaskDocxInput, items []*db.DBFinding, genAt time.Time
 		for _, k := range types {
 			vals := in.AppendixAssets[k]
 			addPara(fmt.Sprintf("%s (%d):", assetTypeLabel(k, lang), len(vals)), 9.5, 8, 2)
-			limit := min(len(vals), 40)
+			limit := len(vals)
+			if in.AppendixAssetCap > 0 && limit > in.AppendixAssetCap {
+				limit = in.AppendixAssetCap
+			}
 			for i := 0; i < limit; i++ {
 				addPara("- "+vals[i], 8.5, 16, 1)
 			}
-			if len(vals) > limit {
+			if limit < len(vals) {
 				addPara(fmt.Sprintf(lp.OmittedAssetsFmt, len(vals)-limit), 8.5, 16, 3)
 			}
 		}
@@ -479,6 +500,9 @@ func pdfCleanASCII(s string) string {
 
 func clipPDF(s string, maxChars int) string {
 	s = strings.TrimSpace(s)
+	if maxChars <= 0 {
+		return s
+	}
 	runes := []rune(s)
 	if len(runes) <= maxChars {
 		return s

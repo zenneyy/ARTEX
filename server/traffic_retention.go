@@ -99,7 +99,10 @@ func trafficRetentionCutoff(days int, now time.Time) time.Time {
 
 // trafficRetentionStatusLocked computes a dry-run view. The caller holds
 // trafficRetentionMu (or is the HTTP handler, which takes it).
-func (s *Server) trafficRetentionStatusLocked() (trafficRetentionStatus, error) {
+func (s *Server) trafficRetentionStatusLocked(ctx context.Context) (trafficRetentionStatus, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	st := trafficRetentionStatus{
 		Mode:          s.m.TrafficMode(),
 		Days:          s.trafficRetentionDays(),
@@ -132,7 +135,7 @@ func (s *Server) trafficRetentionStatusLocked() (trafficRetentionStatus, error) 
 			}
 			st.Candidates, st.Deletable = n, n
 		}
-		if pinned, err := s.m.pg.ProtectedTrafficIDs(context.Background()); err == nil {
+		if pinned, err := s.m.pg.ProtectedTrafficIDs(ctx); err == nil {
 			st.EvidencePinned = int64(len(pinned))
 			st.Protected = int64(len(pinned))
 		}
@@ -140,7 +143,7 @@ func (s *Server) trafficRetentionStatusLocked() (trafficRetentionStatus, error) 
 	}
 	cutoff := trafficRetentionCutoff(st.Days, time.Now())
 	st.Cutoff = cutoff.Unix()
-	protected, err := s.m.pg.ProtectedTrafficIDs(context.Background())
+	protected, err := s.m.pg.ProtectedTrafficIDs(ctx)
 	if err != nil {
 		return st, fmt.Errorf("读取流量保护集失败: %w", err)
 	}
@@ -159,7 +162,7 @@ func (s *Server) getTrafficRetention(w http.ResponseWriter, r *http.Request) {
 	}
 	s.trafficRetentionMu.Lock()
 	defer s.trafficRetentionMu.Unlock()
-	st, err := s.trafficRetentionStatusLocked()
+	st, err := s.trafficRetentionStatusLocked(r.Context())
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -172,6 +175,7 @@ func (s *Server) runTrafficRetentionHandler(w http.ResponseWriter, r *http.Reque
 		DryRun *bool `json:"dry_run"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeErr(w, 400, "请求格式错误")
 			return
@@ -182,9 +186,13 @@ func (s *Server) runTrafficRetentionHandler(w http.ResponseWriter, r *http.Reque
 	if req.DryRun != nil {
 		dryRun = *req.DryRun
 	}
+	ctx := r.Context()
+	if !dryRun {
+		ctx = s.serverCtx()
+	}
 	s.trafficRetentionMu.Lock()
 	defer s.trafficRetentionMu.Unlock()
-	res, err := s.runTrafficRetentionLocked(context.Background(), dryRun)
+	res, err := s.runTrafficRetentionLocked(ctx, dryRun)
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return

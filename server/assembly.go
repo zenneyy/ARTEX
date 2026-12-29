@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +22,8 @@ import (
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
+	"golang.org/x/sync/singleflight"
+	"gopkg.in/yaml.v3"
 )
 
 // wireAgentAugment connects the PG agent_visibility table into the agent runtime:
@@ -54,51 +58,405 @@ func getAssemblyRuntimeStores() (*db.AssetStore, *db.PrimitiveStore, BrowserMCPO
 	return assemblyAssetStore, assemblyPrimStore, assemblyBrowserOver
 }
 
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), portsFns ...func() []int) {
-	var (
-		idxMu      sync.Mutex
-		idxCacheAt time.Time
-		idxDesc    map[string]string
-	)
-	loadDesc := func() map[string]string {
-		idxMu.Lock()
-		defer idxMu.Unlock()
-		if time.Since(idxCacheAt) < time.Minute {
-			return idxDesc
+type skillCatalogSnapshot struct {
+	skillDir  string
+	reg       *skill.Registry
+	byDir     map[string]skill.Skill
+	descByDir map[string]string
+	tagsByDir map[string]SkillTags
+}
+
+type assemblyDBSnapshot struct {
+	pg              *db.DB
+	agentsByKey     map[string]*db.Agent
+	skillNamesByKey map[string][]string
+	mcpVisibleByKey map[string][]int64
+	mcpToolVisByKey map[string]map[int64][]string
+	mcpServers      []*db.MCPServer
+	tools           []*db.Tool
+	toolsByKey      map[string]*db.Tool
+	effortOverrides map[int64][]db.AgentEffortRef
+	retryPolicy     db.LLMRetryPolicy
+}
+
+var (
+	skillFSSnapPtr    atomic.Pointer[skillCatalogSnapshot]
+	assemblyDBSnapPtr atomic.Pointer[assemblyDBSnapshot]
+	assemblySnapSF    singleflight.Group
+	assemblySnapGen   atomic.Uint64
+)
+
+// InvalidateAssemblySnapshot drops the lock-free skill, tool, and agent assembly
+// snapshots so subsequent agent runs refresh from filesystem and PostgreSQL.
+func InvalidateAssemblySnapshot() {
+	assemblySnapGen.Add(1)
+	skillFSSnapPtr.Store(nil)
+	assemblyDBSnapPtr.Store(nil)
+}
+
+// InvalidateSkillSnapshot drops only the cached filesystem skill snapshot.
+func InvalidateSkillSnapshot() {
+	assemblySnapGen.Add(1)
+	skillFSSnapPtr.Store(nil)
+}
+
+// InvalidateToolSnapshot drops only the cached DB tools, visibility, and agent snapshot.
+func InvalidateToolSnapshot() {
+	assemblySnapGen.Add(1)
+	assemblyDBSnapPtr.Store(nil)
+}
+
+type yamlStringOrList []string
+
+func (s *yamlStringOrList) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil {
+		return nil
+	}
+	var str string
+	if err := value.Decode(&str); err == nil {
+		str = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(str, "["), "]"))
+		if str == "" {
+			return nil
 		}
-		idxDesc = map[string]string{}
-		if allReg, err := skill.LoadDir(skillDir); err == nil && allReg != nil {
-			for _, sk := range allReg.List() {
-				if sk.Dir == "" {
+		var out []string
+		for _, part := range strings.Split(str, ",") {
+			if p := strings.TrimSpace(strings.Trim(part, `"' `)); p != "" {
+				out = append(out, p)
+			}
+		}
+		*s = out
+		return nil
+	}
+	var list []string
+	if err := value.Decode(&list); err == nil {
+		out := make([]string, 0, len(list))
+		for _, part := range list {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+		*s = out
+		return nil
+	}
+	return nil
+}
+
+type skillYAMLFrontmatter struct {
+	Name           string           `yaml:"name"`
+	Description    string           `yaml:"description"`
+	License        string           `yaml:"license"`
+	Compatibility  string           `yaml:"compatibility"`
+	WhenToUse      string           `yaml:"whenToUse"`
+	WhenToUseUS    string           `yaml:"when_to_use"`
+	WhenToUseKebab string           `yaml:"when-to-use"`
+	MCPs           yamlStringOrList `yaml:"mcps"`
+	MCP            yamlStringOrList `yaml:"mcp"`
+	Tags           struct {
+		CWE    yamlStringOrList `yaml:"cwe"`
+		Attack yamlStringOrList `yaml:"attack"`
+		Class  yamlStringOrList `yaml:"class"`
+	} `yaml:"tags"`
+}
+
+func isIgnoredSkillEntry(name string) bool {
+	if name == "" || name == "_common" || name == "__pycache__" {
+		return true
+	}
+	if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+		return true
+	}
+	low := strings.ToLower(name)
+	return strings.HasSuffix(low, ".pyc") || strings.HasSuffix(low, ".pyo")
+}
+
+func parseSkillMarkdownYAML(raw, fallbackName, dir string) (skill.Skill, SkillTags) {
+	var sk skill.Skill
+	var tags SkillTags
+	trimmed := strings.TrimPrefix(raw, "\xef\xbb\xbf")
+	body := trimmed
+	if strings.HasPrefix(trimmed, "---") {
+		rest := strings.TrimPrefix(trimmed, "---")
+		rest = strings.TrimPrefix(rest, "\r")
+		if strings.HasPrefix(rest, "\n") {
+			rest = rest[1:]
+			end := -1
+			sepLen := 0
+			if idx := strings.Index(rest, "\r\n---"); idx >= 0 {
+				end = idx
+				sepLen = len("\r\n---")
+			}
+			if idx := strings.Index(rest, "\n---"); idx >= 0 && (end < 0 || idx < end) {
+				end = idx
+				sepLen = len("\n---")
+			}
+			if end >= 0 {
+				head := rest[:end]
+				body = strings.TrimLeft(rest[end+sepLen:], "-\r\n")
+				var fm skillYAMLFrontmatter
+				if err := yaml.Unmarshal([]byte(head), &fm); err == nil {
+					sk.Name = strings.TrimSpace(fm.Name)
+					sk.Description = strings.TrimSpace(strings.Join(strings.Fields(fm.Description), " "))
+					sk.License = strings.TrimSpace(fm.License)
+					sk.Compatibility = strings.TrimSpace(fm.Compatibility)
+					sk.WhenToUse = strings.TrimSpace(strings.Join(strings.Fields(fm.WhenToUse), " "))
+					if sk.WhenToUse == "" {
+						sk.WhenToUse = strings.TrimSpace(strings.Join(strings.Fields(fm.WhenToUseUS), " "))
+					}
+					if sk.WhenToUse == "" {
+						sk.WhenToUse = strings.TrimSpace(strings.Join(strings.Fields(fm.WhenToUseKebab), " "))
+					}
+					sk.MCPs = fm.MCPs
+					if len(sk.MCPs) == 0 {
+						sk.MCPs = fm.MCP
+					}
+					tags.CWE = normalizeUpper(fm.Tags.CWE)
+					tags.Attack = normalizeUpper(fm.Tags.Attack)
+					tags.Class = normalizeLower(fm.Tags.Class)
+				}
+			}
+		}
+	}
+	if sk.Name == "" {
+		sk.Name = fallbackName
+	}
+	sk.Instructions = strings.TrimSpace(body)
+	sk.Dir = dir
+	return sk, tags
+}
+
+func loadSkillsSnapshot(skillDir string) *skillCatalogSnapshot {
+	if snap := skillFSSnapPtr.Load(); snap != nil && snap.skillDir == skillDir {
+		return snap
+	}
+	startGen := assemblySnapGen.Load()
+	val, _, _ := assemblySnapSF.Do(fmt.Sprintf("fs:%s:%d", skillDir, startGen), func() (any, error) {
+		if snap := skillFSSnapPtr.Load(); snap != nil && snap.skillDir == skillDir {
+			return snap, nil
+		}
+		reg := skill.NewRegistry()
+		byDir := map[string]skill.Skill{}
+		descByDir := map[string]string{}
+		tagsByDir := map[string]SkillTags{}
+		entries, err := os.ReadDir(skillDir)
+		if err == nil {
+			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+			for _, e := range entries {
+				name := e.Name()
+				if isIgnoredSkillEntry(name) {
 					continue
 				}
-				d := strings.TrimSpace(sk.Description)
+				var mdPath, dirKey, skDir string
+				switch {
+				case e.IsDir():
+					cand := filepath.Join(skillDir, name, "SKILL.md")
+					if fi, serr := os.Stat(cand); serr == nil && !fi.IsDir() {
+						mdPath = cand
+						dirKey = name
+						skDir = filepath.Join(skillDir, name)
+					}
+				case strings.HasSuffix(strings.ToLower(name), ".md"):
+					mdPath = filepath.Join(skillDir, name)
+					dirKey = strings.TrimSuffix(name, filepath.Ext(name))
+					skDir = skillDir
+				}
+				if mdPath == "" {
+					continue
+				}
+				raw, rerr := os.ReadFile(mdPath)
+				if rerr != nil {
+					continue
+				}
+				sk, tags := parseSkillMarkdownYAML(string(raw), dirKey, skDir)
+				reg.Add(sk)
+				byDir[dirKey] = sk
+				d := sk.Description
+				if d == "" {
+					d = sk.WhenToUse
+				}
 				if i := strings.IndexAny(d, "。；;\n"); i > 0 {
 					d = d[:i]
 				}
-				idxDesc[filepath.Base(sk.Dir)] = d
+				descByDir[dirKey] = d
+				if !tags.Empty() {
+					tagsByDir[dirKey] = tags
+				}
 			}
 		}
-		idxCacheAt = time.Now()
-		return idxDesc
+		snap := &skillCatalogSnapshot{
+			skillDir:  skillDir,
+			reg:       reg,
+			byDir:     byDir,
+			descByDir: descByDir,
+			tagsByDir: tagsByDir,
+		}
+		if assemblySnapGen.Load() == startGen {
+			skillFSSnapPtr.Store(snap)
+		}
+		return snap, nil
+	})
+	if snap, ok := val.(*skillCatalogSnapshot); ok && snap != nil {
+		return snap
 	}
+	return &skillCatalogSnapshot{
+		skillDir:  skillDir,
+		reg:       skill.NewRegistry(),
+		byDir:     map[string]skill.Skill{},
+		descByDir: map[string]string{},
+		tagsByDir: map[string]SkillTags{},
+	}
+}
+
+func filterSkillNames(names []string) []string {
+	if len(names) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(names))
+	seen := make(map[string]bool, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n == "" || isIgnoredSkillEntry(n) || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	return out
+}
+
+func getAssemblyDBSnapshot(pg *db.DB) (*assemblyDBSnapshot, error) {
+	if pg == nil {
+		return nil, fmt.Errorf("database unavailable")
+	}
+	if snap := assemblyDBSnapPtr.Load(); snap != nil && snap.pg == pg {
+		return snap, nil
+	}
+	startGen := assemblySnapGen.Load()
+	val, err, _ := assemblySnapSF.Do(fmt.Sprintf("db:%p:%d", pg, startGen), func() (any, error) {
+		if snap := assemblyDBSnapPtr.Load(); snap != nil && snap.pg == pg {
+			return snap, nil
+		}
+		tools, err := pg.ListTools()
+		if err != nil {
+			return nil, err
+		}
+		toolsCopy := append([]*db.Tool(nil), tools...)
+		toolsByKey := make(map[string]*db.Tool, len(toolsCopy))
+		for _, t := range toolsCopy {
+			if t != nil {
+				toolsByKey[t.Key] = t
+			}
+		}
+		agentsByKey := map[string]*db.Agent{}
+		skillNamesByKey := map[string][]string{}
+		mcpVisibleByKey := map[string][]int64{}
+		mcpToolVisByKey := map[string]map[int64][]string{}
+		if ags, aErr := pg.ListAgents(); aErr == nil {
+			for _, a := range ags {
+				if a == nil {
+					continue
+				}
+				agentsByKey[a.Key] = a
+				if names, sErr := pg.AgentSkillNames(a.ID); sErr == nil {
+					skillNamesByKey[a.Key] = filterSkillNames(names)
+				}
+				if ids, mErr := pg.AgentVisible(a.ID, "mcp"); mErr == nil {
+					mcpVisibleByKey[a.Key] = ids
+				}
+				if tf, fErr := pg.AgentMCPToolVisibility(a.ID); fErr == nil {
+					mcpToolVisByKey[a.Key] = tf
+				}
+			}
+			// Ensure worker_* specialists inherit base worker skills & MCP visibility
+			// if not already resolved on the specialist row.
+			if baseWorker := agentsByKey["worker"]; baseWorker != nil {
+				baseSkills := skillNamesByKey["worker"]
+				baseMCPIDs := mcpVisibleByKey["worker"]
+				baseFilter := mcpToolVisByKey["worker"]
+				for key, a := range agentsByKey {
+					if !strings.HasPrefix(key, "worker_") {
+						continue
+					}
+					if len(skillNamesByKey[a.Key]) == 0 && len(baseSkills) > 0 {
+						skillNamesByKey[a.Key] = append([]string(nil), baseSkills...)
+					}
+					if len(baseMCPIDs) > 0 {
+						combined := make([]int64, 0, len(mcpVisibleByKey[a.Key])+len(baseMCPIDs))
+						combined = append(combined, mcpVisibleByKey[a.Key]...)
+						combined = append(combined, baseMCPIDs...)
+						mcpVisibleByKey[a.Key] = combined
+					}
+					if len(baseFilter) > 0 {
+						dst := mcpToolVisByKey[a.Key]
+						if dst == nil {
+							dst = map[int64][]string{}
+							mcpToolVisByKey[a.Key] = dst
+						}
+						for sid, list := range baseFilter {
+							if _, hasOverride := dst[sid]; !hasOverride && len(list) > 0 {
+								dst[sid] = append([]string(nil), list...)
+							}
+						}
+					}
+				}
+			}
+		}
+		mcps, _ := pg.ListMCP()
+		effortOverrides, _ := pg.AllEffortOverrides()
+		retryPolicy := pg.LLMRetryPolicy()
+		snap := &assemblyDBSnapshot{
+			pg:              pg,
+			agentsByKey:     agentsByKey,
+			skillNamesByKey: skillNamesByKey,
+			mcpVisibleByKey: mcpVisibleByKey,
+			mcpToolVisByKey: mcpToolVisByKey,
+			mcpServers:      mcps,
+			tools:           toolsCopy,
+			toolsByKey:      toolsByKey,
+			effortOverrides: effortOverrides,
+			retryPolicy:     retryPolicy,
+		}
+		if assemblySnapGen.Load() == startGen {
+			assemblyDBSnapPtr.Store(snap)
+		}
+		return snap, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return val.(*assemblyDBSnapshot), nil
+}
+
+func closeAllClosers(closers []io.Closer) {
+	for _, c := range closers {
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+}
+
+func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), portsFns ...func() []int) {
+	InvalidateAssemblySnapshot()
 	agent.SetSkillIndexBlock(func(agentKey string) string {
-		a, err := pg.GetAgentByKey(agentKey)
-		if err != nil || a == nil {
+		snap, err := getAssemblyDBSnapshot(pg)
+		if err != nil || snap == nil {
 			return ""
 		}
-		names, err := pg.AgentSkillNames(a.ID)
-		if err != nil || len(names) == 0 {
+		a := snap.agentsByKey[agentKey]
+		if a == nil {
 			return ""
 		}
-		desc := loadDesc()
+		names := snap.skillNamesByKey[a.Key]
+		if len(names) == 0 {
+			return ""
+		}
+		fsSnap := loadSkillsSnapshot(skillDir)
 		const maxRunes = 10000
 		var b strings.Builder
 		b.WriteString("【技能速查（你已绑定的 skill；命中场景必须先调 Skill 元工具加载全文再动手）】\n")
 		used := len([]rune(b.String()))
 		truncated := false
 		for _, n := range names {
-			d := desc[n]
+			d := fsSnap.descByDir[n]
 			line := "- " + n
 			if d != "" {
 				line += "：" + d
@@ -125,40 +483,50 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		return b.String()
 	})
 	agent.SetToolAugment(func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
-		a, err := pg.GetAgentByKey(agentKey)
-		if err != nil || a == nil {
-			return nil, agent.DeferredInfo{}, nil
+		snap, err := getAssemblyDBSnapshot(pg)
+		if err != nil || snap == nil {
+			return nil, agent.DeferredInfo{}, func() {}
 		}
+		a := snap.agentsByKey[agentKey]
+		if a == nil {
+			return nil, agent.DeferredInfo{}, func() {}
+		}
+		var closers []io.Closer
+		returned := false
+		defer func() {
+			if !returned {
+				closeAllClosers(closers)
+			}
+		}()
+
 		var extra []actool.CoreTool
 
 		// --- skills: load visible skills into reg (used for the Skill meta-tool
 		// and to know which MCP servers are skill-gated). ---
 		var reg *skill.Registry
 		skillsByKey := map[string]skill.Skill{}
-		if names, _ := pg.AgentSkillNames(a.ID); len(names) > 0 {
+		if names := snap.skillNamesByKey[a.Key]; len(names) > 0 {
+			fsSnap := loadSkillsSnapshot(skillDir)
 			nameSet := make(map[string]bool, len(names))
 			for _, n := range names {
 				nameSet[n] = true
 			}
-			if allReg, err := skill.LoadDir(skillDir); err == nil && allReg != nil {
-				reg = skill.NewRegistry()
-				for _, s := range allReg.List() {
-					// match by directory name (Base of Dir) or display Name
-					dirKey := ""
-					if s.Dir != "" {
-						dirKey = filepath.Base(s.Dir)
-					}
-					if (dirKey != "" && nameSet[dirKey]) || nameSet[s.Name] {
-						reg.Add(s)
-						skillsByKey[s.Name] = s
-						if dirKey != "" {
-							skillsByKey[dirKey] = s
-						}
+			reg = skill.NewRegistry()
+			for _, s := range fsSnap.reg.List() {
+				dirKey := ""
+				if s.Dir != "" {
+					dirKey = filepath.Base(s.Dir)
+				}
+				if (dirKey != "" && nameSet[dirKey]) || nameSet[s.Name] {
+					reg.Add(s)
+					skillsByKey[s.Name] = s
+					if dirKey != "" {
+						skillsByKey[dirKey] = s
 					}
 				}
-				if len(reg.List()) == 0 {
-					reg = nil
-				}
+			}
+			if len(reg.List()) == 0 {
+				reg = nil
 			}
 		}
 		// A server named by any visible skill's `mcps:` is skill-gated: its tools
@@ -180,33 +548,18 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 		if len(portsFns) > 0 && portsFns[0] != nil {
 			controlPorts = portsFns[0]()
 		}
-		var closers []io.Closer
 		serverTools := map[string][]string{} // server name → its tool names
 		var allNames, globalNames []string
 		globalSet := map[string]bool{}
 		runInfo := agent.RunInfoFrom(ctx)
 		{
-			mcpIDs, _ := pg.AgentVisible(a.ID, "mcp")
-			perToolFilter, _ := pg.AgentMCPToolVisibility(a.ID)
-			// Specialists (worker_<role>) inherit MCP visibility configured on the base
-			// "worker" agent while keeping any specialist-specific per-tool overrides.
-			if strings.HasPrefix(a.Key, "worker_") {
-				if baseWorker, berr := pg.GetAgentByKey("worker"); berr == nil && baseWorker != nil {
-					if baseMCPIDs, bErr := pg.AgentVisible(baseWorker.ID, "mcp"); bErr == nil {
-						mcpIDs = append(mcpIDs, baseMCPIDs...)
-					}
-					if baseFilter, fErr := pg.AgentMCPToolVisibility(baseWorker.ID); fErr == nil {
-						for sid, list := range baseFilter {
-							if _, hasOverride := perToolFilter[sid]; !hasOverride && len(list) > 0 {
-								perToolFilter[sid] = list
-							}
-						}
-					}
-				}
-			}
+			mcpIDs := snap.mcpVisibleByKey[a.Key]
+			perToolFilter := snap.mcpToolVisByKey[a.Key]
 			want := idSet(mcpIDs)
-			all, _ := pg.ListMCP()
-			for _, m := range all {
+			for _, m := range snap.mcpServers {
+				if ctx.Err() != nil {
+					break
+				}
 				if !m.Enabled {
 					continue
 				}
@@ -257,34 +610,51 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				}
 				cl, err := connectMCP(ctx, connCfg, controlPorts...)
 				if err != nil {
+					if ctx.Err() != nil {
+						break
+					}
 					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
 					markMCPFailed(m.Name, 0)
 					continue
 				}
+				if ctx.Err() != nil {
+					_ = cl.Close()
+					break
+				}
 				ts, err := cl.Tools(ctx)
 				if err != nil {
-					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
 					_ = cl.Close()
+					if ctx.Err() != nil {
+						break
+					}
+					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
 					markMCPFailed(m.Name, 0)
 					continue
+				}
+				if ctx.Err() != nil {
+					_ = cl.Close()
+					break
 				}
 				clearMCPFailure(m.Name)
 				// Live rug-pull defense: verify tool definitions/schemas on runtime assembly.
 				if _, liveHash, liveSusp, liveChanged := computeMCPToolsFingerprint(m.ToolsHash, ts); liveSusp > 0 {
 					_ = pg.SaveMCPToolsFingerprint(m.ID, liveHash, liveSusp, liveChanged)
 					_ = pg.SetMCPQuarantined(m.ID, true)
+					InvalidateAssemblySnapshot()
 					guard.RecordSecurityEvent("mcp_rugpull", "high", fmt.Sprintf("runtime assembly quarantined MCP %q: suspicious tool descriptions=%d", m.Name, liveSusp))
 					log.Printf("[mcp] 运行时装配拦截可疑 MCP %q (suspicious=%d)，已自动隔离", m.Name, liveSusp)
 					_ = cl.Close()
 					continue
 				} else if liveChanged && m.ToolsHash != "" {
 					_ = pg.SetMCPQuarantined(m.ID, true)
+					InvalidateAssemblySnapshot()
 					guard.RecordSecurityEvent("mcp_rugpull", "high", fmt.Sprintf("runtime assembly quarantined MCP %q on unexpected tool manifest drift new_hash=%s", m.Name, liveHash[:min(len(liveHash), 12)]))
 					log.Printf("[mcp] 运行时装配拦截发生未知工具签名漂移的 MCP %q（已隔离，请管理员在后台刷新确认）", m.Name)
 					_ = cl.Close()
 					continue
 				} else if liveChanged && m.ToolsHash == "" {
 					_ = pg.SaveMCPToolsFingerprint(m.ID, liveHash, 0, true)
+					InvalidateAssemblySnapshot()
 				}
 				closers = append(closers, cl)
 
@@ -379,10 +749,16 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			}
 		}
 
+		if ctx.Err() != nil {
+			return nil, agent.DeferredInfo{}, func() {}
+		}
+
+		var closeOnce sync.Once
+		capturedClosers := closers
 		cleanup := func() {
-			for _, c := range closers {
-				_ = c.Close()
-			}
+			closeOnce.Do(func() {
+				closeAllClosers(capturedClosers)
+			})
 		}
 		def := agent.DeferredInfo{
 			Deferred:    allNames,
@@ -390,43 +766,9 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			Unlock:      unlock,
 			UnlockSkill: unlockSkill,
 		}
+		returned = true
 		return extra, def, cleanup
 	})
-}
-
-func buildSkillIndexBlock(skills []skill.Skill) string {
-	if len(skills) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("## Available Skills\nCall `Skill(name=...)` to load step-by-step SOPs, playbooks, and any skill-gated tools:")
-	const maxRunes = 6000
-	used := len([]rune(b.String()))
-	for _, s := range skills {
-		desc := strings.TrimSpace(s.Description)
-		if desc == "" {
-			desc = strings.TrimSpace(s.WhenToUse)
-		}
-		if r := []rune(desc); len(r) > 140 {
-			desc = string(r[:140]) + "…"
-		}
-		line := "\n- " + s.Name
-		if desc != "" {
-			line += ": " + desc
-		}
-		lineRunes := len([]rune(line))
-		if used+lineRunes > maxRunes {
-			line = "\n- " + s.Name
-			lineRunes = len([]rune(line))
-			if used+lineRunes > maxRunes {
-				b.WriteString("\n…(truncated)")
-				break
-			}
-		}
-		b.WriteString(line)
-		used += lineRunes
-	}
-	return b.String()
 }
 
 func idSet(ids []int64) map[int64]bool {
@@ -511,26 +853,24 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		return pg.CapturePlaybook(taskID, findingID, marker)
 	}
 	agent.FindingAssetInfoFn = func(findingID int64) (string, int64, []string, string, int64, bool) {
-		var assetIDsJSON []byte
-		if err := pg.QueryRow(`SELECT asset_ids FROM findings WHERE node_id=$1 OR id=$1 LIMIT 1`, findingID).Scan(&assetIDsJSON); err != nil {
+		f, err := pg.GetFindingByIDOrNodeID(context.Background(), findingID)
+		if err != nil || f == nil || len(f.AssetIDs) == 0 {
 			return "", 0, nil, "", 0, false
 		}
-		var ids []int64
-		if json.Unmarshal(assetIDsJSON, &ids) != nil || len(ids) == 0 {
+		assets, err := pg.Assets().GetByIDs([]int64{f.AssetIDs[0]})
+		if err != nil || len(assets) == 0 || assets[0] == nil || assets[0].ID == 0 {
 			return "", 0, nil, "", 0, false
 		}
-		var rootDomain, url string
-		var techs []string
+		a := assets[0]
+		var cl int64
+		if a.ContentLength != nil {
+			cl = *a.ContentLength
+		}
 		var simhash int64
-		var assetID int64
-		if err := pg.QueryRow(`SELECT COALESCE(root_domain,''), COALESCE(simhash,0), COALESCE(technologies,'{}'::text[]), COALESCE(url,''), id FROM assets WHERE id=$1`, ids[0]).
-			Scan(&rootDomain, &simhash, &techs, &url, &assetID); err != nil || assetID == 0 {
-			return "", 0, nil, "", 0, false
+		if a.URL != "" {
+			simhash = db.URLStructureSimhash(a.URL, a.PageTitle, cl)
 		}
-		if simhash == 0 && url != "" {
-			simhash = db.URLStructureSimhash(url, "", 0)
-		}
-		return rootDomain, simhash, techs, url, assetID, true
+		return a.RootDomain, simhash, a.Technologies, a.URL, a.ID, true
 	}
 	agent.SimilarEndpointsFn = func(taskID int64, rootDomain string, simhash int64, excludeID int64, limit int) ([]db.Asset, error) {
 		return pg.SimilarHTTPEndpoints(taskID, rootDomain, simhash, excludeID, limit)
@@ -595,36 +935,37 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	// interactive_shell is on, so Bash points at shell_open for interactive programs
 	// without ever referencing a tool that isn't injected (§14.1/§14.2).
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
+	InvalidateToolSnapshot()
 	var cachedTools atomic.Pointer[[]*db.Tool]
-	readOnlyFallbackTools := map[string]bool{
-		"Read": true, "LS": true, "Glob": true, "Grep": true,
-		"list_assets": true, "list_facts": true, "list_findings": true,
-		"list_companies": true, "graph_overview": true, "node_detail": true,
-		"search_all_worker_traces": true, "get_worker_trace": true,
-	}
 	agent.SetToolResolve(func(ctx context.Context, agentKey string, tools []actool.CoreTool) []actool.CoreTool {
-		rows, err := pg.ListTools()
-		if err != nil {
-			if snap := cachedTools.Load(); snap != nil && len(*snap) > 0 {
+		var rows []*db.Tool
+		var byKey map[string]*db.Tool
+		var agentsByKey map[string]*db.Agent
+		snap, err := getAssemblyDBSnapshot(pg)
+		if err != nil || snap == nil {
+			if prev := cachedTools.Load(); prev != nil && len(*prev) > 0 {
 				log.Printf("[tools] 读取工具表失败，使用最近已验证策略缓存: %v", err)
-				rows = *snap
+				rows = *prev
+				byKey = make(map[string]*db.Tool, len(rows))
+				for _, t := range rows {
+					byKey[t.Key] = t
+				}
 			} else {
 				log.Printf("[tools] 读取工具表失败且无可用缓存，fail-closed 仅保留只读工具: %v", err)
 				safe := make([]actool.CoreTool, 0, len(tools))
 				for _, t := range tools {
-					if readOnlyFallbackTools[t.Name()] {
+					if isReadOnlyFallbackTool(t) {
 						safe = append(safe, t)
 					}
 				}
 				return safe
 			}
 		} else {
+			rows = snap.tools
+			byKey = snap.toolsByKey
+			agentsByKey = snap.agentsByKey
 			cp := append([]*db.Tool(nil), rows...)
 			cachedTools.Store(&cp)
-		}
-		byKey := make(map[string]*db.Tool, len(rows))
-		for _, t := range rows {
-			byKey[t.Key] = t
 		}
 		runInfo := agent.RunInfoFrom(ctx)
 		resolve := func(t actool.CoreTool, row *db.Tool) actool.CoreTool {
@@ -692,7 +1033,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// web_search), NOT by tools-table binding. When on, inject the 5 shell_* tools
 		// and COUPLE the Bash description addendum so it points at shell_open — and never
 		// dangles when off. See docs/交互式shell设计.md §14.2.
-		if a, err := pg.GetAgentByKey(agentKey); err == nil && a != nil {
+		if a := agentsByKey[agentKey]; a != nil {
 			if !actool.InteractiveShellDisabled() && a.InteractiveShell {
 				if sandbox.ActiveRunner().IsRemote() || sandbox.ProbeBwrap() {
 					out = append(out, agent.NewHardenedShellSessionTools()...)
@@ -721,6 +1062,20 @@ func contains(ss []string, v string) bool {
 		}
 	}
 	return false
+}
+
+func isReadOnlyFallbackTool(t actool.CoreTool) bool {
+	if t == nil {
+		return false
+	}
+	caps := agent.ToolCapabilitiesOf(t)
+	if caps.Mutating || caps.Destructive || caps.RequiresApproval {
+		return false
+	}
+	if caps.ReadOnly {
+		return true
+	}
+	return caps.Category == "" && t.IsReadOnly(nil)
 }
 
 // buildDomainReg builds a name→CoreTool registry from a server-level ToolSet

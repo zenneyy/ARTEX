@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
@@ -292,24 +293,22 @@ func (s *Server) getFindingTrafficDetail(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	store := s.evidenceStore()
-	var result any
-	err = store.WithBinding(r.Context(), id, bid, func(b db.FindingTrafficBinding) error {
-		req, err := readEvidencePreview(store, b.Snapshot, "request", 0, 8192)
-		if err != nil {
-			return err
-		}
-		resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, 8192)
-		if err != nil {
-			return err
-		}
-		result = map[string]any{"binding": b, "request": req, "response": resp}
-		return nil
-	})
+	b, err := store.Binding(r.Context(), id, bid)
 	if err != nil {
 		evidenceError(w, err)
 		return
 	}
-	writeJSON(w, 200, result)
+	req, err := readEvidencePreview(store, b.Snapshot, "request", 0, 8192)
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	resp, err := readEvidencePreview(store, b.Snapshot, "response", 0, 8192)
+	if err != nil {
+		evidenceError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"binding": b, "request": req, "response": resp})
 }
 
 func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
@@ -339,6 +338,7 @@ func (s *Server) getFindingTrafficBody(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer f.Close()
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"evidence-%d-%s.bin\"", bid, side))
@@ -393,22 +393,18 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 				a.Side = "response"
 			}
 			store := s.evidenceStore()
-			var result any
-			err := store.WithBinding(ctx, id, bid, func(b db.FindingTrafficBinding) error {
-				preview, err := readEvidencePreview(store, b.Snapshot, a.Side, a.Offset, a.Length)
-				if err != nil {
-					return err
-				}
-				head := b.Snapshot.ReqHead
-				if a.Side == "response" {
-					head = b.Snapshot.RespHead
-				}
-				result = map[string]any{"binding_id": strconv.FormatInt(bid, 10), "head": head, "body": preview}
-				return nil
-			})
+			b, err := store.Binding(ctx, id, bid)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return jsonResult(result)
+			preview, err := readEvidencePreview(store, b.Snapshot, a.Side, a.Offset, a.Length)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			head := b.Snapshot.ReqHead
+			if a.Side == "response" {
+				head = b.Snapshot.RespHead
+			}
+			return jsonResult(map[string]any{"binding_id": strconv.FormatInt(bid, 10), "head": head, "body": preview})
 		})
 }

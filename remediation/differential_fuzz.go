@@ -8,25 +8,26 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
 // DifferentialFuzzRequest specifies inputs for cross-target differential patch fuzzing.
 type DifferentialFuzzRequest struct {
-	UnpatchedBinary  string            `json:"unpatched_binary"`
-	PatchedBinary    string            `json:"patched_binary"`
-	Mode             string            `json:"mode,omitempty"`              // stdin (default) | cli_arg | file | http
-	UnpatchedURL     string            `json:"unpatched_url,omitempty"`     // Mode=http
-	PatchedURL       string            `json:"patched_url,omitempty"`       // Mode=http
-	Method           string            `json:"method,omitempty"`            // Mode=http (default GET/POST)
-	Headers          map[string]string `json:"headers,omitempty"`           // Mode=http
-	CLIArgsTemplate  string            `json:"cli_args_template,omitempty"` // Mode=cli_arg/file (uses {input}/{file})
-	Env              []string          `json:"-"`                           // Optional scoped runtime env (ARTEX_PROGRAM_*, capability)
-	CorpusDir        string            `json:"corpus_dir,omitempty"`
-	PoVSeed          string            `json:"pov_seed,omitempty"`
-	MaxInputs        int               `json:"max_inputs,omitempty"`
-	TimeoutSec       float64           `json:"timeout_sec,omitempty"`
-	OutDir           string            `json:"out_dir,omitempty"`
+	UnpatchedBinary string            `json:"unpatched_binary"`
+	PatchedBinary   string            `json:"patched_binary"`
+	Mode            string            `json:"mode,omitempty"`              // stdin (default) | cli_arg | file | http
+	UnpatchedURL    string            `json:"unpatched_url,omitempty"`     // Mode=http
+	PatchedURL      string            `json:"patched_url,omitempty"`       // Mode=http
+	Method          string            `json:"method,omitempty"`            // Mode=http (default GET/POST)
+	Headers         map[string]string `json:"headers,omitempty"`           // Mode=http
+	CLIArgsTemplate string            `json:"cli_args_template,omitempty"` // Mode=cli_arg/file (uses {input}/{file})
+	Env             []string          `json:"-"`                           // Optional scoped runtime env (ARTEX_PROGRAM_*, capability)
+	CorpusDir       string            `json:"corpus_dir,omitempty"`
+	PoVSeed         string            `json:"pov_seed,omitempty"`
+	MaxInputs       int               `json:"max_inputs,omitempty"`
+	TimeoutSec      float64           `json:"timeout_sec,omitempty"`
+	OutDir          string            `json:"out_dir,omitempty"`
 }
 
 // DifferentialReport contains results from cross-binary differential patch fuzzing.
@@ -103,11 +104,22 @@ func RunDifferentialFuzz(ctx context.Context, req DifferentialFuzzRequest) (*Dif
 		args = append(args, "--out-dir", req.OutDir)
 	}
 
+	execTimeout := 5 * time.Minute
+	if cfgSec := config.Snapshot().Config.Sandbox.RunTimeoutSec; cfgSec > 0 && time.Duration(cfgSec)*time.Second > execTimeout {
+		execTimeout = time.Duration(cfgSec) * time.Second
+	}
+	if req.MaxInputs > 0 && req.TimeoutSec > 0 {
+		est := time.Duration(float64(req.MaxInputs)*req.TimeoutSec*2.0*float64(time.Second)) + 30*time.Second
+		if est > execTimeout {
+			execTimeout = est
+		}
+	}
+
 	execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 		Program: sandbox.RunnerPythonBin(),
 		Args:    args,
 		Env:     req.Env,
-		Timeout: 5 * time.Minute,
+		Timeout: execTimeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("differential fuzzer failed: %w", err)

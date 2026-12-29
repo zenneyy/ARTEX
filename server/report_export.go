@@ -162,6 +162,60 @@ func (s *Server) taskProgramProfileByID(taskID int64) *db.ProgramProfile {
 	return pp
 }
 
+func (s *Server) exportTaskAssetsByType(t *Task) (map[string]int, map[string][]string) {
+	counts := map[string]int{}
+	appendix := map[string][]string{}
+	if s == nil || s.m == nil || t == nil {
+		return counts, appendix
+	}
+	as := s.m.Assets()
+	if as == nil {
+		return counts, appendix
+	}
+	tid, _ := strconv.ParseInt(t.ID, 10, 64)
+	if tid <= 0 && len(t.CompanyIDs) == 0 {
+		return counts, appendix
+	}
+	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
+		seenID := map[int64]bool{}
+		var scoped []*db.Asset
+		add := func(list []*db.Asset) {
+			for _, a := range list {
+				if a == nil || seenID[a.ID] {
+					continue
+				}
+				seenID[a.ID] = true
+				scoped = append(scoped, a)
+			}
+		}
+		if tid > 0 {
+			if ns, err := as.QueryByTask(tid, ty, 0, 0); err == nil {
+				add(ns)
+			}
+		}
+		for _, cid := range t.CompanyIDs {
+			if cid <= 0 {
+				continue
+			}
+			if ns, err := as.QueryByCompany(cid, ty, 0, 0); err == nil {
+				add(ns)
+			}
+		}
+		if len(scoped) == 0 {
+			continue
+		}
+		counts[ty] = len(scoped)
+		names := make([]string, 0, len(scoped)) // 附录 A 资产清单（A16）
+		for _, a := range scoped {
+			if n := assetDisplayName(a); n != "" {
+				names = append(names, n)
+			}
+		}
+		appendix[ty] = names
+	}
+	return counts, appendix
+}
+
 func (s *Server) exportTaskDocx(w http.ResponseWriter, r *http.Request) {
 	t := s.m.ResolveTask(r.URL.Query().Get("task"))
 	if t == nil {
@@ -173,22 +227,7 @@ func (s *Server) exportTaskDocx(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	counts := map[string]int{}
-	appendix := map[string][]string{}
-	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
-		if len(ns) == 0 {
-			continue
-		}
-		counts[ty] = len(ns)
-		names := make([]string, 0, len(ns)) // 附录 A 资产清单（A16）
-		for _, a := range ns {
-			if n := assetDisplayName(a); n != "" {
-				names = append(names, n)
-			}
-		}
-		appendix[ty] = names
-	}
+	counts, appendix := s.exportTaskAssetsByType(t)
 	goals, _ := t.Store.ListByKind(db.KindGoal, 1000)
 	langOverride := strings.TrimSpace(r.URL.Query().Get("lang"))
 	var pp *db.ProgramProfile
@@ -213,8 +252,8 @@ func (s *Server) exportTaskDocx(w http.ResponseWriter, r *http.Request) {
 		AssetNames:     assetNames,
 		ArtifactNames:  artNames,
 		Retests:        s.reportRetests(findings),
-		Customer:       s.taskCustomerNames(t),
-		TestWindow:     taskTestWindow(t),
+		Customer:       s.taskCustomerNamesForLang(t, effLang),
+		TestWindow:     taskTestWindowForLang(t, effLang),
 		AppendixAssets: appendix,
 		PageHeader:     fmt.Sprintf("%s — %s", titlePrefix, t.Description),
 		ArtifactImage:  s.artifactImageResolver(t.ID, 0),
@@ -254,6 +293,7 @@ func (s *Server) exportTaskDocx(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 		return
 	case "pdf":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		out := report.BuildTaskPDF(inDoc)
 		name := fmt.Sprintf("artex-report-task%s-%s.pdf", t.ID, time.Now().Format("20060102"))
 		w.Header().Set("Content-Type", "application/pdf")
@@ -262,6 +302,7 @@ func (s *Server) exportTaskDocx(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	doc := report.BuildTaskDocx(inDoc)
 	name := fmt.Sprintf("artex-report-task%s-%s.docx", t.ID, time.Now().Format("20060102"))
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
@@ -297,10 +338,11 @@ func (s *Server) artifactImageResolver(taskID string, onlyFindingID int64) func(
 		}
 		// 文档附件（v0.4.21）：引用文档时嵌入第一页预览图，让报告里也能“看到”。
 		if !ok && a.PreviewState == "ready" && a.PreviewPages > 0 {
-			p := filepath.Join(s.previewDir(a.TaskID, a.ID), "page-1.jpg")
-			if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
-				data, ok = b, true
-				caption = caption + "（文档第 1 页预览）"
+			if p, rerr := resolveArtifactStoragePath(s.m.dir, filepath.ToSlash(filepath.Join("tasks", a.TaskID, "artifacts", "previews", strconv.FormatInt(a.ID, 10), "page-1.jpg"))); rerr == nil {
+				if b, err := os.ReadFile(p); err == nil && len(b) > 0 {
+					data, ok = b, true
+					caption = caption + "（文档第 1 页预览）"
+				}
 			}
 		}
 		if !ok {
@@ -345,6 +387,10 @@ func (s *Server) shrinkDocxImage(data []byte) ([]byte, bool) {
 
 // taskCustomerNames 任务关联企业名（封面「委托方」行；A12）。
 func (s *Server) taskCustomerNames(t *Task) string {
+	return s.taskCustomerNamesForLang(t, "")
+}
+
+func (s *Server) taskCustomerNamesForLang(t *Task, lang string) string {
 	if len(t.CompanyIDs) == 0 {
 		return ""
 	}
@@ -356,17 +402,28 @@ func (s *Server) taskCustomerNames(t *Task) string {
 		}
 		names = append(names, c.Name)
 	}
-	return strings.Join(names, "、")
+	sep := "、"
+	if lang == db.ReportLangEN {
+		sep = ", "
+	}
+	return strings.Join(names, sep)
 }
 
 // taskTestWindow 测试窗口描述（封面/方法论章节；A12）。
 func taskTestWindow(t *Task) string {
+	return taskTestWindowForLang(t, "")
+}
+
+func taskTestWindowForLang(t *Task, lang string) string {
 	if t.FirstRunAt <= 0 {
 		return ""
 	}
 	start := time.Unix(t.FirstRunAt, 0).UTC().Format("2006-01-02 15:04 UTC")
 	if t.CompletedAt > 0 {
 		return start + " ~ " + time.Unix(t.CompletedAt, 0).UTC().Format("2006-01-02 15:04 UTC")
+	}
+	if lang == db.ReportLangEN {
+		return start + " onward (in progress; data as of report generation)"
 	}
 	return start + " 起（任务未收尾，数据截至报告生成时刻）"
 }
@@ -391,16 +448,18 @@ func (s *Server) exportFindingDocx(w http.ResponseWriter, r *http.Request) {
 	langOverride := strings.TrimSpace(r.URL.Query().Get("lang"))
 	var pp *db.ProgramProfile
 	var artNames map[int64]string
-	customer := ""
+	var t *Task
 	if f.TaskID != nil && *f.TaskID > 0 {
 		taskIDStr := strconv.FormatInt(*f.TaskID, 10)
 		pp = s.taskProgramProfileByID(*f.TaskID)
 		artNames = s.reportArtifactNames(taskIDStr)
-		if t := s.m.ResolveTask(taskIDStr); t != nil {
-			customer = s.taskCustomerNames(t)
-		}
+		t = s.m.ResolveTask(taskIDStr)
 	}
 	effLang := report.ResolveLang(langOverride, pp, f)
+	customer := ""
+	if t != nil {
+		customer = s.taskCustomerNamesForLang(t, effLang)
+	}
 	classification := ""
 	if customer != "" {
 		if effLang == db.ReportLangEN {
@@ -451,6 +510,7 @@ func (s *Server) exportFindingDocx(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 		return
 	case "pdf":
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		out := report.BuildFindingPDF(inF)
 		name := fmt.Sprintf("artex-finding-%d-%s.pdf", f.ID, time.Now().Format("20060102"))
 		w.Header().Set("Content-Type", "application/pdf")
@@ -459,6 +519,7 @@ func (s *Server) exportFindingDocx(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	doc := report.BuildFindingDocx(inF)
 	name := fmt.Sprintf("artex-finding-%d-%s.docx", f.ID, time.Now().Format("20060102"))
 	w.Header().Set("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")

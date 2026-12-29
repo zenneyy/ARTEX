@@ -36,6 +36,10 @@ func validWorkerMessageRequestID(id string) bool {
 // restart re-runs the intent from its transcript without the message, which is
 // acceptable for this rare interrupt-then-continue action.
 func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.m == nil || s.engine == nil {
+		writeErr(w, http.StatusServiceUnavailable, "engine unavailable")
+		return
+	}
 	t, ok := s.m.Task(r.PathValue("id"))
 	if !ok {
 		writeErr(w, http.StatusNotFound, "task not found")
@@ -64,10 +68,6 @@ func (s *Server) sendWorkerMessage(w http.ResponseWriter, r *http.Request) {
 	requestID := strings.TrimSpace(req.RequestID)
 	if message == "" {
 		writeErr(w, http.StatusBadRequest, "消息不能为空")
-		return
-	}
-	if len([]rune(message)) > 4000 {
-		writeErr(w, http.StatusBadRequest, "消息不能超过 4000 个字符")
 		return
 	}
 	if !validWorkerMessageRequestID(requestID) {

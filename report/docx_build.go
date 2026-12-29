@@ -17,40 +17,34 @@ import (
 
 // TaskDocxInput configures full task report rendering (DOCX / HTML / PDF).
 type TaskDocxInput struct {
-	TaskID         int64
-	Title          string
-	Goal           string
-	GeneratedAt    time.Time
-	AssetCounts    map[string]int
-	Findings       []*db.DBFinding
-	Goals          []GoalLine
-	AssetNames     map[int64]string
-	ArtifactNames  map[int64]string
-	Retests        map[int64][]*db.FindingRetest
-	Customer       string
-	TestWindow     string
-	AppendixAssets map[string][]string
-	Classification string
-	PageHeader     string
-	ArtifactImage  func(id int64) (data []byte, caption string, ok bool)
-	Coverage       *CoverageSection
-	ProgramProfile *db.ProgramProfile
-	Lang           string
+	TaskID           int64
+	Title            string
+	Goal             string
+	GeneratedAt      time.Time
+	AssetCounts      map[string]int
+	Findings         []*db.DBFinding
+	Goals            []GoalLine
+	AssetNames       map[int64]string
+	ArtifactNames    map[int64]string
+	Retests          map[int64][]*db.FindingRetest
+	Customer         string
+	TestWindow       string
+	AppendixAssets   map[string][]string
+	AppendixAssetCap int // 0 = unbounded (default, non-destructive); >0 caps appendix items per asset type
+	PDFBodyMaxChars  int // 0 = unbounded (default, non-destructive); >0 caps per-finding body chars in PDF
+	Classification   string
+	PageHeader       string
+	ArtifactImage    func(id int64) (data []byte, caption string, ok bool)
+	Coverage         *CoverageSection
+	ProgramProfile   *db.ProgramProfile
+	Lang             string
 }
 
 func sevRankKey(f *db.DBFinding) int {
-	switch strings.ToLower(f.Severity) {
-	case "critical":
-		return 0
-	case "high":
-		return 1
-	case "medium":
-		return 2
-	case "low":
-		return 3
-	default:
-		return 4
+	if f == nil {
+		return 7
 	}
+	return severityRank(f.Severity)
 }
 
 // BuildTaskDocx 渲染任务总报告:
@@ -63,6 +57,7 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 	lp := getLangPack(lang)
 
 	d := NewDocx()
+	d.SetLang(lang)
 	embedGongwenFonts(d)
 	d.SetArtifactImageResolver(in.ArtifactImage)
 	if in.PageHeader != "" {
@@ -87,13 +82,22 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 	d.CoverLine(classification, 24, false)
 	d.CoverLine("", 0, false)
 	d.CoverLine(lp.GeneratedAt+":"+FormatTimeUTC(in.GeneratedAt), 24, false)
+	excepN := countSev(in.Findings, "exceptional")
 	if lang == db.ReportLangEN {
-		d.CoverLine(fmt.Sprintf("%s: %d (Critical %d / High %d / Medium %d / Low %d)",
-			lp.TotalFindings, len(in.Findings), countSev(in.Findings, "critical"), countSev(in.Findings, "high"),
+		excepPrefix := ""
+		if excepN > 0 {
+			excepPrefix = fmt.Sprintf("Exceptional %d / ", excepN)
+		}
+		d.CoverLine(fmt.Sprintf("%s: %d (%sCritical %d / High %d / Medium %d / Low %d)",
+			lp.TotalFindings, len(in.Findings), excepPrefix, countSev(in.Findings, "critical"), countSev(in.Findings, "high"),
 			countSev(in.Findings, "medium"), countSev(in.Findings, "low")), 24, false)
 	} else {
-		d.CoverLine(fmt.Sprintf("漏洞总数:%d(严重 %d / 高危 %d / 中危 %d / 低危 %d)",
-			len(in.Findings), countSev(in.Findings, "critical"), countSev(in.Findings, "high"),
+		excepPrefix := ""
+		if excepN > 0 {
+			excepPrefix = fmt.Sprintf("超危 %d / ", excepN)
+		}
+		d.CoverLine(fmt.Sprintf("漏洞总数:%d(%s严重 %d / 高危 %d / 中危 %d / 低危 %d)",
+			len(in.Findings), excepPrefix, countSev(in.Findings, "critical"), countSev(in.Findings, "high"),
 			countSev(in.Findings, "medium"), countSev(in.Findings, "low")), 24, false)
 	}
 	d.PageBreak()
@@ -124,9 +128,9 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 		}
 	}
 	d.H2(lp.SevDistTitle)
-	rows := make([][]string, 0, 4)
-	fills := make([]string, 0, 4)
-	for _, sev := range []string{"critical", "high", "medium", "low"} {
+	rows := make([][]string, 0, 6)
+	fills := make([]string, 0, 6)
+	for _, sev := range []string{"exceptional", "critical", "high", "medium", "low", "info"} {
 		n := countSev(in.Findings, sev)
 		if n > 0 {
 			rows = append(rows, []string{severityLabel(sev, lang), fmt.Sprint(n)})
@@ -135,7 +139,7 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 	}
 	d.TableFills([]string{lp.SevCol, lp.CountCol}, rows, fills)
 
-	if groups := groupByClass(in.Findings); len(groups) > 0 {
+	if groups := groupByClassLang(in.Findings, lang); len(groups) > 0 {
 		d.H2(lp.ClassDistTitle)
 		rows := make([][]string, 0, len(groups))
 		for _, g := range groups {
@@ -223,7 +227,7 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 	// Section 3: Vulnerability Findings
 	d.H1(lp.FindingsDetailTitle)
 	isBounty := in.ProgramProfile != nil && in.ProgramProfile.IsBountyPlatform()
-	groups := groupByClass(in.Findings)
+	groups := groupByClassLang(in.Findings, lang)
 	for gi, g := range groups {
 		if lang == db.ReportLangEN {
 			d.H2(fmt.Sprintf("3.%d %s (%d)", gi+1, g.class, len(g.items)))
@@ -250,9 +254,9 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 			} else {
 				d.P(fmt.Sprintf("发现时间:%s · 发现者:%s", FormatTimeUTC(f.CreatedAt), nz(f.Worker, "-")))
 			}
-			cleanBody := RenderCleanFindingBody(f, in.ArtifactNames, itemLang)
+			cleanBody := RenderCleanFindingBodyPreservingArtifacts(f, in.ArtifactNames, itemLang)
 			if cleanBody != "" {
-				writeMarkdownish(d, cleanBody)
+				writeMarkdownishWithContext(d, cleanBody, itemLang, in.ArtifactNames)
 			}
 			if strings.TrimSpace(f.Report) == "" {
 				writeTrafficEvidenceDocxLang(d, f, itemLang)
@@ -278,7 +282,7 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 			types = append(types, k)
 		}
 		sort.Strings(types)
-		const appendixCap = 200
+		appendixCap := in.AppendixAssetCap
 		for _, ty := range types {
 			names := in.AppendixAssets[ty]
 			if len(names) == 0 {
@@ -290,7 +294,7 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 				d.H2(assetTypeLabel(ty, lang) + fmt.Sprintf("(共 %d)", len(names)))
 			}
 			shown := names
-			if len(shown) > appendixCap {
+			if appendixCap > 0 && len(shown) > appendixCap {
 				shown = shown[:appendixCap]
 			}
 			rows := make([][]string, 0, len(shown))
@@ -298,7 +302,7 @@ func BuildTaskDocx(in TaskDocxInput) *Docx {
 				rows = append(rows, []string{fmt.Sprint(i + 1), n})
 			}
 			d.Table([]string{"#", lp.AssetCol}, rows)
-			if len(names) > appendixCap {
+			if appendixCap > 0 && len(names) > appendixCap {
 				d.P(fmt.Sprintf(lp.OmittedAssetsFmt, len(names)-appendixCap))
 			}
 		}
@@ -395,6 +399,22 @@ func retestVerdictCN(v string) string {
 	}
 }
 
+func retestDetailText(rt *db.FindingRetest) string {
+	if rt == nil {
+		return ""
+	}
+	summary := strings.TrimSpace(rt.Summary)
+	notes := strings.TrimSpace(rt.Notes)
+	switch {
+	case summary != "" && notes != "" && summary != notes:
+		return summary + " — " + notes
+	case summary != "":
+		return summary
+	default:
+		return notes
+	}
+}
+
 func writeRetestDocxLang(d *Docx, f *db.DBFinding, retests map[int64][]*db.FindingRetest, lang string) {
 	rs := retests[f.ID]
 	if len(rs) == 0 {
@@ -404,8 +424,8 @@ func writeRetestDocxLang(d *Docx, f *db.DBFinding, retests map[int64][]*db.Findi
 	latest := rs[0]
 	d.H4(lp.RetestSectionTitle)
 	line := fmt.Sprintf("%s:%s · %s", lp.RetestLatestPrefix, retestVerdictLabel(latest.Verdict, lang), FormatTimeUTC(latest.CreatedAt))
-	if s := strings.TrimSpace(latest.Summary); s != "" {
-		line += " · " + s
+	if detail := retestDetailText(latest); detail != "" {
+		line += " · " + detail
 	}
 	d.P(line)
 	if len(rs) > 1 {
@@ -468,12 +488,20 @@ type classGroup struct {
 }
 
 func groupByClass(fs []*db.DBFinding) []classGroup {
+	return groupByClassLang(fs, db.ReportLangZH)
+}
+
+func groupByClassLang(fs []*db.DBFinding, lang string) []classGroup {
 	idx := map[string]*classGroup{}
 	var order []string
 	for _, f := range fs {
 		c := db.NormalizeVulnClass(f.VulnClass)
 		if c == "" {
-			c = "未分类"
+			if lang == db.ReportLangEN {
+				c = "Uncategorized"
+			} else {
+				c = "未分类"
+			}
 		}
 		g, ok := idx[c]
 		if !ok {
@@ -526,6 +554,7 @@ func BuildFindingDocx(in FindingDocxInput) *Docx {
 
 	generatedAt := in.GeneratedAt
 	d := NewDocx()
+	d.SetLang(lang)
 	embedGongwenFonts(d)
 	d.SetArtifactImageResolver(in.ArtifactImage)
 	d.SetHeaderText(lp.DocTitlePrefix + " — " + findingTitle(f))
@@ -568,9 +597,9 @@ func BuildFindingDocx(in FindingDocxInput) *Docx {
 	} else {
 		d.P(fmt.Sprintf("发现时间:%s · 发现者:%s", FormatTimeUTC(f.CreatedAt), nz(f.Worker, "-")))
 	}
-	cleanBody := RenderCleanFindingBody(f, in.ArtifactNames, lang)
+	cleanBody := RenderCleanFindingBodyPreservingArtifacts(f, in.ArtifactNames, lang)
 	if cleanBody != "" {
-		writeMarkdownish(d, cleanBody)
+		writeMarkdownishWithContext(d, cleanBody, lang, in.ArtifactNames)
 	}
 	if strings.TrimSpace(f.Report) == "" {
 		writeTrafficEvidenceDocxLang(d, f, lang)
@@ -589,6 +618,10 @@ func BuildFindingDocx(in FindingDocxInput) *Docx {
 // - '**加粗**' → 富文本 run（段落与列表项都支持）
 // 其余按段落。不追求 Markdown 完整性——报告正文是模型产物，覆盖常用子集即可。
 func writeMarkdownish(d *Docx, md string) {
+	writeMarkdownishWithContext(d, md, d.lang, nil)
+}
+
+func writeMarkdownishWithContext(d *Docx, md, lang string, artifactNames map[int64]string) {
 	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
 	inCode := false
 	// 表格块收集：连续的 | 开头行
@@ -659,7 +692,18 @@ func writeMarkdownish(d *Docx, md string) {
 			}
 			if !inserted {
 				// 附件缺失/非图片/环境不支持：降级成一行说明，不中断报告。
-				d.P("（证据图片：" + alt + "，附件缺失或不可嵌入）")
+				label := alt
+				if label == "" && id > 0 && artifactNames != nil {
+					label = strings.TrimSpace(artifactNames[id])
+				}
+				if lang == db.ReportLangEN {
+					if label == "" {
+						label = fmt.Sprintf("artifact:%d", id)
+					}
+					d.P(fmt.Sprintf("(Evidence image: %s — attachment missing or non-embeddable)", label))
+				} else {
+					d.P("（证据图片：" + label + "，附件缺失或不可嵌入）")
+				}
 			}
 			continue
 		}

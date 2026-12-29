@@ -32,9 +32,13 @@ func BuildTaskHTML(in TaskDocxInput) []byte {
 	lang := ResolveLang(in.Lang, in.ProgramProfile, items...)
 	lp := getLangPack(lang)
 
-	counts := map[string]int{"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
+	counts := map[string]int{"exceptional": 0, "critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
 	for _, f := range items {
-		counts[strings.ToLower(nz(f.Severity, "info"))]++
+		sev := strings.ToLower(strings.TrimSpace(nz(f.Severity, "info")))
+		if sev == "informative" || sev == "none" {
+			sev = "info"
+		}
+		counts[sev]++
 	}
 
 	htmlLangAttr := "zh-CN"
@@ -46,7 +50,7 @@ func BuildTaskHTML(in TaskDocxInput) []byte {
 	fmt.Fprintf(&b, `<!DOCTYPE html><html lang="%s"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">`, htmlLangAttr)
 	fmt.Fprintf(&b, `<title>%s — ARTEX %s</title>`, html.EscapeString(nz(in.Title, lp.UnnamedTask)), html.EscapeString(lp.DocTitlePrefix))
 	b.WriteString(`<style>
-:root{--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;--crit:#ef4444;--high:#f97316;--med:#eab308;--low:#38bdf8;--info:#a78bfa;--ok:#10b981}
+:root{--bg:#0f172a;--card:#1e293b;--border:#334155;--text:#e2e8f0;--muted:#94a3b8;--excep:#f43f5e;--crit:#ef4444;--high:#f97316;--med:#eab308;--low:#38bdf8;--info:#a78bfa;--ok:#10b981}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);line-height:1.65}
 .wrap{max-width:1120px;margin:0 auto;padding:28px 20px}
 header{background:linear-gradient(135deg,#1e293b,#0f172a);border:1px solid var(--border);border-radius:12px;padding:24px;margin-bottom:20px}
@@ -66,8 +70,8 @@ h1{margin:0 0 8px;font-size:24px}h2{margin:0 0 12px;font-size:18px;border-bottom
 input[type=search]{flex:1;min-width:220px;background:var(--card);border:1px solid var(--border);color:var(--text);padding:7px 12px;border-radius:8px}
 .card{background:var(--card);border:1px solid var(--border);border-radius:10px;padding:18px;margin-bottom:14px}
 .badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:700;text-transform:uppercase;margin-right:8px}
-.sev-exceptional,.sev-critical{background:rgba(239,68,68,.2);color:var(--crit)}.sev-high{background:rgba(249,115,22,.2);color:var(--high)}
-.sev-medium{background:rgba(234,179,8,.2);color:var(--med)}.sev-low{background:rgba(56,189,248,.2);color:var(--low)}.sev-info,.sev-informative{background:rgba(167,139,250,.2);color:var(--info)}
+.sev-exceptional{background:rgba(244,63,94,.24);color:var(--excep);border:1px solid rgba(244,63,94,.45)}.sev-critical{background:rgba(239,68,68,.2);color:var(--crit)}.sev-high{background:rgba(249,115,22,.2);color:var(--high)}
+.sev-medium{background:rgba(234,179,8,.2);color:var(--med)}.sev-low{background:rgba(56,189,248,.2);color:var(--low)}.sev-info,.sev-informative,.sev-none{background:rgba(167,139,250,.2);color:var(--info)}
 .pill{display:inline-block;background:#0f172a;border:1px solid var(--border);border-radius:6px;padding:2px 8px;font-size:12px;color:var(--muted);margin-right:6px;margin-bottom:4px}
 pre{background:#020617;border:1px solid var(--border);border-radius:8px;padding:12px;overflow:auto;font-size:12px;white-space:pre-wrap;word-break:break-word}
 .goal{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed var(--border)}.goal:last-child{border-bottom:none}
@@ -95,10 +99,14 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{pa
 
 	b.WriteString(`<div class="kpis">`)
 	fmt.Fprintf(&b, `<div class="kpi"><b>%d</b><span>%s</span></div>`, len(items), html.EscapeString(lp.TotalFindings))
-	for _, s := range []struct{ key, col string }{
+	kpiSevs := []struct{ key, col string }{
 		{"critical", "var(--crit)"}, {"high", "var(--high)"},
 		{"medium", "var(--med)"}, {"low", "var(--low)"}, {"info", "var(--info)"},
-	} {
+	}
+	if counts["exceptional"] > 0 {
+		kpiSevs = append([]struct{ key, col string }{{"exceptional", "var(--excep)"}}, kpiSevs...)
+	}
+	for _, s := range kpiSevs {
 		fmt.Fprintf(&b, `<div class="kpi"><b style="color:%s">%d</b><span>%s</span></div>`, s.col, counts[s.key], html.EscapeString(severityLabel(s.key, lang)))
 	}
 	b.WriteString(`</div>`)
@@ -162,7 +170,7 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{pa
 			for _, r := range c.Rows {
 				fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td>%d</td><td>%s</td></tr>`,
 					html.EscapeString(cleanText(nz(r.Dimension, "-"))),
-					html.EscapeString(cleanText(nz(r.AssetType, "-"))),
+					html.EscapeString(cleanText(assetTypeLabel(nz(r.AssetType, "-"), lang))),
 					r.Untested,
 					html.EscapeString(cleanText(nz(r.Samples, lp.None))))
 			}
@@ -176,8 +184,12 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{pa
 
 	b.WriteString(`<div class="controls">`)
 	fmt.Fprintf(&b, `<button class="btn active" onclick="filterSev('all',this)">%s</button>`, html.EscapeString(lp.AllLabel))
-	for _, s := range []string{"critical", "high", "medium", "low", "info"} {
-		fmt.Fprintf(&b, `<button class="btn" onclick="filterSev('%s',this)">%s (%d)</button>`, s, strings.ToUpper(s), counts[s])
+	filterSevs := []string{"critical", "high", "medium", "low", "info"}
+	if counts["exceptional"] > 0 {
+		filterSevs = append([]string{"exceptional"}, filterSevs...)
+	}
+	for _, s := range filterSevs {
+		fmt.Fprintf(&b, `<button class="btn" onclick="filterSev('%s',this)">%s (%d)</button>`, s, html.EscapeString(severityLabel(s, lang)), counts[s])
 	}
 	fmt.Fprintf(&b, `<input type="search" id="q" placeholder="%s" oninput="applyFilters()"></div>`, html.EscapeString(lp.SearchPlaceholder))
 
@@ -187,7 +199,11 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{pa
 	}
 	isBounty := in.ProgramProfile != nil && in.ProgramProfile.IsBountyPlatform()
 	for i, f := range items {
-		sev := strings.ToLower(nz(f.Severity, "info"))
+		rawSev := strings.ToLower(strings.TrimSpace(nz(f.Severity, "info")))
+		filterBucket := rawSev
+		if filterBucket == "informative" || filterBucket == "none" {
+			filterBucket = "info"
+		}
 		title := findingTitle(f)
 		var assetLabels []string
 		for _, aid := range f.AssetIDs {
@@ -199,8 +215,8 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{pa
 		if in.Lang == "" {
 			itemLang = ResolveLang("", in.ProgramProfile, f)
 		}
-		fmt.Fprintf(&b, `<div class="card finding" data-sev="%s">`, html.EscapeString(sev))
-		fmt.Fprintf(&b, `<div><span class="badge sev-%s">%s</span><b>#%d %s</b>`, html.EscapeString(sev), html.EscapeString(severityLabel(sev, itemLang)), i+1, html.EscapeString(cleanText(title)))
+		fmt.Fprintf(&b, `<div class="card finding" data-sev="%s">`, html.EscapeString(filterBucket))
+		fmt.Fprintf(&b, `<div><span class="badge sev-%s">%s</span><b>#%d %s</b>`, html.EscapeString(rawSev), html.EscapeString(severityLabel(rawSev, itemLang)), i+1, html.EscapeString(cleanText(title)))
 		if f.VulnClass != "" {
 			fmt.Fprintf(&b, ` <span style="color:var(--muted);font-size:12px">(%s)</span>`, html.EscapeString(cleanText(f.VulnClass)))
 		}
@@ -235,9 +251,9 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}th,td{pa
 					html.EscapeString(lp.RetestSectionTitle), verdictCol, timeCol, noteCol)
 				for _, rt := range rts {
 					fmt.Fprintf(&b, `<tr><td>%s</td><td>%s</td><td>%s</td></tr>`,
-						html.EscapeString(cleanText(rt.Verdict)),
-						html.EscapeString(rt.CreatedAt.Format("2006-01-02 15:04:05")),
-						html.EscapeString(cleanText(strings.TrimSpace(rt.Notes))))
+						html.EscapeString(cleanText(retestVerdictLabel(rt.Verdict, itemLang))),
+						html.EscapeString(FormatTimeUTC(rt.CreatedAt)),
+						html.EscapeString(cleanText(retestDetailText(rt))))
 				}
 				b.WriteString(`</tbody></table></details>`)
 			}
@@ -319,6 +335,7 @@ func renderMarkdownToSafeHTML(md string) string {
 	inUL := false
 	inOL := false
 	var codeBuf []string
+	var tableBuf []string
 
 	closeLists := func() {
 		if inUL {
@@ -329,6 +346,45 @@ func renderMarkdownToSafeHTML(md string) string {
 			out.WriteString(`</ol>`)
 			inOL = false
 		}
+	}
+	flushTable := func() {
+		if len(tableBuf) == 0 {
+			return
+		}
+		rows := make([][]string, 0, len(tableBuf))
+		for _, ln := range tableBuf {
+			cells := splitMarkdownRow(ln)
+			if isTableSeparator(cells) {
+				continue
+			}
+			rows = append(rows, cells)
+		}
+		if len(rows) > 0 {
+			header := rows[0]
+			body := rows[1:]
+			out.WriteString(`<table><thead><tr>`)
+			for _, h := range header {
+				fmt.Fprintf(&out, `<th>%s</th>`, renderInlineSafeHTML(h))
+			}
+			out.WriteString(`</tr></thead>`)
+			if len(body) > 0 {
+				out.WriteString(`<tbody>`)
+				for _, r := range body {
+					out.WriteString(`<tr>`)
+					for i := range header {
+						cell := ""
+						if i < len(r) {
+							cell = r[i]
+						}
+						fmt.Fprintf(&out, `<td>%s</td>`, renderInlineSafeHTML(cell))
+					}
+					out.WriteString(`</tr>`)
+				}
+				out.WriteString(`</tbody>`)
+			}
+			out.WriteString(`</table>`)
+		}
+		tableBuf = tableBuf[:0]
 	}
 	flushCode := func() {
 		if len(codeBuf) > 0 {
@@ -343,6 +399,7 @@ func renderMarkdownToSafeHTML(md string) string {
 		tr := strings.TrimSpace(ln)
 		if strings.HasPrefix(tr, "```") {
 			closeLists()
+			flushTable()
 			if inCode {
 				flushCode()
 				inCode = false
@@ -355,6 +412,12 @@ func renderMarkdownToSafeHTML(md string) string {
 			codeBuf = append(codeBuf, ln)
 			continue
 		}
+		if strings.HasPrefix(tr, "|") && strings.HasSuffix(tr, "|") {
+			closeLists()
+			tableBuf = append(tableBuf, tr)
+			continue
+		}
+		flushTable()
 		if tr == "" {
 			closeLists()
 			continue
@@ -398,6 +461,7 @@ func renderMarkdownToSafeHTML(md string) string {
 		fmt.Fprintf(&out, `<p>%s</p>`, renderInlineSafeHTML(tr))
 	}
 	closeLists()
+	flushTable()
 	if inCode {
 		flushCode()
 	}

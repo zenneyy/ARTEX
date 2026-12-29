@@ -151,7 +151,12 @@ func (s *Server) updateTaskCategory(w http.ResponseWriter, r *http.Request) {
 		CategoryID json.RawMessage `json:"category_id"`
 	}
 	if err := decode(r, &request); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求正文过大")
+		} else {
+			writeErr(w, http.StatusBadRequest, err.Error())
+		}
 		return
 	}
 	categoryID, ok := parseCategoryIDField(w, request.CategoryID)

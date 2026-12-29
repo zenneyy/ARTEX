@@ -676,7 +676,7 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			return err
 		}
 		entries++
-		if entries > maxArchiveFiles || header.Size < 0 || total+header.Size > maxArchiveBytes {
+		if entries > maxArchiveFiles || header.Size < 0 || header.Size > maxArchiveBytes-total {
 			return errors.New("task archive exceeds extraction safety limits")
 		}
 		total += header.Size
@@ -697,7 +697,7 @@ func extractTaskArchivePackage(path, expectedSHA, destination string) error {
 			if err := os.MkdirAll(filepath.Dir(target), archiveDirMode); err != nil {
 				return err
 			}
-			output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(header.Mode)&0o777)
+			output, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
 			if err != nil {
 				return err
 			}

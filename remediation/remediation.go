@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -20,24 +21,24 @@ import (
 
 // PatchRequest specifies parameters for autonomous remediation and dual-criteria verification.
 type PatchRequest struct {
-	SourceFile          string `json:"source_file"`           // Path to target source code file to patch
-	TargetBinary        string `json:"target_binary"`         // Path to compiled binary executable
-	BuildCommand        string `json:"build_command"`         // Command to recompile target after patching
-	TestCommand         string `json:"test_command"`          // Benign regression test suite command (Criterion 2)
-	PoVScript           string `json:"pov_script"`            // Verified PoV script that triggers the vulnerability (Criterion 1)
-	VulnClass           string `json:"vuln_class"`            // Bug class e.g. "heap-buffer-overflow", "use-after-free"
-	CrashTrace          string `json:"crash_trace,omitempty"` // Raw AddressSanitizer/debugger crash trace
-	FaultLine           int    `json:"fault_line,omitempty"`  // Exact line number where defect manifests
-	PrimitiveID         string `json:"primitive_id"`          // Associated Primitive ID to update
-	MaxRepairIterations int    `json:"max_repair_iterations"` // Max self-repair attempts (default 3)
-	Unlimited           bool   `json:"unlimited,omitempty"`   // Convergence-driven unlimited iterations with stall cutoff
-	StallCutoff         int    `json:"stall_cutoff,omitempty"`
-	ApplyToDisk         bool   `json:"apply_to_disk"`         // Whether to apply dual-verified patch to host workspace
-	OutDir              string `json:"out_dir,omitempty"`     // Directory for output patch files
-	CorpusDir           string `json:"corpus_dir,omitempty"`  // Optional corpus dir to drive post-PoV differential fuzz feedback
-	PoVSeed             string `json:"pov_seed,omitempty"`
-	DiffMode            string `json:"diff_mode,omitempty"`
-	DiffCLIArgsTemplate string `json:"diff_cli_args_template,omitempty"`
+	SourceFile            string  `json:"source_file"`           // Path to target source code file to patch
+	TargetBinary          string  `json:"target_binary"`         // Path to compiled binary executable
+	BuildCommand          string  `json:"build_command"`         // Command to recompile target after patching
+	TestCommand           string  `json:"test_command"`          // Benign regression test suite command (Criterion 2)
+	PoVScript             string  `json:"pov_script"`            // Verified PoV script that triggers the vulnerability (Criterion 1)
+	VulnClass             string  `json:"vuln_class"`            // Bug class e.g. "heap-buffer-overflow", "use-after-free"
+	CrashTrace            string  `json:"crash_trace,omitempty"` // Raw AddressSanitizer/debugger crash trace
+	FaultLine             int     `json:"fault_line,omitempty"`  // Exact line number where defect manifests
+	PrimitiveID           string  `json:"primitive_id"`          // Associated Primitive ID to update
+	MaxRepairIterations   int     `json:"max_repair_iterations"` // Max self-repair attempts (default 3)
+	Unlimited             bool    `json:"unlimited,omitempty"`   // Convergence-driven unlimited iterations with stall cutoff
+	StallCutoff           int     `json:"stall_cutoff,omitempty"`
+	ApplyToDisk           bool    `json:"apply_to_disk"`        // Whether to apply dual-verified patch to host workspace
+	OutDir                string  `json:"out_dir,omitempty"`    // Directory for output patch files
+	CorpusDir             string  `json:"corpus_dir,omitempty"` // Optional corpus dir to drive post-PoV differential fuzz feedback
+	PoVSeed               string  `json:"pov_seed,omitempty"`
+	DiffMode              string  `json:"diff_mode,omitempty"`
+	DiffCLIArgsTemplate   string  `json:"diff_cli_args_template,omitempty"`
 	EnableDiffFuzz        bool    `json:"enable_diff_fuzz,omitempty"`
 	DiffMaxInputs         int     `json:"diff_max_inputs,omitempty"`
 	EnableBenchmarkGate   bool    `json:"enable_benchmark_gate,omitempty"`
@@ -127,10 +128,6 @@ func resolveSkillScript(parts ...string) string {
 			candidates = append(candidates, filepath.Join(append([]string{envDir}, parts...)...))
 		}
 	}
-	candidates = append(candidates,
-		filepath.Join(parts...),
-		filepath.Join(append([]string{".."}, parts...)...),
-	)
 	if skillDir := strings.TrimSpace(config.SkillDir()); skillDir != "" {
 		if len(parts) > 1 && parts[0] == "skills" {
 			candidates = append(candidates, filepath.Join(append([]string{skillDir}, parts[1:]...)...))
@@ -138,6 +135,10 @@ func resolveSkillScript(parts ...string) string {
 			candidates = append(candidates, filepath.Join(append([]string{skillDir}, parts...)...))
 		}
 	}
+	candidates = append(candidates,
+		filepath.Join(parts...),
+		filepath.Join(append([]string{".."}, parts...)...),
+	)
 	if envPath := strings.TrimSpace(os.Getenv("ARTEX_SKILLS_PATH")); envPath != "" {
 		if len(parts) > 1 && parts[0] == "skills" {
 			candidates = append(candidates, filepath.Join(append([]string{envPath}, parts[1:]...)...))
@@ -269,6 +270,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 
 	// Base project dir for transactional VFS (discover multi-dir build root without escaping tmp/root)
 	projDir := resolveProjectBuildRoot(req.SourceFile)
+	chosenBackend := selectRemediationBackend(ctx, e.sandboxMgr, req)
 
 	var lastRepairFeedback string
 	prevDiagDiffHash := ""
@@ -286,6 +288,13 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			if end := strings.Index(normFB[idx:], ")"); end > 0 {
 				normFB = normFB[:idx] + "(iter _)" + normFB[idx+end+1:]
 			}
+		}
+		if idx := strings.Index(normFB, "diff_iter_"); idx >= 0 {
+			end := idx + len("diff_iter_")
+			for end < len(normFB) && normFB[end] >= '0' && normFB[end] <= '9' {
+				end++
+			}
+			normFB = normFB[:idx] + "diff_iter__" + normFB[end:]
 		}
 		h := sha256.Sum256([]byte(normFB + "\x00" + diff))
 		sig := hex.EncodeToString(h[:])
@@ -340,20 +349,28 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		patchFile, _ := patchRes["patch_file"].(string)
 		patchedHash, _ := patchRes["patched_hash"].(string)
 		if (err != nil || strings.TrimSpace(patchDiff) == "" || (iter > 1 && lastRepairFeedback != "")) && e.llmRepairHook != nil {
-			if llmDiff, lerr := e.llmRepairHook(ctx, LLMRepairRequest{
+			llmDiff, lerr := e.llmRepairHook(ctx, LLMRepairRequest{
 				SourceFile:   req.SourceFile,
 				VulnClass:    req.VulnClass,
 				FaultLine:    req.FaultLine,
 				OriginalCode: string(origSourceBytes),
 				Diagnostics:  lastRepairFeedback,
 				Attempt:      iter,
-			}); lerr == nil && strings.Contains(llmDiff, "@@") {
+			})
+			if lerr == nil && strings.Contains(llmDiff, "@@") {
 				patchDiff = llmDiff
 				if patchFile == "" {
 					patchFile = filepath.Join(outDir, "remediation_"+filepath.Base(req.SourceFile)+".llm.patch")
 					_ = os.MkdirAll(outDir, 0o755)
 				}
 				_ = os.WriteFile(patchFile, []byte(patchDiff), 0o644)
+			} else if lerr != nil && strings.TrimSpace(patchDiff) == "" {
+				lastRepairFeedback = fmt.Sprintf("LLM_REPAIR_ERROR (iter %d): %v", iter, lerr)
+				if shouldStopOnFailure(iter, lastRepairFeedback, "") {
+					receipt.DualVerified = false
+					return receipt, nil
+				}
+				continue
 			}
 		}
 		patchDiff = normalizeDiffPathForRoot(patchDiff, projDir, req.SourceFile)
@@ -401,6 +418,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 
 		// 4. Provision Ephemeral Sandbox for Compilation and Testing
 		sbx, err := e.sandboxMgr.CreateSandbox(sandbox.SandboxConfig{
+			Backend: chosenBackend,
 			Timeout: sandboxTimeout,
 		})
 		if err != nil {
@@ -480,6 +498,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				PoVScript:         req.PoVScript,
 				ExpectedVulnClass: req.VulnClass,
 				TimeoutSec:        povTimeoutSec,
+				Backend:           string(chosenBackend),
 			}
 			povReceipt, err := verifier.Verify(ctx, povReq)
 			if err != nil {
@@ -526,7 +545,9 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			}
 			if req.TargetBinary != "" && patchedTarget != "" {
 				maxIn := req.DiffMaxInputs
-				if maxIn <= 0 {
+				if maxIn < 0 {
+					maxIn = 0
+				} else if maxIn == 0 {
 					if req.CorpusDir != "" {
 						maxIn = 750
 					} else {
@@ -893,4 +914,89 @@ func normalizeDiffPathForRoot(diffText, projDir, sourceFile string) string {
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+var (
+	dockerToolProbeMu    sync.Mutex
+	dockerToolProbeCache = map[string]bool{}
+)
+
+// selectRemediationBackend avoids picking a bare Docker image (such as ubuntu:24.04)
+// when the build/test/PoV pipeline requires host runtimes (python3, gcc, etc.) absent
+// from the container image, falling back to process_jail when available.
+func selectRemediationBackend(ctx context.Context, mgr *sandbox.SandboxManager, req PatchRequest) sandbox.BackendType {
+	if mgr == nil {
+		return ""
+	}
+	for _, raw := range []string{
+		os.Getenv("ARTEX_SANDBOX_BACKEND"),
+		config.Snapshot().Config.Sandbox.PreferredBackend,
+	} {
+		if strings.TrimSpace(raw) != "" {
+			return mgr.DefaultBackend()
+		}
+	}
+	def := mgr.DefaultBackend()
+	if def != sandbox.BackendDocker {
+		return def
+	}
+	hasProcessJail := false
+	for _, b := range mgr.AvailableBackends() {
+		if b == sandbox.BackendProcessJail {
+			hasProcessJail = true
+			break
+		}
+	}
+	if !hasProcessJail {
+		return def
+	}
+
+	needed := make([]string, 0, 3)
+	for _, cmdStr := range []string{req.BuildCommand, req.TestCommand} {
+		args := splitCommandArgs(cmdStr)
+		if len(args) == 0 {
+			continue
+		}
+		prog := strings.TrimSpace(args[0])
+		if prog == "" || strings.HasPrefix(prog, ".") || strings.ContainsAny(prog, `/\`) {
+			continue
+		}
+		needed = append(needed, prog)
+	}
+	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(req.PoVScript)), ".py") {
+		needed = append(needed, "python3")
+	}
+
+	for _, tool := range needed {
+		if !dockerImageHasTool(ctx, mgr, tool) {
+			return sandbox.BackendProcessJail
+		}
+	}
+	return def
+}
+
+func dockerImageHasTool(ctx context.Context, mgr *sandbox.SandboxManager, tool string) bool {
+	dockerToolProbeMu.Lock()
+	if ok, cached := dockerToolProbeCache[tool]; cached {
+		dockerToolProbeMu.Unlock()
+		return ok
+	}
+	dockerToolProbeMu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	has := false
+	if sbx, err := mgr.CreateSandbox(sandbox.SandboxConfig{
+		Backend: sandbox.BackendDocker,
+		Timeout: 4 * time.Second,
+	}); err == nil {
+		res, execErr := sbx.Execute(probeCtx, []string{"sh", "-c", "command -v -- \"$1\" >/dev/null 2>&1", "sh", tool}, nil, nil)
+		has = execErr == nil && res != nil && res.ExitCode == 0
+		_ = mgr.DestroySandbox(sbx.ID())
+	}
+
+	dockerToolProbeMu.Lock()
+	dockerToolProbeCache[tool] = has
+	dockerToolProbeMu.Unlock()
+	return has
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -28,35 +29,68 @@ func needsDepthNudge(assets, highFindings int) bool {
 	return assets >= depthNudgeMinAssets && highFindings == 0
 }
 
+func depthNudgeConfigFromPG(pg *db.DB) (minAssets int, throttle time.Duration) {
+	minAssets = depthNudgeMinAssets
+	throttle = depthNudgeThrottle
+	if pg == nil {
+		return
+	}
+	if n, ok := settingInt(pg, "depth_nudge_min_assets"); ok && n >= 0 {
+		minAssets = n
+	}
+	if n, ok := settingInt(pg, "depth_nudge_throttle_minutes"); ok {
+		if n <= 0 {
+			throttle = 0
+		} else {
+			throttle = time.Duration(n) * time.Minute
+		}
+	}
+	return
+}
+
 // nudgeDepthGaps 在意图结束后调用（与覆盖提醒同一时机）。
 func (e *Engine) nudgeDepthGaps(t *Task) {
-	if e.m.pg == nil || t == nil || t.Store == nil {
+	if e.m == nil || e.m.pg == nil || t == nil || t.Store == nil {
 		return
 	}
 	if !e.m.pg.GetBool("depth_nudge_enabled", true) {
 		return
 	}
-	tid := t.ID
+	tidNum, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || tidNum <= 0 {
+		return
+	}
 	var assets int
-	_ = e.m.pg.QueryRow(`SELECT count(*) FROM task_asset_links WHERE task_id=$1`, tid).Scan(&assets)
+	if err := e.m.pg.QueryRow(`SELECT count(*) FROM task_asset_links WHERE task_id=$1`, tidNum).Scan(&assets); err != nil {
+		log.Printf("[depth] task %s 查询关联资产数失败: %v", t.ID, err)
+		return
+	}
 	var high int
-	_ = e.m.pg.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1 AND severity IN ('critical','high')`, tid).Scan(&high)
-	if !needsDepthNudge(assets, high) {
+	if err := e.m.pg.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1 AND severity IN ('critical','high')`, tidNum).Scan(&high); err != nil {
+		log.Printf("[depth] task %s 查询高危漏洞数失败: %v", t.ID, err)
 		return
 	}
-	goals, err := t.Store.ListByKind(db.KindGoal, 1000)
-	if err != nil || len(goals) == 0 {
+	minAssets, throttle := depthNudgeConfigFromPG(e.m.pg)
+	if assets < minAssets || high != 0 {
 		return
 	}
-	key := fmt.Sprintf("depth_nudge_%s", tid)
-	if v, ok, _ := e.m.pg.GetSetting(key); ok {
-		tsUnix, prevAssets := parseNudgeStamp(v)
-		assetDoubled := prevAssets > 0 && assets >= 2*prevAssets
-		if tsUnix > 0 && time.Since(time.Unix(tsUnix, 0)) < depthNudgeThrottle && !assetDoubled {
-			return
+	goalCount, err := t.Store.CountByKind(db.KindGoal)
+	if err != nil || goalCount == 0 {
+		return
+	}
+	key := fmt.Sprintf("depth_nudge_%s", t.ID)
+	if throttle > 0 {
+		if v, ok, gErr := e.m.pg.GetSetting(key); gErr == nil && ok {
+			tsUnix, prevAssets := parseNudgeStamp(v)
+			assetDoubled := prevAssets > 0 && assets >= 2*prevAssets
+			if tsUnix > 0 && time.Since(time.Unix(tsUnix, 0)) < throttle && !assetDoubled {
+				return
+			}
 		}
 	}
-	_ = e.m.pg.SetSetting(key, formatNudgeStamp(time.Now().Unix(), assets))
+	if err := e.m.pg.SetSetting(key, formatNudgeStamp(time.Now().Unix(), assets)); err != nil {
+		log.Printf("[depth] task %s 记录纵深提醒时间戳失败: %v", t.ID, err)
+	}
 	msg := fmt.Sprintf("纵深缺口：本任务已登记 %d 个资产，但 high/critical 漏洞仍为 0，目标里的控制/拖数据/拿权限都还没有 L3 证据。"+
 		"本轮**停止铺新面**（新方向最多留 1 条），从已有的未授权访问、配置泄露、弱口令、对象存储、调试/管理接口线索里选 1–2 条打穿："+
 		"拿到取数样本 / 后台登录成功 / 命令回显 / 可访问上传文件之一，写成 finding（附请求-响应或命令输出证据）；"+
@@ -64,6 +98,6 @@ func (e *Engine) nudgeDepthGaps(t *Task) {
 	t.trigMu.Lock()
 	t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "depth_gap", Detail: msg})
 	t.trigMu.Unlock()
-	log.Printf("[depth] task %s 纵深缺口提醒：资产 %d、高危 0，要求收敛打穿", tid, assets)
+	log.Printf("[depth] task %s 纵深缺口提醒：资产 %d、高危 0，要求收敛打穿", t.ID, assets)
 	t.Notify()
 }

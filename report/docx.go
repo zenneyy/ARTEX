@@ -17,13 +17,17 @@ import (
 // Docx 是一份正在组装的文档;方法按顺序追加元素。
 type Docx struct {
 	buf        bytes.Buffer
-	headerText string      // 页眉文字（SetHeaderText；空 = 默认「渗透测试报告」）
+	headerText string      // 页眉文字（SetHeaderText；空 = 无页眉）
+	lang       string      // 文档语言（"en" / "zh"）
 	fonts      []docxFont  // 嵌入字体（EmbedFont；Encode 时混淆成 odttf 打包）
 	images     []docxImage // 报告插图（Image；Encode 时打包进 word/media）
 	// artifactImage 解析 Markdown 里的 ![说明](artifact:<id>)（host 注入：
 	// 从任务证据附件库取图片字节与图注）。nil = 不支持内嵌图片。
 	artifactImage func(id int64) (data []byte, caption string, ok bool)
 }
+
+// SetLang sets the document locale ("en" or "zh") for captions and TOC text.
+func (d *Docx) SetLang(lang string) { d.lang = lang }
 
 // docxFont 一个待嵌入字体：OOXML 字体名 + TTF 原始字节。
 type docxFont struct {
@@ -324,18 +328,27 @@ func (d *Docx) CoverLineColored(text string, sz int, hex string, bold bool) {
 // TOC 目录字段：Word 打开时按 updateFields 设置自动刷新（settings.xml 已置
 // updateFields，见 Encode）。\o "1-3" 收 Heading1-3——H4（漏洞明细小节）不进目录。
 func (d *Docx) TOC() {
+	prompt := "（在 Word 中按 F9 或打印预览可刷新目录）"
+	if d.lang == "en" {
+		prompt = "(Press F9 or open Print Preview in Word to update Table of Contents)"
+	}
 	d.buf.WriteString(`<w:p><w:fldSimple w:instr=" TOC \o &quot;1-3&quot; \h \z \u ">` +
-		`<w:r><w:t>（在 Word 中按 F9 或打印预览可刷新目录）</w:t></w:r></w:fldSimple></w:p>`)
+		`<w:r><w:t>` + esc(prompt) + `</w:t></w:r></w:fldSimple></w:p>`)
 }
 
 // Encode 打包成 .docx 字节流。
 func (d *Docx) Encode(w io.Writer) error {
 	// 页眉页脚引用走 r: 命名空间（headerReference/footerReference 的 r:id）。
-	// 页面设置对齐公文参考件：页边距 上2098/右1474/下1984/左1587，docGrid 360。
-	// 公文无页眉——headerReference 已移除，页码走页脚「— N —」。
+	// 页面设置对齐公文参考件：页边距 上2098/右1474/下1984/左1587，docGrid 580。
+	hasHeader := strings.TrimSpace(d.headerText) != ""
+	headerRefXML := ""
+	if hasHeader {
+		headerRefXML = `<w:headerReference w:type="default" r:id="rIdHdr"/>`
+	}
 	document := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body>` +
 		d.buf.String() +
 		`<w:sectPr>` +
+		headerRefXML +
 		`<w:footerReference w:type="default" r:id="rIdFtr"/>` +
 		`<w:pgSz w:w="11906" w:h="16838"/>` +
 		`<w:pgMar w:top="2098" w:right="1474" w:bottom="1984" w:left="1587" w:header="720" w:footer="720" w:gutter="0"/>` +
@@ -353,6 +366,10 @@ func (d *Docx) Encode(w io.Writer) error {
 <Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
 <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
 <Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/>`
+	if hasHeader {
+		contentTypes += `
+<Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/>`
+	}
 	if len(d.images) > 0 {
 		contentTypes += `
 <Default Extension="png" ContentType="image/png"/>
@@ -384,6 +401,10 @@ func (d *Docx) Encode(w io.Writer) error {
 <Relationship Id="rIdSty" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
 <Relationship Id="rIdFtr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/>
 <Relationship Id="rIdSet" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>`
+	if hasHeader {
+		documentRels += `
+<Relationship Id="rIdHdr" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header" Target="header1.xml"/>`
+	}
 	for _, img := range d.images {
 		documentRels += fmt.Sprintf(`
 <Relationship Id="%s" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/%s"/>`, img.rid, img.name)
@@ -430,6 +451,15 @@ func (d *Docx) Encode(w io.Writer) error {
 		{"word/numbering.xml", numbering()},
 		{"word/settings.xml", settings},
 		{"word/footer1.xml", footer},
+	}
+	if hasHeader {
+		headerXML := `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:p><w:pPr><w:jc w:val="right"/><w:ind w:firstLine="0"/></w:pPr>
+<w:r><w:rPr><w:color w:val="666666"/><w:sz w:val="18"/><w:szCs w:val="18"/></w:rPr><w:t xml:space="preserve">` + esc(d.headerText) + `</w:t></w:r>
+</w:p>
+</w:hdr>`
+		files = append(files, struct{ name, body string }{"word/header1.xml", headerXML})
 	}
 	// 报告插图：word/media/imageN.ext（关系已在 document.xml.rels 里）。
 	for _, img := range d.images {
@@ -546,6 +576,8 @@ const docxStyles = `<w:styles xmlns:w="http://schemas.openxmlformats.org/wordpro
 // SeverityHex 严重度主色（标题/表格底色用，A2）。
 func SeverityHex(sev string) string {
 	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "exceptional":
+		return "990000" // 极深红
 	case "critical":
 		return "C00000" // 深红
 	case "high":
@@ -554,6 +586,8 @@ func SeverityHex(sev string) string {
 		return "BF9000" // 琥珀
 	case "low":
 		return "5B9BD5" // 蓝
+	case "info", "informative":
+		return "7030A0" // 紫
 	default:
 		return ""
 	}
@@ -562,6 +596,8 @@ func SeverityHex(sev string) string {
 // SeverityHexSoft 严重度柔和底色（表格行底色用，比主色浅）。
 func SeverityHexSoft(sev string) string {
 	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "exceptional":
+		return "F4B6B6"
 	case "critical":
 		return "F8CBCC"
 	case "high":
@@ -570,6 +606,8 @@ func SeverityHexSoft(sev string) string {
 		return "FFF2CC"
 	case "low":
 		return "DEEAF6"
+	case "info", "informative":
+		return "EDE9FE"
 	default:
 		return ""
 	}
@@ -578,6 +616,8 @@ func SeverityHexSoft(sev string) string {
 // SeverityCN 严重度中文映射(报告用)。
 func SeverityCN(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "exceptional":
+		return "超危(exceptional)"
 	case "critical":
 		return "严重(critical)"
 	case "high":
@@ -586,6 +626,8 @@ func SeverityCN(s string) string {
 		return "中危(medium)"
 	case "low":
 		return "低危(low)"
+	case "info", "informative":
+		return "信息(info)"
 	default:
 		return s
 	}

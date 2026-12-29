@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -64,10 +65,16 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if taskScoped {
-		if s.m.ResolveTask(id) == nil {
+		t := s.m.ResolveTask(id)
+		if t == nil {
 			writeErr(w, 404, "task not found")
 			return
 		}
+		if !safeChatID.MatchString(t.ID) {
+			writeErr(w, 400, "非法 id")
+			return
+		}
+		id = t.ID
 		if !s.engine.beginTaskOperation(id) {
 			writeErr(w, http.StatusConflict, "任务正在删除，无法上传附件")
 			return
@@ -83,6 +90,9 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeErr(w, 400, "解析上传失败或超出大小限制: "+err.Error())
 		return
+	}
+	if r.MultipartForm != nil {
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	files := r.MultipartForm.File["file"]
 	if len(files) == 0 {
@@ -106,6 +116,8 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"attachments": out})
 }
 
+const maxUniqueUploadAttempts = 10000
+
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,
 // so re-uploading the same filename never clobbers a prior attachment.
 func uniqueUploadPath(dir, name string) string {
@@ -115,12 +127,13 @@ func uniqueUploadPath(dir, name string) string {
 	}
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
-	for i := 1; ; i++ {
+	for i := 1; i <= maxUniqueUploadAttempts; i++ {
 		cand := filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, i, ext))
 		if _, err := os.Stat(cand); os.IsNotExist(err) {
 			return cand
 		}
 	}
+	return filepath.Join(dir, fmt.Sprintf("%s-%d%s", stem, time.Now().UnixNano(), ext))
 }
 
 // composeAgentMessage appends an attachment manifest to the user's message so the agent

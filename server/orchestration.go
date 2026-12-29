@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/report"
 	"github.com/Autumn-27/artex/traffic"
@@ -165,9 +167,29 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	delete(m, "task_id")
 	inner, _ := json.Marshal(m)
 	tsx := agent.NewToolSet(t.Store, "orchestrator")
+	if tid, err := parseTaskID(t.ID); err == nil && tid > 0 {
+		tsx.SetTaskID(tid)
+		if s.m.PG() != nil {
+			if pp, found, perr := s.m.PG().GetTaskProgramProfile(t.ID); perr == nil && found && pp != nil {
+				tsx.SetProgramProfile(pp)
+			}
+		}
+		if ps := s.m.PrimitiveStore(); ps != nil {
+			tsx.SetPrimitiveStore(ps)
+		}
+		tsx.AttachCRSRuntime(agent.GetTaskCRSRuntime(tid, s.m.PrimitiveStore()))
+		tsx.SetEgressProxy(s.m.AuthenticatedProxyAddrForTask(tid), s.m.ProxyCACert())
+		tsx.SetCoverageEnabled(s.m.Assets() == nil || s.m.Assets().CoverageEnabled(tid))
+	} else {
+		tsx.SetEgressProxy(s.m.AuthenticatedProxyAddrForTask(0), s.m.ProxyCACert())
+	}
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
+	tsx.SetFindingRecorder(s.evidenceStore())
+	tsx.SetFindingAuditor(s.m.PG())
+	tsx.SetArtifactRecorder(s)
+	tsx.SetTaskCredentialResolver(s)
 	tsx.SetNotify(t.Notify)         // 通用唤醒（无专用回调的写操作走它；读工具为 no-op）
 	tsx.SetNotifyHint(t.NotifyHint) // add_hint → 记一条「人新增了 N 条战略提示：…」触发并唤醒 planner
 	return pick(tsx).Call(ctx, inner, nil)
@@ -583,37 +605,67 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				Parameter       string          `json:"parameter"`
 				Preconditions   string          `json:"preconditions"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf(fmt.Sprintf("参数 JSON 无效: %v", err)), nil
+			}
 			nodeID := parseProfileID(a.FindingID) // 复用「数字或数字字符串」解析
 			if nodeID <= 0 {
 				return actool.Errorf("finding_id 无效"), nil
 			}
 			f, ferr := s.m.pg.GetFindingByIDOrNodeID(ctx, nodeID)
+			if ferr != nil {
+				return actool.Errorf(fmt.Sprintf("读取漏洞记录失败: %v", ferr)), nil
+			}
+			if f == nil {
+				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(先用 report_finding 登记)", nodeID)), nil
+			}
 			var pp *db.ProgramProfile
 			var artNames map[int64]string
-			if ferr == nil && f != nil && f.TaskID != nil && *f.TaskID > 0 {
+			if f.TaskID != nil && *f.TaskID > 0 {
 				taskIDStr := strconv.FormatInt(*f.TaskID, 10)
 				artNames = s.reportArtifactNames(taskIDStr)
-				if profile, found, perr := s.m.pg.GetTaskProgramProfile(taskIDStr); perr == nil && found && profile != nil && !profile.IsZero() {
+				profile, found, perr := s.m.pg.GetTaskProgramProfile(taskIDStr)
+				if perr != nil {
+					return actool.Errorf(fmt.Sprintf("读取任务 ProgramProfile 失败: %v", perr)), nil
+				}
+				if found && profile != nil && (!profile.IsZero() || profile.StrictTaxonomy) {
 					pp = profile
 				}
+			}
+			if pp == nil && (config.Snapshot().StrictTaxonomy || config.Snapshot().Config.StrictTaxonomy) {
+				pp = &db.ProgramProfile{StrictTaxonomy: true}
 			}
 			cleanReport := db.SanitizeReportBody(a.Report, artNames)
 			lang := report.ResolveLang(a.ReportLang, pp, f)
 			vec := db.ExtractCVSS31Vector(a.CVSSVector)
+			if strings.TrimSpace(a.CVSSVector) != "" && vec == "" {
+				return actool.Errorf("cvss_vector 格式无效，请提供标准 CVSS:3.1/... 向量"), nil
+			}
 			var cvssScore float64
 			platformName := ""
 			if pp != nil {
 				platformName = pp.Platform
 			}
 			if vec != "" {
-				if res, cerr := db.ParseAndScoreCVSS31(vec, platformName); cerr == nil && res != nil {
+				res, cerr := db.ParseAndScoreCVSS31(vec, platformName)
+				if cerr != nil {
+					return actool.Errorf(fmt.Sprintf("cvss_vector 解析失败: %v", cerr)), nil
+				}
+				if res != nil {
 					cvssScore = res.Score
+				}
+			}
+			sev := strings.ToLower(strings.TrimSpace(a.Severity))
+			if sev != "" {
+				switch sev {
+				case "exceptional", "critical", "high", "medium", "low", "info":
+				default:
+					return actool.Errorf(fmt.Sprintf("severity 无效 %q（允许 exceptional/critical/high/medium/low/info）", a.Severity)), nil
 				}
 			}
 			meta := db.ReportStructuredMeta{
 				Title:           strings.TrimSpace(a.Title),
-				Severity:        strings.ToLower(strings.TrimSpace(a.Severity)),
+				Severity:        sev,
 				TaxonomyEntry:   strings.TrimSpace(a.TaxonomyEntry),
 				VulnerablePart:  strings.TrimSpace(a.VulnerablePart),
 				CVSSVector:      vec,
@@ -628,28 +680,70 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if issues := db.ValidateUniversalTriageReport(pp, cleanReport, lang, &meta, f); len(issues) > 0 {
 				return actool.Errorf("报告未通过结构化质量/语言/平台规范校验，请修正后重新调用 update_finding_report：\n- " + strings.Join(issues, "\n- ")), nil
 			}
-			if patchErr := s.m.pg.UpdateFindingMetadataByNodeID(ctx, nodeID, db.FindingMetadataPatch{
-				Title:          meta.Title,
-				Severity:       meta.Severity,
-				CVSSVector:     meta.CVSSVector,
-				CVSSScore:      cvssScore,
-				CWEID:          meta.CWEID,
-				TaxonomyEntry:  meta.TaxonomyEntry,
-				TargetEndpoint: meta.TargetEndpoint,
-				HTTPMethod:     meta.HTTPMethod,
-				Parameter:      meta.Parameter,
-				VulnerablePart: meta.VulnerablePart,
-				Preconditions:  meta.Preconditions,
-				TriageReason:   meta.MetricRationale,
-				ReportLang:     lang,
-			}); patchErr != nil {
-				log.Printf("[reporter] finding=%d 结构化元数据更新警告: %v", nodeID, patchErr)
+			var updatedRows int64
+			txErr := s.m.pg.WithFindingEvidenceTx(ctx, f.ID, func(tx *sql.Tx) error {
+				if err := db.LockFindingEvidenceTx(tx, f.ID, a.EvidenceVersion); err != nil {
+					return err
+				}
+				res, err := tx.ExecContext(ctx, `UPDATE findings SET
+					report                  = $2,
+					report_evidence_version = COALESCE($3::bigint, CASE WHEN evidence_version=0 THEN 0 ELSE -1 END),
+					name                    = CASE WHEN $4  <> '' THEN $4  ELSE name END,
+					severity                = CASE WHEN $5  <> '' THEN $5  ELSE severity END,
+					cvss_vector             = CASE WHEN $6  <> '' THEN $6  ELSE cvss_vector END,
+					cvss_score              = CASE WHEN $7  >  0  THEN $7  ELSE cvss_score END,
+					cwe_id                  = CASE WHEN $8  <> '' THEN $8  ELSE cwe_id END,
+					taxonomy_entry          = CASE WHEN $9  <> '' THEN $9  ELSE taxonomy_entry END,
+					target_endpoint         = CASE WHEN $10 <> '' THEN $10 ELSE target_endpoint END,
+					http_method             = CASE WHEN $11 <> '' THEN $11 ELSE http_method END,
+					parameter               = CASE WHEN $12 <> '' THEN $12 ELSE parameter END,
+					vulnerable_part         = CASE WHEN $13 <> '' THEN $13 ELSE vulnerable_part END,
+					preconditions           = CASE WHEN $14 <> '' THEN $14 ELSE preconditions END,
+					triage_reason           = CASE WHEN $15 <> '' THEN $15 ELSE triage_reason END,
+					report_lang             = CASE WHEN $16 <> '' THEN $16 ELSE report_lang END
+				WHERE id = $1`,
+					f.ID,
+					cleanReport,
+					a.EvidenceVersion,
+					meta.Title,
+					meta.Severity,
+					meta.CVSSVector,
+					cvssScore,
+					meta.CWEID,
+					meta.TaxonomyEntry,
+					meta.TargetEndpoint,
+					meta.HTTPMethod,
+					meta.Parameter,
+					meta.VulnerablePart,
+					meta.Preconditions,
+					meta.MetricRationale,
+					lang,
+				)
+				if err != nil {
+					return err
+				}
+				updatedRows, err = res.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if updatedRows == 0 {
+					return nil
+				}
+				if f.NodeID != nil && *f.NodeID > 0 && (meta.Title != "" || meta.Severity != "") {
+					if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+						SET payload = payload
+							|| CASE WHEN $2 <> '' THEN jsonb_build_object('name', $2::text) ELSE '{}'::jsonb END
+							|| CASE WHEN $3 <> '' THEN jsonb_build_object('severity', $3::text) ELSE '{}'::jsonb END
+						WHERE id = $1`, *f.NodeID, meta.Title, meta.Severity); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if txErr != nil {
+				return actool.Errorf(txErr.Error()), nil
 			}
-			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, cleanReport, a.EvidenceVersion)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			if n == 0 {
+			if updatedRows == 0 {
 				return actool.Errorf(fmt.Sprintf("未找到 finding_id=%d 对应的漏洞记录(先用 report_finding 登记)", nodeID)), nil
 			}
 			return actool.Text(fmt.Sprintf("finding %d report updated (lang=%s, %d chars)", nodeID, lang, len(cleanReport))), nil
@@ -670,57 +764,92 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 	return "created"
 }
 
+const orchestrationMigrationLockKey int64 = 7337741011
+
+func (s *Server) withOrchestrationMigrationLock(ctx context.Context, fn func() error) error {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	conn, err := s.m.pg.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, orchestrationMigrationLockKey); err != nil {
+		return fmt.Errorf("orchestration migration advisory lock: %w", err)
+	}
+	defer func() {
+		if _, uerr := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, orchestrationMigrationLockKey); uerr != nil {
+			log.Printf("[migration] orchestration advisory unlock failed: %v", uerr)
+		}
+	}()
+	return fn()
+}
+
 // orchestrationToolSeeds seeds the cross-task tools into the tools table so they
 // are bindable per-agent (default: bound to nobody — opt-in for orchestration
 // agents). First-insert only, like the traffic seeds.
 func (s *Server) seedOrchestrationTools() {
-	// task-op + platform tools default-bind to the built-in Auto agent (它天生用来
-	// 操作平台)。SeedTool 首插入生效;老库已 seed 的行由 seedAutoDefaultBindings 补绑。
-	autoAgents, _ := json.Marshal([]string{"auto"})
-	for _, t := range s.orchestrationTools() {
-		schema, _ := json.Marshal(t.InputSchema())
-		bindings := autoAgents
-		if t.Name() == "bind_finding_traffic" {
-			bindings = json.RawMessage(`["reporter"]`)
+	if err := s.withOrchestrationMigrationLock(s.ctx, func() error {
+		// task-op + platform tools default-bind to the built-in Auto agent (它天生用来
+		// 操作平台)。SeedTool 首插入生效;老库已 seed 的行由 seedAutoDefaultBindings 补绑。
+		autoAgents, _ := json.Marshal([]string{"auto"})
+		for _, t := range s.orchestrationTools() {
+			schema, _ := json.Marshal(t.InputSchema())
+			bindings := autoAgents
+			if t.Name() == "bind_finding_traffic" {
+				bindings = json.RawMessage(`["reporter"]`)
+			}
+			if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings); err != nil {
+				log.Printf("[tools] seed orchestration tool %s failed: %v", t.Name(), err)
+			}
 		}
-		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
+		for _, t := range s.platformTools() {
+			schema, _ := json.Marshal(t.InputSchema())
+			if err := s.m.PG().SeedTool(t.Name(), t.Description(), schema, autoAgents); err != nil {
+				log.Printf("[tools] seed platform tool %s failed: %v", t.Name(), err)
+			}
+		}
+		s.refreshBuiltinToolSchemas()
+		s.seedAutoDefaultBindings()
+		s.seedPlannerDefaultBindings()
+		s.seedPlannerListAssetsBinding()
+		s.seedCompanyScopeRebind()
+		s.seedWorkerReadToolsUnbind() // list_facts/list_companies/list_worker_traces 从 worker 默认解绑(一次性)
+		s.seedWorkerReadbackRebind()  // 修复旧迁移误删：把 search_all_worker_traces/get_worker_trace/node_detail 补绑回 worker(一次性)
+		s.seedAutoReportFindingBinding()
+		s.unbindGoalMetDefault()
+		s.reseedGoalsPrompt()             // goals 提示词加入「抽操作约束」步 → 旧库追加一版新默认(一次性)
+		s.reseedMainAgentPrompt()         // mainagent 提示词加入「目标达成后 add_intent 反问是否建目标」(一次性)
+		s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
+		s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
+		s.seedSpecialistToolBindings()    // 补齐 5 个 CRS 专家及其新增工具（含 web_rscan）在已有 DB 上的绑定(一次性)
+		s.reseedSpecialistPrompts()       // 刷齐 5 个 CRS 专家提示词到最新代码默认(一次性)
+		s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
+		s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
+		s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
+		s.seedFindingWorkflowTools()
+		s.seedFindingAuditTools()             // 补齐 audit_finding / triage_finding 及 reporter 技能可见性(一次性)
+		s.seedTaxonomyLookupTool()            // 补齐 lookup_platform_taxonomy 工具与绑定(一次性)
+		s.seedSpecialistMaxDepthBindings()    // 补齐专家跨领域工具集与最大深度能力绑定(一次性)
+		s.seedSpecialistChainUpgradeV3()      // 补齐多跳链式非破坏验证器 forge_verify_chain_pov 绑定(一次性)
+		s.seedSpecialistFullDepthV4()         // 补齐 D1-D5 跨域补丁/云/K8s/Android 工具集与 patch_resolve_upstream_diff 绑定(一次性)
+		s.seedAndroidLabToolsV5()             // 补齐 M1-M5 Android AVD 靶机与动态测试工具集绑定(一次性)
+		s.seedDeepSkillsAndPattV6()           // 补齐 PayloadsAllTheThings 工具集与深度技能绑定(一次性)
+		s.seedBypassAndCrafterV7()            // 补齐 worker_bypass / worker_payload_crafter 工具集与联动绑定(一次性)
+		s.seedAllAgentsMaxDepthV8()           // 全量对齐 17 个内置 agent 的工具/技能/默认提示词至最大深度(一次性)
+		s.seedUpgradedAgentToolBindings()     // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
+		s.reseedBypassCrafterChainPromptsV6() // 刷齐 bypass / payload_crafter / exploit_architect 深度闭合与链接提示词(一次性)
+		s.seedChainingSpecialistV9()          // 补齐 worker_chaining 工具/技能/提示词及全量专家对齐(一次性)
+		s.seedExtensionSpecialistV10()        // 补齐 worker_extension 工具/技能/提示词与浏览器扩展能力(一次性)
+		return nil
+	}); err != nil {
+		log.Printf("[migration] orchestration startup migrations failed: %v", err)
 	}
-	for _, t := range s.platformTools() {
-		schema, _ := json.Marshal(t.InputSchema())
-		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, autoAgents)
-	}
-	s.refreshBuiltinToolSchemas()
-	s.seedAutoDefaultBindings()
-	s.seedPlannerDefaultBindings()
-	s.seedPlannerListAssetsBinding()
-	s.seedCompanyScopeRebind()
-	s.seedWorkerReadToolsUnbind() // list_facts/list_companies/list_worker_traces 从 worker 默认解绑(一次性)
-	s.seedWorkerReadbackRebind()  // 修复旧迁移误删：把 search_all_worker_traces/get_worker_trace/node_detail 补绑回 worker(一次性)
-	s.seedAutoReportFindingBinding()
-	s.unbindGoalMetDefault()
-	s.reseedGoalsPrompt()             // goals 提示词加入「抽操作约束」步 → 旧库追加一版新默认(一次性)
-	s.reseedMainAgentPrompt()         // mainagent 提示词加入「目标达成后 add_intent 反问是否建目标」(一次性)
-	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
-	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
-	s.seedSpecialistToolBindings()    // 补齐 5 个 CRS 专家及其新增工具（含 web_rscan）在已有 DB 上的绑定(一次性)
-	s.reseedSpecialistPrompts()       // 刷齐 5 个 CRS 专家提示词到最新代码默认(一次性)
-	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
-	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
-	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
-	s.seedFindingWorkflowTools()
-	s.seedFindingAuditTools()         // 补齐 audit_finding / triage_finding 及 reporter 技能可见性(一次性)
-	s.seedTaxonomyLookupTool()        // 补齐 lookup_platform_taxonomy 工具与绑定(一次性)
-	s.seedSpecialistMaxDepthBindings() // 补齐专家跨领域工具集与最大深度能力绑定(一次性)
-	s.seedSpecialistChainUpgradeV3() // 补齐多跳链式非破坏验证器 forge_verify_chain_pov 绑定(一次性)
-	s.seedSpecialistFullDepthV4()    // 补齐 D1-D5 跨域补丁/云/K8s/Android 工具集与 patch_resolve_upstream_diff 绑定(一次性)
-	s.seedAndroidLabToolsV5()        // 补齐 M1-M5 Android AVD 靶机与动态测试工具集绑定(一次性)
-	s.seedDeepSkillsAndPattV6()      // 补齐 PayloadsAllTheThings 工具集与深度技能绑定(一次性)
-	s.seedBypassAndCrafterV7()      // 补齐 worker_bypass / worker_payload_crafter 工具集与联动绑定(一次性)
-	s.seedAllAgentsMaxDepthV8()     // 全量对齐 17 个内置 agent 的工具/技能/默认提示词至最大深度(一次性)
-	s.seedUpgradedAgentToolBindings()  // 补齐 pentest / retester / web_burp_send_websocket 升级库绑定(一次性)
-	s.reseedBypassCrafterChainPromptsV6() // 刷齐 bypass / payload_crafter / exploit_architect 深度闭合与链接提示词(一次性)
-	s.seedChainingSpecialistV9()          // 补齐 worker_chaining 工具/技能/提示词及全量专家对齐(一次性)
-	s.seedExtensionSpecialistV10()        // 补齐 worker_extension 工具/技能/提示词与浏览器扩展能力(一次性)
+	InvalidateAssemblySnapshot()
 }
 
 // refreshBuiltinToolSchemas propagates code schema/description changes on the
@@ -733,20 +862,29 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
+	ok := true
 	tools := append(s.orchestrationTools(), s.platformTools()...)
 	for _, t := range tools {
 		schema, _ := json.Marshal(t.InputSchema())
 		if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
 			log.Printf("[tools] refresh %s schema failed: %v", t.Name(), err)
+			ok = false
 		}
 	}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		schema, _ := json.Marshal(sd.Schema)
 		if err := s.m.pg.RefreshToolDefaults(sd.Key, sd.Desc, schema); err != nil {
 			log.Printf("[tools] refresh %s desc failed: %v", sd.Key, err)
+			ok = false
 		}
 	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	if !ok {
+		return
+	}
+	if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+		log.Printf("[tools] set %s flag failed: %v", flag, err)
+		return
+	}
 	log.Printf("[tools] 已刷新全部 builtin/orchestration/platform 工具 schema 到代码默认(一次性)")
 }
 
@@ -757,12 +895,16 @@ func (s *Server) seedUpgradedAgentToolBindings() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
+	ok := true
 	byAgent := map[string][]string{}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if sd.Key == "web_burp_send_websocket" || containsStr(sd.Agents, "pentest") || containsStr(sd.Agents, "retester") {
 			schema, _ := json.Marshal(sd.Schema)
 			agentsJSON, _ := json.Marshal(sd.Agents)
-			_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+			if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+				log.Printf("[tools] seed %s failed: %v", sd.Key, err)
+				ok = false
+			}
 			for _, ag := range sd.Agents {
 				if ag == "pentest" || ag == "retester" || sd.Key == "web_burp_send_websocket" {
 					byAgent[ag] = append(byAgent[ag], sd.Key)
@@ -771,9 +913,14 @@ func (s *Server) seedUpgradedAgentToolBindings() {
 		}
 	}
 	for ag, keys := range byAgent {
-		_ = s.m.pg.AddAgentToToolBinding(ag, keys)
+		if err := s.m.pg.AddAgentToToolBinding(ag, keys); err != nil {
+			log.Printf("[tools] bind %s upgraded tools failed: %v", ag, err)
+			ok = false
+		}
 	}
-	_ = s.m.pg.SetSetting(flag, "true")
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
+	}
 }
 
 func containsStr(list []string, target string) bool {
@@ -812,9 +959,13 @@ func (s *Server) reseedGoalsPrompt() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
 	a, err := s.m.pg.GetAgentByKey("goals")
-	if err != nil || a == nil {
+	if err != nil {
+		log.Printf("[prompts] 查询 goals agent 失败: %v", err)
+		return
+	}
+	if a == nil {
+		_ = s.m.pg.SetSetting(flag, "true")
 		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
 	}
 	tmpl := agent.BuiltinPromptSeeds()["goals"]
@@ -822,14 +973,17 @@ func (s *Server) reseedGoalsPrompt() {
 		return
 	}
 	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	if cur, cerr := s.m.pg.CurrentPrompt(a.ID); cerr != nil {
+		log.Printf("[prompts] 读取 goals 当前提示词失败: %v", cerr)
 		return
+	} else if cur != tmpl {
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] goals 提示词重刷为新默认失败: %v", err)
+			return
+		}
+		log.Printf("[prompts] goals 提示词已追加新默认版本(加入抽操作约束步,一次性)")
 	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] goals 提示词重刷为新默认失败: %v", err)
-		return
-	}
-	log.Printf("[prompts] goals 提示词已追加新默认版本(加入抽操作约束步,一次性)")
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // reseedMainAgentPrompt 把 mainagent 提示词刷成【当前代码默认】——默认正文新增了「目标全部
@@ -842,9 +996,13 @@ func (s *Server) reseedMainAgentPrompt() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
 	a, err := s.m.pg.GetAgentByKey("mainagent")
-	if err != nil || a == nil {
+	if err != nil {
+		log.Printf("[prompts] 查询 mainagent agent 失败: %v", err)
+		return
+	}
+	if a == nil {
+		_ = s.m.pg.SetSetting(flag, "true")
 		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
 	}
 	tmpl := agent.BuiltinPromptSeeds()["mainagent"]
@@ -852,14 +1010,17 @@ func (s *Server) reseedMainAgentPrompt() {
 		return
 	}
 	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	if cur, cerr := s.m.pg.CurrentPrompt(a.ID); cerr != nil {
+		log.Printf("[prompts] 读取 mainagent 当前提示词失败: %v", cerr)
 		return
+	} else if cur != tmpl {
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] mainagent 提示词重刷为新默认失败: %v", err)
+			return
+		}
+		log.Printf("[prompts] mainagent 提示词已追加新默认版本(加入目标达成后反问建目标,一次性)")
 	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] mainagent 提示词重刷为新默认失败: %v", err)
-		return
-	}
-	log.Printf("[prompts] mainagent 提示词已追加新默认版本(加入目标达成后反问建目标,一次性)")
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // reseedPlannerPrompt 把 planner 提示词刷成【当前代码默认】——默认正文做了精简重构,并把「克制」降级为
@@ -873,9 +1034,13 @@ func (s *Server) reseedPlannerPrompt() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
 	a, err := s.m.pg.GetAgentByKey("planner")
-	if err != nil || a == nil {
+	if err != nil {
+		log.Printf("[prompts] 查询 planner agent 失败: %v", err)
+		return
+	}
+	if a == nil {
+		_ = s.m.pg.SetSetting(flag, "true")
 		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
 	}
 	tmpl := agent.BuiltinPromptSeeds()["planner"]
@@ -883,14 +1048,17 @@ func (s *Server) reseedPlannerPrompt() {
 		return
 	}
 	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	if cur, cerr := s.m.pg.CurrentPrompt(a.ID); cerr != nil {
+		log.Printf("[prompts] 读取 planner 当前提示词失败: %v", cerr)
 		return
+	} else if cur != tmpl {
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] planner 提示词重刷为新默认失败: %v", err)
+			return
+		}
+		log.Printf("[prompts] planner 提示词已追加新默认版本(精简重构+克制降级去重+深度优先+否定复核上界,一次性)")
 	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] planner 提示词重刷为新默认失败: %v", err)
-		return
-	}
-	log.Printf("[prompts] planner 提示词已追加新默认版本(精简重构+克制降级去重+深度优先+否定复核上界,一次性)")
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // reseedWorkerPrompt 把 worker 提示词刷成【当前代码默认】——默认正文 record_fact 段删掉了「否定类结论
@@ -903,9 +1071,13 @@ func (s *Server) reseedWorkerPrompt() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
 	a, err := s.m.pg.GetAgentByKey("worker")
-	if err != nil || a == nil {
+	if err != nil {
+		log.Printf("[prompts] 查询 worker agent 失败: %v", err)
+		return
+	}
+	if a == nil {
+		_ = s.m.pg.SetSetting(flag, "true")
 		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
 	}
 	tmpl := agent.BuiltinPromptSeeds()["worker"]
@@ -913,14 +1085,17 @@ func (s *Server) reseedWorkerPrompt() {
 		return
 	}
 	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	if cur, cerr := s.m.pg.CurrentPrompt(a.ID); cerr != nil {
+		log.Printf("[prompts] 读取 worker 当前提示词失败: %v", cerr)
 		return
+	} else if cur != tmpl {
+		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] worker 提示词重刷为新默认失败: %v", err)
+			return
+		}
+		log.Printf("[prompts] worker 提示词已追加新默认版本(查上下文段收敛为 list_assets/list_findings,去掉 list_facts/node_detail/asset_neighbors,一次性)")
 	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] worker 提示词重刷为新默认失败: %v", err)
-		return
-	}
-	log.Printf("[prompts] worker 提示词已追加新默认版本(查上下文段收敛为 list_assets/list_findings,去掉 list_facts/node_detail/asset_neighbors,一次性)")
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // seedSpecialistToolBindings backfills the 5 CRS specialist agent bindings and newly
@@ -931,11 +1106,11 @@ func (s *Server) seedSpecialistToolBindings() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for agentKey, toolKeys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(agentKey, toolKeys); err != nil {
 			log.Printf("[tools] 补绑专家 %s 工具失败: %v", agentKey, err)
+			ok = false
 		}
 	}
 	if err := s.m.pg.AddAgentToToolBinding("worker", []string{
@@ -956,9 +1131,14 @@ func (s *Server) seedSpecialistToolBindings() {
 		"miniapp_unpack",
 	}); err != nil {
 		log.Printf("[tools] 补绑 worker P7-P9 工具失败: %v", err)
+		ok = false
 	}
 	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"blackboard_bridge_chains"}); err != nil {
 		log.Printf("[tools] 补绑 planner blackboard_bridge_chains 失败: %v", err)
+		ok = false
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -969,8 +1149,7 @@ func (s *Server) reseedSpecialistPrompts() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	seeds := agent.BuiltinPromptSeeds()
 	for _, key := range []string{
 		"worker_recon",
@@ -982,7 +1161,12 @@ func (s *Server) reseedSpecialistPrompts() {
 		"worker_exploit_architect",
 	} {
 		a, err := s.m.pg.GetAgentByKey(key)
-		if err != nil || a == nil {
+		if err != nil {
+			log.Printf("[prompts] 查询 %s 失败: %v", key, err)
+			ok = false
+			continue
+		}
+		if a == nil {
 			continue
 		}
 		tmpl := seeds[key]
@@ -994,7 +1178,11 @@ func (s *Server) reseedSpecialistPrompts() {
 		}
 		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 			log.Printf("[prompts] %s 提示词重刷失败: %v", key, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1006,11 +1194,16 @@ func (s *Server) reseedBypassCrafterChainPromptsV6() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	ok := true
 	seeds := agent.BuiltinPromptSeeds()
 	for _, key := range agent.SpecialistAgentKeys() {
 		a, err := s.m.pg.GetAgentByKey(key)
-		if err != nil || a == nil {
+		if err != nil {
+			log.Printf("[prompts] 查询 %s 失败: %v", key, err)
+			ok = false
+			continue
+		}
+		if a == nil {
 			continue
 		}
 		tmpl := seeds[key]
@@ -1022,7 +1215,11 @@ func (s *Server) reseedBypassCrafterChainPromptsV6() {
 		}
 		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 			log.Printf("[prompts] %s v6 提示词重刷失败: %v", key, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1033,16 +1230,19 @@ func (s *Server) seedChainingSpecialistV9() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for _, sd := range agent.BuiltinToolSeeds() {
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[v9] seed tool %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 	for ak, keys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[v9] sync tools for %s failed: %v", ak, err)
+			ok = false
 		}
 	}
 	var trafficKeys []string
@@ -1051,11 +1251,20 @@ func (s *Server) seedChainingSpecialistV9() {
 	}
 	if len(trafficKeys) > 0 {
 		for _, ak := range agent.SpecialistAgentKeys() {
-			_ = s.m.pg.AddAgentToToolBinding(ak, trafficKeys)
+			if err := s.m.pg.AddAgentToToolBinding(ak, trafficKeys); err != nil {
+				log.Printf("[v9] bind traffic tools for %s failed: %v", ak, err)
+				ok = false
+			}
 		}
 	}
-	_, _ = s.m.pg.Exec(`UPDATE agents SET interactive_shell=true WHERE key='worker_chaining'`)
-	_ = s.m.pg.SeedBuiltinSkillVisibility()
+	if _, err := s.m.pg.Exec(`UPDATE agents SET interactive_shell=true WHERE key='worker_chaining'`); err != nil {
+		log.Printf("[v9] enable interactive_shell for worker_chaining failed: %v", err)
+		ok = false
+	}
+	if err := s.m.pg.SeedBuiltinSkillVisibility(); err != nil {
+		log.Printf("[v9] seed skill visibility failed: %v", err)
+		ok = false
+	}
 
 	prompts := agent.BuiltinPromptSeeds()
 	for _, key := range append([]string{"planner", "pentest", "retester"}, agent.SpecialistAgentKeys()...) {
@@ -1064,7 +1273,12 @@ func (s *Server) seedChainingSpecialistV9() {
 			continue
 		}
 		a, err := s.m.pg.GetAgentByKey(key)
-		if err != nil || a == nil {
+		if err != nil {
+			log.Printf("[v9] lookup agent %s failed: %v", key, err)
+			ok = false
+			continue
+		}
+		if a == nil {
 			continue
 		}
 		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
@@ -1072,7 +1286,11 @@ func (s *Server) seedChainingSpecialistV9() {
 		}
 		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 			log.Printf("[v9] refresh prompt for %s failed: %v", key, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1083,21 +1301,27 @@ func (s *Server) seedExtensionSpecialistV10() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for _, sd := range agent.BuiltinToolSeeds() {
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[v10] seed tool %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 	for ak, keys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[v10] sync tools for %s failed: %v", ak, err)
+			ok = false
 		}
 	}
 	extKeys := []string{"ext_browser_matrix", "ext_acquire_and_audit", "ext_dynamic_probe", "ext_craft_ipc_fuzz"}
 	for _, ak := range []string{"worker", "mainagent", "pentest", "retester", "worker_chaining", "worker_extension"} {
-		_ = s.m.pg.AddAgentToToolBinding(ak, extKeys)
+		if err := s.m.pg.AddAgentToToolBinding(ak, extKeys); err != nil {
+			log.Printf("[v10] bind ext tools for %s failed: %v", ak, err)
+			ok = false
+		}
 	}
 	var trafficKeys []string
 	for _, tm := range traffic.SeedToolMetas() {
@@ -1105,11 +1329,20 @@ func (s *Server) seedExtensionSpecialistV10() {
 	}
 	if len(trafficKeys) > 0 {
 		for _, ak := range agent.SpecialistAgentKeys() {
-			_ = s.m.pg.AddAgentToToolBinding(ak, trafficKeys)
+			if err := s.m.pg.AddAgentToToolBinding(ak, trafficKeys); err != nil {
+				log.Printf("[v10] bind traffic tools for %s failed: %v", ak, err)
+				ok = false
+			}
 		}
 	}
-	_, _ = s.m.pg.Exec(`UPDATE agents SET interactive_shell=true WHERE key='worker_extension'`)
-	_ = s.m.pg.SeedBuiltinSkillVisibility()
+	if _, err := s.m.pg.Exec(`UPDATE agents SET interactive_shell=true WHERE key='worker_extension'`); err != nil {
+		log.Printf("[v10] enable interactive_shell for worker_extension failed: %v", err)
+		ok = false
+	}
+	if err := s.m.pg.SeedBuiltinSkillVisibility(); err != nil {
+		log.Printf("[v10] seed skill visibility failed: %v", err)
+		ok = false
+	}
 
 	prompts := agent.BuiltinPromptSeeds()
 	for _, key := range append([]string{"planner", "pentest", "retester"}, agent.SpecialistAgentKeys()...) {
@@ -1118,7 +1351,12 @@ func (s *Server) seedExtensionSpecialistV10() {
 			continue
 		}
 		a, err := s.m.pg.GetAgentByKey(key)
-		if err != nil || a == nil {
+		if err != nil {
+			log.Printf("[v10] lookup agent %s failed: %v", key, err)
+			ok = false
+			continue
+		}
+		if a == nil {
 			continue
 		}
 		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
@@ -1126,7 +1364,11 @@ func (s *Server) seedExtensionSpecialistV10() {
 		}
 		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 			log.Printf("[v10] refresh prompt for %s failed: %v", key, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1155,7 +1397,6 @@ func (s *Server) upgradeReporterTriggerMessage() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 只尝试一次
 	triggers, err := s.m.pg.ListTriggersFor("reporter")
 	if err != nil {
 		log.Printf("[reporter] 读取触发器失败: %v", err)
@@ -1172,6 +1413,7 @@ func (s *Server) upgradeReporterTriggerMessage() {
 		}
 		log.Printf("[reporter] 触发消息已升级为读取并回传 evidence_version")
 	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // seedReporterAgent 预置一个「报告撰写」自定义 agent(builtin=false，可在 UI 编辑/删除)：
@@ -1208,9 +1450,12 @@ func (s *Server) seedReporterAgent() {
 		}
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
 
-	if exist, _ := s.m.pg.GetAgentByKey("reporter"); exist != nil {
+	if exist, err := s.m.pg.GetAgentByKey("reporter"); err != nil {
+		log.Printf("[reporter] 检查 agent 失败: %v", err)
+		return
+	} else if exist != nil {
+		_ = s.m.pg.SetSetting(flag, "true")
 		return // key 已被占用(用户手建过)——不覆盖
 	}
 	a, err := s.m.pg.CreateAgent("reporter", "报告撰写",
@@ -1219,14 +1464,17 @@ func (s *Server) seedReporterAgent() {
 		log.Printf("[reporter] 创建 agent 失败: %v", err)
 		return
 	}
+	ok := true
 	if err := s.m.pg.SeedPromptIfEmpty(a.ID, agent.ReporterDefaultPrompt); err != nil {
 		log.Printf("[reporter] seed prompt 失败: %v", err)
+		ok = false
 	}
 	// 触发运行策略：parallel + none —— 一漏洞一报告、多个 finding 并发各写各的。
 	// merge 必须为 none：否则(默认 all)一波 finding 会被合并成一次运行，并行就没意义。
 	// maxParallel=5：同时最多 5 个报告会话，避免瞬时太多 LLM 调用。
 	if err := s.m.pg.SetAgentTriggerBehavior("reporter", "parallel", "none", 5); err != nil {
 		log.Printf("[reporter] 设置触发运行策略失败: %v", err)
+		ok = false
 	}
 	// 绑定它需要的工具：写报告 + 读证据/执行过程/态势。
 	if err := s.m.pg.AddAgentToToolBinding("reporter", []string{
@@ -1235,6 +1483,7 @@ func (s *Server) seedReporterAgent() {
 		"get_task_graph",
 	}); err != nil {
 		log.Printf("[reporter] 绑定工具失败: %v", err)
+		ok = false
 	}
 	// 触发器：report_finding 被调用即触发（工具返回 "finding recorded: <id>" 带上 finding_id，
 	// 任务 id 也在触发消息里）。
@@ -1246,8 +1495,12 @@ func (s *Server) seedReporterAgent() {
 		ToolCallMessage: reporterToolCallMessage,
 	}); err != nil {
 		log.Printf("[reporter] 创建触发器失败: %v", err)
+		ok = false
 	}
-	log.Printf("[reporter] 已预置「报告撰写」agent + finding 触发器")
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
+		log.Printf("[reporter] 已预置「报告撰写」agent + finding 触发器")
+	}
 }
 
 // seedAutoReportFindingBinding adds "auto" to report_finding's binding ONCE so
@@ -1287,8 +1540,7 @@ func (s *Server) seedFindingAuditTools() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	auditAgents := []string{
 		"planner", "worker", "mainagent",
 		"worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_exploit_architect",
@@ -1297,17 +1549,25 @@ func (s *Server) seedFindingAuditTools() {
 	for _, ak := range auditAgents {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"audit_finding", "triage_finding"}); err != nil {
 			log.Printf("[tools] 补绑 %s audit_finding/triage_finding 失败: %v", ak, err)
+			ok = false
 		}
 	}
-	if rep, err := s.m.pg.GetAgentByKey("reporter"); err == nil && rep != nil {
+	if rep, err := s.m.pg.GetAgentByKey("reporter"); err != nil {
+		log.Printf("[reporter] 查询 agent 失败: %v", err)
+		ok = false
+	} else if rep != nil {
 		for _, skillName := range []string{
 			"pentest-verification", "pentest-output-standards", "reporting",
 			"blackgray-hunting", "business-fraud-testing", "payment-security",
 		} {
 			if _, e := s.m.pg.Exec(`INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled) VALUES($1, $2, true) ON CONFLICT (agent_id, skill_name) DO NOTHING`, rep.ID, skillName); e != nil {
 				log.Printf("[reporter] 补绑技能 %s 失败: %v", skillName, e)
+				ok = false
 			}
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1318,15 +1578,17 @@ func (s *Server) seedTaxonomyLookupTool() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if sd.Key != "lookup_platform_taxonomy" {
 			continue
 		}
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[tools] seed %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 	targetAgents := []string{
 		"planner", "worker", "mainagent",
@@ -1336,7 +1598,11 @@ func (s *Server) seedTaxonomyLookupTool() {
 	for _, ak := range targetAgents {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"lookup_platform_taxonomy"}); err != nil {
 			log.Printf("[tools] 补绑 %s lookup_platform_taxonomy 失败: %v", ak, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1347,12 +1613,15 @@ func (s *Server) seedSpecialistMaxDepthBindings() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for ak, keys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[tools] 补绑专家 %s 扩展工具失败: %v", ak, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1363,20 +1632,26 @@ func (s *Server) seedSpecialistChainUpgradeV3() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if sd.Key != "forge_verify_chain_pov" {
 			continue
 		}
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[tools] seed %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 	for _, ak := range []string{"worker", "pentest", "retester", "worker_static_research", "worker_debugger_triage", "worker_exploit_architect"} {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"forge_verify_chain_pov"}); err != nil {
 			log.Printf("[tools] 补绑 %s forge_verify_chain_pov 失败: %v", ak, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1387,25 +1662,32 @@ func (s *Server) seedSpecialistFullDepthV4() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if sd.Key != "patch_resolve_upstream_diff" {
 			continue
 		}
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[tools] seed %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 	for ak, keys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[tools] 补绑专家 %s D1-D5 工具集失败: %v", ak, err)
+			ok = false
 		}
 	}
 	for _, ak := range []string{"worker", "pentest", "mainagent", "planner"} {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"patch_resolve_upstream_diff"}); err != nil {
 			log.Printf("[tools] 补绑 %s patch_resolve_upstream_diff 失败: %v", ak, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1416,25 +1698,32 @@ func (s *Server) seedAndroidLabToolsV5() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if sd.Key != "mobile_device_manage" && sd.Key != "mobile_dynamic_crawl_and_fuzz" {
 			continue
 		}
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[tools] seed %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 	for ak, keys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[tools] 补绑专家 %s Android Lab 工具集失败: %v", ak, err)
+			ok = false
 		}
 	}
 	for _, ak := range []string{"worker", "pentest", "mainagent", "planner"} {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"mobile_device_manage", "mobile_dynamic_crawl_and_fuzz"}); err != nil {
 			log.Printf("[tools] 补绑 %s Android Lab 工具失败: %v", ak, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1445,8 +1734,7 @@ func (s *Server) seedDeepSkillsAndPattV6() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	pattKeys := []string{"payload_corpus_search", "payload_corpus_get", "payload_corpus_wordlists"}
 	isPattKey := map[string]bool{
 		"payload_corpus_search":    true,
@@ -1459,17 +1747,25 @@ func (s *Server) seedDeepSkillsAndPattV6() {
 		}
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[tools] seed %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 	for ak, keys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[tools] 补绑专家 %s PATT 工具集失败: %v", ak, err)
+			ok = false
 		}
 	}
 	for _, ak := range []string{"worker", "pentest", "retester", "mainagent", "planner"} {
 		if err := s.m.pg.AddAgentToToolBinding(ak, pattKeys); err != nil {
 			log.Printf("[tools] 补绑 %s PATT 工具失败: %v", ak, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1481,8 +1777,7 @@ func (s *Server) seedBypassAndCrafterV7() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	bcKeys := []string{"bypass_probe_oracle", "payload_craft_adaptive", "payload_transform_pipeline", "bypass_record_winning"}
 	isBCKey := map[string]bool{
 		"bypass_probe_oracle":        true,
@@ -1496,20 +1791,29 @@ func (s *Server) seedBypassAndCrafterV7() {
 		}
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[tools] seed %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 	for ak, keys := range agent.SpecialistToolKeys() {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[tools] 补绑专家 %s Bypass/Crafter 工具集失败: %v", ak, err)
+			ok = false
 		}
 	}
 	for _, ak := range []string{"worker", "pentest", "retester", "mainagent"} {
 		if err := s.m.pg.AddAgentToToolBinding(ak, bcKeys); err != nil {
 			log.Printf("[tools] 补绑 %s Bypass/Crafter 工具失败: %v", ak, err)
+			ok = false
 		}
 	}
 	if err := s.m.pg.AddAgentToToolBinding("planner", []string{"payload_craft_adaptive", "payload_transform_pipeline"}); err != nil {
 		log.Printf("[tools] 补绑 planner Crafter 只读工具失败: %v", err)
+		ok = false
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 
@@ -1520,12 +1824,14 @@ func (s *Server) seedAllAgentsMaxDepthV8() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
-
+	ok := true
 	for _, sd := range agent.BuiltinToolSeeds() {
 		schema, _ := json.Marshal(sd.Schema)
 		agentsJSON, _ := json.Marshal(sd.Agents)
-		_ = s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON)
+		if err := s.m.pg.SeedTool(sd.Key, sd.Desc, schema, agentsJSON); err != nil {
+			log.Printf("[v8] seed tool %s failed: %v", sd.Key, err)
+			ok = false
+		}
 	}
 
 	ts := agent.NewToolSet(nil, "")
@@ -1553,11 +1859,13 @@ func (s *Server) seedAllAgentsMaxDepthV8() {
 	for ak, keys := range syncBindings {
 		if err := s.m.pg.AddAgentToToolBinding(ak, keys); err != nil {
 			log.Printf("[v8] sync tools for %s failed: %v", ak, err)
+			ok = false
 		}
 	}
 	for _, ak := range []string{"worker_bypass", "worker_payload_crafter", "retester"} {
 		if err := s.m.pg.AddAgentToToolBinding(ak, []string{"audit_finding", "triage_finding", "lookup_platform_taxonomy"}); err != nil {
 			log.Printf("[v8] sync audit/taxonomy tools for %s failed: %v", ak, err)
+			ok = false
 		}
 	}
 
@@ -1569,7 +1877,12 @@ func (s *Server) seedAllAgentsMaxDepthV8() {
 			continue
 		}
 		a, err := s.m.pg.GetAgentByKey(ak)
-		if err != nil || a == nil {
+		if err != nil {
+			log.Printf("[v8] lookup agent %s failed: %v", ak, err)
+			ok = false
+			continue
+		}
+		if a == nil {
 			continue
 		}
 		if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
@@ -1577,7 +1890,11 @@ func (s *Server) seedAllAgentsMaxDepthV8() {
 		}
 		if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
 			log.Printf("[v8] refresh prompt for %s failed: %v", ak, err)
+			ok = false
 		}
+	}
+	if ok {
+		_ = s.m.pg.SetSetting(flag, "true")
 	}
 }
 

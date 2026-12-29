@@ -128,4 +128,26 @@ func TestCommitTransaction_RejectsSymlinkEscape(t *testing.T) {
 			t.Fatalf("external file via symlinked parent mutated: %q", string(got2))
 		}
 	}
+
+	// Dangling symlinked parent directory escaping projectDir must also be rejected in VFS and CommitTransaction.
+	danglingTarget := filepath.Join(outsideDir, "nonexistent_subdir")
+	danglingLink := filepath.Join(projDir, "dangling_escape")
+	if err := os.Symlink(danglingTarget, danglingLink); err == nil {
+		vfs := NewMemoryVFS(projDir)
+		if _, serr := vfs.Stat("dangling_escape/sub/file.txt"); serr == nil {
+			t.Fatal("expected VFS Stat through dangling escaping symlinked dir to fail")
+		}
+		if f, oerr := vfs.Open("dangling_escape/sub/file.txt"); oerr == nil {
+			_ = f.Close()
+			t.Fatal("expected VFS Open through dangling escaping symlinked dir to fail")
+		}
+
+		tx3, _ := tm.BeginTransaction(projDir)
+		if err := tx3.VFS.WriteFile("dangling_escape/sub/file.txt", []byte("ESCAPE"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, cerr := tm.CommitTransaction(tx3.ID, false); cerr == nil {
+			t.Fatal("expected CommitTransaction to reject dangling escaping symlinked parent")
+		}
+	}
 }

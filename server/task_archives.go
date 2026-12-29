@@ -383,13 +383,71 @@ func (s *Server) loadRestoredTask(taskID int64) {
 	if restored == nil {
 		return
 	}
+	if n, _ := restored.Store.ResetRunningIntents(); n > 0 {
+		log.Printf("[task-archive] task %s 重置 %d 个残留 running 意图为 open", id, n)
+	}
+	if s.m.dir != "" {
+		taskRoot := filepath.Join(s.m.dir, "tasks", id)
+		if fi, serr := os.Stat(taskRoot); serr == nil && fi.IsDir() {
+			_ = os.Chmod(taskRoot, os.ModeSetgid|0o770)
+			for _, sub := range []string{"shared", filepath.Join("shared", "sessions"), "artifacts"} {
+				subPath := filepath.Join(taskRoot, sub)
+				if sfi, sErr := os.Stat(subPath); sErr == nil && sfi.IsDir() {
+					_ = os.Chmod(subPath, os.ModeSetgid|0o770)
+				}
+			}
+		}
+	}
+	rt := agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore())
+	if rt != nil {
+		if s.m.dir != "" {
+			rt.SetWorkRoot(filepath.Join(s.m.dir, "tasks", id))
+		}
+		agent.RegisterTaskCapabilityWithOverrides(taskID, restored.CapabilityLevel, restored.StealthMode, restored.CapabilityOverrides)
+		if s.m.pg != nil {
+			if pp, found, perr := s.m.pg.GetTaskProgramProfile(id); perr == nil && found && pp != nil {
+				agent.RegisterTaskProgramProfile(taskID, pp)
+				agent.ConfigureProgramRPS(taskID, pp.RPS)
+			}
+		}
+		agent.RegisterTaskCredentialResolver(taskID, s)
+		rt.SetEventNotifier(restored.NotifyCRSEvent)
+		s.hydrateTaskCRSSettings(taskID)
+	}
+	if s.engine == nil {
+		return
+	}
 	lifecycle := restored.lifecycleSnapshot()
+	if isTerminalStatus(lifecycle.Status) {
+		return
+	}
+	s.engine.startDeadlineCoordinator(s.ctx, restored)
 	if lifecycle.Paused {
 		s.engine.Pause(id, agent.AbortPausedOnReload)
+		return
 	}
-	if !isTerminalStatus(lifecycle.Status) {
-		s.engine.startDeadlineCoordinator(s.ctx, restored)
+	if s.isPeakWindowActive() {
+		s.applyPeakHoldToNewTask(id)
+		return
 	}
+	if lifecycle.PeakHold {
+		if err := s.m.SetTaskPeakHold(id, false); err != nil {
+			log.Printf("[task-archive] task %s peak_hold 释放失败: %v", id, err)
+			return
+		}
+	}
+	mode := s.resumeAdmissionMode(restored)
+	queued, err := s.admitTask(restored, mode)
+	if err != nil {
+		log.Printf("[task-archive] task %s 恢复准入失败: %v", id, err)
+	} else if !queued && rt != nil {
+		authFn, oastFn := agent.BuildAPIFuzzCallbacksForTask(taskID, s.m.Assets(), restored.Store)
+		rf, ra := rt.RestoreFromCheckpoint(authFn, oastFn)
+		if rf > 0 || ra > 0 {
+			log.Printf("[crs] task %s 归档还原后从检查点恢复持续模糊测试：fuzz=%d api_fuzz=%d", id, rf, ra)
+		}
+	}
+	go s.reconcileConcurrency()
 }
 
 func (s *Server) deleteTaskArchive(job *pgdb.TaskArchive) error {

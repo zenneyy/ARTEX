@@ -31,36 +31,53 @@ const (
 	autopilotExtendDeadlineGrace = 60 * time.Second
 )
 
+func resolveAutopilotExtendWaves(pg *db.DB, t *Task, taskID int64) (waves int, unlimited bool, enabled bool) {
+	if pg == nil {
+		return defaultAutopilotExtendWaves, false, true
+	}
+	relentless := autopilotRelentlessFromPG(pg)
+	capProf := agent.EffectiveCapabilityProfile(taskID)
+	if capProf.IsUnlimited {
+		return 0, true, true
+	}
+	n, ok := settingInt(pg, settingAutopilotExtendWaves)
+	if !ok {
+		if relentless {
+			if t != nil && t.TimeoutSeconds == 0 {
+				return 0, true, true
+			}
+			return 25, false, true
+		}
+		return defaultAutopilotExtendWaves, false, true
+	}
+	if n < 0 {
+		return 0, false, false
+	}
+	if n == 0 {
+		if relentless {
+			return 0, true, true
+		}
+		return 0, false, false
+	}
+	if relentless && t != nil && t.TimeoutSeconds == 0 {
+		return n, true, true
+	}
+	return n, false, true
+}
+
 func (e *Engine) maybeExtendAutopilot(t *Task) bool {
-	if t == nil || !t.AutopilotEnabled() || e.m.pg == nil {
+	if t == nil || !t.AutopilotEnabled() || e.m == nil || e.m.pg == nil {
 		return false
 	}
 	pg := e.m.pg
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
-	waves, ok := settingInt(pg, settingAutopilotExtendWaves)
-	if !ok {
-		if autopilotRelentlessFromPG(pg) {
-			waves = 25
-		} else {
-			waves = defaultAutopilotExtendWaves
-		}
-	}
-	maxCap := 25
-	if autopilotRelentlessFromPG(pg) {
-		maxCap = 200
-	}
-	if waves <= 0 {
-		if !autopilotRelentlessFromPG(pg) || !ok {
-			return false
-		}
-		waves = maxCap
-	}
-	if waves > maxCap {
-		waves = maxCap
+	waves, unlimited, enabled := resolveAutopilotExtendWaves(pg, t, taskID)
+	if !enabled {
+		return false
 	}
 	waveKey := fmt.Sprintf("autopilot_wave_%d", taskID)
 	used, _ := settingInt(pg, waveKey)
-	if used >= waves && !(autopilotRelentlessFromPG(pg) && t.TimeoutSeconds == 0) {
+	if !unlimited && used >= waves {
 		return false
 	}
 	if dl := t.lifecycleSnapshot().DeadlineAt; dl > 0 && time.Now().Add(autopilotExtendDeadlineGrace).Unix() >= dl {
@@ -78,9 +95,18 @@ func (e *Engine) maybeExtendAutopilot(t *Task) bool {
 		}
 	}
 	var highFindings, mediumFindings, activePrimitives int
-	_ = pg.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1 AND severity IN ('critical','high')`, taskID).Scan(&highFindings)
-	_ = pg.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1 AND severity = 'medium'`, taskID).Scan(&mediumFindings)
-	_ = pg.QueryRow(`SELECT count(*) FROM task_primitives WHERE task_id=$1 AND state != 'mitigated'`, taskID).Scan(&activePrimitives)
+	if err := pg.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1 AND severity IN ('critical','high')`, taskID).Scan(&highFindings); err != nil {
+		log.Printf("[autopilot] task %d 查询高危漏洞计数失败: %v", taskID, err)
+		return false
+	}
+	if err := pg.QueryRow(`SELECT count(*) FROM findings WHERE task_id=$1 AND severity = 'medium'`, taskID).Scan(&mediumFindings); err != nil {
+		log.Printf("[autopilot] task %d 查询中危漏洞计数失败: %v", taskID, err)
+		return false
+	}
+	if err := pg.QueryRow(`SELECT count(*) FROM task_primitives WHERE task_id=$1 AND state != 'mitigated'`, taskID).Scan(&activePrimitives); err != nil {
+		log.Printf("[autopilot] task %d 查询活跃原语计数失败: %v", taskID, err)
+		return false
+	}
 
 	hasCRSWork := false
 	readyChains := 0
@@ -98,19 +124,24 @@ func (e *Engine) maybeExtendAutopilot(t *Task) bool {
 	}
 
 	var facts, findings, assets int
-	_ = pg.QueryRow(`SELECT
+	if err := pg.QueryRow(`SELECT
 	  (SELECT count(*) FROM exploration_nodes WHERE kind='fact' AND exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1)),
 	  (SELECT count(*) FROM findings WHERE task_id=$1),
-	  (SELECT count(*) FROM task_asset_links WHERE task_id=$1)`, taskID).Scan(&facts, &findings, &assets)
+	  (SELECT count(*) FROM task_asset_links WHERE task_id=$1)`, taskID).Scan(&facts, &findings, &assets); err != nil {
+		log.Printf("[autopilot] task %d 查询进度指纹失败: %v", taskID, err)
+		return false
+	}
 	markKey := fmt.Sprintf("autopilot_ext_mark_%d", taskID)
 	mark := fmt.Sprintf("f%d|n%d|a%d|p%d|c%d|i%d", facts, findings, assets, activePrimitives, readyChains, incompleteChains)
 	// Progress stall gate only fires when no untested assets, CRS daemons, ready chains, or active primitives exist.
 	if used > 0 && untested == 0 && !hasCRSWork && readyChains == 0 && activePrimitives == 0 && incompleteChains == 0 {
-		if prev, ok, _ := pg.GetSetting(markKey); ok && prev == mark {
+		if prev, prevOK, prevErr := pg.GetSetting(markKey); prevErr == nil && prevOK && prev == mark {
 			return false
 		}
 	}
-	_ = pg.SetSetting(markKey, mark)
+	if err := pg.SetSetting(markKey, mark); err != nil {
+		log.Printf("[autopilot] task %d 保存续杯进度指纹失败: %v", taskID, err)
+	}
 
 	// 续杯阶梯：每次续杯推进一层，避免反复加同一条「高危利用链」目标后又被判完成。
 	ladder := []string{
@@ -154,13 +185,21 @@ func (e *Engine) maybeExtendAutopilot(t *Task) bool {
 	if added == 0 {
 		return false
 	}
-	_ = pg.SetSetting(waveKey, fmt.Sprintf("%d", used+1))
-	_ = pg.InsertAutopilotEvent(t.ID, "extend_goals",
-		fmt.Sprintf("目标达成后续杯第 %d/%d 波：未测资产 %d，高危漏洞 %d，追加 %d 条下一层目标",
-			used+1, waves, untested, highFindings, added))
+	if err := pg.SetSetting(waveKey, fmt.Sprintf("%d", used+1)); err != nil {
+		log.Printf("[autopilot] task %d 更新续杯波次失败: %v", taskID, err)
+	}
+	waveLimitLabel := strconv.Itoa(waves)
+	if unlimited {
+		waveLimitLabel = "unlimited"
+	}
+	if err := pg.InsertAutopilotEvent(t.ID, "extend_goals",
+		fmt.Sprintf("目标达成后续杯第 %d/%s 波：未测资产 %d，高危漏洞 %d，追加 %d 条下一层目标",
+			used+1, waveLimitLabel, untested, highFindings, added)); err != nil {
+		log.Printf("[autopilot] task %d 写入续杯事件失败: %v", taskID, err)
+	}
 	t.NotifyGoal(texts)
-	log.Printf("[autopilot] task %d 目标达成 → 续杯第 %d/%d 波（未测资产 %d，高危 %d，新增目标 %d 条）",
-		taskID, used+1, waves, untested, highFindings, added)
+	log.Printf("[autopilot] task %d 目标达成 → 续杯第 %d/%s 波（未测资产 %d，高危 %d，新增目标 %d 条）",
+		taskID, used+1, waveLimitLabel, untested, highFindings, added)
 	return true
 }
 
@@ -202,18 +241,35 @@ func autopilotIntentMaxHoursFromPG(pg interface {
 	return n
 }
 
-// autopilotExtendWavesFromPG 读续杯波次上限（默认 10，0=关闭）。
+// autopilotExtendWavesFromPG 读续杯波次上限（默认 10，0=关闭/不限由 relentless 决定）。
 func autopilotExtendWavesFromPG(pg *db.DB) int {
+	if pg == nil {
+		return defaultAutopilotExtendWaves
+	}
 	if n, ok := settingInt(pg, settingAutopilotExtendWaves); ok {
-		if n < 0 {
+		if n <= 0 {
 			return 0
-		}
-		if n > 50 {
-			return 50
 		}
 		return n
 	}
 	return defaultAutopilotExtendWaves
+}
+
+// cleanupAutopilotTaskSettings removes per-task autopilot_wave_* and autopilot_ext_mark_*
+// settings keys when a task is permanently deleted.
+func cleanupAutopilotTaskSettings(pg *db.DB, taskID string) {
+	if pg == nil {
+		return
+	}
+	tid, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+	if err != nil || tid <= 0 {
+		return
+	}
+	waveKey := fmt.Sprintf("autopilot_wave_%d", tid)
+	markKey := fmt.Sprintf("autopilot_ext_mark_%d", tid)
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key IN ($1, $2)`, waveKey, markKey); err != nil {
+		log.Printf("[autopilot] task %d 清理 settings (%s/%s) 失败: %v", tid, waveKey, markKey, err)
+	}
 }
 
 // autopilotExtendWave 读当前已用波次（供管理面/调试）。

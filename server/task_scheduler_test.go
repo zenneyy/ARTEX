@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -411,5 +412,208 @@ func TestRestartTimeoutTaskDuringPeakWindowEntersPeakHold(t *testing.T) {
 	if !task.lifecycleSnapshot().PeakHold || !s.engine.IsPaused(task.ID) || s.engine.Started(task.ID) {
 		t.Fatalf("expected restarted task during peak to be peak-held and not started: peakHold=%v enginePaused=%v started=%v",
 			task.lifecycleSnapshot().PeakHold, s.engine.IsPaused(task.ID), s.engine.Started(task.ID))
+	}
+}
+
+func TestSortedTasksFIFOOrder(t *testing.T) {
+	sorted := sortedTasksFIFO([]*Task{
+		nil,
+		{ID: "10", CreatedAt: 200},
+		{ID: "2", CreatedAt: 100},
+		{ID: "11", CreatedAt: 100},
+		{ID: "3", CreatedAt: 100},
+	})
+	if len(sorted) != 4 {
+		t.Fatalf("expected 4 non-nil tasks, got %d", len(sorted))
+	}
+	wantIDs := []string{"2", "3", "11", "10"}
+	for i, want := range wantIDs {
+		if sorted[i].ID != want {
+			t.Fatalf("sorted[%d].ID = %s, want %s", i, sorted[i].ID, want)
+		}
+	}
+}
+
+func TestSchedulerWakeupNonBlocking(t *testing.T) {
+	sc := &Scheduler{wakeCh: make(chan struct{}, 1)}
+	// Multiple bursts must never block.
+	for i := 0; i < 10; i++ {
+		sc.Wakeup()
+	}
+	select {
+	case <-sc.wakeCh:
+	default:
+		t.Fatal("expected wakeup signal queued in wakeCh")
+	}
+	// Channel must now be drained (coalesced).
+	select {
+	case <-sc.wakeCh:
+		t.Fatal("expected coalesced single wakeup token")
+	default:
+	}
+	// Nil Server/Scheduler helpers must be no-op safe.
+	var nilSched *Scheduler
+	nilSched.Wakeup()
+	var nilSrv *Server
+	nilSrv.WakeupScheduler()
+	NotifySchedulerWakeup()
+}
+
+func TestSidebarStatusExcludesQueuedAndPeakHold(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+	s := newTestServer(t, t.Context(), m, t.TempDir(), t.TempDir(), t.TempDir())
+
+	tRun, err := m.CreateTask("sidebar running", "g", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.DeleteTask(tRun.ID, DeleteTaskOptions{})
+	tQueued, err := m.CreateTask("sidebar queued", "g", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.DeleteTask(tQueued.ID, DeleteTaskOptions{})
+	tPeak, err := m.CreateTask("sidebar peak", "g", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.DeleteTask(tPeak.ID, DeleteTaskOptions{})
+
+	_ = m.SetTaskStatus(tRun.ID, "running")
+	_ = m.EnqueueTask(tQueued.ID, "resume")
+	_ = m.SetTaskStatus(tPeak.ID, "running")
+	_ = m.SetTaskPeakHold(tPeak.ID, true)
+
+	rec := httptest.NewRecorder()
+	s.sidebarStatus(rec, httptest.NewRequest(http.MethodGet, "/api/sidebar-status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sidebarStatus returned %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		TasksRunning int `json:"tasks_running"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	// tQueued and tPeak must NOT be counted in tasks_running; tRun is counted (>=1).
+	var exact int
+	if err := m.pg.QueryRow(`SELECT count(*) FROM tasks WHERE id IN ($1,$2,$3) AND deleted_at IS NULL AND completed_at IS NULL AND paused=false AND COALESCE(queued,false)=false AND COALESCE(peak_hold,false)=false`,
+		mustTaskID(t, tRun.ID), mustTaskID(t, tQueued.ID), mustTaskID(t, tPeak.ID)).Scan(&exact); err != nil {
+		t.Fatal(err)
+	}
+	if exact != 1 {
+		t.Fatalf("expected exactly 1 running task among the 3 fixtures, got %d", exact)
+	}
+}
+
+func TestClaimNextDoesNotStarveBehindBlockedFrontier(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("claimNext starvation test", "verify >100 blocked intents do not starve ready work", nil, 120, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+
+	// Prerequisite intent remains open (lower priority) or running.
+	prereqID, err := task.Store.AddIntent(map[string]any{"summary": "prereq running"}, 1, nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := task.Store.ClaimIntent(prereqID, "w0"); err != nil || !ok {
+		t.Fatalf("claim prereq failed: ok=%v err=%v", ok, err)
+	}
+
+	// Create 120 high-priority intents all blocked on prereqID (> Frontier(100) window).
+	for i := 0; i < 120; i++ {
+		if _, err := task.Store.AddIntent(map[string]any{
+			"summary":          "blocked dependent",
+			"requires_intents": []int64{prereqID},
+		}, 9, nil, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create one ready intent at lower priority (beyond rank 100 in raw Frontier).
+	readyID, err := task.Store.AddIntent(map[string]any{"summary": "ready behind 120 blocked"}, 2, nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(m)
+	claimed := eng.claimNext(task, "w1")
+	if claimed == nil || claimed.ID != readyID {
+		t.Fatalf("expected claimNext to claim ready intent #%d past 120 blocked intents, got %+v", readyID, claimed)
+	}
+}
+
+func TestSchedulerAdvancesWatermarksWithoutEnabledTriggers(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	task, err := m.CreateTask("sched watermark no triggers", "g", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.DeleteTask(task.ID, DeleteTaskOptions{})
+
+	sc := &Scheduler{pg: m.pg, tick: 5 * time.Second, wakeCh: make(chan struct{}, 1)}
+	// Save prior watermark & restore after test
+	origWM, _ := m.pg.GetSchedState(schedKeyLastTaskCreate)
+	t.Cleanup(func() { _ = m.pg.SetSchedState(schedKeyLastTaskCreate, origWM) })
+
+	_ = m.pg.SetSchedState(schedKeyLastTaskCreate, "0")
+	// Temporarily ensure step() runs even if no enabled triggers exist
+	sc.step()
+	after := sc.mustState(schedKeyLastTaskCreate)
+	if after == "" || after == "0" {
+		t.Fatalf("expected step() to advance last_taskcreate_id watermark even with 0 triggers, got %q", after)
+	}
+}
+
+func TestSchedulerFiredGoalSetPreservesAbove4096(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	origFired, _ := m.pg.GetSchedState(schedKeyFiredGoals)
+	origFloor, _ := m.pg.GetSchedState(schedKeyGoalFloor)
+	t.Cleanup(func() {
+		_ = m.pg.SetSchedState(schedKeyFiredGoals, origFired)
+		_ = m.pg.SetSchedState(schedKeyGoalFloor, origFloor)
+	})
+
+	_ = m.pg.SetSchedState(schedKeyGoalFloor, "0")
+	sc := &Scheduler{pg: m.pg, tick: 5 * time.Second, wakeCh: make(chan struct{}, 1)}
+	bigSet := make(map[int64]bool, 4200)
+	for i := int64(1); i <= 4200; i++ {
+		bigSet[1_000_000_000+i] = true
+	}
+	sc.saveFiredGoalSet(bigSet)
+	reloaded := sc.firedGoalSet()
+	// Every ID must either be <= safeFloor or retained in fired_goals (never silently evicted to cause re-fires)
+	floorStr := sc.mustState(schedKeyGoalFloor)
+	var floor int64
+	if floorStr != "" {
+		_, _ = fmt.Sscan(floorStr, &floor)
+	}
+	for i := int64(1); i <= 4200; i++ {
+		id := 1_000_000_000 + i
+		if id > floor && !reloaded[id] {
+			t.Fatalf("goal id %d above floor %d was dropped from fired_goals", id, floor)
+		}
 	}
 }

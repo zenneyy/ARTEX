@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -250,5 +251,57 @@ VALUES('new',500,?,'GET','/','http://'||?||'/',200,'text/plain',1,1,'')`, host, 
 	_ = tr.DB().QueryRow(`SELECT count(*) FROM exchanges WHERE id='new'`).Scan(&n)
 	if n != 1 {
 		t.Fatalf("post-cutoff row deleted n=%d", n)
+	}
+}
+
+func TestValidTaskStagingDirRejectsSymlinks(t *testing.T) {
+	dataDir := t.TempDir()
+	outside := t.TempDir()
+	stagingParent := filepath.Join(dataDir, ".delete-staging")
+	if err := os.MkdirAll(stagingParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	symChild := filepath.Join(stagingParent, "task-88-sym")
+	if err := os.Symlink(outside, symChild); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if validTaskStagingDir(dataDir, symChild) {
+		t.Fatalf("symlink child inside .delete-staging should be rejected: %s", symChild)
+	}
+
+	// Symlinked .delete-staging parent must also be rejected.
+	dataDir2 := t.TempDir()
+	symParent := filepath.Join(dataDir2, ".delete-staging")
+	if err := os.Symlink(outside, symParent); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if validTaskStagingDir(dataDir2, filepath.Join(symParent, "task-99-abc")) {
+		t.Fatalf("symlinked .delete-staging directory should be rejected")
+	}
+}
+
+func TestRecoverTaskFileStagingCheckedPreservesOnError(t *testing.T) {
+	dataDir := t.TempDir()
+	taskDir := filepath.Join(dataDir, "tasks", "88")
+	if err := os.MkdirAll(taskDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(taskDir, "keep.txt"), []byte("1"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stage, err := stageTaskFiles(dataDir, "88", 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dbDown := errors.New("postgres connection lost")
+	n, recErr := recoverTaskFileStagingChecked(dataDir, func(string) (bool, error) {
+		return false, dbDown
+	})
+	if n != 0 || !errors.Is(recErr, dbDown) {
+		t.Fatalf("expected error preservation: n=%d err=%v", n, recErr)
+	}
+	if _, statErr := os.Stat(stage.stageDir); statErr != nil {
+		t.Fatalf("staging directory should be preserved on lookup error: %v", statErr)
 	}
 }

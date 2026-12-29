@@ -23,19 +23,23 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/docpreview"
 	"github.com/Autumn-27/artex/sandbox"
+	"golang.org/x/sync/singleflight"
 )
 
-// 证据附件限额（v0.5.0）。默认"样本策略"：worker 只保存证明性样本，全量
-// 数据留在任务工作目录、不随报告分发。限额防的是误存全量 PII/超大文件。
-const (
-	maxArtifactFileBytes = 20 << 20  // 单文件 20MB
-	maxTaskArtifactCount = 300       // 每任务最多 300 个（实战任务证据量常超 100）
-	maxTaskArtifactBytes = 500 << 20 // 每任务总量 500MB
+// 证据附件单文件默认上限（v0.5.0）；每任务件数与总字节配额由 db.DB.ArtifactQuota()
+// 从 settings（artifact_max_count / artifact_max_bytes）动态读取。
+const maxArtifactFileBytes = db.ArtifactMaxFileBytesDefault
+
+var (
+	thumbFlight     singleflight.Group
+	imageMagickOnce sync.Once
+	imageMagickBin  string
 )
 
 // artifactKindByExt 按扩展名推断附件类型（报告里分区展示用）。
@@ -51,14 +55,26 @@ func artifactKindByExt(name string) (kind, mime string) {
 		return "image", "image/webp"
 	case ".json":
 		return "data", "application/json"
+	case ".jsonl", ".ndjson":
+		return "data", "application/x-ndjson"
 	case ".csv":
 		return "spreadsheet", "text/csv"
+	case ".tsv":
+		return "spreadsheet", "text/tab-separated-values"
 	case ".txt", ".log":
 		return "log", "text/plain"
 	case ".html", ".htm":
 		return "html", "text/html"
 	case ".xml":
 		return "data", "application/xml"
+	case ".pcap", ".pcapng":
+		return "data", "application/vnd.tcpdump.pcap"
+	case ".apk":
+		return "data", "application/vnd.android.package-archive"
+	case ".zip":
+		return "data", "application/zip"
+	case ".gz":
+		return "data", "application/gzip"
 	case ".pdf":
 		return "pdf", "application/pdf"
 	case ".doc":
@@ -124,19 +140,58 @@ func resolveArtifactPath(taskRoot, runDir, relPath string) (string, error) {
 	if filepath.IsAbs(clean) {
 		return "", fmt.Errorf("path 必须是相对路径（相对 runDir 或任务根）")
 	}
-	abs := filepath.Join(runDir, clean)
-	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = resolved
+	root, err := filepath.EvalSymlinks(taskRoot)
+	if err != nil {
+		return "", fmt.Errorf("taskRoot 解析失败：%w", err)
 	}
-	root := taskRoot
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		root = resolved
+	abs, err := filepath.EvalSymlinks(filepath.Join(runDir, clean))
+	if err != nil {
+		return "", fmt.Errorf("path 解析失败：%w", err)
 	}
 	rel, err := filepath.Rel(root, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("path 超出任务目录范围")
 	}
 	return abs, nil
+}
+
+// resolveArtifactStoragePath resolves a persisted storage_path relative to dataDir
+// and enforces canonical EvalSymlinks + filepath.Rel confinement within dataDir.
+func resolveArtifactStoragePath(dataDir, storage string) (string, error) {
+	if strings.TrimSpace(dataDir) == "" || strings.TrimSpace(storage) == "" {
+		return "", fmt.Errorf("artifact storage path is empty")
+	}
+	relStorage := filepath.Clean(filepath.FromSlash(strings.TrimSpace(storage)))
+	if filepath.IsAbs(relStorage) || relStorage == "." || relStorage == ".." || strings.HasPrefix(relStorage, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("invalid artifact storage path")
+	}
+	root, err := filepath.EvalSymlinks(dataDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve data dir: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(filepath.Join(root, relStorage))
+	if err != nil {
+		return "", fmt.Errorf("resolve artifact path: %w", err)
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("artifact path escapes data dir")
+	}
+	return resolved, nil
+}
+
+func (s *Server) resolveStoredArtifactPath(storage string) (string, error) {
+	if s == nil || s.m == nil {
+		return "", fmt.Errorf("server manager unavailable")
+	}
+	return resolveArtifactStoragePath(s.m.dir, storage)
+}
+
+func (s *Server) serverCtx() context.Context {
+	if s != nil && s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
 }
 
 // RecordArtifact 把任务工作目录里的一个文件登记为证据附件：校验路径边界与
@@ -227,23 +282,59 @@ func (s *Server) deleteTaskArtifact(w http.ResponseWriter, r *http.Request) {
 // 在容器 cwd=/app、data=/app/data 时永远删不到文件。删除失败只记日志：
 // DB 行已删、配额已释放，不能因为清理 sidecar 失败把接口变成 500。
 func (s *Server) removeTaskArtifactFiles(taskID string, aid int64, storage string) {
-	if s == nil || s.m == nil {
+	if s == nil || s.m == nil || strings.TrimSpace(s.m.dir) == "" {
 		return
 	}
-	base := filepath.Join(s.m.dir, filepath.FromSlash(storage))
-	root := filepath.Clean(s.m.dir)
-	clean := filepath.Clean(base)
-	if root != "" && !strings.HasPrefix(clean, root+string(os.PathSeparator)) {
+	root, err := filepath.EvalSymlinks(s.m.dir)
+	if err != nil {
+		log.Printf("[artifacts] 无法解析 data 目录（DB 已删）storage=%s: %v", storage, err)
+		return
+	}
+	relStorage := filepath.Clean(filepath.FromSlash(strings.TrimSpace(storage)))
+	if relStorage == "" || filepath.IsAbs(relStorage) || relStorage == "." || relStorage == ".." || strings.HasPrefix(relStorage, ".."+string(filepath.Separator)) {
+		log.Printf("[artifacts] 拒绝删除 data 目录外文件（DB 已删）storage=%s", storage)
+		return
+	}
+	clean := filepath.Join(root, relStorage)
+	if rel, rerr := filepath.Rel(root, clean); rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		log.Printf("[artifacts] 拒绝删除 data 目录外文件（DB 已删）storage=%s", storage)
 		return
 	}
 	for _, path := range []string{clean, clean + ".thumb.jpg"} {
+		info, lerr := os.Lstat(path)
+		if os.IsNotExist(lerr) {
+			continue
+		}
+		if lerr != nil {
+			log.Printf("[artifacts] 检查附件文件失败（DB 已删）path=%s: %v", path, lerr)
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			log.Printf("[artifacts] 拒绝删除符号链接附件（DB 已删）path=%s", path)
+			continue
+		}
+		parentResolved, perr := filepath.EvalSymlinks(filepath.Dir(path))
+		if perr != nil {
+			log.Printf("[artifacts] 拒绝删除未解析父目录附件（DB 已删）path=%s: %v", path, perr)
+			continue
+		}
+		if rel, rerr := filepath.Rel(root, parentResolved); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			log.Printf("[artifacts] 拒绝删除越界目录附件（DB 已删）path=%s", path)
+			continue
+		}
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			log.Printf("[artifacts] 附件文件删除失败（DB 已删）path=%s: %v", path, err)
 		}
 	}
-	if err := os.RemoveAll(s.previewDir(taskID, aid)); err != nil {
-		log.Printf("[artifacts] 附件预览目录删除失败（DB 已删）task=%s id=%d: %v", taskID, aid, err)
+	previewPath := s.previewDir(taskID, aid)
+	if pInfo, lerr := os.Lstat(previewPath); lerr == nil && pInfo.Mode()&os.ModeSymlink == 0 {
+		if resolved, rerr := filepath.EvalSymlinks(previewPath); rerr == nil {
+			if rel, relErr := filepath.Rel(root, resolved); relErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if err := os.RemoveAll(resolved); err != nil {
+					log.Printf("[artifacts] 附件预览目录删除失败（DB 已删）task=%s id=%d: %v", taskID, aid, err)
+				}
+			}
+		}
 	}
 }
 
@@ -313,8 +404,13 @@ func (s *Server) serveTaskArtifact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "artifact not found")
 		return
 	}
-	abs := filepath.Join(s.m.dir, a.Storage)
-	if _, err := os.Stat(abs); err != nil {
+	abs, err := s.resolveStoredArtifactPath(a.Storage)
+	if err != nil {
+		writeErr(w, 404, "attachment file missing")
+		return
+	}
+	st, err := os.Stat(abs)
+	if err != nil || !st.Mode().IsRegular() {
 		writeErr(w, 404, "attachment file missing")
 		return
 	}
@@ -322,10 +418,17 @@ func (s *Server) serveTaskArtifact(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", sandboxedArtifactCSP)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 
-	// MIME 可能为空（历史登记/扫描补登记），此时按 kind 判断——否则图片会被
-	// 当成普通文件走 attachment，浏览器直接报错（v0.4.16 修复）。
+	// MIME 可能为空（历史登记/扫描补登记），此时按扩展名推断并兜底 octet-stream——
+	// 否则图片会被当成普通文件走 attachment 或空 Content-Type 触发 nosniff 拦截。
 	// 但 SVG/HTML/XML 属于主动内容载体，绝不允许 inline 渲染，强制 attachment 下载。
-	mimeBase := strings.ToLower(strings.TrimSpace(strings.SplitN(a.Mime, ";", 2)[0]))
+	mimeType := strings.TrimSpace(a.Mime)
+	if mimeType == "" {
+		_, mimeType = artifactKindByExt(a.Name)
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	mimeBase := strings.ToLower(strings.TrimSpace(strings.SplitN(mimeType, ";", 2)[0]))
 	ext := strings.ToLower(filepath.Ext(a.Name))
 	forceAttachment := strings.Contains(mimeBase, "svg") ||
 		strings.Contains(mimeBase, "html") ||
@@ -337,77 +440,129 @@ func (s *Server) serveTaskArtifact(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case isImage && q.Get("thumb") != "":
 		thumb := abs + ".thumb.jpg"
-		if _, err := os.Stat(thumb); err != nil {
-			if err := writeThumbnail(abs, thumb, 480); err != nil {
-				// 缩略图生成失败退回原图，至少能显示。
-				w.Header().Set("Content-Type", a.Mime)
-				w.Header().Set("Cache-Control", "private, max-age=300")
-				http.ServeFile(w, r, abs)
+		if st, err := os.Stat(thumb); err != nil || st.Size() <= 0 {
+			ch := thumbFlight.DoChan(thumb, func() (any, error) {
+				if st, err := os.Stat(thumb); err == nil && st.Size() > 0 {
+					return nil, nil
+				}
+				return nil, writeThumbnailCtx(s.serverCtx(), abs, thumb, 480)
+			})
+			select {
+			case <-r.Context().Done():
 				return
+			case res := <-ch:
+				if res.Err != nil {
+					// 缩略图生成失败退回原图，至少能显示。
+					w.Header().Set("Content-Type", mimeType)
+					w.Header().Set("Cache-Control", "private, max-age=300")
+					http.ServeFile(w, r, abs)
+					return
+				}
 			}
 		}
 		w.Header().Set("Content-Type", "image/jpeg")
 		w.Header().Set("Cache-Control", "private, max-age=3600")
 		http.ServeFile(w, r, thumb)
 	case isImage && q.Get("download") == "":
-		w.Header().Set("Content-Type", a.Mime)
+		w.Header().Set("Content-Type", mimeType)
 		w.Header().Set("Content-Disposition", "inline")
 		w.Header().Set("Cache-Control", "private, max-age=600")
 		http.ServeFile(w, r, abs)
 	default:
-		w.Header().Set("Content-Type", a.Mime)
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+		w.Header().Set("Content-Type", mimeType)
 		w.Header().Set("Content-Disposition", attachmentDisposition(sanitizeArtifactName(a.Name)))
 		http.ServeFile(w, r, abs)
 	}
 }
 
-// writeThumbnail 生成 JPEG 缩略图（长边 maxEdge），写磁盘缓存。
+func writeThumbnail(src, dst string, maxEdge int) error {
+	return writeThumbnailCtx(context.Background(), src, dst, maxEdge)
+}
+
+// writeThumbnailCtx 生成 JPEG 缩略图（长边 maxEdge），通过临时文件原子落盘。
 // 优先调用 ImageMagick（4K 大图毫秒级；Go 逐像素缩放会慢到请求超时——
 // 实测 3072x4096 图单张 1–2s，前端并发加载 6–12 张时大量失败，v0.4.16 修复）。
 // ImageMagick 不可用或失败时回退到纯 Go 实现。
-func writeThumbnail(src, dst string, maxEdge int) error {
+func writeThumbnailCtx(ctx context.Context, src, dst string, maxEdge int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	tmpFile, err := os.CreateTemp(filepath.Dir(dst), ".thumb-*.jpg")
+	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	_ = tmpFile.Close()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if bin := findImageMagick(); bin != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		if _, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+		execCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		_, execErr := sandbox.RunToolExec(execCtx, sandbox.ExecRequest{
 			Program: bin,
 			Args: []string{
 				src,
 				"-auto-orient",
 				"-resize", fmt.Sprintf("%dx%d>", maxEdge, maxEdge),
 				"-quality", "82",
-				dst,
+				tmp,
 			},
 			WorkingDir: filepath.Dir(dst),
 			Timeout:    20 * time.Second,
-		}); err == nil {
-			if st, err := os.Stat(dst); err == nil && st.Size() > 0 {
+		})
+		cancel()
+		if execErr == nil {
+			if st, statErr := os.Stat(tmp); statErr == nil && st.Size() > 0 {
+				if err := os.Rename(tmp, dst); err != nil {
+					return err
+				}
+				cleanupTmp = false
 				return nil
 			}
 		}
-		_ = os.Remove(dst)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		_ = os.Remove(tmp)
 	}
-	return writeThumbnailGo(src, dst, maxEdge)
+	if err := writeThumbnailGo(src, tmp, maxEdge); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	cleanupTmp = false
+	return nil
 }
 
-// findImageMagick 返回可用的 ImageMagick 命令路径（空 = 不可用）。
+// findImageMagick 返回可用的 ImageMagick 命令路径（空 = 不可用，进程级缓存）。
 // 必须校验 -version 输出：Windows 自带的 convert.exe 是磁盘转换工具，
 // 名字相同但绝不是 ImageMagick（误用有破坏磁盘的风险）。
 func findImageMagick() string {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	for _, name := range []string{"magick", "convert"} {
-		out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
-			Program: name,
-			Args:    []string{"-version"},
-			Timeout: 5 * time.Second,
-		})
-		if err != nil || !strings.Contains(string(out), "ImageMagick") {
-			continue
+	imageMagickOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, name := range []string{"magick", "convert"} {
+			out, err := sandbox.RunToolExec(ctx, sandbox.ExecRequest{
+				Program: name,
+				Args:    []string{"-version"},
+				Timeout: 5 * time.Second,
+			})
+			if err != nil || !strings.Contains(string(out), "ImageMagick") {
+				continue
+			}
+			imageMagickBin = name
+			return
 		}
-		return name
-	}
-	return ""
+	})
+	return imageMagickBin
 }
 
 // writeThumbnailGo 是纯 Go 回退实现（双线性缩放）。
@@ -505,41 +660,68 @@ func (s *Server) exportTaskArtifacts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "该任务没有证据附件")
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="task-%s-artifacts.zip"`, taskID))
+	w.Header().Set("Content-Disposition", attachmentDisposition(fmt.Sprintf("task-%s-artifacts.zip", sanitizeArtifactName(taskID))))
 	zw := zip.NewWriter(w)
 	defer zw.Close()
 	manifest := make([]map[string]any, 0, len(list))
 	seen := map[string]int{}
 	for _, a := range list {
-		abs := filepath.Join(s.m.dir, a.Storage)
-		data, err := os.ReadFile(abs)
-		if err != nil {
-			continue // 文件丢失的登记跳过，manifest 里如实缺席
-		}
-		name := a.Name
-		if n := seen[name]; n > 0 {
-			ext := filepath.Ext(name)
-			name = strings.TrimSuffix(name, ext) + fmt.Sprintf("-%d", n+1) + ext
-		}
-		seen[a.Name]++
-		fw, err := zw.Create("artifacts/" + name)
-		if err != nil {
+		abs, rerr := s.resolveStoredArtifactPath(a.Storage)
+		if rerr != nil {
 			continue
 		}
-		_, _ = fw.Write(data)
+		f, ferr := os.Open(abs)
+		if ferr != nil {
+			continue // 文件丢失的登记跳过，manifest 里如实缺席
+		}
+		st, serr := f.Stat()
+		if serr != nil || !st.Mode().IsRegular() {
+			_ = f.Close()
+			continue
+		}
+		baseName := sanitizeArtifactName(a.Name)
+		name := baseName
+		if n := seen[baseName]; n > 0 {
+			ext := filepath.Ext(baseName)
+			name = strings.TrimSuffix(baseName, ext) + fmt.Sprintf("-%d", n+1) + ext
+		}
+		seen[baseName]++
+		fw, cerr := zw.Create("artifacts/" + name)
+		if cerr != nil {
+			_ = f.Close()
+			return
+		}
+		_, copyErr := io.Copy(fw, f)
+		_ = f.Close()
+		if copyErr != nil {
+			return
+		}
+		mimeType := strings.TrimSpace(a.Mime)
+		if mimeType == "" {
+			_, mimeType = artifactKindByExt(a.Name)
+		}
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
 		manifest = append(manifest, map[string]any{
 			"id": a.ID, "finding_id": a.FindingID, "file": "artifacts/" + name, "name": a.Name, "kind": a.Kind,
-			"mime": a.Mime, "size_bytes": a.SizeBytes, "sha256": a.SHA256,
+			"mime": mimeType, "size_bytes": a.SizeBytes, "sha256": a.SHA256,
 			"source_url": a.SourceURL, "note": a.Note,
 			"created_at": a.CreatedAt.Format(time.RFC3339),
 		})
 	}
+	maxCount, maxBytes := pg.ArtifactQuota()
 	mf, _ := json.MarshalIndent(map[string]any{
 		"task_id":     taskID,
 		"exported_at": time.Now().UTC().Format(time.RFC3339),
-		"policy":      "证据政策（v0.4.34）：第一方递交官方，附件一律明文保真、不打码不脱敏；大数据集可整份保存（上限 300 件/500MB），超限优先保留关键样本与清单。",
-		"artifacts":   manifest,
+		"quota": map[string]any{
+			"max_count": maxCount,
+			"max_bytes": maxBytes,
+		},
+		"policy":    fmt.Sprintf("证据政策（v0.4.34）：第一方递交官方，附件一律明文保真、不打码不脱敏；大数据集可整份保存（当前上限 %d 件/%dMB），超限优先保留关键样本与清单。", maxCount, maxBytes/(1<<20)),
+		"artifacts": manifest,
 	}, "", "  ")
 	if fw, err := zw.Create("manifest.json"); err == nil {
 		_, _ = fw.Write(mf)
@@ -551,7 +733,11 @@ func (s *Server) artifactImageData(a *db.TaskArtifact) ([]byte, bool) {
 	if a == nil || a.Kind != "image" {
 		return nil, false
 	}
-	data, err := os.ReadFile(filepath.Join(s.m.dir, a.Storage))
+	abs, err := s.resolveStoredArtifactPath(a.Storage)
+	if err != nil {
+		return nil, false
+	}
+	data, err := os.ReadFile(abs)
 	if err != nil {
 		return nil, false
 	}
@@ -688,7 +874,8 @@ func (s *Server) scanTaskArtifactDir(taskID string) (added, skipped, truncated i
 		case ".png", ".jpg", ".jpeg", ".gif", ".webp",
 			".pdf", ".doc", ".docx", ".odt", ".rtf",
 			".xls", ".xlsx", ".ods", ".csv",
-			".ppt", ".pptx", ".odp":
+			".ppt", ".pptx", ".odp",
+			".json", ".jsonl", ".xml", ".pcap", ".txt", ".log", ".apk", ".zip":
 		default:
 			return nil
 		}

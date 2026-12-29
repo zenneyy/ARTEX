@@ -94,12 +94,12 @@ func (s *Server) planReviewEnsure(w http.ResponseWriter, r *http.Request, create
 		writeInternalError(w, "api", err)
 		return
 	}
-	if create && isTerminalStatus(t.Status) {
+	if create && isTerminalStatus(t.lifecycleSnapshot().Status) {
 		writeErr(w, http.StatusConflict, "任务已结束，不能再开启规划纠偏；如需继续请先恢复任务")
 		return
 	}
 	if c == nil && create {
-		if s.chatAgentRef() == nil {
+		if s.resolveChatAgent(&db.Conversation{AgentKey: planReviewAgentKey}) == nil {
 			writeErr(w, http.StatusServiceUnavailable, s.chatUnavailableReason())
 			return
 		}

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
@@ -17,6 +19,7 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
+	"golang.org/x/sync/singleflight"
 )
 
 type taskAgentBundle struct {
@@ -149,7 +152,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
 	if r.pin > 0 {
-		if prov, cfg, ok := r.s.providerForProfile(r.pin); ok {
+		if prov, cfg, ok := r.s.providerForAgentProfile(effKey, r.pin); ok {
 			sel.provider, sel.retry = prov, cfg.Retry
 			return sel, nil
 		}
@@ -163,7 +166,7 @@ func (r *taskLLMRuntime) currentFor(ctx context.Context) (taskLLMSelection, erro
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
-		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
+		prov, cfg, ok := r.s.providerForAgentProfile(effKey, sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
 		}
@@ -207,7 +210,7 @@ func (r *taskLLMRuntime) activeCfgFor(agentKey string) (agent.Config, bool) {
 		return cfg, true
 	}
 	if len(pt.LLMProfileIDs) > 0 && pt.ActiveLLMProfileID != nil {
-		if _, cfg, ok := r.s.providerForProfile(*pt.ActiveLLMProfileID); ok {
+		if _, cfg, ok := r.s.providerForAgentProfile(agentKey, *pt.ActiveLLMProfileID); ok {
 			return cfg, true
 		}
 	}
@@ -628,132 +631,198 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	return true
 }
 
+type taskAgentCoord struct {
+	sf  singleflight.Group
+	gen atomic.Uint64
+}
+
+var taskAgentCoords sync.Map // *Server -> *taskAgentCoord
+
+func (s *Server) taskAgentCoord() *taskAgentCoord {
+	if s == nil {
+		return nil
+	}
+	if v, ok := taskAgentCoords.Load(s); ok {
+		return v.(*taskAgentCoord)
+	}
+	coord := &taskAgentCoord{}
+	actual, _ := taskAgentCoords.LoadOrStore(s, coord)
+	return actual.(*taskAgentCoord)
+}
+
 func (s *Server) invalidateTaskAgents() {
+	if coord := s.taskAgentCoord(); coord != nil {
+		coord.gen.Add(1)
+	}
 	s.taskAgentMu.Lock()
 	s.taskAgents = map[string]*taskAgentBundle{}
 	s.taskAgentMu.Unlock()
 }
 
 func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
-	if tid, err := strconv.ParseInt(t.ID, 10, 64); err == nil && tid > 0 {
-		s.hydrateTaskCRSSettings(tid)
-	}
 	s.taskAgentMu.Lock()
-	defer s.taskAgentMu.Unlock()
 	if bundle := s.taskAgents[t.ID]; bundle != nil {
+		s.taskAgentMu.Unlock()
 		return bundle
 	}
-	goalRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "goals"}
-	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
-	workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
-	mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
-	var programProfile *db.ProgramProfile
-	authBlock := ""
-	if s.m != nil && s.m.PG() != nil {
-		if p, found, err := s.m.PG().GetTaskProgramProfile(t.ID); err == nil && found {
-			programProfile = p
+	s.taskAgentMu.Unlock()
+
+	coord := s.taskAgentCoord()
+	startGen := coord.gen.Load()
+	sfKey := fmt.Sprintf("%s#%d", t.ID, startGen)
+	var egressSnap *TaskEgressSnapshot
+
+	val, _, _ := coord.sf.Do(sfKey, func() (any, error) {
+		s.taskAgentMu.Lock()
+		if existing := s.taskAgents[t.ID]; existing != nil {
+			s.taskAgentMu.Unlock()
+			return existing, nil
 		}
-		if id64, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-			if creds, cerr := s.m.PG().ListTaskCredentials(context.Background(), id64); cerr == nil && len(creds) > 0 {
-				authBlock = taskCredentialsPromptBlock(creds)
+		s.taskAgentMu.Unlock()
+
+		tid, tidErr := strconv.ParseInt(t.ID, 10, 64)
+		if tidErr == nil && tid > 0 {
+			s.hydrateTaskCRSSettings(tid)
+		} else {
+			tid = 0
+		}
+
+		goalRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "goals"}
+		plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
+		workerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "worker"}
+		mainRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "mainagent"}
+		var programProfile *db.ProgramProfile
+		authBlock := ""
+		if s.m != nil && s.m.PG() != nil {
+			if p, found, err := s.m.PG().GetTaskProgramProfile(t.ID); err == nil && found {
+				programProfile = p
 			}
-			if authBlock == "" {
-				if pgTask, err2 := s.m.PG().GetTask(id64); err2 == nil && pgTask != nil && pgTask.AuthConfig != nil && pgTask.AuthConfig.Enabled {
-					authBlock = pgTask.AuthConfig.PromptBlock()
+			if tid > 0 {
+				if creds, cerr := s.m.PG().ListTaskCredentials(context.Background(), tid); cerr == nil && len(creds) > 0 {
+					authBlock = taskCredentialsPromptBlock(creds)
+				}
+				if authBlock == "" {
+					if pgTask, err2 := s.m.PG().GetTask(tid); err2 == nil && pgTask != nil && pgTask.AuthConfig != nil && pgTask.AuthConfig.Enabled {
+						authBlock = pgTask.AuthConfig.PromptBlock()
+					}
 				}
 			}
 		}
-	}
-	tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
-	window := workerRuntime.CompactionWindow()
-	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
-	wk.SetFindingRecorder(s.evidenceStore())
-	wk.SetFindingAuditor(s.m.pg)
-	wk.SetArtifactRecorder(s)
-	wk.SetPrimitiveStore(s.m.PrimitiveStore())
-	wk.SetProgramProfile(programProfile)
-	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
-	wk.SetCompactionWindowForRole(workerRuntime.CompactionWindowFor)
-	wk.SetNonStreaming(workerRuntime.nonStreaming) // 按任务当前激活 profile 的流式开关(每轮读)
-	wk.SetNonStreamingForRole(workerRuntime.nonStreamingFor)
-	wk.SetVision(workerRuntime.vision)
-	wk.SetVisionForRole(workerRuntime.visionFor)
-	wk.SetMaxTokens(workerRuntime.maxTokens)       // 同上,输出上限也跟随当前激活 profile
-	wk.SetMaxTokensForRole(workerRuntime.maxTokensFor)
-	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
-	wk.SetBudgetResolver(func(agentKey string) (int, time.Duration) {
-		if strings.TrimSpace(agentKey) == "" {
-			agentKey = "worker"
+		tx := transcript.NewStore(filepath.Join(s.m.dir, "transcripts"))
+		authProxy := s.m.AuthenticatedProxyAddrForTask(tid)
+		workerProxy, workerCA := s.m.ProxyAddr(), s.m.ProxyCACert()
+		plannerProxy, plannerCA := s.m.ProxyAddr(), s.m.ProxyCACert()
+		mainProxy, mainCA := s.m.ProxyAddr(), s.m.ProxyCACert()
+
+		window := workerRuntime.CompactionWindow()
+		wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
+		wk.SetFindingRecorder(s.evidenceStore())
+		wk.SetFindingAuditor(s.m.pg)
+		wk.SetArtifactRecorder(s)
+		wk.SetPrimitiveStore(s.m.PrimitiveStore())
+		wk.SetProgramProfile(programProfile)
+		wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
+		wk.SetCompactionWindowForRole(workerRuntime.CompactionWindowFor)
+		wk.SetNonStreaming(workerRuntime.nonStreaming) // 按任务当前激活 profile 的流式开关(每轮读)
+		wk.SetNonStreamingForRole(workerRuntime.nonStreamingFor)
+		wk.SetVision(workerRuntime.vision)
+		wk.SetVisionForRole(workerRuntime.visionFor)
+		wk.SetMaxTokens(workerRuntime.maxTokens) // 同上,输出上限也跟随当前激活 profile
+		wk.SetMaxTokensForRole(workerRuntime.maxTokensFor)
+		wk.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
+		wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
+		wk.SetBudgetResolver(func(agentKey string) (int, time.Duration) {
+			if strings.TrimSpace(agentKey) == "" {
+				agentKey = "worker"
+			}
+			return s.agentMaxTurns(agentKey), time.Duration(s.agentRunSeconds(agentKey)) * time.Second
+		})
+		wk.SetProxy(workerProxy, workerCA)
+		wk.SetProxyAuth(authProxy)
+		wk.SetWebSearch(s.webSearchFor("worker"))
+		wk.SetWebSearchForRole(s.webSearchFor)
+		wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
+		wk.SetTaskAuthBlock(authBlock)
+		wk.SetTaskCredentialResolver(s)
+
+		pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
+		pl.SetFindingRecorder(s.evidenceStore())
+		pl.SetFindingAuditor(s.m.pg)
+		pl.SetEnrich(s.m.Enrich())
+		pl.SetPrimitiveStore(s.m.PrimitiveStore())
+		pl.SetProgramProfile(programProfile)
+		pl.SetTaskAuthBlock(authBlock)
+		pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
+		pl.SetNonStreaming(plannerRuntime.nonStreaming)
+		pl.SetVision(plannerRuntime.vision)
+		pl.SetMaxTokens(plannerRuntime.maxTokens)
+		pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
+		pl.SetRunTimeout(time.Duration(s.agentRunSeconds("planner")) * time.Second)
+		pl.SetBudgetResolver(func() (int, time.Duration) {
+			return s.agentMaxTurns("planner"), time.Duration(s.agentRunSeconds("planner")) * time.Second
+		})
+		pl.SetKillWork(s.engine.KillWork)
+		pl.SetSteerWork(s.engine.SteerWork)
+		pl.SetProxy(plannerProxy, plannerCA)
+		pl.SetProxyAuth(authProxy)
+		pl.SetWebSearch(s.webSearchFor("planner"))
+		pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
+		// cold-digest §7: 冷节点后台压缩。引擎经权威解析器实际驱动的就是这套 per-task planner
+		// (agentsForTask),Compactor 必须接在这里。走任务路由的 planner provider(§4:与 agent
+		// 同模型,随任务 LLM 链解析),压缩用 Complete 一次性生成 body。
+		compactorRuntime := plannerRuntime
+		if pin := s.m.CompactorProfileID(); pin > 0 {
+			compactorRuntime = &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner", pin: pin}
 		}
-		return s.agentMaxTurns(agentKey), time.Duration(s.agentRunSeconds(agentKey)) * time.Second
+		pl.SetCompactor(agent.NewCompactor(compactorRuntime, "task-router").SetDynamicConfig(s.m.CompactionSettings))
+
+		main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
+		main.SetFindingRecorder(s.evidenceStore())
+		main.SetFindingAuditor(s.m.pg)
+		main.SetArtifactRecorder(s)
+		main.SetTaskCredentialResolver(s)
+		main.SetEnrich(s.m.Enrich())
+		main.SetPrimitiveStore(s.m.PrimitiveStore())
+		main.SetProgramProfile(programProfile)
+		main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
+		main.SetNonStreaming(mainRuntime.nonStreaming)
+		main.SetVision(mainRuntime.vision)
+		main.SetMaxTokens(mainRuntime.maxTokens)
+		main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
+		main.SetProxy(mainProxy, mainCA)
+		main.SetProxyAuth(authProxy)
+		main.SetWebSearch(s.webSearchFor("mainagent"))
+		main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
+		if t.Guard != nil {
+			pl.SetHooks(t.Guard.Hooks())
+			pl.SetAttributions(t.Guard.AttributionStats)
+			main.SetHooks(t.Guard.Hooks())
+			main.SetAttributions(t.Guard.AttributionStats)
+		}
+		bundle := &taskAgentBundle{
+			runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
+			mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+		}
+		egressSnap = s.captureTaskEgress(workerProxy, workerCA, plannerProxy, plannerCA, mainProxy, mainCA)
+
+		s.taskAgentMu.Lock()
+		if existing := s.taskAgents[t.ID]; existing != nil {
+			s.taskAgentMu.Unlock()
+			return existing, nil
+		}
+		if coord.gen.Load() == startGen {
+			if s.taskAgents == nil {
+				s.taskAgents = map[string]*taskAgentBundle{}
+			}
+			s.taskAgents[t.ID] = bundle
+		}
+		s.taskAgentMu.Unlock()
+		return bundle, nil
 	})
-	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	wk.SetProxyAuth(s.m.AuthenticatedProxyAddr())
-	wk.SetWebSearch(s.webSearchFor("worker"))
-	wk.SetWebSearchForRole(s.webSearchFor)
-	wk.SetConstraintInject(s.constraintInjectWorker) // 操作约束注入 worker(可配置,默认开)
-	wk.SetTaskAuthBlock(authBlock)
-	wk.SetTaskCredentialResolver(s)
-	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
-	pl.SetFindingRecorder(s.evidenceStore())
-	pl.SetFindingAuditor(s.m.pg)
-	pl.SetEnrich(s.m.Enrich())
-	pl.SetPrimitiveStore(s.m.PrimitiveStore())
-	pl.SetProgramProfile(programProfile)
-	pl.SetTaskAuthBlock(authBlock)
-	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
-	pl.SetNonStreaming(plannerRuntime.nonStreaming)
-	pl.SetVision(plannerRuntime.vision)
-	pl.SetMaxTokens(plannerRuntime.maxTokens)
-	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	pl.SetRunTimeout(time.Duration(s.agentRunSeconds("planner")) * time.Second)
-	pl.SetBudgetResolver(func() (int, time.Duration) {
-		return s.agentMaxTurns("planner"), time.Duration(s.agentRunSeconds("planner")) * time.Second
-	})
-	pl.SetKillWork(s.engine.KillWork)
-	pl.SetSteerWork(s.engine.SteerWork)
-	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	pl.SetProxyAuth(s.m.AuthenticatedProxyAddr())
-	pl.SetWebSearch(s.webSearchFor("planner"))
-	pl.SetConstraintInject(s.constraintInjectPlanner) // 操作约束注入 planner(可配置,默认开)
-	// cold-digest §7: 冷节点后台压缩。引擎经权威解析器实际驱动的就是这套 per-task planner
-	// (agentsForTask),Compactor 必须接在这里。走任务路由的 planner provider(§4:与 agent
-	// 同模型,随任务 LLM 链解析),压缩用 Complete 一次性生成 body。
-	compactorRuntime := plannerRuntime
-	if pin := s.m.CompactorProfileID(); pin > 0 {
-		compactorRuntime = &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner", pin: pin}
+	if egressSnap != nil {
+		s.persistTaskEgress(t, egressSnap)
 	}
-	pl.SetCompactor(agent.NewCompactor(compactorRuntime, "task-router").SetDynamicConfig(s.m.CompactionSettings))
-	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
-	main.SetFindingRecorder(s.evidenceStore())
-	main.SetFindingAuditor(s.m.pg)
-	main.SetArtifactRecorder(s)
-	main.SetTaskCredentialResolver(s)
-	main.SetEnrich(s.m.Enrich())
-	main.SetPrimitiveStore(s.m.PrimitiveStore())
-	main.SetProgramProfile(programProfile)
-	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
-	main.SetNonStreaming(mainRuntime.nonStreaming)
-	main.SetVision(mainRuntime.vision)
-	main.SetMaxTokens(mainRuntime.maxTokens)
-	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // 实验功能:noa 上下文压缩(平台级开关,每 run 读)
-	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
-	main.SetProxyAuth(s.m.AuthenticatedProxyAddr())
-	main.SetWebSearch(s.webSearchFor("mainagent"))
-	main.SetSteerWork(s.engine.SteerWork) // steer_work：人对运行中 work 实时纠偏
-	if t.Guard != nil {
-		pl.SetHooks(t.Guard.Hooks())
-		pl.SetAttributions(t.Guard.AttributionStats)
-		main.SetHooks(t.Guard.Hooks())
-		main.SetAttributions(t.Guard.AttributionStats)
-	}
-	bundle := &taskAgentBundle{
-		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
-	}
-	s.taskAgents[t.ID] = bundle
-	return bundle
+	return val.(*taskAgentBundle)
 }
 
 func (s *Server) syncTaskLLMState(pt *db.Task) {

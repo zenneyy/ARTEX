@@ -4,13 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/norma/skill"
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
@@ -654,22 +652,44 @@ func (s *Server) promptChainTools(pg *db.DB, a *db.Agent) (promptChainTools, err
 
 func (s *Server) promptChainMCP(pg *db.DB, a *db.Agent) ([]promptChainMCP, error) {
 	visibleIDs, _ := pg.AgentVisible(a.ID, "mcp")
+	if strings.HasPrefix(a.Key, "worker_") {
+		if base, berr := pg.GetAgentByKey("worker"); berr == nil && base != nil {
+			if baseIDs, merr := pg.AgentVisible(base.ID, "mcp"); merr == nil && len(baseIDs) > 0 {
+				seenID := make(map[int64]bool, len(visibleIDs)+len(baseIDs))
+				merged := make([]int64, 0, len(visibleIDs)+len(baseIDs))
+				for _, id := range visibleIDs {
+					if !seenID[id] {
+						seenID[id] = true
+						merged = append(merged, id)
+					}
+				}
+				for _, id := range baseIDs {
+					if !seenID[id] {
+						seenID[id] = true
+						merged = append(merged, id)
+					}
+				}
+				visibleIDs = merged
+			}
+		}
+	}
 	visible := map[int64]bool{}
 	for _, id := range visibleIDs {
 		visible[id] = true
 	}
 	viewSkills, _ := pg.AgentSkillNames(a.ID)
-	byDir := map[string]skill.Skill{}
-	if reg, err := skill.LoadDir(s.skillDir); err == nil && reg != nil {
-		for _, sk := range reg.List() {
-			if sk.Dir != "" {
-				byDir[filepath.Base(sk.Dir)] = sk
+	if len(viewSkills) == 0 && strings.HasPrefix(a.Key, "worker_") {
+		if base, berr := pg.GetAgentByKey("worker"); berr == nil && base != nil {
+			if baseSkills, serr := pg.AgentSkillNames(base.ID); serr == nil {
+				viewSkills = baseSkills
 			}
 		}
 	}
+	viewSkills = filterSkillNames(viewSkills)
+	snap := loadSkillsSnapshot(s.skillDir)
 	gated := map[string]string{}
 	for _, name := range viewSkills {
-		sk, ok := byDir[name]
+		sk, ok := snap.byDir[name]
 		if !ok {
 			continue
 		}
@@ -720,6 +740,14 @@ func (s *Server) promptChainMCP(pg *db.DB, a *db.Agent) ([]promptChainMCP, error
 
 func (s *Server) promptChainSkills(pg *db.DB, a *db.Agent) []promptChainSkill {
 	names, _ := pg.AgentSkillNames(a.ID)
+	if len(names) == 0 && strings.HasPrefix(a.Key, "worker_") {
+		if base, berr := pg.GetAgentByKey("worker"); berr == nil && base != nil {
+			if baseSkills, serr := pg.AgentSkillNames(base.ID); serr == nil {
+				names = baseSkills
+			}
+		}
+	}
+	names = filterSkillNames(names)
 	out := make([]promptChainSkill, 0, len(names))
 	if len(names) == 0 {
 		return out
@@ -728,18 +756,11 @@ func (s *Server) promptChainSkills(pg *db.DB, a *db.Agent) []promptChainSkill {
 	if sib := agent.GetSkillIndexBlock(); sib != nil {
 		block = sib(a.Key)
 	}
-	byDir := map[string]skill.Skill{}
-	if reg, err := skill.LoadDir(s.skillDir); err == nil && reg != nil {
-		for _, sk := range reg.List() {
-			if sk.Dir != "" {
-				byDir[filepath.Base(sk.Dir)] = sk
-			}
-		}
-	}
+	snap := loadSkillsSnapshot(s.skillDir)
 	for _, name := range names {
 		desc := ""
 		mcps := []string{}
-		if sk, ok := byDir[name]; ok {
+		if sk, ok := snap.byDir[name]; ok {
 			// 数据层给全文（TrimSpace），不再切首句+120 字；展示层自己决定怎么省略。
 			desc = strings.TrimSpace(sk.Description)
 			if sk.MCPs != nil {

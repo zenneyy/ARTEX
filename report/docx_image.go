@@ -63,24 +63,31 @@ func (d *Docx) Image(data []byte, caption string) bool {
 	}
 	d.images = append(d.images, img)
 
+	docPrName := fmt.Sprintf("图%d", img.seq)
+	captionFmt := "图 %d：%s"
+	if d.lang == "en" {
+		docPrName = fmt.Sprintf("Figure %d", img.seq)
+		captionFmt = "Figure %d: %s"
+	}
+
 	// 图片段落：居中、清首行缩进、行距 auto（exact 会裁图）。
 	fmt.Fprintf(&d.buf,
 		`<w:p><w:pPr><w:spacing w:before="120" w:after="60" w:line="240" w:lineRule="auto"/><w:ind w:firstLine="0"/><w:jc w:val="center"/></w:pPr>`+
 			`<w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0">`+
-			`<wp:extent cx="%d" cy="%d"/><wp:docPr id="%d" name="图%d" descr="%s"/>`+
+			`<wp:extent cx="%d" cy="%d"/><wp:docPr id="%d" name="%s" descr="%s"/>`+
 			`<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">`+
 			`<pic:pic><pic:nvPicPr><pic:cNvPr id="%d" name="%s"/><pic:cNvPicPr/></pic:nvPicPr>`+
 			`<pic:blipFill><a:blip r:embed="%s"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>`+
 			`<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="%d" cy="%d"/></a:xfrm>`+
 			`<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>`+
 			`</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`,
-		img.cx, img.cy, img.seq, img.seq, esc(caption), img.seq, esc(img.name), img.rid, img.cx, img.cy)
+		img.cx, img.cy, img.seq, docPrName, esc(caption), img.seq, esc(img.name), img.rid, img.cx, img.cy)
 	if caption != "" {
 		// 图注：居中、10.5pt（五号）、28 磅行距。
 		fmt.Fprintf(&d.buf,
 			`<w:p><w:pPr><w:spacing w:before="0" w:after="120" w:line="560" w:lineRule="exact"/><w:ind w:firstLine="0"/><w:jc w:val="center"/></w:pPr>`+
-				`<w:r><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t xml:space="preserve">图 %d：%s</w:t></w:r></w:p>`,
-			n, esc(caption))
+				`<w:r><w:rPr><w:sz w:val="21"/><w:szCs w:val="21"/></w:rPr><w:t xml:space="preserve">%s</w:t></w:r></w:p>`,
+			fmt.Sprintf(captionFmt, n, esc(caption)))
 	}
 	return true
 }

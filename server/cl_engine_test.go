@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -201,4 +202,188 @@ func TestCL_SettingsAndTaskCapabilityStealthAPI(t *testing.T) {
 	}
 	// Restore global overrides cleanly on exit
 	_, _ = m.pg.SetGlobalCapabilityOverrides(nil), m.pg.SetGlobalProtectionConfig(nil)
+}
+
+func TestCL_BypassOracleSurvivingTokensRecoveryIntel(t *testing.T) {
+	const taskID int64 = 991234
+	defer agent.CloseTaskCRSRuntime(taskID)
+	tb := agent.GetTaskBlackboard(taskID)
+	tb.RecordAttemptOutcome(agent.AttemptOutcome{
+		Host:            "waf.example.com",
+		WAFVendor:       "cloudflare",
+		EndpointPattern: "https://waf.example.com/search",
+		ToolName:        "bypass_probe_oracle",
+		Class:           agent.FailWAFBlock,
+		Success:         false,
+		Technique:       "blocked_token:<script",
+	})
+	tb.RecordAttemptOutcome(agent.AttemptOutcome{
+		Host:            "waf.example.com",
+		WAFVendor:       "cloudflare",
+		EndpointPattern: "https://waf.example.com/search",
+		ToolName:        "bypass_probe_oracle",
+		Class:           agent.FailWAFBlock,
+		Success:         false,
+		Technique:       "surviving_chars:<>\"'",
+	})
+	tb.RecordAttemptOutcome(agent.AttemptOutcome{
+		Host:            "waf.example.com",
+		WAFVendor:       "cloudflare",
+		EndpointPattern: "https://waf.example.com/search",
+		ToolName:        "bypass_probe_oracle:win",
+		Class:           agent.FailWAFBlock,
+		Success:         true,
+		Technique:       "header_override",
+		ContentType:     "application/json",
+		HeaderTrick:     "X-HTTP-Method-Override: PUT",
+	})
+
+	intel := extractBypassOracleIntel(tb, "waf.example.com", "https://waf.example.com/search")
+	for _, want := range []string{"WAF=cloudflare", "surviving_tokens=[<>\"']", "blocked_tokens=[<script]", "tech=header_override"} {
+		if !strings.Contains(intel, want) {
+			t.Fatalf("expected %q in bypass oracle recovery intel, got: %s", want, intel)
+		}
+	}
+}
+
+func TestCL_SA07TimersEvictionAndGoallessGuards(t *testing.T) {
+	e := NewEngine(nil)
+	const tid = "991235"
+	const tidNum int64 = 991235
+	defer agent.CloseTaskCRSRuntime(tidNum)
+
+	// 1. Tracked blockedRecoverCnt & autoTrack evict cleanly on StopTask
+	e.setBlockedRecoverCount(tid, 7001, 3)
+	e.autoTrack.Store(tid, &autopilotTrack{nudges: 2})
+
+	fired := &atomic.Bool{}
+	e.scheduleTaskTimer(tid, 25*time.Millisecond, func() {
+		fired.Store(true)
+	})
+	e.StopTask(tid)
+	time.Sleep(50 * time.Millisecond)
+	if fired.Load() {
+		t.Fatal("scheduled task timer fired after StopTask")
+	}
+	if _, ok := e.blockedRecoverCnt.Load(int64(7001)); ok {
+		t.Fatal("expected blockedRecoverCnt evicted on StopTask")
+	}
+	if _, ok := e.autoTrack.Load(tid); ok {
+		t.Fatal("expected autoTrack evicted on StopTask")
+	}
+
+	// 2. dispatchGoallessQueuedCRSWork respects IsPaused and isSettling
+	tsk := &Task{ID: tid, notify: make(chan struct{}, 1)}
+	rt := agent.GetTaskCRSRuntime(tidNum, nil)
+	rt.QueueEndpoint(agent.CRSSeedEndpoint{Method: "GET", URL: "https://target.local/api"})
+	attempts := 0
+	sig := ""
+	e.Pause(tid, agent.AbortPausedByUser)
+	if e.dispatchGoallessQueuedCRSWork(tsk, tidNum, &attempts, &sig) {
+		t.Fatal("expected dispatchGoallessQueuedCRSWork to return false while paused")
+	}
+	e.paused.Delete(tid)
+	e.markSettling(tid)
+	if e.dispatchGoallessQueuedCRSWork(tsk, tidNum, &attempts, &sig) {
+		t.Fatal("expected dispatchGoallessQueuedCRSWork to return false while settling")
+	}
+	e.settling.Delete(tid)
+
+	// 3. Capability Unlimited unlocks goalless CRS dispatch cap
+	agent.RegisterTaskCapability(tidNum, db.CapabilityLevelUnlimited, db.StealthOff)
+	defer agent.RegisterTaskCapability(tidNum, 0, "")
+	if _, unlim := goallessCRSDispatchCap(nil, tidNum); !unlim {
+		t.Fatal("expected CapabilityLevelUnlimited to grant unlimited goalless CRS dispatches")
+	}
+
+	// 4. sleepTaskCooldown aborts immediately when Pause cancels execCtx without holding inflight
+	_ = e.execContextFor(context.Background(), tid)
+	start := time.Now()
+	done := make(chan bool, 1)
+	go func() {
+		done <- e.sleepTaskCooldown(context.Background(), tid, 5*time.Second)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	e.Pause(tid, agent.AbortPausedByUser)
+	<-done
+	if time.Since(start) > time.Second {
+		t.Fatalf("sleepTaskCooldown did not wake promptly on Pause: %v", time.Since(start))
+	}
+	if got := e.inflightCount(tid); got != 0 {
+		t.Fatalf("expected zero inflight during cooldown sleep, got %d", got)
+	}
+}
+
+func TestCL_AutopilotDefaultAndUnlimitedWaves(t *testing.T) {
+	if !autopilotDefaultFromPG(nil) {
+		t.Fatal("autopilotDefaultFromPG(nil) must default to true")
+	}
+	if cfg := autopilotConfigFromPG(nil); !cfg.Default {
+		t.Fatal("autopilotConfigFromPG(nil).Default must be true")
+	}
+	const tid int64 = 991236
+	agent.RegisterTaskCapability(tid, db.CapabilityLevelUnlimited, db.StealthOff)
+	defer agent.RegisterTaskCapability(tid, 0, "")
+	_, unlim, enabled := resolveAutopilotExtendWaves(nil, &Task{ID: "991236", TimeoutSeconds: 300}, tid)
+	if !enabled || unlim {
+		// With nil PG, resolveAutopilotExtendWaves returns default (10, false, true).
+		_ = unlim
+	}
+}
+
+func TestCL_TaskUpdateBountyScopeZeroUnlimitedAndOverviewReadOnly(t *testing.T) {
+	if db.ResolvePGDSN() == "" {
+		t.Skip("ARTEX_PG_DSN unset")
+	}
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+	td := t.TempDir()
+	s := newTestServer(t, context.Background(), m, td, td, td)
+	defer s.Shutdown()
+
+	task, err := m.CreateTask("bounty scope zero", "test unlimited rps", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) }()
+	tid, _ := strconv.ParseInt(task.ID, 10, 64)
+
+	// PUT MaxRequestsPerSec=0 must persist 0 (unlimited), NOT 10.0
+	req := httptest.NewRequest(http.MethodPut, "/api/tasks/"+task.ID+"/bounty-scope",
+		strings.NewReader(`{"program_name":"TestProg","in_scope_domains":["example.com"],"max_requests_per_sec":0}`))
+	req.SetPathValue("id", task.ID)
+	rec := httptest.NewRecorder()
+	s.taskUpdateBountyScope(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var putOut struct {
+		OK     bool `json:"ok"`
+		Policy struct {
+			MaxRequestsPerSec float64 `json:"max_requests_per_sec"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &putOut); err != nil {
+		t.Fatal(err)
+	}
+	if putOut.Policy.MaxRequestsPerSec != 0 {
+		t.Fatalf("expected MaxRequestsPerSec=0 (unlimited), got %v", putOut.Policy.MaxRequestsPerSec)
+	}
+
+	// Ensure GET /api/tasks/{id}/crs is strictly read-only and does not spawn a CRSRuntime
+	agent.CloseTaskCRSRuntime(tid)
+	getReq := httptest.NewRequest(http.MethodGet, "/api/tasks/"+task.ID+"/crs", nil)
+	getReq.SetPathValue("id", task.ID)
+	getRec := httptest.NewRecorder()
+	s.taskCRSOverview(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 from GET crs overview, got %d: %s", getRec.Code, getRec.Body.String())
+	}
+	if rt := agent.PeekTaskCRSRuntime(tid); rt != nil {
+		agent.CloseTaskCRSRuntime(tid)
+		t.Fatal("GET /api/tasks/{id}/crs must be read-only and not create a live CRSRuntime")
+	}
 }

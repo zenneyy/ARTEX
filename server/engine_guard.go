@@ -29,7 +29,7 @@ const (
 	// repeatTracker, and task-level USD/token budgets provide the real safety rails without
 	// prematurely terminating deep cached-context reasoning sessions.
 	defaultIntentBudgetTokens = 0
-	minIntentBudgetTokens     = 500_000
+	minIntentBudgetTokens     = 0
 	maxIntentBudgetTokens     = 100_000_000
 )
 
@@ -52,11 +52,15 @@ func intentBudgetFromPG(pg *db.DB) intentBudgetConfig {
 		if n <= 0 {
 			c.Tokens = 0
 		} else {
-			c.Tokens = int64(clampInt(n, minIntentBudgetTokens, maxIntentBudgetTokens))
+			c.Tokens = int64(n)
 		}
 	}
 	if n, ok := settingInt(pg, settingIntentBudgetMinutes); ok {
-		c.Minutes = clampInt(n, 0, 240)
+		if n <= 0 {
+			c.Minutes = 0
+		} else {
+			c.Minutes = n
+		}
 	}
 	if v, ok, err := pg.GetSetting(settingIntentBudgetMode); err == nil && ok {
 		c.HardMode = strings.TrimSpace(v) == "hard"

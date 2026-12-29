@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 import (
 	"context"
@@ -132,6 +132,10 @@ func (s *Server) generateArtifactPreview(id int64) {
 	if pg == nil {
 		return
 	}
+	ctx := s.serverCtx()
+	if ctx.Err() != nil {
+		return
+	}
 	a, err := pg.GetTaskArtifact(id)
 	if err != nil || a == nil {
 		return
@@ -144,10 +148,18 @@ func (s *Server) generateArtifactPreview(id int64) {
 		_ = pg.SetTaskArtifactPreview(id, "skipped", 0, "本任务预览图总量已达上限（100MB），可清理后重试")
 		return
 	}
-	src := filepath.Join(s.m.dir, a.Storage)
-	outDir := s.previewDir(a.TaskID, id)
-	pages, err := docpreview.Generate(context.Background(), src, outDir, maxPreviewPages)
+	src, err := s.resolveStoredArtifactPath(a.Storage)
 	if err != nil {
+		_ = pg.SetTaskArtifactPreview(id, "failed", 0, err.Error())
+		return
+	}
+	outDir := s.previewDir(a.TaskID, id)
+	pages, err := docpreview.Generate(ctx, src, outDir, maxPreviewPages)
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			// 进程正在关闭，保持 pending 以便下次启动恢复。
+			return
+		}
 		state, msg := "failed", err.Error()
 		if errors.Is(err, docpreview.ErrSofficeMissing) || errors.Is(err, docpreview.ErrPdftoppmMissing) {
 			state = "skipped"
@@ -207,7 +219,11 @@ func (s *Server) serveArtifactPreview(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "preview not ready")
 		return
 	}
-	file := filepath.Join(s.previewDir(taskID, aid), fmt.Sprintf("page-%d.jpg", page))
+	file, err := resolveArtifactStoragePath(s.m.dir, filepath.ToSlash(filepath.Join("tasks", taskID, "artifacts", "previews", strconv.FormatInt(aid, 10), fmt.Sprintf("page-%d.jpg", page))))
+	if err != nil {
+		writeErr(w, 404, "preview file missing")
+		return
+	}
 	if st, err := os.Stat(file); err != nil || !st.Mode().IsRegular() {
 		writeErr(w, 404, "preview file missing")
 		return

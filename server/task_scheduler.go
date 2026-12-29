@@ -12,6 +12,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -157,11 +158,14 @@ func (s *Server) isPeakWindowActive() bool {
 }
 
 // startPeakValleyScheduler runs a background goroutine that checks the peak
-// window and pauses/resumes tasks accordingly.
+// window and pauses/resumes tasks accordingly. It executes an initial pass
+// synchronously before returning so peak holds (or stale hold releases) are
+// active immediately at boot before concurrency reconciliation starts.
 func (s *Server) startPeakValleyScheduler(ctx context.Context) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
+	s.peakValleyTick()
 	s.goBackground(func() {
 		ticker := time.NewTicker(peakValleyTickInterval)
 		defer ticker.Stop()
@@ -174,14 +178,27 @@ func (s *Server) startPeakValleyScheduler(ctx context.Context) {
 			}
 		}
 	})
-	s.goBackground(func() {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(10 * time.Second):
+}
+
+func sortedTasksFIFO(tasks []*Task) []*Task {
+	out := make([]*Task, 0, len(tasks))
+	for _, t := range tasks {
+		if t != nil {
+			out = append(out, t)
 		}
-		s.peakValleyTick()
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		li, lErr := strconv.ParseInt(out[i].ID, 10, 64)
+		ri, rErr := strconv.ParseInt(out[j].ID, 10, 64)
+		if lErr == nil && rErr == nil && li != ri {
+			return li < ri
+		}
+		return out[i].ID < out[j].ID
 	})
+	return out
 }
 
 // peakValleyTick runs one scheduling pass.
@@ -206,8 +223,8 @@ func (s *Server) applyPeakHold() {
 		return
 	}
 	heldAny := false
-	for _, t := range s.m.List() {
-		if t == nil {
+	for _, t := range sortedTasksFIFO(s.m.List()) {
+		if s.engine != nil && s.engine.IsDeleting(t.ID) {
 			continue
 		}
 		lc := t.lifecycleSnapshot()
@@ -228,7 +245,7 @@ func (s *Server) applyPeakHold() {
 		log.Printf("[peak-valley] task %s 已因高峰价暂停", t.ID)
 	}
 	if heldAny && s.engine != nil {
-		go s.reconcileConcurrency()
+		s.reconcileConcurrency()
 	}
 }
 
@@ -237,8 +254,8 @@ func (s *Server) releasePeakHoldWithReason(reason string) {
 		return
 	}
 	releasedAny := false
-	for _, t := range s.m.List() {
-		if t == nil {
+	for _, t := range sortedTasksFIFO(s.m.List()) {
+		if s.engine != nil && s.engine.IsDeleting(t.ID) {
 			continue
 		}
 		lc := t.lifecycleSnapshot()
@@ -260,7 +277,7 @@ func (s *Server) releasePeakHoldWithReason(reason string) {
 		}
 	}
 	if releasedAny && s.engine != nil {
-		go s.reconcileConcurrency()
+		s.reconcileConcurrency()
 	}
 }
 
@@ -295,20 +312,37 @@ func (s *Server) applyPeakHoldToNewTask(taskID string) {
 // autoResumeRunningTasks resumes tasks that were running before the server
 // went down (or pauses them when auto_resume_on_restart=false).
 func (s *Server) autoResumeRunningTasks() {
+	if s == nil || s.m == nil {
+		return
+	}
 	if !s.autoResumeRestart() {
 		log.Printf("[engine] auto_resume_on_restart=false，跳过运行中任务自动恢复")
 		return
 	}
+	if s.isPeakWindowActive() {
+		s.applyPeakHold()
+		return
+	}
 	resumed := 0
-	for _, t := range s.m.List() {
-		if t == nil {
+	for _, t := range sortedTasksFIFO(s.m.List()) {
+		if s.engine != nil && s.engine.IsDeleting(t.ID) {
 			continue
 		}
 		lc := t.lifecycleSnapshot()
 		if lc.Status != "running" || lc.Paused || lc.PeakHold || lc.Queued {
 			continue
 		}
-		s.engine.Resume(t)
+		if s.engine != nil {
+			queued, err := s.admitTask(t, s.resumeAdmissionMode(t))
+			if err != nil {
+				log.Printf("[engine] task %s 重启后准入失败: %v", t.ID, err)
+				continue
+			}
+			if queued {
+				log.Printf("[engine] task %s 重启后进入并发排队", t.ID)
+				continue
+			}
+		}
 		resumed++
 		log.Printf("[engine] task %s 重启后自动恢复", t.ID)
 	}

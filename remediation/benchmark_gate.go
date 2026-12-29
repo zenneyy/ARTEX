@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -23,6 +24,7 @@ type BenchmarkRequest struct {
 	Iterations      int     `json:"iterations,omitempty"`
 	CPUThresholdPct float64 `json:"cpu_threshold_pct,omitempty"`
 	RSSThresholdPct float64 `json:"rss_threshold_pct,omitempty"`
+	TimeoutSec      float64 `json:"timeout_sec,omitempty"`
 }
 
 // BenchmarkReceipt represents the measured performance overhead of a candidate patch.
@@ -73,10 +75,18 @@ func RunPatchBenchmark(ctx context.Context, req BenchmarkRequest) (*BenchmarkRec
 	scriptPath := resolveSkillScript("skills", "build-engine", "scripts", "patch_benchmark_gate.py")
 	args := buildBenchmarkArgs(scriptPath, req)
 
+	timeout := 5 * time.Minute
+	if cfgSec := config.Snapshot().Config.Sandbox.RunTimeoutSec; cfgSec > 0 && time.Duration(cfgSec)*time.Second > timeout {
+		timeout = time.Duration(cfgSec) * time.Second
+	}
+	if req.TimeoutSec > 0 {
+		timeout = time.Duration(req.TimeoutSec * float64(time.Second))
+	}
+
 	execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 		Program: sandbox.RunnerPythonBin(),
 		Args:    args,
-		Timeout: 5 * time.Minute,
+		Timeout: timeout,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("patch benchmark gate failed: %w", err)

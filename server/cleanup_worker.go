@@ -115,18 +115,18 @@ func (s *Server) pinEvidenceTraffic(ctx context.Context) {
 }
 
 func (s *Server) recoverTaskFileStaging() {
-	taskExists := func(id string) bool {
+	taskExists := func(id string) (bool, error) {
 		n, err := strconv.ParseInt(id, 10, 64)
 		if err != nil || n <= 0 {
-			return true // 解析不了就按存在处理，宁可保留也不误删
+			return false, fmt.Errorf("无效任务编号 %q", id)
 		}
 		task, err := s.m.pg.GetTask(n)
 		if err != nil {
-			return true
+			return false, err
 		}
-		return task != nil
+		return task != nil, nil
 	}
-	n, err := recoverTaskFileStaging(s.m.dir, taskExists)
+	n, err := recoverTaskFileStagingChecked(s.m.dir, taskExists)
 	if err != nil {
 		log.Printf("[cleanup] 恢复任务文件暂存完成 %d 个，错误：%v", n, err)
 	} else if n > 0 {
@@ -167,12 +167,12 @@ func (s *Server) executeCleanupJob(parent context.Context, job *pgdb.CleanupJob)
 	}
 	if runErr != nil {
 		log.Printf("[cleanup] failed job=%d kind=%s in %s: %v", job.ID, job.Kind, time.Since(start).Round(time.Millisecond), runErr)
-		if err := s.m.pg.FinishCleanupJob(context.Background(), job.ID, runErr.Error()); err != nil {
+		if err := s.m.pg.FinishCleanupJob(parent, job.ID, runErr.Error()); err != nil {
 			log.Printf("[cleanup] 记录失败结果 job=%d: %v", job.ID, err)
 		}
 		return
 	}
-	if err := s.m.pg.FinishCleanupJob(context.Background(), job.ID, ""); err != nil {
+	if err := s.m.pg.FinishCleanupJob(parent, job.ID, ""); err != nil {
 		log.Printf("[cleanup] 记录完成结果 job=%d: %v", job.ID, err)
 	}
 	log.Printf("[cleanup] done job=%d kind=%s in %s", job.ID, job.Kind, time.Since(start).Round(time.Millisecond))
@@ -267,7 +267,7 @@ func (s *Server) runCleanupFiles(ctx context.Context, job *pgdb.CleanupJob) erro
 
 // validTaskStagingDir keeps a malformed/attacker-controlled payload from
 // turning the cleanup worker into an arbitrary recursive delete. Only direct
-// children of <data>/.delete-staging named task-* are accepted.
+// real (non-symlink) children of <data>/.delete-staging named task-* are accepted.
 func validTaskStagingDir(dataDir, raw string) bool {
 	base := filepath.Join(dataDir, ".delete-staging")
 	abs, err := filepath.Abs(raw)
@@ -278,12 +278,56 @@ func validTaskStagingDir(dataDir, raw string) bool {
 	if err != nil {
 		return false
 	}
-	rel, err := filepath.Rel(baseAbs, abs)
+	if isSymlinkIfExists(baseAbs) || isSymlinkIfExists(abs) {
+		return false
+	}
+	baseReal, ok := evalSymlinksExistingPrefix(baseAbs)
+	if !ok {
+		return false
+	}
+	absReal, ok := evalSymlinksExistingPrefix(abs)
+	if !ok {
+		return false
+	}
+	rel, err := filepath.Rel(baseReal, absReal)
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return false
 	}
 	if strings.ContainsRune(rel, filepath.Separator) {
 		return false
 	}
-	return strings.HasPrefix(filepath.Base(abs), "task-")
+	return strings.HasPrefix(filepath.Base(absReal), "task-")
+}
+
+func isSymlinkIfExists(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeSymlink != 0
+}
+
+func evalSymlinksExistingPrefix(abs string) (string, bool) {
+	cur := filepath.Clean(abs)
+	var tail []string
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), true
+		}
+		if !os.IsNotExist(err) {
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
 }

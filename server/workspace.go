@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/guard"
@@ -29,12 +31,18 @@ const (
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
 // dir. It rejects both lexical traversal ("..") AND symlinks pointing outside base.
 func (s *Server) wsResolve(rel string) (string, bool) {
+	if s == nil || s.m == nil || strings.TrimSpace(s.m.dir) == "" {
+		return "", false
+	}
 	base := filepath.Clean(s.m.dir)
 	if absBase, err := filepath.Abs(base); err == nil {
 		base = absBase
 	}
 	realBase, err := filepath.EvalSymlinks(base)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			return "", false
+		}
 		realBase = base
 	}
 
@@ -93,6 +101,9 @@ func isContainedPath(base, target string) bool {
 // wsRel renders an absolute path back as a workspace-relative path (forward slashes).
 func (s *Server) wsRel(abs string) string {
 	base := filepath.Clean(s.m.dir)
+	if absBase, err := filepath.Abs(base); err == nil {
+		base = absBase
+	}
 	rel, err := filepath.Rel(base, abs)
 	if err != nil || rel == "." {
 		return ""
@@ -161,7 +172,13 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	fi, err := os.Stat(abs)
+	f, err := os.Open(abs)
+	if err != nil {
+		writeErr(w, 404, "文件不存在")
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil {
 		writeErr(w, 404, "文件不存在")
 		return
@@ -170,13 +187,21 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "是目录，不能作为文件读取")
 		return
 	}
+	if !fi.Mode().IsRegular() {
+		writeErr(w, 400, "只支持读取普通文件")
+		return
+	}
 	if fi.Size() > maxWorkspaceRead {
 		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "too_large": true, "binary": true})
 		return
 	}
-	data, err := os.ReadFile(abs)
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceRead+1))
 	if err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if int64(len(data)) > maxWorkspaceRead {
+		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": int64(len(data)), "too_large": true, "binary": true})
 		return
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
@@ -197,7 +222,7 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
-	if !ok || abs == filepath.Clean(s.m.dir) {
+	if !ok || s.wsRel(abs) == "" {
 		writeErr(w, 400, "非法路径")
 		return
 	}
@@ -226,7 +251,7 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	abs, ok := s.wsResolve(req.Path)
-	if !ok || abs == filepath.Clean(s.m.dir) {
+	if !ok || s.wsRel(abs) == "" {
 		writeErr(w, 400, "非法路径")
 		return
 	}
@@ -245,7 +270,7 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "非法路径")
 		return
 	}
-	if abs == filepath.Clean(s.m.dir) {
+	if s.wsRel(abs) == "" {
 		writeErr(w, 400, "不能删除工作区根目录")
 		return
 	}
@@ -272,8 +297,10 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "文件不存在")
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	name := filepath.Base(abs)
 	// RFC 5987 filename* keeps non-ASCII names intact; plain filename is the fallback.
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", "attachment; filename=\""+sanitizeFilename(name)+"\"; filename*=UTF-8''"+url.PathEscape(name))
 	http.ServeFile(w, r, abs)
 }
@@ -291,9 +318,19 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxWorkspaceUpload)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeErr(w, 400, "解析上传失败或超出大小限制："+err.Error())
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "上传文件超出大小限制")
+		} else {
+			writeErr(w, 400, "解析上传失败或超出大小限制："+err.Error())
+		}
 		return
 	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
 	files := r.MultipartForm.File["file"]
 	if len(files) == 0 {
 		writeErr(w, 400, "缺少上传文件(表单字段 file)")
@@ -301,7 +338,8 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	saved := 0
 	for _, hdr := range files {
-		name := filepath.Base(hdr.Filename) // strip any path component
+		rawName := strings.ReplaceAll(hdr.Filename, "\\", "/")
+		name := filepath.Base(rawName) // strip any path component (POSIX & Windows)
 		if name == "" || name == "." || name == ".." {
 			continue
 		}

@@ -15,6 +15,9 @@ import (
 )
 
 func (s *Server) seedFindingWorkflowTools() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
 	const hostSearchDescriptionFlag = "finding_workflow_tools_v3_host_search_description"
 	if value, _, _ := s.m.pg.GetSetting(hostSearchDescriptionFlag); value != "true" {
 		// Only replace the original built-in text. A user-edited description is
@@ -89,17 +92,21 @@ func (s *Server) seedFindingWorkflowTools() {
 	// flags survive; the one-time flag also preserves future user unbinding.
 	for _, key := range []string{"traffic_search", "traffic_get", "traffic_blob"} {
 		if _, err := s.m.pg.Exec(`UPDATE tools SET agents = agents || '["reporter"]'::jsonb WHERE key=$1 AND system AND NOT (agents @> '["reporter"]'::jsonb) AND (agents='["worker"]'::jsonb OR agents @> '["worker","worker_recon","worker_static_research","worker_fuzzer","worker_debugger_triage","worker_exploit_architect"]'::jsonb OR (agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5))`, key); err != nil {
+			log.Printf("[evidence] bind reporter to %s: %v", key, err)
 			return
 		}
 	}
 	if _, err := s.m.pg.Exec(`UPDATE tools SET agents=$1::jsonb WHERE key='get_finding_traffic' AND system AND agents @> '["auto","reporter"]'::jsonb AND jsonb_array_length(agents)=2`, `["auto","reporter","worker","planner","mainagent","pentest"]`); err != nil {
+		log.Printf("[evidence] upgrade get_finding_traffic bindings: %v", err)
 		return
 	}
 	// Replace the previous code default only; preserve customized binding lists.
 	if _, err := s.m.pg.Exec(`UPDATE tools SET agents='["reporter"]'::jsonb WHERE key='bind_finding_traffic' AND system AND agents @> '["worker","planner","mainagent","auto","pentest"]'::jsonb AND jsonb_array_length(agents)=5`); err != nil {
+		log.Printf("[evidence] upgrade bind_finding_traffic bindings: %v", err)
 		return
 	}
 	if err := s.m.pg.AddAgentToToolBinding("reporter", []string{"bind_finding_traffic"}); err != nil {
+		log.Printf("[evidence] bind reporter to bind_finding_traffic: %v", err)
 		return
 	}
 	_ = s.m.pg.SetSetting(flag, "true")

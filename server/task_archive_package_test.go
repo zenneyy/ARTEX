@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -252,5 +253,70 @@ func TestTaskArchivePackageRejectsTraversal(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "escape.txt")); !os.IsNotExist(err) {
 		t.Fatalf("traversal wrote outside destination: %v", err)
+	}
+}
+
+func TestTaskArchivePackageRejectsOverflowAndUsesStrictFileMode(t *testing.T) {
+	// 1. Extracted files use archiveFileMode (0o600), not world-writable header.Mode.
+	var compressed bytes.Buffer
+	encoder, err := zstd.NewWriter(&compressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw := tar.NewWriter(encoder)
+	content := []byte("secret")
+	if err := tw.WriteHeader(&tar.Header{Name: "tight.txt", Mode: 0o777, Size: int64(len(content))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := encoder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	archivePath := filepath.Join(t.TempDir(), "mode.tar.zst")
+	if err := os.WriteFile(archivePath, compressed.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	if err := extractTaskArchivePackage(archivePath, "", dst); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(filepath.Join(dst, "tight.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != archiveFileMode {
+		t.Fatalf("extracted file perm=%o want %o", st.Mode().Perm(), archiveFileMode)
+	}
+
+	// 2. int64 overflow check: a second entry whose Size wraps total+header.Size negative must be rejected.
+	compressed.Reset()
+	enc2, err := zstd.NewWriter(&compressed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tw2 := tar.NewWriter(enc2)
+	if err := tw2.WriteHeader(&tar.Header{Name: "first.txt", Mode: 0o600, Size: 16}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw2.Write(bytes.Repeat([]byte("a"), 16)); err != nil {
+		t.Fatal(err)
+	}
+	// Manually write a tar header with huge size (math.MaxInt64) so total+header.Size would overflow int64.
+	if err := tw2.WriteHeader(&tar.Header{Name: "overflow.txt", Mode: 0o600, Size: math.MaxInt64}); err != nil {
+		t.Fatal(err)
+	}
+	_ = tw2.Flush()
+	_ = enc2.Close()
+	overflowPath := filepath.Join(t.TempDir(), "overflow.tar.zst")
+	if err := os.WriteFile(overflowPath, compressed.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := extractTaskArchivePackage(overflowPath, "", t.TempDir()); err == nil {
+		t.Fatal("int64 overflow archive size was accepted")
 	}
 }

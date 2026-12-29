@@ -106,3 +106,30 @@ func TestGenerateAIxCCPackage(t *testing.T) {
 		t.Errorf("expected DifferentialClean=true")
 	}
 }
+
+func TestGenerateAIxCCPackage_PathValidationAndErrors(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Missing PoVScript must fail loudly instead of silently skipping.
+	if _, err := GenerateAIxCCPackage(AIxCCPackageRequest{
+		TaskID:    "../../escape_attempt",
+		PoVScript: filepath.Join(tmpDir, "missing_pov.py"),
+		OutDir:    tmpDir,
+	}); err == nil {
+		t.Fatal("expected error for missing PoVScript")
+	}
+
+	// Path traversal in TaskID must be sanitized so package stays inside OutDir.
+	res, err := GenerateAIxCCPackage(AIxCCPackageRequest{
+		TaskID:    "../../escape_attempt",
+		PatchDiff: "--- a/x.c\n+++ b/x.c\n",
+		OutDir:    tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	rel, rerr := filepath.Rel(tmpDir, res.PackageDir)
+	if rerr != nil || strings.HasPrefix(rel, "..") {
+		t.Fatalf("package escaped OutDir: %q (rel=%q)", res.PackageDir, rel)
+	}
+}

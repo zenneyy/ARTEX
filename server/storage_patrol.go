@@ -20,7 +20,8 @@ type orphanPruneStats struct {
 
 const orphanGrace = 24 * time.Hour
 
-// pathInsideDir reports whether candidate is root itself or lies below it.
+// pathInsideDir reports whether candidate is root itself or lies below it
+// after resolving symlinks on the deepest existing path prefix.
 func pathInsideDir(root, candidate string) bool {
 	rootAbs, err := filepath.Abs(root)
 	if err != nil {
@@ -29,6 +30,12 @@ func pathInsideDir(root, candidate string) bool {
 	candidateAbs, err := filepath.Abs(candidate)
 	if err != nil {
 		return false
+	}
+	if rootReal, ok := evalSymlinksExistingPrefix(rootAbs); ok {
+		rootAbs = rootReal
+	}
+	if candReal, ok := evalSymlinksExistingPrefix(candidateAbs); ok {
+		candidateAbs = candReal
 	}
 	rel, err := filepath.Rel(rootAbs, candidateAbs)
 	if err != nil {

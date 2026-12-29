@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 import (
 	"os"
@@ -45,5 +45,36 @@ func TestResolveArtifactPath(t *testing.T) {
 	}
 	if _, err := resolveArtifactPath(taskRoot, runDir, "..foo"); err != nil {
 		t.Fatalf("..foo 不应被误判为越界: %v", err)
+	}
+
+	// 断链或逃逸符号链接必须失败关闭，不能回退到词法路径。
+	outside := t.TempDir()
+	outsideFile := filepath.Join(outside, "secret.txt")
+	_ = os.WriteFile(outsideFile, []byte("secret"), 0o600)
+	if err := os.Symlink(outsideFile, filepath.Join(runDir, "escape-link.txt")); err == nil {
+		if _, err := resolveArtifactPath(taskRoot, runDir, "escape-link.txt"); err == nil {
+			t.Fatal("逃逸符号链接应被拒绝")
+		}
+		if err := os.Symlink(filepath.Join(outside, "nonexistent.txt"), filepath.Join(runDir, "dangling-link.txt")); err == nil {
+			if _, err := resolveArtifactPath(taskRoot, runDir, "dangling-link.txt"); err == nil {
+				t.Fatal("悬空逃逸符号链接应失败关闭")
+			}
+		}
+		// resolveArtifactStoragePath 也必须拦截逃逸符号链接和越界路径。
+		artDir := filepath.Join(taskRoot, "artifacts")
+		_ = os.MkdirAll(artDir, 0o755)
+		validFile := filepath.Join(artDir, "proof.png")
+		_ = os.WriteFile(validFile, []byte("png"), 0o600)
+		if got, err := resolveArtifactStoragePath(root, "tasks/1/artifacts/proof.png"); err != nil || got != validFile {
+			t.Fatalf("valid storage path failed: got=%q err=%v", got, err)
+		}
+		if _, err := resolveArtifactStoragePath(root, "../outside.txt"); err == nil {
+			t.Fatal("relative escape storage path should be rejected")
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(artDir, "evil.png")); err == nil {
+			if _, err := resolveArtifactStoragePath(root, "tasks/1/artifacts/evil.png"); err == nil {
+				t.Fatal("symlink escape storage path should be rejected")
+			}
+		}
 	}
 }

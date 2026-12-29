@@ -79,17 +79,90 @@ type TxInspection struct {
 	UpdatedAt     string            `json:"updated_at"`
 }
 
+const (
+	defaultTxTTL        = 30 * time.Minute
+	defaultTxMaxEntries = 256
+)
+
 // TransactionManager coordinates multiple concurrent or sequential remediation transactions.
 type TransactionManager struct {
 	transactions map[string]*Transaction
+	ttl          time.Duration
+	maxEntries   int
 	mu           sync.RWMutex
 }
 
-// NewTransactionManager initializes a new TransactionManager.
+// NewTransactionManager initializes a new TransactionManager with bounded TTL retention.
 func NewTransactionManager() *TransactionManager {
 	return &TransactionManager{
 		transactions: make(map[string]*Transaction),
+		ttl:          defaultTxTTL,
+		maxEntries:   defaultTxMaxEntries,
 	}
+}
+
+// SetRetention configures TTL eviction and maximum retained transactions (0 disables the respective bound).
+func (tm *TransactionManager) SetRetention(ttl time.Duration, maxEntries int) {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	tm.ttl = ttl
+	tm.maxEntries = maxEntries
+	tm.pruneLocked(time.Now().UTC())
+}
+
+// Prune evicts expired completed/rolled-back transactions and enforces maxEntries capacity.
+func (tm *TransactionManager) Prune() int {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	return tm.pruneLocked(time.Now().UTC())
+}
+
+func (tm *TransactionManager) pruneLocked(now time.Time) int {
+	evicted := 0
+	if tm.ttl > 0 {
+		for id, tx := range tm.transactions {
+			tx.mu.RLock()
+			done := tx.Status != TxActive
+			updated := tx.UpdatedAt
+			tx.mu.RUnlock()
+			if done && now.Sub(updated) > tm.ttl {
+				delete(tm.transactions, id)
+				evicted++
+			}
+		}
+	}
+	if tm.maxEntries > 0 && len(tm.transactions) > tm.maxEntries {
+		type candidate struct {
+			id      string
+			active  bool
+			updated time.Time
+		}
+		cands := make([]candidate, 0, len(tm.transactions))
+		for id, tx := range tm.transactions {
+			tx.mu.RLock()
+			cands = append(cands, candidate{
+				id:      id,
+				active:  tx.Status == TxActive,
+				updated: tx.UpdatedAt,
+			})
+			tx.mu.RUnlock()
+		}
+		sort.Slice(cands, func(i, j int) bool {
+			if cands[i].active != cands[j].active {
+				return !cands[i].active
+			}
+			return cands[i].updated.Before(cands[j].updated)
+		})
+		excess := len(tm.transactions) - tm.maxEntries
+		for i := 0; i < excess && i < len(cands); i++ {
+			if cands[i].active {
+				break
+			}
+			delete(tm.transactions, cands[i].id)
+			evicted++
+		}
+	}
+	return evicted
 }
 
 // DefaultTxManager is the global transaction manager instance.
@@ -118,6 +191,7 @@ func (tm *TransactionManager) BeginTransaction(projectDir string) (*Transaction,
 	}
 
 	tm.mu.Lock()
+	tm.pruneLocked(time.Now().UTC())
 	tm.transactions[txID] = tx
 	tm.mu.Unlock()
 
@@ -417,22 +491,38 @@ func resolveConfinedCommitPath(projectDir, relPath string) (string, error) {
 		return physPath, nil
 	}
 
-	if info, lerr := os.Lstat(physPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("refusing to mutate symlink during commit: %s", relPath)
+	// Walk every existing component under projectDir to reject symlinks (including dangling directory symlinks).
+	cur := projectDir
+	for _, part := range strings.Split(canon, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				break
+			}
+			return "", fmt.Errorf("failed to inspect commit path %s: %w", relPath, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to mutate through symlink during commit: %s", relPath)
+		}
 	}
-	cur := filepath.Dir(physPath)
+
+	curDir := filepath.Dir(physPath)
 	for {
-		if realParent, perr := filepath.EvalSymlinks(cur); perr == nil {
+		if realParent, perr := filepath.EvalSymlinks(curDir); perr == nil {
 			if !isWithinBase(realBase, realParent) {
 				return "", fmt.Errorf("symlink ancestor escapes project directory: %s", relPath)
 			}
 			break
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
+		parent := filepath.Dir(curDir)
+		if parent == curDir {
 			break
 		}
-		cur = parent
+		curDir = parent
 	}
 	return physPath, nil
 }

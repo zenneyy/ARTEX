@@ -62,12 +62,22 @@ func FindingsMarkdownWithOptions(fs []*db.DBFinding, generatedAt time.Time, opt 
 
 	counts := map[string]int{}
 	for _, f := range items {
-		counts[strings.ToLower(nz(f.Severity, "info"))]++
+		sev := strings.ToLower(strings.TrimSpace(nz(f.Severity, "info")))
+		if sev == "informative" || sev == "none" {
+			sev = "info"
+		}
+		counts[sev]++
 	}
 	fmt.Fprintf(&b, "## %s\n\n", lp.Summary)
 	fmt.Fprintf(&b, "| %s | %s |\n| --- | ---: |\n", lp.SevCol, lp.CountCol)
+	if counts["exceptional"] > 0 {
+		fmt.Fprintf(&b, "| %s | %d |\n", severityLabel("exceptional", lang), counts["exceptional"])
+	}
 	for _, s := range []string{"critical", "high", "medium", "low"} {
 		fmt.Fprintf(&b, "| %s | %d |\n", severityLabel(s, lang), counts[s])
+	}
+	if counts["info"] > 0 {
+		fmt.Fprintf(&b, "| %s | %d |\n", severityLabel("info", lang), counts["info"])
 	}
 	b.WriteString("\n")
 

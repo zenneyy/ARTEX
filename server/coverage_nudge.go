@@ -19,14 +19,46 @@ import (
 // 价值最高”的 1–2 个格子提醒，点名资产样本与维度打法。
 //
 // 每格每任务 6 小时内只提醒一次；任务意图太少（<5）时不提醒。
-const coverageNudgeThrottle = 6 * time.Hour
+const (
+	coverageNudgeThrottle = 6 * time.Hour
+	defaultMaxCovNudges   = 2
+)
 
-func (e *Engine) nudgeCoverageGaps(t *Task) {
-	if e.m.pg == nil || t == nil || t.Store == nil || e.m.assets == nil {
+func coverageNudgeConfigFromPG(pg *db.DB) (enabled bool, minIntents int, throttle time.Duration, maxPerRound int) {
+	enabled = true
+	minIntents = 5
+	throttle = coverageNudgeThrottle
+	maxPerRound = defaultMaxCovNudges
+	if pg == nil {
 		return
 	}
-	intents, err := t.Store.ListByKind(db.KindIntent, 1000)
-	if err != nil || len(intents) < 5 {
+	enabled = pg.GetBool("coverage_nudge_enabled", true)
+	if n, ok := settingInt(pg, "coverage_nudge_min_intents"); ok && n >= 0 {
+		minIntents = n
+	}
+	if n, ok := settingInt(pg, "coverage_nudge_throttle_minutes"); ok {
+		if n <= 0 {
+			throttle = 0
+		} else {
+			throttle = time.Duration(n) * time.Minute
+		}
+	}
+	if n, ok := settingInt(pg, "coverage_nudge_max_per_round"); ok {
+		maxPerRound = n // <= 0 means unlimited per round
+	}
+	return
+}
+
+func (e *Engine) nudgeCoverageGaps(t *Task) {
+	if e.m == nil || e.m.pg == nil || t == nil || t.Store == nil || e.m.assets == nil {
+		return
+	}
+	enabled, minIntents, throttle, maxPerRound := coverageNudgeConfigFromPG(e.m.pg)
+	if !enabled {
+		return
+	}
+	intentCount, err := t.Store.CountByKind(db.KindIntent)
+	if err != nil || intentCount < minIntents {
 		// 意图太少（刚开局/测试场景）时先不谈覆盖缺口。
 		return
 	}
@@ -40,18 +72,20 @@ func (e *Engine) nudgeCoverageGaps(t *Task) {
 	}
 	nudged := 0
 	for _, gap := range m.TopGaps {
-		if nudged >= 2 {
+		if maxPerRound > 0 && nudged >= maxPerRound {
 			break
 		}
 		if gap.Untested < 2 || gap.Dimension == "" || gap.Dimension == "other" {
 			continue
 		}
 		settingKey := fmt.Sprintf("coverage_nudge_%s_%s_%s", t.ID, gap.Dimension, gap.AssetType)
-		if v, ok, _ := e.m.pg.GetSetting(settingKey); ok {
-			tsUnix, prevAssets := parseNudgeStamp(v)
-			assetDoubled := prevAssets > 0 && m.Assets >= 2*prevAssets
-			if tsUnix > 0 && time.Since(time.Unix(tsUnix, 0)) < coverageNudgeThrottle && !assetDoubled {
-				continue
+		if throttle > 0 {
+			if v, ok, gErr := e.m.pg.GetSetting(settingKey); gErr == nil && ok {
+				tsUnix, prevAssets := parseNudgeStamp(v)
+				assetDoubled := prevAssets > 0 && m.Assets >= 2*prevAssets
+				if tsUnix > 0 && time.Since(time.Unix(tsUnix, 0)) < throttle && !assetDoubled {
+					continue
+				}
 			}
 		}
 		samples := strings.Join(gap.Samples, "、")
@@ -64,7 +98,9 @@ func (e *Engine) nudgeCoverageGaps(t *Task) {
 		t.trigMu.Lock()
 		t.pendingTriggers = append(t.pendingTriggers, agent.TriggerEvent{Kind: "coverage_gap", Detail: msg})
 		t.trigMu.Unlock()
-		_ = e.m.pg.SetSetting(settingKey, formatNudgeStamp(time.Now().Unix(), m.Assets))
+		if err := e.m.pg.SetSetting(settingKey, formatNudgeStamp(time.Now().Unix(), m.Assets)); err != nil {
+			log.Printf("[coverage] task %s 记录提醒时间戳失败: %v", t.ID, err)
+		}
 		log.Printf("[coverage] task %s 缺口提醒：%s×%s 未测 %d (assets=%d)", t.ID, gap.AssetType, gap.Dimension, gap.Untested, m.Assets)
 		nudged++
 	}

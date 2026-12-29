@@ -438,7 +438,7 @@ func (f *parsedSFNT) subsetForText(texts []string) (*ttfSubset, error) {
 	maxpBuf := append([]byte(nil), f.tables["maxp"]...)
 	binary.BigEndian.PutUint16(maxpBuf[4:6], uint16(len(keptOrig)))
 
-	cmapBuf := buildSubsetCmapFormat4(runeToNewGID)
+	cmapBuf := buildSubsetCmap(runeToNewGID)
 
 	outTables := []sfntTable{
 		{tag: "cmap", data: cmapBuf},
@@ -487,7 +487,59 @@ type cmapRun struct {
 	delta      int16
 }
 
+func buildSubsetCmap(runeToGID map[rune]uint16) []byte {
+	hasHigh := false
+	for r := range runeToGID {
+		if r > 0xFFFE {
+			hasHigh = true
+			break
+		}
+	}
+	sub4 := buildSubsetCmapFormat4Subtable(runeToGID)
+	if !hasHigh {
+		out := make([]byte, 12+len(sub4))
+		binary.BigEndian.PutUint16(out[0:2], 0)
+		binary.BigEndian.PutUint16(out[2:4], 1)
+		binary.BigEndian.PutUint16(out[4:6], 3)
+		binary.BigEndian.PutUint16(out[6:8], 1)
+		binary.BigEndian.PutUint32(out[8:12], 12)
+		copy(out[12:], sub4)
+		return out
+	}
+
+	sub12 := buildSubsetCmapFormat12Subtable(runeToGID)
+	headerLen := 4 + 2*8
+	sub4Off := headerLen
+	sub12Off := sub4Off + len(sub4)
+	out := make([]byte, sub12Off+len(sub12))
+	binary.BigEndian.PutUint16(out[0:2], 0)
+	binary.BigEndian.PutUint16(out[2:4], 2)
+	// Record 0: Platform 3, Encoding 1 (Unicode BMP) -> Format 4
+	binary.BigEndian.PutUint16(out[4:6], 3)
+	binary.BigEndian.PutUint16(out[6:8], 1)
+	binary.BigEndian.PutUint32(out[8:12], uint32(sub4Off))
+	// Record 1: Platform 3, Encoding 10 (Unicode Full Repertoire) -> Format 12
+	binary.BigEndian.PutUint16(out[12:14], 3)
+	binary.BigEndian.PutUint16(out[14:16], 10)
+	binary.BigEndian.PutUint32(out[16:20], uint32(sub12Off))
+	copy(out[sub4Off:], sub4)
+	copy(out[sub12Off:], sub12)
+	return out
+}
+
 func buildSubsetCmapFormat4(runeToGID map[rune]uint16) []byte {
+	sub := buildSubsetCmapFormat4Subtable(runeToGID)
+	out := make([]byte, 12+len(sub))
+	binary.BigEndian.PutUint16(out[0:2], 0)
+	binary.BigEndian.PutUint16(out[2:4], 1)
+	binary.BigEndian.PutUint16(out[4:6], 3)
+	binary.BigEndian.PutUint16(out[6:8], 1)
+	binary.BigEndian.PutUint32(out[8:12], 12)
+	copy(out[12:], sub)
+	return out
+}
+
+func buildSubsetCmapFormat4Subtable(runeToGID map[rune]uint16) []byte {
 	type pair struct {
 		cp  uint16
 		gid uint16
@@ -539,15 +591,50 @@ func buildSubsetCmapFormat4(runeToGID map[rune]uint16) []byte {
 		binary.BigEndian.PutUint16(sub[startOff+i*2:startOff+i*2+2], r.start)
 		binary.BigEndian.PutUint16(sub[deltaOff+i*2:deltaOff+i*2+2], uint16(r.delta))
 	}
+	return sub
+}
 
-	out := make([]byte, 12+len(sub))
-	binary.BigEndian.PutUint16(out[0:2], 0)
-	binary.BigEndian.PutUint16(out[2:4], 1)
-	binary.BigEndian.PutUint16(out[4:6], 3)
-	binary.BigEndian.PutUint16(out[6:8], 1)
-	binary.BigEndian.PutUint32(out[8:12], 12)
-	copy(out[12:], sub)
-	return out
+func buildSubsetCmapFormat12Subtable(runeToGID map[rune]uint16) []byte {
+	type pair struct {
+		cp  uint32
+		gid uint32
+	}
+	pairs := make([]pair, 0, len(runeToGID))
+	for r, gid := range runeToGID {
+		if r >= 0 && r <= 0x10FFFF {
+			pairs = append(pairs, pair{cp: uint32(r), gid: uint32(gid)})
+		}
+	}
+	sort.Slice(pairs, func(i, j int) bool { return pairs[i].cp < pairs[j].cp })
+
+	type group struct {
+		startChar uint32
+		endChar   uint32
+		startGID  uint32
+	}
+	var groups []group
+	for _, p := range pairs {
+		if n := len(groups); n > 0 && groups[n-1].endChar+1 == p.cp && groups[n-1].startGID+(p.cp-groups[n-1].startChar) == p.gid {
+			groups[n-1].endChar = p.cp
+		} else {
+			groups = append(groups, group{startChar: p.cp, endChar: p.cp, startGID: p.gid})
+		}
+	}
+
+	subLen := 16 + len(groups)*12
+	sub := make([]byte, subLen)
+	binary.BigEndian.PutUint16(sub[0:2], 12)
+	binary.BigEndian.PutUint16(sub[2:4], 0)
+	binary.BigEndian.PutUint32(sub[4:8], uint32(subLen))
+	binary.BigEndian.PutUint32(sub[8:12], 0)
+	binary.BigEndian.PutUint32(sub[12:16], uint32(len(groups)))
+	for i, g := range groups {
+		off := 16 + i*12
+		binary.BigEndian.PutUint32(sub[off:off+4], g.startChar)
+		binary.BigEndian.PutUint32(sub[off+4:off+8], g.endChar)
+		binary.BigEndian.PutUint32(sub[off+8:off+12], g.startGID)
+	}
+	return sub
 }
 
 func sfntChecksum(b []byte) uint32 {
@@ -608,7 +695,7 @@ func assembleSFNT(tables []sfntTable) []byte {
 }
 
 func (s *ttfSubset) gidForRune(r rune) uint16 {
-	if r == '\t' {
+	if r == '\t' || r == '\u00A0' {
 		r = ' '
 	}
 	if g, ok := s.runeToNewGID[r]; ok {
@@ -662,7 +749,7 @@ func (s *ttfSubset) wrapText(text string, maxWidthPt, fontSizePt float64) []stri
 		var cur strings.Builder
 		curW := 0.0
 		for _, r := range raw {
-			if r == '\t' {
+			if r == '\t' || r == '\u00A0' {
 				r = ' '
 			}
 			gid := int(s.gidForRune(r))

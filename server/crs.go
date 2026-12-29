@@ -99,10 +99,44 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.hydrateTaskCRSSettings(taskID)
-
-	rt := agent.GetTaskCRSRuntime(taskID, s.m.PrimitiveStore())
-	pg := rt.PG
+	rt := agent.PeekTaskCRSRuntime(taskID)
+	var (
+		pg              *agent.PrimitiveGraph
+		reconQueues     map[string]int
+		fuzzSessions    []agent.FuzzTelemetry
+		apiFuzzSessions []agent.APIFuzzTelemetry
+		activeSandboxes int
+	)
+	if rt != nil {
+		pg = rt.PG
+		reconQueues = rt.ReconQueuesSummary()
+		if rt.FuzzMgr != nil {
+			fuzzSessions = rt.FuzzMgr.ListSessions()
+		}
+		if rt.APIFuzzMgr != nil {
+			apiFuzzSessions = rt.APIFuzzMgr.ListSessions()
+		}
+		if rt.SandboxMgr != nil {
+			activeSandboxes = rt.SandboxMgr.ActiveCount()
+		}
+	} else {
+		pg = agent.NewPrimitiveGraph()
+		if ps := s.m.PrimitiveStore(); ps != nil {
+			pg.AttachStore(taskID, ps)
+			_ = pg.HydrateFromStore(r.Context())
+		}
+		reconQueues = map[string]int{
+			"pending_endpoints":         0,
+			"pending_binary_seeds":      0,
+			"pending_binary_targets":    0,
+			"pending_http_seeds":        0,
+			"pending_mobile_targets":    0,
+			"pending_extension_targets": 0,
+			"pending_cloud_surfaces":    0,
+			"auth_artifacts":            0,
+			"tech_fingerprints":         0,
+		}
+	}
 	primitives := pg.List()
 
 	tb := agent.GetTaskBlackboard(taskID)
@@ -112,12 +146,8 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 	runningCount := 0
 	if t != nil && t.Store != nil {
 		openIntents, _ = t.Store.CountOpenIntents()
-		if allIntents, err := t.Store.ListByKind("intent", 200); err == nil {
-			for _, n := range allIntents {
-				if n.State == "running" {
-					runningCount++
-				}
-			}
+		if activeIntents, err := t.Store.CountActiveIntents(); err == nil && activeIntents > openIntents {
+			runningCount = activeIntents - openIntents
 		}
 	}
 
@@ -177,28 +207,22 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var fuzzSessions []agent.FuzzTelemetry
-	if rt.FuzzMgr != nil {
-		fuzzSessions = rt.FuzzMgr.ListSessions()
-	}
 	if fuzzSessions == nil {
 		fuzzSessions = []agent.FuzzTelemetry{}
-	}
-
-	var apiFuzzSessions []agent.APIFuzzTelemetry
-	if rt.APIFuzzMgr != nil {
-		apiFuzzSessions = rt.APIFuzzMgr.ListSessions()
 	}
 	if apiFuzzSessions == nil {
 		apiFuzzSessions = []agent.APIFuzzTelemetry{}
 	}
 
-	activeSandboxes := 0
-	if rt.SandboxMgr != nil {
-		activeSandboxes = rt.SandboxMgr.ActiveCount()
-	}
-
 	bountyPolicy, bountyAudit := agent.GetTaskBountySnapshot(taskID)
+	if s.m != nil && s.m.pg != nil {
+		if raw, ok, err := s.m.pg.GetSetting(taskBountySettingKey(taskID)); err == nil && ok && strings.TrimSpace(raw) != "" {
+			var persisted guard.BountyScopePolicy
+			if json.Unmarshal([]byte(raw), &persisted) == nil {
+				bountyPolicy = persisted
+			}
+		}
+	}
 	pwProfile := s.m.TaskPlaywrightProfile(taskID)
 
 	writeJSON(w, 200, map[string]any{
@@ -207,7 +231,7 @@ func (s *Server) taskCRSOverview(w http.ResponseWriter, r *http.Request) {
 		"blackboard":            snap,
 		"ooda":                  ooda,
 		"exploitation_mode":     exploitationMode,
-		"recon_queues":          rt.ReconQueuesSummary(),
+		"recon_queues":          reconQueues,
 		"patch_watch":           patchWatchSummary,
 		"android_lab":           agent.CurrentAndroidLabConfig(),
 		"fuzz_sessions":         fuzzSessions,
@@ -279,8 +303,8 @@ func (s *Server) taskUpdateBountyScope(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(policy.ProgramName) == "" {
 		policy.ProgramName = fmt.Sprintf("Task-%d", taskID)
 	}
-	if policy.MaxRequestsPerSec <= 0 {
-		policy.MaxRequestsPerSec = 10.0
+	if policy.MaxRequestsPerSec < 0 {
+		policy.MaxRequestsPerSec = 0
 	}
 	gov, err := agent.SetTaskBountyPolicy(taskID, policy)
 	if err != nil {
@@ -400,7 +424,6 @@ func (s *Server) taskCRSBurpStatus(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.hydrateTaskCRSSettings(taskID)
 	ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 	defer cancel()
 	st, err := agent.CallBurpStatusQuickForTask(ctx, taskID)

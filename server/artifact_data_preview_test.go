@@ -1,6 +1,7 @@
-﻿package server
+package server
 
 import (
+	"archive/zip"
 	"compress/gzip"
 	"os"
 	"path/filepath"
@@ -112,5 +113,42 @@ func TestParseGZDataset(t *testing.T) {
 	res := parseDataPreview(dataPreviewKind(inner), raw)
 	if res.Type != "json" || res.TotalRows != 2 || res.Rows[0][0] != "v1" {
 		t.Fatalf("res=%+v", res)
+	}
+}
+
+func TestExpandLargeZipArtifactOver20MB(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "large.zip")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Prepend >20 MiB of leading padding (valid ZIP offsets handle non-zero base or
+	// stored >20 MiB entry) — use a stored entry >20 MiB of zeros so zip central
+	// directory sits past dataPreviewMaxBytes.
+	zw := zip.NewWriter(f)
+	w, err := zw.CreateHeader(&zip.FileHeader{Name: "dump.bin", Method: zip.Store})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zeroChunk := make([]byte, 1<<20)
+	for i := 0; i < 22; i++ {
+		if _, err := w.Write(zeroChunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, zipRes, err := expandArtifact(p, "large.zip")
+	if err != nil {
+		t.Fatalf("expand large zip failed: %v", err)
+	}
+	if zipRes == nil || zipRes.Type != "zip" || zipRes.TotalRows != 1 || len(zipRes.Rows) != 1 || zipRes.Rows[0][0] != "dump.bin" {
+		t.Fatalf("unexpected large zip preview: %+v", zipRes)
 	}
 }

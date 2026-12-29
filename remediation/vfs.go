@@ -158,17 +158,21 @@ func (v *MemoryVFS) RemoveFile(path string) error {
 }
 
 // resolveConfinedDiskPath verifies that rel inside v.baseDir does not escape
-// through symlinks on the target file or any existing ancestor directory.
+// through symlinks on the target file or any intermediate/ancestor directory.
 func (v *MemoryVFS) resolveConfinedDiskPath(rel, displayPath string) (string, error) {
 	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
 	realBase, berr := filepath.EvalSymlinks(v.baseDir)
 	if berr != nil {
 		absBase, aerr := filepath.Abs(v.baseDir)
 		absTarget, terr := filepath.Abs(diskPath)
-		if aerr == nil && terr == nil && !isWithinBase(absBase, absTarget) {
+		if aerr != nil || terr != nil || !isWithinBase(absBase, absTarget) {
 			return "", fmt.Errorf("path escapes base directory: %s", displayPath)
 		}
 		return diskPath, nil
+	}
+
+	if err := checkNoEscapingSymlinkComponents(v.baseDir, realBase, rel, displayPath); err != nil {
+		return "", err
 	}
 
 	if realTarget, terr := filepath.EvalSymlinks(diskPath); terr == nil {
@@ -176,18 +180,6 @@ func (v *MemoryVFS) resolveConfinedDiskPath(rel, displayPath string) (string, er
 			return "", fmt.Errorf("symlink escapes base directory: %s", displayPath)
 		}
 		return diskPath, nil
-	} else if info, lerr := os.Lstat(diskPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-		// Dangling symlink: resolve link target relative to its parent and reject escapes.
-		linkDest, rerr := os.Readlink(diskPath)
-		if rerr != nil {
-			return "", fmt.Errorf("unreadable symlink %s: %w", displayPath, rerr)
-		}
-		if !filepath.IsAbs(linkDest) {
-			linkDest = filepath.Join(filepath.Dir(diskPath), linkDest)
-		}
-		if !isWithinBase(realBase, filepath.Clean(linkDest)) {
-			return "", fmt.Errorf("symlink escapes base directory: %s", displayPath)
-		}
 	}
 
 	// Verify deepest existing ancestor directory does not symlink outside baseDir.
@@ -206,6 +198,45 @@ func (v *MemoryVFS) resolveConfinedDiskPath(rel, displayPath string) (string, er
 		cur = parent
 	}
 	return diskPath, nil
+}
+
+func checkNoEscapingSymlinkComponents(baseDir, realBase, rel, displayPath string) error {
+	if rel == "." || rel == "" {
+		return nil
+	}
+	cur := baseDir
+	for _, part := range strings.Split(filepath.ToSlash(rel), "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, lerr := os.Lstat(cur)
+		if lerr != nil {
+			if os.IsNotExist(lerr) {
+				break
+			}
+			return fmt.Errorf("failed to inspect path %s: %w", displayPath, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				if !isWithinBase(realBase, resolved) {
+					return fmt.Errorf("symlink escapes base directory: %s", displayPath)
+				}
+				continue
+			}
+			linkDest, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return fmt.Errorf("unreadable symlink %s: %w", displayPath, rerr)
+			}
+			if !filepath.IsAbs(linkDest) {
+				linkDest = filepath.Join(filepath.Dir(cur), linkDest)
+			}
+			if !isWithinBase(realBase, filepath.Clean(linkDest)) {
+				return fmt.Errorf("symlink escapes base directory: %s", displayPath)
+			}
+		}
+	}
+	return nil
 }
 
 func isWithinBase(base, target string) bool {

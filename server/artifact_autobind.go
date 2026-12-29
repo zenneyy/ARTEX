@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 // 智能关联（v0.4.42）：任务级数据/日志证据自动归属到漏洞。
 //
@@ -13,6 +13,7 @@
 import (
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -22,10 +23,35 @@ import (
 
 var hostInTextRe = regexp.MustCompile(`(?i)(?:https?://)?([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)(?::\d+)?`)
 
+var nonHostFileExts = map[string]bool{
+	"json": true, "jsonl": true, "ndjson": true, "csv": true, "tsv": true,
+	"xml": true, "txt": true, "log": true, "pcap": true, "pcapng": true,
+	"zip": true, "gz": true, "apk": true, "png": true, "jpg": true,
+	"jpeg": true, "gif": true, "webp": true, "pdf": true, "doc": true,
+	"docx": true, "xls": true, "xlsx": true, "ppt": true, "pptx": true,
+	"html": true, "htm": true, "yaml": true, "yml": true, "sql": true,
+	"out": true, "diff": true, "md": true, "js": true, "ts": true,
+}
+
+func stripNonHostExt(s string) string {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(strings.TrimSpace(s))), ".")
+	if nonHostFileExts[ext] {
+		return strings.TrimSuffix(s, filepath.Ext(s))
+	}
+	return s
+}
+
 func extractHosts(text string) map[string]bool {
 	out := map[string]bool{}
 	for _, m := range hostInTextRe.FindAllStringSubmatch(text, 24) {
 		h := strings.ToLower(m[1])
+		for {
+			trimmed := stripNonHostExt(h)
+			if trimmed == h {
+				break
+			}
+			h = trimmed
+		}
 		if h != "" && strings.Contains(h, ".") {
 			out[h] = true
 		}
@@ -39,7 +65,11 @@ func (s *Server) autoBindArtifacts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	pg := s.m.pg
+	pg := s.m.PG()
+	if pg == nil {
+		writeErr(w, 500, "PG 不可用")
+		return
+	}
 	arts, err := pg.ListTaskArtifacts(t.ID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -50,20 +80,34 @@ func (s *Server) autoBindArtifacts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if len(findings) == 0 {
+		writeJSON(w, 200, map[string]any{"bound": 0, "skipped": 0, "details": []string{}})
+		return
+	}
 
-	// 漏洞 → 主机集合（锚定资产 + 报告/证据文本里的主机）
+	assetNames := s.reportAssetNames(findings)
+	// 漏洞 → 主机集合（锚定资产 + 目标端点 + 报告/证据文本里的主机）
 	findingHosts := map[int64]map[string]bool{}
 	findingInfo := map[int64]string{}
 	for _, f := range findings {
 		if f.ID == 0 {
 			continue
 		}
-		hosts := map[string]bool{}
-		text := f.Name + "\n" + f.Summary + "\n" + f.Evidence
-		for h := range extractHosts(text) {
-			hosts[h] = true
+		var sb strings.Builder
+		sb.WriteString(f.Name)
+		sb.WriteByte('\n')
+		sb.WriteString(f.TargetEndpoint)
+		sb.WriteByte('\n')
+		sb.WriteString(f.Summary)
+		sb.WriteByte('\n')
+		sb.WriteString(f.Evidence)
+		for _, aid := range f.AssetIDs {
+			if n := assetNames[aid]; n != "" {
+				sb.WriteByte('\n')
+				sb.WriteString(n)
+			}
 		}
-		findingHosts[f.ID] = hosts
+		findingHosts[f.ID] = extractHosts(sb.String())
 		findingInfo[f.ID] = f.Name
 	}
 
@@ -71,10 +115,10 @@ func (s *Server) autoBindArtifacts(w http.ResponseWriter, r *http.Request) {
 	skipped := 0
 	details := []string{}
 	for _, a := range arts {
-		if a.FindingID != 0 || (a.Kind != "data" && a.Kind != "log") {
+		if a.FindingID != 0 || (a.Kind != "data" && a.Kind != "log" && a.Kind != "spreadsheet") {
 			continue
 		}
-		text := a.Name + "\n" + a.Note + "\n" + a.SourceURL + "\n" + a.Storage
+		text := stripNonHostExt(a.Name) + "\n" + a.Note + "\n" + a.SourceURL + "\n" + stripNonHostExt(a.Storage)
 		hosts := extractHosts(text)
 		if len(hosts) == 0 {
 			skipped++

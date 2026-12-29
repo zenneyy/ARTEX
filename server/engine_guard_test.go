@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 import (
 	"testing"
@@ -97,5 +97,42 @@ func TestIntentBudgetDefaults(t *testing.T) {
 	// When Tokens == 0 and Minutes == 0, watcher is a no-op (nil) — zero per-intent token cap interference.
 	if w := intentBudgetWatcher(c, func(string) error { return nil }, "test", time.Now(), nil); w != nil {
 		t.Fatal("unlimited default (0 tokens, 0 minutes) must return nil watcher")
+	}
+}
+
+func TestIntentBudgetAllowsHighCeilingsAndZero(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer m.Close()
+
+	origTok, hadTok, _ := m.pg.GetSetting(settingIntentBudgetTokens)
+	origMin, hadMin, _ := m.pg.GetSetting(settingIntentBudgetMinutes)
+	t.Cleanup(func() {
+		if hadTok {
+			_ = m.pg.SetSetting(settingIntentBudgetTokens, origTok)
+		} else {
+			_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingIntentBudgetTokens)
+		}
+		if hadMin {
+			_ = m.pg.SetSetting(settingIntentBudgetMinutes, origMin)
+		} else {
+			_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingIntentBudgetMinutes)
+		}
+	})
+
+	_ = m.pg.SetSetting(settingIntentBudgetTokens, "250000000")
+	_ = m.pg.SetSetting(settingIntentBudgetMinutes, "600")
+	c := intentBudgetFromPG(m.pg)
+	if c.Tokens != 250_000_000 || c.Minutes != 600 {
+		t.Fatalf("expected high ceilings 250000000/600 preserved, got %+v", c)
+	}
+
+	_ = m.pg.SetSetting(settingIntentBudgetTokens, "0")
+	_ = m.pg.SetSetting(settingIntentBudgetMinutes, "0")
+	c0 := intentBudgetFromPG(m.pg)
+	if c0.Tokens != 0 || c0.Minutes != 0 {
+		t.Fatalf("expected 0/0 unlimited preserved, got %+v", c0)
 	}
 }

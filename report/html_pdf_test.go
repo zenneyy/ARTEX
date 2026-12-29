@@ -151,3 +151,61 @@ func TestBuildTaskHTMLAndPDF_CJKSubsetAndParity(t *testing.T) {
 		t.Fatalf("BuildFindingPDF invalid or unsubsetted (size=%d)", len(fPDF))
 	}
 }
+
+func TestHTMLTablesExceptionalAndENPDFNonDestructiveAndHighRunes(t *testing.T) {
+	now := time.Now().UTC()
+	longBody := "## Executive Summary\n\n" + strings.Repeat("A", 6200) + "\n\n| Endpoint | Impact |\n| --- | --- |\n| `/admin` | **Full RCE** |\n"
+	assets := make([]string, 55)
+	for i := range assets {
+		assets[i] = "10.0.0." + string(rune('1'+(i%9)))
+	}
+	in := TaskDocxInput{
+		TaskID:      102,
+		Title:       "EN Assessment 🔒",
+		GeneratedAt: now,
+		Lang:        db.ReportLangEN,
+		Coverage: &CoverageSection{
+			Assets: 10, Tested: 9, Findings: 2,
+			Rows: []CoverageRow{{Dimension: "Auth", AssetType: "root_domain", Untested: 1}},
+		},
+		Findings: []*db.DBFinding{
+			{ID: 1, Name: "Chain RCE", Severity: "exceptional", ReportLang: db.ReportLangEN, Report: longBody, CreatedAt: now},
+			{ID: 2, Name: "Banner", Severity: "info", ReportLang: db.ReportLangEN, Summary: "Server header", CreatedAt: now},
+		},
+		Retests: map[int64][]*db.FindingRetest{
+			1: {{Verdict: "reproduced", Summary: "PoC confirmed", CreatedAt: now}},
+		},
+		AppendixAssets: map[string][]string{"ip": assets},
+	}
+
+	htmlOut := string(BuildTaskHTML(in))
+	for _, want := range []string{
+		"<table><thead><tr><th>Endpoint</th><th>Impact</th></tr></thead><tbody><tr><td><code>/admin</code></td><td><strong>Full RCE</strong></td></tr></tbody></table>",
+		"sev-exceptional",
+		"Root Domain",
+		"Reproduced",
+		"PoC confirmed",
+	} {
+		if !strings.Contains(htmlOut, want) {
+			t.Fatalf("HTML missing %q", want)
+		}
+	}
+
+	pdfOut := BuildTaskPDF(in)
+	if !bytes.HasPrefix(pdfOut, []byte("%PDF-1.4")) || !bytes.Contains(pdfOut, []byte("%%EOF")) {
+		t.Fatal("invalid EN PDF")
+	}
+	if bytes.Contains(pdfOut, []byte("... [truncated]")) || bytes.Contains(pdfOut, []byte("additional items omitted")) {
+		t.Fatal("PDF truncated body or appendix when caps are 0")
+	}
+
+	// Verify buildSubsetCmap supports runes > 0xFFFE via Format 12 subtable.
+	cmap := buildSubsetCmap(map[rune]uint16{'A': 1, 0x1F512: 2, 0x20000: 3})
+	if len(cmap) < 20 {
+		t.Fatalf("unexpectedly short cmap: %d", len(cmap))
+	}
+	// NumTables in cmap header should be 2 (Format 4 + Format 12) when >0xFFFE runes are present.
+	if cmap[2] != 0 || cmap[3] != 2 {
+		t.Fatalf("expected 2 cmap subtables (Format 4 + Format 12), got %d", int(cmap[2])<<8|int(cmap[3]))
+	}
+}

@@ -30,7 +30,7 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 		return
 	}
 	s.seed(t, seedText)
-	if seedFirstIntent {
+	if seedFirstIntent || (s.m != nil && s.m.pg != nil && s.m.pg.GetBool("seed_first_intent", false)) {
 		s.seedFirstIntent(t)
 	}
 	s.applyPeakHoldToNewTask(t.ID)
@@ -335,7 +335,7 @@ func (s *Server) reconcileConcurrency() {
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
-		if lifecycle.Paused || lifecycle.PeakHold || (enabled && !s.engine.ReadyFor(task)) {
+		if lifecycle.Paused || lifecycle.PeakHold || s.engine.isSettling(task.ID) || (enabled && !s.engine.ReadyFor(task)) {
 			continue
 		}
 		mode := lifecycle.QueueMode
@@ -396,8 +396,10 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
-	decomposed := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
-	s.engine.EndLLMCall(t.ID)
+	decomposed := func() []agent.GoalSpec {
+		defer s.engine.EndLLMCall(t.ID)
+		return agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
+	}()
 	for _, g := range decomposed {
 		if strings.TrimSpace(g.Text) != "" {
 			specs = append(specs, goalSpec{Text: g.Text, VulnClass: g.VulnClass})

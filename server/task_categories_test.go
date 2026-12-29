@@ -83,3 +83,21 @@ func TestTaskCategoryBatchRoute(t *testing.T) {
 		t.Fatalf("category=%+v, want null when clearing", response.Category)
 	}
 }
+
+func TestUpdateTaskCategory413OnOversize(t *testing.T) {
+	s := &Server{
+		m: &Manager{
+			tasks: map[string]*Task{
+				"1": {ID: "1"},
+			},
+		},
+	}
+	oversize := `{"category_id":null,"pad":"` + strings.Repeat("a", maxTaskCategoryRequestBytes+1024) + `"}`
+	req := httptest.NewRequest(http.MethodPatch, "/api/tasks/1/category", strings.NewReader(oversize))
+	req.SetPathValue("id", "1")
+	rec := httptest.NewRecorder()
+	s.updateTaskCategory(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status=%d want=413 body=%s", rec.Code, rec.Body.String())
+	}
+}

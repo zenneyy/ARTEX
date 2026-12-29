@@ -291,3 +291,74 @@ func TestTaskDocxAggregation(t *testing.T) {
 		}
 	}
 }
+
+func TestDocxHeaderExceptionalLocalizationAndUnboundedAppendix(t *testing.T) {
+	if sevRankKey(&db.DBFinding{Severity: "exceptional"}) >= sevRankKey(&db.DBFinding{Severity: "critical"}) {
+		t.Fatal("expected exceptional to rank above critical")
+	}
+	if SeverityHex("exceptional") == "" || SeverityHexSoft("exceptional") == "" {
+		t.Fatal("expected non-empty severity colors for exceptional")
+	}
+
+	assets := make([]string, 225)
+	for i := range assets {
+		assets[i] = "host-" + strings.Repeat("x", 3) + "-" + string(rune('a'+(i%26)))
+	}
+	now := time.Now().UTC()
+	in := TaskDocxInput{
+		Title:       "EN Exceptional Report",
+		GeneratedAt: now,
+		PageHeader:  "ACME Security Header",
+		Lang:        db.ReportLangEN,
+		Findings: []*db.DBFinding{
+			{ID: 1, Name: "Pre-Auth RCE", Severity: "exceptional", CreatedAt: now},
+			{ID: 2, Name: "Version Disclosure", Severity: "info", CreatedAt: now},
+		},
+		Retests: map[int64][]*db.FindingRetest{
+			1: {{FindingID: 1, Verdict: "reproduced", Notes: "Verified via callback", CreatedAt: now}},
+		},
+		AppendixAssets: map[string][]string{"ip": assets},
+	}
+
+	var buf bytes.Buffer
+	if err := BuildTaskDocx(in).Encode(&buf); err != nil {
+		t.Fatal(err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, f := range zr.File {
+		rc, _ := f.Open()
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(rc)
+		rc.Close()
+		files[f.Name] = b.String()
+		if strings.HasSuffix(f.Name, ".xml") || strings.HasSuffix(f.Name, ".rels") {
+			if err := xml.Unmarshal(b.Bytes(), new(any)); err != nil {
+				t.Fatalf("part %s invalid XML: %v", f.Name, err)
+			}
+		}
+	}
+	hdr, ok := files["word/header1.xml"]
+	if !ok || !strings.Contains(hdr, "ACME Security Header") {
+		t.Fatalf("expected word/header1.xml with headerText, got ok=%v", ok)
+	}
+	doc := files["word/document.xml"]
+	for _, want := range []string{
+		"headerReference",
+		"Uncategorized",
+		"Exceptional",
+		"Informational",
+		"Verified via callback",
+		"225",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("document.xml missing %q", want)
+		}
+	}
+	if strings.Contains(doc, "additional items omitted") {
+		t.Fatal("appendix should not truncate when AppendixAssetCap is 0")
+	}
+}

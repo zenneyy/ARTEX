@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -175,8 +176,8 @@ func ScanCrossDomainSurfaceHints(text string, uploadDir string) CrossDomainSurfa
 					}
 					addCloud(agent.CRSCloudSurface{Kind: kind, Target: full, Provider: prov, Detail: "uploaded manifest", Source: "task_upload"})
 				case (strings.HasSuffix(low, ".yaml") || strings.HasSuffix(low, ".yml")) && count <= 50:
-					if head, rerr := os.ReadFile(full); rerr == nil && len(head) > 0 {
-						snippet := string(head[:minIntBootstrap(len(head), 4096)])
+					if head, rerr := readFileHead(full, 4096); rerr == nil && len(head) > 0 {
+						snippet := string(head)
 						if strings.Contains(snippet, "openapi:") || strings.Contains(snippet, "swagger:") {
 							addTech(agent.CRSTechFingerprint{Target: full, Tech: "openapi"})
 						} else if strings.Contains(snippet, "apiVersion:") && strings.Contains(snippet, "kind:") {
@@ -195,6 +196,15 @@ func minIntBootstrap(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func readFileHead(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, maxBytes))
 }
 
 // BootstrapTaskCrossDomainSurfaces runs once on Engine.Run to populate CRSRuntime queues

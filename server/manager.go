@@ -71,16 +71,16 @@ type Task struct {
 	CompanyIDs         []int64 `json:"company_ids,omitempty"`
 	Status             string  `json:"status"` // persisted lifecycle status (done/failed/timeout 为终态；空/其它则由运行态推导)
 	// 任务级超时(见 docs/任务级超时与收尾设计.md)。DeadlineAt/FirstRunAt 为 unix 秒,0=未设/未运行。
-	TimeoutSeconds       int                    `json:"timeout_seconds"`
-	PlanHeartbeatSeconds int                    `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
-	CoverageEnabled      bool                   `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
+	TimeoutSeconds       int                       `json:"timeout_seconds"`
+	PlanHeartbeatSeconds int                       `json:"plan_heartbeat_seconds"` // planner 心跳触发间隔(秒)
+	CoverageEnabled      bool                      `json:"coverage_enabled"`       // 资产覆盖度功能开关(创建时定,默认开)
 	CapabilityLevel      int                       `json:"capability_level,omitempty"`
 	CapabilityOverrides  *pgdb.CapabilityOverrides `json:"capability_overrides,omitempty"`
 	StealthMode          string                    `json:"stealth_mode,omitempty"`
-	FirstRunAt           int64                  `json:"first_run_at,omitempty"`
-	DeadlineAt           int64                  `json:"deadline_at,omitempty"`
-	Store                *pgdb.ExplorationStore `json:"-"`
-	Guard                *guard.Guard           `json:"-"`
+	FirstRunAt           int64                     `json:"first_run_at,omitempty"`
+	DeadlineAt           int64                     `json:"deadline_at,omitempty"`
+	Store                *pgdb.ExplorationStore    `json:"-"`
+	Guard                *guard.Guard              `json:"-"`
 	notify               chan struct{}
 	lifecycleMu          sync.RWMutex
 	llmMu                sync.RWMutex
@@ -286,26 +286,26 @@ type DeleteTaskResult struct {
 // Manager owns the PostgreSQL data source (asset graph + every task's exploration
 // graph + config) and the in-memory set of task handles.
 type Manager struct {
-	dir         string
-	pg          *pgdb.DB
-	assets      *pgdb.AssetStore
-	traffic     *traffic.Traffic       // process-wide recording proxy (may be nil)
-	mihomo      *mihomo.Manager        // managed local mihomo core (nil in tests unless opened)
-	transparent *egress.Transparent    // optional transparent SOCKS5/REDIRECT/DNS egress forwarder
-	enrich      *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
-	interceptor *intercept.Interceptor // user-configured tool-call interception rules
-	oast        *port_oast.OAST        // OAST callback listener (nil unless oast.enabled)
-	vulnintel   *vulnintel.Store       // public CVE/KEV intel store (agent search_vulns reads it)
-	nucleiDir   string                 // local nuclei-templates checkout (synced on demand)
-	pattDir     string                 // local full-history PayloadsAllTheThings checkout
-	pattSyncRunning atomic.Bool
-	pattSyncPhase   atomic.Value // string
-	pattSyncCancel  atomic.Value // context.CancelFunc
-	vulnSyncMu        sync.Mutex
-	vulnSyncRunning   atomic.Bool
-	vulnSyncStartedAt atomic.Int64
-	vulnSyncCancel    atomic.Value // context.CancelFunc
-	vulnSyncPhase     atomic.Value // string
+	dir                string
+	pg                 *pgdb.DB
+	assets             *pgdb.AssetStore
+	traffic            *traffic.Traffic       // process-wide recording proxy (may be nil)
+	mihomo             *mihomo.Manager        // managed local mihomo core (nil in tests unless opened)
+	transparent        *egress.Transparent    // optional transparent SOCKS5/REDIRECT/DNS egress forwarder
+	enrich             *enrich.Engine         // engine-side asset auto-completion (DNS/HTTP)
+	interceptor        *intercept.Interceptor // user-configured tool-call interception rules
+	oast               *port_oast.OAST        // OAST callback listener (nil unless oast.enabled)
+	vulnintel          *vulnintel.Store       // public CVE/KEV intel store (agent search_vulns reads it)
+	nucleiDir          string                 // local nuclei-templates checkout (synced on demand)
+	pattDir            string                 // local full-history PayloadsAllTheThings checkout
+	pattSyncRunning    atomic.Bool
+	pattSyncPhase      atomic.Value // string
+	pattSyncCancel     atomic.Value // context.CancelFunc
+	vulnSyncMu         sync.Mutex
+	vulnSyncRunning    atomic.Bool
+	vulnSyncStartedAt  atomic.Int64
+	vulnSyncCancel     atomic.Value // context.CancelFunc
+	vulnSyncPhase      atomic.Value // string
 	vulnFastLaneMu     sync.Mutex
 	proxyCheckInFlight atomic.Bool
 	proxyCheckMu       sync.Mutex
@@ -315,15 +315,15 @@ type Manager struct {
 	// taskStateMu preserves commit order between PostgreSQL lifecycle writes and
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
 	// this outer write lock an older request could commit first and publish last.
-	taskStateMu sync.Mutex
-	mu          sync.RWMutex
+	taskStateMu     sync.Mutex
+	mu              sync.RWMutex
 	tasks           map[string]*Task
 	active          string
-	trafficOn       bool // 流量捕获开关（默认关；settings.traffic_capture）
-	resourceWorkers int  // resource-plan derived workers when settingWorkers is unset
-	trafficMode    string // 三段式流量模式：off | evidence | full
-	llmRecOn       bool   // LLM 录制开关（默认关；settings.llm_record）
-	llmRecBodyMode string
+	trafficOn       bool   // 流量捕获开关（默认关；settings.traffic_capture）
+	resourceWorkers int    // resource-plan derived workers when settingWorkers is unset
+	trafficMode     string // 三段式流量模式：off | evidence | full
+	llmRecOn        bool   // LLM 录制开关（默认关；settings.llm_record）
+	llmRecBodyMode  string
 	// 联网搜索开关与来源（默认关；settings.web_search_*）。brave-free 需要 braveKey；tavily 需要 tavilyKey。
 	// webSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关。
 	webSearchOn      bool
@@ -335,7 +335,7 @@ type Manager struct {
 	// (http/https/socks5, optional user:pass). Empty = direct. When traffic
 	// capture is on it becomes the MITM's upstream; when capture is off it is
 	// injected into agent bash env / WebFetch directly. See ProxyAddr.
-	globalProxy  string
+	globalProxy    string
 	lifeCtx        context.Context
 	lifeCancel     context.CancelFunc
 	recorderDown   atomic.Bool
@@ -443,15 +443,15 @@ const (
 	settingTrafficMode          = "traffic_mode"
 	settingEgressStrict         = "egress_strict_proxy"
 	settingEgressDirectFallback = "traffic_direct_record_fallback"
-	settingAgentTrafficBinding = "agent_traffic_binding"
-	settingWebSearchOn         = "web_search_enabled"
-	settingWebSearchBackend    = "web_search_backend"
-	settingBraveKey            = "brave_search_api_key"
-	settingTavilyKey           = "tavily_search_api_key"
-	settingWebSearchProxy      = "web_search_proxy"
-	settingInstallProxy        = "install_proxy"
-	settingVulnIntelOn         = "vulnintel_enabled"
-	settingNvdApiKey           = "nvd_api_key"
+	settingAgentTrafficBinding  = "agent_traffic_binding"
+	settingWebSearchOn          = "web_search_enabled"
+	settingWebSearchBackend     = "web_search_backend"
+	settingBraveKey             = "brave_search_api_key"
+	settingTavilyKey            = "tavily_search_api_key"
+	settingWebSearchProxy       = "web_search_proxy"
+	settingInstallProxy         = "install_proxy"
+	settingVulnIntelOn          = "vulnintel_enabled"
+	settingNvdApiKey            = "nvd_api_key"
 	// settingGlobalProxy is the global egress proxy for all target traffic
 	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
@@ -831,15 +831,29 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		go autoDetectLocalProxyForManager(m.lifeCtx, m)
 	}
 	m.enrich = enrich.New(m.assets, m.AuthenticatedProxyAddr, 4)
-	if enrGov, gErr := guard.NewBountyScopeGovernor(guard.BountyScopePolicy{
+	allowLab := config.AllowInternalTargets()
+	enrGov, gErr := guard.NewBountyScopeGovernor(guard.BountyScopePolicy{
 		ProgramName:        "EnrichGate",
 		InScopeDomains:     []string{"*"},
-		DisallowPrivateIPs: strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) != "1",
-		AllowPrivateLab:    strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1",
-		StrictDNS:          strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) != "1",
-		MaxRequestsPerSec:  20.0,
-	}); gErr == nil && enrGov != nil {
+		DisallowPrivateIPs: !allowLab,
+		AllowPrivateLab:    allowLab,
+		StrictDNS:          !allowLab,
+		MaxRequestsPerSec:  0,
+	})
+	labGov, lErr := guard.NewBountyScopeGovernor(guard.BountyScopePolicy{
+		ProgramName:        "EnrichGateLab",
+		InScopeDomains:     []string{"*"},
+		DisallowPrivateIPs: false,
+		AllowPrivateLab:    true,
+		StrictDNS:          false,
+		MaxRequestsPerSec:  0,
+	})
+	if gErr == nil && enrGov != nil {
 		m.enrich.SetGate(func(rawURL string) bool {
+			if config.AllowInternalTargets() && lErr == nil && labGov != nil {
+				ok, _ := labGov.ValidateTarget(rawURL)
+				return ok
+			}
 			ok, _ := enrGov.ValidateTarget(rawURL)
 			return ok
 		})
@@ -1248,7 +1262,6 @@ func (m *Manager) browserRuntimeOverlay(mCfg *pgdb.MCPServer, taskID int64, cdpE
 		return mCfg
 	}
 	cloned := *mCfg
-	proxy := m.ProxyAddr()
 	authProxy := m.AuthenticatedProxyAddrForTask(taskID)
 	cert := m.ProxyCACert()
 
@@ -1282,8 +1295,8 @@ func (m *Manager) browserRuntimeOverlay(mCfg *pgdb.MCPServer, taskID int64, cdpE
 			args = append(args, "--cdp-endpoint", cdpEndpoint)
 		}
 	}
-	if proxy != "" && cdpEndpoint == "" {
-		args = append(args, "--proxy-server", proxy)
+	if authProxy != "" && cdpEndpoint == "" {
+		args = append(args, "--proxy-server", authProxy)
 	}
 	if storageState != "" && cdpEndpoint == "" && !isChromeDevTools {
 		args = append(args, "--storage-state", storageState)
@@ -1293,13 +1306,11 @@ func (m *Manager) browserRuntimeOverlay(mCfg *pgdb.MCPServer, taskID int64, cdpE
 	if env == nil {
 		env = map[string]string{}
 	}
-	if proxy != "" {
-		if authProxy != "" {
-			env["HTTP_PROXY"] = authProxy
-			env["HTTPS_PROXY"] = authProxy
-			env["http_proxy"] = authProxy
-			env["https_proxy"] = authProxy
-		}
+	if authProxy != "" {
+		env["HTTP_PROXY"] = authProxy
+		env["HTTPS_PROXY"] = authProxy
+		env["http_proxy"] = authProxy
+		env["https_proxy"] = authProxy
 		if cert != "" {
 			env["NODE_EXTRA_CA_CERTS"] = cert
 		}
@@ -1428,24 +1439,6 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 // So the global proxy takes effect in both modes: at the MITM's upstream when
 // capturing, in the agent's own bash env / WebFetch when not.
 const strictEgressBlockProxy = "http://127.0.0.1:1"
-
-func (m *Manager) fallbackProxyLocked() string {
-	if m.traffic != nil {
-		if p := m.traffic.ProxyPoolPick(""); p != "" {
-			return p
-		}
-	}
-	m.mu.RLock()
-	g := m.globalProxy
-	m.mu.RUnlock()
-	if g != "" {
-		return g
-	}
-	if m.traffic != nil && (m.traffic.StrictEgress() || (m.traffic.StrictEgress() && m.traffic.ProxyPoolConfigured())) {
-		return strictEgressBlockProxy
-	}
-	return ""
-}
 
 func (m *Manager) ProxyAddr() string {
 	if m.traffic != nil && m.TrafficEnabled() {
@@ -1700,11 +1693,11 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		SourceTaskIDs:  append([]int64(nil), pt.SourceTaskIDs...),
 		CompanyIDs:     append([]int64(nil), pt.CompanyIDs...),
 		TimeoutSeconds: pt.TimeoutSeconds, PlanHeartbeatSeconds: pt.PlanHeartbeatSeconds,
-		CoverageEnabled: pt.CoverageEnabled,
+		CoverageEnabled:     pt.CoverageEnabled,
 		CapabilityLevel:     pt.CapabilityLevel,
 		CapabilityOverrides: pt.CapabilityOverrides,
 		StealthMode:         pt.StealthMode,
-		FirstRunAt:      unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
+		FirstRunAt:          unixOrZero(pt.FirstRunAt), DeadlineAt: unixOrZero(pt.DeadlineAt),
 		Store: store, Guard: guard.NewWithDefaultScope(ic), notify: make(chan struct{}, 1),
 	}
 	t.Guard.SetTaskID(pt.ID)
@@ -2041,6 +2034,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
+		agent.RegisterTaskCapabilityWithOverrides(pt.ID, pt.CapabilityLevel, pt.StealthMode, pt.CapabilityOverrides)
 		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
@@ -2389,11 +2383,14 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 
 // SetTaskPeakHold persists the system-level peak-valley hold and syncs the in-memory lifecycle & deadline clock.
 func (m *Manager) SetTaskPeakHold(id string, hold bool) error {
+	m.taskStateMu.Lock()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
+		m.taskStateMu.Unlock()
 		return err
 	}
 	if err := m.pg.SetPeakHold(n, hold); err != nil {
+		m.taskStateMu.Unlock()
 		return err
 	}
 	var updatedDL int64
@@ -2411,6 +2408,7 @@ func (m *Manager) SetTaskPeakHold(id string, hold bool) error {
 	}
 	cb := m.onDeadlineSync
 	m.mu.Unlock()
+	m.taskStateMu.Unlock()
 	if cb != nil && updatedDL > 0 {
 		cb(id, updatedDL)
 	}
@@ -2501,6 +2499,8 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 // staged while PostgreSQL excludes asset/anchor writers. Both are restored on a
 // database failure and purged only after its commit.
 func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResult, error) {
+	m.taskStateMu.Lock()
+	defer m.taskStateMu.Unlock()
 	result := DeleteTaskResult{Deleted: id}
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
@@ -2743,6 +2743,15 @@ func writeTaskFileJournal(path string, journal taskFileDeleteJournal) error {
 }
 
 func recoverTaskFileStaging(dataDir string, taskExists func(string) bool) (int, error) {
+	return recoverTaskFileStagingChecked(dataDir, func(id string) (bool, error) {
+		if taskExists == nil {
+			return true, nil
+		}
+		return taskExists(id), nil
+	})
+}
+
+func recoverTaskFileStagingChecked(dataDir string, taskExists func(string) (bool, error)) (int, error) {
 	parent := filepath.Join(dataDir, ".delete-staging")
 	entries, err := os.ReadDir(parent)
 	if err != nil {
@@ -2769,16 +2778,23 @@ func recoverTaskFileStaging(dataDir string, taskExists func(string) bool) (int, 
 			if i := strings.IndexByte(taskID, '-'); i > 0 {
 				taskID = taskID[:i]
 			}
-			if taskID != "" && !taskExists(taskID) {
-				if rmErr := os.RemoveAll(filepath.Join(dataDir, "tasks", taskID)); rmErr != nil {
-					errs = append(errs, fmt.Errorf("清理旧任务目录 %s: %w", taskID, rmErr))
+			if taskID != "" {
+				exists, checkErr := taskExists(taskID)
+				if checkErr != nil {
+					errs = append(errs, fmt.Errorf("校验任务 %s 是否存在失败: %w", taskID, checkErr))
 					continue
 				}
-				if rmErr := os.RemoveAll(stageDir); rmErr != nil {
-					errs = append(errs, fmt.Errorf("清理旧任务文件暂存 %s: %w", stageDir, rmErr))
-					continue
+				if !exists {
+					if rmErr := os.RemoveAll(filepath.Join(dataDir, "tasks", taskID)); rmErr != nil {
+						errs = append(errs, fmt.Errorf("清理旧任务目录 %s: %w", taskID, rmErr))
+						continue
+					}
+					if rmErr := os.RemoveAll(stageDir); rmErr != nil {
+						errs = append(errs, fmt.Errorf("清理旧任务文件暂存 %s: %w", stageDir, rmErr))
+						continue
+					}
+					recovered++
 				}
-				recovered++
 			}
 			continue
 		}
@@ -2791,7 +2807,12 @@ func recoverTaskFileStaging(dataDir string, taskExists func(string) bool) (int, 
 			errs = append(errs, fmt.Errorf("拒绝越界的任务文件暂存日志 %s", journalPath))
 			continue
 		}
-		if taskExists(journal.TaskID) {
+		exists, checkErr := taskExists(journal.TaskID)
+		if checkErr != nil {
+			errs = append(errs, fmt.Errorf("校验任务 %s 是否存在失败: %w", journal.TaskID, checkErr))
+			continue
+		}
+		if exists {
 			if err := restoreTaskFileJournal(journal); err != nil {
 				errs = append(errs, err)
 				continue

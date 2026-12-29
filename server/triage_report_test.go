@@ -168,3 +168,17 @@ func TestRegenerateFindingReportRouteBadID(t *testing.T) {
 		t.Fatalf("expected 400 for non-numeric finding id, got %d", rec.Code)
 	}
 }
+
+func TestTaskTestWindowForLang(t *testing.T) {
+	openTask := &Task{FirstRunAt: 1700000000}
+	if got := taskTestWindowForLang(openTask, db.ReportLangEN); !strings.Contains(got, "onward") || strings.Contains(got, "起") {
+		t.Fatalf("EN open window unexpected: %q", got)
+	}
+	if got := taskTestWindowForLang(openTask, db.ReportLangZH); !strings.Contains(got, "起") {
+		t.Fatalf("ZH open window unexpected: %q", got)
+	}
+	closedTask := &Task{FirstRunAt: 1700000000, CompletedAt: 1700003600}
+	if got := taskTestWindowForLang(closedTask, db.ReportLangEN); !strings.Contains(got, " ~ ") {
+		t.Fatalf("closed window unexpected: %q", got)
+	}
+}

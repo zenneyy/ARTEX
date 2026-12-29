@@ -165,3 +165,92 @@ func TestBilingualExportsENAndZH(t *testing.T) {
 		}
 	}
 }
+
+func TestDocxPreservesArtifactImagesAndStripSectionsFenceSafe(t *testing.T) {
+	// 1x1 PNG
+	pngBytes := []byte{
+		0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+		0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00,
+		0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+		0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d, 0xb0, 0x00, 0x00, 0x00,
+		0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+	}
+
+	f := &db.DBFinding{
+		ID:         91,
+		Name:       "Embedded Artifact & Fence Test",
+		VulnClass:  "IDOR",
+		Severity:   "high",
+		ReportLang: db.ReportLangEN,
+		Report: "## Triage Scorecard\n\nScorecard line\n\n```\n## Inside Fence Should Not Break\n```\n\n##\nNext Heading After Bare H2\n\n## Executive Summary\n\n" +
+			"```markdown\n## Triage Scorecard\nKeep this fenced example\n```\n\n" +
+			"![Proof Capture](artifact:7)\n![Missing Capture](artifact:99)\n",
+	}
+
+	calledID := int64(0)
+	var buf bytes.Buffer
+	doc := BuildFindingDocx(FindingDocxInput{
+		Finding:       f,
+		GeneratedAt:   time.Now().UTC(),
+		ArtifactNames: map[int64]string{7: "proof.png", 99: "missing.png"},
+		Lang:          db.ReportLangEN,
+		ArtifactImage: func(id int64) ([]byte, string, bool) {
+			if id == 7 {
+				calledID = id
+				return pngBytes, "Auth Bypass Proof", true
+			}
+			return nil, "", false
+		},
+	})
+	if err := doc.Encode(&buf); err != nil {
+		t.Fatalf("Encode failed: %v", err)
+	}
+	if calledID != 7 {
+		t.Fatalf("expected ArtifactImage(7) to be called even when ArtifactNames is set, got %d", calledID)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, zf := range zr.File {
+		rc, _ := zf.Open()
+		var b bytes.Buffer
+		_, _ = b.ReadFrom(rc)
+		rc.Close()
+		files[zf.Name] = b.String()
+	}
+	if _, ok := files["word/media/image1.png"]; !ok {
+		t.Fatal("expected embedded screenshot word/media/image1.png in DOCX")
+	}
+	docXML := files["word/document.xml"]
+	for _, want := range []string{
+		"Figure 1: Auth Bypass Proof",
+		"Next Heading After Bare H2",
+		"Keep this fenced example",
+		"(Evidence image: Missing Capture — attachment missing or non-embeddable)",
+	} {
+		if !strings.Contains(docXML, want) {
+			t.Fatalf("document.xml missing %q", want)
+		}
+	}
+	if strings.Contains(docXML, "Scorecard line") {
+		t.Fatal("Scorecard section was not stripped")
+	}
+
+	// Verify ImpactHeading sanitizes f.Summary when f.Report is empty.
+	fFallback := &db.DBFinding{
+		ID:         92,
+		Name:       "Fallback Sanitize",
+		VulnClass:  "SQLi",
+		Severity:   "high",
+		Summary:    "[Taxonomy: CWE-89]\nReal impact prose.\n- Marker: povverify:92:deadbeef01:confirmed",
+		ReportLang: db.ReportLangEN,
+	}
+	cleanFallback := RenderCleanFindingBody(fFallback, nil, db.ReportLangEN)
+	if strings.Contains(cleanFallback, "[Taxonomy:") || strings.Contains(cleanFallback, "povverify:") {
+		t.Fatalf("ImpactHeading leaked unsanitized summary markers:\n%s", cleanFallback)
+	}
+}

@@ -109,8 +109,8 @@ func (s *Server) pgCreateConversation(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if req.TaskID != nil && *req.TaskID > 0 {
-		if req.AgentKey != "pentest" && req.AgentKey != "retester" && req.AgentKey != planReviewAgentKey {
-			writeErr(w, 400, "仅 pentest、retester、planreview 会话支持绑定任务上下文")
+		if req.AgentKey != "pentest" && req.AgentKey != "retester" && req.AgentKey != planReviewAgentKey && a.Builtin {
+			writeErr(w, 400, "仅 pentest、retester、planreview 或自定义 Agent 会话支持绑定任务上下文")
 			return
 		}
 		tk, terr := pg.GetTask(*req.TaskID)
@@ -415,8 +415,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 		Message     string           `json:"message"`
 		Attachments []chatAttachment `json:"attachments,omitempty"` // 方式1 上传的文件(路径相对会话工作目录)
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+	if !decodeConversationRequest(w, r, &req) {
 		return
 	}
 	msg := strings.TrimSpace(req.Message)
@@ -581,7 +580,7 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}
 	var runErr error
 	if c.TaskID != nil && *c.TaskID > 0 {
-		runErr = s.runTaskConversationTurn(ctx, c, ca, msg, maxTurns, maxDuration, webSearch, emit)
+		runErr = s.runTaskConversationTurn(ctx, cancel, c, ca, msg, maxTurns, maxDuration, webSearch, emit)
 	} else {
 		_, runErr = ca.Chat(ctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit)
 	}
@@ -597,21 +596,23 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	_ = pg.TouchConversation(c.ID)
 }
 
-func (s *Server) runTaskConversationTurn(ctx context.Context, c *db.Conversation, ca *agent.ChatAgent, msg string,
+func (s *Server) runTaskConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, ca *agent.ChatAgent, msg string,
 	maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) error {
+	_ = cancel
 	if c.TaskID == nil || *c.TaskID <= 0 {
 		return errors.New("任务绑定会话缺少任务 id")
 	}
-	if c.AgentKey != planReviewAgentKey && c.AgentKey != "pentest" && c.AgentKey != "retester" {
-		return errors.New("任务绑定会话当前仅支持 planreview、pentest 与 retester")
-	}
 	taskID := *c.TaskID
-	t, ok := s.m.Task(strconv.FormatInt(taskID, 10))
-	if !ok || t == nil || s.engine.IsDeleting(t.ID) {
+	t := s.m.ResolveTask(strconv.FormatInt(taskID, 10))
+	if t == nil || s.engine.IsDeleting(t.ID) {
 		return errors.New("任务已归档或正在删除，任务绑定会话不可继续")
 	}
 	if isTerminalStatus(t.lifecycleSnapshot().Status) {
 		return errors.New("任务已结束，任务绑定会话不能继续发送；如需继续请先恢复任务")
+	}
+	canonicalTaskID := taskID
+	if parsed, perr := strconv.ParseInt(t.ID, 10, 64); perr == nil && parsed > 0 {
+		canonicalTaskID = parsed
 	}
 	var compStore *db.CompanyStore
 	var progProf *db.ProgramProfile
@@ -623,9 +624,25 @@ func (s *Server) runTaskConversationTurn(ctx context.Context, c *db.Conversation
 			progProf = p
 		}
 	}
+	supportsTaskChat := c.AgentKey == planReviewAgentKey || c.AgentKey == "pentest" || c.AgentKey == "retester"
+	if !supportsTaskChat {
+		var a *db.Agent
+		if s.m.pg != nil {
+			a, _ = s.m.pg.GetAgentByKey(c.AgentKey)
+		}
+		if a == nil || a.Builtin {
+			return errors.New("任务绑定会话当前仅支持 planreview、pentest、retester 与自定义 Agent")
+		}
+		enriched := msg
+		if c.Origin != "trigger" {
+			enriched = s.appendTaskContextForAgent(msg, t, canonicalTaskID, progProf)
+		}
+		_, err := ca.Chat(ctx, c.AgentKey, s.convBusyKey(c.ID), enriched, maxTurns, maxDuration, webSearch, emit)
+		return err
+	}
 	sessionID := fmt.Sprintf("exp%d-%s-%d", t.Store.ID(), c.AgentKey, c.ID)
 	spec := agent.TaskChatSpec{
-		TaskID:             taskID,
+		TaskID:             canonicalTaskID,
 		Goal:               t.Goal,
 		Store:              t.Store,
 		Assets:             s.m.assets,
@@ -645,6 +662,35 @@ func (s *Server) runTaskConversationTurn(ctx context.Context, c *db.Conversation
 	}
 	_, err := ca.ChatInTask(ctx, c.AgentKey, spec, msg, maxTurns, maxDuration, webSearch, emit)
 	return err
+}
+
+func (s *Server) appendTaskContextForAgent(msg string, t *Task, taskID int64, pp *db.ProgramProfile) string {
+	if t == nil {
+		return msg
+	}
+	var b strings.Builder
+	if h := taskContextHeader(taskID, t.Description, t.Goal); h != "" {
+		b.WriteString(h)
+	}
+	if s.m != nil && s.m.dir != "" && t.ID != "" {
+		fmt.Fprintf(&b, "\n【任务工作目录】%s（附件目录：%s）",
+			filepath.Join(s.m.dir, "tasks", t.ID),
+			filepath.Join(s.m.dir, "tasks", t.ID, "uploads"))
+	}
+	if pp != nil && !pp.IsZero() {
+		if profBlock := agent.ProgramProfileBlock(pp); profBlock != "" {
+			b.WriteString(profBlock)
+		}
+	}
+	if fi := agent.GetTaskBlackboard(taskID).RenderFailureIntelligencePrompt(""); fi != "" {
+		b.WriteString(fi)
+	}
+	if b.Len() == 0 {
+		return msg
+	}
+	b.WriteString("\n\n")
+	b.WriteString(msg)
+	return b.String()
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing策略 (see the
@@ -683,7 +729,7 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 // merging by task / all / none); parallel → run each fire in its own concurrent
 // conversation up to trigger_max_parallel. Distinct agents always run concurrently.
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.chatAgentRef() == nil {
+	if s.m.pg == nil || s.resolveChatAgent(&db.Conversation{AgentKey: agentKey}) == nil {
 		return
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
@@ -878,24 +924,69 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		}
 	}()
 	pg := s.m.pg
-	c, err := pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
+	isCustomAgent := false
+	if a, err := pg.GetAgentByKey(item.agentKey); err == nil && a != nil && !a.Builtin {
+		isCustomAgent = true
+	}
+	tids := item.taskIDs
+	if len(tids) == 0 && item.taskID > 0 {
+		tids = []int64{item.taskID}
+	}
+	var primaryTask *Task
+	if item.taskID > 0 && s.m != nil {
+		primaryTask = s.m.ResolveTask(strconv.FormatInt(item.taskID, 10))
+		if primaryTask != nil {
+			if strings.TrimSpace(item.taskDesc) == "" {
+				item.taskDesc = primaryTask.Description
+			}
+			if strings.TrimSpace(item.taskGoal) == "" {
+				item.taskGoal = primaryTask.Goal
+			}
+		}
+	}
+	var c *db.Conversation
+	var err error
+	if len(tids) == 1 && tids[0] > 0 && primaryTask != nil && !s.engine.IsDeleting(primaryTask.ID) &&
+		!isTerminalStatus(primaryTask.lifecycleSnapshot().Status) &&
+		(item.agentKey == "pentest" || item.agentKey == "retester" || isCustomAgent) {
+		c, err = pg.CreateTaskConversation(item.agentKey, firstLine(item.title, 60), nil, tids[0], "trigger")
+	} else {
+		c, err = pg.CreateConversation(item.agentKey, firstLine(item.title, 60), nil)
+	}
 	if err != nil {
 		log.Printf("[trigger] create conversation for %s failed: %v", item.agentKey, err)
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
-	if item.agentKey == "reporter" || item.agentKey == "pentest" || item.agentKey == "retester" {
-		tids := item.taskIDs
-		if len(tids) == 0 && item.taskID > 0 {
-			tids = []int64{item.taskID}
-		}
+	if item.agentKey == "reporter" || item.agentKey == "pentest" || item.agentKey == "retester" || isCustomAgent {
 		seenTID := map[int64]bool{}
 		for _, tid := range tids {
 			if tid <= 0 || seenTID[tid] {
 				continue
 			}
 			seenTID[tid] = true
-			if pp, found, perr := pg.GetTaskProgramProfile(strconv.FormatInt(tid, 10)); perr == nil && found && pp != nil && !pp.IsZero() {
+			taskLookupID := strconv.FormatInt(tid, 10)
+			bbTID := tid
+			var rt *Task
+			if s.m != nil {
+				rt = s.m.ResolveTask(taskLookupID)
+			}
+			if rt != nil {
+				taskLookupID = rt.ID
+				if parsed, perr := strconv.ParseInt(rt.ID, 10, 64); perr == nil && parsed > 0 {
+					bbTID = parsed
+				}
+				if !strings.Contains(msg, fmt.Sprintf("任务 #%d", tid)) {
+					if h := taskContextHeader(tid, rt.Description, rt.Goal); h != "" {
+						msg += "\n" + h
+					}
+				}
+				if item.agentKey == "pentest" || item.agentKey == "retester" || isCustomAgent {
+					msg += fmt.Sprintf("\n【任务 #%s 工作目录】%s（附件目录：%s）",
+						rt.ID, filepath.Join(s.m.dir, "tasks", rt.ID), filepath.Join(s.m.dir, "tasks", rt.ID, "uploads"))
+				}
+			}
+			if pp, found, perr := pg.GetTaskProgramProfile(taskLookupID); perr == nil && found && pp != nil && !pp.IsZero() {
 				if item.agentKey == "reporter" {
 					if taxBlock := agent.RenderReporterTaxonomyBlock(pp); taxBlock != "" {
 						if len(tids) > 1 {
@@ -907,8 +998,8 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 					msg += profBlock
 				}
 			}
-			if item.agentKey == "pentest" || item.agentKey == "retester" {
-				if fi := agent.GetTaskBlackboard(tid).RenderFailureIntelligencePrompt(""); fi != "" {
+			if item.agentKey == "pentest" || item.agentKey == "retester" || isCustomAgent {
+				if fi := agent.GetTaskBlackboard(bbTID).RenderFailureIntelligencePrompt(""); fi != "" {
 					msg += fi
 				}
 			}

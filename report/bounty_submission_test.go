@@ -3,6 +3,7 @@ package report
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -104,6 +105,64 @@ func TestSanitizeFilename(t *testing.T) {
 		out := sanitizeFilename(c.input)
 		if out != c.expected {
 			t.Errorf("sanitizeFilename(%q) = %q, expected %q", c.input, out, c.expected)
+		}
+	}
+}
+
+func TestBountySubmission_DefaultOutDirZHTemplatesBackticksAndSeverities(t *testing.T) {
+	// Default OutDir must not be "."
+	pkgDefault, err := GenerateBountySubmission(BountySubmissionRequest{
+		Title:     "ZH Info Check",
+		VulnClass: "SSRF",
+		Severity:  "info",
+		Lang:      "zh",
+	})
+	if err != nil {
+		t.Fatalf("GenerateBountySubmission default OutDir failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = os.Remove(pkgDefault.MarkdownReportPath)
+		_ = os.Remove(pkgDefault.JSONManifestPath)
+	})
+	if filepath.Dir(pkgDefault.MarkdownReportPath) == "." {
+		t.Fatalf("default OutDir must not be '.', got %q", pkgDefault.MarkdownReportPath)
+	}
+	if pkgDefault.Severity != "INFO" {
+		t.Fatalf("expected normalized severity INFO, got %q", pkgDefault.Severity)
+	}
+
+	tmpDir := t.TempDir()
+	pkg, err := GenerateBountySubmission(BountySubmissionRequest{
+		Title:                "Pre-Auth Chain",
+		VulnClass:            "RCE",
+		TargetEndpoint:       "https://api.example.com/eval`test`",
+		Severity:             "exceptional",
+		Lang:                 "zh",
+		CurlCommand:          "curl -d '```payload```' https://api.example.com/eval",
+		PoVPayload:           "```python\nprint(1)\n```",
+		ExtractedProof:       "{\"out\":\"```ok```\"}",
+		DualCriteriaVerified: true,
+		OutDir:               tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("GenerateBountySubmission ZH exceptional failed: %v", err)
+	}
+	raw, err := os.ReadFile(pkg.MarkdownReportPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md := string(raw)
+	for _, want := range []string{
+		"## 漏洞元数据",
+		"超危(exceptional)",
+		"双重准则验证通过",
+		"````bash",
+		"````text",
+		"````json",
+		"`` https://api.example.com/eval`test` ``",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("ZH bounty report missing %q:\n%s", want, md)
 		}
 	}
 }

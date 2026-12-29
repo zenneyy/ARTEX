@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -43,11 +44,17 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.engine.decInflight(t.ID)
 
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var body struct {
 		Text      string `json:"text"`
 		VulnClass string `json:"vulnclass"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
 		writeErr(w, 400, "invalid JSON")
 		return
 	}
@@ -70,7 +77,11 @@ func (s *Server) addGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	t.NotifyGoal([]string{text}) // 记「人新增了目标:…」触发并唤醒 planner
 	s.reviveTask(t)              // 把已完成/暂停的任务拉回运行态继续跑
-	node, _ := t.Store.GetNode(id)
+	node, err := t.Store.GetNode(id)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	if node == nil {
 		writeErr(w, 500, "目标写入后读取失败")
 		return
@@ -97,11 +108,17 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad goal id")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	var body struct {
 		Text      string `json:"text"`
 		VulnClass string `json:"vulnclass"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeErr(w, http.StatusRequestEntityTooLarge, "请求体过大")
+			return
+		}
 		writeErr(w, 400, "invalid JSON")
 		return
 	}
@@ -126,7 +143,11 @@ func (s *Server) editGoal(w http.ResponseWriter, r *http.Request) {
 	}
 	t.NotifyGoalEdited(oldText, text) // 记「人修改了目标由 old 变为 new」触发并唤醒 planner
 	s.reviveTask(t)                   // 与新增一致:复活任务据新目标重判
-	updated, _ := t.Store.GetNode(gid)
+	updated, err := t.Store.GetNode(gid)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
 	if updated == nil {
 		writeErr(w, 500, "目标更新后读取失败")
 		return
