@@ -18,12 +18,12 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/telemetry"
 	"github.com/Autumn-27/norma/agentcore"
-	"go.opentelemetry.io/otel/attribute"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Worker is an LLM work agent (docs §4.4): it claims ONE intent, completes it
@@ -66,17 +66,17 @@ type Worker struct {
 	programProfile   *db.ProgramProfile
 	visionFn         func() bool
 	primitiveStore   *db.PrimitiveStore
-	prov            llm.Provider
-	model           string
-	workDir         string
-	proxyAddr       string
-	proxyAuthAddr   string            // authenticated proxy URL (never placed in prompt/UI)
-	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
-	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
-	window          int               // context window in tokens (for compaction)
-	windowFn        func() int        // optional dynamic task-chain minimum
-	maxTurns        int               // max agent turns per run (0 = unlimited)
+	prov             llm.Provider
+	model            string
+	workDir          string
+	proxyAddr        string
+	proxyAuthAddr    string            // authenticated proxy URL (never placed in prompt/UI)
+	proxyCACert      string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
+	webSearch        WebSearchOpts     // web_search tool backend selection (off by default)
+	tx               *transcript.Store // raw LLM conversation persistence (nil = off)
+	window           int               // context window in tokens (for compaction)
+	windowFn         func() int        // optional dynamic task-chain minimum
+	maxTurns         int               // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
@@ -691,8 +691,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// worker 有。仅【全局态势 overview】留在启动 user 消息里——它可降级、容忍 stale，压掉无碍。
 	// 本次意图的专属工作目录 <workDir>/tasks/<taskID>/i<intentID>，引擎侧先建好。
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	proxyURL := effectiveProxyURLForTask(w.proxyAddr, w.proxyAuthAddr, taskID)
 	tsx.SetRunDir(runDir)
-	tsx.SetEgressProxy(w.proxyAddr, w.proxyCACert)
+	tsx.SetEgressProxy(proxyURL, w.proxyCACert)
 	tsx.SetVision(effVision)
 	tsx.SetProgramProfile(w.programProfile)
 	tsx.SetArtifactRecorder(w.artifactRecorder)
@@ -764,7 +765,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// WebFetch 走记录代理，其 HTTP 与 curl 一样被留痕；载入代理 CA 让经 MITM
 		// 重签的 HTTPS 证书能【正常校验通过】（而非关掉校验）。proxy 空则直连。
 		EnableWebFetch: true,
-		WebFetchProxy:  effectiveProxyURLForTask(w.proxyAddr, w.proxyAuthAddr, taskID),
+		WebFetchProxy:  proxyURL,
 		WebFetchCACert: w.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立的出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
@@ -777,7 +778,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchModel:   effWebSearch.DeepSeekModel,
 		WebSearchProxy:        effWebSearch.Proxy,
 		// Bash 子命令的 HTTP 默认走记录代理 + 信任其 CA（工具无需 -x/-k）。
-		BashEnv:    workerBashEnv(taskID, effectiveProxyURLForTask(w.proxyAddr, w.proxyAuthAddr, taskID), w.proxyCACert),
+		BashEnv:    workerBashEnv(taskID, proxyURL, w.proxyCACert),
 		WorkingDir: runDir,
 		MaxTurns:   effMaxTurns, // 0 = unlimited (configurable per role in agent management)
 		// 墙钟预算,轮边界判,不打断半路;0 = 不限。有任务级 deadline 时夹逼到 min(自身预算,
@@ -791,9 +792,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// full output preserved on disk. 截断上限用 SDK 默认(30000 字符)。
 		ToolOutputDir: cmdOutDir(runDir),
 		Compaction:    compactionConfig(w.compactionWindowFor(agentKey)), // long tool-heavy runs stay within the window
-		Todos:         actool.NewTodoStore(),                  // 会话级临时待办（TodoWrite），纯规划用，退出即丢
-		NonStreaming:  w.nonStreamingFor(agentKey),            // 该 profile 选非流式时走 Provider.Complete
-		MaxTokens:     w.maxTokensFor(agentKey),               // 0 = 不发上限,由服务端默认值决定
+		Todos:         actool.NewTodoStore(),                             // 会话级临时待办（TodoWrite），纯规划用，退出即丢
+		NonStreaming:  w.nonStreamingFor(agentKey),                       // 该 profile 选非流式时走 Provider.Complete
+		MaxTokens:     w.maxTokensFor(agentKey),                          // 0 = 不发上限,由服务端默认值决定
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = wrapToolLog(hooks, KindWorker, fmt.Sprintf("%s · #%d", name, intent.ID))

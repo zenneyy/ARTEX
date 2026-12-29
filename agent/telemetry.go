@@ -7,12 +7,13 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/telemetry"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 type tracedTool struct{ actool.CoreTool }
@@ -38,7 +39,7 @@ func (t *tracedTool) Call(ctx context.Context, in json.RawMessage, tc *actool.To
 	}
 	span.SetAttributes(
 		attribute.Bool("tool.is_error", res.IsError),
-		attribute.Int("tool.result_chars", len([]rune(res.Flatten()))),
+		attribute.Int("tool.result_chars", utf8.RuneCountInString(res.Flatten())),
 	)
 	if res.IsError {
 		span.SetStatus(codes.Error, "tool returned error result")

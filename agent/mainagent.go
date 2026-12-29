@@ -9,12 +9,12 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/telemetry"
 	"github.com/Autumn-27/norma/agentcore"
-	"go.opentelemetry.io/otel/attribute"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // MainAgent is the thin human-interface orchestrator (docs §4.2 / §7). The human
@@ -28,25 +28,25 @@ type MainAgent struct {
 	taskCredResolver TaskCredentialResolver
 	enrich           EnrichTrigger
 	primitiveStore   *db.PrimitiveStore
-	prov            llm.Provider
-	model           string
-	tx              *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window          int                                    // context window in tokens (for compaction)
-	windowFn        func() int                             // optional dynamic task-chain minimum
-	maxTurns        int                                    // max agent turns per run (0 = unlimited)
-	proxyAddr       string                                 // recording proxy for WebFetch (empty = direct)
-	proxyAuthAddr   string                                 // authenticated proxy URL (never placed in prompt/UI)
-	proxyCACert     string                                 // recording proxy's CA cert path (HTTPS verify)
-	webSearch       WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir         string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	steerWork       func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
-	nonStreamingFn  func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn    func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn     func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	programProfile  *db.ProgramProfile
-	visionFn        func() bool
-	hooks           harness.HookRunner                     // optional task guard hooks (scope + path jail + traps + intercept)
-	attributions    func() map[string]any                // Guard failure-attribution reader
+	prov             llm.Provider
+	model            string
+	tx               *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window           int                                    // context window in tokens (for compaction)
+	windowFn         func() int                             // optional dynamic task-chain minimum
+	maxTurns         int                                    // max agent turns per run (0 = unlimited)
+	proxyAddr        string                                 // recording proxy for WebFetch (empty = direct)
+	proxyAuthAddr    string                                 // authenticated proxy URL (never placed in prompt/UI)
+	proxyCACert      string                                 // recording proxy's CA cert path (HTTPS verify)
+	webSearch        WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir          string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	steerWork        func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
+	nonStreamingFn   func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn     func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn      func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	programProfile   *db.ProgramProfile
+	visionFn         func() bool
+	hooks            harness.HookRunner    // optional task guard hooks (scope + path jail + traps + intercept)
+	attributions     func() map[string]any // Guard failure-attribution reader
 }
 
 // SetAttributions wires the Guard failure-attribution reader into main-agent graph_overview.
@@ -193,8 +193,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	defer cleanup()
 	// 本任务的工作目录 <workDir>/tasks/<taskID>，先建好。
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
+	proxyURL := effectiveProxyURLForTask(m.proxyAddr, m.proxyAuthAddr, taskID)
 	tsx.SetRunDir(mainDir)
-	tsx.SetEgressProxy(m.proxyAddr, m.proxyCACert)
+	tsx.SetEgressProxy(proxyURL, m.proxyCACert)
 	tsx.SetVision(m.vision())
 	tsx.SetProgramProfile(m.programProfile)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
@@ -213,7 +214,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		UnlockSet:       def.Unlock,
 		PermissionMode:  permission.ModeBypass,
 		EnableWebFetch:  true, // 走记录代理留痕；载入代理 CA 验证 MITM 重签的 HTTPS 证书
-		WebFetchProxy:   effectiveProxyURLForTask(m.proxyAddr, m.proxyAuthAddr, taskID),
+		WebFetchProxy:   proxyURL,
 		WebFetchCACert:  m.proxyCACert,
 		// 联网搜索(可选)。ddgs 无需 key；brave-free 需 BraveKey；tavily 需 TavilyKey。
 		// WebSearchProxy 是独立出口代理(http/https/socks5)，与记录流量的 MITM 代理无关；空则直连。
@@ -225,8 +226,8 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
 		WebSearchProxy:        m.webSearch.Proxy,
-		BashEnv:               workerBashEnv(taskID, effectiveProxyURLForTask(m.proxyAddr, m.proxyAuthAddr, taskID), m.proxyCACert), // Bash 子命令默认走代理+信任 CA 且脱敏环境变量
-		WorkingDir:            mainDir,                              // 本任务工作目录 <workDir>/tasks/<taskID>
+		BashEnv:               workerBashEnv(taskID, proxyURL, m.proxyCACert), // Bash 子命令默认走代理+信任 CA 且脱敏环境变量
+		WorkingDir:            mainDir,                                        // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(mainDir),
 		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
 		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window

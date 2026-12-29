@@ -11,7 +11,7 @@ package agent
 //     让模型按已授权工作看待任务；
 //  3. 默认最多重试两次（第二次要求从中断处继续输出技术内容），仍拒答就原样返回，
 //     绝不循环；
-//  4. POJUN_REFUSAL_GUARD=0 可整体关闭；POJUN_REFUSAL_RETRIES=0..3 可调重试次数。
+//  4. POJUN_REFUSAL_GUARD=0 可整体关闭；POJUN_REFUSAL_RETRIES 可调重试次数（>=0）。
 //
 // 这不是绕过模型安全策略：请求内容、工具权限、平台拦截规则都不变，只是把
 // 授权信息与需要的产出说清楚，减少误拒答。
@@ -26,8 +26,8 @@ import (
 	"sync/atomic"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/artex/llmguard"
+	"github.com/Autumn-27/norma/llm"
 )
 
 // LooksLikeRefusal 保留旧导出名，实现委托给 llmguard（供测试/外部调用）。
@@ -58,9 +58,6 @@ func GuardRefusal(p llm.Provider) llm.Provider {
 			if n < 0 {
 				n = 0
 			}
-			if n > 3 {
-				n = 3
-			}
 			retries = n
 		}
 	}
@@ -69,9 +66,9 @@ func GuardRefusal(p llm.Provider) llm.Provider {
 
 // reframed 给请求追加第 attempt 次（1-based）重试说明。已有同一段说明就不重复追加
 // （极端情况下同一请求被包两层）。
-func reframed(req llm.CompletionRequest, attempt int) llm.CompletionRequest {
+func reframed(ctx context.Context, req llm.CompletionRequest, attempt int) llm.CompletionRequest {
 	out := req
-	hint := llmguard.Hint(attempt)
+	hint := llmguard.HintForContext(ctx, attempt)
 	for _, s := range req.System {
 		if strings.Contains(s, hint) {
 			return out
@@ -92,32 +89,32 @@ func textOfMessage(m llm.Message) string {
 }
 
 // Complete 实现非流式路径：拒答则换表述重试，最多 g.retries 次。
-// 只有系统提示带平台注入的授权任务口径时才自动重试；普通助手/未知请求
-// 不自动重试，避免把真正的边界请求也当成误拒答。
+// 只有系统提示带平台注入的授权任务口径或 ctx 携带明确 AuthorizedEngagement 时才自动重试；
+// 普通助手/未知请求不自动重试，避免把真正的边界请求也当成误拒答。
 func (g *refusalGuard) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	msg, text, usage, err := g.inner.Complete(ctx, req)
+	msg, stopReason, usage, err := g.inner.Complete(ctx, req)
 	if err != nil {
-		return msg, text, usage, err
+		return msg, stopReason, usage, err
 	}
-	if !llmguard.HasAuthorizationContext(req.System) {
-		return msg, text, usage, nil
+	if !llmguard.HasAuthorizationContextWithOptions(ctx, req.System, nil) {
+		return msg, stopReason, usage, nil
 	}
 	for attempt := 1; attempt <= g.retries; attempt++ {
-		kind := llmguard.ClassifyRefusal(text)
+		kind := llmguard.ClassifyRefusal(textOfMessage(msg))
 		if kind == llmguard.RefusalNone {
-			return msg, text, usage, nil
+			return msg, stopReason, usage, nil
 		}
 		refusalRetries.Add(1)
 		log.Printf("[llm] 检测到%s拒答，第 %d/%d 次按「授权+技术产出」表述重试", refusalKindLabel(kind), attempt, g.retries)
-		msg2, text2, usage2, err2 := g.inner.Complete(ctx, reframed(req, attempt))
+		msg2, stopReason2, usage2, err2 := g.inner.Complete(ctx, reframed(ctx, req, attempt))
 		if err2 != nil {
 			// 重试失败要透传 err2：返回旧的 err（必为 nil）会让引擎当成成功拿到拒答文本，
 			// 不触发 model_error/配额分支（与 Stream 路径透传错误的行为不一致）。
-			return msg, text, usage, err2
+			return msg, stopReason, usage, err2
 		}
-		msg, text, usage = msg2, text2, usage2
+		msg, stopReason, usage = msg2, stopReason2, usage2
 	}
-	return msg, text, usage, nil
+	return msg, stopReason, usage, nil
 }
 
 func refusalKindLabel(kind llmguard.RefusalKind) string {
@@ -131,11 +128,11 @@ func refusalKindLabel(kind llmguard.RefusalKind) string {
 // 否则原样回放缓冲事件并继续透传——调用方不会看到「先拒绝后重答」。
 func (g *refusalGuard) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
-		authOK := llmguard.HasAuthorizationContext(req.System)
+		authOK := llmguard.HasAuthorizationContextWithOptions(ctx, req.System, nil)
 		for attempt := 0; attempt <= g.retries; attempt++ {
 			r := req
 			if attempt > 0 {
-				r = reframed(req, attempt)
+				r = reframed(ctx, req, attempt)
 			}
 			retry, ok := g.streamAttempt(ctx, r, authOK && attempt < g.retries, yield)
 			if !ok {

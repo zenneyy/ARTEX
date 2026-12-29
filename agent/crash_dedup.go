@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -68,18 +69,24 @@ type FaultLocationSite struct {
 
 // FaultLocalizationReport contains backward slicing root cause analysis results.
 type FaultLocalizationReport struct {
-	Status             string            `json:"status"`
-	SourceFile         string            `json:"source_file"`
-	FaultLocation      FaultLocationSite `json:"fault_location"`
-	RootCauseLocation  FaultLocationSite `json:"root_cause_location"`
-	TaintedVariables   []string          `json:"tainted_variables"`
-	RemediationRecipe  string            `json:"remediation_recipe"`
-	SliceLineCount     int               `json:"slice_line_count"`
-	SliceLines         []int             `json:"slice_lines"`
-	IsInterprocedural  bool              `json:"is_interprocedural"`
+	Status            string            `json:"status"`
+	SourceFile        string            `json:"source_file"`
+	FaultLocation     FaultLocationSite `json:"fault_location"`
+	RootCauseLocation FaultLocationSite `json:"root_cause_location"`
+	TaintedVariables  []string          `json:"tainted_variables"`
+	RemediationRecipe string            `json:"remediation_recipe"`
+	SliceLineCount    int               `json:"slice_line_count"`
+	SliceLines        []int             `json:"slice_lines"`
+	IsInterprocedural bool              `json:"is_interprocedural"`
 }
 
 // ─── Crash Bucket Registry ───────────────────────────────────────────────
+
+const (
+	maxCrashClusters       = 2000
+	maxDuplicateSeeds      = 500
+	maxTaskCrashRegistries = 256
+)
 
 // CrashBucketRegistry provides thread-safe clustering and deduplication of crash dumps.
 type CrashBucketRegistry struct {
@@ -100,18 +107,79 @@ var DefaultCrashRegistry = NewCrashBucketRegistry()
 var (
 	taskCrashMu         sync.Mutex
 	taskCrashRegistries = map[int64]*CrashBucketRegistry{}
+	taskCrashOrder      []int64
 )
 
 // TaskCrashRegistry returns the isolated CrashBucketRegistry scoped to taskID.
 func TaskCrashRegistry(taskID int64) *CrashBucketRegistry {
+	if taskID <= 0 {
+		return NewCrashBucketRegistry()
+	}
 	taskCrashMu.Lock()
 	defer taskCrashMu.Unlock()
 	if r, ok := taskCrashRegistries[taskID]; ok {
 		return r
 	}
+	if len(taskCrashRegistries) >= maxTaskCrashRegistries && len(taskCrashOrder) > 0 {
+		oldest := taskCrashOrder[0]
+		taskCrashOrder = taskCrashOrder[1:]
+		delete(taskCrashRegistries, oldest)
+	}
 	r := NewCrashBucketRegistry()
 	taskCrashRegistries[taskID] = r
+	taskCrashOrder = append(taskCrashOrder, taskID)
 	return r
+}
+
+func cloneCrashCluster(c *CrashCluster) *CrashCluster {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.DuplicateSeeds = append([]string(nil), c.DuplicateSeeds...)
+	if c.Trace != nil {
+		tr := *c.Trace
+		if c.Trace.PrimaryStack != nil {
+			tr.PrimaryStack = append([]NormalizedFrame(nil), c.Trace.PrimaryStack...)
+		}
+		if c.Trace.AllocStack != nil {
+			tr.AllocStack = append([]NormalizedFrame(nil), c.Trace.AllocStack...)
+		}
+		if c.Trace.FreeStack != nil {
+			tr.FreeStack = append([]NormalizedFrame(nil), c.Trace.FreeStack...)
+		}
+		cp.Trace = &tr
+	}
+	return &cp
+}
+
+func appendUniqueSeedBounded(dst []string, primary, cand string) []string {
+	if cand == "" || cand == primary || len(dst) >= maxDuplicateSeeds {
+		return dst
+	}
+	for _, s := range dst {
+		if s == cand {
+			return dst
+		}
+	}
+	return append(dst, cand)
+}
+
+func evictOldestCrashClusterLocked(clusters map[string]*CrashCluster) {
+	if len(clusters) < maxCrashClusters {
+		return
+	}
+	var oldestKey string
+	var oldestTime time.Time
+	for k, v := range clusters {
+		if oldestKey == "" || v.LastSeen.Before(oldestTime) {
+			oldestKey = k
+			oldestTime = v.LastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(clusters, oldestKey)
+	}
 }
 
 // CrashRegistry returns a task-isolated crash registry for this ToolSet so crash clusters never leak across tasks.
@@ -159,19 +227,24 @@ func (r *CrashBucketRegistry) RegisterCrash(ctx context.Context, rawTrace string
 	}
 
 	var seedSize int64
-	if seedPath != "" {
-		if fi, err := os.Stat(seedPath); err == nil {
-			seedSize = fi.Size()
+	cleanSeed := strings.TrimSpace(seedPath)
+	if cleanSeed != "" {
+		cleanSeed = filepath.Clean(cleanSeed)
+		if lfi, err := os.Lstat(cleanSeed); err == nil && lfi.Mode()&os.ModeSymlink == 0 && lfi.Mode().IsRegular() {
+			seedSize = lfi.Size()
 		}
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.clusters == nil {
+		r.clusters = make(map[string]*CrashCluster)
+	}
 
 	now := time.Now().UTC()
 	cluster, exists := r.clusters[sig]
 	if !exists {
-		// New unique bug found!
+		evictOldestCrashClusterLocked(r.clusters)
 		newCluster := &CrashCluster{
 			ClusterID:       sig,
 			Signature:       sig,
@@ -179,7 +252,7 @@ func (r *CrashBucketRegistry) RegisterCrash(ctx context.Context, rawTrace string
 			PrimitiveClass:  trace.PrimitiveClass,
 			Exploitability:  trace.Exploitability,
 			FaultSite:       trace.FaultSite,
-			PrimarySeedPath: seedPath,
+			PrimarySeedPath: cleanSeed,
 			PrimarySeedSize: seedSize,
 			DuplicateSeeds:  make([]string, 0),
 			HitCount:        1,
@@ -188,25 +261,25 @@ func (r *CrashBucketRegistry) RegisterCrash(ctx context.Context, rawTrace string
 			LastSeen:        now,
 		}
 		r.clusters[sig] = newCluster
-		return newCluster, true, nil
+		return cloneCrashCluster(newCluster), true, nil
 	}
 
 	// Duplicate occurrence of existing bug
 	cluster.HitCount++
 	cluster.LastSeen = now
-	if seedPath != "" {
-		cluster.DuplicateSeeds = append(cluster.DuplicateSeeds, seedPath)
-		// Elect seed with smaller size as primary
+	if cleanSeed != "" && cleanSeed != cluster.PrimarySeedPath {
 		if seedSize > 0 && (cluster.PrimarySeedSize == 0 || seedSize < cluster.PrimarySeedSize) {
-			if cluster.PrimarySeedPath != "" && cluster.PrimarySeedPath != seedPath {
-				cluster.DuplicateSeeds = append(cluster.DuplicateSeeds, cluster.PrimarySeedPath)
+			if cluster.PrimarySeedPath != "" {
+				cluster.DuplicateSeeds = appendUniqueSeedBounded(cluster.DuplicateSeeds, cleanSeed, cluster.PrimarySeedPath)
 			}
-			cluster.PrimarySeedPath = seedPath
+			cluster.PrimarySeedPath = cleanSeed
 			cluster.PrimarySeedSize = seedSize
+		} else {
+			cluster.DuplicateSeeds = appendUniqueSeedBounded(cluster.DuplicateSeeds, cluster.PrimarySeedPath, cleanSeed)
 		}
 	}
 
-	return cluster, false, nil
+	return cloneCrashCluster(cluster), false, nil
 }
 
 // normalizeExploitabilityTier extracts the canonical severity tier from descriptive
@@ -227,8 +300,20 @@ func normalizeExploitabilityTier(raw string) string {
 // ClusterBatch executes batch deduplication on a directory of crash files using crash_dedup_engine.py
 // and populates the in-memory cluster registry so fuzz_get_unique_crashes reflects deduplicated bugs.
 func (r *CrashBucketRegistry) ClusterBatch(ctx context.Context, crashDir string) (map[string]any, error) {
+	trimmedDir := strings.TrimSpace(crashDir)
+	if trimmedDir == "" {
+		return nil, fmt.Errorf("crash_dir is required")
+	}
+	resolvedDir, err := filepath.EvalSymlinks(filepath.Clean(trimmedDir))
+	if err != nil {
+		return nil, fmt.Errorf("invalid crash_dir %q: %w", trimmedDir, err)
+	}
+	fi, serr := os.Stat(resolvedDir)
+	if serr != nil || !fi.IsDir() {
+		return nil, fmt.Errorf("crash_dir %q is not an accessible directory", trimmedDir)
+	}
 	scriptPath := resolveSkillScript("skills", "fuzz-brain", "scripts", "crash_dedup_engine.py")
-	out, err := runPythonTool(ctx, crashDir, []string{scriptPath, "--crash-dir", crashDir}, nil)
+	out, err := runPythonTool(ctx, resolvedDir, []string{scriptPath, "--crash-dir", resolvedDir}, nil)
 	if err != nil {
 		return nil, fmt.Errorf("batch dedup failed: %w, out: %s", err, string(out))
 	}
@@ -291,12 +376,12 @@ func (r *CrashBucketRegistry) ClusterBatch(ctx context.Context, crashDir string)
 					}
 					if sz > 0 && (existing.PrimarySeedSize == 0 || sz < existing.PrimarySeedSize) {
 						if existing.PrimarySeedPath != "" && existing.PrimarySeedPath != sp {
-							existing.DuplicateSeeds = append(existing.DuplicateSeeds, existing.PrimarySeedPath)
+							existing.DuplicateSeeds = appendUniqueSeedBounded(existing.DuplicateSeeds, sp, existing.PrimarySeedPath)
 						}
 						existing.PrimarySeedPath = sp
 						existing.PrimarySeedSize = sz
 					} else {
-						existing.DuplicateSeeds = append(existing.DuplicateSeeds, sp)
+						existing.DuplicateSeeds = appendUniqueSeedBounded(existing.DuplicateSeeds, existing.PrimarySeedPath, sp)
 					}
 				}
 				if cl.HitCount > existing.HitCount {
@@ -306,9 +391,12 @@ func (r *CrashBucketRegistry) ClusterBatch(ctx context.Context, crashDir string)
 					existing.Trace = cl.Trace
 				}
 			} else {
+				evictOldestCrashClusterLocked(r.clusters)
 				nc := cl
 				if nc.DuplicateSeeds == nil {
 					nc.DuplicateSeeds = make([]string, 0)
+				} else if len(nc.DuplicateSeeds) > maxDuplicateSeeds {
+					nc.DuplicateSeeds = append([]string(nil), nc.DuplicateSeeds[:maxDuplicateSeeds]...)
 				}
 				if nc.HitCount <= 0 {
 					nc.HitCount = 1 + len(nc.DuplicateSeeds)
@@ -327,12 +415,11 @@ func (r *CrashBucketRegistry) ClusterBatch(ctx context.Context, crashDir string)
 // GetClusters returns a sorted list of unique bug clusters (ordered by priority: CRITICAL/EXPLOITABLE > HIGH > MEDIUM > LOW > UNKNOWN).
 func (r *CrashBucketRegistry) GetClusters() []*CrashCluster {
 	r.mu.RLock()
-	defer r.mu.RUnlock()
-
 	list := make([]*CrashCluster, 0, len(r.clusters))
 	for _, c := range r.clusters {
-		list = append(list, c)
+		list = append(list, cloneCrashCluster(c))
 	}
+	r.mu.RUnlock()
 
 	priority := map[string]int{
 		"CRITICAL":    0,
@@ -365,7 +452,10 @@ func (r *CrashBucketRegistry) GetClusterBySignature(sig string) (*CrashCluster, 
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	c, exists := r.clusters[sig]
-	return c, exists
+	if !exists {
+		return nil, false
+	}
+	return cloneCrashCluster(c), true
 }
 
 // Reset clears all in-memory clusters.
@@ -377,10 +467,22 @@ func (r *CrashBucketRegistry) Reset() {
 
 // AnalyzeRootCause performs AST/CPG backward slicing to pinpoint the introducing root cause site.
 func (r *CrashBucketRegistry) AnalyzeRootCause(ctx context.Context, sourceFile string, line int, vulnClass string, faultVar string) (*FaultLocalizationReport, error) {
+	trimmedSrc := strings.TrimSpace(sourceFile)
+	if trimmedSrc == "" || line <= 0 {
+		return nil, fmt.Errorf("valid source_file and positive line are required")
+	}
+	resolvedSrc, err := filepath.EvalSymlinks(filepath.Clean(trimmedSrc))
+	if err != nil {
+		return nil, fmt.Errorf("invalid source_file %q: %w", trimmedSrc, err)
+	}
+	fi, serr := os.Stat(resolvedSrc)
+	if serr != nil || !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("source_file %q is not a regular file", trimmedSrc)
+	}
 	scriptPath := resolveSkillScript("skills", "cpg-taint", "scripts", "root_cause_analyzer.py")
 	args := []string{
 		scriptPath,
-		"--source-file", sourceFile,
+		"--source-file", resolvedSrc,
 		"--line", strconv.Itoa(line),
 	}
 	if vulnClass != "" {

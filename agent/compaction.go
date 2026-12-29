@@ -83,6 +83,12 @@ func (c *Compactor) effectiveLimits() (maxTokens int, dur time.Duration, maxMemb
 	if dur <= 0 {
 		dur = 20 * time.Minute
 	}
+	if rc := RuntimeConfigSnapshot(); rc != nil && rc.TimeoutScale > 0 && rc.TimeoutScale != 1.0 {
+		dur = time.Duration(float64(dur) * rc.TimeoutScale)
+		if dur < time.Minute {
+			dur = time.Minute
+		}
+	}
 	maxMembers = c.maxMembers
 	if c != nil && c.dynCfgFn != nil {
 		t, ts, mm := c.dynCfgFn()
@@ -339,17 +345,11 @@ func (c *Compactor) foldSingleBlock(ctx context.Context, ts *db.ExplorationStore
 		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
 		return
 	}
-	// Re-read fresh state and drop any member that revived while we compressed.
-	fresh, _, err := loadColdGraph(ts)
-	if err != nil {
+	// Re-read fresh liveness state via targeted SQL ANY($1) check (falling back to
+	// loadColdGraph only when DB is nil) and drop any member that revived while compressing.
+	members, ok := filterStillColdMembers(ts, b.Members)
+	if !ok {
 		return
-	}
-	freshHot := fresh.hotSet()
-	members := make([]int64, 0, len(b.Members))
-	for _, mID := range b.Members {
-		if !freshHot[mID] {
-			members = append(members, mID)
-		}
 	}
 	if len(members) < c.params.K {
 		return // block revived out from under us — leave those nodes hot, don't fold
@@ -503,45 +503,119 @@ func digestMemberIDs(n *db.Node) []int64 {
 
 // --- helpers: compression input + LLM (§4) ---
 
-func nodeSummary(n *db.Node) string {
-	if n == nil {
-		return ""
+// filterStillColdMembers verifies member liveness right before committing a digest.
+// Uses targeted ANY($2) SQL queries when ts.DB() is available, and falls back to
+// loadColdGraph when DB is nil (e.g. unit/offline stores).
+func filterStillColdMembers(ts *db.ExplorationStore, memberIDs []int64) ([]int64, bool) {
+	if ts == nil || len(memberIDs) == 0 {
+		return nil, false
 	}
-	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) == nil {
-		if s, ok := p["summary"].(string); ok {
-			return s
+	sqlDB := ts.DB()
+	if sqlDB == nil {
+		fresh, _, err := loadColdGraph(ts)
+		if err != nil {
+			return nil, false
 		}
-		if t, ok := p["text"].(string); ok {
-			return t
+		freshHot := fresh.hotSet()
+		members := make([]int64, 0, len(memberIDs))
+		for _, mID := range memberIDs {
+			if !freshHot[mID] {
+				members = append(members, mID)
+			}
+		}
+		return members, true
+	}
+
+	states, err := ts.NodeStates(memberIDs)
+	if err != nil {
+		return nil, false
+	}
+	hot := make(map[int64]bool, len(memberIDs))
+	for _, id := range memberIDs {
+		st, exists := states[id]
+		if !exists {
+			hot[id] = true
+			continue
+		}
+		switch st {
+		case "open", "running", "paused":
+			// Only live intents are hot by self-state; facts have state="confirmed" etc.
+			// We also query live_anc/live_direct below to catch live intents or newly linked children.
 		}
 	}
-	return ""
+
+	rows, qerr := sqlDB.Query(`
+WITH RECURSIVE live_anc(id) AS (
+	SELECT id FROM exploration_nodes
+	WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running','paused')
+	UNION
+	SELECT e.src_id FROM exploration_edges e
+	JOIN live_anc a ON e.dst_id = a.id
+	WHERE e.exploration_id=$1 AND e.rel <> $3
+),
+live_direct(id) AS (
+	SELECT e.dst_id FROM exploration_edges e
+	JOIN exploration_nodes n ON n.id = e.src_id AND n.exploration_id = e.exploration_id
+	WHERE e.exploration_id=$1 AND n.kind='intent' AND n.state IN ('open','running','paused')
+	  AND e.rel <> $3 AND e.dst_id = ANY($2)
+)
+SELECT id FROM live_anc WHERE id = ANY($2)
+UNION
+SELECT id FROM live_direct`, ts.ID(), memberIDs, db.RelCovers)
+	if qerr != nil {
+		// Fallback to full graph check on SQL incompatibility.
+		fresh, _, ferr := loadColdGraph(ts)
+		if ferr != nil {
+			return nil, false
+		}
+		freshHot := fresh.hotSet()
+		members := make([]int64, 0, len(memberIDs))
+		for _, mID := range memberIDs {
+			if !freshHot[mID] {
+				members = append(members, mID)
+			}
+		}
+		return members, true
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if scanErr := rows.Scan(&id); scanErr != nil {
+			return nil, false
+		}
+		hot[id] = true
+	}
+	if rows.Err() != nil {
+		return nil, false
+	}
+
+	members := make([]int64, 0, len(memberIDs))
+	for _, mID := range memberIDs {
+		if !hot[mID] {
+			members = append(members, mID)
+		}
+	}
+	return members, true
 }
 
-func nodeConfidence(n *db.Node) string {
-	if n == nil {
-		return ""
-	}
-	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) == nil {
-		if c, ok := p["confidence"].(string); ok {
-			return c
-		}
-	}
-	return ""
-}
-
-func nodeStructuredMeta(n *db.Node) string {
+func parseNodeCompressionFields(n *db.Node) (summary, confidence, meta string) {
 	if n == nil || len(n.Payload) == 0 {
-		return ""
+		return "", "", ""
 	}
 	var p map[string]any
-	if json.Unmarshal(n.Payload, &p) != nil {
-		return ""
+	if json.Unmarshal(n.Payload, &p) != nil || p == nil {
+		return "", "", ""
+	}
+	if s, ok := p["summary"].(string); ok {
+		summary = s
+	} else if t, ok := p["text"].(string); ok {
+		summary = t
+	}
+	if c, ok := p["confidence"].(string); ok {
+		confidence = c
 	}
 	var parts []string
-	for _, k := range []string{"url", "target", "endpoint", "vulnclass", "vuln_class", "severity", "dimension", "specialist"} {
+	for _, k := range []string{"url", "target", "endpoint", "method", "param", "vulnclass", "vuln_class", "severity", "dimension", "specialist", "waf_bypass", "oast_token"} {
 		if v, ok := p[k].(string); ok && strings.TrimSpace(v) != "" {
 			parts = append(parts, fmt.Sprintf("%s=%s", k, strings.TrimSpace(v)))
 		}
@@ -549,7 +623,22 @@ func nodeStructuredMeta(n *db.Node) string {
 	if aids, ok := p["asset_ids"].([]any); ok && len(aids) > 0 {
 		parts = append(parts, fmt.Sprintf("asset_ids=%v", aids))
 	}
-	return strings.Join(parts, ", ")
+	return summary, confidence, strings.Join(parts, ", ")
+}
+
+func nodeSummary(n *db.Node) string {
+	s, _, _ := parseNodeCompressionFields(n)
+	return s
+}
+
+func nodeConfidence(n *db.Node) string {
+	_, c, _ := parseNodeCompressionFields(n)
+	return c
+}
+
+func nodeStructuredMeta(n *db.Node) string {
+	_, _, m := parseNodeCompressionFields(n)
+	return m
 }
 
 // buildCompressionInput renders the connected sub-graph for the §4 prompt:
@@ -573,11 +662,12 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 		if n != nil {
 			state = n.State
 		}
-		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, nodeSummary(n))
-		if conf := nodeConfidence(n); conf != "" {
+		summary, conf, meta := parseNodeCompressionFields(n)
+		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, summary)
+		if conf != "" {
 			line += fmt.Sprintf(" (confidence=%s)", conf)
 		}
-		if meta := nodeStructuredMeta(n); meta != "" {
+		if meta != "" {
 			line += " {" + meta + "}"
 		}
 		sb.WriteString(line)
@@ -640,16 +730,22 @@ func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByI
 const compressionSystemPrompt = `你在压缩一组【彼此关联】的探索节点，产出一段综合结论(body)，供规划者快速掌握"这一片已经探明了什么"。
 
 输入是一个连通子图：
-- 节点：每条是一个意图或事实的 summary（一句话），带 id、类型(intent/fact)、state、confidence(若有)。
+- 节点：每条是一个意图或事实的 summary（一句话），带 id、类型(intent/fact)、state、confidence(若有)及结构化上下文。
 - 关系：节点之间的血缘边（A 派生自 B / A 产出 B），说明它们如何串联。
 - 若节点间没有直接血缘边、但同属一个上游意图（会另给出该上游意图作为"共同父 #p"），则按"这个意图（#p）探到了什么"来综合它们——共同父只是上下文锚、不是要压缩的成员。
 
 据此写一段 body：
 1. 综合、不罗列：顺着关系把因果串起来（哪个事实催生哪个意图、哪条意图产出了哪个结论），讲成"这一片探索得出了什么"，不要把每条 summary 抄一遍。
 2. 保留区分度：彼此不同的结论分别说清，别揉成一句笼统的话。
-3. 保留证据强度：带 confidence 的结论标出 observed / inferred；inferred 的否定/存疑结论要点明它只是推断、可复核，别写成定论。
-4. 带上 id：每条结论后标注来源节点 id（如"…（#12,#28）"），让规划者能按 id 还原原节点。
-5. 正向陈述、只写输入里有的：不脑补、不引入输入中没有的判断。
-6. 长度随内容自适应：结论少就短，多且互不相同就写够——但整体显著短于所有输入 summary 的总和。
+3. **高价值攻击弹药与绕过状态零丢失（硬要求）**：若输入中出现以下要素，**必须逐字保留完整关键值**，绝不允许抽象概括掉：
+   - 凭据 / Cookie / JWT / Session Token / API Key 与对应权限角色；
+   - 已验证有效的 WAF 绕过分隔符、请求头、Content-Type 与编码组合（WinningBypasses）；
+   - 已证实可注入或越权的参数名、HTTP 方法、精确路径与端点；
+   - OAST / Collaborator 回连令牌与触发域名；
+   - 部分利用原语（partial primitives）及其尚未满足的前置条件。
+4. 保留证据强度：带 confidence 的结论标出 observed / inferred；inferred 的否定/存疑结论要点明它只是推断、可复核，别写成定论。
+5. 带上 id：每条结论后标注来源节点 id（如"…（#12,#28）"），让规划者能按 id 还原原节点。
+6. 正向陈述、只写输入里有的：不脑补、不引入输入中没有的判断。
+7. 长度随内容自适应：结论少就短，多且互不相同、或含上述高价值弹药/绕过细节时必须写够——整体仍应紧凑凝练。
 
 只输出 body 正文本身。`

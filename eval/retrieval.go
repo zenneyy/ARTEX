@@ -11,17 +11,24 @@ package eval
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 )
+
+//go:embed golden_builtin.jsonl
+var builtinGoldenJSONL []byte
 
 // GoldenQuery 是一条人工/半自动标注的检索查询。ExpectedIDs 与 ExpectedTitles
 // 至少给一个：前者用于固定库基线，后者用于跨部署（id 不稳定）的内置样本。
@@ -58,15 +65,9 @@ type RetrievalMetrics struct {
 	FinishedAt   time.Time `json:"finished_at"`
 }
 
-// LoadGoldenQueries 读 JSONL（每行一条）。空行与 # 注释跳过。
-func LoadGoldenQueries(path string) ([]GoldenQuery, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
+func parseGoldenQueries(r io.Reader) ([]GoldenQuery, error) {
 	var out []GoldenQuery
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	line := 0
 	for sc.Scan() {
@@ -82,34 +83,75 @@ func LoadGoldenQueries(path string) ([]GoldenQuery, error) {
 		if strings.TrimSpace(q.Query) == "" || q.expectedCount() == 0 {
 			continue
 		}
-		if q.K <= 0 {
-			q.K = 10
+		if q.K < 0 {
+			q.K = 0
 		}
 		out = append(out, q)
 	}
 	return out, sc.Err()
 }
 
+// LoadGoldenQueries 读 JSONL（每行一条）。空行与 # 注释跳过。
+func LoadGoldenQueries(path string) ([]GoldenQuery, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return parseGoldenQueries(f)
+}
+
 // WriteGoldenQueries 写 JSONL（构建基线用）。
 func WriteGoldenQueries(path string, queries []GoldenQuery) error {
 	var b strings.Builder
 	for _, q := range queries {
-		raw, _ := json.Marshal(q)
+		raw, err := json.Marshal(q)
+		if err != nil {
+			return err
+		}
 		b.Write(raw)
 		b.WriteByte('\n')
 	}
-	return os.WriteFile(path, []byte(b.String()), 0o644)
+	return writeFileAtomic(path, []byte(b.String()))
+}
+
+func resolveBuildGoldenLimit(limit int) int {
+	cfgMax := config.Snapshot().Config.Eval.MaxQueries
+	if limit <= 0 {
+		if cfgMax > 0 {
+			return cfgMax
+		}
+		return 120
+	}
+	if cfgMax > 0 && limit > cfgMax {
+		return cfgMax
+	}
+	if cfgMax <= 0 && limit > 500 {
+		return 500
+	}
+	return limit
 }
 
 // BuildGoldenFromKB 用 approved 条目的标题生成“自检查询”。这是基线，不是
 // 人工黄金集：它衡量“从标题回查自己”的下限。
 func BuildGoldenFromKB(ctx context.Context, kb *db.KBStore, limit int) ([]GoldenQuery, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 120
+	if kb == nil {
+		return nil, fmt.Errorf("kb store 为空")
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	limit = resolveBuildGoldenLimit(limit)
 	var out []GoldenQuery
 	page := 1
 	for len(out) < limit {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		entries, total, err := kb.List(db.KBFilter{Status: db.KBStatusApproved}, page, 100)
 		if err != nil {
 			return nil, err
@@ -138,7 +180,6 @@ func BuildGoldenFromKB(ctx context.Context, kb *db.KBStore, limit int) ([]Golden
 		}
 		page++
 	}
-	_ = ctx
 	return out, nil
 }
 
@@ -150,16 +191,38 @@ func EvaluateQueries(ctx context.Context, searcher KBSearcher, queries []GoldenQ
 		m.FinishedAt = time.Now()
 		return m
 	}
+	defaultK := config.Snapshot().Config.Eval.DefaultK
 	var recall, mrr, ndcg float64
 	var noResult int
 	latencies := make([]float64, 0, len(queries))
 	for _, q := range queries {
+		if ctx != nil && ctx.Err() != nil {
+			noResult++
+			continue
+		}
+		searchLimit := q.K
+		recallK, mrrK, ndcgK := 5, 10, 10
+		if searchLimit > 0 {
+			recallK, mrrK, ndcgK = searchLimit, searchLimit, searchLimit
+		} else if defaultK > 0 {
+			searchLimit = defaultK
+			recallK, mrrK, ndcgK = defaultK, defaultK, defaultK
+		} else {
+			searchLimit = 10
+		}
+		if searcher == nil {
+			noResult++
+			continue
+		}
 		start := time.Now()
-		hits, err := searcher.Search(db.KBSearchQuery{Query: q.Query, Limit: 10, NoLog: true})
+		hits, err := searcher.Search(db.KBSearchQuery{Query: q.Query, Limit: searchLimit, NoLog: true})
 		latencies = append(latencies, float64(time.Since(start).Milliseconds()))
 		if err != nil || len(hits) == 0 {
 			noResult++
 			continue
+		}
+		if len(hits) > searchLimit {
+			hits = hits[:searchLimit]
 		}
 		relevant := make([]bool, len(hits))
 		idSet := map[int64]bool{}
@@ -171,14 +234,17 @@ func EvaluateQueries(ctx context.Context, searcher KBSearcher, queries []GoldenQ
 			titleSet[normGoldenTitle(t)] = true
 		}
 		for i, h := range hits {
+			if h == nil || h.KBEntry == nil {
+				continue
+			}
 			if idSet[h.ID] || titleSet[normGoldenTitle(h.Title)] {
 				relevant[i] = true
 			}
 		}
 		expectedN := q.expectedCount()
-		recall += recallAtK(relevant, expectedN, 5)
-		mrr += reciprocalRank(relevant, 10)
-		ndcg += ndcgAtK(relevant, expectedN, 10)
+		recall += recallAtK(relevant, expectedN, recallK)
+		mrr += reciprocalRank(relevant, mrrK)
+		ndcg += ndcgAtK(relevant, expectedN, ndcgK)
 	}
 	n := float64(len(queries))
 	m.RecallAt5 = recall / n
@@ -187,7 +253,6 @@ func EvaluateQueries(ctx context.Context, searcher KBSearcher, queries []GoldenQ
 	m.NoResultRate = float64(noResult) / n
 	m.P95LatencyMS = percentile(latencies, 0.95)
 	m.FinishedAt = time.Now()
-	_ = ctx
 	return m
 }
 
@@ -275,18 +340,14 @@ func percentile(values []float64, p float64) float64 {
 // kb-pack 的中文长句、英文组件名与云元数据场景。期望标题必须与包内标题
 // 完全一致（大小写/空白归一后比较）；包未导入时对应查询会记入无结果率。
 func BuiltinGoldenQueries() []GoldenQuery {
-	return []GoldenQuery{
-		{ID: "web-jwt", Query: "JWT alg none kid 注入 弱密钥", ExpectedTitles: []string{"JWT 测试：alg/none、kid 注入与弱密钥"}},
-		{ID: "web-idor", Query: "越权 IDOR 双身份 A/B 矩阵", ExpectedTitles: []string{"IDOR/越权的 A/B 双身份矩阵"}},
-		{ID: "web-graphql", Query: "GraphQL introspection 批量查询", ExpectedTitles: []string{"GraphQL introspection 与批量查询滥用"}},
-		{ID: "web-race", Query: "优惠券 并发 竞态 库存", ExpectedTitles: []string{"竞态条件：优惠券/提现/库存"}},
-		{ID: "web-ssrf", Query: "SSRF 云元数据 169.254.169.254 凭据", ExpectedTitles: []string{"SSRF 云元数据验证（AWS/GCP/阿里云）"}},
-		{ID: "java-shiro", Query: "Shiro rememberMe 反序列化 deleteMe", ExpectedTitles: []string{"Shiro rememberMe 反序列化：识别与边界"}},
-		{ID: "java-log4j", Query: "Log4j2 JNDI OOB User-Agent", ExpectedTitles: []string{"Log4j2 JNDI：入口枚举与 OOB"}},
-		{ID: "java-nacos", Query: "Nacos 未授权 默认 token 密钥", ExpectedTitles: []string{"Nacos 未授权/默认 token 密钥"}},
-		{ID: "java-actuator", Query: "Spring Boot Actuator heapdump 取证", ExpectedTitles: []string{"Spring Boot Actuator：env/heapdump 取证"}},
-		{ID: "cloud-imds", Query: "AWS IMDS 凭据链 角色 STS", ExpectedTitles: []string{"AWS IMDS 凭据链验证"}},
-		{ID: "cloud-s3", Query: "S3 桶 匿名 列出 对象", ExpectedTitles: []string{"AWS S3 桶配置错误验证"}},
-		{ID: "cloud-k8s", Query: "K8s API Server 匿名 RBAC 探测", ExpectedTitles: []string{"K8s API Server 匿名/RBAC 探测"}},
+	qs, err := LoadBuiltinGoldenQueries()
+	if err != nil {
+		return nil
 	}
+	return qs
+}
+
+// LoadBuiltinGoldenQueries 解析随包嵌入的内置检索回归样本 JSONL。
+func LoadBuiltinGoldenQueries() ([]GoldenQuery, error) {
+	return parseGoldenQueries(bytes.NewReader(builtinGoldenJSONL))
 }

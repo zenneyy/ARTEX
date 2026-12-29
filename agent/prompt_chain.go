@@ -54,6 +54,11 @@ type TailOptions struct {
 	CAEnabled        bool
 	IncludeHostTools bool
 	GoalScope        bool
+	// Optional dynamic context used to parameterize scanner/matrix/impact tails.
+	TaskID           int64
+	ExploitationMode string
+	PostExPosture    PostExPosture
+	TargetSurfaces   []string
 }
 
 // DefaultPromptFor returns the built-in editable body used when an agent has no
@@ -156,14 +161,14 @@ func StaticTailSegments(agentKey string, o TailOptions) []PromptSegment {
 			traffic,
 			egress,
 			code("artifact_spec", "中间产物输出规约", workerArtifactSpec(runDir)),
-			code("scanner_first", "扫描器优先", scannerFirstGuidance),
-			code("tool_opsec", "工具特征统一", toolOpsecGuidance),
-			code("skill_routing", "技能路由", skillRoutingGuidance),
+			code("scanner_first", "扫描器优先", renderScannerFirstGuidance(o)),
+			code("tool_opsec", "工具特征统一", renderToolOpsecGuidance(o)),
+			code("skill_routing", "技能路由", renderSkillRoutingGuidance()),
 			code("exec_face_worker", "执行面", execFaceWorkerGuidance),
 			code("engagement_framing", "交战框定", engagementFraming),
-			code("impact_verification", "影响验证", impactVerificationGuidance),
+			code("impact_verification", "影响验证", renderImpactVerificationGuidance(o)),
 			code("untrusted_output", "不可信工具输出边界", untrustedOutputGuidance),
-			code("honeypot_guard", "蜜罐反制防护", honeypotCountermeasureGuidance),
+			code("honeypot_guard", "蜜罐反制防护", renderHoneypotCountermeasureGuidance()),
 		}
 		out = append(out, hostToolsSegment(o))
 		return out
@@ -173,11 +178,11 @@ func StaticTailSegments(agentKey string, o TailOptions) []PromptSegment {
 	case "planner":
 		return []PromptSegment{
 			code("artifact_spec", "中间产物输出规约", artifactSpec(workDir)),
-			code("coverage_matrix", "漏洞覆盖矩阵", coverageMatrixPlannerGuidance),
+			code("coverage_matrix", "漏洞覆盖矩阵", renderCoverageMatrixPlannerGuidance(o)),
 			code("scope_verify", "授权边界与复核优先", scopeVerifyPlannerGuidance),
 			code("exec_face_planner", "执行面编排", execFacePlannerGuidance),
 			code("engagement_framing", "交战框定", engagementFraming),
-			code("impact_orchestration", "影响编排", impactOrchestrationGuidance),
+			code("impact_orchestration", "影响编排", renderImpactOrchestrationGuidance(o)),
 			code("blackboard", "规划黑板", blackboardPlannerGuidance),
 			code("untrusted_output", "不可信工具输出边界", untrustedOutputGuidance),
 		}
@@ -186,10 +191,10 @@ func StaticTailSegments(agentKey string, o TailOptions) []PromptSegment {
 		out := []PromptSegment{
 			code("artifact_spec", "中间产物输出规约", artifactSpec(workDir)),
 			code("engagement_framing", "交战框定", engagementFraming),
-			code("impact_orchestration", "影响编排", impactOrchestrationGuidance),
+			code("impact_orchestration", "影响编排", renderImpactOrchestrationGuidance(o)),
 			code("src_task_book", "SRC 任务书", srcTaskBookGuidance),
 			code("untrusted_output", "不可信工具输出边界", untrustedOutputGuidance),
-			code("honeypot_guard", "蜜罐反制防护", honeypotCountermeasureGuidance),
+			code("honeypot_guard", "蜜罐反制防护", renderHoneypotCountermeasureGuidance()),
 		}
 		out = append(out, hostToolsSegment(o))
 		return out
@@ -212,10 +217,10 @@ func StaticTailSegments(agentKey string, o TailOptions) []PromptSegment {
 		case "pentest":
 			out = append(out,
 				code("engagement_framing", "交战框定", engagementFraming),
-				code("impact_verification", "影响验证", impactVerificationGuidance),
-				code("impact_orchestration", "影响编排", impactOrchestrationGuidance),
+				code("impact_verification", "影响验证", renderImpactVerificationGuidance(o)),
+				code("impact_orchestration", "影响编排", renderImpactOrchestrationGuidance(o)),
 				code("src_report_annex", "SRC 报告附录", srcReportAnnex),
-				code("honeypot_guard", "蜜罐反制防护", honeypotCountermeasureGuidance),
+				code("honeypot_guard", "蜜罐反制防护", renderHoneypotCountermeasureGuidance()),
 			)
 		case "reporter":
 			out = append(out,

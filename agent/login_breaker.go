@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -45,11 +46,12 @@ const (
 
 // loginBreakerState 是一条预置凭据的熔断状态。
 type loginBreakerState struct {
-	SecretHash  string    // 当前凭据内容的哈希：变了 = 操作员改了凭据，自动复位
-	Failures    int       // 连续鉴权失败次数（成功清零）
-	LockedUntil time.Time // 非零 = 熔断中，到点后放行一次（half-open）
-	LastStatus  int       // 最近一次失败的 HTTP 状态码
-	UpdatedAt   time.Time
+	SecretHash         string    // 当前凭据内容的哈希：变了 = 操作员改了凭据，自动复位
+	Failures           int       // 连续鉴权失败次数（成功清零）
+	LockedUntil        time.Time // 非零 = 熔断中，到点后放行一次（half-open）
+	HalfOpenProbeUntil time.Time // half-open 单飞探测租约，防并发惊群
+	LastStatus         int       // 最近一次失败的 HTTP 状态码
+	UpdatedAt          time.Time
 }
 
 var (
@@ -87,8 +89,18 @@ func loginBreakerCheck(key, secretHash string) (bool, string) {
 				"该预置凭据已连续 %d 次鉴权失败（最近一次 HTTP %d），已熔断约 %s：本地直接拒绝，不再向目标发起登录请求，避免触发目标账号锁定策略锁死客户账号。请改测未授权面，或通知操作员在资产上更新/重置该凭据（更新后自动恢复）。",
 				st.Failures, st.LastStatus, remain)
 		}
-		// TTL 已过：half-open 放行一次。保留累计状态，若这次仍失败会立即重新熔断。
+		if !st.HalfOpenProbeUntil.IsZero() && now.Before(st.HalfOpenProbeUntil) {
+			return true, fmt.Sprintf(
+				"该预置凭据正在执行 half-open 单飞探活（最近一次 HTTP %d）：本次本地拒绝，避免并发惊群锁号。",
+				st.LastStatus)
+		}
+		// TTL 已过：half-open 单飞放行一次（30s 探测租约），若这次仍失败会立即重新熔断。
 		st.LockedUntil = time.Time{}
+		st.HalfOpenProbeUntil = now.Add(30 * time.Second)
+	} else if !st.HalfOpenProbeUntil.IsZero() && now.Before(st.HalfOpenProbeUntil) {
+		return true, fmt.Sprintf(
+			"该预置凭据正在执行 half-open 单飞探活（最近一次 HTTP %d）：本次本地拒绝，避免并发惊群锁号。",
+			st.LastStatus)
 	}
 	return false, ""
 }
@@ -107,6 +119,7 @@ func loginBreakerRecordFailure(key, secretHash string, status int) string {
 	// half-open 放行后再次失败：保持累计计数（已 >= 阈值），直接重新熔断。
 	st.Failures++
 	st.LastStatus = status
+	st.HalfOpenProbeUntil = time.Time{}
 	st.UpdatedAt = now
 	if st.Failures >= loginBreakerThreshold {
 		st.LockedUntil = now.Add(loginBreakerLockTTL)
@@ -146,4 +159,39 @@ func classifyLoginOutcome(status int) string {
 		return "success"
 	}
 	return "neutral"
+}
+
+// classifyLoginOutcomeWithContext refines classifyLoginOutcome using response headers/body
+// so WAF/CSRF 403 blocks and interactive human challenges remain "neutral" without
+// tripping the credential lockout breaker.
+func classifyLoginOutcomeWithContext(status int, headers map[string]string, body string) string {
+	if status >= 200 && status < 300 {
+		return "success"
+	}
+	if status == 403 {
+		fc := ClassifyFailure(status, headers, body)
+		if fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock || fc.Class == FailHumanChallenge || fc.Class == FailScopeBlock {
+			return "neutral"
+		}
+		low := strings.ToLower(body)
+		if strings.Contains(low, "csrf") || strings.Contains(low, "xsrf") {
+			return "neutral"
+		}
+	}
+	return classifyLoginOutcome(status)
+}
+
+// CleanupTaskLoginBreakers removes per-task credential breaker state on CRS shutdown.
+func CleanupTaskLoginBreakers(taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	prefix := fmt.Sprintf("%d/", taskID)
+	loginBreakerMu.Lock()
+	for k := range loginBreakerStates {
+		if strings.HasPrefix(k, prefix) {
+			delete(loginBreakerStates, k)
+		}
+	}
+	loginBreakerMu.Unlock()
 }

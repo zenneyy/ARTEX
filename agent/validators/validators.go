@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -28,29 +29,32 @@ import (
 
 // TargetSpec configures multi-location HTTP probe injection (query, form, json, xml, multipart, header, cookie, path).
 type TargetSpec struct {
-	Method           string
-	ParamIn          string // query (default) | form | json | xml | multipart | header | cookie | path
-	Headers          map[string]string
-	BaseBody         string
-	RawQueryPreserve bool
-	CustomPayloads   []string
-	WarmPayloads     []string // Pre-warmed bypass payloads from FailureMemory (never disables mid-loop WAF/CSP synthesis)
-	WAFVendor        string
-	DetectedContext  string // Observed reflection/injection context (e.g. html_attr_dq, js_string) propagated across retry waves
-	ObservedCSP      string // Observed Content-Security-Policy header propagated across retry waves
-	SurvivingChars   string // Observed unescaped characters from Stage-1 canary probe
+	Method                  string
+	ParamIn                 string // query (default) | form | json | xml | multipart | header | cookie | path
+	Headers                 map[string]string
+	BaseBody                string
+	RawQueryPreserve        bool
+	CustomPayloads          []string
+	HintPayloads            []string // Caller hint/seed payloads prepended without suppressing adaptive WAF/CSP waves
+	WarmPayloads            []string // Pre-warmed bypass payloads from FailureMemory (never disables mid-loop WAF/CSP synthesis)
+	WAFVendor               string
+	DetectedContext         string // Observed reflection/injection context (e.g. html_attr_dq, js_string) propagated across retry waves
+	ObservedCSP             string // Observed Content-Security-Policy header propagated across retry waves
+	SurvivingChars          string // Observed unescaped characters from Stage-1 canary probe
 	PreferredMethodOverride string // Optional X-HTTP-Method-Override trick for gateway bypass
 	PreferredContentType    string // Optional alternate Content-Type for parser differential bypass
 	HTTP11Fallback          bool   // Force HTTP/1.1 transport fallback when H2 parser/WAF differs
-	AdaptiveWAFWaves  int    // Max adaptive WAF evasion waves (resolved from CapabilityProfile)
-	AdaptiveCSPWaves  int    // Max adaptive CSP bypass waves
-	DOMCandidates     int    // Max distinct reflected candidates verified in headless DOM browser
-	UnlimitedWAFWaves bool   // Exhaust all unique generated WAF bypass encodings
-	UnlimitedCSPWaves bool   // Exhaust all unique generated CSP bypass gadgets
-	UnlimitedDOMCands bool   // Verify all discovered unescaped DOM candidates
-	RateRetryLimit    int    // Max 429 retries per probe
-	BackoffMaxMs      int    // Upper backoff clamp in milliseconds
-	StealthMode       string // off | balanced | strict
+	AdaptiveWAFWaves        int    // Max adaptive WAF evasion waves (resolved from CapabilityProfile)
+	AdaptiveCSPWaves        int    // Max adaptive CSP bypass waves
+	DOMCandidates           int    // Max distinct reflected candidates verified in headless DOM browser
+	UnlimitedWAFWaves       bool   // Exhaust all unique generated WAF bypass encodings
+	UnlimitedCSPWaves       bool   // Exhaust all unique generated CSP bypass gadgets
+	UnlimitedDOMCands       bool   // Verify all discovered unescaped DOM candidates
+	StagnationCutoff        int    // Consecutive stagnant waves before terminating exhaustion-driven loops (<=0 defaults to 3)
+	RateRetryLimit          int    // Max 429 retries per probe
+	BackoffMaxMs            int    // Upper backoff clamp in milliseconds
+	StealthMode             string // off | balanced | strict
+	TaskID                  int64  // Optional task ID forwarded to MintValidationMarkerFunc
 }
 
 // Verdict 是一次验证的机器判定：pass=探针断言命中；warn=有部分信号但缺执行级
@@ -76,12 +80,12 @@ type ProbeResult struct {
 // 形如 `validate:<token>:pass`，agent 把它引用进 report_finding 的 evidence，
 // evidence_check 的机验检查项据此判定。
 type Result struct {
-	Class        string        `json:"class"`
-	Verdict      Verdict       `json:"verdict"`
-	Token        string        `json:"token"`
-	Probes       []ProbeResult `json:"probes"`
-	Marker       string        `json:"marker,omitempty"`
-	Note         string        `json:"note,omitempty"`
+	Class           string        `json:"class"`
+	Verdict         Verdict       `json:"verdict"`
+	Token           string        `json:"token"`
+	Probes          []ProbeResult `json:"probes"`
+	Marker          string        `json:"marker,omitempty"`
+	Note            string        `json:"note,omitempty"`
 	WAFBlocked      bool          `json:"waf_blocked,omitempty"`
 	RateLimited     bool          `json:"rate_limited,omitempty"`
 	RetryAfterMs    int64         `json:"retry_after_ms,omitempty"`
@@ -100,8 +104,28 @@ func NewToken() string {
 	return hex.EncodeToString(buf)
 }
 
+// MintValidationMarkerFunc allows package agent to wire MintValidationMarkerWithNonce
+// into MarkerOf without creating a Go import cycle.
+var MintValidationMarkerFunc func(taskID int64, prefix, nonce string) string
+
 // MarkerOf 组装 evidence 里的机验标记（pass 时才写入 evidence）。
-func MarkerOf(token string) string { return "validate:" + token + ":pass" }
+func MarkerOf(token string) string {
+	if fn := MintValidationMarkerFunc; fn != nil {
+		if m := fn(0, "validate", token); m != "" {
+			return m
+		}
+	}
+	return "validate:" + token + ":pass"
+}
+
+func markerForSpec(spec TargetSpec, token string) string {
+	if fn := MintValidationMarkerFunc; fn != nil {
+		if m := fn(spec.TaskID, "validate", token); m != "" {
+			return m
+		}
+	}
+	return MarkerOf(token)
+}
 
 // inject 把 probeValue 注入 targetURL 的 param 参数（已有则替换，没有则追加）。
 // 其余参数原样保留；返回注入后的完整 URL。
@@ -165,92 +189,150 @@ func buildSpecRequest(ctx context.Context, targetURL, param, probeValue string, 
 
 	switch paramIn {
 	case "query":
-		raw := spec.RawQueryPreserve || strings.Contains(probeValue, "%")
-		u, err := injectSpec(targetURL, param, probeValue, raw)
-		if err != nil {
-			return nil, err
-		}
-		reqURL = u
-	case "path":
-		u, err := url.Parse(targetURL)
-		if err != nil {
-			return nil, err
-		}
-		seg := strings.ReplaceAll(probeValue, " ", "%20")
-		if strings.Contains(u.Path, "{"+param+"}") {
-			u.Path = strings.ReplaceAll(u.Path, "{"+param+"}", seg)
+		if param == "" {
+			if _, perr := url.Parse(targetURL); perr != nil {
+				return nil, fmt.Errorf("目标 URL 解析失败: %w", perr)
+			}
+			reqURL = targetURL
 		} else {
-			u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(seg, "/")
+			raw := spec.RawQueryPreserve || strings.Contains(probeValue, "%")
+			u, err := injectSpec(targetURL, param, probeValue, raw)
+			if err != nil {
+				return nil, err
+			}
+			reqURL = u
 		}
-		reqURL = u.String()
+	case "path":
+		if param == "" && probeValue == "" {
+			reqURL = targetURL
+		} else {
+			u, err := url.Parse(targetURL)
+			if err != nil {
+				return nil, err
+			}
+			seg := strings.ReplaceAll(probeValue, " ", "%20")
+			if param != "" && strings.Contains(u.Path, "{"+param+"}") {
+				u.Path = strings.ReplaceAll(u.Path, "{"+param+"}", seg)
+			} else if seg != "" {
+				u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(seg, "/")
+			}
+			reqURL = u.String()
+		}
 	case "form":
 		reqURL = targetURL
-		vals := url.Values{}
-		if spec.BaseBody != "" {
-			if parsed, perr := url.ParseQuery(spec.BaseBody); perr == nil {
-				vals = parsed
+		if param == "" && probeValue == "" {
+			if spec.BaseBody != "" {
+				bodyReader = strings.NewReader(spec.BaseBody)
+				contentType = "application/x-www-form-urlencoded"
 			}
+		} else {
+			vals := url.Values{}
+			if spec.BaseBody != "" {
+				if parsed, perr := url.ParseQuery(spec.BaseBody); perr == nil {
+					vals = parsed
+				}
+			}
+			if param != "" {
+				vals.Set(param, probeValue)
+			}
+			bodyReader = strings.NewReader(vals.Encode())
+			contentType = "application/x-www-form-urlencoded"
 		}
-		vals.Set(param, probeValue)
-		bodyReader = strings.NewReader(vals.Encode())
-		contentType = "application/x-www-form-urlencoded"
 	case "json":
 		reqURL = targetURL
-		var doc any
-		if strings.TrimSpace(spec.BaseBody) != "" {
-			_ = json.Unmarshal([]byte(spec.BaseBody), &doc)
+		if param == "" && probeValue == "" {
+			if strings.TrimSpace(spec.BaseBody) != "" {
+				bodyReader = strings.NewReader(spec.BaseBody)
+				contentType = "application/json"
+			}
+		} else {
+			var doc any
+			if strings.TrimSpace(spec.BaseBody) != "" {
+				_ = json.Unmarshal([]byte(spec.BaseBody), &doc)
+			}
+			if doc == nil {
+				doc = map[string]any{}
+			}
+			doc = setValidatorJSONPath(doc, param, probeValue)
+			b, _ := json.Marshal(doc)
+			bodyReader = bytes.NewReader(b)
+			contentType = "application/json"
 		}
-		if doc == nil {
-			doc = map[string]any{}
-		}
-		doc = setValidatorJSONPath(doc, param, probeValue)
-		b, _ := json.Marshal(doc)
-		bodyReader = bytes.NewReader(b)
-		contentType = "application/json"
 	case "xml":
 		reqURL = targetURL
-		if strings.TrimSpace(spec.BaseBody) != "" && strings.Contains(spec.BaseBody, "{{"+param+"}}") {
+		if param == "" && probeValue == "" {
+			if strings.TrimSpace(spec.BaseBody) != "" {
+				bodyReader = strings.NewReader(spec.BaseBody)
+				contentType = "application/xml"
+			}
+		} else if strings.TrimSpace(spec.BaseBody) != "" && param != "" && strings.Contains(spec.BaseBody, "{{"+param+"}}") {
 			xmlBody := strings.ReplaceAll(spec.BaseBody, "{{"+param+"}}", probeValue)
 			bodyReader = strings.NewReader(xmlBody)
+			contentType = "application/xml"
 		} else if strings.HasPrefix(strings.TrimSpace(probeValue), "<?xml") || strings.Contains(probeValue, "<!DOCTYPE") {
 			bodyReader = strings.NewReader(probeValue)
+			contentType = "application/xml"
 		} else {
 			tag := param
 			if tag == "" {
 				tag = "value"
 			}
 			bodyReader = strings.NewReader(fmt.Sprintf("<root><%s>%s</%s></root>", tag, probeValue, tag))
+			contentType = "application/xml"
 		}
-		contentType = "application/xml"
 	case "multipart":
 		reqURL = targetURL
-		var buf bytes.Buffer
-		mw := multipart.NewWriter(&buf)
-		_ = mw.WriteField(param, probeValue)
-		_ = mw.Close()
-		bodyReader = &buf
-		contentType = mw.FormDataContentType()
+		if param == "" && probeValue == "" {
+			if strings.TrimSpace(spec.BaseBody) != "" {
+				bodyReader = strings.NewReader(spec.BaseBody)
+			}
+		} else {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			if param != "" {
+				_ = mw.WriteField(param, probeValue)
+			}
+			_ = mw.Close()
+			bodyReader = &buf
+			contentType = mw.FormDataContentType()
+		}
 	case "header", "cookie":
 		reqURL = targetURL
 		if strings.TrimSpace(spec.BaseBody) != "" {
 			bodyReader = strings.NewReader(spec.BaseBody)
 		}
 	default:
-		u, err := injectSpec(targetURL, param, probeValue, spec.RawQueryPreserve)
-		if err != nil {
-			return nil, err
+		if param == "" {
+			reqURL = targetURL
+		} else {
+			u, err := injectSpec(targetURL, param, probeValue, spec.RawQueryPreserve)
+			if err != nil {
+				return nil, err
+			}
+			reqURL = u
 		}
-		reqURL = u
 	}
 
 	req, err := http.NewRequestWithContext(ctx, method, reqURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
+	if spec.HTTP11Fallback {
+		req.Proto = "HTTP/1.1"
+		req.ProtoMajor = 1
+		req.ProtoMinor = 1
+	}
 	for k, v := range spec.Headers {
-		if k != "" {
-			req.Header.Set(k, v)
+		if k == "" {
+			continue
 		}
+		if strings.EqualFold(k, "Host") {
+			if strings.TrimSpace(v) != "" {
+				req.Host = strings.TrimSpace(v)
+			}
+			continue
+		}
+		req.Header.Set(k, v)
 	}
 	if contentType != "" && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", contentType)
@@ -376,6 +458,22 @@ func parseRetryAfterHeaderWithSpec(h http.Header, spec TargetSpec, attempt int) 
 // doSpecProbe sends one multi-location HTTP probe and returns status, body, headers, duration, error.
 // On HTTP 429 Too Many Requests, backs off adaptively per Retry-After / StealthMode and retries up to RateRetryLimit.
 func doSpecProbe(ctx context.Context, client *http.Client, targetURL, param, probeValue string, spec TargetSpec) (int, string, http.Header, time.Duration, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, "", nil, 0, ctx.Err()
+	}
+	activeClient := client
+	if spec.HTTP11Fallback && client != nil {
+		if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
+			tr1 := tr.Clone()
+			tr1.ForceAttemptHTTP2 = false
+			tr1.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+			tr1.DisableKeepAlives = true
+			cCopy := *client
+			cCopy.Transport = tr1
+			activeClient = &cCopy
+			defer tr1.CloseIdleConnections()
+		}
+	}
 	rateRetries := spec.RateRetryLimit
 	if rateRetries <= 0 {
 		rateRetries = 1
@@ -385,6 +483,9 @@ func doSpecProbe(ctx context.Context, client *http.Client, targetURL, param, pro
 	}
 	maxAttempts := 1 + rateRetries
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return 0, "", nil, 0, ctx.Err()
+		}
 		ctx2, cancel := context.WithTimeout(ctx, 20*time.Second)
 		req, err := buildSpecRequest(ctx2, targetURL, param, probeValue, spec)
 		if err != nil {
@@ -392,7 +493,7 @@ func doSpecProbe(ctx context.Context, client *http.Client, targetURL, param, pro
 			return 0, "", nil, 0, err
 		}
 		start := time.Now()
-		resp, err := client.Do(req)
+		resp, err := activeClient.Do(req)
 		el := time.Since(start)
 		if err != nil {
 			cancel()
@@ -407,7 +508,7 @@ func doSpecProbe(ctx context.Context, client *http.Client, targetURL, param, pro
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return resp.StatusCode, string(body), resp.Header, el, nil
+				return resp.StatusCode, string(body), resp.Header, el, ctx.Err()
 			case <-timer.C:
 			}
 			continue
@@ -465,12 +566,82 @@ func finalizeResultFlags(r *Result, wafBlocked, rateLimited bool) *Result {
 	if r != nil {
 		if wafBlocked {
 			r.WAFBlocked = true
+			if r.Verdict != VerdictPass && r.BlockingLayer == "" {
+				r.BlockingLayer = "waf_block"
+			}
 		}
 		if rateLimited {
 			r.RateLimited = true
+			if r.Verdict != VerdictPass && r.BlockingLayer == "" {
+				r.BlockingLayer = "rate_limited"
+			}
 		}
 	}
 	return r
+}
+
+func finalizeResultTelemetry(r *Result, spec TargetSpec, wafBlocked, rateLimited bool, retryAfterMs int64, surviving ...string) *Result {
+	if r != nil {
+		if r.Verdict == VerdictPass && spec.TaskID != 0 {
+			r.Marker = markerForSpec(spec, r.Token)
+		}
+		if retryAfterMs > 0 && retryAfterMs > r.RetryAfterMs {
+			r.RetryAfterMs = retryAfterMs
+		}
+		if len(surviving) > 0 && len(r.SurvivingTokens) == 0 {
+			var filtered []string
+			for _, s := range surviving {
+				if s != "" {
+					filtered = append(filtered, s)
+				}
+			}
+			if len(filtered) > 0 {
+				r.SurvivingTokens = filtered
+			}
+		}
+	}
+	return finalizeResultFlags(r, wafBlocked, rateLimited)
+}
+
+func retryAfterMsFromHeader(h http.Header) int64 {
+	if h == nil {
+		return 0
+	}
+	ra := strings.TrimSpace(h.Get("Retry-After"))
+	if ra == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(ra); err == nil && secs >= 0 {
+		return int64(secs) * 1000
+	}
+	if t, err := http.ParseTime(ra); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			return 0
+		}
+		return d.Milliseconds()
+	}
+	return 0
+}
+
+func trackProbeTelemetry(status int, hdr http.Header, wafBlocked, rateLimited *bool, retryAfterMs *int64) {
+	if status == http.StatusTooManyRequests {
+		if rateLimited != nil {
+			*rateLimited = true
+		}
+		if retryAfterMs != nil {
+			ms := retryAfterMsFromHeader(hdr)
+			if ms == 0 {
+				ms = parseRetryAfterHeader(hdr).Milliseconds()
+			}
+			if ms > *retryAfterMs {
+				*retryAfterMs = ms
+			}
+		}
+	}
+	if isWAFBlockStatus(status) && wafBlocked != nil {
+		*wafBlocked = true
+	}
 }
 
 // baselineElapsed 先用原始参数值打一发，量基线时延（时延型探针的对照）。

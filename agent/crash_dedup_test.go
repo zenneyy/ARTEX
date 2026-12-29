@@ -282,3 +282,53 @@ int test_func(char *p) {
 		t.Errorf("expected status success, got %v", rcOut["status"])
 	}
 }
+
+func TestCrashDedupWave2AFixes(t *testing.T) {
+	// 1. PrimarySeedPath must not appear inside DuplicateSeeds when smaller seed is elected, and GetClusters returns clones.
+	reg := NewCrashBucketRegistry()
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+	seedBig := filepath.Join(tmpDir, "big")
+	seedSmall := filepath.Join(tmpDir, "small")
+	_ = os.WriteFile(seedBig, make([]byte, 200), 0o644)
+	_ = os.WriteFile(seedSmall, make([]byte, 32), 0o644)
+
+	trace := `==111==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602000000050 at pc 0x555555555200 bp 0x7fffffffe000 sp 0x7fffffffdf30
+READ of size 8 at 0x602000000050 thread T0
+    #0 0x555555555200 in parse_x /app/src/x.c:10:4`
+	if _, _, err := reg.RegisterCrash(ctx, trace, seedBig); err != nil {
+		t.Fatalf("RegisterCrash big failed: %v", err)
+	}
+	cl, isNew, err := reg.RegisterCrash(ctx, trace, seedSmall)
+	if err != nil || isNew {
+		t.Fatalf("RegisterCrash small failed: isNew=%v err=%v", isNew, err)
+	}
+	if cl.PrimarySeedPath != seedSmall {
+		t.Fatalf("expected primary seed %q, got %q", seedSmall, cl.PrimarySeedPath)
+	}
+	for _, dup := range cl.DuplicateSeeds {
+		if dup == seedSmall {
+			t.Fatalf("primary seed %q must not also be in DuplicateSeeds: %v", seedSmall, cl.DuplicateSeeds)
+		}
+	}
+	cl.HitCount = 999
+	got := reg.GetClusters()
+	if len(got) != 1 || got[0].HitCount != 2 {
+		t.Fatalf("GetClusters must return isolated clones, got %+v", got)
+	}
+
+	// 2. ClusterBatch rejects missing or non-dir crash_dir
+	if _, err := reg.ClusterBatch(ctx, filepath.Join(tmpDir, "does-not-exist")); err == nil {
+		t.Fatal("expected error for missing crash_dir")
+	}
+	if _, err := reg.ClusterBatch(ctx, seedSmall); err == nil {
+		t.Fatal("expected error for file crash_dir")
+	}
+
+	// 3. TaskCrashRegistry(0) does not share global state
+	r0a := TaskCrashRegistry(0)
+	r0b := TaskCrashRegistry(0)
+	if r0a == r0b {
+		t.Fatal("TaskCrashRegistry(0) must return isolated non-shared registry")
+	}
+}

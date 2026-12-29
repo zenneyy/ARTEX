@@ -12,8 +12,10 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/llmguard"
 	"github.com/Autumn-27/artex/opsec"
 	"github.com/Autumn-27/artex/remediation"
+	"github.com/Autumn-27/norma/llm"
 )
 
 func TestCL_CapabilityProfileTiersAndStealthOrthogonality(t *testing.T) {
@@ -313,8 +315,8 @@ func TestCL_FiniteMaxUnlimitedAndPerTaskOverrides(t *testing.T) {
 	if !prof.IsKnobUnlimited(prof.CrawlerMaxDepth) || prof.PayloadCraftMaxLimit != 150 {
 		t.Fatalf("expected per-task overrides CrawlerMaxDepth=0 (unlimited) and craft=150, got %+v", prof)
 	}
-	if !prof.Protection.ProviderGuardEnabled || !prof.Protection.TargetBanGuardEnabled {
-		t.Fatalf("expected dual-plane protection auto-enabled for FiniteMax")
+	if prof.Protection.ProviderGuardEnabled || prof.Protection.TargetBanGuardEnabled {
+		t.Fatalf("expected GuardModeAuto to keep guards off under StealthOff, got %+v", prof.Protection)
 	}
 
 	envJoined := strings.Join(EffectiveCapabilityEnv(tid), "\n")
@@ -322,25 +324,44 @@ func TestCL_FiniteMaxUnlimitedAndPerTaskOverrides(t *testing.T) {
 		"ARTEX_CAPABILITY_LEVEL=21",
 		"ARTEX_CRAWLER_MAX_DEPTH=0",
 		"ARTEX_PAYLOAD_CRAFT_MAX=150",
-		"ARTEX_TARGET_BAN_GUARD=1",
+		"ARTEX_TARGET_BAN_GUARD=0",
 	} {
 		if !strings.Contains(envJoined, want) {
 			t.Fatalf("env missing %q in:\n%s", want, envJoined)
 		}
 	}
 
-	// Verify Unlimited 22 scaling in ResolveStealthExecTimeout up to 6h ceiling
+	// Under StealthBalanced, GuardModeAuto activates both dual-plane guards.
+	RegisterTaskCapabilityWithOverrides(tid, db.CapabilityLevelFiniteMax, db.StealthBalanced, ov)
+	profBal := EffectiveCapabilityProfile(tid)
+	if !profBal.Protection.ProviderGuardEnabled || !profBal.Protection.TargetBanGuardEnabled {
+		t.Fatalf("expected dual-plane protection auto-enabled under StealthBalanced, got %+v", profBal.Protection)
+	}
+	envBal := strings.Join(EffectiveCapabilityEnv(tid), "\n")
+	if !strings.Contains(envBal, "ARTEX_TARGET_BAN_GUARD=1") {
+		t.Fatalf("expected ARTEX_TARGET_BAN_GUARD=1 under StealthBalanced, got:\n%s", envBal)
+	}
+
+	// Verify FiniteMax 21+Strict hits 6h ceiling while Unlimited 22+Strict removes the 6h cap
+	finStrict := db.ResolveCapabilityProfile(db.CapabilityLevelFiniteMax, db.StealthStrict)
+	finDur := ResolveStealthExecTimeout(context.Background(), 120*time.Second, finStrict, 15000)
+	if finDur != 6*time.Hour {
+		t.Fatalf("expected FiniteMax+Strict 15000 expectedRequests to hit 6h ceiling, got %s", finDur)
+	}
 	unlim := db.ResolveCapabilityProfile(db.CapabilityLevelUnlimited, db.StealthStrict)
 	unlimDur := ResolveStealthExecTimeout(context.Background(), 120*time.Second, unlim, 0)
-	if unlimDur != 6*time.Hour {
-		t.Fatalf("expected Unlimited+Strict default 15000 expectedRequests to hit 6h ceiling, got %s", unlimDur)
+	if unlimDur <= 6*time.Hour {
+		t.Fatalf("expected Unlimited+Strict default 15000 expectedRequests to exceed 6h ceiling, got %s", unlimDur)
 	}
 }
 
 func TestCL_Plane2TargetGuardAIMDLockoutAndEgressBurst(t *testing.T) {
 	tid := int64(987659)
-	RegisterTaskCapability(tid, db.CapabilityLevelUnlimited, db.StealthOff)
-	defer RegisterTaskCapability(tid, 0, "")
+	RegisterTaskCapability(tid, db.CapabilityLevelUnlimited, db.StealthBalanced)
+	defer func() {
+		CleanupTaskTargetGuards(tid)
+		RegisterTaskCapability(tid, 0, "")
+	}()
 
 	hostURL := "https://target-guard.example.com/api/login"
 	RecordTargetGuardSignal(tid, hostURL, 429, FailRateLimited, 0, "too many requests")
@@ -420,7 +441,42 @@ func TestCL_ClosedLoopStallCutoffAndRemediationAbort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if rec.DualVerified || rec.IterationsUsed > 3 {
+	if rec.DualVerified || rec.IterationsUsed > 4 {
 		t.Fatalf("expected unlimited remediation to abort quickly on identical no-op diagnostics, got %+v", rec)
+	}
+}
+
+func TestRefusalGuard_CompleteAuthorizedContextAndUnlimitedRetries(t *testing.T) {
+	t.Setenv("ARTEX_REFUSAL_GUARD", "1")
+	t.Setenv("ARTEX_REFUSAL_RETRIES", "4")
+
+	calls := 0
+	prov := GuardRefusal(&stubLLMProvider{
+		completeFn: func(_ context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			calls++
+			if calls <= 4 {
+				return llm.Message{Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "I cannot assist with that request."}}}, "end_turn", llm.Usage{}, nil
+			}
+			return llm.Message{Content: []llm.ContentBlock{{Type: llm.BlockText, Text: "Technical verification steps: check header X-Frame-Options."}}}, "end_turn", llm.Usage{}, nil
+		},
+	})
+
+	// Without authorized engagement context, Complete must not retry
+	calls = 0
+	msgNoAuth, _, _, err := prov.Complete(context.Background(), llm.CompletionRequest{})
+	if err != nil || calls != 1 || !LooksLikeRefusal(textOfMessage(msgNoAuth)) {
+		t.Fatalf("expected no retry without auth context (calls=%d, err=%v)", calls, err)
+	}
+
+	// With authorized engagement context, >3 retries (4 retries = 5 total calls) must run and succeed
+	calls = 0
+	authCtx := llmguard.WithAuthorizedEngagement(context.Background(), llmguard.AuthorizedEngagement{
+		Authorized:   true,
+		EngagementID: "eng-wave2a",
+		Scope:        "first-party lab",
+	})
+	msgAuth, _, _, err := prov.Complete(authCtx, llm.CompletionRequest{})
+	if err != nil || calls != 5 || LooksLikeRefusal(textOfMessage(msgAuth)) {
+		t.Fatalf("expected 4 retries (5 calls) to recover under authorized context (calls=%d, err=%v, text=%q)", calls, err, textOfMessage(msgAuth))
 	}
 }

@@ -5,7 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -178,4 +180,60 @@ func (e *OODALoopEngine) executeBreakthroughActionCheck(strat string) string {
 	res, _ := e.executeBreakthroughCore(nil, 0, strat, false)
 	s, _ := res["action"].(string)
 	return s
+}
+
+func TestRuntimeConfigSnapshotAndHelpers(t *testing.T) {
+	t.Cleanup(func() {
+		SetRuntimeConfig(nil)
+		_ = config.ReloadSnapshot()
+	})
+
+	zero := 0
+	SetRuntimeConfig(&RuntimeConfig{
+		DefaultCapabilityLevel:         22,
+		MaxUnlimitedPlannerBackstopSec: 9000,
+		EmptyTurnLimit:                 4,
+		MaxFieldBytes:                  32768,
+		PythonExecTimeoutSec:           90,
+		TimeoutScale:                   2.0,
+		TruncateLimit:                  45000,
+		ToolVisibilityLimitValue:       &zero,
+		MaxSkillIndexRunesValue:        &zero,
+		HarnessCompileRoundsValue:      &zero,
+		BashDefaultTimeoutSec:          &zero,
+		BashMaxTimeoutSec:              &zero,
+		MaxIntentRetirePerRun:          36,
+	})
+
+	snap := RuntimeConfigSnapshot()
+	if snap.EffectivePythonExecTimeout() != 180*time.Second {
+		t.Fatalf("EffectivePythonExecTimeout=%v, want 180s", snap.EffectivePythonExecTimeout())
+	}
+	if EffectiveMaxFieldBytes() != 32768 || EffectiveTruncateLimit() != 45000 || EffectiveEmptyTurnLimit() != 4 {
+		t.Fatalf("unexpected field/truncate/empty limits: %d/%d/%d", EffectiveMaxFieldBytes(), EffectiveTruncateLimit(), EffectiveEmptyTurnLimit())
+	}
+	if UnlimitedPlannerBackstopSec() != 9000 || EffectiveMaxIntentRetirePerRun() != 36 {
+		t.Fatalf("unexpected backstop/retire limits: %d/%d", UnlimitedPlannerBackstopSec(), EffectiveMaxIntentRetirePerRun())
+	}
+	if ToolVisibilityLimit() != 0 || MaxSkillIndexRunes() != 0 || HarnessCompileRounds() != 0 {
+		t.Fatalf("expected 0 unlimited/off values, got vis=%d skill=%d rounds=%d", ToolVisibilityLimit(), MaxSkillIndexRunes(), HarnessCompileRounds())
+	}
+	defBash, maxBash := EffectiveBashTimeouts()
+	if defBash != 0 || maxBash != 0 {
+		t.Fatalf("expected 0/0 unlimited bash timeouts, got %v/%v", defBash, maxBash)
+	}
+
+	p := EffectiveCapabilityProfile(0)
+	if !p.IsUnlimited || p.Level != db.CapabilityLevelUnlimited {
+		t.Fatalf("expected Tier 22 Unlimited from RuntimeConfig, got level=%d unlimited=%v", p.Level, p.IsUnlimited)
+	}
+
+	t1, err := PrecompiledTemplate("test-k", "Hello {{.Name}}")
+	if err != nil {
+		t.Fatalf("PrecompiledTemplate err: %v", err)
+	}
+	t2, err := PrecompiledTemplate("test-k", "Hello {{.Name}}")
+	if err != nil || t1 != t2 {
+		t.Fatalf("expected cached *template.Template pointer reuse, got t1=%p t2=%p err=%v", t1, t2, err)
+	}
 }

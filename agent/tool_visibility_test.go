@@ -147,3 +147,37 @@ func BenchmarkApplyToolVisibility(b *testing.B) {
 		}
 	}
 }
+
+func TestToolVisibilityRuntimeConfigOffAndWildcard(t *testing.T) {
+	t.Cleanup(func() { SetRuntimeConfig(nil) })
+	t.Setenv("ARTEX_TOOL_VISIBILITY_LIMIT", "")
+	t.Setenv("POJUN_TOOL_VISIBILITY_LIMIT", "")
+
+	zero := 0
+	SetRuntimeConfig(&RuntimeConfig{ToolVisibilityLimitValue: &zero})
+	tools := []actool.CoreTool{fakeTool("Bash", "run"), fakeTool("mcp__burp__send", "burp"), fakeTool("niche_1", "niche")}
+	out, def := applyToolVisibility(context.Background(), tools, DeferredInfo{})
+	if len(out) != 3 || len(def.Deferred) != 0 {
+		t.Fatalf("RuntimeConfig ToolVisibilityLimit=0 should disable deferral, got out=%d def=%v", len(out), def.Deferred)
+	}
+
+	limit := 2
+	SetRuntimeConfig(&RuntimeConfig{
+		ToolVisibilityLimitValue: &limit,
+		EssentialToolPatterns:    []string{"mcp__burp__*"},
+	})
+	var many []actool.CoreTool
+	many = append(many, fakeTool("Bash", "run"), fakeTool("mcp__burp__send", "burp"), fakeTool("mcp__burp__scan", "burp"))
+	for i := 0; i < 6; i++ {
+		many = append(many, fakeTool(fmt.Sprintf("niche_%d", i), "niche"))
+	}
+	out2, def2 := applyToolVisibility(context.Background(), many, DeferredInfo{})
+	for _, d := range def2.Deferred {
+		if strings.HasPrefix(d, "mcp__burp__") {
+			t.Fatalf("wildcard pinned tool %q must not be deferred: %v", d, def2.Deferred)
+		}
+	}
+	if !containsTool(out2, "mcp__burp__send") || !containsTool(out2, "mcp__burp__scan") {
+		t.Fatalf("expected wildcard pinned tools present")
+	}
+}

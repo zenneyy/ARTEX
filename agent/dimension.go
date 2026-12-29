@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"encoding/json"
@@ -33,11 +33,11 @@ const (
 var dimensionAliases = map[string]string{
 	"recon": "recon", "reconnaissance": "recon", "侦察": "recon", "信息收集": "recon",
 	"authz": "authz", "authorization": "authz", "idor": "authz", "bola": "authz", "bfla": "authz", "bac": "authz", "越权": "authz", "权限": "authz", "跨账号": "authz",
-	"injection": "injection", "sqli": "injection", "ssti": "injection", "注入": "injection",
+	"injection": "injection", "sqli": "injection", "注入": "injection",
 	"xss": "xss", "dom-xss": "xss", "stored-xss": "xss", "reflected-xss": "xss", "跨站脚本": "xss",
 	"upload": "upload", "上传": "upload", "文件上传": "upload",
 	"ssrf": "ssrf", "ssrf-probe": "ssrf",
-	"rce": "rce", "command": "rce", "exec": "rce", "命令执行": "rce", "代码执行": "rce",
+	"rce": "rce", "command": "rce", "exec": "rce", "ssti": "rce", "模板注入": "rce", "deserialization": "rce", "反序列化": "rce", "命令执行": "rce", "代码执行": "rce",
 	"cred-reuse": "cred-reuse", "cred": "cred-reuse", "credential": "cred-reuse", "凭据": "cred-reuse", "密码复用": "cred-reuse",
 	"data-export": "data-export", "data": "data-export", "export": "data-export", "取数": "data-export", "数据导出": "data-export",
 	"payment": "payment", "pay": "payment", "支付": "payment", "资金": "payment", "订单": "payment",
@@ -66,8 +66,8 @@ var dimensionInferRules = []struct {
 	{dimInfoLeak, []string{"泄露", "sourcemap", "swagger", "openapi", "graphql introspection", "heapdump", "actuator", "arbitrary-read", "infoleak"}},
 	{dimPrivesc, []string{"提权", "root", "sudo", "suid", "系统权限", "privesc"}},
 	{dimLateral, []string{"横向", "内网", "跳板", "lateral", "pivot"}},
-	{dimUpload, []string{"上传", "upload", "文件包含", "解析"}},
 	{dimRCE, []string{"命令执行", "代码执行", "rce", "getshell", "webshell", "反序列化", "模板注入", "ssti"}},
+	{dimUpload, []string{"上传", "upload", "文件包含", "文件解析", "上传解析", "解析漏洞"}},
 	{dimSSRF, []string{"ssrf", "元数据", "metadata", "内网探测", "回连"}},
 	{dimXSS, []string{"xss", "dom xss", "stored xss", "跨站脚本", "cswsh"}},
 	{dimInjection, []string{"注入", "sqli", "sql", "越权参数", "injection"}},

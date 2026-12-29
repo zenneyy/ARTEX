@@ -1,9 +1,11 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io/fs"
 	"net"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -123,10 +125,12 @@ type TaskBlackboard struct {
 	failureHydrated           bool
 	failureIntel              map[string]*HostIntelligenceEntry
 	warmTransferKeys          map[string]bool
+	warmTransferInFlight      map[string]bool
 	lastAutoBreakthroughAt    time.Time
 	lastBreakthroughStrat     string
 	hasCodeOrBinarySurface    bool
 	surfaceClassified         bool
+	surfaceCheckedAt          time.Time
 	closedLoopLastSig         map[string]string
 	closedLoopZeroNovelStreak map[string]int
 }
@@ -484,6 +488,7 @@ func (tb *TaskBlackboard) SetCodeOrBinarySurface(hasCodeOrBinary bool) {
 	tb.mu.Lock()
 	tb.hasCodeOrBinarySurface = hasCodeOrBinary
 	tb.surfaceClassified = true
+	tb.surfaceCheckedAt = time.Now()
 	tb.mu.Unlock()
 }
 
@@ -496,20 +501,42 @@ func (tb *TaskBlackboard) activeBreakthroughCycleLocked() []string {
 
 // DetectCodeOrBinarySurface dynamically inspects the task's primitives, active binary fuzzers,
 // exploration intents/facts, and workspace directory (source files, ELF/PE binaries, APK/.so)
-// without any hardcoded target names.
+// without any hardcoded target names, caching results on TaskBlackboard to avoid per-round DB/FS scans.
 func DetectCodeOrBinarySurface(taskID int64, pg *PrimitiveGraph, ts *db.ExplorationStore, workDir string) bool {
 	if pg != nil {
 		for _, p := range pg.List() {
 			if p.Class == ClassMemoryCorruption || p.Class == ClassArbitraryWrite {
+				if taskID > 0 {
+					GetTaskBlackboard(taskID).SetCodeOrBinarySurface(true)
+				}
 				return true
 			}
 		}
 	}
 	if taskID > 0 {
-		if rt := PeekTaskCRSRuntime(taskID); rt != nil && rt.FuzzMgr != nil && len(rt.FuzzMgr.ListSessions()) > 0 {
-			return true
+		if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+			if rt.FuzzMgr != nil && len(rt.FuzzMgr.ListSessions()) > 0 {
+				GetTaskBlackboard(taskID).SetCodeOrBinarySurface(true)
+				return true
+			}
+			qSum := rt.ReconQueuesSummary()
+			if qSum["pending_binary_targets"] > 0 || qSum["pending_binary_seeds"] > 0 {
+				GetTaskBlackboard(taskID).SetCodeOrBinarySurface(true)
+				return true
+			}
+		}
+		tb := GetTaskBlackboard(taskID)
+		tb.mu.RLock()
+		classified := tb.surfaceClassified
+		cached := tb.hasCodeOrBinarySurface
+		checkedAt := tb.surfaceCheckedAt
+		tb.mu.RUnlock()
+		if classified && (cached || time.Since(checkedAt) < 30*time.Second) {
+			return cached
 		}
 	}
+
+	found := false
 	if ts != nil {
 		if intents, err := ts.ListByKind(db.KindIntent, 80); err == nil {
 			for _, it := range intents {
@@ -520,32 +547,63 @@ func DetectCodeOrBinarySurface(taskID int64, pg *PrimitiveGraph, ts *db.Explorat
 				if strings.Contains(low, `"static_research"`) || strings.Contains(low, `"debugger_triage"`) ||
 					strings.Contains(low, ".apk") || strings.Contains(low, "native .so") ||
 					strings.Contains(low, "libfuzzer") || strings.Contains(low, "asan") {
-					return true
+					found = true
+					break
 				}
 			}
 		}
 	}
-	if strings.TrimSpace(workDir) != "" {
-		entries, err := os.ReadDir(workDir)
-		if err == nil {
-			codeExts := map[string]bool{
-				".c": true, ".cc": true, ".cpp": true, ".h": true, ".hpp": true,
-				".go": true, ".rs": true, ".java": true, ".kt": true, ".apk": true,
-				".ipa": true, ".so": true, ".elf": true, ".bin": true, ".dll": true, ".exe": true,
-			}
-			codeFiles := map[string]bool{
-				"cmakelists.txt": true, "makefile": true, "cargo.toml": true,
-				"go.mod": true, "pom.xml": true, "build.gradle": true,
-			}
-			for _, e := range entries {
-				name := strings.ToLower(e.Name())
-				if codeFiles[name] || codeExts[strings.ToLower(filepath.Ext(name))] {
-					return true
+	if !found && strings.TrimSpace(workDir) != "" {
+		found = scanWorkDirForCodeOrBinary(workDir)
+	}
+	if taskID > 0 {
+		GetTaskBlackboard(taskID).SetCodeOrBinarySurface(found)
+	}
+	return found
+}
+
+func scanWorkDirForCodeOrBinary(workDir string) bool {
+	codeExts := map[string]bool{
+		".c": true, ".cc": true, ".cpp": true, ".h": true, ".hpp": true,
+		".go": true, ".rs": true, ".java": true, ".kt": true, ".apk": true,
+		".ipa": true, ".so": true, ".elf": true, ".bin": true, ".dll": true, ".exe": true,
+	}
+	codeFiles := map[string]bool{
+		"cmakelists.txt": true, "makefile": true, "cargo.toml": true,
+		"go.mod": true, "pom.xml": true, "build.gradle": true,
+	}
+	cleanRoot := filepath.Clean(workDir)
+	visited := 0
+	found := false
+	_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || found {
+			return nil
+		}
+		if d.IsDir() {
+			if path != cleanRoot {
+				name := strings.ToLower(d.Name())
+				if name == ".git" || name == "node_modules" || name == "vendor" || name == "cmd-output" {
+					return filepath.SkipDir
+				}
+				rel, rerr := filepath.Rel(cleanRoot, path)
+				if rerr == nil && strings.Count(filepath.ToSlash(rel), "/") >= 5 {
+					return filepath.SkipDir
 				}
 			}
+			return nil
 		}
-	}
-	return false
+		visited++
+		if visited > 512 {
+			return fs.SkipAll
+		}
+		name := strings.ToLower(d.Name())
+		if codeFiles[name] || codeExts[strings.ToLower(filepath.Ext(name))] {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 // TryClaimAutoBreakthrough debounces planner-side StatePlateauBreaking auto-execution so
@@ -641,10 +699,129 @@ func (tb *TaskBlackboard) stagnationInfoLocked() StagnationTelemetry {
 	}
 }
 
-// ComputeSnapshot compiles a comprehensive blackboard intelligence snapshot.
+// bridgeCRSRuntimeToPrimitiveGraph idempotently surfaces CRSRuntime auth artifacts and
+// sink seeds into PrimitiveGraph using deterministic non-numeric IDs (zero DB overhead).
+func bridgeCRSRuntimeToPrimitiveGraph(taskID int64, pg *PrimitiveGraph) {
+	if taskID <= 0 || pg == nil {
+		return
+	}
+	rt := PeekTaskCRSRuntime(taskID)
+	if rt == nil {
+		return
+	}
+	shortHash := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(sum[:8])
+	}
+
+	for _, a := range rt.PeekAuthArtifacts() {
+		id := "crs_auth_" + shortHash(a.Kind+"|"+a.PrincipalTier+"|"+a.OriginURL+"|"+a.Header+"|"+a.Value)
+		if _, exists := pg.Get(id); exists {
+			continue
+		}
+		var yields []Capability
+		switch strings.ToLower(strings.TrimSpace(a.PrincipalTier)) {
+		case "admin":
+			yields = []Capability{
+				{Type: "TOKEN", Key: "ADMIN_SESSION", Value: a.Header},
+				{Type: "AUTH_ACCESS", Key: "PRIVILEGED_SESSION", Value: a.OriginURL},
+			}
+		case "service":
+			yields = []Capability{
+				{Type: "SECRET", Key: "SERVICE_API_KEY", Value: a.Header},
+				{Type: "AUTH_ACCESS", Key: "SERVICE_AUTH", Value: a.OriginURL},
+			}
+		default:
+			yields = []Capability{
+				{Type: "TOKEN", Key: "SESSION_TOKEN", Value: a.Header},
+			}
+		}
+		pg.Register(Primitive{
+			ID:         id,
+			Class:      ClassCredentialReuse,
+			Name:       fmt.Sprintf("CRS Auth Artifact (%s/%s)", a.PrincipalTier, a.Kind),
+			Confidence: "observed",
+			Yields:     yields,
+			Context: map[string]any{
+				"origin_url":     a.OriginURL,
+				"principal_tier": a.PrincipalTier,
+				"kind":           a.Kind,
+				"header":         a.Header,
+				"crs_bridged":    true,
+			},
+		})
+	}
+
+	rt.reconMu.Lock()
+	httpSeeds := append([]CRSSeedPayload(nil), rt.pendingHTTPSeeds...)
+	binSeeds := append([]CRSSeedPayload(nil), rt.pendingBinarySeeds...)
+	rt.reconMu.Unlock()
+
+	bridgeSeed := func(s CRSSeedPayload) {
+		if strings.TrimSpace(s.SinkClass) == "" {
+			return
+		}
+		id := "crs_seed_" + shortHash(s.Kind+"|"+s.SinkClass+"|"+s.Method+"|"+s.Path+"|"+s.Param+"|"+s.Pattern)
+		if _, exists := pg.Get(id); exists {
+			return
+		}
+		cls := normalizePrimitiveClass(s.SinkClass)
+		if strings.EqualFold(s.SinkClass, "MASS_ASSIGNMENT") {
+			cls = ClassAuthBypass
+		} else if strings.EqualFold(s.SinkClass, "PARSE_DIFF") {
+			cls = ClassSmugglingDesync
+		}
+		pg.Register(Primitive{
+			ID:         id,
+			Class:      cls,
+			Name:       fmt.Sprintf("CRS Seed Sink (%s %s)", s.SinkClass, s.Path),
+			Confidence: "inferred",
+			Context: map[string]any{
+				"url":         s.Path,
+				"method":      s.Method,
+				"param":       s.Param,
+				"sink_class":  s.SinkClass,
+				"source":      s.Source,
+				"crs_bridged": true,
+			},
+		})
+	}
+	for _, s := range httpSeeds {
+		bridgeSeed(s)
+	}
+	for _, s := range binSeeds {
+		bridgeSeed(s)
+	}
+}
+
+// ComputeSnapshot compiles a comprehensive blackboard intelligence snapshot lock-free outside tb.mu.
 func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot {
 	tb.mu.RLock()
-	defer tb.mu.RUnlock()
+	taskID := tb.taskID
+	settledSnap := make(map[string]bool, len(tb.settledChains))
+	for k, v := range tb.settledChains {
+		settledSnap[k] = v
+	}
+	stagnation := tb.stagnationInfoLocked()
+	recentFailures := append([]FailureClassification(nil), tb.recentFailures...)
+	adaptationDirectives := append([]string(nil), tb.adaptationDirectives...)
+	var hostEntries []HostIntelligenceEntry
+	var winning []WinningBypass
+	for _, entry := range tb.failureIntel {
+		cp := *entry
+		cp.FailedTechniques = append([]string(nil), entry.FailedTechniques...)
+		if entry.WinningBypass != nil {
+			wb := *entry.WinningBypass
+			cp.WinningBypass = &wb
+			winning = append(winning, wb)
+		}
+		hostEntries = append(hostEntries, cp)
+	}
+	tb.mu.RUnlock()
+
+	if taskID > 0 && pg != nil {
+		bridgeCRSRuntimeToPrimitiveGraph(taskID, pg)
+	}
 
 	summary := make(map[string]int)
 	var allPrimitives []Primitive
@@ -762,8 +939,15 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	trivialIdx := make(map[string]int)
 	incompleteGoalSeen := make(map[string]bool)
 	evalGoalClass := func(goal Primitive) {
-		if strings.EqualFold(goal.State, "mitigated") || strings.EqualFold(goal.State, "consumed") || tb.isChainSettledLocked(goal.ID) {
+		if strings.EqualFold(goal.State, "mitigated") || strings.EqualFold(goal.State, "consumed") || settledSnap[goal.ID] {
 			return
+		}
+		// Bridged CRS runtime inputs (auth artifacts / raw seed hints) serve as prerequisite
+		// providers and Pass-2 compositional steps, never standalone Pass-1 ReadyChains.
+		if goal.Context != nil {
+			if bridged, _ := goal.Context["crs_bridged"].(bool); bridged {
+				return
+			}
 		}
 		if readyGoalSeen[goal.ID] || incompleteGoalSeen[goal.ID] {
 			return
@@ -907,7 +1091,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			return true, nil
 		}
 		if pg != nil {
-			if _, ok := pg.ResolveChainDependencies(target); ok {
+			if _, ok := pg.resolveDependenciesWithProviders(target, providers, make(map[string]bool)); ok {
 				return true, nil
 			}
 		}
@@ -972,7 +1156,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		case ClassAuthBypass:
 			return to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassSSRFPivot || to == ClassLateralMovement || to == ClassXSS || to == ClassArbitraryRead || to == ClassBusinessLogic
 		case ClassXSS:
-			return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassBusinessLogic || to == ClassCachePoisoning
+			return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassBusinessLogic || to == ClassCachePoisoning || to == ClassSmugglingDesync
 		case ClassPrivEsc:
 			return to == ClassCredentialReuse || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassLateralMovement || to == ClassArbitraryRead
 		case ClassMemoryCorruption:
@@ -983,7 +1167,13 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassLateralMovement || to == ClassSSRFPivot || to == ClassInfoLeak || to == ClassArbitraryRead
 		case ClassLateralMovement:
 			return to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassCodeExecution || to == ClassArbitraryRead || to == ClassInfoLeak || to == ClassSSRFPivot
-		case ClassRaceCondition, ClassBusinessLogic, ClassSmugglingDesync, ClassCachePoisoning, ClassCryptoWeakness, ClassAIInjection, ClassCustomAnomaly:
+		case ClassCachePoisoning:
+			return to == ClassAuthBypass || to == ClassXSS || to == ClassCredentialReuse || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassCodeExecution || to == ClassPrivEsc || to == ClassBusinessLogic
+		case ClassCryptoWeakness:
+			return to == ClassAuthBypass || to == ClassCredentialReuse || to == ClassPrivEsc || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassBusinessLogic
+		case ClassSmugglingDesync:
+			return to == ClassCachePoisoning || to == ClassAuthBypass || to == ClassXSS || to == ClassCredentialReuse || to == ClassSSRFPivot || to == ClassCodeExecution || to == ClassInfoLeak || to == ClassArbitraryRead || to == ClassBusinessLogic
+		case ClassRaceCondition, ClassBusinessLogic, ClassAIInjection, ClassCustomAnomaly:
 			return to == ClassAuthBypass || to == ClassPrivEsc || to == ClassCredentialReuse || to == ClassArbitraryRead || to == ClassArbitraryWrite || to == ClassCodeExecution || to == ClassXSS || to == ClassSSRFPivot || to == ClassBusinessLogic
 		case ClassWeb3DeFi:
 			return to == ClassWeb3DeFi
@@ -998,7 +1188,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 
 	supersededTrivial := make(map[string]bool)
 	appendCompositional := func(goal Primitive, steps []Primitive) {
-		if goal.ID == "" || stepUsed[goal.ID] || strings.EqualFold(goal.State, "consumed") || tb.isChainSettledLocked(goal.ID) {
+		if goal.ID == "" || stepUsed[goal.ID] || strings.EqualFold(goal.State, "consumed") || settledSnap[goal.ID] {
 			return
 		}
 		tIdx, wasTrivial := trivialIdx[goal.ID]
@@ -1056,47 +1246,171 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 		}
 		seedComps = append(seedComps, p)
 	}
+	// Precompute reverse-transition DAG adjacency (cand -> cur) once for memoized 5-hop BFS/DP.
+	compAdj := make([][]int, len(seedComps))
+	compYieldKeys := make([][]string, len(seedComps))
+	for i, p := range seedComps {
+		if len(p.Yields) > 0 {
+			yk := make([]string, 0, len(p.Yields))
+			for _, y := range p.Yields {
+				yk = append(yk, fmt.Sprintf("%s:%s", strings.ToUpper(y.Type), strings.ToUpper(y.Key)))
+			}
+			compYieldKeys[i] = yk
+		}
+	}
+	for i := range seedComps {
+		for j := range seedComps {
+			if i == j || seedComps[j].ID == seedComps[i].ID {
+				continue
+			}
+			if compEdgeOK(seedComps[j].Class, seedComps[i].Class) && sameHostOrCrossBridge(seedComps[j], seedComps[i]) {
+				compAdj[i] = append(compAdj[i], j)
+			}
+		}
+	}
+
+	type dagBFSState struct {
+		headIdx int
+		mask    uint64
+		path    []int // ordered from earliest step to step immediately preceding target
+	}
+	type dagMemoKey struct {
+		headIdx int
+		mask    uint64
+	}
+
 	for _, pool := range compPools {
 		for _, target := range pool {
 			_, isTrivial := trivialIdx[target.ID]
-			if strings.EqualFold(target.State, "consumed") || tb.isChainSettledLocked(target.ID) || stepUsed[target.ID] || (readyGoalSeen[target.ID] && !isTrivial) {
+			if strings.EqualFold(target.State, "consumed") || settledSnap[target.ID] || stepUsed[target.ID] || (readyGoalSeen[target.ID] && !isTrivial) {
 				continue
 			}
-			// Bounded DFS to build up to 5 prerequisite compositional steps (6+ hops total) -> target.
-			// Prefer the longest prefix that satisfies target.Requires so a deeper unsatisfied path
-			// never shadows a shorter valid compositional chain.
-			var bestValidPrefix []Primitive
-			var bestPrefix []Primitive
-			var dfs func(cur PrimitiveClass, curPrim Primitive, path []Primitive, used map[string]bool)
-			dfs = func(cur PrimitiveClass, curPrim Primitive, path []Primitive, used map[string]bool) {
-				if len(path) >= 5 {
-					return
-				}
-				for _, cand := range seedComps {
-					// Scope cycle prevention strictly to the active path (`used`), allowing shared enablers
-					// (INFO_LEAK / SSRF_PIVOT / CREDENTIAL_REUSE) to compose across multiple independent goal chains.
-					if cand.ID == target.ID || used[cand.ID] {
-						continue
-					}
-					if !compEdgeOK(cand.Class, cur) || !sameHostOrCrossBridge(cand, curPrim) {
-						continue
-					}
-					nextPath := make([]Primitive, 0, len(path)+1)
-					nextPath = append(nextPath, cand)
-					nextPath = append(nextPath, path...)
-					if okReq, _ := requiresSatisfiedBy(target, nextPath); okReq {
-						if len(nextPath) > len(bestValidPrefix) {
-							bestValidPrefix = nextPath
-						}
-					} else if len(nextPath) > len(bestPrefix) {
-						bestPrefix = nextPath
-					}
-					used[cand.ID] = true
-					dfs(cand.Class, cand, nextPath, used)
-					delete(used, cand.ID)
+			if target.Context != nil {
+				if bridged, _ := target.Context["crs_bridged"].(bool); bridged {
+					continue
 				}
 			}
-			dfs(target.Class, target, nil, map[string]bool{target.ID: true})
+			// Build bitmask of target.Requires not already globally satisfied by pg providers.
+			reqIdxMap := make(map[string]uint)
+			var fullReqMask uint64
+			directOK := len(target.Requires) == 0
+			if !directOK && pg != nil {
+				if _, ok := pg.resolveDependenciesWithProviders(target, providers, make(map[string]bool)); ok {
+					directOK = true
+				}
+			}
+			if !directOK {
+				for _, r := range target.Requires {
+					rk := fmt.Sprintf("%s:%s", strings.ToUpper(r.Type), strings.ToUpper(r.Key))
+					if len(providers[rk]) > 0 {
+						continue
+					}
+					if _, seen := reqIdxMap[rk]; !seen && len(reqIdxMap) < 63 {
+						bit := uint(len(reqIdxMap))
+						reqIdxMap[rk] = bit
+						fullReqMask |= (1 << bit)
+					}
+				}
+			}
+			candMask := make([]uint64, len(seedComps))
+			if fullReqMask != 0 {
+				for i := range seedComps {
+					var m uint64
+					for _, yk := range compYieldKeys[i] {
+						if bit, ok := reqIdxMap[yk]; ok {
+							m |= (1 << bit)
+						}
+					}
+					candMask[i] = m
+				}
+			}
+
+			var bestValidIdx []int
+			var bestAnyIdx []int
+			layer := make([]dagBFSState, 0, 16)
+			seenLayer := make(map[dagMemoKey]bool)
+			for i, cand := range seedComps {
+				if cand.ID == target.ID {
+					continue
+				}
+				if !compEdgeOK(cand.Class, target.Class) || !sameHostOrCrossBridge(cand, target) {
+					continue
+				}
+				m := candMask[i]
+				st := dagBFSState{headIdx: i, mask: m, path: []int{i}}
+				mk := dagMemoKey{headIdx: i, mask: m}
+				if !seenLayer[mk] {
+					seenLayer[mk] = true
+					layer = append(layer, st)
+				}
+				if (directOK || (m&fullReqMask) == fullReqMask) && len(bestValidIdx) == 0 {
+					bestValidIdx = st.path
+				} else if len(bestAnyIdx) == 0 {
+					bestAnyIdx = st.path
+				}
+			}
+			for depth := 2; depth <= 5 && len(layer) > 0; depth++ {
+				nextLayer := make([]dagBFSState, 0, len(layer)*2)
+				seenNext := make(map[dagMemoKey]bool)
+				for _, st := range layer {
+					for _, pred := range compAdj[st.headIdx] {
+						if seedComps[pred].ID == target.ID {
+							continue
+						}
+						inPath := false
+						for _, pIdx := range st.path {
+							if pIdx == pred {
+								inPath = true
+								break
+							}
+						}
+						if inPath {
+							continue
+						}
+						nm := st.mask | candMask[pred]
+						mk := dagMemoKey{headIdx: pred, mask: nm}
+						if seenNext[mk] {
+							continue
+						}
+						seenNext[mk] = true
+						np := make([]int, 0, len(st.path)+1)
+						np = append(np, pred)
+						np = append(np, st.path...)
+						nextSt := dagBFSState{headIdx: pred, mask: nm, path: np}
+						nextLayer = append(nextLayer, nextSt)
+						if directOK || (nm&fullReqMask) == fullReqMask {
+							if len(np) > len(bestValidIdx) {
+								bestValidIdx = np
+							}
+						} else if len(np) > len(bestAnyIdx) {
+							bestAnyIdx = np
+						}
+						if len(nextLayer) >= 256 {
+							break
+						}
+					}
+					if len(nextLayer) >= 256 {
+						break
+					}
+				}
+				layer = nextLayer
+			}
+
+			var bestValidPrefix []Primitive
+			if len(bestValidIdx) > 0 {
+				bestValidPrefix = make([]Primitive, len(bestValidIdx))
+				for k, idx := range bestValidIdx {
+					bestValidPrefix[k] = seedComps[idx]
+				}
+			}
+			var bestPrefix []Primitive
+			if len(bestAnyIdx) > 0 {
+				bestPrefix = make([]Primitive, len(bestAnyIdx))
+				for k, idx := range bestAnyIdx {
+					bestPrefix[k] = seedComps[idx]
+				}
+			}
+
 			if len(bestValidPrefix) > 0 {
 				appendCompositional(target, bestValidPrefix)
 			} else if len(bestPrefix) > 0 {
@@ -1132,7 +1446,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 
 	if len(memPrims) > 0 && len(infoLeakPrims) > 0 {
 		for _, mp := range memPrims {
-			if strings.EqualFold(mp.State, "consumed") || tb.isChainSettledLocked(mp.ID) || stepUsed[mp.ID] || readyGoalSeen[mp.ID] {
+			if strings.EqualFold(mp.State, "consumed") || settledSnap[mp.ID] || stepUsed[mp.ID] || readyGoalSeen[mp.ID] {
 				continue
 			}
 			for _, ip := range infoLeakPrims {
@@ -1147,7 +1461,7 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	}
 	if len(authPrims) > 0 && len(infoLeakPrims) > 0 {
 		for _, ap := range authPrims {
-			if strings.EqualFold(ap.State, "consumed") || tb.isChainSettledLocked(ap.ID) || stepUsed[ap.ID] || readyGoalSeen[ap.ID] {
+			if strings.EqualFold(ap.State, "consumed") || settledSnap[ap.ID] || stepUsed[ap.ID] || readyGoalSeen[ap.ID] {
 				continue
 			}
 			for _, ip := range infoLeakPrims {
@@ -1162,11 +1476,11 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	}
 	if len(ssrfPrims) > 0 && len(authPrims) > 0 {
 		for _, sp := range ssrfPrims {
-			if strings.EqualFold(sp.State, "consumed") || tb.isChainSettledLocked(sp.ID) {
+			if strings.EqualFold(sp.State, "consumed") || settledSnap[sp.ID] {
 				continue
 			}
 			for _, ap := range authPrims {
-				if !strings.EqualFold(ap.State, "consumed") && !tb.isChainSettledLocked(ap.ID) && !stepUsed[ap.ID] && !readyGoalSeen[ap.ID] && sameHostOrCrossBridge(sp, ap) {
+				if !strings.EqualFold(ap.State, "consumed") && !settledSnap[ap.ID] && !stepUsed[ap.ID] && !readyGoalSeen[ap.ID] && sameHostOrCrossBridge(sp, ap) {
 					if okReq, _ := requiresSatisfiedBy(ap, []Primitive{sp}); okReq {
 						appendCompositional(ap, []Primitive{sp})
 					}
@@ -1229,10 +1543,9 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	for m := range missingSet {
 		missingList = append(missingList, m)
 	}
+	sort.Strings(missingList)
 
-	stagnation := tb.stagnationInfoLocked()
-
-	// Prioritize specialist recommendations
+	// Prioritize and deduplicate specialist recommendations
 	var recs []SpecialistRecommendation
 	if len(readyChains) > 0 {
 		recs = append(recs, SpecialistRecommendation{
@@ -1283,23 +1596,27 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			Reason:       fmt.Sprintf("%d incomplete chain(s) awaiting prerequisites (e.g. %s missing %s); invoke blackboard_bridge_chains.", len(incompleteChains), first.GoalPrimitive.Name, missingDesc),
 		})
 	}
-	if len(recs) == 0 {
-		recs = append(recs, SpecialistRecommendation{
-			Role:         RoleRecon,
-			Priority:     5,
-			TargetVector: "broad_surface_recon",
-			Reason:       "Initial attack surface discovery and SPA endpoint mapping.",
-		})
-	}
 	for _, cp := range allPrimitives {
 		for _, y := range cp.Yields {
 			ut := strings.ToUpper(strings.TrimSpace(y.Type))
 			if strings.HasPrefix(ut, "MOBILE_") {
+				mRole := RoleChaining
+				mVec := "mobile_bridge_to_api"
+				mReason := fmt.Sprintf("Mobile primitive '%s' (%s) available for IPC/storage extraction and API cross-plane chaining.", cp.Name, ut)
+				if ut == "MOBILE_JNI" || strings.Contains(ut, "NATIVE") {
+					mRole = RoleDebuggerTriage
+					mVec = "mobile_jni_triage"
+					mReason = fmt.Sprintf("Mobile native primitive '%s' (%s) ready for JNI/.so disassembly and binary triage.", cp.Name, ut)
+				} else if ut == "MOBILE_FRIDA" || strings.Contains(ut, "PINNING") {
+					mRole = RoleBypassSpecialist
+					mVec = "mobile_frida_bypass"
+					mReason = fmt.Sprintf("Mobile runtime primitive '%s' (%s) ready for Frida SSL-pinning/root bypass.", cp.Name, ut)
+				}
 				recs = append(recs, SpecialistRecommendation{
-					Role:         RoleBypassSpecialist,
+					Role:         mRole,
 					Priority:     7,
-					TargetVector: "mobile_bridge_to_api",
-					Reason:       fmt.Sprintf("Mobile primitive '%s' (%s) available for Frida/APK secret extraction and API cross-plane chaining.", cp.Name, ut),
+					TargetVector: mVec,
+					Reason:       mReason,
 				})
 				break
 			}
@@ -1323,19 +1640,31 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 			}
 		}
 	}
-
-	var hostEntries []HostIntelligenceEntry
-	var winning []WinningBypass
-	for _, entry := range tb.failureIntel {
-		cp := *entry
-		cp.FailedTechniques = append([]string(nil), entry.FailedTechniques...)
-		if entry.WinningBypass != nil {
-			wb := *entry.WinningBypass
-			cp.WinningBypass = &wb
-			winning = append(winning, wb)
-		}
-		hostEntries = append(hostEntries, cp)
+	if len(recs) == 0 {
+		recs = append(recs, SpecialistRecommendation{
+			Role:         RoleRecon,
+			Priority:     5,
+			TargetVector: "broad_surface_recon",
+			Reason:       "Initial attack surface discovery and SPA endpoint mapping.",
+		})
 	}
+	// Deduplicate by SpecialistRole keeping highest priority.
+	dedupRecs := make([]SpecialistRecommendation, 0, len(recs))
+	recIdxByRole := make(map[SpecialistRole]int, len(recs))
+	for _, r := range recs {
+		if idx, exists := recIdxByRole[r.Role]; exists {
+			if r.Priority > dedupRecs[idx].Priority {
+				dedupRecs[idx] = r
+			}
+			continue
+		}
+		recIdxByRole[r.Role] = len(dedupRecs)
+		dedupRecs = append(dedupRecs, r)
+	}
+	sort.SliceStable(dedupRecs, func(i, j int) bool {
+		return dedupRecs[i].Priority > dedupRecs[j].Priority
+	})
+
 	sort.Slice(hostEntries, func(i, j int) bool {
 		return hostEntries[i].UpdatedAt > hostEntries[j].UpdatedAt
 	})
@@ -1344,16 +1673,16 @@ func (tb *TaskBlackboard) ComputeSnapshot(pg *PrimitiveGraph) BlackboardSnapshot
 	})
 
 	return BlackboardSnapshot{
-		TaskID:                 tb.taskID,
+		TaskID:                 taskID,
 		TotalPrimitives:        len(allPrimitives),
 		PrimitivesByClass:      summary,
 		ReadyChains:            readyChains,
 		IncompleteChains:       incompleteChains,
 		MissingRequirements:    missingList,
 		Stagnation:             stagnation,
-		RecommendedSpecialists: recs,
-		RecentFailures:         append([]FailureClassification(nil), tb.recentFailures...),
-		AdaptationDirectives:   append([]string(nil), tb.adaptationDirectives...),
+		RecommendedSpecialists: dedupRecs,
+		RecentFailures:         recentFailures,
+		AdaptationDirectives:   adaptationDirectives,
 		HostIntelligence:       hostEntries,
 		WinningBypasses:        winning,
 		CrossDomainRecipes:     CrossDomainRecipeTemplates(),

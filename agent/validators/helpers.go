@@ -1,6 +1,7 @@
 package validators
 
 import (
+	"context"
 	"strconv"
 	"strings"
 
@@ -21,55 +22,87 @@ func verdictText(hit bool, hitText, missText string) string {
 	return missText
 }
 
-// strictCSP evaluates CSP directives properly (`script-src` overrides `default-src`) to detect
-// whether inline scripts / event handlers are blocked by CSP (strict=true -> downgrade raw reflection to warn).
+// strictCSP evaluates CSP directives properly (`script-src-elem`/`script-src-attr` override
+// `script-src`, which overrides `default-src`) across one or more comma-separated policies.
 func strictCSP(csp string) bool {
 	if strings.TrimSpace(csp) == "" {
 		return false
 	}
+	for _, policy := range strings.Split(csp, ",") {
+		if singlePolicyStrictCSP(policy) {
+			return true
+		}
+	}
+	return false
+}
+
+func singlePolicyStrictCSP(policy string) bool {
+	if strings.TrimSpace(policy) == "" {
+		return false
+	}
 	directives := map[string]string{}
-	for _, seg := range strings.Split(strings.ToLower(csp), ";") {
+	for _, seg := range strings.Split(strings.ToLower(policy), ";") {
 		fields := strings.Fields(strings.TrimSpace(seg))
 		if len(fields) == 0 {
 			continue
 		}
 		directives[fields[0]] = strings.Join(fields[1:], " ")
 	}
-	eff, hasEff := directives["script-src-elem"]
-	if !hasEff {
-		eff, hasEff = directives["script-src"]
-	}
-	if !hasEff {
-		eff, hasEff = directives["default-src"]
-	}
-	if !hasEff || strings.TrimSpace(eff) == "" {
-		return false
-	}
-	// If strict-dynamic or a nonce/hash is present, browsers ignore 'unsafe-inline'.
-	hasStrictToken := strings.Contains(eff, "'strict-dynamic'") || strings.Contains(eff, "'nonce-") ||
-		strings.Contains(eff, "'sha256-") || strings.Contains(eff, "'sha384-") || strings.Contains(eff, "'sha512-")
-	if strings.Contains(eff, "'unsafe-inline'") && !hasStrictToken {
-		return false
-	}
-	for _, tok := range strings.Fields(eff) {
-		if tok == "*" || tok == "'*'" || tok == "https:*" || tok == "http:*" || tok == "data:" || tok == "blob:" {
+	isDirectiveStrict := func(eff string) bool {
+		if strings.TrimSpace(eff) == "" {
 			return false
 		}
+		hasStrictToken := strings.Contains(eff, "'strict-dynamic'") || strings.Contains(eff, "'nonce-") ||
+			strings.Contains(eff, "'sha256-") || strings.Contains(eff, "'sha384-") || strings.Contains(eff, "'sha512-")
+		if strings.Contains(eff, "'unsafe-inline'") && !hasStrictToken {
+			return false
+		}
+		for _, tok := range strings.Fields(eff) {
+			if tok == "*" || tok == "'*'" || tok == "https:*" || tok == "http:*" || tok == "data:" || tok == "blob:" {
+				return false
+			}
+		}
+		return true
 	}
-	return true
+	elemEff, hasElem := directives["script-src-elem"]
+	if !hasElem {
+		elemEff, hasElem = directives["script-src"]
+	}
+	if !hasElem {
+		elemEff, hasElem = directives["default-src"]
+	}
+	attrEff, hasAttr := directives["script-src-attr"]
+	if !hasAttr {
+		attrEff, hasAttr = directives["script-src"]
+	}
+	if !hasAttr {
+		attrEff, hasAttr = directives["default-src"]
+	}
+	if !hasElem && !hasAttr {
+		return false
+	}
+	elemStrict := !hasElem || isDirectiveStrict(elemEff)
+	attrStrict := !hasAttr || isDirectiveStrict(attrEff)
+	return elemStrict && attrStrict
 }
 
-// customPayloadsOf prepends caller-supplied CustomPayloads and FailureMemory WarmPayloads before built-ins, deduplicating cleanly.
+// customPayloadsOf prepends caller-supplied CustomPayloads, HintPayloads, and FailureMemory WarmPayloads before built-ins, deduplicating cleanly.
 func customPayloadsOf(spec TargetSpec, defaults []string) []string {
-	if len(spec.CustomPayloads) == 0 && len(spec.WarmPayloads) == 0 {
+	if len(spec.CustomPayloads) == 0 && len(spec.HintPayloads) == 0 && len(spec.WarmPayloads) == 0 {
 		return defaults
 	}
-	seen := make(map[string]bool, len(spec.WarmPayloads)+len(spec.CustomPayloads)+len(defaults))
-	out := make([]string, 0, len(spec.WarmPayloads)+len(spec.CustomPayloads)+len(defaults))
+	seen := make(map[string]bool, len(spec.HintPayloads)+len(spec.WarmPayloads)+len(spec.CustomPayloads)+len(defaults))
+	out := make([]string, 0, len(spec.HintPayloads)+len(spec.WarmPayloads)+len(spec.CustomPayloads)+len(defaults))
 	for _, cp := range spec.CustomPayloads {
 		if cp != "" && !seen[cp] {
 			seen[cp] = true
 			out = append(out, cp)
+		}
+	}
+	for _, hp := range spec.HintPayloads {
+		if hp != "" && !seen[hp] {
+			seen[hp] = true
+			out = append(out, hp)
 		}
 	}
 	for _, wp := range spec.WarmPayloads {
@@ -87,21 +120,44 @@ func customPayloadsOf(spec TargetSpec, defaults []string) []string {
 	return out
 }
 
-func maxWaveCount(v, def int) int {
-	return resolveSpecWaveCount(v, false, def)
+type waveBudget struct {
+	maxWaves         int
+	unlimited        bool
+	stagnationCutoff int
 }
 
-func resolveSpecWaveCount(v int, unlimited bool, def int) int {
-	if unlimited {
-		return 100
+func (b waveBudget) canContinue(ctx context.Context, waveIdx, stagnantWaves int) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
 	}
-	if v > 0 {
-		return v
+	if b.stagnationCutoff > 0 && stagnantWaves >= b.stagnationCutoff {
+		return false
 	}
-	if def > 0 {
-		return def
+	if !b.unlimited && b.maxWaves > 0 && waveIdx >= b.maxWaves {
+		return false
 	}
-	return 1
+	return true
+}
+
+// resolveWaveBudget replaces fixed wave ceilings with exhaustion-driven execution when unlimited || requestedWaves <= 0,
+// terminating cleanly on confirmation, ctx.Err() != nil, or configurable stagnation cutoff.
+func resolveWaveBudget(spec TargetSpec, requestedWaves int, unlimited bool) waveBudget {
+	cutoff := spec.StagnationCutoff
+	if cutoff <= 0 {
+		cutoff = 3
+	}
+	if unlimited || requestedWaves <= 0 {
+		return waveBudget{
+			maxWaves:         0,
+			unlimited:        true,
+			stagnationCutoff: cutoff,
+		}
+	}
+	return waveBudget{
+		maxWaves:         requestedWaves,
+		unlimited:        false,
+		stagnationCutoff: cutoff,
+	}
 }
 
 // adaptiveWAFPayloadsWave generates progressive, deduplicated evasion variants for waveIdx (0..N).
@@ -113,6 +169,10 @@ func adaptiveWAFPayloadsWave(vulnClass string, spec TargetSpec, token, baseVal s
 	if waveIdx >= 3 && vendor != "generic" {
 		vendor = "generic"
 	}
+	cbURL := ""
+	if strings.EqualFold(vulnClass, "ssrf") && (strings.HasPrefix(baseVal, "http://") || strings.HasPrefix(baseVal, "https://")) {
+		cbURL = baseVal
+	}
 	cands := payload.SynthesizeAdaptivePayloads(payload.AdaptiveSpec{
 		VulnClass:      vulnClass,
 		Context:        spec.DetectedContext,
@@ -121,7 +181,8 @@ func adaptiveWAFPayloadsWave(vulnClass string, spec TargetSpec, token, baseVal s
 		WAFVendor:      vendor,
 		Nonce:          token,
 		BaseValue:      baseVal,
-		TargetHost:     spec.Headers["Host"],
+		TargetHost:     headerCI(spec.Headers, "Host"),
+		CallbackURL:    cbURL,
 	})
 	encodings := []string{"", "double_url", "unicode_fullwidth", "chunked_comment", "html_entity_dec", "url_case_mix"}
 	var out []string
@@ -190,17 +251,76 @@ func adaptiveWAFPayloads(vulnClass string, spec TargetSpec, token, baseVal strin
 	return out
 }
 
-// withBypassHeaders returns a copy of spec merged with parser/proxy bypass headers.
+// withBypassHeaders returns a copy of spec merged case-insensitively with parser/proxy bypass headers.
 func withBypassHeaders(spec TargetSpec, extra map[string]string) TargetSpec {
 	hdrs := make(map[string]string, len(spec.Headers)+len(extra))
 	for k, v := range spec.Headers {
 		hdrs[k] = v
 	}
 	for k, v := range extra {
-		hdrs[k] = v
+		setHeaderCI(hdrs, k, v)
 	}
 	spec.Headers = hdrs
 	return spec
+}
+
+func headerCI(hdrs map[string]string, key string) string {
+	for k, v := range hdrs {
+		if strings.EqualFold(strings.TrimSpace(k), key) {
+			return v
+		}
+	}
+	return ""
+}
+
+func setHeaderCI(hdrs map[string]string, key, val string) {
+	if hdrs == nil {
+		return
+	}
+	for k := range hdrs {
+		if strings.EqualFold(strings.TrimSpace(k), key) && k != key {
+			delete(hdrs, k)
+		}
+	}
+	hdrs[key] = val
+}
+
+func mergeCookieHeader(hdrs map[string]string, cookieName, cookieVal string) {
+	if hdrs == nil || cookieName == "" {
+		return
+	}
+	existing := ""
+	for k, v := range hdrs {
+		if strings.EqualFold(strings.TrimSpace(k), "Cookie") {
+			existing = strings.TrimSpace(v)
+			delete(hdrs, k)
+		}
+	}
+	pair := cookieName + "=" + cookieVal
+	if existing == "" {
+		hdrs["Cookie"] = pair
+		return
+	}
+	var kept []string
+	replaced := false
+	for _, part := range strings.Split(existing, ";") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		if eq := strings.IndexByte(p, '='); eq > 0 && strings.TrimSpace(p[:eq]) == cookieName {
+			if !replaced {
+				kept = append(kept, pair)
+				replaced = true
+			}
+			continue
+		}
+		kept = append(kept, p)
+	}
+	if !replaced {
+		kept = append(kept, pair)
+	}
+	hdrs["Cookie"] = strings.Join(kept, "; ")
 }
 
 // deriveSpec clones base (deep-copying Headers) and applies optional per-probe mutations,

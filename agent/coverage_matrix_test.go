@@ -83,3 +83,47 @@ func TestIntentDimensionExport(t *testing.T) {
 		t.Fatal("label/tip empty")
 	}
 }
+
+func TestDimensionAliasesAndDeserializationPrecedence(t *testing.T) {
+	if got := IntentDimension("ssti", ""); got != dimRCE {
+		t.Fatalf("ssti alias = %q, want %q", got, dimRCE)
+	}
+	if got := IntentDimension("deserialization", ""); got != dimRCE {
+		t.Fatalf("deserialization alias = %q, want %q", got, dimRCE)
+	}
+	if got := IntentDimension("", "Java 反序列化解析 RCE"); got != dimRCE {
+		t.Fatalf("deserialization inference = %q, want %q (must not misclassify as upload)", got, dimRCE)
+	}
+	if got := IntentDimension("", "图片上传解析漏洞"); got != dimUpload {
+		t.Fatalf("upload inference = %q, want %q", got, dimUpload)
+	}
+	if got := normalizeDimension("web3_defi"); got != "web3-defi" {
+		t.Fatalf("open-world normalize = %q, want web3-defi", got)
+	}
+}
+
+func TestBuildCoverageMatrix_DoneBeatsZeroYieldAndCustomDims(t *testing.T) {
+	assets := []db.CoverageAsset{
+		{ID: 1, Type: "service", Label: "https://defi.example.com"},
+	}
+	intents := []db.CoverageIntentRecord{
+		{ID: 1, State: "exhausted", Payload: mustPayload(map[string]any{"summary": "recheck", "dimension": "rce"}), AssetIDs: []int64{1}, Yields: 0},
+		{ID: 2, State: "done", Payload: mustPayload(map[string]any{"summary": "recheck pass", "dimension": "rce"}), AssetIDs: []int64{1}, Yields: 1},
+		{ID: 3, State: "open", Payload: mustPayload(map[string]any{"summary": "flashloan", "dimension": "web3-defi"}), AssetIDs: []int64{1}, Yields: 0},
+	}
+	m := BuildCoverageMatrix(assets, intents, nil)
+	cell := func(dim string) CoverageCell {
+		for _, c := range m.Cells {
+			if c.AssetType == "service" && c.Dimension == dim {
+				return c
+			}
+		}
+		return CoverageCell{}
+	}
+	if c := cell(dimRCE); c.Done != 1 || c.ZeroYield != 0 {
+		t.Fatalf("expected done (rank 3) to beat zero_yield (rank 2), got %+v", c)
+	}
+	if c := cell("web3-defi"); c.Open != 1 {
+		t.Fatalf("expected open-world custom dimension preserved in matrix, got %+v", c)
+	}
+}

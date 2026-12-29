@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -172,5 +173,31 @@ func TestStampOps(t *testing.T) {
 	}
 	if o, ok := got[3]; !ok || o.Set {
 		t.Fatalf("node 3 revived (not cold) → stamp must be cleared, got %+v", got[3])
+	}
+}
+
+func TestCompactionParseOnceAndSystemPromptPreservation(t *testing.T) {
+	n := &db.Node{
+		ID:      77,
+		Kind:    db.KindFact,
+		State:   "confirmed",
+		Payload: []byte(`{"summary":"SQLi on /api/v1/items","confidence":"observed","method":"POST","param":"id","waf_bypass":"json_unicode","oast_token":"tok123.oast","asset_ids":[1,2]}`),
+	}
+	sum, conf, meta := parseNodeCompressionFields(n)
+	if sum != "SQLi on /api/v1/items" || conf != "observed" {
+		t.Fatalf("unexpected parsed fields: sum=%q conf=%q", sum, conf)
+	}
+	for _, want := range []string{"method=POST", "param=id", "waf_bypass=json_unicode", "oast_token=tok123.oast"} {
+		if !strings.Contains(meta, want) {
+			t.Fatalf("structured meta missing %q: %s", want, meta)
+		}
+	}
+	for _, want := range []string{"JWT", "WAF", "OAST", "HTTP 方法"} {
+		if !strings.Contains(compressionSystemPrompt, want) {
+			t.Fatalf("compressionSystemPrompt missing %q preservation rule", want)
+		}
+	}
+	if _, ok := filterStillColdMembers(nil, []int64{1}); ok {
+		t.Fatalf("expected nil store filterStillColdMembers to return false")
 	}
 }

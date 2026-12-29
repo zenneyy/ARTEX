@@ -163,7 +163,7 @@ func (b *browserGatedTool) Call(ctx context.Context, in json.RawMessage, tc *act
 	toolName := b.CoreTool.Name()
 	NotifyBrowserAction(b.taskID, toolName, "start", summarizeBrowserToolArgs(in))
 	res, err := b.CoreTool.Call(ctx, in, tc)
-	if err := WaitForBrowserControl(ctx, b.taskID); err == nil {
+	if werr := WaitForBrowserControl(ctx, b.taskID); werr == nil {
 		phase := "done"
 		if err != nil {
 			phase = "error"
@@ -265,6 +265,11 @@ func TaskScopedPythonEnv(taskID int64) []string {
 	return extra
 }
 
+const (
+	recentChallengeTTL     = 20 * time.Second
+	maxRecentChallengeSeen = 512
+)
+
 var (
 	recentChallengeMu   sync.Mutex
 	recentChallengeSeen = map[string]time.Time{}
@@ -285,12 +290,32 @@ func MaybeTriggerHumanClearanceForTask(ctx context.Context, taskID int64, worker
 		role = "worker"
 	}
 	dedupKey := fmt.Sprintf("%d|%s|%s", taskID, role, extractHostFromRawURL(cleanURL))
+	now := time.Now()
 	recentChallengeMu.Lock()
-	if last, ok := recentChallengeSeen[dedupKey]; ok && time.Since(last) < 20*time.Second {
+	if last, ok := recentChallengeSeen[dedupKey]; ok && now.Sub(last) < recentChallengeTTL {
 		recentChallengeMu.Unlock()
 		return nil
 	}
-	recentChallengeSeen[dedupKey] = time.Now()
+	for k, ts := range recentChallengeSeen {
+		if now.Sub(ts) >= recentChallengeTTL {
+			delete(recentChallengeSeen, k)
+		}
+	}
+	for len(recentChallengeSeen) >= maxRecentChallengeSeen {
+		var oldestKey string
+		var oldestTS time.Time
+		for k, ts := range recentChallengeSeen {
+			if oldestKey == "" || ts.Before(oldestTS) {
+				oldestKey = k
+				oldestTS = ts
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(recentChallengeSeen, oldestKey)
+	}
+	recentChallengeSeen[dedupKey] = now
 	recentChallengeMu.Unlock()
 
 	timeoutSec := 300

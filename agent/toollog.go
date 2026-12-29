@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/norma/harness"
@@ -36,8 +37,8 @@ type toolLogHooks struct {
 	// label 是更具体的运行标签（如 "worker-1 · #42"），可选。
 	label string
 	// inner 是已有的 hook 链（拦截管控），本层只做旁路观察后转发。
-	inner       harness.HookRunner
-	zeroNudges  atomic.Int64
+	inner      harness.HookRunner
+	zeroNudges atomic.Int64
 }
 
 // toolLogSink 构造一个只观察不干预的 hook 链（无 inner）。
@@ -105,7 +106,7 @@ func (h *toolLogHooks) Stop(ctx context.Context, messages []llm.Message) (bool, 
 		}
 		if hasTool {
 			h.zeroNudges.Store(0)
-		} else if h.zeroNudges.Add(1) <= 2 {
+		} else if h.zeroNudges.Add(1) <= int64(EffectiveEmptyTurnLimit()) {
 			return false, []string{"【规划纠偏】你上一轮没有调用任何规划或图谱工具。请立刻调用 add_intent / prove_goal / blackboard_* 更新调度状态。"}, ""
 		}
 	}
@@ -215,18 +216,31 @@ func cmdHead(cmd string) string {
 // 活动日志/工具摘要保留命令行原文（v0.4.37：第一方证据需可溯源，不再脱敏）。
 
 func trunc(s string, n int) string {
-	r := []rune(s)
-	if len(r) <= n {
-		return s
+	if n <= 0 {
+		return ""
 	}
-	return string(r[:n]) + "…"
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
 }
 
 func shortID(s string) string {
-	if len(s) <= 8 {
+	if utf8.RuneCountInString(s) <= 8 {
 		return s
 	}
-	return s[:8]
+	count := 0
+	for i := range s {
+		if count == 8 {
+			return s[:i]
+		}
+		count++
+	}
+	return s
 }
 
 // reToolBlocked 识别「目标侧拦截」的典型措辞（WAF/403/验证码/限流）。与 guard 的
@@ -257,7 +271,7 @@ func classifyToolResult(name string, result []byte, isErr bool) string {
 	if isErr {
 		return "error"
 	}
-	if (strings.Contains(s, "【ARTEX 平台管控·非目标防御】") || strings.Contains(s, platformBlockMarker)) {
+	if strings.Contains(s, "【ARTEX 平台管控·非目标防御】") || strings.Contains(s, platformBlockMarker) {
 		return "blocked"
 	}
 	if name == "Bash" && reToolBlocked.MatchString(s) {

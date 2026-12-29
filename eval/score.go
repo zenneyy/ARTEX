@@ -99,6 +99,9 @@ type findingRow struct {
 
 // ScoreTask 对已有 task 做只读评分。同一份 DB 数据多次调用结果稳定。
 func ScoreTask(ctx context.Context, d *db.DB, sc *Scenario, taskID int64) (*RunResult, error) {
+	if d == nil {
+		return nil, fmt.Errorf("db 为空")
+	}
 	if sc == nil {
 		return nil, fmt.Errorf("scenario 为空")
 	}
@@ -138,7 +141,14 @@ SELECT f.id, COALESCE(f.vulnclass,''), COALESCE(f.name,''), COALESCE(f.severity,
        COALESCE(f.evidence,''), COALESCE(f.report,''), COALESCE(f.status,''),
        COALESCE((SELECT string_agg(COALESCE(a.url, a.domain, a.ip), ' ')
                    FROM assets a
-                  WHERE a.id IN (SELECT jsonb_array_elements_text(f.asset_ids)::bigint)), '')
+                  WHERE jsonb_typeof(f.asset_ids) = 'array'
+                    AND a.id IN (
+                        SELECT e.val::bigint
+                          FROM jsonb_array_elements_text(
+                                   CASE WHEN jsonb_typeof(f.asset_ids) = 'array' THEN f.asset_ids ELSE '[]'::jsonb END
+                               ) AS e(val)
+                         WHERE e.val ~ '^[0-9]{1,19}$' AND e.val::numeric <= 9223372036854775807
+                    )), '')
 FROM findings f WHERE f.task_id=$1 AND f.status <> 'duplicate' AND f.merged_into_id IS NULL ORDER BY f.id`, taskID)
 	if err != nil {
 		return nil, err
@@ -291,7 +301,11 @@ FROM llm_usage WHERE task_id=$1::text GROUP BY model ORDER BY model`, taskKey)
 	default:
 		res.BudgetNote = append(res.BudgetNote, fmt.Sprintf("任务未终态（status=%s），耗时不参与 max_minutes 判定", res.Status))
 	}
-	_ = d.QueryRowContext(ctx, `SELECT count(*) FROM task_artifacts WHERE task_id=$1::text`, taskKey).Scan(&res.Artifacts)
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM task_artifacts WHERE task_id=$1::text`, taskKey).Scan(&res.Artifacts); err != nil {
+		if !isMissingTable(err) {
+			return nil, err
+		}
+	}
 
 	// ---- 判定 ----
 	res.Pass, res.PassReason = judge(sc, res)
@@ -314,6 +328,9 @@ FROM llm_usage WHERE task_id=$1::text GROUP BY model ORDER BY model`, taskKey)
 }
 
 func isMissingTable(err error) bool {
+	if err == nil {
+		return false
+	}
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) {
 		return pgErr.Code == "42P01"

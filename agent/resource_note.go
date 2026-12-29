@@ -2,8 +2,10 @@ package agent
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
+	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/resource"
 )
 
@@ -11,16 +13,12 @@ import (
 // 追加到 Bash 工具描述。与 EnvCapabilityNote 不同，它每次调用都重新读取计划
 // （设置页改完/每小时重算后无需重启），且计划未启用时返回空串——默认部署的
 // Bash 描述与升级前逐字一致。
-//
-// 这里只做「建议」不做命令改写：公开版没有内部版的 opsec 命令重写层，硬改用户
-// 手敲的命令会影响审计与可复现性，也容易踩坏工具参数。真正强制的闸门是
-// job_start 的全局/单任务上限（resource.AcquireJob），以及 scan_with_nuclei
-// 自动带的 -rate-limit。
 func ResourceCapabilityNote() string {
 	p := resource.PlanNow()
 	if !p.Enabled {
 		return ""
 	}
+	capProf := EffectiveCapabilityProfile(0)
 	var lines []string
 	if p.MaxJobs > 0 {
 		lines = append(lines, fmt.Sprintf(
@@ -31,10 +29,23 @@ func ResourceCapabilityNote() string {
 		lines = append(lines, fmt.Sprintf("单个后台作业墙钟上限约 %d 分钟，超时会被终止并写回退出码。", p.JobRuntimeS/60))
 	}
 	if scale := resource.ScannerScaleNow(); scale < 0.999 {
-		if rl := resource.NucleiRateLimit(150); rl > 0 {
+		baseNucleiRPS := 150
+		if capProf.StealthMode != db.StealthOff && capProf.StealthMaxRPS > 0 {
+			if s := int(math.Ceil(capProf.StealthMaxRPS)); s > 0 && s < baseNucleiRPS {
+				baseNucleiRPS = s
+			}
+		}
+		if rl := resource.NucleiRateLimit(baseNucleiRPS); rl > 0 {
+			ffufThreads := int(math.Round(20 * scale))
+			if ffufThreads < 4 {
+				ffufThreads = 4
+			}
+			if capProf.StealthMode != db.StealthOff && capProf.StealthMaxConcurrent > 0 && capProf.StealthMaxConcurrent < ffufThreads {
+				ffufThreads = capProf.StealthMaxConcurrent
+			}
 			lines = append(lines, fmt.Sprintf(
-				"扫描限速：手工 nuclei 加 `-rate-limit %d`（scan_with_nuclei 会自动带），ffuf 用 `-rate %d -t 10`，不要开高并发。",
-				rl, rl))
+				"扫描限速：手工 nuclei 加 `-rate-limit %d`（scan_with_nuclei 会自动带），ffuf 用 `-rate %d -t %d`，不要开高并发。",
+				rl, rl, ffufThreads))
 		}
 	}
 	if p.CrackerWorkload > 0 && p.CrackerRuntimeS > 0 {

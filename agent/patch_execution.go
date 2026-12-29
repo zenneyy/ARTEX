@@ -425,7 +425,7 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 				var lastAdaptiveFailClass FailureClass
 				zeroProgressStreak := 0
 				prevFailSig := ""
-				for wave := 0; (unlimitedOuter || wave < maxOuterWaves) && wave < 32; wave++ {
+				for wave := 0; unlimitedOuter || wave < maxOuterWaves; wave++ {
 					if ctx.Err() != nil || IsHostAuthLocked(t.taskID, probeHost) {
 						break
 					}
@@ -448,33 +448,69 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 						}
 					}
 					fcStatus := 0
-					var fcHdrs map[string]string
-					if probeURL != "" {
-						probeReq, rErr := http.NewRequestWithContext(ctx, method, probeURL, nil)
-						if rErr == nil {
+					var fcHeaders map[string]string
+					if res.RateLimited {
+						fcStatus = http.StatusTooManyRequests
+					} else if res.WAFBlocked {
+						fcStatus = http.StatusForbidden
+					}
+					if res.BlockingLayer == "strict_csp" {
+						detailBuf.WriteString(" | content-security-policy: strict_csp")
+					}
+					// When the validator result has no explicit WAF/rate/CSP telemetry, probe the endpoint
+					// directly without following redirects so HTTP 401/415/302/400 status & body contract
+					// failures still drive closed-loop adaptation (auth refresh, content-type pivot, etc.).
+					if fcStatus == 0 && res.BlockingLayer == "" && client != nil {
+						var reqBody io.Reader
+						if method == http.MethodPost || method == http.MethodPut || method == http.MethodPatch {
+							if strings.TrimSpace(spec.BaseBody) != "" {
+								reqBody = strings.NewReader(spec.BaseBody)
+							} else if strings.EqualFold(spec.ParamIn, "json") || strings.EqualFold(spec.PreferredContentType, "application/json") {
+								reqBody = strings.NewReader(`{}`)
+							}
+						}
+						if diagReq, derr := http.NewRequestWithContext(ctx, method, probeURL, reqBody); derr == nil {
 							for hk, hv := range spec.Headers {
-								if strings.TrimSpace(hk) != "" {
-									probeReq.Header.Set(hk, hv)
+								if strings.EqualFold(hk, "Host") {
+									diagReq.Host = hv
+								} else {
+									diagReq.Header.Set(hk, hv)
 								}
+							}
+							if ct := strings.TrimSpace(spec.PreferredContentType); ct != "" {
+								diagReq.Header.Set("Content-Type", ct)
+							} else if reqBody != nil && diagReq.Header.Get("Content-Type") == "" {
+								diagReq.Header.Set("Content-Type", "application/json")
 							}
 							noRedirCli := *client
 							noRedirCli.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-							if pResp, pDErr := noRedirCli.Do(probeReq); pDErr == nil && pResp != nil {
-								fcStatus = pResp.StatusCode
-								fcHdrs = make(map[string]string, len(pResp.Header))
-								for hk, hvals := range pResp.Header {
-									if len(hvals) > 0 {
-										fcHdrs[hk] = hvals[0]
-									}
+							if diagResp, derr := noRedirCli.Do(diagReq); derr == nil {
+								fcStatus = diagResp.StatusCode
+								fcHeaders = map[string]string{
+									"Location":         diagResp.Header.Get("Location"),
+									"Content-Type":     diagResp.Header.Get("Content-Type"),
+									"Retry-After":      diagResp.Header.Get("Retry-After"),
+									"WWW-Authenticate": diagResp.Header.Get("WWW-Authenticate"),
 								}
-								_ = pResp.Body.Close()
+								if b, rerr := io.ReadAll(io.LimitReader(diagResp.Body, 4096)); rerr == nil && len(b) > 0 {
+									if detailBuf.Len() > 0 {
+										detailBuf.WriteString(" | ")
+									}
+									detailBuf.Write(b)
+								}
+								_ = diagResp.Body.Close()
 							}
 						}
 					}
-					fc := ClassifyFailureCatchAll(fcStatus, fcHdrs, detailBuf.String(), res.WAFBlocked || res.RateLimited || detailBuf.Len() > 0 || fcStatus >= 300)
+					fc := ClassifyFailureCatchAll(fcStatus, fcHeaders, detailBuf.String(), res.WAFBlocked || res.RateLimited || detailBuf.Len() > 0 || fcStatus >= 300)
 					if res.RateLimited {
 						fc.Class = FailRateLimited
-					} else if res.WAFBlocked && fc.Class == FailNone {
+						if sec := int(res.RetryAfterMs / 1000); sec > fc.RetryAfterSec {
+							fc.RetryAfterSec = sec
+						}
+					} else if res.BlockingLayer == "strict_csp" {
+						fc.Class = FailCSPOrSinkBlocked
+					} else if res.WAFBlocked && (fc.Class == FailNone || fc.Class == FailUnclassifiedBarrier) {
 						fc.Class = FailWAFBlock
 					}
 					lastFailClass = fc.Class
@@ -484,7 +520,7 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					if probeHost != "" && (fcStatus == 403 || fcStatus == 406 || fcStatus == 429 || fcStatus == 503 || fc.Class == FailRateLimited || fc.Class == FailWAFBlock || fc.Class == FailFingerprintBlock) {
 						RecordTargetGuardSignal(t.taskID, probeHost, fcStatus, fc.Class, fc.RetryAfterSec, detailBuf.String())
 					}
-					failSig := fmt.Sprintf("%s:%d:%s:%d", fc.Class, fcStatus, fc.WAFVendor, len(detailBuf.String()))
+					failSig := fmt.Sprintf("%s:%d:%s:%d:%s", fc.Class, fcStatus, fc.WAFVendor, len(detailBuf.String()), res.BlockingLayer)
 					if failSig == prevFailSig {
 						zeroProgressStreak++
 					} else {
@@ -497,14 +533,39 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 					// Stage 4 Closed-Loop Adaptation before re-execution
 					doneOuter := false
 					var blockedToks []string
-					var survChars string
+					var survBuf strings.Builder
+					if spec.SurvivingChars != "" {
+						survBuf.WriteString(spec.SurvivingChars)
+					}
+					for _, st := range res.SurvivingTokens {
+						if !strings.Contains(survBuf.String(), st) {
+							survBuf.WriteString(st)
+						}
+					}
 					if tb != nil {
 						intel := tb.QueryHostIntelligence(probeHost, probeURL)
 						for _, sv := range intel.SuppressedVectors {
 							if strings.HasPrefix(sv, "blocked_token:") {
 								blockedToks = append(blockedToks, strings.TrimPrefix(sv, "blocked_token:"))
+							} else if strings.HasPrefix(sv, "surviving_chars:") {
+								sc := strings.TrimPrefix(sv, "surviving_chars:")
+								if !strings.Contains(survBuf.String(), sc) {
+									survBuf.WriteString(sc)
+								}
 							}
 						}
+						for _, wb := range intel.WinningBypasses {
+							if wb.Encoding != "" && !strings.Contains(survBuf.String(), wb.Encoding) {
+								if survBuf.Len() > 0 {
+									survBuf.WriteByte(' ')
+								}
+								survBuf.WriteString(wb.Encoding)
+							}
+						}
+					}
+					survChars := survBuf.String()
+					if survChars != "" {
+						spec.SurvivingChars = survChars
 					}
 					switch fc.Class {
 					case FailHumanChallenge:
@@ -636,7 +697,7 @@ func (t *ToolSet) patchExecuteLoop() actool.CoreTool {
 							}
 							adaptedStages = append(adaptedStages, "egress_opsec_waf_mutation")
 						}
-						if tb != nil && len(blockedToks) == 0 && len(spec.WarmPayloads) > 0 {
+						if tb != nil && (len(adaptedStages) > 0 || len(spec.WarmPayloads) > 0) {
 							tb.RecordAttemptOutcome(AttemptOutcome{
 								Host:            probeHost,
 								WAFVendor:       spec.WAFVendor,
@@ -908,13 +969,13 @@ func adaptSpecWithDifferentialOracleWithCap(ctx context.Context, client *http.Cl
 			}
 		}
 		results = append(results, payload.ProbeResult{
-			Probe:         dp,
-			StatusCode:    resp.StatusCode,
-			BodyLen:       len(bodyS),
-			ReflectedRaw:  strings.Contains(bodyS, nonce),
-			BlockedByWAF:  clsRes.Class == FailWAFBlock || clsRes.Class == FailFingerprintBlock || payload.IsLikelyWAFBlock(resp.StatusCode, bodyS),
-			WAFVendor:     clsRes.WAFVendor,
-			BodySnippet:   bodyS,
+			Probe:        dp,
+			StatusCode:   resp.StatusCode,
+			BodyLen:      len(bodyS),
+			ReflectedRaw: strings.Contains(bodyS, nonce),
+			BlockedByWAF: clsRes.Class == FailWAFBlock || clsRes.Class == FailFingerprintBlock || payload.IsLikelyWAFBlock(resp.StatusCode, bodyS),
+			WAFVendor:    clsRes.WAFVendor,
+			BodySnippet:  bodyS,
 		})
 	}
 	if len(results) == 0 {
@@ -976,15 +1037,20 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 			status = "partially_skipped_non_destructive"
 			continue
 		}
-		binPath, lerr := exec.LookPath(fields[0])
-		if lerr != nil || binPath == "" {
-			continue
+		runner := sandbox.ActiveRunner()
+		binPath := fields[0]
+		if !runner.IsRemote() {
+			lp, lerr := exec.LookPath(fields[0])
+			if lerr != nil || lp == "" {
+				continue
+			}
+			binPath = lp
 		}
 		var extraEnv []string
 		if bin == "adb" {
 			extraEnv = AndroidLabExecEnv(CurrentAndroidLabConfig())
 		}
-		sRes, sErr := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+		sRes, sErr := runner.Exec(ctx, sandbox.ExecRequest{
 			Program:    binPath,
 			Args:       fields[1:],
 			WorkingDir: t.runDir,
@@ -997,22 +1063,33 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 		}
 		failed := sErr != nil || (sRes != nil && sRes.ExitCode != 0)
 		if failed {
-			low := strings.ToLower(outText)
-			var adaptedArgs []string
-			adaptNote := ""
-			switch bin {
-			case "aws":
-				if strings.Contains(low, "expiredtoken") || strings.Contains(low, "accessdenied") || strings.Contains(low, "could not connect") {
-					adaptedArgs = []string{"sts", "get-caller-identity", "--output", "json"}
-					adaptNote = "aws_sts_identity_fallback"
+			nextAdaptation := func(curOut string, tried map[string]bool) ([]string, string) {
+				low := strings.ToLower(curOut)
+				type cand struct {
+					args []string
+					note string
 				}
-			case "kubectl":
-				if strings.Contains(low, "forbidden") || strings.Contains(low, "unauthorized") || strings.Contains(low, "x509") {
-					adaptedArgs = []string{"auth", "can-i", "--list"}
-					adaptNote = "kubectl_can_i_fallback"
-				}
-			case "adb":
-				if (strings.Contains(low, "securityexception") || strings.Contains(low, "permission denial")) && len(fields) >= 3 {
+				var ladder []cand
+				switch bin {
+				case "aws":
+					if strings.Contains(low, "expiredtoken") || strings.Contains(low, "accessdenied") || strings.Contains(low, "could not connect") {
+						ladder = append(ladder, cand{[]string{"sts", "get-caller-identity", "--output", "json"}, "aws_sts_identity_fallback"})
+					}
+					ladder = append(ladder,
+						cand{[]string{"sts", "get-caller-identity", "--output", "json"}, "aws_sts_identity_fallback"},
+						cand{[]string{"iam", "get-user", "--output", "json"}, "aws_iam_get_user_fallback"},
+						cand{[]string{"s3", "ls"}, "aws_s3_ls_fallback"},
+					)
+				case "kubectl":
+					if strings.Contains(low, "forbidden") || strings.Contains(low, "unauthorized") || strings.Contains(low, "x509") {
+						ladder = append(ladder, cand{[]string{"auth", "can-i", "--list"}, "kubectl_can_i_fallback"})
+					}
+					ladder = append(ladder,
+						cand{[]string{"auth", "can-i", "--list"}, "kubectl_can_i_fallback"},
+						cand{[]string{"version", "--output=json"}, "kubectl_version_fallback"},
+						cand{[]string{"get", "namespaces", "-o", "json"}, "kubectl_namespaces_fallback"},
+					)
+				case "adb":
 					pkg := ""
 					for _, f := range fields {
 						if strings.Contains(f, ".") && !strings.Contains(f, "/") && !strings.HasPrefix(f, "content://") {
@@ -1020,12 +1097,25 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 							break
 						}
 					}
+					if pkg != "" && (strings.Contains(low, "securityexception") || strings.Contains(low, "permission denial")) {
+						ladder = append(ladder, cand{[]string{"shell", "dumpsys", "package", pkg}, "adb_dumpsys_surface_fallback"})
+					}
 					if pkg != "" {
-						adaptedArgs = []string{"shell", "dumpsys", "package", pkg}
-						adaptNote = "adb_dumpsys_surface_fallback"
+						ladder = append(ladder, cand{[]string{"shell", "dumpsys", "package", pkg}, "adb_dumpsys_surface_fallback"})
+					}
+					ladder = append(ladder,
+						cand{[]string{"shell", "pm", "list", "packages"}, "adb_pm_list_fallback"},
+						cand{[]string{"get-state"}, "adb_get_state_fallback"},
+					)
+				}
+				for _, c := range ladder {
+					if !tried[c.note] {
+						return c.args, c.note
 					}
 				}
+				return nil, ""
 			}
+
 			triedAdapts := map[string]bool{}
 			capProf := EffectiveCapabilityProfile(t.taskID)
 			unlimitedCLI := capProf.IsKnobUnlimited(capProf.CLIEvasiveRetries)
@@ -1033,8 +1123,12 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 			if !unlimitedCLI && maxCLIRetries <= 0 {
 				maxCLIRetries = 1
 			}
-			for cliAttempt := 0; len(adaptedArgs) > 0 && (unlimitedCLI || cliAttempt < maxCLIRetries) && cliAttempt < 8; cliAttempt++ {
-				if triedAdapts[adaptNote] || ctx.Err() != nil {
+			for cliAttempt := 0; (unlimitedCLI || cliAttempt < maxCLIRetries) && cliAttempt < 8; cliAttempt++ {
+				if ctx.Err() != nil {
+					break
+				}
+				adaptedArgs, adaptNote := nextAdaptation(outText, triedAdapts)
+				if len(adaptedArgs) == 0 || adaptNote == "" {
 					break
 				}
 				triedAdapts[adaptNote] = true
@@ -1050,7 +1144,7 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 						Technique: strings.Join(fields, " "),
 					})
 				}
-				if sRes2, sErr2 := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
+				if sRes2, sErr2 := runner.Exec(ctx, sandbox.ExecRequest{
 					Program:    binPath,
 					Args:       adaptedArgs,
 					WorkingDir: t.runDir,
@@ -1070,8 +1164,6 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 						}
 						break
 					}
-				} else {
-					break
 				}
 			}
 		}

@@ -2,6 +2,7 @@ package eval
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +26,42 @@ func TestScenarioValidate(t *testing.T) {
 	}
 	if got := (ExpectedFinding{MinEvidenceRunes: -1}).minEvidence(); got != 0 {
 		t.Fatalf("disabled min evidence = %d", got)
+	}
+	badUSD := *sc
+	badUSD.MaxUSD = math.NaN()
+	if err := badUSD.Validate(); err == nil {
+		t.Fatal("NaN max_usd must be rejected")
+	}
+	badUSD.MaxUSD = math.Inf(1)
+	if err := badUSD.Validate(); err == nil {
+		t.Fatal("Inf max_usd must be rejected")
+	}
+}
+
+func TestWriteJSONCleansTmpOnRenameFail(t *testing.T) {
+	parent := t.TempDir()
+	targetDir := filepath.Join(parent, "existing-dir")
+	if err := os.MkdirAll(targetDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteJSON(targetDir, map[string]any{"ok": true}); err == nil {
+		t.Fatal("WriteJSON onto directory should fail")
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp") {
+			t.Fatalf("leftover temp file not cleaned up: %s", e.Name())
+		}
+	}
+}
+
+func TestScoreTaskNilDB(t *testing.T) {
+	sc := &Scenario{ID: "x", Name: "x", Goal: "g", Expected: []ExpectedFinding{{VulnClass: "RCE"}}}
+	if _, err := ScoreTask(context.Background(), nil, sc, 1); err == nil {
+		t.Fatal("nil db must return error")
 	}
 }
 
@@ -205,5 +242,38 @@ VALUES ($1,'RCE','rce','critical','s','`+long+`','pending','[]')`, task.ID); err
 	}
 	if !strings.Contains(strings.Join(res.BudgetNote, " "), "未终态") {
 		t.Fatalf("missing non-terminal note: %v", res.BudgetNote)
+	}
+}
+
+func TestScoreTaskMalformedAssetIDs(t *testing.T) {
+	dsn := db.ResolvePGDSN()
+	if dsn == "" {
+		t.Skip("ARTEX_PG_DSN / POJUN_PG_DSN not set")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	defer d.Close()
+
+	task, err := d.CreateTask("bench malformed asset_ids", "g", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	long := strings.Repeat("evidence ", 30)
+	for _, rawAssetIDs := range []string{`["not-a-number"]`, `{}`, `["99999999999999999999999"]`, `123`} {
+		if _, err := d.Exec(`INSERT INTO findings(task_id,vulnclass,name,severity,summary,evidence,status,asset_ids)
+VALUES ($1,'RCE','rce','critical','s','`+long+`','pending',$2::jsonb)`, task.ID, rawAssetIDs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sc := &Scenario{ID: "malformed-assets", Name: "malformed-assets", Goal: "g", Expected: []ExpectedFinding{{VulnClass: "RCE"}}}
+	res, err := ScoreTask(context.Background(), d, sc, task.ID)
+	if err != nil {
+		t.Fatalf("malformed asset_ids caused ScoreTask error: %v", err)
+	}
+	if !res.Pass || res.FindingsTotal != 4 {
+		t.Fatalf("unexpected score result: %+v", res)
 	}
 }

@@ -19,38 +19,70 @@ import (
 	"fmt"
 	"hash/fnv"
 	"os"
+	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
-const defaultToolVisibilityLimit = 48 // Retain core + intent-matched domain tools eagerly; defer long-tail niche schemas to search_tools (POJUN_TOOL_VISIBILITY_LIMIT=0 disables).
-
-// ToolVisibilityLimit is a package hook so the server can later wire a setting.
-// nil/unset = env POJUN_TOOL_VISIBILITY_LIMIT (0=off, default off).
-var ToolVisibilityLimit func() int
+const defaultToolVisibilityLimit = 48 // Retain core + intent-matched domain tools eagerly; defer long-tail niche schemas to search_tools (ARTEX_TOOL_VISIBILITY_LIMIT=0 disables).
 
 func toolVisibilityLimit() int {
-	if ToolVisibilityLimit != nil {
-		return ToolVisibilityLimit()
+	return ToolVisibilityLimit()
+}
+
+func matchToolWildcard(pattern, name string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" || name == "" {
+		return false
 	}
-	v := strings.TrimSpace(os.Getenv("ARTEX_TOOL_VISIBILITY_LIMIT"))
-	if v == "" {
-		v = strings.TrimSpace(os.Getenv("POJUN_TOOL_VISIBILITY_LIMIT"))
+	if pattern == name {
+		return true
 	}
-	if v != "" {
-		if n, err := strconv.Atoi(v); err == nil {
-			if n < 0 {
-				return 0
-			}
-			return n
+	if !strings.ContainsAny(pattern, "*?[") {
+		return false
+	}
+	if ok, err := path.Match(pattern, name); err == nil && ok {
+		return true
+	}
+	if strings.HasSuffix(pattern, "*") {
+		return strings.HasPrefix(name, strings.TrimSuffix(pattern, "*"))
+	}
+	return false
+}
+
+func isEssentialTool(t actool.CoreTool, extraPatterns []string) bool {
+	if t == nil {
+		return false
+	}
+	name := t.Name()
+	if essentialToolNames[name] || ToolCapabilitiesOf(t).PinEssential {
+		return true
+	}
+	for _, pat := range extraPatterns {
+		if matchToolWildcard(pat, name) {
+			return true
 		}
 	}
-	return defaultToolVisibilityLimit
+	return false
+}
+
+func activePinToolPatterns() []string {
+	var patterns []string
+	if rc := RuntimeConfigSnapshot(); rc != nil && len(rc.EssentialToolPatterns) > 0 {
+		patterns = append(patterns, rc.EssentialToolPatterns...)
+	}
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_PIN_TOOLS")); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				patterns = append(patterns, p)
+			}
+		}
+	}
+	return patterns
 }
 
 // essentialToolNames are always visible. They are the "must not lose output"
@@ -73,7 +105,7 @@ var essentialToolNames = map[string]bool{
 	"bypass_probe_oracle": true, "payload_craft_adaptive": true, "payload_transform_pipeline": true, "bypass_record_winning": true,
 	"payload_corpus_search": true, "payload_corpus_get": true, "payload_corpus_wordlists": true,
 	"request_human_browser_clearance": true,
-	"ext_browser_matrix": true, "ext_acquire_and_audit": true, "ext_dynamic_probe": true, "ext_craft_ipc_fuzz": true,
+	"ext_browser_matrix":              true, "ext_acquire_and_audit": true, "ext_dynamic_probe": true, "ext_craft_ipc_fuzz": true,
 	"web_test_auth_matrix": true, "web_test_race_condition": true, "web_rscan": true, "web_crawl_spa": true,
 	"fuzz_param": true, "post_exploit_handoff": true,
 }
@@ -96,10 +128,12 @@ func toolQueryFromContext(ctx context.Context) string {
 // applyToolVisibility caps the visible tool set and wires deferred names. It
 // returns the (possibly extended) tool slice and DeferredInfo.
 func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def DeferredInfo) ([]actool.CoreTool, DeferredInfo) {
+	def = expandWildcardDeferredInfo(tools, def)
 	limit := toolVisibilityLimit()
 	if limit <= 0 || len(tools) == 0 {
 		return tools, def
 	}
+	pinPatterns := activePinToolPatterns()
 	deferredSet := make(map[string]bool, len(def.Deferred))
 	for _, n := range def.Deferred {
 		deferredSet[n] = true
@@ -112,7 +146,7 @@ func applyToolVisibility(ctx context.Context, tools []actool.CoreTool, def Defer
 			continue
 		}
 		visible++
-		if essentialToolNames[t.Name()] {
+		if isEssentialTool(t, pinPatterns) {
 			presentEssential++
 			continue
 		}
@@ -228,7 +262,12 @@ func buildToolBM25(tools []actool.CoreTool) *bm25Index {
 				schema = string(b)
 			}
 		}
-		texts = append(texts, t.Name()+" "+t.Description()+" "+t.Prompt()+" "+schema)
+		caps := ToolCapabilitiesOf(t)
+		capTags := caps.Category
+		if len(caps.Surfaces) > 0 {
+			capTags += " " + strings.Join(caps.Surfaces, " ")
+		}
+		texts = append(texts, t.Name()+" "+t.Description()+" "+t.Prompt()+" "+capTags+" "+schema)
 	}
 	idx := newBM25Index(names, texts)
 

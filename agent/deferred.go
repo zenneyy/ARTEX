@@ -15,15 +15,20 @@ import (
 // §2.1 / C1). Skill-gated MCP names are NOT in this block; they surface when their
 // skill loads. Returns a single plain segment + boundary 0 when there is no global
 // block to add.
-const maxSkillIndexRunes = 6000
+// maxSkillIndexRunes is the legacy package default constant preserved for test compatibility;
+// runtime truncation honors MaxSkillIndexRunes() where 0 disables capping completely.
+const maxSkillIndexRunes = defaultMaxSkillIndexRunes
 
 func appendBoundedSkillIndex(sysText, skillIndex string) string {
 	if skillIndex == "" {
 		return sysText
 	}
-	runes := []rune(skillIndex)
-	if len(runes) > maxSkillIndexRunes {
-		skillIndex = string(runes[:maxSkillIndexRunes]) + "\n…(truncated)"
+	limit := MaxSkillIndexRunes()
+	if limit > 0 {
+		runes := []rune(skillIndex)
+		if len(runes) > limit {
+			skillIndex = string(runes[:limit]) + "\n…(truncated)"
+		}
 	}
 	return sysText + "\n\n" + skillIndex
 }

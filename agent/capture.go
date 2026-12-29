@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
@@ -192,8 +191,15 @@ func firstLine(s string, max int) string {
 	if before, _, found := strings.Cut(s, "\n"); found {
 		s = before
 	}
-	if utf8.RuneCountInString(s) > max {
-		s = string([]rune(s)[:max]) + "…"
+	if max <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == max {
+			return s[:i] + "…"
+		}
+		count++
 	}
 	return s
 }

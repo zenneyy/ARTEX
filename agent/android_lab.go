@@ -1,7 +1,7 @@
 package agent
 
 import (
-	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"regexp"
@@ -183,6 +183,21 @@ func AndroidLabExecEnv(cfg AndroidLabConfig) []string {
 	return env
 }
 
+func splitEndpointHost(ep string) string {
+	ep = strings.TrimSpace(ep)
+	if ep == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(ep); err == nil {
+		return strings.Trim(strings.ToLower(h), "[]")
+	}
+	if strings.Count(ep, ":") == 1 {
+		h, _, _ := strings.Cut(ep, ":")
+		return strings.Trim(strings.ToLower(h), "[]")
+	}
+	return strings.Trim(strings.ToLower(ep), "[]")
+}
+
 // IsConfiguredLabFridaAddr reports whether addr refers to the user's explicitly
 // enabled local/host Android AVD or paired physical device Frida endpoint (never an external attack target).
 func IsConfiguredLabFridaAddr(addr string) bool {
@@ -194,7 +209,7 @@ func IsConfiguredLabFridaAddr(addr string) bool {
 	if !cfg.Enabled {
 		return false
 	}
-	host, _, _ := strings.Cut(addr, ":")
+	host := splitEndpointHost(addr)
 	if host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "host.docker.internal" {
 		return true
 	}
@@ -206,7 +221,7 @@ func IsConfiguredLabFridaAddr(addr string) bool {
 		if addr == ep {
 			return true
 		}
-		h, _, _ := strings.Cut(ep, ":")
+		h := splitEndpointHost(ep)
 		return h != "" && host == h
 	}
 	return matchEndpointHost(cfg.FridaAddr) ||
@@ -266,25 +281,28 @@ func ResolveAndroidProxyTarget(cfg AndroidLabConfig) (string, int) {
 			pURL = "http://127.0.0.1:8080"
 		}
 		if u, err := url.Parse(pURL); err == nil && u.Port() != "" {
-			if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
-				return fmt.Sprintf("127.0.0.1:%d", p), p
+			if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 && p <= 65535 {
+				return net.JoinHostPort("127.0.0.1", strconv.Itoa(p)), p
 			}
 		}
 		return "127.0.0.1:8080", 8080
 	case "custom":
 		if cfg.ProxyURL != "" {
 			raw := cfg.ProxyURL
+			if net.ParseIP(raw) != nil && strings.Contains(raw, ":") {
+				raw = "[" + raw + "]"
+			}
 			if !strings.Contains(raw, "://") {
 				raw = "http://" + raw
 			}
-			if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
 				port := 8080
 				if u.Port() != "" {
-					if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 {
+					if p, err := strconv.Atoi(u.Port()); err == nil && p > 0 && p <= 65535 {
 						port = p
 					}
 				}
-				return u.Host, port
+				return net.JoinHostPort(u.Hostname(), strconv.Itoa(port)), port
 			}
 		}
 		return "", 0

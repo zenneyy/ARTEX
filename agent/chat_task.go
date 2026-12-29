@@ -6,12 +6,12 @@ import (
 	"os"
 	"time"
 
-	"github.com/Autumn-27/norma/agentcore"
-	"github.com/Autumn-27/norma/permission"
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/norma/agentcore"
+	"github.com/Autumn-27/norma/permission"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // TaskChatSpec describes one task-bound conversation turn（S2 下放自内部版
@@ -103,7 +103,8 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 	if spec.TaskID > 0 {
 		tsx.AttachCRSRuntime(GetTaskCRSRuntime(spec.TaskID, spec.PrimitiveStore))
 	}
-	tsx.SetEgressProxy(c.proxyAddr, c.proxyCACert)
+	proxyURL := effectiveProxyURLForTask(c.proxyAddr, c.proxyAuthAddr, spec.TaskID)
+	tsx.SetEgressProxy(proxyURL, c.proxyCACert)
 	tsx.SetRunDir(spec.WorkDir)
 	// RunInfo must exist before tool metering so this task-bound turn attributes to the task.
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: spec.TaskID, ExplorationID: explorationID(spec.Store), SessionID: spec.SessionID, Kind: KindChat})
@@ -155,7 +156,6 @@ func (c *ChatAgent) ChatInTask(ctx context.Context, agentKey string, spec TaskCh
 	}
 	system, boundary := deferredSystem(sysPrompt, def)
 	enableWebFetch := agentKey != "planreview"
-	proxyURL := effectiveProxyURLForTask(c.proxyAddr, c.proxyAuthAddr, spec.TaskID)
 	opts := agentcore.Options{
 		Provider:              c.prov,
 		SystemPrompt:          system,

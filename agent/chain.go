@@ -147,7 +147,7 @@ func (t *ToolSet) dispatchChainIntent(vulnclass, name, summary, severity string,
 	}
 	// If missing proof points to a WAF/CSP/pinning block, route the chain step directly through bypass_specialist
 	// so Attempt -> Observe Exact Block -> Adapt -> Re-Execute closes automatically instead of dropping P4 blockers.
-	missLow := strings.ToLower(strings.Join(missing, " ") + " " + summary)
+	missLow := strings.ToLower(strings.Join(missing, " "))
 	if strings.Contains(missLow, "waf") || strings.Contains(missLow, "403") || strings.Contains(missLow, "csp") ||
 		strings.Contains(missLow, "pinning") || strings.Contains(missLow, "阻断") || strings.Contains(missLow, "拦截") {
 		if specialist != string(RoleBypassSpecialist) {

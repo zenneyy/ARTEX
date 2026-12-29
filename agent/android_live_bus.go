@@ -71,6 +71,47 @@ var globalAndroidLiveBus = &androidLiveBus{
 	surfaces: make(map[int64]*AndroidSurfaceSnapshot),
 }
 
+func cloneAnyMap(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	cp := make(map[string]any, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
+func cloneAnyMapSlice(src []map[string]any) []map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make([]map[string]any, len(src))
+	for i, m := range src {
+		out[i] = cloneAnyMap(m)
+	}
+	return out
+}
+
+func cloneAndroidSurfaceSnapshot(s *AndroidSurfaceSnapshot) *AndroidSurfaceSnapshot {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	cp.ExportedComponents = cloneAnyMapSlice(s.ExportedComponents)
+	if s.DeepLinks != nil {
+		cp.DeepLinks = append([]string(nil), s.DeepLinks...)
+	}
+	cp.JNIBinaries = cloneAnyMapSlice(s.JNIBinaries)
+	if s.StorageFiles != nil {
+		cp.StorageFiles = append([]string(nil), s.StorageFiles...)
+	}
+	if s.IntentPoCs != nil {
+		cp.IntentPoCs = append([]string(nil), s.IntentPoCs...)
+	}
+	return &cp
+}
+
 // PublishAndroidLiveEvent appends an annotated Android testing event to the ring buffer
 // and fans it out non-blockingly to connected Live Console WebSocket subscribers.
 func PublishAndroidLiveEvent(ev AndroidLiveEvent) AndroidLiveEvent {
@@ -85,8 +126,9 @@ func PublishAndroidLiveEvent(ev AndroidLiveEvent) AndroidLiveEvent {
 		ev.Status = "info"
 	}
 	if len(ev.OutputSnippet) > 4000 {
-		ev.OutputSnippet = ev.OutputSnippet[:4000] + "\n...[truncated]"
+		ev.OutputSnippet = truncateUTF8Bytes(ev.OutputSnippet, 4000) + "\n...[truncated]"
 	}
+	ev.Meta = cloneAnyMap(ev.Meta)
 
 	globalAndroidLiveBus.mu.Lock()
 	if len(globalAndroidLiveBus.events) >= androidLiveRingCap {
@@ -134,6 +176,7 @@ func ListAndroidLiveEvents(taskID int64, limit int) []AndroidLiveEvent {
 		if taskID > 0 && ev.TaskID != taskID {
 			continue
 		}
+		ev.Meta = cloneAnyMap(ev.Meta)
 		out = append(out, ev)
 	}
 	// Reverse to chronological order
@@ -165,21 +208,22 @@ func SubscribeAndroidLive(taskID int64) (<-chan AndroidLiveEvent, func()) {
 func RecordAndroidSurfaceSnapshot(taskID int64, snap AndroidSurfaceSnapshot) {
 	snap.TaskID = taskID
 	snap.UpdatedAt = time.Now().Unix()
+	stored := cloneAndroidSurfaceSnapshot(&snap)
 	globalAndroidLiveBus.mu.Lock()
-	globalAndroidLiveBus.surfaces[taskID] = &snap
-	globalAndroidLiveBus.surfaces[0] = &snap
+	globalAndroidLiveBus.surfaces[taskID] = stored
+	globalAndroidLiveBus.surfaces[0] = cloneAndroidSurfaceSnapshot(stored)
 	globalAndroidLiveBus.mu.Unlock()
 
 	PublishAndroidLiveEvent(AndroidLiveEvent{
 		TaskID:       taskID,
 		Kind:         "surface_update",
 		Phase:        "Triage",
-		Title:        fmt.Sprintf("Attack surface indexed for %s", snap.Package),
-		What:         fmt.Sprintf("Indexed %d exported components, %d deep links, and %d native JNI libraries (%s).", len(snap.ExportedComponents), len(snap.DeepLinks), len(snap.JNIBinaries), snap.Framework),
+		Title:        fmt.Sprintf("Attack surface indexed for %s", stored.Package),
+		What:         fmt.Sprintf("Indexed %d exported components, %d deep links, and %d native JNI libraries (%s).", len(stored.ExportedComponents), len(stored.DeepLinks), len(stored.JNIBinaries), stored.Framework),
 		WhyLearnNote: "Exported Android components (Activities, Services, BroadcastReceivers, ContentProviders) and custom URI schemes without signature permissions are directly reachable by any untrusted local app or malicious web link.",
 		CWE:          "CWE-926",
 		Status:       "success",
-		Package:      snap.Package,
+		Package:      stored.Package,
 	})
 }
 
@@ -188,13 +232,11 @@ func GetAndroidSurfaceSnapshot(taskID int64) *AndroidSurfaceSnapshot {
 	globalAndroidLiveBus.mu.RLock()
 	defer globalAndroidLiveBus.mu.RUnlock()
 	if s, ok := globalAndroidLiveBus.surfaces[taskID]; ok && s != nil {
-		cp := *s
-		return &cp
+		return cloneAndroidSurfaceSnapshot(s)
 	}
 	if taskID > 0 {
 		if s, ok := globalAndroidLiveBus.surfaces[0]; ok && s != nil && (s.TaskID == 0 || s.TaskID == taskID) {
-			cp := *s
-			return &cp
+			return cloneAndroidSurfaceSnapshot(s)
 		}
 	}
 	return nil

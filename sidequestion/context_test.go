@@ -309,3 +309,136 @@ func TestSideOverflowWithoutReductionDoesNotRepeatAnswer(t *testing.T) {
 		t.Fatalf("no-progress recovery: %d %d %+v %v", answers, summaries, out, err)
 	}
 }
+
+func TestSideBudgetConfigOverrides(t *testing.T) {
+	def := DefaultBudgetConfig()
+	if def.DefaultOutputTokens != 8192 || def.MaxOutputTokens != 32768 || def.MaxRecentExchanges != 20 ||
+		def.SummaryThreshold != 2200 || def.HistoryShareRatio != 0.25 || def.HistoryLimit != 16000 || def.KeepTokens != 8000 {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	snap := Snapshot{Request: fixture(), Model: Model{WindowTokens: 200000}}
+	snap.Request.MaxTokens = 32768
+	var history []Exchange
+	for i := 1; i <= 6; i++ {
+		history = append(history, Exchange{Ordinal: int64(i), Question: fmt.Sprintf("q-%d", i), Answer: "ans", Status: "completed"})
+	}
+	cfg := BudgetConfig{
+		DefaultOutputTokens: 4096,
+		MaxOutputTokens:     2048,
+		MaxRecentExchanges:  3,
+		SystemPrompts:       []string{"extra-side-system"},
+	}
+	req, err := BuildRequestWithBudget(snap, history, "current", cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.MaxTokens != 2048 {
+		t.Fatalf("MaxOutputTokens cap failed: got %d want 2048", req.MaxTokens)
+	}
+	if len(req.System) != 2 || req.System[1] != "extra-side-system" {
+		t.Fatalf("SystemPrompts not applied: %+v", req.System)
+	}
+	if len(snap.Request.System) != 1 {
+		t.Fatal("snapshot System mutated")
+	}
+	// Base fixture has 4 messages + 3 recent exchanges (6 messages) + 1 current question = 11.
+	if len(req.Messages) != 11 {
+		t.Fatalf("MaxRecentExchanges=3 not honored: got %d messages", len(req.Messages))
+	}
+
+	var memory Memory
+	var captured llm.CompletionRequest
+	p := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		if r.Thinking == "disabled" {
+			return assistant("short summary"), "end_turn", llm.Usage{InputTokens: 2}, nil
+		}
+		captured = r
+		return assistant("ok"), "end_turn", llm.Usage{InputTokens: 3}, nil
+	}}
+	_, info, err := (SideQuestionService{p}).Respond(t.Context(), snap, "current", replayFixture(history, &memory), ContextOptions{
+		OutputTokens: 4096,
+		Budget:       cfg,
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.OutputTokens != 2048 || info.RecentExchanges != 3 || memory.Through != 3 || !info.HistorySummarized {
+		t.Fatalf("Respond did not honor BudgetConfig: info=%+v memory=%+v", info, memory)
+	}
+	if len(captured.System) != 2 || captured.System[1] != "extra-side-system" {
+		t.Fatalf("Respond missing SystemPrompts: %+v", captured.System)
+	}
+
+	// SummaryThreshold override rejects oversized summary outputs.
+	pLargeSummary := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		return assistant(strings.Repeat("word ", 200)), "end_turn", llm.Usage{}, nil
+	}}
+	var mem2 Memory
+	_, _, err = (SideQuestionService{pLargeSummary}).Respond(t.Context(), snap, "current", replayFixture(history, &mem2), ContextOptions{
+		Budget: BudgetConfig{MaxRecentExchanges: 2, SummaryThreshold: 100},
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "预算内") {
+		t.Fatalf("SummaryThreshold override did not reject oversized summary: %v", err)
+	}
+}
+
+func TestSideToolSchemaCacheConsistencyAndInvalidation(t *testing.T) {
+	req := fixture()
+	first := EstimateInputTokens(req)
+	second := EstimateInputTokens(req)
+	if first != second {
+		t.Fatalf("cached EstimateInputTokens mismatch: %d vs %d", first, second)
+	}
+	req.Tools[0].InputSchema["extra_field"] = map[string]any{
+		"type":        "string",
+		"description": strings.Repeat("detailed-schema-description ", 20),
+	}
+	afterMutation := EstimateInputTokens(req)
+	if afterMutation <= first {
+		t.Fatalf("mutated tool schema returned stale cached token count: before=%d after=%d", first, afterMutation)
+	}
+}
+
+func TestSideSummarizeInvalidUTF8Safety(t *testing.T) {
+	calls := 0
+	p := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		calls++
+		return assistant("ok"), "end_turn", llm.Usage{}, nil
+	}}
+	b := &contextBuilder{
+		service: SideQuestionService{p},
+		window:  32000,
+		cfg:     DefaultBudgetConfig(),
+	}
+	// Continuation bytes without UTF-8 leading bytes must not panic or infinite-loop.
+	res, err := b.summarize(t.Context(), "", strings.Repeat("\x80", 1500))
+	if err != nil || res != "ok" || calls == 0 {
+		t.Fatalf("invalid UTF-8 summarize failed: calls=%d res=%q err=%v", calls, res, err)
+	}
+}
+
+func TestSideNilProviderAndCancelledContext(t *testing.T) {
+	if _, err := (SideQuestionService{}).Answer(t.Context(), fixture(), false, nil); err == nil {
+		t.Fatal("nil provider should error in Answer")
+	}
+	if _, _, err := (SideQuestionService{}).Respond(t.Context(), Snapshot{Request: fixture()}, "q", Replay{}, ContextOptions{}, nil); err == nil {
+		t.Fatal("nil provider should error in Respond")
+	}
+	calls := 0
+	p := fakeProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		calls++
+		return assistant("should not run"), "end_turn", llm.Usage{}, nil
+	}}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := (SideQuestionService{p}).Answer(ctx, fixture(), false, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Answer err=%v", err)
+	}
+	if _, _, err := (SideQuestionService{p}).Respond(ctx, Snapshot{Request: fixture()}, "q", Replay{}, ContextOptions{}, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled Respond err=%v", err)
+	}
+	if calls != 0 {
+		t.Fatalf("provider called %d times on already-cancelled context", calls)
+	}
+}

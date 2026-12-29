@@ -49,10 +49,37 @@ func (e *OODALoopEngine) EvaluateForTask(taskID int64, snap BlackboardSnapshot, 
 func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap BlackboardSnapshot, frontierOpen int, runningCount int, pendingPatchDiffs int, unpatchedSBOM int) OODADecision {
 	dec := e.Evaluate(snap, frontierOpen, runningCount)
 	if dec.CurrentState == StateExploitVerified {
+		if len(snap.ReadyChains) > 0 {
+			topChain := snap.ReadyChains[0]
+			return OODADecision{
+				CurrentState:     StateWeaponizationReady,
+				TargetSpecialist: ReadyChainSpecialist(topChain),
+				SuggestedGoal: fmt.Sprintf(
+					"Synthesize standalone executable PoV for chain '%s' (Goal: %s) and verify deterministically.",
+					topChain.GoalPrimitive.Name, topChain.GoalPrimitive.Class,
+				),
+				ChainToWeaponize: &topChain,
+				Reasoning: fmt.Sprintf(
+					"All %d prerequisite steps satisfied across exploit graph. Ready for weaponization.",
+					topChain.TotalSteps,
+				),
+				GeneratedAt: dec.GeneratedAt,
+			}
+		}
 		var qSum map[string]int
+		var rt *CRSRuntime
 		if taskID > 0 {
-			if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+			if rt = PeekTaskCRSRuntime(taskID); rt != nil {
 				qSum = rt.ReconQueuesSummary()
+			}
+		}
+		hasRunningAPIFuzz := false
+		if rt != nil && rt.APIFuzzMgr != nil {
+			for _, s := range rt.APIFuzzMgr.ListSessions() {
+				if s.IsRunning {
+					hasRunningAPIFuzz = true
+					break
+				}
 			}
 		}
 		if qSum != nil && qSum["pending_binary_targets"] > 0 {
@@ -80,6 +107,13 @@ func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap Blackb
 			dec.TargetSpecialist = RoleRecon
 			dec.SuggestedGoal = fmt.Sprintf("Audit %d queued Cloud/Kubernetes surfaces via cloud_audit_surface and k8s_surface_audit.", n)
 			dec.Reasoning = fmt.Sprintf("%d queued cloud/K8s surfaces remain untested despite empty frontier.", n)
+		} else if qSum != nil && (qSum["pending_endpoints"] > 0 || qSum["pending_http_seeds"] > 0 || hasRunningAPIFuzz) {
+			nEP, nSeeds := qSum["pending_endpoints"], qSum["pending_http_seeds"]
+			dec.CurrentState = StateAttackSurfaceDiscovery
+			dec.TargetSpecialist = RoleFuzzer
+			dec.BreakthroughAction = "pivot_to_api_fuzzbrain"
+			dec.SuggestedGoal = fmt.Sprintf("Consume %d queued API endpoints and %d HTTP sink seeds via api_ingest_surface, api_fuzz_start_daemon, and api_fuzz_triage_anomaly.", nEP, nSeeds)
+			dec.Reasoning = fmt.Sprintf("Unconsumed API FuzzBrain queue (%d pending_endpoints, %d pending_http_seeds, running=%v) remains active before final verification.", nEP, nSeeds, hasRunningAPIFuzz)
 		} else if pendingPatchDiffs > 0 {
 			dec.CurrentState = StateAttackSurfaceDiscovery
 			dec.TargetSpecialist = RoleExploitArchitect
@@ -109,6 +143,10 @@ func (e *OODALoopEngine) EvaluateForTaskWithPatchState(taskID int64, snap Blackb
 					dec.TargetSpecialist = RoleRecon
 					dec.BreakthroughAction = "pivot_to_cloud_k8s_audit"
 					dec.SuggestedGoal = fmt.Sprintf("Audit %d queued Cloud/Kubernetes surfaces via cloud_audit_surface and k8s_surface_audit.", qSum["pending_cloud_surfaces"])
+				} else if qSum["pending_endpoints"] > 0 || qSum["pending_http_seeds"] > 0 {
+					dec.TargetSpecialist = RoleFuzzer
+					dec.BreakthroughAction = "pivot_to_api_fuzzbrain"
+					dec.SuggestedGoal = fmt.Sprintf("Feed %d queued endpoints and %d HTTP seeds into API FuzzBrain (api_ingest_surface / api_fuzz_start_daemon).", qSum["pending_endpoints"], qSum["pending_http_seeds"])
 				}
 			}
 		}
@@ -332,19 +370,7 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 		incChain := snap.IncompleteChains[0]
 		missing := snap.MissingRequirements[0]
 
-		specialist := RoleStaticResearch
-		upperMiss := strings.ToUpper(missing)
-		if strings.Contains(upperMiss, "WAF") || strings.Contains(upperMiss, "BYPASS") || strings.Contains(upperMiss, "CSP") || strings.Contains(upperMiss, "PINNING") || strings.Contains(upperMiss, "GATE") {
-			specialist = RoleBypassSpecialist
-		} else if strings.Contains(upperMiss, "PAYLOAD") || strings.Contains(upperMiss, "POLYGLOT") || strings.Contains(upperMiss, "XSS") || strings.Contains(upperMiss, "SSTI") {
-			specialist = RolePayloadCrafter
-		} else if strings.Contains(upperMiss, "TOKEN") || strings.Contains(upperMiss, "AUTH") || strings.Contains(upperMiss, "SECRET") || strings.Contains(upperMiss, "CORS") || strings.Contains(upperMiss, "JWT") {
-			specialist = RoleRecon
-		} else if strings.Contains(upperMiss, "OAST") || strings.Contains(upperMiss, "PIVOT") {
-			specialist = RoleExploitArchitect
-		} else if strings.Contains(upperMiss, "ADDRESS") || strings.Contains(upperMiss, "BASE") {
-			specialist = RoleDebuggerTriage
-		}
+		specialist := specialistForMissingCapability(missing, incChain.GoalPrimitive)
 
 		return OODADecision{
 			CurrentState:        StateRequirementHunting,
@@ -380,9 +406,111 @@ func (e *OODALoopEngine) Evaluate(snap BlackboardSnapshot, frontierOpen int, run
 	}
 }
 
+func specialistForMissingCapability(missing string, goal Primitive) SpecialistRole {
+	upperMiss := strings.ToUpper(strings.TrimSpace(missing))
+	switch {
+	case strings.Contains(upperMiss, "WAF") || strings.Contains(upperMiss, "BYPASS") ||
+		strings.Contains(upperMiss, "CSP") || strings.Contains(upperMiss, "PINNING") ||
+		strings.Contains(upperMiss, "GATE") || strings.Contains(upperMiss, "MOBILE_FRIDA"):
+		return RoleBypassSpecialist
+	case strings.Contains(upperMiss, "HTTP_DESYNC") || strings.Contains(upperMiss, "SMUGGL") ||
+		strings.Contains(upperMiss, "CACHE_POISON") || strings.Contains(upperMiss, "PAYLOAD") ||
+		strings.Contains(upperMiss, "POLYGLOT") || strings.Contains(upperMiss, "XSS") ||
+		strings.Contains(upperMiss, "SSTI") || strings.Contains(upperMiss, "SQLI") ||
+		strings.Contains(upperMiss, "XXE") || strings.Contains(upperMiss, "DESERIAL"):
+		return RolePayloadCrafter
+	case strings.Contains(upperMiss, "BROWSER_EXTENSION") || strings.HasPrefix(upperMiss, "EXT_"):
+		return RoleExtensionAuditor
+	case strings.Contains(upperMiss, "ADDRESS") || strings.Contains(upperMiss, "BASE") ||
+		strings.Contains(upperMiss, "MOBILE_JNI") || strings.Contains(upperMiss, "NATIVE_SO") ||
+		strings.Contains(upperMiss, "SAVED_RIP") || strings.Contains(upperMiss, "CANARY"):
+		return RoleDebuggerTriage
+	case strings.Contains(upperMiss, "ADMIN_SESSION") || strings.Contains(upperMiss, "SESSION") ||
+		strings.Contains(upperMiss, "INVARIANT_BREACH") || strings.Contains(upperMiss, "WORKFLOW") ||
+		strings.Contains(upperMiss, "MOBILE_IPC") || strings.Contains(upperMiss, "MOBILE_STORAGE"):
+		return RoleChaining
+	case strings.Contains(upperMiss, "RACE_WINDOW") || strings.Contains(upperMiss, "TOCTOU") ||
+		strings.Contains(upperMiss, "CONCURRENCY") || strings.Contains(upperMiss, "FILE_READ") ||
+		strings.Contains(upperMiss, "ARBITRARY_WRITE") || strings.Contains(upperMiss, "ARBITRARY_READ") ||
+		strings.Contains(upperMiss, "OAST") || strings.Contains(upperMiss, "PIVOT") ||
+		strings.Contains(upperMiss, "EXECUTION") || strings.Contains(upperMiss, "CONTROL_FLOW"):
+		return RoleExploitArchitect
+	case strings.Contains(upperMiss, "TOKEN") || strings.Contains(upperMiss, "AUTH") ||
+		strings.Contains(upperMiss, "SECRET") || strings.Contains(upperMiss, "CORS") ||
+		strings.Contains(upperMiss, "JWT") || strings.Contains(upperMiss, "CREDENTIAL") ||
+		strings.Contains(upperMiss, "CLOUD_") || strings.Contains(upperMiss, "K8S_") ||
+		strings.Contains(upperMiss, "INTERNAL_ACCESS") || strings.Contains(upperMiss, "SERVICE_ACCESS") ||
+		strings.Contains(upperMiss, "HTTP_ENDPOINT"):
+		return RoleRecon
+	case strings.Contains(upperMiss, "CPG") || strings.Contains(upperMiss, "SOURCE") ||
+		strings.Contains(upperMiss, "TAINT") || strings.Contains(upperMiss, "AST"):
+		return RoleStaticResearch
+	}
+	switch goal.Class {
+	case ClassMemoryCorruption, ClassArbitraryWrite:
+		return RoleDebuggerTriage
+	case ClassAuthBypass, ClassBusinessLogic, ClassWeb3DeFi, ClassXSS, ClassCredentialReuse:
+		return RoleChaining
+	case ClassSmugglingDesync, ClassCachePoisoning:
+		return RolePayloadCrafter
+	case ClassRaceCondition, ClassCodeExecution, ClassPrivEsc, ClassLateralMovement, ClassSSRFPivot, ClassArbitraryRead:
+		return RoleExploitArchitect
+	default:
+		return RoleRecon
+	}
+}
+
 // ExecuteBreakthrough dispatches an autonomous breakthrough mutation to break coverage plateaus.
 func (e *OODALoopEngine) ExecuteBreakthrough(ctx context.Context, taskID int64, strategy string) (map[string]any, error) {
-	return e.executeBreakthroughCore(ctx, taskID, strategy, true)
+	res, err := e.executeBreakthroughCore(ctx, taskID, strategy, true)
+	if err != nil || res == nil || taskID <= 0 {
+		return res, err
+	}
+	tb := GetTaskBlackboard(taskID)
+	if action, _ := res["action"].(string); action != "" {
+		tb.RecordAdaptationDirective(fmt.Sprintf("OODA breakthrough (%s): %s", strategy, action))
+	}
+	if injected := injectBreakthroughSeeds(taskID, strategy, nil); len(injected) > 0 {
+		res["injected_fuzz_seeds"] = injected
+	}
+	if rt := PeekTaskCRSRuntime(taskID); rt != nil {
+		if rt.PG != nil {
+			snap := tb.ComputeSnapshot(rt.PG)
+			if len(snap.ReadyChains) > 0 {
+				if prom, perr := PromoteTaskExploitChain(ctx, rt.PG, nil, nil, taskID, snap.ReadyChains[0].GoalPrimitive.ID, nil); perr == nil && prom != nil {
+					res["promoted_chain"] = prom
+				}
+			}
+			if len(snap.IncompleteChains) > 0 {
+				if br, berr := BridgeIncompleteChains(ctx, rt.PG, nil, nil, taskID, 0, "", nil); berr == nil && br != nil {
+					res["bridged_chains"] = br
+				}
+			}
+		}
+		if (strategy == "pivot_to_api_fuzzbrain" || strategy == "pivot_to_parser_differential") && rt.APIFuzzMgr != nil {
+			eps := rt.SnapshotEndpoints()
+			forwarded := 0
+			for _, sess := range rt.APIFuzzMgr.ListSessions() {
+				if !sess.IsRunning {
+					continue
+				}
+				for _, ep := range eps {
+					seed := map[string]any{"method": ep.Method, "url": ep.URL, "source": "ooda_breakthrough"}
+					if len(ep.Params) > 0 {
+						seed["params"] = ep.Params
+					}
+					if rt.APIFuzzMgr.InjectSeed(sess.SessionID, seed) == nil {
+						forwarded++
+					}
+				}
+			}
+			if forwarded > 0 {
+				res["forwarded_api_seeds"] = forwarded
+			}
+		}
+		rt.EmitEvent("crs_breakthrough", strategy, fmt.Sprint(res["action"]))
+	}
+	return res, nil
 }
 
 func (e *OODALoopEngine) executeBreakthroughCore(ctx context.Context, taskID int64, strategy string, resetStagnation bool) (map[string]any, error) {

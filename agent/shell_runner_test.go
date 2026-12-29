@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/permission"
@@ -96,5 +98,33 @@ func TestHardenedShellSessionToolsRoundTripAndFloor(t *testing.T) {
 		if rerr != nil || !strings.Contains(readRes.Flatten(), "MARKER_OK=scrubbed") {
 			t.Fatalf("expected scrubbed secret env output, send=%q read=%q readErr=%v", sendRes.Flatten(), readRes.Flatten(), rerr)
 		}
+	}
+}
+
+func TestShellRunnerUTF8SafeSlicing(t *testing.T) {
+	sess := &runnerShellSession{
+		id:         "sh_utf8",
+		lastOutput: time.Now(),
+		notifyCh:   make(chan struct{}),
+	}
+	payload := strings.Repeat("中", 2000) // 6000 bytes
+	sess.buf.WriteString(payload)
+	sess.done = true
+
+	chunk1, cur1, running := sess.readSince(0, 10) // 10 bytes -> must cut at 9 bytes (3 runes)
+	if running {
+		t.Fatal("expected done session to report running=false")
+	}
+	if !utf8.ValidString(chunk1) || len(chunk1) != 9 {
+		t.Fatalf("expected valid 9-byte UTF-8 prefix, got len=%d valid=%v %q", len(chunk1), utf8.ValidString(chunk1), chunk1)
+	}
+	chunk2, _, _ := sess.readSince(cur1, 10)
+	if !utf8.ValidString(chunk2) || chunk1+chunk2 != strings.Repeat("中", 6) {
+		t.Fatalf("expected seamless UTF-8 continuation across cursors, got %q + %q", chunk1, chunk2)
+	}
+
+	tail := utf8Tail("a"+strings.Repeat("汉", 2000), 4096)
+	if !utf8.ValidString(tail) || len(tail) > 4096 {
+		t.Fatalf("utf8Tail produced invalid UTF-8 or exceeded 4096 bytes: len=%d valid=%v", len(tail), utf8.ValidString(tail))
 	}
 }

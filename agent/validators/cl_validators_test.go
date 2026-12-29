@@ -171,18 +171,109 @@ func TestCL_UnlimitedWAFWavesTerminatesCleanly(t *testing.T) {
 		UnlimitedWAFWaves: true,
 		UnlimitedCSPWaves: true,
 		UnlimitedDOMCands: true,
+		StagnationCutoff:  2,
 		RateRetryLimit:    1,
 	}
-	waves := resolveSpecWaveCount(spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves, 8)
-	if waves != 100 {
-		t.Fatalf("expected UnlimitedWAFWaves to resolve to 100 ceiling (stopping early on empty wave), got %d", waves)
+	budget := resolveWaveBudget(spec, spec.AdaptiveWAFWaves, spec.UnlimitedWAFWaves)
+	if !budget.unlimited || budget.maxWaves != 0 || budget.stagnationCutoff != 2 {
+		t.Fatalf("expected exhaustion-driven waveBudget (unlimited=true, maxWaves=0, stagnationCutoff=2), got %+v", budget)
 	}
 	// RunXSS must terminate cleanly when adaptiveWAFPayloadsWave runs out of distinct waves.
 	res := RunXSS(context.Background(), srv.Client(), srv.URL+"/?q=1", "q", "tokunlim", XSSOptions{
 		Browser: false,
 		Spec:    &spec,
 	})
-	if res == nil {
-		t.Fatal("expected non-nil RunXSS result on Unlimited WAF wave termination")
+	if res == nil || !res.WAFBlocked || res.BlockingLayer != "waf_block" {
+		t.Fatalf("expected non-nil WAFBlocked RunXSS result on Unlimited WAF wave termination, got %+v", res)
+	}
+}
+
+func TestCL_HintPayloadsKeepAdaptiveWAFAndCSPWavesActive(t *testing.T) {
+	var sawWAFWave atomic.Bool
+	var sawCSPWave atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query().Get("q")
+		if strings.Contains(q, "<svg/onload=") {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("Blocked by WAF"))
+			return
+		}
+		if strings.Contains(strings.ToLower(q), "onerror=") || strings.Contains(strings.ToLower(q), "ontoggle=") {
+			sawWAFWave.Store(true)
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'")
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<div>" + q + "</div>"))
+			return
+		}
+		if strings.Contains(strings.ToLower(q), "iframe") || strings.Contains(strings.ToLower(q), "srcdoc") {
+			sawCSPWave.Store(true)
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte("<div>safe</div>"))
+	}))
+	defer srv.Close()
+
+	spec := TargetSpec{
+		HintPayloads:     []string{"<svg/onload=alert(1)>pxtokhint"},
+		WAFVendor:        "cloudflare",
+		AdaptiveWAFWaves: 4,
+		AdaptiveCSPWaves: 3,
+	}
+	res := RunXSS(context.Background(), srv.Client(), srv.URL+"/?q=1", "q", "tokhint", XSSOptions{
+		Browser: false,
+		Spec:    &spec,
+	})
+	if res == nil || !sawWAFWave.Load() || !sawCSPWave.Load() {
+		t.Fatalf("expected HintPayloads NOT to suppress WAF (%v) or CSP (%v) waves; res=%+v", sawWAFWave.Load(), sawCSPWave.Load(), res)
+	}
+}
+
+func TestCL_MarkerWiringContextErrAndNoEmptyParamMutation(t *testing.T) {
+	// 1. MarkerOf delegates to MintValidationMarkerFunc when wired
+	prev := MintValidationMarkerFunc
+	MintValidationMarkerFunc = func(taskID int64, prefix, nonce string) string {
+		return prefix + ":" + nonce + ":hmac12345678:pass"
+	}
+	t.Cleanup(func() { MintValidationMarkerFunc = prev })
+	if got := MarkerOf("deadbeef"); got != "validate:deadbeef:hmac12345678:pass" {
+		t.Fatalf("unexpected MarkerOf output: %q", got)
+	}
+
+	// 2. Empty param baseline / CORS must not mutate RawQuery with "="
+	var sawRawQuery atomic.Value
+	var rlEntered = make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawRawQuery.Store(r.URL.RawQuery)
+		if r.URL.Path == "/rl" {
+			select {
+			case rlEntered <- struct{}{}:
+			default:
+			}
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	_, _, _, _, err := baselineForSpec(context.Background(), srv.Client(), srv.URL+"/test?a=1", TargetSpec{})
+	if err != nil || sawRawQuery.Load() != "a=1" {
+		t.Fatalf("expected baselineForSpec to preserve RawQuery 'a=1' without empty param mutation, got %v (err=%v)", sawRawQuery.Load(), err)
+	}
+	_ = RunCORS(context.Background(), srv.Client(), srv.URL+"/cors?x=2", "", "tokcors", TargetSpec{})
+	if sawRawQuery.Load() != "x=2" {
+		t.Fatalf("expected RunCORS to preserve RawQuery 'x=2', got %v", sawRawQuery.Load())
+	}
+
+	// 3. doSpecProbe returns ctx.Err() cleanly when cancelled during 429 backoff
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	go func() {
+		<-rlEntered
+		cancel2()
+	}()
+	_, _, _, _, derr2 := doSpecProbe(ctx2, srv.Client(), srv.URL+"/rl", "q", "1", TargetSpec{RateRetryLimit: 2, BackoffMaxMs: 5000})
+	if derr2 == nil {
+		t.Fatalf("expected ctx.Err() during 429 retry wait, got nil")
 	}
 }

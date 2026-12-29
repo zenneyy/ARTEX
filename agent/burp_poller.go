@@ -114,7 +114,7 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 				Timestamp string `json:"timestamp"`
 			} `json:"interactions"`
 		}
-		if json.Unmarshal(out, &doc) == nil && len(doc.Interactions) > 0 && r.PG != nil {
+		if json.Unmarshal(out, &doc) == nil && len(doc.Interactions) > 0 {
 			key := "collab:" + cid
 			r.burpMu.Lock()
 			if r.burpSeenIssues == nil {
@@ -125,20 +125,22 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 			r.burpMu.Unlock()
 			if !already {
 				dirty = true
-				p := ts.persistPrimitive(0, Primitive{
-					Class:      ClassSSRFPivot,
-					Name:       fmt.Sprintf("Burp Collaborator OOB Hit (%s)", doc.Interactions[0].Type),
-					Confidence: "verified",
-					Yields: []Capability{
-						{Type: "OOB_CALLBACK", Key: "COLLABORATOR_INTERACTION", Value: cid},
-					},
-					Context: map[string]any{
-						"payload_id": cid,
-						"client_ip":  doc.Interactions[0].ClientIP,
-						"count":      len(doc.Interactions),
-					},
-				}, true)
-				_ = p
+				if r.PG != nil || r.PS != nil {
+					p := ts.persistPrimitive(0, Primitive{
+						Class:      ClassSSRFPivot,
+						Name:       fmt.Sprintf("Burp Collaborator OOB Hit (%s)", doc.Interactions[0].Type),
+						Confidence: "verified",
+						Yields: []Capability{
+							{Type: "OOB_CALLBACK", Key: "COLLABORATOR_INTERACTION", Value: cid},
+						},
+						Context: map[string]any{
+							"payload_id": cid,
+							"client_ip":  doc.Interactions[0].ClientIP,
+							"count":      len(doc.Interactions),
+						},
+					}, true)
+					_ = p
+				}
 				if ts.ts != nil {
 					_, _ = ts.ts.RecordFinding(ctx, db.RecordFindingInput{
 						TaskID:        r.TaskID,
@@ -194,7 +196,7 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 				seen := r.burpSeenIssues[key]
 				r.burpSeenIssues[key] = true
 				r.burpMu.Unlock()
-				if seen || r.PG == nil {
+				if seen {
 					continue
 				}
 				dirty = true
@@ -220,13 +222,20 @@ func (r *CRSRuntime) pollBurpOnce(ctx context.Context, scans, collabs []string) 
 				if verifiedByRepro {
 					primConf = "verified"
 				}
-				_ = ts.persistPrimitive(0, Primitive{
+				prim := Primitive{
 					Class:      cls,
 					Name:       fmt.Sprintf("Burp Scanner: %s", iss.Name),
 					Confidence: primConf,
 					Context:    map[string]any{"url": iss.URL, "severity": iss.Severity, "burp_confidence": iss.Confidence, "burp_task_id": tid},
-				}, true)
-				if ts.ts != nil && (sev == "high" || sev == "critical") && verifiedByRepro {
+				}
+				inferDefaultPrimitiveYields(&prim)
+				if len(prim.Yields) == 0 {
+					prim.Yields = []Capability{{Type: "VULN_SIGNAL", Key: string(cls), Value: iss.URL}}
+				}
+				if r.PG != nil || r.PS != nil {
+					_ = ts.persistPrimitive(0, prim, true)
+				}
+				if ts.ts != nil && (sev == "high" || sev == "critical" || sev == "medium") && verifiedByRepro {
 					_, _ = ts.ts.RecordFinding(ctx, db.RecordFindingInput{
 						TaskID:        r.TaskID,
 						ExplorationID: ts.ts.ID(),

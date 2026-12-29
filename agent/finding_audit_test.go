@@ -141,3 +141,65 @@ func TestDeferredSystemPlacesBoundedSkillIndexInSystemZero(t *testing.T) {
 		t.Fatalf("expected bounded skill index rune count inside system[0], got %d", len([]rune(sys[0])))
 	}
 }
+
+func TestAuditFinding_ForwardsTaxonomyEntryAndStructuredProofs(t *testing.T) {
+	ts := NewToolSet(nil, "worker_recon")
+	ts.SetTaskID(501)
+	ts.SetProgramProfile(&db.ProgramProfile{
+		Platform:                  "bugcrowd",
+		StrictTaxonomy:            true,
+		AllowedTaxonomyCategories: []string{"P1", "P2", "P3"},
+		AllowedSeverities:         []string{"critical", "high", "medium"},
+	})
+	auditTool := ts.auditFinding()
+
+	// 1. fid == 0 must forward taxonomy_entry so strict_taxonomy passes and rep.Taxonomy is populated.
+	resTax, err := auditTool.Call(context.Background(), json.RawMessage(`{
+		"vulnclass":"IDOR",
+		"name":"Cross-account email disclosure",
+		"severity":"medium",
+		"taxonomy_entry":"Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > View Sensitive Information(Iterable Object Identifiers) [variant]",
+		"summary":"Account A reads Account B private email across sequential user_id=2 and user_id=3.",
+		"evidence":"GET /api/profile?user_id=2 -> HTTP/1.1 200 OK {\"email\":\"bob@example.com\"}; GET /api/profile?user_id=3 -> HTTP/1.1 200 OK {\"email\":\"carol@example.com\"}"
+	}`), nil)
+	if err != nil {
+		t.Fatalf("audit_finding error: %v", err)
+	}
+	flatTax := resTax.Flatten()
+	if !strings.Contains(flatTax, `"verdict":"pass"`) || !strings.Contains(flatTax, `"taxonomy":{`) {
+		t.Fatalf("expected pass with populated taxonomy when fid==0, got: %s", flatTax)
+	}
+
+	// 2. Structured differential, timing, and numeric state proofs pass hasConcreteProofSignal.
+	for _, tc := range []struct {
+		name     string
+		evidence string
+		summary  string
+	}{
+		{"diff", `baseline={"status":403} vs proof={"status":200,"diff":"admin panel"}`, "Auth bypass differential"},
+		{"timing", `pg_sleep(5) payload elapsed=5140ms vs baseline=42ms`, "Time-based blind SQLi"},
+		{"numeric_state", `Race transfer 10/10 succeeded; balance: 100 -> -400`, "Negative balance race condition"},
+		{"non_200_http", `HTTP/1.1 302 Found Location: https://evil.example/cb?token=abc`, "Open redirect leaking token"},
+	} {
+		if !hasConcreteProofSignal(tc.evidence, tc.summary, nil) {
+			t.Errorf("%s: expected hasConcreteProofSignal=true for %q", tc.name, tc.evidence)
+		}
+	}
+
+	// 3. "not reproduced" must NOT clear speculative banner-only flag.
+	if !isBannerOnlyHeuristic("Detected version Apache/2.4.49; not reproduced", "Banner match", nil) {
+		t.Fatalf("expected 'not reproduced' banner-only evidence to remain flagged")
+	}
+
+	// 4. Exceptional severity missing header should require verification.
+	repExc := evaluateFindingCandidate(findingAuditCandidate{
+		VulnClass: "Missing Header",
+		Name:      "Missing X-Frame-Options",
+		Severity:  db.SeverityExceptional,
+		Summary:   "Missing header on homepage",
+		Evidence:  "HTTP/1.1 200 OK baseline diff: missing header admin",
+	}, nil)
+	if repExc.Verdict != "needs_verification" {
+		t.Fatalf("expected exceptional missing header to return needs_verification, got %q", repExc.Verdict)
+	}
+}

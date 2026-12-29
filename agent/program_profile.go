@@ -36,6 +36,38 @@ var (
 	taskProgramProfiles   = map[int64]*db.ProgramProfile{}
 )
 
+func cloneProgramProfile(p *db.ProgramProfile) *db.ProgramProfile {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	if p.Scope != nil {
+		cp.Scope = append([]string(nil), p.Scope...)
+	}
+	if p.Excluded != nil {
+		cp.Excluded = append([]string(nil), p.Excluded...)
+	}
+	if p.ScannersAllowed != nil {
+		cp.ScannersAllowed = append([]string(nil), p.ScannersAllowed...)
+	}
+	if p.AllowedHosts != nil {
+		cp.AllowedHosts = append([]string(nil), p.AllowedHosts...)
+	}
+	if p.DeniedHosts != nil {
+		cp.DeniedHosts = append([]string(nil), p.DeniedHosts...)
+	}
+	if p.AllowedTaxonomyCategories != nil {
+		cp.AllowedTaxonomyCategories = append([]string(nil), p.AllowedTaxonomyCategories...)
+	}
+	if p.AllowedSeverities != nil {
+		cp.AllowedSeverities = append([]string(nil), p.AllowedSeverities...)
+	}
+	if p.ExcludedVulnClasses != nil {
+		cp.ExcludedVulnClasses = append([]string(nil), p.ExcludedVulnClasses...)
+	}
+	return &cp
+}
+
 // RegisterTaskProgramProfile registers a task's active ProgramProfile so background
 // restores (CRS checkpoint resume) enforce DryRun/RPS/Excluded rules immediately.
 func RegisterTaskProgramProfile(taskID int64, p *db.ProgramProfile) {
@@ -46,8 +78,7 @@ func RegisterTaskProgramProfile(taskID int64, p *db.ProgramProfile) {
 	if p == nil {
 		delete(taskProgramProfiles, taskID)
 	} else {
-		cp := *p
-		taskProgramProfiles[taskID] = &cp
+		taskProgramProfiles[taskID] = cloneProgramProfile(p)
 	}
 	taskProgramProfilesMu.Unlock()
 }
@@ -60,11 +91,7 @@ func GetTaskProgramProfile(taskID int64) *db.ProgramProfile {
 	taskProgramProfilesMu.RLock()
 	p := taskProgramProfiles[taskID]
 	taskProgramProfilesMu.RUnlock()
-	if p == nil {
-		return nil
-	}
-	cp := *p
-	return &cp
+	return cloneProgramProfile(p)
 }
 
 // EffectiveProgramExploitationMode resolves the enforced testing posture from ProgramProfile and dryRun flag.
@@ -107,10 +134,10 @@ func ProgramProfileBlock(p *db.ProgramProfile) string {
 		}
 	}
 	if p.RPS > 0 {
-		b.WriteString(fmt.Sprintf("\n- 目标速率上限：%.2f req/s（原生 http_request/session_login 已按此硬限速；Bash/MCP 不受硬限速，按同样节奏自律，不要突发）。", p.RPS))
+		b.WriteString(fmt.Sprintf("\n- 目标速率上限：%.2f req/s（原生 http_request/session_login 与 MCP 已按此限速；Bash 请按同样节奏自律，不要突发）。", p.RPS))
 	}
 	if p.DryRun {
-		b.WriteString("\n- **dry-run**：只做只读验证，不执行状态变更。原生 http_request 的 POST/PUT/PATCH/DELETE 会被拒绝（session_login 例外，用于建立会话）；Bash/MCP 不在硬拦截范围，必须自觉避免写/删/改。")
+		b.WriteString("\n- **dry-run**：只做只读验证，不执行状态变更。原生 http_request 的 POST/PUT/PATCH/DELETE 与状态变更型 MCP 工具会被拦截（session_login 例外，用于建立会话）；Bash 也必须自觉避免写/删/改。")
 	}
 	switch p.EffectiveExploitationMode() {
 	case db.ExploitationModeDryRun:
@@ -1033,11 +1060,22 @@ func evaluateMCPProgramProfile(ctx context.Context, taskID int64, toolName strin
 			return fmt.Sprintf("MCP 目标 %s 命中 Program Profile excluded 规则 (%s)，已拦截", dest.Original, ex), false, true
 		}
 		if err := checkProgramEgress(dest.Host, now, prof.AllowedHosts, prof.DeniedHosts, prof.WindowStart, prof.WindowEnd, loc); err != nil {
-			return fmt.Sprintf("Program Profile 出口拦截 MCP 工具 %q: %v", toolName, err), prof.WindowStart != "", true
+			normHost := strings.ToLower(strings.TrimSuffix(dest.Host, "."))
+			isWindowBlock := prof.WindowStart != "" && prof.WindowEnd != "" &&
+				normHost != "" &&
+				!hostInList(normHost, prof.DeniedHosts) &&
+				(len(prof.AllowedHosts) == 0 || hostInList(normHost, prof.AllowedHosts)) &&
+				!inTimeWindow(now.In(loc), prof.WindowStart, prof.WindowEnd)
+			return fmt.Sprintf("Program Profile 出口拦截 MCP 工具 %q: %v", toolName, err), isWindowBlock, true
 		}
 	}
 
 	// 4. Shared Program RPS rate limiting for MCP invocations when configured (> 0).
+	if prof.RPS > 0 {
+		if _, ok := programBuckets.Load(taskID); !ok {
+			SyncTaskStealthRPS(taskID)
+		}
+	}
 	if err := waitProgramRPS(ctx, taskID); err != nil {
 		return fmt.Sprintf("MCP 工具 %q 等待 Program RPS 限速被取消: %v", toolName, err), true, true
 	}

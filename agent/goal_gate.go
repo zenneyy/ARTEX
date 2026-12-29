@@ -102,11 +102,11 @@ func capabilityEvidenceError(goal, evidence *db.Node) string {
 		return ""
 	}
 	if evidence == nil || evidence.Kind != db.KindFinding {
-		return "该目标要求拿到实际能力/高危结果（如 RCE、命令执行、控制权、敏感数据），evidence_id 必须是 high/critical 的漏洞节点；普通 fact（包括「未发现入口」这类否定结论）不能证明此类目标。请先用 report_finding 记录可验证的 high/critical 漏洞，再用 prove_goal 关联。"
+		return "该目标要求拿到实际能力/高危结果（如 RCE、命令执行、控制权、敏感数据），evidence_id 必须是 high/critical/exceptional 的漏洞节点；普通 fact（包括「未发现入口」这类否定结论）不能证明此类目标。请先用 report_finding 记录可验证的 high/critical/exceptional 漏洞，再用 prove_goal 关联。"
 	}
 	sev := findingSeverity(evidence)
-	if sev != "high" && sev != "critical" {
-		return "该目标要求拿到实际能力/高危结果，当前关联漏洞的 severity 是「" + sev + "」；必须用 high/critical 的漏洞节点证明，low/medium 信息发现不足以证明能力型目标。"
+	if sev != "high" && sev != "critical" && sev != "exceptional" {
+		return "该目标要求拿到实际能力/高危结果，当前关联漏洞的 severity 是「" + sev + "」；必须用 high/critical/exceptional 的漏洞节点证明，low/medium 信息发现不足以证明能力型目标。"
 	}
 	return ""
 }

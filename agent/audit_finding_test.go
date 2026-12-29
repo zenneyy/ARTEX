@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
@@ -56,7 +57,36 @@ func TestDeriveVerificationStrategy(t *testing.T) {
 	if got := deriveVerificationStrategy("curl http://x/api -d id=2 返回 200 响应", 0); got != "poc_replay" {
 		t.Fatalf("curl -> %s", got)
 	}
+	if got := deriveVerificationStrategy("curl -i http://x/admin -> HTTP/1.1 302 Found Location: /panel", 0); got != "poc_replay" {
+		t.Fatalf("non-200 curl 302 -> %s", got)
+	}
+	if got := deriveVerificationStrategy("python exploit.py payload -> status 500 response body leaked stack", 0); got != "poc_replay" {
+		t.Fatalf("status+response poc_replay -> %s", got)
+	}
+	if got := deriveVerificationStrategy("Unauthenticated request exfiltrated 42 user records and modified account balance", 0); got != "effect_proof" {
+		t.Fatalf("english effect_proof -> %s", got)
+	}
 	if got := deriveVerificationStrategy("???", 0); got != "manual" {
 		t.Fatalf("unknown -> %s", got)
+	}
+}
+
+func TestAuditFindingPayload_EnglishAndNon200Proofs(t *testing.T) {
+	engEffect := &db.DBFinding{
+		ID:       5,
+		Evidence: strings.Repeat("Unauthorized API call exfiltrated victim records, modified order balance, and leaked private file data across tenant boundary. ", 2),
+	}
+	if got := auditFindingPayload(engEffect, map[string]any{"verification_strategy": "effect_proof"}, 0); got.Status != "pass" {
+		t.Fatalf("english effect_proof should pass: %+v", got)
+	}
+
+	for _, status := range []string{"201", "204", "302", "401", "403", "500", "HTTP/2"} {
+		f := &db.DBFinding{
+			ID:       6,
+			Evidence: "curl -s https://target.example/api -> " + status + " response body",
+		}
+		if got := auditFindingPayload(f, map[string]any{"verification_strategy": "poc_replay"}, 0); got.Status != "pass" {
+			t.Fatalf("poc_replay for %s should pass: %+v", status, got)
+		}
 	}
 }

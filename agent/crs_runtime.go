@@ -10,11 +10,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/remediation"
 	"github.com/Autumn-27/artex/sandbox"
@@ -126,32 +128,33 @@ type CRSRuntime struct {
 	onEvent    CRSEventNotifyFunc
 	lastNotify map[string]time.Time
 
-	reconMu              sync.Mutex
-	endpointSeen         map[string]bool
-	pendingEndpoints     []CRSSeedEndpoint
-	binarySeedSeen       map[string]bool
-	pendingBinarySeeds   []CRSSeedPayload
-	binaryTargetSeen     map[string]bool
-	pendingBinaryTargets []CRSBinaryTarget
-	httpSeedSeen         map[string]bool
-	pendingHTTPSeeds     []CRSSeedPayload
-	authSeen             map[string]bool
-	pendingAuthArtifacts []CRSAuthArtifact
-	techSeen             map[string]bool
-	discoveredTechs      []CRSTechFingerprint
+	reconMu                 sync.Mutex
+	endpointSeen            map[string]bool
+	pendingEndpoints        []CRSSeedEndpoint
+	binarySeedSeen          map[string]bool
+	pendingBinarySeeds      []CRSSeedPayload
+	binaryTargetSeen        map[string]bool
+	pendingBinaryTargets    []CRSBinaryTarget
+	httpSeedSeen            map[string]bool
+	pendingHTTPSeeds        []CRSSeedPayload
+	authSeen                map[string]bool
+	pendingAuthArtifacts    []CRSAuthArtifact
+	techSeen                map[string]bool
+	discoveredTechs         []CRSTechFingerprint
 	mobileTargetSeen        map[string]bool
 	pendingMobileTargets    []CRSMobileTarget
 	extensionTargetSeen     map[string]bool
 	pendingExtensionTargets []CRSExtensionTarget
 	cloudSurfaceSeen        map[string]bool
 	pendingCloudSurfaces    []CRSCloudSurface
-	harvestCache         map[string]harvestFileMeta
-	workRoot             string
-	fuzzCheckpoints      map[string]FuzzCheckpointSpec
-	apiCheckpoints       map[string]APIFuzzCheckpointSpec
-	lastPausedAtUnix     int64
+	harvestCache            map[string]harvestFileMeta
+	workRoot                string
+	fuzzCheckpoints         map[string]FuzzCheckpointSpec
+	apiCheckpoints          map[string]APIFuzzCheckpointSpec
+	lastPausedAtUnix        int64
 
 	crashPoolOnce    sync.Once
+	crashWg          sync.WaitGroup
 	crashQueue       chan fuzzCrashJob
 	crashSeenMu      sync.Mutex
 	crashQueued      map[string]bool
@@ -183,19 +186,19 @@ func NewCRSRuntime(taskID int64, ps *db.PrimitiveStore) *CRSRuntime {
 	sm := sandbox.NewSandboxManager()
 	ctx, cancel := context.WithCancel(context.Background())
 	rt := &CRSRuntime{
-		TaskID:     taskID,
-		PG:         pg,
-		PS:         ps,
-		FuzzMgr:    NewFuzzManager(),
-		APIFuzzMgr: NewAPIFuzzManager(),
-		SandboxMgr: sm,
-		RemEng:     remediation.NewRemediationEngine(sm),
-		ctx:        ctx,
-		cancel:       cancel,
-		lastNotify:   make(map[string]time.Time),
-		endpointSeen: make(map[string]bool),
-		binarySeedSeen: make(map[string]bool),
-		httpSeedSeen: make(map[string]bool),
+		TaskID:           taskID,
+		PG:               pg,
+		PS:               ps,
+		FuzzMgr:          NewFuzzManager(),
+		APIFuzzMgr:       NewAPIFuzzManager(),
+		SandboxMgr:       sm,
+		RemEng:           remediation.NewRemediationEngine(sm),
+		ctx:              ctx,
+		cancel:           cancel,
+		lastNotify:       make(map[string]time.Time),
+		endpointSeen:     make(map[string]bool),
+		binarySeedSeen:   make(map[string]bool),
+		httpSeedSeen:     make(map[string]bool),
 		authSeen:         make(map[string]bool),
 		techSeen:         make(map[string]bool),
 		mobileTargetSeen: make(map[string]bool),
@@ -331,12 +334,12 @@ func (r *CRSRuntime) QueueBinarySeed(seed CRSSeedPayload) bool {
 
 // CRSBinaryTarget identifies an extracted ELF/PE/JNI library path queued for native fuzzing or Driller analysis.
 type CRSBinaryTarget struct {
-	Path      string `json:"path"`
-	Kind      string `json:"kind"` // elf | jni_so | pe
-	ArchHint  string `json:"arch_hint,omitempty"`
-	HarnessC  string `json:"harness_c,omitempty"`
-	Source    string `json:"source"`
-	QueuedAt  int64  `json:"queued_at"`
+	Path     string `json:"path"`
+	Kind     string `json:"kind"` // elf | jni_so | pe
+	ArchHint string `json:"arch_hint,omitempty"`
+	HarnessC string `json:"harness_c,omitempty"`
+	Source   string `json:"source"`
+	QueuedAt int64  `json:"queued_at"`
 }
 
 // QueueBinaryTarget registers a native binary path (not seed input bytes) for Driller/FuzzManager analysis.
@@ -1019,7 +1022,8 @@ func (r *CRSRuntime) ConsumeQueuedBinaryTargets(ctx context.Context, limit int) 
 		if fuzzBin != "" {
 			if _, err := os.Stat(fuzzBin); err == nil {
 				sid := "bin_" + sessBase + "_" + fmt.Sprintf("%d", time.Now().Unix()%100000)
-				if tel, serr := r.FuzzMgr.StartSession(ctx, sid, fuzzBin, corpusDir, chosenEngine, "", 180, 30, filepath.Join(parentDir, "jni_artifacts", sessBase), extraFuzzArgs); serr == nil && tel != nil {
+				maxTime, plateauSec := resolveBinaryFuzzBudgets(r.TaskID)
+				if tel, serr := r.FuzzMgr.StartSession(ctx, sid, fuzzBin, corpusDir, chosenEngine, "", maxTime, plateauSec, filepath.Join(parentDir, "jni_artifacts", sessBase), extraFuzzArgs); serr == nil && tel != nil {
 					started = append(started, tel.SessionID)
 				}
 			}
@@ -1390,7 +1394,9 @@ func (r *CRSRuntime) ensureCrashWorkers() {
 		r.crashQueuedOrder = make([]string, 0, 128)
 		const workers = 4
 		for i := 0; i < workers; i++ {
+			r.crashWg.Add(1)
 			go func() {
+				defer r.crashWg.Done()
 				for {
 					select {
 					case <-r.ctx.Done():
@@ -1405,6 +1411,28 @@ func (r *CRSRuntime) ensureCrashWorkers() {
 			}()
 		}
 	})
+}
+
+func (r *CRSRuntime) drainCrashQueue() {
+	if r == nil {
+		return
+	}
+	if r.crashQueue != nil {
+		for {
+			select {
+			case <-r.crashQueue:
+			default:
+				goto drained
+			}
+		}
+	}
+drained:
+	r.crashSeenMu.Lock()
+	if r.crashQueued != nil {
+		clear(r.crashQueued)
+	}
+	r.crashQueuedOrder = nil
+	r.crashSeenMu.Unlock()
 }
 
 func (r *CRSRuntime) handleFuzzManagerEvent(kind, sessionID, summary string, payload any) {
@@ -1447,6 +1475,7 @@ func (r *CRSRuntime) handleFuzzManagerEvent(kind, sessionID, summary string, pay
 			if !already {
 				select {
 				case r.crashQueue <- fuzzCrashJob{sessionID: sessionID, crash: crash}:
+				case <-r.ctx.Done():
 				default:
 					// Bounded queue saturated under crash storm; crash remains in FuzzManager ring buffer for triage.
 				}
@@ -1466,12 +1495,15 @@ func (r *CRSRuntime) ingestCrashAsync(sessionID string, crash FuzzCrash) {
 		r.PG.AttachStore(r.TaskID, r.PS)
 	}
 	reg := TaskCrashRegistry(r.TaskID)
-	cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-	defer cancel()
 	traceText := strings.TrimSpace(crash.TraceExcerpt)
 	if traceText == "" {
 		traceText = fmt.Sprintf("%s at %s", crash.CrashType, crash.FaultAddress)
 	}
+	if r.paused.Load() {
+		return
+	}
+	cctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
 	if cluster, isNew, err := reg.RegisterCrash(cctx, traceText, crash.CrashInputPath); err == nil && cluster != nil {
 		if isNew && r.PG != nil && !r.paused.Load() {
 			pClass := ClassMemoryCorruption
@@ -1497,24 +1529,128 @@ func (r *CRSRuntime) ingestCrashAsync(sessionID string, crash FuzzCrash) {
 		}
 		return
 	}
-	// Fallback when trace_normalizer script/python is unavailable in minimal unit env.
-	if r.PG != nil && !r.paused.Load() && crash.CrashType != "" {
+	// Fallback when trace_normalizer script/python is unavailable in minimal unit env:
+	// record a fallback cluster in CrashRegistry as well as PrimitiveGraph.
+	if r.paused.Load() || crash.CrashType == "" {
+		return
+	}
+	cluster, isNewFallback := registerFallbackCrashCluster(reg, crash)
+	if r.PG != nil && !r.paused.Load() && isNewFallback {
+		clusterID := crash.CrashType
+		seedPath := crash.CrashInputPath
+		if cluster != nil {
+			clusterID = cluster.ClusterID
+			if cluster.PrimarySeedPath != "" {
+				seedPath = cluster.PrimarySeedPath
+			}
+		}
 		r.PG.Register(Primitive{
 			Class:      ClassMemoryCorruption,
 			Name:       fmt.Sprintf("Fuzz %s (%s)", crash.CrashType, crash.FaultAddress),
 			Confidence: "observed",
 			Yields: []Capability{
-				{Type: "CRASH_SEED", Key: crash.CrashType, Value: crash.CrashInputPath},
+				{Type: "CRASH_CLUSTER", Key: clusterID, Value: seedPath},
 			},
 			Context: map[string]any{
 				"session_id":       sessionID,
 				"crash_type":       crash.CrashType,
 				"fault_address":    crash.FaultAddress,
-				"crash_input_path": crash.CrashInputPath,
+				"crash_input_path": seedPath,
 				"source_tool":      "fuzz_start_daemon",
 			},
 		})
 	}
+}
+
+func registerFallbackCrashCluster(reg *CrashBucketRegistry, crash FuzzCrash) (*CrashCluster, bool) {
+	if reg == nil {
+		return nil, true
+	}
+	sig := fmt.Sprintf("fallback|%s|%s", strings.TrimSpace(crash.CrashType), strings.TrimSpace(crash.FaultAddress))
+	var seedSize int64
+	if crash.CrashInputPath != "" {
+		if fi, err := os.Stat(crash.CrashInputPath); err == nil {
+			seedSize = fi.Size()
+		}
+	}
+	now := time.Now().UTC()
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.clusters == nil {
+		reg.clusters = make(map[string]*CrashCluster)
+	}
+	if existing, ok := reg.clusters[sig]; ok {
+		existing.HitCount++
+		existing.LastSeen = now
+		if crash.CrashInputPath != "" && existing.PrimarySeedPath != crash.CrashInputPath {
+			existing.DuplicateSeeds = append(existing.DuplicateSeeds, crash.CrashInputPath)
+		}
+		return existing, false
+	}
+	cl := &CrashCluster{
+		ClusterID:       sig,
+		Signature:       sig,
+		CrashType:       crash.CrashType,
+		PrimitiveClass:  string(ClassMemoryCorruption),
+		Exploitability:  "UNKNOWN",
+		FaultSite:       crash.FaultAddress,
+		PrimarySeedPath: crash.CrashInputPath,
+		PrimarySeedSize: seedSize,
+		DuplicateSeeds:  make([]string, 0),
+		HitCount:        1,
+		FirstSeen:       now,
+		LastSeen:        now,
+	}
+	reg.clusters[sig] = cl
+	return cl, true
+}
+
+func resolveBinaryFuzzBudgets(taskID int64) (maxTime, plateauSec int) {
+	capProf := EffectiveCapabilityProfile(taskID)
+	snap := config.Snapshot()
+	rc := RuntimeConfigSnapshot()
+
+	if capProf.IsUnlimited {
+		maxTime = 0
+		plateauSec = capProf.Protection.UnlimitedStallCutoff
+		if plateauSec < 0 {
+			plateauSec = 0
+		}
+	} else {
+		if snap != nil && snap.Config.Sandbox.RunTimeoutSec > 0 {
+			maxTime = snap.Config.Sandbox.RunTimeoutSec
+		} else {
+			baseSec := int(rc.EffectivePythonExecTimeout().Seconds())
+			if baseSec < 180 {
+				baseSec = 180
+			}
+			maxTime = baseSec
+		}
+		if capProf.FuzzPlateauStages > 0 {
+			plateauSec = capProf.FuzzPlateauStages * 15
+			if plateauSec < 30 {
+				plateauSec = 30
+			}
+		} else {
+			plateauSec = 30
+		}
+		if rc != nil && rc.TimeoutScale > 0 && rc.TimeoutScale != 1.0 {
+			maxTime = max(30, int(float64(maxTime)*rc.TimeoutScale))
+			plateauSec = max(15, int(float64(plateauSec)*rc.TimeoutScale))
+		}
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_BINARY_FUZZ_MAX_TIME_SEC")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			maxTime = n
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_BINARY_FUZZ_PLATEAU_SEC")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			plateauSec = n
+		}
+	}
+	return maxTime, plateauSec
 }
 
 func (r *CRSRuntime) handleAPIFuzzManagerEvent(kind, sessionID, summary string) {
@@ -1681,6 +1817,17 @@ func (r *CRSRuntime) Close() {
 	if r.cancel != nil {
 		r.cancel()
 	}
+	r.drainCrashQueue()
+	waitCh := make(chan struct{})
+	go func() {
+		r.crashWg.Wait()
+		close(waitCh)
+	}()
+	select {
+	case <-waitCh:
+	case <-time.After(500 * time.Millisecond):
+	}
+	r.drainCrashQueue()
 	if r.FuzzMgr != nil {
 		r.FuzzMgr.StopAll()
 	}
@@ -1698,7 +1845,36 @@ func (r *CRSRuntime) Close() {
 var (
 	globalCRSMu       sync.RWMutex
 	globalCRSRuntimes = map[int64]*CRSRuntime{}
+
+	crsCloseHooksMu sync.RWMutex
+	crsCloseHooks   []func(taskID int64)
 )
+
+// RegisterCRSCloseHook registers a callback invoked when CloseTaskCRSRuntime(taskID)
+// or CloseAllCRSRuntimes() tears down task-scoped runtime state (e.g. target guards, login breakers).
+func RegisterCRSCloseHook(fn func(taskID int64)) {
+	if fn == nil {
+		return
+	}
+	crsCloseHooksMu.Lock()
+	crsCloseHooks = append(crsCloseHooks, fn)
+	crsCloseHooksMu.Unlock()
+}
+
+func runCRSCloseHooks(taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	crsCloseHooksMu.RLock()
+	hooks := make([]func(taskID int64), len(crsCloseHooks))
+	copy(hooks, crsCloseHooks)
+	crsCloseHooksMu.RUnlock()
+	for _, fn := range hooks {
+		if fn != nil {
+			fn(taskID)
+		}
+	}
+}
 
 // GetTaskCRSRuntime returns the shared CRSRuntime for taskID, creating and
 // hydrating it when needed. Returns nil for non-positive task IDs.
@@ -1748,7 +1924,7 @@ func ResumeTaskCRSDaemons(taskID int64) {
 }
 
 // CloseTaskCRSRuntime stops all active fuzzing daemons and ephemeral sandboxes
-// for taskID and removes its in-memory runtime from the registry.
+// for taskID, removes its in-memory runtime from the registry, and runs registered close hooks.
 func CloseTaskCRSRuntime(taskID int64) {
 	if taskID <= 0 {
 		return
@@ -1763,6 +1939,7 @@ func CloseTaskCRSRuntime(taskID int64) {
 	if ok && rt != nil {
 		rt.Close()
 	}
+	runCRSCloseHooks(taskID)
 }
 
 // CloseAllCRSRuntimes shuts down all live CRS runtimes on server exit.
@@ -1778,6 +1955,7 @@ func CloseAllCRSRuntimes() {
 	for _, rt := range all {
 		if rt != nil {
 			rt.Close()
+			runCRSCloseHooks(rt.TaskID)
 		}
 	}
 }

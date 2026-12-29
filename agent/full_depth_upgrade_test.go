@@ -466,7 +466,7 @@ func TestFullDepth_PatchExecuteLoopStage4AdaptationLiveHTTP(t *testing.T) {
 			w.WriteHeader(http.StatusUnsupportedMediaType)
 			_, _ = w.Write([]byte(`{"error":"unsupported content-type"}`))
 		default:
-			w.WriteHeader(http.StatusOK)
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()

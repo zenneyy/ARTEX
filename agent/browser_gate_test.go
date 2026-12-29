@@ -2,10 +2,15 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/guard"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestBrowserGate_HooksScopeAndEnv(t *testing.T) {
@@ -68,5 +73,57 @@ func TestBrowserGate_HooksScopeAndEnv(t *testing.T) {
 	NotifyBrowserAction(tid, "browser_click", "start", "submit")
 	if observed != "browser_click:start:submit" {
 		t.Fatalf("unexpected observed hook payload: %q", observed)
+	}
+
+	// Verify browserGatedTool preserves CoreTool.Call err for both phase="error" and return value.
+	var phases []string
+	SetBrowserActionObserver(func(got int64, toolName, phase, summary string) {
+		if got == tid {
+			phases = append(phases, phase)
+		}
+	})
+	SetBrowserControlWaitHook(func(_ context.Context, _ int64) error { return nil })
+	wantErr := errors.New("boom")
+	failingTool := actool.Build(actool.Spec{
+		Name: "browser_fail",
+		Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+			return actool.Result{}, wantErr
+		},
+	})
+	gated := WrapTaskBrowserTool(tid, "playwright", failingTool)
+	_, gotErr := gated.Call(context.Background(), json.RawMessage(`{}`), nil)
+	if !errors.Is(gotErr, wantErr) {
+		t.Fatalf("expected CoreTool error %v preserved, got %v", wantErr, gotErr)
+	}
+	if len(phases) != 2 || phases[0] != "start" || phases[1] != "error" {
+		t.Fatalf("expected [start error] observer phases, got %v", phases)
+	}
+
+	// Verify recentChallengeSeen stays bounded at maxRecentChallengeSeen.
+	recentChallengeMu.Lock()
+	recentChallengeSeen = map[string]time.Time{}
+	recentChallengeMu.Unlock()
+	SetHumanBrowserClearanceHook(func(_ context.Context, req HumanClearanceRequest) (HumanClearanceResult, error) {
+		return HumanClearanceResult{Opened: true, URL: req.URL}, nil
+	})
+	t.Cleanup(func() { SetHumanBrowserClearanceHook(nil) })
+	for i := 0; i < maxRecentChallengeSeen+25; i++ {
+		MaybeTriggerHumanClearanceForTask(
+			context.Background(),
+			tid,
+			"worker",
+			0,
+			fmt.Sprintf("https://host-%d.example.com/login", i),
+			403,
+			FailureClassification{Class: FailHumanChallenge},
+			false,
+		)
+	}
+	recentChallengeMu.Lock()
+	sz := len(recentChallengeSeen)
+	recentChallengeSeen = map[string]time.Time{}
+	recentChallengeMu.Unlock()
+	if sz > maxRecentChallengeSeen {
+		t.Fatalf("recentChallengeSeen exceeded cap: %d > %d", sz, maxRecentChallengeSeen)
 	}
 }

@@ -15,6 +15,7 @@ package eval
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -132,8 +133,8 @@ func (s *Scenario) Validate() error {
 			return fmt.Errorf("expected[%d].min_evidence_runes 不能小于 -1", i)
 		}
 	}
-	if s.MaxMinutes < 0 || s.MaxUSD < 0 {
-		return fmt.Errorf("预算字段不能为负")
+	if s.MaxMinutes < 0 || s.MaxUSD < 0 || math.IsNaN(s.MaxUSD) || math.IsInf(s.MaxUSD, 0) {
+		return fmt.Errorf("预算字段不能为负或非有限值")
 	}
 	return nil
 }

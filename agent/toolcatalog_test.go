@@ -115,3 +115,35 @@ func TestDecorateToolInjectsDefaults(t *testing.T) {
 		t.Errorf("limit = %v, want 9 (no override)", seen["limit"])
 	}
 }
+
+func TestToolCapabilitiesMetadataAndBuildTool(t *testing.T) {
+	built := BuildTool(ToolSpec{
+		Spec: actool.Spec{
+			Name:        "custom_probe_x",
+			Description: "test probe",
+			Schema:      obj(map[string]any{"q": str("q")}),
+			Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
+				return actool.Text("ok"), nil
+			},
+		},
+		Capabilities: ToolCapabilities{
+			Category:        "web",
+			Surfaces:        []string{"web", "api"},
+			SupportsStealth: true,
+			PinEssential:    true,
+		},
+	})
+	caps := ToolCapabilitiesOf(built)
+	if caps.Category != "web" || !caps.SupportsStealth || !caps.PinEssential || len(caps.Surfaces) != 2 {
+		t.Fatalf("unexpected ToolCapabilitiesOf(built): %+v", caps)
+	}
+	dec := DecorateTool(built, "wrapped", nil)
+	if !ToolCapabilitiesOf(dec).PinEssential {
+		t.Fatalf("DecorateTool must preserve ToolCapabilitiesOf")
+	}
+	for _, s := range BuiltinToolSeeds() {
+		if s.Key == "http_request" && !s.Capabilities.PinEssential {
+			t.Fatalf("expected http_request ToolSeed to carry PinEssential=true: %+v", s.Capabilities)
+		}
+	}
+}

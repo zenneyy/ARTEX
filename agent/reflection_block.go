@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -39,7 +40,11 @@ func recentLessonsBlock(ts *db.ExplorationStore, intent *db.Node, limit int) str
 		assetSet[id] = true
 	}
 
-	items, err := ts.RecentReflections(60)
+	queryCap := limit * 15
+	if queryCap < 60 {
+		queryCap = 60
+	}
+	items, err := ts.RecentReflections(queryCap)
 	if err != nil || len(items) == 0 {
 		return ""
 	}
@@ -79,13 +84,19 @@ func recentLessonsBlock(ts *db.ExplorationStore, intent *db.Node, limit int) str
 	if len(picked) > limit {
 		picked = picked[:limit]
 	}
+	lessonRunes := EffectiveTruncateLimit() / 100
+	if lessonRunes < 220 {
+		lessonRunes = 220
+	} else if lessonRunes > 600 {
+		lessonRunes = 600
+	}
 	var b strings.Builder
 	b.WriteString("\n\n【同方向历史经验（引擎在终态自动沉淀；先看再动手，避免重复失败打法）】")
 	for _, s := range picked {
 		r := s.r
 		fmt.Fprintf(&b, "\n- #%d [%s %s/%s] 写回 %d（事实/资产/漏洞合计），工具 %d 次/错误 %d 次：%s",
 			r.IntentID, DimensionLabel(r.Dimension), r.TerminalState,
-			shortReason(r.TerminalReason), r.WroteBack, r.ToolCalls, r.ToolErrors, firstLine(r.Lesson, 220))
+			shortReason(r.TerminalReason), r.WroteBack, r.ToolCalls, r.ToolErrors, firstLine(r.Lesson, lessonRunes))
 	}
 	return b.String()
 }
@@ -98,8 +109,8 @@ func shortReason(s string) string {
 	if i := strings.IndexAny(s, ":： "); i > 0 {
 		s = s[:i]
 	}
-	if len(s) > 40 {
-		s = s[:40]
+	if utf8.RuneCountInString(s) > 40 {
+		return string([]rune(s)[:40])
 	}
 	return s
 }

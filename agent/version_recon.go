@@ -30,16 +30,16 @@ const (
 
 // VersionReconVerdict captures normalized evidence determining Draft A vs Draft B execution routing.
 type VersionReconVerdict struct {
-	TargetURL       string     `json:"target_url"`
-	Product         string     `json:"product"`
-	Vendor          string     `json:"vendor,omitempty"`
-	Ecosystem       string     `json:"ecosystem,omitempty"`
-	ObservedVersion string     `json:"observed_version"`
-	FixedVersion    string     `json:"fixed_version,omitempty"`
-	PatchStatus     PatchState `json:"patch_status"`
-	BackportCaution bool       `json:"backport_caution"`
-	RouteDecision   string     `json:"route_decision"` // draft_a | draft_b | draft_a_and_b
-	BodySHA256      string     `json:"body_sha256,omitempty"`
+	TargetURL       string                `json:"target_url"`
+	Product         string                `json:"product"`
+	Vendor          string                `json:"vendor,omitempty"`
+	Ecosystem       string                `json:"ecosystem,omitempty"`
+	ObservedVersion string                `json:"observed_version"`
+	FixedVersion    string                `json:"fixed_version,omitempty"`
+	PatchStatus     PatchState            `json:"patch_status"`
+	BackportCaution bool                  `json:"backport_caution"`
+	RouteDecision   string                `json:"route_decision"` // draft_a | draft_b | draft_a_and_b
+	BodySHA256      string                `json:"body_sha256,omitempty"`
 	MatchedCVEs     []string              `json:"matched_cves,omitempty"`
 	PatchRefURLs    []string              `json:"patch_ref_urls,omitempty"`
 	Components      []ExtractedTechSignal `json:"extracted_components,omitempty"`
@@ -287,6 +287,7 @@ func ClassifyVersionTriState(ctx context.Context, vendor, product, observedVer, 
 		if hits, err := vulnintelStore.SearchVulns(ctx, v.Vendor, v.Product, v.ObservedVersion, 8); err == nil && len(hits) > 0 {
 			anyInRange := false
 			anyComparableFalse := false
+			anyUndetermined := false
 			for _, h := range hits {
 				v.MatchedCVEs = append(v.MatchedCVEs, h.CVEID)
 				if v.ObservedVersion != "" {
@@ -301,7 +302,11 @@ func ClassifyVersionTriState(ctx context.Context, vendor, product, observedVer, 
 						} else {
 							anyComparableFalse = true
 						}
+					} else {
+						anyUndetermined = true
 					}
+				} else {
+					anyUndetermined = true
 				}
 			}
 			if anyInRange && !v.BackportCaution {
@@ -316,13 +321,17 @@ func ClassifyVersionTriState(ctx context.Context, vendor, product, observedVer, 
 				v.Evidence = append(v.Evidence, "vulnintel matches version range with distro backport caution -> Draft A behavioral + Draft B")
 				return v
 			}
-			if anyComparableFalse && v.ObservedVersion != "" {
+			if anyComparableFalse && !anyUndetermined && v.ObservedVersion != "" {
 				v.PatchStatus = PatchStatePatched
 				v.RouteDecision = "draft_b"
 				v.Evidence = append(v.Evidence, "vulnintel structured range indicates version outside known vulnerable bounds -> Draft B")
 				return v
 			}
-			v.Evidence = append(v.Evidence, "vulnintel hit without decisive version range -> unknown")
+			if anyComparableFalse && anyUndetermined {
+				v.Evidence = append(v.Evidence, "vulnintel matches include undetermined version ranges alongside out-of-range CVEs -> unknown")
+			} else {
+				v.Evidence = append(v.Evidence, "vulnintel hit without decisive version range -> unknown")
+			}
 		}
 	}
 
@@ -332,13 +341,137 @@ func ClassifyVersionTriState(ctx context.Context, vendor, product, observedVer, 
 	return v
 }
 
+func splitAlphaNumTokens(s string) []string {
+	var out []string
+	var cur strings.Builder
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
+	for i := 0; i < len(s); i++ {
+		if i > 0 && isDigit(s[i]) != isDigit(s[i-1]) {
+			out = append(out, cur.String())
+			cur.Reset()
+		}
+		cur.WriteByte(s[i])
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func comparePrereleaseIdent(a, b string) int {
+	a = strings.ToLower(strings.TrimSpace(a))
+	b = strings.ToLower(strings.TrimSpace(b))
+	if a == b {
+		return 0
+	}
+	isDigits := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	parseUint := func(s string) uint64 {
+		var n uint64
+		for i := 0; i < len(s); i++ {
+			n = n*10 + uint64(s[i]-'0')
+		}
+		return n
+	}
+	aNum, bNum := isDigits(a), isDigits(b)
+	if aNum && bNum {
+		va, vb := parseUint(a), parseUint(b)
+		if va < vb {
+			return -1
+		}
+		if va > vb {
+			return 1
+		}
+		return 0
+	}
+	if aNum != bNum {
+		if aNum {
+			return -1
+		}
+		return 1
+	}
+	ta, tb := splitAlphaNumTokens(a), splitAlphaNumTokens(b)
+	n := len(ta)
+	if len(tb) < n {
+		n = len(tb)
+	}
+	for i := 0; i < n; i++ {
+		if ta[i] == tb[i] {
+			continue
+		}
+		if isDigits(ta[i]) && isDigits(tb[i]) {
+			va, vb := parseUint(ta[i]), parseUint(tb[i])
+			if va < vb {
+				return -1
+			}
+			if va > vb {
+				return 1
+			}
+		}
+		if ta[i] < tb[i] {
+			return -1
+		}
+		return 1
+	}
+	if len(ta) < len(tb) {
+		return -1
+	}
+	if len(ta) > len(tb) {
+		return 1
+	}
+	return 0
+}
+
+func comparePrereleases(a, b string) int {
+	if a == "" && b == "" {
+		return 0
+	}
+	if a != "" && b == "" {
+		return -1
+	}
+	if a == "" && b != "" {
+		return 1
+	}
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	n := len(pa)
+	if len(pb) < n {
+		n = len(pb)
+	}
+	for i := 0; i < n; i++ {
+		if c := comparePrereleaseIdent(pa[i], pb[i]); c != 0 {
+			return c
+		}
+	}
+	if len(pa) < len(pb) {
+		return -1
+	}
+	if len(pa) > len(pb) {
+		return 1
+	}
+	return 0
+}
+
 func compareDottedVersions(a, b string) int {
-	clean := func(s string) []int {
+	parse := func(s string) ([]int, string) {
 		s = strings.TrimLeft(strings.TrimSpace(s), "vV")
-		if idx := strings.IndexAny(s, "-+_ "); idx > 0 {
+		if idx := strings.IndexAny(s, "+ "); idx >= 0 {
 			s = s[:idx]
 		}
-		parts := strings.Split(s, ".")
+		core, pre, _ := strings.Cut(s, "-")
+		if idx := strings.IndexByte(core, '_'); idx > 0 {
+			core = core[:idx]
+		}
+		parts := strings.Split(core, ".")
 		out := make([]int, 0, len(parts))
 		for _, p := range parts {
 			var n int
@@ -351,9 +484,10 @@ func compareDottedVersions(a, b string) int {
 			}
 			out = append(out, n)
 		}
-		return out
+		return out, strings.TrimSpace(pre)
 	}
-	pa, pb := clean(a), clean(b)
+	pa, preA := parse(a)
+	pb, preB := parse(b)
 	maxLen := len(pa)
 	if len(pb) > maxLen {
 		maxLen = len(pb)
@@ -373,7 +507,7 @@ func compareDottedVersions(a, b string) int {
 			return 1
 		}
 	}
-	return 0
+	return comparePrereleases(preA, preB)
 }
 
 // VersionRangeHint exposes vulnintel undetermined range helper without modifying vulnintel/.
@@ -461,34 +595,79 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 						return toolErrorf("目标防护等待中断: %v", werr), nil
 					}
 				}
-				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+				req, reqBuildErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+				if reqBuildErr != nil {
+					rel()
+					verdicts = append(verdicts, VersionReconVerdict{
+						TargetURL:     rawURL,
+						Product:       in.Product,
+						PatchStatus:   PatchStateUnknown,
+						RouteDecision: "draft_a_and_b",
+						Evidence:      []string{"probe_error: " + reqBuildErr.Error()},
+					})
+					continue
+				}
+				if t.taskID > 0 {
+					st := getTaskSessionClientForRun(t.taskID, t.runDir, "default", 10*time.Second, t.egressProxy)
+					prepareSessionHTTPRequest(req, st, nil, false)
+				}
+				if t.programHandle != "" && req.Header.Get("X-Bug-Bounty") == "" {
+					req.Header.Set("X-Bug-Bounty", t.programHandle)
+				}
 				resp, reqErr := client.Do(req)
 				rel()
-				if reqErr == nil && resp != nil && t.taskID > 0 {
-					hdrMap := make(map[string]string, len(resp.Header))
-					for hk, hv := range resp.Header {
-						if len(hv) > 0 {
-							hdrMap[hk] = hv[0]
-						}
-					}
-					peekBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-					_ = resp.Body.Close()
-					resp.Body = io.NopCloser(strings.NewReader(string(peekBytes)))
-					fc := ClassifyFailureCatchAll(resp.StatusCode, hdrMap, string(peekBytes), resp.StatusCode >= 400)
-					if fc.Class == FailHumanChallenge {
-						if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved {
-							if werr := WaitTargetGuard(ctx, t.taskID, rawURL); werr == nil {
-								req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-								if resp2, rerr2 := client.Do(req2); rerr2 == nil && resp2 != nil {
-									resp = resp2
-								}
+				var bodyBytes []byte
+				if reqErr == nil && resp != nil {
+					var peekBytes []byte
+					if t.taskID > 0 {
+						hdrMap := make(map[string]string, len(resp.Header))
+						for hk, hv := range resp.Header {
+							if len(hv) > 0 {
+								hdrMap[hk] = hv[0]
 							}
 						}
-					} else if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable || fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
-						RecordTargetGuardSignal(t.taskID, rawURL, resp.StatusCode, fc.Class, fc.RetryAfterSec, string(peekBytes))
-					} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-						RecordTargetGuardSuccess(t.taskID, rawURL)
+						peekBytes, _ = io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+						fc := ClassifyFailureCatchAll(resp.StatusCode, hdrMap, string(peekBytes), resp.StatusCode >= 400)
+						if fc.Class == FailHumanChallenge {
+							if clr := t.maybeTriggerHumanClearance(ctx, rawURL, resp.StatusCode, fc, true); clr != nil && clr.Resolved {
+								if werr := WaitTargetGuard(ctx, t.taskID, rawURL); werr == nil {
+									if req2, rerr2 := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil); rerr2 == nil {
+										st := getTaskSessionClientForRun(t.taskID, t.runDir, "default", 10*time.Second, t.egressProxy)
+										prepareSessionHTTPRequest(req2, st, nil, false)
+										if t.programHandle != "" && req2.Header.Get("X-Bug-Bounty") == "" {
+											req2.Header.Set("X-Bug-Bounty", t.programHandle)
+										}
+										if resp2, rerr2 := client.Do(req2); rerr2 == nil && resp2 != nil {
+											_ = resp.Body.Close()
+											resp = resp2
+											peekBytes = nil
+										}
+									}
+								}
+							}
+						} else if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotAcceptable || fc.Class == FailWAFBlock || fc.Class == FailRateLimited || fc.Class == FailFingerprintBlock {
+							RecordTargetGuardSignal(t.taskID, rawURL, resp.StatusCode, fc.Class, fc.RetryAfterSec, string(peekBytes))
+						} else if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+							RecordTargetGuardSuccess(t.taskID, rawURL)
+						}
 					}
+					const maxReconBody = 256 * 1024
+					if len(peekBytes) > 0 {
+						remain := maxReconBody - len(peekBytes)
+						if remain > 0 {
+							restBytes, _ := io.ReadAll(io.LimitReader(resp.Body, int64(remain)))
+							bodyBytes = make([]byte, 0, len(peekBytes)+len(restBytes))
+							bodyBytes = append(bodyBytes, peekBytes...)
+							bodyBytes = append(bodyBytes, restBytes...)
+						} else {
+							bodyBytes = peekBytes
+						}
+					} else {
+						bodyBytes, _ = io.ReadAll(io.LimitReader(resp.Body, maxReconBody))
+					}
+					_ = resp.Body.Close()
+				} else if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
 				}
 				var bannerBuilder strings.Builder
 				obsProduct := in.Product
@@ -496,8 +675,6 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 				bodyDigest := ""
 				var extractedSignals []ExtractedTechSignal
 				if reqErr == nil && resp != nil {
-					bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-					_ = resp.Body.Close()
 					h := sha256.Sum256(bodyBytes)
 					bodyDigest = "sha256:" + hex.EncodeToString(h[:])
 					for _, hk := range []string{"Server", "X-Powered-By", "X-Generator", "X-AspNet-Version"} {
@@ -527,8 +704,14 @@ func (t *ToolSet) targetVersionRecon() actool.CoreTool {
 								obsProduct = "kubernetes"
 							}
 							obsVer = km[1]
-						} else if am := reOpenAPIVersion.FindStringSubmatch(bodyStr); len(am) == 2 {
-							obsVer = am[1]
+						} else if (strings.Contains(bodyStr, `"openapi"`) || strings.Contains(bodyStr, `"swagger"`)) &&
+							(obsProduct == "" || strings.EqualFold(obsProduct, "openapi") || strings.EqualFold(obsProduct, "swagger")) {
+							if am := reOpenAPIVersion.FindStringSubmatch(bodyStr); len(am) == 2 {
+								if obsProduct == "" {
+									obsProduct = "openapi"
+								}
+								obsVer = am[1]
+							}
 						}
 					}
 				} else if reqErr != nil {

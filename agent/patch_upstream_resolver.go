@@ -27,23 +27,23 @@ import (
 )
 
 const (
-	maxUpstreamPatchBytes    = 512 << 10 // 512 KiB patch cap
-	maxUpstreamArchiveBytes  = 15 << 20  // 15 MiB archive download cap
-	maxExtractedTreeBytes    = 40 << 20  // 40 MiB uncompressed safety cap
-	maxExtractedTreeFiles    = 1500
-	upstreamHTTPTimeout      = 12 * time.Second
+	maxUpstreamPatchBytes   = 512 << 10 // 512 KiB patch cap
+	maxUpstreamArchiveBytes = 15 << 20  // 15 MiB archive download cap
+	maxExtractedTreeBytes   = 40 << 20  // 40 MiB uncompressed safety cap
+	maxExtractedTreeFiles   = 1500
+	upstreamHTTPTimeout     = 12 * time.Second
 )
 
 var (
-	reGitHubCommitURL   = regexp.MustCompile(`^/([^/]+)/([^/]+)/commit/([0-9a-fA-F]{7,64})/?$`)
-	reGitHubPullURL     = regexp.MustCompile(`^/([^/]+)/([^/]+)/pull/(\d+)(?:/files)?/?$`)
-	reGitHubCompareURL  = regexp.MustCompile(`^/([^/]+)/([^/]+)/compare/([^\s?#]+)$`)
-	reGitLabCommitURL   = regexp.MustCompile(`^/(.+?)/-/commit/([0-9a-fA-F]{7,64})/?$`)
-	reGitLabMRURL       = regexp.MustCompile(`^/(.+?)/-/merge_requests/(\d+)/?$`)
-	reGitLabCompareURL  = regexp.MustCompile(`^/(.+?)/-/compare/([^\s?#]+)$`)
-	reBitbucketCommit   = regexp.MustCompile(`^/([^/]+)/([^/]+)/commits/([0-9a-fA-F]{7,64})/?$`)
-	reWPChangesetURL    = regexp.MustCompile(`^/changeset/(\d+)/?$`)
-	rePackageSlugSafe   = regexp.MustCompile(`^[A-Za-z0-9._/@-]+$`)
+	reGitHubCommitURL  = regexp.MustCompile(`^/([^/]+)/([^/]+)/commit/([0-9a-fA-F]{7,64})/?$`)
+	reGitHubPullURL    = regexp.MustCompile(`^/([^/]+)/([^/]+)/pull/(\d+)(?:/files)?/?$`)
+	reGitHubCompareURL = regexp.MustCompile(`^/([^/]+)/([^/]+)/compare/([^\s?#]+)$`)
+	reGitLabCommitURL  = regexp.MustCompile(`^/(.+?)/-/commit/([0-9a-fA-F]{7,64})/?$`)
+	reGitLabMRURL      = regexp.MustCompile(`^/(.+?)/-/merge_requests/(\d+)/?$`)
+	reGitLabCompareURL = regexp.MustCompile(`^/(.+?)/-/compare/([^\s?#]+)$`)
+	reBitbucketCommit  = regexp.MustCompile(`^/([^/]+)/([^/]+)/commits/([0-9a-fA-F]{7,64})/?$`)
+	reWPChangesetURL   = regexp.MustCompile(`^/changeset/(\d+)/?$`)
+	rePackageSlugSafe  = regexp.MustCompile(`^[A-Za-z0-9._/@-]+$`)
 )
 
 // normalizeUpstreamPatchURL validates and converts commit, PR, compare, or changeset URLs
@@ -146,12 +146,28 @@ func isAllowedPatchDiffFile(relPath string) bool {
 }
 
 func safeCleanArchiveRel(name string) (string, bool) {
-	cleaned := filepath.Clean(strings.ReplaceAll(strings.TrimSpace(name), "\\", "/"))
-	if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) ||
-		strings.HasPrefix(cleaned, "..") || strings.Contains(cleaned, "/../") {
+	if strings.ContainsRune(name, 0) {
+		return "", false
+	}
+	slash := strings.ReplaceAll(strings.TrimSpace(name), "\\", "/")
+	if strings.HasPrefix(slash, "/") {
+		return "", false
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(slash))
+	if cleaned == "" || cleaned == "." || filepath.IsAbs(cleaned) || filepath.VolumeName(cleaned) != "" ||
+		strings.HasPrefix(cleaned, "..") || strings.Contains(filepath.ToSlash(cleaned), "/../") {
 		return "", false
 	}
 	return filepath.ToSlash(cleaned), true
+}
+
+func isResolvedSubpath(realRoot, candidatePath string) bool {
+	realCand, err := filepath.EvalSymlinks(candidatePath)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(realRoot, realCand)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
 
 func safeExtractZipBytes(zipBytes []byte, destDir string) (int, error) {
@@ -159,13 +175,17 @@ func safeExtractZipBytes(zipBytes []byte, destDir string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	realDest, rerr := filepath.EvalSymlinks(destDir)
+	if rerr != nil {
+		realDest = filepath.Clean(destDir)
+	}
 	var totalBytes int64
 	written := 0
 	for _, f := range r.File {
 		if written >= maxExtractedTreeFiles {
 			break
 		}
-		if f.FileInfo().IsDir() || (f.Mode()&os.ModeSymlink != 0) {
+		if f.FileInfo().IsDir() || (f.Mode()&os.ModeSymlink != 0) || (f.FileInfo().Mode()&os.ModeSymlink != 0) {
 			continue
 		}
 		rel, ok := safeCleanArchiveRel(f.Name)
@@ -183,7 +203,7 @@ func safeExtractZipBytes(zipBytes []byte, destDir string) (int, error) {
 		if oerr != nil {
 			continue
 		}
-		data, rerr := io.ReadAll(io.LimitReader(rc, 2<<20))
+		data, rerr := io.ReadAll(io.LimitReader(rc, (2<<20)+1))
 		_ = rc.Close()
 		if rerr != nil {
 			continue
@@ -191,7 +211,14 @@ func safeExtractZipBytes(zipBytes []byte, destDir string) (int, error) {
 		if int64(len(data)) > 2<<20 || totalBytes+int64(len(data)) > maxExtractedTreeBytes {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		parentDir := filepath.Dir(target)
+		if err := os.MkdirAll(parentDir, 0o750); err != nil {
+			continue
+		}
+		if !isResolvedSubpath(realDest, parentDir) {
+			continue
+		}
+		if lfi, lerr := os.Lstat(target); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		if err := os.WriteFile(target, data, 0o640); err == nil {
@@ -208,6 +235,10 @@ func safeExtractTarGzBytes(tgzBytes []byte, destDir string) (int, error) {
 		return 0, err
 	}
 	defer gzr.Close()
+	realDest, rerr := filepath.EvalSymlinks(destDir)
+	if rerr != nil {
+		realDest = filepath.Clean(destDir)
+	}
 	tr := tar.NewReader(gzr)
 	var totalBytes int64
 	written := 0
@@ -236,11 +267,21 @@ func safeExtractTarGzBytes(tgzBytes []byte, destDir string) (int, error) {
 		if !strings.HasPrefix(filepath.Clean(target)+string(os.PathSeparator), filepath.Clean(destDir)+string(os.PathSeparator)) {
 			continue
 		}
-		data, rerr := io.ReadAll(io.LimitReader(tr, 2<<20))
+		data, rerr := io.ReadAll(io.LimitReader(tr, (2<<20)+1))
 		if rerr != nil {
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		if int64(len(data)) > 2<<20 || totalBytes+int64(len(data)) > maxExtractedTreeBytes {
+			continue
+		}
+		parentDir := filepath.Dir(target)
+		if err := os.MkdirAll(parentDir, 0o750); err != nil {
+			continue
+		}
+		if !isResolvedSubpath(realDest, parentDir) {
+			continue
+		}
+		if lfi, lerr := os.Lstat(target); lerr == nil && lfi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
 		if err := os.WriteFile(target, data, 0o640); err == nil {
@@ -254,9 +295,16 @@ func safeExtractTarGzBytes(tgzBytes []byte, destDir string) (int, error) {
 // collectNormalizedTreeFiles strips a single shared top-level archive folder (e.g. "package/", "plugin-slug/")
 // so diffs compare identical relative paths cleanly.
 func collectNormalizedTreeFiles(rootDir string) map[string]string {
+	realRoot, rerr := filepath.EvalSymlinks(rootDir)
+	if rerr != nil {
+		realRoot = filepath.Clean(rootDir)
+	}
 	rawPaths := make(map[string]string)
 	_ = filepath.WalkDir(rootDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if !isResolvedSubpath(realRoot, path) {
 			return nil
 		}
 		rel, rerr := filepath.Rel(rootDir, path)
@@ -373,7 +421,7 @@ func diffSourceTrees(oldDir, newDir string, maxBytes int) string {
 		if out.Len()+len(hunk) > maxBytes {
 			remain := maxBytes - out.Len()
 			if remain > 64 {
-				out.WriteString(hunk[:remain])
+				out.WriteString(truncateUTF8Bytes(hunk, remain))
 			}
 			break
 		}
@@ -384,15 +432,19 @@ func diffSourceTrees(oldDir, newDir string, maxBytes int) string {
 
 func upstreamSafeHTTPClient(proxyURL ...string) *http.Client {
 	tr := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(true),
+		DialContext:         sandbox.SSRFProtectedDialContext(true),
+		TLSHandshakeTimeout: 10 * time.Second,
 	}
 	if len(proxyURL) > 0 {
-		if rawProxy := strings.TrimSpace(proxyURL[0]); rawProxy != "" {
+		if rawProxy := strings.TrimSpace(proxyURL[0]); rawProxy != "" && !strings.ContainsAny(rawProxy, " \t\r\n\x00") {
 			if !strings.Contains(rawProxy, "://") {
 				rawProxy = "http://" + rawProxy
 			}
-			if pu, perr := url.Parse(rawProxy); perr == nil && pu.Host != "" {
-				tr.Proxy = http.ProxyURL(pu)
+			if pu, perr := url.Parse(rawProxy); perr == nil && pu.Hostname() != "" {
+				switch strings.ToLower(pu.Scheme) {
+				case "http", "https", "socks5", "socks5h":
+					tr.Proxy = http.ProxyURL(pu)
+				}
 			}
 		}
 	}
@@ -403,13 +455,22 @@ func upstreamSafeHTTPClient(proxyURL ...string) *http.Client {
 			if len(via) >= 6 {
 				return fmt.Errorf("too many redirects")
 			}
+			if req == nil || req.URL == nil {
+				return fmt.Errorf("invalid redirect request")
+			}
 			if !strings.EqualFold(req.URL.Scheme, "https") {
 				return fmt.Errorf("non-https upstream redirect blocked")
 			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[0].URL.Hostname()) {
-				req.Header.Del("Authorization")
-				req.Header.Del("Cookie")
-				req.Header.Del("Proxy-Authorization")
+			if req.URL.User != nil {
+				return fmt.Errorf("upstream redirect with embedded credentials blocked")
+			}
+			for _, prev := range via {
+				if prev != nil && prev.URL != nil && !strings.EqualFold(req.URL.Hostname(), prev.URL.Hostname()) {
+					req.Header.Del("Authorization")
+					req.Header.Del("Cookie")
+					req.Header.Del("Proxy-Authorization")
+					break
+				}
 			}
 			return sandbox.ValidateExternalURL(req.Context(), req.URL.String(), false, true)
 		},
@@ -969,6 +1030,9 @@ func FetchRegistryWatchSnapshot(ctx context.Context, cli *http.Client, ecosystem
 }
 
 func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bool, err error) {
+	if t == nil {
+		return "", false, fmt.Errorf("nil ToolSet")
+	}
 	resolved, rerr := t.codeAuditResolve(strings.TrimSpace(rawPath))
 	if rerr != nil {
 		return "", false, rerr
@@ -976,6 +1040,9 @@ func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bo
 	fi, serr := os.Stat(resolved)
 	if serr != nil {
 		return "", false, serr
+	}
+	if fi.IsDir() {
+		return "", false, fmt.Errorf("artifact path %q is a directory", filepath.Base(resolved))
 	}
 	low := strings.ToLower(resolved)
 	if strings.HasSuffix(low, ".crx") || strings.HasSuffix(low, ".xpi") {
@@ -998,23 +1065,43 @@ func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bo
 		if zerr != nil {
 			return "", false, fmt.Errorf("open extension archive: %w", zerr)
 		}
-		var sb strings.Builder
+		var rootManifest, nestedManifest string
 		var scriptNames []string
 		for _, f := range zr.File {
-			if strings.EqualFold(filepath.ToSlash(f.Name), "manifest.json") || strings.EqualFold(filepath.Base(f.Name), "manifest.json") {
+			if f.FileInfo().IsDir() || (f.Mode()&os.ModeSymlink != 0) || (f.FileInfo().Mode()&os.ModeSymlink != 0) {
+				continue
+			}
+			relName, ok := safeCleanArchiveRel(f.Name)
+			if !ok {
+				continue
+			}
+			if strings.EqualFold(relName, "manifest.json") || strings.EqualFold(filepath.Base(relName), "manifest.json") {
+				if f.UncompressedSize64 > 512<<10 {
+					continue
+				}
 				if rc, errOpen := f.Open(); errOpen == nil {
 					mBytes, _ := io.ReadAll(io.LimitReader(rc, 512<<10))
 					_ = rc.Close()
-					sb.Write(mBytes)
-					sb.WriteByte('\n')
+					if strings.EqualFold(relName, "manifest.json") && rootManifest == "" {
+						rootManifest = string(mBytes)
+					} else if nestedManifest == "" {
+						nestedManifest = string(mBytes)
+					}
 				}
-			} else if strings.HasSuffix(strings.ToLower(f.Name), ".js") || strings.HasSuffix(strings.ToLower(f.Name), ".mjs") {
-				scriptNames = append(scriptNames, f.Name)
+			} else if (strings.HasSuffix(strings.ToLower(relName), ".js") || strings.HasSuffix(strings.ToLower(relName), ".mjs")) && len(scriptNames) < 500 {
+				scriptNames = append(scriptNames, relName)
 			}
 		}
-		if sb.Len() == 0 {
+		manifestContent := rootManifest
+		if manifestContent == "" {
+			manifestContent = nestedManifest
+		}
+		if manifestContent == "" {
 			return "", false, fmt.Errorf("manifest.json not found in %s", filepath.Base(resolved))
 		}
+		var sb strings.Builder
+		sb.WriteString(manifestContent)
+		sb.WriteByte('\n')
 		if len(scriptNames) > 0 {
 			sort.Strings(scriptNames)
 			sb.WriteString("\n// extension_scripts: " + strings.Join(scriptNames, ", ") + "\n")
@@ -1031,6 +1118,9 @@ func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bo
 		}
 		defer zr.Close()
 		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || (f.Mode()&os.ModeSymlink != 0) || (f.FileInfo().Mode()&os.ModeSymlink != 0) {
+				continue
+			}
 			if strings.EqualFold(filepath.Base(f.Name), "AndroidManifest.xml") {
 				rc, oerr := f.Open()
 				if oerr != nil {
@@ -1043,12 +1133,15 @@ func readTier3ArtifactFile(t *ToolSet, rawPath string) (content string, isAPK bo
 				}
 				// Binary AXML fallback: extract readable ASCII/UTF-16 component & permission tokens cleanly.
 				var sb strings.Builder
+				lastNewline := true
 				for i := 0; i < len(raw); i++ {
 					b := raw[i]
 					if b >= 32 && b < 127 {
 						sb.WriteByte(b)
-					} else if sb.Len() > 0 && sb.String()[sb.Len()-1] != '\n' {
+						lastNewline = false
+					} else if !lastNewline {
 						sb.WriteByte('\n')
+						lastNewline = true
 					}
 				}
 				return sb.String(), true, nil
@@ -1075,18 +1168,18 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 		"patch_resolve_upstream_diff",
 		"【3层信号驱动补丁差异解析与跨版本漏洞还原器】基于组件版本/CVE/双版本上传包自动获取真实安全修复前后差异：Tier1 从 vulnintel 关联 CVE/GHSA 拉取公开安全补丁 .patch（GitHub/GitLab/Bitbucket/WP-Trac）；Tier2 仅在缺失 commit 时从允许的公开包仓库（wp_plugin/npm/pypi）按大小上限只读拉取新旧源码对比；Tier3 对比本地/上传的新旧 OpenAPI、IaC/K8s 或 Android Manifest，并自动写入 PatchDiffEvent 驱动 Draft A/B 与验证。",
 		obj(map[string]any{
-			"product":         str("组件/插件/包标识（如 contact-form-7、lodash、django、symfony/http-kernel、org.apache.logging.log4j:log4j-core、kubernetes）"),
-			"ecosystem":       str("可选：wp_plugin | npm | pypi | composer | maven | gomod | cargo | git_repo | api_schema | cloud_iac | k8s | android_apk | browser_extension（默认 auto）"),
-			"domain_kind":     str("可选：semantic_diff domain_kind（默认按 ecosystem 推断）"),
+			"product":          str("组件/插件/包标识（如 contact-form-7、lodash、django、symfony/http-kernel、org.apache.logging.log4j:log4j-core、kubernetes）"),
+			"ecosystem":        str("可选：wp_plugin | npm | pypi | composer | maven | gomod | cargo | git_repo | api_schema | cloud_iac | k8s | android_apk | browser_extension（默认 auto）"),
+			"domain_kind":      str("可选：semantic_diff domain_kind（默认按 ecosystem 推断）"),
 			"observed_version": str("可选：目标当前观测版本（old version）"),
-			"fixed_version":   str("可选：已修复或对比新版号（new version，Tier2 缺省取官方最新稳定版）"),
-			"cve_ids":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：关联 CVE 列表，用于 Tier1 自动提取 commit/PR .patch 引用"},
-			"patch_urls":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：显式指定 allowlist 内的上游 commit/PR/diff URL"},
-			"old_text":        str("可选（Tier3）：旧版文本（schema/IaC/manifest/JS）"),
-			"new_text":        str("可选（Tier3）：新版文本（schema/IaC/manifest/JS）"),
-			"old_file":        str("可选（Tier3）：任务目录或 uploads 内旧版文件路径（支持 .apk/.aab 自动提取 AndroidManifest.xml、.crx/.xpi 自动提取 manifest.json、OpenAPI/Swagger、K8s/IaC/JS 文件）"),
-			"new_file":        str("可选（Tier3）：任务目录或 uploads 内新版文件路径（与 old_file 配对对比）"),
-			"target_base_url": str("可选：当前测试目标 URL（用于把生成的 DiffEvent 与目标关联）"),
+			"fixed_version":    str("可选：已修复或对比新版号（new version，Tier2 缺省取官方最新稳定版）"),
+			"cve_ids":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：关联 CVE 列表，用于 Tier1 自动提取 commit/PR .patch 引用"},
+			"patch_urls":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "可选：显式指定 allowlist 内的上游 commit/PR/diff URL"},
+			"old_text":         str("可选（Tier3）：旧版文本（schema/IaC/manifest/JS）"),
+			"new_text":         str("可选（Tier3）：新版文本（schema/IaC/manifest/JS）"),
+			"old_file":         str("可选（Tier3）：任务目录或 uploads 内旧版文件路径（支持 .apk/.aab 自动提取 AndroidManifest.xml、.crx/.xpi 自动提取 manifest.json、OpenAPI/Swagger、K8s/IaC/JS 文件）"),
+			"new_file":         str("可选（Tier3）：任务目录或 uploads 内新版文件路径（与 old_file 配对对比）"),
+			"target_base_url":  str("可选：当前测试目标 URL（用于把生成的 DiffEvent 与目标关联）"),
 		}),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
 			var in struct {
@@ -1259,27 +1352,30 @@ func (t *ToolSet) patchResolveUpstreamDiff() actool.CoreTool {
 						}
 						tmpRoot, terr := os.MkdirTemp(tmpBase, ".tier2diff_")
 						if terr != nil {
-							tmpRoot = os.TempDir()
+							tmpRoot, terr = os.MkdirTemp("", ".tier2diff_")
+						}
+						if terr != nil {
+							tier2Note = fmt.Sprintf("create temp dir failed: %v", terr)
 						} else {
 							defer os.RemoveAll(tmpRoot)
-						}
-						oldDir := filepath.Join(tmpRoot, "old")
-						newDir := filepath.Join(tmpRoot, "new")
-						_ = os.MkdirAll(oldDir, 0o750)
-						_ = os.MkdirAll(newDir, 0o750)
-						if isTgz {
-							_, _ = safeExtractTarGzBytes(ob, oldDir)
-							_, _ = safeExtractTarGzBytes(nb, newDir)
-						} else {
-							_, _ = safeExtractZipBytes(ob, oldDir)
-							_, _ = safeExtractZipBytes(nb, newDir)
-						}
-						diffText = diffSourceTrees(oldDir, newDir, maxUpstreamPatchBytes)
-						if strings.TrimSpace(diffText) != "" {
-							tierUsed = "tier2_registry_diff"
-							patchSources = append(patchSources, fmt.Sprintf("%s:%s@%s->%s", eco, in.Product, rOld, rNew))
-						} else {
-							tier2Note = "archives downloaded cleanly but produced zero source file changes"
+							oldDir := filepath.Join(tmpRoot, "old")
+							newDir := filepath.Join(tmpRoot, "new")
+							_ = os.MkdirAll(oldDir, 0o750)
+							_ = os.MkdirAll(newDir, 0o750)
+							if isTgz {
+								_, _ = safeExtractTarGzBytes(ob, oldDir)
+								_, _ = safeExtractTarGzBytes(nb, newDir)
+							} else {
+								_, _ = safeExtractZipBytes(ob, oldDir)
+								_, _ = safeExtractZipBytes(nb, newDir)
+							}
+							diffText = diffSourceTrees(oldDir, newDir, maxUpstreamPatchBytes)
+							if strings.TrimSpace(diffText) != "" {
+								tierUsed = "tier2_registry_diff"
+								patchSources = append(patchSources, fmt.Sprintf("%s:%s@%s->%s", eco, in.Product, rOld, rNew))
+							} else {
+								tier2Note = "archives downloaded cleanly but produced zero source file changes"
+							}
 						}
 					} else {
 						tier2Note = rerr.Error()

@@ -71,6 +71,7 @@ var dimensionWeight = map[string]float64{
 	dimInjection:  3,
 	dimRCE:        3,
 	dimMemory:     3,
+	dimXSS:        2.5,
 	dimRace:       2.5,
 	dimParserDiff: 2.5,
 	dimUpload:     2,
@@ -79,6 +80,10 @@ var dimensionWeight = map[string]float64{
 	dimPayment:    2,
 	dimCredReuse:  2,
 	dimInfoLeak:   2,
+	dimCloud:      2,
+	dimMobile:     2,
+	dimWAFBlocked: 2,
+	dimChain:      2,
 	dimPrivesc:    1,
 	dimLateral:    1,
 	dimRecon:      1,
@@ -138,7 +143,37 @@ func BuildCoverageMatrix(assets []db.CoverageAsset, intents []db.CoverageIntentR
 	cellMap := map[string]*cellAgg{}
 	cellKey := func(typ, dim string) string { return typ + "\x00" + dim }
 	untestedSamples := map[string][]string{}
-	dimOrder := append(DimensionOrder(), dimOther)
+	baseDims := DimensionOrder()
+	knownDimSet := make(map[string]bool, len(baseDims)+1)
+	for _, d := range baseDims {
+		knownDimSet[d] = true
+	}
+	knownDimSet[dimOther] = true
+	customDimSet := map[string]bool{}
+	for _, ivs := range intentsByAsset {
+		for _, iv := range ivs {
+			if iv.dimension != "" && !knownDimSet[iv.dimension] {
+				customDimSet[iv.dimension] = true
+			}
+		}
+	}
+	for _, fvs := range findingsByAsset {
+		for _, f := range fvs {
+			d := IntentDimension("", f.Vulnclass+" "+f.Name+" "+f.Summary)
+			if d != "" && !knownDimSet[d] {
+				customDimSet[d] = true
+			}
+		}
+	}
+	customDims := make([]string, 0, len(customDimSet))
+	for d := range customDimSet {
+		customDims = append(customDims, d)
+	}
+	sort.Strings(customDims)
+	dimOrder := make([]string, 0, len(baseDims)+len(customDims)+1)
+	dimOrder = append(dimOrder, baseDims...)
+	dimOrder = append(dimOrder, customDims...)
+	dimOrder = append(dimOrder, dimOther)
 
 	for _, a := range assets {
 		ivs := intentsByAsset[a.ID]
@@ -179,6 +214,9 @@ func BuildCoverageMatrix(assets []db.CoverageAsset, intents []db.CoverageIntentR
 			}
 		}
 		for _, dim := range dimOrder {
+			if customDimSet[dim] && !findingDims[dim] && intentDims[dim] == "" {
+				continue
+			}
 			agg := cellMap[cellKey(a.Type, dim)]
 			if agg == nil {
 				agg = &cellAgg{}
@@ -301,9 +339,9 @@ func coverageStatusRank(s string) int {
 		return 5
 	case "open":
 		return 4
-	case "zero_yield":
-		return 3
 	case "done":
+		return 3
+	case "zero_yield":
 		return 2
 	}
 	return 0

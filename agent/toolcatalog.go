@@ -3,9 +3,179 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"strings"
 
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+// ToolCapabilities declares routing, surface, and risk metadata for a tool.
+type ToolCapabilities struct {
+	Category         string   `json:"category,omitempty"`
+	Surfaces         []string `json:"surfaces,omitempty"`
+	ReadOnly         bool     `json:"read_only,omitempty"`
+	Mutating         bool     `json:"mutating,omitempty"`
+	Destructive      bool     `json:"destructive,omitempty"`
+	RequiresApproval bool     `json:"requires_approval,omitempty"`
+	SupportsStealth  bool     `json:"supports_stealth,omitempty"`
+	PinEssential     bool     `json:"pin_essential,omitempty"`
+}
+
+// ToolSpec wraps actool.Spec with declarative ToolCapabilities while preserving
+// backward compatibility with existing actool.Spec literals in tools_*.go.
+type ToolSpec struct {
+	actool.Spec
+	Capabilities ToolCapabilities
+}
+
+// ToolCapabilityProvider exposes declarative ToolCapabilities from a CoreTool.
+type ToolCapabilityProvider interface {
+	Capabilities() ToolCapabilities
+}
+
+type capableTool struct {
+	actool.CoreTool
+	caps ToolCapabilities
+}
+
+func (c *capableTool) Capabilities() ToolCapabilities { return c.caps }
+
+func (c *capableTool) AcceptsRawInput() bool {
+	if r, ok := c.CoreTool.(interface{ AcceptsRawInput() bool }); ok {
+		return r.AcceptsRawInput()
+	}
+	return false
+}
+
+// BuildTool constructs an actool.CoreTool from ToolSpec and attaches declarative ToolCapabilities.
+func BuildTool(spec ToolSpec) actool.CoreTool {
+	base := actool.Build(spec.Spec)
+	return &capableTool{CoreTool: base, caps: spec.Capabilities}
+}
+
+var declaredToolCapabilities = map[string]ToolCapabilities{
+	"record_fact":                     {Category: "writeback", PinEssential: true, Mutating: true},
+	"report_finding":                  {Category: "writeback", PinEssential: true, Mutating: true},
+	"insert_assets":                   {Category: "writeback", PinEssential: true, Mutating: true},
+	"save_evidence":                   {Category: "writeback", PinEssential: true, Mutating: true},
+	"list_assets":                     {Category: "recon", ReadOnly: true},
+	"list_facts":                      {Category: "writeback", ReadOnly: true, PinEssential: true},
+	"list_findings":                   {Category: "writeback", ReadOnly: true, PinEssential: true},
+	"node_detail":                     {Category: "orchestration", ReadOnly: true, PinEssential: true},
+	"graph_overview":                  {Category: "orchestration", ReadOnly: true, PinEssential: true},
+	"http_request":                    {Category: "web", Surfaces: []string{"web", "api"}, SupportsStealth: true, PinEssential: true},
+	"http_probe":                      {Category: "recon", Surfaces: []string{"web", "api"}, ReadOnly: true, SupportsStealth: true, PinEssential: true},
+	"session_login":                   {Category: "auth", Surfaces: []string{"web", "api"}, Mutating: true, SupportsStealth: true, PinEssential: true},
+	"diff_responses":                  {Category: "web", Surfaces: []string{"web", "api"}, ReadOnly: true, PinEssential: true},
+	"validate_finding":                {Category: "exploit", Surfaces: []string{"web", "api"}, SupportsStealth: true},
+	"forge_verify_chain_pov":          {Category: "chain", Surfaces: []string{"web", "api", "cloud", "mobile"}, Mutating: true, PinEssential: true},
+	"bypass_probe_oracle":             {Category: "bypass", Surfaces: []string{"web", "api"}, SupportsStealth: true, PinEssential: true},
+	"payload_craft_adaptive":          {Category: "bypass", Surfaces: []string{"web", "api", "cloud", "mobile"}, ReadOnly: true, PinEssential: true},
+	"payload_transform_pipeline":      {Category: "bypass", Surfaces: []string{"web", "api"}, ReadOnly: true, PinEssential: true},
+	"bypass_record_winning":           {Category: "bypass", Mutating: true, PinEssential: true},
+	"web_rscan":                       {Category: "web", Surfaces: []string{"web"}, SupportsStealth: true, PinEssential: true},
+	"web_crawl_spa":                   {Category: "recon", Surfaces: []string{"web"}, ReadOnly: true, SupportsStealth: true, PinEssential: true},
+	"web_test_auth_matrix":            {Category: "auth", Surfaces: []string{"web", "api"}, SupportsStealth: true, PinEssential: true},
+	"web_test_race_condition":         {Category: "exploit", Surfaces: []string{"web", "api"}, Mutating: true, Destructive: true, PinEssential: true},
+	"web_pivot_cloud_ssrf":            {Category: "cloud", Surfaces: []string{"web", "cloud"}, SupportsStealth: true},
+	"cloud_audit_surface":             {Category: "cloud", Surfaces: []string{"cloud"}, ReadOnly: true},
+	"k8s_surface_audit":               {Category: "cloud", Surfaces: []string{"k8s", "cloud"}},
+	"mobile_apk_audit":                {Category: "mobile", Surfaces: []string{"mobile"}, ReadOnly: true},
+	"mobile_frida_hook":               {Category: "mobile", Surfaces: []string{"mobile"}, Mutating: true},
+	"mobile_dynamic_crawl_and_fuzz":   {Category: "mobile", Surfaces: []string{"mobile"}, Mutating: true},
+	"ext_browser_matrix":              {Category: "extension", Surfaces: []string{"extension"}, ReadOnly: true, PinEssential: true},
+	"ext_acquire_and_audit":           {Category: "extension", Surfaces: []string{"extension"}, ReadOnly: true, PinEssential: true},
+	"ext_dynamic_probe":               {Category: "extension", Surfaces: []string{"extension"}, Mutating: true, PinEssential: true},
+	"ext_craft_ipc_fuzz":              {Category: "extension", Surfaces: []string{"extension"}, Mutating: true, PinEssential: true},
+	"request_human_browser_clearance": {Category: "orchestration", RequiresApproval: true, PinEssential: true},
+	"post_exploit_handoff":            {Category: "chain", Surfaces: []string{"web", "api", "cloud", "host"}, Mutating: true, Destructive: true, PinEssential: true},
+	"fuzz_param":                      {Category: "fuzz", Surfaces: []string{"web", "api"}, SupportsStealth: true, PinEssential: true},
+}
+
+// LookupToolCapabilities resolves declarative capabilities for a tool key.
+func LookupToolCapabilities(key string) (ToolCapabilities, bool) {
+	if c, ok := declaredToolCapabilities[key]; ok {
+		if essentialToolNames[key] {
+			c.PinEssential = true
+		}
+		return c, true
+	}
+	var c ToolCapabilities
+	switch {
+	case strings.HasPrefix(key, "list_") || strings.HasPrefix(key, "get_") || strings.HasPrefix(key, "search_") || strings.HasPrefix(key, "lookup_"):
+		c.Category = "recon"
+		c.ReadOnly = true
+	case strings.HasPrefix(key, "web_burp_"):
+		c.Category = "web"
+		c.Surfaces = []string{"web", "api"}
+		c.SupportsStealth = true
+	case strings.HasPrefix(key, "web_"):
+		c.Category = "web"
+		c.Surfaces = []string{"web", "api"}
+		c.SupportsStealth = true
+	case strings.HasPrefix(key, "api_fuzz_"):
+		c.Category = "fuzz"
+		c.Surfaces = []string{"api"}
+		c.Mutating = true
+		c.SupportsStealth = true
+	case strings.HasPrefix(key, "api_recon_"):
+		c.Category = "recon"
+		c.Surfaces = []string{"api"}
+		c.ReadOnly = true
+	case strings.HasPrefix(key, "cpg_") || strings.HasPrefix(key, "sast_") || key == "repo_map" || key == "code_trace" || key == "taint_spec":
+		c.Category = "static"
+		c.Surfaces = []string{"binary", "code"}
+		c.ReadOnly = true
+	case strings.HasPrefix(key, "fuzz_") || strings.HasPrefix(key, "java_"):
+		c.Category = "fuzz"
+		c.Surfaces = []string{"binary"}
+		c.Mutating = true
+	case strings.HasPrefix(key, "forge_") || strings.HasPrefix(key, "debugger_") || strings.HasPrefix(key, "sandbox_"):
+		c.Category = "exploit"
+		c.Surfaces = []string{"binary"}
+	case strings.HasPrefix(key, "vfs_") || strings.HasPrefix(key, "remediation_"):
+		c.Category = "remediation"
+		c.Surfaces = []string{"code"}
+		c.Mutating = true
+	case strings.HasPrefix(key, "c2_") || strings.HasPrefix(key, "listener_"):
+		c.Category = "chain"
+		c.Surfaces = []string{"host", "network"}
+		c.Mutating = true
+		c.Destructive = true
+	case strings.HasPrefix(key, "mobile_"):
+		c.Category = "mobile"
+		c.Surfaces = []string{"mobile"}
+	case strings.HasPrefix(key, "ext_"):
+		c.Category = "extension"
+		c.Surfaces = []string{"extension"}
+	case strings.HasPrefix(key, "patch_"):
+		c.Category = "patch"
+		c.Surfaces = []string{"code", "api", "web"}
+	case strings.HasPrefix(key, "blackboard_"):
+		c.Category = "orchestration"
+		c.PinEssential = essentialToolNames[key]
+	case strings.HasPrefix(key, "mcp__"):
+		c.Category = "mcp"
+	}
+	if essentialToolNames[key] {
+		c.PinEssential = true
+	}
+	has := c.Category != "" || len(c.Surfaces) > 0 || c.ReadOnly || c.Mutating || c.Destructive || c.PinEssential
+	return c, has
+}
+
+// ToolCapabilitiesOf returns the declarative ToolCapabilities for a CoreTool.
+func ToolCapabilitiesOf(t actool.CoreTool) ToolCapabilities {
+	if t == nil {
+		return ToolCapabilities{}
+	}
+	if p, ok := t.(ToolCapabilityProvider); ok {
+		return p.Capabilities()
+	}
+	if c, ok := LookupToolCapabilities(t.Name()); ok {
+		return c
+	}
+	return ToolCapabilities{}
+}
 
 // 本文件把「内置工具」从纯代码变成可枚举、可被 DB 覆盖的目录：
 //   - BuiltinToolSeeds()：把三个执行 agent 的内置工具集展开成 seed 记录（key +
@@ -17,10 +187,11 @@ import (
 // ToolSeed 是一个内置工具的可播种快照：key 即 CoreTool.Name()（与 handler 死绑，
 // UI 只读），Desc/Schema 取自代码里的工具定义，Agents 是代码默认把它给了哪些 agent。
 type ToolSeed struct {
-	Key    string         // = CoreTool.Name()，主键，不可改
-	Desc   string         // 顶层描述（可在 UI 覆盖）
-	Schema map[string]any // 参数 JSON-Schema（结构只读，description/default 可在 UI 改）
-	Agents []string       // 默认绑定的 agent key（worker/planner/mainagent）
+	Key          string           // = CoreTool.Name()，主键，不可改
+	Desc         string           // 顶层描述（可在 UI 覆盖）
+	Schema       map[string]any   // 参数 JSON-Schema（结构只读，description/default 可在 UI 改）
+	Agents       []string         // 默认绑定的 agent key（worker/planner/mainagent）
+	Capabilities ToolCapabilities // 声明式能力与攻击面元数据
 }
 
 // builtinToolsByAgent 用一个「只读空壳」ToolSet（nil stores）构造每个执行 agent 的
@@ -155,11 +326,13 @@ func BuiltinToolSeeds() []ToolSeed {
 		if defaultUnbound[k] {
 			agents = []string{} // 入目录、可手动绑，但默认不给任何 agent（存 [] 而非 null，与其它工具一致）
 		}
+		caps := ToolCapabilitiesOf(a.tool)
 		out = append(out, ToolSeed{
-			Key:    k,
-			Desc:   a.tool.Description(),
-			Schema: a.tool.InputSchema(),
-			Agents: agents,
+			Key:          k,
+			Desc:         a.tool.Description(),
+			Schema:       a.tool.InputSchema(),
+			Agents:       agents,
+			Capabilities: caps,
 		})
 	}
 	return out
@@ -195,8 +368,9 @@ type overriddenTool struct {
 	schema map[string]any
 }
 
-func (o *overriddenTool) Description() string         { return o.desc }
-func (o *overriddenTool) InputSchema() map[string]any { return o.schema }
+func (o *overriddenTool) Description() string            { return o.desc }
+func (o *overriddenTool) InputSchema() map[string]any    { return o.schema }
+func (o *overriddenTool) Capabilities() ToolCapabilities { return ToolCapabilitiesOf(o.CoreTool) }
 
 func (o *overriddenTool) Call(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	return o.CoreTool.Call(ctx, injectDefaults(in, o.schema), tc)

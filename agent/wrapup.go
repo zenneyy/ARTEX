@@ -126,46 +126,76 @@ func resolveWrapupTurns(agentKey string) int {
 	return WrapupTurnsDefault(agentKey)
 }
 
-func settlementDisabledTools() []string {
-	out := make([]string, 0, len(localExecToolNames)+42)
+var (
+	settlementDisabledSet   map[string]bool
+	settlementDisabledSlice []string
+)
+
+func init() {
+	settlementDisabledSet = make(map[string]bool, len(localExecToolNames)+96)
 	for name := range localExecToolNames {
-		out = append(out, name)
+		settlementDisabledSet[name] = true
 	}
-	out = append(out,
+	for _, name := range []string{
 		"Monitor",
 		"shell_open", "shell_exec", "shell_input", "shell_close", "shell_list", "shell_write",
 		"job_start", "job_stop", "job_status", "job_output",
-		"http_request", "session_login", "session_request",
+		"session_login", "session_request",
 		"listener_start", "listener_stop", "listener_sessions",
+		// Domain suites
 		"payment_security_audit", "business_invariant_fuzz", "cloud_audit_surface", "k8s_surface_audit",
+		"infra_middleware_audit", "llm_app_audit", "smart_contract_audit",
+		// Scope mutators & bounty suite
+		"add_task_scope", "add_company_scope",
+		"bounty_set_scope_policy", "bounty_validate_target", "bounty_get_audit_log",
+		// Static / concolic / build / sanitizer suites
 		"cpg_scan_taint_paths", "remediation_differential_fuzz", "fuzz_build_sanitizer_matrix",
 		"build_compile_instrumented", "forge_concolic_solve_path",
-		"hexstrike_active_web", "hexstrike_c2_msf", "sandbox_execute_command",
-		"c2_listener_create", "c2_payload", "mobile_frida_hook", "cli_run_adapted",
-		"run_script", "poc_scaffold", "http_probe", "diff_responses",
+		// HexStrike suite
+		"hexstrike_status", "hexstrike_web_surface", "hexstrike_subdomain_osint",
+		"hexstrike_pipeline_transform", "hexstrike_active_web", "hexstrike_network_fast_scan",
+		"hexstrike_network_ad_audit", "hexstrike_cred_audit", "hexstrike_cloud_iac_trivy",
+		"hexstrike_binary_forensics", "hexstrike_c2_msf", "hexstrike_remote_bridge",
+		// Sandbox exec & adapted CLI / scripts
+		"sandbox_execute_command", "cli_run_adapted", "run_script",
+		// Mobile & browser extension suites
+		"mobile_apk_audit", "mobile_frida_hook", "mobile_device_manage", "mobile_dynamic_crawl_and_fuzz",
+		"ext_browser_matrix", "ext_acquire_and_audit", "ext_dynamic_probe", "ext_craft_ipc_fuzz",
 		// Block launching/injecting new fuzzers, active scanners, crawlers, or C2 payloads during wrapup
-		// (triage, stop_daemon, verify_*, and report_finding remain intentionally enabled to settle discoveries).
+		// (bounded single-shot proof-replay tools: http_request, http_probe, diff_responses, poc_scaffold,
+		// post_exploit_handoff, plus triage, stop_daemon, verify_*, and report_finding remain enabled).
 		"fuzz_start_daemon", "fuzz_start_protocol_daemon", "fuzz_inject_seed", "fuzz_cmp_mutate",
 		"api_ingest_surface", "api_synthesize_viable_harness", "api_fuzz_start_daemon", "api_fuzz_inject_seed",
+		"api_recon_harvest_static", "api_recon_spider_mpa", "api_recon_route_perm_tree",
 		"web_burp_send_repeater", "web_burp_send_intruder", "web_burp_active_scan",
 		"web_burp_intruder_run", "web_burp_audit_jwt", "web_burp_audit_graphql_ws",
 		"web_crawl_spa", "web_crawl_state_graph", "web_pivot_cloud_ssrf",
 		"web_test_auth_matrix", "web_test_race_condition", "web_rscan",
-		"c2_listener_start", "c2_task",
-		"target_version_recon", "patch_execute_loop", "post_exploit_handoff",
-	)
-	sort.Strings(out)
+		"js_audit", "miniapp_unpack", "miniapp_audit",
+		"dns_enum", "vhost_probe", "service_fingerprint", "scan_with_nuclei",
+		"c2_listener_create", "c2_listener_start", "c2_listener_stop", "c2_payload",
+		"c2_session_approve", "c2_task", "c2_task_approve", "c2_task_cancel",
+		"c2_sessions", "c2_tasks", "c2_events",
+		"target_version_recon", "patch_execute_loop",
+	} {
+		settlementDisabledSet[name] = true
+	}
+	settlementDisabledSlice = make([]string, 0, len(settlementDisabledSet))
+	for name := range settlementDisabledSet {
+		settlementDisabledSlice = append(settlementDisabledSlice, name)
+	}
+	sort.Strings(settlementDisabledSlice)
+}
+
+func settlementDisabledTools() []string {
+	out := make([]string, len(settlementDisabledSlice))
+	copy(out, settlementDisabledSlice)
 	return out
 }
 
 // IsSettlementAllowedTool reports whether tool name is permitted during budget hard-mode wrapup.
 func IsSettlementAllowedTool(name string) bool {
-	for _, d := range settlementDisabledTools() {
-		if d == name {
-			return false
-		}
-	}
-	return true
+	return !settlementDisabledSet[name]
 }
 
 // wrapupSettlement builds the settlement config for an agent's run. Prompt and the

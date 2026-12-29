@@ -31,6 +31,18 @@ func TestGoalRequiresCapabilityEvidence(t *testing.T) {
 	}
 }
 
+func TestCapabilityEvidenceError_AcceptsExceptionalSeverity(t *testing.T) {
+	goal := &db.Node{Kind: db.KindGoal, Payload: []byte(`{"text":"获取 RCE"}`)}
+	exc := &db.Node{Kind: db.KindFinding, Payload: []byte(`{"severity":"exceptional"}`)}
+	if msg := capabilityEvidenceError(goal, exc); msg != "" {
+		t.Fatalf("expected exceptional severity to satisfy capability goal, got: %s", msg)
+	}
+	med := &db.Node{Kind: db.KindFinding, Payload: []byte(`{"severity":"medium"}`)}
+	if msg := capabilityEvidenceError(goal, med); msg == "" {
+		t.Fatalf("expected medium severity to be rejected for capability goal")
+	}
+}
+
 func TestProveGoalCapabilityGate(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil || dsn == "" {

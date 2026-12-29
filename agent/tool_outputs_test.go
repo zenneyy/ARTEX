@@ -3,7 +3,9 @@ package agent
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 // v0.4.29（P0b #2）：证据逐字回验——证据里的有效行必须在本次工具回显中找到出处。
@@ -103,4 +105,28 @@ func TestToolOutputLedgerRolling(t *testing.T) {
 	if n > toolOutputLedgerMaxEntries {
 		t.Fatalf("entries=%d must be capped at %d", n, toolOutputLedgerMaxEntries)
 	}
+}
+
+func TestToolOutputLedgerWave2AUTF8AndMaxFieldBytes(t *testing.T) {
+	t.Setenv("ARTEX_MAX_FIELD_BYTES", "100")
+	l := NewToolOutputLedger()
+	longUTF8 := strings.Repeat("测", 50) // 150 bytes
+	l.Add(longUTF8)
+	l.mu.RLock()
+	if len(l.entries) != 1 || !utf8.ValidString(l.entries[0]) || len(l.entries[0]) > 100 {
+		l.mu.RUnlock()
+		t.Fatalf("expected valid UTF-8 truncated to <=100 bytes, got %+v", l.entries)
+	}
+	l.mu.RUnlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			l.Add("HTTP/1.1 200 OK Server: nginx/1.25.3 (Ubuntu)")
+			_, _ = l.VerifyEvidence("HTTP/1.1 200 OK Server: nginx/1.25.3 (Ubuntu)")
+		}()
+	}
+	wg.Wait()
 }

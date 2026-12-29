@@ -1,11 +1,9 @@
-﻿package agent
+package agent
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"sync"
-	"text/template"
 	"time"
 	"unicode/utf8"
 )
@@ -156,10 +154,10 @@ func renderSystemSegments(agentKey, def string, vars any, pp ProfilePrompt) ([]P
 	}
 	rendered := def
 	warning := ""
-	if out, err := renderTmpl(tmpl, vars); err == nil {
+	if out, err := renderTmplWithKey(agentKey+":"+bodySource, tmpl, vars); err == nil {
 		rendered = out
 	} else if bodySource == "db_template" {
-		if alt, altErr := renderTmpl(def, vars); altErr == nil {
+		if alt, altErr := renderTmplWithKey(agentKey+":builtin_default", def, vars); altErr == nil {
 			rendered = alt
 			warning = "DB 提示词模板渲染失败，已回退内置默认正文"
 		} else {
@@ -217,13 +215,9 @@ func renderSystemSegments(agentKey, def string, vars any, pp ProfilePrompt) ([]P
 }
 
 func renderTmpl(tmpl string, vars any) (string, error) {
-	t, err := template.New("p").Option("missingkey=error").Parse(tmpl)
-	if err != nil {
-		return "", err
-	}
-	var b bytes.Buffer
-	if err := t.Execute(&b, vars); err != nil {
-		return "", err
-	}
-	return b.String(), nil
+	return renderTmplWithKey("p", tmpl, vars)
+}
+
+func renderTmplWithKey(key, tmpl string, vars any) (string, error) {
+	return executePrecompiledTemplate(key, tmpl, vars)
 }

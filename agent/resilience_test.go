@@ -251,3 +251,18 @@ func TestResilientProvider_FirstByteTimeoutAndNoGoroutineLeak(t *testing.T) {
 		t.Fatalf("possible goroutine leak: before=%d after=%d", baselineGoroutines, after)
 	}
 }
+
+func TestIsThinkingRejectedError_Tightened2013(t *testing.T) {
+	if IsThinkingRejectedError(errors.New("Copyright (2013) gateway timeout")) {
+		t.Fatal("bare year (2013) must not match IsThinkingRejectedError")
+	}
+	if IsThinkingRejectedError(errors.New("upstream error (12013)")) {
+		t.Fatal("unrelated code (12013) must not match IsThinkingRejectedError")
+	}
+	if !IsThinkingRejectedError(errors.New("invalid params (2013): thinking not supported")) {
+		t.Fatal("expected thinking + (2013) to match IsThinkingRejectedError")
+	}
+	if !IsThinkingRejectedError(errors.New("thinking.type is not allowed (2013)")) {
+		t.Fatal("expected is not allowed (2013) to match IsThinkingRejectedError")
+	}
+}

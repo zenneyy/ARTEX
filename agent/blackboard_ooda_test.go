@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -12,8 +14,8 @@ func TestWorkerTools_IncludesBlackboard(t *testing.T) {
 
 	expected := map[string]bool{
 		"blackboard_get_state":     false,
-		"blackboard_break_plateau":  false,
-		"blackboard_promote_chain":  false,
+		"blackboard_break_plateau": false,
+		"blackboard_promote_chain": false,
 	}
 
 	for _, tool := range tools {
@@ -35,8 +37,8 @@ func TestPlannerTools_IncludesBlackboard(t *testing.T) {
 
 	expected := map[string]bool{
 		"blackboard_get_state":     false,
-		"blackboard_break_plateau":  false,
-		"blackboard_promote_chain":  false,
+		"blackboard_break_plateau": false,
+		"blackboard_promote_chain": false,
 	}
 
 	for _, tool := range tools {
@@ -241,5 +243,115 @@ func TestBlackboard_IncompleteChainAndPlateauBreaking(t *testing.T) {
 	snapAfter := tb.ComputeSnapshot(pg)
 	if snapAfter.Stagnation.IsPlateaued {
 		t.Errorf("expected IsPlateaued to be false after breakthrough")
+	}
+}
+
+func TestOODALoop_MissingCapabilitiesAndPendingAPIFuzz(t *testing.T) {
+	ooda := NewOODALoopEngine()
+	cases := []struct {
+		req  Requirement
+		want SpecialistRole
+	}{
+		{Requirement{Type: "CAP", Key: "FILE_READ"}, RoleExploitArchitect},
+		{Requirement{Type: "AUTH", Key: "ADMIN_SESSION"}, RoleChaining},
+		{Requirement{Type: "SYNC", Key: "RACE_WINDOW"}, RoleExploitArchitect},
+		{Requirement{Type: "NET", Key: "HTTP_DESYNC"}, RolePayloadCrafter},
+	}
+	for _, tc := range cases {
+		snap := BlackboardSnapshot{
+			IncompleteChains: []IncompleteExploitChain{{
+				GoalPrimitive:           Primitive{ID: "g1", Class: ClassAuthBypass, Name: "Goal"},
+				UnsatisfiedRequirements: []Requirement{tc.req},
+			}},
+			MissingRequirements: []string{tc.req.Type + ":" + tc.req.Key},
+		}
+		dec := ooda.Evaluate(snap, 0, 0)
+		if dec.CurrentState != StateRequirementHunting {
+			t.Fatalf("%s: state = %s, want %s", tc.req.Key, dec.CurrentState, StateRequirementHunting)
+		}
+		if dec.TargetSpecialist != tc.want {
+			t.Fatalf("%s: specialist = %s, want %s", tc.req.Key, dec.TargetSpecialist, tc.want)
+		}
+	}
+
+	tid := int64(987720)
+	rt := GetTaskCRSRuntime(tid, nil)
+	defer CloseTaskCRSRuntime(tid)
+	if !rt.QueueHTTPSeed(CRSSeedPayload{Method: "POST", Path: "/api/orders", Pattern: `{"id":1}`, SinkClass: "IDOR"}) {
+		t.Fatalf("expected QueueHTTPSeed to enqueue seed")
+	}
+	dec := ooda.EvaluateForTaskWithPatchState(tid, BlackboardSnapshot{}, 0, 0, 0, 0)
+	if dec.CurrentState != StateAttackSurfaceDiscovery || dec.TargetSpecialist != RoleFuzzer {
+		t.Fatalf("expected pending_http_seeds to keep StateAttackSurfaceDiscovery/RoleFuzzer, got %+v", dec)
+	}
+}
+
+func TestBlackboard_CompositionalEdgesDeduplicationAndSurfaceCache(t *testing.T) {
+	tb := NewTaskBlackboard(987721)
+	defer CloseTaskCRSRuntime(987721)
+
+	pg1 := NewPrimitiveGraph()
+	_ = pg1.Register(Primitive{
+		ID: "xss1", Class: ClassXSS, Name: "Stored XSS", AssetID: 1, SourceNode: 1,
+		Yields: []Capability{{Type: "CLIENT_EXECUTION", Key: "XSS", Value: "dom"}},
+	})
+	_ = pg1.Register(Primitive{
+		ID: "desync1", Class: ClassSmugglingDesync, Name: "CL.TE Desync", AssetID: 1, SourceNode: 1,
+		Requires: []Requirement{{Type: "CLIENT_EXECUTION", Key: "XSS"}},
+	})
+	snap1 := tb.ComputeSnapshot(pg1)
+	sawXSSDesync := false
+	for _, rc := range snap1.ReadyChains {
+		if rc.GoalPrimitive.ID == "desync1" && len(rc.Steps) >= 2 && rc.Steps[0].ID == "xss1" {
+			sawXSSDesync = true
+		}
+	}
+
+	pg2 := NewPrimitiveGraph()
+	_ = pg2.Register(Primitive{ID: "cache1", Class: ClassCachePoisoning, Name: "Cache Key Poison", AssetID: 1, SourceNode: 1})
+	_ = pg2.Register(Primitive{ID: "auth1", Class: ClassAuthBypass, Name: "Admin Bypass", AssetID: 1, SourceNode: 1})
+	snap2 := tb.ComputeSnapshot(pg2)
+	sawCacheAuth := false
+	for _, rc := range snap2.ReadyChains {
+		if rc.GoalPrimitive.ID == "auth1" && len(rc.Steps) >= 2 && rc.Steps[0].ID == "cache1" {
+			sawCacheAuth = true
+		}
+	}
+	if !sawXSSDesync || !sawCacheAuth {
+		t.Fatalf("expected compositional edges XSS->Desync (%v) and CachePoison->AuthBypass (%v)", sawXSSDesync, sawCacheAuth)
+	}
+
+	pg3 := NewPrimitiveGraph()
+	_ = pg3.Register(Primitive{
+		ID: "mob_frida", Class: "MOBILE_APP", Name: "SSL Pinning", AssetID: 1, SourceNode: 1,
+		Yields: []Capability{{Type: "MOBILE_FRIDA", Key: "HOOK", Value: "bypassed"}},
+	})
+	_ = pg3.Register(Primitive{
+		ID: "mob_jni", Class: "MOBILE_NATIVE", Name: "JNI Offset", AssetID: 1, SourceNode: 1,
+		Yields: []Capability{{Type: "MOBILE_JNI", Key: "LIB", Value: "libnative.so"}},
+	})
+	snap := tb.ComputeSnapshot(pg3)
+
+	seenRoles := map[SpecialistRole]bool{}
+	for _, rec := range snap.RecommendedSpecialists {
+		if seenRoles[rec.Role] {
+			t.Fatalf("duplicate specialist recommendation for role %s in %+v", rec.Role, snap.RecommendedSpecialists)
+		}
+		seenRoles[rec.Role] = true
+	}
+	if !seenRoles[RoleBypassSpecialist] || !seenRoles[RoleDebuggerTriage] {
+		t.Fatalf("expected mobile Frida->Bypass and JNI->DebuggerTriage recommendations, got %+v", snap.RecommendedSpecialists)
+	}
+
+	tmpDir := t.TempDir()
+	nested := filepath.Join(tmpDir, "a", "b")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !DetectCodeOrBinarySurface(987721, nil, nil, tmpDir) {
+		t.Fatalf("expected recursive DetectCodeOrBinarySurface to detect nested main.go")
 	}
 }

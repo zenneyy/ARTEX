@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -76,6 +78,9 @@ func (r *PlaywrightFormLoginResult) ToHTTPCookies() []*http.Cookie {
 
 func resolvePlaywrightFormLoginScript() string {
 	candidates := []string{}
+	if sd := strings.TrimSpace(config.SkillDir()); sd != "" {
+		candidates = append(candidates, filepath.Join(sd, "web-hunter", "scripts", "playwright_form_login.py"))
+	}
 	if sd := strings.TrimSpace(os.Getenv("ARTEX_SKILL_DIR")); sd != "" {
 		candidates = append(candidates, filepath.Join(sd, "web-hunter", "scripts", "playwright_form_login.py"))
 	}
@@ -99,6 +104,96 @@ func resolvePlaywrightFormLoginScript() string {
 	return ""
 }
 
+func validatePlaywrightProxyURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n\x00") {
+		return "", fmt.Errorf("invalid proxy url: contains whitespace or control characters")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Host == "" || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid proxy url %q", trimmed)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h", "socks4", "socks4a":
+		return u.String(), nil
+	default:
+		return "", fmt.Errorf("unsupported proxy scheme %q", u.Scheme)
+	}
+}
+
+func hasEnvKey(env []string, key string) bool {
+	prefix := key + "="
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func playwrightAllowsInternalTargets(ctx context.Context) bool {
+	if config.AllowInternalTargets() ||
+		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" ||
+		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1" {
+		return true
+	}
+	if ctx != nil {
+		if tid := RunInfoFrom(ctx).TaskID; tid > 0 {
+			return TaskScopedBountyPolicy(tid).AllowPrivateLab
+		}
+	}
+	return false
+}
+
+func buildPlaywrightFormLoginEnv(ctx context.Context, proxy string) []string {
+	var env []string
+	if pb := strings.TrimSpace(os.Getenv("PLAYWRIGHT_BROWSERS_PATH")); pb != "" {
+		env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+pb)
+	}
+	if sd := strings.TrimSpace(config.SkillDir()); sd != "" {
+		env = append(env, "ARTEX_SKILL_DIR="+sd)
+	} else if sd := strings.TrimSpace(os.Getenv("ARTEX_SKILL_DIR")); sd != "" {
+		env = append(env, "ARTEX_SKILL_DIR="+sd)
+	}
+	var tid int64
+	if ctx != nil {
+		tid = RunInfoFrom(ctx).TaskID
+	}
+	if tid > 0 {
+		env = append(env, TaskScopedPythonEnv(tid)...)
+		if prof := GetTaskProgramProfile(tid); prof != nil && !prof.IsZero() {
+			if rawProf, err := json.Marshal(prof); err == nil {
+				env = append(env, "ARTEX_PROGRAM_PROFILE_JSON="+string(rawProf))
+			}
+		}
+	} else {
+		if pj := strings.TrimSpace(os.Getenv("ARTEX_PROGRAM_PROFILE_JSON")); pj != "" {
+			env = append(env, "ARTEX_PROGRAM_PROFILE_JSON="+pj)
+		}
+	}
+	allowInternal := playwrightAllowsInternalTargets(ctx)
+	if allowInternal {
+		if !hasEnvKey(env, "ARTEX_ALLOW_INTERNAL_TARGETS") {
+			env = append(env, "ARTEX_ALLOW_INTERNAL_TARGETS=1")
+		}
+		if !hasEnvKey(env, "ARTEX_PW_LOGIN_ALLOW_PRIVATE") {
+			env = append(env, "ARTEX_PW_LOGIN_ALLOW_PRIVATE=1")
+		}
+	}
+	if !allowInternal && !hasEnvKey(env, "ARTEX_STRICT_DNS") {
+		if config.Snapshot().Config.Sandbox.FailClosedDNS || strings.TrimSpace(os.Getenv("ARTEX_STRICT_DNS")) == "1" {
+			env = append(env, "ARTEX_STRICT_DNS=1")
+		}
+	}
+	if proxy != "" {
+		env = append(env, proxyEnv(proxy, "")...)
+	}
+	return env
+}
+
 // RunPlaywrightFormLogin executes universal headless Chromium form login through
 // sandbox.ActiveRunner() so JS-rendered SPAs, dynamic hidden fields, WAF JS challenges,
 // and 2-step login portals authenticate without per-site HTML hacks.
@@ -109,7 +204,13 @@ func RunPlaywrightFormLogin(ctx context.Context, req PlaywrightFormLoginRequest)
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := sandbox.ValidateExternalURL(ctx, req.LoginURL, false, true); err != nil {
+	validProxy, err := validatePlaywrightProxyURL(req.Proxy)
+	if err != nil {
+		return nil, err
+	}
+	req.Proxy = validProxy
+	blockPrivate := !playwrightAllowsInternalTargets(ctx)
+	if err := sandbox.ValidateExternalURL(ctx, req.LoginURL, false, blockPrivate); err != nil {
 		return nil, err
 	}
 	scriptPath := resolvePlaywrightFormLoginScript()
@@ -123,18 +224,12 @@ func RunPlaywrightFormLogin(ctx context.Context, req PlaywrightFormLoginRequest)
 	if err != nil {
 		return nil, err
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	execCtx, cancel := context.WithTimeout(ctx, time.Duration(req.TimeoutMS+10000)*time.Millisecond)
 	defer cancel()
 
-	var env []string
-	if pb := strings.TrimSpace(os.Getenv("PLAYWRIGHT_BROWSERS_PATH")); pb != "" {
-		env = append(env, "PLAYWRIGHT_BROWSERS_PATH="+pb)
-	}
+	env := buildPlaywrightFormLoginEnv(ctx, req.Proxy)
 	res, err := sandbox.ActiveRunner().Exec(execCtx, sandbox.ExecRequest{
-		Program: "python3",
+		Program: resolvePythonBin(),
 		Args:    []string{"-B", scriptPath},
 		Stdin:   stdinBytes,
 		Env:     env,

@@ -234,3 +234,43 @@ func TestPhase3_DimXSSAndCrossDomainChainBridge(t *testing.T) {
 		}
 	}
 }
+
+func TestCRSRuntimeCloseHooksAndPausedCrashFallback(t *testing.T) {
+	const taskID int64 = 99015
+	var hookCalledWith int64
+	RegisterCRSCloseHook(func(id int64) {
+		if id == taskID {
+			hookCalledWith = id
+		}
+	})
+
+	// CloseTaskCRSRuntime must invoke close hooks even if no CRSRuntime was created.
+	CloseTaskCRSRuntime(taskID)
+	if hookCalledWith != taskID {
+		t.Fatalf("expected close hook invoked with %d, got %d", taskID, hookCalledWith)
+	}
+
+	// Paused runtime must skip ingestCrashAsync before RegisterCrash; unpaused fallback registers in CrashBucketRegistry.
+	rt := GetTaskCRSRuntime(taskID, nil)
+	t.Cleanup(func() { CloseTaskCRSRuntime(taskID) })
+	TaskCrashRegistry(taskID).Reset()
+
+	rt.paused.Store(true)
+	rt.ingestCrashAsync("s1", FuzzCrash{CrashType: "heap-buffer-overflow", FaultAddress: "0xdeadbeef"})
+	if len(TaskCrashRegistry(taskID).GetClusters()) != 0 {
+		t.Fatalf("paused runtime must not register crash clusters")
+	}
+
+	rt.paused.Store(false)
+	rt.ensureCrashWorkers()
+	rt.crashQueue <- fuzzCrashJob{sessionID: "s1", crash: FuzzCrash{CrashType: "heap-use-after-free", FaultAddress: "0xbadc0de"}}
+	rt.Close()
+
+	// Also verify direct fallback registration populates CrashBucketRegistry when RegisterCrash cannot run.
+	reg := TaskCrashRegistry(taskID)
+	reg.Reset()
+	cl, isNew := registerFallbackCrashCluster(reg, FuzzCrash{CrashType: "stack-overflow", FaultAddress: "0x1234", CrashInputPath: ""})
+	if !isNew || cl == nil || len(reg.GetClusters()) != 1 {
+		t.Fatalf("expected fallback crash cluster registered in CrashBucketRegistry, isNew=%v cl=%+v", isNew, cl)
+	}
+}

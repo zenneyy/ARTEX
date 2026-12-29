@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -298,9 +299,12 @@ func variantCandidates(taskID int64, rootDomain string, simhash int64, techs []s
 	if rootDomain != "" && simhash != 0 && SimilarEndpointsFn != nil {
 		if list, err := SimilarEndpointsFn(taskID, rootDomain, simhash, srcAssetID, capMax); err == nil {
 			for _, a := range list {
-				if a.ID != 0 && !seen[a.ID] {
+				if a.ID != 0 && a.ID != srcAssetID && !seen[a.ID] {
 					seen[a.ID] = true
 					cands = append(cands, variantCandidate{asset: a, kind: "endpoint_simhash"})
+					if len(cands) >= capMax {
+						break
+					}
 				}
 			}
 		}
@@ -308,9 +312,12 @@ func variantCandidates(taskID int64, rootDomain string, simhash int64, techs []s
 	if len(cands) < capMax && len(techs) > 0 && SimilarTechEndpointsFn != nil {
 		if list, err := SimilarTechEndpointsFn(taskID, techs, srcAssetID, capMax-len(cands)); err == nil {
 			for _, a := range list {
-				if a.ID != 0 && !seen[a.ID] {
+				if a.ID != 0 && a.ID != srcAssetID && !seen[a.ID] {
 					seen[a.ID] = true
 					cands = append(cands, variantCandidate{asset: a, kind: "tech_stack"})
+					if len(cands) >= capMax {
+						break
+					}
 				}
 			}
 		}
@@ -356,6 +363,11 @@ func DispatchVariantIntentsWithLedger(ts *ToolSet, vulnClass, severity, evidence
 	}
 	findingID := findingNodeID
 	rootDomain, simhash, techs, _, srcAssetID, ok := FindingAssetInfoFn(findingID)
+	if (!ok || srcAssetID == 0) && len(assetIDs) > 0 && assetIDs[0] > 0 && TaskRootAndTechsFn != nil && ts.taskID > 0 {
+		srcAssetID = assetIDs[0]
+		rootDomain, techs = TaskRootAndTechsFn(ts.taskID)
+		ok = rootDomain != "" || len(techs) > 0
+	}
 	if !ok || srcAssetID == 0 {
 		return 0, ""
 	}
@@ -393,18 +405,22 @@ func DispatchVariantIntentsWithLedger(ts *ToolSet, vulnClass, severity, evidence
 			hypothesis = "同 root_domain 下结构同模式的端点大概率复用同一实现，存在同漏洞变体"
 			criteria = verifierHint + " 在该端点输出 pass 验证标记（同漏洞类同探针），或确认该端点实现不同/已修复并写回 fact"
 		}
+		var parentIDs []json.RawMessage
+		if findingNodeID > 0 {
+			parentIDs = []json.RawMessage{json.RawMessage(strconv.FormatInt(findingNodeID, 10))}
+		}
 		item := intentItem{
 			Summary:         summary,
 			Dimension:       inferDimension(vulnClass + " " + summary),
 			Priority:        6,
 			AssetIDs:        []json.RawMessage{json.RawMessage(strconv.FormatInt(cand.ID, 10))},
-			ParentIDs:       []json.RawMessage{json.RawMessage(strconv.FormatInt(findingNodeID, 10))},
+			ParentIDs:       parentIDs,
 			Hypothesis:      hypothesis,
 			SuccessCriteria: criteria,
 		}
 		if nid, err := ts.addOneIntent(item); err == nil && nid > 0 {
 			dispatched++
-			if ts.ts != nil {
+			if ts.ts != nil && findingNodeID > 0 {
 				_ = ts.ts.Link(findingNodeID, "variant_of", nid)
 			}
 			notes += " 变体意图 #" + strconv.FormatInt(nid, 10) + " → " + label + "（" + kind + "）。"
@@ -462,8 +478,12 @@ func renderPlaybookPriorities(taskID int64) string {
 
 // clipStrVariant 截断文案（经验层内部用，避免与 db 层重名）。
 func clipStrVariant(s string, n int) string {
-	if len(s) > n {
-		return s[:n] + "…"
+	if n <= 0 {
+		return ""
 	}
-	return s
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	runes := []rune(s)
+	return string(runes[:n]) + "…"
 }

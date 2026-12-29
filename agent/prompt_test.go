@@ -80,3 +80,51 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 		t.Fatalf("worker without proxy must NOT inject trafficTool: %q", noProxy)
 	}
 }
+
+func TestDynamicOpsTailsSkillCatalogAndVerificationDepth(t *testing.T) {
+	t.Cleanup(func() { SetRuntimeConfig(nil) })
+	t.Setenv("ARTEX_UNLIMITED_MODE", "1")
+	t.Setenv("ARTEX_STEALTH_MODE", "off")
+	t.Setenv("ARTEX_ALLOW_INTERNAL_TARGETS", "1")
+
+	scannerText := renderScannerFirstGuidance(TailOptions{})
+	opsecText := renderToolOpsecGuidance(TailOptions{})
+	for _, stale := range []string{"ffuf -t 5 -rate 30", "--delay 200ms", "默认 120 秒、最大 600 秒", "≤5 组默认口令"} {
+		if strings.Contains(scannerText, stale) || strings.Contains(opsecText, stale) {
+			t.Fatalf("unexpected stale hardcoded cap %q in stealth=off/lab/unlimited tails", stale)
+		}
+	}
+
+	skillText := renderSkillRoutingGuidance()
+	for _, want := range []string{`Skill("web-attack-methods")`, `Skill("cairn-ooda-hunting")`, `Skill("ai-llm-app-attack")`, "CWE-"} {
+		if !strings.Contains(skillText, want) {
+			t.Fatalf("dynamic skill routing missing %q", want)
+		}
+	}
+
+	matrixText := renderCoverageMatrixPlannerGuidance(TailOptions{
+		ExploitationMode: "maximum_destructive",
+		TargetSurfaces:   []string{"api", "k8s"},
+	})
+	for _, want := range []string{"H2.CL", "缓存投毒", "DOM Clobbering", "GraphQL", "IMDS", "maximum_destructive"} {
+		if !strings.Contains(matrixText, want) {
+			t.Fatalf("dynamic coverage matrix missing %q", want)
+		}
+	}
+
+	impactMax := renderImpactVerificationGuidance(TailOptions{
+		ExploitationMode: "maximum_destructive",
+		PostExPosture:    PostExFullAuthorized,
+	})
+	if strings.Contains(impactMax, "只读，不进一步利用内网") {
+		t.Fatalf("maximum_destructive impact guidance must allow SSRF pivoting and post-ex chaining")
+	}
+	if !strings.Contains(impactMax, "post_exploit_handoff") || !strings.Contains(impactMax, "web_pivot_cloud_ssrf") {
+		t.Fatalf("maximum_destructive impact guidance missing pivot/post-ex directives")
+	}
+
+	seeds := BuiltinPromptSeeds()
+	if seeds["reporter"] == "" || seeds["retester"] == "" {
+		t.Fatalf("BuiltinPromptSeeds missing reporter or retester seed")
+	}
+}

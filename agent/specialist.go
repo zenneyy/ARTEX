@@ -178,6 +178,14 @@ const payloadCrafterTmpl = `你是一个网络安全平台与自主网络推理�
 
 // AllSpecialists returns the complete profile catalog for all CRS specialist agents.
 func AllSpecialists() map[SpecialistRole]SpecialistProfile {
+	out := make(map[SpecialistRole]SpecialistProfile, len(compiledSpecialistByRole))
+	for r, sp := range compiledSpecialistByRole {
+		out[r] = cloneSpecialistProfile(sp)
+	}
+	return out
+}
+
+func buildSpecialistsCatalog() map[SpecialistRole]SpecialistProfile {
 	catalog := map[SpecialistRole]SpecialistProfile{
 		RoleRecon: {
 			Role:        RoleRecon,
@@ -497,12 +505,12 @@ func AllSpecialists() map[SpecialistRole]SpecialistProfile {
 			},
 		},
 		RoleGeneral: {
-			Role:        RoleGeneral,
-			Name:        "Generalist Security Specialist",
-			AgentKey:    "worker",
-			Description: "Full-capability general penetration testing and vulnerability exploration worker.",
-			DefaultTmpl: workerDefaultTmpl,
-			Keywords:    nil,
+			Role:             RoleGeneral,
+			Name:             "Generalist Security Specialist",
+			AgentKey:         "worker",
+			Description:      "Full-capability general penetration testing and vulnerability exploration worker.",
+			DefaultTmpl:      workerDefaultTmpl,
+			Keywords:         nil,
 			AllowedToolNames: nil, // nil indicates full WorkerTools() union
 		},
 	}
@@ -576,7 +584,74 @@ var specialistExtensionToolKeys = []string{
 // RegisteredSpecialistsOrdered returns canonical non-general specialist profiles
 // in deterministic priority order for routing, catalog seeding, and schema rendering.
 func RegisteredSpecialistsOrdered() []SpecialistProfile {
-	all := AllSpecialists()
+	out := make([]SpecialistProfile, len(compiledOrderedSpecialists))
+	for i, sp := range compiledOrderedSpecialists {
+		out[i] = cloneSpecialistProfile(sp)
+	}
+	return out
+}
+
+// SpecialistAgentKeys returns all specialized worker agent keys (excluding base "worker")
+// derived from RegisteredSpecialistsOrdered().
+func SpecialistAgentKeys() []string {
+	return append([]string(nil), compiledSpecialistAgentKeys...)
+}
+
+// IsWorkerAgentKey returns true for base "worker" and any registered specialist worker_* key.
+func IsWorkerAgentKey(agentKey string) bool {
+	return compiledWorkerAgentKeySet[agentKey]
+}
+
+// FormatSpecialistSchemaDescription builds the dynamic add_intent specialist enum summary.
+func FormatSpecialistSchemaDescription() string {
+	var parts []string
+	for _, sp := range compiledOrderedSpecialists {
+		parts = append(parts, string(sp.Role))
+	}
+	parts = append(parts, string(RoleGeneral))
+	return "[可选] 指定执行本意图的 CRS 专家角色：" + strings.Join(parts, " | ") + "。留空则由系统智能启发式自动路由。"
+}
+
+// BuiltinSpecialistPromptSeeds returns the map of worker_* agent keys to default prompt templates.
+func BuiltinSpecialistPromptSeeds() map[string]string {
+	out := make(map[string]string, len(compiledOrderedSpecialists))
+	for _, sp := range compiledOrderedSpecialists {
+		out[sp.AgentKey] = sp.DefaultTmpl
+	}
+	return out
+}
+
+type kwMatchMode uint8
+
+const (
+	kwNonASCII kwMatchMode = iota
+	kwPhrase
+	kwShortWord
+	kwLongWord
+)
+
+type compiledKeywordRule struct {
+	kw   string
+	mode kwMatchMode
+}
+
+type compiledRoleScorer struct {
+	role  SpecialistRole
+	rules []compiledKeywordRule
+}
+
+var (
+	compiledOrderedSpecialists  []SpecialistProfile
+	compiledSpecialistByRole    map[SpecialistRole]SpecialistProfile
+	compiledSpecialistAgentKeys []string
+	compiledWorkerAgentKeySet   map[string]bool
+	compiledSpecialistScorers   []compiledRoleScorer
+)
+
+func init() {
+	catalog := buildSpecialistsCatalog()
+	compiledSpecialistByRole = catalog
+
 	order := []SpecialistRole{
 		RoleRecon,
 		RoleStaticResearch,
@@ -588,63 +663,83 @@ func RegisteredSpecialistsOrdered() []SpecialistProfile {
 		RoleExtensionAuditor,
 		RoleExploitArchitect,
 	}
-	out := make([]SpecialistProfile, 0, len(order))
+	compiledOrderedSpecialists = make([]SpecialistProfile, 0, len(order))
+	compiledSpecialistAgentKeys = make([]string, 0, len(order))
+	compiledWorkerAgentKeySet = make(map[string]bool, len(order)+1)
+	compiledWorkerAgentKeySet["worker"] = true
+
 	for _, r := range order {
-		if sp, ok := all[r]; ok {
-			out = append(out, sp)
+		if sp, ok := catalog[r]; ok {
+			compiledOrderedSpecialists = append(compiledOrderedSpecialists, sp)
+			compiledSpecialistAgentKeys = append(compiledSpecialistAgentKeys, sp.AgentKey)
+			compiledWorkerAgentKeySet[sp.AgentKey] = true
 		}
 	}
-	return out
+
+	scorerOrder := []SpecialistRole{
+		RoleFuzzer,
+		RoleDebuggerTriage,
+		RoleBypassSpecialist,
+		RolePayloadCrafter,
+		RoleChaining,
+		RoleExtensionAuditor,
+		RoleExploitArchitect,
+		RoleStaticResearch,
+		RoleRecon,
+	}
+	compiledSpecialistScorers = make([]compiledRoleScorer, 0, len(scorerOrder))
+	for _, role := range scorerOrder {
+		prof := catalog[role]
+		rules := make([]compiledKeywordRule, 0, len(prof.Keywords))
+		for _, rawKW := range prof.Keywords {
+			kw := strings.ToLower(rawKW)
+			if kw == "" {
+				continue
+			}
+			rules = append(rules, compileKeywordRule(kw))
+		}
+		compiledSpecialistScorers = append(compiledSpecialistScorers, compiledRoleScorer{
+			role:  role,
+			rules: rules,
+		})
+	}
 }
 
-// SpecialistAgentKeys returns all specialized worker agent keys (excluding base "worker")
-// derived from RegisteredSpecialistsOrdered().
-func SpecialistAgentKeys() []string {
-	list := RegisteredSpecialistsOrdered()
-	out := make([]string, 0, len(list))
-	for _, sp := range list {
-		out = append(out, sp.AgentKey)
-	}
-	return out
-}
-
-// IsWorkerAgentKey returns true for base "worker" and any registered specialist worker_* key.
-func IsWorkerAgentKey(agentKey string) bool {
-	if agentKey == "worker" {
-		return true
-	}
-	for _, ak := range SpecialistAgentKeys() {
-		if ak == agentKey {
-			return true
+func compileKeywordRule(kw string) compiledKeywordRule {
+	isASCII := true
+	for i := 0; i < len(kw); i++ {
+		if kw[i] >= 128 {
+			isASCII = false
+			break
 		}
 	}
-	return false
+	if !isASCII {
+		return compiledKeywordRule{kw: kw, mode: kwNonASCII}
+	}
+	if strings.ContainsAny(kw, " _-") {
+		return compiledKeywordRule{kw: kw, mode: kwPhrase}
+	}
+	if len(kw) <= 4 {
+		return compiledKeywordRule{kw: kw, mode: kwShortWord}
+	}
+	return compiledKeywordRule{kw: kw, mode: kwLongWord}
 }
 
-// FormatSpecialistSchemaDescription builds the dynamic add_intent specialist enum summary.
-func FormatSpecialistSchemaDescription() string {
-	var parts []string
-	for _, sp := range RegisteredSpecialistsOrdered() {
-		parts = append(parts, string(sp.Role))
+func cloneSpecialistProfile(sp SpecialistProfile) SpecialistProfile {
+	cp := sp
+	if sp.Keywords != nil {
+		cp.Keywords = append([]string(nil), sp.Keywords...)
 	}
-	parts = append(parts, string(RoleGeneral))
-	return "[可选] 指定执行本意图的 CRS 专家角色：" + strings.Join(parts, " | ") + "。留空则由系统智能启发式自动路由。"
-}
-
-// BuiltinSpecialistPromptSeeds returns the map of worker_* agent keys to default prompt templates.
-func BuiltinSpecialistPromptSeeds() map[string]string {
-	list := RegisteredSpecialistsOrdered()
-	out := make(map[string]string, len(list))
-	for _, sp := range list {
-		out[sp.AgentKey] = sp.DefaultTmpl
+	if sp.AllowedToolNames != nil {
+		cp.AllowedToolNames = append([]string(nil), sp.AllowedToolNames...)
 	}
-	return out
+	return cp
 }
 
 // ResolveSpecialist determines which specialist persona should handle an intent.
 // Precedence:
 //  1. Explicit "specialist" string in intent.Payload JSON.
-//  2. Heuristic keyword matching on the intent summary and payload text.
+//  2. Heuristic keyword matching via pre-compiled scorers on the intent summary and payload text.
 //  3. Default to RoleGeneral.
 func ResolveSpecialist(intent *db.Node) SpecialistRole {
 	if intent == nil || len(intent.Payload) == 0 {
@@ -679,54 +774,30 @@ func ResolveSpecialist(intent *db.Node) SpecialistRole {
 			}
 		}
 
-		// 2. Bilingual multi-field keyword heuristic classification
-		var textParts []string
+		// 2. Bilingual multi-field keyword heuristic classification using pre-compiled scorers
+		var textParts [5]string
+		nParts := 0
 		for _, field := range []string{"summary", "hypothesis", "success_criteria", "dimension", "goal"} {
 			if s, ok := payload[field].(string); ok && strings.TrimSpace(s) != "" {
-				textParts = append(textParts, s)
+				textParts[nParts] = s
+				nParts++
 			}
 		}
-		summaryLower := strings.ToLower(strings.Join(textParts, " "))
-
-		// Check against specialist keyword lists in prioritized order
-		specialists := AllSpecialists()
-
-		// Heuristic checks with weighted phrase/word-boundary scoring so generic short words
-		// (e.g. "path", "dir") inside unrelated prose do not hijack specialist routing.
-		type checkOrder struct {
-			role  SpecialistRole
-			score int
+		if nParts == 0 {
+			return RoleGeneral
 		}
-		var scores []checkOrder
+		summaryLower := strings.ToLower(strings.Join(textParts[:nParts], " "))
 
-		for _, role := range []SpecialistRole{
-			RoleFuzzer,
-			RoleDebuggerTriage,
-			RoleBypassSpecialist,
-			RolePayloadCrafter,
-			RoleChaining,
-			RoleExtensionAuditor,
-			RoleExploitArchitect,
-			RoleStaticResearch,
-			RoleRecon,
-		} {
-			prof := specialists[role]
-			score := 0
-			for _, kw := range prof.Keywords {
-				score += scoreSpecialistKeyword(summaryLower, kw)
-			}
-			if score > 0 {
-				scores = append(scores, checkOrder{role: role, score: score})
-			}
-		}
-
-		// Pick highest weighted specialist
 		bestRole := RoleGeneral
 		maxScore := 0
-		for _, sc := range scores {
-			if sc.score > maxScore {
-				maxScore = sc.score
-				bestRole = sc.role
+		for _, scorer := range compiledSpecialistScorers {
+			score := 0
+			for _, rule := range scorer.rules {
+				score += scoreCompiledKeyword(summaryLower, rule)
+			}
+			if score > maxScore {
+				maxScore = score
+				bestRole = scorer.role
 			}
 		}
 		if maxScore > 0 {
@@ -759,43 +830,39 @@ func containsWordBounded(text, kw string) bool {
 	}
 }
 
-func scoreSpecialistKeyword(summaryLower, kw string) int {
-	if kw == "" {
-		return 0
-	}
-	hasSpaceOrUnder := strings.ContainsAny(kw, " _-")
-	isASCII := true
-	for i := 0; i < len(kw); i++ {
-		if kw[i] >= 128 {
-			isASCII = false
-			break
-		}
-	}
-	if !isASCII {
-		if strings.Contains(summaryLower, kw) {
+func scoreCompiledKeyword(summaryLower string, rule compiledKeywordRule) int {
+	switch rule.mode {
+	case kwNonASCII:
+		if strings.Contains(summaryLower, rule.kw) {
 			return 2
 		}
 		return 0
-	}
-	if hasSpaceOrUnder {
-		if strings.Contains(summaryLower, kw) {
+	case kwPhrase:
+		if strings.Contains(summaryLower, rule.kw) {
 			return 3
 		}
 		return 0
-	}
-	if len(kw) <= 4 {
-		if containsWordBounded(summaryLower, kw) {
+	case kwShortWord:
+		if containsWordBounded(summaryLower, rule.kw) {
+			return 1
+		}
+		return 0
+	default:
+		if containsWordBounded(summaryLower, rule.kw) {
+			return 2
+		}
+		if strings.Contains(summaryLower, rule.kw) {
 			return 1
 		}
 		return 0
 	}
-	if containsWordBounded(summaryLower, kw) {
-		return 2
+}
+
+func scoreSpecialistKeyword(summaryLower, kw string) int {
+	if kw == "" {
+		return 0
 	}
-	if strings.Contains(summaryLower, kw) {
-		return 1
-	}
-	return 0
+	return scoreCompiledKeyword(summaryLower, compileKeywordRule(strings.ToLower(kw)))
 }
 
 // SpecialistSystem renders the complete system prompt for a specialized worker.
@@ -805,10 +872,9 @@ func SpecialistSystem(role SpecialistRole, proxyAddr, caCert, dataDir, runDir st
 
 // SpecialistSystemWith renders the complete system prompt for a specialized worker with an optional profile prompt overlay.
 func SpecialistSystemWith(role SpecialistRole, proxyAddr, caCert, dataDir, runDir string, pp ProfilePrompt) string {
-	specialists := AllSpecialists()
-	profile, ok := specialists[role]
+	profile, ok := compiledSpecialistByRole[role]
 	if !ok {
-		profile = specialists[RoleGeneral]
+		profile = compiledSpecialistByRole[RoleGeneral]
 	}
 
 	out, _ := RuntimeSystem(profile.AgentKey, profile.DefaultTmpl, WorkerVars{

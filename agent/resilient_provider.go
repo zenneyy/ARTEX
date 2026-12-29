@@ -230,10 +230,16 @@ func IsThinkingRejectedError(err error) bool {
 		"requires adaptive thinking",
 		"is not allowed (2013)",
 		"invalid params (2013)",
-		"2013)",
 	} {
 		if strings.Contains(s, exact) {
 			return true
+		}
+	}
+	if strings.Contains(s, "(2013)") {
+		for _, kw := range []string{"thinking", "reasoning", "budget_tokens", "adaptive", "invalid params", "not allowed", "unsupported"} {
+			if strings.Contains(s, kw) {
+				return true
+			}
 		}
 	}
 	// Match client parameter rejections cleanly (HTTP 400/422 or bad request text)

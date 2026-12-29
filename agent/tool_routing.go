@@ -33,16 +33,26 @@ var versatileExplorationTools = map[string]bool{
 	"http_probe":                    true,
 	"Bash":                          true,
 	"forge_concolic_solve_path":     true,
+	"forge_verify_chain_pov":        true,
 	"validate_finding":              true,
 	"bypass_probe_oracle":           true,
+	"payload_craft_adaptive":        true,
 	"fuzz_param":                    true,
 	"web_rscan":                     true,
+	"web_crawl_spa":                 true,
+	"web_test_auth_matrix":          true,
+	"web_test_race_condition":       true,
 	"web_burp_send_intruder":        true,
 	"web_burp_intruder_run":         true,
 	"mobile_dynamic_crawl_and_fuzz": true,
 	"api_fuzz_inject_seed":          true,
 	"cli_run_adapted":               true,
+	"patch_execute_loop":            true,
+	"cloud_audit_surface":           true,
+	"k8s_surface_audit":             true,
+	"ext_dynamic_probe":             true,
 }
+
 // toolRoutingBlock renders the dimension-scoped tool history. Empty when there
 // are fewer than two tools or fewer than 8 total uses (not enough signal).
 func toolRoutingBlock(ts *db.ExplorationStore, intent *db.Node, limit int) string {

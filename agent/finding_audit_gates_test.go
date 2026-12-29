@@ -58,4 +58,34 @@ func TestEvaluateProofConsistency_IDORSensitivityAndEnumerabilityGates(t *testin
 	if rep3.Verdict != "pass" {
 		t.Fatalf("expected genuine multi-ID PII IDOR to pass audit, got %q (%v)", rep3.Verdict, rep3.Reasons)
 	}
+
+	// Case 4: Calendar/ISO date paths (/2026/09/10 or 2026-09-10) must NOT count as multiple object IDs.
+	datePathSingleID := findingAuditCandidate{
+		VulnClass:      "IDOR",
+		Name:           "Single-ID Draft IDOR with date path",
+		Severity:       "medium",
+		TaxonomyEntry:  "Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > View Sensitive Information(Iterable Object Identifiers) [variant]",
+		Summary:        "Accessed draft email on 2026-09-10.",
+		Evidence:       `GET /archive/2026/09/10/draft?draft_id=44 HTTP/1.1 -> 200 OK {"email":"victim@example.com"}`,
+		ProgramProfile: pp,
+	}
+	rep4 := evaluateFindingCandidate(datePathSingleID, nil)
+	if rep4.Verdict != "needs_verification" {
+		t.Fatalf("expected date path /2026/09/10 not to satisfy multi-ID Iterable check, got %q (%v)", rep4.Verdict, rep4.Reasons)
+	}
+
+	// Case 5: Date path alongside two genuine distinct object IDs still passes.
+	datePathMultiID := findingAuditCandidate{
+		VulnClass:      "IDOR",
+		Name:           "Multi-ID Draft IDOR with date prefix",
+		Severity:       "medium",
+		TaxonomyEntry:  "Broken Access Control (BAC) > Insecure Direct Object References (IDOR) > View Sensitive Information(Iterable Object Identifiers) [variant]",
+		Summary:        "Account A reads Account B drafts on 2026-09-10.",
+		Evidence:       `GET /archive/2026/09/10/draft?draft_id=44 -> 200 OK {"email":"a@example.com"}; GET /archive/2026/09/10/draft?draft_id=45 -> 200 OK {"email":"b@example.com"}`,
+		ProgramProfile: pp,
+	}
+	rep5 := evaluateFindingCandidate(datePathMultiID, nil)
+	if rep5.Verdict != "pass" {
+		t.Fatalf("expected date path + 2 real IDs to pass audit, got %q (%v)", rep5.Verdict, rep5.Reasons)
+	}
 }

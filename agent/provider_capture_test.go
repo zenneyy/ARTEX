@@ -123,3 +123,48 @@ func TestRoundTripWithoutCaptureIsUnchanged(t *testing.T) {
 		t.Fatalf("body=%q", got)
 	}
 }
+
+func TestRoundTripWithoutCaptureSkipsExtraBodySnapshotAndClipBodyUTF8(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+
+	client, err := quotaAwareHTTPClient("", "")
+	if err != nil {
+		t.Fatalf("client: %v", err)
+	}
+	req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(`{"hello":"world"}`))
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	getBodyCalls := 0
+	origGetBody := req.GetBody
+	req.GetBody = func() (io.ReadCloser, error) {
+		getBodyCalls++
+		return origGetBody()
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	// rewriteWireImages reads GetBody once; with capture off, requestBodySnapshot must NOT run.
+	if getBodyCalls != 1 {
+		t.Fatalf("expected GetBody called once (rewriteWireImages only), got %d", getBodyCalls)
+	}
+
+	// clipBody must never split a 3-byte Chinese rune at byte 4096.
+	longUTF8 := strings.Repeat("中", 2000)
+	clipped := clipBody(longUTF8)
+	if !strings.Contains(clipped, "…(截断") {
+		t.Fatalf("expected truncated clipBody output")
+	}
+	for i, r := range clipped {
+		if r == '\uFFFD' {
+			t.Fatalf("clipBody produced invalid UTF-8 rune at byte %d", i)
+		}
+	}
+}

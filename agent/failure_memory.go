@@ -69,12 +69,12 @@ type HostIntelligenceEntry struct {
 
 // HostIntelligenceSummary aggregates host-specific bypass knowledge for immediate injection.
 type HostIntelligenceSummary struct {
-	Host               string          `json:"host"`
-	KnownWAF           string          `json:"known_waf,omitempty"`
-	ConsecutiveBlocks  int             `json:"consecutive_blocks"`
-	WinningBypasses    []WinningBypass `json:"winning_bypasses,omitempty"`
-	SuppressedVectors  []string        `json:"suppressed_vectors,omitempty"`
-	ActiveDirectives   []string        `json:"active_directives,omitempty"`
+	Host              string          `json:"host"`
+	KnownWAF          string          `json:"known_waf,omitempty"`
+	ConsecutiveBlocks int             `json:"consecutive_blocks"`
+	WinningBypasses   []WinningBypass `json:"winning_bypasses,omitempty"`
+	SuppressedVectors []string        `json:"suppressed_vectors,omitempty"`
+	ActiveDirectives  []string        `json:"active_directives,omitempty"`
 }
 
 func failureIntelKey(host, waf, ep, tool string, cls FailureClass) string {
@@ -255,17 +255,29 @@ func (tb *TaskBlackboard) WarmTransferForHost(ctx context.Context, host, wafVend
 		tb.mu.Unlock()
 		return
 	}
+	if tb.warmTransferInFlight == nil {
+		tb.warmTransferInFlight = make(map[string]bool)
+	}
+	if tb.warmTransferInFlight[cacheKey] {
+		tb.mu.Unlock()
+		return
+	}
+	tb.warmTransferInFlight[cacheKey] = true
 	tb.mu.Unlock()
 
 	qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	priorRows, err := fs.ListByHostOrWAF(qctx, h, w, tb.taskID, 48)
 	if err != nil {
+		tb.mu.Lock()
+		delete(tb.warmTransferInFlight, cacheKey)
+		tb.mu.Unlock()
 		return
 	}
 
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
+	delete(tb.warmTransferInFlight, cacheKey)
 	if tb.warmTransferKeys == nil {
 		tb.warmTransferKeys = make(map[string]bool)
 	}
@@ -423,7 +435,7 @@ func (tb *TaskBlackboard) RecordAttemptOutcome(o AttemptOutcome) {
 		if o.ErrorSample != "" {
 			sample := o.ErrorSample
 			if len(sample) > 512 {
-				sample = sample[:512]
+				sample = truncateUTF8Bytes(sample, 512)
 			}
 			entry.LastErrorSample = sample
 		}
@@ -467,9 +479,11 @@ func (tb *TaskBlackboard) RecordAttemptOutcome(o AttemptOutcome) {
 	tb.mu.Unlock()
 
 	if fs != nil && persistRec != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = fs.UpsertRecord(ctx, *persistRec)
-		cancel()
+		go func(store *db.FailureIntelligenceStore, rec db.FailureIntelligenceRecord) {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = store.UpsertRecord(ctx, rec)
+		}(fs, *persistRec)
 	}
 	if o.Success && host != "" && tb.taskID > 0 {
 		if rt := PeekTaskCRSRuntime(tb.taskID); rt != nil {
@@ -477,8 +491,28 @@ func (tb *TaskBlackboard) RecordAttemptOutcome(o AttemptOutcome) {
 		}
 	}
 	if !o.Success && (host != "" || waf != "") {
-		tb.WarmTransferForHost(context.Background(), host, waf)
+		tb.warmTransferForHostAsync(host, waf)
 	}
+}
+
+func (tb *TaskBlackboard) warmTransferForHostAsync(host, wafVendor string) {
+	if tb == nil {
+		return
+	}
+	h := strings.ToLower(strings.TrimSpace(host))
+	w := strings.ToLower(strings.TrimSpace(wafVendor))
+	if h == "" && w == "" {
+		return
+	}
+	cacheKey := h + "|" + w
+	tb.mu.RLock()
+	hasStore := tb.failureStore != nil
+	done := tb.warmTransferKeys[cacheKey] || tb.warmTransferInFlight[cacheKey]
+	tb.mu.RUnlock()
+	if !hasStore || done {
+		return
+	}
+	go tb.WarmTransferForHost(context.Background(), h, w)
 }
 
 // LatestFailureClassForHost returns the most recently observed non-empty failure class on host
@@ -573,7 +607,7 @@ func (tb *TaskBlackboard) QueryHostIntelligence(host, endpoint string) HostIntel
 	wantHost := strings.ToLower(strings.TrimSpace(host))
 	wantEP := strings.TrimSpace(endpoint)
 	if wantHost != "" {
-		tb.WarmTransferForHost(context.Background(), wantHost, "")
+		tb.warmTransferForHostAsync(wantHost, "")
 	}
 
 	tb.mu.RLock()

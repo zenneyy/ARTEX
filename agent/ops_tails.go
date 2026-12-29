@@ -1,4 +1,20 @@
-﻿package agent
+package agent
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/db"
+	"gopkg.in/yaml.v3"
+)
 
 const blackboardPlannerGuidance = `
 
@@ -7,49 +23,183 @@ const blackboardPlannerGuidance = `
 - **Summary（默认随 Index 注入）**：最新 8 条事实/漏洞、open/running 窗口、覆盖缺口。**这是窗口、不是全量**。
 - **Raw（按需）**：node_detail(id) 看完整证据；list_facts / list_findings 翻更早的记录；expand_digest(id) 展开冷区。摘要里没看到的旧事实不代表不存在——做"是否已覆盖/是否已试过"判断前先翻页确认。`
 
-// 作业硬尾巴（v0.4.63）：
-// 代码注入到 worker/planner 系统提示末尾，不随 UI 改词消失。
-//
-// 现网复盘：装好的扫描器（ffuf/gobuster/nuclei/sqlmap + SecLists）在提示词里从没
-// 被点名，弱模型只会 curl 首页/读 JS；planner 的覆盖矩阵只写在框架里、不逐类对照，
-// 派单就集中在它熟悉的几类。这里把「什么时候用哪个扫描器、字典在哪、命令长什么样」
-// 与「漏洞类覆盖清单」写成不可编辑的硬尾巴。
+type scanTailParams struct {
+	bashDefaultSec int
+	bashMaxSec     int
+	bashUnlimited  bool
+	isStealth      bool
+	stealthMode    string
+	isPrivateLab   bool
+	isUnlimited    bool
+	expMode        string
+	effRPS         int
+	ffufThreads    int
+	gobusterDelay  int
+	nucleiRateFlag string
+	ffufRateFlag   string
+	sqlmapLevel    int
+	sqlmapRisk     int
+	sqlmapThreads  int
+	authPassLimit  string
+	jitterRange    string
+}
 
-// scannerFirstGuidance 是 worker 的「先扫后验」硬尾巴（永远生效）。
-// 用 var 而不是 const：工具 UA 纪律要求模板里带上平台统一 UA（DefaultTargetUserAgent），
-// 与 http_request/session_login 默认值同源，防止「UA 与其他通道矛盾」的次生指纹。
-var scannerFirstGuidance = `
-【前台超时纪律（先读这段再开扫描；踩坑教训）】
-- **Bash 前台默认 120 秒、最大 600 秒**：raft-medium 这类 3 万行字典按 -rate 30 要跑
-  17 分钟以上，前台必然被掐——**被超时掐断的扫描只完成了 2–3%，拿着碎片结果写
-  「无命中」是本平台实测最大的产出杀手**。
-- **预计超过 90 秒的扫描一律 job_start 后台跑**（目录爆破全量字典 / 全量 nuclei /
-  sqlmap blind 注入 / 大范围端口扫描），用 job_status 轮询、job_output 取结果，
-  **轮询到进程终态再下结论**；run 结束后作业进程继续跑，不随意图结束被回收。
-- **先用小字典快速过一遍**（raft-small / 按技术栈裁剪的字典）有信号再扩全量；
-  不要一上来就拉 30k+ 大字典。
-- 前台只放交互式探测与 ≤60 秒能完成的验证。
+func resolveScanTailParams(o TailOptions) scanTailParams {
+	capProf, progProf, mode, _ := resolveTailContext(o)
+	defDur, maxDur := EffectiveBashTimeouts()
+	var bountyLab bool
+	if o.TaskID > 0 {
+		pol, _ := GetTaskBountySnapshot(o.TaskID)
+		bountyLab = pol.AllowPrivateLab
+	}
+	isPrivateLab := config.AllowInternalTargets() || bountyLab || (progProf != nil && strings.EqualFold(progProf.Platform, "internal"))
+	hasProgRPS := progProf != nil && progProf.RPS > 0
+
+	p := scanTailParams{
+		bashDefaultSec: int(defDur.Seconds()),
+		bashMaxSec:     int(maxDur.Seconds()),
+		bashUnlimited:  defDur <= 0 || maxDur <= 0,
+		isStealth:      capProf.StealthMode != "" && capProf.StealthMode != db.StealthOff,
+		stealthMode:    capProf.StealthMode,
+		isPrivateLab:   isPrivateLab,
+		isUnlimited:    capProf.IsUnlimited,
+		expMode:        mode,
+	}
+	if p.stealthMode == "" {
+		p.stealthMode = db.StealthOff
+	}
+
+	switch {
+	case p.isStealth:
+		rps := capProf.StealthMaxRPS
+		if hasProgRPS && progProf.RPS < rps {
+			rps = progProf.RPS
+		}
+		if rps <= 0 {
+			rps = 2
+		}
+		p.effRPS = int(math.Max(1, math.Round(rps)))
+		p.ffufThreads = max(1, capProf.StealthMaxConcurrent)
+		if progProf != nil && progProf.MaxConcurrent > 0 && progProf.MaxConcurrent < p.ffufThreads {
+			p.ffufThreads = progProf.MaxConcurrent
+		}
+		p.gobusterDelay = capProf.StealthBackoffMinMs
+		if p.gobusterDelay <= 0 {
+			p.gobusterDelay = 250
+		}
+		p.nucleiRateFlag = fmt.Sprintf("-rate-limit %d", p.effRPS)
+		p.ffufRateFlag = fmt.Sprintf("-t %d -rate %d", p.ffufThreads, p.effRPS)
+		p.sqlmapThreads = min(max(1, p.ffufThreads), 2)
+		p.jitterRange = fmt.Sprintf("%d–%dms", capProf.StealthBackoffMinMs, capProf.StealthBackoffMaxMs)
+	case hasProgRPS:
+		p.effRPS = int(math.Max(1, math.Round(progProf.RPS)))
+		p.ffufThreads = max(4, min(40, p.effRPS))
+		if progProf.MaxConcurrent > 0 && progProf.MaxConcurrent < p.ffufThreads {
+			p.ffufThreads = progProf.MaxConcurrent
+		}
+		if p.effRPS <= 10 {
+			p.gobusterDelay = max(100, 1000/p.effRPS)
+		}
+		p.nucleiRateFlag = fmt.Sprintf("-rate-limit %d", p.effRPS)
+		p.ffufRateFlag = fmt.Sprintf("-t %d -rate %d", p.ffufThreads, p.effRPS)
+		p.sqlmapThreads = max(1, min(5, p.ffufThreads/2))
+	case p.isPrivateLab || p.isUnlimited:
+		// Stealth=off + Private Lab or Tier 22 Unlimited: no artificial throttling walls.
+		p.effRPS = 0
+		p.ffufThreads = 40
+		p.nucleiRateFlag = "-rl 0"
+		p.ffufRateFlag = fmt.Sprintf("-t %d", p.ffufThreads)
+		p.sqlmapThreads = 5
+	default:
+		// Finite capability levels scale threads & rate cleanly without legacy -rate 30 clamps.
+		scale := max(1, capProf.Level)
+		p.effRPS = 40 + scale*8
+		p.ffufThreads = 10 + scale
+		p.nucleiRateFlag = fmt.Sprintf("-rate-limit %d", p.effRPS)
+		p.ffufRateFlag = fmt.Sprintf("-t %d -rate %d", p.ffufThreads, p.effRPS)
+		p.sqlmapThreads = max(2, min(5, scale/4))
+	}
+
+	switch mode {
+	case db.ExploitationModeDryRun:
+		p.sqlmapLevel = 1
+		p.sqlmapRisk = 1
+		p.authPassLimit = "dry_run 模式禁止密码爆破，仅允许使用已授权只读凭据验证登录态"
+	case db.ExploitationModeMaximumDestructive:
+		p.sqlmapLevel = 5
+		p.sqlmapRisk = 3
+		if p.isStealth && capProf.StealthSuppressBrute {
+			p.authPassLimit = "Strict Stealth 已开启：避免高噪暴力口令爆破，优先凭据复用/JWT/认证逻辑绕过"
+		} else {
+			p.authPassLimit = "按授权范围与 login_breaker 防锁号约束做充分字典/默认口令验证（遇到预置账号锁定信号立即收手）"
+		}
+	default:
+		if p.isPrivateLab || p.isUnlimited {
+			p.sqlmapLevel = 3
+			p.sqlmapRisk = 2
+		} else {
+			p.sqlmapLevel = 3
+			p.sqlmapRisk = 1
+		}
+		if p.isStealth && capProf.StealthSuppressBrute {
+			p.authPassLimit = "Stealth 模式抑制高噪暴力猜解：仅验证高置信默认/泄露凭据，禁止大字典爆破"
+		} else if p.isPrivateLab || p.isUnlimited {
+			p.authPassLimit = "在 Private Lab / Tier 22 范围内可结合目标技术栈字典验证默认/弱口令，受 login_breaker 保护不锁死预置客户账号"
+		} else {
+			p.authPassLimit = "先用高概率默认口令与技术栈弱口令做小批量验证，严禁对生产账号触发锁定策略"
+		}
+	}
+	return p
+}
+
+func renderScannerFirstGuidance(o TailOptions) string {
+	p := resolveScanTailParams(o)
+
+	bashTimeoutLine := fmt.Sprintf("- **Bash 前台默认 %d 秒、最大 %d 秒**（来自当前 RuntimeConfig）：超长扫描（大字典目录爆破 / 全量 nuclei / sqlmap blind / 全端口扫描）必须交 `job_start` 后台跑，用 `job_status` 轮询、`job_output` 取结果，**轮询到进程终态再下结论**；**被超时掐断的扫描只完成了零头，拿碎片结果写「无命中」是产出杀手**。", p.bashDefaultSec, p.bashMaxSec)
+	if p.bashUnlimited {
+		bashTimeoutLine = "- **Bash 超时由任务/上下文 deadline 驱动（未设固定 120s/600s 截断墙）**：长扫描仍建议用 `job_start` 后台跑并轮询 `job_status`/`job_output` 到进程终态，确保任务重连或意图切换时不丢进度。"
+	}
+
+	gobusterExtra := ""
+	if p.gobusterDelay > 0 {
+		gobusterExtra = fmt.Sprintf("--delay %dms ", p.gobusterDelay)
+	}
+
+	sqlmapModeNote := "做可控探测"
+	if p.expMode == db.ExploitationModeDryRun {
+		sqlmapModeNote = "在 dry_run 模式下仅允许只读识别（禁止 --os-shell/--file-write/写操作）"
+	} else if p.expMode == db.ExploitationModeMaximumDestructive {
+		sqlmapModeNote = "在 maximum_destructive 授权模式下可执行全深度探测与读取验证"
+	}
+
+	rateDiscipline := "按当前环境全速推进（Stealth=off 且为 Private Lab / Tier 22 Unlimited，不施加人工低速限流）"
+	if p.isStealth {
+		rateDiscipline = fmt.Sprintf("严格遵守 Stealth (%s) 速率限额（≤%d RPS、并发 ≤%d、抖动退避 %s）", p.stealthMode, p.effRPS, p.ffufThreads, p.jitterRange)
+	} else if p.effRPS > 0 {
+		rateDiscipline = fmt.Sprintf("遵守当前目标速率上限（~%d RPS / 并发 %d）", p.effRPS, p.ffufThreads)
+	}
+
+	return fmt.Sprintf(`
+【前台超时纪律（先读这段再开扫描）】
+%s
+- **分层字典策略**：先用精简/技术栈裁剪字典快速验证信号，有命中或高价值目标再扩全量字典；避免盲目对无效静态资源跑大字典。
+- 前台只放交互式探测与短时可完成的验证。
 
 【扫描器优先（本机已装；只 curl 首页/读 JS 就下结论 = 不合格）】
-- **目录/路径发现**：对**已确认存活、非纯静态托管**的 HTTP 服务（主站/后台/网关，先挑 3–5 个高价值目标，
-  不要对全部子域无脑铺开）跑目录爆破，再手工看结果。小字典快扫（前台可完成）：
-  ` + "`ffuf -u <base>/FUZZ -w /opt/SecLists/Discovery/Web-Content/raft-small-directories.txt -t 10 -rate 30 -timeout 10 -H \"User-Agent: " + DefaultTargetUserAgent + "\" -mc 200,204,301,302,401,403 -o ffuf.json -of json`" + `
-  全量字典改 ` + "`job_start`" + ` 后台跑（raft-medium/-large 按 -rate 30 换算预计时长，超 90 秒就不要前台）。
-  （或 ` + "`gobuster dir -u <base> -w 同字典 -t 10 --delay 200ms --randomized -a \"" + DefaultTargetUserAgent + "\"`" + `——` + "`--randomized`" + ` 打乱字典顺序，防固定序列行为指纹）。重点是 401/403 与非常规 200——后台/接口常在这里。
-- **组件/已知 CVE**：先 ` + "`search_vulns`" + ` 拿到组件对应 CVE，再
-  ` + "`nuclei -u <url> -severity critical,high -rate-limit 30 -H \"User-Agent: " + DefaultTargetUserAgent + "\" -jsonl -o out.jsonl ${EGRESS_PROXY:+-proxy \"$EGRESS_PROXY\"}`" + `
+- **目录/路径发现**：对**已确认存活、非纯静态托管**的 HTTP 服务（主站/后台/网关）跑目录爆破，再手工看结果：
+  `+"`ffuf -u <base>/FUZZ -w /opt/SecLists/Discovery/Web-Content/raft-small-directories.txt %s -timeout 10 -H \"User-Agent: "+DefaultTargetUserAgent+"\" -mc 200,204,301,302,401,403 -o ffuf.json -of json`"+`
+  全量字典改 `+"`job_start`"+` 后台跑。
+  （或 `+"`gobuster dir -u <base> -w 同字典 -t %d %s--randomized -a \""+DefaultTargetUserAgent+"\"`"+`——`+"`--randomized`"+` 打乱字典顺序）。重点关注 401/403 与非常规 200——后台/接口常在这里。
+- **组件/已知 CVE**：先 `+"`search_vulns`"+` 拿到组件对应 CVE，再
+  `+"`nuclei -u <url> -severity critical,high,medium %s -H \"User-Agent: "+DefaultTargetUserAgent+"\" -jsonl -o out.jsonl ${EGRESS_PROXY:+-proxy \"$EGRESS_PROXY\"}`"+`
   （或直接用 scan_with_nuclei 组命令，它会按平台出口自动带 -proxy，不要重复加）。
-  平台配了出口代理（Bash 里 $EGRESS_PROXY 非空）时，手工敲的 nuclei 必须补 ` + "`-proxy \"$EGRESS_PROXY\"`" + `；
-  示例里的 ` + "`${EGRESS_PROXY:+...}`" + ` 在未配置时整段省略，不会留下空 -proxy。
-  模板量大的全量跑改 ` + "`job_start`" + ` 后台。空输出 = 无命中，不是失败；有命中必须复验后 report_finding。
+  平台配了出口代理（Bash 里 $EGRESS_PROXY 非空）时，手工敲的 nuclei 必须补 `+"`-proxy \"$EGRESS_PROXY\"`"+`；未配置时省略。
+  模板量大的全量跑改 `+"`job_start`"+` 后台。空输出 = 无命中，不是失败；有命中必须复验后 report_finding。
 - **带参数的端点**：只有 GET/POST 参数、JSON 字段、cookie 这类输入点才谈注入。先用
-  ` + "`sqlmap -u \"<url>\" --batch --level=2 --risk=1 --timeout 10 --threads=1 --user-agent=\"" + DefaultTargetUserAgent + "\" --flush-session [--data=... --cookie=...]`" + `
-  做只读探测（level 2 / risk 1 不碰写操作）。默认单线程（--threads=1）防恒定高并发行为指纹；
-  **--delay 默认不加**：目标响应快、行为宽松时可以直接提 ` + "`--threads=3`" + ` 提速；
-  time-based blind 注入取数会被 --delay 成倍拖长，确需慢扫的放 ` + "`job_start`" + ` 后台跑完再收结果。
-- **登录/后台**：先用 ≤5 组默认口令（admin/admin、admin/123456、administrator/admin 等）做最小尝试，
-  失败即停；禁止对生产系统跑大字典爆破。
-- **每条扫描纪律**：限速（-rate 30 / -rate-limit 30）、超时、输出落盘（out.json*）再 grep 摘要；
+  `+"`sqlmap -u \"<url>\" --batch --level=%d --risk=%d --timeout 10 --threads=%d --user-agent=\""+DefaultTargetUserAgent+"\" --flush-session [--data=... --cookie=...]`"+`
+  %s。time-based blind 取数与长扫描放 `+"`job_start`"+` 后台跑完再收结果。
+- **登录/后台**：%s。
+- **每条扫描纪律**：%s、输出落盘（out.json*）再提取摘要；
   扫完立刻写回：新 endpoint/服务 → insert_assets；命中 → report_finding（带命令与响应证据）；
   **真实触发到漏洞（响应差异/回显/回连确认）时，必须在本意图内 report_finding 成单，
   不能只写 fact 留给后续意图**——方向被判定完成后，只存在于 fact 里的漏洞就丢了。
@@ -58,102 +208,325 @@ var scannerFirstGuidance = `
   insert_assets（type=endpoint，带来源与状态码），不要只写在 fact 文字里——资产图里没有的
   endpoint，planner 就派不出针对它的漏洞类意图。
 - **别把扫描器当万能**：扫描器只负责把面铺开，确认与利用仍要按意图做对抗式自检。
-`
+`,
+		bashTimeoutLine,
+		p.ffufRateFlag,
+		p.ffufThreads,
+		gobusterExtra,
+		p.nucleiRateFlag,
+		p.sqlmapLevel, p.sqlmapRisk, p.sqlmapThreads,
+		sqlmapModeNote,
+		p.authPassLimit,
+		rateDiscipline,
+	)
+}
 
-// toolOpsecGuidance 是 worker 的「工具特征统一」硬尾巴（OPSEC P0-3，代码注入）：
-// sqlmap/ffuf/gobuster/nuclei 等工具默认 UA 全部进 OWASP CRS 913 规则库
-// （scanners-user-agents.data），PL1 基线即拦——shell-out 跑扫描器必须显式带
-// 平台统一 UA；同时恒定高并发与固定字典顺序是行为层主指纹，一并收敛。
-// 明确不做（与授权纪律一致）：每请求随机 UA（制造矛盾指纹）、tamper 链（WAF
-// 绕过用，现场按需）、nmap -D 诱饵（归因无辜主机）。
-var toolOpsecGuidance = `
+func renderToolOpsecGuidance(o TailOptions) string {
+	p := resolveScanTailParams(o)
+
+	var pacingBlock string
+	switch {
+	case p.isStealth:
+		pacingBlock = fmt.Sprintf(
+			"- **Stealth 时序与并发收敛（模式=%s）**：sqlmap `"+`--threads=%d`+"`；ffuf `"+`%s`+"`；feroxbuster `"+`-rate-limit %d`+"`；gobuster `"+`--delay %dms --randomized`+"`；退避区间 %s；目录字典按技术栈裁剪。",
+			p.stealthMode, p.sqlmapThreads, p.ffufRateFlag, p.effRPS, p.gobusterDelay, p.jitterRange,
+		)
+	case p.effRPS > 0:
+		gobusterPart := "gobuster `--randomized`"
+		if p.gobusterDelay > 0 {
+			gobusterPart = fmt.Sprintf("gobuster `--delay %dms --randomized`", p.gobusterDelay)
+		}
+		pacingBlock = fmt.Sprintf(
+			"- **ProgramProfile 速率对齐（Stealth=off）**：sqlmap `"+`--threads=%d`+"`；ffuf `"+`%s`+"`；feroxbuster `"+`-rate-limit %d`+"`；%s；按目标技术栈裁剪字典。",
+			p.sqlmapThreads, p.ffufRateFlag, p.effRPS, gobusterPart,
+		)
+	default:
+		pacingBlock = fmt.Sprintf(
+			"- **高吞吐模式（Stealth=off · Private Lab / Tier 22 Unlimited）**：已解除人工低速限流，不限制并发与请求速率；可直接用 ffuf `%s`、sqlmap `--threads=%d`、gobuster `-t %d --randomized` 提升覆盖效率。",
+			p.ffufRateFlag, p.sqlmapThreads, p.ffufThreads,
+		)
+	}
+
+	return fmt.Sprintf(`
 【工具特征统一（硬约束：优先级高于技能内模板）】
 - **shell-out 工具一律显式带平台统一 UA**，与 http_request/session_login 默认 UA 同值：
-  ` + "`" + DefaultTargetUserAgent + "`" + `
-  sqlmap ` + "`--user-agent=\"<UA>\"`" + `；ffuf ` + "`-H \"User-Agent: <UA>\"`" + `；gobuster ` + "`-a \"<UA>\"`" + `；
-  nuclei ` + "`-H \"User-Agent: <UA>\"`" + `；dalfox ` + "`--user-agent \"<UA>\"`" + `；
-  nmap 脚本探 HTTP ` + "`--script-args http.useragent=\"<UA>\"`" + `。
+  `+"`"+DefaultTargetUserAgent+"`"+`
+  sqlmap `+"`--user-agent=\"<UA>\"`"+`；ffuf `+"`-H \"User-Agent: <UA>\"`"+`；gobuster `+"`-a \"<UA>\"`"+`；
+  nuclei `+"`-H \"User-Agent: <UA>\"`"+`；dalfox `+"`--user-agent \"<UA>\"`"+`；
+  nmap 脚本探 HTTP `+"`--script-args http.useragent=\"<UA>\"`"+`。
   禁止裸调（不带 UA 的 sqlmap/ffuf/gobuster 默认 UA 直接命中 WAF 扫描器规则库）。
-- **时序与并发收敛**：sqlmap 默认 ` + "`--threads=1`" + `（--delay 默认不加，blind 注入会被成倍拖长；
-  确需慢扫的放 job_start 后台）；ffuf ` + "`-t 5 -rate 30`" + `；
-  feroxbuster ` + "`-rate-limit 30`" + `；gobuster ` + "`--delay 200ms --randomized`" + `；
-  目录字典按技术栈裁剪（PHP 站别拉 asp 字典），先小字典再扩全量，不要全字典顺序跑完。
+%s
 - **任务内一致性优先**：同一任务内所有通道（http_request/session_login/扫描器/PoC 脚本）用同一个 UA、
   同一版浏览器标识——不要每个请求随机 UA，矛盾指纹比工具指纹更醒目。
-- **明确不做**：每请求随机 UA（制造矛盾指纹）、sqlmap tamper 链（WAF 绕过用，非去特征，现场按需）、
-  nmap -D 诱饵（归因到无辜主机，违反授权边界）。
-- 技能 references 里的命令示例与本尾巴冲突时，以本尾巴为准（UA/限速/乱序三件必带）。
-`
+- **明确不做**：每请求随机 UA（制造矛盾指纹）、nmap -D 诱饵（归因到无辜主机，违反授权边界）；WAF 绕过走 `+"`bypass_probe_oracle`"+` + `+"`payload_craft_adaptive`"+` 差分闭环，不盲套 tamper 链。
+- 技能 references 里的命令示例与本尾巴冲突时，以本尾巴为准。
+`, pacingBlock)
+}
 
-// skillRoutingGuidance 是 worker 的技能路由尾巴（代码注入）。
-// skill 名均为平台内置技能。
-const skillRoutingGuidance = `
+type skillCatalogEntry struct {
+	DirKey      string
+	Name        string
+	Description string
+	Class       []string
+	Attack      []string
+	CWE         []string
+}
+
+type skillFrontmatter struct {
+	Name        string `yaml:"name"`
+	Description string `yaml:"description"`
+	WhenToUse   string `yaml:"when_to_use"`
+	Tags        struct {
+		Class  []string `yaml:"class"`
+		Attack []string `yaml:"attack"`
+		CWE    []string `yaml:"cwe"`
+	} `yaml:"tags"`
+}
+
+var (
+	skillCatalogMu        sync.RWMutex
+	skillCatalogCacheDir  string
+	skillCatalogCacheAt   time.Time
+	skillCatalogCacheList []skillCatalogEntry
+)
+
+func resolveSkillCatalogRoot() string {
+	candidates := []string{}
+	if rc := RuntimeConfigSnapshot(); rc != nil && strings.TrimSpace(rc.SkillDir) != "" {
+		candidates = append(candidates, rc.SkillDir)
+	}
+	if snap := config.Snapshot(); snap != nil && strings.TrimSpace(snap.SkillDir) != "" {
+		candidates = append(candidates, snap.SkillDir)
+	}
+	candidates = append(candidates, "skills", filepath.Join("..", "skills"))
+	for _, dir := range candidates {
+		dir = filepath.Clean(strings.TrimSpace(dir))
+		if dir == "" || dir == "." {
+			continue
+		}
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			if entries, err := os.ReadDir(dir); err == nil && len(entries) > 0 {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
+func parseSkillFrontmatter(raw string) (skillFrontmatter, bool) {
+	var fm skillFrontmatter
+	trimmed := strings.TrimPrefix(raw, "\xef\xbb\xbf")
+	if !strings.HasPrefix(trimmed, "---") {
+		return fm, false
+	}
+	rest := trimmed[3:]
+	rest = strings.TrimPrefix(rest, "\r")
+	if !strings.HasPrefix(rest, "\n") {
+		return fm, false
+	}
+	rest = rest[1:]
+	end := strings.Index(rest, "\n---")
+	if end < 0 {
+		end = strings.Index(rest, "\r\n---")
+	}
+	if end < 0 {
+		return fm, false
+	}
+	if err := yaml.Unmarshal([]byte(rest[:end]), &fm); err != nil {
+		return fm, false
+	}
+	return fm, true
+}
+
+func loadSkillCatalogCached() []skillCatalogEntry {
+	root := resolveSkillCatalogRoot()
+	if root == "" {
+		return nil
+	}
+	skillCatalogMu.RLock()
+	if skillCatalogCacheDir == root && len(skillCatalogCacheList) > 0 && time.Since(skillCatalogCacheAt) < 60*time.Second {
+		cached := skillCatalogCacheList
+		skillCatalogMu.RUnlock()
+		return cached
+	}
+	skillCatalogMu.RUnlock()
+
+	dirs, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	entries := make([]skillCatalogEntry, 0, len(dirs))
+	for _, d := range dirs {
+		if !d.IsDir() || strings.HasPrefix(d.Name(), "_") {
+			continue
+		}
+		mdPath := filepath.Join(root, d.Name(), "SKILL.md")
+		raw, rerr := os.ReadFile(mdPath)
+		if rerr != nil {
+			continue
+		}
+		fm, ok := parseSkillFrontmatter(string(raw))
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(fm.Name)
+		if name == "" {
+			name = d.Name()
+		}
+		desc := strings.TrimSpace(fm.Description)
+		if desc == "" {
+			desc = strings.TrimSpace(fm.WhenToUse)
+		}
+		desc = strings.Join(strings.Fields(desc), " ")
+		if i := strings.IndexAny(desc, "。；;"); i > 0 && i < 120 {
+			desc = desc[:i]
+		}
+		if utf8.RuneCountInString(desc) > 90 {
+			desc = string([]rune(desc)[:90]) + "…"
+		}
+		entries = append(entries, skillCatalogEntry{
+			DirKey:      d.Name(),
+			Name:        name,
+			Description: desc,
+			Class:       fm.Tags.Class,
+			Attack:      fm.Tags.Attack,
+			CWE:         fm.Tags.CWE,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].Name < entries[j].Name
+	})
+
+	skillCatalogMu.Lock()
+	skillCatalogCacheDir = root
+	skillCatalogCacheAt = time.Now()
+	skillCatalogCacheList = entries
+	skillCatalogMu.Unlock()
+	return entries
+}
+
+func renderSkillRoutingGuidance() string {
+	entries := loadSkillCatalogCached()
+	if len(entries) == 0 {
+		return fallbackSkillRoutingGuidance
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "\n【动态技能路由（来自 YAML v3 SKILL.md 目录，共 %d 个技能；动手前先按 class/attack/cwe 匹配加载）】\n", len(entries))
+	for _, e := range entries {
+		var tagParts []string
+		if len(e.Class) > 0 {
+			tagParts = append(tagParts, "class="+strings.Join(e.Class, ","))
+		}
+		if len(e.Attack) > 0 {
+			tagParts = append(tagParts, "attack="+strings.Join(e.Attack, ","))
+		}
+		if len(e.CWE) > 0 {
+			tagParts = append(tagParts, "cwe="+strings.Join(e.CWE, ","))
+		}
+		b.WriteString("- `Skill(\"")
+		b.WriteString(e.Name)
+		b.WriteString("\")`")
+		if len(tagParts) > 0 {
+			b.WriteString(" [")
+			b.WriteString(strings.Join(tagParts, "; "))
+			b.WriteString("]")
+		}
+		if e.Description != "" {
+			b.WriteString(" — ")
+			b.WriteString(e.Description)
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("规则：意图命中上述领域/CWE/ATT&CK 标签时，**第一步就调用对应 `Skill(...)` 加载方法论与脚本契约**再动手；技能里的命令模板优先于凭记忆现编。")
+	return b.String()
+}
+
+const fallbackSkillRoutingGuidance = `
 【技能路由（动手前先加载对口方法论，别凭记忆现编）】
-- Web 漏洞打法（注入/XSS/上传/SSRF/越权/逻辑）→ Skill("web-attack-methods")
-- 未知面挖掘（越权/逻辑/竞态/状态机，没有现成 CVE 时）→ Skill("vuln-hunting")
-- API 面（REST/GraphQL/鉴权链）→ Skill("api-security-testing") 或 Skill("api-recon")
-- 侦察面（子域/端口/指纹/目录）→ Skill("attack-surface-recon")
-- APK/移动端 → Skill("binary-mobile-reversing")（深拆打包/签名/Hook 走 Skill("apk-reverse")）
-- 微信小程序（上传 .wxapkg/.zip、提到小程序/AppID/小程序码/wxapkg）→ Skill("mini-program")
-- 写报告口径 → Skill("pentest-output-standards")
-- SRC 方法论库（知识库 48 篇按需加载）→ Skill("src-hunting")
-- 原生二进制/固件/桌面端（ELF/PE/Mach-O/.so/Go/Rust 二进制、打包可执行，非 APK）→ Skill("rea-binary-reversing")
-- App 行为分析（动态 Hook/进程与网络行为/静态-动态对照，静态解释不了时）→ Skill("rea-app-behavior-analysis")
-- 逆向后验证（签名复算/密钥实调/接口实打/最小 PoC/版本差异对照）→ Skill("rea-vuln-verification")
-- CRS 静态污点/语义切片与插桩构建 → Skill("cpg-taint") / Skill("build-engine")
-- 持续模糊测试/崩溃归因与符号执行利用生成 → Skill("fuzz-brain") / Skill("debugger") / Skill("forge")
-- 状态机 API 深度 Fuzz/补丁差分与武器化 → Skill("api-fuzz-brain") / Skill("patch-watch") / Skill("exploit-agent-weaponization")
-- 多平面闭环破局与工具桥接 → Skill("cairn-ooda-hunting") / Skill("hexstrike-bridge")
-- PayloadsAllTheThings 离线/在线全量语料库与 Intruder 字典 → Skill("payloads-all-the-things") + payload_corpus_search / payload_corpus_get / payload_corpus_wordlists
-- WAF 绕过、解析差异（H1/H2/JSON/XML/charset）与防拦截变异 → Skill("payload-craft-and-waf-bypass") + bypass_probe_oracle / payload_craft_adaptive / payload_transform_pipeline / bypass_record_winning
-- 高级 Web 协议与客户端链（原型链污染 / DOM Clobbering / 缓存投毒 / 请求走私 / 单包竞态 / OAuth SAML）→ Skill("web-advanced-protocols-and-client")
-- 补丁差分与变体深挖（兄弟变量遗漏 / 验证前规范化 / 回归利用）→ Skill("code-variant-and-diff-audit")
-- API 深度协议与越权升级（GraphQL / gRPC / WebSocket / JWT / UUIDv4 IDOR 寻找泄露升级链）→ Skill("api-protocols-and-auth-abuse")
-- 云 IAM / IMDS / 对象存储 / CI-CD（GitHub Actions / OIDC 供应链）→ Skill("cloud-iam-cicd-and-saas-attack")
-- Kubernetes RBAC / Kubelet / 容器运行时逃逸合规审计 → Skill("k8s-rbac-and-runtime-escape")
-- Android OWASP MASTG 全流程与 Live AVD 动态闭环 → Skill("android-mastg-deep-audit")
-- 移动端 Firebase / Cognito / Supabase BaaS 与多端 API 利用链 → Skill("mobile-firebase-and-backend-audit")
-规则：意图里出现上述场景时，**第一步就加载对应技能**再动手；技能里的命令模板优先于你现编的命令。
+- Web/API/注入/越权/高级协议 → Skill("web-attack-methods") / Skill("api-security-testing") / Skill("web-advanced-protocols-and-client") / Skill("api-protocols-and-auth-abuse")
+- WAF 绕过/语料库 → Skill("payload-craft-and-waf-bypass") / Skill("payloads-all-the-things")
+- 侦察/源码/补丁差分 → Skill("attack-surface-recon") / Skill("cpg-taint") / Skill("code-variant-and-diff-audit") / Skill("patch-watch")
+- 云/K8s/Android/小程序/扩展 → Skill("cloud-iam-cicd-and-saas-attack") / Skill("k8s-rbac-and-runtime-escape") / Skill("android-mastg-deep-audit") / Skill("mini-program") / Skill("browser-extension-audit")
+- 模糊测试/调试/武器化/OODA → Skill("fuzz-brain") / Skill("debugger") / Skill("forge") / Skill("cairn-ooda-hunting") / Skill("exploit-agent-weaponization")
 `
 
-// coverageMatrixPlannerGuidance 是 planner 的「漏洞覆盖矩阵」硬尾巴（代码注入）。
-const coverageMatrixPlannerGuidance = `
-【漏洞覆盖矩阵（硬约束：派单前逐行对照，缺哪类补哪类）】
-对范围内每个已登记、值得打的 endpoint/服务，检查下表每一类是否已有意图覆盖
-（open / running / recent_done 都算）。缺的类，本轮至少派 1 条；summary 里把类名、
-目标 endpoint、工具与判据写清（例：「SQLi：#3 类 /api/item?id= 参数位，sqlmap level2」）。
+func renderCoverageMatrixPlannerGuidance(o TailOptions) string {
+	capProf, _, mode, _ := resolveTailContext(o)
+	p := resolveScanTailParams(o)
+
+	var batchCapLine string
+	var assetPivotLine string
+	switch {
+	case capProf.IsUnlimited:
+		batchCapLine = "**并行覆盖上限（Tier 22 Unlimited）**：不设固定「同轮最多 2 条」限制，按攻击面并行补齐全部缺口维度，同时保留高价值入口的纵深突破。"
+		assetPivotLine = "**深度与收敛（Tier 22 Unlimited）**：不设 `>50` 资产早停墙；高价值入口与 L3/L4 实证优先，并行推进其余未测攻击面直至穷尽收敛。"
+	case capProf.Level == db.CapabilityLevelFiniteMax:
+		batchCapLine = "**同轮矩阵补类上限 ≤ 6 条**：优先高价值入口纵深打穿，同时保持跨面并发覆盖。"
+		assetPivotLine = "**纵深优先（已登记资产 >150 且 high/critical finding = 0 时收敛）**：从已有「未授权 / 配置泄露 / 弱口令 / 对象存储 / 调试·管理接口 / 协议走私」线索选 2–3 条打穿。"
+	case capProf.Level >= 13:
+		batchCapLine = "**同轮矩阵补类上限 ≤ 4 条**：已有高价值入口时优先纵深打穿，其余预算并行补齐高信号维度。"
+		assetPivotLine = "**纵深优先（已登记资产 >80 且 high/critical finding = 0 时收敛）**：从已有高价值线索选 1–2 条打穿并拿到实证后再继续扩面。"
+	default:
+		batchCapLine = "**同轮矩阵补类上限 ≤ 2 条**：预算集中于高信号入口，矩阵缺口合并进纵深意图顺带覆盖。"
+		assetPivotLine = "**纵深优先（已登记资产 >40 且 high/critical finding = 0 时收敛）**：停止铺新面，优先从现有线索打穿至少 1 条实证。"
+	}
+
+	modeLine := "**当前执行模态 = non_destructive**：只读与可控可逆验证优先，禁止破坏性写入。"
+	switch mode {
+	case db.ExploitationModeDryRun:
+		modeLine = "**当前执行模态 = dry_run**：严禁状态变更、文件写入、竞态并发脉冲或破坏性利用；仅允许只读探测与被动分析。"
+	case db.ExploitationModeMaximumDestructive:
+		modeLine = "**当前执行模态 = maximum_destructive**：已授权全深度状态变更验证、单包竞态并发、H2/缓存走私验证与多跳后渗透链推进（仍严禁越出 task_scope）。"
+	}
+
+	surfaceBlock := ""
+	if len(o.TargetSurfaces) > 0 {
+		surfaceBlock = fmt.Sprintf("\n- **当前已识别目标攻击面（优先覆盖）**：%s。", strings.Join(o.TargetSurfaces, ", "))
+	}
+
+	bashNote := fmt.Sprintf("Bash 前台默认 %ds / 最大 %ds", p.bashDefaultSec, p.bashMaxSec)
+	if p.bashUnlimited {
+		bashNote = "Bash 超时由任务 deadline 驱动"
+	}
+
+	return fmt.Sprintf(`
+【漏洞覆盖矩阵（硬约束：派单前逐行对照，缺哪类补哪类；当前 Capability Level=%d (%s)）】
+对范围内每个已登记、值得打的 endpoint/服务/组件，检查下表维度是否已有意图覆盖（open / running / recent_done 都算）：
   1 未授权访问：匿名直取后台/数据接口（不带任何凭据）
-  2 越权/IDOR：换身份、换 object id、水平与垂直越权
-  3 SQL 注入：参数位/JSON 字段/cookie；sqlmap --batch --level=2 --risk=1
-  4 XSS/模板注入：反射/存储/DOM；dalfox 或手工 payload
-  5 SSRF/回连：URL 参数、webhook、图片代理、导出回调；listener 验证回连
-  6 文件上传/解析：类型/后缀/内容/路径绕过（只验证能力，不落地后门）
-  7 命令执行/反序列化/组件利用：按组件指纹查 CVE 后实际触发
-  8 弱口令/认证绕过：≤5 组默认口令；JWT/签名/验证码/找回密码逻辑
-  9 已知 CVE 批量：search_vulns / search_recent_critical + nuclei 按组件扫
- 10 业务逻辑/竞态：状态机跳跃、重复提交、并发扣减、金额/权限字段篡改（只读验证优先）
+  2 越权/IDOR：换身份、换 object id、UUIDv4 泄露串联、水平与垂直越权（web_test_auth_matrix）
+  3 SQL 注入：参数位/JSON 字段/cookie；sqlmap --level=%d --risk=%d
+  4 XSS/模板注入：反射/存储/DOM；web_rscan / dalfox / Playwright confirm
+  5 SSRF/回连：URL 参数、webhook、图片代理、导出回调；OAST/Collaborator + web_pivot_cloud_ssrf
+  6 文件上传/解析：类型/后缀/内容/路径绕过（按模态控制写测试与清理）
+  7 命令执行/反序列化/组件利用：按组件指纹查 CVE / 补丁差分后实际触发
+  8 认证绕过/会话/密码找回：JWT alg=none/kid/jku、OAuth/SAML、MFA/验证码逻辑、默认口令
+  9 已知 CVE 与补丁回归：target_version_recon + patch_resolve_upstream_diff + nuclei
+ 10 业务逻辑/竞态：状态机跳跃、重复提交、单包并发（web_test_race_condition）、金额/权限字段篡改
+ 11 HTTP/2 走私与解析脱同步：H2.CL / H2.TE / h2c 升级 / Header CRLF / 路径规范化差异（..;/）
+ 12 缓存投毒与欺骗：X-Forwarded-Host / X-Forwarded-Scheme / X-Original-URL / 未键控头 + 缓存命中复验
+ 13 客户端原型链与 DOM Clobbering：__proto__ / constructor.prototype / DOM Clobbering / PostMessage 跨域劫持
+ 14 现代 API 协议面：GraphQL 别名批处理与自省绕过、gRPC/Protobuf 越权、WebSocket CSWSH
+ 15 云原生与 K8s：Cloud IAM / IMDSv1-v2 / 对象存储权限 / CI-CD OIDC / K8s RBAC & Kubelet 逃逸面
+ 16 二进制 / 移动端 / 小程序 / 浏览器扩展：ELF/PE CPG+Fuzz、Android APK/Frida、.wxapkg、MV2/MV3 扩展 IPC/UXSS%s
 规则：
-- **「扫描无命中」不是结论，先核对再放弃**：worker 写回的「无命中/无发现」fact，要看清
-  扫描跑了多久、发了多少请求、退出码、字典覆盖到哪——**被 Bash 前台 120 秒掐断的扫描
-  只完成了零头，那不是无命中，是没跑完**。覆盖存疑就派一次完整复核意图（job_start 后台
-  跑到终态），不要据此 retire 方向或判「该类不适用」。
-- **前提核对不过度早停**：只有明确、直接否定前提的事实（如「目标确认无该参数入口」）才允许
-  收手；出现 WAF、一次工具失败、还没换过向量，都不算前提失效——必须先换一次本质不同的
-  打法（换参数位/换编码/换入口）再考虑 retire_intent。
-- **同轮矩阵补类最多 2 条**：已有高价值入口（后台地址/上传点/注入参数/未授权接口）时优先
-  纵深打穿，别把预算摊成浅层铺面；矩阵类的探测合并进纵深意图顺带覆盖。
-- 存在未测 endpoint 且矩阵有空缺时，至少留 1 条给缺口类（在 ≤2 条上限内）。
-- 某类**明确不适用**（纯静态页无参数、无上传入口等）时，派一条极小的确认意图或让 worker 用
-  record_fact 记一句"该类不适用：依据"，不要静默跳过——否则交付报告里说不清覆盖了什么。
-- 扫描器是铺面的主力：目录爆破（ffuf/gobuster + /opt/SecLists）、nuclei 模板、sqlmap 低风险探测，
-  都要在意图 summary 里点名预期时长与跑法（前台小字典 / job_start 全量），别写成"深入测试一下"。
+- %s
+- **「扫描无命中」不是结论，先核对再放弃**：核对扫描跑了多久、发了多少请求、退出码、字典覆盖率（%s；被超时掐断的扫描不是无命中）。覆盖存疑就派完整复核意图（job_start 后台跑到终态），不要据此 retire 方向。
+- **前提核对不过度早停**：只有明确、直接否定前提的事实时才允许收手；出现 WAF、一次工具失败、还没换过向量，都不算前提失效——必须先换一次本质不同的打法再考虑 retire_intent。
+- %s
+- 某类**明确不适用**时，派极小确认意图或让 worker 用 record_fact 记清"该类不适用：依据"，不要静默跳过。
+- 扫描器是铺面主力：summary 里写清目标面、预期跑法（前台快扫 / job_start 全量）与判据。
 
-【纵深优先（资产已多、L3 为 0 时必须收敛）】
-- 当本任务已登记资产 >50 且 high/critical finding = 0：**停止铺新面**，新方向最多保留 1 条；
-  其余预算从已有「未授权 / 配置泄露 / 弱口令 / 对象存储 / 调试·管理接口」线索里选 1–2 条打穿：
-  拿到取数样本、后台登录成功、命令回显、可访问上传文件之一，写成 finding（带请求-响应/命令输出）。
-- 只有已确认线索都打不动时，才允许继续扩面；并且先让 worker 用 fact 写清每条为什么打不动。
-`
+%s
+`,
+		capProf.Level, capProf.Tier,
+		p.sqlmapLevel, p.sqlmapRisk,
+		surfaceBlock,
+		modeLine,
+		bashNote,
+		batchCapLine,
+		assetPivotLine,
+	)
+}
 
 // scopeVerifyPlannerGuidance 是 planner 的「授权边界 + 复核优先」硬尾巴（v0.4.63）：
 // 关联/归属类事实先复核再派攻击意图（与写回范围守卫配套）。

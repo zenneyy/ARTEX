@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // EvidenceVerifyMode 是证据回验档位。
@@ -77,9 +78,27 @@ const (
 // ToolOutputLedger 是本次 run 模型实际看到过的工具回显文本（截断后的内容——
 // 恰好也是模型能引用到的全部文字）。addFinding 用它核对证据出处。
 type ToolOutputLedger struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	entries []string // 已归一化的输出
 	bytes   int
+}
+
+// truncateUTF8Bytes truncates s to at most maxBytes without splitting a UTF-8 rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && maxBytes-cut < 4 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	if cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut = maxBytes
+	}
+	return s[:cut]
 }
 
 // NewToolOutputLedger 建一个空台账。
@@ -120,10 +139,20 @@ func (l *ToolOutputLedger) Add(text string) {
 	if l == nil || strings.TrimSpace(text) == "" {
 		return
 	}
-	if len(text) > toolOutputLedgerEntryCap {
-		text = text[:toolOutputLedgerEntryCap]
+	entryCap := EffectiveMaxFieldBytes()
+	if entryCap <= 0 {
+		entryCap = toolOutputLedgerEntryCap
+	}
+	if entryCap > toolOutputLedgerMaxBytes {
+		entryCap = toolOutputLedgerMaxBytes
+	}
+	if len(text) > entryCap {
+		text = truncateUTF8Bytes(text, entryCap)
 	}
 	norm := normalizeForMatch(text)
+	if len(norm) > toolOutputLedgerMaxBytes {
+		norm = truncateUTF8Bytes(norm, toolOutputLedgerMaxBytes)
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.entries = append(l.entries, norm)
@@ -141,20 +170,27 @@ func (l *ToolOutputLedger) VerifyEvidence(evidence string) (matched, total int) 
 	if l == nil {
 		return 0, 0
 	}
-	l.mu.Lock()
-	joined := strings.Join(l.entries, "\n")
-	l.mu.Unlock()
-	if joined == "" {
+	l.mu.RLock()
+	if len(l.entries) == 0 {
+		l.mu.RUnlock()
 		return 0, 0
 	}
+	entries := make([]string, len(l.entries))
+	copy(entries, l.entries)
+	l.mu.RUnlock()
+
 	for _, line := range strings.Split(evidence, "\n") {
 		line = strings.TrimSpace(line)
 		if len(line) < 20 {
 			continue
 		}
 		total++
-		if strings.Contains(joined, normalizeForMatch(line)) {
-			matched++
+		normLine := normalizeForMatch(line)
+		for _, entry := range entries {
+			if strings.Contains(entry, normLine) {
+				matched++
+				break
+			}
 		}
 	}
 	return matched, total
@@ -166,8 +202,8 @@ func (l *ToolOutputLedger) ContainsSubstring(s string) bool {
 		return false
 	}
 	needle := normalizeForMatch(s)
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	for _, entry := range l.entries {
 		if strings.Contains(entry, needle) {
 			return true

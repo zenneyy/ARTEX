@@ -245,16 +245,26 @@ func sanitizePrimitiveContext(in map[string]any) map[string]any {
 	if len(in) == 0 {
 		return in
 	}
-	const maxFieldBytes = 16384
+	maxFieldBytes := EffectiveMaxFieldBytes()
+	if maxFieldBytes <= 0 {
+		return in
+	}
 	out := make(map[string]any, len(in))
 	for k, v := range in {
 		if s, ok := v.(string); ok && len(s) > maxFieldBytes {
-			out[k] = s[:maxFieldBytes] + "...[truncated]"
+			out[k] = truncateUTF8Bytes(s, maxFieldBytes) + "...[truncated]"
 		} else {
 			out[k] = v
 		}
 	}
 	return out
+}
+
+type primitiveDAGEdge struct {
+	sourceID int64
+	targetID int64
+	capType  string
+	capKey   string
 }
 
 // Register adds or updates a typed primitive in the graph, persisting to PostgreSQL if attached.
@@ -281,13 +291,14 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 	if ps != nil && taskID > 0 {
 		if existingID, isNumeric := parseDBPrimitiveID(p.ID); isNumeric {
 			insertedDBID = existingID
-			ctx := context.Background()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			if p.Confidence != "" {
 				_ = ps.UpdateConfidence(ctx, existingID, p.Confidence)
 			}
 			if p.State != "" {
 				_ = ps.UpdateState(ctx, existingID, p.State)
 			}
+			cancel()
 		} else if p.ID == "" {
 			var assetPtr *int64
 			if p.AssetID > 0 {
@@ -307,7 +318,8 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 			for _, r := range p.Requires {
 				reqsItems = append(reqsItems, db.CapabilityItem{Type: r.Type, Key: r.Key})
 			}
-			if row, err := ps.Insert(context.Background(), db.InsertPrimitiveReq{
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			row, err := ps.Insert(ctx, db.InsertPrimitiveReq{
 				TaskID:       taskID,
 				AssetID:      assetPtr,
 				SourceNodeID: srcPtr,
@@ -317,7 +329,9 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 				Yields:       yieldsItems,
 				Requires:     reqsItems,
 				Context:      p.Context,
-			}); err == nil && row != nil {
+			})
+			cancel()
+			if err == nil && row != nil {
 				insertedDBID = row.ID
 				p.ID = fmt.Sprintf("prim_%d", row.ID)
 			}
@@ -352,8 +366,21 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 	}
 	g.mu.Unlock()
 
-	if ps != nil && taskID > 0 && insertedDBID > 0 {
-		ctx := context.Background()
+	if ps != nil && taskID > 0 && insertedDBID > 0 && len(peers) > 0 {
+		seenEdge := make(map[primitiveDAGEdge]bool)
+		var edges []primitiveDAGEdge
+		addEdge := func(src, dst int64, capType, capKey string) {
+			e := primitiveDAGEdge{
+				sourceID: src,
+				targetID: dst,
+				capType:  strings.ToUpper(strings.TrimSpace(capType)),
+				capKey:   strings.ToUpper(strings.TrimSpace(capKey)),
+			}
+			if !seenEdge[e] {
+				seenEdge[e] = true
+				edges = append(edges, e)
+			}
+		}
 		for _, peer := range peers {
 			peerID, ok := parseDBPrimitiveID(peer.ID)
 			if !ok {
@@ -362,17 +389,26 @@ func (g *PrimitiveGraph) Register(p Primitive) Primitive {
 			for _, y := range p.Yields {
 				for _, r := range peer.Requires {
 					if strings.EqualFold(y.Type, r.Type) && strings.EqualFold(y.Key, r.Key) {
-						_ = ps.LinkDAG(ctx, taskID, insertedDBID, peerID, y.Type, y.Key)
+						addEdge(insertedDBID, peerID, y.Type, y.Key)
 					}
 				}
 			}
 			for _, r := range p.Requires {
 				for _, y := range peer.Yields {
 					if strings.EqualFold(y.Type, r.Type) && strings.EqualFold(y.Key, r.Key) {
-						_ = ps.LinkDAG(ctx, taskID, peerID, insertedDBID, y.Type, y.Key)
+						addEdge(peerID, insertedDBID, y.Type, y.Key)
 					}
 				}
 			}
+		}
+		if len(edges) > 0 {
+			go func(store *db.PrimitiveStore, tid int64, batch []primitiveDAGEdge) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				for _, e := range batch {
+					_ = store.LinkDAG(ctx, tid, e.sourceID, e.targetID, e.capType, e.capKey)
+				}
+			}(ps, taskID, edges)
 		}
 	}
 

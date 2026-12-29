@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Autumn-27/artex/db"
@@ -115,6 +116,60 @@ type chatVars struct{ DataDir, WorkDir, Now string }
 // but each agent decides on/off). emit receives each execution step (thinking /
 // tool_use / tool_result / text / result), tagged with the agent key as the
 // worker lane.
+func sanitizeSessionDirName(sessionID string) string {
+	s := strings.TrimSpace(sessionID)
+	if s == "" {
+		return "default"
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	clean := strings.Trim(b.String(), ".")
+	for strings.Contains(clean, "..") {
+		clean = strings.ReplaceAll(clean, "..", "_")
+	}
+	if clean == "" || clean == "." || clean == ".." {
+		return "default"
+	}
+	return clean
+}
+
+// appendChatRoleTools mounts role-specific tools while skipping store-backed tools managed by domainReg.
+func appendChatRoleTools(base []actool.CoreTool, tsx *ToolSet, agentKey string, vision bool) []actool.CoreTool {
+	domainManaged := map[string]bool{
+		"list_assets": true, "insert_assets": true, "list_companies": true,
+		"triage_finding": true, "audit_finding": true,
+	}
+	switch agentKey {
+	case "pentest":
+		for _, pt := range tsx.PentestTools() {
+			if domainManaged[pt.Name()] {
+				continue
+			}
+			base = append(base, pt)
+		}
+	case "retester":
+		for _, rt := range tsx.RetesterTools() {
+			if domainManaged[rt.Name()] {
+				continue
+			}
+			base = append(base, rt)
+		}
+	}
+	if vision {
+		tsx.SetVision(true)
+		base = append(base, tsx.viewImage())
+	}
+	return base
+}
+
 func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message string, maxTurns int, maxDuration time.Duration, webSearch bool, emit func(db.Activity)) (string, error) {
 	// gate the global web-search opts by this agent's own flag.
 	ws := c.webSearch
@@ -124,7 +179,13 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 	// Per-session working directory: <workDir>/sessions/<sessionID>/
 	// Isolates file writes across conversations, mirroring how workers use i<intentID>/.
-	sessionWorkDir := filepath.Join(c.workDir, "sessions", sessionID)
+	safeSessionID := sanitizeSessionDirName(sessionID)
+	sessionsRoot := filepath.Clean(filepath.Join(c.workDir, "sessions"))
+	sessionWorkDir := filepath.Join(sessionsRoot, safeSessionID)
+	if rel, err := filepath.Rel(sessionsRoot, sessionWorkDir); err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		safeSessionID = "default"
+		sessionWorkDir = filepath.Join(sessionsRoot, safeSessionID)
+	}
 	_ = os.MkdirAll(sessionWorkDir, 0o755)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, sessionWorkDir)
 	ctx = guard.WithPathPolicy(ctx, taskPathPolicy(c.workDir, sessionWorkDir))
@@ -143,28 +204,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		tsx.SetEgressProxy(effectiveProxyURL(c.proxyAddr, c.proxyAuthAddr), c.proxyCACert)
 	}
 	if tsx != nil {
-		switch agentKey {
-		case "pentest":
-			// Defer store-backed tools (list_assets, insert_assets, list_companies, triage_finding,
-			// audit_finding) to server/assembly.go's domainReg so live DB stores are bound instead
-			// of being shadowed by a nil-store ToolSet.
-			domainManaged := map[string]bool{
-				"list_assets": true, "insert_assets": true, "list_companies": true,
-				"triage_finding": true, "audit_finding": true,
-			}
-			for _, pt := range tsx.PentestTools() {
-				if domainManaged[pt.Name()] {
-					continue
-				}
-				base = append(base, pt)
-			}
-		case "retester":
-			base = append(base, tsx.RetesterTools()...)
-		}
-		if c.vision() {
-			tsx.SetVision(true)
-			base = append(base, tsx.viewImage())
-		}
+		base = appendChatRoleTools(base, tsx, agentKey, c.vision())
 	}
 	ctx = WithRunInfo(ctx, RunInfo{SessionID: sessionID, Kind: KindChat})
 	tools, def, cleanup := AugmentTools(ctx, agentKey, base)
@@ -227,7 +267,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		opts.SessionID = sessionID
 	}
 	// 实验功能:开启后由 noa 接管上下文压缩(归档集中在 <workDir>/noa/<SessionID> 下,持久)。
-	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+sessionID, noaWarn("chat-"+sessionID))
+	enableNoa(&opts, c.noaEnabledFn, c.workDir, "chat-"+safeSessionID, noaWarn("chat-"+safeSessionID))
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close()

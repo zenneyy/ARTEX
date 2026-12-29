@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/llmrec"
@@ -154,10 +155,13 @@ func InferModelContextWindowK(model string) int {
 	case strings.Contains(m, "deepseek-v4.1"),
 		strings.Contains(m, "deepseek-v4"),
 		strings.Contains(m, "1024k"),
-		strings.Contains(m, "1m"),
+		strings.Contains(m, "gemini-4"),
+		strings.Contains(m, "gemini-3"),
 		strings.Contains(m, "gemini-2"),
 		strings.Contains(m, "gemini-1.5"),
-		strings.Contains(m, "gpt-4.1"):
+		strings.Contains(m, "gpt-4.1"),
+		strings.HasSuffix(m, "-1m"),
+		strings.Contains(m, "-1m-"):
 		return 1024
 	case strings.Contains(m, "deepseek-chat"),
 		strings.Contains(m, "deepseek-reasoner"),
@@ -450,7 +454,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// them: norma builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	if capt != nil {
+		capt.SetRequest(requestBodySnapshot(req))
+	}
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil || resp == nil {
@@ -459,7 +465,9 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// Tee rather than read: a 200 is an SSE stream that must keep streaming. The
 	// 429 branch below reads through this wrapper, so its body lands in the
 	// capture before being replaced.
-	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	if capt != nil {
+		resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+	}
 
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
@@ -753,18 +761,21 @@ func logTestConnection(c Config, capt *llmrec.Capture) {
 	}
 }
 
-// clipBody trims a wire body for logging. 4K is plenty to show an error JSON or
-// the head of an SSE stream while bounding a runaway response.
+// clipBody trims a wire body for logging on a valid UTF-8 rune boundary.
 func clipBody(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "(空)"
 	}
 	const max = 4096
-	if len(s) > max {
-		return s[:max] + fmt.Sprintf("…(截断,共 %d 字节)", len(s))
+	if len(s) <= max {
+		return s
 	}
-	return s
+	end := max
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + fmt.Sprintf("…(截断,共 %d 字节)", len(s))
 }
 
 // TestConnection makes a minimal real completion to verify the provider/model/

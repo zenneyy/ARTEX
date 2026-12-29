@@ -42,13 +42,19 @@ func formatBurpURL(host, port string) string {
 	if h == "" {
 		h = "127.0.0.1"
 	}
+	scheme := "http"
 	if strings.Contains(h, "://") {
-		if u, err := url.Parse(h); err == nil && u.Hostname() != "" {
-			h = u.Hostname()
+		if u, err := url.Parse(h); err == nil {
+			if strings.EqualFold(u.Scheme, "https") {
+				scheme = "https"
+			}
+			if u.Hostname() != "" {
+				h = u.Hostname()
+			}
 		}
 	}
 	h = strings.Trim(h, "[]")
-	return "http://" + net.JoinHostPort(h, port)
+	return scheme + "://" + net.JoinHostPort(h, port)
 }
 
 // ResolveBurpConfig returns the effective Burp connectivity configuration.
@@ -124,9 +130,9 @@ type BurpScopeMeta struct {
 }
 
 var (
-	burpMetaMu           sync.RWMutex
-	burpScopeMetaHook    func(ctx context.Context, taskID int64) BurpScopeMeta
-	burpTaskContextHook  func(ctx context.Context, t *ToolSet)
+	burpMetaMu          sync.RWMutex
+	burpScopeMetaHook   func(ctx context.Context, taskID int64) BurpScopeMeta
+	burpTaskContextHook func(ctx context.Context, t *ToolSet)
 )
 
 // SetBurpScopeMetaHook registers a callback supplying task CIDRs, ports, and HackerOne/Bugcrowd handle.

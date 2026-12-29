@@ -87,3 +87,18 @@ func TestUnlockGatingFlow(t *testing.T) {
 		t.Fatal("gated tool should be unlocked after skill load")
 	}
 }
+
+func TestAppendBoundedSkillIndexUncappedWhenZero(t *testing.T) {
+	t.Cleanup(func() { SetRuntimeConfig(nil) })
+	zero := 0
+	SetRuntimeConfig(&RuntimeConfig{MaxSkillIndexRunesValue: &zero})
+
+	longSkills := "## Available Skills\n" + strings.Repeat("- skill-item-with-description\n", 400)
+	got := appendBoundedSkillIndex("BASE", longSkills)
+	if strings.Contains(got, "…(truncated)") {
+		t.Fatalf("expected uncapped skill index when MaxSkillIndexRunes=0")
+	}
+	if !strings.Contains(got, longSkills) {
+		t.Fatalf("expected full skill index preserved")
+	}
+}

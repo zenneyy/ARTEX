@@ -3,7 +3,6 @@ package validators
 import (
 	"context"
 	"encoding/json"
-	"html"
 	"net/http"
 	"net/url"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/fetch"
@@ -34,15 +34,31 @@ func artexDOMHookWithCanary(canary string) string {
 const __ARTEX_CANARY = ` + string(canaryJSON) + `;
 const __hasCanary = (v) => {
     const s = String(v || '');
-    return __ARTEX_CANARY ? s.includes(__ARTEX_CANARY) : /<script|\bon(?:load|error|focus|toggle|mouse\w+|animationstart)\s*=|javascript:/i.test(s);
+    return __ARTEX_CANARY ? s.includes(__ARTEX_CANARY) : /<script|\bon(?:load|error|focus|toggle|mouse\w+|animationstart|begin|beforetoggle)\s*=|javascript:/i.test(s);
 };
 window.__artex_xss_sink = false;
 window.__artex_sink_detail = '';
 const _mark = (d) => { window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); };
-const __pageHasCanary = () => !__ARTEX_CANARY || String(location.href || '').includes(__ARTEX_CANARY) || (document.documentElement && String(document.documentElement.innerHTML || '').includes(__ARTEX_CANARY));
+const __domHasCanarySink = () => {
+    if (!__ARTEX_CANARY) return true;
+    try {
+        for (const el of document.querySelectorAll('script,svg,img,details,input,iframe,object,a,[onload],[onerror],[onfocus],[ontoggle],[onanimationstart],[onbegin]')) {
+            const oh = String(el.outerHTML || '');
+            if (oh.includes(__ARTEX_CANARY)) {
+                if (el.tagName === 'SCRIPT' && el.type && !/^(?:text\/javascript|application\/javascript|module)$/i.test(el.type)) continue;
+                return true;
+            }
+        }
+    } catch (_) {}
+    return false;
+};
 for (const fn of ['alert','confirm','prompt']) {
     const orig = window[fn];
-    window[fn] = function(...a){ if (__hasCanary(a.join(' ')) || __pageHasCanary()) { _mark('dialog:'+fn); } return orig ? orig.apply(this, a) : undefined; };
+    window[fn] = function(...a){
+        const arg = a.join(' ');
+        if (__hasCanary(arg) || (arg === '1' && __domHasCanarySink())) { _mark('dialog:'+fn); }
+        return orig ? orig.apply(this, a) : undefined;
+    };
 }
 const _origEval = window.eval;
 window.eval = function(s){ if (__hasCanary(s)) { _mark('eval'); } return _origEval.call(this, s); };
@@ -55,12 +71,16 @@ for (const tfn of ['setTimeout', 'setInterval']) {
         return origT.call(this, fn, ...rest);
     };
 }
-const _origDocWrite = Document.prototype.write;
-Document.prototype.write = function(...a){
-    const txt = a.join('');
-    if (/<script|\bon[a-z]+\s*=|javascript:/i.test(txt) && __hasCanary(txt)) { _mark('document.write'); }
-    return _origDocWrite.apply(this, a);
-};
+for (const wfn of ['write', 'writeln']) {
+    const origDocW = Document.prototype[wfn];
+    if (origDocW) {
+        Document.prototype[wfn] = function(...a){
+            const txt = a.join('');
+            if (/<script|\bon[a-z]+\s*=|javascript:/i.test(txt) && __hasCanary(txt)) { _mark('document.'+wfn); }
+            return origDocW.apply(this, a);
+        };
+    }
+}
 for (const prop of ['innerHTML', 'outerHTML']) {
     const desc = Object.getOwnPropertyDescriptor(Element.prototype, prop);
     if (desc && desc.set) {
@@ -83,16 +103,82 @@ if (_origInsertAdj) {
         return _origInsertAdj.call(this, pos, htmlStr);
     };
 }
+if (typeof Range !== 'undefined' && Range.prototype.createContextualFragment) {
+    const _origCCF = Range.prototype.createContextualFragment;
+    Range.prototype.createContextualFragment = function(htmlStr) {
+        const s = String(htmlStr || '');
+        if (/<script|\bon[a-z]+\s*=|javascript:/i.test(s) && __hasCanary(s)) { _mark('createContextualFragment'); }
+        return _origCCF.call(this, htmlStr);
+    };
+}
+if (typeof HTMLIFrameElement !== 'undefined') {
+    const sdDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'srcdoc');
+    if (sdDesc && sdDesc.set) {
+        Object.defineProperty(HTMLIFrameElement.prototype, 'srcdoc', {
+            configurable: true,
+            get: sdDesc.get,
+            set(v) {
+                const s = String(v || '');
+                if (/<script|\bon[a-z]+\s*=|javascript:/i.test(s) && __hasCanary(s)) { _mark('iframe.srcdoc'); }
+                return sdDesc.set.call(this, v);
+            }
+        });
+    }
+    const srcDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
+    if (srcDesc && srcDesc.set) {
+        Object.defineProperty(HTMLIFrameElement.prototype, 'src', {
+            configurable: true,
+            get: srcDesc.get,
+            set(v) {
+                const s = String(v || '');
+                if (/^\s*javascript:/i.test(s) && __hasCanary(s)) { _mark('iframe.src'); }
+                return srcDesc.set.call(this, v);
+            }
+        });
+    }
+}
+if (typeof Location !== 'undefined') {
+    for (const lfn of ['assign', 'replace']) {
+        const origL = Location.prototype[lfn];
+        if (origL) {
+            try {
+                Location.prototype[lfn] = function(u) {
+                    const s = String(u || '');
+                    if (/^\s*javascript:/i.test(s) && __hasCanary(s)) { _mark('location.' + lfn); }
+                    return origL.call(this, u);
+                };
+            } catch (_) {}
+        }
+    }
+    try {
+        const hrefDesc = Object.getOwnPropertyDescriptor(Location.prototype, 'href');
+        if (hrefDesc && hrefDesc.set && hrefDesc.configurable) {
+            Object.defineProperty(Location.prototype, 'href', {
+                configurable: true,
+                get: hrefDesc.get,
+                set(v) {
+                    const s = String(v || '');
+                    if (/^\s*javascript:/i.test(s) && __hasCanary(s)) { _mark('location.href'); }
+                    return hrefDesc.set.call(this, v);
+                }
+            });
+        }
+    } catch (_) {}
+}
 const _observeRoot = (root) => {
     if (!root) return;
     try {
         new MutationObserver((muts) => {
             for (const m of muts) {
                 for (const n of m.addedNodes || []) {
-                    if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror') || n.hasAttribute?.('onfocus'))) {
-                        const oh = String(n.outerHTML || n.textContent || '');
-                        if (__ARTEX_CANARY ? oh.includes(__ARTEX_CANARY) : (n.tagName !== 'SCRIPT' && !n.src)) {
-                            _mark('dom_sink:' + n.tagName);
+                    if (n && n.nodeType === 1) {
+                        const isExecScript = n.tagName === 'SCRIPT' && (!n.type || /^(?:text\/javascript|application\/javascript|module)$/i.test(n.type));
+                        const hasOnAttr = Array.from(n.attributes || []).some(a => /^on[a-z]+$/i.test(a.name));
+                        if (isExecScript || hasOnAttr) {
+                            const oh = String(n.outerHTML || n.textContent || '');
+                            if (__ARTEX_CANARY ? oh.includes(__ARTEX_CANARY) : (n.tagName !== 'SCRIPT' && !n.src)) {
+                                _mark('dom_sink:' + n.tagName);
+                            }
                         }
                     }
                 }
@@ -108,8 +194,9 @@ if (_origAttachShadow) {
         return sr;
     };
 }
+_observeRoot(document);
 window.addEventListener('DOMContentLoaded', () => {
-    _observeRoot(document.documentElement || document);
+    if (document.documentElement) _observeRoot(document.documentElement);
 });
 `
 }
@@ -177,14 +264,14 @@ def _is_disallowed_ip(ip):
     return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified
 
 def _ssrf_blocked(req_url):
-    if allow_internal:
-        return False
     try:
         pu = _up.urlparse(req_url)
         if pu.scheme in ("data", "about", "blob"):
             return False
         if pu.scheme not in ("http", "https"):
             return True
+        if allow_internal or bool(proxy):
+            return False
         host = (pu.hostname or "").strip().lower().rstrip(".")
         if not host or host in ("localhost", "metadata.google.internal", "metadata"):
             return True
@@ -298,15 +385,31 @@ try:
             const __ARTEX_CANARY = {json.dumps(probe_canary)};
             const __hasCanary = (v) => {{
                 const s = String(v || '');
-                return __ARTEX_CANARY ? s.includes(__ARTEX_CANARY) : /<script|\\bon(?:load|error|focus|toggle|mouse\\w+|animationstart)\\s*=|javascript:/i.test(s);
+                return __ARTEX_CANARY ? s.includes(__ARTEX_CANARY) : /<script|\\bon(?:load|error|focus|toggle|mouse\\w+|animationstart|begin|beforetoggle)\\s*=|javascript:/i.test(s);
             }};
             window.__artex_xss_sink = false;
             window.__artex_sink_detail = '';
             const _mark = (d) => {{ window.__artex_xss_sink = true; window.__artex_sink_detail = String(d || ''); }};
-            const __pageHasCanary = () => !__ARTEX_CANARY || String(location.href || '').includes(__ARTEX_CANARY) || (document.documentElement && String(document.documentElement.innerHTML || '').includes(__ARTEX_CANARY));
+            const __domHasCanarySink = () => {{
+                if (!__ARTEX_CANARY) return true;
+                try {{
+                    for (const el of document.querySelectorAll('script,svg,img,details,input,iframe,object,a,[onload],[onerror],[onfocus],[ontoggle],[onanimationstart],[onbegin]')) {{
+                        const oh = String(el.outerHTML || '');
+                        if (oh.includes(__ARTEX_CANARY)) {{
+                            if (el.tagName === 'SCRIPT' && el.type && !/^(?:text\\/javascript|application\\/javascript|module)$/i.test(el.type)) continue;
+                            return true;
+                        }}
+                    }}
+                }} catch (_) {{}}
+                return false;
+            }};
             for (const fn of ['alert','confirm','prompt']) {{
                 const orig = window[fn];
-                window[fn] = function(...a){{ if (__hasCanary(a.join(' ')) || __pageHasCanary()) {{ _mark('dialog:'+fn); }} return orig ? orig.apply(this, a) : undefined; }};
+                window[fn] = function(...a){{
+                    const arg = a.join(' ');
+                    if (__hasCanary(arg) || (arg === '1' && __domHasCanarySink())) {{ _mark('dialog:'+fn); }}
+                    return orig ? orig.apply(this, a) : undefined;
+                }};
             }}
             for (const wfn of ['write', 'writeln']) {{
                 const origW = Document.prototype[wfn];
@@ -317,6 +420,36 @@ try:
             const _origIAH = Element.prototype.insertAdjacentHTML;
             if (_origIAH) {{
                 Element.prototype.insertAdjacentHTML = function(pos, html) {{ const s = String(html || ''); if (/<script|\\bon[a-z]+\\s*=|javascript:/i.test(s) && __hasCanary(s)) {{ _mark('insertAdjacentHTML'); }} return _origIAH.call(this, pos, html); }};
+            }}
+            if (typeof Range !== 'undefined' && Range.prototype.createContextualFragment) {{
+                const _origCCF = Range.prototype.createContextualFragment;
+                Range.prototype.createContextualFragment = function(html) {{ const s = String(html || ''); if (/<script|\\bon[a-z]+\\s*=|javascript:/i.test(s) && __hasCanary(s)) {{ _mark('createContextualFragment'); }} return _origCCF.call(this, html); }};
+            }}
+            if (typeof HTMLIFrameElement !== 'undefined') {{
+                const sdDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'srcdoc');
+                if (sdDesc && sdDesc.set) {{
+                    Object.defineProperty(HTMLIFrameElement.prototype, 'srcdoc', {{
+                        configurable: true, get: sdDesc.get,
+                        set(v) {{ const s = String(v || ''); if (/<script|\\bon[a-z]+\\s*=|javascript:/i.test(s) && __hasCanary(s)) {{ _mark('iframe.srcdoc'); }} return sdDesc.set.call(this, v); }}
+                    }});
+                }}
+                const srcDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'src');
+                if (srcDesc && srcDesc.set) {{
+                    Object.defineProperty(HTMLIFrameElement.prototype, 'src', {{
+                        configurable: true, get: srcDesc.get,
+                        set(v) {{ const s = String(v || ''); if (/^\\s*javascript:/i.test(s) && __hasCanary(s)) {{ _mark('iframe.src'); }} return srcDesc.set.call(this, v); }}
+                    }});
+                }}
+            }}
+            if (typeof Location !== 'undefined') {{
+                for (const lfn of ['assign', 'replace']) {{
+                    const origL = Location.prototype[lfn];
+                    if (origL) {{
+                        try {{
+                            Location.prototype[lfn] = function(u) {{ const s = String(u || ''); if (/^\\s*javascript:/i.test(s) && __hasCanary(s)) {{ _mark('location.' + lfn); }} return origL.call(this, u); }};
+                        }} catch (_) {{}}
+                    }}
+                }}
             }}
             const _origEval = window.eval;
             window.eval = function(s){{ if (__hasCanary(s)) {{ _mark('eval'); }} return _origEval.call(this, s); }};
@@ -344,10 +477,14 @@ try:
                     new MutationObserver((muts) => {{
                         for (const m of muts) {{
                             for (const n of m.addedNodes || []) {{
-                                if (n && n.nodeType === 1 && (n.tagName === 'SCRIPT' || n.hasAttribute?.('onload') || n.hasAttribute?.('onerror') || n.hasAttribute?.('onfocus'))) {{
-                                    const oh = String(n.outerHTML || n.textContent || '');
-                                    if (__ARTEX_CANARY ? oh.includes(__ARTEX_CANARY) : (n.tagName !== 'SCRIPT' && !n.src)) {{
-                                        _mark('dom_sink:' + n.tagName);
+                                if (n && n.nodeType === 1) {{
+                                    const isExecScript = n.tagName === 'SCRIPT' && (!n.type || /^(?:text\\/javascript|application\\/javascript|module)$/i.test(n.type));
+                                    const hasOnAttr = Array.from(n.attributes || []).some(a => /^on[a-z]+$/i.test(a.name));
+                                    if (isExecScript || hasOnAttr) {{
+                                        const oh = String(n.outerHTML || n.textContent || '');
+                                        if (__ARTEX_CANARY ? oh.includes(__ARTEX_CANARY) : (n.tagName !== 'SCRIPT' && !n.src)) {{
+                                            _mark('dom_sink:' + n.tagName);
+                                        }}
                                     }}
                                 }}
                             }}
@@ -359,7 +496,8 @@ try:
             if (_origAttachShadow) {{
                 Element.prototype.attachShadow = function(init) {{ const sr = _origAttachShadow.call(this, init); _observeRoot(sr); return sr; }};
             }}
-            window.addEventListener('DOMContentLoaded', () => {{ _observeRoot(document.documentElement || document); }});
+            _observeRoot(document);
+            window.addEventListener('DOMContentLoaded', () => {{ if (document.documentElement) _observeRoot(document.documentElement); }});
         """)
         dialog_msgs = []
         def on_dialog(d):
@@ -376,7 +514,7 @@ try:
             if pg.evaluate("() => Boolean(window.__artex_xss_sink)"):
                 executed = True
                 sink_detail = str(pg.evaluate("() => String(window.__artex_sink_detail || '')"))
-            elif not executed and dialog_msgs and probe_canary:
+            else:
                 for fr in pg.frames:
                     try:
                         if fr.evaluate("() => Boolean(window.__artex_xss_sink)"):
@@ -385,8 +523,9 @@ try:
                             break
                     except Exception:
                         pass
-                if not executed and probe_canary in (pg.content() or ""):
-                    executed = True
+                if not executed and dialog_msgs and probe_canary and any(m.strip() == "1" for m in dialog_msgs):
+                    if pg.evaluate("() => typeof __domHasCanarySink === 'function' && __domHasCanarySink()"):
+                        executed = True
         except Exception:
             pass
         browser.close()
@@ -466,14 +605,16 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	if !ok {
 		return BrowserExecResult{Skipped: true, Detail: "本机无 chromium/chrome，执行断言跳过（反射证据维持 warn）"}
 	}
-	allowInternal := os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS") == "1" || os.Getenv("ARTEX_ALLOW_PRIVATE_LAB") == "1"
+	allowInternal := config.AllowInternalTargets() ||
+		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" ||
+		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
 	enforceSSRF := strings.TrimSpace(req.ProxyURL) == "" && !allowInternal
 	if enforceSSRF {
 		if err := sandbox.ValidateExternalURL(ctx, probeURL, true, true); err != nil {
 			return BrowserExecResult{Skipped: true, Detail: "浏览器目标被 SSRF 策略拦截: " + err.Error()}
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 18*time.Second)
 	defer cancel()
 
 	opts := append(chromedp.DefaultExecAllocatorOptions[:],
@@ -492,14 +633,16 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	defer cancelTask()
 
 	var executed atomic.Bool
-	var dialogSeen atomic.Bool
+	var dialogOne atomic.Bool
 	dialogs := chromedp.Events(taskCtx, page.JavascriptDialogOpening)
 	go func() {
 		for ev, err := range dialogs {
 			if err != nil {
 				return
 			}
-			dialogSeen.Store(true)
+			if strings.TrimSpace(ev.Message) == "1" {
+				dialogOne.Store(true)
+			}
 			if canary == "" || strings.Contains(ev.Message, canary) {
 				executed.Store(true)
 			}
@@ -508,8 +651,8 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 	}()
 
 	navURL := probeURL
-	useFetchJSON := method == http.MethodPost && req.Param != "" && paramIn == "json"
-	if useFetchJSON || enforceSSRF {
+	useFetchPost := method == http.MethodPost && req.Param != "" && (paramIn == "json" || paramIn == "form" || paramIn == "body" || paramIn == "")
+	if useFetchPost || enforceSSRF {
 		paused := chromedp.Events(taskCtx, fetch.RequestPaused)
 		go func() {
 			handled := false
@@ -529,7 +672,7 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 						}
 					}
 				}
-				if !useFetchJSON || handled {
+				if !useFetchPost || handled {
 					_, _ = chromedp.Call(taskCtx, fetch.ContinueRequest, fetch.ContinueRequestParams{RequestID: ev.RequestID})
 					continue
 				}
@@ -543,33 +686,40 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 						hdrs = append(hdrs, &fetch.HeaderEntry{Name: hk, Value: vs})
 					}
 				}
-				hdrs = append(hdrs, &fetch.HeaderEntry{Name: "Content-Type", Value: "application/json"})
 				for k, v := range extraHeaders {
 					hdrs = append(hdrs, &fetch.HeaderEntry{Name: k, Value: v})
 				}
-				bodyMap := map[string]any{}
-				if strings.TrimSpace(req.BaseBody) != "" {
-					_ = json.Unmarshal([]byte(req.BaseBody), &bodyMap)
+				var postBytes []byte
+				if paramIn == "json" {
+					hdrs = append(hdrs, &fetch.HeaderEntry{Name: "Content-Type", Value: "application/json"})
+					bodyMap := map[string]any{}
+					if strings.TrimSpace(req.BaseBody) != "" {
+						_ = json.Unmarshal([]byte(req.BaseBody), &bodyMap)
+					}
+					setNestedJSONField(bodyMap, req.Param, req.Payload)
+					postBytes, _ = json.Marshal(bodyMap)
+				} else {
+					hdrs = append(hdrs, &fetch.HeaderEntry{Name: "Content-Type", Value: "application/x-www-form-urlencoded"})
+					vals := url.Values{}
+					if strings.TrimSpace(req.BaseBody) != "" {
+						if parsed, perr := url.ParseQuery(req.BaseBody); perr == nil {
+							vals = parsed
+						}
+					}
+					vals.Set(req.Param, req.Payload)
+					postBytes = []byte(vals.Encode())
 				}
-				setNestedJSONField(bodyMap, req.Param, req.Payload)
-				jsonBody, _ := json.Marshal(bodyMap)
 				_, _ = chromedp.Call(taskCtx, fetch.ContinueRequest, fetch.ContinueRequestParams{
 					RequestID: ev.RequestID,
 					Method:    http.MethodPost,
 					Headers:   hdrs,
-					PostData:  jsonBody,
+					PostData:  postBytes,
 				})
 				if !enforceSSRF {
 					_, _ = chromedp.Call(taskCtx, fetch.Disable, cdp.Empty{})
 				}
 			}
 		}()
-	} else if method == http.MethodPost && req.Param != "" && (paramIn == "form" || paramIn == "body" || paramIn == "") {
-		formHTML := `<!doctype html><html><body><form id="f" method="POST" action="` +
-			html.EscapeString(probeURL) + `"><input type="hidden" name="` +
-			html.EscapeString(req.Param) + `" value="` +
-			html.EscapeString(req.Payload) + `"/></form><script>document.getElementById('f').submit();</script></body></html>`
-		navURL = "data:text/html;charset=utf-8," + url.PathEscape(formHTML)
 	}
 
 	cdpStep := func(fn func(context.Context) error) chromedp.Action[chromedp.Void] {
@@ -596,8 +746,27 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 			_, err := chromedp.Call(c, network.SetExtraHTTPHeaders, network.SetExtraHTTPHeadersParams{Headers: netHdrs})
 			return err
 		}))
+		if rawCookie := headerCI(extraHeaders, "Cookie"); rawCookie != "" {
+			steps = append(steps, cdpStep(func(c context.Context) error {
+				for _, part := range strings.Split(rawCookie, ";") {
+					p := strings.TrimSpace(part)
+					if eq := strings.IndexByte(p, '='); eq > 0 {
+						ckName := strings.TrimSpace(p[:eq])
+						ckVal := strings.TrimSpace(p[eq+1:])
+						if ckName != "" {
+							_, _ = chromedp.Call(c, network.SetCookie, network.SetCookieParams{
+								Name:  ckName,
+								Value: ckVal,
+								URL:   probeURL,
+							})
+						}
+					}
+				}
+				return nil
+			}))
+		}
 	}
-	if useFetchJSON || enforceSSRF {
+	if useFetchPost || enforceSSRF {
 		steps = append(steps, cdpStep(func(c context.Context) error {
 			var pats []*fetch.RequestPattern
 			if !enforceSSRF {
@@ -616,15 +785,46 @@ func ProbeBrowserSpec(ctx context.Context, req BrowserExecRequest) BrowserExecRe
 		chromedp.Sleep(3*time.Second),
 	)
 
-	evErr := chromedp.Do(taskCtx, steps...)
-	sinkTriggered, _ := chromedp.Run(taskCtx, chromedp.Evaluate[bool](`Boolean(window.__artex_xss_sink)`))
-	sinkDetail, _ := chromedp.Run(taskCtx, chromedp.Evaluate[string](`String(window.__artex_sink_detail || '')`))
-	if sinkTriggered {
+	navCtx, cancelNav := context.WithTimeout(taskCtx, 12*time.Second)
+	evErr := chromedp.Do(navCtx, steps...)
+	cancelNav()
+
+	evalCtx, cancelEval := context.WithTimeout(taskCtx, 3*time.Second)
+	defer cancelEval()
+	sinkDetail, _ := chromedp.Run(evalCtx, chromedp.Evaluate[string](`(() => {
+		if (window.__artex_xss_sink) return String(window.__artex_sink_detail || 'main');
+		const seen = new Set();
+		const walk = (w) => {
+			if (!w || seen.has(w)) return '';
+			seen.add(w);
+			try {
+				if (w.__artex_xss_sink) return String(w.__artex_sink_detail || 'frame');
+				for (let i = 0; i < (w.frames ? w.frames.length : 0); i++) {
+					const r = walk(w.frames[i]);
+					if (r) return r;
+				}
+			} catch (_) {}
+			return '';
+		};
+		return walk(window);
+	})()`))
+	if sinkDetail != "" {
 		executed.Store(true)
-	} else if !executed.Load() && dialogSeen.Load() && canary != "" {
-		canaryJSON, _ := json.Marshal(canary)
-		hasCanary, _ := chromedp.Run(taskCtx, chromedp.Evaluate[bool](`Boolean((document.documentElement && document.documentElement.innerHTML.includes(`+string(canaryJSON)+`)) || String(location.href||'').includes(`+string(canaryJSON)+`))`))
-		if hasCanary {
+	} else if !executed.Load() && dialogOne.Load() && canary != "" {
+		hasCanaryDOM, _ := chromedp.Run(evalCtx, chromedp.Evaluate[bool](`(() => {
+			const c = `+func() string { b, _ := json.Marshal(canary); return string(b) }()+`;
+			try {
+				for (const el of document.querySelectorAll('script,svg,img,details,input,iframe,object,a,[onload],[onerror],[onfocus],[ontoggle],[onanimationstart],[onbegin]')) {
+					const oh = String(el.outerHTML || '');
+					if (oh.includes(c)) {
+						if (el.tagName === 'SCRIPT' && el.type && !/^(?:text\/javascript|application\/javascript|module)$/i.test(el.type)) continue;
+						return true;
+					}
+				}
+			} catch (_) {}
+			return false;
+		})()`))
+		if hasCanaryDOM {
 			executed.Store(true)
 		}
 	}
@@ -656,20 +856,27 @@ func probeBrowserRemote(ctx context.Context, probeURL, proxyURL, method, paramIn
 			hdrJSON = string(b)
 		}
 	}
+	env := []string{
+		"PROBE_URL=" + probeURL,
+		"PROXY_URL=" + proxyURL,
+		"PROBE_METHOD=" + method,
+		"PARAM_IN=" + paramIn,
+		"PARAM_NAME=" + paramName,
+		"INJECT_PAYLOAD=" + injectedPayload,
+		"PROBE_CANARY=" + canary,
+		"BASE_BODY=" + baseBody,
+		"PROBE_HEADERS_JSON=" + hdrJSON,
+	}
+	if config.AllowInternalTargets() || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" {
+		env = append(env, "ARTEX_ALLOW_INTERNAL_TARGETS=1")
+	}
+	if config.AllowInternalTargets() || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1" {
+		env = append(env, "ARTEX_ALLOW_PRIVATE_LAB=1")
+	}
 	out, err := sandbox.RunToolExec(rctx, sandbox.ExecRequest{
 		Program: sandbox.RunnerPythonBin(),
 		Args:    []string{"-c", remoteXSSDialogScript},
-		Env: []string{
-			"PROBE_URL=" + probeURL,
-			"PROXY_URL=" + proxyURL,
-			"PROBE_METHOD=" + method,
-			"PARAM_IN=" + paramIn,
-			"PARAM_NAME=" + paramName,
-			"INJECT_PAYLOAD=" + injectedPayload,
-			"PROBE_CANARY=" + canary,
-			"BASE_BODY=" + baseBody,
-			"PROBE_HEADERS_JSON=" + hdrJSON,
-		},
+		Env:     env,
 		Timeout: 20 * time.Second,
 	})
 	var parsed struct {

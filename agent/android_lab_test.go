@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -173,5 +174,48 @@ func TestAndroidLab_MobileToolsModeGates(t *testing.T) {
 	res, err = tsNon.mobileDeviceManage().Call(ctx, json.RawMessage(`{"action":"prepare_apk","apk_path":"app.apk"}`), nil)
 	if err != nil || !res.IsError || !strings.Contains(res.Flatten(), "allow_device_install") {
 		t.Fatalf("expected allow_device_install block when disabled, got err=%v out=%q", err, res.Flatten())
+	}
+}
+
+func TestAndroidLabWave2AFixes(t *testing.T) {
+	t.Cleanup(func() { SetAndroidLabConfigResolver(nil) })
+
+	// 1. Custom IPv6 & missing port formatting
+	if addr, port := ResolveAndroidProxyTarget(AndroidLabConfig{ProxyMode: "custom", ProxyURL: "::1"}); addr != "[::1]:8080" || port != 8080 {
+		t.Fatalf("expected [::1]:8080, got %s:%d", addr, port)
+	}
+	if addr, port := ResolveAndroidProxyTarget(AndroidLabConfig{ProxyMode: "custom", ProxyURL: "http://[::1]:8443"}); addr != "[::1]:8443" || port != 8443 {
+		t.Fatalf("expected [::1]:8443, got %s:%d", addr, port)
+	}
+	if addr, port := ResolveAndroidProxyTarget(AndroidLabConfig{ProxyMode: "custom", ProxyURL: "10.0.0.5"}); addr != "10.0.0.5:8080" || port != 8080 {
+		t.Fatalf("expected 10.0.0.5:8080, got %s:%d", addr, port)
+	}
+
+	// 2. IPv6 lab Frida address recognition
+	SetAndroidLabConfigResolver(func() AndroidLabConfig {
+		return AndroidLabConfig{Enabled: true, FridaAddr: "[::1]:27042"}
+	})
+	if !IsConfiguredLabFridaAddr("[::1]:27042") {
+		t.Fatal("expected IPv6 loopback Frida address to be recognized")
+	}
+
+	// 3. UTF-8 rune-safe OutputSnippet truncation & isolated surface snapshot clones
+	ev := PublishAndroidLiveEvent(AndroidLiveEvent{
+		TaskID:        99409,
+		Title:         "UTF8 test",
+		OutputSnippet: strings.Repeat("汉", 1600), // 4800 bytes
+	})
+	if !utf8.ValidString(ev.OutputSnippet) {
+		t.Fatalf("OutputSnippet became invalid UTF-8 after truncation")
+	}
+	RecordAndroidSurfaceSnapshot(99409, AndroidSurfaceSnapshot{
+		Package:   "com.test.utf8",
+		DeepLinks: []string{"app://one"},
+	})
+	snap := GetAndroidSurfaceSnapshot(99409)
+	snap.DeepLinks[0] = "mutated://bad"
+	snap2 := GetAndroidSurfaceSnapshot(99409)
+	if snap2 == nil || len(snap2.DeepLinks) != 1 || snap2.DeepLinks[0] != "app://one" {
+		t.Fatalf("GetAndroidSurfaceSnapshot must return deep copy, got %+v", snap2)
 	}
 }

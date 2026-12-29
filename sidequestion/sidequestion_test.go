@@ -264,3 +264,35 @@ func TestMainSideConcurrencyAndIndependentCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestCaptureNilGuardsAndMultiChunkStream(t *testing.T) {
+	ctx, deps := Attach(WithPublisher(t.Context(), func(Snapshot) {}), Parent{ConversationID: 9}, harness.QueryDeps{}, nil)
+	if deps.CallModel != nil || deps.CallModelSync != nil {
+		t.Fatal("nil provider should not populate CallModel callbacks")
+	}
+	boundNil := Bind(nil, Model{Model: "none"})
+	if _, _, _, err := boundNil.Complete(ctx, fixture()); err == nil {
+		t.Fatal("nil inner provider should error on Complete")
+	}
+	streamErrCount := 0
+	for _, err := range boundNil.Stream(ctx, fixture()) {
+		if err != nil {
+			streamErrCount++
+		}
+	}
+	if streamErrCount != 1 {
+		t.Fatalf("nil inner provider stream errors=%d want 1", streamErrCount)
+	}
+
+	p := fakeProvider{stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+		return func(y func(llm.StreamEvent, error) bool) {
+			y(llm.StreamEvent{Type: llm.SETextDelta, Text: "part-1 "}, nil)
+			y(llm.StreamEvent{Type: llm.SETextDelta, Text: "part-2"}, nil)
+			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+		}
+	}}
+	out, err := (SideQuestionService{p}).Answer(t.Context(), fixture(), true, nil)
+	if err != nil || out.Text != "part-1 part-2" {
+		t.Fatalf("multi-chunk stream mismatch: %+v err=%v", out, err)
+	}
+}

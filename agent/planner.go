@@ -11,14 +11,15 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/llmguard"
 	"github.com/Autumn-27/artex/telemetry"
 	"github.com/Autumn-27/norma/agentcore"
-	"go.opentelemetry.io/otel/attribute"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/norma/transcript"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Planner is the event-driven LLM planner (docs §4.3): each time the asset or
@@ -49,12 +50,12 @@ type Planner struct {
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	runTimeout        time.Duration                          // optional per-planning-round wall-clock budget (0 = unlimited)
 	budgetResolver    func() (maxTurns int, runTimeout time.Duration)
-	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
+	compactor         *Compactor // cold-node compaction (§7); nil = disabled
 	programProfile    *db.ProgramProfile
 	taskAuthBlock     string
 	visionFn          func() bool
-	hooks             harness.HookRunner                     // optional task guard hooks (scope + path jail + traps + intercept)
-	attributions      func() map[string]any                // Guard failure-attribution reader
+	hooks             harness.HookRunner    // optional task guard hooks (scope + path jail + traps + intercept)
+	attributions      func() map[string]any // Guard failure-attribution reader
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -530,9 +531,15 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			return ok
 		})
 	}
-	tsx.SetEgressProxy(p.proxyAddr, p.proxyCACert)
+	tsx.SetEgressProxy(effectiveProxyURLForTask(p.proxyAddr, p.proxyAuthAddr, taskID), p.proxyCACert)
 	tsx.SetVision(p.vision())
 	tsx.SetProgramProfile(p.programProfile)
+	if taskID > 0 {
+		ctx = llmguard.WithAuthorizedEngagement(ctx, llmguard.AuthorizedEngagement{
+			Authorized:   true,
+			EngagementID: fmt.Sprintf("task-%d", taskID),
+		})
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
@@ -557,37 +564,47 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if ooda, ok := overviewData["ooda"].(OODADecision); ok {
 		switch ooda.CurrentState {
 		case StateWeaponizationReady:
+			autoPromoted := false
 			if ooda.ChainToWeaponize != nil && taskID > 0 {
 				tb := GetTaskBlackboard(taskID)
 				gid := ooda.ChainToWeaponize.GoalPrimitive.ID
 				if gid != "" && !tb.IsChainSettled(gid) {
-					if _, promoted := tb.IsChainPromoted(gid); !promoted {
-						if promRes, perr := PromoteTaskExploitChain(ctx, tsx.PrimitiveGraph(), ts, as, taskID, gid, nil); perr == nil && promRes != nil {
-							if iid, ok := promRes["dispatched_intent_id"].(int64); ok && iid > 0 {
-								situational += fmt.Sprintf("\n\n【OODA 自动武器化已入列】已为利用链（%s）自动派发 exploit_architect 意图 #%d。", ooda.ChainToWeaponize.GoalPrimitive.Name, iid)
-							}
+					if existingIID, promoted := tb.IsChainPromoted(gid); promoted {
+						autoPromoted = true
+						situational += fmt.Sprintf("\n\n【OODA 自动武器化进行中】利用链（%s）已关联意图 #%d；请勿重复调用 `blackboard_promote_chain` 或重复派发同链意图。", ooda.ChainToWeaponize.GoalPrimitive.Name, existingIID)
+					} else if promRes, perr := PromoteTaskExploitChain(ctx, tsx.PrimitiveGraph(), ts, as, taskID, gid, nil); perr == nil && promRes != nil {
+						if iid, ok := promRes["dispatched_intent_id"].(int64); ok && iid > 0 {
+							autoPromoted = true
+							situational += fmt.Sprintf("\n\n【OODA 自动武器化已入列】已为利用链（%s）自动派发 `%s` 意图 #%d；请勿重复派发同一利用链，只需评估其余正交攻击面。", ooda.ChainToWeaponize.GoalPrimitive.Name, ooda.TargetSpecialist, iid)
 						}
 					}
 				}
 			}
-			situational += fmt.Sprintf("\n\n【OODA 利用链就绪指令】：已检测到可立即武器化的完整利用链（%s）。请优先调用 `blackboard_promote_chain` 或派发 `%s` 意图执行 PoV 生成与沙箱十连测确证。", ooda.SuggestedGoal, ooda.TargetSpecialist)
+			if !autoPromoted {
+				situational += fmt.Sprintf("\n\n【OODA 利用链就绪指令】：已检测到可立即武器化的完整利用链（%s）。请优先调用 `blackboard_promote_chain` 或派发 `%s` 意图执行 PoV 生成与沙箱十连测确证。", ooda.SuggestedGoal, ooda.TargetSpecialist)
+			}
 		case StateRequirementHunting:
+			autoBridged := 0
 			if taskID > 0 {
 				if bridgeRes, berr := BridgeIncompleteChains(ctx, tsx.PrimitiveGraph(), ts, as, taskID, 0, "", nil); berr == nil && bridgeRes != nil {
 					if created, _ := bridgeRes["bridged_count"].(int); created > 0 {
-						situational += fmt.Sprintf("\n\n【OODA 前置条件补齐已入列】已为未完成利用链自动派发 %d 条前置能力探测意图。", created)
+						autoBridged = created
+						situational += fmt.Sprintf("\n\n【OODA 前置条件补齐已入列】已为未完成利用链自动派发 %d 条前置能力探测意图；请勿重复派发相同前置需求。", created)
 					}
 				}
 			}
-			situational += fmt.Sprintf("\n\n【OODA 链条件狩猎指令】：%s（缺失前置能力：%s）。请优先针对未满足的 Requires 条件派发 `%s` 定向侦察/提取意图以打通完整利用链。", ooda.SuggestedGoal, strings.Join(ooda.MissingRequirements, ", "), ooda.TargetSpecialist)
+			if autoBridged == 0 {
+				situational += fmt.Sprintf("\n\n【OODA 链条件狩猎指令】：%s（缺失前置能力：%s）。请优先针对未满足的 Requires 条件派发 `%s` 定向侦察/提取意图以打通完整利用链。", ooda.SuggestedGoal, strings.Join(ooda.MissingRequirements, ", "), ooda.TargetSpecialist)
+			}
 		case StatePlateauBreaking:
-			autoStr := ""
+			autoDispatched := false
 			if taskID > 0 {
 				if strat, ok := GetTaskBlackboard(taskID).TryClaimAutoBreakthrough(ts, ooda.BreakthroughAction); ok {
 					originID, _ := ts.OriginFactID()
 					if brRes, berr := TriggerTaskBreakthrough(ctx, ts, as, taskID, originID, strat, "ooda_auto_plateau_break", nil); berr == nil && brRes != nil {
 						if iid, _ := brRes["dispatched_intent_id"].(int64); iid > 0 {
-							autoStr = fmt.Sprintf("\n\n【OODA 自动破局已入列】已自动切换策略 `%s` 并派发突破意图 #%d。", strat, iid)
+							autoDispatched = true
+							situational += fmt.Sprintf("\n\n【OODA 自动破局已入列】已自动切换策略 `%s` 并派发突破意图 #%d；请勿重复调用 `blackboard_break_plateau`。", strat, iid)
 						} else {
 							GetTaskBlackboard(taskID).RollbackAutoBreakthrough(strat)
 						}
@@ -596,7 +613,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 					}
 				}
 			}
-			situational += autoStr + fmt.Sprintf("\n\n【OODA 探索停滞破局指令】：%s 请优先调用 `blackboard_break_plateau`（strategy=%q）切换攻击向量。", ooda.Reasoning, ooda.BreakthroughAction)
+			if !autoDispatched {
+				situational += fmt.Sprintf("\n\n【OODA 探索停滞破局指令】：%s 请优先调用 `blackboard_break_plateau`（strategy=%q）切换攻击向量。", ooda.Reasoning, ooda.BreakthroughAction)
+			}
 		case StateExploitVerified:
 			situational += fmt.Sprintf("\n\n【OODA 验证收拢检查】：%s 请核查是否还有未覆盖攻击面、未证明到 L3/L4 影响或未做语义补丁/变体扩展的资产。", ooda.Reasoning)
 		}
@@ -651,7 +670,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
 		BashEnv:               workerBashEnv(taskID, effectiveProxyURL(p.proxyAddr, p.proxyAuthAddr), p.proxyCACert), // Bash 子命令默认走代理+信任 CA 且脱敏环境变量
-		WorkingDir:            taskDir,                              // 本任务工作目录 <workDir>/tasks/<taskID>
+		WorkingDir:            taskDir,                                                                               // 本任务工作目录 <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              effMaxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,      // 0=不限;按 min(自身预算, 距 deadline 剩余)夹逼

@@ -20,8 +20,15 @@ type Answer struct {
 }
 
 func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionRequest, streaming bool, update func(Answer)) (out Answer, err error) {
+	if s.Provider == nil {
+		return Answer{}, errors.New("旁路模型提供方未配置")
+	}
+	if err := ctx.Err(); err != nil {
+		return Answer{}, err
+	}
 	if streaming {
 		complete := false
+		var textBuf strings.Builder
 		for ev, streamErr := range s.Provider.Stream(ctx, req) {
 			if streamErr != nil {
 				err = streamErr
@@ -29,7 +36,8 @@ func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionReque
 			}
 			switch ev.Type {
 			case llm.SETextDelta:
-				out.Text += ev.Text
+				textBuf.WriteString(ev.Text)
+				out.Text = textBuf.String()
 			case llm.SEToolUseStart:
 				out.ToolUse = true
 			case llm.SEMessageStart, llm.SEMessageDelta:

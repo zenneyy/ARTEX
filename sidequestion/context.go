@@ -43,18 +43,23 @@ type Replay struct {
 	Save   func(context.Context, Memory) error
 }
 
-type ContextOptions struct{ OutputTokens int }
+type ContextOptions struct {
+	OutputTokens int
+	Budget       BudgetConfig
+}
 
 type contextBuilder struct {
-	service  SideQuestionService
-	replay   Replay
-	memory   Memory
-	recent   []Exchange
-	info     ContextInfo
-	usage    llm.Usage
-	calls    int
-	window   int
-	onUpdate func(Answer, ContextInfo)
+	service     SideQuestionService
+	replay      Replay
+	memory      Memory
+	recent      []Exchange
+	info        ContextInfo
+	usage       llm.Usage
+	calls       int
+	window      int
+	cfg         BudgetConfig
+	toolsTokens int
+	onUpdate    func(Answer, ContextInfo)
 }
 
 func (b *contextBuilder) progress(phase string) {
@@ -96,8 +101,17 @@ func (b *contextBuilder) summarize(ctx context.Context, prior, text string) (str
 			return "", ErrContextBudget
 		}
 		n := min(len(text), chunkBytes)
-		for n < len(text) && !utf8.RuneStart(text[n]) {
-			n--
+		if n < len(text) {
+			for n > 0 && !utf8.RuneStart(text[n]) {
+				n--
+			}
+			if n == 0 {
+				_, size := utf8.DecodeRuneInString(text)
+				if size <= 0 {
+					size = 1
+				}
+				n = min(len(text), size)
+			}
 		}
 		part := text[:n]
 		req := llm.CompletionRequest{
@@ -121,7 +135,7 @@ func (b *contextBuilder) summarize(ctx context.Context, prior, text string) (str
 		if result == "" || stop == "max_tokens" || stop == "length" || len(msg.ToolUses()) > 0 {
 			return "", errors.New("旁路摘要未完整生成，请重试")
 		}
-		if EstimateInputTokens(llm.CompletionRequest{Messages: []llm.Message{llm.UserText(result)}}) > 2200 {
+		if EstimateInputTokens(llm.CompletionRequest{Messages: []llm.Message{llm.UserText(result)}}) > b.cfg.SummaryThreshold {
 			return "", errors.New("旁路摘要未缩减到预算内，请重试")
 		}
 		prior, text = result, text[n:]
@@ -174,7 +188,7 @@ func (b *contextBuilder) loadHistory(ctx context.Context) error {
 			after = e.Ordinal
 			b.recent = append(b.recent, e)
 		}
-		if err := b.foldHistory(ctx, len(b.recent)-MaxRecentExchanges); err != nil {
+		if err := b.foldHistory(ctx, len(b.recent)-b.cfg.MaxRecentExchanges); err != nil {
 			return err
 		}
 	}
@@ -252,11 +266,15 @@ func (b *contextBuilder) compactSnapshot(ctx context.Context, base []llm.Message
 }
 
 func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, question string, options ContextOptions, force bool) (llm.CompletionRequest, error) {
+	if err := ctx.Err(); err != nil {
+		return llm.CompletionRequest{}, err
+	}
 	req, err := CloneRequest(snapshot.Request)
 	if err != nil {
 		return req, err
 	}
-	req.MaxTokens = outputBudget(req, options.OutputTokens)
+	req = applySystemPrompts(req, b.cfg.SystemPrompts)
+	req.MaxTokens = outputBudget(req, options.OutputTokens, b.cfg)
 	base := llm.MessagesForAPI(req.Messages)
 	limit := inputBudget(snapshot, req.MaxTokens)
 	if force {
@@ -265,7 +283,7 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 	b.info.InputBudget, b.info.OutputTokens = limit, req.MaxTokens
 	// Reserve a bounded history allowance, so long side conversations cannot
 	// crowd all primary evidence out. Both count and token limits are enforced.
-	historyLimit := min(16000, max(0, limit/4))
+	historyLimit := min(b.cfg.HistoryLimit, max(0, int(float64(limit)*b.cfg.HistoryShareRatio)))
 	count, cost := 0, 0
 	for i := len(b.recent) - 1; i >= 0; i-- {
 		cost += EstimateInputTokens(llm.CompletionRequest{Messages: exchangeMessages(b.recent[i])})
@@ -279,10 +297,11 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 	}
 	for {
 		candidate := assemble(req, base, b.memory.History, b.recent, question)
-		if EstimateInputTokens(candidate) <= limit && !force {
+		est := estimateInputTokensWithTools(candidate, b.toolsTokens)
+		if est <= limit && !force {
 			b.info.RecentExchanges = len(b.recent)
 			b.info.HistorySummarized = b.memory.History != ""
-			b.info.EstimatedInputTokens = EstimateInputTokens(candidate)
+			b.info.EstimatedInputTokens = est
 			return candidate, nil
 		}
 		if force || len(b.recent) <= 2 {
@@ -293,13 +312,17 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 		}
 	}
 	static := assemble(req, nil, b.memory.History, b.recent, question)
-	available := limit - EstimateInputTokens(static) - 2400
+	reserve := b.cfg.SummaryThreshold + 200
+	available := limit - estimateInputTokensWithTools(static, b.toolsTokens) - reserve
 	if available < 0 {
 		return req, ErrContextBudget
 	}
-	data, _ := json.Marshal(snapshot)
+	data, err := json.Marshal(snapshot)
+	if err != nil {
+		return req, err
+	}
 	hash := sha256.Sum256(data)
-	keepTokens := min(8000, available/2)
+	keepTokens := min(b.cfg.KeepTokens, available/2)
 	if force {
 		keepTokens /= 2
 	}
@@ -308,12 +331,13 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 		return req, err
 	}
 	req = assemble(req, base, b.memory.History, b.recent, question)
-	if EstimateInputTokens(req) > limit {
+	est := estimateInputTokensWithTools(req, b.toolsTokens)
+	if est > limit {
 		return req, ErrContextBudget
 	}
 	b.info.RecentExchanges, b.info.HistorySummarized = len(b.recent), b.memory.History != ""
 	b.info.SnapshotSummarized = true
-	b.info.EstimatedInputTokens = EstimateInputTokens(req)
+	b.info.EstimatedInputTokens = est
 	return req, nil
 }
 
@@ -333,11 +357,25 @@ func isContextOverflow(err error) bool {
 // Respond owns preparation and at most one overflow recovery. No tools, main
 // transcript or model-failover chain are introduced by the summary calls.
 func (s SideQuestionService) Respond(ctx context.Context, snapshot Snapshot, question string, replay Replay, options ContextOptions, update func(Answer, ContextInfo)) (out Answer, info ContextInfo, err error) {
+	if s.Provider == nil {
+		return Answer{}, ContextInfo{}, errors.New("旁路模型提供方未配置")
+	}
+	if err := ctx.Err(); err != nil {
+		return Answer{}, ContextInfo{}, err
+	}
 	window := snapshot.Model.WindowTokens
 	if window <= 0 {
 		window = 200000
 	}
-	b := &contextBuilder{service: s, replay: replay, memory: replay.Memory, window: window, onUpdate: update}
+	b := &contextBuilder{
+		service:     s,
+		replay:      replay,
+		memory:      replay.Memory,
+		window:      window,
+		cfg:         options.Budget.withDefaults(),
+		toolsTokens: estimateToolsTokens(snapshot.Request.Tools),
+		onUpdate:    update,
+	}
 	defer func() { info = b.info; out.Usage.Add(b.usage) }()
 	b.progress("preparing")
 	if err = b.loadHistory(ctx); err != nil {
@@ -350,11 +388,12 @@ func (s SideQuestionService) Respond(ctx context.Context, snapshot Snapshot, que
 		if err != nil {
 			return
 		}
-		if attempt > 0 && EstimateInputTokens(req) >= previousSize {
+		reqSize := estimateInputTokensWithTools(req, b.toolsTokens)
+		if attempt > 0 && reqSize >= previousSize {
 			err = errors.New("旁路压缩未能进一步缩减上下文，已停止重试")
 			return
 		}
-		previousSize = EstimateInputTokens(req)
+		previousSize = reqSize
 		b.progress("answering")
 		out, err = s.Answer(ctx, req, snapshot.Model.Streaming, func(a Answer) {
 			a.Usage.Add(b.usage)

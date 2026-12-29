@@ -1,4 +1,6 @@
-﻿package agent
+package agent
+
+import "strings"
 
 // 蜜罐反制防御引导（issue #118，code-owned 提示词尾巴）。
 //
@@ -22,3 +24,11 @@ const honeypotCountermeasureGuidance = `
 
 // HoneypotCountermeasureGuidance 导出给提示词预览/测试断言使用。
 const HoneypotCountermeasureGuidance = honeypotCountermeasureGuidance
+
+func renderHoneypotCountermeasureGuidance() string {
+	pyBin := strings.TrimSpace(resolvePythonBin())
+	if pyBin == "" || pyBin == "python3" {
+		return honeypotCountermeasureGuidance
+	}
+	return strings.ReplaceAll(honeypotCountermeasureGuidance, "python3 -m pickletools", pyBin+" -m pickletools")
+}

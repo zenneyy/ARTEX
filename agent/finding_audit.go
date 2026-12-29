@@ -20,9 +20,9 @@ type FindingAuditor interface {
 	SetFindingStatusWithNotify(ctx context.Context, id int64, status string) (from string, found bool, notified bool, err error)
 }
 
-func (t *ToolSet) SetFindingAuditor(a FindingAuditor)  { t.findingAuditor = a }
-func (w *Worker) SetFindingAuditor(a FindingAuditor)   { w.findingAuditor = a }
-func (p *Planner) SetFindingAuditor(a FindingAuditor)  { p.findingAuditor = a }
+func (t *ToolSet) SetFindingAuditor(a FindingAuditor)   { t.findingAuditor = a }
+func (w *Worker) SetFindingAuditor(a FindingAuditor)    { w.findingAuditor = a }
+func (p *Planner) SetFindingAuditor(a FindingAuditor)   { p.findingAuditor = a }
 func (m *MainAgent) SetFindingAuditor(a FindingAuditor) { m.findingAuditor = a }
 
 type findingAuditCandidate struct {
@@ -100,13 +100,42 @@ func hasConcreteProofSignal(evidence, summary string, refs []db.TrafficRef) bool
 			return true
 		}
 	}
-	// Allow concise HTTP JSON/sensitive-data/redirect/diff PoCs without allowing bare 200/403/{ or bare curl
+	// Allow concise HTTP JSON/sensitive-data/redirect/diff PoCs (including non-200 proofs) without allowing bare 200/403/{ or bare curl
 	hasHTTP := strings.Contains(comb, "http/1.") || strings.Contains(comb, "http/2") ||
-		strings.Contains(comb, "status=") || strings.Contains(comb, "\"status\":") || strings.Contains(comb, "200 ok")
+		strings.Contains(comb, "http/3") || strings.Contains(comb, "status=") ||
+		strings.Contains(comb, "status:") || strings.Contains(comb, "\"status\":") ||
+		strings.Contains(comb, "status_code") || strings.Contains(comb, "200 ok") ||
+		strings.Contains(comb, "201 created") || strings.Contains(comb, "204 no content") ||
+		strings.Contains(comb, "302 found") || strings.Contains(comb, "401 unauthorized") ||
+		strings.Contains(comb, "403 forbidden") || strings.Contains(comb, "500 internal")
 	if hasHTTP && (strings.Contains(comb, "\"email\"") || strings.Contains(comb, "\"token\"") || strings.Contains(comb, "\"secret\"") ||
 		strings.Contains(comb, "\"password\"") || strings.Contains(comb, "admin") || strings.Contains(comb, "victim") ||
 		strings.Contains(comb, "besitzerid") || strings.Contains(comb, "location:") ||
-		strings.Contains(comb, "diff:") || strings.Contains(comb, "baseline")) {
+		strings.Contains(comb, "diff:") || strings.Contains(comb, "baseline") ||
+		strings.Contains(comb, "exfiltrat") || strings.Contains(comb, "leaked") ||
+		strings.Contains(comb, "modified") || strings.Contains(comb, "deleted") ||
+		strings.Contains(comb, "traceback") || strings.Contains(comb, "exception")) {
+		return true
+	}
+	return hasStructuredStateOrTimingProof(comb)
+}
+
+var (
+	reStructuredDiffProof  = regexp.MustCompile(`(?i)(?:(?:"baseline"|baseline\s*[:=]).*(?:"proof"|"diff"|probe|variant|unauth|victim|status|diff:|vs\b)|(?:"diff"|diff)\s*[:=].*(?:200|201|204|302|401|403|500|bytes|len))`)
+	reStructuredTimeSignal = regexp.MustCompile(`(?i)\b(?:elapsed|latency|delay|duration|response[ _-]?time|timing|pg_sleep|sleep|waitfor\s+delay|benchmark)\b`)
+	reStructuredTimeUnit   = regexp.MustCompile(`(?i)\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds)\b`)
+	reNumericStateNoun     = regexp.MustCompile(`(?i)\b(?:balance|credits?|amount|quantity|stock|inventory|quota|counter|race|concurrent)\b`)
+	reNumericStateDelta    = regexp.MustCompile(`(?i)(?:\b\d+\s*->\s*-?\d+\b|\b\d+/\d+\s*(?:succeeded|accepted|200)\b|\bsucceeded\s*[:=]\s*\d+|\bbefore\b.*\bafter\b|\binitial\b.*\bfinal\b)`)
+)
+
+func hasStructuredStateOrTimingProof(comb string) bool {
+	if reStructuredDiffProof.MatchString(comb) {
+		return true
+	}
+	if reStructuredTimeSignal.MatchString(comb) && (reStructuredTimeUnit.MatchString(comb) || strings.Contains(comb, "baseline")) {
+		return true
+	}
+	if reNumericStateNoun.MatchString(comb) && reNumericStateDelta.MatchString(comb) {
 		return true
 	}
 	return false
@@ -133,25 +162,28 @@ func isBannerOnlyHeuristic(evidence, summary string, refs []db.TrafficRef) bool 
 	if !flagged {
 		return false
 	}
-	// Only clear speculative flag on unambiguous execution proof (never bare http/1.).
+	// Only clear speculative flag on unambiguous execution proof (never bare http/1. or negated "not reproduced").
+	hasReproduced := strings.Contains(comb, "reproduced") &&
+		!strings.Contains(comb, "not reproduced") &&
+		!strings.Contains(comb, "unreproduced")
 	return !hasMechanicalVerification(evidence) &&
-		!strings.Contains(comb, "reproduced") &&
+		!hasReproduced &&
 		!strings.Contains(comb, "addresssanitizer") &&
 		!strings.Contains(comb, "collaborator interaction") &&
 		!strings.Contains(comb, "uid=0")
 }
 
 var (
-	reStoredTaxonomyTag     = regexp.MustCompile(`(?i)\[Taxonomy:\s*([^|\]]+?)(?:\s*\|[^\]]*)?\]`)
-	reBlockedNoExec         = regexp.MustCompile(`(?i)(has_marker\s*[:=]\s*0|脚本执行.{0,24}(?:未闭环|未达成|被.{0,10}(?:阻断|拦截)|失败)|script\s+execution.{0,24}(?:blocked|not\s+achieved|failed)|waf.{0,30}(?:403|blocked|拦截|阻断).{0,40}(?:not\s+executed|no\s+bypass|未发现可用绕过|未执行|未完成|未闭环)|l3\s+not\s+demonstrated|blocked\s+by\s+waf.{0,30}not\s+executed)`)
-	reBypassSucceeded       = regexp.MustCompile(`(?i)(has_marker\s*[:=]\s*[1-9]|bypass\s+succeeded|waf\s+bypass\s+confirmed|dialog(?:s)?\s*[:=]\s*\[['"]|executed\s+in\s+(?:chromium|browser|dom)|成功绕过\s*waf\s*并执行)`)
-	reRawSocketOnly         = regexp.MustCompile(`(?i)(raw[- ]socket\s+only|only\s+(?:(?:reproducible|triggerable|reachable)\s+)?via\s+raw[- ]socket|browsers?\s+(?:automatically\s+)?(?:percent[- ]?encodes?|encodes?|normalizes?|cannot\s+send)|浏览器(?:自动编码|无法发送|不可达)|仅限原始\s*socket)`)
-	reSourceMapFinding      = regexp.MustCompile(`(?i)(source\s*map|sourcemap|\.js\.map|cwe-540|sourcescontent)`)
-	reNoSecretsFound        = regexp.MustCompile(`(?i)(secret_signals\s*[:=]\s*0|secrets?\s*[:=]\s*0|no\s+(?:live\s+)?secrets?(?:\s+found)?|zero\s+secrets|无密钥|未发现.{0,6}(?:密钥|凭据|secret)|纯源码结构)`)
-	reVerifiedSecretImpact  = regexp.MustCompile(`(?i)(valid(?:ated)?\s+(?:aws|api|cloud|db|admin)\s+(?:key|token|credential)|verified\s+(?:credential|secret|rce|auth\s+bypass)|可用凭据已验证|登录成功|accesskeyid\s*[:=])`)
-	reUUIDNonIterableProof  = regexp.MustCompile(`(?i)(uuid\s*v?4|guid|non-iterable|unguessable|不可枚举|随机\s*uuid|无法枚举)`)
-	reUUIDLeakProven        = regexp.MustCompile(`(?i)(uuid\s+(?:leak|disclos|enumerat)\w*\s+(?:confirmed|verified|proven)|leaked\s+(?:victim'?s?\s+)?uuid|已实证.{0,12}uuid\s*泄露)`)
-	reUUIDNoLeakAdmission   = regexp.MustCompile(`(?i)(未证明.{0,12}(?:枚举|泄露)|未验证.{0,16}(?:uuid|获取面)|no\s+(?:uuid\s+)?(?:leak|enumeration)\s+(?:path|found|proven)|must\s+know\s+(?:the\s+)?victim'?s?\s+uuid)`)
+	reStoredTaxonomyTag    = regexp.MustCompile(`(?i)\[Taxonomy:\s*([^|\]]+?)(?:\s*\|[^\]]*)?\]`)
+	reBlockedNoExec        = regexp.MustCompile(`(?i)(has_marker\s*[:=]\s*0|脚本执行.{0,24}(?:未闭环|未达成|被.{0,10}(?:阻断|拦截)|失败)|script\s+execution.{0,24}(?:blocked|not\s+achieved|failed)|waf.{0,30}(?:403|blocked|拦截|阻断).{0,40}(?:not\s+executed|no\s+bypass|未发现可用绕过|未执行|未完成|未闭环)|l3\s+not\s+demonstrated|blocked\s+by\s+waf.{0,30}not\s+executed)`)
+	reBypassSucceeded      = regexp.MustCompile(`(?i)(has_marker\s*[:=]\s*[1-9]|bypass\s+succeeded|waf\s+bypass\s+confirmed|dialog(?:s)?\s*[:=]\s*\[['"]|executed\s+in\s+(?:chromium|browser|dom)|成功绕过\s*waf\s*并执行)`)
+	reRawSocketOnly        = regexp.MustCompile(`(?i)(raw[- ]socket\s+only|only\s+(?:(?:reproducible|triggerable|reachable)\s+)?via\s+raw[- ]socket|browsers?\s+(?:automatically\s+)?(?:percent[- ]?encodes?|encodes?|normalizes?|cannot\s+send)|浏览器(?:自动编码|无法发送|不可达)|仅限原始\s*socket)`)
+	reSourceMapFinding     = regexp.MustCompile(`(?i)(source\s*map|sourcemap|\.js\.map|cwe-540|sourcescontent)`)
+	reNoSecretsFound       = regexp.MustCompile(`(?i)(secret_signals\s*[:=]\s*0|secrets?\s*[:=]\s*0|no\s+(?:live\s+)?secrets?(?:\s+found)?|zero\s+secrets|无密钥|未发现.{0,6}(?:密钥|凭据|secret)|纯源码结构)`)
+	reVerifiedSecretImpact = regexp.MustCompile(`(?i)(valid(?:ated)?\s+(?:aws|api|cloud|db|admin)\s+(?:key|token|credential)|verified\s+(?:credential|secret|rce|auth\s+bypass)|可用凭据已验证|登录成功|accesskeyid\s*[:=])`)
+	reUUIDNonIterableProof = regexp.MustCompile(`(?i)(uuid\s*v?4|guid|non-iterable|unguessable|不可枚举|随机\s*uuid|无法枚举)`)
+	reUUIDLeakProven       = regexp.MustCompile(`(?i)(uuid\s+(?:leak|disclos|enumerat)\w*\s+(?:confirmed|verified|proven)|leaked\s+(?:victim'?s?\s+)?uuid|已实证.{0,12}uuid\s*泄露)`)
+	reUUIDNoLeakAdmission  = regexp.MustCompile(`(?i)(未证明.{0,12}(?:枚举|泄露)|未验证.{0,16}(?:uuid|获取面)|no\s+(?:uuid\s+)?(?:leak|enumeration)\s+(?:path|found|proven)|must\s+know\s+(?:the\s+)?victim'?s?\s+uuid)`)
 )
 
 func extractStoredTaxonomyEntry(evidence string) string {
@@ -225,11 +257,14 @@ func evaluateProofConsistency(c findingAuditCandidate, taxRes *db.TaxonomyResolu
 
 	// 5. IDOR / Info-Disclosure Sensitivity Gate: prevent P5 / non-sensitive metadata (user_name,
 	// org/school, team, display flags) from being over-claimed as View Sensitive Information (P1–P3 / Medium+).
+	isHighOrMedClaim := strings.EqualFold(c.Severity, db.SeverityExceptional) ||
+		strings.EqualFold(c.Severity, db.SeverityCritical) ||
+		strings.EqualFold(c.Severity, db.SeverityHigh) ||
+		strings.EqualFold(c.Severity, db.SeverityMedium)
 	isSensitiveDataClaim := (strings.Contains(claimText, "view sensitive information") ||
 		strings.Contains(claimText, "sensitive data exposure") ||
 		strings.Contains(claimText, "pii") ||
-		((strings.Contains(claimText, "idor") || strings.Contains(claimText, "info_disclosure")) &&
-			(strings.EqualFold(c.Severity, db.SeverityCritical) || strings.EqualFold(c.Severity, db.SeverityHigh) || strings.EqualFold(c.Severity, db.SeverityMedium)))) &&
+		((strings.Contains(claimText, "idor") || strings.Contains(claimText, "info_disclosure")) && isHighOrMedClaim)) &&
 		!strings.Contains(claimText, "view non-sensitive information")
 	if isSensitiveDataClaim {
 		hasNonSensitiveMeta := regexp.MustCompile(`(?i)\b(?:user_name|user_orgs|user_team|user_trained_status|user_is_student|display_name|avatar|bio)\b`).MatchString(evText)
@@ -247,8 +282,8 @@ func evaluateProofConsistency(c findingAuditCandidate, taxRes *db.TaxonomyResolu
 	if (strings.Contains(claimText, "iterable object identifier") || strings.Contains(claimText, "idor")) &&
 		!strings.Contains(claimText, "view non-sensitive information") &&
 		!reUUIDNonIterableProof.MatchString(evText) &&
-		(strings.EqualFold(c.Severity, db.SeverityCritical) || strings.EqualFold(c.Severity, db.SeverityHigh) || strings.EqualFold(c.Severity, db.SeverityMedium)) {
-		cleanedIDScan := regexp.MustCompile(`(?i)\bHTTP/\d(?:\.\d)?\b|/v\d+(?:/|\b)`).ReplaceAllString(evText, " ")
+		isHighOrMedClaim {
+		cleanedIDScan := regexp.MustCompile(`(?i)\bHTTP/\d(?:\.\d)?\b|/v\d+(?:/|\b)|/(?:19|20)\d{2}/(?:0?[1-9]|1[0-2])(?:/(?:0?[1-9]|[12]\d|3[01]))?\b|\b(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])\b`).ReplaceAllString(evText, " ")
 		idHits := regexp.MustCompile(`(?i)(?:\b(?:id|user_id|account_id|invoice_id|draft_id|order_id|q)\s*[:=]\s*\d+\b|/\d{1,12}\b)`).FindAllString(cleanedIDScan, 6)
 		uniqueIDs := map[string]bool{}
 		for _, h := range idHits {
@@ -524,7 +559,7 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 	}
 
 	sev := strings.ToLower(strings.TrimSpace(c.Severity))
-	if (sev == db.SeverityCritical || sev == db.SeverityHigh) && len(c.TrafficRefs) > 0 {
+	if (sev == db.SeverityExceptional || sev == db.SeverityCritical || sev == db.SeverityHigh) && len(c.TrafficRefs) > 0 {
 		hasProof := false
 		for _, r := range c.TrafficRefs {
 			if r.Role == "proof" || r.Role == "verification" {
@@ -539,10 +574,10 @@ func evaluateFindingCandidate(c findingAuditCandidate, existing []*db.DBFinding)
 			rep.Score = 95
 		}
 	}
-	if sev == db.SeverityCritical && strings.Contains(strings.ToLower(c.Summary+" "+c.VulnClass), "missing header") {
+	if (sev == db.SeverityExceptional || sev == db.SeverityCritical) && strings.Contains(strings.ToLower(c.Summary+" "+c.VulnClass), "missing header") {
 		rep.Verdict = "needs_verification"
 		rep.Score = 40
-		rep.Reasons = append(rep.Reasons, "缺失安全响应头不应直接定级为 critical")
+		rep.Reasons = append(rep.Reasons, "缺失安全响应头不应直接定级为 critical/exceptional")
 		rep.RecommendedAction = "核对实际安全影响或通过 triage_finding / 调整 severity"
 	}
 	return rep
@@ -561,10 +596,10 @@ func (t *ToolSet) existingFindingsForAudit(ctx context.Context, taskID int64) []
 // candidate report payload against anti-false-positive, duplicate, and proof rules.
 func (t *ToolSet) auditFinding() actool.CoreTool {
 	return readTool("audit_finding", "审核候选漏洞或已登记漏洞（支持 finding_id 或 finding_node_id）的证据充分性、去重与误报风险，返回 pass / needs_verification / duplicate / reject_false_positive 及修复建议。", obj(map[string]any{
-		"finding_id":   idp("可选：要复核的已有 finding_id 或 finding_node_id；传入时自动读取库内详情审核"),
-		"vulnclass":    str("候选漏洞类别"),
-		"name":         str("候选漏洞名称"),
-		"severity":       str("critical|high|medium|low"),
+		"finding_id":     idp("可选：要复核的已有 finding_id 或 finding_node_id；传入时自动读取库内详情审核"),
+		"vulnclass":      str("候选漏洞类别"),
+		"name":           str("候选漏洞名称"),
+		"severity":       str("exceptional|critical|high|medium|low"),
 		"cvss_vector":    str("可选：官方 FIRST.org CVSS 3.1 基础向量"),
 		"taxonomy_entry": str("可选（启用平台 VRT/分类表时必填）：lookup_platform_taxonomy 返回的官方精确条目名称"),
 		"summary":        str("候选漏洞摘要"),
@@ -574,17 +609,17 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 		"traffic_refs":   map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "可选流量引用列表"},
 	}), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
-			FindingID    json.RawMessage   `json:"finding_id"`
-			VulnClass    string            `json:"vulnclass"`
-			Name         string            `json:"name"`
+			FindingID     json.RawMessage   `json:"finding_id"`
+			VulnClass     string            `json:"vulnclass"`
+			Name          string            `json:"name"`
 			Severity      string            `json:"severity"`
 			CVSSVector    string            `json:"cvss_vector"`
 			TaxonomyEntry string            `json:"taxonomy_entry"`
 			Summary       string            `json:"summary"`
-			Evidence     string            `json:"evidence"`
-			RootCauseKey string            `json:"root_cause_key"`
-			AssetIDs     []json.RawMessage `json:"asset_ids"`
-			TrafficRefs  []db.TrafficRef   `json:"traffic_refs"`
+			Evidence      string            `json:"evidence"`
+			RootCauseKey  string            `json:"root_cause_key"`
+			AssetIDs      []json.RawMessage `json:"asset_ids"`
+			TrafficRefs   []db.TrafficRef   `json:"traffic_refs"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -667,6 +702,7 @@ func (t *ToolSet) auditFinding() actool.CoreTool {
 			Name:           a.Name,
 			Severity:       a.Severity,
 			CVSSVector:     a.CVSSVector,
+			TaxonomyEntry:  a.TaxonomyEntry,
 			Summary:        a.Summary,
 			Evidence:       a.Evidence,
 			RootCauseKey:   a.RootCauseKey,
@@ -809,6 +845,28 @@ var verificationStrategies = map[string]bool{
 	"poc_replay": true, "oracle": true, "manual": true,
 }
 
+func hasDualIdentitySignal(low string) bool {
+	return containsAny(low, "账号a", "账号b", "用户a", "用户b", "双账号", "different user", "another account", "a/b")
+}
+
+func hasPoCReplaySignal(low string) bool {
+	if !containsAny(low, "curl ", "sqlmap", "nuclei", "python ", "http_request", "payload") {
+		return false
+	}
+	if containsAny(low, "200", "201", "204", "302", "401", "403", "500", "http/1.", "http/2", "http/3", "响应", "回显", "output", "response") {
+		return true
+	}
+	return strings.Contains(low, "status") && containsAny(low, "output", "response", "body", "header", "location:", "响应", "回显", "=", ":")
+}
+
+func hasEffectImpactSignal(low string) bool {
+	return containsAny(low,
+		"读取", "数据", "订单", "余额", "文件", "命令", "权限", "影响",
+		"read", "data", "order", "balance", "file", "command", "privilege", "impact",
+		"records", "leaked", "exfiltrated", "modified", "deleted",
+	)
+}
+
 func deriveVerificationStrategy(evidence string, trafficCount int) string {
 	if trafficCount >= 2 {
 		return "http_diff"
@@ -817,12 +875,11 @@ func deriveVerificationStrategy(evidence string, trafficCount int) string {
 	switch {
 	case containsAny(low, "oracle", "validator", "阴性", "对照组", "control group"):
 		return "oracle"
-	case containsAny(low, "账号a", "账号b", "用户a", "用户b", "双账号", "different user", "another account", "a/b"):
+	case hasDualIdentitySignal(low):
 		return "dual_identity"
-	case containsAny(low, "curl ", "sqlmap", "nuclei", "python ", "http_request", "payload") &&
-		containsAny(low, "200", "响应", "回显", "output", "response"):
+	case hasPoCReplaySignal(low):
 		return "poc_replay"
-	case containsAny(low, "读取", "数据", "订单", "余额", "文件", "命令", "权限", "影响"):
+	case hasEffectImpactSignal(low):
 		return "effect_proof"
 	}
 	return "manual"
@@ -855,23 +912,22 @@ func auditFindingPayload(f *db.DBFinding, payload map[string]any, trafficCount i
 		out.Checks = append(out.Checks, VerificationStep{Name: name, Status: st, Detail: detail})
 	}
 	add("evidence_present", strings.TrimSpace(f.Evidence) != "", "必须包含可核验的请求/响应或命令输出")
+	lowEv := strings.ToLower(f.Evidence)
 	switch strategy {
 	case "http_diff":
 		add("traffic_pair", trafficCount >= 2, fmt.Sprintf("需要至少 2 条流量（baseline+proof），当前 %d 条", trafficCount))
 	case "dual_identity":
-		add("dual_identity", containsAny(strings.ToLower(f.Evidence), "账号a", "账号b", "用户a", "用户b", "双账号", "different user", "another account", "a/b"),
+		add("dual_identity", hasDualIdentitySignal(lowEv),
 			"需要 A/B 双身份对照（两个账号的请求/响应）")
 	case "effect_proof":
 		runes := len([]rune(strings.TrimSpace(f.Evidence)))
-		add("impact_evidence", runes >= 120 && containsAny(strings.ToLower(f.Evidence), "读取", "数据", "订单", "余额", "文件", "命令", "权限", "影响"),
+		add("impact_evidence", runes >= 120 && hasEffectImpactSignal(lowEv),
 			fmt.Sprintf("需要可证明危害的影响证据（≥120 字且含影响字段），当前 %d 字", runes))
 	case "poc_replay":
-		low := strings.ToLower(f.Evidence)
-		add("replayable_command", containsAny(low, "curl ", "sqlmap", "nuclei", "python ", "http_request", "payload") &&
-			containsAny(low, "200", "响应", "回显", "output", "response"),
+		add("replayable_command", hasPoCReplaySignal(lowEv),
 			"需要可重放的命令/请求与对应输出")
 	case "oracle":
-		add("oracle_evidence", containsAny(strings.ToLower(f.Evidence), "oracle", "validator", "阴性", "对照组", "control"),
+		add("oracle_evidence", containsAny(lowEv, "oracle", "validator", "阴性", "对照组", "control"),
 			"需要 oracle/阴性对照结果")
 	case "manual":
 		out.Status = "needs_human"

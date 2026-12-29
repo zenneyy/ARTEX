@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent/validators"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -96,6 +97,12 @@ func RegisterTaskCapabilityWithOverrides(taskID int64, level int, stealth string
 func EffectiveCapabilityProfile(taskID int64) db.CapabilityProfile {
 	level := db.DefaultCapabilityLevel
 	stealth := db.StealthOff
+
+	if rc := RuntimeConfigSnapshot(); rc != nil && rc.DefaultCapabilityLevel > 0 {
+		level = db.NormalizeGlobalCapabilityLevel(rc.DefaultCapabilityLevel)
+	} else if snap := config.Snapshot(); snap != nil && snap.Config.Agent.DefaultCapabilityLevel > 0 {
+		level = db.NormalizeGlobalCapabilityLevel(snap.Config.Agent.DefaultCapabilityLevel)
+	}
 
 	if raw := strings.TrimSpace(os.Getenv("ARTEX_CAPABILITY_LEVEL")); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
@@ -219,7 +226,7 @@ func WaitStealthJitter(ctx context.Context, taskID int64, baseMs int) error {
 	var rb [4]byte
 	_, _ = rand.Read(rb[:])
 	frac := float64(binary.LittleEndian.Uint32(rb[:])) / float64(^uint32(0)) // [0, 1]
-	mult := 0.70 + frac*float64(pct)/50.0                                     // [0.70, 1.40..1.70]
+	mult := 0.70 + frac*float64(pct)/50.0                                    // [0.70, 1.40..1.70]
 	delay := time.Duration(float64(baseMs)*mult) * time.Millisecond
 	if delay < 100*time.Millisecond {
 		delay = 100 * time.Millisecond
@@ -254,8 +261,14 @@ func StealthPromptBlock(p db.CapabilityProfile) string {
 // ResolveStealthExecTimeout scales subprocess timeouts according to CapabilityLevel,
 // StealthMode pacing overhead, and optional expected request/page budget, bounded by parent ctx deadline.
 func ResolveStealthExecTimeout(ctx context.Context, base time.Duration, p db.CapabilityProfile, expectedRequests int) time.Duration {
+	rc := RuntimeConfigSnapshot()
 	if base <= 0 {
-		base = 120 * time.Second
+		base = rc.EffectivePythonExecTimeout()
+	} else if rc != nil && rc.TimeoutScale > 0 && rc.TimeoutScale != 1.0 {
+		base = time.Duration(float64(base) * rc.TimeoutScale)
+		if base < time.Second {
+			base = time.Second
+		}
 	}
 	scaled := base
 	switch p.StealthMode {
@@ -290,9 +303,11 @@ func ResolveStealthExecTimeout(ctx context.Context, base time.Duration, p db.Cap
 			scaled = budgetDur
 		}
 	}
-	const maxStealthExecTimeout = 6 * time.Hour
-	if scaled > maxStealthExecTimeout {
-		scaled = maxStealthExecTimeout
+	if !p.IsUnlimited {
+		const maxStealthExecTimeout = 6 * time.Hour
+		if scaled > maxStealthExecTimeout {
+			scaled = maxStealthExecTimeout
+		}
 	}
 	if ctx != nil {
 		if dl, ok := ctx.Deadline(); ok {
@@ -307,8 +322,8 @@ func ResolveStealthExecTimeout(ctx context.Context, base time.Duration, p db.Cap
 	return scaled
 }
 
-// ResolvePythonExecTimeout derives CapabilityProfile overrides from child extraEnv (or process env)
-// and computes a stealth- and budget-aware ExecRequest.Timeout.
+// ResolvePythonExecTimeout derives CapabilityProfile overrides from child extraEnv (or process env
+// and config.Snapshot()), and computes a stealth- and budget-aware ExecRequest.Timeout.
 func ResolvePythonExecTimeout(ctx context.Context, extraEnv []string, base time.Duration, expectedRequests int) time.Duration {
 	envVal := func(key string) string {
 		prefix := key + "="
@@ -319,7 +334,9 @@ func ResolvePythonExecTimeout(ctx context.Context, extraEnv []string, base time.
 		}
 		return strings.TrimSpace(os.Getenv(key))
 	}
-	lvl := db.DefaultCapabilityLevel
+	p := EffectiveCapabilityProfile(0)
+	lvl := p.Level
+	st := p.StealthMode
 	if raw := envVal("ARTEX_CAPABILITY_LEVEL"); raw != "" {
 		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
 			lvl = db.NormalizeGlobalCapabilityLevel(n)
@@ -328,8 +345,25 @@ func ResolvePythonExecTimeout(ctx context.Context, extraEnv []string, base time.
 	if envVal("ARTEX_UNLIMITED_MODE") == "1" {
 		lvl = db.CapabilityLevelUnlimited
 	}
-	st := db.NormalizeStealthMode(envVal("ARTEX_STEALTH_MODE"))
-	p := db.ResolveCapabilityProfile(lvl, st)
+	if raw := envVal("ARTEX_STEALTH_MODE"); raw != "" {
+		st = db.NormalizeStealthMode(raw)
+	}
+	if lvl != p.Level || st != p.StealthMode {
+		p = db.ResolveCapabilityProfile(lvl, st)
+	}
+	if raw := envVal("ARTEX_PYTHON_EXEC_TIMEOUT_SEC"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n == 0 && ctx != nil {
+				if dl, ok := ctx.Deadline(); ok {
+					if rem := time.Until(dl); rem > time.Second {
+						return rem
+					}
+				}
+			} else if n > 0 {
+				base = time.Duration(n) * time.Second
+			}
+		}
+	}
 	if raw := envVal("ARTEX_STEALTH_MAX_RPS"); raw != "" {
 		if f, err := strconv.ParseFloat(raw, 64); err == nil && f > 0 {
 			p.StealthMaxRPS = f

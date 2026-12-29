@@ -105,6 +105,62 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	return out, def, cleanup
 }
 
+// expandWildcardDeferredInfo expands wildcard patterns (e.g. "mcp__burp__*") in
+// DeferredInfo.Deferred and DeferredInfo.GlobalNames against the assembled tool list,
+// deduplicating names and syncing UnlockSet for inherited/wildcard MCP visibility.
+func expandWildcardDeferredInfo(tools []actool.CoreTool, def DeferredInfo) DeferredInfo {
+	if len(def.Deferred) == 0 && len(def.GlobalNames) == 0 {
+		return def
+	}
+	expandList := func(in []string) ([]string, bool) {
+		if len(in) == 0 {
+			return in, false
+		}
+		hasWild := false
+		for _, item := range in {
+			if strings.ContainsAny(item, "*?[") {
+				hasWild = true
+				break
+			}
+		}
+		if !hasWild {
+			return in, false
+		}
+		seen := make(map[string]bool, len(in))
+		out := make([]string, 0, len(in))
+		for _, item := range in {
+			if strings.ContainsAny(item, "*?[") {
+				for _, t := range tools {
+					if t == nil {
+						continue
+					}
+					n := t.Name()
+					if matchToolWildcard(item, n) && !seen[n] {
+						seen[n] = true
+						out = append(out, n)
+					}
+				}
+				continue
+			}
+			if !seen[item] {
+				seen[item] = true
+				out = append(out, item)
+			}
+		}
+		return out, true
+	}
+	if expanded, changed := expandList(def.Deferred); changed {
+		def.Deferred = expanded
+	}
+	if expanded, changed := expandList(def.GlobalNames); changed {
+		def.GlobalNames = expanded
+		if def.Unlock != nil {
+			def.Unlock.Add(expanded...)
+		}
+	}
+	return def
+}
+
 // guardPanic turns a panicking tool handler into an ordinary tool error. The
 // harness runs each tool on its own goroutine, so a panic inside a handler can't
 // be recovered by the caller that started the run — it takes the whole process

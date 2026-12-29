@@ -6,17 +6,19 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/norma/permission"
 	actool "github.com/Autumn-27/norma/tool"
 )
+
+const maxRunnerShellSessions = 64
 
 type runnerShellSession struct {
 	id         string
@@ -31,6 +33,7 @@ type runnerShellSession struct {
 	done       bool
 	lastOutput time.Time
 	notifyCh   chan struct{}
+	notifyOnce sync.Once
 }
 
 var (
@@ -44,12 +47,18 @@ func newRunnerSessionID() string {
 	return "sh_" + hex.EncodeToString(b[:])
 }
 
+func (s *runnerShellSession) closeNotify() {
+	s.notifyOnce.Do(func() {
+		close(s.notifyCh)
+	})
+}
+
 func (s *runnerShellSession) readLoop() {
 	rdr := s.stream.StdoutReader()
 	if rdr == nil {
 		s.mu.Lock()
 		s.done = true
-		close(s.notifyCh)
+		s.closeNotify()
 		s.mu.Unlock()
 		return
 	}
@@ -59,9 +68,13 @@ func (s *runnerShellSession) readLoop() {
 		if n > 0 {
 			s.mu.Lock()
 			s.buf.Write(tmp[:n])
-			// Keep at most 2 MiB in ring buffer per interactive shell session.
+			// Keep at most 2 MiB in ring buffer per interactive shell session, dropping on rune boundary when feasible.
 			if s.buf.Len() > 2<<20 {
 				excess := s.buf.Len() - (2 << 20)
+				raw := s.buf.Bytes()
+				for excess < len(raw) && !utf8.RuneStart(raw[excess]) {
+					excess++
+				}
 				_ = s.buf.Next(excess)
 				s.offset += int64(excess)
 			}
@@ -71,11 +84,27 @@ func (s *runnerShellSession) readLoop() {
 		if err != nil {
 			s.mu.Lock()
 			s.done = true
-			close(s.notifyCh)
+			s.closeNotify()
 			s.mu.Unlock()
 			return
 		}
 	}
+}
+
+func trimTrailingIncompleteUTF8(b []byte) []byte {
+	n := len(b)
+	if n == 0 {
+		return b
+	}
+	// Walk back up to 3 bytes to see if the tail ends with a valid but incomplete UTF-8 sequence.
+	start := n - 1
+	for start > 0 && n-start < 4 && !utf8.RuneStart(b[start]) {
+		start--
+	}
+	if utf8.RuneStart(b[start]) && !utf8.FullRune(b[start:]) {
+		return b[:start]
+	}
+	return b
 }
 
 func (s *runnerShellSession) readSince(cursor int64, maxBytes int) (string, int64, bool) {
@@ -93,11 +122,27 @@ func (s *runnerShellSession) readSince(cursor int64, maxBytes int) (string, int6
 		start = int64(len(data))
 	}
 	slice := data[start:]
+	truncated := false
 	if len(slice) > maxBytes {
 		slice = slice[:maxBytes]
+		truncated = true
+	}
+	if truncated || !s.done {
+		slice = trimTrailingIncompleteUTF8(slice)
 	}
 	nextCursor := s.offset + start + int64(len(slice))
 	return string(slice), nextCursor, !s.done
+}
+
+func utf8Tail(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 func (s *runnerShellSession) waitUntilQuietOrMatch(ctx context.Context, quiet, maxWait time.Duration, promptRe *regexp.Regexp) string {
@@ -116,24 +161,24 @@ func (s *runnerShellSession) waitUntilQuietOrMatch(ctx context.Context, quiet, m
 		s.mu.Lock()
 		done := s.done
 		last := s.lastOutput
-		tail := s.buf.String()
+		var tail string
+		if promptRe != nil {
+			tail = utf8Tail(s.buf.String(), 4096)
+		}
 		s.mu.Unlock()
 
 		if done {
 			return "eof"
 		}
-		if promptRe != nil && tail != "" {
-			if len(tail) > 4096 {
-				tail = tail[len(tail)-4096:]
-			}
-			if promptRe.MatchString(tail) {
-				return "prompt"
-			}
+		if promptRe != nil && tail != "" && promptRe.MatchString(tail) {
+			return "prompt"
 		}
 		if time.Since(last) >= quiet {
 			return "quiet"
 		}
 		select {
+		case <-s.notifyCh:
+			return "eof"
 		case <-ctx.Done():
 			return "cancelled"
 		case <-deadline.C:
@@ -254,7 +299,10 @@ func newRunnerShellOpen() actool.CoreTool {
 			} else {
 				cleanEnv = sandbox.ScrubEnvironment(nil)
 			}
-			// Run via interactive shell wrapper in runner/bwrap namespace.
+			if err := ctx.Err(); err != nil {
+				return actool.Errorf("上下文已取消: " + err.Error()), nil
+			}
+			// Run via interactive shell wrapper in runner/bwrap namespace; session outlives shell_open call.
 			sh, err := sandbox.ActiveRunner().StartStream(context.Background(), sandbox.ExecRequest{
 				ShellCommand: a.Command,
 				WorkingDir:   workDir,
@@ -276,6 +324,23 @@ func newRunnerShellOpen() actool.CoreTool {
 			go sess.readLoop()
 
 			shellSessionsMu.Lock()
+			if len(shellSessions) >= maxRunnerShellSessions {
+				var evictID string
+				var evictSess *runnerShellSession
+				for id, s := range shellSessions {
+					s.mu.Lock()
+					isDone := s.done
+					created := s.createdAt
+					s.mu.Unlock()
+					if isDone && (evictSess == nil || created.Before(evictSess.createdAt)) {
+						evictID = id
+						evictSess = s
+					}
+				}
+				if evictID != "" {
+					delete(shellSessions, evictID)
+				}
+			}
 			shellSessions[sess.id] = sess
 			shellSessionsMu.Unlock()
 
@@ -447,8 +512,9 @@ func newRunnerShellClose() actool.CoreTool {
 				return actool.Errorf("会话不存在: " + a.SessionID), nil
 			}
 			_ = sess.stream.Close()
-			if rdr := sess.stream.StdoutReader(); rdr != nil {
-				_, _ = io.Copy(io.Discard, rdr)
+			select {
+			case <-sess.notifyCh:
+			case <-time.After(500 * time.Millisecond):
 			}
 			return jsonResult(map[string]any{"session_id": a.SessionID, "closed": true})
 		})

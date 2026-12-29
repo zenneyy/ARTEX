@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 )
@@ -141,8 +143,50 @@ func (t *ToolSet) ingestDiscoveredEndpoint(ctx context.Context, rawURL, method, 
 			if len(params) > 0 {
 				seed["params"] = params
 			}
+			hdrs := make(map[string]string)
+			for _, h := range meta.Headers {
+				h = strings.TrimSpace(h)
+				if h == "" {
+					continue
+				}
+				if k, v, has := strings.Cut(h, ":"); has {
+					if k = strings.TrimSpace(k); k != "" {
+						hdrs[k] = strings.TrimSpace(v)
+					}
+				} else {
+					hdrs[h] = "1"
+				}
+			}
 			if len(meta.ContentTypes) > 0 {
-				seed["headers"] = map[string]string{"Content-Type": meta.ContentTypes[0]}
+				if _, ok := hdrs["Content-Type"]; !ok {
+					hdrs["Content-Type"] = meta.ContentTypes[0]
+				}
+				seed["content_type"] = meta.ContentTypes[0]
+				seed["content_types"] = meta.ContentTypes
+			}
+			if len(hdrs) > 0 {
+				seed["headers"] = hdrs
+			}
+			if len(meta.Cookies) > 0 {
+				seed["cookies"] = meta.Cookies
+			}
+			if len(meta.AuthSchemes) > 0 {
+				seed["auth_schemes"] = meta.AuthSchemes
+			}
+			if len(meta.BodyFields) > 0 {
+				seed["body_fields"] = meta.BodyFields
+				bodyTmpl := make(map[string]any, len(meta.BodyFields))
+				for _, bf := range meta.BodyFields {
+					if bf = strings.TrimSpace(bf); bf != "" {
+						bodyTmpl[bf] = ""
+					}
+				}
+				if len(bodyTmpl) > 0 {
+					seed["body"] = bodyTmpl
+				}
+			}
+			if authReq {
+				seed["auth_required"] = true
 			}
 			if mgr.InjectSeed(sess.SessionID, seed) == nil {
 				forwardedFuzz++
@@ -201,10 +245,13 @@ func correlateTechPriorities(fps []CRSTechFingerprint) []string {
 		}
 
 		// Automatic Tech/Version -> CVE correlation against vulnintelStore (KEV/CVSS + tri-state patch status)
-		if vulnintelStore != nil && strings.TrimSpace(fp.Tech) != "" {
+		if vulnintelStore != nil && strings.TrimSpace(fp.Tech) != "" && len(hints) < 12 {
 			prod := strings.TrimSpace(fp.Tech)
 			ver := strings.TrimSpace(fp.Version)
-			if hits, err := vulnintelStore.SearchVulns(context.Background(), "", prod, ver, 3); err == nil {
+			qCtx, qCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			hits, err := vulnintelStore.SearchVulns(qCtx, "", prod, ver, 3)
+			qCancel()
+			if err == nil {
 				for _, h := range hits {
 					kevTag := ""
 					if h.KEV {
@@ -227,8 +274,14 @@ func correlateTechPriorities(fps []CRSTechFingerprint) []string {
 					}
 					add(fmt.Sprintf("自动关联 CVE(%s [%s]): %s%s CVSS=%.1f EPSS=%.3f — 建议 get_vuln(%s)+nuclei/patch_execute 验证",
 						strings.TrimSpace(prod+" "+ver), patchTag, h.CVEID, kevTag, cvss, epss, h.CVEID))
+					if len(hints) >= 12 {
+						break
+					}
 				}
 			}
+		}
+		if len(hints) >= 12 {
+			break
 		}
 	}
 	if len(hints) > 12 {
@@ -242,6 +295,7 @@ var reStaticRouteCandidate = regexp.MustCompile(`["'](/[a-zA-Z0-9_{}:./-]{2,80})
 // extractCandidateRoutesFromTexts scans source/taint/diff snippets for HTTP route literals
 // to seed APIFuzzMgr and parser-differential probes cleanly.
 func extractCandidateRoutesFromTexts(groups ...[]string) []string {
+	const maxCandidateRoutes = 256
 	var routes []string
 	seen := make(map[string]bool)
 	for _, g := range groups {
@@ -251,16 +305,25 @@ func extractCandidateRoutesFromTexts(groups ...[]string) []string {
 					continue
 				}
 				r := strings.TrimSpace(m[1])
+				if !utf8.ValidString(r) {
+					r = strings.ToValidUTF8(r, "")
+				}
 				if r == "/" || strings.HasPrefix(r, "//") || strings.Contains(r, "..") {
 					continue
 				}
 				low := strings.ToLower(r)
-				if strings.HasSuffix(low, ".css") || strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".svg") || strings.HasSuffix(low, ".woff") {
+				if strings.HasSuffix(low, ".css") || strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".svg") ||
+					strings.HasSuffix(low, ".woff") || strings.HasSuffix(low, ".woff2") || strings.HasSuffix(low, ".ttf") ||
+					strings.HasSuffix(low, ".eot") || strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") ||
+					strings.HasSuffix(low, ".gif") || strings.HasSuffix(low, ".ico") {
 					continue
 				}
 				if !seen[r] {
 					seen[r] = true
 					routes = append(routes, r)
+					if len(routes) >= maxCandidateRoutes {
+						return routes
+					}
 				}
 			}
 		}

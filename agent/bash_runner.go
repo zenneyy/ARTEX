@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -17,10 +18,22 @@ import (
 )
 
 func taskPathPolicy(workDir, runDir string, extraReadRoots ...string) guard.PathPolicy {
-	skillDir := filepath.Join(workDir, "skills")
+	skillDir := strings.TrimSpace(config.SkillDir())
+	if skillDir == "" {
+		skillDir = filepath.Join(workDir, "skills")
+	}
 	pp := guard.DefaultTaskPathPolicy(workDir, runDir, skillDir, config.SecretDir(), config.Path())
+	if workDir != "" {
+		workDirSkills := filepath.Clean(filepath.Join(workDir, "skills"))
+		if workDirSkills != filepath.Clean(skillDir) {
+			pp.AllowedReadRoots = append(pp.AllowedReadRoots, workDirSkills)
+		}
+	}
 	if abs, err := filepath.Abs("skills"); err == nil {
-		pp.AllowedReadRoots = append(pp.AllowedReadRoots, filepath.Clean(abs))
+		cleanAbs := filepath.Clean(abs)
+		if cleanAbs != filepath.Clean(skillDir) {
+			pp.AllowedReadRoots = append(pp.AllowedReadRoots, cleanAbs)
+		}
 	}
 	for _, r := range extraReadRoots {
 		if t := strings.TrimSpace(r); t != "" {
@@ -28,6 +41,17 @@ func taskPathPolicy(workDir, runDir string, extraReadRoots ...string) guard.Path
 		}
 	}
 	return pp
+}
+
+func allowUnsandboxedBash() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ARTEX_ALLOW_UNSANDBOXED_BASH"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	if snap := RuntimeConfigSnapshot(); snap != nil && snap.AllowUnsandboxedBash {
+		return true
+	}
+	return false
 }
 
 var catastrophicBashSafetyFloor = []*regexp.Regexp{
@@ -94,12 +118,13 @@ func runHardenedBash(ctx context.Context, input json.RawMessage, tc *actool.Tool
 		return actool.Errorf("Error: command is required"), nil
 	}
 
-	timeout := 300 * time.Second
+	defaultTimeout, maxTimeout := EffectiveBashTimeouts()
+	timeout := defaultTimeout
 	if in.TimeoutMS > 0 {
 		timeout = time.Duration(in.TimeoutMS) * time.Millisecond
-		if timeout > 1800*time.Second {
-			timeout = 1800 * time.Second
-		}
+	}
+	if maxTimeout > 0 && timeout > maxTimeout {
+		timeout = maxTimeout
 	}
 
 	var workDir string
@@ -113,67 +138,51 @@ func runHardenedBash(ctx context.Context, input json.RawMessage, tc *actool.Tool
 
 	runner := sandbox.ActiveRunner()
 
-	// Remote runner mode: execute strictly inside the isolated runner sidecar container.
-	if runner.IsRemote() {
-		req := sandbox.ExecRequest{
-			ShellCommand: in.Command,
-			WorkingDir:   workDir,
-			Env:          cleanEnv,
-			Timeout:      timeout,
-		}
-		if in.RunInBackground {
-			st, err := runner.StartBackground(ctx, "", req)
-			if err != nil {
-				return actool.Errorf("Error: failed to start remote background command: " + err.Error()), nil
-			}
-			return actool.Text(fmt.Sprintf(
-				"Running in isolated runner background as %s (pid=%d). Output file: %s\nUse job_status/Read on %s to inspect its output.",
-				st.JobID, st.PID, st.LogFile, st.LogFile)), nil
-		}
-		res, err := runner.Exec(ctx, req)
-		if err != nil {
-			return actool.Errorf("Error: remote runner failed: " + err.Error()), nil
-		}
-		out := actool.Capture(tc, res.Output)
-		if res.TimedOut {
-			return actool.Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
-		}
-		if res.Error != "" {
-			return actool.Errorf(fmt.Sprintf("%s\n\n[failed to run: %s]", out, res.Error)), nil
-		}
-		if res.ExitCode != 0 {
-			if strings.TrimSpace(out) == "" {
-				out = "(no output)"
-			}
-			return actool.Errorf(fmt.Sprintf("%s\n\n[exit code %d]", out, res.ExitCode)), nil
-		}
-		if strings.TrimSpace(out) == "" {
-			out = "(command produced no output)"
-		}
-		return actool.Text(out), nil
-	}
-
-	// Local runner mode: only delegate to norma Bash when bwrap is unavailable AND
-	// tc.Tasks is wired (preserving TaskOutput). Whenever bwrap is available, enforce
-	// namespace containment through sandbox.LocalRunner.
-	if tc != nil && tc.Tasks != nil && !actool.BackgroundTasksDisabled() && !sandbox.ProbeBwrap() {
+	// Local runner mode: only delegate to norma's bare unsandboxed host Bash when bwrap is
+	// unavailable, tc.Tasks is wired (preserving TaskOutput), bwrap is not required, AND
+	// unsandboxed host bash is explicitly opted in. Otherwise keep Bash functional via
+	// sandbox.ActiveRunner() (LocalRunner / ProcessJailSandbox / Windows job-object fallback).
+	if !runner.IsRemote() && tc != nil && tc.Tasks != nil && !actool.BackgroundTasksDisabled() && !sandbox.ProbeBwrap() && !sandbox.RequireBwrap() && allowUnsandboxedBash() {
 		scrubbedTC := *tc
 		scrubbedTC.Env = cleanEnv
 		return actool.NewBash().Call(ctx, input, &scrubbedTC)
 	}
 
-	res, err := runner.Exec(ctx, sandbox.ExecRequest{
+	return execRunnerBash(ctx, tc, runner, sandbox.ExecRequest{
 		ShellCommand: in.Command,
 		WorkingDir:   workDir,
 		Env:          cleanEnv,
 		Timeout:      timeout,
-	})
+	}, in.RunInBackground && !actool.BackgroundTasksDisabled())
+}
+
+func execRunnerBash(ctx context.Context, tc *actool.ToolContext, runner sandbox.Runner, req sandbox.ExecRequest, background bool) (actool.Result, error) {
+	if background {
+		st, err := runner.StartBackground(ctx, "", req)
+		if err != nil {
+			prefix := "Error: failed to start background command: "
+			if runner.IsRemote() {
+				prefix = "Error: failed to start remote background command: "
+			}
+			return actool.Errorf(prefix + err.Error()), nil
+		}
+		return actool.Text(fmt.Sprintf(
+			"Running in isolated runner background as %s (pid=%d). Output file: %s\nUse job_status/Read on %s to inspect its output.",
+			st.JobID, st.PID, st.LogFile, st.LogFile)), nil
+	}
+	res, err := runner.Exec(ctx, req)
 	if err != nil {
+		if runner.IsRemote() {
+			return actool.Errorf("Error: remote runner failed: " + err.Error()), nil
+		}
 		return actool.Errorf("Error: " + err.Error()), nil
 	}
 	out := actool.Capture(tc, res.Output)
 	if res.TimedOut {
-		return actool.Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
+		if req.Timeout > 0 {
+			return actool.Errorf(out + fmt.Sprintf("\n\n[command timed out after %s]", req.Timeout)), nil
+		}
+		return actool.Errorf(out + "\n\n[command timed out]"), nil
 	}
 	if res.Error != "" {
 		return actool.Errorf(fmt.Sprintf("%s\n\n[failed to run: %s]", out, res.Error)), nil

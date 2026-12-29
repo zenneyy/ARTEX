@@ -89,17 +89,21 @@ func Attach(ctx context.Context, parent Parent, deps harness.QueryDeps, provider
 	}
 	c := &Capture{parent: parent, runID: time.Now().UnixNano(), publish: publish}
 	stream, complete := deps.CallModel, deps.CallModelSync
-	if stream == nil {
+	if stream == nil && provider != nil {
 		stream = provider.Stream
 	}
-	if complete == nil {
+	if complete == nil && provider != nil {
 		complete = provider.Complete
 	}
-	deps.CallModel = func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-		return stream(context.WithValue(ctx, attemptKey{}, c), req)
+	if stream != nil {
+		deps.CallModel = func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			return stream(context.WithValue(ctx, attemptKey{}, c), req)
+		}
 	}
-	deps.CallModelSync = func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-		return complete(context.WithValue(ctx, attemptKey{}, c), req)
+	if complete != nil {
+		deps.CallModelSync = func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			return complete(context.WithValue(ctx, attemptKey{}, c), req)
+		}
 	}
 	return context.WithValue(ctx, captureKey{}, c), deps
 }
@@ -149,6 +153,10 @@ func Bind(inner llm.Provider, model Model) llm.Provider { return &boundProvider{
 
 func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
+		if p.inner == nil {
+			yield(llm.StreamEvent{}, fmt.Errorf("sidequestion provider not configured"))
+			return
+		}
 		c, _ := ctx.Value(attemptKey{}).(*Capture)
 		if c == nil {
 			for ev, err := range p.inner.Stream(ctx, req) {
@@ -184,6 +192,9 @@ func (p *boundProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 }
 
 func (p *boundProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	if p.inner == nil {
+		return llm.Message{}, "", llm.Usage{}, fmt.Errorf("sidequestion provider not configured")
+	}
 	c, _ := ctx.Value(attemptKey{}).(*Capture)
 	if c != nil {
 		c.save(req, p.model)

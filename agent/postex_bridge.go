@@ -37,6 +37,17 @@ func (t *ToolSet) ResolvePostExPosture() PostExPosture {
 	if t.isLabAuthorized() {
 		return PostExFullAuthorized
 	}
+	if t.programProfile == nil {
+		pol, _ := GetTaskBountySnapshot(t.taskID)
+		explicitBountyScope := (pol.ProgramName != "" && pol.ProgramName != "DefaultProgram") ||
+			len(pol.OutOfScopeDomains) > 0 ||
+			len(pol.OutOfScopePatterns) > 0 ||
+			(len(pol.InScopeDomains) > 0 && !(len(pol.InScopeDomains) == 1 && pol.InScopeDomains[0] == "*"))
+		if explicitBountyScope && !pol.AllowPrivateLab {
+			return PostExBountySafeProof
+		}
+		return PostExFullAuthorized
+	}
 	return PostExBountySafeProof
 }
 
@@ -53,7 +64,7 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 			"target_url":      str("关联授权目标 URL"),
 			"extracted_auth":  map[string]any{"type": "object", "description": "可选：提取到的认证头（如 Authorization/Cookie）"},
 			"principal_tier":  str("可选：凭据权限层级（admin/user/cloud_aws/cloud_k8s）"),
-		}, "domain"),
+		}, "domain", "target_url"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var in struct {
 				VerifiedMarker string            `json:"verified_marker"`
@@ -65,12 +76,14 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 			if err := json.Unmarshal(input, &in); err != nil {
 				return toolErrorf("参数解析失败: %v", err), nil
 			}
-			posture := t.ResolvePostExPosture()
-			if strings.TrimSpace(in.TargetURL) != "" {
-				if ok, reason := t.authorizeWebTarget(ctx, in.TargetURL); !ok {
-					return toolError("【范围安全拦截】" + reason), nil
-				}
+			targetURL := strings.TrimSpace(in.TargetURL)
+			if targetURL == "" {
+				return toolError("target_url is required"), nil
 			}
+			if ok, reason := t.authorizeWebTarget(ctx, targetURL); !ok {
+				return toolError("【范围安全拦截】" + reason), nil
+			}
+			posture := t.ResolvePostExPosture()
 			if posture == PostExBlockedDryRun {
 				return jsonResult(map[string]any{
 					"status":        "blocked_by_dry_run",
@@ -81,8 +94,24 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 				})
 			}
 
+			verifiedMarker := strings.TrimSpace(in.VerifiedMarker)
+			needsMarker := posture == PostExFullAuthorized || len(in.ExtractedAuth) > 0 || verifiedMarker != ""
+			if needsMarker {
+				if verifiedMarker == "" || ValidateVerifiedMarker(t.taskID, verifiedMarker, nil) == "" {
+					return jsonResult(map[string]any{
+						"status":  "rejected_unverified_marker",
+						"error":   "verified_marker is required and failed HMAC/ledger verification for this task",
+						"posture": string(posture),
+					})
+				}
+			}
+
 			var actions []string
 			if len(in.ExtractedAuth) > 0 {
+				tier := strings.TrimSpace(in.PrincipalTier)
+				if tier == "" {
+					tier = "default"
+				}
 				if rt := t.CRSRuntime(); rt != nil {
 					for k, v := range in.ExtractedAuth {
 						if strings.TrimSpace(k) == "" || strings.TrimSpace(v) == "" {
@@ -90,14 +119,14 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 						}
 						rt.RecordAuthArtifact(CRSAuthArtifact{
 							Kind:          "captured_header",
-							PrincipalTier: in.PrincipalTier,
+							PrincipalTier: tier,
 							Header:        k,
 							Value:         v,
-							OriginURL:     in.TargetURL,
+							OriginURL:     targetURL,
 						})
 					}
 				}
-				UpdateTaskSessionAuth(t.taskID, "default", in.ExtractedAuth, nil)
+				UpdateTaskSessionAuth(t.taskID, tier, in.ExtractedAuth, nil)
 				actions = append(actions, "synced_auth_to_crs_and_session_jars")
 			}
 
@@ -125,23 +154,14 @@ func (t *ToolSet) postExploitHandoff() actool.CoreTool {
 			default:
 				nextHopHints = []string{"infra_middleware_audit", "c2_tasks", "blackboard_promote_chain"}
 			}
-			if in.VerifiedMarker != "" {
-				if ValidateVerifiedMarker(t.taskID, in.VerifiedMarker, nil) == "" {
-					return jsonResult(map[string]any{
-						"status":  "rejected_unverified_marker",
-						"error":   "verified_marker failed HMAC/ledger verification for this task",
-						"posture": string(posture),
-					})
-				}
-				t.persistPrimitive(0, Primitive{
-					Class:      ClassLateralMovement,
-					Name:       fmt.Sprintf("Post-Exploit Authorized Handoff (%s)", in.Domain),
-					Confidence: "verified",
-					SourceNode: t.ownerNode,
-					Yields:     []Capability{{Type: "LATERAL", Key: "AUTHORIZED_POSTEX", Value: in.TargetURL}},
-					Context:    map[string]any{"marker": in.VerifiedMarker, "domain": in.Domain, "next": nextHopHints},
-				}, true)
-			}
+			t.persistPrimitive(0, Primitive{
+				Class:      ClassLateralMovement,
+				Name:       fmt.Sprintf("Post-Exploit Authorized Handoff (%s)", in.Domain),
+				Confidence: "verified",
+				SourceNode: t.ownerNode,
+				Yields:     []Capability{{Type: "LATERAL", Key: "AUTHORIZED_POSTEX", Value: targetURL}},
+				Context:    map[string]any{"marker": verifiedMarker, "domain": in.Domain, "next": nextHopHints},
+			}, true)
 			return jsonResult(map[string]any{
 				"status":           "completed_full_authorized_postex",
 				"posture":          string(posture),
