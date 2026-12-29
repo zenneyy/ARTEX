@@ -2,14 +2,7 @@
 
 import * as React from "react";
 
-import {
-  CheckCircle2Icon,
-  LockIcon,
-  PlayIcon,
-  RefreshCwIcon,
-  ShieldCheckIcon,
-  XCircleIcon,
-} from "lucide-react";
+import { CheckCircle2Icon, LockIcon, PlayIcon, RefreshCwIcon, ShieldCheckIcon, XCircleIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -21,6 +14,11 @@ import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { BurpSettings, BurpTestResult } from "@/lib/types";
+
+const isMaskedSecret = (v: string): boolean => {
+  const s = v.trim();
+  return s.startsWith("****") || s.startsWith("__masked__") || s.startsWith("••••");
+};
 
 export function BurpCard() {
   const [cfg, setCfg] = React.useState<BurpSettings | null>(null);
@@ -77,7 +75,7 @@ export function BurpCard() {
         auto_chain: autoChain,
         insecure_tls: insecureTls,
       };
-      if (!apiKey.trim().startsWith("****")) {
+      if (!isMaskedSecret(apiKey)) {
         payload.api_key = apiKey.trim();
       }
       if (caCert.trim()) {
@@ -101,7 +99,7 @@ export function BurpCard() {
         rest_url: restUrl.trim(),
         proxy_url: proxyUrl.trim(),
         mcp_url: mcpUrl.trim(),
-        api_key: apiKey.trim().startsWith("****") ? "" : apiKey.trim(),
+        api_key: isMaskedSecret(apiKey) ? "" : apiKey.trim(),
         insecure_tls: insecureTls,
       });
       setTestRes(res);
@@ -133,7 +131,8 @@ export function BurpCard() {
               Burp Suite Pro 三通道联动与 Vault 凭据
             </CardTitle>
             <CardDescription>
-              统一管理宿主机 Burp Pro REST API (:1337)、Official MCP (:9876) 与 Proxy (:8080) 级联出口；API Key 经 Vault 加密持久化。
+              统一管理宿主机 Burp Pro REST API (:1337)、Official MCP (:9876) 与 Proxy (:8080) 级联出口；API Key 经 Vault
+              加密持久化。
             </CardDescription>
           </div>
           <div className="flex items-center gap-2">
@@ -222,7 +221,7 @@ export function BurpCard() {
           </div>
           <div className="grid gap-1.5 md:col-span-2">
             <Label htmlFor="burp-api-key" className="text-xs">
-              REST / MCP API Key（留 **** 保留 Vault 原密钥；清空则移除）
+              REST / MCP API Key（留 **** / __masked__ 保留 Vault 原密钥；清空则移除）
             </Label>
             <Input
               id="burp-api-key"
@@ -237,7 +236,9 @@ export function BurpCard() {
 
         <div className="grid gap-1.5">
           <Label htmlFor="burp-ca-cert" className="text-xs">
-            上游 Burp CA 证书 PEM（可选，{cfg?.ca_cert_set ? "当前已保存 CA 证书，粘贴新 PEM 可覆盖" : "级联 HTTPS 代理时可导入 Burp PortSwigger CA"}）
+            上游 Burp CA 证书 PEM（可选，
+            {cfg?.ca_cert_set ? "当前已保存 CA 证书，粘贴新 PEM 可覆盖" : "级联 HTTPS 代理时可导入 Burp PortSwigger CA"}
+            ）
           </Label>
           <Textarea
             id="burp-ca-cert"

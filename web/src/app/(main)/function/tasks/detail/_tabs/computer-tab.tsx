@@ -25,11 +25,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { api, openAuthenticatedComputerWS } from "@/lib/api";
-import {
-  canDispatchComputerInput,
-  normalizeComputerMode,
-  scaleComputerCoords,
-} from "@/lib/computer-browser";
+import { canDispatchComputerInput, normalizeComputerMode, scaleComputerCoords } from "@/lib/computer-browser";
 import type { TaskBrowserState } from "@/lib/types";
 
 const VIEWPORT_WIDTH = 1440;
@@ -42,7 +38,7 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
   const [addressUrl, setAddressUrl] = React.useState("");
   const [launchUrl, setLaunchUrl] = React.useState("https://");
   const [showBurpConfig, setShowBurpConfig] = React.useState(false);
-  const [burpProxyUrl, setBurpProxyUrl] = React.useState("http://127.0.0.1:8080");
+  const [burpProxyUrl, setBurpProxyUrl] = React.useState("");
   const [burpCACert, setBurpCACert] = React.useState("");
   const [hasFrame, setHasFrame] = React.useState(false);
   const [visible, setVisible] = React.useState(true);
@@ -51,6 +47,21 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
   const wsRef = React.useRef<WebSocket | null>(null);
   const addressEditingRef = React.useRef(false);
   const frameSizeRef = React.useRef({ width: VIEWPORT_WIDTH, height: VIEWPORT_HEIGHT });
+
+  React.useEffect(() => {
+    let alive = true;
+    api
+      .burpSettings()
+      .then((b) => {
+        if (!alive) return;
+        const resolved = (b.effective_proxy_url || b.proxy_url || "").trim();
+        if (resolved) setBurpProxyUrl((prev) => prev || resolved);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   React.useEffect(() => {
     const onVis = () => setVisible(document.visibilityState === "visible");
@@ -235,11 +246,7 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
         ca_cert: enabled && burpCACert.trim() ? burpCACert.trim() : undefined,
       });
       await refreshState();
-      toast.success(
-        res.proxy_chained
-          ? `已链式转发至上游 Burp (${res.upstream_proxy})`
-          : "已关闭上游 Burp 链式转发",
-      );
+      toast.success(res.proxy_chained ? `已链式转发至上游 Burp (${res.upstream_proxy})` : "已关闭上游 Burp 链式转发");
       setShowBurpConfig(false);
     } catch (e) {
       toast.error(`代理链配置失败：${(e as Error).message}`);
@@ -357,370 +364,390 @@ export function ComputerTab({ taskId, active }: { taskId: string; active: boolea
           </div>
         </div>
       )}
-    <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
-      {/* Main browser window card */}
-      <Card className="overflow-hidden">
-        <CardHeader className="gap-3 border-b bg-muted/30 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <div className="inline-flex rounded-md border bg-background p-0.5">
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={mode === "watching" ? "default" : "ghost"}
-                  disabled={busy}
-                  onClick={() => void handleModeSwitch("watching")}
-                  className="h-7 gap-1.5 px-2.5 text-xs"
-                >
-                  <EyeIcon className="size-3.5" />
-                  Watching
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={mode === "take_control" ? "destructive" : "ghost"}
-                  disabled={busy}
-                  onClick={() => void handleModeSwitch("take_control")}
-                  className="h-7 gap-1.5 px-2.5 text-xs"
-                >
-                  <HandIcon className="size-3.5" />
-                  Take control
-                </Button>
+      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_22rem]">
+        {/* Main browser window card */}
+        <Card className="overflow-hidden">
+          <CardHeader className="gap-3 border-b bg-muted/30 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="inline-flex rounded-md border bg-background p-0.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={mode === "watching" ? "default" : "ghost"}
+                    disabled={busy}
+                    onClick={() => void handleModeSwitch("watching")}
+                    className="h-7 gap-1.5 px-2.5 text-xs"
+                  >
+                    <EyeIcon className="size-3.5" />
+                    Watching
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={mode === "take_control" ? "destructive" : "ghost"}
+                    disabled={busy}
+                    onClick={() => void handleModeSwitch("take_control")}
+                    className="h-7 gap-1.5 px-2.5 text-xs"
+                  >
+                    <HandIcon className="size-3.5" />
+                    Take control
+                  </Button>
+                </div>
+                <Badge variant={connected && state?.screencast_active ? "default" : "outline"} className="text-[11px]">
+                  {connected ? (state?.screencast_active ? "Live CDP" : "Connected") : "Idle (0 FPS)"}
+                </Badge>
+                {mode === "take_control" && (state?.auto_release_remaining_sec ?? 0) > 0 && (
+                  <Badge variant="secondary" className="text-[11px]">
+                    空闲自动交还 {state?.auto_release_remaining_sec}s
+                  </Badge>
+                )}
+                {state?.proxy_chained && (
+                  <Badge variant="outline" className="gap-1 border-amber-500/40 text-amber-600 text-[11px]">
+                    <LinkIcon className="size-3" />
+                    MITM → {state.upstream_proxy}
+                  </Badge>
+                )}
               </div>
-              <Badge variant={connected && state?.screencast_active ? "default" : "outline"} className="text-[11px]">
-                {connected ? (state?.screencast_active ? "Live CDP" : "Connected") : "Idle (0 FPS)"}
-              </Badge>
-              {mode === "take_control" && (state?.auto_release_remaining_sec ?? 0) > 0 && (
-                <Badge variant="secondary" className="text-[11px]">
-                  空闲自动交还 {state?.auto_release_remaining_sec}s
-                </Badge>
-              )}
-              {state?.proxy_chained && (
-                <Badge variant="outline" className="gap-1 border-amber-500/40 text-amber-600 text-[11px]">
-                  <LinkIcon className="size-3" />
-                  MITM → {state.upstream_proxy}
-                </Badge>
-              )}
-            </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              {mode === "take_control" && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {mode === "take_control" && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    disabled={busy}
+                    onClick={() => void handleModeSwitch("watching")}
+                    className="h-7 gap-1 text-xs"
+                  >
+                    <PlayIcon className="size-3" />
+                    Resume Agent
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="sm"
-                  variant="default"
-                  disabled={busy}
-                  onClick={() => void handleModeSwitch("watching")}
+                  variant="outline"
+                  disabled={busy || !state?.running}
+                  onClick={() => void handleSyncAuth()}
                   className="h-7 gap-1 text-xs"
                 >
-                  <PlayIcon className="size-3" />
-                  Resume Agent
+                  <KeyRoundIcon className="size-3" />
+                  同步认证
                 </Button>
-              )}
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={busy || !state?.running}
-                onClick={() => void handleSyncAuth()}
-                className="h-7 gap-1 text-xs"
-              >
-                <KeyRoundIcon className="size-3" />
-                同步认证
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => setShowBurpConfig((v) => !v)}
-                className="h-7 gap-1 text-xs"
-              >
-                <ShieldCheckIcon className="size-3" />
-                Burp 链式代理
-              </Button>
-            </div>
-          </div>
-
-          {showBurpConfig && (
-            <div className="flex flex-wrap items-end gap-2 rounded-md border bg-background p-2.5 text-xs">
-              <div className="min-w-44 flex-1 space-y-1">
-                <span className="text-muted-foreground">上游 Burp Proxy URL</span>
-                <Input
-                  value={burpProxyUrl}
-                  onChange={(e) => setBurpProxyUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:8080"
-                  className="h-7 text-xs"
-                />
-              </div>
-              <div className="min-w-44 flex-1 space-y-1">
-                <span className="text-muted-foreground">可选 Burp CA PEM 路径</span>
-                <Input
-                  value={burpCACert}
-                  onChange={(e) => setBurpCACert(e.target.value)}
-                  placeholder="/path/to/burp-ca.pem"
-                  className="h-7 text-xs"
-                />
-              </div>
-              <Button type="button" size="sm" className="h-7 text-xs" disabled={busy} onClick={() => void handleBurpChain(true)}>
-                启用转发
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="ghost"
-                className="h-7 text-xs"
-                disabled={busy}
-                onClick={() => void handleBurpChain(false)}
-              >
-                关闭
-              </Button>
-            </div>
-          )}
-
-          {/* Browser Tabs strip (including OAuth popups) */}
-          {state?.tabs && state.tabs.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1">
-              {state.tabs.map((tab) => (
-                <button
-                  key={tab.target_id}
+                <Button
                   type="button"
-                  onClick={() => sendWS({ cmd: "switch_tab", target_id: tab.target_id })}
-                  className={`flex max-w-52 items-center gap-1.5 rounded border px-2 py-0.5 text-xs transition ${
-                    tab.active
-                      ? "border-primary bg-primary/10 font-medium text-foreground"
-                      : "border-border bg-background text-muted-foreground hover:text-foreground"
-                  }`}
-                  title={tab.url}
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setShowBurpConfig((v) => !v)}
+                  className="h-7 gap-1 text-xs"
                 >
-                  <GlobeIcon className="size-3 shrink-0" />
-                  <span className="truncate">{tab.title || tab.url || "New Tab"}</span>
-                  {tab.opener_id && (
-                    <Badge variant="outline" className="h-4 px-1 text-[9px]">
-                      Popup
-                    </Badge>
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* Navigation bar */}
-          <div className="flex items-center gap-1.5">
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="outline"
-              disabled={!interactive}
-              onClick={() => sendWS({ cmd: "back" })}
-              aria-label="后退"
-              className="size-7"
-            >
-              <ArrowLeftIcon className="size-3.5" />
-            </Button>
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="outline"
-              disabled={!interactive}
-              onClick={() => sendWS({ cmd: "forward" })}
-              aria-label="前进"
-              className="size-7"
-            >
-              <ArrowRightIcon className="size-3.5" />
-            </Button>
-            <Button
-              type="button"
-              size="icon-sm"
-              variant="outline"
-              disabled={!interactive}
-              onClick={() => sendWS({ cmd: "reload" })}
-              aria-label="刷新"
-              className="size-7"
-            >
-              <RotateCwIcon className="size-3.5" />
-            </Button>
-            <form
-              className="flex flex-1 items-center gap-1.5"
-              onSubmit={(e) => {
-                e.preventDefault();
-                addressEditingRef.current = false;
-                if (interactive) {
-                  sendWS({ cmd: "goto", url: addressUrl });
-                } else {
-                  setLaunchUrl(addressUrl);
-                  void handleOpenTarget();
-                }
-              }}
-            >
-              <Input
-                value={addressUrl}
-                onFocus={() => {
-                  addressEditingRef.current = true;
-                }}
-                onBlur={() => {
-                  addressEditingRef.current = false;
-                }}
-                onChange={(e) => setAddressUrl(e.target.value)}
-                readOnly={!interactive && Boolean(state?.running)}
-                placeholder="https://target.example.com"
-                className="h-7 font-mono text-xs"
-              />
-              {!state?.running && (
-                <Button type="button" size="sm" className="h-7 text-xs" disabled={busy} onClick={() => void handleOpenTarget()}>
-                  打开目标
-                </Button>
-              )}
-            </form>
-          </div>
-        </CardHeader>
-
-        <CardContent className="relative bg-neutral-950 p-0">
-          {!hasFrame && (
-            <div className="flex h-[32rem] flex-col items-center justify-center gap-3 p-6 text-center text-neutral-400 text-xs">
-              <GlobeIcon className="size-8 opacity-60" />
-              <p>
-                {connected
-                  ? "正在等待首个实时 CDP 画面帧…"
-                  : "打开 Computer 标签页即按需启动实时 CDP 视频流；切走后自动降为 0 FPS，不消耗无头扫描性能。"}
-              </p>
-              <div className="flex items-center gap-2">
-                <Input
-                  value={launchUrl}
-                  onChange={(e) => setLaunchUrl(e.target.value)}
-                  placeholder="https://target.example.com"
-                  className="h-8 w-64 border-neutral-700 bg-neutral-900 font-mono text-neutral-100 text-xs"
-                />
-                <Button type="button" size="sm" onClick={() => void handleOpenTarget()} disabled={busy}>
-                  启动共享浏览器
+                  <ShieldCheckIcon className="size-3" />
+                  Burp 链式代理
                 </Button>
               </div>
             </div>
-          )}
-          <canvas
-            ref={canvasRef}
-            tabIndex={0}
-            onContextMenu={(e) => {
-              if (interactive) e.preventDefault();
-            }}
-            onMouseDown={(e) => {
-              canvasRef.current?.focus();
-              dispatchPointer("mouse_down", e);
-            }}
-            onMouseUp={(e) => dispatchPointer("mouse_up", e)}
-            onMouseMove={(e) => dispatchPointer("mouse_move", e)}
-            onWheel={dispatchWheel}
-            onKeyDown={(e) => dispatchKey("key_down", e)}
-            onKeyUp={(e) => dispatchKey("key_up", e)}
-            onPaste={handlePaste}
-            className={`block w-full bg-black outline-none ${hasFrame ? "" : "hidden"} ${
-              interactive ? "cursor-crosshair" : "cursor-not-allowed"
-            }`}
-          />
-          {hasFrame && mode === "watching" && (
-            <div className="pointer-events-none absolute right-3 bottom-3 rounded-md border border-emerald-500/30 bg-black/70 px-2.5 py-1 text-[11px] text-emerald-300 backdrop-blur">
-              Watching（只读观察中 · 点 Take control 可接管操作）
-            </div>
-          )}
-        </CardContent>
-      </Card>
 
-      {/* Right telemetry card: auto-harvested endpoints, masked auth tokens & actions */}
-      <Card>
-        <CardHeader className="pb-2">
-          <div className="flex items-center justify-between">
-            <CardTitle className="flex items-center gap-1.5 text-sm">
-              <WaypointsIcon className="size-4 text-sky-500" />
-              实时发现与状态
-            </CardTitle>
-            <Button type="button" size="icon-sm" variant="ghost" onClick={() => void refreshState()} className="size-7">
-              <RefreshCwIcon className="size-3.5" />
-            </Button>
-          </div>
-          <CardDescription className="text-xs">
-            范围内的人工点击与页面表单会自动馈入 AssetStore、CRSRuntime 与 API FuzzBrain。
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="grid grid-cols-3 gap-2 text-center">
-            <div className="rounded-md border p-2">
-              <div className="font-semibold text-base">{state?.discovered_endpoints_count ?? 0}</div>
-              <div className="text-[11px] text-muted-foreground">发现端点</div>
-            </div>
-            <div className="rounded-md border p-2">
-              <div className="font-semibold text-base">{state?.cookie_count ?? 0}</div>
-              <div className="text-[11px] text-muted-foreground">Cookies</div>
-            </div>
-            <div className="rounded-md border p-2">
-              <div className="font-semibold text-base">{state?.jwt_count ?? 0}</div>
-              <div className="text-[11px] text-muted-foreground">JWT/Tokens</div>
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="font-medium text-xs">已提取认证凭据（脱敏预览）</div>
-            <ScrollArea className="h-24 rounded-md border p-2">
-              {state?.recent_auth && state.recent_auth.length > 0 ? (
-                <div className="space-y-1.5 text-[11px]">
-                  {[...state.recent_auth].reverse().map((a, idx) => (
-                    <div key={`${a.ts}-${idx}`} className="flex items-center justify-between gap-2 font-mono">
-                      <span className="truncate font-semibold">{a.header}</span>
-                      <span className="truncate text-muted-foreground">{a.masked_preview}</span>
-                    </div>
-                  ))}
+            {showBurpConfig && (
+              <div className="flex flex-wrap items-end gap-2 rounded-md border bg-background p-2.5 text-xs">
+                <div className="min-w-44 flex-1 space-y-1">
+                  <span className="text-muted-foreground">上游 Burp Proxy URL</span>
+                  <Input
+                    value={burpProxyUrl}
+                    onChange={(e) => setBurpProxyUrl(e.target.value)}
+                    placeholder="自动从 Burp 设置加载（如 http://127.0.0.1:8080）"
+                    className="h-7 text-xs"
+                  />
                 </div>
-              ) : (
-                <div className="text-[11px] text-muted-foreground">暂无新捕获令牌（点 Take control 完成登录后自动同步）</div>
-              )}
-            </ScrollArea>
-          </div>
+                <div className="min-w-44 flex-1 space-y-1">
+                  <span className="text-muted-foreground">可选 Burp CA PEM 路径</span>
+                  <Input
+                    value={burpCACert}
+                    onChange={(e) => setBurpCACert(e.target.value)}
+                    placeholder="/path/to/burp-ca.pem"
+                    className="h-7 text-xs"
+                  />
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 text-xs"
+                  disabled={busy}
+                  onClick={() => void handleBurpChain(true)}
+                >
+                  启用转发
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 text-xs"
+                  disabled={busy}
+                  onClick={() => void handleBurpChain(false)}
+                >
+                  关闭
+                </Button>
+              </div>
+            )}
 
-          <div className="space-y-1.5">
-            <div className="font-medium text-xs">自动收获端点与表单（{state?.recent_endpoints?.length ?? 0}）</div>
-            <ScrollArea className="h-44 rounded-md border p-2">
-              {state?.recent_endpoints && state.recent_endpoints.length > 0 ? (
-                <div className="space-y-2 text-[11px]">
-                  {[...state.recent_endpoints].reverse().map((ep, idx) => (
-                    <div key={`${ep.ts}-${idx}`} className="space-y-0.5 border-b pb-1.5 last:border-b-0">
-                      <div className="flex items-center gap-1.5 font-mono">
-                        <Badge variant="secondary" className="h-4 px-1 text-[10px]">
-                          {ep.method}
-                        </Badge>
-                        <span className="truncate">{ep.url}</span>
+            {/* Browser Tabs strip (including OAuth popups) */}
+            {state?.tabs && state.tabs.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1">
+                {state.tabs.map((tab) => (
+                  <button
+                    key={tab.target_id}
+                    type="button"
+                    onClick={() => sendWS({ cmd: "switch_tab", target_id: tab.target_id })}
+                    className={`flex max-w-52 items-center gap-1.5 rounded border px-2 py-0.5 text-xs transition ${
+                      tab.active
+                        ? "border-primary bg-primary/10 font-medium text-foreground"
+                        : "border-border bg-background text-muted-foreground hover:text-foreground"
+                    }`}
+                    title={tab.url}
+                  >
+                    <GlobeIcon className="size-3 shrink-0" />
+                    <span className="truncate">{tab.title || tab.url || "New Tab"}</span>
+                    {tab.opener_id && (
+                      <Badge variant="outline" className="h-4 px-1 text-[9px]">
+                        Popup
+                      </Badge>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {/* Navigation bar */}
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="outline"
+                disabled={!interactive}
+                onClick={() => sendWS({ cmd: "back" })}
+                aria-label="后退"
+                className="size-7"
+              >
+                <ArrowLeftIcon className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="outline"
+                disabled={!interactive}
+                onClick={() => sendWS({ cmd: "forward" })}
+                aria-label="前进"
+                className="size-7"
+              >
+                <ArrowRightIcon className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="outline"
+                disabled={!interactive}
+                onClick={() => sendWS({ cmd: "reload" })}
+                aria-label="刷新"
+                className="size-7"
+              >
+                <RotateCwIcon className="size-3.5" />
+              </Button>
+              <form
+                className="flex flex-1 items-center gap-1.5"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  addressEditingRef.current = false;
+                  if (interactive) {
+                    sendWS({ cmd: "goto", url: addressUrl });
+                  } else {
+                    setLaunchUrl(addressUrl);
+                    void handleOpenTarget();
+                  }
+                }}
+              >
+                <Input
+                  value={addressUrl}
+                  onFocus={() => {
+                    addressEditingRef.current = true;
+                  }}
+                  onBlur={() => {
+                    addressEditingRef.current = false;
+                  }}
+                  onChange={(e) => setAddressUrl(e.target.value)}
+                  readOnly={!interactive && Boolean(state?.running)}
+                  placeholder="https://target.example.com"
+                  className="h-7 font-mono text-xs"
+                />
+                {!state?.running && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-7 text-xs"
+                    disabled={busy}
+                    onClick={() => void handleOpenTarget()}
+                  >
+                    打开目标
+                  </Button>
+                )}
+              </form>
+            </div>
+          </CardHeader>
+
+          <CardContent className="relative bg-neutral-950 p-0">
+            {!hasFrame && (
+              <div className="flex h-[32rem] flex-col items-center justify-center gap-3 p-6 text-center text-neutral-400 text-xs">
+                <GlobeIcon className="size-8 opacity-60" />
+                <p>
+                  {connected
+                    ? "正在等待首个实时 CDP 画面帧…"
+                    : "打开 Computer 标签页即按需启动实时 CDP 视频流；切走后自动降为 0 FPS，不消耗无头扫描性能。"}
+                </p>
+                <div className="flex items-center gap-2">
+                  <Input
+                    value={launchUrl}
+                    onChange={(e) => setLaunchUrl(e.target.value)}
+                    placeholder="https://target.example.com"
+                    className="h-8 w-64 border-neutral-700 bg-neutral-900 font-mono text-neutral-100 text-xs"
+                  />
+                  <Button type="button" size="sm" onClick={() => void handleOpenTarget()} disabled={busy}>
+                    启动共享浏览器
+                  </Button>
+                </div>
+              </div>
+            )}
+            <canvas
+              ref={canvasRef}
+              tabIndex={0}
+              onContextMenu={(e) => {
+                if (interactive) e.preventDefault();
+              }}
+              onMouseDown={(e) => {
+                canvasRef.current?.focus();
+                dispatchPointer("mouse_down", e);
+              }}
+              onMouseUp={(e) => dispatchPointer("mouse_up", e)}
+              onMouseMove={(e) => dispatchPointer("mouse_move", e)}
+              onWheel={dispatchWheel}
+              onKeyDown={(e) => dispatchKey("key_down", e)}
+              onKeyUp={(e) => dispatchKey("key_up", e)}
+              onPaste={handlePaste}
+              className={`block w-full bg-black outline-none ${hasFrame ? "" : "hidden"} ${
+                interactive ? "cursor-crosshair" : "cursor-not-allowed"
+              }`}
+            />
+            {hasFrame && mode === "watching" && (
+              <div className="pointer-events-none absolute right-3 bottom-3 rounded-md border border-emerald-500/30 bg-black/70 px-2.5 py-1 text-[11px] text-emerald-300 backdrop-blur">
+                Watching（只读观察中 · 点 Take control 可接管操作）
+              </div>
+            )}
+          </CardContent>
+        </Card>
+
+        {/* Right telemetry card: auto-harvested endpoints, masked auth tokens & actions */}
+        <Card>
+          <CardHeader className="pb-2">
+            <div className="flex items-center justify-between">
+              <CardTitle className="flex items-center gap-1.5 text-sm">
+                <WaypointsIcon className="size-4 text-sky-500" />
+                实时发现与状态
+              </CardTitle>
+              <Button
+                type="button"
+                size="icon-sm"
+                variant="ghost"
+                onClick={() => void refreshState()}
+                className="size-7"
+              >
+                <RefreshCwIcon className="size-3.5" />
+              </Button>
+            </div>
+            <CardDescription className="text-xs">
+              范围内的人工点击与页面表单会自动馈入 AssetStore、CRSRuntime 与 API FuzzBrain。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-md border p-2">
+                <div className="font-semibold text-base">{state?.discovered_endpoints_count ?? 0}</div>
+                <div className="text-[11px] text-muted-foreground">发现端点</div>
+              </div>
+              <div className="rounded-md border p-2">
+                <div className="font-semibold text-base">{state?.cookie_count ?? 0}</div>
+                <div className="text-[11px] text-muted-foreground">Cookies</div>
+              </div>
+              <div className="rounded-md border p-2">
+                <div className="font-semibold text-base">{state?.jwt_count ?? 0}</div>
+                <div className="text-[11px] text-muted-foreground">JWT/Tokens</div>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="font-medium text-xs">已提取认证凭据（脱敏预览）</div>
+              <ScrollArea className="h-24 rounded-md border p-2">
+                {state?.recent_auth && state.recent_auth.length > 0 ? (
+                  <div className="space-y-1.5 text-[11px]">
+                    {[...state.recent_auth].reverse().map((a, idx) => (
+                      <div key={`${a.ts}-${idx}`} className="flex items-center justify-between gap-2 font-mono">
+                        <span className="truncate font-semibold">{a.header}</span>
+                        <span className="truncate text-muted-foreground">{a.masked_preview}</span>
                       </div>
-                      <div className="flex flex-wrap gap-1 text-[10px] text-muted-foreground">
-                        <span>{ep.source}</span>
-                        {ep.params && ep.params.length > 0 && <span>· 参数: {ep.params.slice(0, 5).join(", ")}</span>}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-[11px] text-muted-foreground">范围内网络请求与表单将在浏览时实时显示</div>
-              )}
-            </ScrollArea>
-          </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-muted-foreground">
+                    暂无新捕获令牌（点 Take control 完成登录后自动同步）
+                  </div>
+                )}
+              </ScrollArea>
+            </div>
 
-          <div className="space-y-1.5">
-            <div className="font-medium text-xs">浏览器控制轨迹</div>
-            <ScrollArea className="h-32 rounded-md border p-2">
-              {state?.recent_actions && state.recent_actions.length > 0 ? (
-                <div className="space-y-1 text-[11px]">
-                  {[...state.recent_actions].reverse().map((act, idx) => (
-                    <div key={`${act.ts}-${idx}`} className="truncate font-mono">
-                      <span className="text-muted-foreground">[{act.ts}]</span>{" "}
-                      <span className="font-semibold">{act.actor}</span>: {act.action}
-                      {act.detail ? ` (${act.detail})` : ""}
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="text-[11px] text-muted-foreground">等待操作事件…</div>
-              )}
-            </ScrollArea>
-          </div>
-        </CardContent>
-      </Card>
-    </div>
+            <div className="space-y-1.5">
+              <div className="font-medium text-xs">自动收获端点与表单（{state?.recent_endpoints?.length ?? 0}）</div>
+              <ScrollArea className="h-44 rounded-md border p-2">
+                {state?.recent_endpoints && state.recent_endpoints.length > 0 ? (
+                  <div className="space-y-2 text-[11px]">
+                    {[...state.recent_endpoints].reverse().map((ep, idx) => (
+                      <div key={`${ep.ts}-${idx}`} className="space-y-0.5 border-b pb-1.5 last:border-b-0">
+                        <div className="flex items-center gap-1.5 font-mono">
+                          <Badge variant="secondary" className="h-4 px-1 text-[10px]">
+                            {ep.method}
+                          </Badge>
+                          <span className="truncate">{ep.url}</span>
+                        </div>
+                        <div className="flex flex-wrap gap-1 text-[10px] text-muted-foreground">
+                          <span>{ep.source}</span>
+                          {ep.params && ep.params.length > 0 && <span>· 参数: {ep.params.slice(0, 5).join(", ")}</span>}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-muted-foreground">范围内网络请求与表单将在浏览时实时显示</div>
+                )}
+              </ScrollArea>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="font-medium text-xs">浏览器控制轨迹</div>
+              <ScrollArea className="h-32 rounded-md border p-2">
+                {state?.recent_actions && state.recent_actions.length > 0 ? (
+                  <div className="space-y-1 text-[11px]">
+                    {[...state.recent_actions].reverse().map((act, idx) => (
+                      <div key={`${act.ts}-${idx}`} className="truncate font-mono">
+                        <span className="text-muted-foreground">[{act.ts}]</span>{" "}
+                        <span className="font-semibold">{act.actor}</span>: {act.action}
+                        {act.detail ? ` (${act.detail})` : ""}
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-muted-foreground">等待操作事件…</div>
+                )}
+              </ScrollArea>
+            </div>
+          </CardContent>
+        </Card>
+      </div>
     </div>
   );
 }

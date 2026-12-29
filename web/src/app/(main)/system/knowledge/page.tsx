@@ -7,6 +7,7 @@
 // 漏洞类/平台/CVE），方便从「哪些问题没人查」「哪些维度条目多」反推补条目。
 
 import * as React from "react";
+
 import {
   BookOpenIcon,
   CheckIcon,
@@ -35,37 +36,12 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
-import {
-  Sheet,
-  SheetContent,
-  SheetDescription,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type {
-  KnowledgeEntry,
-  KnowledgeEntryInput,
-  KnowledgeFacets,
-  KnowledgeRetrievalStats,
-} from "@/lib/types";
+import type { KnowledgeEntry, KnowledgeEntryInput, KnowledgeFacets, KnowledgeRetrievalStats } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZES = [10, 20, 50, 100];
@@ -404,21 +380,15 @@ export default function KnowledgePage() {
           </div>
           <div className="rounded-md border px-3 py-2">
             <div className="text-muted-foreground text-xs">无结果率</div>
-            <div className="font-semibold text-lg tabular-nums">
-              {(retrieval.zero_result_rate * 100).toFixed(1)}%
-            </div>
+            <div className="font-semibold text-lg tabular-nums">{(retrieval.zero_result_rate * 100).toFixed(1)}%</div>
           </div>
           <div className="rounded-md border px-3 py-2">
             <div className="text-muted-foreground text-xs">P95 延迟</div>
-            <div className="font-semibold text-lg tabular-nums">
-              {Math.round(retrieval.p95_latency_ms)}ms
-            </div>
+            <div className="font-semibold text-lg tabular-nums">{Math.round(retrieval.p95_latency_ms)}ms</div>
           </div>
           <div className="rounded-md border px-3 py-2">
             <div className="text-muted-foreground text-xs">Actor+Task 归因率</div>
-            <div className="font-semibold text-lg tabular-nums">
-              {(retrieval.attributed_rate * 100).toFixed(1)}%
-            </div>
+            <div className="font-semibold text-lg tabular-nums">{(retrieval.attributed_rate * 100).toFixed(1)}%</div>
           </div>
         </div>
       ) : null}
@@ -584,7 +554,9 @@ export default function KnowledgePage() {
             {items.length === 0 ? (
               <TableRow>
                 <TableCell colSpan={9} className="h-32 whitespace-normal text-center text-muted-foreground text-sm">
-                  {loading ? "加载中…" : "暂无知识条目。启动时会导入随包分发的 3 个 kb-pack（草稿/已采纳按 manifest）；也可点「新建」手工录入。"}
+                  {loading
+                    ? "加载中…"
+                    : "暂无知识条目。启动时会导入随包分发的 3 个 kb-pack（草稿/已采纳按 manifest）；也可点「新建」手工录入。"}
                 </TableCell>
               </TableRow>
             ) : (
@@ -595,9 +567,7 @@ export default function KnowledgePage() {
                       {e.title}
                     </div>
                     {e.description ? (
-                      <div className="mt-0.5 line-clamp-1 text-muted-foreground text-xs">
-                        {e.description}
-                      </div>
+                      <div className="mt-0.5 line-clamp-1 text-muted-foreground text-xs">{e.description}</div>
                     ) : null}
                     <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground sm:hidden">
                       <span>{STATUS_LABELS[e.status] ?? e.status}</span>
@@ -653,13 +623,7 @@ export default function KnowledgePage() {
                           <CheckIcon className="size-3.5" />
                         </Button>
                       )}
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="size-7"
-                        title="编辑"
-                        onClick={() => openEdit(e)}
-                      >
+                      <Button variant="ghost" size="icon" className="size-7" title="编辑" onClick={() => openEdit(e)}>
                         <PencilIcon className="size-3.5" />
                       </Button>
                       <Button
@@ -778,10 +742,7 @@ export default function KnowledgePage() {
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label>证据强度</Label>
-                <Select
-                  value={form.confidence}
-                  onValueChange={(v) => setForm({ ...form, confidence: v })}
-                >
+                <Select value={form.confidence} onValueChange={(v) => setForm({ ...form, confidence: v })}>
                   <SelectTrigger>
                     <SelectValue />
                   </SelectTrigger>

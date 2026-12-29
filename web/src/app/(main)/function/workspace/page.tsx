@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+
 import {
   DownloadIcon,
   FileIcon,
@@ -15,35 +16,16 @@ import {
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
-import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Card, CardContent } from "@/components/ui/card";
+import { useConfirm } from "@/components/ui/confirm-dialog";
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Sheet, SheetContent, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
-import {
-  Sheet,
-  SheetContent,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
-import {
-  Dialog,
-  DialogContent,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import type { WorkspaceEntry, WorkspaceFile } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -78,20 +60,17 @@ export default function WorkspacePage() {
   const [mkdirName, setMkdirName] = React.useState("");
   const uploadRef = React.useRef<HTMLInputElement>(null);
 
-  const load = React.useCallback(
-    (p: string) => {
-      setLoading(true);
-      api
-        .workspaceList(p)
-        .then((r) => {
-          setEntries(r.entries);
-          setPath(r.path);
-        })
-        .catch((e) => toast.error(`读取目录失败：${(e as Error).message}`))
-        .finally(() => setLoading(false));
-    },
-    [],
-  );
+  const load = React.useCallback((p: string) => {
+    setLoading(true);
+    api
+      .workspaceList(p)
+      .then((r) => {
+        setEntries(r.entries);
+        setPath(r.path);
+      })
+      .catch((e) => toast.error(`读取目录失败：${(e as Error).message}`))
+      .finally(() => setLoading(false));
+  }, []);
 
   React.useEffect(() => {
     load("");
@@ -209,13 +188,7 @@ export default function WorkspacePage() {
           <Button variant="ghost" size="icon" className="size-8" onClick={() => load(path)} title="刷新">
             <RefreshCwIcon className={cn("size-4", loading && "animate-spin")} />
           </Button>
-          <input
-            ref={uploadRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => doUpload(e.target.files)}
-          />
+          <input ref={uploadRef} type="file" multiple className="hidden" onChange={(e) => doUpload(e.target.files)} />
         </div>
       </div>
 
@@ -266,7 +239,11 @@ export default function WorkspacePage() {
                           size="icon"
                           className="size-7"
                           title="下载"
-                          onClick={() => api.workspaceDownload(e.path).catch((err) => toast.error(`下载失败：${(err as Error).message}`))}
+                          onClick={() =>
+                            api
+                              .workspaceDownload(e.path)
+                              .catch((err) => toast.error(`下载失败：${(err as Error).message}`))
+                          }
                         >
                           <DownloadIcon className="size-3.5" />
                         </Button>
@@ -290,7 +267,24 @@ export default function WorkspacePage() {
       </Card>
 
       {/* 文件查看 / 编辑 */}
-      <Sheet open={edit !== null} onOpenChange={(o) => !o && setEdit(null)}>
+      <Sheet
+        open={edit !== null}
+        onOpenChange={(o) => {
+          if (o || !edit) return;
+          if (!edit.dirty) {
+            setEdit(null);
+            return;
+          }
+          void confirm({
+            title: "放弃未保存的修改？",
+            description: `文件「${edit.file.path}」有未保存的修改，关闭后将丢失这些更改。`,
+            confirmText: "放弃修改",
+            destructive: true,
+          }).then((ok) => {
+            if (ok) setEdit(null);
+          });
+        }}
+      >
         <SheetContent side="right" className="flex w-full flex-col gap-0 p-0 sm:max-w-2xl">
           {edit && (
             <>
@@ -309,7 +303,14 @@ export default function WorkspacePage() {
                   <p className="text-muted-foreground text-sm">
                     {edit.file.too_large ? "文件过大，不支持在线预览/编辑。" : "二进制文件，不支持在线预览/编辑。"}
                   </p>
-                  <Button variant="outline" onClick={() => api.workspaceDownload(edit.file.path)}>
+                  <Button
+                    variant="outline"
+                    onClick={() =>
+                      api
+                        .workspaceDownload(edit.file.path)
+                        .catch((err) => toast.error(`下载失败：${(err as Error).message}`))
+                    }
+                  >
                     <DownloadIcon /> 下载文件
                   </Button>
                 </div>
@@ -328,7 +329,11 @@ export default function WorkspacePage() {
                     <div className="flex gap-2">
                       <Button
                         variant="outline"
-                        onClick={() => api.workspaceDownload(edit.file.path)}
+                        onClick={() =>
+                          api
+                            .workspaceDownload(edit.file.path)
+                            .catch((err) => toast.error(`下载失败：${(err as Error).message}`))
+                        }
                       >
                         <DownloadIcon /> 下载
                       </Button>

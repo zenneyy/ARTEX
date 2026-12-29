@@ -291,7 +291,10 @@ export default function AssetsPage() {
     const tid = setTimeout(run, dsl ? 400 : 0);
     return () => {
       clearTimeout(tid);
-      if (assetsRequestRef.current === request) assetsRequestRef.current++;
+      if (assetsRequestRef.current === request) {
+        assetsRequestRef.current++;
+        setLoading(false);
+      }
     };
   }, [tab, page, size, query, refreshKey]);
 
@@ -389,7 +392,9 @@ export default function AssetsPage() {
                           <span className="line-clamp-1 font-medium">{c.name}</span>
                         </div>
                       </TableCell>
-                      <TableCell className="hidden text-right text-sm tabular-nums md:table-cell">{c.asset_count}</TableCell>
+                      <TableCell className="hidden text-right text-sm tabular-nums md:table-cell">
+                        {c.asset_count}
+                      </TableCell>
                       <TableCell>
                         {c.scope?.length ? (
                           <div className="flex flex-wrap gap-1">

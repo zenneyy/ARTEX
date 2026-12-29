@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
 
 import { useShallow } from "zustand/react/shallow";
@@ -17,36 +18,27 @@ import {
 } from "@/components/ui/sidebar";
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
-import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
+import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 import { NavMain } from "./nav-main";
 import { NavUser } from "./nav-user";
 
-
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   // 侧栏实时态势（S2）：15s 轮询运行任务数与可用出口数，按导航 id 注入计数。
   // 静默失败——态势计数缺失只影响展示，不阻塞导航。
   const [counts, setCounts] = React.useState<Record<string, number> | undefined>(undefined);
-  React.useEffect(() => {
-    let alive = true;
-    const tick = () => {
-      void api
-        .sidebarStatus()
-        .then((r) => {
-          if (!alive) return;
-          setCounts({ tasks: r.tasks_running, c2: r.c2_online, proxypool: r.proxy_usable });
-        })
-        .catch(() => undefined);
-    };
-    tick();
-    const t = window.setInterval(tick, 15000);
-    return () => {
-      alive = false;
-      window.clearInterval(t);
-    };
+  const pollSidebarStatus = React.useCallback(async () => {
+    try {
+      const r = await api.sidebarStatus();
+      setCounts({ tasks: r.tasks_running, c2: r.c2_online, proxypool: r.proxy_usable });
+    } catch {
+      /* ignore */
+    }
   }, []);
+  usePollingInterval(pollSidebarStatus, 15000, { immediate: true });
   const currentUser = useCurrentUser();
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((s) => ({

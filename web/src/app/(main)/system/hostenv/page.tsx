@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type { HostenvStatus, HostTool, InstallJob, ProxyCheckResult } from "@/lib/types";
 
@@ -111,16 +112,10 @@ export default function HostEnvPage() {
   const installing = activeJobs.length > 0 || batchBusy;
 
   // 安装任务轮询：所有进行中的任务每 1.2s 并行拉一次；全部到终态后刷新体检。
-  const refreshedAllRef = React.useRef(true);
-  React.useEffect(() => {
-    if (activeJobs.length === 0) {
-      refreshedAllRef.current = true;
-      return;
-    }
-    const timer = setInterval(async () => {
-      const results = await Promise.allSettled(
-        activeJobs.map((j) => api.hostenvJob(j.id)),
-      );
+  usePollingInterval(
+    async () => {
+      if (activeJobs.length === 0) return;
+      const results = await Promise.allSettled(activeJobs.map((j) => api.hostenvJob(j.id)));
       let sawTerminal = false;
       setJobsByTool((prev) => {
         const next = { ...prev };
@@ -128,9 +123,16 @@ export default function HostEnvPage() {
           if (r.status !== "fulfilled") continue; // 轮询失败不打断，下一轮再试
           const j = r.value;
           const before = next[j.tool_id];
-          if (!before || before.state === j.state) continue;
+          const changed =
+            !before ||
+            before.state !== j.state ||
+            before.log !== j.log ||
+            before.exit_code !== j.exit_code ||
+            before.ended_at !== j.ended_at ||
+            before.error !== j.error;
+          if (!changed) continue;
           next[j.tool_id] = j;
-          if (TERMINAL_STATES.has(j.state)) {
+          if (before?.state !== j.state && TERMINAL_STATES.has(j.state)) {
             sawTerminal = true;
             if (j.state === "done") toast.success(`${j.tool_name} 安装完成`);
             else if (j.state === "failed") toast.error(`${j.tool_name} 安装失败`);
@@ -141,9 +143,10 @@ export default function HostEnvPage() {
       });
       // 有任务到终态就刷新一次体检（后续轮次里 refresh 会幂等地再对齐）。
       if (sawTerminal) refresh();
-    }, 1200);
-    return () => clearInterval(timer);
-  }, [activeJobs, refresh]);
+    },
+    1200,
+    { enabled: activeJobs.length > 0 },
+  );
 
   React.useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
@@ -275,8 +278,7 @@ export default function HostEnvPage() {
     () => (inv?.tools ?? []).filter((t) => !t.available && t.installable),
     [inv?.tools],
   );
-  const toolJobState = (id: string): InstallJob["state"] | null =>
-    jobsByTool[id]?.state ?? null;
+  const toolJobState = (id: string): InstallJob["state"] | null => jobsByTool[id]?.state ?? null;
   const selectedJob = selectedJobTool ? (jobsByTool[selectedJobTool] ?? null) : null;
 
   // 折叠状态：默认全展开。用户来这里通常是查「缺什么」，藏起来反而添乱。
@@ -316,12 +318,7 @@ export default function HostEnvPage() {
               </Button>
             )}
             {installerReady && missingInstallable.length > 0 && (
-              <Button
-                size="sm"
-                variant="default"
-                disabled={installing}
-                onClick={() => installMany(missingInstallable)}
-              >
+              <Button size="sm" variant="default" disabled={installing} onClick={() => installMany(missingInstallable)}>
                 {installing ? <Loader2Icon className="animate-spin" /> : <DownloadIcon />}
                 一键安装缺失（{missingInstallable.length}）
               </Button>
@@ -406,8 +403,8 @@ export default function HostEnvPage() {
                   </p>
                 )}
                 <p className="text-muted-foreground text-xs">
-                  留空时使用部署环境中的 <code>ARTEX_INSTALL_PROXY</code>（如有设置）。修改后可先点「测试」检查代理通路，
-                  保存后回到「版本与更新」重试 GitHub 连接。
+                  留空时使用部署环境中的 <code>ARTEX_INSTALL_PROXY</code>
+                  （如有设置）。修改后可先点「测试」检查代理通路， 保存后回到「版本与更新」重试 GitHub 连接。
                 </p>
               </div>
 
@@ -415,7 +412,9 @@ export default function HostEnvPage() {
                 <InstallSources
                   sources={inv.installer.sources ?? { apt: "", pypi: "" }}
                   supported={!!inv.installer.sources_supported}
-                  onSaved={(sources) => setInv((prev) => prev && { ...prev, installer: { ...prev.installer, sources } })}
+                  onSaved={(sources) =>
+                    setInv((prev) => prev && { ...prev, installer: { ...prev.installer, sources } })
+                  }
                 />
               )}
 
@@ -475,20 +474,17 @@ export default function HostEnvPage() {
                             )}
                           </span>
                         </button>
-                        {installerReady &&
-                          g.tools.some((t) => !t.available && t.installable) && (
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="h-7 px-2 text-xs"
-                              disabled={installing}
-                              onClick={() =>
-                                installMany(g.tools.filter((t) => !t.available && t.installable))
-                              }
-                            >
-                              装齐本组
-                            </Button>
-                          )}
+                        {installerReady && g.tools.some((t) => !t.available && t.installable) && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            className="h-7 px-2 text-xs"
+                            disabled={installing}
+                            onClick={() => installMany(g.tools.filter((t) => !t.available && t.installable))}
+                          >
+                            装齐本组
+                          </Button>
+                        )}
                       </div>
                       {!isCollapsed && (
                         <Table>
@@ -529,8 +525,7 @@ export default function HostEnvPage() {
                                       disabled={installing}
                                       onClick={() => install(t)}
                                     >
-                                      {toolJobState(t.id) &&
-                                      !TERMINAL_STATES.has(toolJobState(t.id)!) ? (
+                                      {toolJobState(t.id) && !TERMINAL_STATES.has(toolJobState(t.id)!) ? (
                                         <Loader2Icon className="animate-spin" />
                                       ) : (
                                         <DownloadIcon />
@@ -578,11 +573,7 @@ export default function HostEnvPage() {
                     >
                       <Badge
                         variant={
-                          j.tool_id === selectedJobTool
-                            ? "default"
-                            : j.state === "failed"
-                              ? "destructive"
-                              : "outline"
+                          j.tool_id === selectedJobTool ? "default" : j.state === "failed" ? "destructive" : "outline"
                         }
                       >
                         {j.state === "running" && <Loader2Icon className="mr-1 size-3 animate-spin" />}

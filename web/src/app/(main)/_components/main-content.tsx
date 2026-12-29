@@ -32,7 +32,7 @@ function isFullBleed(pathname: string) {
 }
 
 export function MainContent({ children }: { children: ReactNode }) {
-  const currentUser = useCurrentUser();
+  useCurrentUser();
   const pathname = usePathname();
   const [version, setVersion] = useState("");
   const [serverBuild, setServerBuild] = useState("");
@@ -94,11 +94,7 @@ export function MainContent({ children }: { children: ReactNode }) {
                   "hidden font-medium text-xs tabular-nums sm:inline",
                   buildStale ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground",
                 )}
-                title={
-                  buildStale
-                    ? "本页前端代次落后于服务器，刷新后更新"
-                    : "本页加载的前端构建代次"
-                }
+                title={buildStale ? "本页前端代次落后于服务器，刷新后更新" : "本页加载的前端构建代次"}
               >
                 前端 · {shellBuild.slice(0, 8)}
               </span>

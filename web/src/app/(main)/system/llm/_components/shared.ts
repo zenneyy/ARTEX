@@ -3,8 +3,9 @@
 // 各自单独设置——有些接口没有 thinking 字段、只靠强度参数就能激活思考，故需解耦。
 // 存库空字符串 = 该字段【不发送】；Radix Select 不接受空 value，故 UI 用 "none"
 // 哨兵表示不发送，存取时与 "" 互转（NONE / fromStore / toStore）。
-import { NONE, fromStore, toStore, EFFORT_VALUES } from "@/lib/effort";
-export { NONE, fromStore, toStore, EFFORT_VALUES };
+import { EFFORT_VALUES, fromStore, NONE, toStore } from "@/lib/effort";
+
+export { EFFORT_VALUES, fromStore, NONE, toStore };
 
 // 配置页的档位文案：「不发送」= 该配置自身不发 reasoning_effort 字段。
 export const EFFORT_LEVELS: { value: string; label: string }[] = [
@@ -31,7 +32,6 @@ export const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
   anthropic: "仅 openai 格式可选。Anthropic 的字段名固定为 max_tokens。",
   "openai-responses": "仅 openai 格式可选。Responses API 的字段名固定为 max_output_tokens。",
 };
-
 
 export const CUSTOM_UA = "custom";
 

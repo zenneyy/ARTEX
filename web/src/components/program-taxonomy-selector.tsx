@@ -10,26 +10,42 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { api } from "@/lib/api";
-import type { PlatformTaxonomy, ReportLanguage } from "@/lib/types";
+import type { PlatformTaxonomy, ProgramTaxonomiesResponse, ReportLanguage } from "@/lib/types";
 
-let cachedTaxonomies: PlatformTaxonomy[] | null = null;
-let inflightTaxonomies: Promise<PlatformTaxonomy[]> | null = null;
+let cachedTaxonomyResponse: ProgramTaxonomiesResponse | null = null;
+let inflightTaxonomyResponse: Promise<ProgramTaxonomiesResponse> | null = null;
 
-function loadTaxonomies(): Promise<PlatformTaxonomy[]> {
-  if (cachedTaxonomies) return Promise.resolve(cachedTaxonomies);
-  if (!inflightTaxonomies) {
-    inflightTaxonomies = api
+const FALLBACK_PLATFORM_LABELS: Array<{ value: string; label: string }> = [
+  { value: "yeswehack", label: "YesWeHack" },
+  { value: "bugcrowd", label: "Bugcrowd (VRT P1–P5)" },
+  { value: "intigriti", label: "Intigriti" },
+  { value: "hackerone", label: "HackerOne" },
+  { value: "other", label: "其他" },
+];
+
+export function getCachedProgramTaxonomyData(): ProgramTaxonomiesResponse | null {
+  return cachedTaxonomyResponse;
+}
+
+export function loadProgramTaxonomyData(): Promise<ProgramTaxonomiesResponse> {
+  if (cachedTaxonomyResponse) return Promise.resolve(cachedTaxonomyResponse);
+  if (!inflightTaxonomyResponse) {
+    inflightTaxonomyResponse = api
       .programTaxonomies()
-      .then((list) => {
-        cachedTaxonomies = list;
-        return list;
+      .then((res) => {
+        cachedTaxonomyResponse = {
+          taxonomies: res.taxonomies ?? [],
+          platform_labels: res.platform_labels ?? {},
+          severity_map: res.severity_map ?? {},
+        };
+        return cachedTaxonomyResponse;
       })
       .catch(() => {
-        inflightTaxonomies = null;
-        return [];
+        inflightTaxonomyResponse = null;
+        return { taxonomies: [], platform_labels: {}, severity_map: {} };
       });
   }
-  return inflightTaxonomies;
+  return inflightTaxonomyResponse;
 }
 
 export interface SeverityOption {
@@ -79,8 +95,34 @@ const BUGCROWD_CAT_TO_SEV: Record<string, string> = {
   P5: "info",
 };
 
-export function getPlatformSeverityConfig(platform?: string): PlatformSeverityConfig {
-  switch ((platform ?? "").trim().toLowerCase()) {
+function applySeverityLabelsFromMap(
+  plat: string,
+  config: PlatformSeverityConfig,
+  severityMap?: Record<string, Record<string, string>>,
+): PlatformSeverityConfig {
+  const mapForPlat = severityMap?.[plat];
+  if (!mapForPlat) return config;
+  return {
+    ...config,
+    options: config.options.map((opt) => {
+      const apiKey = opt.id === "info" ? "none" : opt.id;
+      const mapped = mapForPlat[apiKey] ?? mapForPlat[opt.id];
+      if (!mapped) return opt;
+      return {
+        ...opt,
+        label: mapped,
+        shortLabel: opt.bugcrowdCat ? opt.shortLabel : mapped.split(" ")[0] || opt.shortLabel,
+      };
+    }),
+  };
+}
+
+export function getPlatformSeverityConfig(
+  platform?: string,
+  severityMap?: Record<string, Record<string, string>>,
+): PlatformSeverityConfig {
+  const plat = (platform ?? "").trim().toLowerCase();
+  switch (plat) {
     case "bugcrowd": {
       const options: SeverityOption[] = [
         { id: "critical", label: "Critical", shortLabel: "P1", tier: "P1", dotClass: "bg-red-500", bugcrowdCat: "P1" },
@@ -96,17 +138,21 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
           bugcrowdCat: "P5",
         },
       ];
-      return {
-        title: "Bugcrowd VRT 优先级（勾选允许提交的 P1–P5，与下方 VRT 分类同步）",
-        emptyBadge: "默认过滤 P5",
-        options,
-        defaultSelected: ["critical", "high", "medium"],
-        presets: [
-          { label: "P1–P3", ids: ["critical", "high", "medium"] },
-          { label: "P1–P4", ids: ["critical", "high", "medium", "low"] },
-        ],
-        gridClass: "flex flex-wrap gap-1.5",
-      };
+      return applySeverityLabelsFromMap(
+        plat,
+        {
+          title: "Bugcrowd VRT 优先级（勾选允许提交的 P1–P5，与下方 VRT 分类同步）",
+          emptyBadge: "默认过滤 P5",
+          options,
+          defaultSelected: ["critical", "high", "medium"],
+          presets: [
+            { label: "P1–P3", ids: ["critical", "high", "medium"] },
+            { label: "P1–P4", ids: ["critical", "high", "medium", "low"] },
+          ],
+          gridClass: "flex flex-wrap gap-1.5",
+        },
+        severityMap,
+      );
     }
     case "intigriti": {
       const options: SeverityOption[] = [
@@ -123,17 +169,21 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
         { id: "low", label: "Low", shortLabel: "Low", tier: "0.1–3.9", dotClass: "bg-blue-500" },
         { id: "info", label: "None", shortLabel: "None", tier: "0.0", dotClass: "bg-slate-400" },
       ];
-      return {
-        title: "Intigriti Severity Selector（按 CVSS 3.1 分数档位勾选允许上报级别）",
-        emptyBadge: "默认过滤 None (0.0)",
-        options,
-        defaultSelected: ["exceptional", "critical", "high", "medium", "low"],
-        presets: [
-          { label: "Medium+ (4.0–10.0)", ids: ["exceptional", "critical", "high", "medium"] },
-          { label: "Low+ (0.1–10.0)", ids: ["exceptional", "critical", "high", "medium", "low"] },
-        ],
-        gridClass: "flex flex-wrap gap-1.5",
-      };
+      return applySeverityLabelsFromMap(
+        plat,
+        {
+          title: "Intigriti Severity Selector（按 CVSS 3.1 分数档位勾选允许上报级别）",
+          emptyBadge: "默认过滤 None (0.0)",
+          options,
+          defaultSelected: ["exceptional", "critical", "high", "medium", "low"],
+          presets: [
+            { label: "Medium+ (4.0–10.0)", ids: ["exceptional", "critical", "high", "medium"] },
+            { label: "Low+ (0.1–10.0)", ids: ["exceptional", "critical", "high", "medium", "low"] },
+          ],
+          gridClass: "flex flex-wrap gap-1.5",
+        },
+        severityMap,
+      );
     }
     case "yeswehack": {
       const options: SeverityOption[] = [
@@ -143,17 +193,21 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
         { id: "low", label: "Low", shortLabel: "Low", tier: "0.1–3.9", dotClass: "bg-blue-500" },
         { id: "info", label: "Informative", shortLabel: "Info", tier: "0.0", dotClass: "bg-slate-400" },
       ];
-      return {
-        title: "YesWeHack CVSS 3.1 严重度（勾选允许提交的分数档位）",
-        emptyBadge: "默认过滤 0.0",
-        options,
-        defaultSelected: ["critical", "high", "medium", "low"],
-        presets: [
-          { label: "Medium+ (4.0–10.0)", ids: ["critical", "high", "medium"] },
-          { label: "Low+ (0.1–10.0)", ids: ["critical", "high", "medium", "low"] },
-        ],
-        gridClass: "flex flex-wrap gap-1.5",
-      };
+      return applySeverityLabelsFromMap(
+        plat,
+        {
+          title: "YesWeHack CVSS 3.1 严重度（勾选允许提交的分数档位）",
+          emptyBadge: "默认过滤 0.0",
+          options,
+          defaultSelected: ["critical", "high", "medium", "low"],
+          presets: [
+            { label: "Medium+ (4.0–10.0)", ids: ["critical", "high", "medium"] },
+            { label: "Low+ (0.1–10.0)", ids: ["critical", "high", "medium", "low"] },
+          ],
+          gridClass: "flex flex-wrap gap-1.5",
+        },
+        severityMap,
+      );
     }
     case "hackerone": {
       const options: SeverityOption[] = [
@@ -163,17 +217,21 @@ export function getPlatformSeverityConfig(platform?: string): PlatformSeverityCo
         { id: "low", label: "Low", shortLabel: "Low", tier: "0.1–3.9", dotClass: "bg-blue-500" },
         { id: "info", label: "None", shortLabel: "None", tier: "0.0", dotClass: "bg-slate-400" },
       ];
-      return {
-        title: "HackerOne CVSS 3.1 严重度（勾选允许提交的分数档位）",
-        emptyBadge: "默认过滤 None (0.0)",
-        options,
-        defaultSelected: ["critical", "high", "medium", "low"],
-        presets: [
-          { label: "Medium+ (4.0–10.0)", ids: ["critical", "high", "medium"] },
-          { label: "Low+ (0.1–10.0)", ids: ["critical", "high", "medium", "low"] },
-        ],
-        gridClass: "flex flex-wrap gap-1.5",
-      };
+      return applySeverityLabelsFromMap(
+        plat,
+        {
+          title: "HackerOne CVSS 3.1 严重度（勾选允许提交的分数档位）",
+          emptyBadge: "默认过滤 None (0.0)",
+          options,
+          defaultSelected: ["critical", "high", "medium", "low"],
+          presets: [
+            { label: "Medium+ (4.0–10.0)", ids: ["critical", "high", "medium"] },
+            { label: "Low+ (0.1–10.0)", ids: ["critical", "high", "medium", "low"] },
+          ],
+          gridClass: "flex flex-wrap gap-1.5",
+        },
+        severityMap,
+      );
     }
     default: {
       const options: SeverityOption[] = [
@@ -247,22 +305,51 @@ export function ProgramTaxonomySelector({
   onChange: (next: ProgramTaxonomyValue) => void;
   compact?: boolean;
 }) {
-  const [taxonomies, setTaxonomies] = React.useState<PlatformTaxonomy[]>(cachedTaxonomies ?? []);
+  const [taxonomyData, setTaxonomyData] = React.useState<ProgramTaxonomiesResponse>(
+    () => cachedTaxonomyResponse ?? { taxonomies: [], platform_labels: {}, severity_map: {} },
+  );
   const [expandedCat, setExpandedCat] = React.useState<string | null>(null);
 
   React.useEffect(() => {
     let alive = true;
-    void loadTaxonomies().then((list) => {
-      if (alive) setTaxonomies(list);
+    void loadProgramTaxonomyData().then((res) => {
+      if (alive) setTaxonomyData(res);
     });
     return () => {
       alive = false;
     };
   }, []);
 
+  const taxonomies: PlatformTaxonomy[] = taxonomyData.taxonomies;
   const plat = value.platform.trim().toLowerCase();
-  const sevConfig = React.useMemo(() => getPlatformSeverityConfig(plat), [plat]);
+  const sevConfig = React.useMemo(
+    () => getPlatformSeverityConfig(plat, taxonomyData.severity_map),
+    [plat, taxonomyData.severity_map],
+  );
   const activeTax = React.useMemo(() => taxonomies.find((t) => t.platform === plat) ?? null, [taxonomies, plat]);
+  const platformOptions = React.useMemo(() => {
+    const labels = taxonomyData.platform_labels ?? {};
+    const seen = new Set<string>();
+    const options: Array<{ value: string; label: string }> = [];
+    for (const item of FALLBACK_PLATFORM_LABELS) {
+      seen.add(item.value);
+      options.push({
+        value: item.value,
+        label: labels[item.value]
+          ? item.value === "bugcrowd"
+            ? `${labels[item.value]} (VRT P1–P5)`
+            : labels[item.value]
+          : item.label,
+      });
+    }
+    for (const [k, label] of Object.entries(labels)) {
+      if (!seen.has(k)) {
+        seen.add(k);
+        options.push({ value: k, label });
+      }
+    }
+    return options;
+  }, [taxonomyData.platform_labels]);
 
   function syncBugcrowdCategoriesFromSeverities(sevs: string[]): string[] {
     return sevs.map((id) => BUGCROWD_SEV_TO_CAT[id]).filter(Boolean);
@@ -271,7 +358,7 @@ export function ProgramTaxonomySelector({
   function handlePlatformChange(nextPlatform: string) {
     const nextPlat = nextPlatform.trim().toLowerCase();
     const found = taxonomies.find((t) => t.platform === nextPlat);
-    const nextCfg = getPlatformSeverityConfig(nextPlat);
+    const nextCfg = getPlatformSeverityConfig(nextPlat, taxonomyData.severity_map);
     const nextSevs = [...nextCfg.defaultSelected];
     const defaultCats =
       nextPlat === "bugcrowd" ? syncBugcrowdCategoriesFromSeverities(nextSevs) : (found?.default_selected_ids ?? []);
@@ -348,11 +435,11 @@ export function ProgramTaxonomySelector({
           <span className="text-muted-foreground">众测平台 / VRT 体系</span>
           <NativeSelect value={value.platform} onChange={(e) => handlePlatformChange(e.target.value)}>
             <NativeSelectOption value="">未指定（内部通用报告）</NativeSelectOption>
-            <NativeSelectOption value="yeswehack">YesWeHack</NativeSelectOption>
-            <NativeSelectOption value="bugcrowd">Bugcrowd (VRT P1–P5)</NativeSelectOption>
-            <NativeSelectOption value="intigriti">Intigriti</NativeSelectOption>
-            <NativeSelectOption value="hackerone">HackerOne</NativeSelectOption>
-            <NativeSelectOption value="other">其他</NativeSelectOption>
+            {platformOptions.map((opt) => (
+              <NativeSelectOption key={opt.value} value={opt.value}>
+                {opt.label}
+              </NativeSelectOption>
+            ))}
           </NativeSelect>
         </label>
 

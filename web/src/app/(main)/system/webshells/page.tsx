@@ -20,6 +20,7 @@ import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   Dialog,
   DialogContent,
@@ -38,7 +39,10 @@ import type { WebShellRow, WebShellStats } from "@/lib/types";
 
 // WebShell 台账（S2）：管理员手工登记/执行/探活；必须绑定任务并勾选已授权；
 // 全量审计。探活口径：HTTP 2xx/3xx 且响应含随机探活标记才算存活。
+const HTTP_VERBS = ["POST", "GET", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] as const;
+
 export default function WebShellsPage() {
+  const confirm = useConfirm();
   const [rows, setRows] = React.useState<WebShellRow[]>([]);
   const [loading, setLoading] = React.useState(true);
   const [addOpen, setAddOpen] = React.useState(false);
@@ -55,7 +59,17 @@ export default function WebShellsPage() {
   const [probing, setProbing] = React.useState(false);
   const [edit, setEdit] = React.useState<WebShellRow | null>(null);
   const [editForm, setEditForm] = React.useState({
-    name: "", url: "", method: "POST", encoding: "raw", kind: "", host: "", os: "", privilege: "", path: "", note: "", body_template: "",
+    name: "",
+    url: "",
+    method: "POST",
+    encoding: "raw",
+    kind: "",
+    host: "",
+    os: "",
+    privilege: "",
+    path: "",
+    note: "",
+    body_template: "",
   });
   const [editSaving, setEditSaving] = React.useState(false);
   const [assetTarget, setAssetTarget] = React.useState<WebShellRow | null>(null);
@@ -96,7 +110,9 @@ export default function WebShellsPage() {
   const probeOne = async (r: WebShellRow) => {
     try {
       const res = await api.probeWebshell(r.id);
-      toast[res.alive ? "success" : "error"](res.alive ? `WebShell#${r.id} 存活` : `WebShell#${r.id} 失联：${res.error || res.status}`);
+      toast[res.alive ? "success" : "error"](
+        res.alive ? `WebShell#${r.id} 存活` : `WebShell#${r.id} 失联：${res.error || res.status}`,
+      );
       void load();
     } catch (e) {
       toast.error(`探活失败：${String(e)}`);
@@ -142,8 +158,16 @@ export default function WebShellsPage() {
   const openEdit = (r: WebShellRow) => {
     setEdit(r);
     setEditForm({
-      name: r.name, url: r.url, method: r.method, encoding: r.encoding, kind: r.kind || "",
-      host: r.host || "", os: r.os || "", privilege: r.privilege || "", path: r.path || "", note: r.note || "",
+      name: r.name,
+      url: r.url,
+      method: r.method,
+      encoding: r.encoding,
+      kind: r.kind ?? "",
+      host: r.host ?? "",
+      os: r.os ?? "",
+      privilege: r.privilege ?? "",
+      path: r.path ?? "",
+      note: r.note ?? "",
       body_template: "",
     });
   };
@@ -153,10 +177,16 @@ export default function WebShellsPage() {
     setEditSaving(true);
     try {
       await api.updateWebshell(edit.id, {
-        name: editForm.name, url: editForm.url, method: editForm.method,
+        name: editForm.name,
+        url: editForm.url,
+        method: editForm.method.trim().toUpperCase() || "POST",
         encoding: editForm.encoding as "raw" | "base64",
-        kind: editForm.kind, host: editForm.host, os: editForm.os,
-        privilege: editForm.privilege, path: editForm.path, note: editForm.note,
+        kind: editForm.kind,
+        host: editForm.host,
+        os: editForm.os,
+        privilege: editForm.privilege,
+        path: editForm.path,
+        note: editForm.note,
         ...(editForm.body_template.trim() ? { body_template: editForm.body_template } : {}),
       });
       toast.success("已保存");
@@ -181,14 +211,23 @@ export default function WebShellsPage() {
         asset_id: form.asset_id ? Number(form.asset_id) : undefined,
         name: form.name.trim() || form.url,
         url: form.url.trim(),
-        method: form.method,
+        method: form.method.trim().toUpperCase() || "POST",
         body_template: form.body_template,
         encoding: form.encoding as "raw" | "base64",
         authorized: true,
       });
       toast.success("已登记（模板已加密入库）");
       setAddOpen(false);
-      setForm({ task_id: "", asset_id: "", name: "", url: "", method: "POST", body_template: "cmd={cmd}", encoding: "raw", authorized: false });
+      setForm({
+        task_id: "",
+        asset_id: "",
+        name: "",
+        url: "",
+        method: "POST",
+        body_template: "cmd={cmd}",
+        encoding: "raw",
+        authorized: false,
+      });
       void load();
     } catch (e) {
       toast.error(`登记失败：${String(e)}`);
@@ -212,7 +251,13 @@ export default function WebShellsPage() {
   };
 
   const del = async (r: WebShellRow) => {
-    if (!window.confirm(`删除 WebShell#${r.id}？`)) return;
+    const ok = await confirm({
+      title: `删除 WebShell#${r.id}？`,
+      description: `将从台账中移除「${r.name || r.url}」，历史执行审计记录将失去关联。`,
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await api.deleteWebshell(r.id);
       void load();
@@ -262,10 +307,17 @@ export default function WebShellsPage() {
           <div className="mb-3 flex flex-wrap items-center gap-2">
             <div className="relative min-w-[12rem] flex-1">
               <SearchIcon className="pointer-events-none absolute top-2.5 left-2 size-4 text-muted-foreground" />
-              <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索名称 / URL / 主机 / 备注" className="pl-8" />
+              <Input
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+                placeholder="搜索名称 / URL / 主机 / 备注"
+                className="pl-8"
+              />
             </div>
             <Select value={status} onValueChange={(v) => setStatus(v as typeof status)}>
-              <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
+              <SelectTrigger className="w-32">
+                <SelectValue />
+              </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">全部状态</SelectItem>
                 <SelectItem value="alive">存活</SelectItem>
@@ -275,11 +327,15 @@ export default function WebShellsPage() {
             </Select>
             {stats && Object.keys(stats.by_task).length > 1 && (
               <Select value={taskFilter} onValueChange={setTaskFilter}>
-                <SelectTrigger className="w-32"><SelectValue /></SelectTrigger>
+                <SelectTrigger className="w-32">
+                  <SelectValue />
+                </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">全部任务</SelectItem>
                   {Object.entries(stats.by_task).map(([tid, n]) => (
-                    <SelectItem key={tid} value={tid}>任务 #{tid}（{n}）</SelectItem>
+                    <SelectItem key={tid} value={tid}>
+                      任务 #{tid}（{n}）
+                    </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
@@ -309,19 +365,25 @@ export default function WebShellsPage() {
                 <TableRow key={r.id}>
                   <TableCell className="hidden font-mono text-xs lg:table-cell">#{r.id}</TableCell>
                   <TableCell className="max-w-0 text-xs">
-                    <div className="truncate font-medium" title={r.note || r.name}>{r.name}</div>
+                    <div className="truncate font-medium" title={r.note || r.name}>
+                      {r.name}
+                    </div>
                     <div className="truncate text-[10px] text-muted-foreground">
                       {[r.kind, r.path].filter(Boolean).join(" · ") || "—"}
                     </div>
                   </TableCell>
                   <TableCell className="hidden max-w-0 text-xs lg:table-cell">
-                    <div className="truncate font-mono" title={r.host}>{r.host || "—"}</div>
+                    <div className="truncate font-mono" title={r.host}>
+                      {r.host || "—"}
+                    </div>
                     <div className="truncate text-[10px] text-muted-foreground">
                       {[r.os, r.privilege].filter(Boolean).join(" · ") || "—"}
                     </div>
                   </TableCell>
                   <TableCell className="max-w-0 text-xs">
-                    <div className="truncate font-mono" title={`${r.method} ${r.url}`}>{r.url}</div>
+                    <div className="truncate font-mono" title={`${r.method} ${r.url}`}>
+                      {r.url}
+                    </div>
                   </TableCell>
                   <TableCell className="hidden text-xs xl:table-cell">
                     #{r.task_id}
@@ -329,8 +391,17 @@ export default function WebShellsPage() {
                   </TableCell>
                   <TableCell className="hidden text-xs lg:table-cell">
                     {r.last_checked_at ? (
-                      <span className={r.last_status && r.last_status >= 200 && r.last_status < 400 && !r.last_error ? "text-emerald-600" : "text-destructive"} title={r.last_error || ""}>
-                        {r.last_status && r.last_status >= 200 && r.last_status < 400 && !r.last_error ? "存活" : "失联"}
+                      <span
+                        className={
+                          r.last_status && r.last_status >= 200 && r.last_status < 400 && !r.last_error
+                            ? "text-emerald-600"
+                            : "text-destructive"
+                        }
+                        title={r.last_error || ""}
+                      >
+                        {r.last_status && r.last_status >= 200 && r.last_status < 400 && !r.last_error
+                          ? "存活"
+                          : "失联"}
                         <span className="ml-1 font-mono text-[10px]">{r.last_status || ""}</span>
                       </span>
                     ) : (
@@ -345,10 +416,27 @@ export default function WebShellsPage() {
                       <Button variant="ghost" size="icon" title="编辑" onClick={() => openEdit(r)}>
                         <PencilIcon className="size-4" />
                       </Button>
-                      <Button variant="ghost" size="icon" title="关联资产" onClick={() => { setAssetTarget(r); setAssetIdInput(r.asset_id ? String(r.asset_id) : ""); }}>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        title="关联资产"
+                        onClick={() => {
+                          setAssetTarget(r);
+                          setAssetIdInput(r.asset_id ? String(r.asset_id) : "");
+                        }}
+                      >
                         <Link2Icon className="size-4" />
                       </Button>
-                      <Button variant="ghost" size="icon" title="执行" onClick={() => { setExec(r); setCommand(""); setOutput(""); }}>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        title="执行"
+                        onClick={() => {
+                          setExec(r);
+                          setCommand("");
+                          setOutput("");
+                        }}
+                      >
                         <PlayIcon className="size-4" />
                       </Button>
                       <Button variant="ghost" size="icon" title="审计" onClick={() => void showAudit(r)}>
@@ -379,7 +467,11 @@ export default function WebShellsPage() {
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>任务 ID</Label>
-                <Input value={form.task_id} onChange={(e) => setForm({ ...form, task_id: e.target.value })} placeholder="必填" />
+                <Input
+                  value={form.task_id}
+                  onChange={(e) => setForm({ ...form, task_id: e.target.value })}
+                  placeholder="必填"
+                />
               </div>
               <div className="space-y-1.5">
                 <Label>资产 ID（可选）</Label>
@@ -388,27 +480,57 @@ export default function WebShellsPage() {
             </div>
             <div className="space-y-1.5">
               <Label>名称</Label>
-              <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="例如：shop-admin-upload" />
+              <Input
+                value={form.name}
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                placeholder="例如：shop-admin-upload"
+              />
             </div>
             <div className="space-y-1.5">
               <Label>URL</Label>
-              <Input value={form.url} onChange={(e) => setForm({ ...form, url: e.target.value })} placeholder="https://target/uploads/x.php" className="font-mono text-xs" />
+              <Input
+                value={form.url}
+                onChange={(e) => setForm({ ...form, url: e.target.value })}
+                placeholder="https://target/uploads/x.php"
+                className="font-mono text-xs"
+              />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>方法</Label>
-                <Select value={form.method} onValueChange={(v) => setForm({ ...form, method: v })}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="POST">POST</SelectItem>
-                    <SelectItem value="GET">GET</SelectItem>
-                  </SelectContent>
-                </Select>
+                <Label>方法（预设或自定义 HTTP 动词）</Label>
+                <div className="flex gap-1.5">
+                  <Input
+                    value={form.method}
+                    onChange={(e) => setForm({ ...form, method: e.target.value.toUpperCase() })}
+                    placeholder="POST / PUT / MKCOL..."
+                    className="font-mono text-xs"
+                  />
+                  <Select
+                    value={HTTP_VERBS.includes(form.method as (typeof HTTP_VERBS)[number]) ? form.method : "__custom__"}
+                    onValueChange={(v) => {
+                      if (v !== "__custom__") setForm({ ...form, method: v });
+                    }}
+                  >
+                    <SelectTrigger className="w-28 shrink-0">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {HTTP_VERBS.map((m) => (
+                        <SelectItem key={m} value={m}>
+                          {m}
+                        </SelectItem>
+                      ))}
+                      <SelectItem value="__custom__">自定义</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
               <div className="space-y-1.5">
                 <Label>编码</Label>
                 <Select value={form.encoding} onValueChange={(v) => setForm({ ...form, encoding: v })}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="raw">raw</SelectItem>
                     <SelectItem value="base64">base64</SelectItem>
@@ -418,16 +540,29 @@ export default function WebShellsPage() {
             </div>
             <div className="space-y-1.5">
               <Label>请求体模板（GET 型可留空，占位符写 URL）</Label>
-              <Textarea rows={4} className="font-mono text-xs" value={form.body_template} onChange={(e) => setForm({ ...form, body_template: e.target.value })} />
+              <Textarea
+                rows={4}
+                className="font-mono text-xs"
+                value={form.body_template}
+                onChange={(e) => setForm({ ...form, body_template: e.target.value })}
+              />
             </div>
             <div className="flex items-center gap-2">
-              <Checkbox checked={form.authorized} onCheckedChange={(v) => setForm({ ...form, authorized: !!v })} id="ws-auth" />
+              <Checkbox
+                checked={form.authorized}
+                onCheckedChange={(v) => setForm({ ...form, authorized: !!v })}
+                id="ws-auth"
+              />
               <Label htmlFor="ws-auth">我确认该主机在书面授权范围内</Label>
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setAddOpen(false)}>取消</Button>
-            <Button onClick={() => void add()} disabled={saving}>{saving ? "保存中…" : "保存"}</Button>
+            <Button variant="outline" onClick={() => setAddOpen(false)}>
+              取消
+            </Button>
+            <Button onClick={() => void add()} disabled={saving}>
+              {saving ? "保存中…" : "保存"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -450,7 +585,9 @@ export default function WebShellsPage() {
             />
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setAssetTarget(null)}>取消</Button>
+            <Button variant="outline" onClick={() => setAssetTarget(null)}>
+              取消
+            </Button>
             <Button onClick={() => void bindAsset()} disabled={bindingAsset}>
               {bindingAsset ? "绑定中…" : "确认绑定"}
             </Button>
@@ -469,13 +606,20 @@ export default function WebShellsPage() {
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2">
-            <Input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="id / whoami" className="font-mono text-xs" />
+            <Input
+              value={command}
+              onChange={(e) => setCommand(e.target.value)}
+              placeholder="id / whoami"
+              className="font-mono text-xs"
+            />
             <div className="max-h-[40vh] overflow-auto rounded border bg-muted/30 p-2">
               <pre className="whitespace-pre-wrap text-xs">{output || "（尚无输出）"}</pre>
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setExec(null)}>关闭</Button>
+            <Button variant="outline" onClick={() => setExec(null)}>
+              关闭
+            </Button>
             <Button onClick={() => void run()} disabled={!command.trim() || running}>
               {running ? "执行中…" : "执行"}
             </Button>
@@ -496,23 +640,52 @@ export default function WebShellsPage() {
             </div>
             <div className="space-y-1.5">
               <Label>URL</Label>
-              <Input value={editForm.url} onChange={(e) => setEditForm({ ...editForm, url: e.target.value })} className="font-mono text-xs" />
+              <Input
+                value={editForm.url}
+                onChange={(e) => setEditForm({ ...editForm, url: e.target.value })}
+                className="font-mono text-xs"
+              />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label>方法</Label>
-                <Select value={editForm.method} onValueChange={(v) => setEditForm({ ...editForm, method: v })}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="POST">POST</SelectItem>
-                    <SelectItem value="GET">GET</SelectItem>
-                  </SelectContent>
-                </Select>
+                <Label>方法（预设或自定义 HTTP 动词）</Label>
+                <div className="flex gap-1.5">
+                  <Input
+                    value={editForm.method}
+                    onChange={(e) => setEditForm({ ...editForm, method: e.target.value.toUpperCase() })}
+                    placeholder="POST / PUT / MKCOL..."
+                    className="font-mono text-xs"
+                  />
+                  <Select
+                    value={
+                      HTTP_VERBS.includes(editForm.method as (typeof HTTP_VERBS)[number])
+                        ? editForm.method
+                        : "__custom__"
+                    }
+                    onValueChange={(v) => {
+                      if (v !== "__custom__") setEditForm({ ...editForm, method: v });
+                    }}
+                  >
+                    <SelectTrigger className="w-28 shrink-0">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {HTTP_VERBS.map((m) => (
+                        <SelectItem key={m} value={m}>
+                          {m}
+                        </SelectItem>
+                      ))}
+                      <SelectItem value="__custom__">自定义</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
               </div>
               <div className="space-y-1.5">
                 <Label>编码</Label>
                 <Select value={editForm.encoding} onValueChange={(v) => setEditForm({ ...editForm, encoding: v })}>
-                  <SelectTrigger><SelectValue /></SelectTrigger>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
                   <SelectContent>
                     <SelectItem value="raw">raw</SelectItem>
                     <SelectItem value="base64">base64</SelectItem>
@@ -527,7 +700,11 @@ export default function WebShellsPage() {
               </div>
               <div className="space-y-1.5">
                 <Label>类型</Label>
-                <Input value={editForm.kind} onChange={(e) => setEditForm({ ...editForm, kind: e.target.value })} placeholder="php / jsp / aspx" />
+                <Input
+                  value={editForm.kind}
+                  onChange={(e) => setEditForm({ ...editForm, kind: e.target.value })}
+                  placeholder="php / jsp / aspx"
+                />
               </div>
               <div className="space-y-1.5">
                 <Label>OS</Label>
@@ -535,12 +712,19 @@ export default function WebShellsPage() {
               </div>
               <div className="space-y-1.5">
                 <Label>权限</Label>
-                <Input value={editForm.privilege} onChange={(e) => setEditForm({ ...editForm, privilege: e.target.value })} />
+                <Input
+                  value={editForm.privilege}
+                  onChange={(e) => setEditForm({ ...editForm, privilege: e.target.value })}
+                />
               </div>
             </div>
             <div className="space-y-1.5">
               <Label>落地路径</Label>
-              <Input value={editForm.path} onChange={(e) => setEditForm({ ...editForm, path: e.target.value })} className="font-mono text-xs" />
+              <Input
+                value={editForm.path}
+                onChange={(e) => setEditForm({ ...editForm, path: e.target.value })}
+                className="font-mono text-xs"
+              />
             </div>
             <div className="space-y-1.5">
               <Label>备注</Label>
@@ -548,14 +732,22 @@ export default function WebShellsPage() {
             </div>
             <div className="space-y-1.5">
               <Label>请求体模板（留空不修改）</Label>
-              <Textarea rows={3} className="font-mono text-xs" value={editForm.body_template}
+              <Textarea
+                rows={3}
+                className="font-mono text-xs"
+                value={editForm.body_template}
                 onChange={(e) => setEditForm({ ...editForm, body_template: e.target.value })}
-                placeholder={editForm.encoding === "base64" ? "cmd={b64}" : "cmd={cmd}"} />
+                placeholder={editForm.encoding === "base64" ? "cmd={b64}" : "cmd={cmd}"}
+              />
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEdit(null)}>取消</Button>
-            <Button onClick={() => void saveEdit()} disabled={editSaving}>{editSaving ? "保存中…" : "保存"}</Button>
+            <Button variant="outline" onClick={() => setEdit(null)}>
+              取消
+            </Button>
+            <Button onClick={() => void saveEdit()} disabled={editSaving}>
+              {editSaving ? "保存中…" : "保存"}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -584,7 +776,9 @@ export default function WebShellsPage() {
                 ))}
                 {(audit ?? []).length === 0 && (
                   <TableRow>
-                    <TableCell colSpan={3} className="py-8 text-center text-sm text-muted-foreground">暂无记录</TableCell>
+                    <TableCell colSpan={3} className="py-8 text-center text-sm text-muted-foreground">
+                      暂无记录
+                    </TableCell>
                   </TableRow>
                 )}
               </TableBody>

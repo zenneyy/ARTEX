@@ -15,6 +15,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type { FindingRetest } from "@/lib/types";
 
@@ -72,11 +73,10 @@ export function FindingRetestPanel({
     };
   }, [load]);
 
-  React.useEffect(() => {
-    if (error || !items?.some(active)) return;
-    const timer = setTimeout(() => void load(), 3000);
-    return () => clearTimeout(timer);
-  }, [error, items, load]);
+  usePollingInterval(load, 3000, {
+    enabled: !error && Boolean(items?.some(active)),
+    immediate: false,
+  });
 
   const running = items?.find(active);
 

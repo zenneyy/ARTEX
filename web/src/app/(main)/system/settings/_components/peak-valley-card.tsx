@@ -12,6 +12,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { formatClockInTimezone, isPeakWindowActiveClient } from "@/lib/timezones";
 import { cn } from "@/lib/utils";
@@ -27,10 +28,7 @@ export function PeakValleyCard({ className }: { className?: string }) {
   const [saving, setSaving] = React.useState(false);
   const [nowTick, setNowTick] = React.useState(() => new Date());
 
-  React.useEffect(() => {
-    const timer = setInterval(() => setNowTick(new Date()), 15_000);
-    return () => clearInterval(timer);
-  }, []);
+  usePollingInterval(() => setNowTick(new Date()), 15_000);
 
   React.useEffect(() => {
     let alive = true;
@@ -47,8 +45,12 @@ export function PeakValleyCard({ className }: { className?: string }) {
       .catch(() => {
         /* ignore settings fetch failure on initial mount */
       })
-      .finally(() => { if (alive) setLoading(false); });
-    return () => { alive = false; };
+      .finally(() => {
+        if (alive) setLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   async function save(patch: Partial<Parameters<typeof api.setSettings>[0]>, successMsg?: string) {
@@ -95,10 +97,7 @@ export function PeakValleyCard({ className }: { className?: string }) {
         <CardTitle className="flex flex-wrap items-center gap-2 text-base">
           <ClockIcon className="size-4" /> 峰谷价调度与自动恢复
           {!loading && (
-            <Badge
-              variant={badgeVariant}
-              className="ml-auto px-1.5 py-0 text-[10px]"
-            >
+            <Badge variant={badgeVariant} className="ml-auto px-1.5 py-0 text-[10px]">
               {summary}
             </Badge>
           )}
@@ -112,7 +111,9 @@ export function PeakValleyCard({ className }: { className?: string }) {
         {/* 峰谷调度开关 */}
         <div className="flex items-center justify-between gap-3">
           <div className="grid gap-0.5">
-            <Label htmlFor="pv-enabled" className="text-sm">启用峰谷价调度</Label>
+            <Label htmlFor="pv-enabled" className="text-sm">
+              启用峰谷价调度
+            </Label>
             <p className="text-muted-foreground text-xs">
               开启后，高峰期自动暂停任务、低谷期自动恢复。不影响手动暂停。
             </p>
@@ -120,7 +121,9 @@ export function PeakValleyCard({ className }: { className?: string }) {
           <Switch
             id="pv-enabled"
             checked={enabled}
-            onCheckedChange={(v) => void save({ peak_valley_enabled: v }, v ? "已启用峰谷价调度" : "已关闭峰谷价调度并释放挂起")}
+            onCheckedChange={(v) =>
+              void save({ peak_valley_enabled: v }, v ? "已启用峰谷价调度" : "已关闭峰谷价调度并释放挂起")
+            }
             disabled={loading || saving}
           />
         </div>
@@ -133,7 +136,9 @@ export function PeakValleyCard({ className }: { className?: string }) {
                 <SunIcon className="size-3 text-amber-500" /> 高峰开始
               </Label>
               <Input
-                id="pv-start" type="time" value={peakStart}
+                id="pv-start"
+                type="time"
+                value={peakStart}
                 onChange={(e) => setPeakStart(e.target.value)}
                 disabled={loading || !enabled}
                 className="w-full font-mono text-sm"
@@ -144,7 +149,9 @@ export function PeakValleyCard({ className }: { className?: string }) {
                 <MoonIcon className="size-3 text-sky-500" /> 高峰结束
               </Label>
               <Input
-                id="pv-end" type="time" value={peakEnd}
+                id="pv-end"
+                type="time"
+                value={peakEnd}
                 onChange={(e) => setPeakEnd(e.target.value)}
                 disabled={loading || !enabled}
                 className="w-full font-mono text-sm"
@@ -163,7 +170,9 @@ export function PeakValleyCard({ className }: { className?: string }) {
               disabled={loading || saving}
             />
             <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-muted-foreground">
-              <span>{effectiveTZ}: {zoneClock.dateTime} ({zoneClock.offsetLabel})</span>
+              <span>
+                {effectiveTZ}: {zoneClock.dateTime} ({zoneClock.offsetLabel})
+              </span>
               <span>UTC: {utcClock.dateTime}</span>
             </div>
             {sameStartEnd && enabled && (
@@ -171,12 +180,16 @@ export function PeakValleyCard({ className }: { className?: string }) {
             )}
           </div>
           <Button
-            size="sm" variant="outline" className="w-fit"
+            size="sm"
+            variant="outline"
+            className="w-fit"
             disabled={loading || saving}
-            onClick={() => void save(
-              { peak_start: peakStart, peak_end: peakEnd, peak_timezone: effectiveTZ },
-              `已保存峰谷时间 (${peakStart}–${peakEnd} ${effectiveTZ})`,
-            )}
+            onClick={() =>
+              void save(
+                { peak_start: peakStart, peak_end: peakEnd, peak_timezone: effectiveTZ },
+                `已保存峰谷时间 (${peakStart}–${peakEnd} ${effectiveTZ})`,
+              )
+            }
           >
             {saving ? <Loader2Icon className="animate-spin" /> : null} 保存时间设置
           </Button>
@@ -188,14 +201,14 @@ export function PeakValleyCard({ className }: { className?: string }) {
             <Label htmlFor="pv-resume" className="flex items-center gap-1.5 text-sm">
               <RotateCcwIcon className="size-3.5" /> 重启后自动恢复任务
             </Label>
-            <p className="text-muted-foreground text-xs">
-              服务重启后，之前运行中（非手动暂停）的任务自动继续执行。
-            </p>
+            <p className="text-muted-foreground text-xs">服务重启后，之前运行中（非手动暂停）的任务自动继续执行。</p>
           </div>
           <Switch
             id="pv-resume"
             checked={autoResume}
-            onCheckedChange={(v) => void save({ auto_resume_on_restart: v }, v ? "已开启重启自动恢复" : "已关闭重启自动恢复")}
+            onCheckedChange={(v) =>
+              void save({ auto_resume_on_restart: v }, v ? "已开启重启自动恢复" : "已关闭重启自动恢复")
+            }
             disabled={loading || saving}
           />
         </div>

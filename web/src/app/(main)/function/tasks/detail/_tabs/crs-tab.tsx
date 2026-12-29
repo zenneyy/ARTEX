@@ -28,6 +28,7 @@ import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { getExploitationModeMeta } from "@/lib/exploitation-mode";
 import type { CRSBountyPolicy, CRSBurpStatus, PlaywrightSavedState, TaskCRSOverview } from "@/lib/types";
@@ -49,26 +50,34 @@ export function CRSTab({ taskId }: { taskId: string }) {
   // Blackboard pivot & Playwright state binding controls
   const [strategy, setStrategy] = React.useState("");
   const [selectedProfile, setSelectedProfile] = React.useState("");
+  const [fuzzSeedInput, setFuzzSeedInput] = React.useState("");
+  const [apiFuzzSeedInput, setApiFuzzSeedInput] = React.useState("");
+  const [showAllAudit, setShowAllAudit] = React.useState(false);
 
   // Bounty RoE form state
   const [programName, setProgramName] = React.useState("");
   const [inScopeDomains, setInScopeDomains] = React.useState("*");
+  const [inScopeCidrs, setInScopeCidrs] = React.useState("");
+  const [inScopePorts, setInScopePorts] = React.useState("");
   const [outOfScopeDomains, setOutOfScopeDomains] = React.useState("");
+  const [outOfScopePatterns, setOutOfScopePatterns] = React.useState("");
   const [disallowPrivateIPs, setDisallowPrivateIPs] = React.useState(true);
   const [enforceRateLimit, setEnforceRateLimit] = React.useState(false);
   const [maxRps, setMaxRps] = React.useState("10");
 
+  const loadBurpStatus = React.useCallback(async () => {
+    try {
+      const burpRes = await api.taskCRSBurpStatus(taskId);
+      setBurp(burpRes);
+    } catch {
+      // Keep previous probe result on transient errors
+    }
+  }, [taskId]);
+
   const load = React.useCallback(async () => {
     try {
-      const [crs, pw, burpRes] = await Promise.all([
-        api.taskCRS(taskId),
-        api.playwrightList().catch(() => null),
-        api.taskCRSBurpStatus(taskId).catch(() => null),
-      ]);
+      const [crs, pw] = await Promise.all([api.taskCRS(taskId), api.playwrightList().catch(() => null)]);
       setData(crs);
-      if (burpRes) {
-        setBurp(burpRes);
-      }
       setSelectedProfile(crs.playwright_profile ?? "");
       if (pw?.saved_states) {
         setSavedStates(pw.saved_states);
@@ -77,10 +86,13 @@ export function CRSTab({ taskId }: { taskId: string }) {
       if (p) {
         setProgramName(p.program_name || "");
         setInScopeDomains((p.in_scope_domains ?? []).join(", "));
+        setInScopeCidrs((p.in_scope_cidrs ?? []).join(", "));
+        setInScopePorts((p.in_scope_ports ?? []).join(", "));
         setOutOfScopeDomains((p.out_of_scope_domains ?? []).join(", "));
+        setOutOfScopePatterns((p.out_of_scope_patterns ?? []).join(", "));
         setDisallowPrivateIPs(Boolean(p.disallow_private_ips));
         setEnforceRateLimit(Boolean(p.enforce_rate_limit));
-        setMaxRps(String(p.max_requests_per_sec || 10));
+        setMaxRps(String(p.max_requests_per_sec ?? 10));
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "加载 CRS 状态失败");
@@ -90,12 +102,10 @@ export function CRSTab({ taskId }: { taskId: string }) {
   }, [taskId]);
 
   React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => {
-      void load();
-    }, 6000);
-    return () => clearInterval(timer);
-  }, [load]);
+    void loadBurpStatus();
+  }, [loadBurpStatus]);
+
+  usePollingInterval(load, 6000, { immediate: true });
 
   const handleBreakthrough = async () => {
     setBusyAction("breakthrough");
@@ -194,19 +204,60 @@ export function CRSTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const handleStartFuzz = async (kind: "grammar" | "api", seed?: string) => {
+    const cleanSeed = (seed ?? "").trim();
+    const actionKey =
+      kind === "grammar" ? (cleanSeed ? "seed-fuzz" : "start-fuzz") : cleanSeed ? "seed-api-fuzz" : "start-api-fuzz";
+    setBusyAction(actionKey);
+    try {
+      if (cleanSeed) {
+        await api.addGoal(
+          taskId,
+          kind === "grammar"
+            ? `Inject binary/grammar fuzz seed & corpus target: ${cleanSeed}`
+            : `Inject API FuzzBrain seed/endpoint target: ${cleanSeed}`,
+        );
+      }
+      const res = await api.taskCRSBreakthrough(taskId, {
+        strategy: kind === "grammar" ? "pivot_to_grammar_fuzzing" : "pivot_to_api_fuzzbrain",
+        reason: cleanSeed
+          ? `Operator ${kind} seed injection: ${cleanSeed}`
+          : `Operator manual ${kind} fuzzing launch from Task CRS Console`,
+      });
+      toast.success(
+        res.dispatched_intent_id
+          ? `已派发${kind === "grammar" ? "语法模糊测试" : "API FuzzBrain"}意图 #${String(res.dispatched_intent_id)}`
+          : `已触发${kind === "grammar" ? "语法模糊测试" : "API FuzzBrain"}`,
+      );
+      if (cleanSeed) {
+        if (kind === "grammar") setFuzzSeedInput("");
+        else setApiFuzzSeedInput("");
+      }
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "启动模糊测试失败");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
   const handleSaveBounty = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusyAction("bounty");
     try {
+      const parsedRps = maxRps.trim() === "" ? 10 : Number(maxRps);
+      const parsedPorts = splitCSV(inScopePorts)
+        .map((p) => Number(p))
+        .filter((p) => Number.isInteger(p) && p > 0 && p <= 65535);
       const policy: CRSBountyPolicy = {
         program_name: programName.trim() || `Task-${taskId}`,
         in_scope_domains: splitCSV(inScopeDomains),
-        in_scope_cidrs: data?.bounty_policy?.in_scope_cidrs ?? [],
-        in_scope_ports: data?.bounty_policy?.in_scope_ports ?? [],
+        in_scope_cidrs: splitCSV(inScopeCidrs),
+        in_scope_ports: parsedPorts,
         out_of_scope_domains: splitCSV(outOfScopeDomains),
-        out_of_scope_patterns: data?.bounty_policy?.out_of_scope_patterns ?? [],
+        out_of_scope_patterns: splitCSV(outOfScopePatterns),
         disallow_private_ips: disallowPrivateIPs,
-        max_requests_per_sec: Number(maxRps) > 0 ? Number(maxRps) : 10,
+        max_requests_per_sec: Number.isFinite(parsedRps) && parsedRps >= 0 ? parsedRps : 10,
         enforce_rate_limit: enforceRateLimit,
       };
       await api.taskUpdateBountyScope(taskId, policy);
@@ -238,11 +289,28 @@ export function CRSTab({ taskId }: { taskId: string }) {
   const winningBypasses = bb?.winning_bypasses ?? [];
   const readyChains = bb?.ready_chains ?? [];
   const incompleteChains = bb?.incomplete_chains ?? [];
+  const missingRequirements = bb?.missing_requirements ?? [];
+  const availableSpecialists = data?.available_specialists ?? [];
   const crossDomainRecipes = bb?.cross_domain_recipes ?? [];
   const fuzzSessions = data?.fuzz_sessions ?? [];
   const apiFuzzSessions = data?.api_fuzz_sessions ?? [];
   const auditEvents = data?.bounty_audit ?? [];
   const stagnationPct = Math.round((bb?.stagnation?.stagnation_score ?? 0) * 100);
+  const oodaState = (data?.ooda?.current_state ?? "").toUpperCase();
+  const activeStageIndex =
+    oodaState.includes("WEAPON") || readyChains.length > 0
+      ? 3
+      : oodaState.includes("DECIDE") || oodaState.includes("PIVOT") || recommendedSpecialists.length > 0
+        ? 2
+        : oodaState.includes("ORIENT") || totalPrimitives > 0
+          ? 1
+          : 0;
+  const oodaStages = [
+    { key: "observe", label: "Stage 1 · Observe", desc: "资产/原语/流量采集" },
+    { key: "orient", label: "Stage 2 · Orient", desc: "图谱与失败记忆研判" },
+    { key: "decide", label: "Stage 3 · Decide", desc: "专家调度与破局决策" },
+    { key: "weaponize", label: "Stage 4 · Weaponize", desc: "利用链提升与 PoV 验证" },
+  ] as const;
 
   return (
     <div className="space-y-6">
@@ -305,6 +373,54 @@ export function CRSTab({ taskId }: { taskId: string }) {
         </Card>
       </div>
 
+      {/* 4-Stage OODA Pipeline + Registered Specialists */}
+      <Card>
+        <CardContent className="space-y-3 py-3">
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {oodaStages.map((stage, idx) => {
+              const reached = idx <= activeStageIndex;
+              const current = idx === activeStageIndex;
+              return (
+                <div
+                  key={stage.key}
+                  className={`rounded-md border px-3 py-2 text-xs ${
+                    current
+                      ? "border-primary bg-primary/10"
+                      : reached
+                        ? "border-emerald-500/30 bg-emerald-500/5"
+                        : "bg-muted/20 text-muted-foreground"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 font-medium">
+                    <span>{stage.label}</span>
+                    {current ? (
+                      <Badge variant="default" className="text-[10px]">
+                        当前
+                      </Badge>
+                    ) : reached ? (
+                      <Badge variant="secondary" className="text-[10px]">
+                        就绪
+                      </Badge>
+                    ) : null}
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">{stage.desc}</div>
+                </div>
+              );
+            })}
+          </div>
+          {availableSpecialists.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-muted-foreground">可用专家通道:</span>
+              {availableSpecialists.map((sp) => (
+                <Badge key={`${sp.role}-${sp.agent_key}`} variant="outline" className="font-mono text-[10px]">
+                  {sp.display_name || sp.role} ({sp.agent_key})
+                </Badge>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       {/* OODA Blackboard Control + Playwright Auth Binding */}
       <div className="grid gap-4 lg:grid-cols-2">
         <Card>
@@ -351,16 +467,37 @@ export function CRSTab({ taskId }: { taskId: string }) {
                       Android AVD: {androidLab.serial || "ready"} ({androidLab.proxy_mode})
                     </Badge>
                   )}
-                  {pwSummary && (pwSummary.unpatched_sbom_count > 0 || pwSummary.pending_patch_diffs > 0 || pwSummary.sources_enabled > 0) && (
-                    <Badge variant={pwSummary.pending_patch_diffs > 0 || pwSummary.unpatched_sbom_count > 0 ? "destructive" : "outline"} className="font-mono text-[10px]">
-                      PatchWatch: 源{pwSummary.sources_enabled}/{pwSummary.sources_total} · 未修SBOM {pwSummary.unpatched_sbom_count} · 待验证Diff {pwSummary.pending_patch_diffs}
-                    </Badge>
-                  )}
-                  {rq && (rq.pending_endpoints > 0 || rq.pending_js_bundles > 0 || rq.pending_binaries > 0 || rq.pending_mobile_targets > 0 || (rq.pending_extension_targets ?? 0) > 0 || rq.pending_cloud_surfaces > 0 || rq.pending_auth_artifacts > 0) && (
-                    <Badge variant="outline" className="font-mono text-[10px]">
-                      待测队列 EP:{rq.pending_endpoints} JS:{rq.pending_js_bundles} Bin:{rq.pending_binaries} APK:{rq.pending_mobile_targets}{(rq.pending_extension_targets ?? 0) > 0 ? ` Ext:${rq.pending_extension_targets}` : ""} Cloud:{rq.pending_cloud_surfaces} Auth:{rq.pending_auth_artifacts}
-                    </Badge>
-                  )}
+                  {pwSummary &&
+                    (pwSummary.unpatched_sbom_count > 0 ||
+                      pwSummary.pending_patch_diffs > 0 ||
+                      pwSummary.sources_enabled > 0) && (
+                      <Badge
+                        variant={
+                          pwSummary.pending_patch_diffs > 0 || pwSummary.unpatched_sbom_count > 0
+                            ? "destructive"
+                            : "outline"
+                        }
+                        className="font-mono text-[10px]"
+                      >
+                        PatchWatch: 源{pwSummary.sources_enabled}/{pwSummary.sources_total} · 未修SBOM{" "}
+                        {pwSummary.unpatched_sbom_count} · 待验证Diff {pwSummary.pending_patch_diffs}
+                      </Badge>
+                    )}
+                  {rq &&
+                    (rq.pending_endpoints > 0 ||
+                      rq.pending_js_bundles > 0 ||
+                      rq.pending_binaries > 0 ||
+                      rq.pending_mobile_targets > 0 ||
+                      (rq.pending_extension_targets ?? 0) > 0 ||
+                      rq.pending_cloud_surfaces > 0 ||
+                      rq.pending_auth_artifacts > 0) && (
+                      <Badge variant="outline" className="font-mono text-[10px]">
+                        待测队列 EP:{rq.pending_endpoints} JS:{rq.pending_js_bundles} Bin:{rq.pending_binaries} APK:
+                        {rq.pending_mobile_targets}
+                        {(rq.pending_extension_targets ?? 0) > 0 ? ` Ext:${rq.pending_extension_targets}` : ""} Cloud:
+                        {rq.pending_cloud_surfaces} Auth:{rq.pending_auth_artifacts}
+                      </Badge>
+                    )}
                 </div>
               )}
             </div>
@@ -440,9 +577,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">FailureMemory 失败记忆与自适应绕过情报</CardTitle>
-            <CardDescription>
-              黑板实时聚合的 WAF/反制分类、历史失败约束、有效绕过组合与调度调整指令。
-            </CardDescription>
+            <CardDescription>黑板实时聚合的 WAF/反制分类、历史失败约束、有效绕过组合与调度调整指令。</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4 text-xs">
             {adaptationDirectives.length > 0 && (
@@ -461,7 +596,10 @@ export function CRSTab({ taskId }: { taskId: string }) {
                 <div className="font-medium">已验证有效绕过 ({winningBypasses.length})</div>
                 <div className="grid gap-2 sm:grid-cols-2">
                   {winningBypasses.map((wb, i) => (
-                    <div key={`${wb.host}-${i}`} className="rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5">
+                    <div
+                      key={`${wb.host}-${i}`}
+                      className="rounded-md border border-emerald-500/30 bg-emerald-500/5 p-2.5"
+                    >
                       <div className="flex items-center justify-between gap-2 font-mono font-medium">
                         <span className="truncate">{wb.host}</span>
                         <Badge variant="secondary" className="text-[10px]">
@@ -486,9 +624,17 @@ export function CRSTab({ taskId }: { taskId: string }) {
                   {recentFailures.map((rf, i) => (
                     <div key={`${rf.class}-${i}`} className="rounded-md border p-2">
                       <div className="flex flex-wrap items-center gap-2">
-                        <Badge variant="destructive" className="text-[10px]">{rf.class}</Badge>
-                        {rf.waf_vendor && <Badge variant="outline" className="text-[10px]">WAF: {rf.waf_vendor}</Badge>}
-                        {rf.retry_after_sec ? <span className="text-muted-foreground">退避 {rf.retry_after_sec}s</span> : null}
+                        <Badge variant="destructive" className="text-[10px]">
+                          {rf.class}
+                        </Badge>
+                        {rf.waf_vendor && (
+                          <Badge variant="outline" className="text-[10px]">
+                            WAF: {rf.waf_vendor}
+                          </Badge>
+                        )}
+                        {rf.retry_after_sec ? (
+                          <span className="text-muted-foreground">退避 {rf.retry_after_sec}s</span>
+                        ) : null}
                       </div>
                       {rf.directive && <p className="mt-1 text-muted-foreground">{rf.directive}</p>}
                       {rf.pivots && rf.pivots.length > 0 && (
@@ -522,12 +668,17 @@ export function CRSTab({ taskId }: { taskId: string }) {
                           {hi.endpoint_pattern ? ` (${hi.endpoint_pattern})` : ""}
                         </TableCell>
                         <TableCell>
-                          <Badge variant="outline" className="text-[10px]">{hi.failure_class}</Badge>
+                          <Badge variant="outline" className="text-[10px]">
+                            {hi.failure_class}
+                          </Badge>
                         </TableCell>
                         <TableCell className="tabular-nums text-xs">
                           {hi.attempts} / {hi.consecutive_blocks}
                         </TableCell>
-                        <TableCell className="max-w-xs truncate text-xs text-muted-foreground" title={hi.last_directive || hi.last_error_sample}>
+                        <TableCell
+                          className="max-w-xs truncate text-xs text-muted-foreground"
+                          title={hi.last_directive || hi.last_error_sample}
+                        >
                           {hi.last_directive || hi.last_error_sample || "—"}
                         </TableCell>
                       </TableRow>
@@ -578,9 +729,61 @@ export function CRSTab({ taskId }: { taskId: string }) {
             </div>
           ) : null}
 
+          {incompleteChains.length > 0 || missingRequirements.length > 0 ? (
+            <div className="space-y-2 rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs">
+              <div className="font-medium text-amber-700 dark:text-amber-300">
+                未满足利用链 ({incompleteChains.length}) 与缺失前置条件 ({missingRequirements.length})
+              </div>
+              {missingRequirements.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {missingRequirements.map((req, idx) => (
+                    <Badge key={`${req}-${idx}`} variant="outline" className="font-mono text-[10px]">
+                      缺口: {req}
+                    </Badge>
+                  ))}
+                </div>
+              )}
+              {incompleteChains.length > 0 && (
+                <div className="space-y-1.5">
+                  {incompleteChains.map((ic) => (
+                    <div key={ic.goal_primitive.id} className="rounded border bg-background/70 p-2">
+                      <div className="flex flex-wrap items-center gap-2 font-medium">
+                        <Badge variant="outline">{ic.goal_primitive.class}</Badge>
+                        <span>{ic.goal_primitive.name}</span>
+                        <span className="text-muted-foreground">
+                          ({ic.satisfied_steps.length} 步已满足，缺 {ic.unsatisfied_requirements.length} 项)
+                        </span>
+                      </div>
+                      {ic.satisfied_steps && ic.satisfied_steps.length > 0 && (
+                        <div className="mt-1 text-[11px] text-muted-foreground">
+                          已有步骤: {ic.satisfied_steps.map((s) => s.name).join(" → ")}
+                        </div>
+                      )}
+                      {ic.unsatisfied_requirements && ic.unsatisfied_requirements.length > 0 && (
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {ic.unsatisfied_requirements.map((mr, i) => (
+                            <Badge
+                              key={`${mr.type}-${mr.key}-${i}`}
+                              variant="secondary"
+                              className="font-mono text-[10px]"
+                            >
+                              缺: {mr.type}:{mr.key}
+                            </Badge>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : null}
+
           {crossDomainRecipes.length > 0 && (
             <div className="space-y-2">
-              <div className="font-medium text-xs text-muted-foreground">跨域协同攻击链蓝图 ({crossDomainRecipes.length})</div>
+              <div className="font-medium text-xs text-muted-foreground">
+                跨域协同攻击链蓝图 ({crossDomainRecipes.length})
+              </div>
               <div className="grid gap-2 md:grid-cols-3">
                 {crossDomainRecipes.map((rec) => (
                   <div key={rec.id} className="rounded-md border bg-muted/30 p-2.5 text-xs">
@@ -649,12 +852,33 @@ export function CRSTab({ taskId }: { taskId: string }) {
       </Card>
 
       {/* Active Fuzz Daemons */}
-      {fuzzSessions.length > 0 ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">持续模糊测试守护进程</CardTitle>
-          </CardHeader>
-          <CardContent>
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+          <CardTitle className="text-base">持续模糊测试守护进程 ({fuzzSessions.length})</CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              value={fuzzSeedInput}
+              onChange={(e) => setFuzzSeedInput(e.target.value)}
+              placeholder="注入种子/目标路径 (可选)"
+              className="h-7 w-52 font-mono text-xs"
+            />
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busyAction === "seed-fuzz" || !fuzzSeedInput.trim()}
+              onClick={() => void handleStartFuzz("grammar", fuzzSeedInput)}
+            >
+              注入种子并启动
+            </Button>
+            <Button size="xs" disabled={busyAction === "start-fuzz"} onClick={() => void handleStartFuzz("grammar")}>
+              <FlameIcon className="mr-1 size-3" /> 启动 Grammar Fuzz
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {fuzzSessions.length === 0 ? (
+            <p className="text-muted-foreground text-xs">当前暂无运行中的二进制/语法 Fuzz 会话，可点击上方按钮派发。</p>
+          ) : (
             <Table>
               <TableHeader>
                 <TableRow>
@@ -698,17 +922,38 @@ export function CRSTab({ taskId }: { taskId: string }) {
                 ))}
               </TableBody>
             </Table>
-          </CardContent>
-        </Card>
-      ) : null}
+          )}
+        </CardContent>
+      </Card>
 
       {/* Active API FuzzBrain Daemons */}
-      {apiFuzzSessions.length > 0 ? (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">API FuzzBrain 状态机模糊测试</CardTitle>
-          </CardHeader>
-          <CardContent>
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2">
+          <CardTitle className="text-base">API FuzzBrain 状态机模糊测试 ({apiFuzzSessions.length})</CardTitle>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              value={apiFuzzSeedInput}
+              onChange={(e) => setApiFuzzSeedInput(e.target.value)}
+              placeholder="注入端点 URL / Schema 种子 (可选)"
+              className="h-7 w-56 font-mono text-xs"
+            />
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={busyAction === "seed-api-fuzz" || !apiFuzzSeedInput.trim()}
+              onClick={() => void handleStartFuzz("api", apiFuzzSeedInput)}
+            >
+              注入种子并启动
+            </Button>
+            <Button size="xs" disabled={busyAction === "start-api-fuzz"} onClick={() => void handleStartFuzz("api")}>
+              <ZapIcon className="mr-1 size-3" /> 启动 API FuzzBrain
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          {apiFuzzSessions.length === 0 ? (
+            <p className="text-muted-foreground text-xs">当前暂无 API FuzzBrain 会话，可点击上方按钮启动状态机探测。</p>
+          ) : (
             <Table>
               <TableHeader>
                 <TableRow>
@@ -756,9 +1001,9 @@ export function CRSTab({ taskId }: { taskId: string }) {
                 ))}
               </TableBody>
             </Table>
-          </CardContent>
-        </Card>
-      ) : null}
+          )}
+        </CardContent>
+      </Card>
 
       {/* Burp Suite Pro v2026 Integration */}
       <Card>
@@ -774,7 +1019,8 @@ export function CRSTab({ taskId }: { taskId: string }) {
             </Link>
           </CardTitle>
           <CardDescription>
-            监控宿主机 Burp Proxy (:8080)、REST API (:1337) 与 Official Burp MCP (:9876) 实时通道、15s 后台 Collaborator/Issues 自动轮询及三通道 Failover 进度。
+            监控宿主机 Burp Proxy (:8080)、REST API (:1337) 与 Official Burp MCP (:9876) 实时通道、15s 后台
+            Collaborator/Issues 自动轮询及三通道 Failover 进度。
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -786,7 +1032,10 @@ export function CRSTab({ taskId }: { taskId: string }) {
               REST API {burp?.rest_api?.reachable ? "在线" : "离线"}
             </Badge>
             <Badge variant={burp?.official_burp_mcp?.reachable ? "default" : "secondary"}>
-              Official MCP {burp?.official_burp_mcp?.reachable ? `在线 (${burp?.v2026_mcp_readiness?.tool_count ?? 0} tools)` : "离线"}
+              Official MCP{" "}
+              {burp?.official_burp_mcp?.reachable
+                ? `在线 (${burp?.v2026_mcp_readiness?.tool_count ?? 0} tools)`
+                : "离线"}
             </Badge>
             <Badge variant={burp?.v2026_mcp_readiness?.history_access_ready ? "default" : "outline"}>
               History 读取 {burp?.v2026_mcp_readiness?.history_access_ready ? "就绪" : "待授权"}
@@ -794,7 +1043,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
             <Badge variant="outline">BChecks: {burp?.bchecks_count ?? 0}</Badge>
             <Badge variant="outline">Organizer 队列: {burp?.organizer_queue_count ?? 0}</Badge>
             <div className="ml-auto flex gap-2">
-              <Button size="sm" variant="outline" onClick={() => void load()}>
+              <Button size="sm" variant="outline" onClick={() => void loadBurpStatus()}>
                 <RefreshCwIcon className="mr-1.5 size-3.5" /> 刷新状态
               </Button>
               <Button
@@ -856,8 +1105,8 @@ export function CRSTab({ taskId }: { taskId: string }) {
               />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">速率上限 (req/s)</Label>
-              <Input value={maxRps} onChange={(e) => setMaxRps(e.target.value)} type="number" min="1" step="0.5" />
+              <Label className="text-xs">速率上限 (req/s，0 = 不限)</Label>
+              <Input value={maxRps} onChange={(e) => setMaxRps(e.target.value)} type="number" min="0.1" step="0.1" />
             </div>
             <div className="space-y-1.5">
               <Label className="text-xs">允许域名 (逗号分隔)</Label>
@@ -873,6 +1122,30 @@ export function CRSTab({ taskId }: { taskId: string }) {
                 value={outOfScopeDomains}
                 onChange={(e) => setOutOfScopeDomains(e.target.value)}
                 placeholder="payments.example.com"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">允许 CIDR 网段 (逗号分隔)</Label>
+              <Input
+                value={inScopeCidrs}
+                onChange={(e) => setInScopeCidrs(e.target.value)}
+                placeholder="10.0.0.0/8, 192.168.1.0/24"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label className="text-xs">允许端口 (逗号分隔)</Label>
+              <Input
+                value={inScopePorts}
+                onChange={(e) => setInScopePorts(e.target.value)}
+                placeholder="80, 443, 8443"
+              />
+            </div>
+            <div className="space-y-1.5 md:col-span-2">
+              <Label className="text-xs">排除路径 / 正则模式 (Out of Scope Patterns)</Label>
+              <Input
+                value={outOfScopePatterns}
+                onChange={(e) => setOutOfScopePatterns(e.target.value)}
+                placeholder="/logout, /billing/.*, .*\.pdf$"
               />
             </div>
             <div className="flex flex-wrap items-center gap-6 md:col-span-2">
@@ -900,11 +1173,18 @@ export function CRSTab({ taskId }: { taskId: string }) {
 
           {auditEvents.length > 0 ? (
             <div className="rounded-md border p-3">
-              <div className="mb-2 font-medium text-xs">最近 RoE 目标校验审计 ({auditEvents.length} 条)</div>
-              <div className="max-h-40 space-y-1 overflow-y-auto font-mono text-[11px]">
-                {auditEvents.slice(-10).map((ev) => (
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="font-medium text-xs">RoE 目标校验审计 ({auditEvents.length} 条)</span>
+                {auditEvents.length > 10 && (
+                  <Button type="button" size="xs" variant="ghost" onClick={() => setShowAllAudit((v) => !v)}>
+                    {showAllAudit ? "仅看最新 10 条" : `查看全部 (${auditEvents.length})`}
+                  </Button>
+                )}
+              </div>
+              <div className="max-h-64 space-y-1 overflow-y-auto font-mono text-[11px]">
+                {(showAllAudit ? auditEvents : auditEvents.slice(-10)).map((ev, idx) => (
                   <div
-                    key={`${ev.timestamp}-${ev.target}-${ev.allowed ? "allow" : "deny"}`}
+                    key={`${ev.timestamp}-${ev.target}-${ev.allowed ? "allow" : "deny"}-${idx}`}
                     className="flex items-center justify-between gap-2"
                   >
                     <span className="truncate">{ev.target}</span>

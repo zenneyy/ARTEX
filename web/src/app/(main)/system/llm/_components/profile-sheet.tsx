@@ -17,9 +17,6 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -30,7 +27,10 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -61,16 +61,16 @@ import { ProfileRetryFields, ZERO_OVERRIDE } from "./retry";
 import {
   CUSTOM_UA,
   EFFORT_LEVELS,
-  MAX_TOKENS_FIELDS,
+  fromStore,
+  humanizeTestError,
   MAX_TOKENS_FIELD_HINTS,
+  MAX_TOKENS_FIELDS,
   NONE,
   THINKING_TYPES,
+  toStore,
   UA_BROWSER_PRESETS,
   UA_PRESETS,
   UA_TOOL_PRESETS,
-  fromStore,
-  humanizeTestError,
-  toStore,
 } from "./shared";
 
 const FORMAT_LABELS: Record<string, string> = {
@@ -181,7 +181,9 @@ export function ProfileSheet({
   // 视觉：三态 + 实时「测试视觉」结果 + 模型元数据推断（自动档即时结论）。
   const [visionMode, setVisionMode] = React.useState(NONE);
   const [modelVision, setModelVision] = React.useState<{ vision: boolean; source: string } | null>(null);
-  const [probeVerdict, setProbeVerdict] = React.useState<{ ok: boolean; reply?: string; unsupported?: boolean } | null>(null);
+  const [probeVerdict, setProbeVerdict] = React.useState<{ ok: boolean; reply?: string; unsupported?: boolean } | null>(
+    null,
+  );
   const [probing, setProbing] = React.useState(false);
   // Base URL 失焦提示 + 协议建议（本地归一，不发网络请求）。
   const [urlHint, setUrlHint] = React.useState<LLMURLHint | null>(null);
@@ -220,9 +222,30 @@ export function ProfileSheet({
 
   const coreSnapshot = () =>
     JSON.stringify({
-      name, format, model, baseUrl, proxy, apiKey, cw, rps, rpm, thinkingType, effort,
-      priority, poolExclude, streaming, maxTokens, maxTokensField, sessionHeaderKey, userAgent,
-      retry, presetId: presetIdStore, prompt, promptMode, promptApplyInherited, visionMode,
+      name,
+      format,
+      model,
+      baseUrl,
+      proxy,
+      apiKey,
+      cw,
+      rps,
+      rpm,
+      thinkingType,
+      effort,
+      priority,
+      poolExclude,
+      streaming,
+      maxTokens,
+      maxTokensField,
+      sessionHeaderKey,
+      userAgent,
+      retry,
+      presetId: presetIdStore,
+      prompt,
+      promptMode,
+      promptApplyInherited,
+      visionMode,
     });
   const dirty = open && coreSnapshot() !== initialRef.current;
   // 与后端同一口径：先 CRLF→LF、去尾部空白，再按码点计数。否则行尾多打一个空格
@@ -256,11 +279,7 @@ export function ProfileSheet({
     const p = profile;
     setName(p?.name ?? "");
     setFormat(
-      p?.format === "anthropic"
-        ? "anthropic"
-        : p?.format === "openai-responses"
-          ? "openai-responses"
-          : "openai",
+      p?.format === "anthropic" ? "anthropic" : p?.format === "openai-responses" ? "openai-responses" : "openai",
     );
     setModel(p?.model ?? "");
     setBaseUrl(p?.base_url ?? "");
@@ -360,12 +379,13 @@ export function ProfileSheet({
     }
   }
 
-  function applyLiveMetaIfPresent(id: string, infoMap: Record<string, LLMModelLiveMeta>): { hasCtx: boolean; hasVision: boolean } {
+  function applyLiveMetaIfPresent(
+    id: string,
+    infoMap: Record<string, LLMModelLiveMeta>,
+  ): { hasCtx: boolean; hasVision: boolean } {
     const clean = id.trim();
     const low = clean.toLowerCase();
-    const live =
-      infoMap[clean] ??
-      Object.entries(infoMap).find(([k]) => k.toLowerCase() === low)?.[1];
+    const live = infoMap[clean] ?? Object.entries(infoMap).find(([k]) => k.toLowerCase() === low)?.[1];
     if (!live) return { hasCtx: false, hasVision: false };
     let hasCtx = false;
     let hasVision = false;
@@ -385,7 +405,7 @@ export function ProfileSheet({
       hasVision = true;
     }
     if (!maxTokensTouched && (live.max_output_k ?? 0) > 0) {
-      setMaxTokens((prev) => (Number(prev) > 0 ? prev : String((live.max_output_k ?? 0) * 1024)));
+      setMaxTokens((prev) => (Number(prev) > 0 ? prev : String((live.max_output_k ?? 0) * 1000)));
     }
     return { hasCtx, hasVision };
   }
@@ -567,23 +587,29 @@ export function ProfileSheet({
     setTesting(true);
     try {
       const r = await api.llmProbe(
-        format, model, baseUrl, apiKey, proxy,
-        toStore(thinkingType), toStore(effort), profileId,
-        streaming, sessionHeaderKey.trim(), userAgent.trim(),
+        format,
+        model,
+        baseUrl,
+        apiKey,
+        proxy,
+        toStore(thinkingType),
+        toStore(effort),
+        profileId,
+        streaming,
+        sessionHeaderKey.trim(),
+        userAgent.trim(),
       );
       if (r.ok && r.best?.base_url) {
         const corrected =
-          baseUrl.trim().length > 0 &&
-          (r.best.base_url !== baseUrl.trim() || r.best.provider !== format);
+          baseUrl.trim().length > 0 && (r.best.base_url !== baseUrl.trim() || r.best.provider !== format);
         if (corrected) {
           setFormat(r.best.provider as typeof format);
           setBaseUrl(r.best.base_url);
           setUrlHint(null);
         }
-        toast.success(
-          `连接成功 · ${r.best.latency_ms || "?"}ms${corrected ? " · 已按探测结果补全地址" : ""}`,
-          { description: r.best.reply ? `回复：${r.best.reply}` : undefined },
-        );
+        toast.success(`连接成功 · ${r.best.latency_ms || "?"}ms${corrected ? " · 已按探测结果补全地址" : ""}`, {
+          description: r.best.reply ? `回复：${r.best.reply}` : undefined,
+        });
       } else {
         const first = r.attempts.find((a) => !a.ok);
         const detail = r.attempts
@@ -753,15 +779,22 @@ export function ProfileSheet({
             : "已保存",
       );
       // 保存成功 ≠ 跑得通：用探测接口做最终验收（失败不阻止——配置已生效）。
-      // 探测到可用的协议/地址组合时再保存一次修正值，避免「保存成功、跑起来失败」。
-      // 用保存后回传的归一地址，避免闭包里还是旧值。
+      // 不再静默发起第二次 saveLLMProfile 覆盖用户已保存的协议与地址，仅提示建议组合。
       const effectiveBase = saved.base_url || baseUrl.trim();
       const pid = profile?.id ? profileId : Number(id);
       try {
         const probe = await api.llmProbe(
-          format, model.trim(), effectiveBase, apiKey, proxy.trim(),
-          toStore(thinkingType), toStore(effort), pid,
-          streaming, sessionHeaderKey.trim(), userAgent.trim(),
+          format,
+          model.trim(),
+          effectiveBase,
+          apiKey,
+          proxy.trim(),
+          toStore(thinkingType),
+          toStore(effort),
+          pid,
+          streaming,
+          sessionHeaderKey.trim(),
+          userAgent.trim(),
         );
         if (!probe.ok) {
           const first = probe.attempts.find((a) => !a.ok);
@@ -773,40 +806,10 @@ export function ProfileSheet({
           effectiveBase.length > 0 &&
           (probe.suggestion.provider !== format || probe.suggestion.base_url !== effectiveBase)
         ) {
-          try {
-            await api.saveLLMProfile({
-              id,
-              name: name.trim(),
-              format: probe.suggestion.provider,
-              model: model.trim(),
-              base_url: probe.suggestion.base_url,
-              proxy: proxy.trim(),
-              api_key: "",
-              rate_per_second: Number(rps) || 0,
-              rate_per_minute: Number(rpm) || 0,
-              context_window_k: Number(cw) || 0,
-              thinking_type: toStore(thinkingType),
-              reasoning_effort: toStore(effort),
-              priority: Number(priority) || 0,
-              pool_exclude: poolExclude,
-              streaming,
-              max_tokens: Math.max(0, Number(maxTokens) || 0),
-              max_tokens_field: probe.suggestion.provider === "openai" ? toStore(maxTokensField) : "",
-              session_header_key: sessionHeaderKey.trim(),
-              user_agent: userAgent.trim(),
-              retry,
-              preset_id: presetIdStore,
-              prompt,
-              prompt_mode: prompt.trim() ? promptMode : "",
-              prompt_apply_inherited: prompt.trim() ? promptApplyInherited : false,
-              vision_mode: toStore(visionMode) as "" | "on" | "off",
-            });
-            setFormat(probe.suggestion.provider as typeof format);
-            setBaseUrl(probe.suggestion.base_url);
-            toast.success(`已自动修正为可用地址：${probe.suggestion.base_url}`);
-          } catch {
-            toast.warning("探测到可用地址，但自动修正保存失败；请重开配置手动修改");
-          }
+          toast.warning(
+            `已保存；探测建议改用 ${probe.suggestion.provider} (${probe.suggestion.base_url})，如需切换请重开编辑并确认`,
+            { duration: 12000 },
+          );
         }
       } catch {
         // 验证请求本身失败不该掩盖「保存成功」——配置已生效。
@@ -932,7 +935,11 @@ export function ProfileSheet({
       <Input
         id="p-base-url"
         className="font-mono"
-        placeholder={format === "anthropic" ? "https://api.anthropic.com" : "https://api.openai.com/v1（如 https://api.deepseek.com/v1）"}
+        placeholder={
+          format === "anthropic"
+            ? "https://api.anthropic.com"
+            : "https://api.openai.com/v1（如 https://api.deepseek.com/v1）"
+        }
         value={baseUrl}
         onChange={(e) => {
           setBaseUrl(e.target.value);
@@ -974,8 +981,7 @@ export function ProfileSheet({
         onChange={(e) => setProxy(e.target.value)}
       />
       <p className="text-muted-foreground text-xs">
-        仅 LLM 出站请求走此代理，支持 http/https/socks5，可带账号密码（密码含特殊字符需 URL
-        编码）；留空表示直连。
+        仅 LLM 出站请求走此代理，支持 http/https/socks5，可带账号密码（密码含特殊字符需 URL 编码）；留空表示直连。
       </p>
     </div>
   );
@@ -983,7 +989,12 @@ export function ProfileSheet({
   const keyField = (
     <div className="grid gap-2">
       <Label htmlFor="p-key">
-        API Key{isNew ? <span className="text-destructive"> *</span> : <span className="text-muted-foreground text-xs">（留空 = 保持不变）</span>}
+        API Key
+        {isNew ? (
+          <span className="text-destructive"> *</span>
+        ) : (
+          <span className="text-muted-foreground text-xs">（留空 = 保持不变）</span>
+        )}
       </Label>
       <div className="relative">
         <Input
@@ -1010,12 +1021,15 @@ export function ProfileSheet({
 
   const cwField = (() => {
     const k = Number(cw) || 0;
-    let hint = "留空按模型默认（如 deepseek-v4* 自动 1024K，其余默认 200K，上限 2048K）；点「Ping 上下文」可实时验证端点实际窗口。";
+    let hint =
+      "留空按模型默认（如 deepseek-v4* 自动 1024K，其余默认 200K，上限 2048K）；点「Ping 上下文」可实时验证端点实际窗口。";
     if (cwTouched) {
       hint = k > 0 ? `已手动设为 ${k}K tokens（支持最高 2048K）。` : "已手动清空（保存时按模型名自动推断）。";
     } else if (contextProbeResult?.ok && (contextProbeResult.context_k ?? 0) > 0) {
       const via = contextProbeResult.source === "models_api" ? "/models 接口声明" : "端点实测 Ping";
-      const tokText = contextProbeResult.exact_tokens ? `（${contextProbeResult.exact_tokens.toLocaleString()} tokens）` : "";
+      const tokText = contextProbeResult.exact_tokens
+        ? `（${contextProbeResult.exact_tokens.toLocaleString()} tokens）`
+        : "";
       hint = `已验证：${contextProbeResult.context_k}K ${tokText} · 来自${via}。`;
     } else if (k > 0) {
       hint = `当前值：${k}K tokens（自动识别，可手动覆盖或点右侧 Ping 验证）。`;
@@ -1144,7 +1158,9 @@ export function ProfileSheet({
   if (thinkingProbeResult) {
     if (thinkingProbeResult.ok) {
       thinkingStatusOK = true;
-      const tokText = thinkingProbeResult.reasoning_tokens ? ` · ${thinkingProbeResult.reasoning_tokens} reasoning tokens` : "";
+      const tokText = thinkingProbeResult.reasoning_tokens
+        ? ` · ${thinkingProbeResult.reasoning_tokens} reasoning tokens`
+        : "";
       const preview = thinkingProbeResult.thinking_preview ? `（${thinkingProbeResult.thinking_preview}）` : "";
       thinkingStatusMsg = `Ping 思考已开启（${thinkingProbeResult.thinking_mode}${tokText}）${preview}`;
     } else if (thinkingProbeResult.param_rejected) {
@@ -1166,7 +1182,8 @@ export function ProfileSheet({
             思考开关（thinking.type）
           </Label>
           <p className="text-muted-foreground text-xs leading-relaxed">
-            控制是否发送 thinking 字段：不发送 = 兼容 MiniMax 等不支持的模型；关闭 = disabled；开启 = enabled，与下方强度互相独立。
+            控制是否发送 thinking 字段：不发送 = 兼容 MiniMax 等不支持的模型；关闭 = disabled；开启 =
+            enabled，与下方强度互相独立。
           </p>
         </div>
         <Select
@@ -1229,7 +1246,9 @@ export function ProfileSheet({
           Ping 思考
         </Button>
         {thinkingProbeResult && (
-          <span className={cn("text-xs", thinkingStatusOK ? "text-emerald-600 dark:text-emerald-400" : "text-destructive")}>
+          <span
+            className={cn("text-xs", thinkingStatusOK ? "text-emerald-600 dark:text-emerald-400" : "text-destructive")}
+          >
             {thinkingStatusMsg}
           </span>
         )}
@@ -1249,8 +1268,8 @@ export function ProfileSheet({
       </CollapsibleTrigger>
       <CollapsibleContent className="grid gap-3 border-t px-3 py-3">
         <p className="text-muted-foreground text-xs leading-relaxed">
-          独立提示词分两层：这里编辑<b>配置默认</b>；单个 Agent 可在「全链路」页用 (Agent × 本配置){" "}
-          <b>覆盖或关闭</b>，覆盖永远优先、不受下方开关限制。默认层只在本配置被<b>显式绑定</b>时总生效；
+          独立提示词分两层：这里编辑<b>配置默认</b>；单个 Agent 可在「全链路」页用 (Agent × 本配置) <b>覆盖或关闭</b>
+          ，覆盖永远优先、不受下方开关限制。默认层只在本配置被<b>显式绑定</b>时总生效；
           任务链/全局选路要开启下方「继承时也生效」才会注入。留空 = 不追加。
         </p>
         <p className="rounded-md border bg-muted/20 px-2 py-1.5 text-muted-foreground text-xs leading-relaxed">
@@ -1260,7 +1279,9 @@ export function ProfileSheet({
               {defaultAffected.length > 0 ? agentListText(defaultAffected, 10) : "（无）"}
             </>
           ) : (
-            <>本默认的作用面未知：Agent 列表未取到。<b>此时保存会被拒绝</b>，请稍后重试。</>
+            <>
+              本默认的作用面未知：Agent 列表未取到。<b>此时保存会被拒绝</b>，请稍后重试。
+            </>
           )}
           {overriddenAgents.size > 0 && (
             <>
@@ -1273,7 +1294,9 @@ export function ProfileSheet({
             "本配置当前不是全局激活；未绑定 Agent 的静态选路不落到它（运行时任务链 / 会话 pin 仍可能选中本配置）。"}
         </p>
         <div className="grid gap-1.5">
-          <Label htmlFor="p-prompt-mode" className="text-xs">装配位置</Label>
+          <Label htmlFor="p-prompt-mode" className="text-xs">
+            装配位置
+          </Label>
           <Select value={promptMode} onValueChange={setPromptMode}>
             <SelectTrigger id="p-prompt-mode" className="h-8">
               <SelectValue />
@@ -1304,13 +1327,11 @@ export function ProfileSheet({
           <span className="text-muted-foreground">纯文本：{"{{.Now}}"} 等变量原样发送，不会被替换</span>
         </div>
         <div className="flex items-start gap-2 border-t pt-2">
-          <Switch
-            id="p-prompt-inherited"
-            checked={promptApplyInherited}
-            onCheckedChange={setPromptApplyInherited}
-          />
+          <Switch id="p-prompt-inherited" checked={promptApplyInherited} onCheckedChange={setPromptApplyInherited} />
           <div className="grid gap-0.5">
-            <Label htmlFor="p-prompt-inherited" className="text-sm">继承时也生效</Label>
+            <Label htmlFor="p-prompt-inherited" className="text-sm">
+              继承时也生效
+            </Label>
             <span className="text-muted-foreground text-xs">
               开启后，本配置作为全局默认或任务链激活项被选中时也注入；会话 pin 与 Agent 显式绑定始终生效。
             </span>
@@ -1318,8 +1339,8 @@ export function ProfileSheet({
         </div>
         {promptMode === "replace" && (
           <div className="rounded-md border border-amber-500/40 bg-amber-500/5 px-2 py-1.5 text-xs">
-            替换会移除所有使用该配置的 Agent 的现有正文（技能索引、代码硬尾巴仍保留）；已用
-            (Agent × 本配置) 覆盖或关闭的 Agent 除外。
+            替换会移除所有使用该配置的 Agent 的现有正文（技能索引、代码硬尾巴仍保留）；已用 (Agent × 本配置)
+            覆盖或关闭的 Agent 除外。
             {boundAgents.length > 0
               ? `当前被 ${boundAgents.length} 个 Agent 显式绑定：${agentListText(boundAgents, 8)}。`
               : "当前没有被 Agent 显式绑定。"}
@@ -1343,7 +1364,8 @@ export function ProfileSheet({
     <div className="rounded-lg border px-3 py-2">
       <p className="font-medium text-sm">被以下 Agent 覆盖思考强度</p>
       <p className="mt-0.5 text-muted-foreground text-xs">
-        这些都是 (Agent, 本配置) 的独立 effort 覆盖，优先于本配置自身的 reasoning_effort；只影响请求参数，不改变模型选择。
+        这些都是 (Agent, 本配置) 的独立 effort 覆盖，优先于本配置自身的
+        reasoning_effort；只影响请求参数，不改变模型选择。
       </p>
       <div className="mt-2 grid gap-1">
         {profile.effort_overrides!.map((r) => (
@@ -1379,7 +1401,12 @@ export function ProfileSheet({
         <div className="grid gap-4 sm:grid-cols-2">
           <div className="grid gap-2">
             <Label htmlFor="p-max-tokens">单次回复输出上限（0=不发送）</Label>
-            <Input id="p-max-tokens" inputMode="numeric" value={maxTokens} onChange={(e) => setMaxTokens(e.target.value)} />
+            <Input
+              id="p-max-tokens"
+              inputMode="numeric"
+              value={maxTokens}
+              onChange={(e) => setMaxTokens(e.target.value)}
+            />
           </div>
           <div className="grid gap-2">
             <Label htmlFor="p-mtf">输出上限字段名（仅 OpenAI 协议）</Label>
@@ -1426,8 +1453,8 @@ export function ProfileSheet({
             onChange={(e) => setSessionHeaderKey(e.target.value)}
           />
           <p className="text-muted-foreground text-xs">
-            填写后每次请求带该 HTTP 头，头值自动填为当前会话的 session id。用于按 session-id
-            做提示缓存 / 粘性路由的网关；留空不发送。
+            填写后每次请求带该 HTTP 头，头值自动填为当前会话的 session id。用于按 session-id 做提示缓存 /
+            粘性路由的网关；留空不发送。
           </p>
         </div>
 
@@ -1539,7 +1566,8 @@ export function ProfileSheet({
                   <SaveIcon /> 仅保存
                 </Button>
                 <Button size="sm" onClick={() => void save(saveAndActivate)} disabled={saving}>
-                  {saving ? <Loader2Icon className="animate-spin" /> : <ZapIcon />} 保存{saveAndActivate ? "并激活" : ""}
+                  {saving ? <Loader2Icon className="animate-spin" /> : <ZapIcon />} 保存
+                  {saveAndActivate ? "并激活" : ""}
                 </Button>
               </>
             ) : (
@@ -1584,4 +1612,3 @@ export function ProfileSheet({
     </Sheet>
   );
 }
-

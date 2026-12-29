@@ -3,6 +3,16 @@
 // 只在 NEXT_PUBLIC_MOCK=1 时经由 api.ts 的 http() 短路进入这里。
 
 import {
+  CAPABILITY_KNOBS_META,
+  CAPABILITY_LEVEL_FINITE_MAX,
+  CAPABILITY_LEVEL_UNLIMITED,
+  DEFAULT_CAPABILITY_LEVEL,
+  DEFAULT_STEALTH_PRESETS,
+  MAX_SLIDER_CAPABILITY_LEVEL,
+  MIN_CAPABILITY_LEVEL,
+  resolveCapabilityProfile,
+} from "../capability";
+import {
   classifyCompanyScopeLine,
   companyScopeRuleError,
   isCompanyScopeKind,
@@ -13,6 +23,9 @@ import type {
   ArchiveBatchItem,
   Asset,
   BatchControlItem,
+  C2NCapabilities,
+  CapabilitySchema,
+  CapabilityTierSchema,
   Company,
   CompanyScopeRule,
   Conversation,
@@ -21,9 +34,13 @@ import type {
   FindingTraffic,
   FindingTrafficBinding,
   IntentAsset,
+  MCPPresets,
   ProgramProfile,
+  ProgramTaxonomiesResponse,
+  ResourcePlan,
   RetestState,
   ScopeRow,
+  SettingsSchema,
   Task,
   TaskArchive,
   TaskAssetMutation,
@@ -232,6 +249,12 @@ const mockTaskAssetIDs = new Map(D.tasks.map((task, index) => [task.id, index + 
 const mockTaskScopes = new Map<string, TaskScopeRow[]>();
 // 批量复测 mock（v0.4.27）：finding id → 最新复测状态（演示「已复现/已修复」徽标）。
 const mockRetestStates = new Map<number, RetestState>();
+function mockFindingNumericID(id: string): number {
+  const idx = D.findings.findIndex((item) => item.id === id);
+  if (idx >= 0) return idx + 1;
+  const digits = Number(id.replace(/\D/g, ""));
+  return Number.isSafeInteger(digits) && digits > 0 ? digits : 0;
+}
 type MockTaskAssetSource = Pick<Asset, "task_source" | "task_source_summary" | "task_source_node_id">;
 const mockTaskAssetSources = new Map<string, MockTaskAssetSource>();
 let nextMockTaskAssetID = D.tasks.length + 1;
@@ -1642,14 +1665,29 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // ── 批量复测候选（v0.4.27 mock）──
   if (seg[0] === "tasks" && seg[2] === "retest-candidates" && seg.length === 3) {
     const taskID = mockTaskAssetID(seg[1]) ?? Number(seg[1]);
-    const pool = D.findings.filter((f) => String(f.task_id) === seg[1]);
+    const sevParam = q.get("severities");
+    const allowedSev = new Set(
+      sevParam
+        ? sevParam
+            .split(",")
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean)
+        : ["exceptional", "critical", "high"],
+    );
+    const pool = mockFindings.filter((f) => String(f.task_id) === seg[1]);
     const candidates = pool
-      .filter((f) => f.status === "pending" && (f.severity === "critical" || f.severity === "high"))
+      .filter((f) => f.status === "pending" && allowedSev.has(f.severity))
       .slice(0, 12)
-      .map((f) => ({ id: Number(f.id), vulnclass: f.vulnclass, name: f.name ?? "", severity: f.severity, summary: f.summary ?? "" }));
+      .map((f) => ({
+        id: mockFindingNumericID(f.id),
+        vulnclass: f.vulnclass,
+        name: f.name ?? "",
+        severity: f.severity,
+        summary: f.summary ?? "",
+      }));
     const retest_states = pool
-      .filter((f) => mockRetestStates.has(Number(f.id)))
-      .map((f) => mockRetestStates.get(Number(f.id))!);
+      .filter((f) => mockRetestStates.has(mockFindingNumericID(f.id)))
+      .map((f) => mockRetestStates.get(mockFindingNumericID(f.id))!);
     void taskID;
     return { candidates, retest_states };
   }
@@ -2021,10 +2059,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return {
       total: mockFindings.length,
       pending: mockFindings.filter((f) => f.status === "pending").length,
+      exceptional: mockFindings.filter((f) => f.severity === "exceptional").length,
       critical: mockFindings.filter((f) => f.severity === "critical").length,
       high: mockFindings.filter((f) => f.severity === "high").length,
       medium: mockFindings.filter((f) => f.severity === "medium").length,
       low: mockFindings.filter((f) => f.severity === "low").length,
+      info: mockFindings.filter((f) => f.severity === "info").length,
       vulnclasses,
       tasks,
     };
@@ -2034,7 +2074,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { nodes: mockBuildAssetTree(list), finding_total: list.length, truncated: false };
   }
   if (path === "/exploration/findings/groups") {
-    const severityOrder = { critical: 4, high: 3, medium: 2, low: 1 } as const;
+    const severityOrder = { exceptional: 5, critical: 4, high: 3, medium: 2, low: 1, info: 0 } as const;
     const list = mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope"));
 
     const grouped = new Map<string, typeof list>();
@@ -2050,10 +2090,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
         task_description: owner?.description ?? items[0]?.task_description ?? "",
         task_status: owner?.status ?? "",
         count: items.length,
+        exceptional: items.filter((finding) => finding.severity === "exceptional").length,
         critical: items.filter((finding) => finding.severity === "critical").length,
         high: items.filter((finding) => finding.severity === "high").length,
         medium: items.filter((finding) => finding.severity === "medium").length,
         low: items.filter((finding) => finding.severity === "low").length,
+        info: items.filter((finding) => finding.severity === "info").length,
         last_found_at: items.reduce((latest, finding) => (finding.ts > latest ? finding.ts : latest), ""),
         max_severity: Math.max(...items.map((finding) => severityOrder[finding.severity])),
       };
@@ -2276,7 +2318,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     // 全局:带 page/limit → 分页对象;否则裸数组(dashboard)。
     if (!q.has("page") && !q.has("limit")) return mockFindings.map(withFid);
-    const sev = { critical: 4, high: 3, medium: 2, low: 1 } as const;
+    const sev = { exceptional: 5, critical: 4, high: 3, medium: 2, low: 1, info: 0 } as const;
     const list = mockApplyAssetScope(mockFilterFindings(q), q.get("asset_scope"));
     list.sort((a, b) =>
       q.get("sort") === "severity"
@@ -2355,6 +2397,25 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     }
     return { items, total: matched.length, page, size, edges, refs, assets };
   }
+  if (path === "/exploration/activity/history") {
+    const session = q.get("session") ?? "main";
+    const before = Number(q.get("before") ?? 0);
+    const limit = Math.max(1, Math.min(500, Number(q.get("limit") ?? 200)));
+    const filtered = mockActivity.filter((item) => {
+      if (session.startsWith("intent:")) return item.intent_id === session.slice("intent:".length);
+      if (session === "plan") return item.worker === "planner";
+      return true;
+    });
+    const maxSeq = filtered.length ? filtered[filtered.length - 1].seq : 0;
+    const eligible = before > 0 ? filtered.filter((item) => item.seq < before) : filtered;
+    const items = eligible.slice(-limit);
+    return {
+      items,
+      snapshot_cursor: maxSeq,
+      earliest_cursor: items.length ? items[0].seq : 0,
+      has_more: eligible.length > items.length,
+    };
+  }
   if (path === "/exploration/activity" && seg.length === 2) {
     const since = Number(q.get("since") ?? 0);
     const limit = Math.max(1, Number(q.get("limit") ?? 300));
@@ -2375,11 +2436,22 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/traffic/hosts") return { hosts: D.trafficHosts };
   if (path === "/traffic/retention") {
     const status = {
-      days: 30, enabled: true, cutoff: Math.floor(Date.now() / 1000) - 30 * 86400,
-      total: 19, candidates: 3, protected: 2, deletable: 1,
+      days: 30,
+      enabled: true,
+      cutoff: Math.floor(Date.now() / 1000) - 30 * 86400,
+      total: 19,
+      candidates: 3,
+      protected: 2,
+      deletable: 1,
     };
     if (m === "POST") {
-      return { ...status, dry_run: b.dry_run !== false, deleted: b.dry_run === false ? 1 : 0, legacy_dirs: 0, blob_reclaimed: true };
+      return {
+        ...status,
+        dry_run: b.dry_run !== false,
+        deleted: b.dry_run === false ? 1 : 0,
+        legacy_dirs: 0,
+        blob_reclaimed: true,
+      };
     }
     return status;
   }
@@ -2648,11 +2720,26 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { items };
   }
   if (seg[0] === "conversations" && seg[2] === "messages" && seg.length === 3 && m === "GET") {
-    const items = mockRetestMessages[Number(seg[1])] ?? D.conversationMessages[Number(seg[1])] ?? [];
+    const all = mockRetestMessages[Number(seg[1])] ?? D.conversationMessages[Number(seg[1])] ?? [];
+    const since = Number(q.get("since") ?? 0);
+    const before = Number(q.get("before") ?? 0);
+    const limit = Math.max(1, Math.min(500, Number(q.get("limit") ?? 200)));
+    let items = all;
+    let hasMore = false;
+    if (since > 0) {
+      items = all.filter((x) => x.seq > since);
+    } else if (before > 0) {
+      const older = all.filter((x) => x.seq < before);
+      hasMore = older.length > limit;
+      items = older.slice(-limit);
+    } else if (all.length > limit) {
+      hasMore = true;
+      items = all.slice(-limit);
+    }
     const running = mockRetests.some(
       (item) => item.conversation_id === Number(seg[1]) && ["pending", "running"].includes(item.status),
     );
-    return { items, cursor: items.length ? items[items.length - 1].seq : 0, running };
+    return { items, cursor: all.length ? all[all.length - 1].seq : 0, running, hasMore };
   }
   if (seg[0] === "conversations" && seg[2] === "messages" && seg.length === 4) {
     const msgs = mockRetestMessages[Number(seg[1])] ?? D.conversationMessages[Number(seg[1])] ?? [];
@@ -2817,13 +2904,600 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { sessions: [], saved_states: [] };
   }
 
+  // ── 侧栏态势 / 日志历史 ──
+  if (path === "/sidebar-status" && m === "GET") {
+    return {
+      tasks_running: mockTasks.filter((t) => t.status === "running" && !t.paused).length,
+      c2_online: 0,
+      proxy_usable: 2,
+    };
+  }
+  if (path === "/logs/history" && m === "GET") {
+    return {
+      items: [
+        {
+          seq: 1,
+          db_id: 1,
+          ts: "2026-07-26T00:00:00Z",
+          level: "info",
+          tag: "server",
+          text: "演示后端已就绪（NEXT_PUBLIC_MOCK=1）",
+        },
+      ],
+      has_more: false,
+    };
+  }
+
+  // ── Schema & 平台映射 ──
+  if (path === "/capability/schema" && m === "GET") {
+    const tiers: CapabilityTierSchema[] = [];
+    for (let lvl = MIN_CAPABILITY_LEVEL; lvl <= CAPABILITY_LEVEL_UNLIMITED; lvl++) {
+      const sample = resolveCapabilityProfile(lvl, "off");
+      const last = tiers[tiers.length - 1];
+      if (!last || last.tier !== sample.tier) {
+        tiers.push({ tier: sample.tier, level_min: lvl, level_max: lvl, sample_level: lvl, sample });
+      } else {
+        last.level_max = lvl;
+        last.sample_level = lvl;
+        last.sample = sample;
+      }
+    }
+    const schema: CapabilitySchema = {
+      default_level: DEFAULT_CAPABILITY_LEVEL,
+      min_level: MIN_CAPABILITY_LEVEL,
+      max_slider_level: MAX_SLIDER_CAPABILITY_LEVEL,
+      finite_max_level: CAPABILITY_LEVEL_FINITE_MAX,
+      unlimited_level: CAPABILITY_LEVEL_UNLIMITED,
+      tiers,
+      knobs: CAPABILITY_KNOBS_META.map((k) => ({
+        name: k.key,
+        min_finite: k.minFinite,
+        max_finite: k.maxFinite,
+        allow_zero: k.allowZero ?? true,
+        unit: k.unit ?? "",
+      })),
+      stealth_presets: (["off", "balanced", "strict"] as const).map((mode) => ({
+        mode,
+        max_concurrent: DEFAULT_STEALTH_PRESETS[mode].max_concurrent,
+        max_rps: DEFAULT_STEALTH_PRESETS[mode].max_rps,
+        jitter_pct: DEFAULT_STEALTH_PRESETS[mode].jitter_pct,
+        backoff_min_ms: DEFAULT_STEALTH_PRESETS[mode].backoff_min_ms,
+        backoff_max_ms: DEFAULT_STEALTH_PRESETS[mode].backoff_max_ms,
+        suppress_brute: DEFAULT_STEALTH_PRESETS[mode].suppress_brute,
+      })),
+      stealth_bounds: {
+        max_concurrent_min: 1,
+        max_concurrent_max: 128,
+        max_rps_min: 1,
+        max_rps_max: 1000,
+        jitter_pct_min: 0,
+        jitter_pct_max: 90,
+        backoff_min_ms_max: 60000,
+        backoff_max_ms_max: 120000,
+      },
+      protection_bounds: {
+        guard_modes: ["auto", "on", "off"],
+        provider_max_concurrent_min: 1,
+        provider_max_concurrent_max: 64,
+        provider_min_interval_ms_max: 30000,
+        provider_rate_cooldown_min: 5,
+        provider_rate_cooldown_max: 600,
+        unlimited_stall_cutoff_min: 1,
+        unlimited_stall_cutoff_max: 50,
+        target_aimd_min_rps_min: 1,
+        target_aimd_min_rps_max: 100,
+        target_adaptive_pause_min: 5,
+        target_adaptive_pause_max: 600,
+        proxy_exhaust_cooldown_min: 5,
+        proxy_exhaust_cooldown_max: 600,
+        frontier_pattern_repeats_min: 2,
+        frontier_pattern_repeats_max: 20,
+      },
+    };
+    return schema;
+  }
+
+  const mockResourcePlan: ResourcePlan = {
+    enabled: true,
+    mode: "auto",
+    workers: 5,
+    task_concurrency: 3,
+    max_jobs: 6,
+    job_max_per_task: 3,
+    job_memory_mb: 1024,
+    job_cpu_percent: 80,
+    job_runtime_s: 300,
+    scanner_scale: 1,
+    gomemlimit_mb: 4096,
+    gomaxprocs: 8,
+    cracker_workload: 2,
+    cracker_runtime_s: 120,
+    reasons: ["演示模式：按 8 vCPU / 16 GiB 预设"],
+  };
+
+  if (path === "/settings/schema" && m === "GET") {
+    const schema: SettingsSchema = {
+      workers_default: mockResourcePlan.workers,
+      concurrency_default: mockResourcePlan.task_concurrency,
+      budget_limits: {
+        task_tokens: { min: 100_000, max: 2_000_000_000, allow_zero: true },
+        task_usd: { min: 0, max: 1_000_000, allow_zero: true },
+        task_minutes: { min: 0, max: 10080, allow_zero: true },
+        task_warn_pct: { min: 50, max: 95 },
+        intent_tokens: { min: 10_000, max: 50_000_000, allow_zero: true },
+        intent_minutes: { min: 0, max: 240, allow_zero: true },
+        intent_modes: ["soft", "hard"],
+      },
+      retention_limits: {
+        traffic_retention_days: { min: 0, max: 365 },
+        traffic_evidence_window_hours: { min: 0, max: 720 },
+        traffic_evidence_max_gb: { min: 0, max: 500 },
+        storage_llm_keep_days: { min: 0, max: 365 },
+        storage_llm_max_rows: { min: 0, max: 5_000_000 },
+        compaction_max_tokens: { min: 0, max: 200_000 },
+        compaction_timeout_seconds: { min: 0, max: 7200 },
+        compaction_max_members: { min: 0, max: 500 },
+      },
+      autopilot_limits: {
+        stall_minutes: { min: 3, max: 120 },
+        max_extensions: { min: 0, max: 100 },
+        extend_waves: { min: 0, max: 100 },
+        intent_max_hours: { min: 0, max: 24 },
+      },
+      resource_limits: mockResourcePlan,
+    };
+    return schema;
+  }
+
+  if (path === "/resource") {
+    return {
+      capacity: {
+        cpu_cores: 8,
+        mem_total: 16 * 1024 * 1024 * 1024,
+        mem_available: 11 * 1024 * 1024 * 1024,
+        mem_current: 5 * 1024 * 1024 * 1024,
+        disk_total: 200 * 1024 * 1024 * 1024,
+        disk_free: 120 * 1024 * 1024 * 1024,
+        load1: 0.65,
+        cgroup_v2: true,
+        in_container: false,
+      },
+      plan: mockResourcePlan,
+      initialized: true,
+      settings: {
+        auto_tune: true,
+        mode: "auto",
+        threshold_high: 80,
+        threshold_critical: 92,
+        auto_pause_scans: true,
+        manual: {},
+      },
+      usage: {
+        mem_current: 5 * 1024 * 1024 * 1024,
+        mem_total: 16 * 1024 * 1024 * 1024,
+        load1: 0.65,
+        cgroup_v2: true,
+        container: false,
+      },
+    };
+  }
+  if (path === "/resource/retune") return { ok: true, plan: mockResourcePlan };
+
+  if (path === "/program-taxonomies" && m === "GET") {
+    const resp: ProgramTaxonomiesResponse = {
+      taxonomies: [
+        {
+          platform: "hackerone",
+          display_name: "HackerOne",
+          categories: [
+            {
+              id: "sqli",
+              label: "SQL Injection",
+              entries: [{ category: "SQL Injection", name: "SQL Injection", cwe: "CWE-89", priority: "P1" }],
+            },
+          ],
+        },
+        {
+          platform: "bugcrowd",
+          display_name: "Bugcrowd",
+          categories: [
+            {
+              id: "idor",
+              label: "Broken Access Control / IDOR",
+              entries: [{ category: "Broken Access Control", name: "IDOR", cwe: "CWE-639", priority: "P2" }],
+            },
+          ],
+        },
+        {
+          platform: "intigriti",
+          display_name: "Intigriti",
+          categories: [
+            {
+              id: "rce",
+              label: "Remote Code Execution",
+              entries: [
+                { category: "Execution", name: "Remote Code Execution", cwe: "CWE-94", priority: "Exceptional" },
+              ],
+            },
+          ],
+        },
+        {
+          platform: "yeswehack",
+          display_name: "YesWeHack",
+          categories: [
+            {
+              id: "ssrf",
+              label: "Server-Side Request Forgery",
+              entries: [{ category: "SSRF", name: "Server-Side Request Forgery", cwe: "CWE-918", priority: "High" }],
+            },
+          ],
+        },
+      ],
+      platform_labels: {
+        hackerone: "HackerOne",
+        bugcrowd: "Bugcrowd",
+        intigriti: "Intigriti",
+        yeswehack: "YesWeHack",
+      },
+      severity_map: {
+        hackerone: {
+          exceptional: "Critical",
+          critical: "Critical",
+          high: "High",
+          medium: "Medium",
+          low: "Low",
+          none: "Informational",
+        },
+        bugcrowd: { exceptional: "P1", critical: "P1", high: "P2", medium: "P3", low: "P4", none: "P5" },
+        intigriti: {
+          exceptional: "Exceptional",
+          critical: "Critical",
+          high: "High",
+          medium: "Medium",
+          low: "Low",
+          none: "Info",
+        },
+        yeswehack: {
+          exceptional: "Critical",
+          critical: "Critical",
+          high: "High",
+          medium: "Medium",
+          low: "Low",
+          none: "Info",
+        },
+      },
+    };
+    return resp;
+  }
+
+  // ── 原生 C2 (c2n) ──
+  if (path === "/c2n/capabilities" && m === "GET") {
+    const caps: C2NCapabilities = {
+      kinds: ["http", "https", "tcp"],
+      os: ["linux", "windows", "macos"],
+      formats: ["bash", "powershell", "python"],
+    };
+    return caps;
+  }
+  if (path === "/c2n/listeners" && m === "GET") return { listeners: [] };
+  if (path === "/c2n/listeners" && m === "POST") {
+    return {
+      listener: {
+        id: Date.now(),
+        task_id: Number(b.task_id ?? 1),
+        name: String(b.name ?? "mock-c2n"),
+        kind: String(b.kind ?? "http"),
+        bind_host: String(b.bind_host ?? "0.0.0.0"),
+        port: Number(b.port ?? 8443),
+        base_url: String(b.base_url ?? "http://127.0.0.1:8443"),
+        status: "stopped",
+      },
+    };
+  }
+  if (seg[0] === "c2n" && seg[1] === "sessions" && seg[3] === "tasks" && m === "GET") return { tasks: [] };
+  if (seg[0] === "c2n" && seg[1] === "sessions" && m === "GET") return { sessions: [] };
+  if (path === "/c2n/events" && m === "GET") return { events: [] };
+
+  // ── MCP Presets ──
+  if (path === "/mcp/presets" && m === "GET") {
+    const presets: MCPPresets = {
+      os: "linux",
+      data_dir: "/opt/artex/data",
+      presets: [
+        {
+          name: "playwright",
+          title: "Playwright 浏览器",
+          description: "浏览器自动化：真实渲染页面、截图、读取 DOM、填表单。",
+          transport: "stdio",
+          command: "npx",
+          args: "@playwright/mcp@latest --headless --no-sandbox",
+          requires: "镜像已内置；裸机需 node ≥ 20",
+        },
+        {
+          name: "fetch",
+          title: "Fetch 网页抓取",
+          description: "抓取网页并把正文转成 Markdown 供分析。",
+          transport: "stdio",
+          command: "uvx",
+          args: "mcp-server-fetch",
+        },
+      ],
+    };
+    return presets;
+  }
+
+  // ── Patch Watch / Semantic Diff / Version Recon ──
+  if (path === "/patch-watch/sources") {
+    if (m === "GET") return { sources: [] };
+    if (m === "POST") return { id: Date.now(), ...b, enabled: true };
+  }
+  if (path === "/patch-watch/events" && m === "GET") return { events: [] };
+  if (seg[0] === "patch-watch" && seg[1] === "events" && seg.length === 3 && m === "GET") {
+    return {
+      event: {
+        id: Number(seg[2]),
+        watch_id: 1,
+        title: "演示 Diff 事件",
+        status: "analyzed",
+        created_at: "2026-07-26T02:00:00Z",
+      },
+      findings: [],
+      target_statuses: [],
+    };
+  }
+  if (path === "/patch-watch/analyze" && m === "POST")
+    return { status: "ok", total_findings: 0, by_kind: {}, findings: [] };
+  if (path === "/patch-watch/settings") {
+    return { github_token_set: false, use_vulnintel_github_fallback: true, vulnintel_github_token_set: false };
+  }
+  if (seg[0] === "patch-watch" && seg[2] === "webhook") {
+    return { accepted: true, watch_id: Number(seg[1]) || 1, webhook: true };
+  }
+  if (seg[0] === "tasks" && seg[2] === "version-recon") {
+    if (m === "GET") return { sbom: [], target_statuses: [] };
+    return { ok: true, matched: 0 };
+  }
+
+  // ── Knowledge Base (KB v2) ──
+  if (path === "/knowledge" && m === "GET") {
+    return { entries: [], total: 0, page: Number(q.get("page") ?? 1), page_size: Number(q.get("page_size") ?? 20) };
+  }
+  if (path === "/knowledge/stats" && m === "GET") return { counts: { verified: 0, draft: 0, deprecated: 0 } };
+  if (path === "/knowledge/facets" && m === "GET") {
+    return { facets: { layers: [], origins: [], tags: [], products: [], vuln_classes: [] } };
+  }
+  if (path === "/knowledge/retrieval-stats" && m === "GET") {
+    return { days: Number(q.get("days") ?? 7), total_queries: 0, hit_rate: 0, daily: [] };
+  }
+
+  // ── Payload Lab & PATT ──
+  if (path === "/payload-lab/templates" && m === "GET") return { templates: [] };
+  if (path === "/payload-lab/builds" && m === "GET") return { builds: [] };
+  if (path === "/payload-lab/scan" && m === "POST") return { findings: [], clean: true };
+  if (path === "/payloads/patt/status" && m === "GET") {
+    return { ready: true, cloned: true, syncing: false, dir: "/opt/artex/data/patt", file_count: 420 };
+  }
+  if (path === "/payloads/patt/categories" && m === "GET") {
+    return {
+      categories: [],
+      status: { ready: true, cloned: true, syncing: false, dir: "/opt/artex/data/patt", file_count: 420 },
+    };
+  }
+  if (path === "/payloads/patt/search" && m === "GET") {
+    return {
+      hits: [],
+      count: 0,
+      status: { ready: true, cloned: true, syncing: false, dir: "/opt/artex/data/patt", file_count: 420 },
+    };
+  }
+  if (path === "/payloads/patt/file" && m === "GET") {
+    return { path: q.get("path") ?? "", content: "# PayloadsAllTheThings (demo)\n", start: 1, total_lines: 1 };
+  }
+
+  // ── Android Lab ──
+  const mockAndroidConfig = {
+    enabled: false,
+    device_mode: "auto",
+    device_kind: "",
+    adb_socket: "127.0.0.1:5037",
+    serial: "",
+    wifi_addr: "",
+    frida_addr: "127.0.0.1",
+    frida_port: 27042,
+    proxy_mode: "off",
+    proxy_url: "",
+    snapshot_name: "",
+    auto_reset_snapshot: false,
+    allow_device_install: false,
+    auto_setup_frida: true,
+  };
+  if (path === "/settings/android-lab") {
+    return {
+      config: { ...mockAndroidConfig, ...(m === "PUT" ? b : {}) },
+      effective_proxy: "",
+      effective_proxy_port: 0,
+    };
+  }
+  if (path === "/settings/android-lab/test") {
+    return {
+      ok: false,
+      adb_connected: false,
+      serial: "",
+      adb_socket: "127.0.0.1:5037",
+      frida_addr: "127.0.0.1",
+      frida_port: 27042,
+      frida_ok: false,
+      root_ok: false,
+      arm64_translation_ok: false,
+      play_store_installed: false,
+      system_ca_count: 0,
+      snapshots: [],
+      error: "演示模式未连接 Android 设备",
+    };
+  }
+  if (path === "/settings/android-lab/discover") {
+    return {
+      ok: true,
+      devices: [],
+      probed_sockets: ["127.0.0.1:5037"],
+      recommended_socket: "127.0.0.1:5037",
+      config: mockAndroidConfig,
+    };
+  }
+  if (path === "/android-lab/events" && m === "GET") {
+    return { config: mockAndroidConfig, events: [], surface: null };
+  }
+  if (path === "/android-lab/playground" && m === "POST") {
+    return {
+      ok: true,
+      output: "（demo）Android Playground 动作已在演示模式中记录。",
+      event: {
+        id: Date.now(),
+        ts: Math.floor(Date.now() / 1000),
+        task_id: Number(b.task_id ?? 0),
+        kind: "action_event",
+        phase: "dynamic",
+        title: String(b.action ?? "action"),
+        what: "演示模式记录",
+        status: "info",
+      },
+    };
+  }
+
+  // ── Task CRS / Computer / Plan-Review / Capability / Artifacts ──
+  if (seg[0] === "tasks" && seg[2] === "bounty-scope" && m === "PUT") return { ok: true, policy: b };
+  if (seg[0] === "tasks" && seg[2] === "crs" && seg[3] === "burp" && seg[4] === "status") {
+    return { connected: false, auto_chain: false, in_scope_count: 0 };
+  }
+  if (seg[0] === "tasks" && seg[2] === "crs" && seg.length === 3) {
+    return {
+      graph: { nodes: [], edges: [] },
+      blackboard: { hypotheses: [] },
+      fuzz_sessions: [],
+      api_fuzz_sessions: [],
+    };
+  }
+  if (seg[0] === "tasks" && seg[2] === "computer") {
+    return {
+      task_id: seg[1],
+      mode: b.mode === "take_control" ? "take_control" : "watching",
+      connected: false,
+      active_tab_id: "",
+      tabs: [],
+      challenges: [],
+      url: String(b.url ?? ""),
+      proxy_chained: false,
+    };
+  }
+  if (seg[0] === "tasks" && seg[2] === "plan-review") {
+    return { task_id: seg[1], conversation_id: null, snapshot: "" };
+  }
+  if (seg[0] === "tasks" && seg[2] === "capability" && m === "PUT") {
+    const taskObj = mockTasks.find((t) => t.id === seg[1]);
+    return structuredClone(taskObj ?? mockTasks[0]);
+  }
+  if (seg[0] === "tasks" && seg[2] === "artifacts") {
+    if (seg[3] === "auto-bind" && m === "POST") return { bound: 0, skipped: 0, details: [] };
+    if (seg[3] === "scan" && m === "POST") return { added: 0, skipped: 0, truncated: 0 };
+    if (seg.length === 3 && m === "GET") return { artifacts: [] };
+  }
+  if (seg[0] === "findings" && seg[2] === "report" && seg[3] === "regenerate" && m === "POST") {
+    return { queued: true, finding_id: mockFindingNumericID(seg[1]) || 1, lang: String(b.lang ?? "zh") };
+  }
+
+  // ── TLS / Notify / Sandbox / Listeners / C2 / Quotas / Cleanup / Extension ──
+  if (path === "/tls/status" && m === "GET") {
+    return {
+      enabled: false,
+      listening_https: false,
+      acme: { running: false },
+      settings: { enabled: false, listen_addr: ":8443", mode: "selfsigned" },
+      cert: null,
+    };
+  }
+  if (path === "/notify/meta" && m === "GET") {
+    return {
+      kinds: [
+        { kind: "webhook", default_rate_per_min: 10, secret_keys: ["secret"] },
+        { kind: "feishu", default_rate_per_min: 20, secret_keys: ["webhook_url"] },
+      ],
+      enabled: D.settings.notify_enabled ?? false,
+      public_base_url: D.settings.notify_public_base_url ?? "",
+      digest_interval_min: String(D.settings.notify_digest_interval_min ?? 30),
+      defaults: { digest_interval_min: 30 },
+      stats: { channels: 0, channels_on: 0, pending: 0, failed: 0, sent_today: 0, backlog_age_ms: 0 },
+    };
+  }
+  if (path === "/notify/channels" && m === "GET") return { channels: [] };
+  if (path === "/notify/deliveries" && m === "GET") return { deliveries: [], total: 0, page: 1, page_size: 50 };
+  if (path === "/sandbox/status" && m === "GET") {
+    return { enabled: false, runtime: "host", bwrap_available: false, containers: [] };
+  }
+  if (path === "/sandbox/verify" && m === "POST") return { ok: true, checks: [] };
+  if (path === "/c2/config") return { mode: "direct", host: "", ssh: "", iface: "", has_pass: false };
+  if (path === "/listeners" && m === "GET") return { listeners: [] };
+  if (path === "/llm/quotas" && m === "GET") return { quotas: [] };
+  if (path === "/llm/quotas/refresh" && m === "POST") return { ok: true, refreshed: 0, failed: 0, quotas: [] };
+  if (path === "/llm/retry-policy") {
+    return { connect: { attempts: 0, interval_ms: 0 }, empty: { attempts: 0, interval_ms: 0 } };
+  }
+  if (path === "/llm/models" && m === "POST") return { ok: true, models: D.llmProfiles.map((p) => p.model) };
+  if (path === "/llm/model-meta" && m === "GET") {
+    return { model: q.get("model") ?? "", context_k: 200, reasoning: false, source: "meta" };
+  }
+  if (path === "/llm/url-hint" && m === "POST") {
+    const raw = String(b.base_url ?? "").trim();
+    return { normalized: raw.replace(/\/+$/, ""), changed: false, confident: true };
+  }
+  if (path === "/llm/probe" && m === "POST") {
+    return {
+      ok: true,
+      normalized: String(b.base_url ?? ""),
+      best: {
+        provider: String(b.provider ?? "anthropic"),
+        base_url: String(b.base_url ?? ""),
+        latency_ms: 120,
+        reply: "OK",
+      },
+      attempts: [],
+    };
+  }
+  if (path === "/llm/check" && m === "POST") return { ok: true, status_class: "ok", models: [] };
+  if (path === "/cleanup/jobs" && m === "GET") return { jobs: [] };
+  if (path === "/tools/extension-browsers" && m === "GET") {
+    return {
+      status: "ready",
+      playwright_ready: true,
+      selenium_ready: false,
+      available_engines: ["chromium"],
+      engines: [
+        {
+          engine: "chromium",
+          label: "Chromium",
+          available: true,
+          supports_mv2: true,
+          supports_mv3: true,
+          supports_unpacked: true,
+        },
+      ],
+    };
+  }
+  if (path === "/traffic/all" && m === "DELETE") return { deleted: 0, reclaimed: 0 };
+  if (path === "/update/check" && m === "GET") {
+    return { current: "v0.4.130", latest: "v0.4.130", has_update: false, github_token_set: false };
+  }
+
   // ── 写操作兜底：成功但不落库 ──
   if (["POST", "PUT", "PATCH", "DELETE"].includes(m)) return { ok: true };
 
-  // ── 读兜底：集合类给 []，其余 {} ──
-  return /(\/(tasks|profiles|conversations|rules|history|projects|tokens|agents|servers|skills|tools|findings|intents)s?$)|s$/.test(
-    path,
-  )
-    ? []
-    : {};
+  // ── 读兜底：仅对确为纯数组契约的路径返回 []，避免以 s 结尾的对象契约被误判为 [] ──
+  const bareArrayPaths = new Set([
+    "/companies",
+    "/tokens/daily",
+    "/tokens/conversations",
+    "/exploration/frontier",
+    "/exploration/findings",
+    "/exploration/intents",
+  ]);
+  return bareArrayPaths.has(path) ? [] : {};
 }

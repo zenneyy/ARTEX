@@ -51,8 +51,8 @@ import { AssetInterceptRulesEditor } from "@/components/asset-intercept-rules-ed
 import {
   CreateTaskCredentialsSection,
   createInitialTwoAccountDrafts,
-  draftSlotToCredentialInput,
   type DraftCredentialSlot,
+  draftSlotToCredentialInput,
 } from "@/components/create-task-credentials";
 import { ExploitationModeSelector } from "@/components/exploitation-mode-selector";
 import { ProgramTaxonomySelector } from "@/components/program-taxonomy-selector";
@@ -109,13 +109,12 @@ import {
   FieldSet,
 } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Item, ItemActions, ItemContent, ItemDescription, ItemGroup, ItemMedia, ItemTitle } from "@/components/ui/item";
 import { Label } from "@/components/ui/label";
+import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { Slider } from "@/components/ui/slider";
 import {
   Sheet,
   SheetClose,
@@ -126,29 +125,37 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
+import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import {
   CAPABILITY_LEVEL_FINITE_MAX,
   CAPABILITY_LEVEL_UNLIMITED,
+  type CapabilityOverrides,
   capabilityLevelBadgeLabel,
   capabilityTierLabel,
+  DEFAULT_STEALTH_PRESETS,
   normalizeGlobalCapabilityLevel,
   normalizeTaskCapabilityLevel,
   resolveCapabilityProfile,
   type TaskStealthOverride,
 } from "@/lib/capability";
-import { applyExploitationModeToFlags, getExploitationModeMeta, resolveExploitationMode } from "@/lib/exploitation-mode";
+import {
+  applyExploitationModeToFlags,
+  getExploitationModeMeta,
+  resolveExploitationMode,
+} from "@/lib/exploitation-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { DEFAULT_PROGRAM_PROFILE_LIMITS, validateProgramProfileLimits } from "@/lib/program-profile";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
   AndroidLabConfig,
-  TaskAuthConfigInput,
   AssetInterceptRuleInput,
   ChatAttachment,
   CleanupJob,
@@ -163,11 +170,13 @@ import type {
   Task,
   TaskArchive,
   TaskArchiveState,
+  TaskAuthConfigInput,
   TaskCategory,
   TaskStatus,
   TaskTargetArtifactInput,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+
 import { BatchCreateDialog } from "./_components/batch-create-dialog";
 
 // fmtBytes renders a human file size for the upload manifest.
@@ -196,7 +205,6 @@ function appendUploads(desc: string, atts: ChatAttachment[]): string {
 // POLL_MS is the task-list refresh interval. Task state moves on the server (planner /
 // worker), so the list has to be pulled; 10s is plenty for status / 进度 / token 变化.
 const POLL_MS = 10_000;
-const MAX_SOURCE_TASKS = 8;
 
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
 function fmtTokens(n: number): string {
@@ -460,25 +468,11 @@ export default function TasksPage() {
 
   // 删除后的流量/LLM/文件清理由服务端队列完成；这里只轮询进行中的作业，
   // 让用户知道“任务已经消失，但磁盘上的重活还在跑”。
-  React.useEffect(() => {
-    let alive = true;
-    const tick = async () => {
-      try {
-        const res = await api.cleanupJobs(false);
-        if (alive) {
-          setCleanupJobs(res.jobs.filter((job) => job.state !== "done"));
-        }
-      } catch {
-        // 清理状态是辅助信息，探测失败不打扰用户。
-      }
-    };
-    void tick();
-    const timer = window.setInterval(tick, 5000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
+  const loadCleanupJobs = React.useCallback(async () => {
+    const res = await api.cleanupJobs(false);
+    setCleanupJobs(res.jobs.filter((job) => job.state !== "done"));
   }, []);
+  usePollingInterval(loadCleanupJobs, 5000, { immediate: true });
 
   React.useEffect(() => {
     let alive = true;
@@ -655,9 +649,9 @@ export default function TasksPage() {
   React.useEffect(() => {
     load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
   }, [load, loadCategories]);
+
+  usePollingInterval(load, POLL_MS);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
     lastRef.current = "";
@@ -689,13 +683,14 @@ export default function TasksPage() {
   // 重渲染整张表。
   const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
 
-  // tick every second so running tasks' 运行时长 counts up live.
-  React.useEffect(() => {
-    if (!hasRunning) return;
-    setNowSec(Math.floor(Date.now() / 1000));
-    const i = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(i);
-  }, [hasRunning]);
+  // tick every second so running tasks' 运行时长 counts up live (pauses when tab is hidden).
+  usePollingInterval(
+    () => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    },
+    hasRunning ? 1000 : null,
+    { immediate: true },
+  );
 
   const deleteTask = React.useCallback(
     async (id: string, options: DeleteTaskOptions) => {
@@ -902,15 +897,18 @@ export default function TasksPage() {
   const controlSelectedTasks = React.useCallback(
     async (action: "pause" | "resume", ids: string[]) => {
       if (ids.length === 0 || batchControlling) return;
-      if (ids.length > 100) {
-        toast.error("一次最多控制 100 个任务");
-        return;
-      }
       setBatchControlling(action);
       try {
-        const result = await api.controlTasksBatch(ids, action);
-        const succeeded = result.items.filter((item) => item.ok);
-        const failed = result.items.filter((item) => !item.ok);
+        const CHUNK = 100;
+        const succeeded: Array<{ id: string; queued?: boolean }> = [];
+        const failed: Array<{ id: string; error?: string }> = [];
+        for (let i = 0; i < ids.length; i += CHUNK) {
+          const result = await api.controlTasksBatch(ids.slice(i, i + CHUNK), action);
+          for (const item of result.items) {
+            if (item.ok) succeeded.push(item);
+            else failed.push(item);
+          }
+        }
         if (succeeded.length > 0) {
           toast.success(
             action === "pause"
@@ -936,23 +934,27 @@ export default function TasksPage() {
     [batchControlling, load],
   );
 
-  // 后端把整批分类写入放在一个事务里，所以失败项只可能是勾选后又被删掉的任务。
+  // 后端把整批分类写入放在一个事务里，超过 100 条自动分批提交。
   const moveSelectedTasksCategory = React.useCallback(
     async (categoryID?: number) => {
       const ids = [...selectedIds];
       if (ids.length === 0 || movingCategory) return;
-      if (ids.length > 100) {
-        toast.error("一次最多修改 100 个任务的分类");
-        return;
-      }
       setMovingCategory(true);
       try {
-        const result = await api.updateTasksCategory(ids, categoryID);
-        const succeeded = result.items.filter((item) => item.ok);
-        const failed = result.items.filter((item) => !item.ok);
-        const target = result.category?.name ?? "未分类";
+        const CHUNK = 100;
+        const succeeded: Array<{ id: string }> = [];
+        const failed: Array<{ id: string; error?: string }> = [];
+        let targetName = "未分类";
+        for (let i = 0; i < ids.length; i += CHUNK) {
+          const result = await api.updateTasksCategory(ids.slice(i, i + CHUNK), categoryID);
+          if (result.category?.name) targetName = result.category.name;
+          for (const item of result.items) {
+            if (item.ok) succeeded.push(item);
+            else failed.push(item);
+          }
+        }
         if (succeeded.length > 0) {
-          toast.success(`已将 ${succeeded.length} 个任务移动到「${target}」`);
+          toast.success(`已将 ${succeeded.length} 个任务移动到「${targetName}」`);
           setSelectedIds(new Set());
         }
         if (failed.length > 0) {
@@ -988,281 +990,279 @@ export default function TasksPage() {
 
   return (
     <>
-      {cleanupJobs.length > 0 && (
-        <CleanupBanner jobs={cleanupJobs} retrying={retryingCleanup} onRetry={retryCleanup} />
-      )}
+      {cleanupJobs.length > 0 && <CleanupBanner jobs={cleanupJobs} retrying={retryingCleanup} onRetry={retryCleanup} />}
       <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-4">
-      <TabsList className="mx-4 lg:mx-6">
-        <TabsTrigger value="current">当前任务</TabsTrigger>
-        <TabsTrigger value="archived">已归档</TabsTrigger>
-      </TabsList>
-      <TabsContent value="current">
-        <Card>
-          <CardContent className="flex flex-col gap-4 px-0 pt-6">
-            <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
-              <div className="relative w-full sm:max-w-xs">
-                <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  placeholder="搜索描述 / 目标 / ID"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  className="pl-8"
-                />
-                {query && (
-                  <button
-                    type="button"
-                    onClick={() => setQuery("")}
-                    aria-label="清除搜索"
-                    className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
-                  >
-                    <XIcon className="size-4" />
-                  </button>
-                )}
-              </div>
-              <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}>
-                <SelectTrigger className="w-36">
-                  <SelectValue placeholder="状态" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    <SelectItem value="all">全部状态</SelectItem>
-                    {STATUS_OPTIONS.map((s) => (
-                      <SelectItem key={s.value} value={s.value}>
-                        {s.label}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-              <Select value={categoryFilter} onValueChange={setCategoryFilter}>
-                <SelectTrigger className="w-40">
-                  <SelectValue placeholder="任务分类" />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectGroup>
-                    <SelectItem value="all">全部分类</SelectItem>
-                    <SelectItem value={UNCATEGORIZED_VALUE}>未分类</SelectItem>
-                    {categories.map((category) => (
-                      <SelectItem key={category.id} value={String(category.id)}>
-                        {category.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-              <span className="text-muted-foreground text-xs tabular-nums">
-                {filtered.length}/{tasks.length} 条
-              </span>
-              {selectedIds.size > 0 && (
-                <>
-                  <span className="text-xs tabular-nums">已选 {selectedIds.size} 个</span>
-                  <Button size="sm" variant="ghost" onClick={() => setSelectedIds(new Set())}>
-                    取消选择
-                  </Button>
-                  {pausableTaskIDs.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={batchControlling !== null}
-                      onClick={() => void controlSelectedTasks("pause", pausableTaskIDs)}
-                    >
-                      {batchControlling === "pause" ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <PauseIcon data-icon="inline-start" />
-                      )}
-                      暂停 {pausableTaskIDs.length}
-                    </Button>
-                  )}
-                  {resumableTaskIDs.length > 0 && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={batchControlling !== null}
-                      onClick={() => void controlSelectedTasks("resume", resumableTaskIDs)}
-                    >
-                      {batchControlling === "resume" ? (
-                        <Spinner data-icon="inline-start" />
-                      ) : (
-                        <PlayIcon data-icon="inline-start" />
-                      )}
-                      继续 {resumableTaskIDs.length}
-                    </Button>
-                  )}
-                  {archivableTaskIDs.length > 0 && (
-                    <ArchiveConfirmDialog
-                      count={archivableTaskIDs.length}
-                      onConfirm={archiveSelectedTasks}
-                      trigger={
-                        <Button size="sm" variant="outline">
-                          <ArchiveIcon data-icon="inline-start" />
-                          归档 {archivableTaskIDs.length}
-                        </Button>
-                      }
-                    />
-                  )}
-                  <MoveTasksCategoryDialog
-                    categories={categories}
-                    count={selectedIds.size}
-                    moving={movingCategory}
-                    onMove={moveSelectedTasksCategory}
+        <TabsList className="mx-4 lg:mx-6">
+          <TabsTrigger value="current">当前任务</TabsTrigger>
+          <TabsTrigger value="archived">已归档</TabsTrigger>
+        </TabsList>
+        <TabsContent value="current">
+          <Card>
+            <CardContent className="flex flex-col gap-4 px-0 pt-6">
+              <div className="flex flex-wrap items-center gap-2 px-4 lg:px-6">
+                <div className="relative w-full sm:max-w-xs">
+                  <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+                  <Input
+                    placeholder="搜索描述 / 目标 / ID"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    className="pl-8"
                   />
-                  <BulkDeleteTasksDialog ids={[...selectedIds]} onDelete={deleteTasks} />
-                </>
-              )}
-              <ConcurrencySettingsDialog />
-              <CategoryManagementSheet
-                categories={categories}
-                tasks={tasks}
-                onChanged={refreshCategoriesAndTasks}
-                onTaskMoved={applyTaskCategoryMove}
-              />
-              <BatchCreateDialog onCreated={refreshCategoriesAndTasks} />
-              <CreateTaskSheet
-                tasks={tasks}
-                categories={categories}
-                onCreated={refreshCategoriesAndTasks}
-                onCategoriesChanged={refreshCategoriesAndTasks}
-              />
-            </div>
+                  {query && (
+                    <button
+                      type="button"
+                      onClick={() => setQuery("")}
+                      aria-label="清除搜索"
+                      className="absolute top-1/2 right-2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+                    >
+                      <XIcon className="size-4" />
+                    </button>
+                  )}
+                </div>
+                <Select value={statusFilter} onValueChange={(v) => setStatusFilter(v as TaskStatus | "all")}>
+                  <SelectTrigger className="w-36">
+                    <SelectValue placeholder="状态" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="all">全部状态</SelectItem>
+                      {STATUS_OPTIONS.map((s) => (
+                        <SelectItem key={s.value} value={s.value}>
+                          {s.label}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <Select value={categoryFilter} onValueChange={setCategoryFilter}>
+                  <SelectTrigger className="w-40">
+                    <SelectValue placeholder="任务分类" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="all">全部分类</SelectItem>
+                      <SelectItem value={UNCATEGORIZED_VALUE}>未分类</SelectItem>
+                      {categories.map((category) => (
+                        <SelectItem key={category.id} value={String(category.id)}>
+                          {category.name}
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <span className="text-muted-foreground text-xs tabular-nums">
+                  {filtered.length}/{tasks.length} 条
+                </span>
+                {selectedIds.size > 0 && (
+                  <>
+                    <span className="text-xs tabular-nums">已选 {selectedIds.size} 个</span>
+                    <Button size="sm" variant="ghost" onClick={() => setSelectedIds(new Set())}>
+                      取消选择
+                    </Button>
+                    {pausableTaskIDs.length > 0 && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={batchControlling !== null}
+                        onClick={() => void controlSelectedTasks("pause", pausableTaskIDs)}
+                      >
+                        {batchControlling === "pause" ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <PauseIcon data-icon="inline-start" />
+                        )}
+                        暂停 {pausableTaskIDs.length}
+                      </Button>
+                    )}
+                    {resumableTaskIDs.length > 0 && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={batchControlling !== null}
+                        onClick={() => void controlSelectedTasks("resume", resumableTaskIDs)}
+                      >
+                        {batchControlling === "resume" ? (
+                          <Spinner data-icon="inline-start" />
+                        ) : (
+                          <PlayIcon data-icon="inline-start" />
+                        )}
+                        继续 {resumableTaskIDs.length}
+                      </Button>
+                    )}
+                    {archivableTaskIDs.length > 0 && (
+                      <ArchiveConfirmDialog
+                        count={archivableTaskIDs.length}
+                        onConfirm={archiveSelectedTasks}
+                        trigger={
+                          <Button size="sm" variant="outline">
+                            <ArchiveIcon data-icon="inline-start" />
+                            归档 {archivableTaskIDs.length}
+                          </Button>
+                        }
+                      />
+                    )}
+                    <MoveTasksCategoryDialog
+                      categories={categories}
+                      count={selectedIds.size}
+                      moving={movingCategory}
+                      onMove={moveSelectedTasksCategory}
+                    />
+                    <BulkDeleteTasksDialog ids={[...selectedIds]} onDelete={deleteTasks} />
+                  </>
+                )}
+                <ConcurrencySettingsDialog />
+                <CategoryManagementSheet
+                  categories={categories}
+                  tasks={tasks}
+                  onChanged={refreshCategoriesAndTasks}
+                  onTaskMoved={applyTaskCategoryMove}
+                />
+                <BatchCreateDialog onCreated={refreshCategoriesAndTasks} />
+                <CreateTaskSheet
+                  tasks={tasks}
+                  categories={categories}
+                  onCreated={refreshCategoriesAndTasks}
+                  onCategoriesChanged={refreshCategoriesAndTasks}
+                />
+              </div>
 
-            {tasks.length === 0 ? (
-              llmReady === false ? (
-                // 冷启动第一屏：没配 LLM 时空列表只会让人茫然——直接给出下一步。
-                <div className="mx-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center lg:mx-6">
-                  <p className="font-medium text-sm text-foreground">先配置 LLM 通道，再创建第一个任务</p>
-                  <p className="text-muted-foreground max-w-md text-sm">
-                    探索由 LLM 多 Agent 驱动：没有可用通道，任务创建后也无法推进。
-                    支持 Anthropic / OpenAI / 任意 OpenAI 兼容网关，建议配 ≥2 个通道开启轮询。
-                  </p>
-                  <Button asChild size="sm">
-                    <Link href="/system/llm">去配置 LLM</Link>
-                  </Button>
+              {tasks.length === 0 ? (
+                llmReady === false ? (
+                  // 冷启动第一屏：没配 LLM 时空列表只会让人茫然——直接给出下一步。
+                  <div className="mx-4 flex flex-col items-center justify-center gap-3 rounded-lg border border-dashed py-16 text-center lg:mx-6">
+                    <p className="font-medium text-sm text-foreground">先配置 LLM 通道，再创建第一个任务</p>
+                    <p className="text-muted-foreground max-w-md text-sm">
+                      探索由 LLM 多 Agent 驱动：没有可用通道，任务创建后也无法推进。 支持 Anthropic / OpenAI / 任意
+                      OpenAI 兼容网关，建议配 ≥2 个通道开启轮询。
+                    </p>
+                    <Button asChild size="sm">
+                      <Link href="/system/llm">去配置 LLM</Link>
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
+                    暂无任务，点击右上角「新建任务」开始。
+                  </div>
+                )
+              ) : filtered.length === 0 ? (
+                <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
+                  没有匹配的任务。
                 </div>
               ) : (
-                <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
-                  暂无任务，点击右上角「新建任务」开始。
-                </div>
-              )
-            ) : filtered.length === 0 ? (
-              <div className="mx-4 flex items-center justify-center rounded-lg border border-dashed py-20 text-muted-foreground text-sm lg:mx-6">
-                没有匹配的任务。
-              </div>
-            ) : (
-              <>
-                {/* 手机端（<md）卡片列表：表格 1624px 宽，在手机上只剩 ID/操作两列。
+                <>
+                  {/* 手机端（<md）卡片列表：表格 1624px 宽，在手机上只剩 ID/操作两列。
                     卡片把名称/状态/描述/目标进度/漏洞数/时长/Token/操作都放在一屏内。 */}
-                <div className="divide-y border-t md:hidden">
-                  {paginated.map((task) => (
-                    <TaskMobileCard
-                      key={task.id}
-                      task={task}
-                      nowSec={task.status === "running" ? nowSec : 0}
-                      onDelete={deleteTask}
-                      onControl={controlTask}
-                      onRestart={restartTask}
-                      onRename={renameTask}
-                      onTogglePinned={toggleTaskPinned}
-                      onArchive={queueTaskArchive}
-                      selected={selectedIds.has(task.id)}
-                      onSelectedChange={toggleSelected}
-                    />
-                  ))}
-                </div>
-                <Table className="hidden **:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4 md:table">
-                <TableHeader className="[&_tr]:border-t">
-                  <TableRow>
-                    <TableHead className="w-10">
-                      <Checkbox
-                        checked={headerChecked}
-                        onCheckedChange={(checked) => toggleSelectedPage(checked === true)}
-                        aria-label="选择本页全部任务"
+                  <div className="divide-y border-t md:hidden">
+                    {paginated.map((task) => (
+                      <TaskMobileCard
+                        key={task.id}
+                        task={task}
+                        nowSec={task.status === "running" ? nowSec : 0}
+                        onDelete={deleteTask}
+                        onControl={controlTask}
+                        onRestart={restartTask}
+                        onRename={renameTask}
+                        onTogglePinned={toggleTaskPinned}
+                        onArchive={queueTaskArchive}
+                        selected={selectedIds.has(task.id)}
+                        onSelectedChange={toggleSelected}
                       />
-                    </TableHead>
-                    <SortableTaskHead
-                      field="id"
-                      label="ID"
-                      activeField={sortField}
-                      direction={sortDirection}
-                      className="font-mono"
-                      onSort={sortTasksBy}
-                    />
-                    <TableHead>名称</TableHead>
-                    <TableHead>描述</TableHead>
-                    <TableHead>目标</TableHead>
-                    <SortableTaskHead
-                      field="status"
-                      label="状态"
-                      activeField={sortField}
-                      direction={sortDirection}
-                      onSort={sortTasksBy}
-                    />
-                    <TableHead className="text-center">目标进度</TableHead>
-                    <TableHead className="text-center" title="严重 / 高 / 中 / 低">
-                      漏洞 <span className="font-normal text-muted-foreground">严/高/中/低</span>
-                    </TableHead>
-                    <TableHead className="text-center">运行中 Worker</TableHead>
-                    <SortableTaskHead
-                      field="created"
-                      label="创建时间"
-                      activeField={sortField}
-                      direction={sortDirection}
-                      align="right"
-                      onSort={sortTasksBy}
-                    />
-                    <SortableTaskHead
-                      field="duration"
-                      label="运行时长"
-                      activeField={sortField}
-                      direction={sortDirection}
-                      align="right"
-                      onSort={sortTasksBy}
-                    />
-                    <TableHead className="text-right">Token</TableHead>
-                    <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
-                      操作
-                    </TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {paginated.map((task) => (
-                    <TaskRow
-                      key={task.id}
-                      task={task}
-                      // running 任务才吃 nowSec;其余行传 0 —— props 不变,memo 就能拦下每秒 tick
-                      // 带来的整表重渲染,只让在跑的那几行走时长。
-                      nowSec={task.status === "running" ? nowSec : 0}
-                      onDelete={deleteTask}
-                      onControl={controlTask}
-                      onRestart={restartTask}
-                      onRename={renameTask}
-                      onTogglePinned={toggleTaskPinned}
-                      onArchive={queueTaskArchive}
-                      selected={selectedIds.has(task.id)}
-                      onSelectedChange={toggleSelected}
-                    />
-                  ))}
-                </TableBody>
-              </Table>
-              </>
-            )}
-            <TablePagination
-              page={page}
-              pageSize={pageSize}
-              total={filtered.length}
-              onPageChange={setPage}
-              onPageSizeChange={(nextPageSize) => {
-                setPageSize(nextPageSize);
-                setPage(1);
-              }}
-            />
-          </CardContent>
-        </Card>
-      </TabsContent>
-      <TabsContent value="archived">
-        <TaskArchivesPanel onChanged={load} />
-      </TabsContent>
-    </Tabs>
+                    ))}
+                  </div>
+                  <Table className="hidden **:data-[slot='table-cell']:px-4 **:data-[slot='table-head']:px-4 md:table">
+                    <TableHeader className="[&_tr]:border-t">
+                      <TableRow>
+                        <TableHead className="w-10">
+                          <Checkbox
+                            checked={headerChecked}
+                            onCheckedChange={(checked) => toggleSelectedPage(checked === true)}
+                            aria-label="选择本页全部任务"
+                          />
+                        </TableHead>
+                        <SortableTaskHead
+                          field="id"
+                          label="ID"
+                          activeField={sortField}
+                          direction={sortDirection}
+                          className="font-mono"
+                          onSort={sortTasksBy}
+                        />
+                        <TableHead>名称</TableHead>
+                        <TableHead>描述</TableHead>
+                        <TableHead>目标</TableHead>
+                        <SortableTaskHead
+                          field="status"
+                          label="状态"
+                          activeField={sortField}
+                          direction={sortDirection}
+                          onSort={sortTasksBy}
+                        />
+                        <TableHead className="text-center">目标进度</TableHead>
+                        <TableHead className="text-center" title="严重 / 高 / 中 / 低">
+                          漏洞 <span className="font-normal text-muted-foreground">严/高/中/低</span>
+                        </TableHead>
+                        <TableHead className="text-center">运行中 Worker</TableHead>
+                        <SortableTaskHead
+                          field="created"
+                          label="创建时间"
+                          activeField={sortField}
+                          direction={sortDirection}
+                          align="right"
+                          onSort={sortTasksBy}
+                        />
+                        <SortableTaskHead
+                          field="duration"
+                          label="运行时长"
+                          activeField={sortField}
+                          direction={sortDirection}
+                          align="right"
+                          onSort={sortTasksBy}
+                        />
+                        <TableHead className="text-right">Token</TableHead>
+                        <TableHead className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))]">
+                          操作
+                        </TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {paginated.map((task) => (
+                        <TaskRow
+                          key={task.id}
+                          task={task}
+                          // running 任务才吃 nowSec;其余行传 0 —— props 不变,memo 就能拦下每秒 tick
+                          // 带来的整表重渲染,只让在跑的那几行走时长。
+                          nowSec={task.status === "running" ? nowSec : 0}
+                          onDelete={deleteTask}
+                          onControl={controlTask}
+                          onRestart={restartTask}
+                          onRename={renameTask}
+                          onTogglePinned={toggleTaskPinned}
+                          onArchive={queueTaskArchive}
+                          selected={selectedIds.has(task.id)}
+                          onSelectedChange={toggleSelected}
+                        />
+                      ))}
+                    </TableBody>
+                  </Table>
+                </>
+              )}
+              <TablePagination
+                page={page}
+                pageSize={pageSize}
+                total={filtered.length}
+                onPageChange={setPage}
+                onPageSizeChange={(nextPageSize) => {
+                  setPageSize(nextPageSize);
+                  setPage(1);
+                }}
+              />
+            </CardContent>
+          </Card>
+        </TabsContent>
+        <TabsContent value="archived">
+          <TaskArchivesPanel onChanged={load} />
+        </TabsContent>
+      </Tabs>
     </>
   );
 }
@@ -1466,18 +1466,14 @@ const TaskRow = React.memo(function TaskRow({
           <div className="flex flex-wrap items-center gap-1">
             <StatusBadge domain="task" value={task.status} dot />
             {task.peak_hold && (
-              <Badge
-                variant="secondary"
-                className="h-4 px-1 text-[10px]"
-                title="峰谷价高峰期自动暂停，低谷期自动恢复"
-              >
+              <Badge variant="secondary" className="h-4 px-1 text-[10px]" title="峰谷价高峰期自动暂停，低谷期自动恢复">
                 峰谷暂停
               </Badge>
             )}
           </div>
           {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
           (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ||
-          Boolean(task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
+          (task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
             <div className="flex flex-wrap items-center gap-1">
               {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
                 <Badge
@@ -1494,16 +1490,16 @@ const TaskRow = React.memo(function TaskRow({
                   Stealth:{task.effective_stealth_mode}
                 </Badge>
               )}
-              {task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run) ? (
-                (() => {
-                  const meta = getExploitationModeMeta(resolveExploitationMode(task.program_profile));
-                  return (
-                    <Badge variant={meta.badgeVariant} className="h-4 px-1 text-[10px]">
-                      {meta.shortLabel}
-                    </Badge>
-                  );
-                })()
-              ) : null}
+              {task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)
+                ? (() => {
+                    const meta = getExploitationModeMeta(resolveExploitationMode(task.program_profile));
+                    return (
+                      <Badge variant={meta.badgeVariant} className="h-4 px-1 text-[10px]">
+                        {meta.shortLabel}
+                      </Badge>
+                    );
+                  })()
+                : null}
             </div>
           ) : null}
         </div>
@@ -1520,9 +1516,7 @@ const TaskRow = React.memo(function TaskRow({
           const f = task.findings;
           const total = f ? f.critical + f.high + f.medium + f.low : 0;
           if (!f || total === 0) return <span className="text-muted-foreground">0</span>;
-          const seg = (n: number, cls: string) => (
-            <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>
-          );
+          const seg = (n: number, cls: string) => <span className={n > 0 ? cls : "text-muted-foreground"}>{n}</span>;
           return (
             <span className="whitespace-nowrap font-medium" title="严重 / 高 / 中 / 低">
               {seg(f.critical, "text-rose-600 dark:text-rose-400")}
@@ -1671,10 +1665,17 @@ function TaskMobileCard({
           </div>
           {(typeof task.effective_capability_level === "number" && task.effective_capability_level > 0) ||
           (task.effective_stealth_mode && task.effective_stealth_mode !== "off") ||
-          Boolean(task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
+          (task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)) ? (
             <div className="flex flex-wrap justify-end gap-1">
               {typeof task.effective_capability_level === "number" && task.effective_capability_level > 0 && (
-                <Badge variant={task.is_unlimited || task.effective_capability_level === CAPABILITY_LEVEL_UNLIMITED ? "destructive" : "outline"} className="h-4 px-1 font-mono text-[10px]">
+                <Badge
+                  variant={
+                    task.is_unlimited || task.effective_capability_level === CAPABILITY_LEVEL_UNLIMITED
+                      ? "destructive"
+                      : "outline"
+                  }
+                  className="h-4 px-1 font-mono text-[10px]"
+                >
                   {capabilityLevelBadgeLabel(task.effective_capability_level, task.capability_tier, task.is_unlimited)}
                 </Badge>
               )}
@@ -1683,16 +1684,16 @@ function TaskMobileCard({
                   Stealth:{task.effective_stealth_mode}
                 </Badge>
               )}
-              {task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run) ? (
-                (() => {
-                  const meta = getExploitationModeMeta(resolveExploitationMode(task.program_profile));
-                  return (
-                    <Badge variant={meta.badgeVariant} className="h-4 px-1 text-[10px]">
-                      {meta.shortLabel}
-                    </Badge>
-                  );
-                })()
-              ) : null}
+              {task.program_profile && (task.program_profile.exploitation_mode || task.program_profile.dry_run)
+                ? (() => {
+                    const meta = getExploitationModeMeta(resolveExploitationMode(task.program_profile));
+                    return (
+                      <Badge variant={meta.badgeVariant} className="h-4 px-1 text-[10px]">
+                        {meta.shortLabel}
+                      </Badge>
+                    );
+                  })()
+                : null}
             </div>
           ) : null}
         </div>
@@ -1709,7 +1710,9 @@ function TaskMobileCard({
         <span className="text-muted-foreground">
           目标{" "}
           <span className="text-foreground tabular-nums">
-            {typeof task.goals_total === "number" && task.goals_total > 0 ? `${task.goals_met}/${task.goals_total}` : "—"}
+            {typeof task.goals_total === "number" && task.goals_total > 0
+              ? `${task.goals_met}/${task.goals_total}`
+              : "—"}
           </span>
         </span>
         <span className="text-muted-foreground">
@@ -1761,13 +1764,7 @@ function TaskMobileCard({
 // TaskRestartAction 是超时任务的「重新启动」入口（issue #110）。仅 timeout 状态
 // 渲染（调用方已按状态挂载）。AlertDialog 二次确认：重启会把任务复位为 running
 // 继续探索，图谱/发现保留，但超时预算从头再算——值得让用户停一秒。
-function TaskRestartAction({
-  task,
-  onRestart,
-}: {
-  task: Task;
-  onRestart: (id: string) => Promise<void>;
-}) {
+function TaskRestartAction({ task, onRestart }: { task: Task; onRestart: (id: string) => Promise<void> }) {
   const [open, setOpen] = React.useState(false);
   const [pending, setPending] = React.useState(false);
   return (
@@ -1815,7 +1812,8 @@ function TaskRestartAction({
   );
 }
 
-function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task, name: string) => Promise<void> }) {  const [editing, setEditing] = React.useState(false);
+function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task, name: string) => Promise<void> }) {
+  const [editing, setEditing] = React.useState(false);
   const [name, setName] = React.useState(task.name ?? "");
   const [saving, setSaving] = React.useState(false);
   const inputRef = React.useRef<HTMLInputElement>(null);
@@ -1965,11 +1963,7 @@ function TaskControlButton({
   const [pending, setPending] = React.useState(false);
   const action = taskControlAction(task);
   const label =
-    action === "resume"
-      ? "继续任务"
-      : task.peak_hold && !task.paused
-        ? "峰谷暂停中（点击锁定手动暂停）"
-        : "暂停任务";
+    action === "resume" ? "继续任务" : task.peak_hold && !task.paused ? "峰谷暂停中（点击锁定手动暂停）" : "暂停任务";
   return (
     <Button
       size="icon"
@@ -2218,11 +2212,7 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
     }
   }, [onChanged, page, pageSize, query, stateFilter]);
 
-  React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 2_000);
-    return () => clearInterval(timer);
-  }, [load]);
+  usePollingInterval(load, 2_000, { immediate: true });
 
   const selectable = React.useMemo(
     () => archives.filter((archive) => !ARCHIVE_PROCESSING_STATES.has(archive.state)),
@@ -2907,11 +2897,6 @@ function SourceTaskPicker({
 }) {
   const tasksByID = React.useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
   const taskIDs = React.useMemo(() => tasks.map((task) => task.id), [tasks]);
-  const atLimit = value.length >= MAX_SOURCE_TASKS;
-
-  const handleValueChange = (next: string[]) => {
-    onValueChange(next.slice(0, MAX_SOURCE_TASKS));
-  };
 
   return (
     <Combobox
@@ -2922,7 +2907,7 @@ function SourceTaskPicker({
       }}
       multiple
       value={value}
-      onValueChange={handleValueChange}
+      onValueChange={onValueChange}
     >
       <ComboboxChips>
         <ComboboxValue>
@@ -2930,11 +2915,7 @@ function SourceTaskPicker({
             <ComboboxChip key={taskID}>#{taskID}</ComboboxChip>
           ))}
         </ComboboxValue>
-        <ComboboxChipsInput
-          id="source-tasks"
-          placeholder={atLimit ? `最多关联 ${MAX_SOURCE_TASKS} 个任务` : "搜索任务 ID、描述或目标"}
-          disabled={atLimit}
-        />
+        <ComboboxChipsInput id="source-tasks" placeholder="搜索任务 ID、描述或目标（支持多选）" />
       </ComboboxChips>
       <ComboboxContent portalContainer={portalContainer}>
         <ComboboxEmpty>没有匹配的任务</ComboboxEmpty>
@@ -2942,7 +2923,7 @@ function SourceTaskPicker({
           {(taskID) => {
             const task = tasksByID.get(taskID);
             return (
-              <ComboboxItem key={taskID} value={taskID} disabled={atLimit && !value.includes(taskID)}>
+              <ComboboxItem key={taskID} value={taskID}>
                 <div className="flex min-w-0 flex-1 items-center gap-2">
                   <div className="min-w-0 flex-1">
                     <p className="truncate font-medium text-sm">
@@ -3650,6 +3631,12 @@ function CreateTaskSheet({
   const [capChoice, setCapChoice] = React.useState<"inherit" | "slider" | "finite_max" | "unlimited">("inherit");
   const [capLevel, setCapLevel] = React.useState(20);
   const [stealthOverride, setStealthOverride] = React.useState<TaskStealthOverride>("inherit");
+  const [stealthMaxConcurrent, setStealthMaxConcurrent] = React.useState("");
+  const [stealthMaxRps, setStealthMaxRps] = React.useState("");
+  const [stealthJitterPct, setStealthJitterPct] = React.useState("");
+  const [stealthBackoffMinMs, setStealthBackoffMinMs] = React.useState("");
+  const [stealthBackoffMaxMs, setStealthBackoffMaxMs] = React.useState("");
+  const [stealthSuppressBrute, setStealthSuppressBrute] = React.useState(false);
   // 方式1 文件上传:建任务前把文件暂存到 drafts/<draftId>/uploads/,拿回绝对路径追加进描述。
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
@@ -3698,9 +3685,7 @@ function CreateTaskSheet({
       .then((res) => {
         const list = res.engines ?? [];
         setExtEngines(list);
-        setExtSelectedEngines((prev) =>
-          prev.length > 0 ? prev : (res.available_engines ?? []).slice(),
-        );
+        setExtSelectedEngines((prev) => (prev.length > 0 ? prev : (res.available_engines ?? []).slice()));
       })
       .catch(() => setExtEngines([]));
   }, [open]);
@@ -3789,36 +3774,35 @@ function CreateTaskSheet({
       return;
     }
     if (profiles.length === 0) {
-      // 冷启动防呆（体检 O1）：零 LLM 通道的任务必死——在创建前拦下并给出路。
-      toast.error("尚未配置任何 LLM 通道——请先到「系统 → LLM」添加并设为激活，否则任务无法推进", { duration: 8000 });
-      return;
-    }
-    if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {
-      toast.error(`最多关联 ${MAX_SOURCE_TASKS} 个来源任务`);
-      return;
+      toast.warning("当前未检测到 LLM 通道，已先创建任务（运行前请到「系统 → LLM」配置并激活通道）", {
+        duration: 6000,
+      });
     }
     if (Boolean(progWindowStart.trim()) !== Boolean(progWindowEnd.trim())) {
       toast.error("Program 时间窗需同时填写开始和结束时间，或两者都留空");
       setProgExpanded(true);
       return;
     }
-    const rpsNum = progRPS.trim() === "" ? 0 : Number(progRPS);
-    if (progRPS.trim() !== "" && (Number.isNaN(rpsNum) || rpsNum < 0 || rpsNum > 1000)) {
-      toast.error("Program RPS 须在 0–1000 之间");
+    const limitsCheck = validateProgramProfileLimits(
+      { rps: progRPS, maxConcurrent: progMaxConcurrent },
+      DEFAULT_PROGRAM_PROFILE_LIMITS,
+    );
+    if (!limitsCheck.ok) {
+      toast.error(limitsCheck.error ?? "Program 限速参数无效");
       setProgExpanded(true);
       return;
     }
-    const maxConcNum = progMaxConcurrent.trim() === "" ? 0 : Number(progMaxConcurrent);
-    if (progMaxConcurrent.trim() !== "" && (Number.isNaN(maxConcNum) || maxConcNum < 0 || maxConcNum > 100)) {
-      toast.error("最大并发数须在 0–100 之间");
-      setProgExpanded(true);
-      return;
-    }
+    const rpsNum = limitsCheck.rps;
+    const maxConcNum = limitsCheck.maxConcurrent;
     setCreating(true);
     try {
       const timeoutSec = Math.max(0, Math.floor(Number(timeoutMin) || 0)) * 60;
-      const heartbeatSec = Math.max(10, Math.floor(Number(heartbeatMin) || 10)) * 60; // 下限 10min，与后端归一一致
-      const splitLines = (raw: string) => raw.split(/\r?\n|,/).map((s) => s.trim()).filter(Boolean);
+      const heartbeatSec = Math.max(1, Math.floor(Number(heartbeatMin) || 10)) * 60;
+      const splitLines = (raw: string) =>
+        raw
+          .split(/\r?\n|,/)
+          .map((s) => s.trim())
+          .filter(Boolean);
       const optProfile: ProgramProfile = {
         ...(progPlatform.trim() ? { platform: progPlatform.trim() } : {}),
         ...(progHandle.trim() ? { handle: progHandle.trim() } : {}),
@@ -3837,15 +3821,17 @@ function CreateTaskSheet({
         ...(rpsNum > 0 ? { rps: rpsNum } : {}),
         ...(maxConcNum > 0 ? { max_concurrent: Math.floor(maxConcNum) } : {}),
         ...(progWindowStart.trim() && progWindowEnd.trim()
-          ? { window_start: progWindowStart.trim(), window_end: progWindowEnd.trim(), ...(progTimezone.trim() ? { timezone: progTimezone.trim() } : {}) }
+          ? {
+              window_start: progWindowStart.trim(),
+              window_end: progWindowEnd.trim(),
+              ...(progTimezone.trim() ? { timezone: progTimezone.trim() } : {}),
+            }
           : progTimezone.trim()
             ? { timezone: progTimezone.trim() }
             : {}),
       };
       const hasOptProfile = Object.keys(optProfile).length > 0;
-      const enabledCreds = credSlots
-        .filter((s) => s.enabled)
-        .map((s) => draftSlotToCredentialInput(s));
+      const enabledCreds = credSlots.filter((s) => s.enabled).map((s) => draftSlotToCredentialInput(s));
       const targetArtifacts: TaskTargetArtifactInput[] = [];
       if (androidEnabled || androidApkPath.trim() || androidApkUrl.trim() || androidPackage.trim()) {
         if (androidApkPath.trim() || androidApkUrl.trim() || androidPackage.trim()) {
@@ -3867,6 +3853,19 @@ function CreateTaskSheet({
             browser_engines: extSelectedEngines.length ? extSelectedEngines : undefined,
           });
         }
+      }
+      const capOverrides: CapabilityOverrides = {};
+      if (stealthOverride !== "inherit" && stealthOverride !== "off") {
+        if (stealthMaxConcurrent.trim() !== "")
+          capOverrides.stealth_max_concurrent = Math.max(0, Math.round(Number(stealthMaxConcurrent) || 0));
+        if (stealthMaxRps.trim() !== "") capOverrides.stealth_max_rps = Math.max(0, Number(stealthMaxRps) || 0);
+        if (stealthJitterPct.trim() !== "")
+          capOverrides.stealth_jitter_pct = Math.max(0, Math.min(100, Math.round(Number(stealthJitterPct) || 0)));
+        if (stealthBackoffMinMs.trim() !== "")
+          capOverrides.stealth_backoff_min_ms = Math.max(0, Math.round(Number(stealthBackoffMinMs) || 0));
+        if (stealthBackoffMaxMs.trim() !== "")
+          capOverrides.stealth_backoff_max_ms = Math.max(0, Math.round(Number(stealthBackoffMaxMs) || 0));
+        capOverrides.stealth_suppress_brute = stealthSuppressBrute;
       }
       await api.createTask({
         name: name.trim(),
@@ -3898,6 +3897,7 @@ function CreateTaskSheet({
               : capChoice === "unlimited"
                 ? CAPABILITY_LEVEL_UNLIMITED
                 : normalizeTaskCapabilityLevel(capLevel),
+        capabilityOverrides: Object.keys(capOverrides).length > 0 ? capOverrides : undefined,
         stealthMode: stealthOverride,
       });
       toast.success("任务已创建");
@@ -4067,13 +4067,12 @@ function CreateTaskSheet({
             </div>
 
             {/* 可组合多平面目标产物（Web + Android APK/URL/真机 + Chrome/Edge/Firefox 扩展） */}
-            <Collapsible
-              open={artifactsExpanded}
-              onOpenChange={setArtifactsExpanded}
-              className="rounded-md border p-3"
-            >
+            <Collapsible open={artifactsExpanded} onOpenChange={setArtifactsExpanded} className="rounded-md border p-3">
               <CollapsibleTrigger asChild>
-                <button type="button" className="flex w-full items-center justify-between text-left text-sm font-medium">
+                <button
+                  type="button"
+                  className="flex w-full items-center justify-between text-left text-sm font-medium"
+                >
                   <span className="flex items-center gap-2">
                     <SmartphoneIcon className="size-4 text-emerald-500" />
                     <PuzzleIcon className="size-4 text-violet-500" />
@@ -4093,12 +4092,20 @@ function CreateTaskSheet({
                       Android 目标（APK / XAPK / 直链 URL / Play Store / 包名）
                     </label>
                     <div className="flex items-center gap-1.5 text-[11px]">
-                      <Badge variant={androidLabCfg?.enabled ? "secondary" : "outline"} className="font-mono text-[10px]">
+                      <Badge
+                        variant={androidLabCfg?.enabled ? "secondary" : "outline"}
+                        className="font-mono text-[10px]"
+                      >
                         {androidLabCfg?.enabled
                           ? `${androidLabCfg.device_kind === "physical" ? "真机" : androidLabCfg.device_mode} · ${androidLabCfg.serial || "auto"}`
                           : "Android 未同步"}
                       </Badge>
-                      <Link href="/function/android-lab" target="_blank" rel="noreferrer" className="text-primary underline">
+                      <Link
+                        href="/function/android-lab"
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-primary underline"
+                      >
                         连接真机/AVD
                       </Link>
                     </div>
@@ -4163,7 +4170,11 @@ function CreateTaskSheet({
                       浏览器扩展目标（.crx / .xpi / .zip / Chrome·Edge·Firefox 商店链接）
                     </label>
                     <Badge variant="outline" className="font-mono text-[10px]">
-                      已探测引擎: {extEngines.filter((e) => e.available).map((e) => e.engine).join(", ") || "探测中..."}
+                      已探测引擎:{" "}
+                      {extEngines
+                        .filter((e) => e.available)
+                        .map((e) => e.engine)
+                        .join(", ") || "探测中..."}
                     </Badge>
                   </div>
                   {extEnabled && (
@@ -4201,7 +4212,9 @@ function CreateTaskSheet({
                       />
                       {extEngines.length > 0 && (
                         <div className="space-y-1">
-                          <span className="text-muted-foreground text-xs">动态探测到的浏览器测试矩阵（自动跳过未安装引擎）：</span>
+                          <span className="text-muted-foreground text-xs">
+                            动态探测到的浏览器测试矩阵（自动跳过未安装引擎）：
+                          </span>
                           <div className="flex flex-wrap gap-2">
                             {extEngines.map((eng) => {
                               const checked = extSelectedEngines.includes(eng.engine);
@@ -4219,12 +4232,16 @@ function CreateTaskSheet({
                                     checked={checked && eng.available}
                                     onCheckedChange={(v) => {
                                       setExtSelectedEngines((prev) =>
-                                        v ? Array.from(new Set([...prev, eng.engine])) : prev.filter((x) => x !== eng.engine),
+                                        v
+                                          ? Array.from(new Set([...prev, eng.engine]))
+                                          : prev.filter((x) => x !== eng.engine),
                                       );
                                     }}
                                   />
                                   <span className="font-mono">{eng.engine}</span>
-                                  {!eng.available && <span className="text-[10px] text-muted-foreground">(未安装)</span>}
+                                  {!eng.available && (
+                                    <span className="text-[10px] text-muted-foreground">(未安装)</span>
+                                  )}
                                 </label>
                               );
                             })}
@@ -4245,8 +4262,7 @@ function CreateTaskSheet({
                 portalContainer={sheetContentRef}
               />
               <FieldDescription>
-                最多关联 {MAX_SOURCE_TASKS}{" "}
-                个任务。实时只读继承所选任务的持久化黑板、资产范围及相关流量；新任务写入独立黑板。
+                实时只读继承所选任务的持久化黑板、资产范围及相关流量；新任务写入独立黑板。
               </FieldDescription>
             </Field>
             <Field>
@@ -4289,9 +4305,7 @@ function CreateTaskSheet({
                       </NativeSelect>
                       <NativeSelect
                         value={authCfg.content_type}
-                        onChange={(e) =>
-                          setAuthCfg((c) => ({ ...c, content_type: e.target.value as "json" | "form" }))
-                        }
+                        onChange={(e) => setAuthCfg((c) => ({ ...c, content_type: e.target.value as "json" | "form" }))}
                       >
                         <NativeSelectOption value="json">JSON</NativeSelectOption>
                         <NativeSelectOption value="form">表单</NativeSelectOption>
@@ -4390,7 +4404,7 @@ function CreateTaskSheet({
                   <Input
                     id="heartbeat-min"
                     type="number"
-                    min={10}
+                    min={1}
                     className="w-40"
                     placeholder="默认 10"
                     value={heartbeatMin}
@@ -4398,7 +4412,7 @@ function CreateTaskSheet({
                   />
                   <p className="text-muted-foreground text-xs">
                     距上轮规划结束/任务开始满该时长且期间无触发，自动触发一轮规划（兜底卡死 + 唤醒去监督在跑的
-                    worker）。下限 10 分钟。
+                    worker）。下限 1 分钟。
                   </p>
                 </div>
                 <div className="grid gap-2">
@@ -4432,13 +4446,16 @@ function CreateTaskSheet({
                 <div className="grid gap-2 rounded-md border p-3">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <Label className="text-sm font-medium">闭环能力等级（可选覆盖）</Label>
-                    <Select value={capChoice} onValueChange={(v) => setCapChoice(v as "inherit" | "slider" | "finite_max" | "unlimited")}>
+                    <Select
+                      value={capChoice}
+                      onValueChange={(v) => setCapChoice(v as "inherit" | "slider" | "finite_max" | "unlimited")}
+                    >
                       <SelectTrigger className="h-8 w-56 text-xs">
                         <SelectValue />
                       </SelectTrigger>
                       <SelectContent>
                         <SelectItem value="inherit">继承全局设置（默认）</SelectItem>
-                        <SelectItem value="slider">自定义等级（1–20 滑块）</SelectItem>
+                        <SelectItem value="slider">自定义等级（1–22 数值 / 滑块）</SelectItem>
                         <SelectItem value="finite_max">Lv.21 · Finite Max（超高上限 + 防护）</SelectItem>
                         <SelectItem value="unlimited">Lv.22 · ∞ Unlimited（无限制收敛 + 双平面防护）</SelectItem>
                       </SelectContent>
@@ -4446,24 +4463,49 @@ function CreateTaskSheet({
                   </div>
                   {capChoice === "slider" && (
                     <div className="space-y-1.5">
-                      <div className="flex items-center justify-between text-xs">
+                      <div className="flex items-center justify-between gap-2 text-xs">
                         <span>单任务能力等级</span>
-                        <span className="font-mono text-muted-foreground">
-                          Lv.{capLevel} · {capabilityTierLabel(resolveCapabilityProfile(capLevel).tier)}
-                        </span>
+                        <div className="flex items-center gap-2">
+                          <span className="font-mono text-muted-foreground">
+                            {capabilityTierLabel(resolveCapabilityProfile(capLevel).tier)}
+                          </span>
+                          <Input
+                            type="number"
+                            min={1}
+                            max={22}
+                            className="h-7 w-16 font-mono text-xs"
+                            value={capLevel}
+                            onChange={(e) => setCapLevel(normalizeGlobalCapabilityLevel(Number(e.target.value) || 20))}
+                          />
+                        </div>
                       </div>
                       <Slider
                         min={1}
-                        max={20}
+                        max={22}
                         step={1}
                         value={[capLevel]}
-                        onValueChange={(v) => setCapLevel(Math.min(20, normalizeGlobalCapabilityLevel(v[0] ?? 20)))}
+                        onValueChange={(v) => setCapLevel(normalizeGlobalCapabilityLevel(v[0] ?? 20))}
                       />
                     </div>
                   )}
                   <div className="grid gap-1.5 pt-1">
                     <Label className="text-xs text-muted-foreground">Stealth Mode（正交隐蔽调速）</Label>
-                    <Select value={stealthOverride} onValueChange={(v) => setStealthOverride(v as TaskStealthOverride)}>
+                    <Select
+                      value={stealthOverride}
+                      onValueChange={(v) => {
+                        const next = v as TaskStealthOverride;
+                        setStealthOverride(next);
+                        if (next === "balanced" || next === "strict") {
+                          const p = DEFAULT_STEALTH_PRESETS[next];
+                          setStealthMaxConcurrent(String(p.max_concurrent));
+                          setStealthMaxRps(String(p.max_rps));
+                          setStealthJitterPct(String(p.jitter_pct));
+                          setStealthBackoffMinMs(String(p.backoff_min_ms));
+                          setStealthBackoffMaxMs(String(p.backoff_max_ms));
+                          setStealthSuppressBrute(p.suppress_brute);
+                        }
+                      }}
+                    >
                       <SelectTrigger className="h-8 text-xs">
                         <SelectValue />
                       </SelectTrigger>
@@ -4474,6 +4516,59 @@ function CreateTaskSheet({
                         <SelectItem value="strict">Strict（单并发 · 0.5 RPS · 50% 抖动 · 低噪）</SelectItem>
                       </SelectContent>
                     </Select>
+                    {stealthOverride !== "inherit" && stealthOverride !== "off" && (
+                      <div className="grid grid-cols-3 gap-2 rounded border bg-muted/20 p-2 text-xs">
+                        <Input
+                          type="number"
+                          min={0}
+                          className="h-7 text-xs"
+                          value={stealthMaxConcurrent}
+                          onChange={(e) => setStealthMaxConcurrent(e.target.value)}
+                          placeholder="并发 (0=不限)"
+                        />
+                        <Input
+                          type="number"
+                          min={0}
+                          step="0.1"
+                          className="h-7 text-xs"
+                          value={stealthMaxRps}
+                          onChange={(e) => setStealthMaxRps(e.target.value)}
+                          placeholder="RPS (0=不限)"
+                        />
+                        <Input
+                          type="number"
+                          min={0}
+                          max={100}
+                          className="h-7 text-xs"
+                          value={stealthJitterPct}
+                          onChange={(e) => setStealthJitterPct(e.target.value)}
+                          placeholder="抖动 %"
+                        />
+                        <Input
+                          type="number"
+                          min={0}
+                          className="h-7 text-xs"
+                          value={stealthBackoffMinMs}
+                          onChange={(e) => setStealthBackoffMinMs(e.target.value)}
+                          placeholder="最小退避 ms"
+                        />
+                        <Input
+                          type="number"
+                          min={0}
+                          className="h-7 text-xs"
+                          value={stealthBackoffMaxMs}
+                          onChange={(e) => setStealthBackoffMaxMs(e.target.value)}
+                          placeholder="最大退避 ms"
+                        />
+                        <label className="flex items-center gap-1.5 text-[11px]">
+                          <Checkbox
+                            checked={stealthSuppressBrute}
+                            onCheckedChange={(c) => setStealthSuppressBrute(!!c)}
+                          />
+                          抑制爆破
+                        </label>
+                      </div>
+                    )}
                   </div>
                 </div>
               </CollapsibleContent>
@@ -4518,25 +4613,80 @@ function CreateTaskSheet({
 
             <Collapsible open={progExpanded} onOpenChange={setProgExpanded} className="rounded-md border p-3">
               <CollapsibleTrigger asChild>
-                <button type="button" className="flex w-full items-center justify-between text-left text-sm font-medium">
+                <button
+                  type="button"
+                  className="flex w-full items-center justify-between text-left text-sm font-medium"
+                >
                   <span>Program 速率、域名白黑名单与时间窗（高级，可选）</span>
                   <span className="text-muted-foreground text-xs">{progExpanded ? "收起" : "展开"}</span>
                 </button>
               </CollapsibleTrigger>
               <CollapsibleContent className="mt-3 space-y-3">
                 <div className="grid gap-2 sm:grid-cols-3">
-                  <Input value={progHandle} onChange={(e) => setProgHandle(e.target.value)} placeholder="Handle (X-Bug-Bounty)" />
-                  <Input type="number" min={0} max={100} step="0.5" value={progRPS} onChange={(e) => setProgRPS(e.target.value)} placeholder="RPS 上限 (0=不限)" />
-                  <Input type="number" min={0} max={32} value={progMaxConcurrent} onChange={(e) => setProgMaxConcurrent(e.target.value)} placeholder="最大并发 (0=不限)" />
+                  <Input
+                    value={progHandle}
+                    onChange={(e) => setProgHandle(e.target.value)}
+                    placeholder="Handle (X-Bug-Bounty)"
+                  />
+                  <Input
+                    type="number"
+                    min={0}
+                    max={DEFAULT_PROGRAM_PROFILE_LIMITS.maxRPS > 0 ? DEFAULT_PROGRAM_PROFILE_LIMITS.maxRPS : undefined}
+                    step="0.5"
+                    value={progRPS}
+                    onChange={(e) => setProgRPS(e.target.value)}
+                    placeholder="RPS 上限 (0=不限)"
+                  />
+                  <Input
+                    type="number"
+                    min={0}
+                    max={
+                      DEFAULT_PROGRAM_PROFILE_LIMITS.maxConcurrent > 0
+                        ? DEFAULT_PROGRAM_PROFILE_LIMITS.maxConcurrent
+                        : undefined
+                    }
+                    value={progMaxConcurrent}
+                    onChange={(e) => setProgMaxConcurrent(e.target.value)}
+                    placeholder="最大并发 (0=不限)"
+                  />
                 </div>
-                <Input value={progScanners} onChange={(e) => setProgScanners(e.target.value)} placeholder="允许扫描器逗号分隔 (空=全部，如 httpx,ffuf,nuclei)" />
-                <Textarea rows={2} value={progAllowedHosts} onChange={(e) => setProgAllowedHosts(e.target.value)} placeholder="allowlist host (每行或逗号分隔，支持 *.example.com)" />
-                <Textarea rows={2} value={progDeniedHosts} onChange={(e) => setProgDeniedHosts(e.target.value)} placeholder="denylist host (优先拒绝)" />
-                <Textarea rows={2} value={progExcluded} onChange={(e) => setProgExcluded(e.target.value)} placeholder="excluded 路径或域名" />
+                <Input
+                  value={progScanners}
+                  onChange={(e) => setProgScanners(e.target.value)}
+                  placeholder="允许扫描器逗号分隔 (空=全部，如 httpx,ffuf,nuclei)"
+                />
+                <Textarea
+                  rows={2}
+                  value={progAllowedHosts}
+                  onChange={(e) => setProgAllowedHosts(e.target.value)}
+                  placeholder="allowlist host (每行或逗号分隔，支持 *.example.com)"
+                />
+                <Textarea
+                  rows={2}
+                  value={progDeniedHosts}
+                  onChange={(e) => setProgDeniedHosts(e.target.value)}
+                  placeholder="denylist host (优先拒绝)"
+                />
+                <Textarea
+                  rows={2}
+                  value={progExcluded}
+                  onChange={(e) => setProgExcluded(e.target.value)}
+                  placeholder="excluded 路径或域名"
+                />
                 <div className="space-y-1">
                   <div className="grid gap-2 sm:grid-cols-2">
-                    <Input type="time" value={progWindowStart} onChange={(e) => setProgWindowStart(e.target.value)} aria-label="时间窗开始" />
-                    <Input type="time" value={progWindowEnd} onChange={(e) => setProgWindowEnd(e.target.value)} aria-label="时间窗结束" />
+                    <Input
+                      type="time"
+                      value={progWindowStart}
+                      onChange={(e) => setProgWindowStart(e.target.value)}
+                      aria-label="时间窗开始"
+                    />
+                    <Input
+                      type="time"
+                      value={progWindowEnd}
+                      onChange={(e) => setProgWindowEnd(e.target.value)}
+                      aria-label="时间窗结束"
+                    />
                   </div>
                   <TimezoneSelector
                     value={progTimezone}

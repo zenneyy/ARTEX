@@ -1,36 +1,27 @@
 "use client";
 
 import * as React from "react";
+
 import type { Graph as G6Graph } from "@antv/g6";
-import {
-  AppWindow,
-  Building2,
-  Globe,
-  Link2,
-  type LucideIcon,
-  Radio,
-  RefreshCw,
-  Server,
-  Waypoints,
-} from "lucide-react";
+import { AppWindow, Building2, Globe, Link2, type LucideIcon, Radio, RefreshCw, Server, Waypoints } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-} from "@/components/ui/sheet";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { api } from "@/lib/api";
 import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-// 每个父节点下、同一类型的子节点默认展示的数量；超出折叠，"展示更多"每次再拉这么多。
+// 每个父节点下、同一类型的子节点默认展示的数量；超出折叠，"展示更多"每次按可选步长拉入。
 const FOLD_LIMIT = 20;
-const FOLD_STEP = 20;
+const FOLD_STEPS = [20, 50, 100] as const;
+
+function readDarkTheme(): boolean {
+  if (typeof document === "undefined") return false;
+  return document.documentElement.classList.contains("dark");
+}
 
 type Kind = CoverageGraphNode["kind"];
 
@@ -240,17 +231,17 @@ function toG6Nodes(renderNodes: RenderNode[]): G6NodeDatum[] {
 // 回调形参用 unknown 满足 G6 签名，内部用 nd() 强转回我们的顶层结构。
 const nd = (d: unknown) => d as G6NodeDatum;
 
-// 已测=实色高亮；范围内未测=灰；范围外/折叠=更淡的灰 + 虚线描边。
-function nodeFill(d: G6NodeDatum): string {
-  if (d.fold) return "#f1f5f9";
-  if (!d.inScope) return "#e2e8f0";
+// 已测=实色高亮；范围内未测=灰；范围外/折叠=更淡的灰 + 虚线描边（适配明暗主题）。
+function nodeFill(d: G6NodeDatum, dark: boolean): string {
+  if (d.fold) return dark ? "#1e293b" : "#f1f5f9";
+  if (!d.inScope) return dark ? "#334155" : "#e2e8f0";
   if (d.tested) return kindMeta[d.kind].hex;
-  return "#94a3b8";
+  return dark ? "#64748b" : "#94a3b8";
 }
-function nodeStroke(d: G6NodeDatum): string {
-  if (d.fold || !d.inScope) return "#94a3b8";
+function nodeStroke(d: G6NodeDatum, dark: boolean): string {
+  if (d.fold || !d.inScope) return dark ? "#64748b" : "#94a3b8";
   if (d.tested) return "#0f766e";
-  return "#64748b";
+  return dark ? "#94a3b8" : "#64748b";
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +322,9 @@ function AssetSheet({
           <>
             <SheetHeader className="border-b p-4">
               <div className="flex items-center gap-2.5 pr-8">
-                <span className={cn("flex size-8 shrink-0 items-center justify-center rounded-lg shadow-sm", meta.iconBg)}>
+                <span
+                  className={cn("flex size-8 shrink-0 items-center justify-center rounded-lg shadow-sm", meta.iconBg)}
+                >
                   <Icon className="size-4 text-white" />
                 </span>
                 <div className="min-w-0">
@@ -396,13 +389,19 @@ function AssetSheet({
 
 function FoldSheet({
   fold,
+  foldStep,
+  onFoldStepChange,
   onOpenChange,
   onShowMore,
+  onExpandAll,
   onPick,
 }: {
   fold: FoldNode | null;
+  foldStep: number;
+  onFoldStepChange: (step: number) => void;
   onOpenChange: (open: boolean) => void;
   onShowMore: (groupId: string) => void;
+  onExpandAll: (groupId: string, totalHidden: number) => void;
   onPick: (n: CoverageGraphNode) => void;
 }) {
   const meta = fold ? kindMeta[fold.kind] : null;
@@ -416,7 +415,9 @@ function FoldSheet({
               <SheetTitle className="text-base">
                 未展示的{meta.label}（{fold.hidden.length}）
               </SheetTitle>
-              <p className="text-muted-foreground text-xs">已测优先展示。点「展示更多」把下一批拉进图里。</p>
+              <p className="text-muted-foreground text-xs">
+                已测优先展示。点「展示更多」或「全部展开」把隐藏节点拉进图里。
+              </p>
             </SheetHeader>
             <ScrollArea className="min-h-0 flex-1">
               <div className="flex flex-col gap-1 p-3">
@@ -443,10 +444,35 @@ function FoldSheet({
                 ))}
               </div>
             </ScrollArea>
-            <div className="border-t p-3">
-              <Button className="w-full" variant="outline" onClick={() => onShowMore(fold.groupId)}>
-                展示更多（+{FOLD_STEP}）
-              </Button>
+            <div className="flex flex-col gap-2 border-t p-3">
+              <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span>每次展开步长</span>
+                <div className="flex gap-1">
+                  {FOLD_STEPS.map((step) => (
+                    <Button
+                      key={step}
+                      type="button"
+                      size="xs"
+                      variant={foldStep === step ? "secondary" : "ghost"}
+                      onClick={() => onFoldStepChange(step)}
+                    >
+                      +{step}
+                    </Button>
+                  ))}
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <Button className="flex-1" variant="outline" onClick={() => onShowMore(fold.groupId)}>
+                  展示更多（+{foldStep}）
+                </Button>
+                <Button
+                  className="flex-1"
+                  variant="secondary"
+                  onClick={() => onExpandAll(fold.groupId, fold.hidden.length)}
+                >
+                  全部展开（+{fold.hidden.length}）
+                </Button>
+              </div>
             </div>
           </>
         )}
@@ -462,6 +488,8 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     edges: CoverageGraphEdge[];
   } | null>(null);
   const [expanded, setExpanded] = React.useState<Map<string, number>>(new Map());
+  const [foldStep, setFoldStep] = React.useState<number>(20);
+  const [isDark, setIsDark] = React.useState<boolean>(readDarkTheme);
   const [selectedAsset, setSelectedAsset] = React.useState<CoverageGraphNode | null>(null);
   const [selectedFoldId, setSelectedFoldId] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(true);
@@ -471,6 +499,17 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
 
   const containerRef = React.useRef<HTMLDivElement>(null);
   const graphRef = React.useRef<G6Graph | null>(null);
+  const isDarkRef = React.useRef(isDark);
+  isDarkRef.current = isDark;
+
+  React.useEffect(() => {
+    if (typeof document === "undefined") return;
+    const sync = () => setIsDark(readDarkTheme());
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    return () => obs.disconnect();
+  }, []);
   // click 处理需要最新的 key→RenderNode 映射（G6 事件回调闭包外读 ref）。
   const renderMapRef = React.useRef<Map<string, RenderNode>>(new Map());
   const gDataRef = React.useRef<{ nodes: G6NodeDatum[]; edges: { source: string; target: string }[] }>({
@@ -509,7 +548,10 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
   // 结构签名：只在可见节点/边集合变化时重建图 + 重跑布局，避免无谓抖动。
   const sig = React.useMemo(
     () =>
-      `${renderNodes.map((n) => `${n.key}:${n.fold ? "f" : n.node.tested ? "t" : "u"}`).sort().join(",")}|${renderEdges.length}`,
+      `${renderNodes
+        .map((n) => `${n.key}:${n.fold ? "f" : n.node.tested ? "t" : "u"}`)
+        .sort()
+        .join(",")}|${renderEdges.length}`,
     [renderNodes, renderEdges],
   );
 
@@ -551,12 +593,12 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
         container: containerRef.current,
         autoResize: true,
         autoFit: "view",
-        background: "#f0f2f7",
+        background: isDarkRef.current ? "#0a0a0a" : "#f0f2f7",
         node: {
           style: {
             size: (d: unknown) => nd(d).size,
-            fill: (d: unknown) => nodeFill(nd(d)),
-            stroke: (d: unknown) => nodeStroke(nd(d)),
+            fill: (d: unknown) => nodeFill(nd(d), isDarkRef.current),
+            stroke: (d: unknown) => nodeStroke(nd(d), isDarkRef.current),
             lineWidth: (d: unknown) => (nd(d).fold || !nd(d).inScope ? 1 : 1.5),
             lineDash: (d: unknown) => (nd(d).fold || !nd(d).inScope ? [3, 3] : [0]),
             iconSrc: (d: unknown) => (nd(d).fold ? FOLD_ICON : KIND_ICON[nd(d).kind]),
@@ -565,15 +607,15 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
             labelText: (d: unknown) => nd(d).lbl,
             labelFontSize: 10,
             labelPlacement: "bottom",
-            labelFill: "#475569",
+            labelFill: isDarkRef.current ? "#cbd5e1" : "#475569",
             labelBackground: true,
-            labelBackgroundFill: "rgba(255,255,255,0.75)",
+            labelBackgroundFill: isDarkRef.current ? "rgba(15,23,42,0.82)" : "rgba(255,255,255,0.75)",
             labelBackgroundRadius: 3,
             labelPadding: [1, 3],
           },
         },
         edge: {
-          style: { stroke: "#cbd5e1", lineWidth: 1, endArrow: false },
+          style: { stroke: isDarkRef.current ? "#334155" : "#cbd5e1", lineWidth: 1, endArrow: false },
         },
         layout: {
           type: "d3-force",
@@ -618,19 +660,83 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
     };
   }, [applyData]);
 
+  // 明暗主题切换时同步更新 G6 画布背景与标签配色。
+  React.useEffect(() => {
+    const graph = graphRef.current;
+    if (!graph || graph.destroyed) return;
+    graph.setOptions({
+      background: isDark ? "#0a0a0a" : "#f0f2f7",
+      node: {
+        style: {
+          fill: (d: unknown) => nodeFill(nd(d), isDark),
+          stroke: (d: unknown) => nodeStroke(nd(d), isDark),
+          labelFill: isDark ? "#cbd5e1" : "#475569",
+          labelBackgroundFill: isDark ? "rgba(15,23,42,0.82)" : "rgba(255,255,255,0.75)",
+        },
+      },
+      edge: {
+        style: { stroke: isDark ? "#334155" : "#cbd5e1", lineWidth: 1, endArrow: false },
+      },
+    });
+    void graph.draw().catch(() => {});
+  }, [isDark]);
+
   // 可见集合变化 → 重新灌数据 + 布局。sig 只作为重排触发器（applyData 读 gDataRef）。
   // biome-ignore lint/correctness/useExhaustiveDependencies: sig 是刻意的重排触发依赖
   React.useEffect(() => {
     applyData();
   }, [sig, applyData]);
 
-  const showMore = React.useCallback((groupId: string) => {
+  const showMore = React.useCallback(
+    (groupId: string) => {
+      setExpanded((prev) => {
+        const m = new Map(prev);
+        m.set(groupId, (m.get(groupId) ?? FOLD_LIMIT) + foldStep);
+        return m;
+      });
+    },
+    [foldStep],
+  );
+
+  const expandGroupAll = React.useCallback((groupId: string, totalHidden: number) => {
     setExpanded((prev) => {
       const m = new Map(prev);
-      m.set(groupId, (m.get(groupId) ?? FOLD_LIMIT) + FOLD_STEP);
+      m.set(groupId, (m.get(groupId) ?? FOLD_LIMIT) + totalHidden);
       return m;
     });
   }, []);
+
+  const expandAll = React.useCallback(() => {
+    if (!data) return;
+    setExpanded((prev) => {
+      const m = new Map(prev);
+      const counts = new Map<string, number>();
+      const byKey = new Set(data.nodes.map((n) => n.key));
+      const parentOf = new Map<string, string>();
+      const childrenOf = new Map<string, CoverageGraphNode[]>();
+      const nodeMap = new Map(data.nodes.map((n) => [n.key, n]));
+      for (const e of data.edges) {
+        if (!byKey.has(e.src) || !byKey.has(e.dst)) continue;
+        if (!parentOf.has(e.src)) parentOf.set(e.src, e.dst);
+        const cn = nodeMap.get(e.src);
+        if (cn) {
+          const arr = childrenOf.get(e.dst);
+          if (arr) arr.push(cn);
+          else childrenOf.set(e.dst, [cn]);
+        }
+      }
+      for (const [parent, kids] of childrenOf) {
+        for (const k of kids) {
+          const gid = `${parent}::${k.kind}`;
+          counts.set(gid, (counts.get(gid) ?? 0) + 1);
+        }
+      }
+      for (const [gid, count] of counts) {
+        if (count > (m.get(gid) ?? FOLD_LIMIT)) m.set(gid, count);
+      }
+      return m;
+    });
+  }, [data]);
 
   const selectedFold =
     selectedFoldId != null
@@ -650,9 +756,7 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
 
       {engineError && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
-          <p className="text-muted-foreground text-sm">
-            关系图引擎加载失败（可能是页面已过期）：{engineError}
-          </p>
+          <p className="text-muted-foreground text-sm">关系图引擎加载失败（可能是页面已过期）：{engineError}</p>
           <Button variant="outline" size="sm" onClick={() => window.location.reload()}>
             重新加载页面
           </Button>
@@ -676,9 +780,16 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
           ) : (
             <span className="text-muted-foreground">{loading ? "加载中…" : "暂无范围内资产（先锚定任务范围）"}</span>
           )}
-          <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title="刷新">
-            <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
-          </Button>
+          <div className="flex items-center gap-1">
+            {renderNodes.some((n) => n.fold) && (
+              <Button variant="outline" size="xs" onClick={expandAll} title="展开全部折叠节点">
+                全部展开
+              </Button>
+            )}
+            <Button variant="ghost" size="icon" className="size-6" onClick={fetchGraph} title="刷新">
+              <RefreshCw className={cn("size-3.5", loading && "animate-spin")} />
+            </Button>
+          </div>
         </div>
         <div className="flex flex-wrap gap-x-3 gap-y-1.5">
           {(Object.keys(kindMeta) as Kind[]).map((k) => {
@@ -717,8 +828,11 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
       <AssetSheet node={selectedAsset} taskId={taskId} onOpenChange={(o) => !o && setSelectedAsset(null)} />
       <FoldSheet
         fold={selectedFold}
+        foldStep={foldStep}
+        onFoldStepChange={setFoldStep}
         onOpenChange={(o) => !o && setSelectedFoldId(null)}
         onShowMore={showMore}
+        onExpandAll={expandGroupAll}
         onPick={(n) => {
           setSelectedFoldId(null);
           setSelectedAsset(n);

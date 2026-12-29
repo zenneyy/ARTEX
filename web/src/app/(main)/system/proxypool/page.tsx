@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
 
 import {
@@ -22,8 +23,8 @@ import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   Dialog,
   DialogContent,
@@ -111,18 +112,21 @@ export default function ProxyPoolPage() {
   const [bulkMode, setBulkMode] = React.useState<"append" | "replace">("append");
   // 导入前自动验活（默认开）：连不通的行不导入，逐行给出原因。
   const [bulkVerify, setBulkVerify] = React.useState(true);
-  const [bulkRejected, setBulkRejected] = React.useState<
-    { line: number; raw: string; reason: string }[]
-  >([]);
+  const [bulkRejected, setBulkRejected] = React.useState<{ line: number; raw: string; reason: string }[]>([]);
   // 总开关与可用数（0 可用时任务会回退直连/全局代理）。
   const [enabled, setEnabled] = React.useState(true);
   const [usable, setUsable] = React.useState(0);
+  const [togglingState, setTogglingState] = React.useState(false);
+  const [bulkBusy, setBulkBusy] = React.useState(false);
+  const loadSeqRef = React.useRef(0);
 
   const load = React.useCallback(() => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     api
       .proxyPoolGet()
       .then((r) => {
+        if (loadSeqRef.current !== seq) return;
         setEntries(r.entries ?? []);
         setStrategy(r.strategy || "round_robin");
         setStrict(!!r.strict);
@@ -135,10 +139,17 @@ export default function ProxyPoolPage() {
         setLastCheck(r.last_check ?? null);
         setSelected(new Set());
       })
-      .catch((e) => toast.error("加载失败: " + e))
-      .finally(() => setLoading(false));
-    api.proxyPoolMihomoStatus()
-      .then((r) => setMihomo(r.status))
+      .catch((e) => {
+        if (loadSeqRef.current === seq) toast.error("加载失败: " + e);
+      })
+      .finally(() => {
+        if (loadSeqRef.current === seq) setLoading(false);
+      });
+    api
+      .proxyPoolMihomoStatus()
+      .then((r) => {
+        if (loadSeqRef.current === seq) setMihomo(r.status);
+      })
       .catch(() => {
         /* 老版本后端没有 mihomo 接口时静默降级 */
       });
@@ -149,10 +160,7 @@ export default function ProxyPoolPage() {
   // 批量导入一段文本（订阅 URI 列表 / 直连节点），并统一提示结果。
   const bulkImportText = async (text: string, note?: string) => {
     const res = await api.proxyPoolBulk({ text, mode: "append", verify: true });
-    toast.success(
-      `订阅导入：新增 ${res.added}、更新 ${res.updated}${note ? `；${note}` : ""}`,
-      { duration: 6000 },
-    );
+    toast.success(`订阅导入：新增 ${res.added}、更新 ${res.updated}${note ? `；${note}` : ""}`, { duration: 6000 });
     if (res.verify_skipped) toast.warning(res.verify_skipped);
   };
 
@@ -222,15 +230,15 @@ export default function ProxyPoolPage() {
   const installMihomoFrom = async (mode: "url" | "path") => {
     if (mode === "url" && !installSHA.trim()) {
       // 审计 B8：远程 URL 安装必须带 sha256 强校验（后端同样强制）。
-      toast.error("远程 URL 安装必须提供 sha256（先在可信环境取到安装包哈希）；离线场景请改用「从服务器文件安装」", { duration: 10000 });
+      toast.error("远程 URL 安装必须提供 sha256（先在可信环境取到安装包哈希）；离线场景请改用「从服务器文件安装」", {
+        duration: 10000,
+      });
       return;
     }
     setMihomoBusy(true);
     try {
       const r = await api.proxyPoolMihomoInstall(
-        mode === "url"
-          ? { url: installURL.trim(), sha256: installSHA.trim() }
-          : { path: installPath.trim() },
+        mode === "url" ? { url: installURL.trim(), sha256: installSHA.trim() } : { path: installPath.trim() },
       );
       toast.success(`mihomo ${r.install.version || "已安装"}`, { duration: 6000 });
       const st = await api.proxyPoolMihomoStatus();
@@ -329,19 +337,27 @@ export default function ProxyPoolPage() {
 
   // 严格出口：立即热应用。开启后池全部熔断时请求失败而不是直连。
   const toggleStrict = async (v: boolean) => {
+    if (togglingState || saving) return;
+    setTogglingState(true);
     setStrict(v);
     try {
       await api.proxyPoolPut({ entries, strategy, enabled, strict: v });
-      toast.success(v ? "严格出口已开启：代理不可用时请求失败，不会回退直连" : "严格出口已关闭：代理不可用时会回退全局代理/直连");
+      toast.success(
+        v ? "严格出口已开启：代理不可用时请求失败，不会回退直连" : "严格出口已关闭：代理不可用时会回退全局代理/直连",
+      );
       load();
     } catch (e) {
       setStrict(!v);
       toast.error("切换失败: " + e);
+    } finally {
+      setTogglingState(false);
     }
   };
 
   // 总开关：立即热应用（不需要点保存）。
   const toggleEnabled = async (v: boolean) => {
+    if (togglingState || saving) return;
+    setTogglingState(true);
     setEnabled(v);
     try {
       await api.proxyPoolPut({ entries, strategy, enabled: v, strict });
@@ -350,6 +366,8 @@ export default function ProxyPoolPage() {
     } catch (e) {
       setEnabled(!v);
       toast.error("切换失败: " + e);
+    } finally {
+      setTogglingState(false);
     }
   };
 
@@ -394,6 +412,8 @@ export default function ProxyPoolPage() {
   };
 
   const doBulk = async () => {
+    if (bulkBusy) return;
+    setBulkBusy(true);
     try {
       const res = await api.proxyPoolBulk({
         text: bulkText,
@@ -417,6 +437,8 @@ export default function ProxyPoolPage() {
       load();
     } catch (e) {
       toast.error("导入失败: " + e);
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -480,12 +502,7 @@ export default function ProxyPoolPage() {
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <h1 className="text-lg font-semibold">代理池</h1>
           <div className="flex items-center gap-1.5">
-            <Switch
-              checked={enabled}
-              onCheckedChange={toggleEnabled}
-              disabled={loading}
-              aria-label="启用代理池"
-            />
+            <Switch checked={enabled} onCheckedChange={toggleEnabled} disabled={loading} aria-label="启用代理池" />
             <span className="text-xs text-muted-foreground">{enabled ? "已启用" : "已停用"}</span>
           </div>
           <Badge variant={enabled && entries.length > 0 ? "default" : "secondary"}>
@@ -506,12 +523,7 @@ export default function ProxyPoolPage() {
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void detectLocal(true)}
-            disabled={localBusy}
-          >
+          <Button variant="outline" size="sm" onClick={() => void detectLocal(true)} disabled={localBusy}>
             <WifiIcon className="mr-1 size-4" />
             {localBusy ? "检测中…" : "检测本机代理"}
           </Button>
@@ -532,9 +544,8 @@ export default function ProxyPoolPage() {
               <DialogHeader>
                 <DialogTitle>从订阅导入</DialogTitle>
                 <DialogDescription>
-                  支持 URI 列表和 Clash/mihomo YAML。YAML 里 http/socks5 节点可直接入池；
-                  vmess/ss/trojan/vless 用「mihomo 启动并接入」或复用本机 Clash 端口。
-                  订阅地址会做私网/回环校验（防 SSRF）。
+                  支持 URI 列表和 Clash/mihomo YAML。YAML 里 http/socks5 节点可直接入池； vmess/ss/trojan/vless
+                  用「mihomo 启动并接入」或复用本机 Clash 端口。 订阅地址会做私网/回环校验（防 SSRF）。
                 </DialogDescription>
               </DialogHeader>
               <div className="space-y-2">
@@ -558,19 +569,11 @@ export default function ProxyPoolPage() {
                     <Badge variant="secondary">
                       可直接用 {subResult.direct_nodes ?? subResult.supported?.length ?? 0}
                     </Badge>
-                    {subResult.unsupported > 0 && (
-                      <Badge variant="secondary">需内核 {subResult.unsupported}</Badge>
-                    )}
-                    {subResult.invalid > 0 && (
-                      <Badge variant="destructive">无效 {subResult.invalid}</Badge>
-                    )}
-                    {(subResult.ignored ?? 0) > 0 && (
-                      <Badge variant="outline">忽略信息 {subResult.ignored}</Badge>
-                    )}
+                    {subResult.unsupported > 0 && <Badge variant="secondary">需内核 {subResult.unsupported}</Badge>}
+                    {subResult.invalid > 0 && <Badge variant="destructive">无效 {subResult.invalid}</Badge>}
+                    {(subResult.ignored ?? 0) > 0 && <Badge variant="outline">忽略信息 {subResult.ignored}</Badge>}
                   </div>
-                  {subResult.note && (
-                    <p className="break-words text-muted-foreground">{subResult.note}</p>
-                  )}
+                  {subResult.note && <p className="break-words text-muted-foreground">{subResult.note}</p>}
                   {!!subResult.local_ports?.length && (
                     <p>
                       YAML 自带端口：
@@ -580,10 +583,7 @@ export default function ProxyPoolPage() {
                   {subResult.format === "clash" && !!subResult.group_names?.length && (
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-muted-foreground">出口组</span>
-                      <Select
-                        value={outbound || subResult.group_names[0]}
-                        onValueChange={setOutbound}
-                      >
+                      <Select value={outbound || subResult.group_names[0]} onValueChange={setOutbound}>
                         <SelectTrigger className="h-7 w-48 text-xs">
                           <SelectValue />
                         </SelectTrigger>
@@ -595,9 +595,7 @@ export default function ProxyPoolPage() {
                           ))}
                         </SelectContent>
                       </Select>
-                      <span className="text-[11px] text-muted-foreground">
-                        启动后规则为 MATCH,&lt;出口组&gt;
-                      </span>
+                      <span className="text-[11px] text-muted-foreground">启动后规则为 MATCH,&lt;出口组&gt;</span>
                     </div>
                   )}
                   {subResult.format === "clash" && (
@@ -606,12 +604,7 @@ export default function ProxyPoolPage() {
                         <PlayIcon className="mr-1 size-4" />
                         mihomo 启动并接入
                       </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        onClick={() => void installMihomo()}
-                        disabled={mihomoBusy}
-                      >
+                      <Button size="sm" variant="outline" onClick={() => void installMihomo()} disabled={mihomoBusy}>
                         <DownloadIcon className="mr-1 size-4" />
                         安装 mihomo
                       </Button>
@@ -625,11 +618,7 @@ export default function ProxyPoolPage() {
                         用本机 Clash 端口
                       </Button>
                       {(subResult.direct_nodes ?? 0) > 0 && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => void importDirectNodes()}
-                        >
+                        <Button size="sm" variant="outline" onClick={() => void importDirectNodes()}>
                           <PlusIcon className="mr-1 size-4" />
                           仅导入直连节点
                         </Button>
@@ -639,7 +628,8 @@ export default function ProxyPoolPage() {
                   {subResult.format === "clash" && (
                     <div className="space-y-2 pt-1">
                       <p className="text-[11px] text-muted-foreground">
-                        「安装 mihomo」优先走加速镜像（校验 GitHub 官方 SHA-256），失败自动回退官方源；也可用下方安装源。
+                        「安装 mihomo」优先走加速镜像（校验 GitHub 官方
+                        SHA-256），失败自动回退官方源；也可用下方安装源。
                       </p>
                       <Button
                         size="sm"
@@ -731,9 +721,8 @@ export default function ProxyPoolPage() {
               <DialogHeader>
                 <DialogTitle>批量导入代理</DialogTitle>
                 <DialogDescription>
-                  一行一个。自动识别 <code>1.2.3.4:8080</code>、
-                  <code>http://…</code>、<code>socks5://user:pass@…</code>、
-                  <code>1.2.3.4:8080:user:pass</code>；<code>#</code> 开头是注释；
+                  一行一个。自动识别 <code>1.2.3.4:8080</code>、<code>http://…</code>、<code>socks5://user:pass@…</code>
+                  、<code>1.2.3.4:8080:user:pass</code>；<code>#</code> 开头是注释；
                   <code>名字 | 地址</code> 可指定名称。省略协议按 http 处理。
                 </DialogDescription>
               </DialogHeader>
@@ -742,15 +731,14 @@ export default function ProxyPoolPage() {
                 onChange={(e) => setBulkText(e.target.value)}
                 rows={12}
                 className="font-mono text-xs"
-                placeholder={"# 名称 | 地址\nHK-01 | 1.2.3.4:8080\nsocks5://user:pass@5.6.7.8:1080\n10.0.0.1:3128:user:pass"}
+                placeholder={
+                  "# 名称 | 地址\nHK-01 | 1.2.3.4:8080\nsocks5://user:pass@5.6.7.8:1080\n10.0.0.1:3128:user:pass"
+                }
               />
               <div className="flex flex-wrap items-center gap-4">
                 <div className="flex items-center gap-3">
                   <Label className="text-xs">导入方式</Label>
-                  <Select
-                    value={bulkMode}
-                    onValueChange={(v) => setBulkMode(v as "append" | "replace")}
-                  >
+                  <Select value={bulkMode} onValueChange={(v) => setBulkMode(v as "append" | "replace")}>
                     <SelectTrigger className="w-40">
                       <SelectValue />
                     </SelectTrigger>
@@ -761,11 +749,7 @@ export default function ProxyPoolPage() {
                   </Select>
                 </div>
                 <div className="flex items-center gap-2">
-                  <Switch
-                    id="bulk-verify"
-                    checked={bulkVerify}
-                    onCheckedChange={setBulkVerify}
-                  />
+                  <Switch id="bulk-verify" checked={bulkVerify} onCheckedChange={setBulkVerify} />
                   <Label htmlFor="bulk-verify" className="text-xs font-normal">
                     导入前验证连通（不通的不导入）
                   </Label>
@@ -773,9 +757,7 @@ export default function ProxyPoolPage() {
               </div>
               {bulkRejected.length > 0 && (
                 <div className="max-h-40 overflow-y-auto rounded-md border p-2 text-xs">
-                  <p className="mb-1 font-medium text-destructive">
-                    以下 {bulkRejected.length} 个连不通，已丢弃：
-                  </p>
+                  <p className="mb-1 font-medium text-destructive">以下 {bulkRejected.length} 个连不通，已丢弃：</p>
                   <ul className="space-y-0.5 font-mono">
                     {bulkRejected.slice(0, 50).map((r) => (
                       <li key={`${r.line}-${r.raw}`} className="truncate text-muted-foreground">
@@ -839,8 +821,8 @@ export default function ProxyPoolPage() {
             </SelectContent>
           </Select>
           <p className="text-xs text-muted-foreground">
-            连败 5 次自动熔断 10 分钟;池非空时优先于「全局出口代理」。
-            「首次随机」= 同一目标第一次随机选一个出口并固定，该出口挂掉后自动换。
+            连败 5 次自动熔断 10 分钟;池非空时优先于「全局出口代理」。 「首次随机」=
+            同一目标第一次随机选一个出口并固定，该出口挂掉后自动换。
           </p>
           <label className="flex w-full items-center gap-2 text-xs">
             <input
@@ -1034,8 +1016,7 @@ export default function ProxyPoolPage() {
           )}
           {entries.length === 0 && (
             <p className="py-3 text-sm text-muted-foreground">
-              暂无条目。用「批量导入」一次贴入整份代理列表，或点「添加」逐条录入
-              （http/https/socks5，支持 user:pass）。
+              暂无条目。用「批量导入」一次贴入整份代理列表，或点「添加」逐条录入 （http/https/socks5，支持 user:pass）。
             </p>
           )}
           {entries.map((e, i) => {

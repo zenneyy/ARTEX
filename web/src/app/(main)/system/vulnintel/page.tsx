@@ -22,6 +22,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type { VulnIntelDetail, VulnIntelHit, VulnIntelPoC, VulnIntelStatus } from "@/lib/types";
 
@@ -56,6 +57,11 @@ function fmtTime(v?: string): string {
 // 系统 → 漏洞情报:同步配置 + 水位 + 故障诊断 + 连通性自检 + 手动同步。
 // 原先这页只读,失败原因藏在 badge 的 title 里,也没有任何配置入口——
 // 现在配置、诊断、修复动作都在同一页。
+const isMaskedSecret = (v: string) => {
+  const s = v.trim();
+  return s === "****" || s.startsWith("****") || s.startsWith("__masked__") || s.startsWith("••••");
+};
+
 export default function VulnintelPage() {
   const [status, setStatus] = React.useState<VulnIntelStatus | null>(null);
   const [loading, setLoading] = React.useState(true);
@@ -65,6 +71,7 @@ export default function VulnintelPage() {
   const [cancelling, setCancelling] = React.useState(false);
   const [probing, setProbing] = React.useState(false);
   const [probeRows, setProbeRows] = React.useState<ProbeRow[]>([]);
+  const loadSeqRef = React.useRef(0);
 
   // 配置草稿：凭据字段留空 = 保持不变（避免清空输入框就丢 key）。
   const [nvdKey, setNvdKey] = React.useState("");
@@ -82,13 +89,19 @@ export default function VulnintelPage() {
   const [searchVersion, setSearchVersion] = React.useState("");
   const [searchLoading, setSearchLoading] = React.useState(false);
   const [searchHits, setSearchHits] = React.useState<VulnIntelHit[]>([]);
-  const [selectedCVE, setSelectedCVE] = React.useState<{ detail: VulnIntelDetail; pocs?: VulnIntelPoC[]; templates?: string[] } | null>(null);
+  const [selectedCVE, setSelectedCVE] = React.useState<{
+    detail: VulnIntelDetail;
+    pocs?: VulnIntelPoC[];
+    templates?: string[];
+  } | null>(null);
 
   const load = React.useCallback((quiet = false) => {
+    const seq = ++loadSeqRef.current;
     if (!quiet) setLoading(true);
     api
       .vulnintelStatus()
       .then((s) => {
+        if (loadSeqRef.current !== seq) return;
         setStatus(s);
         setError("");
         const c = s.config;
@@ -105,9 +118,11 @@ export default function VulnintelPage() {
           setMaxRuntimeMin(c.max_runtime_minutes ?? 30);
         }
       })
-      .catch((e) => setError(String(e)))
+      .catch((e) => {
+        if (loadSeqRef.current === seq) setError(String(e));
+      })
       .finally(() => {
-        if (!quiet) setLoading(false);
+        if (loadSeqRef.current === seq && !quiet) setLoading(false);
       });
   }, []);
 
@@ -115,11 +130,7 @@ export default function VulnintelPage() {
     load(false);
   }, [load]);
 
-  React.useEffect(() => {
-    if (!status?.sync_running) return;
-    const t = setInterval(() => load(true), 3000);
-    return () => clearInterval(t);
-  }, [status?.sync_running, load]);
+  usePollingInterval(() => load(true), 3000, { enabled: Boolean(status?.sync_running) });
 
   const runSearch = async () => {
     if (!searchProduct.trim()) {
@@ -164,12 +175,15 @@ export default function VulnintelPage() {
   };
 
   const saveConfig = async () => {
+    if (saving) return;
     setSaving(true);
     try {
+      const nextNvd = nvdKey.trim();
+      const nextGh = ghToken.trim();
       await api.vulnintelSaveConfig({
         enabled: status?.enabled,
-        nvd_api_key: nvdKey.trim() || undefined,
-        github_token: ghToken.trim() || undefined,
+        nvd_api_key: nextNvd && !isMaskedSecret(nextNvd) ? nextNvd : undefined,
+        github_token: nextGh && !isMaskedSecret(nextGh) ? nextGh : undefined,
         proxy: proxy.trim(),
         poc_enabled: pocEnabled,
         epss_enabled: epssEnabled,
@@ -242,12 +256,16 @@ export default function VulnintelPage() {
   };
 
   const toggleEnabled = async (on: boolean) => {
+    if (saving) return;
+    setSaving(true);
     try {
       await api.vulnintelSaveConfig({ enabled: on });
       toast.success(on ? "已开启同步" : "已关闭同步");
       load();
     } catch (e) {
       toast.error("设置失败: " + e);
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -260,16 +278,12 @@ export default function VulnintelPage() {
           <ShieldAlertIcon className="size-5" />
           <h1 className="text-lg font-semibold">漏洞情报</h1>
           {status && (
-            <Badge variant={status.enabled ? "default" : "secondary"}>
-              {status.enabled ? "同步开启" : "同步关闭"}
-            </Badge>
+            <Badge variant={status.enabled ? "default" : "secondary"}>{status.enabled ? "同步开启" : "同步关闭"}</Badge>
           )}
           {status?.sync_running && (
             <Badge variant="outline" className="max-w-md">
               <Loader2Icon className="mr-1 size-3 shrink-0 animate-spin" />
-              <span className="truncate">
-                同步进行中{status.sync_phase ? ` · ${status.sync_phase}` : ""}
-              </span>
+              <span className="truncate">同步进行中{status.sync_phase ? ` · ${status.sync_phase}` : ""}</span>
             </Badge>
           )}
         </div>
@@ -279,13 +293,7 @@ export default function VulnintelPage() {
             测试连通性
           </Button>
           {status?.sync_running && (
-            <Button
-              variant="outline"
-              size="sm"
-              className="text-destructive"
-              onClick={cancelSync}
-              disabled={cancelling}
-            >
+            <Button variant="outline" size="sm" className="text-destructive" onClick={cancelSync} disabled={cancelling}>
               <SquareIcon className="mr-1 size-4" />
               {cancelling ? "中断中…" : "中断同步"}
             </Button>
@@ -378,7 +386,11 @@ export default function VulnintelPage() {
                       NVD API Key{cfg?.nvd_key_set ? "（已配置）" : "（未配置）"}
                     </Label>
                     {cfg?.nvd_key_set && (
-                      <button type="button" className="text-xs text-destructive hover:underline" onClick={() => void clearSecret("nvd")}>
+                      <button
+                        type="button"
+                        className="text-xs text-destructive hover:underline"
+                        onClick={() => void clearSecret("nvd")}
+                      >
                         清除 Key
                       </button>
                     )}
@@ -397,7 +409,11 @@ export default function VulnintelPage() {
                       GitHub Token{cfg?.github_token_set ? "（已配置）" : "（未配置）"}
                     </Label>
                     {cfg?.github_token_set && (
-                      <button type="button" className="text-xs text-destructive hover:underline" onClick={() => void clearSecret("github")}>
+                      <button
+                        type="button"
+                        className="text-xs text-destructive hover:underline"
+                        onClick={() => void clearSecret("github")}
+                      >
                         清除 Token
                       </button>
                     )}
@@ -421,9 +437,7 @@ export default function VulnintelPage() {
                     placeholder={cfg?.maintenance_proxy || "http://proxy.example:3128"}
                   />
                   {cfg?.maintenance_proxy && (
-                    <span className="text-muted-foreground text-xs">
-                      当前维护代理：{cfg.maintenance_proxy}
-                    </span>
+                    <span className="text-muted-foreground text-xs">当前维护代理：{cfg.maintenance_proxy}</span>
                   )}
                 </div>
                 <div className="grid gap-1.5">
@@ -698,7 +712,9 @@ export default function VulnintelPage() {
                           <td className="p-2 font-mono font-medium text-primary">{h.cve_id}</td>
                           <td className="p-2">{h.severity}</td>
                           <td className="p-2 tabular-nums">{h.cvss_score?.toFixed(1) ?? "—"}</td>
-                          <td className="p-2 tabular-nums">{h.epss !== undefined ? `${(h.epss * 100).toFixed(1)}%` : "—"}</td>
+                          <td className="p-2 tabular-nums">
+                            {h.epss !== undefined ? `${(h.epss * 100).toFixed(1)}%` : "—"}
+                          </td>
                           <td className="p-2">{h.kev ? <Badge variant="destructive">KEV</Badge> : "—"}</td>
                           <td className="max-w-md truncate p-2">{h.title}</td>
                         </tr>
@@ -735,7 +751,8 @@ export default function VulnintelPage() {
                       <ul className="list-inside list-disc space-y-0.5">
                         {selectedCVE.pocs.slice(0, 8).map((p) => (
                           <li key={p.url}>
-                            <span className="font-mono">[{p.source}]</span> {p.title} — <span className="text-muted-foreground">{p.url}</span>
+                            <span className="font-mono">[{p.source}]</span> {p.title} —{" "}
+                            <span className="text-muted-foreground">{p.url}</span>
                           </li>
                         ))}
                       </ul>

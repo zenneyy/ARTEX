@@ -8,11 +8,12 @@ import { ArrowDownIcon, ArrowUpIcon, ArrowUpRightIcon, ChevronRightIcon } from "
 import { toast } from "sonner";
 
 import { EvidenceView } from "@/components/evidence-view";
-import { StatusBadge } from "@/components/status-badge";
 import { FindingTrafficPanel } from "@/components/finding-traffic-panel";
+import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { findingDetailHref } from "@/lib/finding-navigation";
 import { useStoredSortPreference } from "@/lib/sort-preference";
@@ -78,52 +79,52 @@ function Row({
           </div>
         </button>
         <div className="flex flex-wrap items-center gap-2 pl-7 sm:pl-0">
-        <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
-        {f.assets && f.assets.length > 0 && (
-          <div className="hidden shrink-0 flex-wrap justify-end gap-1 sm:flex">
-            {f.assets.slice(0, 2).map((a) => (
-              <code
-                key={a.id}
-                className="max-w-[10rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
-                title={`${a.type} · ${a.label}`}
-              >
-                {a.label}
-              </code>
-            ))}
-            {f.assets.length > 2 && <span className="text-muted-foreground text-xs">+{f.assets.length - 2}</span>}
-          </div>
-        )}
-        {f.finding_id && !f.inherited ? (
-          <Select value={f.status} onValueChange={(v) => onStatus(f, v as FindingStatus)}>
-            <SelectTrigger size="sm" className="h-7 w-28 shrink-0 border-none px-1 shadow-none focus-visible:ring-0">
-              <StatusBadge domain="finding" value={f.status} dot />
-            </SelectTrigger>
-            <SelectContent position="popper" align="end">
-              <SelectGroup>
-                {FINDING_STATUSES.map((st) => (
-                  <SelectItem key={st} value={st}>
-                    {statusMeta("finding", st).label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-        ) : (
-          <StatusBadge domain="finding" value={f.status} dot />
-        )}
-        <span className="hidden shrink-0 text-muted-foreground text-xs md:block">
-          {new Date(f.ts).toLocaleString("zh-CN")}
-        </span>
-        {f.finding_id && (
-          <Link
-            href={findingDetailHref(f.finding_id, contextTaskId, "findings")}
-            className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs hover:text-primary"
-            title="查看漏洞详情"
-          >
-            详情
-            <ArrowUpRightIcon className="size-3" />
-          </Link>
-        )}
+          <Badge variant="outline">流量证据 {f.traffic_count ?? 0} 条</Badge>
+          {f.assets && f.assets.length > 0 && (
+            <div className="hidden shrink-0 flex-wrap justify-end gap-1 sm:flex">
+              {f.assets.slice(0, 2).map((a) => (
+                <code
+                  key={a.id}
+                  className="max-w-[10rem] truncate rounded bg-muted px-1.5 py-0.5 font-mono text-xs"
+                  title={`${a.type} · ${a.label}`}
+                >
+                  {a.label}
+                </code>
+              ))}
+              {f.assets.length > 2 && <span className="text-muted-foreground text-xs">+{f.assets.length - 2}</span>}
+            </div>
+          )}
+          {f.finding_id && !f.inherited ? (
+            <Select value={f.status} onValueChange={(v) => onStatus(f, v as FindingStatus)}>
+              <SelectTrigger size="sm" className="h-7 w-28 shrink-0 border-none px-1 shadow-none focus-visible:ring-0">
+                <StatusBadge domain="finding" value={f.status} dot />
+              </SelectTrigger>
+              <SelectContent position="popper" align="end">
+                <SelectGroup>
+                  {FINDING_STATUSES.map((st) => (
+                    <SelectItem key={st} value={st}>
+                      {statusMeta("finding", st).label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+          ) : (
+            <StatusBadge domain="finding" value={f.status} dot />
+          )}
+          <span className="hidden shrink-0 text-muted-foreground text-xs md:block">
+            {new Date(f.ts).toLocaleString("zh-CN")}
+          </span>
+          {f.finding_id && (
+            <Link
+              href={findingDetailHref(f.finding_id, contextTaskId, "findings")}
+              className="inline-flex shrink-0 items-center gap-0.5 text-muted-foreground text-xs hover:text-primary"
+              title="查看漏洞详情"
+            >
+              详情
+              <ArrowUpRightIcon className="size-3" />
+            </Link>
+          )}
         </div>
       </div>
       {open && (
@@ -170,25 +171,12 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     "desc",
   );
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () => {
-      api
-        .findings(taskId)
-        .then((fs) => {
-          if (active) setFindings(fs);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-    };
-    load();
-    const t = setInterval(load, 3000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
+  const loadFindings = React.useCallback(async () => {
+    const fs = await api.findings(taskId);
+    setFindings(fs);
   }, [taskId]);
+
+  usePollingInterval(loadFindings, 3000, { immediate: true });
 
   const onStatus = React.useCallback(async (f: Finding, next: FindingStatus) => {
     if (f.inherited || !f.finding_id || next === f.status) return;
@@ -282,17 +270,12 @@ export function FindingsTab({ taskId }: { taskId: string }) {
                 className="flex w-full items-center gap-2 border-b bg-muted/30 px-4 py-2 text-left text-xs text-muted-foreground hover:bg-accent/40"
                 aria-expanded={expanded}
               >
-                <ChevronRightIcon
-                  className={cn("size-3.5 shrink-0 transition-transform", expanded && "rotate-90")}
-                />
+                <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", expanded && "rotate-90")} />
                 <span className="min-w-0 flex-1 truncate">
                   来自任务 #{group.sourceTaskId} 的历史发现（{group.items.length} 条 · 只读）
                 </span>
               </button>
-              {expanded &&
-                group.items.map((f) => (
-                  <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />
-                ))}
+              {expanded && group.items.map((f) => <Row key={f.id} f={f} contextTaskId={taskId} onStatus={onStatus} />)}
             </div>
           );
         })}

@@ -38,6 +38,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { statusMeta } from "@/lib/status";
@@ -166,31 +167,21 @@ export default function FindingsPage() {
   const activeFilterFingerprint = React.useRef(filterFingerprint);
   activeFilterFingerprint.current = filterFingerprint;
 
-  // 一个轻量请求覆盖所有行/视图，避免逐行拉取完整复测历史；等待上一轮完成再轮询。
-  React.useEffect(() => {
-    let disposed = false;
-    let failed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function refreshRetests() {
-      const version = retestRefreshVersion.current;
-      try {
-        const rows = await api.activeFindingRetests();
-        if (disposed || version !== retestRefreshVersion.current) return;
-        setActiveRetests(Object.fromEntries(rows.map((item) => [item.finding_id, item])));
-        failed = false;
-      } catch (error) {
-        if (!disposed && !failed) toast.error(`加载复测状态失败：${(error as Error).message}`);
-        failed = true;
-      } finally {
-        if (!disposed) timer = setTimeout(() => void refreshRetests(), 3000);
-      }
+  const retestFailedOnce = React.useRef(false);
+  const refreshRetests = React.useCallback(async () => {
+    const version = retestRefreshVersion.current;
+    try {
+      const rows = await api.activeFindingRetests();
+      if (version !== retestRefreshVersion.current) return;
+      setActiveRetests(Object.fromEntries(rows.map((item) => [item.finding_id, item])));
+      retestFailedOnce.current = false;
+    } catch (error) {
+      if (!retestFailedOnce.current) toast.error(`加载复测状态失败：${(error as Error).message}`);
+      retestFailedOnce.current = true;
     }
-    void refreshRetests();
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-    };
   }, []);
+
+  usePollingInterval(refreshRetests, 3000, { immediate: true });
 
   React.useEffect(() => {
     const raw = getLocalStorageValue(FINDING_LIST_PREFERENCE_KEY);
@@ -251,7 +242,9 @@ export default function FindingsPage() {
   // 导出弹窗状态:范围(当前筛选/全部/选中) × 格式(md 单文件/md 分文件 zip/csv/json)。
   const [exportOpen, setExportOpen] = React.useState(false);
   const [exportScope, setExportScope] = React.useState<"filtered" | "all" | "selected">("filtered");
-  const [exportFormat, setExportFormat] = React.useState<"md-single" | "md-zip" | "docx-zip" | "csv" | "json">("md-single");
+  const [exportFormat, setExportFormat] = React.useState<"md-single" | "md-zip" | "docx-zip" | "csv" | "json">(
+    "md-single",
+  );
   const [exportLang, setExportLang] = React.useState<"auto" | "en" | "zh">("auto");
   const [exporting, setExporting] = React.useState(false);
 
@@ -529,29 +522,26 @@ export default function FindingsPage() {
     void loadAssetTree();
   }, [activeRetestFingerprint, loadAssetTree, preferencesHydrated, view]);
 
-  // 只轮询当前视图:平铺视图刷当前页,分组视图刷组头与每个已展开的组(其分页彼此独立)。
-  // 资产视图只查一次(见下面的 return),它的左树是导航结构,没必要每 5 秒重算。
-  // 等偏好水合后再发首个请求,否则会先按默认视图/筛选白拉一次。
+  const refreshActiveFindings = React.useCallback(async () => {
+    if (view === "flat" || view === "asset") {
+      if (!flatStateRef.current.loading) await loadFlat();
+      return;
+    }
+    await refreshGroups();
+    for (const key of expandedGroupsRef.current) {
+      if (!visibleGroupKeysRef.current.has(key)) continue;
+      const state = groupFindingsRef.current[key];
+      if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
+    }
+  }, [loadFlat, loadGroup, refreshGroups, view]);
+
   React.useEffect(() => {
     if (!preferencesHydrated) return;
-    void activeRetestFingerprint; // 包括不定时轮询的资产视图，也在复测结束后刷新处置状态。
-    const refresh = () => {
-      if (view === "flat" || view === "asset") {
-        if (!flatStateRef.current.loading) void loadFlat();
-        return;
-      }
-      void refreshGroups();
-      for (const key of expandedGroupsRef.current) {
-        if (!visibleGroupKeysRef.current.has(key)) continue;
-        const state = groupFindingsRef.current[key];
-        if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
-      }
-    };
-    refresh();
-    if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
-  }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
+    void activeRetestFingerprint;
+    void refreshActiveFindings();
+  }, [activeRetestFingerprint, preferencesHydrated, refreshActiveFindings]);
+
+  usePollingInterval(refreshActiveFindings, preferencesHydrated && view !== "asset" ? 5000 : null);
 
   React.useEffect(() => {
     const lastPage = Math.max(1, Math.ceil(groupTotal / pageSize));
@@ -566,28 +556,13 @@ export default function FindingsPage() {
 
   // Whole-table aggregates (stat cards + vuln-class options) — independent of the
   // current page, so they stay exact.
-  React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .findingStats()
-        .then((s) => {
-          if (alive) {
-            setStats(s);
-            setStatsLoaded(true);
-          }
-        })
-        .catch(() => {
-          // Keep the previous aggregate snapshot until the next poll.
-        });
-    };
-    load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const pollFindingStats = React.useCallback(async () => {
+    const s = await api.findingStats();
+    setStats(s);
+    setStatsLoaded(true);
   }, []);
+
+  usePollingInterval(pollFindingStats, 5000, { immediate: true });
 
   React.useEffect(() => {
     if (!statsLoaded) return;
@@ -681,6 +656,13 @@ export default function FindingsPage() {
           ),
         );
         toast.success("已保存");
+        setReports((prev) => {
+          const key = findingRowKey(f);
+          if (!(key in prev)) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
         api
           .findingStats()
           .then(setStats)
@@ -1137,6 +1119,13 @@ export default function FindingsPage() {
           findingName={retestFinding.name || retestFinding.vulnclass || retestFinding.summary}
           onStarted={(retest) => {
             const findingId = retestFinding.finding_id;
+            const rowKey = findingRowKey(retestFinding);
+            setReports((prev) => {
+              if (!(rowKey in prev)) return prev;
+              const next = { ...prev };
+              delete next[rowKey];
+              return next;
+            });
             if (!findingId || retest.conversation_id == null || !["pending", "running"].includes(retest.status)) return;
             retestRefreshVersion.current++;
             const active: ActiveFindingRetest = {
@@ -1241,7 +1230,8 @@ export default function FindingsPage() {
                   <RadioGroupItem id="export-format-md-zip" value="md-zip" /> Markdown 分文件（一漏洞一 .md,打包 .zip）
                 </label>
                 <label htmlFor="export-format-docx-zip" className="flex items-center gap-2 text-sm">
-                  <RadioGroupItem id="export-format-docx-zip" value="docx-zip" /> Word 批量导出（一漏洞一 .docx,打包 .zip）
+                  <RadioGroupItem id="export-format-docx-zip" value="docx-zip" /> Word 批量导出（一漏洞一 .docx,打包
+                  .zip）
                 </label>
                 <label htmlFor="export-format-csv" className="flex items-center gap-2 text-sm">
                   <RadioGroupItem id="export-format-csv" value="csv" /> CSV 表格（.csv）

@@ -1,15 +1,10 @@
 "use client";
 
 import * as React from "react";
-import { toast } from "sonner";
-import { PlayIcon, RadioTower, SquareIcon, RefreshCwIcon } from "lucide-react";
 
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { PlayIcon, RadioTower, RefreshCwIcon, SquareIcon } from "lucide-react";
+import { toast } from "sonner";
+
 import {
   AlertDialog,
   AlertDialogAction,
@@ -20,6 +15,13 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type { C2Config, ListenerSession, ListenerView } from "@/lib/types";
 
@@ -95,10 +97,10 @@ export default function C2Page() {
   React.useEffect(() => {
     void loadCfg();
     void loadListeners();
-    // 监听器状态与会话在变（目标回连随时进来），10s 轮询与任务列表同节奏。
-    const t = setInterval(() => void loadListeners(), 10_000);
-    return () => clearInterval(t);
   }, [loadCfg, loadListeners]);
+
+  // 监听器状态与会话在变（目标回连随时进来），10s 轮询与任务列表同节奏（支持不可见暂停与退避）。
+  usePollingInterval(loadListeners, 10_000);
 
   async function saveCfg() {
     setSavingCfg(true);
@@ -132,8 +134,8 @@ export default function C2Page() {
       toast.error("请填写监听器名称");
       return;
     }
-    if (!Number.isInteger(p) || p < 1024 || p > 65535) {
-      toast.error("端口须为 1024-65535 的整数（低端口绑定为特权操作，走外部转发）");
+    if (!Number.isInteger(p) || p < 1 || p > 65535) {
+      toast.error("端口须为 1-65535 的整数");
       return;
     }
     setStarting(true);
@@ -263,7 +265,7 @@ export default function C2Page() {
               <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="例如 shell-main" />
             </div>
             <div className="grid gap-1">
-              <Label>端口（1024-65535）</Label>
+              <Label>端口（1-65535；&lt;1024 需 root / CAP_NET_BIND_SERVICE）</Label>
               <Input value={port} onChange={(e) => setPort(e.target.value)} placeholder="4444" inputMode="numeric" />
             </div>
             <Button onClick={() => void startListener()} disabled={starting}>
@@ -283,15 +285,9 @@ export default function C2Page() {
                 <Badge variant="secondary">{l.name}</Badge>
                 <span className="font-mono text-sm">:{l.port}</span>
                 <span className="text-muted-foreground text-sm">起于 {fmtTime(l.started_at)}</span>
-                <Badge variant={l.sessions.some((s) => s.open) ? "default" : "outline"}>
-                  {l.sessions.length} 会话
-                </Badge>
+                <Badge variant={l.sessions.some((s) => s.open) ? "default" : "outline"}>{l.sessions.length} 会话</Badge>
                 <div className="grow" />
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => setExpanded(expanded === l.name ? null : l.name)}
-                >
+                <Button size="sm" variant="ghost" onClick={() => setExpanded(expanded === l.name ? null : l.name)}>
                   {expanded === l.name ? "收起会话" : "查看会话"}
                 </Button>
                 <Button size="sm" variant="outline" className="text-destructive" onClick={() => setPendingStop(l)}>
@@ -313,20 +309,28 @@ export default function C2Page() {
       </Card>
 
       {/* ── 停止确认 ── */}
-      <AlertDialog open={!!pendingStop} onOpenChange={(o) => { if (!o) setPendingStop(null); }}>
+      <AlertDialog
+        open={!!pendingStop}
+        onOpenChange={(o) => {
+          if (!o) setPendingStop(null);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>停止监听器「{pendingStop?.name}」？</AlertDialogTitle>
             <AlertDialogDescription>
-              端口立即关闭，{pendingStop?.sessions.length ?? 0} 条会话随停止留档（数据保留，可在停止响应中导出）。
-              SSH 中继模式下托管隧道将一并拆除。
+              端口立即关闭，{pendingStop?.sessions.length ?? 0} 条会话随停止留档（数据保留，可在停止响应中导出）。 SSH
+              中继模式下托管隧道将一并拆除。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={stopping}>取消</AlertDialogCancel>
             <AlertDialogAction
               disabled={stopping}
-              onClick={(e) => { e.preventDefault(); if (pendingStop) void stopListener(pendingStop); }}
+              onClick={(e) => {
+                e.preventDefault();
+                if (pendingStop) void stopListener(pendingStop);
+              }}
             >
               {stopping ? "停止中…" : "停止"}
             </AlertDialogAction>
@@ -342,6 +346,7 @@ function SessionRow({ s }: { s: ListenerSession }) {
   return (
     <div className="border-b px-3 py-2 last:border-b-0">
       <button
+        type="button"
         className="flex w-full flex-wrap items-center gap-2 text-left text-sm"
         onClick={() => setOpenView(!openView)}
       >

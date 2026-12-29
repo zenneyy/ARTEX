@@ -2,27 +2,23 @@
 
 import * as React from "react";
 
-import {
-  Loader2Icon,
-  PlugZapIcon,
-  PlusIcon,
-  RotateCcwIcon,
-  StarIcon,
-  Trash2Icon,
-  ZapIcon,
-} from "lucide-react";
+import { Loader2Icon, PlugZapIcon, PlusIcon, RotateCcwIcon, StarIcon, Trash2Icon, ZapIcon } from "lucide-react";
 import { toast } from "sonner";
 
-import { Badge } from "@/components/ui/badge";
 import {
-  Empty,
-  EmptyDescription,
-  EmptyHeader,
-  EmptyMedia,
-  EmptyTitle,
-} from "@/components/ui/empty";
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -38,18 +34,9 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMPreset, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -128,11 +115,9 @@ function PoolSheet({
   const [busy, setBusy] = React.useState(false);
 
   // 冷却倒计时是后端算出的剩余秒数——抽屉开着且有配置不正常时才定时拉，让它走起来。
-  React.useEffect(() => {
-    if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
-    const t = setInterval(() => void onReload(), 10_000);
-    return () => clearInterval(t);
-  }, [open, pool, onReload]);
+  usePollingInterval(onReload, 10_000, {
+    enabled: Boolean(open && pool?.enabled && pool.chain.some((m) => m.state !== "ok")),
+  });
 
   async function toggle(patch: { llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean }) {
     if (busy) return;
@@ -153,12 +138,16 @@ function PoolSheet({
   }
 
   async function recover(id?: string) {
+    if (busy) return;
+    setBusy(true);
     try {
       await api.resetLLMPool(id);
       await onReload();
       toast.success(id ? "已恢复该配置" : "已恢复全部配置");
     } catch (e) {
       toast.error(`恢复失败：${(e as Error).message}`);
+    } finally {
+      setBusy(false);
     }
   }
 
@@ -322,22 +311,29 @@ export default function LLMPage() {
   // 删除二次确认：误删正在被任务引用的 LLM 配置会让进行中的任务直接断粮。
   const [pendingDelete, setPendingDelete] = React.useState<LLMProfile | null>(null);
   const [deleting, setDeleting] = React.useState(false);
+  const [activatingId, setActivatingId] = React.useState<string | null>(null);
+  const loadSeqRef = React.useRef(0);
+  const poolSeqRef = React.useRef(0);
   const openEditor = React.useCallback((p: LLMProfile | null) => {
     setEditing(p);
     setEditOpen(true);
   }, []);
 
   const loadPool = React.useCallback(async () => {
+    const seq = ++poolSeqRef.current;
     try {
-      setPool(await api.llmPool());
+      const nextPool = await api.llmPool();
+      if (poolSeqRef.current === seq) setPool(nextPool);
     } catch {
       /* ignore */
     }
   }, []);
 
   const load = React.useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const meta = await api.llmProfilesMeta();
+      if (loadSeqRef.current !== seq) return;
       setProfiles(meta.profiles);
       setPromptMaxRunes(meta.promptMaxRunes);
     } catch {
@@ -386,12 +382,16 @@ export default function LLMPage() {
   }, [pool]);
 
   async function activate(id: string, name: string) {
+    if (activatingId) return;
+    setActivatingId(id);
     try {
       await api.activateLLMProfile(id);
       toast.success(`已激活：${name}`);
       await load();
     } catch (e) {
       toast.error(`激活失败：${(e as Error).message}`);
+    } finally {
+      setActivatingId(null);
     }
   }
 
@@ -405,9 +405,17 @@ export default function LLMPage() {
       const c = await api.llmCheck(p.format, p.base_url ?? "", "", p.proxy ?? "", Number(p.id), p.user_agent ?? "");
       if (c.ok) {
         const t = await api.testLLM(
-          p.format, p.model, p.base_url ?? "", "", p.proxy ?? "",
-          p.thinking_type ?? "", p.reasoning_effort ?? "", Number(p.id),
-          p.streaming ?? true, p.session_header_key ?? "", p.user_agent ?? "",
+          p.format,
+          p.model,
+          p.base_url ?? "",
+          "",
+          p.proxy ?? "",
+          p.thinking_type ?? "",
+          p.reasoning_effort ?? "",
+          Number(p.id),
+          p.streaming ?? true,
+          p.session_header_key ?? "",
+          p.user_agent ?? "",
         );
         if (t.ok) toast.success(`「${p.name}」连通正常 · ${t.latency_ms ?? "?"}ms · ${t.model ?? p.model}`);
         else toast.error(`「${p.name}」实测失败：${humanizeTestError(t.error ?? "")}`, { duration: 10000 });
@@ -477,7 +485,9 @@ export default function LLMPage() {
                   >
                     <div className="flex items-center justify-between gap-2 font-medium">
                       <span>{pr.name}</span>
-                      <Badge variant="outline" className="text-[10px] uppercase">{pr.format}</Badge>
+                      <Badge variant="outline" className="text-[10px] uppercase">
+                        {pr.format}
+                      </Badge>
                     </div>
                     <span className="truncate font-mono text-[11px] text-muted-foreground">{pr.base_url}</span>
                     {pr.note && <span className="line-clamp-1 text-[11px] text-muted-foreground">{pr.note}</span>}
@@ -536,7 +546,9 @@ export default function LLMPage() {
                             {p.format}
                           </Badge>
                           {p.prompt?.trim() && (
-                            <Badge variant="outline" className="px-1.5 py-0 text-[10px]">独立提示词</Badge>
+                            <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                              独立提示词
+                            </Badge>
                           )}
                           {p.vision && (
                             <Badge
@@ -564,7 +576,12 @@ export default function LLMPage() {
                       {p.proxy && <span className="truncate">代理 {p.proxy}</span>}
                       {p.thinking_type && (
                         <span>
-                          思考 {p.thinking_type === "enabled" ? "开启" : p.thinking_type === "disabled" ? "关闭" : p.thinking_type}
+                          思考{" "}
+                          {p.thinking_type === "enabled"
+                            ? "开启"
+                            : p.thinking_type === "disabled"
+                              ? "关闭"
+                              : p.thinking_type}
                         </span>
                       )}
                       {p.reasoning_effort && (
@@ -581,13 +598,13 @@ export default function LLMPage() {
                         size="sm"
                         variant="outline"
                         className="flex-1"
-                        disabled={p.is_default}
+                        disabled={p.is_default || activatingId === p.id}
                         onClick={(e) => {
                           e.stopPropagation();
                           void activate(p.id, p.name);
                         }}
                       >
-                        {p.is_default ? "已激活" : "设为激活"}
+                        {p.is_default ? "已激活" : activatingId === p.id ? "切换中…" : "设为激活"}
                       </Button>
                       <Button
                         size="sm"
@@ -650,7 +667,12 @@ export default function LLMPage() {
       <PoolSheet open={poolOpen} onOpenChange={setPoolOpen} pool={pool} onReload={loadPool} />
 
       {/* ── 删除二次确认 ── */}
-      <AlertDialog open={!!pendingDelete} onOpenChange={(o) => { if (!o) setPendingDelete(null); }}>
+      <AlertDialog
+        open={!!pendingDelete}
+        onOpenChange={(o) => {
+          if (!o) setPendingDelete(null);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>删除 LLM 配置「{pendingDelete?.name}」？</AlertDialogTitle>
@@ -662,7 +684,10 @@ export default function LLMPage() {
             <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
             <AlertDialogAction
               disabled={deleting}
-              onClick={(e) => { e.preventDefault(); if (pendingDelete) void remove(pendingDelete); }}
+              onClick={(e) => {
+                e.preventDefault();
+                if (pendingDelete) void remove(pendingDelete);
+              }}
             >
               {deleting ? "删除中…" : "删除"}
             </AlertDialogAction>

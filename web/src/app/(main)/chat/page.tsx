@@ -22,10 +22,10 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
-import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { Transcript } from "@/components/transcript";
 import {
   AlertDialog,
@@ -52,6 +52,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { mergeActivities } from "@/lib/activity-merge";
 import { api } from "@/lib/api";
@@ -389,10 +390,7 @@ function DraftChat({
 
   const agent = agents.find((a) => a.key === agentKey);
   const supportsTaskBind = agentKey === "pentest" || agentKey === "retester";
-  const bindableTasks = React.useMemo(
-    () => tasks.filter((t) => t.status === "created" || t.status === "queued" || t.status === "running" || t.status === "paused"),
-    [tasks],
-  );
+  const bindableTasks = React.useMemo(() => tasks, [tasks]);
   const resolvedTaskId = React.useMemo(() => {
     if (!supportsTaskBind || selectedTaskId === "__none__") return null;
     const n = Number(selectedTaskId);
@@ -609,44 +607,35 @@ function ChatView({
   }, [conv.running]);
 
   // poll while a turn is running: pull new steps after the cursor.
-  React.useEffect(() => {
-    if (!running) return;
-    let live = true;
-    let timer: ReturnType<typeof setTimeout>;
-    const tick = async () => {
-      let keepPolling = true;
-      try {
-        const r = await api.conversationMessages(conv.id, cursorRef.current);
-        if (!live) return;
-        if (r.items.length) {
-          setMessages((prev) => mergeActivities(prev, r.items));
-        }
-        cursorRef.current = Math.max(cursorRef.current, r.cursor);
-        keepPolling = r.running;
-        setRunning(r.running);
-        if (!r.running) onTitleMaybeChanged(); // first-turn auto-title landed
-      } catch {
-        /* transient — keep polling */
-      } finally {
-        // Slow responses must not overlap another poll with the same cursor.
-        if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
-      }
-    };
-    void tick();
-    return () => {
-      live = false;
-      clearTimeout(timer);
-    };
-  }, [running, conv.id, onTitleMaybeChanged]);
+  const pollMessages = React.useCallback(async () => {
+    const r = await api.conversationMessages(conv.id, cursorRef.current);
+    if (r.items.length) {
+      setMessages((prev) => mergeActivities(prev, r.items));
+    }
+    cursorRef.current = Math.max(cursorRef.current, r.cursor);
+    setRunning(r.running);
+    if (!r.running) onTitleMaybeChanged(); // first-turn auto-title landed
+  }, [conv.id, onTitleMaybeChanged]);
 
-  const loadFocusPage = React.useCallback((before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE), [conv.id]);
+  usePollingInterval(pollMessages, running ? 1000 : null, { immediate: true });
+
+  const loadFocusPage = React.useCallback(
+    (before: number) => api.conversationHistory(conv.id, before, HISTORY_PAGE),
+    [conv.id],
+  );
   const mergeFocusPage = React.useCallback((page: { items: Activity[]; hasMore: boolean }) => {
     setMessages((prev) => mergeActivities(page.items, prev));
     earliestRef.current = page.items[0]?.seq ?? earliestRef.current;
     hasMoreRef.current = page.hasMore;
     setHasMore(page.hasMore);
   }, []);
-  const focusHistory = useApprovalHistory(approvalFocus.state?.source, historyLoaded, messages, loadFocusPage, mergeFocusPage);
+  const focusHistory = useApprovalHistory(
+    approvalFocus.state?.source,
+    historyLoaded,
+    messages,
+    loadFocusPage,
+    mergeFocusPage,
+  );
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
@@ -841,7 +830,13 @@ function ChatView({
               {hasMore && (
                 <div className="pb-2 text-center text-[11px] text-muted-foreground/70">向上滚动加载更早的消息…</div>
               )}
-              <Transcript activity={messages} live={running} chat fetchDetail={fetchDetail} focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />
+              <Transcript
+                activity={messages}
+                live={running}
+                chat
+                fetchDetail={fetchDetail}
+                focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+              />
             </>
           )}
         </div>
@@ -1093,15 +1088,18 @@ export default function ChatPage() {
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const [sourceRequested, setSourceRequested] = React.useState(false);
   const [convsLoaded, setConvsLoaded] = React.useState(false);
-  const selectConversation = React.useCallback((id: number | null) => {
-    if (id !== selectedId) {
-      const url = new URL(window.location.href);
-      url.searchParams.delete("approval");
-      setSourceRequested(false);
-      window.history.replaceState(null, "", url);
-    }
-    setSelectedId(id);
-  }, [selectedId]);
+  const selectConversation = React.useCallback(
+    (id: number | null) => {
+      if (id !== selectedId) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("approval");
+        setSourceRequested(false);
+        window.history.replaceState(null, "", url);
+      }
+      setSelectedId(id);
+    },
+    [selectedId],
+  );
 
   const [renamingId, setRenamingId] = React.useState<number | null>(null);
   const [renameText, setRenameText] = React.useState("");
@@ -1128,7 +1126,10 @@ export default function ChatPage() {
     const seq = ++conversationListSeq.current;
     try {
       const items = await api.conversations();
-      if (seq === conversationListSeq.current) { setConvs(items); setConvsLoaded(true); }
+      if (seq === conversationListSeq.current) {
+        setConvs(items);
+        setConvsLoaded(true);
+      }
     } catch {
       // Preserve the selected transcript and list on a transient poll failure.
     }
@@ -1155,21 +1156,14 @@ export default function ChatPage() {
   }, []);
 
   // One list poll supplies runtime state for all sidebar rows, including the
-  // unselected ones. Await completion so slow requests do not overlap.
+  // unselected ones (visibility-aware via usePollingInterval).
   React.useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      await reloadConvs();
-      if (!disposed) timer = setTimeout(() => void poll(), 2000);
-    }
-    void poll();
     return () => {
-      disposed = true;
       conversationListSeq.current++;
-      clearTimeout(timer);
     };
-  }, [reloadConvs]);
+  }, []);
+
+  usePollingInterval(reloadConvs, 2000, { immediate: true });
 
   React.useEffect(() => {
     setSelectedConversationIds((current) => {
@@ -1252,10 +1246,7 @@ export default function ChatPage() {
   // 规划纠偏会话（从任务详情抽屉进入），hostfix 是宿主环境页的 AI 修复通道
   // （从「AI 诊断修复」进入），都不作为对话页可选项。
   const chatAgents = React.useMemo(
-    () =>
-      agents.filter(
-        (a) => a.key !== "planreview" && a.key !== "hostfix" && (!a.builtin || a.role === "assistant"),
-      ),
+    () => agents.filter((a) => a.key !== "planreview" && a.key !== "hostfix" && (!a.builtin || a.role === "assistant")),
     [agents],
   );
   const agentFilterOptions = React.useMemo(() => {

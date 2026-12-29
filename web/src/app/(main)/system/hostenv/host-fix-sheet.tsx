@@ -11,6 +11,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import type { Activity, HostFixState } from "@/lib/types";
@@ -30,6 +31,8 @@ export function HostFixSheet({
   const [state, setState] = React.useState<HostFixState | null>(null);
   const [items, setItems] = React.useState<Activity[]>([]);
   const [cursor, setCursor] = React.useState(0);
+  const cursorRef = React.useRef(0);
+  cursorRef.current = cursor;
   const [running, setRunning] = React.useState(false);
   const [loading, setLoading] = React.useState(false);
   const [text, setText] = React.useState("");
@@ -72,9 +75,10 @@ export function HostFixSheet({
     autoSentRef.current = true;
     void api
       .sendConversationMessage(convId, state.first_message)
-      .then(() => api.conversationMessages(convId, cursor))
+      .then(() => api.conversationMessages(convId, cursorRef.current))
       .then((r) => {
         if (r.items.length) setItems((prev) => [...prev, ...r.items]);
+        cursorRef.current = r.cursor;
         setCursor(r.cursor);
         setRunning(true);
       })
@@ -82,21 +86,19 @@ export function HostFixSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, convId, state?.first_message, items.length]);
 
-  // 回合进行中轮询 tail；同一端点便宜且只回新步骤。
-  React.useEffect(() => {
-    if (!open || !convId || !running) return;
-    const t = window.setInterval(() => {
-      void api
-        .conversationMessages(convId, cursor)
-        .then((r) => {
-          if (r.items.length) setItems((prev) => [...prev, ...r.items]);
-          setCursor(r.cursor);
-          setRunning(r.running);
-        })
-        .catch(() => undefined);
-    }, 2000);
-    return () => window.clearInterval(t);
-  }, [open, convId, running, cursor]);
+  // 回合进行中轮询 tail；使用 cursorRef + usePollingInterval 避免重建定时器并支持不可见暂停。
+  usePollingInterval(
+    async () => {
+      if (!convId) return;
+      const r = await api.conversationMessages(convId, cursorRef.current);
+      if (r.items.length) setItems((prev) => [...prev, ...r.items]);
+      cursorRef.current = r.cursor;
+      setCursor(r.cursor);
+      setRunning(r.running);
+    },
+    2000,
+    { enabled: open && Boolean(convId) && running },
+  );
 
   const send = async () => {
     const msg = text.trim();
@@ -124,14 +126,13 @@ export function HostFixSheet({
             <WrenchIcon className="size-4" /> AI 环境修复
           </SheetTitle>
           <SheetDescription>
-            修复助手读取体检结果、分批安装缺失工具并确认结果；manual 类工具会给手工命令。安装走宿主助手（root），只装体检清单内的工具。
+            修复助手读取体检结果、分批安装缺失工具并确认结果；manual
+            类工具会给手工命令。安装走宿主助手（root），只装体检清单内的工具。
           </SheetDescription>
         </SheetHeader>
 
         <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-xs">
-          <Badge variant="outline">
-            缺失可自动安装 {missingCount} 项
-          </Badge>
+          <Badge variant="outline">缺失可自动安装 {missingCount} 项</Badge>
           {state?.busy && <Badge variant="secondary">正在处理上一条…</Badge>}
         </div>
 

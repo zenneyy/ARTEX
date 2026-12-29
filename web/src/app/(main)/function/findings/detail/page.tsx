@@ -34,6 +34,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ZoomableImageDialog } from "@/components/zoomable-image-dialog";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { findingBackTarget } from "@/lib/finding-navigation";
 import { statusMeta } from "@/lib/status";
@@ -655,7 +656,7 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
   const docLabel = (a: TaskArtifact) => {
     const ext = (a.name.split(".").pop() || "").toLowerCase();
     if (["doc", "docx", "odt", "rtf"].includes(ext) || a.kind === "document") return "Word";
-    if (["xls", "xlsx", "ods", "csv"].includes(ext) || a.kind === "spreadsheet") return "Excel/CSV";
+    if (["xls", "xlsx", "ods"].includes(ext) || a.kind === "spreadsheet") return "Excel";
     if (["ppt", "pptx", "odp"].includes(ext) || a.kind === "presentation") return "PPT";
     if (ext === "pdf" || a.kind === "pdf") return "PDF";
     return a.kind;
@@ -686,11 +687,8 @@ function FindingShots({ taskId, findingId }: { taskId?: string; findingId: strin
       setPicking(false);
     }
   };
-  React.useEffect(() => {
-    if (!expanded || !own.some((a) => a.preview_state === "pending")) return;
-    const t = window.setInterval(load, 4000);
-    return () => window.clearInterval(t);
-  }, [expanded, own, load]);
+  const hasPendingPreview = expanded && own.some((a) => a.preview_state === "pending");
+  usePollingInterval(load, hasPendingPreview ? 4000 : null);
   const pickerDialog = (
     <Dialog open={pickerOpen} onOpenChange={setPickerOpen}>
       <DialogContent className="max-w-5xl">

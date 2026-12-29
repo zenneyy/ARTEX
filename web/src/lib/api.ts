@@ -30,6 +30,8 @@ import type {
   C2NativeListener,
   C2NativeSession,
   C2NativeTask,
+  C2NCapabilities,
+  CapabilitySchema,
   ChatAttachment,
   CleanupJob,
   CommandRecord,
@@ -104,6 +106,8 @@ import type {
   LLMURLHint,
   LLMVisionProbeResult,
   LocalProxyCandidate,
+  LogLine,
+  MCPPresets,
   MCPServer,
   MCPTestResult,
   MCPTool,
@@ -123,12 +127,12 @@ import type {
   PayloadBuildRow,
   PayloadTemplate,
   PlanReviewState,
-  PlatformTaxonomy,
   PlaywrightSavedState,
   PlaywrightSession,
   PlaywrightSessionsResp,
   PlaywrightSnapshot,
   ProgramProfile,
+  ProgramTaxonomiesResponse,
   PromptVar,
   PromptVersion,
   ProxyCheckResult,
@@ -144,9 +148,11 @@ import type {
   SecurityAuditResponse,
   SessionTokenUsage,
   Settings,
+  SettingsSchema,
   Severity,
   SkillCall,
   SkillItem,
+  SkillTags,
   SSHProvider,
   SSProject,
   SSSyncSchedule,
@@ -205,7 +211,8 @@ import type {
 } from "@/lib/types";
 
 function handleUnauthorizedResponse(path: string, message: string): never {
-  const preserveAuthForm = path === "/auth/login" || (path === "/auth/change-password" && message !== "未授权");
+  const isSessionInvalid = message === "未授权" || /token|expired|unauthorized/i.test(message);
+  const preserveAuthForm = path === "/auth/login" || (path === "/auth/change-password" && !isSessionInvalid);
   if (typeof window !== "undefined" && !preserveAuthForm) {
     try {
       localStorage.removeItem("artex_token");
@@ -227,10 +234,13 @@ async function readResponseError(r: Response, fallback: string): Promise<string>
     const raw = await r.text();
     if (!raw.trim()) return fallback;
     try {
-      const payload = JSON.parse(raw) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) {
-        return payload.error.trim();
+      const payload = JSON.parse(raw) as { error?: unknown; message?: unknown; detail?: unknown };
+      for (const candidate of [payload.error, payload.message, payload.detail]) {
+        if (typeof candidate === "string" && candidate.trim()) {
+          return candidate.trim();
+        }
       }
+      return raw.trim();
     } catch {
       return raw.trim();
     }
@@ -270,8 +280,20 @@ async function fetchBlob(
   }
   const r = await rawFetch(path);
   const disp = r.headers.get("Content-Disposition") ?? "";
-  const m = disp.match(/filename="?([^"]+)"?/);
-  return { blob: await r.blob(), filename: m?.[1] ?? null };
+  let filename: string | null = null;
+  const starMatch = disp.match(/filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;\s]+)/i);
+  if (starMatch?.[1]) {
+    try {
+      filename = decodeURIComponent(starMatch[1].replace(/^"|"$/g, ""));
+    } catch {
+      filename = starMatch[1].replace(/^"|"$/g, "");
+    }
+  } else {
+    const m = disp.match(/filename\s*=\s*"([^"]+)"|filename\s*=\s*([^;\s]+)/i);
+    const rawName = (m?.[1] ?? m?.[2] ?? "").trim();
+    if (rawName) filename = rawName;
+  }
+  return { blob: await r.blob(), filename };
 }
 
 async function fetchText(path: string, mockText?: () => string): Promise<string> {
@@ -297,7 +319,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await rawFetch(path, {
     ...init,
     headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.body !== undefined ? { "Content-Type": "application/json" } : {}),
       ...(init?.headers as Record<string, string> | undefined),
     },
   });
@@ -366,30 +388,50 @@ export function openAuthenticatedSSE(
   let activeEs: EventSource | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let attempt = 0;
+  let hiddenPaused = typeof document !== "undefined" && document.visibilityState === "hidden";
   const target = sseUrl(path);
-  const crossOrigin =
-    typeof window !== "undefined" &&
-    (target.startsWith("http://") || target.startsWith("https://")) &&
-    !target.startsWith(`${window.location.origin}/`);
+  let crossOrigin = false;
+  if (typeof window !== "undefined" && (target.startsWith("http://") || target.startsWith("https://"))) {
+    try {
+      crossOrigin = new URL(target, window.location.origin).origin !== window.location.origin;
+    } catch {
+      crossOrigin = true;
+    }
+  }
+
+  const clearRetry = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const closeActive = () => {
+    if (activeEs) {
+      const es = activeEs;
+      activeEs = null;
+      es.close();
+    }
+  };
 
   const scheduleReconnect = () => {
-    if (closed || retryTimer !== null) return;
+    if (closed || hiddenPaused || retryTimer !== null) return;
     const delayMs = Math.min(1000 * 2 ** attempt, 15_000);
     attempt = Math.min(attempt + 1, 6);
     retryTimer = setTimeout(() => {
       retryTimer = null;
-      if (!closed) void start();
+      if (!closed && !hiddenPaused) void start();
     }, delayMs);
   };
 
   const start = async () => {
-    if (closed) return;
+    if (closed || hiddenPaused) return;
     let urlWithAuth = target;
     let mintedTicket = false;
     if (crossOrigin && !MOCK) {
       try {
         const res = await post<{ ticket?: string }>("/auth/sse-ticket");
-        if (closed) return;
+        if (closed || hiddenPaused) return;
         if (res?.ticket) {
           const sep = urlWithAuth.includes("?") ? "&" : "?";
           urlWithAuth = `${urlWithAuth}${sep}ticket=${encodeURIComponent(res.ticket)}`;
@@ -398,12 +440,15 @@ export function openAuthenticatedSSE(
       } catch (err) {
         const status = (err as { status?: number } | null)?.status;
         onAuthError?.();
-        if (status === 401) return;
+        if (status === 401) {
+          closed = true;
+          return;
+        }
         scheduleReconnect();
         return;
       }
     }
-    if (closed) return;
+    if (closed || hiddenPaused) return;
     const es = new EventSource(urlWithAuth, { withCredentials: true });
     activeEs = es;
     configure(es);
@@ -412,25 +457,61 @@ export function openAuthenticatedSSE(
     });
     es.addEventListener("error", () => {
       if (closed || activeEs !== es) return;
-      // Single-use SSE tickets cannot be reused by browser EventSource auto-reconnect.
-      // Close the spent EventSource and mint a fresh ticket before reconnecting.
+      if (hiddenPaused) {
+        closeActive();
+        return;
+      }
       if (mintedTicket || es.readyState === EventSource.CLOSED) {
-        es.close();
-        activeEs = null;
+        closeActive();
+        if (!MOCK && typeof fetch !== "undefined") {
+          void fetch("/api/auth/session", { credentials: "include" })
+            .then((r) => {
+              if (closed) return;
+              if (r.status === 401) {
+                closed = true;
+                onAuthError?.();
+                return;
+              }
+              scheduleReconnect();
+            })
+            .catch(() => {
+              scheduleReconnect();
+            });
+          return;
+        }
         scheduleReconnect();
       }
     });
   };
-  void start();
+
+  const onVisibilityChange = () => {
+    if (closed || typeof document === "undefined") return;
+    const hidden = document.visibilityState === "hidden";
+    if (hidden === hiddenPaused) return;
+    hiddenPaused = hidden;
+    if (hidden) {
+      clearRetry();
+      closeActive();
+    } else if (!activeEs) {
+      attempt = 0;
+      void start();
+    }
+  };
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisibilityChange);
+  }
+  if (!hiddenPaused) {
+    void start();
+  }
 
   return () => {
     closed = true;
-    if (retryTimer !== null) {
-      clearTimeout(retryTimer);
-      retryTimer = null;
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     }
-    activeEs?.close();
-    activeEs = null;
+    clearRetry();
+    closeActive();
   };
 }
 
@@ -469,10 +550,12 @@ export function openAuthenticatedComputerWS(
         const res = await post<{ ticket?: string }>("/auth/sse-ticket");
         if (closed) return;
         if (res?.ticket) {
-          targetUrl += `?ticket=${encodeURIComponent(res.ticket)}`;
+          const sep = targetUrl.includes("?") ? "&" : "?";
+          targetUrl += `${sep}ticket=${encodeURIComponent(res.ticket)}`;
         }
       } catch {
         handlers.onAuthError?.();
+        return;
       }
     }
     if (closed) return;
@@ -550,10 +633,12 @@ export function openAuthenticatedAndroidLabWS(
         const res = await post<{ ticket?: string }>("/auth/sse-ticket");
         if (closed) return;
         if (res?.ticket) {
-          targetUrl += `?ticket=${encodeURIComponent(res.ticket)}`;
+          const sep = targetUrl.includes("?") ? "&" : "?";
+          targetUrl += `${sep}ticket=${encodeURIComponent(res.ticket)}`;
         }
       } catch {
         handlers.onAuthError?.();
+        return;
       }
     }
     if (closed) return;
@@ -587,16 +672,18 @@ export function openAuthenticatedAndroidLabWS(
 
 const get = <T>(p: string) => http<T>(p);
 const post = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "POST", body: body ? JSON.stringify(body) : undefined });
+  http<T>(p, { method: "POST", body: body !== undefined ? JSON.stringify(body) : undefined });
 const put = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "PUT", body: body ? JSON.stringify(body) : undefined });
+  http<T>(p, { method: "PUT", body: body !== undefined ? JSON.stringify(body) : undefined });
 const patch = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "PATCH", body: body ? JSON.stringify(body) : undefined });
+  http<T>(p, { method: "PATCH", body: body !== undefined ? JSON.stringify(body) : undefined });
 const del = <T>(p: string, body?: unknown) =>
-  http<T>(p, { method: "DELETE", body: body ? JSON.stringify(body) : undefined });
+  http<T>(p, { method: "DELETE", body: body !== undefined ? JSON.stringify(body) : undefined });
 
 // Go serializes nil slices as JSON null — coerce to [].
 const arr = <T>(x: T[] | null | undefined): T[] => x ?? [];
+const enc = (v: string | number) => encodeURIComponent(String(v));
+const encPath = (p: string) => p.split("/").map(encodeURIComponent).join("/");
 const tq = (task?: string, sep: "?" | "&" = "?") => (task ? `${sep}task=${encodeURIComponent(task)}` : "");
 
 // findingFilterParams 把发现页的筛选条件序列化成 query string。列表 / 分组 /
@@ -644,6 +731,14 @@ export const api = {
   // 后端应用版本号（release 时由 ldflags 注入，默认 "dev"）。
   health: () => get<{ ok: boolean; service: string; version?: string; web_build?: string }>("/health"),
   version: () => get<{ service: string; version: string; web_build?: string }>("/version"),
+  logsHistory: (before = 0, limit = 200) => {
+    const q = new URLSearchParams({ limit: String(limit) });
+    if (before > 0) q.set("before", String(before));
+    return get<{ items: LogLine[]; has_more: boolean }>(`/logs/history?${q.toString()}`).then((r) => ({
+      items: arr(r.items),
+      has_more: !!r.has_more,
+    }));
+  },
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean; setup_token_required?: boolean }>("/auth/status"),
@@ -798,14 +893,14 @@ export const api = {
       `/webshells/${id}/audit`,
     ),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
-  renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
-  pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
+  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${enc(id)}`, input),
+  renameTask: (id: string, name: string) => patch<Task>(`/tasks/${enc(id)}`, { name }),
+  pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${enc(id)}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
   renameTaskCategory: (id: number, name: string) => patch<TaskCategory>(`/task-categories/${id}`, { name }),
   deleteTaskCategory: (id: number) => del<{ deleted: number }>(`/task-categories/${id}`),
   updateTaskCategory: (taskId: string, categoryId?: number) =>
-    patch<Task>(`/tasks/${taskId}/category`, { category_id: categoryId ?? null }),
+    patch<Task>(`/tasks/${enc(taskId)}/category`, { category_id: categoryId ?? null }),
   // categoryId 省略/undefined = 移出分类（后端收到 null）
   updateTasksCategory: (taskIds: string[], categoryId?: number) =>
     post<{ items: BatchCategoryItem[]; category: TaskCategory | null }>("/tasks/category/batch", {
@@ -829,13 +924,13 @@ export const api = {
       llm_failover_state: string;
       reopened_intents: number;
       switch_event?: Activity;
-    }>(`/tasks/${id}/llm`, {
+    }>(`/tasks/${enc(id)}/llm`, {
       llm_profile_ids: llmProfileIds,
       active_llm_profile_id: activeLLMProfileId ?? null,
     }),
-  deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${id}`, options),
+  deleteTask: (id: string, options: DeleteTaskOptions) => del<DeleteTaskResult>(`/tasks/${enc(id)}`, options),
   controlTask: (id: string, action: "pause" | "resume") =>
-    post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${id}/control`, { action }),
+    post<{ id: string; paused: boolean; queued: boolean; status: string }>(`/tasks/${enc(id)}/control`, { action }),
   // 超时任务重启（issue #110）：仅 timeout 状态可重启，重置为 running 续跑（图谱/发现保留）。
   restartTask: (id: string) =>
     post<{ id: string; status: string; queued: boolean; reset_intents: number; timeout_seconds: number }>(
@@ -843,7 +938,7 @@ export const api = {
       {},
     ),
   setTaskAutopilot: (id: string, enabled: boolean, resume: boolean) =>
-    post<{ ok: boolean; autopilot: boolean; resumed: boolean; status: string }>(`/tasks/${id}/autopilot`, {
+    post<{ ok: boolean; autopilot: boolean; resumed: boolean; status: string }>(`/tasks/${enc(id)}/autopilot`, {
       enabled,
       resume,
     }),
@@ -861,7 +956,7 @@ export const api = {
     }));
   },
   taskArchive: (id: number) => get<TaskArchive>(`/task-archives/${id}`),
-  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${id}/archive`),
+  archiveTask: (id: string) => post<TaskArchive>(`/tasks/${enc(id)}/archive`),
   archiveTasks: (taskIds: string[]) =>
     post<{ items: ArchiveBatchItem[] }>("/tasks/archive/batch", { task_ids: taskIds }),
   restoreTaskArchive: (id: number) => post<TaskArchive>(`/task-archives/${id}/restore`),
@@ -882,15 +977,19 @@ export const api = {
       id: number;
       state: "paused" | "open" | "deleted" | "";
       deleted?: { intents: number; facts: number; findings: number; activities: number };
-    }>(`/tasks/${taskId}/intents/${intentId}/control`, { action, reason: reason ?? "", mode: mode ?? "soft" }),
+    }>(`/tasks/${enc(taskId)}/intents/${enc(intentId)}/control`, {
+      action,
+      reason: reason ?? "",
+      mode: mode ?? "soft",
+    }),
   sendWorkerMessage: (taskId: string, intentId: string, message: string, requestId: string) =>
     post<{
       id: number;
       state: "running";
       accepted: true;
       request_id: string;
-    }>(`/tasks/${taskId}/intents/${intentId}/messages`, { message, request_id: requestId }),
-  taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${id}/llm/resolution`),
+    }>(`/tasks/${enc(taskId)}/intents/${enc(intentId)}/messages`, { message, request_id: requestId }),
+  taskLLMResolution: (id: string) => get<TaskLLMResolutions>(`/tasks/${enc(id)}/llm/resolution`),
   taskProgramProfile: (id: string) =>
     get<TaskProgramProfileResponse>(`/tasks/${encodeURIComponent(id)}/program-profile`),
   saveTaskProgramProfile: (id: string, profile: ProgramProfile) =>
@@ -898,9 +997,10 @@ export const api = {
 
   // 重跑一条没跑成功的意图(blocked/exhausted/stopped)：置回 open，worker 会重新认领、从头再跑。
   rerunIntent: (taskId: string, intentId: string) =>
-    post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
+    post<{ id: string; reopened: number }>(`/tasks/${enc(taskId)}/intents/${enc(intentId)}/rerun`),
   // 批量重跑本任务全部 blocked 意图（一次网络/LLM 断连导致多条 blocked 时一键全部重试）。
-  rerunBlocked: (taskId: string) => post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/rerun-blocked`),
+  rerunBlocked: (taskId: string) =>
+    post<{ id: string; reopened: number }>(`/tasks/${enc(taskId)}/intents/rerun-blocked`),
   setActive: (id: string) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
@@ -913,61 +1013,62 @@ export const api = {
       tested: number;
       pct: number | null;
       by_type: { type: string; total: number; tested: number }[];
-    }>(`/tasks/${id}/coverage`),
+    }>(`/tasks/${enc(id)}/coverage`),
   // 资产覆盖图：范围内全部资产 + 连接用的根域名/公司节点，含 tested/in_scope。
-  taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
+  taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${enc(id)}/coverage-graph`),
   // 全局 llm_usage 聚合（仪表盘新版 token 视图）：按 profile 总量 + 按天分桶。
   usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
   // ---- 目标管理（总览）----
   // 本任务全部目标（text/vulnclass/state）。
   taskGoals: (id: string) =>
-    get<{ goals: TaskGoal[] | null }>(`/tasks/${id}/goals`).then((response) => ({ goals: arr(response.goals) })),
+    get<{ goals: TaskGoal[] | null }>(`/tasks/${enc(id)}/goals`).then((response) => ({ goals: arr(response.goals) })),
   // 人工新增目标：写入图谱并通知 planner、复活任务。
   addGoal: (id: string, text: string, vulnclass?: string) =>
-    post<TaskGoal>(`/tasks/${id}/goals`, { text, vulnclass: vulnclass ?? "" }),
+    post<TaskGoal>(`/tasks/${enc(id)}/goals`, { text, vulnclass: vulnclass ?? "" }),
   // 人工修改目标文本（及 vulnclass）：通知 planner「由 old 变为 new」、复活任务。
   updateGoal: (id: string, goalId: string, text: string, vulnclass?: string) =>
-    patch<TaskGoal>(`/tasks/${id}/goals/${goalId}`, { text, vulnclass: vulnclass ?? "" }),
+    patch<TaskGoal>(`/tasks/${enc(id)}/goals/${enc(goalId)}`, { text, vulnclass: vulnclass ?? "" }),
   // 人工删除目标（硬删除）：通知 planner，删除不复活任务。
-  deleteGoal: (id: string, goalId: string) => del<{ ok: boolean }>(`/tasks/${id}/goals/${goalId}`),
+  deleteGoal: (id: string, goalId: string) => del<{ ok: boolean }>(`/tasks/${enc(id)}/goals/${enc(goalId)}`),
 
   // ---- 操作约束管理（总览）----
   // 本任务全部操作约束（allow/deny）。
   taskConstraints: (id: string) =>
-    get<{ constraints: TaskConstraint[] | null }>(`/tasks/${id}/constraints`).then((response) => ({
+    get<{ constraints: TaskConstraint[] | null }>(`/tasks/${enc(id)}/constraints`).then((response) => ({
       constraints: arr(response.constraints),
     })),
   // 新增约束（不通知 planner，下一轮规划自然读到）。
   addConstraint: (id: string, text: string, kind: TaskConstraint["kind"]) =>
-    post<TaskConstraint>(`/tasks/${id}/constraints`, { text, kind }),
+    post<TaskConstraint>(`/tasks/${enc(id)}/constraints`, { text, kind }),
   // 修改约束（文本 + allow/deny）。
   updateConstraint: (id: string, constraintId: string, text: string, kind: TaskConstraint["kind"]) =>
-    patch<TaskConstraint>(`/tasks/${id}/constraints/${constraintId}`, { text, kind }),
+    patch<TaskConstraint>(`/tasks/${enc(id)}/constraints/${enc(constraintId)}`, { text, kind }),
   // 删除约束。
   deleteConstraint: (id: string, constraintId: string) =>
-    del<{ ok: boolean }>(`/tasks/${id}/constraints/${constraintId}`),
+    del<{ ok: boolean }>(`/tasks/${enc(id)}/constraints/${enc(constraintId)}`),
 
   // ---- 任务级资产拦截/允许规则（总览）----
   taskInterceptRules: (id: string) =>
-    get<{ rules: AssetInterceptRule[] | null }>(`/tasks/${id}/intercept-rules`).then((r) => arr(r.rules)),
+    get<{ rules: AssetInterceptRule[] | null }>(`/tasks/${enc(id)}/intercept-rules`).then((r) => arr(r.rules)),
   createTaskInterceptRule: (id: string, rule: AssetInterceptRuleInput) =>
-    post<AssetInterceptRule>(`/tasks/${id}/intercept-rules`, rule),
+    post<AssetInterceptRule>(`/tasks/${enc(id)}/intercept-rules`, rule),
   updateTaskInterceptRule: (id: string, ruleId: number, rule: AssetInterceptRuleInput) =>
-    put<AssetInterceptRule>(`/tasks/${id}/intercept-rules/${ruleId}`, rule),
+    put<AssetInterceptRule>(`/tasks/${enc(id)}/intercept-rules/${ruleId}`, rule),
   deleteTaskInterceptRule: (id: string, ruleId: number) =>
-    del<{ deleted: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}`),
+    del<{ deleted: boolean }>(`/tasks/${enc(id)}/intercept-rules/${ruleId}`),
   toggleTaskInterceptRule: (id: string, ruleId: number, enabled: boolean) =>
-    post<{ ok: boolean; enabled: boolean }>(`/tasks/${id}/intercept-rules/${ruleId}/toggle`, { enabled }),
+    post<{ ok: boolean; enabled: boolean }>(`/tasks/${enc(id)}/intercept-rules/${ruleId}/toggle`, { enabled }),
 
   // 本任务测试范围列表（含继承自来源任务的范围）。
-  taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${id}/scope`),
+  taskScope: (id: string) => get<{ scope: TaskScopeRow[] }>(`/tasks/${enc(id)}/scope`),
   // 手动新增一条测试范围（kind=company/root_domain/subdomain/ip/cidr）。
   addTaskScope: (id: string, kind: string, value: string, reason?: string) =>
-    post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
+    post<TaskScopeRow>(`/tasks/${enc(id)}/scope`, { kind, value, reason }),
   // 删除本任务的一条测试范围。
-  deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
+  deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${enc(id)}/scope/${scopeId}`),
   // 某资产在本任务里关联的意图 / 事实 / 发现（覆盖图节点抽屉用）。
-  taskAssetRefs: (id: string, assetId: number) => get<CoverageAssetRefs>(`/tasks/${id}/asset-refs?asset_id=${assetId}`),
+  taskAssetRefs: (id: string, assetId: number) =>
+    get<CoverageAssetRefs>(`/tasks/${enc(id)}/asset-refs?asset_id=${assetId}`),
 
   // ---- workspace file manager (workDir) ----
   workspaceList: (path = "") => get<WorkspaceListing>(`/workspace/list?path=${encodeURIComponent(path)}`),
@@ -994,9 +1095,9 @@ export const api = {
   // ---- assets ----
   // Server-side paginated: pass limit/offset, get back the page + full match total.
   assets: (type = "", limit = 50, offset = 0) =>
-    get<{ count: number; total: number; assets: Asset[] }>(`/assets?type=${type}&limit=${limit}&offset=${offset}`).then(
-      (r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 }),
-    ),
+    get<{ count: number; total: number; assets: Asset[] }>(
+      `/assets?type=${enc(type)}&limit=${limit}&offset=${offset}`,
+    ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
   searchAssets: (dsl: string, type = "", limit = 50, offset = 0) =>
     get<{ count: number; total: number; assets: Asset[] }>(
       `/assets?dsl=${encodeURIComponent(dsl)}${type ? `&type=${encodeURIComponent(type)}` : ""}&limit=${limit}&offset=${offset}`,
@@ -1017,15 +1118,16 @@ export const api = {
       `/assets?task_id=${encodeURIComponent(taskId)}&dsl=${encodeURIComponent(dsl)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}`,
     ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
   attachTaskAssets: (taskId: string, assetIds: number[], sourceSummary: string) =>
-    post<TaskAssetMutation>(`/tasks/${taskId}/assets`, {
+    post<TaskAssetMutation>(`/tasks/${enc(taskId)}/assets`, {
       asset_ids: assetIds,
       source_summary: sourceSummary,
     }),
   registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
-    post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
-  detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
+    post<TaskAssetScopeMutation>(`/tasks/${enc(taskId)}/assets`, { scope }),
+  detachTaskAsset: (taskId: string, assetId: number) =>
+    del<{ detached: number }>(`/tasks/${enc(taskId)}/assets/${assetId}`),
   taskIntentAssets: (taskId: string) =>
-    get<{ assets: IntentAsset[] }>(`/tasks/${taskId}/intent-assets`).then((r) => arr(r.assets)),
+    get<{ assets: IntentAsset[] }>(`/tasks/${enc(taskId)}/intent-assets`).then((r) => arr(r.assets)),
 
   // ---- companies (企业 + 资产范围；归属唯一来源) ----
   companies: () => get<Company[]>("/companies").then(arr),
@@ -1101,18 +1203,18 @@ export const api = {
   },
   getFinding: (id: string, contextTaskId?: string) =>
     get<Finding>(
-      `/exploration/findings/${id}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
+      `/exploration/findings/${enc(id)}${contextTaskId ? `?context_task=${encodeURIComponent(contextTaskId)}` : ""}`,
     ),
   findingRegression: (id: string) => get<FindingRegressionResponse>(`/findings/${encodeURIComponent(id)}/regression`),
   checkFindingRegression: (id: string, allowWrite = false) =>
     post<FindingRegressionCheck>(`/findings/${encodeURIComponent(id)}/regression/check`, { allow_write: allowWrite }),
   findingTraffic: (id: string, contextTask?: string) =>
     get<FindingTraffic>(
-      `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${enc(id)}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
     ),
   bindFindingTraffic: (id: string, traffic_refs: TrafficEvidenceRef[], contextTask?: string) =>
     post<FindingTraffic>(
-      `/exploration/findings/${id}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${enc(id)}/traffic${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { traffic_refs },
     ),
   editFindingTraffic: (
@@ -1123,22 +1225,22 @@ export const api = {
     contextTask?: string,
   ) =>
     patch<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${enc(id)}/traffic/${enc(bindingId)}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { version, ...fields },
     ),
   removeFindingTraffic: (id: string, bindingId: string, version: number, contextTask?: string) =>
     del<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${enc(id)}/traffic/${enc(bindingId)}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { version },
     ),
   orderFindingTraffic: (id: string, binding_ids: string[], version: number, contextTask?: string) =>
     http<FindingTraffic>(
-      `/exploration/findings/${id}/traffic/order${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${enc(id)}/traffic/order${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { method: "PUT", body: JSON.stringify({ binding_ids, version }) },
     ),
   findingTrafficDetail: (id: string, bindingId: string, contextTask?: string) =>
     get<FindingTrafficDetail>(
-      `/exploration/findings/${id}/traffic/${bindingId}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${enc(id)}/traffic/${enc(bindingId)}${contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : ""}`,
     ),
   findingTrafficBody: (
     id: string,
@@ -1148,7 +1250,7 @@ export const api = {
     contextTask?: string,
   ) =>
     get<EvidenceBodyPreview>(
-      `/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&offset=${offset}${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${enc(id)}/traffic/${enc(bindingId)}/body?side=${side}&offset=${offset}${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
     ),
   downloadFindingTrafficBody: async (
     id: string,
@@ -1157,7 +1259,7 @@ export const api = {
     contextTask?: string,
   ) => {
     const { blob, filename } = await fetchBlob(
-      `/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
+      `/exploration/findings/${enc(id)}/traffic/${enc(bindingId)}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
       () => ({
         blob: new Blob([`（demo）evidence-${bindingId}-${side}`], { type: "application/octet-stream" }),
         filename: `evidence-${bindingId}-${side}.bin`,
@@ -1166,9 +1268,11 @@ export const api = {
     triggerBlobDownload(blob, filename ?? `evidence-${bindingId}-${side}.bin`);
   },
   // 漏洞链路:该漏洞节点回溯到任务初始节点的子图(节点 + 关系)。
-  findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
-  setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
-  setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
+  findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${enc(id)}/lineage`),
+  setFindingStatus: (id: string, status: FindingStatus) =>
+    patch<Finding>(`/exploration/findings/${enc(id)}`, { status }),
+  setFindingSeverity: (id: string, severity: Severity) =>
+    patch<Finding>(`/exploration/findings/${enc(id)}`, { severity }),
   // 一次保存漏洞的名称/类别/严重等级(发现列表行内编辑用),只传出现的字段。
   updateFinding: (
     id: string,
@@ -1179,14 +1283,14 @@ export const api = {
       status?: FindingStatus;
       report_lang?: "en" | "zh";
     },
-  ) => patch<Finding>(`/exploration/findings/${id}`, fields),
+  ) => patch<Finding>(`/exploration/findings/${enc(id)}`, fields),
   regenerateFindingReport: (id: number | string, lang?: "en" | "zh") =>
     post<{ queued: boolean; finding_id: number; lang: "en" | "zh" }>(
       `/findings/${encodeURIComponent(String(id))}/report/regenerate`,
       lang ? { lang } : {},
     ),
   // 删除漏洞:移除 findings 记录 + 来源探索节点(从发现列表/任务发现 Tab/探索图一并消失)。
-  deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
+  deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${enc(id)}`),
   findingRetests: (id: string) =>
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
@@ -1206,7 +1310,7 @@ export const api = {
       }`,
     ).then((r) => ({ candidates: arr(r.candidates), states: arr(r.retest_states) })),
   deepenFinding: (id: string, description: string) =>
-    post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
+    post<FindingDeepenResponse>(`/exploration/findings/${enc(id)}/deepen`, { description }),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
   tokenStats: (task?: string) =>
     get<{ workers: TokenUsage[]; sessions: SessionTokenUsage[]; total: TokenTotal }>(
@@ -1219,37 +1323,41 @@ export const api = {
   // 任务成本估算（内置参考价；响应带 pricing_note 与未定价模型）。
   taskCost: (task: string) => get<TaskCostEstimate>(`/tokens/cost${tq(task)}`),
   // 登录凭据自检：用任务配置的真实登录请求验证凭据是否可用。
-  taskAuthCheck: (taskId: string) => post<AuthCheckResult>(`/tasks/${taskId}/auth-check`, {}),
+  taskAuthCheck: (taskId: string) => post<AuthCheckResult>(`/tasks/${enc(taskId)}/auth-check`, {}),
   // 任务级多角色凭据池（#24）：列表/创建/编辑/删除/逐条自检。
   taskCredentials: (taskId: string) =>
-    get<{ credentials: TaskCredential[] | null }>(`/tasks/${taskId}/credentials`).then((r) => ({
+    get<{ credentials: TaskCredential[] | null }>(`/tasks/${enc(taskId)}/credentials`).then((r) => ({
       credentials: arr(r.credentials),
     })),
   programTaxonomies: () =>
-    get<{ taxonomies: PlatformTaxonomy[] }>("/program-taxonomies").then((r) => arr(r.taxonomies)),
+    get<ProgramTaxonomiesResponse>("/program-taxonomies").then((r) => ({
+      taxonomies: arr(r?.taxonomies),
+      platform_labels: r?.platform_labels ?? {},
+      severity_map: r?.severity_map ?? {},
+    })),
   previewCheckTaskCredential: (input: TaskCredentialInput) =>
     post<{ result: AuthCheckResult }>("/tasks/credentials/preview-check", input),
   createTaskCredential: (taskId: string, input: TaskCredentialInput) =>
-    post<TaskCredential>(`/tasks/${taskId}/credentials`, input),
+    post<TaskCredential>(`/tasks/${enc(taskId)}/credentials`, input),
   updateTaskCredential: (taskId: string, credentialId: number, input: TaskCredentialInput) =>
-    put<TaskCredential>(`/tasks/${taskId}/credentials/${credentialId}`, input),
+    put<TaskCredential>(`/tasks/${enc(taskId)}/credentials/${credentialId}`, input),
   deleteTaskCredential: (taskId: string, credentialId: number) =>
-    del<{ ok: boolean }>(`/tasks/${taskId}/credentials/${credentialId}`),
+    del<{ ok: boolean }>(`/tasks/${enc(taskId)}/credentials/${credentialId}`),
   checkTaskCredential: (taskId: string, credentialId: number) =>
-    post<TaskCredentialCheck>(`/tasks/${taskId}/credentials/${credentialId}/check`, {}),
+    post<TaskCredentialCheck>(`/tasks/${enc(taskId)}/credentials/${credentialId}/check`, {}),
   // 任务证据附件：列表 / 下载地址（图片直链同源带 cookie，可直接当 img src）。
   taskArtifacts: (taskId: string) =>
-    get<{ artifacts: TaskArtifact[] }>(`/tasks/${taskId}/artifacts`).then((r) => arr(r.artifacts)),
-  artifactUrl: (taskId: string, artifactId: number) => `/api/tasks/${taskId}/artifacts/${artifactId}`,
-  artifactsExportUrl: (taskId: string) => `/api/tasks/${taskId}/artifacts/export`,
+    get<{ artifacts: TaskArtifact[] }>(`/tasks/${enc(taskId)}/artifacts`).then((r) => arr(r.artifacts)),
+  artifactUrl: (taskId: string, artifactId: number) => `/api/tasks/${enc(taskId)}/artifacts/${artifactId}`,
+  artifactsExportUrl: (taskId: string) => `/api/tasks/${enc(taskId)}/artifacts/export`,
   scanTaskArtifacts: (taskId: string) =>
-    post<{ added: number; skipped: number; truncated: number }>(`/tasks/${taskId}/artifacts/scan`, {}),
+    post<{ added: number; skipped: number; truncated: number }>(`/tasks/${enc(taskId)}/artifacts/scan`, {}),
   // 修改附件归属（v0.4.20）：finding_id=0 表示任务级。
   updateTaskArtifact: (taskId: string, artifactId: number, findingId: number) =>
-    patch<{ artifact: TaskArtifact }>(`/tasks/${taskId}/artifacts/${artifactId}`, { finding_id: findingId }),
+    patch<{ artifact: TaskArtifact }>(`/tasks/${enc(taskId)}/artifacts/${artifactId}`, { finding_id: findingId }),
 
   deleteTaskArtifact: (taskId: string, artifactId: number) =>
-    del<{ ok: boolean; freed_bytes: number }>(`/tasks/${taskId}/artifacts/${artifactId}`),
+    del<{ ok: boolean; freed_bytes: number }>(`/tasks/${enc(taskId)}/artifacts/${artifactId}`),
   // 文档预览（v0.4.21）：第 N 页 JPEG / 手动重新生成。
   // 智能关联（v0.4.42）：把任务级数据/日志证据按主机交叉自动归属到唯一命中的漏洞。
   artifactsAutoBind: (taskId: string) =>
@@ -1261,9 +1369,9 @@ export const api = {
   artifactDataPreview: (taskId: string, artifactId: number) =>
     get<DataPreviewPayload>(`/tasks/${encodeURIComponent(taskId)}/artifacts/${artifactId}/data-preview`),
   artifactPreviewUrl: (taskId: string, artifactId: number, page: number) =>
-    `/api/tasks/${taskId}/artifacts/${artifactId}/preview/${page}`,
+    `/api/tasks/${enc(taskId)}/artifacts/${artifactId}/preview/${page}`,
   regenerateArtifactPreview: (taskId: string, artifactId: number) =>
-    post<{ state: string }>(`/tasks/${taskId}/artifacts/${artifactId}/preview`, {}),
+    post<{ state: string }>(`/tasks/${enc(taskId)}/artifacts/${artifactId}/preview`, {}),
   tokenDaily: (days = 30) => get<DailyTokenBucket[]>(`/tokens/daily?days=${days}`).then(arr),
   conversationTokens: () =>
     get<ConvTokenSummary[]>("/tokens/conversations")
@@ -1401,6 +1509,8 @@ export const api = {
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
   setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  settingsSchema: () => get<SettingsSchema>("/settings/schema"),
+  capabilitySchema: () => get<CapabilitySchema>("/capability/schema"),
 
   // ---- 资源自适应（容量探测 / 计划 / 手工覆盖） ----
   resourceStatus: () => get<ResourceStatus>(`/resource`),
@@ -1650,8 +1760,8 @@ export const api = {
   hostenvSaveSources: (sources: HostInstallSources) => put<HostInstallSources>(`/hostenv/sources`, sources),
   hostenvInstall: (id: string) => post<InstallJob>(`/hostenv/install`, { id }),
   hostenvInstallBatch: (ids: string[]) => post<InstallBatchResult>(`/hostenv/install-batch`, { ids }),
-  hostenvJob: (jobId: string) => get<InstallJob>(`/hostenv/jobs/${jobId}`),
-  hostenvCancel: (jobId: string) => post<{ ok: boolean }>(`/hostenv/jobs/${jobId}/cancel`, {}),
+  hostenvJob: (jobId: string) => get<InstallJob>(`/hostenv/jobs/${enc(jobId)}`),
+  hostenvCancel: (jobId: string) => post<{ ok: boolean }>(`/hostenv/jobs/${enc(jobId)}/cancel`, {}),
   // AI 环境修复（issue #104）：幂等打开全局 hostfix 会话；POST 会带回组装好的
   // 首条消息（前端发到既有会话消息链路），GET 只查不建。
   hostFixStart: () => post<HostFixState>(`/hostenv/fix`, {}),
@@ -1731,7 +1841,7 @@ export const api = {
     if (format && format !== "docx") qs.set("format", format);
     if (lang) qs.set("lang", lang);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    const { blob, filename } = await fetchBlob(`/findings/${id}/export${suffix}`, () => ({
+    const { blob, filename } = await fetchBlob(`/findings/${enc(id)}/export${suffix}`, () => ({
       blob: new Blob([`# ARTEX Finding #${id} (${format.toUpperCase()})\n`], {
         type: format === "html" ? "text/html" : format === "md" ? "text/markdown" : "application/octet-stream",
       }),
@@ -1747,13 +1857,13 @@ export const api = {
     ),
   chat: (message: string, task?: string, attachments?: ChatAttachment[], seg?: number) =>
     post<{ reply: string; mode: string }>(`/chat${tq(task)}`, { message, attachments, seg }),
-  chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
+  chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${enc(taskId)}/chat/status`),
   // 方式1 文件上传:落到会话/任务工作目录 uploads/，返回可供 agent Read 的相对路径。
   chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
     return postForm<{ attachments: ChatAttachment[] }>(
-      `/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`,
+      `/chat/upload?scope=${enc(scope)}&id=${encodeURIComponent(id)}`,
       fd,
       () => ({
         attachments: files.map((f) => ({
@@ -1765,8 +1875,16 @@ export const api = {
       }),
     );
   },
-  stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
-  gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),
+  stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${enc(taskId)}/chat/stop`, {}),
+  gc: (ttl = 86400) =>
+    post<{
+      removed: number;
+      links_removed?: number;
+      anchors_removed?: number;
+      assets_trimmed?: number;
+      temp_files_removed?: number;
+      ttl_seconds?: number;
+    }>(`/gc?ttl=${enc(ttl)}`, {}),
 
   // ---- LLM ----
   getLLM: () =>
@@ -1993,14 +2111,14 @@ export const api = {
 
   // ---- agents ----
   agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),
-  getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),
+  getAgent: (key: string) => get<AgentDetail>(`/agents/${enc(key)}`),
   createAgent: (key: string, name: string, description = "") => post<Agent>("/agents", { key, name, description }),
   updateAgent: (key: string, name: string, description = "", enabled?: boolean) =>
     patch<{ ok: boolean }>(
-      `/agents/${key}`,
+      `/agents/${enc(key)}`,
       enabled === undefined ? { name, description } : { name, description, enabled },
     ),
-  deleteAgent: (key: string) => del<{ deleted: string }>(`/agents/${key}`),
+  deleteAgent: (key: string) => del<{ deleted: string }>(`/agents/${enc(key)}`),
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
@@ -2040,27 +2158,30 @@ export const api = {
     post<{ status: string }>(`/conversations/${id}/messages`, { message, attachments }),
   stopConversation: (id: number) => post<{ status: string }>(`/conversations/${id}/stop`, {}),
   saveAgentPrompt: (key: string, template: string, note = "") =>
-    put<{ version: number }>(`/agents/${key}/prompt`, { template, note }),
-  resetAgentPrompt: (key: string) => post<{ version: number }>(`/agents/${key}/prompt/reset`, {}),
+    put<{ version: number }>(`/agents/${enc(key)}/prompt`, { template, note }),
+  resetAgentPrompt: (key: string) => post<{ version: number }>(`/agents/${enc(key)}/prompt/reset`, {}),
   // 收尾提示词(超时/步数耗尽的 settlement 提示);prompt 空串=清除覆盖、用内置默认;
   // max_turns 省略则不动、传 0=用内置默认轮数
   saveAgentWrapup: (key: string, prompt: string, maxTurns?: number) =>
-    put<{ ok: boolean }>(`/agents/${key}/wrapup`, { prompt, max_turns: maxTurns }),
+    put<{ ok: boolean }>(`/agents/${enc(key)}/wrapup`, { prompt, max_turns: maxTurns }),
   resetAgentWrapup: (key: string) =>
-    post<{ ok: boolean; wrapup_default: string; wrapup_max_turns_default: number }>(`/agents/${key}/wrapup/reset`, {}),
+    post<{ ok: boolean; wrapup_default: string; wrapup_max_turns_default: number }>(
+      `/agents/${enc(key)}/wrapup/reset`,
+      {},
+    ),
   // 任务级超时收尾词(仅 worker/planner);prompt 空=清除、用内置默认
   saveAgentTaskTimeoutWrapup: (key: string, prompt: string, maxTurns?: number) =>
-    put<{ ok: boolean }>(`/agents/${key}/wrapup/task-timeout`, { prompt, max_turns: maxTurns }),
+    put<{ ok: boolean }>(`/agents/${enc(key)}/wrapup/task-timeout`, { prompt, max_turns: maxTurns }),
   resetAgentTaskTimeoutWrapup: (key: string) =>
     post<{ ok: boolean; task_timeout_wrapup_default: string; task_timeout_wrapup_max_turns_default: number }>(
-      `/agents/${key}/wrapup/task-timeout/reset`,
+      `/agents/${enc(key)}/wrapup/task-timeout/reset`,
       {},
     ),
   // P3 triggers (仅自定义 agent)
   agentTriggers: (key: string) =>
-    get<{ triggers: AgentTrigger[] }>(`/agents/${key}/triggers`).then((r) => arr(r.triggers)),
+    get<{ triggers: AgentTrigger[] }>(`/agents/${enc(key)}/triggers`).then((r) => arr(r.triggers)),
   createTrigger: (key: string, t: Omit<AgentTrigger, "id" | "agent_key" | "last_fire">) =>
-    post<AgentTrigger>(`/agents/${key}/triggers`, t),
+    post<AgentTrigger>(`/agents/${enc(key)}/triggers`, t),
   updateTrigger: (id: number, t: Omit<AgentTrigger, "id" | "agent_key" | "last_fire">) =>
     patch<{ ok: boolean }>(`/triggers/${id}`, t),
   deleteTrigger: (id: number) => del<{ deleted: number }>(`/triggers/${id}`),
@@ -2077,41 +2198,41 @@ export const api = {
       trigger_merge_mode?: "by_task" | "all" | "none";
       trigger_max_parallel?: number;
     },
-  ) => put<{ ok: boolean }>(`/agents/${key}/config`, patch),
+  ) => put<{ ok: boolean }>(`/agents/${enc(key)}/config`, patch),
   agentPromptVersions: (key: string) =>
-    get<{ versions: PromptVersion[] }>(`/agents/${key}/prompts`).then((r) => arr(r.versions)),
+    get<{ versions: PromptVersion[] }>(`/agents/${enc(key)}/prompts`).then((r) => arr(r.versions)),
   agentVariables: (key: string) =>
-    get<{ variables: PromptVar[] }>(`/agents/${key}/variables`).then((r) => arr(r.variables)),
+    get<{ variables: PromptVar[] }>(`/agents/${enc(key)}/variables`).then((r) => arr(r.variables)),
   previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) =>
-    post<{ rendered: string; error?: string }>(`/agents/${key}/prompt/preview`, { template, sample }),
+    post<{ rendered: string; error?: string }>(`/agents/${enc(key)}/prompt/preview`, { template, sample }),
   // 只读装配链：不连接 MCP、不建 provider，运行时段只给注入点与门控。
   agentPromptChain: (key: string, profileId?: string) =>
     get<AgentPromptChain>(
-      `/agents/${key}/prompt/chain${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
+      `/agents/${enc(key)}/prompt/chain${profileId ? `?profile_id=${encodeURIComponent(profileId)}` : ""}`,
     ),
   // (Agent, LLM 配置) 的 effort 覆盖：GET 同时返回每个配置的解析结果，避免 N+1。
-  agentEffortOverrides: (key: string) => get<AgentEffortOverrides>(`/agents/${key}/llm-effort-overrides`),
+  agentEffortOverrides: (key: string) => get<AgentEffortOverrides>(`/agents/${enc(key)}/llm-effort-overrides`),
   setAgentEffortOverride: (key: string, profileId: number, effort: string) =>
-    http<void>(`/agents/${key}/llm-effort-overrides/${profileId}`, {
+    http<void>(`/agents/${enc(key)}/llm-effort-overrides/${profileId}`, {
       method: "PUT",
       body: JSON.stringify({ reasoning_effort: effort }),
     }),
   deleteAgentEffortOverride: (key: string, profileId: number) =>
-    http<void>(`/agents/${key}/llm-effort-overrides/${profileId}`, { method: "DELETE" }),
+    http<void>(`/agents/${enc(key)}/llm-effort-overrides/${profileId}`, { method: "DELETE" }),
   // (Agent × LLM 配置) 的独立提示词覆盖：无行 = 继承配置默认；prompt="" = 本 Agent
   // 不注入；非空 = 覆盖默认。覆盖不受配置的 prompt_apply_inherited 限制。
   agentPromptOverrides: (key: string) =>
     get<{
       agent_key: string;
       overrides: { profile_id: number; prompt: string; prompt_mode: string; updated_at?: string }[];
-    }>(`/agents/${key}/llm-prompt-overrides`),
+    }>(`/agents/${enc(key)}/llm-prompt-overrides`),
   setAgentPromptOverride: (key: string, profileId: number, prompt: string, mode: string) =>
-    http<void>(`/agents/${key}/llm-prompt-overrides/${profileId}`, {
+    http<void>(`/agents/${enc(key)}/llm-prompt-overrides/${profileId}`, {
       method: "PUT",
       body: JSON.stringify({ prompt, prompt_mode: mode }),
     }),
   deleteAgentPromptOverride: (key: string, profileId: number) =>
-    http<void>(`/agents/${key}/llm-prompt-overrides/${profileId}`, { method: "DELETE" }),
+    http<void>(`/agents/${enc(key)}/llm-prompt-overrides/${profileId}`, { method: "DELETE" }),
   // 只读路由投影：静态来源链/池 + 任务内运行期转跳历史。不构建 provider。
   agentLLMRoute: (key: string, opts?: { taskId?: string; limit?: number; before?: number }) => {
     const q = new URLSearchParams();
@@ -2119,12 +2240,12 @@ export const api = {
     if (opts?.limit) q.set("limit", String(opts.limit));
     if (opts?.before) q.set("before", String(opts.before));
     const qs = q.toString();
-    return get<AgentLLMRoute>(`/agents/${key}/llm-route${qs ? `?${qs}` : ""}`);
+    return get<AgentLLMRoute>(`/agents/${enc(key)}/llm-route${qs ? `?${qs}` : ""}`);
   },
   getAgentVisibility: (key: string) =>
-    get<{ mcp: number[]; mcp_tools?: Record<string, string[]>; skill: string[] }>(`/agents/${key}/visibility`),
+    get<{ mcp: number[]; mcp_tools?: Record<string, string[]>; skill: string[] }>(`/agents/${enc(key)}/visibility`),
   setAgentVisibility: (key: string, mcp: number[], skill: string[], mcpTools?: Record<string, string[]>) =>
-    put<{ ok: boolean }>(`/agents/${key}/visibility`, {
+    put<{ ok: boolean }>(`/agents/${enc(key)}/visibility`, {
       mcp,
       skill,
       ...(mcpTools ? { mcp_tools: mcpTools } : {}),
@@ -2133,8 +2254,8 @@ export const api = {
   // ---- tools (内置工具目录) ----
   tools: () => get<{ tools: Tool[] }>("/tools").then((r) => arr(r.tools)),
   saveTool: (key: string, patch: Pick<Tool, "description" | "schema" | "agents" | "enabled">) =>
-    put<{ ok: boolean }>(`/tools/${key}`, patch),
-  resetTool: (key: string) => post<{ ok: boolean }>(`/tools/${key}/reset`, {}),
+    put<{ ok: boolean }>(`/tools/${enc(key)}`, patch),
+  resetTool: (key: string) => post<{ ok: boolean }>(`/tools/${enc(key)}/reset`, {}),
   // custom tools (自定义工具)
   createCustomTool: (
     t: Pick<Tool, "key" | "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">,
@@ -2142,14 +2263,15 @@ export const api = {
   updateCustomTool: (
     key: string,
     t: Pick<Tool, "description" | "schema" | "agents" | "enabled" | "kind" | "exec" | "deferred">,
-  ) => put<{ ok: boolean }>(`/tools/custom/${key}`, t),
-  deleteCustomTool: (key: string) => del<{ deleted: string }>(`/tools/custom/${key}`),
+  ) => put<{ ok: boolean }>(`/tools/custom/${enc(key)}`, t),
+  deleteCustomTool: (key: string) => del<{ deleted: string }>(`/tools/custom/${enc(key)}`),
   testCustomTool: (body: { kind: string; exec: Record<string, unknown>; params: Record<string, unknown> }) =>
     post<{ output: string; is_error: boolean }>("/tools/custom/test", body),
   detectPython: () => post<{ python_interpreter: string }>("/settings/python/detect", {}),
 
   // ---- mcp ----
   mcpServers: () => get<{ servers: MCPServer[] }>("/mcp").then((r) => arr(r.servers)),
+  mcpPresets: () => get<MCPPresets>("/mcp/presets"),
   saveMcpServer: (m: Partial<MCPServer>) => post<{ id: number }>("/mcp", m),
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
   mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
@@ -2163,7 +2285,7 @@ export const api = {
     const qs = q.toString();
     return get<HexStrikeStatusResponse>(`/hexstrike/status${qs ? `?${qs}` : ""}`);
   },
-  securityAudit: (limit = 100) => get<SecurityAuditResponse>(`/security/audit?limit=${limit}`),
+  securityAudit: (limit = 100) => get<SecurityAuditResponse>(`/security/audit?limit=${enc(limit)}`),
 
   // ---- 资产同步 (ScopeSentry 数据源) ----
   ssStatus: () =>
@@ -2217,31 +2339,33 @@ export const api = {
       files: 1,
     }));
   },
-  deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${name}`),
+  deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${enc(name)}`),
   updateSkillMeta: (
     name: string,
-    meta: { mcps?: string[]; description?: string; license?: string; compatibility?: string },
-  ) => put<{ ok: boolean }>(`/skills/${name}/meta`, meta),
-  createSkillDir: (skill: string, path: string) => post<{ dir: string }>(`/skills/${skill}/dirs`, { path }),
-  skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${name}/files`).then((r) => r.files),
+    meta: { mcps?: string[]; description?: string; license?: string; compatibility?: string; tags?: SkillTags },
+  ) => put<{ ok: boolean }>(`/skills/${enc(name)}/meta`, meta),
+  createSkillDir: (skill: string, path: string) => post<{ dir: string }>(`/skills/${enc(skill)}/dirs`, { path }),
+  skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${enc(name)}/files`).then((r) => r.files),
   readSkillFile: (name: string, file: string) =>
-    get<{ content: string; file: string }>(`/skills/${name}/files/${file}`).then((r) => r.content),
+    get<{ content: string; file: string }>(`/skills/${enc(name)}/files/${encPath(file)}`).then((r) => r.content),
   writeSkillFile: (name: string, file: string, content: string) =>
-    put<{ ok: boolean }>(`/skills/${name}/files/${file}`, { content }),
-  deleteSkillPath: (skill: string, path: string) => del<{ deleted: string }>(`/skills/${skill}/files/${path}`),
+    put<{ ok: boolean }>(`/skills/${enc(name)}/files/${encPath(file)}`, { content }),
+  deleteSkillPath: (skill: string, path: string) =>
+    del<{ deleted: string }>(`/skills/${enc(skill)}/files/${encPath(path)}`),
   skillUsage: (name: string, limit = 50) =>
-    get<{ calls: SkillCall[] }>(`/skills/${name}/usage?limit=${limit}`).then((r) => arr(r.calls)),
+    get<{ calls: SkillCall[] }>(`/skills/${enc(name)}/usage?limit=${limit}`).then((r) => arr(r.calls)),
   missingSkills: (limit = 20) =>
     get<{ missing: MissingSkill[] }>(`/skills/missing?limit=${limit}`).then((r) => arr(r.missing)),
 
   // ---- visibility (MCP resource side) ---- (agent ids are strings per spec)
   resourceVisibility: (kind: string, id: number) =>
-    get<{ agents: string[] }>(`/visibility/${kind}/${id}`).then((r) => arr(r.agents)),
+    get<{ agents: string[] }>(`/visibility/${enc(kind)}/${id}`).then((r) => arr(r.agents)),
   toggleVisibility: (agentId: string, kind: string, resourceId: number, visible: boolean) =>
     post<{ ok: boolean }>("/visibility/toggle", { agent_id: agentId, kind, resource_id: resourceId, visible }),
 
   // ---- visibility (Skill，按名称) ----
-  skillVisibility: (name: string) => get<{ agents: string[] }>(`/visibility/skill/${name}`).then((r) => arr(r.agents)),
+  skillVisibility: (name: string) =>
+    get<{ agents: string[] }>(`/visibility/skill/${enc(name)}`).then((r) => arr(r.agents)),
   toggleSkillVisibility: (agentId: string, skillName: string, visible: boolean) =>
     post<{ ok: boolean }>("/visibility/skill/toggle", { agent_id: agentId, skill_name: skillName, visible }),
 
@@ -2366,8 +2490,9 @@ export const api = {
 
   // ---- 原生 C2（脚本植入体）----
   // 植入体注册是 pending，必须经 sessions approve 放行；拒绝是终态。
+  c2nCapabilities: () => get<C2NCapabilities>("/c2n/capabilities"),
   c2NativeListeners: (task_id?: number) =>
-    get<{ listeners: C2NativeListener[] }>(`/c2n/listeners${task_id ? `?task_id=${task_id}` : ""}`).then((r) => ({
+    get<{ listeners: C2NativeListener[] }>(`/c2n/listeners${task_id ? `?task_id=${enc(task_id)}` : ""}`).then((r) => ({
       listeners: arr(r.listeners),
     })),
   c2NativeCreateListener: (payload: {
@@ -2568,10 +2693,8 @@ export const api = {
       `/tasks/${encodeURIComponent(id)}/computer/burp-chain`,
       payload,
     ),
-  taskComputerResolveChallenge: (
-    id: string,
-    payload: { challenge_id?: string; action?: "solved" | "skipped" } = {},
-  ) => post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/challenge/resolve`, payload),
+  taskComputerResolveChallenge: (id: string, payload: { challenge_id?: string; action?: "solved" | "skipped" } = {}) =>
+    post<TaskBrowserState>(`/tasks/${encodeURIComponent(id)}/computer/challenge/resolve`, payload),
 
   // ---- Sandbox Containers & Live Isolation Verification ----
   sandboxStatus: () => get<SandboxStatusResponse>("/sandbox/status"),
@@ -2598,6 +2721,17 @@ export const api = {
       `/patch-watch/sources/${id}/poll`,
       {},
     ),
+  updatePatchWatchWebhook: (id: number, payload: { async?: boolean; ref?: string; after?: string } = {}) =>
+    post<{
+      accepted?: boolean;
+      already_running?: boolean;
+      watch_id?: number;
+      changed?: boolean;
+      diff_event?: import("./types").PatchDiffEvent;
+      webhook?: boolean;
+      ref?: string;
+      after?: string;
+    }>(`/patch-watch/${enc(id)}/webhook`, payload),
   patchWatchEvents: (taskId?: string, watchId?: number) => {
     const q = new URLSearchParams();
     if (taskId) q.set("task_id", taskId);

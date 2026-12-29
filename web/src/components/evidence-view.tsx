@@ -5,7 +5,7 @@ import * as React from "react";
 import { CopyIcon } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 
 // EvidenceView 把 agent 写的 evidence 自由文本（curl 命令 + # 小节注释 + JSON
 // 响应混排）渲染成可读的分块排版（用户反馈：原来一整坨 pre 太草率）。纯展示层
@@ -17,14 +17,19 @@ import { cn } from "@/lib/utils";
 export function EvidenceView({ text, className }: { text: string; className?: string }) {
   const blocks = React.useMemo(() => parseEvidence(text ?? ""), [text]);
   const [copied, setCopied] = React.useState(false);
+  const copyTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* clipboard 不可用时静默 */
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
     }
   };
 
@@ -47,7 +52,7 @@ export function EvidenceView({ text, className }: { text: string; className?: st
               <div
                 key={i}
                 className="mt-2 mb-1 border-primary/40 border-l-2 pl-2 font-semibold text-foreground first:mt-0"
-                >
+              >
                 {b.text}
               </div>
             );
@@ -57,10 +62,7 @@ export function EvidenceView({ text, className }: { text: string; className?: st
           }
           if (b.kind === "code") {
             return (
-              <pre
-                key={i}
-                className="overflow-x-auto rounded border bg-muted/60 px-2 py-1.5 whitespace-pre-wrap"
-              >
+              <pre key={i} className="overflow-x-auto rounded border bg-muted/60 px-2 py-1.5 whitespace-pre-wrap">
                 {b.text}
               </pre>
             );
@@ -97,12 +99,7 @@ function JsonBlock({ raw }: { raw: string }) {
   const clipped = !expanded && lines.length > 12;
   return (
     <div className="rounded border bg-muted/60">
-      <pre
-        className={cn(
-          "overflow-auto px-2 py-1.5 whitespace-pre",
-          clipped ? "max-h-72 overflow-y-auto" : "",
-        )}
-      >
+      <pre className={cn("overflow-auto px-2 py-1.5 whitespace-pre", clipped ? "max-h-72 overflow-y-auto" : "")}>
         {clipped ? lines.slice(0, 12).join("\n") + "\n…" : pretty}
       </pre>
       {lines.length > 12 && (
@@ -145,10 +142,15 @@ export function parseEvidence(text: string): Block[] {
       continue;
     }
     // JSON 行（以 { 或 [ 开头且能 parse → 独立美化块；跨行 JSON 由 parse 失败兜底原样）
-    if ((trimmed.startsWith("{") || trimmed.startsWith("[")) && trimmed.length > 40) {
-      flushText();
-      blocks.push({ kind: "json", text: trimmed });
-      continue;
+    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+      try {
+        JSON.parse(trimmed);
+        flushText();
+        blocks.push({ kind: "json", text: trimmed });
+        continue;
+      } catch {
+        // 非完整 JSON 行（例如带时间戳的日志行），按普通文本渲染
+      }
     }
     if (/^#{1,4}\s/.test(trimmed)) {
       flushText();

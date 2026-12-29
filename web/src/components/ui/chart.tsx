@@ -1,10 +1,16 @@
 "use client"
 
 import * as React from "react"
-import * as RechartsPrimitive from "recharts"
+import dynamic from "next/dynamic"
+import type * as RechartsPrimitive from "recharts"
 import type { TooltipValueType } from "recharts"
 
 import { cn } from "@/lib/utils"
+
+const DynamicResponsiveContainer = dynamic(
+  () => import("recharts").then((m) => m.ResponsiveContainer),
+  { ssr: false },
+)
 
 // Format: { THEME_NAME: CSS_SELECTOR }
 const THEMES = { light: "", dark: ".dark" } as const
@@ -71,11 +77,11 @@ function ChartContainer({
         {...props}
       >
         <ChartStyle id={chartId} config={config} />
-        <RechartsPrimitive.ResponsiveContainer
+        <DynamicResponsiveContainer
           initialDimension={initialDimension}
         >
           {children}
-        </RechartsPrimitive.ResponsiveContainer>
+        </DynamicResponsiveContainer>
       </div>
     </ChartContext.Provider>
   )
@@ -114,7 +120,10 @@ ${colorConfig
   )
 }
 
-const ChartTooltip = RechartsPrimitive.Tooltip
+const ChartTooltip = dynamic(
+  () => import("recharts").then((m) => m.Tooltip as React.ComponentType<React.ComponentProps<typeof RechartsPrimitive.Tooltip>>),
+  { ssr: false },
+)
 
 function ChartTooltipContent({
   active,
@@ -270,7 +279,10 @@ function ChartTooltipContent({
   )
 }
 
-const ChartLegend = RechartsPrimitive.Legend
+const ChartLegend = dynamic(
+  () => import("recharts").then((m) => m.Legend as React.ComponentType<React.ComponentProps<typeof RechartsPrimitive.Legend>>),
+  { ssr: false },
+)
 
 function ChartLegendContent({
   className,

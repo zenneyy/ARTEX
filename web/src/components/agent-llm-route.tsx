@@ -2,15 +2,15 @@
 
 import * as React from "react";
 
-import { toast } from "sonner";
 import { AlertTriangleIcon, RefreshCwIcon } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api } from "@/lib/api";
-import { cn } from "@/lib/utils";
 import type { AgentLLMRoute, LLMRouteLayer, LLMRouteProfile } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 // Read-only LLM routing panel: the static precedence chain + provider pool and
 // the task-scoped runtime transition history. It never writes anything and never
@@ -41,7 +41,13 @@ const CHAIN_STATUS_LABEL: Record<string, string> = {
 };
 const POOL_STATE_LABEL: Record<string, string> = { ok: "正常", degraded: "降级", tripped: "熔断" };
 const MODE_LABEL: Record<string, string> = { automatic: "额度耗尽", manual: "手动切换", exhausted: "链耗尽" };
-const WORKER_LABEL: Record<string, string> = { planner: "规划器", worker: "执行", mainagent: "主助手", goals: "目标拆解", chat: "对话" };
+const WORKER_LABEL: Record<string, string> = {
+  planner: "规划器",
+  worker: "执行",
+  mainagent: "主助手",
+  goals: "目标拆解",
+  chat: "对话",
+};
 const FAILOVER_LABEL: Record<string, string> = { default: "未触发", ready: "链就绪", chain_exhausted: "链耗尽" };
 const label = (m: Record<string, string>, v?: string) => (v ? (m[v] ?? v) : "");
 
@@ -72,8 +78,7 @@ function effortBadge(p?: LLMRouteProfile) {
 //  - 任务一旦有配置链，运行时就停在链上（游标耗尽/不可用即失败，见 server/task_resolution.go），
 //    此时全局激活即使可用也不能标成“实际生效”。
 function effectiveLayer(route: AgentLLMRoute): LLMRouteLayer | undefined {
-  const pick = (layer: LLMRouteLayer["layer"]) =>
-    route.precedence.find((l) => l.layer === layer && l.hit);
+  const pick = (layer: LLMRouteLayer["layer"]) => route.precedence.find((l) => l.layer === layer && l.hit);
   const binding = pick("agent_binding");
   if (binding) return binding;
   if (route.scope === "task" && route.chain.length > 0) return pick("task_chain");
@@ -115,7 +120,7 @@ function LayerRow({ layer, effective = false }: { layer: LLMRouteLayer; effectiv
           {effortBadge(p)}
         </>
       ) : (
-        <span className="text-muted-foreground text-xs">{layer.reason || "未命中"}</span>
+        <span className="text-muted-foreground text-xs">{layer.reason ? layer.reason : "未命中"}</span>
       )}
       {p && layer.reason && <span className="text-muted-foreground text-[11px]">{layer.reason}</span>}
     </div>
@@ -127,6 +132,7 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
   const [loading, setLoading] = React.useState(false);
   const [error, setError] = React.useState("");
   const [taskId, setTaskId] = React.useState("");
+  const [loadingMore, setLoadingMore] = React.useState(false);
   const reqRef = React.useRef(0);
 
   // autoPick 只在“进入页面/切换 Agent/从错误恢复”时为 true：用户显式选择
@@ -165,9 +171,8 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
     setTaskId("");
     setRoute(null);
     void load("", true);
-    // Agent 变化时 taskId 属于上一个 Agent，必须重置后再加载。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, agentKey, load]);
+    // Agent 变化时 load 依赖 agentKey，重置 taskId 后加载新 Agent 路由。
+  }, [active, load]);
 
   if (!active) return null;
 
@@ -191,14 +196,16 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
     <div className="min-h-0 flex-1 overflow-y-auto rounded-lg border p-3">
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <span className="font-medium text-sm">LLM 路由与回退</span>
-        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">只读</Badge>
+        <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+          只读
+        </Badge>
         {route && (
           <>
             <Badge variant="secondary" className="px-1.5 py-0 text-[10px]">
               {route.scope === "task" ? "任务视图" : "静态视图"}
             </Badge>
             <span className="text-muted-foreground text-[11px]">
-              快照 {route.observed_at} · 回退状态：{label(FAILOVER_LABEL, route.failover_state) || "未触发"}
+              快照 {route.observed_at} · 回退状态：{label(FAILOVER_LABEL, route.failover_state) ?? "未触发"}
             </span>
           </>
         )}
@@ -248,7 +255,10 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                 实际生效：
                 <span className="font-medium">{label(LAYER_LABEL, effective.layer)}</span>
                 {effective.profile?.name && (
-                  <span className="text-muted-foreground">{" · "}{effective.profile.name}</span>
+                  <span className="text-muted-foreground">
+                    {" · "}
+                    {effective.profile.name}
+                  </span>
                 )}
               </p>
             ) : (
@@ -266,7 +276,9 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                 <div key={role} className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5">
                   <span className="w-20 shrink-0 font-mono text-[11px]">{role}</span>
                   <span className="text-xs">{r.name || "—"}</span>
-                  <Badge variant="outline" className="px-1 py-0 text-[10px]">{label(SOURCE_LABEL, r.source)}</Badge>
+                  <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                    {label(SOURCE_LABEL, r.source)}
+                  </Badge>
                   {!r.available && (
                     <Badge
                       variant="outline"
@@ -277,12 +289,18 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                     </Badge>
                   )}
                   {(r.format || r.model) && (
-                    <span className="text-muted-foreground basis-full font-mono text-[10px]" title={r.reason || undefined}>
+                    <span
+                      className="text-muted-foreground basis-full font-mono text-[10px]"
+                      title={r.reason || undefined}
+                    >
                       {[r.format, r.model].filter(Boolean).join(" · ")}
                     </span>
                   )}
                   {r.effort && (
-                    <Badge variant={r.effort_source === "override" ? "default" : "secondary"} className="px-1 py-0 text-[10px]">
+                    <Badge
+                      variant={r.effort_source === "override" ? "default" : "secondary"}
+                      className="px-1 py-0 text-[10px]"
+                    >
                       effort {r.effort}
                     </Badge>
                   )}
@@ -297,18 +315,21 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
               <p className="text-muted-foreground text-xs">该任务没有显式配置链，运行时按绑定/全局解析。</p>
             ) : (
               route.chain.map((c) => (
-                <div key={`${c.profile_id}-${c.position}`} className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5">
+                <div
+                  key={`${c.profile_id}-${c.position}`}
+                  className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5"
+                >
                   <span className="font-mono text-[11px]">#{c.position}</span>
-                  <span className="min-w-0 max-w-[200px] truncate text-xs">{c.profile?.name || `配置 #${c.profile_id}`}</span>
+                  <span className="min-w-0 max-w-[200px] truncate text-xs">
+                    {c.profile?.name || `配置 #${c.profile_id}`}
+                  </span>
                   <span className="text-muted-foreground font-mono text-[11px]">
                     {c.profile?.format} · {c.profile?.model}
                   </span>
                   <Badge variant={c.status === "ready" ? "secondary" : "outline"} className="px-1 py-0 text-[10px]">
                     {label(CHAIN_STATUS_LABEL, c.status)}
                   </Badge>
-                  {c.is_cursor && (
-                    <Badge className="px-1 py-0 text-[10px]">当前游标</Badge>
-                  )}
+                  {c.is_cursor && <Badge className="px-1 py-0 text-[10px]">当前游标</Badge>}
                   {availabilityBadge(c.profile)}
                   {effortBadge(c.profile)}
                   {c.last_error && (
@@ -325,19 +346,37 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
             <h3 className="font-medium text-xs">
               Provider 池（{route.pool.enabled ? "已启用" : "未启用"} · 包裹 {route.pool.wraps}）
             </h3>
-            <p className="text-muted-foreground text-[11px]">{route.pool.order}；{route.pool.note}</p>
+            <p className="text-muted-foreground text-[11px]">
+              {route.pool.order}；{route.pool.note}
+            </p>
             <div className="grid gap-1">
               {route.pool.members.map((m) => (
                 <div key={m.profile_id} className="flex flex-wrap items-center gap-2 rounded border px-2 py-1">
                   <span className="min-w-0 max-w-[180px] truncate text-xs">{m.name}</span>
-                  <span className="text-muted-foreground font-mono text-[11px]">{m.format} · {m.model}</span>
+                  <span className="text-muted-foreground font-mono text-[11px]">
+                    {m.format} · {m.model}
+                  </span>
                   <span className="text-muted-foreground text-[11px]">priority {m.priority}</span>
-                  {m.active && <Badge variant="secondary" className="px-1 py-0 text-[10px]">激活</Badge>}
-                  {m.excluded && <Badge variant="outline" className="px-1 py-0 text-[10px]">排除</Badge>}
-                  {m.has_key === false && (
-                    <Badge variant="outline" className="border-destructive/40 px-1 py-0 text-[10px] text-destructive">缺少 Key</Badge>
+                  {m.active && (
+                    <Badge variant="secondary" className="px-1 py-0 text-[10px]">
+                      激活
+                    </Badge>
                   )}
-                  {m.in_chain === false && <Badge variant="outline" className="px-1 py-0 text-[10px]">不在链上</Badge>}
+                  {m.excluded && (
+                    <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                      排除
+                    </Badge>
+                  )}
+                  {m.has_key === false && (
+                    <Badge variant="outline" className="border-destructive/40 px-1 py-0 text-[10px] text-destructive">
+                      缺少 Key
+                    </Badge>
+                  )}
+                  {m.in_chain === false && (
+                    <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                      不在链上
+                    </Badge>
+                  )}
                   <Badge
                     variant="outline"
                     className={cn(
@@ -346,7 +385,8 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                       m.state === "degraded" && "border-amber-500/50 text-amber-600",
                     )}
                   >
-                    {label(POOL_STATE_LABEL, m.state)}{m.cooldown_secs > 0 ? ` ${m.cooldown_secs}s` : ""}
+                    {label(POOL_STATE_LABEL, m.state)}
+                    {m.cooldown_secs > 0 ? ` ${m.cooldown_secs}s` : ""}
                   </Badge>
                 </div>
               ))}
@@ -365,7 +405,9 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
           <section className="grid gap-1.5">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-medium text-xs">最近一次实际使用</h3>
-              <Badge variant="outline" className="px-1 py-0 text-[10px]">来自记账</Badge>
+              <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                来自记账
+              </Badge>
               <span className="text-muted-foreground text-[11px]">不代表当前游标</span>
             </div>
             {route.last_used ? (
@@ -374,9 +416,13 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                   {route.last_used.profile_name || "未记录名称"}
                 </span>
                 <span className="text-muted-foreground font-mono text-[11px]">{route.last_used.model || "—"}</span>
-                <Badge variant="secondary" className="px-1 py-0 text-[10px]">{label(WORKER_LABEL, route.last_used.worker)}</Badge>
+                <Badge variant="secondary" className="px-1 py-0 text-[10px]">
+                  {label(WORKER_LABEL, route.last_used.worker)}
+                </Badge>
                 {route.last_used.status && (
-                  <Badge variant="outline" className="px-1 py-0 text-[10px]">{route.last_used.status}</Badge>
+                  <Badge variant="outline" className="px-1 py-0 text-[10px]">
+                    {route.last_used.status}
+                  </Badge>
                 )}
                 <span className="text-muted-foreground text-[10px]">{route.last_used.at}</span>
               </div>
@@ -386,7 +432,8 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
               </p>
             )}
             <p className="text-muted-foreground text-[10px]">
-              {route.history_note || "记账不含 effort：同一配置的不同思考强度共用同一个 profile_name，故 effort 无法从记账恢复。"}
+              {route.history_note ||
+                "记账不含 effort：同一配置的不同思考强度共用同一个 profile_name，故 effort 无法从记账恢复。"}
             </p>
           </section>
 
@@ -409,7 +456,10 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
             ) : (
               <div className="grid gap-1">
                 {route.history.items.map((t) => (
-                  <div key={`${t.task_id}-${t.id}`} className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5">
+                  <div
+                    key={`${t.task_id}-${t.id}`}
+                    className="flex flex-wrap items-center gap-2 rounded border px-2 py-1.5"
+                  >
                     <span className="font-mono text-[10px] text-muted-foreground">{t.created_at}</span>
                     <Badge
                       variant="outline"
@@ -419,7 +469,7 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                         t.mode === "manual" && "border-sky-500/50 text-sky-600",
                       )}
                     >
-                      {label(MODE_LABEL, t.mode) || "未记录"}
+                      {label(MODE_LABEL, t.mode) ?? "未记录"}
                     </Badge>
                     {t.previous || t.next || t.mode ? (
                       <span className="text-xs">
@@ -433,12 +483,14 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                     )}
                     {t.previous?.effort && (
                       <span className="text-muted-foreground text-[10px]">
-                        旧 effort {t.previous.effort}{t.previous.effort_source === "override" ? "（覆盖）" : ""}
+                        旧 effort {t.previous.effort}
+                        {t.previous.effort_source === "override" ? "（覆盖）" : ""}
                       </span>
                     )}
                     {t.next?.effort && (
                       <span className="text-muted-foreground text-[10px]">
-                        新 effort {t.next.effort}{t.next.effort_source === "override" ? "（覆盖）" : ""}
+                        新 effort {t.next.effort}
+                        {t.next.effort_source === "override" ? "（覆盖）" : ""}
                       </span>
                     )}
                     {!t.previous?.effort && !t.next?.effort && (
@@ -458,34 +510,44 @@ export function AgentLLMRoutePanel({ agentKey, active }: { agentKey: string; act
                 size="sm"
                 variant="ghost"
                 className="w-fit text-xs"
+                disabled={loadingMore}
                 onClick={async () => {
+                  if (loadingMore) return;
+                  const seq = reqRef.current;
+                  setLoadingMore(true);
                   try {
                     const more = await api.agentLLMRoute(agentKey, {
                       taskId: taskId || undefined,
                       before: route.history.earliest_cursor,
                     });
+                    if (reqRef.current !== seq) return;
                     setRoute((cur) => {
                       // 期间用户可能已切换 Agent / 任务：此时丢弃这次分页结果，
                       // 避免把旧 Agent 的历史拼到新视图上（闭包里的 route 可能已过期）。
                       if (!cur || cur.agent.key !== agentKey) return cur;
                       if ((cur.task?.id ?? 0) !== (more.task?.id ?? 0)) return cur;
+                      const seen = new Set(cur.history.items.map((x) => `${x.task_id}-${x.id}`));
+                      const older = more.history.items.filter((x) => !seen.has(`${x.task_id}-${x.id}`));
                       return {
                         ...cur,
-                        history: { ...more.history, items: [...more.history.items, ...cur.history.items] },
+                        history: { ...more.history, items: [...older, ...cur.history.items] },
                       };
                     });
                   } catch (e) {
                     toast.error(`加载更早记录失败：${(e as Error).message}`);
+                  } finally {
+                    setLoadingMore(false);
                   }
                 }}
               >
-                加载更早
+                {loadingMore ? "加载中…" : "加载更早"}
               </Button>
             )}
           </section>
 
           <p className="text-muted-foreground text-[10px]">
-            不可观测项：池内部转移与同 provider 重试不产生审计事件；静态可用性只表示配置完整，未验证连通性；最近一次实际使用来自记账，不代表当前游标。
+            不可观测项：池内部转移与同 provider
+            重试不产生审计事件；静态可用性只表示配置完整，未验证连通性；最近一次实际使用来自记账，不代表当前游标。
           </p>
         </div>
       )}

@@ -2,7 +2,9 @@ import {
   effectiveWorkersLabel,
   formatResourceBytes,
   isResourcePlanActive,
+  MANUAL_INT_FIELDS,
   normalizeResourceManual,
+  resolveManualFieldBounds,
   validateResourceThresholds,
 } from "./resource-plan.ts";
 import assert from "node:assert/strict";
@@ -30,20 +32,36 @@ test("validateResourceThresholds 覆盖边界与大小关系", () => {
   assert.match(validateResourceThresholds(90, 88) ?? "", /大于/);
 });
 
-test("normalizeResourceManual 留空表示跟随自动计划", () => {
+test("normalizeResourceManual 留空或非字符串安全跳过，跟随自动计划", () => {
+  assert.equal(Object.keys(MANUAL_INT_FIELDS).length, 10);
   assert.deepEqual(normalizeResourceManual({}).manual, {});
-  assert.deepEqual(normalizeResourceManual({ workers: "", max_jobs: "  " }).manual, {});
+  assert.deepEqual(normalizeResourceManual({ workers: "", max_jobs: "  ", scanner_scale: undefined }).manual, {});
+  assert.deepEqual(normalizeResourceManual({ workers: null, scanner_scale: 123 }).manual, {});
 });
 
-test("normalizeResourceManual 归一有效覆盖项", () => {
+test("normalizeResourceManual 归一有效覆盖项并支持宿主派生上限", () => {
   const ok = normalizeResourceManual({
     workers: "4",
     max_jobs: "6",
     scanner_scale: "0.5",
     gomemlimit_mb: "2048",
+    job_runtime_s: "3600",
   });
   assert.equal(ok.error, undefined);
-  assert.deepEqual(ok.manual, { workers: 4, max_jobs: 6, scanner_scale: 0.5, gomemlimit_mb: 2048 });
+  assert.deepEqual(ok.manual, {
+    workers: 4,
+    max_jobs: 6,
+    scanner_scale: 0.5,
+    gomemlimit_mb: 2048,
+    job_runtime_s: 3600,
+  });
+
+  const bounds = resolveManualFieldBounds({ workers: 128, max_jobs: 256 });
+  assert.equal(bounds.workers.hi, 128);
+  assert.equal(bounds.max_jobs.hi, 256);
+  const hostOk = normalizeResourceManual({ workers: "96", max_jobs: "200" }, { workers: 128, max_jobs: 256 });
+  assert.equal(hostOk.error, undefined);
+  assert.deepEqual(hostOk.manual, { workers: 96, max_jobs: 200 });
 });
 
 test("normalizeResourceManual 拒绝非法/越界值且不返回半成品", () => {
@@ -63,9 +81,10 @@ test("normalizeResourceManual 拒绝非法/越界值且不返回半成品", () =
   }
 });
 
-test("effectiveWorkersLabel 显式生效值优先于计划推荐值", () => {
+test("effectiveWorkersLabel 显式生效值优先于计划推荐值且默认 5", () => {
   assert.equal(effectiveWorkersLabel({ workers: 4 }, 3), "3");
   assert.equal(effectiveWorkersLabel({ workers: 4 }, 0), "4");
-  assert.equal(effectiveWorkersLabel({ workers: 0 }, 0), "3");
-  assert.equal(effectiveWorkersLabel(null, undefined), "3");
+  assert.equal(effectiveWorkersLabel({ workers: 0 }, 0), "5");
+  assert.equal(effectiveWorkersLabel(null, undefined), "5");
+  assert.equal(effectiveWorkersLabel(null, undefined, 8), "8");
 });

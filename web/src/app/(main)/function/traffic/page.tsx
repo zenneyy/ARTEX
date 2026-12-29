@@ -43,10 +43,11 @@ import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
-import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import type { Finding, Task, TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
+import { cn, copyText } from "@/lib/utils";
 
 function fmtTime(ts: string) {
   return new Date(ts).toLocaleString("zh-CN", {
@@ -123,6 +124,16 @@ export default function TrafficPage() {
   const [query, setQuery] = React.useState(""); // raw free-text input
   const [queryQ, setQueryQ] = React.useState(""); // debounced → server
   const [method, setMethod] = React.useState("all");
+  const [customMethod, setCustomMethod] = React.useState("");
+  const [customMethodQ, setCustomMethodQ] = React.useState("");
+  const [dispatchOpen, setDispatchOpen] = React.useState(false);
+  const [dispatchMode, setDispatchMode] = React.useState<"repeater" | "retest" | "deepen">("repeater");
+  const [dispatchTaskId, setDispatchTaskId] = React.useState("");
+  const [dispatchFindingId, setDispatchFindingId] = React.useState("");
+  const [dispatchNote, setDispatchNote] = React.useState("");
+  const [dispatchTasks, setDispatchTasks] = React.useState<Task[]>([]);
+  const [dispatchFindings, setDispatchFindings] = React.useState<Finding[]>([]);
+  const [dispatchBusy, setDispatchBusy] = React.useState(false);
 
   // Advanced filters (issue #177): response-body content, path, status class and
   // response-size range. Text inputs are debounced like host/query; the status
@@ -178,6 +189,12 @@ export default function TrafficPage() {
     const t = setTimeout(() => setRespMaxQ(respMax.trim()), 300);
     return () => clearTimeout(t);
   }, [respMax]);
+  React.useEffect(() => {
+    const t = setTimeout(() => setCustomMethodQ(customMethod.trim().toUpperCase()), 300);
+    return () => clearTimeout(t);
+  }, [customMethod]);
+
+  const effectiveMethod = method === "__custom__" ? customMethodQ || "all" : method;
 
   const hasAdvancedFilter = Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all";
   const resetAdvancedFilters = () => {
@@ -196,49 +213,107 @@ export default function TrafficPage() {
   // biome-ignore lint/correctness/useExhaustiveDependencies: these values intentionally trigger a page reset.
   React.useEffect(() => {
     setPage(0);
-  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+  }, [hostQ, queryQ, effectiveMethod, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
   // through history isn't yanked out from under the user.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
+  const loadTraffic = React.useCallback(async () => {
+    const [trafficRes, hostsRes] = await Promise.all([
+      api.traffic(page, size, hostQ, effectiveMethod, queryQ, {
+        body: bodyQ,
+        path: pathQ,
+        status: statusFilter,
+        respMin: respMinQ,
+        respMax: respMaxQ,
+        sort: sort.field,
+        order: sort.direction,
+      }),
+      api.trafficHosts().catch(() => null),
+    ]);
+    setTraffic(trafficRes);
+    if (hostsRes) setHosts(hostsRes.hosts ?? []);
+  }, [page, size, hostQ, effectiveMethod, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+
   React.useEffect(() => {
-    let alive = true;
-    const load = () => {
+    void reloadTick;
+    void loadTraffic().catch(() => {});
+  }, [loadTraffic, reloadTick]);
+
+  usePollingInterval(loadTraffic, page === 0 ? 5000 : null);
+
+  React.useEffect(() => {
+    if (!dispatchOpen) return;
+    void Promise.all([
       api
-        .traffic(page, size, hostQ, method, queryQ, {
-          body: bodyQ,
-          path: pathQ,
-          status: statusFilter,
-          respMin: respMinQ,
-          respMax: respMaxQ,
-          sort: sort.field,
-          order: sort.direction,
-        })
-        .then((r) => {
-          if (alive) setTraffic(r);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
+        .tasks()
+        .then((r) => setDispatchTasks(r.tasks))
+        .catch(() => {}),
       api
-        .trafficHosts()
-        .then((r) => {
-          if (alive) setHosts(r.hosts ?? []);
-        })
-        .catch(() => {
-          // Keep the last successful host list during transient refresh failures.
+        .findingsPage({ page: 1, pageSize: 30, sort: "time" })
+        .then((r) => setDispatchFindings(r.items))
+        .catch(() => {}),
+    ]);
+  }, [dispatchOpen]);
+
+  const openDispatch = (mode: "repeater" | "retest" | "deepen") => {
+    setDispatchMode(mode);
+    setDispatchNote("");
+    setDispatchOpen(true);
+  };
+
+  const submitDispatch = async () => {
+    const targetExchanges = selected ? [selected] : exchanges.filter((e) => selectedFlows.has(e.id));
+    if (targetExchanges.length === 0) {
+      toast.error("请先选择至少一条流量");
+      return;
+    }
+    setDispatchBusy(true);
+    try {
+      const flowSummary = targetExchanges
+        .slice(0, 5)
+        .map((e) => `${e.method} ${e.url} [${e.status}]`)
+        .join(" | ");
+      if (dispatchMode === "repeater") {
+        if (!dispatchTaskId) {
+          toast.error("请选择目标任务");
+          return;
+        }
+        await api.addGoal(
+          dispatchTaskId,
+          `Burp Repeater / Manual Replay: ${flowSummary}${dispatchNote.trim() ? ` — ${dispatchNote.trim()}` : ""}`,
+        );
+        await api.taskCRSBreakthrough(dispatchTaskId, {
+          strategy: "pivot_to_burp_manual_repeater_and_oob",
+          reason: `Operator sent traffic (${targetExchanges.map((e) => e.id).join(",")}) to Repeater: ${dispatchNote.trim() || flowSummary}`,
         });
-    };
-    load();
-    const t = setInterval(() => {
-      if (page !== 0) return; // only auto-refresh the newest page
-      load();
-    }, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+        toast.success(`已将 ${targetExchanges.length} 条请求派发至任务 #${dispatchTaskId} Burp Repeater 工作流`);
+      } else {
+        if (!dispatchFindingId) {
+          toast.error("请选择要关联的漏洞");
+          return;
+        }
+        await api.bindFindingTraffic(
+          dispatchFindingId,
+          targetExchanges.map((e) => ({ traffic_id: e.id })),
+        );
+        if (dispatchMode === "retest") {
+          await api.startFindingRetest(dispatchFindingId, dispatchNote.trim() || `Traffic retest: ${flowSummary}`);
+          toast.success(`已关联流量并发起漏洞 #${dispatchFindingId} 复测`);
+        } else {
+          await api.deepenFinding(
+            dispatchFindingId,
+            dispatchNote.trim() || `基于流量证据深入挖掘利用链：${flowSummary}`,
+          );
+          toast.success(`已关联流量并派发漏洞 #${dispatchFindingId} 深入利用`);
+        }
+      }
+      setDispatchOpen(false);
+    } catch (e) {
+      toast.error(`派发失败：${(e as Error).message}`);
+    } finally {
+      setDispatchBusy(false);
+    }
+  };
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
@@ -505,8 +580,17 @@ export default function TrafficPage() {
                 {m}
               </SelectItem>
             ))}
+            <SelectItem value="__custom__">自定义方法…</SelectItem>
           </SelectContent>
         </Select>
+        {method === "__custom__" && (
+          <Input
+            placeholder="如 PROPFIND / TRACE"
+            value={customMethod}
+            onChange={(e) => setCustomMethod(e.target.value)}
+            className="h-8 w-36 font-mono text-xs uppercase"
+          />
+        )}
         <Select value={String(size)} onValueChange={(v) => setSize(Number(v))}>
           <SelectTrigger size="sm" className="w-full sm:w-28">
             <SelectValue />
@@ -613,6 +697,20 @@ export default function TrafficPage() {
         <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => setLinking(true)}>
           关联到漏洞
         </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={selectedFlows.size === 0}
+          onClick={() => openDispatch("repeater")}
+        >
+          发送到 Repeater
+        </Button>
+        <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => openDispatch("retest")}>
+          关联并复测
+        </Button>
+        <Button variant="outline" size="sm" disabled={selectedFlows.size === 0} onClick={() => openDispatch("deepen")}>
+          关联并深入挖掘
+        </Button>
         {selectedFlows.size > 0 ? (
           <Button variant="ghost" size="sm" onClick={() => setSelectedFlows(new Set())}>
             清空选择
@@ -695,22 +793,32 @@ export default function TrafficPage() {
                         }
                       />
                     </TableCell>
-                    <TableCell className="hidden text-muted-foreground text-xs tabular-nums md:table-cell">{fmtTime(e.ts)}</TableCell>
+                    <TableCell className="hidden text-muted-foreground text-xs tabular-nums md:table-cell">
+                      {fmtTime(e.ts)}
+                    </TableCell>
                     <TableCell className="hidden font-mono text-xs md:table-cell">{e.host}</TableCell>
                     <TableCell>
                       <MethodBadge method={e.method} />
                     </TableCell>
                     <TableCell className="max-w-0">
-                      <span className="line-clamp-2 break-all font-mono text-xs md:line-clamp-1 md:truncate">{e.url}</span>
-                      <span className="mt-0.5 block text-muted-foreground text-[10px] md:hidden">{e.content_type || "—"} · {fmtBytes(e.resp_len)}</span>
+                      <span className="line-clamp-2 break-all font-mono text-xs md:line-clamp-1 md:truncate">
+                        {e.url}
+                      </span>
+                      <span className="mt-0.5 block text-muted-foreground text-[10px] md:hidden">
+                        {e.content_type || "—"} · {fmtBytes(e.resp_len)}
+                      </span>
                     </TableCell>
                     <TableCell>
                       <span className={cn("font-mono font-semibold text-xs tabular-nums", statusTone(e.status))}>
                         {e.status}
                       </span>
                     </TableCell>
-                    <TableCell className="hidden text-muted-foreground text-xs md:table-cell">{e.content_type}</TableCell>
-                    <TableCell className="hidden text-right text-xs tabular-nums md:table-cell">{fmtBytes(e.resp_len)}</TableCell>
+                    <TableCell className="hidden text-muted-foreground text-xs md:table-cell">
+                      {e.content_type}
+                    </TableCell>
+                    <TableCell className="hidden text-right text-xs tabular-nums md:table-cell">
+                      {fmtBytes(e.resp_len)}
+                    </TableCell>
                   </TableRow>
                 ))}
                 {exchanges.length === 0 && (
@@ -747,6 +855,31 @@ export default function TrafficPage() {
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
                 <SheetDescription className="break-all font-mono">{selected.url}</SheetDescription>
+                <div className="flex flex-wrap gap-1.5 pt-2">
+                  <Button size="xs" variant="outline" onClick={() => openDispatch("repeater")}>
+                    发送到 Repeater
+                  </Button>
+                  <Button size="xs" variant="outline" onClick={() => openDispatch("retest")}>
+                    发起复测
+                  </Button>
+                  <Button size="xs" variant="outline" onClick={() => openDispatch("deepen")}>
+                    深入挖掘
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={!detail?.req}
+                    onClick={() => {
+                      const raw = requestWithHost(detail?.req ?? "", selected);
+                      void copyText(raw).then((ok) => {
+                        if (ok) toast.success("已复制原始 HTTP 请求");
+                        else toast.error("复制失败");
+                      });
+                    }}
+                  >
+                    复制原始请求
+                  </Button>
+                </div>
               </SheetHeader>
               <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
                 <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
@@ -841,6 +974,74 @@ export default function TrafficPage() {
           setReloadTick((t) => t + 1);
         }}
       />
+
+      <AlertDialog open={dispatchOpen} onOpenChange={(o) => !dispatchBusy && setDispatchOpen(o)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {dispatchMode === "repeater"
+                ? "发送到 Burp Repeater 工作流"
+                : dispatchMode === "retest"
+                  ? "关联流量并发起漏洞复测"
+                  : "关联流量并深入挖掘利用"}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {dispatchMode === "repeater"
+                ? "将选中的 HTTP 流量派发到指定任务的 Burp Repeater / OOB 破局通道。"
+                : "先将流量绑定到目标漏洞证据库，再自动创建复测或高优先级深入利用意图。"}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="space-y-3 text-xs">
+            {dispatchMode === "repeater" ? (
+              <Select value={dispatchTaskId} onValueChange={setDispatchTaskId}>
+                <SelectTrigger className="h-8 text-xs">
+                  <SelectValue placeholder="选择目标任务…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {dispatchTasks.map((t) => (
+                    <SelectItem key={t.id} value={t.id}>
+                      #{t.id} · {t.description}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            ) : (
+              <Select value={dispatchFindingId} onValueChange={setDispatchFindingId}>
+                <SelectTrigger className="h-8 text-xs">
+                  <SelectValue placeholder="选择目标漏洞…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {dispatchFindings
+                    .filter((f) => f.finding_id)
+                    .map((f) => (
+                      <SelectItem key={f.finding_id!} value={f.finding_id!}>
+                        #{f.finding_id} · {f.name || f.vulnclass}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            )}
+            <Input
+              value={dispatchNote}
+              onChange={(e) => setDispatchNote(e.target.value)}
+              placeholder="补充测试说明或参数篡改要点（可选）"
+              className="h-8 text-xs"
+            />
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={dispatchBusy}>取消</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={dispatchBusy}
+              onClick={(e) => {
+                e.preventDefault();
+                void submitDispatch();
+              }}
+            >
+              {dispatchBusy ? "提交中…" : "确认派发"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

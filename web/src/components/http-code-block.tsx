@@ -105,11 +105,54 @@ function detectBodyFormat(body: string): BodyFormat {
   return "plain";
 }
 
+const MAX_HIGHLIGHT_CHARS = 80_000;
+
 function HighlightedBody({ body, format }: { body: string; format: BodyFormat }) {
+  if (body.length > MAX_HIGHLIGHT_CHARS) return body;
   if (format === "json") return <JsonBody body={body} />;
   if (format === "markup") return <MarkupBody body={body} />;
   return body;
 }
+
+const HttpLines = React.memo(function HttpLines({
+  lines,
+  separator,
+  bodyFormat,
+  wrapLines,
+}: {
+  lines: string[];
+  separator: number;
+  bodyFormat: BodyFormat;
+  wrapLines: boolean;
+}) {
+  return (
+    <>
+      {lines.map((line, index) => {
+        let rendered: React.ReactNode;
+        if (index === 0) rendered = <StartLine line={line} />;
+        else if (separator < 0 || index < separator) rendered = <HeaderLine line={line} />;
+        else if (index === separator) rendered = null;
+        else rendered = <HighlightedBody body={line} format={bodyFormat} />;
+        return (
+          <div
+            key={`${index}-${line.slice(0, 32)}`}
+            data-line={index + 1}
+            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
+          >
+            <code
+              className={cn(
+                "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
+                wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre",
+              )}
+            >
+              {rendered}
+            </code>
+          </div>
+        );
+      })}
+    </>
+  );
+});
 
 export function HttpCodeBlock({ raw }: { raw: string }) {
   const [wrapLines, setWrapLines] = React.useState(true);
@@ -117,10 +160,16 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
   const value = raw || "（空）";
   // replaceAll 要 Chrome 85 / Safari 13.1；国产内置浏览器（X5）可能更旧，
   // 用 split/join 做等价替换，零兼容风险。
-  const lines = value.split("\r\n").join("\n").split("\n");
-  const separator = lines.indexOf("");
-  const body = separator >= 0 ? lines.slice(separator + 1).join("\n") : "";
-  const bodyFormat = detectBodyFormat(body);
+  const { lines, separator, bodyFormat } = React.useMemo(() => {
+    const ls = value.split("\r\n").join("\n").split("\n");
+    const sep = ls.indexOf("");
+    const bodyText = sep >= 0 ? ls.slice(sep + 1).join("\n") : "";
+    return {
+      lines: ls,
+      separator: sep,
+      bodyFormat: detectBodyFormat(bodyText),
+    };
+  }, [value]);
 
   React.useEffect(() => {
     if (!copied) return;
@@ -135,13 +184,6 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
       return;
     }
     toast.error("复制失败，请使用 Ctrl/Cmd+A 后复制");
-  };
-
-  const renderLine = (line: string, index: number) => {
-    if (index === 0) return <StartLine line={line} />;
-    if (separator < 0 || index < separator) return <HeaderLine line={line} />;
-    if (index === separator) return null;
-    return <HighlightedBody body={line} format={bodyFormat} />;
   };
 
   return (
@@ -196,22 +238,9 @@ export function HttpCodeBlock({ raw }: { raw: string }) {
           selection.addRange(range);
         }}
       >
-        {lines.map((line, index) => (
-          <div
-            key={`${index}-${line}`}
-            data-line={index + 1}
-            className="grid min-w-0 grid-cols-[1.5rem_minmax(0,1fr)] leading-relaxed before:sticky before:left-0 before:self-stretch before:border-r before:bg-muted/20 before:px-1 before:text-right before:text-muted-foreground/60 before:content-[attr(data-line)]"
-          >
-            <code
-              className={cn(
-                "min-h-[1lh] min-w-0 pr-16 pl-1.5 [tab-size:4]",
-                wrapLines ? "whitespace-pre-wrap break-words" : "whitespace-pre",
-              )}
-            >
-              {renderLine(line, index)}
-            </code>
-          </div>
-        ))}
+        {lines.length > 0 && (
+          <HttpLines lines={lines} separator={separator} bodyFormat={bodyFormat} wrapLines={wrapLines} />
+        )}
       </div>
     </div>
   );

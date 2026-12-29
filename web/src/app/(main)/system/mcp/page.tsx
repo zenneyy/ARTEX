@@ -1,7 +1,7 @@
 "use client";
 
 import * as React from "react";
-import { toast } from "sonner";
+
 import {
   AlertTriangleIcon,
   CheckCircle2Icon,
@@ -12,22 +12,8 @@ import {
   ShieldAlertIcon,
   Trash2Icon,
 } from "lucide-react";
+import { toast } from "sonner";
 
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Textarea } from "@/components/ui/textarea";
-import { Badge } from "@/components/ui/badge";
-import { Switch } from "@/components/ui/switch";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetDescription,
-} from "@/components/ui/sheet";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -38,9 +24,18 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
-import type { MCPServer, MCPTool, Agent, HexStrikeStatusResponse } from "@/lib/types";
+import type { Agent, HexStrikeStatusResponse, MCPPreset, MCPServer, MCPTool } from "@/lib/types";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {
@@ -62,22 +57,8 @@ const emptyForm: FormState = {
   insecure: false,
 };
 
-// 常用 MCP 预设目录（v0.4.56）：一键填充表单，不用手记包名与启动参数。
-// 只收录公开可用的官方/主流实现；依赖缺失时对话框里会提示（如 uvx 需先装 uv）。
-type MCPPreset = {
-  name: string;
-  title: string;
-  description: string;
-  transport: Transport;
-  command?: string;
-  args?: string;
-  url?: string;
-  requires?: string; // 运行前提提示
-  env?: string; // 预填的环境变量/请求头模板（每行 KEY=VALUE，用户补值即可用）
-  tools?: string[]; // 官方 server 的工具清单（连接后以实际发现为准）
-};
-
-const mcpPresets: MCPPreset[] = [
+// 离线/旧服务端兜底预设目录；运行时优先从 api.mcpPresets() 动态拉取宿主真实路径与端口。
+const FALLBACK_MCP_PRESETS: MCPPreset[] = [
   {
     name: "playwright",
     title: "Playwright 浏览器",
@@ -102,7 +83,8 @@ const mcpPresets: MCPPreset[] = [
     description: "直连 Burp Suite Pro 官方 MCP 扩展（proxy history、Scanner、Repeater、Sitemap）。",
     transport: "sse",
     url: "http://127.0.0.1:9876/sse",
-    requires: "需 Burp 安装官方 MCP 扩展并开启 9876 端口；亦可在「系统配置 → Burp Suite Pro」配置 Vault 密钥与自动级联代理",
+    requires:
+      "需 Burp 安装官方 MCP 扩展并开启 9876 端口；亦可在「系统配置 → Burp Suite Pro」配置 Vault 密钥与自动级联代理",
   },
   {
     name: "burp-bridge",
@@ -174,8 +156,7 @@ const mcpPresets: MCPPreset[] = [
   {
     name: "quake",
     title: "Quake 资产测绘",
-    description:
-      "360 Quake 官方 MCP：按 DSL 搜 IP/端口/域名/服务资产，聚合统计、企业与单位资产查询、扫描任务历史。",
+    description: "360 Quake 官方 MCP：按 DSL 搜 IP/端口/域名/服务资产，聚合统计、企业与单位资产查询、扫描任务历史。",
     transport: "http",
     url: "https://quake.360.net/mcp/",
     requires: "请求头填 X-QuakeToken=<个人中心 API Token>；按平台积分计费",
@@ -199,8 +180,7 @@ const mcpPresets: MCPPreset[] = [
   {
     name: "censys",
     title: "Censys 资产测绘",
-    description:
-      "Censys 官方托管 MCP：自然语言转 CenQL 搜互联网资产、主机暴露面分析、CVE 影响排查与查询语法辅助。",
+    description: "Censys 官方托管 MCP：自然语言转 CenQL 搜互联网资产、主机暴露面分析、CVE 影响排查与查询语法辅助。",
     transport: "http",
     url: "https://mcp.platform.censys.io/platform/mcp/",
     requires:
@@ -224,8 +204,7 @@ const mcpPresets: MCPPreset[] = [
   {
     name: "zoomeye",
     title: "ZoomEye 资产测绘",
-    description:
-      "知道创宇 ZoomEye 官方 MCP：按 dork 搜主机/Web 资产（IPv4/IPv6/网站），附漏洞库按编号或关键词查询。",
+    description: "知道创宇 ZoomEye 官方 MCP：按 dork 搜主机/Web 资产（IPv4/IPv6/网站），附漏洞库按编号或关键词查询。",
     transport: "stdio",
     command: "uvx",
     args: "mcp-server-zoomeye",
@@ -323,7 +302,7 @@ function McpHealthBadge({ server }: { server: MCPServer }) {
     );
   }
   return (
-    <Badge variant="destructive" title={server.last_error || "健康检查失败"}>
+    <Badge variant="destructive" title={server.last_error ? server.last_error : "健康检查失败"}>
       异常
     </Badge>
   );
@@ -353,6 +332,9 @@ export default function MCPPage() {
   const [hexstrike, setHexstrike] = React.useState<HexStrikeStatusResponse | null>(null);
   const [hexstrikeProbing, setHexstrikeProbing] = React.useState(false);
   const [hexstrikeUrl, setHexstrikeUrl] = React.useState("");
+  const [presets, setPresets] = React.useState<MCPPreset[]>(FALLBACK_MCP_PRESETS);
+  const [busyToggleId, setBusyToggleId] = React.useState<number | null>(null);
+  const loadSeqRef = React.useRef(0);
 
   const loadHexstrike = React.useCallback(async (probe = false, customUrl?: string) => {
     setHexstrikeProbing(true);
@@ -383,20 +365,43 @@ export default function MCPPage() {
   }, []);
 
   const load = React.useCallback(() => {
-    api.agents().then(setAgents).catch(() => {});
+    const seq = ++loadSeqRef.current;
+    api
+      .agents()
+      .then((as) => {
+        if (loadSeqRef.current === seq) setAgents(as);
+      })
+      .catch(() => {
+        /* ignore */
+      });
+    api
+      .mcpPresets()
+      .then((res) => {
+        if (loadSeqRef.current === seq && res?.presets?.length) setPresets(res.presets);
+      })
+      .catch(() => {
+        /* keep fallback presets */
+      });
     void loadHexstrike(false);
     api
       .mcpServers()
       .then((ss) => {
+        if (loadSeqRef.current !== seq) return;
         setServers(ss);
-        ss.forEach((s) =>
-          api
+        for (const s of ss) {
+          void api
             .resourceVisibility("mcp", s.id)
-            .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch(() => {}),
-        );
+            .then((ids) => {
+              if (loadSeqRef.current === seq) setVisibility((v) => ({ ...v, [s.id]: ids }));
+            })
+            .catch(() => {
+              /* ignore */
+            });
+        }
       })
-      .catch(() => {});
+      .catch(() => {
+        /* ignore */
+      });
   }, [loadHexstrike]);
   React.useEffect(() => {
     load();
@@ -437,9 +442,10 @@ export default function MCPPage() {
 
   function openPreset(p: MCPPreset) {
     setEditing(null);
+    const t: Transport = p.transport === "http" || p.transport === "sse" ? p.transport : "stdio";
     setForm({
       name: p.name,
-      transport: p.transport,
+      transport: t,
       command: p.command ?? "",
       args: p.args ?? "",
       url: p.url ?? "",
@@ -469,7 +475,7 @@ export default function MCPPage() {
     setPresetTools([]);
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
@@ -600,11 +606,15 @@ export default function MCPPage() {
   }
 
   async function toggleEnabled(s: MCPServer) {
+    if (busyToggleId !== null) return;
+    setBusyToggleId(s.id);
     try {
       await api.saveMcpServer({ ...s, enabled: !s.enabled });
       load();
     } catch (e) {
       toast.error(`操作失败：${(e as Error).message}`);
+    } finally {
+      setBusyToggleId(null);
     }
   }
 
@@ -691,10 +701,7 @@ export default function MCPPage() {
               onChange={(e) => setF({ url: e.target.value })}
             />
             <label className="flex items-center gap-2 text-sm">
-              <Checkbox
-                checked={form.insecure}
-                onCheckedChange={(v) => setF({ insecure: v === true })}
-              />
+              <Checkbox checked={form.insecure} onCheckedChange={(v) => setF({ insecure: v === true })} />
               跳过 TLS 证书校验（自签证书）
             </label>
           </div>
@@ -708,9 +715,7 @@ export default function MCPPage() {
           <Textarea
             id="m-env"
             className="font-mono"
-            placeholder={
-              form.transport !== "stdio" ? "Authorization=Bearer xxxx" : "API_KEY=xxxx\nFOO=bar"
-            }
+            placeholder={form.transport !== "stdio" ? "Authorization=Bearer xxxx" : "API_KEY=xxxx\nFOO=bar"}
             value={form.env}
             onChange={(e) => setF({ env: e.target.value })}
           />
@@ -728,7 +733,8 @@ export default function MCPPage() {
           ) : null}
           {editing ? (
             <p className="text-muted-foreground text-xs">
-              安全提示：保留 <code className="font-mono">****</code> 脱敏前缀的变量行在保存时会保留 Vault 密文，不会覆盖为星号。
+              安全提示：保留 <code className="font-mono">****</code> 或 <code className="font-mono">__masked__</code>{" "}
+              脱敏前缀的变量行在保存时会保留 Vault 密文，不会覆盖为掩码。
             </p>
           ) : null}
           {editing && (editing.quarantined || editing.tools_changed || (editing.tools_suspicious ?? 0) > 0) ? (
@@ -777,9 +783,7 @@ export default function MCPPage() {
               <div key={t.name} className="py-2.5">
                 <code className="font-mono text-sm">{t.name}</code>
                 {t.description && (
-                  <p className="mt-0.5 text-muted-foreground text-xs leading-relaxed">
-                    {t.description}
-                  </p>
+                  <p className="mt-0.5 text-muted-foreground text-xs leading-relaxed">{t.description}</p>
                 )}
               </div>
             ))}
@@ -861,13 +865,11 @@ export default function MCPPage() {
           </CardHeader>
           <CardContent className="flex flex-wrap gap-2 text-xs text-muted-foreground">
             <span>
-              默认地址：<code className="rounded bg-muted px-1 font-mono">{hexstrike.default_mcp?.url || "—"}</code>
-              （{hexstrike.default_mcp?.transport || "http"}）
+              默认地址：<code className="rounded bg-muted px-1 font-mono">{hexstrike.default_mcp?.url || "—"}</code>（
+              {hexstrike.default_mcp?.transport || "http"}）
             </span>
             {Object.keys(hexstrike.groups ?? {}).length > 0 && (
-              <span>
-                分组：{Object.keys(hexstrike.groups).join(" / ")}
-              </span>
+              <span>分组：{Object.keys(hexstrike.groups).join(" / ")}</span>
             )}
           </CardContent>
         </Card>
@@ -876,12 +878,10 @@ export default function MCPPage() {
       <div className="flex flex-col gap-2">
         <div className="flex items-baseline gap-2">
           <h2 className="font-medium text-sm">常用 MCP 预设</h2>
-          <span className="text-muted-foreground text-xs">
-            点击即填充配置，确认后再保存（依赖见每个预设的说明）
-          </span>
+          <span className="text-muted-foreground text-xs">点击即填充配置，确认后再保存（依赖见每个预设的说明）</span>
         </div>
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-          {mcpPresets.map((p) => (
+          {presets.map((p) => (
             <button
               key={p.name}
               type="button"
@@ -891,16 +891,10 @@ export default function MCPPage() {
               <span className="flex items-center gap-2 font-medium text-sm">
                 <ServerIcon className="size-4 text-muted-foreground" /> {p.title}
               </span>
-              <span className="line-clamp-2 text-muted-foreground text-xs leading-relaxed">
-                {p.description}
-              </span>
-              {p.requires ? (
-                <span className="text-[11px] text-muted-foreground/80">{p.requires}</span>
-              ) : null}
+              <span className="line-clamp-2 text-muted-foreground text-xs leading-relaxed">{p.description}</span>
+              {p.requires ? <span className="text-[11px] text-muted-foreground/80">{p.requires}</span> : null}
               {p.tools?.length ? (
-                <span className="text-[11px] text-muted-foreground/80">
-                  官方工具 {p.tools.length} 个
-                </span>
+                <span className="text-[11px] text-muted-foreground/80">官方工具 {p.tools.length} 个</span>
               ) : null}
             </button>
           ))}
@@ -942,17 +936,8 @@ export default function MCPPage() {
                   >
                     <PlayIcon className={testingId === s.id ? "size-3.5 animate-pulse" : "size-3.5"} />
                   </Button>
-                  <Switch
-                    checked={s.enabled}
-                    onCheckedChange={() => toggleEnabled(s)}
-                    aria-label="启用"
-                  />
-                  <Button
-                    size="icon"
-                    variant="outline"
-                    aria-label="删除"
-                    onClick={() => setPendingDelete(s)}
-                  >
+                  <Switch checked={s.enabled} onCheckedChange={() => toggleEnabled(s)} aria-label="启用" />
+                  <Button size="icon" variant="outline" aria-label="删除" onClick={() => setPendingDelete(s)}>
                     <Trash2Icon className="text-destructive" />
                   </Button>
                 </div>
@@ -962,7 +947,11 @@ export default function MCPPage() {
               <p className="text-muted-foreground flex flex-wrap items-center gap-2 text-sm">
                 {mcpToolCount(s) > 0 ? `${mcpToolCount(s)} 个工具` : "尚未发现工具"}
                 {s.tools_changed ? (
-                  <Badge variant="outline" className="border-amber-500/50 text-amber-600" title={s.tools_hash_at || "工具描述与上次发现不同"}>
+                  <Badge
+                    variant="outline"
+                    className="border-amber-500/50 text-amber-600"
+                    title={s.tools_hash_at || "工具描述与上次发现不同"}
+                  >
                     描述已变更
                   </Badge>
                 ) : null}
@@ -971,7 +960,7 @@ export default function MCPPage() {
                     疑似注入 {s.tools_suspicious}
                   </Badge>
                 ) : null}
-                {(s.quarantined || s.tools_changed || (s.tools_suspicious ?? 0) > 0) ? (
+                {s.quarantined || s.tools_changed || (s.tools_suspicious ?? 0) > 0 ? (
                   <Button
                     type="button"
                     size="xs"
@@ -1012,15 +1001,10 @@ export default function MCPPage() {
       </div>
 
       <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent
-          side="right"
-          className="w-full data-[side=right]:sm:max-w-lg"
-        >
+        <SheetContent side="right" className="w-full data-[side=right]:sm:max-w-lg">
           <SheetHeader>
             <SheetTitle>{editing ? editing.name : "添加 MCP 服务器"}</SheetTitle>
-            <SheetDescription>
-              stdio（本地起进程）或 http（远程 Streamable HTTP）
-            </SheetDescription>
+            <SheetDescription>stdio（本地起进程）或 http（远程 Streamable HTTP）</SheetDescription>
           </SheetHeader>
 
           {editing ? (
@@ -1031,9 +1015,7 @@ export default function MCPPage() {
             >
               <TabsList>
                 <TabsTrigger value="config">配置</TabsTrigger>
-                <TabsTrigger value="tools">
-                  工具列表{tools.length ? `（${tools.length}）` : ""}
-                </TabsTrigger>
+                <TabsTrigger value="tools">工具列表{tools.length ? `（${tools.length}）` : ""}</TabsTrigger>
               </TabsList>
               <TabsContent value="config" className="min-h-0 flex-1 overflow-y-auto">
                 {renderForm()}
@@ -1070,7 +1052,12 @@ export default function MCPPage() {
       </Sheet>
 
       {/* ── 删除二次确认 ── */}
-      <AlertDialog open={!!pendingDelete} onOpenChange={(o) => { if (!o) setPendingDelete(null); }}>
+      <AlertDialog
+        open={!!pendingDelete}
+        onOpenChange={(o) => {
+          if (!o) setPendingDelete(null);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>删除 MCP 服务器「{pendingDelete?.name}」？</AlertDialogTitle>
@@ -1082,7 +1069,10 @@ export default function MCPPage() {
             <AlertDialogCancel disabled={deleting}>取消</AlertDialogCancel>
             <AlertDialogAction
               disabled={deleting}
-              onClick={(e) => { e.preventDefault(); if (pendingDelete) void removeServer(pendingDelete); }}
+              onClick={(e) => {
+                e.preventDefault();
+                if (pendingDelete) void removeServer(pendingDelete);
+              }}
             >
               {deleting ? "删除中…" : "删除"}
             </AlertDialogAction>

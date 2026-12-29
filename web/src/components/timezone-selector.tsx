@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import {
   buildTimezoneCatalog,
   formatClockInTimezone,
@@ -62,15 +63,13 @@ export function TimezoneSelector({
   const [region, setRegion] = React.useState<TimezoneRegion>("All");
   const [nowTick, setNowTick] = React.useState(() => new Date());
 
-  React.useEffect(() => {
-    const timer = setInterval(() => setNowTick(new Date()), 30_000);
-    return () => clearInterval(timer);
-  }, []);
+  // 仅在弹窗打开时刷新实时时钟，避免后台定时重建列表。
+  usePollingInterval(() => setNowTick(new Date()), 30_000, { enabled: open, immediate: true });
 
   const catalog = React.useMemo(() => {
-    const items = buildTimezoneCatalog(nowTick);
+    const items = buildTimezoneCatalog();
     return includeSystemLocal ? items : items.filter((item) => item.kind !== "system");
-  }, [includeSystemLocal, nowTick]);
+  }, [includeSystemLocal]);
 
   const browserTZ = React.useMemo(() => getBrowserTimezone(), []);
 
@@ -79,10 +78,7 @@ export function TimezoneSelector({
     () => catalog.find((e) => e.id.toLowerCase() === (activeID || "UTC").toLowerCase()),
     [catalog, activeID],
   );
-  const activeClock = React.useMemo(
-    () => formatClockInTimezone(activeID || "UTC", nowTick),
-    [activeID, nowTick],
-  );
+  const activeClock = React.useMemo(() => formatClockInTimezone(activeID || "UTC", nowTick), [activeID, nowTick]);
 
   const filtered = React.useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -110,18 +106,13 @@ export function TimezoneSelector({
           role="combobox"
           aria-expanded={open}
           disabled={disabled}
-          className={cn(
-            "h-auto min-h-9 w-full justify-between gap-2 px-3 py-1.5 text-left font-normal",
-            className,
-          )}
+          className={cn("h-auto min-h-9 w-full justify-between gap-2 px-3 py-1.5 text-left font-normal", className)}
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <GlobeIcon className="size-3.5 shrink-0 text-muted-foreground" />
             <div className="flex min-w-0 flex-1 flex-col">
               <div className="flex items-center gap-1.5 truncate">
-                <span className="truncate font-medium font-mono text-xs">
-                  {activeID || emptyLabel || placeholder}
-                </span>
+                <span className="truncate font-medium font-mono text-xs">{activeID || emptyLabel || placeholder}</span>
                 <Badge variant="secondary" className="h-4 shrink-0 px-1.5 font-mono text-[10px]">
                   {activeClock.offsetLabel}
                 </Badge>
@@ -204,18 +195,14 @@ export function TimezoneSelector({
           </div>
         </div>
 
-        <div
-          className="max-h-72 overflow-y-auto overscroll-contain p-1"
-          onWheel={(e) => e.stopPropagation()}
-        >
+        <div className="max-h-72 overflow-y-auto overscroll-contain p-1" onWheel={(e) => e.stopPropagation()}>
           {filtered.length === 0 ? (
             <div className="px-3 py-6 text-center text-muted-foreground text-xs">
               No matching UTC offset, country, region, or IANA zone.
             </div>
           ) : (
             filtered.map((item) => {
-              const selected =
-                (activeID || "UTC").toLowerCase() === item.id.toLowerCase();
+              const selected = (activeID || "UTC").toLowerCase() === item.id.toLowerCase();
               const clock = formatClockInTimezone(item.id, nowTick);
               return (
                 <button
@@ -230,10 +217,7 @@ export function TimezoneSelector({
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
                       <CheckIcon
-                        className={cn(
-                          "size-3.5 shrink-0",
-                          selected ? "text-primary opacity-100" : "opacity-0",
-                        )}
+                        className={cn("size-3.5 shrink-0", selected ? "text-primary opacity-100" : "opacity-0")}
                       />
                       <span className="truncate font-medium font-mono">{item.id}</span>
                       <Badge variant="outline" className="h-4 px-1 font-mono text-[10px]">
@@ -241,9 +225,7 @@ export function TimezoneSelector({
                       </Badge>
                     </div>
                     {item.countries && (
-                      <div className="truncate pl-5 text-[11px] text-muted-foreground">
-                        {item.countries}
-                      </div>
+                      <div className="truncate pl-5 text-[11px] text-muted-foreground">{item.countries}</div>
                     )}
                   </div>
                   <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">

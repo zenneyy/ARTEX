@@ -16,6 +16,8 @@ import { auth } from "@/lib/auth";
 
 export default function LoginPage() {
   const router = useRouter();
+  const [username, setUsername] = useState("ARTEX");
+  const [singleUser, setSingleUser] = useState(true);
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -50,10 +52,17 @@ export default function LoginPage() {
         return;
       }
       try {
-        const { initialized } = await api.authStatus();
-        if (!cancelled && !initialized) {
-          router.replace("/setup");
-          return;
+        const st = (await api.authStatus()) as {
+          initialized: boolean;
+          setup_token_required?: boolean;
+          single_user?: boolean;
+        };
+        if (!cancelled) {
+          if (typeof st.single_user === "boolean") setSingleUser(st.single_user);
+          if (!st.initialized) {
+            router.replace("/setup");
+            return;
+          }
         }
       } catch {
         if (!cancelled) setError("无法连接到后端服务");
@@ -75,9 +84,10 @@ export default function LoginPage() {
     }
     setLoading(true);
     setError("");
+    const targetUser = (singleUser ? "ARTEX" : username.trim()) || "ARTEX";
     try {
-      await api.login("ARTEX", password);
-      auth.markAuthenticated("ARTEX");
+      await api.login(targetUser, password);
+      auth.markAuthenticated(targetUser);
       window.location.replace("/function/tasks");
     } catch {
       setError("用户名或密码错误");
@@ -117,7 +127,14 @@ export default function LoginPage() {
           <form onSubmit={handleSubmit} className="flex flex-col gap-4">
             <div className="space-y-1.5">
               <Label htmlFor="username">用户名</Label>
-              <Input id="username" value="ARTEX" readOnly className="bg-muted text-muted-foreground" />
+              <Input
+                id="username"
+                value={singleUser ? "ARTEX" : username}
+                onChange={(e) => setUsername(e.target.value)}
+                readOnly={singleUser}
+                className={singleUser ? "bg-muted text-muted-foreground" : undefined}
+                autoComplete="username"
+              />
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="password">密码</Label>

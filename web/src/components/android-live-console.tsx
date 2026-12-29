@@ -1,7 +1,9 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
+
 import {
   ActivityIcon,
   ArrowLeftIcon,
@@ -35,15 +37,16 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { api, openAuthenticatedAndroidLabWS } from "@/lib/api";
 import {
+  type AndroidControlMode,
   canDispatchAndroidInput,
   filterAndroidEvents,
   normalizeAndroidControlMode,
   scaleAndroidCoords,
-  type AndroidControlMode,
 } from "@/lib/android-lab";
+import { api, openAuthenticatedAndroidLabWS } from "@/lib/api";
 import type { AndroidLabConfig, AndroidLiveEvent, AndroidSurfaceSnapshot } from "@/lib/types";
+import { copyText } from "@/lib/utils";
 
 interface LogcatItem {
   line: string;
@@ -51,7 +54,19 @@ interface LogcatItem {
   ts: number;
 }
 
-const PHASES = ["all", "Triage", "Install/Proxy", "Frida Bypass", "UI Crawl", "IPC/DeepLink", "ContentProvider", "Storage/Logcat", "Crash/JNI", "Playground"];
+const DEFAULT_PHASES = [
+  "all",
+  "Triage",
+  "Install/Proxy",
+  "Frida Bypass",
+  "UI Crawl",
+  "IPC/DeepLink",
+  "ContentProvider",
+  "Storage/Logcat",
+  "Crash/JNI",
+  "Playground",
+];
+const FPS_PRESETS = ["1", "2", "4", "8", "12", "15"] as const;
 
 function statusVariant(status: string): "default" | "secondary" | "destructive" | "outline" {
   switch (status) {
@@ -73,6 +88,7 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
   const [screenError, setScreenError] = React.useState("");
   const [mode, setMode] = React.useState<AndroidControlMode>("watch");
   const [fps, setFps] = React.useState("2");
+  const [customFps, setCustomFps] = React.useState("");
   const [visible, setVisible] = React.useState(true);
   const [config, setConfig] = React.useState<AndroidLabConfig | null>(null);
   const [events, setEvents] = React.useState<AndroidLiveEvent[]>([]);
@@ -169,7 +185,10 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
             window.setTimeout(() => setOverlayTouch(null), 2500);
           }
         } else if (msg.type === "logcat" && msg.line) {
-          setLogcatLines((prev) => [...prev.slice(-299), { line: msg.line!, status: msg.status || "info", ts: msg.ts || 0 }]);
+          setLogcatLines((prev) => [
+            ...prev.slice(-299),
+            { line: msg.line!, status: msg.status || "info", ts: msg.ts || 0 },
+          ]);
         } else if (msg.type === "error" && msg.error) {
           toast.error(msg.error);
         }
@@ -190,7 +209,7 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
 
   React.useEffect(() => {
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (!wsConnected || !ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({ cmd: "stream", enabled: active && visible }));
   }, [active, visible, wsConnected]);
 
@@ -299,9 +318,10 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
     }
   };
 
-  const copyCommand = (cmd: string) => {
-    void navigator.clipboard.writeText(cmd);
-    toast.success("已复制命令到剪贴板");
+  const copyCommand = async (cmd: string) => {
+    const ok = await copyText(cmd);
+    if (ok) toast.success("已复制命令到剪贴板");
+    else toast.error("复制失败");
   };
 
   const runQuickSync = async (nextDeviceMode?: AndroidLabConfig["device_mode"]) => {
@@ -319,7 +339,9 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
       });
       if (res.config) setConfig(res.config);
       if (res.ok) {
-        toast.success(`已自动切换并连接：${res.config.serial}（${res.config.device_kind === "physical" ? "已 Root 真机" : "AVD"}）`);
+        toast.success(
+          `已自动切换并连接：${res.config.serial}（${res.config.device_kind === "physical" ? "已 Root 真机" : "AVD"}）`,
+        );
       } else {
         toast.error(res.error || "同步失败，请前往设置检查设备");
       }
@@ -329,6 +351,14 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
       setBusyAction("");
     }
   };
+
+  const phases = React.useMemo(() => {
+    const set = new Set(DEFAULT_PHASES);
+    for (const ev of events) {
+      if (ev.phase && ev.phase.trim()) set.add(ev.phase.trim());
+    }
+    return Array.from(set);
+  }, [events]);
 
   const timelineEvents = React.useMemo(
     () => filterAndroidEvents(events, phaseFilter, onlySignals),
@@ -378,22 +408,45 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
               <HandIcon className="mr-1 size-3.5" /> 接管控制
             </Button>
             <Select
-              value={fps}
+              value={FPS_PRESETS.includes(fps as (typeof FPS_PRESETS)[number]) ? fps : "custom"}
               onValueChange={(v) => {
+                if (v === "custom") {
+                  setFps("custom");
+                  return;
+                }
                 setFps(v);
                 sendWS({ cmd: "set_fps", fps: Number(v) });
               }}
             >
-              <SelectTrigger className="h-7 w-20 text-xs">
+              <SelectTrigger className="h-7 w-24 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="1">1 FPS</SelectItem>
-                <SelectItem value="2">2 FPS</SelectItem>
-                <SelectItem value="3">3 FPS</SelectItem>
-                <SelectItem value="4">4 FPS</SelectItem>
+                {FPS_PRESETS.map((val) => (
+                  <SelectItem key={val} value={val}>
+                    {val} FPS
+                  </SelectItem>
+                ))}
+                <SelectItem value="custom">自定义</SelectItem>
               </SelectContent>
             </Select>
+            {fps === "custom" && (
+              <Input
+                type="number"
+                min={1}
+                max={30}
+                value={customFps}
+                onChange={(e) => {
+                  setCustomFps(e.target.value);
+                  const n = Number(e.target.value);
+                  if (Number.isFinite(n) && n >= 1 && n <= 30) {
+                    sendWS({ cmd: "set_fps", fps: Math.round(n) });
+                  }
+                }}
+                placeholder="FPS"
+                className="h-7 w-16 font-mono text-xs"
+              />
+            )}
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
               <Select
                 value={config?.device_mode || "auto"}
@@ -440,7 +493,10 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
               <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 p-4 text-center text-xs text-zinc-400">
                 <SmartphoneIcon className="size-8 opacity-40" />
                 <p className="font-medium text-zinc-200">等待 Android 设备连接</p>
-                <p className="text-[11px]">{screenError || "在右上角切换 AVD / USB 真机 / Wi-Fi 真机并点击「一键同步」，或在系统设置配对接入后自动串流。"}</p>
+                <p className="text-[11px]">
+                  {screenError ||
+                    "在右上角切换 AVD / USB 真机 / Wi-Fi 真机并点击「一键同步」，或在系统设置配对接入后自动串流。"}
+                </p>
               </div>
             )}
             {overlayTouch && frameSizeRef.current.width > 0 && (
@@ -481,7 +537,9 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
           <form onSubmit={sendTextToDevice} className="flex gap-1.5">
             <Input
               className="h-8 text-xs"
-              placeholder={mode === "control" ? "输入文本发送到当前焦点输入框（支持登录/搜索）..." : "切换「接管控制」以键入文本"}
+              placeholder={
+                mode === "control" ? "输入文本发送到当前焦点输入框（支持登录/搜索）..." : "切换「接管控制」以键入文本"
+              }
               value={textInput}
               onChange={(e) => setTextInput(e.target.value)}
               disabled={mode !== "control"}
@@ -513,10 +571,22 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
             >
               <SaveIcon className="mr-1 size-3" /> 保存快照
             </Button>
-            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={Boolean(busyAction)} onClick={() => void runProxy("apply")}>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-7 px-2 text-xs"
+              disabled={Boolean(busyAction)}
+              onClick={() => void runProxy("apply")}
+            >
               <WifiIcon className="mr-1 size-3" /> 启用 MITM 代理
             </Button>
-            <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={Boolean(busyAction)} onClick={() => void runProxy("clear")}>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-7 px-2 text-xs"
+              disabled={Boolean(busyAction)}
+              onClick={() => void runProxy("clear")}
+            >
               关闭代理
             </Button>
           </div>
@@ -528,17 +598,25 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
             </summary>
             <ol className="mt-2 list-decimal space-y-1 pl-4 leading-relaxed">
               <li>
-                <span className="font-medium text-foreground">USB 直连（推荐）：</span>手机开启「开发者选项 → USB 调试」并点击信任此电脑 RSA 指纹；Kali 宿主机使用{" "}
+                <span className="font-medium text-foreground">USB 直连（推荐）：</span>手机开启「开发者选项 → USB
+                调试」并点击信任此电脑 RSA 指纹；Kali 宿主机使用{" "}
                 <code className="rounded bg-muted px-1 font-mono text-[10px]">./install.sh --android</code> 或{" "}
-                <code className="rounded bg-muted px-1 font-mono text-[10px]">./update.sh --android</code> 启动 ADB 桥接，随后上方切换「USB 物理真机」并点「一键同步」。
+                <code className="rounded bg-muted px-1 font-mono text-[10px]">./update.sh --android</code> 启动 ADB
+                桥接，随后上方切换「USB 物理真机」并点「一键同步」。
               </li>
               <li>
-                <span className="font-medium text-foreground">Wi-Fi 无线调试（Android 11+，免 USB 线）：</span>开启「无线调试 → 使用配对码配对设备」，前往{" "}
-                <Link href="/system/settings" className="text-primary underline">系统设置 → Android 真机/AVD</Link> 填入配对地址 + 6 位配对码完成配对，再点「一键同步」。
+                <span className="font-medium text-foreground">Wi-Fi 无线调试（Android 11+，免 USB 线）：</span>
+                开启「无线调试 → 使用配对码配对设备」，前往{" "}
+                <Link href="/system/settings" className="text-primary underline">
+                  系统设置 → Android 真机/AVD
+                </Link>{" "}
+                填入配对地址 + 6 位配对码完成配对，再点「一键同步」。
               </li>
               <li>
-                <span className="font-medium text-foreground">Root vs 非 Root 真机：</span>Magisk/KernelSU Root 真机同步时自动部署{" "}
-                <code className="rounded bg-muted px-1 font-mono text-[10px]">frida-server</code> 与系统 CA；非 Root 手机仍支持 APK/URL 安装、UI 巡检、Intent/DeepLink/Provider 测试及 MITM 代理，并在需要 Frida 时自动提示 Frida Gadget 重打包路径。
+                <span className="font-medium text-foreground">Root vs 非 Root 真机：</span>Magisk/KernelSU Root
+                真机同步时自动部署 <code className="rounded bg-muted px-1 font-mono text-[10px]">frida-server</code>{" "}
+                与系统 CA；非 Root 手机仍支持 APK/URL 安装、UI 巡检、Intent/DeepLink/Provider 测试及 MITM 代理，并在需要
+                Frida 时自动提示 Frida Gadget 重打包路径。
               </li>
             </ol>
           </details>
@@ -594,7 +672,7 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                     <SelectValue placeholder="按阶段筛选" />
                   </SelectTrigger>
                   <SelectContent>
-                    {PHASES.map((p) => (
+                    {phases.map((p) => (
                       <SelectItem key={p} value={p}>
                         {p === "all" ? "全部阶段" : p}
                       </SelectItem>
@@ -649,7 +727,12 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                         {ev.command && (
                           <div className="flex items-start justify-between gap-2 rounded bg-muted/60 p-2 font-mono text-[11px]">
                             <code className="break-all">{ev.command}</code>
-                            <Button size="icon" variant="ghost" className="size-6 shrink-0" onClick={() => copyCommand(ev.command!)}>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              className="size-6 shrink-0"
+                              onClick={() => copyCommand(ev.command!)}
+                            >
                               <CopyIcon className="size-3" />
                             </Button>
                           </div>
@@ -672,7 +755,8 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
               <ScrollArea className="h-[560px] pr-2">
                 {fridaEvents.length === 0 ? (
                   <div className="rounded-md border border-dashed p-6 text-center text-muted-foreground text-xs">
-                    暂无 Frida 运行时 Hook 事件。当 Worker 调用 `mobile_frida_hook` 时，TLS Pinning 验证、API 端点与 Crypto/WebView/JNI 诊断会在此实时滚动。
+                    暂无 Frida 运行时 Hook 事件。当 Worker 调用 `mobile_frida_hook` 时，TLS Pinning 验证、API 端点与
+                    Crypto/WebView/JNI 诊断会在此实时滚动。
                   </div>
                 ) : (
                   <div className="space-y-2">
@@ -683,7 +767,9 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                           <Badge variant={statusVariant(ev.status)}>{ev.status}</Badge>
                         </div>
                         <p className="text-muted-foreground">{ev.what}</p>
-                        {ev.command && <code className="block rounded bg-muted/50 p-1.5 font-mono text-[11px]">{ev.command}</code>}
+                        {ev.command && (
+                          <code className="block rounded bg-muted/50 p-1.5 font-mono text-[11px]">{ev.command}</code>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -700,7 +786,12 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                   value={pkgInput}
                   onChange={(e) => setPkgInput(e.target.value)}
                 />
-                <Button size="sm" variant={logcatOn ? "destructive" : "default"} className="h-8 text-xs" onClick={toggleLogcat}>
+                <Button
+                  size="sm"
+                  variant={logcatOn ? "destructive" : "default"}
+                  className="h-8 text-xs"
+                  onClick={toggleLogcat}
+                >
                   {logcatOn ? (
                     <>
                       <SquareIcon className="mr-1 size-3" /> 停止 Logcat
@@ -717,7 +808,9 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
               </div>
               <ScrollArea className="h-[520px] rounded-md border bg-zinc-950 p-2 font-mono text-[11px] text-zinc-200">
                 {logcatLines.length === 0 ? (
-                  <p className="p-4 text-center text-zinc-500">点击「开启实时 Logcat」捕获应用日志、泄露指示器与原生崩溃堆栈。</p>
+                  <p className="p-4 text-center text-zinc-500">
+                    点击「开启实时 Logcat」捕获应用日志、泄露指示器与原生崩溃堆栈。
+                  </p>
                 ) : (
                   logcatLines.map((item, i) => (
                     <div
@@ -793,7 +886,8 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
               <ScrollArea className="h-[420px] pr-2">
                 {!surface ? (
                   <div className="rounded-md border border-dashed p-6 text-center text-muted-foreground text-xs">
-                    尚未索引到 APK 攻击面。运行 `mobile_apk_audit` 或 `mobile_dynamic_crawl_and_fuzz` 后，所有导出组件、Deep Links 与 JNI 库会自动列在此处供一键实操。
+                    尚未索引到 APK 攻击面。运行 `mobile_apk_audit` 或 `mobile_dynamic_crawl_and_fuzz`
+                    后，所有导出组件、Deep Links 与 JNI 库会自动列在此处供一键实操。
                   </div>
                 ) : (
                   <div className="space-y-3 text-xs">
@@ -808,7 +902,10 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                       <div className="space-y-1.5">
                         <div className="font-medium">导出组件 ({surface.exported_components!.length})</div>
                         {surface.exported_components!.map((c, idx) => (
-                          <div key={idx} className="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5">
+                          <div
+                            key={idx}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded border px-2.5 py-1.5"
+                          >
                             <div className="font-mono">
                               <Badge variant="outline" className="mr-2 text-[10px]">
                                 {c.kind || "component"}
@@ -858,14 +955,19 @@ export function AndroidLiveConsole({ taskId, active = true }: { taskId?: string;
                       <div className="space-y-1.5">
                         <div className="font-medium">Deep Links ({surface.deep_links!.length})</div>
                         {surface.deep_links!.map((dl, idx) => (
-                          <div key={idx} className="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5">
+                          <div
+                            key={idx}
+                            className="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5"
+                          >
                             <span className="truncate font-mono">{dl}</span>
                             <Button
                               size="sm"
                               variant="outline"
                               className="h-6 shrink-0 px-2 text-[11px]"
                               disabled={Boolean(busyAction)}
-                              onClick={() => void runPlayground({ action: "open_deeplink", package: surface.package, uri: dl })}
+                              onClick={() =>
+                                void runPlayground({ action: "open_deeplink", package: surface.package, uri: dl })
+                              }
                             >
                               <PlayIcon className="mr-1 size-3" /> 触发
                             </Button>

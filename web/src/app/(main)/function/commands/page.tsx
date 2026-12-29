@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import { BarChart3Icon, ChevronLeftIcon, ChevronRightIcon, Loader2Icon, SearchIcon, TerminalIcon } from "lucide-react";
+import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -91,8 +92,9 @@ export default function CommandsPage() {
         setCommands(r.commands ?? []);
         setTotal(r.total ?? 0);
       })
-      .catch(() => {
+      .catch((e) => {
         if (!alive) return;
+        toast.error(`加载工具执行记录失败：${(e as Error).message}`);
         setCommands([]);
         setTotal(0);
       })
@@ -110,7 +112,11 @@ export default function CommandsPage() {
     api
       .commandStats({ task: taskFilter || undefined, q: queryQ || undefined })
       .then((r) => alive && setStats(r.stats ?? []))
-      .catch(() => alive && setStats([]))
+      .catch((e) => {
+        if (!alive) return;
+        toast.error(`加载工具调用统计失败：${(e as Error).message}`);
+        setStats([]);
+      })
       .finally(() => alive && setStatsLoading(false));
     return () => {
       alive = false;
@@ -236,7 +242,9 @@ export default function CommandsPage() {
                       <TableCell className="text-muted-foreground text-xs tabular-nums">
                         {fmtTime(cmd.created_at)}
                       </TableCell>
-                      <TableCell className="hidden font-mono text-muted-foreground text-xs md:table-cell">#{cmd.exploration_id}</TableCell>
+                      <TableCell className="hidden font-mono text-muted-foreground text-xs md:table-cell">
+                        #{cmd.exploration_id}
+                      </TableCell>
                       <TableCell className="hidden md:table-cell">
                         <Badge variant="outline" className="font-mono text-xs">
                           {cmd.worker || "-"}

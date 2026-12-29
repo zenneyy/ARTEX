@@ -11,6 +11,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { statusMeta } from "@/lib/status";
@@ -38,6 +39,7 @@ export function PlanReviewSheet({
   const [loading, setLoading] = React.useState(false);
   const [text, setText] = React.useState("");
   const [sending, setSending] = React.useState(false);
+  const [showAllIntents, setShowAllIntents] = React.useState(false);
   const sendMode = useChatSendMode();
   const convId = state?.conversation?.id ?? 0;
 
@@ -76,20 +78,15 @@ export function PlanReviewSheet({
   }, [open, load]);
 
   // Tail while a turn runs; the same endpoint is cheap and returns only new steps.
-  React.useEffect(() => {
-    if (!open || !convId || !running) return;
-    const t = window.setInterval(() => {
-      void api
-        .conversationMessages(convId, cursor)
-        .then((r) => {
-          if (r.items.length) setItems((prev) => [...prev, ...r.items]);
-          setCursor(r.cursor);
-          setRunning(r.running);
-        })
-        .catch(() => undefined);
-    }, 2000);
-    return () => window.clearInterval(t);
-  }, [open, convId, running, cursor]);
+  const pollMessages = React.useCallback(async () => {
+    if (!convId) return;
+    const r = await api.conversationMessages(convId, cursor);
+    if (r.items.length) setItems((prev) => [...prev, ...r.items]);
+    setCursor(r.cursor);
+    setRunning(r.running);
+  }, [convId, cursor]);
+
+  usePollingInterval(pollMessages, open && convId && running ? 2000 : null);
 
   const send = async () => {
     const msg = text.trim();
@@ -135,7 +132,7 @@ export function PlanReviewSheet({
               {snap.goals.length === 0 && <span className="text-muted-foreground text-xs">暂无目标</span>}
             </div>
             <div className="mt-2 flex flex-col gap-1">
-              {snap.intents.slice(0, 8).map((it) => (
+              {(showAllIntents ? snap.intents : snap.intents.slice(0, 8)).map((it) => (
                 <div key={it.id} className="flex min-w-0 items-center gap-2 text-xs">
                   <Badge variant="outline" className="shrink-0 font-mono">
                     #{it.id} · P{it.priority}
@@ -156,7 +153,20 @@ export function PlanReviewSheet({
                   </span>
                 </div>
               ))}
-              {snap.intents.length === 0 && <span className="text-muted-foreground text-xs">当前没有待领/运行中的意图</span>}
+              {snap.intents.length > 8 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  className="mt-0.5 self-start text-muted-foreground"
+                  onClick={() => setShowAllIntents((v) => !v)}
+                >
+                  {showAllIntents ? "收起意图" : `展开全部意图（共 ${snap.intents.length} 条）`}
+                </Button>
+              )}
+              {snap.intents.length === 0 && (
+                <span className="text-muted-foreground text-xs">当前没有待领/运行中的意图</span>
+              )}
             </div>
           </div>
         )}
@@ -206,7 +216,11 @@ export function PlanReviewSheet({
                 void send();
               }
             }}
-            placeholder={terminal ? "任务已结束，当前为只读回看模式" : "例如：先停掉低价值方向，把权限提升优先级提到 9；另外补一条未授权访问 /api/admin 的方向"}
+            placeholder={
+              terminal
+                ? "任务已结束，当前为只读回看模式"
+                : "例如：先停掉低价值方向，把权限提升优先级提到 9；另外补一条未授权访问 /api/admin 的方向"
+            }
             rows={3}
             className="resize-none"
           />

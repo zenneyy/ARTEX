@@ -1,5 +1,6 @@
 const LEGACY_TOKEN_KEY = "artex_token";
 const USER_META_KEY = "artex_user_meta";
+export const AUTH_CHANGED_EVENT = "artex:auth-changed";
 
 export interface CurrentUser {
   id: string;
@@ -8,6 +9,13 @@ export interface CurrentUser {
   email: string;
   avatar: string;
   role: string;
+}
+
+function notifyAuthChanged(): void {
+  if (typeof window === "undefined") return;
+  if (typeof window.dispatchEvent === "function" && typeof CustomEvent === "function") {
+    window.dispatchEvent(new CustomEvent(AUTH_CHANGED_EVENT));
+  }
 }
 
 function purgeLegacyClientTokens(): void {
@@ -27,9 +35,16 @@ function purgeLegacyClientTokens(): void {
   }
 }
 
-function buildUser(username: string): CurrentUser {
+function buildUser(username: string, extra?: Partial<CurrentUser>): CurrentUser {
   const clean = (username || "ARTEX").trim() || "ARTEX";
-  return { id: "1", name: clean, username: clean, email: "", avatar: "", role: "operator" };
+  return {
+    id: extra?.id?.trim() || "1",
+    name: extra?.name?.trim() || clean,
+    username: clean,
+    email: extra?.email ?? "",
+    avatar: extra?.avatar ?? "",
+    role: extra?.role?.trim() || "operator",
+  };
 }
 
 export const auth = {
@@ -50,6 +65,7 @@ export const auth = {
     } catch {
       // Ignore storage quota / privacy mode errors.
     }
+    notifyAuthChanged();
   },
 
   /** Backward-compatible alias for login/setup flows; ignores raw JWT value. */
@@ -65,6 +81,7 @@ export const auth = {
       } catch {
         // Ignore storage errors.
       }
+      notifyAuthChanged();
     }
     if (typeof fetch !== "undefined") {
       try {
@@ -87,9 +104,17 @@ export const auth = {
     try {
       const r = await fetch("/api/auth/session", { credentials: "include" });
       if (!r.ok) return null;
-      const data = (await r.json()) as { authenticated?: boolean; user?: string };
+      const data = (await r.json()) as {
+        authenticated?: boolean;
+        user?: string;
+        id?: string;
+        role?: string;
+      };
       if (!data.authenticated) return null;
-      const user = buildUser(data.user ?? "ARTEX");
+      const user = buildUser(data.user ?? "ARTEX", {
+        ...(data.id ? { id: data.id } : {}),
+        ...(data.role ? { role: data.role } : {}),
+      });
       this.markAuthenticated(user.username);
       return user;
     } catch {

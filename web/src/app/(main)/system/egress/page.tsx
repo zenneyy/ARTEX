@@ -7,8 +7,8 @@ import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   Dialog,
   DialogContent,
@@ -34,6 +34,9 @@ export default function EgressPage() {
   const [addOpen, setAddOpen] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [busyId, setBusyId] = React.useState<number | null>(null);
+  const [egressHint, setEgressHint] = React.useState("");
+  const [egressPortMap, setEgressPortMap] = React.useState("");
+  const [savingEgress, setSavingEgress] = React.useState(false);
   const [form, setForm] = React.useState({
     name: "",
     host: "",
@@ -46,14 +49,35 @@ export default function EgressPage() {
   const load = React.useCallback(async () => {
     setLoading(true);
     try {
-      const r = await api.sshProviders();
+      const [r, s] = await Promise.all([api.sshProviders(), api.settings().catch(() => null)]);
       setRows(r.providers ?? []);
+      if (s) {
+        setEgressHint(s.egress_hint ?? "");
+        setEgressPortMap(s.egress_port_map ?? "");
+      }
     } catch (e) {
       toast.error(`加载失败：${String(e)}`);
     } finally {
       setLoading(false);
     }
   }, []);
+
+  const saveEgressMeta = async () => {
+    setSavingEgress(true);
+    try {
+      const saved = await api.setSettings({
+        egress_hint: egressHint.trim(),
+        egress_port_map: egressPortMap.trim(),
+      });
+      setEgressHint(saved.egress_hint ?? "");
+      setEgressPortMap(saved.egress_port_map ?? "");
+      toast.success("回连与端口映射提示已保存");
+    } catch (e) {
+      toast.error(`保存失败：${String(e)}`);
+    } finally {
+      setSavingEgress(false);
+    }
+  };
 
   React.useEffect(() => {
     void load();
@@ -186,7 +210,9 @@ export default function EgressPage() {
               {rows.map((r) => (
                 <TableRow key={r.id}>
                   <TableCell className="hidden font-mono text-xs sm:table-cell">#{r.id}</TableCell>
-                  <TableCell className="truncate" title={r.name}>{r.name}</TableCell>
+                  <TableCell className="truncate" title={r.name}>
+                    {r.name}
+                  </TableCell>
                   <TableCell className="truncate font-mono text-xs" title={`${r.host}:${r.port}`}>
                     {r.host}:{r.port}
                   </TableCell>
@@ -199,19 +225,43 @@ export default function EgressPage() {
                     <div className="flex justify-end gap-1">
                       {r.status === "running" ? (
                         <>
-                          <Button variant="ghost" size="icon" title="停止" disabled={busyId === r.id} onClick={() => void stop(r)}>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="停止"
+                            disabled={busyId === r.id}
+                            onClick={() => void stop(r)}
+                          >
                             <SquareIcon className="size-4" />
                           </Button>
-                          <Button variant="ghost" size="icon" title="加入代理池" disabled={busyId === r.id} onClick={() => void use(r)}>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            title="加入代理池"
+                            disabled={busyId === r.id}
+                            onClick={() => void use(r)}
+                          >
                             <UploadCloudIcon className="size-4" />
                           </Button>
                         </>
                       ) : (
-                        <Button variant="ghost" size="icon" title="启动" disabled={busyId === r.id} onClick={() => void start(r)}>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="启动"
+                          disabled={busyId === r.id}
+                          onClick={() => void start(r)}
+                        >
                           <PlayIcon className="size-4" />
                         </Button>
                       )}
-                      <Button variant="ghost" size="icon" title="删除" disabled={busyId === r.id} onClick={() => void del(r)}>
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        title="删除"
+                        disabled={busyId === r.id}
+                        onClick={() => void del(r)}
+                      >
                         <Trash2Icon className="size-4 text-destructive" />
                       </Button>
                     </div>
@@ -220,6 +270,45 @@ export default function EgressPage() {
               ))}
             </TableBody>
           </Table>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">公网回连与端口映射提示（NAT / Docker）</CardTitle>
+        </CardHeader>
+        <CardContent className="grid gap-3">
+          <p className="text-muted-foreground text-xs">
+            处于 NAT / 容器网络后面时，为 OAST / C2 /
+            漏洞情报回连提供外网可达主机名与端口映射提示（由服务端在生成回调/载荷地址时参考）。
+          </p>
+          <div className="grid gap-3 md:grid-cols-2">
+            <div className="space-y-1.5">
+              <Label htmlFor="egress-hint">外部可达主机 / Egress Hint</Label>
+              <Input
+                id="egress-hint"
+                value={egressHint}
+                onChange={(e) => setEgressHint(e.target.value)}
+                placeholder="例如 203.0.113.10 或 oob.example.com"
+                className="font-mono text-xs"
+              />
+            </div>
+            <div className="space-y-1.5">
+              <Label htmlFor="egress-port-map">端口映射（egress_port_map）</Label>
+              <Input
+                id="egress-port-map"
+                value={egressPortMap}
+                onChange={(e) => setEgressPortMap(e.target.value)}
+                placeholder="例如 8443:443, 1389:1389"
+                className="font-mono text-xs"
+              />
+            </div>
+          </div>
+          <div>
+            <Button size="sm" onClick={() => void saveEgressMeta()} disabled={savingEgress}>
+              {savingEgress ? "保存中…" : "保存回连映射"}
+            </Button>
+          </div>
         </CardContent>
       </Card>
 
@@ -233,7 +322,11 @@ export default function EgressPage() {
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>名称（可选）</Label>
-                <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="香港跳板" />
+                <Input
+                  value={form.name}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  placeholder="香港跳板"
+                />
               </div>
               <div className="space-y-1.5">
                 <Label>认证方式</Label>
@@ -251,7 +344,11 @@ export default function EgressPage() {
             <div className="grid grid-cols-3 gap-3">
               <div className="col-span-2 space-y-1.5">
                 <Label>Host</Label>
-                <Input value={form.host} onChange={(e) => setForm({ ...form, host: e.target.value })} placeholder="1.2.3.4" />
+                <Input
+                  value={form.host}
+                  onChange={(e) => setForm({ ...form, host: e.target.value })}
+                  placeholder="1.2.3.4"
+                />
               </div>
               <div className="space-y-1.5">
                 <Label>端口</Label>

@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 
 export function ChangePasswordDialog({
@@ -24,6 +25,7 @@ export function ChangePasswordDialog({
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
+  const user = useCurrentUser();
   const [oldPassword, setOldPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
   const [confirmPassword, setConfirmPassword] = React.useState("");
@@ -66,7 +68,7 @@ export function ChangePasswordDialog({
           <DialogHeader>
             <DialogTitle>修改密码</DialogTitle>
             <DialogDescription>
-              用户名固定为 <b>ARTEX</b>。需先输入当前密码验证；修改密码后所有已签发的旧登录会话将立即失效。
+              当前账号为 <b>{user.username}</b>。需先输入当前密码验证；修改密码后所有已签发的旧登录会话将立即失效。
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-3 py-4">

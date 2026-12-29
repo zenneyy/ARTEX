@@ -6,11 +6,13 @@ export type CompanyScopeTextIssue = {
   line: number;
   rule?: CompanyScopeRule;
   error?: string;
+  warning?: string;
 };
 
 export type ParsedCompanyScopeText = {
   rules: CompanyScopeRule[];
   errors: Array<{ line: number; error: string }>;
+  warnings?: Array<{ line: number; warning: string }>;
 };
 
 export const COMPANY_SCOPE_KINDS = new Set<CompanyScopeKind>(["domain", "ip", "cidr", "icp", "keyword"]);
@@ -131,7 +133,8 @@ function parseDomainHost(value: string): { hostname: string; wildcard: boolean }
 }
 
 function domainHostname(value: string): string | null {
-  return parseDomainHost(value)?.hostname ?? null;
+  const parsed = parseDomainHost(value);
+  return parsed ? parsed.hostname : null;
 }
 
 export function companyScopeRuleError(rule: CompanyScopeRule): string {
@@ -142,12 +145,12 @@ export function companyScopeRuleError(rule: CompanyScopeRule): string {
   }
   if (rule.kind === "domain") {
     if (/\s/.test(value)) return "请输入不含空格的有效域名或 URL";
-    const hostname = domainHostname(value);
-    if (!hostname || ipVersion(hostname) !== null) return "请输入有效域名或 URL";
-    const labels = hostname.split(".");
+    const parsed = parseDomainHost(value);
+    if (!parsed || ipVersion(parsed.hostname) !== null) return "请输入有效域名或 URL";
+    const labels = parsed.hostname.split(".");
     if (
-      hostname.length > 253 ||
-      labels.length < 2 ||
+      parsed.hostname.length > 253 ||
+      (parsed.wildcard ? labels.length < 2 : labels.length < 1) ||
       labels.some(
         (label) =>
           !label || label.length > 63 || label.startsWith("-") || label.endsWith("-") || !/^[a-z0-9-]+$/i.test(label),
@@ -165,8 +168,24 @@ export function companyScopeRuleError(rule: CompanyScopeRule): string {
     const version = ipVersion(address);
     if (version === null || !/^\d+$/.test(prefixText)) return "请输入 CIDR 网段";
     const prefix = Number(prefixText);
-    if (version === 4 && (prefix < 16 || prefix > 32)) return "IPv4 网段前缀需为 /16 至 /32";
-    if (version === 6 && (prefix < 32 || prefix > 128)) return "IPv6 网段前缀需为 /32 至 /128";
+    if (version === 4 && (prefix < 0 || prefix > 32)) return "IPv4 网段前缀需为 /0 至 /32";
+    if (version === 6 && (prefix < 16 || prefix > 128)) return "IPv6 网段前缀需为 /16 至 /128";
+  }
+  return "";
+}
+
+export function companyScopeRuleWarning(rule: CompanyScopeRule): string {
+  if (rule.kind !== "cidr") return "";
+  const value = rule.value.trim();
+  const separator = value.lastIndexOf("/");
+  if (separator <= 0) return "";
+  const address = value.slice(0, separator);
+  const prefixText = value.slice(separator + 1);
+  if (ipVersion(address) === 4 && /^\d+$/.test(prefixText)) {
+    const prefix = Number(prefixText);
+    if (prefix >= 0 && prefix <= 7) {
+      return `超宽 IPv4 网段（/${prefix}）将覆盖大量地址`;
+    }
   }
   return "";
 }
@@ -183,7 +202,9 @@ export function classifyCompanyScopeLine(
   if (preservedRule) {
     const rule = { kind: preservedRule.kind, value };
     const error = companyScopeRuleError(rule);
-    return error ? { line, error } : { line, rule };
+    if (error) return { line, error };
+    const warning = companyScopeRuleWarning(rule);
+    return warning ? { line, rule, warning } : { line, rule };
   }
 
   const separator = value.lastIndexOf("/");
@@ -193,12 +214,17 @@ export function classifyCompanyScopeLine(
   ) {
     const rule: CompanyScopeRule = { kind: "cidr", value };
     const error = companyScopeRuleError(rule);
-    return error ? { line, error } : { line, rule };
+    if (error) return { line, error };
+    const warning = companyScopeRuleWarning(rule);
+    return warning ? { line, rule, warning } : { line, rule };
   }
   if (ipVersion(value) !== null) return { line, rule: { kind: "ip", value } };
   if (looksLikeIPAddress(value)) return { line, error: "请输入有效 IP" };
 
-  const looksLikeDomain = value.includes("://") || (!/\s/.test(value) && (value.includes(".") || value.includes("*")));
+  const looksLikeDomain =
+    value.includes("://") ||
+    value.toLowerCase() === "localhost" ||
+    (!/\s/.test(value) && (value.includes(".") || value.includes("*") || /^[a-z0-9-]+:\d+$/i.test(value)));
   if (looksLikeDomain) {
     const parsed = parseDomainHost(value);
     if (parsed && !parsed.wildcard && ipVersion(parsed.hostname) !== null) {
@@ -208,7 +234,7 @@ export function classifyCompanyScopeLine(
     const error = companyScopeRuleError(rule);
     return error ? { line, error } : { line, rule };
   }
-  if (/icp|备案/i.test(value)) return { line, rule: { kind: "icp", value } };
+  if (/\bicp\b|备案/i.test(value)) return { line, rule: { kind: "icp", value } };
   return { line, rule: { kind: "keyword", value } };
 }
 
@@ -231,9 +257,11 @@ export function parseCompanyScopeText(
     const preservedRule = queue?.shift();
     return classifyCompanyScopeLine(raw, line, preservedRule);
   });
+  const warnings = issues.flatMap((item) => (item.warning ? [{ line: item.line, warning: item.warning }] : []));
   return {
     rules: issues.flatMap((item) => (item.rule ? [item.rule] : [])),
     errors: issues.flatMap((item) => (item.error ? [{ line: item.line, error: item.error }] : [])),
+    ...(warnings.length ? { warnings } : {}),
   };
 }
 

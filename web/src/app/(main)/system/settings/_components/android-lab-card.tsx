@@ -1,7 +1,9 @@
 "use client";
 
 import * as React from "react";
+
 import Link from "next/link";
+
 import {
   CheckCircle2Icon,
   ExternalLinkIcon,
@@ -63,6 +65,12 @@ export function AndroidLabCard() {
   const [syncActions, setSyncActions] = React.useState<string[]>([]);
   const [pairAddr, setPairAddr] = React.useState("");
   const [pairCode, setPairCode] = React.useState("");
+  const customTouchedRef = React.useRef(false);
+
+  const patchCfg = React.useCallback((updater: (prev: AndroidLabConfig) => AndroidLabConfig) => {
+    customTouchedRef.current = true;
+    setCfg(updater);
+  }, []);
 
   React.useEffect(() => {
     let alive = true;
@@ -103,10 +111,17 @@ export function AndroidLabCard() {
       const found = res.devices || [];
       setDevices(found);
       if (found.length === 0) {
-        toast.info("未扫描到在线设备（如使用宿主 AVD / USB 请确认 `--profile android` 或宿主 ADB，或使用 Wi-Fi 真机直连）");
+        toast.info(
+          "未扫描到在线设备（如使用宿主 AVD / USB 请确认 `--profile android` 或宿主 ADB，或使用 Wi-Fi 真机直连）",
+        );
       } else {
         const firstOnline = found.find((d) => d.state === "device") || found[0];
-        if (firstOnline && firstOnline.state === "device") {
+        const hasCustomConfig =
+          customTouchedRef.current ||
+          (cfg.serial.trim() !== "" && cfg.serial !== DEFAULT_CFG.serial) ||
+          (cfg.adb_socket.trim() !== "" && cfg.adb_socket !== DEFAULT_CFG.adb_socket) ||
+          cfg.wifi_addr.trim() !== "";
+        if (!hasCustomConfig && firstOnline && firstOnline.state === "device") {
           setCfg((p) => ({
             ...p,
             adb_socket: firstOnline.adb_socket || "",
@@ -115,7 +130,11 @@ export function AndroidLabCard() {
             wifi_addr: !firstOnline.is_emulator && firstOnline.transport === "tcp" ? firstOnline.serial : p.wifi_addr,
           }));
         }
-        toast.success(`发现 ${found.length} 台 Android 设备`);
+        toast.success(
+          hasCustomConfig
+            ? `发现 ${found.length} 台 Android 设备（已保留当前自定义配置，请在下拉列表切换）`
+            : `发现 ${found.length} 台 Android 设备`,
+        );
       }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "设备扫描失败");
@@ -129,10 +148,7 @@ export function AndroidLabCard() {
     try {
       const merged = { ...cfg, ...overrideCfg };
       // Re-derive live Frida target automatically when syncing unless explicitly passed in overrideCfg.
-      const payload =
-        overrideCfg && "frida_addr" in overrideCfg
-          ? merged
-          : { ...merged, frida_addr: "" };
+      const payload = overrideCfg && "frida_addr" in overrideCfg ? merged : { ...merged, frida_addr: "" };
       const res = await api.syncAndroidLab(payload);
       if (res.config) setCfg({ ...DEFAULT_CFG, ...res.config });
       if (res.probe) setProbe(res.probe);
@@ -170,7 +186,9 @@ export function AndroidLabCard() {
         toast.error(res.error || "无线调试配对失败");
         return;
       }
-      toast.success(res.connected ? `无线配对并已连接 ${connectTarget}` : "配对成功，请填入无线调试连接 IP:端口并点击「一键同步」");
+      toast.success(
+        res.connected ? `无线配对并已连接 ${connectTarget}` : "配对成功，请填入无线调试连接 IP:端口并点击「一键同步」",
+      );
       if (res.connected) {
         await onSync({
           device_mode: "physical_wifi",
@@ -237,7 +255,7 @@ export function AndroidLabCard() {
   function handleSelectDiscovered(serialKey: string) {
     const picked = devices.find((d) => `${d.serial}|${d.adb_socket || ""}` === serialKey);
     if (!picked) return;
-    setCfg((prev) => ({
+    patchCfg((prev) => ({
       ...prev,
       device_mode: picked.is_emulator ? "avd" : picked.transport === "tcp" ? "physical_wifi" : "physical_usb",
       device_kind: picked.is_emulator ? "avd" : "physical",
@@ -259,7 +277,8 @@ export function AndroidLabCard() {
               Android 深度测试靶机（Kali AOSP AVD + 已 Root 物理真机）
             </CardTitle>
             <CardDescription className="text-xs">
-              支持自动识别 Kali 宿主 AVD（`--profile android`）与已 Root 实体手机（USB / Wi-Fi 无线调试），一键完成 ADB、Frida 注入与 MITM 代理全自动接线。
+              支持自动识别 Kali 宿主 AVD（`--profile android`）与已 Root 实体手机（USB / Wi-Fi 无线调试），一键完成
+              ADB、Frida 注入与 MITM 代理全自动接线。
             </CardDescription>
           </div>
           <div className="flex items-center gap-3">
@@ -268,7 +287,10 @@ export function AndroidLabCard() {
                 {targetSummary}
               </Badge>
             )}
-            <Link href="/function/android-lab" className="inline-flex items-center gap-1 text-primary text-xs hover:underline">
+            <Link
+              href="/function/android-lab"
+              className="inline-flex items-center gap-1 text-primary text-xs hover:underline"
+            >
               打开实时测试台 <ExternalLinkIcon className="size-3" />
             </Link>
             <div className="flex items-center gap-2 text-xs">
@@ -308,7 +330,12 @@ export function AndroidLabCard() {
                     ...p,
                     device_mode: mode,
                     adb_socket: mode === "physical_wifi" ? "" : p.adb_socket || "tcp:host.docker.internal:5037",
-                    device_kind: mode === "avd" ? "avd" : mode === "physical_usb" || mode === "physical_wifi" ? "physical" : p.device_kind,
+                    device_kind:
+                      mode === "avd"
+                        ? "avd"
+                        : mode === "physical_usb" || mode === "physical_wifi"
+                          ? "physical"
+                          : p.device_kind,
                     serial: nextSerial,
                     frida_addr: "",
                   };
@@ -337,11 +364,17 @@ export function AndroidLabCard() {
               disabled={devices.length === 0}
             >
               <SelectTrigger id="android-discovered-select" className="h-8 font-mono text-xs">
-                <SelectValue placeholder={devices.length === 0 ? "尚未扫描 — 点击右侧「扫描设备」" : "选择检测到的设备"} />
+                <SelectValue
+                  placeholder={devices.length === 0 ? "尚未扫描 — 点击右侧「扫描设备」" : "选择检测到的设备"}
+                />
               </SelectTrigger>
               <SelectContent>
                 {devices.map((d) => (
-                  <SelectItem key={`${d.serial}|${d.adb_socket || ""}`} value={`${d.serial}|${d.adb_socket || ""}`} className="font-mono text-xs">
+                  <SelectItem
+                    key={`${d.serial}|${d.adb_socket || ""}`}
+                    value={`${d.serial}|${d.adb_socket || ""}`}
+                    className="font-mono text-xs"
+                  >
                     {formatDeviceOption(d)}
                   </SelectItem>
                 ))}
@@ -350,11 +383,24 @@ export function AndroidLabCard() {
           </div>
 
           <div className="flex items-end gap-2 md:col-span-3">
-            <Button type="button" size="sm" variant="outline" className="h-8 flex-1 text-xs" disabled={discovering} onClick={() => void onDiscover()}>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 flex-1 text-xs"
+              disabled={discovering}
+              onClick={() => void onDiscover()}
+            >
               <RadarIcon className={`mr-1.5 size-3.5 ${discovering ? "animate-spin" : ""}`} />
               {discovering ? "扫描中..." : "扫描设备"}
             </Button>
-            <Button type="button" size="sm" className="h-8 flex-1 text-xs" disabled={syncing} onClick={() => void onSync()}>
+            <Button
+              type="button"
+              size="sm"
+              className="h-8 flex-1 text-xs"
+              disabled={syncing}
+              onClick={() => void onSync()}
+            >
               <Link2Icon className={`mr-1.5 size-3.5 ${syncing ? "animate-spin" : ""}`} />
               {syncing ? "接线中..." : "一键同步 / 连接"}
             </Button>
@@ -401,7 +447,14 @@ export function AndroidLabCard() {
               />
             </div>
             <div className="flex items-end md:col-span-3">
-              <Button type="button" size="sm" variant="secondary" className="h-8 w-full text-xs" disabled={pairing} onClick={() => void onPairWifi()}>
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                className="h-8 w-full text-xs"
+                disabled={pairing}
+                onClick={() => void onPairWifi()}
+              >
                 {pairing ? "配对连接中..." : "无线配对并连接"}
               </Button>
             </div>
@@ -558,7 +611,13 @@ export function AndroidLabCard() {
           >
             <RotateCcwIcon className="mr-1.5 size-3.5" /> 恢复快照
           </Button>
-          <Button type="button" size="sm" variant="outline" disabled={busyAction === "proxy"} onClick={() => void onQuickApplyProxy()}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busyAction === "proxy"}
+            onClick={() => void onQuickApplyProxy()}
+          >
             <WifiIcon className="mr-1.5 size-3.5" /> 应用代理
           </Button>
         </div>
@@ -578,13 +637,13 @@ export function AndroidLabCard() {
                 {probe.adb_connected ? <CheckCircle2Icon className="size-3" /> : <XCircleIcon className="size-3" />}
                 ADB {probe.adb_connected ? `${probe.model || probe.serial} (API ${probe.api_level || "?"})` : "未连接"}
               </Badge>
-              <Badge variant="outline">
-                {probe.is_emulator ? "AOSP AVD" : "物理真机"}
-              </Badge>
+              <Badge variant="outline">{probe.is_emulator ? "AOSP AVD" : "物理真机"}</Badge>
               <Badge variant={probe.arm64_translation_ok ? "secondary" : "outline"}>
                 ARM64 ABI: {probe.arm64_translation_ok ? "就绪" : "未检测到"}
               </Badge>
-              <Badge variant={probe.root_ok ? "secondary" : "outline"}>Root (Magisk/KSU): {probe.root_ok ? "uid=0" : "否"}</Badge>
+              <Badge variant={probe.root_ok ? "secondary" : "outline"}>
+                Root (Magisk/KSU): {probe.root_ok ? "uid=0" : "否"}
+              </Badge>
               <Badge variant={probe.frida_ok ? "secondary" : "outline"}>
                 Frida: {probe.frida_ok ? `在线 (${probe.frida_process_count ?? 0} 进程)` : "未就绪"}
               </Badge>
@@ -599,13 +658,22 @@ export function AndroidLabCard() {
               </div>
             )}
             {probe.error && <div className="text-destructive">{probe.error}</div>}
-            {!probe.frida_ok && probe.frida_error && <div className="text-amber-600 dark:text-amber-400">Frida: {probe.frida_error}</div>}
+            {!probe.frida_ok && probe.frida_error && (
+              <div className="text-amber-600 dark:text-amber-400">Frida: {probe.frida_error}</div>
+            )}
             {probe.connection_checklist && (!probe.adb_connected || !probe.root_ok) && (
               <div className="space-y-1 border-t pt-2 text-[11px] text-muted-foreground">
-                {probe.connection_checklist.usb_bridge_hint && <div>• {probe.connection_checklist.usb_bridge_hint}</div>}
-                {probe.connection_checklist.wifi_bridge_hint && <div>• {probe.connection_checklist.wifi_bridge_hint}</div>}
+                {probe.connection_checklist.usb_bridge_hint && (
+                  <div>• {probe.connection_checklist.usb_bridge_hint}</div>
+                )}
+                {probe.connection_checklist.wifi_bridge_hint && (
+                  <div>• {probe.connection_checklist.wifi_bridge_hint}</div>
+                )}
                 {!probe.root_ok && probe.connection_checklist.gadget_fallback_available && (
-                  <div>• 非 Root 物理机可继续 APK/URL 安装、UI 巡检、Intent/Provider 与 MITM 代理；需深度 Frida Hook 时支持 Frida Gadget 重打包模式。</div>
+                  <div>
+                    • 非 Root 物理机可继续 APK/URL 安装、UI 巡检、Intent/Provider 与 MITM 代理；需深度 Frida Hook 时支持
+                    Frida Gadget 重打包模式。
+                  </div>
                 )}
               </div>
             )}

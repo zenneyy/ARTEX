@@ -6,9 +6,25 @@
  * Runs early in <head> to apply the correct data attributes before hydration,
  * preventing layout or theme flicker and keeping RootLayout fully static.
  */
+import { fontRegistry } from "@/lib/fonts/registry";
+import {
+  CONTENT_LAYOUT_VALUES,
+  NAVBAR_STYLE_VALUES,
+  SIDEBAR_COLLAPSIBLE_VALUES,
+  SIDEBAR_VARIANT_VALUES,
+} from "@/lib/preferences/layout";
 import { PREFERENCE_DEFAULTS, PREFERENCE_PERSISTENCE } from "@/lib/preferences/preferences-config";
+import { THEME_PRESET_VALUES } from "@/lib/preferences/theme";
 
 export function ThemeBootScript() {
+  const allowed = JSON.stringify({
+    theme_preset: THEME_PRESET_VALUES,
+    font: Object.keys(fontRegistry),
+    content_layout: CONTENT_LAYOUT_VALUES,
+    navbar_style: NAVBAR_STYLE_VALUES,
+    sidebar_variant: SIDEBAR_VARIANT_VALUES,
+    sidebar_collapsible: SIDEBAR_COLLAPSIBLE_VALUES,
+  });
   const persistence = JSON.stringify({
     theme_mode: PREFERENCE_PERSISTENCE.theme_mode,
     theme_preset: PREFERENCE_PERSISTENCE.theme_preset,
@@ -35,12 +51,37 @@ export function ThemeBootScript() {
         var root = document.documentElement;
         var PERSISTENCE = ${persistence};
         var DEFAULTS = ${defaults};
+        var ALLOWED = ${allowed};
+
+        function pickAllowed(val, list, fallback) {
+          if (typeof val !== "string") return fallback;
+          for (var i = 0; i < list.length; i++) {
+            if (list[i] === val) return val;
+          }
+          return fallback;
+        }
 
         function readCookie(name) {
-          var match = document.cookie.split("; ").find(function(c) {
-            return c.startsWith(name + "=");
-          });
-          return match ? decodeURIComponent(match.split("=")[1]) : null;
+          var prefix = name + "=";
+          var encodedPrefix = encodeURIComponent(name) + "=";
+          var cookies = document.cookie ? document.cookie.split("; ") : [];
+          for (var i = 0; i < cookies.length; i++) {
+            var item = cookies[i];
+            var raw = null;
+            if (item.indexOf(encodedPrefix) === 0) {
+              raw = item.slice(encodedPrefix.length);
+            } else if (item.indexOf(prefix) === 0) {
+              raw = item.slice(prefix.length);
+            }
+            if (raw !== null) {
+              try {
+                return decodeURIComponent(raw);
+              } catch (e) {
+                return null;
+              }
+            }
+          }
+          return null;
         }
 
         function readLocal(name) {
@@ -84,12 +125,12 @@ export function ThemeBootScript() {
           mode === "system" && window.matchMedia
             ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
             : mode;
-        var preset = rawPreset || DEFAULTS.theme_preset;
-        var font = rawFont || DEFAULTS.font;
-        var contentLayout = rawContentLayout || DEFAULTS.content_layout;
-        var navbarStyle = rawNavbarStyle || DEFAULTS.navbar_style;
-        var sidebarVariant = rawSidebarVariant || DEFAULTS.sidebar_variant;
-        var sidebarCollapsible = rawSidebarCollapsible || DEFAULTS.sidebar_collapsible;
+        var preset = pickAllowed(rawPreset, ALLOWED.theme_preset, DEFAULTS.theme_preset);
+        var font = pickAllowed(rawFont, ALLOWED.font, DEFAULTS.font);
+        var contentLayout = pickAllowed(rawContentLayout, ALLOWED.content_layout, DEFAULTS.content_layout);
+        var navbarStyle = pickAllowed(rawNavbarStyle, ALLOWED.navbar_style, DEFAULTS.navbar_style);
+        var sidebarVariant = pickAllowed(rawSidebarVariant, ALLOWED.sidebar_variant, DEFAULTS.sidebar_variant);
+        var sidebarCollapsible = pickAllowed(rawSidebarCollapsible, ALLOWED.sidebar_collapsible, DEFAULTS.sidebar_collapsible);
 
         root.classList.toggle("dark", resolvedMode === "dark");
         root.setAttribute("data-theme-mode", mode);

@@ -4,11 +4,12 @@ import * as React from "react";
 
 import { toast } from "sonner";
 
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { api } from "@/lib/api";
 import { buildChainModel, type ChainItem, type ChainModel } from "@/lib/chain-model";
 import { setAppDirty } from "@/lib/dirty-state";
 import type { AgentPromptChain as AgentPromptChainData } from "@/lib/types";
-import { useConfirm } from "@/components/ui/confirm-dialog";
+import { copyText as writeClipboardText } from "@/lib/utils";
 
 // Go 的 nil slice 序列化成 null；mock 模式未知路由返回 {}。取数后统一补形，
 // 下游的 .map/.length/filter 才不用各自判空。
@@ -192,10 +193,7 @@ export function usePromptChain({
     [model],
   );
 
-  const topId = React.useCallback(
-    (id: string): string => parentOf(id)?.id ?? id,
-    [parentOf],
-  );
+  const topId = React.useCallback((id: string): string => parentOf(id)?.id ?? id, [parentOf]);
 
   const related = React.useCallback(
     (id: string): ChainItem[] => {
@@ -293,10 +291,10 @@ export function usePromptChain({
       toast.error("没有可复制的内容");
       return;
     }
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await writeClipboardText(text);
+    if (ok) {
       toast.success(`已复制${what}`);
-    } catch {
+    } else {
       toast.error("复制失败：浏览器拒绝了剪贴板访问");
     }
   }, []);

@@ -9,8 +9,8 @@ import {
   CookieIcon,
   CopyIcon,
   GlobeIcon,
-  KeyRoundIcon,
   KeyboardIcon,
+  KeyRoundIcon,
   LockIcon,
   Maximize2Icon,
   Minimize2Icon,
@@ -35,6 +35,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -42,22 +43,25 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import type { PlaywrightSavedState, PlaywrightSession, PlaywrightSnapshot } from "@/lib/types";
+import { copyText as copyToClipboard } from "@/lib/utils";
 
 const PROXY_NONE = "__none__";
 const PROFILE_NONE = "__none__";
 
 function copyText(text: string, label: string) {
   if (!text) return;
-  navigator.clipboard
-    .writeText(text)
-    .then(() => toast.success(`已复制${label}`))
-    .catch(() => toast.error("复制失败，请手动复制"));
+  void copyToClipboard(text).then((ok) => {
+    if (ok) toast.success(`已复制${label}`);
+    else toast.error("复制失败，请手动复制");
+  });
 }
 
 export default function PlaywrightDashboardPage() {
+  const confirm = useConfirm();
   const [authed, setAuthed] = React.useState(false);
   const [sessions, setSessions] = React.useState<PlaywrightSession[]>([]);
   const [savedStates, setSavedStates] = React.useState<PlaywrightSavedState[]>([]);
@@ -77,6 +81,8 @@ export default function PlaywrightDashboardPage() {
   const [profileName, setProfileName] = React.useState("");
   const [proxyPreset, setProxyPreset] = React.useState<string>(PROXY_NONE);
   const [customProxy, setCustomProxy] = React.useState("");
+  const [mitmProxyUrl, setMitmProxyUrl] = React.useState("");
+  const [burpProxyUrl, setBurpProxyUrl] = React.useState("");
   const [resumeState, setResumeState] = React.useState<string>(PROFILE_NONE);
   const [headless, setHeadless] = React.useState(true);
 
@@ -117,10 +123,7 @@ export default function PlaywrightDashboardPage() {
     };
   }, []);
 
-  const activeSession = React.useMemo(
-    () => sessions.find((s) => s.id === activeId) ?? null,
-    [sessions, activeId],
-  );
+  const activeSession = React.useMemo(() => sessions.find((s) => s.id === activeId) ?? null, [sessions, activeId]);
 
   const refreshList = React.useCallback(async () => {
     setLoadingList(true);
@@ -146,6 +149,19 @@ export default function PlaywrightDashboardPage() {
   React.useEffect(() => {
     if (!authed) return;
     void refreshList();
+    let alive = true;
+    void Promise.all([api.burpSettings().catch(() => null), api.traffic(0, 1).catch(() => null)]).then(
+      ([burpRes, trafficRes]) => {
+        if (!alive) return;
+        const burpResolved = (burpRes?.effective_proxy_url || burpRes?.proxy_url || "").trim();
+        if (burpResolved) setBurpProxyUrl(burpResolved);
+        const mitmResolved = (trafficRes?.proxy || "").trim();
+        if (mitmResolved) setMitmProxyUrl(mitmResolved);
+      },
+    );
+    return () => {
+      alive = false;
+    };
   }, [authed, refreshList]);
 
   const fetchSnapshot = React.useCallback(async (sid: string) => {
@@ -168,20 +184,14 @@ export default function PlaywrightDashboardPage() {
     void fetchSnapshot(activeId);
   }, [activeId, fetchSnapshot]);
 
-  React.useEffect(() => {
-    if (!activeId || !liveRefresh) return;
-    const timer = window.setInterval(() => {
-      void fetchSnapshot(activeId);
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [activeId, liveRefresh, fetchSnapshot]);
+  usePollingInterval(() => fetchSnapshot(activeId), activeId && liveRefresh ? 1500 : null);
 
   const resolvedProxy = React.useMemo(() => {
-    if (proxyPreset === "mitm") return "http://127.0.0.1:8788";
-    if (proxyPreset === "burp") return "http://127.0.0.1:8080";
+    if (proxyPreset === "mitm") return mitmProxyUrl;
+    if (proxyPreset === "burp") return burpProxyUrl;
     if (proxyPreset === "custom") return customProxy.trim();
     return "";
-  }, [proxyPreset, customProxy]);
+  }, [proxyPreset, customProxy, mitmProxyUrl, burpProxyUrl]);
 
   const handleLaunch = async (overrideStateName?: string) => {
     const cleanUrl = launchUrl.trim();
@@ -337,6 +347,13 @@ export default function PlaywrightDashboardPage() {
   };
 
   const handleDeleteState = async (name: string) => {
+    const ok = await confirm({
+      title: "删除登录态档案？",
+      description: `确认删除认证档案「${name}」？删除后引用该档案的任务将无法自动加载 Cookie / StorageState。`,
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await api.playwrightDeleteState(name);
       if (inspectedRaw?.name === name) setInspectedRaw(null);
@@ -632,8 +649,8 @@ export default function PlaywrightDashboardPage() {
                   </SelectTrigger>
                   <SelectContent>
                     <SelectItem value={PROXY_NONE}>Direct (No Proxy)</SelectItem>
-                    <SelectItem value="mitm">ARTEX MITM (:8788)</SelectItem>
-                    <SelectItem value="burp">Burp Suite (:8080)</SelectItem>
+                    {mitmProxyUrl ? <SelectItem value="mitm">ARTEX MITM ({mitmProxyUrl})</SelectItem> : null}
+                    {burpProxyUrl ? <SelectItem value="burp">Burp Suite ({burpProxyUrl})</SelectItem> : null}
                     <SelectItem value="custom">Custom Proxy</SelectItem>
                   </SelectContent>
                 </Select>

@@ -2,7 +2,15 @@
 
 import * as React from "react";
 
-import { AlertCircleIcon, CheckCircle2Icon, ClockIcon, DownloadIcon, PlugZapIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
+import {
+  AlertCircleIcon,
+  CheckCircle2Icon,
+  ClockIcon,
+  DownloadIcon,
+  PlugZapIcon,
+  RefreshCwIcon,
+  SearchIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -391,7 +399,10 @@ function SyncWorkbench() {
               className="pl-8"
               placeholder={dimension === "project" ? "搜索项目名" : "搜索任务名"}
               value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              onChange={(e) => {
+                setSearch(e.target.value);
+                setPage(1);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   setPage(1);
@@ -483,15 +494,15 @@ function SyncResult({ result }: { result: Awaited<ReturnType<typeof api.ssSync>>
       )}
       {result.warnings && result.warnings.length > 0 && (
         <ul className="list-inside list-disc text-amber-600 dark:text-amber-500">
-          {result.warnings.map((wm) => (
-            <li key={wm}>{wm}</li>
+          {result.warnings.map((wm, idx) => (
+            <li key={`${idx}-${wm}`}>{wm}</li>
           ))}
         </ul>
       )}
       {result.errors && result.errors.length > 0 && (
         <ul className="list-inside list-disc text-destructive">
-          {result.errors.slice(0, 20).map((em) => (
-            <li key={em}>{em}</li>
+          {result.errors.slice(0, 20).map((em, idx) => (
+            <li key={`${idx}-${em}`}>{em}</li>
           ))}
           {result.errors.length > 20 && <li>…共 {result.errors.length} 条错误</li>}
         </ul>
@@ -531,7 +542,7 @@ function SyncScheduleCard() {
         .filter(Boolean);
       const next = await api.saveSsSyncSchedule({
         ...cfg,
-        interval_minutes: Math.max(5, Number(cfg.interval_minutes) || 60),
+        interval_minutes: Math.max(1, Number(cfg.interval_minutes) || 60),
         targets: parsedTargets,
         asset_types: cfg.asset_types?.length ? cfg.asset_types : ["root_domain", "subdomain", "service", "app", "vuln"],
       });
@@ -569,12 +580,12 @@ function SyncScheduleCard() {
         <div className="grid gap-3 md:grid-cols-3">
           <div className="grid gap-1.5">
             <Label htmlFor="ss-sched-interval" className="text-xs">
-              同步间隔（分钟，最小 5）
+              同步间隔（分钟，最小 1）
             </Label>
             <Input
               id="ss-sched-interval"
               type="number"
-              min={5}
+              min={1}
               value={cfg.interval_minutes}
               onChange={(e) => setCfg((c) => ({ ...c, interval_minutes: Number(e.target.value) || 60 }))}
             />

@@ -2,7 +2,20 @@
 
 import * as React from "react";
 
-import { CpuIcon, DatabaseIcon, FlaskConicalIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, RotateCcwIcon, SearchIcon, ShieldAlertIcon, ShieldCheckIcon, SlidersHorizontalIcon, WalletIcon } from "lucide-react";
+import {
+  CpuIcon,
+  DatabaseIcon,
+  FlaskConicalIcon,
+  GaugeIcon,
+  KeyboardIcon,
+  RadioTowerIcon,
+  RotateCcwIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  ShieldCheckIcon,
+  SlidersHorizontalIcon,
+  WalletIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
@@ -11,11 +24,11 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
-import { Textarea } from "@/components/ui/textarea";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Slider } from "@/components/ui/slider";
 import { Switch } from "@/components/ui/switch";
+import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import {
   CAPABILITY_KNOB_GROUP_LABELS,
@@ -23,30 +36,33 @@ import {
   CAPABILITY_KNOBS_META,
   CAPABILITY_LEVEL_FINITE_MAX,
   CAPABILITY_LEVEL_UNLIMITED,
+  type CapabilityKnobKey,
+  type CapabilityKnobMeta,
+  type CapabilityOverrides,
   capabilityLevelBadgeLabel,
   capabilityTierLabel,
   defaultProtectionGuardConfig,
   formatCapabilityKnobValue,
+  type GuardMode,
+  MAX_CAPABILITY_LEVEL,
+  mergeCapabilityKnobsMeta,
   normalizeGlobalCapabilityLevel,
   normalizeProtectionGuardConfig,
   normalizeStealthMode,
-  resolveCapabilityProfileFull,
-  type CapabilityKnobKey,
-  type CapabilityKnobMeta,
-  type CapabilityOverrides,
-  type GuardMode,
   type ProtectionGuardConfig,
+  resolveCapabilityProfileFull,
+  resolveStealthPresetDefaults,
   type StealthMode,
 } from "@/lib/capability";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { Settings } from "@/lib/types";
+import type { CapabilitySchema, Settings, SettingsSchema } from "@/lib/types";
 
-import { UpdateCard } from "./_components/update-card";
-import { TLSCard } from "./_components/tls-card";
-import { BurpCard } from "./_components/burp-card";
 import { AndroidLabCard } from "./_components/android-lab-card";
+import { BurpCard } from "./_components/burp-card";
 import { PeakValleyCard } from "./_components/peak-valley-card";
 import { ResourceCard } from "./_components/resource-card";
+import { TLSCard } from "./_components/tls-card";
+import { UpdateCard } from "./_components/update-card";
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
@@ -114,7 +130,9 @@ export default function SystemSettingsPage() {
   const [lastSliderLevel, setLastSliderLevel] = React.useState<number>(20);
   const [stealthMode, setStealthMode] = React.useState<StealthMode>("off");
   const [capOverrides, setCapOverrides] = React.useState<CapabilityOverrides>({});
-  const [capProtection, setCapProtection] = React.useState<ProtectionGuardConfig>(() => defaultProtectionGuardConfig(20));
+  const [capProtection, setCapProtection] = React.useState<ProtectionGuardConfig>(() =>
+    defaultProtectionGuardConfig(20),
+  );
   const [showAllKnobs, setShowAllKnobs] = React.useState(false);
   const [savingCapability, setSavingCapability] = React.useState(false);
   const [evidenceVerify, setEvidenceVerify] = React.useState<"off" | "warn" | "block">("warn");
@@ -131,10 +149,19 @@ export default function SystemSettingsPage() {
   const [pattAutoSync, setPattAutoSync] = React.useState(false);
   const [directRecordFallback, setDirectRecordFallback] = React.useState(false);
   const [savingSecGuards, setSavingSecGuards] = React.useState(false);
+  // 安全自检 posture & 手动 GC（W19）
+  const [secAudit, setSecAudit] = React.useState<import("@/lib/types").SecurityAuditResponse | null>(null);
+  const [loadingAudit, setLoadingAudit] = React.useState(false);
+  const [gcBusy, setGcBusy] = React.useState(false);
+  const [gcTtl, setGcTtl] = React.useState("86400");
+  const [capSchema, setCapSchema] = React.useState<CapabilitySchema | null>(null);
+  const capSchemaRef = React.useRef<CapabilitySchema | null>(null);
+  capSchemaRef.current = capSchema;
+  const [settingsSchema, setSettingsSchema] = React.useState<SettingsSchema | null>(null);
   // 纯前端偏好：不走 /api/settings，直接读写 localStorage。
   const sendMode = useChatSendMode();
 
-  const apply = React.useCallback((s: Settings) => {
+  const apply = React.useCallback((s: Settings, workersDef = 5, schema?: CapabilitySchema | null) => {
     setTrafficCapture(!!s.traffic_capture);
     setTrafficMode(s.traffic_mode ?? (s.traffic_capture ? "full" : "off"));
     setRetentionCfg({
@@ -154,7 +181,7 @@ export default function SystemSettingsPage() {
     setArtMaxCount(String(s.artifact_max_count ?? ""));
     setArtMaxBytes(String(Math.round((s.artifact_max_bytes ?? 0) / (1024 * 1024)) || ""));
     setPyInterp(s.python_interpreter ?? "");
-    setWorkers(String(s.workers ?? 3));
+    setWorkers(String(s.workers ?? workersDef));
     setCompactionTokens(String(s.compaction_max_tokens ?? 0));
     setCompactionTimeout(String(s.compaction_timeout_seconds ?? 0));
     setCompactionMembers(String(s.compaction_max_members ?? 0));
@@ -173,9 +200,11 @@ export default function SystemSettingsPage() {
     const capLvl = normalizeGlobalCapabilityLevel(s.capability_level ?? 20);
     setCapabilityLevel(capLvl);
     if (capLvl <= 20) setLastSliderLevel(capLvl);
-    setStealthMode(normalizeStealthMode(s.stealth_mode ?? "off"));
+    const nextStealth = normalizeStealthMode(s.stealth_mode ?? "off");
+    setStealthMode(nextStealth);
     setCapOverrides(s.capability_overrides ?? {});
-    setCapProtection(normalizeProtectionGuardConfig(capLvl, s.capability_protection));
+    const effectiveSchema = schema ?? capSchemaRef.current;
+    setCapProtection(normalizeProtectionGuardConfig(capLvl, s.capability_protection, nextStealth, effectiveSchema));
     setEvidenceVerify(s.finding_evidence_verify ?? "warn");
     setInjectionGuard(s.tool_output_injection_guard !== false);
     setAutopilotDefault(!!s.autopilot_default);
@@ -195,7 +224,7 @@ export default function SystemSettingsPage() {
     const nextLvl = normalizeGlobalCapabilityLevel(nextRaw);
     setCapabilityLevel(nextLvl);
     if (nextLvl <= 20) setLastSliderLevel(nextLvl);
-    setCapProtection((prev) => normalizeProtectionGuardConfig(nextLvl, prev));
+    setCapProtection((prev) => normalizeProtectionGuardConfig(nextLvl, prev, stealthMode, capSchema));
   };
 
   const setKnobOverride = (key: CapabilityKnobKey, val: number | undefined) => {
@@ -210,11 +239,38 @@ export default function SystemSettingsPage() {
     });
   };
 
+  const setStealthOverride = (key: keyof CapabilityOverrides, val: number | boolean | undefined) => {
+    setCapOverrides((prev) => {
+      const next = { ...prev };
+      if (val === undefined) {
+        delete next[key];
+      } else {
+        (next as Record<string, number | boolean>)[key] = val;
+      }
+      return next;
+    });
+  };
+
+  const effectiveKnobsMeta = React.useMemo(() => mergeCapabilityKnobsMeta(capSchema), [capSchema]);
+  const effectiveKnobMap = React.useMemo(
+    () =>
+      Object.fromEntries(effectiveKnobsMeta.map((m) => [m.key, m])) as Record<CapabilityKnobKey, CapabilityKnobMeta>,
+    [effectiveKnobsMeta],
+  );
+
   const saveCapabilityProfile = () => {
     const lvl = normalizeGlobalCapabilityLevel(capabilityLevel);
     const cleanedOverrides: CapabilityOverrides = {};
     for (const [k, rawV] of Object.entries(capOverrides)) {
-      const meta = CAPABILITY_KNOB_MAP[k as CapabilityKnobKey];
+      if (k.startsWith("stealth_")) {
+        if (k === "stealth_suppress_brute" && typeof rawV === "boolean") {
+          cleanedOverrides.stealth_suppress_brute = rawV;
+        } else if (typeof rawV === "number" && Number.isFinite(rawV)) {
+          (cleanedOverrides as Record<string, number>)[k] = k === "stealth_max_rps" ? rawV : Math.round(rawV);
+        }
+        continue;
+      }
+      const meta = effectiveKnobMap[k as CapabilityKnobKey] ?? CAPABILITY_KNOB_MAP[k as CapabilityKnobKey];
       if (!meta || typeof rawV !== "number" || !Number.isFinite(rawV)) continue;
       const v = Math.round(rawV);
       if (v === 0) {
@@ -222,13 +278,17 @@ export default function SystemSettingsPage() {
           toast.error(`${meta.label} 不可设为 0（Unlimited），安全下限为 ${meta.minFinite}`);
           return;
         }
-      } else if (v < meta.minFinite || v > meta.maxFinite) {
-        toast.error(`${meta.label} 须在 ${meta.minFinite}..${meta.maxFinite} 之间（当前 ${v}）`);
+      } else if (v < meta.minFinite || (meta.maxFinite > 0 && v > meta.maxFinite)) {
+        toast.error(
+          meta.maxFinite > 0
+            ? `${meta.label} 须在 ${meta.minFinite}..${meta.maxFinite} 之间（当前 ${v}）`
+            : `${meta.label} 须 >= ${meta.minFinite}（当前 ${v}）`,
+        );
         return;
       }
       cleanedOverrides[meta.key] = v;
     }
-    const normProt = normalizeProtectionGuardConfig(lvl, capProtection);
+    const normProt = normalizeProtectionGuardConfig(lvl, capProtection, stealthMode, capSchema);
     setSavingCapability(true);
     api
       .setSettings({
@@ -249,8 +309,8 @@ export default function SystemSettingsPage() {
   };
 
   const resolvedCapability = React.useMemo(
-    () => resolveCapabilityProfileFull(capabilityLevel, stealthMode, capOverrides, capProtection),
-    [capabilityLevel, stealthMode, capOverrides, capProtection],
+    () => resolveCapabilityProfileFull(capabilityLevel, stealthMode, capOverrides, capProtection, capSchema),
+    [capabilityLevel, stealthMode, capOverrides, capProtection, capSchema],
   );
   const activeOverrideCount = Object.keys(capOverrides).length;
   const knobGroups = React.useMemo(() => {
@@ -262,9 +322,9 @@ export default function SystemSettingsPage() {
       crawl_patch: [],
       bypass_cli: [],
     };
-    for (const m of CAPABILITY_KNOBS_META) groups[m.group].push(m);
+    for (const m of effectiveKnobsMeta) groups[m.group].push(m);
     return groups;
-  }, []);
+  }, [effectiveKnobsMeta]);
 
   const saveWorkers = () => {
     const n = Number(workers);
@@ -284,14 +344,19 @@ export default function SystemSettingsPage() {
   };
 
   const saveIntentBudget = () => {
+    const b = settingsSchema?.budget_limits;
+    const tokMin = b?.intent_tokens?.min ?? 500000;
+    const tokMax = b?.intent_tokens?.max ?? 100000000;
+    const minMin = b?.intent_minutes?.min ?? 0;
+    const minMax = b?.intent_minutes?.max ?? 240;
     const tokens = Number(intentBudgetTokens);
-    if (!Number.isInteger(tokens) || (tokens !== 0 && (tokens < 500000 || tokens > 100000000))) {
-      toast.error("意图 token 预算必须为 0（不限）或 500000–100000000 之间");
+    if (!Number.isInteger(tokens) || (tokens !== 0 && (tokens < tokMin || (tokMax > 0 && tokens > tokMax)))) {
+      toast.error(`意图 token 预算必须为 0（不限）或 ${tokMin}–${tokMax} 之间`);
       return;
     }
     const mins = Number(intentBudgetMinutes);
-    if (!Number.isInteger(mins) || mins < 0 || mins > 240) {
-      toast.error("墙钟预算必须在 0–240 分钟（0=关）");
+    if (!Number.isInteger(mins) || mins < minMin || (minMax > 0 && mins > minMax)) {
+      toast.error(`墙钟预算必须在 ${minMin}–${minMax} 分钟（0=关）`);
       return;
     }
     if (intentBudgetMode !== "soft" && intentBudgetMode !== "hard") {
@@ -315,24 +380,33 @@ export default function SystemSettingsPage() {
   };
 
   const saveTaskBudget = () => {
+    const b = settingsSchema?.budget_limits;
+    const tokMin = b?.task_tokens?.min ?? 100000;
+    const tokMax = b?.task_tokens?.max ?? 2000000000;
+    const usdMin = b?.task_usd?.min ?? 0;
+    const usdMax = b?.task_usd?.max ?? 1000000;
+    const minMin = b?.task_minutes?.min ?? 0;
+    const minMax = b?.task_minutes?.max ?? 10080;
+    const warnMin = b?.task_warn_pct?.min ?? 50;
+    const warnMax = b?.task_warn_pct?.max ?? 95;
     const tokens = Number(taskBudgetTokens);
-    if (!Number.isInteger(tokens) || (tokens !== 0 && (tokens < 100000 || tokens > 2000000000))) {
-      toast.error("任务 token 预算必须为 0（不限）或 100000–2000000000");
+    if (!Number.isInteger(tokens) || (tokens !== 0 && (tokens < tokMin || (tokMax > 0 && tokens > tokMax)))) {
+      toast.error(`任务 token 预算必须为 0（不限）或 ${tokMin}–${tokMax}`);
       return;
     }
     const usd = Number(taskBudgetUSD);
-    if (!Number.isFinite(usd) || usd < 0 || usd > 1000000) {
-      toast.error("任务 USD 预算必须在 0–1000000（0=不限）");
+    if (!Number.isFinite(usd) || usd < usdMin || (usdMax > 0 && usd > usdMax)) {
+      toast.error(`任务 USD 预算必须在 ${usdMin}–${usdMax}（0=不限）`);
       return;
     }
     const mins = Number(taskBudgetMinutes);
-    if (!Number.isInteger(mins) || mins < 0 || mins > 10080) {
-      toast.error("任务墙钟预算必须在 0–10080 分钟（0=不限）");
+    if (!Number.isInteger(mins) || mins < minMin || (minMax > 0 && mins > minMax)) {
+      toast.error(`任务墙钟预算必须在 ${minMin}–${minMax} 分钟（0=不限）`);
       return;
     }
     const warn = Number(taskBudgetWarnPct);
-    if (!Number.isInteger(warn) || warn < 50 || warn > 95) {
-      toast.error("预警阈值必须在 50–95（%）");
+    if (!Number.isInteger(warn) || warn < warnMin || warn > warnMax) {
+      toast.error(`预警阈值必须在 ${warnMin}–${warnMax}（%）`);
       return;
     }
     setSavingTaskBudget(true);
@@ -382,7 +456,8 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingCompaction(false));
   };
 
-  const savePython = () => {    setSaving(true);
+  const savePython = () => {
+    setSaving(true);
     api
       .setSettings({ python_interpreter: pyInterp.trim() })
       .then((s) => {
@@ -402,16 +477,33 @@ export default function SystemSettingsPage() {
   };
 
   React.useEffect(() => {
-    api
-      .settings()
-      .then(apply)
+    let alive = true;
+    Promise.all([api.settings(), api.settingsSchema().catch(() => null), api.capabilitySchema().catch(() => null)])
+      .then(([s, ss, cs]) => {
+        if (!alive) return;
+        if (ss) setSettingsSchema(ss);
+        if (cs) {
+          capSchemaRef.current = cs;
+          setCapSchema(cs);
+        }
+        apply(s, ss?.workers_default ?? 5, cs);
+      })
       .catch(() => undefined)
-      .finally(() => setLoaded(true));
+      .finally(() => {
+        if (alive) setLoaded(true);
+      });
     // B10:压缩器模型下拉需要配置列表。best-effort——失败只是少几个选项。
     api
       .llmProfiles()
-      .then((ps) => setLlmProfileOpts(ps.map((p) => ({ id: p.id, name: p.name }))))
-      .catch(() => setLlmProfileOpts([]));
+      .then((ps) => {
+        if (alive) setLlmProfileOpts(ps.map((p) => ({ id: p.id, name: p.name })));
+      })
+      .catch(() => {
+        if (alive) setLlmProfileOpts([]);
+      });
+    return () => {
+      alive = false;
+    };
   }, [apply]);
 
   const changeTrafficMode = (mode: "off" | "evidence" | "full") => {
@@ -430,21 +522,26 @@ export default function SystemSettingsPage() {
   };
 
   const saveRetention = () => {
+    const r = settingsSchema?.retention_limits;
+    const evHMax = r?.traffic_evidence_window_hours?.max ?? 8760;
+    const evGMax = r?.traffic_evidence_max_gb?.max ?? 4096;
+    const llmDMax = r?.storage_llm_keep_days?.max ?? 3650;
+    const llmRMax = r?.storage_llm_max_rows?.max ?? 10000000;
     const c = retentionCfg;
-    if (!Number.isInteger(c.evidenceHours) || c.evidenceHours < 0 || c.evidenceHours > 8760) {
-      toast.error("证据模式保留窗口必须在 0–8760 小时之间（0=不按时间清理）");
+    if (!Number.isInteger(c.evidenceHours) || c.evidenceHours < 0 || (evHMax > 0 && c.evidenceHours > evHMax)) {
+      toast.error(`证据模式保留窗口必须在 0–${evHMax} 小时之间（0=不按时间清理）`);
       return;
     }
-    if (!Number.isInteger(c.evidenceMaxGB) || c.evidenceMaxGB < 0 || c.evidenceMaxGB > 4096) {
-      toast.error("证据模式容量上限必须在 0–4096 GB 之间（0=不限）");
+    if (!Number.isInteger(c.evidenceMaxGB) || c.evidenceMaxGB < 0 || (evGMax > 0 && c.evidenceMaxGB > evGMax)) {
+      toast.error(`证据模式容量上限必须在 0–${evGMax} GB 之间（0=不限）`);
       return;
     }
-    if (!Number.isInteger(c.llmKeepDays) || c.llmKeepDays < 0 || c.llmKeepDays > 3650) {
-      toast.error("LLM 审计保留必须在 0–3650 天之间（0=关闭）");
+    if (!Number.isInteger(c.llmKeepDays) || c.llmKeepDays < 0 || (llmDMax > 0 && c.llmKeepDays > llmDMax)) {
+      toast.error(`LLM 审计保留必须在 0–${llmDMax} 天之间（0=关闭）`);
       return;
     }
-    if (!Number.isInteger(c.llmMaxRows) || c.llmMaxRows < 0 || c.llmMaxRows > 10000000) {
-      toast.error("LLM 审计行数上限必须在 0–10000000 之间（0=不限）");
+    if (!Number.isInteger(c.llmMaxRows) || c.llmMaxRows < 0 || (llmRMax > 0 && c.llmMaxRows > llmRMax)) {
+      toast.error(`LLM 审计行数上限必须在 0–${llmRMax} 之间（0=不限）`);
       return;
     }
     setSavingRetention(true);
@@ -613,7 +710,6 @@ export default function SystemSettingsPage() {
       .finally(() => setSavingArtifactQuota(false));
   };
 
-
   // Run a real "test" search ("test") against the CURRENT form values (backend +
   // proxy + entered key), falling back to saved values server-side. Toasts result.
   const runTest = () => {
@@ -659,18 +755,30 @@ export default function SystemSettingsPage() {
       {/* 两列网格 + 分区标题（参考内部版）：卡片按语义分组、同行等高；
           分区标题本身是 col-span-2 的网格项，因此总在新区块行首。 */}
       <div className="grid grid-cols-1 items-stretch gap-4 md:gap-6 lg:grid-cols-2 [&_[data-slot=card]]:h-full [&_[data-slot=card-content]]:flex-1">
-        <div className="order-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">版本更新</div>
+        <div className="order-1 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+          版本更新
+        </div>
         <div className="order-2 lg:col-span-2 [&_[data-slot=card]]:h-full">
           <UpdateCard />
         </div>
-        <div className="order-12 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">网络与流量</div>
-        <div className="order-20 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">执行与并发</div>
+        <div className="order-12 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+          网络与流量
+        </div>
+        <div className="order-20 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+          执行与并发
+        </div>
         <div className="order-21 lg:col-span-1 [&_[data-slot=card]]:h-full">
           <PeakValleyCard />
         </div>
-        <div className="order-30 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">模型与上下文</div>
-        <div className="order-40 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">功能与偏好</div>
-        <div className="order-50 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">系统维护</div>
+        <div className="order-30 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+          模型与上下文
+        </div>
+        <div className="order-40 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+          功能与偏好
+        </div>
+        <div className="order-50 text-xs font-semibold uppercase tracking-wider text-muted-foreground lg:col-span-2">
+          系统维护
+        </div>
 
         <Card className="order-13">
           <CardHeader>
@@ -680,8 +788,8 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               三段式：<b>完全关闭</b>（默认）不记录、不注入代理；<b>仅证据相关</b>正常抓取，但只长期保留已绑定到
-              漏洞/证据的流量，其余按短窗口自动清理；<b>全量保存</b>按“系统维护 → 流量保留”的天数保存。
-              切换后即时重建 Agent 生效。
+              漏洞/证据的流量，其余按短窗口自动清理；<b>全量保存</b>按“系统维护 → 流量保留”的天数保存。 切换后即时重建
+              Agent 生效。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center justify-between gap-4">
@@ -981,8 +1089,8 @@ export default function SystemSettingsPage() {
               记录代理，独立于流量捕获。
               <br />
               来源可选 <b>DuckDuckGo（ddgs）</b>（无需 Key）、<b>Brave（免费版）</b>（需填写 Brave API Key）、{" "}
-              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各
-              Agent 的网络搜索开关不可用。
+              <b>Tavily</b>（需填写 Tavily API Key）或 <b>DeepSeek</b>（复用当前 LLM 配置）。总开关关闭时，各 Agent
+              的网络搜索开关不可用。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -1192,7 +1300,8 @@ export default function SystemSettingsPage() {
               工作并发 · Work Agent 数
             </CardTitle>
             <CardDescription>
-              每个任务并发运行的工作 agent 数量（默认 3）。数值越大并发探测越多、消耗也越高。修改后
+              每个任务并发运行的工作 agent 数量（默认 {settingsSchema?.workers_default ?? 5}
+              ）。数值越大并发探测越多、消耗也越高。修改后
               <b>对之后启动的任务生效</b>，正在运行的任务不受影响。
             </CardDescription>
           </CardHeader>
@@ -1202,7 +1311,7 @@ export default function SystemSettingsPage() {
                 type="number"
                 min={1}
                 className="w-32 font-mono text-sm"
-                placeholder="3"
+                placeholder={String(settingsSchema?.workers_default ?? 5)}
                 value={workers}
                 disabled={!loaded || savingWorkers}
                 onChange={(e) => setWorkers(e.target.value)}
@@ -1214,7 +1323,7 @@ export default function SystemSettingsPage() {
           </CardContent>
         </Card>
 
-        <ResourceCard className="order-26 lg:col-span-2" />
+        <ResourceCard className="order-26 lg:col-span-2" schema={settingsSchema} />
 
         <Card className="order-23 lg:col-span-2">
           <CardHeader>
@@ -1224,18 +1333,36 @@ export default function SystemSettingsPage() {
                 闭环能力档位（1–20 / Finite Max / Unlimited ∞）、全参数覆盖与双平面防护
               </span>
               <div className="flex flex-wrap items-center gap-2">
-                <Badge variant={resolvedCapability.is_unlimited ? "destructive" : resolvedCapability.level >= 18 ? "default" : "secondary"}>
-                  {capabilityLevelBadgeLabel(resolvedCapability.level, resolvedCapability.tier, resolvedCapability.is_unlimited)}
+                <Badge
+                  variant={
+                    resolvedCapability.is_unlimited
+                      ? "destructive"
+                      : resolvedCapability.level >= 18
+                        ? "default"
+                        : "secondary"
+                  }
+                >
+                  {capabilityLevelBadgeLabel(
+                    resolvedCapability.level,
+                    resolvedCapability.tier,
+                    resolvedCapability.is_unlimited,
+                  )}
                 </Badge>
                 {activeOverrideCount > 0 && (
                   <Badge variant="outline" className="font-mono text-xs">
                     覆盖 {activeOverrideCount} 项
                   </Badge>
                 )}
-                <Badge variant={resolvedCapability.protection.provider_guard_enabled ? "secondary" : "outline"} className="text-xs">
+                <Badge
+                  variant={resolvedCapability.protection.provider_guard_enabled ? "secondary" : "outline"}
+                  className="text-xs"
+                >
                   Provider护盾: {resolvedCapability.protection.provider_guard_enabled ? "ON" : "OFF"}
                 </Badge>
-                <Badge variant={resolvedCapability.protection.target_ban_guard_enabled ? "secondary" : "outline"} className="text-xs">
+                <Badge
+                  variant={resolvedCapability.protection.target_ban_guard_enabled ? "secondary" : "outline"}
+                  className="text-xs"
+                >
                   Target防封: {resolvedCapability.protection.target_ban_guard_enabled ? "ON" : "OFF"}
                 </Badge>
                 <Badge variant={stealthMode === "off" ? "outline" : "secondary"} className="gap-1">
@@ -1245,9 +1372,10 @@ export default function SystemSettingsPage() {
               </div>
             </CardTitle>
             <CardDescription>
-              控制全链路 <b>Attempt → Observe → Adapt → Re-Execute</b> 闭环预算上限（保留 <b>1–20 四档</b>，新增 <b>Lv.21 Finite Max</b> 与{" "}
-              <b>Lv.22 Unlimited (0 = ∞ 收敛停止)</b>）。31 项闭环/绕过/爬虫/补丁雷达参数均支持单项精确覆盖；正交 <b>Stealth Mode</b>{" "}
-              仅调速与降噪，<b>永不削弱</b>测试深度。
+              控制全链路 <b>Attempt → Observe → Adapt → Re-Execute</b> 闭环预算上限（保留 <b>1–20 四档</b>，新增{" "}
+              <b>Lv.21 Finite Max</b> 与 <b>Lv.22 Unlimited (0 = ∞ 收敛停止)</b>）。31
+              项闭环/绕过/爬虫/补丁雷达参数均支持单项精确覆盖；正交 <b>Stealth Mode</b> 仅调速与降噪，<b>永不削弱</b>
+              测试深度。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -1269,8 +1397,16 @@ export default function SystemSettingsPage() {
                     { label: "Balanced", val: 12, active: capabilityLevel >= 6 && capabilityLevel <= 12 },
                     { label: "Deep", val: 17, active: capabilityLevel >= 13 && capabilityLevel <= 17 },
                     { label: "Max CRS", val: 20, active: capabilityLevel >= 18 && capabilityLevel <= 20 },
-                    { label: "Finite Max", val: CAPABILITY_LEVEL_FINITE_MAX, active: capabilityLevel === CAPABILITY_LEVEL_FINITE_MAX },
-                    { label: "Unlimited ∞", val: CAPABILITY_LEVEL_UNLIMITED, active: capabilityLevel === CAPABILITY_LEVEL_UNLIMITED },
+                    {
+                      label: "Finite Max",
+                      val: CAPABILITY_LEVEL_FINITE_MAX,
+                      active: capabilityLevel === CAPABILITY_LEVEL_FINITE_MAX,
+                    },
+                    {
+                      label: "Unlimited ∞",
+                      val: CAPABILITY_LEVEL_UNLIMITED,
+                      active: capabilityLevel === CAPABILITY_LEVEL_UNLIMITED,
+                    },
                   ].map((preset) => (
                     <Button
                       key={preset.label}
@@ -1284,6 +1420,18 @@ export default function SystemSettingsPage() {
                       {preset.label}
                     </Button>
                   ))}
+                </div>
+                <div className="flex items-center gap-2">
+                  <Label className="text-xs text-muted-foreground">直输级别 (1–{MAX_CAPABILITY_LEVEL})</Label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={MAX_CAPABILITY_LEVEL}
+                    value={capabilityLevel}
+                    disabled={!loaded || savingCapability}
+                    onChange={(e) => updateCapabilityLevelChoice(Number(e.target.value) || 20)}
+                    className="h-7 w-20 font-mono text-xs"
+                  />
                 </div>
                 <div className="space-y-1.5">
                   <Slider
@@ -1303,7 +1451,7 @@ export default function SystemSettingsPage() {
                 </div>
               </div>
               <div className="flex flex-col gap-2 rounded-lg border p-3">
-                <Label className="text-sm font-medium">Stealth Mode（正交隐蔽调速）</Label>
+                <Label className="text-sm font-medium">Stealth Mode（正交隐蔽调速 & 6 项独立参数覆盖）</Label>
                 <Select
                   value={stealthMode}
                   disabled={!loaded || savingCapability}
@@ -1319,8 +1467,120 @@ export default function SystemSettingsPage() {
                   </SelectContent>
                 </Select>
                 <p className="text-xs text-muted-foreground">
-                  开启后优先走被动流量、JS/Spec 静态解析与 Burp 历史；ProgramProfile 若设更低 RPS 则以 ProgramProfile 为准。
+                  开启后优先走被动流量、JS/Spec 静态解析与 Burp 历史；下方 6 项调速参数可脱离档位独立覆盖。
                 </p>
+                {(() => {
+                  const stDef = resolveStealthPresetDefaults(stealthMode, capSchema);
+                  const sb = capSchema?.stealth_bounds;
+                  return (
+                    <div className="grid grid-cols-2 gap-2 pt-1 text-xs sm:grid-cols-3">
+                      <label className="flex flex-col gap-1">
+                        <span className="text-muted-foreground">并发上限 (0=∞)</span>
+                        <Input
+                          type="number"
+                          min={sb?.max_concurrent_min ?? 0}
+                          max={sb?.max_concurrent_max || undefined}
+                          className="h-7 font-mono text-xs"
+                          placeholder={String(stDef.max_concurrent)}
+                          value={capOverrides.stealth_max_concurrent ?? resolvedCapability.stealth_max_concurrent}
+                          disabled={!loaded || savingCapability}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            setStealthOverride(
+                              "stealth_max_concurrent",
+                              raw === "" ? undefined : Math.max(0, Math.round(Number(raw) || 0)),
+                            );
+                          }}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="text-muted-foreground">Max RPS (0=∞)</span>
+                        <Input
+                          type="number"
+                          min={sb?.max_rps_min ?? 0}
+                          max={sb?.max_rps_max || undefined}
+                          step={0.1}
+                          className="h-7 font-mono text-xs"
+                          placeholder={String(stDef.max_rps)}
+                          value={capOverrides.stealth_max_rps ?? resolvedCapability.stealth_max_rps}
+                          disabled={!loaded || savingCapability}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            setStealthOverride(
+                              "stealth_max_rps",
+                              raw === "" ? undefined : Math.max(0, Number(raw) || 0),
+                            );
+                          }}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="text-muted-foreground">抖动比例 (%)</span>
+                        <Input
+                          type="number"
+                          min={sb?.jitter_pct_min ?? 0}
+                          max={sb?.jitter_pct_max ?? 100}
+                          className="h-7 font-mono text-xs"
+                          placeholder={String(stDef.jitter_pct)}
+                          value={capOverrides.stealth_jitter_pct ?? resolvedCapability.stealth_jitter_pct}
+                          disabled={!loaded || savingCapability}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            setStealthOverride(
+                              "stealth_jitter_pct",
+                              raw === "" ? undefined : Math.max(0, Math.round(Number(raw) || 0)),
+                            );
+                          }}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="text-muted-foreground">最小退避 (ms)</span>
+                        <Input
+                          type="number"
+                          min={0}
+                          max={sb?.backoff_min_ms_max || undefined}
+                          className="h-7 font-mono text-xs"
+                          placeholder={String(stDef.backoff_min_ms)}
+                          value={capOverrides.stealth_backoff_min_ms ?? resolvedCapability.stealth_backoff_min_ms}
+                          disabled={!loaded || savingCapability}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            setStealthOverride(
+                              "stealth_backoff_min_ms",
+                              raw === "" ? undefined : Math.max(0, Math.round(Number(raw) || 0)),
+                            );
+                          }}
+                        />
+                      </label>
+                      <label className="flex flex-col gap-1">
+                        <span className="text-muted-foreground">最大退避 (ms)</span>
+                        <Input
+                          type="number"
+                          min={0}
+                          max={sb?.backoff_max_ms_max || undefined}
+                          className="h-7 font-mono text-xs"
+                          placeholder={String(stDef.backoff_max_ms)}
+                          value={capOverrides.stealth_backoff_max_ms ?? resolvedCapability.stealth_backoff_max_ms}
+                          disabled={!loaded || savingCapability}
+                          onChange={(e) => {
+                            const raw = e.target.value.trim();
+                            setStealthOverride(
+                              "stealth_backoff_max_ms",
+                              raw === "" ? undefined : Math.max(0, Math.round(Number(raw) || 0)),
+                            );
+                          }}
+                        />
+                      </label>
+                      <div className="flex items-center justify-between gap-2 pt-4">
+                        <span className="text-muted-foreground">抑制暴扫</span>
+                        <Switch
+                          checked={capOverrides.stealth_suppress_brute ?? resolvedCapability.stealth_suppress_brute}
+                          disabled={!loaded || savingCapability}
+                          onCheckedChange={(checked) => setStealthOverride("stealth_suppress_brute", checked)}
+                        />
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
 
@@ -1333,7 +1593,11 @@ export default function SystemSettingsPage() {
                   </p>
                   <p className="text-muted-foreground">
                     循环/波次/爬虫参数值为 <b>0</b> 时持续探索直到无新覆盖或达到{" "}
-                    <code className="font-mono">unlimited_stall_cutoff={resolvedCapability.protection.unlimited_stall_cutoff}</code>；429 重试、登录刷新与 PATT 检索保留安全硬界，且下方 LLM Provider 节流与目标站点 AIMD 降速自动护航，避免触发模型商封号或目标 IP/账号封禁。
+                    <code className="font-mono">
+                      unlimited_stall_cutoff={resolvedCapability.protection.unlimited_stall_cutoff}
+                    </code>
+                    ；429 重试、登录刷新与 PATT 检索保留安全硬界，且下方 LLM Provider 节流与目标站点 AIMD
+                    降速自动护航，避免触发模型商封号或目标 IP/账号封禁。
                   </p>
                 </div>
               </div>
@@ -1345,12 +1609,21 @@ export default function SystemSettingsPage() {
                 [
                   { title: "阻塞自愈轮次", keys: ["max_blocked_auto_recover"] as CapabilityKnobKey[] },
                   { title: "利用链假设桥接", keys: ["chain_bridge_attempts"] as CapabilityKnobKey[] },
-                  { title: "Validator WAF / CSP", keys: ["validator_waf_waves", "validator_csp_waves"] as CapabilityKnobKey[] },
+                  {
+                    title: "Validator WAF / CSP",
+                    keys: ["validator_waf_waves", "validator_csp_waves"] as CapabilityKnobKey[],
+                  },
                   { title: "API Fuzz 重试总预算", keys: ["api_fuzz_max_total_retries"] as CapabilityKnobKey[] },
                   { title: "Intruder 请求上限", keys: ["intruder_max_requests"] as CapabilityKnobKey[] },
-                  { title: "FuzzParam 波次 × 规模", keys: ["fuzz_param_waves", "fuzz_param_wave_size"] as CapabilityKnobKey[] },
+                  {
+                    title: "FuzzParam 波次 × 规模",
+                    keys: ["fuzz_param_waves", "fuzz_param_wave_size"] as CapabilityKnobKey[],
+                  },
                   { title: "Fuzz 停滞逃逸阶数", keys: ["fuzz_plateau_stages"] as CapabilityKnobKey[] },
-                  { title: "编译 / 修复迭代", keys: ["harness_compile_rounds", "remediation_repair_iters"] as CapabilityKnobKey[] },
+                  {
+                    title: "编译 / 修复迭代",
+                    keys: ["harness_compile_rounds", "remediation_repair_iters"] as CapabilityKnobKey[],
+                  },
                 ] as const
               ).map((card) => (
                 <div key={card.title} className="flex flex-col gap-1.5 rounded-md border bg-background/80 p-2">
@@ -1364,17 +1637,17 @@ export default function SystemSettingsPage() {
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     {card.keys.map((k) => {
-                      const meta = CAPABILITY_KNOB_MAP[k];
+                      const meta = effectiveKnobMap[k] ?? CAPABILITY_KNOB_MAP[k];
                       const effVal = resolvedCapability[k];
                       return (
                         <div key={k} className="flex min-w-0 flex-1 items-center gap-1">
                           <Input
                             type="number"
                             min={meta.allowZero ? 0 : meta.minFinite}
-                            max={meta.maxFinite}
+                            max={meta.maxFinite > 0 ? meta.maxFinite : undefined}
                             value={capOverrides[k] ?? effVal}
                             disabled={!loaded || savingCapability}
-                            title={`${meta.label} (${meta.allowZero ? `0=Unlimited, ${meta.minFinite}..${meta.maxFinite}` : `${meta.minFinite}..${meta.maxFinite}`})`}
+                            title={`${meta.label} (${meta.allowZero ? `0=Unlimited, ${meta.minFinite}..${meta.maxFinite || "∞"}` : `${meta.minFinite}..${meta.maxFinite || "∞"}`})`}
                             onChange={(e) => {
                               const raw = e.target.value.trim();
                               if (raw === "") {
@@ -1404,7 +1677,15 @@ export default function SystemSettingsPage() {
                     })}
                   </div>
                   <div className="font-mono text-[10px] text-muted-foreground">
-                    当前: {card.keys.map((k) => formatCapabilityKnobValue(resolvedCapability[k], CAPABILITY_KNOB_MAP[k].allowZero)).join(" / ")}
+                    当前:{" "}
+                    {card.keys
+                      .map((k) =>
+                        formatCapabilityKnobValue(
+                          resolvedCapability[k],
+                          (effectiveKnobMap[k] ?? CAPABILITY_KNOB_MAP[k]).allowZero,
+                        ),
+                      )
+                      .join(" / ")}
                   </div>
                 </div>
               ))}
@@ -1420,7 +1701,10 @@ export default function SystemSettingsPage() {
                     disabled={!loaded || savingCapability}
                     onValueChange={(v) =>
                       setCapProtection((prev) =>
-                        normalizeProtectionGuardConfig(capabilityLevel, { ...prev, provider_guard_mode: v as GuardMode }),
+                        normalizeProtectionGuardConfig(capabilityLevel, {
+                          ...prev,
+                          provider_guard_mode: v as GuardMode,
+                        }),
                       )
                     }
                   >
@@ -1457,7 +1741,10 @@ export default function SystemSettingsPage() {
                       className="h-7 font-mono text-xs"
                       value={capProtection.provider_min_interval_ms}
                       onChange={(e) =>
-                        setCapProtection((p) => ({ ...p, provider_min_interval_ms: Math.max(0, Number(e.target.value) || 0) }))
+                        setCapProtection((p) => ({
+                          ...p,
+                          provider_min_interval_ms: Math.max(0, Number(e.target.value) || 0),
+                        }))
                       }
                     />
                   </label>
@@ -1483,7 +1770,10 @@ export default function SystemSettingsPage() {
                       className="h-7 font-mono text-xs"
                       value={capProtection.provider_jitter_pct}
                       onChange={(e) =>
-                        setCapProtection((p) => ({ ...p, provider_jitter_pct: Math.max(0, Number(e.target.value) || 0) }))
+                        setCapProtection((p) => ({
+                          ...p,
+                          provider_jitter_pct: Math.max(0, Number(e.target.value) || 0),
+                        }))
                       }
                     />
                   </label>
@@ -1496,7 +1786,10 @@ export default function SystemSettingsPage() {
                       className="h-7 font-mono text-xs"
                       value={capProtection.unlimited_stall_cutoff}
                       onChange={(e) =>
-                        setCapProtection((p) => ({ ...p, unlimited_stall_cutoff: Math.max(0, Number(e.target.value) || 0) }))
+                        setCapProtection((p) => ({
+                          ...p,
+                          unlimited_stall_cutoff: Math.max(0, Number(e.target.value) || 0),
+                        }))
                       }
                     />
                   </label>
@@ -1504,7 +1797,9 @@ export default function SystemSettingsPage() {
                     <span className="text-muted-foreground">单飞探活</span>
                     <Switch
                       checked={capProtection.provider_single_flight_probe}
-                      onCheckedChange={(checked) => setCapProtection((p) => ({ ...p, provider_single_flight_probe: checked }))}
+                      onCheckedChange={(checked) =>
+                        setCapProtection((p) => ({ ...p, provider_single_flight_probe: checked }))
+                      }
                     />
                   </div>
                 </div>
@@ -1518,7 +1813,10 @@ export default function SystemSettingsPage() {
                     disabled={!loaded || savingCapability}
                     onValueChange={(v) =>
                       setCapProtection((prev) =>
-                        normalizeProtectionGuardConfig(capabilityLevel, { ...prev, target_ban_guard_mode: v as GuardMode }),
+                        normalizeProtectionGuardConfig(capabilityLevel, {
+                          ...prev,
+                          target_ban_guard_mode: v as GuardMode,
+                        }),
                       )
                     }
                   >
@@ -1600,10 +1898,15 @@ export default function SystemSettingsPage() {
             {/* Expandable all-31-knobs table-driven panel */}
             <Collapsible open={showAllKnobs} onOpenChange={setShowAllKnobs} className="rounded-lg border p-3">
               <CollapsibleTrigger asChild>
-                <button type="button" className="flex w-full items-center justify-between text-left text-xs font-medium">
+                <button
+                  type="button"
+                  className="flex w-full items-center justify-between text-left text-xs font-medium"
+                >
                   <span>
                     展开 / 配置全部 31 项闭环、Bypass Agent、Payload Crafter、Patch Radar 与爬虫细粒度参数
-                    {activeOverrideCount > 0 ? `（已单独覆盖 ${activeOverrideCount} 项）` : "（当前全部跟随档位默认值）"}
+                    {activeOverrideCount > 0
+                      ? `（已单独覆盖 ${activeOverrideCount} 项）`
+                      : "（当前全部跟随档位默认值）"}
                   </span>
                   <span className="text-muted-foreground">{showAllKnobs ? "收起" : "展开全部 31 项"}</span>
                 </button>
@@ -1611,13 +1914,18 @@ export default function SystemSettingsPage() {
               <CollapsibleContent className="mt-3 space-y-4">
                 {(Object.keys(knobGroups) as CapabilityKnobMeta["group"][]).map((grpKey) => (
                   <div key={grpKey} className="space-y-2">
-                    <div className="text-xs font-semibold text-muted-foreground">{CAPABILITY_KNOB_GROUP_LABELS[grpKey]}</div>
+                    <div className="text-xs font-semibold text-muted-foreground">
+                      {CAPABILITY_KNOB_GROUP_LABELS[grpKey]}
+                    </div>
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
                       {knobGroups[grpKey].map((meta) => {
                         const isOverridden = capOverrides[meta.key] !== undefined;
                         const effVal = resolvedCapability[meta.key];
                         return (
-                          <div key={meta.key} className="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-xs">
+                          <div
+                            key={meta.key}
+                            className="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5 text-xs"
+                          >
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1">
                                 <span className="truncate font-medium" title={meta.key}>
@@ -1630,7 +1938,9 @@ export default function SystemSettingsPage() {
                                 )}
                               </div>
                               <div className="font-mono text-[10px] text-muted-foreground">
-                                {meta.allowZero ? `0=∞ · ${meta.minFinite}..${meta.maxFinite}` : `安全区间 ${meta.minFinite}..${meta.maxFinite}`}
+                                {meta.allowZero
+                                  ? `0=∞ · ${meta.minFinite}..${meta.maxFinite > 0 ? meta.maxFinite : "∞"}`
+                                  : `安全区间 ${meta.minFinite}..${meta.maxFinite > 0 ? meta.maxFinite : "∞"}`}
                                 {meta.unit ? ` ${meta.unit}` : ""}
                               </div>
                             </div>
@@ -1638,7 +1948,7 @@ export default function SystemSettingsPage() {
                               <Input
                                 type="number"
                                 min={meta.allowZero ? 0 : meta.minFinite}
-                                max={meta.maxFinite}
+                                max={meta.maxFinite > 0 ? meta.maxFinite : undefined}
                                 value={capOverrides[meta.key] ?? effVal}
                                 disabled={!loaded || savingCapability}
                                 onChange={(e) => {
@@ -1713,11 +2023,11 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               单条意图累计 token 到预算后，系统向运行中的 worker 注入一条<b>收尾提醒</b>：
-              停止扩大探索、把已有结论写回后结束（软提醒，不杀进程；任务超时与自动收尾仍是最终兜底）。
-              默认 300 万——任务 5 实测单意图均值 ≈300 万，超出的意图通常是空转。
+              停止扩大探索、把已有结论写回后结束（软提醒，不杀进程；任务超时与自动收尾仍是最终兜底）。 默认 300 万——任务
+              5 实测单意图均值 ≈300 万，超出的意图通常是空转。
               <br />
-              重复调用拦截随此开关联动：同一工具+完全相同入参连续 3 次会被拦下并回喂纠正提示
-              （同一串最多拦 2 次，之后放行兜底，不会卡死）。修改后<b>对之后启动的意图生效</b>。
+              重复调用拦截随此开关联动：同一工具+完全相同入参连续 3 次会被拦下并回喂纠正提示 （同一串最多拦 2
+              次，之后放行兜底，不会卡死）。修改后<b>对之后启动的意图生效</b>。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -1787,9 +2097,9 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription>
               与意图级预算互补：本预算覆盖整个任务（planner 轮、压缩、报告等所有模型调用）。
-              达到预警阈值时注入一次收敛提醒；达到 100% 直接收尾（不再跑终局规划轮），
-              终态记「未完成」而非 done。三项均为 <b>0 = 不限</b>；修改后每一轮规划前检查。
-              USD 按内置参考价估算，部分模型无定价时按 0 计（仅作为下限）。
+              达到预警阈值时注入一次收敛提醒；达到 100% 直接收尾（不再跑终局规划轮）， 终态记「未完成」而非
+              done。三项均为 <b>0 = 不限</b>；修改后每一轮规划前检查。 USD 按内置参考价估算，部分模型无定价时按 0
+              计（仅作为下限）。
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -1862,11 +2172,11 @@ export default function SystemSettingsPage() {
               等久一点只影响摘要晚点落地。
               <br />
               <b>输出预算</b>是「思考 + 正文」共用的额度：思考型模型（强制 adaptive thinking
-              的那些）的思考长度随这个额度线性膨胀，额度给小了它会一直想、正文一个字都吐不出来
-              —— 实测 1500 / 2048 / 4096 / 8192 全部得到空正文。默认 65536。
+              的那些）的思考长度随这个额度线性膨胀，额度给小了它会一直想、正文一个字都吐不出来 —— 实测 1500 / 2048 /
+              4096 / 8192 全部得到空正文。默认 65536。
               <br />
-              <b>单块节点数上限</b>决定一次请求里塞多少个节点：实测 9 个节点 3 块里仍有 1 块失败，
-              6 个节点能稳定收尾。所以超大连通块必须切分。默认 6。
+              <b>单块节点数上限</b>决定一次请求里塞多少个节点：实测 9 个节点 3 块里仍有 1 块失败， 6
+              个节点能稳定收尾。所以超大连通块必须切分。默认 6。
               <br />
               两项填 0 即使用默认值。修改后<b>对之后启动的任务生效</b>。
             </CardDescription>
@@ -2112,22 +2422,39 @@ export default function SystemSettingsPage() {
                 />
               </div>
               <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
-                <span className="text-sm">Playbook 经验注入与变体衍生</span>
+                <span className="text-sm">Playbook 经验注入</span>
                 <Switch
-                  checked={playbookInject && variantIntents}
+                  checked={playbookInject}
                   disabled={!loaded || savingSecGuards}
                   onCheckedChange={(v) => {
-                    const prevP = playbookInject;
-                    const prevV = variantIntents;
+                    const prev = playbookInject;
                     setPlaybookInject(v);
+                    setSavingSecGuards(true);
+                    api
+                      .setSettings({ playbook_inject_enabled: v })
+                      .then(apply)
+                      .catch((e) => {
+                        setPlaybookInject(prev);
+                        toast.error(`保存失败：${(e as Error).message}`);
+                      })
+                      .finally(() => setSavingSecGuards(false));
+                  }}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+                <span className="text-sm">变体意图自动衍生 (Variant Intents)</span>
+                <Switch
+                  checked={variantIntents}
+                  disabled={!loaded || savingSecGuards}
+                  onCheckedChange={(v) => {
+                    const prev = variantIntents;
                     setVariantIntents(v);
                     setSavingSecGuards(true);
                     api
-                      .setSettings({ playbook_inject_enabled: v, variant_intents_enabled: v })
+                      .setSettings({ variant_intents_enabled: v })
                       .then(apply)
                       .catch((e) => {
-                        setPlaybookInject(prevP);
-                        setVariantIntents(prevV);
+                        setVariantIntents(prev);
                         toast.error(`保存失败：${(e as Error).message}`);
                       })
                       .finally(() => setSavingSecGuards(false));
@@ -2175,81 +2502,113 @@ export default function SystemSettingsPage() {
                 />
               </div>
             </div>
-            <div className="grid gap-3 pt-1 sm:grid-cols-4">
-              <div className="space-y-1">
-                <Label className="text-xs">Autopilot 停滞阈值(分 3–120)</Label>
-                <Input
-                  type="number"
-                  min={3}
-                  max={120}
-                  value={autopilotStallMin}
-                  onChange={(e) => setAutopilotStallMin(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs">最大延长次数(0–100)</Label>
-                <Input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={autopilotMaxExt}
-                  onChange={(e) => setAutopilotMaxExt(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs">续杯波次上限(0–100)</Label>
-                <Input
-                  type="number"
-                  min={0}
-                  max={100}
-                  value={autopilotExtendWaves}
-                  onChange={(e) => setAutopilotExtendWaves(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs">单意图上限小时(0=不限)</Label>
-                <Input
-                  type="number"
-                  min={0}
-                  max={24}
-                  value={autopilotMaxHours}
-                  onChange={(e) => setAutopilotMaxHours(e.target.value)}
-                />
-              </div>
-            </div>
-            <div className="flex justify-end">
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={!loaded || savingSecGuards}
-                onClick={() => {
-                  const stall = Number(autopilotStallMin);
-                  const ext = Number(autopilotMaxExt);
-                  const waves = Number(autopilotExtendWaves);
-                  const hrs = Number(autopilotMaxHours);
-                  if (stall < 3 || stall > 120 || ext < 0 || ext > 100 || waves < 0 || waves > 100 || hrs < 0 || hrs > 24) {
-                    toast.error("Autopilot 数值超出有效范围");
-                    return;
-                  }
-                  setSavingSecGuards(true);
-                  api
-                    .setSettings({
-                      autopilot_stall_minutes: Math.round(stall),
-                      autopilot_max_extensions: Math.round(ext),
-                      autopilot_extend_waves: Math.round(waves),
-                      autopilot_intent_max_hours: Math.round(hrs),
-                    })
-                    .then((s) => {
-                      apply(s);
-                      toast.success("Autopilot 参数已保存");
-                    })
-                    .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
-                    .finally(() => setSavingSecGuards(false));
-                }}
-              >
-                保存 Autopilot 参数
-              </Button>
-            </div>
+            {(() => {
+              const ap = settingsSchema?.autopilot_limits;
+              const stallMin = ap?.stall_minutes?.min ?? 3;
+              const stallMax = ap?.stall_minutes?.max ?? 120;
+              const extMin = ap?.max_extensions?.min ?? 0;
+              const extMax = ap?.max_extensions?.max ?? 100;
+              const waveMin = ap?.extend_waves?.min ?? 0;
+              const waveMax = ap?.extend_waves?.max ?? 100;
+              const hrMin = ap?.intent_max_hours?.min ?? 0;
+              const hrMax = ap?.intent_max_hours?.max ?? 24;
+              return (
+                <>
+                  <div className="grid gap-3 pt-1 sm:grid-cols-4">
+                    <div className="space-y-1">
+                      <Label className="text-xs">
+                        Autopilot 停滞阈值(分 {stallMin}–{stallMax})
+                      </Label>
+                      <Input
+                        type="number"
+                        min={stallMin}
+                        max={stallMax > 0 ? stallMax : undefined}
+                        value={autopilotStallMin}
+                        onChange={(e) => setAutopilotStallMin(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">
+                        最大延长次数({extMin}–{extMax})
+                      </Label>
+                      <Input
+                        type="number"
+                        min={extMin}
+                        max={extMax > 0 ? extMax : undefined}
+                        value={autopilotMaxExt}
+                        onChange={(e) => setAutopilotMaxExt(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">
+                        续杯波次上限({waveMin}–{waveMax})
+                      </Label>
+                      <Input
+                        type="number"
+                        min={waveMin}
+                        max={waveMax > 0 ? waveMax : undefined}
+                        value={autopilotExtendWaves}
+                        onChange={(e) => setAutopilotExtendWaves(e.target.value)}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label className="text-xs">
+                        单意图上限小时({hrMin}–{hrMax}, 0=不限)
+                      </Label>
+                      <Input
+                        type="number"
+                        min={hrMin}
+                        max={hrMax > 0 ? hrMax : undefined}
+                        value={autopilotMaxHours}
+                        onChange={(e) => setAutopilotMaxHours(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!loaded || savingSecGuards}
+                      onClick={() => {
+                        const stall = Number(autopilotStallMin);
+                        const ext = Number(autopilotMaxExt);
+                        const waves = Number(autopilotExtendWaves);
+                        const hrs = Number(autopilotMaxHours);
+                        if (
+                          stall < stallMin ||
+                          (stallMax > 0 && stall > stallMax) ||
+                          ext < extMin ||
+                          (extMax > 0 && ext > extMax) ||
+                          waves < waveMin ||
+                          (waveMax > 0 && waves > waveMax) ||
+                          hrs < hrMin ||
+                          (hrMax > 0 && hrs > hrMax)
+                        ) {
+                          toast.error("Autopilot 数值超出有效范围");
+                          return;
+                        }
+                        setSavingSecGuards(true);
+                        api
+                          .setSettings({
+                            autopilot_stall_minutes: Math.round(stall),
+                            autopilot_max_extensions: Math.round(ext),
+                            autopilot_extend_waves: Math.round(waves),
+                            autopilot_intent_max_hours: Math.round(hrs),
+                          })
+                          .then((s) => {
+                            apply(s);
+                            toast.success("Autopilot 参数已保存");
+                          })
+                          .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
+                          .finally(() => setSavingSecGuards(false));
+                      }}
+                    >
+                      保存 Autopilot 参数
+                    </Button>
+                  </div>
+                </>
+              );
+            })()}
           </CardContent>
         </Card>
 
@@ -2260,8 +2619,8 @@ export default function SystemSettingsPage() {
               诊断与排障
             </CardTitle>
             <CardDescription>
-              导出诊断包：设置、运行指标、任务/目标/意图、执行轨迹、漏洞/事实、事件时间线、
-              分层日志（panic 聚合）、流量/代理/LLM 统计与数据完整性自检，打包为一个 zip。
+              导出诊断包：设置、运行指标、任务/目标/意图、执行轨迹、漏洞/事实、事件时间线、 分层日志（panic
+              聚合）、流量/代理/LLM 统计与数据完整性自检，打包为一个 zip。
               出问题时把这份文件发给开发即可定位，无需登录服务器（不含 LLM/代理凭据、流量与证据正文）。
             </CardDescription>
           </CardHeader>
@@ -2278,6 +2637,101 @@ export default function SystemSettingsPage() {
             <Button size="sm" variant="outline" onClick={exportDiagnostics} disabled={!loaded || exportingDiag}>
               {exportingDiag ? "导出中…" : "导出诊断包（zip）"}
             </Button>
+          </CardContent>
+        </Card>
+
+        <Card className="order-52">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldAlertIcon className="size-4" />
+              平台安全姿态审计与垃圾回收 (GC)
+            </CardTitle>
+            <CardDescription>
+              查看当前服务端网络监听、TLS、CORS、沙箱隔离与安全事件审计，或清理过期的孤立资产引用与临时构建文件。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={loadingAudit}
+                onClick={() => {
+                  setLoadingAudit(true);
+                  api
+                    .securityAudit(50)
+                    .then(setSecAudit)
+                    .catch((e) => toast.error(`读取安全审计失败：${(e as Error).message}`))
+                    .finally(() => setLoadingAudit(false));
+                }}
+              >
+                {loadingAudit ? "读取中…" : "刷新安全姿态与事件"}
+              </Button>
+              <div className="ml-auto flex items-center gap-2">
+                <Input
+                  type="number"
+                  min={60}
+                  value={gcTtl}
+                  onChange={(e) => setGcTtl(e.target.value)}
+                  className="h-8 w-28 font-mono text-xs"
+                  title="清理早于该秒数的临时文件"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={gcBusy}
+                  onClick={() => {
+                    const ttl = Math.max(60, Math.floor(Number(gcTtl) || 86400));
+                    setGcBusy(true);
+                    api
+                      .gc(ttl)
+                      .then((res) => toast.success(`GC 完成：共清理 ${res.removed} 项`))
+                      .catch((e) => toast.error(`GC 失败：${(e as Error).message}`))
+                      .finally(() => setGcBusy(false));
+                  }}
+                >
+                  {gcBusy ? "清理中…" : "执行垃圾回收 (GC)"}
+                </Button>
+              </div>
+            </div>
+            {secAudit && (
+              <div className="space-y-2 rounded-md border bg-muted/20 p-3 text-xs">
+                <div className="flex flex-wrap gap-2">
+                  <Badge variant="outline">监听 {secAudit.posture.listen_addr || "—"}</Badge>
+                  <Badge variant={secAudit.posture.tls_enabled ? "default" : "secondary"}>
+                    TLS {secAudit.posture.tls_enabled ? "已开启" : "未开启"}
+                  </Badge>
+                  <Badge variant="outline">CORS {secAudit.posture.cors_mode}</Badge>
+                  <Badge variant={secAudit.posture.runner_isolated ? "default" : "outline"}>
+                    Runner {secAudit.posture.runner_isolated ? "隔离容器" : "本机"}
+                  </Badge>
+                  <Badge variant={secAudit.posture.bwrap_available ? "default" : "outline"}>
+                    bwrap {secAudit.posture.bwrap_available ? "可用" : "不可用"}
+                  </Badge>
+                </div>
+                {secAudit.events.length > 0 ? (
+                  <div className="max-h-40 space-y-1 overflow-auto pt-1">
+                    {secAudit.events.slice(0, 20).map((ev, i) => (
+                      <div
+                        key={`${ev.ts}-${i}`}
+                        className="flex items-start gap-2 border-t pt-1 first:border-t-0 first:pt-0"
+                      >
+                        <Badge
+                          variant={ev.severity === "high" ? "destructive" : "outline"}
+                          className="h-4 shrink-0 px-1 text-[10px]"
+                        >
+                          {ev.severity}
+                        </Badge>
+                        <span className="shrink-0 font-mono text-muted-foreground">{ev.category}</span>
+                        <span className="min-w-0 break-all">{ev.detail}</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-muted-foreground">暂无近期安全事件。</p>
+                )}
+              </div>
+            )}
           </CardContent>
         </Card>
       </div>

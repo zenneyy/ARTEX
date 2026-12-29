@@ -22,6 +22,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type { TLSACMEConfig, TLSMode, TLSStatusResp } from "@/lib/types";
 
@@ -91,10 +92,12 @@ export function TLSCard() {
   const [polling, setPolling] = React.useState(false);
   const pollFails = React.useRef(0);
   const pollStart = React.useRef(0);
+  const formDirtyRef = React.useRef(false);
 
-  const applyInfo = React.useCallback((r: TLSStatusResp) => {
+  const applyInfo = React.useCallback((r: TLSStatusResp, preserveEdits = false) => {
     setInfo(r);
     setLoadError(null);
+    if (preserveEdits && formDirtyRef.current) return;
     setMode(r.settings.mode);
     // 输入框显示「已保存的监听地址」：直接显示运行地址会在保存新端口后被覆盖回
     // 旧值，needsRestart 随之失效（用户看不到「待重启生效」）。未保存过地址时以
@@ -114,13 +117,14 @@ export function TLSCard() {
     setChallenge(r.settings.acme?.challenge || "http-01");
     setHttpAddr(r.settings.acme?.http_addr || ":80");
     setTlsAddr(r.settings.acme?.tls_addr || ":443");
+    formDirtyRef.current = false;
   }, []);
 
   const load = React.useCallback(
     async (silent = false) => {
       if (!silent) setLoading(true);
       try {
-        applyInfo(await api.tlsStatus());
+        applyInfo(await api.tlsStatus(), silent);
       } catch (e) {
         const msg = e instanceof Error ? e.message : "读取证书状态失败";
         // 轮询也记录：连续失败要停止并让用户看到原因，不能一直停在“申请中…”。
@@ -138,11 +142,8 @@ export function TLSCard() {
   }, [load]);
 
   // 申请期间轮询：由 polling 驱动（不是 running 快照）；连续失败 5 次停止。
-  React.useEffect(() => {
-    if (!polling) return;
-    let stopped = false;
-    const tick = async () => {
-      // 兜底上限：状态长期卡在 running（后端异常/进程被挂起）时不要无限轮询。
+  usePollingInterval(
+    async () => {
       if (pollStart.current && Date.now() - pollStart.current > 15 * 60 * 1000) {
         setPolling(false);
         setLoadError("申请状态超过 15 分钟未结束，已停止轮询；请查看服务日志或稍后刷新");
@@ -150,27 +151,22 @@ export function TLSCard() {
       }
       try {
         const r = await api.tlsStatus();
-        if (stopped) return;
         pollFails.current = 0;
-        applyInfo(r);
+        applyInfo(r, true);
         if (!r.status.acme.running) setPolling(false);
       } catch (e) {
-        if (stopped) return;
         pollFails.current += 1;
         if (pollFails.current >= 5) {
           setPolling(false);
           setLoadError(e instanceof Error ? e.message : "状态刷新失败");
           toast.error("证书状态刷新连续失败，已停止轮询");
         }
+        throw e;
       }
-    };
-    const t = setInterval(() => void tick(), 3000);
-    void tick();
-    return () => {
-      stopped = true;
-      clearInterval(t);
-    };
-  }, [polling, applyInfo]);
+    },
+    3000,
+    { enabled: polling, immediate: true },
+  );
 
   const acmeConfig = (): TLSACMEConfig => ({
     identifiers: splitList(identifiers),
@@ -208,6 +204,7 @@ export function TLSCard() {
         acme: acmeConfig(),
       });
       toast.success(r.needs_restart ? "已保存，需重启服务后生效" : "已保存");
+      formDirtyRef.current = false;
       await load(true);
     });
 
@@ -215,6 +212,7 @@ export function TLSCard() {
     run("self", async () => {
       const r = await api.tlsSelfSigned(splitList(sansText));
       toast.success(r.needs_restart ? "已生成自签证书，重启服务后生效" : "已生成新的自签证书");
+      formDirtyRef.current = false;
       await load(true);
     });
 
@@ -224,6 +222,7 @@ export function TLSCard() {
     run("enable", async () => {
       const r = await api.tlsSelfSigned(splitList(sansText));
       toast.success(r.needs_restart ? "已启用 HTTPS（自签），重启服务后生效" : "已启用 HTTPS（自签）");
+      formDirtyRef.current = false;
       await load(true);
     });
 
@@ -237,6 +236,7 @@ export function TLSCard() {
       setCertPEM("");
       setKeyPEM("");
       toast.success(r.needs_restart ? "证书已导入，重启服务后生效" : "证书已导入并生效");
+      formDirtyRef.current = false;
       await load(true);
     });
 
@@ -251,6 +251,7 @@ export function TLSCard() {
       pollStart.current = Date.now();
       setPolling(true);
       toast.success(r.needs_restart ? "已开始申请；成功后需重启服务启用 HTTPS" : "已开始申请，进度会在下方刷新");
+      formDirtyRef.current = false;
       await load(true);
     });
 
@@ -458,7 +459,10 @@ export function TLSCard() {
                 <Label htmlFor="tls-mode">证书模式</Label>
                 <Select
                   value={mode}
-                  onValueChange={(v) => setMode(v as TLSMode)}
+                  onValueChange={(v) => {
+                    formDirtyRef.current = true;
+                    setMode(v as TLSMode);
+                  }}
                   disabled={busy !== null || st.acme.running}
                 >
                   <SelectTrigger id="tls-mode" className="w-full min-w-0">
@@ -479,6 +483,7 @@ export function TLSCard() {
                   id="tls-addr"
                   value={addr}
                   onChange={(e) => {
+                    formDirtyRef.current = true;
                     setAddr(e.target.value);
                     setAddrTouched(true);
                   }}
@@ -505,7 +510,10 @@ export function TLSCard() {
                   id="tls-hsts"
                   aria-label="启用 HSTS"
                   checked={hsts}
-                  onCheckedChange={setHsts}
+                  onCheckedChange={(v) => {
+                    formDirtyRef.current = true;
+                    setHsts(v);
+                  }}
                   disabled={busy !== null || st.acme.running}
                 />
               </div>
@@ -520,7 +528,10 @@ export function TLSCard() {
                   id="tls-fw"
                   aria-label="ACME 期间自动放行防火墙"
                   checked={firewallAuto}
-                  onCheckedChange={setFirewallAuto}
+                  onCheckedChange={(v) => {
+                    formDirtyRef.current = true;
+                    setFirewallAuto(v);
+                  }}
                   disabled={busy !== null || st.acme.running}
                 />
               </div>
@@ -531,7 +542,10 @@ export function TLSCard() {
                 <div className="text-sm font-medium">自签证书 SAN</div>
                 <Textarea
                   value={sansText}
-                  onChange={(e) => setSansText(e.target.value)}
+                  onChange={(e) => {
+                    formDirtyRef.current = true;
+                    setSansText(e.target.value);
+                  }}
                   rows={3}
                   placeholder={"留空自动包含主机名、127.0.0.1、::1 与本机网卡 IP；每行一个额外域名/IP"}
                   disabled={busy !== null}
@@ -584,7 +598,10 @@ export function TLSCard() {
                     <Textarea
                       id="tls-ids"
                       value={identifiers}
-                      onChange={(e) => setIdentifiers(e.target.value)}
+                      onChange={(e) => {
+                        formDirtyRef.current = true;
+                        setIdentifiers(e.target.value);
+                      }}
                       rows={3}
                       placeholder={"203.0.113.10\npanel.example.com"}
                       disabled={busy !== null || st.acme.running}
@@ -595,14 +612,24 @@ export function TLSCard() {
                     <Input
                       id="tls-email"
                       value={email}
-                      onChange={(e) => setEmail(e.target.value)}
+                      onChange={(e) => {
+                        formDirtyRef.current = true;
+                        setEmail(e.target.value);
+                      }}
                       placeholder="ops@example.com"
                       disabled={busy !== null || st.acme.running}
                     />
                     <Label htmlFor="tls-challenge" className="pt-1">
                       验证方式
                     </Label>
-                    <Select value={challenge} onValueChange={setChallenge} disabled={busy !== null || st.acme.running}>
+                    <Select
+                      value={challenge}
+                      onValueChange={(v) => {
+                        formDirtyRef.current = true;
+                        setChallenge(v);
+                      }}
+                      disabled={busy !== null || st.acme.running}
+                    >
                       <SelectTrigger id="tls-challenge" className="w-full min-w-0">
                         <SelectValue />
                       </SelectTrigger>
@@ -619,7 +646,10 @@ export function TLSCard() {
                     <Input
                       id="tls-http-addr"
                       value={httpAddr}
-                      onChange={(e) => setHttpAddr(e.target.value)}
+                      onChange={(e) => {
+                        formDirtyRef.current = true;
+                        setHttpAddr(e.target.value);
+                      }}
                       placeholder=":80"
                       disabled={busy !== null || st.acme.running}
                     />
@@ -629,7 +659,10 @@ export function TLSCard() {
                     <Input
                       id="tls-tls-addr"
                       value={tlsAddr}
-                      onChange={(e) => setTlsAddr(e.target.value)}
+                      onChange={(e) => {
+                        formDirtyRef.current = true;
+                        setTlsAddr(e.target.value);
+                      }}
                       placeholder=":443"
                       disabled={busy !== null || st.acme.running}
                     />
@@ -650,7 +683,10 @@ export function TLSCard() {
                     <Switch
                       id="tls-staging"
                       checked={staging}
-                      onCheckedChange={setStaging}
+                      onCheckedChange={(v) => {
+                        formDirtyRef.current = true;
+                        setStaging(v);
+                      }}
                       disabled={busy !== null || st.acme.running}
                     />
                   </div>

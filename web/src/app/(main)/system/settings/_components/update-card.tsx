@@ -2,6 +2,8 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import {
   CheckCircle2Icon,
   DownloadIcon,
@@ -12,13 +14,12 @@ import {
   RotateCcwIcon,
   TriangleAlertIcon,
 } from "lucide-react";
-import Link from "next/link";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
@@ -58,7 +59,7 @@ function describeLastUpdate(info: UpdateCheck): string | null {
   const when = last.at ? new Date(last.at).toLocaleString() : "";
   const suffix = when ? `（${when}）` : "";
   if (last.status === "failed") {
-    return `上次更新 ${last.from} → ${last.to} 失败：${last.error || "未知原因"}${suffix}`;
+    return `上次更新 ${last.from} → ${last.to} 失败：${last.error ? last.error : "未知原因"}${suffix}`;
   }
   if (last.status === "staged" && last.to === info.current) {
     return `已更新到 ${last.to}${suffix}`;
@@ -69,12 +70,10 @@ function describeLastUpdate(info: UpdateCheck): string | null {
   return `上次更新：${last.from} → ${last.to}${suffix}`;
 }
 
-/** /api/version（鉴权）：服务器版本 + 内嵌前端代次。 */
+/** /api/version（鉴权）：通过 api.version() 查询服务器版本与内嵌前端代次。 */
 type ServerVersion = { version?: string; web_build?: string };
 async function fetchServerVersion(): Promise<ServerVersion> {
-  const r = await fetch("/api/version", { cache: "no-store", credentials: "include" });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return (await r.json()) as ServerVersion;
+  return api.version();
 }
 
 export function UpdateCard() {
@@ -93,6 +92,9 @@ export function UpdateCard() {
   // 更新镜像前缀候选：只加速 zip 下载；SHA256SUMS 恒走官方源（内容必须过官方校验）。
   const [mirrorInput, setMirrorInput] = React.useState("");
   const [savingMirrors, setSavingMirrors] = React.useState(false);
+  // write-only GitHub Token（缓解未认证 60 次/小时限流）
+  const [ghTokenInput, setGhTokenInput] = React.useState("");
+  const [savingGhToken, setSavingGhToken] = React.useState(false);
   const proxyLoaded = React.useRef(false);
   // 刷新后自动接回进行中的更新：attached 防重复，streamRef 保证只有一条 SSE。
   const attachedRef = React.useRef(false);
@@ -143,17 +145,14 @@ export function UpdateCard() {
       await sleep(2000);
       try {
         // /api/health 已去身份（公网指纹治理）：版本查询走鉴权的 /api/version。
-        const r = await fetch("/api/version", { cache: "no-store", credentials: "include" });
-        if (r.ok) {
-          const j = (await r.json()) as { version?: string; web_build?: string };
-          const versionChanged = !!j.version && j.version !== fromVersion;
-          const webChanged = !!fromWebBuild && !!j.web_build && j.web_build !== fromWebBuild;
-          if (versionChanged || webChanged) {
-            toast.success(`已更新到 ${j.version || "新构建"}，正在重新加载页面`);
-            await sleep(800);
-            window.location.reload();
-            return;
-          }
+        const j = await api.version();
+        const versionChanged = !!j.version && j.version !== fromVersion;
+        const webChanged = !!fromWebBuild && !!j.web_build && j.web_build !== fromWebBuild;
+        if (versionChanged || webChanged) {
+          toast.success(`已更新到 ${j.version || "新构建"}，正在重新加载页面`);
+          await sleep(800);
+          window.location.reload();
+          return;
         }
       } catch {
         // 重启窗口内连不上是预期的，继续轮询。
@@ -161,7 +160,9 @@ export function UpdateCard() {
     }
     setRestarting(false);
     setBusy(false);
-    toast.error("等待服务重启超时。若本次升级启用了 HTTPS，请改用 https:// 地址访问确认版本；否则检查后端日志，或确认 artex 是通过 start.sh / start.bat 启动的。");
+    toast.error(
+      "等待服务重启超时。若本次升级启用了 HTTPS，请改用 https:// 地址访问确认版本；否则检查后端日志，或确认 artex 是通过 start.sh / start.bat 启动的。",
+    );
   }, []);
 
   // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
@@ -216,17 +217,14 @@ export function UpdateCard() {
           window.setTimeout(async () => {
             if (settled) return;
             try {
-              const r = await fetch("/api/version", { cache: "no-store", credentials: "include" });
-              if (r.ok) {
-                const j = (await r.json()) as { version?: string };
-                if (j.version && j.version !== baseline.version) {
-                  finish();
-                  setRestarting(true);
-                  toast.success(`已更新到 ${j.version}，正在重新加载页面`);
-                  await sleep(800);
-                  window.location.reload();
-                  return;
-                }
+              const j = await api.version();
+              if (j.version && j.version !== baseline.version) {
+                finish();
+                setRestarting(true);
+                toast.success(`已更新到 ${j.version}，正在重新加载页面`);
+                await sleep(800);
+                window.location.reload();
+                return;
               }
             } catch {
               // 重启窗口内连不上是预期的，交给下面的失败复位。
@@ -313,8 +311,7 @@ export function UpdateCard() {
     if (!info) return;
     const ok = await confirm({
       title: "回滚到上一版本？",
-      description:
-        "程序会重启，正在运行的任务会被中断。\n数据库结构不会回退，旧版本可能无法识别新版写入的数据。",
+      description: "程序会重启，正在运行的任务会被中断。\n数据库结构不会回退，旧版本可能无法识别新版写入的数据。",
       confirmText: "回滚并重启",
       destructive: true,
     });
@@ -369,6 +366,24 @@ export function UpdateCard() {
       .finally(() => setSavingMirrors(false));
   };
 
+  const saveGhToken = (clear = false) => {
+    const val = clear ? "" : ghTokenInput.trim();
+    if (!clear && !val) {
+      toast.error("请输入 GitHub Token，或点「清除」移除已保存 Token");
+      return;
+    }
+    setSavingGhToken(true);
+    api
+      .setSettings({ update_github_token: val })
+      .then(() => {
+        setGhTokenInput("");
+        toast.success(clear ? "已清除更新 GitHub Token" : "已保存更新 GitHub Token");
+        check(false);
+      })
+      .catch((e) => toast.error(`保存失败：${(e as Error).message}`))
+      .finally(() => setSavingGhToken(false));
+  };
+
   const phase = progress?.phase;
   const showProgress = busy || restarting;
   // 失败可能来自本次会话的 SSE（progress），也可能来自刷新后的 check（info.update）。
@@ -409,9 +424,7 @@ export function UpdateCard() {
                   {proxyCheck.ok ? `可用${proxyCheck.latency_ms ? ` · ${proxyCheck.latency_ms}ms` : ""}` : "不可用"}
                 </Badge>
               )}
-              <span className="text-muted-foreground text-xs">
-                留空 = 环境变量 → 装机代理 → 全局代理 → 直连
-              </span>
+              <span className="text-muted-foreground text-xs">留空 = 环境变量 → 装机代理 → 全局代理 → 直连</span>
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -464,8 +477,8 @@ export function UpdateCard() {
             </p>
           )}
           <p className="text-muted-foreground text-xs">
-            只作用于版本检查、整包下载与 hostd 跟随升级；不改变任务的目标流量出口。
-            也可用 <code>ARTEX_UPDATE_PROXY</code> 环境变量提供。
+            只作用于版本检查、整包下载与 hostd 跟随升级；不改变任务的目标流量出口。 也可用{" "}
+            <code>ARTEX_UPDATE_PROXY</code> 环境变量提供。
           </p>
         </div>
 
@@ -506,9 +519,57 @@ export function UpdateCard() {
             </p>
           )}
           <p className="text-muted-foreground text-xs">
-            公益镜像站存活期短，无法保证可用性；无论走哪个源，SHA256 校验不过都不会安装。
-            Docker 形态不走此链路（镜像升级由 compose 拉取）。
+            公益镜像站存活期短，无法保证可用性；无论走哪个源，SHA256 校验不过都不会安装。 Docker
+            形态不走此链路（镜像升级由 compose 拉取）。
           </p>
+        </div>
+
+        {/* Write-only GitHub Token */}
+        <div className="flex flex-col gap-2 rounded-lg border bg-muted/30 p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Label htmlFor="update-gh-token" className="text-sm">
+              GitHub Token（只写不读）
+            </Label>
+            <Badge variant={info?.github_token_set ? "default" : "outline"}>
+              {info?.github_token_set ? "已配置" : "未配置"}
+            </Badge>
+          </div>
+          <div className="flex items-center gap-2">
+            <Input
+              id="update-gh-token"
+              type="password"
+              autoComplete="off"
+              className="font-mono text-xs"
+              placeholder={
+                info?.github_token_set
+                  ? "已保存（输入新 Token 覆盖，或点右侧清除）"
+                  : "ghp_... / github_pat_...（提高 API 配额）"
+              }
+              value={ghTokenInput}
+              disabled={!info || savingGhToken}
+              onChange={(e) => setGhTokenInput(e.target.value)}
+            />
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => saveGhToken(false)}
+              disabled={!info || savingGhToken || !ghTokenInput.trim()}
+            >
+              保存
+            </Button>
+            {info?.github_token_set && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                onClick={() => saveGhToken(true)}
+                disabled={!info || savingGhToken}
+              >
+                清除
+              </Button>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-sm">

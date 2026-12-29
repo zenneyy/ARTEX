@@ -2002,7 +2002,8 @@ export const activity: Activity[] = [
     kind: "tool_use",
     tool: "bash",
     tool_use_id: "t21",
-    summary: "curl -s -d 'username=admin&password=admin' https://admin.acme.example/login -o /dev/null -w '%{http_code}'",
+    summary:
+      "curl -s -d 'username=admin&password=admin' https://admin.acme.example/login -o /dev/null -w '%{http_code}'",
   },
   {
     seq: 22,
@@ -3154,6 +3155,11 @@ export const traffic: TrafficResp = {
   proxy: ":8788",
   count: exchanges.length,
   total: exchanges.length,
+  status_counts: exchanges.reduce<Record<string, number>>((acc, [, , , , status]) => {
+    const bucket = `${Math.floor(Number(status) / 100)}xx`;
+    acc[bucket] = (acc[bucket] ?? 0) + 1;
+    return acc;
+  }, {}),
   page: 0,
   size: 100,
   exchanges: exchanges.map(([id, host, method, url, status, ct, len], i) => ({
@@ -3496,7 +3502,12 @@ export function agentLLMRoute(key: string, taskID?: string): AgentLLMRoute {
   );
   return {
     scope: task ? "task" : "static",
-    agent: { key, name: detail.agent.name, kind: detail.agent.builtin ? "builtin" : "custom", binding: binding ?? null },
+    agent: {
+      key,
+      name: detail.agent.name,
+      kind: detail.agent.builtin ? "builtin" : "custom",
+      binding: binding ?? null,
+    },
     task: task ? { id: task.id, name: task.name, status: task.status, created_at: task.created_unix ?? 0 } : undefined,
     precedence: [
       { layer: "pin", hit: false, reason: task ? "该任务未设置配置 pin" : "未选择任务" },
@@ -3615,323 +3626,273 @@ export const mcpToolsById: Record<number, MCPTool[]> = {
 // ── Skills ───────────────────────────────────────────────────────────────────
 export const skills: SkillItem[] = [
   {
-    "name": "active-directory-attack",
-    "description": "目标存在 Windows 域环境、拿到域账号或内网 SMB/WinRM 可达时调用——域枚举、Kerberoast/AS-REP、委派、ADCS、DCSync、BloodHound 路径与 Exchange 攻击面。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "active-directory-attack",
+    description:
+      "目标存在 Windows 域环境、拿到域账号或内网 SMB/WinRM 可达时调用——域枚举、Kerberoast/AS-REP、委派、ADCS、DCSync、BloodHound 路径与 Exchange 攻击面。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "ai-llm-app-attack",
-    "description": "目标包含 AI/LLM 应用（聊天机器人、RAG 知识库、Agent 平台、模型 API）时调用——提示注入、工具滥用、RAG 投毒、系统提示泄露、越权调用与成本攻击的验证路径。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "ai-llm-app-attack",
+    description:
+      "目标包含 AI/LLM 应用（聊天机器人、RAG 知识库、Agent 平台、模型 API）时调用——提示注入、工具滥用、RAG 投毒、系统提示泄露、越权调用与成本攻击的验证路径。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "api-recon",
-    "description": "收集网站API接口时调用该skill。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 12,
-    "tasks": 2,
-    "usage_agents": [
-      "worker"
-    ],
-    "last_used": T("2026-07-21T09:12:00Z")
+    name: "api-recon",
+    description: "收集网站API接口时调用该skill。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 12,
+    tasks: 2,
+    usage_agents: ["worker"],
+    last_used: T("2026-07-21T09:12:00Z"),
   },
   {
-    "name": "api-security-testing",
-    "description": "已有接口清单/流量/前端 JS 里的 API 时做接口安全测试调用——契约提取(api_contract)、双身份对照(auth_request)、响应差分(diff_responses)、越权/未授权/参数污染的验证路径。当意图涉及「测接口/越权/未授权访问/API」时使用。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "api-security-testing",
+    description:
+      "已有接口清单/流量/前端 JS 里的 API 时做接口安全测试调用——契约提取(api_contract)、双身份对照(auth_request)、响应差分(diff_responses)、越权/未授权/参数污染的验证路径。当意图涉及「测接口/越权/未授权访问/API」时使用。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "apk-reverse",
-    "description": "Android APK 逆向。当目标只给了一个 APK/安装包，或需要分析 APP 的接口、签名算法、硬编码密钥、风控/证书校验/root 检测，以及重打包、Frida 动态 Hook、.so 分流时使用。覆盖 jadx/apktool/aapt/adb/frida/objection 的完整静态+动态链路；无真机时给出静态+流量模拟的替代路径。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md",
-      "references"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "apk-reverse",
+    description:
+      "Android APK 逆向。当目标只给了一个 APK/安装包，或需要分析 APP 的接口、签名算法、硬编码密钥、风控/证书校验/root 检测，以及重打包、Frida 动态 Hook、.so 分流时使用。覆盖 jadx/apktool/aapt/adb/frida/objection 的完整静态+动态链路；无真机时给出静态+流量模拟的替代路径。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md", "references"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "attack-surface-recon",
-    "description": "任务开局或进入新资产域时做外部攻击面侦察时调用——备案/证书/whois/ASN 归属核实、子域与端口枚举、指纹与敏感文件发现、资产入库与覆盖规划。当意图涉及「侦察/资产发现/子域/指纹/扫端口」时使用。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "attack-surface-recon",
+    description:
+      "任务开局或进入新资产域时做外部攻击面侦察时调用——备案/证书/whois/ASN 归属核实、子域与端口枚举、指纹与敏感文件发现、资产入库与覆盖规划。当意图涉及「侦察/资产发现/子域/指纹/扫端口」时使用。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "binary-mobile-reversing",
-    "description": "目标有 APP(APK/IPA)、桌面客户端或需要逆向二进制找接口/密钥/漏洞时调用——静态分析、Jadx/apktool、移动端常见漏洞（硬编码密钥、导出组件、证书校验绕过、WebView），以及从逆向结果回到服务端测试的路径。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "binary-mobile-reversing",
+    description:
+      "目标有 APP(APK/IPA)、桌面客户端或需要逆向二进制找接口/密钥/漏洞时调用——静态分析、Jadx/apktool、移动端常见漏洞（硬编码密钥、导出组件、证书校验绕过、WebView），以及从逆向结果回到服务端测试的路径。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "cloud-attack-methods",
-    "description": "目标使用云服务/容器/K8s，或拿到云凭据(AK/SK/Token)、发现 SSRF 与元数据服务时调用——云元数据利用、STS/IAM 提权、对象存储、K8s 逃逸、CI/CD 凭据链。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "cloud-attack-methods",
+    description:
+      "目标使用云服务/容器/K8s，或拿到云凭据(AK/SK/Token)、发现 SSRF 与元数据服务时调用——云元数据利用、STS/IAM 提权、对象存储、K8s 逃逸、CI/CD 凭据链。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "component-vuln-intel",
-    "description": "拿到组件指纹或版本号、要判断是否存在已知 CVE、找 PoC 或决定是否值得打时调用——平台内置漏洞情报（search_vulns/get_vuln/get_poc/scan_with_nuclei）的标准用法与版本区间判定、误报规避。当意图涉及「已知漏洞/CVE/版本匹配/PoC」时使用。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "component-vuln-intel",
+    description:
+      "拿到组件指纹或版本号、要判断是否存在已知 CVE、找 PoC 或决定是否值得打时调用——平台内置漏洞情报（search_vulns/get_vuln/get_poc/scan_with_nuclei）的标准用法与版本区间判定、误报规避。当意图涉及「已知漏洞/CVE/版本匹配/PoC」时使用。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "mini-program",
-    "description": "微信小程序渗透：wxapkg 解密解包、接口/密钥/云环境提取、登录态与越权、云开发、支付与开放能力、证据与报告",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md",
-      "references"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "mini-program",
+    description:
+      "微信小程序渗透：wxapkg 解密解包、接口/密钥/云环境提取、登录态与越权、云开发、支付与开放能力、证据与报告",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md", "references"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "pentest-output-standards",
-    "description": "撰写漏洞报告、整理任务总结、准备提交 SRC/CNVD/客户时调用——报告结构、全量证据附录、复现步骤、不脱敏要求、定级口径与 SRC 验收标准。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "pentest-output-standards",
+    description:
+      "撰写漏洞报告、整理任务总结、准备提交 SRC/CNVD/客户时调用——报告结构、全量证据附录、复现步骤、不脱敏要求、定级口径与 SRC 验收标准。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "pentest-verification",
-    "description": "准备 record_fact / report_finding / 升级严重性之前调用——全量危害验证铁律：从“漏洞存在”推进到“可核验影响”，覆盖读/写/权限/数据量/不脱敏证据；任何要落库的结论都先过一遍这份清单。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "pentest-verification",
+    description:
+      "准备 record_fact / report_finding / 升级严重性之前调用——全量危害验证铁律：从“漏洞存在”推进到“可核验影响”，覆盖读/写/权限/数据量/不脱敏证据；任何要落库的结论都先过一遍这份清单。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "playwright-cli",
-    "description": "Automate browser interactions, test web pages and work with Playwright tests.",
-    "license": "AGPL-3.0",
-    "mcps": [
-      "playwright"
-    ],
-    "files": [
-      "SKILL.md",
-      "references"
-    ],
-    "calls": 7,
-    "tasks": 2,
-    "usage_agents": [
-      "worker"
-    ],
-    "last_used": T("2026-07-21T09:12:00Z")
+    name: "playwright-cli",
+    description: "Automate browser interactions, test web pages and work with Playwright tests.",
+    license: "AGPL-3.0",
+    mcps: ["playwright"],
+    files: ["SKILL.md", "references"],
+    calls: 7,
+    tasks: 2,
+    usage_agents: ["worker"],
+    last_used: T("2026-07-21T09:12:00Z"),
   },
   {
-    "name": "redteam-ops",
-    "description": "拿到初始访问或一个可用凭据后做后渗透时调用——提权、凭据收集、横向移动、域内专项、隧道与数据获取，以及每一步的证据与边界纪律。当 worker 意图涉及「后渗透/提权/横移/域/内网」时使用。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "redteam-ops",
+    description:
+      "拿到初始访问或一个可用凭据后做后渗透时调用——提权、凭据收集、横向移动、域内专项、隧道与数据获取，以及每一步的证据与边界纪律。当 worker 意图涉及「后渗透/提权/横移/域/内网」时使用。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "redteam-opsec",
-    "description": "需要控制行动痕迹与噪声（授权红队演练、蓝队对抗、避免触发封禁/WAF/EDR 时）调用——身份与基础设施隔离、流量节奏、日志与痕迹纪律。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "redteam-opsec",
+    description:
+      "需要控制行动痕迹与噪声（授权红队演练、蓝队对抗、避免触发封禁/WAF/EDR 时）调用——身份与基础设施隔离、流量节奏、日志与痕迹纪律。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "scopesentry",
-    "description": "通过 ScopeSentry MCP 管理安全扫描平台（项目、任务、模板、资产、节点）。在用户提到 ScopeSentry、MCP、API Key、扫描任务、资产查询时使用。",
-    "license": "AGPL-3.0",
-    "mcps": [
-      "scopesentry"
-    ],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "scopesentry",
+    description:
+      "通过 ScopeSentry MCP 管理安全扫描平台（项目、任务、模板、资产、节点）。在用户提到 ScopeSentry、MCP、API Key、扫描任务、资产查询时使用。",
+    license: "AGPL-3.0",
+    mcps: ["scopesentry"],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "smart-contract-audit",
-    "description": "目标含 Solidity/智能合约、Web3 DApp、链上资产相关系统时调用——常见合约漏洞（重入/预言机/权限/签名）、审计工具(slither/mythril)、链上验证与影响判定。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "smart-contract-audit",
+    description:
+      "目标含 Solidity/智能合约、Web3 DApp、链上资产相关系统时调用——常见合约漏洞（重入/预言机/权限/签名）、审计工具(slither/mythril)、链上验证与影响判定。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "source-code-hunting",
-    "description": "拿到目标源码/仓库（白盒或泄露源码）做代码审计时调用——危险 sink 定位、框架模式识别、git 历史挖掘、依赖 CVE、semgrep/gitleaks 用法与从代码到可利用性的验证路径。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "source-code-hunting",
+    description:
+      "拿到目标源码/仓库（白盒或泄露源码）做代码审计时调用——危险 sink 定位、框架模式识别、git 历史挖掘、依赖 CVE、semgrep/gitleaks 用法与从代码到可利用性的验证路径。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "src-acceptance",
-    "description": "提交 SRC/客户验收前调用——按接收方视角检查漏洞是否“证据完整、危害可验证、未脱敏、可复现”，列出会被退回的缺口并给出补齐动作。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "src-acceptance",
+    description:
+      "提交 SRC/客户验收前调用——按接收方视角检查漏洞是否“证据完整、危害可验证、未脱敏、可复现”，列出会被退回的缺口并给出补齐动作。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "src-hunting",
-    "description": "SRC 漏洞挖掘方法论库（MCP/知识库增强）。当任务涉及 SRC/众测、挖某集团/品牌/域名、找漏洞、越权/注入/逻辑漏洞、JS 逆向找接口、WAF 绕过、写漏洞报告、白盒审计时调用；也适用于「帮我测一下这个站」「这个平台有没有漏洞」。加载后按索引按需打开 references/ 与 rules/ 中的专题文件，不要通读。",
-    "license": "AGPL-3.0",
-    "mcps": [
-      "fofa"
-    ],
-    "files": [
-      "SKILL.md",
-      "references",
-      "rules"
-    ],
-    "calls": 18,
-    "tasks": 4,
-    "usage_agents": [
-      "worker",
-      "planner"
-    ],
-    "last_used": T("2026-07-20T09:12:00Z")
+    name: "src-hunting",
+    description:
+      "SRC 漏洞挖掘方法论库（MCP/知识库增强）。当任务涉及 SRC/众测、挖某集团/品牌/域名、找漏洞、越权/注入/逻辑漏洞、JS 逆向找接口、WAF 绕过、写漏洞报告、白盒审计时调用；也适用于「帮我测一下这个站」「这个平台有没有漏洞」。加载后按索引按需打开 references/ 与 rules/ 中的专题文件，不要通读。",
+    license: "AGPL-3.0",
+    mcps: ["fofa"],
+    files: ["SKILL.md", "references", "rules"],
+    calls: 18,
+    tasks: 4,
+    usage_agents: ["worker", "planner"],
+    last_used: T("2026-07-20T09:12:00Z"),
   },
   {
-    "name": "vuln-hunting",
-    "description": "在授权渗透测试中做「主动漏洞挖掘」时调用——不依赖已知 CVE，从目标的实际行为里找新漏洞（越权、逻辑缺陷、竞态、资源假设错误、组合利用等）。当规划者要派一条「深挖某功能/接口的未知漏洞」类意图、或 worker 发现某处行为可疑但查不到已知 CVE 时使用。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 6,
-    "tasks": 2,
-    "usage_agents": [
-      "worker",
-      "planner"
-    ],
-    "last_used": T("2026-07-22T09:12:00Z")
+    name: "vuln-hunting",
+    description:
+      "在授权渗透测试中做「主动漏洞挖掘」时调用——不依赖已知 CVE，从目标的实际行为里找新漏洞（越权、逻辑缺陷、竞态、资源假设错误、组合利用等）。当规划者要派一条「深挖某功能/接口的未知漏洞」类意图、或 worker 发现某处行为可疑但查不到已知 CVE 时使用。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 6,
+    tasks: 2,
+    usage_agents: ["worker", "planner"],
+    last_used: T("2026-07-22T09:12:00Z"),
   },
   {
-    "name": "web-attack-methods",
-    "description": "对 Web 应用做注入、认证绕过、服务端与前端漏洞测试时调用——SQLi/命令注入/SSTI/XXE/SSRF/XSS/文件上传/LFI/反序列化/JWT/OAuth/SAML/NoSQL 的验证手法与绕过清单。当意图涉及「测注入/测越权/绕认证/传 shell/读文件」时使用。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 4,
-    "tasks": 1,
-    "usage_agents": [
-      "worker"
-    ],
-    "last_used": T("2026-07-19T09:12:00Z")
+    name: "web-attack-methods",
+    description:
+      "对 Web 应用做注入、认证绕过、服务端与前端漏洞测试时调用——SQLi/命令注入/SSTI/XXE/SSRF/XSS/文件上传/LFI/反序列化/JWT/OAuth/SAML/NoSQL 的验证手法与绕过清单。当意图涉及「测注入/测越权/绕认证/传 shell/读文件」时使用。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 4,
+    tasks: 1,
+    usage_agents: ["worker"],
+    last_used: T("2026-07-19T09:12:00Z"),
   },
   {
-    "name": "wireless-hardware-attack",
-    "description": "目标含 WiFi/蓝牙/无线设备、IoT 或物理硬件时调用——无线侦察、WPA 攻击路径、蓝牙/BLE、固件提取与硬件接口测试的基本路径。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
+    name: "wireless-hardware-attack",
+    description:
+      "目标含 WiFi/蓝牙/无线设备、IoT 或物理硬件时调用——无线侦察、WPA 攻击路径、蓝牙/BLE、固件提取与硬件接口测试的基本路径。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
   },
   {
-    "name": "zero-day-research",
-    "description": "要做补丁差分、堆栈/错误分析、协议 fuzz 或从行为异常推到 0day 时调用——假设驱动的研究路径、补丁比对方法、最小复现与影响面扩大。",
-    "license": "AGPL-3.0",
-    "mcps": [],
-    "files": [
-      "SKILL.md"
-    ],
-    "calls": 0,
-    "tasks": 0,
-    "usage_agents": []
-  }
+    name: "zero-day-research",
+    description:
+      "要做补丁差分、堆栈/错误分析、协议 fuzz 或从行为异常推到 0day 时调用——假设驱动的研究路径、补丁比对方法、最小复现与影响面扩大。",
+    license: "AGPL-3.0",
+    mcps: [],
+    files: ["SKILL.md"],
+    calls: 0,
+    tasks: 0,
+    usage_agents: [],
+  },
 ];
-
 
 export const skillCalls: SkillCall[] = [
   { ts: "2026-08-20T09:12:00Z", agent_key: "worker", task_id: 42, session_id: "", args_len: 128 },
@@ -4082,7 +4043,7 @@ export const settings: Settings = {
 // ── 漏洞情报（系统 → 漏洞情报）──────────────────────────────────────────────
 export const vulnintelStatus: VulnIntelStatus = {
   enabled: true,
-  nuclei_templates_dir: "/opt/pojun/data/nuclei-templates",
+  nuclei_templates_dir: "/opt/artex/data/nuclei-templates",
   counts: { cves: 424726, kev: 1779, pocs: 1451, epss: 310244 },
   coverage: { epss: { scored: 310244, total: 424726, pct: 73.0 } },
   sync_running: false,
@@ -4148,7 +4109,7 @@ export const vulnintelStatus: VulnIntelStatus = {
     },
   ],
   nuclei: {
-    dir: "/opt/pojun/data/nuclei-templates",
+    dir: "/opt/artex/data/nuclei-templates",
     exists: true,
     is_git: true,
     templates: 12408,
@@ -4799,7 +4760,12 @@ const WS_TREE: Record<string, { name: string; dir: boolean; size: number; conten
   ],
   "t-001": [
     { name: "i13", dir: true, size: 0 },
-    { name: "recon.txt", dir: false, size: 64, content: "acme.example\nwww.acme.example\napi.acme.example\nadmin.acme.example\n" },
+    {
+      name: "recon.txt",
+      dir: false,
+      size: 64,
+      content: "acme.example\nwww.acme.example\napi.acme.example\nadmin.acme.example\n",
+    },
   ],
   "t-001/i13": [
     {

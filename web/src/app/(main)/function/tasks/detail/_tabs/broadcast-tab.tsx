@@ -28,6 +28,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
@@ -457,11 +458,13 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
   // 不动列表，免得翻页/展开时内容在脚下变。
   const atLive = page === 1 && order === "desc";
 
-  React.useEffect(() => {
-    setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(t);
-  }, []);
+  usePollingInterval(
+    () => {
+      setNow(Date.now());
+    },
+    30000,
+    { immediate: true },
+  );
 
   // 输入防抖:打字停 300ms 才真正查询,并回到第一页。
   React.useEffect(() => {
@@ -472,11 +475,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
     return () => clearTimeout(t);
   }, [queryInput]);
 
-  React.useEffect(() => {
-    let alive = true;
-    let rendered = false; // 本次查询是否已经把内容渲染出来过
-    // 换任务/筛选/排序 = 换了一条播报流:清掉「新」标记和未读基线。翻页不算换流,
-    // 否则回到最新时就没有未读计数可算了。
+  const loadBroadcast = React.useCallback(async () => {
     const stream = `${taskId}|${kinds.join(",")}|${query}|${order}`;
     if (streamRef.current !== stream) {
       streamRef.current = stream;
@@ -484,47 +483,32 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
       baselineRef.current = null;
       setPending(0);
     }
-    const load = () =>
-      api
-        .explorationNodes(taskId, { page, size, kinds, q: query, order })
-        .then((r) => {
-          if (!alive) return;
-          // 直播位每轮都刷新;其它位置只渲染第一次,之后轮询仅更新未读计数。
-          if (atLive || !rendered) {
-            rendered = true;
-            setItems(r.items);
-            setEdges(r.edges);
-            setRefs(r.refs);
-            setAssets(r.assets);
-          }
-          setTotal(r.total);
-          if (atLive) {
-            const seen = seenRef.current;
-            setFreshIDs(seen.size === 0 ? new Set() : new Set(r.items.filter((n) => !seen.has(n.id)).map((n) => n.id)));
-            seenRef.current = new Set(r.items.map((n) => n.id));
-            baselineRef.current = r.total;
-            setPending(0);
-          } else {
-            const base = baselineRef.current;
-            setPending(base === null ? 0 : Math.max(0, r.total - base));
-          }
-          setLoaded(true);
-        })
-        .catch(() => {
-          // 轮询是尽力而为:保留上一次成功的播报内容,下一轮自动重试。
-        });
-    void load();
-    if (!live) {
-      return () => {
-        alive = false;
-      };
+    const r = await api.explorationNodes(taskId, { page, size, kinds, q: query, order });
+    if (atLive || !loaded) {
+      setItems(r.items);
+      setEdges(r.edges);
+      setRefs(r.refs);
+      setAssets(r.assets);
     }
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId, page, size, kinds, query, order, live, atLive]);
+    setTotal(r.total);
+    if (atLive) {
+      const seen = seenRef.current;
+      setFreshIDs(seen.size === 0 ? new Set() : new Set(r.items.filter((n) => !seen.has(n.id)).map((n) => n.id)));
+      seenRef.current = new Set(r.items.map((n) => n.id));
+      baselineRef.current = r.total;
+      setPending(0);
+    } else {
+      const base = baselineRef.current;
+      setPending(base === null ? 0 : Math.max(0, r.total - base));
+    }
+    setLoaded(true);
+  }, [taskId, page, size, kinds, query, order, atLive, loaded]);
+
+  React.useEffect(() => {
+    void loadBroadcast().catch(() => {});
+  }, [loadBroadcast]);
+
+  usePollingInterval(loadBroadcast, live ? POLL_MS : null);
 
   const toggleKind = (kind: ExploreKind) => {
     setKinds((cur) => (cur.includes(kind) ? cur.filter((k) => k !== kind) : [...cur, kind]));

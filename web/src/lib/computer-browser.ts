@@ -44,19 +44,23 @@ export function buildComputerWSUrl(
 ): { url: string; crossOrigin: boolean } {
   const apiPath = path.startsWith("/api") ? path : `/api${path.startsWith("/") ? "" : "/"}${path}`;
   if (sseBaseOverride !== undefined && sseBaseOverride !== "") {
-    const wsBase = sseBaseOverride.replace(/^http(s?):/i, "ws$1:");
-    const originMatch = loc ? sseBaseOverride.startsWith(loc.origin) : false;
+    const cleanBase = sseBaseOverride.replace(/\/+$/, "");
+    const wsBase = cleanBase.replace(/^http(s?):/i, "ws$1:");
+    let originMatch = false;
+    if (loc) {
+      try {
+        originMatch = new URL(cleanBase, loc.origin).origin === loc.origin;
+      } catch {
+        originMatch = false;
+      }
+    }
     return { url: `${wsBase}${apiPath}`, crossOrigin: !originMatch };
   }
   if (!loc) {
     return { url: apiPath, crossOrigin: false };
   }
   const wsProto = loc.protocol === "https:" ? "wss:" : "ws:";
-  if (sseBaseOverride === "") {
-    return { url: `${wsProto}//${loc.host}${apiPath}`, crossOrigin: false };
-  }
-  const host = loc.hostname === "localhost" ? "127.0.0.1" : loc.hostname;
-  return { url: `${wsProto}//${host}:8787${apiPath}`, crossOrigin: true };
+  return { url: `${wsProto}//${loc.host}${apiPath}`, crossOrigin: false };
 }
 
 export function canDispatchComputerInput(mode: string | undefined, connected: boolean): boolean {

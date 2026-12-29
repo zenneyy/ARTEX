@@ -26,7 +26,7 @@ export interface Task {
   active?: boolean;
   in_flight?: number;
   open_intents?: number; // 排队中的意图数（state=open）
-  findings?: { critical: number; high: number; medium: number; low: number }; // 已登记漏洞数(按严重度分档)
+  findings?: { exceptional?: number; critical: number; high: number; medium: number; low: number; info?: number }; // 已登记漏洞数(按严重度分档)
   last_activity?: string;
   stalled?: boolean;
   goals_total?: number;
@@ -190,6 +190,12 @@ export interface PlatformTaxonomy {
   severity_bands?: SeverityBand[];
   evidence_requirements?: string[];
   default_selected_ids?: string[];
+}
+
+export interface ProgramTaxonomiesResponse {
+  taxonomies: PlatformTaxonomy[];
+  platform_labels: Record<string, string>;
+  severity_map: Record<string, Record<string, string>>;
 }
 
 export type ExploitationMode = "dry_run" | "non_destructive" | "maximum_destructive";
@@ -606,7 +612,7 @@ export interface Company {
 // ---- Exploration graph (per task) ----
 export type ExploreKind = "task" | "begin" | "goal" | "intent" | "fact" | "finding" | "hint" | "digest";
 export type GoalState = "open" | "met" | "abandoned";
-export type IntentState = "open" | "running" | "paused" | "done" | "blocked" | "exhausted" | "stopped";
+export type IntentState = "open" | "running" | "paused" | "done" | "blocked" | "exhausted" | "stopped" | "deleted";
 export type FindingState = "confirmed" | "dismissed";
 export type HintState = "active" | "consumed";
 export type ExploreRel = "spawns" | "derived_from" | "yields" | "proves" | "covers";
@@ -668,7 +674,7 @@ export interface TaskConstraint {
 }
 
 // ---- Findings ----
-export type Severity = "critical" | "high" | "medium" | "low";
+export type Severity = "exceptional" | "critical" | "high" | "medium" | "low" | "info";
 
 // 漏洞处置状态:待处理 / 处理中 / 已确认 / 已处理 / 已修复 / 误报 / 忽略 / 重复 / 风险接受。
 export type FindingStatus =
@@ -740,10 +746,12 @@ export interface FindingGroup {
   task_description: string;
   task_status: string;
   count: number;
+  exceptional?: number;
   critical: number;
   high: number;
   medium: number;
   low: number;
+  info?: number;
   last_found_at: string;
 }
 
@@ -766,10 +774,12 @@ export interface FindingDeepenResponse {
 export interface FindingStats {
   total: number;
   pending: number;
+  exceptional?: number;
   critical: number;
   high: number;
   medium: number;
   low: number;
+  info?: number;
   vulnclasses: string[];
   tasks: FindingTaskOption[];
 }
@@ -811,10 +821,12 @@ export interface FindingAssetNode {
   company_id?: number;
   self: number; // 直接挂在该资产上的发现数
   total: number; // 含子孙、按发现去重
+  exceptional?: number;
   critical: number;
   high: number;
   medium: number;
   low: number;
+  info?: number;
   last_found_at: string;
 }
 
@@ -1286,11 +1298,18 @@ export interface TrafficExchange {
   resp_len: number;
 }
 
+export interface TrafficSummary {
+  total: number;
+  count?: number;
+  status_counts: Record<string, number>;
+}
+
 export interface TrafficResp {
   enabled: boolean;
   proxy?: string;
   count?: number; // global total (unfiltered)
   total?: number; // rows matching the current filter (for pagination)
+  status_counts?: Record<string, number>; // aggregated 2xx/3xx/4xx/5xx bucket counts
   page?: number;
   size?: number;
   exchanges?: TrafficExchange[];
@@ -1377,6 +1396,9 @@ export interface Settings {
   // 更新镜像前缀候选（逗号/换行分隔）。空=只用内置探测表；只加速 zip 下载，
   // SHA256SUMS 恒走官方源。
   update_mirrors?: string;
+  // write-only：设置更新链路 GitHub Token（空字符串清空）；读取只返回 github_token_set。
+  update_github_token?: string;
+  github_token_set?: boolean;
   // 只读：更新链路当前实际生效的代理与来源（update/env/install/global/direct）。
   update_proxy_effective?: string;
   update_proxy_source?: string;
@@ -2496,6 +2518,7 @@ export interface UpdateCheck {
   update_mirrors?: string;
   /** 生效镜像清单（用户配置在前、内置候选补位，去重后最多 8 个）。 */
   update_mirrors_effective?: string[];
+  github_token_set?: boolean;
   /** 上次更新结果（跨进程重启保留）：running/staged/failed。 */
   last_update?: UpdateLastRun;
 }
@@ -3223,15 +3246,154 @@ export interface ResourcePlan {
 
 export interface ResourceManual {
   workers?: number;
+  task_concurrency?: number;
   max_jobs?: number;
   job_max_per_task?: number;
   job_memory_mb?: number;
   job_cpu_percent?: number;
+  job_runtime_s?: number;
   scanner_scale?: number;
   gomemlimit_mb?: number;
   gomaxprocs?: number;
   cracker_workload?: number;
   cracker_runtime_s?: number;
+}
+
+export interface CapabilityKnobSchema {
+  name: import("./capability").CapabilityKnobKey | string;
+  min_finite: number;
+  max_finite: number;
+  allow_zero: boolean;
+  unit?: string;
+}
+
+export interface CapabilityTierSchema {
+  tier: import("./capability").CapabilityTier | string;
+  level_min: number;
+  level_max: number;
+  sample_level: number;
+  sample: import("./capability").CapabilityProfile;
+}
+
+export interface StealthPresetSchema {
+  mode: import("./capability").StealthMode | string;
+  max_concurrent: number;
+  max_rps: number;
+  jitter_pct: number;
+  backoff_min_ms: number;
+  backoff_max_ms: number;
+  suppress_brute: boolean;
+}
+
+export interface StealthBoundsSchema {
+  max_concurrent_min: number;
+  max_concurrent_max: number;
+  max_rps_min: number;
+  max_rps_max: number;
+  jitter_pct_min: number;
+  jitter_pct_max: number;
+  backoff_min_ms_max: number;
+  backoff_max_ms_max: number;
+}
+
+export interface ProtectionBoundsSchema {
+  guard_modes: string[];
+  provider_max_concurrent_min: number;
+  provider_max_concurrent_max: number;
+  provider_min_interval_ms_max: number;
+  provider_rate_cooldown_min: number;
+  provider_rate_cooldown_max: number;
+  unlimited_stall_cutoff_min: number;
+  unlimited_stall_cutoff_max: number;
+  target_aimd_min_rps_min: number;
+  target_aimd_min_rps_max: number;
+  target_adaptive_pause_min: number;
+  target_adaptive_pause_max: number;
+  proxy_exhaust_cooldown_min: number;
+  proxy_exhaust_cooldown_max: number;
+  frontier_pattern_repeats_min: number;
+  frontier_pattern_repeats_max: number;
+}
+
+export interface CapabilitySchema {
+  default_level: number;
+  min_level: number;
+  max_slider_level: number;
+  finite_max_level: number;
+  unlimited_level: number;
+  tiers: CapabilityTierSchema[];
+  knobs: CapabilityKnobSchema[];
+  stealth_presets: StealthPresetSchema[];
+  stealth_bounds: StealthBoundsSchema;
+  protection_bounds: ProtectionBoundsSchema;
+}
+
+export interface IntRangeBound {
+  min: number;
+  max: number;
+  allow_zero?: boolean;
+}
+
+export interface FloatRangeBound {
+  min: number;
+  max: number;
+  allow_zero?: boolean;
+}
+
+export interface SettingsSchema {
+  workers_default: number;
+  concurrency_default: number;
+  budget_limits: {
+    task_tokens: IntRangeBound;
+    task_usd: FloatRangeBound;
+    task_minutes: IntRangeBound;
+    task_warn_pct: IntRangeBound;
+    intent_tokens: IntRangeBound;
+    intent_minutes: IntRangeBound;
+    intent_modes: string[];
+  };
+  retention_limits: {
+    traffic_retention_days: IntRangeBound;
+    traffic_evidence_window_hours: IntRangeBound;
+    traffic_evidence_max_gb: IntRangeBound;
+    storage_llm_keep_days: IntRangeBound;
+    storage_llm_max_rows: IntRangeBound;
+    compaction_max_tokens: IntRangeBound;
+    compaction_timeout_seconds: IntRangeBound;
+    compaction_max_members: IntRangeBound;
+  };
+  autopilot_limits: {
+    stall_minutes: IntRangeBound;
+    max_extensions: IntRangeBound;
+    extend_waves: IntRangeBound;
+    intent_max_hours: IntRangeBound;
+  };
+  resource_limits: ResourcePlan;
+}
+
+export interface C2NCapabilities {
+  kinds: string[];
+  os: string[];
+  formats: string[];
+}
+
+export interface MCPPreset {
+  name: string;
+  title: string;
+  description: string;
+  transport: "stdio" | "http" | "sse" | string;
+  command?: string;
+  args?: string;
+  url?: string;
+  requires?: string;
+  env?: string;
+  tools?: string[];
+}
+
+export interface MCPPresets {
+  os: string;
+  data_dir: string;
+  presets: MCPPreset[];
 }
 
 export interface ResourceSettings {
@@ -4003,7 +4165,15 @@ export interface PatchWatchSource {
   id: number;
   company_id?: number;
   task_id: number;
-  domain_kind: "web_plugin" | "js_bundle" | "api_schema" | "cloud_iac" | "k8s" | "android_apk" | "browser_extension" | "git_repo";
+  domain_kind:
+    | "web_plugin"
+    | "js_bundle"
+    | "api_schema"
+    | "cloud_iac"
+    | "k8s"
+    | "android_apk"
+    | "browser_extension"
+    | "git_repo";
   source_type: string;
   name: string;
   target_url_or_ref: string;

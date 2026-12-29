@@ -2,11 +2,13 @@
 
 import * as React from "react";
 
-import { ActivityIcon, Loader2Icon, RefreshCwIcon, ServerIcon, TriangleAlertIcon } from "lucide-react";
+import { ActivityIcon, ChevronDownIcon, Loader2Icon, RefreshCwIcon, ServerIcon, TriangleAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
@@ -16,9 +18,10 @@ import {
   effectiveWorkersLabel,
   formatResourceBytes,
   normalizeResourceManual,
+  resolveManualFieldBounds,
   validateResourceThresholds,
 } from "@/lib/resource-plan";
-import type { ResourceStatus } from "@/lib/types";
+import type { ResourceStatus, SettingsSchema } from "@/lib/types";
 
 function planBadgeLabel(plan?: ResourceStatus["plan"] | null): string {
   if (!plan) return "";
@@ -27,11 +30,12 @@ function planBadgeLabel(plan?: ResourceStatus["plan"] | null): string {
 }
 
 /** 资源自适应设置卡片：容量/计划/依据 + 自动/手动 + 阈值 + 手工覆盖。 */
-export function ResourceCard({ className }: { className?: string }) {
+export function ResourceCard({ className, schema }: { className?: string; schema?: SettingsSchema | null }) {
   const [status, setStatus] = React.useState<ResourceStatus | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [loadError, setLoadError] = React.useState<string | null>(null);
   const [busy, setBusy] = React.useState<"save" | "retune" | "concurrency" | null>(null);
+  const [advOpen, setAdvOpen] = React.useState(false);
 
   const [autoTune, setAutoTune] = React.useState(false);
   const [mode, setMode] = React.useState<"auto" | "manual">("auto");
@@ -42,6 +46,13 @@ export function ResourceCard({ className }: { className?: string }) {
   const [manualMaxJobs, setManualMaxJobs] = React.useState("");
   const [manualScale, setManualScale] = React.useState("");
   const [manualGoMem, setManualGoMem] = React.useState("");
+  const [manualJobMaxPerTask, setManualJobMaxPerTask] = React.useState("");
+  const [manualJobMemoryMb, setManualJobMemoryMb] = React.useState("");
+  const [manualJobCpuPct, setManualJobCpuPct] = React.useState("");
+  const [manualJobRuntimeS, setManualJobRuntimeS] = React.useState("");
+  const [manualGoMaxProcs, setManualGoMaxProcs] = React.useState("");
+  const [manualCrackerWorkload, setManualCrackerWorkload] = React.useState("");
+  const [manualCrackerRuntimeS, setManualCrackerRuntimeS] = React.useState("");
 
   const applyStatus = React.useCallback((r: ResourceStatus) => {
     // 旧后端/演示模式可能返回 {}：缺字段时按「未就绪」展示，避免整页崩。
@@ -60,6 +71,13 @@ export function ResourceCard({ className }: { className?: string }) {
     setManualMaxJobs(m.max_jobs ? String(m.max_jobs) : "");
     setManualScale(m.scanner_scale ? String(m.scanner_scale) : "");
     setManualGoMem(m.gomemlimit_mb ? String(m.gomemlimit_mb) : "");
+    setManualJobMaxPerTask(m.job_max_per_task ? String(m.job_max_per_task) : "");
+    setManualJobMemoryMb(m.job_memory_mb ? String(m.job_memory_mb) : "");
+    setManualJobCpuPct(m.job_cpu_percent ? String(m.job_cpu_percent) : "");
+    setManualJobRuntimeS(m.job_runtime_s ? String(m.job_runtime_s) : "");
+    setManualGoMaxProcs(m.gomaxprocs ? String(m.gomaxprocs) : "");
+    setManualCrackerWorkload(m.cracker_workload ? String(m.cracker_workload) : "");
+    setManualCrackerRuntimeS(m.cracker_runtime_s ? String(m.cracker_runtime_s) : "");
   }, []);
 
   const load = React.useCallback(() => {
@@ -84,12 +102,22 @@ export function ResourceCard({ className }: { className?: string }) {
       toast.error(err);
       return;
     }
-    const { manual, error } = normalizeResourceManual({
-      workers: manualWorkers,
-      max_jobs: manualMaxJobs,
-      scanner_scale: manualScale,
-      gomemlimit_mb: manualGoMem,
-    });
+    const { manual, error } = normalizeResourceManual(
+      {
+        workers: manualWorkers,
+        max_jobs: manualMaxJobs,
+        scanner_scale: manualScale,
+        gomemlimit_mb: manualGoMem,
+        job_max_per_task: manualJobMaxPerTask,
+        job_memory_mb: manualJobMemoryMb,
+        job_cpu_percent: manualJobCpuPct,
+        job_runtime_s: manualJobRuntimeS,
+        gomaxprocs: manualGoMaxProcs,
+        cracker_workload: manualCrackerWorkload,
+        cracker_runtime_s: manualCrackerRuntimeS,
+      },
+      schema ?? status?.plan,
+    );
     if (error) {
       toast.error(error);
       return;
@@ -143,6 +171,8 @@ export function ResourceCard({ className }: { className?: string }) {
   const capacity = status?.capacity;
   const effective = status?.effective;
   const disabled = loading || busy !== null;
+  const bounds = React.useMemo(() => resolveManualFieldBounds(schema ?? plan), [schema, plan]);
+  const defaultWorkers = schema?.workers_default ?? 5;
 
   return (
     <Card className={className}>
@@ -202,7 +232,7 @@ export function ResourceCard({ className }: { className?: string }) {
             <div className="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-2 lg:grid-cols-3">
               <span>
                 worker 并发 推荐 <b className="font-mono">{plan.workers}</b> / 生效{" "}
-                <b className="font-mono">{effectiveWorkersLabel(plan, effective?.workers)}</b>
+                <b className="font-mono">{effectiveWorkersLabel(plan, effective?.workers, defaultWorkers)}</b>
               </span>
               <span>
                 任务并发建议 <b className="font-mono">{plan.task_concurrency}</b>
@@ -272,8 +302,11 @@ export function ResourceCard({ className }: { className?: string }) {
                   onCheckedChange={setAutoPause}
                 />
                 <Label htmlFor="resource-autopause" className="text-sm">
-                  临界时暂停扫描/破解（预留，当前仅保存）
+                  临界时暂停扫描/破解
                 </Label>
+                <Badge variant="outline" className="text-[10px] font-normal text-amber-600 border-amber-500/40">
+                  Save-Only / 实验预留
+                </Badge>
               </div>
             </div>
 
@@ -310,11 +343,14 @@ export function ResourceCard({ className }: { className?: string }) {
                 <p className="font-medium text-muted-foreground text-xs">手动覆盖（留空 = 跟随自动计划）</p>
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                   <label htmlFor="resource-manual-workers" className="flex flex-col gap-1 text-sm">
-                    <span>worker 覆盖</span>
+                    <span>
+                      worker 覆盖 ({bounds.workers.lo}–{bounds.workers.hi})
+                    </span>
                     <Input
                       id="resource-manual-workers"
                       type="number"
-                      min={1}
+                      min={bounds.workers.lo}
+                      max={bounds.workers.hi}
                       className="w-full font-mono text-sm"
                       placeholder={String(plan.workers)}
                       value={manualWorkers}
@@ -323,11 +359,14 @@ export function ResourceCard({ className }: { className?: string }) {
                     />
                   </label>
                   <label htmlFor="resource-manual-maxjobs" className="flex flex-col gap-1 text-sm">
-                    <span>作业上限覆盖</span>
+                    <span>
+                      作业上限覆盖 ({bounds.max_jobs.lo}–{bounds.max_jobs.hi})
+                    </span>
                     <Input
                       id="resource-manual-maxjobs"
                       type="number"
-                      min={1}
+                      min={bounds.max_jobs.lo}
+                      max={bounds.max_jobs.hi}
                       className="w-full font-mono text-sm"
                       placeholder={String(plan.max_jobs || 1)}
                       value={manualMaxJobs}
@@ -351,11 +390,14 @@ export function ResourceCard({ className }: { className?: string }) {
                     />
                   </label>
                   <label htmlFor="resource-manual-gomem" className="flex flex-col gap-1 text-sm">
-                    <span>GOMEMLIMIT（MB）</span>
+                    <span>
+                      GOMEMLIMIT（MB, {bounds.gomemlimit_mb.lo}–{bounds.gomemlimit_mb.hi}）
+                    </span>
                     <Input
                       id="resource-manual-gomem"
                       type="number"
-                      min={256}
+                      min={bounds.gomemlimit_mb.lo}
+                      max={bounds.gomemlimit_mb.hi}
                       className="w-full font-mono text-sm"
                       placeholder={String(plan.gomemlimit_mb || 512)}
                       value={manualGoMem}
@@ -364,6 +406,96 @@ export function ResourceCard({ className }: { className?: string }) {
                     />
                   </label>
                 </div>
+                <Collapsible open={advOpen} onOpenChange={setAdvOpen} className="rounded-md border p-2.5">
+                  <CollapsibleTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex w-full items-center justify-between text-xs font-medium text-muted-foreground hover:text-foreground"
+                    >
+                      <span>更多手动覆盖（单任务作业 / 内存 / CPU / GOMAXPROCS / 破解参数）</span>
+                      <ChevronDownIcon className={`size-3.5 transition-transform ${advOpen ? "rotate-180" : ""}`} />
+                    </button>
+                  </CollapsibleTrigger>
+                  <CollapsibleContent className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                    {(
+                      [
+                        {
+                          id: "job-per-task",
+                          key: "job_max_per_task",
+                          val: manualJobMaxPerTask,
+                          set: setManualJobMaxPerTask,
+                          ph: String(plan.job_max_per_task || 1),
+                        },
+                        {
+                          id: "job-mem",
+                          key: "job_memory_mb",
+                          val: manualJobMemoryMb,
+                          set: setManualJobMemoryMb,
+                          ph: String(plan.job_memory_mb || 512),
+                        },
+                        {
+                          id: "job-cpu",
+                          key: "job_cpu_percent",
+                          val: manualJobCpuPct,
+                          set: setManualJobCpuPct,
+                          ph: String(plan.job_cpu_percent || 100),
+                        },
+                        {
+                          id: "job-runtime",
+                          key: "job_runtime_s",
+                          val: manualJobRuntimeS,
+                          set: setManualJobRuntimeS,
+                          ph: String(plan.job_runtime_s || 1800),
+                        },
+                        {
+                          id: "gomaxprocs",
+                          key: "gomaxprocs",
+                          val: manualGoMaxProcs,
+                          set: setManualGoMaxProcs,
+                          ph: String(plan.gomaxprocs || 1),
+                        },
+                        {
+                          id: "cracker-wl",
+                          key: "cracker_workload",
+                          val: manualCrackerWorkload,
+                          set: setManualCrackerWorkload,
+                          ph: String(plan.cracker_workload || 2),
+                        },
+                        {
+                          id: "cracker-rt",
+                          key: "cracker_runtime_s",
+                          val: manualCrackerRuntimeS,
+                          set: setManualCrackerRuntimeS,
+                          ph: String(plan.cracker_runtime_s || 600),
+                        },
+                      ] as const
+                    ).map((item) => {
+                      const b = bounds[item.key];
+                      return (
+                        <label
+                          key={item.key}
+                          htmlFor={`resource-manual-${item.id}`}
+                          className="flex flex-col gap-1 text-xs"
+                        >
+                          <span>
+                            {b.label} ({b.lo}–{b.hi})
+                          </span>
+                          <Input
+                            id={`resource-manual-${item.id}`}
+                            type="number"
+                            min={b.lo}
+                            max={b.hi}
+                            className="h-8 w-full font-mono text-xs"
+                            placeholder={item.ph}
+                            value={item.val}
+                            disabled={disabled}
+                            onChange={(e) => item.set(e.target.value)}
+                          />
+                        </label>
+                      );
+                    })}
+                  </CollapsibleContent>
+                </Collapsible>
                 <p className="text-muted-foreground text-xs">
                   手动填写 worker 会同时写入「工作并发」设置（显式配置优先于计划）；其他覆盖只影响计划。
                   阈值与「临界暂停」当前仅保存，不会主动暂停作业。

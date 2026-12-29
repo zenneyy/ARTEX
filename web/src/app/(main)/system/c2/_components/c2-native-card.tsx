@@ -22,6 +22,7 @@ import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { useConfirm } from "@/components/ui/confirm-dialog";
 import {
   Dialog,
   DialogContent,
@@ -35,8 +36,10 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
-import type { C2NativeEvent, C2NativeListener, C2NativeSession, C2NativeTask } from "@/lib/types";
+import type { C2NativeEvent, C2NativeListener, C2NativeSession, C2NativeTask, C2NCapabilities } from "@/lib/types";
+import { copyText } from "@/lib/utils";
 
 // 原生 C2（脚本植入体）：HTTP Beacon 监听器 + HMAC 注册 + AES-GCM 会话。
 // 公开版审批边界：植入体注册落 pending，必须人工批准才 online；拒绝是终态。
@@ -62,7 +65,34 @@ const c2Label = (s: string) => C2_STATUS_LABEL[s] ?? s;
 const sessionBadgeVariant = (s: string) =>
   s === "online" ? "default" : s === "pending" ? "outline" : s === "rejected" ? "destructive" : "secondary";
 
+const FALLBACK_CAPS: C2NCapabilities = {
+  kinds: ["http", "https", "tcp"],
+  os: ["linux", "windows", "macos"],
+  formats: ["python", "powershell", "bash"],
+};
+
+const KIND_LABELS: Record<string, string> = {
+  http: "HTTP Beacon",
+  https: "HTTPS Beacon",
+  tcp: "TCP",
+};
+
+const OS_LABELS: Record<string, string> = {
+  linux: "Linux",
+  windows: "Windows",
+  macos: "macOS",
+  darwin: "macOS (Darwin)",
+};
+
+const FORMAT_LABELS: Record<string, string> = {
+  python: "Python",
+  powershell: "PowerShell 7",
+  bash: "Bash / POSIX Shell",
+};
+
 export function C2NativeCard() {
+  const confirm = useConfirm();
+  const [caps, setCaps] = React.useState<C2NCapabilities>(FALLBACK_CAPS);
   const [listeners, setListeners] = React.useState<C2NativeListener[]>([]);
   const [sessions, setSessions] = React.useState<C2NativeSession[]>([]);
   const [selectedListener, setSelectedListener] = React.useState<number | null>(null);
@@ -72,7 +102,14 @@ export function C2NativeCard() {
   const [loading, setLoading] = React.useState(true);
   const [createOpen, setCreateOpen] = React.useState(false);
   const [creating, setCreating] = React.useState(false);
-  const [form, setForm] = React.useState({ task_id: "", name: "", bind_host: "127.0.0.1", port: "", base_url: "" });
+  const [form, setForm] = React.useState({
+    task_id: "",
+    name: "",
+    kind: "http",
+    bind_host: "127.0.0.1",
+    port: "",
+    base_url: "",
+  });
   const [payloadFor, setPayloadFor] = React.useState<C2NativeListener | null>(null);
   const [payloadForm, setPayloadForm] = React.useState({ os: "linux", format: "python", ttl: "1440" });
   const [payloadBusy, setPayloadBusy] = React.useState(false);
@@ -82,35 +119,49 @@ export function C2NativeCard() {
   const [running, setRunning] = React.useState(false);
   const [approving, setApproving] = React.useState<number | null>(null);
 
-  const load = React.useCallback(async () => {
-    setLoading(true);
-    try {
-      const r = await api.c2NativeListeners();
-      setListeners(r.listeners);
-      const s = await api.c2NativeSessions({ listener_id: selectedListener ?? undefined });
-      setSessions(s.sessions);
-      if (selectedListener) {
-        const e = await api.c2NativeEvents(selectedListener);
-        setEvents(e.events);
-      } else {
-        setEvents([]);
+  const load = React.useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      try {
+        const r = await api.c2NativeListeners();
+        setListeners(r.listeners);
+        const s = await api.c2NativeSessions({ listener_id: selectedListener ?? undefined });
+        setSessions(s.sessions);
+        if (selectedListener) {
+          const e = await api.c2NativeEvents(selectedListener);
+          setEvents(e.events);
+        } else {
+          setEvents([]);
+        }
+      } catch (e) {
+        if (!silent) toast.error(`加载原生 C2 失败：${String(e)}`);
+      } finally {
+        if (!silent) setLoading(false);
       }
-    } catch (e) {
-      toast.error(`加载原生 C2 失败：${String(e)}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [selectedListener]);
+    },
+    [selectedListener],
+  );
 
   React.useEffect(() => {
-    void load();
+    void load(false);
+    api
+      .c2nCapabilities()
+      .then((c) => {
+        if (c && (c.kinds?.length || c.os?.length || c.formats?.length)) {
+          setCaps({
+            kinds: c.kinds?.length ? c.kinds : FALLBACK_CAPS.kinds,
+            os: c.os?.length ? c.os : FALLBACK_CAPS.os,
+            formats: c.formats?.length ? c.formats : FALLBACK_CAPS.formats,
+          });
+        }
+      })
+      .catch(() => {
+        /* keep fallback capabilities when offline */
+      });
   }, [load]);
 
-  // 监听器状态/会话/事件在变（目标回连随时进来），8s 轮询与页面同节奏。
-  React.useEffect(() => {
-    const t = window.setInterval(() => void load(), 8000);
-    return () => window.clearInterval(t);
-  }, [load]);
+  // 监听器状态/会话/事件在变（目标回连随时进来），8s 轮询与页面同节奏（静默刷新避免 loading 闪烁）。
+  usePollingInterval(() => load(true), 8000);
 
   const loadTasks = React.useCallback(async (sessionId: number) => {
     try {
@@ -124,9 +175,11 @@ export function C2NativeCard() {
   React.useEffect(() => {
     if (!selectedSession) return;
     void loadTasks(selectedSession.id);
-    const t = window.setInterval(() => void loadTasks(selectedSession.id), 5000);
-    return () => window.clearInterval(t);
   }, [selectedSession, loadTasks]);
+
+  usePollingInterval(() => (selectedSession ? loadTasks(selectedSession.id) : undefined), 5000, {
+    enabled: Boolean(selectedSession),
+  });
 
   const create = async () => {
     const taskId = Number(form.task_id);
@@ -140,14 +193,14 @@ export function C2NativeCard() {
       await api.c2NativeCreateListener({
         task_id: taskId,
         name: form.name || undefined,
-        kind: "http",
+        kind: form.kind || caps.kinds[0] || "http",
         bind_host: form.bind_host,
         port,
         base_url: form.base_url.trim(),
       });
       toast.success("监听器已创建并启动");
       setCreateOpen(false);
-      setForm({ task_id: "", name: "", bind_host: "127.0.0.1", port: "", base_url: "" });
+      setForm({ task_id: "", name: "", kind: caps.kinds[0] || "http", bind_host: "127.0.0.1", port: "", base_url: "" });
       void load();
     } catch (e) {
       toast.error(`创建失败：${String(e)}`);
@@ -167,11 +220,17 @@ export function C2NativeCard() {
   };
 
   const remove = async (l: C2NativeListener) => {
-    if (!window.confirm(`删除监听器「${l.name}」？已上线会话与任务历史会一并删除。`)) return;
+    const ok = await confirm({
+      title: `删除监听器「${l.name}」？`,
+      description: "已上线会话与任务历史会一并删除，此操作不可撤销。",
+      confirmText: "删除",
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await api.c2NativeDelete(l.id);
       if (selectedListener === l.id) setSelectedListener(null);
-      void load();
+      void load(true);
     } catch (e) {
       toast.error(`删除失败：${String(e)}`);
     }
@@ -181,10 +240,14 @@ export function C2NativeCard() {
     if (!payloadFor) return;
     setPayloadBusy(true);
     try {
+      const rawTtl = payloadForm.ttl.trim();
+      const parsedTtl = Number(rawTtl);
+      const ttlMinutes =
+        rawTtl === "" ? 1440 : Number.isFinite(parsedTtl) && parsedTtl >= 0 ? Math.floor(parsedTtl) : 1440;
       const r = await api.c2NativePayload(payloadFor.id, {
         os: payloadForm.os,
         format: payloadForm.format,
-        ttl_minutes: Number(payloadForm.ttl) || 1440,
+        ttl_minutes: ttlMinutes,
       });
       setScript(r.script);
       toast.success("载荷已生成（脚本只显示这一次）");
@@ -292,6 +355,7 @@ export function C2NativeCard() {
                 <TableRow key={l.id} className={selectedListener === l.id ? "bg-muted/50" : ""}>
                   <TableCell className="text-xs">
                     <button
+                      type="button"
                       className="truncate font-medium hover:underline"
                       onClick={() => {
                         setSelectedListener(l.id);
@@ -358,7 +422,9 @@ export function C2NativeCard() {
             </div>
             <div className="max-h-72 overflow-auto">
               {visibleSessions.length === 0 && (
-                <p className="text-muted-foreground p-3 text-xs">暂无会话。生成载荷并在目标执行后，注册记录会出现在这里等待审批。</p>
+                <p className="text-muted-foreground p-3 text-xs">
+                  暂无会话。生成载荷并在目标执行后，注册记录会出现在这里等待审批。
+                </p>
               )}
               {visibleSessions.map((s) => (
                 <div
@@ -368,6 +434,7 @@ export function C2NativeCard() {
                   }`}
                 >
                   <button
+                    type="button"
                     className="flex min-w-0 flex-1 items-center gap-2 text-left"
                     onClick={() => setSelectedSession(s)}
                   >
@@ -437,7 +504,9 @@ export function C2NativeCard() {
                     <Badge variant="outline" className="font-mono">
                       #{t.id}
                     </Badge>
-                    <Badge variant={t.status === "done" ? "default" : t.status === "failed" ? "destructive" : "secondary"}>
+                    <Badge
+                      variant={t.status === "done" ? "default" : t.status === "failed" ? "destructive" : "secondary"}
+                    >
                       {c2Label(t.status)}
                     </Badge>
                     {t.approval_status !== "approved" && (
@@ -451,7 +520,9 @@ export function C2NativeCard() {
                         <Button
                           size="sm"
                           className="h-6 px-2"
-                          onClick={() => void api.c2NativeApprove(t.id, true).then(() => loadTasks(selectedSession!.id))}
+                          onClick={() =>
+                            void api.c2NativeApprove(t.id, true).then(() => loadTasks(selectedSession!.id))
+                          }
                         >
                           批准
                         </Button>
@@ -459,7 +530,9 @@ export function C2NativeCard() {
                           size="sm"
                           variant="outline"
                           className="h-6 px-2"
-                          onClick={() => void api.c2NativeApprove(t.id, false).then(() => loadTasks(selectedSession!.id))}
+                          onClick={() =>
+                            void api.c2NativeApprove(t.id, false).then(() => loadTasks(selectedSession!.id))
+                          }
                         >
                           拒绝
                         </Button>
@@ -470,16 +543,20 @@ export function C2NativeCard() {
                         size="sm"
                         variant="ghost"
                         className="h-6 px-2 text-destructive"
-                        onClick={() => void api.c2NativeCancel(t.id).then(() => {
-                          toast.success(`任务 #${t.id} 已取消`);
-                          return loadTasks(selectedSession!.id);
-                        })}
+                        onClick={() =>
+                          void api.c2NativeCancel(t.id).then(() => {
+                            toast.success(`任务 #${t.id} 已取消`);
+                            return loadTasks(selectedSession!.id);
+                          })
+                        }
                       >
                         取消
                       </Button>
                     )}
                   </div>
-                  {t.output && <pre className="mt-1 max-h-32 overflow-auto break-words whitespace-pre-wrap">{t.output}</pre>}
+                  {t.output && (
+                    <pre className="mt-1 max-h-32 overflow-auto break-words whitespace-pre-wrap">{t.output}</pre>
+                  )}
                   {t.error && <p className="mt-1 text-destructive">{t.error}</p>}
                 </div>
               ))}
@@ -509,7 +586,11 @@ export function C2NativeCard() {
                 </Button>
               </div>
               <label className="text-muted-foreground mt-1 flex items-center gap-2 text-xs">
-                <input type="checkbox" checked={requireApproval} onChange={(e) => setRequireApproval(e.target.checked)} />
+                <input
+                  type="checkbox"
+                  checked={requireApproval}
+                  onChange={(e) => setRequireApproval(e.target.checked)}
+                />
                 需要审批后才下发
               </label>
             </div>
@@ -522,7 +603,9 @@ export function C2NativeCard() {
             <div className="max-h-40 overflow-auto p-3 text-xs">
               {events.map((e) => (
                 <div key={e.id} className="flex gap-2 border-b py-1 last:border-0">
-                  <span className="shrink-0 text-muted-foreground">{new Date(e.created_at).toLocaleTimeString("zh-CN")}</span>
+                  <span className="shrink-0 text-muted-foreground">
+                    {new Date(e.created_at).toLocaleTimeString("zh-CN")}
+                  </span>
                   <Badge variant={e.level === "error" ? "destructive" : "outline"} className="h-5 shrink-0">
                     {e.category || e.level}
                   </Badge>
@@ -546,21 +629,48 @@ export function C2NativeCard() {
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label>任务 ID</Label>
-                <Input value={form.task_id} onChange={(e) => setForm({ ...form, task_id: e.target.value })} placeholder="必填" />
+                <Input
+                  value={form.task_id}
+                  onChange={(e) => setForm({ ...form, task_id: e.target.value })}
+                  placeholder="必填"
+                />
               </div>
               <div className="space-y-1.5">
                 <Label>名称</Label>
-                <Input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} placeholder="可空" />
+                <Input
+                  value={form.name}
+                  onChange={(e) => setForm({ ...form, name: e.target.value })}
+                  placeholder="可空"
+                />
               </div>
             </div>
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-3 gap-3">
+              <div className="space-y-1.5">
+                <Label>类型</Label>
+                <Select value={form.kind} onValueChange={(v) => setForm({ ...form, kind: v })}>
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {caps.kinds.map((k) => (
+                      <SelectItem key={k} value={k}>
+                        {KIND_LABELS[k] ?? k.toUpperCase()}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
               <div className="space-y-1.5">
                 <Label>绑定地址</Label>
                 <Input value={form.bind_host} onChange={(e) => setForm({ ...form, bind_host: e.target.value })} />
               </div>
               <div className="space-y-1.5">
-                <Label>端口</Label>
-                <Input value={form.port} onChange={(e) => setForm({ ...form, port: e.target.value })} placeholder="1024-65535" />
+                <Label>端口（1-65535）</Label>
+                <Input
+                  value={form.port}
+                  onChange={(e) => setForm({ ...form, port: e.target.value })}
+                  placeholder="4444"
+                />
               </div>
             </div>
             <div className="space-y-1.5">
@@ -588,33 +698,50 @@ export function C2NativeCard() {
         <DialogContent className="sm:max-w-2xl">
           <DialogHeader>
             <DialogTitle>生成载荷 · {payloadFor?.name}</DialogTitle>
-            <DialogDescription>脚本含 bootstrap secret，只显示这一次；请立即投递或保存，不要粘贴到日志/聊天。</DialogDescription>
+            <DialogDescription>
+              脚本含 bootstrap secret，只显示这一次；请立即投递或保存，不要粘贴到日志/聊天。
+            </DialogDescription>
           </DialogHeader>
           <div className="flex flex-wrap items-end gap-2">
             <div className="space-y-1.5">
               <Label>目标系统</Label>
               <Select
                 value={payloadForm.os}
-                onValueChange={(v) => setPayloadForm({ ...payloadForm, os: v, format: v === "windows" ? "powershell" : "python" })}
+                onValueChange={(v) =>
+                  setPayloadForm({
+                    ...payloadForm,
+                    os: v,
+                    format:
+                      v === "windows" && caps.formats.includes("powershell")
+                        ? "powershell"
+                        : caps.formats[0] || "python",
+                  })
+                }
               >
-                <SelectTrigger className="w-32">
+                <SelectTrigger className="w-36">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="linux">Linux</SelectItem>
-                  <SelectItem value="windows">Windows</SelectItem>
+                  {caps.os.map((osName) => (
+                    <SelectItem key={osName} value={osName}>
+                      {OS_LABELS[osName] ?? osName}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>
             <div className="space-y-1.5">
               <Label>格式</Label>
               <Select value={payloadForm.format} onValueChange={(v) => setPayloadForm({ ...payloadForm, format: v })}>
-                <SelectTrigger className="w-36">
+                <SelectTrigger className="w-40">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="python">Python</SelectItem>
-                  <SelectItem value="powershell">PowerShell 7</SelectItem>
+                  {caps.formats.map((fmt) => (
+                    <SelectItem key={fmt} value={fmt}>
+                      {FORMAT_LABELS[fmt] ?? fmt}
+                    </SelectItem>
+                  ))}
                 </SelectContent>
               </Select>
             </div>
@@ -636,7 +763,9 @@ export function C2NativeCard() {
               <div className="flex justify-end gap-2">
                 <Button
                   variant="outline"
-                  onClick={() => void navigator.clipboard.writeText(script).then(() => toast.success("已复制"))}
+                  onClick={() =>
+                    void copyText(script).then((ok) => (ok ? toast.success("已复制") : toast.error("复制失败")))
+                  }
                 >
                   <CopyIcon className="size-4" /> 复制
                 </Button>
@@ -644,11 +773,12 @@ export function C2NativeCard() {
                   variant="outline"
                   onClick={() => {
                     const blob = new Blob([script], { type: "text/plain" });
+                    const url = URL.createObjectURL(blob);
                     const a = document.createElement("a");
-                    a.href = URL.createObjectURL(blob);
+                    a.href = url;
                     a.download = payloadForm.os === "windows" ? "update.ps1" : "update.py";
                     a.click();
-                    URL.revokeObjectURL(a.href);
+                    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
                   }}
                 >
                   <DownloadIcon className="size-4" /> 下载

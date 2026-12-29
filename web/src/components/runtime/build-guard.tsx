@@ -4,6 +4,7 @@ import * as React from "react";
 
 import { RefreshCwIcon } from "lucide-react";
 
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { BUILD_POLL_INTERVAL_MS, normalizeBuildId, readEmbeddedBuildId, shouldAutoReload } from "@/lib/build-policy";
 import { isAppDirty } from "@/lib/dirty-state";
 import { reloadNow, reloadOnce } from "@/lib/reload-guard";
@@ -21,6 +22,7 @@ import { reloadNow, reloadOnce } from "@/lib/reload-guard";
 export function BuildGuard() {
   const [stale, setStale] = React.useState(false);
   const [autoReloadFailed, setAutoReloadFailed] = React.useState(false);
+  const [hasEmbeddedId, setHasEmbeddedId] = React.useState(false);
   const embeddedRef = React.useRef<string | null>(null);
   const mountedAtRef = React.useRef(0);
   const inFlightRef = React.useRef(false);
@@ -56,13 +58,11 @@ export function BuildGuard() {
     embeddedRef.current = readEmbeddedBuildId();
     mountedAtRef.current = Date.now();
     if (!embeddedRef.current) return;
+    setHasEmbeddedId(true);
 
     void check();
 
     const onFocus = () => void check();
-    const onVisibility = () => {
-      if (document.visibilityState === "visible") void check();
-    };
     const onPageShow = (e: PageTransitionEvent) => {
       if (e.persisted) {
         // bfcache 恢复的页面可能是很久以前冻结的：重新计时，允许一次自动恢复。
@@ -72,20 +72,15 @@ export function BuildGuard() {
     };
 
     window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pageshow", onPageShow as EventListener);
-
-    const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") void check();
-    }, BUILD_POLL_INTERVAL_MS);
 
     return () => {
       window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", onPageShow as EventListener);
-      window.clearInterval(timer);
     };
   }, [check]);
+
+  usePollingInterval(check, hasEmbeddedId ? BUILD_POLL_INTERVAL_MS : null);
 
   if (!stale) return null;
 

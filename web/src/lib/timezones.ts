@@ -1,14 +1,6 @@
 // Comprehensive UTC, fixed UTC offset, and global IANA country/region timezone catalog.
 
-export type TimezoneRegion =
-  | "All"
-  | "UTC"
-  | "Europe"
-  | "Asia"
-  | "Americas"
-  | "Africa"
-  | "Pacific"
-  | "Other";
+export type TimezoneRegion = "All" | "UTC" | "Europe" | "Asia" | "Americas" | "Africa" | "Pacific" | "Other";
 
 export interface TimezoneEntry {
   id: string;
@@ -25,36 +17,104 @@ const FIXED_UTC_ZONES: { id: string; offsetMinutes: number; countries: string }[
   { id: "UTC", offsetMinutes: 0, countries: "Coordinated Universal Time · 世界协调时间 (GMT / Z)" },
   { id: "UTC-12:00", offsetMinutes: -720, countries: "Baker Island, Howland Island · 国际日期变更线西" },
   { id: "UTC-11:00", offsetMinutes: -660, countries: "American Samoa, Niue · 美属萨摩亚, 纽埃" },
-  { id: "UTC-10:00", offsetMinutes: -600, countries: "United States (Hawaii), Cook Islands, French Polynesia (Tahiti) · 夏威夷" },
+  {
+    id: "UTC-10:00",
+    offsetMinutes: -600,
+    countries: "United States (Hawaii), Cook Islands, French Polynesia (Tahiti) · 夏威夷",
+  },
   { id: "UTC-09:30", offsetMinutes: -570, countries: "French Polynesia (Marquesas Islands) · 马克萨斯群岛" },
   { id: "UTC-09:00", offsetMinutes: -540, countries: "United States (Alaska), Gambier Islands · 阿拉斯加" },
-  { id: "UTC-08:00", offsetMinutes: -480, countries: "United States (Pacific), Canada (BC/Yukon), Mexico (Baja) · 太平洋时间" },
-  { id: "UTC-07:00", offsetMinutes: -420, countries: "United States (Mountain), Canada (Alberta), Mexico (Sonora) · 山地时间" },
-  { id: "UTC-06:00", offsetMinutes: -360, countries: "United States (Central), Mexico, Costa Rica, Guatemala · 中部时间" },
-  { id: "UTC-05:00", offsetMinutes: -300, countries: "United States (Eastern), Canada (Toronto), Colombia, Peru, Cuba · 东部时间" },
-  { id: "UTC-04:00", offsetMinutes: -240, countries: "Canada (Atlantic), Venezuela, Chile, Bolivia, Dominican Republic · 大西洋时间" },
+  {
+    id: "UTC-08:00",
+    offsetMinutes: -480,
+    countries: "United States (Pacific), Canada (BC/Yukon), Mexico (Baja) · 太平洋时间",
+  },
+  {
+    id: "UTC-07:00",
+    offsetMinutes: -420,
+    countries: "United States (Mountain), Canada (Alberta), Mexico (Sonora) · 山地时间",
+  },
+  {
+    id: "UTC-06:00",
+    offsetMinutes: -360,
+    countries: "United States (Central), Mexico, Costa Rica, Guatemala · 中部时间",
+  },
+  {
+    id: "UTC-05:00",
+    offsetMinutes: -300,
+    countries: "United States (Eastern), Canada (Toronto), Colombia, Peru, Cuba · 东部时间",
+  },
+  {
+    id: "UTC-04:00",
+    offsetMinutes: -240,
+    countries: "Canada (Atlantic), Venezuela, Chile, Bolivia, Dominican Republic · 大西洋时间",
+  },
   { id: "UTC-03:30", offsetMinutes: -210, countries: "Canada (Newfoundland) · 纽芬兰" },
-  { id: "UTC-03:00", offsetMinutes: -180, countries: "Brazil (São Paulo), Argentina, Uruguay, Chile (Punta Arenas) · 巴西/阿根廷" },
-  { id: "UTC-02:00", offsetMinutes: -120, countries: "South Georgia, Brazil (Fernando de Noronha), Greenland · 大西洋中" },
+  {
+    id: "UTC-03:00",
+    offsetMinutes: -180,
+    countries: "Brazil (São Paulo), Argentina, Uruguay, Chile (Punta Arenas) · 巴西/阿根廷",
+  },
+  {
+    id: "UTC-02:00",
+    offsetMinutes: -120,
+    countries: "South Georgia, Brazil (Fernando de Noronha), Greenland · 大西洋中",
+  },
   { id: "UTC-01:00", offsetMinutes: -60, countries: "Portugal (Azores), Cabo Verde · 佛得角/亚速尔" },
-  { id: "UTC+00:00", offsetMinutes: 0, countries: "United Kingdom, Ireland, Portugal, Iceland, Ghana, Morocco · 零时区" },
-  { id: "UTC+01:00", offsetMinutes: 60, countries: "Austria, Germany, France, Italy, Spain, Switzerland, Poland, Nigeria · 中欧/西非" },
-  { id: "UTC+02:00", offsetMinutes: 120, countries: "Egypt, South Africa, Greece, Finland, Ukraine, Israel, Romania · 东欧/南非" },
-  { id: "UTC+03:00", offsetMinutes: 180, countries: "Turkey, Saudi Arabia, Russia (Moscow), Kenya, Iraq, Qatar · 莫斯科/土耳其/沙特" },
+  {
+    id: "UTC+00:00",
+    offsetMinutes: 0,
+    countries: "United Kingdom, Ireland, Portugal, Iceland, Ghana, Morocco · 零时区",
+  },
+  {
+    id: "UTC+01:00",
+    offsetMinutes: 60,
+    countries: "Austria, Germany, France, Italy, Spain, Switzerland, Poland, Nigeria · 中欧/西非",
+  },
+  {
+    id: "UTC+02:00",
+    offsetMinutes: 120,
+    countries: "Egypt, South Africa, Greece, Finland, Ukraine, Israel, Romania · 东欧/南非",
+  },
+  {
+    id: "UTC+03:00",
+    offsetMinutes: 180,
+    countries: "Turkey, Saudi Arabia, Russia (Moscow), Kenya, Iraq, Qatar · 莫斯科/土耳其/沙特",
+  },
   { id: "UTC+03:30", offsetMinutes: 210, countries: "Iran (Tehran) · 伊朗" },
   { id: "UTC+04:00", offsetMinutes: 240, countries: "UAE (Dubai), Oman, Azerbaijan, Georgia, Armenia · 阿联酋/迪拜" },
   { id: "UTC+04:30", offsetMinutes: 270, countries: "Afghanistan (Kabul) · 阿富汗" },
-  { id: "UTC+05:00", offsetMinutes: 300, countries: "Pakistan, Uzbekistan, Kazakhstan (West), Maldives · 巴基斯坦/乌兹别克" },
+  {
+    id: "UTC+05:00",
+    offsetMinutes: 300,
+    countries: "Pakistan, Uzbekistan, Kazakhstan (West), Maldives · 巴基斯坦/乌兹别克",
+  },
   { id: "UTC+05:30", offsetMinutes: 330, countries: "India, Sri Lanka · 印度/斯里兰卡" },
   { id: "UTC+05:45", offsetMinutes: 345, countries: "Nepal (Kathmandu) · 尼泊尔" },
-  { id: "UTC+06:00", offsetMinutes: 360, countries: "Bangladesh, Kazakhstan (East), Kyrgyzstan, Bhutan · 孟加拉/阿拉木图" },
+  {
+    id: "UTC+06:00",
+    offsetMinutes: 360,
+    countries: "Bangladesh, Kazakhstan (East), Kyrgyzstan, Bhutan · 孟加拉/阿拉木图",
+  },
   { id: "UTC+06:30", offsetMinutes: 390, countries: "Myanmar (Yangon), Cocos Islands · 缅甸" },
-  { id: "UTC+07:00", offsetMinutes: 420, countries: "Thailand, Vietnam, Indonesia (Jakarta), Cambodia, Laos · 泰国/越南/印尼" },
-  { id: "UTC+08:00", offsetMinutes: 480, countries: "China, Hong Kong, Taiwan, Singapore, Malaysia, Philippines, Australia (Perth) · 北京/新加坡" },
+  {
+    id: "UTC+07:00",
+    offsetMinutes: 420,
+    countries: "Thailand, Vietnam, Indonesia (Jakarta), Cambodia, Laos · 泰国/越南/印尼",
+  },
+  {
+    id: "UTC+08:00",
+    offsetMinutes: 480,
+    countries: "China, Hong Kong, Taiwan, Singapore, Malaysia, Philippines, Australia (Perth) · 北京/新加坡",
+  },
   { id: "UTC+08:45", offsetMinutes: 525, countries: "Australia (Eucla) · 尤克拉" },
   { id: "UTC+09:00", offsetMinutes: 540, countries: "Japan, South Korea, North Korea, Timor-Leste, Palau · 日本/韩国" },
   { id: "UTC+09:30", offsetMinutes: 570, countries: "Australia (Adelaide, Darwin) · 澳大利亚中部" },
-  { id: "UTC+10:00", offsetMinutes: 600, countries: "Australia (Sydney/Melbourne/Brisbane), Guam, Papua New Guinea · 澳大利亚东部" },
+  {
+    id: "UTC+10:00",
+    offsetMinutes: 600,
+    countries: "Australia (Sydney/Melbourne/Brisbane), Guam, Papua New Guinea · 澳大利亚东部",
+  },
   { id: "UTC+10:30", offsetMinutes: 630, countries: "Australia (Lord Howe Island) · 豪勋爵岛" },
   { id: "UTC+11:00", offsetMinutes: 660, countries: "Solomon Islands, New Caledonia, Vanuatu · 所罗门群岛" },
   { id: "UTC+12:00", offsetMinutes: 720, countries: "New Zealand, Fiji, Marshall Islands, Tuvalu · 新西兰/斐济" },
@@ -256,42 +316,168 @@ const IANA_COUNTRY_HINTS: Record<string, string> = {
 const FALLBACK_IANA_ZONES: string[] = Array.from(
   new Set([
     ...Object.keys(IANA_COUNTRY_HINTS),
-    "Africa/Asmara", "Africa/Bamako", "Africa/Bangui", "Africa/Banjul", "Africa/Bissau",
-    "Africa/Blantyre", "Africa/Brazzaville", "Africa/Bujumbura", "Africa/Ceuta", "Africa/Conakry",
-    "Africa/Djibouti", "Africa/Douala", "Africa/El_Aaiun", "Africa/Freetown", "Africa/Juba",
-    "Africa/Kigali", "Africa/Libreville", "Africa/Lome", "Africa/Lubumbashi", "Africa/Malabo",
-    "Africa/Maseru", "Africa/Mbabane", "Africa/Mogadishu", "Africa/Monrovia", "Africa/Ndjamena",
-    "Africa/Niamey", "Africa/Nouakchott", "Africa/Ouagadougou", "Africa/Porto-Novo", "Africa/Sao_Tome",
-    "America/Adak", "America/Anguilla", "America/Antigua", "America/Aruba", "America/Bahia",
-    "America/Barbados", "America/Belem", "America/Belize", "America/Boa_Vista", "America/Boise",
-    "America/Cayenne", "America/Cayman", "America/Chihuahua", "America/Cuiaba", "America/Curacao",
-    "America/Detroit", "America/Dominica", "America/Fortaleza", "America/Grand_Turk", "America/Grenada",
-    "America/Guadeloupe", "America/Guyana", "America/Hermosillo", "America/Indiana/Indianapolis",
-    "America/Iqaluit", "America/Juneau", "America/Maceio", "America/Martinique", "America/Mazatlan",
-    "America/Merida", "America/Monterrey", "America/Montserrat", "America/Nassau", "America/Nome",
-    "America/Paramaribo", "America/Port-au-Prince", "America/Porto_Velho", "America/Recife",
-    "America/Regina", "America/Rio_Branco", "America/St_Kitts", "America/St_Lucia",
-    "America/St_Thomas", "America/St_Vincent", "America/Whitehorse",
-    "Antarctica/Casey", "Antarctica/Davis", "Antarctica/McMurdo", "Antarctica/Palmer",
-    "Antarctica/Syowa", "Antarctica/Troll", "Antarctica/Vostok", "Arctic/Longyearbyen",
-    "Asia/Aqtau", "Asia/Aqtobe", "Asia/Barnaul", "Asia/Chita", "Asia/Choibalsan", "Asia/Famagusta",
-    "Asia/Gaza", "Asia/Hebron", "Asia/Hovd", "Asia/Irkutsk", "Asia/Kamchatka", "Asia/Khandyga",
-    "Asia/Krasnoyarsk", "Asia/Magadan", "Asia/Omsk", "Asia/Oral", "Asia/Pontianak",
-    "Asia/Qostanay", "Asia/Qyzylorda", "Asia/Sakhalin", "Asia/Samarkand", "Asia/Tomsk",
+    "Africa/Asmara",
+    "Africa/Bamako",
+    "Africa/Bangui",
+    "Africa/Banjul",
+    "Africa/Bissau",
+    "Africa/Blantyre",
+    "Africa/Brazzaville",
+    "Africa/Bujumbura",
+    "Africa/Ceuta",
+    "Africa/Conakry",
+    "Africa/Djibouti",
+    "Africa/Douala",
+    "Africa/El_Aaiun",
+    "Africa/Freetown",
+    "Africa/Juba",
+    "Africa/Kigali",
+    "Africa/Libreville",
+    "Africa/Lome",
+    "Africa/Lubumbashi",
+    "Africa/Malabo",
+    "Africa/Maseru",
+    "Africa/Mbabane",
+    "Africa/Mogadishu",
+    "Africa/Monrovia",
+    "Africa/Ndjamena",
+    "Africa/Niamey",
+    "Africa/Nouakchott",
+    "Africa/Ouagadougou",
+    "Africa/Porto-Novo",
+    "Africa/Sao_Tome",
+    "America/Adak",
+    "America/Anguilla",
+    "America/Antigua",
+    "America/Aruba",
+    "America/Bahia",
+    "America/Barbados",
+    "America/Belem",
+    "America/Belize",
+    "America/Boa_Vista",
+    "America/Boise",
+    "America/Cayenne",
+    "America/Cayman",
+    "America/Chihuahua",
+    "America/Cuiaba",
+    "America/Curacao",
+    "America/Detroit",
+    "America/Dominica",
+    "America/Fortaleza",
+    "America/Grand_Turk",
+    "America/Grenada",
+    "America/Guadeloupe",
+    "America/Guyana",
+    "America/Hermosillo",
+    "America/Indiana/Indianapolis",
+    "America/Iqaluit",
+    "America/Juneau",
+    "America/Maceio",
+    "America/Martinique",
+    "America/Mazatlan",
+    "America/Merida",
+    "America/Monterrey",
+    "America/Montserrat",
+    "America/Nassau",
+    "America/Nome",
+    "America/Paramaribo",
+    "America/Port-au-Prince",
+    "America/Porto_Velho",
+    "America/Recife",
+    "America/Regina",
+    "America/Rio_Branco",
+    "America/St_Kitts",
+    "America/St_Lucia",
+    "America/St_Thomas",
+    "America/St_Vincent",
+    "America/Whitehorse",
+    "Antarctica/Casey",
+    "Antarctica/Davis",
+    "Antarctica/McMurdo",
+    "Antarctica/Palmer",
+    "Antarctica/Syowa",
+    "Antarctica/Troll",
+    "Antarctica/Vostok",
+    "Arctic/Longyearbyen",
+    "Asia/Aqtau",
+    "Asia/Aqtobe",
+    "Asia/Barnaul",
+    "Asia/Chita",
+    "Asia/Choibalsan",
+    "Asia/Famagusta",
+    "Asia/Gaza",
+    "Asia/Hebron",
+    "Asia/Hovd",
+    "Asia/Irkutsk",
+    "Asia/Kamchatka",
+    "Asia/Khandyga",
+    "Asia/Krasnoyarsk",
+    "Asia/Magadan",
+    "Asia/Omsk",
+    "Asia/Oral",
+    "Asia/Pontianak",
+    "Asia/Qostanay",
+    "Asia/Qyzylorda",
+    "Asia/Sakhalin",
+    "Asia/Samarkand",
+    "Asia/Tomsk",
     "Asia/Yakutsk",
-    "Atlantic/Faroe", "Atlantic/Madeira", "Atlantic/South_Georgia", "Atlantic/St_Helena",
-    "Atlantic/Stanley", "Australia/Broken_Hill", "Australia/Eucla", "Australia/Lord_Howe",
-    "Europe/Astrakhan", "Europe/Busingen", "Europe/Guernsey", "Europe/Isle_of_Man", "Europe/Jersey",
-    "Europe/Kirov", "Europe/Mariehamn", "Europe/San_Marino", "Europe/Saratov",
-    "Europe/Simferopol", "Europe/Ulyanovsk", "Europe/Vatican", "Europe/Volgograd",
-    "Indian/Chagos", "Indian/Christmas", "Indian/Cocos", "Indian/Comoro", "Indian/Kerguelen",
-    "Indian/Mahe", "Indian/Mayotte", "Indian/Reunion",
-    "Pacific/Bougainville", "Pacific/Chuuk", "Pacific/Easter", "Pacific/Efate", "Pacific/Fakaofo",
-    "Pacific/Funafuti", "Pacific/Galapagos", "Pacific/Gambier", "Pacific/Guadalcanal",
-    "Pacific/Kanton", "Pacific/Kosrae", "Pacific/Kwajalein", "Pacific/Majuro", "Pacific/Marquesas",
-    "Pacific/Midway", "Pacific/Nauru", "Pacific/Niue", "Pacific/Norfolk", "Pacific/Pago_Pago",
-    "Pacific/Palau", "Pacific/Pitcairn", "Pacific/Pohnpei", "Pacific/Rarotonga", "Pacific/Saipan",
-    "Pacific/Tarawa", "Pacific/Wake", "Pacific/Wallis",
+    "Atlantic/Faroe",
+    "Atlantic/Madeira",
+    "Atlantic/South_Georgia",
+    "Atlantic/St_Helena",
+    "Atlantic/Stanley",
+    "Australia/Broken_Hill",
+    "Australia/Eucla",
+    "Australia/Lord_Howe",
+    "Europe/Astrakhan",
+    "Europe/Busingen",
+    "Europe/Guernsey",
+    "Europe/Isle_of_Man",
+    "Europe/Jersey",
+    "Europe/Kirov",
+    "Europe/Mariehamn",
+    "Europe/San_Marino",
+    "Europe/Saratov",
+    "Europe/Simferopol",
+    "Europe/Ulyanovsk",
+    "Europe/Vatican",
+    "Europe/Volgograd",
+    "Indian/Chagos",
+    "Indian/Christmas",
+    "Indian/Cocos",
+    "Indian/Comoro",
+    "Indian/Kerguelen",
+    "Indian/Mahe",
+    "Indian/Mayotte",
+    "Indian/Reunion",
+    "Pacific/Bougainville",
+    "Pacific/Chuuk",
+    "Pacific/Easter",
+    "Pacific/Efate",
+    "Pacific/Fakaofo",
+    "Pacific/Funafuti",
+    "Pacific/Galapagos",
+    "Pacific/Gambier",
+    "Pacific/Guadalcanal",
+    "Pacific/Kanton",
+    "Pacific/Kosrae",
+    "Pacific/Kwajalein",
+    "Pacific/Majuro",
+    "Pacific/Marquesas",
+    "Pacific/Midway",
+    "Pacific/Nauru",
+    "Pacific/Niue",
+    "Pacific/Norfolk",
+    "Pacific/Pago_Pago",
+    "Pacific/Palau",
+    "Pacific/Pitcairn",
+    "Pacific/Pohnpei",
+    "Pacific/Rarotonga",
+    "Pacific/Saipan",
+    "Pacific/Tarawa",
+    "Pacific/Wake",
+    "Pacific/Wallis",
   ]),
 );
 
@@ -305,7 +491,11 @@ export function formatOffsetMinutes(minutes: number): string {
 }
 
 export function parseFixedUTCOffsetMinutes(raw: string): number | null {
-  const cleaned = raw.trim().replace(/\u2212/g, "-").replace(/\s+/g, "").toUpperCase();
+  const cleaned = raw
+    .trim()
+    .replace(/\u2212/g, "-")
+    .replace(/\s+/g, "")
+    .toUpperCase();
   if (
     cleaned === "UTC" ||
     cleaned === "Z" ||
@@ -327,6 +517,27 @@ export function parseFixedUTCOffsetMinutes(raw: string): number | null {
   return total;
 }
 
+const shortOffsetFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const svFormatterCache = new Map<string, Intl.DateTimeFormat>();
+const clockFormatterCache = new Map<string, Intl.DateTimeFormat>();
+let cachedSupportedIANAs: string[] | null = null;
+const catalogBucketCache = new Map<number, TimezoneEntry[]>();
+
+function getCachedFormatter(
+  cache: Map<string, Intl.DateTimeFormat>,
+  locale: string,
+  optsKey: string,
+  options: Intl.DateTimeFormatOptions,
+): Intl.DateTimeFormat {
+  const key = `${locale}|${optsKey}`;
+  let fmt = cache.get(key);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(locale, options);
+    cache.set(key, fmt);
+  }
+  return fmt;
+}
+
 export function getOffsetMinutesAt(tz: string, date = new Date()): number {
   const trimmed = tz.trim();
   if (!trimmed || trimmed.toUpperCase() === "UTC") return 0;
@@ -335,11 +546,12 @@ export function getOffsetMinutesAt(tz: string, date = new Date()): number {
 
   try {
     const resolvedTz = trimmed.toLowerCase() === "local" ? undefined : trimmed;
-    const parts = new Intl.DateTimeFormat("en-US", {
+    const fmt = getCachedFormatter(shortOffsetFormatterCache, "en-US", resolvedTz ?? "__local__", {
       timeZone: resolvedTz,
       timeZoneName: "shortOffset",
       year: "numeric",
-    }).formatToParts(date);
+    });
+    const parts = fmt.formatToParts(date);
     const zoneName = parts.find((p) => p.type === "timeZoneName")?.value ?? "";
     const parsed = parseFixedUTCOffsetMinutes(zoneName);
     if (parsed !== null) return parsed;
@@ -349,7 +561,17 @@ export function getOffsetMinutesAt(tz: string, date = new Date()): number {
 
   try {
     const resolvedTz = trimmed.toLowerCase() === "local" ? undefined : trimmed;
-    const localStr = date.toLocaleString("sv-SE", { timeZone: resolvedTz });
+    const fmt = getCachedFormatter(svFormatterCache, "sv-SE", resolvedTz ?? "__local__", {
+      timeZone: resolvedTz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+    const localStr = fmt.format(date);
     const [dPart, tPart] = localStr.split(" ");
     if (dPart && tPart) {
       const asUTC = Date.parse(`${dPart}T${tPart}Z`);
@@ -385,7 +607,7 @@ export function formatClockInTimezone(
 
   try {
     const resolvedTz = effective.toLowerCase() === "local" ? undefined : effective;
-    const parts = new Intl.DateTimeFormat("en-GB", {
+    const fmt = getCachedFormatter(clockFormatterCache, "en-GB", resolvedTz ?? "__local__", {
       timeZone: resolvedTz,
       year: "numeric",
       month: "2-digit",
@@ -394,7 +616,8 @@ export function formatClockInTimezone(
       minute: "2-digit",
       second: "2-digit",
       hour12: false,
-    }).formatToParts(date);
+    });
+    const parts = fmt.formatToParts(date);
     const get = (t: string) => parts.find((p) => p.type === t)?.value ?? "00";
     const hh = get("hour") === "24" ? "00" : get("hour");
     const mm = get("minute");
@@ -452,21 +675,29 @@ function classifyRegion(iana: string): Exclude<TimezoneRegion, "All"> {
 }
 
 function supportedIANAList(): string[] {
+  if (cachedSupportedIANAs) return cachedSupportedIANAs;
   try {
     const fn = (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf;
     if (typeof fn === "function") {
       const vals = fn("timeZone");
       if (Array.isArray(vals) && vals.length > 0) {
-        return Array.from(new Set([...vals, ...FALLBACK_IANA_ZONES])).sort();
+        cachedSupportedIANAs = Array.from(new Set([...vals, ...FALLBACK_IANA_ZONES])).sort();
+        return cachedSupportedIANAs;
       }
     }
   } catch {
     // Use fallback below
   }
-  return [...FALLBACK_IANA_ZONES].sort();
+  cachedSupportedIANAs = [...FALLBACK_IANA_ZONES].sort();
+  return cachedSupportedIANAs;
 }
 
 export function buildTimezoneCatalog(now = new Date()): TimezoneEntry[] {
+  // Bucket to 15-minute intervals so frequent re-renders / clock ticks reuse the catalog in O(1).
+  const bucket = Math.floor(now.getTime() / (15 * 60_000));
+  const cached = catalogBucketCache.get(bucket);
+  if (cached) return cached;
+
   const entries: TimezoneEntry[] = [];
 
   // 1. Canonical UTC + all 38 fixed UTC offset zones (UTC-12:00 .. UTC+14:00)
@@ -485,13 +716,14 @@ export function buildTimezoneCatalog(now = new Date()): TimezoneEntry[] {
   }
 
   // 2. Host/Server Local option
+  const localOffset = -now.getTimezoneOffset();
   entries.push({
     id: "Local",
     kind: "system",
     region: "Other",
     label: "Local · Server System Timezone",
     countries: "Uses backend host/container OS timezone · 使用后端系统本地时区",
-    offsetMinutes: 0,
+    offsetMinutes: localOffset,
     offsetLabel: "System",
     searchText: "local system host server default 系统 本地 时区".toLowerCase(),
   });
@@ -519,6 +751,10 @@ export function buildTimezoneCatalog(now = new Date()): TimezoneEntry[] {
     });
   }
 
+  if (catalogBucketCache.size > 4) {
+    catalogBucketCache.clear();
+  }
+  catalogBucketCache.set(bucket, entries);
   return entries;
 }
 

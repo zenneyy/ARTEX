@@ -5,25 +5,16 @@ import * as React from "react";
 import { Loader2Icon, RefreshCwIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { BalanceMeter, QuotaMeter } from "@/components/quota-meter";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "@/components/ui/collapsible";
 import { Card, CardContent } from "@/components/ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { BalanceMeter, QuotaMeter } from "@/components/quota-meter";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type { LLMProfile, LLMQuotaTemplateMeta, LLMQuotaView } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -39,7 +30,7 @@ export function formatTokens(n: number): string {
 }
 
 export function formatMoney(v: number, unit?: string): string {
-  const u = (unit || "USD").toUpperCase();
+  const u = (unit ? unit : "USD").toUpperCase();
   if (u === "USD") return `$${v.toFixed(2)}`;
   if (u === "CNY") return `¥${v.toFixed(2)}`;
   return `${v.toFixed(2)} ${u}`;
@@ -79,10 +70,7 @@ export function LLMQuotaCardLine({
   onConfigure: () => void;
 }) {
   const [now, setNow] = React.useState(() => Date.now());
-  React.useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 60_000);
-    return () => clearInterval(t);
-  }, []);
+  usePollingInterval(() => setNow(Date.now()), 60_000);
 
   const snap = quota.snapshot;
   const windows = snap?.windows ?? [];
@@ -150,8 +138,7 @@ export function LLMQuotaCardLine({
       </div>
     );
   } else if (balance) {
-    const amount =
-      typeof balance.remaining === "number" ? formatMoney(balance.remaining, balance.unit) : "余额未知";
+    const amount = typeof balance.remaining === "number" ? formatMoney(balance.remaining, balance.unit) : "余额未知";
     body = (
       <BalanceMeter
         label="账户余额"
@@ -171,18 +158,14 @@ export function LLMQuotaCardLine({
   if (quota.local_5h.tokens > 0) {
     localParts.push(
       `近 5h ${formatTokens(quota.local_5h.tokens)} tok${
-        quota.local_5h.cost_known && quota.local_5h.cost_usd > 0
-          ? ` ≈ ${formatMoney(quota.local_5h.cost_usd)}`
-          : ""
+        quota.local_5h.cost_known && quota.local_5h.cost_usd > 0 ? ` ≈ ${formatMoney(quota.local_5h.cost_usd)}` : ""
       }`,
     );
   }
   if (quota.local_7d.tokens > 0) {
     localParts.push(
       `近 7d ${formatTokens(quota.local_7d.tokens)} tok${
-        quota.local_7d.cost_known && quota.local_7d.cost_usd > 0
-          ? ` ≈ ${formatMoney(quota.local_7d.cost_usd)}`
-          : ""
+        quota.local_7d.cost_known && quota.local_7d.cost_usd > 0 ? ` ≈ ${formatMoney(quota.local_7d.cost_usd)}` : ""
       }`,
     );
   }
@@ -332,9 +315,7 @@ export function LLMQuotaSettings({
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="__auto__">
-                自动识别{derivedLabel ? `（${derivedLabel}）` : "（未识别）"}
-              </SelectItem>
+              <SelectItem value="__auto__">自动识别{derivedLabel ? `（${derivedLabel}）` : "（未识别）"}</SelectItem>
               {templates.map((t) => (
                 <SelectItem key={t.id} value={t.id}>
                   {t.label}
@@ -348,10 +329,9 @@ export function LLMQuotaSettings({
           <Input
             type="number"
             min={0}
-            max={1440}
             className="h-8"
             value={interval}
-            onChange={(e) => setIntervalMinutes(Math.max(0, Math.min(1440, Number(e.target.value) || 0)))}
+            onChange={(e) => setIntervalMinutes(Math.max(0, Math.floor(Number(e.target.value) || 0)))}
           />
         </div>
       </div>
@@ -359,12 +339,7 @@ export function LLMQuotaSettings({
       {meta?.needs_account_id && (
         <div className="grid gap-1.5">
           <Label className="text-xs">{meta.account_id_label || "账号 ID"}</Label>
-          <Input
-            className="h-8"
-            value={accountID}
-            onChange={(e) => setAccountID(e.target.value)}
-            placeholder="必填"
-          />
+          <Input className="h-8" value={accountID} onChange={(e) => setAccountID(e.target.value)} placeholder="必填" />
         </div>
       )}
 
@@ -376,24 +351,20 @@ export function LLMQuotaSettings({
             type="password"
             value={credential}
             onChange={(e) => setCredential(e.target.value)}
-            placeholder={view?.credential_hint ? `已保存 ${view.credential_hint}，留空保持不变` : "粘贴令牌（只存保险库，不回显）"}
+            placeholder={
+              view?.credential_hint ? `已保存 ${view.credential_hint}，留空保持不变` : "粘贴令牌（只存保险库，不回显）"
+            }
           />
           {view?.credential_hint && (
             <label className="flex items-center gap-2 text-muted-foreground text-xs">
-              <input
-                type="checkbox"
-                checked={clearCredential}
-                onChange={(e) => setClearCredential(e.target.checked)}
-              />
+              <input type="checkbox" checked={clearCredential} onChange={(e) => setClearCredential(e.target.checked)} />
               清除已保存的令牌
             </label>
           )}
         </div>
       )}
 
-      {view?.status === "error" && view.error && (
-        <div className="text-destructive text-xs">最近错误：{view.error}</div>
-      )}
+      {view?.status === "error" && view.error && <div className="text-destructive text-xs">最近错误：{view.error}</div>}
       {view?.fetched_at && (
         <div className="text-muted-foreground text-xs">最近查询：{new Date(view.fetched_at).toLocaleString()}</div>
       )}
@@ -531,7 +502,11 @@ export function LLMQuotaPanel({
                 )}
                 <Collapsible open={!!expanded[p.id]} onOpenChange={(v) => setExpanded((s) => ({ ...s, [p.id]: v }))}>
                   <CollapsibleTrigger asChild>
-                    <Button size="sm" variant="ghost" className="h-7 w-full justify-center text-muted-foreground text-xs">
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-7 w-full justify-center text-muted-foreground text-xs"
+                    >
                       {expanded[p.id] ? "收起设置" : "额度设置"}
                     </Button>
                   </CollapsibleTrigger>

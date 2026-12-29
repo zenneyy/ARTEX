@@ -5,13 +5,23 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BotIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon, RotateCcwIcon, SlidersHorizontalIcon } from "lucide-react";
+import {
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BotIcon,
+  BrainIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  PauseIcon,
+  PlayIcon,
+  RotateCcwIcon,
+  SlidersHorizontalIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { Badge } from "@/components/ui/badge";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -23,7 +33,10 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
   Popover,
@@ -40,22 +53,25 @@ import { Slider } from "@/components/ui/slider";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import {
   CAPABILITY_LEVEL_FINITE_MAX,
   CAPABILITY_LEVEL_UNLIMITED,
+  type CapabilityOverrides,
   capabilityLevelBadgeLabel,
   capabilityTierLabel,
+  DEFAULT_STEALTH_PRESETS,
+  normalizeGlobalCapabilityLevel,
   normalizeTaskCapabilityLevel,
   resolveCapabilityProfile,
   type TaskStealthOverride,
 } from "@/lib/capability";
 import type { LLMProfile, Task, TaskBrowserPendingChallenge } from "@/lib/types";
 
-import { PlanReviewSheet } from "./plan-review-sheet";
+import { AndroidLiveTab } from "./_tabs/android-live-tab";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
-import { AndroidLiveTab } from "./_tabs/android-live-tab";
 import { ComputerTab } from "./_tabs/computer-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
 import { CRSTab } from "./_tabs/crs-tab";
@@ -67,6 +83,7 @@ import { PatchVersionTab } from "./_tabs/patch-version-tab";
 import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
+import { PlanReviewSheet } from "./plan-review-sheet";
 
 const TABS = [
   { value: "sessions", label: "会话" },
@@ -232,22 +249,70 @@ function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () 
     if (lvl === CAPABILITY_LEVEL_UNLIMITED) return "unlimited";
     return "slider";
   };
-  const [capChoice, setCapChoice] = React.useState<"inherit" | "slider" | "finite_max" | "unlimited">(() => deriveChoice(task.capability_level));
+  const [capChoice, setCapChoice] = React.useState<"inherit" | "slider" | "finite_max" | "unlimited">(() =>
+    deriveChoice(task.capability_level),
+  );
   const [sliderLvl, setSliderLvl] = React.useState<number>(
-    task.capability_level && task.capability_level > 0 && task.capability_level <= 20 ? task.capability_level : 20,
+    task.capability_level && task.capability_level > 0 && task.capability_level <= 22 ? task.capability_level : 20,
   );
   const [stealth, setStealth] = React.useState<TaskStealthOverride>(
-    (task.stealth_mode && ["off", "balanced", "strict"].includes(task.stealth_mode) ? task.stealth_mode : "inherit") as TaskStealthOverride,
+    (task.stealth_mode && ["off", "balanced", "strict"].includes(task.stealth_mode)
+      ? task.stealth_mode
+      : "inherit") as TaskStealthOverride,
   );
+  const [stealthMaxConcurrent, setStealthMaxConcurrent] = React.useState("");
+  const [stealthMaxRps, setStealthMaxRps] = React.useState("");
+  const [stealthJitterPct, setStealthJitterPct] = React.useState("");
+  const [stealthBackoffMinMs, setStealthBackoffMinMs] = React.useState("");
+  const [stealthBackoffMaxMs, setStealthBackoffMaxMs] = React.useState("");
+  const [stealthSuppressBrute, setStealthSuppressBrute] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+
+  const hydrateStealthFromTask = React.useCallback((mode: TaskStealthOverride, ov?: CapabilityOverrides | null) => {
+    const preset = mode === "balanced" || mode === "strict" ? DEFAULT_STEALTH_PRESETS[mode] : null;
+    setStealthMaxConcurrent(
+      ov?.stealth_max_concurrent !== undefined
+        ? String(ov.stealth_max_concurrent)
+        : preset
+          ? String(preset.max_concurrent)
+          : "",
+    );
+    setStealthMaxRps(
+      ov?.stealth_max_rps !== undefined ? String(ov.stealth_max_rps) : preset ? String(preset.max_rps) : "",
+    );
+    setStealthJitterPct(
+      ov?.stealth_jitter_pct !== undefined ? String(ov.stealth_jitter_pct) : preset ? String(preset.jitter_pct) : "",
+    );
+    setStealthBackoffMinMs(
+      ov?.stealth_backoff_min_ms !== undefined
+        ? String(ov.stealth_backoff_min_ms)
+        : preset
+          ? String(preset.backoff_min_ms)
+          : "",
+    );
+    setStealthBackoffMaxMs(
+      ov?.stealth_backoff_max_ms !== undefined
+        ? String(ov.stealth_backoff_max_ms)
+        : preset
+          ? String(preset.backoff_max_ms)
+          : "",
+    );
+    setStealthSuppressBrute(
+      ov?.stealth_suppress_brute !== undefined ? ov.stealth_suppress_brute : preset ? preset.suppress_brute : false,
+    );
+  }, []);
 
   const handleOpenChange = (next: boolean) => {
     if (next) {
       setCapChoice(deriveChoice(task.capability_level));
-      setSliderLvl(task.capability_level && task.capability_level > 0 && task.capability_level <= 20 ? task.capability_level : 20);
-      setStealth(
-        (task.stealth_mode && ["off", "balanced", "strict"].includes(task.stealth_mode) ? task.stealth_mode : "inherit") as TaskStealthOverride,
+      setSliderLvl(
+        task.capability_level && task.capability_level > 0 && task.capability_level <= 22 ? task.capability_level : 20,
       );
+      const st = (
+        task.stealth_mode && ["off", "balanced", "strict"].includes(task.stealth_mode) ? task.stealth_mode : "inherit"
+      ) as TaskStealthOverride;
+      setStealth(st);
+      hydrateStealthFromTask(st, task.capability_overrides);
     }
     setOpen(next);
   };
@@ -263,9 +328,28 @@ function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () 
             : capChoice === "unlimited"
               ? CAPABILITY_LEVEL_UNLIMITED
               : normalizeTaskCapabilityLevel(sliderLvl);
+      const nextOverrides: CapabilityOverrides = { ...(task.capability_overrides ?? {}) };
+      if (stealth !== "inherit" && stealth !== "off") {
+        if (stealthMaxConcurrent.trim() !== "")
+          nextOverrides.stealth_max_concurrent = Math.max(0, Math.round(Number(stealthMaxConcurrent) || 0));
+        else delete nextOverrides.stealth_max_concurrent;
+        if (stealthMaxRps.trim() !== "") nextOverrides.stealth_max_rps = Math.max(0, Number(stealthMaxRps) || 0);
+        else delete nextOverrides.stealth_max_rps;
+        if (stealthJitterPct.trim() !== "")
+          nextOverrides.stealth_jitter_pct = Math.max(0, Math.min(100, Math.round(Number(stealthJitterPct) || 0)));
+        else delete nextOverrides.stealth_jitter_pct;
+        if (stealthBackoffMinMs.trim() !== "")
+          nextOverrides.stealth_backoff_min_ms = Math.max(0, Math.round(Number(stealthBackoffMinMs) || 0));
+        else delete nextOverrides.stealth_backoff_min_ms;
+        if (stealthBackoffMaxMs.trim() !== "")
+          nextOverrides.stealth_backoff_max_ms = Math.max(0, Math.round(Number(stealthBackoffMaxMs) || 0));
+        else delete nextOverrides.stealth_backoff_max_ms;
+        nextOverrides.stealth_suppress_brute = stealthSuppressBrute;
+      }
       await api.updateTaskCapability(task.id, {
         capability_level: nextLevel,
         stealth_mode: stealth,
+        capability_overrides: Object.keys(nextOverrides).length > 0 ? nextOverrides : null,
       });
       toast.success("任务能力等级与潜行模式已实时更新");
       setOpen(false);
@@ -307,32 +391,58 @@ function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () 
         </PopoverHeader>
         <div className="space-y-2">
           <Label className="text-xs">能力档位</Label>
-          <Select value={capChoice} onValueChange={(v) => setCapChoice(v as "inherit" | "slider" | "finite_max" | "unlimited")}>
+          <Select
+            value={capChoice}
+            onValueChange={(v) => setCapChoice(v as "inherit" | "slider" | "finite_max" | "unlimited")}
+          >
             <SelectTrigger className="h-8 text-xs">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="inherit">继承全局配置</SelectItem>
-              <SelectItem value="slider">自定义等级（1–20 滑块）</SelectItem>
+              <SelectItem value="slider">自定义等级（1–22 数值 / 滑块）</SelectItem>
               <SelectItem value="finite_max">Lv.21 · Finite Max（超高上限 + 防护）</SelectItem>
               <SelectItem value="unlimited">Lv.22 · ∞ Unlimited（无限制收敛 + 双平面防护）</SelectItem>
             </SelectContent>
           </Select>
           {capChoice === "slider" && (
             <div className="space-y-1.5 pt-1">
-              <div className="flex justify-between text-xs">
+              <div className="flex items-center justify-between gap-2 text-xs">
                 <span>等级</span>
-                <span className="font-mono text-muted-foreground">
-                  Lv.{sliderLvl} · {capabilityTierLabel(resolveCapabilityProfile(sliderLvl).tier)}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-muted-foreground">
+                    {capabilityTierLabel(resolveCapabilityProfile(sliderLvl).tier)}
+                  </span>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={22}
+                    className="h-7 w-16 font-mono text-xs"
+                    value={sliderLvl}
+                    onChange={(e) => setSliderLvl(normalizeGlobalCapabilityLevel(Number(e.target.value) || 20))}
+                  />
+                </div>
               </div>
-              <Slider min={1} max={20} step={1} value={[sliderLvl]} onValueChange={(v) => setSliderLvl(v[0] ?? 20)} />
+              <Slider
+                min={1}
+                max={22}
+                step={1}
+                value={[sliderLvl]}
+                onValueChange={(v) => setSliderLvl(normalizeGlobalCapabilityLevel(v[0] ?? 20))}
+              />
             </div>
           )}
         </div>
         <div className="space-y-1.5">
           <Label className="text-xs">Stealth Mode</Label>
-          <Select value={stealth} onValueChange={(v) => setStealth(v as TaskStealthOverride)}>
+          <Select
+            value={stealth}
+            onValueChange={(v) => {
+              const next = v as TaskStealthOverride;
+              setStealth(next);
+              hydrateStealthFromTask(next, task.capability_overrides);
+            }}
+          >
             <SelectTrigger className="h-8 text-xs">
               <SelectValue />
             </SelectTrigger>
@@ -343,6 +453,56 @@ function TaskCapabilityControl({ task, onUpdated }: { task: Task; onUpdated: () 
               <SelectItem value="strict">Strict（0.5 RPS 低噪）</SelectItem>
             </SelectContent>
           </Select>
+          {stealth !== "inherit" && stealth !== "off" && (
+            <div className="grid grid-cols-2 gap-1.5 rounded border bg-muted/20 p-2 text-xs">
+              <Input
+                type="number"
+                min={0}
+                className="h-7 text-xs"
+                value={stealthMaxConcurrent}
+                onChange={(e) => setStealthMaxConcurrent(e.target.value)}
+                placeholder="并发 (0=不限)"
+              />
+              <Input
+                type="number"
+                min={0}
+                step="0.1"
+                className="h-7 text-xs"
+                value={stealthMaxRps}
+                onChange={(e) => setStealthMaxRps(e.target.value)}
+                placeholder="RPS (0=不限)"
+              />
+              <Input
+                type="number"
+                min={0}
+                max={100}
+                className="h-7 text-xs"
+                value={stealthJitterPct}
+                onChange={(e) => setStealthJitterPct(e.target.value)}
+                placeholder="抖动 %"
+              />
+              <Input
+                type="number"
+                min={0}
+                className="h-7 text-xs"
+                value={stealthBackoffMinMs}
+                onChange={(e) => setStealthBackoffMinMs(e.target.value)}
+                placeholder="最小退避 ms"
+              />
+              <Input
+                type="number"
+                min={0}
+                className="h-7 text-xs"
+                value={stealthBackoffMaxMs}
+                onChange={(e) => setStealthBackoffMaxMs(e.target.value)}
+                placeholder="最大退避 ms"
+              />
+              <label className="flex items-center gap-1.5 text-[11px]">
+                <Checkbox checked={stealthSuppressBrute} onCheckedChange={(c) => setStealthSuppressBrute(!!c)} />
+                抑制爆破
+              </label>
+            </div>
+          )}
         </div>
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>
@@ -396,41 +556,31 @@ function TaskDetailInner() {
   // 任务返回的是 200 空列表（不是 404），它自己永远发现不了任务没了。
   // 做成 state 后，任务轮询一旦确认缺失，另一个 effect 立即重建并停掉。
   const [taskMissing, setTaskMissing] = React.useState(false);
+  const taskIsTerminal = task ? ["done", "failed", "timeout"].includes(task.status) : false;
 
-  React.useEffect(() => {
-    if (taskMissing) return;
-    let alive = true;
-    const loadPending = () => {
+  const loadPending = React.useCallback(async () => {
+    if (taskMissing || taskIsTerminal) return;
+    await Promise.all([
       api
         .interceptTask(id)
         .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
+          setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
         })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
+        .catch(() => {}),
       api
         .taskComputerState(id)
         .then((st) => {
-          if (alive) setPendingChallenge(st.pending_challenge ?? null);
+          setPendingChallenge(st.pending_challenge ?? null);
         })
-        .catch(() => {
-          // Polling is best-effort; ignore transient errors.
-        });
-    };
-    void loadPending();
-    const t = setInterval(loadPending, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [id, taskMissing]);
+        .catch(() => {}),
+    ]);
+  }, [id, taskMissing, taskIsTerminal]);
+
+  usePollingInterval(loadPending, !taskMissing && !taskIsTerminal ? 5000 : null, { immediate: true });
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
     if (taskLoadInFlight.current === id) return;
-    // 任务已确认不存在 → 不再拉。taskMissing 进依赖后，这个 useCallback 会重建，
-    // 上面的 effect 也会随之重建（用的是新的 load），轮询就此停下。
     if (taskMissing) return;
     taskLoadInFlight.current = id;
     Promise.all([api.task(id), api.stats(id).catch(() => null)])
@@ -454,10 +604,8 @@ function TaskDetailInner() {
       .catch((err: unknown) => {
         const status = (err as { status?: number } | null)?.status;
         if (status === 404) {
-          // 任务真的不在了：停轮询，UI 显示「已被删除」。
           setTaskMissing(true);
         }
-        // 其他错误（含 5xx/网络）保留上一次渲染状态，下一轮继续试。
       })
       .finally(() => {
         if (taskLoadInFlight.current === id) {
@@ -466,11 +614,12 @@ function TaskDetailInner() {
         }
       });
   }, [id, taskMissing]);
+
   React.useEffect(() => {
     load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
   }, [load]);
+
+  usePollingInterval(load, !taskMissing && !taskIsTerminal ? 5000 : null);
 
   const [autopilot, setAutopilot] = React.useState(false);
   const [togglingAutopilot, setTogglingAutopilot] = React.useState(false);
@@ -525,9 +674,7 @@ function TaskDetailInner() {
     setRestarting(true);
     try {
       const result = await api.restartTask(task.id);
-      toast.success(
-        `任务已重新启动${result.reset_intents > 0 ? `，${result.reset_intents} 条残留意图已重置` : ""}`,
-      );
+      toast.success(`任务已重新启动${result.reset_intents > 0 ? `，${result.reset_intents} 条残留意图已重置` : ""}`);
       setRestartOpen(false);
       load();
     } catch (e) {
@@ -644,31 +791,32 @@ function TaskDetailInner() {
           <span className="hidden items-center gap-1 md:inline-flex">
             <TaskCapabilityControl task={task} onUpdated={load} />
           </span>
-          <span className="hidden sm:inline-flex">{canArchive ? (
-            <AlertDialog>
-              <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
-                  <AlertDialogDescription>
-                    任务图谱、关联记录、独占资产与流量、工作文件和 LLM
-                    历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel>取消</AlertDialogCancel>
-                  <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
-          ) : (
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <span className="inline-flex">{archiveTrigger}</span>
-              </TooltipTrigger>
-              <TooltipContent>{archiveDisabledReason}</TooltipContent>
-            </Tooltip>
-          )}
+          <span className="hidden sm:inline-flex">
+            {canArchive ? (
+              <AlertDialog>
+                <AlertDialogTrigger asChild>{archiveTrigger}</AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>归档任务 #{task.id}？</AlertDialogTitle>
+                    <AlertDialogDescription>
+                      任务图谱、关联记录、独占资产与流量、工作文件和 LLM
+                      历史将压缩到冷存储。归档完成后可在任务列表的“已归档”页还原。
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>取消</AlertDialogCancel>
+                    <AlertDialogAction onClick={() => void archiveTask()}>确认归档</AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <span className="inline-flex">{archiveTrigger}</span>
+                </TooltipTrigger>
+                <TooltipContent>{archiveDisabledReason}</TooltipContent>
+              </Tooltip>
+            )}
           </span>
           <Button
             size="sm"

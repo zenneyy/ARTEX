@@ -57,10 +57,12 @@ const task: Record<string, StatusMeta> = {
 };
 
 const severity: Record<string, StatusMeta> = {
+  exceptional: { label: "极危", tone: "rose" },
   critical: { label: "严重", tone: "rose" },
   high: { label: "高危", tone: "red" },
   medium: { label: "中危", tone: "amber" },
   low: { label: "低危", tone: "slate" },
+  info: { label: "信息", tone: "blue" },
 };
 
 const finding: Record<string, StatusMeta> = {

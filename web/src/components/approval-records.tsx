@@ -15,15 +15,18 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-import { TablePagination } from "@/components/table-pagination";import { Alert, AlertDescription } from "@/components/ui/alert";
+import { TablePagination } from "@/components/table-pagination";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import { listenMedia } from "@/lib/media-query";
 import type {
@@ -34,7 +37,7 @@ import type {
   InterceptPending,
   InterceptReviewInput,
 } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 
 function fmtTime(value?: string) {
   if (!value) return "—";
@@ -131,10 +134,9 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
 
 function CodeBlock({ label, text, truncated = false }: { label: string; text: string; truncated?: boolean }) {
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       toast.success("已复制");
-    } catch {
+    } else {
       toast.error("复制失败，请手动选择内容复制");
     }
   }
@@ -541,16 +543,24 @@ function ApprovalTable({
   decide,
   revision,
   label,
+  selectedIds,
+  onToggleSelected,
+  onToggleAll,
 }: {
   rows: InterceptApprovalRow[];
   busy: boolean;
   decide: Decide;
   revision: number;
   label: string;
+  selectedIds?: Set<number>;
+  onToggleSelected?: (id: number, checked: boolean) => void;
+  onToggleAll?: (checked: boolean) => void;
 }) {
   const [expanded, setExpanded] = React.useState<Set<number>>(() => new Set());
-  const columns = React.useSyncExternalStore(subscribeColumns, visibleColumnCount, serverColumnCount);
+  const columns =
+    React.useSyncExternalStore(subscribeColumns, visibleColumnCount, serverColumnCount) + (selectedIds ? 1 : 0);
   const prefix = React.useId();
+  const allSelected = Boolean(selectedIds && rows.length > 0 && rows.every((r) => selectedIds.has(r.id)));
   function toggle(id: number) {
     setExpanded((prev) => {
       const next = new Set(prev);
@@ -563,6 +573,16 @@ function ApprovalTable({
     <Table className="table-fixed" aria-label={label}>
       <TableHeader>
         <TableRow>
+          {selectedIds ? (
+            <TableHead className="w-10">
+              <Checkbox
+                aria-label="全选待处理审批"
+                checked={allSelected}
+                disabled={busy || rows.length === 0}
+                onCheckedChange={(checked) => onToggleAll?.(checked === true)}
+              />
+            </TableHead>
+          ) : null}
           <TableHead className="w-10">
             <span className="sr-only">展开详情</span>
           </TableHead>
@@ -587,6 +607,16 @@ function ApprovalTable({
                 className="cursor-pointer"
                 onClick={() => toggle(row.id)}
               >
+                {selectedIds ? (
+                  <TableCell onClick={(e) => e.stopPropagation()}>
+                    <Checkbox
+                      aria-label={`选择审批 #${row.id}`}
+                      checked={selectedIds.has(row.id)}
+                      disabled={busy}
+                      onCheckedChange={(checked) => onToggleSelected?.(row.id, checked === true)}
+                    />
+                  </TableCell>
+                ) : null}
                 <TableCell>
                   <Button
                     variant="ghost"
@@ -661,6 +691,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const [error, setError] = React.useState("");
   const [pendingError, setPendingError] = React.useState("");
   const [deciding, setDeciding] = React.useState(false);
+  const [selectedPendingIds, setSelectedPendingIds] = React.useState<Set<number>>(() => new Set());
   const [revision, setRevision] = React.useState(0);
   const request = React.useRef(0);
   const decisionLock = React.useRef(false);
@@ -683,7 +714,9 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
         // filter. Older requests must remain actionable even when newer decisions
         // fill the page or a filter would hide them.
         const [history, pending] = await Promise.allSettled([
-          taskId ? api.interceptTaskPage(taskId, page, pageSize, filter) : api.interceptHistoryPage(page, pageSize, filter),
+          taskId
+            ? api.interceptTaskPage(taskId, page, pageSize, filter)
+            : api.interceptHistoryPage(page, pageSize, filter),
           api.interceptPending(),
         ]);
         if (id !== request.current) return;
@@ -716,13 +749,12 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   latestLoad.current = load;
 
   React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 5000);
     return () => {
       request.current++;
-      clearInterval(timer);
     };
   }, [load]);
+
+  usePollingInterval(() => load(), 5000, { immediate: true });
 
   const changePageSize = (next: number) => {
     setPageSize(next);
@@ -767,6 +799,45 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     }
   };
 
+  const decideBatch = async (ids: number[], decision: "allowed" | "denied") => {
+    if (decisionLock.current || ids.length === 0) return;
+    decisionLock.current = true;
+    setDeciding(true);
+    try {
+      const results = await Promise.allSettled(ids.map((id) => api.interceptDecide(id, decision)));
+      request.current++;
+      const okIds = new Set<number>();
+      let failed = 0;
+      results.forEach((res, idx) => {
+        if (res.status === "fulfilled") okIds.add(ids[idx]);
+        else failed++;
+      });
+      if (okIds.size > 0) {
+        setRows((prev) =>
+          prev.map((row) =>
+            okIds.has(row.id) ? { ...row, status: decision, decided_at: new Date().toISOString() } : row,
+          ),
+        );
+        setPendingRows((prev) => prev.filter((row) => !okIds.has(row.id)));
+        setSelectedPendingIds((prev) => {
+          const next = new Set(prev);
+          for (const id of okIds) next.delete(id);
+          return next;
+        });
+        setRevision((v) => v + 1);
+      }
+      if (failed > 0) {
+        toast.warning(`批量${decision === "allowed" ? "允许" : "拒绝"}完成：成功 ${okIds.size} 条，失败 ${failed} 条`);
+      } else {
+        toast.success(`已批量${decision === "allowed" ? "允许" : "拒绝"} ${okIds.size} 条`);
+      }
+      await latestLoad.current(true);
+    } finally {
+      decisionLock.current = false;
+      setDeciding(false);
+    }
+  };
+
   const historyById = new Map(rows.map((row) => [row.id, row]));
   const pending: InterceptApprovalRow[] = pendingRows
     .filter((row) => !taskId || row.task_id === taskId)
@@ -777,6 +848,11 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       ...historyById.get(row.id),
       ...row,
     }));
+  const pendingIdSet = React.useMemo(() => new Set(pending.map((p) => p.id)), [pending]);
+  const activeSelectedPendingIds = React.useMemo(
+    () => [...selectedPendingIds].filter((id) => pendingIdSet.has(id)),
+    [selectedPendingIds, pendingIdSet],
+  );
   const title = "拦截审批"; // 三处入口（侧栏/任务 tab/会话内嵌）统一一个名字，别让用户建两个心智
   return (
     <div className="flex min-w-0 flex-col gap-5">
@@ -860,11 +936,50 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       ) : null}
       {pending.length ? (
         <section className="overflow-hidden rounded-xl border">
-          <div className="flex items-center gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
-            <ShieldAlertIcon className="size-4" />
-            待处理（{pending.length}）<span className="text-muted-foreground text-xs">展开后允许或拒绝</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
+            <div className="flex items-center gap-2">
+              <ShieldAlertIcon className="size-4" />
+              待处理（{pending.length}）
+              <span className="text-muted-foreground text-xs">勾选批量裁决或展开单条处理</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={deciding || activeSelectedPendingIds.length === 0}
+                onClick={() => void decideBatch(activeSelectedPendingIds, "allowed")}
+              >
+                <CheckIcon className="size-3" />
+                批量允许{activeSelectedPendingIds.length > 0 ? ` (${activeSelectedPendingIds.length})` : ""}
+              </Button>
+              <Button
+                size="xs"
+                variant="destructive"
+                disabled={deciding || activeSelectedPendingIds.length === 0}
+                onClick={() => void decideBatch(activeSelectedPendingIds, "denied")}
+              >
+                <XIcon className="size-3" />
+                批量拒绝{activeSelectedPendingIds.length > 0 ? ` (${activeSelectedPendingIds.length})` : ""}
+              </Button>
+            </div>
           </div>
-          <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="待处理审批" />
+          <ApprovalTable
+            rows={pending}
+            busy={deciding}
+            decide={decide}
+            revision={revision}
+            label="待处理审批"
+            selectedIds={selectedPendingIds}
+            onToggleSelected={(id, checked) =>
+              setSelectedPendingIds((prev) => {
+                const next = new Set(prev);
+                if (checked) next.add(id);
+                else next.delete(id);
+                return next;
+              })
+            }
+            onToggleAll={(checked) => setSelectedPendingIds(checked ? new Set(pending.map((p) => p.id)) : new Set())}
+          />
         </section>
       ) : null}
       <section className="overflow-hidden rounded-xl border">

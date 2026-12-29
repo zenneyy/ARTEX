@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import dynamic from "next/dynamic";
 import Link from "next/link";
 
 import {
@@ -14,13 +15,13 @@ import {
   TargetIcon,
   ZapIcon,
 } from "lucide-react";
-import { Bar, BarChart, CartesianGrid, XAxis, YAxis } from "recharts";
 
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, } from "@/components/ui/card";
-import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
+import { Card, CardContent, CardHeader } from "@/components/ui/card";
+import type { ChartConfig } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type {
   Activity,
@@ -49,6 +50,67 @@ const dailyTrendConfig = {
   output: { label: "输出", color: "hsl(263 70% 60%)" },
   cacheRead: { label: "缓存读", color: "hsl(160 60% 45%)" },
 } satisfies ChartConfig;
+
+interface DailyTokenPoint {
+  date: string;
+  input: number;
+  output: number;
+  cacheRead: number;
+}
+
+const DashboardTokenTrendChart = dynamic(
+  async () => {
+    const [{ Bar, BarChart, CartesianGrid, XAxis, YAxis }, { ChartContainer, ChartTooltip, ChartTooltipContent }] =
+      await Promise.all([import("recharts"), import("@/components/ui/chart")]);
+    return function TokenTrendChart({ data }: { data: DailyTokenPoint[] }) {
+      return (
+        <ChartContainer config={dailyTrendConfig} className="h-[200px] w-full">
+          <BarChart data={data} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} maxBarSize={40}>
+            <CartesianGrid vertical={false} />
+            <XAxis
+              dataKey="date"
+              tickLine={false}
+              axisLine={false}
+              tick={{ fontSize: 10 }}
+              tickMargin={6}
+              interval="preserveStartEnd"
+            />
+            <YAxis
+              tickFormatter={(v) => fmtTokens(Number(v))}
+              tickLine={false}
+              axisLine={false}
+              tick={{ fontSize: 10 }}
+              width={44}
+            />
+            <ChartTooltip
+              cursor={false}
+              content={
+                <ChartTooltipContent
+                  indicator="line"
+                  formatter={(value, name) => (
+                    <div className="flex w-full items-center justify-between gap-4">
+                      <span>
+                        {(dailyTrendConfig as Record<string, { label: string }>)[String(name)]?.label ?? String(name)}
+                      </span>
+                      <span className="font-mono font-semibold tabular-nums">{fmtTokens(Number(value))}</span>
+                    </div>
+                  )}
+                />
+              }
+            />
+            <Bar dataKey="input" stackId="1" fill="var(--color-input)" radius={[0, 0, 0, 0]} />
+            <Bar dataKey="output" stackId="1" fill="var(--color-output)" radius={[0, 0, 0, 0]} />
+            <Bar dataKey="cacheRead" stackId="1" fill="var(--color-cacheRead)" radius={[4, 4, 0, 0]} />
+          </BarChart>
+        </ChartContainer>
+      );
+    };
+  },
+  {
+    ssr: false,
+    loading: () => <div className="h-[200px] w-full animate-pulse rounded-lg border bg-muted/10" />,
+  },
+);
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -146,119 +208,89 @@ export default function DashboardPage() {
   const [usageStats, setUsageStats] = React.useState<UsageStats | null>(null);
   const [assetCounts, setAssetCounts] = React.useState<Record<string, number>>({});
   const [traffic, setTraffic] = React.useState<TrafficExchange[]>([]);
+  const [trafficCount, setTrafficCount] = React.useState<number | null>(null);
+  const [trafficStatusCounts, setTrafficStatusCounts] = React.useState<Record<string, number> | null>(null);
   const [_agents, setAgents] = React.useState<Agent[]>([]);
   const [_mcpServers, setMcpServers] = React.useState<MCPServer[]>([]);
   const [_skills, setSkills] = React.useState<SkillItem[]>([]);
   const [tools, setTools] = React.useState<Tool[]>([]);
   const [llmProfiles, setLLMProfiles] = React.useState<LLMProfile[]>([]);
+  const tasksSignatureRef = React.useRef("");
 
   // The task list is the most expensive dashboard source. Poll it independently
   // so a large history cannot hold back every other dashboard panel.
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    let signature = "";
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const tr = await api.tasks();
-        if (!alive) return;
-        const nextSignature = JSON.stringify(tr.tasks);
-        if (nextSignature !== signature) {
-          signature = nextSignature;
-          setTasks(tr.tasks);
-        }
-      } catch {
-        /* transient errors — next poll retries */
-      } finally {
-        loading = false;
+  const loadTasks = React.useCallback(async () => {
+    try {
+      const tr = await api.tasks();
+      const nextSignature = JSON.stringify(tr.tasks);
+      if (nextSignature !== tasksSignatureRef.current) {
+        tasksSignatureRef.current = nextSignature;
+        setTasks(tr.tasks);
       }
-    };
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+    } catch {
+      /* transient errors — next poll retries */
+    }
   }, []);
+
+  usePollingInterval(loadTasks, 5000, { immediate: true });
 
   // The remaining fast sources stay batched so one poll causes a single render.
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [findingsPage, fstats, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
-          api.findingsPage({ page: 1, pageSize: 8, sort: "time" }),
-          api.findingStats(),
-          api.stats(),
-          api.settings(),
-          api.interceptPending(),
-          api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
-          api.conversationTokens(),
-        ]);
-        if (!alive) return;
-        setFindings(findingsPage.items);
-        setFindingStatsData(fstats);
-        setStats(stats);
-        setSettings(settings);
-        setPending(pending);
-        setActivity(activity.items);
-        setTokens(tokens.total ?? null);
-        setConvTokens(conversationTokens);
-      } catch {
-        // Preserve stale data and retry on the next interval.
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+  const loadFastSources = React.useCallback(async () => {
+    try {
+      const [findingsPage, fstats, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
+        api.findingsPage({ page: 1, pageSize: 8, sort: "time" }),
+        api.findingStats(),
+        api.stats(),
+        api.settings(),
+        api.interceptPending(),
+        api.activity(undefined, { limit: 30 }),
+        api.tokenStats(),
+        api.conversationTokens(),
+      ]);
+      setFindings(findingsPage.items);
+      setFindingStatsData(fstats);
+      setStats(stats);
+      setSettings(settings);
+      setPending(pending);
+      setActivity(activity.items);
+      setTokens(tokens.total ?? null);
+      setConvTokens(conversationTokens);
+    } catch {
+      // Preserve stale data and retry on the next interval.
+    }
   }, []);
 
+  usePollingInterval(loadFastSources, 5000, { immediate: true });
+
   // slow poll: traffic, assets, system-static (every 15s)
-  React.useEffect(() => {
-    let alive = true;
-    const load = async () => {
-      try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
-          api.traffic(0, 50),
-          api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
-          api.usageStats(365),
-        ]);
-        if (!alive) return;
-        setTraffic(traf.exchanges ?? []);
-        setAssetCounts(counts ?? {});
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
-        setLLMProfiles(profileList);
-        setUsageStats(usage);
-      } catch {
-        /* transient errors */
-      }
-    };
-    void load();
-    const t = setInterval(load, 15000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const loadSlowSources = React.useCallback(async () => {
+    try {
+      const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
+        api.traffic(0, 50),
+        api.assetCounts(),
+        api.agents(),
+        api.mcpServers(),
+        api.skills(),
+        api.tools(),
+        api.llmProfiles(),
+        api.usageStats(365),
+      ]);
+      setTraffic(traf.exchanges ?? []);
+      setTrafficCount(typeof traf.count === "number" ? traf.count : (traf.total ?? traf.exchanges?.length ?? 0));
+      setTrafficStatusCounts(traf.status_counts ?? null);
+      setAssetCounts(counts ?? {});
+      setAgents(agentList);
+      setMcpServers(mcpList);
+      setSkills(skillList);
+      setTools(toolList);
+      setLLMProfiles(profileList);
+      setUsageStats(usage);
+    } catch {
+      /* transient errors */
+    }
   }, []);
+
+  usePollingInterval(loadSlowSources, 15000, { immediate: true });
 
   // ── derived ───────────────────────────────────────────────────────────────
 
@@ -312,17 +344,28 @@ export default function DashboardPage() {
 
   const assetMax = assetByType[0]?.[1] ?? 1;
 
-  // traffic status code breakdown
+  // traffic status code breakdown — prefer backend full-corpus status_counts over top-50 sample
   const trafficByCodes = React.useMemo(() => {
     const m: Record<number, number> = {};
-    for (const e of traffic) {
-      const bucket = Math.floor(e.status / 100) * 100;
-      m[bucket] = (m[bucket] ?? 0) + 1;
+    if (trafficStatusCounts && Object.keys(trafficStatusCounts).length > 0) {
+      for (const [k, count] of Object.entries(trafficStatusCounts)) {
+        if (!count || count <= 0) continue;
+        const match = /^([1-5])/.exec(k.trim());
+        const bucket = match ? Number(match[1]) * 100 : Number(k);
+        if (Number.isFinite(bucket) && bucket > 0) {
+          m[bucket] = (m[bucket] ?? 0) + count;
+        }
+      }
+    } else {
+      for (const e of traffic) {
+        const bucket = Math.floor(e.status / 100) * 100;
+        m[bucket] = (m[bucket] ?? 0) + 1;
+      }
     }
     return Object.entries(m)
       .sort(([a], [b]) => Number(a) - Number(b))
       .map(([code, n]) => ({ code: Number(code), n }));
-  }, [traffic]);
+  }, [traffic, trafficStatusCounts]);
 
   const trafficMax = Math.max(...trafficByCodes.map((x) => x.n), 1);
   const recentTraffic = [...traffic].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 5);
@@ -336,8 +379,23 @@ export default function DashboardPage() {
   // tasks whose llm_profile_id is null/undefined used the active default profile
   const defaultProfileId = activeProfile ? Number(activeProfile.id) : null;
 
-  // 数据源开关：旧版 = activity（task.tokens + 会话），新版 = llm_usage 计量账本。
-  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("old");
+  // 数据源开关：旧版 = activity（task.tokens + 会话），新版 = llm_usage 计量账本。默认优先使用新版。
+  const [tokenVersion, setTokenVersion] = React.useState<"old" | "new">("new");
+  React.useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem("artex.dashboard.tokenVersion");
+      if (saved === "old" || saved === "new") setTokenVersion(saved);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+  React.useEffect(() => {
+    try {
+      window.localStorage.setItem("artex.dashboard.tokenVersion", tokenVersion);
+    } catch {
+      // ignore storage errors
+    }
+  }, [tokenVersion]);
   // selected profile tab: "all" = 全部; number = specific profile id
   const [tokenTab, setTokenTab] = React.useState<number | null | "all">("all");
   // day range for the daily bar chart
@@ -563,7 +621,7 @@ export default function DashboardPage() {
             <div className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
               <ActivityIcon className="size-3" /> 流量交互
             </div>
-            <div className="font-semibold text-2xl tabular-nums">{traffic.length}</div>
+            <div className="font-semibold text-2xl tabular-nums">{trafficCount ?? traffic.length}</div>
           </CardHeader>
           <CardContent className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
             {settings?.traffic_capture ? (
@@ -807,46 +865,7 @@ export default function DashboardPage() {
                 暂无数据
               </div>
             ) : (
-              <ChartContainer config={dailyTrendConfig} className="h-[200px] w-full">
-                <BarChart data={dailyTokenData} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} maxBarSize={40}>
-                  <CartesianGrid vertical={false} />
-                  <XAxis
-                    dataKey="date"
-                    tickLine={false}
-                    axisLine={false}
-                    tick={{ fontSize: 10 }}
-                    tickMargin={6}
-                    interval="preserveStartEnd"
-                  />
-                  <YAxis
-                    tickFormatter={(v) => fmtTokens(Number(v))}
-                    tickLine={false}
-                    axisLine={false}
-                    tick={{ fontSize: 10 }}
-                    width={44}
-                  />
-                  <ChartTooltip
-                    cursor={false}
-                    content={
-                      <ChartTooltipContent
-                        indicator="line"
-                        formatter={(value, name) => (
-                          <div className="flex w-full items-center justify-between gap-4">
-                            <span>
-                              {(dailyTrendConfig as Record<string, { label: string }>)[String(name)]?.label ??
-                                String(name)}
-                            </span>
-                            <span className="font-mono font-semibold tabular-nums">{fmtTokens(Number(value))}</span>
-                          </div>
-                        )}
-                      />
-                    }
-                  />
-                  <Bar dataKey="input" stackId="1" fill="var(--color-input)" radius={[0, 0, 0, 0]} />
-                  <Bar dataKey="output" stackId="1" fill="var(--color-output)" radius={[0, 0, 0, 0]} />
-                  <Bar dataKey="cacheRead" stackId="1" fill="var(--color-cacheRead)" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ChartContainer>
+              <DashboardTokenTrendChart data={dailyTokenData} />
             )}
           </div>
         </div>
@@ -1083,7 +1102,7 @@ export default function DashboardPage() {
 
         {/* 流量状态码 */}
         <Card className="p-4">
-          <SectionTitle icon={ActivityIcon} sub={`${traffic.length} 次请求`}>
+          <SectionTitle icon={ActivityIcon} sub={`${trafficCount ?? traffic.length} 次请求`}>
             流量状态码
           </SectionTitle>
 
@@ -1122,7 +1141,7 @@ export default function DashboardPage() {
                       </span>
                       <span className="min-w-0 flex-1 truncate text-muted-foreground">
                         {e.host}
-                        {e.url.replace(/^https?:\/\/[^/]+/, "").substring(0, 30)}
+                        {e.url.replace(/^https?:\/\/[^/]+/, "")}
                       </span>
                       <span className={cn("shrink-0 font-mono text-[9px]", statusColor(e.status))}>{e.status}</span>
                     </div>

@@ -49,6 +49,7 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, openAuthenticatedSSE } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
@@ -193,7 +194,8 @@ function wireSessionKey(taskId: string, key: string): string {
 // "plan"/"system" 在字面上完全相同，共用一套 store/守卫就会把上一个任务的
 // 会话显示到当前任务里。
 function sessionKeyOf(a: Activity, taskId: string): string {
-  if (a.worker === "system" || a.kind === "llm_switch" || a.kind === "llm_failover") return taskScopedKey(taskId, "system");
+  if (a.worker === "system" || a.kind === "llm_switch" || a.kind === "llm_failover")
+    return taskScopedKey(taskId, "system");
   if (a.worker === "mainagent") return taskScopedKey(taskId, `main:${a.main_seg ?? 0}`); // one key per conversation segment
   if (a.worker === "planner") return taskScopedKey(taskId, "plan");
   if (a.intent_id) return taskScopedKey(taskId, `intent:${a.intent_id}`);
@@ -281,6 +283,34 @@ function fmtDuration(ms: number): string {
   const h = Math.floor(m / 60);
   return `${h}h${String(m % 60).padStart(2, "0")}m`;
 }
+
+// Isolated leaf clock so live 1500ms ticks never re-render the full transcript tree.
+const LiveSessionDuration = React.memo(function LiveSessionDuration({
+  startMs,
+  endMs,
+  live,
+}: {
+  startMs: number;
+  endMs: number;
+  live: boolean;
+}) {
+  const [now, setNow] = React.useState(() => Date.now());
+  usePollingInterval(
+    () => {
+      setNow(Date.now());
+    },
+    live ? 1500 : null,
+    { immediate: true },
+  );
+
+  const elapsed = Math.max(0, (live ? now : endMs) - startMs);
+  return (
+    <span className="inline-flex items-center gap-1" title="运行时长（首步 → 末步）">
+      <ClockIcon className="size-3" />
+      {fmtDuration(elapsed)}
+    </span>
+  );
+});
 
 const roleMeta = {
   mainagent: { label: "主 Agent", icon: UserIcon },
@@ -837,106 +867,45 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   );
 
   // ── task token total (whole task, all agents) ───────────────────────────────────
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .tokenStats(taskId)
-        .then((r) => {
-          if (!alive) return;
-          setTaskTokens(r.total);
-          setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const loadCost = () =>
-      api
-        .taskCost(taskId)
-        .then((r) => {
-          if (alive) setTaskCost(r);
-        })
-        .catch(() => {
-          // 成本估算失败不影响会话流；下一轮重试。
-        });
-    void loadCost();
-    const tc = setInterval(loadCost, 30000);
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-      clearInterval(tc);
-    };
+  const loadTokenStats = React.useCallback(async () => {
+    const r = await api.tokenStats(taskId);
+    setTaskTokens(r.total);
+    setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
   }, [taskId]);
 
+  const loadTaskCost = React.useCallback(async () => {
+    const r = await api.taskCost(taskId);
+    setTaskCost(r);
+  }, [taskId]);
+
+  usePollingInterval(loadTokenStats, 5000, { immediate: true });
+  usePollingInterval(loadTaskCost, 30000, { immediate: true });
+
   React.useEffect(() => {
-    let alive = true;
     setMainChatRunning(null);
-    const load = () => {
-      const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
-        })
-        .catch(() => {
-          // Keep the last authoritative value. Before the first success, recent
-          // activity remains a conservative fallback.
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
   }, [taskId]);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .taskLLMResolution(taskId)
-        .then((value) => {
-          if (alive) setLLMResolutions(value);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const timer = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
+  const loadChatStatus = React.useCallback(async () => {
+    const request = ++chatStatusRequestRef.current;
+    const { running } = await api.chatStatus(taskId);
+    if (chatStatusRequestRef.current === request) setMainChatRunning(running);
   }, [taskId]);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  usePollingInterval(loadChatStatus, 2000, { immediate: true });
+
+  const loadLLMResolution = React.useCallback(async () => {
+    const value = await api.taskLLMResolution(taskId);
+    setLLMResolutions(value);
   }, [taskId]);
 
-  // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
-  const [, setTick] = React.useState(0);
-  React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
-    return () => clearInterval(id);
-  }, []);
+  usePollingInterval(loadLLMResolution, 10_000, { immediate: true });
+
+  const loadPendingIntercepts = React.useCallback(async () => {
+    const rows = await api.interceptTask(taskId);
+    setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+  }, [taskId]);
+
+  usePollingInterval(loadPendingIntercepts, 5000, { immediate: true });
 
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from
@@ -989,13 +958,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             st.lastTs = st.items.length ? st.items[st.items.length - 1].ts : "";
           }
           buckets[mainSessionKey(taskId, 0)] ??= { ...emptyState(), loaded: true };
-          buckets.system ??= { ...emptyState(), loaded: true };
+          buckets[taskScopedKey(taskId, "system")] ??= { ...emptyState(), loaded: true };
           setStore(buckets);
         })
         .catch(() =>
           setStore({
             [mainSessionKey(taskId, 0)]: { ...emptyState(), loaded: true },
-            system: { ...emptyState(), loaded: true },
+            [taskScopedKey(taskId, "system")]: { ...emptyState(), loaded: true },
           }),
         );
       return () => {
@@ -1116,64 +1085,42 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     };
   }, [taskId, patchStore]);
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () =>
-      api
-        .taskIntentAssets(taskId)
-        .then((assets) => {
-          if (active) setIntentAssets(assets);
-        })
-        .catch(() => {
-          // The next poll retries; Worker controls and transcripts remain available.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
+  const loadIntentAssets = React.useCallback(async () => {
+    const assets = await api.taskIntentAssets(taskId);
+    setIntentAssets(assets);
   }, [taskId]);
+
+  usePollingInterval(loadIntentAssets, 5000, { immediate: true });
 
   // ── worker (intent) session list — paged, poll first page lightly ───────────────
   React.useEffect(() => {
-    let active = true;
     firstIntentsRef.current = [];
     setIntents([]);
     setOlderIntents([]);
     setFirstIntentsHasMore(false);
     setOlderIntentsHasMore(false);
-    const load = () =>
-      api
-        .intentsPage(taskId, 0, 300)
-        .then((r) => {
-          if (!active) return;
-          const freshIds = new Set(r.items.map((item) => item.id));
-          const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
-          const displaced = r.hasMore
-            ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
-            : [];
-          if (displaced.length > 0) {
-            setOlderIntents((previous) => {
-              const byId = new Map(previous.map((item) => [item.id, item]));
-              for (const item of displaced) byId.set(item.id, item);
-              return [...byId.values()];
-            });
-          }
-          firstIntentsRef.current = r.items;
-          setIntents(r.items);
-          setFirstIntentsHasMore(r.hasMore);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
   }, [taskId]);
+
+  const loadIntentsFirstPage = React.useCallback(async () => {
+    const r = await api.intentsPage(taskId, 0, 300);
+    const freshIds = new Set(r.items.map((item) => item.id));
+    const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
+    const displaced = r.hasMore
+      ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
+      : [];
+    if (displaced.length > 0) {
+      setOlderIntents((previous) => {
+        const byId = new Map(previous.map((item) => [item.id, item]));
+        for (const item of displaced) byId.set(item.id, item);
+        return [...byId.values()];
+      });
+    }
+    firstIntentsRef.current = r.items;
+    setIntents(r.items);
+    setFirstIntentsHasMore(r.hasMore);
+  }, [taskId]);
+
+  usePollingInterval(loadIntentsFirstPage, 5000, { immediate: true });
 
   const loadOlderIntents = React.useCallback(() => {
     if (loadingOlderIntents) return;
@@ -1226,10 +1173,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // 后台的继承本身是有用的（少干重复活、结论可复用），不需要改；这里只解决
   // **前端视图按任务分开**的问题：继承的折叠进一个可展开分组，默认收起。
   const workerSessions = React.useMemo(() => allIntents.map(intentToSession), [allIntents]);
-  const ownWorkerSessions = React.useMemo(
-    () => workerSessions.filter((s) => !s.inherited),
-    [workerSessions],
-  );
+  const ownWorkerSessions = React.useMemo(() => workerSessions.filter((s) => !s.inherited), [workerSessions]);
   // 继承的按来源任务分组（一个任务可以继承多个来源）。
   const inheritedWorkerGroups = React.useMemo(() => {
     const bySource = new Map<number, Session[]>();
@@ -1517,9 +1461,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       0,
   };
 
-  // Run duration = span from this session's first step to its last (for a live
-  // session, "now" so it ticks up — the 1.5s setTick above re-renders it).
-  const runDuration = React.useMemo(() => {
+  // Run duration bounds from first step to last; live ticking is isolated in LiveSessionDuration.
+  const runBounds = React.useMemo(() => {
     let min = Infinity,
       max = 0;
     for (const a of activity) {
@@ -1529,9 +1472,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       if (t > max) max = t;
     }
     if (!Number.isFinite(min) || max === 0) return null;
-    const end = active.live ? Date.now() : max;
-    return Math.max(0, end - min);
-  }, [activity, active.live]);
+    return { startMs: min, endMs: max };
+  }, [activity]);
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
@@ -1746,8 +1688,9 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                   </div>
                 </TooltipTrigger>
                 <TooltipContent>
-                  输入 {(taskTokens.input_tokens ?? 0).toLocaleString()} · 输出 {(taskTokens.output_tokens ?? 0).toLocaleString()} ·
-                  缓存读取 {(taskTokens.cache_read_tokens ?? 0).toLocaleString()} · 缓存写入{" "}
+                  输入 {(taskTokens.input_tokens ?? 0).toLocaleString()} · 输出{" "}
+                  {(taskTokens.output_tokens ?? 0).toLocaleString()} · 缓存读取{" "}
+                  {(taskTokens.cache_read_tokens ?? 0).toLocaleString()} · 缓存写入{" "}
                   {(taskTokens.cache_write_tokens ?? 0).toLocaleString()}
                   {taskCost ? (
                     <>
@@ -1996,11 +1939,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                     </TooltipContent>
                   </Tooltip>
                 )}
-                {runDuration != null && (
-                  <span className="inline-flex items-center gap-1" title="运行时长（首步 → 末步）">
-                    <ClockIcon className="size-3" />
-                    {fmtDuration(runDuration)}
-                  </span>
+                {runBounds != null && (
+                  <LiveSessionDuration startMs={runBounds.startMs} endMs={runBounds.endMs} live={active.live} />
                 )}
                 {isMain && <span>可交互</span>}
               </div>

@@ -25,6 +25,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePollingInterval } from "@/hooks/use-polling-interval";
 import { api } from "@/lib/api";
 import type { SandboxStatusResponse, SandboxVerifyReport } from "@/lib/types";
 
@@ -91,13 +92,7 @@ export default function SandboxContainersPage() {
     void refresh();
   }, [refresh]);
 
-  React.useEffect(() => {
-    if (!autoRefresh) return;
-    const t = window.setInterval(() => {
-      void refresh(true);
-    }, 3000);
-    return () => window.clearInterval(t);
-  }, [autoRefresh, refresh]);
+  usePollingInterval(() => refresh(true), 3000, { enabled: autoRefresh });
 
   const handleVerify = async () => {
     setVerifying(true);
@@ -168,12 +163,7 @@ export default function SandboxContainersPage() {
             <Switch checked={autoRefresh} onCheckedChange={setAutoRefresh} />
             <span>Auto-refresh</span>
           </label>
-          <Button
-            size="sm"
-            onClick={() => void handleVerify()}
-            disabled={verifying}
-            className="gap-1.5"
-          >
+          <Button size="sm" onClick={() => void handleVerify()} disabled={verifying} className="gap-1.5">
             <ShieldCheckIcon className={`size-3.5 ${verifying ? "animate-pulse" : ""}`} />
             {verifying ? "Verifying..." : "Verify Both Containers"}
           </Button>
@@ -360,7 +350,9 @@ export default function SandboxContainersPage() {
                             {c.scope === "Execution" ? ` · ping ${c.ping_ms}ms` : ""}
                           </div>
                           {c.error ? (
-                            <div className="mt-1 max-w-xs break-words font-mono text-[11px] text-red-500">{c.error}</div>
+                            <div className="mt-1 max-w-xs break-words font-mono text-[11px] text-red-500">
+                              {c.error}
+                            </div>
                           ) : null}
                         </TableCell>
 
@@ -414,8 +406,8 @@ export default function SandboxContainersPage() {
               <div>
                 <CardTitle className="text-base">Dual-Container & Security Isolation Verification</CardTitle>
                 <CardDescription>
-                  Executes live non-destructive probes through the active runner, proxy :8788, and Guard hooks to
-                  verify secret isolation, UID separation, DB network boundaries, and RCE traps.
+                  Executes live non-destructive probes through the active runner, proxy :8788, and Guard hooks to verify
+                  secret isolation, UID separation, DB network boundaries, and RCE traps.
                 </CardDescription>
               </div>
               <Button size="sm" onClick={() => void handleVerify()} disabled={verifying}>
@@ -553,7 +545,9 @@ export default function SandboxContainersPage() {
                               {ev.category}
                             </Badge>
                             <Badge
-                              variant={ev.severity === "high" || ev.severity === "critical" ? "destructive" : "secondary"}
+                              variant={
+                                ev.severity === "high" || ev.severity === "critical" ? "destructive" : "secondary"
+                              }
                               className="font-mono text-[10px]"
                             >
                               {ev.severity}

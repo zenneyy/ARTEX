@@ -6,13 +6,14 @@ import { ChevronDownIcon, Code2Icon, ShieldCheckIcon } from "lucide-react";
 
 import { CopyButton } from "@/components/copy-button";
 import { EvidenceView } from "@/components/evidence-view";
+import { getCachedProgramTaxonomyData, loadProgramTaxonomyData } from "@/components/program-taxonomy-selector";
 import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import type { Finding, ProgramProfile } from "@/lib/types";
+import type { Finding, ProgramProfile, ProgramTaxonomiesResponse } from "@/lib/types";
 
-const PLATFORM_LABELS: Record<string, string> = {
+const FALLBACK_PLATFORM_LABELS: Record<string, string> = {
   bugcrowd: "Bugcrowd",
   hackerone: "HackerOne",
   intigriti: "Intigriti",
@@ -20,7 +21,7 @@ const PLATFORM_LABELS: Record<string, string> = {
   other: "Custom / Internal",
 };
 
-const BUGCROWD_PRIORITY_MAP: Record<string, string> = {
+const FALLBACK_BUGCROWD_PRIORITY_MAP: Record<string, string> = {
   exceptional: "P1 — Critical",
   critical: "P1 — Critical",
   high: "P2 — Severe",
@@ -28,19 +29,30 @@ const BUGCROWD_PRIORITY_MAP: Record<string, string> = {
   low: "P4 — Low",
 };
 
-function bugcrowdPriorityFromSeverity(sev?: string): string {
+function bugcrowdPriorityFromSeverity(sev?: string, severityMap?: Record<string, Record<string, string>>): string {
   const k = (sev ?? "").trim().toLowerCase();
-  return BUGCROWD_PRIORITY_MAP[k] ?? "P5 — Informational";
+  const mapKey = k === "info" ? "none" : k;
+  const fromApi = severityMap?.bugcrowd?.[mapKey] ?? severityMap?.bugcrowd?.[k];
+  if (fromApi) return fromApi;
+  return FALLBACK_BUGCROWD_PRIORITY_MAP[k] ?? "P5 — Informational";
 }
 
-function formatSeverityDisplay(finding: Finding, platformKey: string): string {
+function formatSeverityDisplay(
+  finding: Finding,
+  platformKey: string,
+  severityMap?: Record<string, Record<string, string>>,
+): string {
   if (platformKey === "bugcrowd") {
-    return bugcrowdPriorityFromSeverity(finding.severity);
+    return bugcrowdPriorityFromSeverity(finding.severity, severityMap);
   }
+  const sevKey = (finding.severity ?? "").trim().toLowerCase();
+  const apiKey = sevKey === "info" ? "none" : sevKey;
+  const mapped = severityMap?.[platformKey]?.[apiKey] ?? severityMap?.[platformKey]?.[sevKey];
+  const baseLabel = mapped || finding.severity.toUpperCase();
   if (finding.cvss_score && finding.cvss_score > 0) {
-    return `${finding.severity.toUpperCase()} (${finding.cvss_score.toFixed(1)})`;
+    return `${baseLabel} (${finding.cvss_score.toFixed(1)})`;
   }
-  return finding.severity.toUpperCase();
+  return baseLabel;
 }
 
 function CopyFieldRow({
@@ -99,15 +111,31 @@ export function FindingPlatformPanel({
   // Keep raw scanner/PoC evidence collapsed when clean Reporter prose already exists,
   // and open by default when report prose has not been generated yet.
   const [rawOpen, setRawOpen] = React.useState(!finding.report);
+  const [taxonomyMeta, setTaxonomyMeta] = React.useState<ProgramTaxonomiesResponse | null>(() =>
+    getCachedProgramTaxonomyData(),
+  );
 
   React.useEffect(() => {
     setRawOpen(!finding.report);
   }, [finding.report]);
 
+  React.useEffect(() => {
+    let alive = true;
+    void loadProgramTaxonomyData().then((meta) => {
+      if (alive) setTaxonomyMeta(meta);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
   const title = (finding.name || finding.vulnclass || "").trim();
   const platformKey = (programProfile?.platform ?? "").trim().toLowerCase();
-  const platformName = PLATFORM_LABELS[platformKey] ?? (programProfile?.platform || "Standard / Internal");
-  const severityDisplay = formatSeverityDisplay(finding, platformKey);
+  const platformName =
+    taxonomyMeta?.platform_labels?.[platformKey] ??
+    FALLBACK_PLATFORM_LABELS[platformKey] ??
+    (programProfile?.platform || "Standard / Internal");
+  const severityDisplay = formatSeverityDisplay(finding, platformKey, taxonomyMeta?.severity_map);
 
   const endpointLine = [finding.http_method, finding.target_endpoint].filter(Boolean).join(" ").trim();
   const copyAllSummary = [
