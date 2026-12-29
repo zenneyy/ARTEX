@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
-	actool "github.com/Autumn-27/norma/tool"
 	"github.com/Autumn-27/artex/traffic"
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 // StartProxyPoolHealthCheck launches the background probe loop. It is a no-op
@@ -50,7 +50,7 @@ func (m *Manager) StartProxyPoolHealthCheckWithContext(ctx context.Context) {
 		case <-initTimer.C:
 		}
 		for {
-			m.RunProxyPoolHealthCheck()
+			m.runProxyPoolHealthCheck(ctx)
 			t := time.NewTimer(interval)
 			select {
 			case <-ctx.Done():
@@ -65,8 +65,15 @@ func (m *Manager) StartProxyPoolHealthCheckWithContext(ctx context.Context) {
 // RunProxyPoolHealthCheck probes every enabled upstream once and melts down the
 // dead ones. Safe to call from the API (manual "check all") as well.
 func (m *Manager) RunProxyPoolHealthCheck() {
+	m.runProxyPoolHealthCheck(context.Background())
+}
+
+func (m *Manager) runProxyPoolHealthCheck(parentCtx context.Context) {
 	if m == nil || m.traffic == nil || m.pg == nil {
 		return
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
 	}
 	if !m.proxyCheckInFlight.CompareAndSwap(false, true) {
 		return // 已有一轮在跑
@@ -88,7 +95,7 @@ func (m *Manager) RunProxyPoolHealthCheck() {
 	}
 	target := settingOr(m.pg, settingProxyCheckTarget, defaultProxyCheckTarget)
 	cooldown := time.Duration(intSetting(m.pg, settingProxyHealthCooldown, defaultProxyHealthCooldown)) * time.Minute
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Minute)
 	defer cancel()
 
 	results := s_probeAll(ctx, m, enabled, target)
@@ -104,20 +111,37 @@ func (m *Manager) RunProxyPoolHealthCheck() {
 	}
 	if dead > 0 {
 		log.Printf("[proxypool] 健康检查：%d/%d 个上游不可用，已熔断", dead, len(enabled))
-		// 本机 mihomo 进程死亡后自动拉起（仅当失败的出口是 loopback）：mihomo 是
-		// 平台自己管理的本地内核，没有 systemd 守护；不自动恢复会让录制代理整条
-		// 出口长期失效（任务 21 实测 6 小时无流量）。
-		if dead == len(enabled) && m.mihomo != nil {
-			for _, e := range enabled {
+		// 只要 pool 里由本机 mihomo 托管的条目失效（不要求全池全灭），且 mihomo
+		// 未运行或全部出网失效，立即尝试拉起并复验一次。
+		if m.mihomo != nil {
+			mst := m.mihomo.Status()
+			for i, res := range results {
+				if res.OK {
+					continue
+				}
+				e := enabled[i]
 				u, err := url.Parse(e.URL)
-				if err != nil || u.Hostname() != "127.0.0.1" {
+				if err != nil || !isLoopbackHost(u.Hostname()) {
 					continue
 				}
 				port, _ := strconv.Atoi(u.Port())
-				if st, rerr := m.mihomo.RestartFromConfig(ctx, port); rerr != nil {
+				isMihomoEntry := e.Name == "mihomo-local" || (mst.Port > 0 && port == mst.Port)
+				if !isMihomoEntry {
+					continue
+				}
+				if mst.Running && dead < len(enabled) {
+					continue
+				}
+				if rst, rerr := m.mihomo.RestartFromConfig(ctx, port); rerr != nil {
 					log.Printf("[proxypool] 自动拉起 mihomo 失败: %v", rerr)
-				} else if st.Running {
-					log.Printf("[proxypool] 已自动拉起 mihomo（端口 %d），下一轮健康检查复验", st.Port)
+				} else if rst.Running {
+					log.Printf("[proxypool] 已自动拉起 mihomo（端口 %d），立即复验连通性", rst.Port)
+					recheck := checkOneProxy(ctx, i, maskProxy(e.URL), e.URL, target, defaultProxyCheckTimeout)
+					if recheck.OK {
+						m.traffic.ProxyPoolReportOK(e.URL)
+						results[i] = recheck
+						dead--
+					}
 				}
 				break
 			}

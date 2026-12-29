@@ -97,9 +97,24 @@ func main() {
 		hs.SelfPath = exe
 	}
 
+	serverCfg := config.Snapshot().Config.Server
+	readHeaderTO := 10 * time.Second
+	if serverCfg.ReadHeaderTimeoutSec > 0 {
+		readHeaderTO = time.Duration(serverCfg.ReadHeaderTimeoutSec) * time.Second
+	}
+	idleTO := 120 * time.Second
+	if serverCfg.IdleTimeoutSec > 0 {
+		idleTO = time.Duration(serverCfg.IdleTimeoutSec) * time.Second
+	}
+	shutdownTO := 5 * time.Second
+	if serverCfg.ShutdownTimeoutSec > 0 {
+		shutdownTO = time.Duration(serverCfg.ShutdownTimeoutSec) * time.Second
+	}
+
 	srv := &http.Server{
 		Handler:           hs.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: readHeaderTO,
+		IdleTimeout:       idleTO,
 	}
 
 	go func() {
@@ -109,7 +124,7 @@ func main() {
 	}()
 	<-ctx.Done()
 	log.Printf("[hostd] 收到停止信号,优雅退出")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTO)
 	defer cancel()
 	_ = srv.Shutdown(shutdownCtx)
 	_ = os.Remove(*socketPath)
@@ -223,8 +238,8 @@ func dirOf(p string) string {
 	if idx < 0 {
 		return ""
 	}
-	if idx == 0 {
-		return p[:1]
+	if idx == 0 || (idx == 2 && len(p) >= 3 && p[1] == ':') {
+		return p[:idx+1]
 	}
 	return p[:idx]
 }

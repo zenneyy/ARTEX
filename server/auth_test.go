@@ -2,9 +2,13 @@ package server
 
 import (
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // GetSetting 对"键不存在"和"读取出错"的返回值只差一个 error：两种情况 value 都是
@@ -80,5 +84,67 @@ func TestValidatePassword(t *testing.T) {
 				t.Fatalf("validatePassword(%q)=%q, wantErr=%v", tc.pw, got, tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestSSETicketSingleUseAndSecFetchSite(t *testing.T) {
+	s := &Server{
+		sseTickets: map[string]time.Time{
+			"sse-tok-1": time.Now().Add(time.Minute),
+		},
+	}
+	if !s.consumeSSETicket("sse-tok-1") {
+		t.Fatal("first consumeSSETicket should succeed")
+	}
+	if s.consumeSSETicket("sse-tok-1") {
+		t.Fatal("second consumeSSETicket should fail (strictly single-use)")
+	}
+
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	guarded := s.requireAuth(okHandler)
+
+	// Cross-site cookie request must be rejected 403.
+	reqCross := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{}`))
+	reqCross.AddCookie(&http.Cookie{Name: "artex_session", Value: "dummy"})
+	reqCross.Header.Set("Sec-Fetch-Site", "cross-site")
+	wCross := httptest.NewRecorder()
+	guarded.ServeHTTP(wCross, reqCross)
+	if wCross.Code != http.StatusForbidden {
+		t.Fatalf("cross-site cookie POST got %d, want 403", wCross.Code)
+	}
+
+	// Same-site cookie request must also be rejected 403.
+	reqSameSite := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{}`))
+	reqSameSite.AddCookie(&http.Cookie{Name: "artex_session", Value: "dummy"})
+	reqSameSite.Header.Set("Sec-Fetch-Site", "same-site")
+	wSameSite := httptest.NewRecorder()
+	guarded.ServeHTTP(wSameSite, reqSameSite)
+	if wSameSite.Code != http.StatusForbidden {
+		t.Fatalf("same-site cookie POST got %d, want 403", wSameSite.Code)
+	}
+
+	// Missing Origin with cookie auth and non-same-origin Sec-Fetch-Site must be rejected 403.
+	reqNoOrigin := httptest.NewRequest(http.MethodPost, "/api/tasks", strings.NewReader(`{}`))
+	reqNoOrigin.AddCookie(&http.Cookie{Name: "artex_session", Value: "dummy"})
+	wNoOrigin := httptest.NewRecorder()
+	guarded.ServeHTTP(wNoOrigin, reqNoOrigin)
+	if wNoOrigin.Code != http.StatusForbidden {
+		t.Fatalf("cookie POST missing Origin/same-origin got %d, want 403", wNoOrigin.Code)
+	}
+
+	// maxUploadBodyBytes follows Server.MaxUploadBytes when positive.
+	prevMax := config.Snapshot().Config.Server.MaxUploadBytes
+	t.Cleanup(func() {
+		config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+			s.Config.Server.MaxUploadBytes = prevMax
+		})
+	})
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.Config.Server.MaxUploadBytes = 2048
+	})
+	if got := maxUploadBodyBytes(); got != 2048 {
+		t.Fatalf("maxUploadBodyBytes()=%d want 2048", got)
 	}
 }

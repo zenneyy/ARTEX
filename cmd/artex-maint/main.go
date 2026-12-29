@@ -83,6 +83,7 @@ func main() {
 	if err != nil {
 		fail(fmt.Errorf("连接数据库失败：%w", err))
 	}
+	defer pg.Close()
 	if *dataDir == "" {
 		*dataDir = filepath.Join(filepath.Dir(*cfgPath), "data")
 	}

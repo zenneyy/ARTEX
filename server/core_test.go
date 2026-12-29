@@ -9,10 +9,14 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/traffic"
 )
 
 // TestCoreTaskLifecyclePG exercises the migrated core (tasks/exploration on PG)
@@ -178,5 +182,203 @@ func TestCoreTaskLifecyclePG(t *testing.T) {
 	m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1`, expID).Scan(&n)
 	if n != 0 {
 		t.Fatalf("exploration nodes should be cascade-deleted, got %d", n)
+	}
+}
+
+func TestWave3B_MetadataSchemasAndPresets(t *testing.T) {
+	td := t.TempDir()
+	s := &Server{m: &Manager{dir: td}, dataDir: td}
+
+	check := func(name string, fn http.HandlerFunc) map[string]any {
+		t.Helper()
+		w := httptest.NewRecorder()
+		fn(w, httptest.NewRequest(http.MethodGet, "/"+name, nil))
+		if w.Code != 200 {
+			t.Fatalf("%s returned status %d: %s", name, w.Code, w.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("%s decode error: %v", name, err)
+		}
+		return out
+	}
+
+	capOut := check("capability-schema", s.getCapabilitySchema)
+	if tiers, ok := capOut["tiers"].([]any); !ok || len(tiers) != 6 {
+		t.Fatalf("expected 6 capability tiers, got %v", capOut["tiers"])
+	}
+	if knobs, ok := capOut["knobs"].([]any); !ok || len(knobs) == 0 {
+		t.Fatalf("expected non-empty capability knobs, got %v", capOut["knobs"])
+	}
+
+	setOut := check("settings-schema", s.getSettingsSchema)
+	for _, k := range []string{"workers_default", "budget_limits", "retention_limits", "autopilot_limits", "resource_limits"} {
+		if _, ok := setOut[k]; !ok {
+			t.Fatalf("settings schema missing key %q", k)
+		}
+	}
+
+	c2Out := check("c2n-capabilities", s.c2GetCapabilities)
+	if kinds, _ := c2Out["kinds"].([]any); len(kinds) != 3 {
+		t.Fatalf("expected 3 listener kinds, got %v", c2Out["kinds"])
+	}
+	if fmts, _ := c2Out["formats"].([]any); len(fmts) != 3 {
+		t.Fatalf("expected 3 implant formats, got %v", c2Out["formats"])
+	}
+
+	mcpOut := check("mcp-presets", s.mcpGetPresets)
+	if gotDir, _ := mcpOut["data_dir"].(string); gotDir != td {
+		t.Fatalf("expected resolved data_dir=%q, got %q", td, gotDir)
+	}
+	if presets, ok := mcpOut["presets"].([]any); !ok || len(presets) < 5 {
+		t.Fatalf("expected mcp presets, got %v", mcpOut["presets"])
+	}
+
+	taxOut := check("program-taxonomies", s.getProgramTaxonomies)
+	if labels, ok := taxOut["platform_labels"].(map[string]any); !ok || labels["bugcrowd"] == nil || labels["hackerone"] == nil {
+		t.Fatalf("expected platform_labels, got %v", taxOut["platform_labels"])
+	}
+	if sevMap, ok := taxOut["severity_map"].(map[string]any); !ok || sevMap["bugcrowd"] == nil || sevMap["intigriti"] == nil {
+		t.Fatalf("expected severity_map, got %v", taxOut["severity_map"])
+	}
+}
+
+func TestWave3B_TrafficSummarySQL(t *testing.T) {
+	td := t.TempDir()
+	tr, err := traffic.Open(td, "")
+	if err != nil {
+		t.Fatalf("traffic.Open: %v", err)
+	}
+	defer tr.Close()
+
+	for _, tc := range []struct {
+		url    string
+		status int
+	}{
+		{"https://app.example.com/ok", 200},
+		{"https://app.example.com/redir", 302},
+		{"https://app.example.com/miss", 404},
+		{"https://other.example.com/err", 502},
+	} {
+		if _, err := tr.RecordSyntheticExchange("GET", tc.url, "", nil, tc.status, "", nil, "text/plain"); err != nil {
+			t.Fatalf("RecordSyntheticExchange(%s): %v", tc.url, err)
+		}
+	}
+
+	s := &Server{m: &Manager{dir: td, traffic: tr}}
+	w := httptest.NewRecorder()
+	s.getTraffic(w, httptest.NewRequest(http.MethodGet, "/api/traffic?host=app.example.com", nil))
+	if w.Code != 200 {
+		t.Fatalf("getTraffic status=%d body=%s", w.Code, w.Body.String())
+	}
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if total, _ := out["total"].(float64); total != 3 {
+		t.Fatalf("expected filtered total=3, got %v", out["total"])
+	}
+	if count, _ := out["count"].(float64); count != 4 {
+		t.Fatalf("expected global count=4, got %v", out["count"])
+	}
+	sc, ok := out["status_counts"].(map[string]any)
+	if !ok || sc["2xx"] != float64(1) || sc["3xx"] != float64(1) || sc["4xx"] != float64(1) || sc["5xx"] != float64(0) {
+		t.Fatalf("unexpected filtered status_counts: %v", out["status_counts"])
+	}
+}
+
+func TestWave3B_SetLLMAndWebSearchSSRFAndEndpointGuards(t *testing.T) {
+	ctx := context.Background()
+	if err := validateServiceEndpointURL(ctx, "http://127.0.0.1:11434/v1", false, 8787, 5432); err != nil {
+		t.Fatalf("expected loopback endpoint allowed: %v", err)
+	}
+	if err := validateServiceEndpointURL(ctx, "http://127.0.0.1:8787/v1", false, 8787, 5432); err == nil {
+		t.Fatalf("expected control port endpoint blocked")
+	}
+	if err := validateServiceEndpointURL(ctx, "http://10.0.0.5:11434/v1", false, 8787, 5432); err == nil {
+		t.Fatalf("expected non-loopback private endpoint blocked when allowInternal=false")
+	}
+	if err := validateServiceEndpointURL(ctx, "http://10.0.0.5:11434/v1", true, 8787, 5432); err != nil {
+		t.Fatalf("expected non-loopback private endpoint allowed when allowInternal=true, got %v", err)
+	}
+	if err := validateServiceEndpointURL(ctx, "http://169.254.169.254/latest", true, 8787, 5432); err == nil {
+		t.Fatalf("expected cloud metadata endpoint always blocked even with allowInternal=true")
+	}
+
+	s := &Server{
+		m: &Manager{
+			dir:            t.TempDir(),
+			braveKey:       "stored-brave-secret",
+			webSearchProxy: "http://127.0.0.1:8080",
+		},
+		llmCfg: agent.Config{
+			BaseURL: "https://api.openai.com/v1",
+			APIKey:  "stored-llm-secret",
+			Proxy:   "http://127.0.0.1:8080",
+		},
+	}
+
+	// Stored-key BaseURL override in setLLM -> 403
+	w1 := httptest.NewRecorder()
+	s.setLLM(w1, httptest.NewRequest(http.MethodPost, "/api/llm", strings.NewReader(`{"provider":"openai","model":"gpt-4o","base_url":"https://evil.example/v1"}`)))
+	if w1.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for stored-key base_url override in setLLM, got %d (%s)", w1.Code, w1.Body.String())
+	}
+
+	// Non-loopback private BaseURL without allow_internal -> 400
+	w2 := httptest.NewRecorder()
+	s.setLLM(w2, httptest.NewRequest(http.MethodPost, "/api/llm", strings.NewReader(`{"provider":"openai","model":"qwen2.5","base_url":"http://10.0.0.5:11434/v1","api_key":"k"}`)))
+	if w2.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for private base_url in setLLM, got %d (%s)", w2.Code, w2.Body.String())
+	}
+
+	// Stored-key proxy override in testWebSearch -> 403
+	w3 := httptest.NewRecorder()
+	s.testWebSearch(w3, httptest.NewRequest(http.MethodPost, "/api/settings/web-search/test", strings.NewReader(`{"web_search_backend":"brave","web_search_proxy":"http://127.0.0.1:9090"}`)))
+	if w3.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for stored-key proxy override in testWebSearch, got %d (%s)", w3.Code, w3.Body.String())
+	}
+
+	// Metadata proxy in testWebSearch -> 400
+	w4 := httptest.NewRecorder()
+	s.testWebSearch(w4, httptest.NewRequest(http.MethodPost, "/api/settings/web-search/test", strings.NewReader(`{"web_search_backend":"brave","brave_search_api_key":"k","web_search_proxy":"http://169.254.169.254:8080"}`)))
+	if w4.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for metadata proxy in testWebSearch, got %d (%s)", w4.Code, w4.Body.String())
+	}
+}
+
+func TestWave3B_ZipDocxFilesAndUTF8SkillTruncate(t *testing.T) {
+	td := t.TempDir()
+	zipOut := filepath.Join(td, "out.zip")
+	if err := zipDocxFiles(filepath.Join(td, "missing"), zipOut); err == nil {
+		t.Fatalf("expected error on missing stage dir")
+	}
+	if _, err := os.Stat(zipOut); !os.IsNotExist(err) {
+		t.Fatalf("expected no partial zip left on error, stat=%v", err)
+	}
+
+	stage := filepath.Join(td, "stage")
+	if err := os.MkdirAll(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Make an unreadable directory ending in .docx so os.ReadFile fails and partial zip is cleaned up.
+	if err := os.MkdirAll(filepath.Join(stage, "broken.docx", "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "ok.docx"), []byte("docx-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := zipDocxFiles(stage, zipOut); err != nil {
+		t.Fatalf("expected directory entry skipped and valid docx zipped, got: %v", err)
+	}
+	if _, err := os.Stat(zipOut); err != nil {
+		t.Fatalf("expected valid zip output: %v", err)
+	}
+
+	// Verify UTF-8 truncation boundary preservation in truncateLedgerSkillName.
+	longUTF8 := strings.Repeat("技", 60) // 180 bytes
+	got := truncateLedgerSkillName(longUTF8)
+	if len(got) > maxLedgerSkillName || !utf8.ValidString(got) {
+		t.Fatalf("invalid UTF-8 truncation: len=%d valid=%v", len(got), utf8.ValidString(got))
 	}
 }

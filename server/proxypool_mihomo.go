@@ -145,11 +145,13 @@ func (s *Server) proxyPoolMihomoStart(w http.ResponseWriter, r *http.Request) {
 	}
 	proxyURL := fmt.Sprintf("http://127.0.0.1:%d", st.Port)
 	if s.proxyLoopsToRecorder(proxyURL) {
+		_ = s.m.mihomo.Stop()
 		writeErr(w, http.StatusConflict, "mihomo 端口与录制代理相同，拒绝接入（会形成回环）；请换一个 mixed-port 后重试")
 		return
 	}
 	added := false
 	if use && st.Port > 0 {
+		prevPS := s.loadProxyPool()
 		ps := s.loadProxyPool()
 		if ps.Entries == nil {
 			ps.Entries = []traffic.PoolEntry{}
@@ -173,12 +175,15 @@ func (s *Server) proxyPoolMihomoStart(w http.ResponseWriter, r *http.Request) {
 		// 全局代理/直连，用户会以为启动失败（实测反馈）。严格出口下代理挂了会
 		// 失败而不是漏真实 IP，符合「配置了代理就不回退直连」的约定。
 		ps.Enabled = true
-		if err := s.applyProxyPool(*ps); err != nil {
-			writeErr(w, 500, "mihomo 已启动但写入代理池失败: "+err.Error())
+		if err := s.saveProxyPool(*ps); err != nil {
+			_ = s.m.mihomo.Stop()
+			writeErr(w, 500, "mihomo 保存代理池失败，已停止 mihomo: "+err.Error())
 			return
 		}
-		if err := s.saveProxyPool(*ps); err != nil {
-			writeErr(w, 500, "mihomo 已启动但保存代理池失败: "+err.Error())
+		if err := s.applyProxyPool(*ps); err != nil {
+			_ = s.saveProxyPool(*prevPS)
+			_ = s.m.mihomo.Stop()
+			writeErr(w, 500, "mihomo 写入代理池失败，已停止 mihomo: "+err.Error())
 			return
 		}
 		if s.m.traffic != nil {
@@ -300,13 +305,15 @@ func (s *Server) proxyPoolMihomoStop(w http.ResponseWriter, r *http.Request) {
 		kept = append(kept, e)
 	}
 	if removed > 0 {
+		prevPS := s.loadProxyPool()
 		ps.Entries = kept
-		if err := s.applyProxyPool(*ps); err != nil {
-			writeErr(w, 500, "mihomo 已停止但热更新代理池失败: "+err.Error())
-			return
-		}
 		if err := s.saveProxyPool(*ps); err != nil {
 			writeErr(w, 500, "mihomo 已停止但保存代理池失败: "+err.Error())
+			return
+		}
+		if err := s.applyProxyPool(*ps); err != nil {
+			_ = s.saveProxyPool(*prevPS)
+			writeErr(w, 500, "mihomo 已停止但热更新代理池失败: "+err.Error())
 			return
 		}
 	}

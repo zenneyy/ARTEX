@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -202,7 +203,9 @@ func (s *Server) handleComputerWSCommand(r *http.Request, sess *taskBrowserSessi
 		if clickCnt <= 0 && (evType == input.DispatchMouseEventTypeMousePressed || evType == input.DispatchMouseEventType("mouseReleased")) {
 			clickCnt = 1
 		}
-		_, err := chromedp.Call(tCtx, input.DispatchMouseEvent, input.DispatchMouseEventParams{
+		callCtx, callCancel := context.WithTimeout(tCtx, 8*time.Second)
+		defer callCancel()
+		_, err := chromedp.Call(callCtx, input.DispatchMouseEvent, input.DispatchMouseEventParams{
 			Type:       evType,
 			X:          in.X,
 			Y:          in.Y,
@@ -221,7 +224,9 @@ func (s *Server) handleComputerWSCommand(r *http.Request, sess *taskBrowserSessi
 		if cmd == "key_up" {
 			evType = input.DispatchKeyEventType("keyUp")
 		}
-		_, err := chromedp.Call(tCtx, input.DispatchKeyEvent, input.DispatchKeyEventParams{
+		callCtx, callCancel := context.WithTimeout(tCtx, 8*time.Second)
+		defer callCancel()
+		_, err := chromedp.Call(callCtx, input.DispatchKeyEvent, input.DispatchKeyEventParams{
 			Type:                  evType,
 			Modifiers:             in.Modifiers,
 			Key:                   in.Key,
@@ -237,7 +242,9 @@ func (s *Server) handleComputerWSCommand(r *http.Request, sess *taskBrowserSessi
 		if in.Text == "" {
 			return ""
 		}
-		if _, err := chromedp.Call(tCtx, input.InsertText, input.InsertTextParams{Text: in.Text}); err != nil {
+		callCtx, callCancel := context.WithTimeout(tCtx, 8*time.Second)
+		defer callCancel()
+		if _, err := chromedp.Call(callCtx, input.InsertText, input.InsertTextParams{Text: in.Text}); err != nil {
 			return err.Error()
 		}
 	case "goto":

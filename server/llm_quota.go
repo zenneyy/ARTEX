@@ -289,9 +289,11 @@ func (s *Server) refreshLLMQuotaOnce(ctx context.Context, profileID int64) (llmQ
 			return llmQuotaView{}, ctx.Err()
 		}
 	}
-	defer llmQuotaInflight.Delete(profileID)
+	defer func() {
+		close(flight.done)
+		llmQuotaInflight.Delete(profileID)
+	}()
 	flight.view, flight.err = s.refreshLLMQuota(ctx, profileID)
-	close(flight.done)
 	return flight.view, flight.err
 }
 
@@ -428,8 +430,8 @@ func (s *Server) saveLLMQuota(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.CredentialID, cfg.CredentialHint = newID, hint
 	}
-	if cfg.IntervalMinutes <= 0 && req.IntervalMinutes == nil {
-		cfg.IntervalMinutes = llmQuotaDefaultMinutes
+	if cfg.IntervalMinutes < 0 {
+		cfg.IntervalMinutes = 0
 	}
 	if err := s.m.pg.SaveLLMQuotaConfig(cfg); err != nil {
 		writeInternalError(w, "llm.quota.save", err)
@@ -441,11 +443,20 @@ func (s *Server) saveLLMQuota(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 	if cfg.Enabled {
-		go func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		refreshNow := func() {
+			baseCtx := s.ctx
+			if baseCtx == nil {
+				baseCtx = context.Background()
+			}
+			ctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
 			defer cancel()
 			_, _ = s.refreshLLMQuotaOnce(ctx, id)
-		}()
+		}
+		if s.ctx != nil {
+			s.goBackground(refreshNow)
+		} else {
+			go refreshNow()
+		}
 	}
 }
 

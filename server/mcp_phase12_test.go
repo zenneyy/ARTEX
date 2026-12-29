@@ -15,8 +15,8 @@ type stubCoreTool struct {
 	desc string
 }
 
-func (s stubCoreTool) Name() string        { return s.name }
-func (s stubCoreTool) Description() string { return s.desc }
+func (s stubCoreTool) Name() string                { return s.name }
+func (s stubCoreTool) Description() string         { return s.desc }
 func (s stubCoreTool) InputSchema() map[string]any { return map[string]any{"type": "object"} }
 
 func TestValidateMCPServerConfig_HardenedStdioAndUV(t *testing.T) {

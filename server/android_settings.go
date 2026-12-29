@@ -9,11 +9,13 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/sandbox"
+	"github.com/Autumn-27/artex/traffic"
 )
 
 const (
@@ -318,20 +320,17 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pg := s.m.pg
+	boolUpdates := make(map[string]bool)
+	strUpdates := make(map[string]string)
+
 	if req.Enabled != nil {
-		if err := pg.SetBool(settingAndroidLabEnabled, *req.Enabled); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		boolUpdates[settingAndroidLabEnabled] = *req.Enabled
 	}
 	if req.DeviceMode != nil {
 		dm := strings.ToLower(strings.TrimSpace(*req.DeviceMode))
 		switch dm {
 		case "auto", "avd", "physical_usb", "physical_wifi":
-			if err := pg.SetSetting(settingAndroidLabDeviceMode, dm); err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
+			strUpdates[settingAndroidLabDeviceMode] = dm
 		default:
 			writeErr(w, 400, "invalid device_mode (must be auto|avd|physical_usb|physical_wifi)")
 			return
@@ -341,10 +340,7 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 		dk := strings.ToLower(strings.TrimSpace(*req.DeviceKind))
 		switch dk {
 		case "", "avd", "physical":
-			if err := pg.SetSetting(settingAndroidLabDeviceKind, dk); err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
+			strUpdates[settingAndroidLabDeviceKind] = dk
 		default:
 			writeErr(w, 400, "invalid device_kind (must be avd|physical)")
 			return
@@ -356,10 +352,7 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "invalid adb_socket")
 			return
 		}
-		if err := pg.SetSetting(settingAndroidLabADBSocket, val); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		strUpdates[settingAndroidLabADBSocket] = val
 	}
 	if req.Serial != nil {
 		val := strings.TrimSpace(*req.Serial)
@@ -367,10 +360,7 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "invalid serial")
 			return
 		}
-		if err := pg.SetSetting(settingAndroidLabSerial, val); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		strUpdates[settingAndroidLabSerial] = val
 	}
 	if req.WifiAddr != nil {
 		val := strings.TrimSpace(*req.WifiAddr)
@@ -378,10 +368,7 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "invalid wifi_addr")
 			return
 		}
-		if err := pg.SetSetting(settingAndroidLabWifiAddr, val); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		strUpdates[settingAndroidLabWifiAddr] = val
 	}
 	if req.FridaAddr != nil {
 		val := strings.TrimSpace(*req.FridaAddr)
@@ -389,10 +376,7 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "invalid frida_addr")
 			return
 		}
-		if err := pg.SetSetting(settingAndroidLabFridaAddr, val); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		strUpdates[settingAndroidLabFridaAddr] = val
 	}
 	if req.FridaPort != nil {
 		p := *req.FridaPort
@@ -400,29 +384,29 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "frida_port must be 1..65535")
 			return
 		}
-		if err := pg.SetSetting(settingAndroidLabFridaPort, strconv.Itoa(p)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		strUpdates[settingAndroidLabFridaPort] = strconv.Itoa(p)
 	}
 	if req.ProxyMode != nil {
 		m := strings.ToLower(strings.TrimSpace(*req.ProxyMode))
 		switch m {
 		case "off", "artex", "burp", "custom":
-			if err := pg.SetSetting(settingAndroidLabProxyMode, m); err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
+			strUpdates[settingAndroidLabProxyMode] = m
 		default:
 			writeErr(w, 400, "invalid proxy_mode (must be off|artex|burp|custom)")
 			return
 		}
 	}
 	if req.ProxyURL != nil {
-		if err := pg.SetSetting(settingAndroidLabProxyURL, strings.TrimSpace(*req.ProxyURL)); err != nil {
-			writeErr(w, 500, err.Error())
-			return
+		pu := strings.TrimSpace(*req.ProxyURL)
+		if pu != "" {
+			norm, perr := traffic.ValidateProxyURL(pu)
+			if perr != nil {
+				writeErr(w, 400, "invalid proxy_url: "+perr.Error())
+				return
+			}
+			pu = norm.String()
 		}
+		strUpdates[settingAndroidLabProxyURL] = pu
 	}
 	if req.SnapshotName != nil {
 		snap := strings.TrimSpace(*req.SnapshotName)
@@ -430,25 +414,25 @@ func (s *Server) putAndroidLabSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "invalid snapshot_name (alphanumeric, ., _, - only)")
 			return
 		}
-		if err := pg.SetSetting(settingAndroidLabSnapshotName, snap); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		strUpdates[settingAndroidLabSnapshotName] = snap
 	}
 	if req.AutoResetSnapshot != nil {
-		if err := pg.SetBool(settingAndroidLabAutoResetSnapshot, *req.AutoResetSnapshot); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
+		boolUpdates[settingAndroidLabAutoResetSnapshot] = *req.AutoResetSnapshot
 	}
 	if req.AllowDeviceInstall != nil {
-		if err := pg.SetBool(settingAndroidLabAllowInstall, *req.AllowDeviceInstall); err != nil {
+		boolUpdates[settingAndroidLabAllowInstall] = *req.AllowDeviceInstall
+	}
+	if req.AutoSetupFrida != nil {
+		boolUpdates[settingAndroidLabAutoSetupFrida] = *req.AutoSetupFrida
+	}
+	for k, v := range boolUpdates {
+		if err := pg.SetBool(k, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 	}
-	if req.AutoSetupFrida != nil {
-		if err := pg.SetBool(settingAndroidLabAutoSetupFrida, *req.AutoSetupFrida); err != nil {
+	for k, v := range strUpdates {
+		if err := pg.SetSetting(k, v); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -696,18 +680,33 @@ func (s *Server) testAndroidLabSettings(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket string) (devices []DiscoveredAndroidDevice, probed []string, recSocket string) {
-	seenDev := map[string]bool{}
-	for _, sock := range candidateADBSockets(preferredSocket) {
+	sockets := candidateADBSockets(preferredSocket)
+	probed = make([]string, len(sockets))
+	perSocket := make([][]DiscoveredAndroidDevice, len(sockets))
+
+	var sockWG sync.WaitGroup
+	for i, sock := range sockets {
 		label := sock
 		if label == "" {
 			label = "local:5037"
 		}
-		probed = append(probed, label)
-		out, err := runADBOnSocket(ctx, sock, 3*time.Second, "devices", "-l")
-		if err != nil {
-			continue
-		}
-		parsed := parseADBDevicesLong(string(out), sock)
+		probed[i] = label
+		sockWG.Add(1)
+		go func(idx int, sAddr string) {
+			defer sockWG.Done()
+			out, err := runADBOnSocket(ctx, sAddr, 3*time.Second, "devices", "-l")
+			if err != nil {
+				return
+			}
+			perSocket[idx] = parseADBDevicesLong(string(out), sAddr)
+		}(i, sock)
+	}
+	sockWG.Wait()
+
+	seenDev := map[string]bool{}
+	var inspectWG sync.WaitGroup
+	for i, parsed := range perSocket {
+		sock := sockets[i]
 		if len(parsed) > 0 && recSocket == "" {
 			recSocket = sock
 		}
@@ -717,38 +716,88 @@ func (s *Server) enumerateAndroidDevices(ctx context.Context, preferredSocket st
 				continue
 			}
 			seenDev[key] = true
-			if dev.State == "device" {
-				devCfg := agent.AndroidLabConfig{
-					ADBSocket: sock,
-					Serial:    dev.Serial,
-				}
-				getP := func(prop string) string {
-					b, pErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "getprop", prop)
-					if pErr != nil {
-						return ""
-					}
-					return strings.TrimSpace(string(b))
-				}
-				if m := getP("ro.product.model"); m != "" {
-					dev.Model = m
-				}
-				dev.API = getP("ro.build.version.sdk")
-				dev.AndroidRelease = getP("ro.build.version.release")
-				dev.ABI = getP("ro.product.cpu.abilist")
-				if getP("ro.kernel.qemu") == "1" {
-					dev.IsEmulator = true
-					dev.DeviceKind = "avd"
-				}
-				if idOut, idErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "su -c id 2>/dev/null || id"); idErr == nil {
-					dev.RootOK = strings.Contains(string(idOut), "uid=0")
-				}
-				if pmOut, pmErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "pm", "path", "com.android.vending"); pmErr == nil {
-					dev.PlayStoreInstalled = strings.Contains(string(pmOut), "package:")
-				}
-			}
+			idx := len(devices)
 			devices = append(devices, dev)
+			if dev.State == "device" {
+				inspectWG.Add(1)
+				go func(slot int, d DiscoveredAndroidDevice, sAddr string) {
+					defer inspectWG.Done()
+					devCfg := agent.AndroidLabConfig{
+						ADBSocket: sAddr,
+						Serial:    d.Serial,
+					}
+					getP := func(prop string) string {
+						b, pErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "getprop", prop)
+						if pErr != nil {
+							return ""
+						}
+						return strings.TrimSpace(string(b))
+					}
+					var propMu sync.Mutex
+					var pWG sync.WaitGroup
+					pWG.Add(7)
+					go func() {
+						defer pWG.Done()
+						if m := getP("ro.product.model"); m != "" {
+							propMu.Lock()
+							devices[slot].Model = m
+							propMu.Unlock()
+						}
+					}()
+					go func() {
+						defer pWG.Done()
+						v := getP("ro.build.version.sdk")
+						propMu.Lock()
+						devices[slot].API = v
+						propMu.Unlock()
+					}()
+					go func() {
+						defer pWG.Done()
+						v := getP("ro.build.version.release")
+						propMu.Lock()
+						devices[slot].AndroidRelease = v
+						propMu.Unlock()
+					}()
+					go func() {
+						defer pWG.Done()
+						v := getP("ro.product.cpu.abilist")
+						propMu.Lock()
+						devices[slot].ABI = v
+						propMu.Unlock()
+					}()
+					go func() {
+						defer pWG.Done()
+						if getP("ro.kernel.qemu") == "1" {
+							propMu.Lock()
+							devices[slot].IsEmulator = true
+							devices[slot].DeviceKind = "avd"
+							propMu.Unlock()
+						}
+					}()
+					go func() {
+						defer pWG.Done()
+						if idOut, idErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "su -c id 2>/dev/null || id"); idErr == nil {
+							ok := strings.Contains(string(idOut), "uid=0")
+							propMu.Lock()
+							devices[slot].RootOK = ok
+							propMu.Unlock()
+						}
+					}()
+					go func() {
+						defer pWG.Done()
+						if pmOut, pmErr := s.runAndroidLabADB(ctx, devCfg, 2*time.Second, "shell", "pm", "path", "com.android.vending"); pmErr == nil {
+							ok := strings.Contains(string(pmOut), "package:")
+							propMu.Lock()
+							devices[slot].PlayStoreInstalled = ok
+							propMu.Unlock()
+						}
+					}()
+					pWG.Wait()
+				}(idx, dev, sock)
+			}
 		}
 	}
+	inspectWG.Wait()
 	return devices, probed, recSocket
 }
 
@@ -864,7 +913,7 @@ func (s *Server) bootstrapRootedFridaServer(ctx context.Context, cfg agent.Andro
 	findCmd := `for p in /data/local/tmp/frida-server* /data/adb/modules/*frida*/frida-server* /data/adb/frida-server* /system/bin/frida-server; do if [ -x "$p" ]; then echo "$p"; break; fi; done`
 	out, err := s.runAndroidLabADB(ctx, cfg, 5*time.Second, "shell", "su -c '"+findCmd+"' 2>/dev/null || "+findCmd)
 	binPath := strings.TrimSpace(string(out))
-	if err != nil || binPath == "" || strings.ContainsAny(binPath, "\r\n\x00'\"`$;|&<>") {
+	if err != nil || binPath == "" || strings.ContainsAny(binPath, " \t\r\n\x00'\"`$;|&<>\\") {
 		return false, "no executable frida-server found under /data/local/tmp or /data/adb"
 	}
 
@@ -877,7 +926,11 @@ func (s *Server) bootstrapRootedFridaServer(ctx context.Context, cfg agent.Andro
 	if _, sErr := s.runAndroidLabADB(ctx, cfg, 6*time.Second, "shell", startCmd); sErr != nil {
 		return false, fmt.Sprintf("failed to launch %s: %v", binPath, sErr)
 	}
-	time.Sleep(800 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err().Error()
+	case <-time.After(800 * time.Millisecond):
+	}
 	return true, fmt.Sprintf("started %s", binPath)
 }
 
@@ -1436,9 +1489,16 @@ func (s *Server) androidLabPlaygroundRun(w http.ResponseWriter, r *http.Request)
 			writeErr(w, 404, fmt.Sprintf("package %s not installed on AVD (%s)", pkg, strings.TrimSpace(string(pmOut))))
 			return
 		}
-		destDir := filepath.Join(s.dataDir, "android_pulled", pkg)
-		if req.TaskID > 0 && s.dataDir != "" {
-			destDir = filepath.Join(s.dataDir, "tasks", strconv.FormatInt(req.TaskID, 10), "uploads", "apk_pulled_"+pkg)
+		baseDir := s.dataDir
+		if baseDir == "" && s.m != nil {
+			baseDir = s.m.dir
+		}
+		if baseDir == "" {
+			baseDir = os.TempDir()
+		}
+		destDir := filepath.Join(baseDir, "android_pulled", pkg)
+		if req.TaskID > 0 && baseDir != "" {
+			destDir = filepath.Join(baseDir, "tasks", strconv.FormatInt(req.TaskID, 10), "uploads", "apk_pulled_"+pkg)
 		}
 		if mkErr := os.MkdirAll(destDir, 0o750); mkErr != nil {
 			writeErr(w, 500, mkErr.Error())

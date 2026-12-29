@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"fmt"
 	"io"
-	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -365,6 +365,54 @@ func TestFetchReleaseRetriesOn5xx(t *testing.T) {
 	}
 	if rel.TagName != "v9.9.9" || calls.Load() != 2 {
 		t.Fatalf("tag=%s calls=%d", rel.TagName, calls.Load())
+	}
+}
+
+func TestDownloadRejectsMismatchedContentRange(t *testing.T) {
+	content := bytes.Repeat([]byte("range-guard-"), 100)
+	partial := content[:50]
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Buggy proxy returns 206 starting at byte 0 instead of requested offset 50.
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(content)-1, len(content)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(content)
+	}))
+	t.Cleanup(srv.Close)
+
+	dst := filepath.Join(t.TempDir(), "asset.zip.part")
+	if err := os.WriteFile(dst, partial, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := downloadResilient(testCtx(), srv.Client(),
+		[]string{srv.URL}, dst, int64(len(content)),
+		func(Phase, int, string) {}, "asset.zip")
+	if err == nil {
+		t.Fatal("expected error for mismatched Content-Range offset")
+	}
+	got, rerr := os.ReadFile(dst)
+	if rerr != nil || !bytes.Equal(got, partial) {
+		t.Fatalf("partial file was corrupted despite Content-Range mismatch: len=%d err=%v", len(got), rerr)
+	}
+}
+
+func TestValidateContentRange(t *testing.T) {
+	if err := validateContentRange("bytes 10-99/100", 10, 100); err != nil {
+		t.Fatalf("valid Content-Range rejected: %v", err)
+	}
+	if err := validateContentRange("bytes 10-99/*", 10, 100); err != nil {
+		t.Fatalf("valid wildcard Content-Range rejected: %v", err)
+	}
+	for _, bad := range []string{
+		"",
+		"items 10-99/100",
+		"bytes 0-99/100",
+		"bytes 10-99/200",
+		"bytes 20-10/100",
+		"bytes 10-100/100",
+	} {
+		if err := validateContentRange(bad, 10, 100); err == nil {
+			t.Errorf("expected error for Content-Range %q", bad)
+		}
 	}
 }
 

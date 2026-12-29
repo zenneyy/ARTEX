@@ -185,3 +185,14 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 		t.Fatalf("oversized http body was not truncated: len=%d", len(out))
 	}
 }
+
+func TestCustomToolRejectsMalformedJSON(t *testing.T) {
+	s := &Server{}
+	res, err := s.runHTTPTool(context.Background(), json.RawMessage(`{bad`), map[string]any{}, nil)
+	if err != nil {
+		t.Fatalf("unexpected Go error: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("expected IsError=true for malformed http exec JSON, got %+v", res)
+	}
+}

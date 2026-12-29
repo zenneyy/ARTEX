@@ -1,13 +1,11 @@
 package selfupdate
 
 import (
-	"archive/zip"
 	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
-	"path"
 	"runtime"
 	"strings"
 	"time"
@@ -214,41 +212,7 @@ func extractBinary(zipPath, dst string) error {
 	if runtime.GOOS == "windows" {
 		want = "artex.exe"
 	}
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return fmt.Errorf("打开发布包: %w", err)
-	}
-	defer zr.Close()
-
-	for _, entry := range zr.File {
-		if entry.FileInfo().IsDir() || !strings.EqualFold(path.Base(entry.Name), want) {
-			continue
-		}
-		rc, err := entry.Open()
-		if err != nil {
-			return fmt.Errorf("读取 %s: %w", entry.Name, err)
-		}
-		defer rc.Close()
-
-		f, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
-		if err != nil {
-			return fmt.Errorf("写出新二进制: %w", err)
-		}
-		defer f.Close()
-
-		n, err := io.Copy(f, io.LimitReader(rc, maxBinarySize+1))
-		if err != nil {
-			return fmt.Errorf("解压 %s: %w", entry.Name, err)
-		}
-		if n > maxBinarySize {
-			return fmt.Errorf("发布包内的可执行文件超过 %s，拒绝解压", humanSize(maxBinarySize))
-		}
-		if n == 0 {
-			return fmt.Errorf("发布包内的 %s 是空文件", want)
-		}
-		return f.Sync()
-	}
-	return fmt.Errorf("发布包里没有找到 %s", want)
+	return extractMemberFromZip(zipPath, want, dst)
 }
 
 // checkWritable 提前确认目录可写。没有这一步，非 root 运行、或二进制被放在系统

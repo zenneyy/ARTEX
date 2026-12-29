@@ -81,7 +81,7 @@ func TestSameProviderRetryDisabled(t *testing.T) {
 }
 
 // Values beyond the sane range are clamped on the way into the DB, so a hostile
-// or fat-fingered payload can't park a worker for a day.
+// or fat-fingered payload can't park a worker beyond the configured ceiling.
 func TestRetryRuleClamp(t *testing.T) {
 	pol := db.LLMRetryPolicy{
 		Connect: db.RetryRule{Attempts: -50, IntervalMS: -1},
@@ -91,7 +91,8 @@ func TestRetryRuleClamp(t *testing.T) {
 	if got.ConnectAttempts != -1 || got.ConnectInterval != 0 {
 		t.Fatalf("connect=%d/%v, want -1 attempts and no interval", got.ConnectAttempts, got.ConnectInterval)
 	}
-	if got.StreamAttempts != 20 || got.StreamInterval != time.Hour {
-		t.Fatalf("stream=%d/%v, want the 20-attempt / 1h caps", got.StreamAttempts, got.StreamInterval)
+	wantInterval := time.Duration(db.MaxRetryIntervalMS) * time.Millisecond
+	if got.StreamAttempts != db.MaxRetryAttempts || got.StreamInterval != wantInterval {
+		t.Fatalf("stream=%d/%v, want %d attempts / %v caps", got.StreamAttempts, got.StreamInterval, db.MaxRetryAttempts, wantInterval)
 	}
 }

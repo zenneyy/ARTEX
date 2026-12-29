@@ -388,6 +388,7 @@ func (s *Server) tlsImport(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) tlsSelfSigned(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if s.tlsMgr == nil {
 		writeErr(w, http.StatusServiceUnavailable, "证书管理器未初始化")
 		return
@@ -444,7 +445,11 @@ func (s *Server) tlsACMECreate(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, "已有一个 ACME 申请在进行中")
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 10*time.Minute)
 	s.tlsCancel = cancel
 	s.tlsMu.Unlock()
 	abort := func(code int, msg string) {

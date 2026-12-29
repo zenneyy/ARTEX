@@ -515,3 +515,24 @@ func TestTargetArtifactsBlock_SeedQueuesAndExtensionBrowserMatrix(t *testing.T) 
 		t.Fatalf("expected engines field in extensionBrowsersMatrix response: %+v", mat)
 	}
 }
+
+func TestAndroidLabPutSettingsAtomicValidation(t *testing.T) {
+	m, err := NewManager(tempDir(t), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	s := &Server{m: m}
+	_ = m.pg.SetBool(settingAndroidLabEnabled, false)
+
+	body := `{"enabled":true,"proxy_url":"javascript:alert(1)"}`
+	req := httptest.NewRequest(http.MethodPut, "/api/settings/android-lab", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	s.putAndroidLabSettings(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid proxy_url, got %d %s", rec.Code, rec.Body.String())
+	}
+	if m.pg.GetBool(settingAndroidLabEnabled, false) {
+		t.Fatal("putAndroidLabSettings must not partially persist enabled=true when later validation fails")
+	}
+}

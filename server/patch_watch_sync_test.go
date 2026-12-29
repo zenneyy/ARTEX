@@ -262,3 +262,59 @@ func TestPatchWatchAPI_SourcesEventsAnalyzeAndVersionRecon(t *testing.T) {
 		t.Fatalf("expected sbom_total >= 1 in CRS patch_watch summary, got %v", pwMap)
 	}
 }
+
+func TestPatchWatchLockCleanupAndInflightDedup(t *testing.T) {
+	unlock := lockPatchWatch(987654)
+	patchWatchPollMu.Lock()
+	_, exists := patchWatchLocks[987654]
+	patchWatchPollMu.Unlock()
+	if !exists {
+		unlock()
+		t.Fatal("expected lock entry present while held")
+	}
+	unlock()
+	patchWatchPollMu.Lock()
+	_, stillExists := patchWatchLocks[987654]
+	patchWatchPollMu.Unlock()
+	if stillExists {
+		t.Fatal("expected refcounted lock entry deleted after final unlock")
+	}
+
+	if !tryClaimPatchWatchPoll(4321) {
+		t.Fatal("expected first claim to succeed")
+	}
+	if tryClaimPatchWatchPoll(4321) {
+		releasePatchWatchPoll(4321)
+		t.Fatal("expected overlapping poll claim to be deduplicated")
+	}
+	releasePatchWatchPoll(4321)
+	if !tryClaimPatchWatchPoll(4321) {
+		t.Fatal("expected claim to succeed after release")
+	}
+	releasePatchWatchPoll(4321)
+}
+
+func TestPatchWatchWebhookValidation(t *testing.T) {
+	m, err := NewManager(tempDir(t), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	s := &Server{m: m}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/patch-watch/bad/webhook", nil)
+	req.SetPathValue("id", "bad")
+	s.handlePatchWatchWebhook(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid id, got %d", rec.Code)
+	}
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/api/patch-watch/99999999/webhook", nil)
+	req2.SetPathValue("id", "99999999")
+	s.handlePatchWatchWebhook(rec2, req2)
+	if rec2.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown watch source, got %d", rec2.Code)
+	}
+}

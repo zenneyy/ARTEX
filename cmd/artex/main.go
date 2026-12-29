@@ -24,6 +24,7 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/hosttools"
+	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/resource"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/selfupdate"
@@ -307,8 +308,9 @@ func run() int {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), resolveShutdownTimeout(config.Snapshot().Config.Server))
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
-	_ = telemetry.Shutdown(shutdownCtx)
 	srv.Close()
+	_ = llmrec.CloseAll(shutdownCtx)
+	_ = telemetry.Shutdown(shutdownCtx)
 	return code
 }
 
@@ -423,23 +425,30 @@ func extractDSNPort(dsn string, fallback int) int {
 	return fallback
 }
 
-// buildHTTPServer constructs the HTTP server using config.ServerConfig overrides
-// when positive, falling back to defaults (10s/30s/60s/120s).
+// buildHTTPServer constructs the HTTP server using config.ServerConfig overrides:
+// positive values set seconds, negative values disable the timeout (0) for streaming
+// endpoints, and 0 falls back to defaults (10s/30s/60s/120s).
 func buildHTTPServer(addr string, handler http.Handler, cfg config.ServerConfig) *http.Server {
 	readHeader := 10 * time.Second
 	if cfg.ReadHeaderTimeoutSec > 0 {
 		readHeader = time.Duration(cfg.ReadHeaderTimeoutSec) * time.Second
 	}
 	readTO := 30 * time.Second
-	if cfg.ReadTimeoutSec > 0 {
+	if cfg.ReadTimeoutSec < 0 {
+		readTO = 0
+	} else if cfg.ReadTimeoutSec > 0 {
 		readTO = time.Duration(cfg.ReadTimeoutSec) * time.Second
 	}
 	writeTO := 60 * time.Second
-	if cfg.WriteTimeoutSec > 0 {
+	if cfg.WriteTimeoutSec < 0 {
+		writeTO = 0
+	} else if cfg.WriteTimeoutSec > 0 {
 		writeTO = time.Duration(cfg.WriteTimeoutSec) * time.Second
 	}
 	idleTO := 120 * time.Second
-	if cfg.IdleTimeoutSec > 0 {
+	if cfg.IdleTimeoutSec < 0 {
+		idleTO = 0
+	} else if cfg.IdleTimeoutSec > 0 {
 		idleTO = time.Duration(cfg.IdleTimeoutSec) * time.Second
 	}
 	return &http.Server{

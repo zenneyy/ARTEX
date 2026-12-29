@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // Repo 是发布源。写死而不是做成配置项：更新源可配等于给任何能改配置的人一条
@@ -73,6 +75,19 @@ type Asset struct {
 	Size int64  `json:"size"`
 }
 
+var (
+	defaultClientTimeout       = 30 * time.Minute
+	defaultTLSHandshakeTimeout = 15 * time.Second
+	maxReleaseJSONBytes        = int64(4 << 20)
+)
+
+func effectiveClientTimeout() time.Duration {
+	if sec := config.Snapshot().Config.Update.TimeoutSec; sec > 0 {
+		return time.Duration(sec) * time.Second
+	}
+	return defaultClientTimeout
+}
+
 // NewClient 构造一个只认 GitHub 域名的 HTTP 客户端。proxy 为空则直连。
 //
 // 刻意不复用默认 Transport：升级链路必须强制走 TLS 且校验证书，不能被别处
@@ -80,7 +95,7 @@ type Asset struct {
 func NewClient(proxy string) *http.Client {
 	tr := &http.Transport{
 		ForceAttemptHTTP2:   true,
-		TLSHandshakeTimeout: 15 * time.Second,
+		TLSHandshakeTimeout: defaultTLSHandshakeTimeout,
 	}
 	if p := strings.TrimSpace(proxy); p != "" {
 		if pu, err := url.Parse(p); err == nil {
@@ -89,7 +104,7 @@ func NewClient(proxy string) *http.Client {
 	}
 	return &http.Client{
 		Transport: tr,
-		Timeout:   30 * time.Minute, // 下载整包，不能按请求级超时卡死
+		Timeout:   effectiveClientTimeout(), // 下载整包，不能按请求级超时卡死
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 10 {
 				return fmt.Errorf("重定向次数过多")
@@ -197,7 +212,7 @@ func fetchReleaseOnce(ctx context.Context, c *http.Client, apiURL, what string) 
 	}
 
 	var rel Release
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxReleaseJSONBytes)).Decode(&rel); err != nil {
 		return nil, false, fmt.Errorf("解析 Release 失败: %w", err)
 	}
 	if strings.TrimSpace(rel.TagName) == "" {

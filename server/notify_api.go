@@ -57,6 +57,9 @@ type notifyDeliveryDTO struct {
 }
 
 func toNotifyChannelDTO(ch *db.NotificationChannel) notifyChannelDTO {
+	if ch == nil {
+		return notifyChannelDTO{Config: map[string]any{}, SecretKeys: []string{}}
+	}
 	var cfg map[string]any
 	if len(ch.Config) > 0 {
 		_ = json.Unmarshal(ch.Config, &cfg)
@@ -84,6 +87,9 @@ func toNotifyChannelDTO(ch *db.NotificationChannel) notifyChannelDTO {
 }
 
 func toNotifyDeliveryDTO(dl *db.NotificationDelivery) notifyDeliveryDTO {
+	if dl == nil {
+		return notifyDeliveryDTO{}
+	}
 	snap, _ := parseSnapshot(dl)
 	dto := notifyDeliveryDTO{
 		ID:          dl.ID,
@@ -134,6 +140,7 @@ func (s *Server) notifyMeta(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{
 		"kinds":               kinds,
+		"severities":          []string{"exceptional", "critical", "high", "medium", "low"},
 		"enabled":             pg.GetBool(settingNotifyEnabled, true),
 		"public_base_url":     baseURL,
 		"digest_interval_min": digest,
@@ -180,6 +187,7 @@ func (s *Server) notifyCreateChannel(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req notifyChannelRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
@@ -266,6 +274,7 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 		notifyChannelLookupErr(w, err)
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	var req notifyChannelRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "请求体不是合法 JSON: "+err.Error())
@@ -429,8 +438,8 @@ func (s *Server) notifyTestChannel(w http.ResponseWriter, r *http.Request) {
 	// 测试消息只有一条，送达条数这里不需要（渠道长度上限对单条消息而言
 	// 由截断兜底，不涉及分段）。
 	if _, err := channel.Send(r.Context(), cfg, msg); err != nil {
-		// 把渠道返回的原始错误如实回给用户——这是他们调试配置的唯一线索。
-		writeErr(w, 502, err.Error())
+		// 把渠道返回的原始错误脱敏后回给用户——这是他们调试配置的唯一线索。
+		writeErr(w, 502, sanitizeNotifyError(err.Error()))
 		return
 	}
 	writeJSON(w, 200, map[string]any{

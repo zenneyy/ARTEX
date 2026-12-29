@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -205,16 +206,26 @@ func (s *Server) proxyPoolGet(w http.ResponseWriter, r *http.Request) {
 	last := s.m.proxyCheckLast
 	s.m.proxyCheckMu.Unlock()
 	eff, socks5Blocked := s.effectivePoolEntries(st)
+	maskedEntries := make([]traffic.PoolEntry, len(st.Entries))
+	for i, e := range st.Entries {
+		e.URL = maskProxy(e.URL)
+		maskedEntries[i] = e
+	}
+	maskedRunning := make([]traffic.PoolEntry, len(running))
+	for i, e := range running {
+		e.URL = maskProxy(e.URL)
+		maskedRunning[i] = e
+	}
 	writeJSON(w, 200, map[string]any{
-		"entries":                st.Entries,
+		"entries":                maskedEntries,
 		"strategy":               st.Strategy,
 		"enabled":                st.Enabled,
 		"total":                  len(st.Entries),
 		"effective_total":        len(eff),
 		"socks5_blocked":         socks5Blocked,
 		"socks5_allowed":         s.socks5Allowed(),
-		"running":                running,
-		"usable":                 s.usableProxyCount(running),
+		"running":                maskedRunning,
+		"usable":                 s.usableProxyCount(maskedRunning),
 		"capturing":              s.m.TrafficEnabled(),
 		"check_target":           settingOr(s.m.pg, settingProxyCheckTarget, defaultProxyCheckTarget),
 		"health_minutes":         intSetting(s.m.pg, settingProxyHealthMinutes, defaultProxyHealthMinutes),
@@ -285,10 +296,24 @@ func (s *Server) proxyPoolPut(w http.ResponseWriter, r *http.Request) {
 	} else {
 		st.Enabled = prev.Enabled
 	}
-	// 校验:URL 可解析、权重下限、名称去重留白
+	prevByMasked := make(map[string]traffic.PoolEntry, len(prev.Entries)*2)
+	for _, pe := range prev.Entries {
+		prevByMasked[pe.URL] = pe
+		prevByMasked[maskProxy(pe.URL)] = pe
+	}
+	// 校验:URL 可解析、权重下限、名称去重留白（保留 GET 掩码 **** 回传时的原密码）
 	seen := map[string]bool{}
 	for i := range st.Entries {
 		e := &st.Entries[i]
+		if pu, perr := url.Parse(strings.TrimSpace(e.URL)); perr == nil && pu.User != nil {
+			if pwd, hasPwd := pu.User.Password(); hasPwd && pwd == "****" {
+				if orig, ok := prevByMasked[strings.TrimSpace(e.URL)]; ok {
+					e.URL = orig.URL
+				} else if orig, ok := prevByMasked[maskProxy(strings.TrimSpace(e.URL))]; ok {
+					e.URL = orig.URL
+				}
+			}
+		}
 		norm, err := traffic.ValidateProxyURL(e.URL)
 		if err != nil {
 			writeErr(w, 400, err.Error())
@@ -314,12 +339,13 @@ func (s *Server) proxyPoolPut(w http.ResponseWriter, r *http.Request) {
 		}
 		seen[e.URL] = true
 	}
-	if err := s.applyProxyPool(st); err != nil {
-		writeErr(w, 400, err.Error())
-		return
-	}
 	if err := s.saveProxyPool(st); err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if err := s.applyProxyPool(st); err != nil {
+		_ = s.saveProxyPool(*prev)
+		writeErr(w, 400, err.Error())
 		return
 	}
 	// 严格出口开关独立于池条目：显式传了就持久化并立即生效（页面「保存并热应用」）。
@@ -369,12 +395,38 @@ func parseProxyLine(raw string) (name, u string, comment bool, err error) {
 		name = strings.TrimSpace(line[:i])
 		line = strings.TrimSpace(line[i+1:])
 	}
-	// host:port:user:pass(最常见的付费商导出格式)
-	if strings.Count(line, ":") == 3 && !strings.Contains(line, "://") {
-		parts := strings.SplitN(line, ":", 4)
-		if strings.Contains(parts[0], ".") && parts[1] != "" {
-			u = fmt.Sprintf("http://%s:%s@%s:%s", parts[2], parts[3], parts[0], parts[1])
-			return name, u, false, nil
+	// host:port:user:pass 及 [::1]:port:user:pass (最常见的付费商导出格式，支持密码含冒号或特殊字符)
+	if !strings.Contains(line, "://") {
+		var host, port, user, pass string
+		matched := false
+		if strings.HasPrefix(line, "[") {
+			if end := strings.Index(line, "]:"); end > 1 {
+				rest := line[end+2:]
+				parts := strings.SplitN(rest, ":", 3)
+				if len(parts) == 3 && parts[0] != "" {
+					host, port, user, pass = line[:end+1], parts[0], parts[1], parts[2]
+					matched = true
+				}
+			}
+		} else if strings.Count(line, ":") >= 3 {
+			parts := strings.SplitN(line, ":", 4)
+			if len(parts) == 4 && parts[0] != "" && parts[1] != "" {
+				host, port, user, pass = parts[0], parts[1], parts[2], parts[3]
+				matched = true
+			}
+		}
+		if matched {
+			pnum, perr := strconv.Atoi(port)
+			bareHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+			if perr == nil && pnum >= 1 && pnum <= 65535 &&
+				(strings.Contains(bareHost, ".") || strings.EqualFold(bareHost, "localhost") || net.ParseIP(bareHost) != nil) {
+				uObj := &url.URL{
+					Scheme: "http",
+					User:   url.UserPassword(user, pass),
+					Host:   net.JoinHostPort(bareHost, port),
+				}
+				return name, uObj.String(), false, nil
+			}
 		}
 	}
 	if strings.HasPrefix(strings.ToLower(line), "socks://") {
@@ -522,7 +574,7 @@ func (s *Server) proxyPoolBulk(w http.ResponseWriter, r *http.Request) {
 			for i, f := range incoming {
 				entries[i] = f.entry
 			}
-			results := probeProxies(context.Background(), entries, target, timeout, importVerifyConcurrency)
+			results := probeProxies(r.Context(), entries, target, timeout, importVerifyConcurrency)
 			dropNew := map[string]bool{}
 			disableExisting := map[string]bool{}
 			for i, res := range results {
@@ -604,6 +656,26 @@ func (s *Server) proxyPoolBulk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+var (
+	proxyProbeDirectOnce      sync.Once
+	proxyProbeDirectTransport *http.Transport
+)
+
+func getProxyProbeDirectTransport() *http.Transport {
+	proxyProbeDirectOnce.Do(func() {
+		proxyProbeDirectTransport = &http.Transport{
+			Proxy: nil,
+			DialContext: sandbox.SSRFProtectedDialContextWithOptions(sandbox.SSRFOptions{
+				BlockPrivate:                 false,
+				RespectInternalTargetsConfig: true,
+			}),
+			MaxIdleConns:    32,
+			IdleConnTimeout: 30 * time.Second,
+		}
+	})
+	return proxyProbeDirectTransport
+}
+
 // targetReachableDirect 判断验活目标「本机直连」是否可达——不可达时验活没有意义
 // （所有代理都会报错），必须跳过而不是把整包代理判死。
 func targetReachableDirect(target string, timeout time.Duration) bool {
@@ -613,11 +685,8 @@ func targetReachableDirect(target string, timeout time.Duration) bool {
 	// 强制直连：装机环境的 HTTP_PROXY/HTTPS_PROXY 会污染默认 Transport，
 	// 让「验活目标直连可达」误判（走代理可达 ≠ 直连可达），验活结果失真。
 	hc := &http.Client{
-		Timeout: timeout,
-		Transport: &http.Transport{
-			Proxy:       nil,
-			DialContext: sandbox.SSRFProtectedDialContext(false),
-		},
+		Timeout:   timeout,
+		Transport: getProxyProbeDirectTransport(),
 	}
 	resp, err := hc.Get(target)
 	if err != nil {
@@ -707,7 +776,7 @@ func (s *Server) proxyPoolCheck(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[slot] = checkOneProxy(context.Background(), fullIndex, echo, entry.URL, target, timeout)
+			results[slot] = checkOneProxy(r.Context(), fullIndex, echo, entry.URL, target, timeout)
 		}(i, sel.index, sel.entry, masked)
 	}
 	wg.Wait()
@@ -792,8 +861,12 @@ func checkOneProxy(ctx context.Context, idx int, masked, raw, target string, tim
 		}
 	}
 	transport := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(false),
+		DialContext: sandbox.SSRFProtectedDialContextWithOptions(sandbox.SSRFOptions{
+			BlockPrivate:                 false,
+			RespectInternalTargetsConfig: true,
+		}),
 	}
+	defer transport.CloseIdleConnections()
 	switch proxyURL.Scheme {
 	case "socks5", "socks5h":
 		// SOCKS5 交给 x/net/proxy 拨号:http.Transport 只认 HTTP 代理。
@@ -853,7 +926,10 @@ func socksDial(ctx context.Context, proxyURL *url.URL, addr string) (net.Conn, e
 		auth = &proxy.Auth{User: proxyURL.User.Username(), Password: pass}
 	}
 	dialer, err := proxy.SOCKS5("tcp", proxyURL.Host, auth, &ssrfSocksForwarder{
-		dialContext: sandbox.SSRFProtectedDialContext(false),
+		dialContext: sandbox.SSRFProtectedDialContextWithOptions(sandbox.SSRFOptions{
+			BlockPrivate:                 false,
+			RespectInternalTargetsConfig: true,
+		}),
 	})
 	if err != nil {
 		return nil, err

@@ -87,6 +87,7 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
 	writeJSON(w, 200, map[string]any{"key": req.Key})
 }
 
@@ -130,6 +131,7 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -143,6 +145,7 @@ func (s *Server) pgDeleteCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
 	writeJSON(w, 200, map[string]any{"deleted": key})
 }
 
@@ -192,8 +195,11 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Kind == "command" {
 		var spec commandExec
-		_ = json.Unmarshal(req.Exec, &spec)
-		rendered := renderTemplate(spec.Command, params, shellQuote)
+		if err := json.Unmarshal(req.Exec, &spec); err != nil {
+			writeErr(w, 400, "command exec 配置 JSON 无效: "+err.Error())
+			return
+		}
+		rendered := renderCommandTemplate(spec.Command, params, !sandbox.ActiveRunner().IsRemote() && runtime.GOOS == "windows")
 		bashJSON, _ := json.Marshal(map[string]any{"command": rendered})
 		if reason, blocked := g.EvaluatePreTool(ctx, "Bash", bashJSON); blocked {
 			writeJSON(w, 200, map[string]any{"output": "Guard 拦截: " + reason, "is_error": true})
@@ -308,8 +314,10 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 	key, kind, execRaw := t.Key, t.Kind, t.Exec
 	run := func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 		var params map[string]any
-		if len(in) > 0 {
-			_ = json.Unmarshal(in, &params)
+		if len(strings.TrimSpace(string(in))) > 0 {
+			if err := json.Unmarshal(in, &params); err != nil {
+				return actool.Errorf(fmt.Sprintf("参数 JSON 解析失败: %v", err)), nil
+			}
 		}
 		if params == nil {
 			params = map[string]any{}
@@ -371,7 +379,9 @@ func ensureSchema(raw json.RawMessage) map[string]any {
 
 func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec commandExec
-	_ = json.Unmarshal(execRaw, &spec)
+	if err := json.Unmarshal(execRaw, &spec); err != nil {
+		return actool.Errorf(fmt.Sprintf("command exec 解析失败: %v", err)), nil
+	}
 	if strings.TrimSpace(spec.Command) == "" {
 		return actool.Errorf("command 为空"), nil
 	}
@@ -391,7 +401,9 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 
 func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec scriptExec
-	_ = json.Unmarshal(execRaw, &spec)
+	if err := json.Unmarshal(execRaw, &spec); err != nil {
+		return actool.Errorf(fmt.Sprintf("script exec 解析失败: %v", err)), nil
+	}
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code 为空"), nil
 	}
@@ -399,13 +411,44 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 	if interp == "" {
 		return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
 	}
-	workDir := s.m.dir
+	workDir := ""
+	if s.m != nil {
+		workDir = s.m.dir
+	}
 	var sessionEnv []string
 	if tc != nil {
 		if tc.WorkingDir != "" {
 			workDir = tc.WorkingDir
 		}
-		sessionEnv = tc.Env
+		sessionEnv = append(sessionEnv, tc.Env...)
+	}
+	if s.m != nil {
+		hasEnv := func(name string) bool {
+			prefix := name + "="
+			for _, e := range sessionEnv {
+				if strings.HasPrefix(e, prefix) {
+					return true
+				}
+			}
+			return false
+		}
+		if proxyAddr := strings.TrimSpace(s.m.AuthenticatedProxyAddr()); proxyAddr != "" {
+			if !strings.Contains(proxyAddr, "://") {
+				proxyAddr = "http://" + proxyAddr
+			}
+			for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY"} {
+				if !hasEnv(k) {
+					sessionEnv = append(sessionEnv, k+"="+proxyAddr)
+				}
+			}
+		}
+		if ca := strings.TrimSpace(s.m.ProxyCACert()); ca != "" {
+			for _, k := range []string{"SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"} {
+				if !hasEnv(k) {
+					sessionEnv = append(sessionEnv, k+"="+ca)
+				}
+			}
+		}
 	}
 	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
 	if err != nil {
@@ -495,7 +538,11 @@ func validateCustomToolSpec(ctx context.Context, kind string, execRaw json.RawMe
 			}
 		}
 		if !strings.Contains(spec.URL, "{") {
-			if err := sandbox.ValidateExternalURL(ctx, spec.URL, false, false, controlPorts...); err != nil {
+			if err := sandbox.ValidateExternalURLWithOptions(ctx, spec.URL, sandbox.SSRFOptions{
+				BlockPrivate:                 false,
+				RespectInternalTargetsConfig: true,
+				BlockedPorts:                 controlPorts,
+			}); err != nil {
 				return fmt.Errorf("http url 安全校验失败: %w", err)
 			}
 		}
@@ -573,7 +620,9 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec httpExec
-	_ = json.Unmarshal(execRaw, &spec)
+	if err := json.Unmarshal(execRaw, &spec); err != nil {
+		return actool.Errorf(fmt.Sprintf("http exec 解析失败: %v", err)), nil
+	}
 	method := strings.ToUpper(strings.TrimSpace(spec.Method))
 	if method == "" {
 		method = "GET"
@@ -588,7 +637,12 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	runCtx, cancel := context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 30000))
 	defer cancel()
 	controlPorts := s.activeControlPorts()
-	if err := sandbox.ValidateExternalURL(runCtx, rawURL, false, false, controlPorts...); err != nil {
+	ssrfOpts := sandbox.SSRFOptions{
+		BlockPrivate:                 false,
+		RespectInternalTargetsConfig: true,
+		BlockedPorts:                 controlPorts,
+	}
+	if err := sandbox.ValidateExternalURLWithOptions(runCtx, rawURL, ssrfOpts); err != nil {
 		guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked custom http tool target url=%q err=%v", rawURL, err))
 		return actool.Errorf(fmt.Sprintf("http url 被安全策略拦截: %v", err)), nil
 	}
@@ -607,9 +661,12 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 		}
 		req.Header.Set(k, val)
 	}
-	tr, perr := s.httpProxyTransport(runCtx, spec, controlPorts...)
+	tr, trCleanup, perr := s.httpProxyTransport(runCtx, spec, controlPorts...)
 	if perr != nil {
 		return actool.Errorf(fmt.Sprintf("proxy 配置错误: %v", perr)), nil
+	}
+	if trCleanup != nil {
+		defer trCleanup()
 	}
 	client := &http.Client{
 		Timeout:   timeoutOr(spec.TimeoutMs, 30000),
@@ -618,7 +675,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 			if len(via) >= 10 {
 				return fmt.Errorf("too many redirects")
 			}
-			return sandbox.ValidateExternalURL(r.Context(), r.URL.String(), false, false, controlPorts...)
+			return sandbox.ValidateExternalURLWithOptions(r.Context(), r.URL.String(), ssrfOpts)
 		},
 	}
 	resp, err := client.Do(req)
@@ -634,10 +691,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 
 // httpProxyTransport builds a Transport for the http tool's proxy config with
 // SSRF-protected dialing. use_recording_proxy routes through the recording proxy + trusts its CA.
-func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec, controlPorts ...int) (*http.Transport, error) {
-	tr := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(false, controlPorts...),
-	}
+func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec, controlPorts ...int) (*http.Transport, func(), error) {
 	proxyStr := strings.TrimSpace(spec.Proxy)
 	var caFile string
 	if spec.UseRecordingProxy && s.m != nil {
@@ -651,19 +705,26 @@ func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec, controlP
 		}
 	}
 	if proxyStr == "" {
-		return tr, nil
+		return getSharedDirectProxyTransport(), nil, nil
 	}
 	if !spec.UseRecordingProxy {
 		if err := validateProxyURL(ctx, proxyStr, controlPorts...); err != nil {
 			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked custom http tool proxy=%q err=%v", proxyStr, err))
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	pu, err := url.Parse(proxyStr)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	tr.Proxy = http.ProxyURL(pu)
+	tr := &http.Transport{
+		DialContext: sandbox.SSRFProtectedDialContextWithOptions(sandbox.SSRFOptions{
+			BlockPrivate:                 false,
+			RespectInternalTargetsConfig: true,
+			BlockedPorts:                 controlPorts,
+		}),
+		Proxy: http.ProxyURL(pu),
+	}
 	if caFile != "" {
 		if pem, err := os.ReadFile(caFile); err == nil {
 			pool := x509.NewCertPool()
@@ -672,7 +733,7 @@ func (s *Server) httpProxyTransport(ctx context.Context, spec httpExec, controlP
 			}
 		}
 	}
-	return tr, nil
+	return tr, tr.CloseIdleConnections, nil
 }
 
 // ---------- helpers ----------

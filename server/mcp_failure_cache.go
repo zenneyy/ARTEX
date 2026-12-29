@@ -14,8 +14,11 @@ import (
 	"time"
 )
 
-const defaultMCPFailureCooldown = 15 * time.Second
-const maxMCPFailureCooldown = 5 * time.Minute
+const (
+	defaultMCPFailureCooldown = 15 * time.Second
+	maxMCPFailureCooldown     = 5 * time.Minute
+	maxMCPFailureEntries      = 256
+)
 
 type mcpFailEntry struct {
 	until time.Time
@@ -27,13 +30,30 @@ var (
 	mcpFailures = map[string]mcpFailEntry{}
 )
 
+func pruneExpiredMCPFailuresLocked(now time.Time) {
+	for k, e := range mcpFailures {
+		if now.After(e.until.Add(maxMCPFailureCooldown)) {
+			delete(mcpFailures, k)
+		}
+	}
+	if len(mcpFailures) >= maxMCPFailureEntries {
+		for k, e := range mcpFailures {
+			if now.After(e.until) {
+				delete(mcpFailures, k)
+			}
+		}
+	}
+}
+
 // markMCPFailed records a connection failure using bounded exponential backoff
 // (15s -> 30s -> 1m -> 2m -> 5m) unless an explicit cooldown duration is provided.
 func markMCPFailed(name string, cooldown time.Duration) {
 	if name == "" {
 		return
 	}
+	now := time.Now()
 	mcpFailMu.Lock()
+	pruneExpiredMCPFailuresLocked(now)
 	entry := mcpFailures[name]
 	entry.fails++
 	d := cooldown
@@ -43,7 +63,7 @@ func markMCPFailed(name string, cooldown time.Duration) {
 			d = maxMCPFailureCooldown
 		}
 	}
-	entry.until = time.Now().Add(d)
+	entry.until = now.Add(d)
 	mcpFailures[name] = entry
 	mcpFailMu.Unlock()
 }
@@ -51,14 +71,18 @@ func markMCPFailed(name string, cooldown time.Duration) {
 // mcpFailedUntil reports the cooldown deadline for a previously failed MCP.
 // The second return is false when there is no recorded failure (or it expired).
 func mcpFailedUntil(name string) (time.Time, bool) {
+	now := time.Now()
 	mcpFailMu.Lock()
 	defer mcpFailMu.Unlock()
 	entry, ok := mcpFailures[name]
 	if !ok {
 		return time.Time{}, false
 	}
-	if time.Now().After(entry.until) {
-		// Retain fail count weakly across expiry unless cleared on success so
+	if now.After(entry.until) {
+		if now.After(entry.until.Add(maxMCPFailureCooldown)) {
+			delete(mcpFailures, name)
+		}
+		// Retain fail count weakly across short expiry unless cleared on success so
 		// backoff escalates smoothly while allowing half-open retries now.
 		return time.Time{}, false
 	}

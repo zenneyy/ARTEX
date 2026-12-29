@@ -183,9 +183,9 @@ func startMockCDPServer(t *testing.T, cookieSecret, jwtSecret string) (cdpPort i
 				sendJSON(resp)
 			case "Runtime.evaluate":
 				evalJSON, _ := json.Marshal(map[string]any{
-					"origin": "https://app.allowed.test",
-					"url":    "https://app.allowed.test/dashboard",
-					"local":  []map[string]string{{"name": "access_token", "value": jwtSecret}},
+					"origin":  "https://app.allowed.test",
+					"url":     "https://app.allowed.test/dashboard",
+					"local":   []map[string]string{{"name": "access_token", "value": jwtSecret}},
 					"session": []map[string]string{},
 				})
 				resp := map[string]any{
@@ -736,5 +736,39 @@ func TestHumanBrowserChallengeResolveAndDynamicCRSStrategies(t *testing.T) {
 	body := crsRec.Body.String()
 	if !strings.Contains(body, "pivot_to_cross_domain_chain") || !strings.Contains(body, "worker_chaining") {
 		t.Fatalf("expected dynamic strategies & worker_chaining in CRS overview: %s", body)
+	}
+}
+
+func TestTaskBrowserHarvestObservedURLDeterministicParams(t *testing.T) {
+	var taskID int64 = 88089
+	_, _ = agent.SetTaskBountyPolicy(taskID, guard.BountyScopePolicy{
+		ProgramName:        "ParamDedupTest",
+		InScopeDomains:     []string{"*.allowed.test"},
+		DisallowPrivateIPs: true,
+		StrictDNS:          false,
+	})
+	t.Cleanup(func() {
+		agent.CleanupTaskBountyGovernor(taskID)
+		agent.CloseTaskCRSRuntime(taskID)
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sess := &taskBrowserSession{
+		s:           &Server{m: &Manager{dir: t.TempDir()}},
+		taskID:      taskID,
+		ctx:         ctx,
+		harvestSeen: make(map[string]bool),
+		targets:     make(map[target.ID]*taskBrowserTarget),
+		viewers:     make(map[int64]*browserFrameSubscriber),
+	}
+	sess.harvestObservedURL("GET", "https://app.allowed.test/search?z=1&a=2", "text/html", []string{"m"}, "document")
+	sess.harvestObservedURL("GET", "https://app.allowed.test/search?a=9&z=8", "text/html", []string{"m"}, "document")
+
+	sess.mu.Lock()
+	count := len(sess.harvestSeen)
+	sess.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected reversed query params to deduplicate to 1 entry, got %d", count)
 	}
 }

@@ -2,6 +2,7 @@ package server
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -36,15 +37,26 @@ type diagnosticsOptions struct {
 func diagnosticsOptionsFrom(r *http.Request) diagnosticsOptions {
 	q := r.URL.Query()
 	opts := diagnosticsOptions{Detail: q.Get("detail") == "1" || q.Get("detail") == "true"}
-	opts.Since = time.Now().Add(-24 * time.Hour)
-	switch strings.TrimSpace(q.Get("since")) {
+	now := time.Now()
+	opts.Since = now.Add(-24 * time.Hour)
+	rawSince := strings.TrimSpace(q.Get("since"))
+	switch rawSince {
 	case "1h":
-		opts.Since = time.Now().Add(-time.Hour)
+		opts.Since = now.Add(-time.Hour)
 	case "7d":
-		opts.Since = time.Now().Add(-7 * 24 * time.Hour)
+		opts.Since = now.Add(-7 * 24 * time.Hour)
 	case "all":
 		opts.Since = time.Unix(0, 0)
 	case "24h", "":
+	default:
+		if d, err := time.ParseDuration(rawSince); err == nil && d > 0 {
+			opts.Since = now.Add(-d)
+		} else if t, err := time.Parse(time.RFC3339, rawSince); err == nil {
+			opts.Since = t
+		}
+	}
+	if opts.Since.Before(time.Unix(0, 0)) {
+		opts.Since = time.Unix(0, 0)
 	}
 	return opts
 }
@@ -92,11 +104,34 @@ func (b *diagBuilder) note(s string) {
 // collectDiagnostics 采集全部诊断节。pg 为 nil 时只回 meta/settings/engine/proxy 这类
 // 不依赖数据库的部分（与旧实现一致）。
 func (s *Server) collectDiagnostics(opts diagnosticsOptions) *diagBuilder {
+	return s.collectDiagnosticsWithContext(context.Background(), opts)
+}
+
+func (s *Server) collectDiagnosticsWithContext(ctx context.Context, opts diagnosticsOptions) *diagBuilder {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	b := newDiagBuilder(opts)
+	if s == nil || s.m == nil {
+		b.add("meta", diagMetaCtx(ctx, nil), 1, nil)
+		b.add("settings", map[string]any{}, 1, nil)
+		if s != nil && s.engine != nil {
+			b.add("engine", s.engine.Snapshot(), 0, nil)
+		} else {
+			b.add("engine", map[string]any{}, 0, nil)
+		}
+		b.add("proxy_pool", s.diagProxyPool(), 0, nil)
+		b.add("traffic", map[string]any{"enabled": false}, 0, nil)
+		return b
+	}
 	pg := s.m.pg
-	b.add("meta", diagMeta(pg), 1, nil)
+	b.add("meta", diagMetaCtx(ctx, pg), 1, nil)
 	b.add("settings", s.diagSettings(), 1, nil)
-	b.add("engine", s.engine.Snapshot(), 0, nil)
+	if s.engine != nil {
+		b.add("engine", s.engine.Snapshot(), 0, nil)
+	} else {
+		b.add("engine", map[string]any{}, 0, nil)
+	}
 	b.add("proxy_pool", s.diagProxyPool(), 0, nil)
 	if s.m.traffic != nil {
 		b.add("traffic", s.m.traffic.DiagnosticsStats(opts.Since.Unix(), map[bool]int{true: 200, false: 50}[opts.Detail]), 0, nil)
@@ -107,58 +142,58 @@ func (s *Server) collectDiagnostics(opts diagnosticsOptions) *diagBuilder {
 		return b
 	}
 
-	tasks, err := diagTasks(pg)
+	tasks, err := diagTasksCtx(ctx, pg)
 	b.add("tasks", tasks, len(tasks), err)
-	goals, err := diagGoals(pg)
+	goals, err := diagGoalsCtx(ctx, pg)
 	b.add("goals", goals, len(goals), err)
 
 	intentLimit := 1000
 	if opts.Detail {
 		intentLimit = 5000
 	}
-	intents, err := diagIntents(pg, intentLimit, opts.Since)
+	intents, err := diagIntentsCtx(ctx, pg, intentLimit, opts.Since)
 	b.addTruncated("intents", intents, len(intents), len(intents) >= intentLimit, err)
 
 	findingLimit := 5000
 	if opts.Detail {
 		findingLimit = 20000
 	}
-	findings, err := diagFindings(pg, findingLimit, opts.Since)
+	findings, err := diagFindingsCtx(ctx, pg, findingLimit, opts.Since)
 	b.addTruncated("findings", findings, len(findings), len(findings) >= findingLimit, err)
-	fdebug, ferr := diagFindingsDebug(pg)
+	fdebug, ferr := diagFindingsDebugCtx(ctx, pg)
 	b.add("findings_debug", fdebug, 1, ferr)
 
 	factLimit := 1000
 	if opts.Detail {
 		factLimit = 5000
 	}
-	facts, err := diagFacts(pg, factLimit, opts.Since)
+	facts, err := diagFactsCtx(ctx, pg, factLimit, opts.Since)
 	b.addTruncated("facts", facts, len(facts), len(facts) >= factLimit, err)
 
 	actLimit := 1000
 	if opts.Detail {
 		actLimit = 5000
 	}
-	activity, err := diagActivity(pg, actLimit, opts.Since)
+	activity, err := diagActivityCtx(ctx, pg, actLimit, opts.Since)
 	b.addTruncated("activity", activity, len(activity), len(activity) >= actLimit, err)
 
 	tlLimit := 1000
 	if opts.Detail {
 		tlLimit = 5000
 	}
-	timeline, err := diagTimeline(pg, tlLimit, opts.Since)
+	timeline, err := diagTimelineCtx(ctx, pg, tlLimit, opts.Since)
 	b.addTruncated("timeline", timeline, len(timeline), len(timeline) >= tlLimit, err)
 
-	autopilot, err := diagQuery(pg, `
+	autopilot, err := diagQueryCtx(ctx, pg, `
 		SELECT COALESCE(task_id,'') AS task_id, kind, left(COALESCE(detail,''),300) AS detail, created_at
 		  FROM autopilot_events WHERE created_at >= $1 ORDER BY id DESC LIMIT $2`, opts.Since, tlLimit)
 	b.addTruncated("autopilot_events", autopilot, len(autopilot), len(autopilot) >= tlLimit, err)
 
-	llm, err := diagLLMUsage(pg, opts.Since)
+	llm, err := diagLLMUsageCtx(ctx, pg, opts.Since)
 	b.add("llm_usage", llm, 0, err)
 	b.note(diagLLMNote(llm))
 
-	tools, err := diagToolUsage(pg, opts.Since)
+	tools, err := diagToolUsageCtx(ctx, pg, opts.Since)
 	b.add("tool_usage", tools, len(tools), err)
 
 	logs, err := diagLogs(pg, opts.Since, opts.Detail)
@@ -168,11 +203,11 @@ func (s *Server) collectDiagnostics(opts diagnosticsOptions) *diagBuilder {
 	}
 	b.add("logs", logs, 0, err)
 
-	integrity, err := diagIntegrity(pg)
+	integrity, err := diagIntegrityCtx(ctx, pg)
 	b.add("integrity", integrity, 0, err)
 
 	// 拦截：读真实审批行并带上规则/判定来源；空表是正常（没有命中规则的调用不进此表）。
-	intercept, err := diagQuery(pg, `
+	intercept, err := diagQueryCtx(ctx, pg, `
 		SELECT p.id::text AS id, COALESCE(p.task_id,'') AS task_id, COALESCE(p.tool_name,'') AS tool_name,
 		       COALESCE(p.status,'') AS status, COALESCE(p.rule_id::text,'') AS rule_id,
 		       COALESCE(r.name,'') AS rule_name, COALESCE(p.decision_source,'') AS decision_source,
@@ -189,8 +224,9 @@ func (s *Server) handleDiagnosticsExport(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 405, "method not allowed")
 		return
 	}
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	opts := diagnosticsOptionsFrom(r)
-	b := s.collectDiagnostics(opts)
+	b := s.collectDiagnosticsWithContext(r.Context(), opts)
 
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition",

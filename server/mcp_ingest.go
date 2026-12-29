@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
@@ -14,8 +16,38 @@ import (
 )
 
 var (
-	mcpIngestURLRE = regexp.MustCompile(`https?://[^\s"'<>\)\]]+`)
+	mcpIngestURLRE    = regexp.MustCompile(`https?://[^\s"'<>\)\]]+`)
+	mcpIngestAsyncSem = make(chan struct{}, 8)
 )
+
+type mcpIngestUpsertBatch struct {
+	httpServices []db.UpsertHTTPServiceReq
+	ips          []db.UpsertIPReq
+	subdomains   []db.UpsertSubdomainReq
+}
+
+func flushMCPIngestBatchAsync(as *db.AssetStore, batch mcpIngestUpsertBatch) {
+	if as == nil || (len(batch.httpServices) == 0 && len(batch.ips) == 0 && len(batch.subdomains) == 0) {
+		return
+	}
+	select {
+	case mcpIngestAsyncSem <- struct{}{}:
+		go func() {
+			defer func() { <-mcpIngestAsyncSem }()
+			for _, req := range batch.httpServices {
+				_, _ = as.UpsertHTTPService(req)
+			}
+			for _, req := range batch.ips {
+				_, _ = as.UpsertIP(req)
+			}
+			for _, req := range batch.subdomains {
+				_, _ = as.UpsertSubdomain(req)
+			}
+		}()
+	default:
+		// Bounded backpressure: avoid unbounded goroutine spawn if DB is stalled.
+	}
+}
 
 func isAutoIngestMCP(mcpName string) bool {
 	low := strings.ToLower(strings.TrimSpace(mcpName))
@@ -32,10 +64,10 @@ func isAutoIngestMCP(mcpName string) bool {
 
 type mcpIngestTool struct {
 	actool.CoreTool
-	taskID    int64
-	mcpName   string
-	as        *db.AssetStore
-	ps        *db.PrimitiveStore
+	taskID  int64
+	mcpName string
+	as      *db.AssetStore
+	ps      *db.PrimitiveStore
 }
 
 func (m *mcpIngestTool) AcceptsRawInput() bool {
@@ -99,7 +131,11 @@ func ingestMCPResultText(taskID int64, mcpName, raw string, as *db.AssetStore, p
 	}
 
 	seenURLs := map[string]bool{}
+	seenIPs := map[string]bool{}
+	seenSubs := map[string]bool{}
 	ingested := 0
+	var batch mcpIngestUpsertBatch
+
 	recordURL := func(rawURL, tech string) {
 		if ingested >= 200 {
 			return
@@ -134,7 +170,7 @@ func ingestMCPResultText(taskID int64, mcpName, raw string, as *db.AssetStore, p
 			if tech != "" {
 				techs = []string{tech}
 			}
-			_, _ = as.UpsertHTTPService(db.UpsertHTTPServiceReq{
+			batch.httpServices = append(batch.httpServices, db.UpsertHTTPServiceReq{
 				URL:          uStr,
 				Technologies: techs,
 				TaskID:       taskID,
@@ -142,11 +178,8 @@ func ingestMCPResultText(taskID int64, mcpName, raw string, as *db.AssetStore, p
 		}
 	}
 
-	for _, u := range mcpIngestURLRE.FindAllString(raw, 200) {
-		recordURL(u, "")
-	}
-
-	// Parse structured JSON objects/arrays returned by OSINT/ScopeSentry/DevTools MCPs
+	// Parse structured JSON objects/arrays first so structured fields (and tech
+	// fingerprints like server/product) are preserved before fallback URL regex scanning.
 	var doc any
 	if json.Unmarshal([]byte(raw), &doc) == nil {
 		var walk func(v any, depth int)
@@ -199,31 +232,50 @@ func ingestMCPResultText(taskID int64, mcpName, raw string, as *db.AssetStore, p
 						recordURL(sch+"://"+h, tech)
 					}
 				}
-				if ipStr != "" && as != nil && (taskID <= 0 || func() bool {
+				if ipStr != "" && as != nil && !seenIPs[ipStr] && (taskID <= 0 || func() bool {
 					ok, _ := agent.ValidateTaskTargetURL(taskID, "http://"+ipStr)
 					return ok
 				}()) {
+					seenIPs[ipStr] = true
 					var bounds []string
 					if hostStr != "" && hostStr != ipStr {
 						bounds = []string{hostStr}
 					}
-					_, _ = as.UpsertIP(db.UpsertIPReq{IP: ipStr, BoundDomains: bounds, TaskID: taskID})
+					batch.ips = append(batch.ips, db.UpsertIPReq{IP: ipStr, BoundDomains: bounds, TaskID: taskID})
 				}
-				if hostStr != "" && !strings.Contains(hostStr, "/") && as != nil && (taskID <= 0 || func() bool {
+				if hostStr != "" && !strings.Contains(hostStr, "/") && as != nil && !seenSubs[hostStr] && (taskID <= 0 || func() bool {
 					ok, _ := agent.ValidateTaskTargetURL(taskID, "https://"+hostStr)
 					return ok
 				}()) {
-					_, _ = as.UpsertSubdomain(db.UpsertSubdomainReq{
+					seenSubs[hostStr] = true
+					batch.subdomains = append(batch.subdomains, db.UpsertSubdomainReq{
 						Domain:     hostStr,
 						RecordType: "MCP_" + strings.ToUpper(strings.TrimSpace(mcpName)),
 						TaskID:     taskID,
 					})
 				}
-				for _, sub := range val {
-					walk(sub, depth+1)
+				keys := make([]string, 0, len(val))
+				for k := range val {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					walk(val[k], depth+1)
 				}
 			}
 		}
 		walk(doc, 0)
 	}
+
+	if ingested < 200 {
+		for _, u := range mcpIngestURLRE.FindAllString(raw, 200) {
+			if ingested >= 200 {
+				break
+			}
+			recordURL(u, "")
+		}
+	}
+
+	_ = time.Millisecond // keep time import clean if future batch timeouts are added
+	flushMCPIngestBatchAsync(as, batch)
 }

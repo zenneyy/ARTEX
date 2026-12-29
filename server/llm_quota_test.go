@@ -317,3 +317,33 @@ func TestRefreshLLMQuotaSingleflight(t *testing.T) {
 		t.Fatalf("singleflight hits=%d want 1", got)
 	}
 }
+
+func TestSaveLLMQuotaPreservesZeroInterval(t *testing.T) {
+	s, pg := quotaTestServer(t)
+	id := newQuotaProfile(t, pg, "quota-zero-interval", "https://relay.example.com/v1")
+
+	// Save with explicit interval_minutes=0 (manual-only).
+	req := httptest.NewRequest(http.MethodPost, "/api/llm/profiles/1/quota", strings.NewReader(`{"template":"sub2api","enabled":false,"interval_minutes":0}`))
+	req.SetPathValue("id", strconv.FormatInt(id, 10))
+	rec := httptest.NewRecorder()
+	s.saveLLMQuota(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("save 0-interval status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Subsequent save omitting interval_minutes must preserve 0 instead of resetting to 30.
+	req2 := httptest.NewRequest(http.MethodPost, "/api/llm/profiles/1/quota", strings.NewReader(`{"account_id":"99"}`))
+	req2.SetPathValue("id", strconv.FormatInt(id, 10))
+	rec2 := httptest.NewRecorder()
+	s.saveLLMQuota(rec2, req2)
+	if rec2.Code != 200 {
+		t.Fatalf("follow-up save status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	cfg, err := pg.GetLLMQuotaConfig(id)
+	if err != nil || cfg == nil {
+		t.Fatalf("GetLLMQuotaConfig: %v", err)
+	}
+	if cfg.IntervalMinutes != 0 || cfg.AccountID != "99" {
+		t.Fatalf("expected 0-interval preserved and account_id=99, got %+v", cfg)
+	}
+}

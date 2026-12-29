@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // 本文件实现 release 资产的镜像加速层（issue #104：国内弱网直连 github.com 常被
@@ -22,7 +24,23 @@ import (
 //     公益站（这类站存活期短）。
 
 // mirrorProbeTimeout 是单个镜像候选的 HEAD 探测预算。
-const mirrorProbeTimeout = 5 * time.Second
+// maxMirrorCandidates / maxMirrorProbeConcurrency 限制镜像探测扇出上限。
+var (
+	mirrorProbeTimeout        = 5 * time.Second
+	maxMirrorCandidates       = 16
+	maxMirrorProbeConcurrency = 6
+)
+
+func effectiveMirrorProbeTimeout() time.Duration {
+	t := mirrorProbeTimeout
+	if sec := config.Snapshot().Config.Update.TimeoutSec; sec > 0 {
+		cfgTimeout := time.Duration(sec) * time.Second
+		if cfgTimeout < t {
+			t = cfgTimeout
+		}
+	}
+	return t
+}
 
 // builtinMirrorCandidates 是内置探测表（2026-05 实测较稳的社区反代）。
 // 运行时仍以用户配置的 update_mirrors 优先，这里只是没配置时的兜底候选。
@@ -95,15 +113,20 @@ func embeddedGitHubURL(u *url.URL) (*url.URL, error) {
 // SHA256SUMS 等小文件不走这里（fetchSums 恒用 asset.URL 原始官方地址）。
 func assetURLCandidates(ctx context.Context, c *http.Client, mirrors []string, a Asset) []string {
 	urls := []string{a.URL}
+	seen := map[string]bool{}
 	for _, m := range mirrors {
+		if len(urls)-1 >= maxMirrorCandidates {
+			break
+		}
 		m = strings.TrimRight(strings.TrimSpace(m), "/")
-		if m == "" || !strings.HasPrefix(m, "https://") {
+		if m == "" || seen[strings.ToLower(m)] {
 			continue
 		}
 		wrapped, err := mirrorWrap(m, a.URL)
 		if err != nil {
 			continue
 		}
+		seen[strings.ToLower(m)] = true
 		urls = append(urls, wrapped)
 	}
 	return orderMirrorsFirst(ctx, c, urls)
@@ -119,9 +142,16 @@ func orderMirrorsFirst(ctx context.Context, c *http.Client, urls []string) []str
 		idx int
 		ok  bool
 	}
+	limit := maxMirrorProbeConcurrency
+	if limit <= 0 {
+		limit = 1
+	}
+	sem := make(chan struct{}, limit)
 	ch := make(chan probe, len(urls)-1)
 	for i, u := range urls[1:] {
 		go func(idx int, u string) {
+			sem <- struct{}{}
+			defer func() { <-sem }()
 			ch <- probe{idx: idx, ok: probeMirror(ctx, c, u)}
 		}(i, u)
 	}
@@ -166,7 +196,7 @@ func probeMirror(ctx context.Context, c *http.Client, rawURL string) bool {
 	if _, err := embeddedGitHubURL(mu); err != nil {
 		return false
 	}
-	pctx, cancel := context.WithTimeout(ctx, mirrorProbeTimeout)
+	pctx, cancel := context.WithTimeout(ctx, effectiveMirrorProbeTimeout())
 	defer cancel()
 	req, err := http.NewRequestWithContext(pctx, http.MethodHead, rawURL, nil)
 	if err != nil {
@@ -178,8 +208,8 @@ func probeMirror(ctx context.Context, c *http.Client, rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	defer resp.Body.Close()
-	_, _ = io.ReadFull(resp.Body, make([]byte, 1)) // 消费一点，确保探测真实往返
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
 	return resp.StatusCode >= 200 && resp.StatusCode < 400
 }
 

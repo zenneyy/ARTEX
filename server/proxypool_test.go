@@ -24,6 +24,8 @@ func TestParseProxyLine(t *testing.T) {
 		{"http://1.2.3.4:8080", "http://1.2.3.4:8080", "", false},
 		{"socks5://user:pass@5.6.7.8:1080", "socks5://user:pass@5.6.7.8:1080", "", false},
 		{"1.2.3.4:8080:user:pass", "http://user:pass@1.2.3.4:8080", "", false},
+		{"[::1]:8080:user:p:with:colons", "http://user:p%3Awith%3Acolons@[::1]:8080", "", false},
+		{"localhost:8080:u:p@ss", "http://u:p%40ss@localhost:8080", "", false},
 		{"HK-01 | 1.2.3.4:8080", "http://1.2.3.4:8080", "HK-01", false},
 		{"# comment", "", "", true},
 		{"", "", "", true},

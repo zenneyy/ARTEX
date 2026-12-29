@@ -175,11 +175,17 @@ func parseRelaySSHTarget(raw string) (user, host string, port int, err error) {
 
 func (s *Server) buildRelaySSHConfig(user string, cfg c2RelayCfg) (*ssh.ClientConfig, error) {
 	var methods []ssh.AuthMethod
-	if keyPath := strings.TrimSpace(cfg.Key); keyPath != "" {
-		clean := filepath.Clean(keyPath)
-		data, err := os.ReadFile(clean)
-		if err != nil {
-			return nil, fmt.Errorf("读取 SSH 私钥失败: %w", err)
+	if keyVal := strings.TrimSpace(cfg.Key); keyVal != "" {
+		var data []byte
+		if strings.Contains(keyVal, "-----BEGIN ") {
+			data = []byte(keyVal)
+		} else {
+			clean := filepath.Clean(keyVal)
+			readData, err := os.ReadFile(clean)
+			if err != nil {
+				return nil, fmt.Errorf("读取 SSH 私钥失败: %w", err)
+			}
+			data = readData
 		}
 		config.RegisterSecret(string(data))
 		signer, err := ssh.ParsePrivateKey(data)
@@ -225,6 +231,27 @@ func (s *Server) openPureGoRelaySession(ctx context.Context, user, host string, 
 	return client, ln, nil
 }
 
+const relayCopyIdleTimeout = 5 * time.Minute
+
+type idleDeadlineConn struct {
+	net.Conn
+	idle time.Duration
+}
+
+func (c *idleDeadlineConn) Read(p []byte) (int, error) {
+	if c.idle > 0 {
+		_ = c.Conn.SetReadDeadline(time.Now().Add(c.idle))
+	}
+	return c.Conn.Read(p)
+}
+
+func (c *idleDeadlineConn) Write(p []byte) (int, error) {
+	if c.idle > 0 {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(c.idle))
+	}
+	return c.Conn.Write(p)
+}
+
 func serveRelayForwarding(ctx context.Context, client *ssh.Client, ln net.Listener, localPort int) error {
 	localTarget := fmt.Sprintf("127.0.0.1:%d", localPort)
 	keepAliveStop := make(chan struct{})
@@ -235,6 +262,7 @@ func serveRelayForwarding(ctx context.Context, client *ssh.Client, ln net.Listen
 		for {
 			select {
 			case <-ctx.Done():
+				_ = ln.Close()
 				return
 			case <-keepAliveStop:
 				return
@@ -260,10 +288,12 @@ func serveRelayForwarding(ctx context.Context, client *ssh.Client, ln net.Listen
 				return
 			}
 			defer func() { _ = lc.Close() }()
+			rcWrap := &idleDeadlineConn{Conn: rc, idle: relayCopyIdleTimeout}
+			lcWrap := &idleDeadlineConn{Conn: lc, idle: relayCopyIdleTimeout}
 			var wg sync.WaitGroup
 			wg.Add(2)
-			go func() { defer wg.Done(); _, _ = io.Copy(lc, rc) }()
-			go func() { defer wg.Done(); _, _ = io.Copy(rc, lc) }()
+			go func() { defer wg.Done(); _, _ = io.Copy(lcWrap, rcWrap) }()
+			go func() { defer wg.Done(); _, _ = io.Copy(rcWrap, lcWrap) }()
 			wg.Wait()
 		}(remoteConn)
 	}
@@ -281,7 +311,11 @@ func (s *Server) startRelayTunnel(name string, port int) error {
 	}
 
 	stopRelayTunnel(name)
-	tunnelCtx, cancel := context.WithCancel(context.Background())
+	baseCtx := context.Background()
+	if s != nil && s.ctx != nil {
+		baseCtx = s.ctx
+	}
+	tunnelCtx, cancel := context.WithCancel(baseCtx)
 	client, ln, err := s.openPureGoRelaySession(tunnelCtx, user, host, sshPort, port, sshCfg)
 	if err != nil {
 		cancel()
@@ -361,8 +395,8 @@ func stopRelayTunnel(name string) {
 
 func (s *Server) c2ConfigGet(w http.ResponseWriter, r *http.Request) {
 	cfg := s.c2RelayConfig()
-	keyOut := cfg.Key
-	if strings.Contains(keyOut, "-----BEGIN ") {
+	keyOut := ""
+	if strings.TrimSpace(cfg.Key) != "" {
 		keyOut = "****"
 	}
 	writeJSON(w, 200, map[string]any{

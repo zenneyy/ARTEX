@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmpresets"
+	"github.com/Autumn-27/norma/llm"
 )
 
 // DTO 是配置页看到的“实际结论”：三态压过一切、探测缓存按指纹生效、否则走
@@ -300,5 +300,31 @@ func TestLLMVisionProbeEndpointPersistsResult(t *testing.T) {
 	s.llmVisionProbe(w2, httptest.NewRequest(http.MethodPost, "/api/llm/vision-probe", strings.NewReader(`{"profile_id":99999999}`)))
 	if w2.Code != 404 {
 		t.Fatalf("未知配置应 404，得 %d", w2.Code)
+	}
+}
+
+func TestIsVisionRedReplyAndNormalizedBaseSignature(t *testing.T) {
+	positives := []string{"red", "Red.", "红色", "The image is crimson.", "鲜红色"}
+	for _, s := range positives {
+		if !isVisionRedReply(s) {
+			t.Fatalf("expected %q to match red", s)
+		}
+	}
+	negatives := []string{
+		"", "shared", "colored", "required", "redirected",
+		"I cannot see the shared image.",
+		"No image was provided; required field missing.",
+		"not red", "无法识别红色", "不支持图片",
+	}
+	for _, s := range negatives {
+		if isVisionRedReply(s) {
+			t.Fatalf("expected %q NOT to match red", s)
+		}
+	}
+
+	b1 := normalizeVisionBase("openai", "https://api.openai.com")
+	b2 := normalizeVisionBase("openai", "")
+	if b1 == "" || b1 != b2 {
+		t.Fatalf("expected normalized openai base match: %q vs %q", b1, b2)
 	}
 }

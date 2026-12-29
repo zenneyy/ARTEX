@@ -200,9 +200,19 @@ func (s *Server) replayRawRequest(ctx context.Context, fallbackURL, raw string) 
 	if err != nil || u.Host == "" {
 		return 0, "", fmt.Errorf("URL 无效")
 	}
-	client, err := s.regressionHTTPClient()
+	if err := sandbox.ValidateExternalURLWithOptions(ctx, u.String(), sandbox.SSRFOptions{
+		BlockPrivate:                 true,
+		RespectInternalTargetsConfig: true,
+		BlockedPorts:                 s.activeControlPorts(),
+	}); err != nil {
+		return 0, "", fmt.Errorf("目标被 SSRF 策略拦截: %w", err)
+	}
+	client, cleanup, err := s.regressionHTTPClient()
 	if err != nil {
 		return 0, "", err
+	}
+	if cleanup != nil {
+		defer cleanup()
 	}
 	req, err := http.NewRequestWithContext(ctx, method, u.String(), strings.NewReader(body))
 	if err != nil {
@@ -255,9 +265,12 @@ func parseRawHTTPRequest(raw string) (string, string, http.Header, string) {
 	return strings.ToUpper(parts[0]), parts[1], h, body
 }
 
-func (s *Server) regressionHTTPClient() (*http.Client, error) {
+func (s *Server) regressionHTTPClient() (*http.Client, func(), error) {
 	tr := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(false),
+		DialContext: sandbox.SSRFProtectedDialContextWithOptions(sandbox.SSRFOptions{
+			BlockPrivate:                 true,
+			RespectInternalTargetsConfig: true,
+		}),
 		MaxIdleConns: 4, IdleConnTimeout: 30 * time.Second,
 		TLSHandshakeTimeout: 15 * time.Second, ForceAttemptHTTP2: true,
 		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true},
@@ -269,7 +282,7 @@ func (s *Server) regressionHTTPClient() (*http.Client, error) {
 		}
 		u, err := url.Parse(pu)
 		if err != nil {
-			return nil, fmt.Errorf("出口代理解析失败: %w", err)
+			return nil, nil, fmt.Errorf("出口代理解析失败: %w", err)
 		}
 		tr.Proxy = http.ProxyURL(u)
 	}
@@ -287,5 +300,5 @@ func (s *Server) regressionHTTPClient() (*http.Client, error) {
 	return &http.Client{
 		Transport: tr, Timeout: 30 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}, nil
+	}, tr.CloseIdleConnections, nil
 }

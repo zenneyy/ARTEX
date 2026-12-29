@@ -18,9 +18,9 @@ type stubIngestCoreTool struct {
 	out  string
 }
 
-func (s stubIngestCoreTool) Name() string                  { return s.name }
-func (s stubIngestCoreTool) Description() string           { return "stub" }
-func (s stubIngestCoreTool) InputSchema() map[string]any   { return map[string]any{"type": "object"} }
+func (s stubIngestCoreTool) Name() string                { return s.name }
+func (s stubIngestCoreTool) Description() string         { return "stub" }
+func (s stubIngestCoreTool) InputSchema() map[string]any { return map[string]any{"type": "object"} }
 func (s stubIngestCoreTool) Call(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
 	return actool.Text(s.out), nil
 }
@@ -79,5 +79,14 @@ func TestPhase5_BrowserOverlayNoMutationAndOSINTAutoIngest(t *testing.T) {
 	}
 	if !foundAllowed {
 		t.Fatalf("expected in-scope FOFA endpoint in CRSRuntime, got: %+v", eps)
+	}
+	var gotTech bool
+	for _, tf := range rt.PeekTechFingerprints() {
+		if strings.Contains(tf.Target, "api.allowed.example/v1/users") && tf.Tech == "nginx" {
+			gotTech = true
+		}
+	}
+	if !gotTech {
+		t.Fatalf("expected structured JSON tech fingerprint preserved before fallback URL regex, got %+v", rt.PeekTechFingerprints())
 	}
 }

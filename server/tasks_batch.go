@@ -21,14 +21,14 @@ func (s *Server) createTasksBatch(w http.ResponseWriter, r *http.Request) {
 			Goal        string `json:"goal"`
 			Name        string `json:"name"`
 		} `json:"items"`
-		SharedGoal     string `json:"shared_goal"`
-		LLMProfileID   *int64 `json:"llm_profile_id"`
-		Autopilot       *bool              `json:"autopilot"`
-		TimeoutSeconds  int                `json:"timeout_seconds"`
-		ProgramProfile      *db.ProgramProfile        `json:"program_profile,omitempty"`
-		CapabilityLevel     *int                      `json:"capability_level,omitempty"`
-		CapabilityOverrides *db.CapabilityOverrides   `json:"capability_overrides,omitempty"`
-		StealthMode         *string                   `json:"stealth_mode,omitempty"`
+		SharedGoal          string                  `json:"shared_goal"`
+		LLMProfileID        *int64                  `json:"llm_profile_id"`
+		Autopilot           *bool                   `json:"autopilot"`
+		TimeoutSeconds      int                     `json:"timeout_seconds"`
+		ProgramProfile      *db.ProgramProfile      `json:"program_profile,omitempty"`
+		CapabilityLevel     *int                    `json:"capability_level,omitempty"`
+		CapabilityOverrides *db.CapabilityOverrides `json:"capability_overrides,omitempty"`
+		StealthMode         *string                 `json:"stealth_mode,omitempty"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求格式错误")

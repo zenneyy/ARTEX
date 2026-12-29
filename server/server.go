@@ -9,12 +9,14 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -28,6 +30,7 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/hosttools"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/artex/listener"
 	"github.com/Autumn-27/artex/llmpool"
@@ -35,6 +38,7 @@ import (
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/remediation"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/resource"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/tlsmgr"
 	"github.com/Autumn-27/artex/traffic"
@@ -52,10 +56,10 @@ var BuildVersion = "dev"
 // Server exposes the ARTEX backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	m      *Manager
-	engine *Engine
-	ctx    context.Context
-	cancel context.CancelFunc
+	m        *Manager
+	engine   *Engine
+	ctx      context.Context
+	cancel   context.CancelFunc
 	bg       sync.WaitGroup
 	stopOnce sync.Once
 
@@ -145,7 +149,7 @@ type Server struct {
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
 	// the persisted current profile at every new LLM call.
-	taskAgentMu sync.Mutex
+	taskAgentMu   sync.Mutex
 	taskAgents    map[string]*taskAgentBundle
 	visionProbing sync.Map
 	vault         *vault.Store
@@ -159,12 +163,12 @@ type Server struct {
 	side        *sideQuestionState
 
 	// Auth bootstrap, sliding-window rate limiter, SSE tickets, token versioning, and runtime posture.
-	authMu       sync.Mutex
-	authLimiter  *authRateLimiter
-	setupToken   string
-	sseTickets   map[string]time.Time
-	revokedJTIs  map[string]time.Time
-	tokenVer     atomic.Int64
+	authMu         sync.Mutex
+	authLimiter    *authRateLimiter
+	setupToken     string
+	sseTickets     map[string]time.Time
+	revokedJTIs    map[string]time.Time
+	tokenVer       atomic.Int64
 	listenAddr     string
 	tlsEnabled     bool
 	controlPorts   []int
@@ -174,6 +178,12 @@ type Server struct {
 	tlsAddrSaved   atomic.Bool
 	tlsMu          sync.Mutex
 	tlsCancel      context.CancelFunc
+
+	sshMu sync.Mutex
+
+	proxyTaskCacheMu sync.Mutex
+	proxyTaskCacheAt time.Time
+	proxyTaskByHost  map[string]int64
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -207,8 +217,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		llmPacer:       llmpool.NewPacer(llmpool.PacerConfig{}),
-		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+		llmPacer:   llmpool.NewPacer(llmpool.PacerConfig{}),
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
 	s.applyProtectionConfig()
 	if s.llmHealth != nil || s.llmPacer != nil {
 		s.engine.SetLLMCooldownResolver(s.earliestLLMWaitUntil)
@@ -217,17 +227,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	rotateEgressFn := func(taskIDStr, targetHost, reason string) bool {
 		rotated := false
 		tid, _ := strconv.ParseInt(taskIDStr, 10, 64)
-		if tid <= 0 && targetHost != "" && s.m != nil && s.m.pg != nil {
-			if activeTasks, err := s.m.pg.ListTasks(); err == nil {
-				lowHost := strings.ToLower(targetHost)
-				for _, tsk := range activeTasks {
-					if tsk != nil && tsk.Status == "running" &&
-						(strings.Contains(strings.ToLower(tsk.Description), lowHost) || strings.Contains(strings.ToLower(tsk.Goal), lowHost)) {
-						tid = tsk.ID
-						break
-					}
-				}
-			}
+		if tid <= 0 && targetHost != "" {
+			tid = s.lookupActiveTaskByHostCached(targetHost)
 		}
 		if allowedBurst, _ := agent.CheckEgressRotateBurst(tid, targetHost); !allowedBurst {
 			log.Printf("[egress-rotate] task=%d host=%s burst/cooldown active; pausing rotation to avoid exit IP burn (reason=%s)", tid, targetHost, reason)
@@ -272,43 +273,34 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		return rotateEgressFn(strconv.FormatInt(taskID, 10), targetHost, reason)
 	})
 	if m.traffic != nil {
-		var trafficRotateLast sync.Map // taskID|host -> int64 unix seconds (debounce proxy block storms)
+		var trafficRotateMu sync.Mutex
+		trafficRotateLast := make(map[string]int64, 64) // taskID|host -> int64 unix seconds (bounded debounce cache)
 		m.traffic.SetOnProxyBlockTask(func(flowTaskID int64, host string, status int, wafVendor string) {
 			debKey := fmt.Sprintf("%d|%s", flowTaskID, host)
 			nowSec := time.Now().Unix()
-			if prev, ok := trafficRotateLast.Load(debKey); ok {
-				if pSec, _ := prev.(int64); nowSec-pSec < 10 {
-					return
+			trafficRotateMu.Lock()
+			if pSec, ok := trafficRotateLast[debKey]; ok && nowSec-pSec < 10 {
+				trafficRotateMu.Unlock()
+				return
+			}
+			if len(trafficRotateLast) >= 1024 {
+				for k, ts := range trafficRotateLast {
+					if nowSec-ts >= 10 {
+						delete(trafficRotateLast, k)
+					}
+				}
+				if len(trafficRotateLast) >= 1024 {
+					trafficRotateLast = make(map[string]int64, 64)
 				}
 			}
-			trafficRotateLast.Store(debKey, nowSec)
+			trafficRotateLast[debKey] = nowSec
+			trafficRotateMu.Unlock()
 			reason := fmt.Sprintf("proxy_http_%d_%s", status, wafVendor)
 			var activeIDs []string
 			if flowTaskID > 0 {
 				activeIDs = []string{strconv.FormatInt(flowTaskID, 10)}
-			} else {
-				hostLow := strings.ToLower(strings.TrimSpace(host))
-				for _, tk := range m.List() {
-					if tk == nil || tk.lifecycleSnapshot().Status != "running" {
-						continue
-					}
-					if hostLow != "" {
-						if tid, err := strconv.ParseInt(tk.ID, 10, 64); err == nil && tid > 0 {
-							if rt := agent.PeekTaskCRSRuntime(tid); rt != nil {
-								matchedEP := false
-								for _, ep := range rt.SnapshotEndpoints() {
-									if strings.Contains(strings.ToLower(ep.URL), hostLow) {
-										matchedEP = true
-										break
-									}
-								}
-								if matchedEP {
-									activeIDs = append(activeIDs, tk.ID)
-								}
-							}
-						}
-					}
-				}
+			} else if tid := s.lookupActiveTaskByHostCached(host); tid > 0 {
+				activeIDs = []string{strconv.FormatInt(tid, 10)}
 			}
 			if len(activeIDs) == 0 {
 				rotateEgressFn("0", host, reason)
@@ -781,7 +773,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.startVisionProbeBackfill()
 		s.goBackground(s.llmQuotaLoop)
 		s.goBackground(func() { s.evidenceStore().RunGC(s.ctx) })
-		s.seedPythonInterpreter()     // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
+		s.seedPythonInterpreter()                             // 自定义脚本工具:开机检测 python 解释器入库(仅空时)
 		s.goBackground(func() { newScheduler(s).Run(s.ctx) }) // P3 触发器调度(定时/finding/目标事件),仅自定义 agent
 		// 漏洞 IM 推送投递引擎。与 Scheduler 并列但独立：推送的实时性要求(3s)
 		// 与触发器的业务节奏不同，且两者失败互不牵连——推送卡住不该影响 agent 触发。
@@ -840,6 +832,18 @@ func (s *Server) Shutdown() {
 		if s.c2native != nil {
 			s.c2native.StopAll()
 		}
+		if s.listeners != nil {
+			for _, l := range s.listeners.List() {
+				if l != nil && l.Name != "" {
+					_, _ = s.listeners.Stop(l.Name)
+				}
+			}
+		}
+		if s.egress != nil {
+			_ = s.egress.Close()
+		}
+		s.stopAllTaskBrowsers()
+		s.closeAllPWSessions()
 		if s.engine != nil {
 			s.engine.StopAll()
 		}
@@ -1338,7 +1342,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	// Wrap with recorder, tagged with this profile's name, plus anti-block pacer.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).SetBodyMode(s.m.LLMRecordBodyMode)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).SetBodyMode(s.m.LLMRecordBodyMode).SetBodyMode(s.m.LLMRecordBodyMode)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
 	prov = llmpool.WrapWithPacer(s.llmPacer, id, prov)
@@ -1396,7 +1400,7 @@ func (s *Server) providerForAgentProfile(agentKey string, id int64) (llm.Provide
 		log.Printf("[engine] build provider for agent %s profile %d (effort=%s) failed: %v", key, id, eff, berr)
 		return s.providerForProfile(id)
 	}
-	prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
+	prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).SetBodyMode(s.m.LLMRecordBodyMode)
 	prov = bindSideProvider(prov, cfg, id, p.Name)
 	prov = llmpool.WrapWithPacer(s.llmPacer, id, prov)
 
@@ -1625,6 +1629,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/crs/burp/sync-scope", s.taskCRSBurpSyncScope)
 	mux.HandleFunc("PUT /api/tasks/{id}/llm", s.updateTaskLLMProfiles)
 	mux.HandleFunc("PUT /api/tasks/{id}/capability", s.updateTaskCapability)
+	mux.HandleFunc("GET /api/capability/schema", s.getCapabilitySchema)
 	mux.HandleFunc("GET /api/tasks/{id}/llm/resolution", s.taskLLMResolutionHandler)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/control", s.controlIntent)
 	mux.HandleFunc("POST /api/tasks/{id}/intents/{iid}/messages", s.sendWorkerMessage)
@@ -1737,6 +1742,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/listeners", s.listenerStart)
 	mux.HandleFunc("GET /api/listeners/{name}", s.listenerSessions)
 	mux.HandleFunc("POST /api/listeners/{name}/stop", s.listenerStop)
+	mux.HandleFunc("GET /api/c2n/capabilities", s.c2GetCapabilities)
 	mux.HandleFunc("GET /api/c2n/listeners", s.c2ListListeners)
 	mux.HandleFunc("POST /api/c2n/listeners", s.c2CreateListener)
 	mux.HandleFunc("POST /api/c2n/listeners/{id}/start", s.c2StartListener)
@@ -1795,6 +1801,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/by-model", s.pgTokenByModel) // 按模型聚合本任务 token 用量
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
+	mux.HandleFunc("GET /api/settings/schema", s.getSettingsSchema)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组
 	// REST 接口，而不是塞进扁平的 /api/settings 键值里。
@@ -1881,6 +1888,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/android-lab/playbook", s.androidLabPlaybook)
 	mux.HandleFunc("POST /api/tools/{key}/reset", s.pgResetTool)
 	// MCP CRUD
+	mux.HandleFunc("GET /api/mcp/presets", s.mcpGetPresets)
 	mux.HandleFunc("GET /api/mcp", s.pgListMCP)
 	mux.HandleFunc("POST /api/mcp", s.pgSaveMCP)
 	mux.HandleFunc("DELETE /api/mcp/{id}", s.pgDeleteMCP)
@@ -1902,6 +1910,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/patch-watch/sources/{id}", s.patchOrDeleteWatchSource)
 	mux.HandleFunc("DELETE /api/patch-watch/sources/{id}", s.patchOrDeleteWatchSource)
 	mux.HandleFunc("POST /api/patch-watch/sources/{id}/poll", s.pollPatchWatchSource)
+	mux.HandleFunc("POST /api/patch-watch/{id}/webhook", s.handlePatchWatchWebhook)
 	mux.HandleFunc("GET /api/patch-watch/events", s.listPatchDiffEvents)
 	mux.HandleFunc("GET /api/patch-watch/events/{id}", s.getPatchDiffEventDetail)
 	mux.HandleFunc("POST /api/patch-watch/analyze", s.analyzeAdhocPatchDiff)
@@ -2052,19 +2061,20 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	out["exploration"] = st
 
 	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
 	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
-	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
+	goalsTotal := st["goal"]
 	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
-		}
+	if s.m != nil && s.m.pg != nil && t.Store != nil && t.Store.ID() > 0 {
+		_ = s.m.pg.QueryRowContext(r.Context(), `
+SELECT
+  COUNT(*) FILTER (WHERE kind='intent' AND state='running'),
+  COUNT(*) FILTER (WHERE kind='goal'),
+  COUNT(*) FILTER (WHERE kind='goal' AND state='met')
+FROM exploration_nodes
+WHERE exploration_id=$1`, t.Store.ID()).Scan(&inFlight, &goalsTotal, &goalsMet)
+	} else {
+		inFlight = st["intent_running"]
+		goalsMet = st["goal_met"]
 	}
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
@@ -2096,7 +2106,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		"llm_in_flight": activeCalls,
 		"last_activity": last,
 		"stalled":       stalled,
-		"goals_total":   len(goals),
+		"goals_total":   goalsTotal,
 		"goals_met":     goalsMet,
 	}
 	writeJSON(w, 200, out)
@@ -2319,16 +2329,43 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.engine.decInflight(t.ID)
-	intents, err := t.Store.ListByKind(db.KindIntent, 1000000)
-	if err != nil {
-		writeErr(w, 500, err.Error())
-		return
-	}
 	before := make([]*db.Node, 0)
-	for _, intent := range intents {
-		if intent.State == "blocked" {
-			copy := *intent
-			before = append(before, &copy)
+	if s.m != nil && s.m.pg != nil && t.Store != nil && t.Store.ID() > 0 {
+		rows, qerr := s.m.pg.QueryContext(r.Context(), `
+SELECT id, COALESCE(blocked_reason, '')
+FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, t.Store.ID())
+		if qerr != nil {
+			writeErr(w, 500, qerr.Error())
+			return
+		}
+		for rows.Next() {
+			var nid int64
+			var br string
+			if serr := rows.Scan(&nid, &br); serr != nil {
+				rows.Close()
+				writeErr(w, 500, serr.Error())
+				return
+			}
+			before = append(before, &db.Node{ID: nid, State: "blocked", BlockedReason: br})
+		}
+		if rerr := rows.Err(); rerr != nil {
+			rows.Close()
+			writeErr(w, 500, rerr.Error())
+			return
+		}
+		rows.Close()
+	} else {
+		intents, err := t.Store.ListByKind(db.KindIntent, 1000000)
+		if err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		for _, intent := range intents {
+			if intent.State == "blocked" {
+				cp := *intent
+				before = append(before, &cp)
+			}
 		}
 	}
 	n, err := t.Store.ReopenBlockedIntents()
@@ -2384,6 +2421,7 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		BaseURL         string  `json:"base_url"`
 		Proxy           string  `json:"proxy"`
 		APIKey          string  `json:"api_key"`
+		AllowInternal   bool    `json:"allow_internal"`
 		RatePerSecond   float64 `json:"rate_per_second"`
 		RatePerMinute   float64 `json:"rate_per_minute"`
 		ContextWindowK  int     `json:"context_window_k"`
@@ -2404,12 +2442,50 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		}
 		cfg.ContextWindowK = k
 	}
+	usedStoredKey := false
+	var storedBase, storedProxy string
 	if cfg.APIKey == "" {
 		s.cfgMu.Lock()
 		cfg.APIKey = s.llmCfg.APIKey // keep existing key if not re-entered
+		storedBase = s.llmCfg.BaseURL
+		storedProxy = s.llmCfg.Proxy
 		s.cfgMu.Unlock()
+		usedStoredKey = cfg.APIKey != ""
 	}
-	if cfg.APIKey == "" && !agent.IsLocalAuthlessEndpoint(cfg.BaseURL, cfg.Model) {
+	if usedStoredKey {
+		reqBase := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+		boundBase := strings.TrimRight(strings.TrimSpace(storedBase), "/")
+		if reqBase != "" && boundBase != "" && !strings.EqualFold(reqBase, boundBase) {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked setLLM stored-key base_url override req=%q", reqBase))
+			writeErr(w, 403, "安全限制：不能将已保存的 API Key 发送到不同的 BaseURL；如需更换端点请显式输入 api_key")
+			return
+		}
+		reqProxy := strings.TrimSpace(cfg.Proxy)
+		boundProxy := strings.TrimSpace(storedProxy)
+		if reqProxy != "" && reqProxy != boundProxy {
+			guard.RecordSecurityEvent("ssrf", "high", "blocked setLLM stored-key proxy override")
+			writeErr(w, 403, "安全限制：不能将已保存的 API Key 通过未绑定的自定义代理转发；如需更改代理请显式输入 api_key")
+			return
+		}
+	}
+	if s != nil && s.m != nil {
+		controlPorts := s.activeControlPorts()
+		if baseTrim := strings.TrimSpace(cfg.BaseURL); baseTrim != "" {
+			if err := validateServiceEndpointURL(r.Context(), baseTrim, req.AllowInternal, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked setLLM base_url=%q err=%v", baseTrim, err))
+				writeErr(w, 400, "base_url 被安全策略拦截: "+err.Error())
+				return
+			}
+		}
+		if proxyTrim := strings.TrimSpace(cfg.Proxy); proxyTrim != "" {
+			if err := validateProxyURL(r.Context(), proxyTrim, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked setLLM proxy err=%v", err))
+				writeErr(w, 400, "proxy 被安全策略拦截: "+err.Error())
+				return
+			}
+		}
+	}
+	if cfg.APIKey == "" && !isProbeAuthlessLocal(cfg.BaseURL, cfg.Model) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
@@ -2577,14 +2653,14 @@ type createTaskReq struct {
 	SeedFirstIntent      *bool    `json:"seed_first_intent,omitempty"` // 创建时直接下发一条种子意图(内容=描述+目标),让 worker 免等首轮 planner 直接开跑;省略/null=默认关闭,走标准先规划再执行。显式传 true 才开(CTF 常一 work 解决时可省掉开跑前的 planner 轮)。
 	CoverageEnabled      *bool    `json:"coverage_enabled,omitempty"`  // 资产覆盖度功能;省略/null=默认开(true)。false=关闭覆盖度计算/展示/自动累积范围+隐藏 add_task_scope/list_untested_assets。company 关联不受影响。
 	// InterceptRules 任务级资产拦截/允许规则(创建时录入,存 task_intercept_rules,不进全局表)。
-	InterceptRules    []taskInterceptRuleReq        `json:"intercept_rules,omitempty"`
-	ProgramProfile    *db.ProgramProfile            `json:"program_profile,omitempty"`
-	Credentials       []createTaskCredentialReq     `json:"credentials,omitempty"`
-	VerifyCredentials bool                          `json:"verify_credentials,omitempty"`
-	TargetArtifacts   []createTaskTargetArtifactReq `json:"target_artifacts,omitempty"`
-	CapabilityLevel     *int                    `json:"capability_level,omitempty"` // 0/nil=inherit, 1..22 override
-	CapabilityOverrides *db.CapabilityOverrides `json:"capability_overrides,omitempty"`
-	StealthMode         *string                 `json:"stealth_mode,omitempty"` // inherit/""/off/balanced/strict
+	InterceptRules      []taskInterceptRuleReq        `json:"intercept_rules,omitempty"`
+	ProgramProfile      *db.ProgramProfile            `json:"program_profile,omitempty"`
+	Credentials         []createTaskCredentialReq     `json:"credentials,omitempty"`
+	VerifyCredentials   bool                          `json:"verify_credentials,omitempty"`
+	TargetArtifacts     []createTaskTargetArtifactReq `json:"target_artifacts,omitempty"`
+	CapabilityLevel     *int                          `json:"capability_level,omitempty"` // 0/nil=inherit, 1..22 override
+	CapabilityOverrides *db.CapabilityOverrides       `json:"capability_overrides,omitempty"`
+	StealthMode         *string                       `json:"stealth_mode,omitempty"` // inherit/""/off/balanced/strict
 }
 
 func (s *Server) extensionBrowsersMatrix(w http.ResponseWriter, r *http.Request) {
@@ -2712,7 +2788,301 @@ func formatTargetArtifactsBlock(artifacts []createTaskTargetArtifactReq) string 
 }
 
 func (s *Server) getProgramTaxonomies(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, 200, map[string]any{"taxonomies": db.PlatformTaxonomies()})
+	taxonomies := db.PlatformTaxonomies()
+	platformLabels := make(map[string]string, len(taxonomies)+1)
+	for _, t := range taxonomies {
+		platformLabels[t.Platform] = t.DisplayName
+	}
+	platformLabels["hackerone"] = "HackerOne"
+
+	sevKeys := []string{"exceptional", db.SeverityCritical, db.SeverityHigh, db.SeverityMedium, db.SeverityLow, "none"}
+	severityMap := make(map[string]map[string]string, 4)
+	for _, plat := range []string{"intigriti", "yeswehack", "hackerone", "bugcrowd"} {
+		m := make(map[string]string, len(sevKeys))
+		for _, k := range sevKeys {
+			m[k] = db.PlatformSeverityLabel(plat, k)
+		}
+		severityMap[plat] = m
+	}
+
+	writeJSON(w, 200, map[string]any{
+		"taxonomies":      taxonomies,
+		"platform_labels": platformLabels,
+		"severity_map":    severityMap,
+	})
+}
+
+func (s *Server) getCapabilitySchema(w http.ResponseWriter, _ *http.Request) {
+	spec := db.CapabilitySchema()
+	type capabilityTierSchema struct {
+		Tier        string               `json:"tier"`
+		LevelMin    int                  `json:"level_min"`
+		LevelMax    int                  `json:"level_max"`
+		SampleLevel int                  `json:"sample_level"`
+		Sample      db.CapabilityProfile `json:"sample"`
+	}
+	var tiers []capabilityTierSchema
+	var cur *capabilityTierSchema
+	for lvl := spec.MinLevel; lvl <= db.MaxCapabilityLevel; lvl++ {
+		prof := db.ResolveCapabilityProfile(lvl, db.StealthOff)
+		if cur == nil || cur.Tier != prof.Tier {
+			if cur != nil {
+				tiers = append(tiers, *cur)
+			}
+			cur = &capabilityTierSchema{
+				Tier:        prof.Tier,
+				LevelMin:    lvl,
+				LevelMax:    lvl,
+				SampleLevel: lvl,
+				Sample:      prof,
+			}
+		} else {
+			cur.LevelMax = lvl
+			cur.SampleLevel = lvl
+			cur.Sample = prof
+		}
+	}
+	if cur != nil {
+		tiers = append(tiers, *cur)
+	}
+	writeJSON(w, 200, map[string]any{
+		"default_level":     spec.DefaultLevel,
+		"min_level":         spec.MinLevel,
+		"max_slider_level":  spec.MaxSliderLevel,
+		"finite_max_level":  spec.FiniteMaxLevel,
+		"unlimited_level":   spec.UnlimitedLevel,
+		"tiers":             tiers,
+		"knobs":             spec.Knobs,
+		"stealth_presets":   spec.StealthPresets,
+		"stealth_bounds":    spec.StealthBounds,
+		"protection_bounds": spec.ProtectionBounds,
+	})
+}
+
+func (s *Server) getSettingsSchema(w http.ResponseWriter, _ *http.Request) {
+	plan := resource.PlanNow()
+	workersDef := plan.Workers
+	if workersDef <= 0 {
+		workersDef = defaultConcurrencyLimit
+	}
+	writeJSON(w, 200, map[string]any{
+		"workers_default":     workersDef,
+		"concurrency_default": defaultConcurrencyLimit,
+		"budget_limits": map[string]any{
+			"task_tokens":    map[string]any{"min": 100_000, "max": 2_000_000_000, "allow_zero": true},
+			"task_usd":       map[string]any{"min": 0.0, "max": 1_000_000.0, "allow_zero": true},
+			"task_minutes":   map[string]any{"min": 0, "max": 10080, "allow_zero": true},
+			"task_warn_pct":  map[string]any{"min": 50, "max": 95},
+			"intent_tokens":  map[string]any{"min": minIntentBudgetTokens, "max": maxIntentBudgetTokens, "allow_zero": true},
+			"intent_minutes": map[string]any{"min": 0, "max": 240, "allow_zero": true},
+			"intent_modes":   []string{"soft", "hard"},
+		},
+		"retention_limits": map[string]any{
+			"traffic_retention_days":        map[string]any{"min": 0, "max": maxTrafficRetentionDays},
+			"traffic_evidence_window_hours": map[string]any{"min": 0, "max": maxTrafficEvidenceHours},
+			"traffic_evidence_max_gb":       map[string]any{"min": 0, "max": maxTrafficEvidenceMaxGB},
+			"storage_llm_keep_days":         map[string]any{"min": 0, "max": maxStorageLLMKeepDays},
+			"storage_llm_max_rows":          map[string]any{"min": 0, "max": maxStorageLLMMaxRows},
+			"compaction_max_tokens":         map[string]any{"min": 0, "max": 200000},
+			"compaction_timeout_seconds":    map[string]any{"min": 0, "max": 7200},
+			"compaction_max_members":        map[string]any{"min": 0, "max": 500},
+		},
+		"autopilot_limits": map[string]any{
+			"stall_minutes":    map[string]any{"min": 3, "max": 120},
+			"max_extensions":   map[string]any{"min": 0, "max": 100},
+			"extend_waves":     map[string]any{"min": 0, "max": 100},
+			"intent_max_hours": map[string]any{"min": 0, "max": 24},
+		},
+		"resource_limits": plan,
+	})
+}
+
+func (s *Server) c2GetCapabilities(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, 200, map[string]any{
+		"kinds":   []string{"http", "https", "tcp"},
+		"os":      []string{"linux", "windows", "macos"},
+		"formats": []string{"bash", "powershell", "python"},
+	})
+}
+
+func (s *Server) mcpGetPresets(w http.ResponseWriter, _ *http.Request) {
+	dataDir := ""
+	if s != nil {
+		if strings.TrimSpace(s.dataDir) != "" {
+			dataDir = s.dataDir
+		} else if s.m != nil && strings.TrimSpace(s.m.dir) != "" {
+			dataDir = s.m.dir
+		}
+	}
+	if dataDir == "" {
+		dataDir = "/opt/artex/data"
+	}
+	burpCfg := agent.ResolveBurpConfig()
+	burpMCPURL := strings.TrimSpace(burpCfg.MCPURL)
+	if burpMCPURL == "" {
+		burpMCPURL = "http://127.0.0.1:9876/sse"
+	}
+	burpRestURL := strings.TrimSpace(burpCfg.RestURL)
+	if burpRestURL == "" {
+		burpRestURL = "http://127.0.0.1:1337"
+	}
+	burpProxyURL := strings.TrimSpace(burpCfg.ProxyURL)
+	if burpProxyURL == "" {
+		burpProxyURL = "http://127.0.0.1:8080"
+	}
+	hexURL := strings.TrimSpace(os.Getenv("ARTEX_HEXSTRIKE_URL"))
+	if hexURL == "" {
+		hexURL = "http://127.0.0.1:8888"
+	}
+
+	type mcpPresetDTO struct {
+		Name        string   `json:"name"`
+		Title       string   `json:"title"`
+		Description string   `json:"description"`
+		Transport   string   `json:"transport"`
+		Command     string   `json:"command,omitempty"`
+		Args        string   `json:"args,omitempty"`
+		URL         string   `json:"url,omitempty"`
+		Requires    string   `json:"requires,omitempty"`
+		Env         string   `json:"env,omitempty"`
+		Tools       []string `json:"tools,omitempty"`
+	}
+	presets := []mcpPresetDTO{
+		{
+			Name:        "playwright",
+			Title:       "Playwright 浏览器",
+			Description: "浏览器自动化：真实渲染页面、截图、读取 DOM、填表单。",
+			Transport:   "stdio",
+			Command:     "npx",
+			Args:        "@playwright/mcp@latest --headless --no-sandbox",
+			Requires:    "镜像已内置；裸机需 node ≥ 20",
+		},
+		{
+			Name:        "chrome-devtools",
+			Title:       "Chrome DevTools",
+			Description: "Chrome 原生调试协议：性能追踪、网络请求、控制台与 DOM 检查。",
+			Transport:   "stdio",
+			Command:     "npx",
+			Args:        "chrome-devtools-mcp@latest --headless",
+			Requires:    "需本机 Chrome/Chromium",
+		},
+		{
+			Name:        "burp",
+			Title:       "Burp Suite 官方 MCP",
+			Description: "直连 Burp Suite Pro 官方 MCP 扩展（proxy history、Scanner、Repeater、Sitemap）。",
+			Transport:   "sse",
+			URL:         burpMCPURL,
+			Requires:    fmt.Sprintf("需 Burp 安装官方 MCP 扩展并开启 %s；亦可在「系统配置 → Burp Suite Pro」配置 Vault 密钥与自动级联代理", burpMCPURL),
+		},
+		{
+			Name:        "burp-bridge",
+			Title:       "Burp Suite Pro 智能桥 (REST+MCP)",
+			Description: "ARTEX 三通道桥接：主动扫描、BCheck 管理、Organizer 入队、JWT/GraphQL/Intruder 与双向作用域同步。",
+			Transport:   "stdio",
+			Command:     "python3",
+			Args:        "skills/web-hunter/scripts/burp_mcp_server.py",
+			Requires:    fmt.Sprintf("REST=%s / MCP=%s / Proxy=%s（可在「系统配置 → Burp Suite Pro」统一配置）", burpRestURL, burpMCPURL, burpProxyURL),
+		},
+		{
+			Name:        "fetch",
+			Title:       "Fetch 网页抓取",
+			Description: "抓取网页并把正文转成 Markdown 供分析（外部资料、文档）。",
+			Transport:   "stdio",
+			Command:     "uvx",
+			Args:        "mcp-server-fetch",
+			Requires:    "需 uv（pip install uv）",
+		},
+		{
+			Name:        "sequential-thinking",
+			Title:       "Sequential Thinking",
+			Description: "分步推理草稿板：把复杂问题拆成可回退的思考链。",
+			Transport:   "stdio",
+			Command:     "npx",
+			Args:        "@modelcontextprotocol/server-sequential-thinking",
+			Requires:    "需 node ≥ 18",
+		},
+		{
+			Name:        "memory",
+			Title:       "Memory 知识库",
+			Description: "跨会话持久化的实体/关系记忆（本地 JSON）。",
+			Transport:   "stdio",
+			Command:     "npx",
+			Args:        "@modelcontextprotocol/server-memory",
+			Requires:    "需 node ≥ 18",
+		},
+		{
+			Name:        "filesystem",
+			Title:       "Filesystem 文件访问",
+			Description: "读写指定目录下的文件（默认限定任务数据目录）。",
+			Transport:   "stdio",
+			Command:     "npx",
+			Args:        "@modelcontextprotocol/server-filesystem " + dataDir,
+			Requires:    "需 node ≥ 18；路径按需修改",
+		},
+		{
+			Name:        "hexstrike",
+			Title:       "HexStrike 工具桥",
+			Description: "桥接 150+ 安全工具（nmap/sqlmap/metasploit/nuclei/ghidra…），AI 统一调度。",
+			Transport:   "stdio",
+			Command:     "python3",
+			Args:        "mcp-servers/hexstrike-ai/hexstrike_mcp.py --server " + hexURL,
+			Requires:    "先把 hexstrike-ai 克隆到 mcp-servers/ 并启动 hexstrike_server.py (" + hexURL + ")",
+		},
+		{
+			Name:        "fofa",
+			Title:       "FOFA 资产测绘",
+			Description: "按域名/证书/端口/指纹搜资产（内置 one-fox 通道与多账号轮换）。",
+			Transport:   "stdio",
+			Command:     "uv",
+			Args:        "--directory mcp-servers/fofa run python fofa.py",
+			Requires:    "需 uv（--with-tools 已装）；环境变量填 FOFA_EMAIL/FOFA_KEY",
+		},
+		{
+			Name:        "quake",
+			Title:       "Quake 资产测绘",
+			Description: "360 Quake 官方 MCP：按 DSL 搜 IP/端口/域名/服务资产，聚合统计、企业与单位资产查询、扫描任务历史。",
+			Transport:   "http",
+			URL:         "https://quake.360.net/mcp/",
+			Requires:    "请求头填 X-QuakeToken=<个人中心 API Token>；按平台积分计费",
+			Env:         "X-QuakeToken=",
+			Tools:       []string{"quake_service_data", "quake_service_aggregation", "compound_expand", "compound_expand_status", "compound_expand_result", "scan_task_history", "runtime_scan_result", "scan_target", "quake_company_asset_search", "quake_company_asset_aggregation", "quake_company_unit_search", "quake_company_unit_aggregation", "quake_company_business_info_search"},
+		},
+		{
+			Name:        "censys",
+			Title:       "Censys 资产测绘",
+			Description: "Censys 官方托管 MCP：自然语言转 CenQL 搜互联网资产、主机暴露面分析、CVE 影响排查与查询语法辅助。",
+			Transport:   "http",
+			URL:         "https://mcp.platform.censys.io/platform/mcp/",
+			Requires:    "请求头填 Authorization=Bearer <个人访问令牌> 与 X-Organization-ID=<组织ID>；该 server 列工具也要认证，填好后点「刷新」",
+			Env:         "Authorization=Bearer \nX-Organization-ID=",
+			Tools:       []string{"investigate_host", "discover_attack_surface", "retrieve_cve_details", "investigate_cve", "validate_censys_query", "generate_query", "generate_and_search_query", "search_field_help", "get_query_examples", "list_available_data_definition_groups", "list_available_data_definitions", "get_data_definition"},
+		},
+		{
+			Name:        "zoomeye",
+			Title:       "ZoomEye 资产测绘",
+			Description: "知道创宇 ZoomEye 官方 MCP：按 dork 搜主机/Web 资产（IPv4/IPv6/网站），附漏洞库按编号或关键词查询。",
+			Transport:   "stdio",
+			Command:     "uvx",
+			Args:        "mcp-server-zoomeye",
+			Requires:    "需 uv（--with-tools 已装，首次 uvx 自动拉包）；环境变量填 ZOOMEYE_API_KEY",
+			Env:         "ZOOMEYE_API_KEY=",
+			Tools:       []string{"zoomeye_search", "zoomeye_vuldb_by_id", "zoomeye_vuldb_by_keyword"},
+		},
+		{
+			Name:        "context7",
+			Title:       "Context7 文档检索",
+			Description: "按库名检索最新官方文档与用法（写 PoC 时查 API）。",
+			Transport:   "stdio",
+			Command:     "npx",
+			Args:        "@upstash/context7-mcp",
+			Requires:    "需 node ≥ 18；高频使用可在环境变量填 API_KEY",
+		},
+	}
+	writeJSON(w, 200, map[string]any{
+		"os":       runtime.GOOS,
+		"data_dir": dataDir,
+		"presets":  presets,
+	})
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
@@ -2826,7 +3196,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Name: strings.TrimSpace(req.Name), CategoryID: req.CategoryID,
 		SourceTaskIDs: sourceIDs, CompanyIDs: req.CompanyIDs, LLMProfileIDs: req.LLMProfileIDs,
 		TimeoutSeconds: req.TimeoutSeconds, PlanHeartbeatSeconds: req.PlanHeartbeatSeconds,
-		CoverageEnabled: req.CoverageEnabled,
+		CoverageEnabled:     req.CoverageEnabled,
 		InterceptRules:      interceptRules,
 		ProgramProfile:      req.ProgramProfile,
 		CapabilityLevel:     capLevel,
@@ -3822,7 +4192,7 @@ func (s *Server) regenerateFindingReport(w http.ResponseWriter, r *http.Request)
 	targetLang := report.ResolveLang(req.Lang, pp, f)
 	if norm, ok := db.NormalizeReportLanguage(req.Lang); ok {
 		targetLang = norm
-		_ = s.m.pg.UpdateFindingMetadataByNodeID(r.Context(), f.ID, db.FindingMetadataPatch{ReportLang: norm})
+		_ = s.m.pg.UpdateFindingMetadataByID(r.Context(), f.ID, db.FindingMetadataPatch{ReportLang: norm})
 	}
 	nodeID := int64(0)
 	if f.NodeID != nil && *f.NodeID > 0 {
@@ -3987,7 +4357,7 @@ func (s *Server) patchFinding(w http.ResponseWriter, r *http.Request) {
 		if body.Preconditions != nil {
 			patch.Preconditions = strings.TrimSpace(*body.Preconditions)
 		}
-		if err := s.m.pg.UpdateFindingMetadataByNodeID(r.Context(), id, patch); err != nil {
+		if err := s.m.pg.UpdateFindingMetadataByID(r.Context(), id, patch); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -4762,13 +5132,18 @@ func taskActivityDetail(t *Task, seq int64) (string, error) {
 func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 	tr := s.m.Traffic()
 	if tr == nil {
-		writeJSON(w, 200, map[string]any{"enabled": false, "exchanges": []any{}})
+		writeJSON(w, 200, map[string]any{
+			"enabled":       false,
+			"total":         0,
+			"status_counts": map[string]int{"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0},
+			"exchanges":     []any{},
+		})
 		return
 	}
 	q := r.URL.Query()
 	page := atoiDefault(q.Get("page"), 0)
 	size := atoiDefault(q.Get("size"), 100)
-	ex, matched, _ := tr.Page(traffic.PageQuery{
+	pq := traffic.PageQuery{
 		Host:    q.Get("host"),
 		Method:  q.Get("method"),
 		Query:   q.Get("q"),
@@ -4779,17 +5154,85 @@ func (s *Server) getTraffic(w http.ResponseWriter, r *http.Request) {
 		RespMax: int64(atoiDefault(q.Get("resp_max"), -1)),
 		Sort:    q.Get("sort"),
 		Order:   q.Get("order"),
-	}, page, size)
+	}
+	ex, matched, _ := tr.Page(pq, page, size)
 	count, _ := tr.Count() // global total, for the stat card
+	statusCounts := trafficStatusCounts(tr, pq)
 	writeJSON(w, 200, map[string]any{
-		"enabled":   s.m.TrafficEnabled(), // reflect the capture toggle
-		"proxy":     s.m.ProxyAddr(),
-		"count":     count,   // total recorded (unfiltered)
-		"total":     matched, // rows matching the current filter (for pagination)
-		"page":      page,
-		"size":      size,
-		"exchanges": trafficDTOs(ex),
+		"enabled":       s.m.TrafficEnabled(), // reflect the capture toggle
+		"proxy":         s.m.ProxyAddr(),
+		"count":         count,        // total recorded (unfiltered)
+		"total":         matched,      // rows matching the current filter (for pagination)
+		"status_counts": statusCounts, // aggregated 2xx/3xx/4xx/5xx bucket counts
+		"page":          page,
+		"size":          size,
+		"exchanges":     trafficDTOs(ex),
 	})
+}
+
+func trafficStatusCounts(tr *traffic.Traffic, f traffic.PageQuery) map[string]int {
+	out := map[string]int{"2xx": 0, "3xx": 0, "4xx": 0, "5xx": 0}
+	if tr == nil || tr.DB() == nil {
+		return out
+	}
+	escapeLike := func(s string) string {
+		s = strings.ReplaceAll(s, `\`, `\\`)
+		s = strings.ReplaceAll(s, `%`, `\%`)
+		s = strings.ReplaceAll(s, `_`, `\_`)
+		return s
+	}
+	where := ""
+	var args []any
+	add := func(cond string, vs ...any) {
+		if where == "" {
+			where = " WHERE "
+		} else {
+			where += " AND "
+		}
+		where += cond
+		args = append(args, vs...)
+	}
+	if h := strings.TrimSpace(f.Host); h != "" {
+		add(`host LIKE ? ESCAPE '\'`, "%"+escapeLike(h)+"%")
+	}
+	if m := strings.TrimSpace(f.Method); m != "" {
+		add("method=?", strings.ToUpper(m))
+	}
+	if p := strings.TrimSpace(f.Path); p != "" {
+		add(`url_template LIKE ? ESCAPE '\'`, "%"+escapeLike(p)+"%")
+	}
+	if st := strings.ToLower(strings.TrimSpace(f.Status)); st != "" {
+		if len(st) == 3 && st[0] >= '1' && st[0] <= '5' && st[1] == 'x' && st[2] == 'x' {
+			base := int(st[0]-'0') * 100
+			add("status>=? AND status<?", base, base+100)
+		} else if n, err := strconv.Atoi(st); err == nil {
+			add("status=?", n)
+		}
+	}
+	if f.RespMin >= 0 {
+		add("resp_len>=?", f.RespMin)
+	}
+	if f.RespMax >= 0 {
+		add("resp_len<=?", f.RespMax)
+	}
+	if qStr := strings.TrimSpace(f.Query); qStr != "" {
+		like := "%" + escapeLike(qStr) + "%"
+		add(`(host LIKE ? ESCAPE '\' OR url LIKE ? ESCAPE '\' OR url_template LIKE ? ESCAPE '\' OR method LIKE ? ESCAPE '\' OR content_type LIKE ? ESCAPE '\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\')`, like, like, like, like, like, like)
+	}
+	var c2, c3, c4, c5 int
+	err := tr.DB().QueryRow(`SELECT
+		COALESCE(SUM(CASE WHEN status>=200 AND status<300 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status>=300 AND status<400 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status>=400 AND status<500 THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status>=500 AND status<600 THEN 1 ELSE 0 END), 0)
+	FROM exchanges`+where, args...).Scan(&c2, &c3, &c4, &c5)
+	if err == nil {
+		out["2xx"] = c2
+		out["3xx"] = c3
+		out["4xx"] = c4
+		out["5xx"] = c5
+	}
+	return out
 }
 
 // getTrafficHosts returns distinct recorded hosts with counts, for the page's
@@ -4978,28 +5421,33 @@ func (s *Server) settingsPayload() map[string]any {
 		"web_search_backend":             backend,
 		"brave_key_set":                  strings.TrimSpace(braveKey) != "",
 		"tavily_key_set":                 strings.TrimSpace(tavilyKey) != "",
-		"web_search_proxy":               proxy,                         // 独立出口代理(http/https/socks5)，空=直连
-		"global_proxy":                   s.m.GlobalProxy(),             // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
+		"web_search_proxy":               proxy,             // 独立出口代理(http/https/socks5)，空=直连
+		"global_proxy":                   s.m.GlobalProxy(), // 全局出口代理(http/https/socks5)，所有目标流量走它，空=直连
 		"install_proxy":                  strings.TrimSpace(instProxySaved),
 		"update_proxy":                   updProxySaved,
 		"update_mirrors":                 strings.TrimSpace(updMirrorsSaved),
 		"update_proxy_effective":         updProxyEff,
 		"update_proxy_source":            updProxySrc,
 		"update_mirrors_effective":       s.updateMirrors(),
-		"python_interpreter":             strings.TrimSpace(pyStored),   // 用户/自动设的值(空=用运行时检测)
-		"workers":                        s.m.Workers(),                 // 并发工作 agent 数(默认5)；对之后启动的任务生效
+		"python_interpreter":             strings.TrimSpace(pyStored), // 用户/自动设的值(空=用运行时检测)
+		"workers":                        s.m.Workers(),               // 并发工作 agent 数(默认5)；对之后启动的任务生效
 		"compaction_max_tokens":          compTokens,
 		"compaction_timeout_seconds":     compTimeout,
 		"compaction_max_members":         compMembers,
 		"compactor_profile_id":           s.m.CompactorProfileID(),
 		"finding_evidence_verify":        evidenceVerifyModeFromPG(s.m.pg).String(),
 		"tool_output_injection_guard":    injectionGuardFromPG(s.m.pg),
-		"intent_budget_enabled":    intentBudgetFromPG(s.m.pg).Enabled,
-		"intent_budget_tokens":     intentBudgetFromPG(s.m.pg).Tokens,
-		"intent_budget_minutes":    intentBudgetFromPG(s.m.pg).Minutes,
-		"intent_budget_mode":       func() string { if intentBudgetFromPG(s.m.pg).HardMode { return "hard" }; return "soft" }(),
-		"task_concurrency_enabled": concOn,                      // 任务并发上限开关(默认关)
-		"task_concurrency_limit":   concLimit,                   // 同时运行任务上限(开启后默认5)
+		"intent_budget_enabled":          intentBudgetFromPG(s.m.pg).Enabled,
+		"intent_budget_tokens":           intentBudgetFromPG(s.m.pg).Tokens,
+		"intent_budget_minutes":          intentBudgetFromPG(s.m.pg).Minutes,
+		"intent_budget_mode": func() string {
+			if intentBudgetFromPG(s.m.pg).HardMode {
+				return "hard"
+			}
+			return "soft"
+		}(),
+		"task_concurrency_enabled": concOn,    // 任务并发上限开关(默认关)
+		"task_concurrency_limit":   concLimit, // 同时运行任务上限(开启后默认5)
 		// LLM 轮询(故障转移)。默认关；开启后走全局激活配置的 agent 在当前配置不可用时
 		// 自动切到下一个配置。bind_fallback 仅在轮询开启时有意义(默认关)。
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -5019,14 +5467,14 @@ func (s *Server) settingsPayload() map[string]any {
 		"variant_intents_enabled":    variantIntentsFromPG(s.m.pg),
 		"artifact_max_count":         func() int { c, _ := s.m.pg.ArtifactQuota(); return c }(),
 		"artifact_max_bytes":         func() int64 { _, b := s.m.pg.ArtifactQuota(); return b }(),
-		"autopilot_default":           s.m.pg.GetBool(settingAutopilotDefault, false),
-		"autopilot_stall_minutes":     autopilotConfigFromPG(s.m.pg).StallMinutes,
-		"autopilot_max_extensions":    autopilotConfigFromPG(s.m.pg).MaxExtensions,
-		"autopilot_extend_waves":      autopilotExtendWavesFromPG(s.m.pg),
-		"autopilot_relentless":        autopilotRelentlessFromPG(s.m.pg),
-		"autopilot_intent_max_hours":  autopilotIntentMaxHoursFromPG(s.m.pg),
-		"depth_nudge_enabled":         s.m.pg.GetBool("depth_nudge_enabled", true),
-		"patt_auto_sync":              s.m.pg.GetBool("patt_auto_sync", false),
+		"autopilot_default":          autopilotDefaultFromPG(s.m.pg),
+		"autopilot_stall_minutes":    autopilotConfigFromPG(s.m.pg).StallMinutes,
+		"autopilot_max_extensions":   autopilotConfigFromPG(s.m.pg).MaxExtensions,
+		"autopilot_extend_waves":     autopilotExtendWavesFromPG(s.m.pg),
+		"autopilot_relentless":       autopilotRelentlessFromPG(s.m.pg),
+		"autopilot_intent_max_hours": autopilotIntentMaxHoursFromPG(s.m.pg),
+		"depth_nudge_enabled":        s.m.pg.GetBool("depth_nudge_enabled", true),
+		"patt_auto_sync":             s.m.pg.GetBool("patt_auto_sync", false),
 		"task_budget_tokens":         taskBudgetFromPG(s.m.pg).Tokens,
 		"task_budget_usd":            taskBudgetFromPG(s.m.pg).USD,
 		"task_budget_minutes":        taskBudgetFromPG(s.m.pg).Minutes,
@@ -5106,22 +5554,22 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		ToolOutputInjectionGuard *bool   `json:"tool_output_injection_guard"`
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
-		WebSearchEnabled *bool   `json:"web_search_enabled"`
-		WebSearchBackend *string `json:"web_search_backend"`
-		BraveKey         *string `json:"brave_search_api_key"`
-		TavilyKey        *string `json:"tavily_search_api_key"`
-		WebSearchProxy   *string `json:"web_search_proxy"`   // 独立出口代理(http/https/socks5)；null=不改，""=清空
-		GlobalProxy      *string `json:"global_proxy"`       // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
-		InstallProxy     *string `json:"install_proxy"`
-		UpdateProxy      *string `json:"update_proxy"`
-		UpdateMirrors    *string `json:"update_mirrors"`
-		UpdateGHKey      *string `json:"update_github_token"`
-		PythonInterp     *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
-		Workers          *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
-		CompactionTokens  *int   `json:"compaction_max_tokens"`
-		CompactionTimeout *int   `json:"compaction_timeout_seconds"`
-		CompactionMembers *int   `json:"compaction_max_members"`
-		CompactorProfile  *int64 `json:"compactor_profile_id"`
+		WebSearchEnabled  *bool   `json:"web_search_enabled"`
+		WebSearchBackend  *string `json:"web_search_backend"`
+		BraveKey          *string `json:"brave_search_api_key"`
+		TavilyKey         *string `json:"tavily_search_api_key"`
+		WebSearchProxy    *string `json:"web_search_proxy"` // 独立出口代理(http/https/socks5)；null=不改，""=清空
+		GlobalProxy       *string `json:"global_proxy"`     // 全局出口代理(http/https/socks5)；null=不改，""=清空(直连)
+		InstallProxy      *string `json:"install_proxy"`
+		UpdateProxy       *string `json:"update_proxy"`
+		UpdateMirrors     *string `json:"update_mirrors"`
+		UpdateGHKey       *string `json:"update_github_token"`
+		PythonInterp      *string `json:"python_interpreter"` // 自定义脚本工具的 python 解释器路径
+		Workers           *int    `json:"workers"`            // 并发工作 agent 数(>0)；对之后启动的任务生效
+		CompactionTokens  *int    `json:"compaction_max_tokens"`
+		CompactionTimeout *int    `json:"compaction_timeout_seconds"`
+		CompactionMembers *int    `json:"compaction_max_members"`
+		CompactorProfile  *int64  `json:"compactor_profile_id"`
 		// 任务并发上限:同时「运行中」的任务数上限。关闭=不限;开启后新建任务超限则排队,有空位自动启动。
 		ConcurrencyEnabled *bool `json:"task_concurrency_enabled"`
 		ConcurrencyLimit   *int  `json:"task_concurrency_limit"`
@@ -5136,44 +5584,246 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		NoaCompaction *bool `json:"noa_compaction"`
 		// 漏洞 IM 推送的全局项。三者都由投递引擎每轮读一次，改完即时生效，
 		// 不需要重建 agent 或重启。
-		NotifyEnabled    *bool   `json:"notify_enabled"`
-		NotifyBaseURL    *string `json:"notify_public_base_url"`
-		NotifyDigestMins *int    `json:"notify_digest_interval_min"`
-		PlaybookInject   *bool   `json:"playbook_inject_enabled"`
-		VariantIntents   *bool   `json:"variant_intents_enabled"`
-		ArtifactMaxCount *int    `json:"artifact_max_count"`
-		ArtifactMaxBytes *int64  `json:"artifact_max_bytes"`
-		AutopilotDefault       *bool `json:"autopilot_default"`
-		AutopilotStallMinutes  *int  `json:"autopilot_stall_minutes"`
-		AutopilotMaxExtensions *int     `json:"autopilot_max_extensions"`
-		AutopilotExtendWaves   *int     `json:"autopilot_extend_waves"`
-		AutopilotRelentless    *bool    `json:"autopilot_relentless"`
-		AutopilotIntentMaxHours *int    `json:"autopilot_intent_max_hours"`
-		DepthNudgeEnabled      *bool    `json:"depth_nudge_enabled"`
-		PattAutoSync           *bool    `json:"patt_auto_sync"`
-		TaskBudgetTokens       *int64   `json:"task_budget_tokens"`
-		TaskBudgetUSD          *float64 `json:"task_budget_usd"`
-		TaskBudgetMinutes      *int     `json:"task_budget_minutes"`
-		TaskBudgetWarnPct      *int     `json:"task_budget_warn_pct"`
-		IntentBudgetEnabled    *bool    `json:"intent_budget_enabled"`
-		IntentBudgetTokens     *int64   `json:"intent_budget_tokens"`
-		IntentBudgetMinutes    *int     `json:"intent_budget_minutes"`
-		IntentBudgetMode       *string  `json:"intent_budget_mode"`
-		PeakValleyEnabled      *bool    `json:"peak_valley_enabled"`
-		PeakStart              *string  `json:"peak_start"`
-		PeakEnd                *string  `json:"peak_end"`
-		PeakTimezone           *string  `json:"peak_timezone"`
-		AutoResumeRestart      *bool    `json:"auto_resume_on_restart"`
-		EgressHint             *string  `json:"egress_hint"`
-		EgressPortMap          *string  `json:"egress_port_map"`
-		CapabilityLevel      *int                      `json:"capability_level"`
-		StealthMode          *string                   `json:"stealth_mode"`
-		CapabilityOverrides  json.RawMessage           `json:"capability_overrides"`
-		CapabilityProtection *db.ProtectionGuardConfig `json:"capability_protection"`
+		NotifyEnabled           *bool                     `json:"notify_enabled"`
+		NotifyBaseURL           *string                   `json:"notify_public_base_url"`
+		NotifyDigestMins        *int                      `json:"notify_digest_interval_min"`
+		PlaybookInject          *bool                     `json:"playbook_inject_enabled"`
+		VariantIntents          *bool                     `json:"variant_intents_enabled"`
+		ArtifactMaxCount        *int                      `json:"artifact_max_count"`
+		ArtifactMaxBytes        *int64                    `json:"artifact_max_bytes"`
+		AutopilotDefault        *bool                     `json:"autopilot_default"`
+		AutopilotStallMinutes   *int                      `json:"autopilot_stall_minutes"`
+		AutopilotMaxExtensions  *int                      `json:"autopilot_max_extensions"`
+		AutopilotExtendWaves    *int                      `json:"autopilot_extend_waves"`
+		AutopilotRelentless     *bool                     `json:"autopilot_relentless"`
+		AutopilotIntentMaxHours *int                      `json:"autopilot_intent_max_hours"`
+		DepthNudgeEnabled       *bool                     `json:"depth_nudge_enabled"`
+		PattAutoSync            *bool                     `json:"patt_auto_sync"`
+		TaskBudgetTokens        *int64                    `json:"task_budget_tokens"`
+		TaskBudgetUSD           *float64                  `json:"task_budget_usd"`
+		TaskBudgetMinutes       *int                      `json:"task_budget_minutes"`
+		TaskBudgetWarnPct       *int                      `json:"task_budget_warn_pct"`
+		IntentBudgetEnabled     *bool                     `json:"intent_budget_enabled"`
+		IntentBudgetTokens      *int64                    `json:"intent_budget_tokens"`
+		IntentBudgetMinutes     *int                      `json:"intent_budget_minutes"`
+		IntentBudgetMode        *string                   `json:"intent_budget_mode"`
+		PeakValleyEnabled       *bool                     `json:"peak_valley_enabled"`
+		PeakStart               *string                   `json:"peak_start"`
+		PeakEnd                 *string                   `json:"peak_end"`
+		PeakTimezone            *string                   `json:"peak_timezone"`
+		AutoResumeRestart       *bool                     `json:"auto_resume_on_restart"`
+		EgressHint              *string                   `json:"egress_hint"`
+		EgressPortMap           *string                   `json:"egress_port_map"`
+		CapabilityLevel         *int                      `json:"capability_level"`
+		StealthMode             *string                   `json:"stealth_mode"`
+		CapabilityOverrides     json.RawMessage           `json:"capability_overrides"`
+		CapabilityProtection    *db.ProtectionGuardConfig `json:"capability_protection"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// Pre-validate every field BEFORE committing any change so invalid inputs never produce partial writes.
+	if req.IntentBudgetTokens != nil {
+		toks := *req.IntentBudgetTokens
+		if toks != 0 && (toks < minIntentBudgetTokens || toks > maxIntentBudgetTokens) {
+			writeErr(w, 400, fmt.Sprintf("intent_budget_tokens 必须为 0（不限）或 %d–%d 之间", minIntentBudgetTokens, maxIntentBudgetTokens))
+			return
+		}
+	}
+	if req.IntentBudgetMinutes != nil && (*req.IntentBudgetMinutes < 0 || *req.IntentBudgetMinutes > 240) {
+		writeErr(w, 400, "intent_budget_minutes 必须在 0–240 分钟之间（0=关）")
+		return
+	}
+	if req.IntentBudgetMode != nil {
+		mode := strings.TrimSpace(*req.IntentBudgetMode)
+		if mode != "soft" && mode != "hard" {
+			writeErr(w, 400, "intent_budget_mode 仅支持 soft 或 hard")
+			return
+		}
+	}
+	if req.PeakStart != nil {
+		if _, err := normalizeHHMM(*req.PeakStart); err != nil {
+			writeErr(w, 400, fmt.Sprintf("peak_start 格式无效（需 HH:MM）：%v", err))
+			return
+		}
+	}
+	if req.PeakEnd != nil {
+		if _, err := normalizeHHMM(*req.PeakEnd); err != nil {
+			writeErr(w, 400, fmt.Sprintf("peak_end 格式无效（需 HH:MM）：%v", err))
+			return
+		}
+	}
+	if req.PeakTimezone != nil {
+		if _, _, err := db.ResolveTimezone(*req.PeakTimezone); err != nil {
+			writeErr(w, 400, fmt.Sprintf("peak_timezone 时区无效：%v", err))
+			return
+		}
+	}
+	if req.AutopilotStallMinutes != nil && (*req.AutopilotStallMinutes < 3 || *req.AutopilotStallMinutes > 120) {
+		writeErr(w, 400, "autopilot_stall_minutes 必须在 3–120 之间")
+		return
+	}
+	if req.AutopilotMaxExtensions != nil && (*req.AutopilotMaxExtensions < 0 || *req.AutopilotMaxExtensions > 100) {
+		writeErr(w, 400, "autopilot_max_extensions 必须在 0–100 之间（0=不延长）")
+		return
+	}
+	if req.AutopilotExtendWaves != nil && (*req.AutopilotExtendWaves < 0 || *req.AutopilotExtendWaves > 100) {
+		writeErr(w, 400, "autopilot_extend_waves 必须在 0–100 之间（0=关闭续杯）")
+		return
+	}
+	if req.AutopilotIntentMaxHours != nil && (*req.AutopilotIntentMaxHours < 0 || *req.AutopilotIntentMaxHours > 24) {
+		writeErr(w, 400, "autopilot_intent_max_hours 必须在 0–24 之间（0=不限）")
+		return
+	}
+	if req.TaskBudgetTokens != nil && *req.TaskBudgetTokens != 0 && (*req.TaskBudgetTokens < 100_000 || *req.TaskBudgetTokens > 2_000_000_000) {
+		writeErr(w, 400, "task_budget_tokens 必须为 0（不限）或 100000–2000000000")
+		return
+	}
+	if req.TaskBudgetUSD != nil && (math.IsNaN(*req.TaskBudgetUSD) || math.IsInf(*req.TaskBudgetUSD, 0) || *req.TaskBudgetUSD < 0 || *req.TaskBudgetUSD > 1_000_000) {
+		writeErr(w, 400, "task_budget_usd 必须在 0–1000000（0=不限）")
+		return
+	}
+	if req.TaskBudgetMinutes != nil && (*req.TaskBudgetMinutes < 0 || *req.TaskBudgetMinutes > 10080) {
+		writeErr(w, 400, "task_budget_minutes 必须在 0–10080（0=不限）")
+		return
+	}
+	if req.TaskBudgetWarnPct != nil && (*req.TaskBudgetWarnPct < 50 || *req.TaskBudgetWarnPct > 95) {
+		writeErr(w, 400, "task_budget_warn_pct 必须在 50–95")
+		return
+	}
+	if req.CapabilityLevel != nil && (*req.CapabilityLevel < db.MinCapabilityLevel || *req.CapabilityLevel > db.MaxCapabilityLevel) {
+		writeErr(w, 400, "capability_level 必须在 1–22 之间（21=Finite Max，22=Unlimited）")
+		return
+	}
+	if req.StealthMode != nil {
+		if _, stErr := db.ValidateStealthModeInput(*req.StealthMode, false); stErr != nil {
+			writeErr(w, 400, stErr.Error())
+			return
+		}
+	}
+	if rawOv := strings.TrimSpace(string(req.CapabilityOverrides)); rawOv != "" && rawOv != "null" && rawOv != "{}" {
+		var parsed db.CapabilityOverrides
+		if err := json.Unmarshal([]byte(rawOv), &parsed); err != nil {
+			writeErr(w, 400, "capability_overrides 格式无效: "+err.Error())
+			return
+		}
+		if _, err := db.NormalizeCapabilityOverrides(&parsed); err != nil {
+			writeErr(w, 400, "capability_overrides 非法: "+err.Error())
+			return
+		}
+	}
+	if req.ArtifactMaxCount != nil && *req.ArtifactMaxCount <= 0 {
+		writeErr(w, 400, "artifact_max_count 必须大于 0")
+		return
+	}
+	if req.ArtifactMaxBytes != nil && *req.ArtifactMaxBytes <= 0 {
+		writeErr(w, 400, "artifact_max_bytes 必须大于 0")
+		return
+	}
+	if req.NotifyBaseURL != nil {
+		base := trimTrailingSlash(strings.TrimSpace(*req.NotifyBaseURL))
+		if base != "" && !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+			writeErr(w, 400, "回链地址需以 http:// 或 https:// 开头")
+			return
+		}
+	}
+	if req.NotifyDigestMins != nil && (*req.NotifyDigestMins < 1 || *req.NotifyDigestMins > 24*60) {
+		writeErr(w, 400, "汇总周期需在 1 到 1440 分钟之间")
+		return
+	}
+	if req.Workers != nil && *req.Workers <= 0 {
+		writeErr(w, 400, "workers 必须 >0")
+		return
+	}
+	if req.LLMRecordBodyMode != nil {
+		bm := strings.ToLower(strings.TrimSpace(*req.LLMRecordBodyMode))
+		if bm != "off" && bm != "errors" && bm != "full" {
+			writeErr(w, 400, "llm_record_body_mode 仅支持 off / errors / full")
+			return
+		}
+	}
+	if req.TrafficRetentionDays != nil && (*req.TrafficRetentionDays < 0 || *req.TrafficRetentionDays > maxTrafficRetentionDays) {
+		writeErr(w, 400, fmt.Sprintf("traffic_retention_days 必须在 0–%d 之间", maxTrafficRetentionDays))
+		return
+	}
+	if req.TrafficEvidenceHours != nil && (*req.TrafficEvidenceHours < 0 || *req.TrafficEvidenceHours > maxTrafficEvidenceHours) {
+		writeErr(w, 400, fmt.Sprintf("traffic_evidence_window_hours 必须在 0–%d 之间", maxTrafficEvidenceHours))
+		return
+	}
+	if req.TrafficEvidenceMaxGB != nil && (*req.TrafficEvidenceMaxGB < 0 || *req.TrafficEvidenceMaxGB > maxTrafficEvidenceMaxGB) {
+		writeErr(w, 400, fmt.Sprintf("traffic_evidence_max_gb 必须在 0–%d 之间", maxTrafficEvidenceMaxGB))
+		return
+	}
+	if req.StorageLLMKeepDays != nil && (*req.StorageLLMKeepDays < 0 || *req.StorageLLMKeepDays > maxStorageLLMKeepDays) {
+		writeErr(w, 400, fmt.Sprintf("storage_llm_keep_days 必须在 0–%d 之间", maxStorageLLMKeepDays))
+		return
+	}
+	if req.StorageLLMMaxRows != nil && (*req.StorageLLMMaxRows < 0 || *req.StorageLLMMaxRows > maxStorageLLMMaxRows) {
+		writeErr(w, 400, fmt.Sprintf("storage_llm_max_rows 必须在 0–%d 之间", maxStorageLLMMaxRows))
+		return
+	}
+	if req.CompactionTokens != nil && (*req.CompactionTokens < 0 || *req.CompactionTokens > 200000) {
+		writeErr(w, 400, "compaction_max_tokens 必须在 0–200000 之间")
+		return
+	}
+	if req.CompactionTimeout != nil && (*req.CompactionTimeout < 0 || *req.CompactionTimeout > 7200) {
+		writeErr(w, 400, "compaction_timeout_seconds 必须在 0–7200 之间")
+		return
+	}
+	if req.CompactionMembers != nil && (*req.CompactionMembers < 0 || *req.CompactionMembers > 500) {
+		writeErr(w, 400, "compaction_max_members 必须在 0–500 之间")
+		return
+	}
+	if req.FindingEvidenceVerify != nil {
+		mode := strings.ToLower(strings.TrimSpace(*req.FindingEvidenceVerify))
+		if mode != "off" && mode != "warn" && mode != "block" {
+			writeErr(w, 400, "finding_evidence_verify 仅支持 off / warn / block")
+			return
+		}
+	}
+	if req.InstallProxy != nil {
+		if p := strings.TrimSpace(*req.InstallProxy); p != "" {
+			if err := validateProxyURL(r.Context(), p, s.activeControlPorts()...); err != nil {
+				writeErr(w, 400, "install_proxy 无效: "+err.Error())
+				return
+			}
+		}
+	}
+	if req.UpdateProxy != nil {
+		if p := strings.TrimSpace(*req.UpdateProxy); p != "" {
+			if err := validateProxyURL(r.Context(), p, s.activeControlPorts()...); err != nil {
+				writeErr(w, 400, "update_proxy 无效: "+err.Error())
+				return
+			}
+		}
+	}
+	if req.TrafficMode != nil {
+		tm := strings.ToLower(strings.TrimSpace(*req.TrafficMode))
+		if tm != "off" && tm != "evidence" && tm != "full" {
+			writeErr(w, 400, "traffic_mode 必须是 off/evidence/full")
+			return
+		}
+	}
+	if req.GlobalProxy != nil {
+		if s.proxyLoopsToRecorder(*req.GlobalProxy) {
+			writeErr(w, 400, "全局出口代理不能指向录制代理自身（会形成请求回环，表现为 502/录不到流量）")
+			return
+		}
+		if gp := strings.TrimSpace(*req.GlobalProxy); gp != "" {
+			if _, err := traffic.ValidateProxyURL(gp); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
+	}
+	if req.WebSearchProxy != nil {
+		if wp := strings.TrimSpace(*req.WebSearchProxy); wp != "" {
+			if err := validateProxyURL(r.Context(), wp, s.activeControlPorts()...); err != nil {
+				writeErr(w, 400, "web_search_proxy 无效: "+err.Error())
+				return
+			}
+		}
 	}
 	if req.ConstraintsInjectPlanner != nil {
 		if err := s.m.pg.SetBool(settingConstraintsInjectPlanner, *req.ConstraintsInjectPlanner); err != nil {
@@ -5393,7 +6043,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, "task_budget_usd 必须在 0–1000000（0=不限）")
 			return
 		}
-		if err := s.m.pg.SetSetting(settingTaskBudgetUSD, strconv.FormatFloat(*req.TaskBudgetUSD, 'f', 2, 64)); err != nil {
+		usdStr := "0"
+		if *req.TaskBudgetUSD > 0 {
+			usdStr = strconv.FormatFloat(*req.TaskBudgetUSD, 'f', -1, 64)
+		}
+		if err := s.m.pg.SetSetting(settingTaskBudgetUSD, usdStr); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -5564,6 +6218,9 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		sandbox.InvalidatePythonCache()
+		sandbox.InvalidateEnvCache()
+		hosttools.InvalidateProbeCache()
 	}
 	if req.LLMRecord != nil {
 		// 录制器每次调用读取该标志，切换即时生效，无需 applyLLM 重建。
@@ -5809,6 +6466,23 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if peakChanged && s.engine != nil {
 		s.peakValleyTick()
 	}
+	if req.ConstraintsInjectPlanner != nil || req.ConstraintsInjectWorker != nil ||
+		req.IntentBudgetEnabled != nil || req.IntentBudgetTokens != nil || req.IntentBudgetMinutes != nil || req.IntentBudgetMode != nil ||
+		req.AutopilotDefault != nil || req.AutopilotStallMinutes != nil || req.AutopilotMaxExtensions != nil ||
+		req.AutopilotExtendWaves != nil || req.AutopilotRelentless != nil || req.AutopilotIntentMaxHours != nil ||
+		req.DepthNudgeEnabled != nil || req.PattAutoSync != nil ||
+		req.TaskBudgetTokens != nil || req.TaskBudgetUSD != nil || req.TaskBudgetMinutes != nil || req.TaskBudgetWarnPct != nil ||
+		capOrProtChanged || req.PlaybookInject != nil || req.VariantIntents != nil ||
+		req.FindingEvidenceVerify != nil || req.ToolOutputInjectionGuard != nil ||
+		req.PythonInterp != nil || req.Workers != nil ||
+		req.CompactionTokens != nil || req.CompactionTimeout != nil || req.CompactionMembers != nil || req.CompactorProfile != nil ||
+		changed {
+		config.UpdateSnapshot(nil)
+		agent.ReloadRuntimeConfig()
+		InvalidateToolSnapshot()
+		InvalidateAssemblySnapshot()
+		s.invalidateTaskAgents()
+	}
 	writeJSON(w, 200, s.settingsPayload())
 }
 
@@ -5829,13 +6503,26 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	_, backend, storedBraveKey, storedTavilyKey, _ := s.m.WebSearch()
+	_, backend, storedBraveKey, storedTavilyKey, storedProxy := s.m.WebSearch()
 	if strings.TrimSpace(req.Backend) != "" {
 		backend = req.Backend
 	}
 	// Proxy is taken from the form as-is (empty = direct), so testing reflects exactly
 	// what's shown — including an intentional "clear proxy to test direct" before saving.
 	proxy := strings.TrimSpace(req.Proxy)
+	controlPorts := s.activeControlPorts()
+	if proxy != "" {
+		if proxy != strings.TrimSpace(storedProxy) && ((strings.TrimSpace(req.BraveKey) == "" && storedBraveKey != "") || (strings.TrimSpace(req.TavilyKey) == "" && storedTavilyKey != "")) {
+			guard.RecordSecurityEvent("ssrf", "high", "blocked testWebSearch stored-key proxy override")
+			writeErr(w, 403, "安全限制：不能将已保存的搜索 API Key 通过未保存的新代理发送；如需更改代理请显式输入对应 api_key")
+			return
+		}
+		if err := validateProxyURL(r.Context(), proxy, controlPorts...); err != nil {
+			guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked testWebSearch proxy=%q err=%v", proxy, err))
+			writeErr(w, 400, "web_search_proxy 被安全策略拦截: "+err.Error())
+			return
+		}
+	}
 	// API keys are secrets the form omits when already saved, so fall back to stored.
 	braveKey := storedBraveKey
 	if strings.TrimSpace(req.BraveKey) != "" {
@@ -5854,6 +6541,13 @@ func (s *Server) testWebSearch(w http.ResponseWriter, r *http.Request) {
 	probeQuery := "test"
 	if strings.TrimSpace(backend) == deepSeekWebSearchBackend {
 		cfg.DeepSeekBaseURL, cfg.DeepSeekAPIKey, cfg.DeepSeekModel = s.m.deepSeekSearchCreds()
+		if dsBase := strings.TrimSpace(cfg.DeepSeekBaseURL); dsBase != "" {
+			if err := validateServiceEndpointURL(r.Context(), dsBase, false, controlPorts...); err != nil {
+				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked testWebSearch deepseek base_url=%q err=%v", dsBase, err))
+				writeErr(w, 400, "deepseek base_url 被安全策略拦截: "+err.Error())
+				return
+			}
+		}
 		wall = 120 * time.Second
 		// 搜索词由 DeepSeek 端的模型自行决定，"test" 太空泛会让它跳过搜索直接作答。
 		probeQuery = "DeepSeek company official website"
@@ -6089,9 +6783,9 @@ func (s *Server) fallbackChat(t *Task, msg string) string {
 		for _, c := range assetCounts {
 			assets += c
 		}
-		fnd, _ := t.Store.ListByKind(db.KindFinding, 1000)
-		fr, _ := t.Store.Frontier(1000)
-		return fmt.Sprintf("（规则模式，未配置 LLM）当前态势：资产 %d，待领意图 %d，确认发现 %d。\n可用指令：以\"意图 ...\"注入意图，\"提示 ...\"给规划者提示。", assets, len(fr), len(fnd))
+		fndCount, _ := t.Store.CountByKind(db.KindFinding)
+		openCount, _ := t.Store.CountOpenIntents()
+		return fmt.Sprintf("（规则模式，未配置 LLM）当前态势：资产 %d，待领意图 %d，确认发现 %d。\n可用指令：以\"意图 ...\"注入意图，\"提示 ...\"给规划者提示。", assets, openCount, fndCount)
 	}
 }
 
@@ -6109,12 +6803,9 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	if len(dbFindings) == 0 {
 		nodeFindings, _ = t.Store.ListByKind(db.KindFinding, 1000)
 	}
-	counts := map[string]int{}
-	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
-		if len(ns) > 0 {
-			counts[ty] = len(ns)
-		}
+	counts, _ := s.m.Assets().CountsByType()
+	if counts == nil {
+		counts = map[string]int{}
 	}
 	goals, _ := t.Store.ListByKind(db.KindGoal, 1000)
 	var pp *db.ProgramProfile
@@ -6193,7 +6884,11 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 	}
 
 	pruneDirOlderThan(filepath.Join(os.TempDir(), "artex_sessions"), "")
-	pruneDirOlderThan(".artex_build", "auth_states")
+	artexBuildDir := ".artex_build"
+	if s.m != nil && strings.TrimSpace(s.m.dir) != "" {
+		artexBuildDir = filepath.Join(s.m.dir, ".artex_build")
+	}
+	pruneDirOlderThan(artexBuildDir, "auth_states")
 
 	total := stats.LinksRemoved + stats.AnchorsRemoved + stats.AssetsTrimmed + tempRemoved
 	writeJSON(w, 200, map[string]any{
@@ -6347,32 +7042,130 @@ func (s *Server) taskAutopilot(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// zipDocxFiles 打包 stage 目录下的 .docx 文件为 zip（批量 Word 导出）。
-func zipDocxFiles(stage, zipPath string) error {
-	zipFile, err := os.Create(zipPath)
-	if err != nil {
-		return err
+// lookupActiveTaskByHostCached resolves a running task ID matching host from
+// in-memory Manager tasks and active CRS endpoints using a short TTL cache,
+// avoiding PostgreSQL ListTasks queries on the hot proxy-block callback path.
+func (s *Server) lookupActiveTaskByHostCached(host string) int64 {
+	if s == nil || s.m == nil {
+		return 0
 	}
-	defer zipFile.Close()
-	zw := zip.NewWriter(zipFile)
-	defer zw.Close()
+	hostLow := strings.ToLower(strings.TrimSpace(host))
+	if hostLow == "" {
+		return 0
+	}
+	now := time.Now()
+	s.proxyTaskCacheMu.Lock()
+	if s.proxyTaskByHost != nil && now.Sub(s.proxyTaskCacheAt) < 5*time.Second {
+		if tid, ok := s.proxyTaskByHost[hostLow]; ok {
+			s.proxyTaskCacheMu.Unlock()
+			return tid
+		}
+	} else {
+		s.proxyTaskByHost = make(map[string]int64, 32)
+		s.proxyTaskCacheAt = now
+	}
+	s.proxyTaskCacheMu.Unlock()
+
+	var matched int64
+	for _, tk := range s.m.List() {
+		if tk == nil || tk.lifecycleSnapshot().Status != "running" {
+			continue
+		}
+		tid, err := strconv.ParseInt(tk.ID, 10, 64)
+		if err != nil || tid <= 0 {
+			continue
+		}
+		if rt := agent.PeekTaskCRSRuntime(tid); rt != nil {
+			for _, ep := range rt.SnapshotEndpoints() {
+				if strings.Contains(strings.ToLower(ep.URL), hostLow) {
+					matched = tid
+					break
+				}
+			}
+			if matched > 0 {
+				break
+			}
+		}
+		if strings.Contains(strings.ToLower(tk.Description), hostLow) || strings.Contains(strings.ToLower(tk.Goal), hostLow) {
+			matched = tid
+			break
+		}
+	}
+
+	s.proxyTaskCacheMu.Lock()
+	if s.proxyTaskByHost == nil || len(s.proxyTaskByHost) >= 256 {
+		s.proxyTaskByHost = make(map[string]int64, 32)
+		s.proxyTaskCacheAt = now
+	}
+	s.proxyTaskByHost[hostLow] = matched
+	s.proxyTaskCacheMu.Unlock()
+	return matched
+}
+
+// closeAllPWSessions closes and removes any Playwright sessions bound to s.
+func (s *Server) closeAllPWSessions() {
+	if s == nil {
+		return
+	}
+	pwMgrMu.Lock()
+	m := pwMgrs[s]
+	delete(pwMgrs, s)
+	pwMgrMu.Unlock()
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	sessions := make([]*pwSession, 0, len(m.sessions))
+	for id, sess := range m.sessions {
+		if sess != nil {
+			sessions = append(sessions, sess)
+		}
+		delete(m.sessions, id)
+	}
+	m.mu.Unlock()
+	for _, sess := range sessions {
+		sess.close()
+	}
+}
+
+// zipDocxFiles 打包 stage 目录下的 .docx 文件为 zip（批量 Word 导出）。
+func zipDocxFiles(stage, zipPath string) (retErr error) {
 	entries, err := os.ReadDir(stage)
 	if err != nil {
 		return err
 	}
+	zipFile, err := os.Create(zipPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			_ = zipFile.Close()
+			_ = os.Remove(zipPath)
+		}
+	}()
+	zw := zip.NewWriter(zipFile)
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".docx") {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(stage, e.Name()))
 		if err != nil {
-			continue
+			_ = zw.Close()
+			return err
 		}
 		f, err := zw.Create(e.Name())
 		if err != nil {
-			continue
+			_ = zw.Close()
+			return err
 		}
-		_, _ = f.Write(data)
+		if _, err := f.Write(data); err != nil {
+			_ = zw.Close()
+			return err
+		}
 	}
-	return nil
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	return zipFile.Close()
 }

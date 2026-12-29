@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"strconv"
@@ -95,102 +96,165 @@ func downloadOnce(ctx context.Context, c *http.Client, rawURL, dst string, size 
 
 	// hop 处理 416 回退：服务器少数实现不接受 Range，本地清掉断点全量重下。
 	for hop := 0; ; hop++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-		if err != nil {
-			return "", false, nonRetryable(err)
+		sum, done, nextHave, retryHop, err := downloadHop(ctx, c, rawURL, dst, size, have, prog, name, attempt, hop == 0)
+		if retryHop {
+			have = nextHave
+			continue
 		}
-		reqCtx := req.Context()
-		if reqCtx.Value(checkerKey{}) == nil && checkURL(req.URL) != nil && req.URL.Scheme == "https" {
-			if _, embErr := embeddedGitHubURL(req.URL); embErr == nil {
-				reqCtx = withChecker(reqCtx, mirrorChecker(req.URL))
-				req = req.WithContext(reqCtx)
-			}
-		}
-		if err := checkURLCtx(reqCtx, req.URL); err != nil {
-			return "", false, nonRetryable(err)
-		}
-		req.Header.Set("User-Agent", "artex-selfupdate")
-		if have > 0 {
-			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
-		}
-
-		resp, err := c.Do(req)
-		if err != nil {
-			return "", false, err
-		}
-		defer resp.Body.Close()
-
-		switch {
-		case resp.StatusCode == http.StatusPartialContent && have > 0:
-			// 续传成立，追加写。
-		case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
-			// 断点等于（或超过）文件总长：文件已在本地，交给上层校验。
-			if size > 0 && have == size {
-				sum, err := fileSHA256(dst)
-				return sum, err == nil, err
-			}
-			resp.Body.Close()
-			if hop > 0 || os.Remove(dst) != nil {
-				return "", false, nonRetryable(fmt.Errorf("服务器对续传范围返回 416，且本地断点无法重置"))
-			}
-			have = 0
-			continue // 本地断点已清，下一跳全量重下
-		case resp.StatusCode == http.StatusOK:
-			// 全量响应：如果本地有断点，说明服务端不支持 Range，从头重写。
-			have = 0
-		case retryableStatus(resp.StatusCode):
-			if wait := retryAfter(resp.Header.Get("Retry-After")); wait > 0 {
-				select {
-				case <-time.After(wait):
-				case <-ctx.Done():
-					return "", false, ctx.Err()
-				}
-			}
-			return "", false, fmt.Errorf("HTTP %d", resp.StatusCode)
-		default:
-			return "", false, nonRetryable(fmt.Errorf("下载 %s: HTTP %d", name, resp.StatusCode))
-		}
-
-		flags := os.O_WRONLY
-		if resp.StatusCode == http.StatusPartialContent && have > 0 {
-			flags |= os.O_APPEND
-		} else {
-			flags |= os.O_CREATE | os.O_TRUNC
-		}
-		f, err := os.OpenFile(dst, flags, 0o644)
-		if err != nil {
-			return "", false, fmt.Errorf("打开临时文件: %w", err)
-		}
-		defer f.Close()
-
-		resumed := have
-		w := &progressWriter{total: size, prog: prog, name: name, last: time.Now(), resumed: resumed, attempt: attempt}
-		body := newIdleReader(resp.Body, idleReadTimeout)
-		_, copyErr := io.Copy(io.MultiWriter(f, w), body)
-		body.Close()
-		if copyErr != nil {
-			// 空闲看门狗与网络中断都落在这一类：保留 .part，可续传。
-			if ctx.Err() == nil {
-				return "", false, fmt.Errorf("下载中断（已收 %s）: %w", humanSize(w.written), copyErr)
-			}
-			return "", false, ctx.Err()
-		}
-		if err := f.Sync(); err != nil {
-			return "", false, fmt.Errorf("落盘失败: %w", err)
-		}
-		written := resumed + w.written
-		if size > 0 && written != size {
-			return "", false, fmt.Errorf("下载不完整：期望 %d 字节，实际 %d 字节", size, written)
-		}
-		if size == 0 && w.written == 0 && resumed == 0 {
-			return "", false, nonRetryable(fmt.Errorf("下载 %s 得到空响应", name))
-		}
-		sum, err := fileSHA256(dst)
-		if err != nil {
-			return "", false, fmt.Errorf("计算校验和: %w", err)
-		}
-		return sum, true, nil
+		return sum, done, err
 	}
+}
+
+func downloadHop(ctx context.Context, c *http.Client, rawURL, dst string, size, have int64, prog Progress, name string, attempt int, allow416Reset bool) (string, bool, int64, bool, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", false, 0, false, nonRetryable(err)
+	}
+	reqCtx := req.Context()
+	if reqCtx.Value(checkerKey{}) == nil && checkURL(req.URL) != nil && req.URL.Scheme == "https" {
+		if _, embErr := embeddedGitHubURL(req.URL); embErr == nil {
+			reqCtx = withChecker(reqCtx, mirrorChecker(req.URL))
+			req = req.WithContext(reqCtx)
+		}
+	}
+	if err := checkURLCtx(reqCtx, req.URL); err != nil {
+		return "", false, 0, false, nonRetryable(err)
+	}
+	req.Header.Set("User-Agent", "artex-selfupdate")
+	if have > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
+	}
+
+	resp, err := c.Do(req)
+	if err != nil {
+		return "", false, 0, false, err
+	}
+
+	switch {
+	case resp.StatusCode == http.StatusPartialContent && have > 0:
+		if err := validateContentRange(resp.Header.Get("Content-Range"), have, size); err != nil {
+			_ = resp.Body.Close()
+			return "", false, 0, false, err
+		}
+	case resp.StatusCode == http.StatusRequestedRangeNotSatisfiable:
+		_ = resp.Body.Close()
+		// 断点等于（或超过）文件总长：文件已在本地，交给上层校验。
+		if size > 0 && have == size {
+			sum, err := fileSHA256(dst)
+			return sum, err == nil, 0, false, err
+		}
+		if !allow416Reset || os.Remove(dst) != nil {
+			return "", false, 0, false, nonRetryable(fmt.Errorf("服务器对续传范围返回 416，且本地断点无法重置"))
+		}
+		return "", false, 0, true, nil // 本地断点已清，下一跳全量重下
+	case resp.StatusCode == http.StatusOK:
+		// 全量响应：如果本地有断点，说明服务端不支持 Range，从头重写。
+		have = 0
+	case retryableStatus(resp.StatusCode):
+		wait := retryAfter(resp.Header.Get("Retry-After"))
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return "", false, 0, false, ctx.Err()
+			}
+		}
+		return "", false, 0, false, fmt.Errorf("HTTP %d", status)
+	default:
+		status := resp.StatusCode
+		_ = resp.Body.Close()
+		return "", false, 0, false, nonRetryable(fmt.Errorf("下载 %s: HTTP %d", name, status))
+	}
+
+	flags := os.O_WRONLY
+	if resp.StatusCode == http.StatusPartialContent && have > 0 {
+		flags |= os.O_APPEND
+	} else {
+		flags |= os.O_CREATE | os.O_TRUNC
+	}
+	f, err := os.OpenFile(dst, flags, 0o644)
+	if err != nil {
+		_ = resp.Body.Close()
+		return "", false, 0, false, fmt.Errorf("打开临时文件: %w", err)
+	}
+
+	resumed := have
+	w := &progressWriter{total: size, prog: prog, name: name, last: time.Now(), resumed: resumed, attempt: attempt}
+	body := newIdleReader(resp.Body, idleReadTimeout)
+	_, copyErr := io.Copy(io.MultiWriter(f, w), body)
+	_ = body.Close()
+	_ = resp.Body.Close()
+	if copyErr != nil {
+		_ = f.Close()
+		// 空闲看门狗与网络中断都落在这一类：保留 .part，可续传。
+		if ctx.Err() == nil {
+			return "", false, 0, false, fmt.Errorf("下载中断（已收 %s）: %w", humanSize(w.written), copyErr)
+		}
+		return "", false, 0, false, ctx.Err()
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return "", false, 0, false, fmt.Errorf("落盘失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return "", false, 0, false, fmt.Errorf("关闭临时文件: %w", err)
+	}
+	written := resumed + w.written
+	if size > 0 && written != size {
+		return "", false, 0, false, fmt.Errorf("下载不完整：期望 %d 字节，实际 %d 字节", size, written)
+	}
+	if size == 0 && w.written == 0 && resumed == 0 {
+		return "", false, 0, false, nonRetryable(fmt.Errorf("下载 %s 得到空响应", name))
+	}
+	sum, err := fileSHA256(dst)
+	if err != nil {
+		return "", false, 0, false, fmt.Errorf("计算校验和: %w", err)
+	}
+	return sum, true, 0, false, nil
+}
+
+// validateContentRange checks that a 206 Partial Content response starts at
+// the requested offset `have` and matches `expectedSize` when known.
+func validateContentRange(hdr string, have, expectedSize int64) error {
+	hdr = strings.TrimSpace(hdr)
+	if hdr == "" {
+		return fmt.Errorf("206 响应缺少 Content-Range 头")
+	}
+	unit, spec, ok := strings.Cut(hdr, " ")
+	if !ok || !strings.EqualFold(strings.TrimSpace(unit), "bytes") {
+		return fmt.Errorf("非法 Content-Range 单位: %q", hdr)
+	}
+	rangePart, totalPart, ok := strings.Cut(strings.TrimSpace(spec), "/")
+	if !ok {
+		return fmt.Errorf("非法 Content-Range 格式: %q", hdr)
+	}
+	startStr, endStr, ok := strings.Cut(rangePart, "-")
+	if !ok {
+		return fmt.Errorf("非法 Content-Range 区间: %q", hdr)
+	}
+	start, err1 := strconv.ParseInt(strings.TrimSpace(startStr), 10, 64)
+	end, err2 := strconv.ParseInt(strings.TrimSpace(endStr), 10, 64)
+	if err1 != nil || err2 != nil || start < 0 || end < start {
+		return fmt.Errorf("非法 Content-Range 偏移: %q", hdr)
+	}
+	if start != have {
+		return fmt.Errorf("续传偏移不匹配：期望 %d，服务端返回 %d", have, start)
+	}
+	totalPart = strings.TrimSpace(totalPart)
+	if totalPart != "*" {
+		total, err := strconv.ParseInt(totalPart, 10, 64)
+		if err != nil || total <= end {
+			return fmt.Errorf("非法 Content-Range 总长: %q", hdr)
+		}
+		if expectedSize > 0 && total != expectedSize {
+			return fmt.Errorf("续传总长不匹配：期望 %d，服务端返回 %d", expectedSize, total)
+		}
+	}
+	return nil
 }
 
 // getWithRetry 是小文件（SHA256SUMS 等）的 GET：网络类失败退避重试，4xx 直接失败。
@@ -275,7 +339,7 @@ func backoffDelay(attempt int) time.Duration {
 	if d > retryMaxDelay || d <= 0 {
 		d = retryMaxDelay
 	}
-	jitter := time.Duration(float64(d) * 0.3 * (float64(int64(time.Now().UnixNano()%100)) / 100.0))
+	jitter := time.Duration(float64(d) * 0.3 * (float64(rand.IntN(100)) / 100.0))
 	return d - jitter/2 + jitter
 }
 

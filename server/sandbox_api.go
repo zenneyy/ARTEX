@@ -314,7 +314,7 @@ func (s *Server) sandboxVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	envCmd := `for k in ARTEX_PG_DSN POSTGRES_PASSWORD OPENAI_API_KEY ANTHROPIC_API_KEY ARTEX_RUNNER_TOKEN ARTEX_ADMIN_PASSWORD; do v=$(printenv "$k" 2>/dev/null); [ -n "$v" ] && echo "LEAK:$k"; done; echo ENV_CLEAN`
 	if runtime.GOOS == "windows" {
-		envCmd = `echo %ARTEX_PG_DSN% %OPENAI_API_KEY% %ARTEX_RUNNER_TOKEN% ENV_CLEAN`
+		envCmd = `(for %k in (ARTEX_PG_DSN POSTGRES_PASSWORD OPENAI_API_KEY ANTHROPIC_API_KEY ARTEX_RUNNER_TOKEN ARTEX_ADMIN_PASSWORD) do @if defined %k echo LEAK:%k) & echo ENV_CLEAN`
 	}
 	resEnv, errEnv := runner.Exec(ctx, sandbox.ExecRequest{
 		ShellCommand: envCmd,

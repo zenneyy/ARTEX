@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 import (
 	"encoding/json"
@@ -113,8 +113,8 @@ func TestOASTLifecycleEndToEnd(t *testing.T) {
 	if f.Status != pgdb.FindingPending {
 		t.Fatalf("finding status=%q want pending (草稿)", f.Status)
 	}
-	if f.Worker != "oast" || f.Severity != "low" {
-		t.Fatalf("finding worker=%q severity=%q", f.Worker, f.Severity)
+	if f.Worker != "oast" || f.VulnClass != "SSRF" || f.Severity != "medium" {
+		t.Fatalf("finding worker=%q vulnclass=%q severity=%q (want oast/SSRF/medium)", f.Worker, f.VulnClass, f.Severity)
 	}
 	for _, want := range []string{tok.Token, "oast-e2e", "命中规则", "来源 IP"} {
 		if !strings.Contains(f.Evidence, want) {

@@ -6,6 +6,7 @@ import (
 	"log"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/skill"
 	actool "github.com/Autumn-27/norma/tool"
@@ -44,6 +45,20 @@ func (m *meteredSkill) Call(ctx context.Context, input json.RawMessage, tc *acto
 	return m.CoreTool.Call(ctx, input, tc)
 }
 
+func truncateLedgerSkillName(name string) string {
+	if !utf8.ValidString(name) {
+		name = strings.ToValidUTF8(name, "")
+	}
+	if len(name) > maxLedgerSkillName {
+		for idx, r := range name {
+			if idx+utf8.RuneLen(r) > maxLedgerSkillName {
+				return name[:idx]
+			}
+		}
+	}
+	return name
+}
+
 // record appends the ledger row. Best-effort by design: a metering failure must
 // never turn into a failed skill invocation, so every error path just logs.
 func (m *meteredSkill) record(input json.RawMessage) {
@@ -69,9 +84,7 @@ func (m *meteredSkill) record(input json.RawMessage) {
 			}
 		}
 	}
-	if len(name) > maxLedgerSkillName {
-		name = name[:maxLedgerSkillName]
-	}
+	name = truncateLedgerSkillName(name)
 	err := m.pg.InsertSkillUsage(&db.SkillUsage{
 		Skill:         name,
 		AgentKey:      m.agentKey,

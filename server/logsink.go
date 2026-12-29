@@ -35,12 +35,14 @@ type dbWriteReq struct {
 // lines out to SSE subscribers, so the UI can show a live backend log stream.
 // It still passes everything through to stderr (the terminal keeps working).
 type logSinkT struct {
-	mu   sync.Mutex
-	ring []LogLine
-	cap  int
-	seq  int64
-	subs map[chan LogLine]struct{}
-	out  io.Writer // passthrough (stderr)
+	mu    sync.Mutex
+	ring  []LogLine
+	head  int
+	count int
+	cap   int
+	seq   int64
+	subs  map[chan LogLine]struct{}
+	out   io.Writer // passthrough (stderr)
 
 	dbOnce    sync.Once
 	dbCh      chan dbWriteReq // buffered async channel; nil until SetDB is called
@@ -56,11 +58,33 @@ func (s *logSinkT) DroppedLogs() int64 {
 	return s.dropped.Load()
 }
 
-var logSink = &logSinkT{cap: 3000, subs: map[chan LogLine]struct{}{}, out: os.Stderr}
+var logSink = &logSinkT{cap: 3000, ring: make([]LogLine, 3000), subs: map[chan LogLine]struct{}{}, out: os.Stderr}
 
 // StartLogCapture redirects the standard log package through the in-memory sink
 // (still writing to stderr). Call once at startup, as early as possible.
 func StartLogCapture() { log.SetOutput(logSink) }
+
+func (s *logSinkT) ensureRingLocked() {
+	if s.cap <= 0 {
+		s.cap = 3000
+	}
+	if len(s.ring) != s.cap {
+		s.ring = make([]LogLine, s.cap)
+		s.head = 0
+		s.count = 0
+	}
+}
+
+func (s *logSinkT) pushLocked(l LogLine) {
+	s.ensureRingLocked()
+	if s.count < s.cap {
+		s.ring[(s.head+s.count)%s.cap] = l
+		s.count++
+		return
+	}
+	s.ring[s.head] = l
+	s.head = (s.head + 1) % s.cap
+}
 
 // SetDB wires a postgres DB into the sink once (idempotent). It:
 //  1. Restores the last 100 log rows from DB into the ring so the /logs page
@@ -79,10 +103,15 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 		// Restore last 100 rows from DB → prepend to ring as history context.
 		if logs, err := pg.RecentLogs(100); err == nil && len(logs) > 0 {
 			s.mu.Lock()
-			restored := make([]LogLine, 0, len(logs))
+			s.ensureRingLocked()
+			existing := make([]LogLine, 0, s.count)
+			for i := 0; i < s.count; i++ {
+				existing = append(existing, s.ring[(s.head+i)%s.cap])
+			}
+			s.head, s.count = 0, 0
 			for _, l := range logs {
 				s.seq++
-				restored = append(restored, LogLine{
+				s.pushLocked(LogLine{
 					Seq:   s.seq,
 					DBID:  l.ID,
 					TS:    l.CreatedAt.Format(time.RFC3339),
@@ -91,10 +120,8 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 					Text:  l.Text,
 				})
 			}
-			// Prepend history before any in-memory startup logs already in ring.
-			s.ring = append(restored, s.ring...)
-			if len(s.ring) > s.cap {
-				s.ring = s.ring[len(s.ring)-s.cap:]
+			for _, l := range existing {
+				s.pushLocked(l)
 			}
 			s.mu.Unlock()
 		}
@@ -113,11 +140,12 @@ func (s *logSinkT) SetDB(ctx context.Context, pg *db.DB) {
 						_, _ = os.Stderr.Write([]byte("[logsink] db write: " + err.Error() + "\n"))
 						continue
 					}
-					// Stamp DBID back into the ring entry so history pagination works.
+					// Stamp DBID back into the circular ring slot (scan backwards from newest; O(1) in common case).
 					s.mu.Lock()
-					for i := range s.ring {
-						if s.ring[i].Seq == req.seq {
-							s.ring[i].DBID = id
+					for i := s.count - 1; i >= 0; i-- {
+						idx := (s.head + i) % s.cap
+						if s.ring[idx].Seq == req.seq {
+							s.ring[idx].DBID = id
 							break
 						}
 					}
@@ -145,10 +173,7 @@ func (s *logSinkT) add(l LogLine) {
 	s.mu.Lock()
 	s.seq++
 	l.Seq = s.seq
-	s.ring = append(s.ring, l)
-	if len(s.ring) > s.cap {
-		s.ring = s.ring[len(s.ring)-s.cap:]
-	}
+	s.pushLocked(l)
 	ch := s.dbCh
 	subs := make([]chan LogLine, 0, len(s.subs))
 	for sub := range s.subs {
@@ -181,7 +206,11 @@ func (s *logSinkT) recent(since int64, limit int) (lines []LogLine, cursor int64
 	if limit <= 0 || limit > s.cap {
 		limit = s.cap
 	}
-	for _, l := range s.ring {
+	if s.count == 0 {
+		return nil, cursor
+	}
+	for i := 0; i < s.count; i++ {
+		l := s.ring[(s.head+i)%s.cap]
 		if l.Seq > since {
 			lines = append(lines, l)
 		}

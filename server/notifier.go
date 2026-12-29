@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/notify"
 )
@@ -94,7 +97,15 @@ type notifyBucket struct {
 }
 
 func newNotifier(s *Server) *Notifier {
-	return &Notifier{s: s, pg: s.m.pg, buckets: map[int64]*notifyBucket{}}
+	var pg *db.DB
+	if s != nil && s.m != nil {
+		pg = s.m.pg
+	}
+	return &Notifier{s: s, pg: pg, buckets: map[int64]*notifyBucket{}}
+}
+
+func sanitizeNotifyError(msg string) string {
+	return sanitizeRouteError(config.RedactSecrets(msg))
 }
 
 // Run 循环直到 ctx 结束。由 server.New 启动一次。
@@ -132,7 +143,9 @@ func (n *Notifier) step(ctx context.Context) {
 		return
 	}
 	baseURL := n.publicBaseURL()
+	activeIDs := make(map[int64]struct{}, len(channels))
 	for _, ch := range channels {
+		activeIDs[ch.ID] = struct{}{}
 		if !ch.IsEnabled() {
 			continue
 		}
@@ -156,6 +169,20 @@ func (n *Notifier) step(ctx context.Context) {
 			continue
 		}
 		n.stepRealtime(ctx, ch, allow, baseURL)
+	}
+	n.pruneBuckets(activeIDs)
+}
+
+func (n *Notifier) pruneBuckets(active map[int64]struct{}) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if len(n.buckets) <= len(active) {
+		return
+	}
+	for id := range n.buckets {
+		if _, ok := active[id]; !ok {
+			delete(n.buckets, id)
+		}
 	}
 }
 
@@ -259,6 +286,9 @@ func (n *Notifier) stepDigest(ctx context.Context, ch *db.NotificationChannel, a
 // 那么第 K+1 条起必须留到下一批，而不是跟着一起被标记成功。否则被截掉的
 // 那些漏洞既不在消息里、也不在失败列表里，彻底消失。
 func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[string]any, msg notify.Message, deliveries []*db.NotificationDelivery) {
+	if len(deliveries) == 0 {
+		return
+	}
 	// 单次投递设上限，避免某个渠道卡住把这一轮剩余渠道全部拖住。
 	sendCtx, cancel := context.WithTimeout(ctx, notifySendTimeout)
 	defer cancel()
@@ -298,6 +328,7 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 	// 各条的尝试次数并不相同：一个已经重试两次的老投递（attempts=2）会把同一批里
 	// 全新的投递（attempts=1）一起拖进 failed——新漏洞一条重试都没用上就永久丢了，
 	// 与「不让老行拖新行下水」的初衷正好相反。
+	safeErr := sanitizeNotifyError(err.Error())
 	permanent := notify.IsPermanent(err)
 	var failIDs, exhaustedIDs []int64
 	byDelay := map[time.Duration][]int64{}
@@ -314,12 +345,12 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 	}
 
 	if len(failIDs) > 0 {
-		if fErr := n.pg.FailDeliveries(ctx, failIDs, err.Error()); fErr != nil {
+		if fErr := n.pg.FailDeliveries(ctx, failIDs, safeErr); fErr != nil {
 			log.Printf("[notify] 标记失败状态出错 channel=%s ids=%v: %v", channel.Kind(), failIDs, fErr)
 		}
 	}
 	if len(exhaustedIDs) > 0 {
-		reason := fmt.Sprintf("重试 %d 次后仍失败: %s", db.MaxNotifyAttempts, err)
+		reason := fmt.Sprintf("重试 %d 次后仍失败: %s", db.MaxNotifyAttempts, safeErr)
 		if fErr := n.pg.FailDeliveries(ctx, exhaustedIDs, reason); fErr != nil {
 			log.Printf("[notify] 标记失败状态出错 channel=%s ids=%v: %v", channel.Kind(), exhaustedIDs, fErr)
 		}
@@ -327,13 +358,13 @@ func (n *Notifier) send(ctx context.Context, channel notify.Channel, cfg map[str
 	// 按延迟分组重排：只有 3 档退避，分组数天然很小，不必为每条单独发一次
 	// UPDATE（那会让一个 500 条的批次产生 500 次往返）。
 	for delay, group := range byDelay {
-		if rErr := n.pg.RescheduleDeliveries(ctx, group, delay, err.Error()); rErr != nil {
+		if rErr := n.pg.RescheduleDeliveries(ctx, group, delay, safeErr); rErr != nil {
 			log.Printf("[notify] 重排投递失败 channel=%s ids=%v: %v", channel.Kind(), group, rErr)
 		}
 	}
 	if len(failIDs)+len(exhaustedIDs) > 0 {
 		log.Printf("[notify] 投递失败 channel=%d kind=%s 永久失败=%d 重试耗尽=%d 待重试=%d: %s",
-			deliveries[0].ChannelID, channel.Kind(), len(failIDs), len(exhaustedIDs), len(byDelay), err)
+			deliveries[0].ChannelID, channel.Kind(), len(failIDs), len(exhaustedIDs), len(byDelay), safeErr)
 	}
 }
 
@@ -509,8 +540,8 @@ func (n *Notifier) digestInterval() time.Duration {
 	if err != nil || !ok {
 		return time.Duration(notifyDefaultDigestMinutes) * time.Minute
 	}
-	m := 0
-	if _, err := fmt.Sscanf(v, "%d", &m); err != nil || m <= 0 {
+	m, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil || m <= 0 {
 		return time.Duration(notifyDefaultDigestMinutes) * time.Minute
 	}
 	return time.Duration(m) * time.Minute
@@ -519,6 +550,9 @@ func (n *Notifier) digestInterval() time.Duration {
 // parseSnapshot 解析投递对应事件的快照。
 func parseSnapshot(dl *db.NotificationDelivery) (notify.Snapshot, error) {
 	var snap notify.Snapshot
+	if dl == nil {
+		return snap, fmt.Errorf("投递记录为空")
+	}
 	if len(dl.Snapshot) == 0 {
 		return snap, fmt.Errorf("投递 %d 的事件快照为空", dl.ID)
 	}

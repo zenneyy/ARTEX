@@ -36,18 +36,18 @@ func (s *Server) taskComputerState(w http.ResponseWriter, r *http.Request) {
 			curURL = strings.TrimSpace(t.Description)
 		}
 		writeJSON(w, 200, TaskBrowserStateDTO{
-			TaskID:         taskID,
-			Running:        false,
-			Mode:           BrowserModeWatching,
-			AutoReleaseSec: defaultBrowserAutoReleaseSec,
-			ProxyChained:   chained,
-			UpstreamProxy:  upstream,
-			Tabs:           []BrowserTabInfo{},
-			RecentActions:  []TaskBrowserAction{},
+			TaskID:          taskID,
+			Running:         false,
+			Mode:            BrowserModeWatching,
+			AutoReleaseSec:  defaultBrowserAutoReleaseSec,
+			ProxyChained:    chained,
+			UpstreamProxy:   upstream,
+			Tabs:            []BrowserTabInfo{},
+			RecentActions:   []TaskBrowserAction{},
 			RecentEndpoints: []TaskBrowserEndpointEvent{},
-			RecentAuth:     []TaskBrowserAuthEvent{},
-			CurrentURL:     "",
-			Title:          curURL,
+			RecentAuth:      []TaskBrowserAuthEvent{},
+			CurrentURL:      "",
+			Title:           curURL,
 		})
 		return
 	}

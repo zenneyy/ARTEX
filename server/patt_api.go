@@ -79,9 +79,15 @@ func (m *Manager) SyncPATT(ctx context.Context, proxyOverride string) (*payload.
 }
 
 func (m *Manager) runPATTAutoSync() {
-	time.Sleep(15 * time.Second)
 	if m == nil || m.lifeCtx == nil {
 		return
+	}
+	t := time.NewTimer(15 * time.Second)
+	defer t.Stop()
+	select {
+	case <-m.lifeCtx.Done():
+		return
+	case <-t.C:
 	}
 	_, _ = m.SyncPATT(m.lifeCtx, "")
 }

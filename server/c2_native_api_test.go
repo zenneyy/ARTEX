@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -508,5 +509,39 @@ func TestC2BeaconApprovalViaHTTP(t *testing.T) {
 		if containsAll(e.Message, secret, plaintextToken) {
 			t.Fatalf("secret/token leaked into event: %q", e.Message)
 		}
+	}
+}
+
+func TestC2BashPayloadRendering(t *testing.T) {
+	httpScript, err := renderBashC2Script(
+		&db.C2Listener{Kind: "https", BindHost: "0.0.0.0", Port: 8443},
+		c2native.PayloadParams{
+			BaseURL:      "https://c2.example.com:8443",
+			PathToken:    "abc",
+			PayloadToken: "tok-123",
+			Secret:       "c2VjcmV0",
+			PollSeconds:  15,
+			JitterPct:    20,
+			InsecureTLS:  true,
+		},
+		ConnectBack{LHOST: "c2.example.com", LPORT: 8443},
+	)
+	if err != nil {
+		t.Fatalf("renderBashC2Script https failed: %v", err)
+	}
+	if !strings.Contains(httpScript, "#!/usr/bin/env bash") || !strings.Contains(httpScript, "base64.b64decode") {
+		t.Fatalf("unexpected https bash c2 payload:\n%s", httpScript)
+	}
+
+	tcpScript, err := renderBashC2Script(
+		&db.C2Listener{Kind: "tcp", BindHost: "0.0.0.0", Port: 4444},
+		c2native.PayloadParams{},
+		ConnectBack{LHOST: "10.0.0.5", LPORT: 4444},
+	)
+	if err != nil {
+		t.Fatalf("renderBashC2Script tcp failed: %v", err)
+	}
+	if !strings.Contains(tcpScript, "/dev/tcp/10.0.0.5/4444") {
+		t.Fatalf("unexpected tcp bash c2 payload:\n%s", tcpScript)
 	}
 }

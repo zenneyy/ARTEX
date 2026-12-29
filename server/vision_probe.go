@@ -20,15 +20,16 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/llmpresets"
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
 
 const (
@@ -148,7 +149,7 @@ func (s *Server) llmVisionProbe(w http.ResponseWriter, r *http.Request) {
 		if norm := llmpresets.NormalizeBaseURL(primary, base); norm.Confident && norm.Normalized != "" {
 			base = norm.Normalized
 		}
-		if creds.APIKey == "" && !agent.IsLocalAuthlessEndpoint(base, model) {
+		if creds.APIKey == "" && !isProbeAuthlessLocal(base, model) {
 			writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 			return
 		}
@@ -156,7 +157,11 @@ func (s *Server) llmVisionProbe(w http.ResponseWriter, r *http.Request) {
 		if proxy == "" && creds.Profile != nil && creds.UsedStoredKey {
 			proxy = creds.Profile.Proxy
 		}
-		cfg = agent.ConfigFrom(primary, model, base, creds.APIKey, proxy)
+		chatKey := creds.APIKey
+		if chatKey == "" && !agent.IsLocalAuthlessEndpoint(base, model) {
+			chatKey = "ollama"
+		}
+		cfg = agent.ConfigFrom(primary, model, base, chatKey, proxy)
 		cfg.UserAgent = creds.UserAgent
 		cfg.SessionHeaderKey = creds.SessionHeaderKey
 		cfg.ThinkingType = strings.TrimSpace(req.ThinkingType)
@@ -164,7 +169,9 @@ func (s *Server) llmVisionProbe(w http.ResponseWriter, r *http.Request) {
 		if req.Streaming != nil {
 			cfg.Stream = *req.Streaming
 		}
-		if creds.Profile != nil && llmpresets.VisionSignature(creds.Profile.Format, creds.Profile.BaseURL, creds.Profile.Model) == llmpresets.VisionSignature(primary, base, model) {
+		if creds.Profile != nil &&
+			llmpresets.VisionSignature(creds.Profile.Format, normalizeVisionBase(creds.Profile.Format, creds.Profile.BaseURL), creds.Profile.Model) ==
+				llmpresets.VisionSignature(primary, normalizeVisionBase(primary, base), model) {
 			probedProfileID = creds.Profile.ID
 		}
 	}
@@ -227,6 +234,7 @@ func (s *Server) applyVisionProbeResult(id int64, probe, sig string) {
 		return
 	}
 	s.invalidateProfileAgents()
+	InvalidateAssemblySnapshot()
 	// 全局 chat agent 捕获的是构建时的 cfg.Vision，必须重新装配才生效；测试里
 	// 可能只构造了最小 Server（无 engine），此时跳过重装仍不影响解析结果。
 	if s.engine != nil {
@@ -243,7 +251,7 @@ func (s *Server) scheduleVisionProbe(id int64) {
 	if !beginVisionProbe(&s.visionProbing, id) {
 		return
 	}
-	go func() {
+	run := func() {
 		defer s.visionProbing.Delete(id)
 		p, err := s.m.pg.ProfileByID(id)
 		if err != nil || p == nil {
@@ -257,14 +265,32 @@ func (s *Server) scheduleVisionProbe(id int64) {
 		if !ok {
 			return
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), visionProbeAutoTimeout)
+		baseCtx := s.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, visionProbeAutoTimeout)
 		defer cancel()
 		out := probeVisionConfig(ctx, cfg)
 		if out.ErrMsg != "" {
 			return // 网关/网络问题不构成「不支持视觉」的证据
 		}
 		s.applyVisionProbeResult(id, probeValue(out.OK), sig)
-	}()
+	}
+	if s.ctx != nil {
+		s.goBackground(run)
+	} else {
+		go run()
+	}
+}
+
+func normalizeVisionBase(format, base string) string {
+	primary := probeFormat(format)
+	b := defaultModelBase(primary, base)
+	if norm := llmpresets.NormalizeBaseURL(primary, b); norm.Confident && norm.Normalized != "" {
+		b = norm.Normalized
+	}
+	return strings.TrimRight(strings.TrimSpace(b), "/")
 }
 
 // beginVisionProbe is the per-profile concurrency gate. Returns false when a
@@ -394,9 +420,29 @@ func probeVisionConfig(ctx context.Context, cfg agent.Config) visionProbeOutcome
 	}
 	reply := strings.TrimSpace(msg.Text())
 	out.Reply = reply
-	low := strings.ToLower(reply)
-	out.OK = strings.Contains(reply, "红") || strings.Contains(low, "red") || strings.Contains(low, "crimson")
+	out.OK = isVisionRedReply(reply)
 	return out
+}
+
+var reVisionRedWord = regexp.MustCompile(`(?i)\b(?:red|crimson|scarlet|vermilion|ruby)\b`)
+
+func isVisionRedReply(reply string) bool {
+	trimmed := strings.TrimSpace(reply)
+	if trimmed == "" {
+		return false
+	}
+	low := strings.ToLower(trimmed)
+	for _, neg := range []string{
+		"not red", "no red", "not crimson", "not scarlet", "not ruby",
+		"cannot see", "can't see", "cannot view", "can't view", "unable to see", "unable to view",
+		"don't see", "do not see", "no image", "doesn't support", "does not support", "not support",
+		"不是红", "没有红", "非红", "看不到", "无法识别", "无法查看", "不能识别", "不支持",
+	} {
+		if strings.Contains(low, neg) {
+			return false
+		}
+	}
+	return strings.Contains(trimmed, "红") || reVisionRedWord.MatchString(trimmed)
 }
 
 // solidPNG renders a w×h solid-colour PNG (used only by the probe).

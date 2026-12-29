@@ -26,13 +26,13 @@ import (
 )
 
 const (
-	jwtKeyFilename    = "jwt.key"
+	jwtKeyFilename     = "jwt.key"
 	authPassKey        = "auth.password_hash"
 	authTokenVerKey    = "auth.token_version"
 	authRevokedJTIsKey = "auth.revoked_jtis"
-	jwtTTL            = 7 * 24 * time.Hour
-	keyChars          = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	maxDefaultAPIJSON = 4 << 20 // 4 MiB default JSON body ceiling
+	jwtTTL             = 7 * 24 * time.Hour
+	keyChars           = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	maxDefaultAPIJSON  = 4 << 20 // 4 MiB default JSON body ceiling
 
 	// 下限与 setup 页的前端校验一致——校验只放在前端等于没放，直接打 API 就能
 	// 绕过。上限是 bcrypt 的硬限制：超过 72 字节 GenerateFromPassword 会返回
@@ -172,11 +172,7 @@ func isTrustedProxyPeer(remoteAddr string) bool {
 	}
 	rawCIDRs := strings.TrimSpace(os.Getenv("ARTEX_TRUSTED_PROXY_CIDRS"))
 	if rawCIDRs == "" {
-		if ip.IsLoopback() || ip.IsPrivate() {
-			return true
-		}
-		_, testNet, _ := net.ParseCIDR("192.0.2.0/24")
-		return testNet != nil && testNet.Contains(ip)
+		return ip.IsLoopback() || ip.IsPrivate()
 	}
 	for _, entry := range strings.Split(rawCIDRs, ",") {
 		entry = strings.TrimSpace(entry)
@@ -345,13 +341,8 @@ func (s *Server) consumeSSETicket(ticket string) bool {
 	if !ok {
 		return false
 	}
-	if now.After(exp) {
-		delete(s.sseTickets, ticket)
-		return false
-	}
-	// Keep short-lived ticket reusable within TTL so EventSource auto-reconnects
-	// succeed seamlessly without re-minting on transient drops.
-	return true
+	delete(s.sseTickets, ticket) // strictly single-use
+	return !now.After(exp)
 }
 
 // errDataSourceUnavailable 是密码相关读操作失败时统一的回复。这些 handler 绝不能
@@ -447,12 +438,6 @@ func signVersionedJWT(key []byte, ver int64) (string, error) {
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 		},
 	}).SignedString(key)
-}
-
-// verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
-func verifyJWT(tokenStr string, key []byte) bool {
-	_, ok := parseJWTClaims(tokenStr, key)
-	return ok
 }
 
 func parseJWTClaims(tokenStr string, key []byte) (*authClaims, bool) {
@@ -600,30 +585,53 @@ func extractToken(r *http.Request) string {
 	return ""
 }
 
+func maxUploadBodyBytes() int64 {
+	if v := config.Snapshot().Config.Server.MaxUploadBytes; v > 0 {
+		return v
+	}
+	return maxWorkspaceUpload
+}
+
+func hasAuthCookie(r *http.Request) bool {
+	for _, name := range []string{"artex_session", "artex_token"} {
+		if c, err := r.Cookie(name); err == nil && c.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // requireAuth wraps h with JWT validation (or single-use SSE ticket on SSE GET streams)
 // and enforces a default request-body size limit on standard JSON API endpoints.
 // /api/auth/* and /api/health are exempt (auth/* enforces its own checks where needed).
 func (s *Server) requireAuth(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
-		if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead &&
-			!strings.HasSuffix(p, "/upload") && !strings.Contains(p, "/restore") && !strings.Contains(p, "/import") {
-			r.Body = http.MaxBytesReader(w, r.Body, maxDefaultAPIJSON)
+		if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if strings.HasSuffix(p, "/upload") || strings.Contains(p, "/restore") || strings.Contains(p, "/import") {
+				r.Body = http.MaxBytesReader(w, r.Body, maxUploadBodyBytes())
+			} else {
+				r.Body = http.MaxBytesReader(w, r.Body, maxDefaultAPIJSON)
+			}
 		}
 		// Enforce CSRF Origin / Sec-Fetch-Site validation on browser unsafe methods BEFORE auth-route bypass
 		// so /api/auth/logout, /api/auth/logout-all, /api/auth/change-password, /api/auth/sse-ticket are protected.
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") &&
 			r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-			if sfs == "cross-site" {
-				writeErr(w, 403, "CSRF verification failed: cross-site request blocked")
+			if sfs == "cross-site" || sfs == "same-site" {
+				writeErr(w, 403, "CSRF verification failed: "+sfs+" request blocked")
 				return
 			}
-			if orig := strings.TrimSpace(r.Header.Get("Origin")); orig != "" {
+			orig := strings.TrimSpace(r.Header.Get("Origin"))
+			if orig != "" {
 				if ou, err := url.Parse(orig); err != nil || !strings.EqualFold(ou.Host, r.Host) {
 					writeErr(w, 403, "CSRF verification failed: origin host mismatch")
 					return
 				}
+			} else if sfs != "same-origin" && hasAuthCookie(r) {
+				writeErr(w, 403, "CSRF verification failed: missing Origin header")
+				return
 			}
 		}
 		if strings.HasPrefix(p, "/api/auth/") || p == "/api/health" {

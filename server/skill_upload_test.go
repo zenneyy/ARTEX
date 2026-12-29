@@ -240,3 +240,52 @@ func TestSkillNameFromFrontmatterQuoted(t *testing.T) {
 		t.Fatalf("name = %q, want 中文技能", got)
 	}
 }
+
+func TestUploadSkillOverwriteNewAndExisting(t *testing.T) {
+	dir := t.TempDir()
+	postOverwrite := func(data []byte) *httptest.ResponseRecorder {
+		t.Helper()
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, err := mw.CreateFormFile("file", "demo.zip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(data); err != nil {
+			t.Fatal(err)
+		}
+		mw.Close()
+		req := httptest.NewRequest(http.MethodPost, "/api/skills/upload?overwrite=true", &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		rr := httptest.NewRecorder()
+		(&Server{skillDir: dir}).fsUploadSkill(rr, req)
+		return rr
+	}
+
+	// First upload with overwrite=true when target does not yet exist must succeed cleanly (201).
+	v1 := buildZip(t, zipFile{name: "demo/SKILL.md", body: "---\nname: demo\n---\nv1\n", method: zip.Deflate})
+	if rr := postOverwrite(v1); rr.Code != 201 {
+		t.Fatalf("first overwrite=true upload status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "demo", "SKILL.md"))
+	if err != nil || !strings.Contains(string(got), "v1") {
+		t.Fatalf("expected v1 SKILL.md, got=%q err=%v", string(got), err)
+	}
+
+	// Second upload with overwrite=true replaces existing skill atomically without backup leftovers.
+	v2 := buildZip(t, zipFile{name: "demo/SKILL.md", body: "---\nname: demo\n---\nv2\n", method: zip.Deflate})
+	if rr := postOverwrite(v2); rr.Code != 201 {
+		t.Fatalf("second overwrite=true upload status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	got, err = os.ReadFile(filepath.Join(dir, "demo", "SKILL.md"))
+	if err != nil || !strings.Contains(string(got), "v2") {
+		t.Fatalf("expected v2 SKILL.md, got=%q err=%v", string(got), err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "demo" {
+		t.Fatalf("unexpected entries left in skillDir after overwrite: %v", entries)
+	}
+}

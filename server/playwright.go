@@ -19,14 +19,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
+func pwAllowInternalTargets() bool {
+	return config.AllowInternalTargets() ||
+		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" ||
+		strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
+}
+
 var (
 	pwNameRe         = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 	pwSchemePrefixRe = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
-	pwJWTRe  = regexp.MustCompile(`eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}`)
+	pwJWTRe          = regexp.MustCompile(`eyJ[a-zA-Z0-9_-]{10,}\.eyJ[a-zA-Z0-9_-]{10,}\.[a-zA-Z0-9_-]{10,}`)
 
 	pwMgrMu sync.Mutex
 	pwMgrs  = map[*Server]*pwManager{}
@@ -66,29 +73,58 @@ type pwSession struct {
 	actionSeq int
 	stream    sandbox.StreamHandle
 	reader    *bufio.Reader
+	linesCh   chan pwLineResult
+	doneCh    chan struct{}
 	cancel    context.CancelFunc
 	closed    bool
 }
 
+type pwLineResult struct {
+	line string
+	err  error
+}
+
+func (sess *pwSession) startReaderLoop() {
+	if sess.reader == nil || sess.linesCh != nil {
+		return
+	}
+	sess.linesCh = make(chan pwLineResult, 8)
+	sess.doneCh = make(chan struct{})
+	go func() {
+		defer close(sess.doneCh)
+		for {
+			line, err := sess.reader.ReadString('\n')
+			select {
+			case sess.linesCh <- pwLineResult{line: line, err: err}:
+			case <-sess.doneCh:
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+}
+
 type pwBridgeResponse struct {
-	OK             bool                   `json:"ok"`
-	Ready          bool                   `json:"ready,omitempty"`
-	Cmd            string                 `json:"cmd,omitempty"`
-	Error          string                 `json:"error,omitempty"`
-	URL            string                 `json:"url,omitempty"`
-	Title          string                 `json:"title,omitempty"`
-	Width          int                    `json:"width,omitempty"`
-	Height         int                    `json:"height,omitempty"`
-	Cookies        []pwCookie             `json:"cookies,omitempty"`
-	CookieHeader   string                 `json:"cookie_header,omitempty"`
-	LocalStorage   map[string]any         `json:"local_storage,omitempty"`
-	SessionStorage map[string]any         `json:"session_storage,omitempty"`
-	JWTs           []string               `json:"jwts,omitempty"`
-	Screenshot     string                 `json:"screenshot,omitempty"`
-	OutPath        string                 `json:"out_path,omitempty"`
-	CookiesCount   int                    `json:"cookies_count,omitempty"`
-	OriginsCount   int                    `json:"origins_count,omitempty"`
-	Closed         bool                   `json:"closed,omitempty"`
+	OK             bool           `json:"ok"`
+	Ready          bool           `json:"ready,omitempty"`
+	Cmd            string         `json:"cmd,omitempty"`
+	Error          string         `json:"error,omitempty"`
+	URL            string         `json:"url,omitempty"`
+	Title          string         `json:"title,omitempty"`
+	Width          int            `json:"width,omitempty"`
+	Height         int            `json:"height,omitempty"`
+	Cookies        []pwCookie     `json:"cookies,omitempty"`
+	CookieHeader   string         `json:"cookie_header,omitempty"`
+	LocalStorage   map[string]any `json:"local_storage,omitempty"`
+	SessionStorage map[string]any `json:"session_storage,omitempty"`
+	JWTs           []string       `json:"jwts,omitempty"`
+	Screenshot     string         `json:"screenshot,omitempty"`
+	OutPath        string         `json:"out_path,omitempty"`
+	CookiesCount   int            `json:"cookies_count,omitempty"`
+	OriginsCount   int            `json:"origins_count,omitempty"`
+	Closed         bool           `json:"closed,omitempty"`
 }
 
 type pwCookie struct {
@@ -205,6 +241,18 @@ func (sess *pwSession) call(payload map[string]any, timeout time.Duration) (*pwB
 		return nil, fmt.Errorf("session is closed")
 	}
 
+	if sess.linesCh == nil {
+		sess.startReaderLoop()
+	}
+	for {
+		select {
+		case <-sess.linesCh:
+		default:
+			goto readyToSend
+		}
+	}
+readyToSend:
+
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
@@ -213,18 +261,11 @@ func (sess *pwSession) call(payload map[string]any, timeout time.Duration) (*pwB
 		return nil, fmt.Errorf("bridge write failed: %w", err)
 	}
 
-	type lineRes struct {
-		line string
-		err  error
-	}
-	ch := make(chan lineRes, 1)
-	go func() {
-		line, rerr := sess.reader.ReadString('\n')
-		ch <- lineRes{line: line, err: rerr}
-	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
 	select {
-	case r := <-ch:
+	case r := <-sess.linesCh:
 		if r.err != nil {
 			return nil, fmt.Errorf("bridge read failed: %w", r.err)
 		}
@@ -246,7 +287,9 @@ func (sess *pwSession) call(payload map[string]any, timeout time.Duration) (*pwB
 		}
 		sess.LastActive = time.Now()
 		return &resp, nil
-	case <-time.After(timeout):
+	case <-sess.doneCh:
+		return nil, fmt.Errorf("bridge reader closed")
+	case <-timer.C:
 		return nil, fmt.Errorf("playwright bridge action timed out after %s", timeout)
 	}
 }
@@ -398,7 +441,7 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 		Headless          *bool  `json:"headless"`
 		Proxy             string `json:"proxy"`
 		StorageStateName  string `json:"storage_state_name"`
-		IgnoreHTTPSErrors bool   `json:"ignore_https_errors"`
+		IgnoreHTTPSErrors *bool  `json:"ignore_https_errors"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		writeErr(w, 400, "invalid JSON payload: "+err.Error())
@@ -411,7 +454,7 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 	} else if !pwSchemePrefixRe.MatchString(targetURL) {
 		targetURL = "https://" + targetURL
 	}
-	allowInternal := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
+	allowInternal := pwAllowInternalTargets()
 	if err := sandbox.ValidateExternalURL(r.Context(), targetURL, true, !allowInternal, s.activeControlPorts()...); err != nil {
 		guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked Playwright initial URL %q: %v", targetURL, err))
 		writeErr(w, 400, "Playwright URL rejected: "+err.Error())
@@ -482,7 +525,11 @@ func (s *Server) pwCreateSession(w http.ResponseWriter, r *http.Request) {
 		}
 		args = append(args, "--proxy", proxy)
 	}
-	if in.IgnoreHTTPSErrors || os.Getenv("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1" {
+	ignoreHTTPS := true
+	if in.IgnoreHTTPSErrors != nil {
+		ignoreHTTPS = *in.IgnoreHTTPSErrors
+	}
+	if ignoreHTTPS || os.Getenv("ARTEX_PW_IGNORE_HTTPS_ERRORS") == "1" {
 		args = append(args, "--ignore-https-errors")
 	}
 	if in.StorageStateName != "" {
@@ -715,7 +762,7 @@ func (s *Server) pwAction(w http.ResponseWriter, r *http.Request) {
 			gotoURL = "https://" + gotoURL
 		}
 		if gotoURL != "" {
-			allowInternal := strings.TrimSpace(os.Getenv("ARTEX_ALLOW_INTERNAL_TARGETS")) == "1" || strings.TrimSpace(os.Getenv("ARTEX_ALLOW_PRIVATE_LAB")) == "1"
+			allowInternal := pwAllowInternalTargets()
 			if err := sandbox.ValidateExternalURL(r.Context(), gotoURL, true, !allowInternal, s.activeControlPorts()...); err != nil {
 				guard.RecordSecurityEvent("playwright", "high", fmt.Sprintf("blocked Playwright goto URL %q: %v", gotoURL, err))
 				writeErr(w, 400, "Playwright goto URL rejected: "+err.Error())

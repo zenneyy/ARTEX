@@ -112,6 +112,7 @@ func (s *Server) pgSaveAgentPromptOverride(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.invalidateProfileAgents()
+	InvalidateAssemblySnapshot()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -138,5 +139,6 @@ func (s *Server) pgDeleteAgentPromptOverride(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.invalidateProfileAgents()
+	InvalidateAssemblySnapshot()
 	w.WriteHeader(http.StatusNoContent)
 }

@@ -56,3 +56,18 @@ func TestVulnIntelAPI_DefaultsAndValidation(t *testing.T) {
 		t.Fatalf("expected 400 for empty product, got %d (%v)", searchRec.Code, out)
 	}
 }
+
+func TestVulnIntelMaskingPreservesSecrets(t *testing.T) {
+	if !isMaskedSecretInput("****") || !isMaskedSecretInput("••••••••abcd") {
+		t.Fatal("expected **** and ••••••••abcd recognized as masked secrets")
+	}
+	if isMaskedSecretInput("ghp_real_token_12345") {
+		t.Fatal("did not expect real token treated as masked")
+	}
+	if !isMaskedProxyInput("http://***@127.0.0.1:8888") {
+		t.Fatal("expected http://***@127.0.0.1:8888 recognized as masked proxy")
+	}
+	if isMaskedProxyInput("http://user:pass@127.0.0.1:8888") {
+		t.Fatal("did not expect real proxy creds treated as masked")
+	}
+}

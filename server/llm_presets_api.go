@@ -4,19 +4,91 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/llmpresets"
 	"github.com/Autumn-27/artex/sandbox"
+	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/norma/transcript"
 )
+
+var (
+	probeTransportMu    sync.Mutex
+	probeTransportCache = map[string]*http.Transport{}
+)
+
+func pooledProbeTransport(proxyStr string, blockPrivate bool, controlPorts []int) *http.Transport {
+	ports := append([]int(nil), controlPorts...)
+	sort.Ints(ports)
+	var pb strings.Builder
+	for i, p := range ports {
+		if i > 0 {
+			pb.WriteByte(',')
+		}
+		pb.WriteString(strconv.Itoa(p))
+	}
+	pTrim := strings.TrimSpace(proxyStr)
+	key := fmt.Sprintf("%t|%s|%s", blockPrivate, pTrim, pb.String())
+
+	probeTransportMu.Lock()
+	defer probeTransportMu.Unlock()
+	if tr, ok := probeTransportCache[key]; ok {
+		return tr
+	}
+	if len(probeTransportCache) >= 32 {
+		for k, old := range probeTransportCache {
+			old.CloseIdleConnections()
+			delete(probeTransportCache, k)
+		}
+	}
+	tr := &http.Transport{
+		DialContext:         sandbox.SSRFProtectedDialContext(blockPrivate, ports...),
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     60 * time.Second,
+	}
+	if pTrim != "" {
+		if pu, err := url.Parse(pTrim); err == nil {
+			tr.Proxy = http.ProxyURL(pu)
+		}
+	}
+	probeTransportCache[key] = tr
+	return tr
+}
+
+func isProbeAuthlessLocal(baseURL, model string) bool {
+	if agent.IsLocalAuthlessEndpoint(baseURL, model) {
+		return true
+	}
+	if !config.AllowInternalTargets() {
+		return false
+	}
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	host := strings.TrimSpace(strings.Trim(strings.TrimSuffix(u.Hostname(), "."), "[]"))
+	if host == "" {
+		return false
+	}
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback() || ip.IsPrivate()
+	}
+	return false
+}
 
 func controlPortsOf(s *Server) []int {
 	if s == nil {
@@ -241,7 +313,11 @@ func (s *Server) llmProbe(w http.ResponseWriter, r *http.Request) {
 	}
 	tested := 0
 	model := strings.TrimSpace(req.Model)
-	if model != "" && (apiKey != "" || agent.IsLocalAuthlessEndpoint(norm.Normalized, model)) {
+	if model != "" && (apiKey != "" || isProbeAuthlessLocal(norm.Normalized, model)) {
+		chatKey := apiKey
+		if chatKey == "" && !agent.IsLocalAuthlessEndpoint(norm.Normalized, model) {
+			chatKey = "ollama"
+		}
 		for _, c := range testOrder {
 			if tested >= 2 || parent.Err() != nil {
 				break
@@ -256,7 +332,7 @@ func (s *Server) llmProbe(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			tested++
-			cfg := agent.ConfigFrom(c.Provider, model, c.BaseURL, apiKey, req.Proxy)
+			cfg := agent.ConfigFrom(c.Provider, model, c.BaseURL, chatKey, req.Proxy)
 			cfg.ThinkingType = req.ThinkingType
 			cfg.ReasoningEffort = req.ReasoningEffort
 			if req.Streaming != nil {
@@ -373,14 +449,7 @@ func fetchModelsAtWithMeta(ctx context.Context, provider, baseURL, apiKey, proxy
 		}
 	}
 
-	transport := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(false, controlPorts...),
-	}
-	if p := strings.TrimSpace(proxy); p != "" {
-		if pu, err := url.Parse(p); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
-	}
+	transport := pooledProbeTransport(proxy, false, controlPorts)
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   30 * time.Second,
@@ -527,7 +596,7 @@ func (s *Server) llmContextProbe(w http.ResponseWriter, r *http.Request) {
 	if model == "" && creds.Profile != nil {
 		model = strings.TrimSpace(creds.Profile.Model)
 	}
-	if creds.APIKey == "" && !agent.IsLocalAuthlessEndpoint(effBase, model) {
+	if creds.APIKey == "" && !isProbeAuthlessLocal(effBase, model) {
 		writeJSON(w, 200, map[string]any{"ok": false, "status_class": "missing_key", "error": "未提供 API Key"})
 		return
 	}
@@ -583,7 +652,11 @@ func (s *Server) llmContextProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := agent.ConfigFrom(primary, model, effBase, creds.APIKey, proxy)
+	chatKey := creds.APIKey
+	if chatKey == "" && !agent.IsLocalAuthlessEndpoint(effBase, model) {
+		chatKey = "ollama"
+	}
+	cfg := agent.ConfigFrom(primary, model, effBase, chatKey, proxy)
 	cfg.UserAgent = creds.UserAgent
 	cfg.SessionHeaderKey = creds.SessionHeaderKey
 	cfg.ThinkingType = strings.TrimSpace(req.ThinkingType)
@@ -692,7 +765,7 @@ func (s *Server) llmThinkingProbe(w http.ResponseWriter, r *http.Request) {
 		if norm := llmpresets.NormalizeBaseURL(primary, base); norm.Confident && norm.Normalized != "" {
 			base = norm.Normalized
 		}
-		if creds.APIKey == "" && !agent.IsLocalAuthlessEndpoint(base, model) {
+		if creds.APIKey == "" && !isProbeAuthlessLocal(base, model) {
 			writeJSON(w, 200, map[string]any{"ok": false, "thinking_mode": "none", "error": "未提供 API Key"})
 			return
 		}
@@ -700,7 +773,11 @@ func (s *Server) llmThinkingProbe(w http.ResponseWriter, r *http.Request) {
 		if proxy == "" && creds.Profile != nil && creds.UsedStoredKey {
 			proxy = creds.Profile.Proxy
 		}
-		cfg = agent.ConfigFrom(primary, model, base, creds.APIKey, proxy)
+		chatKey := creds.APIKey
+		if chatKey == "" && !agent.IsLocalAuthlessEndpoint(base, model) {
+			chatKey = "ollama"
+		}
+		cfg = agent.ConfigFrom(primary, model, base, chatKey, proxy)
 		cfg.UserAgent = creds.UserAgent
 		cfg.SessionHeaderKey = creds.SessionHeaderKey
 		cfg.ThinkingType = strings.TrimSpace(req.ThinkingType)
@@ -725,7 +802,7 @@ func (s *Server) llmCheck(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if apiKey == "" && !agent.IsLocalAuthlessEndpoint(req.BaseURL, "") {
+	if apiKey == "" && !isProbeAuthlessLocal(req.BaseURL, "") {
 		writeJSON(w, 200, map[string]any{
 			"ok": false, "status_class": "missing_key",
 			"error_human": "还没有填写 API Key：粘贴 Key 后重试。",

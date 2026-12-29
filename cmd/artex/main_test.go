@@ -49,6 +49,24 @@ func TestServerTimeoutsAndRunnerConfigOverrides(t *testing.T) {
 		t.Fatalf("custom shutdown timeout not applied")
 	}
 
+	unboundedSrv := buildHTTPServer("127.0.0.1:8787", http.NewServeMux(), config.ServerConfig{
+		ReadTimeoutSec:  -1,
+		WriteTimeoutSec: -1,
+		IdleTimeoutSec:  -1,
+	})
+	if unboundedSrv.ReadTimeout != 0 || unboundedSrv.WriteTimeout != 0 || unboundedSrv.IdleTimeout != 0 {
+		t.Fatalf("negative timeout overrides should disable timeouts (0), got %+v", unboundedSrv)
+	}
+
+	t.Setenv("ARTEX_DATA_DIR", "")
+	_, defWorkdir, defExtra := resolveRunnerDefaults(nil)
+	if !strings.HasSuffix(filepath.ToSlash(defWorkdir), "data/tasks") {
+		t.Fatalf("nil snapshot workdir=%q should end with data/tasks", defWorkdir)
+	}
+	if strings.TrimSpace(defExtra) == "" {
+		t.Fatalf("nil snapshot extra roots must not be empty")
+	}
+
 	t.Setenv("ARTEX_DATA_DIR", filepath.Join(t.TempDir(), "data"))
 	snap := &config.RuntimeSnapshot{
 		Config: config.Config{

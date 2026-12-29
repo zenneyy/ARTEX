@@ -42,7 +42,8 @@ func probeLoopbackHexStrike(ctx context.Context, rawURL string) map[string]any {
 		}
 	}
 	client := &http.Client{
-		Timeout: 2 * time.Second,
+		Timeout:   2 * time.Second,
+		Transport: getSharedDirectProxyTransport(),
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

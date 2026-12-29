@@ -332,6 +332,7 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			InvalidateToolSnapshot()
 			return actool.Text(fmt.Sprintf("mcp created: id=%d name=%s", id, a.Name)), nil
 		})
 }
@@ -354,6 +355,7 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			clearMCPFailure(m.Name)
+			InvalidateToolSnapshot()
 			return actool.Text(fmt.Sprintf("mcp updated: id=%d", a.ID)), nil
 		})
 }

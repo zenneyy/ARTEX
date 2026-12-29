@@ -30,6 +30,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/traffic"
 	"gopkg.in/yaml.v3"
 )
@@ -124,6 +125,9 @@ func isBlockedIP(ip net.IP) bool {
 }
 
 func privateHost(host string) bool {
+	if config.AllowInternalTargets() {
+		return false
+	}
 	if host == "" {
 		return true
 	}
@@ -169,6 +173,9 @@ func envProxyAddr() string {
 // 只做「请求前 LookupIP + 请求时用域名」会留下 DNS rebinding 窗口：校验时解析到公网，
 // 建连时再解析到 127.0.0.1。这里把解析结果钉死在 dial 阶段，跳过任何被屏蔽的地址。
 func ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if config.AllowInternalTargets() {
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
 	// 显式配置了出口代理时，连接目标是代理本身（常见 127.0.0.1:7897），
 	// 不能被 SSRF 规则拦掉——代理是运维自己配置的可信出口。
 	if p := envProxyAddr(); p != "" && strings.EqualFold(p, addr) {
@@ -484,6 +491,7 @@ func fetchSubscriptionBody(ctx context.Context, rawURL string) ([]byte, string, 
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
 	}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   20 * time.Second,

@@ -1,8 +1,11 @@
 package server
 
 import (
+	"context"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 func TestParseRawHTTPRequest(t *testing.T) {
@@ -29,5 +32,23 @@ func TestSafeReplayMethod(t *testing.T) {
 		if safeReplayMethod(m) {
 			t.Errorf("%q must require allow_write", m)
 		}
+	}
+}
+
+func TestRegressionReplaySSRFBlocked(t *testing.T) {
+	prev := config.Snapshot().InternalTargets
+	t.Cleanup(func() {
+		config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+			s.InternalTargets = prev
+		})
+	})
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.InternalTargets = false
+	})
+
+	s := &Server{}
+	_, _, err := s.replayRawRequest(context.Background(), "http://127.0.0.1:8080/admin", "GET /admin HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n")
+	if err == nil || !strings.Contains(err.Error(), "SSRF") {
+		t.Fatalf("expected SSRF error replaying private target with AllowInternalTargets=false, got %v", err)
 	}
 }

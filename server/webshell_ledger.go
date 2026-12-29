@@ -68,6 +68,10 @@ func (s *Server) updateWebshell(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "url 必须是 http(s) 绝对地址")
 			return
 		}
+		if verr := s.validateWebshellTargetURL(r.Context(), x.TaskID, targetURL); verr != nil {
+			writeErr(w, http.StatusBadRequest, verr.Error())
+			return
+		}
 	}
 	if req.Method != nil {
 		method = strings.ToUpper(strings.TrimSpace(*req.Method))

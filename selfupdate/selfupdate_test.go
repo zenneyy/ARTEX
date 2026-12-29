@@ -378,6 +378,31 @@ func TestExtractBinaryMissingEntry(t *testing.T) {
 	}
 }
 
+func TestExtractMemberRemovesPartialOnEmptyEntry(t *testing.T) {
+	dir := t.TempDir()
+	zipPath := filepath.Join(dir, "release.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	w, err := zw.Create("artex-0.3.8-linux-amd64/artex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write(nil)
+	_ = zw.Close()
+	_ = f.Close()
+
+	dst := filepath.Join(dir, "artex.part")
+	if err := ExtractMember(zipPath, "artex", dst); err == nil {
+		t.Fatal("empty member should fail extraction")
+	}
+	if _, statErr := os.Stat(dst); !os.IsNotExist(statErr) {
+		t.Fatalf("empty extracted artifact should be cleaned up, statErr=%v", statErr)
+	}
+}
+
 func TestCheckURLRejectsNonGitHub(t *testing.T) {
 	bad := []string{
 		"http://github.com/x",           // 非 HTTPS

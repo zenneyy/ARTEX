@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 func TestSanitizePWProfileName(t *testing.T) {
@@ -67,7 +69,7 @@ func TestPlaywrightStateHandlers_ImportListInspectDelete(t *testing.T) {
 	}
 
 	var impResp struct {
-		OK    bool               `json:"ok"`
+		OK    bool             `json:"ok"`
 		State pwSavedStateMeta `json:"state"`
 	}
 	if err := json.Unmarshal(recImp.Body.Bytes(), &impResp); err != nil {
@@ -176,5 +178,30 @@ func TestPWActionLogAndMasking(t *testing.T) {
 	}
 	if len(sess.dto().Actions) != 0 {
 		t.Errorf("expected 0 actions after clear, got %d", len(sess.dto().Actions))
+	}
+}
+
+func TestPWAllowInternalTargetsConfig(t *testing.T) {
+	prev := config.Snapshot().InternalTargets
+	t.Cleanup(func() {
+		config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+			s.InternalTargets = prev
+		})
+	})
+	t.Setenv("ARTEX_ALLOW_INTERNAL_TARGETS", "")
+	t.Setenv("ARTEX_ALLOW_PRIVATE_LAB", "")
+
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.InternalTargets = false
+	})
+	if pwAllowInternalTargets() {
+		t.Fatal("expected pwAllowInternalTargets=false when config and env are off")
+	}
+
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.InternalTargets = true
+	})
+	if !pwAllowInternalTargets() {
+		t.Fatal("expected pwAllowInternalTargets=true when config AllowInternalTargets is true")
 	}
 }

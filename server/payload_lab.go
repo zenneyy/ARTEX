@@ -45,6 +45,7 @@ func (s *Server) buildPayload(ctx context.Context, taskID int64, in payload.Buil
 		Encoders: encoders, Params: params, SHA256: res.SHA256, Size: res.Size,
 		Path: filepath.ToSlash(filepath.Join("payloads", day, name)), CreatedBy: actor}
 	if err := s.m.pg.CreatePayloadBuild(row); err != nil {
+		_ = os.Remove(full)
 		return nil, nil, err
 	}
 	return res, row, nil

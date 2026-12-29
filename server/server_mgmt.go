@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/llmpresets"
@@ -283,6 +285,9 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	if err := pg.SeedPromptIfEmpty(a.ID, agent.DefaultAssistantPrompt); err != nil {
 		log.Printf("[agents] seed starter prompt for %s 失败: %v", a.Key, err)
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, agentDTO(a))
 }
 
@@ -310,6 +315,9 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -334,6 +342,9 @@ func (s *Server) pgDeleteAgent(w http.ResponseWriter, r *http.Request) {
 	if err := pg.DeleteTriggersForAgent(a.Key); err != nil {
 		log.Printf("[agents] 清理 %s 触发器失败: %v", a.Key, err)
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"deleted": a.Key})
 }
 
@@ -460,6 +471,7 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 	if profileChanged {
 		s.invalidateProfileAgents()
 	}
+	InvalidateToolSnapshot()
 	// Task bundles capture operational Agent settings (turn/time budgets, tools,
 	// web search). Rebuild them even when no global profile is configured.
 	s.invalidateTaskAgents()
@@ -548,6 +560,9 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"version": ver})
 }
 
@@ -568,6 +583,9 @@ func (s *Server) pgResetPrompt(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"version": ver})
 }
 
@@ -601,6 +619,9 @@ func (s *Server) pgSaveWrapup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -619,6 +640,9 @@ func (s *Server) pgResetWrapup(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{
 		"ok":                       true,
 		"wrapup_default":           agent.WrapupDefault(a.Key),
@@ -652,6 +676,9 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -665,6 +692,9 @@ func (s *Server) pgResetTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{
 		"ok":                                    true,
 		"task_timeout_wrapup_default":           agent.TaskTimeoutWrapupDefault(a.Key),
@@ -761,17 +791,19 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 		if err != nil || sid <= 0 {
 			continue
 		}
-		if len(tools) > 0 {
-			if err := pg.SetAgentMCPToolVisibility(a.ID, sid, tools); err != nil {
-				writeErr(w, 500, err.Error())
-				return
-			}
+		if err := pg.SetAgentMCPToolVisibility(a.ID, sid, tools); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 	}
 	if err := pg.SetAgentSkillVisibility(a.ID, body.Skill); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateSkillSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -837,6 +869,9 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -859,6 +894,9 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		InvalidateToolSnapshot()
+		InvalidateAssemblySnapshot()
+		s.invalidateTaskAgents()
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
@@ -873,6 +911,9 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		InvalidateToolSnapshot()
+		InvalidateAssemblySnapshot()
+		s.invalidateTaskAgents()
 		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
@@ -900,13 +941,42 @@ func (s *Server) pgListMCP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"servers": ms})
 }
 
+func validateServiceEndpointURL(ctx context.Context, rawURL string, allowInternal bool, controlPorts ...int) error {
+	if err := sandbox.ValidateExternalURL(ctx, rawURL, false, false, controlPorts...); err != nil {
+		return err
+	}
+	if allowInternal || config.AllowInternalTargets() {
+		return nil
+	}
+	// When internal targets are disabled, allow only loopback (minus control ports, checked above)
+	// and public addresses; block non-loopback RFC1918/CGNAT hosts unless allowInternal is set.
+	if err := sandbox.ValidateExternalURL(ctx, rawURL, false, true, controlPorts...); err != nil {
+		u, perr := url.Parse(strings.TrimSpace(rawURL))
+		if perr == nil {
+			host := strings.TrimRight(strings.Trim(u.Hostname(), "[]"), ".")
+			if strings.EqualFold(host, "localhost") {
+				return nil
+			}
+			if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+				return nil
+			}
+		}
+		return err
+	}
+	return nil
+}
+
 func validateMCPServerConfig(ctx context.Context, m *db.MCPServer, skillDir string, controlPorts ...int) error {
+	return validateMCPServerConfigWithOpts(ctx, m, skillDir, false, controlPorts...)
+}
+
+func validateMCPServerConfigWithOpts(ctx context.Context, m *db.MCPServer, skillDir string, allowInternal bool, controlPorts ...int) error {
 	switch strings.ToLower(strings.TrimSpace(m.Transport)) {
 	case "http", "sse":
 		if strings.TrimSpace(m.URL) == "" {
 			return fmt.Errorf("MCP URL 不能为空")
 		}
-		if err := sandbox.ValidateExternalURL(ctx, m.URL, false, false, controlPorts...); err != nil {
+		if err := validateServiceEndpointURL(ctx, m.URL, allowInternal, controlPorts...); err != nil {
 			return fmt.Errorf("MCP URL 安全校验失败: %w", err)
 		}
 	case "stdio":
@@ -1023,31 +1093,37 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	var m db.MCPServer
-	if err := decode(r, &m); err != nil {
+	var body struct {
+		db.MCPServer
+		AllowInternal bool `json:"allow_internal"`
+	}
+	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if err := validateMCPServerConfig(r.Context(), &m, s.skillDir, s.activeControlPorts()...); err != nil {
+	m := body.MCPServer
+	if err := validateMCPServerConfigWithOpts(r.Context(), &m, s.skillDir, body.AllowInternal, s.activeControlPorts()...); err != nil {
 		guard.RecordSecurityEvent("mcp", "high", fmt.Sprintf("rejected MCP config name=%q transport=%q err=%v", m.Name, m.Transport, err))
 		writeErr(w, 400, err.Error())
 		return
 	}
-	isNew := m.ID == 0
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	clearMCPFailure(m.Name)
-	// Load decrypted server record if newly created/enabled so initial discovery runs with real secrets.
-	if isNew && m.Enabled {
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
+	// Load decrypted server record whenever enabled (create or edit/enable) so tool cache stays fresh.
+	if m.Enabled {
 		all, _ := pg.ListMCP()
 		for _, item := range all {
 			if item.ID == id {
 				ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 				if derr := s.discoverAndCacheMCP(ctx, item); derr != nil {
-					log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
+					log.Printf("[mcp] %s 工具发现失败: %v", m.Name, derr)
 				}
 				cancel()
 				break
@@ -1067,6 +1143,9 @@ func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
@@ -1102,6 +1181,9 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, "工具发现失败："+err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	tools, _ := pg.MCPToolsDetailed(id)
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }
@@ -1156,6 +1238,9 @@ func (s *Server) pgApproveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true, "quarantined": false})
 }
 
@@ -1664,6 +1749,10 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		if n > maxSkillFileBytes {
+			writeErr(w, 400, fmt.Sprintf("技能文件 %s 超过大小限制", clean))
+			return
+		}
 		total += n
 		if total > maxSkillTotalBytes {
 			writeErr(w, 400, "压缩包解压后过大")
@@ -1675,13 +1764,30 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if overwrite {
-		_ = os.RemoveAll(skillPath)
+	_, statErr := os.Stat(skillPath)
+	if statErr != nil && !os.IsNotExist(statErr) {
+		writeErr(w, 500, "检查目标技能失败："+statErr.Error())
+		return
 	}
-	if err := os.Rename(tmp, skillPath); err != nil {
+	if overwrite && statErr == nil {
+		backupPath := skillPath + ".bak-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+		if err := os.Rename(skillPath, backupPath); err != nil {
+			writeErr(w, 500, "备份旧技能失败："+err.Error())
+			return
+		}
+		if err := os.Rename(tmp, skillPath); err != nil {
+			_ = os.Rename(backupPath, skillPath)
+			writeErr(w, 500, "安装失败："+err.Error())
+			return
+		}
+		_ = os.RemoveAll(backupPath)
+	} else if err := os.Rename(tmp, skillPath); err != nil {
 		writeErr(w, 500, "安装失败："+err.Error())
 		return
 	}
+	InvalidateSkillSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
 }
 
@@ -1714,6 +1820,9 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateSkillSnapshot()
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
 
@@ -2067,9 +2176,11 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// would get wrong — legacy/partial clients that never send it stay streaming.
 	var body struct {
 		db.LLMProfile
-		APIKey     string  `json:"api_key"`
-		Streaming  *bool   `json:"streaming"`
-		VisionMode *string `json:"vision_mode"`
+		APIKey        string  `json:"api_key"`
+		Streaming     *bool   `json:"streaming"`
+		VisionMode    *string `json:"vision_mode"`
+		MaxTokens     *int    `json:"max_tokens"`
+		AllowInternal bool    `json:"allow_internal"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -2109,7 +2220,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if s != nil && s.m != nil {
 		controlPorts := s.activeControlPorts()
 		if baseTrim := strings.TrimSpace(p.BaseURL); baseTrim != "" {
-			if err := sandbox.ValidateExternalURL(r.Context(), baseTrim, false, false, controlPorts...); err != nil {
+			if err := validateServiceEndpointURL(r.Context(), baseTrim, body.AllowInternal, controlPorts...); err != nil {
 				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked profile save base_url=%q err=%v", baseTrim, err))
 				writeErr(w, 400, "base_url 被安全策略拦截: "+err.Error())
 				return
@@ -2123,6 +2234,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if body.MaxTokens != nil {
+		p.MaxTokens = *body.MaxTokens
+	}
 	if p.Model != "" {
 		defaults := llmpresets.LookupModelDefaults(p.Model, p.Format)
 		if oldProfile != nil && (p.Model != oldProfile.Model || p.Format != oldProfile.Format) && p.MaxTokensField == oldProfile.MaxTokensField {
@@ -2131,7 +2245,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		if p.ContextWindowK == 0 && defaults.ContextK > 0 {
 			p.ContextWindowK = defaults.ContextK
 		}
-		if p.MaxTokens == 0 && defaults.MaxTokens > 0 {
+		if body.MaxTokens == nil && p.MaxTokens == 0 && defaults.MaxTokens > 0 {
 			p.MaxTokens = defaults.MaxTokens
 		}
 		if p.MaxTokensField == "" && defaults.MaxTokensField != "" {
@@ -2404,7 +2518,7 @@ func (s *Server) resolveProbeCredentials(
 	if s != nil && s.m != nil {
 		controlPorts := s.activeControlPorts()
 		if reqBase != "" {
-			if err := sandbox.ValidateExternalURL(ctx, rawBaseURL, false, false, controlPorts...); err != nil {
+			if err := validateServiceEndpointURL(ctx, rawBaseURL, false, controlPorts...); err != nil {
 				guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("blocked %s base_url=%q err=%v", tag, reqBase, err))
 				return res, 400, "base_url 被安全策略拦截: " + err.Error()
 			}
@@ -2448,7 +2562,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if apiKey == "" && !agent.IsLocalAuthlessEndpoint(req.BaseURL, "") {
+	if apiKey == "" && !isProbeAuthlessLocal(req.BaseURL, "") {
 		writeJSON(w, 200, map[string]any{"ok": false, "error": "未提供 API Key"})
 		return
 	}
@@ -2717,14 +2831,7 @@ func fetchProviderModelsWithMeta(ctx context.Context, provider, baseURL, apiKey,
 		}
 	}
 
-	transport := &http.Transport{
-		DialContext: sandbox.SSRFProtectedDialContext(false, controlPorts...),
-	}
-	if proxyStr != "" {
-		if pu, err := url.Parse(proxyStr); err == nil {
-			transport.Proxy = http.ProxyURL(pu)
-		}
-	}
+	transport := pooledProbeTransport(proxyStr, false, controlPorts)
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   30 * time.Second,

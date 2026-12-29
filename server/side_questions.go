@@ -38,6 +38,63 @@ type sideQuestionState struct {
 	runs         map[string]sideRun
 	done         chan struct{}
 	outputTokens int
+	budget       sidequestion.BudgetConfig
+}
+
+func (s *Server) sideBudgetConfig() (int, sidequestion.BudgetConfig) {
+	cfg := sidequestion.DefaultBudgetConfig()
+	outputTokens := 0
+	if s != nil && s.side != nil {
+		outputTokens = s.side.outputTokens
+	}
+	readInt := func(envKey, pgKey string) (int, bool) {
+		if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+				return n, true
+			}
+		}
+		if s != nil && s.m != nil && s.m.pg != nil && pgKey != "" {
+			if raw, ok, err := s.m.pg.GetSetting(pgKey); err == nil && ok {
+				if n, nerr := strconv.Atoi(strings.TrimSpace(raw)); nerr == nil && n > 0 {
+					return n, true
+				}
+			}
+		}
+		return 0, false
+	}
+	if n, ok := readInt("ARTEX_BTW_MAX_OUTPUT_TOKENS", "side_output_tokens"); ok && n >= 256 {
+		outputTokens = n
+		if n > cfg.MaxOutputTokens {
+			cfg.MaxOutputTokens = n
+		}
+	}
+	if n, ok := readInt("ARTEX_BTW_MAX_OUTPUT_CEILING", "side_max_output_tokens"); ok && n >= 256 {
+		cfg.MaxOutputTokens = n
+	}
+	if n, ok := readInt("ARTEX_BTW_MAX_RECENT", "side_max_recent"); ok {
+		cfg.MaxRecentExchanges = n
+	}
+	if n, ok := readInt("ARTEX_BTW_SUMMARY_THRESHOLD", "side_summary_threshold"); ok {
+		cfg.SummaryThreshold = n
+	}
+	if n, ok := readInt("ARTEX_BTW_HISTORY_LIMIT", "side_history_limit"); ok {
+		cfg.HistoryLimit = n
+	}
+	if n, ok := readInt("ARTEX_BTW_KEEP_TOKENS", "side_keep_tokens"); ok {
+		cfg.KeepTokens = n
+	}
+	if raw := strings.TrimSpace(os.Getenv("ARTEX_BTW_HISTORY_SHARE_RATIO")); raw != "" {
+		if f, err := strconv.ParseFloat(raw, 64); err == nil && f > 0 && f <= 1 {
+			cfg.HistoryShareRatio = f
+		}
+	} else if s != nil && s.m != nil && s.m.pg != nil {
+		if raw, ok, err := s.m.pg.GetSetting("side_history_share_ratio"); err == nil && ok {
+			if f, ferr := strconv.ParseFloat(strings.TrimSpace(raw), 64); ferr == nil && f > 0 && f <= 1 {
+				cfg.HistoryShareRatio = f
+			}
+		}
+	}
+	return outputTokens, cfg
 }
 
 func sideModel(cfg agent.Config, id int64, name string) sidequestion.Model {
@@ -52,9 +109,7 @@ func bindSideProvider(p llm.Provider, cfg agent.Config, id int64, name string) l
 
 func (s *Server) initSideQuestions() {
 	s.side = &sideQuestionState{pending: map[string]sidequestion.Snapshot{}, latest: map[string]sidequestion.Snapshot{}, seen: map[string][2]int64{}, runs: map[string]sideRun{}, done: make(chan struct{})}
-	if n, err := strconv.Atoi(os.Getenv("ARTEX_BTW_MAX_OUTPUT_TOKENS")); err == nil && n >= 256 && n <= 32768 {
-		s.side.outputTokens = n
-	}
+	s.side.outputTokens, s.side.budget = s.sideBudgetConfig()
 	if s.m.pg == nil {
 		close(s.side.done)
 		return
@@ -465,6 +520,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 	memory, runErr := s.m.pg.SideMemory(ctx, e)
 	var answer sidequestion.Answer
 	if runErr == nil {
+		outTokens, budgetCfg := s.sideBudgetConfig()
 		answer, e.Context, runErr = (sidequestion.SideQuestionService{Provider: provider}).Respond(ctx, snapshot, agentQuestion, sidequestion.Replay{
 			Memory: memory,
 			Load: func(ctx context.Context, after int64) ([]sidequestion.Exchange, error) {
@@ -473,7 +529,7 @@ func (s *Server) runSide(ctx context.Context, cancel context.CancelFunc, e sideq
 			Save: func(ctx context.Context, memory sidequestion.Memory) error {
 				return s.m.pg.SaveSideMemory(ctx, e, memory)
 			},
-		}, sidequestion.ContextOptions{OutputTokens: s.side.outputTokens}, func(a sidequestion.Answer, info sidequestion.ContextInfo) {
+		}, sidequestion.ContextOptions{OutputTokens: outTokens, Budget: budgetCfg}, func(a sidequestion.Answer, info sidequestion.ContextInfo) {
 			phaseChanged := e.Context.Phase != info.Phase
 			e.Answer, e.Usage, e.Context = a.Text, a.Usage, info
 			if phaseChanged || time.Since(lastSave) >= 250*time.Millisecond {

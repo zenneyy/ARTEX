@@ -26,17 +26,17 @@ import (
 )
 
 const (
-	settingBurpEnabled        = "burp_enabled"
-	settingBurpHost           = "burp_host"
-	settingBurpRestURL        = "burp_rest_url"
-	settingBurpProxyURL       = "burp_proxy_url"
-	settingBurpMCPURL         = "burp_mcp_url"
-	settingBurpAPIKey         = "burp_api_key"
-	settingBurpAutoChain      = "burp_auto_chain"
-	settingBurpChainCA        = "computer_burp_chain_ca"
-	settingBurpChainProxy     = "computer_burp_chain_proxy"
-	settingBurpInsecureTLS    = "burp_insecure_tls"
-	burpUpstreamCAFilename    = "computer-burp-upstream-ca.pem"
+	settingBurpEnabled     = "burp_enabled"
+	settingBurpHost        = "burp_host"
+	settingBurpRestURL     = "burp_rest_url"
+	settingBurpProxyURL    = "burp_proxy_url"
+	settingBurpMCPURL      = "burp_mcp_url"
+	settingBurpAPIKey      = "burp_api_key"
+	settingBurpAutoChain   = "burp_auto_chain"
+	settingBurpChainCA     = "computer_burp_chain_ca"
+	settingBurpChainProxy  = "computer_burp_chain_proxy"
+	settingBurpInsecureTLS = "burp_insecure_tls"
+	burpUpstreamCAFilename = "computer-burp-upstream-ca.pem"
 )
 
 func (s *Server) initBurpSettings() {
@@ -151,7 +151,12 @@ func validateBurpServiceURL(ctx context.Context, rawURL string, controlPorts ...
 	if len(controlPorts) == 0 {
 		controlPorts = []int{8787, 5432}
 	}
-	return sandbox.ValidateExternalURL(ctx, rawURL, false, false, controlPorts...)
+	return sandbox.ValidateExternalURLWithOptions(ctx, rawURL, sandbox.SSRFOptions{
+		AllowAboutBlank:              false,
+		BlockPrivate:                 false,
+		RespectInternalTargetsConfig: true,
+		BlockedPorts:                 controlPorts,
+	})
 }
 
 // applyUpstreamBurpCA accepts either a PEM certificate string or an existing readable PEM path,
@@ -256,20 +261,20 @@ func (s *Server) burpSettingsDTO() map[string]any {
 		eff.MCPURL = "http://127.0.0.1:9876/sse"
 	}
 	return map[string]any{
-		"enabled":            rawDB.Enabled,
-		"host":               rawDB.Host,
-		"rest_url":           rawDB.RestURL,
-		"proxy_url":          rawDB.ProxyURL,
-		"mcp_url":            rawDB.MCPURL,
-		"api_key":            db.MaskSecretValue(rawDB.APIKey),
-		"has_api_key":        strings.TrimSpace(eff.APIKey) != "",
-		"auto_chain":         rawDB.AutoChain,
-		"ca_cert_set":        strings.TrimSpace(rawDB.CACert) != "",
-		"insecure_tls":       rawDB.InsecureTLS,
-		"effective_rest_url": eff.RestURL,
+		"enabled":             rawDB.Enabled,
+		"host":                rawDB.Host,
+		"rest_url":            rawDB.RestURL,
+		"proxy_url":           rawDB.ProxyURL,
+		"mcp_url":             rawDB.MCPURL,
+		"api_key":             db.MaskSecretValue(rawDB.APIKey),
+		"has_api_key":         strings.TrimSpace(eff.APIKey) != "",
+		"auto_chain":          rawDB.AutoChain,
+		"ca_cert_set":         strings.TrimSpace(rawDB.CACert) != "",
+		"insecure_tls":        rawDB.InsecureTLS,
+		"effective_rest_url":  eff.RestURL,
 		"effective_proxy_url": eff.ProxyURL,
-		"effective_mcp_url":  eff.MCPURL,
-		"proxy_chained":      s != nil && s.m != nil && s.m.traffic != nil && s.m.traffic.UpstreamProxy() != "",
+		"effective_mcp_url":   eff.MCPURL,
+		"proxy_chained":       s != nil && s.m != nil && s.m.traffic != nil && s.m.traffic.UpstreamProxy() != "",
 	}
 }
 

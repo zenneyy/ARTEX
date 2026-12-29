@@ -6,6 +6,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"os"
@@ -281,8 +282,21 @@ func (m *Manager) runVulnIntelFastLane() {
 	//
 	// 错开到 7 分钟：主同步那一轮（最长 30 分钟）基本跑完或接近跑完时，
 	// 快通道才开始，两边不抢额度。
-	time.Sleep(7 * time.Minute)
+	lifeCtx := context.Background()
+	if m != nil && m.lifeCtx != nil {
+		lifeCtx = m.lifeCtx
+	}
+	initTimer := time.NewTimer(7 * time.Minute)
+	select {
+	case <-lifeCtx.Done():
+		initTimer.Stop()
+		return
+	case <-initTimer.C:
+	}
 	for {
+		if lifeCtx.Err() != nil {
+			return
+		}
 		if m.fastLaneEnabled() {
 			m.fastLaneOnce()
 		}
@@ -292,7 +306,13 @@ func (m *Manager) runVulnIntelFastLane() {
 				interval = time.Duration(mins) * time.Minute
 			}
 		}
-		time.Sleep(interval)
+		t := time.NewTimer(interval)
+		select {
+		case <-lifeCtx.Done():
+			t.Stop()
+			return
+		case <-t.C:
+		}
 	}
 }
 
@@ -310,7 +330,11 @@ func (m *Manager) fastLaneOnce() {
 	}
 	defer m.vulnFastLaneMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), defaultVulnIntelFastLaneMaxRuntime+time.Minute)
+	baseCtx := context.Background()
+	if m.lifeCtx != nil {
+		baseCtx = m.lifeCtx
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, defaultVulnIntelFastLaneMaxRuntime+time.Minute)
 	defer cancel()
 
 	res, err := vulnintel.RunFastLane(ctx, m.vulnintel, m.fastLaneConfig())
@@ -414,16 +438,12 @@ func (m *Manager) latestGhsaUpdated(ctx context.Context) time.Time {
 	if m == nil || m.pg == nil {
 		return time.Time{}
 	}
-	var v string
-	err := m.pg.QueryRowContext(ctx, `SELECT COALESCE(MAX(modified_at)::text,'') FROM vuln_cves WHERE source='ghsa'`).Scan(&v)
-	if err != nil || v == "" {
+	var ts sql.NullTime
+	err := m.pg.QueryRowContext(ctx, `SELECT MAX(modified_at) FROM vuln_cves WHERE source='ghsa'`).Scan(&ts)
+	if err != nil || !ts.Valid {
 		return time.Time{}
 	}
-	t, err := time.Parse(time.RFC3339, v)
-	if err != nil {
-		return time.Time{}
-	}
-	return t
+	return ts.Time
 }
 
 // vulnIntelPassLocked is one full pass: CVE/KEV/PoC sync → asset linking →
@@ -453,11 +473,16 @@ func (m *Manager) vulnIntelPassLocked(ctx context.Context) error {
 func (m *Manager) refreshNucleiTemplates(proxyURL string) {
 	// 15 分钟：nuclei-templates depth-1 约 100-200MB，经慢代理 5 分钟必然超时——
 	// 超时杀掉的 clone 留下半成品目录，正是 Kali「0 个模板」事故的根因（v0.3.96）。
-	tplCtx, tplCancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	baseCtx := context.Background()
+	if m != nil && m.lifeCtx != nil {
+		baseCtx = m.lifeCtx
+	}
+	tplCtx, tplCancel := context.WithTimeout(baseCtx, 15*time.Minute)
 	defer tplCancel()
 	if err := vulnintel.EnsureTemplates(tplCtx, m.nucleiDir, proxyURL); err != nil {
 		log.Printf("[vulnintel] nuclei 模板树更新失败: %v", err)
 	}
+	invalidateNucleiTemplatesCache(m.nucleiDir)
 }
 
 // intSetting reads an integer setting with a default.

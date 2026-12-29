@@ -35,11 +35,17 @@ func (s *Server) listenerList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"listeners": out})
 }
 
-// POST /api/listeners — 启动 {"name","port"}。
+// POST /api/listeners — 启动 {"name","port","bind_host","tls","task_id","output_limit"}。
 func (s *Server) listenerStart(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Name string `json:"name"`
-		Port int    `json:"port"`
+		Name        string `json:"name"`
+		BindHost    string `json:"bind_host"`
+		Port        int    `json:"port"`
+		TaskID      int64  `json:"task_id"`
+		OutputLimit int    `json:"output_limit"`
+		TLS         bool   `json:"tls"`
+		TLSCertPEM  string `json:"tls_cert_pem"`
+		TLSKeyPEM   string `json:"tls_key_pem"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -49,7 +55,22 @@ func (s *Server) listenerStart(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, "回连接收器未初始化")
 		return
 	}
-	l, err := s.listeners.Start(strings.TrimSpace(req.Name), req.Port)
+	for _, cp := range s.activeControlPorts() {
+		if cp > 0 && req.Port == cp {
+			writeErr(w, 400, "端口已被控制面占用")
+			return
+		}
+	}
+	l, err := s.listeners.StartWithOptions(listener.StartOptions{
+		Name:        strings.TrimSpace(req.Name),
+		BindHost:    strings.TrimSpace(req.BindHost),
+		Port:        req.Port,
+		TaskID:      req.TaskID,
+		OutputLimit: req.OutputLimit,
+		TLS:         req.TLS,
+		TLSCertPEM:  req.TLSCertPEM,
+		TLSKeyPEM:   req.TLSKeyPEM,
+	})
 	if err != nil {
 		writeErr(w, 400, err.Error())
 		return
@@ -70,6 +91,10 @@ func (s *Server) listenerStart(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/listeners/{name} — 会话快照。
 func (s *Server) listenerSessions(w http.ResponseWriter, r *http.Request) {
+	if s.listeners == nil {
+		writeErr(w, 503, "回连接收器未初始化")
+		return
+	}
 	name := r.PathValue("name")
 	sessions, ok := s.listeners.Get(name)
 	if !ok {
@@ -81,6 +106,10 @@ func (s *Server) listenerSessions(w http.ResponseWriter, r *http.Request) {
 
 // POST /api/listeners/{name}/stop — 停止并返回最终快照。
 func (s *Server) listenerStop(w http.ResponseWriter, r *http.Request) {
+	if s.listeners == nil {
+		writeErr(w, 503, "回连接收器未初始化")
+		return
+	}
 	name := r.PathValue("name")
 	sessions, err := s.listeners.Stop(name)
 	stopRelayTunnel(name) // ssh 中继隧道随监听器拆除（无隧道时为空操作）

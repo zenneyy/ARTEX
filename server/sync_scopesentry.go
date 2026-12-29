@@ -24,10 +24,10 @@ import (
 // 不触发 AskUser 权限弹窗（后台批量同步）。
 
 const (
-	scopeSentryMCPName     = "ScopeSentry"
-	syncMaxPerType         = 100000 // Raised ceiling so large ScopeSentry projects never silently truncate at 5,000
-	syncDefaultPage        = 100
-	settingSSSyncSchedule  = "scopesentry_sync_schedule"
+	scopeSentryMCPName    = "ScopeSentry"
+	syncMaxPerType        = 100000 // Raised ceiling so large ScopeSentry projects never silently truncate at 5,000
+	syncDefaultPage       = 100
+	settingSSSyncSchedule = "scopesentry_sync_schedule"
 )
 
 // findMCPByName returns the MCP server row with the given name, or nil.
@@ -57,7 +57,10 @@ func (s *Server) scopeSentryClient(ctx context.Context) (*mcphttp.Client, error)
 	if m.URL == "" {
 		return nil, fmt.Errorf("数据源 %s 未配置 URL，请先配置", scopeSentryMCPName)
 	}
-	return mcphttp.NewWithOptions(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.ClientOptions{AllowPrivateNetwork: true})
+	return mcphttp.NewWithOptions(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.ClientOptions{
+		AllowPrivateNetwork: true,
+		BlockedPorts:        s.activeControlPorts(),
+	})
 }
 
 // envHasValue reports whether the env/header map has any non-empty value
@@ -104,7 +107,10 @@ func (s *Server) syncSSStatus(w http.ResponseWriter, r *http.Request) {
 	if configured && m.Enabled {
 		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
 		defer cancel()
-		if cl, cerr := mcphttp.NewWithOptions(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.ClientOptions{AllowPrivateNetwork: true}); cerr == nil {
+		if cl, cerr := mcphttp.NewWithOptions(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure, mcphttp.ClientOptions{
+			AllowPrivateNetwork: true,
+			BlockedPorts:        s.activeControlPorts(),
+		}); cerr == nil {
 			if _, terr := cl.Tools(ctx); terr == nil {
 				resp["reachable"] = true
 			}
@@ -256,9 +262,9 @@ func (s *Server) syncSSTasks(w http.ResponseWriter, r *http.Request) {
 // ---------- POST /api/sync/scopesentry/sync ----------
 
 type ssSyncReq struct {
-	Dimension     string   `json:"dimension"`    // "project" | "task"
-	Targets       []string `json:"targets"`      // project ObjectIDs, or task names
-	AssetTypes    []string `json:"asset_types"`  // root_domain | subdomain | app | service | vuln
+	Dimension     string   `json:"dimension"`   // "project" | "task"
+	Targets       []string `json:"targets"`     // project ObjectIDs, or task names
+	AssetTypes    []string `json:"asset_types"` // root_domain | subdomain | app | service | vuln
 	CreateCompany bool     `json:"create_company"`
 	PageSize      int      `json:"page_size"`
 	MaxPerType    int      `json:"max_per_type"` // 0 = default syncMaxPerType (100,000)

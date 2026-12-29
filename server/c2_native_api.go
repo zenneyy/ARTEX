@@ -5,15 +5,17 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	c2native "github.com/Autumn-27/artex/c2/native"
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/listener"
 )
 
 // 原生 C2 管理面。公网 beacon 端点在监听器自己的端口上，不经过 requireAuth；
@@ -46,65 +48,57 @@ func (s *Server) c2CreateListener(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		TaskID   int64  `json:"task_id"`
-		Name     string `json:"name"`
-		Kind     string `json:"kind"`
-		BindHost string `json:"bind_host"`
-		Port     int    `json:"port"`
-		BaseURL  string `json:"base_url"`
+		TaskID         int64             `json:"task_id"`
+		Name           string            `json:"name"`
+		Kind           string            `json:"kind"`
+		BindHost       string            `json:"bind_host"`
+		Port           int               `json:"port"`
+		BaseURL        string            `json:"base_url"`
+		Config         json.RawMessage   `json:"config"`
+		PollSeconds    int               `json:"poll_seconds"`
+		JitterPct      int               `json:"jitter_pct"`
+		TasksPerPoll   int               `json:"tasks_per_poll"`
+		MaxOutputBytes int               `json:"max_output_bytes"`
+		RegisterURI    string            `json:"register_uri"`
+		PollURI        string            `json:"poll_uri"`
+		ResultURI      string            `json:"result_uri"`
+		Headers        map[string]string `json:"headers"`
+		SignHeader     string            `json:"sign_header"`
+		SessionCookie  string            `json:"session_cookie"`
+		EnvelopeField  string            `json:"envelope_field"`
+		ProxyURL       string            `json:"proxy_url"`
+		InsecureTLS    bool              `json:"insecure_tls"`
+		TLSCertPEM     string            `json:"tls_cert_pem"`
+		TLSKeyPEM      string            `json:"tls_key_pem"`
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, "请求格式错误")
 		return
 	}
-	if req.TaskID <= 0 {
-		writeErr(w, 400, "task_id 必填")
-		return
-	}
-	var exists bool
-	if err := s.m.pg.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, req.TaskID).Scan(&exists); err != nil || !exists {
-		writeErr(w, 400, "任务不存在或已删除")
-		return
-	}
-	kind := strings.ToLower(strings.TrimSpace(req.Kind))
-	if kind == "" {
-		kind = "http"
-	}
-	if kind != "http" {
-		writeErr(w, 400, "v1 仅支持 kind=http（TCP 反向监听器下一阶段开放）")
-		return
-	}
-	if req.Port < 1024 || req.Port > 65535 {
-		writeErr(w, 400, "端口必须在 1024-65535 之间")
-		return
-	}
-	bind := strings.TrimSpace(req.BindHost)
-	if bind == "" {
-		bind = "127.0.0.1"
-	}
-	if !strings.HasPrefix(req.BaseURL, "http://") && !strings.HasPrefix(req.BaseURL, "https://") {
-		writeErr(w, 400, "base_url 必须是 http(s) 绝对地址（植入体回连用）")
-		return
-	}
-	if u, err := url.Parse(req.BaseURL); err != nil || u.Host == "" {
-		writeErr(w, 400, "base_url 非法")
-		return
-	}
-	name := strings.TrimSpace(req.Name)
-	if name == "" {
-		name = "c2-" + strconv.FormatInt(time.Now().Unix()%100000, 10)
-	}
-	row := &db.C2Listener{TaskID: req.TaskID, Name: name, Kind: kind, BindHost: bind,
-		Port: req.Port, PathToken: c2RandHex(16), BaseURL: strings.TrimRight(req.BaseURL, "/"),
-		Status: "stopped", Config: []byte("{}")}
-	if err := s.m.pg.CreateC2Listener(row); err != nil {
-		writeInternalError(w, "api", err)
-		return
-	}
-	if err := s.c2native.StartHTTP(r.Context(), row.ID); err != nil {
-		_ = s.m.pg.SetC2ListenerStatus(row.ID, "error")
-		_ = s.m.pg.AppendC2Event(db.C2Event{ListenerID: row.ID, Level: "error", Category: "listener", Message: err.Error()})
-		writeErr(w, http.StatusConflict, "监听器已创建但启动失败: "+err.Error())
+	cfgBytes := mergeC2ListenerConfigJSON(req.Config, c2native.ListenerConfig{
+		PollSeconds:    req.PollSeconds,
+		JitterPct:      req.JitterPct,
+		TasksPerPoll:   req.TasksPerPoll,
+		MaxOutputBytes: req.MaxOutputBytes,
+		RegisterURI:    req.RegisterURI,
+		PollURI:        req.PollURI,
+		ResultURI:      req.ResultURI,
+		Headers:        req.Headers,
+		SignHeader:     req.SignHeader,
+		SessionCookie:  req.SessionCookie,
+		EnvelopeField:  req.EnvelopeField,
+		ProxyURL:       req.ProxyURL,
+		InsecureTLS:    req.InsecureTLS,
+		TLSCertPEM:     req.TLSCertPEM,
+		TLSKeyPEM:      req.TLSKeyPEM,
+	})
+	row, err := s.createC2ListenerWithConfig(r.Context(), req.TaskID, req.Name, req.BindHost, req.BaseURL, req.Kind, req.Port, cfgBytes)
+	if err != nil {
+		if strings.Contains(err.Error(), "启动失败") {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeErr(w, 400, err.Error())
 		return
 	}
 	row.Status = "running"
@@ -126,7 +120,7 @@ func (s *Server) c2StartListener(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "监听器不存在")
 		return
 	}
-	if err := s.c2native.StartHTTP(r.Context(), id); err != nil {
+	if err := s.startC2ListenerRow(r.Context(), l); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -148,7 +142,7 @@ func (s *Server) c2StopListener(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "监听器不存在")
 		return
 	}
-	if err := s.c2native.StopHTTP(r.Context(), id); err != nil {
+	if err := s.stopC2ListenerRow(r.Context(), l); err != nil {
 		writeInternalError(w, "api", err)
 		return
 	}
@@ -166,9 +160,14 @@ func (s *Server) c2DeleteListener(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "监听器不存在")
 		return
 	}
-	if s.c2native != nil {
+	if strings.EqualFold(l.Kind, "tcp") {
+		if s.listeners != nil {
+			_, _ = s.listeners.Stop(c2TCPListenerName(l.ID, l.Name))
+		}
+	} else if s.c2native != nil {
 		_ = s.c2native.StopHTTP(r.Context(), id)
 	}
+	stopRelayTunnel(c2RelayTunnelName(id))
 	if err := s.m.pg.RevokeC2Payloads(id); err != nil {
 		writeInternalError(w, "api", err)
 		return
@@ -195,18 +194,75 @@ func (s *Server) c2GeneratePayload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		OS         string `json:"os"`
-		Format     string `json:"format"`
-		TTLMinutes int    `json:"ttl_minutes"`
+		OS          string `json:"os"`
+		Format      string `json:"format"`
+		TTLMinutes  int    `json:"ttl_minutes"`
+		PollSeconds int    `json:"poll_seconds"`
+		JitterPct   *int   `json:"jitter_pct"`
 	}
 	_ = decode(r, &req)
-	out, err := s.generateC2Payload(r.Context(), l, req.OS, req.Format, req.TTLMinutes, "admin")
+	out, err := s.generateC2PayloadWithOpts(r.Context(), l, req.OS, req.Format, req.TTLMinutes, req.PollSeconds, req.JitterPct, "admin")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, 200, out)
 }
+
+func mergeC2ListenerConfigJSON(raw json.RawMessage, over c2native.ListenerConfig) json.RawMessage {
+	merged := map[string]any{}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &merged)
+	}
+	setIfPos := func(k string, v int) {
+		if v > 0 {
+			merged[k] = v
+		}
+	}
+	setIfStr := func(k, v string) {
+		if strings.TrimSpace(v) != "" {
+			merged[k] = strings.TrimSpace(v)
+		}
+	}
+	setIfPos("poll_seconds", over.PollSeconds)
+	if over.JitterPct > 0 {
+		merged["jitter_pct"] = over.JitterPct
+	}
+	setIfPos("tasks_per_poll", over.TasksPerPoll)
+	setIfPos("max_output_bytes", over.MaxOutputBytes)
+	setIfStr("register_uri", over.RegisterURI)
+	setIfStr("poll_uri", over.PollURI)
+	setIfStr("result_uri", over.ResultURI)
+	if len(over.Headers) > 0 {
+		merged["headers"] = over.Headers
+	}
+	setIfStr("sign_header", over.SignHeader)
+	setIfStr("session_cookie", over.SessionCookie)
+	setIfStr("envelope_field", over.EnvelopeField)
+	setIfStr("proxy_url", over.ProxyURL)
+	if over.InsecureTLS {
+		merged["insecure_tls"] = true
+	}
+	setIfStr("tls_cert_pem", over.TLSCertPEM)
+	setIfStr("tls_key_pem", over.TLSKeyPEM)
+	b, err := json.Marshal(merged)
+	if err != nil || len(b) == 0 {
+		return json.RawMessage("{}")
+	}
+	return b
+}
+
+func c2TCPListenerName(id int64, name string) string {
+	_ = name
+	return fmt.Sprintf("c2n-tcp-%d", id)
+}
+
+func c2RelayTunnelName(id int64) string {
+	return fmt.Sprintf("c2-%d", id)
+}
+
+// Keep unused listener import satisfied when compiling independently.
+var _ = listener.MinPort
 
 func (s *Server) c2ListSessions(w http.ResponseWriter, r *http.Request) {
 	taskID, _ := strconv.ParseInt(r.URL.Query().Get("task_id"), 10, 64)

@@ -113,11 +113,12 @@ func (s *Server) pgSaveAgentEffortOverride(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		s.invalidateProfileAgents()
+		InvalidateAssemblySnapshot()
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if !db.ValidReasoningEffort(effort) {
-		writeErr(w, 400, "reasoning_effort 只能是 low / medium / high / xhigh / max（空值表示清除覆盖）")
+		writeErr(w, 400, "reasoning_effort 须为不含空白字符的非空字符串（不超过 32 字符，常见值 low / medium / high / xhigh / max；空值表示清除覆盖）")
 		return
 	}
 	if p, err := pg.ProfileByID(id); err != nil || p == nil {
@@ -137,6 +138,7 @@ func (s *Server) pgSaveAgentEffortOverride(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	s.invalidateProfileAgents()
+	InvalidateAssemblySnapshot()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -163,6 +165,7 @@ func (s *Server) pgDeleteAgentEffortOverride(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.invalidateProfileAgents()
+	InvalidateAssemblySnapshot()
 	w.WriteHeader(http.StatusNoContent)
 }
 

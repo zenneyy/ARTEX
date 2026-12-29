@@ -57,6 +57,7 @@ func TestPhase4_CORSAndSecurityHeaders(t *testing.T) {
 	tlsHSTS.Store(true)
 	defer tlsHSTS.Store(oldHSTS)
 	t.Setenv("ARTEX_TRUST_PROXY", "1")
+	t.Setenv("ARTEX_TRUSTED_PROXY_CIDRS", "192.0.2.0/24")
 	wTrusted := httptest.NewRecorder()
 	handler.ServeHTTP(wTrusted, reqEvil)
 	if !strings.Contains(wTrusted.Header().Get("Strict-Transport-Security"), "max-age=") {
@@ -145,11 +146,11 @@ func TestPhase4_RateLimiter_Cookies_SSETicket_And_SecurityAudit(t *testing.T) {
 		t.Fatalf("expected 200 on first SSE ticket use, got %d (%s)", wSSE.Code, wSSE.Body.String())
 	}
 
-	// EventSource auto-reconnect within TTL succeeds cleanly.
+	// Reusing a consumed SSE ticket must be rejected (strictly single-use).
 	wReuse := httptest.NewRecorder()
 	protected.ServeHTTP(wReuse, httptest.NewRequest("GET", "/api/logs/stream?ticket="+ticketResp.Ticket, nil))
-	if wReuse.Code != 200 {
-		t.Fatalf("expected 200 on EventSource reconnect within TTL, got %d", wReuse.Code)
+	if wReuse.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on SSE ticket reuse, got %d", wReuse.Code)
 	}
 
 	// Expired ticket is rejected with 401.

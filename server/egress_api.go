@@ -111,6 +111,8 @@ func (s *Server) createSSHProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "需要 secret 或 credential_id")
 		return
 	}
+	s.sshMu.Lock()
+	defer s.sshMu.Unlock()
 	rows := s.loadSSHProviders()
 	var maxID int64
 	for _, x := range rows {
@@ -140,6 +142,8 @@ func (s *Server) deleteSSHProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "id 非法")
 		return
 	}
+	s.sshMu.Lock()
+	defer s.sshMu.Unlock()
 	var removed sshProviderRow
 	socksAddr := ""
 	if s.egress != nil {
@@ -257,6 +261,8 @@ func (s *Server) useSSHProvider(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "id 非法")
 		return
 	}
+	s.sshMu.Lock()
+	defer s.sshMu.Unlock()
 	addr, _, ok := s.egress.Status(id)
 	if !ok {
 		writeErr(w, 400, "跳板尚未启动")

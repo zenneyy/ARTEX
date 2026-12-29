@@ -108,7 +108,7 @@ func detectLocalProxyCandidates(ctx context.Context, pg interface {
 			url := fmt.Sprintf("http://127.0.0.1:%d", port)
 			c := localProxyCandidate{URL: url, Port: port, Source: "clash-port"}
 			// 先做 TCP 预检，避免对关闭端口跑完整 HTTP 超时。
-			conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 500*time.Millisecond)
+			conn, err := (&net.Dialer{Timeout: 500 * time.Millisecond}).DialContext(ctx, "tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 			if err != nil {
 				c.Error = "端口未监听: " + err.Error()
 				cands[idx] = c
@@ -180,16 +180,18 @@ func addLocalCandidates(st *proxyPoolState, cands []localProxyCandidate, source 
 
 // applyDetectedLocalProxies 是 detect + add + save + apply 的组合，API 与自动接管共用。
 func (s *Server) applyDetectedLocalProxies(ctx context.Context, cands []localProxyCandidate) (int, error) {
+	prev := s.loadProxyPool()
 	st := s.loadProxyPool()
 	added := addLocalCandidates(st, cands, "")
 	if added == 0 {
 		return 0, nil
 	}
-	if err := s.applyProxyPool(*st); err != nil {
+	if err := s.saveProxyPool(*st); err != nil {
 		return 0, err
 	}
-	if err := s.saveProxyPool(*st); err != nil {
-		return added, err
+	if err := s.applyProxyPool(*st); err != nil {
+		_ = s.saveProxyPool(*prev)
+		return 0, err
 	}
 	// 只清除本次验活通过的条目，避免把用户池里其他死条目的熔断状态一起复活。
 	if s.m != nil && s.m.traffic != nil {
@@ -231,15 +233,17 @@ func autoDetectLocalProxyForManager(ctx context.Context, m *Manager) {
 			}
 		}
 	}
+	prev := loadProxyPoolState(m.pg)
 	cands := detectLocalProxyCandidates(ctx, m.pg, extra, "")
 	added := addLocalCandidates(st, cands, "")
 	if added == 0 {
 		return
 	}
-	if err := m.traffic.SetProxyPool(st.Entries, st.Strategy); err != nil {
+	if err := saveProxyPoolState(m.pg, *st); err != nil {
 		return
 	}
-	if err := saveProxyPoolState(m.pg, *st); err != nil {
+	if err := m.traffic.SetProxyPool(st.Entries, st.Strategy); err != nil {
+		_ = saveProxyPoolState(m.pg, *prev)
 		return
 	}
 	for _, c := range cands {

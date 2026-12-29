@@ -80,6 +80,10 @@ func FetchVerifiedZip(ctx context.Context, c *http.Client, rel *Release, mirrors
 // 按基名匹配而不是拼完整路径：包内目录名带版本号，拼错一个字符就整个失败；
 // 按基名找更耐改，也不会被包内多余的层级影响。
 func ExtractMember(zipPath, baseName, dst string) error {
+	return extractMemberFromZip(zipPath, baseName, dst)
+}
+
+func extractMemberFromZip(zipPath, baseName, dst string) error {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return fmt.Errorf("打开发布包: %w", err)
@@ -94,25 +98,42 @@ func ExtractMember(zipPath, baseName, dst string) error {
 		if err != nil {
 			return fmt.Errorf("读取 %s: %w", entry.Name, err)
 		}
-		defer rc.Close()
 
 		f, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o755)
 		if err != nil {
+			_ = rc.Close()
 			return fmt.Errorf("写出 %s: %w", baseName, err)
 		}
-		defer f.Close()
 
-		n, err := io.Copy(f, io.LimitReader(rc, maxBinarySize+1))
-		if err != nil {
-			return fmt.Errorf("解压 %s: %w", entry.Name, err)
+		n, copyErr := io.Copy(f, io.LimitReader(rc, maxBinarySize+1))
+		_ = rc.Close()
+		var syncErr error
+		if copyErr == nil && n > 0 && n <= maxBinarySize {
+			syncErr = f.Sync()
+		}
+		closeErr := f.Close()
+
+		if copyErr != nil {
+			_ = os.Remove(dst)
+			return fmt.Errorf("解压 %s: %w", entry.Name, copyErr)
 		}
 		if n > maxBinarySize {
+			_ = os.Remove(dst)
 			return fmt.Errorf("发布包内的 %s 超过 %s，拒绝解压", baseName, humanSize(maxBinarySize))
 		}
 		if n == 0 {
+			_ = os.Remove(dst)
 			return fmt.Errorf("发布包内的 %s 是空文件", baseName)
 		}
-		return f.Sync()
+		if syncErr != nil {
+			_ = os.Remove(dst)
+			return fmt.Errorf("落盘 %s: %w", baseName, syncErr)
+		}
+		if closeErr != nil {
+			_ = os.Remove(dst)
+			return fmt.Errorf("关闭 %s: %w", baseName, closeErr)
+		}
+		return nil
 	}
 	return fmt.Errorf("发布包里没有找到 %s", baseName)
 }

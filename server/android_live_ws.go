@@ -52,7 +52,23 @@ var reAndroidDisplaySize = regexp.MustCompile(`(\d{3,4})x(\d{3,4})`)
 func (s *Server) androidLabWS(w http.ResponseWriter, r *http.Request) {
 	var taskID int64
 	if raw := strings.TrimSpace(r.URL.Query().Get("task_id")); raw != "" {
-		taskID, _ = strconv.ParseInt(raw, 10, 64)
+		tid, perr := strconv.ParseInt(raw, 10, 64)
+		if perr != nil || tid <= 0 {
+			writeErr(w, 400, "invalid task_id")
+			return
+		}
+		if s != nil && s.m != nil && s.m.pg != nil {
+			t, err := s.m.pg.GetTask(tid)
+			if err != nil {
+				writeErr(w, 500, err.Error())
+				return
+			}
+			if t == nil {
+				writeErr(w, 404, "task not found")
+				return
+			}
+		}
+		taskID = tid
 	}
 	s.serveAndroidLabWS(w, r, taskID)
 }
@@ -164,10 +180,10 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 					st = "vuln_signal"
 				}
 				_ = sendJSON(map[string]any{
-					"type": "logcat",
-					"line": line,
+					"type":   "logcat",
+					"line":   line,
 					"status": st,
-					"ts":   time.Now().Unix(),
+					"ts":     time.Now().Unix(),
 				})
 			}
 		}()
@@ -363,16 +379,37 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 				continue
 			}
 			cfg := agent.CurrentAndroidLabConfig()
+			clampCoord := func(v, maxVal int) int {
+				if v < 0 {
+					return 0
+				}
+				if maxVal > 0 && v > maxVal {
+					return maxVal
+				}
+				if v > 10000 {
+					return 10000
+				}
+				return v
+			}
+			stateMu.Lock()
+			maxW, maxH := dispW, dispH
+			stateMu.Unlock()
 			switch cmd {
 			case "tap":
-				_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "input", "tap", strconv.Itoa(in.X), strconv.Itoa(in.Y))
+				x := clampCoord(in.X, maxW)
+				y := clampCoord(in.Y, maxH)
+				_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "input", "tap", strconv.Itoa(x), strconv.Itoa(y))
 			case "swipe":
 				dur := in.DurMs
 				if dur < 50 || dur > 2000 {
 					dur = 300
 				}
+				x1 := clampCoord(in.X, maxW)
+				y1 := clampCoord(in.Y, maxH)
+				x2 := clampCoord(in.X2, maxW)
+				y2 := clampCoord(in.Y2, maxH)
 				_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "input", "swipe",
-					strconv.Itoa(in.X), strconv.Itoa(in.Y), strconv.Itoa(in.X2), strconv.Itoa(in.Y2), strconv.Itoa(dur))
+					strconv.Itoa(x1), strconv.Itoa(y1), strconv.Itoa(x2), strconv.Itoa(y2), strconv.Itoa(dur))
 			case "keyevent":
 				kc, ok := allowedAndroidKeyEvents[strings.ToUpper(strings.TrimSpace(in.KeyCode))]
 				if ok {

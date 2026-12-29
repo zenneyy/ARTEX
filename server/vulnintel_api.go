@@ -11,10 +11,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
@@ -25,12 +27,12 @@ import (
 
 // 情报配置（对外脱敏：key/token 只回 set 布尔与尾号）。
 type vulnintelConfigDTO struct {
-	Enabled        bool   `json:"enabled"`
-	NvdAPIKey      string `json:"nvd_api_key"` // 写入用；读取时为掩码
-	NvdKeySet      bool   `json:"nvd_key_set"`
-	GitHubToken    string `json:"github_token"` // 写入用；读取时为掩码
-	GitHubSet      bool   `json:"github_token_set"`
-	Proxy          string `json:"proxy"`
+	Enabled            bool   `json:"enabled"`
+	NvdAPIKey          string `json:"nvd_api_key"` // 写入用；读取时为掩码
+	NvdKeySet          bool   `json:"nvd_key_set"`
+	GitHubToken        string `json:"github_token"` // 写入用；读取时为掩码
+	GitHubSet          bool   `json:"github_token_set"`
+	Proxy              string `json:"proxy"`
 	PocEnabled         bool   `json:"poc_enabled"`
 	EPSSEnabled        bool   `json:"epss_enabled"`
 	FastLaneEnabled    bool   `json:"fast_lane_enabled"`
@@ -94,9 +96,11 @@ func (s *Server) vulnintelStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.vulnintelConfigForWrite()
-	// 读取路径只回掩码，明文永远不进响应体。
+	// 读取路径只回掩码，明文与代理凭据永远不进响应体。
 	cfg.NvdAPIKey = maskSecret(cfg.NvdAPIKey)
 	cfg.GitHubToken = maskSecret(cfg.GitHubToken)
+	cfg.Proxy = maskProxyURL(cfg.Proxy)
+	cfg.MaintenanceURL = maskProxyURL(cfg.MaintenanceURL)
 	cfg.NvdKeySet = settingString(pg, settingNvdApiKey) != ""
 	cfg.GitHubSet = settingString(pg, settingVulnIntelGitHubToken) != ""
 	st["config"] = cfg
@@ -121,6 +125,22 @@ func maskSecret(v string) string {
 	return "••••••••" + v[len(v)-4:]
 }
 
+func isMaskedSecretInput(v string) bool {
+	v = strings.TrimSpace(v)
+	return v == "****" || strings.HasPrefix(v, "••••••••")
+}
+
+func isMaskedProxyInput(v string) bool {
+	u, err := url.Parse(strings.TrimSpace(v))
+	if err != nil || u.User == nil {
+		return false
+	}
+	pw, hasPw := u.User.Password()
+	user := u.User.Username()
+	return user == "***" || user == "****" || strings.HasPrefix(user, "••••") ||
+		(hasPw && (pw == "***" || pw == "****" || strings.HasPrefix(pw, "••••")))
+}
+
 // nucleiTemplateStats reports the local template tree at a glance: 是否已克隆、
 // yaml 模板数、最近一次 git 更新时间。用户判断"模板不可用"到底是没拉下来还是
 // 拉下来了但过期。
@@ -133,6 +153,43 @@ type nucleiTemplatesDTO struct {
 	Hint      string `json:"hint"`
 }
 
+type nucleiCacheEntry struct {
+	dto       nucleiTemplatesDTO
+	dirMod    time.Time
+	gitMod    time.Time
+	checkedAt time.Time
+}
+
+const nucleiStatusCacheTTL = 60 * time.Second
+
+var (
+	nucleiStatusMu    sync.Mutex
+	nucleiStatusCache = map[string]nucleiCacheEntry{}
+)
+
+func invalidateNucleiTemplatesCache(dir string) {
+	nucleiStatusMu.Lock()
+	if dir == "" {
+		clear(nucleiStatusCache)
+	} else {
+		delete(nucleiStatusCache, dir)
+	}
+	nucleiStatusMu.Unlock()
+}
+
+func latestNucleiGitModTime(dir string) (bool, time.Time) {
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err != nil {
+		return false, time.Time{}
+	}
+	if fi, err := os.Stat(filepath.Join(dir, ".git", "FETCH_HEAD")); err == nil {
+		return true, fi.ModTime()
+	}
+	if fi, err := os.Stat(filepath.Join(dir, ".git", "index")); err == nil {
+		return true, fi.ModTime()
+	}
+	return true, time.Time{}
+}
+
 func nucleiTemplatesStatus(dir string) nucleiTemplatesDTO {
 	out := nucleiTemplatesDTO{Dir: dir}
 	if dir == "" {
@@ -141,12 +198,26 @@ func nucleiTemplatesStatus(dir string) nucleiTemplatesDTO {
 	}
 	info, err := os.Stat(dir)
 	if err != nil || !info.IsDir() {
+		invalidateNucleiTemplatesCache(dir)
 		out.Hint = "模板树尚未克隆：点上方「立即同步」拉取（失败时看同步日志里的代理问题）"
 		return out
 	}
+	isGit, gitMod := latestNucleiGitModTime(dir)
+	dirMod := info.ModTime()
+
+	nucleiStatusMu.Lock()
+	if cached, ok := nucleiStatusCache[dir]; ok &&
+		time.Since(cached.checkedAt) < nucleiStatusCacheTTL &&
+		cached.dirMod.Equal(dirMod) &&
+		cached.gitMod.Equal(gitMod) {
+		dto := cached.dto
+		nucleiStatusMu.Unlock()
+		return dto
+	}
+	nucleiStatusMu.Unlock()
+
 	out.Exists = true
-	_, err = os.Stat(filepath.Join(dir, ".git"))
-	out.IsGit = err == nil
+	out.IsGit = isGit
 	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -156,18 +227,26 @@ func nucleiTemplatesStatus(dir string) nucleiTemplatesDTO {
 		}
 		return nil
 	})
-	if out.IsGit {
-		if fi, err := os.Stat(filepath.Join(dir, ".git", "FETCH_HEAD")); err == nil {
-			out.UpdatedAt = fi.ModTime().Format(time.RFC3339)
-		} else if fi, err := os.Stat(filepath.Join(dir, ".git", "index")); err == nil {
-			out.UpdatedAt = fi.ModTime().Format(time.RFC3339)
-		}
+	if isGit && !gitMod.IsZero() {
+		out.UpdatedAt = gitMod.Format(time.RFC3339)
 	}
 	if out.Templates == 0 {
 		out.Hint = "目录存在但没有 yaml 模板——克隆未完成或被中断，删除该目录后点「立即同步」重来"
 	} else {
 		out.Hint = fmt.Sprintf("已就绪：%d 个模板", out.Templates)
 	}
+
+	nucleiStatusMu.Lock()
+	if len(nucleiStatusCache) >= 32 {
+		clear(nucleiStatusCache)
+	}
+	nucleiStatusCache[dir] = nucleiCacheEntry{
+		dto:       out,
+		dirMod:    dirMod,
+		gitMod:    gitMod,
+		checkedAt: time.Now(),
+	}
+	nucleiStatusMu.Unlock()
 	return out
 }
 
@@ -178,10 +257,10 @@ func (s *Server) vulnintelSaveConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Enabled       *bool   `json:"enabled"`
-		NvdAPIKey     *string `json:"nvd_api_key"`
-		GitHubToken   *string `json:"github_token"`
-		Proxy         *string `json:"proxy"`
+		Enabled            *bool   `json:"enabled"`
+		NvdAPIKey          *string `json:"nvd_api_key"`
+		GitHubToken        *string `json:"github_token"`
+		Proxy              *string `json:"proxy"`
 		PocEnabled         *bool   `json:"poc_enabled"`
 		EPSSEnabled        *bool   `json:"epss_enabled"`
 		FastLaneEnabled    *bool   `json:"fast_lane_enabled"`
@@ -200,7 +279,7 @@ func (s *Server) vulnintelSaveConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// 凭据：省略字段 = 不改；传 "-" = 清除；其它 = 覆盖。
+	// 凭据：省略字段或传回掩码 = 不改；传 "-" = 清除；其它 = 覆盖。
 	setSecret := func(key string, val *string) error {
 		if val == nil {
 			return nil
@@ -209,8 +288,8 @@ func (s *Server) vulnintelSaveConfig(w http.ResponseWriter, r *http.Request) {
 		if v == "-" {
 			return pg.SetSetting(key, "")
 		}
-		if v == "" {
-			return nil // 留空 = 保持当前值,避免前端清空输入框就丢凭据
+		if v == "" || isMaskedSecretInput(v) {
+			return nil // 留空或回传掩码 = 保持当前值,避免前端保存时把掩码写进库
 		}
 		config.RegisterSecret(v)
 		sealed, err := pgdb.SealSecret(v)
@@ -229,23 +308,32 @@ func (s *Server) vulnintelSaveConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Proxy != nil {
 		p := strings.TrimSpace(*req.Proxy)
-		storedProxy := p
-		if p != "" {
-			if _, err := traffic.ValidateProxyURL(p); err != nil {
-				writeErr(w, 400, err.Error())
+		existingProxy := strings.TrimSpace(settingString(pg, settingVulnIntelProxy))
+		if p != "" && (p == maskProxyURL(existingProxy) || isMaskedProxyInput(p)) {
+			if p != maskProxyURL(existingProxy) {
+				writeErr(w, 400, "代理地址包含掩码占位符，请重新输入完整代理 URL")
 				return
 			}
-			config.RegisterSecret(p)
-			sealedProxy, err := pgdb.SealSecret(p)
-			if err != nil {
+			// 回传掩码且与当前代理一致：保持原值不变
+		} else {
+			storedProxy := p
+			if p != "" {
+				if _, err := traffic.ValidateProxyURL(p); err != nil {
+					writeErr(w, 400, err.Error())
+					return
+				}
+				config.RegisterSecret(p)
+				sealedProxy, err := pgdb.SealSecret(p)
+				if err != nil {
+					writeErr(w, 500, err.Error())
+					return
+				}
+				storedProxy = sealedProxy
+			}
+			if err := pg.SetSetting(settingVulnIntelProxy, storedProxy); err != nil {
 				writeErr(w, 500, err.Error())
 				return
 			}
-			storedProxy = sealedProxy
-		}
-		if err := pg.SetSetting(settingVulnIntelProxy, storedProxy); err != nil {
-			writeErr(w, 500, err.Error())
-			return
 		}
 	}
 	if req.PocEnabled != nil {
@@ -398,7 +486,7 @@ func (s *Server) vulnintelProbe(w http.ResponseWriter, r *http.Request) {
 	results = append(results, probeURL(r.Context(), client.HTTP, "nuclei_templates", tplTarget, proxy))
 
 	writeJSON(w, 200, map[string]any{
-		"proxy":     proxy,
+		"proxy":     maskProxyURL(proxy),
 		"effective": proxy == "",
 		"results":   results,
 	})
@@ -409,7 +497,7 @@ func (s *Server) vulnintelProbe(w http.ResponseWriter, r *http.Request) {
 const defaultEPSSProbeURL = "https://epss.empiricalsecurity.com/epss_scores-current.csv.gz"
 
 func probeURL(ctx context.Context, hc *http.Client, source, target, proxy string) probeResult {
-	res := probeResult{Source: source, Target: target, ProxyUsed: proxy}
+	res := probeResult{Source: source, Target: target, ProxyUsed: maskProxyURL(proxy)}
 	if hc == nil {
 		hc = &http.Client{Timeout: 10 * time.Second}
 	}

@@ -23,7 +23,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/vault"
 )
 
@@ -188,6 +191,11 @@ func (s *Server) createWebshell(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "url 必须是 http(s) 绝对地址")
 		return
 	}
+	if err := s.validateWebshellTargetURL(r.Context(), req.TaskID, req.URL); err != nil {
+		guard.RecordSecurityEvent("ssrf", "high", fmt.Sprintf("rejected create webshell url=%q task=%d err=%v", req.URL, req.TaskID, err))
+		writeErr(w, 400, err.Error())
+		return
+	}
 	tpl := strings.TrimSpace(req.BodyTemplate)
 	method := strings.ToUpper(strings.TrimSpace(req.Method))
 	if method == "" {
@@ -319,26 +327,74 @@ func (s *Server) execWebshell(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) validateWebshellTargetURL(ctx context.Context, taskID int64, rawURL string) error {
+	cleanURL := strings.NewReplacer("{cmd}", "1", "{b64}", "MQ==").Replace(strings.TrimSpace(rawURL))
+	pol := agent.TaskScopedBountyPolicy(taskID)
+	opts := sandbox.SSRFOptions{
+		BlockPrivate:                 false,
+		RespectInternalTargetsConfig: true,
+		BlockedPorts:                 s.activeControlPorts(),
+	}
+	if taskID > 0 && s.m != nil && s.m.pg != nil {
+		if prof, found, _ := s.m.pg.GetTaskProgramProfile(strconv.FormatInt(taskID, 10)); found && prof != nil {
+			if u, err := url.Parse(cleanURL); err == nil {
+				if perr := agent.CheckProgramEgressProfile(u.Hostname(), prof, time.Now()); perr != nil {
+					return perr
+				}
+			}
+			opts.BlockPrivate = !config.AllowInternalTargets() && !pol.AllowPrivateLab
+		}
+	}
+	if err := sandbox.ValidateExternalURLWithOptions(ctx, cleanURL, opts); err != nil {
+		return fmt.Errorf("webshell url 安全校验失败: %w", err)
+	}
+	if taskID > 0 {
+		if ok, reason := agent.ValidateTaskTargetURL(taskID, cleanURL); !ok {
+			return fmt.Errorf("webshell url 超出任务授权范围: %s", reason)
+		}
+	}
+	return nil
+}
+
 // webshellHTTPClient builds the outbound client for shell traffic. 走 Manager 的
 // 统一出口（录制代理 → 池 → 全局 → 直连），交互进流量库作为证据。
 // 目标常见自签证书 / 只有 IP 没有 SAN 的证书，严格校验会让所有命令执行直接失败
 // （x509: doesn't contain any IP SANs）；目标已拿下，证书链不是这条链路的信任边界。
-func (s *Server) webshellHTTPClient(timeout time.Duration) *http.Client {
-	tr := proxyTransport(s.m.ProxyAddr(), s.m.ProxyCACert())
-	if tr == nil {
-		tr = &http.Transport{}
-	}
+func (s *Server) webshellHTTPClient(timeout time.Duration) (*http.Client, func()) {
+	tr, ephemeral := proxyTransportWithFlag(s.m.ProxyAddr(), s.m.ProxyCACert())
+	tr = tr.Clone()
 	if tr.TLSClientConfig == nil {
 		tr.TLSClientConfig = &tls.Config{}
 	}
 	tr.TLSClientConfig.InsecureSkipVerify = true
-	return &http.Client{Transport: tr, Timeout: timeout}
+	cleanup := func() {
+		if ephemeral {
+			tr.CloseIdleConnections()
+		}
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			return sandbox.ValidateExternalURLWithOptions(req.Context(), req.URL.String(), sandbox.SSRFOptions{
+				BlockPrivate:                 false,
+				RespectInternalTargetsConfig: true,
+				BlockedPorts:                 s.activeControlPorts(),
+			})
+		},
+	}, cleanup
 }
 
 // execWebshellCommand 是页面手工执行与探活共用的发送/审计链路。
 func (s *Server) execWebshellCommand(ctx context.Context, x *webshellRow, credID int64, command, actor string) (int, string, error) {
 	if s.vault == nil {
 		return 0, "", errors.New("凭据保险库未初始化")
+	}
+	if err := s.validateWebshellTargetURL(ctx, x.TaskID, x.URL); err != nil {
+		return 0, "", err
 	}
 	tpl := ""
 	if credID > 0 {
@@ -373,7 +429,8 @@ func (s *Server) execWebshellCommand(ctx context.Context, x *webshellRow, credID
 		return 0, "", err
 	}
 	hr.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	client := s.webshellHTTPClient(30 * time.Second)
+	client, cleanupClient := s.webshellHTTPClient(30 * time.Second)
+	defer cleanupClient()
 	resp, err := client.Do(hr)
 	if err != nil {
 		return 0, "", fmt.Errorf("请求失败: %w", err)

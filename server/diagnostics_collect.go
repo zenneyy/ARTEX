@@ -1,18 +1,50 @@
 package server
 
 import (
+	"context"
 	"fmt"
+	"net/url"
 	"runtime"
+	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/traffic"
 )
 
+func safeMaskProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Scheme != "" && u.Host != "" {
+		if u.User != nil {
+			u.User = url.User("***")
+		}
+		return config.RedactSecrets(u.String())
+	}
+	masked := config.RedactSecrets(trimmed)
+	if at := strings.IndexByte(masked, '@'); at >= 0 {
+		if schemeIdx := strings.Index(masked[:at], "://"); schemeIdx >= 0 {
+			return masked[:schemeIdx+3] + "***@" + masked[at+1:]
+		}
+		return "***@" + masked[at+1:]
+	}
+	return masked
+}
+
 // diagQuery 执行一条只读查询并把结果转成 []map[string]any（列名 → 值）。
 // 统一把 []byte 转 string、time.Time 转 RFC3339，避免 JSON 里出现 base64。
 func diagQuery(pg *db.DB, q string, args ...any) ([]map[string]any, error) {
-	rows, err := pg.Query(q, args...)
+	return diagQueryCtx(context.Background(), pg, q, args...)
+}
+
+func diagQueryCtx(ctx context.Context, pg *db.DB, q string, args ...any) ([]map[string]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := pg.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -49,9 +81,11 @@ func diagQuery(pg *db.DB, q string, args ...any) ([]map[string]any, error) {
 	return out, rows.Err()
 }
 
-// diagSettings 复制 settingsPayload。v0.8：诊断包不再做代理 URL 掩码/日志脱敏，
-// 导出即全量（用户明确要求全量诊断）；认证/凭据加密仍由平台安全底座保证。
+// diagSettings 复制 settingsPayload 并对所有代理 URL 凭据掩码。
 func (s *Server) diagSettings() map[string]any {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return map[string]any{}
+	}
 	raw := s.settingsPayload()
 	out := make(map[string]any, len(raw)+1)
 	for k, v := range raw {
@@ -60,8 +94,11 @@ func (s *Server) diagSettings() map[string]any {
 	// 代理 URL 可能带 user:pass；诊断包会被用户转发给开发，平台自身凭据必须掩码。
 	for _, k := range []string{"global_proxy", "web_search_proxy", "install_proxy", "update_proxy", "update_proxy_effective"} {
 		if v, ok := out[k].(string); ok && v != "" {
-			out[k] = maskProxyURL(v)
+			out[k] = safeMaskProxyURL(v)
 		}
+	}
+	if v, ok := out["update_mirrors"].(string); ok && v != "" {
+		out["update_mirrors"] = safeMaskProxyURL(v)
 	}
 	out["proxypool_allow_socks5"] = s.socks5Allowed()
 	return out
@@ -69,6 +106,10 @@ func (s *Server) diagSettings() map[string]any {
 
 // diagMeta 返回进程与数据库规模的运行指标。
 func diagMeta(pg *db.DB) map[string]any {
+	return diagMetaCtx(context.Background(), pg)
+}
+
+func diagMetaCtx(ctx context.Context, pg *db.DB) map[string]any {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	out := map[string]any{
@@ -84,8 +125,11 @@ func diagMeta(pg *db.DB) map[string]any {
 		"gc_count":     ms.NumGC,
 	}
 	if pg != nil {
+		if ctx == nil {
+			ctx = context.Background()
+		}
 		var size int64
-		if err := pg.QueryRow(`SELECT pg_database_size(current_database())`).Scan(&size); err == nil {
+		if err := pg.QueryRowContext(ctx, `SELECT pg_database_size(current_database())`).Scan(&size); err == nil {
 			out["db_size_bytes"] = size
 		}
 	}
@@ -94,8 +138,12 @@ func diagMeta(pg *db.DB) map[string]any {
 
 // diagIntegrity 对关键表做行数统计 + schema 列探测，区分“表空”与“查询/迁移坏了”。
 func diagIntegrity(pg *db.DB) (map[string]any, error) {
+	return diagIntegrityCtx(context.Background(), pg)
+}
+
+func diagIntegrityCtx(ctx context.Context, pg *db.DB) (map[string]any, error) {
 	out := map[string]any{}
-	counts, err := diagQuery(pg, `
+	counts, err := diagQueryCtx(ctx, pg, `
 		SELECT 'tasks' AS table_name, count(*) FROM tasks WHERE deleted_at IS NULL
 		UNION ALL SELECT 'explorations', count(*) FROM explorations
 		UNION ALL SELECT 'exploration_nodes', count(*) FROM exploration_nodes
@@ -110,7 +158,7 @@ func diagIntegrity(pg *db.DB) (map[string]any, error) {
 		return out, err
 	}
 	out["table_counts"] = counts
-	cols, colErr := diagQuery(pg, `
+	cols, colErr := diagQueryCtx(ctx, pg, `
 		SELECT table_name, column_name FROM information_schema.columns
 		 WHERE table_schema='public' AND (
 		   (table_name='findings' AND column_name IN ('fingerprint','status','report','severity'))
@@ -123,7 +171,7 @@ func diagIntegrity(pg *db.DB) (map[string]any, error) {
 	} else {
 		out["columns"] = cols
 	}
-	logs, logErr := diagQuery(pg, `SELECT count(*) AS rows, min(created_at) AS first_at, max(created_at) AS last_at FROM server_logs`)
+	logs, logErr := diagQueryCtx(ctx, pg, `SELECT count(*) AS rows, min(created_at) AS first_at, max(created_at) AS last_at FROM server_logs`)
 	if logErr != nil {
 		out["logs_error"] = logErr.Error()
 	} else {
@@ -134,14 +182,18 @@ func diagIntegrity(pg *db.DB) (map[string]any, error) {
 
 // diagFindingsDebug 直接回答“漏洞到底有没有入库”。
 func diagFindingsDebug(pg *db.DB) (map[string]any, error) {
-	rows, err := diagQuery(pg, `
+	return diagFindingsDebugCtx(context.Background(), pg)
+}
+
+func diagFindingsDebugCtx(ctx context.Context, pg *db.DB) (map[string]any, error) {
+	rows, err := diagQueryCtx(ctx, pg, `
 		SELECT
 		 (SELECT count(*) FROM findings) AS table_rows,
 		 (SELECT count(*) FROM findings WHERE task_id IS NULL) AS null_task,
 		 (SELECT count(*) FROM findings WHERE status='pending') AS pending,
 		 (SELECT count(*) FROM findings WHERE status='confirmed') AS confirmed,
 		 (SELECT count(*) FROM findings WHERE fingerprint='') AS no_fingerprint,
-		 (SELECT count(*) FROM findings WHERE severity NOT IN ('critical','high','medium','low')) AS bad_severity,
+		 (SELECT count(*) FROM findings WHERE severity NOT IN ('exceptional','critical','high','medium','low','info')) AS bad_severity,
 		 (SELECT count(*) FROM exploration_nodes WHERE kind='finding') AS graph_finding_nodes,
 		 (SELECT count(*) FROM exploration_nodes n WHERE n.kind='finding'
 		    AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.node_id=n.id)) AS node_without_row`)
@@ -156,7 +208,11 @@ func diagFindingsDebug(pg *db.DB) (map[string]any, error) {
 
 // diagTasks 返回任务全字段 + 目标/意图/漏洞计数（不再只给 4 列）。
 func diagTasks(pg *db.DB) ([]map[string]any, error) {
-	return diagQuery(pg, `
+	return diagTasksCtx(context.Background(), pg)
+}
+
+func diagTasksCtx(ctx context.Context, pg *db.DB) ([]map[string]any, error) {
+	return diagQueryCtx(ctx, pg, `
 		SELECT t.id::text AS id, t.name, t.description, t.goal, t.status, t.paused, t.queued,
 		       t.timeout_seconds, t.created_at, t.first_run_at, t.deadline_at, t.completed_at,
 		       t.updated_at, t.exploration_id::text AS exploration_id, e.round_no,
@@ -176,7 +232,11 @@ func diagTasks(pg *db.DB) ([]map[string]any, error) {
 
 // diagGoals 返回目标明细（含 criteria/状态/证明边数）。
 func diagGoals(pg *db.DB) ([]map[string]any, error) {
-	return diagQuery(pg, `
+	return diagGoalsCtx(context.Background(), pg)
+}
+
+func diagGoalsCtx(ctx context.Context, pg *db.DB) ([]map[string]any, error) {
+	return diagQueryCtx(ctx, pg, `
 		SELECT n.id::text AS id, t.id::text AS task_id,
 		       left(coalesce(n.payload->>'text',''),500) AS text,
 		       left(coalesce(n.payload->>'criteria',''),500) AS criteria,
@@ -190,7 +250,11 @@ func diagGoals(pg *db.DB) ([]map[string]any, error) {
 
 // diagIntents 返回意图明细：状态、owner、blocked_reason、stop_reason、写回/工具计数。
 func diagIntents(pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
-	return diagQuery(pg, `
+	return diagIntentsCtx(context.Background(), pg, limit, since)
+}
+
+func diagIntentsCtx(ctx context.Context, pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
+	return diagQueryCtx(ctx, pg, `
 		SELECT n.id::text AS id, t.id::text AS task_id, n.state, n.priority, n.owner,
 		       left(coalesce(n.payload->>'summary',''),500) AS summary,
 		       coalesce(n.payload->>'stop_reason','') AS stop_reason,
@@ -209,7 +273,11 @@ func diagIntents(pg *db.DB, limit int, since time.Time) ([]map[string]any, error
 
 // diagFindings 返回漏洞元数据（修正 BIGINT::text），不含证据/报告正文。
 func diagFindings(pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
-	return diagQuery(pg, `
+	return diagFindingsCtx(context.Background(), pg, limit, since)
+}
+
+func diagFindingsCtx(ctx context.Context, pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
+	return diagQueryCtx(ctx, pg, `
 		SELECT f.id::text AS id, COALESCE(f.task_id::text,'') AS task_id,
 		       COALESCE(f.status,'') AS status, COALESCE(f.severity,'') AS severity,
 		       COALESCE(f.vulnclass,'') AS vulnclass, left(COALESCE(f.name,''),160) AS name,
@@ -225,7 +293,11 @@ func diagFindings(pg *db.DB, limit int, since time.Time) ([]map[string]any, erro
 
 // diagFacts 返回事实摘要（可按窗口放大）。
 func diagFacts(pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
-	return diagQuery(pg, `
+	return diagFactsCtx(context.Background(), pg, limit, since)
+}
+
+func diagFactsCtx(ctx context.Context, pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
+	return diagQueryCtx(ctx, pg, `
 		SELECT n.id::text AS id, t.id::text AS task_id, n.exploration_id::text AS exploration_id,
 		       n.state, left(coalesce(n.payload->>'summary',''),500) AS summary,
 		       coalesce(n.payload->>'confidence','') AS confidence, n.created_at
@@ -236,7 +308,11 @@ func diagFacts(pg *db.DB, limit int, since time.Time) ([]map[string]any, error) 
 
 // diagActivity 返回工具/模型活动摘要（不含 detail 正文）。
 func diagActivity(pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
-	return diagQuery(pg, `
+	return diagActivityCtx(context.Background(), pg, limit, since)
+}
+
+func diagActivityCtx(ctx context.Context, pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
+	return diagQueryCtx(ctx, pg, `
 		SELECT a.id::text AS id, t.id::text AS task_id, coalesce(a.worker,'') AS worker,
 		       coalesce(a.kind,'') AS kind, coalesce(a.tool,'') AS tool, a.is_error,
 		       left(coalesce(a.summary,''),300) AS summary,
@@ -247,7 +323,11 @@ func diagActivity(pg *db.DB, limit int, since time.Time) ([]map[string]any, erro
 
 // diagTimeline 合并自主推进事件、意图终态、任务终态与工具错误，按时间倒序。
 func diagTimeline(pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
-	return diagQuery(pg, `
+	return diagTimelineCtx(context.Background(), pg, limit, since)
+}
+
+func diagTimelineCtx(ctx context.Context, pg *db.DB, limit int, since time.Time) ([]map[string]any, error) {
+	return diagQueryCtx(ctx, pg, `
 		SELECT * FROM (
 		  SELECT 'autopilot' AS src, id::text AS ref, task_id, kind, left(coalesce(detail,''),300) AS detail, created_at
 		    FROM autopilot_events WHERE created_at >= $1
@@ -267,7 +347,11 @@ func diagTimeline(pg *db.DB, limit int, since time.Time) ([]map[string]any, erro
 
 // diagLLMUsage 按 任务×角色×模型×profile×status 聚合，并给意图级 top 与熔断状态。
 func diagLLMUsage(pg *db.DB, since time.Time) (map[string]any, error) {
-	rows, err := diagQuery(pg, `
+	return diagLLMUsageCtx(context.Background(), pg, since)
+}
+
+func diagLLMUsageCtx(ctx context.Context, pg *db.DB, since time.Time) (map[string]any, error) {
+	rows, err := diagQueryCtx(ctx, pg, `
 		SELECT coalesce(task_id,'') AS task_id, coalesce(worker,'') AS role,
 		       coalesce(model,'') AS model, coalesce(profile_name,'') AS profile,
 		       coalesce(status,'') AS status, count(*) AS calls,
@@ -279,7 +363,7 @@ func diagLLMUsage(pg *db.DB, since time.Time) (map[string]any, error) {
 	if err != nil {
 		return nil, err
 	}
-	intents, ierr := diagQuery(pg, `
+	intents, ierr := diagQueryCtx(ctx, pg, `
 		SELECT intent_id::text AS intent_id, count(*) AS calls,
 		       sum(input_tokens+cache_read+cache_write) AS input_tokens, sum(output_tokens) AS output_tokens
 		  FROM llm_usage WHERE ts >= $1 AND intent_id > 0
@@ -288,7 +372,7 @@ func diagLLMUsage(pg *db.DB, since time.Time) (map[string]any, error) {
 	if ierr != nil {
 		out["top_intents_error"] = ierr.Error()
 	}
-	health, herr := diagQuery(pg, `
+	health, herr := diagQueryCtx(ctx, pg, `
 		SELECT h.profile_id::text AS profile_id, coalesce(p.name,'') AS name,
 		       h.fails, h.trips, h.open_until, left(coalesce(h.last_error,''),300) AS last_error, h.last_at
 		  FROM llm_profile_health h LEFT JOIN llm_profiles p ON p.id=h.profile_id`)
@@ -352,7 +436,7 @@ func diagLogs(pg *db.DB, since time.Time, detail bool) (map[string]any, error) {
 	return out, nil
 }
 
-// diagProxyPool 返回代理池运行态（v0.8：诊断包导出明文 URL，不掩码）+ 出口失败归因。
+// diagProxyPool 返回代理池运行态 + 出口失败归因（代理 URL 凭据强制掩码）。
 func (s *Server) diagProxyPool() map[string]any {
 	out := map[string]any{}
 	if s == nil || s.m == nil || s.m.traffic == nil {
@@ -375,7 +459,7 @@ func (s *Server) diagProxyPool() map[string]any {
 	masked := make([]traffic.PoolEntry, len(st.Entries))
 	copy(masked, st.Entries)
 	for i := range masked {
-		masked[i].URL = maskProxyURL(masked[i].URL)
+		masked[i].URL = safeMaskProxyURL(masked[i].URL)
 	}
 	out["entries"] = masked
 	return out
@@ -383,7 +467,11 @@ func (s *Server) diagProxyPool() map[string]any {
 
 // diagToolUsage 返回工具调用统计（可按窗口）。
 func diagToolUsage(pg *db.DB, since time.Time) ([]map[string]any, error) {
-	return diagQuery(pg, `
+	return diagToolUsageCtx(context.Background(), pg, since)
+}
+
+func diagToolUsageCtx(ctx context.Context, pg *db.DB, since time.Time) ([]map[string]any, error) {
+	return diagQueryCtx(ctx, pg, `
 		SELECT tool_key AS tool, coalesce(agent_key,'') AS agent, count(*) AS count
 		  FROM tool_usage WHERE ts >= $1 GROUP BY 1,2 ORDER BY count(*) DESC LIMIT 200`, since)
 }

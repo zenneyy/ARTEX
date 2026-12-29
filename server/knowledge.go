@@ -1,4 +1,4 @@
-﻿package server
+package server
 
 // 知识库 API：管理页的列表/统计/增删改 + 检索质量摘要。
 // 与 task_templates 同一套 handler 形态：指针字段 + raw key 存在性判定 + writeErr。

@@ -20,19 +20,17 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/guard"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/vault"
 )
 
 // generateTOTPCode implements RFC 6238 / RFC 4226 6-digit HMAC-SHA1 TOTP with 30s time step.
 func generateTOTPCode(secret string, now time.Time) (string, bool) {
-	cleaned := strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(secret), " ", ""))
+	cleaned := strings.TrimRight(strings.ToUpper(strings.ReplaceAll(strings.TrimSpace(secret), " ", "")), "=")
 	if cleaned == "" {
 		return "", false
 	}
-	if mod := len(cleaned) % 8; mod != 0 {
-		cleaned += strings.Repeat("=", 8-mod)
-	}
-	key, err := base32.StdEncoding.DecodeString(cleaned)
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(cleaned)
 	if err != nil || len(key) == 0 {
 		return "", false
 	}
@@ -82,6 +80,10 @@ func executeFormOrJSONLoginRefresh(
 	if loginURL == "" {
 		return false
 	}
+	if err := sandbox.ValidateExternalURL(ctx, loginURL, false, false); err != nil {
+		log.Printf("[vault-refresh] SSRF blocked login_url=%s: %v", loginURL, err)
+		return false
+	}
 	if gov != nil {
 		if allowed, reason := gov.ValidateTarget(loginURL); !allowed {
 			log.Printf("[vault-refresh] blocked login_url=%s: %s", loginURL, reason)
@@ -106,13 +108,48 @@ func executeFormOrJSONLoginRefresh(
 	}
 
 	jar, _ := cookiejar.New(nil)
-	loginClient := *httpClient
+	var loginClient http.Client
+	if httpClient != nil {
+		loginClient = *httpClient
+	} else {
+		loginClient = http.Client{
+			Timeout:   15 * time.Second,
+			Transport: getSharedDirectProxyTransport(),
+		}
+	}
 	loginClient.Jar = jar
+	origCheckRedirect := loginClient.CheckRedirect
+	loginClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many redirects")
+		}
+		if err := sandbox.ValidateExternalURL(req.Context(), req.URL.String(), false, false); err != nil {
+			return err
+		}
+		if gov != nil {
+			if allowed, reason := gov.ValidateTarget(req.URL.String()); !allowed {
+				return fmt.Errorf("blocked redirect target %s: %s", req.URL.String(), reason)
+			}
+		}
+		if len(via) > 0 {
+			prev := via[len(via)-1]
+			if !strings.EqualFold(req.URL.Host, prev.URL.Host) ||
+				(strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https")) {
+				req.Header.Del("Authorization")
+				req.Header.Del("Cookie")
+				req.Header.Del("X-CSRF-Token")
+			}
+		}
+		if origCheckRedirect != nil {
+			return origCheckRedirect(req, via)
+		}
+		return nil
+	}
 
 	var csrfTok string
 	if csrfURL, _ := meta["csrf_url"].(string); strings.TrimSpace(csrfURL) != "" {
-		allowed := true
-		if gov != nil {
+		allowed := sandbox.ValidateExternalURL(ctx, csrfURL, false, false) == nil
+		if allowed && gov != nil {
 			ok, _ := gov.ValidateTarget(csrfURL)
 			allowed = ok
 		}

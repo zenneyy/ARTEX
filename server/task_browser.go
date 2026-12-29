@@ -37,11 +37,11 @@ import (
 )
 
 const (
-	BrowserModeWatching           = "watching"
-	BrowserModeHumanControl       = "take_control"
-	defaultBrowserAutoReleaseSec  = 300
-	maxBrowserTelemetryHistory    = 120
-	maxBrowserHarvestSeenEntries  = 4096
+	BrowserModeWatching          = "watching"
+	BrowserModeHumanControl      = "take_control"
+	defaultBrowserAutoReleaseSec = 300
+	maxBrowserTelemetryHistory   = 120
+	maxBrowserHarvestSeenEntries = 4096
 )
 
 var (
@@ -236,7 +236,6 @@ type taskBrowserSession struct {
 	// Process bridge keeping persistent Chromium alive across all agent & viewer lifetimes.
 	stream sandbox.StreamHandle
 	reader *bufio.Reader
-	callMu sync.Mutex
 
 	// Browser-level CDP allocator + context shared concurrently with @playwright/mcp.
 	allocCancel context.CancelFunc
@@ -1345,7 +1344,11 @@ func (sess *taskBrowserSession) harvestObservedURL(method, rawURL, contentType s
 		return
 	}
 	pol := agent.TaskScopedBountyPolicy(sess.taskID)
-	if err := sandbox.ValidateExternalURL(sess.ctx, u, false, !pol.AllowPrivateLab, sess.s.activeControlPorts()...); err != nil {
+	var controlPorts []int
+	if sess.s != nil {
+		controlPorts = sess.s.activeControlPorts()
+	}
+	if err := sandbox.ValidateExternalURL(sess.ctx, u, false, !pol.AllowPrivateLab, controlPorts...); err != nil {
 		return
 	}
 
@@ -1368,6 +1371,7 @@ func (sess *taskBrowserSession) harvestObservedURL(method, rawURL, contentType s
 		}
 	}
 
+	sort.Strings(paramNames)
 	dedupKey := m + "|" + parsed.Scheme + "://" + parsed.Host + parsed.Path + "|" + strings.Join(paramNames, ",")
 	sess.mu.Lock()
 	if sess.closed {
@@ -2088,6 +2092,16 @@ func (s *Server) requestHumanBrowserClearance(ctx context.Context, req agent.Hum
 			Message:     fmt.Sprintf("Operator completed challenge in Computer Use; synced auth & resumed %s", role),
 		}, nil
 	case <-timer.C:
+		sess.mu.Lock()
+		if sess.pendingChallenge != nil && sess.pendingChallenge.ChallengeID == challengeID {
+			if sess.pendingChallengeCh != nil {
+				close(sess.pendingChallengeCh)
+				sess.pendingChallengeCh = nil
+			}
+			sess.pendingChallenge = nil
+		}
+		sess.mu.Unlock()
+		sess.SetMode(context.Background(), BrowserModeWatching, 0)
 		return agent.HumanClearanceResult{
 			ChallengeID: challengeID,
 			Opened:      true,
@@ -2098,6 +2112,16 @@ func (s *Server) requestHumanBrowserClearance(ctx context.Context, req agent.Hum
 			Message:     fmt.Sprintf("Timed out after %ds waiting for manual Computer Use completion", int(waitTimeout.Seconds())),
 		}, nil
 	case <-ctx.Done():
+		sess.mu.Lock()
+		if sess.pendingChallenge != nil && sess.pendingChallenge.ChallengeID == challengeID {
+			if sess.pendingChallengeCh != nil {
+				close(sess.pendingChallengeCh)
+				sess.pendingChallengeCh = nil
+			}
+			sess.pendingChallenge = nil
+		}
+		sess.mu.Unlock()
+		sess.SetMode(context.Background(), BrowserModeWatching, 0)
 		return agent.HumanClearanceResult{
 			ChallengeID: challengeID,
 			Opened:      true,

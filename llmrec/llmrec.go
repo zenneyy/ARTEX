@@ -7,13 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"iter"
 	"log"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"testing"
 	"time"
 	"unicode/utf8"
 
@@ -28,7 +28,14 @@ const (
 	defaultFlushInterval = 200 * time.Millisecond
 )
 
-var errStreamAborted = errors.New("stream consumer exited early")
+var (
+	errStreamAborted        = errors.New("stream consumer exited early")
+	defaultSyncModeForTests bool
+)
+
+func isTestProcess() bool {
+	return defaultSyncModeForTests || flag.Lookup("test.v") != nil
+}
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
@@ -555,14 +562,14 @@ type Recorder struct {
 // (empty = not sent). A nil enabled predicate records unconditionally.
 //
 // In production, writes go through a bounded MPSC async batch writer; under `go test`
-// (`testing.Testing()`), Wrap defaults to synchronous writes so tests querying PG
-// immediately after Stream() keep working unless SetSync(false) or SetWriter is used.
+// Wrap defaults to synchronous writes so tests querying PG immediately after Stream()
+// keep working unless SetSync(false) or SetWriter is used.
 func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool) *Recorder {
 	r := &Recorder{
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
 	}
-	r.syncMode.Store(testing.Testing())
+	r.syncMode.Store(isTestProcess())
 	return r
 }
 

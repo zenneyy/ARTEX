@@ -21,6 +21,14 @@ func TestTOTPCode(t *testing.T) {
 	if code != "287082" {
 		t.Fatalf("totp=%s want 287082", code)
 	}
+	padded, err := totpCode("MFRGGZDFMZTWQ===", time.Unix(59, 0))
+	if err != nil {
+		t.Fatalf("padded totpCode failed: %v", err)
+	}
+	padded2, ok := generateTOTPCode("MFRGGZDFMZTWQ===", time.Unix(59, 0))
+	if !ok || padded2 == "" || len(padded2) != 6 || len(padded) != 6 || padded != padded2 {
+		t.Fatalf("generateTOTPCode padded failed: (%q, %v) vs totpCode=%q", padded2, ok, padded)
+	}
 	if _, err := totpCode("not-base32!!!", time.Now()); err == nil {
 		t.Fatal("invalid base32 must error")
 	}

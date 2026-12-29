@@ -28,7 +28,7 @@ func resolveRunnerDefaults(snap *config.RuntimeSnapshot) (defaultListen, default
 		baseData = strings.TrimSpace(snap.DataDir)
 	}
 	if baseData == "" {
-		baseData = config.BaseDir()
+		baseData = filepath.Join(config.BaseDir(), "data")
 	}
 	if strings.TrimSpace(baseData) == "" {
 		if runtime.GOOS == "windows" {
@@ -38,20 +38,27 @@ func resolveRunnerDefaults(snap *config.RuntimeSnapshot) (defaultListen, default
 		}
 	}
 
+	hasAppRoot := false
+	if runtime.GOOS != "windows" {
+		if st, err := os.Stat("/app"); err == nil && st.IsDir() {
+			hasAppRoot = true
+		}
+	}
+
 	buildDir := strings.TrimSpace(cfg.Runner.BuildDir)
 	if buildDir == "" {
-		if runtime.GOOS == "windows" {
-			buildDir = filepath.Join(baseData, ".artex_build")
-		} else {
+		if hasAppRoot {
 			buildDir = "/app/.artex_build"
+		} else {
+			buildDir = filepath.Join(baseData, ".artex_build")
 		}
 	}
 	fuzzDir := strings.TrimSpace(cfg.Runner.FuzzWorkspaceDir)
 	if fuzzDir == "" {
-		if runtime.GOOS == "windows" {
-			fuzzDir = filepath.Join(baseData, "fuzz_workspace")
-		} else {
+		if hasAppRoot {
 			fuzzDir = "/app/fuzz_workspace"
+		} else {
+			fuzzDir = filepath.Join(baseData, "fuzz_workspace")
 		}
 	}
 	tmpDir := strings.TrimSpace(cfg.Runner.TempDir)

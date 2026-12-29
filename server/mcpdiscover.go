@@ -107,15 +107,15 @@ func connectMCP(ctx context.Context, m *db.MCPServer, controlPorts ...int) (mcpC
 }
 
 type mcpProbeResult struct {
-	OK              bool          `json:"ok"`
-	LatencyMS       int64         `json:"latency_ms"`
-	ToolCount       int           `json:"tool_count"`
-	ToolsHash       string        `json:"tools_hash"`
-	ToolsChanged    bool          `json:"tools_changed"`
-	ToolsSuspicious int           `json:"tools_suspicious"`
-	Quarantined     bool          `json:"quarantined"`
-	Error           string        `json:"error,omitempty"`
-	Tools           []db.MCPTool  `json:"tools,omitempty"`
+	OK              bool         `json:"ok"`
+	LatencyMS       int64        `json:"latency_ms"`
+	ToolCount       int          `json:"tool_count"`
+	ToolsHash       string       `json:"tools_hash"`
+	ToolsChanged    bool         `json:"tools_changed"`
+	ToolsSuspicious int          `json:"tools_suspicious"`
+	Quarantined     bool         `json:"quarantined"`
+	Error           string       `json:"error,omitempty"`
+	Tools           []db.MCPTool `json:"tools,omitempty"`
 }
 
 func computeMCPToolsFingerprint(prevHash string, ts []actool.CoreTool) (tools []db.MCPTool, hash string, suspicious int, changed bool) {
@@ -180,6 +180,7 @@ func (s *Server) inspectAndRecordMCP(ctx context.Context, m *db.MCPServer, saveC
 		if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
 			return mcpProbeResult{OK: false, LatencyMS: elapsed.Milliseconds(), Error: err.Error()}, err
 		}
+		InvalidateToolSnapshot()
 	}
 	_ = s.m.pg.SaveMCPHealth(m.ID, true, elapsed, "", len(tools))
 
@@ -187,6 +188,7 @@ func (s *Server) inspectAndRecordMCP(ctx context.Context, m *db.MCPServer, saveC
 	if suspicious > 0 || (changed && m.ToolsHash != "") {
 		quarantined = true
 		_ = s.m.pg.SetMCPQuarantined(m.ID, true)
+		InvalidateToolSnapshot()
 		if suspicious > 0 {
 			_ = s.m.pg.SaveMCPToolsFingerprint(m.ID, newHash, suspicious, changed)
 			guard.RecordSecurityEvent("mcp_rugpull", "high", fmt.Sprintf("quarantined MCP %q: suspicious tool description/schema count=%d", m.Name, suspicious))
@@ -220,16 +222,26 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 // discoverEmptyMCPsOnStartup fills the tool cache and records health/fingerprint for enabled MCPs.
 // Runs sequentially in one goroutine so we never spawn many stdio servers (npx) at once, and never blocks startup.
 func (s *Server) discoverEmptyMCPsOnStartup() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
 		log.Printf("[mcp] 启动自动发现: 读取列表失败: %v", err)
 		return
 	}
 	for _, m := range servers {
+		if baseCtx.Err() != nil {
+			return
+		}
 		if !m.Enabled || len(m.Tools) > 0 {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(s.ctx, 90*time.Second)
+		ctx, cancel := context.WithTimeout(baseCtx, 90*time.Second)
 		if err := s.discoverAndCacheMCP(ctx, m); err != nil {
 			log.Printf("[mcp] 启动自动发现 %s 失败: %v", m.Name, err)
 		}

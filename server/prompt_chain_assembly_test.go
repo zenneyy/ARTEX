@@ -1,4 +1,4 @@
-﻿// This file is the anti-drift gate between the read-only prompt-chain
+// This file is the anti-drift gate between the read-only prompt-chain
 // projection and the real runtime assembly.
 //
 // The projection side and the runtime side share ONE TailOptions definition —
