@@ -1,6 +1,7 @@
 ﻿package traffic
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -91,5 +92,29 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?)`, id, ts, "cap.example", "GET", "/", "http://cap.e
 	_ = tr.db.QueryRow(`SELECT count(*) FROM exchanges WHERE id='pinned'`).Scan(&n)
 	if n != 1 {
 		t.Fatalf("pinned row deleted by size cap (n=%d)", n)
+	}
+}
+
+func TestPruneUnpinnedHandlesMoreThan512Batches(t *testing.T) {
+	tr, err := Open(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tr.Close() })
+
+	const totalRows = 1100
+	for i := 0; i < totalRows; i++ {
+		if _, err := tr.db.Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, fmt.Sprintf("u-%04d", i), 10, "batch.example", "GET", "/", "http://batch.example/", 200, "text/plain", 1, 1, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// With batchSize=2, 1100 rows require 550 batches (> 512 legacy cap).
+	deleted, err := tr.pruneUnpinnedWithBatch(100, 0, 2)
+	if err != nil {
+		t.Fatalf("pruneUnpinnedWithBatch: %v", err)
+	}
+	if deleted != totalRows {
+		t.Fatalf("deleted=%d, want %d (must not stop at 512 batches)", deleted, totalRows)
 	}
 }

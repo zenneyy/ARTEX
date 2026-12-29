@@ -870,18 +870,27 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 
 			// Step 2: If compiled successfully and verification requested, run viability verifier
 			var viabilityRes map[string]any
+			var viabilityErr string
 			if doVerify && loopRes.HarnessBinary != "" {
 				viabilityScript := resolveSkillScript("skills", "build-engine", "scripts", "harness_viability_verifier.py")
 				var vOut []byte
+				var vErr error
 				if shouldUseWSLForTarget(loopRes.HarnessBinary) {
-					vOut, _ = t.runWSLPythonTool(ctx, []string{toWSLPath(viabilityScript), "--binary", toWSLPath(loopRes.HarnessBinary), "--runs", "20", "--timeout", "5"}, nil, 60*time.Second)
+					vOut, vErr = t.runWSLPythonTool(ctx, []string{toWSLPath(viabilityScript), "--binary", toWSLPath(loopRes.HarnessBinary), "--runs", "20", "--timeout", "5"}, nil, 60*time.Second)
 				} else {
-					vOut, _ = t.runTaskPythonTool(ctx, filepath.Dir(loopRes.HarnessBinary), []string{viabilityScript, "--binary", loopRes.HarnessBinary, "--runs", "20", "--timeout", "5"}, nil)
+					vOut, vErr = t.runTaskPythonTool(ctx, filepath.Dir(loopRes.HarnessBinary), []string{viabilityScript, "--binary", loopRes.HarnessBinary, "--runs", "20", "--timeout", "5"}, nil)
 				}
-				_ = json.Unmarshal(vOut, &viabilityRes)
+				if vErr != nil {
+					viabilityErr = vErr.Error()
+				}
+				if len(vOut) > 0 {
+					if uErr := json.Unmarshal(vOut, &viabilityRes); uErr != nil && viabilityErr == "" {
+						viabilityErr = fmt.Sprintf("decode viability output: %v", uErr)
+					}
+				}
 			}
 
-			return jsonResult(map[string]any{
+			outPayload := map[string]any{
 				"status":          loopRes.Status,
 				"func_name":       loopRes.FuncName,
 				"harness_source":  loopRes.HarnessSource,
@@ -890,7 +899,11 @@ func (t *ToolSet) buildSynthesizeViableHarness() actool.CoreTool {
 				"repairs_applied": loopRes.RepairsApplied,
 				"compiler_output": loopRes.CompilerOutput,
 				"viability":       viabilityRes,
-			})
+			}
+			if viabilityErr != "" {
+				outPayload["viability_error"] = viabilityErr
+			}
+			return jsonResult(outPayload)
 		},
 	)
 }
@@ -1375,7 +1388,7 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 			if len(issues) > 0 {
 				for _, iss := range issues {
 					t.persistPrimitive(in.AssetID, Primitive{
-						Class:      ClassCodeExecution,
+						Class:      classifyJazzerIssue(iss),
 						Name:       fmt.Sprintf("Jazzer JVM Issue (%s): %s", targetClass, iss),
 						Confidence: "verified",
 						SourceNode: t.ownerNode,
@@ -1417,4 +1430,22 @@ func (t *ToolSet) javaRunFuzzer() actool.CoreTool {
 			return jsonResult(res)
 		},
 	)
+}
+
+func classifyJazzerIssue(iss string) PrimitiveClass {
+	low := strings.ToLower(iss)
+	switch {
+	case strings.Contains(low, "ssrf"), strings.Contains(low, "server side request forgery"):
+		return ClassSSRFPivot
+	case strings.Contains(low, "pathtraversal"), strings.Contains(low, "path traversal"),
+		strings.Contains(low, "sqlinjection"), strings.Contains(low, "sql injection"),
+		strings.Contains(low, "ldapinjection"), strings.Contains(low, "xpathinjection"):
+		return ClassArbitraryRead
+	case strings.Contains(low, "regexinjection"), strings.Contains(low, "outofmemory"),
+		strings.Contains(low, "stackoverflow"), strings.Contains(low, "timeout"),
+		strings.Contains(low, "infinite loop"):
+		return ClassDoSResource
+	default:
+		return ClassCodeExecution
+	}
 }

@@ -106,7 +106,13 @@ func (s *Server) proxyPoolMihomoStart(w http.ResponseWriter, r *http.Request) {
 	}
 	yamlText := strings.TrimSpace(req.YAML)
 	if yamlText == "" && strings.TrimSpace(req.URL) != "" {
-		body, _, err := fetchSubscriptionBody(r.Context(), req.URL)
+		var trusted []string
+		if s != nil && s.m != nil {
+			if p := strings.TrimSpace(s.m.ProxyAddr()); p != "" {
+				trusted = append(trusted, p)
+			}
+		}
+		body, _, err := fetchSubscriptionBody(r.Context(), req.URL, trusted...)
 		if err != nil {
 			writeErr(w, 502, err.Error())
 			return

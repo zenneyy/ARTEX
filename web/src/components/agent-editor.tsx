@@ -206,6 +206,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   }, [effortRows, showAllEffort, llmProfileId]);
   const effortHidden = effortRows.length - effortVisible.length;
   React.useEffect(() => {
+    setPreview("");
     reload();
   }, [reload]);
 

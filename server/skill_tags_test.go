@@ -140,8 +140,8 @@ func TestTaggedSkillsStillLoadWithNorma(t *testing.T) {
 			t.Errorf("skill %s 加载后 description 为空——frontmatter 可能被 tags 破坏", s.Name)
 		}
 	}
-	// 四个内置 skill 都要加载成功。
-	for _, name := range []string{"vuln-hunting", "api-recon", "scopesentry-mcp"} {
+	// 三个内置 skill 都要加载成功。
+	for _, name := range []string{"vuln-hunting", "api-recon", "scopesentry"} {
 		if !loaded[name] {
 			t.Errorf("打了标签的 skill %s 未被 norma 加载", name)
 		}

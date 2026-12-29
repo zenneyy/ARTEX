@@ -285,5 +285,8 @@ func TestPoVVerifier_HardenedChecksAndPool(t *testing.T) {
 	if _, _, _, werr := WrapCommandWithBwrapWithNet(tmp, "true", nil, false); werr == nil {
 		t.Fatal("expected ARTEX_REQUIRE_BWRAP=1 to fail closed when bwrap disabled")
 	}
+	InvalidateBwrapCache()
+	_ = ProbeBwrap()
+	_ = ProbeUnshareNet()
 	_ = config.Snapshot()
 }

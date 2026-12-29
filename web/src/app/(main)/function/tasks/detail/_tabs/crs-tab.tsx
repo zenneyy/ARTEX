@@ -484,20 +484,37 @@ export function CRSTab({ taskId }: { taskId: string }) {
                       </Badge>
                     )}
                   {rq &&
-                    (rq.pending_endpoints > 0 ||
-                      rq.pending_js_bundles > 0 ||
-                      rq.pending_binaries > 0 ||
-                      rq.pending_mobile_targets > 0 ||
-                      (rq.pending_extension_targets ?? 0) > 0 ||
-                      rq.pending_cloud_surfaces > 0 ||
-                      rq.pending_auth_artifacts > 0) && (
-                      <Badge variant="outline" className="font-mono text-[10px]">
-                        待测队列 EP:{rq.pending_endpoints} JS:{rq.pending_js_bundles} Bin:{rq.pending_binaries} APK:
-                        {rq.pending_mobile_targets}
-                        {(rq.pending_extension_targets ?? 0) > 0 ? ` Ext:${rq.pending_extension_targets}` : ""} Cloud:
-                        {rq.pending_cloud_surfaces} Auth:{rq.pending_auth_artifacts}
-                      </Badge>
-                    )}
+                    (() => {
+                      const binSeeds = rq.pending_binary_seeds ?? 0;
+                      const binTargets = rq.pending_binary_targets ?? rq.pending_binaries ?? 0;
+                      const httpSeeds = rq.pending_http_seeds ?? 0;
+                      const jsBundles = rq.pending_js_bundles ?? 0;
+                      const authCount = rq.auth_artifacts ?? rq.pending_auth_artifacts ?? 0;
+                      const techCount = rq.tech_fingerprints ?? 0;
+                      const extCount = rq.pending_extension_targets ?? 0;
+                      const hasAny =
+                        rq.pending_endpoints > 0 ||
+                        httpSeeds > 0 ||
+                        jsBundles > 0 ||
+                        binSeeds > 0 ||
+                        binTargets > 0 ||
+                        rq.pending_mobile_targets > 0 ||
+                        extCount > 0 ||
+                        rq.pending_cloud_surfaces > 0 ||
+                        authCount > 0 ||
+                        techCount > 0;
+                      if (!hasAny) return null;
+                      return (
+                        <Badge variant="outline" className="font-mono text-[10px]">
+                          待测队列 EP:{rq.pending_endpoints}
+                          {httpSeeds > 0 ? ` HTTP:${httpSeeds}` : ""}
+                          {jsBundles > 0 ? ` JS:${jsBundles}` : ""} Bin:{binTargets}
+                          {binSeeds > 0 ? `(${binSeeds})` : ""} APK:{rq.pending_mobile_targets}
+                          {extCount > 0 ? ` Ext:${extCount}` : ""} Cloud:{rq.pending_cloud_surfaces} Auth:{authCount}
+                          {techCount > 0 ? ` Tech:${techCount}` : ""}
+                        </Badge>
+                      );
+                    })()}
                 </div>
               )}
             </div>
@@ -1106,7 +1123,7 @@ export function CRSTab({ taskId }: { taskId: string }) {
             </div>
             <div className="space-y-1.5">
               <Label className="text-xs">速率上限 (req/s，0 = 不限)</Label>
-              <Input value={maxRps} onChange={(e) => setMaxRps(e.target.value)} type="number" min="0.1" step="0.1" />
+              <Input value={maxRps} onChange={(e) => setMaxRps(e.target.value)} type="number" min="0" step="0.1" />
             </div>
             <div className="space-y-1.5">
               <Label className="text-xs">允许域名 (逗号分隔)</Label>

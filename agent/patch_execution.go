@@ -1123,7 +1123,7 @@ func executeStandaloneCmdClosedLoop(ctx context.Context, t *ToolSet, mode, probe
 			if !unlimitedCLI && maxCLIRetries <= 0 {
 				maxCLIRetries = 1
 			}
-			for cliAttempt := 0; (unlimitedCLI || cliAttempt < maxCLIRetries) && cliAttempt < 8; cliAttempt++ {
+			for cliAttempt := 0; unlimitedCLI || cliAttempt < maxCLIRetries; cliAttempt++ {
 				if ctx.Err() != nil {
 					break
 				}

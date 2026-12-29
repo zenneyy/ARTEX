@@ -1753,8 +1753,18 @@ func (d *DB) SetAgentMCPToolVisibility(agentID, serverID int64, toolNames []stri
 		cleaned = append(cleaned, t)
 	}
 	if len(cleaned) == 0 {
+		var hadEnabled bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2 AND enabled)`, agentID, serverID).Scan(&hadEnabled); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2 AND mcp_tool_name <> ''`, agentID, serverID); err != nil {
 			return err
+		}
+		if hadEnabled {
+			if _, err := tx.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,mcp_tool_name,enabled) VALUES ($1,'mcp',$2,'',true)
+ON CONFLICT (agent_id,resource_kind,resource_id,mcp_tool_name) DO UPDATE SET enabled=true`, agentID, serverID); err != nil {
+				return err
+			}
 		}
 		return tx.Commit()
 	}

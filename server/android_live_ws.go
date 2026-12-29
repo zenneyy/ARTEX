@@ -417,7 +417,7 @@ func (s *Server) serveAndroidLabWS(w http.ResponseWriter, r *http.Request, taskI
 				}
 			case "text":
 				txt := strings.TrimSpace(in.Text)
-				if txt != "" && len(txt) <= 256 && !strings.ContainsAny(txt, "\r\n\x00'`\";|&$()<>\\") {
+				if txt != "" && len(txt) <= 256 && !strings.ContainsAny(txt, "\r\n\x00'`\";|&$()<>\\*?[]~{}#!") {
 					escaped := strings.ReplaceAll(txt, " ", "%s")
 					_, _ = s.runAndroidLabADB(ctx, cfg, 4*time.Second, "shell", "input", "text", escaped)
 				}

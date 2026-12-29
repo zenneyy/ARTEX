@@ -3631,7 +3631,7 @@ func (t *ToolSet) fuzzParam() actool.CoreTool {
 					_ = WaitTargetGuard(ctx, t.taskID, targetURL)
 					maxRatePerKey := maxRateRetries
 					if unlimitedRateRetries {
-						maxRatePerKey = min(max(stallCutoff*4, 12), 50)
+						maxRatePerKey = max(stallCutoff*4, 12)
 					}
 					if authLocked {
 						break

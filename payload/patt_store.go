@@ -505,6 +505,13 @@ func InspectPATT(ctx context.Context, dir string) PATTStatus {
 		if out, gErr := runPATTGitExec(qCtx, cleanDir, brArgs, env); gErr == nil {
 			st.Branch = strings.TrimSpace(string(out))
 		}
+		cntArgs := append(append([]string{}, cfg...), "-C", cleanDir, "rev-list", "--count", "HEAD")
+		if out, gErr := runPATTGitExec(qCtx, cleanDir, cntArgs, env); gErr == nil {
+			var cnt int
+			if _, serr := fmt.Sscanf(strings.TrimSpace(string(out)), "%d", &cnt); serr == nil && cnt > 0 {
+				st.CommitCount = cnt
+			}
+		}
 	}
 
 	idx, err := LoadPATTIndex(cleanDir)

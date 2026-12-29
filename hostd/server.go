@@ -62,8 +62,9 @@ const (
 )
 
 const (
-	maxLogBytes = 256 << 10 // 单个任务保留的最大日志(超出截尾)
-	binDir      = "/usr/local/bin"
+	maxLogBytes     = 256 << 10 // 单个任务保留的最大日志(超出截尾)
+	binDir          = "/usr/local/bin"
+	maxRetainedJobs = 256
 )
 
 // Job 一次安装任务。
@@ -227,6 +228,7 @@ func (s *Server) start(parent context.Context, toolID, proxy string, sources Ins
 		State: StateQueued, StartedAt: time.Now(), cancel: cancel,
 	}
 	s.mu.Lock()
+	s.evictOldFinishedJobsLocked()
 	s.jobs[j.ID] = j
 	s.mu.Unlock()
 
@@ -305,6 +307,41 @@ func (s *Server) List() []*Job {
 		return out[i].StartedAt.After(out[j].StartedAt)
 	})
 	return out
+}
+
+func (s *Server) evictOldFinishedJobsLocked() {
+	if len(s.jobs) < maxRetainedJobs {
+		return
+	}
+	type candidate struct {
+		id string
+		at time.Time
+	}
+	var finished []candidate
+	for id, j := range s.jobs {
+		j.mu.Lock()
+		st := j.State
+		at := j.EndedAt
+		if at.IsZero() {
+			at = j.StartedAt
+		}
+		j.mu.Unlock()
+		if st == StateDone || st == StateFailed || st == StateCancelled {
+			finished = append(finished, candidate{id: id, at: at})
+		}
+	}
+	if len(finished) == 0 {
+		return
+	}
+	sort.Slice(finished, func(i, j int) bool {
+		return finished[i].at.Before(finished[j].at)
+	})
+	for _, c := range finished {
+		if len(s.jobs) < maxRetainedJobs {
+			break
+		}
+		delete(s.jobs, c.id)
+	}
 }
 
 // Cancel 取消任务。

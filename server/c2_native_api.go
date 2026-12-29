@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -200,7 +201,10 @@ func (s *Server) c2GeneratePayload(w http.ResponseWriter, r *http.Request) {
 		PollSeconds int    `json:"poll_seconds"`
 		JitterPct   *int   `json:"jitter_pct"`
 	}
-	_ = decode(r, &req)
+	if err := decode(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeErr(w, http.StatusBadRequest, "bad json: "+err.Error())
+		return
+	}
 	out, err := s.generateC2PayloadWithOpts(r.Context(), l, req.OS, req.Format, req.TTLMinutes, req.PollSeconds, req.JitterPct, "admin")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())

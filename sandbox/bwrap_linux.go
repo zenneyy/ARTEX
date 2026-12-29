@@ -10,63 +10,110 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/artex/config"
 )
 
+const bwrapNegativeTTL = 60 * time.Second
+
+type bwrapProbeState struct {
+	key       string
+	ok        bool
+	netOK     bool
+	path      string
+	expiresAt int64 // unix nanos; 0 = permanent until key change or InvalidateBwrapCache
+}
+
+type unshareProbeState struct {
+	key       string
+	ok        bool
+	path      string
+	expiresAt int64
+}
+
 var (
-	bwrapOnce      sync.Once
-	bwrapOK        bool
-	bwrapNetOK     bool
-	bwrapPath      string
-	unshareNetOnce sync.Once
-	unshareNetOK   bool
-	unsharePath    string
+	bwrapProbeMu   sync.Mutex
+	bwrapStatePtr  atomic.Pointer[bwrapProbeState]
+	unshareProbeMu sync.Mutex
+	unsharePtr     atomic.Pointer[unshareProbeState]
 )
+
+// InvalidateBwrapCache clears cached bubblewrap and unshare capability probes so
+// runtime environment/PATH/tool updates take effect on the next check.
+func InvalidateBwrapCache() {
+	bwrapStatePtr.Store(nil)
+	unsharePtr.Store(nil)
+}
+
+func currentBwrapProbeKey() string {
+	return os.Getenv("PATH") + "\x00" + os.Getenv("ARTEX_DISABLE_BWRAP")
+}
+
+func getUnshareState() unshareProbeState {
+	key := currentBwrapProbeKey()
+	now := time.Now().UnixNano()
+	if st := unsharePtr.Load(); st != nil && st.key == key && (st.expiresAt == 0 || now < st.expiresAt) {
+		return *st
+	}
+	unshareProbeMu.Lock()
+	defer unshareProbeMu.Unlock()
+	if st := unsharePtr.Load(); st != nil && st.key == key && (st.expiresAt == 0 || now < st.expiresAt) {
+		return *st
+	}
+	next := unshareProbeState{key: key}
+	if p, err := exec.LookPath("unshare"); err == nil {
+		next.path = p
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if exec.CommandContext(ctx, p, "-rn", "true").Run() == nil {
+			next.ok = true
+		}
+		cancel()
+	}
+	if !next.ok {
+		next.expiresAt = time.Now().Add(bwrapNegativeTTL).UnixNano()
+	}
+	unsharePtr.Store(&next)
+	return next
+}
 
 // ProbeUnshareNet tests whether unprivileged `unshare -rn true` succeeds on this host.
 func ProbeUnshareNet() bool {
-	unshareNetOnce.Do(func() {
-		p, err := exec.LookPath("unshare")
-		if err != nil {
-			return
-		}
-		unsharePath = p
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if exec.CommandContext(ctx, p, "-rn", "true").Run() == nil {
-			unshareNetOK = true
-		}
-	})
-	return unshareNetOK
+	return getUnshareState().ok
 }
 
 // WrapCommandWithUnshareNet wraps prog + args inside an isolated network namespace
 // when `unshare -rn` is supported by the host kernel.
 func WrapCommandWithUnshareNet(prog string, args []string) (string, []string, bool) {
-	if os.Getenv("ARTEX_DISABLE_BWRAP") == "1" || !ProbeUnshareNet() {
+	if os.Getenv("ARTEX_DISABLE_BWRAP") == "1" {
+		return prog, args, false
+	}
+	st := getUnshareState()
+	if !st.ok {
 		return prog, args, false
 	}
 	uArgs := make([]string, 0, len(args)+3)
 	uArgs = append(uArgs, "-rn", "--", prog)
 	uArgs = append(uArgs, args...)
-	return unsharePath, uArgs, true
+	return st.path, uArgs, true
 }
 
-// ProbeBwrap tests at runtime whether bubblewrap (`bwrap`) is installed AND allowed by
-// the current kernel/AppArmor/seccomp policy to create unprivileged user+PID namespaces.
-// Never claims namespace isolation if EPERM or missing binary occurs.
-func ProbeBwrap() bool {
-	bwrapOnce.Do(func() {
-		p, err := exec.LookPath("bwrap")
-		if err != nil {
-			bwrapOK = false
-			return
-		}
-		bwrapPath = p
+func getBwrapState() bwrapProbeState {
+	key := currentBwrapProbeKey()
+	now := time.Now().UnixNano()
+	if st := bwrapStatePtr.Load(); st != nil && st.key == key && (st.expiresAt == 0 || now < st.expiresAt) {
+		return *st
+	}
+	bwrapProbeMu.Lock()
+	defer bwrapProbeMu.Unlock()
+	if st := bwrapStatePtr.Load(); st != nil && st.key == key && (st.expiresAt == 0 || now < st.expiresAt) {
+		return *st
+	}
+	next := bwrapProbeState{key: key}
+	if p, err := exec.LookPath("bwrap"); err == nil {
+		next.path = p
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
 		cmd := exec.CommandContext(ctx, p,
 			"--ro-bind", "/", "/",
 			"--dev", "/dev",
@@ -76,10 +123,9 @@ func ProbeBwrap() bool {
 			"--",
 			"true",
 		)
-		if err := cmd.Run(); err == nil {
-			bwrapOK = true
+		if cmd.Run() == nil {
+			next.ok = true
 			netCtx, netCancel := context.WithTimeout(context.Background(), 2*time.Second)
-			defer netCancel()
 			netCmd := exec.CommandContext(netCtx, p,
 				"--ro-bind", "/", "/",
 				"--dev", "/dev",
@@ -90,10 +136,23 @@ func ProbeBwrap() bool {
 				"--",
 				"true",
 			)
-			bwrapNetOK = netCmd.Run() == nil
+			next.netOK = netCmd.Run() == nil
+			netCancel()
 		}
-	})
-	return bwrapOK
+		cancel()
+	}
+	if !next.ok {
+		next.expiresAt = time.Now().Add(bwrapNegativeTTL).UnixNano()
+	}
+	bwrapStatePtr.Store(&next)
+	return next
+}
+
+// ProbeBwrap tests at runtime whether bubblewrap (`bwrap`) is installed AND allowed by
+// the current kernel/AppArmor/seccomp policy to create unprivileged user+PID namespaces.
+// Never claims namespace isolation if EPERM or missing binary occurs.
+func ProbeBwrap() bool {
+	return getBwrapState().ok
 }
 
 // RequireBwrap reports whether fail-closed bubblewrap enforcement is requested via ARTEX_REQUIRE_BWRAP=1.
@@ -125,7 +184,8 @@ func wrapCommandWithBwrapInternal(workDir string, prog string, args []string, al
 		}
 		return prog, args, false, nil
 	}
-	if !ProbeBwrap() || strings.TrimSpace(workDir) == "" {
+	st := getBwrapState()
+	if !st.ok || strings.TrimSpace(workDir) == "" {
 		if RequireBwrap() {
 			return prog, args, false, fmt.Errorf("ARTEX_REQUIRE_BWRAP=1 is set but bubblewrap isolation is unavailable")
 		}
@@ -202,10 +262,10 @@ func wrapCommandWithBwrapInternal(workDir string, prog string, args []string, al
 		"--new-session",
 		"--die-with-parent",
 	)
-	if !allowNetwork && bwrapNetOK {
+	if !allowNetwork && st.netOK {
 		bArgs = append(bArgs, "--unshare-net")
 	}
 	bArgs = append(bArgs, "--", prog)
 	bArgs = append(bArgs, args...)
-	return bwrapPath, bArgs, true, nil
+	return st.path, bArgs, true, nil
 }

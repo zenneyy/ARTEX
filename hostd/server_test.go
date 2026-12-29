@@ -138,3 +138,24 @@ func TestSelfUpgradeRejectsDowngrade(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestEvictOldFinishedJobsKeepsActiveAndRecent(t *testing.T) {
+	srv := NewServer(context.Background(), log.New(io.Discard, "", 0))
+	base := time.Now().Add(-10 * time.Hour)
+	srv.mu.Lock()
+	srv.jobs["active-running"] = &Job{ID: "active-running", State: StateRunning, StartedAt: base}
+	for i := 0; i < maxRetainedJobs+20; i++ {
+		id := string(rune('a'+i%26)) + "-" + time.Duration(i).String()
+		srv.jobs[id] = &Job{ID: id, State: StateDone, StartedAt: base.Add(time.Duration(i) * time.Minute), EndedAt: base.Add(time.Duration(i) * time.Minute)}
+	}
+	srv.evictOldFinishedJobsLocked()
+	gotLen := len(srv.jobs)
+	_, activeKept := srv.jobs["active-running"]
+	srv.mu.Unlock()
+	if !activeKept {
+		t.Fatal("evictOldFinishedJobsLocked evicted active running job")
+	}
+	if gotLen >= maxRetainedJobs {
+		t.Fatalf("expected finished jobs evicted below %d, got %d", maxRetainedJobs, gotLen)
+	}
+}

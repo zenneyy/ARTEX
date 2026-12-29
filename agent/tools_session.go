@@ -529,8 +529,10 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 				user, pass, token = e.Username, e.Password, e.Token
 				authKindLabel = fmt.Sprintf("资产#%d 第 %d 条(%s)", a.AssetID, idx, authKind(e))
 				breakerKey, breakerHash = loginBreakerKey(t.taskID, a.AssetID, int64(idx), e.Username, e.Password+"\x00"+e.Token)
-				if locked, msg := loginBreakerCheck(breakerKey, breakerHash); locked {
-					return actool.Errorf(msg), nil
+				if EffectiveCapabilityProfile(t.taskID).Protection.AuthLockoutGuard {
+					if locked, msg := loginBreakerCheck(breakerKey, breakerHash); locked {
+						return actool.Errorf(msg), nil
+					}
 				}
 			}
 
@@ -875,8 +877,8 @@ func (t *ToolSet) sessionLogin() actool.CoreTool {
 			} else {
 				res["note"] = "会话已写入任务级 Netscape cookie jar；后续 http_request(session=同名) 与 curl -b/-c 自动共用此登录态。"
 			}
-			if breakerKey != "" {
-				switch classifyLoginOutcome(outcomeStatus) {
+			if breakerKey != "" && EffectiveCapabilityProfile(t.taskID).Protection.AuthLockoutGuard {
+				switch classifyLoginOutcomeWithContext(outcomeStatus, hdrFlat, bodySnippet) {
 				case "failure":
 					if note := loginBreakerRecordFailure(breakerKey, breakerHash, outcomeStatus); note != "" {
 						res["note"] = res["note"].(string) + "\n" + note

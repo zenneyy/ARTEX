@@ -4056,12 +4056,18 @@ export interface TaskCRSOverview {
   exploitation_mode?: ExploitationMode;
   recon_queues?: {
     pending_endpoints: number;
-    pending_js_bundles: number;
-    pending_binaries: number;
+    pending_binary_seeds?: number;
+    pending_binary_targets?: number;
+    pending_http_seeds?: number;
     pending_mobile_targets: number;
     pending_extension_targets?: number;
     pending_cloud_surfaces: number;
-    pending_auth_artifacts: number;
+    auth_artifacts?: number;
+    tech_fingerprints?: number;
+    // Legacy aliases retained for backwards compatibility with older mocks
+    pending_js_bundles?: number;
+    pending_binaries?: number;
+    pending_auth_artifacts?: number;
   };
   patch_watch?: {
     sources_total: number;

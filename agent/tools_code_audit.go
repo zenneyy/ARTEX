@@ -1145,8 +1145,12 @@ func (t *ToolSet) sastScan() actool.CoreTool {
 				}
 			}
 			var sastForwarded []map[string]any
+			maxSASTForward := 20
+			if EffectiveCapabilityProfile(t.taskID).IsUnlimited {
+				maxSASTForward = len(findings)
+			}
 			for i, f := range findings {
-				if i >= 20 {
+				if i >= maxSASTForward {
 					break
 				}
 				routes := extractCandidateRoutesFromTexts([]string{f.Code, f.Message, f.Path})

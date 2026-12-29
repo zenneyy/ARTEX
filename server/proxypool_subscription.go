@@ -172,41 +172,76 @@ func envProxyAddr() string {
 //
 // 只做「请求前 LookupIP + 请求时用域名」会留下 DNS rebinding 窗口：校验时解析到公网，
 // 建连时再解析到 127.0.0.1。这里把解析结果钉死在 dial 阶段，跳过任何被屏蔽的地址。
+func ssrfSafeDialContextFor(trustedProxies ...string) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if config.AllowInternalTargets() {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		// 显式配置了出口代理时，连接目标是代理本身（常见 127.0.0.1:7897），
+		// 不能被 SSRF 规则拦掉——代理是运维自己配置的可信出口。
+		if p := envProxyAddr(); p != "" && strings.EqualFold(p, addr) {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		for _, tp := range trustedProxies {
+			if normalized := normalizeProxyHostPort(tp); normalized != "" && strings.EqualFold(normalized, addr) {
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			}
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		dialer := &net.Dialer{}
+		var lastErr error
+		tried := false
+		for _, ip := range ips {
+			if isBlockedIP(ip.IP) {
+				continue
+			}
+			tried = true
+			conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		if !tried {
+			return nil, fmt.Errorf("订阅地址解析到回环/私网地址，已拒绝（防止 SSRF）")
+		}
+		return nil, lastErr
+	}
+}
+
+func normalizeProxyHostPort(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if !strings.Contains(v, "://") {
+		v = "http://" + v
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	if u.Port() != "" {
+		return u.Host
+	}
+	port := "80"
+	if strings.EqualFold(u.Scheme, "https") {
+		port = "443"
+	} else if strings.HasPrefix(strings.ToLower(u.Scheme), "socks") {
+		port = "1080"
+	}
+	return net.JoinHostPort(u.Hostname(), port)
+}
+
 func ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	if config.AllowInternalTargets() {
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
-	}
-	// 显式配置了出口代理时，连接目标是代理本身（常见 127.0.0.1:7897），
-	// 不能被 SSRF 规则拦掉——代理是运维自己配置的可信出口。
-	if p := envProxyAddr(); p != "" && strings.EqualFold(p, addr) {
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
-	}
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, err
-	}
-	dialer := &net.Dialer{}
-	var lastErr error
-	tried := false
-	for _, ip := range ips {
-		if isBlockedIP(ip.IP) {
-			continue
-		}
-		tried = true
-		conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-		if derr == nil {
-			return conn, nil
-		}
-		lastErr = derr
-	}
-	if !tried {
-		return nil, fmt.Errorf("订阅地址只解析到回环/私网/保留地址，已拒绝（防止 SSRF）")
-	}
-	return nil, lastErr
+	return ssrfSafeDialContextFor()(ctx, network, addr)
 }
 
 // decodeSubscriptionBase64 只在「文本里没有 scheme、也没有 YAML 结构」时尝试，
@@ -474,17 +509,29 @@ var subscriptionUserAgents = []string{
 // 按 subscriptionUserAgents 轮换 UA：订阅站常按 UA 返回 403 或不同格式的配置，
 // 不能假设浏览器 UA 能拿到 Clash 节点。只有 200 才算成功；403/401 继续换 UA，
 // 其他非 200 也换一次（有些站按 UA 返回不同状态码）。
-func fetchSubscriptionBody(ctx context.Context, rawURL string) ([]byte, string, error) {
+func fetchSubscriptionBody(ctx context.Context, rawURL string, trustedProxies ...string) ([]byte, string, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, "", fmt.Errorf("订阅地址必须是 http(s) 绝对地址")
 	}
-	if privateHost(u.Hostname()) {
+	if !config.AllowInternalTargets() && privateHost(u.Hostname()) {
 		return nil, "", fmt.Errorf("订阅地址解析到回环/私网地址，已拒绝（防止 SSRF）")
 	}
+	proxyFn := http.ProxyFromEnvironment
+	for _, tp := range trustedProxies {
+		if p := strings.TrimSpace(tp); p != "" {
+			if !strings.Contains(p, "://") {
+				p = "http://" + p
+			}
+			if pu, perr := url.Parse(p); perr == nil && pu.Host != "" {
+				proxyFn = http.ProxyURL(pu)
+				break
+			}
+		}
+	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           ssrfSafeDialContext,
+		Proxy:                 proxyFn,
+		DialContext:           ssrfSafeDialContextFor(trustedProxies...),
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          4,
 		IdleConnTimeout:       30 * time.Second,
@@ -502,7 +549,7 @@ func fetchSubscriptionBody(ctx context.Context, rawURL string) ([]byte, string, 
 			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
 				return fmt.Errorf("重定向到非 http(s) 地址")
 			}
-			if privateHost(req.URL.Hostname()) {
+			if !config.AllowInternalTargets() && privateHost(req.URL.Hostname()) {
 				return fmt.Errorf("重定向到回环/私网地址，已拒绝")
 			}
 			return nil
@@ -566,7 +613,13 @@ func (s *Server) proxyPoolSubscriptionFetch(w http.ResponseWriter, r *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	body, contentType, err := fetchSubscriptionBody(ctx, req.URL)
+	var trusted []string
+	if s != nil && s.m != nil {
+		if p := strings.TrimSpace(s.m.ProxyAddr()); p != "" {
+			trusted = append(trusted, p)
+		}
+	}
+	body, contentType, err := fetchSubscriptionBody(ctx, req.URL, trusted...)
 	if err != nil {
 		writeErr(w, 502, err.Error())
 		return

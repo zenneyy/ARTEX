@@ -1557,21 +1557,40 @@ func (m *Manager) GlobalProxy() string {
 
 // runVulnIntelSync drives periodic CVE/KEV/PoC/template synchronization when enabled.
 func (m *Manager) runVulnIntelSync() {
-	time.Sleep(90 * time.Second)
+	lifeCtx := context.Background()
+	if m != nil && m.lifeCtx != nil {
+		lifeCtx = m.lifeCtx
+	}
+	initTimer := time.NewTimer(90 * time.Second)
+	select {
+	case <-lifeCtx.Done():
+		initTimer.Stop()
+		return
+	case <-initTimer.C:
+	}
 	for {
+		if lifeCtx.Err() != nil {
+			return
+		}
 		if !m.pg.GetBool(settingVulnIntelOn, true) {
 			if m.vulnSyncMu.TryLock() {
 				m.refreshNucleiTemplates(m.vulnIntelProxy())
 				m.vulnSyncMu.Unlock()
 			}
 		} else {
-			ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+			ctx, cancel := context.WithTimeout(lifeCtx, 45*time.Minute)
 			if err := m.runVulnIntelPass(ctx); err != nil {
 				log.Printf("[vulnintel] 本轮跳过: %v", err)
 			}
 			cancel()
 		}
-		time.Sleep(defaultVulnIntelInterval)
+		waitTimer := time.NewTimer(defaultVulnIntelInterval)
+		select {
+		case <-lifeCtx.Done():
+			waitTimer.Stop()
+			return
+		case <-waitTimer.C:
+		}
 	}
 }
 

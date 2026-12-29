@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/sandbox"
@@ -130,6 +131,10 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 				_ = os.RemoveAll(path)
 				return actool.Errorf(err.Error()), nil
 			}
+			InvalidateSkillSnapshot()
+			InvalidateAssemblySnapshot()
+			agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
+			s.invalidateTaskAgents()
 			return actool.Text("skill created: " + a.Name), nil
 		})
 }
@@ -173,6 +178,10 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 			if err := os.WriteFile(full, []byte(a.Content), 0o644); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			InvalidateSkillSnapshot()
+			InvalidateAssemblySnapshot()
+			agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
+			s.invalidateTaskAgents()
 			return actool.Text("skill file written: " + a.Name + "/" + clean), nil
 		})
 }
@@ -228,8 +237,8 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 				guard.RecordSecurityEvent("custom_tool", "high", fmt.Sprintf("rejected create_custom_tool key=%q err=%v", a.Key, err))
 				return actool.Errorf(err.Error()), nil
 			}
-			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
-				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
+			if !isValidOptionalSchema(a.Schema) {
+				return actool.Errorf("schema 必须是合法 JSON 对象"), nil
 			}
 			if exist, _ := s.m.pg.GetTool(a.Key); exist != nil {
 				return actool.Errorf("该 key 已存在: " + a.Key), nil
@@ -237,6 +246,8 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 			if err := s.m.pg.CreateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			InvalidateToolSnapshot()
+			s.invalidateTaskAgents()
 			return actool.Text("custom tool created: " + a.Key), nil
 		})
 }
@@ -255,12 +266,14 @@ func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 				guard.RecordSecurityEvent("custom_tool", "high", fmt.Sprintf("rejected update_custom_tool key=%q err=%v", a.Key, err))
 				return actool.Errorf(err.Error()), nil
 			}
-			if a.Kind == "http" && !hasSchemaProps(a.Schema) {
-				return actool.Errorf("http 工具必须提供参数 JSON Schema(不能留空)"), nil
+			if !isValidOptionalSchema(a.Schema) {
+				return actool.Errorf("schema 必须是合法 JSON 对象"), nil
 			}
 			if err := s.m.pg.UpdateCustomTool(toDBTool(a)); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			InvalidateToolSnapshot()
+			s.invalidateTaskAgents()
 			return actool.Text("custom tool updated: " + a.Key), nil
 		})
 }

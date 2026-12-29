@@ -1040,6 +1040,10 @@ func (r *CRSRuntime) FlushQueuedToRunningDaemons() (flushedHTTP, flushedBinary i
 	startedBins, _ := r.ConsumeQueuedBinaryTargets(r.Context(), 4)
 	flushedBinary += len(startedBins)
 	binRun, apiRun := r.HasRunningDaemons()
+	drainLimit := 32
+	if EffectiveCapabilityProfile(r.TaskID).IsUnlimited {
+		drainLimit = 0
+	}
 	if apiRun && r.APIFuzzMgr != nil {
 		var liveAPI []string
 		for _, s := range r.APIFuzzMgr.ListSessions() {
@@ -1048,7 +1052,7 @@ func (r *CRSRuntime) FlushQueuedToRunningDaemons() (flushedHTTP, flushedBinary i
 			}
 		}
 		if len(liveAPI) > 0 {
-			for _, hs := range r.DrainHTTPSeeds(32) {
+			for _, hs := range r.DrainHTTPSeeds(drainLimit) {
 				seed := map[string]any{
 					"method":  hs.Method,
 					"path":    hs.Path,
@@ -1063,7 +1067,7 @@ func (r *CRSRuntime) FlushQueuedToRunningDaemons() (flushedHTTP, flushedBinary i
 					}
 				}
 			}
-			for _, ep := range r.DrainEndpoints(32) {
+			for _, ep := range r.DrainEndpoints(drainLimit) {
 				seed := map[string]any{
 					"method": ep.Method,
 					"url":    ep.URL,
@@ -1088,7 +1092,7 @@ func (r *CRSRuntime) FlushQueuedToRunningDaemons() (flushedHTTP, flushedBinary i
 			}
 		}
 		if len(liveBin) > 0 {
-			for _, bs := range r.DrainBinarySeeds(32) {
+			for _, bs := range r.DrainBinarySeeds(drainLimit) {
 				for _, sid := range liveBin {
 					if _, err := r.FuzzMgr.InjectSeed(sid, bs.RawBytes, bs.Source); err == nil {
 						flushedBinary++

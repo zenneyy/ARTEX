@@ -72,8 +72,8 @@ func (s *Server) pgCreateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
-		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
+	if !isValidOptionalSchema(req.Schema) {
+		writeErr(w, 400, "schema 必须是合法 JSON 对象")
 		return
 	}
 	if exist, _ := pg.GetTool(req.Key); exist != nil {
@@ -120,8 +120,8 @@ func (s *Server) pgUpdateCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Kind == "http" && !hasSchemaProps(req.Schema) {
-		writeErr(w, 400, "http 工具必须提供参数 JSON Schema(不能留空)")
+	if !isValidOptionalSchema(req.Schema) {
+		writeErr(w, 400, "schema 必须是合法 JSON 对象")
 		return
 	}
 	if err := pg.UpdateCustomTool(&db.Tool{
@@ -310,7 +310,7 @@ func (s *Server) customTools() ([]actool.CoreTool, error) {
 // buildCustomTool turns one custom-tool row into a CoreTool. Empty schema → a thin
 // {args:string} (薄壳工具), so command/http templates can use {args}.
 func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
-	schema := ensureSchema(t.Schema)
+	schema := ensureSchemaForKind(t.Kind, t.Schema)
 	key, kind, execRaw := t.Key, t.Kind, t.Exec
 	run := func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 		var params map[string]any
@@ -342,9 +342,17 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 	})
 }
 
+// isValidOptionalSchema accepts empty schemas (for no-arg tools) or valid JSON objects.
+func isValidOptionalSchema(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return true
+	}
+	var m map[string]any
+	return json.Unmarshal(raw, &m) == nil
+}
+
 // hasSchemaProps reports whether raw is a JSON-Schema object with ≥1 property.
-// http tools require an explicit schema (the auto {args} shell can't name the
-// {param} placeholders in URL/headers/body), so an empty schema is rejected.
 func hasSchemaProps(raw json.RawMessage) bool {
 	if len(raw) == 0 {
 		return false
@@ -355,6 +363,29 @@ func hasSchemaProps(raw json.RawMessage) bool {
 	}
 	props, _ := m["properties"].(map[string]any)
 	return len(props) > 0
+}
+
+// ensureSchemaForKind returns the schema for a custom tool: http tools with an
+// empty schema normalize to {"type":"object","properties":{}} (no-arg calls),
+// while command/script/shell default to a thin {args:string}.
+func ensureSchemaForKind(kind string, raw json.RawMessage) map[string]any {
+	if kind == "http" {
+		var m map[string]any
+		if len(raw) > 0 {
+			_ = json.Unmarshal(raw, &m)
+		}
+		if len(m) == 0 {
+			m = map[string]any{"type": "object"}
+		}
+		if _, ok := m["type"]; !ok {
+			m["type"] = "object"
+		}
+		if _, ok := m["properties"].(map[string]any); !ok {
+			m["properties"] = map[string]any{}
+		}
+		return m
+	}
+	return ensureSchema(raw)
 }
 
 // ensureSchema returns the tool's schema, or a thin {args:string} when none given.
@@ -537,8 +568,8 @@ func validateCustomToolSpec(ctx context.Context, kind string, execRaw json.RawMe
 				return fmt.Errorf("http header %q 含有非法换行或空字节", k)
 			}
 		}
-		if !strings.Contains(spec.URL, "{") {
-			if err := sandbox.ValidateExternalURLWithOptions(ctx, spec.URL, sandbox.SSRFOptions{
+		if candidateURL, ok := staticURLForPrecheck(spec.URL); ok {
+			if err := sandbox.ValidateExternalURLWithOptions(ctx, candidateURL, sandbox.SSRFOptions{
 				BlockPrivate:                 false,
 				RespectInternalTargetsConfig: true,
 				BlockedPorts:                 controlPorts,
@@ -546,15 +577,44 @@ func validateCustomToolSpec(ctx context.Context, kind string, execRaw json.RawMe
 				return fmt.Errorf("http url 安全校验失败: %w", err)
 			}
 		}
-		if strings.TrimSpace(spec.Proxy) != "" && !strings.Contains(spec.Proxy, "{") {
-			if err := validateProxyURL(ctx, spec.Proxy, controlPorts...); err != nil {
-				return fmt.Errorf("http proxy 安全校验失败: %w", err)
+		if p := strings.TrimSpace(spec.Proxy); p != "" {
+			if candidateProxy, ok := staticURLForPrecheck(p); ok {
+				if err := validateProxyURL(ctx, candidateProxy, controlPorts...); err != nil {
+					return fmt.Errorf("http proxy 安全校验失败: %w", err)
+				}
 			}
 		}
 		return nil
 	default:
 		return fmt.Errorf("kind 需为 command / script / http / shell")
 	}
+}
+
+var reURLTemplatePlaceholder = regexp.MustCompile(`\{[^}]*\}`)
+
+// staticURLForPrecheck returns a sanitized URL for save-time SSRF validation when
+// the scheme + authority (host/port) are static (contain no {placeholder} tokens).
+// URLs whose scheme or host itself is templated return ("", false) and are checked
+// at invocation time in runHTTPTool after placeholder expansion.
+func staticURLForPrecheck(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	schemeEnd := strings.Index(trimmed, "://")
+	if schemeEnd <= 0 || strings.ContainsAny(trimmed[:schemeEnd], "{}") {
+		return "", false
+	}
+	rest := trimmed[schemeEnd+3:]
+	authEnd := strings.IndexAny(rest, "/?#")
+	authority := rest
+	if authEnd >= 0 {
+		authority = rest[:authEnd]
+	}
+	if strings.ContainsAny(authority, "{}") {
+		return "", false
+	}
+	return reURLTemplatePlaceholder.ReplaceAllString(trimmed, "placeholder"), true
 }
 
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp

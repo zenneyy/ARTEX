@@ -238,7 +238,7 @@ func TestEnsurePATTRepo_UsesLocalRunnerAndPreservesMountDir(t *testing.T) {
 			if err != nil {
 				t.Fatalf("initial EnsurePATTRepo (%s) over HTTP failed: %v", objFmt, err)
 			}
-			if !st1.Available || st1.CategoryCount != 3 || st1.CommitSHA == "" {
+			if !st1.Available || st1.CategoryCount != 3 || st1.CommitSHA == "" || st1.CommitCount != 1 {
 				t.Fatalf("unexpected PATT status after clone (%s): %+v", objFmt, st1)
 			}
 			afterFI, err := os.Stat(destDir)

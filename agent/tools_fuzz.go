@@ -585,7 +585,11 @@ func (t *ToolSet) fuzzStartDaemon() actool.CoreTool {
 				if root := t.taskWorkRoot(); root != "" {
 					rt.SetWorkRoot(root)
 				}
-				for _, bs := range rt.DrainBinarySeeds(16) {
+				binSeedLimit := 16
+				if EffectiveCapabilityProfile(t.taskID).IsUnlimited {
+					binSeedLimit = 0
+				}
+				for _, bs := range rt.DrainBinarySeeds(binSeedLimit) {
 					if _, serr := mgr.InjectSeed(tel.SessionID, bs.RawBytes, bs.Source); serr == nil {
 						drainedSeeds++
 					}
@@ -1302,7 +1306,11 @@ func (t *ToolSet) fuzzGetCoverageBitmap() actool.CoreTool {
 				}
 				mgr := t.FuzzMgr()
 				drainedInjected := 0
-				for _, bs := range rt.DrainBinarySeeds(16) {
+				binSeedLimit := 16
+				if EffectiveCapabilityProfile(t.taskID).IsUnlimited {
+					binSeedLimit = 0
+				}
+				for _, bs := range rt.DrainBinarySeeds(binSeedLimit) {
 					injected := false
 					if in.SessionID != "" && mgr != nil {
 						if _, ierr := mgr.InjectSeed(in.SessionID, bs.RawBytes, bs.Source); ierr == nil {

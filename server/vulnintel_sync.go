@@ -92,7 +92,11 @@ func (m *Manager) SyncVulnIntelNow() bool {
 	}
 	m.vulnSyncRunning.Store(true)
 	m.vulnSyncStartedAt.Store(time.Now().Unix())
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
+	baseCtx := context.Background()
+	if m.lifeCtx != nil {
+		baseCtx = m.lifeCtx
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 45*time.Minute)
 	m.storeSyncCancel(cancel)
 	go func() {
 		defer m.vulnSyncMu.Unlock()

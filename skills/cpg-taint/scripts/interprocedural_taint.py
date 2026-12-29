@@ -571,4 +571,6 @@ def build_sink_lookup():
             lookup[f] = vuln_class
     return lookup
 
-# Cleanly removed legacy duplicate block
+
+if __name__ == "__main__":
+    main()

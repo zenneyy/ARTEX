@@ -1342,7 +1342,7 @@ func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool)
 	}
 	// Wrap with recorder, tagged with this profile's name, plus anti-block pacer.
 	if p, _ := s.m.pg.ProfileByID(id); p != nil {
-		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).SetBodyMode(s.m.LLMRecordBodyMode).SetBodyMode(s.m.LLMRecordBodyMode)
+		prov = llmrec.Wrap(prov, s.m.PG(), cfg.Model, p.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled).SetBodyMode(s.m.LLMRecordBodyMode)
 		prov = bindSideProvider(prov, cfg, id, p.Name)
 	}
 	prov = llmpool.WrapWithPacer(s.llmPacer, id, prov)
@@ -5219,6 +5219,12 @@ func trafficStatusCounts(tr *traffic.Traffic, f traffic.PageQuery) map[string]in
 		like := "%" + escapeLike(qStr) + "%"
 		add(`(host LIKE ? ESCAPE '\' OR url LIKE ? ESCAPE '\' OR url_template LIKE ? ESCAPE '\' OR method LIKE ? ESCAPE '\' OR content_type LIKE ? ESCAPE '\' OR CAST(status AS TEXT) LIKE ? ESCAPE '\')`, like, like, like, like, like, like)
 	}
+	if bodyStr := strings.TrimSpace(f.Body); len([]rune(bodyStr)) >= 3 {
+		var ftsExist int
+		if err := tr.DB().QueryRow(`SELECT 1 FROM sqlite_master WHERE type='table' AND name='ex_fts'`).Scan(&ftsExist); err == nil && ftsExist == 1 {
+			add(`rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, `"`+strings.ReplaceAll(bodyStr, `"`, `""`)+`"`)
+		}
+	}
 	var c2, c3, c4, c5 int
 	err := tr.DB().QueryRow(`SELECT
 		COALESCE(SUM(CASE WHEN status>=200 AND status<300 THEN 1 ELSE 0 END), 0),
@@ -6803,7 +6809,7 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 	if len(dbFindings) == 0 {
 		nodeFindings, _ = t.Store.ListByKind(db.KindFinding, 1000)
 	}
-	counts, _ := s.m.Assets().CountsByType()
+	counts, _ := s.exportTaskAssetsByType(t)
 	if counts == nil {
 		counts = map[string]int{}
 	}

@@ -783,7 +783,8 @@ func (s *Server) recordArtifactAbs(abs, taskKey string, findingID int64, name, k
 		s.enqueueArtifactPreview(existing, false)
 		return existing
 	}
-	existing, err := pg.FindTaskArtifactBySHA(context.Background(), taskKey, sha, size)
+	ctx := s.serverCtx()
+	existing, err := pg.FindTaskArtifactBySHA(ctx, taskKey, sha, size)
 	if err != nil {
 		return nil, fmt.Errorf("检查附件去重失败：%w", err)
 	}
@@ -809,8 +810,12 @@ func (s *Server) recordArtifactAbs(abs, taskKey string, findingID int64, name, k
 		return nil, fmt.Errorf("创建附件目录失败：%w", err)
 	}
 	_ = os.Chmod(dir, os.ModeSetgid|0o770)
+	shortSHA := sha
+	if len(shortSHA) > 8 {
+		shortSHA = shortSHA[:8]
+	}
 	storage := filepath.Join("tasks", taskKey, "artifacts",
-		fmt.Sprintf("%d-%s", time.Now().UnixNano(), name))
+		fmt.Sprintf("%d-%s-%s", time.Now().UnixNano(), shortSHA, name))
 	dst := filepath.Join(s.m.dir, storage)
 	if err := os.WriteFile(dst, data, 0o600); err != nil {
 		return nil, fmt.Errorf("写入附件失败：%w", err)
@@ -824,7 +829,7 @@ func (s *Server) recordArtifactAbs(abs, taskKey string, findingID int64, name, k
 		a.PreviewState = "pending" // 前端立即显示“生成中”，worker 接上后覆盖
 	}
 	maxCount, maxBytes := pg.ArtifactQuota()
-	saved, duplicate, err := pg.InsertTaskArtifactWithinQuota(context.Background(), a, maxCount, maxBytes)
+	saved, duplicate, err := pg.InsertTaskArtifactWithinQuota(ctx, a, maxCount, maxBytes)
 	if err != nil {
 		_ = os.Remove(dst)
 		return nil, fmt.Errorf("登记附件失败：%w", err)

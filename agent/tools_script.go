@@ -211,7 +211,11 @@ func (t *ToolSet) runScript() actool.CoreTool {
 				timeout = int(maxBash.Seconds())
 			}
 			q := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
-			parts := []string{"timeout", fmt.Sprint(timeout), "bash", q(abs)}
+			interp := "bash"
+			if strings.HasSuffix(strings.ToLower(abs), ".py") {
+				interp = "python3"
+			}
+			parts := []string{"timeout", fmt.Sprint(timeout), interp, q(abs)}
 			for _, arg := range a.Args {
 				parts = append(parts, q(arg))
 			}

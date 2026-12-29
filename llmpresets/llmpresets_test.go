@@ -56,6 +56,16 @@ func TestPresetsWellFormed(t *testing.T) {
 	if zenP.MaxTokens != 0 || goP.MaxTokens != 0 {
 		t.Fatalf("gateway presets must not hardcode 8192 cap: zen=%d go=%d", zenP.MaxTokens, goP.MaxTokens)
 	}
+	for _, p := range all {
+		if p.MaxTokens == 4096 || p.MaxTokens == 8192 {
+			t.Fatalf("preset %s must not hardcode legacy token cap %d", p.ID, p.MaxTokens)
+		}
+		for _, m := range p.Models {
+			if m.MaxTokens == 4096 || m.MaxTokens == 8192 {
+				t.Fatalf("preset %s model %s must not hardcode legacy token cap %d", p.ID, m.ID, m.MaxTokens)
+			}
+		}
+	}
 	var foundLongcatFree bool
 	for _, m := range zenP.Models {
 		if m.ID == "longcat-2.5-preview-free" {

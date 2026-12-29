@@ -270,6 +270,7 @@ func (s *Server) regressionHTTPClient() (*http.Client, func(), error) {
 		DialContext: sandbox.SSRFProtectedDialContextWithOptions(sandbox.SSRFOptions{
 			BlockPrivate:                 true,
 			RespectInternalTargetsConfig: true,
+			BlockedPorts:                 s.activeControlPorts(),
 		}),
 		MaxIdleConns: 4, IdleConnTimeout: 30 * time.Second,
 		TLSHandshakeTimeout: 15 * time.Second, ForceAttemptHTTP2: true,

@@ -697,8 +697,12 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 				if root := t.taskWorkRoot(); root != "" {
 					rt.SetWorkRoot(root)
 				}
+				seedLimit, epLimit := 16, 24
+				if EffectiveCapabilityProfile(t.taskID).IsUnlimited {
+					seedLimit, epLimit = 0, 0
+				}
 				drainedSeeds := 0
-				for _, hs := range rt.DrainHTTPSeeds(16) {
+				for _, hs := range rt.DrainHTTPSeeds(seedLimit) {
 					seed := map[string]any{
 						"method": hs.Method,
 						"path":   hs.Path,
@@ -709,7 +713,7 @@ func (t *ToolSet) apiFuzzStartDaemon() actool.CoreTool {
 						drainedSeeds++
 					}
 				}
-				for _, ep := range rt.DrainEndpoints(24) {
+				for _, ep := range rt.DrainEndpoints(epLimit) {
 					if t.APIFuzzMgr().InjectSeed(tel.SessionID, map[string]any{
 						"method": ep.Method,
 						"url":    ep.URL,

@@ -85,9 +85,10 @@ func TestHeapModeler_SafeLinkingAndDisplacement(t *testing.T) {
 			} `json:"chunks"`
 		} `json:"heap_simulation"`
 		Displacement struct {
-			BytesToTargetHeader  int  `json:"bytes_to_target_header"`
-			BytesToTargetPayload int  `json:"bytes_to_target_payload"`
-			IsAdjacent           bool `json:"is_adjacent"`
+			BytesToTargetPrevSize int  `json:"bytes_to_target_prev_size"`
+			BytesToTargetHeader   int  `json:"bytes_to_target_header"`
+			BytesToTargetPayload  int  `json:"bytes_to_target_payload"`
+			IsAdjacent            bool `json:"is_adjacent"`
 		} `json:"displacement"`
 		SafeLinking struct {
 			OriginalTargetPtr    string `json:"original_target_ptr"`
@@ -116,9 +117,13 @@ func TestHeapModeler_SafeLinkingAndDisplacement(t *testing.T) {
 		t.Errorf("expected chunk 0 size 48 (aligned), got %d", c0.ChunkSize)
 	}
 
-	// Verify displacement between chunk 0 user data and chunk 1 header is 32 bytes (48 - 16)
-	if out.Displacement.BytesToTargetHeader != 32 {
-		t.Errorf("expected bytes_to_target_header 32, got %d", out.Displacement.BytesToTargetHeader)
+	// Verify displacement between chunk 0 user data (0x10) and chunk 1 prev_size (0x30) is 32 bytes,
+	// and mchunk_size header (0x38) is 40 bytes.
+	if out.Displacement.BytesToTargetPrevSize != 32 {
+		t.Errorf("expected bytes_to_target_prev_size 32, got %d", out.Displacement.BytesToTargetPrevSize)
+	}
+	if out.Displacement.BytesToTargetHeader != 40 {
+		t.Errorf("expected bytes_to_target_header 40, got %d", out.Displacement.BytesToTargetHeader)
 	}
 	if !out.Displacement.IsAdjacent {
 		t.Errorf("expected is_adjacent true for chunks 0 and 1")

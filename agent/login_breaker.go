@@ -55,10 +55,32 @@ type loginBreakerState struct {
 }
 
 var (
-	loginBreakerMu     sync.Mutex
-	loginBreakerStates = map[string]*loginBreakerState{}
-	loginBreakerNow    = time.Now // 测试注入用
+	loginBreakerMu             sync.Mutex
+	loginBreakerStates         = map[string]*loginBreakerState{}
+	loginBreakerNow            = time.Now // 测试注入用
+	loginBreakerThresholdCfg   int
+	loginBreakerLockTTLCfg     time.Duration
 )
+
+// SetLoginBreakerConfig configures threshold and lock TTL overrides (<=0 restores package defaults).
+func SetLoginBreakerConfig(threshold int, lockTTL time.Duration) {
+	loginBreakerMu.Lock()
+	loginBreakerThresholdCfg = threshold
+	loginBreakerLockTTLCfg = lockTTL
+	loginBreakerMu.Unlock()
+}
+
+func currentLoginBreakerConfigLocked() (int, time.Duration) {
+	th := loginBreakerThresholdCfg
+	if th <= 0 {
+		th = loginBreakerThreshold
+	}
+	ttl := loginBreakerLockTTLCfg
+	if ttl <= 0 {
+		ttl = loginBreakerLockTTL
+	}
+	return th, ttl
+}
 
 // loginBreakerKey 返回一条预置凭据的熔断状态键与其内容哈希。键按任务隔离
 // （不同任务对同一资产的尝试互不影响），哈希含凭据内容——改密即换身份。
@@ -121,14 +143,15 @@ func loginBreakerRecordFailure(key, secretHash string, status int) string {
 	st.LastStatus = status
 	st.HalfOpenProbeUntil = time.Time{}
 	st.UpdatedAt = now
-	if st.Failures >= loginBreakerThreshold {
-		st.LockedUntil = now.Add(loginBreakerLockTTL)
+	th, ttl := currentLoginBreakerConfigLocked()
+	if st.Failures >= th {
+		st.LockedUntil = now.Add(ttl)
 		return fmt.Sprintf(
 			"⚠️ 该预置凭据已连续 %d 次鉴权失败（HTTP %d），已熔断 %s：后续 session_login 引用此凭据将被本地拒绝、不再发请求，避免触发目标账号锁定策略锁死客户账号。请换资产上的其他凭据（auth_index）、改测未授权面，或通知操作员更新/重置该凭据。",
-			st.Failures, status, loginBreakerLockTTL)
+			st.Failures, status, ttl)
 	}
 	return fmt.Sprintf("该预置凭据已连续 %d 次鉴权失败（HTTP %d）；再失败 %d 次将熔断并不再向目标发起登录。请优先换 auth_index 或改测未授权面。",
-		st.Failures, status, loginBreakerThreshold-st.Failures)
+		st.Failures, status, th-st.Failures)
 }
 
 // loginBreakerRecordSuccess 记一次登录成功：清零计数、解除熔断。

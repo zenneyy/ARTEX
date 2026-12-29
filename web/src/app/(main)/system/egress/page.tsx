@@ -139,6 +139,7 @@ export default function EgressPage() {
     if (busyId !== null) return;
     setBusyId(row.id);
     try {
+      // biome-ignore lint/correctness/useHookAtTopLevel: api.useSSHProvider is an API client method, not a React hook.
       const r = await api.useSSHProvider(row.id);
       toast.success(`已加入代理池：${r.socks_addr}（socks5 上游已允许）`);
     } catch (e) {

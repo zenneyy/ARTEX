@@ -361,16 +361,14 @@ func (s *Server) validateWebshellTargetURL(ctx context.Context, taskID int64, ra
 // 目标常见自签证书 / 只有 IP 没有 SAN 的证书，严格校验会让所有命令执行直接失败
 // （x509: doesn't contain any IP SANs）；目标已拿下，证书链不是这条链路的信任边界。
 func (s *Server) webshellHTTPClient(timeout time.Duration) (*http.Client, func()) {
-	tr, ephemeral := proxyTransportWithFlag(s.m.ProxyAddr(), s.m.ProxyCACert())
+	tr, _ := proxyTransportWithFlag(s.m.ProxyAddr(), s.m.ProxyCACert())
 	tr = tr.Clone()
 	if tr.TLSClientConfig == nil {
 		tr.TLSClientConfig = &tls.Config{}
 	}
 	tr.TLSClientConfig.InsecureSkipVerify = true
 	cleanup := func() {
-		if ephemeral {
-			tr.CloseIdleConnections()
-		}
+		tr.CloseIdleConnections()
 	}
 	return &http.Client{
 		Transport: tr,

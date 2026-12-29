@@ -450,7 +450,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 			return ""
 		}
 		fsSnap := loadSkillsSnapshot(skillDir)
-		const maxRunes = 10000
+		maxRunes := agent.MaxSkillIndexRunes()
 		var b strings.Builder
 		b.WriteString("【技能速查（你已绑定的 skill；命中场景必须先调 Skill 元工具加载全文再动手）】\n")
 		used := len([]rune(b.String()))
@@ -462,7 +462,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				line += "：" + d
 			}
 			line += "\n"
-			if used+len([]rune(line)) > maxRunes {
+			if maxRunes > 0 && used+len([]rune(line)) > maxRunes {
 				short := "- " + n + "\n"
 				if used+len([]rune(short)) > maxRunes {
 					truncated = true

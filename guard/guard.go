@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"net/url"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -536,7 +537,14 @@ func (g *Guard) evaluateToolPolicyWithState(ctx context.Context, toolName string
 			fallbackCmd = extractAuditCommand(toolName, rawInput)
 		}
 		if fallbackCmd != "" {
-			if reason, blocked := CheckSensitiveCommandText(fallbackCmd, []string{"/var/lib/artex-secrets", "/etc/shadow", "/var/run/docker.sock"}); blocked {
+			fallbackDenied := []string{"/var/lib/artex-secrets", "/etc/shadow", "/var/run/docker.sock"}
+			if secDir := strings.TrimSpace(config.SecretDir()); secDir != "" && len(secDir) > 1 {
+				fallbackDenied = append(fallbackDenied, filepath.Clean(secDir))
+			}
+			if cfgPath := strings.TrimSpace(config.Path()); filepath.IsAbs(cfgPath) {
+				fallbackDenied = append(fallbackDenied, filepath.Clean(cfgPath))
+			}
+			if reason, blocked := CheckSensitiveCommandText(fallbackCmd, fallbackDenied); blocked {
 				return GuardBlockAttribution{
 					Tool:        toolName,
 					Class:       BlockClassPathPolicy,

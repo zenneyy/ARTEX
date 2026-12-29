@@ -115,8 +115,17 @@ detect_compose_args(){
     ENABLE_ANDROID=1
     upsert_env ARTEX_ANDROID_BRIDGE "1"
     [ -z "$(env_val ARTEX_ANDROID_DEVICE_MODE)" ] && upsert_env ARTEX_ANDROID_DEVICE_MODE "auto"
-    [ -z "$(env_val ARTEX_ANDROID_ADB_SOCKET)" ] && upsert_env ARTEX_ANDROID_ADB_SOCKET "tcp:127.0.0.1:5037"
-    [ -z "$(env_val ARTEX_ANDROID_FRIDA_ADDR)" ] && upsert_env ARTEX_ANDROID_FRIDA_ADDR "127.0.0.1:27042"
+    if [ -z "$(env_val ARTEX_ANDROID_ADB_SOCKET)" ] || [ "$(env_val ARTEX_ANDROID_ADB_SOCKET)" = "tcp:127.0.0.1:5037" ]; then
+      upsert_env ARTEX_ANDROID_ADB_SOCKET "tcp:host.docker.internal:5037"
+    fi
+    if [ -z "$(env_val ARTEX_ANDROID_FRIDA_ADDR)" ] || [ "$(env_val ARTEX_ANDROID_FRIDA_ADDR)" = "127.0.0.1:27042" ]; then
+      upsert_env ARTEX_ANDROID_FRIDA_ADDR "host.docker.internal:27042"
+    fi
+    if [ -z "$(env_val ARTEX_ADB_BIND_IP)" ]; then
+      local gw_ip
+      gw_ip="$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null | head -n1 || true)"
+      upsert_env ARTEX_ADB_BIND_IP "${gw_ip:-172.17.0.1}"
+    fi
     COMPOSE_ARGS=(--profile android)
     COMPOSE_SERVICES=(artex artex-runner artex-adb)
   fi

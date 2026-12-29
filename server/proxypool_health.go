@@ -129,8 +129,20 @@ func (m *Manager) runProxyPoolHealthCheck(parentCtx context.Context) {
 				if !isMihomoEntry {
 					continue
 				}
-				if mst.Running && dead < len(enabled) {
-					continue
+				if mst.Running {
+					nextNode, rotErr := m.mihomo.RotateHealthyNode(ctx, "", target, "")
+					if rotErr != nil {
+						log.Printf("[proxypool] mihomo 节点轮换失败: %v", rotErr)
+					} else {
+						recheck := checkOneProxy(ctx, i, maskProxy(e.URL), e.URL, target, defaultProxyCheckTimeout)
+						if recheck.OK {
+							log.Printf("[proxypool] mihomo 已自动轮换至健康节点 %s，复验连通性通过", nextNode)
+							m.traffic.ProxyPoolReportOK(e.URL)
+							results[i] = recheck
+							dead--
+						}
+					}
+					break
 				}
 				if rst, rerr := m.mihomo.RestartFromConfig(ctx, port); rerr != nil {
 					log.Printf("[proxypool] 自动拉起 mihomo 失败: %v", rerr)

@@ -30,8 +30,6 @@ import (
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/llmpresets"
 	"github.com/Autumn-27/artex/sandbox"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/skill"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -1284,15 +1282,8 @@ type skillFileNode struct {
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	_ = os.MkdirAll(s.skillDir, 0o755)
-	allReg, _ := skill.LoadDir(s.skillDir)
-	metaByDir := map[string]skill.Skill{}
-	if allReg != nil {
-		for _, sk := range allReg.List() {
-			if sk.Dir != "" {
-				metaByDir[filepath.Base(sk.Dir)] = sk
-			}
-		}
-	}
+	fsSnap := loadSkillsSnapshot(s.skillDir)
+	metaByDir := fsSnap.byDir
 	entries, err := os.ReadDir(s.skillDir)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -1310,13 +1301,16 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 			statBySkill[st.Skill] = st
 		}
 	}
-	tagsByDir := LoadSkillTags(s.skillDir)
+	tagsByDir := fsSnap.tagsByDir
 	nodes := []skillFileNode{}
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		dirName := e.Name()
+		if isIgnoredSkillEntry(dirName) {
+			continue
+		}
 		node := skillFileNode{Name: dirName, Agents: []string{}}
 		if st, ok := statBySkill[dirName]; ok {
 			node.Calls, node.Tasks, node.Agents, node.LastUsed = st.Calls, st.Tasks, st.Agents, st.LastUsed
@@ -1463,6 +1457,10 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateSkillSnapshot()
+	InvalidateAssemblySnapshot()
+	agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
+	s.invalidateTaskAgents()
 	writeJSON(w, 201, map[string]any{"name": body.Name})
 }
 
@@ -1502,6 +1500,10 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateSkillSnapshot()
+	InvalidateAssemblySnapshot()
+	agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1787,6 +1789,7 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	InvalidateSkillSnapshot()
 	InvalidateAssemblySnapshot()
+	agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
 	s.invalidateTaskAgents()
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
 }
@@ -1822,6 +1825,7 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	}
 	InvalidateSkillSnapshot()
 	InvalidateAssemblySnapshot()
+	agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
 	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"deleted": name})
 }
@@ -1907,9 +1911,16 @@ func walkSkillFiles(root string) ([]string, error) {
 		if relErr != nil || rel == "." {
 			return nil
 		}
+		name := d.Name()
+		if isIgnoredSkillEntry(name) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
 		if d.IsDir() {
 			entries = append(entries, rel+"/")
-		} else {
+		} else if !strings.HasSuffix(strings.ToLower(name), ".pyc") {
 			entries = append(entries, rel)
 		}
 		return nil
@@ -2009,6 +2020,10 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateSkillSnapshot()
+	InvalidateAssemblySnapshot()
+	agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -2044,6 +2059,8 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateSkillSnapshot()
+	InvalidateAssemblySnapshot()
 	writeJSON(w, 201, map[string]any{"dir": dir})
 }
 
@@ -2072,6 +2089,10 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateSkillSnapshot()
+	InvalidateAssemblySnapshot()
+	agent.SetCweSkillIndex(BuildCweSkillIndex(s.skillDir))
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"deleted": file})
 }
 
@@ -2108,6 +2129,8 @@ func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request)
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateAssemblySnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -2146,6 +2169,8 @@ func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	InvalidateToolSnapshot()
+	s.invalidateTaskAgents()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -2162,6 +2187,12 @@ func (s *Server) pgListProfiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"profiles": llmProfileDTOs(ps)})
+}
+
+var reMaxTokensField = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,63}$`)
+
+func isValidMaxTokensField(v string) bool {
+	return v != "" && reMaxTokensField.MatchString(v)
 }
 
 func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
@@ -2271,8 +2302,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	} else if p.ContextWindowK > agent.MaxContextWindowK {
 		p.ContextWindowK = agent.MaxContextWindowK
 	}
-	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
+	if !isValidMaxTokensField(strings.TrimSpace(p.MaxTokensField)) {
 		p.MaxTokensField = ""
+	} else {
+		p.MaxTokensField = strings.TrimSpace(p.MaxTokensField)
 	}
 	id, err := pg.SaveProfile(&p)
 	if err != nil {

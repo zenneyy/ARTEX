@@ -134,11 +134,10 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 			if len(in.Steps) == 0 {
 				return toolError("steps 不能为空，至少需要 1 个验证步骤"), nil
 			}
-			if len(in.Steps) > 8 {
+			capProf := EffectiveCapabilityProfile(t.taskID)
+			if !capProf.IsUnlimited && capProf.Level < 16 && len(in.Steps) > 8 {
 				return toolError("steps 最多支持 8 步，请拆分为聚焦验证链"), nil
 			}
-
-			capProf := EffectiveCapabilityProfile(t.taskID)
 			rc := RuntimeConfigSnapshot()
 			stepTimeout := 15 * time.Second
 			if capProf.IsUnlimited || capProf.Level >= 16 {
@@ -241,9 +240,7 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 					if stallCutoff <= 0 {
 						stallCutoff = 4
 					}
-					if unlimitedWaves {
-						maxStepWaves = max(stallCutoff*3, 12)
-					} else if maxStepWaves <= 0 {
+					if !unlimitedWaves && maxStepWaves <= 0 {
 						maxStepWaves = 3
 					}
 
@@ -252,11 +249,15 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 					var rawBytes []byte
 					var bodyStr string
 					var fc FailureClassification
-					adaptedTechniques := make([]string, 0, maxStepWaves)
+					initCap := maxStepWaves
+					if unlimitedWaves {
+						initCap = max(stallCutoff*2, 8)
+					}
+					adaptedTechniques := make([]string, 0, initCap)
 					var lastStepFailClass FailureClass
 					sameFailStreak := 0
 
-					for wave := 0; wave < maxStepWaves; wave++ {
+					for wave := 0; unlimitedWaves || wave < maxStepWaves; wave++ {
 						if err := WaitTargetGuard(ctx, t.taskID, resolvedURL); err != nil {
 							rel()
 							return toolErrorf("%s guard wait aborted: %v", stepLabel, err), nil
@@ -362,7 +363,7 @@ func (t *ToolSet) forgeVerifyChainPoV() actool.CoreTool {
 								ErrorSample:     bodyStr,
 							})
 						}
-						if wave+1 >= maxStepWaves || statusMatched || (unlimitedWaves && sameFailStreak >= stallCutoff) {
+						if (!unlimitedWaves && wave+1 >= maxStepWaves) || statusMatched || (unlimitedWaves && sameFailStreak >= stallCutoff) {
 							break
 						}
 						if fc.Class == FailHumanChallenge {

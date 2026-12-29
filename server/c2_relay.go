@@ -6,6 +6,9 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +24,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"github.com/Autumn-27/artex/config"
 	pgdb "github.com/Autumn-27/artex/db"
@@ -52,12 +56,15 @@ func netDialUDP(target string) (*net.UDPConn, error) {
 }
 
 const (
-	settingC2RelayMode  = "c2_relay_mode"
-	settingC2RelayHost  = "c2_relay_host"
-	settingC2RelaySSH   = "c2_relay_ssh"
-	settingC2RelayPass  = "c2_relay_pass"
-	settingC2RelayKey   = "c2_relay_key"
-	settingC2RelayIface = "c2_relay_iface"
+	settingC2RelayMode            = "c2_relay_mode"
+	settingC2RelayHost            = "c2_relay_host"
+	settingC2RelaySSH             = "c2_relay_ssh"
+	settingC2RelayPass            = "c2_relay_pass"
+	settingC2RelayKey             = "c2_relay_key"
+	settingC2RelayIface           = "c2_relay_iface"
+	settingC2RelayHostKeyFP       = "c2_relay_host_key_fp"
+	settingC2RelayKnownHosts      = "c2_relay_known_hosts"
+	settingC2RelayInsecureHostKey = "c2_relay_insecure_host_key"
 )
 
 type ConnectBack struct {
@@ -68,12 +75,15 @@ type ConnectBack struct {
 }
 
 type c2RelayCfg struct {
-	Mode  string
-	Host  string
-	SSH   string
-	Pass  string
-	Key   string
-	Iface string
+	Mode            string
+	Host            string
+	SSH             string
+	Pass            string
+	Key             string
+	Iface           string
+	HostKeyFP       string
+	KnownHosts      string
+	InsecureHostKey bool
 }
 
 func (s *Server) c2RelayConfig() c2RelayCfg {
@@ -92,6 +102,9 @@ func (s *Server) c2RelayConfig() c2RelayCfg {
 	}
 	cfg.Key, _, _ = s.m.pg.GetSetting(settingC2RelayKey)
 	cfg.Iface, _, _ = s.m.pg.GetSetting(settingC2RelayIface)
+	cfg.HostKeyFP, _, _ = s.m.pg.GetSetting(settingC2RelayHostKeyFP)
+	cfg.KnownHosts, _, _ = s.m.pg.GetSetting(settingC2RelayKnownHosts)
+	cfg.InsecureHostKey = s.m.pg.GetBool(settingC2RelayInsecureHostKey, false)
 	return cfg
 }
 
@@ -130,6 +143,7 @@ func (s *Server) localIPFor(iface string) string {
 }
 
 type relayTunnelEntry struct {
+	port   int
 	client *ssh.Client
 	ln     net.Listener
 	cancel context.CancelFunc
@@ -201,12 +215,54 @@ func (s *Server) buildRelaySSHConfig(user string, cfg c2RelayCfg) (*ssh.ClientCo
 	if len(methods) == 0 {
 		return nil, errors.New("SSH 中继需要配置私钥或密码")
 	}
+	hostKeyCB, err := resolveRelayHostKeyCallback(cfg)
+	if err != nil {
+		return nil, err
+	}
 	return &ssh.ClientConfig{
 		User:            user,
 		Auth:            methods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		HostKeyCallback: hostKeyCB,
 		Timeout:         10 * time.Second,
 	}, nil
+}
+
+func resolveRelayHostKeyCallback(cfg c2RelayCfg) (ssh.HostKeyCallback, error) {
+	if fp := strings.TrimSpace(cfg.HostKeyFP); fp != "" {
+		return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			got := ssh.FingerprintSHA256(key)
+			if subtle.ConstantTimeCompare([]byte(got), []byte(fp)) == 1 {
+				return nil
+			}
+			sum := sha256.Sum256(key.Marshal())
+			hexSum := hex.EncodeToString(sum[:])
+			norm := strings.ToLower(strings.TrimPrefix(fp, "sha256:"))
+			if len(norm) == len(hexSum) && subtle.ConstantTimeCompare([]byte(hexSum), []byte(norm)) == 1 {
+				return nil
+			}
+			return fmt.Errorf("SSH 中继主机指纹不匹配: got %s", got)
+		}, nil
+	}
+	if kh := strings.TrimSpace(cfg.KnownHosts); kh != "" {
+		cb, err := knownhosts.New(kh)
+		if err != nil {
+			return nil, fmt.Errorf("加载 c2_relay_known_hosts 失败: %w", err)
+		}
+		return cb, nil
+	}
+	if cfg.InsecureHostKey {
+		log.Printf("[c2] WARNING: SSH relay running with insecure_host_key opt-in")
+		return ssh.InsecureIgnoreHostKey(), nil
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		defaultKH := filepath.Join(home, ".ssh", "known_hosts")
+		if info, statErr := os.Stat(defaultKH); statErr == nil && !info.IsDir() {
+			if cb, khErr := knownhosts.New(defaultKH); khErr == nil {
+				return cb, nil
+			}
+		}
+	}
+	return nil, errors.New("SSH 中继必须配置 host_key_fingerprint 或 known_hosts_path（或显式启用 insecure_host_key）")
 }
 
 func (s *Server) openPureGoRelaySession(ctx context.Context, user, host string, sshPort, forwardPort int, sshCfg *ssh.ClientConfig) (*ssh.Client, net.Listener, error) {
@@ -322,7 +378,7 @@ func (s *Server) startRelayTunnel(name string, port int) error {
 		return err
 	}
 
-	entry := &relayTunnelEntry{client: client, ln: ln, cancel: cancel}
+	entry := &relayTunnelEntry{port: port, client: client, ln: ln, cancel: cancel}
 	relayTunnelMgr.mu.Lock()
 	relayTunnelMgr.byName[name] = entry
 	relayTunnelMgr.mu.Unlock()
@@ -400,24 +456,30 @@ func (s *Server) c2ConfigGet(w http.ResponseWriter, r *http.Request) {
 		keyOut = "****"
 	}
 	writeJSON(w, 200, map[string]any{
-		"mode":     cfg.Mode,
-		"host":     cfg.Host,
-		"ssh":      cfg.SSH,
-		"key":      keyOut,
-		"has_key":  strings.TrimSpace(cfg.Key) != "",
-		"iface":    cfg.Iface,
-		"has_pass": cfg.Pass != "",
+		"mode":                 cfg.Mode,
+		"host":                 cfg.Host,
+		"ssh":                  cfg.SSH,
+		"key":                  keyOut,
+		"has_key":              strings.TrimSpace(cfg.Key) != "",
+		"iface":                cfg.Iface,
+		"has_pass":             cfg.Pass != "",
+		"host_key_fingerprint": cfg.HostKeyFP,
+		"known_hosts_path":     cfg.KnownHosts,
+		"insecure_host_key":    cfg.InsecureHostKey,
 	})
 }
 
 func (s *Server) c2ConfigPut(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Mode  *string `json:"mode"`
-		Host  *string `json:"host"`
-		SSH   *string `json:"ssh"`
-		Pass  *string `json:"password"`
-		Key   *string `json:"key"`
-		Iface *string `json:"iface"`
+		Mode               *string `json:"mode"`
+		Host               *string `json:"host"`
+		SSH                *string `json:"ssh"`
+		Pass               *string `json:"password"`
+		Key                *string `json:"key"`
+		Iface              *string `json:"iface"`
+		HostKeyFingerprint *string `json:"host_key_fingerprint"`
+		KnownHostsPath     *string `json:"known_hosts_path"`
+		InsecureHostKey    *bool   `json:"insecure_host_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, "bad json: "+err.Error())
@@ -462,11 +524,55 @@ func (s *Server) c2ConfigPut(w http.ResponseWriter, r *http.Request) {
 		{settingC2RelayPass, req.Pass, true},
 		{settingC2RelayKey, req.Key, true},
 		{settingC2RelayIface, req.Iface, false},
+		{settingC2RelayHostKeyFP, req.HostKeyFingerprint, false},
+		{settingC2RelayKnownHosts, req.KnownHostsPath, false},
 	} {
 		if err := put(kv.key, kv.val, kv.seal); err != nil {
 			writeErr(w, 500, "保存 "+kv.key+" 失败: "+err.Error())
 			return
 		}
 	}
+	if req.InsecureHostKey != nil {
+		if err := s.m.pg.SetBool(settingC2RelayInsecureHostKey, *req.InsecureHostKey); err != nil {
+			writeErr(w, 500, "保存 insecure_host_key 失败: "+err.Error())
+			return
+		}
+	}
+	s.reloadActiveRelayTunnels()
 	s.c2ConfigGet(w, r)
+}
+
+func (s *Server) reloadActiveRelayTunnels() {
+	type activeTunnel struct {
+		name string
+		port int
+	}
+	relayTunnelMgr.mu.Lock()
+	active := make([]activeTunnel, 0, len(relayTunnelMgr.byName))
+	for name, entry := range relayTunnelMgr.byName {
+		active = append(active, activeTunnel{name: name, port: entry.port})
+	}
+	relayTunnelMgr.mu.Unlock()
+	if len(active) == 0 {
+		return
+	}
+	cfg := s.c2RelayConfig()
+	if cfg.Mode != "ssh" {
+		for _, item := range active {
+			stopRelayTunnel(item.name)
+		}
+		return
+	}
+	run := func() {
+		for _, item := range active {
+			if err := s.startRelayTunnel(item.name, item.port); err != nil {
+				log.Printf("[c2] 重载 SSH 中继隧道失败（%s :%d）: %v", item.name, item.port, err)
+			}
+		}
+	}
+	if s.ctx != nil {
+		s.goBackground(run)
+	} else {
+		go run()
+	}
 }

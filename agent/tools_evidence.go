@@ -222,13 +222,11 @@ func (t *ToolSet) evidenceCheck() actool.CoreTool {
 					return actool.Errorf("finding_node_id 不存在或不可读"), nil
 				}
 				var p struct {
-					VulnClass string `json:"vulnclass"`
-					Name      string `json:"name"`
-					Severity  string `json:"severity"`
-					Summary   string `json:"summary"`
-					Evidence  struct {
-						PoC string `json:"poc"`
-					} `json:"evidence"`
+					VulnClass string          `json:"vulnclass"`
+					Name      string          `json:"name"`
+					Severity  string          `json:"severity"`
+					Summary   string          `json:"summary"`
+					Evidence  json.RawMessage `json:"evidence"`
 				}
 				_ = json.Unmarshal(n.Payload, &p)
 				if a.VulnClass == "" {
@@ -238,7 +236,21 @@ func (t *ToolSet) evidenceCheck() actool.CoreTool {
 					a.Severity = p.Severity
 				}
 				if strings.TrimSpace(a.Evidence) == "" {
-					a.Evidence = strings.TrimSpace(p.Summary + "\n" + p.Evidence.PoC)
+					evText := ""
+					if len(p.Evidence) > 0 {
+						var evStr string
+						if err := json.Unmarshal(p.Evidence, &evStr); err == nil {
+							evText = evStr
+						} else {
+							var evObj struct {
+								PoC string `json:"poc"`
+							}
+							if err := json.Unmarshal(p.Evidence, &evObj); err == nil {
+								evText = evObj.PoC
+							}
+						}
+					}
+					a.Evidence = strings.TrimSpace(p.Summary + "\n" + evText)
 				}
 				source = fmt.Sprintf("finding_node:%d", a.FindingNodeID)
 			}

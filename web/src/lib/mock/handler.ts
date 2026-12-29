@@ -3371,10 +3371,34 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "tasks" && seg[2] === "crs" && seg.length === 3) {
     return {
-      graph: { nodes: [], edges: [] },
+      task_id: Number(seg[1]) || 1,
+      primitives: [],
       blackboard: { hypotheses: [] },
+      ooda: { current_state: "OBSERVE", target_specialist: "general", reasoning: "演示模式" },
+      recon_queues: {
+        pending_endpoints: 0,
+        pending_binary_seeds: 0,
+        pending_binary_targets: 0,
+        pending_http_seeds: 0,
+        pending_mobile_targets: 0,
+        pending_extension_targets: 0,
+        pending_cloud_surfaces: 0,
+        auth_artifacts: 0,
+        tech_fingerprints: 0,
+      },
       fuzz_sessions: [],
       api_fuzz_sessions: [],
+      active_sandboxes: 0,
+      bounty_policy: {
+        program_name: `Task-${seg[1]}`,
+        in_scope_domains: ["*"],
+        out_of_scope_domains: [],
+        disallow_private_ips: true,
+        max_requests_per_sec: 10,
+        enforce_rate_limit: false,
+      },
+      bounty_audit: [],
+      playwright_profile: "",
     };
   }
   if (seg[0] === "tasks" && seg[2] === "computer") {

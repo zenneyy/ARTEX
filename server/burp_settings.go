@@ -372,8 +372,9 @@ func (s *Server) putBurpSettings(w http.ResponseWriter, r *http.Request) {
 		autoChainActive = *in.AutoChain
 		_ = pg.SetBool(settingBurpAutoChain, autoChainActive)
 	}
-	if s.m.traffic != nil && (in.AutoChain != nil || (autoChainActive && (in.ProxyURL != nil || in.Host != nil))) {
-		if autoChainActive {
+	burpEnabled := pg.GetBool(settingBurpEnabled, false)
+	if s.m.traffic != nil && (in.Enabled != nil || in.AutoChain != nil || (autoChainActive && (in.ProxyURL != nil || in.Host != nil))) {
+		if burpEnabled && autoChainActive {
 			pURL := agent.DefaultBurpProxyURL()
 			if err := s.m.traffic.SetUpstreamProxy(pURL); err != nil {
 				writeErr(w, 400, "failed to chain MITM upstream to Burp proxy: "+err.Error())
@@ -570,8 +571,14 @@ func (s *Server) testBurpSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		addr := net.JoinHostPort(u.Hostname(), port)
 		start := time.Now()
-		dialer := net.Dialer{Timeout: 3 * time.Second}
-		conn, dErr := dialer.DialContext(ctx, "tcp", addr)
+		dialCtx, dialCancel := context.WithTimeout(ctx, 3*time.Second)
+		dialFn := sandbox.SSRFProtectedDialContextWithOptions(sandbox.SSRFOptions{
+			BlockPrivate:                 false,
+			RespectInternalTargetsConfig: true,
+			BlockedPorts:                 ctrlPorts,
+		})
+		conn, dErr := dialFn(dialCtx, "tcp", addr)
+		dialCancel()
 		proxyRes.LatencyMS = time.Since(start).Milliseconds()
 		if dErr != nil {
 			proxyRes.Detail = dErr.Error()

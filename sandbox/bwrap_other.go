@@ -8,6 +8,9 @@ import (
 	"strings"
 )
 
+// InvalidateBwrapCache is a no-op on non-Linux hosts.
+func InvalidateBwrapCache() {}
+
 // ProbeBwrap reports false on non-Linux hosts where Linux bubblewrap namespaces do not exist.
 func ProbeBwrap() bool {
 	return false

@@ -469,7 +469,7 @@ func (t *ToolSet) cpgScanTaintPaths() actool.CoreTool {
 					endpoints = append(endpoints, path.Source)
 				}
 			}
-			forwarded := forwardStaticSinksToFuzzers(t, "cpg_scan_taint_paths", nil, sinkTokens, endpoints)
+			forwarded := forwardStaticSinksToFuzzers(t, "cpg_scan_taint_paths", nil, sinkTokens, collectCPGEndpoints(t, endpoints...))
 
 			outMap := map[string]any{
 				"status":                "success",

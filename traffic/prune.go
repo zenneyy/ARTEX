@@ -99,9 +99,17 @@ func effectivePruneBatchBudget() time.Duration {
 }
 
 func (t *Traffic) pruneUnpinned(cutoffUnix, maxBytes int64) (int64, error) {
+	return t.pruneUnpinnedWithBatch(cutoffUnix, maxBytes, 500)
+}
+
+func (t *Traffic) pruneUnpinnedWithBatch(cutoffUnix, maxBytes int64, batchSize int) (int64, error) {
+	if batchSize <= 0 {
+		batchSize = 500
+	}
 	t.CancelReclaim()
 	var total int64
 	budget := effectivePruneBatchBudget()
+	passDeadline := time.Now().Add(reclaimBudget)
 	merges := reclaimMergeSteps
 	var reclaimConnClose func()
 	ctx := context.Background()
@@ -111,8 +119,12 @@ func (t *Traffic) pruneUnpinned(cutoffUnix, maxBytes int64) (int64, error) {
 		defer reclaimConnClose()
 	}
 
-	for batch := 0; batch < 512; batch++ {
+	for {
 		if t.stopping() {
+			break
+		}
+		if time.Now().After(passDeadline) {
+			log.Printf("[traffic] 证据模式清理已达单轮时间预算 %s（已删除 %d 条），下次巡检继续", reclaimBudget, total)
 			break
 		}
 		if maxBytes > 0 {
@@ -126,7 +138,7 @@ func (t *Traffic) pruneUnpinned(cutoffUnix, maxBytes int64) (int64, error) {
 		}
 		t.wmu.Lock()
 		start := time.Now()
-		ids, err := t.pickUnpinnedIDs(cutoffUnix, 500)
+		ids, err := t.pickUnpinnedIDs(cutoffUnix, batchSize)
 		if err == nil && len(ids) > 0 {
 			err = t.deleteIDsLocked(ids)
 		}

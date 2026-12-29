@@ -7,6 +7,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -474,6 +475,21 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
 	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
 	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
+	if c.TaskID != nil && *c.TaskID > 0 && len(req.Attachments) > 0 {
+		taskIDStr := strconv.FormatInt(*c.TaskID, 10)
+		if s.m != nil {
+			if rt := s.m.ResolveTask(taskIDStr); rt != nil {
+				taskIDStr = rt.ID
+			}
+		}
+		taskBaseDir := filepath.Join(s.m.dir, "tasks", taskIDStr)
+		firstRel := strings.TrimPrefix(filepath.Clean(filepath.FromSlash(req.Attachments[0].Path)), string(filepath.Separator))
+		if _, err := os.Stat(filepath.Join(baseDir, firstRel)); os.IsNotExist(err) {
+			if _, terr := os.Stat(filepath.Join(taskBaseDir, firstRel)); terr == nil {
+				baseDir = taskBaseDir
+			}
+		}
+	}
 	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, msg)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
