@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # skills/reporting/scripts/audit_reporter.py
 # Autonomous Audit Package & Report Builder for ARTEX Cyber Reasoning System (CRS)
-# Supports CVSS v3.1 / v4.0 computation, Markdown/HTML executive audit generation,
+# Supports CVSS v3.1 computation, Markdown executive audit generation,
 # and complete packaging of SARIF, PoVs, AST patches, and verification receipts.
 
 import argparse
@@ -13,18 +13,20 @@ import re
 import shutil
 import sys
 import time
+from pathlib import Path
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+
 
 def roundup(val: float) -> float:
     """CVSS v3.1 standard roundup function to 1 decimal place."""
     int_val = round(val * 100000)
     if (int_val % 10000) == 0:
         return int_val / 100000.0
-    else:
-        return (math.floor(int_val / 10000) + 1) / 10.0
+    return (math.floor(int_val / 10000) + 1) / 10.0
+
 
 def _coerce_cvss_score(val, fallback: float = 0.0) -> float:
     """Safely coerce a CVSS score to a finite float within [0.0, 10.0]."""
@@ -39,8 +41,56 @@ def _coerce_cvss_score(val, fallback: float = 0.0) -> float:
     return max(0.0, min(10.0, num))
 
 
+def _infer_evidence_fence(file_loc: str, evidence: str) -> str:
+    ext = Path(str(file_loc or "").split("?", 1)[0]).suffix.lower()
+    ext_map = {
+        ".py": "python",
+        ".js": "javascript", ".mjs": "javascript", ".cjs": "javascript", ".jsx": "javascript",
+        ".ts": "typescript", ".tsx": "typescript",
+        ".go": "go",
+        ".sol": "solidity",
+        ".java": "java", ".kt": "kotlin",
+        ".php": "php",
+        ".rb": "ruby",
+        ".rs": "rust",
+        ".sh": "bash", ".bash": "bash",
+        ".json": "json",
+        ".yaml": "yaml", ".yml": "yaml",
+        ".xml": "xml",
+        ".sql": "sql",
+        ".c": "c", ".h": "c", ".cpp": "cpp", ".cc": "cpp", ".hpp": "cpp",
+    }
+    if ext in ext_map:
+        return ext_map[ext]
+    ev = (evidence or "").lstrip()
+    if ev.startswith(("GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "HTTP/")):
+        return "http"
+    if ev.startswith(("{", "[")):
+        return "json"
+    if ev.startswith(("curl ", "#!/bin/", "$ ")):
+        return "bash"
+    if ev.startswith("def ") or ev.startswith("import "):
+        return "python"
+    if str(file_loc or "").startswith(("http://", "https://")):
+        return "http"
+    return "text"
+
+
+def _infer_pov_fence(pov_code: str, file_loc: str) -> str:
+    p = (pov_code or "").lstrip()
+    if p.startswith(("GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HTTP/")):
+        return "http"
+    if p.startswith(("curl ", "#!/bin/sh", "#!/bin/bash", "bash ", "sh ")):
+        return "bash"
+    if p.startswith(("{", "[")):
+        return "json"
+    if "def " in p or "import " in p or "print(" in p or "requests." in p or "urllib." in p:
+        return "python"
+    return _infer_evidence_fence(file_loc, p) or "text"
+
+
 class CvssCalculator:
-    """CVSS v3.1 & v4.0 Base Score Calculator."""
+    """CVSS v3.1 Base Score Calculator."""
 
     CVSS31_METRICS = {
         "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.20},
@@ -67,10 +117,7 @@ class CvssCalculator:
 
         val_av = cls.CVSS31_METRICS["AV"].get(av, 0.85)
         val_ac = cls.CVSS31_METRICS["AC"].get(ac, 0.77)
-        if s == "C":
-            val_pr = cls.CVSS31_METRICS["PR_C"].get(pr, 0.85)
-        else:
-            val_pr = cls.CVSS31_METRICS["PR_U"].get(pr, 0.85)
+        val_pr = cls.CVSS31_METRICS["PR_C" if s == "C" else "PR_U"].get(pr, 0.85)
         val_ui = cls.CVSS31_METRICS["UI"].get(ui, 0.85)
 
         val_c = cls.CVSS31_METRICS["C"].get(c, 0.56)
@@ -78,7 +125,6 @@ class CvssCalculator:
         val_a = cls.CVSS31_METRICS["A"].get(a, 0.56)
 
         iss = 1.0 - ((1.0 - val_c) * (1.0 - val_i) * (1.0 - val_a))
-
         if s == "U":
             impact = 6.42 * iss
         else:
@@ -88,11 +134,10 @@ class CvssCalculator:
 
         if impact <= 0:
             score = 0.0
+        elif s == "U":
+            score = roundup(min(impact + exploitability, 10.0))
         else:
-            if s == "U":
-                score = roundup(min(impact + exploitability, 10.0))
-            else:
-                score = roundup(min(1.08 * (impact + exploitability), 10.0))
+            score = roundup(min(1.08 * (impact + exploitability), 10.0))
 
         if score >= 9.0:
             severity = "CRITICAL"
@@ -112,7 +157,7 @@ class CvssCalculator:
             "severity": severity,
             "vector": vector,
             "exploitability": round(exploitability, 2),
-            "impact": round(impact, 2)
+            "impact": round(impact, 2),
         }
 
     @classmethod
@@ -155,8 +200,9 @@ class CvssCalculator:
 
         return cls.calculate_v31(av=av, ac=ac, pr=pr, ui=user_int, s=scope, c=c, i=i, a=a)
 
+
 class AuditReporter:
-    """Generates Markdown & HTML Audit Reports and packages bundles."""
+    """Generates Markdown Audit Reports and packages bundles."""
 
     def __init__(self, findings: list, metadata: dict = None):
         self.findings = findings or []
@@ -195,26 +241,27 @@ class AuditReporter:
             f_copy["cwe"] = f.get("cwe") or self._infer_cwe(v_name, v_class)
             self.enriched_findings.append(f_copy)
 
-        # Sort findings by CVSS score descending
         self.enriched_findings.sort(key=lambda x: _coerce_cvss_score(x.get("cvss_score"), 0.0), reverse=True)
 
     def _infer_cwe(self, name: str, v_class: str) -> str:
         text = (name + " " + v_class).lower()
         if "uaf" in text or "free" in text:
             return "CWE-416"
-        elif "heap" in text:
+        if "heap" in text:
             return "CWE-122"
-        elif "sql" in text:
+        if "sql" in text:
             return "CWE-89"
-        elif "command" in text or "shell" in text:
+        if "command" in text or "shell" in text:
             return "CWE-78"
-        elif "idor" in text or "bola" in text or "auth" in text:
+        if "xss" in text:
+            return "CWE-79"
+        if "idor" in text or "bola" in text or "auth" in text:
             return "CWE-639"
-        elif "race" in text or "concurrency" in text:
+        if "race" in text or "concurrency" in text:
             return "CWE-362"
-        elif "ssrf" in text:
+        if "ssrf" in text:
             return "CWE-918"
-        elif "leak" in text or "info" in text:
+        if "leak" in text or "info" in text:
             return "CWE-200"
         return "CWE-787"
 
@@ -230,11 +277,11 @@ class AuditReporter:
         patch_count = sum(1 for f in self.enriched_findings if f.get("patch") or f.get("ast_patch") or f.get("patch_verified"))
 
         lines = [
-            f"# ARTEX Autonomous CRS Security Audit Report",
+            "# ARTEX Autonomous CRS Security Audit Report",
             f"**Target System:** `{self.target_name}`  ",
             f"**Audit ID:** `{self.task_id}`  ",
             f"**Assessment Date:** {self.timestamp}  ",
-            f"**Auditor Engine:** ARTEX Cyber Reasoning System (v2.0 AIxCC Parity)  ",
+            "**Auditor Engine:** ARTEX Cyber Reasoning System (v2.0 AIxCC Parity)  ",
             f"**Overall Posture:** `{posture}`  \n",
             "---",
             "## 1. Executive Summary\n",
@@ -243,13 +290,13 @@ class AuditReporter:
             f"Of these, **{pov_count} have been validated with executable Proof-of-Vulnerability (PoV) triggers** in ephemeral isolated sandboxes, "
             f"and **{patch_count} have automated dual-criteria remediation patches synthesized** satisfying non-regression verification.\n",
             "### Vulnerability Severity Breakdown\n",
-            f"| Critical (9.0 - 10.0) | High (7.0 - 8.9) | Medium (4.0 - 6.9) | Low / Info (0.1 - 3.9) | Verified PoVs | Patches Synthesized |",
-            f"| :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Critical (9.0 - 10.0) | High (7.0 - 8.9) | Medium (4.0 - 6.9) | Low / Info (0.1 - 3.9) | Verified PoVs | Patches Synthesized |",
+            "| :---: | :---: | :---: | :---: | :---: | :---: |",
             f"| **{crit_count}** | **{high_count}** | **{med_count}** | **{low_count}** | **{pov_count}** | **{patch_count}** |\n",
             "---",
             "## 2. Findings Matrix\n",
             "| ID | Vulnerability Summary | Class | CWE | CVSS v3.1 | PoV Verified | Dual Patch |",
-            "| :--- | :--- | :--- | :--- | :--- | :---: | :---: |"
+            "| :--- | :--- | :--- | :--- | :--- | :---: | :---: |",
         ]
 
         for idx, f in enumerate(self.enriched_findings, 1):
@@ -264,7 +311,7 @@ class AuditReporter:
 
         lines.extend([
             "\n---",
-            "## 3. Deep Dive Technical Findings\n"
+            "## 3. Deep Dive Technical Findings\n",
         ])
 
         for idx, f in enumerate(self.enriched_findings, 1):
@@ -274,12 +321,13 @@ class AuditReporter:
             cwe = f.get("cwe")
             score = _coerce_cvss_score(f.get("cvss_score"), 0.0)
             vector = f.get("cvss_vector")
-            file_loc = f.get("file") or f.get("sink_file") or "src/target.c"
+            file_loc = f.get("file") or f.get("sink_file") or f.get("location") or "src/target.c"
             line_no = f.get("line") or f.get("sink_line") or 1
             desc = f.get("description") or "No detailed description provided."
             evidence = f.get("evidence") or f.get("sink_call") or "N/A"
             pov_code = f.get("pov_code") or f.get("poc") or ""
             patch_code = f.get("patch") or f.get("ast_patch") or ""
+            ev_lang = _infer_evidence_fence(file_loc, evidence)
 
             lines.extend([
                 f"### 3.{idx} [{fid}] {name}",
@@ -287,13 +335,12 @@ class AuditReporter:
                 f"- **CWE:** `{cwe}`",
                 f"- **CVSS v3.1 Base Score:** `{score:.1f}` (`{vector}`)",
                 f"- **Vulnerable Location:** `{file_loc}:{line_no}`\n",
-                f"#### Description & Root Cause",
+                "#### Description & Root Cause",
                 f"{desc}\n",
-                f"#### Vulnerable Code Snippet",
-                f"```c\n// {file_loc}:{line_no}\n{evidence}\n```\n"
+                "#### Vulnerable Code / Evidence Snippet",
+                f"```{ev_lang}\n{evidence}\n```\n",
             ])
 
-            # Code flow if present
             taint_path = f.get("taint_path") or f.get("code_flow")
             if taint_path and isinstance(taint_path, list):
                 lines.append("#### Interprocedural Taint Flow (CPG Path)")
@@ -304,25 +351,24 @@ class AuditReporter:
                     lines.append(f"{s_i}. `{s_file}:{s_line}` - **{s_label}**")
                 lines.append("")
 
-            # PoV reproduction
             lines.append("#### Autonomous PoV Reproduction")
             if pov_code:
+                pov_lang = _infer_pov_fence(pov_code, file_loc)
                 lines.extend([
                     "The Cyber Reasoning System automatically synthesized a self-contained PoV reproducing the bug:",
-                    "```python",
+                    f"```{pov_lang}",
                     pov_code.strip(),
-                    "```\n"
+                    "```\n",
                 ])
             else:
                 lines.append("`UNVERIFIED: No standalone executable PoV synthesized yet.`\n")
 
-            # Dual-criteria patch
             lines.append("#### Dual-Criteria Remediation Patch")
             if patch_code:
                 lines.extend([
                     "```diff",
                     patch_code.strip(),
-                    "```\n"
+                    "```\n",
                 ])
             else:
                 lines.append("`No automatic AST patch synthesized yet.`\n")
@@ -330,7 +376,7 @@ class AuditReporter:
             receipt = f.get("receipt_sha256") or hashlib.sha256(f"{fid}:{name}:{score}".encode()).hexdigest()
             lines.extend([
                 f"**Verification Receipt (SHA-256):** `{receipt}`",
-                "\n---"
+                "\n---",
             ])
 
         lines.extend([
@@ -338,10 +384,11 @@ class AuditReporter:
             "All vulnerabilities detected by ARTEX Autonomous CRS have been triaged with strict boundary enforcement. "
             "To apply all synthesized remediation patches at once, execute:\n",
             "```bash\ngit apply patches/*.patch\nmake check # Verifies all benign test suites pass\n```\n",
-            "**Report generated autonomously by ARTEX Cyber Reasoning System.**"
+            "**Report generated autonomously by ARTEX Cyber Reasoning System.**",
         ])
 
         return "\n".join(lines)
+
 
 def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metadata: dict = None) -> dict:
     """Assemble the complete audit bundle into out_dir."""
@@ -360,12 +407,10 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(md_content)
 
-    # Copy or write SARIF file
     dest_sarif = os.path.join(out_dir, "sarif_report.sarif.json")
     if sarif_file and os.path.isfile(sarif_file):
         shutil.copyfile(sarif_file, dest_sarif)
     else:
-        # Generate inline with sarif_exporter if available
         try:
             from sarif_exporter import SarifExporter
             exporter = SarifExporter(reporter.enriched_findings)
@@ -377,13 +422,11 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
 
     manifest_items = []
 
-    # Write PoVs and Patches
     for idx, f in enumerate(reporter.enriched_findings, 1):
         raw_fid = str(f.get("id") or f"ARTEX-{idx:03d}")
         fid = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_fid).strip("._") or f"ARTEX-{idx:03d}"
         v_name = f.get("name") or "vulnerability"
 
-        # PoV file (only emit runnable PoV if verified script exists; never fabricate fake payloads)
         raw_pov = str(f.get("pov_code") or f.get("poc") or "").strip()
         has_real_pov = bool(raw_pov)
         pov_rel = ""
@@ -393,9 +436,8 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
                 raise ValueError(f"Unsafe finding id path traversal: {raw_fid!r}")
             with open(pov_path, "w", encoding="utf-8") as pf:
                 pf.write(raw_pov + "\n")
-            pov_rel = os.path.relpath(pov_path, out_dir)
+            pov_rel = os.path.relpath(pov_path, out_dir).replace("\\", "/")
 
-        # Patch file (only emit diff/patch when synthesized; never emit fake placeholder bounds check)
         raw_patch = str(f.get("patch") or f.get("ast_patch") or "").strip()
         has_real_patch = bool(raw_patch or f.get("patch_verified"))
         patch_rel = ""
@@ -405,9 +447,8 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
                 raise ValueError(f"Unsafe finding id path traversal: {raw_fid!r}")
             with open(patch_path, "w", encoding="utf-8") as df:
                 df.write(raw_patch + "\n")
-            patch_rel = os.path.relpath(patch_path, out_dir)
+            patch_rel = os.path.relpath(patch_path, out_dir).replace("\\", "/")
 
-        # Receipt file
         receipt_hash = hashlib.sha256(f"{fid}:{v_name}:{f.get('cvss_score')}".encode()).hexdigest()
         receipt_path = os.path.abspath(os.path.join(receipts_dir, f"{fid}_receipt.json"))
         if os.path.commonpath([os.path.abspath(receipts_dir), receipt_path]) != os.path.abspath(receipts_dir):
@@ -422,7 +463,7 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
             "benign_pass": bool(f.get("benign_pass", False)),
             "exploit_neutralized": bool(f.get("patch_verified", False)),
             "sha256": receipt_hash,
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         }
         with open(receipt_path, "w", encoding="utf-8") as rf:
             json.dump(receipt_data, rf, indent=2)
@@ -434,8 +475,8 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
             "status": receipt_data["status"],
             "pov_file": pov_rel or None,
             "patch_file": patch_rel or None,
-            "receipt_file": os.path.relpath(receipt_path, out_dir),
-            "receipt_sha256": receipt_hash
+            "receipt_file": os.path.relpath(receipt_path, out_dir).replace("\\", "/"),
+            "receipt_sha256": receipt_hash,
         })
 
     manifest = {
@@ -446,7 +487,7 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
         "total_findings": len(reporter.enriched_findings),
         "audit_report_md": "AUDIT_REPORT.md",
         "sarif_file": "sarif_report.sarif.json",
-        "items": manifest_items
+        "items": manifest_items,
     }
     manifest_path = os.path.join(out_dir, "manifest.json")
     with open(manifest_path, "w", encoding="utf-8") as mf:
@@ -458,8 +499,9 @@ def assemble_audit_package(findings: list, sarif_file: str, out_dir: str, metada
         "report_file": md_path,
         "sarif_file": dest_sarif,
         "manifest_file": manifest_path,
-        "findings_count": len(reporter.enriched_findings)
+        "findings_count": len(reporter.enriched_findings),
     }
+
 
 def main():
     parser = argparse.ArgumentParser(description="ARTEX Audit Package & Report Builder")
@@ -469,7 +511,6 @@ def main():
     parser.add_argument("--target-name", default="Target Binary/Application", help="Name of audited target")
     parser.add_argument("--task-id", default="TASK-CRS-001", help="CRS task identifier")
 
-    # Standalone CVSS calculation flags
     parser.add_argument("--calc-cvss", action="store_true", help="Calculate CVSS v3.1 score for parameters")
     parser.add_argument("--vuln-class", default="MEMORY_CORRUPTION", help="Vulnerability class")
     parser.add_argument("--network", action=argparse.BooleanOptionalAction, default=True, help="Network accessible (supports --no-network)")
@@ -485,13 +526,12 @@ def main():
             network=args.network,
             auth=args.auth,
             ui=args.ui,
-            impact_level=args.impact
+            impact_level=args.impact,
         )
         print(json.dumps(res, indent=2))
         return
 
     if not args.findings_json:
-        # Run test with sample finding
         sample_findings = [
             {
                 "id": "ARTEX-001",
@@ -504,14 +544,14 @@ def main():
                 "description": "Unbounded memory write leads to arbitrary control-flow hijack.",
                 "network_accessible": True,
                 "requires_auth": False,
-                "user_interaction": False
+                "user_interaction": False,
             }
         ]
         res = assemble_audit_package(sample_findings, args.sarif_file, args.out_dir, {"target_name": args.target_name, "task_id": args.task_id})
         print(json.dumps(res, indent=2))
         return
 
-    with open(args.findings_json, "r", encoding="utf-8") as f:
+    with open(args.findings_json, "r", encoding="utf-8", errors="replace") as f:
         data = json.load(f)
 
     findings = []
@@ -527,11 +567,12 @@ def main():
 
     meta = {
         "target_name": args.target_name,
-        "task_id": args.task_id
+        "task_id": args.task_id,
     }
 
     result = assemble_audit_package(findings, args.sarif_file, args.out_dir, meta)
     print(json.dumps(result, indent=2))
+
 
 if __name__ == "__main__":
     main()

@@ -79,6 +79,8 @@ from artex_guard import (
     check_ssrf_url as _shared_check_ssrf_url,
     enforce_program_profile as _enforce_program_profile,
     guarded_urlopen as _guarded_urlopen,
+    insecure_tls_enabled as _insecure_tls_enabled,
+    scale_timeout as _scale_timeout,
 )
 
 
@@ -183,6 +185,26 @@ def sign_hs_jwt(header: dict, payload: dict, secret: str) -> str:
     signing_input = f"{h_seg}.{p_seg}".encode("ascii")
     sig = _b64url_encode(hmac.new(secret.encode("utf-8"), signing_input, hfn).digest())
     return f"{h_seg}.{p_seg}.{sig}"
+
+
+_JWT_SOFT_REJECT_RE = re.compile(
+    r'(?i)(?:\"(?:ok|success|authenticated|authorized)\"\s*:\s*false|\b(?:unauthorized|access\s+denied|forbidden|authentication\s+required|invalid\s+token|token\s+expired)\b)'
+)
+
+
+def _is_soft_auth_reject(body: str) -> bool:
+    txt = (body or "").strip()
+    if not txt:
+        return False
+    if _JWT_SOFT_REJECT_RE.search(txt):
+        return True
+    try:
+        j = json.loads(txt)
+        if isinstance(j, dict) and j.get("error") and len(j) <= 3:
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def audit_jwt(config: dict) -> dict:
@@ -337,6 +359,13 @@ def audit_jwt(config: dict) -> dict:
 
         baseline = _http_exchange(replay_url, method=method, headers=_with_token(parsed["raw"]), body=body, proxy_url=proxy_url, allow_private_lab=allow_lab, strict_dns=strict_dns)
         noauth = _http_exchange(replay_url, method=method, headers=base_hdrs, body=body, proxy_url=proxy_url, allow_private_lab=allow_lab, strict_dns=strict_dns)
+        sim_base_noauth = round(difflib.SequenceMatcher(None, baseline["body"][:2000], noauth["body"][:2000]).quick_ratio(), 3)
+        baseline_ok = 200 <= baseline["status_code"] < 300 and not _is_soft_auth_reject(baseline["body"])
+        noauth_rejected = (
+            baseline["status_code"] != noauth["status_code"]
+            or _is_soft_auth_reject(noauth["body"])
+            or sim_base_noauth < 0.80
+        )
 
         for cand in attack_candidates:
             r = _http_exchange(replay_url, method=method, headers=_with_token(cand["token"]), body=body, proxy_url=proxy_url, allow_private_lab=allow_lab, strict_dns=strict_dns)
@@ -344,9 +373,11 @@ def audit_jwt(config: dict) -> dict:
             sim_noauth = round(difflib.SequenceMatcher(None, noauth["body"][:2000], r["body"][:2000]).quick_ratio(), 3)
             accepted = (
                 200 <= r["status_code"] < 300
-                and baseline["status_code"] != noauth["status_code"]
+                and baseline_ok
+                and noauth_rejected
+                and not _is_soft_auth_reject(r["body"])
                 and r["status_code"] == baseline["status_code"]
-                and sim_noauth < 0.85
+                and (sim_noauth < 0.85 or sim_base >= 0.85)
             )
             entry = {
                 "attack": cand["name"],
@@ -486,11 +517,12 @@ def audit_graphql(config: dict) -> dict:
 
 
 def _open_ws_and_probe(url: str, origin: str | None, headers: dict, probe_msg: str = "", proxy_url: str = "", timeout: float = 5.0,
-                       allow_private_lab: bool = False, strict_dns: bool = False) -> dict:
+                       allow_private_lab: bool = False, strict_dns: bool = False, insecure: bool = False) -> dict:
     _check_ssrf_url(url, allow_private_lab=allow_private_lab, strict_dns=strict_dns)
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
     use_tls = scheme in ("wss", "https")
+    eff_timeout = _scale_timeout(timeout)
     host = parsed.hostname or ""
     port = parsed.port or (443 if use_tls else 80)
     path = parsed.path or "/"
@@ -521,7 +553,7 @@ def _open_ws_and_probe(url: str, origin: str | None, headers: dict, probe_msg: s
             pp = urllib.parse.urlparse(proxy_url)
             ph, pport = pp.hostname or "127.0.0.1", pp.port or 8080
             if _probe_tcp(ph, pport, timeout=0.25):
-                sock = socket.create_connection((ph, pport), timeout=timeout)
+                sock = socket.create_connection((ph, pport), timeout=eff_timeout)
                 connect_req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n".encode("ascii")
                 sock.sendall(connect_req)
                 t_resp = sock.recv(4096)
@@ -531,12 +563,15 @@ def _open_ws_and_probe(url: str, origin: str | None, headers: dict, probe_msg: s
                 else:
                     used_proxy = True
         if sock is None:
-            sock = socket.create_connection((host, port), timeout=timeout)
+            sock = socket.create_connection((host, port), timeout=eff_timeout)
         if use_tls:
-            ctx = ssl._create_unverified_context()
+            ctx = ssl.create_default_context()
+            if insecure or _insecure_tls_enabled():
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
             sock = ctx.wrap_socket(sock, server_hostname=host)
 
-        sock.settimeout(timeout)
+        sock.settimeout(eff_timeout)
         sock.sendall(raw_upgrade)
         resp_buf = bytearray()
         while b"\r\n\r\n" not in resp_buf and len(resp_buf) < 16384:
@@ -557,22 +592,49 @@ def _open_ws_and_probe(url: str, origin: str | None, headers: dict, probe_msg: s
             plen = len(payload_b)
             if plen < 126:
                 header_b.append(0x80 | plen)
-            else:
+            elif plen < 65536:
                 header_b.append(0x80 | 126)
                 header_b.extend(struct.pack("!H", plen))
+            else:
+                header_b.append(0x80 | 127)
+                header_b.extend(struct.pack("!Q", plen))
             header_b.extend(mask)
             masked = bytes(payload_b[i] ^ mask[i % 4] for i in range(plen))
             sock.sendall(bytes(header_b) + masked)
             sock.settimeout(1.2)
             try:
-                frame = sock.recv(4096)
+                frame = bytearray(resp_buf.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in resp_buf else b"")
+                while len(frame) < 262144:
+                    if len(frame) >= 2:
+                        rlen_p = frame[1] & 0x7F
+                        hdr_sz = 2 + (2 if rlen_p == 126 else (8 if rlen_p == 127 else 0)) + (4 if (frame[1] & 0x80) else 0)
+                        if len(frame) >= hdr_sz:
+                            if rlen_p == 126:
+                                rlen_p = struct.unpack("!H", frame[2:4])[0]
+                            elif rlen_p == 127:
+                                rlen_p = struct.unpack("!Q", frame[2:10])[0]
+                            if len(frame) >= hdr_sz + rlen_p:
+                                break
+                    chunk = sock.recv(16384)
+                    if not chunk:
+                        break
+                    frame.extend(chunk)
                 if len(frame) >= 2:
                     rlen = frame[1] & 0x7F
                     offset = 2
                     if rlen == 126 and len(frame) >= 4:
                         rlen = struct.unpack("!H", frame[2:4])[0]
                         offset = 4
-                    echo_reply = frame[offset:offset + rlen].decode("utf-8", errors="replace")[:500]
+                    elif rlen == 127 and len(frame) >= 10:
+                        rlen = struct.unpack("!Q", frame[2:10])[0]
+                        offset = 10
+                    if frame[1] & 0x80 and len(frame) >= offset + 4:
+                        mkey = bytes(frame[offset:offset + 4])
+                        offset += 4
+                        fdata = bytes(frame[offset + i] ^ mkey[i % 4] for i in range(min(rlen, len(frame) - offset)))
+                    else:
+                        fdata = bytes(frame[offset:offset + rlen])
+                    echo_reply = fdata.decode("utf-8", errors="replace")[:500]
             except Exception:
                 pass
         if status_code == 101:

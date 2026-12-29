@@ -58,7 +58,27 @@ def log(msg):
     print(msg, flush=True)
 
 
-def fetch(url, method="GET", token=None, body=None, timeout=15, headers=None, retries=2):
+def _build_ssl_context(ca_file=None, insecure=False):
+    """Build control-plane TLS context independently of target SSL_CERT_FILE overrides."""
+    if insecure:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    if ca_file:
+        return ssl.create_default_context(cafile=ca_file)
+    # Use system default trust store instead of silently inheriting a target-proxy SSL_CERT_FILE.
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.check_hostname = True
+    return ctx
+
+
+_DEFAULT_SSL_CONTEXT = None
+
+
+def fetch(url, method="GET", token=None, body=None, timeout=15, headers=None, retries=2, ssl_context=None):
     """发一个 HTTP 请求，返回 (status, body_text, error)。不抛异常。
 
     502 / 连接失败是并发压测下的服务端拒绝，不是路由缺陷——重试几次再判定。
@@ -74,13 +94,14 @@ def fetch(url, method="GET", token=None, body=None, timeout=15, headers=None, re
     if token:
         hdrs["Authorization"] = "Bearer " + token
 
+    ctx = ssl_context if ssl_context is not None else _DEFAULT_SSL_CONTEXT
+    if ctx is None:
+        ctx = _build_ssl_context()
+
     last = (0, "", "not attempted")
     for attempt in range(retries + 1):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         try:
-            ctx = ssl.create_default_context()
-            ctx.check_hostname = False
-            ctx.verify_mode = ssl.CERT_NONE
             with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
                 raw = resp.read()
                 return resp.status, raw.decode("utf-8", "replace"), None
@@ -334,9 +355,14 @@ def main():
     ap.add_argument("--username", default=os.environ.get("ARTEX_USERNAME"))
     ap.add_argument("--password", default=os.environ.get("ARTEX_PASSWORD"))
     ap.add_argument("--anon-only", action="store_true", help="只跑未授权段（无凭据时用）")
+    ap.add_argument("--ca-file", default=os.environ.get("ARTEX_CONTROL_CA_FILE") or None, help="控制面 CA 证书文件（与目标流量 SSL_CERT_FILE 隔离）")
+    ap.add_argument("--insecure", action="store_true", default=os.environ.get("ARTEX_APICONTRACT_INSECURE", "") == "1", help="跳过控制面 TLS 证书校验（仅自签名本地测试）")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--json", dest="json_out", help="把完整报告写到这个文件")
     args = ap.parse_args()
+
+    global _DEFAULT_SSL_CONTEXT
+    _DEFAULT_SSL_CONTEXT = _build_ssl_context(ca_file=args.ca_file, insecure=args.insecure)
 
     with open(args.routes, "r", encoding="utf-8") as fh:
         doc = json.load(fh)

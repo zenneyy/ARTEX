@@ -226,7 +226,20 @@ RUN set -e; \
         api_json=$(curl -fsSL --retry 2 "https://api.github.com/repos/${repo}/releases/latest" || true); \
       fi; \
       url=$(printf '%s' "$api_json" | python3 -c 'import json,re,sys; pat=sys.argv[1]; raw=sys.stdin.read().strip(); data=json.loads(raw) if raw else {}; urls=[a.get("browser_download_url","") for a in data.get("assets",[]) if re.search(pat, a.get("name",""))]; print(urls[0] if urls else "")' "$pattern" || true); \
-      [ -n "$url" ] && curl -fsSL --retry 2 -L -o "$out" "$url"; \
+      [ -n "$url" ] && curl -fsSL --retry 2 -L -o "$out" "$url" || return 1; \
+      chk_url=$(printf '%s' "$api_json" | python3 -c 'import json,os,re,sys; fname=os.path.basename(sys.argv[1]); raw=sys.stdin.read().strip(); data=json.loads(raw) if raw else {}; assets=data.get("assets",[]); hits=[a.get("browser_download_url","") for a in assets if a.get("name","") in (fname+".sha256", fname+".sha256sum") or re.search(r"(?i)^(checksums|sha256sums?)(\.txt)?$", a.get("name",""))]; print(hits[0] if hits else "")' "$url" || true); \
+      if [ -n "$chk_url" ]; then \
+        chk_file="${out}.chk"; \
+        if curl -fsSL --retry 2 -L -o "$chk_file" "$chk_url"; then \
+          bname=$(basename "$url"); \
+          want_sha=$(grep -F "$bname" "$chk_file" | awk '{print $1}' | head -n1 || true); \
+          [ -z "$want_sha" ] && want_sha=$(awk 'NF>=1 && $1 ~ /^[0-9a-fA-F]{64}$/ {print $1; exit}' "$chk_file" || true); \
+          if [ -n "$want_sha" ]; then \
+            echo "${want_sha}  ${out}" | sha256sum -c - || { rm -f "$out" "$chk_file"; return 1; }; \
+          fi; \
+          rm -f "$chk_file"; \
+        fi; \
+      fi; \
     }; \
     mkdir -p /tmp/ghdl; \
     (fetch_gh_latest "aquasecurity/trivy" "Linux-${ARCH_TRIVY}\\.tar\\.gz$" /tmp/ghdl/trivy.tgz && tar -xzf /tmp/ghdl/trivy.tgz -C /tmp/ghdl trivy && install -m 0755 /tmp/ghdl/trivy /usr/local/bin/trivy) || echo "Note: skipped trivy"; \
@@ -314,7 +327,20 @@ RUN set -e; \
         api_json=$(curl -fsSL --retry 2 "https://api.github.com/repos/${repo}/releases/latest" || true); \
       fi; \
       url=$(printf '%s' "$api_json" | python3 -c 'import json,re,sys; pat=sys.argv[1]; raw=sys.stdin.read().strip(); data=json.loads(raw) if raw else {}; urls=[a.get("browser_download_url","") for a in data.get("assets",[]) if re.search(pat, a.get("name",""))]; print(urls[0] if urls else "")' "$pattern" || true); \
-      [ -n "$url" ] && curl -fsSL --retry 2 -L -o "$out" "$url"; \
+      [ -n "$url" ] && curl -fsSL --retry 2 -L -o "$out" "$url" || return 1; \
+      chk_url=$(printf '%s' "$api_json" | python3 -c 'import json,os,re,sys; fname=os.path.basename(sys.argv[1]); raw=sys.stdin.read().strip(); data=json.loads(raw) if raw else {}; assets=data.get("assets",[]); hits=[a.get("browser_download_url","") for a in assets if a.get("name","") in (fname+".sha256", fname+".sha256sum") or re.search(r"(?i)^(checksums|sha256sums?)(\.txt)?$", a.get("name",""))]; print(hits[0] if hits else "")' "$url" || true); \
+      if [ -n "$chk_url" ]; then \
+        chk_file="${out}.chk"; \
+        if curl -fsSL --retry 2 -L -o "$chk_file" "$chk_url"; then \
+          bname=$(basename "$url"); \
+          want_sha=$(grep -F "$bname" "$chk_file" | awk '{print $1}' | head -n1 || true); \
+          [ -z "$want_sha" ] && want_sha=$(awk 'NF>=1 && $1 ~ /^[0-9a-fA-F]{64}$/ {print $1; exit}' "$chk_file" || true); \
+          if [ -n "$want_sha" ]; then \
+            echo "${want_sha}  ${out}" | sha256sum -c - || { rm -f "$out" "$chk_file"; return 1; }; \
+          fi; \
+          rm -f "$chk_file"; \
+        fi; \
+      fi; \
     }; \
     mkdir -p /tmp/extradl /opt/winpeas /opt/ysoserial.net; \
     for b in notify ligolo-proxy killwxapkg; do \
@@ -333,8 +359,10 @@ RUN set -e; \
     fi; \
     if ! command -v kubectl >/dev/null 2>&1; then \
       (KVER=$(curl -fsSL --retry 2 https://dl.k8s.io/release/stable.txt) \
-        && curl -fsSL --retry 2 -L -o /usr/local/bin/kubectl "https://dl.k8s.io/release/${KVER}/bin/linux/${ARCH_GO}/kubectl" \
-        && chmod 0755 /usr/local/bin/kubectl) || echo "Note: skipped kubectl"; \
+        && curl -fsSL --retry 2 -L -o /tmp/extradl/kubectl "https://dl.k8s.io/release/${KVER}/bin/linux/${ARCH_GO}/kubectl" \
+        && KSHA=$(curl -fsSL --retry 2 "https://dl.k8s.io/release/${KVER}/bin/linux/${ARCH_GO}/kubectl.sha256") \
+        && echo "${KSHA}  /tmp/extradl/kubectl" | sha256sum -c - \
+        && install -m 0755 /tmp/extradl/kubectl /usr/local/bin/kubectl) || echo "Note: skipped kubectl"; \
     fi; \
     export UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin; \
     for tool_pkg in ldapdomaindump adidnsdump; do \
@@ -431,12 +459,16 @@ RUN set -e; \
     (npm install -g web-ext@8.3.0 && npm cache clean --force) || true; \
     chmod -R a+rX /opt/ms-playwright /usr/local/bin 2>/dev/null || true
 
-# 4. Dedicated non-root control (UID/GID 1000) & isolated execution runner (UID/GID 1001) + shared IPC group (GID 1002)
+# Dedicated non-root control (UID/GID 1000) & isolated execution runner (UID/GID 1001) + shared IPC group (GID 1002)
+# Container image updates go through `./update.sh` or image pulls; `/app` stays root-owned read-only.
 RUN groupadd -g 1000 artex \
     && groupadd -g 1001 artex-runner \
     && groupadd -g 1002 artex-ipc \
-    && useradd -u 1000 -g 1000 -G 1002 -d /app -s /bin/sh -M artex \
+    && useradd -u 1000 -g 1000 -G 1002 -d /home/artex -s /bin/sh -m artex \
     && useradd -u 1001 -g 1001 -G 1002 -d /app/data/tasks -s /bin/sh -M artex-runner \
+    && mkdir -p /home/artex/.cache \
+    && chown -R 1000:1002 /home/artex \
+    && chmod 2770 /home/artex /home/artex/.cache \
     && printf '[core]\n\thooksPath = /dev/null\n\tfsmonitor = false\n\tsymlinks = false\n[protocol "file"]\n\tallow = never\n[submodule]\n\trecurse = false\n' > /etc/gitconfig \
     && chmod 644 /etc/gitconfig
 
@@ -478,7 +510,9 @@ RUN chmod 0755 /app/skills/build-engine/scripts/artex-cc \
                /app/skills/build-engine/scripts/compiler_wrapper.py 2>/dev/null || true
 
 ENV PYTHONUNBUFFERED=1 \
-    HOME=/tmp \
+    HOME=/home/artex \
+    XDG_CACHE_HOME=/home/artex/.cache \
+    TMPDIR=/tmp \
     ARTEX_SECRET_DIR=/var/lib/artex-secrets \
     JAZZER_HOME=/opt/jazzer \
     JAZZER_JAR=/opt/jazzer/jazzer_standalone.jar

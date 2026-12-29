@@ -32,6 +32,14 @@ class _K8sHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"items": []})
         elif self.path == "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations":
             self._send_json(200, {"items": []})
+        elif self.path == "/pods":
+            self._send_json(200, {"kind": "PodList", "items": []})
+        elif self.path == "/metrics":
+            raw = b"kubelet_running_pods 2\n"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
         else:
             self._send_json(403, {"message": "forbidden"})
 
@@ -60,6 +68,10 @@ def test_audit_apiserver_mode_scaling_and_rbac(monkeypatch):
     th.start()
     try:
         base = f"http://127.0.0.1:{srv.server_port}"
+        dry = mod.audit_apiserver(base, bearer_token="tok", namespace="default", mode="non_destructive", dry_run=True)
+        assert dry["dry_run_skipped_posts"] is True
+        assert dry["self_subject_rules_status"] == 0
+
         non_dest = mod.audit_apiserver(base, bearer_token="tok", namespace="default", mode="non_destructive")
         assert non_dest["git_version"] == "v1.30.2"
         assert non_dest["clusterrolebindings_exposed"] is True
@@ -71,6 +83,11 @@ def test_audit_apiserver_mode_scaling_and_rbac(monkeypatch):
         assert len(max_dest["self_subject_access_reviews"]) == 4
         assert any(r["resource"] == "secrets" and r["allowed"] is True for r in max_dest["self_subject_access_reviews"])
         assert len(max_dest["attempt_outcomes"]) == 4
+
+        kub = mod.audit_kubelet("127.0.0.1", port=srv.server_port, bearer_token="tok")
+        assert kub["unauth_pods_exposed"] is True
+        eps = {e["endpoint"] for e in kub["exposed_endpoints"]}
+        assert {"/pods", "/metrics"}.issubset(eps)
     finally:
         srv.shutdown()
         srv.server_close()

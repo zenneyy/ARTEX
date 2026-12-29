@@ -4,10 +4,34 @@
 # task_scope 表自动生成；本文件只放「常用工具站 + Pojun 平台自身依赖」，逐条注释用途。
 # 重载：scripts/egress_guard_sync.sh（SIGUSR1 热重载）或 docker compose restart egress-guard
 
-# --- LLM providers（按实际使用的供应商增删） ---
-api.deepseek.com         # DeepSeek 官方 API
-api.anthropic.com        # Anthropic Claude API
-api.openai.com           # OpenAI API
+# --- LLM providers（与 llmpresets/presets.json 保持同步，按实际使用的供应商增删） ---
+opencode.ai                        # OpenCode Zen / Zen Go 网关
+api.openai.com                     # OpenAI 官方 API
+api.anthropic.com                  # Anthropic Claude API
+generativelanguage.googleapis.com  # Google Gemini API
+api.x.ai                           # xAI Grok API
+api.mistral.ai                     # Mistral AI API
+api.cohere.com                     # Cohere API
+api.perplexity.ai                  # Perplexity Sonar API
+openrouter.ai                      # OpenRouter 聚合网关
+api.groq.com                       # Groq API
+api.together.xyz                   # Together AI API
+api.fireworks.ai                   # Fireworks AI API
+api.deepinfra.com                  # DeepInfra API
+api.cerebras.ai                    # Cerebras API
+integrate.api.nvidia.com           # NVIDIA NIM API
+api.siliconflow.cn                 # 硅基流动 SiliconFlow API
+api.deepseek.com                   # DeepSeek 官方 API
+open.bigmodel.cn                   # 智谱 GLM API
+dashscope.aliyuncs.com             # 阿里云百炼 DashScope API
+api.moonshot.cn                    # Kimi 月之暗面（国内站）
+api.moonshot.ai                    # Kimi 月之暗面（国际站）
+api.minimax.io                     # MiniMax（国际站）
+api.minimaxi.com                   # MiniMax（国内站）
+api.stepfun.com                    # 阶跃星辰 StepFun API
+qianfan.baidubce.com               # 百度千帆 v2 API
+api.hunyuan.cloud.tencent.com      # 腾讯混元 API
+api.longcat.chat                   # 美团 LongCat API
 
 # --- Pojun 更新链路（selfupdate：版本检查 + 整包下载 + hostd 跟随升级） ---
 github.com               # GitHub 主页/release 跳转、nuclei-templates 的 git clone 源
@@ -24,11 +48,14 @@ ghfast.top
 ghproxy.net
 ghproxy.homeboyc.cn
 
-# --- 漏洞情报（vulnintel：NVD/CISA KEV/EPSS/OSV/GHSA 同步） ---
-services.nvd.nist.gov   # NVD 漏洞 API（vulnintel/nvd.go 默认源）
-www.cisa.gov            # CISA KEV 清单
+# --- 漏洞情报（vulnintel：NVD/CISA KEV/EPSS/OSV/GHSA/ExploitDB 同步） ---
+services.nvd.nist.gov        # NVD 漏洞 API（vulnintel/nvd.go 默认源）
+nvd.nist.gov                 # NVD 详情与参考源
+www.cisa.gov                 # CISA KEV 清单
 epss.empiricalsecurity.com   # EPSS 分数 CSV（vulnintel/epss.go）
-api.osv.dev             # OSV.dev 漏洞数据
+api.osv.dev                  # OSV.dev 漏洞数据
+www.exploit-db.com           # Exploit-DB PoC 与详情
+cveawg.mitre.org             # MITRE CVE CNA 权威记录
 
 # --- 通知渠道（notify：钉钉/企微/飞书/Lark/Telegram/通用 webhook 默认域名） ---
 oapi.dingtalk.com       # 钉钉机器人 webhook

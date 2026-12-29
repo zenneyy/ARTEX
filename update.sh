@@ -54,9 +54,12 @@ run_root(){
 }
 
 upsert_env(){
-  local key="$1" val="$2"
+  local key="$1" val="$2" escaped_val
   if grep -q "^${key}=" .env; then
-    sed -i.bak "s|^${key}=.*|${key}=${val}|" .env && rm -f .env.bak
+    escaped_val="${val//\\/\\\\}"
+    escaped_val="${escaped_val//&/\\&}"
+    escaped_val="${escaped_val//|/\\|}"
+    sed -i.bak "s|^${key}=.*|${key}=${escaped_val}|" .env && rm -f .env.bak
   else
     printf '%s=%s\n' "$key" "$val" >> .env
   fi
@@ -202,15 +205,25 @@ update_local(){
   [ -f config.json ] || warn "config.json not found; use ./install.sh for first-time setup"
   ok "Go: $(go version)"
 
+  local build_ver="${ARTEX_BUILD_VERSION:-}"
+  if [ -z "$build_ver" ]; then
+    if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      build_ver="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+    else
+      build_ver="dev"
+    fi
+  fi
+  build_ver="${build_ver#v}"
+
   if command -v npm >/dev/null 2>&1; then
     info "Rebuilding static frontend..."
-    ( cd web && npm ci && npm run build:static )
+    ( cd web && npm ci && NEXT_EXPORT=1 npm run build:static )
     rm -rf server/webui/dist && cp -r web/out server/webui/dist
-    info "Rebuilding single embedded binary..."
-    CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
+    info "Rebuilding single embedded binary (version=${build_ver})..."
+    CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags "-s -w -X main.version=${build_ver}" -o artex ./cmd/artex
   else
     warn "npm not found; building backend without embedded UI"
-    CGO_ENABLED=0 go build -o artex ./cmd/artex
+    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${build_ver}" -o artex ./cmd/artex
   fi
   ok "Build complete -> ./artex (restart running process to apply)"
 }

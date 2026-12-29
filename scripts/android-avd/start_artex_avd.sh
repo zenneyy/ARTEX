@@ -7,7 +7,7 @@ set -euo pipefail
 AVD_NAME="${AVD_NAME:-artex_aosp_api34}"
 SNAPSHOT_NAME="${SNAPSHOT_NAME:-clean_rooted_base}"
 SERIAL="${SERIAL:-emulator-5554}"
-ADB_LISTEN_HOST="${ADB_LISTEN_HOST:-0.0.0.0}"
+ADB_LISTEN_HOST="${ADB_LISTEN_HOST:-127.0.0.1}"
 ADB_PORT="${ADB_PORT:-5037}"
 FRIDA_BIN_NAME="${FRIDA_BIN_NAME:-fsrv}"
 FRIDA_PORT="${FRIDA_PORT:-27042}"
@@ -23,6 +23,7 @@ while [[ $# -gt 0 ]]; do
     --snapshot) SNAPSHOT_NAME="$2"; shift 2 ;;
     --serial) SERIAL="$2"; shift 2 ;;
     --adb-port) ADB_PORT="$2"; shift 2 ;;
+    --adb-listen-host) ADB_LISTEN_HOST="$2"; shift 2 ;;
     --frida-name) FRIDA_BIN_NAME="$2"; shift 2 ;;
     --frida-port) FRIDA_PORT="$2"; shift 2 ;;
     --proxy-port) PROXY_PORT="$2"; shift 2 ;;
@@ -38,7 +39,11 @@ export PATH="$ANDROID_SDK_ROOT/platform-tools:$ANDROID_SDK_ROOT/emulator:$PATH"
 
 echo "[ARTEX AVD] Starting host ADB server listening on ${ADB_LISTEN_HOST}:${ADB_PORT} for Docker bridge..."
 adb kill-server >/dev/null 2>&1 || true
-nohup adb -a -P "${ADB_PORT}" nodaemon server start > /tmp/artex_adb_server.log 2>&1 &
+if [[ "${ADB_LISTEN_HOST}" == "0.0.0.0" ]]; then
+  nohup adb -a -P "${ADB_PORT}" nodaemon server start > /tmp/artex_adb_server.log 2>&1 &
+else
+  nohup adb -P "${ADB_PORT}" nodaemon server start > /tmp/artex_adb_server.log 2>&1 &
+fi
 sleep 1
 
 EMU_ARGS=(-avd "${AVD_NAME}" -gpu "${GPU_MODE}" -no-audio -no-boot-anim)

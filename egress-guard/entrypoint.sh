@@ -30,8 +30,10 @@ MODE="${EGRESS_MODE:-monitor}"
 SUBNET="${ARTEX_SUBNET:?ARTEX_SUBNET required}"
 GW="${ARTEX_GATEWAY:?ARTEX_GATEWAY required}"
 SUBNET6="${ARTEX_SUBNET6:-}"
+GW6="${ARTEX_GATEWAY6:-}"
 FILTER_GW="${EGRESS_FILTER_GATEWAY:-0}"
 TIMEOUT="${IPSET_TIMEOUT:-21600}"
+V6_IPSET_OK=0
 LISTS=/etc/egress-guard
 LOGDIR=/var/log/egress
 CONF=/run/egress-guard/dnsmasq.conf
@@ -110,12 +112,40 @@ cleanup_rules() {
   done
   $IPT -t nat -F ARTEX-DNS 2>/dev/null || true
   $IPT -t nat -X ARTEX-DNS 2>/dev/null || true
-  # persistent IPv6 deny rule installed in apply_rules
+  # IPv6 filter/nat cleanup
   if [ -n "$SUBNET6" ] && command -v "$IP6T" >/dev/null 2>&1; then
     while $IP6T -C DOCKER-USER -s "$SUBNET6" -m comment --comment "$V6_CMT" -j DROP 2>/dev/null; do
       $IP6T -D DOCKER-USER -s "$SUBNET6" -m comment --comment "$V6_CMT" -j DROP
     done
+    while $IP6T -C DOCKER-USER -s "$SUBNET6" ! -d "$SUBNET6" -j ARTEX-EGRESS 2>/dev/null; do
+      $IP6T -D DOCKER-USER -s "$SUBNET6" ! -d "$SUBNET6" -j ARTEX-EGRESS
+    done
+    while $IP6T -C DOCKER-USER -s "$SUBNET6" -d "$SUBNET6" -p tcp --dport "${ARTEX_CONTROL_PORT:-8787}" -j REJECT --reject-with tcp-reset 2>/dev/null; do
+      $IP6T -D DOCKER-USER -s "$SUBNET6" -d "$SUBNET6" -p tcp --dport "${ARTEX_CONTROL_PORT:-8787}" -j REJECT --reject-with tcp-reset
+    done
+    $IP6T -F ARTEX-EGRESS 2>/dev/null || true
+    $IP6T -X ARTEX-EGRESS 2>/dev/null || true
+    while $IP6T -t nat -C PREROUTING -s "$SUBNET6" -j ARTEX-DNS 2>/dev/null; do
+      $IP6T -t nat -D PREROUTING -s "$SUBNET6" -j ARTEX-DNS
+    done
+    $IP6T -t nat -F ARTEX-DNS 2>/dev/null || true
+    $IP6T -t nat -X ARTEX-DNS 2>/dev/null || true
   fi
+}
+
+populate_scope_sets() {
+  local v4set="$1" v6set="$2"
+  local n4=0 n6=0 cidr
+  while read -r cidr; do
+    if [[ "$cidr" == *:* ]]; then
+      if [ "$V6_IPSET_OK" = 1 ]; then
+        ipset add "$v6set" "$cidr" -exist && n6=$((n6+1))
+      fi
+    else
+      ipset add "$v4set" "$cidr" -exist && n4=$((n4+1))
+    fi
+  done < <(read_list "$LISTS/scope-cidrs.txt")
+  log "scope CIDRs loaded: ipv4=$n4 ipv6=$n6"
 }
 
 apply_rules() {
@@ -124,9 +154,15 @@ apply_rules() {
                             # lists must not stay reachable until the ipset timeout expires.
   ipset create artex_scope hash:net -exist
   ipset flush artex_scope
-  local n=0
-  while read -r cidr; do ipset add artex_scope "$cidr" -exist && n=$((n+1)); done < <(read_list "$LISTS/scope-cidrs.txt")
-  log "scope CIDRs loaded: $n"
+  if ipset create artex_allow6 hash:ip family inet6 timeout "$TIMEOUT" -exist 2>/dev/null \
+     && ipset create artex_scope6 hash:net family inet6 -exist 2>/dev/null; then
+    ipset flush artex_allow6 2>/dev/null || true
+    ipset flush artex_scope6 2>/dev/null || true
+    V6_IPSET_OK=1
+  else
+    V6_IPSET_OK=0
+  fi
+  populate_scope_sets artex_scope artex_scope6
 
   [ "$MODE" = off ] && { log "mode off: no firewall rules"; return; }
 
@@ -137,6 +173,22 @@ apply_rules() {
   $IPT -t nat -A ARTEX-DNS -p udp --dport 53 -j DNAT --to-destination "$GW:53"
   $IPT -t nat -A ARTEX-DNS -p tcp --dport 53 -j DNAT --to-destination "$GW:53"
   $IPT -t nat -I PREROUTING 1 -s "$SUBNET" -j ARTEX-DNS
+
+  if [ -n "$SUBNET6" ] && command -v "$IP6T" >/dev/null 2>&1; then
+    if $IP6T -t nat -N ARTEX-DNS 2>/dev/null || $IP6T -t nat -F ARTEX-DNS 2>/dev/null; then
+      if [ -n "$GW6" ]; then
+        $IP6T -t nat -A ARTEX-DNS -d "$GW6" -j RETURN 2>/dev/null || true
+        $IP6T -t nat -A ARTEX-DNS -p udp --dport 53 -j DNAT --to-destination "[$GW6]:53" 2>/dev/null || true
+        $IP6T -t nat -A ARTEX-DNS -p tcp --dport 53 -j DNAT --to-destination "[$GW6]:53" 2>/dev/null || true
+      else
+        $IP6T -t nat -A ARTEX-DNS -p udp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || true
+        $IP6T -t nat -A ARTEX-DNS -p tcp --dport 53 -j REDIRECT --to-ports 53 2>/dev/null || true
+      fi
+      $IP6T -t nat -I PREROUTING 1 -s "$SUBNET6" -j ARTEX-DNS 2>/dev/null || true
+    else
+      log "WARN: ip6tables nat table unavailable; IPv6 ARTEX-DNS redirect skipped"
+    fi
+  fi
 
   $IPT -N ARTEX-EGRESS
   $IPT -A ARTEX-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
@@ -168,17 +220,33 @@ apply_rules() {
   fi
 
   if [ "$MODE" = enforce ] && [ -n "$SUBNET6" ] && command -v "$IP6T" >/dev/null 2>&1; then
-    $IP6T -I DOCKER-USER 1 -s "$SUBNET6" -m comment --comment "$V6_CMT" -j DROP
-    log "IPv6 egress deny installed (subnet6=$SUBNET6)"
+    if [ -n "$GW6" ] && [ "$V6_IPSET_OK" = 1 ]; then
+      $IP6T -N ARTEX-EGRESS 2>/dev/null || $IP6T -F ARTEX-EGRESS
+      $IP6T -A ARTEX-EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+      $IP6T -A ARTEX-EGRESS -m set --match-set artex_allow6 dst -j RETURN
+      $IP6T -A ARTEX-EGRESS -m set --match-set artex_scope6 dst -j RETURN
+      $IP6T -A ARTEX-EGRESS -m limit --limit 30/min --limit-burst 60 -j LOG --log-prefix "ARTEX-EGRESS-$MODE " --log-level 4
+      $IP6T -A ARTEX-EGRESS -j DROP
+      $IP6T -I DOCKER-USER 1 -s "$SUBNET6" ! -d "$SUBNET6" -j ARTEX-EGRESS
+      if [ "${ARTEX_ALLOW_EGRESS_CONTROL_PORT:-0}" != 1 ]; then
+        $IP6T -I DOCKER-USER 1 -s "$SUBNET6" -d "$SUBNET6" -p tcp --dport "${ARTEX_CONTROL_PORT:-8787}" -j REJECT --reject-with tcp-reset 2>/dev/null || true
+      fi
+      log "IPv6 egress allowlist installed (subnet6=$SUBNET6, gw6=$GW6)"
+    else
+      $IP6T -I DOCKER-USER 1 -s "$SUBNET6" -m comment --comment "$V6_CMT" -j DROP
+      log "IPv6 egress deny installed (subnet6=$SUBNET6)"
+    fi
   fi
 
   log "firewall rules applied (mode=$MODE, subnet=$SUBNET)"
 }
 
 write_dnsmasq_conf() {
-  mkdir -p "$(dirname "$CONF")" "$LOGDIR"
+  local target_conf="${1:-$CONF}"
+  mkdir -p "$(dirname "$target_conf")" "$LOGDIR"
   {
     echo "listen-address=$GW"
+    [ -n "$GW6" ] && echo "listen-address=$GW6"
     echo "bind-dynamic"
     echo "except-interface=lo"
     echo "no-hosts"
@@ -190,10 +258,11 @@ write_dnsmasq_conf() {
       IFS=',' read -ra ups <<< "$UPSTREAM_DNS"
       for u in "${ups[@]}"; do echo "server=$u"; done
     fi
-  } > "$CONF"
-  local n=0
-  while read -r d; do echo "ipset=/$d/artex_allow" >> "$CONF"; n=$((n+1)); done < <(read_list "$LISTS/base-domains.txt"; read_list "$LISTS/scope-domains.txt")
-  log "allowed domain suffixes: $n"
+  } > "$target_conf"
+  local n=0 set_spec="artex_allow"
+  [ "$V6_IPSET_OK" = 1 ] && set_spec="artex_allow,artex_allow6"
+  while read -r d; do echo "ipset=/$d/$set_spec" >> "$target_conf"; n=$((n+1)); done < <(read_list "$LISTS/base-domains.txt"; read_list "$LISTS/scope-domains.txt")
+  log "allowed domain suffixes: $n (target=$target_conf)"
 }
 
 start_dnsmasq() {
@@ -206,23 +275,81 @@ start_dnsmasq() {
   log "dnsmasq listening on $GW:53 (pid $DNSMASQ_PID)"
 }
 
-# Pojun 移植新增：SIGUSR1 热重载（任务范围联动）。
-#   1) 重建 dnsmasq 配置（scope-domains.txt / scope-cidrs.txt 可能刚被同步脚本改写）
-#   2) 刷掉 artex_allow/artex_scope 并按新清单重灌（避免被移除的目标停留在放行集）
-#   3) 用新配置重启 dnsmasq，防火墙链本身不动
-# 若配置生成失败（set -e 使 write_dnsmasq_conf 抛错），保持旧 dnsmasq 与旧规则不变。
+# Zero-drop atomic SIGUSR1 reload:
+#   1) Render candidate config to $CONF.tmp and validate with dnsmasq --test
+#   2) Create & populate staging ipsets (artex_allow_next / artex_scope_next + v6)
+#   3) Atomically ipset swap staging -> active, then destroy staging sets
+#   4) Atomic mv $CONF.tmp -> $CONF and signal dnsmasq (HUP)
+# On any failure, log a non-fatal alert and preserve active config/rules/process.
 reload_guard() {
-  log "SIGUSR1 received: reloading allowlist"
-  write_dnsmasq_conf
-  dnsmasq --test -C "$CONF" >/dev/null 2>&1 || { log "reload aborted: dnsmasq config test failed, keeping old config"; exit 1; }
-  # 重灌 ipset：dnsmasq 重新解析域名前，旧放行 IP 不能继续生效。
-  ipset flush artex_allow 2>/dev/null || true
-  ipset flush artex_scope 2>/dev/null || true
-  while read -r cidr; do ipset add artex_scope "$cidr" -exist || true; done < <(read_list "$LISTS/scope-cidrs.txt")
-  kill "$DNSMASQ_PID" 2>/dev/null || true
-  wait "$DNSMASQ_PID" 2>/dev/null || true
-  start_dnsmasq
-  log "reload complete"
+  log "SIGUSR1 received: atomic reload starting"
+  local tmp_conf="${CONF}.tmp"
+
+  if ! write_dnsmasq_conf "$tmp_conf"; then
+    log "ALERT: reload aborted (failed to render $tmp_conf); keeping active config"
+    rm -f "$tmp_conf"
+    return 0
+  fi
+
+  if ! dnsmasq --test -C "$tmp_conf" >/dev/null 2>&1; then
+    log "ALERT: reload aborted (dnsmasq --test failed for $tmp_conf); keeping active config"
+    rm -f "$tmp_conf"
+    return 0
+  fi
+
+  if ipset create artex_allow_next hash:ip timeout "$TIMEOUT" -exist 2>/dev/null \
+     && ipset flush artex_allow_next 2>/dev/null \
+     && ipset create artex_scope_next hash:net -exist 2>/dev/null \
+     && ipset flush artex_scope_next 2>/dev/null; then
+    if [ "$V6_IPSET_OK" = 1 ]; then
+      ipset create artex_allow6_next hash:ip family inet6 timeout "$TIMEOUT" -exist 2>/dev/null || true
+      ipset flush artex_allow6_next 2>/dev/null || true
+      ipset create artex_scope6_next hash:net family inet6 -exist 2>/dev/null || true
+      ipset flush artex_scope6_next 2>/dev/null || true
+    fi
+
+    populate_scope_sets artex_scope_next artex_scope6_next
+
+    if ! ipset swap artex_allow_next artex_allow 2>/dev/null \
+       || ! ipset swap artex_scope_next artex_scope 2>/dev/null; then
+      log "ALERT: ipset swap failed during reload; keeping active rules"
+      ipset destroy artex_allow_next 2>/dev/null || true
+      ipset destroy artex_scope_next 2>/dev/null || true
+      ipset destroy artex_allow6_next 2>/dev/null || true
+      ipset destroy artex_scope6_next 2>/dev/null || true
+      rm -f "$tmp_conf"
+      return 0
+    fi
+    ipset destroy artex_allow_next 2>/dev/null || true
+    ipset destroy artex_scope_next 2>/dev/null || true
+
+    if [ "$V6_IPSET_OK" = 1 ]; then
+      ipset swap artex_allow6_next artex_allow6 2>/dev/null || true
+      ipset swap artex_scope6_next artex_scope6 2>/dev/null || true
+      ipset destroy artex_allow6_next 2>/dev/null || true
+      ipset destroy artex_scope6_next 2>/dev/null || true
+    fi
+  else
+    log "ALERT: failed to stage *_next ipsets during reload; keeping active rules"
+    rm -f "$tmp_conf"
+    return 0
+  fi
+
+  if ! mv -f "$tmp_conf" "$CONF"; then
+    log "ALERT: atomic mv $tmp_conf -> $CONF failed"
+    rm -f "$tmp_conf"
+    return 0
+  fi
+
+  if [ -n "${DNSMASQ_PID:-}" ] && kill -0 "$DNSMASQ_PID" 2>/dev/null; then
+    if ! kill -HUP "$DNSMASQ_PID" 2>/dev/null; then
+      log "WARN: kill -HUP failed; restarting dnsmasq"
+      start_dnsmasq
+    fi
+  else
+    start_dnsmasq
+  fi
+  log "reload complete (zero-drop ipset swap + atomic config + HUP)"
 }
 
 on_term() { log "stopping"; [ -n "${DNSMASQ_PID:-}" ] && kill "$DNSMASQ_PID" 2>/dev/null || true; cleanup_rules; exit 0; }

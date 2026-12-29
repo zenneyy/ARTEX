@@ -60,7 +60,7 @@ class TestM7CrossDomainParity(unittest.TestCase):
         p1 = "".join(f"<Arn>arn:aws:iam::111122223333:role/r{i}</Arn>" for i in range(10))
         p2 = "".join(f"<Arn>arn:aws:iam::111122223333:role/r{i}</Arn>" for i in range(10, 12))
 
-        def fake_get(url, creds, service):
+        def fake_get(url, creds, service, **_kw):
             if "Action=GetCallerIdentity" in url:
                 return {"status": 200, "body": "<Arn>arn:aws:iam::111122223333:root</Arn>"}
             if "Action=ListRoles" in url and "Marker=" not in url:
@@ -79,7 +79,7 @@ class TestM7CrossDomainParity(unittest.TestCase):
     def test_k8s_audit_kubelet_checks_bearer_token(self):
         seen_auth = []
 
-        def fake_http_get(url, headers=None, timeout=5.0, method="GET", body=None):
+        def fake_http_get(url, headers=None, timeout=5.0, method="GET", body=None, **_kw):
             auth = (headers or {}).get("Authorization", "")
             seen_auth.append(auth)
             if auth == "Bearer k8s-secret-tok" and url.endswith("/pods"):

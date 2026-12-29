@@ -84,14 +84,28 @@ for k in ("host","port","user","password","dbname","sslmode"):
 PY
   else
     # 极简后备：逐键 grep（值为字符串或数字）
-    local k
+    local dv
+    dv=$(grep -oE '"dsn"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"' "$path" 2>/dev/null \
+          | head -1 | sed -E 's/^"dsn"[[:space:]]*:[[:space:]]*"//; s/"$//') || true
+    if [[ -n "$dv" ]]; then
+      printf 'DSN\t%s\n' "$dv"
+      return 0
+    fi
+    local k ku v
     for k in host port user password dbname sslmode; do
-      local v
-      v=$(grep -oE "\"$k\"[[:space:]]*:[[:space:]]*(\"[^\"]*\"|[0-9]+)" "$path" 2>/dev/null \
+      v=$(grep -oE "\"$k\"[[:space:]]*:[[:space:]]*(\"([^\"\\\\]|\\\\.)*\"|[0-9]+)" "$path" 2>/dev/null \
             | head -1 | sed -E "s/.*:[[:space:]]*//; s/^\"//; s/\"$//") || true
-      [[ -n "$v" ]] && echo -e "${k^^}\t$v"
+      ku=$(printf '%s' "$k" | tr '[:lower:]' '[:upper:]')
+      [[ -n "$v" ]] && printf '%s\t%s\n' "$ku" "$v"
     done
   fi
+}
+
+redact_dsn() {
+  local s="$1"
+  # Redact password in URI DSN (scheme://user:pass@host) and keyword=value DSN (password=...)
+  s=$(printf '%s' "$s" | sed -E 's|(://[^/:@]+:)[^@]+(@)|\1***\2|g; s/(password[[:space:]]*=[[:space:]]*)([^[:space:]]+)/\1***/Ig')
+  printf '%s' "$s"
 }
 
 apply_config_fields() {
@@ -165,7 +179,7 @@ if [[ "$MODE" == "local" ]]; then
   declare -a PSQL_ARGS=()
   if [[ -n "$DSN" ]]; then
     PSQL_ARGS=("$DSN")
-    target="$DSN"
+    target="$(redact_dsn "$DSN")"
   else
     [[ -n "$USER"   ]] || die "缺少数据库用户（-U）或有效的 config.json/DSN"
     [[ -n "$DBNAME" ]] || die "缺少数据库名（-d）或有效的 config.json/DSN"

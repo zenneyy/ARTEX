@@ -56,10 +56,13 @@ run_root(){
 }
 
 upsert_env(){
-  local key="$1" val="$2"
+  local key="$1" val="$2" escaped_val
   touch .env
   if grep -q "^${key}=" .env; then
-    sed -i.bak "s|^${key}=.*|${key}=${val}|" .env && rm -f .env.bak
+    escaped_val="${val//\\/\\\\}"
+    escaped_val="${escaped_val//&/\\&}"
+    escaped_val="${escaped_val//|/\\|}"
+    sed -i.bak "s|^${key}=.*|${key}=${escaped_val}|" .env && rm -f .env.bak
   else
     printf '%s=%s\n' "$key" "$val" >> .env
   fi
@@ -165,6 +168,11 @@ prepare_env(){
     upsert_env ARTEX_ANDROID_DEVICE_MODE "auto"
     upsert_env ARTEX_ANDROID_ADB_SOCKET "tcp:host.docker.internal:5037"
     upsert_env ARTEX_ANDROID_FRIDA_ADDR "host.docker.internal:27042"
+    if [ -z "$(env_val ARTEX_ADB_BIND_IP)" ]; then
+      local gw_ip
+      gw_ip="$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null | head -n1 || true)"
+      upsert_env ARTEX_ADB_BIND_IP "${gw_ip:-172.17.0.1}"
+    fi
     [ -z "$(env_val ARTEX_PROXY_BIND_IP)" ] && upsert_env ARTEX_PROXY_BIND_IP "127.0.0.1"
   fi
   chmod 600 .env
@@ -253,32 +261,62 @@ install_local(){
       DB_SSL="$(ask 'sslmode (disable/require)' disable)" ;;
   esac
 
-  cat > config.json <<JSON
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$DB_HOST" "$DB_PORT" "$DB_USER" "$DB_PASS" "$DB_NAME" "$DB_SSL" <<'PY' > config.json
+import json, sys
+cfg = {
+    "database": {
+        "host": sys.argv[1],
+        "port": int(sys.argv[2]),
+        "user": sys.argv[3],
+        "password": sys.argv[4],
+        "dbname": sys.argv[5],
+        "sslmode": sys.argv[6],
+    }
+}
+json.dump(cfg, sys.stdout, indent=2, ensure_ascii=False)
+sys.stdout.write("\n")
+PY
+  else
+    local esc_pass="${DB_PASS//\\/\\\\}"
+    esc_pass="${esc_pass//\"/\\\"}"
+    cat > config.json <<JSON
 {
   "database": {
     "host": "${DB_HOST}",
     "port": ${DB_PORT},
     "user": "${DB_USER}",
-    "password": "${DB_PASS}",
+    "password": "${esc_pass}",
     "dbname": "${DB_NAME}",
     "sslmode": "${DB_SSL}"
   }
 }
 JSON
+  fi
   chmod 600 config.json
   ok "Wrote config.json (0600)"
 
   command -v go >/dev/null 2>&1 || die "Go (>=1.26) required: https://go.dev/dl/"
   ok "Go: $(go version)"
+  local build_ver="${ARTEX_BUILD_VERSION:-}"
+  if [ -z "$build_ver" ]; then
+    if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      build_ver="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+    else
+      build_ver="dev"
+    fi
+  fi
+  build_ver="${build_ver#v}"
+
   if command -v npm >/dev/null 2>&1; then
     info "Building static frontend..."
-    ( cd web && npm ci && npm run build:static )
+    ( cd web && npm ci && NEXT_EXPORT=1 npm run build:static )
     rm -rf server/webui/dist && cp -r web/out server/webui/dist
-    info "Compiling single binary with embedded UI..."
-    CGO_ENABLED=0 go build -tags embedui -trimpath -o artex ./cmd/artex
+    info "Compiling single binary with embedded UI (version=${build_ver})..."
+    CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags "-s -w -X main.version=${build_ver}" -o artex ./cmd/artex
   else
     warn "npm missing; building backend without embedded UI"
-    CGO_ENABLED=0 go build -o artex ./cmd/artex
+    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${build_ver}" -o artex ./cmd/artex
   fi
   ok "Build complete -> ./artex"
   ./artex

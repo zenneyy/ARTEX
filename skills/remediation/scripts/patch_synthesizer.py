@@ -17,18 +17,34 @@ Features:
      identifiers; resolves real in-scope identifiers or safe literal clamps.
 """
 
-import sys
-import os
-import re
-import json
+import argparse
 import difflib
 import hashlib
-import argparse
+import json
+import os
+import re
+import shutil
+import sys
 from pathlib import Path
 
-# Reuse tree_sitter_engine bindings when available
-_CPG_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "cpg-taint", "scripts"))
-if os.path.isdir(_CPG_DIR) and _CPG_DIR not in sys.path:
+
+def _locate_cpg_scripts_dir() -> str | None:
+    candidates = []
+    skill_dir = (os.environ.get("ARTEX_SKILL_DIR") or "").strip()
+    if skill_dir:
+        candidates.append(os.path.join(skill_dir, "cpg-taint", "scripts"))
+    candidates.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "cpg-taint", "scripts")))
+    skills_path = (os.environ.get("ARTEX_SKILLS_PATH") or "").strip()
+    if skills_path:
+        candidates.append(os.path.join(skills_path, "cpg-taint", "scripts"))
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return cand
+    return None
+
+
+_CPG_DIR = _locate_cpg_scripts_dir()
+if _CPG_DIR and _CPG_DIR not in sys.path:
     sys.path.insert(0, _CPG_DIR)
 
 try:
@@ -40,6 +56,16 @@ except Exception:
         ".go": "go", ".py": "python", ".java": "java",
         ".js": "javascript", ".ts": "typescript",
     }
+
+
+def _default_bounds_limit() -> int:
+    raw = (os.environ.get("ARTEX_DEFAULT_BOUNDS_LIMIT") or "").strip()
+    if not raw:
+        return 4096
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 4096
 
 
 def _find_declared_array_len(original_lines, var_name, before_idx):
@@ -126,7 +152,6 @@ def _inspect_enclosing_context(original_lines, fault_line: int, source_file: str
     elif lang in ("javascript", "typescript"):
         ret_stmt = "return null;"
     elif lang == "go":
-        # Check enclosing Go func signature
         go_hdr = header
         if not go_hdr:
             for j in range(idx, max(-1, idx - 80), -1):
@@ -135,8 +160,6 @@ def _inspect_enclosing_context(original_lines, fault_line: int, source_file: str
                     break
         if "error" in go_hdr:
             ret_stmt = 'return nil' if "error)" not in go_hdr else 'return fmt.Errorf("invalid input bounds")'
-        elif ")" in go_hdr and "{" in go_hdr.split(")", 1)[1] and go_hdr.split(")", 1)[1].strip() == "{":
-            ret_stmt = "return"
         else:
             ret_stmt = "return"
     else:
@@ -148,7 +171,6 @@ def _inspect_enclosing_context(original_lines, fault_line: int, source_file: str
         elif re.search(r"\bbool\b", hdr_low):
             ret_stmt = "return false;"
         else:
-            # Inspect existing return statements in the enclosing function body
             m_ret = re.findall(r"\breturn\s*([^;]*);", func_body)
             for rv in m_ret:
                 rv_s = rv.strip()
@@ -162,14 +184,12 @@ def _inspect_enclosing_context(original_lines, fault_line: int, source_file: str
                     ret_stmt = f"return {rv_s};"
                     break
 
-    # Detect cleanup labels in enclosing block
     cleanup_label = None
     for lbl in ("cleanup", "err", "error", "out", "fail", "done"):
         if re.search(rf"^\s*{lbl}\s*:", func_body, re.M):
             cleanup_label = lbl
             break
 
-    # Extract declared identifiers in scope before fault line (parameters + local vars)
     in_scope_vars = []
     if "(" in header and ")" in header:
         param_str = header.split("(", 1)[1].rsplit(")", 1)[0]
@@ -213,7 +233,7 @@ def parse_repair_feedback(context_hint: str) -> dict:
     diag["regression_failure"] = "regression_test_failure:" in low
     diag["pov_still_exploitable"] = "pov_still_exploitable:" in low
     diag["diff_counterexample"] = "differential_fuzz_counterexample:" in low
-    diag["void_return_error"] = "in a function returning void" in low or "void function" in low and "should not return a value" in low
+    diag["void_return_error"] = "in a function returning void" in low or ("void function" in low and "should not return a value" in low)
 
     for m in re.finditer(r"(?:use of undeclared identifier|undeclared identifier|undefined:)\s*['`]?([A-Za-z_][A-Za-z0-9_]*)", text):
         diag["undeclared_syms"].add(m.group(1))
@@ -244,7 +264,6 @@ def synthesize_patch_lines(original_lines, fault_line, vuln_class, context_hint=
     action_stmt = f"goto {ctx_info['cleanup_label']};" if (ctx_info["cleanup_label"] and fb["pov_still_exploitable"]) else ret_stmt
     lang = ctx_info["lang"]
 
-    # Language-specific branches (Go / Python / JS/TS vs C/C++/Java)
     if lang == "python":
         idx_m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]", target_line)
         if idx_m:
@@ -289,14 +308,12 @@ def synthesize_patch_lines(original_lines, fault_line, vuln_class, context_hint=
                 bound_cond = f"sizeof({dst}) != sizeof(void*) && (size_t)({size}) >= sizeof({dst})"
 
             if fb["regression_failure"] and arr_len is not None and func in ("memcpy", "memmove", "strncpy"):
-                # Strategy rotation on regression failure: clamp copy size to buffer capacity instead of failing request
                 clamp_code = (
                     f"{indent}/* ARTEX Bounds Clamp (Regression-Safe): {func} */\n"
                     f"{indent}if ({bound_cond}) {{\n"
                     f"{indent}    {size} = (size_t)({arr_len}) - 1;\n"
                     f"{indent}}}\n"
                 )
-                # Ensure size is mutable L-value; otherwise replace line call safely
                 if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", size) and not fb["build_failure"]:
                     patched.insert(idx, clamp_code)
                 else:
@@ -329,11 +346,11 @@ def synthesize_patch_lines(original_lines, fault_line, vuln_class, context_hint=
                 )
                 patched.insert(idx, guard)
             else:
-                # Use ONLY verified in-scope pointer/length identifiers extracted from enclosing AST
                 len_var = next((v for v in ctx_info["in_scope_vars"] if any(k in v.lower() for k in ("len", "size", "cnt", "num", "n"))), "")
                 ptr_var = next((v for v in ctx_info["in_scope_vars"] if any(k in v.lower() for k in ("buf", "ptr", "data", "str", "in", "src", "dst"))), "")
-                if len_var and len_var not in fb["undeclared_syms"]:
-                    guard = f"{indent}if ((size_t){len_var} > 4096) {{ {action_stmt} }} /* ARTEX AST Bounds Guard */\n"
+                bounds_lim = _default_bounds_limit()
+                if len_var and len_var not in fb["undeclared_syms"] and bounds_lim > 0:
+                    guard = f"{indent}if ((size_t){len_var} > {bounds_lim}) {{ {action_stmt} }} /* ARTEX AST Bounds Guard */\n"
                     patched.insert(idx, guard)
                 elif ptr_var and ptr_var not in fb["undeclared_syms"]:
                     guard = f"{indent}if ({ptr_var} == NULL) {{ {action_stmt} }} /* ARTEX AST Null Check */\n"
@@ -352,7 +369,7 @@ def synthesize_patch_lines(original_lines, fault_line, vuln_class, context_hint=
             guard = f"{indent}if ({ptr_name} == NULL) {{ {action_stmt} }} /* ARTEX Null Dereference Guard */\n"
             patched.insert(idx, guard)
 
-    # 5. Generic fallback using real AST in-scope pointer check (never undeclared Data/Size)
+    # 5. Generic fallback using real AST in-scope pointer check
     else:
         ptr_var = next((v for v in ctx_info["in_scope_vars"] if v not in fb["undeclared_syms"]), "")
         if ptr_var:
@@ -386,10 +403,23 @@ def hash_content(lines):
 
 
 def extract_fault_from_trace(trace_text):
-    """Extracts faulting file and line from ASan/compiler trace."""
-    match = re.search(r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+([^\s]+)\s+([a-zA-Z0-9_\-\./\\]+):(\d+)", trace_text)
-    if match:
-        return match.group(2), int(match.group(3))
+    """Extracts faulting file and line across ASan/GDB/LLDB/MSVC/Python/Go traces (POSIX & Windows)."""
+    patterns = (
+        # ASan/LSan/UBSan: #0 0x... in func C:\path\file.c:42 or /path/file.c:42
+        re.compile(r"#\d+\s+0x[0-9a-fA-F]+\s+in\s+\S+\s+((?:[A-Za-z]:)?[^\s:]+):(\d+)"),
+        # GDB: at src/file.c:42
+        re.compile(r"\bat\s+((?:[A-Za-z]:)?[^\s:]+):(\d+)"),
+        # MSVC / Windows compiler: C:\src\file.c(42): error ...
+        re.compile(r"((?:[A-Za-z]:)?[^\s:(]+\.[A-Za-z0-9_]+)\((\d+)\)\s*:"),
+        # Python traceback: File "script.py", line 42
+        re.compile(r'File\s+"([^"]+)",\s+line\s+(\d+)'),
+        # Go stack / compiler: file.go:42
+        re.compile(r"((?:[A-Za-z]:)?[^\s:]+\.(?:go|c|cc|cpp|h|hpp|rs|java|py|js|ts)):(\d+)"),
+    )
+    for pat in patterns:
+        match = pat.search(trace_text or "")
+        if match:
+            return match.group(1), int(match.group(2))
     return None, None
 
 
@@ -415,14 +445,20 @@ def main():
         if os.path.isfile(backup_file):
             with open(backup_file, "r", encoding="utf-8", errors="replace", newline="") as f:
                 orig_data = f.read()
+            src_mode = os.stat(backup_file).st_mode
             with open(args.source_file, "w", encoding="utf-8", newline="") as f:
                 f.write(orig_data)
+            try:
+                os.chmod(args.source_file, src_mode)
+            except OSError:
+                pass
             os.remove(backup_file)
             print(json.dumps({"status": "success", "action": "rollback", "file": args.source_file}))
             return
         print(json.dumps({"status": "error", "message": f"Backup file not found for rollback: {backup_file}"}))
         sys.exit(1)
 
+    orig_mode = os.stat(args.source_file).st_mode
     with open(args.source_file, "r", encoding="utf-8", errors="replace", newline="") as f:
         original_lines = f.readlines()
 
@@ -461,8 +497,16 @@ def main():
     if args.apply:
         with open(backup_file, "w", encoding="utf-8", newline="") as f:
             f.writelines(original_lines)
+        try:
+            shutil.copymode(args.source_file, backup_file)
+        except OSError:
+            pass
         with open(args.source_file, "w", encoding="utf-8", newline="") as f:
             f.writelines(patched_lines)
+        try:
+            os.chmod(args.source_file, orig_mode)
+        except OSError:
+            pass
 
     output = {
         "status": "success",

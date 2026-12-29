@@ -121,6 +121,55 @@ def _scrub_text(s: str, echoed: list[str]) -> str:
     return out
 
 
+def encode_grpc_protobuf_frame(fields: list[dict] | None = None, body: dict | None = None) -> bytes:
+    """Encode a length-prefixed gRPC protobuf wire frame (1B compressed=0 + 4B BE len + protobuf payload)."""
+    payload = bytearray()
+
+    def _varint(n: int) -> bytes:
+        u = int(n) & 0xFFFFFFFFFFFFFFFF
+        out = bytearray()
+        while u >= 0x80:
+            out.append((u & 0x7F) | 0x80)
+            u >>= 7
+        out.append(u)
+        return bytes(out)
+
+    val_map = body if isinstance(body, dict) else {}
+    field_specs = list(fields or [])
+    if not field_specs and val_map:
+        for idx, (k, v) in enumerate(val_map.items(), start=1):
+            wt = "varint" if isinstance(v, (bool, int)) else "bytes"
+            field_specs.append({"name": k, "field_num": idx, "wire_type": wt})
+
+    for idx, fs in enumerate(field_specs, start=1):
+        if not isinstance(fs, dict):
+            continue
+        fnum = int(fs.get("field_num") or fs.get("number") or idx)
+        fname = str(fs.get("name") or "")
+        wt = str(fs.get("wire_type") or "bytes").lower()
+        val = val_map.get(fname)
+        if wt == "varint" or isinstance(val, (bool, int)):
+            iv = int(val) if isinstance(val, (bool, int)) else 1
+            payload.extend(_varint((fnum << 3) | 0))
+            payload.extend(_varint(iv))
+        elif wt == "fixed64":
+            import struct as _st
+            payload.extend(_varint((fnum << 3) | 1))
+            payload.extend(_st.pack("<Q", int(val) if isinstance(val, int) else 1))
+        elif wt == "fixed32":
+            import struct as _st
+            payload.extend(_varint((fnum << 3) | 5))
+            payload.extend(_st.pack("<I", int(val) if isinstance(val, int) else 1))
+        else:
+            raw_b = (str(val) if val is not None else "artex_grpc").encode("utf-8", errors="replace")
+            payload.extend(_varint((fnum << 3) | 2))
+            payload.extend(_varint(len(raw_b)))
+            payload.extend(raw_b)
+
+    import struct as _st
+    return b"\x00" + _st.pack(">I", len(payload)) + bytes(payload)
+
+
 def canonical_ast_shape(raw_body: str, echoed: list[str] | None = None) -> tuple[str, list[str]]:
     """
     Compute canonicalized response AST shape hash:
@@ -181,7 +230,7 @@ def canonical_ast_shape(raw_body: str, echoed: list[str] | None = None) -> tuple
 
 
 class APIFuzzBrainEngine:
-    def __init__(self, harness: dict, max_requests: int = 1000, plateau_sec: int = 60):
+    def __init__(self, harness: dict, max_requests: int = 1000, plateau_sec: int = 60, has_oast_bridge: bool = False):
         self.harness = harness
         self.targets = list(harness.get("targets") or [])
         self.sessions = harness.get("sessions") or {}
@@ -194,8 +243,11 @@ class APIFuzzBrainEngine:
         self.roles: list[str] = list(dict.fromkeys([str(r).strip() for r in raw_roles if str(r).strip()]))
         if "anon" not in self.roles:
             self.roles.append("anon")
-        self.max_requests = max(10, int(max_requests))
-        self.plateau_sec = max(5, int(plateau_sec))
+        # 0 explicitly means unlimited requests / disabled plateau detection
+        self.max_requests = max(0, int(max_requests))
+        self.plateau_sec = max(0, int(plateau_sec))
+        self.has_oast_bridge = bool(has_oast_bridge or harness.get("oast_bridge"))
+        self.oast_url = self._resolve_oast_url()
 
         self.probe_seq = 0
         self.queue: deque[dict] = deque()
@@ -204,7 +256,7 @@ class APIFuzzBrainEngine:
         self.endpoints_covered: set[str] = set()
         self.live_vars: dict[str, list[dict]] = {}  # field -> [{val, role, producer_id, owner_fields}]
         self.dag_dispatched: set[tuple[str, str, str]] = set()
-        self.auth_retried: set[tuple[str, str]] = set()
+        self.auth_retried: set[tuple] = set()
         self.schema_retry_budget = max(1, int(os.environ.get("ARTEX_API_FUZZ_SCHEMA_RETRIES") or "4"))
         self.schema_retry_counts: dict[str, int] = {}
         self.solved_validations: set[str] = set()
@@ -215,6 +267,17 @@ class APIFuzzBrainEngine:
         self.started_ts = time.monotonic()
 
         self._seed_initial_queue()
+
+    def _resolve_oast_url(self) -> str:
+        explicit = str(self.harness.get("oast_url") or os.environ.get("ARTEX_OAST_URL") or "").strip()
+        if explicit:
+            return explicit
+        domain = str(self.harness.get("oast_domain") or os.environ.get("ARTEX_OAST_DOMAIN") or "").strip()
+        if domain:
+            return f"http://{domain}/artex-oast"
+        if self.has_oast_bridge and os.environ.get("ARTEX_DISABLE_OAST_SENTINEL") != "1":
+            return "__OAST_URL__"
+        return ""
 
     def _next_probe_id(self) -> str:
         self.probe_seq += 1
@@ -418,8 +481,49 @@ class APIFuzzBrainEngine:
                     mutated_token="' OR '1'='1",
                 )
             )
+            # Unauthenticated GraphQL batch, alias & mutation auth-bypass probes
+            self.queue.append(
+                self._make_probe(
+                    t,
+                    method="POST",
+                    path=path,
+                    body=[
+                        {"query": "{__typename}"},
+                        {"query": "{__schema{queryType{name}mutationType{name}}}"},
+                    ],
+                    role="anon",
+                    oracle_hint="graphql_batch_auth",
+                    mutated_param="batch_auth",
+                    mutated_token="anon_array_2x",
+                )
+            )
+            self.queue.append(
+                self._make_probe(
+                    t,
+                    method="POST",
+                    path=path,
+                    body={"query": f"query{{{aliases}}}"},
+                    role="anon",
+                    oracle_hint="graphql_alias_auth",
+                    mutated_param="alias_auth",
+                    mutated_token="anon_12x",
+                )
+            )
+            if isinstance(t.get("body"), dict) and "mutation" in str(t["body"].get("query") or "").lower():
+                self.queue.append(
+                    self._make_probe(
+                        t,
+                        method="POST",
+                        path=path,
+                        body=copy.deepcopy(t["body"]),
+                        role="anon",
+                        oracle_hint="graphql_mutation_auth",
+                        mutated_param="mutation_auth",
+                        mutated_token="anon_mutation",
+                    )
+                )
 
-        # gRPC Reflection, transcoded JSON & gRPC-Web probes
+        # gRPC Reflection, length-prefixed protobuf wire framing, transcoded JSON & gRPC-Web probes
         proto_low = str(t.get("protocol", "")).lower()
         ct_low = str((t.get("headers") or {}).get("Content-Type", "")).lower()
         if proto_low == "grpc" or "grpc" in ct_low or re.search(r"/[A-Za-z0-9_.]+\.[A-Za-z0-9_]+/[A-Za-z0-9_]+$", path):
@@ -437,11 +541,36 @@ class APIFuzzBrainEngine:
                     mutated_token="ServerReflection",
                 )
             )
+            pfields = list(t.get("proto_fields") or [])
+            grpc_body = copy.deepcopy(t.get("body") if isinstance(t.get("body"), dict) else {})
+            for pf in pfields:
+                if isinstance(pf, dict) and pf.get("name") and pf["name"] not in grpc_body:
+                    wt = str(pf.get("wire_type") or "bytes").lower()
+                    grpc_body[pf["name"]] = 1 if wt in ("varint", "fixed32", "fixed64") else "artex_grpc"
+            import base64 as _b64
+            framed_b64 = _b64.b64encode(encode_grpc_protobuf_frame(pfields, grpc_body)).decode("ascii")
             self.queue.append(
                 self._make_probe(
                     t,
                     method="POST",
                     path=path,
+                    protocol="grpc",
+                    headers={"Content-Type": "application/grpc+proto", "TE": "trailers"},
+                    body=grpc_body or {"id": 1, "role": "admin"},
+                    proto_fields=pfields or [{"name": "id", "field_num": 1, "wire_type": "varint"}, {"name": "role", "field_num": 2, "wire_type": "bytes"}],
+                    raw_body_template=framed_b64,
+                    role="anon",
+                    oracle_hint="grpc_protobuf_length_prefixed",
+                    mutated_param="grpc_wire",
+                    mutated_token="length_prefixed_anon",
+                )
+            )
+            self.queue.append(
+                self._make_probe(
+                    t,
+                    method="POST",
+                    path=path,
+                    protocol="grpc",
                     headers={"Content-Type": "application/grpc-web-text"},
                     body={"id": {"$ne": None}, "admin": True},
                     role=self.primary_role,
@@ -505,6 +634,10 @@ class APIFuzzBrainEngine:
                 continue
             risks = set(p.get("risks") or [])
             for tag, val in STRING_MUTATIONS:
+                if "__OAST_URL__" in str(val):
+                    if not self.oast_url:
+                        continue
+                    val = str(val).replace("__OAST_URL__", self.oast_url)
                 if tag == "ssrf_oast" and risks and "ssrf" not in risks and "url" not in pname.lower():
                     continue
                 self._enqueue_param_probe(t, path, pname, pin, f"{tag}", val)
@@ -577,7 +710,7 @@ class APIFuzzBrainEngine:
             eff_batch = min(eff_batch, max(1, int(st_cfg["max_concurrent"])))
         suppress_brute = os.environ.get("ARTEX_STEALTH_SUPPRESS_BRUTE") == "1"
         out: list[dict] = []
-        while self.queue and len(out) < eff_batch and self.total_emitted < self.max_requests:
+        while self.queue and len(out) < eff_batch and (self.max_requests <= 0 or self.total_emitted < self.max_requests):
             probe = self.queue.popleft()
             if suppress_brute and probe.get("oracle_hint") in ("sqli_sleep", "sqli_pg_sleep", "xss_canary", "xxe_oob"):
                 continue
@@ -600,6 +733,20 @@ class APIFuzzBrainEngine:
         ct = str(seed.get("content_type") or "").strip()
         if ct and not any(str(k).lower() == "content-type" for k in hdrs):
             hdrs["Content-Type"] = ct
+        raw_body = seed.get("body")
+        if isinstance(raw_body, str) and raw_body.strip().startswith(("{", "[")):
+            try:
+                raw_body = json.loads(raw_body)
+            except Exception:
+                pass
+        query_obj = seed.get("query") if isinstance(seed.get("query"), dict) else {}
+        body_keys = list(raw_body.keys()) if isinstance(raw_body, dict) else []
+        query_keys = list(query_obj.keys())
+        inferred_params = [
+            {"name": k, "in": "json", "risks": []} for k in body_keys
+        ] + [
+            {"name": k, "in": "query", "risks": []} for k in query_keys
+        ]
         target = {
             "endpoint_id": seed.get("endpoint_id") or f"{method}:{path}",
             "method": method,
@@ -607,16 +754,12 @@ class APIFuzzBrainEngine:
             "protocol": str(seed.get("protocol") or "").strip().lower(),
             "auth_required": bool(seed.get("auth_required", True)),
             "headers": hdrs,
-            "query": seed.get("query") or {},
-            "body": seed.get("body") if isinstance(seed.get("body"), (dict, list)) else seed.get("body") if seed.get("body") is not None else {},
+            "query": query_obj,
+            "body": raw_body if raw_body is not None else {},
             "raw_body_template": str(seed.get("raw_body_template") or ""),
             "proto_fields": list(seed.get("proto_fields") or []),
             "expected_response_keys": list(seed.get("expected_response_keys") or []),
-            "parameters": params_list or [
-                {"name": k, "in": "json", "risks": []} for k in (seed.get("body") or {}).keys()
-            ] + [
-                {"name": k, "in": "query", "risks": []} for k in (seed.get("query") or {}).keys()
-            ],
+            "parameters": params_list if params_list is not None else inferred_params,
         }
         if isinstance(target["body"], list) and not params_list:
             target["parameters"] = [
@@ -650,35 +793,9 @@ class APIFuzzBrainEngine:
         if eid and status > 0:
             self.endpoints_covered.add(eid)
 
-        # 1. Closed-loop validation constraint solving on 400/415/422
-        if status in (400, 415, 422):
-            sig = f"{eid}:{status}:{shape_hash}"
-            if sig not in self.solved_validations:
-                self.solved_validations.add(sig)
-                fixes = parse_validation_feedback(status, res.get("headers") or {}, body_excerpt)
-                if fixes["content_type"] or fixes["set_fields"] or fixes["add_headers"]:
-                    # Locate original target recipe or synthesize from probe
-                    target = next((x for x in self.targets if x.get("endpoint_id") == eid), None)
-                    if target is not None:
-                        if fixes["content_type"]:
-                            target.setdefault("headers", {})["Content-Type"] = fixes["content_type"]
-                        target.setdefault("headers", {}).update(fixes["add_headers"])
-                        for fk, fv in fixes["set_fields"].items():
-                            if target.get("method", "GET").upper() in ("POST", "PUT", "PATCH", "DELETE"):
-                                if not isinstance(target.get("body"), dict):
-                                    target["body"] = {}
-                                parts = str(fk).split(".")
-                                cur = target["body"]
-                                for part in parts[:-1]:
-                                    if not isinstance(cur.get(part), dict):
-                                        cur[part] = {}
-                                    cur = cur[part]
-                                cur[parts[-1]] = fv
-                            else:
-                                target.setdefault("query", {})[fk] = str(fv)
-                        self.queue.appendleft(
-                            self._make_probe(target, role=self.primary_role, oracle_hint="validation_solved")
-                        )
+        # 1. Consolidated closed-loop 400/415/422 validation & Content-Type schema repair
+        if status in (400, 415, 422) and eid:
+            self._handle_4xx_validation_repair(eid, status, res, probe, body_excerpt, shape_hash)
 
         # 2. Multi-hop Producer -> Consumer dependency binding across path/query/json/form/header & 5-tier BOLA/BFLA matrix
         extracted = res.get("extracted_vars") or {}
@@ -793,79 +910,101 @@ class APIFuzzBrainEngine:
                             self._make_probe(target, headers=hdrs, role=probe_role, oracle_hint="waf_header_differential")
                         )
 
-        if status in (400, 415, 422) and eid:
-            target = next((x for x in self.targets if x.get("endpoint_id") == eid), None)
-            used_schema_retries = self.schema_retry_counts.get(eid, 0)
-            if target is not None and used_schema_retries < self.schema_retry_budget:
-                repair = parse_validation_feedback(
-                    status,
-                    res.get("headers") or res.get("response_headers") or {},
-                    str(res.get("body_excerpt") or ""),
-                )
-                queued_here = 0
-                if repair.get("set_fields") or repair.get("add_headers"):
-                    fix_sig = json.dumps(
-                        {"f": repair.get("set_fields") or {}, "h": repair.get("add_headers") or {}},
-                        sort_keys=True,
-                    )
-                    rkey = (eid, "schema_repair", fix_sig)
-                    if rkey not in self.auth_retried:
-                        self.auth_retried.add(rkey)
-                        cbody = copy.deepcopy(target.get("body") if isinstance(target.get("body"), dict) else {})
-                        for fk, fv in (repair.get("set_fields") or {}).items():
-                            parts = str(fk).split(".")
-                            cur = cbody
-                            for part in parts[:-1]:
-                                if not isinstance(cur.get(part), dict):
-                                    cur[part] = {}
-                                cur = cur[part]
-                            cur[parts[-1]] = fv
-                        if isinstance(target.get("body"), dict) or target.get("method", "GET").upper() in ("POST", "PUT", "PATCH"):
-                            target["body"] = cbody
-                        hdrs = dict(target.get("headers") or {})
-                        hdrs.update(repair.get("add_headers") or {})
-                        target.setdefault("headers", {}).update(repair.get("add_headers") or {})
-                        self.queue.appendleft(
-                            self._make_probe(target, headers=hdrs, body=cbody, role=str(probe.get("session_role") or self.primary_role), oracle_hint="adaptive_schema_repair")
-                        )
-                        queued_here += 1
-                is_ct_mismatch = (
-                    status == 415
-                    or "unsupported media type" in body_excerpt.lower()
-                    or bool(repair.get("content_type"))
-                    or bool(repair.get("content_type_candidates"))
-                )
-                if is_ct_mismatch:
-                    ct_list = list(repair.get("content_type_candidates") or ([repair["content_type"]] if repair.get("content_type") else []))
-                    for extra_ct in ("application/json", "application/xml", "application/x-www-form-urlencoded", "multipart/form-data", "application/merge-patch+json", "application/graphql+json", "application/grpc-web", "text/plain"):
-                        if extra_ct not in ct_list:
-                            ct_list.append(extra_ct)
-                    for ct in ct_list:
-                        if used_schema_retries + queued_here >= self.schema_retry_budget:
-                            break
-                        rkey = (eid, f"ct:{ct}")
-                        if rkey not in self.auth_retried:
-                            self.auth_retried.add(rkey)
-                            hdrs = dict(target.get("headers") or {})
-                            hdrs["Content-Type"] = ct
-                            self.queue.appendleft(
-                                self._make_probe(target, headers=hdrs, role=str(probe.get("session_role") or self.primary_role), oracle_hint="adaptive_schema_repair")
-                            )
-                            queued_here += 1
-                if queued_here > 0:
-                    self.schema_retry_counts[eid] = used_schema_retries + queued_here
-
         return {
             "shape_hash": shape_hash,
             "leaf_keys": leaf_keys,
             "new_coverage": new_cov,
         }
 
+    def _handle_4xx_validation_repair(
+        self, eid: str, status: int, res: dict, probe: dict, body_excerpt: str, shape_hash: str
+    ) -> None:
+        target = next((x for x in self.targets if x.get("endpoint_id") == eid), None)
+        used_schema_retries = self.schema_retry_counts.get(eid, 0)
+        if target is None or used_schema_retries >= self.schema_retry_budget:
+            return
+        sig = f"{eid}:{status}:{shape_hash}"
+        if sig in self.solved_validations:
+            return
+        self.solved_validations.add(sig)
+        repair = parse_validation_feedback(
+            status,
+            res.get("headers") or res.get("response_headers") or {},
+            body_excerpt,
+        )
+        queued_here = 0
+        role = str(probe.get("session_role") or self.primary_role)
+        if repair.get("set_fields") or repair.get("add_headers") or repair.get("content_type"):
+            fix_sig = json.dumps(
+                {
+                    "f": repair.get("set_fields") or {},
+                    "h": repair.get("add_headers") or {},
+                    "ct": repair.get("content_type") or "",
+                },
+                sort_keys=True,
+            )
+            rkey = (eid, "schema_repair", fix_sig)
+            if rkey not in self.auth_retried:
+                self.auth_retried.add(rkey)
+                cbody = copy.deepcopy(target.get("body") if isinstance(target.get("body"), dict) else {})
+                for fk, fv in (repair.get("set_fields") or {}).items():
+                    if target.get("method", "GET").upper() in ("POST", "PUT", "PATCH", "DELETE"):
+                        parts = str(fk).split(".")
+                        cur = cbody
+                        for part in parts[:-1]:
+                            if not isinstance(cur.get(part), dict):
+                                cur[part] = {}
+                            cur = cur[part]
+                        cur[parts[-1]] = fv
+                    else:
+                        target.setdefault("query", {})[fk] = fv
+                if isinstance(target.get("body"), dict) or target.get("method", "GET").upper() in ("POST", "PUT", "PATCH"):
+                    target["body"] = cbody
+                hdrs = dict(target.get("headers") or {})
+                if repair.get("content_type"):
+                    hdrs["Content-Type"] = repair["content_type"]
+                hdrs.update(repair.get("add_headers") or {})
+                target.setdefault("headers", {}).update(hdrs)
+                self.queue.appendleft(
+                    self._make_probe(target, headers=hdrs, body=cbody if cbody else None, role=role, oracle_hint="adaptive_schema_repair")
+                )
+                queued_here += 1
+        is_ct_mismatch = (
+            status == 415
+            or "unsupported media type" in body_excerpt.lower()
+            or bool(repair.get("content_type"))
+            or bool(repair.get("content_type_candidates"))
+        )
+        if is_ct_mismatch:
+            ct_list = list(repair.get("content_type_candidates") or ([repair["content_type"]] if repair.get("content_type") else []))
+            for extra_ct in (
+                "application/json", "application/xml", "application/x-www-form-urlencoded",
+                "multipart/form-data", "application/merge-patch+json", "application/graphql+json",
+                "application/grpc-web", "text/plain",
+            ):
+                if extra_ct not in ct_list:
+                    ct_list.append(extra_ct)
+            for ct in ct_list:
+                if used_schema_retries + queued_here >= self.schema_retry_budget:
+                    break
+                rkey = (eid, f"ct:{ct}")
+                if rkey not in self.auth_retried:
+                    self.auth_retried.add(rkey)
+                    hdrs = dict(target.get("headers") or {})
+                    hdrs["Content-Type"] = ct
+                    self.queue.appendleft(
+                        self._make_probe(target, headers=hdrs, role=role, oracle_hint="adaptive_schema_repair")
+                    )
+                    queued_here += 1
+        if queued_here > 0:
+            self.schema_retry_counts[eid] = used_schema_retries + queued_here
+
     def check_stagnation(self) -> dict | None:
+        if self.plateau_sec <= 0:
+            return None
         elapsed_no_cov = time.monotonic() - self.last_new_cov_ts
         if not self.stagnated and elapsed_no_cov >= self.plateau_sec and self.total_results > 0:
             self.stagnated = True
-            # Autonomous stagnation escape: queue fresh parser-differential, verb-tamper & nested JSON mutations
             # Autonomous stagnation escape over ALL endpoints sorted by sparsest AST coverage first
             ep_shapes = {}
             for e_id, _st, _sh in self.seen_shapes:
@@ -876,7 +1015,7 @@ class APIFuzzBrainEngine:
             )
             injected_escape = 0
             for target in ordered_targets:
-                if len(self.queue) >= self.max_requests:
+                if self.max_requests > 0 and len(self.queue) >= self.max_requests:
                     break
                 base_hdrs = dict(target.get("headers") or {})
                 for alt_ct in ("application/xml", "application/x-www-form-urlencoded", "multipart/form-data", "application/merge-patch+json", "application/graphql+json"):
@@ -912,9 +1051,14 @@ class APIFuzzBrainEngine:
         }
 
 
-def run_oneshot(harness_path: str, max_requests: int, plateau_sec: int) -> int:
+def run_oneshot(harness_path: str, max_requests: int, plateau_sec: int, has_oast_bridge: bool = False) -> int:
     harness = json.loads(Path(harness_path).read_text(encoding="utf-8"))
-    engine = APIFuzzBrainEngine(harness, max_requests=max_requests, plateau_sec=plateau_sec)
+    engine = APIFuzzBrainEngine(
+        harness,
+        max_requests=max_requests,
+        plateau_sec=plateau_sec,
+        has_oast_bridge=has_oast_bridge,
+    )
 
     def emit(obj: dict) -> None:
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
@@ -975,7 +1119,7 @@ def main():
     p_one.add_argument("--plateau-sec", type=int, default=60)
     args = ap.parse_args()
     if args.cmd == "oneshot":
-        sys.exit(run_oneshot(args.harness, args.max_requests, args.plateau_sec))
+        sys.exit(run_oneshot(args.harness, args.max_requests, args.plateau_sec, has_oast_bridge=bool(args.session_id)))
 
 
 if __name__ == "__main__":

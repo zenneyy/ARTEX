@@ -8,6 +8,7 @@ scheduler_state.json
 __pycache__/
 *.pyc
 *.pyo
+.onefox_session.json
 
 # frontend
 web/node_modules/

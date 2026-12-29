@@ -27,6 +27,16 @@ class SemanticDiffEngineTests(unittest.TestCase):
         self.assertEqual(reg["sink_class"], "CMDI")
         self.assertEqual(reg["draft_b_json"]["draft_kind"], "B_regression")
 
+    def test_parse_unified_diff_preserves_leading_a_filename(self):
+        diff = """diff --git a/app.py b/app.py
+--- a/app.py
++++ b/app.py
+@@ -1,2 +1,3 @@
++os.system(user_in)
+"""
+        hunks = sde.parse_unified_diff(diff)
+        self.assertEqual(hunks[0]["file"], "app.py")
+
     def test_alpha_normalizes_minified_js(self):
         a = sde.alpha_normalize_code("if (!e.isAdmin && !t.owner) { return n; }", "javascript")
         b = sde.alpha_normalize_code("if (!a.isAdmin && !b.owner) { return x; }", "javascript")
@@ -40,13 +50,19 @@ class SemanticDiffEngineTests(unittest.TestCase):
         self.assertIn("weakened_check", kinds)
         self.assertIn("schema_drift", kinds)
 
-    def test_cloud_k8s_and_android_manifest_diffs(self):
+    def test_cloud_k8s_ignores_comments_and_android_manifest_diffs(self):
         old_iac = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  securityContext:\n    privileged: false\n"
-        new_iac = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  securityContext:\n    privileged: true\n  hostPID: true\n"
+        new_iac = (
+            "apiVersion: apps/v1\nkind: Deployment\nspec:\n"
+            "  # privileged: true (comment must not trigger)\n"
+            "  // 0.0.0.0/0 (comment must not trigger)\n"
+            "  securityContext:\n    privileged: true\n  hostPID: true\n"
+        )
         iac_res = sde.analyze_diff(prev_iac=old_iac, curr_iac=new_iac)
         sinks = {f["sink_class"] for f in iac_res["findings"]}
         self.assertIn("PRIVILEGED_CONTAINER", sinks)
         self.assertIn("HOST_NAMESPACE_ESCAPE", sinks)
+        self.assertNotIn("PUBLIC_ACL_OR_INGRESS", sinks)
 
         old_xml = '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application><activity android:name=".ExportedActivity" android:exported="false"/></application></manifest>'
         new_xml = '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:debuggable="true"><activity android:name=".ExportedActivity" android:exported="true"/></application></manifest>'

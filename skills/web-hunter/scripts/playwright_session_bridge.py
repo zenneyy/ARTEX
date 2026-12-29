@@ -29,6 +29,8 @@ from artex_guard import (
     check_ssrf_url as _shared_check_ssrf_url,
     default_user_agent as _default_user_agent,
     enforce_program_profile as _enforce_program_profile,
+    is_disallowed_ip as _guard_is_disallowed_ip,
+    _is_always_blocked_ip as _guard_always_blocked_ip,
 )
 
 try:
@@ -84,16 +86,20 @@ def resolve_chromium_executable():
 
 
 def _is_blocked_ip(ip_obj, allow_internal: bool) -> bool:
-    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified or str(ip_obj) == "100.100.100.200":
+    if _guard_always_blocked_ip(ip_obj):
         return True
-    if ip_obj in ipaddress.ip_network("0.0.0.0/8") or ip_obj in ipaddress.ip_network("100.64.0.0/10"):
-        return True
-    if not allow_internal and (ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_reserved):
+    if not allow_internal and _guard_is_disallowed_ip(ip_obj):
         return True
     return False
 
 
-def _validate_nav_url(raw_url: str, allow_internal: bool = False, has_proxy: bool = False, allow_extension_scheme: bool = False) -> str:
+def _validate_nav_url(
+    raw_url: str,
+    allow_internal: bool = False,
+    has_proxy: bool = False,
+    allow_extension_scheme: bool = False,
+    enforce_profile: bool = True,
+) -> str:
     trimmed = (raw_url or "").strip()
     if not trimmed:
         return "about:blank"
@@ -105,7 +111,7 @@ def _validate_nav_url(raw_url: str, allow_internal: bool = False, has_proxy: boo
     if low.startswith("blob:"):
         inner = trimmed[5:].strip()
         if inner.lower().startswith(("http://", "https://")):
-            _validate_nav_url(inner, allow_internal=allow_internal, has_proxy=has_proxy)
+            _validate_nav_url(inner, allow_internal=allow_internal, has_proxy=has_proxy, enforce_profile=enforce_profile)
         return trimmed
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", trimmed):
         trimmed = "https://" + trimmed
@@ -116,31 +122,9 @@ def _validate_nav_url(raw_url: str, allow_internal: bool = False, has_proxy: boo
     http_equiv = trimmed
     if scheme in ("ws", "wss"):
         http_equiv = ("https://" if scheme == "wss" else "http://") + trimmed.split("://", 1)[1]
-    _enforce_program_profile(http_equiv, allow_internal=allow_internal, skip_dns=has_proxy)
+    if enforce_profile:
+        _enforce_program_profile(http_equiv, allow_internal=allow_internal, skip_dns=has_proxy)
     _shared_check_ssrf_url(http_equiv, allow_internal=allow_internal, skip_dns=has_proxy)
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise ValueError("missing URL hostname")
-    if host in ("metadata.google.internal", "metadata"):
-        raise ValueError(f"blocked cloud metadata host: {host}")
-    try:
-        ip_obj = ipaddress.ip_address(host)
-        if _is_blocked_ip(ip_obj, allow_internal):
-            raise ValueError(f"blocked SSRF destination IP: {ip_obj}")
-    except ValueError as ve:
-        if "blocked" in str(ve):
-            raise
-        if not has_proxy:
-            try:
-                addrs = socket.getaddrinfo(host, parsed.port or (443 if scheme in ("https", "wss") else 80), proto=socket.IPPROTO_TCP)
-                if not addrs:
-                    raise ValueError(f"DNS resolution returned no addresses for {host}")
-                for res in addrs:
-                    addr = ipaddress.ip_address(res[4][0])
-                    if _is_blocked_ip(addr, allow_internal):
-                        raise ValueError(f"blocked SSRF resolved IP {addr} for {host}")
-            except socket.gaierror as exc:
-                raise ValueError(f"DNS resolution failed for {host}: {exc}") from exc
     return trimmed
 
 
@@ -427,7 +411,14 @@ def main():
 
         def _ssrf_route_guard(route, request):
             try:
-                _validate_nav_url(request.url, allow_internal=allow_internal, has_proxy=has_proxy, allow_extension_scheme=allow_ext_scheme)
+                is_nav = request.is_navigation_request() or request.resource_type in ("document", "xhr", "fetch", "websocket")
+                _validate_nav_url(
+                    request.url,
+                    allow_internal=allow_internal,
+                    has_proxy=has_proxy,
+                    allow_extension_scheme=allow_ext_scheme,
+                    enforce_profile=is_nav,
+                )
             except Exception:
                 route.abort()
                 return

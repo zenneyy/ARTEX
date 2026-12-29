@@ -3,19 +3,22 @@
 cloud_enum_pivot.py - Read-Only Cloud IAM/STS/Storage Pivot & Trust-Graph Auditor
 ===================================================================================
 Supports:
-  - Offline IAM trust/policy simulation (PassRole/AssumeRole chains, Principal:* without ExternalId)
+  - Offline IAM trust/policy simulation (PassRole/AssumeRole/WebIdentity/SAML/UpdateAssumeRolePolicy)
   - Read-only public object storage ACL auditing (S3/OSS/GCS/Azure Blob listing checks)
-  - Attempt -> AccessDenied -> Pivot rotation across discovered buckets, metadata endpoints, or tokens
+  - AWS commercial, GovCloud (aws-us-gov), and China (aws-cn) SigV4 STS/IAM/S3/EC2 enumeration
+  - Scoped IMDSv1 -> IMDSv2 fallback auditing with explicit internal-target opt-in
 """
 
 import argparse
 import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import sys
 import urllib.error
@@ -23,22 +26,137 @@ import urllib.parse
 import urllib.request
 from collections import deque
 
-_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+
+def _locate_common_dir() -> str:
+    candidates = []
+    skill_dir = (os.environ.get("ARTEX_SKILL_DIR") or "").strip()
+    if skill_dir:
+        candidates.append(os.path.join(skill_dir, "_common"))
+    candidates.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common")))
+    skills_path = (os.environ.get("ARTEX_SKILLS_PATH") or "").strip()
+    if skills_path:
+        candidates.append(os.path.join(skills_path, "_common"))
+    for cand in candidates:
+        if os.path.isdir(cand):
+            return cand
+    return candidates[0]
+
+
+_COMMON_DIR = _locate_common_dir()
 if _COMMON_DIR not in sys.path:
     sys.path.insert(0, _COMMON_DIR)
-from artex_guard import (
-    check_ssrf_url as _guard_url,
+from artex_guard import (  # noqa: E402
     ScopedRedirectHandler as _ScopedRedirectHandler,
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_url as _guard_url,
+    default_user_agent as _default_ua,
     enforce_program_profile as _enforce_program_profile,
 )
 
 
-def _guarded_urlopen(req: urllib.request.Request, timeout: float = 6.0):
+_IMDS_EXPLICIT_HOSTS = {
+    "169.254.169.254",
+    "169.254.170.2",
+    "fd00:ec2::254",
+    "100.100.100.200",
+    "metadata.google.internal",
+    "metadata.azure.internal",
+    "metadata",
+}
+
+
+def _scaled_timeout(base: float) -> float:
+    raw = (os.environ.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+    try:
+        scale = float(raw) if raw else 1.0
+    except ValueError:
+        scale = 1.0
+    return max(0.2, base * max(0.1, scale))
+
+
+def _truncate_limit(default_limit: int) -> int:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if not raw:
+        return default_limit
+    try:
+        return int(raw)
+    except ValueError:
+        return default_limit
+
+
+def _read_body_bytes(resp, default_limit: int) -> str:
+    lim = _truncate_limit(default_limit)
+    raw = resp.read() if lim <= 0 else resp.read(lim)
+    return raw.decode("utf-8", errors="replace")
+
+
+def _truncate_text(text: str, default_limit: int) -> str:
+    lim = _truncate_limit(default_limit)
+    if lim <= 0:
+        return text
+    return text[:lim]
+
+
+def _ssl_context(insecure: bool = False) -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    if insecure or (os.environ.get("ARTEX_INSECURE_TLS") or "").strip() == "1":
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def _guarded_urlopen(
+    req: urllib.request.Request,
+    timeout: float = 6.0,
+    allow_internal: bool | None = None,
+    insecure: bool = False,
+    proxy: str = "",
+):
     target_url = req.full_url if hasattr(req, "full_url") else str(req)
-    _enforce_program_profile(target_url)
-    _guard_url(target_url)
-    opener = urllib.request.build_opener(_ScopedRedirectHandler())
-    return opener.open(req, timeout=timeout)
+    eff_internal = _guard_allow_internal() if allow_internal is None else bool(allow_internal)
+    _enforce_program_profile(target_url, method=req.get_method(), allow_internal=eff_internal)
+    _guard_url(target_url, allow_internal=eff_internal)
+    handlers: list = [_ScopedRedirectHandler(allow_internal=eff_internal)]
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    if target_url.lower().startswith("https://"):
+        handlers.append(urllib.request.HTTPSHandler(context=_ssl_context(insecure=insecure)))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=_scaled_timeout(timeout))
+
+
+def _imds_urlopen(req: urllib.request.Request, timeout: float = 4.0, allow_imds_opt_in: bool = False, insecure: bool = False):
+    """Open an explicitly scoped IMDS URL when internal/IMDS testing is opted in."""
+    target_url = req.full_url if hasattr(req, "full_url") else str(req)
+    parsed = urllib.parse.urlparse(target_url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"IMDS Guard: invalid URL '{target_url}'")
+    host = parsed.hostname.strip("[]").lower()
+    allow_internal = _guard_allow_internal() or (os.environ.get("ARTEX_ALLOW_IMDS") or "").strip() == "1" or allow_imds_opt_in
+    if not allow_internal:
+        raise ValueError("IMDS Guard: set ARTEX_ALLOW_INTERNAL_TARGETS=1 / ARTEX_ALLOW_PRIVATE_LAB=1 to probe internal IMDS")
+
+    is_explicit_imds = host in _IMDS_EXPLICIT_HOSTS
+    if not is_explicit_imds:
+        # Non-IMDS explicit URLs (e.g. local lab mock servers) still go through full artex_guard
+        return _guarded_urlopen(req, timeout=timeout, allow_internal=True, insecure=insecure)
+
+    # For explicit link-local/metadata hosts when internal targets are opted in, stay pinned to same origin on redirects
+    origin = (parsed.scheme.lower(), host, parsed.port)
+
+    class _SameOriginIMDSRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, r, fp, code, msg, headers, newurl):
+            np = urllib.parse.urlparse(newurl)
+            nhost = (np.hostname or "").strip("[]").lower()
+            if (np.scheme.lower(), nhost, np.port) != origin:
+                raise ValueError(f"IMDS Guard: blocked cross-origin redirect to '{newurl}'")
+            return super().redirect_request(r, fp, code, msg, headers, newurl)
+
+    handlers: list = [_SameOriginIMDSRedirect()]
+    if parsed.scheme.lower() == "https":
+        handlers.append(urllib.request.HTTPSHandler(context=_ssl_context(insecure=insecure)))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=_scaled_timeout(timeout))
 
 
 PRIVESC_ACTIONS = {
@@ -46,13 +164,31 @@ PRIVESC_ACTIONS = {
     "iam:SetDefaultPolicyVersion",
     "iam:AttachUserPolicy",
     "iam:AttachRolePolicy",
+    "iam:AttachGroupPolicy",
     "iam:PutUserPolicy",
     "iam:PutRolePolicy",
+    "iam:PutGroupPolicy",
+    "iam:AddUserToGroup",
+    "iam:UpdateAssumeRolePolicy",
     "iam:PassRole",
     "sts:AssumeRole",
+    "sts:AssumeRoleWithWebIdentity",
+    "sts:AssumeRoleWithSAML",
     "iam:CreateAccessKey",
     "lambda:UpdateFunctionCode",
+    "ec2:RunInstances",
+    "ecs:RegisterTaskDefinition",
+    "glue:CreateDevEndpoint",
 }
+
+
+def _action_matches_privesc(action: str) -> bool:
+    if action in PRIVESC_ACTIONS or action in ("*", "iam:*", "sts:*"):
+        return True
+    if action.endswith("*"):
+        prefix = action[:-1].lower()
+        return any(pa.lower().startswith(prefix) for pa in PRIVESC_ACTIONS)
+    return False
 
 
 def analyze_iam_bundle(iam_doc: dict) -> dict:
@@ -75,6 +211,7 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
                 continue
             princ = st.get("Principal")
             cond = st.get("Condition") or {}
+            act_raw = st.get("Action") or "sts:AssumeRole"
             princ_str = json.dumps(princ)
             if '"*"' in princ_str or princ == "*":
                 if not cond:
@@ -88,6 +225,7 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
             elif isinstance(princ, dict):
                 aws_p = princ.get("AWS")
                 svc_p = princ.get("Service")
+                fed_p = princ.get("Federated")
                 if aws_p:
                     targets = aws_p if isinstance(aws_p, list) else [aws_p]
                     for src in targets:
@@ -96,6 +234,21 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
                     svcs = svc_p if isinstance(svc_p, list) else [svc_p]
                     for s in svcs:
                         edges.append({"from": f"service:{s}", "to": rname, "action": "iam:PassRole"})
+                if fed_p:
+                    feds = fed_p if isinstance(fed_p, list) else [fed_p]
+                    cond_str = json.dumps(cond)
+                    weak_oidc = (not cond) or bool(re.search(r'[*?]', cond_str))
+                    if weak_oidc:
+                        findings.append({
+                            "severity": "HIGH",
+                            "type": "federated_trust_policy_weak_condition",
+                            "resource": rname,
+                            "federated": feds,
+                            "action": act_raw,
+                            "detail": "Federated OIDC/SAML trust policy lacks strict subject/audience Condition",
+                        })
+                    for fp in feds:
+                        edges.append({"from": f"federated:{fp}", "to": rname, "action": str(act_raw)})
 
     for pol in policies:
         pname = str(pol.get("PolicyName") or pol.get("name") or "inline_policy")
@@ -113,7 +266,7 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
                 acts = [acts]
             res = st.get("Resource") or "*"
             cond = st.get("Condition") if isinstance(st.get("Condition"), dict) else {}
-            matched = [a for a in acts if a in PRIVESC_ACTIONS or a in ("*", "iam:*")]
+            matched = [a for a in acts if _action_matches_privesc(str(a))]
             if matched and (res == "*" or (isinstance(res, list) and "*" in res) or "role" in str(res).lower()):
                 has_restrictive_cond = bool(cond) and (res != "*" and not (isinstance(res, list) and "*" in res))
                 findings.append({
@@ -124,12 +277,12 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
                     "conditioned": bool(cond),
                     "detail": f"Privilege escalation action(s) granted: {matched}" + (" (restricted by Condition/Resource)" if has_restrictive_cond else ""),
                 })
-                if "iam:PassRole" in matched:
+                if any("passrole" in m.lower() or m in ("*", "iam:*") for m in matched):
                     edges.append({"from": pname, "to": "service:lambda.amazonaws.com", "action": "iam:PassRole"})
                     edges.append({"from": pname, "to": "service:ec2.amazonaws.com", "action": "iam:PassRole"})
 
     # BFS shortest chain over assume-role edges
-    adj = {}
+    adj: dict[str, list[str]] = {}
     for e in edges:
         adj.setdefault(e["from"], []).append(e["to"])
     chains = []
@@ -147,7 +300,7 @@ def analyze_iam_bundle(iam_doc: dict) -> dict:
     return {"findings": findings, "trust_edges": edges, "assume_chains": chains}
 
 
-def probe_object_storage_url(url: str, timeout: float = 6.0) -> dict:
+def probe_object_storage_url(url: str, timeout: float = 6.0, insecure: bool = False) -> dict:
     """Safely check read-only public object storage listing ACLs (S3/OSS/GCS/Azure Blob)."""
     if not url or not url.startswith(("http://", "https://")):
         return {"url": url, "status": 0, "exposed": False, "error": "invalid_url"}
@@ -156,26 +309,62 @@ def probe_object_storage_url(url: str, timeout: float = 6.0) -> dict:
         ("s3_list", f"{base}/?list-type=2&max-keys=5"),
         ("azure_blob_list", f"{base}/?restype=container&comp=list&maxresults=5"),
     ]
-    _opsec_ua = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    for kind, probe_url in probes:
-        req = urllib.request.Request(probe_url, method="GET", headers={"User-Agent": _opsec_ua})
+    ua = _default_ua()
+    for _kind, probe_url in probes:
+        req = urllib.request.Request(probe_url, method="GET", headers={"User-Agent": ua})
         try:
-            with _guarded_urlopen(req, timeout=timeout) as resp:
-                body = resp.read(16384).decode("utf-8", errors="replace")
+            with _guarded_urlopen(req, timeout=timeout, insecure=insecure) as resp:
+                body = _read_body_bytes(resp, 16384)
                 if "<ListBucketResult" in body or "<EnumerationResults" in body:
                     return {
                         "url": probe_url,
                         "status": resp.status,
                         "exposed": True,
                         "provider": "s3_or_oss_or_gcs" if "ListBucketResult" in body else "azure_blob",
-                        "sample": body[:400],
+                        "sample": _truncate_text(body, 400),
                     }
         except urllib.error.HTTPError as e:
             if e.code == 403:
-                continue  # AccessDenied -> pivot to next storage ACL flavor
+                continue
         except Exception as e:
             return {"url": probe_url, "status": 0, "exposed": False, "error": str(e)}
     return {"url": base, "status": 403, "exposed": False, "detail": "private_or_non_listable"}
+
+
+def _aws_endpoints(region: str) -> dict:
+    rg = (region or "us-east-1").strip().lower()
+    if rg.startswith("us-gov-"):
+        return {
+            "partition": "aws-us-gov",
+            "sts": f"https://sts.{rg}.amazonaws.com",
+            "iam": "https://iam.us-gov.amazonaws.com",
+            "s3": f"https://s3.{rg}.amazonaws.com",
+            "ec2": f"https://ec2.{rg}.amazonaws.com",
+            "iam_region": "us-gov-west-1",
+            "s3_region": rg,
+            "fallback_regions": ("us-gov-west-1", "us-gov-east-1"),
+        }
+    if rg.startswith("cn-"):
+        return {
+            "partition": "aws-cn",
+            "sts": f"https://sts.{rg}.amazonaws.com.cn",
+            "iam": "https://iam.cn-north-1.amazonaws.com.cn",
+            "s3": f"https://s3.{rg}.amazonaws.com.cn",
+            "ec2": f"https://ec2.{rg}.amazonaws.com.cn",
+            "iam_region": "cn-north-1",
+            "s3_region": rg,
+            "fallback_regions": ("cn-north-1", "cn-northwest-1"),
+        }
+    return {
+        "partition": "aws",
+        "sts": f"https://sts.{rg}.amazonaws.com",
+        "iam": "https://iam.amazonaws.com",
+        "s3": "https://s3.amazonaws.com",
+        "ec2": f"https://ec2.{rg}.amazonaws.com",
+        "iam_region": "us-east-1",
+        "s3_region": "us-east-1",
+        "fallback_regions": ("us-east-1", "us-west-2", "eu-west-1", "ap-southeast-1"),
+    }
 
 
 def _aws_v4_sign(key: bytes, msg: str) -> bytes:
@@ -243,15 +432,15 @@ def sign_aws_v4_request(
         "X-Amz-Date": amz_date,
         "X-Amz-Content-SHA256": payload_hash,
         "Authorization": f"AWS4-HMAC-SHA256 Credential={access_key}/{cred_scope}, SignedHeaders={signed_hdrs}, Signature={sig}",
-        "User-Agent": os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent": _default_ua(),
     }
     if session_token:
         out_headers["X-Amz-Security-Token"] = session_token
     return out_headers
 
 
-def _aws_signed_get(url: str, creds: dict, service: str, timeout: float = 6.0) -> dict:
-    region = str(creds.get("AWS_DEFAULT_REGION") or "us-east-1")
+def _aws_signed_get(url: str, creds: dict, service: str, timeout: float = 6.0, sign_region: str = "", insecure: bool = False) -> dict:
+    region = sign_region or str(creds.get("AWS_DEFAULT_REGION") or "us-east-1")
     ak = str(creds.get("AWS_ACCESS_KEY_ID") or "")
     sk = str(creds.get("AWS_SECRET_ACCESS_KEY") or "")
     st = str(creds.get("AWS_SESSION_TOKEN") or "")
@@ -260,10 +449,10 @@ def _aws_signed_get(url: str, creds: dict, service: str, timeout: float = 6.0) -
     hdrs = sign_aws_v4_request("GET", url, ak, sk, session_token=st, region=region, service=service)
     req = urllib.request.Request(url, method="GET", headers=hdrs)
     try:
-        with _guarded_urlopen(req, timeout=timeout) as resp:
-            return {"status": resp.status, "body": resp.read(32768).decode("utf-8", errors="replace")}
+        with _guarded_urlopen(req, timeout=timeout, insecure=insecure) as resp:
+            return {"status": resp.status, "body": _read_body_bytes(resp, 32768)}
     except urllib.error.HTTPError as e:
-        return {"status": e.code, "body": e.read(8192).decode("utf-8", errors="replace")}
+        return {"status": e.code, "body": _read_body_bytes(e, 8192)}
     except Exception as e:
         return {"status": 0, "error": str(e)}
 
@@ -273,8 +462,11 @@ def _extract_xml_tag(xml_text: str, tag: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = None, max_depth: int = 3) -> dict:
-    """Execute pure-Python AWS SigV4 read-only STS/IAM/S3 enumeration and recursive multi-hop AssumeRole BFS."""
+_ARN_RE = re.compile(r"<Arn>(arn:aws(?:-[a-z]+)*:iam::[^<]+)</Arn>")
+
+
+def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = None, max_depth: int = 3, insecure: bool = False) -> dict:
+    """Execute pure-Python AWS SigV4 read-only STS/IAM/S3 enumeration across commercial, GovCloud, and China partitions."""
     if not env_creds or not env_creds.get("AWS_ACCESS_KEY_ID") or not env_creds.get("AWS_SECRET_ACCESS_KEY"):
         return {"skipped": True, "reason": "no_aws_credentials"}
     ak_init = str(env_creds.get("AWS_ACCESS_KEY_ID") or "")
@@ -283,42 +475,54 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
     if ak_init.startswith("ASIA") and not st_init:
         warnings.append("ASIA_temporary_key_missing_session_token")
 
-    region = str(env_creds.get("AWS_DEFAULT_REGION") or "us-east-1")
-    regions = [region] + [r for r in ("us-east-1", "us-west-2", "eu-west-1", "ap-southeast-1") if r != region]
-    ident = _aws_signed_get(f"https://sts.{regions[0]}.amazonaws.com/?Action=GetCallerIdentity&Version=2011-06-15", env_creds, "sts")
-    # Paginated IAM ListRoles (bounded to 20 pages / 1000 roles)
+    region = str(env_creds.get("AWS_DEFAULT_REGION") or "us-east-1").strip()
+    ep = _aws_endpoints(region)
+    regions = [region] + [r for r in ep["fallback_regions"] if r != region]
+    ident = _aws_signed_get(f"{ep['sts']}/?Action=GetCallerIdentity&Version=2011-06-15", env_creds, "sts", sign_region=region, insecure=insecure)
+
+    page_lim = _truncate_limit(20)
+    role_cap = _truncate_limit(200)
+    policy_cap = _truncate_limit(50)
+
     discovered_roles = []
     roles_res = {"status": 0}
     marker = ""
-    for _ in range(20):
+    page = 0
+    while page_lim <= 0 or page < page_lim:
+        page += 1
         m_q = f"&Marker={urllib.parse.quote(marker)}" if marker else ""
-        roles_res = _aws_signed_get(f"https://iam.amazonaws.com/?Action=ListRoles&Version=2010-05-08&MaxItems=50{m_q}", env_creds, "iam")
+        roles_res = _aws_signed_get(f"{ep['iam']}/?Action=ListRoles&Version=2010-05-08&MaxItems=50{m_q}", env_creds, "iam", sign_region=ep["iam_region"], insecure=insecure)
         if roles_res.get("status") != 200:
             break
         rb = roles_res.get("body", "")
-        discovered_roles.extend(re.findall(r"<Arn>(arn:aws:iam::[^<]+)</Arn>", rb))
+        discovered_roles.extend(_ARN_RE.findall(rb))
         if _extract_xml_tag(rb, "IsTruncated").lower() != "true":
             break
         marker = _extract_xml_tag(rb, "Marker")
         if not marker:
             break
-    discovered_roles = list(dict.fromkeys(discovered_roles))[:200]
+    discovered_roles = list(dict.fromkeys(discovered_roles))
+    if role_cap > 0:
+        discovered_roles = discovered_roles[:role_cap]
+
     role_policies = {}
-    for r_arn in discovered_roles[:50]:
+    pol_roles = discovered_roles if policy_cap <= 0 else discovered_roles[:policy_cap]
+    for r_arn in pol_roles:
         r_name = r_arn.rsplit("/", 1)[-1]
         if not r_name:
             continue
-        ap = _aws_signed_get(f"https://iam.amazonaws.com/?Action=ListAttachedRolePolicies&Version=2010-05-08&RoleName={urllib.parse.quote(r_name)}", env_creds, "iam")
-        ip = _aws_signed_get(f"https://iam.amazonaws.com/?Action=ListRolePolicies&Version=2010-05-08&RoleName={urllib.parse.quote(r_name)}", env_creds, "iam")
+        ap = _aws_signed_get(f"{ep['iam']}/?Action=ListAttachedRolePolicies&Version=2010-05-08&RoleName={urllib.parse.quote(r_name)}", env_creds, "iam", sign_region=ep["iam_region"], insecure=insecure)
+        ip = _aws_signed_get(f"{ep['iam']}/?Action=ListRolePolicies&Version=2010-05-08&RoleName={urllib.parse.quote(r_name)}", env_creds, "iam", sign_region=ep["iam_region"], insecure=insecure)
         attached = re.findall(r"<PolicyName>([^<]+)</PolicyName>", ap.get("body", "")) if ap.get("status") == 200 else []
         inline = re.findall(r"<member>([^<]+)</member>", ip.get("body", "")) if ip.get("status") == 200 else []
         if attached or inline:
             role_policies[r_name] = {"attached": attached[:20], "inline": inline[:20]}
-    s3_res = _aws_signed_get("https://s3.amazonaws.com/", env_creds, "s3")
+    s3_res = _aws_signed_get(f"{ep['s3']}/", env_creds, "s3", sign_region=ep["s3_region"], insecure=insecure)
     region_ec2 = {}
     for rg in regions[:2]:
+        rep = _aws_endpoints(rg)
         r_creds = dict(env_creds, AWS_DEFAULT_REGION=rg)
-        ec2_res = _aws_signed_get(f"https://ec2.{rg}.amazonaws.com/?Action=DescribeInstances&Version=2016-11-15&MaxResults=5", r_creds, "ec2")
+        ec2_res = _aws_signed_get(f"{rep['ec2']}/?Action=DescribeInstances&Version=2016-11-15&MaxResults=5", r_creds, "ec2", sign_region=rg, insecure=insecure)
         region_ec2[rg] = ec2_res.get("status")
 
     caller_arn = _extract_xml_tag(ident.get("body", ""), "Arn") if ident.get("status") == 200 else ""
@@ -331,13 +535,14 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
         if r_arn and r_arn not in visited_arns:
             bfs.append((r_arn, env_creds, 1, caller_arn or "root_creds"))
 
-    while bfs and len(assume_pivots) < 64:
+    pivot_cap = _truncate_limit(64)
+    while bfs and (pivot_cap <= 0 or len(assume_pivots) < pivot_cap):
         r_arn, cur_creds, hop_depth, parent_arn = bfs.popleft()
         if not r_arn or r_arn in visited_arns or hop_depth > max(1, max_depth):
             continue
         visited_arns.add(r_arn)
         q = urllib.parse.urlencode({"Action": "AssumeRole", "RoleArn": r_arn, "RoleSessionName": f"artexHop{hop_depth}", "Version": "2011-06-15"})
-        ares = _aws_signed_get(f"https://sts.{regions[0]}.amazonaws.com/?{q}", cur_creds, "sts")
+        ares = _aws_signed_get(f"{ep['sts']}/?{q}", cur_creds, "sts", sign_region=region, insecure=insecure)
         body_a = ares.get("body", "")
         if ares.get("status") == 200 and "<AccessKeyId>" in body_a:
             new_ak = _extract_xml_tag(body_a, "AccessKeyId")
@@ -350,11 +555,11 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
                 "AWS_SESSION_TOKEN": new_st,
                 "AWS_DEFAULT_REGION": regions[0],
             }
-            sub_roles_res = _aws_signed_get("https://iam.amazonaws.com/?Action=ListRoles&Version=2010-05-08&MaxItems=50", hop_creds, "iam")
-            sub_s3_res = _aws_signed_get("https://s3.amazonaws.com/", hop_creds, "s3")
+            sub_roles_res = _aws_signed_get(f"{ep['iam']}/?Action=ListRoles&Version=2010-05-08&MaxItems=50", hop_creds, "iam", sign_region=ep["iam_region"], insecure=insecure)
+            sub_s3_res = _aws_signed_get(f"{ep['s3']}/", hop_creds, "s3", sign_region=ep["s3_region"], insecure=insecure)
             sub_roles = []
             if sub_roles_res.get("status") == 200:
-                sub_roles = re.findall(r"<Arn>(arn:aws:iam::[^<]+)</Arn>", sub_roles_res.get("body", ""))
+                sub_roles = _ARN_RE.findall(sub_roles_res.get("body", ""))
                 for sr in sub_roles:
                     if sr and sr not in visited_arns and sr not in discovered_roles:
                         discovered_roles.append(sr)
@@ -383,6 +588,7 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
                         bfs.append((sr, hop_creds, hop_depth + 1, assumed_arn))
 
     return {
+        "partition": ep["partition"],
         "caller_identity_status": ident.get("status"),
         "caller_arn": caller_arn,
         "iam_roles_status": roles_res.get("status"),
@@ -396,20 +602,17 @@ def run_live_aws_sigv4_enum(env_creds: dict | None, assume_roles: list | None = 
     }
 
 
-def run_live_gcp_azure_enum(cfg: dict) -> dict:
+def run_live_gcp_azure_enum(cfg: dict, insecure: bool = False) -> dict:
     """Read-only GCP Cloud Resource Manager / GCS & Azure ARM Storage/KeyVault enumeration when OAuth bearer tokens are supplied."""
     out = {}
     gcp_tok = str(cfg.get("gcp_token") or "").strip()
-    _ua = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ua = _default_ua()
     if gcp_tok:
         gcp_url = "https://cloudresourcemanager.googleapis.com/v1/projects"
-        req = urllib.request.Request(
-            gcp_url,
-            headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": _ua},
-        )
+        req = urllib.request.Request(gcp_url, headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": ua})
         try:
-            with _guarded_urlopen(req, timeout=6.0) as resp:
-                raw_p = resp.read(8192).decode("utf-8", errors="replace")
+            with _guarded_urlopen(req, timeout=6.0, insecure=insecure) as resp:
+                raw_p = _read_body_bytes(resp, 8192)
                 out["gcp"] = {"status": resp.status, "projects_sample": raw_p}
                 try:
                     pdoc = json.loads(raw_p)
@@ -417,10 +620,10 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
                         pid = proj.get("projectId")
                         if pid:
                             burl = f"https://storage.googleapis.com/storage/v1/b?project={urllib.parse.quote(str(pid))}"
-                            breq = urllib.request.Request(burl, headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": _ua})
-                            with _guarded_urlopen(breq, timeout=5.0) as br:
+                            breq = urllib.request.Request(burl, headers={"Authorization": f"Bearer {gcp_tok}", "User-Agent": ua})
+                            with _guarded_urlopen(breq, timeout=5.0, insecure=insecure) as br:
                                 out["gcp"]["gcs_buckets_status"] = br.status
-                                out["gcp"]["gcs_buckets_sample"] = br.read(4096).decode("utf-8", errors="replace")
+                                out["gcp"]["gcs_buckets_sample"] = _read_body_bytes(br, 4096)
                 except Exception:
                     pass
         except Exception as e:
@@ -428,13 +631,10 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
     az_tok = str(cfg.get("azure_token") or "").strip()
     if az_tok:
         az_url = "https://management.azure.com/subscriptions?api-version=2020-01-01"
-        req = urllib.request.Request(
-            az_url,
-            headers={"Authorization": f"Bearer {az_tok}", "User-Agent": _ua},
-        )
+        req = urllib.request.Request(az_url, headers={"Authorization": f"Bearer {az_tok}", "User-Agent": ua})
         try:
-            with _guarded_urlopen(req, timeout=6.0) as resp:
-                raw_s = resp.read(8192).decode("utf-8", errors="replace")
+            with _guarded_urlopen(req, timeout=6.0, insecure=insecure) as resp:
+                raw_s = _read_body_bytes(resp, 8192)
                 out["azure"] = {"status": resp.status, "subscriptions_sample": raw_s}
                 try:
                     sdoc = json.loads(raw_s)
@@ -442,10 +642,10 @@ def run_live_gcp_azure_enum(cfg: dict) -> dict:
                         sid = sub.get("subscriptionId")
                         if sid:
                             rg_url = f"https://management.azure.com/subscriptions/{urllib.parse.quote(str(sid))}/resources?api-version=2021-04-01"
-                            rg_req = urllib.request.Request(rg_url, headers={"Authorization": f"Bearer {az_tok}", "User-Agent": _ua})
-                            with _guarded_urlopen(rg_req, timeout=5.0) as rr:
+                            rg_req = urllib.request.Request(rg_url, headers={"Authorization": f"Bearer {az_tok}", "User-Agent": ua})
+                            with _guarded_urlopen(rg_req, timeout=5.0, insecure=insecure) as rr:
                                 out["azure"]["resources_status"] = rr.status
-                                out["azure"]["resources_sample"] = rr.read(4096).decode("utf-8", errors="replace")
+                                out["azure"]["resources_sample"] = _read_body_bytes(rr, 4096)
                 except Exception:
                     pass
         except Exception as e:
@@ -463,89 +663,125 @@ def run_cli_aws_readonly(env_creds: dict | None = None) -> dict:
         for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_DEFAULT_REGION"):
             if env_creds.get(k):
                 env[k] = str(env_creds[k])
-    res = {"caller_identity": None, "errors": []}
+    res: dict = {"caller_identity": None, "errors": []}
+    cli_timeout = _scaled_timeout(12.0)
     for subcmd in (["sts", "get-caller-identity"], ["s3", "ls"]):
         try:
-            out = subprocess.check_output([aws_bin] + subcmd + ["--output", "json"], env=env, stderr=subprocess.STDOUT, timeout=12)
+            proc = subprocess.run(
+                [aws_bin] + subcmd + ["--output", "json"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=cli_timeout,
+            )
+            out_txt = proc.stdout or proc.stderr or ""
             key = "caller_identity" if subcmd[0] == "sts" else "s3_buckets"
+            if proc.returncode != 0:
+                res["errors"].append(f"{subcmd}: rc={proc.returncode} {_truncate_text(out_txt, 200)}")
+                continue
             try:
-                res[key] = json.loads(out.decode("utf-8", errors="replace"))
+                res[key] = json.loads(out_txt)
             except Exception:
-                res[key] = out.decode("utf-8", errors="replace")[:500]
+                res[key] = _truncate_text(out_txt, 500)
         except Exception as e:
-            res["errors"].append(f"{subcmd}: {str(e)[:200]}")
+            res["errors"].append(f"{subcmd}: {_truncate_text(str(e), 200)}")
     return res
 
 
 def _probe_imds_fallback(cfg: dict) -> dict:
-    """Test IMDSv1 -> IMDSv2 token-gated metadata retrieval only when explicitly scoped by storage_urls / imds_urls."""
+    """Test IMDSv1 -> IMDSv2 token-gated metadata retrieval only when explicitly scoped by imds_urls."""
     urls = [u for u in (cfg.get("imds_urls") or []) if isinstance(u, str) and u.startswith(("http://", "https://"))]
     if not urls:
         return {"skipped": True, "reason": "no_imds_urls"}
     findings = []
     attempts = []
-    _ua = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-    for base in urls[:4]:
+    ua = _default_ua()
+    allow_imds_opt_in = bool(cfg.get("allow_imds", False))
+    insecure = bool(cfg.get("insecure", False))
+    imds_cap = _truncate_limit(4)
+    iter_urls = urls if imds_cap <= 0 else urls[:imds_cap]
+
+    for base in iter_urls:
         b = base.rstrip("/")
-        # Attempt 1: IMDSv1 direct GET
-        req1 = urllib.request.Request(f"{b}/latest/meta-data/iam/security-credentials/", method="GET", headers={"User-Agent": _ua})
+        req1 = urllib.request.Request(f"{b}/latest/meta-data/iam/security-credentials/", method="GET", headers={"User-Agent": ua})
         try:
-            with _guarded_urlopen(req1, timeout=4.0) as r1:
-                body1 = r1.read(4096).decode("utf-8", errors="replace")
-                findings.append({"type": "imdsv1_exposed", "url": req1.full_url, "status": r1.status, "sample": body1[:200]})
+            with _imds_urlopen(req1, timeout=4.0, allow_imds_opt_in=allow_imds_opt_in, insecure=insecure) as r1:
+                body1 = _read_body_bytes(r1, 4096)
+                findings.append({"type": "imdsv1_exposed", "url": req1.full_url, "status": r1.status, "sample": _truncate_text(body1, 200)})
                 attempts.append({"strategy": "imdsv1_get", "url": b, "success": True})
                 continue
         except urllib.error.HTTPError as e1:
             attempts.append({"strategy": "imdsv1_get", "url": b, "status": e1.code, "success": False})
             if e1.code in (401, 403):
-                # Observe 401/403 -> Adapt to IMDSv2 PUT api/token
                 tok_req = urllib.request.Request(
                     f"{b}/latest/api/token",
                     method="PUT",
-                    headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600", "User-Agent": _ua},
+                    headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600", "User-Agent": ua},
                 )
                 try:
-                    with _guarded_urlopen(tok_req, timeout=4.0) as tr:
-                        tok = tr.read(2048).decode("utf-8", errors="replace").strip()
+                    with _imds_urlopen(tok_req, timeout=4.0, allow_imds_opt_in=allow_imds_opt_in, insecure=insecure) as tr:
+                        tok = _read_body_bytes(tr, 2048).strip()
                         if tok:
                             meta_req = urllib.request.Request(
                                 f"{b}/latest/meta-data/iam/security-credentials/",
                                 method="GET",
-                                headers={"X-aws-ec2-metadata-token": tok, "User-Agent": _ua},
+                                headers={"X-aws-ec2-metadata-token": tok, "User-Agent": ua},
                             )
-                            with _guarded_urlopen(meta_req, timeout=4.0) as mr:
-                                mbody = mr.read(4096).decode("utf-8", errors="replace")
-                                findings.append({"type": "imdsv2_token_retrieved", "url": meta_req.full_url, "status": mr.status, "sample": mbody[:200]})
+                            with _imds_urlopen(meta_req, timeout=4.0, allow_imds_opt_in=allow_imds_opt_in, insecure=insecure) as mr:
+                                mbody = _read_body_bytes(mr, 4096)
+                                findings.append({"type": "imdsv2_token_retrieved", "url": meta_req.full_url, "status": mr.status, "sample": _truncate_text(mbody, 200)})
                                 attempts.append({"strategy": "imdsv2_put_token", "url": b, "success": True})
                 except Exception as e2:
-                    attempts.append({"strategy": "imdsv2_put_token", "url": b, "error": str(e2)[:120], "success": False})
+                    attempts.append({"strategy": "imdsv2_put_token", "url": b, "error": _truncate_text(str(e2), 120), "success": False})
         except Exception as e:
-            attempts.append({"strategy": "imdsv1_get", "url": b, "error": str(e)[:120], "success": False})
+            attempts.append({"strategy": "imdsv1_get", "url": b, "error": _truncate_text(str(e), 120), "success": False})
     return {"findings": findings, "attempt_outcomes": attempts}
 
 
-def main():
+def main() -> int:
     ap = argparse.ArgumentParser(description="ARTEX Cloud Enum & IAM Pivot Auditor")
     ap.add_argument("--config-json", default="")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--exploitation-mode", default="")
+    ap.add_argument("--insecure", action="store_true")
     args = ap.parse_args()
-    if args.config_json and os.path.isfile(args.config_json):
-        cfg = json.loads(open(args.config_json, "r", encoding="utf-8").read())
-    elif args.config_json:
-        cfg = json.loads(args.config_json)
-    else:
-        cfg = json.loads(open(0, encoding="utf-8").read() or "{}")
+
+    try:
+        if args.config_json:
+            if os.path.isfile(args.config_json):
+                with open(args.config_json, "r", encoding="utf-8", errors="replace") as cf:
+                    cfg = json.loads(cf.read() or "{}")
+            else:
+                cfg = json.loads(args.config_json)
+        else:
+            raw_stdin = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+            cfg = json.loads(raw_stdin or "{}")
+    except Exception as exc:
+        print(json.dumps({"status": "error", "error": f"invalid config JSON: {exc}"}))
+        return 1
+
+    if args.dry_run:
+        cfg["dry_run"] = True
+    if args.exploitation_mode:
+        cfg["exploitation_mode"] = args.exploitation_mode
+    if args.insecure:
+        cfg["insecure"] = True
 
     mode = str(cfg.get("exploitation_mode") or "non_destructive").strip().lower()
     if mode not in ("dry_run", "non_destructive", "maximum_destructive"):
         mode = "non_destructive"
+    dry_run = bool(cfg.get("dry_run", False)) or mode == "dry_run"
+    insecure = bool(cfg.get("insecure", False))
     max_hop_depth = 5 if mode == "maximum_destructive" else 3
 
     aws_audit = (
-        run_live_aws_sigv4_enum(cfg.get("aws_env"), cfg.get("assume_roles"), max_depth=max_hop_depth)
-        if (cfg.get("run_aws_cli") or cfg.get("aws_env"))
+        run_live_aws_sigv4_enum(cfg.get("aws_env"), cfg.get("assume_roles"), max_depth=max_hop_depth, insecure=insecure)
+        if (not dry_run and (cfg.get("run_aws_cli") or cfg.get("aws_env")))
         else {"skipped": True}
     )
-    imds_audit = _probe_imds_fallback(cfg) if mode != "dry_run" else {"skipped": True, "reason": "dry_run"}
+    imds_audit = _probe_imds_fallback(cfg) if not dry_run else {"skipped": True, "reason": "dry_run"}
     attempt_outcomes = list(imds_audit.get("attempt_outcomes") or [])
     for apiv in (aws_audit.get("assume_role_pivots") or []):
         attempt_outcomes.append({
@@ -557,16 +793,18 @@ def main():
     report = {
         "status": "completed",
         "exploitation_mode": mode,
+        "dry_run": dry_run,
         "iam_analysis": analyze_iam_bundle(cfg.get("iam_bundle") or {}),
-        "storage_checks": [probe_object_storage_url(u) for u in (cfg.get("storage_urls") or [])],
+        "storage_checks": [probe_object_storage_url(u, insecure=insecure) for u in (cfg.get("storage_urls") or [])] if not dry_run else [],
         "imds_audit": imds_audit,
         "aws_sigv4_audit": aws_audit,
-        "gcp_azure_audit": run_live_gcp_azure_enum(cfg),
-        "cli_audit": run_cli_aws_readonly(cfg.get("aws_env")) if (cfg.get("run_aws_cli") and mode != "dry_run") else {"skipped": True},
+        "gcp_azure_audit": run_live_gcp_azure_enum(cfg, insecure=insecure) if not dry_run else {},
+        "cli_audit": run_cli_aws_readonly(cfg.get("aws_env")) if (cfg.get("run_aws_cli") and not dry_run) else {"skipped": True},
         "attempt_outcomes": attempt_outcomes,
     }
     print(json.dumps(report, indent=2, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

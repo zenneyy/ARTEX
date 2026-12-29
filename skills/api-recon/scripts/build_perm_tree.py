@@ -42,15 +42,16 @@ def find_auth_file(jsdir):
     best_fp, best_len = None, 0
     for fp in glob.glob(os.path.join(jsdir, '*.js')):
         try:
-            txt = open(fp, encoding='utf-8', errors='ignore').read()
+            with open(fp, encoding='utf-8', errors='replace') as fh:
+                txt = fh.read()
         except Exception:
             continue
         if 'userRouteAuth' not in txt:
             continue
-        m = re.search(r'userRouteAuth=\{MONITOR:', txt)
+        m = re.search(r'userRouteAuth\s*=\s*\{', txt)
         if m and len(txt) > best_len:
-            best_fp, best_len = fp, len(m.group(0))
-        elif 'userRouteAuth' in txt and best_fp is None:
+            best_fp, best_len = fp, len(txt)
+        elif best_fp is None:
             best_fp = fp
     return best_fp
 
@@ -64,8 +65,13 @@ def parse_aliases(chunk):
 
 def resolve_ref(token, aliases, route_map):
     token = token.strip()
-    if token.startswith('"'):
-        return json.loads(token)
+    if (token.startswith('"') and token.endswith('"')) or (token.startswith("'") and token.endswith("'")):
+        if token.startswith("'"):
+            return token[1:-1].replace("\\'", "'")
+        try:
+            return json.loads(token)
+        except Exception:
+            return token[1:-1]
     if token in aliases:
         key = aliases[token]
         return route_map.get(key, {}).get('link', key)
@@ -162,14 +168,16 @@ def main():
         print('[*] route_map.json missing — run extract_route_map.py first')
         route_map = {}
     else:
-        route_map = json.load(open(route_map_path, encoding='utf-8'))
+        with open(route_map_path, encoding='utf-8', errors='replace') as fh:
+            route_map = json.load(fh)
 
     auth_fp = find_auth_file(args.jsdir)
     if not auth_fp:
         print('[!] userRouteAuth module not found in js/')
         sys.exit(1)
     print(f'[*] auth module: {os.path.basename(auth_fp)}')
-    txt = open(auth_fp, encoding='utf-8', errors='ignore').read()
+    with open(auth_fp, encoding='utf-8', errors='replace') as fh:
+        txt = fh.read()
     _, entries = parse_user_route_auth(txt, route_map)
     if not entries:
         print('[!] failed to parse userRouteAuth object — adjust regex in script')
@@ -185,24 +193,31 @@ def main():
         'data': {'role_type': args.role, 'permissions': all_codes},
     }
 
-    json.dump(entries, open(os.path.join(args.outdir, 'userRouteAuth.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
-    json.dump(tree, open(os.path.join(args.outdir, 'permissions_tree.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
-    open(os.path.join(args.outdir, 'perm_codes_all.txt'), 'w', encoding='utf-8').write('\n'.join(all_codes))
-    json.dump(perm_all, open(os.path.join(args.outdir, 'permissions_all_stub.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
-    json.dump(role_perm, open(os.path.join(args.outdir, 'role_permissions_stub.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+    with open(os.path.join(args.outdir, 'userRouteAuth.json'), 'w', encoding='utf-8') as fh:
+        json.dump(entries, fh, ensure_ascii=False, indent=2)
+    with open(os.path.join(args.outdir, 'permissions_tree.json'), 'w', encoding='utf-8') as fh:
+        json.dump(tree, fh, ensure_ascii=False, indent=2)
+    with open(os.path.join(args.outdir, 'perm_codes_all.txt'), 'w', encoding='utf-8') as fh:
+        fh.write('\n'.join(all_codes))
+    with open(os.path.join(args.outdir, 'permissions_all_stub.json'), 'w', encoding='utf-8') as fh:
+        json.dump(perm_all, fh, ensure_ascii=False, indent=2)
+    with open(os.path.join(args.outdir, 'role_permissions_stub.json'), 'w', encoding='utf-8') as fh:
+        json.dump(role_perm, fh, ensure_ascii=False, indent=2)
 
     print(f'[+] entries={len(entries)} codes={len(all_codes)} tree_roots={len(tree)}')
 
     cfg_path = args.config or os.path.join(args.outdir, 'config.json')
     if os.path.exists(cfg_path):
-        cfg = json.load(open(cfg_path, encoding='utf-8'))
+        with open(cfg_path, encoding='utf-8', errors='replace') as fh:
+            cfg = json.load(fh)
         stubs = [s for s in cfg.get('stubs', []) if not re.search(r'permissions/all|role_permissions', s.get('match', ''))]
         stubs = [
             {'match': 'permissions/all', 'body': perm_all},
             {'match': 'role_permissions', 'body': role_perm},
         ] + stubs
         cfg['stubs'] = stubs
-        json.dump(cfg, open(cfg_path, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+        with open(cfg_path, 'w', encoding='utf-8') as fh:
+            json.dump(cfg, fh, ensure_ascii=False, indent=2)
         print(f'[+] patched stubs -> {cfg_path}')
 
 

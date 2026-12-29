@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """
 Standalone CLI query helper for ARTEX's local swisskyrepo/PayloadsAllTheThings checkout.
-Supports category discovery, ranked markdown/section search, Intruder/Intruders wordlist
-enumeration, and bounded file reads without loading the entire repository into memory.
+Supports category discovery, mtime-invalidated disk/JSON indexing, ranked markdown/section
+search, Intruder/Intruders wordlist enumeration, and bounded or unlimited file reads.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional
 
 WORDLIST_EXTS = {".txt", ".lst", ".fuzz"}
 SKIP_DIRS = {".git", ".github"}
+INDEX_SCHEMA_VERSION = 1
 
 
 def resolve_patt_dir(explicit: Optional[str] = None) -> Path:
@@ -84,6 +87,111 @@ def tokenize(query: str) -> List[str]:
     return out
 
 
+def _index_file_path(root: Path) -> Path:
+    explicit = (os.environ.get("ARTEX_PATT_INDEX_PATH") or "").strip()
+    if explicit:
+        return Path(explicit)
+    cache_home = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    if cache_home:
+        base_dir = Path(cache_home) / "artex"
+    else:
+        base_dir = Path(tempfile.gettempdir()) / "artex_cache"
+    digest = hashlib.sha256(str(root.resolve()).encode("utf-8", errors="replace")).hexdigest()[:16]
+    return base_dir / f"patt_index_{digest}.json"
+
+
+def _load_or_refresh_index(root: Path) -> Dict[str, Dict]:
+    """Load disk JSON index and refresh only files whose (mtime_ns, size) changed."""
+    idx_path = _index_file_path(root)
+    cached_files: Dict[str, Dict] = {}
+    if idx_path.is_file():
+        try:
+            doc = json.loads(idx_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict) and doc.get("version") == INDEX_SCHEMA_VERSION and isinstance(doc.get("files"), dict):
+                cached_files = doc["files"]
+        except Exception:
+            cached_files = {}
+
+    next_files: Dict[str, Dict] = {}
+    dirty = False
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS)
+        for fname in sorted(filenames):
+            if fname.startswith("."):
+                continue
+            fpath = Path(dirpath) / fname
+            rel_posix = fpath.relative_to(root).as_posix()
+            wl = is_wordlist_path(rel_posix)
+            if not wl and Path(fname).suffix.lower() not in {".md", ".markdown"}:
+                continue
+            try:
+                st = fpath.stat()
+            except OSError:
+                continue
+            if st.st_size > 2 * 1024 * 1024:
+                continue
+            mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+            size = int(st.st_size)
+
+            prev = cached_files.get(rel_posix)
+            if isinstance(prev, dict) and prev.get("mtime_ns") == mtime_ns and prev.get("size") == size:
+                next_files[rel_posix] = prev
+                continue
+
+            dirty = True
+            try:
+                content = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+
+            parts = rel_posix.split("/")
+            top_cat = parts[0] if len(parts) > 1 else "_Root"
+            if wl:
+                lines = [ln for ln in content.replace("\r\n", "\n").split("\n") if ln.strip()]
+                preview = "\n".join(lines[:12])
+                next_files[rel_posix] = {
+                    "mtime_ns": mtime_ns,
+                    "size": size,
+                    "category": top_cat,
+                    "fname": fname,
+                    "is_wordlist": True,
+                    "line_count": len(lines),
+                    "preview": preview,
+                }
+            else:
+                secs = []
+                for sec in split_sections(content, fname):
+                    secs.append({
+                        "heading": sec["heading"],
+                        "body": sec["body"],
+                        "line_count": sec["body"].count("\n") + 1,
+                    })
+                next_files[rel_posix] = {
+                    "mtime_ns": mtime_ns,
+                    "size": size,
+                    "category": top_cat,
+                    "fname": fname,
+                    "is_wordlist": False,
+                    "sections": secs,
+                }
+
+    if len(next_files) != len(cached_files):
+        dirty = True
+
+    if dirty:
+        try:
+            idx_path.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(prefix=".patt_idx_", dir=str(idx_path.parent))
+            with os.fdopen(fd, "w", encoding="utf-8") as tf:
+                json.dump({"version": INDEX_SCHEMA_VERSION, "root": str(root.resolve()), "files": next_files}, tf, ensure_ascii=False)
+            os.replace(tmp_name, idx_path)
+        except OSError:
+            pass
+
+    return next_files
+
+
 def search_corpus(
     root: Path,
     query: str = "",
@@ -99,65 +207,52 @@ def search_corpus(
     tokens = tokenize(q)
     hits: List[Dict] = []
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d not in SKIP_DIRS)
-        for fname in sorted(filenames):
-            if fname.startswith("."):
-                continue
-            fpath = Path(dirpath) / fname
-            rel_posix = fpath.relative_to(root).as_posix()
-            parts = rel_posix.split("/")
-            top_cat = parts[0] if len(parts) > 1 else "_Root"
-            if cat_filter and cat_filter not in top_cat.lower():
-                continue
+    indexed_files = _load_or_refresh_index(root)
+    for rel_posix in sorted(indexed_files):
+        entry = indexed_files[rel_posix]
+        top_cat = entry["category"]
+        if cat_filter and cat_filter not in top_cat.lower():
+            continue
 
-            wl = is_wordlist_path(rel_posix)
-            if wordlists_only and not wl:
-                continue
+        wl = bool(entry.get("is_wordlist"))
+        if wordlists_only and not wl:
+            continue
 
-            try:
-                if fpath.stat().st_size > 2 * 1024 * 1024:
-                    continue
-                content = fpath.read_text(encoding="utf-8", errors="replace")
-            except OSError:
+        if wl:
+            preview = entry.get("preview") or ""
+            fname = entry.get("fname") or Path(rel_posix).name
+            score = _score(top_cat, fname, rel_posix, preview, q, tokens)
+            if q and score == 0:
                 continue
+            hits.append({
+                "category": top_cat,
+                "rel_path": rel_posix,
+                "section": fname,
+                "is_wordlist": True,
+                "line_count": int(entry.get("line_count") or 0),
+                "score": score if q else 1,
+                "snippet": preview[:420],
+            })
+            continue
 
-            if wl:
-                lines = [ln for ln in content.replace("\r\n", "\n").split("\n") if ln.strip()]
-                preview = "\n".join(lines[:12])
-                score = _score(top_cat, fname, rel_posix, preview, q, tokens)
-                if q and score == 0:
-                    continue
-                hits.append({
-                    "category": top_cat,
-                    "rel_path": rel_posix,
-                    "section": fname,
-                    "is_wordlist": True,
-                    "line_count": len(lines),
-                    "score": score if q else 1,
-                    "snippet": preview[:420],
-                })
+        for sec in (entry.get("sections") or []):
+            score = _score(top_cat, sec["heading"], rel_posix, sec["body"], q, tokens)
+            if q and score == 0:
                 continue
-
-            if Path(fname).suffix.lower() not in {".md", ".markdown"}:
-                continue
-
-            for sec in split_sections(content, fname):
-                score = _score(top_cat, sec["heading"], rel_posix, sec["body"], q, tokens)
-                if q and score == 0:
-                    continue
-                hits.append({
-                    "category": top_cat,
-                    "rel_path": rel_posix,
-                    "section": sec["heading"],
-                    "is_wordlist": False,
-                    "line_count": sec["body"].count("\n") + 1,
-                    "score": score if q else 1,
-                    "snippet": _snippet(sec["body"], tokens, 420),
-                })
+            hits.append({
+                "category": top_cat,
+                "rel_path": rel_posix,
+                "section": sec["heading"],
+                "is_wordlist": False,
+                "line_count": int(sec.get("line_count") or 1),
+                "score": score if q else 1,
+                "snippet": _snippet(sec["body"], tokens, 420),
+            })
 
     hits.sort(key=lambda h: (-h["score"], h["rel_path"], h["section"]))
-    return hits[: max(1, min(limit, 50))]
+    if limit <= 0:
+        return hits
+    return hits[:limit]
 
 
 def _score(cat: str, sec: str, rel_posix: str, body: str, q: str, tokens: List[str]) -> int:
@@ -199,7 +294,7 @@ def _score(cat: str, sec: str, rel_posix: str, body: str, q: str, tokens: List[s
 
 def _snippet(body: str, tokens: List[str], limit: int) -> str:
     txt = body.strip()
-    if len(txt) <= limit:
+    if limit <= 0 or len(txt) <= limit:
         return txt
     low = txt.lower()
     pos = -1
@@ -224,8 +319,7 @@ def read_file_window(root: Path, rel_path: str, start: int = 1, lines: int = 200
         raise FileNotFoundError(f"not a file: {rel_path}")
     raw = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").split("\n")
     s_idx = max(1, start)
-    n_lines = max(1, min(lines, 1000))
-    chunk = raw[s_idx - 1 : s_idx - 1 + n_lines]
+    chunk = raw[s_idx - 1 :] if lines <= 0 else raw[s_idx - 1 : s_idx - 1 + lines]
     return {
         "rel_path": rel_check.as_posix(),
         "start_line": s_idx,
@@ -238,22 +332,21 @@ def read_file_window(root: Path, rel_path: str, start: int = 1, lines: int = 200
 def list_categories(root: Path) -> List[Dict]:
     if not root.is_dir():
         raise FileNotFoundError(f"PayloadsAllTheThings directory not found: {root}")
-    cats = []
-    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        if not entry.is_dir() or entry.name.startswith("."):
+    indexed = _load_or_refresh_index(root)
+    counts: Dict[str, Dict[str, int]] = {}
+    for entry in indexed.values():
+        cat = entry["category"]
+        if cat == "_Root":
             continue
-        md_count = 0
-        wl_count = 0
-        for dp, _, fns in os.walk(entry):
-            for fn in fns:
-                rel = (Path(dp) / fn).relative_to(root).as_posix()
-                if is_wordlist_path(rel):
-                    wl_count += 1
-                elif fn.lower().endswith(".md"):
-                    md_count += 1
-        if md_count or wl_count:
-            cats.append({"category": entry.name, "markdown_files": md_count, "wordlists": wl_count})
-    return cats
+        bucket = counts.setdefault(cat, {"markdown_files": 0, "wordlists": 0})
+        if entry.get("is_wordlist"):
+            bucket["wordlists"] += 1
+        else:
+            bucket["markdown_files"] += 1
+    return [
+        {"category": cat, "markdown_files": counts[cat]["markdown_files"], "wordlists": counts[cat]["wordlists"]}
+        for cat in sorted(counts, key=str.lower)
+    ]
 
 
 def main() -> int:
@@ -265,8 +358,8 @@ def main() -> int:
     ap.add_argument("--wordlists", "-w", action="store_true", help="Search/list Intruder wordlists only")
     ap.add_argument("--file", "-f", default="", help="Read line window from relative path")
     ap.add_argument("--start", type=int, default=1, help="1-based start line for --file")
-    ap.add_argument("--lines", type=int, default=200, help="Max lines for --file (max 1000)")
-    ap.add_argument("--limit", type=int, default=12, help="Max hits (max 50)")
+    ap.add_argument("--lines", type=int, default=200, help="Max lines for --file (0 = unlimited)")
+    ap.add_argument("--limit", type=int, default=12, help="Max hits (0 = unlimited)")
     ap.add_argument("--json", action="store_true", help="Output JSON")
     args = ap.parse_args()
 

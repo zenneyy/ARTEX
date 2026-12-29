@@ -10,6 +10,7 @@ import collections
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -27,6 +28,7 @@ from artex_guard import (
     check_ssrf_url as _guard_url,
     ScopedRedirectHandler as _ScopedRedirectHandler,
     enforce_program_profile as _enforce_program_profile,
+    scale_timeout as _scale_timeout,
 )
 
 
@@ -276,17 +278,19 @@ class RaceEngine:
     def __init__(self, target_url: str, method: str = "POST", 
                  headers: dict = None, body: str = None, 
                  concurrency: int = 10, expected_success: int = 1, 
-                 timeout: int = 15, insecure_tls: bool = False, proxy: str = ""):
+                 timeout: int = 15, insecure_tls: bool = False, proxy: str = "",
+                 extra_requests: list = None):
         self.target_url = target_url
         self.method = method.upper()
         self.headers = headers or {}
         self.body = body or ""
         self.concurrency = max(2, concurrency)
         self.expected_success = expected_success
-        self.timeout = timeout
-        self.insecure_tls = insecure_tls
+        self.timeout = _scale_timeout(timeout)
+        self.insecure_tls = insecure_tls or os.environ.get("ARTEX_INSECURE_TLS") == "1"
         self.verify_url = ""
         self.proxy = (proxy or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
+        self.extra_requests = list(extra_requests or [])
 
     @staticmethod
     def _normalize_body_text(body: str) -> str:
@@ -295,10 +299,10 @@ class RaceEngine:
         norm = re.sub(r'\b\d{10,16}\b', '<NUM>', norm)
         return norm.strip()
 
-    def _prepare_rfc7230_request(self) -> tuple:
-        parsed = urlparse(self.target_url)
+    def _prepare_rfc7230_for(self, target_url: str, method: str, headers: dict, body: str) -> tuple:
+        parsed = urlparse(target_url)
         host = parsed.hostname or "127.0.0.1"
-        _check_ssrf_target(self.target_url, method=self.method, is_race=True, skip_dns=bool(self.proxy))
+        _check_ssrf_target(target_url, method=method, is_race=True, skip_dns=bool(self.proxy))
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         use_ssl = (parsed.scheme == "https")
 
@@ -306,7 +310,7 @@ class RaceEngine:
         if parsed.query:
             path += f"?{parsed.query}"
 
-        req_headers = dict(self.headers)
+        req_headers = dict(headers or {})
         host_hdr = f"[{host}]" if ":" in host else host
         if "host" not in req_headers and "Host" not in req_headers:
             req_headers["Host"] = f"{host_hdr}:{port}" if parsed.port else host_hdr
@@ -315,18 +319,18 @@ class RaceEngine:
         if "connection" not in req_headers and "Connection" not in req_headers:
             req_headers["Connection"] = "close"
 
-        body_bytes = self.body.encode("utf-8") if isinstance(self.body, str) else (self.body or b"")
-        if self.method in ["POST", "PUT", "PATCH"] and body_bytes:
+        body_bytes = body.encode("utf-8") if isinstance(body, str) else (body or b"")
+        if method in ["POST", "PUT", "PATCH"] and body_bytes:
             if "content-length" not in req_headers and "Content-Length" not in req_headers:
                 req_headers["Content-Length"] = str(len(body_bytes))
 
-        header_lines = [f"{self.method} {path} HTTP/1.1"]
+        header_lines = [f"{method} {path} HTTP/1.1"]
         for k, v in req_headers.items():
             header_lines.append(f"{k}: {v}")
         header_lines.append("")
         header_lines.append("")
 
-        full_raw = "\r\n".join(header_lines).encode("iso-8859-1") + body_bytes
+        full_raw = "\r\n".join(header_lines).encode("utf-8", errors="replace") + body_bytes
         if len(full_raw) > 1:
             pre_bytes = full_raw[:-1]
             last_byte = full_raw[-1:]
@@ -336,9 +340,12 @@ class RaceEngine:
 
         return host, port, use_ssl, pre_bytes, last_byte
 
+    def _prepare_rfc7230_request(self) -> tuple:
+        return self._prepare_rfc7230_for(self.target_url, self.method, self.headers, self.body)
+
     def _try_http2_single_packet_race(self, host: str, port: int, use_ssl: bool, parsed) -> list | None:
-        """True HTTP/2 single-packet multiplexing over a single TLS connection when h2 + ALPN h2 are supported."""
-        if not use_ssl:
+        """True HTTP/2 single-packet multiplexing scaled across ceil(concurrency/100) TLS+ALPN sockets."""
+        if not use_ssl or self.extra_requests:
             return None
         try:
             import h2.connection
@@ -346,20 +353,25 @@ class RaceEngine:
             import h2.events
         except ImportError:
             return None
+        sockets_to_close = []
         try:
             ctx = ssl.create_default_context()
             if self.insecure_tls:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
             ctx.set_alpn_protocols(["h2"])
-            raw = _open_proxied_socket(host, port, self.proxy, self.timeout, self.insecure_tls)
-            sock = ctx.wrap_socket(raw, server_hostname=host)
-            if sock.selected_alpn_protocol() != "h2":
-                sock.close()
-                return None
-            conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
-            conn.initiate_connection()
-            sock.sendall(conn.data_to_send())
+            num_sockets = max(1, math.ceil(self.concurrency / 100))
+            conns = []
+            for _ in range(num_sockets):
+                raw = _open_proxied_socket(host, port, self.proxy, self.timeout, self.insecure_tls)
+                s = ctx.wrap_socket(raw, server_hostname=host)
+                sockets_to_close.append(s)
+                if s.selected_alpn_protocol() != "h2":
+                    return None
+                c = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+                c.initiate_connection()
+                s.sendall(c.data_to_send())
+                conns.append((s, c))
 
             path = parsed.path or "/"
             if parsed.query:
@@ -376,67 +388,97 @@ class RaceEngine:
                 if kl not in ("host", "connection", "content-length") and not kl.startswith(":"):
                     hdrs.append((kl, str(v)))
             body_bytes = (self.body or "").encode("utf-8")
-            stream_ids = []
-            # Stage all HEADERS + partial DATA (all minus final byte) cleanly into h2 outbound frames first
-            for i in range(self.concurrency):
-                sid = 1 + i * 2
-                stream_ids.append(sid)
-                if body_bytes:
-                    conn.send_headers(sid, hdrs, end_stream=False)
-                    if len(body_bytes) > 1:
-                        conn.send_data(sid, body_bytes[:-1], end_stream=False)
-                else:
-                    conn.send_headers(sid, hdrs, end_stream=True)
-            if body_bytes:
-                # Flush initial pre-sync frames, then flush all final DATA end_stream=True bytes in ONE TCP write!
-                pre_wire = conn.data_to_send()
-                if pre_wire:
-                    sock.sendall(pre_wire)
-                for sid in stream_ids:
-                    conn.send_data(sid, body_bytes[-1:], end_stream=True)
-            single_pkt = conn.data_to_send()
-            t_sent = time.monotonic()
-            sock.sendall(single_pkt)
 
-            responses = {sid: {"status": 0, "body": bytearray(), "done_ms": 0.0} for sid in stream_ids}
-            ended = set()
-            sock.settimeout(float(self.timeout))
-            while len(ended) < len(stream_ids):
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                for ev in conn.receive_data(chunk):
-                    if isinstance(ev, h2.events.ResponseReceived):
-                        if responses[ev.stream_id]["done_ms"] == 0.0:
+            # Partition concurrency evenly across ceil(concurrency/100) H2 sockets
+            stream_buckets: list[list[tuple[int, int]]] = [[] for _ in range(num_sockets)]
+            for i in range(self.concurrency):
+                b_idx = i % num_sockets
+                sid = 1 + len(stream_buckets[b_idx]) * 2
+                stream_buckets[b_idx].append((i, sid))
+
+            staged = []
+            for b_idx, (s, c) in enumerate(conns):
+                sids = [sid for _, sid in stream_buckets[b_idx]]
+                for sid in sids:
+                    if body_bytes:
+                        c.send_headers(sid, hdrs, end_stream=False)
+                        if len(body_bytes) > 1:
+                            c.send_data(sid, body_bytes[:-1], end_stream=False)
+                    else:
+                        c.send_headers(sid, hdrs, end_stream=True)
+                if body_bytes:
+                    pre_wire = c.data_to_send()
+                    if pre_wire:
+                        s.sendall(pre_wire)
+                    for sid in sids:
+                        c.send_data(sid, body_bytes[-1:], end_stream=True)
+                staged.append((b_idx, s, c, stream_buckets[b_idx], c.data_to_send()))
+
+            out_lock = threading.Lock()
+            out_items: list[dict] = []
+            h2_barrier = threading.Barrier(num_sockets)
+
+            def _run_h2_bucket(s, c, pairs, single_pkt):
+                responses = {sid: {"status": 0, "body": bytearray(), "done_ms": 0.0} for _, sid in pairs}
+                ended = set()
+                h2_barrier.wait(timeout=max(1.0, float(self.timeout)))
+                t_sent = time.monotonic()
+                s.sendall(single_pkt)
+                s.settimeout(float(self.timeout))
+                while len(ended) < len(pairs):
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    for ev in c.receive_data(chunk):
+                        if isinstance(ev, h2.events.ResponseReceived):
+                            if responses[ev.stream_id]["done_ms"] == 0.0:
+                                responses[ev.stream_id]["done_ms"] = round((time.monotonic() - t_sent) * 1000, 3)
+                            for hn, hv in ev.headers:
+                                if (hn.decode() if isinstance(hn, bytes) else hn) == ":status":
+                                    responses[ev.stream_id]["status"] = int(hv.decode() if isinstance(hv, bytes) else hv)
+                        elif isinstance(ev, h2.events.DataReceived):
+                            responses[ev.stream_id]["body"].extend(ev.data)
+                            c.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                        elif isinstance(ev, h2.events.StreamEnded):
                             responses[ev.stream_id]["done_ms"] = round((time.monotonic() - t_sent) * 1000, 3)
-                        for hn, hv in ev.headers:
-                            if (hn.decode() if isinstance(hn, bytes) else hn) == ":status":
-                                responses[ev.stream_id]["status"] = int(hv.decode() if isinstance(hv, bytes) else hv)
-                    elif isinstance(ev, h2.events.DataReceived):
-                        responses[ev.stream_id]["body"].extend(ev.data)
-                        conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
-                    elif isinstance(ev, h2.events.StreamEnded):
-                        responses[ev.stream_id]["done_ms"] = round((time.monotonic() - t_sent) * 1000, 3)
-                        ended.add(ev.stream_id)
-                out_ack = conn.data_to_send()
-                if out_ack:
-                    sock.sendall(out_ack)
-            sock.close()
-            out = []
-            for idx, sid in enumerate(stream_ids):
-                b = bytes(responses[sid]["body"])
-                out.append({
-                    "thread_id": idx,
-                    "status_code": responses[sid]["status"],
-                    "content_length": len(b),
-                    "body_hash": hashlib.sha256(b).hexdigest()[:12],
-                    "body": b[:500].decode("utf-8", errors="replace"),
-                    "time_to_response_ms": responses[sid]["done_ms"] or round((time.monotonic() - t_sent) * 1000, 3),
-                    "transport": "h2_single_packet",
-                })
-            return out
+                            ended.add(ev.stream_id)
+                    out_ack = c.data_to_send()
+                    if out_ack:
+                        s.sendall(out_ack)
+                local_out = []
+                for idx, sid in pairs:
+                    b = bytes(responses[sid]["body"])
+                    local_out.append({
+                        "thread_id": idx,
+                        "status_code": responses[sid]["status"],
+                        "content_length": len(b),
+                        "body_hash": hashlib.sha256(b).hexdigest()[:12],
+                        "body": b[:500].decode("utf-8", errors="replace"),
+                        "time_to_response_ms": responses[sid]["done_ms"] or round((time.monotonic() - t_sent) * 1000, 3),
+                        "transport": "h2_single_packet",
+                    })
+                with out_lock:
+                    out_items.extend(local_out)
+
+            if num_sockets == 1:
+                _, s, c, pairs, single_pkt = staged[0]
+                _run_h2_bucket(s, c, pairs, single_pkt)
+            else:
+                b_threads = [threading.Thread(target=_run_h2_bucket, args=(s, c, pairs, pkt)) for _, s, c, pairs, pkt in staged]
+                for bt in b_threads:
+                    bt.start()
+                for bt in b_threads:
+                    bt.join(timeout=max(5.0, float(self.timeout) * 2.0 + 5.0))
+            out_items.sort(key=lambda r: r["thread_id"])
+            return out_items
         except Exception:
             return None
+        finally:
+            for s in sockets_to_close:
+                try:
+                    s.close()
+                except Exception:
+                    pass
 
     def _fetch_verify_state(self) -> dict | None:
         if not self.verify_url:
@@ -465,19 +507,31 @@ class RaceEngine:
 
         results = self._try_http2_single_packet_race(host, port, use_ssl, parsed)
         if results is None:
+            specs = [(host, port, use_ssl, pre_bytes, last_byte)]
+            for er in self.extra_requests:
+                if isinstance(er, dict) and er.get("url"):
+                    eh, ep, essl, epre, elast = self._prepare_rfc7230_for(
+                        str(er["url"]),
+                        str(er.get("method") or self.method).upper(),
+                        er.get("headers") or self.headers,
+                        er.get("body") if er.get("body") is not None else self.body,
+                    )
+                    specs.append((eh, ep, essl, epre, elast))
+
             sys.stderr.write(f"[*] Priming {self.concurrency} concurrent connections for Last-Byte Synchronization...\n")
             barrier = threading.Barrier(self.concurrency)
             results = []
             threads = []
 
             for i in range(self.concurrency):
+                wh, wp, wssl, wpre, wlast = specs[i % len(specs)]
                 t = RaceWorker(
                     thread_id=i,
-                    host=host,
-                    port=port,
-                    use_ssl=use_ssl,
-                    pre_bytes=pre_bytes,
-                    last_byte=last_byte,
+                    host=wh,
+                    port=wp,
+                    use_ssl=wssl,
+                    pre_bytes=wpre,
+                    last_byte=wlast,
                     barrier=barrier,
                     results=results,
                     timeout=self.timeout,
@@ -595,6 +649,7 @@ def main():
     parser.add_argument("--out-json", default="./race_condition_report.json", help="Path to save output report JSON")
     parser.add_argument("--insecure", action="store_true", help="Allow self-signed/invalid TLS certificates")
     parser.add_argument("--verify-url", default="", help="Optional post-race verification URL to inspect final state")
+    parser.add_argument("--requests-json", default="", help="Optional JSON string/file of asymmetric multi-endpoint requests")
     parser.add_argument("--proxy", default="", help="Optional HTTP CONNECT proxy URL")
     parser.add_argument("--allow-private-lab", action="store_true", help="Permit RFC1918/loopback targets when authorized by scope governor")
     parser.add_argument("--strict-dns", action="store_true", help="Fail closed when DNS resolution fails")
@@ -619,6 +674,19 @@ def main():
         except Exception:
             pass
 
+    extra_requests = []
+    if args.requests_json.strip().startswith("["):
+        try:
+            extra_requests = json.loads(args.requests_json)
+        except Exception:
+            extra_requests = []
+    elif args.requests_json and os.path.exists(args.requests_json):
+        try:
+            with open(args.requests_json, "r", encoding="utf-8") as f:
+                extra_requests = json.load(f)
+        except Exception:
+            extra_requests = []
+
     engine = RaceEngine(
         target_url=args.url,
         method=args.method,
@@ -629,6 +697,7 @@ def main():
         timeout=args.timeout,
         insecure_tls=args.insecure,
         proxy=args.proxy,
+        extra_requests=extra_requests if isinstance(extra_requests, list) else [],
     )
     engine.verify_url = args.verify_url or ""
 

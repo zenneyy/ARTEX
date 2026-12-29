@@ -102,7 +102,9 @@ class TestWebClosedLoopUpgrades(unittest.TestCase):
                     })
                     self.assertNotIn("error", res)
                     # Baseline + <= 40 attack requests (must NOT be clamped upward to 250)
-                    self.assertLessEqual(len(res.get("results") or []), 40)
+                    self.assertEqual(res.get("total_requests_sent"), 40)
+                    self.assertEqual(_CountingHandler.count, 41)
+                    self.assertLessEqual(len(res.get("interesting_results") or []), 40)
                 finally:
                     httpd.shutdown()
         finally:
@@ -301,6 +303,51 @@ class TestWebClosedLoopUpgrades(unittest.TestCase):
             self.assertTrue(res.get("unlimited"))
             self.assertEqual(res.get("status"), "failed")
             self.assertEqual(res.get("rounds_used"), 2)
+
+    def test_unblocked_cluster_bomb_cookie_split_and_protocol_200_error(self):
+        import burp_mcp_server
+        import api_protocol_suite
+        import race_engine
+
+        # 1. cluster_bomb max_requests=0 does not clamp below cartesian size
+        _, vecs = intruder_engine.generate_attack_vectors(
+            "GET /?a=§1§&b=§2§ HTTP/1.1\r\nHost: example.com\r\n\r\n",
+            "cluster_bomb",
+            [["x", "y"], ["1", "2", "3"]],
+            max_requests=0,
+        )
+        self.assertEqual(len(vecs), 6)
+
+        # 2. Set-Cookie with Expires=Wed, 21 Oct ... does not break extraction
+        val = burp_mcp_server._extract_cookie_from_headers(
+            {"Set-Cookie": "sid=abc123; Expires=Wed, 21 Oct 2026 07:28:00 GMT; Path=/, csrf=tok99; HttpOnly"},
+            "csrf",
+        )
+        self.assertEqual(val, "tok99")
+
+        # 3. UTF-8 header preparation in RaceEngine does not raise UnicodeEncodeError
+        re_eng = race_engine.RaceEngine(
+            "https://example.com/checkout",
+            headers={"X-Custom-Note": "测试-utf8-header"},
+            body="id=1",
+        )
+        old_int = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS")
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        try:
+            host, port, use_ssl, pre_b, last_b = re_eng._prepare_rfc7230_for(
+                "http://127.0.0.1:8080/checkout", "POST", {"X-Custom-Note": "测试-utf8"}, "a=1"
+            )
+            self.assertEqual(host, "127.0.0.1")
+            self.assertTrue(len(pre_b) > 0 and len(last_b) == 1)
+        finally:
+            if old_int is None:
+                os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+            else:
+                os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = old_int
+
+        # 4. Soft-reject HTTP 200 detection in api_protocol_suite
+        self.assertTrue(api_protocol_suite._is_soft_auth_reject('{"ok":false,"error":"unauthorized"}'))
+        self.assertFalse(api_protocol_suite._is_soft_auth_reject('{"user":"alice","role":"admin"}'))
 
 
 if __name__ == "__main__":

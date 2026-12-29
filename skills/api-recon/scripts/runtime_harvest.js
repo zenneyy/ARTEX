@@ -32,7 +32,6 @@
  *   "waitMs": 1200, "perRouteMs": 900, "headless": true
  * }
  */
-process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
 const fs = require('fs');
 const path = require('path');
 
@@ -40,23 +39,51 @@ let puppeteer;
 try { puppeteer = require('puppeteer-core'); }
 catch (e) { console.error("[!] run `npm install` in the scripts/ dir first (needs puppeteer-core)"); process.exit(1); }
 
+function numOpt(val, fallback) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+function resolveChromium(explicit) {
+  if (explicit) return explicit;
+  const candidates = [
+    process.env.CHROMIUM,
+    process.env.CHROME_BIN,
+    process.env.CHROME_PATH,
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/google-chrome',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ];
+  return candidates.find(p => p && fs.existsSync(p)) || '/usr/bin/chromium';
+}
+
 function loadCfg(p) {
   const c = JSON.parse(fs.readFileSync(p, 'utf8'));
   c.baseUrl || (() => { throw new Error("config.baseUrl required"); })();
-  c.chromium = c.chromium || process.env.CHROMIUM || '/usr/bin/chromium';
+  c.chromium = resolveChromium(c.chromium);
   c.neutralize = c.neutralize || { fields: ['response_code', 'code', 'errno', 'ret', 'status'], success: 0, flags: { success: true } };
   c.forward = c.forward !== false;
   c.apiPattern = new RegExp(c.apiPattern || '/api/|/rest/|/service/|/graphql|/gateway/');
   c.loginUrlPattern = c.loginUrlPattern || '/login';
   c.routes = c.routes || ['/'];
-  c.waitMs = c.waitMs || 1200; c.perRouteMs = c.perRouteMs || 900;
+  const tScale = numOpt(process.env.ARTEX_TIMEOUT_SCALE, 1.0) || 1.0;
+  c.waitMs = numOpt(c.waitMs, 1200);
+  c.perRouteMs = numOpt(c.perRouteMs, 900);
   c.headless = c.headless !== false;
   c.waitUntil = c.waitUntil || 'domcontentloaded';
-  c.routeTimeout = c.routeTimeout || 12000;
+  c.routeTimeout = Math.round(numOpt(c.routeTimeout, 12000) * tScale);
   c.captureResponses = c.captureResponses !== false; // record response body samples (forward mode)
   c.recordWs = c.recordWs !== false;                 // record WebSocket frames + SSE endpoints
-  c.respMax = c.respMax || 600;                       // truncation length for captured bodies
+  const envTrunc = numOpt(process.env.ARTEX_TRUNCATE_LIMIT, null);
+  c.respMax = envTrunc !== null ? envTrunc : numOpt(c.respMax, 600); // 0 = unlimited
   c.proxy = c.proxy || process.env.HTTP_PROXY || process.env.HTTPS_PROXY || '';
+  c.insecure = Boolean(c.insecure || process.env.ARTEX_INSECURE_TLS === '1');
+  if (c.insecure) {
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  }
   (c.stubs || []).forEach(s => s._re = new RegExp(s.match));
   return c;
 }
@@ -94,8 +121,16 @@ function neutralize(txt, n) {
     process.env.HTTP_PROXY = cfg.proxy;
     process.env.HTTPS_PROXY = cfg.proxy;
   }
-  const launchArgs = ['--no-sandbox', '--disable-dev-shm-usage', '--ignore-certificate-errors'];
+  const launchArgs = ['--no-sandbox', '--disable-dev-shm-usage'];
+  if (cfg.insecure) launchArgs.push('--ignore-certificate-errors');
   if (cfg.proxy) launchArgs.push(`--proxy-server=${cfg.proxy}`);
+  let fetchDispatcher = null;
+  if (cfg.proxy) {
+    try {
+      const { ProxyAgent } = require('undici');
+      fetchDispatcher = new ProxyAgent(cfg.proxy);
+    } catch (e) { /* undici optional */ }
+  }
   const browser = await puppeteer.launch({
     executablePath: cfg.chromium, headless: cfg.headless ? 'new' : false,
     args: launchArgs
@@ -111,7 +146,10 @@ function neutralize(txt, n) {
       cdp.on('Network.webSocketCreated', e => { wsUrl[e.requestId] = e.url; });
       const onFrame = dir => e => {
         const p = e.response && e.response.payloadData;
-        if (p != null) ws.push({ url: (wsUrl[e.requestId] || '').replace(origin, ''), dir, data: String(p).slice(0, cfg.respMax) });
+        if (p != null) {
+          const s = String(p);
+          ws.push({ url: (wsUrl[e.requestId] || '').replace(origin, ''), dir, data: cfg.respMax > 0 ? s.slice(0, cfg.respMax) : s });
+        }
       };
       cdp.on('Network.webSocketFrameSent', onFrame('send'));
       cdp.on('Network.webSocketFrameReceived', onFrame('recv'));
@@ -150,7 +188,8 @@ function neutralize(txt, n) {
     }
     if (!cfg.apiPattern.test(u)) return req.continue();
 
-    const entry = { m, u: u.replace(origin, '').split('?')[0], full: u, b: req.postData() ? req.postData().slice(0, 400) : null };
+    const postRaw = req.postData();
+    const entry = { m, u: u.replace(origin, '').split('?')[0], full: u, b: postRaw ? (cfg.respMax > 0 ? postRaw.slice(0, 400) : postRaw) : null };
     rec.push(entry);
 
     // explicit stubs (menu / permission forgery) win
@@ -169,9 +208,11 @@ function neutralize(txt, n) {
     try {
       const headers = Object.assign({}, req.headers());
       if (cfg.cookies) headers.cookie = cfg.cookies.map(c => `${c.name}=${cookieValue(c.value)}`).join('; ');
-      const r = await fetch(u, { method: m, headers, body: (m !== 'GET' && m !== 'HEAD') ? req.postData() : undefined });
+      const fetchOpts = { method: m, headers, body: (m !== 'GET' && m !== 'HEAD') ? req.postData() : undefined };
+      if (fetchDispatcher) fetchOpts.dispatcher = fetchDispatcher;
+      const r = await fetch(u, fetchOpts);
       const t = await r.text();
-      if (cfg.captureResponses) { entry.resp = t.slice(0, cfg.respMax); entry.ct = r.headers.get('content-type') || ''; }
+      if (cfg.captureResponses) { entry.resp = cfg.respMax > 0 ? t.slice(0, cfg.respMax) : t; entry.ct = r.headers.get('content-type') || ''; }
       req.respond({ status: 200, contentType: 'application/json', body: neutralize(t, cfg.neutralize) });
     } catch (e) {
       req.respond({ status: 200, contentType: 'application/json', body: '{"response_code":0,"code":0,"data":{}}' });

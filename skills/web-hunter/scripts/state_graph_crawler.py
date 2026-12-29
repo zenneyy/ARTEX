@@ -34,6 +34,8 @@ from artex_guard import (
     check_ssrf_url as _guard_url,
     guarded_urlopen as _guarded_urlopen,
     enforce_program_profile as _enforce_program_profile,
+    resolve_truncate_limit as _resolve_truncate_limit,
+    scale_timeout as _scale_timeout,
 )
 
 try:
@@ -95,6 +97,17 @@ def _should_disable_chromium_sandbox() -> bool:
     return callable(geteuid) and geteuid() == 0
 
 
+def _normalize_crawl_url(raw_url: str) -> str:
+    """Preserve SPA hash routes (#/ or #!/), strip empty or anchor-only fragments."""
+    raw = (raw_url or "").strip()
+    if "#" in raw:
+        base, frag = raw.split("#", 1)
+        if frag.startswith("/") or frag.startswith("!/"):
+            return raw
+        return base
+    return raw
+
+
 def launch_browser(pw, headless=True, extra_args=None, proxy=None):
     """Launch Chromium browser using available system channel or bundled binary."""
     args = list(extra_args or [])
@@ -112,7 +125,17 @@ def launch_browser(pw, headless=True, extra_args=None, proxy=None):
 
     launch_kw = {"headless": headless, "args": args}
     if proxy:
-        launch_kw["proxy"] = {"server": proxy}
+        p = urlparse(proxy)
+        if p.hostname:
+            srv = f"{p.scheme}://{p.hostname}:{p.port}" if p.port else f"{p.scheme}://{p.hostname}"
+            pcfg = {"server": srv}
+            if p.username is not None:
+                pcfg["username"] = p.username
+            if p.password is not None:
+                pcfg["password"] = p.password
+            launch_kw["proxy"] = pcfg
+        else:
+            launch_kw["proxy"] = {"server": proxy}
     try:
         return pw.chromium.launch(channel="chrome", **launch_kw)
     except Exception:
@@ -193,13 +216,26 @@ class StateGraphCrawler:
     def __init__(self, start_url: str, cookies: list = None, storage_origins: list = None, headers: dict = None,
                  max_states: int | None = None, max_depth: int | None = None,
                  headless: bool = True, login_url: str = "", username: str = "", password: str = "", totp_secret: str = "",
-                 proxy: str = "", output_path: str = ""):
-        self.start_url = start_url
-        parsed = urlparse(start_url)
+                 proxy: str = "", output_path: str = "", exploitation_mode: str = ""):
+        self.start_url = _normalize_crawl_url(start_url)
+        parsed = urlparse(self.start_url)
         self.base_origin = f"{parsed.scheme}://{parsed.netloc}"
         self.cookies = cookies or []
         self.storage_origins = storage_origins or []
-        self.headers = headers or {}
+        merged_headers = {}
+        for env_k in ("ARTEX_EXTRA_HEADERS", "ARTEX_STATE_GRAPH_AUTH_HEADERS"):
+            raw_h = (os.environ.get(env_k) or "").strip()
+            if raw_h.startswith("{"):
+                try:
+                    loaded_h = json.loads(raw_h)
+                    if isinstance(loaded_h, dict):
+                        merged_headers.update({str(k): str(v) for k, v in loaded_h.items()})
+                except Exception:
+                    pass
+        if isinstance(headers, dict):
+            merged_headers.update({str(k): str(v) for k, v in headers.items()})
+        self.headers = merged_headers
+        self.exploitation_mode = (exploitation_mode or os.environ.get("ARTEX_PROGRAM_EXPLOITATION_MODE") or "").strip().lower()
         if max_states is None:
             self.max_states = _resolve_default_max_states()
         else:
@@ -247,6 +283,7 @@ class StateGraphCrawler:
         self.edges = []  # list of dict(from_state, to_state, action_type, selector, label, destructive)
         self.discovered_apis = []  # captured XHR/Fetch calls mapped to state
         self.discovered_forms = []
+        self.dom_taint_findings = []
         self.visited_states = set()
 
     def _under_state_cap(self) -> bool:
@@ -256,6 +293,7 @@ class StateGraphCrawler:
         return self.max_depth <= 0 or depth <= self.max_depth
 
     def _enqueue_bfs(self, queue, visited_set, url_str: str, next_depth: int, max_visited_mult: int = 1) -> bool:
+        url_str = _normalize_crawl_url(url_str)
         if url_str in visited_set:
             return False
         if self.max_states > 0:
@@ -330,7 +368,8 @@ class StateGraphCrawler:
         combined = f"{label} {selector} {action_url}".lower()
         if SESSION_LOGOUT_PATTERNS.search(combined):
             return True
-        if os.environ.get("ARTEX_PROGRAM_EXPLOITATION_MODE", "").strip().lower() == "maximum_destructive":
+        eff_mode = self.exploitation_mode or os.environ.get("ARTEX_PROGRAM_EXPLOITATION_MODE", "").strip().lower()
+        if eff_mode == "maximum_destructive":
             return False
         return bool(DESTRUCTIVE_PATTERNS.search(combined))
 
@@ -369,6 +408,54 @@ class StateGraphCrawler:
                     try { this.__artexShadowRoot = sr; } catch (e) {}
                     return sr;
                 };
+                try {
+                    window.__artexDomTaintEvents = window.__artexDomTaintEvents || [];
+                    const logTaint = (sink, val) => {
+                        try {
+                            const s = String(val == null ? '' : val).slice(0, 240);
+                            const srcMatch =
+                                (location.search && location.search.length > 1 && s.includes(decodeURIComponent(location.search.slice(1)))) ||
+                                (location.hash && location.hash.length > 1 && s.includes(location.hash.slice(1))) ||
+                                (document.referrer && s.includes(document.referrer)) ||
+                                (window.name && window.name.length > 2 && s.includes(window.name));
+                            if (srcMatch || /artex|javascript:|<script|onerror=/i.test(s)) {
+                                if (window.__artexDomTaintEvents.length < 100) {
+                                    window.__artexDomTaintEvents.push({
+                                        sink,
+                                        sample: s,
+                                        url: location.href,
+                                        source_matched: Boolean(srcMatch)
+                                    });
+                                }
+                            }
+                        } catch (e) {}
+                    };
+                    const origEval = window.eval;
+                    window.eval = function(code) { logTaint('eval', code); return origEval.apply(this, arguments); };
+                    const origDocWrite = Document.prototype.write;
+                    Document.prototype.write = function(...args) { logTaint('document.write', args.join('')); return origDocWrite.apply(this, args); };
+                    const ihDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+                    if (ihDesc && ihDesc.set) {
+                        Object.defineProperty(Element.prototype, 'innerHTML', {
+                            configurable: true,
+                            enumerable: ihDesc.enumerable,
+                            get: ihDesc.get,
+                            set(v) { logTaint('innerHTML', v); return ihDesc.set.call(this, v); }
+                        });
+                    }
+                    const origInsertAdj = Element.prototype.insertAdjacentHTML;
+                    if (origInsertAdj) {
+                        Element.prototype.insertAdjacentHTML = function(pos, html) {
+                            logTaint('insertAdjacentHTML', html);
+                            return origInsertAdj.apply(this, arguments);
+                        };
+                    }
+                    const origSetTimeout = window.setTimeout;
+                    window.setTimeout = function(fn, ...rest) {
+                        if (typeof fn === 'string') logTaint('setTimeout_str', fn);
+                        return origSetTimeout.apply(this, [fn, ...rest]);
+                    };
+                } catch (e) {}
             }"""
             context.add_init_script(ls_script)
             if self.storage_origins:
@@ -426,13 +513,17 @@ class StateGraphCrawler:
                     parsed = urlparse(url)
                     # Filter static assets
                     if not re.search(r'\.(png|jpg|jpeg|gif|css|svg|woff2?|ico)$', parsed.path, re.IGNORECASE):
+                        trunc_lim = _resolve_truncate_limit(1024)
+                        pdata = request.post_data
+                        if pdata and trunc_lim > 0:
+                            pdata = pdata[:trunc_lim]
                         api_entry = {
                             "state_id": current_state_holder["state_id"],
                             "method": request.method,
                             "url": url,
                             "resource_type": resource_type,
                             "headers": {k: v for k, v in request.headers.items() if k.lower() not in ["cookie", "authorization"]},
-                            "post_data": request.post_data[:1024] if request.post_data else None,
+                            "post_data": pdata if pdata else None,
                             "timestamp": time.time()
                         }
                         self.discovered_apis.append(api_entry)
@@ -556,6 +647,8 @@ class StateGraphCrawler:
                         "button, a[href], input[type='submit'], input[type='button'], [role='button'], [role='tab']"
                     )
 
+                    active_state_id = state_id
+                    active_url = curr_url
                     for el in interactive_elements[:30]:
                         try:
                             if not el.is_visible():
@@ -571,7 +664,7 @@ class StateGraphCrawler:
                             # Trap 1: Check Destructive Action
                             if self.is_destructive_action(label, tag, href):
                                 self.edges.append({
-                                    "from_state": state_id,
+                                    "from_state": active_state_id,
                                     "to_state": "TERMINAL_BLOCKED",
                                     "action": "CLICK",
                                     "label": label,
@@ -582,11 +675,11 @@ class StateGraphCrawler:
 
                             # For anchor links within same origin, queue if unvisited
                             if tag == "a" and href:
-                                full_href = urljoin(curr_url, href)
+                                full_href = urljoin(active_url, href)
                                 p_href = urlparse(full_href)
                                 if f"{p_href.scheme}://{p_href.netloc}" == self.base_origin:
                                     self.edges.append({
-                                        "from_state": state_id,
+                                        "from_state": active_state_id,
                                         "to_state": "PENDING_NAVIGATION",
                                         "action": "NAVIGATE",
                                         "label": label,
@@ -611,7 +704,7 @@ class StateGraphCrawler:
                                     parsed_after = urlparse(after_url)
                                     after_route = parsed_after.path + (f"#{parsed_after.fragment}" if parsed_after.fragment else "")
 
-                                    if before_dom != after_dom or curr_url != after_url:
+                                    if before_dom != after_dom or active_url != after_url:
                                         next_state_id = f"state_{StructuralDOMNormalizer.compute_dom_hash(after_dom, after_route)}"
                                         if next_state_id not in self.nodes and self._under_state_cap():
                                             self.nodes[next_state_id] = {
@@ -626,17 +719,31 @@ class StateGraphCrawler:
                                         if f"{parsed_after.scheme}://{parsed_after.netloc}" == self.base_origin:
                                             self._enqueue_bfs(queue, visited_urls, after_url, depth + 1, 1)
                                         self.edges.append({
-                                            "from_state": state_id,
+                                            "from_state": active_state_id,
                                             "to_state": next_state_id,
                                             "action": "CLICK",
                                             "label": label,
                                             "destructive": False,
                                             "traversed": True
                                         })
+                                        route_changed = _normalize_crawl_url(after_url) != _normalize_crawl_url(active_url)
+                                        active_state_id = next_state_id
+                                        active_url = after_url
+                                        current_state_holder["state_id"] = next_state_id
+                                        if route_changed:
+                                            break
                                 except Exception:
                                     pass
                         except Exception:
                             continue
+
+                    try:
+                        taints = page.evaluate("() => window.__artexDomTaintEvents || []")
+                        for te in (taints or []):
+                            if te not in self.dom_taint_findings:
+                                self.dom_taint_findings.append(te)
+                    except Exception:
+                        pass
 
                 except Exception as loop_e:
                     pass
@@ -820,6 +927,7 @@ class StateGraphCrawler:
             "edges": self.edges,
             "api_endpoints": list(unique_apis.values()),
             "forms": self.discovered_forms,
+            "dom_taint_findings": self.dom_taint_findings,
             "destructive_edges_blocked": [e for e in self.edges if e.get("destructive")]
         }
 
@@ -828,6 +936,8 @@ def main():
     parser = argparse.ArgumentParser(description="ARTEX State-Space Graph Crawler for Modern SPAs")
     parser.add_argument("--url", required=True, help="Target URL to begin state graph exploration")
     parser.add_argument("--cookies", help="JSON string or file path containing auth cookies")
+    parser.add_argument("--headers", default="", help="Optional JSON string or file path of extra HTTP headers")
+    parser.add_argument("--exploitation-mode", default="", help="Exploitation mode (e.g. maximum_destructive)")
     parser.add_argument("--max-states", type=int, default=None, help="Max unique states to explore (0 = unlimited, default: ARTEX_CRAWLER_MAX_PAGES or 50)")
     parser.add_argument("--max-depth", type=int, default=None, help="Max transition depth (0 = unlimited, default: ARTEX_CRAWLER_MAX_DEPTH or 5)")
     parser.add_argument("--output", default="state_graph.json", help="Path to write state graph JSON output")
@@ -839,6 +949,20 @@ def main():
     parser.add_argument("--proxy", default="", help="Optional HTTP/SOCKS proxy URL")
 
     args = parser.parse_args()
+
+    extra_headers = {}
+    if args.headers:
+        raw_hdr_obj = None
+        if os.path.exists(args.headers):
+            with open(args.headers, "r", encoding="utf-8") as hf:
+                raw_hdr_obj = json.load(hf)
+        else:
+            try:
+                raw_hdr_obj = json.loads(args.headers)
+            except Exception:
+                raw_hdr_obj = None
+        if isinstance(raw_hdr_obj, dict):
+            extra_headers = {str(k): str(v) for k, v in raw_hdr_obj.items()}
 
     cookies_list = []
     storage_origins = []
@@ -862,6 +986,7 @@ def main():
         start_url=args.url,
         cookies=cookies_list,
         storage_origins=storage_origins,
+        headers=extra_headers,
         max_states=args.max_states,
         max_depth=args.max_depth,
         headless=args.headless,
@@ -871,6 +996,7 @@ def main():
         totp_secret=args.totp_secret,
         proxy=args.proxy,
         output_path=args.output,
+        exploitation_mode=args.exploitation_mode,
     )
 
     def _on_signal(_signum, _frame):

@@ -271,7 +271,7 @@ class TestPhase4SkillsSecurity(unittest.TestCase):
 
             # Race engine: 429/503 must not count as mutual exclusion signal (has_partial_exclusion=False)
             race_res = race_mod.RaceEngine(f"{base}/race_rate_limited", method="POST", concurrency=2, expected_success=1).run()
-            self.assertFalse(race_res.get("vulnerable", False), f"429 rate-limit triggered race FP: {race_res}")
+            self.assertFalse(race_res["summary"]["is_vulnerable"], f"429 rate-limit triggered race FP: {race_res}")
 
             # Intruder: dry_run blocks POST; GET succeeds with structural_sig
             os.environ["ARTEX_PROGRAM_DRY_RUN"] = "1"
@@ -297,7 +297,8 @@ class TestPhase4SkillsSecurity(unittest.TestCase):
                 "proxy_url": "",
             })
             self.assertEqual(ok_intr.get("total_requests_sent"), 1)
-            self.assertTrue(all("structural_sig" in r for r in ok_intr.get("results", [])))
+            self.assertGreaterEqual(len(ok_intr.get("structural_clusters") or []), 1)
+            self.assertTrue(all("structural_sig" in r for r in (ok_intr.get("interesting_results") or [])))
 
             # Crawler SSRF rejection when allow_internal unset (both _run_urllib_fallback & run)
             os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
@@ -356,7 +357,68 @@ class TestPhase4SkillsSecurity(unittest.TestCase):
             src = f.read()
         self.assertIn("def _is_blocked_ip", src)
         self.assertIn("def _confine_state_path", src)
-        self.assertIn("DNS resolution failed", src)
+        self.assertIn("_shared_check_ssrf_url", src)
+        with open(SKILLS_ROOT / "_common/artex_guard.py", "r", encoding="utf-8") as gf:
+            self.assertIn("DNS resolution failed", gf.read())
+
+    def test_auth_matrix_backslash_substitution_and_admin_route_promotion(self):
+        import http.server
+        import socketserver
+        import threading
+
+        am = load_module("auth_matrix", "web-hunter/scripts/auth_matrix.py")
+        sub_u, sub_b = am.substitute_template("https://example.com/u/:id", '{"k":":id"}', {"id": r"a\1b"})
+        self.assertEqual(sub_u, r"https://example.com/u/a\1b")
+        self.assertIn(r"a\1b", sub_b)
+
+        class _AdminHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                auth = self.headers.get("Authorization", "")
+                if "admin_tok" in auth:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"users":["alice","bob"],"admin":true}')
+                    return
+                if "user_tok" in auth and self.headers.get("X-Original-URL") == "/admin/users":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"users":["alice","bob"],"admin":true}')
+                    return
+                self.send_response(403)
+                self.end_headers()
+                self.wfile.write(b"forbidden")
+
+        class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        srv = _Srv(("127.0.0.1", 0), _AdminHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        prev = os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS")
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        try:
+            base = f"http://127.0.0.1:{srv.server_address[1]}"
+            eng = am.AuthMatrixEngine(
+                endpoints=[f"{base}/admin/users"],
+                roles_config={
+                    "roles": {
+                        "user_a": {"headers": {"Authorization": "Bearer user_tok"}, "tier": 1},
+                        "admin": {"headers": {"Authorization": "Bearer admin_tok"}, "tier": 3},
+                    }
+                },
+            )
+            rep = eng.run()
+            self.assertEqual(rep["matrix"][0]["owner_role"], "admin")
+            self.assertEqual(rep["matrix"][0]["role_evaluations"]["user_a"]["access_state"], "VULNERABLE_AUTH_BYPASS_DIFFERENTIAL")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            if prev is None:
+                os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+            else:
+                os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = prev
 
 
 if __name__ == "__main__":

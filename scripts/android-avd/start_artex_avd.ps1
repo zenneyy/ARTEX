@@ -7,6 +7,7 @@ param(
   [string]$AvdName = "artex_aosp_api34",
   [string]$SnapshotName = "clean_rooted_base",
   [string]$Serial = "emulator-5554",
+  [string]$AdbListenHost = "127.0.0.1",
   [int]$AdbPort = 5037,
   [string]$FridaBinName = "fsrv",
   [int]$FridaPort = 27042,
@@ -22,9 +23,13 @@ $env:ANDROID_SDK_ROOT = $AndroidSdkRoot
 $env:ANDROID_HOME = $AndroidSdkRoot
 $env:PATH = "$(Join-Path $AndroidSdkRoot 'platform-tools');$(Join-Path $AndroidSdkRoot 'emulator');$env:PATH"
 
-Write-Host "[ARTEX AVD] Starting host ADB server on 0.0.0.0:$AdbPort for Docker bridge..."
+Write-Host "[ARTEX AVD] Starting host ADB server on ${AdbListenHost}:$AdbPort for Docker bridge..."
 & adb kill-server 2>$null | Out-Null
-Start-Process -FilePath "adb" -ArgumentList "-a", "-P", "$AdbPort", "nodaemon", "server", "start" -WindowStyle Hidden
+if ($AdbListenHost -eq "0.0.0.0") {
+  Start-Process -FilePath "adb" -ArgumentList "-a", "-P", "$AdbPort", "nodaemon", "server", "start" -WindowStyle Hidden
+} else {
+  Start-Process -FilePath "adb" -ArgumentList "-P", "$AdbPort", "nodaemon", "server", "start" -WindowStyle Hidden
+}
 Start-Sleep -Seconds 2
 
 $state = (& adb -s $Serial get-state 2>$null)

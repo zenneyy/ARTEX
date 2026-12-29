@@ -224,9 +224,9 @@ def init_harness(
                 continue
             val = p.get("default", "artex_test")
             if pin == "query":
-                query[pname] = str(val)
+                query[pname] = val
             elif pin == "path":
-                path_vars[pname] = str(val)
+                path_vars[pname] = val
             elif pin == "header":
                 headers.setdefault(pname, str(val))
             elif pin in ("json", "body"):
@@ -358,16 +358,35 @@ def _render_replay_script(base_url: str) -> str:
     return (
         "#!/usr/bin/env python3\n"
         "\"\"\"Standalone API Harness PoV Replay Template (reads cookie/token/guard from env).\"\"\"\n"
-        "import json, os, sys, urllib.request\n"
-        "_SKILL_DIR = os.environ.get('ARTEX_SKILL_DIR', '')\n"
-        "_COMMON = os.path.join(_SKILL_DIR, '_common') if _SKILL_DIR else ''\n"
-        "if _COMMON and os.path.isdir(_COMMON) and _COMMON not in sys.path:\n"
-        "    sys.path.insert(0, _COMMON)\n"
+        "import ipaddress, json, os, socket, sys, urllib.parse, urllib.request\n"
+        "from pathlib import Path\n"
+        "_COMMON_CANDIDATES = [\n"
+        "    os.path.join(os.environ.get('ARTEX_SKILL_DIR', ''), '_common') if os.environ.get('ARTEX_SKILL_DIR') else '',\n"
+        "    str(Path(__file__).resolve().parents[2] / '_common') if len(Path(__file__).resolve().parents) >= 3 else '',\n"
+        "    '/app/skills/_common',\n"
+        "]\n"
+        "for _c in _COMMON_CANDIDATES:\n"
+        "    if _c and os.path.isdir(_c) and _c not in sys.path:\n"
+        "        sys.path.insert(0, _c)\n"
+        "        break\n"
         "try:\n"
         "    from artex_guard import guarded_urlopen as _urlopen, check_ssrf_url as _check_ssrf\n"
         "except Exception:\n"
-        "    _urlopen = lambda req, timeout=15, **kw: urllib.request.urlopen(req, timeout=timeout)\n"
-        "    _check_ssrf = lambda u, **kw: None\n"
+        "    def _check_ssrf(u, **_kw):\n"
+        "        p = urllib.parse.urlparse(str(u))\n"
+        "        if p.scheme.lower() not in ('http', 'https') or not p.hostname:\n"
+        "            raise ValueError(f'blocked url: {u}')\n"
+        "        allow_int = os.environ.get('ARTEX_ALLOW_INTERNAL_TARGETS') == '1' or os.environ.get('ARTEX_ALLOW_PRIVATE_LAB') == '1'\n"
+        "        h = p.hostname.strip('[]').lower()\n"
+        "        if h in ('metadata.google.internal', 'metadata'):\n"
+        "            raise ValueError(f'blocked metadata host: {h}')\n"
+        "        for info in socket.getaddrinfo(h, None):\n"
+        "            ip = ipaddress.ip_address(info[4][0].split('%')[0])\n"
+        "            if ip.is_link_local or ip.is_multicast or (not allow_int and (ip.is_private or ip.is_loopback or ip.is_reserved)):\n"
+        "                raise ValueError(f'blocked non-public IP: {ip}')\n"
+        "    def _urlopen(req, timeout=15, **kw):\n"
+        "        _check_ssrf(req.full_url if hasattr(req, 'full_url') else str(req))\n"
+        "        return urllib.request.urlopen(req, timeout=timeout)\n"
         f"BASE = os.environ.get('TARGET_BASE', {base_url!r})\n"
         "TOKEN = os.environ.get('ARTEX_API_TOKEN', '')\n"
         "def send(method, path, body=None, headers=None):\n"

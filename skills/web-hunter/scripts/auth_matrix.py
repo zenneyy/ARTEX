@@ -5,6 +5,7 @@
 # Missing Authentication, and Cross-Tenant Data Leakage.
 
 import argparse
+import base64
 import difflib
 import ipaddress
 import json
@@ -15,6 +16,7 @@ import shlex
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.request
 import urllib.error
@@ -27,6 +29,7 @@ from artex_guard import (
     allow_internal_targets as _guard_allow_internal,
     check_ssrf_url as _shared_check_ssrf_url,
     enforce_program_profile as _enforce_program_profile,
+    scale_timeout as _scale_timeout,
 )
 
 
@@ -43,29 +46,30 @@ def substitute_template(url: str, body: str, resources: dict) -> tuple:
     sub_url = url
     sub_body = body
 
-    for k, v in resources.items():
+    for k, v in (resources or {}).items():
+        ks = str(k)
         val_str = _strip_crlf(str(v))
         # Handle {param}
-        sub_url = sub_url.replace(f"{{{k}}}", val_str)
-        # Handle :param
-        sub_url = re.sub(rf":{k}\b", val_str, sub_url)
+        sub_url = sub_url.replace(f"{{{ks}}}", val_str)
+        # Handle :param safely (escaped key & literal lambda replacement so backslashes never break re.sub)
+        sub_url = re.sub(rf":{re.escape(ks)}\b", lambda _m, _v=val_str: _v, sub_url)
         # Handle query parameter substitution if key matches
         parsed = urlparse(sub_url)
         if parsed.query:
             qs = parse_qs(parsed.query, keep_blank_values=True)
-            if k in qs:
-                qs[k] = [val_str]
+            if ks in qs:
+                qs[ks] = [val_str]
                 new_query = urlencode(qs, doseq=True)
                 sub_url = urlunparse(parsed._replace(query=new_query))
 
         if sub_body and isinstance(sub_body, str):
-            sub_body = sub_body.replace(f"{{{k}}}", val_str)
-            sub_body = re.sub(rf":{k}\b", val_str, sub_body)
+            sub_body = sub_body.replace(f"{{{ks}}}", val_str)
+            sub_body = re.sub(rf":{re.escape(ks)}\b", lambda _m, _v=val_str: _v, sub_body)
             # Try JSON substitution
             try:
                 body_json = json.loads(sub_body)
-                if isinstance(body_json, dict) and k in body_json:
-                    body_json[k] = v
+                if isinstance(body_json, dict) and ks in body_json:
+                    body_json[ks] = v
                     sub_body = json.dumps(body_json)
             except Exception:
                 pass
@@ -133,9 +137,33 @@ def _auth_matrix_backoff_429(attempt: int, headers=None):
     time.sleep(min(30.0, (delay_ms * random.uniform(0.85, 1.25)) / 1000.0))
 
 
+_OPENER_CACHE_LOCK = threading.Lock()
+_OPENER_CACHE: dict[tuple[str, bool, bool], urllib.request.OpenerDirector] = {}
+_MAX_AUTH_RESP_BYTES = int(os.environ.get("ARTEX_AUTH_MATRIX_MAX_BYTES") or (2 * 1024 * 1024))
+
+
+def _get_pooled_opener(proxy: str | None, insecure_tls: bool, skip_dns: bool) -> urllib.request.OpenerDirector:
+    key = (str(proxy or ""), bool(insecure_tls), bool(skip_dns))
+    with _OPENER_CACHE_LOCK:
+        cached = _OPENER_CACHE.get(key)
+        if cached is not None:
+            return cached
+        handlers = [_ScopedRedirectHandler(skip_dns=bool(skip_dns))]
+        if proxy:
+            handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+        ctx = ssl.create_default_context()
+        if insecure_tls:
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        opener = urllib.request.build_opener(*handlers)
+        _OPENER_CACHE[key] = opener
+        return opener
+
+
 def send_http_request(url: str, method: str, headers: dict, body: str = None, 
                       proxy: str = None, timeout: int = 10) -> dict:
-    """Send HTTP request with optional proxy, stealth pacing, 429 retry, and detailed response data."""
+    """Send HTTP request with pooled opener, bounded response read, stealth pacing, and 429 retry."""
     _check_ssrf_url(url, method=method, skip_dns=bool(proxy))
     req_headers = {_strip_crlf(str(k)): _strip_crlf(str(v)) for k, v in (headers or {}).items()}
     data_bytes = body.encode("utf-8") if body else None
@@ -144,15 +172,8 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
     if "User-Agent" not in req_headers and "user-agent" not in req_headers:
         req_headers["User-Agent"] = os.environ.get("ARTEX_OPSEC_USER_AGENT") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-    handlers = [_ScopedRedirectHandler(skip_dns=bool(proxy))]
-    if proxy:
-        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    ctx = ssl.create_default_context()
-    if os.environ.get("ARTEX_INSECURE_TLS") == "1":
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-    handlers.append(urllib.request.HTTPSHandler(context=ctx))
-    opener = urllib.request.build_opener(*handlers)
+    opener = _get_pooled_opener(proxy, os.environ.get("ARTEX_INSECURE_TLS") == "1", bool(proxy))
+    eff_timeout = _scale_timeout(timeout)
 
     try:
         stall_cutoff = max(1, int(os.environ.get("ARTEX_STALL_CUTOFF") or 4))
@@ -170,8 +191,8 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
         _auth_matrix_stealth_pause()
         req = urllib.request.Request(url, data=data_bytes, headers=req_headers, method=method)
         try:
-            with opener.open(req, timeout=timeout) as resp:
-                resp_bytes = resp.read()
+            with opener.open(req, timeout=eff_timeout) as resp:
+                resp_bytes = resp.read(_MAX_AUTH_RESP_BYTES)
                 resp_text = resp_bytes.decode("utf-8", errors="replace")
                 return {
                     "status_code": resp.status,
@@ -183,7 +204,7 @@ def send_http_request(url: str, method: str, headers: dict, body: str = None,
                     "error": None
                 }
         except urllib.error.HTTPError as e:
-            resp_bytes = e.read()
+            resp_bytes = e.read(_MAX_AUTH_RESP_BYTES)
             resp_text = resp_bytes.decode("utf-8", errors="replace")
             locked = bool(auth_lockout_guard and (e.code == 423 or lockout_re.search(resp_text)))
             if e.code == 429 and not locked and attempt < max_rate_retries:
@@ -226,8 +247,10 @@ ROLE_PRIVILEGE_HIERARCHY = {
 
 
 def get_role_tier(role_name: str, role_cfg: dict | None = None) -> int:
-    if isinstance(role_cfg, dict) and isinstance(role_cfg.get("tier"), (int, float)):
-        return int(role_cfg["tier"])
+    if isinstance(role_cfg, dict):
+        for k in ("tier", "privilege_tier"):
+            if isinstance(role_cfg.get(k), (int, float)):
+                return int(role_cfg[k])
     low = (role_name or "").strip().lower()
     if low in ROLE_PRIVILEGE_HIERARCHY:
         return ROLE_PRIVILEGE_HIERARCHY[low]
@@ -383,28 +406,54 @@ class AuthMatrixEngine:
                 raw_body = ep.get("body")
                 base_headers = ep.get("headers") or {}
 
-            # 1. Resolve owner URL & Body
-            owner_url, owner_body = substitute_template(raw_url, raw_body, owner_resources)
+            # 1. Resolve baseline owner URL & Body (promote to higher-tier role when default owner is 401/403 on admin route)
+            eff_owner_role = owner_role
+            eff_owner_cfg = owner_cfg
+            eff_owner_resources = owner_resources
+            owner_url, owner_body = substitute_template(raw_url, raw_body, eff_owner_resources)
             merged_owner_headers = dict(base_headers)
-            merged_owner_headers.update(owner_headers)
+            merged_owner_headers.update(eff_owner_cfg.get("headers") or {})
 
-            sys.stderr.write(f"[*] Baseline Request: {method} {owner_url} as [{owner_role}]\n")
+            sys.stderr.write(f"[*] Baseline Request: {method} {owner_url} as [{eff_owner_role}]\n")
             baseline_resp = send_http_request(
                 owner_url, method, merged_owner_headers, owner_body, 
                 proxy=self.proxy, timeout=self.timeout
             )
+            if baseline_resp["status_code"] in (401, 403):
+                for cand_role in sorted(
+                    attacker_roles,
+                    key=lambda r: get_role_tier(r, self.roles.get(r)),
+                    reverse=True,
+                ):
+                    cand_cfg = self.roles.get(cand_role) or {}
+                    if get_role_tier(cand_role, cand_cfg) <= get_role_tier(eff_owner_role, eff_owner_cfg):
+                        continue
+                    cand_res = cand_cfg.get("resources") or eff_owner_resources
+                    cand_url, cand_body = substitute_template(raw_url, raw_body, cand_res)
+                    cand_hdrs = dict(base_headers)
+                    cand_hdrs.update(cand_cfg.get("headers") or {})
+                    cand_resp = send_http_request(cand_url, method, cand_hdrs, cand_body, proxy=self.proxy, timeout=self.timeout)
+                    if cand_resp["status_code"] in (200, 201, 204) and not _is_soft_rejection(cand_resp["body"]):
+                        eff_owner_role = cand_role
+                        eff_owner_cfg = cand_cfg
+                        eff_owner_resources = cand_res
+                        owner_url, owner_body = cand_url, cand_body
+                        merged_owner_headers = cand_hdrs
+                        baseline_resp = cand_resp
+                        break
 
+            ep_attacker_roles = [r for r in self.roles if r != eff_owner_role]
             ep_matrix = {
                 "endpoint_template": raw_url,
                 "method": method,
-                "owner_role": owner_role,
+                "owner_role": eff_owner_role,
                 "resolved_owner_url": owner_url,
                 "baseline_status": baseline_resp["status_code"],
                 "role_evaluations": {}
             }
 
             # 2. Replay against attacker roles
-            for att_role in attacker_roles:
+            for att_role in ep_attacker_roles:
                 att_cfg = self.roles.get(att_role) or {}
                 att_headers = dict(base_headers)
                 att_headers.update(att_cfg.get("headers") or {})
@@ -417,35 +466,50 @@ class AuthMatrixEngine:
                 )
 
                 similarity = compute_body_similarity(baseline_resp["body"], att_resp["body"])
-                leaks = check_sensitive_data_leak(owner_resources, att_resp["body"])
+                leaks = check_sensitive_data_leak(eff_owner_resources, att_resp["body"])
 
                 # Determine Access Control State
                 state = "UNKNOWN"
                 severity = "NONE"
                 description = ""
 
-                # Enforced responses — distinguish WAF/ACL path/header differentials before settling on ENFORCED
+                # Enforced responses — distinguish WAF/ACL path/header/JWT/GraphQL differentials before settling on ENFORCED
                 if att_resp["status_code"] in [401, 403]:
                     bypassed_diff = False
                     parsed_own = urlparse(owner_url)
                     own_path = parsed_own.path or "/"
                     diff_probes = [
-                        ("X-Original-URL", {"X-Original-URL": own_path}, owner_url, method),
-                        ("X-Rewrite-URL", {"X-Rewrite-URL": own_path}, owner_url, method),
-                        ("X-Forwarded-For", {"X-Forwarded-For": "127.0.0.1"}, owner_url, method),
+                        ("X-Original-URL", {"X-Original-URL": own_path}, owner_url, method, owner_body),
+                        ("X-Rewrite-URL", {"X-Rewrite-URL": own_path}, owner_url, method, owner_body),
+                        ("X-Forwarded-For", {"X-Forwarded-For": "127.0.0.1"}, owner_url, method, owner_body),
+                        ("X-Custom-IP-Authorization", {"X-Custom-IP-Authorization": "127.0.0.1"}, owner_url, method, owner_body),
                     ]
                     if own_path != "/":
                         alt_u = parsed_own._replace(path=own_path.rstrip("/") + "/..;" + own_path).geturl()
-                        diff_probes.append(("path_norm_semicolon", {}, alt_u, method))
+                        diff_probes.append(("path_norm_semicolon", {}, alt_u, method, owner_body))
+                        diff_probes.append(("path_trailing_slash", {}, parsed_own._replace(path=own_path.rstrip("/") + "/").geturl(), method, owner_body))
+                        diff_probes.append(("path_suffix_json", {}, parsed_own._replace(path=own_path.rstrip("/") + ";.json").geturl(), method, owner_body))
                     if method not in ("GET", "HEAD", "OPTIONS"):
-                        diff_probes.append(("method_override_post", {"X-HTTP-Method-Override": method}, owner_url, "POST"))
-                    for pname, extra_h, p_url, p_meth in diff_probes:
+                        diff_probes.append(("method_override_post", {"X-HTTP-Method-Override": method}, owner_url, "POST", owner_body))
+                    # JWT alg=none forgery probe if Authorization Bearer JWT present
+                    auth_val = merged_owner_headers.get("Authorization") or merged_owner_headers.get("authorization") or ""
+                    if auth_val.lower().startswith("bearer ") and auth_val[7:].strip().count(".") == 2:
+                        try:
+                            jparts = auth_val[7:].strip().split(".")
+                            none_hdr = base64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').decode("ascii").rstrip("=")
+                            diff_probes.append(("jwt_alg_none", {"Authorization": f"Bearer {none_hdr}.{jparts[1]}."}, owner_url, method, owner_body))
+                        except Exception:
+                            pass
+                    # GraphQL batch/alias RBAC probe if GraphQL endpoint
+                    if "graphql" in own_path.lower() and method == "POST":
+                        diff_probes.append(("graphql_batch_rbac", {"Content-Type": "application/json"}, owner_url, "POST", '[{"query":"{__typename}"}]'))
+                    for pname, extra_h, p_url, p_meth, p_body in diff_probes:
                         probe_hdrs = dict(att_headers)
                         probe_hdrs.update(extra_h)
-                        d_resp = send_http_request(p_url, p_meth, probe_hdrs, owner_body, proxy=self.proxy, timeout=self.timeout)
+                        d_resp = send_http_request(p_url, p_meth, probe_hdrs, p_body, proxy=self.proxy, timeout=self.timeout)
                         if d_resp["status_code"] in [200, 201, 204] and not _is_soft_rejection(d_resp["body"]) and not _is_empty_collection(d_resp["body"]):
                             d_sim = compute_body_similarity(baseline_resp["body"], d_resp["body"])
-                            d_leaks = check_sensitive_data_leak(owner_resources, d_resp["body"])
+                            d_leaks = check_sensitive_data_leak(eff_owner_resources, d_resp["body"])
                             if d_leaks or d_sim >= 0.70 or baseline_resp["status_code"] in [200, 201, 204]:
                                 bypassed_diff = True
                                 state = "VULNERABLE_AUTH_BYPASS_DIFFERENTIAL"
@@ -462,7 +526,7 @@ class AuthMatrixEngine:
                         state = "ENFORCED"
                         description = (
                             f"Access denied with HTTP {att_resp['status_code']} {att_resp['reason']} "
-                            f"(verified across {len(diff_probes)} header/path/method differential probes)."
+                            f"(verified across {len(diff_probes)} header/path/method/JWT/GraphQL differential probes)."
                         )
                 elif att_resp["status_code"] == 404:
                     state = "RESOURCE_ISOLATED"
@@ -475,12 +539,12 @@ class AuthMatrixEngine:
                         description = f"HTTP {att_resp['status_code']} returned soft-rejection or empty collection."
                     else:
                         # Attacker received meaningful success payload: check privilege hierarchy first
-                        owner_tier = get_role_tier(owner_role, owner_cfg)
+                        owner_tier = get_role_tier(eff_owner_role, eff_owner_cfg)
                         att_tier = get_role_tier(att_role, att_cfg)
                         is_parameterized = ("{" in raw_url and "}" in raw_url) or bool(leaks) or method in ("POST", "PUT", "PATCH", "DELETE")
                         if baseline_resp["status_code"] in [200, 201, 204]:
                             if att_role == "unauthenticated" or att_tier == 0:
-                                if is_parameterized or similarity < 0.99 or get_role_tier(owner_role, owner_cfg) >= 2:
+                                if is_parameterized or similarity < 0.99 or owner_tier >= 2:
                                     state = "VULNERABLE_UNAUTHENTICATED_ACCESS"
                                     severity = "CRITICAL"
                                     description = f"Protected/parameterized endpoint accessible without authentication (HTTP {att_resp['status_code']}, similarity: {similarity})."
@@ -491,14 +555,14 @@ class AuthMatrixEngine:
                             elif att_tier > owner_tier:
                                 state = "PRIVILEGE_EXPECTED_ADMIN_ACCESS"
                                 severity = "NONE"
-                                description = f"Higher-privilege role '{att_role}' (tier {att_tier}) accessed lower-privilege '{owner_role}' (tier {owner_tier}) resource as expected."
+                                description = f"Higher-privilege role '{att_role}' (tier {att_tier}) accessed lower-privilege '{eff_owner_role}' (tier {owner_tier}) resource as expected."
                             elif att_tier < owner_tier:
                                 if leaks or similarity >= 0.70:
                                     state = "VULNERABLE_VERTICAL_ESCALATION"
                                     severity = "CRITICAL"
                                     description = (
                                         f"Vertical privilege escalation (BFLA): Lower role '{att_role}' (tier {att_tier}) accessed "
-                                        f"higher role '{owner_role}' (tier {owner_tier}) resource (similarity: {similarity})."
+                                        f"higher role '{eff_owner_role}' (tier {owner_tier}) resource (similarity: {similarity})."
                                     )
                                 else:
                                     state = "POTENTIAL_BYPASS"
@@ -510,7 +574,7 @@ class AuthMatrixEngine:
                                     severity = "HIGH"
                                     description = (
                                         f"Horizontal privilege escalation (IDOR/BOLA): Attacker '{att_role}' accessed "
-                                        f"Owner '{owner_role}' resource with status {att_resp['status_code']} "
+                                        f"Owner '{eff_owner_role}' resource with status {att_resp['status_code']} "
                                         f"(similarity: {similarity}, leaked fields: {leaks})."
                                     )
                                 else:
@@ -520,7 +584,7 @@ class AuthMatrixEngine:
                         elif att_tier < owner_tier:
                             state = "VULNERABLE_VERTICAL_ESCALATION"
                             severity = "CRITICAL"
-                            description = f"Lower-privilege role '{att_role}' succeeded ({att_resp['status_code']}) even when '{owner_role}' baseline returned {baseline_resp['status_code']}."
+                            description = f"Lower-privilege role '{att_role}' succeeded ({att_resp['status_code']}) even when '{eff_owner_role}' baseline returned {baseline_resp['status_code']}."
                         else:
                             state = "INCONCLUSIVE"
                             description = f"Attacker returned {att_resp['status_code']} while owner returned {baseline_resp['status_code']}."
@@ -547,7 +611,7 @@ class AuthMatrixEngine:
                         "endpoint": raw_url,
                         "resolved_url": owner_url,
                         "method": method,
-                        "owner_role": owner_role,
+                        "owner_role": eff_owner_role,
                         "attacker_role": att_role,
                         "status_code": att_resp["status_code"],
                         "description": description,

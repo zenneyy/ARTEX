@@ -59,6 +59,8 @@ services:
       ARTEX_UPDATE_PROXY: ${ARTEX_UPDATE_PROXY:-}
       ARTEX_INSTALL_PROXY: ${ARTEX_INSTALL_PROXY:-}
       ARTEX_EXT_STORE_RESOLVERS: ${ARTEX_EXT_STORE_RESOLVERS:-}
+      HOME: /home/artex
+      XDG_CACHE_HOME: /home/artex/.cache
       PLAYWRIGHT_BROWSERS_PATH: ${PLAYWRIGHT_BROWSERS_PATH:-/opt/ms-playwright}
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
@@ -98,7 +100,7 @@ services:
     security_opt:
       - seccomp:unconfined
       - no-new-privileges:true
-    pids_limit: 512
+    pids_limit: ${ARTEX_RUNNER_PIDS_LIMIT:-2048}
     entrypoint: ["/app/artex", "runner"]
     command:
       - "-listen"
@@ -156,8 +158,13 @@ services:
     entrypoint: ["/bin/sh", "-ec"]
     command:
       - |
-        socat TCP-LISTEN:27042,bind=0.0.0.0,fork,reuseaddr TCP:127.0.0.1:27042 &
-        exec adb -a -P 5037 nodaemon server
+        BIND_IP="${ARTEX_ADB_BIND_IP:-127.0.0.1}"
+        socat "TCP-LISTEN:27042,bind=${BIND_IP},fork,reuseaddr" TCP:127.0.0.1:27042 &
+        if [ "$BIND_IP" = "127.0.0.1" ] || [ "$BIND_IP" = "localhost" ]; then
+          exec adb -P 5037 nodaemon server
+        fi
+        adb -P 5038 nodaemon server &
+        exec socat "TCP-LISTEN:5037,bind=${BIND_IP},fork,reuseaddr" TCP:127.0.0.1:5038
     volumes:
       - /dev/bus/usb:/dev/bus/usb
     restart: unless-stopped

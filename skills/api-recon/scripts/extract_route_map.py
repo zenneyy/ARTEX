@@ -15,6 +15,28 @@ import os
 import re
 import sys
 
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import resolve_max_js_bytes as _resolve_max_js_bytes  # noqa: E402
+
+_TS_PARSER = None
+_TS_INIT_DONE = False
+
+
+def _get_ts_parser():
+    global _TS_PARSER, _TS_INIT_DONE
+    if _TS_INIT_DONE:
+        return _TS_PARSER
+    _TS_INIT_DONE = True
+    try:
+        import tree_sitter
+        import tree_sitter_javascript
+        _TS_PARSER = tree_sitter.Parser(tree_sitter.Language(tree_sitter_javascript.language()))
+    except Exception:
+        _TS_PARSER = None
+    return _TS_PARSER
+
 
 def _normalize_key(raw: str, idx: int) -> str:
     k = re.sub(r"[^A-Za-z0-9_]+", "_", (raw or "").strip("/")).strip("_").upper()
@@ -22,10 +44,10 @@ def _normalize_key(raw: str, idx: int) -> str:
 
 
 def _extract_tree_sitter(txt: str) -> dict:
+    parser = _get_ts_parser()
+    if parser is None:
+        return {}
     try:
-        import tree_sitter
-        import tree_sitter_javascript
-        parser = tree_sitter.Parser(tree_sitter.Language(tree_sitter_javascript.language()))
         src = txt.encode("utf-8", errors="replace")
         root = parser.parse(src).root_node
     except Exception:
@@ -78,7 +100,7 @@ def _extract_tree_sitter(txt: str) -> dict:
 def extract_routes_from_js(txt: str) -> dict:
     combined = {}
     # 1. Exact webpack routeMap KEY:{name:"...",link:"/path"} (preserves canonical alias keys)
-    for k, n, l in re.findall(r'([A-Z_][A-Z0-9_]*):\{name:"([^"]*)",link:"([^"]+)"', txt):
+    for k, n, l in re.findall(r'([A-Z_][A-Z0-9_]*):\{name:["\']([^"\']*)["\'],link:["\']([^"\']+)["\']', txt):
         combined[k] = {"name": n, "link": l}
 
     # 2. Vue Router / React Router / Angular object definitions
@@ -91,8 +113,9 @@ def extract_routes_from_js(txt: str) -> dict:
         key = _normalize_key(path_val, idx)
         combined.setdefault(key, {"name": nm.group(1) if nm else path_val, "link": path_val})
 
-    # 3. Tree-Sitter JS AST extraction (when file size <= 1.5MB)
-    if len(txt) <= 1_500_000:
+    # 3. Tree-Sitter JS AST extraction (parameterized by ARTEX_MAX_JS_BYTES; 0 = unlimited)
+    max_js_bytes = _resolve_max_js_bytes(1_500_000)
+    if max_js_bytes <= 0 or len(txt) <= max_js_bytes:
         for k, v in _extract_tree_sitter(txt).items():
             combined.setdefault(k, v)
 
@@ -125,7 +148,7 @@ def main():
 
     for fp in files:
         try:
-            with open(fp, encoding="utf-8", errors="ignore") as f:
+            with open(fp, encoding="utf-8", errors="replace") as f:
                 txt = f.read()
         except Exception:
             continue

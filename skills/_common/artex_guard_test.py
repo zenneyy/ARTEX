@@ -504,6 +504,75 @@ void parse_input(char *user_buf) {
             else:
                 os.environ["ARTEX_TARGET_AIMD_MIN_RPS"] = prev_min_rps
 
+    def test_offensive_guard_defaults_ports_cidrs_window_and_truncation(self):
+        # 1. Default ban_guard is OFF when stealth=off or internal targets allowed
+        prev_mode = os.environ.pop("ARTEX_STEALTH_MODE", None)
+        prev_ban = os.environ.pop("ARTEX_TARGET_BAN_GUARD", None)
+        prev_int = os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+        try:
+            self.assertFalse(artex_guard.stealth_config()["ban_guard"])
+            os.environ["ARTEX_STEALTH_MODE"] = "low"
+            os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+            self.assertFalse(artex_guard.stealth_config()["ban_guard"])
+            # Explicit override still works
+            os.environ["ARTEX_TARGET_BAN_GUARD"] = "1"
+            self.assertTrue(artex_guard.stealth_config()["ban_guard"])
+        finally:
+            for k, orig in [("ARTEX_STEALTH_MODE", prev_mode), ("ARTEX_TARGET_BAN_GUARD", prev_ban), ("ARTEX_ALLOW_INTERNAL_TARGETS", prev_int)]:
+                if orig is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = orig
+
+        # 2. AIMD does NOT throttle plain 403 unless ban_on_403=True or explicit block marker
+        os.environ["ARTEX_STEALTH_MODE"] = "low"
+        os.environ["ARTEX_TARGET_BAN_GUARD"] = "1"
+        try:
+            artex_guard._TARGET_GUARD_STATE.clear()
+            artex_guard.record_target_guard_signal("https://plain403.example/api", 403)
+            self.assertNotIn("plain403.example", artex_guard._TARGET_GUARD_STATE)
+            artex_guard.record_target_guard_signal("https://plain403.example/api", 403, ban_on_403=True)
+            self.assertIn("plain403.example", artex_guard._TARGET_GUARD_STATE)
+            artex_guard.record_target_guard_signal("https://cf403.example/api", 403, body="Attention Required! | Cloudflare")
+            self.assertIn("cf403.example", artex_guard._TARGET_GUARD_STATE)
+        finally:
+            os.environ.pop("ARTEX_STEALTH_MODE", None)
+            os.environ.pop("ARTEX_TARGET_BAN_GUARD", None)
+
+        # 3. in_scope_ports, in_scope_cidrs, excluded len>=2 FP fix, and fail-closed _check_time_window
+        os.environ["ARTEX_ALLOW_INTERNAL_TARGETS"] = "1"
+        try:
+            artex_guard.enforce_program_profile(
+                "https://10.10.1.5:8443/about",
+                profile={"in_scope_ports": [8443], "in_scope_cidrs": ["10.10.0.0/16"], "excluded": ["ab"]},
+                skip_dns=True,
+            )
+            with self.assertRaises(ValueError):
+                artex_guard.enforce_program_profile(
+                    "https://10.10.1.5:443/about",
+                    profile={"in_scope_ports": [8443]},
+                    skip_dns=True,
+                )
+            with self.assertRaises(ValueError):
+                artex_guard.enforce_program_profile(
+                    "https://192.168.1.5:8443/about",
+                    profile={"in_scope_cidrs": ["10.10.0.0/16"]},
+                    skip_dns=True,
+                )
+            with self.assertRaises(ValueError):
+                artex_guard._check_time_window("bad", "12:00")
+            with self.assertRaises(ValueError):
+                artex_guard._check_time_window("08:00", "12:00", "Invalid/Nonexistent_Zone_XYZ")
+        finally:
+            os.environ.pop("ARTEX_ALLOW_INTERNAL_TARGETS", None)
+
+        # 4. ARTEX_TRUNCATE_LIMIT=0 is unlimited, never [:0]
+        os.environ["ARTEX_TRUNCATE_LIMIT"] = "0"
+        try:
+            self.assertEqual(artex_guard.truncate_text("hello world"), "hello world")
+        finally:
+            os.environ.pop("ARTEX_TRUNCATE_LIMIT", None)
+
 
 if __name__ == "__main__":
     unittest.main()

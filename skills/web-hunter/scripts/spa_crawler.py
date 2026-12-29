@@ -228,6 +228,8 @@ class SPACrawler:
         self.discovered_endpoints = {}
         self.forms = []
         self.network_log = []
+        self.max_network_log = max(0, int(os.environ.get("ARTEX_SPA_MAX_NET_LOG") or 1000))
+        self._needs_relogin = False
         self.auth_artifacts = {
             "cookies": [],
             "local_storage": {},
@@ -237,14 +239,15 @@ class SPACrawler:
 
     def _intercept_request(self, request):
         try:
-            req_data = {
-                "url": request.url,
-                "method": request.method,
-                "resource_type": request.resource_type,
-                "headers": dict(request.headers),
-                "post_data": request.post_data
-            }
-            self.network_log.append(req_data)
+            if self.max_network_log <= 0 or len(self.network_log) < self.max_network_log:
+                req_data = {
+                    "url": request.url,
+                    "method": request.method,
+                    "resource_type": request.resource_type,
+                    "headers": dict(request.headers),
+                    "post_data": request.post_data
+                }
+                self.network_log.append(req_data)
 
             # Record API/XHR/fetch endpoint
             if request.resource_type in ["fetch", "xhr", "websocket", "other"]:
@@ -683,18 +686,22 @@ class SPACrawler:
                     return
                 if self._last_auth_relogin_at > 0 and (now - self._last_auth_relogin_at) < 10.0:
                     return
-                self._auth_in_flight = True
-                self._auth_relogin_count += 1
-                self._last_auth_relogin_at = now
-                try:
-                    self._perform_auth_login(page)
-                finally:
-                    self._auth_in_flight = False
+                # Defer synchronous relogin to main BFS loop (avoid re-entrant page.goto inside Playwright response callback)
+                self._needs_relogin = True
 
             page.on("response", _on_response_auth_check)
 
             page_count = 0
             while frontier and (self.max_pages <= 0 or page_count < self.max_pages) and not self._stop_requested:
+                if self._needs_relogin and not self._auth_locked and self._auth_relogin_count < self.max_auth_retries:
+                    self._needs_relogin = False
+                    self._auth_in_flight = True
+                    self._auth_relogin_count += 1
+                    self._last_auth_relogin_at = time.monotonic()
+                    try:
+                        self._perform_auth_login(page)
+                    finally:
+                        self._auth_in_flight = False
                 current_url, depth = frontier.popleft()
                 page_count += 1
                 self._stealth_pause(page_count)
@@ -786,30 +793,7 @@ class SPACrawler:
 
             browser.close()
 
-        manifest = {
-            "target": self.entry_url,
-            "crawl_metadata": {
-                "max_depth": self.max_depth,
-                "max_pages": self.max_pages,
-                "pages_visited": page_count,
-                "proxy_configured": bool(self.proxy),
-                "proxy_server": self.proxy or ""
-            },
-            "summary": {
-                "total_routes_discovered": len(self.discovered_routes),
-                "total_api_endpoints": len(self.discovered_endpoints),
-                "total_forms_extracted": len(self.forms),
-                "total_cookies": len(self.auth_artifacts["cookies"]),
-                "total_jwt_tokens": len(self.auth_artifacts["jwt_tokens"]),
-                "total_network_requests": len(self.network_log)
-            },
-            "discovered_routes": self.discovered_routes,
-            "discovered_endpoints": list(self.discovered_endpoints.values()),
-            "forms": self.forms,
-            "auth_artifacts": self.auth_artifacts,
-            "network_requests": self.network_log[:200]  # Cap recorded requests in manifest
-        }
-        return manifest
+        return self._build_manifest(page_count, engine="playwright")
 
 def main():
     parser = argparse.ArgumentParser(description="ARTEX Autonomous Playwright SPA Crawler")

@@ -23,6 +23,9 @@ cp "$TMP/bin/iptables" "$TMP/bin/iptables-nft"
 cat > "$TMP/bin/ip6tables" <<SHIM
 #!/usr/bin/env bash
 STATE="$IP6_STATE"
+if [ "\${1:-}" = "-t" ]; then
+  shift 2
+fi
 case "\$1" in
   -L) exit 0 ;;
   -I)
@@ -67,6 +70,7 @@ chmod +x "$TMP/bin/"*
 sed -e "s|LISTS=/etc/egress-guard|LISTS=$TMP/lists|" \
     -e "s|LOGDIR=/var/log/egress|LOGDIR=$TMP/logs|" \
     -e "s|CONF=/run/egress-guard/dnsmasq.conf|CONF=$TMP/run/dnsmasq.conf|" \
+    -e "s|PIDFILE=/run/egress-guard/dnsmasq.pid|PIDFILE=$TMP/run/dnsmasq.pid|" \
     "$DIR/entrypoint.sh" > "$TMP/entrypoint_test.sh"
 chmod +x "$TMP/entrypoint_test.sh"
 
@@ -78,9 +82,9 @@ PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/i
   DNSMASQ_STARTED_FILE="$TMP/started" \
   EGRESS_MODE=enforce ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
   ARTEX_SUBNET6=fd00:artex::/64 \
-  bash "$TMP/entrypoint_test.sh" >/tmp/eg418_t1.log 2>&1
+  bash "$TMP/entrypoint_test.sh" >"$TMP/eg418_t1.log" 2>&1
 set -e
-test -f "$TMP/started" || { echo "FAIL: dnsmasq did not start"; cat /tmp/eg418_t1.log; exit 1; }
+test -f "$TMP/started" || { echo "FAIL: dnsmasq did not start"; cat "$TMP/eg418_t1.log"; exit 1; }
 if ! grep -q -- "-s fd00:artex::/64 .* -j DROP" "$IP6_STATE"; then
   echo "FAIL: IPv6 DROP rule was deleted by remove_bootstrap_deny! Active ip6tables rules:"
   cat "$IP6_STATE"
@@ -95,7 +99,7 @@ PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/i
   FAIL_DNSMASQ_TEST=1 DNSMASQ_STARTED_FILE="$TMP/started2" \
   EGRESS_MODE=enforce ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
   ARTEX_SUBNET6=fd00:artex::/64 \
-  bash "$TMP/entrypoint_test.sh" >/tmp/eg418_t2.log 2>&1
+  bash "$TMP/entrypoint_test.sh" >"$TMP/eg418_t2.log" 2>&1
 rc=$?
 set -e
 if [ "$rc" -eq 0 ]; then
@@ -114,3 +118,11 @@ if ! tail -n 3 "$DIR/selftest.sh" | grep -qE 'fail.*-eq 0|exit'; then
   exit 1
 fi
 echo "PASS: selftest.sh exits non-zero on failure"
+
+# Test 4: reload_guard uses atomic $CONF.tmp + ipset swap + HUP, and is non-fatal on failed --test
+if ! grep -q 'ipset swap artex_allow_next artex_allow' "$DIR/entrypoint.sh" \
+   || ! grep -q 'kill -HUP' "$DIR/entrypoint.sh"; then
+  echo "FAIL: entrypoint.sh reload_guard missing atomic ipset swap or kill -HUP"
+  exit 1
+fi
+echo "PASS: reload_guard atomic swap & HUP verified"

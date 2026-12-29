@@ -239,6 +239,62 @@ class APIFuzzBrainPythonTests(unittest.TestCase):
         self.assertEqual(first.get("expected_response_keys"), ["allowed", "role"])
         self.assertEqual(first.get("headers", {}).get("Content-Type"), "application/grpc-web+proto")
 
+    def test_unlimited_max_requests_zero_string_seed_and_grpc_graphql_probes(self):
+        harness = {
+            "base_url": "https://api.example.com",
+            "targets": [
+                {"endpoint_id": "POST:/graphql", "method": "POST", "path": "/graphql", "protocol": "graphql", "body": {"query": "mutation{updateRole}"}},
+                {"endpoint_id": "POST:/pkg.Svc/Run", "method": "POST", "path": "/pkg.Svc/Run", "protocol": "grpc", "proto_fields": [{"name": "id", "field_num": 1, "wire_type": "varint"}]},
+            ],
+            "sessions": {"primary": "user_a", "roles": ["user_a", "anon"]},
+        }
+        eng = APIFuzzBrainEngine(harness, max_requests=0, plateau_sec=0)
+        self.assertEqual(eng.max_requests, 0)
+        self.assertEqual(eng.plateau_sec, 0)
+        self.assertIsNone(eng.check_stagnation())
+        eng.handle_inject_seed({"method": "POST", "path": "/raw", "body": "plain=text"})
+        batch = eng.next_batch(50)
+        hints = {p.get("oracle_hint") for p in batch}
+        self.assertIn("graphql_batch_auth", hints)
+        self.assertIn("graphql_alias_auth", hints)
+        self.assertIn("graphql_mutation_auth", hints)
+        self.assertIn("grpc_protobuf_length_prefixed", hints)
+
+    def test_ingest_nested_proto_wsdl_html_rejection_and_get_dag(self):
+        from api_surface_ingest import parse_contract_input, _pb_parse_fields
+        html_doc = "<html><head><meta name='description' content='not wsdl'></head></html>"
+        self.assertIsNone(parse_contract_input(html_doc))
+
+        nested_proto = '''
+        syntax = "proto3";
+        package acme.v1;
+        message Outer {
+            message Inner { string token = 1; }
+            oneof choice { string code = 2; }
+            int64 id = 1;
+        }
+        service Svc {
+            rpc Call(Outer) returns (Outer) { option deprecated = false; }
+        }
+        '''
+        pdoc = parse_contract_input(nested_proto)
+        self.assertEqual(pdoc.get("__raw_format"), "proto")
+        psurf = build_surface(contract_doc=pdoc)
+        self.assertTrue(any(ep["path"] == "/acme.v1.Svc/Call" for ep in psurf["endpoints"]))
+
+        # Proto2 group wire types 3 & 4 followed by field 2 varint 42
+        pb_group = bytes([(1 << 3) | 3, (1 << 3) | 0, 7, (1 << 3) | 4, (2 << 3) | 0, 42])
+        parsed = _pb_parse_fields(pb_group)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[1], (2, 0, 42))
+
+        # Traffic GET producer + JSON array body
+        tsurf = build_surface(traffic_records=[
+            {"method": "GET", "url": "https://api.example.com/users", "response_body": json.dumps([{"id": 10, "user_id": 10}])},
+            {"method": "POST", "url": "https://api.example.com/users/{user_id}/notes", "body": [{"title": "a"}]},
+        ])
+        self.assertTrue(any(e["producer_id"] == "GET:/users" for e in tsurf["dependency_edges"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -246,7 +247,6 @@ def generate_attack_vectors(
                 return baselines, vectors
     elif mode_norm in ("cluster_bomb", "clusterbomb"):
         effective = [resolved_sets[i] if i < len(resolved_sets) else resolved_sets[-1] for i in range(num_pos)]
-        cluster_safety_cap = max_requests if max_requests > 0 else 100000
         for combo in itertools.product(*effective):
             vals = list(combo)
             vectors.append({
@@ -255,7 +255,7 @@ def generate_attack_vectors(
                 "payloads": {str(i): v for i, v in enumerate(vals)},
                 "rendered": render_template(parts, vals),
             })
-            if len(vectors) >= cluster_safety_cap:
+            if max_requests > 0 and len(vectors) >= max_requests:
                 return baselines, vectors
     else:
         raise ValueError(f"Unsupported attack_mode '{mode}'. Use sniper, battering_ram, pitchfork, or cluster_bomb.")
@@ -343,6 +343,9 @@ from artex_guard import (
     allow_internal_targets as _guard_allow_internal,
     check_ssrf_url as _shared_check_ssrf_url,
     enforce_program_profile as _enforce_program_profile,
+    insecure_tls_enabled as _insecure_tls_enabled,
+    resolve_max_workers as _resolve_max_workers,
+    scale_timeout as _scale_timeout,
 )
 
 
@@ -377,9 +380,12 @@ def _send_single_probe(
     allow_private_lab: bool = False,
     strict_dns: bool = False,
     use_http2: bool = False,
+    insecure: bool = False,
 ) -> dict:
     url, method, headers, body = _parse_raw_http_for_dispatch(raw_request, target_host, target_port, use_https)
     proxied = bool(proxy_url)
+    eff_timeout = _scale_timeout(timeout)
+    eff_insecure = bool(insecure or _insecure_tls_enabled())
     _check_ssrf_url(url, allow_private_lab=allow_private_lab, strict_dns=strict_dns, skip_dns=proxied, method=method)
     body_bytes = body.encode("utf-8") if body else None
 
@@ -392,7 +398,7 @@ def _send_single_probe(
                 phost = _fmt_host_port(parsed_proxy.hostname or "127.0.0.1", parsed_proxy.port or 8080)
                 proxy_kw = f"http://{phost}"
             start_h2 = time.monotonic()
-            with httpx.Client(http2=True, proxy=proxy_kw, verify=not allow_private_lab, follow_redirects=False, timeout=timeout) as hc:
+            with httpx.Client(http2=True, proxy=proxy_kw, verify=not eff_insecure, follow_redirects=False, timeout=eff_timeout) as hc:
                 cur_url = url
                 resp = hc.request(method, cur_url, headers=headers, content=body_bytes)
                 hops = 0
@@ -427,6 +433,11 @@ def _send_single_probe(
         parsed_proxy = urllib.parse.urlparse(proxy_url)
         phost = _fmt_host_port(parsed_proxy.hostname or "127.0.0.1", parsed_proxy.port or 8080)
         handlers.append(urllib.request.ProxyHandler({"http": f"http://{phost}", "https": f"http://{phost}"}))
+    if eff_insecure:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
     if not follow_redirects:
         handlers.append(_NoRedirectHandler())
     else:
@@ -437,7 +448,7 @@ def _send_single_probe(
     start = time.monotonic()
     proxied = bool(proxy_url)
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=eff_timeout) as resp:
             elapsed_ms = round((time.monotonic() - start) * 1000, 2)
             resp_body, resp_hdrs, stream_mode = _read_bounded_body(resp)
             return {
@@ -524,11 +535,12 @@ def run_intruder_attack(config: dict) -> dict:
             max_requests = min(cfg_req_int, env_max_req)
     else:
         max_requests = env_max_req
-    workers = max(1, min(int(config.get("workers") or 4), 12))
+    workers = max(1, min(int(config.get("workers") or _resolve_max_workers(4)), 12))
     stealth_mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
     stealth_max_conc = int(os.environ.get("ARTEX_STEALTH_MAX_CONCURRENT") or 0)
     if stealth_max_conc > 0:
         workers = min(workers, stealth_max_conc)
+    insecure_tls = bool(config.get("insecure") or _insecure_tls_enabled())
     stall_cutoff = max(1, int(os.environ.get("ARTEX_STALL_CUTOFF") or 4))
     env_rate_raw = os.environ.get("ARTEX_INTRUDER_RATE_RETRIES")
     if env_rate_raw is not None and env_rate_raw.strip() == "0":
@@ -584,7 +596,7 @@ def run_intruder_attack(config: dict) -> dict:
     adapted_bypasses = []
     adapt_lock = threading.Lock()
 
-    def _exec(idx: int, vec: dict) -> dict:
+    def _pace_request():
         import random
         with rate_lock:
             cur_delay = dynamic_delay_ms[0]
@@ -597,6 +609,10 @@ def run_intruder_attack(config: dict) -> dict:
                     time.sleep(wait)
                 last_send[0] = time.monotonic()
 
+    def _exec(idx: int, vec: dict) -> dict:
+        import random
+        _pace_request()
+
         if lockout_abort.is_set():
             return {
                 "index": idx, "position_index": vec["position_index"], "payloads": vec["payloads"],
@@ -607,7 +623,7 @@ def run_intruder_attack(config: dict) -> dict:
         resp = _send_single_probe(
             vec["rendered"], target_host, target_port, use_https,
             proxy_url=proxy_url, follow_redirects=follow_redirects,
-            allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
+            allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2, insecure=insecure_tls,
         )
         if auth_lockout_guard and (resp["status_code"] == 423 or lockout_re.search(resp.get("body", ""))):
             lockout_abort.set()
@@ -634,7 +650,7 @@ def run_intruder_attack(config: dict) -> dict:
                 replay_resp = _send_single_probe(
                     vec["rendered"], target_host, target_port, use_https,
                     proxy_url=proxy_url, follow_redirects=follow_redirects,
-                    allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
+                    allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2, insecure=insecure_tls,
                 )
                 resp = replay_resp
                 if auth_lockout_guard and (resp["status_code"] == 423 or lockout_re.search(resp.get("body", ""))):
@@ -653,6 +669,9 @@ def run_intruder_attack(config: dict) -> dict:
         if resp["status_code"] in (403, 406) and base_status not in (403, 406):
             tx_families = ("double_url_encode", "chunked_comment", "unicode_fullwidth", "url_case_mix", "null_byte_pad")
             for alt_tx in tx_families:
+                if lockout_abort.is_set():
+                    break
+                _pace_request()
                 alt_vals = [baselines[i] for i in range(len(baselines))]
                 for k_idx, orig_v in vec["payloads"].items():
                     if k_idx.isdigit():
@@ -661,7 +680,7 @@ def run_intruder_attack(config: dict) -> dict:
                 alt_resp = _send_single_probe(
                     alt_rendered, target_host, target_port, use_https,
                     proxy_url=proxy_url, follow_redirects=follow_redirects,
-                    allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2,
+                    allow_private_lab=allow_lab, strict_dns=strict_dns, use_http2=use_http2, insecure=insecure_tls,
                 )
                 if alt_resp["status_code"] not in (0, 403, 406, 429):
                     resp = alt_resp

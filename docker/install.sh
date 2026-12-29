@@ -35,10 +35,13 @@ apt-get install -y --no-install-recommends \
     default-jdk maven \
     gdb lldb python3 python3-pip python3-dev python-is-python3
 
-# 4. Install Node.js 24.x LTS if not already present (matches web/package.json --experimental-strip-types)
+# 4. Install Node.js 24.x LTS via signed APT keyring if not already present (matches web/package.json --experimental-strip-types)
 if ! command -v node >/dev/null 2>&1 || [ "$(node -v | cut -d'.' -f1 | tr -d 'v')" -lt 24 ]; then
     echo -e "${INFO} Installing Node.js 24.x LTS..."
-    curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
+    mkdir -p /etc/apt/keyrings
+    curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+    echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
+    apt-get update -y
     apt-get install -y --no-install-recommends nodejs
 fi
 
@@ -48,51 +51,59 @@ rm -rf /var/lib/apt/lists/*
 
 # 6. Install Python CRS libraries (Phases 2, 8, 10, 11, 12, 14, 15)
 echo -e "${INFO} Installing Python dependencies (Z3, NetworkX, Tree-Sitter, Capstone, Playwright, HTTP stack)..."
-python3 -m pip install --no-cache-dir --upgrade pip setuptools wheel
-python3 -m pip install --no-cache-dir \
-    networkx \
-    z3-solver \
-    capstone \
-    playwright \
-    requests \
-    aiohttp \
-    urllib3 \
-    tree-sitter \
-    tree-sitter-c \
-    tree-sitter-cpp \
-    tree-sitter-go \
-    tree-sitter-python \
-    tree-sitter-java \
-    tree-sitter-javascript \
-    tree-sitter-typescript \
-    tree-sitter-php \
-    tree-sitter-rust \
-    h2
+PIP_ARGS=(--no-cache-dir)
+if python3 -m pip help install 2>/dev/null | grep -q -- '--break-system-packages'; then
+    PIP_ARGS+=(--break-system-packages)
+fi
+python3 -m pip install "${PIP_ARGS[@]}" --upgrade pip setuptools wheel
+python3 -m pip install "${PIP_ARGS[@]}" \
+    networkx==3.7 \
+    capstone==5.0.9 \
+    playwright==1.65.3 \
+    requests==2.34.2 \
+    aiohttp==3.14.5 \
+    urllib3==2.8.0 \
+    tree-sitter==0.27.0 \
+    tree-sitter-c==0.24.2 \
+    tree-sitter-cpp==0.23.4 \
+    tree-sitter-go==0.25.0 \
+    tree-sitter-python==0.25.0 \
+    tree-sitter-java==0.23.5 \
+    tree-sitter-javascript==0.25.0 \
+    tree-sitter-typescript==0.23.2 \
+    tree-sitter-php==0.24.1 \
+    tree-sitter-rust==0.24.0 \
+    h2==4.2.0
+python3 -m pip install "${PIP_ARGS[@]}" z3-solver || echo -e "${WARN} Note: z3-solver install failed; skipping."
 
 # Optional: try installing angr for concolic execution if architecture supports wheels
-python3 -m pip install --no-cache-dir angr || echo -e "${WARN} Note: angr binary wheels not precompiled for this architecture; skipping."
+python3 -m pip install "${PIP_ARGS[@]}" angr || echo -e "${WARN} Note: angr binary wheels not precompiled for this architecture; skipping."
 
-# Optional: install Jazzer JVM fuzzer runtime if absent
+# Optional: install Jazzer JVM fuzzer runtime if absent (SHA-256 verified)
+JAZZER_SHA256="75fb506054d97db7b4f24a202003c7ba85db383ad59fd3a8b3f025975f78bab4"
 if ! command -v jazzer >/dev/null 2>&1; then
     echo -e "${INFO} Installing Jazzer JVM fuzzing runtime into /opt/jazzer..."
     mkdir -p /opt/jazzer
-    if curl -fsSL -L https://github.com/CodeIntelligenceTesting/jazzer/releases/download/v0.22.1/jazzer-linux.tar.gz -o /tmp/jazzer.tar.gz; then
+    if curl -fsSL -L https://github.com/CodeIntelligenceTesting/jazzer/releases/download/v0.22.1/jazzer-linux.tar.gz -o /tmp/jazzer.tar.gz \
+       && echo "${JAZZER_SHA256}  /tmp/jazzer.tar.gz" | sha256sum -c -; then
         tar -xzf /tmp/jazzer.tar.gz -C /opt/jazzer || true
         chmod +x /opt/jazzer/jazzer 2>/dev/null || true
         ln -sf /opt/jazzer/jazzer /usr/local/bin/jazzer 2>/dev/null || true
-        rm -f /tmp/jazzer.tar.gz
     else
-        echo -e "${WARN} Jazzer release download skipped (offline or unavailable)."
+        echo -e "${WARN} Jazzer release download or SHA-256 verification failed; skipping."
     fi
+    rm -f /tmp/jazzer.tar.gz
 fi
 
 # 7. Install Playwright browser, Selenium/Firefox extension testing stack, and shared libs
 echo -e "${INFO} Installing Playwright Node tools and Chromium browser with system dependencies..."
-npm install -g @playwright/mcp@latest @playwright/cli@latest playwright@latest
+npm install -g @playwright/mcp@0.0.86 @playwright/cli@0.1.25 playwright@1.65.2
 python3 -m playwright install --with-deps chromium
-pip3 install --no-cache-dir --break-system-packages selenium==4.28.1 || pip3 install --no-cache-dir selenium==4.28.1 || true
+python3 -m pip install "${PIP_ARGS[@]}" selenium==4.28.1 || true
 if command -v apt-get >/dev/null 2>&1; then
-    apt-get update && apt-get install -y --no-install-recommends firefox-esr || apt-get install -y --no-install-recommends firefox || true
+    apt-get update && (apt-get install -y --no-install-recommends firefox-esr || apt-get install -y --no-install-recommends firefox || true)
+    apt-get clean
+    rm -rf /var/lib/apt/lists/*
 fi
 
 # 8. Configure permissions on compiler wrappers and skills

@@ -1374,6 +1374,29 @@ def _read_http_response_bounded(resp, stream_wait_sec: float = 2.5, max_bytes: i
     }
 
 
+def _should_ignore_tls(args: dict | None = None) -> bool:
+    if isinstance(args, dict) and bool(args.get("insecure")):
+        return True
+    return (
+        os.environ.get("ARTEX_INSECURE_TLS", "").strip() == "1"
+        or os.environ.get("BURP_INSECURE_TLS", "").strip() == "1"
+    )
+
+
+def _extract_cookie_from_headers(headers: dict, cname: str) -> str:
+    if not headers or not cname:
+        return ""
+    for hk, hv in headers.items():
+        if str(hk).lower() == "set-cookie":
+            raw_val = str(hv or "")
+            parts = re.split(r",\s*(?=[A-Za-z0-9!#$%&'*+.^_`|~-]+=)", raw_val)
+            for part in parts:
+                m = re.match(rf"^\s*{re.escape(cname)}=([^;\r\n]*)", part.strip())
+                if m:
+                    return m.group(1).strip()
+    return ""
+
+
 def _replay_raw_bytes_via_proxy_or_direct(
     raw_bytes: bytes,
     target_host: str,
@@ -1382,6 +1405,7 @@ def _replay_raw_bytes_via_proxy_or_direct(
     proxy_host: str,
     proxy_port: int,
     stream_wait_sec: float = 2.5,
+    insecure: bool = False,
 ) -> dict:
     """Replay exact raw HTTP wire bytes through Burp Proxy (:8080) or direct TLS/TCP socket."""
     import ssl
@@ -1454,7 +1478,10 @@ def _replay_raw_bytes_via_proxy_or_direct(
                 tunnel_resp = sock.recv(4096)
                 if b" 200 " not in tunnel_resp.split(b"\r\n", 1)[0]:
                     raise RuntimeError(f"Proxy CONNECT rejected: {tunnel_resp[:120]!r}")
-                ctx = ssl._create_unverified_context()
+                ctx = ssl.create_default_context()
+                if insecure or _should_ignore_tls():
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
                 sock = ctx.wrap_socket(sock, server_hostname=target_host)
             resp_data = _exchange(sock)
             return {"status": "success", "source": "burp_proxy_raw", "proxied_through_burp": True, "response": resp_data}
@@ -1478,7 +1505,10 @@ def _replay_raw_bytes_via_proxy_or_direct(
         sock = socket.create_connection((dial_host, int(target_port)), timeout=5.0)
         try:
             if use_https:
-                ctx = ssl._create_unverified_context()
+                ctx = ssl.create_default_context()
+                if insecure or _should_ignore_tls():
+                    ctx.check_hostname = False
+                    ctx.verify_mode = ssl.CERT_NONE
                 sock = ctx.wrap_socket(sock, server_hostname=target_host)
             resp_data = _exchange(sock)
             return {"status": "fallback_direct", "source": "direct_raw_socket", "proxied_through_burp": False, "proxy_error": str(proxy_err), "response": resp_data}
@@ -1510,12 +1540,7 @@ def _apply_repeater_macro_chain(raw_request, prereq_request, extract_vars):
                 val = m.group(1) if m.groups() else m.group(0)
         elif rule.get("cookie"):
             cname = str(rule["cookie"])
-            for hk, hv in pre_hdrs.items():
-                if str(hk).lower() == "set-cookie":
-                    cm = re.search(rf"(?:^|,\s*){re.escape(cname)}=([^;\s]+)", str(hv))
-                    if cm:
-                        val = cm.group(1)
-                        break
+            val = _extract_cookie_from_headers(pre_hdrs, cname)
         elif rule.get("json_field"):
             try:
                 parsed = json.loads(pre_body)
@@ -1593,7 +1618,8 @@ def handle_burp_send_repeater(args):
         except Exception as b64_err:
             return {"error": f"Invalid raw_bytes_b64: {b64_err}"}
         res = _replay_raw_bytes_via_proxy_or_direct(
-            raw_wire, target_host, int(target_port), use_https, proxy_host, proxy_port, stream_wait_sec=stream_wait_sec
+            raw_wire, target_host, int(target_port), use_https, proxy_host, proxy_port,
+            stream_wait_sec=stream_wait_sec, insecure=_should_ignore_tls(args),
         )
         res["repeater_tab_created"] = tab_created
         return res
@@ -1671,7 +1697,13 @@ def handle_burp_send_repeater(args):
             "http": f"http://{proxy_host}:{proxy_port}",
             "https": f"http://{proxy_host}:{proxy_port}",
         })
-        opener = urllib.request.build_opener(_ScopedRedirectHandler(skip_dns=True), proxy_handler)
+        p_handlers = [_ScopedRedirectHandler(skip_dns=True), proxy_handler]
+        if _should_ignore_tls(args):
+            p_ctx = ssl.create_default_context()
+            p_ctx.check_hostname = False
+            p_ctx.verify_mode = ssl.CERT_NONE
+            p_handlers.append(urllib.request.HTTPSHandler(context=p_ctx))
+        opener = urllib.request.build_opener(*p_handlers)
         req = urllib.request.Request(target_full_url, data=body_bytes, headers=header_dict, method=method)
         with opener.open(req, timeout=10) as resp:
             captured = _read_http_response_bounded(resp, stream_wait_sec=stream_wait_sec)
@@ -1698,7 +1730,13 @@ def handle_burp_send_repeater(args):
     except Exception as e:
         try:
             _check_burp_target_url(target_full_url, method=method)
-            opener_direct = urllib.request.build_opener(_ScopedRedirectHandler())
+            d_handlers = [_ScopedRedirectHandler()]
+            if _should_ignore_tls(args):
+                d_ctx = ssl.create_default_context()
+                d_ctx.check_hostname = False
+                d_ctx.verify_mode = ssl.CERT_NONE
+                d_handlers.append(urllib.request.HTTPSHandler(context=d_ctx))
+            opener_direct = urllib.request.build_opener(*d_handlers)
             req = urllib.request.Request(target_full_url, data=body_bytes, headers=header_dict, method=method)
             with opener_direct.open(req, timeout=10) as resp:
                 captured = _read_http_response_bounded(resp, stream_wait_sec=stream_wait_sec)
@@ -2701,12 +2739,7 @@ def handle_burp_analyze_tokens(args):
                 if m:
                     extracted = m.group(1) if m.groups() else m.group(0)
             elif cookie_name:
-                for hk, hv in headers.items():
-                    if str(hk).lower() == "set-cookie":
-                        cm = re.search(rf"(?:^|,\s*){re.escape(cookie_name)}=([^;\s]+)", str(hv))
-                        if cm:
-                            extracted = cm.group(1)
-                            break
+                extracted = _extract_cookie_from_headers(headers, cookie_name)
             elif json_field:
                 try:
                     parsed = json.loads(body)
@@ -3171,39 +3204,47 @@ def handle_burp_verify_issue(args):
                     confidence = "firm"
                     evidence_notes.append("Boolean true/false 2/2 SQLi probes or differential SQL error signature confirmed.")
                 else:
-                    # Time-based SQLi 2-of-2 fallback check
+                    # Time-based SQLi 2-of-2 fallback across Postgres / MySQL / MSSQL
                     base_ms = float(base_resp.get("elapsed_ms") or 0)
-                    r_time = _build_mutated_req(f"{orig_val}' OR (SELECT 1 FROM PG_SLEEP(3))--")
-                    t0 = time.monotonic()
-                    resp_time = dict(_send(r_time).get("response") or {})
-                    dt_ms = (time.monotonic() - t0) * 1000.0
-                    dt_ms2 = 0.0
-                    if dt_ms >= max(2800.0, base_ms + 2500.0):
-                        t1 = time.monotonic()
-                        _ = _send(r_time)
-                        dt_ms2 = (time.monotonic() - t1) * 1000.0
-                    if dt_ms >= max(2800.0, base_ms + 2500.0) and dt_ms2 >= max(2800.0, base_ms + 2500.0):
-                        proof_raw, proof_resp = r_time, resp_time
-                        verdict, confidence = "verified", "firm"
-                        evidence_notes.append(f"Time-based SQLi 2/2 sleep delayed responses ({dt_ms:.0f}ms, {dt_ms2:.0f}ms vs baseline {base_ms:.0f}ms).")
-                    else:
+                    for sqli_time_tpl in (
+                        f"{orig_val}' OR (SELECT 1 FROM PG_SLEEP(3))--",
+                        f"{orig_val}' OR SLEEP(3)-- ",
+                        f"{orig_val}'; WAITFOR DELAY '0:0:3'--",
+                    ):
+                        r_time = _build_mutated_req(sqli_time_tpl)
+                        t0 = time.monotonic()
+                        resp_time = dict(_send(r_time).get("response") or {})
+                        dt_ms = (time.monotonic() - t0) * 1000.0
+                        dt_ms2 = 0.0
+                        if dt_ms >= max(2800.0, base_ms + 2500.0):
+                            t1 = time.monotonic()
+                            _ = _send(r_time)
+                            dt_ms2 = (time.monotonic() - t1) * 1000.0
+                        if dt_ms >= max(2800.0, base_ms + 2500.0) and dt_ms2 >= max(2800.0, base_ms + 2500.0):
+                            proof_raw, proof_resp = r_time, resp_time
+                            verdict, confidence = "verified", "firm"
+                            evidence_notes.append(f"Time-based SQLi 2/2 sleep delayed responses ({dt_ms:.0f}ms, {dt_ms2:.0f}ms vs baseline {base_ms:.0f}ms).")
+                            break
+                    if verdict != "verified":
                         verdict = "false_positive"
                         evidence_notes.append("SQLi boolean & timing differentials did not reproduce cleanly (2/2 required).")
             elif issue_type in ("cmdi", "rce"):
                 base_ms = float(base_resp.get("elapsed_ms") or 0)
-                proof_raw = _build_mutated_req(probe_val)
-                t0 = time.monotonic()
-                proof_resp = dict(_send(proof_raw).get("response") or {})
-                dt_ms = (time.monotonic() - t0) * 1000.0
-                dt_ms2 = 0.0
-                if dt_ms >= max(2800.0, base_ms + 2500.0):
-                    t1 = time.monotonic()
-                    _ = _send(proof_raw)
-                    dt_ms2 = (time.monotonic() - t1) * 1000.0
-                if dt_ms >= max(2800.0, base_ms + 2500.0) and dt_ms2 >= max(2800.0, base_ms + 2500.0):
-                    verdict, confidence = "verified", "firm"
-                    evidence_notes.append(f"Time-based command injection 2/2 sleep delayed responses ({dt_ms:.0f}ms, {dt_ms2:.0f}ms).")
-                else:
+                for cmd_payload in (probe_val, "& ping -n 4 127.0.0.1 &", "| timeout /t 3"):
+                    proof_raw = _build_mutated_req(cmd_payload)
+                    t0 = time.monotonic()
+                    proof_resp = dict(_send(proof_raw).get("response") or {})
+                    dt_ms = (time.monotonic() - t0) * 1000.0
+                    dt_ms2 = 0.0
+                    if dt_ms >= max(2800.0, base_ms + 2500.0):
+                        t1 = time.monotonic()
+                        _ = _send(proof_raw)
+                        dt_ms2 = (time.monotonic() - t1) * 1000.0
+                    if dt_ms >= max(2800.0, base_ms + 2500.0) and dt_ms2 >= max(2800.0, base_ms + 2500.0):
+                        verdict, confidence = "verified", "firm"
+                        evidence_notes.append(f"Time-based command injection 2/2 sleep delayed responses ({dt_ms:.0f}ms, {dt_ms2:.0f}ms).")
+                        break
+                if verdict != "verified":
                     verdict = "false_positive"
                     evidence_notes.append("Time-based command injection did not delay response repeatably (2/2).")
             else:
@@ -3810,7 +3851,7 @@ def handle_burp_send_websocket(args):
     try:
         if parsed.scheme == "wss":
             ctx_tls = ssl.create_default_context()
-            if os.environ.get("BURP_INSECURE_TLS", "").strip() == "1" or bool(args.get("insecure")):
+            if _should_ignore_tls(args):
                 ctx_tls.check_hostname = False
                 ctx_tls.verify_mode = ssl.CERT_NONE
             sock = ctx_tls.wrap_socket(raw_sock, server_hostname=host)
@@ -3840,15 +3881,31 @@ def handle_burp_send_websocket(args):
             frame_hdr = struct.pack("!BBQ", 0x81, 0x80 | 127, plen)
         sock.sendall(frame_hdr + mask_key + masked)
 
-        # Read bounded response frame(s)
-        sock.settimeout(min(timeout_sec, 3.0))
+        # Read bounded response frame(s) across multi-chunk TCP reads
         reply_raw = hs_buf.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in hs_buf else b""
-        try:
-            more = sock.recv(65536)
-            if more:
+        ws_deadline = time.monotonic() + min(timeout_sec, 3.0)
+        sock.settimeout(0.4)
+        while time.monotonic() < ws_deadline and len(reply_raw) < 262144:
+            if len(reply_raw) >= 2:
+                b2_peek = reply_raw[1]
+                flen_peek = b2_peek & 0x7F
+                hdr_sz = 2 + (2 if flen_peek == 126 else (8 if flen_peek == 127 else 0)) + (4 if (b2_peek & 0x80) else 0)
+                if len(reply_raw) >= hdr_sz:
+                    if flen_peek == 126:
+                        flen_peek = struct.unpack("!H", reply_raw[2:4])[0]
+                    elif flen_peek == 127:
+                        flen_peek = struct.unpack("!Q", reply_raw[2:10])[0]
+                    if len(reply_raw) >= hdr_sz + flen_peek:
+                        break
+            try:
+                more = sock.recv(16384)
+                if not more:
+                    break
                 reply_raw += more
-        except socket.timeout:
-            pass
+            except socket.timeout:
+                if reply_raw:
+                    break
+                continue
 
         decoded_msgs = []
         idx = 0
@@ -4025,7 +4082,11 @@ def main():
 
     if args.call:
         raw_args = sys.stdin.read() if args.args_stdin else args.args
-        tool_args = json.loads(raw_args or "{}")
+        try:
+            tool_args = json.loads(raw_args or "{}")
+        except Exception as exc:
+            print(json.dumps({"error": f"invalid JSON arguments: {exc}"}, indent=2))
+            sys.exit(1)
         res = execute_tool(args.call, tool_args)
         print(json.dumps(res, indent=2))
         return

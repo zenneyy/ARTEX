@@ -6,30 +6,29 @@ Part of the ARTEX Cyber Reasoning System (Theori RoboDuck Benchmark).
 
 Features:
   1. Multi-file, multi-hunk unified diff parsing and validation.
-  2. Fuzzy context matching and drift offset correction (0-3 lines).
+  2. Fuzzy context matching and drift offset correction (0-3+ lines).
   3. Pre-flight application validation (dry-run conflict detection).
-  4. Inversion and reverse diff generation for atomic rollbacks.
-  5. JSON output for seamless integration with Go VFS Transaction Manager.
+  4. Inversion and reverse diff generation for atomic rollbacks (including added-file deletion).
+  5. CRLF / file-mode preservation and JSON output for seamless Go VFS Transaction Manager integration.
 """
 
-import sys
+import argparse
+import json
 import os
 import re
-import json
-import argparse
-from typing import List, Dict, Any, Tuple, Optional
+import shutil
+import sys
+from typing import Any, Dict, List, Optional, Tuple
 
 
 def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
-    """
-    Parses a unified diff string into a list of file patch descriptors.
-    """
+    """Parses a unified diff string into a list of file patch descriptors."""
     patches = []
     lines = diff_text.splitlines()
-    
+
     current_patch = None
     current_hunk = None
-    
+
     def clean_path(p: str) -> str:
         p = p.strip()
         if p.startswith("a/") or p.startswith("b/"):
@@ -59,7 +58,7 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
             elif current_patch.get("hunks") and current_patch.get("new_path"):
                 patches.append(current_patch)
                 current_patch = {"old_path": "", "new_path": "", "hunks": [], "is_new": False, "is_delete": False}
-            
+
             raw_p = line[4:].strip()
             current_patch["old_path"] = clean_path(raw_p)
             if not current_patch["old_path"]:
@@ -81,7 +80,6 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
             if not current_patch:
                 current_patch = {"old_path": "target", "new_path": "target", "hunks": [], "is_new": False, "is_delete": False}
 
-            # Parse @@ -old_start,old_count +new_start,new_count @@ [heading]
             m = re.match(r"^@@\s*-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s*@@(.*)$", line)
             if m:
                 old_start = int(m.group(1))
@@ -95,7 +93,7 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
                     "new_start": new_start,
                     "new_count": new_count,
                     "heading": heading,
-                    "lines": []
+                    "lines": [],
                 }
             continue
 
@@ -116,9 +114,7 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
 
 
 def apply_patch_lines(orig_lines: List[str], hunks: List[Dict[str, Any]], max_fuzz: int = 3) -> Tuple[bool, List[str], List[Dict[str, Any]], Optional[str]]:
-    """
-    Applies hunks to orig_lines with fuzzy context matching.
-    """
+    """Applies hunks to orig_lines with fuzzy context matching."""
     cur_lines = list(orig_lines)
     reports = []
     accumulated_delta = 0
@@ -132,12 +128,12 @@ def apply_patch_lines(orig_lines: List[str], hunks: List[Dict[str, Any]], max_fu
                 continue
             prefix = l[0]
             text = l[1:]
-            if prefix == ' ':
+            if prefix == " ":
                 match_lines.append(text)
                 replacement_lines.append(text)
-            elif prefix == '-':
+            elif prefix == "-":
                 match_lines.append(text)
-            elif prefix == '+':
+            elif prefix == "+":
                 replacement_lines.append(text)
 
         expected_idx = (hunk["old_start"] - 1) + accumulated_delta
@@ -185,11 +181,28 @@ def apply_patch_lines(orig_lines: List[str], hunks: List[Dict[str, Any]], max_fu
             "success": True,
             "applied_at": best_idx + 1,
             "offset_delta": line_delta,
-            "fuzz_used": fuzz_used
+            "fuzz_used": fuzz_used,
         })
         cur_lines = new_buf
 
     return True, cur_lines, reports, None
+
+
+def _write_preserving_eol(path: str, lines: List[str], eol: str, trailing_nl: bool, file_mode: Optional[int]) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if not lines:
+        content = ""
+    else:
+        content = eol.join(line.rstrip("\r\n") for line in lines)
+        if trailing_nl:
+            content += eol
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        f.write(content)
+    if file_mode is not None:
+        try:
+            os.chmod(path, file_mode)
+        except OSError:
+            pass
 
 
 def main():
@@ -202,12 +215,11 @@ def main():
     parser.add_argument("--fuzz", type=int, default=3, help="Max line drift fuzz tolerance")
     args = parser.parse_args()
 
-    diff_text = ""
     if args.diff_file:
-        with open(args.diff_file, "r", encoding="utf-8", errors="replace") as f:
+        with open(args.diff_file, "r", encoding="utf-8", errors="replace", newline="") as f:
             diff_text = f.read()
     else:
-        diff_text = sys.stdin.read()
+        diff_text = sys.stdin.buffer.read().decode("utf-8", errors="replace")
 
     patches = parse_unified_diff(diff_text)
     if not patches:
@@ -235,16 +247,25 @@ def main():
             sys.exit(1)
         total_hunks += len(p["hunks"])
 
-        orig_lines = []
-        if os.path.exists(abs_path):
-            with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
-                orig_lines = f.read().splitlines()
+        orig_lines: List[str] = []
+        raw_orig = ""
+        orig_mode: Optional[int] = None
+        eol = "\r\n" if "\r\n" in diff_text else "\n"
+        trailing_nl = True
+        existed = os.path.exists(abs_path)
+        if existed:
+            orig_mode = os.stat(abs_path).st_mode
+            with open(abs_path, "r", encoding="utf-8", errors="replace", newline="") as f:
+                raw_orig = f.read()
+            eol = "\r\n" if "\r\n" in raw_orig else "\n"
+            trailing_nl = raw_orig.endswith(("\n", "\r")) if raw_orig else True
+            orig_lines = raw_orig.splitlines()
 
-        hunks = p["hunks"]
+        orig_hunks = p["hunks"]
+        hunks = orig_hunks
         if args.revert:
-            # Invert hunks
             inv_hunks = []
-            for h in hunks:
+            for h in orig_hunks:
                 inv_lines = []
                 for l in h["lines"]:
                     if l.startswith("+"):
@@ -258,7 +279,7 @@ def main():
                     "old_count": h["new_count"],
                     "new_start": h["old_start"],
                     "new_count": h["old_count"],
-                    "lines": inv_lines
+                    "lines": inv_lines,
                 })
             hunks = inv_hunks
 
@@ -275,26 +296,33 @@ def main():
             "hunks_total": len(hunks),
             "hunks_applied": applied_count,
             "reports": reports,
-            "error": err
+            "error": err,
         })
 
-        if args.apply and success and not args.validate:
-            # Create .orig backup
-            orig_backup = abs_path + ".orig"
-            if not os.path.exists(orig_backup) and os.path.exists(abs_path):
-                with open(orig_backup, "w", encoding="utf-8") as f:
-                    f.write("\n".join(orig_lines) + "\n")
-            
-            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
-            with open(abs_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(new_lines) + "\n")
+        should_mutate = (args.apply or args.revert) and success and not args.validate
+        if should_mutate:
+            is_added_file_revert = args.revert and not new_lines and (
+                p.get("is_new") or all(h.get("old_count", 1) == 0 for h in orig_hunks)
+            )
+            is_deleted_file_apply = args.apply and not args.revert and p.get("is_delete") and not new_lines
+
+            if args.apply and not args.revert and existed:
+                orig_backup = abs_path + ".orig"
+                if not os.path.exists(orig_backup):
+                    _write_preserving_eol(orig_backup, orig_lines, eol, trailing_nl, orig_mode)
+
+            if is_added_file_revert or is_deleted_file_apply:
+                if os.path.exists(abs_path):
+                    os.remove(abs_path)
+            else:
+                _write_preserving_eol(abs_path, new_lines, eol, trailing_nl, orig_mode)
 
     output = {
         "status": "success" if all_success else "partial_failure",
         "total_patches": len(patches),
         "total_hunks": total_hunks,
         "hunks_applied": total_applied,
-        "files": result_files
+        "files": result_files,
     }
     print(json.dumps(output, indent=2))
     if not all_success:

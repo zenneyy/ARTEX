@@ -15,16 +15,37 @@ suffixes() { sed -e 's/#.*//' -e 's/[[:space:]]//g' lists/base-domains.txt lists
 
 declare -A ip2name
 if [ -f "$LOG" ]; then
-  while read -r name ip; do ip2name[$ip]="$name"; done < <(awk '/ reply / && / is [0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ {for(i=1;i<=NF;i++) if($i=="reply"){print $(i+1), $NF}}' "$LOG")
+  while IFS=$'\t' read -r ip name; do
+    [ -n "$ip" ] && ip2name["$ip"]="$name"
+  done < <(awk '
+    / reply / {
+      qid = ($2 ~ /^[0-9]+$/ ? $2 : "default")
+      for (i = 1; i <= NF; i++) {
+        if ($i == "reply") {
+          rname = $(i+1)
+          val = $NF
+          if (val == "<CNAME>") {
+            if (!(qid in cname_origin)) {
+              cname_origin[qid] = rname
+            }
+          } else if (val ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/ || (val ~ /^[0-9a-fA-F:]+$/ && val ~ /:/)) {
+            disp = (qid in cname_origin && cname_origin[qid] != rname) ? (cname_origin[qid] " (via " rname ")") : rname
+            printf "%s\t%s\n", val, disp
+            delete cname_origin[qid]
+          }
+          break
+        }
+      }
+    }' "$LOG")
 fi
 
 echo "=== 1) Connections flagged by the firewall (since: $SINCE) ==="
 if journalctl -k --since "$SINCE" -q --no-pager -g 'ARTEX-EGRESS-' >/dev/null 2>&1; then
   journalctl -k --since "$SINCE" -q --no-pager -g 'ARTEX-EGRESS-' \
-    | grep -oE 'ARTEX-EGRESS-[a-z]+ .*DST=[0-9.]+.*PROTO=[A-Z]+( .*DPT=[0-9]+)?' \
-    | sed -E 's/^ARTEX-EGRESS-([a-z]+) .*DST=([0-9.]+).*PROTO=([A-Z]+)( .*DPT=([0-9]+))?.*/\1 \2 \3 \5/' \
+    | grep -oE 'ARTEX-EGRESS-[a-z]+ .*DST=[0-9a-fA-F:.]+.*PROTO=[A-Z]+( .*DPT=[0-9]+)?' \
+    | sed -E 's/^ARTEX-EGRESS-([a-z]+) .*DST=([0-9a-fA-F:.]+).*PROTO=([A-Z]+)( .*DPT=([0-9]+))?.*/\1 \2 \3 \5/' \
     | sort | uniq -c | sort -rn \
-    | while read -r cnt mode ip proto port; do printf '%6s  %-8s %-16s %-5s %-6s %s\n' "$cnt" "$mode" "$ip" "$proto" "${port:--}" "${ip2name[$ip]:-(no DNS: direct IP)}"; done
+    | while read -r cnt mode ip proto port; do printf '%6s  %-8s %-39s %-5s %-6s %s\n' "$cnt" "$mode" "$ip" "$proto" "${port:--}" "${ip2name[$ip]:-(no DNS: direct IP)}"; done
 else
   echo "(cannot read kernel log: run with sudo or add your user to the adm group)"
 fi

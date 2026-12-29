@@ -89,7 +89,7 @@ JOIN assets a ON ts.kind = 'company' AND ts.company_id = a.company_id
 WHERE COALESCE(a.root_domain, a.domain) IS NOT NULL AND btrim(COALESCE(a.root_domain, a.domain)) <> ''
 ORDER BY 1;"
 
-# ---------- 2. 读任务范围（IP/CIDR 类） ----------
+# ---------- 2. 读任务范围（IP/CIDR 类，含 IPv4 + IPv6） ----------
 SQL_CIDRS="
 SELECT DISTINCT host(ts.net) || '/' || masklen(ts.net)
 FROM task_scope ts
@@ -98,29 +98,33 @@ WHERE t.deleted_at IS NULL
   AND t.archived_at IS NULL
   AND t.status IN ('created','running','paused','timeout')
   AND ts.kind IN ('ip','cidr')
-  AND family(ts.net) = 4
 UNION
-SELECT DISTINCT a.ip || '/32'
+SELECT DISTINCT CASE
+  WHEN position('/' in btrim(a.ip)) > 0 THEN btrim(a.ip)
+  WHEN btrim(a.ip) ~ ':' THEN btrim(a.ip) || '/128'
+  ELSE btrim(a.ip) || '/32'
+END
 FROM task_scope ts
 JOIN tasks t ON t.id = ts.task_id AND t.deleted_at IS NULL AND t.archived_at IS NULL
   AND t.status IN ('created','running','paused','timeout')
 JOIN assets a ON ts.kind = 'company' AND ts.company_id = a.company_id
-WHERE a.ip IS NOT NULL AND btrim(a.ip) <> '' AND a.ip !~ ':'
+WHERE a.ip IS NOT NULL AND btrim(a.ip) <> ''
 ORDER BY 1;"
 
 mkdir -p "$LISTS_DIR"
 
+DOMAINS_TMP="$(mktemp)"
+CIDRS_TMP="$(mktemp)"
+PSQL_ERR_TMP="$(mktemp)"
+trap 'rm -f "$DOMAINS_TMP" "$CIDRS_TMP" "$PSQL_ERR_TMP"' EXIT
+
 run_query() {
   local sql="$1"
-  "${PSQL[@]}" -c "$sql" 2>/tmp/egress_sync_psql.err || {
-    warn "psql 查询失败（$DB_NAME）："; sed 's/^/    /' /tmp/egress_sync_psql.err >&2 || true
+  "${PSQL[@]}" -c "$sql" 2>"$PSQL_ERR_TMP" || {
+    warn "psql 查询失败（$DB_NAME）："; sed 's/^/    /' "$PSQL_ERR_TMP" >&2 || true
     die "读取任务范围失败：确认 compose 服务 postgres 已启动、数据库名正确（POJUN_DB_NAME=$DB_NAME）"
   }
 }
-
-DOMAINS_TMP="$(mktemp)"
-CIDRS_TMP="$(mktemp)"
-trap 'rm -f "$DOMAINS_TMP" "$CIDRS_TMP" /tmp/egress_sync_psql.err' EXIT
 
 # 生成清单（带表头注释；read_list 会剥掉注释行）
 {
@@ -132,9 +136,9 @@ trap 'rm -f "$DOMAINS_TMP" "$CIDRS_TMP" /tmp/egress_sync_psql.err' EXIT
 
 {
   echo "# 评估范围：目标 IP/CIDR（由 scripts/egress_guard_sync.sh 自动生成，勿手工编辑）"
-  echo "# 来源：PostgreSQL task_scope（kind=ip/cidr）+ company 范围关联资产 IP（IPv4-only）"
+  echo "# 来源：PostgreSQL task_scope（kind=ip/cidr）+ company 范围关联资产 IP（IPv4 + IPv6）"
   echo "# 生成时间：$(date '+%F %T %Z')"
-  run_query "$SQL_CIDRS" | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$' || true
+  run_query "$SQL_CIDRS" | grep -E '^([0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}|[0-9a-fA-F:]+:+[0-9a-fA-F:]*/[0-9]{1,3})$' || true
 } > "$CIDRS_TMP"
 
 changed=0

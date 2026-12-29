@@ -18,33 +18,31 @@ import sys
 import urllib.parse
 from typing import Any
 
+_COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
+if _COMMON_DIR not in sys.path:
+    sys.path.insert(0, _COMMON_DIR)
+from artex_guard import (
+    allow_internal_targets as _guard_allow_internal,
+    check_ssrf_host as _shared_check_ssrf_host,
+    enforce_program_profile as _enforce_program_profile,
+    insecure_tls_enabled as _insecure_tls_enabled,
+    scale_timeout as _scale_timeout,
+)
+
 
 def _is_blocked_ip(host: str) -> bool:
-    if os.environ.get("ARTEX_PW_LOGIN_ALLOW_PRIVATE") == "1":
-        return False
-    h = host.strip().strip("[]").lower()
-    if h in ("localhost", "localhost.localdomain", ""):
+    allow_int = bool(
+        os.environ.get("ARTEX_PW_LOGIN_ALLOW_PRIVATE") == "1"
+        or _guard_allow_internal()
+    )
+    h = (host or "").strip().strip("[]").lower()
+    if not h:
         return True
     try:
-        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
-    except OSError:
+        _shared_check_ssrf_host(h, allow_internal=allow_int, skip_dns=False)
         return False
-    for info in infos:
-        raw = info[4][0]
-        try:
-            ip = ipaddress.ip_address(raw)
-        except ValueError:
-            continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
-            return True
-    return False
+    except Exception:
+        return True
 
 
 def _clean_text(s: str, limit: int = 160) -> str:
@@ -170,6 +168,20 @@ def _normalize_url_key(raw: str) -> tuple[str, str]:
     return (p.netloc.lower(), (p.path or "/").rstrip("/") or "/")
 
 
+def _playwright_proxy_config(proxy_raw: str) -> dict[str, str]:
+    p = urllib.parse.urlparse((proxy_raw or "").strip())
+    if not p.scheme or not p.hostname:
+        return {"server": proxy_raw}
+    netloc = f"{p.hostname}:{p.port}" if p.port else p.hostname
+    server = urllib.parse.urlunparse((p.scheme, netloc, "", "", "", ""))
+    cfg: dict[str, str] = {"server": server}
+    if p.username is not None:
+        cfg["username"] = urllib.parse.unquote(p.username)
+    if p.password is not None:
+        cfg["password"] = urllib.parse.unquote(p.password)
+    return cfg
+
+
 def run_login(cfg: dict[str, Any]) -> dict[str, Any]:
     login_url = str(cfg.get("login_url") or "").strip()
     username = str(cfg.get("username") or "")
@@ -177,14 +189,19 @@ def run_login(cfg: dict[str, Any]) -> dict[str, Any]:
     username_field = str(cfg.get("username_field") or "username").strip()
     password_field = str(cfg.get("password_field") or "password").strip()
     success_contains = str(cfg.get("success_contains") or "").strip()
-    proxy = str(cfg.get("proxy") or "").strip()
-    timeout_ms = int(cfg.get("timeout_ms") or 20000)
-    timeout_ms = max(5000, min(timeout_ms, 45000))
+    proxy = str(cfg.get("proxy") or os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or "").strip()
+    timeout_ms = int(_scale_timeout(int(cfg.get("timeout_ms") or 20000)))
+    timeout_ms = max(5000, min(timeout_ms, 90000))
 
     parsed = urllib.parse.urlparse(login_url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return {"ok": False, "detail": "invalid login_url scheme or host"}
-    if _is_blocked_ip(parsed.hostname or ""):
+    allow_int = bool(os.environ.get("ARTEX_PW_LOGIN_ALLOW_PRIVATE") == "1" or _guard_allow_internal())
+    try:
+        _enforce_program_profile(login_url, method="GET", allow_internal=allow_int, skip_dns=bool(proxy))
+    except Exception as exc:
+        return {"ok": False, "detail": str(exc)}
+    if not proxy and _is_blocked_ip(parsed.hostname or ""):
         return {"ok": False, "detail": "blocked private/loopback target host"}
 
     try:
@@ -201,10 +218,10 @@ def run_login(cfg: dict[str, Any]) -> dict[str, Any]:
         try:
             ctx_kwargs: dict[str, Any] = {
                 "viewport": {"width": 1280, "height": 800},
-                "ignore_https_errors": bool(proxy),
+                "ignore_https_errors": bool(proxy or _insecure_tls_enabled()),
             }
             if proxy:
-                ctx_kwargs["proxy"] = {"server": proxy}
+                ctx_kwargs["proxy"] = _playwright_proxy_config(proxy)
             context = browser.new_context(**ctx_kwargs)
             page = context.new_page()
             page.set_default_timeout(timeout_ms)
@@ -354,7 +371,7 @@ def main() -> int:
         return 1
     res = run_login(cfg)
     print(json.dumps(res, ensure_ascii=False))
-    return 0 if res.get("ok") else 0
+    return 0 if res.get("ok") else 1
 
 
 if __name__ == "__main__":

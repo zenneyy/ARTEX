@@ -8,10 +8,12 @@ shared across all ARTEX Python scanners, fuzzers, and crawlers.
 """
 
 import ipaddress
+import json
 import os
 import random
 import re
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -24,24 +26,149 @@ DEFAULT_OPSEC_USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+_TRUE_SET = {"1", "true", "yes", "on"}
+_FALSE_SET = {"0", "false", "no", "off"}
 
-def default_user_agent() -> str:
-    ua = (os.environ.get("ARTEX_OPSEC_USER_AGENT") or "").strip()
+_BLOCK_MARKER_RE = re.compile(
+    r"(?i)(?:attention\s+required.*cloudflare|just\s+a\s+moment\.\.\.|cf-ray|"
+    r"access\s+denied.*akamai|request\s+blocked|bot\s+detection|"
+    r"verify\s+you\s+are\s+human|too\s+many\s+requests|rate[\s_-]*limit(?:ed|ing)?\s+exceeded)"
+)
+_BLOCK_HEADER_KEYS = ("cf-mitigated", "x-amzn-waf-action", "x-sucuri-block", "x-datadome", "x-waf-event")
+
+
+def snapshot_env() -> dict[str, str]:
+    """Take a single consistent snapshot of process environment variables."""
+    return dict(os.environ)
+
+
+def default_user_agent(env: dict[str, str] | None = None) -> str:
+    snap = os.environ if env is None else env
+    ua = (snap.get("ARTEX_OPSEC_USER_AGENT") or "").strip()
     return ua if ua else DEFAULT_OPSEC_USER_AGENT
 
 
-def stealth_config() -> dict:
-    mode = (os.environ.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
+def allow_internal_targets(env: dict[str, str] | None = None) -> bool:
+    snap = os.environ if env is None else env
+    return (
+        (snap.get("ARTEX_ALLOW_INTERNAL_TARGETS") or "").strip().lower() in _TRUE_SET
+        or (snap.get("ARTEX_ALLOW_PRIVATE_LAB") or "").strip().lower() in _TRUE_SET
+    )
+
+
+def strict_dns_enabled(env: dict[str, str] | None = None) -> bool:
+    snap = os.environ if env is None else env
+    return (snap.get("ARTEX_STRICT_DNS") or "").strip().lower() in _TRUE_SET
+
+
+def insecure_tls_enabled(env: dict[str, str] | None = None) -> bool:
+    snap = os.environ if env is None else env
+    return (snap.get("ARTEX_INSECURE_TLS") or "").strip().lower() in _TRUE_SET
+
+
+def timeout_scale(env: dict[str, str] | None = None) -> float:
+    snap = os.environ if env is None else env
+    raw = (snap.get("ARTEX_TIMEOUT_SCALE") or "").strip()
+    if not raw:
+        return 1.0
+    try:
+        return max(0.1, float(raw))
+    except Exception:
+        return 1.0
+
+
+def scale_timeout(base_timeout: float, env: dict[str, str] | None = None) -> float:
+    return max(0.1, float(base_timeout) * timeout_scale(env))
+
+
+def resolve_max_workers(default: int = 8, env: dict[str, str] | None = None) -> int:
+    snap = os.environ if env is None else env
+    raw = (snap.get("ARTEX_MAX_WORKERS") or "").strip()
+    if not raw:
+        return max(1, int(default))
+    try:
+        n = int(raw)
+        return n if n > 0 else max(1, int(default))
+    except Exception:
+        return max(1, int(default))
+
+
+def resolve_truncate_limit(default: int = 4096, env: dict[str, str] | None = None) -> int:
+    """Return truncation char limit; 0 explicitly means unlimited."""
+    snap = os.environ if env is None else env
+    raw = (snap.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if not raw:
+        return max(0, int(default))
+    try:
+        return max(0, int(raw))
+    except Exception:
+        return max(0, int(default))
+
+
+def truncate_text(text: str, default: int = 4096, env: dict[str, str] | None = None) -> str:
+    """Truncate text only when resolve_truncate_limit > 0 (0 = unlimited, never [:0])."""
+    if not text:
+        return text
+    lim = resolve_truncate_limit(default, env)
+    if lim <= 0 or len(text) <= lim:
+        return text
+    return text[:lim]
+
+
+def resolve_max_js_bytes(default: int = 0, env: dict[str, str] | None = None) -> int:
+    """Return max JS bundle byte budget; 0 means unlimited."""
+    snap = os.environ if env is None else env
+    raw = (snap.get("ARTEX_MAX_JS_BYTES") or "").strip()
+    if not raw:
+        return max(0, int(default))
+    try:
+        return max(0, int(raw))
+    except Exception:
+        return max(0, int(default))
+
+
+def resolve_crawler_limits(default_pages: int = 50, default_depth: int = 5, env: dict[str, str] | None = None) -> tuple[int, int]:
+    snap = os.environ if env is None else env
+    pages = default_pages
+    depth = default_depth
+    raw_p = (snap.get("ARTEX_CRAWLER_MAX_PAGES") or "").strip()
+    if raw_p:
+        try:
+            pages = max(0, int(raw_p))
+        except Exception:
+            pass
+    raw_d = (snap.get("ARTEX_CRAWLER_MAX_DEPTH") or "").strip()
+    if raw_d:
+        try:
+            depth = max(0, int(raw_d))
+        except Exception:
+            pass
+    return pages, depth
+
+
+def stealth_config(env: dict[str, str] | None = None) -> dict:
+    snap = os.environ if env is None else env
+    mode = (snap.get("ARTEX_STEALTH_MODE") or "off").strip().lower()
+
     def _int_env(k: str, dflt: int) -> int:
         try:
-            return int(os.environ.get(k) or dflt)
+            raw = snap.get(k)
+            return int(raw) if raw not in (None, "") else dflt
         except Exception:
             return dflt
+
     def _float_env(k: str, dflt: float) -> float:
         try:
-            return float(os.environ.get(k) or dflt)
+            raw = snap.get(k)
+            return float(raw) if raw not in (None, "") else dflt
         except Exception:
             return dflt
+
+    raw_ban = (snap.get("ARTEX_TARGET_BAN_GUARD") or "").strip().lower()
+    if raw_ban:
+        ban_guard = raw_ban not in _FALSE_SET
+    else:
+        ban_guard = (mode != "off") and (not allow_internal_targets(snap))
     return {
         "mode": mode,
         "max_concurrent": max(0, _int_env("ARTEX_STEALTH_MAX_CONCURRENT", 0)),
@@ -49,7 +176,7 @@ def stealth_config() -> dict:
         "jitter_pct": max(0, _int_env("ARTEX_STEALTH_JITTER_PCT", 0)),
         "backoff_min_ms": max(100, _int_env("ARTEX_STEALTH_BACKOFF_MIN_MS", 250)),
         "backoff_max_ms": max(500, _int_env("ARTEX_STEALTH_BACKOFF_MAX_MS", 10000)),
-        "ban_guard": (os.environ.get("ARTEX_TARGET_BAN_GUARD") or "1").strip() not in ("0", "false", "False"),
+        "ban_guard": ban_guard,
         "aimd_min_rps": max(0.05, _float_env("ARTEX_TARGET_AIMD_MIN_RPS", 0.5)),
         "pause_sec": max(1, _int_env("ARTEX_TARGET_PAUSE_SEC", 15)),
     }
@@ -57,11 +184,49 @@ def stealth_config() -> dict:
 
 _TARGET_GUARD_LOCK = threading.Lock()
 _TARGET_GUARD_STATE: dict[str, dict] = {}
+_HOST_RATE_LOCK = threading.Lock()
+_HOST_RATE_BUCKETS: dict[str, float] = {}
 
 
-def wait_target_guard(raw_url_or_host: str) -> None:
-    cfg = stealth_config()
-    host = (urlparse(raw_url_or_host).hostname if "://" in str(raw_url_or_host) else str(raw_url_or_host) or "").strip().lower()
+def _extract_host_key(raw_url_or_host: str) -> str:
+    s = str(raw_url_or_host or "").strip()
+    if "://" in s:
+        return (urlparse(s).hostname or "").strip().lower()
+    return s.strip("[]").lower()
+
+
+def _reserve_rate_slot(host: str, max_rps: float, jitter_pct: int = 0) -> float:
+    """Reserve next per-host timestamp slot; lock-free 0.0ms bypass when unlimited (max_rps <= 0)."""
+    if max_rps <= 0.0:
+        return 0.0
+    min_gap = 1.0 / max_rps
+    if jitter_pct > 0:
+        min_gap *= 1.0 + random.uniform(0.0, jitter_pct / 100.0)
+    bucket_key = host or "__global__"
+    with _HOST_RATE_LOCK:
+        now = time.monotonic()
+        last_ts = _HOST_RATE_BUCKETS.get(bucket_key, 0.0)
+        slot_ts = now if (last_ts <= 0.0 or now >= last_ts + min_gap) else (last_ts + min_gap)
+        _HOST_RATE_BUCKETS[bucket_key] = slot_ts
+        return max(0.0, slot_ts - now)
+
+
+def wait_target_guard(raw_url_or_host: str, profile: dict | None = None, env: dict[str, str] | None = None) -> None:
+    cfg = stealth_config(env)
+    prof_rps = 0.0
+    if profile:
+        try:
+            prof_rps = max(0.0, float(profile.get("max_rps") or profile.get("rps") or 0.0))
+        except Exception:
+            prof_rps = 0.0
+    pos_rps = [r for r in (cfg["max_rps"], prof_rps) if r > 0.0]
+    eff_rps = min(pos_rps) if pos_rps else 0.0
+
+    # Lock-free fast-path bypass when both ban_guard and rate pacing are disabled
+    if not cfg["ban_guard"] and eff_rps <= 0.0:
+        return
+
+    host = _extract_host_key(raw_url_or_host)
     wait_dur = 0.0
     if host and cfg["ban_guard"]:
         with _TARGET_GUARD_LOCK:
@@ -79,27 +244,49 @@ def wait_target_guard(raw_url_or_host: str) -> None:
                 st["last_ts"] = now + wait_dur
             else:
                 _TARGET_GUARD_STATE[host] = {"last_ts": now, "aimd_rps": 0.0, "pause_until": 0.0, "signals": 0}
-    if cfg["max_rps"] > 0:
-        min_gap = 1.0 / cfg["max_rps"]
-        if cfg["jitter_pct"] > 0:
-            j_factor = 1.0 + random.uniform(0.0, cfg["jitter_pct"] / 100.0)
-            min_gap *= j_factor
-        with _RATE_LOCK:
-            global _LAST_REQ_TS
-            now = time.monotonic()
-            w = min_gap - (now - _LAST_REQ_TS)
-            if w > wait_dur:
-                wait_dur = w
-            _LAST_REQ_TS = max(now, _LAST_REQ_TS + min_gap)
+    if eff_rps > 0.0:
+        jitter = cfg["jitter_pct"] if cfg["max_rps"] > 0.0 else 0
+        w = _reserve_rate_slot(host, eff_rps, jitter_pct=jitter)
+        if w > wait_dur:
+            wait_dur = w
     if wait_dur > 0:
         time.sleep(min(wait_dur, 30.0))
 
 
-def record_target_guard_signal(raw_url_or_host: str, status_code: int, retry_after_sec: float = 0.0) -> None:
-    cfg = stealth_config()
+def _has_block_headers(headers) -> bool:
+    if not headers:
+        return False
+    try:
+        for hk in headers.keys():
+            if str(hk).lower() in _BLOCK_HEADER_KEYS:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def record_target_guard_signal(
+    raw_url_or_host: str,
+    status_code: int,
+    retry_after_sec: float = 0.0,
+    body: str = "",
+    headers=None,
+    ban_on_403: bool = False,
+    env: dict[str, str] | None = None,
+) -> None:
+    cfg = stealth_config(env)
     if not cfg["ban_guard"]:
         return
-    host = (urlparse(raw_url_or_host).hostname if "://" in str(raw_url_or_host) else str(raw_url_or_host) or "").strip().lower()
+    is_block = (
+        status_code == 429
+        or retry_after_sec > 0
+        or _has_block_headers(headers)
+        or (bool(body) and bool(_BLOCK_MARKER_RE.search(body)))
+        or (ban_on_403 and status_code in (403, 406, 503))
+    )
+    if not is_block:
+        return
+    host = _extract_host_key(raw_url_or_host)
     if not host:
         return
     now = time.monotonic()
@@ -117,7 +304,7 @@ def record_target_guard_signal(raw_url_or_host: str, status_code: int, retry_aft
 
 
 def record_target_guard_success(raw_url_or_host: str) -> None:
-    host = (urlparse(raw_url_or_host).hostname if "://" in str(raw_url_or_host) else str(raw_url_or_host) or "").strip().lower()
+    host = _extract_host_key(raw_url_or_host)
     if not host:
         return
     with _TARGET_GUARD_LOCK:
@@ -132,21 +319,30 @@ def record_target_guard_success(raw_url_or_host: str) -> None:
 
 
 _ALLOWED_SCHEMES = {"http", "https", "ws", "wss", "ldap", "ldaps", "smb", "tcp", "udp"}
-_RATE_LOCK = threading.Lock()
-_LAST_REQ_TS = 0.0
 _META_HOSTS = {"metadata.google.internal", "metadata", "metadata.azure.internal"}
 _META_NET = ipaddress.IPv4Network("169.254.0.0/16")
 
-
-def allow_internal_targets() -> bool:
-    return (
-        os.environ.get("ARTEX_ALLOW_INTERNAL_TARGETS") == "1"
-        or os.environ.get("ARTEX_ALLOW_PRIVATE_LAB") == "1"
-    )
+_DNS_CACHE_TTL = 30.0
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: dict[str, tuple[float, list]] = {}
 
 
-def strict_dns_enabled() -> bool:
-    return os.environ.get("ARTEX_STRICT_DNS") == "1"
+def _cached_getaddrinfo(host: str) -> list:
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        ent = _DNS_CACHE.get(host)
+        if ent is not None and now < ent[0]:
+            return ent[1]
+    infos = socket.getaddrinfo(host, None)
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_CACHE) >= 2048:
+            expired = [k for k, (exp, _) in _DNS_CACHE.items() if now >= exp]
+            for k in expired:
+                del _DNS_CACHE[k]
+            if len(_DNS_CACHE) >= 2048:
+                _DNS_CACHE.clear()
+        _DNS_CACHE[host] = (now + _DNS_CACHE_TTL, infos)
+    return infos
 
 
 _NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
@@ -226,7 +422,12 @@ def _parse_noncanonical_ip(h: str):
     return None
 
 
-def _validate_host_resolved_ips(h: str, allow_internal: bool = False, skip_dns: bool = False) -> None:
+def _validate_host_resolved_ips(
+    h: str,
+    allow_internal: bool = False,
+    skip_dns: bool = False,
+    env: dict[str, str] | None = None,
+) -> list:
     h = h.rstrip(".")
     if not h:
         raise ValueError("SSRF Guard: empty target hostname")
@@ -238,75 +439,182 @@ def _validate_host_resolved_ips(h: str, allow_internal: bool = False, skip_dns: 
     if ip is not None:
         if _is_always_blocked_ip(ip) or (not allow_internal and is_disallowed_ip(ip)):
             raise ValueError(f"SSRF Guard: blocked non-public IP '{ip}'")
-        return
+        return [ip]
     if skip_dns:
-        return
+        return []
     try:
-        infos = socket.getaddrinfo(h, None)
+        infos = _cached_getaddrinfo(h)
     except OSError as exc:
-        if strict_dns_enabled():
+        if strict_dns_enabled(env):
             raise ValueError(f"SSRF Guard: DNS resolution failed for '{h}': {exc}") from exc
-        return
+        return []
+    resolved: list = []
     for info in infos:
         try:
-            ip = ipaddress.ip_address(info[4][0].split("%")[0])
+            rip = ipaddress.ip_address(info[4][0].split("%")[0])
         except ValueError:
             continue
-        if _is_always_blocked_ip(ip) or (not allow_internal and is_disallowed_ip(ip)):
-            raise ValueError(f"SSRF Guard: '{h}' resolved to disallowed IP '{ip}'")
+        if _is_always_blocked_ip(rip) or (not allow_internal and is_disallowed_ip(rip)):
+            raise ValueError(f"SSRF Guard: '{h}' resolved to disallowed IP '{rip}'")
+        resolved.append(rip)
+    return resolved
 
 
-def check_ssrf_host(host: str, allow_internal: bool | None = None, skip_dns: bool = False) -> None:
+def check_ssrf_host(
+    host: str,
+    allow_internal: bool | None = None,
+    skip_dns: bool = False,
+    env: dict[str, str] | None = None,
+) -> list:
     h = (host or "").strip().strip("[]").split("%")[0].lower()
-    use_internal = allow_internal_targets() if allow_internal is None else bool(allow_internal)
-    _validate_host_resolved_ips(h, allow_internal=use_internal, skip_dns=skip_dns)
+    use_internal = allow_internal_targets(env) if allow_internal is None else bool(allow_internal)
+    return _validate_host_resolved_ips(h, allow_internal=use_internal, skip_dns=skip_dns, env=env)
 
 
-def check_ssrf_url(raw_url: str, allowed_schemes: set[str] | None = None, allow_internal: bool | None = None, skip_dns: bool = False) -> str:
+def check_ssrf_url(
+    raw_url: str,
+    allowed_schemes: set[str] | None = None,
+    allow_internal: bool | None = None,
+    skip_dns: bool = False,
+    env: dict[str, str] | None = None,
+) -> str:
     parsed = urlparse((raw_url or "").strip())
     schemes = allowed_schemes or {"http", "https"}
     if parsed.scheme.lower() not in schemes:
         raise ValueError(f"SSRF Guard: scheme '{parsed.scheme}' not permitted")
     if not parsed.hostname:
         raise ValueError(f"SSRF Guard: missing host in URL '{raw_url}'")
-    check_ssrf_host(parsed.hostname, allow_internal=allow_internal, skip_dns=skip_dns)
+    check_ssrf_host(parsed.hostname, allow_internal=allow_internal, skip_dns=skip_dns, env=env)
     return raw_url
 
 
 _CONC_LOCK = threading.Lock()
 _CONC_SEMS: dict[int, threading.Semaphore] = {}
+_PROFILE_CACHE_LOCK = threading.Lock()
+_PROFILE_CACHE_KEY: tuple | None = None
+_PROFILE_CACHE_VAL: dict | None = None
+_PROFILE_ENV_KEYS = (
+    "ARTEX_PROGRAM_ALLOWED_HOSTS",
+    "ARTEX_PROGRAM_SCOPE",
+    "ARTEX_PROGRAM_DENIED_HOSTS",
+    "ARTEX_PROGRAM_EXCLUDED",
+    "ARTEX_PROGRAM_IN_SCOPE_PORTS",
+    "ARTEX_PROGRAM_IN_SCOPE_CIDRS",
+    "ARTEX_PROGRAM_DRY_RUN",
+    "ARTEX_PROGRAM_MAX_RPS",
+    "ARTEX_PROGRAM_MAX_CONCURRENT",
+    "ARTEX_PROGRAM_ALLOW_RACE",
+    "ARTEX_PROGRAM_SCANNERS_ALLOWED",
+    "ARTEX_PROGRAM_HANDLE",
+    "ARTEX_PROGRAM_PLATFORM",
+    "ARTEX_PROGRAM_WINDOW_START",
+    "ARTEX_PROGRAM_WINDOW_END",
+    "ARTEX_PROGRAM_TIMEZONE",
+    "ARTEX_PROGRAM_PROFILE_JSON",
+)
 
 
-def _env_program_profile() -> dict | None:
-    allowed = [x.strip() for x in os.environ.get("ARTEX_PROGRAM_ALLOWED_HOSTS", "").split(",") if x.strip()]
-    scope = [x.strip() for x in os.environ.get("ARTEX_PROGRAM_SCOPE", "").split(",") if x.strip()]
-    denied = [x.strip() for x in os.environ.get("ARTEX_PROGRAM_DENIED_HOSTS", "").split(",") if x.strip()]
-    excluded = [x.strip() for x in os.environ.get("ARTEX_PROGRAM_EXCLUDED", "").split(",") if x.strip()]
-    dry = os.environ.get("ARTEX_PROGRAM_DRY_RUN") == "1"
-    rps_raw = os.environ.get("ARTEX_PROGRAM_MAX_RPS", "").strip()
-    rps = float(rps_raw) if rps_raw else 0.0
-    conc_raw = os.environ.get("ARTEX_PROGRAM_MAX_CONCURRENT", "").strip()
-    max_conc = int(conc_raw) if conc_raw.isdigit() else 0
-    allow_race_raw = os.environ.get("ARTEX_PROGRAM_ALLOW_RACE", "").strip()
-    allow_race = None if allow_race_raw == "" else (allow_race_raw != "0" and allow_race_raw.lower() != "false")
-    scanners = [x.strip().lower() for x in os.environ.get("ARTEX_PROGRAM_SCANNERS_ALLOWED", "").split(",") if x.strip()]
-    handle = os.environ.get("ARTEX_PROGRAM_HANDLE", "").strip()
-    platform = os.environ.get("ARTEX_PROGRAM_PLATFORM", "").strip()
-    win_start = os.environ.get("ARTEX_PROGRAM_WINDOW_START", "").strip()
-    win_end = os.environ.get("ARTEX_PROGRAM_WINDOW_END", "").strip()
-    win_tz = os.environ.get("ARTEX_PROGRAM_TIMEZONE", "").strip()
+def _env_program_profile(env: dict[str, str] | None = None) -> dict | None:
+    global _PROFILE_CACHE_KEY, _PROFILE_CACHE_VAL
+    snap = os.environ if env is None else env
+    cache_key = tuple(snap.get(k, "") for k in _PROFILE_ENV_KEYS)
+    with _PROFILE_CACHE_LOCK:
+        if _PROFILE_CACHE_KEY == cache_key:
+            return _PROFILE_CACHE_VAL
+
+    prof_json = (snap.get("ARTEX_PROGRAM_PROFILE_JSON") or "").strip()
+    base_json: dict = {}
+    if prof_json:
+        try:
+            loaded = json.loads(prof_json)
+            if isinstance(loaded, dict):
+                base_json = loaded
+        except Exception:
+            base_json = {}
+
+    allowed = [x.strip() for x in (snap.get("ARTEX_PROGRAM_ALLOWED_HOSTS") or "").split(",") if x.strip()]
+    if not allowed and isinstance(base_json.get("in_scope"), list):
+        allowed = [str(x).strip() for x in base_json["in_scope"] if str(x).strip()]
+    scope = [x.strip() for x in (snap.get("ARTEX_PROGRAM_SCOPE") or "").split(",") if x.strip()]
+    denied = [x.strip() for x in (snap.get("ARTEX_PROGRAM_DENIED_HOSTS") or "").split(",") if x.strip()]
+    if not denied and isinstance(base_json.get("out_of_scope"), list):
+        denied = [str(x).strip() for x in base_json["out_of_scope"] if str(x).strip()]
+    excluded = [x.strip() for x in (snap.get("ARTEX_PROGRAM_EXCLUDED") or "").split(",") if x.strip()]
+    if not excluded and isinstance(base_json.get("excluded"), list):
+        excluded = [str(x).strip() for x in base_json["excluded"] if str(x).strip()]
+
+    in_scope_ports: list[int] = []
+    raw_ports = (snap.get("ARTEX_PROGRAM_IN_SCOPE_PORTS") or "").strip()
+    port_items = [x.strip() for x in raw_ports.split(",") if x.strip()] if raw_ports else (base_json.get("in_scope_ports") or [])
+    for p_item in port_items:
+        try:
+            pi = int(p_item)
+            if 1 <= pi <= 65535 and pi not in in_scope_ports:
+                in_scope_ports.append(pi)
+        except Exception:
+            pass
+
+    in_scope_cidrs = [x.strip() for x in (snap.get("ARTEX_PROGRAM_IN_SCOPE_CIDRS") or "").split(",") if x.strip()]
+    if not in_scope_cidrs and isinstance(base_json.get("in_scope_cidrs"), list):
+        in_scope_cidrs = [str(x).strip() for x in base_json["in_scope_cidrs"] if str(x).strip()]
+
+    dry = (snap.get("ARTEX_PROGRAM_DRY_RUN") == "1") or bool(base_json.get("dry_run"))
+    rps_raw = (snap.get("ARTEX_PROGRAM_MAX_RPS") or "").strip()
+    try:
+        rps = float(rps_raw) if rps_raw else float(base_json.get("rps") or 0.0)
+    except Exception:
+        rps = 0.0
+    conc_raw = (snap.get("ARTEX_PROGRAM_MAX_CONCURRENT") or "").strip()
+    try:
+        max_conc = int(conc_raw) if conc_raw.isdigit() else int(base_json.get("max_concurrent") or 0)
+    except Exception:
+        max_conc = 0
+    allow_race_raw = (snap.get("ARTEX_PROGRAM_ALLOW_RACE") or "").strip()
+    if allow_race_raw != "":
+        allow_race = allow_race_raw != "0" and allow_race_raw.lower() != "false"
+    elif "allow_race" in base_json:
+        allow_race = bool(base_json.get("allow_race"))
+    else:
+        allow_race = None
+    scanners = [x.strip().lower() for x in (snap.get("ARTEX_PROGRAM_SCANNERS_ALLOWED") or "").split(",") if x.strip()]
+    if not scanners and isinstance(base_json.get("scanners_allowed"), list):
+        scanners = [str(x).strip().lower() for x in base_json["scanners_allowed"] if str(x).strip()]
+    handle = (snap.get("ARTEX_PROGRAM_HANDLE") or str(base_json.get("handle") or "")).strip()
+    platform = (snap.get("ARTEX_PROGRAM_PLATFORM") or str(base_json.get("platform") or "")).strip()
+    win_start = (snap.get("ARTEX_PROGRAM_WINDOW_START") or str(base_json.get("window_start") or "")).strip()
+    win_end = (snap.get("ARTEX_PROGRAM_WINDOW_END") or str(base_json.get("window_end") or "")).strip()
+    win_tz = (snap.get("ARTEX_PROGRAM_TIMEZONE") or str(base_json.get("timezone") or "")).strip()
+
     if (
-        not allowed and not scope and not denied and not excluded and not dry and rps <= 0
-        and max_conc <= 0 and allow_race is None and not scanners and not handle and not platform
-        and not (win_start and win_end)
+        not allowed and not scope and not denied and not excluded
+        and not in_scope_ports and not in_scope_cidrs
+        and not dry and rps <= 0 and max_conc <= 0 and allow_race is None
+        and not scanners and not handle and not platform and not win_start and not win_end
     ):
-        return None
-    return {
-        "allowed_hosts": allowed, "scope": scope, "denied_hosts": denied, "excluded": excluded,
-        "dry_run": dry, "max_rps": rps, "max_concurrent": max_conc,
-        "allow_race": allow_race, "scanners_allowed": scanners, "handle": handle, "platform": platform,
-        "window_start": win_start, "window_end": win_end, "timezone": win_tz,
-    }
+        prof = None
+    else:
+        prof = {
+            "allowed_hosts": allowed,
+            "scope": scope,
+            "denied_hosts": denied,
+            "excluded": excluded,
+            "in_scope_ports": in_scope_ports,
+            "in_scope_cidrs": in_scope_cidrs,
+            "dry_run": dry,
+            "max_rps": rps,
+            "max_concurrent": max_conc,
+            "allow_race": allow_race,
+            "scanners_allowed": scanners,
+            "handle": handle,
+            "platform": platform,
+            "window_start": win_start,
+            "window_end": win_end,
+            "timezone": win_tz,
+        }
+    with _PROFILE_CACHE_LOCK:
+        _PROFILE_CACHE_KEY = cache_key
+        _PROFILE_CACHE_VAL = prof
+    return prof
 
 
 def _host_matches(host: str, pattern: str) -> bool:
@@ -321,31 +629,45 @@ def _host_matches(host: str, pattern: str) -> bool:
     return h == p
 
 
+_HHMM_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*$")
+
+
 def _check_time_window(start_hhmm: str, end_hhmm: str, tz_name: str = "") -> None:
-    if not start_hhmm or not end_hhmm:
+    s_raw = (start_hhmm or "").strip()
+    e_raw = (end_hhmm or "").strip()
+    if not s_raw and not e_raw:
         return
-    try:
-        sh, sm = (int(x) for x in start_hhmm.split(":", 1))
-        eh, em = (int(x) for x in end_hhmm.split(":", 1))
-    except Exception:
-        return
+    if not s_raw or not e_raw:
+        raise ValueError(f"ProgramProfile incomplete test window ({s_raw!r}-{e_raw!r}); failing closed")
+    ms = _HHMM_RE.match(s_raw)
+    me = _HHMM_RE.match(e_raw)
+    if not ms or not me:
+        raise ValueError(f"ProgramProfile invalid test window '{s_raw}-{e_raw}'; failing closed")
+    sh, sm = int(ms.group(1)), int(ms.group(2))
+    eh, em = int(me.group(1)), int(me.group(2))
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        raise ValueError(f"ProgramProfile out-of-range test window '{s_raw}-{e_raw}'; failing closed")
     import datetime
-    now_dt = datetime.datetime.now()
-    if tz_name:
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
+        now_dt = datetime.datetime.now()
+    elif tz_clean.upper() in ("UTC", "GMT", "Z", "ETC/UTC", "ETC/GMT"):
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+    else:
         try:
             from zoneinfo import ZoneInfo
-            now_dt = datetime.datetime.now(ZoneInfo(tz_name))
+            now_dt = datetime.datetime.now(ZoneInfo(tz_clean))
         except Exception as exc:
-            # Windows without tzdata: support UTC/GMT±N offsets before falling back to UTC.
-            m = re.fullmatch(r"(?i)(?:utc|gmt)\s*([+-]\d{1,2})(?::?(\d{2}))?", tz_name.strip())
+            m = re.fullmatch(r"(?i)(?:utc|gmt)\s*([+-]\d{1,2})(?::?(\d{2}))?", tz_clean)
             if m:
                 hrs = int(m.group(1))
                 mins = int(m.group(2) or 0) * (-1 if hrs < 0 else 1)
+                if not (-23 <= hrs <= 23 and -59 <= mins <= 59):
+                    raise ValueError(f"ProgramProfile invalid UTC offset timezone '{tz_clean}'; failing closed") from exc
                 tz = datetime.timezone(datetime.timedelta(hours=hrs, minutes=mins))
                 now_dt = datetime.datetime.now(tz)
             else:
-                sys.stderr.write(f"[artex_guard] timezone '{tz_name}' unavailable ({exc}); enforcing window in UTC\n")
-                now_dt = datetime.datetime.now(datetime.timezone.utc)
+                raise ValueError(f"ProgramProfile timezone '{tz_clean}' unavailable ({exc}); failing closed") from exc
     cur = now_dt.hour * 60 + now_dt.minute
     s_min = sh * 60 + sm
     e_min = eh * 60 + em
@@ -353,7 +675,22 @@ def _check_time_window(start_hhmm: str, end_hhmm: str, tz_name: str = "") -> Non
         return
     allowed = (s_min <= cur < e_min) if s_min < e_min else (cur >= s_min or cur < e_min)
     if not allowed:
-        raise ValueError(f"ProgramProfile test window {start_hhmm}-{end_hhmm} ({tz_name or 'local'}) blocks request")
+        raise ValueError(f"ProgramProfile test window {s_raw}-{e_raw} ({tz_clean or 'local'}) blocks request")
+
+
+def _excluded_path_match(exs: str, url_path: str, url_pq: str) -> bool:
+    if exs.startswith("/"):
+        if exs.endswith("/"):
+            return exs in url_path or url_path == exs.rstrip("/")
+        return (
+            url_path == exs
+            or url_path.startswith(exs + "/")
+            or (exs + "/") in url_path
+            or url_path.endswith(exs)
+        )
+    if len(exs) >= 4 and not exs.startswith("*."):
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(exs)}(?![a-z0-9])", url_pq))
+    return False
 
 
 def enforce_program_profile(
@@ -365,10 +702,12 @@ def enforce_program_profile(
     skip_dns: bool = False,
     is_race: bool = False,
     scanner_name: str = "",
+    apply_rate_limit: bool = True,
+    env: dict[str, str] | None = None,
 ) -> None:
-    global _LAST_REQ_TS
-    check_ssrf_url(raw_url, allowed_schemes=allowed_schemes, allow_internal=allow_internal, skip_dns=skip_dns)
-    eff_profile = profile if profile is not None else _env_program_profile()
+    snap = snapshot_env() if env is None else env
+    check_ssrf_url(raw_url, allowed_schemes=allowed_schemes, allow_internal=allow_internal, skip_dns=skip_dns, env=snap)
+    eff_profile = profile if profile is not None else _env_program_profile(snap)
     if not eff_profile:
         return
     if is_race and eff_profile.get("allow_race") is False:
@@ -377,59 +716,123 @@ def enforce_program_profile(
     if scanner_name and sc_allowed and "*" not in sc_allowed and scanner_name.strip().lower() not in sc_allowed:
         raise ValueError(f"ProgramProfile scanners_allowed {sc_allowed} blocks scanner '{scanner_name}'")
     _check_time_window(str(eff_profile.get("window_start") or ""), str(eff_profile.get("window_end") or ""), str(eff_profile.get("timezone") or ""))
-    host = (urlparse(raw_url).hostname or "").lower().rstrip(".")
+    parsed_url = urlparse((raw_url or "").strip())
+    scheme = parsed_url.scheme.lower()
+    host = (parsed_url.hostname or "").lower().rstrip(".")
     host_ip = _parse_noncanonical_ip(host)
-    low_url = raw_url.lower()
+    url_path = (parsed_url.path or "/").lower()
+    url_pq = url_path + (("?" + parsed_url.query.lower()) if parsed_url.query else "")
     if eff_profile.get("dry_run") and method.upper() not in ("GET", "HEAD", "OPTIONS", "TRACE"):
         raise ValueError(f"ProgramProfile dry_run blocks state-changing method {method}")
+
+    in_scope_ports = eff_profile.get("in_scope_ports") or []
+    if in_scope_ports:
+        allowed_ports = set()
+        for p_val in in_scope_ports:
+            try:
+                pi = int(p_val)
+                if 1 <= pi <= 65535:
+                    allowed_ports.add(pi)
+            except Exception:
+                pass
+        if allowed_ports:
+            req_port = parsed_url.port
+            if req_port is None:
+                if scheme in ("https", "wss", "ldaps"):
+                    req_port = 443 if scheme in ("https", "wss") else 636
+                elif scheme in ("http", "ws"):
+                    req_port = 80
+            if req_port not in allowed_ports:
+                raise ValueError(f"ProgramProfile in_scope_ports {sorted(allowed_ports)} blocks port {req_port}")
+
     for ex in (eff_profile.get("excluded") or []):
         exs = str(ex).strip().lower()
         if not exs:
             continue
-        if "/" in exs and host_ip is not None:
+        if "/" in exs and not exs.startswith("/") and host_ip is not None:
             try:
                 if host_ip in ipaddress.ip_network(exs, strict=False):
                     raise ValueError(f"ProgramProfile excluded CIDR '{ex}' blocks URL '{raw_url}'")
             except ValueError as ve:
                 if "ProgramProfile" in str(ve):
                     raise
-        if _host_matches(host, exs) or (len(exs) >= 2 and exs in low_url):
+        if _host_matches(host, exs) or _excluded_path_match(exs, url_path, url_pq):
             raise ValueError(f"ProgramProfile excluded rule '{ex}' blocks URL '{raw_url}'")
+
     canon_host = str(host_ip) if host_ip is not None else host
     for denied in (eff_profile.get("denied_hosts") or eff_profile.get("out_of_scope") or []):
         d = str(denied).strip().lower()
         if d and (_host_matches(host, d) or _host_matches(canon_host, d)):
             raise ValueError(f"ProgramProfile denied host '{host}' matching '{d}'")
+
     scope_list = [str(a).strip().lower() for a in (eff_profile.get("scope") or []) if str(a).strip()]
     allowed = [str(a).strip().lower() for a in (eff_profile.get("allowed_hosts") or eff_profile.get("in_scope") or []) if str(a).strip()]
     eff_allowed = allowed or scope_list
     if eff_allowed and "*" not in eff_allowed:
         if not any(_host_matches(host, a) or _host_matches(canon_host, a) for a in eff_allowed):
             raise ValueError(f"ProgramProfile host '{host}' is not in allowed scope {eff_allowed}")
-    rps = float(eff_profile.get("max_rps") or eff_profile.get("rps") or 0)
-    if rps > 0:
-        min_gap = 1.0 / rps
-        with _RATE_LOCK:
-            now = time.monotonic()
-            wait = min_gap - (now - _LAST_REQ_TS)
+
+    raw_cidrs = eff_profile.get("in_scope_cidrs") or []
+    if raw_cidrs:
+        cidr_nets = []
+        for c in raw_cidrs:
+            try:
+                cidr_nets.append(ipaddress.ip_network(str(c).strip(), strict=False))
+            except Exception:
+                pass
+        if cidr_nets:
+            if host_ip is not None:
+                if not any(host_ip in net for net in cidr_nets):
+                    raise ValueError(f"ProgramProfile in_scope_cidrs blocks IP '{host_ip}'")
+            elif not skip_dns:
+                resolved_ips: list = []
+                try:
+                    for info in _cached_getaddrinfo(host):
+                        try:
+                            resolved_ips.append(ipaddress.ip_address(info[4][0].split("%")[0]))
+                        except ValueError:
+                            continue
+                except OSError:
+                    resolved_ips = []
+                if resolved_ips:
+                    if not all(any(rip in net for net in cidr_nets) for rip in resolved_ips):
+                        raise ValueError(f"ProgramProfile in_scope_cidrs blocks resolved IP for '{host}'")
+                elif not eff_allowed:
+                    raise ValueError(f"ProgramProfile in_scope_cidrs cannot verify unresolved host '{host}'")
+            elif not eff_allowed:
+                raise ValueError(f"ProgramProfile in_scope_cidrs requires IP or allowed_hosts match for '{host}'")
+
+    if apply_rate_limit:
+        rps = float(eff_profile.get("max_rps") or eff_profile.get("rps") or 0)
+        if rps > 0:
+            wait = _reserve_rate_slot(host, rps)
             if wait > 0:
-                time.sleep(wait)
-            _LAST_REQ_TS = time.monotonic()
+                time.sleep(min(wait, 30.0))
 
 
 class ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Validates every HTTP redirect destination against SSRF & internal IP policy."""
 
-    def __init__(self, profile: dict | None = None, allow_internal: bool | None = None, skip_dns: bool = False):
+    def __init__(
+        self,
+        profile: dict | None = None,
+        allow_internal: bool | None = None,
+        skip_dns: bool = False,
+        strip_cross_origin_headers: bool | None = None,
+    ):
         super().__init__()
         self._profile = profile
         self._allow_internal = allow_internal
         self._skip_dns = bool(skip_dns)
+        if strip_cross_origin_headers is None:
+            self._strip_cross_origin = (os.environ.get("ARTEX_STRIP_CROSS_ORIGIN_HEADERS") or "").strip().lower() in _TRUE_SET
+        else:
+            self._strip_cross_origin = bool(strip_cross_origin_headers)
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         enforce_program_profile(newurl, method=req.get_method(), profile=self._profile, allow_internal=self._allow_internal, skip_dns=self._skip_dns)
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new_req is not None:
+        if new_req is not None and self._strip_cross_origin:
             old_p = urlparse(getattr(req, "full_url", "") or "")
             new_p = urlparse(getattr(new_req, "full_url", "") or "")
             cross_origin = (
@@ -453,42 +856,66 @@ def guarded_urlopen(
     allow_internal: bool | None = None,
     skip_dns: bool | None = None,
     proxy: str = "",
+    ban_on_403: bool = False,
+    strip_cross_origin_headers: bool | None = None,
 ):
+    snap = snapshot_env()
     target_url = req_or_url.full_url if hasattr(req_or_url, "full_url") else str(req_or_url)
     eff_method = method or (req_or_url.get_method() if hasattr(req_or_url, "get_method") else "GET")
-    eff_profile = profile if profile is not None else _env_program_profile()
+    eff_profile = profile if profile is not None else _env_program_profile(snap)
     eff_proxy = (proxy or "").strip()
     eff_skip_dns = False if skip_dns is None else bool(skip_dns)
-    enforce_program_profile(target_url, method=eff_method, profile=eff_profile, allow_internal=allow_internal, skip_dns=eff_skip_dns)
-    wait_target_guard(target_url)
+    eff_timeout = scale_timeout(timeout, snap)
+    enforce_program_profile(
+        target_url,
+        method=eff_method,
+        profile=eff_profile,
+        allow_internal=allow_internal,
+        skip_dns=eff_skip_dns,
+        apply_rate_limit=False,
+        env=snap,
+    )
+    wait_target_guard(target_url, profile=eff_profile, env=snap)
     if hasattr(req_or_url, "has_header") and hasattr(req_or_url, "add_header"):
         if not req_or_url.has_header("User-Agent"):
-            req_or_url.add_header("User-Agent", default_user_agent())
-        acc_lang = (os.environ.get("ARTEX_OPSEC_ACCEPT_LANGUAGE") or "").strip()
+            req_or_url.add_header("User-Agent", default_user_agent(snap))
+        acc_lang = (snap.get("ARTEX_OPSEC_ACCEPT_LANGUAGE") or "").strip()
         if acc_lang and not req_or_url.has_header("Accept-Language"):
             req_or_url.add_header("Accept-Language", acc_lang)
     if eff_profile and eff_profile.get("handle") and hasattr(req_or_url, "add_header"):
         if not req_or_url.has_header("X-bug-bounty") and not req_or_url.has_header("X-Bug-Bounty"):
             req_or_url.add_header("X-Bug-Bounty", str(eff_profile["handle"]))
-    handlers = [ScopedRedirectHandler(profile=eff_profile, allow_internal=allow_internal, skip_dns=eff_skip_dns)]
+    handlers = [
+        ScopedRedirectHandler(
+            profile=eff_profile,
+            allow_internal=allow_internal,
+            skip_dns=eff_skip_dns,
+            strip_cross_origin_headers=strip_cross_origin_headers,
+        )
+    ]
     if eff_proxy:
         handlers.append(urllib.request.ProxyHandler({"http": eff_proxy, "https": eff_proxy}))
     if context is not None:
         handlers.append(urllib.request.HTTPSHandler(context=context))
+    elif insecure_tls_enabled(snap):
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        handlers.append(urllib.request.HTTPSHandler(context=ctx))
     opener = urllib.request.build_opener(*handlers)
-    cfg = stealth_config()
+    cfg = stealth_config(snap)
     prof_conc = int((eff_profile or {}).get("max_concurrent") or 0)
     st_conc = int(cfg["max_concurrent"] or 0)
     max_conc = prof_conc if st_conc <= 0 else (st_conc if prof_conc <= 0 else min(prof_conc, st_conc))
 
     def _do_open():
         try:
-            resp = opener.open(req_or_url, timeout=timeout)
+            resp = opener.open(req_or_url, timeout=eff_timeout)
             code = getattr(resp, "status", 200) or 200
             if 200 <= code < 300:
                 record_target_guard_success(target_url)
             elif code in (403, 406, 429, 503):
-                record_target_guard_signal(target_url, code)
+                record_target_guard_signal(target_url, code, headers=getattr(resp, "headers", None), ban_on_403=ban_on_403, env=snap)
             return resp
         except urllib.error.HTTPError as he:
             if he.code in (403, 406, 429, 503):
@@ -499,7 +926,7 @@ def guarded_urlopen(
                         ra = float(ra_raw)
                 except Exception:
                     pass
-                record_target_guard_signal(target_url, he.code, ra)
+                record_target_guard_signal(target_url, he.code, ra, headers=getattr(he, "headers", None), ban_on_403=ban_on_403, env=snap)
             raise
 
     if max_conc > 0:
@@ -514,8 +941,9 @@ def guarded_urlopen(
 
 
 def guarded_create_connection(host: str, port: int, timeout: float = 5.0, scheme: str = "tcp", allow_internal: bool | None = None):
-    enforce_program_profile(f"{scheme}://{host}:{int(port)}/", method="GET", allowed_schemes={scheme, "tcp", "udp", "ldap", "ldaps", "smb", "http", "https"}, allow_internal=allow_internal)
-    return socket.create_connection((host, int(port)), timeout=timeout)
+    snap = snapshot_env()
+    enforce_program_profile(f"{scheme}://{host}:{int(port)}/", method="GET", allowed_schemes={scheme, "tcp", "udp", "ldap", "ldaps", "smb", "http", "https"}, allow_internal=allow_internal, env=snap)
+    return socket.create_connection((host, int(port)), timeout=scale_timeout(timeout, snap))
 
 
 def safe_urlopen(
@@ -527,6 +955,8 @@ def safe_urlopen(
     profile: dict | None = None,
     skip_dns: bool | None = None,
     proxy: str = "",
+    ban_on_403: bool = False,
+    strip_cross_origin_headers: bool | None = None,
 ):
     return guarded_urlopen(
         req_or_url,
@@ -537,4 +967,6 @@ def safe_urlopen(
         allow_internal=allow_internal,
         skip_dns=skip_dns,
         proxy=proxy,
+        ban_on_403=ban_on_403,
+        strip_cross_origin_headers=strip_cross_origin_headers,
     )

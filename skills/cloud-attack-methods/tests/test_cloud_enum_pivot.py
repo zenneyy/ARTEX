@@ -1,7 +1,10 @@
 import importlib.util
 import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import pytest
 
 SCRIPT_PATH = Path(__file__).resolve().parents[1] / "scripts" / "cloud_enum_pivot.py"
 spec = importlib.util.spec_from_file_location("cloud_enum_pivot", SCRIPT_PATH)
@@ -60,22 +63,52 @@ def test_imds_v1_to_v2_closed_loop_fallback(monkeypatch):
         srv.server_close()
 
 
-def test_analyze_iam_bundle_detects_wildcard_and_privesc_edges():
+def test_analyze_iam_bundle_detects_wildcard_federated_and_privesc_edges():
     doc = {
-        "roles": [{
-            "RoleName": "WeakAdminRole",
-            "AssumeRolePolicyDocument": {
-                "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRole"}]
+        "roles": [
+            {
+                "RoleName": "WeakAdminRole",
+                "AssumeRolePolicyDocument": {
+                    "Statement": [{"Effect": "Allow", "Principal": "*", "Action": "sts:AssumeRole"}]
+                },
             },
-        }],
+            {
+                "RoleName": "BroadGitHubOIDCRole",
+                "AssumeRolePolicyDocument": {
+                    "Statement": [{
+                        "Effect": "Allow",
+                        "Principal": {"Federated": "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com"},
+                        "Action": "sts:AssumeRoleWithWebIdentity",
+                        "Condition": {"StringLike": {"token.actions.githubusercontent.com:sub": "repo:org/*"}},
+                    }]
+                },
+            },
+        ],
         "policies": [{
-            "PolicyName": "PassRoleAll",
+            "PolicyName": "PassRoleAndTrust",
             "Document": {
-                "Statement": [{"Effect": "Allow", "Action": ["iam:PassRole", "sts:AssumeRole"], "Resource": "*"}]
+                "Statement": [{"Effect": "Allow", "Action": ["iam:PassRole", "iam:UpdateAssumeRolePolicy"], "Resource": "*"}]
             },
         }],
     }
     res = mod.analyze_iam_bundle(doc)
     types = {f["type"] for f in res["findings"]}
     assert "wildcard_trust_policy_no_condition" in types
+    assert "federated_trust_policy_weak_condition" in types
     assert "iam_privesc_permission_wildcard" in types
+
+
+def test_aws_partition_endpoints_and_imds_opt_in_gate(monkeypatch):
+    gov = mod._aws_endpoints("us-gov-west-1")
+    assert gov["partition"] == "aws-us-gov"
+    assert gov["iam"] == "https://iam.us-gov.amazonaws.com"
+    cn = mod._aws_endpoints("cn-north-1")
+    assert cn["partition"] == "aws-cn"
+    assert cn["sts"].endswith(".amazonaws.com.cn")
+
+    monkeypatch.delenv("ARTEX_ALLOW_INTERNAL_TARGETS", raising=False)
+    monkeypatch.delenv("ARTEX_ALLOW_PRIVATE_LAB", raising=False)
+    monkeypatch.delenv("ARTEX_ALLOW_IMDS", raising=False)
+    req = urllib.request.Request("http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(ValueError, match="IMDS Guard"):
+        mod._imds_urlopen(req, allow_imds_opt_in=False)

@@ -591,15 +591,94 @@ def _proto_wire_type(ftype: str) -> str:
     return "bytes"
 
 
+def _iter_proto_blocks(text: str, keyword: str) -> list[tuple[str, str]]:
+    """Extract top-level and nested `<keyword> <Name> { ... }` blocks respecting nested braces."""
+    blocks: list[tuple[str, str]] = []
+    rx = re.compile(rf"\b{keyword}\s+([A-Za-z0-9_]+)\s*\{{")
+    n = len(text)
+    for m in rx.finditer(text):
+        name = m.group(1)
+        pos = m.end()
+        depth = 1
+        in_str = None
+        while pos < n and depth > 0:
+            ch = text[pos]
+            if in_str:
+                if ch == "\\" and pos + 1 < n:
+                    pos += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+            else:
+                if ch in ('"', "'"):
+                    in_str = ch
+                elif ch == "/" and pos + 1 < n and text[pos + 1] == "/":
+                    nl = text.find("\n", pos)
+                    pos = nl if nl != -1 else n
+                    continue
+                elif ch == "/" and pos + 1 < n and text[pos + 1] == "*":
+                    end_c = text.find("*/", pos + 2)
+                    pos = (end_c + 2) if end_c != -1 else n
+                    continue
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        blocks.append((name, text[m.end():pos]))
+                        break
+            pos += 1
+    return blocks
+
+
+def _strip_nested_braces(body: str) -> str:
+    """Return text at brace depth 0 (strips nested message/oneof/enum/option sub-blocks cleanly)."""
+    out = []
+    depth = 0
+    in_str = None
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if in_str:
+            if depth == 0:
+                out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                if depth == 0:
+                    out.append(body[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+                if depth == 0:
+                    out.append(ch)
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _extract_proto(proto_text: str) -> list[dict]:
-    """Parse .proto gRPC service/rpc/message definitions with wire-type field numbers."""
+    """Parse .proto gRPC service/rpc/message definitions (including nested blocks & oneofs)."""
     pkg_m = re.search(r"^\s*package\s+([A-Za-z0-9_.]+)\s*;", proto_text, re.M)
     pkg = pkg_m.group(1) if pkg_m else ""
     msgs: dict[str, list[dict]] = {}
-    for mm in re.finditer(r"message\s+([A-Za-z0-9_]+)\s*\{([^}]*)\}", proto_text, re.S):
-        mname = mm.group(1)
+    for mname, mbody in _iter_proto_blocks(proto_text, "message"):
         fields = []
-        for fm in re.finditer(r"(?:repeated|optional|required)?\s*([A-Za-z0-9_.]+)\s+([A-Za-z0-9_]+)\s*=\s*(\d+)", mm.group(2)):
+        # Extract fields at message level plus inside oneof blocks (excluding nested message/enum blocks)
+        cleaned = mbody
+        for _, sub_m in _iter_proto_blocks(mbody, "message"):
+            cleaned = cleaned.replace(sub_m, "")
+        for _, sub_e in _iter_proto_blocks(mbody, "enum"):
+            cleaned = cleaned.replace(sub_e, "")
+        for fm in re.finditer(r"(?:repeated|optional|required)?\s*(map<[^;>]+>|[A-Za-z0-9_.]+)\s+([A-Za-z0-9_]+)\s*=\s*(\d+)", cleaned):
             ft, fn, fnum = fm.group(1), fm.group(2), int(fm.group(3))
             wt = _proto_wire_type(ft)
             dv: object = 1 if wt in ("varint", "fixed32", "fixed64") and ft != "bool" else (True if ft == "bool" else "artex_grpc")
@@ -610,10 +689,10 @@ def _extract_proto(proto_text: str) -> list[dict]:
         msgs[mname] = fields
 
     endpoints: list[dict] = []
-    for sm in re.finditer(r"service\s+([A-Za-z0-9_]+)\s*\{([^}]*)\}", proto_text, re.S):
-        svc = sm.group(1)
+    for svc, svc_body in _iter_proto_blocks(proto_text, "service"):
         fq_svc = f"{pkg}.{svc}" if pkg else svc
-        for rm in re.finditer(r"rpc\s+([A-Za-z0-9_]+)\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*returns\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)", sm.group(2)):
+        svc_top = _strip_nested_braces(svc_body)
+        for rm in re.finditer(r"rpc\s+([A-Za-z0-9_]+)\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)\s*returns\s*\(\s*(?:stream\s+)?([A-Za-z0-9_.]+)\s*\)", svc_top):
             mname, req_t, _ = rm.group(1), rm.group(2).split(".")[-1], rm.group(3)
             flds = msgs.get(req_t, [])
             body_tpl = {f["name"]: f["default"] for f in flds}
@@ -649,28 +728,44 @@ def _pb_read_varint(buf: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("truncated protobuf varint")
 
 
-def _pb_parse_fields(buf: bytes) -> list[tuple[int, int, object]]:
+def _pb_parse_fields(buf: bytes, pos: int = 0, end_group_fnum: int | None = None) -> tuple[list[tuple[int, int, object]], int] | list[tuple[int, int, object]]:
     out = []
-    pos = 0
-    while pos < len(buf):
+    top_level = end_group_fnum is None
+    n = len(buf)
+    while pos < n:
         tag, pos = _pb_read_varint(buf, pos)
         fnum, wtype = tag >> 3, tag & 0x7
         if wtype == 0:
             val, pos = _pb_read_varint(buf, pos)
             out.append((fnum, wtype, val))
         elif wtype == 1:
+            if pos + 8 > n:
+                break
             out.append((fnum, wtype, buf[pos:pos + 8]))
             pos += 8
         elif wtype == 2:
             ln, pos = _pb_read_varint(buf, pos)
+            if ln < 0 or pos + ln > n:
+                break
             out.append((fnum, wtype, buf[pos:pos + ln]))
             pos += ln
+        elif wtype == 3:
+            # Proto2 start-group: recursively consume until matching end-group (wire type 4)
+            group_fields, pos = _pb_parse_fields(buf, pos, end_group_fnum=fnum)
+            out.append((fnum, wtype, group_fields))
+        elif wtype == 4:
+            if end_group_fnum is not None and fnum == end_group_fnum:
+                return out, pos
+            if end_group_fnum is not None:
+                return out, pos
         elif wtype == 5:
+            if pos + 4 > n:
+                break
             out.append((fnum, wtype, buf[pos:pos + 4]))
             pos += 4
         else:
             break
-    return out
+    return out if top_level else (out, pos)
 
 
 _PB_FIELD_TYPES = {
@@ -775,8 +870,16 @@ def parse_contract_input(raw_text: str):
             return json.loads(txt)
         except Exception:
             pass
-    if txt.startswith("<") and ("definitions" in txt.lower() or "wsdl:" in txt.lower() or "description" in txt.lower()):
-        return {"__raw_format": "wsdl", "text": txt}
+    if txt.startswith("<"):
+        low = txt.lower()
+        is_html = bool(re.match(r"^\s*(?:<!doctype\s+html|<html\b)", low))
+        has_wsdl_marker = (
+            "schemas.xmlsoap.org/wsdl" in low
+            or "www.w3.org/ns/wsdl" in low
+            or bool(re.search(r"<(?:wsdl:)?(?:definitions|description)\b", low))
+        )
+        if not is_html and has_wsdl_marker:
+            return {"__raw_format": "wsdl", "text": txt}
     if re.search(r"^\s*(?:syntax\s*=|service\s+[A-Za-z0-9_]+\s*\{)", txt, re.M):
         return {"__raw_format": "proto", "text": txt}
     if yaml is not None:
@@ -897,6 +1000,57 @@ def _extract_graphql(doc: dict, endpoint_path: str = "/graphql") -> list[dict]:
     return endpoints
 
 
+def _flatten_json_body_params(obj, prefix: str = "", depth: int = 0) -> list[dict]:
+    if depth > 6:
+        return []
+    out: list[dict] = []
+    if isinstance(obj, dict):
+        for bk, bv in obj.items():
+            full_k = f"{prefix}.{bk}" if prefix else str(bk)
+            if isinstance(bv, dict):
+                out.extend(_flatten_json_body_params(bv, full_k, depth + 1))
+            elif isinstance(bv, list) and bv and isinstance(bv[0], dict):
+                out.extend(_flatten_json_body_params(bv[0], full_k, depth + 1))
+            else:
+                ptype = "boolean" if isinstance(bv, bool) else ("integer" if isinstance(bv, int) else ("number" if isinstance(bv, float) else "string"))
+                out.append({
+                    "name": full_k,
+                    "in": "json",
+                    "type": ptype,
+                    "required": False,
+                    "enum": [],
+                    "default": bv,
+                    "risks": classify_param_risks(str(bk)),
+                })
+    elif isinstance(obj, list) and obj and isinstance(obj[0], dict):
+        out.extend(_flatten_json_body_params(obj[0], prefix, depth + 1))
+    return out
+
+
+def _extract_response_producer_keys(rec: dict) -> list[str]:
+    prod_keys: list[str] = []
+    for k in (rec.get("produces_fields") or []):
+        ks = str(k).strip()
+        if ks and ks not in prod_keys:
+            prod_keys.append(ks)
+    raw_resp = rec.get("response_body") or rec.get("response") or ""
+    resp_obj = raw_resp
+    if isinstance(raw_resp, str) and raw_resp.strip().startswith(("{", "[")):
+        try:
+            resp_obj = json.loads(raw_resp)
+        except Exception:
+            resp_obj = None
+    if isinstance(resp_obj, list) and resp_obj and isinstance(resp_obj[0], dict):
+        resp_obj = resp_obj[0]
+    if isinstance(resp_obj, dict):
+        for rk in resp_obj.keys():
+            rks = str(rk).strip()
+            rkl = rks.lower()
+            if (rkl in RESOURCE_PRODUCER_KEYS or rkl.endswith("_id")) and rks not in prod_keys:
+                prod_keys.append(rks)
+    return prod_keys
+
+
 def _extract_traffic_records(records: list[dict], default_base_url: str = "") -> tuple[str, list[dict]]:
     base_url = default_base_url
     seen: dict[tuple[str, str], dict] = {}
@@ -932,30 +1086,25 @@ def _extract_traffic_records(records: list[dict], default_base_url: str = "") ->
                     "default": vals[0] if vals else "artex_test",
                     "risks": classify_param_risks(k),
                 })
-        body_tpl = {}
+        body_tpl: object = {}
         ct = str(rec.get("content_type") or "")
-        raw_body = rec.get("body") or rec.get("request_body") or ""
-        if isinstance(raw_body, dict):
+        raw_body = rec.get("body") if rec.get("body") is not None else (rec.get("request_body") or "")
+        if isinstance(raw_body, (dict, list)):
             body_tpl = raw_body
             ct = ct or "application/json"
-        elif isinstance(raw_body, str) and raw_body.strip().startswith("{"):
+        elif isinstance(raw_body, str) and raw_body.strip().startswith(("{", "[")):
             try:
                 loaded = json.loads(raw_body)
-                if isinstance(loaded, dict):
+                if isinstance(loaded, (dict, list)):
                     body_tpl = loaded
                     ct = ct or "application/json"
             except Exception:
                 pass
-        for bk, bv in body_tpl.items():
-            params.append({
-                "name": bk,
-                "in": "json",
-                "type": "integer" if isinstance(bv, int) and not isinstance(bv, bool) else "string",
-                "required": False,
-                "enum": [],
-                "default": bv,
-                "risks": classify_param_risks(bk),
-            })
+        params.extend(_flatten_json_body_params(body_tpl))
+
+        prod_fields = _extract_response_producer_keys(rec)
+        if method in ("POST", "PUT", "PATCH") and not prod_fields:
+            prod_fields = ["id"]
 
         status = int(rec.get("status_code") or rec.get("status") or 0)
         headers_raw = json.dumps(rec.get("headers") or "").lower()
@@ -972,20 +1121,24 @@ def _extract_traffic_records(records: list[dict], default_base_url: str = "") ->
                 "content_type": ct or ("application/json" if body_tpl else ""),
                 "parameters": params,
                 "body_template": body_tpl,
-                "produces_fields": ["id"] if method == "POST" else [],
+                "produces_fields": prod_fields,
                 "consumes_vars": PATH_VAR_RE.findall(norm),
                 "source": "traffic",
             }
         else:
             existing = seen[key]
             existing["auth_required"] = existing["auth_required"] or auth_req
+            for pf in prod_fields:
+                if pf not in existing["produces_fields"]:
+                    existing["produces_fields"].append(pf)
             have_names = {(p["in"], p["name"]) for p in existing["parameters"]}
             for p in params:
                 if (p["in"], p["name"]) not in have_names:
                     existing["parameters"].append(p)
                     have_names.add((p["in"], p["name"]))
-            for bk, bv in body_tpl.items():
-                existing["body_template"].setdefault(bk, bv)
+            if isinstance(existing.get("body_template"), dict) and isinstance(body_tpl, dict):
+                for bk, bv in body_tpl.items():
+                    existing["body_template"].setdefault(bk, bv)
 
     return base_url, list(seen.values())
 

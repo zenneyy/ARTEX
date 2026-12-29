@@ -15,7 +15,6 @@ Cloud/IaC/K8s manifests, and Android Manifest/JADX/JNI artifacts to detect:
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -57,6 +56,45 @@ _FUNC_RE = re.compile(
 )
 
 
+def _truncate_limit(default_limit: int) -> int:
+    raw = (os.environ.get("ARTEX_TRUNCATE_LIMIT") or "").strip()
+    if not raw:
+        return default_limit
+    try:
+        return int(raw)
+    except ValueError:
+        return default_limit
+
+
+def _truncate_text(text: str, default_limit: int) -> str:
+    lim = _truncate_limit(default_limit)
+    if lim <= 0:
+        return text
+    return text[:lim]
+
+
+def _slice_cap(items: list, default_limit: int) -> list:
+    lim = _truncate_limit(default_limit)
+    if lim <= 0:
+        return items
+    return items[:lim]
+
+
+def _locate_cpg_scripts_dir() -> Optional[Path]:
+    candidates: List[Path] = []
+    skill_dir = (os.environ.get("ARTEX_SKILL_DIR") or "").strip()
+    if skill_dir:
+        candidates.append(Path(skill_dir) / "cpg-taint" / "scripts")
+    candidates.append(Path(__file__).resolve().parents[2] / "cpg-taint" / "scripts")
+    skills_path = (os.environ.get("ARTEX_SKILLS_PATH") or "").strip()
+    if skills_path:
+        candidates.append(Path(skills_path) / "cpg-taint" / "scripts")
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
 def detect_language(path: str) -> str:
     ext = Path(path).suffix.lower()
     mapping = {
@@ -75,13 +113,10 @@ def alpha_normalize_code(snippet: str, lang: str = "generic") -> str:
     """Normalizes local/minified identifier names while preserving literals, APIs & control structure."""
     if not snippet:
         return ""
-    # Strip single-line comments carefully
     s = re.sub(r"//[^\n]*", "", snippet)
     if lang in ("python", "yaml", "terraform", "ruby"):
         s = re.sub(r"#[^\n]*", "", s)
-    # Collapse whitespace
     s = re.sub(r"\s+", " ", s).strip()
-    # Normalize short minified JS identifiers (1-2 chars in arg lists / bindings / returns) to _V_
     if lang in ("javascript", "typescript"):
         s = re.sub(r"(?<!\.)\b([a-z_$][a-zA-Z0-9_$]{0,1})\b(?=\s*[,)=.;\]+\-*!=<>?:])", "_V_", s)
     return s
@@ -97,11 +132,11 @@ def extract_guards_and_sinks(lines: List[str]) -> Tuple[List[str], List[Tuple[st
             continue
         for gp in _GUARD_PATTERNS:
             if gp.search(s):
-                guards.append(s[:220])
+                guards.append(_truncate_text(s, 220))
                 break
         for cls, sp in _SINK_PATTERNS:
             if sp.search(s):
-                sinks.append((cls, s[:220]))
+                sinks.append((cls, _truncate_text(s, 220)))
         for rm in _ROUTE_RE.finditer(s):
             rt = rm.group(1) or rm.group(2)
             if rt:
@@ -152,8 +187,8 @@ def parse_unified_diff(diff_text: str) -> List[Dict[str, Any]]:
             cur_hunk = None
             parts = raw.split()
             if len(parts) >= 4:
-                old_file = parts[2].lstrip("a/") if parts[2].startswith("a/") else parts[2]
-                cur_file = parts[3].lstrip("b/") if parts[3].startswith("b/") else parts[3]
+                old_file = parts[2][2:] if parts[2].startswith("a/") else parts[2]
+                cur_file = parts[3][2:] if parts[3].startswith("b/") else parts[3]
             continue
         if raw.startswith("--- "):
             f = raw[4:].strip().split("\t")[0]
@@ -218,8 +253,8 @@ def _resolve_1_2_hop_call_chain(project_dir: Optional[str], symbol: str, file_pa
     if not project_dir or not symbol or not os.path.isdir(project_dir):
         return []
     chain: List[Dict[str, Any]] = []
-    scripts_dir = Path(__file__).resolve().parents[2] / "cpg-taint" / "scripts"
-    if str(scripts_dir) not in sys.path:
+    scripts_dir = _locate_cpg_scripts_dir()
+    if scripts_dir is not None and str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
     try:
         import cpg_graph_builder
@@ -253,9 +288,9 @@ def _resolve_1_2_hop_call_chain(project_dir: Optional[str], symbol: str, file_pa
                     "file": cdata.get("file", ""),
                     "line": cdata.get("start_line", 0),
                 })
-    except Exception:
-        pass
-    return chain[:20]
+    except Exception as exc:
+        sys.stderr.write(f"[semantic_diff_engine] CPG call-chain resolution skipped: {exc}\n")
+    return _slice_cap(chain, 20)
 
 
 def _make_drafts(finding: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -279,7 +314,7 @@ def _make_drafts(finding: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any
             "bypass_vectors": ["path_normalization", "content_type_confusion", "case_or_unicode_encoding", "multi_step_race"],
             "condition_hint": inv,
         }
-    if kind in ("new_sink_regression", "weakened_check", "schema_drift", "iam_widening", "manifest_exposure"):
+    if kind in ("new_sink_regression", "weakened_check", "schema_drift", "iam_widening", "manifest_exposure", "extension_manifest_widening"):
         draft_b = {
             "draft_kind": "B_regression",
             "domain": domain,
@@ -293,8 +328,6 @@ def _make_drafts(finding: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any
 
 
 def _sink_expr_is_sanitized(sink_expr: str, added_lines: List[str]) -> bool:
-    """Statement-level sanitizer check: returns True only if the sink line itself or an
-    explicitly assigned variable fed into this sink is sanitized on '+' lines."""
     if _SANITIZER_HINT.search(sink_expr or ""):
         return True
     assigned_sanitized: set = set()
@@ -325,7 +358,6 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
 
     findings: List[Dict[str, Any]] = []
 
-    # 1. Detect weakened_check: guard existed on '-' and changed on '+' to fewer conditions / removed strict checks
     if rem_guards and add_guards:
         rem_conj = sum(_count_conjuncts(g) for g in rem_guards)
         add_conj = sum(_count_conjuncts(g) for g in add_guards)
@@ -342,8 +374,8 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
                 "sink_class": sink_cls,
                 "confidence": 0.86,
                 "ast_delta_json": {
-                    "removed_guards": rem_guards[:6],
-                    "added_guards": add_guards[:6],
+                    "removed_guards": _slice_cap(rem_guards, 6),
+                    "added_guards": _slice_cap(add_guards, 6),
                     "normalized_removed": alpha_normalize_code(rem_guards[0], h["language"]),
                     "normalized_added": alpha_normalize_code(add_guards[0], h["language"]),
                     "inversion_hint": _invert_guard_hint(add_guards[0]),
@@ -353,7 +385,6 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
             f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
             findings.append(f)
 
-    # 2. Detect removed_guard: security check deleted without replacement on '+'
     if rem_guards and not add_guards:
         f = {
             "finding_kind": "removed_guard",
@@ -365,7 +396,7 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
             "sink_class": sink_cls,
             "confidence": 0.88,
             "ast_delta_json": {
-                "removed_guards": rem_guards[:6],
+                "removed_guards": _slice_cap(rem_guards, 6),
                 "inversion_hint": "guard_removed_in_patch",
             },
             "call_chain_json": chain,
@@ -373,7 +404,6 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
         findings.append(f)
 
-    # 3. Detect added_guard (classic patch reversing / N-day clue + bypass checks)
     if add_guards and not (rem_guards and len(rem_guards) > len(add_guards)):
         inv = _invert_guard_hint(add_guards[0])
         f = {
@@ -386,7 +416,7 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
             "sink_class": sink_cls,
             "confidence": 0.82,
             "ast_delta_json": {
-                "added_guards": add_guards[:6],
+                "added_guards": _slice_cap(add_guards, 6),
                 "normalized_added": alpha_normalize_code(add_guards[0], h["language"]),
                 "inversion_hint": inv,
             },
@@ -395,7 +425,6 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
         findings.append(f)
 
-    # 4. Detect +-line new_sink_regression: brand new sink introduced on '+' without statement-level sanitizer
     rem_sink_sigs = {alpha_normalize_code(s, h["language"]) for _, s in rem_sinks}
     new_sinks = [
         (cls, expr)
@@ -404,7 +433,7 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
         and not _sink_expr_is_sanitized(expr, h["added"])
     ]
     if new_sinks:
-        cls, expr = new_sinks[0]
+        cls, _expr = new_sinks[0]
         f = {
             "finding_kind": "new_sink_regression",
             "domain_kind": domain_kind,
@@ -415,7 +444,7 @@ def analyze_code_hunk(h: Dict[str, Any], domain_kind: str = "git_repo", project_
             "sink_class": cls,
             "confidence": 0.84,
             "ast_delta_json": {
-                "new_sinks": [{"class": c, "expr": e, "norm": alpha_normalize_code(e, h["language"])} for c, e in new_sinks[:6]],
+                "new_sinks": [{"class": c, "expr": e, "norm": alpha_normalize_code(e, h["language"])} for c, e in _slice_cap(new_sinks, 6)],
                 "has_sanitizer_on_added_lines": False,
             },
             "call_chain_json": chain,
@@ -493,7 +522,6 @@ def diff_api_schemas(prev_obj: Dict[str, Any], curr_obj: Dict[str, Any], source_
                         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
                         findings.append(f)
 
-    # GraphQL JSON / introspection schema diffing
     p_gql_types = (prev_obj.get("__schema") or prev_obj).get("types")
     c_gql_types = (curr_obj.get("__schema") or curr_obj).get("types")
     if isinstance(p_gql_types, list) and isinstance(c_gql_types, list):
@@ -510,7 +538,7 @@ def diff_api_schemas(prev_obj: Dict[str, Any], curr_obj: Dict[str, Any], source_
                         out[f"{tname}.{fld['name']}"] = fld
             return out
         pf, cf = _gql_fields(p_gql_types), _gql_fields(c_gql_types)
-        for k, fld in cf.items():
+        for k, _fld in cf.items():
             if k not in pf:
                 f = {
                     "finding_kind": "schema_drift",
@@ -604,6 +632,29 @@ def diff_text_api_schemas(prev_text: str, curr_text: str, file_path: str = "sche
     return findings
 
 
+def _strip_config_comment(line: str) -> str:
+    s = line.strip()
+    if not s or s.startswith(("#", "//", "/*", "*")):
+        return ""
+    # Strip unquoted inline # or // comments
+    in_q = ""
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if ch in ('"', "'"):
+            if not in_q:
+                in_q = ch
+            elif in_q == ch and (i == 0 or s[i - 1] != "\\"):
+                in_q = ""
+        elif not in_q:
+            if ch == "#" and (i == 0 or s[i - 1].isspace()):
+                return s[:i].rstrip()
+            if ch == "/" and i + 1 < len(s) and s[i + 1] == "/" and (i == 0 or s[i - 1].isspace()):
+                return s[:i].rstrip()
+        i += 1
+    return s
+
+
 def diff_cloud_k8s_manifests(prev_text: str, curr_text: str, file_path: str = "manifest.yaml") -> List[Dict[str, Any]]:
     """Detects privilege escalations and IAM/K8s/Terraform widening between pre and post configs."""
     findings: List[Dict[str, Any]] = []
@@ -616,8 +667,8 @@ def diff_cloud_k8s_manifests(prev_text: str, curr_text: str, file_path: str = "m
         ("PUBLIC_ACL_OR_INGRESS", re.compile(r"(?:0\.0\.0\.0/0|public-read|allUsers|allAuthenticatedUsers)", re.I), 0.84),
         ("ROOT_FILESYSTEM_WRITABLE", re.compile(r"readOnlyRootFilesystem\s*:\s*false|allowPrivilegeEscalation\s*:\s*true", re.I), 0.84),
     ]
-    prev_lines = set(l.strip() for l in prev_text.splitlines() if l.strip())
-    curr_lines = [l.strip() for l in curr_text.splitlines() if l.strip()]
+    prev_lines = {c for l in prev_text.splitlines() if (c := _strip_config_comment(l))}
+    curr_lines = [c for l in curr_text.splitlines() if (c := _strip_config_comment(l))]
     for line in curr_lines:
         if line in prev_lines:
             continue
@@ -632,13 +683,15 @@ def diff_cloud_k8s_manifests(prev_text: str, curr_text: str, file_path: str = "m
                     "route_or_entrypoint": file_path,
                     "sink_class": cls,
                     "confidence": conf,
-                    "ast_delta_json": {"added_line": line[:240], "risk": cls},
+                    "ast_delta_json": {"added_line": _truncate_text(line, 240), "risk": cls},
                     "call_chain_json": [],
                 }
                 f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
                 findings.append(f)
-    # Detect Condition / NetworkPolicy removals
-    if ("NetworkPolicy" in prev_text and "NetworkPolicy" not in curr_text) or ('"Condition"' in prev_text and '"Condition"' not in curr_text):
+
+    prev_active = "\n".join(prev_lines)
+    curr_active = "\n".join(curr_lines)
+    if ("NetworkPolicy" in prev_active and "NetworkPolicy" not in curr_active) or ('"Condition"' in prev_active and '"Condition"' not in curr_active):
         f = {
             "finding_kind": "weakened_check",
             "domain_kind": "cloud_iac",
@@ -657,18 +710,18 @@ def diff_cloud_k8s_manifests(prev_text: str, curr_text: str, file_path: str = "m
 
 
 def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "AndroidManifest.xml") -> List[Dict[str, Any]]:
-    """Semantically diffs two AndroidManifest XML strings for newly exposed IPC/WebView/debug surfaces."""
+    """Semantically diffs two AndroidManifest XML strings (or partial manifest hunk fragments)."""
     AND_NS = "{http://schemas.android.com/apk/res/android}"
     findings: List[Dict[str, Any]] = []
 
-    def parse_comps(xml_text: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+    def parse_comps(xml_text: str) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], bool]:
         comps: Dict[str, Dict[str, Any]] = {}
         app_flags: Dict[str, str] = {}
         try:
             root = ET.fromstring(xml_text)
         except Exception:
-            return comps, app_flags
-        app = root.find("application")
+            return comps, app_flags, False
+        app = root if root.tag == "application" else root.find("application")
         if app is not None:
             for attr in ("debuggable", "allowBackup", "usesCleartextTraffic"):
                 app_flags[attr] = app.attrib.get(AND_NS + attr, app.attrib.get("android:" + attr, ""))
@@ -683,10 +736,28 @@ def diff_android_manifests(prev_xml: str, curr_xml: str, file_path: str = "Andro
                     intents = len(el.findall("intent-filter"))
                     is_exp = (exp.lower() == "true") or (exp == "" and intents > 0)
                     comps[f"{tag}:{name}"] = {"exported": is_exp, "permission": perm, "grant_uri": grant_uri, "intents": intents}
-        return comps, app_flags
+        return comps, app_flags, True
 
-    p_comps, p_flags = parse_comps(prev_xml)
-    c_comps, c_flags = parse_comps(curr_xml)
+    p_comps, p_flags, p_ok = parse_comps(prev_xml)
+    c_comps, c_flags, c_ok = parse_comps(curr_xml)
+
+    # Partial hunk fallback when diff contains attribute lines without balanced XML tags
+    if not p_ok or not c_ok:
+        for attr in ("debuggable", "allowBackup", "usesCleartextTraffic"):
+            if re.search(rf'android:{attr}\s*=\s*["\']true["\']', curr_xml) and not re.search(rf'android:{attr}\s*=\s*["\']true["\']', prev_xml):
+                c_flags[attr] = "true"
+        for m in re.finditer(r'<(activity|activity-alias|service|receiver|provider)\b([^>]*)>', curr_xml):
+            tag, attrs = m.group(1), m.group(2)
+            nm = re.search(r'android:name\s*=\s*["\']([^"\']+)["\']', attrs)
+            if not nm:
+                continue
+            cname = nm.group(1)
+            exp_m = re.search(r'android:exported\s*=\s*["\']([^"\']+)["\']', attrs)
+            if exp_m and exp_m.group(1).lower() == "true":
+                c_comps[f"{tag}:{cname}"] = {"exported": True, "permission": "", "grant_uri": "", "intents": 0}
+        if re.search(r'android:exported\s*=\s*["\']true["\']', curr_xml) and not c_comps:
+            c_comps["component:manifest_hunk"] = {"exported": True, "permission": "", "grant_uri": "", "intents": 0}
+
     for attr in ("debuggable", "allowBackup", "usesCleartextTraffic"):
         if c_flags.get(attr) == "true" and p_flags.get(attr) != "true":
             f = {
@@ -736,7 +807,7 @@ _EXT_HIGH_RISK_PERMS = {
 def diff_extension_manifests(prev_text: str, curr_text: str, file_path: str = "manifest.json") -> List[Dict[str, Any]]:
     """Semantically diffs two WebExtension manifest.json files for permission/host/WAR/connectable/CSP widening."""
     findings: List[Dict[str, Any]] = []
-    # Strip trailing comment annotations added by archive inspector if present
+
     def _parse_manifest(txt: str) -> Dict[str, Any]:
         cleaned = txt.split("\n// extension_scripts:", 1)[0].strip()
         return json.loads(cleaned or "{}")
@@ -768,7 +839,6 @@ def diff_extension_manifests(prev_text: str, curr_text: str, file_path: str = "m
             f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
             findings.append(f)
 
-    # web_accessible_resources exposure check (MV2 array of strings vs MV3 array of objects)
     prev_war = json.dumps(prev_m.get("web_accessible_resources") or [], sort_keys=True)
     curr_war = curr_m.get("web_accessible_resources") or []
     curr_war_s = json.dumps(curr_war, sort_keys=True)
@@ -789,7 +859,6 @@ def diff_extension_manifests(prev_text: str, curr_text: str, file_path: str = "m
         f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
         findings.append(f)
 
-    # externally_connectable widening check
     prev_ec = prev_m.get("externally_connectable") or {}
     curr_ec = curr_m.get("externally_connectable") or {}
     if isinstance(curr_ec, dict) and curr_ec != prev_ec:
@@ -811,7 +880,6 @@ def diff_extension_manifests(prev_text: str, curr_text: str, file_path: str = "m
             f["draft_a_json"], f["draft_b_json"] = _make_drafts(f)
             findings.append(f)
 
-    # content_security_policy weakening check
     prev_csp = json.dumps(prev_m.get("content_security_policy") or "", sort_keys=True)
     curr_csp = json.dumps(curr_m.get("content_security_policy") or "", sort_keys=True)
     if curr_csp != prev_csp and any(tok in curr_csp for tok in ("unsafe-eval", "unsafe-inline", "wasm-unsafe-eval", "http://", "*")):
@@ -853,7 +921,7 @@ def analyze_diff(
             combined_hunk = rem_text + "\n" + add_text + "\n" + "\n".join(h.get("context") or [])
             if fp.endswith("androidmanifest.xml"):
                 if "android:exported" in add_text or "android:debuggable" in add_text or "android:permission" in rem_text:
-                    findings.extend(diff_android_manifests(f"<manifest><application>{rem_text}</application></manifest>", f"<manifest><application>{add_text}</application></manifest>", h["file"]))
+                    findings.extend(diff_android_manifests(rem_text, add_text, h["file"]))
             elif fp.endswith((".graphql", ".gql", ".proto")):
                 findings.extend(diff_text_api_schemas(rem_text, add_text, h["file"]))
             elif fp.endswith((".tf", ".tfvars", ".hcl")) or ("iam" in fp and fp.endswith(".json")) or ("k8s" in fp or "helm" in fp) or (
@@ -862,6 +930,8 @@ def analyze_diff(
                 findings.extend(diff_cloud_k8s_manifests(rem_text, add_text, h["file"]))
             elif fp.endswith("manifest.json") and ('"manifest_version"' in combined_hunk or domain_kind == "browser_extension"):
                 try:
+                    json.loads((rem_text or "{}").split("\n// extension_scripts:", 1)[0])
+                    json.loads((add_text or "{}").split("\n// extension_scripts:", 1)[0])
                     findings.extend(diff_extension_manifests(rem_text or "{}", add_text or "{}", h["file"]))
                 except Exception:
                     findings.extend(analyze_code_hunk(h, domain_kind=domain_kind, project_dir=project_dir))
@@ -916,7 +986,7 @@ def main():
         if not path:
             return ""
         if path == "-":
-            return sys.stdin.read()
+            return sys.stdin.buffer.read().decode("utf-8", errors="replace")
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             return f.read()
 

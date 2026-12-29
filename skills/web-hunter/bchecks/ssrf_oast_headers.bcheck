@@ -12,10 +12,10 @@ given request then
             "Forwarded": `for={generate_collaborator_address()}`,
             "X-Callback-Url": `https://{generate_collaborator_address()}/artex`
 
-    if http interactions then
+    if any interactions then
         report issue and continue:
             severity: high
             confidence: firm
-            detail: "Target or intermediary infrastructure initiated an out-of-band HTTP request to the injected Collaborator address from request headers."
-            remediation: "Validate, sanitize, and disallow outbound requests triggered by untrusted HTTP forwarding/callback headers."
+            detail: "Target or intermediary infrastructure initiated an out-of-band DNS or HTTP interaction to the injected Collaborator address from request headers."
+            remediation: "Validate, sanitize, and disallow outbound requests and DNS lookups triggered by untrusted HTTP forwarding/callback headers."
     end if

@@ -177,7 +177,8 @@ files_json=""
 
 upstream_file() { echo "$CACHE_REPO/$REA_SKILL_PATH/references/$1"; }
 
-for entry in $MAPPINGS; do
+while IFS= read -r entry; do
+  [ -n "$entry" ] || continue
   name="${entry%%|*}"
   local_path="${entry#*|}"
   src="$(upstream_file "$name")"
@@ -219,7 +220,7 @@ EOF
     updated_files="$updated_files $local_path"
   fi
   files_json="${files_json}    { \"local\": \"$local_path\", \"upstream\": \"${REA_SKILL_PATH}/references/${name}\", \"blob_sha1\": \"$blob_sha\" },"
-done
+done <<< "$MAPPINGS"
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
   if [ "$changed" -gt 0 ]; then

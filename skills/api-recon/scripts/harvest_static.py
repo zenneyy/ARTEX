@@ -16,7 +16,7 @@ Static SPA bundle harvester. Framework-agnostic; tuned for webpack + Vite.
 
 Stdlib only. TLS verification is disabled (recon against self-signed/internal hosts).
 """
-import sys, os, re, ssl, json, urllib.request, urllib.parse
+import argparse, hashlib, sys, os, re, ssl, json, threading, urllib.request, urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 _COMMON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "_common"))
@@ -27,15 +27,14 @@ from artex_guard import (
     default_user_agent as _default_ua,
     enforce_program_profile as _enforce_program_profile,
     guarded_urlopen as _guarded_urlopen,
+    insecure_tls_enabled as _insecure_tls_enabled,
+    resolve_max_workers as _resolve_max_workers,
+    scale_timeout as _scale_timeout,
 )
 
-def _build_ssl_context():
+def _build_ssl_context(insecure: bool = False):
     ctx = ssl.create_default_context()
-    has_proxy = bool(
-        os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
-        or os.environ.get("HTTP_PROXY") or os.environ.get("http_proxy")
-    )
-    if os.environ.get("ARTEX_INSECURE_TLS") == "1" or has_proxy:
+    if insecure or _insecure_tls_enabled():
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     return ctx
@@ -48,9 +47,9 @@ UA = os.environ.get("RECON_UA") or _default_ua()
 def fetch(url, binary=False):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA})
-        with _guarded_urlopen(req, timeout=25, context=CTX, method="GET") as r:
+        with _guarded_urlopen(req, timeout=_scale_timeout(25), context=CTX, method="GET") as r:
             data = r.read()
-            return (data if binary else data.decode("utf-8", "ignore")), r.status
+            return (data if binary else data.decode("utf-8", "replace")), r.status
     except Exception as e:
         code = getattr(e, "code", 0)
         return "", code
@@ -135,15 +134,21 @@ def extract_routes(js_text):
 
 # ---- main -------------------------------------------------------------------
 def main():
-    if len(sys.argv) < 3:
-        print("usage: harvest_static.py <BASE_URL> <OUTDIR>"); sys.exit(1)
-    base, outdir = sys.argv[1], sys.argv[2]
+    ap = argparse.ArgumentParser(description="Static SPA bundle harvester")
+    ap.add_argument("base_url")
+    ap.add_argument("outdir")
+    ap.add_argument("--insecure", action="store_true", help="Allow self-signed/invalid TLS certificates")
+    args = ap.parse_args()
+    global CTX
+    CTX = _build_ssl_context(args.insecure)
+    base, outdir = args.base_url, args.outdir
     if not base.startswith("http"): base = "https://" + base
     jsdir = os.path.join(outdir, "js"); os.makedirs(jsdir, exist_ok=True)
 
     print(f"[*] entry: {base}")
     html, status = fetch(base)
-    open(os.path.join(outdir, "index.html"), "w").write(html)
+    with open(os.path.join(outdir, "index.html"), "w", encoding="utf-8", errors="replace") as fh:
+        fh.write(html)
     origin = origin_of(base)
 
     # initial scripts from HTML
@@ -155,17 +160,37 @@ def main():
     print(f"[*] {len(seed)} scripts referenced in HTML")
 
     have = {}  # url -> local path
+    used_paths = set()
+    dl_lock = threading.Lock()
+
+    def _unique_js_path(url_str: str, base_fn: str) -> str:
+        stem, ext = os.path.splitext(base_fn)
+        cand = os.path.join(jsdir, base_fn)
+        if cand not in used_paths and not os.path.exists(cand):
+            return cand
+        uhash = hashlib.sha256(url_str.encode("utf-8", errors="replace")).hexdigest()[:8]
+        return os.path.join(jsdir, f"{stem}_{uhash}{ext}")
+
     def dl(url):
         fn = os.path.basename(urllib.parse.urlparse(url).path)
         if not fn.endswith(".js"): return None
-        lp = os.path.join(jsdir, fn)
-        if url in have: return have[url]
+        with dl_lock:
+            if url in have:
+                return have[url]
         data, st = fetch(url, binary=True)
         if st == 200 and data and not data[:15].lstrip().startswith(b"<"):
-            open(lp, "wb").write(data); have[url] = lp; return lp
+            with dl_lock:
+                if url in have:
+                    return have[url]
+                lp = _unique_js_path(url, fn)
+                used_paths.add(lp)
+                have[url] = lp
+            with open(lp, "wb") as fh:
+                fh.write(data)
+            return lp
         return None
 
-    with ThreadPoolExecutor(max_workers=20) as ex:
+    with ThreadPoolExecutor(max_workers=_resolve_max_workers(20)) as ex:
         list(ex.map(dl, seed))
 
     # iteratively expand via chunk manifests (chunks reference more chunks)
@@ -175,26 +200,32 @@ def main():
         rounds += 1
         new_urls = set()
         for lp in frontier:
-            try: txt = open(lp, encoding="utf-8", errors="ignore").read()
-            except: continue
+            try:
+                with open(lp, encoding="utf-8", errors="replace") as fh:
+                    txt = fh.read()
+            except Exception:
+                continue
             for cu in chunk_urls(base, txt):
                 if cu not in seen_urls: new_urls.add(cu)
         seen_urls |= new_urls
         if not new_urls: break
         print(f"[*] round {rounds}: {len(new_urls)} new chunk urls from manifest")
         before = set(have.values())
-        with ThreadPoolExecutor(max_workers=24) as ex:
+        with ThreadPoolExecutor(max_workers=_resolve_max_workers(24)) as ex:
             list(ex.map(dl, new_urls))
         frontier = [p for p in have.values() if p not in before]
 
     # retry-once any manifest chunk that 404'd (transient failures are real)
     all_manifest = set()
     for lp in list(have.values()):
-        try: all_manifest |= chunk_urls(base, open(lp, encoding="utf-8", errors="ignore").read())
-        except: pass
+        try:
+            with open(lp, encoding="utf-8", errors="replace") as fh:
+                all_manifest |= chunk_urls(base, fh.read())
+        except Exception:
+            pass
     missing = [u for u in all_manifest if u not in have]
     if missing:
-        with ThreadPoolExecutor(max_workers=24) as ex:
+        with ThreadPoolExecutor(max_workers=_resolve_max_workers(24)) as ex:
             list(ex.map(dl, missing))
         still = [u for u in all_manifest if u not in have]
         print(f"[*] manifest chunks: {len(all_manifest)} | downloaded {len(have)} | "
@@ -205,14 +236,18 @@ def main():
     # extract from everything
     api, other, routes = set(), set(), set()
     for lp in have.values():
-        try: txt = open(lp, encoding="utf-8", errors="ignore").read()
-        except: continue
+        try:
+            with open(lp, encoding="utf-8", errors="replace") as fh:
+                txt = fh.read()
+        except Exception:
+            continue
         a, o = extract_endpoints(txt); api |= a; other |= o
         routes |= extract_routes(txt)
 
     def dump(name, items):
         path = os.path.join(outdir, name)
-        open(path, "w").write("\n".join(sorted(items)))
+        with open(path, "w", encoding="utf-8", errors="replace") as fh:
+            fh.write("\n".join(sorted(items)))
         return path
     dump("api_static.txt", api)
     dump("paths_other.txt", other)
