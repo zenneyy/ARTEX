@@ -164,8 +164,39 @@ WHERE id=$1`, id, done, total)
 	return err
 }
 
+func (d *DB) cleanupRetryPolicy() (maxAttempts int, backoffSec int) {
+	maxAttempts = 3
+	backoffSec = 30
+	if d == nil {
+		return
+	}
+	if v, ok, err := d.GetSetting("cleanup_max_attempts"); err == nil && ok {
+		if n := atoiSafe(v); n > 0 {
+			maxAttempts = n
+		}
+	}
+	if v, ok, err := d.GetSetting("cleanup_retry_backoff_sec"); err == nil && ok {
+		if n := atoiSafe(v); n >= 0 {
+			backoffSec = n
+		}
+	}
+	return maxAttempts, backoffSec
+}
+
+func atoiSafe(s string) int {
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
 // FinishCleanupJob records a terminal success, or schedules a bounded retry.
-// After three failed attempts the job stays failed for the operator to retry.
+// After maxAttempts failures the job stays failed for the operator to retry.
 func (d *DB) FinishCleanupJob(ctx context.Context, id int64, failure string) error {
 	if failure == "" {
 		_, err := d.ExecContext(ctx, `
@@ -173,29 +204,30 @@ UPDATE cleanup_jobs SET state='done', last_error='', done=CASE WHEN total>0 THEN
   updated_at=now() WHERE id=$1`, id)
 		return err
 	}
+	maxAttempts, backoffSec := d.cleanupRetryPolicy()
+	backoffInterval := fmt.Sprintf("%d seconds", backoffSec)
 	_, err := d.ExecContext(ctx, `
 UPDATE cleanup_jobs SET
-  state = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'pending' END,
+  state = CASE WHEN attempts >= $3 THEN 'failed' ELSE 'pending' END,
   last_error = $2,
-  run_after = CASE WHEN attempts >= 3 THEN run_after ELSE now() + interval '30 seconds' END,
+  run_after = CASE WHEN attempts >= $3 THEN run_after ELSE now() + $4::interval END,
   updated_at = now()
-WHERE id=$1`, id, failure)
+WHERE id=$1`, id, utf8Clean(failure), maxAttempts, backoffInterval)
 	return err
 }
 
 // RequeueStaleCleanupJobs recovers jobs whose worker died with the process.
 // Called once at worker startup, when this process is the only owner of the
-// queue, so every running row is by definition interrupted. Three attempts is
-// the same bound FinishCleanupJob uses, so a permanently broken payload cannot
-// spin forever.
+// queue, so every running row is by definition interrupted.
 func (d *DB) RequeueStaleCleanupJobs(ctx context.Context) (int64, error) {
+	maxAttempts, _ := d.cleanupRetryPolicy()
 	res, err := d.ExecContext(ctx, `
 UPDATE cleanup_jobs SET
-  state = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'pending' END,
+  state = CASE WHEN attempts >= $1 THEN 'failed' ELSE 'pending' END,
   last_error = CASE WHEN state='running' THEN 'worker interrupted' ELSE last_error END,
   run_after = now(),
   updated_at = now()
-WHERE state='running'`)
+WHERE state='running'`, maxAttempts)
 	if err != nil {
 		return 0, err
 	}

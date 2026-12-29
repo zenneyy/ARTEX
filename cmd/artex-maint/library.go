@@ -18,6 +18,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 )
 
@@ -66,7 +67,7 @@ func runLibrary(args []string) {
 	sub := args[0]
 	fs := flag.NewFlagSet("library "+sub, flag.ExitOnError)
 	packDir := fs.String("pack", "", "内容包目录（含 manifest.json）")
-	cfgPath := fs.String("config", "/opt/artex/config.json", "import: ARTEX config.json 路径")
+	cfgPath := fs.String("config", config.Path(), "import: ARTEX config.json 路径")
 	status := fs.String("status", "", "import: 初始状态（缺省 draft；approved 才进默认检索）")
 	_ = fs.Parse(args[1:])
 	if strings.TrimSpace(*packDir) == "" {

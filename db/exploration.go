@@ -766,11 +766,19 @@ ORDER BY id DESC LIMIT $4`, s.expID, kind, before, limit+1)
 // filter (payload->>'summary' ILIKE %q%). Fetches one extra row so the caller can
 // probe hasMore. Empty q = no filter. Newest-first by id.
 func (s *ExplorationStore) listByKindPageFiltered(kind string, before int64, limit int, q string) ([]*Node, error) {
+	return s.listByKindPageFilteredStates(kind, before, limit, q, nil)
+}
+
+func (s *ExplorationStore) listByKindPageFilteredStates(kind string, before int64, limit int, q string, states []string) ([]*Node, error) {
 	where := `exploration_id=$1 AND kind=$2 AND ($3 <= 0 OR id < $3)`
 	args := []any{s.expID, kind, before}
+	if len(states) > 0 {
+		args = append(args, states)
+		where += fmt.Sprintf(` AND state = ANY($%d::text[])`, len(args))
+	}
 	if q != "" {
-		args = append(args, "%"+q+"%")
-		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d`, len(args))
+		args = append(args, "%"+escapeLike(q)+"%")
+		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d ESCAPE '\'`, len(args))
 	}
 	args = append(args, limit+1)
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
@@ -785,11 +793,19 @@ WHERE `+where+` ORDER BY id DESC LIMIT $`+fmt.Sprintf("%d", len(args)), args...)
 // countByKindFiltered counts nodes of a kind under the same summary filter, for a
 // page's total. Empty q = count all of that kind.
 func (s *ExplorationStore) countByKindFiltered(kind, q string) (int, error) {
+	return s.countByKindFilteredStates(kind, q, nil)
+}
+
+func (s *ExplorationStore) countByKindFilteredStates(kind, q string, states []string) (int, error) {
 	where := `exploration_id=$1 AND kind=$2`
 	args := []any{s.expID, kind}
+	if len(states) > 0 {
+		args = append(args, states)
+		where += fmt.Sprintf(` AND state = ANY($%d::text[])`, len(args))
+	}
 	if q != "" {
-		args = append(args, "%"+q+"%")
-		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d`, len(args))
+		args = append(args, "%"+escapeLike(q)+"%")
+		where += fmt.Sprintf(` AND payload->>'summary' ILIKE $%d ESCAPE '\'`, len(args))
 	}
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE `+where, args...).Scan(&n)
@@ -876,19 +892,15 @@ func (s *ExplorationStore) NodesPage(f NodeFilter, page, size int) ([]*Node, int
 		if len(values) == 0 {
 			return
 		}
-		marks := make([]string, 0, len(values))
-		for _, v := range values {
-			args = append(args, v)
-			marks = append(marks, "$"+fmt.Sprint(len(args)))
-		}
-		conds = append(conds, column+" IN ("+strings.Join(marks, ",")+")")
+		args = append(args, values)
+		conds = append(conds, column+" = ANY($"+fmt.Sprint(len(args))+"::text[])")
 	}
 	addIn("kind", f.Kinds)
 	addIn("state", f.States)
 	if q := strings.TrimSpace(f.Query); q != "" {
-		args = append(args, "%"+q+"%")
+		args = append(args, "%"+escapeLike(q)+"%")
 		mark := "$" + fmt.Sprint(len(args))
-		ors := []string{"payload::text ILIKE " + mark, "COALESCE(origin,'') ILIKE " + mark}
+		ors := []string{"payload::text ILIKE " + mark + ` ESCAPE '\'`, "COALESCE(origin,'') ILIKE " + mark + ` ESCAPE '\'`}
 		// 纯数字(或 UI 里带 # 前缀的形式,如「#41」)当作节点 id 精确匹配,方便直接定位某个节点。
 		if idStr := strings.TrimPrefix(q, "#"); idStr != "" {
 			if id, err := strconv.ParseInt(idStr, 10, 64); err == nil {
@@ -1211,6 +1223,8 @@ func (s *ExplorationStore) AppendActivity(a Activity) (int64, error) {
 	metadata := a.Metadata
 	if len(metadata) == 0 {
 		metadata = json.RawMessage(`{}`)
+	} else {
+		metadata = jsonbClean(metadata)
 	}
 	var id int64
 	err := s.db.QueryRow(`
@@ -1839,17 +1853,17 @@ func (s *ExplorationStore) ActivityTraceSearch(nodeID *int64, q string, limit in
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + q + "%"
+	like := "%" + escapeLike(q) + "%"
 	var rows *sql.Rows
 	var err error
 	if nodeID != nil {
 		rows, err = s.db.Query(`SELECT `+traceCols+`
 FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind NOT IN ('thinking','usage')
-AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, *nodeID, like, limit)
+AND (summary ILIKE $3 ESCAPE '\' OR detail ILIKE $3 ESCAPE '\') ORDER BY id LIMIT $4`, s.expID, *nodeID, like, limit)
 	} else {
 		rows, err = s.db.Query(`SELECT `+traceCols+`
 FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND kind NOT IN ('thinking','usage')
-AND (summary ILIKE $2 OR detail ILIKE $2) ORDER BY id LIMIT $3`, s.expID, like, limit)
+AND (summary ILIKE $2 ESCAPE '\' OR detail ILIKE $2 ESCAPE '\') ORDER BY id LIMIT $3`, s.expID, like, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -1864,14 +1878,14 @@ func (s *ExplorationStore) ActivityTraceSearchForTerminalIntent(nodeID int64, q 
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + q + "%"
+	like := "%" + escapeLike(q) + "%"
 	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
 	FROM activity a
 	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
 	WHERE a.exploration_id=$1 AND a.node_id=$2 AND n.kind='intent'
 	  AND n.state IN ('done','blocked','exhausted','stopped')
 	  AND a.kind NOT IN ('thinking','usage')
-	  AND (a.summary ILIKE $3 OR a.detail ILIKE $3)
+	  AND (a.summary ILIKE $3 ESCAPE '\' OR a.detail ILIKE $3 ESCAPE '\')
 	ORDER BY a.id LIMIT $4`, s.expID, nodeID, like, limit)
 	if err != nil {
 		return nil, err
@@ -1886,14 +1900,14 @@ func (s *ExplorationStore) ActivityTraceSearchTerminalIntents(q string, limit in
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + q + "%"
+	like := "%" + escapeLike(q) + "%"
 	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.worker,''), COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.summary,'')
 	FROM activity a
 	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
 	WHERE a.exploration_id=$1 AND n.kind='intent'
 	  AND n.state IN ('done','blocked','exhausted','stopped')
 	  AND a.kind NOT IN ('thinking','usage')
-	  AND (a.summary ILIKE $2 OR a.detail ILIKE $2)
+	  AND (a.summary ILIKE $2 ESCAPE '\' OR a.detail ILIKE $2 ESCAPE '\')
 	ORDER BY a.id LIMIT $3`, s.expID, like, limit)
 	if err != nil {
 		return nil, err
@@ -1960,11 +1974,11 @@ func (s *ExplorationStore) ActivityTraceSearchExcluding(excludeNodeID int64, q s
 	if limit <= 0 {
 		limit = 100
 	}
-	like := "%" + q + "%"
+	like := "%" + escapeLike(q) + "%"
 	rows, err := s.db.Query(`SELECT `+traceCols+`
 FROM activity WHERE exploration_id=$1 AND node_id IS NOT NULL AND node_id <> $2
 AND kind NOT IN ('thinking','usage')
-AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, excludeNodeID, like, limit)
+AND (summary ILIKE $3 ESCAPE '\' OR detail ILIKE $3 ESCAPE '\') ORDER BY id LIMIT $4`, s.expID, excludeNodeID, like, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1973,21 +1987,14 @@ AND (summary ILIKE $3 OR detail ILIKE $3) ORDER BY id LIMIT $4`, s.expID, exclud
 }
 
 // ActivityByIDs loads full detail for specific step ids (the trace drill-down),
-// scoped to this exploration. thinking rows are skipped (never returned, even if
-// their id is asked for). Order is ascending id, not the input order.
+// scoped to this exploration. thinking/usage rows are skipped (never returned,
+// even if their id is asked for). Order is ascending id, not the input order.
 func (s *ExplorationStore) ActivityByIDs(ids []int64) ([]Activity, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]any, len(ids)+1)
-	args[0] = s.expID
-	for i, id := range ids {
-		ph[i] = fmt.Sprintf("$%d", i+2)
-		args[i+1] = id
-	}
 	rows, err := s.db.Query(`SELECT id, node_id, COALESCE(kind,''), COALESCE(tool,''), is_error, COALESCE(detail,'')
-FROM activity WHERE exploration_id=$1 AND kind<>'thinking' AND id IN (`+strings.Join(ph, ",")+`) ORDER BY id`, args...)
+FROM activity WHERE exploration_id=$1 AND kind NOT IN ('thinking','usage') AND id = ANY($2::bigint[]) ORDER BY id`, s.expID, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -2011,19 +2018,12 @@ func (s *ExplorationStore) ActivityByIDsForTerminalIntents(ids []int64) ([]Activ
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	ph := make([]string, len(ids))
-	args := make([]any, len(ids)+1)
-	args[0] = s.expID
-	for i, id := range ids {
-		ph[i] = fmt.Sprintf("$%d", i+2)
-		args[i+1] = id
-	}
 	rows, err := s.db.Query(`SELECT a.id, a.node_id, COALESCE(a.kind,''), COALESCE(a.tool,''), a.is_error, COALESCE(a.detail,'')
 	FROM activity a
 	JOIN exploration_nodes n ON n.id=a.node_id AND n.exploration_id=a.exploration_id
 		WHERE a.exploration_id=$1 AND a.kind NOT IN ('thinking','usage') AND n.kind='intent'
 	  AND n.state IN ('done','blocked','exhausted','stopped')
-	  AND a.id IN (`+strings.Join(ph, ",")+`) ORDER BY a.id`, args...)
+	  AND a.id = ANY($2::bigint[]) ORDER BY a.id`, s.expID, ids)
 	if err != nil {
 		return nil, err
 	}

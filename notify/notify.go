@@ -33,10 +33,11 @@ const InitKind = KindDingTalk
 // severityRank 把漏洞级别映射成可比较的序数。未知级别返回 0，因此任何
 // min_severity 设置都会把未知级别挡在外面——存疑时不推，避免误报刷屏。
 var severityRank = map[string]int{
-	"low":      1,
-	"medium":   2,
-	"high":     3,
-	"critical": 4,
+	"low":         1,
+	"medium":      2,
+	"high":        3,
+	"critical":    4,
+	"exceptional": 5,
 }
 
 // SeverityRank 返回级别的序数；未知级别返回 0。
@@ -46,6 +47,8 @@ func SeverityRank(severity string) int { return severityRank[severity] }
 // 未知级别原样回显，不臆造。
 func SeverityLabel(severity string) string {
 	switch severity {
+	case "exceptional":
+		return "🟣 极危"
 	case "critical":
 		return "🔴 严重"
 	case "high":

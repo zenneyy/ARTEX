@@ -2,12 +2,14 @@ package remediation
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -471,5 +473,135 @@ sys.exit(0 if rc == 42 else 1)
 	diskSrc, _ := os.ReadFile(srcFile)
 	if strings.Contains(string(diskSrc), "usleep") {
 		t.Fatalf("expected failed Criterion 3 transaction to roll back without mutating disk source")
+	}
+}
+
+func TestVerifyDualCriteria_UnlimitedConvergesPast30AndStallsOnBuildFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcFile := filepath.Join(tmpDir, "unlim.c")
+	if err := os.WriteFile(srcFile, []byte("int f() { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pyCmd := sandbox.ResolvePythonBin()
+	mgr := sandbox.NewSandboxManager()
+	if b := mgr.DefaultBackend(); b == sandbox.BackendWSL || b == sandbox.BackendDocker {
+		pyCmd = "python3"
+	}
+
+	// Case 1: Unlimited mode must not stop at 30 iterations when diagnostics/diffs keep changing.
+	engine := NewRemediationEngine(mgr)
+	engine.SetLLMRepairHook(func(ctx context.Context, req LLMRepairRequest) (string, error) {
+		val := req.Attempt
+		if req.Attempt == 32 {
+			val = 999
+		}
+		return fmt.Sprintf("--- a/unlim.c\n+++ b/unlim.c\n@@ -1,1 +1,1 @@\n-int f() { return 0; }\n+int f() { return %d; }\n", val), nil
+	})
+	buildCmd := pyCmd + ` -c "import sys; s=open('unlim.c').read(); sys.exit(0 if '999' in s else 1)"`
+	receipt, err := engine.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:   srcFile,
+		VulnClass:    "custom",
+		FaultLine:    1,
+		BuildCommand: buildCmd,
+		Unlimited:    true,
+		OutDir:       tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDualCriteria failed: %v", err)
+	}
+	if !receipt.DualVerified || receipt.IterationsUsed != 32 {
+		t.Fatalf("expected convergence at iteration 32 past old 30-cap, got verified=%v iters=%d", receipt.DualVerified, receipt.IterationsUsed)
+	}
+
+	// Case 2: Identical BUILD_FAILURE + identical diff triggers shouldAbortUnlimitedStall at StallCutoff=2.
+	engine.SetLLMRepairHook(func(ctx context.Context, req LLMRepairRequest) (string, error) {
+		return "--- a/unlim.c\n+++ b/unlim.c\n@@ -1,1 +1,1 @@\n-int f() { return 0; }\n+int f() { return 1; }\n", nil
+	})
+	stallReceipt, err := engine.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:   srcFile,
+		VulnClass:    "custom",
+		FaultLine:    1,
+		BuildCommand: pyCmd + ` -c "import sys; sys.stderr.write('same build error\n'); sys.exit(1)"`,
+		Unlimited:    true,
+		StallCutoff:  2,
+		OutDir:       tmpDir,
+	})
+	if err != nil {
+		t.Fatalf("VerifyDualCriteria stall test error: %v", err)
+	}
+	if stallReceipt.DualVerified || stallReceipt.IterationsUsed != 2 {
+		t.Fatalf("expected stall abort on iteration 2 for repeated BUILD_FAILURE, got verified=%v iters=%d", stallReceipt.DualVerified, stallReceipt.IterationsUsed)
+	}
+}
+
+func TestVerifyDualCriteria_MaterializeSymlinkFailsLoudly(t *testing.T) {
+	base := t.TempDir()
+	projDir := filepath.Join(base, "proj")
+	outsideDir := filepath.Join(base, "outside")
+	_ = os.MkdirAll(projDir, 0o755)
+	_ = os.MkdirAll(outsideDir, 0o755)
+	secret := filepath.Join(outsideDir, "secret.txt")
+	_ = os.WriteFile(secret, []byte("SECRET"), 0o600)
+	srcFile := filepath.Join(projDir, "app.c")
+	_ = os.WriteFile(srcFile, []byte("int f() { return 0; }\n"), 0o644)
+	if err := os.Symlink(secret, filepath.Join(projDir, "escape_link")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	engine := NewRemediationEngine(sandbox.NewSandboxManager())
+	engine.SetLLMRepairHook(func(ctx context.Context, req LLMRepairRequest) (string, error) {
+		return "--- a/app.c\n+++ b/app.c\n@@ -1,1 +1,1 @@\n-int f() { return 0; }\n+int f() { return 1; }\n", nil
+	})
+	_, err := engine.VerifyDualCriteria(context.Background(), PatchRequest{
+		SourceFile:          srcFile,
+		VulnClass:           "custom",
+		FaultLine:           1,
+		BuildCommand:        "echo should_not_run",
+		MaxRepairIterations: 1,
+		OutDir:              base,
+	})
+	if err == nil || !strings.Contains(err.Error(), "materialize VFS") {
+		t.Fatalf("expected MaterializeToDir symlink failure to abort loudly, got err=%v", err)
+	}
+}
+
+func TestRemediationConfigOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	customWork := filepath.Join(tmp, "custom_fuzz_ws")
+	customSkill := filepath.Join(tmp, "custom_skills")
+	scriptDir := filepath.Join(customSkill, "remediation", "scripts")
+	if err := os.MkdirAll(scriptDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scriptFile := filepath.Join(scriptDir, "custom_only_script.py")
+	if err := os.WriteFile(scriptFile, []byte("# ok\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prevEnv := os.Getenv("ARTEX_SKILL_DIR")
+	_ = os.Setenv("ARTEX_SKILL_DIR", customSkill)
+	t.Cleanup(func() {
+		if prevEnv == "" {
+			_ = os.Unsetenv("ARTEX_SKILL_DIR")
+		} else {
+			_ = os.Setenv("ARTEX_SKILL_DIR", prevEnv)
+		}
+	})
+
+	prevSnap := config.Snapshot()
+	config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+		s.Config.Runner.FuzzWorkspaceDir = customWork
+	})
+	t.Cleanup(func() {
+		config.UpdateSnapshot(func(s *config.RuntimeSnapshot) {
+			s.Config.Runner.FuzzWorkspaceDir = prevSnap.Config.Runner.FuzzWorkspaceDir
+		})
+	})
+
+	if got := defaultRemediationOutDir(); got != customWork {
+		t.Fatalf("defaultRemediationOutDir = %q, want %q", got, customWork)
+	}
+	if got := resolveSkillScript("skills", "remediation", "scripts", "custom_only_script.py"); filepath.Clean(got) != filepath.Clean(scriptFile) {
+		t.Fatalf("resolveSkillScript = %q, want %q", got, scriptFile)
 	}
 }

@@ -30,7 +30,7 @@ target AS (
        (ts.kind='company'     AND a.company_id = ts.company_id)
     OR (ts.kind='root_domain' AND (a.root_domain = ts.domain OR a.domain = ts.domain OR a.domain LIKE '%.' || ts.domain))
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
     OR (ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
@@ -121,9 +121,11 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 // current task and its direct sources: source scopes and anchored assets extend
 // the denominator, while fact anchors count as tested. No row is copied.
 func (s *AssetStore) TaskCoverageWithSources(taskID int64) (*Coverage, error) {
-	cov := &Coverage{ByType: []CoverageByType{}}
-	_ = s.db.QueryRow(`WITH `+directTaskContextCTE+`
-SELECT count(*) FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id`, taskID).Scan(&cov.ScopeRows)
+	cov := &Coverage{Enabled: s.CoverageEnabled(taskID), ByType: []CoverageByType{}}
+	if err := s.db.QueryRow(`WITH `+directTaskContextCTE+`
+SELECT count(*) FROM task_scope ts JOIN context_tasks ctx ON ctx.task_id=ts.task_id`, taskID).Scan(&cov.ScopeRows); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.Query(`WITH `+contextCoverageCTE+`
 SELECT target.type, count(*) AS total,
        count(*) FILTER (WHERE target.id IN (SELECT asset_id FROM tested)) AS tested
@@ -217,9 +219,9 @@ context_assets AS (
   FROM assets a
   JOIN task_scope ts ON (
        (ts.kind='company'     AND a.company_id=ts.company_id)
-    OR (ts.kind='root_domain' AND a.root_domain=ts.domain)
+    OR (ts.kind='root_domain' AND (a.root_domain=ts.domain OR a.domain=ts.domain OR a.domain LIKE '%.' || ts.domain))
     OR (ts.kind='subdomain'   AND a.domain=ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
     OR (ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value

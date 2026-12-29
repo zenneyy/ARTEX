@@ -44,27 +44,27 @@ func (r RetryRule) Or(fallback RetryRule) RetryRule {
 	return r
 }
 
-// retry knob bounds. A count above the cap turns a blip into a token bonfire;
-// an interval above an hour outlives any transient failure worth waiting out.
+// retry knob bounds. Exposed so callers and tests inspect the active ceiling
+// without duplicating constants.
 const (
-	maxRetryAttempts   = 20
-	maxRetryIntervalMS = 3600_000 // 1h
+	MaxRetryAttempts   = 100
+	MaxRetryIntervalMS = 86_400_000 // 24h
 )
 
 // Clamped returns the rule with out-of-range values pulled back into the sane
-// band (attempts within [-1, 20], interval within [0, 1h]).
+// band (attempts within [-1, MaxRetryAttempts], interval within [0, MaxRetryIntervalMS]).
 func (r RetryRule) Clamped() RetryRule {
 	if r.Attempts < -1 {
 		r.Attempts = -1
 	}
-	if r.Attempts > maxRetryAttempts {
-		r.Attempts = maxRetryAttempts
+	if r.Attempts > MaxRetryAttempts {
+		r.Attempts = MaxRetryAttempts
 	}
 	if r.IntervalMS < 0 {
 		r.IntervalMS = 0
 	}
-	if r.IntervalMS > maxRetryIntervalMS {
-		r.IntervalMS = maxRetryIntervalMS
+	if r.IntervalMS > MaxRetryIntervalMS {
+		r.IntervalMS = MaxRetryIntervalMS
 	}
 	return r
 }

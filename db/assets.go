@@ -111,7 +111,7 @@ func (s *AssetStore) withCompanyScopeMutation(fn func(*AssetStore) (int64, error
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if err := lockCompanyScopeMutation(tx); err != nil {
+	if err := lockCompanyScopeRead(tx); err != nil {
 		return 0, err
 	}
 	scoped := &AssetStore{db: s.db, company: s.company, tx: tx}
@@ -239,9 +239,10 @@ func marshalStringArray(items []string) string {
 	if len(items) == 0 {
 		return "{}"
 	}
+	replacer := strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 	escaped := make([]string, len(items))
 	for i, s := range items {
-		escaped[i] = `"` + strings.ReplaceAll(s, `"`, `\"`) + `"`
+		escaped[i] = `"` + replacer.Replace(s) + `"`
 	}
 	return "{" + strings.Join(escaped, ",") + "}"
 }
@@ -423,13 +424,25 @@ RETURNING id`, req.IP, csegVal, boundDomains, openPortsJSON, companyID, taskIDs)
 	return id, err
 }
 
+func (s *AssetStore) execer() interface {
+	Exec(query string, args ...any) (sql.Result, error)
+} {
+	if s.tx != nil {
+		return s.tx
+	}
+	return s.db
+}
+
 // AppendIPPort appends a {port, service} entry to an existing IP asset's open_ports.
 func (s *AssetStore) AppendIPPort(ipStr string, port int, serviceName string) error {
 	if ipStr == "" || port == 0 {
 		return nil
 	}
-	entry, _ := json.Marshal(map[string]any{"port": port, "service": serviceName})
-	_, err := s.db.Exec(`
+	entry, err := json.Marshal(map[string]any{"port": port, "service": serviceName})
+	if err != nil {
+		return err
+	}
+	_, err = s.execer().Exec(`
 UPDATE assets SET
     open_ports = (
         SELECT ARRAY(
@@ -449,7 +462,7 @@ func (s *AssetStore) AppendIPBoundDomain(ipStr, domain string) error {
 	if ipStr == "" || domain == "" {
 		return nil
 	}
-	_, err := s.db.Exec(`
+	_, err := s.execer().Exec(`
 UPDATE assets SET
     bound_domains = (SELECT ARRAY(SELECT DISTINCT unnest(bound_domains || ARRAY[$1::text]))),
     last_seen = now()
@@ -495,10 +508,12 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 	}
 
 	// side effect 1: ensure root domain exists
-	_, _ = s.UpsertRootDomain(UpsertRootDomainReq{
+	if _, err := s.UpsertRootDomain(UpsertRootDomainReq{
 		Domain: rootDomain,
 		TaskID: req.TaskID,
-	})
+	}); err != nil {
+		return 0, err
+	}
 
 	// side effect 2: if A/AAAA record, upsert each IP + bind domain.
 	// RecordValue is []string; each element may itself be comma-separated (legacy).
@@ -513,11 +528,13 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 				if ipStr == "" {
 					ipStr = candidate
 				}
-				_, _ = s.UpsertIP(UpsertIPReq{
+				if _, err := s.UpsertIP(UpsertIPReq{
 					IP:           candidate,
 					BoundDomains: []string{domain},
 					TaskID:       req.TaskID,
-				})
+				}); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}
@@ -822,7 +839,9 @@ RETURNING id`,
 	}
 
 	// side effects: register root_domain + subdomain as their own assets too
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	if err := s.linkHostAssets(domain, rootDomain, req.TaskID); err != nil {
+		return 0, err
+	}
 	if req.IP != "" {
 		var boundDomains []string
 		if domain != "" {
@@ -832,12 +851,14 @@ RETURNING id`,
 		if port > 0 {
 			openPorts = []PortService{{Port: port, Service: serviceName}}
 		}
-		_, _ = s.UpsertIP(UpsertIPReq{
+		if _, err := s.UpsertIP(UpsertIPReq{
 			IP:           req.IP,
 			BoundDomains: boundDomains,
 			OpenPorts:    openPorts,
 			TaskID:       req.TaskID,
-		})
+		}); err != nil {
+			return 0, err
+		}
 	}
 	return id, nil
 }
@@ -962,27 +983,36 @@ RETURNING id`,
 		if domain != "" {
 			boundDomains = []string{domain}
 		}
-		_, _ = s.UpsertIP(UpsertIPReq{
+		if _, err := s.UpsertIP(UpsertIPReq{
 			IP:           req.IP,
 			BoundDomains: boundDomains,
 			OpenPorts:    []PortService{{Port: req.Port, Service: serviceName}},
 			TaskID:       req.TaskID,
-		})
+		}); err != nil {
+			return 0, err
+		}
 	}
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	if err := s.linkHostAssets(domain, rootDomain, req.TaskID); err != nil {
+		return 0, err
+	}
 	return id, nil
 }
 
 // linkHostAssets ensures a service/endpoint's host is also registered as its own
 // root_domain and (when it's a real subdomain, not the apex or an IP) subdomain
-// asset — so those asset types stay populated and can anchor task scope. Best-effort.
-func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64) {
+// asset — so those asset types stay populated and can anchor task scope.
+func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64) error {
 	if rootDomain != "" {
-		_, _ = s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID})
+		if _, err := s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID}); err != nil {
+			return err
+		}
 	}
 	if domain != "" && domain != rootDomain && net.ParseIP(domain) == nil {
-		_, _ = s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
+		if _, err := s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID}); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 // =====================================================================
@@ -1100,9 +1130,13 @@ RETURNING id`,
 	}
 	// side effects: endpoint previously registered none — register its host as
 	// root_domain + subdomain(+IP) so those asset types get populated too.
-	s.linkHostAssets(domain, rootDomain, req.TaskID)
+	if err := s.linkHostAssets(domain, rootDomain, req.TaskID); err != nil {
+		return 0, err
+	}
 	if req.IP != "" {
-		_, _ = s.UpsertIP(UpsertIPReq{IP: req.IP, TaskID: req.TaskID})
+		if _, err := s.UpsertIP(UpsertIPReq{IP: req.IP, TaskID: req.TaskID}); err != nil {
+			return 0, err
+		}
 	}
 	return id, nil
 }
@@ -1530,13 +1564,7 @@ func (s *AssetStore) DeleteByIDs(ids []int64) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	placeholders := make([]string, len(ids))
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		placeholders[i] = fmt.Sprintf("$%d", i+1)
-		args[i] = id
-	}
-	res, err := s.db.Exec("DELETE FROM assets WHERE id IN ("+strings.Join(placeholders, ",")+")", args...)
+	res, err := s.db.Exec("DELETE FROM assets WHERE id = ANY($1::bigint[])", ids)
 	if err != nil {
 		return 0, err
 	}
@@ -1643,12 +1671,6 @@ func (s *AssetStore) ResolveHostAssets(taskID int64, hosts, urls []string, max i
 	if (len(hosts) == 0 && len(urls) == 0) || max <= 0 {
 		return nil, nil
 	}
-	if len(hosts) > 24 {
-		hosts = hosts[:24]
-	}
-	if len(urls) > 24 {
-		urls = urls[:24]
-	}
 	q := `SELECT a.id,
        (CASE WHEN EXISTS (SELECT 1 FROM unnest($2::text[]) u WHERE u<>'' AND u=COALESCE(a.url,'')) THEN 0 ELSE 1 END) AS rank
 FROM assets a
@@ -1658,7 +1680,10 @@ WHERE $1 = ANY(a.task_ids)
      OR COALESCE(a.root_domain,'') = ANY($3::text[])
      OR EXISTS (SELECT 1 FROM unnest($2::text[]) u
                 WHERE u<>'' AND COALESCE(a.url,'')<>''
-                  AND (left(a.url, length(u))=u OR left(u, length(a.url))=a.url))
+                  AND (
+                        (left(a.url, length(u))=u AND (right(u, 1)='/' OR substring(a.url from length(u)+1 for 1) IN ('', '/', '?', '#')))
+                     OR (left(u, length(a.url))=a.url AND (right(a.url, 1)='/' OR substring(u from length(a.url)+1 for 1) IN ('', '/', '?', '#')))
+                  ))
   )
 ORDER BY rank, a.id
 LIMIT $4`
@@ -1692,29 +1717,40 @@ func (d *DB) TrafficHostsStillShared(ctx context.Context, taskID, explorationID 
 		return shared, nil
 	}
 	wanted := make(map[string]struct{}, len(hosts))
+	wantedSlice := make([]string, 0, len(hosts))
 	for _, host := range hosts {
 		host = strings.ToLower(strings.TrimSpace(host))
 		if host != "" {
-			wanted[host] = struct{}{}
+			if _, ok := wanted[host]; !ok {
+				wanted[host] = struct{}{}
+				wantedSlice = append(wantedSlice, host)
+			}
 		}
 	}
-	if len(wanted) == 0 {
+	if len(wantedSlice) == 0 {
 		return shared, nil
 	}
 	rows, err := d.QueryContext(ctx, `
 SELECT COALESCE(a.domain,''), COALESCE(a.ip,''), COALESCE(a.url,'')
 FROM assets a
-WHERE EXISTS (
-  SELECT 1 FROM tasks t
-  WHERE t.id<>$1 AND t.deleted_at IS NULL AND t.id=ANY(a.task_ids)
-) OR EXISTS (
-  SELECT 1
-  FROM exploration_anchors ea
-  JOIN exploration_nodes n ON n.id=ea.node_id
-  JOIN tasks t ON t.exploration_id=n.exploration_id
-  WHERE ea.asset_id=a.id AND t.id<>$1 AND t.deleted_at IS NULL
-    AND n.exploration_id<>$2
-)`, taskID, explorationID)
+WHERE (
+  lower(COALESCE(a.domain,'')) = ANY($3::text[])
+  OR lower(COALESCE(a.ip,'')) = ANY($3::text[])
+  OR lower(trim(both '[]' from COALESCE(substring(COALESCE(a.url,'') from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/@]+@)?(\[[^\]]+\]|[^/:?#]+)'),''))) = ANY($3::text[])
+)
+AND (
+  EXISTS (
+    SELECT 1 FROM tasks t
+    WHERE t.id<>$1 AND t.deleted_at IS NULL AND t.id=ANY(a.task_ids)
+  ) OR EXISTS (
+    SELECT 1
+    FROM exploration_anchors ea
+    JOIN exploration_nodes n ON n.id=ea.node_id
+    JOIN tasks t ON t.exploration_id=n.exploration_id
+    WHERE ea.asset_id=a.id AND t.id<>$1 AND t.deleted_at IS NULL
+      AND n.exploration_id<>$2
+  )
+)`, taskID, explorationID, wantedSlice)
 	if err != nil {
 		return nil, err
 	}

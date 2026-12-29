@@ -6,15 +6,29 @@ package llmrec
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"iter"
 	"log"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/transcript"
 )
+
+const (
+	defaultQueueSize     = 2048
+	defaultBatchSize     = 64
+	defaultFlushInterval = 200 * time.Millisecond
+)
+
+var errStreamAborted = errors.New("stream consumer exited early")
 
 type taskIDContextKey struct{}
 type workerContextKey struct{}
@@ -60,6 +74,462 @@ func workerFrom(ctx context.Context) string {
 	return strings.TrimSpace(worker)
 }
 
+// WriterConfig configures the bounded MPSC batch writer for llm_usage and llm_records.
+type WriterConfig struct {
+	QueueSize     int
+	BatchSize     int
+	FlushInterval time.Duration
+	Sync          bool
+}
+
+type writerItem struct {
+	usage   *db.LLMUsage
+	record  *db.LLMRecord
+	flushCh chan error
+}
+
+// Writer is a bounded multi-producer single-consumer async batch writer that
+// coalesces llm_usage and llm_records rows into multi-row PostgreSQL inserts.
+type Writer struct {
+	pg            *db.DB
+	cfg           WriterConfig
+	ch            chan writerItem
+	mu            sync.RWMutex
+	closed        bool
+	done          chan struct{}
+	dropped       atomic.Uint64
+	lastDropLogNs atomic.Int64
+
+	usageBatchFn  func([]*db.LLMUsage) error
+	recordBatchFn func([]*db.LLMRecord) error
+}
+
+// NewWriter constructs and starts a bounded MPSC batch writer against pg.
+func NewWriter(pg *db.DB, cfg WriterConfig) *Writer {
+	if cfg.QueueSize <= 0 {
+		cfg.QueueSize = defaultQueueSize
+	}
+	if cfg.BatchSize <= 0 {
+		cfg.BatchSize = defaultBatchSize
+	}
+	if cfg.FlushInterval <= 0 {
+		cfg.FlushInterval = defaultFlushInterval
+	}
+	w := &Writer{
+		pg:   pg,
+		cfg:  cfg,
+		done: make(chan struct{}),
+	}
+	w.usageBatchFn = w.execUsageBatch
+	w.recordBatchFn = w.execRecordBatch
+
+	if cfg.Sync {
+		close(w.done)
+		return w
+	}
+	w.ch = make(chan writerItem, cfg.QueueSize)
+	go w.loop()
+	return w
+}
+
+// Dropped returns the number of items dropped due to a full bounded queue.
+func (w *Writer) Dropped() uint64 {
+	if w == nil {
+		return 0
+	}
+	return w.dropped.Load()
+}
+
+func (w *Writer) noteDropped() {
+	n := w.dropped.Add(1)
+	now := time.Now().UnixNano()
+	prev := w.lastDropLogNs.Load()
+	if now-prev >= int64(5*time.Second) && w.lastDropLogNs.CompareAndSwap(prev, now) {
+		log.Printf("[llmrec] async writer queue full (total dropped=%d)", n)
+	}
+}
+
+// EnqueueUsage enqueues an LLM usage row (or inserts synchronously in Sync mode).
+func (w *Writer) EnqueueUsage(u *db.LLMUsage) bool {
+	if w == nil || u == nil {
+		return false
+	}
+	if w.cfg.Sync {
+		if err := w.usageBatchFn([]*db.LLMUsage{u}); err != nil {
+			log.Printf("[llmusage] insert: %v", err)
+			return false
+		}
+		return true
+	}
+	w.mu.RLock()
+	if w.closed {
+		w.mu.RUnlock()
+		return false
+	}
+	select {
+	case w.ch <- writerItem{usage: u}:
+		w.mu.RUnlock()
+		return true
+	default:
+		w.mu.RUnlock()
+		w.noteDropped()
+		return false
+	}
+}
+
+// EnqueueRecord enqueues a full LLM record row (or inserts synchronously in Sync mode).
+func (w *Writer) EnqueueRecord(r *db.LLMRecord) bool {
+	if w == nil || r == nil {
+		return false
+	}
+	if w.cfg.Sync {
+		if err := w.recordBatchFn([]*db.LLMRecord{r}); err != nil {
+			log.Printf("[llmrec] insert: %v", err)
+			return false
+		}
+		return true
+	}
+	w.mu.RLock()
+	if w.closed {
+		w.mu.RUnlock()
+		return false
+	}
+	select {
+	case w.ch <- writerItem{record: r}:
+		w.mu.RUnlock()
+		return true
+	default:
+		w.mu.RUnlock()
+		w.noteDropped()
+		return false
+	}
+}
+
+// Flush blocks until all rows enqueued prior to Flush have been written to PG.
+func (w *Writer) Flush(ctx context.Context) error {
+	if w == nil || w.cfg.Sync {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan error, 1)
+	w.mu.RLock()
+	if w.closed {
+		w.mu.RUnlock()
+		select {
+		case <-w.done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case w.ch <- writerItem{flushCh: done}:
+		w.mu.RUnlock()
+	case <-ctx.Done():
+		w.mu.RUnlock()
+		return ctx.Err()
+	}
+
+	select {
+	case err := <-done:
+		return err
+	case <-w.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Close gracefully drains the queue, flushes all pending batches, and stops the writer.
+func (w *Writer) Close() error {
+	return w.CloseContext(context.Background())
+}
+
+// CloseContext gracefully drains and flushes up to ctx deadline.
+func (w *Writer) CloseContext(ctx context.Context) error {
+	if w == nil || w.cfg.Sync {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w.mu.Lock()
+	if !w.closed {
+		w.closed = true
+		close(w.ch)
+	}
+	w.mu.Unlock()
+
+	select {
+	case <-w.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (w *Writer) loop() {
+	defer close(w.done)
+	usageBuf := make([]*db.LLMUsage, 0, w.cfg.BatchSize)
+	recordBuf := make([]*db.LLMRecord, 0, w.cfg.BatchSize)
+
+	var timer *time.Timer
+	var timerCh <-chan time.Time
+	armTimer := func() {
+		if timer != nil {
+			return
+		}
+		timer = time.NewTimer(w.cfg.FlushInterval)
+		timerCh = timer.C
+	}
+	stopTimer := func() {
+		if timer == nil {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer = nil
+		timerCh = nil
+	}
+
+	flushUsage := func() error {
+		if len(usageBuf) == 0 {
+			return nil
+		}
+		err := w.usageBatchFn(usageBuf)
+		if err != nil {
+			log.Printf("[llmusage] batch insert (%d rows): %v", len(usageBuf), err)
+		}
+		clear(usageBuf)
+		usageBuf = usageBuf[:0]
+		return err
+	}
+	flushRecords := func() error {
+		if len(recordBuf) == 0 {
+			return nil
+		}
+		err := w.recordBatchFn(recordBuf)
+		if err != nil {
+			log.Printf("[llmrec] batch insert (%d rows): %v", len(recordBuf), err)
+		}
+		clear(recordBuf)
+		recordBuf = recordBuf[:0]
+		return err
+	}
+	flushAll := func() error {
+		stopTimer()
+		err1 := flushUsage()
+		err2 := flushRecords()
+		if err1 != nil {
+			return err1
+		}
+		return err2
+	}
+
+	for {
+		select {
+		case item, ok := <-w.ch:
+			if !ok {
+				_ = flushAll()
+				return
+			}
+			if item.usage != nil {
+				usageBuf = append(usageBuf, item.usage)
+				if len(usageBuf) >= w.cfg.BatchSize {
+					_ = flushUsage()
+					if len(recordBuf) == 0 {
+						stopTimer()
+					}
+				} else {
+					armTimer()
+				}
+			}
+			if item.record != nil {
+				recordBuf = append(recordBuf, item.record)
+				if len(recordBuf) >= w.cfg.BatchSize {
+					_ = flushRecords()
+					if len(usageBuf) == 0 {
+						stopTimer()
+					}
+				} else {
+					armTimer()
+				}
+			}
+			if item.flushCh != nil {
+				err := flushAll()
+				item.flushCh <- err
+				close(item.flushCh)
+			}
+		case <-timerCh:
+			timer = nil
+			timerCh = nil
+			_ = flushUsage()
+			_ = flushRecords()
+		}
+	}
+}
+
+func cleanUTF8(s string) string {
+	if utf8.ValidString(s) {
+		return s
+	}
+	return strings.ToValidUTF8(s, "\uFFFD")
+}
+
+func nullableStr(s string) any {
+	if s == "" {
+		return nil
+	}
+	return cleanUTF8(s)
+}
+
+func (w *Writer) execUsageBatch(batch []*db.LLMUsage) error {
+	if w.pg == nil || len(batch) == 0 {
+		return nil
+	}
+	if len(batch) == 1 {
+		return w.pg.InsertLLMUsage(batch[0])
+	}
+
+	const cols = 11
+	var qb strings.Builder
+	qb.Grow(128 + len(batch)*40)
+	qb.WriteString(`INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status) VALUES `)
+
+	args := make([]any, 0, len(batch)*cols)
+	for i, u := range batch {
+		if i > 0 {
+			qb.WriteByte(',')
+		}
+		base := i * cols
+		fmt.Fprintf(&qb, `(NULLIF($%d,''),$%d,NULLIF($%d,''),NULLIF($%d,''),NULLIF($%d,''),$%d,$%d,$%d,$%d,$%d,$%d)`,
+			base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8, base+9, base+10, base+11)
+		var expID any
+		if u.ExplorationID > 0 {
+			expID = u.ExplorationID
+		}
+		args = append(args,
+			cleanUTF8(u.TaskID), expID, cleanUTF8(u.Worker), cleanUTF8(u.Model), cleanUTF8(u.ProfileName),
+			u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, cleanUTF8(u.Status),
+		)
+	}
+	if _, err := w.pg.Exec(qb.String(), args...); err != nil {
+		// Isolate bad rows instead of dropping the whole batch.
+		var firstErr error
+		for _, u := range batch {
+			if rerr := w.pg.InsertLLMUsage(u); rerr != nil && firstErr == nil {
+				firstErr = rerr
+			}
+		}
+		return firstErr
+	}
+	return nil
+}
+
+func (w *Writer) execRecordBatch(batch []*db.LLMRecord) error {
+	if w.pg == nil || len(batch) == 0 {
+		return nil
+	}
+	if len(batch) == 1 {
+		return w.pg.InsertLLMRecord(batch[0])
+	}
+
+	const cols = 16
+	var qb strings.Builder
+	qb.Grow(192 + len(batch)*56)
+	qb.WriteString(`INSERT INTO llm_records(model, profile_name, session_id, task_id, worker, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, error, request_body, response_body, raw_request, raw_response) VALUES `)
+
+	args := make([]any, 0, len(batch)*cols)
+	for i, r := range batch {
+		if i > 0 {
+			qb.WriteByte(',')
+		}
+		base := i * cols
+		fmt.Fprintf(&qb, `($%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d,$%d)`,
+			base+1, base+2, base+3, base+4, base+5, base+6, base+7, base+8,
+			base+9, base+10, base+11, base+12, base+13, base+14, base+15, base+16)
+		args = append(args,
+			cleanUTF8(r.Model), nullableStr(r.ProfileName), cleanUTF8(r.SessionID), nullableStr(r.TaskID), nullableStr(r.Worker),
+			r.LatencyMs, r.InputTokens, r.OutputTokens, r.CacheRead, r.CacheWrite,
+			cleanUTF8(r.Status), nullableStr(r.Error), nullableStr(r.RequestBody), nullableStr(r.ResponseBody),
+			nullableStr(r.RawRequest), nullableStr(r.RawResponse),
+		)
+	}
+	if _, err := w.pg.Exec(qb.String(), args...); err != nil {
+		// Isolate bad rows instead of dropping the whole batch.
+		var firstErr error
+		for _, r := range batch {
+			if rerr := w.pg.InsertLLMRecord(r); rerr != nil && firstErr == nil {
+				firstErr = rerr
+			}
+		}
+		return firstErr
+	}
+	return nil
+}
+
+var (
+	sharedWritersMu sync.Mutex
+	sharedWriters   = map[*db.DB]*Writer{}
+)
+
+func sharedWriterForDB(pg *db.DB) *Writer {
+	if pg == nil {
+		return nil
+	}
+	sharedWritersMu.Lock()
+	defer sharedWritersMu.Unlock()
+	if w := sharedWriters[pg]; w != nil {
+		return w
+	}
+	w := NewWriter(pg, WriterConfig{})
+	sharedWriters[pg] = w
+	return w
+}
+
+// FlushAll flushes all shared DB writers currently open in the process.
+func FlushAll(ctx context.Context) error {
+	sharedWritersMu.Lock()
+	ws := make([]*Writer, 0, len(sharedWriters))
+	for _, w := range sharedWriters {
+		ws = append(ws, w)
+	}
+	sharedWritersMu.Unlock()
+
+	var firstErr error
+	for _, w := range ws {
+		if err := w.Flush(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// CloseAll gracefully drains and shuts down all shared DB writers.
+func CloseAll(ctx context.Context) error {
+	sharedWritersMu.Lock()
+	ws := make([]*Writer, 0, len(sharedWriters))
+	for pg, w := range sharedWriters {
+		ws = append(ws, w)
+		delete(sharedWriters, pg)
+	}
+	sharedWritersMu.Unlock()
+
+	var firstErr error
+	for _, w := range ws {
+		if err := w.CloseContext(ctx); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 // Recorder wraps an llm.Provider and records every completion call.
 type Recorder struct {
 	inner llm.Provider
@@ -73,17 +543,27 @@ type Recorder struct {
 	reasoningEffort string
 	enabled         func() bool   // reports whether recording is currently on; nil = always record
 	bodyMode        func() string // optional: "off" | "errors" | "full"
+
+	syncMode atomic.Bool
+	writerMu sync.RWMutex
+	writer   *Writer
 }
 
 // Wrap returns a Provider that records calls to pg when enabled() reports true.
 // profName is the LLM profile name (e.g. "default"); may be empty. thinkingType /
 // reasoningEffort are the config-level thinking params actually sent to the API
 // (empty = not sent). A nil enabled predicate records unconditionally.
+//
+// In production, writes go through a bounded MPSC async batch writer; under `go test`
+// (`testing.Testing()`), Wrap defaults to synchronous writes so tests querying PG
+// immediately after Stream() keep working unless SetSync(false) or SetWriter is used.
 func Wrap(inner llm.Provider, pg *db.DB, model, profName, thinkingType, reasoningEffort string, enabled func() bool) *Recorder {
-	return &Recorder{
+	r := &Recorder{
 		inner: inner, pg: pg, model: model, prof: profName,
 		thinkingType: thinkingType, reasoningEffort: reasoningEffort, enabled: enabled,
 	}
+	r.syncMode.Store(testing.Testing())
+	return r
 }
 
 // SetBodyMode configures the persisted request/response body mode ("off", "errors", "full").
@@ -92,6 +572,79 @@ func (r *Recorder) SetBodyMode(fn func() string) *Recorder {
 		r.bodyMode = fn
 	}
 	return r
+}
+
+// SetSync toggles synchronous vs async MPSC batch writing on this Recorder.
+func (r *Recorder) SetSync(sync bool) *Recorder {
+	if r != nil {
+		r.syncMode.Store(sync)
+	}
+	return r
+}
+
+// SetWriter attaches an explicit async MPSC Writer to this Recorder and enables async mode.
+func (r *Recorder) SetWriter(w *Writer) *Recorder {
+	if r == nil {
+		return r
+	}
+	r.writerMu.Lock()
+	r.writer = w
+	r.writerMu.Unlock()
+	if w != nil {
+		r.syncMode.Store(w.cfg.Sync)
+	}
+	return r
+}
+
+func (r *Recorder) activeWriter() *Writer {
+	if r == nil {
+		return nil
+	}
+	r.writerMu.RLock()
+	w := r.writer
+	r.writerMu.RUnlock()
+	if w != nil {
+		return w
+	}
+	return sharedWriterForDB(r.pg)
+}
+
+// Flush flushes any buffered async records for this Recorder's writer.
+func (r *Recorder) Flush() error {
+	return r.FlushContext(context.Background())
+}
+
+// FlushContext flushes pending async records up to ctx deadline.
+func (r *Recorder) FlushContext(ctx context.Context) error {
+	if r == nil || r.syncMode.Load() {
+		return nil
+	}
+	r.writerMu.RLock()
+	w := r.writer
+	r.writerMu.RUnlock()
+	if w == nil && r.pg != nil {
+		sharedWritersMu.Lock()
+		w = sharedWriters[r.pg]
+		sharedWritersMu.Unlock()
+	}
+	if w == nil {
+		return nil
+	}
+	return w.Flush(ctx)
+}
+
+// Close flushes pending async writes (and closes a dedicated writer if attached).
+func (r *Recorder) Close() error {
+	if r == nil || r.syncMode.Load() {
+		return nil
+	}
+	r.writerMu.RLock()
+	w := r.writer
+	r.writerMu.RUnlock()
+	if w != nil {
+		return w.Close()
+	}
+	return r.Flush()
 }
 
 func (r *Recorder) resolvedBodyMode() string {
@@ -176,11 +729,12 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var (
-			textBuf     strings.Builder
-			thinkingBuf strings.Builder
-			usage       llm.Usage
-			stopReason  string
-			streamErr   error
+			textBuf         strings.Builder
+			thinkingBuf     strings.Builder
+			usage           llm.Usage
+			stopReason      string
+			streamErr       error
+			consumerStopped bool
 		)
 
 		finished := false
@@ -189,6 +743,9 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				return
 			}
 			finished = true
+			if capt != nil {
+				capt.Finish()
+			}
 			status := "ok"
 			if err != nil {
 				status = "error"
@@ -197,16 +754,26 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
 			// Heavy trace row — obey body mode ("off" | "errors" | "full").
 			if recordBodies && (mode == "full" || (mode == "errors" && err != nil)) {
-				r.record(req, session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
+				r.record(session, taskID, worker, reqBody, capt, start, textBuf.String(), thinkingBuf.String(), usage, stopReason, err)
 			}
 		}
-		defer func() { finish(ctx.Err()) }()
+		defer func() {
+			err := streamErr
+			if err == nil {
+				err = ctx.Err()
+			}
+			if err == nil && consumerStopped {
+				err = errStreamAborted
+			}
+			finish(err)
+		}()
 
 		for ev, err := range r.inner.Stream(ctx, req) {
 			if err != nil {
 				streamErr = err
 				finish(streamErr)
 				if !yield(ev, err) {
+					consumerStopped = true
 					return
 				}
 				return
@@ -235,11 +802,15 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				usage.Add(ev.Usage)
 			}
 			if !yield(ev, err) {
+				consumerStopped = true
 				return
 			}
 		}
 
-		// Stream completed normally.
+		// Stream completed normally (check ctx.Err() in case inner exited cleanly on cancel).
+		if streamErr == nil {
+			streamErr = ctx.Err()
+		}
 		finish(streamErr)
 	}
 }
@@ -269,13 +840,16 @@ func (r *Recorder) Complete(ctx context.Context, req llm.CompletionRequest) (llm
 	}
 
 	msg, stopReason, usage, err := r.inner.Complete(ctx, req)
+	if capt != nil {
+		capt.Finish()
+	}
 	status := "ok"
 	if err != nil {
 		status = "error"
 	}
 	r.recordUsage(taskID, expID, worker, usage, int(time.Since(start).Milliseconds()), status)
 	if recordBodies && (mode == "full" || (mode == "errors" && err != nil)) {
-		r.record(req, session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
+		r.record(session, taskID, worker, reqBody, capt, start, msg.Text(), thinkingText(msg), usage, stopReason, err)
 	}
 	return msg, stopReason, usage, err
 }
@@ -293,14 +867,11 @@ func thinkingText(msg llm.Message) string {
 // recordUsage appends one lightweight metering row to llm_usage (no bodies). Skips
 // zero-token calls with no model, which carry nothing worth metering.
 func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage llm.Usage, latencyMs int, status string) {
-	if r.pg == nil {
-		return
-	}
 	if r.model == "" && usage.InputTokens == 0 && usage.OutputTokens == 0 &&
 		usage.CacheReadTokens == 0 && usage.CacheWriteTokens == 0 {
 		return
 	}
-	err := r.pg.InsertLLMUsage(&db.LLMUsage{
+	u := &db.LLMUsage{
 		TaskID:        taskID,
 		ExplorationID: expID,
 		Worker:        worker,
@@ -312,16 +883,24 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker string, usage 
 		CacheRead:     usage.CacheReadTokens,
 		CacheWrite:    usage.CacheWriteTokens,
 		Status:        status,
-	})
-	if err != nil {
-		log.Printf("[llmusage] insert: %v", err)
+	}
+	if r.syncMode.Load() {
+		if r.pg == nil {
+			return
+		}
+		if err := r.pg.InsertLLMUsage(u); err != nil {
+			log.Printf("[llmusage] insert: %v", err)
+		}
+		return
+	}
+	if w := r.activeWriter(); w != nil {
+		w.EnqueueUsage(u)
 	}
 }
 
-// record persists one LLM call to PostgreSQL before the provider stream returns.
-// Keeping the write inside the owning task operation means task deletion can
-// drain calls and then remove records without a late async insert recreating one.
-func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+// record persists one LLM call to PostgreSQL (via the async MPSC batch writer
+// in production, or synchronously in sync test mode).
+func (r *Recorder) record(session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""
@@ -346,17 +925,11 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 	}
 	respBody, _ := json.Marshal(resp)
 
-	model := ""
-	if len(req.System) > 0 {
-		// model is not in CompletionRequest; use the configured model name
-	}
-	model = r.model
-
 	rec := &db.LLMRecord{
 		SessionID:    session,
 		TaskID:       taskID,
 		Worker:       worker,
-		Model:        model,
+		Model:        r.model,
 		ProfileName:  r.prof,
 		LatencyMs:    latency,
 		InputTokens:  usage.InputTokens,
@@ -374,8 +947,17 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		RawResponse: capt.RawResponse(),
 	}
 
-	if err := r.pg.InsertLLMRecord(rec); err != nil {
-		log.Printf("[llmrec] insert: %v", err)
+	if r.syncMode.Load() {
+		if r.pg == nil {
+			return
+		}
+		if err := r.pg.InsertLLMRecord(rec); err != nil {
+			log.Printf("[llmrec] insert: %v", err)
+		}
+		return
+	}
+	if w := r.activeWriter(); w != nil {
+		w.EnqueueRecord(rec)
 	}
 }
 

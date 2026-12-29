@@ -11,10 +11,14 @@ func presetTemplate(id string) string {
 	switch strings.ToLower(strings.TrimSpace(id)) {
 	case "opencode-go":
 		return "opencode_go"
+	case "kimi":
+		return "kimi"
 	case "zhipu":
 		return "zhipu"
 	case "minimax":
 		return "minimax"
+	case "ollama-cloud":
+		return "ollama_cloud"
 	case "deepseek":
 		return "deepseek"
 	case "siliconflow":

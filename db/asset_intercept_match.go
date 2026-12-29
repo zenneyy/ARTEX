@@ -3,9 +3,26 @@ package db
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 )
+
+var assetCIDRCache sync.Map // trimmed pattern string -> netip.Prefix
+
+func parseAssetCIDR(pattern string) (netip.Prefix, bool) {
+	if cached, ok := assetCIDRCache.Load(pattern); ok {
+		return cached.(netip.Prefix), true
+	}
+	p, err := netip.ParsePrefix(pattern)
+	if err != nil {
+		return netip.Prefix{}, false
+	}
+	p = p.Masked()
+	assetCIDRCache.Store(pattern, p)
+	return p, true
+}
 
 // 资产拦截规则的匹配/执行层。asset_intercept.go 只负责规则存储，这里负责把
 // 「目标资产」的域名/IP/URL 与启用中的规则做匹配。供 agent 工具（add_intent、
@@ -87,12 +104,17 @@ func matchOne(r AssetInterceptRule, domains, ips, urls []string) (string, bool) 
 			}
 		}
 	case "cidr":
-		_, ipnet, err := net.ParseCIDR(p)
-		if err != nil {
+		prefix, ok := parseAssetCIDR(p)
+		if !ok {
 			return "", false
 		}
 		for _, ip := range ips {
-			if pip := net.ParseIP(strings.TrimSpace(ip)); pip != nil && ipnet.Contains(pip) {
+			addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+			if err != nil {
+				continue
+			}
+			addr = addr.Unmap()
+			if prefix.Contains(addr) {
 				return ip, true
 			}
 		}
@@ -176,20 +198,33 @@ type AssetGateDecision struct {
 }
 
 // EvaluateAssetGate 执行任务级闸门判定：
-//  1. 命中任一启用的 blockRules → 拒绝（拦截原因）。
-//  2. 否则若 allowRules 存在启用项且都不命中 → 拒绝（不在允许范围）。
-//  3. 否则放行。
-//
-// allowRules 为空/无启用项时，允许闸门不生效（即不启用白名单，全部放行），
-// 避免「未配置允许规则」把所有资产挡掉。
+//  1. 命中任一启用的显式阻断规则（非内置，含任务级 block 或用户自定义全局规则）→ 拒绝。
+//  2. 若 allowRules 存在启用项：命中任一允许规则 → 放行（可覆盖全局内置 `.gov`/`.edu` 默认规则）；
+//     都不命中 → 拒绝（不在允许范围）。
+//  3. 否则检查启用的内置默认阻断规则（Builtin=true），命中 → 拒绝；未命中 → 放行。
 func EvaluateAssetGate(blockRules, allowRules []AssetInterceptRule, domains, ips, urls []string) AssetGateDecision {
-	if rule, _, ok := MatchAssetInterceptRules(blockRules, domains, ips, urls); ok {
+	var explicitBlocks, builtinBlocks []AssetInterceptRule
+	for _, r := range blockRules {
+		if !r.Enabled {
+			continue
+		}
+		if r.Builtin {
+			builtinBlocks = append(builtinBlocks, r)
+		} else {
+			explicitBlocks = append(explicitBlocks, r)
+		}
+	}
+	if rule, _, ok := MatchAssetInterceptRules(explicitBlocks, domains, ips, urls); ok {
 		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
 	if hasEnabledRule(allowRules) {
 		if _, _, ok := MatchAssetInterceptRules(allowRules, domains, ips, urls); !ok {
 			return AssetGateDecision{Allowed: false, Reason: "不在任务允许(白名单)范围内，不允许测试"}
 		}
+		return AssetGateDecision{Allowed: true}
+	}
+	if rule, _, ok := MatchAssetInterceptRules(builtinBlocks, domains, ips, urls); ok {
+		return AssetGateDecision{Allowed: false, Reason: rule.Reason()}
 	}
 	return AssetGateDecision{Allowed: true}
 }
@@ -214,6 +249,64 @@ func (s *AssetStore) ListAssetInterceptRules() ([]AssetInterceptRule, error) {
 // CheckAssetsIntercept 按 id 载入资产，逐个执行「先拦截后允许」闸门判定，返回所有
 // 被拒的资产。拦截规则 = 全局 ∪ 任务级 block；允许规则 = 任务级 allow（仅本任务）。
 // 无 id 时快速返回。用全局 GetByIDs（不受任务范围过滤）以保证拦截不被 scope 削弱。
+func assetMatchesTaskScope(scopes []TaskScope, domains, ips []string) bool {
+	if len(scopes) == 0 {
+		return false
+	}
+	for _, sc := range scopes {
+		kind := strings.ToLower(strings.TrimSpace(sc.Kind))
+		dom := DomainKey(sc.Domain)
+		if dom == "" {
+			dom = DomainKey(sc.Value)
+		}
+		switch kind {
+		case "root_domain":
+			if dom == "" {
+				continue
+			}
+			for _, d := range domains {
+				dk := DomainKey(d)
+				if dk == dom || strings.HasSuffix(dk, "."+dom) {
+					return true
+				}
+			}
+		case "subdomain":
+			if dom == "" {
+				continue
+			}
+			for _, d := range domains {
+				if DomainKey(d) == dom {
+					return true
+				}
+			}
+		case "ip", "cidr":
+			netStr := strings.TrimSpace(sc.Net)
+			if netStr == "" {
+				netStr = strings.TrimSpace(sc.Value)
+			}
+			if !strings.Contains(netStr, "/") && netStr != "" {
+				if addr, err := netip.ParseAddr(netStr); err == nil {
+					addr = addr.Unmap()
+					for _, ip := range ips {
+						if cand, cerr := netip.ParseAddr(strings.TrimSpace(ip)); cerr == nil && cand.Unmap() == addr {
+							return true
+						}
+					}
+				}
+				continue
+			}
+			if prefix, ok := parseAssetCIDR(netStr); ok {
+				for _, ip := range ips {
+					if cand, cerr := netip.ParseAddr(strings.TrimSpace(ip)); cerr == nil && prefix.Contains(cand.Unmap()) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInterceptHit, error) {
 	if len(ids) == 0 {
 		return nil, nil
@@ -223,6 +316,7 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 		return nil, err
 	}
 	var allowRules []AssetInterceptRule
+	var scopes []TaskScope
 	if taskID > 0 {
 		tb, ta, err := s.TaskInterceptRulesSplit(taskID)
 		if err != nil {
@@ -230,6 +324,7 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 		}
 		blockRules = append(blockRules, tb...)
 		allowRules = ta
+		scopes, _ = s.ListTaskScope(taskID)
 	}
 	// 既无拦截规则、也无启用的允许规则 → 无需判定，全部放行。
 	if len(blockRules) == 0 && !hasEnabledRule(allowRules) {
@@ -239,10 +334,22 @@ func (s *AssetStore) CheckAssetsIntercept(taskID int64, ids []int64) ([]AssetInt
 	if err != nil {
 		return nil, err
 	}
+	var explicitBlocks []AssetInterceptRule
+	for _, r := range blockRules {
+		if r.Enabled && !r.Builtin {
+			explicitBlocks = append(explicitBlocks, r)
+		}
+	}
 	var hits []AssetInterceptHit
 	for _, a := range assets {
 		domains, ips, urls := a.interceptCandidates()
-		if d := EvaluateAssetGate(blockRules, allowRules, domains, ips, urls); !d.Allowed {
+		rulesForAsset := blockRules
+		// If the asset is explicitly authorized by task_scope, waive global Builtin blocklist rules
+		// while preserving all explicit task-level or operator-defined block rules.
+		if !hasEnabledRule(allowRules) && assetMatchesTaskScope(scopes, domains, ips) {
+			rulesForAsset = explicitBlocks
+		}
+		if d := EvaluateAssetGate(rulesForAsset, allowRules, domains, ips, urls); !d.Allowed {
 			hits = append(hits, AssetInterceptHit{Asset: a, Reason: d.Reason})
 		}
 	}

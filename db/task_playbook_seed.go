@@ -33,7 +33,7 @@ var builtinTaskPlaybooks = []builtinTaskPlaybook{
 1. 资产发现与识别：DNS/子域/证书透明度/端口与服务识别/HTTP 指纹/目录与接口发现/前端 JS 硬编码接口与密钥（SPA 站点必跑 js_audit 查 sourcemap 泄露）；
 2. 未授权面漏洞探测：信息泄露（.git/.env/备份/Swagger/Actuator/phpinfo/目录遍历/源码泄露）、未授权访问、鉴权缺失、CORS 配置、错误信息泄露、已知组件 CVE（先指纹确认再验证）；
 3. 业务链路测试：登录/重置/改绑链路、支付/优惠券/积分逻辑、IDOR 与批量赋值——只验证到"能读到非本人数据"即止，禁止批量拉取业务数据；
-4. 验证与留证：每个漏洞给出最小可复现请求与响应（curl 命令+关键输出），HTTP 漏洞保留真实流量 ID 并绑定；严重性严格按证据分级（L3 才报 high/critical，L2 最多 medium）；
+4. 验证与留证：每个漏洞给出最小可复现请求与响应（curl 命令+关键输出），HTTP 漏洞保留真实流量 ID 并绑定；严重性严格按真实影响与实测证据分级。
 5. 出报告：逐条登记并撰写详细报告（概述/影响/复现步骤/证据/修复建议），最后输出资产清单、漏洞清单（按风险排序）、修复优先级。
 
 【边界】
@@ -57,7 +57,7 @@ var builtinTaskPlaybooks = []builtinTaskPlaybook{
 6. 数据获取证明：目标数据只读最小样本，save_evidence 留证，绑定流量。
 
 【边界】
-- 域控与生产主机不做写操作；凭据喷洒先查锁定策略、最多 2-3 次；
+- 域控与生产主机不做写操作；凭据喷洒先查锁定策略再决定节奏；
 - 权限维持只做可行性演示（落 fact），不实际部署；
 - 被 EDR/策略拦截 → 记录拦截形态与前置条件，不反复硬打。`,
 	},
@@ -106,7 +106,7 @@ var builtinTaskPlaybooksV2 = []builtinTaskPlaybook{
 
 【内部工作流】
 1. 输入与资产：定位 uploads 下的 .wxapkg/.zip/目录，提取 AppID（wx+16 hex；不要用 wxid）；insert_assets(type=app, bundle_id=<AppID>, app_name=<名称>)。
-2. 解包：加载 Skill("mini-program")，执行 ${SKILL_DIR}/scripts/miniapp_unpack.sh --in <包> --out <taskRoot>/miniapp --appid <AppID>；产物 source/ 为质量分最高者，manifest.json 记录包哈希/工具/质量分。质量 partial 时标注并以动态验证补齐。
+2. 解包：加载 Skill("mini-program")，执行 ${SKILL_DIR}/scripts/miniapp_unpack_deobf.py --in <包> --out <taskRoot>/miniapp --appid <AppID>；产物 source/ 为质量分最高者，manifest.json 记录包哈希/工具/质量分。质量 partial 时标注并以动态验证补齐。
 3. 静态审计：调用 miniapp_audit(dir=<taskRoot>/miniapp/<AppID>/source, appid=<AppID>)；把 endpoints 批量 insert_assets(type=endpoint)，secrets 全文 record_fact（报告脱敏），云 env/函数/集合单独记录。
 4. 路由与高价值页面：读 app.json/app-config.json，列出主包/分包/插件页面；标记登录/支付/订单/地址/会员/上传页面。
 5. 动态验证（目标可达时）：

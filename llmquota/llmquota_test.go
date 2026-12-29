@@ -21,9 +21,8 @@ func withServer(t *testing.T, status int, body string, check func(*http.Request)
 		_, _ = w.Write([]byte(body))
 	}))
 	t.Cleanup(srv.Close)
-	old := testEndpointOverride
-	testEndpointOverride = srv.URL
-	t.Cleanup(func() { testEndpointOverride = old })
+	old := setTestEndpointOverride(srv.URL)
+	t.Cleanup(func() { setTestEndpointOverride(old) })
 }
 
 func query(t *testing.T, id string, p Profile, c Credentials) (Snapshot, error) {
@@ -293,6 +292,8 @@ func TestDetect(t *testing.T) {
 		want string
 	}{
 		{Profile{PresetID: "opencode-go", BaseURL: "https://opencode.ai/zen/go"}, "opencode_go"},
+		{Profile{PresetID: "kimi", BaseURL: "https://relay.example.com/v1"}, "kimi"},
+		{Profile{PresetID: "ollama-cloud", BaseURL: "https://relay.example.com/v1"}, "ollama_cloud"},
 		{Profile{BaseURL: "https://opencode.ai/zen/v1"}, ""},
 		{Profile{BaseURL: "https://api.kimi.com/coding/v1"}, "kimi"},
 		{Profile{BaseURL: "https://open.bigmodel.cn/api/paas/v4"}, "zhipu"},
@@ -343,5 +344,50 @@ func TestSnapshotJSONShape(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), `"windows"`) {
 		t.Fatalf("json=%s", raw)
+	}
+}
+
+func TestTransportPoolAndProxySSRF(t *testing.T) {
+	c1, err := getClient("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := getClient("", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1 != c2 || c1.Transport != c2.Transport {
+		t.Fatal("expected pooled client and transport reuse for identical key")
+	}
+	c3, err := getClient("", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c3 == c1 || c3.Transport == c1.Transport {
+		t.Fatal("expected distinct transport when blockPrivate policy differs")
+	}
+
+	// Local HTTP proxy must be allowed to dial 127.0.0.1 while target SSRF check blocks metadata/private targets.
+	var proxyHit bool
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"usage":{"rolling":{"percent":22}}}`))
+	}))
+	defer proxySrv.Close()
+
+	// Metadata target must be rejected before touching the proxy even when proxy is local.
+	_, _, err = getJSON(context.Background(), "http://169.254.169.254/latest/meta-data", nil, proxySrv.URL)
+	if err == nil || proxyHit {
+		t.Fatalf("expected SSRF target block before proxy dial, proxyHit=%v err=%v", proxyHit, err)
+	}
+
+	// With allowPrivateForTest enabled for httptest target, local HTTP proxy must work cleanly.
+	prevAllow := SetAllowPrivateForTest(true)
+	t.Cleanup(func() { SetAllowPrivateForTest(prevAllow) })
+
+	status, body, err := getJSON(context.Background(), "http://127.0.0.1:65535/v1/usage", nil, proxySrv.URL)
+	if err != nil || status != 0 || !proxyHit || body["usage"] == nil {
+		t.Fatalf("expected proxied request through local proxy to succeed, status=%d hit=%v err=%v body=%v", status, proxyHit, err, body)
 	}
 }

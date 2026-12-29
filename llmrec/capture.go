@@ -24,8 +24,8 @@ type captureContextKey struct{}
 // norma/llm/retry.go, which closes non-final bodies unread) are exactly what
 // makes rate-limit and gateway failures diagnosable.
 //
-// The transport writes from norma's stream-reading goroutine while the Recorder
-// snapshots at stream end, so all state is mutex-guarded.
+// During streaming, teeBody buffers into stream-owned memory with zero lock
+// contention and snapshots once into the attempt on EOF/Close.
 type Capture struct {
 	mu       sync.Mutex
 	request  string
@@ -34,7 +34,8 @@ type Capture struct {
 
 type attempt struct {
 	status int
-	body   strings.Builder
+	mu     sync.Mutex
+	body   string
 }
 
 // NewCapture returns a context carrying a fresh Capture, plus the Capture itself.
@@ -68,8 +69,8 @@ func (c *Capture) SetRequest(body string) {
 }
 
 // TeeResponse opens a new attempt and wraps rc so everything read from it is
-// mirrored into that attempt. It tees rather than reads because a successful
-// response is an SSE stream that must keep streaming to the caller.
+// buffered locally and snapshotted once on EOF/Close. It tees rather than reads
+// because a successful response is an SSE stream that must keep streaming to the caller.
 func (c *Capture) TeeResponse(status int, rc io.ReadCloser) io.ReadCloser {
 	if c == nil || rc == nil {
 		return rc
@@ -78,8 +79,12 @@ func (c *Capture) TeeResponse(status int, rc io.ReadCloser) io.ReadCloser {
 	c.mu.Lock()
 	c.attempts = append(c.attempts, a)
 	c.mu.Unlock()
-	return &teeBody{rc: rc, c: c, a: a}
+	return &teeBody{rc: rc, a: a, committedLen: -1}
 }
+
+// Finish is a lifecycle hook invoked when a logical LLM call completes.
+// Individual attempt teeBodies already snapshot on EOF/Close without per-chunk locking.
+func (c *Capture) Finish() {}
 
 // RawRequest returns the request body as sent, or "" if nothing was captured.
 func (c *Capture) RawRequest() string {
@@ -91,6 +96,13 @@ func (c *Capture) RawRequest() string {
 	return c.request
 }
 
+func (a *attempt) readBody() string {
+	a.mu.Lock()
+	s := a.body
+	a.mu.Unlock()
+	return s
+}
+
 // RawResponse returns the response bytes as received. A single attempt yields
 // the untouched original (copy-pasteable straight into a replay); multiple
 // attempts are concatenated behind per-attempt header lines so a retry sequence
@@ -100,17 +112,19 @@ func (c *Capture) RawResponse() string {
 		return ""
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	switch len(c.attempts) {
+	attempts := append([]*attempt(nil), c.attempts...)
+	c.mu.Unlock()
+
+	switch len(attempts) {
 	case 0:
 		return ""
 	case 1:
-		return c.attempts[0].body.String()
+		return attempts[0].readBody()
 	}
 	var b strings.Builder
-	for i, a := range c.attempts {
-		fmt.Fprintf(&b, "===== attempt %d/%d — HTTP %d =====\n", i+1, len(c.attempts), a.status)
-		body := a.body.String()
+	for i, a := range attempts {
+		fmt.Fprintf(&b, "===== attempt %d/%d — HTTP %d =====\n", i+1, len(attempts), a.status)
+		body := a.readBody()
 		b.WriteString(body)
 		if !strings.HasSuffix(body, "\n") {
 			b.WriteByte('\n')
@@ -133,30 +147,49 @@ func (c *Capture) Attempts() []Attempt {
 		return nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	out := make([]Attempt, 0, len(c.attempts))
-	for _, a := range c.attempts {
-		out = append(out, Attempt{Status: a.status, Body: a.body.String()})
+	attempts := append([]*attempt(nil), c.attempts...)
+	c.mu.Unlock()
+
+	out := make([]Attempt, 0, len(attempts))
+	for _, a := range attempts {
+		out = append(out, Attempt{Status: a.status, Body: a.readBody()})
 	}
 	return out
 }
 
-// teeBody mirrors reads into a Capture attempt, guarded by the Capture's mutex
-// so a snapshot taken mid-stream never races the writer.
+// teeBody buffers stream reads in stream-owned storage with zero mutex locks
+// during chunk delivery, then snapshots once into attempt on EOF or Close.
 type teeBody struct {
-	rc io.ReadCloser
-	c  *Capture
-	a  *attempt
+	rc           io.ReadCloser
+	a            *attempt
+	buf          strings.Builder
+	committedLen int
+}
+
+func (t *teeBody) snapshot() {
+	curLen := t.buf.Len()
+	if t.committedLen == curLen {
+		return
+	}
+	s := t.buf.String()
+	t.a.mu.Lock()
+	t.a.body = s
+	t.a.mu.Unlock()
+	t.committedLen = curLen
 }
 
 func (t *teeBody) Read(p []byte) (int, error) {
 	n, err := t.rc.Read(p)
 	if n > 0 {
-		t.c.mu.Lock()
-		t.a.body.Write(p[:n])
-		t.c.mu.Unlock()
+		t.buf.Write(p[:n])
+	}
+	if err != nil {
+		t.snapshot()
 	}
 	return n, err
 }
 
-func (t *teeBody) Close() error { return t.rc.Close() }
+func (t *teeBody) Close() error {
+	t.snapshot()
+	return t.rc.Close()
+}

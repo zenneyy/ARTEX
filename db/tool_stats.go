@@ -17,12 +17,8 @@ func (s *ExplorationStore) ToolOutcomeStats(dimension string, limit int) ([]Tool
 	if s == nil || dimension == "" {
 		return nil, nil
 	}
-	if limit <= 0 {
-		limit = 5
-	}
-	if limit > 10 {
-		limit = 10
-	}
+	limit = resolveQueryLimit(limit, 5, 0)
+	minUses := 3
 	rows, err := s.db.Query(`
 SELECT a.tool,
        COUNT(*) FILTER (WHERE a.kind='tool_use') AS uses,
@@ -33,11 +29,11 @@ SELECT a.tool,
            AND COALESCE(a.detail,'') NOT ILIKE '%connection timed out%'
            AND COALESCE(a.detail,'') NOT ILIKE '%schema validation%') AS errors
 FROM activity a
-JOIN intent_reflections r ON r.intent_id = a.node_id
+JOIN intent_reflections r ON r.exploration_id = a.exploration_id AND r.intent_id = a.node_id
 WHERE r.exploration_id=$1 AND r.dimension=$2
   AND a.tool IS NOT NULL AND a.tool <> ''
 GROUP BY a.tool
-HAVING COUNT(*) FILTER (WHERE a.kind='tool_use') >= 3
+HAVING COUNT(*) FILTER (WHERE a.kind='tool_use') >= $4
 ORDER BY (COUNT(*) FILTER (WHERE a.kind='tool_result' AND a.is_error
            AND COALESCE(a.summary,'') NOT ILIKE '%404%'
            AND COALESCE(a.summary,'') NOT ILIKE '%timeout%'
@@ -46,7 +42,7 @@ ORDER BY (COUNT(*) FILTER (WHERE a.kind='tool_result' AND a.is_error
            AND COALESCE(a.detail,'') NOT ILIKE '%schema validation%')::float
           / NULLIF(COUNT(*) FILTER (WHERE a.kind='tool_use'),0)) ASC,
          uses DESC
-LIMIT $3`, s.expID, dimension, limit)
+LIMIT $3`, s.expID, dimension, limit, minUses)
 	if err != nil {
 		return nil, err
 	}
@@ -75,12 +71,7 @@ func (s *ExplorationStore) HighErrorTools(dimension string, minUses int, minRati
 	if minRatio < 0 || minRatio > 1 {
 		minRatio = 0.6
 	}
-	if limit <= 0 {
-		limit = 3
-	}
-	if limit > 5 {
-		limit = 5
-	}
+	limit = resolveQueryLimit(limit, 3, 0)
 	rows, err := s.db.Query(`
 SELECT a.tool,
        COUNT(*) FILTER (WHERE a.kind='tool_use') AS uses,
@@ -91,7 +82,7 @@ SELECT a.tool,
            AND COALESCE(a.detail,'') NOT ILIKE '%connection timed out%'
            AND COALESCE(a.detail,'') NOT ILIKE '%schema validation%') AS errors
 FROM activity a
-JOIN intent_reflections r ON r.intent_id = a.node_id
+JOIN intent_reflections r ON r.exploration_id = a.exploration_id AND r.intent_id = a.node_id
 WHERE r.exploration_id=$1 AND r.dimension=$2
   AND a.tool IS NOT NULL AND a.tool <> ''
 GROUP BY a.tool

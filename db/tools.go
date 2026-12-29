@@ -184,7 +184,7 @@ func (d *DB) CreateCustomTool(t *Tool) error {
 	_, err := d.Exec(`
 INSERT INTO tools(key, system, description, schema, agents, enabled, kind, exec, deferred)
 VALUES ($1, false, $2, $3, $4, $5, $6, $7, $8)`,
-		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+		utf8Clean(t.Key), utf8Clean(t.Description), schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
 	return err
 }
 
@@ -203,11 +203,19 @@ func (d *DB) UpdateCustomTool(t *Tool) error {
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
-	_, err := d.Exec(`
+	res, err := d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5, kind=$6, exec=$7, deferred=$8
 WHERE key=$1 AND system=false`,
-		t.Key, t.Description, schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
-	return err
+		t.Key, utf8Clean(t.Description), schema, agents, t.Enabled, t.Kind, exec, t.Deferred)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // DeleteCustomTool removes a custom tool (system=false only; built-ins protected).
@@ -244,8 +252,16 @@ func (d *DB) UpdateTool(key, desc string, schema, agents json.RawMessage, enable
 	if len(agents) == 0 {
 		agents = json.RawMessage("[]")
 	}
-	_, err := d.Exec(`
+	res, err := d.Exec(`
 UPDATE tools SET description=$2, schema=$3, agents=$4, enabled=$5 WHERE key=$1`,
-		key, desc, schema, agents, enabled)
-	return err
+		key, utf8Clean(desc), schema, agents, enabled)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }

@@ -9,10 +9,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Autumn-27/norma/llm"
 )
+
+const pacerShardCount = 64
 
 // PacerConfig controls adaptive LLM request smoothing and rate-limit anti-ban protection.
 type PacerConfig struct {
@@ -22,34 +25,45 @@ type PacerConfig struct {
 	RateCooldownSec   int
 	JitterPct         int
 	SingleFlightProbe bool
+	StealthOff        bool
+}
+
+type paceWaiter struct {
+	ch chan struct{}
 }
 
 type profilePaceState struct {
-	inFlight       int
-	aimdLimit      int
-	consecutiveOK  int
-	nextSlotAt     time.Time
-	backoffUntil   time.Time
-	lastRateAt     time.Time
-	spacedMs       int
-	waitCh         chan struct{}
+	inFlight      int
+	aimdLimit     int
+	consecutiveOK int
+	nextSlotAt    time.Time
+	backoffUntil  time.Time
+	lastRateAt    time.Time
+	spacedMs      int
+	waiters       []*paceWaiter
 }
 
-// Pacer coordinates concurrent LLM callers per profileID so Unlimited/high-worker
-// engagements smooth RPM, enforce Retry-After backoff, and perform AIMD slowdown
-// on 429/529 bursts instead of hammering upstream provider APIs into account bans.
-type Pacer struct {
+type pacerShard struct {
 	mu       sync.Mutex
-	cfg      PacerConfig
 	profiles map[int64]*profilePaceState
+	_        [40]byte // pad to reduce false sharing across adjacent shards
 }
 
-// NewPacer constructs a thread-safe Pacer with the initial PacerConfig.
+// Pacer coordinates concurrent LLM callers per profileID using 64 striped shards
+// and FIFO per-waiter wakeups so high-worker runs smooth RPM, enforce Retry-After
+// backoff, and perform AIMD slowdown on 429/529 bursts without lock contention or
+// thundering-herd wakeups.
+type Pacer struct {
+	cfgPtr atomic.Pointer[PacerConfig]
+	shards [pacerShardCount]pacerShard
+}
+
+// NewPacer constructs a thread-safe 64-shard Pacer with the initial PacerConfig.
 func NewPacer(cfg PacerConfig) *Pacer {
-	return &Pacer{
-		cfg:      normalizePacerCfg(cfg),
-		profiles: make(map[int64]*profilePaceState),
-	}
+	p := &Pacer{}
+	norm := normalizePacerCfg(cfg)
+	p.cfgPtr.Store(&norm)
+	return p
 }
 
 func normalizePacerCfg(c PacerConfig) PacerConfig {
@@ -70,24 +84,31 @@ func normalizePacerCfg(c PacerConfig) PacerConfig {
 	return c
 }
 
+func (p *Pacer) shard(profileID int64) *pacerShard {
+	return &p.shards[uint64(profileID)&63]
+}
+
 // SetConfig live-updates the PacerConfig across all existing wrapped providers.
 func (p *Pacer) SetConfig(cfg PacerConfig) {
 	if p == nil {
 		return
 	}
 	norm := normalizePacerCfg(cfg)
-	p.mu.Lock()
-	p.cfg = norm
-	for _, st := range p.profiles {
-		if st.aimdLimit > norm.MaxConcurrent || st.aimdLimit <= 0 {
-			st.aimdLimit = norm.MaxConcurrent
+	p.cfgPtr.Store(&norm)
+	for i := range p.shards {
+		sh := &p.shards[i]
+		sh.mu.Lock()
+		for _, st := range sh.profiles {
+			if st.aimdLimit > norm.MaxConcurrent || st.aimdLimit <= 0 {
+				st.aimdLimit = norm.MaxConcurrent
+			}
+			if norm.MinIntervalMs == 0 || st.spacedMs < norm.MinIntervalMs {
+				st.spacedMs = norm.MinIntervalMs
+			}
+			st.notifyHeadLocked()
 		}
-		if norm.MinIntervalMs == 0 || st.spacedMs < norm.MinIntervalMs {
-			st.spacedMs = norm.MinIntervalMs
-		}
-		st.notifyLocked()
+		sh.mu.Unlock()
 	}
-	p.mu.Unlock()
 }
 
 // Config returns a copy of the active PacerConfig.
@@ -95,26 +116,45 @@ func (p *Pacer) Config() PacerConfig {
 	if p == nil {
 		return PacerConfig{}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.cfg
+	if ptr := p.cfgPtr.Load(); ptr != nil {
+		return *ptr
+	}
+	return PacerConfig{}
 }
 
-func (st *profilePaceState) notifyLocked() {
-	if st.waitCh != nil {
-		close(st.waitCh)
-		st.waitCh = nil
+func (st *profilePaceState) notifyHeadLocked() {
+	if len(st.waiters) == 0 {
+		return
+	}
+	select {
+	case st.waiters[0].ch <- struct{}{}:
+	default:
 	}
 }
 
-func (p *Pacer) stateLocked(profileID int64, cfg PacerConfig) *profilePaceState {
-	st := p.profiles[profileID]
+func (st *profilePaceState) removeWaiterLocked(w *paceWaiter) bool {
+	for i, cur := range st.waiters {
+		if cur == w {
+			copy(st.waiters[i:], st.waiters[i+1:])
+			st.waiters[len(st.waiters)-1] = nil
+			st.waiters = st.waiters[:len(st.waiters)-1]
+			return i == 0
+		}
+	}
+	return false
+}
+
+func (sh *pacerShard) stateLocked(profileID int64, cfg PacerConfig) *profilePaceState {
+	if sh.profiles == nil {
+		sh.profiles = make(map[int64]*profilePaceState)
+	}
+	st := sh.profiles[profileID]
 	if st == nil {
 		st = &profilePaceState{
 			aimdLimit: cfg.MaxConcurrent,
 			spacedMs:  cfg.MinIntervalMs,
 		}
-		p.profiles[profileID] = st
+		sh.profiles[profileID] = st
 	}
 	return st
 }
@@ -127,63 +167,115 @@ func cryptoRandUnit() float64 {
 	return float64(binary.LittleEndian.Uint32(b[:])) / float64(^uint32(0))
 }
 
-// Acquire blocks until profileID has an available AIMD concurrency slot, respects any
-// active backoff window, and enforces jittered inter-request spacing.
+func effectiveLimit(st *profilePaceState, cfg PacerConfig) int {
+	limit := st.aimdLimit
+	if limit <= 0 || limit > cfg.MaxConcurrent {
+		limit = cfg.MaxConcurrent
+	}
+	return limit
+}
+
+func advanceNextSlotLocked(st *profilePaceState, cfg PacerConfig, now time.Time) {
+	baseMs := st.spacedMs
+	if cfg.MinIntervalMs > baseMs {
+		baseMs = cfg.MinIntervalMs
+	}
+	if baseMs <= 0 {
+		return
+	}
+	jFrac := 0.0
+	if cfg.JitterPct > 0 {
+		jFrac = (cryptoRandUnit()*2.0 - 1.0) * (float64(cfg.JitterPct) / 100.0)
+	}
+	ms := float64(baseMs) * (1.0 + jFrac)
+	if ms > 0 {
+		st.nextSlotAt = now.Add(time.Duration(ms * float64(time.Millisecond)))
+	}
+}
+
+func (p *Pacer) releaseFunc(profileID int64) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() { p.releaseSlot(profileID) })
+	}
+}
+
+// Acquire blocks in FIFO order until profileID has an available AIMD concurrency slot,
+// respects any active backoff window, and enforces configurable inter-request spacing.
+// When disabled (or StealthOff with !Enabled), returns immediately via a lock-free fast path.
 func (p *Pacer) Acquire(ctx context.Context, profileID int64) (release func(), err error) {
 	if p == nil {
 		return func() {}, nil
 	}
+	cfg := p.Config()
+	if !cfg.Enabled {
+		return func() {}, nil
+	}
+
+	sh := p.shard(profileID)
+	sh.mu.Lock()
+	cfg = p.Config()
+	if !cfg.Enabled {
+		sh.mu.Unlock()
+		return func() {}, nil
+	}
+	st := sh.stateLocked(profileID, cfg)
+	now := time.Now()
+	limit := effectiveLimit(st, cfg)
+
+	// Fast path: no queued waiters, no active backoff, concurrency available, and spacing clear.
+	if len(st.waiters) == 0 &&
+		(st.backoffUntil.IsZero() || !now.Before(st.backoffUntil)) &&
+		st.inFlight < limit &&
+		(st.nextSlotAt.IsZero() || !now.Before(st.nextSlotAt)) {
+		st.inFlight++
+		advanceNextSlotLocked(st, cfg, now)
+		sh.mu.Unlock()
+		return p.releaseFunc(profileID), nil
+	}
+
+	w := &paceWaiter{ch: make(chan struct{}, 1)}
+	st.waiters = append(st.waiters, w)
+
 	for {
-		p.mu.Lock()
-		cfg := p.cfg
+		cfg = p.Config()
 		if !cfg.Enabled {
-			p.mu.Unlock()
+			st.removeWaiterLocked(w)
+			st.notifyHeadLocked()
+			sh.mu.Unlock()
 			return func() {}, nil
 		}
-		st := p.stateLocked(profileID, cfg)
-		limit := st.aimdLimit
-		if limit <= 0 || limit > cfg.MaxConcurrent {
-			limit = cfg.MaxConcurrent
-		}
-		now := time.Now()
+		limit = effectiveLimit(st, cfg)
+		now = time.Now()
 		var waitDur time.Duration
-		if !st.backoffUntil.IsZero() && now.Before(st.backoffUntil) {
-			waitDur = time.Until(st.backoffUntil)
-		} else if st.inFlight < limit {
-			if !st.nextSlotAt.IsZero() && now.Before(st.nextSlotAt) {
-				waitDur = time.Until(st.nextSlotAt)
-			} else {
-				// Reserve concurrency slot and advance next paced start timestamp with randomized jitter.
-				st.inFlight++
-				baseMs := st.spacedMs
-				if cfg.MinIntervalMs > baseMs {
-					baseMs = cfg.MinIntervalMs
-				}
-				if baseMs > 0 {
-					jFrac := 0.0
-					if cfg.JitterPct > 0 {
-						jFrac = (cryptoRandUnit()*2.0 - 1.0) * (float64(cfg.JitterPct) / 100.0)
+
+		if len(st.waiters) > 0 && st.waiters[0] == w {
+			if !st.backoffUntil.IsZero() && now.Before(st.backoffUntil) {
+				waitDur = st.backoffUntil.Sub(now)
+			} else if st.inFlight < limit {
+				if !st.nextSlotAt.IsZero() && now.Before(st.nextSlotAt) {
+					waitDur = st.nextSlotAt.Sub(now)
+				} else {
+					st.inFlight++
+					advanceNextSlotLocked(st, cfg, now)
+					st.removeWaiterLocked(w)
+					if st.inFlight < limit {
+						st.notifyHeadLocked()
 					}
-					ms := float64(baseMs) * (1.0 + jFrac)
-					if ms < 50 {
-						ms = 50
-					}
-					st.nextSlotAt = now.Add(time.Duration(ms) * time.Millisecond)
+					sh.mu.Unlock()
+					return p.releaseFunc(profileID), nil
 				}
-				p.mu.Unlock()
-				var once sync.Once
-				return func() {
-					once.Do(func() { p.releaseSlot(profileID) })
-				}, nil
 			}
 		}
-		ch := st.waitCh
-		if ch == nil {
-			ch = make(chan struct{})
-			st.waitCh = ch
-		}
-		p.mu.Unlock()
 
+		// Clear any already-pending signal before parking so we don't spin spuriously.
+		select {
+		case <-w.ch:
+		default:
+		}
+		sh.mu.Unlock()
+
+		var wokeBySignal bool
 		if waitDur > 0 {
 			if waitDur > 30*time.Second {
 				waitDur = 30 * time.Second
@@ -192,18 +284,42 @@ func (p *Pacer) Acquire(ctx context.Context, profileID int64) (release func(), e
 			select {
 			case <-ctx.Done():
 				timer.Stop()
+				sh.mu.Lock()
+				wasHead := st.removeWaiterLocked(w)
+				select {
+				case <-w.ch:
+					wokeBySignal = true
+				default:
+				}
+				if wasHead || wokeBySignal {
+					st.notifyHeadLocked()
+				}
+				sh.mu.Unlock()
 				return nil, ctx.Err()
-			case <-ch:
+			case <-w.ch:
 				timer.Stop()
 			case <-timer.C:
 			}
 		} else {
 			select {
 			case <-ctx.Done():
+				sh.mu.Lock()
+				wasHead := st.removeWaiterLocked(w)
+				select {
+				case <-w.ch:
+					wokeBySignal = true
+				default:
+				}
+				if wasHead || wokeBySignal {
+					st.notifyHeadLocked()
+				}
+				sh.mu.Unlock()
 				return nil, ctx.Err()
-			case <-ch:
+			case <-w.ch:
 			}
 		}
+
+		sh.mu.Lock()
 	}
 }
 
@@ -211,12 +327,13 @@ func (p *Pacer) releaseSlot(profileID int64) {
 	if p == nil {
 		return
 	}
-	p.mu.Lock()
-	if st := p.profiles[profileID]; st != nil && st.inFlight > 0 {
+	sh := p.shard(profileID)
+	sh.mu.Lock()
+	if st := sh.profiles[profileID]; st != nil && st.inFlight > 0 {
 		st.inFlight--
-		st.notifyLocked()
+		st.notifyHeadLocked()
 	}
-	p.mu.Unlock()
+	sh.mu.Unlock()
 }
 
 // OnSuccess gradually restores AIMD concurrency & spacing after consecutive clean calls.
@@ -224,13 +341,18 @@ func (p *Pacer) OnSuccess(profileID int64) {
 	if p == nil {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	cfg := p.cfg
+	cfg := p.Config()
 	if !cfg.Enabled {
 		return
 	}
-	st := p.stateLocked(profileID, cfg)
+	sh := p.shard(profileID)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	cfg = p.Config()
+	if !cfg.Enabled {
+		return
+	}
+	st := sh.stateLocked(profileID, cfg)
 	st.consecutiveOK++
 	if st.consecutiveOK >= 4 {
 		st.consecutiveOK = 0
@@ -240,7 +362,7 @@ func (p *Pacer) OnSuccess(profileID int64) {
 		if st.spacedMs > cfg.MinIntervalMs {
 			st.spacedMs = max(cfg.MinIntervalMs, st.spacedMs/2)
 		}
-		st.notifyLocked()
+		st.notifyHeadLocked()
 	}
 }
 
@@ -252,13 +374,18 @@ func (p *Pacer) OnError(profileID int64, err error) {
 	if !isRateOrOverloadErr(err) {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	cfg := p.cfg
+	cfg := p.Config()
 	if !cfg.Enabled {
 		return
 	}
-	st := p.stateLocked(profileID, cfg)
+	sh := p.shard(profileID)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	cfg = p.Config()
+	if !cfg.Enabled {
+		return
+	}
+	st := sh.stateLocked(profileID, cfg)
 	st.consecutiveOK = 0
 	if st.aimdLimit > 1 {
 		st.aimdLimit = max(1, st.aimdLimit/2)
@@ -277,13 +404,13 @@ func (p *Pacer) OnError(profileID int64, err error) {
 		cool = 5 * time.Minute
 	}
 	// Apply 10-25% positive jitter so parallel processes do not resume on the exact millisecond.
-	jitterMult := 1.0 + 0.15*cryptoRandUnit()
+	jitterMult := 1.0 + 0.10 + 0.15*cryptoRandUnit()
 	until := time.Now().Add(time.Duration(float64(cool) * jitterMult))
 	if until.After(st.backoffUntil) {
 		st.backoffUntil = until
 	}
 	st.lastRateAt = time.Now()
-	st.notifyLocked()
+	st.notifyHeadLocked()
 }
 
 // BackoffUntil returns the earliest future rate-limit backoff deadline for profileID (or zero).
@@ -291,9 +418,10 @@ func (p *Pacer) BackoffUntil(profileID int64) time.Time {
 	if p == nil {
 		return time.Time{}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if st := p.profiles[profileID]; st != nil && time.Now().Before(st.backoffUntil) {
+	sh := p.shard(profileID)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if st := sh.profiles[profileID]; st != nil && time.Now().Before(st.backoffUntil) {
 		return st.backoffUntil
 	}
 	return time.Time{}
@@ -304,25 +432,29 @@ func (p *Pacer) EarliestBackoff() time.Time {
 	if p == nil {
 		return time.Time{}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	now := time.Now()
 	var earliest time.Time
-	for _, st := range p.profiles {
-		if st == nil || !now.Before(st.backoffUntil) {
-			continue
+	for i := range p.shards {
+		sh := &p.shards[i]
+		sh.mu.Lock()
+		for _, st := range sh.profiles {
+			if st == nil || !now.Before(st.backoffUntil) {
+				continue
+			}
+			if earliest.IsZero() || st.backoffUntil.Before(earliest) {
+				earliest = st.backoffUntil
+			}
 		}
-		if earliest.IsZero() || st.backoffUntil.Before(earliest) {
-			earliest = st.backoffUntil
-		}
+		sh.mu.Unlock()
 	}
 	return earliest
 }
 
 var (
-	reRetryAfterSec = regexp.MustCompile(`(?i)(?:retry[-_ ]after|try again in|retry in|wait)\D{0,12}(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b`)
-	reRetryAfterMs  = regexp.MustCompile(`(?i)(?:retry[-_ ]after|try again in|retry in|wait)\D{0,12}(\d+)\s*(?:ms|millisecond|milliseconds)\b`)
-	reRetryAfterMin = regexp.MustCompile(`(?i)(?:retry[-_ ]after|try again in|retry in|wait)\D{0,12}(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes)\b`)
+	reRetryAfterSec     = regexp.MustCompile(`(?i)(?:retry[-_ ]after|try again in|retry in|wait)\D{0,12}(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)\b`)
+	reRetryAfterMs      = regexp.MustCompile(`(?i)(?:retry[-_ ]after|try again in|retry in|wait)\D{0,12}(\d+)\s*(?:ms|millisecond|milliseconds)\b`)
+	reRetryAfterMin     = regexp.MustCompile(`(?i)(?:retry[-_ ]after|try again in|retry in|wait)\D{0,12}(\d+(?:\.\d+)?)\s*(?:m|min|mins|minute|minutes)\b`)
+	reRetryAfterBareSec = regexp.MustCompile(`(?i)retry[-_ ]after\s*[:=]\s*(\d+)\b`)
 )
 
 // ParseRetryAfterFromError extracts explicit wait hints from provider error strings.
@@ -330,7 +462,13 @@ func ParseRetryAfterFromError(err error) time.Duration {
 	if err == nil {
 		return 0
 	}
-	msg := err.Error()
+	return parseRetryAfterText(err.Error())
+}
+
+func parseRetryAfterText(msg string) time.Duration {
+	if msg == "" {
+		return 0
+	}
 	if m := reRetryAfterMs.FindStringSubmatch(msg); len(m) == 2 {
 		if n, perr := strconv.Atoi(m[1]); perr == nil && n > 0 {
 			return time.Duration(n) * time.Millisecond
@@ -346,6 +484,11 @@ func ParseRetryAfterFromError(err error) time.Duration {
 			return time.Duration(f * float64(time.Minute))
 		}
 	}
+	if m := reRetryAfterBareSec.FindStringSubmatch(msg); len(m) == 2 {
+		if n, perr := strconv.Atoi(m[1]); perr == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
 	return 0
 }
 
@@ -353,11 +496,15 @@ func isRateOrOverloadErr(err error) bool {
 	if err == nil {
 		return false
 	}
-	code := statusOf(err)
+	return isRateOrOverloadText(err.Error())
+}
+
+func isRateOrOverloadText(msg string) bool {
+	code := statusFromText(msg)
 	if code == 429 || code == 529 {
 		return true
 	}
-	low := strings.ToLower(err.Error())
+	low := strings.ToLower(msg)
 	return strings.Contains(low, "rate limit") ||
 		strings.Contains(low, "rate_limit") ||
 		strings.Contains(low, "too many requests") ||
@@ -394,19 +541,24 @@ func (p *pacedProvider) Stream(ctx context.Context, req llm.CompletionRequest) i
 		defer rel()
 
 		sawErr := false
+		sawEvent := false
+		earlyExit := false
 		for ev, sErr := range p.inner.Stream(ctx, req) {
 			if sErr != nil {
 				sawErr = true
 				p.pacer.OnError(p.profileID, sErr)
+			} else {
+				sawEvent = true
 			}
 			if !yield(ev, sErr) {
+				earlyExit = true
 				return
 			}
 			if sErr != nil {
 				return
 			}
 		}
-		if !sawErr {
+		if !sawErr && !earlyExit && sawEvent && ctx.Err() == nil {
 			p.pacer.OnSuccess(p.profileID)
 		}
 	}

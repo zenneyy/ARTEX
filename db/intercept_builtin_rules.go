@@ -104,10 +104,9 @@ const hardDenyTimeoutSeconds = 30
 
 // judgeTimeoutSeconds 是研判类规则的裁决墙钟上限。
 //
-// 90s：思考型模型的裁决耗时随命令长度而变（实测短命令 4~26 秒，长 shell
-// 脚本明显更久），且正文为空时要升预算重试——时间给短了会把「模型其实能
-// 裁决」误判成超时失败。
-const judgeTimeoutSeconds = 90
+// 180s：思考型模型的裁决耗时随命令长度而变，并与 migrateJudgeTimeoutSeconds 保持一致，
+// 避免新库仍停留在 90s 默认上限。
+const judgeTimeoutSeconds = 180
 
 // judgeTimeoutActionAllow 是研判类规则的默认失败/超时动作。
 //

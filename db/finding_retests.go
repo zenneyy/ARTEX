@@ -81,12 +81,13 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 	}
 	defer tx.Rollback()
 	var title string
+	var taskID sql.NullInt64
 	var snapshot []byte
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'),
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(NULLIF(f.name,''), NULLIF(f.vulnclass,''), '未分类'), f.task_id,
 	jsonb_build_object('finding', to_jsonb(f),
 	 'assets', COALESCE((SELECT jsonb_agg(to_jsonb(a)) FROM assets a WHERE f.asset_ids @> to_jsonb(ARRAY[a.id])), '[]'::jsonb),
 	 'constraints', COALESCE((SELECT jsonb_agg(to_jsonb(c)) FROM task_constraints c JOIN tasks t ON t.exploration_id=c.exploration_id WHERE t.id=f.task_id), '[]'::jsonb))
-	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &snapshot)
+	FROM findings f WHERE f.id=$1 FOR UPDATE OF f`, findingID).Scan(&title, &taskID, &snapshot)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -98,16 +99,17 @@ func (d *DB) CreateFindingRetest(ctx context.Context, findingID int64, notes str
 		return r, nil, false, nil
 	}
 	// Keep the title within the same limit as ordinary conversations.
+	title = utf8Clean(strings.TrimSpace(title))
 	if runes := []rune(title); len(runes) > 100 {
 		title = string(runes[:100])
 	}
-	c, err := scanConv(tx.QueryRowContext(ctx, `INSERT INTO conversations(agent_key,title) VALUES ($1,$2) RETURNING `+convCols,
-		FindingRetestAgentKey, fmt.Sprintf("复测 #%d · %s", findingID, title)))
+	c, err := scanConv(tx.QueryRowContext(ctx, `INSERT INTO conversations(agent_key,title,task_id) VALUES ($1,$2,$3) RETURNING `+convCols,
+		FindingRetestAgentKey, fmt.Sprintf("复测 #%d · %s", findingID, title), taskID))
 	if err != nil {
 		return nil, nil, false, err
 	}
 	r, err = scanRetest(tx.QueryRowContext(ctx, `INSERT INTO finding_retests(finding_id,conversation_id,notes,snapshot) VALUES ($1,$2,$3,$4) RETURNING `+retestCols,
-		findingID, c.ID, strings.TrimSpace(notes), snapshot))
+		findingID, c.ID, utf8Clean(strings.TrimSpace(notes)), jsonbClean(snapshot)))
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -184,7 +186,8 @@ func (d *DB) RecordFindingRetestResult(ctx context.Context, conversationID int64
 	if verdict != "reproduced" && verdict != "fixed" && verdict != "inconclusive" {
 		return errors.New("verdict 必须为 reproduced / fixed / inconclusive")
 	}
-	summary, evidence = strings.TrimSpace(summary), strings.TrimSpace(evidence)
+	summary = utf8Clean(strings.TrimSpace(summary))
+	evidence = utf8Clean(strings.TrimSpace(evidence))
 	if summary == "" || evidence == "" {
 		return errors.New("summary 与 evidence 不能为空；无法确认时说明实际检查及阻塞原因")
 	}
@@ -285,7 +288,7 @@ SELECT f.id, f.vulnclass, COALESCE(f.name,''), f.severity, COALESCE(f.summary,''
 FROM findings f
 WHERE f.task_id=$1 AND f.status='pending'`+sevFilter+`
   AND NOT EXISTS (SELECT 1 FROM finding_retests r WHERE r.finding_id=f.id AND r.status IN ('pending','running'))
-ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, f.id
+ORDER BY CASE f.severity WHEN 'exceptional' THEN 0 WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 WHEN 'low' THEN 4 ELSE 5 END, f.id
 LIMIT $`+fmt.Sprintf("%d", pos), args...)
 	if err != nil {
 		return nil, err

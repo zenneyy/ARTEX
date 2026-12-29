@@ -85,20 +85,19 @@ func IsTerminal(status string) bool {
 // CreateTask creates an exploration + task in one transaction and returns the task.
 // timeoutSeconds is the task-level wall-clock budget (0 = 不限时); deadline_at is
 // stamped later at first real run (see engine), not here.
-// MinPlanHeartbeatSeconds 是 planner 心跳间隔的下限 = 默认 = 10min。
-// 低于它(含缺省 0 / 负值 / 误配的小值)一律抬到 10min，防止把 planner 打爆。
-const MinPlanHeartbeatSeconds = 600
+// MinPlanHeartbeatSeconds 是 planner 心跳间隔的下限；0 表示关闭周期心跳。
+const MinPlanHeartbeatSeconds = 60
 
 // MaxTaskSourceCount bounds the amount of live inherited context one task can
 // pull into every planner/main-agent prompt. Inheritance is intentionally direct
 // only; keeping the fan-in bounded also prevents a single create request from
 // multiplying graph and asset-context queries without limit.
-const MaxTaskSourceCount = 8
+const MaxTaskSourceCount = 32
 
 // MaxTaskCompanyCount bounds the number of company asset scopes attached to a
 // task. Company scopes are prompt context, and their currently attributed
 // assets are snapshotted into the task at creation time.
-const MaxTaskCompanyCount = 32
+const MaxTaskCompanyCount = 128
 
 const taskCompanyAssetSource = "company"
 
@@ -132,6 +131,9 @@ func NormalizeTaskCompanyIDs(ids []int64) ([]int64, error) {
 }
 
 func normalizeHeartbeat(sec int) int {
+	if sec <= 0 {
+		return 0
+	}
 	if sec < MinPlanHeartbeatSeconds {
 		return MinPlanHeartbeatSeconds
 	}
@@ -200,11 +202,14 @@ func (d *DB) CreateTaskWithOptions(description, goal string, opts TaskCreateOpti
 	// it, and the seeded target asset is anchored to it as lineage (the asset graph
 	// is global and shared, not isolated per task). Being a fact (not a special 'begin' kind) lets every
 	// intent uniformly connect to a fact node, including the first ones.
-	originPayload, _ := json.Marshal(map[string]any{
+	originPayload, err := json.Marshal(map[string]any{
 		"summary":     "任务起点：" + description + "；目标：" + goal,
 		"description": description,
 		"goal":        goal,
 	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal origin payload: %w", err)
+	}
 	if _, err := tx.Exec(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin)
 VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); err != nil {
@@ -215,7 +220,11 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	opts.CapabilityLevel = NormalizeTaskCapabilityLevel(opts.CapabilityLevel)
 	opts.StealthMode = NormalizeTaskStealthMode(opts.StealthMode)
-	opts.CapabilityOverrides, _ = NormalizeCapabilityOverrides(opts.CapabilityOverrides)
+	normalizedOv, ovErr := NormalizeCapabilityOverrides(opts.CapabilityOverrides)
+	if ovErr != nil {
+		return nil, fmt.Errorf("capability_overrides invalid: %w", ovErr)
+	}
+	opts.CapabilityOverrides = normalizedOv
 	opts.PlanHeartbeatSeconds = normalizeHeartbeat(opts.PlanHeartbeatSeconds)
 	coverageEnabled := opts.CoverageEnabled == nil || *opts.CoverageEnabled
 	var categoryName string
@@ -251,21 +260,29 @@ VALUES ($1, 'fact', $2, 0, 'origin', 'system')`, expID, string(originPayload)); 
 	}
 	var authJSON any
 	if opts.AuthConfig != nil {
-		if raw, err := opts.AuthConfig.DBValue(); err == nil && len(raw) > 0 {
+		raw, err := opts.AuthConfig.DBValue()
+		if err != nil {
+			return nil, fmt.Errorf("encode auth_config: %w", err)
+		}
+		if len(raw) > 0 {
 			authJSON = string(raw)
 		}
 	}
 	var progJSON any
 	if opts.ProgramProfile != nil && !opts.ProgramProfile.IsZero() {
-		if b, err := json.Marshal(opts.ProgramProfile); err == nil {
-			progJSON = string(b)
+		b, err := json.Marshal(opts.ProgramProfile)
+		if err != nil {
+			return nil, fmt.Errorf("encode program_profile: %w", err)
 		}
+		progJSON = string(b)
 	}
 	capOvJSON := "{}"
 	if opts.CapabilityOverrides != nil && !opts.CapabilityOverrides.IsEmpty() {
-		if b, err := json.Marshal(opts.CapabilityOverrides); err == nil {
-			capOvJSON = string(b)
+		b, err := json.Marshal(opts.CapabilityOverrides)
+		if err != nil {
+			return nil, fmt.Errorf("encode capability_overrides: %w", err)
 		}
+		capOvJSON = string(b)
 	}
 	if err := tx.QueryRow(`
 INSERT INTO tasks(name, category_id, description, goal, exploration_id, llm_profile_id, active_llm_profile_id, timeout_seconds, plan_heartbeat_seconds, coverage_enabled, auth_config, program_profile, capability_level, stealth_mode, capability_overrides)
@@ -297,9 +314,9 @@ func insertTaskCompanies(tx *sql.Tx, taskID int64, companyIDs []int64) error {
 	if len(companyIDs) == 0 {
 		return nil
 	}
-	// Company scope edits rebuild assets.company_id. Serialize the creation-time
-	// snapshot with those edits so the task sees one committed attribution state.
-	if err := lockCompanyScopeMutation(tx); err != nil {
+	// Company scope edits rebuild assets.company_id. Hold a shared scope lock
+	// so concurrent task creations run in parallel while staying consistent.
+	if err := lockCompanyScopeRead(tx); err != nil {
 		return err
 	}
 	var inserted int
@@ -386,7 +403,7 @@ func insertTaskLLMProfiles(tx *sql.Tx, taskID int64, profileIDs []int64) error {
 
 const taskCols = `id, COALESCE(name,''), category_id,
 COALESCE((SELECT category.name FROM task_categories category WHERE category.id=tasks.category_id),''),
-description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,300), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(auth_config::text,'null'), COALESCE(autopilot,false), COALESCE(autopilot_extensions,0), COALESCE(peak_hold,false), COALESCE(capability_level,0), COALESCE(stealth_mode,''), COALESCE(capability_overrides::text,'{}')`
+description, goal, exploration_id, status, paused, queued, queued_at, COALESCE(queue_mode,''), llm_profile_id, active_llm_profile_id, COALESCE(parent_ref,''), pinned_at, created_at, completed_at, COALESCE(timeout_seconds,0), COALESCE(plan_heartbeat_seconds,0), COALESCE(coverage_enabled,true), first_run_at, deadline_at, COALESCE(auth_config::text,'null'), COALESCE(autopilot,false), COALESCE(autopilot_extensions,0), COALESCE(peak_hold,false), COALESCE(capability_level,0), COALESCE(stealth_mode,''), COALESCE(capability_overrides::text,'{}')`
 
 func scanTask(sc interface{ Scan(...any) error }) (*Task, error) {
 	var t Task
@@ -468,7 +485,7 @@ RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned))
 func (d *DB) GetTask(id int64) (*Task, error) {
 	t, err := scanTask(d.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id))
 	if err != nil {
-		if err.Error() == "sql: no rows in result set" {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
@@ -692,15 +709,6 @@ func (d *DB) deleteTaskCascadePreparedOnce(
 		return result, err
 	}
 
-	// SHARE ROW EXCLUSIVE conflicts with every INSERT/UPDATE/DELETE on these
-	// tables and with another coordinated deletion. Taking both in one fixed order
-	// prevents phantoms (a distinct asset row for the same host) as well as new
-	// ownership/anchor references until the deletion transaction commits.
-	if deleteAssets || prepare != nil {
-		if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-			return result, err
-		}
-	}
 	if prepare != nil {
 		hosts, err := hostsForTaskDeletion(tx, id, expID)
 		if err != nil {

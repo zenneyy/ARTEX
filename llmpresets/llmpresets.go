@@ -127,12 +127,8 @@ func ResolveVision(model, mode string) (supported bool, source string) {
 	}
 	id := strings.ToLower(strings.TrimSpace(model))
 	if id != "" {
-		for _, p := range All() {
-			for _, m := range p.Models {
-				if strings.ToLower(m.ID) == id && m.Vision != nil {
-					return *m.Vision, VisionSourcePreset
-				}
-			}
+		if pm, ok := lookupPresetModelExact(id); ok && pm.entry.Vision != nil {
+			return *pm.entry.Vision, VisionSourcePreset
 		}
 	}
 	if v, known := VisionFromName(model); known {
@@ -194,17 +190,76 @@ const (
 	SourceNone   = "none"
 )
 
+var (
+	presetsOnce   sync.Once
+	cachedPresets []Preset
+
+	presetIndexOnce   sync.Once
+	presetModelsExact map[string]presetModelRecord
+	presetModelsList  []presetModelRecord
+
+	embeddedMetaOnce   sync.Once
+	cachedEmbeddedMeta map[string]MetaEntry
+)
+
+type presetModelRecord struct {
+	lowerID string
+	entry   ModelEntry
+}
+
+func loadPresets() []Preset {
+	presetsOnce.Do(func() {
+		var out []Preset
+		if err := json.Unmarshal(presetsJSON, &out); err != nil {
+			log.Printf("[llmpresets] 内置预设解析失败（编译产物异常）: %v", err)
+			return
+		}
+		cachedPresets = out
+	})
+	return cachedPresets
+}
+
+func loadPresetModelIndex() {
+	presetIndexOnce.Do(func() {
+		presets := loadPresets()
+		exact := make(map[string]presetModelRecord, 64)
+		list := make([]presetModelRecord, 0, 64)
+		for _, p := range presets {
+			for _, m := range p.Models {
+				lid := strings.ToLower(strings.TrimSpace(m.ID))
+				if lid == "" {
+					continue
+				}
+				rec := presetModelRecord{lowerID: lid, entry: m}
+				list = append(list, rec)
+				if _, exists := exact[lid]; !exists {
+					exact[lid] = rec
+				}
+			}
+		}
+		presetModelsExact = exact
+		presetModelsList = list
+	})
+}
+
+func lookupPresetModelExact(lowerID string) (presetModelRecord, bool) {
+	loadPresetModelIndex()
+	rec, ok := presetModelsExact[lowerID]
+	return rec, ok
+}
+
 func All() []Preset {
-	var out []Preset
-	if err := json.Unmarshal(presetsJSON, &out); err != nil {
-		log.Printf("[llmpresets] 内置预设解析失败（编译产物异常）: %v", err)
+	src := loadPresets()
+	if len(src) == 0 {
 		return nil
 	}
+	out := make([]Preset, len(src))
+	copy(out, src)
 	return out
 }
 
 func Get(id string) (Preset, bool) {
-	for _, p := range All() {
+	for _, p := range loadPresets() {
 		if p.ID == id {
 			return p, true
 		}
@@ -212,13 +267,36 @@ func Get(id string) (Preset, bool) {
 	return Preset{}, false
 }
 
+// DefaultMetaCacheTTL is the default freshness window for cached models.dev metadata.
+const DefaultMetaCacheTTL = 7 * 24 * time.Hour
+
 // runtimeMeta 是在线刷新缓存的内存视图：model id（小写）→ 条目。
 // 刷新失败静默沿用内嵌快照——元数据只影响 context 推断的准确度，不影响功能。
 var (
 	metaMu       sync.RWMutex
 	runtimeMeta  map[string]MetaEntry
-	metaCacheTTL = 7 * 24 * time.Hour
+	metaCacheTTL = DefaultMetaCacheTTL
 )
+
+// SetMetaCacheTTL sets the freshness TTL used by InitCache (<= 0 restores DefaultMetaCacheTTL).
+func SetMetaCacheTTL(ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = DefaultMetaCacheTTL
+	}
+	metaMu.Lock()
+	metaCacheTTL = ttl
+	metaMu.Unlock()
+}
+
+func currentMetaCacheTTL() time.Duration {
+	metaMu.RLock()
+	ttl := metaCacheTTL
+	metaMu.RUnlock()
+	if ttl <= 0 {
+		return DefaultMetaCacheTTL
+	}
+	return ttl
+}
 
 // InitCache 在服务启动时调用：加载 data 缓存（未过期则用），过期则后台拉
 // models.dev/api.json 刷新并落盘。dataDir 为空跳过缓存（纯内嵌快照）。
@@ -227,13 +305,14 @@ func InitCache(dataDir string) {
 		return
 	}
 	path := filepath.Join(dataDir, "llm-meta-cache.json")
+	ttl := currentMetaCacheTTL()
 	if b, err := os.ReadFile(path); err == nil {
 		var snap struct {
 			UpdatedAt time.Time            `json:"updated_at"`
 			Models    map[string]MetaEntry `json:"models"`
 		}
 		if json.Unmarshal(b, &snap) == nil && len(snap.Models) > 0 &&
-			time.Since(snap.UpdatedAt) < metaCacheTTL {
+			time.Since(snap.UpdatedAt) < ttl {
 			metaMu.Lock()
 			runtimeMeta = snap.Models
 			metaMu.Unlock()
@@ -286,23 +365,21 @@ func LookupMeta(model string) (MetaEntry, string) {
 		return e, SourceMeta
 	}
 	// 预设模型条目兜底（最长前缀优先，与 lookupIn 同判定）
-	bestID, bestLen := "", 0
-	for _, p := range All() {
-		for _, m := range p.Models {
-			mid := strings.ToLower(m.ID)
-			if id == mid || (strings.HasPrefix(id, mid) && boundaryOK(id, len(mid)) && len(mid) > bestLen) {
-				bestID, bestLen = mid, len(mid)
-			}
+	loadPresetModelIndex()
+	if rec, ok := presetModelsExact[id]; ok {
+		return MetaEntry{ContextK: rec.entry.ContextK, Reasoning: rec.entry.Reasoning}, SourcePreset
+	}
+	var best *presetModelRecord
+	bestLen := 0
+	for i := range presetModelsList {
+		rec := &presetModelsList[i]
+		if strings.HasPrefix(id, rec.lowerID) && boundaryOK(id, len(rec.lowerID)) && len(rec.lowerID) > bestLen {
+			best = rec
+			bestLen = len(rec.lowerID)
 		}
 	}
-	if bestID != "" {
-		for _, p := range All() {
-			for _, m := range p.Models {
-				if strings.ToLower(m.ID) == bestID {
-					return MetaEntry{ContextK: m.ContextK, Reasoning: m.Reasoning}, SourcePreset
-				}
-			}
-		}
+	if best != nil {
+		return MetaEntry{ContextK: best.entry.ContextK, Reasoning: best.entry.Reasoning}, SourcePreset
 	}
 	return MetaEntry{}, SourceNone
 }
@@ -358,12 +435,22 @@ func boundaryOK(id string, at int) bool {
 }
 
 func embeddedMeta() map[string]MetaEntry {
-	var snap struct {
-		Models map[string]MetaEntry `json:"models"`
-	}
-	if err := json.Unmarshal(metaJSON, &snap); err != nil {
-		log.Printf("[llmpresets] 内嵌元数据解析失败（编译产物异常）: %v", err)
-		return nil
-	}
-	return snap.Models
+	embeddedMetaOnce.Do(func() {
+		var snap struct {
+			Models map[string]MetaEntry `json:"models"`
+		}
+		if err := json.Unmarshal(metaJSON, &snap); err != nil {
+			log.Printf("[llmpresets] 内嵌元数据解析失败（编译产物异常）: %v", err)
+			return
+		}
+		normalized := make(map[string]MetaEntry, len(snap.Models))
+		for k, v := range snap.Models {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk != "" {
+				normalized[lk] = v
+			}
+		}
+		cachedEmbeddedMeta = normalized
+	})
+	return cachedEmbeddedMeta
 }

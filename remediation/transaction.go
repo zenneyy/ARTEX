@@ -1,17 +1,21 @@
 package remediation
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 // TransactionStatus indicates the lifecycle state of a remediation transaction.
@@ -165,6 +169,26 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 		return nil, fmt.Errorf("unified diff contains no patches (empty or no-op diff rejected)")
 	}
 
+	// Snapshot staging state so a partial failure across multi-file patches rolls back cleanly.
+	prevStagedCount := len(tx.StagedPatches)
+	prevBackups := make(map[string]FileBackup, len(tx.BackupManifest))
+	for k, v := range tx.BackupManifest {
+		prevBackups[k] = v
+	}
+	tx.VFS.mu.RLock()
+	prevVFSFiles := make(map[string]*VFSFile, len(tx.VFS.stagedFiles))
+	for k, v := range tx.VFS.stagedFiles {
+		prevVFSFiles[k] = v
+	}
+	tx.VFS.mu.RUnlock()
+	restoreStaging := func() {
+		tx.VFS.mu.Lock()
+		tx.VFS.stagedFiles = prevVFSFiles
+		tx.VFS.mu.Unlock()
+		tx.BackupManifest = prevBackups
+		tx.StagedPatches = tx.StagedPatches[:prevStagedCount]
+	}
+
 	res := &StageResult{
 		TxID:    txID,
 		Success: true,
@@ -212,6 +236,7 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 		// 2. Handle deletion
 		if patch.IsDelete {
 			if err := tx.VFS.RemoveFile(targetPath); err != nil {
+				restoreStaging()
 				return nil, fmt.Errorf("failed to stage deletion of %s: %w", targetPath, err)
 			}
 			res.FilesTouched = append(res.FilesTouched, targetPath)
@@ -233,7 +258,10 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 		}
 		if err != nil {
 			res.Success = false
-			res.Reports = append(res.Reports, *applyRes)
+			if applyRes != nil {
+				res.Reports = append(res.Reports, *applyRes)
+			}
+			restoreStaging()
 			return res, fmt.Errorf("failed to apply patch to %s: %w", targetPath, err)
 		}
 
@@ -242,6 +270,7 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 
 		// 4. Stage patched bytes into in-memory VFS
 		if err := tx.VFS.WriteFile(targetPath, applyRes.PatchedBytes, 0o644); err != nil {
+			restoreStaging()
 			return nil, fmt.Errorf("failed to stage patched bytes for %s: %w", targetPath, err)
 		}
 
@@ -250,6 +279,7 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 	}
 
 	if res.HunksApplied == 0 && len(res.FilesTouched) == 0 {
+		restoreStaging()
 		return nil, fmt.Errorf("unified diff applied 0 hunks and touched 0 files")
 	}
 	tx.UpdatedAt = time.Now().UTC()
@@ -257,7 +287,7 @@ func (tm *TransactionManager) StageDiff(txID string, diffText string) (*StageRes
 }
 
 // tryPythonVFSPatchDrift invokes skills/remediation/scripts/vfs_patch_engine.py inside an
-// isolated temporary workspace when Go ApplyPatch hits line-drift beyond ±3 lines.
+// isolated temporary workspace via sandbox.ActiveRunner().Exec when Go ApplyPatch hits line-drift beyond ±3 lines.
 func tryPythonVFSPatchDrift(origBytes []byte, relPath, singleFileDiff string, maxFuzz int) ([]byte, error) {
 	if strings.TrimSpace(relPath) == "" || strings.TrimSpace(singleFileDiff) == "" {
 		return nil, fmt.Errorf("empty patch drift input")
@@ -287,16 +317,39 @@ func tryPythonVFSPatchDrift(origBytes []byte, relPath, singleFileDiff string, ma
 	if err := os.WriteFile(diffPath, []byte(singleFileDiff), 0o600); err != nil {
 		return nil, err
 	}
-	pyBin := "python3"
-	if _, err := exec.LookPath(pyBin); err != nil {
-		if _, err2 := exec.LookPath("python"); err2 == nil {
-			pyBin = "python"
-		}
+
+	runner := sandbox.ActiveRunner()
+	if runner == nil {
+		return nil, fmt.Errorf("no active sandbox runner")
 	}
-	cmd := exec.Command(pyBin, scriptPath, "--diff-file", diffPath, "--target-dir", tmpDir, "--apply", "--fuzz", fmt.Sprintf("%d", maxFuzz))
-	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("vfs_patch_engine.py: %w (%s)", err, strings.TrimSpace(string(out)))
+	timeout := 30 * time.Second
+	if sec := config.Snapshot().Config.Agent.PythonExecTimeoutSec; sec > 0 {
+		timeout = time.Duration(sec) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	res, err := runner.Exec(ctx, sandbox.ExecRequest{
+		Program: sandbox.RunnerPythonBin(),
+		Args: []string{
+			scriptPath,
+			"--diff-file", diffPath,
+			"--target-dir", tmpDir,
+			"--apply",
+			"--fuzz", strconv.Itoa(maxFuzz),
+		},
+		WorkingDir: tmpDir,
+		Env:        []string{"PYTHONDONTWRITEBYTECODE=1"},
+		Timeout:    timeout,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("vfs_patch_engine.py: %w", err)
+	}
+	if res.TimedOut {
+		return nil, fmt.Errorf("vfs_patch_engine.py: timed out after %dms", res.DurationMs)
+	}
+	if res.ExitCode != 0 || res.Error != "" {
+		return nil, fmt.Errorf("vfs_patch_engine.py (exit %d): %s (%s)", res.ExitCode, res.Error, strings.TrimSpace(res.Output))
 	}
 	return os.ReadFile(stagedTarget)
 }
@@ -348,6 +401,42 @@ func (tm *TransactionManager) MaterializeToShadow(txID string, destDir string) e
 	return tx.VFS.MaterializeToDir(destDir)
 }
 
+func resolveConfinedCommitPath(projectDir, relPath string) (string, error) {
+	canon := canonicalBackupPath(relPath)
+	if canon == "" || canon == ".." || strings.HasPrefix(canon, "../") {
+		return "", fmt.Errorf("unsafe commit path: %q", relPath)
+	}
+	physPath := filepath.Join(projectDir, filepath.FromSlash(canon))
+	realBase, berr := filepath.EvalSymlinks(projectDir)
+	if berr != nil {
+		absBase, aerr := filepath.Abs(projectDir)
+		absTarget, terr := filepath.Abs(physPath)
+		if aerr != nil || terr != nil || !isWithinBase(absBase, absTarget) {
+			return "", fmt.Errorf("commit path escapes project directory: %s", relPath)
+		}
+		return physPath, nil
+	}
+
+	if info, lerr := os.Lstat(physPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("refusing to mutate symlink during commit: %s", relPath)
+	}
+	cur := filepath.Dir(physPath)
+	for {
+		if realParent, perr := filepath.EvalSymlinks(cur); perr == nil {
+			if !isWithinBase(realBase, realParent) {
+				return "", fmt.Errorf("symlink ancestor escapes project directory: %s", relPath)
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return physPath, nil
+}
+
 // CommitTransaction atomically flushes all staged in-memory modifications to physical disk.
 // If createBackups is true, saves .orig backup copies of all modified files.
 func (tm *TransactionManager) CommitTransaction(txID string, createBackups bool) (*CommitResult, error) {
@@ -371,9 +460,66 @@ func (tm *TransactionManager) CommitTransaction(txID string, createBackups bool)
 	modified := tx.VFS.ModifiedFiles()
 	deleted := tx.VFS.DeletedFiles()
 
+	modKeys := make([]string, 0, len(modified))
+	for relPath := range modified {
+		modKeys = append(modKeys, relPath)
+	}
+	sort.Strings(modKeys)
+
+	// Preflight symlink/containment validation across all modified and deleted targets before touching disk.
+	modTargets := make(map[string]string, len(modKeys))
+	for _, relPath := range modKeys {
+		physPath, perr := resolveConfinedCommitPath(tx.ProjectDir, relPath)
+		if perr != nil {
+			return nil, perr
+		}
+		modTargets[relPath] = physPath
+	}
+	delTargets := make(map[string]string, len(deleted))
+	for _, relPath := range deleted {
+		physPath, perr := resolveConfinedCommitPath(tx.ProjectDir, relPath)
+		if perr != nil {
+			return nil, perr
+		}
+		delTargets[relPath] = physPath
+	}
+
+	var written []string
+	var backups []string
+	rollbackPartial := func() {
+		for i := len(written) - 1; i >= 0; i-- {
+			relPath := written[i]
+			physPath := modTargets[relPath]
+			backupKey := canonicalBackupPath(relPath)
+			origData, exists := tx.BackupManifest[backupKey]
+			if !exists {
+				origData, exists = tx.BackupManifest[relPath]
+			}
+			if exists {
+				_ = os.WriteFile(physPath, origData.Data, 0o644)
+			} else {
+				_ = os.Remove(physPath)
+			}
+		}
+		for _, origPath := range backups {
+			_ = os.Remove(origPath)
+		}
+	}
+
 	// 1. Commit modifications
-	for relPath, data := range modified {
-		physPath := filepath.Join(tx.ProjectDir, filepath.FromSlash(relPath))
+	for _, relPath := range modKeys {
+		data := modified[relPath]
+		physPath := modTargets[relPath]
+
+		if err := os.MkdirAll(filepath.Dir(physPath), 0o755); err != nil {
+			rollbackPartial()
+			return nil, fmt.Errorf("failed to create directory for %s: %w", physPath, err)
+		}
+		// Re-verify containment after directory creation in case of race/symlinked parent.
+		if _, perr := resolveConfinedCommitPath(tx.ProjectDir, relPath); perr != nil {
+			rollbackPartial()
+			return nil, perr
+		}
 
 		// Create backup file if requested
 		if createBackups {
@@ -384,26 +530,31 @@ func (tm *TransactionManager) CommitTransaction(txID string, createBackups bool)
 			}
 			if exists {
 				origPath := physPath + ".orig"
-				_ = os.WriteFile(origPath, origData.Data, 0o644)
+				if berr := os.WriteFile(origPath, origData.Data, 0o644); berr != nil {
+					rollbackPartial()
+					return nil, fmt.Errorf("failed to write backup %s: %w", origPath, berr)
+				}
+				backups = append(backups, origPath)
 				res.BackupsCreated = append(res.BackupsCreated, origPath)
 			}
 		}
 
-		if err := os.MkdirAll(filepath.Dir(physPath), 0o755); err != nil {
-			return nil, fmt.Errorf("failed to create directory for %s: %w", physPath, err)
-		}
-
 		if err := os.WriteFile(physPath, data, 0o644); err != nil {
+			rollbackPartial()
 			return nil, fmt.Errorf("failed to write %s to disk: %w", physPath, err)
 		}
 
+		written = append(written, relPath)
 		res.FilesCommitted = append(res.FilesCommitted, relPath)
 	}
 
 	// 2. Commit deletions
 	for _, relPath := range deleted {
-		physPath := filepath.Join(tx.ProjectDir, filepath.FromSlash(relPath))
-		_ = os.Remove(physPath)
+		physPath := delTargets[relPath]
+		if err := os.Remove(physPath); err != nil && !os.IsNotExist(err) {
+			rollbackPartial()
+			return nil, fmt.Errorf("failed to delete %s on commit: %w", physPath, err)
+		}
 		res.FilesCommitted = append(res.FilesCommitted, relPath+" (deleted)")
 	}
 
@@ -436,7 +587,10 @@ func (tm *TransactionManager) RollbackTransaction(txID string) error {
 			if canon == "" {
 				canon = relPath
 			}
-			physPath := filepath.Join(tx.ProjectDir, filepath.FromSlash(canon))
+			physPath, perr := resolveConfinedCommitPath(tx.ProjectDir, canon)
+			if perr != nil {
+				continue
+			}
 			if len(backup.Data) > 0 {
 				_ = os.WriteFile(physPath, backup.Data, 0o644)
 			} else {

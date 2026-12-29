@@ -14,7 +14,7 @@ import (
 
 var (
 	archiveGraphTables = []string{
-		"exploration_nodes", "exploration_edges", "exploration_anchors",
+		"main_sessions", "exploration_nodes", "exploration_edges", "exploration_anchors",
 		"task_constraints", "activity",
 	}
 	archiveSideQuestionTables = []string{
@@ -22,7 +22,7 @@ var (
 	}
 	archiveTaskScopedTables = []string{
 		"task_asset_links", "task_intercept_rules", "task_credentials",
-		"findings", "finding_retests", "finding_regressions",
+		"findings", "finding_keys", "finding_updates", "finding_retests", "finding_regressions",
 		"task_primitives", "task_primitive_edges", "task_failure_intelligence",
 		"credentials", "credential_access_log", "task_artifacts",
 		"task_progress", "autopilot_events", "asset_tech_sbom",
@@ -101,10 +101,6 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	// Prevent task/asset ownership from changing while exclusivity is rechecked.
-	if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors IN SHARE ROW EXCLUSIVE MODE`); err != nil {
-		return err
-	}
 	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(taskID, 10)); err != nil {
 		return err
 	}
@@ -170,6 +166,12 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM finding_regressions WHERE task_id=$1 OR finding_id IN (SELECT id FROM findings WHERE task_id=$1)`, taskID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM finding_updates WHERE finding_id IN (SELECT id FROM findings WHERE task_id=$1)`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM finding_keys WHERE finding_id IN (SELECT id FROM findings WHERE task_id=$1)`, taskID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
@@ -184,6 +186,7 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 		{`DELETE FROM task_constraints WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM activity WHERE exploration_id=$1`, []any{expID}},
 		{`DELETE FROM exploration_nodes WHERE exploration_id=$1`, []any{expID}},
+		{`DELETE FROM main_sessions WHERE exploration_id=$1`, []any{expID}},
 	} {
 		if _, err := tx.Exec(statement.query, statement.args...); err != nil {
 			return err
@@ -363,6 +366,14 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		warnings = append(warnings, retestWarnings...)
 	}
 	for _, table := range archiveTaskScopedTables {
+		if table == "finding_updates" {
+			var updateWarnings []string
+			remappedTables["finding_updates"], updateWarnings, err = sanitizeRestoredFindingUpdates(tx, remappedTables["finding_updates"])
+			if err != nil {
+				return nil, fmt.Errorf("sanitize finding_updates: %w", err)
+			}
+			warnings = append(warnings, updateWarnings...)
+		}
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -418,6 +429,7 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 func restoreExplorationStub(tx *sql.Tx, raw json.RawMessage, expID int64) error {
 	_, err := tx.Exec(`UPDATE explorations current SET
  description=archived.description,goal=archived.goal,status=archived.status,
+ round_no=COALESCE(archived.round_no,0),
  created_at=archived.created_at,updated_at=archived.updated_at
 FROM json_populate_record(NULL::explorations,$2::json) archived
 WHERE current.id=$1 AND archived.id=$1`, expID, string(firstArchiveRow(raw)))
@@ -554,6 +566,42 @@ func sanitizeRestoredFindingRetests(tx *sql.Tx, raw json.RawMessage) (json.RawMe
 			r["conversation_id"] = nil
 			findingID, _ := jsonInt64(r["finding_id"])
 			warnings = append(warnings, fmt.Sprintf("漏洞 %d 的复测会话 %d 已删除，会话关联已跳过", findingID, convID))
+			modified = true
+		}
+	}
+	if !modified {
+		return raw, nil, nil
+	}
+	out, merr := json.Marshal(rows)
+	if merr != nil {
+		return raw, nil, merr
+	}
+	return out, warnings, nil
+}
+
+func sanitizeRestoredFindingUpdates(tx *sql.Tx, raw json.RawMessage) (json.RawMessage, []string, error) {
+	if rawRowCount(raw) == 0 {
+		return raw, nil, nil
+	}
+	rows, err := decodeArchiveRows(raw)
+	if err != nil || len(rows) == 0 {
+		return raw, nil, err
+	}
+	var warnings []string
+	modified := false
+	for _, r := range rows {
+		srcID, ok := jsonInt64(r["source_id"])
+		if !ok || srcID <= 0 {
+			continue
+		}
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1)`, srcID).Scan(&exists); err != nil {
+			return raw, nil, err
+		}
+		if !exists {
+			r["source_id"] = nil
+			findingID, _ := jsonInt64(r["finding_id"])
+			warnings = append(warnings, fmt.Sprintf("漏洞 %d 的合并来源记录 %d 已不存在，来源关联已跳过", findingID, srcID))
 			modified = true
 		}
 	}

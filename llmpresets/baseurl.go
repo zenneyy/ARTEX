@@ -64,10 +64,10 @@ func NormalizeBaseURL(format, raw string) URLNormalization {
 	originalPath := path
 	for {
 		trimmed := false
+		lowerPath := strings.ToLower(path)
 		for _, suffix := range endpointSuffixes {
-			if strings.HasSuffix(path, suffix) {
-				path = strings.TrimSuffix(path, suffix)
-				path = strings.TrimRight(path, "/")
+			if strings.HasSuffix(lowerPath, suffix) {
+				path = strings.TrimRight(path[:len(path)-len(suffix)], "/")
 				trimmed = true
 				break
 			}
@@ -105,14 +105,12 @@ func NormalizeBaseURL(format, raw string) URLNormalization {
 		case versionedPath(path):
 			// 形如 /v1、/v1beta、/api/v1、/api/paas/v4：保持
 		default:
-			// 非标准路径不猜：只提示常见写法，由探测接口验证。
-			out.Note = "该地址可能缺少版本后缀（常见为 <base>/v1）；点「测试连接」可自动探测"
-			return out
+			// 非标准路径不猜：保留已剥离的端点后缀/查询参数，只提示常见写法由探测接口验证。
+			notes = append(notes, "该地址可能缺少版本后缀（常见为 <base>/v1）；点「测试连接」可自动探测")
 		}
 	default: // anthropic
 		if strings.HasSuffix(strings.ToLower(path), "/v1") {
-			path = strings.TrimSuffix(path, "/v1")
-			path = strings.TrimRight(path, "/")
+			path = strings.TrimRight(path[:len(path)-len("/v1")], "/")
 			notes = append(notes, "已去掉多余的 /v1（Anthropic 客户端会自行拼接 /v1/messages）")
 			out.Confident = true
 		}
@@ -177,7 +175,7 @@ func ProtocolHint(format, baseURL, model string) (suggested, reason string) {
 		return FormatAnthropic, "该地址以 /anthropic 结尾，通常走 Anthropic 协议"
 	case host == "api.anthropic.com" && format != FormatAnthropic:
 		return FormatAnthropic, "这是 Anthropic 官方地址"
-	case strings.Contains(host, "dashscope.aliyuncs.com") && format != FormatOpenAI:
+	case strings.Contains(host, "dashscope") && strings.Contains(host, "aliyuncs.com") && format != FormatOpenAI:
 		return FormatOpenAI, "百炼兼容模式走 OpenAI 协议"
 	}
 	m := strings.ToLower(strings.TrimSpace(model))
@@ -223,24 +221,22 @@ func LookupModelDefaults(model, format string) ModelDefaults {
 	e, source := LookupMeta(id)
 	out.ContextK, out.MaxOutputK, out.Reasoning, out.Source = e.ContextK, e.MaxOutput, e.Reasoning, source
 	// 预设模型条目里的「必需/推荐请求参数」优先（即使 context 来自 meta）。
-	for _, p := range All() {
-		for _, m := range p.Models {
-			if strings.ToLower(m.ID) != id {
-				continue
-			}
-			if out.ContextK == 0 {
-				out.ContextK = m.ContextK
-			}
-			out.Reasoning = out.Reasoning || m.Reasoning
-			out.MaxTokens = m.MaxTokens
-			out.MaxTokensField = m.MaxTokensField
-			out.ThinkingType = m.ThinkingType
-			out.ReasoningEffort = m.ReasoningEffort
-			if out.MaxTokens == 0 && out.MaxOutputK > 0 {
-				out.MaxTokens = cappedOutput(out.MaxOutputK)
-			}
-			return out
+	if pm, ok := lookupPresetModelExact(id); ok {
+		if out.ContextK == 0 {
+			out.ContextK = pm.entry.ContextK
 		}
+		out.Reasoning = out.Reasoning || pm.entry.Reasoning
+		out.MaxTokens = pm.entry.MaxTokens
+		out.MaxTokensField = pm.entry.MaxTokensField
+		out.ThinkingType = pm.entry.ThinkingType
+		out.ReasoningEffort = pm.entry.ReasoningEffort
+		if out.MaxTokensField == "" && format == FormatOpenAI && isOpenAIReasoningModel(id) {
+			out.MaxTokensField = "max_completion_tokens"
+		}
+		if out.MaxTokens == 0 && out.MaxOutputK > 0 {
+			out.MaxTokens = out.MaxOutputK * 1000
+		}
+		return out
 	}
 	if source == SourceNone {
 		return out
@@ -248,28 +244,10 @@ func LookupModelDefaults(model, format string) ModelDefaults {
 	if format == FormatOpenAI && isOpenAIReasoningModel(id) {
 		out.MaxTokensField = "max_completion_tokens"
 	}
-	if format == FormatAnthropic && strings.HasPrefix(id, "claude") {
-		out.MaxTokens = 8192
-	}
 	if out.MaxTokens == 0 && out.MaxOutputK > 0 {
-		out.MaxTokens = cappedOutput(out.MaxOutputK)
+		out.MaxTokens = out.MaxOutputK * 1000
 	}
 	return out
-}
-
-// cappedOutput 把「元数据里的输出上限(K)」压成一个保守的 max_tokens。
-//
-// 为什么不直接乘 1000 全给：不少网关对 max_tokens 有自己的上限（或按它预留
-// 额度），给足模型的物理上限会让请求直接 400。8192 是各家都接受的常见值。
-func cappedOutput(maxOutputK int) int {
-	n := maxOutputK * 1000
-	if n > 8192 {
-		n = 8192
-	}
-	if n < 1024 {
-		return 0
-	}
-	return n
 }
 
 func normalizeFormat(format string) string {
@@ -312,19 +290,41 @@ func isOpenAIReasoningModel(id string) bool {
 }
 
 func knownOpenAIPath(host string) string {
-	host = strings.ToLower(host)
+	host = strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
 	switch {
-	case strings.Contains(host, "dashscope.aliyuncs.com"):
+	case strings.Contains(host, "dashscope") && strings.Contains(host, "aliyuncs.com"):
 		return "/compatible-mode/v1"
+	case host == "generativelanguage.googleapis.com":
+		return "/v1beta/openai"
+	case host == "api.cohere.com":
+		return "/compatibility/v1"
 	case host == "openrouter.ai":
 		return "/api/v1"
-	case strings.Contains(host, "siliconflow.cn"):
-		return "/v1"
-	case host == "api.moonshot.cn":
-		return "/v1"
-	case strings.Contains(host, "bigmodel.cn"):
+	case host == "api.groq.com":
+		return "/openai/v1"
+	case host == "api.fireworks.ai":
+		return "/inference/v1"
+	case host == "api.deepinfra.com":
+		return "/v1/openai"
+	case host == "api.longcat.chat":
+		return "/openai/v1"
+	case host == "qianfan.baidubce.com":
+		return "/v2"
+	case strings.Contains(host, "bigmodel.cn") || host == "api.z.ai":
 		return "/api/paas/v4"
-	case strings.Contains(host, "localhost") || strings.HasPrefix(host, "127.0.0.1"):
+	case strings.Contains(host, "siliconflow.cn") || strings.Contains(host, "siliconflow.com"),
+		host == "api.moonshot.cn" || host == "api.moonshot.ai",
+		host == "api.openai.com",
+		host == "api.x.ai",
+		host == "api.mistral.ai",
+		host == "api.together.xyz",
+		host == "api.cerebras.ai",
+		host == "integrate.api.nvidia.com",
+		host == "api.deepseek.com",
+		host == "api.stepfun.com",
+		host == "api.hunyuan.cloud.tencent.com",
+		host == "ollama.com",
+		strings.Contains(host, "localhost") || strings.HasPrefix(host, "127.0.0.1") || host == "::1":
 		return "/v1"
 	}
 	return ""

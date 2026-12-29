@@ -75,20 +75,24 @@ func ValidFindingStatus(s string) bool {
 
 // Finding severity levels (findings.severity).
 const (
-	SeverityCritical = "critical" // 严重
-	SeverityHigh     = "high"     // 高
-	SeverityMedium   = "medium"   // 中
-	SeverityLow      = "low"      // 低
+	SeverityExceptional = "exceptional" // 极危/超危
+	SeverityCritical    = "critical"    // 严重
+	SeverityHigh        = "high"        // 高
+	SeverityMedium      = "medium"      // 中
+	SeverityLow         = "low"         // 低
+	SeverityInfo        = "info"        // 信息
 )
 
 // ValidSeverity reports whether s is a known severity level.
 func ValidSeverity(s string) bool {
 	switch s {
-	case SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow:
+	case SeverityExceptional, SeverityCritical, SeverityHigh, SeverityMedium, SeverityLow, SeverityInfo:
 		return true
 	}
 	return false
 }
+
+const findingSeverityRankExpr = `CASE f.severity WHEN 'exceptional' THEN 6 WHEN 'critical' THEN 5 WHEN 'high' THEN 4 WHEN 'medium' THEN 3 WHEN 'low' THEN 2 WHEN 'info' THEN 1 ELSE 0 END`
 
 // AddFinding inserts a finding into the standalone findings table. taskID and
 // nodeID may be 0 (stored as NULL). name may be "" (frontend falls back to
@@ -109,7 +113,7 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	err := d.QueryRow(
 		`INSERT INTO findings (task_id, node_id, vulnclass, name, severity, summary, evidence, worker, asset_ids)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		tid, nid, vulnclass, name, severity, summary, evidence, worker, string(aidsJSON),
+		tid, nid, utf8Clean(vulnclass), utf8Clean(name), utf8Clean(severity), utf8Clean(summary), utf8Clean(evidence), utf8Clean(worker), string(aidsJSON),
 	).Scan(&id)
 	return id, err
 }
@@ -158,7 +162,7 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 	rows, err := d.Query(`
 		SELECT `+findingSelectCols+`
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		LEFT JOIN tasks t ON f.task_id = t.id AND t.deleted_at IS NULL
 		ORDER BY f.created_at DESC
 		LIMIT $1`, limit)
 	if err != nil {
@@ -212,16 +216,15 @@ func (f FindingFilter) where() (string, []any) {
 	add("status", f.Status)
 	add("vulnclass", f.VulnClass)
 	if len(f.ExcludeStatuses) > 0 {
-		ph := make([]string, 0, len(f.ExcludeStatuses))
+		validStatuses := make([]string, 0, len(f.ExcludeStatuses))
 		for _, st := range f.ExcludeStatuses {
-			if !ValidFindingStatus(st) {
-				continue
+			if ValidFindingStatus(st) {
+				validStatuses = append(validStatuses, st)
 			}
-			args = append(args, st)
-			ph = append(ph, fmt.Sprintf("$%d", len(args)))
 		}
-		if len(ph) > 0 {
-			conds = append(conds, fmt.Sprintf("f.status NOT IN (%s)", strings.Join(ph, ",")))
+		if len(validStatuses) > 0 {
+			args = append(args, validStatuses)
+			conds = append(conds, fmt.Sprintf("f.status <> ALL($%d::text[])", len(args)))
 		}
 	}
 	// task_id 是 bigint 列,按整数比较(不能走上面的文本 add);空/非法值忽略。
@@ -229,7 +232,7 @@ func (f FindingFilter) where() (string, []any) {
 		conds = append(conds, "(f.task_id IS NULL OR t.id IS NULL)")
 	} else if tid, err := strconv.ParseInt(f.TaskID, 10, 64); err == nil && tid > 0 {
 		args = append(args, tid)
-		conds = append(conds, fmt.Sprintf("f.task_id = $%d", len(args)))
+		conds = append(conds, fmt.Sprintf("f.task_id = $%d AND t.id IS NOT NULL", len(args)))
 	}
 	// 资产筛选:asset_ids 是 jsonb 数组,@> ANY(...) 能走 idx_findings_asset_ids。
 	switch {
@@ -243,7 +246,7 @@ func (f FindingFilter) where() (string, []any) {
 			jsonb_array_length(COALESCE(f.asset_ids, '[]'::jsonb)) = 0
 			OR NOT EXISTS (
 				SELECT 1 FROM jsonb_array_elements_text(f.asset_ids) e(v)
-				JOIN assets a ON a.id = e.v::bigint
+				JOIN assets a ON e.v ~ '^[0-9]+$' AND a.id = e.v::bigint
 			)
 		)`)
 	case len(f.assetIDs) > 0:
@@ -284,7 +287,7 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 	where, args := f.where()
 
 	var total int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM findings f LEFT JOIN tasks t ON f.task_id=t.id`+where, args...).Scan(&total); err != nil {
+	if err := d.QueryRow(`SELECT COUNT(*) FROM findings f LEFT JOIN tasks t ON f.task_id=t.id AND t.deleted_at IS NULL`+where, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	// Avoid overflowing (page-1)*pageSize for an arbitrarily large page number.
@@ -295,14 +298,13 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 
 	order := "f.created_at DESC, f.id DESC"
 	if f.Sort == "severity" {
-		// critical > high > medium > low > 其它, then newest first.
-		order = `CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC, f.id DESC`
+		order = findingSeverityRankExpr + ` DESC, f.created_at DESC, f.id DESC`
 	}
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
 	q := fmt.Sprintf(`
 		SELECT %s
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id%s
+		LEFT JOIN tasks t ON f.task_id = t.id AND t.deleted_at IS NULL%s
 		ORDER BY %s
 		LIMIT $%d OFFSET $%d`, findingSelectCols, where, order, len(args)+1, len(args)+2)
 	rows, err := d.Query(q, pageArgs...)
@@ -323,10 +325,12 @@ type FindingGroup struct {
 	TaskDescription string    `json:"task_description"`
 	TaskStatus      string    `json:"task_status"`
 	Count           int       `json:"count"`
+	Exceptional     int       `json:"exceptional"`
 	Critical        int       `json:"critical"`
 	High            int       `json:"high"`
 	Medium          int       `json:"medium"`
 	Low             int       `json:"low"`
+	Info            int       `json:"info"`
 	LastFoundAt     time.Time `json:"last_found_at"`
 }
 
@@ -345,7 +349,7 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 		return nil, 0, 0, err
 	}
 	where, args := f.where()
-	grouped := ` FROM findings f LEFT JOIN tasks t ON f.task_id=t.id` + where +
+	grouped := ` FROM findings f LEFT JOIN tasks t ON f.task_id=t.id AND t.deleted_at IS NULL` + where +
 		` GROUP BY t.id, t.name, t.description, t.status, t.paused, t.queued`
 
 	var groupTotal, findingTotal int
@@ -360,7 +364,7 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 
 	order := "MAX(f.created_at) DESC, t.id DESC NULLS LAST"
 	if f.Sort == "severity" {
-		order = `MAX(CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) DESC, MAX(f.created_at) DESC, t.id DESC NULLS LAST`
+		order = `MAX(` + findingSeverityRankExpr + `) DESC, MAX(f.created_at) DESC, t.id DESC NULLS LAST`
 	}
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
 	query := fmt.Sprintf(`SELECT t.id, COALESCE(t.name,''), COALESCE(t.description,''), COALESCE(
@@ -371,10 +375,12 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 			ELSE t.status
 		END, ''),
 		COUNT(*),
+		COUNT(*) FILTER (WHERE f.severity='exceptional'),
 		COUNT(*) FILTER (WHERE f.severity='critical'),
 		COUNT(*) FILTER (WHERE f.severity='high'),
 		COUNT(*) FILTER (WHERE f.severity='medium'),
 		COUNT(*) FILTER (WHERE f.severity='low'),
+		COUNT(*) FILTER (WHERE f.severity='info'),
 		MAX(f.created_at)%s
 		ORDER BY %s LIMIT $%d OFFSET $%d`, grouped, order, len(args)+1, len(args)+2)
 	rows, err := d.Query(query, pageArgs...)
@@ -387,7 +393,7 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 		var group FindingGroup
 		var taskID sql.NullInt64
 		if err := rows.Scan(&taskID, &group.TaskName, &group.TaskDescription, &group.TaskStatus, &group.Count,
-			&group.Critical, &group.High, &group.Medium, &group.Low, &group.LastFoundAt); err != nil {
+			&group.Exceptional, &group.Critical, &group.High, &group.Medium, &group.Low, &group.Info, &group.LastFoundAt); err != nil {
 			return nil, 0, 0, err
 		}
 		if taskID.Valid {
@@ -507,21 +513,17 @@ RETURNING id, created_at`, s.expID, audit.NodeID, utf8Clean(audit.Worker), utf8C
 // filter;ids 为空时按 filter 导出(导出当前筛选/全部)。结果按严重等级降序、
 // 再按时间倒序,与「导出汇总报告」的分组顺序一致。
 func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, error) {
-	const order = `ORDER BY CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC`
+	const order = `ORDER BY ` + findingSeverityRankExpr + ` DESC, f.created_at DESC`
 	cols := findingSelectCols + `, COALESCE(f.report, '')`
 
 	var q string
 	var args []any
 	if len(ids) > 0 {
-		ph := make([]string, len(ids))
-		for i, id := range ids {
-			ph[i] = fmt.Sprintf("$%d", i+1)
-			args = append(args, id)
-		}
+		args = []any{ids}
 		q = `SELECT ` + cols + `
 			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id
-			WHERE f.id IN (` + strings.Join(ph, ",") + `)
+			LEFT JOIN tasks t ON f.task_id = t.id AND t.deleted_at IS NULL
+			WHERE f.id = ANY($1::bigint[])
 			` + order
 	} else {
 		scoped, err := d.applyAssetScope(f)
@@ -531,7 +533,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 		where, wargs := scoped.where()
 		q = `SELECT ` + cols + `
 			FROM findings f
-			LEFT JOIN tasks t ON f.task_id = t.id` + where + `
+			LEFT JOIN tasks t ON f.task_id = t.id AND t.deleted_at IS NULL` + where + `
 			` + order
 		args = wargs
 	}
@@ -567,10 +569,12 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 type FindingStats struct {
 	Total       int                 `json:"total"`
 	Pending     int                 `json:"pending"`
+	Exceptional int                 `json:"exceptional"`
 	Critical    int                 `json:"critical"`
 	High        int                 `json:"high"`
 	Medium      int                 `json:"medium"`
 	Low         int                 `json:"low"`
+	Info        int                 `json:"info"`
 	VulnClasses []string            `json:"vulnclasses"`
 	Tasks       []FindingTaskOption `json:"tasks"` // 有漏洞的任务(供「按任务」下拉)
 }
@@ -593,11 +597,13 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	err := d.QueryRow(`SELECT
 		COUNT(*),
 		COUNT(*) FILTER (WHERE status = 'pending'),
+		COUNT(*) FILTER (WHERE severity = 'exceptional'),
 		COUNT(*) FILTER (WHERE severity = 'critical'),
 		COUNT(*) FILTER (WHERE severity = 'high'),
 		COUNT(*) FILTER (WHERE severity = 'medium'),
-		COUNT(*) FILTER (WHERE severity = 'low')
-		FROM findings`).Scan(&st.Total, &st.Pending, &st.Critical, &st.High, &st.Medium, &st.Low)
+		COUNT(*) FILTER (WHERE severity = 'low'),
+		COUNT(*) FILTER (WHERE severity = 'info')
+		FROM findings`).Scan(&st.Total, &st.Pending, &st.Exceptional, &st.Critical, &st.High, &st.Medium, &st.Low, &st.Info)
 	if err != nil {
 		return nil, err
 	}
@@ -620,7 +626,7 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 	// 任务下拉:有漏洞的任务,带描述(任务删除后为空,前端回退 id)和条数,最新有漏洞的排前。
 	trows, err := d.Query(`SELECT f.task_id, COALESCE(t.name, ''), COALESCE(t.description, ''), COUNT(*)
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		LEFT JOIN tasks t ON f.task_id = t.id AND t.deleted_at IS NULL
 		WHERE f.task_id IS NOT NULL
 		GROUP BY f.task_id, t.name, t.description
 		ORDER BY MAX(f.created_at) DESC`)
@@ -650,10 +656,12 @@ func (d *DB) FindingStats() (*FindingStats, error) {
 		cold := aggregate.FindingStats
 		st.Total += cold.Total
 		st.Pending += cold.Pending
+		st.Exceptional += cold.Exceptional
 		st.Critical += cold.Critical
 		st.High += cold.High
 		st.Medium += cold.Medium
 		st.Low += cold.Low
+		st.Info += cold.Info
 		for _, vulnclass := range cold.VulnClasses {
 			if vulnclass != "" {
 				vulnclasses[vulnclass] = true
@@ -676,7 +684,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	var aidsJSON string
 	err := d.QueryRow(`SELECT `+findingSelectCols+`, COALESCE(f.report, '')
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		LEFT JOIN tasks t ON f.task_id = t.id AND t.deleted_at IS NULL
 		WHERE f.id = $1`, id).Scan(
 		&f.ID, &f.TaskID, &f.NodeID, &f.VulnClass, &f.Name, &f.Severity,
 		&f.Summary, &f.Evidence, &f.RootCauseKey, &f.Worker, &aidsJSON, &f.Status, &f.CreatedAt,
@@ -739,7 +747,7 @@ func (d *DB) ListFindingsByTask(ctx context.Context, taskID int64, limit int) ([
 	rows, err := d.QueryContext(ctx, `
 		SELECT `+findingSelectCols+`
 		FROM findings f
-		LEFT JOIN tasks t ON f.task_id = t.id
+		LEFT JOIN tasks t ON f.task_id = t.id AND t.deleted_at IS NULL
 		WHERE f.task_id = $1
 		ORDER BY f.created_at DESC
 		LIMIT $2`, taskID, limit)
@@ -816,18 +824,29 @@ func (d *DB) SetFindingReportByNodeID(nodeID int64, report string) (int64, error
 // col and jsonKey MUST be trusted constants (they are interpolated into SQL) — never
 // pass user input.
 func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
-	var nodeID *int64
-	err := d.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
-	if err == sql.ErrNoRows {
+	val = utf8Clean(val)
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var nodeID sql.NullInt64
+	err = tx.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	if nodeID != nil {
-		_, _ = d.Exec(`UPDATE exploration_nodes
+	if nodeID.Valid {
+		if _, err := tx.Exec(`UPDATE exploration_nodes
 			SET payload = jsonb_set(payload, '{`+jsonKey+`}', to_jsonb($1::text))
-			WHERE id = $2`, val, *nodeID)
+			WHERE id = $2`, val, nodeID.Int64); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return 1, nil
 }
@@ -867,18 +886,32 @@ type FindingMetadataPatch struct {
 	ReportLang     string
 }
 
+// UpdateFindingMetadataByID persists structured platform/triage fields on the finding
+// matched strictly by findings.id (leaving existing values intact for empty fields).
+func (d *DB) UpdateFindingMetadataByID(ctx context.Context, findingID int64, p FindingMetadataPatch) error {
+	return d.updateFindingMetadata(ctx, "id", findingID, p)
+}
+
 // UpdateFindingMetadataByNodeID persists structured platform/triage fields on the finding
-// matched by node_id or finding.id (leaving existing values intact for empty fields).
-func (d *DB) UpdateFindingMetadataByNodeID(ctx context.Context, nodeOrFindingID int64, p FindingMetadataPatch) error {
-	var id int64
-	err := d.QueryRowContext(ctx, `SELECT id FROM findings WHERE node_id=$1 OR id=$1 ORDER BY (node_id=$1) DESC LIMIT 1`, nodeOrFindingID).Scan(&id)
+// matched strictly by findings.node_id (leaving existing values intact for empty fields).
+func (d *DB) UpdateFindingMetadataByNodeID(ctx context.Context, nodeID int64, p FindingMetadataPatch) error {
+	return d.updateFindingMetadata(ctx, "node_id", nodeID, p)
+}
+
+func (d *DB) updateFindingMetadata(ctx context.Context, whereCol string, key int64, p FindingMetadataPatch) error {
+	if key <= 0 {
+		return nil
+	}
+	title := utf8Clean(strings.TrimSpace(p.Title))
+	sev := utf8Clean(strings.TrimSpace(p.Severity))
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
 		return err
 	}
-	_, err = d.ExecContext(ctx, `UPDATE findings SET
+	defer tx.Rollback()
+	var id int64
+	var nodeID sql.NullInt64
+	err = tx.QueryRowContext(ctx, `UPDATE findings SET
 		name            = CASE WHEN $2 <> '' THEN $2 ELSE name END,
 		severity        = CASE WHEN $3 <> '' THEN $3 ELSE severity END,
 		cvss_vector     = CASE WHEN $4 <> '' THEN $4 ELSE cvss_vector END,
@@ -892,36 +925,47 @@ func (d *DB) UpdateFindingMetadataByNodeID(ctx context.Context, nodeOrFindingID 
 		preconditions   = CASE WHEN $12 <> '' THEN $12 ELSE preconditions END,
 		triage_reason   = CASE WHEN $13 <> '' THEN $13 ELSE triage_reason END,
 		report_lang     = CASE WHEN $14 <> '' THEN $14 ELSE report_lang END
-	WHERE id=$1`, id,
-		strings.TrimSpace(p.Title),
-		strings.TrimSpace(p.Severity),
-		strings.TrimSpace(p.CVSSVector),
+	WHERE `+whereCol+`=$1
+	RETURNING id, node_id`, key,
+		title,
+		sev,
+		utf8Clean(strings.TrimSpace(p.CVSSVector)),
 		p.CVSSScore,
-		strings.TrimSpace(p.CWEID),
-		strings.TrimSpace(p.TaxonomyEntry),
-		strings.TrimSpace(p.TargetEndpoint),
-		strings.TrimSpace(p.HTTPMethod),
-		strings.TrimSpace(p.Parameter),
-		strings.TrimSpace(p.VulnerablePart),
-		strings.TrimSpace(p.Preconditions),
-		strings.TrimSpace(p.TriageReason),
-		strings.TrimSpace(p.ReportLang),
-	)
-	if err == nil && strings.TrimSpace(p.Title) != "" {
-		_, _ = d.setFindingCol(id, "name", "name", strings.TrimSpace(p.Title))
+		utf8Clean(strings.TrimSpace(p.CWEID)),
+		utf8Clean(strings.TrimSpace(p.TaxonomyEntry)),
+		utf8Clean(strings.TrimSpace(p.TargetEndpoint)),
+		utf8Clean(strings.TrimSpace(p.HTTPMethod)),
+		utf8Clean(strings.TrimSpace(p.Parameter)),
+		utf8Clean(strings.TrimSpace(p.VulnerablePart)),
+		utf8Clean(strings.TrimSpace(p.Preconditions)),
+		utf8Clean(strings.TrimSpace(p.TriageReason)),
+		utf8Clean(strings.TrimSpace(p.ReportLang)),
+	).Scan(&id, &nodeID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
 	}
-	if err == nil && strings.TrimSpace(p.Severity) != "" {
-		_, _ = d.setFindingCol(id, "severity", "severity", strings.TrimSpace(p.Severity))
+	if err != nil {
+		return err
 	}
-	return err
+	if nodeID.Valid && (title != "" || sev != "") {
+		if _, err := tx.ExecContext(ctx, `UPDATE exploration_nodes
+			SET payload = payload
+				|| CASE WHEN $2 <> '' THEN jsonb_build_object('name', $2::text) ELSE '{}'::jsonb END
+				|| CASE WHEN $3 <> '' THEN jsonb_build_object('severity', $3::text) ELSE '{}'::jsonb END
+			WHERE id = $1`, nodeID.Int64, title, sev); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // SetFindingTriageReason persists triage justification text on a finding row.
 func (d *DB) SetFindingTriageReason(ctx context.Context, id int64, reason string) error {
-	if id <= 0 || strings.TrimSpace(reason) == "" {
+	clean := utf8Clean(strings.TrimSpace(reason))
+	if id <= 0 || clean == "" {
 		return nil
 	}
-	_, err := d.ExecContext(ctx, `UPDATE findings SET triage_reason=$2 WHERE id=$1`, id, strings.TrimSpace(reason))
+	_, err := d.ExecContext(ctx, `UPDATE findings SET triage_reason=$2 WHERE id=$1`, id, clean)
 	return err
 }
 

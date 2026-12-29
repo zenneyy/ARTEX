@@ -117,7 +117,7 @@ func (d *DB) ListC2Listeners(taskID int64) ([]C2Listener, error) {
 FROM c2_listeners WHERE task_id=$1 ORDER BY id DESC`, taskID)
 	} else {
 		rows, err = d.Query(`SELECT id,task_id,name,kind,bind_host,port,path_token,base_url,status,config,created_at,updated_at
-FROM c2_listeners ORDER BY id DESC LIMIT 200`)
+FROM c2_listeners ORDER BY id DESC LIMIT $1`, resolveQueryLimit(0, 200, 0))
 	}
 	if err != nil {
 		return nil, err
@@ -197,14 +197,16 @@ func (d *DB) UpsertC2Session(s *C2Session) error {
 	meta := s.Meta
 	if len(meta) == 0 {
 		meta = []byte("{}")
+	} else {
+		meta = jsonbClean(meta)
 	}
 	return d.QueryRow(`INSERT INTO c2_sessions(listener_id,session_id,host,username,os,arch,pid,remote_addr,status,meta)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
 ON CONFLICT (session_id) DO UPDATE SET host=EXCLUDED.host, username=EXCLUDED.username, os=EXCLUDED.os,
 arch=EXCLUDED.arch, pid=EXCLUDED.pid, remote_addr=EXCLUDED.remote_addr, status=EXCLUDED.status,
 last_seen=now(), meta=EXCLUDED.meta
-RETURNING id, first_seen, last_seen`, s.ListenerID, s.SessionID, s.Host, s.Username, s.OS,
-		s.Arch, s.PID, s.RemoteAddr, s.Status, meta).Scan(&s.ID, &s.FirstSeen, &s.LastSeen)
+RETURNING id, first_seen, last_seen`, s.ListenerID, utf8Clean(s.SessionID), utf8Clean(s.Host), utf8Clean(s.Username), utf8Clean(s.OS),
+		utf8Clean(s.Arch), s.PID, utf8Clean(s.RemoteAddr), utf8Clean(s.Status), meta).Scan(&s.ID, &s.FirstSeen, &s.LastSeen)
 }
 
 func (d *DB) TouchC2Session(id int64, remote, status string) error {
@@ -228,7 +230,8 @@ FROM c2_sessions s JOIN c2_listeners l ON l.id=s.listener_id WHERE 1=1`
 		args = append(args, listenerID)
 		q += ` AND s.listener_id=$` + strconvItoa(len(args))
 	}
-	q += ` ORDER BY s.last_seen DESC LIMIT 500`
+	q += ` ORDER BY s.last_seen DESC LIMIT $` + strconvItoa(len(args)+1)
+	args = append(args, resolveQueryLimit(0, 500, 0))
 	rows, err := d.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -293,9 +296,7 @@ VALUES($1,$2,'pending',$3) RETURNING id, created_at`, t.SessionID, t.Command, t.
 // TakePendingC2Tasks atomically marks up to limit approved tasks as delivered
 // and returns them. SKIP LOCKED keeps concurrent polls from double-delivering.
 func (d *DB) TakePendingC2Tasks(sessionID int64, limit int) ([]C2Task, error) {
-	if limit <= 0 || limit > 20 {
-		limit = 5
-	}
+	limit = resolveQueryLimit(limit, 5, 0)
 	rows, err := d.Query(`UPDATE c2_tasks SET status='delivered', started_at=now()
 WHERE id IN (SELECT id FROM c2_tasks WHERE session_id=$1 AND status='pending' AND approval_status='approved'
 ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED)
@@ -323,7 +324,7 @@ func (d *DB) CompleteC2Task(id int64, status, output, errText string, truncated 
 	}
 	res, err := d.Exec(`UPDATE c2_tasks SET status=$2, output=$3, error=$4, output_truncated=$5,
 finished_at=now() WHERE id=$1 AND status IN ('pending','delivered','running')`,
-		id, status, output, errText, truncated)
+		id, utf8Clean(status), utf8Clean(output), utf8Clean(errText), truncated)
 	if err != nil {
 		return err
 	}
@@ -342,7 +343,7 @@ func (d *DB) CompleteC2TaskForSession(sessionID, taskID int64, status, output, e
 	}
 	res, err := d.Exec(`UPDATE c2_tasks SET status=$3, output=$4, error=$5, output_truncated=$6,
 finished_at=now() WHERE id=$2 AND session_id=$1 AND status IN ('delivered','running','pending')`,
-		sessionID, taskID, status, output, errText, truncated)
+		sessionID, taskID, utf8Clean(status), utf8Clean(output), utf8Clean(errText), truncated)
 	if err != nil {
 		return err
 	}
@@ -395,9 +396,7 @@ func (d *DB) C2TaskExists(id int64) (bool, error) {
 }
 
 func (d *DB) ListC2Tasks(sessionID int64, limit int) ([]C2Task, error) {
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
+	limit = resolveQueryLimit(limit, 100, 0)
 	rows, err := d.Query(`SELECT id,session_id,command,status,approval_status,output,output_truncated,error,
 created_at,started_at,finished_at FROM c2_tasks WHERE session_id=$1 ORDER BY id DESC LIMIT $2`, sessionID, limit)
 	if err != nil {
@@ -418,14 +417,12 @@ created_at,started_at,finished_at FROM c2_tasks WHERE session_id=$1 ORDER BY id 
 
 func (d *DB) AppendC2Event(e C2Event) error {
 	_, err := d.Exec(`INSERT INTO c2_events(listener_id,session_id,level,category,message)
-VALUES($1,$2,$3,$4,$5)`, e.ListenerID, e.SessionID, e.Level, e.Category, e.Message)
+VALUES($1,$2,$3,$4,$5)`, e.ListenerID, e.SessionID, utf8Clean(e.Level), utf8Clean(e.Category), utf8Clean(e.Message))
 	return err
 }
 
 func (d *DB) ListC2Events(listenerID int64, limit int) ([]C2Event, error) {
-	if limit <= 0 || limit > 1000 {
-		limit = 200
-	}
+	limit = resolveQueryLimit(limit, 200, 0)
 	rows, err := d.Query(`SELECT id,listener_id,session_id,level,category,message,created_at
 FROM c2_events WHERE ($1=0 OR listener_id=$1) ORDER BY id DESC LIMIT $2`, listenerID, limit)
 	if err != nil {
@@ -460,9 +457,7 @@ func strconvItoa(n int) string {
 // ListC2EventsForTask 直接按任务过滤事件（JOIN 监听器），避免「取全局最新 N 条再
 // 过滤」在高事件量下丢掉本任务较早的事件。
 func (d *DB) ListC2EventsForTask(taskID int64, limit int) ([]C2Event, error) {
-	if limit <= 0 || limit > 1000 {
-		limit = 200
-	}
+	limit = resolveQueryLimit(limit, 200, 0)
 	rows, err := d.Query(`SELECT e.id,e.listener_id,e.session_id,e.level,e.category,e.message,e.created_at
 FROM c2_events e JOIN c2_listeners l ON l.id=e.listener_id
 WHERE l.task_id=$1 ORDER BY e.id DESC LIMIT $2`, taskID, limit)

@@ -95,12 +95,6 @@ func (d *DB) SyncExplorationProgress(taskID string, facts, findings, tested int6
 INSERT INTO task_progress(task_id,round_no,idle_rounds,fact_count,finding_count,tested_count,updated_at)
 VALUES($1,0,0,$2,$3,$4,now())
 ON CONFLICT (task_id) DO UPDATE SET
-    idle_rounds = CASE
-        WHEN EXCLUDED.fact_count    > task_progress.fact_count
-          OR EXCLUDED.finding_count > task_progress.finding_count
-          OR EXCLUDED.tested_count  > task_progress.tested_count THEN 0
-        ELSE task_progress.idle_rounds
-    END,
     fact_count    = GREATEST(task_progress.fact_count, EXCLUDED.fact_count),
     finding_count = GREATEST(task_progress.finding_count, EXCLUDED.finding_count),
     tested_count  = GREATEST(task_progress.tested_count, EXCLUDED.tested_count),

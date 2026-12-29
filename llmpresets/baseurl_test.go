@@ -24,6 +24,18 @@ func TestNormalizeBaseURL(t *testing.T) {
 		{FormatAnthropic, "https://api.anthropic.com", "https://api.anthropic.com", false, false},
 		// 完整 /models 端点同样去掉。
 		{FormatOpenAI, "https://relay.test/v1/models", "https://relay.test/v1", true, true},
+		// 非标准路径剥离端点后缀与查询参数时必须保留剥离结果，不再因 default 分支早退丢失。
+		{FormatOpenAI, "https://relay.test/custom/chat/completions?foo=1#bar", "https://relay.test/custom", true, true},
+		{FormatOpenAI, "https://relay.test/custom?foo=1#bar", "https://relay.test/custom", true, false},
+		// 国际域名与非 .cn/.io 厂商自动补全已知 OpenAI 路径。
+		{FormatOpenAI, "https://api.moonshot.ai", "https://api.moonshot.ai/v1", true, true},
+		{FormatOpenAI, "https://api.z.ai", "https://api.z.ai/api/paas/v4", true, true},
+		{FormatOpenAI, "https://api.siliconflow.com", "https://api.siliconflow.com/v1", true, true},
+		{FormatOpenAI, "https://dashscope-intl.aliyuncs.com", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", true, true},
+		{FormatOpenAI, "https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/v1beta/openai", true, true},
+		{FormatOpenAI, "https://api.groq.com", "https://api.groq.com/openai/v1", true, true},
+		{FormatOpenAI, "https://api.fireworks.ai", "https://api.fireworks.ai/inference/v1", true, true},
+		{FormatOpenAI, "https://api.deepinfra.com", "https://api.deepinfra.com/v1/openai", true, true},
 	}
 	for _, c := range cases {
 		got := NormalizeBaseURL(c.format, c.in)
@@ -86,21 +98,31 @@ func TestProtocolHint(t *testing.T) {
 
 func TestLookupModelDefaults(t *testing.T) {
 	d := LookupModelDefaults("deepseek-v4.1-flash", FormatOpenAI)
-	if d.ContextK != 1024 || !d.Reasoning || d.Source != SourceMeta || d.MaxTokens != 8192 {
-		t.Fatalf("deepseek-v4.1-flash 元数据缺失: %+v", d)
+	if d.ContextK != 1024 || !d.Reasoning || d.Source != SourceMeta || d.MaxTokens != 384000 {
+		t.Fatalf("deepseek-v4.1-flash 元数据缺失或未解除 8192 截断: %+v", d)
 	}
 	g := LookupModelDefaults("gpt-5", FormatOpenAI)
-	if g.MaxTokensField != "max_completion_tokens" || g.ContextK != 400 {
-		t.Fatalf("gpt-5 应使用 max_completion_tokens: %+v", g)
+	if g.MaxTokensField != "max_completion_tokens" || g.ContextK != 400 || g.MaxTokens != 128000 {
+		t.Fatalf("gpt-5 应使用 max_completion_tokens 且保留 128K 输出: %+v", g)
 	}
 	c := LookupModelDefaults("claude-sonnet-4-5", FormatAnthropic)
-	if c.MaxTokens != 8192 || c.ContextK != 200 {
-		t.Fatalf("claude 应补 max_tokens=8192: %+v", c)
+	if c.MaxTokens != 64000 || c.ContextK != 200 {
+		t.Fatalf("claude-sonnet-4-5 应按 meta 输出上限给出 64000: %+v", c)
 	}
-	// 同一个模型走 OpenAI 协议时不应套用 Anthropic 的 max_tokens 默认。
+	// max_output=0 代表按模型最大上限，不得再强塞 8192。
+	h := LookupModelDefaults("claude-haiku-4-5", FormatAnthropic)
+	if h.MaxTokens != 0 || h.ContextK != 200 {
+		t.Fatalf("claude-haiku-4-5 max_output=0 应返回 0: %+v", h)
+	}
+	// 同一个模型走 OpenAI 协议时同样来自 meta。
 	cOpenAI := LookupModelDefaults("claude-sonnet-4-5", FormatOpenAI)
-	if cOpenAI.MaxTokens != 8192 { // 输出上限来自元数据，与协议无关
+	if cOpenAI.MaxTokens != 64000 {
 		t.Fatalf("claude 在 openai 协议下输出上限来自 meta: %+v", cOpenAI)
+	}
+	// 大小写混合键（meta.json 中的 LongCat-2.5）必须能命中并给出 32000。
+	lc := LookupModelDefaults("LongCat-2.5", FormatAnthropic)
+	if lc.MaxTokens != 32000 || lc.ContextK != 128 {
+		t.Fatalf("LongCat-2.5 应命中 meta 并返回 32000: %+v", lc)
 	}
 	if unknown := LookupModelDefaults("no-such-model-xyz", FormatOpenAI); unknown.Source != SourceNone || unknown.MaxTokens != 0 {
 		t.Fatalf("未知模型应返回 none: %+v", unknown)

@@ -638,7 +638,7 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state IN ('blocked', 'ex
 
 // AppendIntentSteer durably appends a pending steering directive onto exploration_nodes.payload.pending_steers.
 func (s *ExplorationStore) AppendIntentSteer(id int64, msg string) error {
-	msg = strings.TrimSpace(msg)
+	msg = utf8Clean(strings.TrimSpace(msg))
 	if s == nil || s.db == nil || id <= 0 || msg == "" {
 		return nil
 	}

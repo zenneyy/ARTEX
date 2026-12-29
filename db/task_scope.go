@@ -6,6 +6,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // TaskScope is one row of a task's test scope — the coverage denominator and the
@@ -310,7 +312,7 @@ target AS (
        (ts.kind='company'     AND a.company_id = ts.company_id)
     OR (ts.kind='root_domain' AND (a.root_domain = ts.domain OR a.domain = ts.domain OR a.domain LIKE '%.' || ts.domain))
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
     OR (ts.kind='icp' AND (
          lower(regexp_replace(COALESCE(a.icp,''), '[[:space:]]+', '', 'g')) = ts.value
          OR lower(regexp_replace(COALESCE(a.app_icp,''), '[[:space:]]+', '', 'g')) = ts.value
@@ -327,8 +329,10 @@ tested AS (
 // TaskCoverage computes rough per-type coverage for a task. taskID indexes
 // task_scope + assets; expID indexes the fact anchors. Reference figure only.
 func (s *AssetStore) TaskCoverage(taskID, expID int64) (*Coverage, error) {
-	cov := &Coverage{ByType: []CoverageByType{}}
-	_ = s.db.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1`, taskID).Scan(&cov.ScopeRows)
+	cov := &Coverage{Enabled: s.CoverageEnabled(taskID), ByType: []CoverageByType{}}
+	if err := s.db.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1`, taskID).Scan(&cov.ScopeRows); err != nil {
+		return nil, err
+	}
 	rows, err := s.db.Query(`WITH `+covTargetCTE+`
 SELECT t.type, count(*) AS total,
        count(*) FILTER (WHERE t.id IN (SELECT asset_id FROM tested)) AS tested
@@ -501,44 +505,82 @@ ORDER BY a.id`, taskID)
 	// Connector root domains: any subdomain whose root domain is not itself an
 	// in-scope node. Pull the real asset row if one exists (so the drawer shows
 	// real detail), else synthesize a bare "r:<domain>" placeholder. Both gray.
-	missingRoots := map[string]bool{}
+	missingRootsList := make([]string, 0)
+	seenMissingRoot := map[string]bool{}
 	for _, n := range g.Nodes {
 		if n.Kind == "subdomain" && n.RootDomain != "" {
-			if _, ok := rootByDomain[n.RootDomain]; !ok {
-				missingRoots[n.RootDomain] = true
+			if _, ok := rootByDomain[n.RootDomain]; !ok && !seenMissingRoot[n.RootDomain] {
+				seenMissingRoot[n.RootDomain] = true
+				missingRootsList = append(missingRootsList, n.RootDomain)
 			}
 		}
 	}
-	for root := range missingRoots {
-		var id, companyID int64
-		err := s.db.QueryRow(`SELECT id, COALESCE(company_id,0) FROM assets
-WHERE type='root_domain' AND domain=$1 LIMIT 1`, root).Scan(&id, &companyID)
-		var node CoverageGraphNode
-		if err == nil && id > 0 {
-			node = CoverageGraphNode{Key: assetKey(id), Kind: "root_domain", AssetID: id,
+	if len(missingRootsList) > 0 {
+		foundRoots := map[string]struct{}{}
+		rrows, rerr := s.db.Query(`SELECT DISTINCT ON (domain) domain, id, COALESCE(company_id,0) FROM assets
+WHERE type='root_domain' AND domain = ANY($1::text[]) ORDER BY domain, id`, missingRootsList)
+		if rerr != nil {
+			return nil, rerr
+		}
+		for rrows.Next() {
+			var root string
+			var id, companyID int64
+			if serr := rrows.Scan(&root, &id, &companyID); serr != nil {
+				rrows.Close()
+				return nil, serr
+			}
+			foundRoots[root] = struct{}{}
+			node := CoverageGraphNode{Key: assetKey(id), Kind: "root_domain", AssetID: id,
 				CompanyID: companyID, Domain: root, Label: root}
 			if companyID > 0 {
 				companyIDs[companyID] = true
 			}
-		} else {
-			node = CoverageGraphNode{Key: "r:" + root, Kind: "root_domain", Domain: root, Label: root}
+			add(node)
+			rootByDomain[root] = node.Key
 		}
-		add(node)
-		rootByDomain[root] = node.Key
+		if rerr := rrows.Err(); rerr != nil {
+			rrows.Close()
+			return nil, rerr
+		}
+		rrows.Close()
+		for _, root := range missingRootsList {
+			if _, ok := foundRoots[root]; !ok {
+				node := CoverageGraphNode{Key: "r:" + root, Kind: "root_domain", Domain: root, Label: root}
+				add(node)
+				rootByDomain[root] = node.Key
+			}
+		}
 	}
 
 	// Company nodes for every referenced company id — always gray context.
-	for id := range companyIDs {
-		key := companyKey(id)
-		if _, ok := byKey[key]; ok {
-			continue
+	if len(companyIDs) > 0 {
+		needCIDs := make([]int64, 0, len(companyIDs))
+		for id := range companyIDs {
+			if _, ok := byKey[companyKey(id)]; !ok {
+				needCIDs = append(needCIDs, id)
+			}
 		}
-		var name string
-		if err := s.db.QueryRow(`SELECT name FROM companies WHERE id=$1`, id).Scan(&name); err != nil {
-			continue
+		if len(needCIDs) > 0 {
+			crows, cerr := s.db.Query(`SELECT id, name FROM companies WHERE id = ANY($1::bigint[])`, needCIDs)
+			if cerr != nil {
+				return nil, cerr
+			}
+			for crows.Next() {
+				var id int64
+				var name string
+				if serr := crows.Scan(&id, &name); serr != nil {
+					crows.Close()
+					return nil, serr
+				}
+				add(CoverageGraphNode{Key: companyKey(id), Kind: "company", CompanyID: id,
+					Label: name, AssetID: 0})
+			}
+			if cerr := crows.Err(); cerr != nil {
+				crows.Close()
+				return nil, cerr
+			}
+			crows.Close()
 		}
-		add(CoverageGraphNode{Key: key, Kind: "company", CompanyID: id,
-			Label: name, AssetID: 0})
 	}
 
 	// Derived containment edges (only when the parent node exists).
@@ -620,8 +662,10 @@ func (s *AssetStore) ListUntestedAssets(taskID, expID int64, typ string, limit, 
 		args = append(args, typ)
 	}
 	var total int
-	_ = s.db.QueryRow(`WITH `+covTargetCTE+`
-SELECT count(*) FROM target t WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total)
+	if err := s.db.QueryRow(`WITH `+covTargetCTE+`
+SELECT count(*) FROM target t WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
 	pageArgs := append(append([]any{}, args...), limit, offset)
 	limPos := strconv.Itoa(len(args) + 1)
 	offPos := strconv.Itoa(len(args) + 2)
@@ -654,9 +698,9 @@ WITH target AS (
   SELECT DISTINCT a.id, a.company_id
   FROM assets a
   JOIN task_scope ts ON (
-       (ts.kind='root_domain' AND a.root_domain = ts.domain)
+       (ts.kind='root_domain' AND (a.root_domain = ts.domain OR a.domain = ts.domain OR a.domain LIKE '%.' || ts.domain))
     OR (ts.kind='subdomain'   AND a.domain = ts.domain)
-    OR (ts.kind IN ('ip','cidr') AND ts.net >>= try_inet(a.ip))
+    OR (ts.kind IN ('ip','cidr') AND (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain)))
   )
   JOIN tasks t ON t.id=ts.task_id
   WHERE ts.task_id=$1 AND ts.kind<>'company'
@@ -694,6 +738,9 @@ func (d *DB) AddCompanyScopeAuto(taskID, companyID int64, reason string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := lockCompanyScopeRead(tx); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`
 INSERT INTO task_scope(task_id, kind, company_id, source, reason)
 VALUES ($1, 'company', $2, 'auto', $3)
@@ -711,7 +758,8 @@ INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
 SELECT $1, a.id, 'auto', $3
 FROM assets a WHERE a.company_id=$2 AND $1=ANY(a.task_ids)
 ON CONFLICT (task_id, asset_id) DO UPDATE
-SET source=EXCLUDED.source, source_summary=EXCLUDED.source_summary, source_node_id=NULL`, taskID, companyID, reason); err != nil {
+SET source=EXCLUDED.source, source_summary=EXCLUDED.source_summary,
+    source_node_id=task_asset_links.source_node_id`, taskID, companyID, reason); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -785,11 +833,42 @@ func (b scopeBaseline) allowsDomain(host string) bool {
 
 func (b scopeBaseline) allowsIP(ipText string) bool {
 	p := net.ParseIP(strings.TrimSpace(ipText))
-	if p == nil || len(b.nets) == 0 {
-		return true
+	if p == nil {
+		return len(b.nets) == 0 && len(b.domains) == 0 && !b.hasCompany
+	}
+	if len(b.nets) == 0 {
+		return len(b.domains) == 0 || b.hasCompany
 	}
 	for _, n := range b.nets {
 		if n.Contains(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAutoScopeInfraBlocked(b scopeBaseline, host string) bool {
+	hostKey := DomainKey(host)
+	root, _ := RootDomain(hostKey)
+	for _, d := range b.domains {
+		dk := DomainKey(d)
+		if dk == hostKey || (root != "" && dk == root) {
+			return false
+		}
+	}
+	snap := config.Snapshot()
+	guard := snap.Config.Guard
+	if snap.SkipDefaultDomainBlocks || guard.SkipDefaultDomainBlocks {
+		return false
+	}
+	for _, extra := range guard.ExtraAllowedRoots {
+		ek := DomainKey(extra)
+		if ek != "" && (hostKey == ek || strings.HasSuffix(hostKey, "."+ek) || root == ek) {
+			return false
+		}
+	}
+	for _, bad := range autoScopeInfra {
+		if root == bad || strings.HasSuffix(root, "."+bad) || hostKey == bad || strings.HasSuffix(hostKey, "."+bad) {
 			return true
 		}
 	}
@@ -802,23 +881,21 @@ func (s *AssetStore) autoScopeAllowed(taskID int64, assetType, domain, rawURL, i
 		host, _, _ = parseURL(normalizeURL(rawURL))
 		host = DomainKey(host)
 	}
+	b := s.loadScopeBaseline(taskID)
 	isIP := host != "" && net.ParseIP(host) != nil
 	if assetType == "ip" || isIP {
 		if isIP {
 			ipText = host
 		}
-		return s.loadScopeBaseline(taskID).allowsIP(ipText)
+		return b.allowsIP(ipText)
 	}
 	if host == "" {
-		return s.loadScopeBaseline(taskID).allowsIP(ipText)
+		return b.allowsIP(ipText)
 	}
-	root, _ := RootDomain(host)
-	for _, bad := range autoScopeInfra {
-		if root == bad || strings.HasSuffix(root, "."+bad) || strings.HasSuffix(DomainKey(host), "."+bad) {
-			return false
-		}
+	if isAutoScopeInfraBlocked(b, host) {
+		return false
 	}
-	return s.loadScopeBaseline(taskID).allowsDomain(host)
+	return b.allowsDomain(host)
 }
 
 // AutoScopeAudit is one read-only replay entry of source=auto scope rows.
@@ -876,15 +953,7 @@ func (s *AssetStore) AuditAutoScope() ([]AutoScopeAudit, error) {
 				item.Reason = "outside-baseline"
 			}
 		default:
-			root, _ := RootDomain(domain)
-			bad := false
-			for _, infra := range autoScopeInfra {
-				if root == infra || strings.HasSuffix(root, "."+infra) {
-					bad = true
-					break
-				}
-			}
-			if bad {
+			if isAutoScopeInfraBlocked(b, domain) {
 				item.Reason = "infra-blacklist"
 			} else if b.allowsDomain(domain) {
 				item.Allowed = true

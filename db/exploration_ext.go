@@ -1,7 +1,6 @@
 package db
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strconv"
@@ -97,9 +96,7 @@ const premiseNegationRe = `(不成立|已推翻|推翻|否定|证伪|已过期|�
 
 // OpenIntentHygiene lists stale open intents or open intents whose anchor facts were invalidated.
 func (s *ExplorationStore) OpenIntentHygiene(staleAfter time.Duration, limit int) ([]IntentHygiene, error) {
-	if limit <= 0 || limit > 100 {
-		limit = 40
-	}
+	limit = resolveQueryLimit(limit, 40, 0)
 	rows, err := s.db.Query(`SELECT id, priority, created_at, COALESCE(payload->>'summary','')
 FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state='open'
@@ -112,6 +109,7 @@ ORDER BY created_at ASC LIMIT $2`, s.expID, limit)
 		created time.Time
 	}
 	var all []openIntent
+	intentIDs := make([]int64, 0, 16)
 	for rows.Next() {
 		var it openIntent
 		if err := rows.Scan(&it.ID, &it.Priority, &it.created, &it.Summary); err != nil {
@@ -119,42 +117,86 @@ ORDER BY created_at ASC LIMIT $2`, s.expID, limit)
 			return nil, err
 		}
 		all = append(all, it)
+		intentIDs = append(intentIDs, it.ID)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(all) == 0 {
+		return nil, nil
+	}
+
+	// Batch-load anchor parent fact IDs for all candidate open intents in one query.
+	parentsByIntent := make(map[int64][]int64, len(all))
+	parentSeen := make(map[int64]bool)
+	allParentIDs := make([]int64, 0, len(all))
+	pRows, err := s.db.Query(`SELECT e.dst_id, n.id
+FROM exploration_edges e
+JOIN exploration_nodes n ON n.id=e.src_id AND n.kind='fact'
+WHERE e.exploration_id=$1 AND e.dst_id = ANY($2::bigint[]) AND e.rel='derived_from'
+ORDER BY e.dst_id, n.id`, s.expID, intentIDs)
+	if err != nil {
+		return nil, err
+	}
+	for pRows.Next() {
+		var dstID, pid int64
+		if err := pRows.Scan(&dstID, &pid); err != nil {
+			pRows.Close()
+			return nil, err
+		}
+		parentsByIntent[dstID] = append(parentsByIntent[dstID], pid)
+		if !parentSeen[pid] {
+			parentSeen[pid] = true
+			allParentIDs = append(allParentIDs, pid)
+		}
+	}
+	if err := pRows.Err(); err != nil {
+		pRows.Close()
+		return nil, err
+	}
+	pRows.Close()
+
+	// Batch-resolve the latest refuting fact for every anchor parent fact in one query.
+	refutedByParent := make(map[int64]string, len(allParentIDs))
+	if len(allParentIDs) > 0 {
+		rRows, err := s.db.Query(`SELECT p.pid, COALESCE((
+	SELECT COALESCE(f.payload->>'summary','')
+	FROM exploration_nodes f
+	WHERE f.exploration_id=$1 AND f.kind='fact' AND f.id > p.pid
+	  AND f.payload->>'summary' ~ ('#' || p.pid || '([^0-9]|$)')
+	  AND f.payload->>'summary' ~ $3
+	ORDER BY f.id DESC LIMIT 1
+), '')
+FROM unnest($2::bigint[]) AS p(pid)`, s.expID, allParentIDs, premiseNegationRe)
+		if err != nil {
+			return nil, err
+		}
+		for rRows.Next() {
+			var pid int64
+			var newer string
+			if err := rRows.Scan(&pid, &newer); err != nil {
+				rRows.Close()
+				return nil, err
+			}
+			if newer != "" {
+				refutedByParent[pid] = newer
+			}
+		}
+		if err := rRows.Err(); err != nil {
+			rRows.Close()
+			return nil, err
+		}
+		rRows.Close()
+	}
+
 	now := time.Now()
 	out := make([]IntentHygiene, 0, len(all))
 	for _, it := range all {
 		it.AgeHours = now.Sub(it.created).Hours()
-		parents, err := s.db.Query(`SELECT n.id
-FROM exploration_edges e JOIN exploration_nodes n ON n.id=e.src_id AND n.kind='fact'
-WHERE e.exploration_id=$1 AND e.dst_id=$2 AND e.rel='derived_from'`, s.expID, it.ID)
-		if err != nil {
-			return nil, err
-		}
-		var pids []int64
-		for parents.Next() {
-			var pid int64
-			if err := parents.Scan(&pid); err != nil {
-				parents.Close()
-				return nil, err
-			}
-			pids = append(pids, pid)
-		}
-		parents.Close()
-		for _, pid := range pids {
-			var newer string
-			err := s.db.QueryRow(`SELECT COALESCE(payload->>'summary','') FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='fact' AND id > $2
-  AND payload->>'summary' ~ ('#' || $2 || '([^0-9]|$)')
-  AND payload->>'summary' ~ $3
-ORDER BY id DESC LIMIT 1`, s.expID, pid, premiseNegationRe).Scan(&newer)
-			if err == nil && newer != "" {
+		for _, pid := range parentsByIntent[it.ID] {
+			if newer := refutedByParent[pid]; newer != "" {
 				it.Warnings = append(it.Warnings, fmt.Sprintf("锚点 fact#%d 疑似被后续 fact 否定：%s", pid, clampRunes(newer, 80)))
-			} else if err != nil && err != sql.ErrNoRows {
-				return nil, err
 			}
 		}
 		if it.AgeHours >= staleAfter.Hours() || len(it.Warnings) > 0 {
@@ -201,9 +243,10 @@ func (s *ExplorationStore) FindSimilarOpenIntent(summary string) (id int64, exis
 	if len([]rune(norm)) < 6 {
 		return 0, "", false, nil
 	}
+	limit := resolveQueryLimit(0, 200, 0)
 	rows, err := s.db.Query(`SELECT id, COALESCE(payload->>'summary','') FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running')
-ORDER BY id DESC LIMIT 200`, s.expID)
+ORDER BY id DESC LIMIT $2`, s.expID, limit)
 	if err != nil {
 		return 0, "", false, err
 	}

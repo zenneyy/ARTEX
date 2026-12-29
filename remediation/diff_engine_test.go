@@ -157,3 +157,25 @@ gamma`
 		t.Fatalf("reverse patch did not restore original: expected %q, got %q", orig, string(resReverse.PatchedBytes))
 	}
 }
+
+func TestParseAndApplyPatch_LargeLineOver64KiB(t *testing.T) {
+	longLine := "const char *blob = \"" + strings.Repeat("A", 96*1024) + "\";"
+	orig := "int header = 1;\n" + longLine + "\nint footer = 0;\n"
+	diff := "--- a/big.c\n+++ b/big.c\n@@ -1,3 +1,3 @@\n int header = 1;\n " + longLine + "\n-int footer = 0;\n+int footer = 1;\n"
+
+	ud, err := ParseUnifiedDiff(diff)
+	if err != nil {
+		t.Fatalf("ParseUnifiedDiff failed on >64KiB line: %v", err)
+	}
+	if len(ud.Patches) != 1 {
+		t.Fatalf("expected 1 patch, got %d", len(ud.Patches))
+	}
+	res, err := ApplyPatch([]byte(orig), ud.Patches[0], 3)
+	if err != nil {
+		t.Fatalf("ApplyPatch failed on >64KiB line: %v", err)
+	}
+	patched := string(res.PatchedBytes)
+	if !strings.Contains(patched, longLine) || !strings.Contains(patched, "int footer = 1;") {
+		t.Fatalf("patched output truncated or missing replacement (len=%d)", len(patched))
+	}
+}

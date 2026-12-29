@@ -178,3 +178,25 @@ func TestListByHost(t *testing.T) {
 		}
 	}
 }
+
+func TestShortKeyRefusesOverwriteAndHelpers(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "vault.key")
+	if err := os.WriteFile(keyPath, []byte("too-short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(dir, dir, nil); err == nil {
+		t.Fatal("expected Open to error on corrupted short vault.key instead of overwriting")
+	}
+	after, err := os.ReadFile(keyPath)
+	if err != nil || string(after) != "too-short" {
+		t.Fatalf("corrupted vault.key should not be overwritten, got %q err=%v", string(after), err)
+	}
+	if got := escapeLikePattern(`a%b_c\d.com`); got != `a\%b\_c\\d.com` {
+		t.Fatalf("escapeLikePattern = %q", got)
+	}
+	merged := mergeMetaNote([]byte(`["tag1","tag2"]`), "preserved note")
+	if !strings.Contains(string(merged), `"value":["tag1","tag2"]`) || !strings.Contains(string(merged), `"note":"preserved note"`) {
+		t.Fatalf("mergeMetaNote lost non-object meta: %s", string(merged))
+	}
+}

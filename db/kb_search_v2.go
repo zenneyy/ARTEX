@@ -59,12 +59,7 @@ func (s *KBStore) Search(q KBSearchQuery) ([]*KBSearchHit, error) {
 }
 
 func (s *KBStore) searchV2(q KBSearchQuery) ([]*KBSearchHit, int, error) {
-	if q.Limit <= 0 {
-		q.Limit = 8
-	}
-	if q.Limit > 30 {
-		q.Limit = 30
-	}
+	q.Limit = resolveQueryLimit(q.Limit, 8, 200)
 	query := strings.TrimSpace(q.Query)
 	if query == "" && len(q.Tags) == 0 && len(q.Products) == 0 &&
 		len(q.VulnClasses) == 0 && len(q.CVEIDs) == 0 {
@@ -109,10 +104,16 @@ func (s *KBStore) searchV2(q KBSearchQuery) ([]*KBSearchHit, int, error) {
 	add(structured, 1.1, "facet")
 	add(usage, 0.3, "usage")
 
+	facetBoost := kbFacetOverlapScorer(q)
+	now := time.Now()
 	out := make([]*KBSearchHit, 0, len(byID))
 	for _, a := range byID {
-		// quality 只做小幅 boost，避免把“写得长但没用”的条目顶上去。
+		// Boost multi-facet tech/vulnclass/CVE matches and verified freshness while keeping RRF fast.
 		score := a.score * (0.85 + 0.15*clamp01(a.entry.QualityScore))
+		score *= 1.0 + facetBoost(a.entry)
+		if a.entry.VerifiedAt != nil && now.Sub(*a.entry.VerifiedAt) <= 90*24*time.Hour {
+			score *= 1.05
+		}
 		out = append(out, &KBSearchHit{
 			KBEntry:  a.entry,
 			Score:    score,
@@ -170,13 +171,56 @@ func kbBaseConds(q KBSearchQuery) ([]string, []any) {
 	return conds, args
 }
 
+func kbFacetOverlapScorer(q KBSearchQuery) func(*KBEntry) float64 {
+	setOf := func(items []string) map[string]struct{} {
+		if len(items) == 0 {
+			return nil
+		}
+		m := make(map[string]struct{}, len(items))
+		for _, it := range items {
+			if s := strings.ToLower(strings.TrimSpace(it)); s != "" {
+				m[s] = struct{}{}
+			}
+		}
+		return m
+	}
+	wantProd := setOf(q.Products)
+	wantVC := setOf(q.VulnClasses)
+	wantCVE := setOf(q.CVEIDs)
+	if len(wantProd) == 0 && len(wantVC) == 0 && len(wantCVE) == 0 {
+		return func(*KBEntry) float64 { return 0 }
+	}
+	return func(e *KBEntry) float64 {
+		boost := 0.0
+		for _, p := range e.Products {
+			if _, ok := wantProd[strings.ToLower(strings.TrimSpace(p))]; ok {
+				boost += 0.12
+				break
+			}
+		}
+		for _, vc := range e.VulnClasses {
+			if _, ok := wantVC[strings.ToLower(strings.TrimSpace(vc))]; ok {
+				boost += 0.15
+				break
+			}
+		}
+		for _, cve := range e.CVEIDs {
+			if _, ok := wantCVE[strings.ToLower(strings.TrimSpace(cve))]; ok {
+				boost += 0.20
+				break
+			}
+		}
+		return boost
+	}
+}
+
 func (s *KBStore) kbLexicalCandidates(query string, conds []string, args []any) ([]*KBEntry, error) {
 	tokens := kbTokenize(query)
 	if len(tokens) == 0 {
 		return nil, nil
 	}
 	tsq := strings.Join(tokens, " | ")
-	args = append(args, tsq, 300)
+	args = append(args, tsq, resolveQueryLimit(0, 300, 1000))
 	sqlText := fmt.Sprintf(`SELECT %s FROM kb_entries k
 WHERE %s AND k.search_text <> ''
   AND to_tsvector('simple', k.search_text) @@ to_tsquery('simple', $%d)
@@ -210,7 +254,7 @@ func (s *KBStore) kbStructuredCandidates(q KBSearchQuery, conds []string, args [
 		args = append(args, q.MinQuality)
 		conds = append(conds, fmt.Sprintf("k.quality_score >= $%d", len(args)))
 	}
-	args = append(args, 100)
+	args = append(args, resolveQueryLimit(0, 100, 500))
 	sqlText := fmt.Sprintf(`SELECT %s FROM kb_entries k WHERE %s
 ORDER BY k.quality_score DESC, k.uses DESC, k.updated_at DESC LIMIT $%d`,
 		kbEntryCols, strings.Join(conds, " AND "), len(args))
@@ -220,7 +264,7 @@ ORDER BY k.quality_score DESC, k.uses DESC, k.updated_at DESC LIMIT $%d`,
 func (s *KBStore) kbUsageCandidates(conds []string, args []any) ([]*KBEntry, error) {
 	conds = append([]string{}, conds...)
 	args = append([]any{}, args...)
-	args = append(args, 50)
+	args = append(args, resolveQueryLimit(0, 50, 200))
 	sqlText := fmt.Sprintf(`SELECT %s FROM kb_entries k WHERE %s
 ORDER BY k.uses DESC, k.updated_at DESC LIMIT $%d`,
 		kbEntryCols, strings.Join(conds, " AND "), len(args))
@@ -542,12 +586,7 @@ func (s *KBStore) RebuildDerived(ctx context.Context, dryRun bool, progress func
 // searchLegacy 是 v2 之前的关键词粗筛 + token 重叠打分，仅用于 mode=legacy
 // 与 v2 0 命中回退（存量行 search_text 为空时）。
 func (s *KBStore) searchLegacy(q KBSearchQuery) ([]*KBSearchHit, error) {
-	if q.Limit <= 0 {
-		q.Limit = 8
-	}
-	if q.Limit > 30 {
-		q.Limit = 30
-	}
+	q.Limit = resolveQueryLimit(q.Limit, 8, 200)
 	query := strings.TrimSpace(q.Query)
 	if query == "" && len(q.Tags) == 0 {
 		return []*KBSearchHit{}, nil
@@ -600,8 +639,7 @@ func (s *KBStore) searchLegacy(q KBSearchQuery) ([]*KBSearchHit, error) {
 		}
 	}
 
-	// 粗筛上限：打分要读正文，先把候选压到可控规模。
-	const prefilter = 300
+	prefilter := resolveQueryLimit(0, 300, 1000)
 	args = append(args, prefilter)
 	sqlText := fmt.Sprintf(`SELECT %s FROM kb_entries k WHERE %s
 ORDER BY (k.uses * 2 + 1) DESC, k.updated_at DESC
@@ -675,9 +713,7 @@ func kbScore(q map[string]struct{}, e *KBEntry) float64 {
 	}
 	body := e.Description + " " + strings.Join(e.Tags, " ")
 	if d := e.Detail; d != "" {
-		if len(d) > 500 {
-			d = d[:500]
-		}
+		d = clipRunes(d, 500)
 		body += " " + d
 	}
 	for _, t := range kbTokenize(body) {

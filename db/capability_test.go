@@ -35,8 +35,13 @@ func TestCapabilityTiersFiniteMaxAndUnlimited(t *testing.T) {
 	if fmax.MaxBlockedAutoRecover != 100 || fmax.IntruderMaxRequests != 100000 || fmax.CrawlerMaxPages != 25000 || fmax.BypassProbeWaves != 8 || fmax.PatchOuterWaves != 12 {
 		t.Fatalf("unexpected FiniteMax budgets: %+v", fmax)
 	}
-	if !fmax.Protection.ProviderGuardEnabled || !fmax.Protection.TargetBanGuardEnabled {
-		t.Fatalf("expected both protection guards auto-enabled on FiniteMax, got %+v", fmax.Protection)
+	// Offensive-first: Auto guard mode disables pacing/ban throttles when stealth=off.
+	if fmax.Protection.ProviderGuardEnabled || fmax.Protection.TargetBanGuardEnabled {
+		t.Fatalf("expected auto protection guards disabled when stealth=off on FiniteMax, got %+v", fmax.Protection)
+	}
+	fmaxBal := ResolveCapabilityProfile(CapabilityLevelFiniteMax, "balanced")
+	if !fmaxBal.Protection.ProviderGuardEnabled || !fmaxBal.Protection.TargetBanGuardEnabled {
+		t.Fatalf("expected both protection guards auto-enabled when stealth=balanced on FiniteMax, got %+v", fmaxBal.Protection)
 	}
 
 	unlim := ResolveCapabilityProfile(CapabilityLevelUnlimited, "balanced")
@@ -46,35 +51,42 @@ func TestCapabilityTiersFiniteMaxAndUnlimited(t *testing.T) {
 	zeroKnobs := []int{
 		unlim.MaxBlockedAutoRecover, unlim.ChainBridgeAttempts, unlim.FuzzPlateauStages,
 		unlim.ValidatorWAFWaves, unlim.ValidatorCSPWaves, unlim.ValidatorDOMCandidates,
-		unlim.APIFuzzMaxTotalRetries, unlim.APIFuzzWAFRetries, unlim.APIFuzzSchemaRetries,
-		unlim.FuzzParamWaves, unlim.FuzzParamWaveSize, unlim.IntruderMaxRequests,
-		unlim.CrawlerMaxPages, unlim.CrawlerMaxDepth, unlim.VariantFanoutMax,
-		unlim.HarnessCompileRounds, unlim.RemediationRepairIters,
-		unlim.BypassProbeWaves, unlim.PayloadCraftMaxLimit, unlim.PatchOuterWaves,
-		unlim.PatchOracleProbes, unlim.CLIEvasiveRetries,
+		unlim.ValidatorRateRetries, unlim.ValidatorBackoffMaxMs,
+		unlim.APIFuzzMaxTotalRetries, unlim.APIFuzzAuthRetries, unlim.APIFuzzWAFRetries,
+		unlim.APIFuzzRateRetries, unlim.APIFuzzSchemaRetries,
+		unlim.FuzzParamWaves, unlim.FuzzParamWaveSize, unlim.FuzzParamRateRetries,
+		unlim.IntruderMaxRequests, unlim.IntruderRateRetries, unlim.EgressRotationsBurst,
+		unlim.CrawlerMaxPages, unlim.CrawlerMaxDepth, unlim.CrawlerAuthRetries,
+		unlim.VariantFanoutMax, unlim.HarnessCompileRounds, unlim.RemediationRepairIters,
+		unlim.BypassProbeWaves, unlim.PayloadCraftMaxLimit, unlim.PATTSearchLimit,
+		unlim.PatchOuterWaves, unlim.PatchOracleProbes, unlim.CLIEvasiveRetries,
 	}
 	for i, v := range zeroKnobs {
 		if v != 0 || !unlim.IsKnobUnlimited(v) {
 			t.Fatalf("unlimited knob #%d expected 0 & IsKnobUnlimited=true, got %d", i, v)
 		}
 	}
-	// Safety-bounded knobs retain finite caps even under Unlimited
-	if unlim.ValidatorRateRetries != 100 || unlim.APIFuzzRateRetries != 50 || unlim.APIFuzzAuthRetries != 15 || unlim.PATTSearchLimit != 50 {
-		t.Fatalf("expected bounded rate/auth/PATT caps in unlimited mode, got %+v", unlim)
-	}
 	if unlim.StealthMaxConcurrent != 3 || unlim.StealthMaxRPS != 2.0 || !unlim.StealthSuppressBrute {
 		t.Fatalf("stealth=balanced should still enforce rate pacing in Unlimited mode, got %+v", unlim)
 	}
-	if !unlim.Protection.ProviderGuardEnabled || !unlim.Protection.TargetBanGuardEnabled || unlim.Protection.ProviderMinIntervalMs != 350 {
-		t.Fatalf("expected stronger Unlimited protection defaults, got %+v", unlim.Protection)
+	if !unlim.Protection.ProviderGuardEnabled || !unlim.Protection.TargetBanGuardEnabled || unlim.Protection.ProviderMinIntervalMs != 150 {
+		t.Fatalf("expected balanced-stealth Unlimited protection defaults, got %+v", unlim.Protection)
+	}
+	unlimFast := ResolveCapabilityProfile(CapabilityLevelUnlimited, "off")
+	if unlimFast.Protection.ProviderGuardEnabled || unlimFast.Protection.TargetBanGuardEnabled || unlimFast.Protection.ProviderMinIntervalMs != 0 {
+		t.Fatalf("expected stealth=off Unlimited auto protection guards disabled, got %+v", unlimFast.Protection)
 	}
 }
 
 func TestCapabilityOverridesValidationAndMerge(t *testing.T) {
+	neg := -1
+	badRate := &CapabilityOverrides{ValidatorRateRetries: &neg}
+	if _, err := NormalizeCapabilityOverrides(badRate); err == nil || !strings.Contains(err.Error(), "must be 1..") {
+		t.Fatalf("expected negative validator_rate_retries=-1 range error, got err=%v", err)
+	}
 	zero := 0
-	badRate := &CapabilityOverrides{ValidatorRateRetries: &zero}
-	if _, err := NormalizeCapabilityOverrides(badRate); err == nil || !strings.Contains(err.Error(), "cannot be 0") {
-		t.Fatalf("expected validator_rate_retries=0 to be rejected, got err=%v", err)
+	if okRate, err := NormalizeCapabilityOverrides(&CapabilityOverrides{ValidatorRateRetries: &zero}); err != nil || okRate == nil || okRate.ValidatorRateRetries == nil || *okRate.ValidatorRateRetries != 0 {
+		t.Fatalf("expected validator_rate_retries=0 (unlimited) to be accepted, got %+v err=%v", okRate, err)
 	}
 
 	outOfRange := 999
@@ -84,11 +96,28 @@ func TestCapabilityOverridesValidationAndMerge(t *testing.T) {
 
 	zeroPages := 0
 	waves := 14
-	base := &CapabilityOverrides{CrawlerMaxPages: &zeroPages, BypassProbeWaves: &waves}
+	conc := 12
+	rps := 15.5
+	jitter := 10
+	bmin := 500
+	bmax := 2500
+	noSuppress := false
+	base := &CapabilityOverrides{
+		CrawlerMaxPages:      &zeroPages,
+		BypassProbeWaves:     &waves,
+		StealthMaxConcurrent: &conc,
+		StealthMaxRPS:        &rps,
+	}
 	craft := 320
-	overlay := &CapabilityOverrides{PayloadCraftMaxLimit: &craft}
+	overlay := &CapabilityOverrides{
+		PayloadCraftMaxLimit: &craft,
+		StealthJitterPct:     &jitter,
+		StealthBackoffMinMs:  &bmin,
+		StealthBackoffMaxMs:  &bmax,
+		StealthSuppressBrute: &noSuppress,
+	}
 	merged := MergeCapabilityOverrides(base, overlay)
-	if merged == nil || merged.CrawlerMaxPages == nil || *merged.CrawlerMaxPages != 0 || merged.BypassProbeWaves == nil || *merged.BypassProbeWaves != 14 || merged.PayloadCraftMaxLimit == nil || *merged.PayloadCraftMaxLimit != 320 {
+	if merged == nil || merged.CrawlerMaxPages == nil || *merged.CrawlerMaxPages != 0 || merged.BypassProbeWaves == nil || *merged.BypassProbeWaves != 14 || merged.PayloadCraftMaxLimit == nil || *merged.PayloadCraftMaxLimit != 320 || merged.StealthMaxConcurrent == nil || *merged.StealthMaxConcurrent != 12 || merged.StealthSuppressBrute == nil || *merged.StealthSuppressBrute {
 		t.Fatalf("unexpected merged overrides: %+v", merged)
 	}
 
@@ -100,7 +129,20 @@ func TestCapabilityOverridesValidationAndMerge(t *testing.T) {
 	if !prof.IsKnobUnlimited(prof.CrawlerMaxPages) || prof.BypassProbeWaves != 14 || prof.PayloadCraftMaxLimit != 320 {
 		t.Fatalf("overrides did not apply cleanly: %+v", prof)
 	}
+	if prof.StealthMaxConcurrent != 12 || prof.StealthMaxRPS != 15.5 || prof.StealthJitterPct != 10 || prof.StealthBackoffMinMs != 500 || prof.StealthBackoffMaxMs != 2500 || prof.StealthSuppressBrute {
+		t.Fatalf("stealth overrides did not apply cleanly: %+v", prof)
+	}
 	if !prof.Protection.ProviderGuardEnabled || prof.Protection.TargetBanGuardEnabled || prof.Protection.UnlimitedStallCutoff != 6 {
 		t.Fatalf("protection config did not normalize as requested: %+v", prof.Protection)
+	}
+
+	schema := CapabilitySchema()
+	if len(schema.Knobs) == 0 || len(schema.StealthPresets) < 3 || schema.MaxSliderLevel != 20 {
+		t.Fatalf("unexpected CapabilitySchema: %+v", schema)
+	}
+	for _, k := range schema.Knobs {
+		if !k.AllowZero {
+			t.Fatalf("knob %q expected AllowZero=true, got false", k.Name)
+		}
 	}
 }

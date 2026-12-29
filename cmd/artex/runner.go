@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -14,19 +15,66 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 )
 
-// runRunner starts ARTEX in isolated execution-plane mode (no database, no LLM keys, no JWT secret).
-func runRunner(args []string) int {
+func resolveRunnerDefaults(snap *config.RuntimeSnapshot) (defaultListen, defaultWorkdir, defaultExtraRoots string) {
+	var cfg config.Config
+	if snap != nil {
+		cfg = snap.Config
+	}
 	baseData := strings.TrimSpace(os.Getenv("ARTEX_DATA_DIR"))
+	if baseData == "" && strings.TrimSpace(cfg.DataDir) != "" {
+		baseData = strings.TrimSpace(cfg.DataDir)
+	}
+	if baseData == "" && snap != nil && strings.TrimSpace(snap.DataDir) != "" {
+		baseData = strings.TrimSpace(snap.DataDir)
+	}
 	if baseData == "" {
 		baseData = config.BaseDir()
 	}
 	if strings.TrimSpace(baseData) == "" {
-		baseData = "/app/data"
+		if runtime.GOOS == "windows" {
+			baseData = filepath.Join(".", "data")
+		} else {
+			baseData = "/app/data"
+		}
 	}
-	defaultWorkdir := filepath.Join(baseData, "tasks")
-	defaultExtraRoots := strings.Join([]string{
-		"/app/.artex_build",
-		"/app/fuzz_workspace",
+
+	buildDir := strings.TrimSpace(cfg.Runner.BuildDir)
+	if buildDir == "" {
+		if runtime.GOOS == "windows" {
+			buildDir = filepath.Join(baseData, ".artex_build")
+		} else {
+			buildDir = "/app/.artex_build"
+		}
+	}
+	fuzzDir := strings.TrimSpace(cfg.Runner.FuzzWorkspaceDir)
+	if fuzzDir == "" {
+		if runtime.GOOS == "windows" {
+			fuzzDir = filepath.Join(baseData, "fuzz_workspace")
+		} else {
+			fuzzDir = "/app/fuzz_workspace"
+		}
+	}
+	tmpDir := strings.TrimSpace(cfg.Runner.TempDir)
+	if tmpDir == "" {
+		tmpDir = os.TempDir()
+		if tmpDir == "" {
+			tmpDir = "/tmp"
+		}
+	}
+
+	defaultListen = strings.TrimSpace(cfg.Runner.SocketPath)
+	if defaultListen == "" {
+		if runtime.GOOS == "windows" {
+			defaultListen = "127.0.0.1:8789"
+		} else {
+			defaultListen = "unix:///run/artex/runner.sock"
+		}
+	}
+
+	defaultWorkdir = filepath.Join(baseData, "tasks")
+	defaultExtraRoots = strings.Join([]string{
+		buildDir,
+		fuzzDir,
 		filepath.Join(baseData, "uploads"),
 		filepath.Join(baseData, "drafts"),
 		filepath.Join(baseData, "sessions"),
@@ -35,10 +83,16 @@ func runRunner(args []string) int {
 		filepath.Join(baseData, "playwright_sessions"),
 		filepath.Join(baseData, "nuclei-templates"),
 		filepath.Join(baseData, "payloadsallthethings"),
-		"/tmp",
+		tmpDir,
 	}, ",")
+	return defaultListen, defaultWorkdir, defaultExtraRoots
+}
+
+// runRunner starts ARTEX in isolated execution-plane mode (no database, no LLM keys, no JWT secret).
+func runRunner(args []string) int {
+	defaultListen, defaultWorkdir, defaultExtraRoots := resolveRunnerDefaults(config.Snapshot())
 	fs := flag.NewFlagSet("runner", flag.ContinueOnError)
-	listen := fs.String("listen", envOr("ARTEX_RUNNER_LISTEN", "unix:///run/artex/runner.sock"), "runner listen address (unix:///path or host:port)")
+	listen := fs.String("listen", envOr("ARTEX_RUNNER_LISTEN", defaultListen), "runner listen address (unix:///path or host:port)")
 	workdir := fs.String("workdir", envOr("ARTEX_RUNNER_WORKDIR", defaultWorkdir), "confined execution workspace root")
 	extraRoots := fs.String("extra-roots", envOr("ARTEX_RUNNER_EXTRA_ROOTS", defaultExtraRoots), "comma-separated additional allowed working roots")
 	token := fs.String("token", os.Getenv("ARTEX_RUNNER_TOKEN"), "bearer token required on runner RPC requests")
@@ -59,7 +113,9 @@ func runRunner(args []string) int {
 		}
 	}
 	for _, dir := range roots {
-		_ = os.MkdirAll(dir, 0o755)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			log.Printf("[runner] warning: mkdir %s: %v", dir, err)
+		}
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

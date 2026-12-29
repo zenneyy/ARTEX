@@ -111,3 +111,15 @@ int main() {
 		t.Errorf("expected evaluation to contain REJECTED_HIGH_CPU_OVERHEAD, got %s", receipt.Evaluation)
 	}
 }
+
+func TestBuildBenchmarkArgs_ConsistentDefaultIterations(t *testing.T) {
+	args := buildBenchmarkArgs("script.py", BenchmarkRequest{
+		UnpatchedBinary: "/tmp/u",
+		PatchedBinary:   "/tmp/p",
+	})
+	joined := strings.Join(args, " ")
+	want := "--iterations " + strings.TrimSpace("5")
+	if DefaultBenchmarkIterations != 5 || !strings.Contains(joined, want) {
+		t.Fatalf("expected default iterations %d in args %v", DefaultBenchmarkIterations, args)
+	}
+}

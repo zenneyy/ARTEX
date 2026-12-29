@@ -29,7 +29,15 @@ func readCapacity(procRoot, sysRoot string, hostCPU float64) Capacity {
 			c.InContainer = true
 		}
 	}
-	if _, err := os.Stat("/.dockerenv"); err == nil {
+	dockerenvPath := strings.TrimSpace(os.Getenv("ARTEX_RESOURCE_DOCKERENV"))
+	if dockerenvPath == "" {
+		if filepath.Clean(procRoot) == "/proc" {
+			dockerenvPath = "/.dockerenv"
+		} else {
+			dockerenvPath = filepath.Join(filepath.Dir(procRoot), ".dockerenv")
+		}
+	}
+	if _, err := os.Stat(dockerenvPath); err == nil {
 		c.InContainer = true
 	}
 	if v := strings.TrimSpace(os.Getenv("ARTEX_RESOURCE_CONTAINER")); v == "1" {

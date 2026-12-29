@@ -319,7 +319,7 @@ func kbNormalizeTags(tags []string) ([]string, error) {
 	out := make([]string, 0, len(tags))
 	seen := map[string]bool{}
 	for _, tag := range tags {
-		t := strings.ToLower(strings.TrimSpace(tag))
+		t := strings.ToLower(strings.TrimSpace(utf8Clean(tag)))
 		if t == "" || seen[t] {
 			continue
 		}
@@ -672,6 +672,7 @@ LIMIT $%d OFFSET $%d`, kbEntryCols, where, len(args)+1, len(args)+2)
 // Facets 返回各结构化维度的取值计数（管理页筛选器用）。只统计指定状态，
 // 空状态表示全部；结果按计数降序、值升序，最多每维 50 项。
 func (s *KBStore) Facets(status string) (map[string][]KBFacet, error) {
+	facetLimit := resolveQueryLimit(0, 50, 0)
 	out := map[string][]KBFacet{}
 	for _, col := range []string{"products", "vuln_classes", "platforms", "cve_ids"} {
 		args := []any{}
@@ -680,9 +681,10 @@ func (s *KBStore) Facets(status string) (map[string][]KBFacet, error) {
 			args = append(args, status)
 			where += fmt.Sprintf(" AND k.status=$%d", len(args))
 		}
+		args = append(args, facetLimit)
 		q := fmt.Sprintf(`SELECT value, COUNT(*) FROM kb_entries k,
 			LATERAL jsonb_array_elements_text(k.%s) AS value
-			WHERE %s GROUP BY value ORDER BY COUNT(*) DESC, value ASC LIMIT 50`, col, where)
+			WHERE %s GROUP BY value ORDER BY COUNT(*) DESC, value ASC LIMIT $%d`, col, where, len(args))
 		rows, err := s.db.Query(q, args...)
 		if err != nil {
 			return nil, err
@@ -733,8 +735,8 @@ func (s *KBStore) RetrievalStats(days int) (*KBRetrievalStats, error) {
 	if days <= 0 {
 		days = 7
 	}
-	if days > 90 {
-		days = 90
+	if days > 365 {
+		days = 365
 	}
 	st := &KBRetrievalStats{Days: days}
 	err := s.db.QueryRow(`SELECT count(*),
@@ -797,12 +799,30 @@ func (s *KBStore) Patch(id int64, p KBEntryPatch) (*KBEntry, error) {
 			return nil, err
 		}
 	}
+	cleanStrPtr := func(sp *string) *string {
+		if sp == nil {
+			return nil
+		}
+		v := utf8Clean(*sp)
+		return &v
+	}
+	p.Description = cleanStrPtr(p.Description)
+	p.Detail = cleanStrPtr(p.Detail)
+	p.Source = cleanStrPtr(p.Source)
+	p.License = cleanStrPtr(p.License)
+
 	cmdJSON, _ := marshalKBStrings(cmds)
 	tagJSON, _ := marshalKBStrings(tags)
 	prodJSON, _ := marshalKBStrings(normalizeKBFacetList(p.Products))
 	classJSON, _ := marshalKBStrings(normalizeKBFacetList(p.VulnClasses))
 	platJSON, _ := marshalKBStrings(normalizeKBFacetList(p.Platforms))
 	cveJSON, _ := marshalKBStrings(normalizeKBFacetList(p.CVEIDs))
+	cmdJSON = jsonbClean(cmdJSON)
+	tagJSON = jsonbClean(tagJSON)
+	prodJSON = jsonbClean(prodJSON)
+	classJSON = jsonbClean(classJSON)
+	platJSON = jsonbClean(platJSON)
+	cveJSON = jsonbClean(cveJSON)
 
 	e, err := scanKBEntry(s.db.QueryRow(`UPDATE kb_entries
 SET title      = CASE WHEN $2 THEN $3::text ELSE title END,

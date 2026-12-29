@@ -177,13 +177,25 @@ func (a *TaskAuthConfig) PromptBlock() string {
 	if a == nil || !a.Enabled {
 		return ""
 	}
+	authMode := strings.ToLower(strings.TrimSpace(a.AuthMode))
+	if authMode == "" {
+		authMode = "form"
+	}
 	var b strings.Builder
 	b.WriteString("\n\n━━ 目标登录凭据（任务级配置）━━\n")
-	b.WriteString("目标站点已配置登录凭据，测试前先用它登录并在会话内保持认证状态；不要在报告里写出密码或 TOTP 密钥。\n")
+	b.WriteString("目标站点已配置登录凭据，测试前先用它登录并在会话内保持认证状态；不要在报告里写出密码、Token 或 TOTP 密钥。\n")
+	b.WriteString("认证模式：" + authMode + "\n")
 	b.WriteString("登录地址：" + a.LoginURL + "\n")
 	b.WriteString("请求方法：" + a.Method + "，请求体格式：" + a.ContentType + "\n")
-	b.WriteString("用户名字段：" + a.UsernameField + " = " + a.Username + "\n")
-	b.WriteString("密码字段：" + a.PasswordField + " = " + a.Password + "\n")
+	if a.Username != "" || authMode == "form" || authMode == "json" {
+		b.WriteString("用户名字段：" + a.UsernameField + " = " + a.Username + "\n")
+	}
+	if a.Password != "" || authMode == "form" || authMode == "json" {
+		b.WriteString("密码字段：" + a.PasswordField + " = " + a.Password + "\n")
+	}
+	if a.HasToken && a.Token != "" {
+		b.WriteString("认证令牌/Cookie：" + a.Token + "\n")
+	}
 	if a.HasTOTP {
 		b.WriteString("TOTP 密钥（Base32）：" + a.TOTPSecret + "（按当前时间生成 6 位动态码填入动态码字段）\n")
 	}
@@ -203,14 +215,17 @@ func (a *TaskAuthConfig) PromptBlock() string {
 		b.WriteString("\n")
 	}
 	if len(a.Headers) > 0 {
+		keys := make([]string, 0, len(a.Headers))
+		for k := range a.Headers {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
 		b.WriteString("附加请求头：")
-		first := true
-		for k, v := range a.Headers {
-			if !first {
+		for i, k := range keys {
+			if i > 0 {
 				b.WriteString("，")
 			}
-			first = false
-			b.WriteString(k + ": " + v)
+			b.WriteString(k + ": " + a.Headers[k])
 		}
 		b.WriteString("\n")
 	}

@@ -12,6 +12,8 @@ import (
 // htmlSeverityColor 返回级别对应的强调色，用于左侧色条与标题。
 func htmlSeverityColor(severity string) string {
 	switch severity {
+	case "exceptional":
+		return "#722ed1"
 	case "critical":
 		return "#d32029"
 	case "high":
@@ -62,7 +64,7 @@ func htmlBatchIntro(m Message) string {
 		counts[it.Severity]++
 	}
 	var parts []string
-	for _, sev := range []string{"critical", "high", "medium", "low"} {
+	for _, sev := range []string{"exceptional", "critical", "high", "medium", "low"} {
 		if n := counts[sev]; n > 0 {
 			parts = append(parts, fmt.Sprintf(`<span style="color:%s;font-weight:600;">%s %d</span>`,
 				htmlSeverityColor(sev), htmlEscape(SeverityLabel(sev)), n))

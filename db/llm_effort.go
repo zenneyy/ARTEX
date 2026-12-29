@@ -3,27 +3,30 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrAgentNotFound is returned when an override targets an agent key that does
 // not exist. The API maps it to 404.
 var ErrAgentNotFound = errors.New("agent not found")
 
-// ReasoningEffortLevels lists every accepted reasoning-effort value. "" means
+// ReasoningEffortLevels lists common reasoning-effort preset values. "" means
 // "not configured": an override row is never stored with an empty value, and a
 // profile keeps its own value when no override exists.
 var ReasoningEffortLevels = []string{"low", "medium", "high", "xhigh", "max"}
 
-// ValidReasoningEffort reports whether v is one of ReasoningEffortLevels. The
-// empty string is valid only for "no value" and is handled by callers, not here.
+// ValidReasoningEffort reports whether v is a safe non-empty reasoning-effort
+// token (trimmed non-whitespace text up to 32 runes, aligning with the relaxed
+// TEXT constraint). Callers handle empty string as "unset".
 func ValidReasoningEffort(v string) bool {
-	for _, level := range ReasoningEffortLevels {
-		if v == level {
-			return true
-		}
+	trimmed := strings.TrimSpace(v)
+	if trimmed == "" || trimmed != v || utf8.RuneCountInString(trimmed) > 32 {
+		return false
 	}
-	return false
+	return strings.IndexFunc(trimmed, unicode.IsSpace) < 0
 }
 
 // AgentProfileEffort is one (agent, LLM profile) reasoning-effort override. It

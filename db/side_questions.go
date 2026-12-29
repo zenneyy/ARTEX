@@ -138,7 +138,8 @@ func (d *DB) SideHistory(ctx context.Context, key string, before int64, limit in
 }
 
 func (d *DB) SideReplay(ctx context.Context, key string) ([]sidequestion.Exchange, error) {
-	rows, err := d.QueryContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND status='completed' ORDER BY ordinal DESC LIMIT 20`, key)
+	limit := resolveQueryLimit(0, 20, 0)
+	rows, err := d.QueryContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND status='completed' ORDER BY ordinal DESC LIMIT $2`, key, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -248,8 +249,9 @@ WHERE r.id=$1 AND r.generation=s.generation AND s.generation=$2 AND r.status='ru
 // Unlike SideReplay's UI-era 20-row window, this cursor visits all unsummarized
 // successful exchanges, in bounded pages and only before the admitted request.
 func (d *DB) SideReplayPage(ctx context.Context, e sidequestion.Exchange, after int64) ([]sidequestion.Exchange, error) {
+	limit := resolveQueryLimit(0, 20, 0)
 	rows, err := d.QueryContext(ctx, `SELECT `+sideCols+` FROM side_question_requests WHERE session_key=$1 AND generation=$2
-AND status='completed' AND ordinal>$3 AND ordinal<$4 ORDER BY ordinal LIMIT 20`, e.SessionKey, e.Generation, after, e.Ordinal)
+AND status='completed' AND ordinal>$3 AND ordinal<$4 ORDER BY ordinal LIMIT $5`, e.SessionKey, e.Generation, after, e.Ordinal, limit)
 	if err != nil {
 		return nil, err
 	}

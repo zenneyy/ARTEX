@@ -57,13 +57,14 @@ func (d *DB) TrimLLMRecordsToMaxRows(ctx context.Context, maxRows int64, batch i
 		if excess <= 0 {
 			return total, nil
 		}
-		if int64(batch) > excess {
-			batch = int(excess)
+		limit := batch
+		if int64(limit) > excess {
+			limit = int(excess)
 		}
 		res, err := d.ExecContext(ctx, `
 DELETE FROM llm_records WHERE id IN (
   SELECT id FROM llm_records ORDER BY id LIMIT $1
-)`, batch)
+)`, limit)
 		if err != nil {
 			return total, fmt.Errorf("按行数上限删除 LLM 审计: %w", err)
 		}

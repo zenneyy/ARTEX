@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/eval"
 )
@@ -29,7 +30,7 @@ func runBench(args []string) {
 	}
 	sub := args[0]
 	fs := flag.NewFlagSet("bench "+sub, flag.ExitOnError)
-	cfgPath := fs.String("config", "/opt/artex/config.json", "ARTEX config.json 路径")
+	cfgPath := fs.String("config", config.Path(), "ARTEX config.json 路径")
 	scenarioPath := fs.String("scenario", "", "场景 manifest 文件或目录")
 	taskID := fs.Int64("task", 0, "score: 要评分的任务 ID")
 	outPath := fs.String("out", "", "输出 JSON 文件")

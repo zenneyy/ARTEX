@@ -10,6 +10,10 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 )
 
+// DefaultBenchmarkIterations is the shared fallback iteration count across
+// BenchmarkRequest and VerifyDualCriteria's Criterion 3 benchmark gate.
+const DefaultBenchmarkIterations = 5
+
 // BenchmarkRequest specifies inputs for micro-benchmark overhead profiling.
 type BenchmarkRequest struct {
 	UnpatchedBinary string  `json:"unpatched_binary"`
@@ -37,10 +41,7 @@ type BenchmarkReceipt struct {
 	Iterations      int     `json:"iterations"`
 }
 
-// RunPatchBenchmark profiles execution duration and peak memory overhead.
-func RunPatchBenchmark(ctx context.Context, req BenchmarkRequest) (*BenchmarkReceipt, error) {
-	scriptPath := resolveSkillScript("skills", "build-engine", "scripts", "patch_benchmark_gate.py")
-
+func buildBenchmarkArgs(scriptPath string, req BenchmarkRequest) []string {
 	args := []string{
 		scriptPath,
 		"--unpatched", req.UnpatchedBinary,
@@ -53,17 +54,24 @@ func RunPatchBenchmark(ctx context.Context, req BenchmarkRequest) (*BenchmarkRec
 	if req.Args != "" {
 		args = append(args, "--args", req.Args)
 	}
-	if req.Iterations > 0 {
-		args = append(args, "--iterations", strconv.Itoa(req.Iterations))
-	} else {
-		args = append(args, "--iterations", "10")
+	iters := req.Iterations
+	if iters <= 0 {
+		iters = DefaultBenchmarkIterations
 	}
+	args = append(args, "--iterations", strconv.Itoa(iters))
 	if req.CPUThresholdPct > 0 {
 		args = append(args, "--cpu-threshold", fmt.Sprintf("%.2f", req.CPUThresholdPct))
 	}
 	if req.RSSThresholdPct > 0 {
 		args = append(args, "--rss-threshold", fmt.Sprintf("%.2f", req.RSSThresholdPct))
 	}
+	return args
+}
+
+// RunPatchBenchmark profiles execution duration and peak memory overhead.
+func RunPatchBenchmark(ctx context.Context, req BenchmarkRequest) (*BenchmarkReceipt, error) {
+	scriptPath := resolveSkillScript("skills", "build-engine", "scripts", "patch_benchmark_gate.py")
+	args := buildBenchmarkArgs(scriptPath, req)
 
 	execRes, err := sandbox.ActiveRunner().Exec(ctx, sandbox.ExecRequest{
 		Program: sandbox.RunnerPythonBin(),

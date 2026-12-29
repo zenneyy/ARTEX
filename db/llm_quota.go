@@ -30,7 +30,15 @@ type LLMQuotaConfig struct {
 // EnsureLLMQuotaTable creates the per-profile quota table. 与 llm_usage 一样由
 // 常量建表（不在 schema.sql），老库靠 IF NOT EXISTS 幂等补齐。
 func (d *DB) EnsureLLMQuotaTable() error {
-	_, err := d.Exec(`
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := coordinateWithSchemaMigration(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`
 CREATE TABLE IF NOT EXISTS llm_profile_quotas (
     profile_id       BIGINT PRIMARY KEY REFERENCES llm_profiles(id) ON DELETE CASCADE,
     template         TEXT NOT NULL DEFAULT '',
@@ -45,8 +53,10 @@ CREATE TABLE IF NOT EXISTS llm_profile_quotas (
     fetched_at       TIMESTAMPTZ,
     updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
-CREATE INDEX IF NOT EXISTS idx_llm_quota_enabled ON llm_profile_quotas(enabled) WHERE enabled`)
-	return err
+CREATE INDEX IF NOT EXISTS idx_llm_quota_enabled ON llm_profile_quotas(enabled) WHERE enabled`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 const llmQuotaCols = `profile_id,COALESCE(template,''),enabled,COALESCE(interval_minutes,30),

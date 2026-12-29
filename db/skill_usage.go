@@ -104,9 +104,7 @@ ORDER BY COUNT(*) DESC, skill`)
 // most-requested first — the "wished it existed" gap list. Names come from the model
 // so they are shown as-is (already length-capped at insert time).
 func (d *DB) MissingSkillStats(limit int) ([]SkillStat, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 20
-	}
+	limit = resolveQueryLimit(limit, 20, 0)
 	rows, err := d.Query(`
 SELECT skill, COUNT(*) AS calls,
        COALESCE(STRING_AGG(DISTINCT agent_key, ','), '') AS agents,
@@ -162,9 +160,7 @@ type SkillCall struct {
 
 // RecentSkillCalls returns the most recent invocations of one skill, newest first.
 func (d *DB) RecentSkillCalls(skill string, limit int) ([]SkillCall, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
+	limit = resolveQueryLimit(limit, 50, 0)
 	rows, err := d.Query(`
 SELECT ts, COALESCE(agent_key,''), COALESCE(task_id,0), COALESCE(session_id,''), args_len
 FROM skill_usage

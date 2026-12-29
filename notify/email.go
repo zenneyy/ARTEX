@@ -20,7 +20,7 @@ import (
 // 等于整个通知系统停摆。
 const (
 	emailDialTimeout    = 10 * time.Second
-	emailSessionTimeout = 45 * time.Second
+	emailSessionTimeout = 25 * time.Second
 )
 
 // emailChannel 实现 SMTP 邮件投递。
@@ -158,7 +158,11 @@ func emailDial(ctx context.Context, addr, host string, implicitTLS bool) (*smtp.
 	var conn net.Conn
 	var err error
 	if implicitTLS {
-		conn, err = tls.DialWithDialer(d, "tcp", addr, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12})
+		td := &tls.Dialer{
+			NetDialer: d,
+			Config:    &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12},
+		}
+		conn, err = td.DialContext(ctx, "tcp", addr)
 	} else {
 		conn, err = d.DialContext(ctx, "tcp", addr)
 	}

@@ -24,8 +24,8 @@ var (
 	ErrEvidenceNotFound = errors.New("流量证据不存在")
 )
 
-// This lock covers the evidence filesystem as well as its SQL references. All
-// processes sharing the database use it, including readers, exports and GC.
+// This lock coordinates global evidence GC/archive operations with concurrent
+// task/finding writers (writers acquire SHARE + hashed per-ID lock; GC acquires EXCLUSIVE).
 const findingEvidenceLockKey int64 = 7337741004
 
 func (d *DB) WithEvidenceTx(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -35,6 +35,39 @@ func (d *DB) WithEvidenceTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	}
 	defer tx.Rollback()
 	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, findingEvidenceLockKey); err != nil {
+		return err
+	}
+	if err = fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// WithFindingEvidenceTx serializes mutations for a single finding without blocking
+// writers on unrelated findings or tasks, while remaining mutually exclusive with global GC.
+func (d *DB) WithFindingEvidenceTx(ctx context.Context, findingID int64, fn func(*sql.Tx) error) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock(hashtextextended('ev:' || $2::text, 0))`, findingEvidenceLockKey, findingID); err != nil {
+		return err
+	}
+	if err = fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// WithTaskEvidenceTx serializes finding inserts for one task without blocking unrelated tasks.
+func (d *DB) WithTaskEvidenceTx(ctx context.Context, taskID int64, fn func(*sql.Tx) error) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1), pg_advisory_xact_lock(hashtextextended('evtask:' || $2::text, 0))`, findingEvidenceLockKey, taskID); err != nil {
 		return err
 	}
 	if err = fn(tx); err != nil {
@@ -272,16 +305,28 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 	return out, rows.Err()
 }
 
-func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (out *FindingTraffic, err error) {
-	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = FindingTrafficTx(tx, findingID); return e })
-	return
+func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (*FindingTraffic, error) {
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	out, err := FindingTrafficTx(tx, findingID)
+	if err != nil {
+		return nil, err
+	}
+	return out, tx.Commit()
 }
 
 func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, version int64, role, note *string, remove bool, order []int64) error {
 	if role != nil && !ValidTrafficRole(*role) {
 		return errors.New("无效的流量用途")
 	}
-	return d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+	if note != nil {
+		cleaned := utf8Clean(*note)
+		note = &cleaned
+	}
+	return d.WithFindingEvidenceTx(ctx, findingID, func(tx *sql.Tx) error {
 		if err := LockFindingEvidenceTx(tx, findingID, &version); err != nil {
 			return err
 		}
@@ -374,7 +419,7 @@ var findingBrackets = regexp.MustCompile(`[（(【\[][^）)】\]]*[）)】\]]`)
 var (
 	findingCVERe  = regexp.MustCompile(`(?i)\bCVE-\d{4}-\d{4,}\b`)
 	findingURLRe  = regexp.MustCompile(`(?i)https?://[^\s"'<>（）()【】\[\]，,。；;]+`)
-	findingPathRe = regexp.MustCompile(`(/[a-zA-Z0-9_\-./]{3,})`)
+	findingPathRe = regexp.MustCompile(`(?:^|[\s"'(\[=])(/[a-zA-Z0-9_\-./]{3,})`)
 	findingPortRe = regexp.MustCompile(`(?i)(?:端口|port)\s*[:=]?\s*(\d{1,5})`)
 )
 
@@ -388,8 +433,8 @@ func findingLocator(in RecordFindingInput) string {
 			return strings.ToLower(u.Host + u.EscapedPath())
 		}
 	}
-	if m := findingPathRe.FindString(text); m != "" {
-		return strings.ToLower(strings.TrimRight(m, "/."))
+	if m := findingPathRe.FindStringSubmatch(text); len(m) >= 2 && m[1] != "" {
+		return strings.ToLower(strings.TrimRight(m[1], "/."))
 	}
 	if m := findingPortRe.FindStringSubmatch(text); len(m) == 2 {
 		return "port:" + m[1]
@@ -442,7 +487,24 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 			return nil, errors.New("intent_id 必须是本任务的意图（关联任务意图只读）")
 		}
 	}
-	in.VulnClass = NormalizeVulnClass(in.VulnClass)
+	in.VulnClass = NormalizeVulnClass(utf8Clean(in.VulnClass))
+	in.Name = utf8Clean(in.Name)
+	in.Severity = utf8Clean(in.Severity)
+	in.Summary = utf8Clean(in.Summary)
+	in.Evidence = utf8Clean(in.Evidence)
+	in.Worker = utf8Clean(in.Worker)
+	in.Endpoint = utf8Clean(in.Endpoint)
+	in.HTTPMethod = utf8Clean(in.HTTPMethod)
+	in.Parameter = utf8Clean(in.Parameter)
+	in.CVSSVector = utf8Clean(in.CVSSVector)
+	in.CWEID = utf8Clean(in.CWEID)
+	in.TaxonomyEntry = utf8Clean(in.TaxonomyEntry)
+	in.VulnerablePart = utf8Clean(in.VulnerablePart)
+	in.Preconditions = utf8Clean(in.Preconditions)
+	in.VerificationStrategy = utf8Clean(in.VerificationStrategy)
+	in.AuditVerdict = utf8Clean(in.AuditVerdict)
+	in.TriageReason = utf8Clean(in.TriageReason)
+	in.ReportLang = utf8Clean(in.ReportLang)
 	fp := FindingFingerprint(in)
 	keys := FindingDedupKeys(in, fp)
 	if in.TaskID > 0 && strings.TrimSpace(in.Name) != "" {
@@ -458,7 +520,9 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 	if s := strings.TrimSpace(in.VerificationStrategy); s != "" {
 		payloadMap["verification_strategy"] = s
 	}
-	payload, _ := json.Marshal(payloadMap)
+	payloadBytes, _ := json.Marshal(payloadMap)
+	payloadBytes = jsonbClean(payloadBytes)
+	payload := string(payloadBytes)
 	out := &RecordedFinding{}
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,'finding',$2,9,'confirmed',$3) RETURNING id`, in.ExplorationID, string(payload), in.Worker).Scan(&out.NodeID); err != nil {
@@ -541,7 +605,7 @@ GROUP BY f.task_id ORDER BY f.task_id`, fp, in.TaskID)
 // RecordFinding is the atomic legacy/no-recorder path used by tools and tests.
 func (s *ExplorationStore) RecordFinding(ctx context.Context, in RecordFindingInput) (out *RecordedFinding, err error) {
 	in.ExplorationID = s.expID
-	err = s.db.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = RecordFindingTx(ctx, tx, in, nil); return e })
+	err = s.db.WithTaskEvidenceTx(ctx, in.TaskID, func(tx *sql.Tx) error { var e error; out, e = RecordFindingTx(ctx, tx, in, nil); return e })
 	return
 }
 
@@ -554,20 +618,18 @@ func (d *DB) FindingIDByNodeID(nodeID int64) (id int64, err error) {
 // discovery or ID guessing, and leaves the legacy node ID unchanged.
 func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 	byID := map[int64]*Node{}
-	var args []any
-	var placeholders []string
+	var ids []int64
 	for _, n := range nodes {
 		if n == nil || n.Kind != KindFinding || byID[n.ID] != nil {
 			continue
 		}
 		byID[n.ID] = n
-		args = append(args, n.ID)
-		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
+		ids = append(ids, n.ID)
 	}
-	if len(args) == 0 {
+	if len(ids) == 0 {
 		return nil
 	}
-	rows, err := s.db.Query(`SELECT f.id,f.node_id,(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id) FROM findings f WHERE f.node_id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+	rows, err := s.db.Query(`SELECT f.id,f.node_id,(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id) FROM findings f WHERE f.node_id = ANY($1::bigint[])`, ids)
 	if err != nil {
 		return err
 	}
@@ -585,7 +647,7 @@ func (s *ExplorationStore) PopulateFindingTrafficIDs(nodes []*Node) error {
 }
 
 func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, report string, version *int64) (n int64, err error) {
-	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+	err = d.WithFindingEvidenceTx(ctx, nodeID, func(tx *sql.Tx) error {
 		var id int64
 		errLookup := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id)
 		if errors.Is(errLookup, sql.ErrNoRows) {
@@ -605,7 +667,7 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		if err := LockFindingEvidenceTx(tx, id, version); err != nil {
 			return err
 		}
-		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, report, version)
+		res, err := tx.Exec(`UPDATE findings SET report=$2,report_evidence_version=COALESCE($3::bigint,CASE WHEN evidence_version=0 THEN 0 ELSE -1 END) WHERE id=$1`, id, utf8Clean(report), version)
 		if err != nil {
 			return err
 		}

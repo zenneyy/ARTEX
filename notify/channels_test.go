@@ -504,3 +504,50 @@ func TestPermanentErrorUnwrap(t *testing.T) {
 type permanentSentinel struct{}
 
 func (*permanentSentinel) Error() string { return "sentinel" }
+
+func TestExceptionalSeverityMarkdownLinksAndRateRetries(t *testing.T) {
+	if SeverityRank("exceptional") != 5 {
+		t.Fatalf("exceptional rank = %d, want 5", SeverityRank("exceptional"))
+	}
+	if err := (Filter{MinSeverity: "exceptional"}).Validate(); err != nil {
+		t.Fatalf("exceptional min_severity failed validation: %v", err)
+	}
+	msg := Message{
+		Batch:   true,
+		HomeURL: "https://artex.local/findings?q=(a)",
+		Items: []Item{
+			{Severity: "exceptional", Name: "Zero-day RCE", DetailURL: "https://artex.local/f?id=(1)"},
+			{Severity: "high", Name: "SQLi"},
+		},
+	}
+	md, kept := markdownBody(msg, 0)
+	if kept != 2 || !strings.Contains(md, "极危 1") || !strings.Contains(md, "%28a%29") {
+		t.Fatalf("markdown missing exceptional count or escaped link: %q", md)
+	}
+	single := Message{Items: []Item{{Severity: "exceptional", Name: "E", DetailURL: "https://artex.local/f?id=(1)"}}}
+	mdSingle, _ := markdownBody(single, 0)
+	if !strings.Contains(mdSingle, "%281%29") {
+		t.Fatalf("single markdown link not escaped: %q", mdSingle)
+	}
+	hb := htmlBody(msg, 0)
+	if !strings.Contains(hb, "极危 1") || !strings.Contains(hb, "#722ed1") {
+		t.Fatalf("html missing exceptional count/color: %q", hb)
+	}
+	if notifyTransport.Proxy != nil {
+		t.Fatalf("expected notifyTransport.Proxy == nil")
+	}
+	reqHTTP, _ := http.NewRequest("GET", "http://example.com/next", nil)
+	viaHTTPS, _ := http.NewRequest("GET", "https://example.com/start", nil)
+	if err := httpClient.CheckRedirect(reqHTTP, []*http.Request{viaHTTPS}); err == nil {
+		t.Fatal("expected HTTPS->HTTP redirect downgrade to be rejected")
+	}
+
+	dtRate := capturePost(t, `{"errcode":130101,"errmsg":"too fast"}`, nil)
+	if _, err := (dingTalkChannel{}).Send(context.Background(), map[string]any{"webhook": dtRate.URL}, singleMsg()); err == nil || IsPermanent(err) {
+		t.Fatalf("dingtalk 130101 should be retryable, got %v", err)
+	}
+	fsRate := capturePost(t, `{"code":11232,"msg":"freq limit"}`, nil)
+	if _, err := (feishuChannel{}).Send(context.Background(), map[string]any{"webhook": fsRate.URL}, singleMsg()); err == nil || IsPermanent(err) {
+		t.Fatalf("feishu 11232 should be retryable, got %v", err)
+	}
+}

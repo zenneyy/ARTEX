@@ -62,6 +62,18 @@ func markdownText(s string, maxRunes int) string {
 	return markdownEscape(OneLine(s, maxRunes))
 }
 
+// markdownLinkURL encodes parentheses and whitespace in link targets so an
+// unescaped `)` inside a URL cannot prematurely close `[label](url)`.
+func markdownLinkURL(raw string) string {
+	return strings.NewReplacer(
+		"(", "%28",
+		")", "%29",
+		" ", "%20",
+		"\r", "",
+		"\n", "",
+	).Replace(strings.TrimSpace(raw))
+}
+
 // markdownTitle 返回消息标题（IM 平台的标题栏/卡片标题），内容是**未转义的原文**。
 //
 // 这里刻意不做转义：这个标题被四种语境的渲染器共用——markdown 正文、Telegram 的
@@ -103,7 +115,7 @@ func markdownBody(m Message, maxBytes int) (string, int) {
 
 	footer := ""
 	if m.HomeURL != "" {
-		footer = fmt.Sprintf("\n[在平台中查看全部](%s)\n", m.HomeURL)
+		footer = fmt.Sprintf("\n[在平台中查看全部](%s)\n", markdownLinkURL(m.HomeURL))
 	}
 	kept := packItemCount(m.Items, maxBytes, markdownReservedBytes, footer, byteSize, func(it Item, idx int) string {
 		var b strings.Builder
@@ -144,7 +156,7 @@ func markdownBatchIntro(m Message, items []Item, total int) string {
 		counts[it.Severity]++
 	}
 	var parts []string
-	for _, sev := range []string{"critical", "high", "medium", "low"} {
+	for _, sev := range []string{"exceptional", "critical", "high", "medium", "low"} {
 		if n := counts[sev]; n > 0 {
 			parts = append(parts, fmt.Sprintf("%s %d", SeverityLabel(sev), n))
 		}
@@ -198,6 +210,6 @@ func writeItem(b *strings.Builder, it Item, prefix string, single bool) {
 		}
 	}
 	if it.DetailURL != "" {
-		fmt.Fprintf(b, "[查看详情](%s)\n", it.DetailURL)
+		fmt.Fprintf(b, "[查看详情](%s)\n", markdownLinkURL(it.DetailURL))
 	}
 }

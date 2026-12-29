@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
@@ -40,38 +41,75 @@ type Capacity struct {
 // Manual 是用户对自动计划的覆盖项（nil = 不覆盖）。手工覆盖是整对象替换：
 // PUT /api/resource 里省略的字段即「恢复跟随自动计划」。
 type Manual struct {
-	Workers         *int     `json:"workers,omitempty"`
-	MaxJobs         *int     `json:"max_jobs,omitempty"`
-	JobMaxPerTask   *int     `json:"job_max_per_task,omitempty"`
-	JobMemoryMB     *int     `json:"job_memory_mb,omitempty"`
-	JobCPUPercent   *int     `json:"job_cpu_percent,omitempty"`
-	ScannerScale    *float64 `json:"scanner_scale,omitempty"`
-	GoMemLimitMB    *int     `json:"gomemlimit_mb,omitempty"`
-	GOMAXPROCS      *int     `json:"gomaxprocs,omitempty"`
-	CrackerWorkload *int     `json:"cracker_workload,omitempty"`
-	CrackerRuntimeS *int     `json:"cracker_runtime_s,omitempty"`
+	Workers           *int     `json:"workers,omitempty"`
+	TaskConcurrency   *int     `json:"task_concurrency,omitempty"`
+	MaxJobs           *int     `json:"max_jobs,omitempty"`
+	JobMaxPerTask     *int     `json:"job_max_per_task,omitempty"`
+	JobMemoryMB       *int     `json:"job_memory_mb,omitempty"`
+	JobCPUPercent     *int     `json:"job_cpu_percent,omitempty"`
+	JobRuntimeS       *int     `json:"job_runtime_s,omitempty"`
+	ScannerScale      *float64 `json:"scanner_scale,omitempty"`
+	GoMemLimitMB      *int     `json:"gomemlimit_mb,omitempty"`
+	GOMAXPROCS        *int     `json:"gomaxprocs,omitempty"`
+	CrackerWorkload   *int     `json:"cracker_workload,omitempty"`
+	CrackerRuntimeS   *int     `json:"cracker_runtime_s,omitempty"`
+	ThresholdHigh     *int     `json:"threshold_high,omitempty"`
+	ThresholdCritical *int     `json:"threshold_critical,omitempty"`
+	AutoPauseScans    *bool    `json:"auto_pause_scans,omitempty"`
+	NiceLevel         *int     `json:"nice_level,omitempty"`
+	KillAfterSec      *int     `json:"kill_after_sec,omitempty"`
 }
 
 // Plan 是落到运行时各处的资源上限。
 type Plan struct {
 	// Enabled 表示计划是否真正生效。未开启自动调优且没有手工覆盖时为 false，
 	// 所有闸门/缩放都按中性值处理（与升级前完全一致）。
-	Enabled         bool      `json:"enabled"`
-	Mode            string    `json:"mode"` // auto|manual
-	Workers         int       `json:"workers"`
-	TaskConcurrency int       `json:"task_concurrency"`
-	MaxJobs         int       `json:"max_jobs"`
-	JobMaxPerTask   int       `json:"job_max_per_task"`
-	JobMemoryMB     int       `json:"job_memory_mb"`
-	JobCPUPercent   int       `json:"job_cpu_percent"`
-	JobRuntimeS     int       `json:"job_runtime_s"`
-	ScannerScale    float64   `json:"scanner_scale"`
-	GoMemLimitMB    int       `json:"gomemlimit_mb"`
-	GOMAXPROCS      int       `json:"gomaxprocs"`
-	CrackerWorkload int       `json:"cracker_workload"`
-	CrackerRuntimeS int       `json:"cracker_runtime_s"`
-	Reasons         []string  `json:"reasons,omitempty"`
-	GeneratedAt     time.Time `json:"generated_at"`
+	Enabled           bool      `json:"enabled"`
+	Mode              string    `json:"mode"` // auto|manual|offensive|unthrottled
+	Workers           int       `json:"workers"`
+	TaskConcurrency   int       `json:"task_concurrency"`
+	MaxJobs           int       `json:"max_jobs"`
+	JobMaxPerTask     int       `json:"job_max_per_task"`
+	JobMemoryMB       int       `json:"job_memory_mb"`
+	JobCPUPercent     int       `json:"job_cpu_percent"`
+	JobRuntimeS       int       `json:"job_runtime_s"`
+	ScannerScale      float64   `json:"scanner_scale"`
+	GoMemLimitMB      int       `json:"gomemlimit_mb"`
+	GOMAXPROCS        int       `json:"gomaxprocs"`
+	CrackerWorkload   int       `json:"cracker_workload"`
+	CrackerRuntimeS   int       `json:"cracker_runtime_s"`
+	ThresholdHigh     int       `json:"threshold_high"`
+	ThresholdCritical int       `json:"threshold_critical"`
+	AutoPauseScans    bool      `json:"auto_pause_scans"`
+	NiceLevel         int       `json:"nice_level"`
+	KillAfterSec      int       `json:"kill_after_sec"`
+	Reasons           []string  `json:"reasons,omitempty"`
+	GeneratedAt       time.Time `json:"generated_at"`
+}
+
+const (
+	defaultThresholdHigh     = 85
+	defaultThresholdCritical = 95
+	defaultNiceLevel         = 10
+	defaultKillAfterSec      = 30
+)
+
+// PressureLevel summarizes current host resource saturation against Plan thresholds.
+type PressureLevel string
+
+const (
+	PressureNormal   PressureLevel = "normal"
+	PressureHigh     PressureLevel = "high"
+	PressureCritical PressureLevel = "critical"
+)
+
+// PressureStatus captures instantaneous memory/CPU saturation and pause state.
+type PressureStatus struct {
+	Level      PressureLevel `json:"level"`
+	MemUsedPct float64       `json:"mem_used_pct"`
+	CPULoadPct float64       `json:"cpu_load_pct"`
+	Paused     bool          `json:"paused"`
+	Reasons    []string      `json:"reasons,omitempty"`
 }
 
 var (
@@ -97,7 +135,16 @@ func Init(dataDir string) Plan {
 // NeutralPlan 是「未开启自动调优且没有手工覆盖」时的中性计划：不限制作业、
 // 不缩放扫描、不改 Go 运行时。
 func NeutralPlan() Plan {
-	return Plan{Mode: "manual", ScannerScale: 1, GeneratedAt: time.Now()}
+	return Plan{
+		Mode:              "manual",
+		ScannerScale:      1,
+		ThresholdHigh:     defaultThresholdHigh,
+		ThresholdCritical: defaultThresholdCritical,
+		AutoPauseScans:    true,
+		NiceLevel:         defaultNiceLevel,
+		KillAfterSec:      defaultKillAfterSec,
+		GeneratedAt:       time.Now(),
+	}
 }
 
 // SetCapacity 更新容量快照（不重算计划）。
@@ -108,22 +155,31 @@ func SetCapacity(c Capacity) {
 	stateMu.Unlock()
 }
 
-// Replan 用新容量 + 手工覆盖重新生成计划。mode 只接受 auto|manual，空值按 auto。
+// Replan 用新容量 + 手工覆盖重新生成计划。mode 支持 auto|manual|offensive|unthrottled，空值按 auto。
 // manual 模式下先取中性计划再套覆盖：用户选择手动就只用手工值。
 func Replan(c Capacity, m Manual, mode string) Plan {
-	if mode != "auto" && mode != "manual" {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "manual":
+		mode = "manual"
+	case "offensive", "unthrottled":
+		mode = strings.ToLower(strings.TrimSpace(mode))
+	default:
 		mode = "auto"
 	}
 	var p Plan
-	if mode == "manual" {
+	switch mode {
+	case "manual":
 		p = NeutralPlan()
-	} else {
+	case "offensive", "unthrottled":
+		p = BuildOffensive(c)
+		p.Mode = mode
+	default:
 		p = Build(c)
 	}
 	p.Mode = mode
 	p.Enabled = mode != "manual" || HasManualOverrides(m)
 	applyManual(&p, m)
-	if p.Enabled && p.MaxJobs > 0 && p.JobRuntimeS <= 0 {
+	if mode == "manual" && p.Enabled && p.MaxJobs > 0 && p.JobRuntimeS <= 0 && m.JobRuntimeS == nil {
 		p.JobRuntimeS = 6 * 3600
 	}
 	p.GeneratedAt = time.Now()
@@ -132,6 +188,7 @@ func Replan(c Capacity, m Manual, mode string) Plan {
 	plan = p
 	initialized = true
 	stateMu.Unlock()
+	notifyJobGateWaiters()
 	return p
 }
 
@@ -162,6 +219,58 @@ func SetPlan(p Plan) {
 	plan = p
 	initialized = true
 	stateMu.Unlock()
+	notifyJobGateWaiters()
+}
+
+// BuildOffensive computes an unthrottled resource plan scaling to full hardware
+// capacity without conservative workers/taskConc/maxJobs/JobMemoryMB/ScannerScale clamps.
+func BuildOffensive(c Capacity) Plan {
+	effCPU := c.CPUCores
+	if effCPU <= 0 {
+		effCPU = float64(runtime.NumCPU())
+	}
+	if effCPU <= 0 {
+		effCPU = 2
+	}
+	effMem := c.MemTotal
+	reasons := append([]string{}, c.Warnings...)
+	if effMem == 0 {
+		effMem = 8 << 30
+		reasons = append(reasons, "未探测到内存总量，按 8G 估算")
+	}
+	workers := clampInt(int(math.Ceil(effCPU)), 2, 64)
+	maxJobs := clampInt(workers*2, 2, 128)
+	taskConc := clampInt(workers, 1, 128)
+	jobMem := clampInt(int(float64(effMem)*0.85/float64(maxJobs))>>20, 256, 128*1024)
+	jobCPU := clampInt(int(effCPU*100), 100, 6400)
+	goMem := clampInt(int(float64(effMem)*0.80)>>20, 512, 256*1024)
+	procs := clampInt(int(math.Ceil(effCPU)), 1, 256)
+	reasons = append(reasons,
+		"offensive 全量资源档：CPU "+formatFloat(effCPU)+" 核 / 内存 "+formatBytes(effMem),
+	)
+	return Plan{
+		Enabled:           true,
+		Mode:              "offensive",
+		Workers:           workers,
+		TaskConcurrency:   taskConc,
+		MaxJobs:           maxJobs,
+		JobMaxPerTask:     maxJobs,
+		JobMemoryMB:       jobMem,
+		JobCPUPercent:     jobCPU,
+		JobRuntimeS:       0,
+		ScannerScale:      1,
+		GoMemLimitMB:      goMem,
+		GOMAXPROCS:        procs,
+		CrackerWorkload:   3,
+		CrackerRuntimeS:   0,
+		ThresholdHigh:     defaultThresholdHigh,
+		ThresholdCritical: defaultThresholdCritical,
+		AutoPauseScans:    false,
+		NiceLevel:         0,
+		KillAfterSec:      0,
+		Reasons:           reasons,
+		GeneratedAt:       time.Now(),
+	}
 }
 
 // Build 按容量推导保守计划（不含手工覆盖）。整机规模分档而不是连续公式：
@@ -239,6 +348,8 @@ func Build(c Capacity) Plan {
 		JobMemoryMB: jobMem, JobCPUPercent: jobCPU, JobRuntimeS: 6 * 3600,
 		ScannerScale: scale, GoMemLimitMB: goMem, GOMAXPROCS: procs,
 		CrackerWorkload: crackW, CrackerRuntimeS: crackT,
+		ThresholdHigh: defaultThresholdHigh, ThresholdCritical: defaultThresholdCritical,
+		AutoPauseScans: true, NiceLevel: defaultNiceLevel, KillAfterSec: defaultKillAfterSec,
 		Reasons: reasons, GeneratedAt: time.Now(),
 	}
 }
@@ -248,6 +359,9 @@ func Build(c Capacity) Plan {
 func applyManual(p *Plan, m Manual) {
 	if m.Workers != nil && *m.Workers > 0 {
 		p.Workers = clampInt(*m.Workers, 1, 64)
+	}
+	if m.TaskConcurrency != nil && *m.TaskConcurrency > 0 {
+		p.TaskConcurrency = clampInt(*m.TaskConcurrency, 1, 128)
 	}
 	if m.MaxJobs != nil && *m.MaxJobs > 0 {
 		p.MaxJobs = clampInt(*m.MaxJobs, 1, 128)
@@ -260,6 +374,9 @@ func applyManual(p *Plan, m Manual) {
 	}
 	if m.JobCPUPercent != nil && *m.JobCPUPercent > 0 {
 		p.JobCPUPercent = clampInt(*m.JobCPUPercent, 10, 6400)
+	}
+	if m.JobRuntimeS != nil && *m.JobRuntimeS >= 0 {
+		p.JobRuntimeS = clampInt(*m.JobRuntimeS, 0, 7*24*3600)
 	}
 	if m.ScannerScale != nil && *m.ScannerScale > 0 {
 		p.ScannerScale = clampFloat(*m.ScannerScale, 0.1, 1)
@@ -276,20 +393,126 @@ func applyManual(p *Plan, m Manual) {
 	if m.CrackerRuntimeS != nil && *m.CrackerRuntimeS > 0 {
 		p.CrackerRuntimeS = clampInt(*m.CrackerRuntimeS, 60, 24*3600)
 	}
+	if m.ThresholdHigh != nil && *m.ThresholdHigh > 0 {
+		p.ThresholdHigh = clampInt(*m.ThresholdHigh, 50, 95)
+	}
+	if m.ThresholdCritical != nil && *m.ThresholdCritical > 0 {
+		p.ThresholdCritical = clampInt(*m.ThresholdCritical, 60, 99)
+	}
+	if p.ThresholdCritical > 0 && p.ThresholdCritical <= p.ThresholdHigh {
+		p.ThresholdCritical = min(99, p.ThresholdHigh+5)
+		if p.ThresholdCritical <= p.ThresholdHigh {
+			p.ThresholdHigh = 94
+			p.ThresholdCritical = 99
+		}
+	}
+	if m.AutoPauseScans != nil {
+		p.AutoPauseScans = *m.AutoPauseScans
+	}
+	if m.NiceLevel != nil && *m.NiceLevel >= 0 {
+		p.NiceLevel = clampInt(*m.NiceLevel, 0, 19)
+	}
+	if m.KillAfterSec != nil && *m.KillAfterSec >= 0 {
+		p.KillAfterSec = clampInt(*m.KillAfterSec, 0, 3600)
+	}
 }
 
 // HasManualOverrides 报告手工覆盖里是否至少有一项有效值。
 func HasManualOverrides(m Manual) bool {
 	return (m.Workers != nil && *m.Workers > 0) ||
+		(m.TaskConcurrency != nil && *m.TaskConcurrency > 0) ||
 		(m.MaxJobs != nil && *m.MaxJobs > 0) ||
 		(m.JobMaxPerTask != nil && *m.JobMaxPerTask > 0) ||
 		(m.JobMemoryMB != nil && *m.JobMemoryMB > 0) ||
 		(m.JobCPUPercent != nil && *m.JobCPUPercent > 0) ||
+		(m.JobRuntimeS != nil && *m.JobRuntimeS > 0) ||
 		(m.ScannerScale != nil && *m.ScannerScale > 0) ||
 		(m.GoMemLimitMB != nil && *m.GoMemLimitMB > 0) ||
 		(m.GOMAXPROCS != nil && *m.GOMAXPROCS > 0) ||
 		(m.CrackerWorkload != nil && *m.CrackerWorkload > 0) ||
-		(m.CrackerRuntimeS != nil && *m.CrackerRuntimeS > 0)
+		(m.CrackerRuntimeS != nil && *m.CrackerRuntimeS > 0) ||
+		(m.ThresholdHigh != nil && *m.ThresholdHigh > 0) ||
+		(m.ThresholdCritical != nil && *m.ThresholdCritical > 0) ||
+		m.AutoPauseScans != nil ||
+		m.NiceLevel != nil ||
+		m.KillAfterSec != nil
+}
+
+// EvaluatePressure evaluates Capacity saturation against Plan ThresholdHigh /
+// ThresholdCritical and AutoPauseScans.
+func EvaluatePressure(c Capacity, p Plan) PressureStatus {
+	high := p.ThresholdHigh
+	if high <= 0 {
+		high = defaultThresholdHigh
+	}
+	crit := p.ThresholdCritical
+	if crit <= high {
+		crit = max(defaultThresholdCritical, high+1)
+	}
+	var memPct, cpuPct float64
+	if c.MemTotal > 0 {
+		used := c.MemCurrent
+		if used == 0 && c.MemAvailable <= c.MemTotal {
+			used = c.MemTotal - c.MemAvailable
+		}
+		memPct = (float64(used) / float64(c.MemTotal)) * 100.0
+	}
+	if c.CPUCores > 0 && c.Load1 > 0 {
+		cpuPct = (c.Load1 / c.CPUCores) * 100.0
+	}
+	st := PressureStatus{
+		Level:      PressureNormal,
+		MemUsedPct: memPct,
+		CPULoadPct: cpuPct,
+	}
+	if memPct >= float64(crit) || cpuPct >= float64(crit) {
+		st.Level = PressureCritical
+		st.Paused = p.Enabled && p.AutoPauseScans
+		st.Reasons = append(st.Reasons, fmt.Sprintf("critical threshold %d%% reached (mem=%.1f%% cpu=%.1f%%)", crit, memPct, cpuPct))
+	} else if memPct >= float64(high) || cpuPct >= float64(high) {
+		st.Level = PressureHigh
+		st.Reasons = append(st.Reasons, fmt.Sprintf("high threshold %d%% reached (mem=%.1f%% cpu=%.1f%%)", high, memPct, cpuPct))
+	}
+	return st
+}
+
+// MonitorPressure runs a periodic pressure evaluation loop with hysteresis (only
+// fires onPause when transitioning into Paused, and onResume when recovering to Normal).
+func MonitorPressure(ctx context.Context, dataDir string, interval time.Duration, onPause, onResume func(PressureStatus)) {
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	paused := false
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			c := Detect(dataDir)
+			stateMu.Lock()
+			capacity = c
+			p := plan
+			initd := initialized
+			stateMu.Unlock()
+			if !initd || !p.Enabled {
+				continue
+			}
+			st := EvaluatePressure(c, p)
+			if st.Paused && !paused {
+				paused = true
+				if onPause != nil {
+					onPause(st)
+				}
+			} else if paused && st.Level == PressureNormal {
+				paused = false
+				if onResume != nil {
+					onResume(st)
+				}
+			}
+		}
+	}
 }
 
 // ScannerScaleNow 返回扫描器速率缩放；未启用计划时返回 1（行为不变）。
@@ -346,19 +569,36 @@ var jobGate = struct {
 	mu       sync.Mutex
 	inflight int
 	perTask  map[int64]int
+	notifyCh chan struct{}
 }{perTask: map[int64]int{}}
+
+func notifyJobGateWaiters() {
+	jobGate.mu.Lock()
+	if jobGate.notifyCh != nil {
+		close(jobGate.notifyCh)
+		jobGate.notifyCh = nil
+	}
+	jobGate.mu.Unlock()
+}
 
 // AcquireJob 获取一个后台作业槽位；超过计划上限时排队等待。
 // 返回的 release 必须在作业进程退出后调用（job_start 在 Wait 之后调用）。
 // 计划未启用时立即返回空 release，调用方无需分支。
 func AcquireJob(ctx context.Context, taskID int64) (func(), error) {
 	deadline := time.Now().Add(jobQueueTimeout)
+	var deadlineTimer *time.Timer
+	defer func() {
+		if deadlineTimer != nil {
+			deadlineTimer.Stop()
+		}
+	}()
 	for {
 		p := PlanNow()
 		if !Initialized() || !p.Enabled || p.MaxJobs <= 0 {
 			return func() {}, nil
 		}
-		if time.Now().After(deadline) {
+		rem := time.Until(deadline)
+		if rem <= 0 {
 			return nil, fmt.Errorf("后台作业排队超过 %s 仍未获得槽位（全局上限 %d，单任务上限 %d）", jobQueueTimeout, p.MaxJobs, p.JobMaxPerTask)
 		}
 		jobGate.mu.Lock()
@@ -379,23 +619,73 @@ func AcquireJob(ctx context.Context, taskID int64) (func(), error) {
 					if jobGate.perTask[taskID] <= 0 {
 						delete(jobGate.perTask, taskID)
 					}
+					if jobGate.notifyCh != nil {
+						close(jobGate.notifyCh)
+						jobGate.notifyCh = nil
+					}
 					jobGate.mu.Unlock()
 				})
 			}, nil
 		}
+		ch := jobGate.notifyCh
+		if ch == nil {
+			ch = make(chan struct{})
+			jobGate.notifyCh = ch
+		}
 		jobGate.mu.Unlock()
+		if deadlineTimer == nil {
+			deadlineTimer = time.NewTimer(rem)
+		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(200 * time.Millisecond):
+		case <-ch:
+		case <-deadlineTimer.C:
+			return nil, fmt.Errorf("后台作业排队超过 %s 仍未获得槽位（全局上限 %d，单任务上限 %d）", jobQueueTimeout, p.MaxJobs, p.JobMaxPerTask)
 		}
 	}
 }
 
+func resolveNiceLevel() int {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_JOB_NICE")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return clampInt(n, 0, 19)
+		}
+	}
+	p := PlanNow()
+	if strings.EqualFold(p.Mode, "offensive") || strings.EqualFold(p.Mode, "unthrottled") {
+		return p.NiceLevel
+	}
+	if p.Enabled {
+		return p.NiceLevel
+	}
+	return defaultNiceLevel
+}
+
+func resolveKillAfterSec() int {
+	if v := strings.TrimSpace(os.Getenv("ARTEX_JOB_KILL_AFTER")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return clampInt(n, 0, 3600)
+		}
+	}
+	p := PlanNow()
+	if strings.EqualFold(p.Mode, "offensive") || strings.EqualFold(p.Mode, "unthrottled") {
+		return p.KillAfterSec
+	}
+	if p.Enabled {
+		return p.KillAfterSec
+	}
+	return defaultKillAfterSec
+}
+
 // WrapJobCommand 给后台作业套 nice（Linux），降低与主服务/扫描器的抢核。
-// 未启用资源计划时原样返回，保证升级前后完全一致。
+// 未启用资源计划或 nice_level==0 时原样返回。
 func WrapJobCommand(name string, args []string) (string, []string) {
 	if !JobGateEnabled() {
+		return name, args
+	}
+	nice := resolveNiceLevel()
+	if nice <= 0 {
 		return name, args
 	}
 	if runtime.GOOS != "linux" {
@@ -404,7 +694,7 @@ func WrapJobCommand(name string, args []string) (string, []string) {
 	if _, err := exec.LookPath("nice"); err != nil {
 		return name, args
 	}
-	out := append([]string{"nice", "-n", "10", name}, args...)
+	out := append([]string{"nice", "-n", strconv.Itoa(nice), name}, args...)
 	return out[0], out[1:]
 }
 
@@ -433,7 +723,10 @@ func TimeoutPrefix(secs int) string {
 	if !timeoutForegroundOK {
 		return ""
 	}
-	return fmt.Sprintf("timeout --foreground --kill-after=30 %d ", secs)
+	if ka := resolveKillAfterSec(); ka > 0 {
+		return fmt.Sprintf("timeout --foreground --kill-after=%d %d ", ka, secs)
+	}
+	return fmt.Sprintf("timeout --foreground %d ", secs)
 }
 
 // PlanTimeoutPrefix 只在后台作业闸门生效时返回 timeout 前缀；手工只覆盖

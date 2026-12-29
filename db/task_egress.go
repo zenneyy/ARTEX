@@ -18,7 +18,9 @@ func (d *DB) SetTaskEgressSnapshot(taskID int64, raw []byte) error {
 		`UPDATE tasks SET egress_snapshot=$2::jsonb
 		  WHERE id=$1 AND deleted_at IS NULL
 		    AND (egress_snapshot IS NULL
-		         OR COALESCE(egress_snapshot->>'captured_at','') <= ($2::jsonb->>'captured_at'))`,
+		         OR NULLIF(egress_snapshot->>'captured_at','') IS NULL
+		         OR (NULLIF($2::jsonb->>'captured_at','') IS NOT NULL
+		             AND (egress_snapshot->>'captured_at')::timestamptz <= ($2::jsonb->>'captured_at')::timestamptz))`,
 		taskID, string(raw),
 	)
 	return err

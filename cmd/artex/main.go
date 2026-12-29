@@ -224,15 +224,7 @@ func run() int {
 	// Scrub DB DSN, LLM keys, setup tokens, and runner credentials from os.Environ() now that
 	// all runtime state is loaded into memory — no child process or PTY can inherit them.
 	config.ScrubProcessSecrets()
-	httpSrv := &http.Server{
-		Addr:              listenAddr,
-		Handler:           srv.Handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    1 << 20,
-	}
+	httpSrv := buildHTTPServer(listenAddr, srv.Handler(), config.Snapshot().Config.Server)
 	startedTLS := false
 	if tlsEnabled {
 		httpSrv.TLSConfig = &tls.Config{
@@ -312,7 +304,7 @@ func run() int {
 	}
 
 	log.Println("shutting down...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), resolveShutdownTimeout(config.Snapshot().Config.Server))
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
 	_ = telemetry.Shutdown(shutdownCtx)
@@ -429,4 +421,41 @@ func extractDSNPort(dsn string, fallback int) int {
 		}
 	}
 	return fallback
+}
+
+// buildHTTPServer constructs the HTTP server using config.ServerConfig overrides
+// when positive, falling back to defaults (10s/30s/60s/120s).
+func buildHTTPServer(addr string, handler http.Handler, cfg config.ServerConfig) *http.Server {
+	readHeader := 10 * time.Second
+	if cfg.ReadHeaderTimeoutSec > 0 {
+		readHeader = time.Duration(cfg.ReadHeaderTimeoutSec) * time.Second
+	}
+	readTO := 30 * time.Second
+	if cfg.ReadTimeoutSec > 0 {
+		readTO = time.Duration(cfg.ReadTimeoutSec) * time.Second
+	}
+	writeTO := 60 * time.Second
+	if cfg.WriteTimeoutSec > 0 {
+		writeTO = time.Duration(cfg.WriteTimeoutSec) * time.Second
+	}
+	idleTO := 120 * time.Second
+	if cfg.IdleTimeoutSec > 0 {
+		idleTO = time.Duration(cfg.IdleTimeoutSec) * time.Second
+	}
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: readHeader,
+		ReadTimeout:       readTO,
+		WriteTimeout:      writeTO,
+		IdleTimeout:       idleTO,
+		MaxHeaderBytes:    1 << 20,
+	}
+}
+
+func resolveShutdownTimeout(cfg config.ServerConfig) time.Duration {
+	if cfg.ShutdownTimeoutSec > 0 {
+		return time.Duration(cfg.ShutdownTimeoutSec) * time.Second
+	}
+	return 5 * time.Second
 }

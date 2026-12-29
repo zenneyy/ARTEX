@@ -409,3 +409,60 @@ func TestJobGateEnabled(t *testing.T) {
 	}
 	SetPlan(NeutralPlan())
 }
+
+func TestOffensivePlanThresholdPressureAndChannelWakeup(t *testing.T) {
+	c := Capacity{CPUCores: 16, MemTotal: 32 << 30, MemCurrent: 30 << 30, Load1: 16.0}
+	off := Replan(c, Manual{}, "offensive")
+	defer func() { resetGate(); SetPlan(NeutralPlan()) }()
+	if !off.Enabled || off.Mode != "offensive" {
+		t.Fatalf("expected enabled offensive plan: %+v", off)
+	}
+	if off.Workers != 16 || off.TaskConcurrency != 16 || off.MaxJobs != 32 || off.ScannerScale != 1 || off.JobRuntimeS != 0 || off.NiceLevel != 0 {
+		t.Fatalf("offensive plan did not remove conservative caps: %+v", off)
+	}
+
+	tc := 20
+	jrt := 120
+	th := 80
+	tcrit := 90
+	ap := true
+	p := Replan(c, Manual{
+		TaskConcurrency:   &tc,
+		JobRuntimeS:       &jrt,
+		ThresholdHigh:     &th,
+		ThresholdCritical: &tcrit,
+		AutoPauseScans:    &ap,
+	}, "auto")
+	if p.TaskConcurrency != 20 || p.JobRuntimeS != 120 || p.ThresholdHigh != 80 || p.ThresholdCritical != 90 || !p.AutoPauseScans {
+		t.Fatalf("manual fields not applied: %+v", p)
+	}
+	st := EvaluatePressure(c, p)
+	if st.Level != PressureCritical || !st.Paused {
+		t.Fatalf("expected critical paused status, got %+v", st)
+	}
+
+	// Verify channel-based AcquireJob wakeup without polling sleep.
+	SetPlan(Plan{Enabled: true, MaxJobs: 1, JobMaxPerTask: 1})
+	rel, err := AcquireJob(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("first AcquireJob: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		rel2, err := AcquireJob(context.Background(), 2)
+		if err == nil {
+			rel2()
+		}
+		done <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+	rel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waiter AcquireJob failed: %v", err)
+		}
+	case <-time.After(150 * time.Millisecond):
+		t.Fatal("channel-based AcquireJob did not wake promptly")
+	}
+}

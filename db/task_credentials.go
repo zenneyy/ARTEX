@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/config"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // TaskCredential is one named credential in a task's multi-role pool (#24).
@@ -86,6 +87,11 @@ func (d *DB) GetTaskCredential(ctx context.Context, taskID, id int64) (*TaskCred
 	return c, err
 }
 
+func isTaskCredentialConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
 // CreateTaskCredential inserts a named credential. Config must already be
 // normalized by the caller.
 func (d *DB) CreateTaskCredential(ctx context.Context, taskID int64, role string, cfg *TaskAuthConfig) (*TaskCredential, error) {
@@ -94,16 +100,15 @@ func (d *DB) CreateTaskCredential(ctx context.Context, taskID int64, role string
 	if err != nil {
 		return nil, err
 	}
-	var id int64
-	err = d.QueryRowContext(ctx, `INSERT INTO task_credentials(task_id,role,config,status)
-VALUES($1,$2,$3,'pending') RETURNING id`, taskID, strings.TrimSpace(role), raw).Scan(&id)
+	c, err := scanTaskCredential(d.QueryRowContext(ctx, `INSERT INTO task_credentials(task_id,role,config,status)
+VALUES($1,$2,$3,'pending') RETURNING `+taskCredentialCols, taskID, strings.TrimSpace(role), raw))
 	if err != nil {
-		if strings.Contains(err.Error(), "uq_task_credential_role") || strings.Contains(err.Error(), "duplicate key") {
+		if isTaskCredentialConflict(err) {
 			return nil, ErrTaskCredentialRoleExists
 		}
 		return nil, err
 	}
-	return d.GetTaskCredential(ctx, taskID, id)
+	return c, nil
 }
 
 // UpdateTaskCredential replaces a credential's role/config and resets its health
@@ -114,19 +119,20 @@ func (d *DB) UpdateTaskCredential(ctx context.Context, taskID, id int64, role st
 	if err != nil {
 		return nil, err
 	}
-	tag, err := d.ExecContext(ctx, `UPDATE task_credentials
+	c, err := scanTaskCredential(d.QueryRowContext(ctx, `UPDATE task_credentials
 SET role=$3, config=$4, status='pending', last_checked_at=NULL, last_error='', failure_count=0, locked_until=NULL, secret_hash='', updated_at=now()
-WHERE task_id=$1 AND id=$2`, taskID, id, strings.TrimSpace(role), raw)
+WHERE task_id=$1 AND id=$2
+RETURNING `+taskCredentialCols, taskID, id, strings.TrimSpace(role), raw))
 	if err != nil {
-		if strings.Contains(err.Error(), "uq_task_credential_role") || strings.Contains(err.Error(), "duplicate key") {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrTaskCredentialNotFound
+		}
+		if isTaskCredentialConflict(err) {
 			return nil, ErrTaskCredentialRoleExists
 		}
 		return nil, err
 	}
-	if n, _ := tag.RowsAffected(); n == 0 {
-		return nil, ErrTaskCredentialNotFound
-	}
-	return d.GetTaskCredential(ctx, taskID, id)
+	return c, nil
 }
 
 func (d *DB) DeleteTaskCredential(ctx context.Context, taskID, id int64) error {

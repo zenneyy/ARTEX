@@ -22,8 +22,12 @@ type PlaybookStep struct {
 	Hypothesis      string   `json:"hypothesis,omitempty"`       // 意图假设
 	SuccessCriteria string   `json:"success_criteria,omitempty"` // 成功判据
 	Facts           []string `json:"facts,omitempty"`            // 支撑该漏洞的关键 fact 文本
-	EvidenceExcerpt string   `json:"evidence_excerpt,omitempty"` // 证据前 500 字
+	EvidenceExcerpt string   `json:"evidence_excerpt,omitempty"` // 证据摘录（跨任务共享时剥离）
 	ValidateMarker  string   `json:"validate_marker,omitempty"`  // validate:<token>:pass
+	SinkClass       string   `json:"sink_class,omitempty"`       // vulnclass / sink taxonomy
+	HTTPMethod      string   `json:"http_method,omitempty"`      // 触发 HTTP 方法
+	Parameter       string   `json:"parameter,omitempty"`        // 触发参数名/字段
+	AuthContext     string   `json:"auth_context,omitempty"`     // 所需权限/绕过前提（如有）
 }
 
 // Playbook 是一条可复用的成功攻击链。
@@ -45,13 +49,17 @@ type Playbook struct {
 
 // playbookFindingRow 是 CapturePlaybook 内部的 finding 快照。
 type playbookFindingRow struct {
-	VulnClass string
-	Severity  string
-	Name      string
-	Summary   string
-	Evidence  string
-	NodeID    sql.NullInt64
-	AssetIDs  []byte
+	VulnClass      string
+	Severity       string
+	Name           string
+	Summary        string
+	Evidence       string
+	NodeID         sql.NullInt64
+	AssetIDs       []byte
+	TargetEndpoint string
+	HTTPMethod     string
+	Parameter      string
+	Preconditions  string
 }
 
 // EnsurePlaybookSchema 建表/索引（幂等，测试与老库共用）。
@@ -150,8 +158,11 @@ func (d *DB) CapturePlaybook(taskID int64, findingID int64, validateMarker strin
 		return 0, fmt.Errorf("db nil")
 	}
 	var f playbookFindingRow
-	err := d.QueryRow(`SELECT vulnclass, severity, name, summary, evidence, node_id, asset_ids FROM findings WHERE id=$1`, findingID).
-		Scan(&f.VulnClass, &f.Severity, &f.Name, &f.Summary, &f.Evidence, &f.NodeID, &f.AssetIDs)
+	err := d.QueryRow(`SELECT vulnclass, severity, name, summary, evidence, node_id, asset_ids,
+       COALESCE(target_endpoint,''), COALESCE(http_method,''), COALESCE(parameter,''), COALESCE(preconditions,'')
+FROM findings WHERE id=$1`, findingID).
+		Scan(&f.VulnClass, &f.Severity, &f.Name, &f.Summary, &f.Evidence, &f.NodeID, &f.AssetIDs,
+			&f.TargetEndpoint, &f.HTTPMethod, &f.Parameter, &f.Preconditions)
 	if err != nil {
 		return 0, fmt.Errorf("finding %d 不存在: %w", findingID, err)
 	}
@@ -171,8 +182,20 @@ func (d *DB) CapturePlaybook(taskID int64, findingID int64, validateMarker strin
 	if techs == nil {
 		techs = []string{}
 	}
+	if url == "" {
+		url = f.TargetEndpoint
+	}
 	urlPattern := playbookURLPattern(url)
-	step := PlaybookStep{EvidenceExcerpt: clipStrPlaybook(f.Evidence, 500), ValidateMarker: validateMarker}
+	factLimit := resolveQueryLimit(0, 12, 0)
+	maxSteps := resolveQueryLimit(0, 20, 0)
+	step := PlaybookStep{
+		EvidenceExcerpt: clipStrPlaybook(f.Evidence, 1000),
+		ValidateMarker:  validateMarker,
+		SinkClass:       strings.TrimSpace(f.VulnClass),
+		HTTPMethod:      strings.TrimSpace(f.HTTPMethod),
+		Parameter:       strings.TrimSpace(f.Parameter),
+		AuthContext:     clipStrPlaybook(strings.TrimSpace(f.Preconditions), 240),
+	}
 	if f.NodeID.Valid {
 		// 源意图快照：兼容 derived_from (finding->intent) 与 yields (intent->finding) 双向存储拓扑
 		var intentID int64
@@ -196,22 +219,28 @@ WHERE kind='intent' AND id IN (
 				step.SuccessCriteria = ip.SuccessCriteria
 			}
 		}
-		// 关键 facts：关联至找到的源 intent 或 finding 的前置/产出 fact 节点（≤3 条）
 		factRows, ferr := d.Query(`
 SELECT COALESCE(payload->>'summary', payload->>'text', '') FROM exploration_nodes
 WHERE kind='fact' AND id IN (
     SELECT dst_id FROM exploration_edges WHERE src_id IN ($1, $2) AND rel = 'yields'
     UNION
     SELECT src_id FROM exploration_edges WHERE dst_id IN ($1, $2) AND rel = 'derived_from'
-) ORDER BY id LIMIT 3`, f.NodeID.Int64, intentID)
-		if ferr == nil {
-			defer factRows.Close()
-			for factRows.Next() {
-				var t string
-				if factRows.Scan(&t) == nil && strings.TrimSpace(t) != "" {
-					step.Facts = append(step.Facts, clipStrPlaybook(t, 200))
-				}
+) ORDER BY id LIMIT $3`, f.NodeID.Int64, intentID, factLimit)
+		if ferr != nil {
+			return 0, fmt.Errorf("query playbook facts: %w", ferr)
+		}
+		defer factRows.Close()
+		for factRows.Next() {
+			var t string
+			if scanErr := factRows.Scan(&t); scanErr != nil {
+				return 0, fmt.Errorf("scan playbook fact: %w", scanErr)
 			}
+			if strings.TrimSpace(t) != "" {
+				step.Facts = append(step.Facts, clipStrPlaybook(t, 400))
+			}
+		}
+		if rerr := factRows.Err(); rerr != nil {
+			return 0, fmt.Errorf("iterate playbook facts: %w", rerr)
 		}
 	}
 	stepsJSON, err := json.Marshal([]PlaybookStep{step})
@@ -221,12 +250,15 @@ WHERE kind='fact' AND id IN (
 	name := fmt.Sprintf("%s · %s", f.VulnClass, firstNonEmpty(f.Name, clipStrPlaybook(f.Summary, 60), urlPattern))
 	key := playbookKey(f.VulnClass, url)
 
-	// severity 取新旧更严重者（Go 侧定级，避免依赖自定义 SQL 函数）。
+	// severity 取新旧更严重者（仅在旧行真实存在时比较，避免空白 oldSev 覆盖或降级）。
 	sev := f.Severity
 	var oldSev string
-	_ = d.QueryRow(`SELECT severity FROM playbooks WHERE key=$1 AND root_domain=$2 AND task_id=$3`, key, rootDomain, taskID).Scan(&oldSev)
-	if severityRank(oldSev) < severityRank(sev) {
-		sev = oldSev
+	if selErr := d.QueryRow(`SELECT severity FROM playbooks WHERE key=$1 AND root_domain=$2 AND task_id=$3`, key, rootDomain, taskID).Scan(&oldSev); selErr == nil {
+		if severityRank(oldSev) > severityRank(sev) {
+			sev = oldSev
+		}
+	} else if selErr != sql.ErrNoRows {
+		return 0, selErr
 	}
 	var id int64
 	err = d.QueryRow(`
@@ -237,10 +269,10 @@ ON CONFLICT (key, root_domain, task_id) DO UPDATE SET
     last_used_at = now(),
     techs = (SELECT ARRAY(SELECT DISTINCT unnest(playbooks.techs || EXCLUDED.techs))),
     severity = $11,
-    steps = CASE WHEN jsonb_array_length(playbooks.steps) < 5
+    steps = CASE WHEN jsonb_array_length(playbooks.steps) < $12
                  THEN playbooks.steps || EXCLUDED.steps ELSE playbooks.steps END
 RETURNING id`,
-		name, key, f.VulnClass, sev, rootDomain, techs, urlPattern, stepsJSON, findingID, taskID, sev,
+		name, key, f.VulnClass, sev, rootDomain, techs, urlPattern, stepsJSON, findingID, taskID, sev, maxSteps,
 	).Scan(&id)
 	return id, err
 }
@@ -290,7 +322,7 @@ ORDER BY
     (task_id = $1) DESC,
     (root_domain = $4 AND $4 <> '') DESC,
     ($2 <> '' AND LOWER(vulnclass) = LOWER($2)) DESC,
-    CASE LOWER(severity) WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC,
+    CASE LOWER(severity) WHEN 'exceptional' THEN 5 WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC,
     used_count DESC,
     last_used_at DESC NULLS LAST
 LIMIT $5`, taskID, vc, techs, rootDomain, limit)
@@ -320,6 +352,9 @@ LIMIT $5`, taskID, vc, techs, rootDomain, limit)
 		}
 		out = append(out, p)
 	}
+	if rows.Err() != nil {
+		return out
+	}
 	return out
 }
 
@@ -341,15 +376,18 @@ func firstNonEmpty(vals ...string) string {
 }
 
 func clipStrPlaybook(s string, n int) string {
-	if len(s) > n {
-		return s[:n] + "…"
+	clipped := clipRunes(s, n)
+	if len(clipped) < len(s) {
+		return clipped + "…"
 	}
-	return s
+	return clipped
 }
 
-// severityRank 越严重越大（critical=4）；用于 playbook severity 取更严重者。
+// severityRank 越严重越大（exceptional=5, critical=4）；用于 playbook severity 取更严重者。
 func severityRank(s string) int {
-	switch strings.ToLower(s) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "exceptional":
+		return 5
 	case "critical":
 		return 4
 	case "high":

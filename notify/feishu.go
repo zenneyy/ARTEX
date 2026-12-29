@@ -72,9 +72,17 @@ func (c feishuChannel) Send(ctx context.Context, cfg map[string]any, m Message) 
 		return 0, fmt.Errorf("解析飞书响应失败: %w (%s)", err, snippet(raw))
 	}
 	if res.Code != 0 {
+		switch res.Code {
+		case 429, 9499, 11232, 11233:
+			return 0, fmt.Errorf("飞书限流或系统繁忙 %d: %s", res.Code, res.Msg)
+		}
 		return 0, Permanent(fmt.Errorf("飞书返回错误 %d: %s", res.Code, res.Msg))
 	}
 	if res.StatusCode != 0 {
+		switch res.StatusCode {
+		case 429, 9499, 11232, 11233:
+			return 0, fmt.Errorf("飞书限流或系统繁忙 %d: %s", res.StatusCode, res.StatusMessage)
+		}
 		return 0, Permanent(fmt.Errorf("飞书返回错误 %d: %s", res.StatusCode, res.StatusMessage))
 	}
 	return kept, nil
@@ -99,6 +107,8 @@ func feishuSign(timestamp, secret string) string {
 // 未知级别用 grey——不用 blue，免得和 low 混淆。
 func feishuSeverityTemplate(severity string) string {
 	switch severity {
+	case "exceptional":
+		return "purple"
 	case "critical":
 		return "red"
 	case "high":

@@ -270,14 +270,16 @@ ORDER BY r.id`, lastID)
 	return out, rows.Err()
 }
 
-// MetGoals returns all met goals across live tasks (the scheduler filters out the
-// ones it already fired for via the persisted fired-set).
-func (d *DB) MetGoals() ([]TaskEvent, error) {
+// MetGoalsPage returns met goals across live tasks starting strictly after
+// afterNodeID, bounded by resolveQueryLimit(limit, 500, 5000).
+func (d *DB) MetGoalsPage(afterNodeID int64, limit int) ([]TaskEvent, error) {
+	limit = resolveQueryLimit(limit, 500, 5000)
 	rows, err := d.Query(`
 SELECT n.id, t.id, t.description, t.goal, n.payload
 FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
-WHERE n.kind='goal' AND n.state='met' AND t.deleted_at IS NULL
-ORDER BY n.id`)
+WHERE n.kind='goal' AND n.state='met' AND t.deleted_at IS NULL AND n.id > $1
+ORDER BY n.id
+LIMIT $2`, afterNodeID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -299,4 +301,9 @@ ORDER BY n.id`)
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// MetGoals returns a bounded page of met goals across live tasks.
+func (d *DB) MetGoals() ([]TaskEvent, error) {
+	return d.MetGoalsPage(0, 0)
 }

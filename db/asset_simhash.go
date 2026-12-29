@@ -143,50 +143,32 @@ func (d *DB) SimilarHTTPEndpoints(taskID int64, rootDomain string, simhash int64
 	if d == nil || taskID <= 0 || rootDomain == "" || simhash == 0 {
 		return nil, nil
 	}
-	if limit <= 0 {
-		limit = 5
-	}
+	limit = resolveQueryLimit(limit, 5, 0)
 	rows, err := d.Query(`
-SELECT id, url, COALESCE(page_title,''), COALESCE(array_to_json(technologies)::text,'[]'), simhash
+SELECT id, url, COALESCE(page_title,''), COALESCE(array_to_json(technologies)::text,'[]')
 FROM assets
 WHERE root_domain = $1 AND type IN ('service', 'endpoint') AND simhash <> 0 AND id <> $2
-  AND $3 = ANY(task_ids)`,
-		rootDomain, excludeID, taskID)
+  AND $3 = ANY(task_ids)
+  AND bit_count((simhash # $4)::bit(64)) <= 6
+ORDER BY bit_count((simhash # $4)::bit(64)) ASC, id ASC
+LIMIT $5`,
+		rootDomain, excludeID, taskID, simhash, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	type cand struct {
-		a    Asset
-		dist int
-	}
-	var cands []cand
+	out := make([]Asset, 0, limit)
 	for rows.Next() {
 		var a Asset
-		var sh int64
 		var techJSON string
-		if err := rows.Scan(&a.ID, &a.URL, &a.PageTitle, &techJSON, &sh); err != nil {
+		if err := rows.Scan(&a.ID, &a.URL, &a.PageTitle, &techJSON); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(techJSON), &a.Technologies)
-		dist := Hamming64(simhash, sh)
-		if dist <= 6 {
-			cands = append(cands, cand{a, dist})
-		}
+		out = append(out, a)
 	}
-	for i := 0; i < len(cands); i++ {
-		for j := i + 1; j < len(cands); j++ {
-			if cands[j].dist < cands[i].dist {
-				cands[i], cands[j] = cands[j], cands[i]
-			}
-		}
-	}
-	out := make([]Asset, 0, limit)
-	for _, c := range cands {
-		if len(out) >= limit {
-			break
-		}
-		out = append(out, c.a)
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

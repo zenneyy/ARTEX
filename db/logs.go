@@ -22,13 +22,14 @@ func (d *DB) InsertLog(level, tag, text string) (int64, error) {
 	var id int64
 	err := d.QueryRowContext(context.Background(),
 		"INSERT INTO server_logs(level,tag,text) VALUES($1,$2,$3) RETURNING id",
-		level, tag, text,
+		utf8Clean(level), utf8Clean(tag), utf8Clean(text),
 	).Scan(&id)
 	return id, err
 }
 
 // RecentLogs returns the most recent limit rows, oldest-first.
 func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
+	limit = resolveQueryLimit(limit, 200, 5000)
 	rows, err := d.QueryContext(context.Background(),
 		`SELECT id, created_at, level, tag, text
 		   FROM server_logs
@@ -46,6 +47,9 @@ func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
 		}
 		out = append(out, l)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	// Reverse to oldest-first
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
 		out[i], out[j] = out[j], out[i]
@@ -55,6 +59,7 @@ func (d *DB) RecentLogs(limit int) ([]*DBLog, error) {
 
 // ListLogsBefore returns up to limit rows with id < beforeID, oldest-first.
 func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
+	limit = resolveQueryLimit(limit, 200, 5000)
 	rows, err := d.QueryContext(context.Background(),
 		`SELECT id, created_at, level, tag, text
 		   FROM server_logs
@@ -72,6 +77,9 @@ func (d *DB) ListLogsBefore(beforeID int64, limit int) ([]*DBLog, error) {
 			return nil, err
 		}
 		out = append(out, l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	// Reverse to oldest-first
 	for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {

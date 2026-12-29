@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -87,25 +88,42 @@ func IsMaskedPlaceholder(s string) bool {
 	return strings.HasPrefix(strings.TrimSpace(s), "****")
 }
 
-// MaskEnvJSON returns a copy of an MCP env JSON object with all non-empty values masked.
+func maskEnvValue(v any) any {
+	switch tv := v.(type) {
+	case string:
+		if plain, _, derr := OpenSecret(tv); derr == nil && plain != "" {
+			return MaskSecretValue(plain)
+		} else if strings.HasPrefix(tv, vaultCipherPrefix) {
+			return "****"
+		}
+		return MaskSecretValue(tv)
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, child := range tv {
+			out[k] = maskEnvValue(child)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, child := range tv {
+			out[i] = maskEnvValue(child)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// MaskEnvJSON returns a copy of an MCP env JSON object with all non-empty string values masked.
 func MaskEnvJSON(raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return json.RawMessage(`{}`)
 	}
-	var m map[string]string
+	var m map[string]any
 	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
 		return json.RawMessage(`{}`)
 	}
-	out := make(map[string]string, len(m))
-	for k, v := range m {
-		if plain, _, derr := OpenSecret(v); derr == nil && plain != "" {
-			out[k] = MaskSecretValue(plain)
-		} else if strings.HasPrefix(v, vaultCipherPrefix) {
-			out[k] = "****"
-		} else {
-			out[k] = MaskSecretValue(v)
-		}
-	}
+	out := maskEnvValue(m)
 	b, _ := json.Marshal(out)
 	return b
 }
@@ -234,7 +252,9 @@ func (d *DB) ListProfiles() ([]*LLMProfile, error) {
 		if err := scanProfile(rows, &p.APIKeyHint, &p); err != nil {
 			return nil, err
 		}
-		d.openAndMigrateProfileProxy(&p)
+		if err := d.openAndMigrateProfileProxy(&p); err != nil {
+			return nil, err
+		}
 		out = append(out, &p)
 	}
 	return out, rows.Err()
@@ -247,50 +267,63 @@ func (d *DB) ActiveProfile() (*LLMProfile, error) {
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	if err == nil {
-		d.openAndMigrateProfileKey(&p)
+	if err != nil {
+		return nil, err
 	}
-	return &p, err
+	if err := d.openAndMigrateProfileKey(&p); err != nil {
+		return nil, err
+	}
+	return &p, nil
 }
 
-func (d *DB) openAndMigrateProfileProxy(p *LLMProfile) {
+func (d *DB) openAndMigrateProfileProxy(p *LLMProfile) error {
 	if p == nil || p.Proxy == "" {
-		return
+		return nil
 	}
 	plain, migrate, err := OpenSecret(p.Proxy)
-	if err == nil {
-		p.Proxy = plain
-		if migrate {
-			if sealed, serr := SealSecret(plain); serr == nil && strings.HasPrefix(sealed, vaultCipherPrefix) {
-				_, _ = d.Exec(`UPDATE llm_profiles SET proxy=$1 WHERE id=$2`, sealed, p.ID)
-			}
+	if err != nil {
+		if strings.HasPrefix(p.Proxy, vaultCipherPrefix) {
+			return fmt.Errorf("decrypt profile %d proxy: %w", p.ID, err)
 		}
-	} else if strings.HasPrefix(p.Proxy, vaultCipherPrefix) {
-		p.Proxy = ""
+		registerProfileSecrets(p)
+		return nil
+	}
+	p.Proxy = plain
+	if migrate {
+		if sealed, serr := SealSecret(plain); serr == nil && strings.HasPrefix(sealed, vaultCipherPrefix) {
+			_, _ = d.Exec(`UPDATE llm_profiles SET proxy=$1 WHERE id=$2`, sealed, p.ID)
+		}
 	}
 	registerProfileSecrets(p)
+	return nil
 }
 
-func (d *DB) openAndMigrateProfileKey(p *LLMProfile) {
+func (d *DB) openAndMigrateProfileKey(p *LLMProfile) error {
 	if p == nil {
-		return
+		return nil
 	}
-	d.openAndMigrateProfileProxy(p)
+	if err := d.openAndMigrateProfileProxy(p); err != nil {
+		return err
+	}
 	if p.APIKey == "" {
-		return
+		return nil
 	}
 	plain, migrate, err := OpenSecret(p.APIKey)
-	if err == nil {
-		p.APIKey = plain
-		if migrate {
-			if sealed, serr := SealSecret(plain); serr == nil && strings.HasPrefix(sealed, vaultCipherPrefix) {
-				_, _ = d.Exec(`UPDATE llm_profiles SET api_key=$1 WHERE id=$2`, sealed, p.ID)
-			}
+	if err != nil {
+		if strings.HasPrefix(p.APIKey, vaultCipherPrefix) {
+			return fmt.Errorf("decrypt profile %d api_key: %w", p.ID, err)
 		}
-	} else if strings.HasPrefix(p.APIKey, vaultCipherPrefix) {
-		p.APIKey = ""
+		registerProfileSecrets(p)
+		return nil
+	}
+	p.APIKey = plain
+	if migrate {
+		if sealed, serr := SealSecret(plain); serr == nil && strings.HasPrefix(sealed, vaultCipherPrefix) {
+			_, _ = d.Exec(`UPDATE llm_profiles SET api_key=$1 WHERE id=$2`, sealed, p.ID)
+		}
 	}
 	registerProfileSecrets(p)
+	return nil
 }
 
 // ProfileByID returns one profile with its api key by id, or nil if not found.
@@ -364,10 +397,13 @@ func (d *DB) ProfileByID(id int64) (*LLMProfile, error) {
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
-	if err == nil {
-		d.openAndMigrateProfileKey(&p)
+	if err != nil {
+		return nil, err
 	}
-	return &p, err
+	if err := d.openAndMigrateProfileKey(&p); err != nil {
+		return nil, err
+	}
+	return &p, nil
 }
 
 // PoolProfiles returns the failover chain in run order, api keys included: the
@@ -395,7 +431,9 @@ ORDER BY is_default DESC, priority DESC, id ASC`)
 		return nil, err
 	}
 	for _, p := range out {
-		d.openAndMigrateProfileKey(p)
+		if err := d.openAndMigrateProfileKey(p); err != nil {
+			return nil, err
+		}
 	}
 	return out, nil
 }
@@ -1145,39 +1183,80 @@ type MCPServer struct {
 	Quarantined     bool            `json:"quarantined"`
 }
 
-func openMCPEnvMap(raw json.RawMessage) (plainRaw json.RawMessage, sealedRaw json.RawMessage, needsMigrate bool) {
-	if len(raw) == 0 {
-		return json.RawMessage(`{}`), json.RawMessage(`{}`), false
-	}
-	var m map[string]string
-	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
-		return raw, nil, false
-	}
-	plainMap := make(map[string]string, len(m))
-	sealedMap := make(map[string]string, len(m))
-	for k, v := range m {
-		p, mig, derr := OpenSecret(v)
-		if derr == nil {
-			plainMap[k] = p
-			if p != "" {
-				config.RegisterSecret(p)
+func openMCPEnvValue(v any) (plain any, sealed any, needsMigrate bool, err error) {
+	switch tv := v.(type) {
+	case string:
+		p, mig, derr := OpenSecret(tv)
+		if derr != nil {
+			if strings.HasPrefix(tv, vaultCipherPrefix) {
+				return nil, nil, false, fmt.Errorf("decrypt mcp env secret: %w", derr)
+			}
+			return tv, tv, false, nil
+		}
+		if p != "" {
+			config.RegisterSecret(p)
+		}
+		s := tv
+		if enc, serr := SealSecret(p); serr == nil {
+			s = enc
+		}
+		return p, s, mig, nil
+	case map[string]any:
+		pm := make(map[string]any, len(tv))
+		sm := make(map[string]any, len(tv))
+		for k, child := range tv {
+			p, s, mig, cerr := openMCPEnvValue(child)
+			if cerr != nil {
+				return nil, nil, false, fmt.Errorf("key %q: %w", k, cerr)
 			}
 			if mig {
 				needsMigrate = true
 			}
-			if s, serr := SealSecret(p); serr == nil {
-				sealedMap[k] = s
-			} else {
-				sealedMap[k] = v
-			}
-		} else {
-			plainMap[k] = v
-			sealedMap[k] = v
+			pm[k] = p
+			sm[k] = s
 		}
+		return pm, sm, needsMigrate, nil
+	case []any:
+		ps := make([]any, len(tv))
+		ss := make([]any, len(tv))
+		for i, child := range tv {
+			p, s, mig, cerr := openMCPEnvValue(child)
+			if cerr != nil {
+				return nil, nil, false, cerr
+			}
+			if mig {
+				needsMigrate = true
+			}
+			ps[i] = p
+			ss[i] = s
+		}
+		return ps, ss, needsMigrate, nil
+	default:
+		return v, v, false, nil
 	}
-	pb, _ := json.Marshal(plainMap)
-	sb, _ := json.Marshal(sealedMap)
-	return pb, sb, needsMigrate
+}
+
+func openMCPEnvMap(raw json.RawMessage) (plainRaw json.RawMessage, sealedRaw json.RawMessage, needsMigrate bool, err error) {
+	if len(raw) == 0 {
+		return json.RawMessage(`{}`), json.RawMessage(`{}`), false, nil
+	}
+	var m map[string]any
+	if uerr := json.Unmarshal(raw, &m); uerr != nil || m == nil {
+		return raw, nil, false, nil
+	}
+	pm, sm, mig, verr := openMCPEnvValue(m)
+	if verr != nil {
+		return nil, nil, false, verr
+	}
+	pb, merr := json.Marshal(pm)
+	if merr != nil {
+		return nil, nil, false, merr
+	}
+	sb, serr := json.Marshal(sm)
+	if serr != nil {
+		return nil, nil, false, serr
+	}
+	return pb, sb, mig, nil
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {
@@ -1204,7 +1283,11 @@ FROM mcp_servers ORDER BY id`)
 			rows.Close()
 			return nil, err
 		}
-		plainEnv, sealedEnv, mig := openMCPEnvMap(json.RawMessage(env))
+		plainEnv, sealedEnv, mig, oerr := openMCPEnvMap(json.RawMessage(env))
+		if oerr != nil {
+			rows.Close()
+			return nil, fmt.Errorf("mcp server %d env: %w", m.ID, oerr)
+		}
 		if mig && len(sealedEnv) > 0 {
 			migrateIDs = append(migrateIDs, m.ID)
 			migrateEnvs = append(migrateEnvs, sealedEnv)
@@ -1233,9 +1316,26 @@ FROM mcp_servers ORDER BY id`)
 	for i, id := range migrateIDs {
 		_, _ = d.Exec(`UPDATE mcp_servers SET env=$1 WHERE id=$2`, string(migrateEnvs[i]), id)
 	}
-	// Attach each server's cached tool names (best-effort; empty until discovered).
-	for _, m := range out {
-		m.Tools, _ = d.MCPToolNames(m.ID)
+	if len(out) > 0 {
+		ids := make([]int64, len(out))
+		byID := make(map[int64]*MCPServer, len(out))
+		for i, m := range out {
+			ids[i] = m.ID
+			byID[m.ID] = m
+		}
+		trows, terr := d.Query(`SELECT server_id, tool_name FROM mcp_tools_cache WHERE server_id = ANY($1::bigint[]) ORDER BY server_id, tool_name`, ids)
+		if terr == nil {
+			for trows.Next() {
+				var sid int64
+				var toolName string
+				if serr := trows.Scan(&sid, &toolName); serr == nil {
+					if m := byID[sid]; m != nil {
+						m.Tools = append(m.Tools, toolName)
+					}
+				}
+			}
+			_ = trows.Close()
+		}
 	}
 	return out, nil
 }
@@ -1333,44 +1433,95 @@ func (d *DB) SetMCPQuarantined(serverID int64, quarantined bool) error {
 	return err
 }
 
-func (d *DB) sealMCPEnvForSave(serverID int64, raw json.RawMessage) (string, error) {
-	if len(raw) == 0 {
-		return "{}", nil
-	}
-	var incoming map[string]string
-	if err := json.Unmarshal(raw, &incoming); err != nil || incoming == nil {
-		return string(raw), nil
-	}
-	var existingPlain map[string]string
-	if serverID > 0 {
-		var existingRaw []byte
-		if err := d.QueryRow(`SELECT env FROM mcp_servers WHERE id=$1`, serverID).Scan(&existingRaw); err == nil && len(existingRaw) > 0 {
-			pRaw, _, _ := openMCPEnvMap(json.RawMessage(existingRaw))
-			_ = json.Unmarshal(pRaw, &existingPlain)
-		}
-	}
-	sealed := make(map[string]string, len(incoming))
-	for k, v := range incoming {
-		val := v
-		if IsMaskedPlaceholder(val) && existingPlain != nil {
-			if prev, ok := existingPlain[k]; ok {
+func sealMCPEnvValue(path string, v, existing any) (any, error) {
+	switch tv := v.(type) {
+	case string:
+		val := tv
+		if IsMaskedPlaceholder(val) {
+			if prev, ok := existing.(string); ok {
 				val = prev
 			}
 		}
 		if plain, _, derr := OpenSecret(val); derr == nil && !strings.HasPrefix(val, vaultCipherPrefix) {
 			val = plain
+		} else if derr != nil && strings.HasPrefix(val, vaultCipherPrefix) {
+			return nil, fmt.Errorf("decrypt mcp env %s: %w", path, derr)
 		}
 		if val != "" {
 			config.RegisterSecret(val)
 			enc, err := SealSecret(val)
 			if err != nil {
-				return "", fmt.Errorf("seal mcp env %q: %w", k, err)
+				return nil, fmt.Errorf("seal mcp env %s: %w", path, err)
 			}
 			val = enc
 		}
-		sealed[k] = val
+		return val, nil
+	case map[string]any:
+		exMap, _ := existing.(map[string]any)
+		out := make(map[string]any, len(tv))
+		for k, child := range tv {
+			var exChild any
+			if exMap != nil {
+				exChild = exMap[k]
+			}
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
+			}
+			s, err := sealMCPEnvValue(childPath, child, exChild)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = s
+		}
+		return out, nil
+	case []any:
+		exSlice, _ := existing.([]any)
+		out := make([]any, len(tv))
+		for i, child := range tv {
+			var exChild any
+			if i < len(exSlice) {
+				exChild = exSlice[i]
+			}
+			s, err := sealMCPEnvValue(fmt.Sprintf("%s[%d]", path, i), child, exChild)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = s
+		}
+		return out, nil
+	default:
+		return v, nil
 	}
-	b, _ := json.Marshal(sealed)
+}
+
+func (d *DB) sealMCPEnvForSave(serverID int64, raw json.RawMessage) (string, error) {
+	if len(raw) == 0 {
+		return "{}", nil
+	}
+	var incoming map[string]any
+	if err := json.Unmarshal(raw, &incoming); err != nil || incoming == nil {
+		return string(raw), nil
+	}
+	var existingPlain map[string]any
+	if serverID > 0 {
+		var existingRaw []byte
+		if err := d.QueryRow(`SELECT env FROM mcp_servers WHERE id=$1`, serverID).Scan(&existingRaw); err == nil && len(existingRaw) > 0 {
+			pRaw, _, _, oerr := openMCPEnvMap(json.RawMessage(existingRaw))
+			if oerr != nil {
+				return "", fmt.Errorf("existing mcp env: %w", oerr)
+			}
+			_ = json.Unmarshal(pRaw, &existingPlain)
+		}
+	}
+	sealed, err := sealMCPEnvValue("", incoming, existingPlain)
+	if err != nil {
+		return "", err
+	}
+	b, err := json.Marshal(sealed)
+	if err != nil {
+		return "", err
+	}
 	return string(b), nil
 }
 
@@ -1412,21 +1563,65 @@ func (d *DB) DeleteMCP(id int64) error {
 // ---------- Skill visibility (agent × skill_name) ----------
 
 // AgentSkillNames returns the skill directory names visible to an agent.
+// Custom worker variants (key "worker_*") inherit enabled skills from "worker"
+// unless explicitly overridden on the agent row itself.
 func (d *DB) AgentSkillNames(agentID int64) ([]string, error) {
-	rows, err := d.Query(`SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name`, agentID)
+	var agentKey string
+	if err := d.QueryRow(`SELECT key FROM agents WHERE id=$1`, agentID).Scan(&agentKey); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	rows, err := d.Query(`SELECT skill_name, enabled FROM agent_skill_visibility WHERE agent_id=$1`, agentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []string
+	own := map[string]bool{}
 	for rows.Next() {
 		var name string
-		if err := rows.Scan(&name); err != nil {
+		var enabled bool
+		if err := rows.Scan(&name, &enabled); err != nil {
 			return nil, err
 		}
+		own[name] = enabled
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	effective := map[string]struct{}{}
+	for name, enabled := range own {
+		if enabled {
+			effective[name] = struct{}{}
+		}
+	}
+	if strings.HasPrefix(agentKey, "worker_") {
+		wrows, werr := d.Query(`SELECT v.skill_name FROM agent_skill_visibility v JOIN agents a ON a.id=v.agent_id WHERE a.key='worker' AND v.enabled`)
+		if werr != nil {
+			return nil, werr
+		}
+		defer wrows.Close()
+		for wrows.Next() {
+			var name string
+			if serr := wrows.Scan(&name); serr != nil {
+				return nil, serr
+			}
+			if _, overridden := own[name]; !overridden {
+				effective[name] = struct{}{}
+			}
+		}
+		if err := wrows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	out := make([]string, 0, len(effective))
+	for name := range effective {
 		out = append(out, name)
 	}
-	return out, rows.Err()
+	sort.Strings(out)
+	return out, nil
 }
 
 // SkillAgents returns the agent IDs that can see a skill.
@@ -1467,10 +1662,25 @@ ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, name); e
 }
 
 // ToggleSkillVisibility sets one (agent, skill_name) visibility on/off.
+// When turning off a skill inherited from "worker" on a "worker_*" agent, store
+// enabled=false so AgentSkillNames suppresses the inherited default.
 func (d *DB) ToggleSkillVisibility(agentID int64, skillName string, on bool) error {
 	if on {
 		_, err := d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,true)
 ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=true`, agentID, skillName)
+		return err
+	}
+	var suppressInherited bool
+	if err := d.QueryRow(`
+SELECT EXISTS(
+  SELECT 1
+  FROM agents cur
+  JOIN agents base ON base.key='worker'
+  JOIN agent_skill_visibility v ON v.agent_id=base.id AND v.skill_name=$2 AND v.enabled
+  WHERE cur.id=$1 AND cur.key LIKE 'worker\_%' ESCAPE '\'
+)`, agentID, skillName).Scan(&suppressInherited); err == nil && suppressInherited {
+		_, err := d.Exec(`INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES ($1,$2,false)
+ON CONFLICT (agent_id,skill_name) DO UPDATE SET enabled=false`, agentID, skillName)
 		return err
 	}
 	_, err := d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name=$2`, agentID, skillName)
@@ -1532,9 +1742,6 @@ func (d *DB) SetAgentMCPToolVisibility(agentID, serverID int64, toolNames []stri
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2`, agentID, serverID); err != nil {
-		return err
-	}
 	seen := map[string]bool{}
 	var cleaned []string
 	for _, t := range toolNames {
@@ -1546,9 +1753,13 @@ func (d *DB) SetAgentMCPToolVisibility(agentID, serverID int64, toolNames []stri
 		cleaned = append(cleaned, t)
 	}
 	if len(cleaned) == 0 {
-		// Re-grant whole-server row if explicitly reset with empty slice? Only insert per-tool rows;
-		// caller toggles whole server via ToggleVisibility/SetAgentVisibilityKind.
+		if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2 AND mcp_tool_name <> ''`, agentID, serverID); err != nil {
+			return err
+		}
 		return tx.Commit()
+	}
+	if _, err := tx.Exec(`DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp' AND resource_id=$2`, agentID, serverID); err != nil {
+		return err
 	}
 	for _, tn := range cleaned {
 		if _, err := tx.Exec(`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,mcp_tool_name,enabled) VALUES ($1,'mcp',$2,$3,true)

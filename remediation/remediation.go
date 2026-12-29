@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -115,29 +116,55 @@ func (e *RemediationEngine) TxManager() *TransactionManager {
 	return e.txMgr
 }
 
-// resolveSkillScript locates a script path either from current directory, parent directory, or /app container path.
+// resolveSkillScript locates a script path from ARTEX_SKILL_DIR / config.SkillDir(),
+// current directory, parent directory, ARTEX_SKILLS_PATH, or /app container path.
 func resolveSkillScript(parts ...string) string {
-	p := filepath.Join(parts...)
-	if _, err := os.Stat(p); err == nil {
-		return p
-	}
-	parentP := filepath.Join(append([]string{".."}, parts...)...)
-	if _, err := os.Stat(parentP); err == nil {
-		return parentP
-	}
-	appP := filepath.Join(append([]string{"/app"}, parts...)...)
-	if _, err := os.Stat(appP); err == nil {
-		return appP
-	}
-	if envPath := os.Getenv("ARTEX_SKILLS_PATH"); envPath != "" {
+	var candidates []string
+	if envDir := strings.TrimSpace(os.Getenv("ARTEX_SKILL_DIR")); envDir != "" {
 		if len(parts) > 1 && parts[0] == "skills" {
-			customP := filepath.Join(append([]string{envPath}, parts[1:]...)...)
-			if _, err := os.Stat(customP); err == nil {
-				return customP
-			}
+			candidates = append(candidates, filepath.Join(append([]string{envDir}, parts[1:]...)...))
+		} else {
+			candidates = append(candidates, filepath.Join(append([]string{envDir}, parts...)...))
 		}
 	}
-	return p
+	candidates = append(candidates,
+		filepath.Join(parts...),
+		filepath.Join(append([]string{".."}, parts...)...),
+	)
+	if skillDir := strings.TrimSpace(config.SkillDir()); skillDir != "" {
+		if len(parts) > 1 && parts[0] == "skills" {
+			candidates = append(candidates, filepath.Join(append([]string{skillDir}, parts[1:]...)...))
+		} else {
+			candidates = append(candidates, filepath.Join(append([]string{skillDir}, parts...)...))
+		}
+	}
+	if envPath := strings.TrimSpace(os.Getenv("ARTEX_SKILLS_PATH")); envPath != "" {
+		if len(parts) > 1 && parts[0] == "skills" {
+			candidates = append(candidates, filepath.Join(append([]string{envPath}, parts[1:]...)...))
+		}
+	}
+	candidates = append(candidates, filepath.Join(append([]string{"/app"}, parts...)...))
+
+	for _, cand := range candidates {
+		if _, err := os.Stat(cand); err == nil {
+			if abs, aerr := filepath.Abs(cand); aerr == nil {
+				return abs
+			}
+			return cand
+		}
+	}
+	return filepath.Join(parts...)
+}
+
+func defaultRemediationOutDir() string {
+	snap := config.Snapshot()
+	if v := strings.TrimSpace(snap.Config.Runner.FuzzWorkspaceDir); v != "" {
+		return v
+	}
+	if v := strings.TrimSpace(snap.Config.Runner.TempDir); v != "" {
+		return filepath.Join(v, "fuzz_workspace")
+	}
+	return filepath.Join(os.TempDir(), "artex_work", "fuzz_workspace")
 }
 
 // SynthesizePatch invokes the Python AST patch synthesizer script to generate a minimal surgical diff.
@@ -155,7 +182,7 @@ func (e *RemediationEngine) SynthesizePatch(ctx context.Context, sourceFile stri
 		args = append(args, "--trace-file", traceFile)
 	}
 	if outDir == "" {
-		outDir = filepath.Join(os.TempDir(), "artex_work", "fuzz_workspace")
+		outDir = defaultRemediationOutDir()
 	}
 	args = append(args, "--out-dir", outDir)
 	if apply {
@@ -186,24 +213,34 @@ func (e *RemediationEngine) SynthesizePatch(ctx context.Context, sourceFile stri
 //   - Criterion 1: Runs PoVScript. MUST FAIL (PoV neutralized).
 //   - Atomic commit on success if ApplyToDisk=true, otherwise atomic rollback.
 func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchRequest) (*PatchReceipt, error) {
+	snap := config.Snapshot()
 	unlimited := req.Unlimited && req.MaxRepairIterations == 0
 	maxIterations := req.MaxRepairIterations
-	if unlimited {
-		sc := req.StallCutoff
-		if sc <= 0 {
-			sc = 4
-		}
-		maxIterations = sc * 6
-		if maxIterations < 30 {
-			maxIterations = 30
-		}
-	} else if maxIterations <= 0 {
+	if !unlimited && maxIterations <= 0 {
 		maxIterations = 3
+	}
+	if unlimited {
+		if backstopSec := snap.Config.Agent.MaxUnlimitedPlannerBackstopSec; backstopSec > 0 {
+			if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, time.Duration(backstopSec)*time.Second)
+				defer cancel()
+			}
+		}
+	}
+
+	sandboxTimeout := 45 * time.Second
+	if snap.Config.Sandbox.RunTimeoutSec > 0 {
+		sandboxTimeout = time.Duration(snap.Config.Sandbox.RunTimeoutSec) * time.Second
+	}
+	povTimeoutSec := 10
+	if snap.Config.Agent.PythonExecTimeoutSec > 0 {
+		povTimeoutSec = snap.Config.Agent.PythonExecTimeoutSec
 	}
 
 	outDir := req.OutDir
 	if outDir == "" {
-		outDir = filepath.Join(os.TempDir(), "artex_work", "fuzz_workspace")
+		outDir = defaultRemediationOutDir()
 	}
 
 	receipt := &PatchReceipt{
@@ -236,6 +273,10 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 	var lastRepairFeedback string
 	prevDiagDiffHash := ""
 	dupDiagDiffStreak := 0
+	stallLimit := req.StallCutoff
+	if stallLimit <= 0 {
+		stallLimit = 2
+	}
 	shouldAbortUnlimitedStall := func(feedback, diff string) bool {
 		if !unlimited {
 			return false
@@ -254,14 +295,22 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			prevDiagDiffHash = sig
 			dupDiagDiffStreak = 0
 		}
-		return dupDiagDiffStreak >= 1
+		return dupDiagDiffStreak >= stallLimit-1
 	}
-	for iter := 1; iter <= maxIterations; iter++ {
+	shouldStopOnFailure := func(iter int, feedback, diff string) bool {
+		return (!unlimited && iter >= maxIterations) || shouldAbortUnlimitedStall(feedback, diff)
+	}
+	for iter := 1; unlimited || iter <= maxIterations; iter++ {
+		if err := ctx.Err(); err != nil {
+			receipt.DualVerified = false
+			return receipt, err
+		}
 		receipt.IterationsUsed = iter
 		receipt.PoVNeutralized = false
 		receipt.DualVerified = false
 
 		iterTraceFile := traceFile
+		var iterFeedbackTemp string
 		if lastRepairFeedback != "" {
 			if fbTmp, fbErr := os.CreateTemp("", "repair_feedback_*.txt"); fbErr == nil {
 				if traceFile != "" {
@@ -273,13 +322,16 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				_, _ = fbTmp.WriteString("=== PREVIOUS REPAIR ITERATION FAILURE DIAGNOSTICS ===\n")
 				_, _ = fbTmp.WriteString(lastRepairFeedback)
 				_ = fbTmp.Close()
-				iterTraceFile = fbTmp.Name()
-				defer os.Remove(iterTraceFile)
+				iterFeedbackTemp = fbTmp.Name()
+				iterTraceFile = iterFeedbackTemp
 			}
 		}
 
 		// 1. Synthesize candidate patch (with LLM repair fallback on failed retry iterations or empty structural diff)
 		patchRes, err := e.SynthesizePatch(ctx, req.SourceFile, req.FaultLine, req.VulnClass, iterTraceFile, outDir, false)
+		if iterFeedbackTemp != "" {
+			_ = os.Remove(iterFeedbackTemp)
+		}
 		if err != nil && e.llmRepairHook == nil {
 			return nil, fmt.Errorf("patch synthesis iteration %d failed: %w", iter, err)
 		}
@@ -307,7 +359,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		patchDiff = normalizeDiffPathForRoot(patchDiff, projDir, req.SourceFile)
 		if strings.TrimSpace(patchDiff) == "" {
 			lastRepairFeedback = fmt.Sprintf("EMPTY_PATCH_DIFF (iter %d): patch synthesizer produced an empty/no-op unified diff. Generate a non-empty unified diff fixing the root cause.", iter)
-			if iter == maxIterations || shouldAbortUnlimitedStall(lastRepairFeedback, patchDiff) {
+			if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 				receipt.DualVerified = false
 				return receipt, nil
 			}
@@ -329,7 +381,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		if err != nil || stageRes == nil || (stageRes.HunksApplied == 0 && len(stageRes.FilesTouched) == 0) {
 			_ = e.TxManager().RollbackTransaction(tx.ID)
 			lastRepairFeedback = fmt.Sprintf("PATCH_STAGE_FAILURE (iter %d):\n%v\nEnsure unified diff headers match exact existing file paths and modify target code.", iter, err)
-			if iter == maxIterations || shouldAbortUnlimitedStall(lastRepairFeedback, patchDiff) {
+			if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 				receipt.DualVerified = false
 				return receipt, nil
 			}
@@ -349,7 +401,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 
 		// 4. Provision Ephemeral Sandbox for Compilation and Testing
 		sbx, err := e.sandboxMgr.CreateSandbox(sandbox.SandboxConfig{
-			Timeout: 45 * time.Second,
+			Timeout: sandboxTimeout,
 		})
 		if err != nil {
 			_ = e.TxManager().RollbackTransaction(tx.ID)
@@ -359,14 +411,9 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 		// Materialize full project directory + staged VFS overlay into the sandbox so
 		// headers, Makefiles, sibling source files, and relative paths all resolve intact.
 		if matErr := tx.VFS.MaterializeToDir(sbx.WorkDir()); matErr != nil {
-			patchedBytes, err := tx.VFS.ReadFile(filepath.Base(req.SourceFile))
-			if err != nil {
-				patchedBytes, err = tx.VFS.ReadFile(req.SourceFile)
-				if err != nil {
-					patchedBytes = origSourceBytes
-				}
-			}
-			_ = sbx.WriteFile(filepath.Base(req.SourceFile), patchedBytes, 0o644)
+			_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+			_ = e.TxManager().RollbackTransaction(tx.ID)
+			return nil, fmt.Errorf("failed to materialize VFS into sandbox: %w", matErr)
 		}
 
 		buildStartedAt := time.Now().Add(-10 * time.Millisecond)
@@ -384,7 +431,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 					receipt.CompilationOutput = err.Error()
 				}
 				lastRepairFeedback = "BUILD_FAILURE:\n" + receipt.CompilationOutput
-				if iter == maxIterations {
+				if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 					receipt.DualVerified = false
 					return receipt, nil
 				}
@@ -408,7 +455,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 					receipt.TestOutput = err.Error()
 				}
 				lastRepairFeedback = "REGRESSION_TEST_FAILURE:\n" + receipt.TestOutput
-				if iter == maxIterations {
+				if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 					receipt.DualVerified = false
 					return receipt, nil
 				}
@@ -432,26 +479,34 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				TargetBinary:      patchedTarget,
 				PoVScript:         req.PoVScript,
 				ExpectedVulnClass: req.VulnClass,
-				TimeoutSec:        10,
+				TimeoutSec:        povTimeoutSec,
 			}
 			povReceipt, err := verifier.Verify(ctx, povReq)
 			if err != nil {
+				receipt.PoVNeutralized = false
 				receipt.PoVOutput = err.Error()
-			} else {
-				receipt.PoVOutput = fmt.Sprintf("PoV ExitCode: %d, Status: %s, Verified: %v", povReceipt.ExitCode, povReceipt.OracleStatus, povReceipt.Verified)
-				if !povReceipt.Verified && povReceipt.OracleStatus == "EXPLOIT_FAILED" {
-					receipt.PoVNeutralized = true
-				} else {
-					receipt.PoVNeutralized = false
-					lastRepairFeedback = fmt.Sprintf("POV_STILL_EXPLOITABLE_OR_UNVERIFIED (%s):\n%s", povReceipt.OracleStatus, receipt.PoVOutput)
-					_ = e.sandboxMgr.DestroySandbox(sbx.ID())
-					_ = e.TxManager().RollbackTransaction(tx.ID)
-					if iter == maxIterations {
-						receipt.DualVerified = false
-						return receipt, nil
-					}
-					continue
+				lastRepairFeedback = "POV_VERIFY_ERROR:\n" + receipt.PoVOutput
+				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+				_ = e.TxManager().RollbackTransaction(tx.ID)
+				if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
+					receipt.DualVerified = false
+					return receipt, nil
 				}
+				continue
+			}
+			receipt.PoVOutput = fmt.Sprintf("PoV ExitCode: %d, Status: %s, Verified: %v", povReceipt.ExitCode, povReceipt.OracleStatus, povReceipt.Verified)
+			if !povReceipt.Verified && povReceipt.OracleStatus == "EXPLOIT_FAILED" {
+				receipt.PoVNeutralized = true
+			} else {
+				receipt.PoVNeutralized = false
+				lastRepairFeedback = fmt.Sprintf("POV_STILL_EXPLOITABLE_OR_UNVERIFIED (%s):\n%s", povReceipt.OracleStatus, receipt.PoVOutput)
+				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
+				_ = e.TxManager().RollbackTransaction(tx.ID)
+				if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
+					receipt.DualVerified = false
+					return receipt, nil
+				}
+				continue
 			}
 		} else {
 			receipt.PoVNeutralized = true
@@ -463,7 +518,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				lastRepairFeedback = "DIFFERENTIAL_FUZZ_ERROR: rebuild produced no patched target artifact in sandbox"
 				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 				_ = e.TxManager().RollbackTransaction(tx.ID)
-				if iter == maxIterations {
+				if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 					receipt.DualVerified = false
 					return receipt, nil
 				}
@@ -492,7 +547,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 					lastRepairFeedback = fmt.Sprintf("DIFFERENTIAL_FUZZ_EXEC_ERROR: %v", derr)
 					_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 					_ = e.TxManager().RollbackTransaction(tx.ID)
-					if iter == maxIterations {
+					if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 						receipt.DualVerified = false
 						return receipt, nil
 					}
@@ -508,7 +563,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 					)
 					_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 					_ = e.TxManager().RollbackTransaction(tx.ID)
-					if iter == maxIterations {
+					if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 						receipt.DualVerified = false
 						return receipt, nil
 					}
@@ -527,7 +582,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				lastRepairFeedback = "BENCHMARK_GATE_ERROR: rebuild produced no patched executable artifact in sandbox"
 				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 				_ = e.TxManager().RollbackTransaction(tx.ID)
-				if iter == maxIterations {
+				if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 					receipt.DualVerified = false
 					return receipt, nil
 				}
@@ -535,7 +590,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			}
 			iters := req.BenchmarkIterations
 			if iters <= 0 {
-				iters = 5
+				iters = DefaultBenchmarkIterations
 			}
 			cpuThr := req.BenchmarkCPUThreshold
 			if cpuThr <= 0 {
@@ -563,7 +618,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				lastRepairFeedback = fmt.Sprintf("BENCHMARK_EXEC_ERROR: %v", berr)
 				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 				_ = e.TxManager().RollbackTransaction(tx.ID)
-				if iter == maxIterations {
+				if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 					receipt.DualVerified = false
 					return receipt, nil
 				}
@@ -579,7 +634,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 				lastRepairFeedback = "BENCHMARK_OVERHEAD_FAILURE:\n" + receipt.BenchmarkOutput
 				_ = e.sandboxMgr.DestroySandbox(sbx.ID())
 				_ = e.TxManager().RollbackTransaction(tx.ID)
-				if iter == maxIterations {
+				if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 					receipt.DualVerified = false
 					return receipt, nil
 				}
@@ -623,7 +678,7 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 			lastRepairFeedback = "BENCHMARK_FAILED_ROLLBACK:\n" + receipt.BenchmarkOutput
 		}
 		_ = e.TxManager().RollbackTransaction(tx.ID)
-		if shouldAbortUnlimitedStall(lastRepairFeedback, patchDiff) {
+		if shouldStopOnFailure(iter, lastRepairFeedback, patchDiff) {
 			receipt.DualVerified = false
 			return receipt, nil
 		}
@@ -631,21 +686,6 @@ func (e *RemediationEngine) VerifyDualCriteria(ctx context.Context, req PatchReq
 
 	receipt.DualVerified = false
 	return receipt, nil
-}
-
-// applyDiffToBuffer parses a unified diff and applies it to a byte buffer using the multi-hunk diff engine.
-func (e *RemediationEngine) applyDiffToBuffer(orig []byte, diffStr string) ([]byte, error) {
-	ud, err := ParseUnifiedDiff(diffStr)
-	if err != nil || len(ud.Patches) == 0 {
-		return orig, err
-	}
-
-	// Apply first matching patch
-	res, err := ApplyPatch(orig, ud.Patches[0], 3)
-	if err != nil {
-		return orig, err
-	}
-	return res.PatchedBytes, nil
 }
 
 // isCompiledExecutableArtifact verifies that path points to a regular compiled

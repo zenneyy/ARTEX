@@ -316,23 +316,21 @@ ORDER BY id LIMIT 1 FOR UPDATE`, in.TaskID, fp).Scan(&id)
 	if len(strong) == 0 {
 		return 0, nil
 	}
-	args := []any{in.TaskID}
-	ph := make([]string, 0, len(strong))
-	for _, k := range strong {
-		args = append(args, k.Key)
-		ph = append(ph, fmt.Sprintf("$%d", len(args)))
-	}
 	q := `SELECT f.id, f.created_at,
-       MIN(CASE fk.kind WHEN 'root' THEN 1 WHEN 'cve' THEN 2 WHEN 'param' THEN 3 WHEN 'endpoint' THEN 4 WHEN 'legacy' THEN 5 ELSE 99 END) AS prio
+       MIN(CASE fk.kind WHEN 'root' THEN 1 WHEN 'cve' THEN 2 WHEN 'idem' THEN 3 WHEN 'legacy' THEN 5 ELSE 99 END) AS prio
 FROM finding_keys fk
 JOIN findings f ON f.id=fk.finding_id
 WHERE f.task_id=$1 AND f.status IN ('pending','in_progress','confirmed')
-  AND fk.kind NOT IN ('endpoint','param')
-  AND fk.dedup_key IN (` + strings.Join(ph, ",") + `)
+  AND fk.kind IN ('root','cve','idem','legacy')
+  AND fk.dedup_key = ANY($2)
 GROUP BY f.id, f.created_at
 ORDER BY prio, f.created_at, f.id
 LIMIT 10`
-	rows, err := tx.Query(q, args...)
+	keyVals := make([]string, 0, len(strong))
+	for _, k := range strong {
+		keyVals = append(keyVals, k.Key)
+	}
+	rows, err := tx.Query(q, in.TaskID, keyVals)
 	if err != nil {
 		return 0, err
 	}
@@ -492,6 +490,8 @@ func appendEvidenceToFindingNodeTx(tx *sql.Tx, nodeID int64, appendix, severity 
 	if nodeID <= 0 {
 		return nil
 	}
+	appendix = utf8Clean(appendix)
+	severity = utf8Clean(severity)
 	if _, err := tx.Exec(`UPDATE exploration_nodes
   SET payload = jsonb_set(
         jsonb_set(payload,'{severity}',to_jsonb($2::text),true),
@@ -722,10 +722,11 @@ LIMIT 10`, findingID)
 
 // FindingUpdates 返回漏洞更新记录（倒序）。
 func (d *DB) FindingUpdates(ctx context.Context, findingID int64) ([]map[string]any, error) {
+	limit := resolveQueryLimit(0, 200, 0)
 	rows, err := d.QueryContext(ctx, `SELECT id, kind, COALESCE(source_id,0), worker, COALESCE(intent_id,0),
 COALESCE(summary,''), COALESCE(evidence,''), COALESCE(report,''), COALESCE(asset_ids::text,'[]'),
 COALESCE(traffic_ids::text,'[]'), created_at
-FROM finding_updates WHERE finding_id=$1 ORDER BY id DESC LIMIT 200`, findingID)
+FROM finding_updates WHERE finding_id=$1 ORDER BY id DESC LIMIT $2`, findingID, limit)
 	if err != nil {
 		return nil, err
 	}

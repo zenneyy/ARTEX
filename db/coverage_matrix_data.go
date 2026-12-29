@@ -87,16 +87,21 @@ JOIN exploration_nodes n ON n.id=ea.node_id
 JOIN context_tasks ctx ON ctx.exploration_id=n.exploration_id
 WHERE n.kind='intent' AND n.state <> 'deleted'`, taskID)
 	if err != nil {
-		return out, nil // anchors are optional; return nodes without them
+		return nil, err
 	}
 	for arows.Next() {
 		var nodeID, assetID int64
 		if err := arows.Scan(&nodeID, &assetID); err != nil {
-			break
+			arows.Close()
+			return nil, err
 		}
 		if r := byID[nodeID]; r != nil {
 			r.AssetIDs = append(r.AssetIDs, assetID)
 		}
+	}
+	if err := arows.Err(); err != nil {
+		arows.Close()
+		return nil, err
 	}
 	arows.Close()
 	// Yields
@@ -106,19 +111,25 @@ FROM exploration_edges e
 JOIN context_tasks ctx ON ctx.exploration_id=e.exploration_id
 WHERE e.rel='yields'
 GROUP BY e.src_id`, taskID)
-	if err == nil {
-		for yrows.Next() {
-			var nodeID int64
-			var n int
-			if err := yrows.Scan(&nodeID, &n); err != nil {
-				break
-			}
-			if r := byID[nodeID]; r != nil {
-				r.Yields = n
-			}
-		}
-		yrows.Close()
+	if err != nil {
+		return nil, err
 	}
+	for yrows.Next() {
+		var nodeID int64
+		var n int
+		if err := yrows.Scan(&nodeID, &n); err != nil {
+			yrows.Close()
+			return nil, err
+		}
+		if r := byID[nodeID]; r != nil {
+			r.Yields = n
+		}
+	}
+	if err := yrows.Err(); err != nil {
+		yrows.Close()
+		return nil, err
+	}
+	yrows.Close()
 	return out, nil
 }
 

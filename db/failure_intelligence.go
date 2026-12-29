@@ -63,29 +63,30 @@ func (s *FailureIntelligenceStore) UpsertRecord(ctx context.Context, rec Failure
 	if rec.TaskID <= 0 {
 		return errors.New("task_id is required")
 	}
-	host := strings.ToLower(strings.TrimSpace(rec.Host))
-	waf := strings.ToLower(strings.TrimSpace(rec.WAFVendor))
-	ep := strings.TrimSpace(rec.EndpointPattern)
-	tool := strings.TrimSpace(rec.ToolName)
-	cls := strings.TrimSpace(rec.FailureClass)
+	host := strings.ToLower(strings.TrimSpace(utf8Clean(rec.Host)))
+	waf := strings.ToLower(strings.TrimSpace(utf8Clean(rec.WAFVendor)))
+	ep := strings.TrimSpace(utf8Clean(rec.EndpointPattern))
+	tool := strings.TrimSpace(utf8Clean(rec.ToolName))
+	cls := strings.TrimSpace(utf8Clean(rec.FailureClass))
+	directive := utf8Clean(rec.LastDirective)
 
-	if len(rec.FailedTechniques) > 64 {
-		rec.FailedTechniques = rec.FailedTechniques[len(rec.FailedTechniques)-64:]
+	maxTechs := resolveQueryLimit(0, 64, 0)
+	if len(rec.FailedTechniques) > maxTechs {
+		rec.FailedTechniques = rec.FailedTechniques[len(rec.FailedTechniques)-maxTechs:]
 	}
 	failedJSON, _ := json.Marshal(rec.FailedTechniques)
 	if len(rec.FailedTechniques) == 0 {
 		failedJSON = []byte("[]")
+	} else {
+		failedJSON = jsonbClean(failedJSON)
 	}
 	winJSON := []byte("{}")
 	if rec.WinningBypass != nil {
 		if b, err := json.Marshal(rec.WinningBypass); err == nil && len(b) > 0 {
-			winJSON = b
+			winJSON = jsonbClean(b)
 		}
 	}
-	errSample := rec.LastErrorSample
-	if len(errSample) > 512 {
-		errSample = errSample[:512]
-	}
+	errSample := utf8Clean(clipRunes(rec.LastErrorSample, 512))
 
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO task_failure_intelligence (
@@ -107,7 +108,7 @@ ON CONFLICT (task_id, host, waf_vendor, endpoint_pattern, tool_name, failure_cla
 	updated_at         = now()`,
 		rec.TaskID, host, waf, ep, tool, cls,
 		rec.Attempts, rec.ConsecutiveBlocks, string(failedJSON), string(winJSON),
-		rec.LastDirective, errSample, rec.Confidence,
+		directive, errSample, rec.Confidence,
 	)
 	return err
 }
@@ -117,6 +118,7 @@ func (s *FailureIntelligenceStore) ListByTask(ctx context.Context, taskID int64)
 	if s == nil || s.db == nil || taskID <= 0 {
 		return nil, nil
 	}
+	listLimit := resolveQueryLimit(0, 500, 0)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, task_id, host, waf_vendor, endpoint_pattern, tool_name, failure_class,
        attempts, consecutive_blocks, failed_techniques, winning_bypass,
@@ -124,7 +126,7 @@ SELECT id, task_id, host, waf_vendor, endpoint_pattern, tool_name, failure_class
 FROM task_failure_intelligence
 WHERE task_id = $1
 ORDER BY confidence DESC, updated_at DESC
-LIMIT 500`, taskID)
+LIMIT $2`, taskID, listLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -166,9 +168,7 @@ func (s *FailureIntelligenceStore) ListByHostOrWAF(ctx context.Context, host, wa
 	if host == "" && wafVendor == "" {
 		return nil, nil
 	}
-	if limit <= 0 || limit > 200 {
-		limit = 64
-	}
+	limit = resolveQueryLimit(limit, 64, 0)
 	rows, err := s.db.QueryContext(ctx, `
 SELECT id, task_id, host, waf_vendor, endpoint_pattern, tool_name, failure_class,
        attempts, consecutive_blocks, failed_techniques, winning_bypass,

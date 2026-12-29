@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"strings"
 )
 
 // TaskInterceptRuleInput is one task-level rule supplied at task creation.
@@ -63,32 +64,55 @@ func (s *AssetStore) TaskInterceptRulesSplit(taskID int64) (block, allow []Asset
 	return block, allow, nil
 }
 
-func normalizeRuleAction(action string) string {
-	if action == "allow" {
-		return "allow"
+func normalizeTaskInterceptRule(action, kind, pattern, note string) (string, string, string, string, error) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "" {
+		act = "block"
 	}
-	return "block"
+	if act != "block" && act != "allow" {
+		return "", "", "", "", fmt.Errorf("invalid intercept rule action %q (want block or allow)", action)
+	}
+	k := strings.ToLower(strings.TrimSpace(kind))
+	switch k {
+	case "exact_domain", "exact_ip", "exact_url", "fuzzy_domain", "fuzzy_ip", "fuzzy_url", "cidr":
+	default:
+		return "", "", "", "", fmt.Errorf("invalid intercept rule kind %q", kind)
+	}
+	p := utf8Clean(strings.TrimSpace(pattern))
+	if p == "" {
+		return "", "", "", "", fmt.Errorf("intercept rule pattern is required")
+	}
+	n := utf8Clean(strings.TrimSpace(note))
+	return act, k, p, n, nil
 }
 
 // CreateTaskInterceptRule inserts a rule under a task.
 func (s *AssetStore) CreateTaskInterceptRule(taskID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
+	act, k, p, n, err := normalizeTaskInterceptRule(action, kind, pattern, note)
+	if err != nil {
+		return AssetInterceptRule{}, err
+	}
 	row := s.db.QueryRow(`
 INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
 VALUES ($1,$2,$3,$4,$5,$6)
 RETURNING `+taskInterceptRuleCols,
-		taskID, enabled, normalizeRuleAction(action), kind, pattern, note)
+		taskID, enabled, act, k, p, n)
 	return scanTaskInterceptRule(row)
 }
 
 // UpdateTaskInterceptRule replaces the editable fields of a task's rule (scoped
 // by task_id so a rule can only be edited through its owning task).
 func (s *AssetStore) UpdateTaskInterceptRule(taskID, ruleID int64, action, kind, pattern, note string, enabled bool) (AssetInterceptRule, error) {
+	act, k, p, n, err := normalizeTaskInterceptRule(action, kind, pattern, note)
+	if err != nil {
+		return AssetInterceptRule{}, err
+	}
 	row := s.db.QueryRow(`
 UPDATE task_intercept_rules
    SET enabled=$3, action=$4, kind=$5, pattern=$6, note=$7
 WHERE id=$1 AND task_id=$2
 RETURNING `+taskInterceptRuleCols,
-		ruleID, taskID, enabled, normalizeRuleAction(action), kind, pattern, note)
+		ruleID, taskID, enabled, act, k, p, n)
 	return scanTaskInterceptRule(row)
 }
 
@@ -104,17 +128,29 @@ func (s *AssetStore) DeleteTaskInterceptRule(taskID, ruleID int64) (bool, error)
 
 // ToggleTaskInterceptRule flips the enabled state of a task's rule.
 func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool) error {
-	_, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
-	return err
+	res, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // insertTaskInterceptRules inserts task-level rules within the task-creation
 // transaction (mirrors insertTaskCompanies).
 func insertTaskInterceptRules(tx *sql.Tx, taskID int64, rules []TaskInterceptRuleInput) error {
 	for _, r := range rules {
+		act, k, p, n, err := normalizeTaskInterceptRule(r.Action, r.Kind, r.Pattern, r.Note)
+		if err != nil {
+			return fmt.Errorf("insert task intercept rule %q: %w", r.Pattern, err)
+		}
 		if _, err := tx.Exec(`
 INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
-VALUES ($1,$2,$3,$4,$5,$6)`, taskID, r.Enabled, normalizeRuleAction(r.Action), r.Kind, r.Pattern, r.Note); err != nil {
+VALUES ($1,$2,$3,$4,$5,$6)`, taskID, r.Enabled, act, k, p, n); err != nil {
 			return fmt.Errorf("insert task intercept rule %q: %w", r.Pattern, err)
 		}
 	}

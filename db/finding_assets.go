@@ -38,10 +38,12 @@ type FindingAssetNode struct {
 	// (一个发现挂多个资产时,只在共同祖先上计一次)。
 	Self        int       `json:"self"`
 	Total       int       `json:"total"`
+	Exceptional int       `json:"exceptional"`
 	Critical    int       `json:"critical"`
 	High        int       `json:"high"`
 	Medium      int       `json:"medium"`
 	Low         int       `json:"low"`
+	Info        int       `json:"info"`
 	LastFoundAt time.Time `json:"last_found_at"`
 }
 
@@ -127,10 +129,21 @@ type findingAssetHit struct {
 	assetIDs []int64
 }
 
+func (d *DB) resolveFindingAssetTreeLimit() int {
+	if d != nil {
+		if raw, ok, err := d.GetSetting("finding_asset_tree_max_nodes"); err == nil && ok {
+			if n, nerr := strconv.Atoi(strings.TrimSpace(raw)); nerr == nil && n > 0 {
+				return n
+			}
+		}
+	}
+	return findingAssetTreeMaxNodes
+}
+
 // BuildFindingAssetTree 按当前筛选构建资产树。AssetScope 自身不参与(否则树会随
 // 选中节点塌缩成一条链)。
 func (d *DB) BuildFindingAssetTree(f FindingFilter) (*FindingAssetTree, error) {
-	return d.buildFindingAssetTree(f, findingAssetTreeMaxNodes)
+	return d.buildFindingAssetTree(f, d.resolveFindingAssetTreeLimit())
 }
 
 // buildFindingAssetTree 是带节点上限的内部实现。maxNodes<=0 表示不截断——解析
@@ -230,6 +243,8 @@ func countFinding(n *FindingAssetNode, h findingAssetHit) {
 	}
 	n.Total++
 	switch h.severity {
+	case "exceptional":
+		n.Exceptional++
 	case "critical":
 		n.Critical++
 	case "high":
@@ -238,6 +253,8 @@ func countFinding(n *FindingAssetNode, h findingAssetHit) {
 		n.Medium++
 	case "low":
 		n.Low++
+	case "info":
+		n.Info++
 	}
 	if h.ts.After(n.LastFoundAt) {
 		n.LastFoundAt = h.ts

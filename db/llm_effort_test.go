@@ -3,26 +3,27 @@
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestValidReasoningEffort(t *testing.T) {
-	for _, v := range []string{"low", "medium", "high", "xhigh", "max"} {
+	for _, v := range []string{"low", "medium", "high", "xhigh", "max", "minimal", "ultra", "none"} {
 		if !ValidReasoningEffort(v) {
 			t.Fatalf("%q must be valid", v)
 		}
 	}
-	for _, v := range []string{"", "LOW", "none", "ultra"} {
+	for _, v := range []string{"", "   ", "high effort", "high\teffort", strings.Repeat("a", 33)} {
 		if ValidReasoningEffort(v) {
 			t.Fatalf("%q must be rejected", v)
 		}
 	}
 }
 
-// TestEffortOverrideCheckConstraint proves the database itself rejects an
-// unknown effort value, so a direct SQL edit cannot inject a level the runtime
-// does not understand.
+// TestEffortOverrideCheckConstraint verifies the database CHECK constraint accepts
+// arbitrary single-token efforts (1..32 chars, no whitespace) and rejects blank or
+// whitespace-containing strings.
 func TestEffortOverrideCheckConstraint(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
@@ -40,8 +41,11 @@ func TestEffortOverrideCheckConstraint(t *testing.T) {
 		t.Fatalf("create profile: %v", err)
 	}
 	t.Cleanup(func() { _ = d.DeleteProfile(profileID) })
-	if _, err := d.Exec(`INSERT INTO agent_profile_effort_overrides(agent_key, profile_id, reasoning_effort) VALUES ($1,$2,'ultra')`, agentKey, profileID); err == nil {
-		t.Fatal("invalid effort must violate the CHECK constraint")
+	if _, err := d.Exec(`INSERT INTO agent_profile_effort_overrides(agent_key, profile_id, reasoning_effort) VALUES ($1,$2,'bad effort')`, agentKey, profileID); err == nil {
+		t.Fatal("effort containing whitespace must violate the CHECK constraint")
+	}
+	if err := d.SetEffortOverride(agentKey, profileID, "minimal"); err != nil {
+		t.Fatalf("custom effort token rejected: %v", err)
 	}
 	if err := d.SetEffortOverride(agentKey, profileID, "max"); err != nil {
 		t.Fatalf("valid effort rejected: %v", err)

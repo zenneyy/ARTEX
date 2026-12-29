@@ -52,10 +52,13 @@ type PatchApplyResult struct {
 	PatchedBytes []byte            `json:"-"`
 }
 
+const maxDiffScanTokenBytes = 16 << 20
+
 // ParseUnifiedDiff parses a unified diff string containing one or more file patches and multiple hunks.
 func ParseUnifiedDiff(diffStr string) (*UnifiedDiff, error) {
 	ud := &UnifiedDiff{}
 	scanner := bufio.NewScanner(strings.NewReader(diffStr))
+	scanner.Buffer(make([]byte, 64*1024), maxDiffScanTokenBytes)
 
 	var currentPatch *FilePatch
 	var currentHunk *Hunk
@@ -160,6 +163,9 @@ func ParseUnifiedDiff(diffStr string) (*UnifiedDiff, error) {
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("failed scanning unified diff: %w", err)
+	}
 	if currentHunk != nil && currentPatch != nil {
 		currentPatch.Hunks = append(currentPatch.Hunks, currentHunk)
 	}
@@ -167,7 +173,7 @@ func ParseUnifiedDiff(diffStr string) (*UnifiedDiff, error) {
 		ud.Patches = append(ud.Patches, currentPatch)
 	}
 
-	return ud, scanner.Err()
+	return ud, nil
 }
 
 func parseHunkHeader(line string) (*Hunk, error) {
@@ -247,7 +253,10 @@ func ApplyPatch(orig []byte, patch *FilePatch, maxFuzz int) (*PatchApplyResult, 
 		newline = "\r\n"
 	}
 
-	origLines := splitLines(string(orig))
+	origLines, err := splitLines(string(orig))
+	if err != nil {
+		return res, fmt.Errorf("failed to split source lines: %w", err)
+	}
 	curLines := make([]string, len(origLines))
 	copy(curLines, origLines)
 
@@ -373,13 +382,17 @@ func matchesAt(targetLines []string, pos int, candidateLines []string) bool {
 	return true
 }
 
-func splitLines(text string) []string {
+func splitLines(text string) ([]string, error) {
 	var lines []string
 	scanner := bufio.NewScanner(strings.NewReader(text))
+	scanner.Buffer(make([]byte, 64*1024), maxDiffScanTokenBytes)
 	for scanner.Scan() {
 		lines = append(lines, scanner.Text())
 	}
-	return lines
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return lines, nil
 }
 
 // GenerateReversePatch creates an inverted patch that reverses the effect of the given patch.

@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/agent"
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/docpreview"
 )
@@ -66,7 +67,7 @@ func main() {
 		return
 	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
-	cfgPath := fs.String("config", "/opt/artex/config.json", "ARTEX config.json 路径")
+	cfgPath := fs.String("config", config.Path(), "ARTEX config.json 路径")
 	dataDir := fs.String("data", "", "数据目录（默认取 config 目录下的 data）")
 	force := fs.Bool("force", false, "reset-prompts: 覆盖自定义编辑；previews: 重新生成已 ready 的预览")
 	taskID := fs.Int64("task", 0, "previews: 只处理指定任务 ID")
@@ -165,8 +166,18 @@ func fail(err error) {
 	os.Exit(1)
 }
 
-// loadDSN 从 config.json 的 database 段拼 DSN（与服务端同源）。
+func quoteLibpqValue(s string) string {
+	return "'" + strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(s) + "'"
+}
+
+// loadDSN 从环境变量 ARTEX_PG_DSN / POJUN_PG_DSN 或 config.json 的 database 段拼 DSN。
 func loadDSN(path string) (string, error) {
+	if envDSN := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN")); envDSN != "" {
+		return envDSN, nil
+	}
+	if envDSN := strings.TrimSpace(os.Getenv("POJUN_PG_DSN")); envDSN != "" {
+		return envDSN, nil
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("读取配置失败：%w", err)
@@ -200,7 +211,8 @@ func loadDSN(path string) (string, error) {
 		d.SSLMode = "disable"
 	}
 	return fmt.Sprintf("host=%s port=%d user=%s password=%s dbname=%s sslmode=%s",
-		d.Host, d.Port, d.User, d.Password, d.DBName, d.SSLMode), nil
+		quoteLibpqValue(d.Host), d.Port, quoteLibpqValue(d.User),
+		quoteLibpqValue(d.Password), quoteLibpqValue(d.DBName), quoteLibpqValue(d.SSLMode)), nil
 }
 
 // scanArtifacts 扫描所有任务目录并补登记图片（去重/限量/忽略 artifacts 自身）。
@@ -287,13 +299,12 @@ func scanArtifacts(pg *db.DB, dataDir string) {
 // generatePreviews 为历史 Office/PDF 附件补生成取样预览（v0.4.21）。
 // 用法：--task <id> 或 --all；--force 重新生成已 ready 的。
 func generatePreviews(pg *db.DB, dataDir string, onlyTask int64, all, force bool) {
-	fmt.Printf("[previews] LibreOffice/pdftoppm 可用性：soffice=%v pdftoppm=%v\n", func() bool {
-		s, _ := docpreview.Available()
-		return s
-	}(), func() bool {
-		_, p := docpreview.Available()
-		return p
-	}())
+	sofficeOK, pdftoppmOK := docpreview.Available()
+	fmt.Printf("[previews] LibreOffice/pdftoppm 可用性：soffice=%v pdftoppm=%v\n", sofficeOK, pdftoppmOK)
+	if !sofficeOK && !pdftoppmOK {
+		fmt.Println("[previews] soffice 与 pdftoppm 均不可用，跳过生成以避免逐项无效重试")
+		return
+	}
 	var taskIDs []string
 	if onlyTask > 0 {
 		taskIDs = []string{strconv.FormatInt(onlyTask, 10)}
@@ -368,14 +379,7 @@ func register(pg *db.DB, dataDir, taskID, path, taskRoot, sha string, size int64
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	// 0644：pojun-maint 以 root 运行时，0600 会让服务进程（pojun 用户）
-	// 读不了，http.ServeFile 直接 403「图片打不开」——v0.4.18 修复。
-	// 目录本身 700 属 pojun，文件 0644 不会向其他用户暴露。
-	if err := os.WriteFile(dst, data, 0o644); err != nil {
+	if err := copyArtifactStream(path, dst); err != nil {
 		return err
 	}
 	kind, mime := kindByExt(name)
@@ -397,6 +401,28 @@ func sanitize(name string) string {
 	return name
 }
 
+func copyArtifactStream(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	// 0644：pojun-maint 以 root 运行时，0600 会让服务进程读不了，http.ServeFile 直接 403。
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(out, in)
+	syncErr := out.Sync()
+	closeErr := out.Close()
+	if err := errors.Join(copyErr, syncErr, closeErr); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	_ = os.Chmod(dst, 0o644)
+	return nil
+}
+
 func kindByExt(name string) (string, string) {
 	switch strings.ToLower(filepath.Ext(name)) {
 	case ".png":
@@ -407,6 +433,30 @@ func kindByExt(name string) (string, string) {
 		return "image", "image/gif"
 	case ".webp":
 		return "image", "image/webp"
+	case ".pdf":
+		return "document", "application/pdf"
+	case ".doc":
+		return "document", "application/msword"
+	case ".docx":
+		return "document", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	case ".odt":
+		return "document", "application/vnd.oasis.opendocument.text"
+	case ".rtf":
+		return "document", "application/rtf"
+	case ".xls":
+		return "spreadsheet", "application/vnd.ms-excel"
+	case ".xlsx":
+		return "spreadsheet", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+	case ".ods":
+		return "spreadsheet", "application/vnd.oasis.opendocument.spreadsheet"
+	case ".csv":
+		return "spreadsheet", "text/csv"
+	case ".ppt":
+		return "presentation", "application/vnd.ms-powerpoint"
+	case ".pptx":
+		return "presentation", "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+	case ".odp":
+		return "presentation", "application/vnd.oasis.opendocument.presentation"
 	}
 	return "other", "application/octet-stream"
 }

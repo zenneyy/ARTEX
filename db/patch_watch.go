@@ -172,11 +172,11 @@ func (s *PatchWatchStore) CreateWatchSource(ctx context.Context, src PatchWatchS
 	if strings.TrimSpace(src.Name) == "" || strings.TrimSpace(src.TargetURLOrRef) == "" {
 		return nil, fmt.Errorf("name and target_url_or_ref are required")
 	}
-	if src.PollIntervalSec < 10 {
+	if src.PollIntervalSec < 0 {
 		src.PollIntervalSec = 300
-	}
-	if src.PollIntervalSec > 86400 {
-		src.PollIntervalSec = 86400
+	} else if src.PollIntervalSec == 0 && src.Enabled {
+		// Unset field on API creation keeps the 300s default when enabled; manual (0) works on explicit updates or disabled/webhook sources.
+		src.PollIntervalSec = 300
 	}
 	locJSON := jsonStringOrDefault(src.Locator, "{}")
 	var id int64
@@ -310,7 +310,7 @@ func (s *PatchWatchStore) UpdateWatchSourceFlags(ctx context.Context, id int64, 
 		ae = *autoExecute
 	}
 	pi := cur.PollIntervalSec
-	if pollIntervalSec != nil && *pollIntervalSec >= 10 && *pollIntervalSec <= 86400 {
+	if pollIntervalSec != nil && *pollIntervalSec >= 0 {
 		pi = *pollIntervalSec
 	}
 	_, err = s.db.ExecContext(ctx, `
@@ -370,7 +370,9 @@ SELECT id FROM patch_snapshots WHERE watch_id = $1 AND content_digest = $2`, wat
 	}
 
 	var nextSeq int
-	_ = tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_seq), 0) + 1 FROM patch_snapshots WHERE watch_id = $1`, watchID).Scan(&nextSeq)
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version_seq), 0) + 1 FROM patch_snapshots WHERE watch_id = $1`, watchID).Scan(&nextSeq); err != nil {
+		return nil, false, nil, err
+	}
 
 	astJSON := jsonStringOrDefault(normalizedAST, "{}")
 	manJSON := jsonStringOrDefault(surfaceManifest, "{}")
@@ -425,9 +427,7 @@ func (s *PatchWatchStore) RecordWatchPollError(ctx context.Context, watchID int6
 	if s == nil || s.db == nil || watchID <= 0 {
 		return
 	}
-	if len(errMsg) > 1000 {
-		errMsg = errMsg[:1000]
-	}
+	errMsg = utf8Clean(clipRunes(errMsg, 1000))
 	_, _ = s.db.ExecContext(ctx, `
 UPDATE patch_watch_sources SET last_polled_at = now(), last_error = $2, updated_at = now() WHERE id = $1`,
 		watchID, errMsg)
@@ -482,9 +482,7 @@ func (s *PatchWatchStore) ListDiffEvents(ctx context.Context, taskID, watchID in
 	if s == nil || s.db == nil {
 		return nil, nil
 	}
-	if limit <= 0 || limit > 200 {
-		limit = 50
-	}
+	limit = resolveQueryLimit(limit, 50, 0)
 	q := `
 SELECT id, watch_id, task_id, prev_snapshot_id, curr_snapshot_id, status, diff_kind,
        severity, high_signal_count, regression_count, summary_json, execution_state, child_task_id, created_at, updated_at
@@ -536,7 +534,9 @@ func (s *PatchWatchStore) SaveDiffAnalysis(ctx context.Context, eventID int64, s
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	_, _ = tx.ExecContext(ctx, `DELETE FROM patch_semantic_findings WHERE diff_event_id = $1`, eventID)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM patch_semantic_findings WHERE diff_event_id = $1`, eventID); err != nil {
+		return err
+	}
 	highSig := 0
 	regCnt := 0
 	for _, f := range findings {
@@ -718,7 +718,9 @@ FROM patch_target_status WHERE 1=1`
 		args = append(args, diffEventID)
 		idx++
 	}
-	q += " ORDER BY checked_at DESC LIMIT 200"
+	limit := resolveQueryLimit(0, 200, 0)
+	args = append(args, limit)
+	q += fmt.Sprintf(" ORDER BY checked_at DESC LIMIT $%d", idx)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -778,11 +780,14 @@ func (s *PatchWatchStore) ListTechSBOM(ctx context.Context, taskID int64) ([]Ass
 SELECT id, task_id, asset_id, domain, ecosystem, vendor, product, version, source_probe, patch_status, evidence_json, observed_at
 FROM asset_tech_sbom`
 	var args []any
+	idx := 1
 	if taskID > 0 {
 		q += " WHERE task_id = $1"
 		args = append(args, taskID)
+		idx++
 	}
-	q += " ORDER BY observed_at DESC LIMIT 300"
+	args = append(args, resolveQueryLimit(0, 300, 0))
+	q += fmt.Sprintf(" ORDER BY observed_at DESC LIMIT $%d", idx)
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

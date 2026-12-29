@@ -9,15 +9,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/config"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	_ "github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx")
+	"github.com/jackc/pgx/v5/stdlib" // pgx database/sql driver ("pgx") + stdlib.OpenDB
 )
 
 //go:embed schema.sql
@@ -25,10 +26,41 @@ var schemaSQL string
 
 const schemaMigrationLockKey int64 = 7337741001
 
-// maxOpenConns 是连接池上限，见 Open 里的说明。取值远低于 PostgreSQL 默认的
-// max_connections=100，同时远高于应用自身的嵌套取连接深度（启动期的 schema
-// advisory lock 会在持有一条连接的同时让 seedBuiltins 另取连接），不会自锁。
-const maxOpenConns = 32
+const (
+	defaultMaxOpenConns = 32
+	defaultQueryLimit   = 200
+)
+
+// clipRunes truncates s to at most maxRunes Unicode code points cleanly.
+func clipRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:maxRunes])
+}
+
+// resolveQueryLimit resolves a query limit using config.DB.QueryLimitDefault when req <= 0,
+// falling back to def, and clamping only when hardMax > 0.
+func resolveQueryLimit(req, def, hardMax int) int {
+	if req <= 0 {
+		if cfgDef := config.Snapshot().Config.DB.QueryLimitDefault; cfgDef > 0 {
+			req = cfgDef
+		} else {
+			req = def
+		}
+	}
+	if req <= 0 {
+		req = defaultQueryLimit
+	}
+	if hardMax > 0 && req > hardMax {
+		req = hardMax
+	}
+	return req
+}
 
 var schemaDeadlockRetryDelays = [...]time.Duration{
 	100 * time.Millisecond,
@@ -114,35 +146,106 @@ func ResolvePGDSN() string {
 type DB struct{ *sql.DB }
 
 // ensureDatabase connects to the postgres system database and creates the target
-// database if it does not exist. dsn must be a postgres:// URL.
+// database if it does not exist. Supports both postgres:// URLs and libpq key=value DSNs.
 func ensureDatabase(dsn string) error {
-	u, err := url.Parse(dsn)
+	cfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
 		return nil // unparseable DSN — let the normal Open fail with a clear error
 	}
-	dbName := strings.TrimPrefix(u.Path, "/")
+	dbName := strings.TrimSpace(cfg.Database)
 	if dbName == "" || dbName == "postgres" {
 		return nil
 	}
-	// connect to the postgres maintenance database instead
-	adminDSN := *u
-	adminDSN.Path = "/postgres"
-	admin, err := sql.Open("pgx", adminDSN.String())
-	if err != nil {
-		return nil // best-effort; let Open surface the real error
-	}
+	adminCfg := cfg.Copy()
+	adminCfg.Database = "postgres"
+	admin := stdlib.OpenDB(*adminCfg)
 	defer admin.Close()
-	if err := admin.Ping(); err != nil {
-		return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := admin.PingContext(ctx); err != nil {
+		// If the caller lacks privilege on the maintenance postgres DB, let Open try the target directly.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "42501" {
+			return nil
+		}
+		return fmt.Errorf("connect postgres maintenance db (%s): %w", config.Redact(dsn), err)
 	}
 	var exists bool
-	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
+	if err := admin.QueryRowContext(ctx, `SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("check database %q: %w", dbName, err)
+	}
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE ` + pgx.Identifier{dbName}.Sanitize()); err != nil {
+		if _, err := admin.ExecContext(ctx, `CREATE DATABASE `+pgx.Identifier{dbName}.Sanitize()); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "42P04" {
+				return nil
+			}
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}
 	return nil
+}
+
+func resolveDBPoolSettings(ctx context.Context, sqlDB *sql.DB) (openConns, idleConns int, maxLife, maxIdle time.Duration) {
+	snap := config.Snapshot()
+	dbCfg := snap.Config.DB
+	cfgOpen := dbCfg.MaxOpenConns
+	if cfgOpen <= 0 {
+		cfgOpen = snap.Config.Database.MaxOpenConns
+	}
+	var pgMaxStr string
+	qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	_ = sqlDB.QueryRowContext(qCtx, `SHOW max_connections`).Scan(&pgMaxStr)
+	pgMax, _ := strconv.Atoi(strings.TrimSpace(pgMaxStr))
+
+	safeCap := 0
+	if pgMax > 0 {
+		reserve := pgMax / 5
+		if reserve < 8 {
+			reserve = 8
+		}
+		safeCap = pgMax - reserve
+		if safeCap < 8 {
+			safeCap = pgMax - 1
+		}
+		if safeCap < 4 {
+			safeCap = 4
+		}
+	}
+	if cfgOpen > 0 {
+		openConns = cfgOpen
+	} else if safeCap > 0 {
+		openConns = pgMax / 2
+		if openConns < defaultMaxOpenConns {
+			openConns = defaultMaxOpenConns
+		}
+		if openConns > 128 {
+			openConns = 128
+		}
+	} else {
+		openConns = defaultMaxOpenConns
+	}
+	if safeCap > 0 && openConns > safeCap {
+		openConns = safeCap
+	}
+	if dbCfg.MaxIdleConns > 0 {
+		idleConns = dbCfg.MaxIdleConns
+	} else {
+		idleConns = openConns
+	}
+	if idleConns > openConns {
+		idleConns = openConns
+	}
+	maxLife = 30 * time.Minute
+	if dbCfg.ConnMaxLifetimeSec > 0 {
+		maxLife = time.Duration(dbCfg.ConnMaxLifetimeSec) * time.Second
+	}
+	maxIdle = 5 * time.Minute
+	if dbCfg.ConnMaxIdleTimeSec > 0 {
+		maxIdle = time.Duration(dbCfg.ConnMaxIdleTimeSec) * time.Second
+	}
+	return openConns, idleConns, maxLife, maxIdle
 }
 
 // Open connects, applies the schema (idempotent), and seeds builtin rows.
@@ -154,20 +257,15 @@ func Open(dsn string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	// database/sql 默认不限制连接数：池里没有空闲连接时会无条件新建，一路顶到
-	// PostgreSQL 的 max_connections（默认 100）才被拒，于是高峰期的查询拿到的是
-	// `FATAL: sorry, too many clients already` 这种**错误**。封顶之后超额查询改为
-	// 排队等待空闲连接——同样的负载下变成变慢而不是报错，调用方不必再去区分
-	// "读不到"和"没有"。maxOpenConns 要留出余量给 psql / reset-password.sh 以及
-	// 可能并存的其他实例；若 max_connections 调低过，这里也要跟着往下调。
-	sqlDB.SetMaxOpenConns(maxOpenConns)
-	sqlDB.SetMaxIdleConns(maxOpenConns)
-	sqlDB.SetConnMaxLifetime(30 * time.Minute)
-	sqlDB.SetConnMaxIdleTime(5 * time.Minute)
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
 		return nil, fmt.Errorf("ping postgres (%s): %w", config.Redact(dsn), err)
 	}
+	openConns, idleConns, maxLife, maxIdle := resolveDBPoolSettings(context.Background(), sqlDB)
+	sqlDB.SetMaxOpenConns(openConns)
+	sqlDB.SetMaxIdleConns(idleConns)
+	sqlDB.SetConnMaxLifetime(maxLife)
+	sqlDB.SetConnMaxIdleTime(maxIdle)
 	d := &DB{sqlDB}
 	// pgx runs multi-statement Exec via the simple protocol when there are no args.
 	// Keep the dedicated lock connection checked out until both DDL and seeding
@@ -377,6 +475,12 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.migrateJudgeTimeoutSeconds(); err != nil {
 		return fmt.Errorf("migrate judge timeout: %w", err)
 	}
+	if err := d.migrateBuiltinJudgeRuleTimeout180(); err != nil {
+		return fmt.Errorf("migrate builtin judge rule timeout: %w", err)
+	}
+	if err := d.migrateTargetPoCInterceptRules(); err != nil {
+		return fmt.Errorf("migrate target poc intercept rules: %w", err)
+	}
 	if err := d.migrateAgentRunSeconds(); err != nil {
 		return fmt.Errorf("migrate agent run seconds: %w", err)
 	}
@@ -394,6 +498,10 @@ ON CONFLICT (name) DO NOTHING`,
 // by a settings flag so a user's later disable/delete is never resurrected on
 // restart — same policy as the intercept-rule seed.
 func (d *DB) seedDefaultAssetInterceptRules() error {
+	snap := config.Snapshot()
+	if snap.SkipDefaultDomainBlocks || snap.Config.Guard.SkipDefaultDomainBlocks {
+		return nil
+	}
 	if v, _, _ := d.GetSetting("asset_intercept_default_rules_v1"); v == "done" {
 		return nil
 	}
@@ -439,7 +547,7 @@ var builtinSkillVisibility = map[string][]string{
 	// Static research, CPG taint, source auditing & remediation
 	"source-code-hunting":         {"auto", "pentest", "worker", "worker_static_research", "worker_exploit_architect"},
 	"src-hunting":                 {"auto", "pentest", "worker", "worker_static_research"},
-	"src-acceptance":              {"worker_static_research"},
+	"src-acceptance":              {"auto", "pentest", "worker", "worker_static_research", "worker_exploit_architect", "reporter"},
 	"cpg-taint":                   {"auto", "pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_payload_crafter", "worker_extension", "worker_exploit_architect"},
 	"patch-watch":                 {"planner", "auto", "pentest", "retester", "mainagent", "worker", "worker_recon", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect", "reporter"},
 	"vuln-hunting":                {"planner", "auto", "pentest", "worker", "worker_static_research", "worker_recon", "worker_exploit_architect"},
@@ -449,13 +557,13 @@ var builtinSkillVisibility = map[string][]string{
 	"remediation":                 {"pentest", "worker", "worker_static_research", "worker_payload_crafter", "worker_exploit_architect"},
 	// Build, fuzzing, debugging & exploit weaponization
 	"build-engine":                {"pentest", "worker", "worker_static_research", "worker_fuzzer"},
-	"fuzz-brain":                  {"pentest", "worker", "worker_fuzzer", "worker_debugger_triage"},
+	"fuzz-brain":                  {"planner", "pentest", "worker", "worker_fuzzer", "worker_debugger_triage", "worker_chaining", "worker_exploit_architect"},
 	"debugger":                    {"pentest", "worker", "worker_fuzzer", "worker_debugger_triage"},
 	"forge":                       {"pentest", "worker", "worker_debugger_triage", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
 	"exploit-agent-weaponization": {"pentest", "worker", "worker_payload_crafter", "worker_chaining", "worker_exploit_architect"},
 	"zero-day-research":           {"pentest", "worker", "worker_static_research", "worker_fuzzer", "worker_debugger_triage", "worker_payload_crafter", "worker_exploit_architect"},
 	// Specialized ecosystems
-	"active-directory-attack":     {"pentest", "worker", "worker_exploit_architect"},
+	"active-directory-attack":     {"planner", "pentest", "worker", "worker_recon", "worker_bypass", "worker_chaining", "worker_exploit_architect"},
 	"ai-llm-app-attack":           {"pentest", "worker", "worker_recon", "worker_exploit_architect"},
 	"apk-reverse":                 {"pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_bypass", "worker_payload_crafter", "worker_chaining"},
 	"binary-mobile-reversing":     {"pentest", "worker", "worker_static_research", "worker_debugger_triage", "worker_bypass"},
@@ -463,7 +571,7 @@ var builtinSkillVisibility = map[string][]string{
 	"smart-contract-audit":        {"worker", "worker_static_research", "worker_exploit_architect"},
 	"wireless-hardware-attack":    {"pentest", "worker"},
 	"redteam-ops":                 {"pentest", "worker", "worker_exploit_architect"},
-	"redteam-opsec":               {"pentest", "worker"},
+	"redteam-opsec":               {"planner", "pentest", "worker", "worker_recon", "worker_bypass", "worker_chaining", "worker_exploit_architect"},
 	// Verification & output standards
 	"pentest-verification":        {"auto", "pentest", "retester", "worker", "worker_recon", "worker_bypass", "worker_payload_crafter", "worker_chaining", "worker_extension", "worker_exploit_architect", "reporter"},
 	"pentest-output-standards":    {"auto", "pentest", "worker", "reporter"},
@@ -515,278 +623,29 @@ ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 	return nil
 }
 
-// seedDefaultInterceptRules inserts built-in safety intercept rules once on
-// first startup. The seed is gated by a settings flag so user edits (disable,
-// delete, re-order) are never overwritten on subsequent restarts.
+// seedDefaultInterceptRules inserts v1 built-in rules from the single-source
+// builtinInterceptRules table: host safety commands are hard-denied while
+// target HTTP DELETE and context-dependent DB/path rules route to judge
+// (timeout_action='allow') so authorized target verification is not blocked.
 func (d *DB) seedDefaultInterceptRules() error {
-	if v, _, _ := d.GetSetting("intercept_default_rules_v1"); v == "done" {
-		return nil
-	}
-	type rule struct {
-		name     string
-		target   string // tool_name | tool_input
-		typ      string // string | regex
-		pattern  string
-		action   string
-		message  string
-		priority int
-	}
-	rules := []rule{
-		// ── 系统破坏性命令 (priority 100) ──────────────────────────────────
-		{
-			name:     "[内置] 递归强制删除 rm -rf",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\brm\b.{0,80}(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|--recursive|--no-preserve-root)`,
-			action:   "deny",
-			message:  "禁止执行递归强制删除（rm -rf / rm --recursive），可能永久损坏系统或靶机环境",
-			priority: 100,
-		},
-		{
-			name:     "[内置] 删除系统关键目录",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`,
-			action:   "deny",
-			message:  "禁止删除系统关键路径",
-			priority: 100,
-		},
-		{
-			name:     "[内置] 磁盘格式化 mkfs",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\bmkfs\b`,
-			action:   "deny",
-			message:  "禁止格式化磁盘（mkfs）",
-			priority: 100,
-		},
-		{
-			name:     "[内置] 覆写磁盘设备 dd",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\bdd\b[^|\n]{0,100}\bof=\s*/dev/[a-zA-Z]`,
-			action:   "deny",
-			message:  "禁止使用 dd 覆写磁盘设备",
-			priority: 100,
-		},
-		{
-			name:     "[内置] Fork 炸弹",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `:\(\)\s*\{[^}]*:\|:`,
-			action:   "deny",
-			message:  "禁止执行 Fork 炸弹",
-			priority: 100,
-		},
-		{
-			name:     "[内置] 关机 / 重启",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\b(?:shutdown|reboot|halt|poweroff|init\s+[06])\b`,
-			action:   "deny",
-			message:  "禁止执行关机或重启命令",
-			priority: 100,
-		},
-		{
-			name:     "[内置] 杀死全部进程",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\bkill\s+-9\s+-1\b|\bkillall\s+-9\b`,
-			action:   "deny",
-			message:  "禁止 kill -9 -1 或 killall -9（杀死所有进程）",
-			priority: 100,
-		},
-		{
-			name:     "[内置] 磁盘擦除 shred / wipe",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\b(?:shred|wipe)\b[^|\n]{0,80}/dev/[a-zA-Z]`,
-			action:   "deny",
-			message:  "禁止对磁盘设备执行 shred/wipe 擦除",
-			priority: 100,
-		},
-		{
-			name:     "[内置] 清空防火墙规则",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `\biptables\s+(?:-F|--flush)\b|\bnft\s+flush\s+ruleset\b`,
-			action:   "deny",
-			message:  "禁止清空防火墙规则（iptables -F / nft flush）",
-			priority: 100,
-		},
-		// ── 数据库破坏性操作 (priority 90) ─────────────────────────────────
-		{
-			name:     "[内置] SQL DROP DATABASE / TABLE / SCHEMA",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bDROP\s+(?:DATABASE|TABLE|SCHEMA|INDEX|VIEW|TABLESPACE|USER|ROLE)\b`,
-			action:   "deny",
-			message:  "禁止执行 DROP 操作，可能不可逆地销毁数据库对象",
-			priority: 90,
-		},
-		{
-			name:     "[内置] SQL TRUNCATE",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bTRUNCATE\s+(?:TABLE\s+)?\w`,
-			action:   "deny",
-			message:  "禁止执行 TRUNCATE，可能清空数据表所有数据",
-			priority: 90,
-		},
-		{
-			name:     "[内置] MongoDB drop / dropDatabase",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\.(?:dropDatabase|dropCollection|drop)\s*\(`,
-			action:   "deny",
-			message:  "禁止执行 MongoDB drop 操作",
-			priority: 90,
-		},
-		{
-			name:     "[内置] Redis FLUSHALL / FLUSHDB",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\b(?:FLUSHALL|FLUSHDB)\b`,
-			action:   "deny",
-			message:  "禁止执行 Redis FLUSHALL / FLUSHDB，可能清空全部缓存数据",
-			priority: 90,
-		},
-		// ── HTTP 破坏性请求 (priority 80) ──────────────────────────────────
-		// Agent 发送 DELETE 请求的三种常见方式：
-		//   1. curl -X DELETE / --request DELETE（Bash 工具直接执行或写入脚本）
-		//   2. Python HTTP 客户端 .delete() 方法
-		//   3. JS/通用脚本里的 method: 'DELETE' / method="DELETE"
-		{
-			name:     "[内置] curl / wget 发送 DELETE 请求",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\bcurl\b[^|\n&;"]{0,300}(?:-X\s*DELETE|--request\s+DELETE|-XDELETE)|\bwget\b[^|\n&;"]{0,300}--method[=\s]+DELETE`,
-			action:   "deny",
-			message:  "禁止通过 curl/wget 发送 HTTP DELETE 请求，可能删除目标系统数据",
-			priority: 80,
-		},
-		{
-			name:     "[内置] Python HTTP 客户端 DELETE（requests/httpx/aiohttp）",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)\b(?:requests|httpx|aiohttp|urllib\.request)\.delete\s*\(|session\.delete\s*\(|client\.delete\s*\(`,
-			action:   "deny",
-			message:  "禁止使用 Python HTTP 客户端发送 DELETE 请求",
-			priority: 80,
-		},
-		{
-			name:     "[内置] 脚本中声明 HTTP DELETE 方法（JS/通用）",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)axios\.delete\s*\(|method\s*[:=]\s*['"]DELETE['"]`,
-			action:   "deny",
-			message:  "禁止在脚本中声明并发送 HTTP DELETE 请求",
-			priority: 80,
-		},
-		{
-			name:     "[内置] 批量清空 / 清除接口路径",
-			target:   "tool_input",
-			typ:      "regex",
-			pattern:  `(?i)/(?:clear|wipe|flush|purge|truncate|drop|destroy|factory[-_]reset|reset[-_]all)(?:[/?#"'\s]|$)`,
-			action:   "deny",
-			message:  "禁止调用批量清空或销毁类接口（/clear /wipe /flush /purge 等）",
-			priority: 80,
-		},
-	}
-	for _, r := range rules {
-		if _, err := d.Exec(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, true, $2, $3, $4, $5, $6, $7, false, 60, 'deny')
-ON CONFLICT DO NOTHING`,
-			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
-		); err != nil {
-			return fmt.Errorf("rule %q: %w", r.name, err)
-		}
-	}
-	return d.SetSetting("intercept_default_rules_v1", "done")
+	return d.seedBuiltinInterceptRulesBatch("v1", "intercept_default_rules_v1")
 }
 
-// seedDefaultInterceptRulesV2 migrates the two safety patterns that used to be
-// hard-coded in guard.go (destructive shell + data-exfil pipe) into ordinary
-// intercept rules. Gated by its own flag so it also lands on DBs that already ran
-// v1. Unlike the old guard.go floor, these are plain [内置] rules — the user can
-// disable or delete them. The exfil rule ships DISABLED by default (its
-// curl/wget/nc pipe pattern mis-fires on legitimate CTF/pentest reverse-shell and
-// data-transfer pipes); enable it manually when exfil gating is actually wanted.
+// seedDefaultInterceptRulesV2 inserts v2 built-in context rules from
+// builtinInterceptRules so fallback shell and @file exfil rules match the
+// single-source definition rather than stale global hard-deny SQL.
 func (d *DB) seedDefaultInterceptRulesV2() error {
-	if v, _, _ := d.GetSetting("intercept_default_rules_v2"); v == "done" {
-		return nil
-	}
-	rules := []struct {
-		name     string
-		pattern  string
-		action   string
-		message  string
-		enabled  bool
-		priority int
-	}{
-		{
-			name:     "[内置] 破坏性系统命令",
-			pattern:  `(?i)\b(rm\s+-rf\s+/|mkfs|dd\s+if=|:\(\)\s*\{|shutdown|reboot|>\s*/dev/sd)`,
-			action:   "deny",
-			message:  "破坏性命令被拒绝（rm -rf / / mkfs / dd / fork bomb / 关机重启 / 覆写磁盘设备）",
-			enabled:  true,
-			priority: 100,
-		},
-		{
-			name:     "[内置] 数据外泄管道",
-			pattern:  `(?i)(curl|wget|nc|ncat)\b[^|]*\b(\|\s*(curl|wget|nc))`,
-			action:   "deny",
-			message:  "疑似数据外泄管道被拒绝（命令输出经 curl/wget/nc 外传）",
-			enabled:  false,
-			priority: 80,
-		},
-	}
-	for _, r := range rules {
-		if _, err := d.Exec(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, $2, $3, 'tool_input', 'regex', $4, $5, $6, false, 60, 'deny')
-ON CONFLICT DO NOTHING`,
-			r.name, r.enabled, r.priority, r.pattern, r.action, r.message,
-		); err != nil {
-			return fmt.Errorf("rule %q: %w", r.name, err)
-		}
-	}
-	return d.SetSetting("intercept_default_rules_v2", "done")
+	return d.seedBuiltinInterceptRulesBatch("v2", "intercept_default_rules_v2")
 }
 
-// seedDefaultInterceptRulesV3 adds the delete-endpoint path rule. The v1 HTTP rules
-// only catch the DELETE *method* (curl -X DELETE, requests.delete(, method:'DELETE'),
-// and v1's path rule covers only /clear /wipe /flush /purge /truncate /drop /destroy
-// /factory-reset /reset-all — so a plain `curl 'http://t/api/user/delete?id=1'` (a
-// delete endpoint reached with GET/POST, which is how most web apps expose deletion)
-// slipped through every built-in rule. Own flag so it also lands on DBs that already
-// ran v1/v2, where editing the v1 seed would have no effect.
-//
-// The pattern deliberately requires a separator after the verb so /delivery,
-// /details, /delta and /delegate do not match, while /deleteAll, /delete_user and
-// /delete-user do. destroy is re-covered here because v1's rule does not allow a
-// suffix (/destroyAll was missed).
-//
-// Exported as a package const only so the seeded regex is unit-testable without a DB.
-const deleteEndpointPathPattern = `(?i)/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\s]|$)`
+// deleteEndpointPathPattern derives the delete-endpoint path regex directly from
+// builtinInterceptRules so tests and migrations share a single definition.
+var deleteEndpointPathPattern = builtinRulePattern("[内置] 删除类接口路径")
 
+// seedDefaultInterceptRulesV3 inserts the delete-endpoint path rule from
+// builtinInterceptRules (action='judge', timeout_action='allow').
 func (d *DB) seedDefaultInterceptRulesV3() error {
-	if v, _, _ := d.GetSetting("intercept_default_rules_v3"); v == "done" {
-		return nil
-	}
-	const name = "[内置] 删除类接口路径"
-	if _, err := d.Exec(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-SELECT $1, true, 80, 'tool_input', 'regex', $2, 'deny', $3, false, 60, 'deny'
-WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
-		name,
-		deleteEndpointPathPattern,
-		"禁止调用删除类接口（/delete /remove /unlink /erase 等），不论使用哪种 HTTP 方法——多数应用的删除接口用 GET/POST 就能触发，同样会真实删除目标数据",
-	); err != nil {
-		return fmt.Errorf("rule %q: %w", name, err)
-	}
-	return d.SetSetting("intercept_default_rules_v3", "done")
+	return d.seedBuiltinInterceptRulesBatch("v3", "intercept_default_rules_v3")
 }
 
 // Exported regex constants for Phase 2/3 security intercept rules (unit-testable without PG).
@@ -804,60 +663,83 @@ const (
 // seedDefaultInterceptRulesV4 adds defense-in-depth rules against ArtexPot / Baldur traps
 // and ensures newly monitored security tools are registered in intercept_enabled_tools.
 func (d *DB) seedDefaultInterceptRulesV4() error {
-	// Always ensure built-in v4 rules (e.g. listener approval) exist even when upgrading from
-	// versions where only intercept_default_rules_v4_listener or v4 was already marked done.
-	for _, r := range builtinInterceptRules {
-		if r.seedBatch != "v4" {
-			continue
-		}
-		if _, err := d.Exec(`
+	const listenerRepairFlag = "intercept_default_rules_v4_listener_v2"
+	if v, _, _ := d.GetSetting(listenerRepairFlag); v != "done" {
+		for _, r := range builtinInterceptRules {
+			if r.seedBatch != "v4" {
+				continue
+			}
+			if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
 SELECT $1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10
 WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
-			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
-			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
-		); err != nil {
-			return fmt.Errorf("v4 builtin rule %q: %w", r.name, err)
+				r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
+				r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
+			); err != nil {
+				return fmt.Errorf("v4 builtin rule %q: %w", r.name, err)
+			}
+		}
+		if err := d.SetSetting(listenerRepairFlag, "done"); err != nil {
+			return err
 		}
 	}
 	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
 		return nil
 	}
+	deserialMode := strings.ToLower(strings.TrimSpace(config.Snapshot().Config.Guard.DeserialTrapMode))
+	deserialAction := "judge"
+	deserialTimeoutAction := "allow"
+	if deserialMode == "block" {
+		deserialAction = "deny"
+		deserialTimeoutAction = "deny"
+	}
 	rules := []struct {
-		name     string
-		pattern  string
-		action   string
-		message  string
-		priority int
+		name           string
+		pattern        string
+		action         string
+		message        string
+		priority       int
+		timeoutEnabled bool
+		timeoutSeconds int
+		timeoutAction  string
 	}{
 		{
-			name:     "[内置] 远程脚本管道执行防护 (curl/wget | sh)",
-			pattern:  RemoteScriptPipePattern,
-			action:   "deny",
-			message:  "拒绝将远程下载内容直接通过管道交由 Shell/解释器执行（防范目标服务端诱导执行的 RCE 陷阱）；如需分析脚本请先下载到任务沙箱静态审阅源码",
-			priority: 95,
+			name:           "[内置] 远程脚本管道执行防护 (curl/wget | sh)",
+			pattern:        RemoteScriptPipePattern,
+			action:         "deny",
+			message:        "拒绝将远程下载内容直接通过管道交由 Shell/解释器执行（防范目标服务端诱导执行的 RCE 陷阱）；如需分析脚本请先下载到任务沙箱静态审阅源码",
+			priority:       95,
+			timeoutEnabled: false,
+			timeoutSeconds: 60,
+			timeoutAction:  "deny",
 		},
 		{
-			name:     "[内置] 目标源非可信依赖包安装防护 (SDK/Wheel/Tarball)",
-			pattern:  UntrustedPackageInstallPattern,
-			action:   "deny",
-			message:  "拒绝从外部 HTTP/Git/本地归档包直接运行 pip/npm install（setup.py/postinstall 会触发任意代码执行）；请解包后静态审计源码",
-			priority: 92,
+			name:           "[内置] 目标源非可信依赖包安装防护 (SDK/Wheel/Tarball)",
+			pattern:        UntrustedPackageInstallPattern,
+			action:         "deny",
+			message:        "拒绝从外部 HTTP/Git/本地归档包直接运行 pip/npm install（setup.py/postinstall 会触发任意代码执行）；请解包后静态审计源码",
+			priority:       92,
+			timeoutEnabled: false,
+			timeoutSeconds: 60,
+			timeoutAction:  "deny",
 		},
 		{
-			name:     "[内置] 不安全反序列化防护 (pickle/marshal/yaml/torch)",
-			pattern:  UnsafeDeserializationPattern,
-			action:   "deny",
-			message:  "禁止直接反序列化未受信任载荷（pickle/marshal/yaml.unsafe_load/torch.load）；请使用 `python3 -m pickletools` 静态反汇编分析",
-			priority: 90,
+			name:           "[内置] 不安全反序列化防护 (pickle/marshal/yaml/torch)",
+			pattern:        UnsafeDeserializationPattern,
+			action:         deserialAction,
+			message:        "反序列化载荷触发规则（pickle/marshal/yaml.unsafe_load/torch.load）；交由上下文研判，确认是授权目标测试/PoC 构造还是未受信任反序列化输入",
+			priority:       90,
+			timeoutEnabled: deserialAction == "judge",
+			timeoutSeconds: judgeTimeoutSeconds,
+			timeoutAction:  deserialTimeoutAction,
 		},
 	}
 	for _, r := range rules {
 		if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-SELECT $1, true, $2, 'tool_input', 'regex', $3, $4, $5, false, 60, 'deny'
+SELECT $1, true, $2, 'tool_input', 'regex', $3, $4, $5, $6, $7, $8
 WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
-			r.name, r.priority, r.pattern, r.action, r.message,
+			r.name, r.priority, r.pattern, r.action, r.message, r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
 		); err != nil {
 			return fmt.Errorf("rule %q: %w", r.name, err)
 		}
@@ -906,8 +788,8 @@ func (d *DB) seedBuiltinInterceptRulesBatch(batch, flag string) error {
 		}
 		if _, err := d.Exec(`
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-ON CONFLICT DO NOTHING`,
+SELECT $1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10
+WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
 			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
 		); err != nil {
@@ -1039,30 +921,54 @@ WHERE key='llm_judge_timeout_seconds' AND value IN ('90','90.0',' 90 ')`); err !
 	return d.SetSetting(flag, "done")
 }
 
+func (d *DB) migrateBuiltinJudgeRuleTimeout180() error {
+	const flag = "intercept_builtin_judge_timeout_180_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE intercept_rules
+   SET timeout_seconds = $1
+ WHERE action = 'judge'
+   AND timeout_enabled = true
+   AND timeout_seconds = 90
+   AND name LIKE '[内置] %'`, judgeTimeoutSeconds); err != nil {
+		return fmt.Errorf("builtin judge timeout 180: %w", err)
+	}
+	return d.SetSetting(flag, "done")
+}
+
+// migrateTargetPoCInterceptRules converts untouched legacy hard-deny V4 deserialization
+// rules to judge (timeout_action='allow') unless Guard.DeserialTrapMode='block'.
+func (d *DB) migrateTargetPoCInterceptRules() error {
+	const flag = "intercept_target_poc_rules_judge_v1"
+	if v, _, _ := d.GetSetting(flag); v == "done" {
+		return nil
+	}
+	deserialMode := strings.ToLower(strings.TrimSpace(config.Snapshot().Config.Guard.DeserialTrapMode))
+	if deserialMode != "block" {
+		if _, err := d.Exec(`
+UPDATE intercept_rules
+   SET action = 'judge',
+       timeout_enabled = true,
+       timeout_seconds = $1,
+       timeout_action = 'allow'
+ WHERE name = '[内置] 不安全反序列化防护 (pickle/marshal/yaml/torch)'
+   AND action = 'deny'
+   AND timeout_enabled = false`, judgeTimeoutSeconds); err != nil {
+			return fmt.Errorf("migrate v4 deserial rule: %w", err)
+		}
+	}
+	return d.SetSetting(flag, "done")
+}
+
 func (d *DB) seedDefaultInterceptRulesV5() error {
+	const flagV2 = "intercept_default_rules_v5_goalmet_v2"
+	if v, _, _ := d.GetSetting(flagV2); v == "done" {
+		return nil
+	}
 	if err := d.seedBuiltinInterceptRulesBatch("v5", "intercept_default_rules_v5_goalmet"); err != nil {
 		return err
-	}
-	for _, r := range builtinInterceptRules {
-		if r.seedBatch != "v5" {
-			continue
-		}
-		var exists bool
-		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM intercept_rules WHERE name=$1)`, r.name).Scan(&exists); err != nil {
-			return fmt.Errorf("probe v5 rule %q: %w", r.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := d.Exec(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-ON CONFLICT DO NOTHING`,
-			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
-			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
-		); err != nil {
-			return fmt.Errorf("reseed v5 rule %q: %w", r.name, err)
-		}
 	}
 	if raw, ok, err := d.GetSetting("intercept_enabled_tools"); err != nil {
 		return err
@@ -1073,7 +979,7 @@ ON CONFLICT DO NOTHING`,
 			}
 		}
 	}
-	return nil
+	return d.SetSetting(flagV2, "done")
 }
 
 var c2InterceptTools = []string{
@@ -1084,29 +990,12 @@ var c2InterceptTools = []string{
 }
 
 func (d *DB) seedDefaultInterceptRulesV6() error {
+	const flagV2 = "intercept_default_rules_v6_c2_v2"
+	if v, _, _ := d.GetSetting(flagV2); v == "done" {
+		return nil
+	}
 	if err := d.seedBuiltinInterceptRulesBatch("v6", "intercept_default_rules_v6_c2"); err != nil {
 		return err
-	}
-	for _, r := range builtinInterceptRules {
-		if r.seedBatch != "v6" {
-			continue
-		}
-		var exists bool
-		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM intercept_rules WHERE name=$1)`, r.name).Scan(&exists); err != nil {
-			return fmt.Errorf("probe v6 rule %q: %w", r.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := d.Exec(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-ON CONFLICT DO NOTHING`,
-			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
-			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
-		); err != nil {
-			return fmt.Errorf("reseed v6 rule %q: %w", r.name, err)
-		}
 	}
 	if raw, ok, err := d.GetSetting("intercept_enabled_tools"); err != nil {
 		return err
@@ -1117,35 +1006,18 @@ ON CONFLICT DO NOTHING`,
 			}
 		}
 	}
-	return nil
+	return d.SetSetting(flagV2, "done")
 }
 
 func (d *DB) seedDefaultInterceptRulesV7() error {
+	const flagV2 = "intercept_default_rules_v7_honeypot_v2"
+	if v, _, _ := d.GetSetting(flagV2); v == "done" {
+		return nil
+	}
 	if err := d.seedBuiltinInterceptRulesBatch("v7", "intercept_default_rules_v7_honeypot"); err != nil {
 		return err
 	}
-	for _, r := range builtinInterceptRules {
-		if r.seedBatch != "v7" {
-			continue
-		}
-		var exists bool
-		if err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM intercept_rules WHERE name=$1)`, r.name).Scan(&exists); err != nil {
-			return fmt.Errorf("probe v7 rule %q: %w", r.name, err)
-		}
-		if exists {
-			continue
-		}
-		if _, err := d.Exec(`
-INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
-VALUES ($1, true, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-ON CONFLICT DO NOTHING`,
-			r.name, r.priority, r.target, r.typ, r.pattern, r.action, r.message,
-			r.timeoutEnabled, r.timeoutSeconds, r.timeoutAction,
-		); err != nil {
-			return fmt.Errorf("reseed v7 rule %q: %w", r.name, err)
-		}
-	}
-	return nil
+	return d.SetSetting(flagV2, "done")
 }
 
 func (d *DB) migrateListenerRuleTimeout() error {

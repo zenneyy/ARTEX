@@ -294,6 +294,9 @@ CREATE TABLE IF NOT EXISTS task_constraints (
     updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_task_constraints_exp ON task_constraints(exploration_id);
+DROP TRIGGER IF EXISTS trg_task_constraints_upd ON task_constraints;
+CREATE TRIGGER trg_task_constraints_upd BEFORE UPDATE ON task_constraints
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
 CREATE TABLE IF NOT EXISTS activity (
     id                 BIGSERIAL PRIMARY KEY,
@@ -428,7 +431,7 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS max_tokens_field TEXT    NOT N
 -- 同 format：先删再建，保证每次启动幂等。
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_max_tokens_field_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_field_check
-    CHECK (max_tokens_field IN ('','max_completion_tokens'));
+    CHECK (max_tokens_field = '' OR (char_length(max_tokens_field) <= 64 AND max_tokens_field ~ '^[A-Za-z_][A-Za-z0-9_]*$'));
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_max_tokens_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
     CHECK (max_tokens >= 0);
@@ -1304,8 +1307,32 @@ CREATE TABLE IF NOT EXISTS task_intercept_rules (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_task_intercept_task ON task_intercept_rules(task_id);
--- 补旧库(本会话早前建过该表、无 action 列)：加列(带 IF NOT EXISTS)。
+-- 补旧库(本会话早前建过该表、无 action 列)：加列(带 IF NOT EXISTS)并同步 CHECK 约束。
 ALTER TABLE task_intercept_rules ADD COLUMN IF NOT EXISTS action TEXT NOT NULL DEFAULT 'block';
+DO $$
+DECLARE
+    c RECORD;
+BEGIN
+    UPDATE task_intercept_rules SET action = 'block' WHERE action NOT IN ('block','allow');
+    FOR c IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'task_intercept_rules'::regclass
+          AND contype = 'c'
+          AND (
+              pg_get_constraintdef(oid) LIKE '%action%'
+              OR pg_get_constraintdef(oid) LIKE '%kind%'
+          )
+    LOOP
+        EXECUTE format('ALTER TABLE task_intercept_rules DROP CONSTRAINT IF EXISTS %I', c.conname);
+    END LOOP;
+    ALTER TABLE task_intercept_rules
+        ADD CONSTRAINT task_intercept_rules_action_check
+        CHECK (action IN ('block','allow'));
+    ALTER TABLE task_intercept_rules
+        ADD CONSTRAINT task_intercept_rules_kind_check
+        CHECK (kind IN ('exact_domain','exact_ip','exact_url','fuzzy_domain','fuzzy_ip','fuzzy_url','cidr'));
+END $$;
 DROP TRIGGER IF EXISTS trg_task_intercept_rules_upd ON task_intercept_rules;
 CREATE TRIGGER trg_task_intercept_rules_upd BEFORE UPDATE ON task_intercept_rules
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1439,9 +1466,21 @@ CREATE INDEX IF NOT EXISTS idx_task_primitives_task_id  ON task_primitives(task_
 CREATE INDEX IF NOT EXISTS idx_task_primitives_class    ON task_primitives(task_id, class);
 CREATE INDEX IF NOT EXISTS idx_task_primitives_yields   ON task_primitives USING GIN(yields);
 CREATE INDEX IF NOT EXISTS idx_task_primitives_requires ON task_primitives USING GIN(requires);
-DELETE FROM task_primitives a USING task_primitives b
-WHERE a.id < b.id AND a.task_id = b.task_id AND COALESCE(a.asset_id, 0) = COALESCE(b.asset_id, 0) AND a.class = b.class AND md5(a.name) = md5(b.name);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_task_primitives_dedup ON task_primitives (task_id, COALESCE(asset_id, 0), class, md5(name));
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = current_schema()
+          AND c.relname = 'uq_task_primitives_dedup'
+          AND c.relkind = 'i'
+    ) THEN
+        DELETE FROM task_primitives a USING task_primitives b
+        WHERE a.id < b.id AND a.task_id = b.task_id AND COALESCE(a.asset_id, 0) = COALESCE(b.asset_id, 0) AND a.class = b.class AND md5(a.name) = md5(b.name);
+        CREATE UNIQUE INDEX uq_task_primitives_dedup ON task_primitives (task_id, COALESCE(asset_id, 0), class, md5(name));
+    END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS task_primitive_edges (
     id              BIGSERIAL PRIMARY KEY,
@@ -1494,8 +1533,6 @@ ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_prompt_mode_chec
 ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_prompt_mode_check
     CHECK (prompt_mode IN ('','prepend','append','replace'));
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_prompt_len_check;
-ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_prompt_len_check
-    CHECK (char_length(prompt) <= 65535);
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_prompt_pair_check;
 ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_prompt_pair_check
     CHECK ((prompt = '') = (prompt_mode = ''));
@@ -1557,6 +1594,9 @@ CREATE TABLE IF NOT EXISTS task_credentials (
     CONSTRAINT uq_task_credential_role UNIQUE (task_id, role)
 );
 CREATE INDEX IF NOT EXISTS idx_task_credentials_task ON task_credentials(task_id);
+DROP TRIGGER IF EXISTS trg_task_credentials_upd ON task_credentials;
+CREATE TRIGGER trg_task_credentials_upd BEFORE UPDATE ON task_credentials
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS egress_snapshot JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS program_profile JSONB;
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS paused_at TIMESTAMPTZ;
@@ -1787,7 +1827,7 @@ CREATE TABLE IF NOT EXISTS agent_profile_effort_overrides (
 CREATE INDEX IF NOT EXISTS idx_apeo_profile ON agent_profile_effort_overrides(profile_id);
 ALTER TABLE agent_profile_effort_overrides DROP CONSTRAINT IF EXISTS agent_profile_effort_overrides_effort_check;
 ALTER TABLE agent_profile_effort_overrides ADD CONSTRAINT agent_profile_effort_overrides_effort_check
-    CHECK (reasoning_effort IN ('low','medium','high','xhigh','max'));
+    CHECK (char_length(trim(reasoning_effort)) BETWEEN 1 AND 32 AND reasoning_effort !~ '\s');
 
 CREATE TABLE IF NOT EXISTS agent_profile_prompts (
     agent_key   TEXT   NOT NULL REFERENCES agents(key) ON DELETE CASCADE,
@@ -1805,8 +1845,6 @@ ALTER TABLE agent_profile_prompts DROP CONSTRAINT IF EXISTS agent_profile_prompt
 ALTER TABLE agent_profile_prompts ADD CONSTRAINT agent_profile_prompts_shape_check
     CHECK ((prompt = '') = (prompt_mode = ''));
 ALTER TABLE agent_profile_prompts DROP CONSTRAINT IF EXISTS agent_profile_prompts_len_check;
-ALTER TABLE agent_profile_prompts ADD CONSTRAINT agent_profile_prompts_len_check
-    CHECK (char_length(prompt) <= 65535);
 
 CREATE TABLE IF NOT EXISTS cleanup_jobs (
     id          BIGSERIAL PRIMARY KEY,
@@ -1872,6 +1910,13 @@ CREATE INDEX IF NOT EXISTS idx_kb_entries_quality ON kb_entries(quality_score DE
 CREATE INDEX IF NOT EXISTS idx_kb_entries_products ON kb_entries USING GIN(products);
 CREATE INDEX IF NOT EXISTS idx_kb_entries_vulnclasses ON kb_entries USING GIN(vuln_classes);
 CREATE INDEX IF NOT EXISTS idx_kb_entries_cveids ON kb_entries USING GIN(cve_ids);
+DO $$
+BEGIN
+    CREATE EXTENSION IF NOT EXISTS pg_trgm;
+    CREATE INDEX IF NOT EXISTS idx_kb_entries_trgm ON kb_entries USING GIN (search_text gin_trgm_ops);
+EXCEPTION WHEN OTHERS THEN
+    NULL;
+END $$;
 DROP TRIGGER IF EXISTS trg_kb_entries_upd ON kb_entries;
 CREATE TRIGGER trg_kb_entries_upd BEFORE UPDATE ON kb_entries
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -1904,7 +1949,7 @@ CREATE TABLE IF NOT EXISTS c2_listeners (
     id          BIGSERIAL PRIMARY KEY,
     task_id     BIGINT NOT NULL,
     name        TEXT NOT NULL,
-    kind        TEXT NOT NULL CHECK (kind IN ('http','tcp')),
+    kind        TEXT NOT NULL CHECK (kind IN ('http','https','tcp')),
     bind_host   TEXT NOT NULL DEFAULT '127.0.0.1',
     port        INT  NOT NULL,
     path_token  TEXT NOT NULL,
@@ -1915,6 +1960,26 @@ CREATE TABLE IF NOT EXISTS c2_listeners (
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     stopped_at  TIMESTAMPTZ
 );
+DO $$
+DECLARE
+    c RECORD;
+BEGIN
+    FOR c IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'c2_listeners'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%kind%'
+    LOOP
+        EXECUTE format('ALTER TABLE c2_listeners DROP CONSTRAINT IF EXISTS %I', c.conname);
+    END LOOP;
+    ALTER TABLE c2_listeners
+        ADD CONSTRAINT c2_listeners_kind_check
+        CHECK (kind IN ('http','https','tcp'));
+END $$;
+DROP TRIGGER IF EXISTS trg_c2_listeners_upd ON c2_listeners;
+CREATE TRIGGER trg_c2_listeners_upd BEFORE UPDATE ON c2_listeners
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE UNIQUE INDEX IF NOT EXISTS uq_c2_listeners_path ON c2_listeners(path_token);
 CREATE INDEX IF NOT EXISTS idx_c2_listeners_task ON c2_listeners(task_id, id DESC);
 
@@ -1946,8 +2011,13 @@ CREATE TABLE IF NOT EXISTS c2_sessions (
     status        TEXT NOT NULL DEFAULT 'pending',
     first_seen    TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_seen     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
     meta          JSONB NOT NULL DEFAULT '{}'
 );
+ALTER TABLE c2_sessions ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+DROP TRIGGER IF EXISTS trg_c2_sessions_upd ON c2_sessions;
+CREATE TRIGGER trg_c2_sessions_upd BEFORE UPDATE ON c2_sessions
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 CREATE UNIQUE INDEX IF NOT EXISTS uq_c2_sessions_sid ON c2_sessions(session_id);
 CREATE INDEX IF NOT EXISTS idx_c2_sessions_listener ON c2_sessions(listener_id, last_seen DESC);
 
@@ -2099,6 +2169,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_task_failure_intelligence_key
     ON task_failure_intelligence(task_id, host, waf_vendor, endpoint_pattern, tool_name, failure_class);
 CREATE INDEX IF NOT EXISTS idx_task_failure_intelligence_task
     ON task_failure_intelligence(task_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tfi_host_waf
+    ON task_failure_intelligence(host, waf_vendor);
 
 -- ============================================================================
 -- Continuous Patch Watch, Immutable Surface Snapshots, Semantic Diffs & SBOM
@@ -2118,7 +2190,7 @@ CREATE TABLE IF NOT EXISTS patch_watch_sources (
     current_version   TEXT NOT NULL DEFAULT '',
     current_digest    TEXT NOT NULL DEFAULT '',
     last_snapshot_id  BIGINT NOT NULL DEFAULT 0,
-    poll_interval_sec INTEGER NOT NULL DEFAULT 300 CHECK (poll_interval_sec BETWEEN 10 AND 86400),
+    poll_interval_sec INTEGER NOT NULL DEFAULT 300 CHECK (poll_interval_sec >= 0),
     enabled           BOOLEAN NOT NULL DEFAULT false,
     auto_draft        BOOLEAN NOT NULL DEFAULT true,
     auto_execute      BOOLEAN NOT NULL DEFAULT false,
@@ -2259,4 +2331,18 @@ BEGIN
     ALTER TABLE patch_semantic_findings
         ADD CONSTRAINT patch_semantic_findings_finding_kind_check
         CHECK (finding_kind IN ('added_guard','weakened_check','removed_guard','new_sink_regression','schema_drift','iam_widening','manifest_exposure','extension_manifest_widening','caller_callee_1_2_hop'));
+
+    FOR c IN
+        SELECT conname
+        FROM pg_constraint
+        WHERE conrelid = 'patch_watch_sources'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%poll_interval_sec%'
+    LOOP
+        EXECUTE format('ALTER TABLE patch_watch_sources DROP CONSTRAINT IF EXISTS %I', c.conname);
+    END LOOP;
+
+    ALTER TABLE patch_watch_sources
+        ADD CONSTRAINT patch_watch_sources_poll_interval_sec_check
+        CHECK (poll_interval_sec >= 0);
 END $$;

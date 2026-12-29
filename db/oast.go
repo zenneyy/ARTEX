@@ -120,19 +120,14 @@ func (d *DB) InsertOASTInteraction(in OASTInteraction) (int64, error) {
 INSERT INTO oast_interactions(token, task_id, proto, method, host, path, peer, user_agent, body)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
 RETURNING id`,
-		in.Token, in.TaskID, in.Proto, in.Method, in.Host, in.Path, in.Peer, in.UserAgent, in.Body).Scan(&id)
+		utf8Clean(in.Token), in.TaskID, utf8Clean(in.Proto), utf8Clean(in.Method),
+		utf8Clean(in.Host), utf8Clean(in.Path), utf8Clean(in.Peer), utf8Clean(in.UserAgent), utf8Clean(in.Body)).Scan(&id)
 	return id, err
 }
 
 // ListOASTInteractions 返回某 token 的回调，按 id 升序、严格大于 afterID。
-// limit 截到 1..100。
 func (d *DB) ListOASTInteractions(token string, afterID int64, limit int) ([]OASTInteraction, error) {
-	if limit < 1 {
-		limit = 20
-	}
-	if limit > 100 {
-		limit = 100
-	}
+	limit = resolveQueryLimit(limit, 20, 0)
 	rows, err := d.Query(`
 SELECT id, token, task_id, proto, method, host, path, peer, user_agent, body, received_at, finding_id
 FROM oast_interactions

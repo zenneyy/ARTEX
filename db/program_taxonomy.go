@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 const (
@@ -607,12 +609,7 @@ func LookupTaxonomyEntries(p *ProgramProfile, query string, limit int) []Taxonom
 	if tax == nil {
 		return nil
 	}
-	if limit <= 0 {
-		limit = 15
-	}
-	if limit > 30 {
-		limit = 30
-	}
+	limit = resolveQueryLimit(limit, 15, 500)
 	qNorm := normalizeTaxonomyKey(query)
 	rawTokens := reTaxQuerySplit.Split(qNorm, -1)
 	tokens := make([]string, 0, len(rawTokens))
@@ -766,9 +763,10 @@ func ValidateReportAgainstTaxonomy(p *ProgramProfile, report string) []string {
 	if tax == nil {
 		return nil
 	}
-	// Only enforce hard report-write rejection when the operator enabled StrictTaxonomy
-	// or explicitly selected platform categories.
-	if !p.StrictTaxonomy && len(p.AllowedTaxonomyCategories) == 0 {
+	// Only enforce hard report-write rejection when StrictTaxonomy (profile or global)
+	// or explicit AllowedTaxonomyCategories is active.
+	strictTax := p.StrictTaxonomy || config.Snapshot().StrictTaxonomy || config.Snapshot().Config.StrictTaxonomy
+	if !strictTax && len(p.AllowedTaxonomyCategories) == 0 {
 		return nil
 	}
 	if len(selected) == 0 {
@@ -993,15 +991,19 @@ func ValidateUniversalTriageReport(p *ProgramProfile, reportMd, lang string, met
 		normLang = ReportLangZH
 	}
 
-	// 1. Strict Language Check (EN vs ZH).
-	han, latin := reportNarrativeStats(body)
-	if normLang == ReportLangEN {
-		if strings.Contains(body, "## 漏洞概述") || strings.Contains(body, "## 复现步骤") || strings.Contains(body, "## 修复建议") || strings.Contains(body, "## 根因分析") || han > 40 {
-			issues = append(issues, "当前任务配置为英文报告（report_language=en），请全篇使用专业英文撰写（不得包含中文标题或大段中文正文），从 `## Executive Summary` 开始。")
-		}
-	} else if normLang == ReportLangZH {
-		if strings.Contains(body, "## Executive Summary") || strings.Contains(body, "## Step-by-Step Reproduction") || (han < 15 && latin > 120) {
-			issues = append(issues, "当前任务配置为中文报告（report_language=zh），请使用专业中文撰写章节标题与正文，从 `## 漏洞概述` 开始。")
+	strictTax := (p != nil && p.StrictTaxonomy) || config.Snapshot().StrictTaxonomy || config.Snapshot().Config.StrictTaxonomy
+
+	// 1. Language Check (EN vs ZH; hard enforcement when StrictTaxonomy is active).
+	if strictTax {
+		han, latin := reportNarrativeStats(body)
+		if normLang == ReportLangEN {
+			if strings.Contains(body, "## 漏洞概述") || strings.Contains(body, "## 复现步骤") || strings.Contains(body, "## 修复建议") || strings.Contains(body, "## 根因分析") || han > 40 {
+				issues = append(issues, "当前任务配置为英文报告（report_language=en），请全篇使用专业英文撰写（不得包含中文标题或大段中文正文），从 `## Executive Summary` 开始。")
+			}
+		} else if normLang == ReportLangZH {
+			if strings.Contains(body, "## Executive Summary") || strings.Contains(body, "## Step-by-Step Reproduction") || (han < 15 && latin > 120) {
+				issues = append(issues, "当前任务配置为中文报告（report_language=zh），请使用专业中文撰写章节标题与正文，从 `## 漏洞概述` 开始。")
+			}
 		}
 	}
 
@@ -1024,26 +1026,28 @@ func ValidateUniversalTriageReport(p *ProgramProfile, reportMd, lang string, met
 		issues = append(issues, "报告存在未完成的占位符（TBD / TODO / placeholder / <insert>）；请替换为真实验证内容或移除未验证陈述。")
 	}
 
-	low := strings.ToLower(body)
-	if normLang == ReportLangEN {
-		if !strings.Contains(low, "executive summary") && !strings.Contains(low, "## summary") {
-			issues = append(issues, "英文报告必须直接以 `## Executive Summary` 开头。")
-		}
-		if !strings.Contains(low, "reproduction") && !strings.Contains(low, "steps to reproduce") {
-			issues = append(issues, "英文报告缺少 `## Step-by-Step Reproduction` 章节。")
-		}
-		if !strings.Contains(low, "remediation") {
-			issues = append(issues, "英文报告缺少 `## Remediation Guidance` 章节。")
-		}
-	} else {
-		if !strings.Contains(body, "漏洞概述") && !strings.Contains(body, "## 概述") {
-			issues = append(issues, "中文报告必须从 `## 漏洞概述` 开始。")
-		}
-		if !strings.Contains(body, "复现步骤") {
-			issues = append(issues, "中文报告缺少 `## 分步复现步骤` 章节。")
-		}
-		if !strings.Contains(body, "修复建议") {
-			issues = append(issues, "中文报告缺少 `## 修复建议` 章节。")
+	if strictTax {
+		low := strings.ToLower(body)
+		if normLang == ReportLangEN {
+			if !strings.Contains(low, "executive summary") && !strings.Contains(low, "## summary") {
+				issues = append(issues, "英文报告必须直接以 `## Executive Summary` 开头。")
+			}
+			if !strings.Contains(low, "reproduction") && !strings.Contains(low, "steps to reproduce") {
+				issues = append(issues, "英文报告缺少 `## Step-by-Step Reproduction` 章节。")
+			}
+			if !strings.Contains(low, "remediation") {
+				issues = append(issues, "英文报告缺少 `## Remediation Guidance` 章节。")
+			}
+		} else {
+			if !strings.Contains(body, "漏洞概述") && !strings.Contains(body, "## 概述") {
+				issues = append(issues, "中文报告必须从 `## 漏洞概述` 开始。")
+			}
+			if !strings.Contains(body, "复现步骤") {
+				issues = append(issues, "中文报告缺少 `## 分步复现步骤` 章节。")
+			}
+			if !strings.Contains(body, "修复建议") {
+				issues = append(issues, "中文报告缺少 `## 修复建议` 章节。")
+			}
 		}
 	}
 

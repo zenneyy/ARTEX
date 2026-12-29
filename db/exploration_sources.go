@@ -128,19 +128,23 @@ func (s *ExplorationStore) ListByKindPageWithSources(kind string, before int64, 
 		return nil, false, 0, err
 	}
 
+	var sourceStates []string
+	if kind == KindIntent {
+		sourceStates = []string{"done", "blocked", "exhausted", "stopped"}
+	}
 	sources, err := s.DirectSourceStores()
 	if err != nil {
 		return nil, false, 0, err
 	}
 	for _, source := range sources {
-		page, err := source.Store.listByKindPageFiltered(kind, before, limit, q)
+		page, err := source.Store.listByKindPageFilteredStates(kind, before, limit, q, sourceStates)
 		if err != nil {
 			return nil, false, 0, err
 		}
 		for _, n := range page {
 			merged = append(merged, markInheritedNode(n, source.Task.TaskID))
 		}
-		cnt, err := source.Store.countByKindFiltered(kind, q)
+		cnt, err := source.Store.countByKindFilteredStates(kind, q, sourceStates)
 		if err != nil {
 			return nil, false, 0, err
 		}

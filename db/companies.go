@@ -271,24 +271,46 @@ ORDER BY c.name`)
 	defer rows.Close()
 
 	var out []*CompanyWithScope
+	companyIDs := make([]int64, 0, 16)
+	byID := make(map[int64]*CompanyWithScope)
 	for rows.Next() {
-		cws := &CompanyWithScope{}
+		cws := &CompanyWithScope{Scope: []ScopeRule{}}
 		if err := rows.Scan(&cws.ID, &cws.Name, &cws.NKey, &cws.Logo,
 			&cws.CreatedAt, &cws.UpdatedAt, &cws.AssetCount); err != nil {
 			return nil, err
 		}
 		out = append(out, cws)
+		companyIDs = append(companyIDs, cws.ID)
+		byID[cws.ID] = cws
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(companyIDs) == 0 {
+		return out, nil
+	}
 
-	// fetch scope rules for each company
-	for _, cws := range out {
-		cws.Scope, err = s.GetScope(cws.ID)
-		if err != nil {
+	sRows, err := s.db.Query(`
+SELECT id, company_id, kind,
+       COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), raw, COALESCE(reason,'')
+FROM company_scope
+WHERE company_id = ANY($1::bigint[])
+ORDER BY company_id, id`, companyIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer sRows.Close()
+	for sRows.Next() {
+		var r ScopeRule
+		if err := sRows.Scan(&r.ID, &r.CompanyID, &r.Kind, &r.Domain, &r.Net, &r.Value, &r.Raw, &r.Reason); err != nil {
 			return nil, err
 		}
+		if cws := byID[r.CompanyID]; cws != nil {
+			cws.Scope = append(cws.Scope, r)
+		}
+	}
+	if err := sRows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -425,6 +447,14 @@ func ensureCompanyExistsTx(tx *sql.Tx, companyID int64) error {
 
 func lockCompanyScopeMutation(tx *sql.Tx) error {
 	_, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, companyScopeMutationLock)
+	return err
+}
+
+// lockCompanyScopeRead acquires SHARE mode against companyScopeMutationLock so concurrent
+// task asset upserts run in parallel while staying strictly mutually exclusive with
+// global company-scope rebuilds (recomputeAttributionTx).
+func lockCompanyScopeRead(tx *sql.Tx) error {
+	_, err := tx.Exec(`SELECT pg_advisory_xact_lock_shared($1)`, companyScopeMutationLock)
 	return err
 }
 

@@ -1,5 +1,7 @@
 package db
 
+import "errors"
+
 // v0.9.83：任务 Playbook 第二批（独立 flag task_playbooks_v4）。
 //
 // 只补“流程结构”，不复述具体漏洞细节——细节在 skills/ 与 KB 条目里。
@@ -88,7 +90,7 @@ var builtinTaskPlaybooksV4 = []builtinTaskPlaybook{
 1. 建模：下单→支付→回调→发货/积分→退款，记录每步参数与状态。
 2. 参数篡改：price/amount/quantity/discount/coupon/currency/运费；确认服务端是否重算。
 3. 状态机：跳过支付、重复回调、取消后发货、退款后再次退款；检查幂等键。
-4. 并发：优惠券/库存/提现低并发（10-20），对比成功次数与余额。
+4. 并发：优惠券/库存/提现并发验证，对比成功次数与余额。
 5. 对账证据：订单号、支付单号、金额、状态、时间；只取测试账号数据。
 6. 报告：业务影响（少付/多退/重复权益）+ 复现步骤 + 修复（服务端校验/幂等/锁）。
 
@@ -217,7 +219,7 @@ func (d *DB) seedBuiltinTaskPlaybooksV4() error {
 	for _, pb := range builtinTaskPlaybooksV4 {
 		in := TaskTemplateInput{Name: pb.name, Description: pb.description, Goal: pb.goal}
 		if _, err := d.CreateTaskTemplate(in); err != nil {
-			if err == ErrTaskTemplateNameConflict {
+			if errors.Is(err, ErrTaskTemplateNameConflict) {
 				continue
 			}
 			return err

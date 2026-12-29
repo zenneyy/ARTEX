@@ -19,16 +19,18 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 const (
-	ProgramProfileMaxScope      = 200
-	ProgramProfileMaxExcluded   = 200
-	ProgramProfileMaxScanners   = 50
-	ProgramProfileMaxItemRunes  = 300
-	ProgramProfileMaxRPS        = 100
-	ProgramProfileMaxHosts      = 200
-	ProgramProfileMaxConcurrent = 32
+	ProgramProfileMaxScope      = 10000
+	ProgramProfileMaxExcluded   = 10000
+	ProgramProfileMaxScanners   = 500
+	ProgramProfileMaxItemRunes  = 2000
+	ProgramProfileMaxRPS        = 10000
+	ProgramProfileMaxHosts      = 10000
+	ProgramProfileMaxConcurrent = 512
 
 	ExploitationModeDryRun             = "dry_run"
 	ExploitationModeNonDestructive     = "non_destructive"
@@ -97,12 +99,28 @@ type ProgramProfile struct {
 	ReportLanguage            string   `json:"report_language,omitempty"` // "" (auto: bounty=en, internal=zh) | "en" | "zh"
 }
 
+func resolveProgramLimit(ptr *int, def int) int {
+	if ptr != nil && *ptr >= 0 {
+		return *ptr
+	}
+	return def
+}
+
 // Normalize trims/dedupes and rejects values that would bloat prompts or make
 // rate limiting ambiguous. It mutates the receiver.
 func (p *ProgramProfile) Normalize() error {
 	if p == nil {
 		return nil
 	}
+	limits := config.Snapshot().Config.ProgramProfile
+	maxScope := resolveProgramLimit(limits.ProgramMaxScope, ProgramProfileMaxScope)
+	maxExcluded := resolveProgramLimit(limits.ProgramMaxExcluded, ProgramProfileMaxExcluded)
+	maxScanners := resolveProgramLimit(limits.ProgramMaxScanners, ProgramProfileMaxScanners)
+	maxItemRunes := resolveProgramLimit(limits.ProgramMaxItemRunes, ProgramProfileMaxItemRunes)
+	maxRPS := resolveProgramLimit(limits.ProgramMaxRPS, ProgramProfileMaxRPS)
+	maxHosts := resolveProgramLimit(limits.ProgramMaxHosts, ProgramProfileMaxHosts)
+	maxConcurrent := resolveProgramLimit(limits.ProgramMaxConcurrent, ProgramProfileMaxConcurrent)
+
 	p.Platform = strings.ToLower(strings.TrimSpace(p.Platform))
 	p.Handle = strings.TrimSpace(p.Handle)
 	if len([]rune(p.Platform)) > 32 {
@@ -115,19 +133,19 @@ func (p *ProgramProfile) Normalize() error {
 		return fmt.Errorf("platform/handle 含控制字符")
 	}
 	var err error
-	if p.Scope, err = normalizeProfileList(p.Scope, ProgramProfileMaxScope, ProgramProfileMaxItemRunes); err != nil {
+	if p.Scope, err = normalizeProfileList(p.Scope, maxScope, maxItemRunes); err != nil {
 		return fmt.Errorf("scope: %w", err)
 	}
-	if p.Excluded, err = normalizeProfileList(p.Excluded, ProgramProfileMaxExcluded, ProgramProfileMaxItemRunes); err != nil {
+	if p.Excluded, err = normalizeProfileList(p.Excluded, maxExcluded, maxItemRunes); err != nil {
 		return fmt.Errorf("excluded: %w", err)
 	}
-	if p.ScannersAllowed, err = normalizeProfileList(p.ScannersAllowed, ProgramProfileMaxScanners, 64); err != nil {
+	if p.ScannersAllowed, err = normalizeProfileList(p.ScannersAllowed, maxScanners, 64); err != nil {
 		return fmt.Errorf("scanners_allowed: %w", err)
 	}
-	if p.AllowedHosts, err = normalizeHostList(p.AllowedHosts, ProgramProfileMaxHosts); err != nil {
+	if p.AllowedHosts, err = normalizeHostList(p.AllowedHosts, maxHosts); err != nil {
 		return fmt.Errorf("allowed_hosts: %w", err)
 	}
-	if p.DeniedHosts, err = normalizeHostList(p.DeniedHosts, ProgramProfileMaxHosts); err != nil {
+	if p.DeniedHosts, err = normalizeHostList(p.DeniedHosts, maxHosts); err != nil {
 		return fmt.Errorf("denied_hosts: %w", err)
 	}
 	p.WindowStart = strings.TrimSpace(p.WindowStart)
@@ -151,11 +169,17 @@ func (p *ProgramProfile) Normalize() error {
 		}
 		p.Timezone = canonTZ
 	}
-	if p.MaxConcurrent < 0 || p.MaxConcurrent > ProgramProfileMaxConcurrent {
-		return fmt.Errorf("max_concurrent 必须在 0-%d 之间", ProgramProfileMaxConcurrent)
+	if p.MaxConcurrent < 0 || (maxConcurrent > 0 && p.MaxConcurrent > maxConcurrent) {
+		if maxConcurrent > 0 {
+			return fmt.Errorf("max_concurrent 必须在 0-%d 之间", maxConcurrent)
+		}
+		return fmt.Errorf("max_concurrent 不能为负数")
 	}
-	if math.IsNaN(p.RPS) || math.IsInf(p.RPS, 0) || p.RPS < 0 || p.RPS > ProgramProfileMaxRPS {
-		return fmt.Errorf("rps 必须在 0-%d 之间", ProgramProfileMaxRPS)
+	if math.IsNaN(p.RPS) || math.IsInf(p.RPS, 0) || p.RPS < 0 || (maxRPS > 0 && p.RPS > float64(maxRPS)) {
+		if maxRPS > 0 {
+			return fmt.Errorf("rps 必须在 0-%d 之间", maxRPS)
+		}
+		return fmt.Errorf("rps 不能为负数或非有限值")
 	}
 	if p.RPS > 0 {
 		p.RPS = float64(int(p.RPS*100+0.5)) / 100
@@ -185,9 +209,9 @@ func (p *ProgramProfile) Normalize() error {
 		p.AllowedSeverities = normSev
 	}
 	if rawMin := strings.TrimSpace(p.MinReportSeverity); rawMin != "" {
-		s, ok := NormalizeProgramSeverity(rawMin)
+		s, ok := NormalizeAllowedSeverity(rawMin)
 		if !ok {
-			return fmt.Errorf("min_report_severity 非法值: %q (支持 critical/high/medium/low 或 P1-P4)", rawMin)
+			return fmt.Errorf("min_report_severity 非法值: %q (支持 exceptional/critical/high/medium/low/info 或 P1-P5)", rawMin)
 		}
 		p.MinReportSeverity = s
 	} else {
@@ -294,7 +318,7 @@ func normalizeHostList(in []string, maxItems int) ([]string, error) {
 		}
 		seen[s] = true
 		out = append(out, s)
-		if len(out) > maxItems {
+		if maxItems > 0 && len(out) > maxItems {
 			return nil, fmt.Errorf("超过 %d 条", maxItems)
 		}
 	}
@@ -309,7 +333,7 @@ func normalizeProfileList(in []string, maxItems, maxRunes int) ([]string, error)
 		if s == "" {
 			continue
 		}
-		if len([]rune(s)) > maxRunes {
+		if maxRunes > 0 && len([]rune(s)) > maxRunes {
 			return nil, fmt.Errorf("单条超过 %d 字", maxRunes)
 		}
 		if hasProfileControl(s) {
@@ -321,7 +345,7 @@ func normalizeProfileList(in []string, maxItems, maxRunes int) ([]string, error)
 		}
 		seen[k] = true
 		out = append(out, s)
-		if len(out) > maxItems {
+		if maxItems > 0 && len(out) > maxItems {
 			return nil, fmt.Errorf("超过 %d 条", maxItems)
 		}
 	}

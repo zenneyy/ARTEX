@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/hostd"
 	"github.com/Autumn-27/artex/hosttools"
 )
@@ -33,9 +34,16 @@ import (
 // version 由构建时 -ldflags "-X main.version=..." 注入。
 var version = "dev"
 
+func defaultHostdSocketPath() string {
+	if s := strings.TrimSpace(config.Snapshot().Config.HostTools.SocketPath); s != "" {
+		return s
+	}
+	return "/run/artex/hostd.sock"
+}
+
 func main() {
 	var (
-		socketPath  = flag.String("socket", "/run/artex/hostd.sock", "Unix socket 路径")
+		socketPath  = flag.String("socket", defaultHostdSocketPath(), "Unix socket 路径")
 		socketMode  = flag.String("socket-mode", "0660", "socket 权限(八进制)")
 		socketGroup = flag.String("socket-group", "", "socket 属组(留空=不改,通常填主服务的运行用户)")
 		check       = flag.Bool("check", false, "自检后退出(不启动服务)")
@@ -210,15 +218,15 @@ func countInstallable(inv []hosttools.Tool) int {
 }
 
 func dirOf(p string) string {
-	for i := len(p) - 1; i >= 0; i-- {
-		if p[i] == '/' {
-			if i == 0 {
-				return "/"
-			}
-			return p[:i]
-		}
+	p = strings.TrimSpace(p)
+	idx := strings.LastIndexAny(p, `/\`)
+	if idx < 0 {
+		return ""
 	}
-	return ""
+	if idx == 0 {
+		return p[:1]
+	}
+	return p[:idx]
 }
 
 func parseMode(s string) os.FileMode {

@@ -5,19 +5,24 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/proxy"
 
 	"github.com/Autumn-27/artex/sandbox"
 )
 
 const (
-	maxBodyBytes = 1 << 20
-	queryTimeout = 12 * time.Second
+	maxBodyBytes      = 1 << 20
+	queryTimeout      = 12 * time.Second
+	maxClientPoolSize = 64
 )
 
 // Error 是可直接展示给用户的查询错误；Kind 供前端/测试分类，Message 已脱敏。
@@ -33,9 +38,25 @@ func errOf(kind, msg string) error { return &Error{Kind: kind, Message: msg} }
 // testEndpointOverride 只给单元测试用：把任意模板的请求指向本地 httptest。
 // 生产路径永远走各适配器里的真实端点常量。
 var (
+	testEndpointMu       sync.RWMutex
 	testEndpointOverride string
 	allowPrivateForTest  atomic.Bool
 )
+
+func getTestEndpointOverride() string {
+	testEndpointMu.RLock()
+	v := testEndpointOverride
+	testEndpointMu.RUnlock()
+	return v
+}
+
+func setTestEndpointOverride(v string) string {
+	testEndpointMu.Lock()
+	prev := testEndpointOverride
+	testEndpointOverride = v
+	testEndpointMu.Unlock()
+	return prev
+}
 
 // SetAllowPrivateForTest permits dialing loopback/private httptest targets in cross-package tests
 // and returns the previous setting for t.Cleanup restoration.
@@ -43,11 +64,22 @@ func SetAllowPrivateForTest(allow bool) bool {
 	return allowPrivateForTest.Swap(allow)
 }
 
+type clientPoolKey struct {
+	proxy        string
+	blockPrivate bool
+}
+
+var (
+	clientPoolMu sync.Mutex
+	clientPool   = make(map[clientPoolKey]*http.Client, 8)
+)
+
 // getJSON 发一次 GET 并解析 JSON 对象。2xx 之外的响应不回传 body，
 // 只把状态码留给调用方分类（body 可能含账号/密钥片段）。
-func getJSON(ctx context.Context, rawURL string, headers map[string]string, proxy string) (int, map[string]any, error) {
-	if testEndpointOverride != "" {
-		rawURL = testEndpointOverride
+func getJSON(ctx context.Context, rawURL string, headers map[string]string, proxyAddr string) (int, map[string]any, error) {
+	override := strings.TrimSpace(getTestEndpointOverride())
+	if override != "" {
+		rawURL = override
 	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
@@ -64,7 +96,16 @@ func getJSON(ctx context.Context, rawURL string, headers map[string]string, prox
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "application/json")
 	}
-	client, err := buildClient(proxy)
+	blockPrivate := override == "" && !allowPrivateForTest.Load()
+	normProxy := strings.TrimSpace(proxyAddr)
+	if normProxy != "" {
+		// When dialing through a proxy, validate the target URL against SSRF policy
+		// directly because Transport.DialContext will connect to the proxy rather than the target.
+		if err := sandbox.ValidateExternalURL(ctx, rawURL, false, blockPrivate); err != nil {
+			return 0, nil, errOf("config", "额度查询目标地址被安全策略拦截: "+err.Error())
+		}
+	}
+	client, err := getClient(normProxy, blockPrivate)
 	if err != nil {
 		return 0, nil, errOf("config", err.Error())
 	}
@@ -96,27 +137,100 @@ func getJSON(ctx context.Context, rawURL string, headers map[string]string, prox
 	return 0, out, nil
 }
 
+func getClient(proxyAddr string, blockPrivate bool) (*http.Client, error) {
+	key := clientPoolKey{proxy: strings.TrimSpace(proxyAddr), blockPrivate: blockPrivate}
+	clientPoolMu.Lock()
+	if cli, ok := clientPool[key]; ok {
+		clientPoolMu.Unlock()
+		return cli, nil
+	}
+	clientPoolMu.Unlock()
+
+	cli, err := buildClient(key.proxy, key.blockPrivate)
+	if err != nil {
+		return nil, err
+	}
+
+	clientPoolMu.Lock()
+	defer clientPoolMu.Unlock()
+	if existing, ok := clientPool[key]; ok {
+		if tr, ok := cli.Transport.(*http.Transport); ok {
+			tr.CloseIdleConnections()
+		}
+		return existing, nil
+	}
+	if len(clientPool) >= maxClientPoolSize {
+		for k, old := range clientPool {
+			if tr, ok := old.Transport.(*http.Transport); ok {
+				tr.CloseIdleConnections()
+			}
+			delete(clientPool, k)
+			if len(clientPool) < maxClientPoolSize {
+				break
+			}
+		}
+	}
+	clientPool[key] = cli
+	return cli, nil
+}
+
+type ssrfContextDialer struct {
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (d *ssrfContextDialer) Dial(network, addr string) (net.Conn, error) {
+	return d.dialContext(context.Background(), network, addr)
+}
+
+func (d *ssrfContextDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.dialContext(ctx, network, addr)
+}
+
 // buildClient 只把代理作用于这次额度请求；不读取环境变量（与 LLM 出站策略一致：
 // 用户没配代理就直连，避免服务器 *_PROXY 意外改道）。
-func buildClient(proxy string) (*http.Client, error) {
+// 代理拨号允许本地/内网代理（仅拦云元数据/未指定/组播 IP），而目标地址本身仍严格遵守 blockPrivate SSRF 校验。
+func buildClient(proxyAddr string, blockPrivate bool) (*http.Client, error) {
 	tr := &http.Transport{}
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		tr = base.Clone()
 	}
-	blockPrivate := strings.TrimSpace(testEndpointOverride) == "" && !allowPrivateForTest.Load()
-	tr.DialContext = sandbox.SSRFProtectedDialContext(blockPrivate)
 	tr.Proxy = nil
-	if p := strings.TrimSpace(proxy); p != "" {
+	p := strings.TrimSpace(proxyAddr)
+	if p == "" {
+		tr.DialContext = sandbox.SSRFProtectedDialContext(blockPrivate)
+	} else {
 		u, err := url.Parse(p)
 		if err != nil || u.Host == "" {
 			return nil, errors.New("额度查询代理地址无效")
 		}
+		// Allow dialing local/private proxy endpoints while still blocking metadata/unspecified/multicast IPs.
+		proxyDial := sandbox.SSRFProtectedDialContext(false)
 		switch strings.ToLower(u.Scheme) {
-		case "http", "https", "socks5":
+		case "http", "https":
+			tr.Proxy = http.ProxyURL(u)
+			tr.DialContext = proxyDial
+		case "socks5", "socks5h":
+			var auth *proxy.Auth
+			if u.User != nil {
+				pw, _ := u.User.Password()
+				auth = &proxy.Auth{User: u.User.Username(), Password: pw}
+			}
+			socksDialer, err := proxy.SOCKS5("tcp", u.Host, auth, &ssrfContextDialer{dialContext: proxyDial})
+			if err != nil {
+				return nil, errors.New("额度查询 SOCKS5 代理配置无效")
+			}
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if err := sandbox.CheckHostPortSSRF(ctx, addr, 443, blockPrivate); err != nil {
+					return nil, err
+				}
+				if cd, ok := socksDialer.(proxy.ContextDialer); ok {
+					return cd.DialContext(ctx, network, addr)
+				}
+				return socksDialer.Dial(network, addr)
+			}
 		default:
 			return nil, errors.New("额度查询代理协议无效（仅支持 http/https/socks5）")
 		}
-		tr.Proxy = http.ProxyURL(u)
 	}
 	return &http.Client{
 		Transport: tr,

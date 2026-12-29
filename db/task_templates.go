@@ -94,10 +94,31 @@ func taskTemplateName(name string) string { return strings.Join(strings.Fields(n
 // taskTemplateNKey is the case-insensitive identity used by the unique index.
 func taskTemplateNKey(name string) string { return strings.ToLower(taskTemplateName(name)) }
 
+func normalizeTemplateInterceptRules(rules []TaskInterceptRuleInput) ([]TaskInterceptRuleInput, error) {
+	if len(rules) == 0 {
+		return []TaskInterceptRuleInput{}, nil
+	}
+	out := make([]TaskInterceptRuleInput, 0, len(rules))
+	for i, r := range rules {
+		act, k, p, n, err := normalizeTaskInterceptRule(r.Action, r.Kind, r.Pattern, r.Note)
+		if err != nil {
+			return nil, fmt.Errorf("%w: intercept rule %d: %v", ErrTaskTemplateInvalid, i+1, err)
+		}
+		out = append(out, TaskInterceptRuleInput{
+			Enabled: r.Enabled,
+			Action:  act,
+			Kind:    k,
+			Pattern: p,
+			Note:    n,
+		})
+	}
+	return out, nil
+}
+
 func normalizeTaskTemplateInput(in TaskTemplateInput) (TaskTemplateInput, string, error) {
-	in.Name = taskTemplateName(in.Name)
-	in.Description = strings.TrimSpace(in.Description)
-	in.Goal = strings.TrimSpace(in.Goal)
+	in.Name = utf8Clean(taskTemplateName(in.Name))
+	in.Description = utf8Clean(strings.TrimSpace(in.Description))
+	in.Goal = utf8Clean(strings.TrimSpace(in.Goal))
 	switch {
 	case in.Name == "":
 		return in, "", fmt.Errorf("%w: name is required", ErrTaskTemplateInvalid)
@@ -112,6 +133,11 @@ func normalizeTaskTemplateInput(in TaskTemplateInput) (TaskTemplateInput, string
 	case utf8.RuneCountInString(in.Goal) > MaxTaskTemplateTextRunes:
 		return in, "", fmt.Errorf("%w: goal exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateTextRunes)
 	}
+	normRules, err := normalizeTemplateInterceptRules(in.InterceptRules)
+	if err != nil {
+		return in, "", err
+	}
+	in.InterceptRules = normRules
 	return in, taskTemplateNKey(in.Name), nil
 }
 
@@ -121,7 +147,7 @@ func normalizeTaskTemplatePatch(patch TaskTemplatePatch) (TaskTemplatePatch, *st
 	}
 	var nkey *string
 	if patch.Name != nil {
-		name := taskTemplateName(*patch.Name)
+		name := utf8Clean(taskTemplateName(*patch.Name))
 		if name == "" {
 			return patch, nil, fmt.Errorf("%w: name is required", ErrTaskTemplateInvalid)
 		}
@@ -133,7 +159,7 @@ func normalizeTaskTemplatePatch(patch TaskTemplatePatch) (TaskTemplatePatch, *st
 		nkey = &key
 	}
 	if patch.Description != nil {
-		description := strings.TrimSpace(*patch.Description)
+		description := utf8Clean(strings.TrimSpace(*patch.Description))
 		if description == "" {
 			return patch, nil, fmt.Errorf("%w: description is required", ErrTaskTemplateInvalid)
 		}
@@ -143,7 +169,7 @@ func normalizeTaskTemplatePatch(patch TaskTemplatePatch) (TaskTemplatePatch, *st
 		patch.Description = &description
 	}
 	if patch.Goal != nil {
-		goal := strings.TrimSpace(*patch.Goal)
+		goal := utf8Clean(strings.TrimSpace(*patch.Goal))
 		if goal == "" {
 			return patch, nil, fmt.Errorf("%w: goal is required", ErrTaskTemplateInvalid)
 		}
@@ -151,6 +177,13 @@ func normalizeTaskTemplatePatch(patch TaskTemplatePatch) (TaskTemplatePatch, *st
 			return patch, nil, fmt.Errorf("%w: goal exceeds %d characters", ErrTaskTemplateInvalid, MaxTaskTemplateTextRunes)
 		}
 		patch.Goal = &goal
+	}
+	if patch.SetInterceptRules {
+		normRules, err := normalizeTemplateInterceptRules(patch.InterceptRules)
+		if err != nil {
+			return patch, nil, err
+		}
+		patch.InterceptRules = normRules
 	}
 	return patch, nkey, nil
 }
@@ -222,6 +255,8 @@ func (d *DB) UpdateTaskTemplate(id int64, in TaskTemplateInput) (*TaskTemplate, 
 	}
 	return d.PatchTaskTemplate(id, TaskTemplatePatch{
 		Name: &in.Name, Description: &in.Description, Goal: &in.Goal,
+		CategoryID: in.CategoryID, SetCategoryID: true,
+		InterceptRules: in.InterceptRules, SetInterceptRules: true,
 	})
 }
 

@@ -133,8 +133,8 @@ func TestLLMRetryPolicyRoundTrip(t *testing.T) {
 	if err := d.SetLLMRetryPolicy(LLMRetryPolicy{Stream: RetryRule{Attempts: 999, IntervalMS: 99_999_999}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := d.LLMRetryPolicy().Stream; got.Attempts != 20 || got.IntervalMS != 3600_000 {
-		t.Fatalf("stream=%+v, want the 20 / 1h caps", got)
+	if got := d.LLMRetryPolicy().Stream; got.Attempts != MaxRetryAttempts || got.IntervalMS != MaxRetryIntervalMS {
+		t.Fatalf("stream=%+v, want %d / %dms caps", got, MaxRetryAttempts, MaxRetryIntervalMS)
 	}
 
 	// 键不存在 = 全默认。

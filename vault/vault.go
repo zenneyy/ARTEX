@@ -33,9 +33,16 @@ import (
 var aad = []byte("pojun-vault-v1")
 
 type Store struct {
-	key []byte
-	pg  *db.DB
+	key           []byte
+	pg            *db.DB
+	listLimit     int
+	expiringLimit int
 }
+
+const (
+	defaultVaultListLimit     = 500
+	defaultVaultExpiringLimit = 200
+)
 
 // Item 是凭据的元数据；Secret 只在 Get/Reveal 时填充。
 type Item struct {
@@ -80,7 +87,12 @@ func Open(keyDir, dataDir string, pg *db.DB) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{key: key, pg: pg}
+	s := &Store{
+		key:           key,
+		pg:            pg,
+		listLimit:     defaultVaultListLimit,
+		expiringLimit: defaultVaultExpiringLimit,
+	}
 	if pg != nil {
 		if err := s.ensureSchema(); err != nil {
 			return nil, err
@@ -88,6 +100,50 @@ func Open(keyDir, dataDir string, pg *db.DB) (*Store, error) {
 	}
 	db.RegisterSecretCipher(s.EncryptString, s.DecryptString)
 	return s, nil
+}
+
+// SetLimits configures query row caps for List/ListByHost and ExpiringItems.
+// Positive values cap result sets; 0 removes the LIMIT clause. Negative values keep defaults.
+func (s *Store) SetLimits(listLimit, expiringLimit int) {
+	if s == nil {
+		return
+	}
+	if listLimit >= 0 {
+		s.listLimit = listLimit
+	}
+	if expiringLimit >= 0 {
+		s.expiringLimit = expiringLimit
+	}
+}
+
+func escapeLikePattern(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func mergeMetaNote(raw json.RawMessage, note string) json.RawMessage {
+	meta := raw
+	if len(meta) == 0 {
+		meta = json.RawMessage(`{}`)
+	}
+	trimmedNote := strings.TrimSpace(note)
+	if trimmedNote == "" {
+		return meta
+	}
+	var m map[string]any
+	if err := json.Unmarshal(meta, &m); err == nil && m != nil {
+		m["note"] = trimmedNote
+	} else {
+		var rawVal any
+		if uerr := json.Unmarshal(meta, &rawVal); uerr == nil && rawVal != nil {
+			m = map[string]any{"value": rawVal, "note": trimmedNote}
+		} else {
+			m = map[string]any{"raw": string(meta), "note": trimmedNote}
+		}
+	}
+	if b, err := json.Marshal(m); err == nil {
+		return b
+	}
+	return meta
 }
 
 const vaultStringPrefix = "vault:v1:"
@@ -148,15 +204,25 @@ func loadKey(keyDir, dataDir string) ([]byte, error) {
 	// 启动时迁移到 keyDir（与 jwt.key 同级），并删除旧文件（v0.7.6）。
 	if legacy := filepath.Join(dataDir, "vault.key"); dataDir != "" && legacy != path {
 		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if b, rerr := os.ReadFile(legacy); rerr == nil && len(b) >= chacha20poly1305.KeySize {
+			if b, rerr := os.ReadFile(legacy); rerr == nil {
+				if len(b) < chacha20poly1305.KeySize {
+					return nil, fmt.Errorf("vault: 旧密钥文件 %q 已损坏或长度不足（%d < %d 字节），拒绝覆盖", legacy, len(b), chacha20poly1305.KeySize)
+				}
 				if werr := os.WriteFile(path, b[:chacha20poly1305.KeySize], 0o600); werr == nil {
 					_ = os.Remove(legacy)
 				}
+			} else if !os.IsNotExist(rerr) {
+				return nil, fmt.Errorf("vault: 读取旧密钥文件 %q 失败: %w", legacy, rerr)
 			}
 		}
 	}
-	if b, err := os.ReadFile(path); err == nil && len(b) >= chacha20poly1305.KeySize {
+	if b, err := os.ReadFile(path); err == nil {
+		if len(b) < chacha20poly1305.KeySize {
+			return nil, fmt.Errorf("vault: 密钥文件 %q 已损坏或长度不足（%d < %d 字节），拒绝生成新密钥以免覆盖现有密文", path, len(b), chacha20poly1305.KeySize)
+		}
 		return b[:chacha20poly1305.KeySize], nil
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("vault: 读取密钥文件 %q 失败: %w", path, err)
 	}
 	key := make([]byte, chacha20poly1305.KeySize)
 	if _, err := rand.Read(key); err != nil {
@@ -283,18 +349,7 @@ func (s *Store) Save(ctx context.Context, in SaveInput, actor string) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	meta := in.Meta
-	if len(meta) == 0 {
-		meta = json.RawMessage(`{}`)
-	}
-	if note := strings.TrimSpace(in.Note); note != "" {
-		m := map[string]any{}
-		_ = json.Unmarshal(meta, &m)
-		m["note"] = note
-		if b, err := json.Marshal(m); err == nil {
-			meta = b
-		}
-	}
+	meta := mergeMetaNote(in.Meta, in.Note)
 	var id int64
 	err = s.pg.QueryRowContext(ctx, `
 INSERT INTO credentials(task_id,asset_id,kind,username,secret_enc,secret_hint,privilege,meta,expires_at)
@@ -331,7 +386,11 @@ FROM credentials WHERE 1=1`
 		args = append(args, normalizeKind(k))
 		q += fmt.Sprintf(" AND kind=$%d", len(args))
 	}
-	q += " ORDER BY id DESC LIMIT 500"
+	q += " ORDER BY id DESC"
+	if s.listLimit > 0 {
+		args = append(args, s.listLimit)
+		q += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
 	rows, err := s.pg.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -370,6 +429,7 @@ func (s *Store) ListByHost(ctx context.Context, taskID int64, host, kind string)
 	if h == "" {
 		return nil, errors.New("vault: host 为空")
 	}
+	escapedHost := escapeLikePattern(h)
 	q := `SELECT c.id,c.task_id,c.asset_id,c.kind,c.username,c.secret_hint,c.privilege,c.meta,c.expires_at,c.created_at,c.last_used_at
 FROM credentials c
 LEFT JOIN assets a ON a.id = c.asset_id
@@ -378,10 +438,10 @@ WHERE (
  OR lower(COALESCE(a.root_domain,'')) = $1
  OR COALESCE(a.ip,'') = $1
  OR $1 = ANY(a.bound_domains)
- OR lower(COALESCE(a.domain,'')) LIKE '%.' || $1
+ OR lower(COALESCE(a.domain,'')) LIKE '%.' || $2 ESCAPE '\'
  OR lower(COALESCE(c.meta->>'host','')) = $1
 )`
-	args := []any{h}
+	args := []any{h, escapedHost}
 	switch {
 	case taskID > 0:
 		args = append(args, taskID)
@@ -393,7 +453,11 @@ WHERE (
 		args = append(args, normalizeKind(k))
 		q += fmt.Sprintf(" AND c.kind=$%d", len(args))
 	}
-	q += " ORDER BY c.id DESC LIMIT 500"
+	q += " ORDER BY c.id DESC"
+	if s.listLimit > 0 {
+		args = append(args, s.listLimit)
+		q += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
 	rows, err := s.pg.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -564,7 +628,11 @@ FROM credentials WHERE expires_at IS NOT NULL AND expires_at <= $1`
 	case taskID == 0:
 		q += " AND task_id=0"
 	}
-	q += " ORDER BY expires_at ASC LIMIT 200"
+	q += " ORDER BY expires_at ASC"
+	if s.expiringLimit > 0 {
+		args = append(args, s.expiringLimit)
+		q += fmt.Sprintf(" LIMIT $%d", len(args))
+	}
 	rows, err := s.pg.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err

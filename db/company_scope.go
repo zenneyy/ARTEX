@@ -9,6 +9,8 @@ import (
 
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
+
+	"github.com/Autumn-27/artex/config"
 )
 
 // ParsedScope is one parsed asset-scope entry. Its kind selects Domain, Net, or Value.
@@ -211,7 +213,7 @@ func scopeHostname(raw string) (string, error) {
 		return "", fmt.Errorf("域名超过 253 个字符")
 	}
 	labels := strings.Split(host, ".")
-	if len(labels) < 2 {
+	if len(labels) < 2 && !config.AllowInternalTargets() {
 		return "", fmt.Errorf("域名至少需要两个标签")
 	}
 	for _, label := range labels {
@@ -239,11 +241,16 @@ func ParseScopeLine(line string) (ParsedScope, error) {
 	// CIDR first because URL parsing treats its slash as a path separator.
 	if _, ipnet, err := net.ParseCIDR(raw); err == nil {
 		ones, bits := ipnet.Mask.Size()
-		if bits == 32 && ones < 16 {
-			return r, fmt.Errorf("网段过宽(IPv4 需 >= /16): %s", raw)
+		if ones == 0 {
+			return r, fmt.Errorf("网段过宽(不允许 /0): %s", raw)
 		}
-		if bits == 128 && ones < 32 {
-			return r, fmt.Errorf("网段过宽(IPv6 需 >= /32): %s", raw)
+		if !config.AllowInternalTargets() {
+			if bits == 32 && ones < 16 {
+				return r, fmt.Errorf("网段过宽(IPv4 需 >= /16): %s", raw)
+			}
+			if bits == 128 && ones < 32 {
+				return r, fmt.Errorf("网段过宽(IPv6 需 >= /32): %s", raw)
+			}
 		}
 		r.Kind, r.Net = "cidr", ipnet.String()
 		return r, nil

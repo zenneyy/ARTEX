@@ -98,13 +98,9 @@ func (v *MemoryVFS) ReadFile(path string) ([]byte, error) {
 	}
 
 	// Fall through to physical disk with symlink containment verification.
-	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
-	if realBase, berr := filepath.EvalSymlinks(v.baseDir); berr == nil {
-		if realTarget, terr := filepath.EvalSymlinks(diskPath); terr == nil {
-			if rrel, rerr := filepath.Rel(realBase, realTarget); rerr != nil || rrel == ".." || strings.HasPrefix(rrel, ".."+string(filepath.Separator)) {
-				return nil, fmt.Errorf("symlink escapes base directory: %s", path)
-			}
-		}
+	diskPath, err := v.resolveConfinedDiskPath(rel, path)
+	if err != nil {
+		return nil, err
 	}
 	data, err := os.ReadFile(diskPath)
 	if err != nil {
@@ -161,6 +157,65 @@ func (v *MemoryVFS) RemoveFile(path string) error {
 	return nil
 }
 
+// resolveConfinedDiskPath verifies that rel inside v.baseDir does not escape
+// through symlinks on the target file or any existing ancestor directory.
+func (v *MemoryVFS) resolveConfinedDiskPath(rel, displayPath string) (string, error) {
+	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	realBase, berr := filepath.EvalSymlinks(v.baseDir)
+	if berr != nil {
+		absBase, aerr := filepath.Abs(v.baseDir)
+		absTarget, terr := filepath.Abs(diskPath)
+		if aerr == nil && terr == nil && !isWithinBase(absBase, absTarget) {
+			return "", fmt.Errorf("path escapes base directory: %s", displayPath)
+		}
+		return diskPath, nil
+	}
+
+	if realTarget, terr := filepath.EvalSymlinks(diskPath); terr == nil {
+		if !isWithinBase(realBase, realTarget) {
+			return "", fmt.Errorf("symlink escapes base directory: %s", displayPath)
+		}
+		return diskPath, nil
+	} else if info, lerr := os.Lstat(diskPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		// Dangling symlink: resolve link target relative to its parent and reject escapes.
+		linkDest, rerr := os.Readlink(diskPath)
+		if rerr != nil {
+			return "", fmt.Errorf("unreadable symlink %s: %w", displayPath, rerr)
+		}
+		if !filepath.IsAbs(linkDest) {
+			linkDest = filepath.Join(filepath.Dir(diskPath), linkDest)
+		}
+		if !isWithinBase(realBase, filepath.Clean(linkDest)) {
+			return "", fmt.Errorf("symlink escapes base directory: %s", displayPath)
+		}
+	}
+
+	// Verify deepest existing ancestor directory does not symlink outside baseDir.
+	cur := filepath.Dir(diskPath)
+	for {
+		if realParent, perr := filepath.EvalSymlinks(cur); perr == nil {
+			if !isWithinBase(realBase, realParent) {
+				return "", fmt.Errorf("symlink ancestor escapes base directory: %s", displayPath)
+			}
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return diskPath, nil
+}
+
+func isWithinBase(base, target string) bool {
+	rel, err := filepath.Rel(filepath.Clean(base), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 // Exists checks if a file exists in the VFS (in staged overlay or physical disk, not deleted).
 func (v *MemoryVFS) Exists(path string) bool {
 	v.mu.RLock()
@@ -175,7 +230,10 @@ func (v *MemoryVFS) Exists(path string) bool {
 		return !vf.Deleted
 	}
 
-	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	diskPath, err := v.resolveConfinedDiskPath(rel, path)
+	if err != nil {
+		return false
+	}
 	_, err = os.Stat(diskPath)
 	return err == nil
 }
@@ -203,7 +261,10 @@ func (v *MemoryVFS) Stat(path string) (os.FileInfo, error) {
 		}, nil
 	}
 
-	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	diskPath, err := v.resolveConfinedDiskPath(rel, path)
+	if err != nil {
+		return nil, &fs.PathError{Op: "stat", Path: path, Err: err}
+	}
 	return os.Stat(diskPath)
 }
 
@@ -233,7 +294,10 @@ func (v *MemoryVFS) Open(name string) (fs.File, error) {
 		}, nil
 	}
 
-	diskPath := filepath.Join(v.baseDir, filepath.FromSlash(rel))
+	diskPath, err := v.resolveConfinedDiskPath(rel, name)
+	if err != nil {
+		return nil, &fs.PathError{Op: "open", Path: name, Err: err}
+	}
 	f, err := os.Open(diskPath)
 	if err != nil {
 		return nil, err

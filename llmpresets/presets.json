@@ -61,15 +61,14 @@
       {
         "id": "longcat-2.5-preview-free",
         "context_k": 200,
-        "reasoning": false
+        "reasoning": true
       },
       {
         "id": "step-5-preview-free",
         "context_k": 200,
         "reasoning": true
       }
-    ],
-    "max_tokens": 8192
+    ]
   },
   {
     "id": "opencode-go",
@@ -108,7 +107,6 @@
       }
     ],
     "session_header_key": "x-opencode-session",
-    "max_tokens": 8192,
     "user_agent": "coding-agent/1.0"
   },
   {
@@ -171,8 +169,7 @@
         "context_k": 200,
         "reasoning": true
       }
-    ],
-    "max_tokens": 8192
+    ]
   },
   {
     "id": "gemini",
@@ -546,8 +543,7 @@
         "context_k": 200,
         "reasoning": true
       }
-    ],
-    "max_tokens": 8192
+    ]
   },
   {
     "id": "stepfun",
@@ -704,7 +700,6 @@
     "base_url": "",
     "auth_note": "API Key 走 x-api-key 头",
     "note": "走 Anthropic 协议的中转通道（如 new-api 的 Claude 通道、DeepSeek 官方 anthropic 端点 api.deepseek.com/anthropic）：填中转地址与 key。连通测试报「协议或路径不匹配」时，换用 OpenAI 兼容模板重试。",
-    "models": [],
-    "max_tokens": 8192
+    "models": []
   }
 ]

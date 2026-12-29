@@ -120,8 +120,8 @@ func (d *DB) CreateInterceptRule(in InterceptRuleInput) (InterceptRule, error) {
 INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, tool_scope, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action)
 VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11, $12)
 RETURNING `+interceptRuleCols,
-		in.Name, in.Enabled, in.Priority, in.MatchTarget, in.MatchType, toolScopeJSON(in.ToolScope),
-		in.Pattern, in.Action, in.Message, in.TimeoutEnabled, in.TimeoutSeconds, in.TimeoutAction)
+		utf8Clean(in.Name), in.Enabled, in.Priority, utf8Clean(in.MatchTarget), utf8Clean(in.MatchType), toolScopeJSON(in.ToolScope),
+		utf8Clean(in.Pattern), utf8Clean(in.Action), utf8Clean(in.Message), in.TimeoutEnabled, in.TimeoutSeconds, utf8Clean(in.TimeoutAction))
 	return scanInterceptRule(row)
 }
 
@@ -136,9 +136,9 @@ UPDATE intercept_rules
        timeout_enabled=$12, timeout_seconds=$13, timeout_action=$14
 WHERE id=$1
 RETURNING `+interceptRuleCols,
-		id, in.Name, in.Enabled, in.Priority, in.MatchTarget, in.MatchType,
+		id, utf8Clean(in.Name), in.Enabled, in.Priority, utf8Clean(in.MatchTarget), utf8Clean(in.MatchType),
 		in.ToolScopeSet, toolScopeJSON(in.ToolScope),
-		in.Pattern, in.Action, in.Message, in.TimeoutEnabled, in.TimeoutSeconds, in.TimeoutAction)
+		utf8Clean(in.Pattern), utf8Clean(in.Action), utf8Clean(in.Message), in.TimeoutEnabled, in.TimeoutSeconds, utf8Clean(in.TimeoutAction))
 	return scanInterceptRule(row)
 }
 
@@ -158,10 +158,10 @@ func (d *DB) ToggleInterceptRule(id int64, enabled bool) error {
 // convID == 0 → conversation_id stored as NULL (background task).
 // taskID == "" → task_id stored as NULL.
 func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, toolName string, input []byte, reason string, audits ...*InterceptAudit) (int64, error) {
-	raw := json.RawMessage(input)
-	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
-	}
+	raw := jsonbClean(json.RawMessage(input))
+	reason = utf8Clean(reason)
+	agentName = utf8Clean(agentName)
+	toolName = utf8Clean(toolName)
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -194,10 +194,10 @@ func (d *DB) DecideInterceptPending(id int64, status string) error {
 // rule matches for observability — they don't block and need no user action, so unlike
 // CreateInterceptPending (which starts 'pending') this records the outcome directly.
 func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, toolName string, input []byte, status, reason string, audits ...*InterceptAudit) (int64, error) {
-	raw := json.RawMessage(input)
-	if len(raw) == 0 {
-		raw = json.RawMessage("{}")
-	}
+	raw := jsonbClean(json.RawMessage(input))
+	reason = utf8Clean(reason)
+	agentName = utf8Clean(agentName)
+	toolName = utf8Clean(toolName)
 	var convIDPtr *int64
 	if convID != 0 {
 		convIDPtr = &convID
@@ -215,7 +215,7 @@ func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, too
 	err := d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, utf8Clean(status), reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
 	return id, err
 }
 
@@ -310,12 +310,13 @@ func firstAudit(audits []*InterceptAudit) any {
 	if err != nil {
 		return nil
 	}
-	return raw
+	return jsonbClean(raw)
 }
 
 // ListAllIntercepts returns up to limit intercept_pending rows (newest first)
 // joined with conversation and rule info.
 func (d *DB) ListAllIntercepts(limit int) ([]InterceptApprovalRow, error) {
+	limit = resolveQueryLimit(limit, 200, 5000)
 	rows, err := d.Query(approvalRowSelect+` ORDER BY ip.created_at DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err

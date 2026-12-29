@@ -1,10 +1,13 @@
 package remediation
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/sandbox"
 )
 
 func TestTransactionLifecycleRollback(t *testing.T) {
@@ -214,5 +217,92 @@ func TestStageDiff_ExtendedLineDriftPythonFallback(t *testing.T) {
 	staged := string(stagedBytes)
 	if !strings.Contains(staged, "if (n <= 0) return -1;") {
 		t.Fatalf("expected patched condition in VFS, got:\n%s", staged)
+	}
+}
+
+func TestStageDiff_AtomicRollbackOnSecondFileFailure(t *testing.T) {
+	projDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(projDir, "a.c"), []byte("int a = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "b.c"), []byte("int b = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tm := NewTransactionManager()
+	tx, err := tm.BeginTransaction(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diff := `--- a/a.c
++++ b/a.c
+@@ -1,1 +1,1 @@
+-int a = 1;
++int a = 2;
+--- a/b.c
++++ b/b.c
+@@ -1,1 +1,1 @@
+-int nonexistent_context_line = 999;
++int b = 2;
+`
+	if _, serr := tm.StageDiff(tx.ID, diff); serr == nil {
+		t.Fatal("expected StageDiff to fail on mismatched second file")
+	}
+	if mod := tx.VFS.ModifiedList(); len(mod) != 0 {
+		t.Fatalf("expected partial staging rollback on failure, still got modified=%v", mod)
+	}
+}
+
+type recordingRunner struct {
+	called bool
+	req    sandbox.ExecRequest
+	inner  sandbox.Runner
+}
+
+func (r *recordingRunner) Exec(ctx context.Context, req sandbox.ExecRequest) (*sandbox.ExecResult, error) {
+	r.called = true
+	r.req = req
+	return r.inner.Exec(ctx, req)
+}
+func (r *recordingRunner) StartBackground(ctx context.Context, jobID string, req sandbox.ExecRequest) (*sandbox.BackgroundJobStatus, error) {
+	return r.inner.StartBackground(ctx, jobID, req)
+}
+func (r *recordingRunner) StatusBackground(ctx context.Context, jobID string, tailBytes int) (*sandbox.BackgroundJobStatus, error) {
+	return r.inner.StatusBackground(ctx, jobID, tailBytes)
+}
+func (r *recordingRunner) StopBackground(ctx context.Context, jobID string) error {
+	return r.inner.StopBackground(ctx, jobID)
+}
+func (r *recordingRunner) StartStream(ctx context.Context, req sandbox.ExecRequest) (sandbox.StreamHandle, error) {
+	return r.inner.StartStream(ctx, req)
+}
+func (r *recordingRunner) Telemetry(ctx context.Context) (*sandbox.RunnerTelemetry, error) {
+	return r.inner.Telemetry(ctx)
+}
+func (r *recordingRunner) IsRemote() bool { return r.inner.IsRemote() }
+
+func TestTryPythonVFSPatchDrift_UsesActiveRunner(t *testing.T) {
+	origRunner := sandbox.ActiveRunner()
+	rec := &recordingRunner{inner: origRunner}
+	sandbox.SetActiveRunner(rec)
+	t.Cleanup(func() { sandbox.SetActiveRunner(origRunner) })
+
+	var origLines []string
+	origLines = append(origLines, "/* top */")
+	for i := 1; i <= 6; i++ {
+		origLines = append(origLines, "int pad"+string(rune('0'+i))+"() { return 0; }")
+	}
+	origLines = append(origLines, "int f() {", "    return 1;", "}")
+	orig := []byte(strings.Join(origLines, "\n") + "\n")
+	diff := "--- a/f.c\n+++ b/f.c\n@@ -2,3 +2,3 @@\n int f() {\n-    return 1;\n+    return 2;\n }\n"
+
+	out, err := tryPythonVFSPatchDrift(orig, "f.c", diff, 8)
+	if err != nil {
+		t.Fatalf("tryPythonVFSPatchDrift failed: %v", err)
+	}
+	if !rec.called {
+		t.Fatal("expected tryPythonVFSPatchDrift to route execution through sandbox.ActiveRunner().Exec")
+	}
+	if !strings.Contains(string(out), "return 2;") {
+		t.Fatalf("unexpected patched bytes: %s", string(out))
 	}
 }

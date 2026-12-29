@@ -127,8 +127,8 @@ func (s *Store) writeBody(r io.Reader, expectedLength int64, expectedHash string
 // StageFindingsExport freezes bindings/report versions and makes private body
 // copies before the HTTP response is started. The caller owns and removes dest.
 func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFinding, dest string, copyBodies bool) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
-		var snapshots []db.TrafficEvidenceSnapshot
+	var snapshots []db.TrafficEvidenceSnapshot
+	err := s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		for _, f := range findings {
 			list, err := db.FindingTrafficTx(tx, f.ID)
 			if err != nil {
@@ -145,11 +145,15 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 				snapshots = append(snapshots, b.Snapshot)
 			}
 		}
-		if copyBodies {
-			return s.copySnapshots(snapshots, dest)
-		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	if copyBodies {
+		return s.copySnapshots(snapshots, dest)
+	}
+	return nil
 }
 
 func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.PreparedTrafficEvidence, error) {
@@ -354,7 +358,8 @@ func (s *Store) WithInstalledSnapshots(ctx context.Context, snapshots []db.Traff
 }
 
 func (s *Store) Collect(ctx context.Context, now time.Time) error {
-	return s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+	var refs map[string]bool
+	err := s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.Exec(`UPDATE traffic_evidence_snapshots s SET unreferenced_at=$1
 WHERE unreferenced_at IS NULL AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id)`, now); err != nil {
 			return err
@@ -367,7 +372,7 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 		if err != nil {
 			return err
 		}
-		refs := map[string]bool{}
+		refs = map[string]bool{}
 		for rows.Next() {
 			var hash string
 			if err := rows.Scan(&hash); err != nil {
@@ -378,38 +383,48 @@ AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=s.id
 		}
 		err = rows.Err()
 		rows.Close()
-		if err != nil {
-			return err
-		}
-		for _, root := range []string{filepath.Join(s.Dir, "blobs"), filepath.Join(s.Dir, ".staging")} {
-			err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-				if os.IsNotExist(err) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				if entry.IsDir() {
-					return nil
-				}
-				if refs[strings.TrimSuffix(entry.Name(), ".bin")] {
-					return nil
-				}
-				info, err := entry.Info()
-				if err != nil {
-					return err
-				}
-				if now.Sub(info.ModTime()) < 24*time.Hour {
-					return nil
-				}
-				return os.Remove(path)
-			})
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	for _, root := range []string{filepath.Join(s.Dir, "blobs"), filepath.Join(s.Dir, ".staging")} {
+		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+			if os.IsNotExist(err) {
+				return nil
+			}
 			if err != nil {
 				return err
 			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			if refs[strings.TrimSuffix(entry.Name(), ".bin")] {
+				return nil
+			}
+			info, err := os.Stat(path)
+			if os.IsNotExist(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if now.Sub(info.ModTime()) < 24*time.Hour {
+				return nil
+			}
+			if rerr := os.Remove(path); rerr != nil && !os.IsNotExist(rerr) {
+				return rerr
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-		return nil
-	})
+	}
+	return nil
 }
 
 func (s *Store) RunGC(ctx context.Context) {

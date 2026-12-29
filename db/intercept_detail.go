@@ -79,7 +79,7 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 		execution = "awaiting_result"
 	}
 	patch, err := json.Marshal(map[string]any{
-		"effective_action": action, "decision_reason": reason, "execution_status": execution,
+		"effective_action": utf8Clean(action), "decision_reason": utf8Clean(reason), "execution_status": execution,
 	})
 	if err != nil {
 		return false, err
@@ -100,7 +100,7 @@ func (d *DB) ResolveIntercept(id int64, status, action, reason string) (bool, er
 // A blocked tool_result must never be presented as a failed execution.
 func (d *DB) CompleteIntercept(id int64, runID, toolUseID, status, output string, truncated bool) error {
 	patch, err := json.Marshal(map[string]any{
-		"execution_status": status, "output": output, "output_truncated": truncated,
+		"execution_status": utf8Clean(status), "output": utf8Clean(output), "output_truncated": truncated,
 		"execution_ended_at": time.Now().UTC(),
 	})
 	if err != nil {

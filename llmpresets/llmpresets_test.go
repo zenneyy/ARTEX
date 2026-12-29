@@ -53,6 +53,21 @@ func TestPresetsWellFormed(t *testing.T) {
 	if zenP.Format != "openai" || !strings.Contains(zenP.BaseURL, "opencode.ai/zen/v1") {
 		t.Fatalf("opencode-zen 预设不符: %+v", zenP)
 	}
+	if zenP.MaxTokens != 0 || goP.MaxTokens != 0 {
+		t.Fatalf("gateway presets must not hardcode 8192 cap: zen=%d go=%d", zenP.MaxTokens, goP.MaxTokens)
+	}
+	var foundLongcatFree bool
+	for _, m := range zenP.Models {
+		if m.ID == "longcat-2.5-preview-free" {
+			foundLongcatFree = true
+			if !m.Reasoning {
+				t.Fatal("longcat-2.5-preview-free in presets.json must match meta.json reasoning=true")
+			}
+		}
+	}
+	if !foundLongcatFree {
+		t.Fatal("missing longcat-2.5-preview-free in opencode-zen")
+	}
 }
 
 // 元数据推断：精确 / 带日期后缀前缀 / 厂商前缀 / 预设兜底 / 未命中。
@@ -83,5 +98,30 @@ func TestLookupMeta(t *testing.T) {
 	// 内嵌快照没有、但预设条目有的模型 → preset 来源
 	if _, src := LookupMeta("nvidia/nemotron-3-ultra-550b-a55b:free"); src == SourceMeta {
 		t.Fatalf("快照外模型不应来自 meta")
+	}
+}
+
+func TestEmbeddedCacheZeroUnmarshalAllocs(t *testing.T) {
+	// Warm up sync.Once caches.
+	_ = loadPresets()
+	_ = embeddedMeta()
+	_, _ = LookupMeta("deepseek-v4.1-flash")
+
+	allocsLoad := testing.AllocsPerRun(20, func() {
+		if len(loadPresets()) != 32 {
+			t.Fatal("unexpected preset count")
+		}
+	})
+	if allocsLoad != 0 {
+		t.Fatalf("expected 0 allocs on cached loadPresets, got %v", allocsLoad)
+	}
+	allocsMeta := testing.AllocsPerRun(20, func() {
+		m := embeddedMeta()
+		if len(m) == 0 {
+			t.Fatal("empty embeddedMeta")
+		}
+	})
+	if allocsMeta != 0 {
+		t.Fatalf("expected 0 allocs on cached embeddedMeta, got %v", allocsMeta)
 	}
 }

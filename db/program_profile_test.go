@@ -19,9 +19,12 @@ func TestProgramProfileValidation(t *testing.T) {
 	if p.Platform != "hackerone" || p.Handle != "acme" || len(p.Scope) != 1 || p.RPS != 1.23 {
 		t.Fatalf("normalize = %+v", p)
 	}
-	bad := ProgramProfile{RPS: 101}
+	bad := ProgramProfile{RPS: ProgramProfileMaxRPS + 1}
 	if err := bad.Normalize(); err == nil {
-		t.Fatal("rps>100 must fail")
+		t.Fatalf("rps>%d must fail", ProgramProfileMaxRPS)
+	}
+	if err := (&ProgramProfile{RPS: -1}).Normalize(); err == nil {
+		t.Fatal("negative rps must fail")
 	}
 	for _, h := range []string{"a\r\nX-Evil: 1", "a\tb", "a\x00b"} {
 		if err := (&ProgramProfile{Handle: h}).Normalize(); err == nil {
@@ -118,7 +121,8 @@ func TestProgramProfileEgressPolicyValidation(t *testing.T) {
 		{WindowStart: "09:00"},
 		{WindowStart: "25:00", WindowEnd: "26:00"},
 		{Timezone: "Not/AZone"},
-		{MaxConcurrent: 33},
+		{MaxConcurrent: ProgramProfileMaxConcurrent + 1},
+		{MaxConcurrent: -1},
 	}
 	for i := range bad {
 		if err := bad[i].Normalize(); err == nil {

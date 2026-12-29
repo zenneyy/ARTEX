@@ -101,6 +101,80 @@ type CapabilityOverrides struct {
 	PatchOuterWaves      *int `json:"patch_outer_waves,omitempty"`
 	PatchOracleProbes    *int `json:"patch_oracle_probes,omitempty"`
 	CLIEvasiveRetries    *int `json:"cli_evasive_retries,omitempty"`
+
+	// Orthogonal stealth pacing overrides (nil = inherit stealth preset default).
+	StealthMaxConcurrent *int     `json:"stealth_max_concurrent,omitempty"`
+	StealthMaxRPS        *float64 `json:"stealth_max_rps,omitempty"`
+	StealthJitterPct     *int     `json:"stealth_jitter_pct,omitempty"`
+	StealthBackoffMinMs  *int     `json:"stealth_backoff_min_ms,omitempty"`
+	StealthBackoffMaxMs  *int     `json:"stealth_backoff_max_ms,omitempty"`
+	StealthSuppressBrute *bool    `json:"stealth_suppress_brute,omitempty"`
+}
+
+// CapabilitySchema describes authoritative tiers, budget knobs, stealth presets,
+// and protection guard bounds served by /api/capability/schema.
+type CapabilitySchemaSpec struct {
+	DefaultLevel     int                    `json:"default_level"`
+	MinLevel         int                    `json:"min_level"`
+	MaxSliderLevel   int                    `json:"max_slider_level"`
+	FiniteMaxLevel   int                    `json:"finite_max_level"`
+	UnlimitedLevel   int                    `json:"unlimited_level"`
+	Knobs            []CapabilityKnobSchema `json:"knobs"`
+	StealthPresets   []StealthPresetSchema  `json:"stealth_presets"`
+	StealthBounds    StealthBoundsSchema    `json:"stealth_bounds"`
+	ProtectionBounds ProtectionBoundsSchema `json:"protection_bounds"`
+}
+
+// CapabilityKnobSchema describes one editable capability budget knob.
+type CapabilityKnobSchema struct {
+	Name      string `json:"name"`
+	MinFinite int    `json:"min_finite"`
+	MaxFinite int    `json:"max_finite"`
+	AllowZero bool   `json:"allow_zero"`
+	Unit      string `json:"unit,omitempty"`
+}
+
+// StealthPresetSchema describes one named stealth preset and its resolved defaults.
+type StealthPresetSchema struct {
+	Mode          string  `json:"mode"`
+	MaxConcurrent int     `json:"max_concurrent"`
+	MaxRPS        float64 `json:"max_rps"`
+	JitterPct     int     `json:"jitter_pct"`
+	BackoffMinMs  int     `json:"backoff_min_ms"`
+	BackoffMaxMs  int     `json:"backoff_max_ms"`
+	SuppressBrute bool    `json:"suppress_brute"`
+}
+
+// StealthBoundsSchema bounds editable orthogonal stealth override fields (0 = unlimited where valid).
+type StealthBoundsSchema struct {
+	MaxConcurrentMin int     `json:"max_concurrent_min"`
+	MaxConcurrentMax int     `json:"max_concurrent_max"`
+	MaxRPSMin        float64 `json:"max_rps_min"`
+	MaxRPSMax        float64 `json:"max_rps_max"`
+	JitterPctMin     int     `json:"jitter_pct_min"`
+	JitterPctMax     int     `json:"jitter_pct_max"`
+	BackoffMinMsMax  int     `json:"backoff_min_ms_max"`
+	BackoffMaxMsMax  int     `json:"backoff_max_ms_max"`
+}
+
+// ProtectionBoundsSchema bounds dual-plane guard settings (0 = disabled).
+type ProtectionBoundsSchema struct {
+	GuardModes                []string `json:"guard_modes"`
+	ProviderMaxConcurrentMin  int      `json:"provider_max_concurrent_min"`
+	ProviderMaxConcurrentMax  int      `json:"provider_max_concurrent_max"`
+	ProviderMinIntervalMsMax  int      `json:"provider_min_interval_ms_max"`
+	ProviderRateCooldownMin   int      `json:"provider_rate_cooldown_min"`
+	ProviderRateCooldownMax   int      `json:"provider_rate_cooldown_max"`
+	UnlimitedStallCutoffMin   int      `json:"unlimited_stall_cutoff_min"`
+	UnlimitedStallCutoffMax   int      `json:"unlimited_stall_cutoff_max"`
+	TargetAIMDMinRPSMin       float64  `json:"target_aimd_min_rps_min"`
+	TargetAIMDMinRPSMax       float64  `json:"target_aimd_min_rps_max"`
+	TargetAdaptivePauseMin    int      `json:"target_adaptive_pause_min"`
+	TargetAdaptivePauseMax    int      `json:"target_adaptive_pause_max"`
+	ProxyExhaustCooldownMin   int      `json:"proxy_exhaust_cooldown_min"`
+	ProxyExhaustCooldownMax   int      `json:"proxy_exhaust_cooldown_max"`
+	FrontierPatternRepeatsMin int      `json:"frontier_pattern_repeats_min"`
+	FrontierPatternRepeatsMax int      `json:"frontier_pattern_repeats_max"`
 }
 
 // CapabilityProfile resolves every closed-loop retry, adaptive wave, fuzz budget,
@@ -244,40 +318,97 @@ type knobRule struct {
 	minFinite int
 	maxFinite int
 	allowZero bool
+	unit      string
 }
 
 var capabilityKnobTable = []knobRule{
-	{"max_blocked_auto_recover", func(o *CapabilityOverrides) **int { return &o.MaxBlockedAutoRecover }, func(p *CapabilityProfile, v int) { p.MaxBlockedAutoRecover = v }, 1, 500, true},
-	{"chain_bridge_attempts", func(o *CapabilityOverrides) **int { return &o.ChainBridgeAttempts }, func(p *CapabilityProfile, v int) { p.ChainBridgeAttempts = v }, 1, 200, true},
-	{"fuzz_plateau_stages", func(o *CapabilityOverrides) **int { return &o.FuzzPlateauStages }, func(p *CapabilityProfile, v int) { p.FuzzPlateauStages = v }, 1, 100, true},
-	{"validator_waf_waves", func(o *CapabilityOverrides) **int { return &o.ValidatorWAFWaves }, func(p *CapabilityProfile, v int) { p.ValidatorWAFWaves = v }, 1, 100, true},
-	{"validator_csp_waves", func(o *CapabilityOverrides) **int { return &o.ValidatorCSPWaves }, func(p *CapabilityProfile, v int) { p.ValidatorCSPWaves = v }, 1, 100, true},
-	{"validator_dom_candidates", func(o *CapabilityOverrides) **int { return &o.ValidatorDOMCandidates }, func(p *CapabilityProfile, v int) { p.ValidatorDOMCandidates = v }, 1, 200, true},
-	{"validator_rate_retries", func(o *CapabilityOverrides) **int { return &o.ValidatorRateRetries }, func(p *CapabilityProfile, v int) { p.ValidatorRateRetries = v }, 1, 200, false},
-	{"validator_backoff_max_ms", func(o *CapabilityOverrides) **int { return &o.ValidatorBackoffMaxMs }, func(p *CapabilityProfile, v int) { p.ValidatorBackoffMaxMs = v }, 500, 300000, false},
-	{"api_fuzz_max_total_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzMaxTotalRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzMaxTotalRetries = v }, 1, 500, true},
-	{"api_fuzz_auth_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzAuthRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzAuthRetries = v }, 1, 100, false},
-	{"api_fuzz_waf_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzWAFRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzWAFRetries = v }, 1, 200, true},
-	{"api_fuzz_rate_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzRateRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzRateRetries = v }, 1, 200, false},
-	{"api_fuzz_schema_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzSchemaRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzSchemaRetries = v }, 1, 100, true},
-	{"fuzz_param_waves", func(o *CapabilityOverrides) **int { return &o.FuzzParamWaves }, func(p *CapabilityProfile, v int) { p.FuzzParamWaves = v }, 1, 100, true},
-	{"fuzz_param_wave_size", func(o *CapabilityOverrides) **int { return &o.FuzzParamWaveSize }, func(p *CapabilityProfile, v int) { p.FuzzParamWaveSize = v }, 8, 10000, true},
-	{"fuzz_param_rate_retries", func(o *CapabilityOverrides) **int { return &o.FuzzParamRateRetries }, func(p *CapabilityProfile, v int) { p.FuzzParamRateRetries = v }, 1, 200, false},
-	{"intruder_max_requests", func(o *CapabilityOverrides) **int { return &o.IntruderMaxRequests }, func(p *CapabilityProfile, v int) { p.IntruderMaxRequests = v }, 10, 500000, true},
-	{"intruder_rate_retries", func(o *CapabilityOverrides) **int { return &o.IntruderRateRetries }, func(p *CapabilityProfile, v int) { p.IntruderRateRetries = v }, 1, 200, false},
-	{"egress_rotations_burst", func(o *CapabilityOverrides) **int { return &o.EgressRotationsBurst }, func(p *CapabilityProfile, v int) { p.EgressRotationsBurst = v }, 1, 200, false},
-	{"crawler_max_pages", func(o *CapabilityOverrides) **int { return &o.CrawlerMaxPages }, func(p *CapabilityProfile, v int) { p.CrawlerMaxPages = v }, 10, 100000, true},
-	{"crawler_max_depth", func(o *CapabilityOverrides) **int { return &o.CrawlerMaxDepth }, func(p *CapabilityProfile, v int) { p.CrawlerMaxDepth = v }, 1, 50, true},
-	{"crawler_auth_retries", func(o *CapabilityOverrides) **int { return &o.CrawlerAuthRetries }, func(p *CapabilityProfile, v int) { p.CrawlerAuthRetries = v }, 1, 50, false},
-	{"variant_fanout_max", func(o *CapabilityOverrides) **int { return &o.VariantFanoutMax }, func(p *CapabilityProfile, v int) { p.VariantFanoutMax = v }, 1, 1000, true},
-	{"harness_compile_rounds", func(o *CapabilityOverrides) **int { return &o.HarnessCompileRounds }, func(p *CapabilityProfile, v int) { p.HarnessCompileRounds = v }, 1, 100, true},
-	{"remediation_repair_iters", func(o *CapabilityOverrides) **int { return &o.RemediationRepairIters }, func(p *CapabilityProfile, v int) { p.RemediationRepairIters = v }, 1, 100, true},
-	{"bypass_probe_waves", func(o *CapabilityOverrides) **int { return &o.BypassProbeWaves }, func(p *CapabilityProfile, v int) { p.BypassProbeWaves = v }, 1, 50, true},
-	{"payload_craft_max_limit", func(o *CapabilityOverrides) **int { return &o.PayloadCraftMaxLimit }, func(p *CapabilityProfile, v int) { p.PayloadCraftMaxLimit = v }, 5, 2000, true},
-	{"patt_search_limit", func(o *CapabilityOverrides) **int { return &o.PATTSearchLimit }, func(p *CapabilityProfile, v int) { p.PATTSearchLimit = v }, 1, 50, false},
-	{"patch_outer_waves", func(o *CapabilityOverrides) **int { return &o.PatchOuterWaves }, func(p *CapabilityProfile, v int) { p.PatchOuterWaves = v }, 1, 50, true},
-	{"patch_oracle_probes", func(o *CapabilityOverrides) **int { return &o.PatchOracleProbes }, func(p *CapabilityProfile, v int) { p.PatchOracleProbes = v }, 1, 100, true},
-	{"cli_evasive_retries", func(o *CapabilityOverrides) **int { return &o.CLIEvasiveRetries }, func(p *CapabilityProfile, v int) { p.CLIEvasiveRetries = v }, 1, 30, true},
+	{"max_blocked_auto_recover", func(o *CapabilityOverrides) **int { return &o.MaxBlockedAutoRecover }, func(p *CapabilityProfile, v int) { p.MaxBlockedAutoRecover = v }, 1, 500, true, "attempts"},
+	{"chain_bridge_attempts", func(o *CapabilityOverrides) **int { return &o.ChainBridgeAttempts }, func(p *CapabilityProfile, v int) { p.ChainBridgeAttempts = v }, 1, 200, true, "attempts"},
+	{"fuzz_plateau_stages", func(o *CapabilityOverrides) **int { return &o.FuzzPlateauStages }, func(p *CapabilityProfile, v int) { p.FuzzPlateauStages = v }, 1, 100, true, "stages"},
+	{"validator_waf_waves", func(o *CapabilityOverrides) **int { return &o.ValidatorWAFWaves }, func(p *CapabilityProfile, v int) { p.ValidatorWAFWaves = v }, 1, 100, true, "waves"},
+	{"validator_csp_waves", func(o *CapabilityOverrides) **int { return &o.ValidatorCSPWaves }, func(p *CapabilityProfile, v int) { p.ValidatorCSPWaves = v }, 1, 100, true, "waves"},
+	{"validator_dom_candidates", func(o *CapabilityOverrides) **int { return &o.ValidatorDOMCandidates }, func(p *CapabilityProfile, v int) { p.ValidatorDOMCandidates = v }, 1, 200, true, "candidates"},
+	{"validator_rate_retries", func(o *CapabilityOverrides) **int { return &o.ValidatorRateRetries }, func(p *CapabilityProfile, v int) { p.ValidatorRateRetries = v }, 1, 500, true, "retries"},
+	{"validator_backoff_max_ms", func(o *CapabilityOverrides) **int { return &o.ValidatorBackoffMaxMs }, func(p *CapabilityProfile, v int) { p.ValidatorBackoffMaxMs = v }, 0, 300000, true, "ms"},
+	{"api_fuzz_max_total_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzMaxTotalRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzMaxTotalRetries = v }, 1, 500, true, "retries"},
+	{"api_fuzz_auth_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzAuthRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzAuthRetries = v }, 1, 100, true, "retries"},
+	{"api_fuzz_waf_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzWAFRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzWAFRetries = v }, 1, 200, true, "retries"},
+	{"api_fuzz_rate_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzRateRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzRateRetries = v }, 1, 500, true, "retries"},
+	{"api_fuzz_schema_retries", func(o *CapabilityOverrides) **int { return &o.APIFuzzSchemaRetries }, func(p *CapabilityProfile, v int) { p.APIFuzzSchemaRetries = v }, 1, 100, true, "retries"},
+	{"fuzz_param_waves", func(o *CapabilityOverrides) **int { return &o.FuzzParamWaves }, func(p *CapabilityProfile, v int) { p.FuzzParamWaves = v }, 1, 100, true, "waves"},
+	{"fuzz_param_wave_size", func(o *CapabilityOverrides) **int { return &o.FuzzParamWaveSize }, func(p *CapabilityProfile, v int) { p.FuzzParamWaveSize = v }, 8, 10000, true, "items"},
+	{"fuzz_param_rate_retries", func(o *CapabilityOverrides) **int { return &o.FuzzParamRateRetries }, func(p *CapabilityProfile, v int) { p.FuzzParamRateRetries = v }, 1, 500, true, "retries"},
+	{"intruder_max_requests", func(o *CapabilityOverrides) **int { return &o.IntruderMaxRequests }, func(p *CapabilityProfile, v int) { p.IntruderMaxRequests = v }, 10, 500000, true, "requests"},
+	{"intruder_rate_retries", func(o *CapabilityOverrides) **int { return &o.IntruderRateRetries }, func(p *CapabilityProfile, v int) { p.IntruderRateRetries = v }, 1, 500, true, "retries"},
+	{"egress_rotations_burst", func(o *CapabilityOverrides) **int { return &o.EgressRotationsBurst }, func(p *CapabilityProfile, v int) { p.EgressRotationsBurst = v }, 1, 500, true, "rotations"},
+	{"crawler_max_pages", func(o *CapabilityOverrides) **int { return &o.CrawlerMaxPages }, func(p *CapabilityProfile, v int) { p.CrawlerMaxPages = v }, 10, 100000, true, "pages"},
+	{"crawler_max_depth", func(o *CapabilityOverrides) **int { return &o.CrawlerMaxDepth }, func(p *CapabilityProfile, v int) { p.CrawlerMaxDepth = v }, 1, 50, true, "depth"},
+	{"crawler_auth_retries", func(o *CapabilityOverrides) **int { return &o.CrawlerAuthRetries }, func(p *CapabilityProfile, v int) { p.CrawlerAuthRetries = v }, 1, 100, true, "retries"},
+	{"variant_fanout_max", func(o *CapabilityOverrides) **int { return &o.VariantFanoutMax }, func(p *CapabilityProfile, v int) { p.VariantFanoutMax = v }, 1, 1000, true, "variants"},
+	{"harness_compile_rounds", func(o *CapabilityOverrides) **int { return &o.HarnessCompileRounds }, func(p *CapabilityProfile, v int) { p.HarnessCompileRounds = v }, 1, 100, true, "rounds"},
+	{"remediation_repair_iters", func(o *CapabilityOverrides) **int { return &o.RemediationRepairIters }, func(p *CapabilityProfile, v int) { p.RemediationRepairIters = v }, 1, 100, true, "iters"},
+	{"bypass_probe_waves", func(o *CapabilityOverrides) **int { return &o.BypassProbeWaves }, func(p *CapabilityProfile, v int) { p.BypassProbeWaves = v }, 1, 50, true, "waves"},
+	{"payload_craft_max_limit", func(o *CapabilityOverrides) **int { return &o.PayloadCraftMaxLimit }, func(p *CapabilityProfile, v int) { p.PayloadCraftMaxLimit = v }, 5, 2000, true, "payloads"},
+	{"patt_search_limit", func(o *CapabilityOverrides) **int { return &o.PATTSearchLimit }, func(p *CapabilityProfile, v int) { p.PATTSearchLimit = v }, 1, 500, true, "results"},
+	{"patch_outer_waves", func(o *CapabilityOverrides) **int { return &o.PatchOuterWaves }, func(p *CapabilityProfile, v int) { p.PatchOuterWaves = v }, 1, 50, true, "waves"},
+	{"patch_oracle_probes", func(o *CapabilityOverrides) **int { return &o.PatchOracleProbes }, func(p *CapabilityProfile, v int) { p.PatchOracleProbes = v }, 1, 100, true, "probes"},
+	{"cli_evasive_retries", func(o *CapabilityOverrides) **int { return &o.CLIEvasiveRetries }, func(p *CapabilityProfile, v int) { p.CLIEvasiveRetries = v }, 1, 30, true, "retries"},
+}
+
+// CapabilitySchema returns the authoritative capability tier metadata, knob bounds,
+// stealth presets, and protection guard ranges for API/UI schema discovery.
+func CapabilitySchema() CapabilitySchemaSpec {
+	knobs := make([]CapabilityKnobSchema, 0, len(capabilityKnobTable))
+	for _, r := range capabilityKnobTable {
+		knobs = append(knobs, CapabilityKnobSchema{
+			Name:      r.name,
+			MinFinite: r.minFinite,
+			MaxFinite: r.maxFinite,
+			AllowZero: r.allowZero,
+			Unit:      r.unit,
+		})
+	}
+	return CapabilitySchemaSpec{
+		DefaultLevel:   DefaultCapabilityLevel,
+		MinLevel:       MinCapabilityLevel,
+		MaxSliderLevel: MaxSliderCapabilityLevel,
+		FiniteMaxLevel: CapabilityLevelFiniteMax,
+		UnlimitedLevel: CapabilityLevelUnlimited,
+		Knobs:          knobs,
+		StealthPresets: []StealthPresetSchema{
+			{Mode: StealthOff, MaxConcurrent: 0, MaxRPS: 0, JitterPct: 0, BackoffMinMs: 0, BackoffMaxMs: 0, SuppressBrute: false},
+			{Mode: StealthBalanced, MaxConcurrent: 3, MaxRPS: 2.0, JitterPct: 35, BackoffMinMs: 2000, BackoffMaxMs: 8000, SuppressBrute: true},
+			{Mode: StealthStrict, MaxConcurrent: 1, MaxRPS: 0.5, JitterPct: 50, BackoffMinMs: 4000, BackoffMaxMs: 15000, SuppressBrute: true},
+		},
+		StealthBounds: StealthBoundsSchema{
+			MaxConcurrentMin: 0,
+			MaxConcurrentMax: 1024,
+			MaxRPSMin:        0,
+			MaxRPSMax:        10000,
+			JitterPctMin:     0,
+			JitterPctMax:     100,
+			BackoffMinMsMax:  300000,
+			BackoffMaxMsMax:  600000,
+		},
+		ProtectionBounds: ProtectionBoundsSchema{
+			GuardModes:                []string{GuardModeAuto, GuardModeOn, GuardModeOff},
+			ProviderMaxConcurrentMin:  1,
+			ProviderMaxConcurrentMax:  64,
+			ProviderMinIntervalMsMax:  10000,
+			ProviderRateCooldownMin:   2,
+			ProviderRateCooldownMax:   600,
+			UnlimitedStallCutoffMin:   0,
+			UnlimitedStallCutoffMax:   1000,
+			TargetAIMDMinRPSMin:       0,
+			TargetAIMDMinRPSMax:       50,
+			TargetAdaptivePauseMin:    1,
+			TargetAdaptivePauseMax:    300,
+			ProxyExhaustCooldownMin:   5,
+			ProxyExhaustCooldownMax:   600,
+			FrontierPatternRepeatsMin: 0,
+			FrontierPatternRepeatsMax: 1000,
+		},
+	}
 }
 
 // IsEmpty reports whether every override pointer in o is nil.
@@ -290,7 +421,9 @@ func (o *CapabilityOverrides) IsEmpty() bool {
 			return false
 		}
 	}
-	return true
+	return o.StealthMaxConcurrent == nil && o.StealthMaxRPS == nil &&
+		o.StealthJitterPct == nil && o.StealthBackoffMinMs == nil &&
+		o.StealthBackoffMaxMs == nil && o.StealthSuppressBrute == nil
 }
 
 // NormalizeCapabilityOverrides validates and clones o, enforcing per-knob ranges
@@ -318,6 +451,50 @@ func NormalizeCapabilityOverrides(in *CapabilityOverrides) (*CapabilityOverrides
 		cp := v
 		*r.getOv(out) = &cp
 	}
+	if in.StealthMaxConcurrent != nil {
+		v := *in.StealthMaxConcurrent
+		if v < 0 || v > 1024 {
+			return nil, fmt.Errorf("stealth_max_concurrent must be 0..1024 (got %d)", v)
+		}
+		cp := v
+		out.StealthMaxConcurrent = &cp
+	}
+	if in.StealthMaxRPS != nil {
+		v := *in.StealthMaxRPS
+		if v < 0 || v > 10000 || v != v {
+			return nil, fmt.Errorf("stealth_max_rps must be 0..10000 (got %v)", v)
+		}
+		cp := v
+		out.StealthMaxRPS = &cp
+	}
+	if in.StealthJitterPct != nil {
+		v := *in.StealthJitterPct
+		if v < 0 || v > 100 {
+			return nil, fmt.Errorf("stealth_jitter_pct must be 0..100 (got %d)", v)
+		}
+		cp := v
+		out.StealthJitterPct = &cp
+	}
+	if in.StealthBackoffMinMs != nil {
+		v := *in.StealthBackoffMinMs
+		if v < 0 || v > 300000 {
+			return nil, fmt.Errorf("stealth_backoff_min_ms must be 0..300000 (got %d)", v)
+		}
+		cp := v
+		out.StealthBackoffMinMs = &cp
+	}
+	if in.StealthBackoffMaxMs != nil {
+		v := *in.StealthBackoffMaxMs
+		if v < 0 || v > 600000 {
+			return nil, fmt.Errorf("stealth_backoff_max_ms must be 0..600000 (got %d)", v)
+		}
+		cp := v
+		out.StealthBackoffMaxMs = &cp
+	}
+	if in.StealthSuppressBrute != nil {
+		cp := *in.StealthSuppressBrute
+		out.StealthSuppressBrute = &cp
+	}
 	if out.IsEmpty() {
 		return nil, nil
 	}
@@ -344,6 +521,44 @@ func MergeCapabilityOverrides(base, overlay *CapabilityOverrides) *CapabilityOve
 			cp := *src
 			*r.getOv(out) = &cp
 		}
+	}
+	pickIntPtr := func(a, b *int) *int {
+		src := a
+		if b != nil {
+			src = b
+		}
+		if src == nil {
+			return nil
+		}
+		cp := *src
+		return &cp
+	}
+	var baseConc, ovConc, baseJit, ovJit, baseBMin, ovBMin, baseBMax, ovBMax *int
+	var baseRPS, ovRPS *float64
+	var baseSup, ovSup *bool
+	if base != nil {
+		baseConc, baseRPS, baseJit, baseBMin, baseBMax, baseSup = base.StealthMaxConcurrent, base.StealthMaxRPS, base.StealthJitterPct, base.StealthBackoffMinMs, base.StealthBackoffMaxMs, base.StealthSuppressBrute
+	}
+	if overlay != nil {
+		ovConc, ovRPS, ovJit, ovBMin, ovBMax, ovSup = overlay.StealthMaxConcurrent, overlay.StealthMaxRPS, overlay.StealthJitterPct, overlay.StealthBackoffMinMs, overlay.StealthBackoffMaxMs, overlay.StealthSuppressBrute
+	}
+	out.StealthMaxConcurrent = pickIntPtr(baseConc, ovConc)
+	out.StealthJitterPct = pickIntPtr(baseJit, ovJit)
+	out.StealthBackoffMinMs = pickIntPtr(baseBMin, ovBMin)
+	out.StealthBackoffMaxMs = pickIntPtr(baseBMax, ovBMax)
+	if ovRPS != nil {
+		cp := *ovRPS
+		out.StealthMaxRPS = &cp
+	} else if baseRPS != nil {
+		cp := *baseRPS
+		out.StealthMaxRPS = &cp
+	}
+	if ovSup != nil {
+		cp := *ovSup
+		out.StealthSuppressBrute = &cp
+	} else if baseSup != nil {
+		cp := *baseSup
+		out.StealthSuppressBrute = &cp
 	}
 	return out
 }
@@ -390,38 +605,43 @@ func clampRangeInt(v, minV, maxV, def int) int {
 }
 
 // DefaultProtectionGuardConfig builds the default Dual-Plane Anti-Block / Anti-Ban
-// shield configuration for a given resolved capability level.
+// shield configuration for a given resolved capability level. In offensive-first mode
+// (stealth=off), GuardModeAuto disables target ban throttling and local provider
+// spacing so Tier 21/22 never run slower than Tier 20 unless explicitly enabled or stealth is active.
 func DefaultProtectionGuardConfig(level int) ProtectionGuardConfig {
-	autoActive := level >= CapabilityLevelFiniteMax
-	maxConc := 6
-	minInt := 150
-	if level == CapabilityLevelUnlimited {
-		maxConc = 4
-		minInt = 350
-	}
+	_ = level
 	return ProtectionGuardConfig{
 		ProviderGuardMode:          GuardModeAuto,
-		ProviderGuardEnabled:       autoActive,
-		ProviderMaxConcurrentCalls: maxConc,
-		ProviderMinIntervalMs:      minInt,
+		ProviderGuardEnabled:       false,
+		ProviderMaxConcurrentCalls: 16,
+		ProviderMinIntervalMs:      0,
 		ProviderRateCooldownSec:    30,
-		ProviderJitterPct:          30,
+		ProviderJitterPct:          0,
 		ProviderSingleFlightProbe:  true,
 		UnlimitedStallCutoff:       8,
 
 		TargetBanGuardMode:        GuardModeAuto,
-		TargetBanGuardEnabled:     autoActive,
-		TargetAIMDMinRPS:          0.5,
+		TargetBanGuardEnabled:     false,
+		TargetAIMDMinRPS:          0,
 		TargetAdaptivePauseSec:    25,
 		ProxyExhaustCooldownSec:   45,
-		AuthLockoutGuard:          true,
+		AuthLockoutGuard:          false,
 		FrontierPatternMaxRepeats: 8,
 	}
 }
 
-// NormalizeProtectionGuardConfig normalizes and validates a ProtectionGuardConfig against level.
-func NormalizeProtectionGuardConfig(level int, in *ProtectionGuardConfig) ProtectionGuardConfig {
+func resolveProtectionGuardConfig(level int, stealth string, in *ProtectionGuardConfig) ProtectionGuardConfig {
 	def := DefaultProtectionGuardConfig(level)
+	stealthActive := NormalizeStealthMode(stealth) != StealthOff
+	if stealthActive {
+		def.ProviderGuardEnabled = true
+		def.ProviderMaxConcurrentCalls = 6
+		def.ProviderMinIntervalMs = 150
+		def.ProviderJitterPct = 30
+		def.TargetBanGuardEnabled = true
+		def.TargetAIMDMinRPS = 0.5
+		def.AuthLockoutGuard = true
+	}
 	if in == nil {
 		return def
 	}
@@ -446,9 +666,9 @@ func NormalizeProtectionGuardConfig(level int, in *ProtectionGuardConfig) Protec
 	}
 
 	out.ProviderGuardEnabled = out.ProviderGuardMode == GuardModeOn ||
-		(out.ProviderGuardMode == GuardModeAuto && level >= CapabilityLevelFiniteMax)
+		(out.ProviderGuardMode == GuardModeAuto && stealthActive)
 	out.TargetBanGuardEnabled = out.TargetBanGuardMode == GuardModeOn ||
-		(out.TargetBanGuardMode == GuardModeAuto && level >= CapabilityLevelFiniteMax)
+		(out.TargetBanGuardMode == GuardModeAuto && stealthActive)
 
 	out.ProviderMaxConcurrentCalls = clampRangeInt(out.ProviderMaxConcurrentCalls, 1, 64, def.ProviderMaxConcurrentCalls)
 	if out.ProviderMinIntervalMs < 0 {
@@ -464,22 +684,27 @@ func NormalizeProtectionGuardConfig(level int, in *ProtectionGuardConfig) Protec
 	}
 	if out.UnlimitedStallCutoff < 0 {
 		out.UnlimitedStallCutoff = 0
-	} else if out.UnlimitedStallCutoff == 1 {
-		out.UnlimitedStallCutoff = 2
-	} else if out.UnlimitedStallCutoff > 100 {
-		out.UnlimitedStallCutoff = 100
+	} else if out.UnlimitedStallCutoff > 1000 {
+		out.UnlimitedStallCutoff = 1000
 	}
-	if out.TargetAIMDMinRPS <= 0 {
-		out.TargetAIMDMinRPS = def.TargetAIMDMinRPS
-	} else if out.TargetAIMDMinRPS < 0.1 {
-		out.TargetAIMDMinRPS = 0.1
+	if out.TargetAIMDMinRPS < 0 || out.TargetAIMDMinRPS != out.TargetAIMDMinRPS {
+		out.TargetAIMDMinRPS = 0
 	} else if out.TargetAIMDMinRPS > 50.0 {
 		out.TargetAIMDMinRPS = 50.0
 	}
 	out.TargetAdaptivePauseSec = clampRangeInt(out.TargetAdaptivePauseSec, 1, 300, def.TargetAdaptivePauseSec)
 	out.ProxyExhaustCooldownSec = clampRangeInt(out.ProxyExhaustCooldownSec, 5, 600, def.ProxyExhaustCooldownSec)
-	out.FrontierPatternMaxRepeats = clampRangeInt(out.FrontierPatternMaxRepeats, 1, 100, def.FrontierPatternMaxRepeats)
+	if out.FrontierPatternMaxRepeats < 0 {
+		out.FrontierPatternMaxRepeats = 0
+	} else if out.FrontierPatternMaxRepeats > 1000 {
+		out.FrontierPatternMaxRepeats = 1000
+	}
 	return out
+}
+
+// NormalizeProtectionGuardConfig normalizes and validates a ProtectionGuardConfig against level.
+func NormalizeProtectionGuardConfig(level int, in *ProtectionGuardConfig) ProtectionGuardConfig {
+	return resolveProtectionGuardConfig(level, StealthOff, in)
 }
 
 func lerpInt(level, minLvl, maxLvl, minVal, maxVal int) int {
@@ -685,35 +910,37 @@ func ResolveCapabilityProfileFull(level int, stealth string, overrides *Capabili
 		p.ValidatorWAFWaves = 0
 		p.ValidatorCSPWaves = 0
 		p.ValidatorDOMCandidates = 0
-		p.ValidatorRateRetries = 100
-		p.ValidatorBackoffMaxMs = 60000
+		p.ValidatorRateRetries = 0
+		p.ValidatorBackoffMaxMs = 0
 		p.APIFuzzMaxTotalRetries = 0
-		p.APIFuzzAuthRetries = 15
+		p.APIFuzzAuthRetries = 0
 		p.APIFuzzWAFRetries = 0
-		p.APIFuzzRateRetries = 50
+		p.APIFuzzRateRetries = 0
 		p.APIFuzzSchemaRetries = 0
 		p.FuzzParamWaves = 0
 		p.FuzzParamWaveSize = 0
-		p.FuzzParamRateRetries = 50
+		p.FuzzParamRateRetries = 0
 		p.IntruderMaxRequests = 0
-		p.IntruderRateRetries = 50
-		p.EgressRotationsBurst = 50
+		p.IntruderRateRetries = 0
+		p.EgressRotationsBurst = 0
 		p.CrawlerMaxPages = 0
 		p.CrawlerMaxDepth = 0
-		p.CrawlerAuthRetries = 15
+		p.CrawlerAuthRetries = 0
 		p.VariantFanoutMax = 0
 		p.HarnessCompileRounds = 0
 		p.RemediationRepairIters = 0
 		p.BypassProbeWaves = 0
 		p.PayloadCraftMaxLimit = 0
-		p.PATTSearchLimit = 50
+		p.PATTSearchLimit = 0
 		p.PatchOuterWaves = 0
 		p.PatchOracleProbes = 0
 		p.CLIEvasiveRetries = 0
 	}
 
+	var normOv *CapabilityOverrides
 	if overrides != nil {
-		if normOv, err := NormalizeCapabilityOverrides(overrides); err == nil && normOv != nil {
+		if parsed, err := NormalizeCapabilityOverrides(overrides); err == nil && parsed != nil {
+			normOv = parsed
 			for _, r := range capabilityKnobTable {
 				if ptr := *r.getOv(normOv); ptr != nil {
 					r.setProf(&p, *ptr)
@@ -730,9 +957,6 @@ func ResolveCapabilityProfileFull(level int, stealth string, overrides *Capabili
 		p.StealthBackoffMinMs = 2000
 		p.StealthBackoffMaxMs = 8000
 		p.StealthSuppressBrute = true
-		if p.ValidatorBackoffMaxMs < p.StealthBackoffMaxMs {
-			p.ValidatorBackoffMaxMs = p.StealthBackoffMaxMs
-		}
 	case StealthStrict:
 		p.StealthMaxConcurrent = 1
 		p.StealthMaxRPS = 0.5
@@ -740,12 +964,34 @@ func ResolveCapabilityProfileFull(level int, stealth string, overrides *Capabili
 		p.StealthBackoffMinMs = 4000
 		p.StealthBackoffMaxMs = 15000
 		p.StealthSuppressBrute = true
-		if p.ValidatorBackoffMaxMs < p.StealthBackoffMaxMs {
-			p.ValidatorBackoffMaxMs = p.StealthBackoffMaxMs
+	}
+
+	if normOv != nil {
+		if normOv.StealthMaxConcurrent != nil {
+			p.StealthMaxConcurrent = *normOv.StealthMaxConcurrent
+		}
+		if normOv.StealthMaxRPS != nil {
+			p.StealthMaxRPS = *normOv.StealthMaxRPS
+		}
+		if normOv.StealthJitterPct != nil {
+			p.StealthJitterPct = *normOv.StealthJitterPct
+		}
+		if normOv.StealthBackoffMinMs != nil {
+			p.StealthBackoffMinMs = *normOv.StealthBackoffMinMs
+		}
+		if normOv.StealthBackoffMaxMs != nil {
+			p.StealthBackoffMaxMs = *normOv.StealthBackoffMaxMs
+		}
+		if normOv.StealthSuppressBrute != nil {
+			p.StealthSuppressBrute = *normOv.StealthSuppressBrute
 		}
 	}
 
-	p.Protection = NormalizeProtectionGuardConfig(lvl, prot)
+	if p.StealthBackoffMaxMs > 0 && p.ValidatorBackoffMaxMs > 0 && p.ValidatorBackoffMaxMs < p.StealthBackoffMaxMs {
+		p.ValidatorBackoffMaxMs = p.StealthBackoffMaxMs
+	}
+
+	p.Protection = resolveProtectionGuardConfig(lvl, st, prot)
 	return p
 }
 
